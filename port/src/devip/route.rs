@@ -18,12 +18,15 @@
 //! mirror never panics across the file boundary: a full smoltcp route
 //! storage maps to a devip error (the panic-boundary rule).
 //!
-//! The verbs (iproute.c:802-880): `flush` / `tag <string>` /
+//! THE VERBS (iproute.c:802-880): `flush [tag]` / `tag <string>` /
 //! `add <target> <mask> <nexthop>` (replace on same target+mask) /
 //! `remove <target> <mask>` / `route <target>` (console-print the chosen
-//! route — the debugging aid).  The read emits the contract's line
-//! format: `"%-15I %-4M %-15I %4.4s %4.4s %3s\n"` (target mask nexthop
-//! flags tag ifc).
+//! route — the debugging aid).  A plain flush removes every non-interface
+//! route; a tagged flush removes only routes carrying that tag; the
+//! interface (`Rifc`) routes always survive.  The read emits the
+//! contract's line format: `"%-15I %-4M %-15I %4.4s %4.4s %3s\n"`
+//! (target mask nexthop flags tag ifc) with the ifc column RIGHT-aligned
+//! (%3s: `"  -"` when no interface, the conv number otherwise).
 
 #![forbid(unsafe_code)]
 
@@ -36,10 +39,22 @@ use smoltcp::wire::{Ipv4Address, Ipv6Address};
 use crate::mcslock::{Lock, LockNode};
 use crate::Result;
 
-use super::{format_ip, format_mask, mask_ip, parse_ip, parse_ipmask, stack, v4_of};
+use super::{format_ip, format_mask, mask_ip, parse_ip, parse_ipmask, stack, v4_of, v4prefix_of};
 
-/// One route (the file-visible fields; `ifc` marks a local-interface
-/// route — ipifc's add path carries the bound interface's devname).
+/// The routetype flag class (routetype's Rv4|Ri|Ru/Rb/Rm bits).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// A routewrite route: version char only (the donor's type 0).
+    Plain,
+    /// Local unicast (addselfcache's Runi, ipifc's local route).
+    Uni,
+    /// Broadcast (Rbcast).
+    Bcast,
+    /// Multicast (Rmulti).
+    Multi,
+}
+
+/// One route (the file-visible fields).
 #[derive(Clone)]
 pub(crate) struct Route {
     pub(crate) target: [u8; 16],
@@ -47,12 +62,14 @@ pub(crate) struct Route {
     pub(crate) nexthop: [u8; 16],
     /// v4 route (the `4` flag) vs v6 (`6`).
     pub(crate) v4: bool,
-    /// local interface route (the `i` flag; set for ipifc add's routes).
-    pub(crate) ifc: bool,
-    /// local unicast (the `u` flag).
-    pub(crate) uni: bool,
+    /// Local-interface route (the `i` flag; set for ipifc add's routes).
+    pub(crate) ifc_id: Option<usize>,
+    pub(crate) kind: Kind,
     /// The originating tag (the `tag` verb's binding).
     pub(crate) tag: [u8; 4],
+    /// The link/ref count for the shared self-cache routes: the last
+    /// remove drops the entry (the donor's Iplink ref).
+    pub(crate) refs: u32,
 }
 
 struct RouteTable {
@@ -60,11 +77,12 @@ struct RouteTable {
     /// The current route tag (the `tag` verb's record; the donor binds it
     /// per-fd via IPaux — r9's Chan has no aux slot this era, so the tag
     /// is per-stack: behaviorally identical for every phase consumer —
-    /// ipconfig's route adds never tag).
+    /// ipconfig's route adds never tag).  routewrite's default is
+    /// "none" (newipaux's attach tag).
     tag: [u8; 4],
 }
 
-static ROUTES: Lock<RouteTable> = Lock::new("deviproute", RouteTable { routes: Vec::new(), tag: *b"    " });
+static ROUTES: Lock<RouteTable> = Lock::new("deviproute", RouteTable { routes: Vec::new(), tag: *b"none" });
 
 /// The mask's prefix length (the longest-match key): count leading 1
 /// bits; a non-contiguous mask counts its leading run (the donor's
@@ -112,7 +130,7 @@ pub(crate) fn lookup(target: &[u8; 16]) -> Option<Route> {
 /// the v4-mapped form whose marker bytes are 0xff 0xff, so a naive
 /// all-zero compare never fires for the written form).
 fn is_default(target: &[u8; 16], mask: &[u8; 16]) -> bool {
-    let zero_v4 = super::v4prefix_of(&[0, 0, 0, 0]);
+    let zero_v4 = v4prefix_of(&[0, 0, 0, 0]);
     let zeroish = |a: &[u8; 16]| a.iter().all(|&b| b == 0) || a == &zero_v4;
     zeroish(target) && zeroish(mask)
 }
@@ -165,17 +183,58 @@ fn mirror_default_remove(v4: bool) {
     }
 }
 
-/// The route add (the devip-side table of record; the donor's
-/// v4addroute/v6addroute shape — replace on same target+mask; the current
-/// tag binds).  A default route mirrors into smoltcp's Routes.
-pub(crate) fn add(target: [u8; 16], mask: [u8; 16], nexthop: [u8; 16], ifc: bool) -> Result<()> {
+/// Insert-or-refcount (the shared self-cache routes: one entry per
+/// target+mask, the last remove drops it — the donor's Iplink ref).
+fn add_ref(target: [u8; 16], mask: [u8; 16], nexthop: [u8; 16], ifc_id: Option<usize>, kind: Kind) -> Result<()> {
     let v4 = v4_of(&target).is_some();
+    let mut added = false;
+    {
+        let node = LockNode::new();
+        let mut g = ROUTES.lock(&node);
+        if let Some(r) = g.routes.iter_mut().find(|r| r.target == target && r.mask == mask) {
+            r.refs = r.refs.saturating_add(1);
+            if r.ifc_id.is_none() {
+                r.ifc_id = ifc_id;
+            }
+        } else {
+            // ipifc's v4addroute/v6addroute pass the static "ifc " tag
+            // (ipifc.c:61), never the routewrite fd's tag.
+            g.routes.push(Route { target, mask, nexthop, v4, ifc_id, kind, tag: *b"ifc ", refs: 1 });
+            added = true;
+        }
+    }
+    if added && is_default(&target, &mask) {
+        mirror_default_add(&nexthop)?;
+    }
+    Ok(())
+}
+
+/// An interface route (ipifc's local/self entries): refcounted.
+pub(crate) fn add(target: [u8; 16], mask: [u8; 16], nexthop: [u8; 16], ifc_id: Option<usize>) -> Result<()> {
+    add_ref(target, mask, nexthop, ifc_id, Kind::Uni)
+}
+
+/// A self-cache host route (addselfcache's Runi/Rbcast/Rmulti arm).
+pub(crate) fn add_self(target: [u8; 16], mask: [u8; 16], nexthop: [u8; 16], ifc_id: Option<usize>, kind: Kind) -> Result<()> {
+    add_ref(target, mask, nexthop, ifc_id, kind)
+}
+
+/// The routewrite `add` (replace on the same target+mask; the donor's
+/// v4addroute/v6addroute shape; an all-ones v4 mask is Rbcast, everything
+/// else is the version-only type 0).
+fn add_plain(target: [u8; 16], mask: [u8; 16], nexthop: [u8; 16]) -> Result<()> {
+    let v4 = v4_of(&target).is_some();
+    let allones = v4 && {
+        let v4mapped = v4prefix_of(&[255, 255, 255, 255]);
+        mask == v4mapped || mask == [0xff; 16]
+    };
+    let kind = if allones { Kind::Bcast } else { Kind::Plain };
     {
         let node = LockNode::new();
         let mut g = ROUTES.lock(&node);
         let tag = g.tag;
         g.routes.retain(|r| !(r.target == target && r.mask == mask));
-        g.routes.push(Route { target, mask, nexthop, v4, ifc, uni: true, tag });
+        g.routes.push(Route { target, mask, nexthop, v4, ifc_id: None, kind, tag, refs: 1 });
     }
     if is_default(&target, &mask) {
         mirror_default_add(&nexthop)?;
@@ -183,15 +242,38 @@ pub(crate) fn add(target: [u8; 16], mask: [u8; 16], nexthop: [u8; 16], ifc: bool
     Ok(())
 }
 
-/// The route remove (routewrite's remove arm).
+/// The route remove (routewrite's remove arm: force, no refcount).
 pub(crate) fn remove(target: [u8; 16], mask: [u8; 16]) {
     let was_default_v4 = is_default(&target, &mask) && v4_of(&target).is_some();
+    let removed = {
+        let node = LockNode::new();
+        let mut g = ROUTES.lock(&node);
+        let before = g.routes.len();
+        g.routes.retain(|r| !(r.target == target && r.mask == mask));
+        g.routes.len() != before
+    };
+    if removed && is_default(&target, &mask) {
+        mirror_default_remove(was_default_v4);
+    }
+}
+
+/// The interface remove (ipifcremlifc/addselfcache's refcount arm).
+pub(crate) fn remove_ref(target: [u8; 16], mask: [u8; 16]) {
+    let was_default_v4 = is_default(&target, &mask) && v4_of(&target).is_some();
+    let mut last = false;
     {
         let node = LockNode::new();
         let mut g = ROUTES.lock(&node);
-        g.routes.retain(|r| !(r.target == target && r.mask == mask));
+        if let Some(pos) = g.routes.iter().position(|r| r.target == target && r.mask == mask) {
+            if g.routes[pos].refs > 1 {
+                g.routes[pos].refs -= 1;
+            } else {
+                g.routes.remove(pos);
+                last = true;
+            }
+        }
     }
-    if is_default(&target, &mask) {
+    if last && is_default(&target, &mask) {
         mirror_default_remove(was_default_v4);
     }
 }
@@ -233,7 +315,9 @@ pub(crate) fn replay_default_routes() {
 
 /// The read content (contract §2): one line per route,
 /// `"%-15I %-4M %-15I %4.4s %4.4s %3s\n"` (target mask nexthop flags tag
-/// ifc).
+/// ifc).  The flags string is the donor's 4-byte routetype buffer; the
+/// ifc column is `%3s` — RIGHT-aligned, `"  -"` for a route with no
+/// interface.
 pub(crate) fn content() -> Vec<u8> {
     let node = LockNode::new();
     let g = ROUTES.lock(&node);
@@ -245,27 +329,44 @@ pub(crate) fn content() -> Vec<u8> {
         out.push(b' ');
         out.extend_from_slice(&pad_right(&format_ip(&r.nexthop), 15));
         out.push(b' ');
-        // The flags (routetype): version char + i + u/b/m/p.
-        let mut flags = Vec::new();
-        flags.push(if r.v4 { b'4' } else { b'6' });
-        if r.ifc {
-            flags.push(b'i');
+        // routetype writes four bytes: version, i, u/b/m, then p/space.
+        let mut flags = [b' '; 4];
+        flags[0] = if r.v4 { b'4' } else { b'6' };
+        let mut at = 1;
+        if r.ifc_id.is_some() {
+            flags[at] = b'i';
+            at += 1;
         }
-        if r.uni {
-            flags.push(b'u');
-        }
-        out.extend_from_slice(&pad_right(&flags, 4));
+        flags[at] = match r.kind {
+            Kind::Uni => b'u',
+            Kind::Bcast => b'b',
+            Kind::Multi => b'm',
+            Kind::Plain => b' ',
+        };
+        out.extend_from_slice(&flags);
         out.push(b' ');
         out.extend_from_slice(&pad_right(&r.tag, 4));
         out.push(b' ');
-        let ifc = if r.ifc { b"loopback0".as_ref() } else { b"".as_ref() };
-        out.extend_from_slice(&pad_right(ifc, 3));
+        let ifc: Vec<u8> = match r.ifc_id {
+            Some(id) => super::proto::dec(id as u64),
+            None => b"-".to_vec(),
+        };
+        out.extend_from_slice(&pad_left(&ifc, 3));
         out.push(b'\n');
     }
     out
 }
 
-/// The write verbs (contract §2): `flush` / `tag <string>` /
+/// Has any default route of the family survived the flush?
+fn has_default(v4: bool) -> bool {
+    let node = LockNode::new();
+    let g = ROUTES.lock(&node);
+    g.routes
+        .iter()
+        .any(|r| is_default(&r.target, &r.mask) && r.v4 == v4)
+}
+
+/// The write verbs (contract §2): `flush [tag]` / `tag <string>` /
 /// `add <target> <mask> <nexthop>` / `remove <target> <mask>` /
 /// `route <target>` (the console-print debug aid — longest-match now,
 /// matching the donor's lookup).
@@ -281,31 +382,40 @@ pub(crate) fn ctl(buf: &[u8]) -> Result<u64> {
     }
     match fields[0] {
         b"flush" => {
-            let had_v4 = {
-                let node = LockNode::new();
-                let g = ROUTES.lock(&node);
-                g.routes.iter().any(|r| is_default(&r.target, &r.mask) && r.v4)
-            };
-            let had_v6 = {
-                let node = LockNode::new();
-                let g = ROUTES.lock(&node);
-                g.routes.iter().any(|r| is_default(&r.target, &r.mask) && !r.v4)
-            };
+            // A tag argument restricts the flush to its 4-char prefix;
+            // Rifc routes always survive (routeflush's (r->type&Rifc)==0
+            // arm).  The smoltcp default mirror leaves with its route.
+            let tag: Option<[u8; 4]> = fields.get(1).map(|s| {
+                let mut t = [b' '; 4];
+                let m = s.len().min(4);
+                t[..m].copy_from_slice(&s[..m]);
+                t
+            });
+            let had_v4 = has_default(true);
+            let had_v6 = has_default(false);
             {
                 let node = LockNode::new();
-                ROUTES.lock(&node).routes.clear();
+                let mut g = ROUTES.lock(&node);
+                g.routes.retain(|r| {
+                    if r.ifc_id.is_some() {
+                        return true;
+                    }
+                    match tag {
+                        None => false,
+                        Some(t) => r.tag != t,
+                    }
+                });
             }
-            // Flush mirrors the defaults out too.
-            if had_v4 {
+            if had_v4 && !has_default(true) {
                 mirror_default_remove(true);
             }
-            if had_v6 {
+            if had_v6 && !has_default(false) {
                 mirror_default_remove(false);
             }
             Ok(n as u64)
         }
         b"tag" => {
-            if fields.len() != 2 {
+            if fields.len() < 2 {
                 return Err("bad arg in system call");
             }
             let mut tag = *b"    ";
@@ -316,17 +426,17 @@ pub(crate) fn ctl(buf: &[u8]) -> Result<u64> {
             Ok(n as u64)
         }
         b"add" => {
-            if fields.len() != 4 {
+            if fields.len() < 4 {
                 return Err("bad arg in system call");
             }
             let target = parse_ip(fields[1]).ok_or("bad ip address syntax")?;
             let mask = parse_ipmask(fields[2]).ok_or("bad ip address syntax")?;
             let nexthop = parse_ip(fields[3]).ok_or("bad ip address syntax")?;
-            add(target, mask, nexthop, false)?;
+            add_plain(target, mask, nexthop)?;
             Ok(n as u64)
         }
         b"remove" => {
-            if fields.len() != 3 {
+            if fields.len() < 3 {
                 return Err("bad arg in system call");
             }
             let target = parse_ip(fields[1]).ok_or("bad ip address syntax")?;
@@ -335,7 +445,7 @@ pub(crate) fn ctl(buf: &[u8]) -> Result<u64> {
             Ok(n as u64)
         }
         b"route" => {
-            if fields.len() != 2 {
+            if fields.len() < 2 {
                 return Err("bad arg in system call");
             }
             let target = parse_ip(fields[1]).ok_or("bad ip address syntax")?;
@@ -366,5 +476,15 @@ fn pad_right(s: &[u8], width: usize) -> Vec<u8> {
     while out.len() < width {
         out.push(b' ');
     }
+    out
+}
+
+fn pad_left(s: &[u8], width: usize) -> Vec<u8> {
+    // C's `%3s`: right-justified.
+    let mut out = Vec::new();
+    while out.len() + s.len() < width {
+        out.push(b' ');
+    }
+    out.extend_from_slice(s);
     out
 }

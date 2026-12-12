@@ -165,16 +165,22 @@ const PROTO_FILES: [(&[u8], u64, u32); 2] = [(b"clone", QCLONE, 0o666), (b"stats
 // TABLES/STACK — its readers/writers take it alone).
 // ---------------------------------------------------------------------------
 
+/// The routetype class of a self-table entry (Runi / Rbcast / Rmulti —
+/// the flags ipself carries into ipselftab's %4.4s column).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SelKind {
+    Uni,
+    Bcast,
+    Multi,
+}
+
 /// One self-table entry (the donor's Ipself): the address + its flags
-/// (Runi / Rbcast per ipifcadd's family) + the IMPLIER count (WR-05):
-/// the v4 broadcast/network self-cache entries are SHARED by every lifc
-/// on a subnet (add collapses duplicates), so a remove must drop the
-/// entry only when its last implier goes — an unconditional delete
-/// stripped the broadcast self-recognition entries a surviving lifc
-/// still needed.
+/// (Runi / Rbcast / Rmulti per ipifcadd's family) + the link count (one
+/// per lifc/membership implying it — WR-05's shared v4 broadcast/network
+/// entries; the last remove drops the entry).
 struct SelfEntry {
     addr: [u8; 16],
-    bcast: bool,
+    kind: SelKind,
     refs: u32,
 }
 
@@ -201,17 +207,17 @@ static FS: Lock<FsState> = Lock::new(
 
 // The self-table mutators/accessors (ipifc.rs's add/remove call these).
 
-pub(crate) fn selftab_add(addr: [u8; 16], bcast: bool) {
+pub(crate) fn selftab_add(addr: [u8; 16], kind: SelKind) {
     let node = LockNode::new();
     let mut g = FS.lock(&node);
     if let Some(e) = g.selftab.iter_mut().find(|e| e.addr == addr) {
-        e.refs += 1; // the donor's exists check (addselfcache) — now the share count
+        e.refs += 1; // the donor's exists check (addselfcache) — the link count
         return;
     }
     if addr == IP_NOADDR || addr == v4prefix_of(&[0, 0, 0, 0]) {
         g.acceptall = true; // addselfcache's null-address side effect
     }
-    g.selftab.push(SelfEntry { addr, bcast, refs: 1 });
+    g.selftab.push(SelfEntry { addr, kind, refs: 1 });
 }
 
 pub(crate) fn selftab_remove(addr: [u8; 16]) {
@@ -281,13 +287,61 @@ pub(crate) fn mask_ip(a: &[u8; 16], mask: &[u8; 16]) -> [u8; 16] {
     out
 }
 
-/// The donor's atoi (leading decimal digits; garbage/empty → 0).
+/// libc atol (strtol base 0's shape): leading space/tab, an optional
+/// sign, then 0x/0X hex, a leading-zero octal form, or decimal.  This is
+/// the donor's `atoi` — the ctl verbs (ttl/tos/ports/keepalive/mtu/ra6)
+/// all reach it, so `0x40` and `010` mean what they mean in the C.
+pub(crate) fn atol(s: &[u8]) -> i64 {
+    let mut i = 0;
+    while i < s.len() && (s[i] == b' ' || s[i] == b'\t') {
+        i += 1;
+    }
+    let mut neg = false;
+    if i < s.len() && (s[i] == b'-' || s[i] == b'+') {
+        neg = s[i] == b'-';
+        i += 1;
+        while i < s.len() && (s[i] == b' ' || s[i] == b'\t') {
+            i += 1;
+        }
+    }
+    let mut n: i64 = 0;
+    let hex = i + 1 < s.len() && s[i] == b'0' && (s[i + 1] == b'x' || s[i + 1] == b'X');
+    if hex {
+        i += 2;
+        while i < s.len() {
+            let d = match s[i] {
+                b'0'..=b'9' => s[i] - b'0',
+                b'a'..=b'f' => s[i] - b'a' + 10,
+                b'A'..=b'F' => s[i] - b'A' + 10,
+                _ => break,
+            };
+            n = n.wrapping_mul(16).wrapping_add(i64::from(d));
+            i += 1;
+        }
+    } else if i + 1 < s.len() && s[i] == b'0' {
+        while i < s.len() && (b'0'..=b'7').contains(&s[i]) {
+            n = n.wrapping_mul(8).wrapping_add(i64::from(s[i] - b'0'));
+            i += 1;
+        }
+    } else {
+        while i < s.len() && s[i].is_ascii_digit() {
+            n = n.wrapping_mul(10).wrapping_add(i64::from(s[i] - b'0'));
+            i += 1;
+        }
+    }
+    if neg { n.wrapping_neg() } else { n }
+}
+
+/// The donor's atoi (libc's atol narrowed to the int callers store).
 pub(crate) fn atoi(s: &[u8]) -> u32 {
+    atol(s) as u32
+}
+
+/// A strict decimal IP component (parseip's v4 path validates the digits
+/// before folding; libc atol's base prefixes do not apply there).
+fn dec_component(s: &[u8]) -> u32 {
     let mut v: u32 = 0;
     for &b in s {
-        if !b.is_ascii_digit() {
-            break;
-        }
         v = v.saturating_mul(10).saturating_add(u32::from(b - b'0'));
     }
     v
@@ -308,7 +362,7 @@ pub(crate) fn parse_ip(s: &[u8]) -> Option<[u8; 16]> {
         if comp.is_empty() || comp.len() > 10 || !comp.iter().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        parts.push(atoi(comp));
+        parts.push(dec_component(comp));
     }
     if parts.is_empty() || parts.len() > 4 {
         return None;
@@ -470,10 +524,8 @@ pub(crate) fn parse_ipmask(s: &[u8]) -> Option<[u8; 16]> {
     // A leading '/' → a prefix length (v6 form); the donor's
     // parseipmask also accepts the dotted form.
     if s.first() == Some(&b'/') {
-        let n = atoi(&s[1..]) as usize;
-        if n > 128 {
-            return None;
-        }
+        // parseipmask clamps the numeric prefix: < 0 → 0, > 128 → 128.
+        let n = atol(&s[1..]).clamp(0, 128) as usize;
         let mut out = [0u8; 16];
         for i in 0..n {
             out[i / 8] |= 0x80 >> (i % 8);
@@ -719,7 +771,9 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
             }
         }
         QNDB => {
-            if access == crate::dat::OWRITE && mode & crate::dat::OTRUNC != 0 {
+            // ipopen tests the raw OWRITE|OTRUNC bits (OWRITE, or OEXEC's
+            // 3, carries bit 0; ORDWR alone does not).
+            if mode & crate::dat::OWRITE != 0 && mode & crate::dat::OTRUNC != 0 {
                 let node = LockNode::new();
                 let mut g = FS.lock(&node);
                 g.ndb.clear();
@@ -961,10 +1015,43 @@ pub fn close(c: &Chan) {
 // libc's statcheck walks four; convM2D.c)
 // ---------------------------------------------------------------------------
 
-/// One stat(5) wire record (the devcons/devether shape; uid/gid/muid
-/// glenda).  Returns the byte count (the convD2M contract).
+/// The stat owner for a qid: the donor's devdir fills uid = muid = the
+/// entry's owner (network for the stack's own files, the cloner for a
+/// conv) and gid = eve.  r9's single-user collapse makes every live conv
+/// owner glenda; a closed-but-allocated conv is back to network
+/// (closeconv's reset), which the conv's inuse count names exactly.
+fn stat_owner_uid(qid_path: u64) -> &'static [u8] {
+    match qtype(qid_path) {
+        QCONVDIR | QCTL | QDATA | QERR | QLISTEN | QLOCAL | QREMOTE | QSTATUS | QSNOOP => {
+            let Some(p) = Proto::from_index(qproto(qid_path)) else {
+                return b"network";
+            };
+            let id = qconv(qid_path) as usize;
+            if id >= conv::NCONV {
+                return b"network";
+            }
+            let node = LockNode::new();
+            let t = conv::TABLES.lock(&node);
+            if t.table(p)[id].inuse > 0 { b"glenda" } else { b"network" }
+        }
+        _ => b"network",
+    }
+}
+
+/// The exact stat record size for `name` at `qid_path` (the listing
+/// buffer's reservation; "network" is one byte longer than "glenda", so
+/// a fixed 3*(2+6) under-reserves the stack's own entries).
+fn stat_record_need(name: &[u8], qid_path: u64) -> usize {
+    let owner = stat_owner_uid(qid_path);
+    41 + (2 + name.len()) + (2 + owner.len()) + (2 + 6) + (2 + owner.len())
+}
+
+/// One stat(5) wire record (the devcons/devether shape; uid = muid = the
+/// entry's owner, gid = glenda).  Returns the byte count (the convD2M
+/// contract).
 fn write_stat_record(sb: &mut [u8], name: &[u8], qid_path: u64, vers: u32, typ: u8, mode: u32, length: u64) -> Result<u64> {
-    let need = 41 + (2 + name.len()) + 3 * (2 + 6);
+    let owner = stat_owner_uid(qid_path);
+    let need = stat_record_need(name, qid_path);
     if sb.len() < need {
         return Err("devip: stat buffer too small");
     }
@@ -979,9 +1066,9 @@ fn write_stat_record(sb: &mut [u8], name: &[u8], qid_path: u64, vers: u32, typ: 
     w.u32(0); // mtime
     w.u64(length);
     w.string(name);
-    w.string(b"glenda");
-    w.string(b"glenda");
-    w.string(b"glenda"); // muid — the fourth string statcheck walks
+    w.string(owner); // uid
+    w.string(b"glenda"); // gid — devdir's eve
+    w.string(owner); // muid — the fourth string statcheck walks
     Ok(w.finish())
 }
 
@@ -995,28 +1082,33 @@ fn conv_file_mode(p: Proto, id: usize, tag: u64) -> (u32, u64) {
     match tag {
         QCTL | QLISTEN => (c.perm, 0),
         QDATA => {
-            // ip3gen's live qlen: the socket's queued RX bytes (0 for a
-            // socket-less conv).  TABLES → STACK nesting (conv.rs's
-            // documented order).
-            let n = match c.sock {
-                Some(h) => {
-                    let sel = c.sel;
-                    let node = LockNode::new();
-                    let g = stack::STACK.lock(&node);
-                    match g.core_ref(sel) {
-                        Some(core) => match p {
-                            Proto::Icmp => core.sockets.get::<smoltcp::socket::icmp::Socket>(h).recv_queue() as u64,
-                            Proto::Tcp => core.sockets.get::<smoltcp::socket::tcp::Socket>(h).recv_queue() as u64,
-                            _ => 0,
-                        },
-                        None => 0,
-                    }
+            // ip3gen's live qlen(c->rq): the conv's receive queue.  A
+            // spawned udp conv's queue is devip-side (dataq); a direct
+            // udp conv's is its socket (headers mode included).
+            let mut n: u64 = 0;
+            let direct = p != Proto::Udp || c.announcer.is_none() || c.headers == 7;
+            if direct && let Some(h) = c.sock {
+                let sel = c.sel;
+                let node = LockNode::new();
+                let g = stack::STACK.lock(&node);
+                if let Some(core) = g.core_ref(sel) {
+                    n = match p {
+                        Proto::Icmp | Proto::Icmp6 => {
+                            core.sockets.get::<smoltcp::socket::icmp::Socket>(h).recv_queue() as u64
+                        }
+                        Proto::Tcp => core.sockets.get::<smoltcp::socket::tcp::Socket>(h).recv_queue() as u64,
+                        Proto::Udp => core.sockets.get::<smoltcp::socket::udp::Socket>(h).recv_queue() as u64,
+                        Proto::Ipifc => 0,
+                    };
                 }
-                None => 0,
-            };
+            }
+            if p == Proto::Udp {
+                n += c.dataq.iter().map(|m| m.len() as u64).sum::<u64>();
+            }
             (c.perm, n)
         }
-        QERR => (c.perm, c.errq.len() as u64),
+        // qlen(c->eq) is bytes, not the message count.
+        QERR => (c.perm, c.errq.iter().map(|m| m.len() as u64).sum()),
         QSNOOP => (0o400, 0),
         _ => (0o444, 0),
     }
@@ -1031,7 +1123,9 @@ fn record_for(sb: &mut [u8], name: &[u8], qid_path: u64, typ: u8) -> Result<u64>
         match qtype(qid_path) {
             QCLONE => (0o666, 0, 0),
             QSTATS => (0o444, 0, 0),
-            QARP => (0o664, arp_content_len() as u64, 0),
+            // ip1gen leaves arp's length 0 (only ndb carries a live
+            // strlen); the table content is the read's business.
+            QARP => (0o664, 0, 0),
             QNDB => {
                 let node = LockNode::new();
                 let g = FS.lock(&node);
@@ -1092,7 +1186,7 @@ fn dir_listing(c: &Chan) -> Result<Vec<u8>> {
         ($name:expr, $qid:expr, $typ:expr) => {{
             let name: &[u8] = $name;
             let start = listing.len();
-            listing.resize(start + 41 + (2 + name.len()) + 3 * (2 + 6), 0);
+            listing.resize(start + stat_record_need(name, $qid), 0);
             record_for(&mut listing[start..], name, $qid, $typ)?;
         }};
     }
@@ -1342,10 +1436,6 @@ pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
 // gate + flush/add/del (NCACHE=256, LRU, no timeout).
 // ---------------------------------------------------------------------------
 
-fn arp_content_len() -> usize {
-    arp::content_len()
-}
-
 /// The iproute read/write (contract §2): the route forest lives in
 /// route.rs (08-05 — longest-match lookup, the five verbs, the smoltcp
 /// default-route mirror).
@@ -1362,12 +1452,18 @@ fn selftab_content() -> Vec<u8> {
     for e in &g.selftab {
         out.extend_from_slice(&pad_right(&format_ip(&e.addr), 44));
         out.push(b' ');
-        out.extend_from_slice(&pad_left(&proto::dec(1), 2));
+        // %2.2d — the number of links (lifcs/memberships) implying it.
+        out.extend_from_slice(&pad_left(&proto::dec(u64::from(e.refs)), 2));
         out.push(b' ');
-        // routetype(Runi|Rbcast): no Rv4 bit → '6'; then 'u' or 'b'.
-        let mut flags = Vec::new();
-        flags.push(b'6');
-        flags.push(if e.bcast { b'b' } else { b'u' });
+        // routetype(Runi|Rbcast|Rmulti): no Rv4 bit → '6', then u/b/m.
+        let flags = [
+            b'6',
+            match e.kind {
+                SelKind::Uni => b'u',
+                SelKind::Bcast => b'b',
+                SelKind::Multi => b'm',
+            },
+        ];
         out.extend_from_slice(&pad_right(&flags, 4));
         out.push(b'\n');
     }
@@ -1391,13 +1487,16 @@ fn ndb_write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
     if off + n >= 1024 {
         return Err("i/o error");
     }
-    // Grow-or-write at the offset (append-at-offset semantics; the
-    // buffer is length-tracked, not NUL-padded, with the content cap
-    // at 1024).
-    if g.ndb.len() < off + n {
-        g.ndb.resize(off + n, 0);
+    // memmove at the offset then f->ndb[off+n] = 0: the write cuts any
+    // tail past off+n and an embedded NUL cuts at itself (strlen is the
+    // buffer's length here — reads and later writes follow the donor's
+    // NUL-terminated string, never the stale bytes behind it).
+    let mut next = g.ndb[..off].to_vec();
+    next.extend_from_slice(buf);
+    if let Some(z) = next.iter().position(|&b| b == 0) {
+        next.truncate(z);
     }
-    g.ndb[off..off + n].copy_from_slice(buf);
+    g.ndb = next;
     g.ndbvers += 1;
     if offset == u64::MAX {
         c.offset += n as u64;

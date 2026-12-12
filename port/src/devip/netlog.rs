@@ -230,12 +230,18 @@ pub(crate) fn ctl(buf: &[u8]) -> Result<u64> {
             Ok(n as u64)
         }
         b"only" => {
-            let addr = parse_ip(fields[1]);
+            // parseip's failure and the unspecified address both clear
+            // the restriction (netlogctl compares against IPnoaddr).
+            let addr = parse_ip(fields[1]).filter(|a| a != &super::IP_NOADDR);
             let node = LockNode::new();
             NETLOG.lock(&node).only = addr;
             Ok(n as u64)
         }
-        _ => Err("too few arguments for netlog control message"),
+        // lookupcmd's error text is `unknown control message "<verb> ..."`
+        // — dynamic in the donor; the port error ABI is &'static str, so
+        // the static prefix is the honest mapping (the cmderror tail is
+        // recorded in the parity inventory).
+        _ => Err("unknown control message"),
     }
 }
 
