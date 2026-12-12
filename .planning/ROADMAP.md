@@ -492,4 +492,4 @@ Phases execute in numeric order: 1 → 2 → 3 → … → 16 (decimal insertion
 | 15. Guide Phase 8 - Self-Hosting Toolchain | v4.0 | 0/TBD | Not started | - |
 | 16. Final - Harvey Retirement | v4.0 | 0/TBD | Not started | - |
 | Track M. Mobile Terminal (`r9term` Android) & Mesh Enrollment | Parallel | 0/TBD | Ready to run in parallel (specs aligned 2026-12-11; Android client, `cert::verify_chain` & `domctl invite` unblocked now by Phase 6 Wave 1) | - |
-| Track R. Sovereign RBAC / Stacked ACLs & `roads` Federation | Parallel | 0/TBD | In progress (`r9-rbac` evaluator/`R9RBAC01` wire + `domctl rbac` CST/compiler/CLI landed 2026-12-11 with seven host gates; `roads`/`roadssrv` next; Fossil enforcement wires into Phase 13) | - |
+| Track R. Sovereign RBAC / Stacked ACLs & `roads` Federation | Parallel | 0/TBD | In progress (`r9-rbac`, `domctl rbac`, `r9-roads` provider/CRL verifier and `roadssrv` wire/PENDING_POP/pairwise/CRL/single-operator core landed 2026-12-11; FROST, 9P VFS and `exportfs` integration next; Fossil enforcement wires into Phase 13) | - |
