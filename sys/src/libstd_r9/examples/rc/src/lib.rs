@@ -27,5 +27,6 @@
 // The core is safe code; the shell's process wiring is the thin half.
 #![forbid(unsafe_code)]
 
+pub mod ast;
 pub mod lex;
 pub mod token;

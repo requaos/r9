@@ -1,0 +1,32 @@
+# 11-08 RED — the pins written before their implementations
+
+The tasks' stubs raise `todo!()`, so every pin below is a real failure of the
+pin, not a compile error of the test.  Green runs follow each task.
+
+## Task 1 — the AST and the printer (stubs: todo!())
+
+$ nix develop -c cargo test --lib --manifest-path sys/src/libstd_r9/examples/rc/Cargo.toml
+
+failures:
+thread 'ast::tests::a_backquote_prints_its_split_and_its_brace' (97107645) panicked at src/ast.rs:331:5:
+thread 'ast::tests::a_brace_and_a_paren_print_their_sequences' (97107645) panicked at src/ast.rs:331:5:
+thread 'ast::tests::a_concat_prints_between_carets' (97107645) panicked at src/ast.rs:331:5:
+thread 'ast::tests::a_fn_prints_its_name_and_its_body_or_its_absence' (97107645) panicked at src/ast.rs:331:5:
+thread 'ast::tests::a_list_prints_in_parens' (97107645) panicked at src/ast.rs:331:5:
+thread 'ast::tests::a_literal_is_deglobbed_and_left_unquoted' (97107645) panicked at src/ast.rs:331:5:
+thread 'ast::tests::a_match_prints_its_subject_and_patterns' (97107645) panicked at src/ast.rs:331:5:
+thread 'ast::tests::a_name_is_quoted_only_when_it_is_not_one_idchr_run' (97107645) panicked at src/ast.rs:331:5:
+thread 'ast::tests::a_pipefd_word_prints_its_direction_and_brace' (97107645) panicked at src/ast.rs:331:5:
+thread 'ast::tests::a_quoted_word_keeps_its_quote' (97107645) panicked at src/ast.rs:331:5:
+thread 'ast::tests::a_redirection_command_prints_its_redirection_then_its_body' (97107645) panicked at src/ast.rs:331:5:
+thread 'ast::tests::a_sequence_prints_with_semicolons' (97107645) panicked at src/ast.rs:331:5:
+thread 'ast::tests::a_simple_prints_its_words_and_redirections' (97107645) panicked at src/ast.rs:331:5:
+thread 'ast::tests::a_subscript_prints_its_ranges' (97107645) panicked at src/ast.rs:331:5:
+thread 'ast::tests::a_switch_prints_its_cases' (97107645) panicked at src/ast.rs:331:5:
+thread 'ast::tests::an_assign_prints_its_value_as_a_word' (97107645) panicked at src/ast.rs:331:5:
+thread 'ast::tests::the_checker_cases_print_their_shapes' (97107645) panicked at src/ast.rs:331:5:
+thread 'ast::tests::the_control_forms_print_as_the_donor_reads_them' (97107645) panicked at src/ast.rs:331:5:
+thread 'ast::tests::the_empty_command_prints_nothing' (97107645) panicked at src/ast.rs:331:5:
+thread 'ast::tests::the_general_dollar_forms_print_their_word' (97107645) panicked at src/ast.rs:331:5:
+thread 'ast::tests::the_operators_print_as_the_donor_spells_them' (97107645) panicked at src/ast.rs:331:5:
+test result: FAILED. 31 passed; 21 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

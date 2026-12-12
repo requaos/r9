@@ -1,0 +1,735 @@
+//! The AST — `rc.h`'s `tree` without the parse-stack scaffolding — and its
+//! printer.
+//!
+//! `syn.y` builds one tree per command; the shapes that matter to the
+//! interpreter are here as data: [`WordExpr`] is the donor's word subtree
+//! (`WORD`, `$`, `$#`, `$"`, `SUB`, `^`, `` ` ``, `PAREN`), and [`Ast`] is
+//! the command tree (`SIMPLE`, `ARGLIST`, `BRACE`, `PCMD`, `IF`, …).
+//! Nothing here holds a process, a descriptor or a closure: 11-09's
+//! `expand` and 11-10's interpreter walk it, and [`print`] renders it.
+//!
+//! Three shapes differ from `rc.h`'s tree, deliberately:
+//!
+//! - the donor writes a sequence as a right-nested `;` tree and a word
+//!   list as a right-nested `WORDS` tree; here a sequence is a `Vec` in
+//!   [`Ast::Brace`], [`Ast::Paren`] and the parser's line, and a word
+//!   list is the `Vec<WordExpr>` in the node that carries it
+//!   (`Match::patterns`, `For::in_words`, `Switch::cases`,
+//!   `Subscript::ranges`).  There is no `Ast::Words`: no rc command is a
+//!   bare word list.
+//! - the donor's `PIPEFD` word node is [`WordExpr::PipeFd`], beside
+//!   [`WordExpr::Backquote`]: both are words whose value comes from
+//!   running a subtree (`syn.y:86-89`, `comword: REDIR brace`).
+//! - a command may be empty (`cmd: /* empty */`, `syn.y:41`); the donor
+//!   spells that as a null `tree *`, here it is [`Ast::Empty`], the
+//!   no-op command.
+//!
+//! The printer exists for `whatis` and the `fn#` environment value
+//! (`code.c`'s `Xfn` stores `fnstr(c1)`, `code.c:65-80`).  The donor
+//! stores `pcmd`'s text in every `SIMPLE` node (`tree.c:105-125`) and
+//! `pcmd` re-renders it; this printer renders an *equivalent* rc source,
+//! not the bytes the user typed: `pcmd` prints a here document's temp
+//! file name (`pcmd.c:111-120`), a literal is deglobbed and rendered
+//! unquoted, and a prefix assignment's command is grouped in a brace
+//! because the AST has no sequence node between them.  `parse.rs` pins
+//! the equality by parsing the printed text back, so no gate pins
+//! function source text byte for byte.
+
+use std::borrow::Cow;
+
+use r9_cmdlib::quote_rc_bytes;
+
+use crate::lex::GLOB;
+
+/// One element of a `$name(m-n)` subscript list (`exec.c:758-807`).
+/// `m-`'s open end is `to: None`; a bare `m` is `from: m, to: Some(m)`.
+/// One-based, as the donor's `subwords` counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubscriptRange {
+    /// The first element, one-based.
+    pub from: usize,
+    /// The last element, one-based; `None` runs to the list's end.
+    pub to: Option<usize>,
+}
+
+/// The direction of a `<{cmd}` / `>{cmd}` pipe-fd word (`exec.c:150-205`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipeDir {
+    /// `<{cmd}`: the main command reads the brace's output.
+    Read,
+    /// `>{cmd}`: the brace reads the main command's output.
+    Write,
+}
+
+/// A word — `rc.h`'s word subtree, the donor's `tree` in word position.
+///
+/// A word is not a byte string: `$name` is a variable's list, `$#name` a
+/// count, `$"name` a join, `$name(...)` a subscript, `^` a pairwise
+/// concatenation, a backquote the output of a command split into words,
+/// and a parenthesised list a list, all of which expand to lists at
+/// execution time (`exec.c`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WordExpr {
+    /// `WORD`: unquoted bytes, with the lexer's glob marks (`\001`)
+    /// still in place.
+    Literal(Vec<u8>),
+    /// `'...'`: quoted bytes, no expansion and no glob marks.
+    Quoted(Vec<u8>),
+    /// `$name` (`Xdol`, `exec.c:673-699`), the name deglobbed.
+    Var(Vec<u8>),
+    /// `$#name` (`Xcount`, `exec.c:809-840`).
+    Count(Vec<u8>),
+    /// `$"name` (`Xqdol`, `exec.c:701-740`).
+    QJoin(Vec<u8>),
+    /// `$word` where `word` is not a plain name: the donor expands the
+    /// word and requires one element before it looks the name up
+    /// (`Xdol`).  `$$i` and `$'a.b'`'s general form.
+    VarOf(Box<WordExpr>),
+    /// `$#word` where `word` is not a plain name (`Xcount`).
+    CountOf(Box<WordExpr>),
+    /// `$"word` where `word` is not a plain name (`Xqdol`).
+    QJoinOf(Box<WordExpr>),
+    /// `$name(m-n …)` (`Xsub`, `exec.c:758-807`).
+    Subscript {
+        /// The name, a word because `$` takes a word (`syn.y:82`).
+        name: Box<WordExpr>,
+        /// The ranges, in source order.
+        ranges: Vec<SubscriptRange>,
+    },
+    /// `^` (`Xconc`, `exec.c:602-639`), left-flattened.
+    Concat(Vec<WordExpr>),
+    /// `` `word {cmd} `` (`Xbackq`, `havefork.c:77-152`): a brace
+    /// command's output split on `split` (the lexer's `` `split{} ``
+    /// word), or on `$ifs` when `split` is `None`.
+    Backquote {
+        /// The literal separator set, when written.
+        split: Option<Vec<u8>>,
+        /// The brace: always an [`Ast::Brace`].
+        body: Box<Ast>,
+    },
+    /// `( words )` (`PAREN`): a parenthesised word list.
+    List(Vec<WordExpr>),
+    /// `<{cmd}` / `>{cmd}` (`PIPEFD`, `syn.y:89`): the pipe's descriptor
+    /// name, `/fd/N`, produced by running the brace.
+    PipeFd {
+        /// Which end the main command keeps.
+        dir: PipeDir,
+        /// The brace: always an [`Ast::Brace`].
+        body: Box<Ast>,
+    },
+}
+
+/// The donor's redirection kinds (`APPEND`, `WRITE`, `READ`, `HERE`,
+/// `DUPFD`, `CLOSE`, `RDWR`; `rc.h:79-85`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedirKind {
+    /// `<`
+    Read,
+    /// `>`
+    Write,
+    /// `>>`
+    Append,
+    /// `<>`
+    ReadWrite,
+    /// `>[from=fd]` and `>[fd=]` (`DUPFD` and `CLOSE`).
+    Dup {
+        /// The descriptor copied from; `0` for a close.
+        from: i32,
+        /// The `>[fd=]` close.
+        close: bool,
+    },
+    /// `<<`: the body is collected at parse time and the handle names it
+    /// (`here.c:23-41`).
+    Here {
+        /// The tag was quoted: the body is literal (`here.c:59`).
+        quoted: bool,
+        /// The sink's handle for the collected body.
+        handle: usize,
+    },
+}
+
+/// One redirection (`REDIR` and `DUP` tokens, `syn.y:39-40`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Redir {
+    /// The kind (`rtype`).
+    pub kind: RedirKind,
+    /// The descriptor the redirection uses (`fd0`).
+    pub fd0: u32,
+    /// The donor tree's second descriptor (`fd1`): a dup's source.
+    pub fd1: u32,
+    /// The file or here tag; `None` for a [`RedirKind::Dup`], which needs
+    /// no word.
+    pub target: Option<WordExpr>,
+}
+
+/// A command — the donor's tree in command position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ast {
+    /// The empty command (`cmd: /* empty */`, `syn.y:41`): a no-op.
+    Empty,
+    /// `first word … redir …` (`SIMPLE`/`ARGLIST`).
+    Simple {
+        /// The words, first word first.
+        words: Vec<WordExpr>,
+        /// The redirections written anywhere in the command; the donor
+        /// percolates them to the `SIMPLE`'s root (`tree.c:100-125`).
+        redirs: Vec<Redir>,
+    },
+    /// `first = word` (`syn.y:36`).  A prefix assignment's command is the
+    /// next element of the surrounding sequence.
+    Assign {
+        /// The name.
+        name: WordExpr,
+        /// The value.
+        value: WordExpr,
+    },
+    /// `{ body }` (`BRACE`, `syn.y:34`): grouping, no new scope.
+    Brace(Vec<Ast>),
+    /// `( body )` (`PCMD`, `syn.y:35`): a condition or a command group.
+    Paren(Vec<Ast>),
+    /// `@ cmd` (`SUBSHELL`, `syn.y:70`).
+    Subshell(Box<Ast>),
+    /// `if (cond) body` and `if not body` (`syn.y:43-45`).  The donor's
+    /// `if not` is a `NOT` node with no condition (`code.c:204-210`).
+    If {
+        /// `if not`: the body runs when the last `if` was false.
+        negated: bool,
+        /// The condition paren; `None` for `if not`.
+        cond: Option<Box<Ast>>,
+        /// The body.
+        body: Box<Ast>,
+    },
+    /// `for (name in words) body` and `for (name) body` (`syn.y:46-57`).
+    /// `in_words: None` is the implicit `$*` loop; `Some(vec![])` is
+    /// `for (name in )`, a loop over the empty set.
+    For {
+        /// The loop variable.
+        name: WordExpr,
+        /// The list, when `in` was written.
+        in_words: Option<Vec<WordExpr>>,
+        /// The body.
+        body: Box<Ast>,
+    },
+    /// `while (cond) body` (`syn.y:58-59`).
+    While {
+        /// The condition paren.
+        cond: Box<Ast>,
+        /// The body.
+        body: Box<Ast>,
+    },
+    /// `switch word { case … }` (`syn.y:60-61`, `code.c:417-466`).
+    Switch {
+        /// The subject word.
+        subject: WordExpr,
+        /// The cases, in source order: each case's patterns and body.
+        cases: Vec<(Vec<WordExpr>, Vec<Ast>)>,
+    },
+    /// `fn words` (remove) and `fn words { body }` (define)
+    /// (`syn.y:71-72`; `Xfn`/`Xdelfn`, `code.c:181-195`).
+    Fn {
+        /// The name; a list when more than one name was written.
+        name: WordExpr,
+        /// The brace body; `None` removes (`Xdelfn`).
+        body: Option<Box<Ast>>,
+    },
+    /// `~ subject patterns` (`TWIDDLE`, `syn.y:63`).
+    Match {
+        /// The subject.
+        subject: WordExpr,
+        /// The patterns.
+        patterns: Vec<WordExpr>,
+    },
+    /// `left && right` (`ANDAND`, `syn.y:64`).
+    And {
+        /// The left side.
+        left: Box<Ast>,
+        /// The right side.
+        right: Box<Ast>,
+    },
+    /// `left || right` (`OROR`, `syn.y:65`).
+    Or {
+        /// The left side.
+        left: Box<Ast>,
+        /// The right side.
+        right: Box<Ast>,
+    },
+    /// `! cmd` (`BANG`, `syn.y:69`).
+    Not(Box<Ast>),
+    /// `left | right` (`PIPE`, `syn.y:66`), with the lexer's descriptors.
+    Pipe {
+        /// The left side.
+        left: Box<Ast>,
+        /// The right side.
+        right: Box<Ast>,
+        /// The reading/writing end (`PIPE`'s `fd0`, default 1).
+        fd0: u32,
+        /// The copy's source (`PIPE`'s `fd1`, default 0).
+        fd1: u32,
+    },
+    /// `cmd &` (`syn.y:31`): async.
+    Async(Box<Ast>),
+    /// `redir cmd` (`syn.y:67`): a redirection that scopes a command.
+    Redir {
+        /// The redirection.
+        redir: Redir,
+        /// The command it scopes.
+        body: Box<Ast>,
+    },
+}
+
+/// Remove the lexer's glob marks: `GLOB*`, `GLOB?`, `GLOB[` and
+/// `GLOBGLOB` lose the mark (`glob.c`'s `deglob`; the inverse of
+/// `lex.c:362-368`).  A mark that guards no metacharacter is data.
+pub fn deglob(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == GLOB && at + 1 < bytes.len() {
+            let next = bytes[at + 1];
+            if matches!(next, b'*' | b'?' | b'[' | GLOB) {
+                out.push(next);
+                at += 2;
+                continue;
+            }
+        }
+        out.push(bytes[at]);
+        at += 1;
+    }
+    out
+}
+
+/// `a`'s text, an equivalent rc source.  The donor's `pcmd` for the
+/// tree; see the module doc for where it deliberately differs.
+pub fn print(ast: &Ast) -> Vec<u8> {
+    let mut out = Vec::new();
+    print_ast(ast, &mut out);
+    out
+}
+
+/// A sequence's text: the commands separated by `;`.  The parser's line
+/// and a brace/paren body are sequences.
+pub fn print_sequence(cmds: &[Ast]) -> Vec<u8> {
+    let mut out = Vec::new();
+    print_commands(cmds, &mut out);
+    out
+}
+
+/// One word's text.
+pub fn print_word(word: &WordExpr) -> Vec<u8> {
+    let mut out = Vec::new();
+    print_word_into(word, &mut out);
+    out
+}
+
+fn print_commands(cmds: &[Ast], out: &mut Vec<u8>) {
+    todo!()
+}
+
+fn print_ast(ast: &Ast, out: &mut Vec<u8>) {
+    let _ = ast;
+    let _ = out;
+    todo!()
+}
+
+fn print_word_into(word: &WordExpr, out: &mut Vec<u8>) {
+    let _ = word;
+    let _ = out;
+    todo!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lit(bytes: &[u8]) -> WordExpr {
+        WordExpr::Literal(bytes.to_vec())
+    }
+
+    fn quoted(bytes: &[u8]) -> WordExpr {
+        WordExpr::Quoted(bytes.to_vec())
+    }
+
+    fn simple(words: Vec<WordExpr>) -> Ast {
+        Ast::Simple { words, redirs: Vec::new() }
+    }
+
+    fn echo(args: &[&[u8]]) -> Ast {
+        let mut words = vec![lit(b"echo")];
+        words.extend(args.iter().map(|word| lit(word)));
+        simple(words)
+    }
+
+    fn brace(cmds: Vec<Ast>) -> Ast {
+        Ast::Brace(cmds)
+    }
+
+    fn word_text(word: WordExpr) -> String {
+        String::from_utf8(print_word(&word)).expect("the printer writes ascii here")
+    }
+
+    fn ast_text(ast: Ast) -> String {
+        String::from_utf8(print(&ast)).expect("the printer writes ascii here")
+    }
+
+    #[test]
+    fn a_literal_is_deglobbed_and_left_unquoted() {
+        assert_eq!(word_text(lit(b"abc")), "abc");
+        assert_eq!(word_text(lit(b"a\x01*b")), "a*b", "the glob mark is the lexer's, not the word's");
+        assert_eq!(word_text(lit(b"\x01?")), "?", "a marked metacharacter stays unquoted");
+        assert_eq!(word_text(lit(b"a\x01\x01")), "a\x01", "a literal mark is one byte");
+    }
+
+    #[test]
+    fn a_quoted_word_keeps_its_quote() {
+        assert_eq!(word_text(quoted(b"abc")), "'abc'", "a quoted word is always quoted");
+        assert_eq!(word_text(quoted(b"")), "''");
+        assert_eq!(word_text(quoted(b"it's")), "'it''s'");
+        assert_eq!(word_text(quoted(b"a b")), "'a b'");
+        assert_eq!(word_text(quoted(b"*")), "'*'", "a quoted star does not glob");
+    }
+
+    #[test]
+    fn a_name_is_quoted_only_when_it_is_not_one_idchr_run() {
+        assert_eq!(word_text(WordExpr::Var(b"x".to_vec())), "$x");
+        assert_eq!(word_text(WordExpr::Var(b"*".to_vec())), "$*");
+        assert_eq!(word_text(WordExpr::Var(b"1".to_vec())), "$1", "a numeric name is $*(n)");
+        assert_eq!(word_text(WordExpr::Var(b"a.b".to_vec())), "$'a.b'");
+        assert_eq!(word_text(WordExpr::Var(b"".to_vec())), "$''");
+        assert_eq!(word_text(WordExpr::Count(b"x".to_vec())), "$#x");
+        assert_eq!(word_text(WordExpr::QJoin(b"x".to_vec())), "$\"x");
+        assert_eq!(word_text(WordExpr::QJoin(b"a b".to_vec())), "$\"'a b'");
+    }
+
+    #[test]
+    fn the_general_dollar_forms_print_their_word() {
+        assert_eq!(word_text(WordExpr::VarOf(Box::new(WordExpr::Var(b"i".to_vec())))), "$$i");
+        assert_eq!(
+            word_text(WordExpr::CountOf(Box::new(WordExpr::QJoin(b"x".to_vec())))),
+            "$#$\"x"
+        );
+        assert_eq!(
+            word_text(WordExpr::QJoinOf(Box::new(WordExpr::List(vec![lit(b"a"), lit(b"b")])))),
+            "$\"(a b)"
+        );
+    }
+
+    #[test]
+    fn a_subscript_prints_its_ranges() {
+        let name = Box::new(lit(b"x"));
+        assert_eq!(
+            word_text(WordExpr::Subscript {
+                name: name.clone(),
+                ranges: vec![SubscriptRange { from: 2, to: Some(2) }],
+            }),
+            "$x(2)"
+        );
+        assert_eq!(
+            word_text(WordExpr::Subscript {
+                name: name.clone(),
+                ranges: vec![SubscriptRange { from: 2, to: None }],
+            }),
+            "$x(2-)"
+        );
+        assert_eq!(
+            word_text(WordExpr::Subscript {
+                name,
+                ranges: vec![
+                    SubscriptRange { from: 1, to: Some(3) },
+                    SubscriptRange { from: 5, to: Some(9) },
+                ],
+            }),
+            "$x(1-3 5-9)"
+        );
+    }
+
+    #[test]
+    fn a_concat_prints_between_carets() {
+        assert_eq!(
+            word_text(WordExpr::Concat(vec![lit(b"a"), lit(b"b"), quoted(b"c d")])),
+            "a^b^'c d'"
+        );
+    }
+
+    #[test]
+    fn a_backquote_prints_its_split_and_its_brace() {
+        let body = Box::new(brace(vec![echo(&[b"p", b"q"])]));
+        assert_eq!(word_text(WordExpr::Backquote { split: None, body: body.clone() }), "`{echo p q}");
+        assert_eq!(
+            word_text(WordExpr::Backquote { split: Some(b":".to_vec()), body }),
+            "`:{echo p q}"
+        );
+    }
+
+    #[test]
+    fn a_list_prints_in_parens() {
+        assert_eq!(word_text(WordExpr::List(Vec::new())), "()");
+        assert_eq!(
+            word_text(WordExpr::List(vec![WordExpr::Var(b"n".to_vec()), lit(b"x")])),
+            "($n x)"
+        );
+        assert_eq!(
+            word_text(WordExpr::List(vec![quoted(b"% "), quoted(b"\t")])),
+            "('% ' '\t')",
+            "the checker's prompt shape"
+        );
+    }
+
+    #[test]
+    fn a_pipefd_word_prints_its_direction_and_brace() {
+        let body = Box::new(brace(vec![echo(&[b"hi"])]));
+        assert_eq!(word_text(WordExpr::PipeFd { dir: PipeDir::Read, body: body.clone() }), "<{echo hi}");
+        assert_eq!(word_text(WordExpr::PipeFd { dir: PipeDir::Write, body }), ">{echo hi}");
+    }
+
+    #[test]
+    fn a_simple_prints_its_words_and_redirections() {
+        assert_eq!(ast_text(echo(&[b"hi"])), "echo hi");
+        let redir = Redir {
+            kind: RedirKind::Write,
+            fd0: 2,
+            fd1: 0,
+            target: Some(lit(b"file")),
+        };
+        assert_eq!(
+            ast_text(Ast::Simple { words: vec![lit(b"echo"), lit(b"hi")], redirs: vec![redir] }),
+            "echo hi >[2]file",
+            ">[2]file is a redirection whose target is a Literal"
+        );
+    }
+
+    #[test]
+    fn an_assign_prints_its_value_as_a_word() {
+        let assign = |name: &[u8], value: WordExpr| Ast::Assign {
+            name: lit(name),
+            value,
+        };
+        assert_eq!(
+            ast_text(assign(
+                b"prompt",
+                WordExpr::List(vec![quoted(b"% "), quoted(b"\t")]),
+            )),
+            "prompt=('% ' '\t')"
+        );
+        assert_eq!(
+            ast_text(assign(
+                b"path",
+                WordExpr::List(vec![lit(b"."), lit(b"/bin")]),
+            )),
+            "path=(. /bin)"
+        );
+        assert_eq!(ast_text(assign(b"n", WordExpr::List(Vec::new()))), "n=()");
+        assert_eq!(
+            ast_text(assign(b"n", WordExpr::List(vec![WordExpr::Var(b"n".to_vec()), lit(b"x")]))),
+            "n=($n x)"
+        );
+        assert_eq!(
+            ast_text(assign(b"svcportfound", WordExpr::Var(b"d".to_vec()))),
+            "svcportfound=$d"
+        );
+    }
+
+    #[test]
+    fn a_brace_and_a_paren_print_their_sequences() {
+        assert_eq!(ast_text(brace(vec![echo(&[b"a"]), echo(&[b"b"])])), "{echo a;echo b}");
+        assert_eq!(ast_text(Ast::Paren(vec![echo(&[b"a"])])), "(echo a)");
+    }
+
+    #[test]
+    fn the_control_forms_print_as_the_donor_reads_them() {
+        let cond = |cmd: Ast| Some(Box::new(Ast::Paren(vec![cmd])));
+        assert_eq!(
+            ast_text(Ast::If {
+                negated: false,
+                cond: cond(echo(&[b"a"])),
+                body: Box::new(echo(&[b"b"])),
+            }),
+            "if(echo a) echo b"
+        );
+        assert_eq!(
+            ast_text(Ast::If { negated: true, cond: None, body: Box::new(echo(&[b"b"])) }),
+            "if not echo b"
+        );
+        assert_eq!(
+            ast_text(Ast::While {
+                cond: Box::new(Ast::Paren(vec![echo(&[b"a"])])),
+                body: Box::new(echo(&[b"b"])),
+            }),
+            "while(echo a) echo b"
+        );
+        assert_eq!(
+            ast_text(Ast::For {
+                name: lit(b"i"),
+                in_words: Some(vec![lit(b"a"), lit(b"b")]),
+                body: Box::new(simple(vec![lit(b"echo"), WordExpr::Var(b"i".to_vec())])),
+            }),
+            "for(i in a b) echo $i"
+        );
+        assert_eq!(
+            ast_text(Ast::For {
+                name: lit(b"i"),
+                in_words: None,
+                body: Box::new(simple(vec![lit(b"echo"), WordExpr::Var(b"i".to_vec())])),
+            }),
+            "for(i) echo $i"
+        );
+        assert_eq!(
+            ast_text(Ast::For {
+                name: lit(b"i"),
+                in_words: Some(Vec::new()),
+                body: Box::new(echo(&[b"x"])),
+            }),
+            "for(i in ) echo x",
+            "an empty in-list is a loop over nothing, not the implicit $*"
+        );
+    }
+
+    #[test]
+    fn a_switch_prints_its_cases() {
+        let ast = Ast::Switch {
+            subject: WordExpr::Var(b"x".to_vec()),
+            cases: vec![
+                (vec![lit(b"a")], vec![echo(&[b"yes"])]),
+                (vec![lit(b"*")], vec![echo(&[b"def"])]),
+                (Vec::new(), vec![echo(&[b"none"])]),
+            ],
+        };
+        assert_eq!(ast_text(ast), "switch $x {case a;echo yes;case *;echo def;case;echo none}");
+    }
+
+    #[test]
+    fn a_fn_prints_its_name_and_its_body_or_its_absence() {
+        assert_eq!(
+            ast_text(Ast::Fn {
+                name: lit(b"f"),
+                body: Some(Box::new(brace(vec![echo(&[b"hi"])]))),
+            }),
+            "fn f {echo hi}"
+        );
+        assert_eq!(ast_text(Ast::Fn { name: lit(b"f"), body: None }), "fn f", "no body removes");
+        assert_eq!(
+            ast_text(Ast::Fn {
+                name: WordExpr::List(vec![lit(b"a"), lit(b"b")]),
+                body: Some(Box::new(brace(Vec::new()))),
+            }),
+            "fn (a b) {}",
+            "fn words defines every name; a list carries the plural"
+        );
+    }
+
+    #[test]
+    fn a_match_prints_its_subject_and_patterns() {
+        assert_eq!(
+            ast_text(Ast::Match {
+                subject: WordExpr::Var(b"x".to_vec()),
+                patterns: vec![lit(b"a"), lit(b"\x01*")],
+            }),
+            "~ $x a *"
+        );
+    }
+
+    #[test]
+    fn the_operators_print_as_the_donor_spells_them() {
+        let a = || Box::new(echo(&[b"a"]));
+        let b = || Box::new(echo(&[b"b"]));
+        assert_eq!(ast_text(Ast::And { left: a(), right: b() }), "echo a && echo b");
+        assert_eq!(ast_text(Ast::Or { left: a(), right: b() }), "echo a || echo b");
+        assert_eq!(ast_text(Ast::Not(a())), "! echo a");
+        assert_eq!(ast_text(Ast::Subshell(a())), "@ echo a");
+        assert_eq!(
+            ast_text(Ast::Pipe { left: a(), right: b(), fd0: 1, fd1: 0 }),
+            "echo a|echo b"
+        );
+        assert_eq!(
+            ast_text(Ast::Pipe { left: a(), right: b(), fd0: 2, fd1: 0 }),
+            "echo a|[2]echo b"
+        );
+        assert_eq!(ast_text(Ast::Async(a())), "echo a&");
+    }
+
+    #[test]
+    fn a_redirection_command_prints_its_redirection_then_its_body() {
+        let redir = Redir {
+            kind: RedirKind::Write,
+            fd0: 2,
+            fd1: 0,
+            target: Some(lit(b"file")),
+        };
+        assert_eq!(
+            ast_text(Ast::Redir { redir, body: Box::new(echo(&[b"cmd"])) }),
+            ">[2]file echo cmd"
+        );
+        let here = Redir {
+            kind: RedirKind::Here { quoted: true, handle: 7 },
+            fd0: 0,
+            fd1: 0,
+            target: Some(quoted(b"EOF")),
+        };
+        assert_eq!(
+            ast_text(Ast::Redir { redir: here, body: Box::new(empty()) }),
+            "<<'EOF'",
+            "a here redirection prints its tag"
+        );
+    }
+
+    fn empty() -> Ast {
+        Ast::Empty
+    }
+
+    #[test]
+    fn the_empty_command_prints_nothing() {
+        assert_eq!(ast_text(empty()), "");
+    }
+
+    #[test]
+    fn a_sequence_prints_with_semicolons() {
+        assert_eq!(print_sequence(&[echo(&[b"a"]), echo(&[b"b"])]), b"echo a;echo b");
+        assert_eq!(print_sequence(&[empty(), echo(&[b"a"])]), b"echo a", "an empty command drops");
+        assert_eq!(
+            print_sequence(&[Ast::Async(Box::new(echo(&[b"a"]))), echo(&[b"b"])]),
+            b"echo a&;echo b"
+        );
+    }
+
+    #[test]
+    fn the_checker_cases_print_their_shapes() {
+        // The phase checker's WordExpr cases, one instantiation each.
+        assert_eq!(word_text(lit(b"a")), "a");
+        assert_eq!(word_text(WordExpr::QJoin(b"x".to_vec())), "$\"x");
+        assert_eq!(
+            word_text(WordExpr::Subscript {
+                name: Box::new(lit(b"x")),
+                ranges: vec![SubscriptRange { from: 2, to: Some(2) }],
+            }),
+            "$x(2)"
+        );
+        assert_eq!(word_text(WordExpr::Concat(vec![lit(b"a"), lit(b"b")])), "a^b");
+        let backquote = WordExpr::Backquote {
+            split: None,
+            body: Box::new(brace(vec![echo(&[b"p"])])),
+        };
+        assert_eq!(
+            ast_text(Ast::Assign { name: lit(b"y"), value: backquote }),
+            "y=`{echo p}",
+            "a backquote is a word on its own"
+        );
+        let (quoted_text, borrowed): (String, Cow<'_, [u8]>) = (
+            String::from_utf8(print_quoted_bytes(b"a b")).expect("ascii"),
+            quote_rc_bytes(b"plain"),
+        );
+        assert_eq!(quoted_text, "'a b'");
+        assert_eq!(&*borrowed, b"plain");
+    }
+
+    // The printer's quoting helper, visible to the tests that pin it.
+    fn print_quoted_bytes(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        print_quoted_into(bytes, &mut out);
+        out
+    }
+
+    fn print_quoted_into(bytes: &[u8], out: &mut Vec<u8>) {
+        let _ = bytes;
+        let _ = out;
+        todo!()
+    }
+}
