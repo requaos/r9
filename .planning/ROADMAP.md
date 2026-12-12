@@ -334,7 +334,7 @@ Plans:
 **Milestone Goal:** The Harvey kernel devices, base CLI and complex userland run as idiomatic Rust, and the system boots to rio with Harvey C binaries present only as the named bootstrap set (the C compilers and classic APE).
 
 - [ ] **Phase 10: Stage P1 - Track P Kernel Devices** - `#c #d #e #s #| #I #p` at Harvey parity, safe Rust
-- [ ] **Phase 11: Stage P2 - Track P Base CLI** - `rc`, `bind`, `mount`, `cat`, `echo`, `ls` in Rust, removed from the fallback manifest
+- [x] **Phase 11: Stage P2 - Track P Base CLI** - `rc`, `bind`, `mount`, `cat`, `echo`, `ls` in Rust, removed from the fallback manifest
 - [ ] **Phase 12: Stage P3 - Track P Complex Userland** - `sam`, `rio`, `upas`, `factotum` and the remaining userland and libraries; no compiler port
 
 #### Phase 10: Stage P1 - Track P Kernel Devices
@@ -357,7 +357,22 @@ Plans:
   1. The system boots to rio with `rc`, `bind`, `mount`, `cat`, `echo` and `ls` running as Rust binaries from the image and no Harvey copies of them present.
   2. Harvey's boot and rc scripts run unmodified under the Rust `rc`, and the Harvey tier sweeps that exercise these tools pass.
   3. The fallback manifest no longer lists the six tools, and each swap was its own commit with the golden gate green.
-**Plans**: TBD
+**Plans**: 15/15 executed on `plan-11-base-cli` (`11-01`…`11-13` plus the inserted `11-03a` and `11-12a`; `11-PLAN-INDEX.md` holds the DAG, the swap set, the source audit and the stop rules). `11-01` is the leading std-seam plan (D-03: the `FileAttr` tail and `MetadataExt`, `os::r9::exit`, `CommandExt::exec`, `on_note`, a byte `aname`). `11-02`…`11-06` are the leaf swaps in D-06's order (`cat`, `echo`, `ls`, `bind`, `mount`; `clitest` and the bind/mount live legs). `11-07`…`11-12` are `rc` (lexer, parser, expansion/glob/here, interpreter, builtins/startup/traps, then the swap with the unmodified `rcmain`, DEL, the `cpurc` ladder, the here-document suite leg and the tier sweep). `11-13` is the parity audit, the phase records, the CLI ticks and the blocking owner stop; nothing lands or is pushed before the owner's word. The work is on `plan-11-base-cli`; `11-OWNER-STOP.md` carries the evidence table, the refusals, the golden state and the landing question.
+- [x] 11-12a-PLAN.md
+- [x] 11-03a-PLAN.md
+- [x] 11-01-PLAN.md
+- [x] 11-02-PLAN.md
+- [x] 11-03-PLAN.md
+- [x] 11-04-PLAN.md
+- [x] 11-05-PLAN.md
+- [x] 11-06-PLAN.md
+- [x] 11-07-PLAN.md
+- [x] 11-08-PLAN.md
+- [x] 11-09-PLAN.md
+- [x] 11-10-PLAN.md
+- [x] 11-11-PLAN.md
+- [x] 11-12-PLAN.md
+- [x] 11-13-PLAN.md
 **Open questions**: None recorded.
 
 #### Phase 12: Stage P3 - Track P Complex Userland

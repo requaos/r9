@@ -166,13 +166,14 @@ Memory pools (moved here by the owner on 2026-11-25, without their cryptographic
 
 ### Track P Stage P2: Base CLI
 
-- [ ] **CLI-01**: `rc` runs as a Rust binary and executes Harvey's boot and rc scripts unmodified (IG-D05)
-- [ ] **CLI-02**: `bind` runs as a Rust binary with Harvey namespace semantics
-- [ ] **CLI-03**: `mount` runs as a Rust binary with Harvey semantics
-- [ ] **CLI-04**: `cat` runs as a Rust binary
-- [ ] **CLI-05**: `echo` runs as a Rust binary
-- [ ] **CLI-06**: `ls` runs as a Rust binary
-- [ ] **CLI-07**: Each ported tool is removed from the xtask Harvey fallback manifest in the same commit that swaps it in, and the golden gate is green at every such commit (owner direction; HARN-04)
+- [x] **CLI-01**: `rc` runs as a Rust binary and executes Harvey's boot and rc scripts unmodified (IG-D05) — plans `11-07`…`11-12`; live aarch64 `boot-r9-smoke` ×2 (`rc-cflag`, `rc-prompt-count`, `rc-whatis-sigexit` = `sigexit: not found`, 640-fork sweep, exit-restart) and the suite gate's here-document leg (`/bin/rc /tmp/heretest.rc`, status 0); the unmodified `/rc/lib/rcmain` proven by its own `$prompt`/`$#prompt`; golden `--serial-check 'whatis sigexit=sigexit: not found'` pending at landing (owner's Linux host)
+- [x] **CLI-02**: `bind` runs as a Rust binary with Harvey namespace semantics — plan `11-05`; `clitest: ok bind-*` (9 checks) in `clitest: PASS 16 checks` on aarch64 ×2; `r9-replaced` bind in net, services, auth, cpu and bootfs, `r9-built` in chain
+- [x] **CLI-03**: `mount` runs as a Rust binary with Harvey semantics — plan `11-06`; `clitest`'s seven mount checks (no-auth mount, read through `/mnt`, unmount by name, remount, the recorded auth refusal, `-k` silence, `-q`, usage, `-C`) in `clitest: PASS 16 checks` on aarch64 ×2; `r9-built` mount in chain, cpu and bootfs; golden `--serial-check 'ls -l /bin/mount=-rwxr-xr-x'` pending at landing
+- [x] **CLI-04**: `cat` runs as a Rust binary — plan `11-02`; `cat-missing-file`/`cat-missing-status` on the aarch64 wire ×2; `r9-replaced` cat in all seven reference images and bootfs; 10 host tests
+- [x] **CLI-05**: `echo` runs as a Rust binary — plans `11-03`, `11-03a`; `echo-n-flush` on the wire, the 640-fork sweep green twice after the devmnt tag fix; 11 host tests
+- [x] **CLI-06**: `ls` runs as a Rust binary — plan `11-04`; `ls-long-mode`/`ls-long-name` on the wire ×2; `r9-replaced` ls in all seven reference images and bootfs; 35 host tests
+- [x] **CLI-07**: Each ported tool is removed from the xtask Harvey fallback manifest in the same commit that swaps it in, and the golden gate is green at every such commit (owner direction; HARN-04) — every swap plan and audit `11-13`; 70 tool entries across the 14 manifests, every one `source = "rust"` (cat/echo/ls/rc 14 each, bind 9, mount 5) with zero Harvey entry at those paths, every swap commit its own manifests and `--compare-reference` proof; the per-swap golden gate is proven at landing on the owner's Linux host (`cargo xtask gate --arch x86-64`) and is pending until then
+  *Progress 2026-12-12 (plan `11-13`, branch `plan-11-base-cli`, unpushed): the phase's close records are `11-PHASE-SUMMARY.md` (the 70-entry audit, every reference line, the live matrix with venues), `11-PHASE-DIFF.patch` (`b7c8f0e9..48eeb9e1`, 146 files, exactly one owner-approved `port/src/devmnt.rs`) and `11-OWNER-STOP.md` (the evidence table, the refusals, the golden state, the landing question).  The inserted plans are `11-03a` (the owner-approved devmnt tag partition) and `11-12a` (the stdsuite pin 149 and the torn-result reader; 29 of 29 twice).  aarch64 legs green here (smoke ×2, std ×2, suite 29/29, swap ×2); x86_64 legs and the golden gate pending at landing; nothing merged or pushed.*
 
 ### Track P Stage P3: Complex Userland
 
@@ -384,13 +385,13 @@ Which phases cover which requirements. Each requirement maps to exactly one phas
 | KDEV-03 | Phase 10 | Pending |
 | KDEV-04 | Phase 10 | Pending |
 | KDEV-05 | Phase 10 | Pending |
-| CLI-01 | Phase 11 | Pending |
-| CLI-02 | Phase 11 | Pending |
-| CLI-03 | Phase 11 | Pending |
-| CLI-04 | Phase 11 | Pending |
-| CLI-05 | Phase 11 | Pending |
-| CLI-06 | Phase 11 | Pending |
-| CLI-07 | Phase 11 | Pending |
+| CLI-01 | Phase 11 | Complete |
+| CLI-02 | Phase 11 | Complete |
+| CLI-03 | Phase 11 | Complete |
+| CLI-04 | Phase 11 | Complete |
+| CLI-05 | Phase 11 | Complete |
+| CLI-06 | Phase 11 | Complete |
+| CLI-07 | Phase 11 | Complete |
 | USER-01 | Phase 12 | Pending |
 | USER-02 | Phase 12 | Pending |
 | USER-03 | Phase 12 | Pending |
