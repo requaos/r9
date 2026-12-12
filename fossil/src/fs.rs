@@ -18,8 +18,12 @@ use venti::index::WORDS;
 use venti::score::Score;
 use venti::store::{OpenOptions, VentiStore};
 
+use venti::compress::CompressLevel;
+use venti::tag::BlockType;
+
 use crate::cache::BlockCache;
 use crate::dir::{DIR_HEADER_SIZE, DIR_MAGIC, DIR_VERSION, Dir, DirEntry, KIND_DIR, KIND_FILE};
+use crate::snapshot::{self, Snapshot, SnapshotTable};
 use crate::tree::{self, ZERO_SCORE};
 use crate::{FossilError, Result};
 
@@ -107,6 +111,45 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Fs<D, S> {
     /// The root directory file's score.
     pub fn root(&self) -> Score {
         self.root.score
+    }
+
+    /// Commit the live root as a snapshot named `name` at `epoch` and
+    /// `level`; returns the committed (live) root.  The tree's blocks are
+    /// already in Venti, so a commit costs one table block and the header.
+    pub fn commit(&mut self, name: &[u8], epoch: u64, level: CompressLevel) -> Result<Score> {
+        let live = self.root.score;
+        let table = self.snapshot_table()?.append(Snapshot {
+            name: name.to_vec(),
+            epoch,
+            level: snapshot::level_byte(level),
+            root: live,
+        })?;
+        let bytes = table.encode()?;
+        let outcome = self.store.put(BlockType::Meta, &bytes)?;
+        self.store.set_aux_root(&outcome.score)?;
+        Ok(live)
+    }
+
+    /// The committed snapshots, oldest first.
+    pub fn snapshots(&self) -> Result<Vec<Snapshot>> {
+        Ok(self.snapshot_table()?.rows)
+    }
+
+    /// The snapshot table; empty when the header carries no `aux_root`.
+    pub fn snapshot_table(&self) -> Result<SnapshotTable> {
+        match self.store.aux_root() {
+            None => Ok(SnapshotTable::new()),
+            Some(score) => SnapshotTable::decode(&self.store.get(&score)?),
+        }
+    }
+
+    /// A read-only view of the tree as of `root`.
+    pub fn at(&self, root: Score) -> Result<SnapshotView<'_, D, S>> {
+        let mut cache = BlockCache::new(0);
+        let size = discover_root_size(&self.store, &mut cache, &root)?;
+        let bytes = read_exact(&self.store, &mut cache, &root, size)?;
+        Dir::from_bytes(bytes)?;
+        Ok(SnapshotView { fs: self, root, size })
     }
 
     /// Set the modification time every new record carries.
@@ -317,11 +360,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Fs<D, S> {
 
     /// Read and parse the directory an entry names.
     fn load_dir(&mut self, entry: &DirEntry) -> Result<Dir> {
-        if entry.size < DIR_HEADER_SIZE as u64 {
-            return Err(FossilError::Corrupt("a directory entry's size"));
-        }
-        let bytes = read_exact(&self.store, &mut self.cache, &entry.score, entry.size)?;
-        Dir::from_bytes(bytes)
+        read_dir(&self.store, &mut self.cache, &entry.score, entry.size)
     }
 
     /// Append `entry` to the walk's target parent.
@@ -366,6 +405,99 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Fs<D, S> {
     fn save_root(&mut self) -> Result<()> {
         save_loaded(&mut self.store, &mut self.root)
     }
+}
+
+/// A read-only view of the tree as of one committed root.
+pub struct SnapshotView<'a, D: BlockDevice, S: TphtStore<WORDS>> {
+    fs: &'a Fs<D, S>,
+    root: Score,
+    size: u64,
+}
+
+impl<D: BlockDevice, S: TphtStore<WORDS>> SnapshotView<'_, D, S> {
+    /// The view's root score.
+    pub fn root(&self) -> Score {
+        self.root
+    }
+
+    /// Read at `offset` from a file in the snapshot; returns the bytes read.
+    pub fn read(&self, path: &[u8], offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let parts = components(path)?;
+        if parts.is_empty() {
+            return Err(FossilError::IsDir);
+        }
+        let entry = walk_at(&self.fs.store, self.root, self.size, &parts)?
+            .ok_or(FossilError::NotFound)?;
+        if entry.kind != KIND_FILE {
+            return Err(FossilError::IsDir);
+        }
+        let mut cache = BlockCache::new(0);
+        tree::read(&self.fs.store, &mut cache, &entry.score, entry.size, offset, buf)
+    }
+
+    /// The entry at `path` in the snapshot, or [`FossilError::NotFound`].
+    pub fn lookup(&self, path: &[u8]) -> Result<DirEntry> {
+        let parts = components(path)?;
+        walk_at(&self.fs.store, self.root, self.size, &parts)?.ok_or(FossilError::NotFound)
+    }
+
+    /// Call `f` for every live entry of the snapshot's directory at `path`.
+    pub fn list<F: FnMut(&DirEntry)>(&self, path: &[u8], mut f: F) -> Result<usize> {
+        let parts = components(path)?;
+        let entry = walk_at(&self.fs.store, self.root, self.size, &parts)?
+            .ok_or(FossilError::NotFound)?;
+        if entry.kind != KIND_DIR {
+            return Err(FossilError::NotDir);
+        }
+        let mut cache = BlockCache::new(0);
+        let dir = read_dir(&self.fs.store, &mut cache, &entry.score, entry.size)?;
+        let mut count = 0;
+        dir.list(|entry| {
+            f(entry);
+            count += 1;
+        });
+        Ok(count)
+    }
+}
+
+/// Resolve `parts` against `root` without touching the live tree.
+fn walk_at<D: BlockDevice, S: TphtStore<WORDS>>(
+    store: &VentiStore<D, S>,
+    root: Score,
+    size: u64,
+    parts: &[&[u8]],
+) -> Result<Option<DirEntry>> {
+    if parts.is_empty() {
+        return Ok(Some(DirEntry::dir(Vec::new(), root, size, 0)));
+    }
+    let mut cache = BlockCache::new(0);
+    let mut dir = read_dir(store, &mut cache, &root, size)?;
+    for (index, part) in parts.iter().enumerate() {
+        let found = dir.lookup(part);
+        if index + 1 == parts.len() {
+            return Ok(found);
+        }
+        let entry = found.ok_or(FossilError::NotFound)?;
+        if entry.kind != KIND_DIR {
+            return Err(FossilError::NotDir);
+        }
+        dir = read_dir(store, &mut cache, &entry.score, entry.size)?;
+    }
+    unreachable!("a non-empty path returns at its last component")
+}
+
+/// Read and parse a directory file.
+fn read_dir<D: BlockDevice, S: TphtStore<WORDS>>(
+    store: &VentiStore<D, S>,
+    cache: &mut BlockCache,
+    score: &Score,
+    size: u64,
+) -> Result<Dir> {
+    if size < DIR_HEADER_SIZE as u64 {
+        return Err(FossilError::Corrupt("a directory entry's size"));
+    }
+    let bytes = read_exact(store, cache, score, size)?;
+    Dir::from_bytes(bytes)
 }
 
 /// Split a path on `/`, skipping empty components; a path over [`PATHMAX`]

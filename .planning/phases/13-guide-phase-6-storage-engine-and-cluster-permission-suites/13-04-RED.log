@@ -1,0 +1,107 @@
+# The reds, each shown before its green
+
+Every entry names the task, the command as run, the tree it ran at, and the
+failure verbatim (trimmed only where a line is repeated error-for-error).
+The devshell is the build environment: every command below ran under
+`nix develop -c` from the worktree root.  HEAD was `d32a79a9` (plan 13-03's
+last commit) throughout, on the branch `phase-13-venti-fossil`.
+
+## Task 1 — the snapshot table and the commit (STOR-05)
+
+**Red (2026-12-12, tree `d32a79a9` + `fossil/tests/snapshot.rs` only, no
+`snapshot` module and no `commit`):**
+
+```
+$ nix develop -c cargo test -p fossil --test snapshot
+   Compiling fossil v0.1.0 (.../fossil)
+error[E0432]: unresolved import `fossil::snapshot`
+  --> fossil/tests/snapshot.rs:10:13
+   |
+10 | use fossil::snapshot::{SNAP_MAGIC, SNAP_VERSION, Snapshot};
+   |             ^^^^^^^^ could not find `snapshot` in `fossil`
+
+error[E0599]: no method named `commit` found for struct `Fs<D, S>` in the current scope
+  --> fossil/tests/snapshot.rs:52:8
+   |
+52 |     fs.commit(b"s1", 100, CompressLevel::Three).expect("the live root commits");
+   |        ^^^^^^ method not found in `Fs<SparseDevice, BoxedStore<5>>`
+
+error[E0599]: no method named `snapshots` found for struct `Fs<D, S>` in the current scope
+  --> fossil/tests/snapshot.rs:57:14
+   |
+57 |     match fs.snapshots() {
+   |              ^^^^^^^^^ method not found in `Fs<SparseDevice, BoxedStore<5>>`
+
+error[E0599]: no method named `commit` found for struct `Fs<D, S>` in the current scope
+error[E0599]: no method named `snapshots` found for struct `Fs<D, S>` in the current scope
+error[E0599]: no method named `at` found for struct `Fs<D, S>` in the current scope
+   --> fossil/tests/snapshot.rs:77:19
+   |
+77 |     let view = fs.at(committed).expect("the committed root is a directory");
+   |                   ^^ method not found in `Fs<SparseDevice, BoxedStore<5>>`
+```
+
+The four tests existed and the intended API did not: the table, the commit,
+the table read and the read-only view.  A compile error because the symbols
+do not exist yet is the RED this plan names.
+
+**Green:** `nix develop -c cargo test -p fossil --test snapshot` — 4 passed,
+0 failed: `a_commit_names_the_live_root_and_the_empty_tree_reads`,
+`a_snapshot_reads_the_tree_as_of_its_commit_while_the_live_tree_moves_on`,
+`a_second_commit_appends_a_row_and_the_table_survives_reopen`,
+`a_corrupt_table_row_is_refused_by_index`.  The package's other legs stayed
+green: `cargo test -p fossil` — 23 passed (tree 9, fs 9, dir_large 1,
+snapshot 4).
+
+### Mutation reds, each applied, run and caught
+
+**(a) Commit names the root the filesystem saw at open, before the live
+writes land** — `Fs` carries the root it opened at and `commit` writes that
+stale score in the row instead of the live one.  The mutation's first run was
+caught only by the second-commit test (`rows[0].root != first`); the read
+test then read the root **from the table** (`rows[0].root`) instead of from
+the commit's return value, which is where the plan's words put the catch:
+
+```
+$ nix develop -c cargo test -p fossil --test snapshot
+failures:
+---- a_snapshot_reads_the_tree_as_of_its_commit_while_the_live_tree_moves_on stdout ----
+thread '...' panicked at fossil/tests/snapshot.rs:95:5:
+assertion `left == right` failed: the row names the root the commit returned
+  left: [127, 150, 221, 70, ...]
+ right: [21, 150, 248, 88, ...]
+
+---- a_second_commit_appends_a_row_and_the_table_survives_reopen stdout ----
+thread '...' panicked at fossil/tests/snapshot.rs:118:5:
+assertion `left == right` failed
+  left: [127, 150, 221, 70, ...]
+ right: [159, 72, 236, 4, ...]
+
+test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 2 filtered out
+```
+
+**(b) The second commit overwrites the first** — `SnapshotTable::append`'s
+copy of the existing rows is dropped, so a commit keeps only its own row:
+
+```
+$ nix develop -c cargo test -p fossil --test snapshot
+thread 'a_second_commit_appends_a_row_and_the_table_survives_reopen' panicked at fossil/tests/snapshot.rs:115:5:
+assertion `left == right` failed: the second commit appends
+  left: 1
+ right: 2
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+**(c) The table's bounds check is dropped** — `decode` stops refusing a
+`rec_len` past the block and a `name_len` past its record:
+
+```
+$ nix develop -c cargo test -p fossil --test snapshot
+---- a_corrupt_table_row_is_refused_by_index stdout ----
+thread '...' panicked at fossil/src/snapshot.rs:146:49:
+range end index 26 out of range for slice of length 18
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+Every mutation was reverted, and the four tests were green again before
+Task 1's commit.

@@ -51,6 +51,10 @@ pub enum FossilError {
         /// The byte offset of the malformed record.
         offset: usize,
     },
+    /// A snapshot table row does not decode; the index is the row's.
+    CorruptSnapshot(usize),
+    /// The snapshot table is at its row bound: one block holds no more.
+    TableFull,
 }
 
 impl From<VentiError> for FossilError {
@@ -79,6 +83,10 @@ impl fmt::Display for FossilError {
             FossilError::CorruptEntry { offset } => {
                 write!(f, "corrupt directory entry at {offset}")
             }
+            FossilError::CorruptSnapshot(index) => {
+                write!(f, "corrupt snapshot table row {index}")
+            }
+            FossilError::TableFull => f.write_str("snapshot table is full"),
         }
     }
 }
@@ -86,4 +94,5 @@ impl fmt::Display for FossilError {
 pub mod cache;
 pub mod dir;
 pub mod fs;
+pub mod snapshot;
 pub mod tree;
