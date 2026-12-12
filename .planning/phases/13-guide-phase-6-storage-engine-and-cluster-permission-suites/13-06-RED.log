@@ -1,0 +1,112 @@
+# The reds, each shown before its green
+
+Every entry names the task, the command as run, the tree it ran at, and the
+failure verbatim (trimmed only where a line repeats error-for-error).  The
+devshell is the build environment: every command below ran under
+`nix develop -c` from the worktree root.  HEAD was `2f0381e9` (plan 13-05's
+last commit) when the reds ran; the green trees are that HEAD plus this plan's
+changes.  Branch: `phase-13-venti-fossil`.
+
+The plan's decision numbers were D-23 to D-25; D-23 was already taken by
+13-05's licence decision, so the series continues at D-24 (per-arena sets),
+D-25 (mark or nothing) and D-26 (re-encode in place by score).
+
+## Task 1 — presence and mark, the sets a sweep subtracts (STOR-06)
+
+**Red (2026-12-11, tree `2f0381e9` + `venti/tests/gc.rs` and
+`fossil/tests/gc.rs`, no `gc` module and no format knob):**
+
+```
+$ nix develop -c cargo test -p venti --test gc
+error[E0432]: unresolved import `venti::gc`
+ --> venti/tests/gc.rs:7:12
+  |
+7 | use venti::gc::presence;
+  |            ^^ could not find `gc` in `venti`
+
+error[E0425]: cannot find function `format_with_arena_shift` in module `format`
+  --> venti/tests/gc.rs:26:13
+   |
+26 |     format::format_with_arena_shift(&mut dev, 8).expect("the device formats");
+   |             ^^^^^^^^^^^^^^^^^^^^^^^ not found in `format`
+```
+
+```
+$ nix develop -c cargo test -p fossil --test gc
+error[E0432]: unresolved import `fossil::gc`
+ --> fossil/tests/gc.rs:8:13
+  |
+8 | use fossil::gc::{GcError, mark};
+  |             ^^ could not find `gc` in `fossil`
+
+error[E0433]: failed to resolve: could not find `gc` in `venti`
+  --> fossil/tests/gc.rs:51:25
+   |
+51 |     referenced: &venti::gc::Referenced,
+   |                         ^^ could not find `gc` in `venti`
+
+error[E0425]: cannot find function `format_with_arena_shift` in module `format`
+  --> fossil/tests/gc.rs:33:13
+   |
+33 |     format::format_with_arena_shift(&mut dev, 8).expect("the device formats");
+   |             ^^^^^^^^^^^^^^^^^^^^^^^ not found in `format`
+
+error[E0599]: no method named `entry_of` found for reference `&VentiStore<D, S>` in the current scope
+  --> fossil/tests/gc.rs:54:23
+   |
+54 |     let entry = store.entry_of(score).expect("the block is live");
+   |                       ^^^^^^^^ method not found in `&VentiStore<D, S>`
+
+error[E0599]: no method named `live_entries` found for struct `VentiStore<MemDevice, BoxedStore<5>>` in the current scope
+   --> fossil/tests/gc.rs:131:24
+    |
+131 |     let before = store.live_entries().expect("the tag count reads");
+    |                        ^^^^^^^^^^^^ method not found in `VentiStore<MemDevice, BoxedStore<5>>`
+```
+
+The tests named the seam's next shape — a `gc` module on each crate, a
+small-arena format knob, `entry_of`/`live_entries`, and the mark's error — and
+none of it existed.  One test-authoring slip (`open_heap` returns a tuple, so
+the first red also carried an `E0308`) was fixed while writing the helper and
+is not part of the red.
+
+**Green:** `nix develop -c cargo test -p venti --test gc` — 2 passed;
+`nix develop -c cargo test -p fossil --test gc` — 4 passed.  The full pair
+`nix develop -c cargo test -p venti -p fossil` — 56 + 39 passed, 0 failed.
+
+### Mutation reds, each applied, run and caught
+
+**(a) Mark only data blocks** — the `Pointer` arm of `Mark::tree` guarded
+`if false`, so a pointer block's children were never followed:
+
+```
+$ nix develop -c cargo test -p fossil --test gc
+---- mark_follows_pointer_children_and_stops_at_data_leaves stdout ----
+thread 'mark_follows_pointer_children_and_stops_at_data_leaves' panicked at fossil/tests/gc.rs:120:9:
+a pointer child is followed
+
+---- a_missing_pointer_child_is_mark_incomplete stdout ----
+thread 'a_missing_pointer_child_is_mark_incomplete' panicked at fossil/tests/gc.rs:146:5:
+assertion `left == right` failed
+  left: MarkIncomplete { score: [...], arena: None }
+ right: MarkIncomplete { score: [...], arena: Some(0) }
+
+test result: FAILED. 2 passed; 2 failed
+```
+
+**(b) Remove the visited set** — `Referenced::insert` counted every visit
+instead of every distinct block:
+
+```
+$ nix develop -c cargo test -p fossil --test gc
+---- mark_visits_blocks_shared_by_two_roots_once stdout ----
+thread 'mark_visits_blocks_shared_by_two_roots_once' panicked at fossil/tests/gc.rs:84:5:
+a block shared by both roots is visited once
+
+test result: FAILED. 3 passed; 1 failed
+```
+
+**(c) Skip the referenced subtract** — `plan_purge` returned the whole live
+set.  The catching test is Task 2's 4/2 purge, so this mutation is applied and
+recorded below with it, exactly as the plan predicted ("the purge test later
+catches it").

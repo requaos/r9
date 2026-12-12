@@ -289,14 +289,23 @@ fn read_root(
     }
 }
 
+/// Format `dev` with the default arena width.
+pub fn format<D: BlockDevice>(dev: &mut D) -> Result<Geometry, VentiError> {
+    format_with_arena_shift(dev, DEFAULT_ARENA_SHIFT)
+}
+
 /// Format `dev`: write the header (checksum included) and zero the rest of
-/// the 64 KiB header region.
+/// the 64 KiB header region, with `arena_shift` as the arena width.
 ///
 /// The tag region is not zeroed here — a 300 TiB image would need 4.9 GB of
 /// slab pages — so every new super-block zeroes its own 1 KiB slab before
 /// its first tag, and replay below `next_block` can never read a stale tag.
-pub fn format<D: BlockDevice>(dev: &mut D) -> Result<Geometry, VentiError> {
-    let geometry = Geometry::new(dev.size(), DEFAULT_ARENA_SHIFT)?;
+/// A shift other than the default is the tests' small-arena knob (D-24).
+pub fn format_with_arena_shift<D: BlockDevice>(
+    dev: &mut D,
+    arena_shift: u8,
+) -> Result<Geometry, VentiError> {
+    let geometry = Geometry::new(dev.size(), arena_shift)?;
     let header = Header::new(geometry);
     let mut bytes = [0u8; HEADER_SIZE];
     header.encode(&mut bytes);

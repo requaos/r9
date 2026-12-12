@@ -97,5 +97,6 @@ impl fmt::Display for FossilError {
 pub mod cache;
 pub mod dir;
 pub mod fs;
+pub mod gc;
 pub mod snapshot;
 pub mod tree;

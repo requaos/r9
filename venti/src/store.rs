@@ -23,11 +23,12 @@ use crate::VentiError;
 use crate::blockdev::BlockDevice;
 use crate::compress::{CompressError, CompressLevel, Compressor, NoCompressor};
 use crate::format::{self, Geometry, Header};
+use crate::gc::block_of;
 use crate::index::{IndexError, IndexPlan, Insert, VentiTphtIndex, WORDS, plan_index};
 use crate::score::{Score, score_of};
 use crate::tag::{
     BLOCK_SIZE, BlockType, COMPRESS_NONE, CompressionAlgo, TAG_ENTRY_SIZE, TAG_SLAB_SIZE,
-    TAGS_PER_SLAB, TagEntry, TagTable, tag_addr,
+    TAGS_PER_SLAB, TagEntry, TagError, TagTable, tag_addr,
 };
 
 /// What a store is opened with.  `budget_bytes` is required — no default —
@@ -99,6 +100,18 @@ struct OpenSuper {
     used: u32,
     /// The next free tag slot.
     slots: u32,
+}
+
+/// A stored block's tag and the super-block it lives in: GC's view of an
+/// entry (13-06).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// The tag's address: its entry offset in the index.
+    pub entry_offset: u64,
+    /// The data super-block the tag lives in.
+    pub block: u64,
+    /// The tag's record.
+    pub tag: TagEntry,
 }
 
 /// The content-addressed store over one `BlockDevice` and one index store.
@@ -364,6 +377,84 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
     /// and consolidation read tags the same way.
     pub fn tag_of(&self, score: &Score) -> Result<TagEntry, VentiError> {
         self.find_tag(score).map(|(_, tag)| tag)
+    }
+
+    /// The entry that names `score`, with the super-block it lives in, or
+    /// `None` when the index does not hold it (13-06).
+    pub fn entry_of(&self, score: &Score) -> Option<Entry> {
+        let entry_offset = self.index.lookup(score)?;
+        let (block, _slot) = self.geometry.block_slot_of_tag_addr(entry_offset)?;
+        let mut tag_bytes = [0u8; TAG_ENTRY_SIZE];
+        self.dev.read_at(entry_offset, &mut tag_bytes).ok()?;
+        let tag = TagEntry::decode(&tag_bytes).ok()?;
+        if tag.blake3_tag != *score {
+            return None;
+        }
+        Some(Entry { entry_offset, block, tag })
+    }
+
+    /// How many non-zero tags the store holds below `next_block`.
+    pub fn live_entries(&self) -> Result<u64, VentiError> {
+        let mut count = 0u64;
+        for block in 0..self.header.next_block {
+            for tag in self.tags_in_block(block)? {
+                if tag.blake3_tag != [0u8; 32] {
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    /// Read `count` consecutive tag slabs starting at `first_block` into
+    /// `buf`, which must be exactly `count * 1,024` bytes.  Presence pulls
+    /// 64 KiB at a time this way (13-06).
+    pub fn read_tag_slabs(
+        &self,
+        first_block: u64,
+        count: u64,
+        buf: &mut [u8],
+    ) -> Result<(), VentiError> {
+        if count == 0 {
+            return Ok(());
+        }
+        let end = first_block.checked_add(count).ok_or(VentiError::Corrupt("tag slabs"))?;
+        if end > self.geometry.block_count {
+            return Err(VentiError::Corrupt("tag slabs"));
+        }
+        let want =
+            count.checked_mul(TAG_SLAB_SIZE as u64).ok_or(VentiError::Corrupt("tag slabs"))?;
+        if buf.len() as u64 != want {
+            return Err(VentiError::Corrupt("tag slab buffer"));
+        }
+        let at = self.geometry.tag_addr(first_block, 0).ok_or(VentiError::Corrupt("tag region"))?;
+        self.dev.read_at(at, buf)?;
+        Ok(())
+    }
+
+    /// Every live tag in `block`, decoded; a tag that does not decode is
+    /// `Corrupt`/`Tag`, never a silent skip (13-06).
+    pub fn tags_in_block(&self, block: u64) -> Result<Vec<TagEntry>, VentiError> {
+        let at = self.geometry.tag_addr(block, 0).ok_or(VentiError::Corrupt("tag region"))?;
+        let mut slab = [0u8; TAG_SLAB_SIZE];
+        self.dev.read_at(at, &mut slab)?;
+        let table = TagTable::new(&mut slab)?;
+        let mut tags = Vec::new();
+        for slot in 0..TAGS_PER_SLAB as u8 {
+            match table.entry(slot) {
+                Ok(tag) => tags.push(tag),
+                Err(TagError::Empty) => {}
+                Err(error) => return Err(VentiError::Tag(error)),
+            }
+        }
+        Ok(tags)
+    }
+
+    /// The first live tag of `arena`'s `local` block, if the block holds one.
+    pub fn tag_of_block(&self, arena: u64, local: u32) -> Result<Option<TagEntry>, VentiError> {
+        let block =
+            block_of(&self.geometry, arena, local).ok_or(VentiError::Corrupt("arena block"))?;
+        Ok(self.tags_in_block(block)?.into_iter().next())
     }
 
     /// The tag's address and record, with the tag's score checked.

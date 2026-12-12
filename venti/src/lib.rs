@@ -70,6 +70,7 @@ impl From<TagError> for VentiError {
 pub mod blockdev;
 pub mod compress;
 pub mod format;
+pub mod gc;
 pub mod index;
 pub mod score;
 pub mod store;
