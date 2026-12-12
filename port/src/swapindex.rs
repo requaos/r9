@@ -396,6 +396,45 @@ impl<F: Frames> SwapIndex<F> {
         }
     }
 
+    /// Visit every entry under the index's step lock.  Structural steps are
+    /// held off for the walk, so a spill sees a stable set; the callback must
+    /// not insert or remove.
+    pub fn for_each(&self, mut f: impl FnMut(AnonKey, SwapEntry)) {
+        let node = LockNode::new();
+        let _step = self.step_lock.lock(&node);
+        let _reader = Reader::enter(&self.readers);
+        self.table.for_each(|key, words| f(AnonKey(key), SwapEntry::from_word(words[1])));
+    }
+
+    /// Replace `key`'s entry with `new` only when it is still `expected`.
+    /// The caller serialises writes to the key (the pager's `evicting` /
+    /// `paging_in` protocol); a failed insert restores the old entry.
+    pub fn remap_swapped(
+        &self,
+        key: AnonKey,
+        expected: SwapHandle,
+        new: SwapHandle,
+    ) -> Result<bool, &'static str> {
+        if self.get(key) != Some(SwapEntry::Swapped(expected)) {
+            return Ok(false);
+        }
+        let Some(SwapEntry::Swapped(current)) = self.remove(key) else {
+            return Ok(false);
+        };
+        if current != expected {
+            let _ = self.insert(key, SwapEntry::Swapped(current));
+            return Ok(false);
+        }
+        match self.insert(key, SwapEntry::Swapped(new)) {
+            Ok(None) => Ok(true),
+            Ok(Some(_)) => Ok(false),
+            Err(err) => {
+                let _ = self.insert(key, SwapEntry::Swapped(expected));
+                Err(err)
+            }
+        }
+    }
+
     /// Insert or replace `key -> entry`.  Returns the prior entry if `key` was
     /// already present.  Fails only if no frame can be allocated to build or
     /// double the backing table.
