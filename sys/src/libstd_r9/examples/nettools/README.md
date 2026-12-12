@@ -60,6 +60,17 @@ Everything that touches the kernel is behind a trait:
   privilege the platform requires; their wire codecs and DORA state
   machine are exercised on unprivileged host sockets.
 
+## Dependency boundary
+
+`Cargo.lock` is the full resolver record, so it still names optional
+packages that the r9 target never selects: `ring` is
+`rustls-webpki`'s optional provider, `libc` is `cpufeatures`'
+target-only dependency, and `cc` is `blake3`'s build-dependency crate.
+`cargo tree --target sys/src/libstd_r9/targets/x86_64-unknown-r9.json`
+shows none of them in the actual graph, `blake3` is built with `pure`
+(its build script runs no C compiler), and `llvm-nm -u` reports no
+undefined symbols in either `nettools.elf`.
+
 ## Build and test
 
 ```sh
