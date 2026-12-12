@@ -3,7 +3,8 @@
 //! [`gguf`] reads GGUF v2/v3 files without a byte of unsafe or a C
 //! dependency; [`tokenizer`] is the byte-level BPE the metadata declares;
 //! [`model`] is the Llama forward pass behind a [`model::ComputeBackend`];
-//! and [`pipeline`] frames hidden states between stages.
+//! [`pipeline`] frames hidden states between stages; and
+//! [`venti_weights`] stores layer tensors in the Venti CAS.
 
 #![forbid(unsafe_code)]
 
@@ -11,3 +12,4 @@ pub mod gguf;
 pub mod model;
 pub mod pipeline;
 pub mod tokenizer;
+pub mod venti_weights;
