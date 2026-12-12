@@ -1,214 +1,81 @@
 //! Arbitrary-precision decimal arithmetic for `bc` and `dc`.
 //!
-//! [`BigInt`] is sign and base-10^9 digits; [`BigDec`] is a `BigInt` and
-//! a count of decimal places.  Division truncates toward zero, as `bc`'s
+//! [`BigInt`] wraps `num_bigint::BigInt`; [`BigDec`] is a `BigInt` and a
+//! count of decimal places.  Division truncates toward zero, as `bc`'s
 //! does, and a result's scale is the caller's.
 
 use std::cmp::Ordering;
 use std::fmt;
 
-const BASE: u64 = 1_000_000_000;
-const BASE_DIGITS: usize = 9;
+use num_bigint::BigInt as Inner;
+use num_traits::{Signed, ToPrimitive, Zero};
 
 /// An arbitrary-precision integer.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BigInt {
-    negative: bool,
-    digits: Vec<u32>,
-}
+pub struct BigInt(Inner);
 
 impl BigInt {
     pub fn zero() -> BigInt {
-        BigInt { negative: false, digits: Vec::new() }
+        BigInt(Inner::zero())
     }
 
     pub fn from_i64(value: i64) -> BigInt {
-        let negative = value < 0;
-        let mut magnitude = value.unsigned_abs();
-        let mut digits = Vec::new();
-        while magnitude > 0 {
-            digits.push((magnitude % BASE) as u32);
-            magnitude /= BASE;
-        }
-        BigInt { negative, digits }.normalized()
+        BigInt(Inner::from(value))
     }
 
     pub fn parse(text: &str) -> Result<BigInt, String> {
         let text = text.trim();
-        let (negative, digits) = match text.as_bytes().first() {
-            Some(b'-') => (true, &text[1..]),
-            Some(b'+') => (false, &text[1..]),
-            _ => (false, text),
-        };
+        let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
         if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(format!("bad number {text}"));
         }
-        let mut number = BigInt::zero();
-        for character in digits.chars() {
-            number = number.mul_small(10);
-            number = number.add_small(character.to_digit(10).expect("digit"));
-        }
-        number.negative = negative && !number.is_zero();
-        Ok(number)
-    }
-
-    fn normalized(mut self) -> BigInt {
-        while self.digits.last() == Some(&0) {
-            self.digits.pop();
-        }
-        if self.digits.is_empty() {
-            self.negative = false;
-        }
-        self
-    }
-
-    fn from_digits(negative: bool, digits: Vec<u32>) -> BigInt {
-        BigInt { negative, digits }.normalized()
-    }
-
-    fn add_small(self, value: u32) -> BigInt {
-        self.add(&BigInt::from_i64(i64::from(value)))
+        let value = Inner::parse_bytes(digits.as_bytes(), 10)
+            .ok_or_else(|| format!("bad number {text}"))?;
+        Ok(BigInt(if text.starts_with('-') { -value } else { value }))
     }
 
     pub fn is_zero(&self) -> bool {
-        self.digits.is_empty()
+        self.0.is_zero()
     }
 
     pub fn is_negative(&self) -> bool {
-        self.negative
+        self.0.is_negative()
     }
 
     pub fn abs(&self) -> BigInt {
-        BigInt { negative: false, digits: self.digits.clone() }
+        BigInt(self.0.abs())
     }
 
     pub fn negate(&self) -> BigInt {
-        if self.is_zero() {
-            self.clone()
-        } else {
-            BigInt { negative: !self.negative, digits: self.digits.clone() }
-        }
-    }
-
-    fn cmp_abs(&self, other: &BigInt) -> Ordering {
-        match self.digits.len().cmp(&other.digits.len()) {
-            Ordering::Equal => {
-                for (left, right) in self.digits.iter().rev().zip(other.digits.iter().rev()) {
-                    match left.cmp(right) {
-                        Ordering::Equal => {}
-                        other => return other,
-                    }
-                }
-                Ordering::Equal
-            }
-            other => other,
-        }
+        BigInt(-self.0.clone())
     }
 
     pub fn cmp(&self, other: &BigInt) -> Ordering {
-        match (self.negative, other.negative) {
-            (false, true) => Ordering::Greater,
-            (true, false) => Ordering::Less,
-            (false, false) => self.cmp_abs(other),
-            (true, true) => other.cmp_abs(self),
-        }
+        self.0.cmp(&other.0)
     }
 
     pub fn add(&self, other: &BigInt) -> BigInt {
-        if self.negative == other.negative {
-            return BigInt::from_digits(self.negative, add_digits(&self.digits, &other.digits));
-        }
-        match self.cmp_abs(other) {
-            Ordering::Equal => BigInt::zero(),
-            Ordering::Greater => {
-                BigInt::from_digits(self.negative, sub_digits(&self.digits, &other.digits))
-            }
-            Ordering::Less => {
-                BigInt::from_digits(other.negative, sub_digits(&other.digits, &self.digits))
-            }
-        }
+        BigInt(&self.0 + &other.0)
     }
 
     pub fn sub(&self, other: &BigInt) -> BigInt {
-        self.add(&other.negate())
+        BigInt(&self.0 - &other.0)
     }
 
     pub fn mul(&self, other: &BigInt) -> BigInt {
-        if self.is_zero() || other.is_zero() {
-            return BigInt::zero();
-        }
-        let mut digits = vec![0u32; self.digits.len() + other.digits.len()];
-        for (index, &left) in self.digits.iter().enumerate() {
-            let mut carry = 0u64;
-            for (offset, &right) in other.digits.iter().enumerate() {
-                let at = index + offset;
-                let value = u64::from(digits[at]) + u64::from(left) * u64::from(right) + carry;
-                digits[at] = (value % BASE) as u32;
-                carry = value / BASE;
-            }
-            let mut at = index + other.digits.len();
-            while carry > 0 {
-                let value = u64::from(digits[at]) + carry;
-                digits[at] = (value % BASE) as u32;
-                carry = value / BASE;
-                at += 1;
-            }
-        }
-        BigInt::from_digits(self.negative != other.negative, digits)
+        BigInt(&self.0 * &other.0)
     }
 
     pub fn mul_small(&self, value: u32) -> BigInt {
-        if value == 0 || self.is_zero() {
-            return BigInt::zero();
-        }
-        let mut digits = Vec::with_capacity(self.digits.len() + 1);
-        let mut carry = 0u64;
-        for &digit in &self.digits {
-            let product = u64::from(digit) * u64::from(value) + carry;
-            digits.push((product % BASE) as u32);
-            carry = product / BASE;
-        }
-        while carry > 0 {
-            digits.push((carry % BASE) as u32);
-            carry /= BASE;
-        }
-        BigInt::from_digits(self.negative, digits)
+        BigInt(&self.0 * Inner::from(value))
     }
 
+    /// Quotient and remainder, truncating toward zero as `bc` does.
     pub fn div_rem(&self, other: &BigInt) -> Result<(BigInt, BigInt), String> {
         if other.is_zero() {
             return Err("divide by zero".into());
         }
-        if self.is_zero() {
-            return Ok((BigInt::zero(), BigInt::zero()));
-        }
-        let divisor = other.abs();
-        if self.abs().cmp_abs(&divisor) == Ordering::Less {
-            return Ok((BigInt::zero(), self.clone()));
-        }
-        let mut quotient = Vec::with_capacity(self.digits.len());
-        let mut remainder = BigInt::zero();
-        for &digit in self.digits.iter().rev() {
-            remainder.digits.insert(0, digit);
-            remainder = remainder.normalized();
-            let mut low = 0u64;
-            let mut high = BASE;
-            while low + 1 < high {
-                let middle = (low + high) / 2;
-                if divisor.mul_small(middle as u32).cmp_abs(&remainder) != Ordering::Greater {
-                    low = middle;
-                } else {
-                    high = middle;
-                }
-            }
-            let product = divisor.mul_small(low as u32);
-            remainder = BigInt::from_digits(false, sub_digits(&remainder.digits, &product.digits));
-            quotient.push(low as u32);
-        }
-        quotient.reverse();
-        let quotient = BigInt::from_digits(self.negative != other.negative, quotient);
-        let remainder = BigInt::from_digits(self.negative, remainder.digits);
-        Ok((quotient, remainder))
+        Ok((BigInt(&self.0 / &other.0), BigInt(&self.0 % &other.0)))
     }
 
     pub fn pow(&self, exponent: u32) -> BigInt {
@@ -228,7 +95,7 @@ impl BigInt {
     }
 
     pub fn sqrt(&self) -> Result<BigInt, String> {
-        if self.negative {
+        if self.is_negative() {
             return Err("square root of a negative number".into());
         }
         if self.is_zero() {
@@ -246,64 +113,14 @@ impl BigInt {
     }
 
     pub fn to_i64(&self) -> Option<i64> {
-        let mut value: i128 = 0;
-        for &digit in self.digits.iter().rev() {
-            value = value.checked_mul(BASE as i128)?.checked_add(i128::from(digit))?;
-        }
-        if self.negative {
-            value = -value;
-        }
-        i64::try_from(value).ok()
+        self.0.to_i64()
     }
 }
 
 impl fmt::Display for BigInt {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.is_zero() {
-            return write!(formatter, "0");
-        }
-        if self.negative {
-            write!(formatter, "-")?;
-        }
-        let mut digits = self.digits.iter().rev();
-        write!(formatter, "{}", digits.next().expect("not zero"))?;
-        for digit in digits {
-            write!(formatter, "{digit:09}")?;
-        }
-        Ok(())
+        write!(formatter, "{}", self.0)
     }
-}
-
-fn add_digits(left: &[u32], right: &[u32]) -> Vec<u32> {
-    let mut digits = Vec::with_capacity(left.len().max(right.len()) + 1);
-    let mut carry = 0u64;
-    for (l, r) in (0..left.len().max(right.len())).map(|index| {
-        (left.get(index).copied().unwrap_or(0), right.get(index).copied().unwrap_or(0))
-    }) {
-        let value = u64::from(l) + u64::from(r) + carry;
-        digits.push((value % BASE) as u32);
-        carry = value / BASE;
-    }
-    if carry > 0 {
-        digits.push(carry as u32);
-    }
-    digits
-}
-
-fn sub_digits(left: &[u32], right: &[u32]) -> Vec<u32> {
-    let mut digits = Vec::with_capacity(left.len());
-    let mut borrow = 0i64;
-    for (index, &left) in left.iter().enumerate() {
-        let value = i64::from(left) - i64::from(*right.get(index).unwrap_or(&0)) - borrow;
-        if value < 0 {
-            digits.push((value + BASE as i64) as u32);
-            borrow = 1;
-        } else {
-            digits.push(value as u32);
-            borrow = 0;
-        }
-    }
-    digits
 }
 
 /// A decimal: a `BigInt` and a number of places.
@@ -492,20 +309,25 @@ impl fmt::Display for BigDec {
 }
 
 fn pow10(exponent: usize) -> BigInt {
-    let mut value = BigInt::from_i64(1);
-    for _ in 0..exponent {
-        value = value.mul_small(10);
+    let mut result = BigInt::from_i64(1);
+    let mut base = BigInt::from_i64(10);
+    let mut exponent = exponent;
+    while exponent > 0 {
+        if exponent & 1 == 1 {
+            result = result.mul(&base);
+        }
+        exponent >>= 1;
+        if exponent > 0 {
+            base = base.mul(&base);
+        }
     }
-    value
+    result
 }
 
 /// The digits of `10^exponent`, for `bc`'s `obase`.
 pub fn power_of_ten(exponent: usize) -> BigInt {
     pow10(exponent)
 }
-
-/// `count` places of a `BigInt`, decimal, for the callers' formatting.
-pub const DIGITS_PER_LIMB: usize = BASE_DIGITS;
 
 #[cfg(test)]
 mod tests {
@@ -570,5 +392,21 @@ mod tests {
             BigInt::parse("152415787532388345526596755677489").unwrap().sqrt().unwrap().to_string(),
             "12345678901234567"
         );
+    }
+
+    #[test]
+    fn large_multiplication_and_division_stress() {
+        let a = BigInt::parse(&"9".repeat(300)).unwrap();
+        let b = BigInt::parse(&"7".repeat(200)).unwrap();
+        let product = a.mul(&b);
+        let (quotient, remainder) = product.div_rem(&b).unwrap();
+        assert_eq!(quotient.to_string(), a.to_string());
+        assert!(remainder.is_zero());
+        let (quotient, remainder) = product.add(&BigInt::from_i64(12345)).div_rem(&b).unwrap();
+        assert_eq!(quotient.to_string(), a.to_string());
+        assert_eq!(remainder.to_string(), "12345");
+        let (quotient, remainder) = a.negate().mul(&b).div_rem(&b).unwrap();
+        assert_eq!(quotient.to_string(), a.negate().to_string());
+        assert!(remainder.is_zero());
     }
 }

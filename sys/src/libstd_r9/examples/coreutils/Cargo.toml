@@ -15,6 +15,8 @@ encoding_rs = { version = "0.8", default-features = false, features = ["alloc"] 
 md-5 = { version = "0.10", default-features = false }
 sha1 = { version = "0.10", default-features = false, features = ["force-soft"] }
 sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
+num-bigint = { version = "0.4", default-features = false }
+num-traits = { version = "0.2", default-features = false }
 
 # sha1 and sha2 name cpufeatures for x86 SHA-NI/AVX2 detection.  Its
 # aarch64 targets would put libc in the lock and r9 has none, so the
