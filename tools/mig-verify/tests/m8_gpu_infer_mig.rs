@@ -346,12 +346,20 @@ fn venus_state_replay_and_venti_weight_skip_produce_identical_logits() {
     assert_eq!(venue_remap.wsys_for(surface_info.gpu_res_id), Some(4242));
 
     // Zero weight payload and zero RAM crossed the migration wire.
-    cluster.counters.metadata_bytes_sent = (state_bin.len() + ring.len()) as u64;
-    cluster.counters.venti_skipped_bytes = stats.weight_bytes_skipped;
-    cluster.counters.venti_skipped_pages = 18;
+    cluster.account_gpu_transfer(
+        (state_bin.len() + ring.len()) as u64,
+        stats.weight_bytes_skipped,
+        18,
+        0,
+    );
     assert_eq!(cluster.counters.ram_bytes_sent, 0, "no weight/RAM payload on the wire");
+    assert_eq!(cluster.counters.ram_pages_sent, 0);
+    assert_eq!(cluster.counters.metadata_bytes_sent, (state_bin.len() + ring.len()) as u64);
+    assert_eq!(cluster.counters.venti_skipped_bytes, weight_bytes);
+    assert_eq!(cluster.counters.venti_skipped_pages, 18);
     assert_eq!(cluster.counters.venti_reopen_rpcs, 0);
     assert_eq!(cluster.counters.tlease_revoke_frames, 0);
+    assert!(cluster.counters.zero_forbidden());
 
     // The replay's fence continues past the state.bin watermark.
     let next = dst_venus

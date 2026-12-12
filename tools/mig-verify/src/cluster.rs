@@ -484,6 +484,39 @@ impl Cluster {
         outcome
     }
 
+    /// Record the metadata, weight-skip and (zero) RAM accounting for one
+    /// `#G` stage migration.
+    pub fn account_gpu_transfer(
+        &mut self,
+        metadata_bytes: u64,
+        weight_bytes: u64,
+        weight_pages: u64,
+        ram_bytes: u64,
+    ) {
+        self.counters.metadata_bytes_sent =
+            self.counters.metadata_bytes_sent.saturating_add(metadata_bytes);
+        self.counters.venti_skipped_bytes =
+            self.counters.venti_skipped_bytes.saturating_add(weight_bytes);
+        self.counters.venti_skipped_pages =
+            self.counters.venti_skipped_pages.saturating_add(weight_pages);
+        self.counters.ram_bytes_sent = self.counters.ram_bytes_sent.saturating_add(ram_bytes);
+        self.counters.ram_pages_sent = self
+            .counters
+            .ram_pages_sent
+            .saturating_add(ram_bytes / 4096);
+    }
+
+    /// Record one `#V` migration's copied guest RAM and snapshot metadata.
+    pub fn account_vm_transfer(&mut self, ram_bytes: u64, metadata_bytes: u64) {
+        self.counters.ram_bytes_sent = self.counters.ram_bytes_sent.saturating_add(ram_bytes);
+        self.counters.ram_pages_sent = self
+            .counters
+            .ram_pages_sent
+            .saturating_add(ram_bytes / 4096);
+        self.counters.metadata_bytes_sent =
+            self.counters.metadata_bytes_sent.saturating_add(metadata_bytes);
+    }
+
     /// Execute one `Treclaim(LIVE_SWAP)` batch directly against `fossil01`
     /// (used by the negative and writer-generation pins).
     pub fn treclaim(

@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use mig_verify::cluster::Cluster;
 use mig_verify::microvm::{
     ACTIVE_RAM, BLK_BASE, CONSOLE_BASE, MicroVmNode, VMSLOT_PAGES, bus_has_device,
     migrate_microvm, snapshot_regs,
@@ -19,6 +20,7 @@ const SECTOR: usize = 512;
 fn r9sl_microvm_precopy_preserves_ram_registers_and_queue_indices() {
     let mut src = MicroVmNode::boot();
     let mut dst = MicroVmNode::boot();
+    let mut cluster = Cluster::new();
 
     // Describe the guest with a deterministic RAM pattern and live I/O.
     for page in 0..64u64 {
@@ -34,6 +36,20 @@ fn r9sl_microvm_precopy_preserves_ram_registers_and_queue_indices() {
 
     let source_regs: Vec<Vec<u8>> = src.vcpu_regs().iter().map(|regs| regs.encode()).collect();
     let report = migrate_microvm(&mut src, &mut dst);
+    cluster.account_vm_transfer(
+        report.devvm_pages_copied * PAGE_SIZE,
+        report.snapshot_bytes.len() as u64,
+    );
+    assert_eq!(
+        cluster.counters.ram_bytes_sent,
+        report.devvm_pages_copied * PAGE_SIZE,
+        "every copied guest page is counted"
+    );
+    assert_eq!(
+        cluster.counters.metadata_bytes_sent,
+        report.snapshot_bytes.len() as u64
+    );
+    assert!(cluster.counters.zero_forbidden());
 
     // --------------------------------------------------------------
     // Pre-copy shape.
