@@ -29,3 +29,75 @@ error: could not compile `venti` (lib) due to 7 previous errors
 The crate, its manifest, its workspace membership and the whole
 `tag_codec.rs` test file existed; not one module did.  A compile error
 because the symbols do not exist yet is the RED the plan names.
+
+## Task 2 — `VentiTphtIndex`: the fold is a hint
+
+**Red (2026-12-12, the whole `index.rs` test file written, no `index`
+module):**
+
+```
+$ nix develop -c cargo test -p venti --test index
+error[E0583]: file not found for module `index`
+  --> venti/src/lib.rs:18:1
+   |
+18 | pub mod index;
+   | ^^^^^^^^^^^^^^
+   |
+   = help: to create the module `index`, create file "venti/src/index.rs" or "venti/src/index/mod.rs"
+
+error: could not compile `venti` (lib) due to 1 previous error
+```
+
+**Green:** `nix develop -c cargo test -p venti --test index` — 8 passed, 0
+failed; `nix develop -c cargo test -p venti --lib` — 2 passed (the floor
+constant and the power-of-two boundaries).
+
+### Mutation reds, each applied, run and caught
+
+**(a) Drop the four-word score compare** — `same_score` compares only the
+two folds (`stored[0..2] == words[0..2]`) instead of all four words:
+
+```
+$ nix develop -c cargo test -p venti --test index
+test a_collision_on_both_folds_is_refused_never_conflated ... FAILED
+thread '...' panicked at venti/tests/index.rs:53:5:
+assertion `left == right` failed: the second score is refused, not written over the first
+  left: Ok(AlreadyPresent(10))
+ right: Err(HintCollision)
+test result: FAILED. 7 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+Without the two tail words a 128-bit fold collision is conflated with the
+first block: exactly the failure T-13-04 names.
+
+**(b) Key the chain by the head fold** — `insert`, `lookup` and `remove`
+pass `head_fold(score)` as the chained key instead of `chain_fold(score)`:
+
+```
+$ nix develop -c cargo test -p venti --test index
+test two_scores_sharing_the_head_fold_both_resolve_to_their_own_entry ... FAILED
+test a_head_collision_cannot_remove_the_other_block ... FAILED
+test result: FAILED. 6 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+Both blocks of an ordinary 64-bit head collision collapse into one chain
+entry; the second insert is refused and the first block's entry is what a
+lookup of either score would return.
+
+**(c) Truncate the entry offset to `u32`** — `insert` stores
+`entry_offset as u32 as u64`:
+
+```
+$ nix develop -c cargo test -p venti --test index
+test an_entry_offset_for_block_2_to_the_33_round_trips ... FAILED
+  left: Some(66496)
+ right: Some(8796093088704)
+test lookup_of_an_absent_score_is_none_and_remove_is_once ... FAILED
+  left: Some(2596069104)
+ right: Some(1311768467463790320)
+test result: FAILED. 6 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+Both the 2^33 block's tag address (8,796,093,088,704) and an ordinary
+64-bit offset are cut; STOR-08's past-32-bit proof catches it.
+

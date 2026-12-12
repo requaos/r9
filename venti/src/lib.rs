@@ -15,5 +15,6 @@
 extern crate alloc;
 
 pub mod blockdev;
+pub mod index;
 pub mod score;
 pub mod tag;
