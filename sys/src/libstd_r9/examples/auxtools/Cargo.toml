@@ -11,9 +11,19 @@ description = "Plan 9 auth, aux and USB system helpers with 9P protocol cores"
 [workspace]
 
 [dependencies]
+cfb = "0.17"
 crypto = { path = "../../../../../crypto" }
+html5gum = { version = "0.9", default-features = false }
+init = { path = "../init" }
 r9-9p = { path = "../r9-9p" }
 zeroize = { version = "=1.9.2", features = ["alloc"] }
+
+# r9 has no C and no libc: crypto already selects blake3's pure backends,
+# and these shims keep cc and cpufeatures' OS bindings out of the graph.
+[patch.crates-io]
+cc = { path = "vendor/cc" }
+cpufeatures-0-2 = { path = "vendor/cpufeatures-0.2", package = "cpufeatures" }
+cpufeatures-0-3 = { path = "vendor/cpufeatures-0.3", package = "cpufeatures" }
 
 [profile.dev]
 panic = "abort"

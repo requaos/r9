@@ -13,7 +13,8 @@ use crate::disksim::DiskSim;
 use crate::flashfs::{FlashFs, FlashImage};
 use crate::gpsfs::GpsFs;
 use crate::misc::{
-    MouseDecoder, StatusBar, copy_lines, data2s, depend_rule, dependencies, html_escape, rdwr_once,
+    MouseDecoder, StatusBar, copy_lines, data2s, depend_rule, dependencies, html_sanitize,
+    rdwr_once,
 };
 use crate::mklatinkbd::ComposeTable;
 use crate::msexceltables::parse_biff;
@@ -656,7 +657,7 @@ fn htmlsanitize(args: &[String]) -> i32 {
         Ok(text) => text,
         Err(code) => return code,
     };
-    print!("{}", html_escape(&text));
+    print!("{}", html_sanitize(&text));
     0
 }
 

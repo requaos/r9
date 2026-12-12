@@ -1,9 +1,14 @@
-//! `auth/newns`: parse a Plan 9 `/lib/namespace` file and apply it to a
-//! namespace backend, then run a command in that namespace.
+//! `auth/newns`: a thin adapter over `init`'s `/lib/namespace` parser.
+//!
+//! The grammar, quoting, `$name` expansion and includes live in
+//! [`init::newns`]; this module only translates its callbacks into the
+//! backend the CLI records or applies.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use init::newns as shared;
 
 /// The flags a `bind` or `mount` line carries.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -14,150 +19,21 @@ pub struct NsFlags {
     pub before: bool,
     /// `-c`: create the mount point.
     pub create: bool,
-    /// `-C`: do not create.
-    pub no_create: bool,
-    /// `-N`: no authentication.
-    pub no_auth: bool,
+    /// `-C`: cache the mount.
+    pub cache: bool,
     /// Other single-letter flags, for diagnostics.
     pub other: BTreeSet<char>,
 }
 
-/// One namespace operation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Op {
-    /// `mount source mountpoint [spec]`.
-    Mount {
-        /// Flags.
-        flags: NsFlags,
-        /// The server or file to mount.
-        source: String,
-        /// Where it appears.
-        mountpoint: String,
-        /// The 9P attach specifier.
-        spec: Option<String>,
-    },
-    /// `bind source mountpoint`.
-    Bind {
-        /// Flags.
-        flags: NsFlags,
-        /// The existing tree.
-        source: String,
-        /// Where it appears.
-        mountpoint: String,
-    },
-    /// `unmount mountpoint`.
-    Unmount {
-        /// The mount point.
-        mountpoint: String,
-    },
-    /// `cd directory`, applied before the command runs.
-    Chdir(String),
-}
-
-/// A parsed namespace file.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Namespace {
-    /// The operations, in file order.
-    pub ops: Vec<Op>,
-}
-
-impl Namespace {
-    /// Parse a namespace file.  Blank lines and `#` comments are ignored.
-    pub fn parse(text: &str) -> Result<Self, String> {
-        let mut ops = Vec::new();
-        for (index, line) in text.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let fields = split_fields(line);
-            if fields.is_empty() {
-                continue;
-            }
-            let (verb, operands) = (&fields[0], &fields[1..]);
-            let mut flags = NsFlags::default();
-            let mut at = 0;
-            while at < operands.len() && operands[at].starts_with('-') && operands[at] != "-" {
-                for flag in operands[at].trim_start_matches('-').chars() {
-                    match flag {
-                        'a' => flags.after = true,
-                        'b' => flags.before = true,
-                        'c' => flags.create = true,
-                        'C' => flags.no_create = true,
-                        'N' => flags.no_auth = true,
-                        other => {
-                            flags.other.insert(other);
-                        }
-                    }
-                }
-                at += 1;
-            }
-            let rest = &operands[at..];
-            let op = match verb.as_str() {
-                "mount" => {
-                    if rest.len() < 2 {
-                        return Err(format!(
-                            "line {}: mount needs source and mountpoint",
-                            index + 1
-                        ));
-                    }
-                    Op::Mount {
-                        flags,
-                        source: rest[0].clone(),
-                        mountpoint: rest[1].clone(),
-                        spec: rest.get(2).cloned(),
-                    }
-                }
-                "bind" => {
-                    if rest.len() < 2 {
-                        return Err(format!(
-                            "line {}: bind needs source and mountpoint",
-                            index + 1
-                        ));
-                    }
-                    Op::Bind { flags, source: rest[0].clone(), mountpoint: rest[1].clone() }
-                }
-                "unmount" => {
-                    if rest.is_empty() {
-                        return Err(format!("line {}: unmount needs a mountpoint", index + 1));
-                    }
-                    Op::Unmount { mountpoint: rest[0].clone() }
-                }
-                "cd" => {
-                    if rest.is_empty() {
-                        return Err(format!("line {}: cd needs a directory", index + 1));
-                    }
-                    Op::Chdir(rest[0].clone())
-                }
-                other => return Err(format!("line {}: unknown operation {other}", index + 1)),
-            };
-            ops.push(op);
+impl From<shared::NsFlags> for NsFlags {
+    fn from(flags: shared::NsFlags) -> Self {
+        Self {
+            after: flags.after,
+            before: flags.before,
+            create: flags.create,
+            cache: flags.cache,
+            other: BTreeSet::new(),
         }
-        Ok(Self { ops })
-    }
-
-    /// Read and parse a namespace file.
-    pub fn load(path: &Path) -> std::io::Result<Self> {
-        let text = fs::read_to_string(path)?;
-        Self::parse(&text)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
-    }
-
-    /// Apply the operations to a backend.
-    pub fn apply(&self, backend: &mut dyn Backend) -> Result<(), String> {
-        for op in &self.ops {
-            match op {
-                Op::Mount { flags, source, mountpoint, spec } => {
-                    backend.mount(flags, source, mountpoint, spec.as_deref())?
-                }
-                Op::Bind { flags, source, mountpoint } => {
-                    backend.bind(flags, source, mountpoint)?
-                }
-                Op::Unmount { mountpoint } => backend.unmount(mountpoint)?,
-                Op::Chdir(directory) => backend.chdir(directory)?,
-            }
-        }
-        Ok(())
     }
 }
 
@@ -177,12 +53,114 @@ pub trait Backend {
     fn unmount(&mut self, mountpoint: &str) -> Result<(), String>;
     /// Change the working directory.
     fn chdir(&mut self, directory: &str) -> Result<(), String>;
+    /// `clear`: a new, empty namespace.
+    fn clear(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    /// `import`: mount another machine's tree.
+    fn import(
+        &mut self,
+        _flags: &NsFlags,
+        _system: &str,
+        _tree: &str,
+        _target: &str,
+    ) -> Result<(), String> {
+        Err(String::from("import is not supported"))
+    }
+}
+
+/// A parsed namespace file.
+#[derive(Clone, Debug)]
+pub struct Namespace {
+    text: String,
+    path: String,
+}
+
+impl Namespace {
+    /// Parse a namespace file.  Blank lines and `#` comments are ignored.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        Ok(Self { text: text.to_owned(), path: String::from("<memory>") })
+    }
+
+    /// Read and parse a namespace file.
+    pub fn load(path: &Path) -> std::io::Result<Self> {
+        Ok(Self { text: fs::read_to_string(path)?, path: path.display().to_string() })
+    }
+
+    /// Apply the operations to a backend.
+    pub fn apply(&self, backend: &mut dyn Backend) -> Result<(), String> {
+        let mut ops = Ops { backend, text: Some(self.text.clone()) };
+        shared::add(&mut ops, &self.path)
+    }
+}
+
+struct Ops<'a> {
+    backend: &'a mut dyn Backend,
+    text: Option<String>,
+}
+
+impl shared::NamespaceOps for Ops<'_> {
+    fn new_namespace(&mut self) -> Result<(), String> {
+        self.backend.clear()
+    }
+
+    fn clear_namespace(&mut self) -> Result<(), String> {
+        self.backend.clear()
+    }
+
+    fn bind(&mut self, source: &str, target: &str, flags: shared::NsFlags) -> Result<(), String> {
+        self.backend.bind(&flags.into(), source, target)
+    }
+
+    fn mount(
+        &mut self,
+        source: &str,
+        target: &str,
+        aname: &str,
+        flags: shared::NsFlags,
+    ) -> Result<(), String> {
+        let spec = (!aname.is_empty()).then_some(aname);
+        self.backend.mount(&flags.into(), source, target, spec)
+    }
+
+    fn unmount(&mut self, _source: Option<&str>, target: &str) -> Result<(), String> {
+        self.backend.unmount(target)
+    }
+
+    fn chdir(&mut self, path: &str) -> Result<(), String> {
+        self.backend.chdir(path)
+    }
+
+    fn import(
+        &mut self,
+        system: &str,
+        tree: &str,
+        target: &str,
+        flags: shared::NsFlags,
+    ) -> Result<(), String> {
+        self.backend.import(&flags.into(), system, tree, target)
+    }
+
+    fn read_file(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        if let Some(text) = self.text.take() {
+            return Ok(text.into_bytes());
+        }
+        fs::read(path).map_err(|error| error.to_string())
+    }
+
+    fn env(&mut self, name: &str) -> Option<String> {
+        std::env::var(name).ok()
+    }
+
+    fn set_env(&mut self, _name: &str, _value: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// A backend that records operations, for `-d` and for tests.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RecordingBackend {
-    /// The operations as `verb source mountpoint`.
+    /// The operations as `verb flags source mountpoint`.
     pub operations: Vec<String>,
 }
 
@@ -218,6 +196,22 @@ impl Backend for RecordingBackend {
         self.operations.push(format!("cd {directory}"));
         Ok(())
     }
+
+    fn clear(&mut self) -> Result<(), String> {
+        self.operations.push(String::from("clear"));
+        Ok(())
+    }
+
+    fn import(
+        &mut self,
+        flags: &NsFlags,
+        system: &str,
+        tree: &str,
+        target: &str,
+    ) -> Result<(), String> {
+        self.operations.push(format!("import {}{} {tree} {target}", flags_text(flags), system));
+        Ok(())
+    }
 }
 
 fn flags_text(flags: &NsFlags) -> String {
@@ -231,54 +225,13 @@ fn flags_text(flags: &NsFlags) -> String {
     if flags.create {
         out.push_str("-c ");
     }
-    if flags.no_create {
+    if flags.cache {
         out.push_str("-C ");
-    }
-    if flags.no_auth {
-        out.push_str("-N ");
     }
     for flag in &flags.other {
         out.push('-');
         out.push(*flag);
         out.push(' ');
-    }
-    out
-}
-
-/// Split a namespace line, honouring quotes and backslash escapes.
-pub fn split_fields(line: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut quote: Option<char> = None;
-    let mut have = false;
-    let mut chars = line.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' | '\'' if quote.is_none() => {
-                quote = Some(ch);
-                have = true;
-            }
-            ch if Some(ch) == quote => quote = None,
-            '\\' => {
-                if let Some(next) = chars.next() {
-                    current.push(next);
-                }
-                have = true;
-            }
-            ch if ch.is_whitespace() && quote.is_none() => {
-                if have {
-                    out.push(std::mem::take(&mut current));
-                    have = false;
-                }
-            }
-            _ => {
-                current.push(ch);
-                have = true;
-            }
-        }
-    }
-    if have {
-        out.push(current);
     }
     out
 }
@@ -300,40 +253,57 @@ bind /proc /proc
 mount -N tcp!fs!564 /n/fs "/a spec"
 unmount /n/old
 cd /usr/glenda
+clear
 "#;
 
     #[test]
     fn parse_mounts_binds_and_flags() {
         let ns = Namespace::parse(NAMESPACE).unwrap();
-        assert_eq!(ns.ops.len(), 6);
-        let Op::Mount { flags, source, mountpoint, .. } = &ns.ops[0] else { panic!("mount") };
-        assert!(flags.after && flags.create && !flags.before);
-        assert_eq!(source, "/srv/boot");
-        assert_eq!(mountpoint, "/root");
-        let Op::Bind { flags, .. } = &ns.ops[1] else { panic!("bind") };
-        assert!(flags.before);
-        let Op::Mount { spec, .. } = &ns.ops[3] else { panic!("mount") };
-        assert_eq!(spec.as_deref(), Some("/a spec"));
         let mut backend = RecordingBackend::default();
         ns.apply(&mut backend).unwrap();
-        assert_eq!(backend.operations.len(), 6);
-        assert!(backend.operations[0].starts_with("mount -a -c "));
-        assert_eq!(backend.operations[5], "cd /usr/glenda");
+        assert_eq!(
+            backend.operations,
+            vec![
+                "mount -a -c /srv/boot /root",
+                "bind -b /usr/glenda /usr",
+                "bind /proc /proc",
+                "unmount /n/old",
+                "cd /usr/glenda",
+                "clear",
+            ]
+        );
     }
 
     #[test]
-    fn malformed_lines_are_errors() {
-        assert!(Namespace::parse("mount only-source\n").is_err());
-        assert!(Namespace::parse("bind one\n").is_err());
-        assert!(Namespace::parse("frobnicate /a /b\n").is_err());
-        assert!(Namespace::parse("unmount\n").is_err());
+    fn unsupported_flags_and_shapes_are_skipped_like_the_donor() {
+        let ns = Namespace::parse("bind -N /a /b\nmount -z /a /b\nbind only-one\n").unwrap();
+        let mut backend = RecordingBackend::default();
+        ns.apply(&mut backend).unwrap();
+        assert!(backend.operations.is_empty(), "{:?}", backend.operations);
     }
 
     #[test]
-    fn comments_and_quotes_are_handled() {
-        let ns = Namespace::parse("# x\nbind '/a b' \"/c d\"\n").unwrap();
-        let Op::Bind { source, mountpoint, .. } = &ns.ops[0] else { panic!() };
-        assert_eq!(source, "/a b");
-        assert_eq!(mountpoint, "/c d");
+    fn comments_and_single_quotes_are_handled() {
+        let ns = Namespace::parse("# x\nbind '/a b' '/c d'\n").unwrap();
+        let mut backend = RecordingBackend::default();
+        ns.apply(&mut backend).unwrap();
+        assert_eq!(backend.operations, vec![String::from("bind /a b /c d")]);
+    }
+
+    #[test]
+    fn includes_are_read_through_the_backend() {
+        let dir = crate::util::TempDir::new("newns").unwrap();
+        let main = dir.join("namespace");
+        let extra = dir.join("extra");
+        fs::write(&main, "bind /a /b\n. ").unwrap();
+        fs::write(&extra, "cd /inner\n").unwrap();
+        let mut text = fs::read_to_string(&main).unwrap();
+        text.push_str(&extra.display().to_string());
+        text.push('\n');
+        fs::write(&main, text).unwrap();
+        let ns = Namespace::load(&main).unwrap();
+        let mut backend = RecordingBackend::default();
+        ns.apply(&mut backend).unwrap();
+        assert_eq!(backend.operations, vec!["bind /a /b", "cd /inner"]);
     }
 }
