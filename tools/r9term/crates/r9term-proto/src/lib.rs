@@ -2,5 +2,6 @@
 
 #![forbid(unsafe_code)]
 
+pub mod compound;
 pub mod handshake;
 pub mod qr_enroll;
