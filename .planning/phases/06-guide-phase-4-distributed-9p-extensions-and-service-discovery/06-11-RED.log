@@ -1,0 +1,64 @@
+# Plan 06-11 RED — union, healthy replicas and the ring
+
+The host pins are `port/tests/union_test.rs` and
+`port/tests/mnt_ring_test.rs`; the ring design was written first
+(`06-11-RING-DESIGN.md`, D-12).
+
+## RED iteration 1 — the modules do not exist
+
+`cargo test -p port --test union_test` could not compile:
+
+```
+error[E0432]: unresolved import `port::union`
+```
+
+There was no `UnionRouteEntry`, `UnionLayer`, `UnionTable`, `UnionProbe`
+or `MNT_MESH_SOFT` mount bit, and no ring module at all.
+
+## RED iteration 2 — the first union pin run
+
+The coordinator's first shape had three correctness bugs the pins
+caught:
+
+- the route lookup's `same` closure compared the qid word with the key,
+  so every cached route was a miss;
+- `advance_clock` did not advance enough for a 4-bit window in one call
+  (the pin now advances through the window);
+- `ProbeAnswer` derived `PartialEq` while `Qid` does not, so equality
+  moved to comparing `Qid::path` and `Result::err()`.
+
+## RED iteration 3 — the ring's first pin run
+
+- The completion ring reused the submission ring's descriptor slots, so
+  the user reaped tag 0; the descriptor region now holds SQ entries then
+  CQ entries (`2 * entries * 64`).
+- A read descriptor carries `len` as the requested length and no
+  payload; `submit` demanded `payload.len() == len` for every opcode.
+  It now requires that only for writes and refuses payloads on
+  read/flush.
+- The producer's CQ reap read the wrong index (`cq_tail` instead of
+  `cq_head`).
+- A hostile `buf_off`/`len` now completes with `EINVAL` without touching
+  the arena; the pins inject one directly.
+
+## GREEN (host)
+
+- `union_test`: 32-byte route entry, Roaring skip filter, highest
+  priority wins over an earlier lower answer, equal priority commits the
+  earliest completion (D-11), soft-mount timeout degrades and keepalive
+  restores, an isolated soft mount returns `TimedOut` without probing,
+  dynamic layers probe without a filter, the route cache avoids probes,
+  and the 4-bit clock evicts stale routes.  8/8.
+- `mnt_ring_test`: healthy-replica Roaring transitions and the
+  `#m/healthy_replicas` file view; ring submit/complete, wrap/full/empty,
+  out-of-bounds and mismatch rejection, and hangup refusal.  5/5.
+
+## Still to reach the Wave 2 stop
+
+- The live `/dev/mnt/<conn>/ring` node over `segattach(SG_SHARED, …)`
+  (the design and host ring are in place; the arch shared-segment mapping
+  is the remaining wiring).
+- `Mnt` transport `rebind`/`endpoint` roaming with `Treclaim` replay and
+  `Tstream` resume.
+- The two-CPU `-smp 2` semantics gate and **Owner Stop 2**
+  (`06-WAVE-2-PORT-DIFF.patch`, `06-OWNER-STOP-2.md`).

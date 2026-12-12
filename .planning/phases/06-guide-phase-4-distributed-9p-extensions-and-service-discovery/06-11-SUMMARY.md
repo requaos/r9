@@ -1,0 +1,77 @@
+# Plan 06-11 — union mounts, healthy replicas and the ring: summary (partial)
+
+**Status (2026-12-11).**  Wave 2 host semantics are green; the plan is
+**not complete**.  `union.rs`, the `#m` healthy-replica bitmap and the
+ring core/design are landed and pinned.  The live
+`/dev/mnt/<conn>/ring` `segattach` node, `Mnt` transport rebind with
+`Treclaim`/`Tstream` resume, and the two-CPU `-smp 2` semantics gate are
+still open, so `DIST-06`, `DIST-08` and `DIST-12` are **not ticked**.
+This is the **Owner Stop 2** pause required by the plan
+(`autonomous: false`).
+
+## Landed
+
+### `port/src/union.rs` (`#[forbid(unsafe_code)]`)
+
+- `UnionLayer`: priority, dynamic/soft flags, `degraded` atomic,
+  generation and a Roaring `entry_hashes` skip filter of
+  `(parent_qid, name)` hashes.
+- `UnionProbe`: the injected parallel-dispatch seam; the table gives it
+  the matching layers and gets answers in completion order.
+- `UnionTable`: highest-priority answer wins; among equal priorities the
+  earliest completion wins (D-11); non-matching static layers are never
+  probed; dynamic layers probe without a published filter.
+- 32-byte `UnionRouteEntry` in a quotiented
+  `FlattenedTphtShard<4>` with a 4-bit use clock; `advance_clock` evicts
+  routes older than the window; a layer generation change or a degraded
+  soft layer invalidates a cached route.
+- `MNT_MESH_SOFT` (`0x20`) is a real mount flag: `Pgrp::bind` preserves
+  it, `MMASK` accepts it, and a soft layer that exceeds its probe budget
+  is marked degraded, bypassed on later walks, and restored by
+  `mark_healthy`.  A fully degraded union returns `TimedOut` without a
+  probe instead of wedging.
+
+### `#m` healthy replicas (`DIST-12`)
+
+`mark_health(id, up)` maintains a live `RoaringBitmap` and bumps
+`healthy_generation` on every transition.  `#m/healthy_replicas` walks,
+opens read-only and reads `# gen=N` plus the healthy ids;
+`#m/ctl health <id> up|down` performs the transition.
+
+### Ring (`DIST-08`, D-12)
+
+`06-11-RING-DESIGN.md` fixes the 4 KiB header, SQ/CQ 64-byte
+descriptors, data arena, SPSC Acquire/Release ordering, doorbells and the
+hostile-descriptor bounds rules.  `port/src/ring.rs`
+(`#[forbid(unsafe_code)]`) implements that protocol over the safe atomic
+words: submit/complete, wrap/full/empty, hangup, payload/opcode checks,
+and `EINVAL` completion for an out-of-bounds descriptor without touching
+the arena.
+
+## Verification
+
+| Check | Result |
+|---|---|
+| `cargo test -p port --test union_test` | **8/8** |
+| `cargo test -p port --test mnt_ring_test` | **5/5** |
+| `cargo xtask test` | 2,089 passed, 0 failed, 4 ignored (twice) |
+| `cargo xtask test-9p` | 32 legs / 414 tests (twice) |
+| `cargo xtask check` / `clippy` | rc=0 |
+| `cargo xtask build --arch {aarch64,x86-64}` | rc=0 |
+| fixed two-VM aarch64 gate (TCG) | **PASS** |
+| QEMU L2 `stream` gate (HVF) | **PASS** |
+| `06-WAVE-2-PORT-DIFF.patch` | 19 files under `port/src/` |
+
+## Open before `DIST-06`/`DIST-08`/`DIST-12` tick
+
+- **Live ring node:** `/dev/mnt/<conn>/ring` over
+  `segattach(SG_SHARED, …)` needs the arch `SharedSegment` mapping
+  exposed to the `#M` node; the design and safe ring protocol are ready.
+- **Transport rebind/roaming:** `Mnt` session swap keyed by `NodeId`,
+  `Treclaim` handle replay, `Tstream` 4 KiB resume, and the
+  authenticated UDP `MeshRouteHeader` endpoint update.
+- **Two-CPU semantics gate:** `-smp 2` compound/stream/lease/union/
+  soft-mount/link-drop/rebind/ring gate, then `06-OWNER-STOP-2` sign-off.
+- **Union integration:** the coordinator is host-pinned; wiring it into
+  `namec::walk_one_union` for real mount chains (with a kernel
+  `UnionProbe`) is the live step.
