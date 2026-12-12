@@ -21,13 +21,13 @@ use ds::tpht::store::TphtStore;
 
 use crate::VentiError;
 use crate::blockdev::BlockDevice;
-use crate::compress::{CompressLevel, Compressor, NoCompressor};
+use crate::compress::{CompressError, CompressLevel, Compressor, NoCompressor};
 use crate::format::{self, Geometry, Header};
 use crate::index::{IndexError, IndexPlan, Insert, VentiTphtIndex, WORDS, plan_index};
 use crate::score::{Score, score_of};
 use crate::tag::{
-    BLOCK_SIZE, BlockType, COMPRESS_NONE, TAG_ENTRY_SIZE, TAG_SLAB_SIZE, TAGS_PER_SLAB, TagEntry,
-    TagTable, tag_addr,
+    BLOCK_SIZE, BlockType, COMPRESS_NONE, CompressionAlgo, TAG_ENTRY_SIZE, TAG_SLAB_SIZE,
+    TAGS_PER_SLAB, TagEntry, TagTable, tag_addr,
 };
 
 /// What a store is opened with.  `budget_bytes` is required — no default —
@@ -76,6 +76,19 @@ pub struct PutOutcome {
     pub entry_offset: u64,
     /// Whether identical plaintext was already stored.
     pub already_present: bool,
+    /// Why the payload was stored uncompressed, when it was (D-22).
+    pub stored_raw: Option<StoredRaw>,
+}
+
+/// Why a put stored its payload uncompressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoredRaw {
+    /// No codec is installed; `COMPRESS_NONE` is the store's only encoding.
+    NoCodec,
+    /// The codec's output was not smaller than the plaintext (D-22).
+    NotSmaller,
+    /// The codec refused; the plaintext was stored and tagged `COMPRESS_NONE`.
+    Codec(CompressError),
 }
 
 /// The super-block a put may still append to.
@@ -198,15 +211,35 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         }
         let score = score_of(plaintext);
         if let Some(entry_offset) = self.index.lookup(&score) {
-            return Ok(PutOutcome { score, entry_offset, already_present: true });
+            return Ok(PutOutcome { score, entry_offset, already_present: true, stored_raw: None });
         }
 
-        let (mut algo, mut len) =
-            self.compressor.compress(plaintext, options.level, &mut self.scratch);
-        if len >= plaintext.len() {
-            algo = COMPRESS_NONE;
-            len = plaintext.len();
-        }
+        // D-22: the score is computed before compression and the codec's
+        // `NotSmaller` is an ordinary answer, not a failure.  A real codec
+        // error is not fatal either: the plaintext is stored and the reason
+        // is named in the outcome.
+        let compressor_algo = self.compressor.algo();
+        let mut stored_raw = None;
+        let (algo, len) = if compressor_algo == CompressionAlgo::None {
+            stored_raw = Some(StoredRaw::NoCodec);
+            (COMPRESS_NONE, plaintext.len())
+        } else {
+            match self.compressor.compress(plaintext, options.level, &mut self.scratch) {
+                Ok(len) if len < plaintext.len() => (compressor_algo as u8, len),
+                Ok(_) => {
+                    stored_raw = Some(StoredRaw::NotSmaller);
+                    (COMPRESS_NONE, plaintext.len())
+                }
+                Err(CompressError::NotSmaller) => {
+                    stored_raw = Some(StoredRaw::NotSmaller);
+                    (COMPRESS_NONE, plaintext.len())
+                }
+                Err(error) => {
+                    stored_raw = Some(StoredRaw::Codec(error));
+                    (COMPRESS_NONE, plaintext.len())
+                }
+            }
+        };
         if len > BLOCK_SIZE {
             return Err(VentiError::BlockTooLarge);
         }
@@ -243,10 +276,10 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
 
         match self.index.insert(&score, tag_at) {
             Ok(Insert::Inserted) => {
-                Ok(PutOutcome { score, entry_offset: tag_at, already_present: false })
+                Ok(PutOutcome { score, entry_offset: tag_at, already_present: false, stored_raw })
             }
             Ok(Insert::AlreadyPresent(entry_offset)) => {
-                Ok(PutOutcome { score, entry_offset, already_present: true })
+                Ok(PutOutcome { score, entry_offset, already_present: true, stored_raw })
             }
             // The block is written but unindexed; the tag stays, and a later
             // replay finds it (stated: this put reports the error).
@@ -284,9 +317,59 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
 
     /// Read the block whose score is `score`, refusing corruption.
     pub fn get(&self, score: &Score) -> Result<Vec<u8>, VentiError> {
-        let entry_offset = self.index.lookup(score).ok_or(VentiError::NotFound)?;
+        let (entry_offset, tag) = self.find_tag(score)?;
         let (block, _slot) = self
             .geometry
+            .block_slot_of_tag_addr(entry_offset)
+            .ok_or(VentiError::Corrupt("index names no tag slot"))?;
+        let payload_at = self
+            .geometry
+            .payload_addr(block, tag.offset)
+            .ok_or(VentiError::Corrupt("payload address"))?;
+        let mut stored = vec![0u8; tag.compressed_size as usize];
+        self.dev.read_at(payload_at, &mut stored)?;
+
+        // `TagEntry::decode` already bounded `original_size <= 64 KiB` and
+        // `offset + compressed_size <= 64 KiB`; the decompression buffer is
+        // sized from the former, never from the stored size (T-13-13).
+        let mut plaintext = vec![0u8; tag.original_size as usize];
+        let algo = CompressionAlgo::from_u8(tag.compression_algo)
+            .ok_or(VentiError::Corrupt("compression algorithm"))?;
+        match algo {
+            CompressionAlgo::None => {
+                if stored.len() != plaintext.len() {
+                    return Err(VentiError::Corrupt("stored size disagrees with the tag"));
+                }
+                plaintext.copy_from_slice(&stored);
+            }
+            _ if algo == self.compressor.algo() => {
+                let written = self
+                    .compressor
+                    .decompress(&stored, plaintext.len(), &mut plaintext)
+                    .map_err(|_| VentiError::Corrupt("the compressed frame does not decode"))?;
+                if written != plaintext.len() {
+                    return Err(VentiError::Corrupt("the frame is the wrong size"));
+                }
+            }
+            _ => return Err(VentiError::Corrupt("compression algorithm not built")),
+        }
+        if score_of(&plaintext) != *score {
+            return Err(VentiError::Corrupt("payload does not match its score"));
+        }
+        Ok(plaintext)
+    }
+
+    /// The tag that names `score`, decoded and validated, without reading
+    /// the payload.  The tests' window on the algorithm and the sizes; GC
+    /// and consolidation read tags the same way.
+    pub fn tag_of(&self, score: &Score) -> Result<TagEntry, VentiError> {
+        self.find_tag(score).map(|(_, tag)| tag)
+    }
+
+    /// The tag's address and record, with the tag's score checked.
+    fn find_tag(&self, score: &Score) -> Result<(u64, TagEntry), VentiError> {
+        let entry_offset = self.index.lookup(score).ok_or(VentiError::NotFound)?;
+        self.geometry
             .block_slot_of_tag_addr(entry_offset)
             .ok_or(VentiError::Corrupt("index names no tag slot"))?;
         let mut tag_bytes = [0u8; TAG_ENTRY_SIZE];
@@ -295,21 +378,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         if tag.blake3_tag != *score {
             return Err(VentiError::Corrupt("tag names another score"));
         }
-        let payload_at = self
-            .geometry
-            .payload_addr(block, tag.offset)
-            .ok_or(VentiError::Corrupt("payload address"))?;
-        let mut stored = vec![0u8; tag.compressed_size as usize];
-        self.dev.read_at(payload_at, &mut stored)?;
-        let plaintext = self.compressor.decompress(
-            tag.compression_algo,
-            &stored,
-            tag.original_size as usize,
-        )?;
-        if score_of(&plaintext) != *score {
-            return Err(VentiError::Corrupt("payload does not match its score"));
-        }
-        Ok(plaintext)
+        Ok((entry_offset, tag))
     }
 
     /// Remove `score`: clear its tag and drop its index entry.  The payload's

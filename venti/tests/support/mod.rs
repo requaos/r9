@@ -1,10 +1,15 @@
 //! Test devices: a counting device (does a dedup put write a payload?) and a
-//! recording device (what order did the writes take?).
+//! recording device (what order did the writes take?), plus the compressors
+//! the seam tests install.
+
+#![allow(dead_code)] // each test binary uses a subset of these helpers
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use venti::blockdev::{BlockDevice, DevError, MemDevice};
+use venti::compress::{CompressError, CompressLevel, Compressor};
+use venti::tag::CompressionAlgo;
 
 /// A shared counter a test reads while the device is inside a store.
 #[derive(Clone, Default)]
@@ -116,5 +121,101 @@ impl BlockDevice for RecordingDevice {
 
     fn size(&self) -> u64 {
         self.inner.size()
+    }
+}
+
+/// A compressor that records every level it is asked for and stores the
+/// plaintext unchanged, so the store takes D-22's fallback.
+pub struct RecordingCompressor {
+    /// Every requested level, in call order.
+    pub levels: Rc<RefCell<Vec<CompressLevel>>>,
+}
+
+impl Compressor for RecordingCompressor {
+    fn algo(&self) -> CompressionAlgo {
+        CompressionAlgo::Zstd
+    }
+
+    fn compress(
+        &self,
+        input: &[u8],
+        level: CompressLevel,
+        out: &mut [u8],
+    ) -> Result<usize, CompressError> {
+        self.levels.borrow_mut().push(level);
+        if out.len() < input.len() {
+            return Err(CompressError::BufferTooSmall);
+        }
+        out[..input.len()].copy_from_slice(input);
+        Ok(input.len())
+    }
+
+    fn decompress(
+        &self,
+        _input: &[u8],
+        _original_size: usize,
+        _out: &mut [u8],
+    ) -> Result<usize, CompressError> {
+        Err(CompressError::Unsupported)
+    }
+}
+
+/// A compressor that always refuses, so a put must store raw and record why.
+pub struct FailingCompressor;
+
+impl Compressor for FailingCompressor {
+    fn algo(&self) -> CompressionAlgo {
+        CompressionAlgo::Zstd
+    }
+
+    fn compress(
+        &self,
+        _input: &[u8],
+        _level: CompressLevel,
+        _out: &mut [u8],
+    ) -> Result<usize, CompressError> {
+        Err(CompressError::Corrupt)
+    }
+
+    fn decompress(
+        &self,
+        _input: &[u8],
+        _original_size: usize,
+        _out: &mut [u8],
+    ) -> Result<usize, CompressError> {
+        Err(CompressError::Corrupt)
+    }
+}
+
+/// A compressor that tags `Zstd` but emits junk, to prove a lying tag is
+/// refused rather than handed back as plaintext.
+pub struct LyingCompressor;
+
+impl Compressor for LyingCompressor {
+    fn algo(&self) -> CompressionAlgo {
+        CompressionAlgo::Zstd
+    }
+
+    fn compress(
+        &self,
+        input: &[u8],
+        _level: CompressLevel,
+        out: &mut [u8],
+    ) -> Result<usize, CompressError> {
+        let len = 64.min(input.len().saturating_sub(1));
+        if out.len() < len {
+            return Err(CompressError::BufferTooSmall);
+        }
+        out[..len].fill(0xAA);
+        Ok(len)
+    }
+
+    fn decompress(
+        &self,
+        _input: &[u8],
+        _original_size: usize,
+        _out: &mut [u8],
+    ) -> Result<usize, CompressError> {
+        Err(CompressError::Corrupt)
     }
 }

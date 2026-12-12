@@ -4,12 +4,25 @@ version = "0.1.0"
 edition = "2024"
 
 # The store engine's own dependencies: the score is crypto's BLAKE3 (D-09) and
-# the index is ds's chained TPHT overflow (D-11).  No other dependency, no
-# external crate (D-08); the engines are not kernel crates, so the edge is
-# direct here and runs through `port` only when the engine is later mounted.
+# the index is ds's chained TPHT overflow (D-11).  D-20 added the owner's
+# codec; it stays behind the `Compressor` trait in `src/compress.rs`, so no
+# crate type reaches the store's format.  The engines are not kernel crates,
+# so the edge is direct here and runs through `port` only when the engine is
+# later mounted.
 [dependencies]
 crypto = { path = "../crypto" }
 ds = { path = "../ds" }
+
+# The Zstd codec the owner chose at 13-05's checkpoint (D-20): pure Rust,
+# no_std, no FFI and no build script.  `kernel-scalar` is required on the
+# soft-float none-elf targets — the crate refuses its SIMD tiers there — and
+# exactly this feature set was built for lib/x86_64-unknown-none-elf.json
+# and lib/aarch64-unknown-none-elf.json on the pinned nightly-2026-01-30
+# (13-COMPRESSION-DECISION.md).  Apache-2.0: any release image that carries
+# this crate ships THIRD_PARTY_LICENSES.md (D-23).
+structured-zstd = { version = "=0.4.4", default-features = false, features = [
+    "kernel-scalar",
+] }
 
 # `heap` (on by default) mounts the host/userland index constructor over
 # `ds::tpht::store::BoxedStore` (D-11); the core name stays out of the crate's

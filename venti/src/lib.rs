@@ -9,8 +9,9 @@
 //! super-block and an arena of super-blocks ([`format::Geometry`]); and the
 //! index's 64-bit fold is only a hint ([`index::VentiTphtIndex`]).
 //!
-//! `no_std + alloc`, forbid-held, and the only dependencies are `crypto` and
-//! `ds` (D-08).
+//! `no_std + alloc`, forbid-held, and the dependencies are `crypto`, `ds`
+//! and the owner's pinned Zstd codec (`structured-zstd`, D-20), which stays
+//! behind the `compress::Compressor` trait.
 
 extern crate alloc;
 

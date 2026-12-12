@@ -55,6 +55,7 @@ pub fn level_byte(level: CompressLevel) -> u8 {
     match level {
         CompressLevel::One => 1,
         CompressLevel::Three => 3,
+        CompressLevel::Nine => 9,
     }
 }
 

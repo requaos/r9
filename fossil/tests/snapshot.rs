@@ -13,12 +13,11 @@ use fossil::fs::{Fs, FsOptions};
 use fossil::snapshot::{
     DAY, Retention, SNAP_MAGIC, SNAP_VERSION, Snapshot, SnapshotTable, WEEK, plan_retention,
 };
-use venti::VentiError;
 use venti::blockdev::{BlockDevice, DevError, SparseDevice};
-use venti::compress::{CompressLevel, Compressor};
+use venti::compress::{CompressError, CompressLevel, Compressor};
 use venti::index::WORDS;
 use venti::score::{Score, score_of};
-use venti::tag::{BLOCK_SIZE, BlockType, COMPRESS_NONE, TAG_ENTRY_SIZE, TagEntry};
+use venti::tag::{BLOCK_SIZE, BlockType, COMPRESS_NONE, CompressionAlgo, TAG_ENTRY_SIZE, TagEntry};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -347,25 +346,31 @@ struct RecordingCompressor {
 }
 
 impl Compressor for RecordingCompressor {
-    fn compress(&self, input: &[u8], level: CompressLevel, out: &mut [u8]) -> (u8, usize) {
+    fn algo(&self) -> CompressionAlgo {
+        CompressionAlgo::Zstd
+    }
+
+    fn compress(
+        &self,
+        input: &[u8],
+        level: CompressLevel,
+        out: &mut [u8],
+    ) -> Result<usize, CompressError> {
         self.levels.borrow_mut().push(level);
+        if out.len() < input.len() {
+            return Err(CompressError::BufferTooSmall);
+        }
         out[..input.len()].copy_from_slice(input);
-        (COMPRESS_NONE, input.len())
+        Ok(input.len())
     }
 
     fn decompress(
         &self,
-        algo: u8,
-        input: &[u8],
-        original_size: usize,
-    ) -> Result<Vec<u8>, VentiError> {
-        if algo != COMPRESS_NONE {
-            return Err(VentiError::Corrupt("compression algorithm not built"));
-        }
-        if input.len() != original_size {
-            return Err(VentiError::Corrupt("stored size disagrees with the tag"));
-        }
-        Ok(input.to_vec())
+        _input: &[u8],
+        _original_size: usize,
+        _out: &mut [u8],
+    ) -> Result<usize, CompressError> {
+        Err(CompressError::Unsupported)
     }
 }
 

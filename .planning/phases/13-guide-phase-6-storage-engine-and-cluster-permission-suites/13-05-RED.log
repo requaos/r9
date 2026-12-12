@@ -1,0 +1,111 @@
+# The reds, each shown before its green
+
+Every entry names the task, the command as run, the tree it ran at, and the
+failure verbatim (trimmed only where a line is repeated error-for-error).
+The devshell is the build environment: every command below ran under
+`nix develop -c` from the worktree root.  HEAD was `c35d2537` (plan 13-04's
+last commit) when the reds ran; the green trees are that HEAD plus this
+plan's changes.  Branch: `phase-13-venti-fossil`.
+
+The codec decision was made by the owner between Task 1 and Task 2:
+`pure-rust-zstd`, `structured-zstd = "=0.4.4"`, `default-features = false,
+features = ["kernel-scalar"]` (D-20).  Task 1 was a survey and named no test;
+its record is `13-COMPRESSION-DECISION.md`, not a red.
+
+## Task 2 — the seam, level-3 ingest and the score across compression states (STOR-01, STOR-04)
+
+**Red (2026-12-12, tree `c35d2537` + `venti/tests/compress.rs` and the
+compressors in `venti/tests/support/mod.rs`, no codec and no trait change):**
+
+```
+$ nix develop -c cargo test -p venti --test compress
+   Compiling venti v0.1.0 (.../venti)
+error[E0432]: unresolved import `venti::compress::CompressError`
+  --> venti/tests/support/mod.rs:11:23
+   |
+11 | use venti::compress::{CompressError, CompressLevel, Compressor};
+   |                       ^^^^^^^^^^^^^^ no `CompressError` in `compress`
+
+error[E0432]: unresolved imports `venti::compress::CompressError`, `venti::compress::StoredRaw`, `venti::compress::ZstdCodec`
+  --> venti/tests/compress.rs:14:23
+   |
+14 | use venti::compress::{CompressError, CompressLevel, NoCompressor, StoredRaw, ZstdCodec};
+   |                       ^^^^^^^^^^^^^^                              ^^^^^^^^^^^^  ^^^^^^^^^ no `ZstdCodec` in `compress`
+
+error[E0407]: method `algo` is not a member of trait `Compressor`
+   --> venti/tests/support/mod.rs:135:5
+    |
+135 |     fn algo(&self) -> CompressionAlgo {
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ not a member of trait `Compressor`
+
+error[E0599]: no variant or associated item named `Nine` found for enum `CompressLevel`
+   --> venti/tests/compress.rs:279:71
+    |
+279 |         vec![CompressLevel::Three, CompressLevel::One, CompressLevel::Nine],
+    |                                                                   ^^^^ variant or associated item not found in `CompressLevel`
+
+error[E0599]: no method named `tag_of` found for struct `VentiStore<D, S>`
+   --> venti/tests/compress.rs:133:21
+    |
+133 |     let tag = store.tag_of(&outcome.score).expect("the tag reads");
+    |                     ^^^^^^ method not found in `VentiStore<CountingDevice, BoxedStore<5>>`
+
+error[E0609]: no field `stored_raw` on type `PutOutcome`
+   --> venti/tests/compress.rs:129:29
+```
+
+The test file named the seam's next shape — a codec with an algorithm byte,
+a `Result` over caller buffers, the fallback reason and a tag read — and none
+of it existed.  A compile error because the symbols do not exist yet is the
+RED this plan names.  One earlier error (`E0382`, a counter moved out of the
+test device helper) was a test-authoring slip, fixed while writing the test
+and not part of the red.
+
+**Green:** `nix develop -c cargo test -p venti --test compress` — 14 passed,
+0 failed.  The round-trips (64 KiB and 4 KiB), the incompressible fallback,
+the exact `>=` boundary via the equal-size test codec, the cross-store score
+equality and dedup-across-compression, the codec-error fallback, the lying
+tag, the missing codec, the `original_size` scratch, level 3 through 9, the
+oversize refusal and the unknown-score refusal.
+
+The package's other legs stayed green: `cargo test -p venti` — 54 passed
+(unit 2, compress 14, consolidate 7, index 8, store 14, tag_codec 9).
+`cargo test -p fossil` — 35 passed (dir_large 1, fs 9, snapshot 16, tree 9),
+including the D-18 recorder rebuilt on the new trait.
+
+### Mutation reds, each applied, run and caught
+
+**(a) Tag the codec when the output is not smaller** — the store's fallback
+guard changed from `Ok(len) if len < plaintext.len()` to `<=`, so a codec
+that returns exactly the plaintext's length is tagged `Zstd`.
+
+```
+$ nix develop -c cargo test -p venti --test compress a_codec_that_outputs_the_plaintexts_size_is_still_stored_raw
+test a_codec_that_outputs_the_plaintexts_size_is_still_stored_raw ... FAILED
+thread '...' panicked at venti/tests/compress.rs:178:5:
+assertion `left == right` failed
+  left: None
+ right: Some(NotSmaller)
+```
+
+**(b) Hash the compressed bytes** — `score_of(plaintext)` replaced by
+`score_of(&self.scratch[..len])` after compression.
+
+```
+$ nix develop -c cargo test -p venti --test compress the_score_is_identical_across_compression_states_and_dedup_ignores_them
+test the_score_is_identical_across_compression_states_and_dedup_ignores_them ... FAILED
+thread '...' panicked at venti/tests/compress.rs:194:5:
+assertion `left == right` failed
+  left: [44, 181, 145, 135, 72, 237, 90, 232, ...]
+ right: [215, 50, 106, 16, 94, 194, 169, 149, ...]
+```
+
+**(c) Allocate the decompression buffer from `compressed_size`** — `get`'s
+`vec![0u8; tag.original_size as usize]` changed to `tag.compressed_size`.
+
+```
+$ nix develop -c cargo test -p venti --test compress the_decompression_buffer_is_original_size_not_compressed_size
+test the_decompression_buffer_is_original_size_not_compressed_size ... FAILED
+thread '...' panicked at venti/tests/compress.rs:261:35:
+called `Result::unwrap()` on an `Err` value: Corrupt("the compressed frame does not decode")
+```
