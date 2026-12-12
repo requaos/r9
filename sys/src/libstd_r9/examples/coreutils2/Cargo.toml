@@ -1,0 +1,17 @@
+[package]
+name = "coreutils2"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone workspace, as every r9 std program's.
+[workspace]
+
+[dependencies]
+r9-9p = { path = "../r9-9p" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"
