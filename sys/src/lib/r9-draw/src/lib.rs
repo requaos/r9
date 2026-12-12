@@ -23,5 +23,6 @@ pub use frame::{FrBox, FrBoxKind, Frame, FrameColors};
 pub use geom::{Point, Rect, Rectangle, ZP, ZR};
 pub use image::Image;
 pub use input::{
-    BUTTON_1, BUTTON_2, BUTTON_3, Keyboardctl, MouseEvent, Mousectl, SCROLL_DOWN, SCROLL_UP,
+    BUTTON_1, BUTTON_2, BUTTON_3, KeyEvent, Keyboardctl, MouseEvent, Mousectl, SCROLL_DOWN,
+    SCROLL_UP,
 };
