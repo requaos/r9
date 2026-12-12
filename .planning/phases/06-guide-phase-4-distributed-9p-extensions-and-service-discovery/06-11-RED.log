@@ -53,12 +53,19 @@ caught:
   `#m/healthy_replicas` file view; ring submit/complete, wrap/full/empty,
   out-of-bounds and mismatch rejection, and hangup refusal.  5/5.
 
+## GREEN (rebind seam)
+
+`Mnt::rebind` swaps the two transport halves under a live session and
+the `devmnt_test` pin reads/clunks an already-open fid through the new
+half without reallocating it.  2,188 host tests and 414 `test-9p` tests
+pass; the fixed two-VM gate still passes.
+
 ## Still to reach the Wave 2 stop
 
 - The live `/dev/mnt/<conn>/ring` node over `segattach(SG_SHARED, …)`
   (the design and host ring are in place; the arch shared-segment mapping
   is the remaining wiring).
-- `Mnt` transport `rebind`/`endpoint` roaming with `Treclaim` replay and
-  `Tstream` resume.
+- The sealed `Mnt` rebind (new Noise session + `Treclaim` token replay +
+  `Tstream` resume); the plain transport swap is green.
 - The two-CPU `-smp 2` semantics gate and **Owner Stop 2**
   (`06-WAVE-2-PORT-DIFF.patch`, `06-OWNER-STOP-2.md`).

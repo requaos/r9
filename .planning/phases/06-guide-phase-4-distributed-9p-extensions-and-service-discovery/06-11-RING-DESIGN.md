@@ -1,14 +1,18 @@
 # 06-11 ring-bypass design (`DIST-08`, D-12)
 
 **Status:** design fixed before code, 2026-12-11.  The host ring pins and
-the `#M` node follow this document; the `segattach(SG_SHARED, …)` mapping
-uses the existing Phase 9 shared-segment path.
+the `#M` node follow this document; the `segattach(attr, class, va, len,
+fd)` mapping uses the existing Phase 9 shared-segment path.
 
 ## Address space
 
 `/dev/mnt/<conn>/ring` is one shared segment, mapped read/write by
-`segattach(SG_SHARED, ringfd, 0, len)`.  The segment is 4 KiB aligned and
-whole pages.  Three regions, all little-endian:
+`segattach(attr, class, va, len, fd)` — the five-argument ABI of
+2026-12-11: `attr` 0, `class` the NUL-terminated class name, `va` 0 and
+`fd` the ring node's descriptor (the kernel's anonymous `memory` and
+`shared` classes require `fd` -1; 06-11 wires the ring's file-backed
+class).  The segment is 4 KiB aligned and whole pages.  Three regions,
+all little-endian:
 
 | Region | Offset | Size | Contents |
 |---|---|---|---|

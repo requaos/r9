@@ -862,12 +862,26 @@ pub fn cyclefreq() -> u64 {
 /// `segattach(2)`: a new segment of `class` — `memory` or `shared`,
 /// given NUL-terminated as `open`'s path is — in the calling process,
 /// `len` bytes at `va` (0 lets the kernel place it); its base, or -1
-/// with `errstr` set.  The pages fill with zeros at their first touch.
+/// with `errstr` set.  `len` is the whole 64-bit slot, so a segment at
+/// or past 4 GiB attaches.  The anonymous classes take no descriptor;
+/// `segattach_fd` is the file-backed form.  The pages fill with zeros at
+/// their first touch.
 pub fn segattach(attr: usize, class: &[u8], va: usize, len: usize) -> isize {
-    debug_assert!(len <= u32::MAX as usize, "r9 raw::segattach: a length past 32 bits");
-    // SAFETY: SEGATTACH takes four arguments; the class is in this
-    // process's memory, NUL-terminated as checked.
-    unsafe { sys4(nr::SEGATTACH, attr, class.as_ptr() as usize, va, len) }
+    segattach_at(attr, class, va, len, -1isize as usize)
+}
+
+/// `segattach(2)` over `fd`: the same call for a file-backed class
+/// (`#M`'s ring, `#G`'s blobs), whose descriptor names the segment's
+/// backing store.
+pub fn segattach_fd(attr: usize, class: &[u8], va: usize, len: usize, fd: usize) -> isize {
+    segattach_at(attr, class, va, len, fd)
+}
+
+fn segattach_at(attr: usize, class: &[u8], va: usize, len: usize, fd: usize) -> isize {
+    // SAFETY: SEGATTACH takes five arguments; the class is in this
+    // process's memory, NUL-terminated as checked, and `fd` is -1 for
+    // the anonymous classes or the caller's descriptor.
+    unsafe { sys5(nr::SEGATTACH, attr, class.as_ptr() as usize, va, len, fd) }
 }
 
 /// `segdetach(2)`: the attached segment containing `addr` goes.
@@ -890,9 +904,9 @@ pub unsafe fn segdetach(addr: usize) -> isize {
 /// The span's contents are discarded under it: a caller that keeps live
 /// data there has undefined behaviour.
 pub unsafe fn segfree(va: usize, len: usize) -> isize {
-    debug_assert!(len <= u32::MAX as usize, "r9 raw::segfree: a length past 32 bits");
-    // SAFETY: SEGFREE takes two arguments, the address and the length;
-    // what the span's losing its contents means is the caller's.
+    // SAFETY: SEGFREE takes two arguments, the address and the length
+    // (the whole 64-bit slot, symmetric with segattach's); what the
+    // span's losing its contents means is the caller's.
     unsafe { sys2(nr::SEGFREE, va, len) }
 }
 

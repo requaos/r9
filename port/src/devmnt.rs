@@ -1110,6 +1110,25 @@ impl Mnt {
         self.msize
     }
 
+    /// Swap the transport halves under a live session, keeping every fid,
+    /// tag and negotiated field.  The caller supplies freshly negotiated
+    /// (and, for a sealed mount, freshly finished) halves; the old halves
+    /// are closed here.  Fails without changing anything while a reader or
+    /// writer is active — the caller retries at the next quiescent point.
+    pub fn rebind(&self, io_r: Box<dyn MntIo>, io_w: Box<dyn MntIo>) -> Result<()> {
+        let Some(mut reader) = self.io_r.enter() else {
+            return Err("devmnt: rebind while a read is active");
+        };
+        let Some(mut writer) = self.io_w.enter() else {
+            return Err("devmnt: rebind while a write is active");
+        };
+        reader.0.close_chan();
+        writer.0.close_chan();
+        *reader = MntIoBox(io_r);
+        *writer = MntIoBox(io_w);
+        Ok(())
+    }
+
     /// Set the read deadline in milliseconds; `0` blocks forever.
     pub fn set_read_timeout(&self, timeout_ms: u64) {
         self.read_timeout.store(timeout_ms, Ordering::Relaxed);

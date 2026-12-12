@@ -1654,6 +1654,33 @@ fn mux_foreign_reply_is_dropped_and_live_waiters_still_complete() {
     assert_eq!(out, LEAF_CONTENT);
 }
 
+#[test]
+fn rebind_swaps_the_transport_and_preserves_open_fids() {
+    use std::rc::Rc;
+    let (fake, fids, _clunked) = FakeServer::new();
+    let shared = Rc::new(RefCell::new(fake));
+    let mnt = Mnt::negotiate(
+        Box::new(FakeHalf(Rc::clone(&shared))),
+        Box::new(FakeHalf(Rc::clone(&shared))),
+        0,
+    )
+    .expect("the first transport negotiates");
+    let (root, _) = mnt.attach(b"glenda", b"").expect("attach");
+    let (adir, _) = mnt.walk(root, b"adir").expect("walk adir");
+    let (leaf, _) = mnt.walk(adir, b"leaf.txt").expect("walk leaf");
+    let fid = fid_for(&fids, QID_LEAF).expect("the leaf fid is live");
+
+    mnt.rebind(
+        Box::new(FakeHalf(Rc::clone(&shared))),
+        Box::new(FakeHalf(Rc::clone(&shared))),
+    )
+    .expect("the session rebinds");
+    let data = mnt.read(leaf, 0, LEAF_CONTENT.len() as u32).expect("the open fid reads on the new transport");
+    assert_eq!(data, LEAF_CONTENT, "the fid and its server state survive the swap");
+    assert_eq!(fid_for(&fids, QID_LEAF), Some(fid), "no fid was reallocated");
+    mnt.clunk(leaf).expect("the clunk rides the new transport");
+}
+
 // ---------------------------------------------------------------------------
 // 20-14: the DEV_MNT remove leg (devmnt::remove via namec::remove_chan)
 // ---------------------------------------------------------------------------

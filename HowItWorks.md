@@ -679,6 +679,10 @@ two of this phase's kernel fixes are pinned there by behaviour.
   "Findings for the kernel").
 - **Attached segments** (09-05): `segattach`(30), `segdetach`(31) and
   `segfree`(32) on both architectures, by the owner's D-04.  The
+  syscall takes five arguments — `(attr, class, va, len, fd)` — with
+  `len` the whole 64-bit slot, so `#G`'s blobs and `r9sl`'s guest RAM
+  pass 4 GiB; `fd` is -1 for the anonymous classes and is refused
+  otherwise, until a file-backed class (06-11's ring) takes it.  The
   arithmetic — the classes `memory` and `shared`, `SG_RONLY` and
   `SG_CEXEC`, `va` rounded down and `va + len` rounded up, the overlap
   test, the hole search for `va` 0 from the stack segment's base
