@@ -1,0 +1,15 @@
+[package]
+name = "r9-rbac"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Plan r9 sovereign RBAC evaluator, R9RBAC01 wire format, and live demotion fencing"
+license = "MIT OR Apache-2.0"
+
+# Standalone workspace — never a member of the kernel workspace.  The crate is
+# no_std + alloc so the same evaluator links into port/, fossil and the host
+# domctl tool.
+[workspace]
+
+[dependencies]
+crypto = { path = "../../../../crypto" }

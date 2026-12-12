@@ -1,0 +1,14 @@
+[package]
+name = "r9-roads"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Plan r9 roads federation provider registry, certificate verifier and tier gate"
+license = "MIT OR Apache-2.0"
+
+# Standalone workspace — never a member of the kernel workspace.
+[workspace]
+
+[dependencies]
+crypto = { path = "../../../../crypto" }
+r9-rbac = { path = "../r9-rbac" }
