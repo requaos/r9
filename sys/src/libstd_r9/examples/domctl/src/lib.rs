@@ -15,6 +15,10 @@
 use std::fs;
 use std::path::Path;
 
+pub mod invite;
+pub mod qr_iso18004;
+pub mod render_utf8;
+
 use crypto::cert::{
     CertFlags, DalekEd25519, Ed25519Signer, MESH_CERT_VERSION, MeshCert, RoaringCrl, RoaringSet,
     SIGNED_CRL_HDR_LEN, SignedCrlHeader, hash_auth_domain,

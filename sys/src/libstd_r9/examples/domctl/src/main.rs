@@ -9,8 +9,15 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
+use crypto::cert::{
+    CertFlags, DalekEd25519, Ed25519Signer, MeshCert, authority_binding_id,
+    encode_delegated_auth_record,
+};
+use domctl::invite::{self, OfflineBundleParams, TicketParams};
+use domctl::qr_iso18004::QrMatrix;
+use domctl::render_utf8;
 use domctl::{
-    arg, arg_u16, arg_u32, gen_node, hex32, hex_encode, init_ca, inspect_cert, inspect_crl,
+    arg, arg_u16, arg_u32, gen_node, hex_encode, hex32, init_ca, inspect_cert, inspect_crl,
     issue_cert, next_crl_seq, node_ctl_line, pack_crl, parse_list, parse_number, role_mask,
     write_atomic,
 };
@@ -22,10 +29,19 @@ fn usage() {
   domctl gen-node   out=<keyfile>
   domctl issue-cert dom=<name> ca_key=<path> kid=<u16> pub=<64hex> serial=<u32>
                     [uid=<u32>] [groups=<0x...|dec>] [from=<u16>] [expires=<u16>]
-                    [role=node,user,authority] [out_dir=<peers_dir>] [priv_file=<path>]
+                    [role=node,user,authority] [sign_pub=<64hex>] [out_dir=<peers_dir>]
+                    [priv_file=<path>] [auth_out=<184-byte record path>]
   domctl pack-crl   dom=<name> ca_key=<path> kid=<u16> [seq=<u64>] [min_epoch=<u16>]
                     [serials=1,2,...] [uids=10,20,...] out=<revoked.roar>
-  domctl inspect    file=<.cert|revoked.roar> dom=<name> ca_pub=<64hex>"
+  domctl inspect    file=<.cert|revoked.roar> dom=<name> ca_pub=<64hex>
+  domctl invite     --domain <name> --uid <u32> [--user <label>] [--groups <0x...|dec>]
+                    [--issuer-groups <0x...|dec>] --ca-kid <u16> --ca-pub <64hex|path>
+                    [--ca-key <path>] --edge-cert <path> --edge-dial <string>
+                    --mode ticket [--ttl <secs>] --enroll-url <url>
+                    [--invites-dir <dir>] [--qr-utf8] [--dark-bg] [--uri-only]
+                    --mode offline --ca-priv <path> --peer-pub <64hex|path>
+                    --serial <u32> [--from <u16>] [--expires <u16>]
+                    [--qr-utf8] [--dark-bg] [--uri-only]"
     );
 }
 
@@ -61,6 +77,7 @@ fn main() {
         "issue-cert" => cmd_issue_cert(rest),
         "pack-crl" => cmd_pack_crl(rest),
         "inspect" => cmd_inspect(rest),
+        "invite" => cmd_invite(rest),
         _ => Err(format!("unknown subcommand {sub}")),
     };
     if let Err(e) = result {
@@ -113,9 +130,21 @@ fn cmd_issue_cert(args: &[String]) -> Result<(), String> {
     let expires = arg_u16(args, "expires", 0xFFFF)?;
     let role = role_mask(arg(args, "role"));
     let ca_seed = read_seed(ca_key)?;
-    let cert = issue_cert(
-        &ca_seed, dom, kid, &public, serial, uid, groups, from, expires, role,
-    );
+    let sign_pub = read_optional_sign_pub(args)?;
+    if sign_pub.is_some() && (role & CertFlags::AUTHORITY) == 0 {
+        return Err("sign_pub requires role=authority".to_string());
+    }
+    let mut cert =
+        issue_cert(&ca_seed, dom, kid, &public, serial, uid, groups, from, expires, role);
+    if let Some(sign_pub) = sign_pub {
+        cert.node_id = authority_binding_id(&public, &sign_pub);
+        cert.sign_in_place(&DalekEd25519, &ca_seed);
+        if let Some(path) = arg(args, "auth_out") {
+            let record = encode_delegated_auth_record(&cert, &sign_pub);
+            write_atomic(Path::new(path), &record)?;
+            println!("auth={}", path);
+        }
+    }
     let out_dir = arg(args, "out_dir").unwrap_or(".");
     let path = Path::new(out_dir).join(format!("{}.cert", hex_encode(&cert.node_id)));
     fs::create_dir_all(out_dir).map_err(|e| format!("{out_dir}: {e}"))?;
@@ -161,5 +190,184 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
     } else {
         println!("{}", inspect_cert(&raw, &ca_pub, dom)?);
     }
+    Ok(())
+}
+
+/// Translate `--flag value` / `--flag=value` into the tree's `flag=value`
+/// argument form; hyphens become underscores.
+fn normalize_flags(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if let Some(flag) = a.strip_prefix("--") {
+            if let Some((k, v)) = flag.split_once('=') {
+                out.push(format!("{}={}", k.replace('-', "_"), v));
+            } else if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                out.push(format!("{}={}", flag.replace('-', "_"), args[i + 1]));
+                i += 1;
+            } else {
+                out.push(format!("{}=1", flag.replace('-', "_")));
+            }
+        } else {
+            out.push(a.clone());
+        }
+        i += 1;
+    }
+    out
+}
+
+fn arg_number(args: &[String], name: &str, default: u64) -> Result<u64, String> {
+    match arg(args, name) {
+        None => Ok(default),
+        Some(v) => parse_number(v).map_err(|e| format!("{name}: {e}")),
+    }
+}
+
+fn read_seed_or_hex(path_or_hex: &str) -> Result<[u8; 32], String> {
+    let text = match fs::read_to_string(path_or_hex) {
+        Ok(text) => text,
+        Err(_) => path_or_hex.to_string(),
+    };
+    hex32(text.trim()).map_err(|e| format!("{path_or_hex}: {e}"))
+}
+
+fn read_cert_file(path: &str) -> Result<MeshCert, String> {
+    let raw = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    if raw.len() == crypto::cert::MESH_CERT_LEN {
+        return MeshCert::from_bytes(&raw).map_err(|e| format!("{path}: {e:?}"));
+    }
+    let text = std::str::from_utf8(&raw).map_err(|_| format!("{path}: not a certificate"))?;
+    let bytes = domctl::hex_decode(text.trim()).map_err(|e| format!("{path}: {e}"))?;
+    MeshCert::from_bytes(&bytes).map_err(|e| format!("{path}: {e:?}"))
+}
+
+fn read_optional_sign_pub(args: &[String]) -> Result<Option<[u8; 32]>, String> {
+    if let Some(sign_pub) = arg(args, "sign_pub") {
+        return read_seed_or_hex(sign_pub).map(Some);
+    }
+    if let Some(path) = arg(args, "sign_priv") {
+        let seed = read_seed(path)?;
+        return Ok(Some(DalekEd25519.pubkey_from_seed(&seed)));
+    }
+    Ok(None)
+}
+
+fn now_unix() -> Result<u64, String> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|_| "system clock is before the Unix epoch".to_string())
+}
+
+fn cmd_invite(raw_args: &[String]) -> Result<(), String> {
+    let args = normalize_flags(raw_args);
+    let mode = arg(&args, "mode").unwrap_or("ticket");
+    let domain = arg(&args, "domain").ok_or("missing --domain")?;
+    let groups = arg_number(&args, "groups", 0)?;
+    let ca_kid = arg_u16(&args, "ca_kid", 1)?;
+    let ca_pub = match arg(&args, "ca_pub") {
+        Some(v) => read_seed_or_hex(v)?,
+        None => {
+            let key = arg(&args, "ca_key")
+                .or_else(|| arg(&args, "ca_priv"))
+                .ok_or("missing --ca-pub, --ca-key or --ca-priv")?;
+            DalekEd25519.pubkey_from_seed(&read_seed(key)?)
+        }
+    };
+    let edge_cert = read_cert_file(arg(&args, "edge_cert").ok_or("missing --edge-cert")?)?;
+    let edge_dial = arg(&args, "edge_dial").ok_or("missing --edge-dial")?;
+
+    let summary = match mode {
+        "ticket" => {
+            let user = arg(&args, "user").unwrap_or("invitee");
+            let uid = arg_u32(&args, "uid")?;
+            let ttl = arg_u32(&args, "ttl").unwrap_or(300);
+            let issuer_allowed_groups = arg_number(&args, "issuer_groups", u64::MAX)?;
+            let enroll_endpoint = arg(&args, "enroll_url").ok_or("missing --enroll-url")?;
+            let invites_dir = arg(&args, "invites_dir").unwrap_or("/adm/invites");
+            let token = random32()?;
+            let params = TicketParams {
+                domain,
+                user,
+                principal_uid: uid,
+                groups_mask: groups,
+                issuer_allowed_groups,
+                ttl_secs: ttl,
+                now_unix: now_unix()?,
+                ca_kid,
+                ca_ed25519_pub: ca_pub,
+                edge_cert,
+                edge_dial,
+                enroll_endpoint,
+                invites_dir,
+            };
+            invite::build_online_ticket_invite(&params, &token)?
+        }
+        "offline" => {
+            let ca_priv = arg(&args, "ca_priv").ok_or("missing --ca-priv")?;
+            let seed = read_seed(ca_priv)?;
+            let peer_pub = read_seed_or_hex(arg(&args, "peer_pub").ok_or("missing --peer-pub")?)?;
+            let serial = arg_u32(&args, "serial")?;
+            let from = arg_u16(&args, "from", 1)?;
+            let expires = arg_u16(&args, "expires", 0xFFFF)?;
+            if let Some(allowed) = arg(&args, "issuer_groups") {
+                let allowed = parse_number(allowed)?;
+                if (groups & !allowed) != 0 {
+                    return Err("requested groups_mask exceeds issuer authority groups_mask".into());
+                }
+            }
+            let user_cert = issue_cert(
+                &seed,
+                domain,
+                ca_kid,
+                &peer_pub,
+                serial,
+                arg_u32(&args, "uid")?,
+                groups,
+                from,
+                expires,
+                CertFlags::NODE | CertFlags::USER,
+            );
+            let params = OfflineBundleParams {
+                domain,
+                label_user: arg(&args, "user").unwrap_or("invitee"),
+                ca_kid,
+                ca_ed25519_pub: ca_pub,
+                user_cert,
+                edge_cert,
+                edge_dial,
+            };
+            invite::build_offline_bundle_invite(&params)?
+        }
+        other => return Err(format!("unknown --mode {other}")),
+    };
+
+    let qr = QrMatrix::encode_bytes_ecc_m(summary.qr_uri.as_bytes())?;
+    if arg(&args, "uri_only").is_some() {
+        println!("{}", summary.qr_uri);
+        return Ok(());
+    }
+
+    if let Some(path) = &summary.ticket_path {
+        eprintln!("# ticket={path}");
+    }
+    eprintln!(
+        "# domain={} user={} sas={:03}-{:03} qr=v{} {}x{}",
+        summary.domain,
+        summary.label_user,
+        summary.sas_digits / 1_000,
+        summary.sas_digits % 1_000,
+        qr.version,
+        qr.size,
+        qr.size
+    );
+    if arg(&args, "qr_draw").is_some() {
+        eprintln!("# --qr-draw is not built here; rendering --qr-utf8 instead");
+    }
+    let dark_bg = arg(&args, "dark_bg").is_some();
+    let mut stdout = std::io::stdout().lock();
+    render_utf8::write_qr_utf8(&mut stdout, &qr, &summary, dark_bg)
+        .map_err(|e| format!("failed writing QR to /dev/cons: {e}"))?;
     Ok(())
 }
