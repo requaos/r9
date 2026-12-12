@@ -3,7 +3,8 @@
 # Four tab-separated fields:
 #   script   the input, with \n \t \\ and \0ddd escapes (run.sh's printf %b)
 #   tokens   the tokens lex.c's yylex must produce, space-separated:
-#              W:<bytes>  a word (glob marks are \001 in the bytes)
+#              W:<bytes>  an unquoted word (glob marks are \001 in the bytes)
+#              Q:<bytes>  a single-quoted word (no glob marks)
 #              K:<name>   a keyword (klook): for in while if not ~ ! @ switch fn
 #              P:fd0:fd1  |        R:rtype:fd0:fd1  > >> < << <>
 #              D:rtype:fd0:fd1     >[n=m] and >[n=]
@@ -22,13 +23,13 @@ echo x y\n	W:echo W:x W:y NL END	-	-
 echo a$b\n	W:echo W:a ^ $ W:b NL END	-	-
 $x^y\n	$ W:x ^ W:y NL END	-	-
 $stem.c\n	$ W:stem ^ W:.c NL END	-	-
-echo 'if'\n	W:echo W:if NL END	if\n	0
+echo 'if'\n	W:echo Q:if NL END	if\n	0
 if\n	K:if NL END	-	-
-echo 'a''b'\n	W:echo W:a'b NL END	-	-
-echo 'a b'\n	W:echo W:a\040b NL END	-	-
+echo 'a''b'\n	W:echo Q:a'b NL END	-	-
+echo 'a b'\n	W:echo Q:a\040b NL END	-	-
 echo *\n	W:echo W:\001* NL END	-	-
 echo \001*\n	W:echo W:\001\001\001* NL END	-	-
-echo '*'\n	W:echo W:* NL END	-	-
+echo '*'\n	W:echo Q:* NL END	-	-
 echo a#b\n	W:echo W:a NL END	-	-
 echo a # b\n	W:echo W:a NL END	a\n	0
 echo a\\\nb\n	W:echo W:a W:b NL END	a b\n	0
@@ -54,12 +55,12 @@ echo $x(2)\n	W:echo $ W:x SUB W:2 ) NL END	-	-
 x=(a b c); echo $x(2)\n	W:x = ( W:a W:b W:c ) ; W:echo $ W:x SUB W:2 ) NL END	b\n	0
 echo a^b\n	W:echo W:a ^ W:b NL END	ab\n	0
 echo a(b)\n	W:echo W:a SUB W:b ) NL END	-	-
-echo a'b'\n	W:echo W:a ^ W:b NL END	-	-
+echo a'b'\n	W:echo W:a ^ Q:b NL END	-	-
 echo a`{echo b}`\n	W:echo W:a ^ ` { W:echo W:b } ` NL END	-	-
 echo hi >[2=1]\n	W:echo W:hi D:dupfd:1:2 NL END	hi\n	0
 echo !x\n	W:echo W:!x NL END	-	-
 for in while if not ~ ! @ switch fn\n	K:for K:in K:while K:if K:not K:~ K:! K:@ K:switch K:fn NL END	-	-
 echo $\n	W:echo $ NL END	-	-
-echo 'abc	W:echo W:abc END	-	-
+echo 'abc	W:echo Q:abc END	-	-
 echo a\377b\n	W:echo W:a\357\277\275b NL END	-	-
-echo '#'\n	W:echo W:# NL END	-	-
+echo '#'\n	W:echo Q:# NL END	-	-

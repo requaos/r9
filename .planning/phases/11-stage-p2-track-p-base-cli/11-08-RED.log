@@ -30,3 +30,56 @@ thread 'ast::tests::the_empty_command_prints_nothing' (97107645) panicked at src
 thread 'ast::tests::the_general_dollar_forms_print_their_word' (97107645) panicked at src/ast.rs:331:5:
 thread 'ast::tests::the_operators_print_as_the_donor_spells_them' (97107645) panicked at src/ast.rs:331:5:
 test result: FAILED. 31 passed; 21 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+## Task 2 — the parser (stub: line() is todo!())
+
+The parser's interface changed in one place before its pins: 11-07's
+`Token::Word` carried both quoted and unquoted words, so the AST's
+`Quoted` could not be recovered and the printer's "a quoted word keeps its
+quote" round trip was unprovable.  `Token::Quoted` is the additive fix;
+the lexer's own 52 pins stay green.
+
+$ nix develop -c cargo test --lib --manifest-path sys/src/libstd_r9/examples/rc/Cargo.toml
+
+failures:
+thread 'parse::tests::the_grammar_table_parses_as_it_says' (97123717) panicked at src/parse.rs:247:9:
+not yet implemented
+
+failures:
+    parse::tests::a_fn_defines_or_removes_or_defines_every_name
+    parse::tests::a_here_body_is_collected_after_the_line
+    parse::tests::a_here_tag_that_is_not_a_word_is_the_donors_error
+    parse::tests::a_keyword_in_word_position_is_a_word
+    parse::tests::a_later_brace_attaches_its_epilog_redirections
+    parse::tests::a_line_without_its_newline_is_an_error
+    parse::tests::a_pipe_chain_is_left_associative
+    parse::tests::a_prefix_assignment_groups_with_its_command
+    parse::tests::a_prefix_redirection_scopes_the_pipe_level
+    parse::tests::a_quoted_here_tag_makes_the_body_literal
+    parse::tests::a_quoted_word_is_not_a_keyword
+    parse::tests::a_simple_takes_words_and_redirections_anywhere
+    parse::tests::a_subshell_takes_the_whole_pipe
+    parse::tests::a_switch_splits_its_cases
+    parse::tests::a_switch_without_a_case_is_the_donors_error
+    parse::tests::a_syntax_error_is_the_donors_text_and_status
+    parse::tests::a_top_level_brace_is_a_syntax_error
+    parse::tests::a_while_takes_a_paren_body
+    parse::tests::an_empty_command_is_legal_where_the_donor_allows_it
+    parse::tests::an_empty_line_is_an_empty_sequence
+    parse::tests::an_if_condition_is_a_paren_body
+    parse::tests::and_then_or_is_left_associative
+    parse::tests::async_marks_the_command_before_it
+    parse::tests::bang_takes_the_whole_pipe
+    parse::tests::every_node_round_trips
+    parse::tests::every_word_form_round_trips
+    parse::tests::five_hundred_braces_parse_and_five_hundred_one_do_not
+    parse::tests::if_not_follows_an_if_across_lines
+    parse::tests::if_not_without_an_if_is_the_donors_error
+    parse::tests::the_checker_shapes_parse_and_print
+    parse::tests::the_grammar_table_parses_as_it_says
+    parse::tests::the_redirection_kinds_carry_their_decorations
+    parse::tests::the_rest_of_a_bad_line_is_skipped
+    parse::tests::the_two_for_forms_are_distinct
+    parse::tests::the_word_forms_build_the_model
+    parse::tests::twiddle_takes_a_subject_and_patterns
+test result: FAILED. 52 passed; 36 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

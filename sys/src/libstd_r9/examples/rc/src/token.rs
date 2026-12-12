@@ -92,9 +92,14 @@ pub enum Rtype {
 /// One token of `syn.y`'s terminal set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Token {
-    /// `WORD`: the bytes of an unquoted or quoted word, with glob marks
-    /// (`\x01`) in place where `lex.c` put them.
+    /// `WORD`: the bytes of an unquoted word, with glob marks (`\x01`)
+    /// in place where `lex.c` put them.
     Word(Vec<u8>),
+    /// A single-quoted word (`lex.c:334-355`): the bytes as written, no
+    /// glob marks.  The donor keeps only a `quoted` flag on the word's
+    /// tree; the parser needs the distinction to build
+    /// `WordExpr::Quoted`, and `%q` of a `WORD` token cannot recover it.
+    Quoted(Vec<u8>),
     /// A keyword read as a whole unquoted word.
     Keyword(Keyword),
     /// `;`

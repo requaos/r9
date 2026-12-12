@@ -1,0 +1,52 @@
+# The rc grammar's golden table — 11-08.
+#
+# Four tab-separated fields, the same shape as lex.tsv so run.sh reads it:
+#   script   the input, with \n \t \\ and \0ddd escapes (run.sh's printf %b)
+#   parses   the host parser's verdict: ok, or err (a syntax error)
+#   stdout   the bytes plan9port's rc -c prints, pasted from a run, or -
+#   exit     its Unix exit status, or nonzero (must fail), or -
+#
+# The parser-side rows are read by parse.rs's `the_grammar_table_parses_as_it_says`;
+# the oracle rows are run by tests/oracle/run.sh through $PLAN9/bin/rc.  A
+# rejected row records only that plan9port fails: its error text differs from
+# the donor's and its status is a Unix code, not rc's $status string.
+#
+# script	parses	stdout	exit
+if(~ a a) echo yes\n	ok	yes\n	0
+if(~ a b) echo yes\n	ok		1
+if(0) echo a\nif not echo b\n	ok	b\n	0
+if(~ $x y) echo yes; if not echo no\n	ok	no\n	0
+switch(a){case a; echo yes; case *; echo def}\n	ok	yes\n	0
+switch(b){case a; echo yes; case *; echo def}\n	ok	def\n	0
+fn f { echo hi }\nf\n	ok	hi\n	0
+fn g\nfn g { echo gg }\ng\n	ok	gg\n	0
+fn q { echo $* }; q A B\n	ok	A B\n	0
+for(i in a b) echo $i\n	ok	a\nb\n	0
+for(i in ) echo x\n	ok		0
+for(i in a b); echo after\n	ok	after\n	0
+while(~ a b) echo w\n	ok		1
+i=(); while(! ~ $#i 1){ i=x; echo w }\n	ok	w\n	1
+~ a a && echo m || echo n\n	ok	m\n	0
+~ a b && echo m || echo n\n	ok	n\n	0
+! ~ a b && echo m || echo n\n	ok	m\n	0
+echo a | echo b\n	ok	b\n	0
+echo a && echo b || echo c\n	ok	a\nb\n	0
+@ echo a\n	ok	a\n	0
+{ echo a; echo b } > /dev/null\n	ok		0
+echo hi >[2]/dev/null\n	ok	hi\n	0
+>[2]/dev/null echo hi\n	ok	hi\n	0
+x=1; echo $x\n	ok	1\n	0
+x=2 echo hi\n	ok	hi\n	0
+echo (a b)\n	ok	a b\n	0
+x=(1 2); echo $x(2)\n	ok	2\n	0
+x=(1 2 3); echo $x(2-)\n	ok	2 3\n	0
+echo hi <<EOF\nbody\nEOF\n	ok	hi\n	0
+echo a; echo b;\n	ok	a\nb\n	0
+if not echo x\n	err	-	nonzero
+if(1) echo a\nif not echo b\nif not echo c\n	err	-	nonzero
+switch (x) { echo no }\n	err	-	nonzero
+echo )\n	err	-	nonzero
+echo $\n	err	-	nonzero
+a ^\n	err	-	nonzero
+{ echo a\n	err	-	nonzero
+x=(a b\n	err	-	nonzero

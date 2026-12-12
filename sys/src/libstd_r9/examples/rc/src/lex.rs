@@ -596,7 +596,7 @@ impl<S: Source, H: Hooks> Lexer<S, H> {
         if too_long {
             return Err(LexError::TokenTooLong);
         }
-        Ok(Token::Word(bytes))
+        Ok(Token::Quoted(bytes))
     }
 
     /// The redirection scanner (`lex.c:246-333`): the arrow, then the
@@ -700,6 +700,26 @@ impl<S: Source, H: Hooks> Lexer<S, H> {
     /// `runq->lineno`: the lines begun so far.
     pub fn line(&self) -> u32 {
         self.lineno
+    }
+
+    /// One byte of a here document's body, read from the same source at
+    /// the point the body begins (`here.c:67` reads bytes, not runes),
+    /// with the donor's per-line `pprompt` so a later diagnostic's line
+    /// number still counts the body's lines.
+    pub fn read_here_byte(&mut self) -> io::Result<Option<u8>> {
+        if self.future.take().is_some() {
+            // The body starts after the line's newline; a lookahead here
+            // would be a parser bug, and reading it as a body byte would
+            // be worse than dropping it.
+        }
+        if self.doprompt {
+            self.pprompt();
+        }
+        let byte = self.reader.read_byte()?;
+        if byte == Some(b'\n') {
+            self.doprompt = true;
+        }
+        Ok(byte)
     }
 
     /// The rune last consumed (`lastc`), for a diagnostic.
@@ -905,10 +925,10 @@ mod tests {
     fn a_quoted_keyword_is_a_word() {
         assert_eq!(
             tokens(b"echo 'if'\n"),
-            [word(b"echo"), word(b"if"), Token::Newline, Token::End]
+            [word(b"echo"), Token::Quoted(b"if".to_vec()), Token::Newline, Token::End]
         );
         assert_eq!(tokens(b"if"), [Token::Keyword(Keyword::If), Token::End]);
-        assert_eq!(tokens(b"'if'"), [word(b"if"), Token::End]);
+        assert_eq!(tokens(b"'if'"), [Token::Quoted(b"if".to_vec()), Token::End]);
     }
 
     /// `''` inside a quote is one quote and there is no escape
@@ -917,9 +937,9 @@ mod tests {
     fn a_doubled_quote_is_one_quote() {
         assert_eq!(
             tokens(b"echo 'a''b'\n"),
-            [word(b"echo"), word(b"a'b"), Token::Newline, Token::End]
+            [word(b"echo"), Token::Quoted(b"a'b".to_vec()), Token::Newline, Token::End]
         );
-        assert_eq!(tokens(b"''"), [word(b""), Token::End]);
+        assert_eq!(tokens(b"''"), [Token::Quoted(Vec::new()), Token::End]);
     }
 
     /// Glob metacharacters are marked in the word's bytes (`lex.c:363`),
@@ -939,7 +959,7 @@ mod tests {
         );
         assert_eq!(
             tokens(b"echo '*'"),
-            [word(b"echo"), word(b"*"), Token::End],
+            [word(b"echo"), Token::Quoted(b"*".to_vec()), Token::End],
             "a quoted metacharacter is data",
         );
     }
@@ -953,7 +973,7 @@ mod tests {
             tokens(b"echo a # b\n"),
             [word(b"echo"), word(b"a"), Token::Newline, Token::End]
         );
-        assert_eq!(tokens(b"echo '#'"), [word(b"echo"), word(b"#"), Token::End]);
+        assert_eq!(tokens(b"echo '#'"), [word(b"echo"), Token::Quoted(b"#".to_vec()), Token::End]);
     }
 
     /// `\` + newline is a space; any other `\` is a literal backslash
@@ -1048,7 +1068,7 @@ mod tests {
     /// said "an error"; the donor wins, and the summary records it.)
     #[test]
     fn an_unterminated_quote_ends_the_word_at_the_end() {
-        assert_eq!(tokens(b"echo 'abc"), [word(b"echo"), word(b"abc"), Token::End]);
+        assert_eq!(tokens(b"echo 'abc"), [word(b"echo"), Token::Quoted(b"abc".to_vec()), Token::End]);
     }
 
     /// `addutf`'s bound is an error, never a growth (`lex.c:168-180`).
@@ -1129,7 +1149,7 @@ mod tests {
         );
         assert_eq!(
             tokens(b"echo a'b'\n"),
-            [word(b"echo"), word(b"a"), Token::Caret, word(b"b"), Token::Newline, Token::End]
+            [word(b"echo"), word(b"a"), Token::Caret, Token::Quoted(b"b".to_vec()), Token::Newline, Token::End]
         );
         assert_eq!(
             tokens(b"echo a`{echo b}`\n"),
@@ -1310,6 +1330,7 @@ mod tests {
             "NL" => Token::Newline,
             "END" => Token::End,
             _ if text.starts_with("W:") => Token::Word(unescape(&text[2..])),
+            _ if text.starts_with("Q:") => Token::Quoted(unescape(&text[2..])),
             _ if text.starts_with("K:") => {
                 Token::Keyword(Keyword::from_name(text[2..].as_bytes()).expect("a keyword"))
             }
