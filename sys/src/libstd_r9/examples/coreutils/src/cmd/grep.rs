@@ -6,7 +6,7 @@
 
 use std::io::{BufRead, Write};
 
-use crate::regexp::Regex;
+use crate::regex::Regex;
 use crate::text;
 
 #[derive(Default)]

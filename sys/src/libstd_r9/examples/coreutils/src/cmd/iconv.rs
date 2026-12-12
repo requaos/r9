@@ -1,35 +1,78 @@
 //! `iconv` — convert text between encodings (`iconv`).
 //!
-//! UTF-8, Latin-1, ASCII and UTF-16 (little and big endian) both ways.
-//! Plan 9's own `iconv` converts image channels; this one converts text,
-//! which is the name's meaning everywhere else.
+//! The labels and conversions are the WHATWG Encoding Standard's, through
+//! `encoding_rs`: UTF-8, the ISO-8859 and CP125x pages, UTF-16, the CJK
+//! encodings, KOI8 and the rest.  Plan 9's own `iconv` converts image
+//! channels; this one converts text, which is the name's meaning
+//! everywhere else.
 
 use std::io::{Read, Write};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Encoding {
-    Utf8,
-    Latin1,
-    Ascii,
-    Utf16Le,
-    Utf16Be,
-}
+use encoding_rs::{Encoding, UTF_8};
 
-fn parse_encoding(name: &str) -> Option<Encoding> {
-    match name.to_ascii_lowercase().as_str() {
-        "utf-8" | "utf8" => Some(Encoding::Utf8),
-        "latin1" | "latin-1" | "iso-8859-1" | "8859-1" => Some(Encoding::Latin1),
-        "ascii" | "us-ascii" => Some(Encoding::Ascii),
-        "utf-16le" | "utf16le" | "ucs-2le" => Some(Encoding::Utf16Le),
-        "utf-16be" | "utf16be" | "ucs-2be" => Some(Encoding::Utf16Be),
-        "utf-16" | "utf16" => Some(Encoding::Utf16Le),
-        _ => None,
-    }
+/// The canonical names `-l` prints.
+const ENCODINGS: &[&str] = &[
+    "UTF-8",
+    "UTF-16LE",
+    "UTF-16BE",
+    "ISO-8859-1",
+    "ASCII",
+    "ISO-8859-2",
+    "ISO-8859-3",
+    "ISO-8859-4",
+    "ISO-8859-5",
+    "ISO-8859-6",
+    "ISO-8859-7",
+    "ISO-8859-8",
+    "ISO-8859-8-I",
+    "ISO-8859-10",
+    "ISO-8859-13",
+    "ISO-8859-14",
+    "ISO-8859-15",
+    "ISO-8859-16",
+    "IBM866",
+    "KOI8-R",
+    "KOI8-U",
+    "macintosh",
+    "windows-874",
+    "windows-1250",
+    "windows-1251",
+    "windows-1252",
+    "windows-1253",
+    "windows-1254",
+    "windows-1255",
+    "windows-1256",
+    "windows-1257",
+    "windows-1258",
+    "x-mac-cyrillic",
+    "GBK",
+    "gb18030",
+    "Big5",
+    "EUC-JP",
+    "ISO-2022-JP",
+    "Shift_JIS",
+    "EUC-KR",
+    "replacement",
+    "x-user-defined",
+];
+
+/// The labels the old table knew that WHATWG spells differently.
+fn parse_encoding(name: &str) -> Option<&'static Encoding> {
+    let lower = name.trim().to_ascii_lowercase();
+    let label = match lower.as_str() {
+        "8859-1" | "latin-1" => "iso-8859-1",
+        "utf16" | "utf16le" => "utf-16le",
+        "utf16be" => "utf-16be",
+        "ucs-2le" => "utf-16le",
+        "ucs-2be" => "utf-16be",
+        _ => lower.as_str(),
+    };
+    Encoding::for_label(label.as_bytes())
 }
 
 pub fn run(args: &[String], stdin: &mut dyn Read, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    let mut from = Encoding::Utf8;
-    let mut to = Encoding::Utf8;
+    let mut from = UTF_8;
+    let mut to = UTF_8;
     let mut names = Vec::new();
     let mut index = 0;
     while index < args.len() {
@@ -55,7 +98,7 @@ pub fn run(args: &[String], stdin: &mut dyn Read, out: &mut dyn Write, err: &mut
                 }
             }
             "-l" => {
-                for name in ["UTF-8", "Latin1", "ASCII", "UTF-16LE", "UTF-16BE"] {
+                for name in ENCODINGS {
                     let _ = writeln!(out, "{name}");
                 }
                 return 0;
@@ -104,69 +147,31 @@ pub fn run(args: &[String], stdin: &mut dyn Read, out: &mut dyn Write, err: &mut
     }
 }
 
-fn decode(data: &[u8], encoding: Encoding) -> Result<String, String> {
-    match encoding {
-        Encoding::Utf8 => String::from_utf8(data.to_vec()).map_err(|error| error.to_string()),
-        Encoding::Latin1 => Ok(data.iter().map(|&byte| byte as char).collect()),
-        Encoding::Ascii => {
-            if data.iter().any(|&byte| byte >= 0x80) {
-                return Err("byte is not ASCII".into());
-            }
-            Ok(data.iter().map(|&byte| byte as char).collect())
-        }
-        Encoding::Utf16Le | Encoding::Utf16Be => {
-            if !data.len().is_multiple_of(2) {
-                return Err("odd number of UTF-16 bytes".into());
-            }
-            let mut units = Vec::with_capacity(data.len() / 2);
-            for pair in data.chunks_exact(2) {
-                units.push(match encoding {
-                    Encoding::Utf16Le => u16::from_le_bytes([pair[0], pair[1]]),
-                    _ => u16::from_be_bytes([pair[0], pair[1]]),
-                });
-            }
-            if units.first() == Some(&0xfeff) {
-                units.remove(0);
-            }
-            String::from_utf16(&units).map_err(|error| error.to_string())
-        }
+fn decode(data: &[u8], encoding: &'static Encoding) -> Result<String, String> {
+    let (text, _, had_errors) = encoding.decode(data);
+    if had_errors {
+        return Err(format!("invalid {} byte sequence", encoding.name()));
     }
+    Ok(text.into_owned())
 }
 
-fn encode(text: &str, encoding: Encoding) -> Result<Vec<u8>, String> {
-    match encoding {
-        Encoding::Utf8 => Ok(text.as_bytes().to_vec()),
-        Encoding::Latin1 => text
-            .chars()
-            .map(|character| {
-                if u32::from(character) <= 0xff {
-                    Ok(character as u8)
-                } else {
-                    Err(format!("{character:?} is not Latin-1"))
-                }
-            })
-            .collect(),
-        Encoding::Ascii => text
-            .chars()
-            .map(|character| {
-                if character.is_ascii() {
-                    Ok(character as u8)
-                } else {
-                    Err(format!("{character:?} is not ASCII"))
-                }
-            })
-            .collect(),
-        Encoding::Utf16Le | Encoding::Utf16Be => {
-            let mut bytes = Vec::new();
-            for unit in text.encode_utf16() {
-                match encoding {
-                    Encoding::Utf16Le => bytes.extend_from_slice(&unit.to_le_bytes()),
-                    _ => bytes.extend_from_slice(&unit.to_be_bytes()),
-                }
+fn encode(text: &str, encoding: &'static Encoding) -> Result<Vec<u8>, String> {
+    if encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE {
+        let mut bytes = Vec::with_capacity(text.len() * 2);
+        for unit in text.encode_utf16() {
+            if encoding == encoding_rs::UTF_16LE {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            } else {
+                bytes.extend_from_slice(&unit.to_be_bytes());
             }
-            Ok(bytes)
         }
+        return Ok(bytes);
     }
+    let (bytes, _, had_errors) = encoding.encode(text);
+    if had_errors {
+        return Err(format!("text is not representable in {}", encoding.name()));
+    }
+    Ok(bytes.into_owned())
 }
 
 #[cfg(test)]
@@ -174,19 +179,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn latin1_round_trips() {
-        assert_eq!(decode(&[0x41, 0xe9], Encoding::Latin1).unwrap(), "Aé");
-        assert_eq!(encode("Aé", Encoding::Latin1).unwrap(), vec![0x41, 0xe9]);
-        assert!(encode("☃", Encoding::Latin1).is_err());
+    fn shift_jis_round_trips() {
+        let encoding = parse_encoding("shift-jis").unwrap();
+        let bytes = encode("日本語", encoding).unwrap();
+        assert_eq!(bytes, vec![0x93, 0xfa, 0x96, 0x7b, 0x8c, 0xea]);
+        assert_eq!(decode(&bytes, encoding).unwrap(), "日本語");
+        assert_eq!(decode(&[0x82, 0xa0], parse_encoding("sjis").unwrap()).unwrap(), "あ");
+    }
+
+    #[test]
+    fn iso_8859_1_round_trips() {
+        let encoding = parse_encoding("iso-8859-1").unwrap();
+        assert_eq!(encode("Aé", encoding).unwrap(), vec![0x41, 0xe9]);
+        assert_eq!(decode(&[0x41, 0xe9], encoding).unwrap(), "Aé");
+        assert!(encode("☃", encoding).is_err());
+        let windows = parse_encoding("cp1252").unwrap();
+        assert_eq!(decode(&[0x80], windows).unwrap(), "€");
+        assert_eq!(encode("€", windows).unwrap(), vec![0x80]);
     }
 
     #[test]
     fn utf16_both_ways() {
-        let bytes = encode("Hi", Encoding::Utf16Le).unwrap();
+        let little = parse_encoding("utf-16le").unwrap();
+        let bytes = encode("Hi", little).unwrap();
         assert_eq!(bytes, vec![b'H', 0, b'i', 0]);
-        assert_eq!(decode(&bytes, Encoding::Utf16Le).unwrap(), "Hi");
-        assert_eq!(decode(&[0, b'H', 0, b'i'], Encoding::Utf16Be).unwrap(), "Hi");
-        assert!(decode(&[0], Encoding::Utf16Le).is_err());
+        assert_eq!(decode(&bytes, little).unwrap(), "Hi");
+        let big = parse_encoding("ucs-2be").unwrap();
+        assert_eq!(encode("Hi", big).unwrap(), vec![0, b'H', 0, b'i']);
+        assert_eq!(decode(&[0, b'H', 0, b'i'], big).unwrap(), "Hi");
+        assert!(decode(&[0], little).is_err());
     }
 
     #[test]
@@ -197,7 +218,9 @@ mod tests {
         assert_eq!(out, vec![0xe9]);
         let mut out = Vec::new();
         assert_eq!(run(&["-l".into()], &mut std::io::empty(), &mut out, &mut Vec::new()), 0);
-        assert!(String::from_utf8(out).unwrap().contains("UTF-8"));
+        let listed = String::from_utf8(out).unwrap();
+        assert!(listed.contains("UTF-8"));
+        assert!(listed.contains("Shift_JIS"));
         assert_eq!(
             run(
                 &["-f".into(), "nope".into()],
@@ -207,5 +230,21 @@ mod tests {
             ),
             2
         );
+    }
+
+    #[test]
+    fn the_command_reads_shift_jis_on_stdin() {
+        let mut out = Vec::new();
+        let mut input = std::io::Cursor::new(vec![0x82, 0xa0]);
+        assert_eq!(
+            run(
+                &["-f".into(), "shift_jis".into(), "-t".into(), "utf-8".into()],
+                &mut input,
+                &mut out,
+                &mut Vec::new()
+            ),
+            0
+        );
+        assert_eq!(String::from_utf8(out).unwrap(), "あ");
     }
 }
