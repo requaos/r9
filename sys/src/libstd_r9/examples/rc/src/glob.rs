@@ -43,21 +43,263 @@ pub trait Dirs {
 /// pattern itself — deglobbed — when there are no metacharacters or no
 /// matches.
 pub fn glob(pattern: &[u8], dirs: &mut dyn Dirs) -> Vec<Vec<u8>> {
-    let _ = (pattern, dirs);
-    todo!("11-09 task 2: the donor's walk")
+    if !has_glob(pattern) {
+        return vec![deglob(pattern)];
+    }
+    let mut walk = Walk { pattern, dirs, name: Vec::new(), matches: Vec::new() };
+    walk.globdir(0, 0);
+    if walk.matches.is_empty() {
+        return vec![deglob(pattern)];
+    }
+    walk.matches.sort();
+    walk.matches
+}
+
+/// `Globsize != 0` (`plan9.c:415-430`): a mark before anything but a
+/// literal mark is a metacharacter.
+fn has_glob(pattern: &[u8]) -> bool {
+    let mut at = 0;
+    while at < pattern.len() {
+        if pattern[at] == GLOB {
+            match pattern.get(at + 1) {
+                Some(&next) if next != GLOB => return true,
+                _ => at += 2,
+            }
+        } else {
+            at += 1;
+        }
+    }
+    false
+}
+
+struct Walk<'a> {
+    pattern: &'a [u8],
+    dirs: &'a mut dyn Dirs,
+    name: Vec<u8>,
+    matches: Vec<Vec<u8>>,
+}
+
+impl Walk<'_> {
+    /// `globdir` (`glob.c:47-90`): copy the pattern's literal run into
+    /// the name; at a mark, read the directory and recurse for every
+    /// entry the component matches.
+    fn globdir(&mut self, p: usize, mut namep: usize) {
+        if p == self.pattern.len() {
+            self.matches.push(self.name.clone());
+            return;
+        }
+        self.name.truncate(namep);
+        let mut at = p;
+        let mut component = p;
+        while at < self.pattern.len() {
+            let byte = self.pattern[at];
+            if byte == GLOB {
+                break;
+            }
+            self.name.push(byte);
+            at += 1;
+            if byte == b'/' {
+                namep = self.name.len();
+                component = at;
+            }
+        }
+        if at == self.pattern.len() {
+            let name = self.name.clone();
+            if self.dirs.stat(&name).is_some() {
+                self.matches.push(name);
+            }
+            return;
+        }
+
+        // `at` is the component's mark; `namep` is where an entry is
+        // written, so truncating drops the component's literal prefix,
+        // as the donor's `*namep='\0'` does.
+        self.name.truncate(namep);
+        let mut end = at;
+        while end < self.pattern.len() && self.pattern[end] != b'/' {
+            end += 1;
+        }
+        let directory = directory_name(&self.name[..namep]);
+        let entries = self.dirs.read_dir(&directory);
+        let component_pattern = &self.pattern[component..end];
+        for entry in entries {
+            if !matchfn(&entry, component_pattern) {
+                continue;
+            }
+            self.name.truncate(namep);
+            self.name.extend_from_slice(&entry);
+            if end == self.pattern.len() {
+                self.matches.push(self.name.clone());
+                continue;
+            }
+            // `end` is the '/' after the component; a file yields no
+            // entries, which is the donor's failed Opendir.
+            let written = self.name.len();
+            let directory = self.name.clone();
+            if self.dirs.stat(&directory) == Some(true) {
+                self.globdir(end, written);
+            }
+        }
+    }
+}
+
+/// The directory a component prefix names.  The donor's `globname` keeps
+/// the trailing slash (`"a/"`); trimming it names the same directory and
+/// lets a plain `read_dir("a")` answer, while an empty prefix is the
+/// donor's `"."` (`glob.c:76`).
+fn directory_name(prefix: &[u8]) -> Vec<u8> {
+    if prefix.is_empty() {
+        return b".".to_vec();
+    }
+    let mut name = prefix.to_vec();
+    while name.len() > 1 && name.last() == Some(&b'/') {
+        name.pop();
+    }
+    name
 }
 
 /// `matchfn` (`glob.c:138-146`): `match` with the file-name dot rule.
 pub fn matchfn(subject: &[u8], pattern: &[u8]) -> bool {
-    let _ = (subject, pattern);
-    todo!("11-09 task 2: the donor's matcher")
+    if (subject == b"." || subject == b"..") && pattern.first() != Some(&b'.') {
+        return false;
+    }
+    match_pattern(subject, pattern, b'/')
 }
 
 /// `match` (`glob.c:148-209`): does `subject` match `pattern` up to
 /// `stop`?  The caller passes `0` for `~` and `b'/'` inside a component.
 pub fn match_pattern(subject: &[u8], pattern: &[u8], stop: u8) -> bool {
-    let _ = (subject, pattern, stop);
-    todo!("11-09 task 2: the donor's matcher")
+    let mut s = 0;
+    let mut p = 0;
+    while p < pattern.len() && pattern[p] != stop {
+        if pattern[p] != GLOB {
+            if s >= subject.len() {
+                return false;
+            }
+            let (rune, len) = next_rune(pattern, p);
+            let (other, other_len) = next_rune(subject, s);
+            if rune != other || (len == 1 && other_len == 1 && pattern[p] != subject[s]) {
+                return false;
+            }
+            p += len;
+            s += other_len;
+            continue;
+        }
+        match pattern.get(p + 1).copied() {
+            Some(GLOB) => {
+                if s >= subject.len() || subject[s] != GLOB {
+                    return false;
+                }
+                s += 1;
+                p += 2;
+            }
+            Some(b'*') => {
+                let q = p + 2;
+                loop {
+                    if match_pattern(&subject[s..], &pattern[q..], stop) {
+                        return true;
+                    }
+                    if s >= subject.len() {
+                        return false;
+                    }
+                    s += next_rune(subject, s).1;
+                }
+            }
+            Some(b'?') => {
+                if s >= subject.len() {
+                    return false;
+                }
+                s += next_rune(subject, s).1;
+                p += 2;
+            }
+            Some(b'[') => {
+                if s >= subject.len() {
+                    return false;
+                }
+                let (rune, len) = next_rune(subject, s);
+                match class(rune, pattern, p + 2) {
+                    Some(next) => p = next,
+                    None => return false,
+                }
+                s += len;
+            }
+            // The lexer never marks anything else; the donor's switch
+            // falls through and consumes one rune without comparing.
+            Some(_) => {
+                if s >= subject.len() {
+                    return false;
+                }
+                s += next_rune(subject, s).1;
+                p += 2;
+            }
+            None => return false,
+        }
+    }
+    s == subject.len()
+}
+
+/// The `[...]` body after the mark and `[`; `Some` is the index after
+/// `]`, `None` a syntax error or no hit (`glob.c:177-205`).
+fn class(rune: u32, pattern: &[u8], mut at: usize) -> Option<usize> {
+    let mut complement = false;
+    if pattern.get(at) == Some(&b'~') {
+        complement = true;
+        at += 1;
+    }
+    let mut hit = false;
+    loop {
+        match pattern.get(at) {
+            Some(b']') => {
+                at += 1;
+                break;
+            }
+            Some(_) => {}
+            None => return None,
+        }
+        let (lo, len) = next_rune(pattern, at);
+        at += len;
+        let hi = if pattern.get(at) == Some(&b'-') {
+            at += 1;
+            match pattern.get(at) {
+                Some(_) => {
+                    let (hi, len) = next_rune(pattern, at);
+                    at += len;
+                    hi
+                }
+                None => return None,
+            }
+        } else {
+            lo
+        };
+        let (lo, hi) = if hi < lo { (hi, lo) } else { (lo, hi) };
+        if lo <= rune && rune <= hi {
+            hit = true;
+        }
+    }
+    if complement {
+        hit = !hit;
+    }
+    hit.then_some(at)
+}
+
+/// Decode the UTF-8 rune at `at`; an invalid sequence is one
+/// `Runeerror` byte, as `chartorune` answers.
+fn next_rune(bytes: &[u8], at: usize) -> (u32, usize) {
+    let byte = bytes[at];
+    let len = match byte {
+        0x00..=0x7f => 1,
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf7 => 4,
+        _ => 1,
+    };
+    if at + len > bytes.len() {
+        return (u32::from(char::REPLACEMENT_CHARACTER), 1);
+    }
+    match std::str::from_utf8(&bytes[at..at + len]) {
+        Ok(text) => (text.chars().next().expect("one rune") as u32, len),
+        Err(_) => (u32::from(char::REPLACEMENT_CHARACTER), 1),
+    }
 }
 
 #[cfg(test)]
