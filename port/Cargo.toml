@@ -47,6 +47,9 @@ smoltcp = { version = "0.14.0", default-features = false, features = [
 # (D-25); nothing is pushed before the owner's byte-change stop.
 crypto = { path = "../crypto" }
 ds = { path = "../ds" }
+# R9-RBAC-01: the no_std, forbid(unsafe_code) policy evaluator the sealed
+# export session checks on every walk/open/create/read/write/remove.
+r9-rbac = { path = "../sys/src/lib/r9-rbac" }
 # Bounce-frame zeroization (DIST-07, RFC §10.2): the same pinned crate
 # crypto uses, default-features off for no_std.
 zeroize = { version = "=1.9.2", default-features = false }

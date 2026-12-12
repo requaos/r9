@@ -1,0 +1,870 @@
+//! `ExportSession` RBAC enforcement and `Treclaim(LIVE_SWAP)` dispatch pins.
+//!
+//! The RBAC legs drive an `R9RBAC01` policy through the sealed transport and
+//! prove native, anonymous and federated principals are gated at walk/open/
+//! read/write, including zero-reconnect demotion after an in-place policy
+//! swap.  The reclaim legs drive the batch body through the sealed Control
+//! lane and prove the two-phase swap is atomic, revoke-free and leaves every
+//! lease generation untouched.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crypto::cert::{CrlChecker, RoaringCrl, RoaringSet};
+use ds::tpht::store::BoxedStore;
+use crypto::key::Key;
+use port::chan::msg::{self, Msg};
+use port::chan::tlv::Exts;
+use port::chan::transport::{Role, Session, TransportConfig};
+use port::chan::wire::{self, Unverified};
+use port::chan::NOTAG;
+use port::dat::{ORDWR, OREAD, OWRITE, Qid};
+use port::devmnt::{ClientBootstrapDriver, FactotumRpcChan, MntAuthError};
+use port::exportfs::{
+    DialectDecision, ExportSession, ExportVfs, RbacPolicyHandle, ServerBootstrapDriver, SimpleVfs,
+};
+use port::fid::{StatefulHandle, VolatilityClass};
+use port::lease::{LeaseBroker, LeaseControl, LeaseError, LeaseHub, LeaseTable, LeaseWait};
+use port::mcslock::{Lock, LockNode};
+use port::migration_wire::{
+    RECLAIM_FLAG_ATOMIC_2PL, RECLAIM_FLAG_LIVE_SWAP, RECLAIM_STATUS_ABORTED_CRL,
+    RECLAIM_STATUS_ABORTED_VALIDATION, RECLAIM_STATUS_COMMITTED, ReclaimSwapEntry,
+    ReclaimSwapResult, RreclaimBatchHdr, TreclaimBatchHdr,
+};
+use port::reclaim_batch::{ReclaimCallerCtx, LeaseMode};
+use r9_rbac::{
+    ANON_ROLE_ID, ANON_UID, DecodedPolicy, DecodedRbacHeader, FEDERATED_UID_HIGH_BIT, PermMask,
+    PrincipalRecord, ProviderRecord, ScopeMode, ScopeRecord, ScopeRuleEntry,
+};
+
+const SECRET: [u8; 32] = [0x55; 32];
+
+struct MockFactotum;
+
+impl FactotumRpcChan for MockFactotum {
+    fn rpc(&mut self, _request: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
+        Ok(b"server exchange bytes".to_vec())
+    }
+    fn session_secret(&mut self) -> core::result::Result<Key, MntAuthError> {
+        Ok(Key::from_bytes(SECRET))
+    }
+}
+
+fn body(message: &Msg) -> Vec<u8> {
+    let mut out = Vec::new();
+    msg::encode_body(message, &mut out).expect("the message encodes");
+    out
+}
+
+fn frame(typ: u8, tag: u16, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(7 + body.len());
+    out.extend_from_slice(&((7 + body.len()) as u32).to_le_bytes());
+    out.push(typ);
+    out.extend_from_slice(&tag.to_le_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn plain_exchange(
+    server: &mut ServerBootstrapDriver,
+    factotum: &mut MockFactotum,
+    mut client: ClientBootstrapDriver,
+) -> (ExportSession, Session) {
+    let tversion = frame(
+        wire::TVERSION,
+        NOTAG,
+        &body(&Msg::Tversion { msize: 8192, version: port::chan::VERSION_AEAD.to_vec() }),
+    );
+    client.absorb(&tversion);
+    let (rversion, _, decision) =
+        server.on_plain_frame(&tversion, factotum).expect("the server answers Tversion");
+    match decision {
+        Some(DialectDecision::NativeAead { negotiated_msize }) => assert_eq!(negotiated_msize, 8192),
+        other => panic!("expected NativeAead, got {other:?}"),
+    }
+    client.absorb(&rversion);
+
+    let tauth = frame(
+        wire::TAUTH,
+        1,
+        &body(&Msg::Tauth { afid: 7, uname: b"glenda".to_vec(), aname: Vec::new() }),
+    );
+    client.absorb(&tauth);
+    let (rauth, _, _) = server.on_plain_frame(&tauth, factotum).expect("Rauth");
+    client.absorb(&rauth);
+
+    let twrite = frame(
+        wire::TWRITE,
+        2,
+        &body(&Msg::Twrite { fid: 7, offset: 0, data: b"client exchange bytes".to_vec() }),
+    );
+    client.absorb(&twrite);
+    let (rwrite, _, _) = server.on_plain_frame(&twrite, factotum).expect("Rwrite");
+    client.absorb(&rwrite);
+
+    let tread = frame(wire::TREAD, 3, &body(&Msg::Tread { fid: 7, offset: 0, count: 512 }));
+    client.absorb(&tread);
+    let (rread, session, _) = server.on_plain_frame(&tread, factotum).expect("Rread");
+    client.absorb(&rread);
+    let session = session.expect("the final Tread finishes the session");
+    let secret = factotum.session_secret().expect("the factotum secret");
+    (session, client.finish(secret))
+}
+
+fn new_session() -> (ExportSession, Session) {
+    let mut server = ServerBootstrapDriver::new(9, TransportConfig::default());
+    let mut factotum = MockFactotum;
+    let client = ClientBootstrapDriver::new(Role::Client, TransportConfig::default());
+    plain_exchange(&mut server, &mut factotum, client)
+}
+
+fn one_rpc(
+    client: &mut Session,
+    server: &mut ExportSession,
+    vfs: &mut dyn ExportVfs,
+    typ: u8,
+    tag: u16,
+    message: &Msg,
+) -> Msg {
+    one_rpc_ext(client, server, vfs, typ, tag, &Exts::default(), message)
+}
+
+fn one_rpc_ext(
+    client: &mut Session,
+    server: &mut ExportSession,
+    vfs: &mut dyn ExportVfs,
+    typ: u8,
+    tag: u16,
+    exts: &Exts<'_>,
+    message: &Msg,
+) -> Msg {
+    let mut packet = client
+        .seal(typ, tag, [0u8; 8], exts, &body(message), 0)
+        .expect("the client seals");
+    let mut factotum = MockFactotum;
+    let replies = server.handle_packet(&mut packet, vfs, 0, &mut factotum).expect("the server handles");
+    let mut reply = replies.into_iter().next().expect("the server replies");
+    let verified = client
+        .open(Unverified::new(&mut reply, 8192).expect("the reply frames"), 0)
+        .expect("the client opens the reply");
+    msg::decode_body(verified.header().typ, verified.body()).expect("the reply decodes")
+}
+
+fn attach(client: &mut Session, server: &mut ExportSession, vfs: &mut dyn ExportVfs) {
+    let reply = one_rpc(
+        client,
+        server,
+        vfs,
+        wire::TATTACH,
+        1,
+        &Msg::Tattach { fid: 1, afid: 0, uname: b"glenda".to_vec(), aname: Vec::new() },
+    );
+    assert!(matches!(reply, Msg::Rattach { .. }));
+}
+
+fn walk(
+    client: &mut Session,
+    server: &mut ExportSession,
+    vfs: &mut dyn ExportVfs,
+    tag: u16,
+    fid: u32,
+    newfid: u32,
+    name: &[u8],
+) -> Msg {
+    one_rpc(
+        client,
+        server,
+        vfs,
+        wire::TWALK,
+        tag,
+        &Msg::Twalk { fid, newfid, wname: vec![name.to_vec()] },
+    )
+}
+
+fn open(
+    client: &mut Session,
+    server: &mut ExportSession,
+    vfs: &mut dyn ExportVfs,
+    tag: u16,
+    fid: u32,
+    mode: u8,
+) -> Msg {
+    one_rpc(client, server, vfs, wire::TOPEN, tag, &Msg::Topen { fid, mode })
+}
+
+fn assert_permission_denied(reply: Msg) {
+    match reply {
+        Msg::Rerror { ename } => assert_eq!(ename, b"permission denied"),
+        other => panic!("expected Rerror(permission denied), got {other:?}"),
+    }
+}
+
+fn rbac_policy(seq: u64, demoted: bool) -> DecodedPolicy {
+    let native_allow = if demoted {
+        PermMask::WALK
+    } else {
+        PermMask::WALK
+            .union(PermMask::READ)
+            .union(PermMask::WRITE)
+            .union(PermMask::CREATE)
+            .union(PermMask::REMOVE)
+    };
+    let rules = vec![
+        ScopeRuleEntry {
+            scope_id: 0,
+            role_id: 1,
+            allow: PermMask::WALK.union(PermMask::CREATE).union(PermMask::REMOVE),
+            guard_deny: PermMask::EMPTY,
+        },
+        ScopeRuleEntry {
+            scope_id: 1,
+            role_id: 1,
+            allow: native_allow,
+            guard_deny: PermMask::EMPTY,
+        },
+        ScopeRuleEntry {
+            scope_id: 2,
+            role_id: 2,
+            allow: PermMask::WALK.union(PermMask::READ),
+            guard_deny: PermMask::EMPTY,
+        },
+    ];
+    let scopes = vec![
+        ScopeRecord {
+            scope_id: 0,
+            parent_scope_id: 0,
+            canon_path: "/".to_string(),
+            path_hash64: 1,
+            scope_mode: ScopeMode::LegacyGroups64,
+            stateless_epoch: 1,
+            flags: 0,
+        },
+        ScopeRecord {
+            scope_id: 1,
+            parent_scope_id: 0,
+            canon_path: "/hello".to_string(),
+            path_hash64: 2,
+            scope_mode: ScopeMode::ExplicitAcl,
+            stateless_epoch: 1,
+            flags: 0,
+        },
+        ScopeRecord {
+            scope_id: 2,
+            parent_scope_id: 0,
+            canon_path: "/fed".to_string(),
+            path_hash64: 3,
+            scope_mode: ScopeMode::ExplicitAcl,
+            stateless_epoch: 1,
+            flags: 0,
+        },
+    ];
+    let principals = vec![
+        PrincipalRecord {
+            provider_slot: 0,
+            flags: 1,
+            principal_uid: 1001,
+            mapped_local_uid: 1001,
+            projected_groups64: 0,
+            active_roles: vec![1, ANON_ROLE_ID],
+            overrides: Vec::new(),
+        },
+        PrincipalRecord {
+            provider_slot: 0,
+            flags: 1,
+            principal_uid: 1002,
+            mapped_local_uid: 1002,
+            projected_groups64: 0,
+            active_roles: Vec::new(),
+            overrides: Vec::new(),
+        },
+        PrincipalRecord {
+            provider_slot: 0,
+            flags: 1,
+            principal_uid: 0x8000_0100,
+            mapped_local_uid: 0x8000_0100,
+            projected_groups64: 0,
+            active_roles: vec![2],
+            overrides: Vec::new(),
+        },
+    ];
+    DecodedPolicy {
+        header: DecodedRbacHeader {
+            version: 1,
+            issuer_kid: 1,
+            flags: 0,
+            policy_seq: seq,
+            issued_epoch: 1,
+            min_valid_epoch: 0,
+            anon_perm_ceiling: PermMask::WALK.union(PermMask::READ),
+            domain_hash: [0u8; 16],
+            provider_count: 1,
+            claim_count: 0,
+            scope_count: scopes.len() as u16,
+            rule_count: rules.len() as u32,
+            principal_count: principals.len() as u16,
+            arena_byte_len: 0,
+            body_blake3: [0u8; 32],
+            ed25519_sig: [0u8; 64],
+        },
+        providers: vec![ProviderRecord {
+            provider_slot: 0,
+            enabled: true,
+            crl_fail_closed: true,
+            provider_domain_hash: [0u8; 16],
+            allowed_groups64_ceiling: u64::MAX,
+            allowed_perm_ceiling: PermMask::ALL_V1,
+            default_roles: Vec::new(),
+            max_crl_staleness_sec: 0,
+        }],
+        claim_maps: Vec::new(),
+        scopes,
+        scope_role_rules: rules,
+        principals,
+    }
+}
+
+fn policy_handle(policy: DecodedPolicy) -> RbacPolicyHandle {
+    Arc::new(Lock::new("rbac-policy", policy))
+}
+
+#[test]
+fn rbac_native_user_walks_opens_reads_and_writes_over_the_sealed_session() {
+    let (mut server, mut client) = new_session();
+    server.set_rbac_policy(policy_handle(rbac_policy(7, false)));
+    server.set_principal_uid(1001);
+    let mut vfs = SimpleVfs::new();
+    vfs.add_file(b"hello", b"hello from exportfs");
+    attach(&mut client, &mut server, &mut vfs);
+
+    assert!(matches!(walk(&mut client, &mut server, &mut vfs, 2, 1, 2, b"hello"), Msg::Rwalk { .. }));
+    assert!(matches!(open(&mut client, &mut server, &mut vfs, 3, 2, ORDWR as u8), Msg::Ropen { .. }));
+    match one_rpc(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TREAD,
+        4,
+        &Msg::Tread { fid: 2, offset: 0, count: 64 },
+    ) {
+        Msg::Rread { data } => assert_eq!(data, b"hello from exportfs"),
+        other => panic!("expected Rread, got {other:?}"),
+    }
+    match one_rpc(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TWRITE,
+        5,
+        &Msg::Twrite { fid: 2, offset: 0, data: b"bye".to_vec() },
+    ) {
+        Msg::Rwrite { count } => assert_eq!(count, 3),
+        other => panic!("expected Rwrite, got {other:?}"),
+    }
+}
+
+#[test]
+fn rbac_unauthorized_and_anonymous_principals_get_permission_denied() {
+    let (mut server, mut client) = new_session();
+    server.set_rbac_policy(policy_handle(rbac_policy(7, false)));
+    server.set_principal_uid(1002);
+    let mut vfs = SimpleVfs::new();
+    vfs.add_file(b"hello", b"secret");
+    attach(&mut client, &mut server, &mut vfs);
+    assert_permission_denied(walk(&mut client, &mut server, &mut vfs, 2, 1, 2, b"hello"));
+
+    let (mut anon_server, mut anon_client) = new_session();
+    anon_server.set_rbac_policy(policy_handle(rbac_policy(7, false)));
+    anon_server.set_principal_uid(ANON_UID);
+    let mut anon_vfs = SimpleVfs::new();
+    anon_vfs.add_file(b"hello", b"secret");
+    attach(&mut anon_client, &mut anon_server, &mut anon_vfs);
+    assert_permission_denied(walk(&mut anon_client, &mut anon_server, &mut anon_vfs, 2, 1, 2, b"hello"));
+}
+
+#[test]
+fn rbac_federated_principal_is_read_only() {
+    let (mut server, mut client) = new_session();
+    server.set_rbac_policy(policy_handle(rbac_policy(7, false)));
+    server.set_principal_uid(FEDERATED_UID_HIGH_BIT | 0x100);
+    let mut vfs = SimpleVfs::new();
+    vfs.add_file(b"fed", b"roads payload");
+    attach(&mut client, &mut server, &mut vfs);
+
+    assert!(matches!(walk(&mut client, &mut server, &mut vfs, 2, 1, 2, b"fed"), Msg::Rwalk { .. }));
+    assert!(matches!(open(&mut client, &mut server, &mut vfs, 3, 2, OREAD as u8), Msg::Ropen { .. }));
+    match one_rpc(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TREAD,
+        4,
+        &Msg::Tread { fid: 2, offset: 0, count: 64 },
+    ) {
+        Msg::Rread { data } => assert_eq!(data, b"roads payload"),
+        other => panic!("expected Rread, got {other:?}"),
+    }
+    assert_permission_denied(open(&mut client, &mut server, &mut vfs, 5, 2, OWRITE as u8));
+}
+
+#[test]
+fn rbac_hot_reload_demotes_an_open_fid_without_a_reconnect() {
+    let (mut server, mut client) = new_session();
+    let policy = policy_handle(rbac_policy(7, false));
+    server.set_rbac_policy(Arc::clone(&policy));
+    server.set_principal_uid(1001);
+    let mut vfs = SimpleVfs::new();
+    vfs.add_file(b"hello", b"hello");
+    attach(&mut client, &mut server, &mut vfs);
+
+    assert!(matches!(walk(&mut client, &mut server, &mut vfs, 2, 1, 2, b"hello"), Msg::Rwalk { .. }));
+    assert!(matches!(open(&mut client, &mut server, &mut vfs, 3, 2, ORDWR as u8), Msg::Ropen { .. }));
+    assert!(matches!(
+        one_rpc(
+            &mut client,
+            &mut server,
+            &mut vfs,
+            wire::TREAD,
+            4,
+            &Msg::Tread { fid: 2, offset: 0, count: 8 }
+        ),
+        Msg::Rread { .. }
+    ));
+
+    {
+        let node = LockNode::new();
+        *policy.lock(&node) = rbac_policy(8, true);
+    }
+
+    assert_permission_denied(one_rpc(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TREAD,
+        5,
+        &Msg::Tread { fid: 2, offset: 0, count: 8 },
+    ));
+    assert_permission_denied(one_rpc(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TWRITE,
+        6,
+        &Msg::Twrite { fid: 2, offset: 0, data: b"x".to_vec() },
+    ));
+}
+
+#[test]
+fn rbac_create_and_remove_require_their_masks() {
+    let (mut server, mut client) = new_session();
+    server.set_rbac_policy(policy_handle(rbac_policy(7, false)));
+    server.set_principal_uid(1001);
+    let mut vfs = SimpleVfs::new();
+    attach(&mut client, &mut server, &mut vfs);
+
+    let create = Msg::Tcreate {
+        fid: 1,
+        name: b"new".to_vec(),
+        perm: 0o666,
+        mode: OWRITE as u8,
+    };
+    assert!(matches!(
+        one_rpc(&mut client, &mut server, &mut vfs, wire::TCREATE, 2, &create),
+        Msg::Rcreate { .. }
+    ));
+    assert!(matches!(
+        one_rpc(
+            &mut client,
+            &mut server,
+            &mut vfs,
+            wire::TREMOVE,
+            3,
+            &Msg::Tremove { fid: 1 }
+        ),
+        Msg::Rremove
+    ));
+
+    let (mut server, mut client) = new_session();
+    server.set_rbac_policy(policy_handle(rbac_policy(7, false)));
+    server.set_principal_uid(1002);
+    let mut vfs = SimpleVfs::new();
+    attach(&mut client, &mut server, &mut vfs);
+    assert_permission_denied(one_rpc(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TCREATE,
+        4,
+        &create,
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Treclaim(LIVE_SWAP)
+// ---------------------------------------------------------------------------
+
+const SRC: u32 = 1001;
+const DST: u32 = 1002;
+const UID: u32 = 0x5150;
+const EPOCH: u16 = 9;
+const SRC_NODE: [u8; 16] = [1; 16];
+const DST_NODE: [u8; 16] = [2; 16];
+const HANDOFF_KEY: [u8; 32] = [0xA7; 32];
+// `SimpleVfs` assigns path 1 to its root and 2, 3 to the two added files.
+const Q_WRITE: u64 = 2;
+const Q_READ: u64 = 3;
+
+struct LeasedVfs {
+    inner: SimpleVfs,
+}
+
+impl LeasedVfs {
+    fn new() -> LeasedVfs {
+        LeasedVfs { inner: SimpleVfs::new() }
+    }
+
+    fn add_file(&mut self, name: &[u8], bytes: &[u8]) -> Qid {
+        self.inner.add_file(name, bytes)
+    }
+}
+
+impl ExportVfs for LeasedVfs {
+    fn root_qid(&self) -> Qid {
+        self.inner.root_qid()
+    }
+    fn walk(&mut self, from: &Qid, name: &[u8]) -> core::result::Result<Qid, &'static str> {
+        self.inner.walk(from, name)
+    }
+    fn read(&mut self, qid: &Qid, offset: u64, count: u32) -> core::result::Result<Vec<u8>, &'static str> {
+        self.inner.read(qid, offset, count)
+    }
+    fn write(&mut self, qid: &Qid, offset: u64, data: &[u8]) -> core::result::Result<u32, &'static str> {
+        self.inner.write(qid, offset, data)
+    }
+    fn clunk(&mut self, qid: &Qid) {
+        self.inner.clunk(qid)
+    }
+    fn volatility(&self, _qid: &Qid) -> VolatilityClass {
+        VolatilityClass::Leased
+    }
+}
+
+#[derive(Default)]
+struct FakeLease {
+    writes: AtomicUsize,
+}
+
+impl LeaseBroker for FakeLease {
+    fn acquire_read(&self, qid: u64, _client: u32, _now: u64) -> Result<u64, LeaseError> {
+        Ok(if qid == Q_READ { 5 } else { 1 })
+    }
+    fn request_write(&self, qid: u64, writer: u32, now: u64) -> Result<Option<LeaseWait>, LeaseError> {
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(LeaseWait {
+            qid_path: qid,
+            writer,
+            lease_gen: 7,
+            deadline_ms: now.saturating_add(5_000),
+        }))
+    }
+    fn wait(&self, wait: &LeaseWait, _now: &dyn Fn() -> u64) -> Result<u64, LeaseError> {
+        Ok(wait.lease_gen)
+    }
+    fn on_revoke_ack(&self, _qid: u64, _client: u32) -> Result<bool, LeaseError> {
+        Ok(true)
+    }
+    fn release(&self, _qid: u64, _client: u32) -> Result<(), LeaseError> {
+        Ok(())
+    }
+    fn is_client_fenced(&self, _client: u32) -> bool {
+        false
+    }
+    fn register(&self, _client: u32, _control: Arc<dyn LeaseControl>) {}
+    fn deregister(&self, _client: u32) {}
+}
+
+fn caller() -> ReclaimCallerCtx {
+    ReclaimCallerCtx {
+        src_client_id: SRC,
+        dst_client_id: DST,
+        dst_node_id: DST_NODE,
+        principal_uid: UID,
+        src_cert_serial: 0x11,
+        dst_cert_serial: 0x22,
+    }
+}
+
+fn request(nonce: u64, entries: &[ReclaimSwapEntry]) -> Vec<u8> {
+    let mut hdr = TreclaimBatchHdr {
+        flags: RECLAIM_FLAG_LIVE_SWAP | RECLAIM_FLAG_ATOMIC_2PL,
+        entry_count: entries.len() as u16,
+        batch_nonce: nonce,
+        src_node_id: SRC_NODE,
+        dst_node_id: DST_NODE,
+        handoff_proof: [0u8; 32],
+    };
+    hdr.handoff_proof = hdr.compute_handoff_proof(&HANDOFF_KEY);
+    let mut raw = vec![0u8; TreclaimBatchHdr::LEN + entries.len() * ReclaimSwapEntry::LEN];
+    hdr.encode(&mut raw[..TreclaimBatchHdr::LEN]).expect("the request header encodes");
+    for (index, entry) in entries.iter().enumerate() {
+        let offset = TreclaimBatchHdr::LEN + index * ReclaimSwapEntry::LEN;
+        entry
+            .encode(&mut raw[offset..offset + ReclaimSwapEntry::LEN])
+            .expect("the request entry encodes");
+    }
+    raw
+}
+
+fn entry(
+    fgrp_fd: u32,
+    handle: StatefulHandle,
+    volatility: VolatilityClass,
+    mode: LeaseMode,
+    expected_lease_gen: u64,
+) -> ReclaimSwapEntry {
+    ReclaimSwapEntry {
+        fgrp_fd,
+        volatility,
+        requested_lease_mode: mode as u8,
+        handle,
+        expected_lease_gen,
+    }
+}
+
+struct Reply {
+    hdr: RreclaimBatchHdr,
+    results: Vec<ReclaimSwapResult>,
+}
+
+fn reclaim(
+    client: &mut Session,
+    server: &mut ExportSession,
+    vfs: &mut dyn ExportVfs,
+    raw: &[u8],
+) -> Reply {
+    let exts = Exts { cap_token: Some(&HANDOFF_KEY), ..Exts::default() };
+    let mut packet = client
+        .seal(wire::TRECLAIM, 0x8100, [0u8; 8], &exts, raw, 0)
+        .expect("the client seals the reclaim");
+    let mut factotum = MockFactotum;
+    let replies = server
+        .handle_packet(&mut packet, vfs, 0, &mut factotum)
+        .expect("the server handles the reclaim");
+    assert_eq!(replies.len(), 1, "a live swap emits exactly the Rreclaim, no revoke frames");
+    let mut reply = replies.into_iter().next().unwrap();
+    let verified = client
+        .open(Unverified::new(&mut reply, 16384).expect("the reply frames"), 0)
+        .expect("the client opens the reply");
+    assert_eq!(verified.header().typ, wire::RRECLAIM);
+    let hdr = RreclaimBatchHdr::decode(verified.body()).expect("the reply header decodes");
+    assert_eq!(
+        verified.body().len(),
+        RreclaimBatchHdr::LEN + hdr.committed_count as usize * ReclaimSwapResult::LEN,
+        "the reply length matches committed_count"
+    );
+    let mut results = Vec::new();
+    for index in 0..hdr.committed_count as usize {
+        let offset = RreclaimBatchHdr::LEN + index * ReclaimSwapResult::LEN;
+        results.push(
+            ReclaimSwapResult::decode(&verified.body()[offset..offset + ReclaimSwapResult::LEN])
+                .expect("the result decodes"),
+        );
+    }
+    Reply { hdr, results }
+}
+
+fn setup_swap() -> (ExportSession, Session, LeasedVfs, Arc<FakeLease>, u32, u32) {
+    let (mut server, mut client) = new_session();
+    let lease = Arc::new(FakeLease::default());
+    server.set_lease(lease.clone(), SRC, || 0);
+    server.set_principal_uid(UID);
+    server.set_reclaim_caller(caller());
+    server.set_reclaim_epoch(EPOCH);
+    server.set_reclaim_crl(Arc::new(RoaringCrl::default()) as Arc<dyn CrlChecker + Send + Sync>);
+    let mut vfs = LeasedVfs::new();
+    vfs.add_file(b"rw", b"writer");
+    vfs.add_file(b"ro", b"reader");
+    attach(&mut client, &mut server, &mut vfs);
+
+    assert!(matches!(walk(&mut client, &mut server, &mut vfs, 2, 1, 2, b"rw"), Msg::Rwalk { .. }));
+    assert!(matches!(walk(&mut client, &mut server, &mut vfs, 3, 1, 3, b"ro"), Msg::Rwalk { .. }));
+    assert!(matches!(open(&mut client, &mut server, &mut vfs, 4, 2, OWRITE as u8), Msg::Ropen { .. }));
+    assert!(matches!(open(&mut client, &mut server, &mut vfs, 5, 3, OREAD as u8), Msg::Ropen { .. }));
+    (server, client, vfs, lease, 2, 3)
+}
+
+#[test]
+fn reclaim_live_swap_multi_fid_batch_commits_with_zero_revoke_and_preserved_generation() {
+    let (mut server, mut client, mut vfs, lease, write_fid, read_fid) = setup_swap();
+    let write_handle = server.fid_handle(write_fid).expect("the writer has a handle");
+    let read_handle = server.fid_handle(read_fid).expect("the reader has a handle");
+    assert_eq!(server.lease_generation(Q_WRITE), Some(7));
+    assert_eq!(server.lease_generation(Q_READ), Some(5));
+    let writes_before = lease.writes.load(Ordering::Relaxed);
+
+    let raw = request(
+        0xAABB_CCDD,
+        &[
+            entry(3, write_handle, VolatilityClass::Leased, LeaseMode::ExclusiveWrite, 7),
+            entry(4, read_handle, VolatilityClass::Leased, LeaseMode::SharedRead, 5),
+        ],
+    );
+    let reply = reclaim(&mut client, &mut server, &mut vfs, &raw);
+
+    assert_eq!(reply.hdr.status, RECLAIM_STATUS_COMMITTED);
+    assert_eq!(reply.hdr.committed_count, 2);
+    assert_eq!(reply.hdr.first_failed_idx, 0);
+    assert_eq!(reply.hdr.batch_nonce, 0xAABB_CCDD);
+    assert_eq!(reply.hdr.server_epoch, EPOCH);
+    assert_eq!(reply.results[0].granted_lease_mode, LeaseMode::ExclusiveWrite as u8);
+    assert_eq!(reply.results[0].inherited_lease_gen, 7, "the writer keeps its lease generation");
+    assert_eq!(reply.results[1].granted_lease_mode, LeaseMode::SharedRead as u8);
+    assert_eq!(reply.results[1].inherited_lease_gen, 5, "the reader keeps its lease generation");
+    assert_eq!(reply.results[0].active_handle.r#gen, write_handle.r#gen + 1);
+    assert_eq!(reply.results[1].active_handle.r#gen, read_handle.r#gen + 1);
+    assert_eq!(server.fid_owner(write_fid), Some(DST));
+    assert_eq!(server.fid_owner(read_fid), Some(DST));
+    assert_eq!(server.lease_generation(Q_WRITE), Some(7), "zero lease_generation bump");
+    assert_eq!(server.lease_generation(Q_READ), Some(5), "zero lease_generation bump");
+    assert_eq!(
+        lease.writes.load(Ordering::Relaxed),
+        writes_before,
+        "the commit asks the broker for no new writer lease, so it emits no revokes"
+    );
+}
+
+#[test]
+fn reclaim_live_swap_tampered_proof_aborts_with_zero_fid_mutations() {
+    let (mut server, mut client, mut vfs, _lease, write_fid, read_fid) = setup_swap();
+    let write_handle = server.fid_handle(write_fid).expect("the writer has a handle");
+    let read_handle = server.fid_handle(read_fid).expect("the reader has a handle");
+    let mut raw = request(
+        7,
+        &[
+            entry(3, write_handle, VolatilityClass::Leased, LeaseMode::ExclusiveWrite, 7),
+            entry(4, read_handle, VolatilityClass::Leased, LeaseMode::SharedRead, 5),
+        ],
+    );
+    raw[TreclaimBatchHdr::LEN - 1] ^= 0x01;
+
+    let reply = reclaim(&mut client, &mut server, &mut vfs, &raw);
+
+    assert_eq!(reply.hdr.status, RECLAIM_STATUS_ABORTED_VALIDATION);
+    assert_eq!(reply.hdr.committed_count, 0);
+    assert!(reply.results.is_empty());
+    assert_eq!(server.fid_owner(write_fid), Some(SRC));
+    assert_eq!(server.fid_owner(read_fid), Some(SRC));
+    assert_eq!(server.fid_handle(write_fid), Some(write_handle));
+    assert_eq!(server.fid_handle(read_fid), Some(read_handle));
+    assert_eq!(server.lease_generation(Q_WRITE), Some(7));
+    assert_eq!(server.lease_generation(Q_READ), Some(5));
+}
+
+#[test]
+fn reclaim_live_swap_revoked_serial_aborts_with_zero_fid_mutations() {
+    let (mut server, mut client, mut vfs, _lease, write_fid, read_fid) = setup_swap();
+    let write_handle = server.fid_handle(write_fid).expect("the writer has a handle");
+    let read_handle = server.fid_handle(read_fid).expect("the reader has a handle");
+    let crl = RoaringCrl {
+        serials: RoaringSet::from_values([caller().dst_cert_serial]),
+        uids: RoaringSet::from_values([]),
+        min_valid_epoch: 0,
+    };
+    server.set_reclaim_crl(Arc::new(crl) as Arc<dyn CrlChecker + Send + Sync>);
+
+    let raw = request(
+        8,
+        &[
+            entry(3, write_handle, VolatilityClass::Leased, LeaseMode::ExclusiveWrite, 7),
+            entry(4, read_handle, VolatilityClass::Leased, LeaseMode::SharedRead, 5),
+        ],
+    );
+    let reply = reclaim(&mut client, &mut server, &mut vfs, &raw);
+
+    assert_eq!(reply.hdr.status, RECLAIM_STATUS_ABORTED_CRL);
+    assert_eq!(reply.hdr.committed_count, 0);
+    assert!(reply.results.is_empty());
+    assert_eq!(server.fid_owner(write_fid), Some(SRC));
+    assert_eq!(server.fid_owner(read_fid), Some(SRC));
+    assert_eq!(server.fid_handle(write_fid), Some(write_handle));
+    assert_eq!(server.fid_handle(read_fid), Some(read_handle));
+    assert_eq!(server.lease_generation(Q_WRITE), Some(7));
+    assert_eq!(server.lease_generation(Q_READ), Some(5));
+}
+
+struct CountingControl(Arc<AtomicUsize>);
+
+impl LeaseControl for CountingControl {
+    fn send_revoke(&self, _tag: u16, _message: &Msg) -> Result<(), LeaseError> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+#[test]
+fn reclaim_live_swap_preserves_a_real_lease_hub_generation_without_a_revoke() {
+    let hub = Arc::new(LeaseHub::new(
+        LeaseTable::<BoxedStore<8>>::new(64).expect("the shared lease table builds"),
+    ));
+    let sent = Arc::new(AtomicUsize::new(0));
+    hub.register(SRC, Arc::new(CountingControl(Arc::clone(&sent))));
+    hub.register(DST, Arc::new(CountingControl(Arc::clone(&sent))));
+
+    let (mut server, mut client) = new_session();
+    server.set_lease(hub.clone(), SRC, || 0);
+    server.set_principal_uid(UID);
+    server.set_reclaim_caller(caller());
+    server.set_reclaim_epoch(EPOCH);
+    let mut vfs = LeasedVfs::new();
+    vfs.add_file(b"rw", b"writer");
+    vfs.add_file(b"ro", b"reader");
+    attach(&mut client, &mut server, &mut vfs);
+    assert!(matches!(walk(&mut client, &mut server, &mut vfs, 2, 1, 2, b"rw"), Msg::Rwalk { .. }));
+    assert!(matches!(walk(&mut client, &mut server, &mut vfs, 3, 1, 3, b"ro"), Msg::Rwalk { .. }));
+    assert!(matches!(open(&mut client, &mut server, &mut vfs, 4, 2, OWRITE as u8), Msg::Ropen { .. }));
+    assert!(matches!(open(&mut client, &mut server, &mut vfs, 5, 3, OREAD as u8), Msg::Ropen { .. }));
+
+    let write_handle = server.fid_handle(2).expect("the writer has a handle");
+    let read_handle = server.fid_handle(3).expect("the reader has a handle");
+    let write_gen = hub.table().record(Q_WRITE).expect("the writer lease").lease_gen();
+    let read_gen = hub.table().record(Q_READ).expect("the reader lease").lease_gen();
+    assert_eq!(server.lease_generation(Q_WRITE), Some(write_gen));
+    assert_eq!(server.lease_generation(Q_READ), Some(read_gen));
+
+    let raw = request(
+        0x5150,
+        &[
+            entry(6, write_handle, VolatilityClass::Leased, LeaseMode::ExclusiveWrite, write_gen),
+            entry(7, read_handle, VolatilityClass::Leased, LeaseMode::SharedRead, read_gen),
+        ],
+    );
+    let reply = reclaim(&mut client, &mut server, &mut vfs, &raw);
+    assert_eq!(reply.hdr.status, RECLAIM_STATUS_COMMITTED);
+    assert_eq!(reply.results[0].inherited_lease_gen, write_gen);
+    assert_eq!(reply.results[1].inherited_lease_gen, read_gen);
+    assert_eq!(hub.table().record(Q_WRITE).expect("writer lease").lease_gen(), write_gen);
+    assert_eq!(hub.table().record(Q_READ).expect("reader lease").lease_gen(), read_gen);
+    assert_eq!(sent.load(Ordering::Relaxed), 0, "the swap emits no Tlease_revoke");
+}
+
+#[test]
+fn reclaim_single_fid_reconnect_semantics_are_untouched() {
+    let (mut server, mut client) = new_session();
+    let mut vfs = SimpleVfs::new();
+    attach(&mut client, &mut server, &mut vfs);
+    let reply = one_rpc(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TRECLAIM,
+        9,
+        &Msg::Treclaim {
+            old_handle: [0x11; 8],
+            target_epoch: EPOCH,
+            client_token: [0x22; 32],
+        },
+    );
+    match reply {
+        Msg::Rerror { ename } => assert_eq!(ename, b"unsupported"),
+        other => panic!("a non-live-swap Treclaim keeps the legacy path, got {other:?}"),
+    }
+}
