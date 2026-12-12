@@ -26012,16 +26012,16 @@ index 00000000..e83fdddd
 + }
 diff --git a/.planning/phases/11-stage-p2-track-p-base-cli/11-OWNER-STOP.md b/.planning/phases/11-stage-p2-track-p-base-cli/11-OWNER-STOP.md
 new file mode 100644
-index 00000000..1c965cbd
+index 00000000..f3a8c389
 --- /dev/null
 +++ b/.planning/phases/11-stage-p2-track-p-base-cli/11-OWNER-STOP.md
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,83 @@
 +# Phase 11 — Owner Stop: the base CLI
 +
-+**Branch:** `plan-11-base-cli` (unpushed, no upstream) · **tip:** `73861151` + this close commit · **phase base:** `b50e76b3` (rebased; original research base `b7c8f0e9`)
++**Branch:** `plan-11-base-cli` (unpushed, no upstream) · **tip:** `7dae6d54` (plus this records commit) · **phase base:** `b50e76b3` (rebased; original research base `b7c8f0e9`)
 +**Nothing is merged to `main`, nothing is pushed, and no plan after this one has started.**
 +
-+**Rebased onto `main` `b50e76b3` on 2026-12-12** at the owner's word: the 92 phase commits replay onto the current main; the original phase base was `b7c8f0e9`. The four large planning docs kept main's versions during the replay and the Phase 11 records were restored in `73861151`; the diff below is against the rebased main.
++**Rebased onto `main` `b50e76b3` on 2026-12-12** at the owner's word: the 92 implementation commits plus the rebase records replay onto the current main; the original phase base was `b7c8f0e9`. The four large planning docs kept main's versions during the replay and the Phase 11 records were restored in `73861151`; the diff below is against the rebased main.
 +
 +The phase's work is one diff (`11-PHASE-DIFF.patch`, `git diff --binary b50e76b3..HEAD` — 149 files, exactly one kernel-side path: the owner-approved `port/src/devmnt.rs`), one summary (`11-PHASE-SUMMARY.md`) and this sheet. `main` was not written by this phase; it has advanced in parallel to `b50e76b3` (Phase 12's landed waves U1–U6; `origin/main` = `ac8551df`), and its merge-base with this branch is `b50e76b3`, so on that main a fast-forward is possible; if main has moved again, landing needs the procedure you name.
 +
@@ -26083,11 +26083,13 @@ index 00000000..1c965cbd
 +| x86_64 smoke, std-suite, tier1, services | CI `ubuntu-latest` or your Linux host | **pending at landing** (x86_64-linux-only apps; the cpurc ladder expected `PAIR-OK, ETHER-OK, KEYFS-OK, AUTHSRV-LISTEN, FACTOTUM-OK, LISTEN-17010, DONE`, zero `cpurc: FAIL`) |
 +| **the golden gate** `nix develop -c cargo xtask gate --arch x86-64` | **your Linux host alone** (KVM + drawterm + rio) | **pending at landing** — `GATE-VENUE not-linux` here; at landing it assembles image:cpu with all six Rust tools, boots q35, reaches rio, and checks `--serial-check 'whatis sigexit=sigexit: not found'` and `--serial-check 'ls -l /bin/mount=-rwxr-xr-x'`. Record `GATE PASS quick x86_64 run=…`. A `% ` prompt is not a substitute |
 +
++**Rebased-tree re-run (2026-12-12, `main` `b50e76b3`):** `cargo xtask check` rc=0, the xtask tests and `test-user` green; `boot-r9-smoke` ALL STAGES PASS; `boot-r9-std-a64` ALL STAGES PASS with the 06-02 QEMU shim (plain red only on the host-load timing test); `boot-r9-std-suite-a64` 29 of 29 with the here-document leg; `boot-r9-swap` ALL STAGES PASS after the gate expectations followed main's new `#c/swap` refusal (`swap: backing channel must be raw …`). The x86_64 and golden legs below remain pending.
++
 +**CLI-07's per-swap golden requirement is satisfied at landing by your Linux host run.** Every swap commit recorded `pending at landing: golden`; the landing pass is where the golden gate turns green for them, and this stop cannot be answered "land" while it is pending.
 +
 +## 6. The branch
 +
-+- `plan-11-base-cli` — 92 phase commits on `b50e76b3` (the rebase; the original research base was `b7c8f0e9`); **not pushed**, no upstream.
++- `plan-11-base-cli` — 94 branch commits on `b50e76b3` (the rebase; the original research base was `b7c8f0e9`); **not pushed**, no upstream.
 +- The phase diff: `b50e76b3..HEAD`, 149 files, one `port/src/devmnt.rs`, no other `port/`, `x86_64/` or `aarch64/` path.
 +- `main` untouched by this phase; it is now `b50e76b3` (Phase 12's waves), `origin/main` = `ac8551df`; the branch is rebased onto it.
 +- Two pre-existing untracked files (`.planning/config.json`, `.planning/state.json`) are not this phase's; the phase directory is clean.
@@ -26099,10 +26101,10 @@ index 00000000..1c965cbd
 +The diff (`11-PHASE-DIFF.patch`), the summary (`11-PHASE-SUMMARY.md`) and this sheet are the whole of what you are being asked to accept; nothing merges or pushes before your word, and Phase 12's plans do not start from this session either.
 diff --git a/.planning/phases/11-stage-p2-track-p-base-cli/11-PHASE-SUMMARY.md b/.planning/phases/11-stage-p2-track-p-base-cli/11-PHASE-SUMMARY.md
 new file mode 100644
-index 00000000..8778d558
+index 00000000..0908a4e2
 --- /dev/null
 +++ b/.planning/phases/11-stage-p2-track-p-base-cli/11-PHASE-SUMMARY.md
-@@ -0,0 +1,217 @@
+@@ -0,0 +1,228 @@
 +---
 +phase: 11-stage-p2-track-p-base-cli
 +plan: 13
@@ -26246,6 +26248,17 @@ index 00000000..8778d558
 +### The venue note (honest, no gate changed)
 +
 +`boot-r9-std-a64`'s plain invocation failed three times at `timetest: FAIL instant-advances`: the shortest of five 100 ms sleeps measured 139.4, 150.1 and 149.4 ms against the test's 30 ms tolerance, while three parallel Phase 12 worktrees were compiling on this host (load average ~30; QEMU's vCPU threads not scheduled promptly). The 06-02 record already names this host's behaviour and its remedy — a QEMU latency tier, `( sleep 1; taskpolicy -t 4 -l 4 -p $$ ) & exec qemu-system-aarch64 "$@"` via `R9_QEMU` — with no gate, test or tolerance changed. With it the shortest readings are 115.8 and 113.6 ms and the gate passes twice. The plain `nix run` remains the invocation on a quiet host or CI; the shim is a venue workaround, kept in `target/11-13/qemu-boost.sh` (not committed), and is recorded here rather than hidden.
++
++### The rebased-tree re-run (2026-12-12)
++
++The branch was rebased onto `main` `b50e76b3` at the owner's word. On that tree, here:
++
++- `cargo xtask check` rc=0; `cargo test -p xtask` 206+1+93+8+7+7+10+3 passed; `cargo xtask test-user` rc=0 (25 cores).
++- `nix run .#boot-r9-smoke` — **ALL STAGES PASS** with the Rust `rc` and `clitest` 16 checks, DEL and the 640-fork sweep.
++- `nix run .#boot-r9-std-a64` — **ALL STAGES PASS** with the 06-02 QEMU latency shim; the plain run is red only on `timetest` under this host's load, as recorded above.
++- `nix run .#boot-r9-std-suite-a64` — **29 of 29** binaries held; the here-document leg green.
++- `nix run .#boot-r9-swap` — the first run exposed a main-surface mismatch: main's `#c/swap` now refuses a non-raw channel with `swap: backing channel must be raw #S or dedicated #M ring`, while both swap gates still expected `swap: no block device`. The two expectations were updated to the current prefix (`fix(gates): follow #c/swap's current raw-channel refusal`) and the gate re-ran **ALL STAGES PASS** (boot/palloc/zram, the fd refusal, 1.4x swapstress, aliases, OOM, bigblock 2 MiB, the ELF refusals).
++- The x86_64 smoke/std-suite/tier1/services legs and the golden gate remain **pending at landing** on the owner's Linux/CI venue.
 +
 +### Host legs on the tip
 +
@@ -27991,6 +28004,19 @@ index 6080e919..2a00cad8 100644
  note "stage ok — $done of $wanted binaries came back (each to its pin is the checker's: cargo xtask suite-check)"
  say "suite: $done of $wanted binaries came back"
  close $rf
+diff --git a/gates/aarch64/swap-r9.expect b/gates/aarch64/swap-r9.expect
+index 1e516ef4..30d59b4a 100755
+--- a/gates/aarch64/swap-r9.expect
++++ b/gates/aarch64/swap-r9.expect
+@@ -145,7 +145,7 @@ stage swap-start-1 {% }
+ slow "echo start > '#c/swap'"
+ stage swap-start-2 {% }
+ slow "echo 3 > '#c/swap'"
+-stage swap-fd-refused {swap: no block device}
++stage swap-fd-refused {swap: backing channel must be raw}
+ stage swap-fd-prompt {% }
+ 
+ # Plan 17-03 (MEM-24): 2 MiB block-class leg (runs before swapstress so the
 diff --git a/gates/x86_64/smoke-r9.expect b/gates/x86_64/smoke-r9.expect
 index e62ba494..c8597e05 100644
 --- a/gates/x86_64/smoke-r9.expect
@@ -28206,6 +28232,19 @@ index e864ef07..36ef934b 100644
  note "stage ok — $done of $wanted binaries came back (each to its pin is the checker's: cargo xtask suite-check)"
  say "suite: $done of $wanted binaries came back"
  close $rf
+diff --git a/gates/x86_64/swap-r9.expect b/gates/x86_64/swap-r9.expect
+index 347aa19c..b4678937 100755
+--- a/gates/x86_64/swap-r9.expect
++++ b/gates/x86_64/swap-r9.expect
+@@ -124,7 +124,7 @@ stage swap-start-1 {% }
+ slow "echo start > '#c/swap'"
+ stage swap-start-2 {% }
+ slow "echo 3 > '#c/swap'"
+-stage swap-fd-refused {swap: no block device}
++stage swap-fd-refused {swap: backing channel must be raw}
+ stage swap-fd-prompt {% }
+ 
+ # Plan 17-03 (MEM-24): 2 MiB block-class leg (adaptive promotion, whole-block
 diff --git a/port/src/devmnt.rs b/port/src/devmnt.rs
 index 216a1f09..74ac05c1 100644
 --- a/port/src/devmnt.rs
