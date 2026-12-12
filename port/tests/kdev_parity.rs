@@ -384,15 +384,17 @@ fn devcons_parity_time_hostowner_user_pid_swap() {
             "sysstat",
             "bintime",
             "swap",
-            "sysname"
+            "sysname",
+            "mnt"
         ],
         "#c's file table"
     );
     let user = files.iter().find(|e| e.name == "user").unwrap();
     assert_eq!(user.mode, 0o666, "the donor's #c/user is 0666 (userwrite)");
     assert!(
-        files.iter().all(|e| e.dev == DEV_CONS as u32 && e.typ == 0),
-        "every #c file's dev/type"
+        files.iter().all(|e| e.dev == DEV_CONS as u32
+            && (e.typ == 0 || (e.name == "mnt" && e.typ == 0x80))),
+        "every #c file's dev/type (mnt is the one directory)"
     );
     let time = files.iter().find(|e| e.name == "time").unwrap();
     assert_eq!(time.mode, 0o664);
