@@ -1,0 +1,19 @@
+[package]
+name = "r9-venus"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Pure-Rust Plan r9 #G (/dev/gpu) VirtIO-GPU Venus transport, shared blobs, and wire encoder"
+license = "MIT OR Apache-2.0"
+
+# Standalone workspace — never a member of the kernel workspace.  The
+# protocol, transport and command-stream modules are no_std + alloc; the
+# host tests use std through the ordinary test harness.
+[workspace]
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
