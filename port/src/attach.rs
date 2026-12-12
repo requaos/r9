@@ -230,6 +230,16 @@ impl AttachError {
     }
 }
 
+/// The `gpu-blob-<ctx>-<slot>` class's two decimal ids, when the name has
+/// that exact shape (the r9-venus `MappedBlob` naming).
+pub fn gpu_blob_class(name: &[u8]) -> Option<(u32, u32)> {
+    let rest = name.strip_prefix(b"gpu-blob-")?;
+    let dash = rest.iter().position(|&b| b == b'-')?;
+    let ctx = core::str::from_utf8(&rest[..dash]).ok()?.parse().ok()?;
+    let slot = core::str::from_utf8(&rest[dash + 1..]).ok()?.parse().ok()?;
+    Some((ctx, slot))
+}
+
 /// Round an address down to its page.
 pub fn round_down_page(va: usize) -> usize {
     va & !(PAGE_SIZE_4K - 1)
@@ -434,6 +444,14 @@ mod tests {
         let segment = attach(&[], &[], Class::Gpu, 0, 0, K, USTOP).expect("gpu attach");
         assert!(segment.shared, "a blob's staging pages are shared with the device");
         assert_eq!(segment.segment, None, "the blob fd fills the segment handle");
+        assert_eq!(gpu_blob_class(b"gpu-blob-7-3"), Some((7, 3)));
+        assert_eq!(gpu_blob_class(b"gpu-blob-1-0"), Some((1, 0)));
+        assert_eq!(gpu_blob_class(b"gpu-blob-4294967295-1"), Some((u32::MAX, 1)));
+        assert_eq!(gpu_blob_class(b"gpu-blob-7"), None, "a slot is required");
+        assert_eq!(gpu_blob_class(b"gpu-blob--3"), None);
+        assert_eq!(gpu_blob_class(b"gpu-blob-7-3-1"), None);
+        assert_eq!(gpu_blob_class(b"gpu-blob-4294967296-1"), None, "past a u32");
+        assert_eq!(gpu_blob_class(b"gpu"), None);
     }
 
     /// va and len are rounded as the page says — va down, va + len up —

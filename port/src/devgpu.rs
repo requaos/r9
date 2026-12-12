@@ -1948,8 +1948,17 @@ impl<B: GpuBackend> GpuDevice<B> {
         }
         self.backend.submit_control(&encode_ctx_detach_resource(ctx_id, resource_id))?;
         self.backend.submit_control(&encode_resource_unref(ctx_id, resource_id))?;
+        let segment = if let Some(ctx) = self.contexts.get_mut(&ctx_id) {
+            ctx.resources.remove(&resource_id).and_then(|blob| blob.segment)
+        } else {
+            None
+        };
+        if let Some(segment) = segment {
+            // A live mapping keeps the segment; the release is a no-op
+            // until the last holder's segdetach.
+            crate::attach::release_ring(segment);
+        }
         if let Some(ctx) = self.contexts.get_mut(&ctx_id) {
-            ctx.resources.remove(&resource_id);
             ctx.mig.resources.remove(&resource_id);
         }
         Ok(())
@@ -2087,6 +2096,17 @@ impl<B: GpuBackend> GpuDevice<B> {
         {
             ctx.refs += 1;
         }
+    }
+
+    /// The shared segment backing the blob with this slot id in `ctx_id`
+    /// (the `gpu-blob-<ctx>-<slot>` segattach class's lookup).
+    pub fn blob_segment(&self, ctx_id: u32, slot_id: u32) -> Option<crate::attach::SharedId> {
+        self.contexts
+            .get(&ctx_id)?
+            .resources
+            .values()
+            .find(|blob| blob.slot_id == slot_id)
+            .and_then(|blob| blob.segment)
     }
 
     /// The stat(5) record for one node.
@@ -2325,6 +2345,13 @@ pub fn ref_open(path: u64) {
 /// Stat a node.
 pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
     live_device(|device| device.stat(c, sb))
+}
+
+/// The staging segment behind one `gpu-blob-<ctx>-<slot>` class name.
+pub fn blob_segment(ctx_id: u32, slot_id: u32) -> Option<crate::attach::SharedId> {
+    let node = LockNode::new();
+    let guard = LIVE_GPU.lock(&node);
+    guard.as_ref()?.blob_segment(ctx_id, slot_id)
 }
 
 /// `#i`'s flush hook: copy the client's framebuffer to the 2D scanout.
