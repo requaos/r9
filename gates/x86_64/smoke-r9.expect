@@ -16,7 +16,8 @@
 #   template lacked it; added per 14-07's flagged assumption) →
 #   ls /bin subset (rc ls cat echo ps — the binaries ship in the chain
 #   image since 14-07) → ps live-process lines incl rc →
-#   cat /lib/namespace's known line →
+#   cat /lib/namespace's known line → cat /no/such's message and its
+#   status (the message) →
 #   DEL safety (the interrupt note re-prompts, rc survives; r9x64delok
 #   proves the partial line did not corrupt the fresh command) →
 #   exit → init's for(;;) restart to a fresh prompt →
@@ -360,6 +361,19 @@ if {![string match "*bind -c #e /env*" $catout]} {
 }
 puts stderr "smoke-r9-x64: stage ok — cat /lib/namespace (known line present)"
 
+# 3c-bis. cat /no/such — the Rust cat's missing-file message and its
+#     message status (plan 11-02, CLI-04): the error line carries the
+#     tool's `cat: ` prefix, and `$status` is the donor's formatted message
+#     — the same text without the prefix.  Two stages, two occurrences:
+#     the error line first, then the status line (each consumes one).
+send "cat /no/such\r"
+stage cat-missing-file {cat: can't open /no/such:}
+stage cat-missing-file-prompt {% }
+send "echo \$status\r"
+stage cat-missing-status {can't open /no/such:}
+stage cat-missing-status-prompt {% }
+puts stderr {smoke-r9-x64: stage ok — cat missing-file status (the message is $status)}
+
 # 3d. #c/sysname (plan 13-01's deferred item 3): unset, the file reads
 #     to its end at once; the hostowner's write stores the name, the
 #     newline echo adds dropped (the donor's `if(buf[n-1] == '\n')
@@ -584,6 +598,6 @@ if {[string first "cpurc: DONE" $cpuwhole] < 0} {
 }
 puts stderr "smoke-r9-x64: cpu post-pass ok — the bootconf line + DONE present whole-capture"
 
-puts stderr "smoke-r9-x64: ALL STAGES PASS — chain leg: boot, echo (typed + answered), empty-line safety, ls/ps/cat sweep, #c/sysname unset, written and read back, DEL safety, restart, pid-warning-absent, sysname-boot-line-absent, nic-bind; cpu-chain leg: §15 boot with the bootconf append, the hostfwd pair observed host-side (17010 + 5670), the cpurc ladder in order (PAIR-OK, ETHER-OK, KEYFS-OK, AUTHSRV-LISTEN, FACTOTUM-OK, LISTEN-17010, DONE), the post-cpurc prompt, zero FAIL, zero panic, zero desktop font-line markers"
+puts stderr "smoke-r9-x64: ALL STAGES PASS — chain leg: boot, echo (typed + answered), empty-line safety, ls/ps/cat sweep, cat missing-file message and status, #c/sysname unset, written and read back, DEL safety, restart, pid-warning-absent, sysname-boot-line-absent, nic-bind; cpu-chain leg: §15 boot with the bootconf append, the hostfwd pair observed host-side (17010 + 5670), the cpurc ladder in order (PAIR-OK, ETHER-OK, KEYFS-OK, AUTHSRV-LISTEN, FACTOTUM-OK, LISTEN-17010, DONE), the post-cpurc prompt, zero FAIL, zero panic, zero desktop font-line markers"
 cleanup
 exit 0
