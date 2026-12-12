@@ -41,8 +41,8 @@ use alloc::vec::Vec;
 
 use crate::Result;
 use crate::dat::{
-    Chan, DEV_CAP, DEV_CONS, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_IP, DEV_MESH, DEV_MNT, DEV_PIPE,
-    DEV_PROC, DEV_ROOT, DEV_SD, DEV_SRV, DEV_SSL, MNT_MESH_SOFT, MountEntry,
+    Chan, DEV_CAP, DEV_CONS, DEV_DRAW, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_GPU, DEV_IP, DEV_MESH,
+    DEV_MNT, DEV_PIPE, DEV_PROC, DEV_ROOT, DEV_SD, DEV_SRV, DEV_SSL, MNT_MESH_SOFT, MountEntry,
 };
 use crate::errstr::{Words, namelenerror};
 use crate::mcslock::{BusyCell, Lock, LockNode};
@@ -176,6 +176,16 @@ fn registry_attach(rune: char, spec: &[u8]) -> Result<Chan> {
         // Part B): a ctl file starts the kernel listener or dials +
         // mounts into the caller's namespace.
         'm' => crate::mesh::attach(spec),
+        // '#G' — devgpu (Phase 14, GFX-02/GFX-03): the VirtIO-GPU Venus
+        // tree over the backend the arch bind published.  cfg-gated on the
+        // dev key like '#S': a profile declares `gpu` to serve it; without
+        // the key '#G' errors "unknown # device".
+        #[cfg(dev_gpu)]
+        'G' => crate::devgpu::attach(),
+        // '#i' — devdraw (Phase 14, GFX-01/GFX-04): the native draw device.
+        // Software memdraw everywhere; the `'v'` flush reaches the live 2D
+        // scanout when the GPU bind published one.
+        'i' => crate::devdraw::attach(),
         // '#M' — the boot-switch-gated in-kernel 9P2000.aead loopback mount
         // (SMP-13, D-28).  Dormant on every default boot: attach_root returns
         // the donor Enodev shape ("namec: unknown # device") when the exact
@@ -232,6 +242,8 @@ fn dev_walk(c: &Chan, comp: &[u8]) -> core::result::Result<Chan, Words> {
         DEV_SSL => crate::devssl::walk(c, comp).map_err(Words::from),
         DEV_SD => crate::devsd::walk(c, comp).map_err(Words::from),
         DEV_MESH => crate::mesh::walk(c, comp).map_err(Words::from),
+        DEV_GPU => crate::devgpu::walk(c, comp).map_err(Words::from),
+        DEV_DRAW => crate::devdraw::walk(c, comp).map_err(Words::from),
         // A walk into a mounted tree is a Twalk RPC (devmnt — the
         // mount entry's `to` chan carries the session + the attach fid).
         DEV_MNT => crate::devmnt::walk(c, comp),
@@ -300,6 +312,8 @@ pub fn dev_read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
         DEV_SSL => crate::devssl::read(c, buf, offset),
         DEV_SD => crate::devsd::read(c, buf, offset),
         DEV_MESH => crate::mesh::read(c, buf, offset),
+        DEV_GPU => crate::devgpu::read(c, buf, offset),
+        DEV_DRAW => crate::devdraw::read(c, buf, offset),
         _ => Err("pread: unknown device"),
     }
 }
@@ -313,6 +327,40 @@ pub fn pread(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
         Some(union) => union_read(&union, c, buf, offset),
         None => dev_read(c, buf, offset),
     }
+}
+
+/// The per-device write dispatch — PWRITE(51) over an op-referenced fd,
+/// in port so both architectures share one device list (the arch side
+/// keeps devcap's dynamic-error arm and calls here for everything else).
+/// Each device writes what its qid names, at the offset given; the
+/// streaming devices (cons, ssl, mesh) ignore it, as before.
+pub fn dev_write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
+    match c.dev {
+        DEV_CONS => crate::devcons::write(c, buf),
+        DEV_ROOT => Err("devroot: read-only filesystem"),
+        DEV_PROC => crate::devproc::write(c, buf),
+        DEV_ENV => crate::devenv::write(c, buf, offset),
+        DEV_PIPE => crate::devpipe::write(c, buf, offset),
+        DEV_DUP => Err("devdup: not writable (open #d/N to reach the fd)"),
+        DEV_SRV => crate::devsrv::write(c, buf, offset),
+        DEV_ETHER => crate::devether::write(c, buf, offset),
+        DEV_IP => {
+            crate::devip::stack::drain_debt_if_set();
+            crate::devip::write(c, buf, offset)
+        }
+        DEV_MNT => crate::devmnt::write(c, buf, offset),
+        DEV_SSL => crate::devssl::write(c, buf),
+        DEV_SD => crate::devsd::write(c, buf, offset),
+        DEV_MESH => crate::mesh::write(c, buf),
+        DEV_GPU => crate::devgpu::write(c, buf, offset),
+        DEV_DRAW => crate::devdraw::write(c, buf, offset),
+        _ => Err("pwrite: unknown device"),
+    }
+}
+
+/// One write of an op-referenced fd (PWRITE(51)).
+pub fn pwrite(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
+    dev_write(c, buf, offset)
 }
 
 /// A directory's union, as an open descriptor reads it — the donor's
@@ -1003,6 +1051,8 @@ pub fn open_chan(c: &Chan, mode: u32) -> Result<Chan> {
         DEV_SSL => crate::devssl::open(c, access)?,
         DEV_SD => crate::devsd::open(c, access)?,
         DEV_MESH => crate::mesh::open(c, mode)?,
+        DEV_GPU => crate::devgpu::open(c, access)?,
+        DEV_DRAW => crate::devdraw::open(c, access)?,
         // Topen over the session (devmnt gets the FULL mode — it
         // masks the wire byte itself, OTRUNC included for the server to
         // refuse).
@@ -1099,6 +1149,8 @@ pub fn stat_chan(c: &Chan, sb: &mut [u8]) -> Result<u64> {
         DEV_SSL => crate::devssl::stat(c, sb),
         DEV_SD => crate::devsd::stat(c, sb),
         DEV_MESH => crate::mesh::stat(c, sb),
+        DEV_GPU => crate::devgpu::stat(c, sb),
+        DEV_DRAW => crate::devdraw::stat(c, sb),
         // Tstat over the session (settime's stat of the /tmp mount).
         DEV_MNT => crate::devmnt::stat(c, sb),
         _ => Err("namec: chan with unknown device index"),
@@ -1221,6 +1273,20 @@ pub fn close_chan(c: &Chan) {
         DEV_SSL => {
             if c.copen {
                 crate::devssl::close(c);
+            }
+        }
+        // devgpu: an open context/file chan drops a context reference (the
+        // last close frees the resources and destroys the context).
+        DEV_GPU => {
+            if c.copen {
+                crate::devgpu::close(c);
+            }
+        }
+        // devdraw: an open client/file chan drops a client reference (the
+        // last close frees the images).
+        DEV_DRAW => {
+            if c.copen {
+                crate::devdraw::close(c);
             }
         }
         _ => {}

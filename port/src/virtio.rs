@@ -60,6 +60,7 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use crate::Result;
@@ -1244,5 +1245,487 @@ impl<M: RingMem> BlkQueue<M> {
             ));
         }
         Some(Ok((self.hdr.read_u16(BLK_STATUS_OFF) & 0xFF) as u8))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// virtio-gpu — the transport's third consumer (Phase 14, GFX-02/GFX-03):
+// the §5.7 feature bits, the one synchronous controlq (`GpuQueue`), and
+// the backend that adapts it to `port::devgpu::GpuBackend`.  Pure index
+// logic over the RingMem seam, as the net Ring and BlkQueue are; the
+// request/response DMA pages and the 2D scanout buffer are the arch
+// side's, behind the two narrow seams below.
+// ---------------------------------------------------------------------------
+
+/// `VIRTIO_GPU_F_VIRGL` (bit 0): 3D contexts and the Venus capset.
+pub const VIRTIO_GPU_F_VIRGL: u32 = 0;
+/// `VIRTIO_GPU_F_RESOURCE_BLOB` (bit 3): blob resources and the
+/// host-visible staging memory Venus needs.
+pub const VIRTIO_GPU_F_RESOURCE_BLOB: u32 = 3;
+/// `VIRTIO_GPU_F_CONTEXT_INIT` (bit 4): `CTX_CREATE`'s context-init word.
+pub const VIRTIO_GPU_F_CONTEXT_INIT: u32 = 4;
+
+/// The Venus accept mask: exactly VIRGL | RESOURCE_BLOB | CONTEXT_INIT.
+/// A software `virtio-gpu-pci` offers none of them; the bind then keeps
+/// the 2D scanout path and never constructs a Venus context.
+pub const GPU_ACCEPT_LO: u32 = (1 << VIRTIO_GPU_F_VIRGL)
+    | (1 << VIRTIO_GPU_F_RESOURCE_BLOB)
+    | (1 << VIRTIO_GPU_F_CONTEXT_INIT);
+
+/// The control queue's index (§5.7.2: queue 0).
+pub const VIRTIO_GPU_QUEUE_CONTROL: u16 = 0;
+
+/// The GPU accept mask through the one §3.1.1 machine.
+pub fn negotiate_gpu(cfg: &impl CommonCfg) -> Result<FeatureMask> {
+    negotiate_with(cfg, FeatureMask { lo: GPU_ACCEPT_LO, hi: 0 })
+}
+
+impl FeatureMask {
+    /// Whether every Venus bit was accepted.
+    pub fn venus(&self) -> bool {
+        self.lo & GPU_ACCEPT_LO == GPU_ACCEPT_LO
+    }
+}
+
+/// The queue's descriptor layout: every request page first, the response
+/// page last.  `GpuQueue::new` fixes it for the queue's life.
+const GPU_PAGE: usize = 4096;
+const DESC_REQ0: u16 = 0;
+
+/// A synchronous controlq request.  The chain is one descriptor a request
+/// page (NEXT-chained) and the response page last (WRITE); one request is
+/// outstanding at a time, as `BlkQueue`'s is.  The avail ring asks the
+/// device not to raise the queue interrupt (NO_INTERRUPT): the GPU bind
+/// polls, so no ISR handler drains a used entry this queue is waiting
+/// for.
+pub struct GpuQueue<M: RingMem> {
+    desc: M,
+    avail: M,
+    used: M,
+    /// The request buffer's pages and their physical addresses.
+    request: Vec<(M, u64)>,
+    /// The response page and its physical address.
+    response: M,
+    response_pa: u64,
+    response_cap: u32,
+    qsize: u16,
+    /// The outstanding response capacity (None when idle).
+    outstanding: Option<u32>,
+    avail_idx: u16,
+    last_used: u16,
+}
+
+impl<M: RingMem> GpuQueue<M> {
+    /// Build the queue over the ring's three memory regions, the request
+    /// pages and the response page.  Every region is pre-carved ZEROED
+    /// memory (§2.7's alignments are the arch side's problem); the
+    /// response page must hold at least [`crate::devgpu::CTRL_HDR_LEN`]
+    /// bytes.
+    pub fn new(
+        desc: M,
+        avail: M,
+        used: M,
+        request: Vec<(M, u64)>,
+        response: M,
+        response_pa: u64,
+        response_cap: u32,
+        qsize: u16,
+    ) -> Result<GpuQueue<M>> {
+        if !(2..=MAX_QSIZE).contains(&qsize) || !qsize.is_power_of_two() {
+            return Err("virtio-gpu: bad queue size (want a power of two in 2..=256)");
+        }
+        if request.is_empty() {
+            return Err("virtio-gpu: no request buffer pages");
+        }
+        // One descriptor a request page plus the response descriptor must
+        // fit the table.
+        let needed = request.len() as u16 + 1;
+        if needed > qsize {
+            return Err("virtio-gpu: request buffer pages exceed the descriptor table");
+        }
+        if response_cap < crate::devgpu::CTRL_HDR_LEN as u32 || response_cap as usize > GPU_PAGE {
+            return Err("virtio-gpu: response cap outside one page");
+        }
+        let queue = GpuQueue {
+            desc,
+            avail,
+            used,
+            request,
+            response,
+            response_pa,
+            response_cap,
+            qsize,
+            outstanding: None,
+            avail_idx: 0,
+            last_used: 0,
+        };
+        // The driver wants no used-ring interrupt: the GPU issue path
+        // polls the used ring (the synchronous controlq).
+        queue.avail.write_u16(AVAIL_OFF_FLAGS, 1);
+        Ok(queue)
+    }
+
+    fn qmask(&self) -> u16 {
+        self.qsize - 1
+    }
+
+    /// The queue size accepted from the device at setup.
+    pub fn qsize(&self) -> u16 {
+        self.qsize
+    }
+
+    /// The request buffer's total capacity, bytes.
+    pub fn request_capacity(&self) -> usize {
+        self.request.len() * GPU_PAGE
+    }
+
+    /// The queue's used-drain position (telemetry + tests).
+    pub fn last_used(&self) -> u16 {
+        self.last_used
+    }
+
+    /// Is a request outstanding?
+    pub fn is_outstanding(&self) -> bool {
+        self.outstanding.is_some()
+    }
+
+    /// Post one request, then publish the §2.7.13 sequence — descriptor
+    /// writes → avail-entry → fence(Release) → avail-idx store →
+    /// fence(Release) → used-flags read → notify.  `response_cap` is the
+    /// most the device may write into the response page for this command
+    /// (the caller knows the reply's shape).  Returns whether the notify
+    /// write happened.
+    pub fn post(
+        &mut self,
+        request: &[u8],
+        response_cap: u32,
+        notify: &M,
+        notify_off: usize,
+    ) -> Result<bool> {
+        if self.outstanding.is_some() {
+            return Err("virtio-gpu: a control request is already outstanding");
+        }
+        if request.len() < crate::devgpu::CTRL_HDR_LEN || request.len() > self.request_capacity() {
+            return Err("virtio-gpu: request outside the request buffer");
+        }
+        if response_cap < crate::devgpu::CTRL_HDR_LEN as u32 || response_cap > self.response_cap {
+            return Err("virtio-gpu: response cap outside the response buffer");
+        }
+        let pages = request.len().div_ceil(GPU_PAGE);
+        for (index, page) in self.request.iter().take(pages).enumerate() {
+            let at = index * GPU_PAGE;
+            let len = core::cmp::min(GPU_PAGE, request.len() - at);
+            write_region_bytes(&page.0, 0, &request[at..at + len]);
+        }
+        for index in 0..pages {
+            let at = index * GPU_PAGE;
+            let len = core::cmp::min(GPU_PAGE, request.len() - at) as u32;
+            // Re-link the chain each post: the last request descriptor
+            // points at the response page.
+            let next = if index + 1 < pages { index as u16 + 1 } else { pages as u16 };
+            let d = (DESC_REQ0 as usize + index) * DESC_STRIDE;
+            self.desc.write_u64(d + DESC_OFF_ADDR, self.request[index].1);
+            self.desc.write_u32(d + DESC_OFF_LEN, len);
+            self.desc.write_u16(d + DESC_OFF_FLAGS, DESC_F_NEXT);
+            self.desc.write_u16(d + DESC_OFF_NEXT, next);
+        }
+        let rsp = pages * DESC_STRIDE;
+        self.desc.write_u64(rsp + DESC_OFF_ADDR, self.response_pa);
+        self.desc.write_u32(rsp + DESC_OFF_LEN, response_cap);
+        self.desc.write_u16(rsp + DESC_OFF_FLAGS, DESC_F_WRITE);
+        self.desc.write_u16(rsp + DESC_OFF_NEXT, 0);
+        // The avail entry names the chain's head.
+        let p = (self.avail_idx & self.qmask()) as usize;
+        self.avail.write_u16(AVAIL_OFF_RING + 2 * p, DESC_REQ0);
+        // §2.7.13 step 4: the device must see the descriptor table and the
+        // avail ring entry before the idx update.
+        self.avail.fence(Ordering::Release);
+        self.avail_idx = self.avail_idx.wrapping_add(1);
+        self.avail.write_u16(AVAIL_OFF_IDX, self.avail_idx);
+        // §2.7.13.4.1: the idx must be visible before the suppression check.
+        self.used.fence(Ordering::Release);
+        let flags = self.used.read_u16(USED_OFF_FLAGS);
+        let mut notified = false;
+        if flags & USED_F_NO_NOTIFY == 0 {
+            notify.write_u16(notify_off, VIRTIO_GPU_QUEUE_CONTROL);
+            notified = true;
+        }
+        self.outstanding = Some(response_cap);
+        Ok(notified)
+    }
+
+    /// Retire the response once the device has used it: None while no used
+    /// entry arrived; otherwise the §2.7.14 acquire side — the fence
+    /// BEFORE the used-idx read (the caller has just polled), then the
+    /// entry's id and length validated against the one outstanding
+    /// response.  A failed validation is a device fault: Err with the
+    /// entry consumed and nothing outstanding.
+    pub fn reap(&mut self) -> Option<Result<Vec<u8>>> {
+        self.used.fence(Ordering::Acquire);
+        let used_idx = self.used.read_u16(USED_OFF_IDX);
+        if self.last_used == used_idx {
+            return None;
+        }
+        let eoff = USED_OFF_RING + (self.last_used & self.qmask()) as usize * USED_ELEM_STRIDE;
+        let id = self.used.read_u32(eoff);
+        let len = self.used.read_u32(eoff + 4);
+        self.last_used = self.last_used.wrapping_add(1);
+        let Some(cap) = self.outstanding else {
+            return Some(Err(
+                "virtio-gpu: used-ring entry with no request outstanding (device fault)",
+            ));
+        };
+        self.outstanding = None;
+        if id != u32::from(DESC_REQ0) {
+            return Some(Err("virtio-gpu: used-ring id is not the request's chain head (device fault)"));
+        }
+        if len < crate::devgpu::CTRL_HDR_LEN as u32 || len > cap {
+            return Some(Err("virtio-gpu: used-ring len outside the response buffer (device fault)"));
+        }
+        let mut reply = alloc::vec![0u8; len as usize];
+        read_region_bytes(&self.response, 0, &mut reply);
+        Some(Ok(reply))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Byte views over a RingMem region — the packet copies.  RingMem speaks
+// 16/32/64-bit words only, so a byte is a width-matched read-modify-write
+// and a run is copied in the widest aligned pieces.
+// ---------------------------------------------------------------------------
+
+fn read_region_byte(m: &impl RingMem, off: usize) -> u8 {
+    let word = m.read_u16(off & !1);
+    (word >> (8 * (off & 1))) as u8
+}
+
+fn write_region_byte(m: &impl RingMem, off: usize, value: u8) {
+    let aligned = off & !1;
+    let shift = 8 * (off & 1);
+    let word = m.read_u16(aligned);
+    let mask = !(0xFFu16 << shift);
+    m.write_u16(aligned, (word & mask) | (u16::from(value) << shift));
+}
+
+fn read_region_bytes(m: &impl RingMem, off: usize, out: &mut [u8]) {
+    let mut at = 0usize;
+    while at < out.len() {
+        let o = off + at;
+        if o.is_multiple_of(4) && out.len() - at >= 4 {
+            out[at..at + 4].copy_from_slice(&m.read_u32(o).to_le_bytes());
+            at += 4;
+        } else if o.is_multiple_of(2) && out.len() - at >= 2 {
+            out[at..at + 2].copy_from_slice(&m.read_u16(o).to_le_bytes());
+            at += 2;
+        } else {
+            out[at] = read_region_byte(m, o);
+            at += 1;
+        }
+    }
+}
+
+fn write_region_bytes(m: &impl RingMem, off: usize, bytes: &[u8]) {
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let o = off + at;
+        if o.is_multiple_of(4) && bytes.len() - at >= 4 {
+            let word = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4"));
+            m.write_u32(o, word);
+            at += 4;
+        } else if o.is_multiple_of(2) && bytes.len() - at >= 2 {
+            let word = u16::from_le_bytes(bytes[at..at + 2].try_into().expect("2"));
+            m.write_u16(o, word);
+            at += 2;
+        } else {
+            write_region_byte(m, o, bytes[at]);
+            at += 1;
+        }
+    }
+}
+
+/// The 2D scanout's machine memory: a list of DMA-visible pages (the
+/// `RESOURCE_ATTACH_BACKING` entries) plus the byte view the framebuffer
+/// copy needs.  The arch side owns the pages; `port` never maps them.
+pub trait GpuDma {
+    /// The buffer's size in bytes.
+    fn len(&self) -> usize;
+    /// Copy `bytes` in at `offset`.
+    fn write_bytes(&self, offset: usize, bytes: &[u8]);
+    /// Copy `out.len()` bytes out at `offset`.
+    fn read_bytes(&self, offset: usize, out: &mut [u8]);
+    /// The backing entries, in resource-offset order.
+    fn entries(&self) -> &[(u64, u32)];
+}
+
+/// How many used-ring polls one synchronous control request makes.
+pub const GPU_POLL_SPINS: u32 = 2_000_000;
+/// The response page's capacity: the largest command reply (16 scanout
+/// modes = 24 + 384 bytes) fits with room.
+pub const GPU_RESPONSE_CAP: u32 = GPU_PAGE as u32;
+
+/// The VirtIO-GPU backend: one synchronous controlq over [`GpuQueue`],
+/// plus the 2D scanout the software `virtio-gpu-pci` serves.
+pub struct VirtioGpuBackend<M: RingMem, D: GpuDma> {
+    queue: GpuQueue<M>,
+    notify: M,
+    notify_off: usize,
+    features: u64,
+    dma: D,
+    width: u32,
+    height: u32,
+    scanout_res: Option<u32>,
+    /// The fence watermark per context (the synchronous controlq retires
+    /// every fence at the response, so the watermark is the max seen).
+    completed: alloc::collections::BTreeMap<u32, u64>,
+}
+
+impl<M: RingMem, D: GpuDma> VirtioGpuBackend<M, D> {
+    /// Build the backend over a live queue and the scanout buffer.
+    pub fn new(
+        queue: GpuQueue<M>,
+        notify: M,
+        notify_off: usize,
+        features: u64,
+        dma: D,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        Self {
+            queue,
+            notify,
+            notify_off,
+            features,
+            dma,
+            width,
+            height,
+            scanout_res: None,
+            completed: alloc::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Post one control packet and return the raw reply (device error
+    /// types included).  The submission is synchronous: the used ring is
+    /// polled until the response page is ours again.
+    fn transact(&mut self, packet: &[u8]) -> Result<Vec<u8>> {
+        self.queue.post(packet, GPU_RESPONSE_CAP, &self.notify, self.notify_off)?;
+        for _ in 0..GPU_POLL_SPINS {
+            if let Some(reply) = self.queue.reap() {
+                return reply;
+            }
+            core::hint::spin_loop();
+        }
+        Err("virtio-gpu: controlq response did not arrive")
+    }
+
+    /// The reply's header, validated, with the command's own fence
+    /// recorded (a `SUBMIT_3D` retires the fence it names when its
+    /// response arrives).
+    fn reply_hdr(&mut self, request: &[u8], reply: &[u8]) -> Result<crate::devgpu::CtrlHdr> {
+        let hdr = crate::devgpu::decode_ctrl_hdr(reply)?;
+        let req = crate::devgpu::decode_ctrl_hdr(request)?;
+        if req.typ == crate::devgpu::VIRTIO_GPU_CMD_SUBMIT_3D && req.fence_id != 0 {
+            let at = self.completed.entry(req.ctx_id).or_insert(0);
+            *at = (*at).max(req.fence_id);
+        }
+        if hdr.flags & crate::devgpu::VIRTIO_GPU_FLAG_FENCE != 0 && hdr.fence_id != 0 {
+            let at = self.completed.entry(hdr.ctx_id).or_insert(0);
+            *at = (*at).max(hdr.fence_id);
+        }
+        Ok(hdr)
+    }
+
+    /// Create the 2D scanout resource, attach its backing and bind it to
+    /// scanout 0.  Called once by the bind; `scanout_flush` calls it
+    /// lazily too.
+    pub fn bind_scanout(&mut self) -> Result<()> {
+        if self.scanout_res.is_some() {
+            return Ok(());
+        }
+        if self.width == 0 || self.height == 0 {
+            return Err("virtio-gpu: no scanout size");
+        }
+        let res = 1u32;
+        let create = crate::devgpu::encode_resource_create_2d(
+            0,
+            res,
+            crate::devgpu::VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM,
+            self.width,
+            self.height,
+        );
+        self.transact(&create)?;
+        let attach = crate::devgpu::encode_resource_attach_backing(0, res, self.dma.entries())?;
+        self.transact(&attach)?;
+        let rect = crate::devgpu::GpuRect::new(0, 0, self.width, self.height);
+        self.transact(&crate::devgpu::encode_set_scanout(0, rect, 0, res))?;
+        self.scanout_res = Some(res);
+        Ok(())
+    }
+
+    /// The scanout's dimensions.
+    pub fn scanout_dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+}
+
+impl<M: RingMem, D: GpuDma> crate::devgpu::GpuBackend for VirtioGpuBackend<M, D> {
+    fn features(&self) -> u64 {
+        self.features
+    }
+
+    fn capset_info(&mut self, index: u32) -> Result<Option<crate::devgpu::CapsetInfo>> {
+        let packet = crate::devgpu::encode_get_capset_info(0, index);
+        let reply = self.transact(&packet)?;
+        let hdr = self.reply_hdr(&packet, &reply)?;
+        if hdr.typ != crate::devgpu::VIRTIO_GPU_RESP_OK_CAPSET_INFO {
+            return Ok(None);
+        }
+        crate::devgpu::decode_capset_info_resp(&reply).map(Some)
+    }
+
+    fn submit_control(&mut self, packet: &[u8]) -> Result<Vec<u8>> {
+        let reply = self.transact(packet)?;
+        let hdr = self.reply_hdr(packet, &reply)?;
+        crate::devgpu::response_error(hdr.typ)?;
+        Ok(reply)
+    }
+
+    fn fence_completed(&mut self, ctx_id: u32, fence_id: u64) -> Result<bool> {
+        Ok(self.completed.get(&ctx_id).is_some_and(|at| fence_id <= *at))
+    }
+
+    fn scanout_size(&self) -> Option<(u32, u32)> {
+        (self.width != 0 && self.height != 0).then_some((self.width, self.height))
+    }
+
+    fn scanout_resource(&self) -> Option<u32> {
+        self.scanout_res
+    }
+
+    fn scanout_flush(&mut self, fb: &crate::devdraw::Framebuffer2D) -> Result<()> {
+        self.bind_scanout()?;
+        let Some(res) = self.scanout_res else {
+            return Err("virtio-gpu: no scanout resource");
+        };
+        let w = self.width.min(fb.width());
+        let h = self.height.min(fb.height());
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        let stride = self.width as usize * 4;
+        let mut row = alloc::vec![0u8; w as usize * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let pixel = fb.pixel(x as i32, y as i32).unwrap_or(0);
+                let at = x as usize * 4;
+                row[at..at + 4].copy_from_slice(&pixel.to_le_bytes());
+            }
+            self.dma.write_bytes(y as usize * stride, &row);
+        }
+        let rect = crate::devgpu::GpuRect::new(0, 0, w, h);
+        let transfer = crate::devgpu::encode_transfer_to_host_2d(0, res, 0, rect);
+        self.transact(&transfer)?;
+        let flush = crate::devgpu::encode_resource_flush(0, res, rect);
+        self.transact(&flush)?;
+        Ok(())
     }
 }

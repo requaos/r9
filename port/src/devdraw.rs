@@ -28,10 +28,10 @@ use alloc::vec::Vec;
 
 use crate::Result;
 use crate::dat::{Chan, OMASK, ORDWR, OREAD, OWRITE, Qid};
+use crate::mcslock::{Lock, LockNode};
 
-/// The device-table index this core will take when namec's `#i` arm is
-/// wired by the phase-14 follow-up.
-pub const DEV_DRAW: usize = 15;
+/// The device-table index this core takes in namec's `#i` arm.
+pub use crate::dat::DEV_DRAW;
 
 const QTDIR: u8 = 0x80;
 const QTFILE: u8 = 0x00;
@@ -336,7 +336,7 @@ pub struct DrawClient {
 }
 
 impl DrawClient {
-    fn new(id: u32, width: u32, height: u32) -> Self {
+    fn new(id: u32, width: u32, height: u32, scanout_res: Option<u32>) -> Self {
         let rect = Rect::from_coords(0, 0, width as i32, height as i32);
         let mut colormap = Vec::with_capacity(768);
         for i in 0..256u32 {
@@ -356,7 +356,7 @@ impl DrawClient {
                 origin: Point::new(0, 0),
                 chan: CHAN_RGBA32,
                 format: PixelFormat::Rgba32,
-                gpu_res_id: None,
+                gpu_res_id: scanout_res,
             },
             images: BTreeMap::new(),
             next_image_id: 1,
@@ -515,6 +515,9 @@ pub struct DrawDevice {
     host_blit: Option<Box<dyn HostBlit>>,
     width: u32,
     height: u32,
+    /// The host scanout resource every client's screen is bound to (the
+    /// live 2D backend's), when one was published.
+    scanout_res: Option<u32>,
 }
 
 impl DrawDevice {
@@ -532,6 +535,15 @@ impl DrawDevice {
             host_blit: None,
             width: width.max(1),
             height: height.max(1),
+            scanout_res: None,
+        }
+    }
+
+    /// Bind the screen (id 0) of every client to the host scanout resource.
+    pub fn set_scanout_resource(&mut self, res: u32) {
+        self.scanout_res = Some(res);
+        for client in self.clients.values_mut() {
+            client.screen.gpu_res_id = Some(res);
         }
     }
 
@@ -649,7 +661,8 @@ impl DrawDevice {
                 return Err("devdraw: client id space exhausted");
             }
             self.next_client_id += 1;
-            self.clients.insert(id, DrawClient::new(id, self.width, self.height));
+            self.clients
+                .insert(id, DrawClient::new(id, self.width, self.height, self.scanout_res));
             let mut nc = c.dup();
             nc.qid = Qid { path: qid_path(id, NODE_NEW), vers: 0, typ: QTFILE };
             nc.mode = mode;
@@ -1020,9 +1033,19 @@ impl DrawDevice {
             }
             b'v' => {
                 require_len(packet, 1)?;
-                let client = self.client_mut_or(client_id)?;
-                let dirty = core::mem::take(&mut client.dirty);
-                client.refresh.extend(dirty);
+                {
+                    let client = self.client_mut_or(client_id)?;
+                    let dirty = core::mem::take(&mut client.dirty);
+                    client.refresh.extend(dirty);
+                }
+                // The flush opcode is the scanout boundary: copy the
+                // client's framebuffer to the host resource when a live
+                // 2D backend published a hook.
+                if let Some(hook) = scanout_hook()
+                    && let Some(client) = self.clients.get(&client_id)
+                {
+                    hook(&client.fb)?;
+                }
                 Ok(())
             }
             b'y' => self.load_uncompressed(client_id, packet),
@@ -1577,4 +1600,220 @@ fn push_dec(s: &mut String, mut value: u64) {
         n -= 1;
         s.push(digits[n] as char);
     }
+}
+
+// ---------------------------------------------------------------------------
+// The live device: namec's `#i` arms and the 2D scanout hook.
+// ---------------------------------------------------------------------------
+
+static DRAW: Lock<Option<DrawDevice>> = Lock::new("devdraw", None);
+type ScanoutHook = fn(&Framebuffer2D) -> Result<()>;
+static SCANOUT_HOOK: Lock<Option<ScanoutHook>> = Lock::new("drawscanout", None);
+
+/// Install the live backend's 2D flush (the `'v'` opcode calls it).
+pub fn set_scanout_hook(hook: ScanoutHook) {
+    let node = LockNode::new();
+    *SCANOUT_HOOK.lock(&node) = Some(hook);
+}
+
+fn scanout_hook() -> Option<ScanoutHook> {
+    let node = LockNode::new();
+    *SCANOUT_HOOK.lock(&node)
+}
+
+/// Publish the live screen: its size and the host scanout resource every
+/// client's screen binds to.  Boot context, once (a soft `#i` came first
+/// only when no GPU was bound).
+pub fn publish_screen(width: u32, height: u32, res: Option<u32>) {
+    let node = LockNode::new();
+    let mut guard = DRAW.lock(&node);
+    match guard.as_mut() {
+        Some(device) => {
+            device.width = width.max(1);
+            device.height = height.max(1);
+            if let Some(res) = res {
+                device.set_scanout_resource(res);
+            }
+        }
+        None => {
+            let mut device = DrawDevice::with_screen(width, height);
+            if let Some(res) = res {
+                device.set_scanout_resource(res);
+            }
+            *guard = Some(device);
+        }
+    }
+}
+
+/// Install the GFX-04 host-blit hook.
+pub fn install_host_blit(hook: Box<dyn HostBlit>) {
+    let node = LockNode::new();
+    let mut guard = DRAW.lock(&node);
+    guard.get_or_insert_with(DrawDevice::new).set_host_blit(hook);
+}
+
+fn with_device<R>(f: impl FnOnce(&mut DrawDevice) -> Result<R>) -> Result<R> {
+    let node = LockNode::new();
+    let mut guard = DRAW.lock(&node);
+    f(guard.get_or_insert_with(DrawDevice::new))
+}
+
+/// `#i`'s attach (namec's registry arm).
+pub fn attach() -> Result<Chan> {
+    with_device(|device| Ok(device.attach()))
+}
+
+/// One walk component.
+pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
+    with_device(|device| device.walk(c, name))
+}
+
+/// Open a walked node.
+pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
+    with_device(|device| device.open(c, mode))
+}
+
+/// Read a node at an offset.
+pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+    with_device(|device| device.read(c, buf, offset))
+}
+
+/// Write a node at an offset.
+pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
+    with_device(|device| device.write(c, buf, offset))
+}
+
+/// Close one open reference.
+pub fn close(c: &Chan) {
+    let _ = with_device(|device| {
+        device.close(c);
+        Ok(())
+    });
+}
+
+/// Bump a client's open count for a dup'd chan.
+pub fn ref_open(path: u64) {
+    let _ = with_device(|device| {
+        device.ref_open(path);
+        Ok(())
+    });
+}
+
+/// Stat a node.
+pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
+    with_device(|device| device.stat(c, sb))
+}
+
+impl DrawDevice {
+    fn ref_open(&mut self, path: u64) {
+        let node = qid_node(path);
+        if matches!(node, NODE_NEW | NODE_CTL | NODE_DATA | NODE_COLORMAP | NODE_REFRESH)
+            && let Some(client) = self.clients.get_mut(&qid_client(path))
+        {
+            client.refs += 1;
+        }
+    }
+
+    fn stat(&self, c: &Chan, sb: &mut [u8]) -> Result<u64> {
+        let node = qid_node(c.qid.path);
+        let dir = c.qid.typ == QTDIR;
+        let name: &[u8] = match node {
+            NODE_ROOT => b"#i",
+            NODE_NEW => b"new",
+            NODE_CLIENTDIR => b".",
+            NODE_CTL => b"ctl",
+            NODE_DATA => b"data",
+            NODE_COLORMAP => b"colormap",
+            NODE_REFRESH => b"refresh",
+            _ => return Err("devdraw: stat of unknown file"),
+        };
+        let need = 41 + (2 + name.len()) + 3 * (2 + 6);
+        if sb.len() < need {
+            return Err("devdraw: stat buffer too small");
+        }
+        let mode = if dir { 0x8000_0000 | 0o555 } else { 0o666 };
+        let mut w = crate::dat::StatWriter::new(sb);
+        w.u16(0);
+        w.u32(DEV_DRAW as u32);
+        w.u8(if dir { QTDIR } else { QTFILE });
+        w.u32(c.qid.vers);
+        w.u64(c.qid.path);
+        w.u32(mode);
+        w.u32(0);
+        w.u32(0);
+        w.u64(0);
+        w.string(name);
+        w.string(b"glenda");
+        w.string(b"glenda");
+        w.string(b"glenda");
+        Ok(w.finish())
+    }
+}
+
+/// The boot gate's `#i` proof: attach, `new`, one image, one draw to the
+/// screen, the `'v'` flush (which reaches the live 2D scanout when one is
+/// published), and the refresh stream's rect.  Boot context, once.
+pub fn boot_check() -> Result<()> {
+    with_device(|device| {
+        let root = device.attach();
+        let new = device.walk(&root, b"new")?;
+        let opened = device.open(&new, ORDWR)?;
+        let client = qid_client(opened.qid.path);
+        let dir = device.walk(&root, alloc::format!("{client}").as_bytes())?;
+        let data = device.walk(&dir, b"data")?;
+        let mut data = device.open(&data, OWRITE)?;
+        // `b`: id 1, RGBA32, 64x64 at the origin, opaque red.
+        let mut alloc = alloc::vec![0u8; 51];
+        alloc[0] = b'b';
+        alloc[1..5].copy_from_slice(&1u32.to_le_bytes());
+        alloc[10..14].copy_from_slice(&CHAN_RGBA32.to_le_bytes());
+        alloc[14] = 0;
+        alloc[15..31].copy_from_slice(&rect_bytes(Rect::from_coords(0, 0, 64, 64)));
+        alloc[31..47].copy_from_slice(&rect_bytes(Rect::from_coords(0, 0, 64, 64)));
+        alloc[47..51].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+        device.write(&mut data, &alloc, 0)?;
+        // `d`: image 1 onto the screen (id 0), no mask, 64x64 at (0,0).
+        let mut draw = alloc::vec![0u8; 37];
+        draw[0] = b'd';
+        draw[1..5].copy_from_slice(&0u32.to_le_bytes());
+        draw[5..9].copy_from_slice(&1u32.to_le_bytes());
+        draw[9..13].copy_from_slice(&0u32.to_le_bytes());
+        draw[13..29].copy_from_slice(&rect_bytes(Rect::from_coords(0, 0, 64, 64)));
+        draw[29..33].copy_from_slice(&0i32.to_le_bytes());
+        draw[33..37].copy_from_slice(&0i32.to_le_bytes());
+        device.write(&mut data, &draw, 0)?;
+        // `v`: the flush boundary.
+        device.write(&mut data, b"v", 0)?;
+        let refresh = device.walk(&dir, b"refresh")?;
+        let mut refresh = device.open(&refresh, OREAD)?;
+        let mut rects = [0u8; 64];
+        let n = device.read(&mut refresh, &mut rects, 0)? as usize;
+        if n < 16 {
+            return Err("devdraw: no refresh rect after the flush");
+        }
+        let rect = Rect::from_coords(
+            i32::from_le_bytes(rects[0..4].try_into().expect("4")),
+            i32::from_le_bytes(rects[4..8].try_into().expect("4")),
+            i32::from_le_bytes(rects[8..12].try_into().expect("4")),
+            i32::from_le_bytes(rects[12..16].try_into().expect("4")),
+        );
+        if rect.dx() != 64 || rect.dy() != 64 {
+            return Err("devdraw: the flushed rect is not the drawn 64x64");
+        }
+        crate::println!(
+            "devdraw: #i client {client} screen {}x{} draw 64x64 flush ok",
+            device.width,
+            device.height
+        );
+        Ok(())
+    })
+}
+
+fn rect_bytes(rect: Rect) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[0..4].copy_from_slice(&rect.min.x.to_le_bytes());
+    b[4..8].copy_from_slice(&rect.min.y.to_le_bytes());
+    b[8..12].copy_from_slice(&rect.max.x.to_le_bytes());
+    b[12..16].copy_from_slice(&rect.max.y.to_le_bytes());
+    b
 }

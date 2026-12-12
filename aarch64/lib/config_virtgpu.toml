@@ -1,0 +1,29 @@
+# The aarch64 virt graphics smoke profile (Phase 14, GFX-01/GFX-02) —
+# the kernel-only venue the `gates/gpu` live check boots: no exec chain
+# and no image, so the kernel reaches its pre-unmask graphics self-check
+# and the idle loop.  `dev = ["gpu"]` compiles and serves `#G`; `#i` is
+# unconditional.  The qemu `extra` tokens carry the software
+# `virtio-gpu-pci` (1af4:1050) with no host display.
+[build]
+target = "lib/aarch64-unknown-none-elf.json"
+buildflags = ["-Z", "build-std=core,alloc"]
+
+[link]
+script = 'aarch64/lib/kernel.ld'
+load-address = '0xffff800040080000'
+
+[config]
+platform = "virt"
+dev = ["gpu"]
+
+[qemu]
+machine = "virt,gic-version=2"
+cpu = "cortex-a72"
+smp = 2
+memory = "1024M"
+accel = "tcg"
+dtb = "aarch64/lib/virt-gicv2.dtb"
+extra = ["-display", "none", "-device", "virtio-gpu-pci"]
+
+[dist]
+format = "elf"

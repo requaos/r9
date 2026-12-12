@@ -36,6 +36,10 @@ pub enum Class {
     /// `ring`: a file-backed shared segment named by the fd argument
     /// (`segattach_fd`); the pages are the ring node's own.
     Ring,
+    /// `gpu` / `gpu-blob-<ctx>-<slot>`: a `#G` host-mappable blob's
+    /// staging segment named by the fd argument (the same shared pages
+    /// the GPU DMA-reads).
+    Gpu,
 }
 
 impl Class {
@@ -45,6 +49,8 @@ impl Class {
             b"memory" => Some(Class::Memory),
             b"shared" => Some(Class::Shared),
             b"ring" => Some(Class::Ring),
+            b"gpu" => Some(Class::Gpu),
+            _ if name.starts_with(b"gpu-blob-") => Some(Class::Gpu),
             _ => None,
         }
     }
@@ -88,6 +94,11 @@ pub fn set_ring_hooks(hooks: RingHooks) {
 fn ring_hooks() -> Option<RingHooks> {
     let node = LockNode::new();
     *RING_HOOKS.lock(&node)
+}
+
+/// Whether the arch registered its ring-segment hooks (host tests do not).
+pub fn ring_hooks_registered() -> bool {
+    ring_hooks().is_some()
 }
 
 /// A fresh ring segment from the arch.
@@ -323,7 +334,7 @@ pub fn attach(
     Ok(AttachedSeg {
         base,
         top,
-        shared: matches!(class, Class::Shared | Class::Ring),
+        shared: matches!(class, Class::Shared | Class::Ring | Class::Gpu),
         ronly: attr & SG_RONLY != 0,
         cexec: attr & SG_CEXEC != 0,
         segment: None,
@@ -413,6 +424,16 @@ mod tests {
         let segment = attach(&[], &[], Class::Ring, 0, 0, K, USTOP).expect("ring attach");
         assert!(segment.shared, "a ring maps shared pages");
         assert_eq!(segment.segment, None, "the fd path fills the segment handle");
+    }
+
+    #[test]
+    fn the_gpu_class_is_a_shared_blob_segment() {
+        assert_eq!(Class::from_name(b"gpu"), Some(Class::Gpu));
+        assert_eq!(Class::from_name(b"gpu-blob-7-3"), Some(Class::Gpu));
+        assert_eq!(Class::from_name(b"gpu-blob"), None, "the r9-venus shape has ctx and slot");
+        let segment = attach(&[], &[], Class::Gpu, 0, 0, K, USTOP).expect("gpu attach");
+        assert!(segment.shared, "a blob's staging pages are shared with the device");
+        assert_eq!(segment.segment, None, "the blob fd fills the segment handle");
     }
 
     /// va and len are rounded as the page says — va down, va + len up —

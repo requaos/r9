@@ -59,6 +59,13 @@ pub const DEV_SSL: usize = 11;
 pub const DEV_SD: usize = 12;
 /// `#m` — the live two-VM mesh export/dial control (DIST-15 Part B).
 pub const DEV_MESH: usize = 13;
+/// devgpu — the VirtIO-GPU Venus device `#G` (Phase 14, GFX-02/GFX-03;
+/// the registry rune 'G').  Attached only under the dev_gpu config key.
+pub const DEV_GPU: usize = 14;
+/// devdraw — the native draw device `#i` (Phase 14, GFX-01/GFX-04; the
+/// registry rune 'i').  Software drawing everywhere; a live 2D scanout
+/// when the GPU bind published one.
+pub const DEV_DRAW: usize = 15;
 
 /// Plan 9 open-mode values (frozen: Harvey sys/include/libc.h).  The low
 /// two bits are an access-MODE field (not a bit set); the upper bits are
@@ -309,6 +316,15 @@ impl Chan {
         // with the hung-up conversation (cpu -R's /mnt/term).
         if self.copen && self.dev == DEV_SSL {
             crate::devssl::ref_open(self.qid.path);
+        }
+        // THE DEVGPU/DEVDRAW EXCEPTION (Phase 14): an OPEN context/client
+        // file's copy bumps its open count — an rfork/dup'd fd's close
+        // must not free the context or client while another copy lives.
+        if self.copen && self.dev == DEV_GPU {
+            crate::devgpu::ref_open(self.qid.path);
+        }
+        if self.copen && self.dev == DEV_DRAW {
+            crate::devdraw::ref_open(self.qid.path);
         }
         Chan {
             qid: self.qid,
