@@ -88,3 +88,85 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out
 
 A 1,024-byte overwrite inside a 64 KiB block loses the untouched 64,512
 bytes on both sides; the partial-overwrite test catches it.
+
+## Task 2 — the directory codec and the path layer
+
+**Red (2026-12-12, tree `8a0aea01` + the whole `tests/fs.rs` written, `dir`
+and `fs` still empty module stubs):**
+
+```
+$ nix develop -c cargo test -p fossil --test fs
+   Compiling fossil v0.1.0 (.../fossil)
+error[E0432]: unresolved imports `fossil::dir::Dir`, `fossil::dir::DirEntry`,
+              `fossil::dir::KIND_DIR`, `fossil::dir::KIND_FILE`, `fossil::dir::MAX_NAME`
+  --> fossil/tests/fs.rs:9:25
+error[E0432]: unresolved imports `fossil::fs::Fs`, `fossil::fs::FossilError`,
+              `fossil::fs::FsOptions`, `fossil::fs::PATHMAX`
+  --> fossil/tests/fs.rs:10:18
+error[E0425]: cannot find value `DIR_HEADER_SIZE` in module `dir`
+error[E0425]: cannot find function `encode_entry` in module `dir` (twice)
+error: could not compile `fossil` (test "fs") due to 6 previous errors
+```
+
+The codec's names, the path layer's types and the record encoder did not
+exist; the compile error is the RED.
+
+**Green:** `nix develop -c cargo test -p fossil --test fs` — 9 passed, 0
+failed: `format_and_open_find_the_root_and_an_unformatted_store_is_refused`,
+`nested_paths_create_find_write_read_list_rename_and_remove`,
+`a_16384_byte_name_is_created_found_written_renamed_and_removed`,
+`a_2100_byte_path_and_a_non_utf8_name_work`,
+`a_rename_writes_the_new_record_before_it_tombstones_the_old`,
+`a_non_empty_directory_refuses_removal`,
+`compaction_keeps_the_newest_live_entry_and_drops_the_rest`,
+`mtime_is_the_callers_and_a_directory_is_not_a_file`,
+`a_reopened_filesystem_finds_a_multi_block_root_directory`.  The crate's
+other binary (`--test tree`) stays 9 passed.
+
+### Mutation reds, each applied, run and caught
+
+**(a) Tombstone before the new record on rename** — the source is tombstoned
+and saved before the target record is appended:
+
+```
+$ nix develop -c cargo test -p fossil --test fs a_rename_writes_the_new_record_before_it_tombstones_the_old
+test a_rename_writes_the_new_record_before_it_tombstones_the_old ... FAILED
+thread '...' panicked at fossil/tests/fs.rs:233:5:
+the new record's write precedes the tombstone's write
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out
+```
+
+The recording device's write order shows the tombstone's write first; a
+crash between the two writes would lose the name under the plan's order.
+
+**(b) Compare names through a lossy UTF-8 conversion** — `Dir::lookup`
+converts both sides with `String::from_utf8_lossy` instead of comparing
+bytes:
+
+```
+$ nix develop -c cargo test -p fossil --test fs a_2100_byte_path_and_a_non_utf8_name_work
+test a_2100_byte_path_and_a_non_utf8_name_work ... FAILED
+thread '...' panicked at fossil/tests/fs.rs:200:24:
+the second invalid byte name creates: Exists
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out
+```
+
+`[0xFF, b'a']` and `[0xFE, b'a']` both lossy-convert to `"a"`; the second
+create is refused as an existing name, which is exactly the conflation the
+byte comparison prevents.
+
+**(c) Drop the `name_len` bound** — `encode_entry` no longer refuses a name
+past `MAX_NAME`:
+
+```
+$ nix develop -c cargo test -p fossil --test fs a_16384_byte_name_is_created_found_written_renamed_and_removed
+test a_16384_byte_name_is_created_found_written_renamed_and_removed ... FAILED
+thread '...' panicked at fossil/tests/fs.rs:165:5:
+assertion `left == right` failed: the codec refuses a name past MAX_NAME
+  left: Ok(())
+ right: Err(NameTooLong)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out
+```
+
+A 16,385-byte name encodes; the record's `u16` name length and the format's
+`MAX_NAME` bound are what stop it.

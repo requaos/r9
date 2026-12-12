@@ -62,9 +62,7 @@ impl<D: BlockDevice> BlockDevice for CountingDevice<D> {
 fn open<D: BlockDevice>(dev: D) -> Store<D> {
     let mut dev = dev;
     format::format(&mut dev).expect("the device formats");
-    VentiStore::open_heap(dev, OpenOptions { budget_bytes: 32 * MIB })
-        .expect("the store opens")
-        .0
+    VentiStore::open_heap(dev, OpenOptions { budget_bytes: 32 * MIB }).expect("the store opens").0
 }
 
 fn block_of(value: u64) -> [u8; 8] {
@@ -123,8 +121,7 @@ fn holes_read_zeros_and_a_short_read_stops_at_eof() {
     assert_eq!(&buf[..3], b"abc");
     assert_eq!(&buf[3..], &[0xFFu8; 13], "the rest of the buffer is untouched");
 
-    tree.write(&mut store, BLOCK_SIZE as u64 + 5, b"xyz")
-        .expect("the far write stores");
+    tree.write(&mut store, BLOCK_SIZE as u64 + 5, b"xyz").expect("the far write stores");
     assert_eq!(tree.size, BLOCK_SIZE as u64 + 8, "the size extends to the far write");
 
     let mut gap = [0xFFu8; 8];
@@ -136,8 +133,9 @@ fn holes_read_zeros_and_a_short_read_stops_at_eof() {
     tree.write(&mut store, 3 * BLOCK_SIZE as u64 + 5, b"xyz")
         .expect("a write past an untouched block stores");
     let mut absent = [0xFFu8; 16];
-    let read =
-        tree.read(&store, &mut cache, 2 * BLOCK_SIZE as u64 + 10, &mut absent).expect("the hole reads");
+    let read = tree
+        .read(&store, &mut cache, 2 * BLOCK_SIZE as u64 + 10, &mut absent)
+        .expect("the hole reads");
     assert_eq!(read, 16, "a hole is still inside the file");
     assert_eq!(absent, [0u8; 16], "a block with a zero score reads as zeros");
 
@@ -218,7 +216,10 @@ fn a_partial_overwrite_preserves_the_untouched_bytes() {
     let original = [0xAAu8; BLOCK_SIZE];
     tree.write(&mut store, 0, &original).expect("the full block stores");
     tree.write(&mut store, 100, &[0xBBu8; 1024]).expect("the partial overwrite stores");
-    assert_eq!(tree.size, BLOCK_SIZE as u64, "a partial write inside the block does not grow the file");
+    assert_eq!(
+        tree.size, BLOCK_SIZE as u64,
+        "a partial write inside the block does not grow the file"
+    );
 
     let mut out = [0u8; BLOCK_SIZE];
     assert_eq!(tree.read(&store, &mut cache, 0, &mut out).expect("the block reads"), BLOCK_SIZE);

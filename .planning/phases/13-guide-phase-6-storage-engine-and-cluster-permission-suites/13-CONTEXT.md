@@ -206,6 +206,51 @@ Read in `main` at `d5ebd72`:
   ordering is not claimed.  A new super-block's 1 KiB slab is zeroed before
   its first tag, so a replay can never read a stale tag out of a region the
   format pass did not touch.
+- **D-14 (2026-12-12, taken in plan 13-03): the file tree.**  A file is a
+  Merkle tree of 64 KiB Venti blocks: `BlockType::Data` leaves and
+  `BlockType::Pointer` nodes of 2,048 `Score`s (64 KiB / 32).  The root is a
+  single `Score` in the directory entry; a zero score is a hole and reads
+  as zeros without a store lookup.  Depth is the smallest `d` with
+  `2,048^d >= blocks` (0 for a file that fits one data block, and 5 is the
+  most a `u64` byte size can need); a depth change is one new root pointer
+  block whose first entry is the old root, repeated when a sparse write
+  jumps several levels.  A write touches only the blocks on its path:
+  partial blocks are read-modify-write (a hole reads zeros), data blocks
+  are put, then the pointer path is rewritten bottom-up.  `put` reporting
+  the block already present keeps the existing score; dedup is the store's.
+  A directory's compaction may shrink the file below its old depth, so
+  `tree::build` constructs a fresh tree from bytes for that one case; it is
+  otherwise the same format.
+- **D-15 (2026-12-12, taken in plan 13-03): the directory format.**  A
+  `R9DIR1` 16-byte header (magic 6, version 1, reserved 1, the file's own
+  `u64` byte length) and an append-only log of records: `rec_len: u16`
+  (the whole record padded to 8), `kind: u8` (0 tombstone, 1 file, 2 dir),
+  `name_len: u16`, the name bytes, `score: [u8;32]`, `size: u64`,
+  `mtime: u64`; `name_len <= 16_384`.  A live record's `rec_len` is at least
+  the 53-byte fixed part plus its name.  **A tombstone is written in place
+  over the record it kills**, not appended: it keeps the record's `rec_len`,
+  sets `kind` and `name_len` to 0 and clears the score/size/mtime, so the
+  plan's "`name_len` is 0 there" holds and a lookup from the end never
+  matches it.  A rename appends the new record and saves it before it
+  tombstones the old record; a remove tombstones the one record; a non-empty
+  directory refuses removal with namec's words.  Lookup scans from the end
+  (newest wins) and compares names as bytes, never as strings.  Compaction
+  triggers when garbage — tombstones plus superseded same-name records —
+  passes half the file, and rewrites the newest live record per name in
+  file order.  The header's size field is the deviation the root needs:
+  `user_root` names a score and not a length, so the root directory's length
+  lives in its own header and every directory save rewrites those eight
+  bytes; child directories also carry it (the parent record's size is
+  checked against it on load).
+- **D-16 (2026-12-12, taken in plan 13-03): the cache.**  `BlockCache` is a
+  byte-bounded FIFO map from `Score` to block bytes; its capacity is an open
+  option (13-07 sets the rule and prints it).  `put` evicts the oldest
+  blocks until the block fits, capacity 0 disables it, and a block larger
+  than the whole cache is not stored.  It caches reads only, never changes
+  what is on disk, and a miss always falls through to the store.  The
+  directory cache is not carried beyond the root: child directories are
+  loaded from the store per path walk, so two byte-identical directories
+  are never conflated by their content score.
 
 ## The donor
 

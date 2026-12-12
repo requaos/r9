@@ -274,6 +274,16 @@ fn read_block<D: BlockDevice, S: TphtStore<WORDS>>(
     Ok(block)
 }
 
+/// Read a block through the cache, for a caller that discovers a file's root
+/// before it knows the file's size.
+pub(crate) fn block<D: BlockDevice, S: TphtStore<WORDS>>(
+    store: &VentiStore<D, S>,
+    cache: &mut BlockCache,
+    score: &Score,
+) -> Result<Vec<u8>> {
+    get_block(store, cache, score)
+}
+
 /// Read a block through the cache, falling through to the store on a miss.
 fn get_block<D: BlockDevice, S: TphtStore<WORDS>>(
     store: &VentiStore<D, S>,

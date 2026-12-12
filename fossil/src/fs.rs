@@ -1,2 +1,466 @@
-//! fs — the path layer: create, write, read, lookup, rename, remove, list and
-//! mkdir, built in Task 2.
+//! fs — the path layer over Venti (STOR-11, STOR-12).
+//!
+//! `Fs` owns the store, the block cache and the root directory file.  Paths
+//! are bytes and split on `/`; empty components are skipped as Plan 9 does
+//! for `//`.  Every directory write appends a record to the parent and
+//! rewrites the parent's tree, then walks the changed score up to the root,
+//! whose score the store keeps in `user_root`.  A rename appends the new
+//! record to the target before it tombstones the source; a remove tombstones
+//! and refuses a non-empty directory; a directory compacts itself when its
+//! garbage passes half its bytes.
+
+use alloc::vec::Vec;
+
+use ds::tpht::store::{BoxedStore, TphtStore};
+use venti::blockdev::BlockDevice;
+use venti::format as venti_format;
+use venti::index::WORDS;
+use venti::score::Score;
+use venti::store::{OpenOptions, VentiStore};
+
+use crate::cache::BlockCache;
+use crate::dir::{DIR_HEADER_SIZE, DIR_MAGIC, DIR_VERSION, Dir, DirEntry, KIND_DIR, KIND_FILE};
+use crate::tree::{self, ZERO_SCORE};
+use crate::{FossilError, Result};
+
+/// The longest path this layer accepts: 16,384 bytes.
+pub const PATHMAX: usize = 16_384;
+
+/// What a filesystem is opened with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FsOptions {
+    /// The store index's memory budget in bytes.
+    pub budget_bytes: u64,
+    /// The block cache's capacity in bytes.
+    pub cache_bytes: usize,
+}
+
+impl FsOptions {
+    /// The options with `budget_bytes` and `cache_bytes`.
+    pub const fn new(budget_bytes: u64, cache_bytes: usize) -> FsOptions {
+        FsOptions { budget_bytes, cache_bytes }
+    }
+}
+
+/// A directory on a path: its bytes, its file root and its logical size.
+struct Loaded {
+    dir: Dir,
+    score: Score,
+    size: u64,
+}
+
+/// The directories a path walked through, from the root's child down to the
+/// target's parent, and the target entry (if it exists).
+struct Walk {
+    chain: Vec<Loaded>,
+    names: Vec<Vec<u8>>,
+    entry: Option<DirEntry>,
+}
+
+/// The filesystem over one Venti store.
+pub struct Fs<D: BlockDevice, S: TphtStore<WORDS>> {
+    store: VentiStore<D, S>,
+    cache: BlockCache,
+    root: Loaded,
+    mtime: u64,
+}
+
+impl<D: BlockDevice> Fs<D, BoxedStore<WORDS>> {
+    /// Format `dev` and create an empty root directory.
+    pub fn format(dev: D, options: FsOptions) -> Result<Fs<D, BoxedStore<WORDS>>> {
+        let mut dev = dev;
+        venti_format::format(&mut dev)?;
+        let (mut store, _) =
+            VentiStore::open_heap(dev, OpenOptions { budget_bytes: options.budget_bytes })?;
+        let mut dir = Dir::new();
+        let (score, size) = tree::write(&mut store, &ZERO_SCORE, 0, 0, dir.bytes())?;
+        store.set_user_root(&score)?;
+        dir.mark_saved();
+        Ok(Fs {
+            store,
+            cache: BlockCache::new(options.cache_bytes),
+            root: Loaded { dir, score, size },
+            mtime: 0,
+        })
+    }
+
+    /// Open a formatted filesystem; a store with no `user_root` is
+    /// [`FossilError::Unformatted`].
+    pub fn open(dev: D, options: FsOptions) -> Result<Fs<D, BoxedStore<WORDS>>> {
+        let (store, _) =
+            VentiStore::open_heap(dev, OpenOptions { budget_bytes: options.budget_bytes })?;
+        Fs::from_store(store, options)
+    }
+}
+
+impl<D: BlockDevice, S: TphtStore<WORDS>> Fs<D, S> {
+    /// Open a filesystem over an already-open store.
+    pub fn from_store(store: VentiStore<D, S>, options: FsOptions) -> Result<Fs<D, S>> {
+        let root_score = store.user_root().ok_or(FossilError::Unformatted)?;
+        let mut cache = BlockCache::new(options.cache_bytes);
+        let size = discover_root_size(&store, &mut cache, &root_score)?;
+        let bytes = read_exact(&store, &mut cache, &root_score, size)?;
+        let dir = Dir::from_bytes(bytes)?;
+        Ok(Fs { store, cache, root: Loaded { dir, score: root_score, size }, mtime: 0 })
+    }
+
+    /// The root directory file's score.
+    pub fn root(&self) -> Score {
+        self.root.score
+    }
+
+    /// Set the modification time every new record carries.
+    pub fn set_mtime(&mut self, mtime: u64) {
+        self.mtime = mtime;
+    }
+
+    /// The store, for a caller that reopens the image.
+    pub fn into_store(self) -> VentiStore<D, S> {
+        self.store
+    }
+
+    /// Create a file at `path`; an existing entry is [`FossilError::Exists`].
+    pub fn create(&mut self, path: &[u8]) -> Result<DirEntry> {
+        let parts = components(path)?;
+        if parts.is_empty() {
+            return Err(FossilError::Exists);
+        }
+        let mut walk = self.walk(&parts)?;
+        if walk.entry.is_some() {
+            return Err(FossilError::Exists);
+        }
+        let entry = DirEntry::file(parts[parts.len() - 1].to_vec(), ZERO_SCORE, 0, self.mtime);
+        self.parent_push(&mut walk, &entry)?;
+        self.save_chain(&mut walk)?;
+        Ok(entry)
+    }
+
+    /// Create a directory at `path`.
+    pub fn mkdir(&mut self, path: &[u8]) -> Result<DirEntry> {
+        let parts = components(path)?;
+        if parts.is_empty() {
+            return Err(FossilError::Exists);
+        }
+        let mut walk = self.walk(&parts)?;
+        if walk.entry.is_some() {
+            return Err(FossilError::Exists);
+        }
+        let dir = Dir::new();
+        let (score, size) = tree::build(&mut self.store, dir.bytes())?;
+        let entry = DirEntry::dir(parts[parts.len() - 1].to_vec(), score, size, self.mtime);
+        self.parent_push(&mut walk, &entry)?;
+        self.save_chain(&mut walk)?;
+        Ok(entry)
+    }
+
+    /// Write `data` at `offset` in an existing file.
+    pub fn write(&mut self, path: &[u8], offset: u64, data: &[u8]) -> Result<()> {
+        let parts = components(path)?;
+        if parts.is_empty() {
+            return Err(FossilError::IsDir);
+        }
+        let mut walk = self.walk(&parts)?;
+        let entry = walk.entry.clone().ok_or(FossilError::NotFound)?;
+        if entry.kind != KIND_FILE {
+            return Err(FossilError::IsDir);
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        let (score, size) = tree::write(&mut self.store, &entry.score, entry.size, offset, data)?;
+        let fresh = DirEntry::file(parts[parts.len() - 1].to_vec(), score, size, self.mtime);
+        self.parent_push(&mut walk, &fresh)?;
+        self.save_chain(&mut walk)
+    }
+
+    /// Read at `offset` from an existing file; returns the bytes read.
+    pub fn read(&mut self, path: &[u8], offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let parts = components(path)?;
+        if parts.is_empty() {
+            return Err(FossilError::IsDir);
+        }
+        let walk = self.walk(&parts)?;
+        let entry = walk.entry.ok_or(FossilError::NotFound)?;
+        if entry.kind != KIND_FILE {
+            return Err(FossilError::IsDir);
+        }
+        tree::read(&self.store, &mut self.cache, &entry.score, entry.size, offset, buf)
+    }
+
+    /// The entry at `path`, or [`FossilError::NotFound`].
+    pub fn lookup(&mut self, path: &[u8]) -> Result<DirEntry> {
+        let parts = components(path)?;
+        let walk = self.walk(&parts)?;
+        walk.entry.ok_or(FossilError::NotFound)
+    }
+
+    /// Call `f` for every live entry of the directory at `path`; returns how
+    /// many entries were listed.
+    pub fn list<F: FnMut(&DirEntry)>(&mut self, path: &[u8], mut f: F) -> Result<usize> {
+        let parts = components(path)?;
+        let walk = self.walk(&parts)?;
+        let entry = walk.entry.ok_or(FossilError::NotFound)?;
+        if entry.kind != KIND_DIR {
+            return Err(FossilError::NotDir);
+        }
+        let mut count = 0;
+        if parts.is_empty() {
+            self.root.dir.list(|entry| {
+                f(entry);
+                count += 1;
+            });
+        } else {
+            let child = self.load_dir(&entry)?;
+            child.list(|entry| {
+                f(entry);
+                count += 1;
+            });
+        }
+        Ok(count)
+    }
+
+    /// Rename `from` to `to`: the new record is appended and saved before the
+    /// source is tombstoned, so a crash between leaves both names live.
+    pub fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<()> {
+        let from_parts = components(from)?;
+        let to_parts = components(to)?;
+        if from_parts.is_empty() || to_parts.is_empty() {
+            return Err(FossilError::Exists);
+        }
+        let from_walk = self.walk(&from_parts)?;
+        let from_entry = from_walk.entry.clone().ok_or(FossilError::NotFound)?;
+        if from_entry.kind == KIND_DIR
+            && to_parts.len() > from_parts.len()
+            && to_parts[..from_parts.len()] == from_parts[..]
+        {
+            return Err(FossilError::Corrupt("a directory cannot be renamed into itself"));
+        }
+        let mut to_walk = self.walk(&to_parts)?;
+        if to_walk.entry.is_some() {
+            return Err(FossilError::Exists);
+        }
+        let moved = DirEntry {
+            kind: from_entry.kind,
+            name: to_parts[to_parts.len() - 1].to_vec(),
+            score: from_entry.score,
+            size: from_entry.size,
+            mtime: self.mtime,
+        };
+        self.parent_push(&mut to_walk, &moved)?;
+        self.save_chain(&mut to_walk)?;
+
+        // Reload the source after the target's save: the two may share a
+        // directory, and the fresh copy carries the new record.
+        let mut from_walk = self.walk(&from_parts)?;
+        if from_walk.entry.is_none() {
+            return Err(FossilError::NotFound);
+        }
+        if !self.parent_tombstone(&mut from_walk, from_parts[from_parts.len() - 1]) {
+            return Err(FossilError::NotFound);
+        }
+        self.save_chain(&mut from_walk)
+    }
+
+    /// Remove the entry at `path`; a non-empty directory is
+    /// [`FossilError::NotEmpty`].
+    pub fn remove(&mut self, path: &[u8]) -> Result<()> {
+        let parts = components(path)?;
+        if parts.is_empty() {
+            return Err(FossilError::IsDir);
+        }
+        let mut walk = self.walk(&parts)?;
+        let entry = walk.entry.clone().ok_or(FossilError::NotFound)?;
+        if entry.kind == KIND_DIR {
+            let child = self.load_dir(&entry)?;
+            if !child.is_empty() {
+                return Err(FossilError::NotEmpty);
+            }
+        }
+        if !self.parent_tombstone(&mut walk, parts[parts.len() - 1]) {
+            return Err(FossilError::NotFound);
+        }
+        self.save_chain(&mut walk)
+    }
+
+    /// Walk `parts` from the root, loading each intermediate directory.
+    fn walk(&mut self, parts: &[&[u8]]) -> Result<Walk> {
+        let mut chain: Vec<Loaded> = Vec::new();
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        if parts.is_empty() {
+            return Ok(Walk { chain, names, entry: Some(self.root_entry()) });
+        }
+        let mut slot: Option<usize> = None;
+        for (index, part) in parts.iter().enumerate() {
+            let found = match slot {
+                None => self.root.dir.lookup(part),
+                Some(at) => chain[at].dir.lookup(part),
+            };
+            if index + 1 == parts.len() {
+                return Ok(Walk { chain, names, entry: found });
+            }
+            let entry = found.ok_or(FossilError::NotFound)?;
+            if entry.kind != KIND_DIR {
+                return Err(FossilError::NotDir);
+            }
+            let dir = self.load_dir(&entry)?;
+            chain.push(Loaded { dir, score: entry.score, size: entry.size });
+            names.push(part.to_vec());
+            slot = Some(chain.len() - 1);
+        }
+        unreachable!("a non-empty path returns at its last component")
+    }
+
+    /// The root's entry, for a lookup of `/`.
+    fn root_entry(&self) -> DirEntry {
+        DirEntry::dir(Vec::new(), self.root.score, self.root.size, self.mtime)
+    }
+
+    /// Read and parse the directory an entry names.
+    fn load_dir(&mut self, entry: &DirEntry) -> Result<Dir> {
+        if entry.size < DIR_HEADER_SIZE as u64 {
+            return Err(FossilError::Corrupt("a directory entry's size"));
+        }
+        let bytes = read_exact(&self.store, &mut self.cache, &entry.score, entry.size)?;
+        Dir::from_bytes(bytes)
+    }
+
+    /// Append `entry` to the walk's target parent.
+    fn parent_push(&mut self, walk: &mut Walk, entry: &DirEntry) -> Result<()> {
+        match walk.chain.last_mut() {
+            Some(parent) => parent.dir.push(entry),
+            None => self.root.dir.push(entry),
+        }
+    }
+
+    /// Tombstone `name` in the walk's target parent.
+    fn parent_tombstone(&mut self, walk: &mut Walk, name: &[u8]) -> bool {
+        match walk.chain.last_mut() {
+            Some(parent) => parent.dir.tombstone(name),
+            None => self.root.dir.tombstone(name),
+        }
+    }
+
+    /// Save the target parent and every directory above it, then the root.
+    fn save_chain(&mut self, walk: &mut Walk) -> Result<()> {
+        let Some(last) = walk.chain.len().checked_sub(1) else {
+            self.save_root()?;
+            return Ok(self.store.set_user_root(&self.root.score)?);
+        };
+        save_loaded(&mut self.store, &mut walk.chain[last])?;
+        for index in (0..=last).rev() {
+            let score = walk.chain[index].score;
+            let size = walk.chain[index].size;
+            let entry = DirEntry::dir(walk.names[index].clone(), score, size, self.mtime);
+            if index == 0 {
+                self.root.dir.push(&entry)?;
+                self.save_root()?;
+            } else {
+                walk.chain[index - 1].dir.push(&entry)?;
+                save_loaded(&mut self.store, &mut walk.chain[index - 1])?;
+            }
+        }
+        Ok(self.store.set_user_root(&self.root.score)?)
+    }
+
+    /// Save the root directory file.
+    fn save_root(&mut self) -> Result<()> {
+        save_loaded(&mut self.store, &mut self.root)
+    }
+}
+
+/// Split a path on `/`, skipping empty components; a path over [`PATHMAX`]
+/// is [`FossilError::NameTooLong`].
+fn components(path: &[u8]) -> Result<Vec<&[u8]>> {
+    if path.len() > PATHMAX {
+        return Err(FossilError::NameTooLong);
+    }
+    let mut parts = Vec::new();
+    for part in path.split(|&byte| byte == b'/') {
+        if !part.is_empty() {
+            parts.push(part);
+        }
+    }
+    Ok(parts)
+}
+
+/// Save one loaded directory: the header's length if it moved, then the
+/// dirty range, or a fresh tree when compaction shrank the file.
+fn save_loaded<D: BlockDevice, S: TphtStore<WORDS>>(
+    store: &mut VentiStore<D, S>,
+    loaded: &mut Loaded,
+) -> Result<()> {
+    let dirty = loaded.dir.dirty_from();
+    let len = loaded.dir.len() as u64;
+    if len < loaded.size {
+        let (score, size) = tree::build(store, loaded.dir.bytes())?;
+        loaded.score = score;
+        loaded.size = size;
+        loaded.dir.mark_saved();
+        return Ok(());
+    }
+    if len == loaded.size && !loaded.dir.header_dirty() && (dirty as u64) >= len {
+        return Ok(());
+    }
+    if loaded.dir.header_dirty() {
+        let size_bytes = len.to_le_bytes();
+        let (score, _) = tree::write(store, &loaded.score, loaded.size, 8, &size_bytes)?;
+        loaded.score = score;
+    }
+    let start = dirty.max(DIR_HEADER_SIZE);
+    if (start as u64) < len {
+        let tail = &loaded.dir.bytes()[start..];
+        let (score, _) = tree::write(store, &loaded.score, loaded.size, start as u64, tail)?;
+        loaded.score = score;
+    }
+    loaded.size = len;
+    loaded.dir.mark_saved();
+    Ok(())
+}
+
+/// Read `size` bytes of a file through the cache.
+fn read_exact<D: BlockDevice, S: TphtStore<WORDS>>(
+    store: &VentiStore<D, S>,
+    cache: &mut BlockCache,
+    score: &Score,
+    size: u64,
+) -> Result<Vec<u8>> {
+    let size_usize = usize::try_from(size).map_err(|_| FossilError::TooLarge)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size_usize).map_err(|_| FossilError::TooLarge)?;
+    bytes.resize(size_usize, 0);
+    let read = tree::read(store, cache, score, size, 0, &mut bytes)?;
+    if read != size_usize {
+        return Err(FossilError::Corrupt("a directory file is shorter than its size"));
+    }
+    Ok(bytes)
+}
+
+/// The directory file's byte length, read from the header in its first data
+/// block.  `user_root` names only the score, so the 16-byte header carries
+/// the length itself.
+fn discover_root_size<D: BlockDevice, S: TphtStore<WORDS>>(
+    store: &VentiStore<D, S>,
+    cache: &mut BlockCache,
+    root: &Score,
+) -> Result<u64> {
+    let mut score = *root;
+    for _ in 0..=tree::MAX_DEPTH {
+        let block = tree::block(store, cache, &score)?;
+        if block.len() >= DIR_HEADER_SIZE && block[..6] == DIR_MAGIC[..] && block[6] == DIR_VERSION
+        {
+            let size = u64::from_le_bytes(block[8..16].try_into().expect("eight bytes"));
+            if size < DIR_HEADER_SIZE as u64 {
+                return Err(FossilError::Corrupt("a directory header's size"));
+            }
+            return Ok(size);
+        }
+        if block.len() != venti::tag::BLOCK_SIZE {
+            return Err(FossilError::Corrupt("a directory pointer block is not 64 KiB"));
+        }
+        score.copy_from_slice(&block[..32]);
+        if score == ZERO_SCORE {
+            return Err(FossilError::Corrupt("a directory root has no first block"));
+        }
+    }
+    Err(FossilError::Corrupt("a directory root is deeper than the tree"))
+}
