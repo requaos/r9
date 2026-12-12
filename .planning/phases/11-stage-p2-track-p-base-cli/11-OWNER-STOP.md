@@ -1,11 +1,11 @@
 # Phase 11 — Owner Stop: the base CLI
 
-**Branch:** `plan-11-base-cli` (unpushed, no upstream) · **tip:** `7dae6d54` (plus this records commit) · **phase base:** `b50e76b3` (rebased; original research base `b7c8f0e9`)
+**Branch:** `plan-11-base-cli` (unpushed, no upstream) · **tip:** `86675453` plus the final records commit (`git log -1`) · **phase base:** `b50e76b3` (rebased; original research base `b7c8f0e9`)
 **Nothing is merged to `main`, nothing is pushed, and no plan after this one has started.**
 
 **Rebased onto `main` `b50e76b3` on 2026-12-12** at the owner's word: the 92 implementation commits plus the rebase records replay onto the current main; the original phase base was `b7c8f0e9`. The four large planning docs kept main's versions during the replay and the Phase 11 records were restored in `73861151`; the diff below is against the rebased main.
 
-The phase's work is one diff (`11-PHASE-DIFF.patch`, `git diff --binary b50e76b3..HEAD` — 149 files, exactly one kernel-side path: the owner-approved `port/src/devmnt.rs`), one summary (`11-PHASE-SUMMARY.md`) and this sheet. `main` was not written by this phase; it has advanced in parallel to `b50e76b3` (Phase 12's landed waves U1–U6; `origin/main` = `ac8551df`), and its merge-base with this branch is `b50e76b3`, so on that main a fast-forward is possible; if main has moved again, landing needs the procedure you name.
+The phase's work is one diff (`11-PHASE-DIFF.patch`, `git diff --binary b50e76b3..HEAD` — 151 files, exactly one kernel-side path: the owner-approved `port/src/devmnt.rs`), one summary (`11-PHASE-SUMMARY.md`) and this sheet. `main` was not written by this phase; it has advanced in parallel to `b50e76b3` (Phase 12's landed waves U1–U6; `origin/main` = `ac8551df`), and its merge-base with this branch is `b50e76b3`, so on that main a fast-forward is possible; if main has moved again, landing needs the procedure you name.
 
 ---
 
@@ -71,8 +71,8 @@ The rc slices: `11-07` reader/tokens/lexer + cmdlib byte twins; `11-08` AST/prin
 
 ## 6. The branch
 
-- `plan-11-base-cli` — 94 branch commits on `b50e76b3` (the rebase; the original research base was `b7c8f0e9`); **not pushed**, no upstream.
-- The phase diff: `b50e76b3..HEAD`, 149 files, one `port/src/devmnt.rs`, no other `port/`, `x86_64/` or `aarch64/` path.
+- `plan-11-base-cli` — 98 branch commits on `b50e76b3` (the rebase; the original research base was `b7c8f0e9`); **not pushed**, no upstream.
+- The phase diff: `b50e76b3..HEAD`, 151 files, one `port/src/devmnt.rs`, no other `port/`, `x86_64/` or `aarch64/` path.
 - `main` untouched by this phase; it is now `b50e76b3` (Phase 12's waves), `origin/main` = `ac8551df`; the branch is rebased onto it.
 - Two pre-existing untracked files (`.planning/config.json`, `.planning/state.json`) are not this phase's; the phase directory is clean.
 
