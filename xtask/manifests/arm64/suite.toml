@@ -294,10 +294,13 @@ source = "harvey"
 from = "arm64/bin/grep"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's ipconfig replaced by nettools;
+# `hipconfig` is its image alias.
 [[file]]
 path = "/arm64/bin/hipconfig"
-source = "harvey"
-from = "arm64/bin/ip/ipconfig"
+source = "rust"
+from = "target/std/aarch64/nettools.elf"
+replaces = "arm64/bin/ip/ipconfig"
 mode = "0755"
 
 [[file]]
@@ -517,10 +520,12 @@ mode = "0755"
 [[dir]]
 path = "/arm64/bin/ip"
 
+# Phase 12 (RETIRE-02): Harvey's ipconfig replaced by nettools.
 [[file]]
 path = "/arm64/bin/ip/ipconfig"
-source = "harvey"
-from = "arm64/bin/ip/ipconfig"
+source = "rust"
+from = "target/std/aarch64/nettools.elf"
+replaces = "arm64/bin/ip/ipconfig"
 mode = "0755"
 
 [[file]]
