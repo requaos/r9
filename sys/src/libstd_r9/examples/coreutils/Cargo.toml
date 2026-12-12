@@ -1,0 +1,16 @@
+[package]
+name = "coreutils"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone workspace.  One multi-call binary: `cargo xtask std --program
+# coreutils` builds it, and it dispatches on its own name or its first
+# argument.  Host tests run with `cargo test --manifest-path`.
+[workspace]
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"
