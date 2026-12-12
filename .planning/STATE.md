@@ -9,7 +9,7 @@ stopped_at: Phase 6 Owner Stop 1 — Wave 1 plans 06-02..06-07 done (`DIST-07`/`
 last_updated: "2026-12-12T00:00:00.000Z"
 last_activity: 2026-12-12
 last_activity_desc: Phase 13 plan 13-09 executed on the branch phase-13-venti-fossil — the live Venti/Fossil 300 TiB gate, its driver, flake app and 180-minute TCG CI job are built; the live leg is pending an x86_64-linux venue (this host is aarch64-darwin, GATE-VENUE not-linux); STOR-01..08 ticked, STOR-09/11/12 pending the live gate, STOR-10 partial, STOR-13 pending, SCALE-03 pending; nothing pushed
-state_head: 46c5c352bef8b460b7b94e04bc304bac58da47a3
+state_head: 440fd2ae
 progress:
   total_phases: 3
   completed_phases: 1

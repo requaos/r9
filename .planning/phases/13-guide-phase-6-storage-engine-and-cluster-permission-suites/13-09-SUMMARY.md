@@ -159,6 +159,8 @@ Each task was committed atomically:
 2. **Task 2: the TCG CI job, sized from the measurement** - `078e9bdb` (chore)
 3. **Task 3: the records — every tick and every deferral** - `46c5c352` (docs)
 
+**Post-summary fix:** `440fd2ae` (fix) — the missing-program stage names only `namec:` or `/bin/ventitest`'s own not-found words, so a bare `rc:` in the boot log cannot fail the gate.  The 19-stage transcript selftest and the FAIL red were re-run after it.  The `actuals.commits: 3` above is the task-commit count measured when this file was written.
+
 **Plan metadata:** the docs commit that adds this file (its own hash cannot be in it)
 
 ## Files Created/Modified
