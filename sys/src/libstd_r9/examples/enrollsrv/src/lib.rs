@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cert_signer;
+pub mod crl;
 pub mod namespace;
 pub mod pop_tracker;
 pub mod service;

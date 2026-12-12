@@ -25,6 +25,7 @@ fn usage() {
                     invites_dir=<dir> serial_ledger=<path>
                     [epoch=<u16>] [lifetime=<u16>]
                     [serial_start=<u32>] [serial_ceiling=<u32>]
+                    [crl_path=<revoked.roar>]
                     pop_notify_key=<64hex> [pop_ttl=<u16>]"
     );
 }
@@ -122,6 +123,7 @@ fn serve(args: &[String]) -> Result<(), String> {
     let serial_ceiling = arg_u32(args, "serial_ceiling", 199_999)?;
     let pop_notify_key = read_hex32(arg(args, "pop_notify_key").ok_or("missing pop_notify_key=")?)?;
     let pop_ttl = arg_u16(args, "pop_ttl", 120)?;
+    let crl_path = arg(args, "crl_path").map(std::path::PathBuf::from);
 
     let signer = EnrollmentSigner::new(
         domain,
@@ -137,8 +139,13 @@ fn serve(args: &[String]) -> Result<(), String> {
         serial_ceiling,
         serial_ledger,
     )?;
-    let service =
-        EnrollmentService::new(TicketStore::new(invites_dir), signer, pop_notify_key, pop_ttl);
+    let service = EnrollmentService::new(
+        TicketStore::new(invites_dir),
+        signer,
+        pop_notify_key,
+        pop_ttl,
+        crl_path,
+    );
     let mut handler = EnrollHandler::new(service);
 
     let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;

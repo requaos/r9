@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use crypto::cert::MeshCert;
+use std::path::PathBuf;
 
 use crate::cert_signer::EnrollmentSigner;
 use crate::pop_tracker::{PopOutcome, PopTracker};
@@ -15,6 +16,7 @@ pub struct EnrollmentService {
     signer: EnrollmentSigner,
     tracker: PopTracker,
     pop_ttl_secs: u16,
+    crl_path: Option<PathBuf>,
     last_bundle: Vec<u8>,
 }
 
@@ -25,12 +27,14 @@ impl EnrollmentService {
         signer: EnrollmentSigner,
         pop_notify_key: [u8; 32],
         pop_ttl_secs: u16,
+        crl_path: Option<PathBuf>,
     ) -> Self {
         Self {
             store,
             signer,
             tracker: PopTracker::new(pop_notify_key),
             pop_ttl_secs,
+            crl_path,
             last_bundle: Vec::new(),
         }
     }
@@ -67,6 +71,18 @@ impl EnrollmentService {
     /// Reap expired pending members, returning serials for the CRL.
     pub fn reap(&mut self, now_unix: u64) -> Vec<u32> {
         self.tracker.reap_expired(now_unix)
+    }
+
+    /// Reap expired pending members and sign their serials into the CRL.
+    pub fn reap_and_revoke(&mut self, now_unix: u64) -> Result<Vec<u32>, String> {
+        let expired = self.tracker.reap_expired(now_unix);
+        if expired.is_empty() {
+            return Ok(expired);
+        }
+        if let Some(path) = &self.crl_path {
+            self.signer.revoke_serials(path, &expired)?;
+        }
+        Ok(expired)
     }
 
     /// Whether a serial is active.
@@ -185,7 +201,13 @@ mod tests {
         .expect("signer");
         let notify_key = [0x55; 32];
         (
-            EnrollmentService::new(TicketStore::new(dir.join("invites")), signer, notify_key, 120),
+            EnrollmentService::new(
+                TicketStore::new(dir.join("invites")),
+                signer,
+                notify_key,
+                120,
+                Some(dir.join("revoked.roar")),
+            ),
             notify_key,
         )
     }
@@ -232,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn unclaimed_bundle_is_reaped() {
+    fn unclaimed_bundle_is_reaped_and_revoked() {
         let dir = scratch("reap");
         fs::create_dir_all(dir.join("invites")).unwrap();
         stage(&dir.join("invites"), &TOKEN);
@@ -240,7 +262,20 @@ mod tests {
         let peer = X25519.pubkey_from_secret(&PEER);
         service.claim(&request(&peer), 500).expect("claim");
         let serial = service.last_user_cert().expect("cert").serial_id();
-        assert!(service.reap(619).is_empty());
-        assert_eq!(service.reap(621), vec![serial]);
+        assert!(service.reap_and_revoke(619).expect("reap").is_empty());
+        assert_eq!(service.reap_and_revoke(621).expect("reap"), vec![serial]);
+
+        let raw = fs::read(dir.join("revoked.roar")).expect("crl");
+        let root_pub = DalekEd25519.pubkey_from_seed(&[0x11; 32]);
+        let (_, serials, _) = crypto::cert::SignedCrlHeader::decode_and_verify(
+            &DalekEd25519,
+            &raw,
+            &hash_auth_domain("lab.r9"),
+            0,
+            |_| Some(root_pub),
+        )
+        .expect("crl verifies");
+        let set = crypto::cert::RoaringSet::from_bytes(serials).expect("serials");
+        assert!(set.contains(serial));
     }
 }

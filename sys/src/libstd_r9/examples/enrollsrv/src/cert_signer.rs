@@ -191,6 +191,18 @@ impl EnrollmentSigner {
             .map_err(|_| "failed persisting serial watermark")?;
         Ok(serial)
     }
+
+    /// Merge `serials` into the authority's `revoked.roar` and re-sign it.
+    pub fn revoke_serials(&self, path: &std::path::Path, serials: &[u32]) -> Result<u64, String> {
+        crate::crl::revoke_serials(
+            &self.signing_seed,
+            &self.domain_name,
+            self.issuer_kid,
+            self.current_epoch,
+            path,
+            serials,
+        )
+    }
 }
 
 fn read_watermark(path: &Path) -> Option<u32> {

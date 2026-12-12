@@ -178,14 +178,18 @@ impl Handler for EnrollHandler {
                 if data.len() != CLAIM_REQ_LEN {
                     return Err(format!("claim request must be exactly {CLAIM_REQ_LEN} bytes"));
                 }
-                self.service.claim(data, now_unix())?;
+                let now = now_unix();
+                self.service.claim(data, now)?;
+                let _ = self.service.reap_and_revoke(now);
                 Ok(data.len() as u32)
             }
             Node::Pop => {
                 if data.len() != POP_RECORD_LEN {
                     return Err(format!("pop record must be exactly {POP_RECORD_LEN} bytes"));
                 }
-                self.service.pop(data, now_unix())?;
+                let now = now_unix();
+                self.service.pop(data, now)?;
+                let _ = self.service.reap_and_revoke(now);
                 Ok(data.len() as u32)
             }
             Node::Root => Err("is a directory".into()),
@@ -280,6 +284,7 @@ mod tests {
             signer,
             NOTIFY_KEY,
             120,
+            Some(dir.join("revoked.roar")),
         );
         EnrollHandler::new(service)
     }
