@@ -41,6 +41,9 @@ const QTFILE: u8 = 0x00;
 
 /// Qid path values for the devcons files.
 pub(crate) const QID_ROOT: u64 = 0;
+/// The synthetic `/dev/mnt` directory: one `ctl` entry delegating to the
+/// mesh device (the 06-13 discovery-facing surface).
+pub(crate) const QID_MNT: u64 = 14;
 pub(crate) const QID_CONS: u64 = 1;
 pub(crate) const QID_NULL: u64 = 2;
 /// The per-proc user file (the donor's Quser): 0666; a read is
@@ -136,7 +139,7 @@ static SYSNAME: Lock<alloc::vec::Vec<u8>> = Lock::new("sysname", alloc::vec::Vec
 /// The per-file static metadata (name, qid, mode) — the walk table and the
 /// directory listing share it.  lengths are computed at read/stat time
 /// (hostowner's and time's vary).
-const FILES: [(&[u8], u64, u32); 13] = [
+const FILES: [(&[u8], u64, u32); 14] = [
     (b"cons", QID_CONS, 0o666),
     (b"null", QID_NULL, 0o666),
     (b"user", QID_USER, 0o666),
@@ -150,6 +153,7 @@ const FILES: [(&[u8], u64, u32); 13] = [
     (b"bintime", QID_BINTIME, 0o664),
     (b"swap", QID_SWAP, 0o664),
     (b"sysname", QID_SYSNAME, 0o664),
+    (b"mnt", QID_MNT, 0o555),
 ];
 
 /// The arch-side current-pid hook for the pid file (the devproc
@@ -761,18 +765,25 @@ fn parse_decimal_fd(buf: &[u8]) -> Option<u32> {
 
 /// Walk a single name component from the devcons root.
 pub fn walk(c: &crate::dat::Chan, name: &[u8]) -> crate::Result<crate::dat::Chan> {
-    if c.qid.typ != QTDIR || c.qid.path != QID_ROOT {
+    if c.qid.typ != QTDIR || (c.qid.path != QID_ROOT && c.qid.path != QID_MNT) {
         return Err("devcons: walk of a non-directory");
     }
     if name.is_empty() || name.contains(&b'/') {
         return Err("devcons: walk takes a single name component");
     }
+    if c.qid.path == QID_MNT {
+        if name == b"ctl" {
+            return Ok(crate::mesh::ctl_chan());
+        }
+        return Err("devcons: name not found");
+    }
+    let typ = if name == b"mnt" { QTDIR } else { QTFILE };
     let Some((_, qid, _)) = FILES.iter().find(|(n, _, _)| *n == name) else {
         return Err("devcons: name not found");
     };
     let mut nc = crate::dat::Chan::new(
         crate::dat::DEV_CONS,
-        crate::dat::Qid { path: *qid, vers: 0, typ: QTFILE },
+        crate::dat::Qid { path: *qid, vers: 0, typ },
         0,
     );
     nc.path = c.path.clone();
@@ -892,6 +903,9 @@ fn write_stat_record(
 
 /// stat of a devcons chan (sys_stat/sys_fstat's dispatch).
 pub fn stat(c: &crate::dat::Chan, sb: &mut [u8]) -> crate::Result<u64> {
+    if c.qid.path == QID_MNT {
+        return write_stat_record(sb, b"mnt", QID_MNT, 0x8000_0000 | 0o555, 0);
+    }
     if c.qid.typ == QTDIR {
         // The root dir's entry (name "#c" per devattach convention).
         return write_stat_record(sb, b"#c", QID_ROOT, 0x8000_0000 | 0o555, 0);
@@ -977,6 +991,15 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
         // bytes are available (see the input engine below).  Cons is a
         // streaming device: the offset is ignored (the pread -1
         // convention's advance is meaningless here, like devpipe).
+        QID_MNT => {
+            let mut listing = alloc::vec![0u8; 41 + (2 + 3) + 3 * (2 + 6)];
+            write_stat_record(&mut listing, b"ctl", crate::mesh::MESH_CTL, 0o666, 0)?;
+            let start = (off as usize).min(listing.len());
+            let avail = &listing[start..];
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            n as u64
+        }
         QID_CONS => return cons_read(buf),
         QID_NULL => 0, // null reads EOF
         QID_USER => {
@@ -2992,5 +3015,21 @@ pub(crate) mod tests {
         set_stub_user(b"glenda");
         assert!(super::open(&walked, crate::dat::OWRITE).is_ok());
         assert!(super::open(&walked, crate::dat::ORDWR).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod mnt_bridge_tests {
+    use super::*;
+
+    #[test]
+    fn dev_mnt_ctl_walks_to_the_mesh_control_file() {
+        let root = attach();
+        let mnt = walk(&root, b"mnt").expect("the /dev/mnt directory");
+        assert_eq!(mnt.qid.typ, QTDIR);
+        let ctl = walk(&mnt, b"ctl").expect("the /dev/mnt/ctl bridge");
+        assert_eq!(ctl.dev, crate::dat::DEV_MESH);
+        assert_eq!(ctl.qid.path, crate::mesh::MESH_CTL);
+        assert_eq!(ctl.qid.typ, QTFILE);
     }
 }

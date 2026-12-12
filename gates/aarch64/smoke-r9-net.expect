@@ -279,9 +279,7 @@ send "grep '^linkgen:' /net/ether0/ifstats\r"
 stage linkgen-line {linkgen: [0-9]+}
 stage ifstats-prompt {% }
 
-# 3c. the 06-13 ctl surface path: #m bound at /dev/mnt exposes ctl.
-send "bind -c '#m' /dev/mnt\r"
-stage mnt-bind-prompt {% }
+# 3c. the 06-13 ctl surface path: /dev/mnt/ctl delegates to #m/ctl.
 send "ls /dev/mnt\r"
 stage mnt-ctl {ctl}
 stage mnt-prompt {% }

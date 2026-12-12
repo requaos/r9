@@ -69,7 +69,7 @@ enum AuthMode {
 }
 
 const MESH_DIR: u64 = 0;
-const MESH_CTL: u64 = 1;
+pub const MESH_CTL: u64 = 1;
 const MESH_STATUS: u64 = 2;
 const MESH_HEALTH: u64 = 3;
 const MESH_RING: u64 = 4;
@@ -136,6 +136,13 @@ pub fn attach(spec: &[u8]) -> Result<Chan> {
     let mut c = Chan::new(DEV_MESH, Qid { path: MESH_DIR, vers: 0, typ: QTDIR }, 0);
     c.path = b"#m".to_vec();
     Ok(c)
+}
+
+/// The `#m/ctl` chan, for the `/dev/mnt/ctl` bridge (a cross-device walk).
+pub fn ctl_chan() -> Chan {
+    let mut c = Chan::new(DEV_MESH, Qid { path: MESH_CTL, vers: 0, typ: QTFILE }, 0);
+    c.path = b"/dev/mnt/ctl".to_vec();
+    c
 }
 
 /// Walk one `#m` name.
