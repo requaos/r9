@@ -240,11 +240,19 @@ for scripted cases.  Live execution is the guest's: `rcmain`, the boot
 scripts, the smoke gate and the tier sweeps.  — **Reversibility:**
 reversible — the oracle is a test harness, not a dependency.
 
-- **D-11 — No `port/src` or kernel edits are expected.**  If a tool finds
-a kernel defect, it is recorded and, if it blocks the phase, becomes its
-own red-first fix with the owner's approval under the standing
-`port/src` diff-first rule.  Nothing in this phase's plan assumes such
-a fix.
+- **D-11 — No `port/src` or kernel edits are expected, except the one the
+owner approved.**  If a tool finds a kernel defect, it is recorded and, if
+it blocks the phase, becomes its own red-first fix with the owner's
+approval under the standing `port/src` diff-first rule.  Nothing in the
+original plan set assumed such a fix.  **Amended 2026-12-12 (owner):**
+the `echo` swap exposed one: `devmnt`'s client tag allocator wrapped into
+the server-callback range and the 640-fork sweep wedged at 433-435 Rust
+echo execs.  The owner said "Fix the kernel limiter now"; plan `11-03a`
+restores the 06-03 partition (client `0x0001..=0x7FFF`, callbacks
+`0x8000..=0xFFFE`, `NOTAG = 0xFFFF`), shown as
+`11-KERNEL-TAG-DIFF.patch` and proven by the sweep twice.  It is the only
+kernel edit this phase authorises; any further defect follows the
+original rule and is put to the owner.
 
 ## Decision Index (mechanical)
 
