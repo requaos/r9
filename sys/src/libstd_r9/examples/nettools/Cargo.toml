@@ -1,0 +1,21 @@
+[package]
+name = "nettools"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone workspace: one multi-call binary for Plan 9's networking,
+# IP, NDB and web userland.  Host tests run with
+# `cargo test --manifest-path`; the r9 ELF64 builds with
+# `cargo xtask std --program nettools`.
+[workspace]
+
+[dependencies]
+r9-9p = { path = "../r9-9p" }
+crypto = { path = "../../../../../crypto" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"
