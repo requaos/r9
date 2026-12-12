@@ -8,6 +8,7 @@
 #
 #   staged boot (banner → paqfs... → stacksmoke → %  prompt) →
 #   echo r9shell7 round-trip → ls /bin subset (rc ls cat echo ps) →
+#   ls -l /bin/rc (the donor's mode string and name) →
 #   ps live-process lines incl rc → cat /lib/namespace's known line →
 #   cat /no/such's message and its status (the message) →
 #   DEL safety (the interrupt note re-prompts, rc survives; r9delok
@@ -256,6 +257,19 @@ foreach name {rc ls cat echo ps} {
 }
 puts stderr "smoke-r9: stage ok — ls /bin subset (rc ls cat echo ps present)"
 
+# 3a-bis. ls -l /bin/rc — the Rust ls's long format (plan 11-04, CLI-06):
+#     the donor's mode string and the name.  The stat type field between
+#     them is a NUL byte on a devroot-backed file (research A7), so the
+#     anchors never span it and never anchor the line end.  Two-occurrence:
+#     the typed command echoes `bin/rc` first; the mode stage consumes
+#     through the output line's mode, and the name stage then reads that
+#     same line's name.
+send "ls -l /bin/rc\r"
+stage ls-long-mode {-rwxr-xr-x}
+stage ls-long-name {bin/rc}
+stage ls-long-prompt {% }
+puts stderr {smoke-r9: stage ok — ls -l /bin/rc (the donor's mode string and name)}
+
 # 3b. ps — one line per LIVE process (devproc's root listing + per-pid
 #     status/args): at least 3 lines matching the pid-and-name shape
 #     ("glenda <pid> … <name>"), one of them rc.
@@ -464,6 +478,6 @@ if {[string match "*unsupported this era*" $whole]} {
 }
 puts stderr "smoke-r9: stage ok — no-unsupported-era (no 'unsupported this era' in the capture)"
 
-puts stderr "smoke-r9: ALL STAGES PASS — boot, echo (typed + answered), #c/bintime advancing, ls/ps/cat sweep, cat missing-file message and status, #c/sysname unset, written and read back, DEL safety, the exit sweep, restart, pid-warning-absent, sysname-boot-line-absent, nic-bind, user-hooks-registered, no-unknown-device, no-unsupported-era"
+puts stderr "smoke-r9: ALL STAGES PASS — boot, echo (typed + answered), #c/bintime advancing, ls (bare and -l)/ps/cat sweep, cat missing-file message and status, #c/sysname unset, written and read back, DEL safety, the exit sweep, restart, pid-warning-absent, sysname-boot-line-absent, nic-bind, user-hooks-registered, no-unknown-device, no-unsupported-era"
 cleanup
 exit 0

@@ -339,6 +339,19 @@ foreach name {rc ls cat echo ps} {
 }
 puts stderr "smoke-r9-x64: stage ok — ls /bin subset (rc ls cat echo ps present)"
 
+# 3a-bis. ls -l /bin/rc — the Rust ls's long format (plan 11-04, CLI-06):
+#     the donor's mode string and the name.  The stat type field between
+#     them is a NUL byte on a devroot-backed file (research A7), so the
+#     anchors never span it and never anchor the line end.  Two-occurrence:
+#     the typed command echoes `bin/rc` first; the mode stage consumes
+#     through the output line's mode, and the name stage then reads that
+#     same line's name.
+send "ls -l /bin/rc\r"
+stage ls-long-mode {-rwxr-xr-x}
+stage ls-long-name {bin/rc}
+stage ls-long-prompt {% }
+puts stderr {smoke-r9-x64: stage ok — ls -l /bin/rc (the donor's mode string and name)}
+
 # 3b. ps — one line per LIVE process (devproc): at least 3 lines
 #     matching the pid-and-name shape ("glenda <pid> … <name>"), one
 #     of them rc.
@@ -611,6 +624,6 @@ if {[string first "cpurc: DONE" $cpuwhole] < 0} {
 }
 puts stderr "smoke-r9-x64: cpu post-pass ok — the bootconf line + DONE present whole-capture"
 
-puts stderr "smoke-r9-x64: ALL STAGES PASS — chain leg: boot, echo (typed + answered), empty-line safety, ls/ps/cat sweep, cat missing-file message and status, #c/sysname unset, written and read back, DEL safety, restart, pid-warning-absent, sysname-boot-line-absent, nic-bind; cpu-chain leg: §15 boot with the bootconf append, the hostfwd pair observed host-side (17010 + 5670), the cpurc ladder in order (PAIR-OK, ETHER-OK, KEYFS-OK, AUTHSRV-LISTEN, FACTOTUM-OK, LISTEN-17010, DONE), the post-cpurc prompt, zero FAIL, zero panic, zero desktop font-line markers"
+puts stderr "smoke-r9-x64: ALL STAGES PASS — chain leg: boot, echo (typed + answered), empty-line safety, ls (bare and -l)/ps/cat sweep, cat missing-file message and status, #c/sysname unset, written and read back, DEL safety, restart, pid-warning-absent, sysname-boot-line-absent, nic-bind; cpu-chain leg: §15 boot with the bootconf append, the hostfwd pair observed host-side (17010 + 5670), the cpurc ladder in order (PAIR-OK, ETHER-OK, KEYFS-OK, AUTHSRV-LISTEN, FACTOTUM-OK, LISTEN-17010, DONE), the post-cpurc prompt, zero FAIL, zero panic, zero desktop font-line markers"
 cleanup
 exit 0
