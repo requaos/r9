@@ -17,6 +17,7 @@ tools/r9-toolchain/
 ├── README.md
 ├── STAGE0-SELFHOST.md             stage-0 self-hosting recipe + upstream checklist
 ├── scripts/
+│   ├── audit_licenses.py            Cargo.lock licence/NOTICE auditor
 │   └── check_selfhost_readiness.sh  runnable SELF-01/SELF-02 prerequisite check
 ├── specs/
 │   ├── README.md                  target-spec audit, gap table, linker audit,
@@ -84,7 +85,16 @@ sh tools/r9-toolchain/tests/cross_check.sh --build-rhello --build-apex
 # stage-0 SELF-01/SELF-02 prerequisites (target specs, rust-lld,
 # libstd_r9, APEX C/C++)
 sh tools/r9-toolchain/scripts/check_selfhost_readiness.sh
+
+# licence/NOTICE audit over every Cargo.lock and Cargo.toml in the repo
+python3 tools/r9-toolchain/scripts/audit_licenses.py
 ```
+
+`audit_licenses.py` verifies every published `.crate` archive's sha256
+against `Cargo.lock`, records its licence and NOTICE files, refuses an
+elected copyleft/MPL-2.0 licence, and checks that
+`THIRD_PARTY_LICENSES.md` covers every crate.  `--write` regenerates the
+generated inventory block in that file.
 
 `STAGE0-SELFHOST.md` is the recipe those checks support: the pinned
 targets, the `rust-lld` link, the Clang/APEX C/C++ link, and the exact
