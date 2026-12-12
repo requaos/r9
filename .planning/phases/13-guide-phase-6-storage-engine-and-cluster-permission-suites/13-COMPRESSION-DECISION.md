@@ -6,9 +6,11 @@ recorded below; the licensing obligation is D-23.
 **Date:** 2026-12-12. **Toolchain:** the repo's pin, `nightly-2026-01-30`
 (rustc 1.95.0-nightly (842bd5be2 2026-01-29), cargo 1.95.0-nightly
 (efcd9f586 2026-01-23), from nix `rust-default-1.95.0-nightly-2026-01-30`).
-**Scope of this task:** a survey and this record. `venti/Cargo.toml`,
-`Cargo.lock`, every source file, `port/` and the arch trees are untouched;
-all probes ran in a scratch workspace outside the repo.
+**Scope:** Task 1 was the survey and this record, with `venti/Cargo.toml`,
+`Cargo.lock`, every source file, `port/` and the arch trees untouched and
+every probe in a scratch workspace outside the repo.  The owner's decision
+below then added the dependency in Task 2; §5's exact line is now in
+`venti/Cargo.toml` and the lock.
 
 ## The owner's directive, quoted
 
@@ -72,7 +74,7 @@ byte acquires a codec — or is recorded as still meaning `COMPRESS_NONE`.
 **The plan's working assumption is refuted by this survey.** 13-05's
 checkpoint context says "no pure-Rust no_std Zstd encoder may exist at the
 pinned toolchain". It does: two independent pure-Rust, no_std-capable Zstd
-encoders build for *both* none-elf targets on the pinned toolchain (§4). The
+encoders build for *both* none-elf targets on the pinned toolchain (§6). The
 owner's options are therefore real, not a choice forced by scarcity.
 
 ## How the survey was run
