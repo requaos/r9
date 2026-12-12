@@ -1,0 +1,14 @@
+[package]
+name = "r9-elfcheck"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "r9_elfcheck"
+
+[[bin]]
+name = "r9-elfcheck"
+path = "src/main.rs"
+
+[workspace]
