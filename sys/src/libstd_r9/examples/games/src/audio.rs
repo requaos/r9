@@ -2,13 +2,15 @@
 //! library model behind Harvey's `mp3dec`, `mp3enc` and `music/jukebox`.
 //!
 //! The decoder half parses MPEG-1/2/2.5 Layer I–III frame headers, walks
-//! the frames of a stream (skipping ID3v2 tags) and writes the PCM the
-//! device expects.  Layer III synthesis itself is out of scope here; the
-//! bridge writes silence at the frame's true rate and length, so a sink
-//! observes correct timing and format.  The encoder writes valid MPEG-1
-//! Layer III frames around silence.
+//! the frames of a stream (skipping ID3v2 tags), and hands each frame to
+//! `nanomp3` for real PCM synthesis.  Frames the decoder cannot use are
+//! still accounted for at their true duration, so a sink observes the
+//! stream's timing even while the decoder resynchronises.  The encoder
+//! writes valid MPEG-1 Layer III frames around silence.
 
 use std::io::{self, Write};
+
+use nanomp3::{Decoder, MAX_SAMPLES_PER_FRAME};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Version {
@@ -29,13 +31,15 @@ pub struct Mp3Header {
     pub samples: u32,
 }
 
-const BITRATES_V1_L1: [u32; 15] = [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448];
-const BITRATES_V1_L2: [u32; 15] = [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384];
+const BITRATES_V1_L1: [u32; 15] =
+    [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448];
+const BITRATES_V1_L2: [u32; 15] =
+    [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384];
 const BITRATES_V1_L3: [u32; 15] =
     [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
-const BITRATES_V2_L1: [u32; 15] = [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256];
-const BITRATES_V2_L23: [u32; 15] =
-    [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+const BITRATES_V2_L1: [u32; 15] =
+    [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256];
+const BITRATES_V2_L23: [u32; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
 
 const RATES_V1: [u32; 3] = [44100, 48000, 32000];
 const RATES_V2: [u32; 3] = [22050, 24000, 16000];
@@ -200,27 +204,61 @@ impl PcmSink for AudioDevice {
     }
 }
 
-/// Walk the stream, writing silence of the right format and length to
-/// `sink`.
+/// Walk the stream, decoding every frame to signed 16-bit little-endian
+/// PCM.  A frame the decoder rejects still costs its header's duration of
+/// silence, so resynchronisation never shifts the stream's timing.
 pub fn decode_to_pcm<S: PcmSink>(data: &[u8], sink: &mut S) -> io::Result<StreamInfo> {
     let mut info = StreamInfo::default();
-    let silence = vec![0u8; 4096];
-    for (_, header) in frames(data) {
-        if info.frames == 0 {
-            info.sample_rate = header.sample_rate;
-            info.channels = header.channels;
+    let mut rest = &data[skip_id3(data)..];
+    let mut decoder = Decoder::new();
+    let mut pcm = [0i16; MAX_SAMPLES_PER_FRAME];
+    let mut bytes = Vec::with_capacity(MAX_SAMPLES_PER_FRAME * 2);
+    while !rest.is_empty() {
+        let header = Mp3Header::parse(rest);
+        let (consumed, result) = decoder.decode(rest, &mut pcm);
+        if consumed == 0 {
+            break;
         }
-        let mut left = header.pcm_bytes();
-        while left > 0 {
-            let take = left.min(silence.len());
-            sink.write_pcm(&silence[..take])?;
-            left -= take;
+        rest = &rest[consumed..];
+        match result {
+            Ok(frame) => {
+                let channels = frame.channels.num() as usize;
+                if info.frames == 0 {
+                    info.sample_rate = frame.sample_rate;
+                    info.channels = channels as u8;
+                }
+                let samples = frame.samples_produced * channels;
+                write_samples(sink, &pcm[..samples], &mut bytes)?;
+                info.frames += 1;
+                info.samples += frame.samples_produced as u64;
+                info.bytes += (samples * 2) as u64;
+            }
+            Err(_) => {
+                let Some(header) = header else { continue };
+                if info.frames == 0 {
+                    info.sample_rate = header.sample_rate;
+                    info.channels = header.channels;
+                }
+                let silent = header.pcm_bytes();
+                bytes.clear();
+                bytes.resize(silent, 0);
+                sink.write_pcm(&bytes)?;
+                info.frames += 1;
+                info.samples += header.samples as u64;
+                info.bytes += silent as u64;
+            }
         }
-        info.frames += 1;
-        info.samples += header.samples as u64;
-        info.bytes += header.pcm_bytes() as u64;
     }
     Ok(info)
+}
+
+fn write_samples<S: PcmSink>(sink: &mut S, samples: &[i16], bytes: &mut Vec<u8>) -> io::Result<()> {
+    bytes.clear();
+    bytes.reserve(samples.len() * 2);
+    for sample in samples {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    sink.write_pcm(bytes)
 }
 
 /// Total play time of the frames in a stream.
@@ -315,9 +353,10 @@ impl Track {
         if path.is_empty() {
             return None;
         }
-        let title = fields.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or_else(|| {
-            path.rsplit('/').next().unwrap_or(path).trim_end_matches(".mp3")
-        });
+        let title =
+            fields.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or_else(|| {
+                path.rsplit('/').next().unwrap_or(path).trim_end_matches(".mp3")
+            });
         let artist = fields.get(2).map(|s| s.trim()).unwrap_or("").to_string();
         let album = fields.get(3).map(|s| s.trim()).unwrap_or("").to_string();
         let seconds = fields.get(4).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
@@ -426,8 +465,8 @@ impl Jukebox {
 #[cfg(test)]
 mod tests {
     use super::{
-        Jukebox, Mp3Header, PcmSink, Playlist, Version, decode_to_pcm, duration_ms,
-        encode_silence, frames, parse_wav, skip_id3, wav_to_mp3,
+        Jukebox, Mp3Header, PcmSink, Playlist, Version, decode_to_pcm, duration_ms, encode_silence,
+        frames, parse_wav, skip_id3, wav_to_mp3,
     };
 
     fn frame_header(byte: u8) -> Vec<u8> {
@@ -470,7 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn pcm_bridge_writes_silence_of_the_right_length() {
+    fn undecodable_frames_keep_their_timing() {
         let mut data = frame_header(0);
         data.extend_from_slice(&frame_header(0));
         let mut pcm = Vec::new();
@@ -483,6 +522,34 @@ mod tests {
         let mut sink = Vec::new();
         sink.write_pcm(&[1, 2, 3]).unwrap();
         assert_eq!(sink, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn decodes_real_layer_two_pcm() {
+        // ISO/IEC 11172-4 conformance bitstream, via minimp3's CC0 vectors.
+        let frame = include_bytes!("../tests/data/ILL2_samples.bit");
+        let mut data = frame.to_vec();
+        data.extend_from_slice(frame);
+        let mut pcm = Vec::new();
+        let info = decode_to_pcm(&data, &mut pcm).unwrap();
+        assert_eq!(info.sample_rate, 48000);
+        assert_eq!(info.channels, 2);
+        assert!(info.frames >= 1);
+        assert_eq!(pcm.len(), info.bytes as usize);
+        assert!(pcm.len() >= 4608);
+        assert!(pcm.chunks_exact(2).any(|sample| sample != [0, 0]));
+    }
+
+    #[test]
+    fn decodes_real_layer_three_pcm() {
+        let data = include_bytes!("../tests/data/ILL2_layer3.bit");
+        let mut pcm = Vec::new();
+        let info = decode_to_pcm(data, &mut pcm).unwrap();
+        assert_eq!(info.sample_rate, 48000);
+        assert_eq!(info.channels, 2);
+        assert_eq!(info.frames, 10);
+        assert_eq!(pcm.len(), 46080);
+        assert!(pcm.chunks_exact(2).any(|sample| sample != [0, 0]));
     }
 
     #[test]
