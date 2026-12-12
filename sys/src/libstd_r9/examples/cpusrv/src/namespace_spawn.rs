@@ -5,6 +5,30 @@
 /// The largest `exec(2)` argument cpusrv will pass inline.
 pub const EXEC_ARG_LIMIT: usize = 96;
 
+/// The isolated child's `rfork` flags: `RFNAMEG | RFENVG | RFNOTEG | RFNOLEGACY`.
+///
+/// The child gets a fresh name space and environment, its own note group and
+/// the legacy-channel lockout; `RFFDG` is deliberately the caller's choice so
+/// the bridge can hand it exactly the `#|` descriptors it must inherit.
+pub const SESSION_RFORK_FLAGS: u32 = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 15);
+
+/// The bit positions above, named for diagnostics and assertions.
+pub const RFNAMEG: u32 = 1 << 0;
+pub const RFENVG: u32 = 1 << 1;
+pub const RFNOTEG: u32 = 1 << 3;
+pub const RFNOLEGACY: u32 = 1 << 15;
+
+/// Enter the isolated session's name space and note group in the child.
+///
+/// The actual `rfork(RFPROC)` happens at the caller's safe fork seam; this
+/// helper applies the remaining flags through `std::os::r9`'s safe wrapper.
+#[cfg(target_os = "r9")]
+#[allow(unexpected_cfgs)]
+pub fn enter_isolated_session() -> std::io::Result<()> {
+    use std::os::r9::Rfork;
+    std::os::r9::rfork_self(Rfork::RFNAMEG | Rfork::RFENVG | Rfork::RFNOTEG | Rfork::RFNOLEGACY)
+}
+
 /// A staged session script.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionScript {
@@ -73,5 +97,14 @@ mod tests {
         let script = session_script(1, "rio").unwrap();
         assert!(script.path.len() <= EXEC_ARG_LIMIT);
         assert!(script.text.lines().all(|l| l.split_whitespace().all(|a| a.len() <= 96)));
+    }
+
+    #[test]
+    fn isolated_session_keeps_the_legacy_lockout() {
+        assert_eq!(SESSION_RFORK_FLAGS, RFNAMEG | RFENVG | RFNOTEG | RFNOLEGACY);
+        assert_ne!(SESSION_RFORK_FLAGS & RFNOLEGACY, 0);
+        assert_ne!(SESSION_RFORK_FLAGS & RFNAMEG, 0);
+        assert_ne!(SESSION_RFORK_FLAGS & RFENVG, 0);
+        assert_ne!(SESSION_RFORK_FLAGS & RFNOTEG, 0);
     }
 }
