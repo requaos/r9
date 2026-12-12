@@ -6,7 +6,7 @@
 use std::vec::Vec;
 
 use venti::VentiError;
-use venti::blockdev::{BlockDevice, MemDevice};
+use venti::blockdev::{BlockDevice, MemDevice, SparseDevice};
 use venti::format;
 use venti::index::{FLOOR_SLOTS, HEAD_BYTES_FLOOR, MIN_BUDGET_BYTES};
 use venti::plan::{CACHE_FLOOR, PlanError, SizingPlan, store_blocks};
@@ -109,6 +109,55 @@ fn a_forty_mib_budget_holds_the_sixteen_mib_head_floor() {
         "the index takes its own minimum and the cache yields"
     );
     assert!(plan.fits());
+}
+
+#[test]
+fn one_store_opens_under_two_budgets_with_different_sizes() {
+    let mut dev = SparseDevice::new(300 * TIB);
+    format::format(&mut dev).expect("the 300 TiB store formats");
+    let (store, small) =
+        VentiStore::open_heap(dev, OpenOptions { budget_bytes: 64 * MIB, sizing: None })
+            .expect("the 64 MiB budget opens");
+    assert_eq!(small.sizing.budget_bytes, 64 * MIB, "the built plan names its budget");
+    let dev = store.into_device();
+    let (_store, large) =
+        VentiStore::open_heap(dev, OpenOptions { budget_bytes: 256 * MIB, sizing: None })
+            .expect("the 256 MiB budget opens");
+    assert_ne!(small.sizing.index.slots, large.sizing.index.slots, "the head counts differ");
+    assert_ne!(
+        small.sizing.index.capacity, large.sizing.index.capacity,
+        "the entry capacities differ"
+    );
+    assert!(small.sizing.fits() && large.sizing.fits(), "both plans fit their budgets");
+}
+
+#[test]
+fn the_open_path_names_no_fixed_slot_count_and_no_static_structure() {
+    fn core(source: &'static str) -> &'static str {
+        source.split("#[cfg(test)]").next().expect("a core half")
+    }
+    let sources = [
+        core(include_str!("../src/plan.rs")),
+        core(include_str!("../src/store.rs")),
+        core(include_str!("../src/index.rs")),
+    ];
+    for source in sources {
+        assert!(!source.contains("const VENTI_INDEX_SLOTS"), "no boot-image slot constant");
+        assert!(!source.contains("8_388_608"), "no literal head count");
+        assert!(!source.contains("16_777_216"), "no arena-sized head count");
+        for line in source.lines() {
+            let line = line.trim_start();
+            assert!(
+                !line.starts_with("static ") && !line.starts_with("pub static "),
+                "no static structure in the open path: {line}"
+            );
+        }
+    }
+    assert!(
+        core(include_str!("../src/index.rs"))
+            .contains("HEAD_BYTES_FLOOR / core::mem::size_of::<AtomicU16>()"),
+        "the floor is derived from the head bytes, not a slot literal"
+    );
 }
 
 #[test]

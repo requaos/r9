@@ -396,6 +396,58 @@ Read in `main` at `d5ebd72`:
   that matters: the old blocks are empty by the time the plan is built, and
   their bytes are trimmed in the same pass.
 
+**Plan 13-07's numbering:** the plan names its three decisions D-26 to
+D-28; 13-06 had already taken D-26, so they are recorded as D-27 to D-29
+(13-08's D-29 to D-31 therefore shift by one).
+
+- **D-27 (2026-12-12, taken in plan 13-07): one budget, three shares.**
+  `SizingPlan::for_store(store_bytes, arena_shift, budget_bytes)` divides
+  the caller's explicit budget.  The index gets `budget / 2`, but never less
+  than its own 32 MiB minimum (the 16 MiB two-byte-head floor plus a 64-bank
+  pool; `plan_index`'s floor and rule are 13-02's and are unchanged).  The
+  Fossil cache gets `max(1 MiB, budget / 8)`, reduced toward 1 MiB if the
+  parts would otherwise exceed the budget; GC's presence gets one arena's
+  bitmap, `max(1 MiB, 2^arena_shift / 8)` — 2 MiB at the default shift 24 —
+  and 1 MiB is reserved.  The cache yields first; the index and the presence
+  are never reduced, and a plan never clamps silently.  The store's block
+  count, from `Geometry::new`'s one formula, sets the index's want, not a
+  boot-image constant.  A 40 MiB budget therefore opens with the 16 MiB
+  head floor and a 5 MiB cache: the plan's phrase "a 20 MiB index share"
+  cannot reach the floor under `plan_index`'s half-the-budget head cap, so
+  the index's minimum is honoured and the cache yields.  `mount_report()`
+  prints the store, index, cache and presence lines in the shapes 13-08 and
+  13-09 grep, plus the index's `rule` verbatim.
+- **D-28 (2026-12-12, taken in plan 13-07): fail closed.**  `OpenOptions`
+  requires `budget_bytes` and carries an optional `SizingPlan`; `open` builds
+  the plan when absent and refuses a plan whose store size, block count or
+  arena shift differs (`PlanMismatch`), never re-planning silently.  A budget
+  below the structures' floors is `NoMemory { needed, budget, structure }`.
+  `OpenReport` carries the plan, and the caller prints it (the `ventitest`
+  program in 13-08/13-09).  `Fs::open_with(plan)` sets the store and the
+  cache from the plan; `Fs::open` keeps the 13-03 options for tests but rides
+  the same plan, so the existing test budgets moved from 32 MiB to 64 MiB
+  (the index's 32 MiB minimum plus 2 MiB presence, 1 MiB cache and 1 MiB
+  reserve).
+- **D-29 (2026-12-12, taken in plan 13-07): the host sparse-file proof.**
+  `venti/tests/scale.rs` formats a 300 TiB `FileDevice` — a `create_new`
+  temp file truncated to `329,853,488,332,800` bytes — and asserts
+  `Geometry::block_count = 4,955,731,456 > u32::MAX`; puts five interleaved
+  blocks so five tags live in five super-blocks at addresses past 4 GiB;
+  reopens and reads them all back, asserting the replay is five slabs and
+  not the store's billions; asserts the last block's tag address is past
+  4 GiB; and asserts the file allocated 65,536 bytes after the format and
+  409,600 bytes after the blocks and the reopen (this worktree's APFS,
+  94–97 ms in the plan's runs).  The `FileDevice`'s `Drop` removes the path
+  and the test asserts its absence.  The in-guest leg (13-08/13-09) repeats
+  the proof over `#S`.
+- **STOR-10's kernel-heap half is deferred (2026-12-12, plan 13-07).**  The
+  engine is a userland library here and there is no kernel mount in these
+  plans, so "the kernel heap's use does not grow with the store's block
+  count" cannot be measured.  This plan proves the rule, the budget, the
+  two-size report and the userland heap; the kernel-mount leg belongs to the
+  later plan that mounts the engine in the kernel (with STOR-13's engine
+  half).  STOR-10 must not be read as fully met.
+
 
 ## The donor
 
