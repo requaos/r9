@@ -1,0 +1,6 @@
+//! `r9term`'s pure protocol core: QR enrollment and the `r9cpu` bootstrap.
+
+#![forbid(unsafe_code)]
+
+pub mod handshake;
+pub mod qr_enroll;

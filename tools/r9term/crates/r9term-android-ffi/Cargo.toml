@@ -1,0 +1,11 @@
+[package]
+name = "r9term-android-ffi"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rqrr = { version = "0.8", default-features = false }
+
+[dev-dependencies]
+domctl = { path = "../../../../sys/src/libstd_r9/examples/domctl" }

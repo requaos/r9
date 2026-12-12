@@ -32,14 +32,34 @@ use crate::Result;
 /// The Rust programs' tree, a workspace of its own for each.
 pub const EXAMPLES: &str = "sys/src/libstd_r9/examples";
 
+/// The `tools/r9term/` workspace's crate directory.
+pub const TRACK_M_ROOT: &str = "tools/r9term/crates";
+
 /// The crates whose pure core the leg tests, one command each.
-pub const USER_CORES: &[&str] =
-    &["cmdlib", "rhello", "wc", "r9-9p", "factotum", "domctl", "enrollsrv"];
+pub const USER_CORES: &[&str] = &[
+    "cmdlib",
+    "rhello",
+    "wc",
+    "r9-9p",
+    "factotum",
+    "domctl",
+    "enrollsrv",
+    "cpusrv",
+];
+
+/// Track M's Rust crates, each in the `tools/r9term/` workspace.
+pub const TRACK_M_CORES: &[&str] = &[
+    "r9term-proto",
+    "r9term-draw",
+    "r9term-vfs",
+    "r9term-android-ffi",
+];
 
 /// The cores with a portable shell (`src/main.rs`), built for the host:
-/// libraries (`cmdlib`, `r9-9p`) have none, and r9-only shells (`factotum`,
-/// which uses `std::os::r9`) build for r9 via `cargo xtask std`.
-pub const USER_SHELLS: &[&str] = &["rhello", "wc", "domctl", "enrollsrv"];
+/// libraries (`cmdlib`, `r9-9p`, the `r9term-*` crates) have none, and
+/// r9-only shells (`factotum`, which uses `std::os::r9`) build for r9 via
+/// `cargo xtask std`.
+pub const USER_SHELLS: &[&str] = &["rhello", "wc", "domctl", "enrollsrv", "cpusrv"];
 
 /// What one core's unit tests may take by the test harness's own clock,
 /// in seconds (compilation is not in it).
@@ -94,9 +114,9 @@ pub fn target_dir(workspace: &Path) -> PathBuf {
 /// The commands the leg runs (a pure function: no environment, no spawn):
 /// a core's tests, then its shell if it has one, a core at a time.
 pub fn command_specs(cargo: &Path, workspace: &Path) -> Vec<CommandSpec> {
-    let mut specs = Vec::with_capacity(USER_CORES.len() + USER_SHELLS.len());
-    let mut leg = |core: &'static str, args: &[&str], kind| {
-        let manifest = workspace.join(EXAMPLES).join(core).join("Cargo.toml");
+    let mut specs =
+        Vec::with_capacity(USER_CORES.len() + TRACK_M_CORES.len() + USER_SHELLS.len());
+    let mut leg = |manifest: PathBuf, core: &'static str, args: &[&str], kind| {
         let mut args = args.iter().map(|a| (*a).to_string()).collect::<Vec<_>>();
         args.extend([
             "--manifest-path".to_string(),
@@ -107,10 +127,28 @@ pub fn command_specs(cargo: &Path, workspace: &Path) -> Vec<CommandSpec> {
         specs.push(CommandSpec { program: cargo.to_path_buf(), args, core, kind });
     };
     for core in USER_CORES {
-        leg(core, &["test", "--lib"], Kind::Tests);
+        leg(
+            workspace.join(EXAMPLES).join(core).join("Cargo.toml"),
+            core,
+            &["test", "--lib"],
+            Kind::Tests,
+        );
         if USER_SHELLS.contains(core) {
-            leg(core, &["build", "--bin", core], Kind::Shell);
+            leg(
+                workspace.join(EXAMPLES).join(core).join("Cargo.toml"),
+                core,
+                &["build", "--bin", core],
+                Kind::Shell,
+            );
         }
+    }
+    for core in TRACK_M_CORES {
+        leg(
+            workspace.join(TRACK_M_ROOT).join(core).join("Cargo.toml"),
+            core,
+            &["test", "--lib"],
+            Kind::Tests,
+        );
     }
     specs
 }
@@ -122,20 +160,23 @@ pub fn command_specs(cargo: &Path, workspace: &Path) -> Vec<CommandSpec> {
 /// runs (T-04-51).  A core needs its manifest and its `src/lib.rs`; a
 /// shell, its `src/main.rs`.
 pub fn preflight(workspace: &Path) -> Result<()> {
-    for core in USER_CORES {
-        let dir = workspace.join(EXAMPLES).join(core);
-        let mut wanted = vec!["Cargo.toml", "src/lib.rs"];
-        if USER_SHELLS.contains(core) {
-            wanted.push("src/main.rs");
-        }
-        for rel in wanted {
-            let path = dir.join(rel);
-            if !path.exists() {
-                return Err(format!(
-                    "test-user: listed core {core} is missing {rel} at {}",
-                    path.display()
-                )
-                .into());
+    let roots = [(EXAMPLES, USER_CORES), (TRACK_M_ROOT, TRACK_M_CORES)];
+    for (root, cores) in roots {
+        for core in cores {
+            let dir = workspace.join(root).join(core);
+            let mut wanted = vec!["Cargo.toml", "src/lib.rs"];
+            if USER_SHELLS.contains(core) {
+                wanted.push("src/main.rs");
+            }
+            for rel in wanted {
+                let path = dir.join(rel);
+                if !path.exists() {
+                    return Err(format!(
+                        "test-user: listed core {core} is missing {rel} at {}",
+                        path.display()
+                    )
+                    .into());
+                }
             }
         }
     }
@@ -287,13 +328,17 @@ mod tests {
         let specs = command_specs(cargo, ws);
         assert_eq!(
             specs.len(),
-            USER_CORES.len() + USER_SHELLS.len(),
+            USER_CORES.len() + USER_SHELLS.len() + TRACK_M_CORES.len(),
             "a command a core and a shell: {specs:?}"
         );
         assert!(specs.len() >= 3, "the two pilots and the port at least: {USER_CORES:?}");
         for spec in &specs {
             assert_eq!(spec.program, PathBuf::from(cargo), "every spec runs the cargo it is given");
-            assert!(USER_CORES.contains(&spec.core), "{} is a listed core", spec.core);
+            assert!(
+                USER_CORES.contains(&spec.core) || TRACK_M_CORES.contains(&spec.core),
+                "{} is a listed core",
+                spec.core
+            );
             if spec.kind == Kind::Shell {
                 assert!(
                     USER_SHELLS.contains(&spec.core),
@@ -301,8 +346,13 @@ mod tests {
                     spec.core
                 );
             }
-            let manifest =
-                ws.join(EXAMPLES).join(spec.core).join("Cargo.toml").display().to_string();
+            let manifest = if USER_CORES.contains(&spec.core) {
+                ws.join(EXAMPLES).join(spec.core).join("Cargo.toml")
+            } else {
+                ws.join(TRACK_M_ROOT).join(spec.core).join("Cargo.toml")
+            }
+            .display()
+            .to_string();
             assert_eq!(
                 &spec.args[spec.args.len() - 4..],
                 [
@@ -336,9 +386,14 @@ mod tests {
     fn testuser_lists_the_pilots() {
         assert_eq!(
             USER_CORES,
-            &["cmdlib", "rhello", "wc", "r9-9p", "factotum", "domctl", "enrollsrv"][..]
+            &["cmdlib", "rhello", "wc", "r9-9p", "factotum", "domctl", "enrollsrv", "cpusrv"][..]
         );
-        assert_eq!(USER_SHELLS, &["rhello", "wc", "domctl", "enrollsrv"][..]);
+        assert_eq!(USER_SHELLS, &["rhello", "wc", "domctl", "enrollsrv", "cpusrv"][..]);
+        assert_eq!(
+            TRACK_M_CORES,
+            &["r9term-proto", "r9term-draw", "r9term-vfs", "r9term-android-ffi"][..]
+        );
+        assert_eq!(TRACK_M_ROOT, "tools/r9term/crates");
         assert_eq!(EXAMPLES, "sys/src/libstd_r9/examples");
         assert_eq!(target_dir(Path::new("/w")), PathBuf::from("/w/target/test-user"));
     }
@@ -353,17 +408,21 @@ mod tests {
                 write(&dir, &format!("{EXAMPLES}/{core}/src/main.rs"));
             }
         }
+        for core in TRACK_M_CORES {
+            write(&dir, &format!("{TRACK_M_ROOT}/{core}/Cargo.toml"));
+            write(&dir, &format!("{TRACK_M_ROOT}/{core}/src/lib.rs"));
+        }
         preflight(&dir).expect("every listed core present must pass");
 
-        let gone = USER_CORES[0];
-        fs::remove_file(dir.join(EXAMPLES).join(gone).join("src").join("lib.rs")).unwrap();
+        let gone = TRACK_M_CORES[0];
+        fs::remove_file(dir.join(TRACK_M_ROOT).join(gone).join("src").join("lib.rs")).unwrap();
         let err = preflight(&dir).expect_err("a core without its core must be refused").to_string();
         assert!(err.starts_with("test-user:"), "carries the test-user prefix: {err}");
         assert!(err.contains(gone), "names the core {gone}: {err}");
         assert!(err.contains("src/lib.rs"), "names what is missing: {err}");
+        write(&dir, &format!("{TRACK_M_ROOT}/{gone}/src/lib.rs"));
 
         // A shell's file: the library alone is never asked for one.
-        write(&dir, &format!("{EXAMPLES}/{gone}/src/lib.rs"));
         let shell = USER_SHELLS[0];
         fs::remove_file(dir.join(EXAMPLES).join(shell).join("src").join("main.rs")).unwrap();
         let err =
@@ -502,7 +561,7 @@ mod tests {
         let specs = command_specs(&cargo, Path::new("/w"));
         assert_eq!(
             specs.len(),
-            USER_CORES.len() + USER_SHELLS.len(),
+            USER_CORES.len() + USER_SHELLS.len() + TRACK_M_CORES.len(),
             "a spec a core and a shell: {specs:?}"
         );
         for spec in &specs {

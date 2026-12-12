@@ -1,0 +1,8 @@
+[package]
+name = "r9term-vfs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+r9term-draw = { path = "../r9term-draw" }
