@@ -1,0 +1,64 @@
+# gates/gpu — the Phase 14 live VirtIO-GPU graphics smoke
+
+The gate boots the kernel-only GPU profiles with a real modern
+`virtio-gpu-pci` (PCI `1af4:1050`) and no host display, then asserts the
+serial proof of `GFX-01`..`GFX-04`:
+
+| Marker | Requirement |
+|---|---|
+| `pci: virtio-gpu 1af4:1050 at` | the PCI walk found the modern device (`0x1010` is refused as transitional) |
+| `virtio-gpu: 1af4:1050 features offered … venus off (2D scanout)` | the `0|3|4` negotiation ran; the software device offers none and the 2D path is chosen |
+| `virtio-gpu: controlq 0 of 64 entries up` | `GpuQueue` over split virtqueue 0 (`controlq`), NO_INTERRUPT, polled |
+| `virtio-gpu: 2D scanout 256x256 bound (resource 1)` | `RESOURCE_CREATE_2D` + `RESOURCE_ATTACH_BACKING` + `SET_SCANOUT` |
+| `virtio-gpu: live backend published` | `port::devgpu` owns the backend; `#i`'s flush hook is installed |
+| `devgpu: #G clone ctx 1 ctl "… mode 2d display 1280x800"` | `#G/clone` attach and the ctl's `GET_DISPLAY_INFO` round trip |
+| `devdraw: #i client 1 screen 256x256 draw 64x64 flush ok` | `#i/new` → `data` `b`/`d`/`v` → the scanout `TRANSFER_TO_HOST_2D` + `RESOURCE_FLUSH` and the refresh rect |
+| `gpu: boot check PASS` | no panic/fault line |
+
+Run it inside `nix develop`:
+
+```sh
+nix develop --command gates/gpu/gpu-smoke.sh
+```
+
+* `aarch64` always runs: the `virtgpu` profile's ELF boots with
+  `-kernel` and the committed `virt-gicv2.dtb`; `R9_ACCEL=hvf` selects
+  the GICv3 shape.
+* `x86_64` needs the grub-mkrescue ISO channel, which only an
+  x86_64-linux host builds (`grub2`'s i386-pc modules).  On any other
+  host the q35 leg prints `GATE-VENUE: … skipped` and the aarch64 leg
+  remains the local evidence.  The script uses `R9_ISO_BUILDER` when
+  set, else `nix build .#iso-builder` on Linux.
+
+## GFX-05 (Venus capset 4, hardware triangle)
+
+`GFX-05`'s live leg needs a QEMU built with virglrenderer and the
+`virtio-gpu-gl-pci` device model, which advertises
+`VIRTIO_GPU_F_VIRGL | RESOURCE_BLOB | CONTEXT_INIT` and Venus capset 4.
+This repository's pinned QEMU has neither (`-device virtio-gpu-gl-pci`
+is not a valid device model), so the gate does not fake the leg.  On a
+host that has them:
+
+```sh
+R9_GPU_DEVICE=virtio-gpu-gl-pci nix develop --command gates/gpu/gpu-smoke.sh
+```
+
+The same markers are required with `venus on` and `mode venus`, plus the
+`GFX-05` triangle proof itself: a `SUBMIT_3D` stream through
+`#G/<ctx>/cmd` (Venus `vkCmdDraw` of three vertices into the bound
+window resource) whose fence retires and whose pixels appear in the rio
+window.  The host-side `port/src/virtio_gpu_tests.rs` pins the controlq
+order and the `VirtioGpuBackend` round trips (capset, display info,
+context/ctl, 2D scanout) over a mock `RingMem`, so the substrate under
+that leg is already gated.
+
+## Profiles
+
+* `aarch64/lib/config_virtgpu.toml` — `platform = "virt"`,
+  `dev = ["gpu"]`, `extra = ["-display","none","-device","virtio-gpu-pci"]`
+* `x86_64/lib/config_q35gpu.toml` — `platform = "q35"`, same dev set and
+  device token.
+
+Both are kernel-only (no `exec`/`bootchain` and no `[dist] module`), so
+the boot reaches the pre-unmask self-check and then the idle loop; the
+gate's `timeout` kill is the normal end of a passing run.

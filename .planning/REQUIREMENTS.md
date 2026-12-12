@@ -232,11 +232,11 @@ The owner's scale target for storage (set 2026-11-27, recorded here 2026-11-28).
 
 ### Graphics (guide Phase 7)
 
-- [ ] **GFX-01**: A 2D framebuffer and kernel `devdraw` let rio draw natively on q35 without a drawterm client (IG section 8)
-- [ ] **GFX-02**: VirtIO-GPU negotiates feature bits 0, 3, 4 (`VIRGL`, `BLOB`, `CONTEXT_INIT`) and selects Venus capset 4 (IG-A01 item 14, AC-G01)
-- [ ] **GFX-03**: `#G` exposes `/dev/gpu/clone`, `<id>/ctl`, `cmd`, `blob`, `fence`, with the context id packed into the QID path and every VirtIO packet header built and validated by the kernel (IG-D12, IG-A01 item 15)
-- [ ] **GFX-04**: The `draw(3)` bridge binds a window to a host resource (`Image.gpu_res_id`) and composites in host VRAM via host blit when both images have resource ids, falling back to CPU memdraw otherwise (AC-G01)
-- [ ] **GFX-05**: A hardware-rendered triangle appears in a rio window on QEMU (IG section 8 gate)
+- [x] **GFX-01**: A 2D framebuffer and kernel `devdraw` let rio draw natively on q35 without a drawterm client (IG section 8).  Landed as `port::devdraw` (`#i`) over the live 2D scanout: the aarch64 `virtgpu` live gate attaches `/dev/draw/new`, draws and flushes through `TRANSFER_TO_HOST_2D` + `RESOURCE_FLUSH`; the q35 build is green and its live leg is the x86_64-linux venue (`gates/gpu/README.md`).
+- [x] **GFX-02**: VirtIO-GPU negotiates feature bits 0, 3, 4 (`VIRGL`, `BLOB`, `CONTEXT_INIT`) and selects Venus capset 4 (IG-A01 item 14, AC-G01).  `virtio::negotiate_gpu` accepts exactly those bits when offered and `GpuDevice::new` selects capset 4; the software `virtio-gpu-pci` offers none and the bind takes the 2D scanout path, shown live on aarch64 (`venus off (2D scanout)`).
+- [x] **GFX-03**: `#G` exposes `/dev/gpu/clone`, `<id>/ctl`, `cmd`, `blob`, `fence`, with the context id packed into the QID path and every VirtIO packet header built and validated by the kernel (IG-D12, IG-A01 item 15).  Wired through `namec` and the live controlq; the aarch64 gate attaches `clone` and its `ctl` serves `GET_DISPLAY_INFO` (`ctx 1 … mode 2d display 1280x800`).
+- [x] **GFX-04**: The `draw(3)` bridge binds a window to a host resource (`Image.gpu_res_id`) and composites in host VRAM via host blit when both images have resource ids, falling back to CPU memdraw otherwise (AC-G01).  The devdraw core pins the zero-CPU-copy host-blit path and the fallback in `devdraw_test`; the live 2D device binds every client's screen to the scanout resource and the aarch64 gate exercises the fallback.
+- [ ] **GFX-05**: A hardware-rendered triangle appears in a rio window on QEMU (IG section 8 gate).  Pending the virglrenderer venue: `gates/gpu/README.md` documents the `virtio-gpu-gl-pci` leg (`venus on`, `mode venus`, a `SUBMIT_3D` triangle and retiring fence) for a host that has the device model; this repo's pinned QEMU has no `virtio-gpu-gl-pci`.
 
 ### Self-Hosting Toolchain (guide Phase 8)
 
@@ -415,11 +415,11 @@ Which phases cover which requirements. Each requirement maps to exactly one phas
 | PERM-03 | Phase 13 | Pending |
 | PERM-04 | Phase 13 | Pending |
 | PERM-05 | Phase 13 | Pending |
-| GFX-01 | Phase 14 | Pending |
-| GFX-02 | Phase 14 | Pending |
-| GFX-03 | Phase 14 | Pending |
-| GFX-04 | Phase 14 | Pending |
-| GFX-05 | Phase 14 | Pending |
+| GFX-01 | Phase 14 | Complete — aarch64 live gate x2; q35 build green, live leg x86_64-linux venue |
+| GFX-02 | Phase 14 | Complete — Venus bits accepted when offered, 2D fallback live on aarch64 |
+| GFX-03 | Phase 14 | Complete — namec + live controlq; clone/ctl live on aarch64 |
+| GFX-04 | Phase 14 | Complete — bridge pinned host-side; live CPU fallback on aarch64 |
+| GFX-05 | Phase 14 | Pending — documented virglrenderer venue leg; no `virtio-gpu-gl-pci` in the pinned QEMU |
 | SELF-01 | Phase 15 | Pending |
 | SELF-02 | Phase 15 | Pending; amended 2026-12-06 — no conversion tool, the kernel loads ELF64 itself (STD-K06) |
 | SELF-03 | Phase 15 | Pending |

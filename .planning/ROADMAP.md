@@ -412,8 +412,8 @@ Plans:
   2. VirtIO-GPU negotiates features 0, 3 and 4 and selects Venus capset 4, and `/dev/gpu/clone` yields a context whose `cmd`, `blob` and `fence` nodes work.
   3. Compositing two images that both have host resource ids stays in host VRAM through a host blit, and falls back to CPU memdraw otherwise.
   4. A hardware-rendered triangle appears in a rio window on QEMU.
-**Plans**: TBD
-**Open questions**: The `#G` QID path wording ("upper 24 bits") is governed by the formula `((ctx_id & 0xFFFFFF) << 8) | (node_type & 0xFF)`. Landing sites `kern/src/gpu.rs` and `port/src/devgpu.rs` do not exist at HEAD. Edits under `port/src` need owner approval.
+**Plans**: one plan, `14-01` — the live wiring (GFX-01..GFX-04; executed 2026-12-12 on branch `phase-14/live-gpu-wiring`, nothing pushed): `virtio::GpuQueue` + `VirtioGpuBackend` (synchronous controlq, NO_INTERRUPT polling), the modern `1af4:1050` PCI probe and 2D scanout bind on both architectures (`aarch64/lib/config_virtgpu.toml`, `x86_64/lib/config_q35gpu.toml`), `#G`/`#i` `namec` dispatch, the 5-argument `segattach` `"gpu"`/`"gpu-blob-<ctx>-<slot>"` class, and the `gates/gpu/` live smoke (aarch64 ×2 green; q35 build green, its live leg the x86_64-linux venue). GFX-05's `virtio-gpu-gl-pci` triangle remains for a virglrenderer host (`gates/gpu/README.md`); the pinned QEMU has no such device model.
+**Open questions**: The `#G` QID path wording ("upper 24 bits") is governed by the formula `((ctx_id & 0xFFFFFF) << 8) | (node_type & 0xFF)`. Edits under `port/src` need owner approval. The 2D fallback's scanout size is the gate's fixed 256×256 while the device's own mode is read through `GET_DISPLAY_INFO` (1280×800 under the pinned QEMU); a rio-sized scanout is the next phase's mode-set work. The Venus BLOB path needs the shared-memory BAR capability (`RESOURCE_MAP_BLOB`) that this wiring does not parse yet — host-mappable blobs are real shared segments but are not yet mapped into the device.
 
 ### v4.0 Self-Hosting and Harvey Retirement (Planned)
 
