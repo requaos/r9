@@ -1114,6 +1114,17 @@ EARLY
               export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
             '' bootR9RuntimeInputs}/bin/boot-r9-swap";
           };
+          # Phase 17 (MEM-25): the aarch64 authenticated Tier-2 swap gate
+          # — one 128 MiB raw virtio-blk disk attached through #c/swap,
+          # then `swapstress tier2` over the ChaCha20 + Keyed BLAKE3 tier.
+          boot-r9-swap-tier2 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-swap-tier2" ./nix/gates/swap-tier2.sh ''
+              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
+              export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
+              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+            '' bootR9RuntimeInputs}/bin/boot-r9-swap-tier2";
+          };
           # Phase 13 (plan 13-01, STOR-14): the aarch64 virtio-blk
           # persistence gate — `#S` over one pair of disks twice, QEMU
           # killed outright after each boot, driven through the boot
@@ -1407,6 +1418,18 @@ EARLY
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
               export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-swap-x64";
+          };
+          # Phase 17 (MEM-25): the x86_64 authenticated Tier-2 swap gate
+          # — one 128 MiB raw virtio-blk disk attached through #c/swap,
+          # then `swapstress tier2` over the ChaCha20 + Keyed BLAKE3 tier.
+          boot-r9-swap-tier2-x64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-swap-tier2-x64" ./nix/gates/swap-tier2-x64.sh ''
+              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
+              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
+              export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
+              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+            '' bootR9X64RuntimeInputs}/bin/boot-r9-swap-tier2-x64";
           };
           # Phase 13 (plan 13-01, STOR-14): the x86_64 virtio-blk
           # persistence gate — two boots over one pair of disk images
