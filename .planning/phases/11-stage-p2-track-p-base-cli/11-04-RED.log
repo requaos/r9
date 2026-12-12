@@ -1,0 +1,319 @@
+== 11-04 RED — Task 1: the ls host pins before the core ==
+== 2026-12-12T06:17:34Z — nix develop -c cargo test --lib --manifest-path sys/src/libstd_r9/examples/ls/Cargo.toml
+r9 devshell: rustc 1.95.0-nightly (842bd5be2 2026-01-29)
+QEMU emulator version 11.1.2
+apps: nix run .#build | nix run .#boot-virt | nix run .#default
+harvey supply: R9_HARVEY_DIR_ARM64=/nix/store/xv59xxmjf9d0q4lqfgiiv7p58x98l9cy-harvey-tree-arm64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_DIR_AMD64=/nix/store/24n9809l3fbciw0pv2iy72214bxkwzh3-harvey-tree-amd64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_REFERENCE_AMD64=/nix/store/bkikd62y4gg76aq512vmakjd15q0hisd-harvey-reference-amd64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_REFERENCE_ARM64=/nix/store/9v12xrgr6kflf5skgc1dcxjfmjjqqsix-harvey-reference-arm64-0 (lazy; realised on first use)
+   Compiling ls v0.1.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/sys/src/libstd_r9/examples/ls)
+warning: unused imports: `OsArgParser`, `cleanname_bytes`, and `quote_rc_bytes`
+  --> src/lib.rs:46:45
+   |
+46 |     DMAPPEND, DMAUTH, DMDIR, DMEXCL, DMTMP, OsArgParser, cleanname_bytes, quote_rc_bytes,
+   |                                             ^^^^^^^^^^^  ^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `Flags` is never constructed
+   --> src/lib.rs:118:8
+    |
+118 | struct Flags {
+    |        ^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: fields `stat`, `prefix`, and `name` are never read
+   --> src/lib.rs:138:5
+    |
+137 | struct Entry {
+    |        ----- fields in this struct
+138 |     stat: Stat,
+    |     ^^^^
+139 |     prefix: Option<Vec<u8>>,
+    |     ^^^^^^
+140 |     name: Vec<u8>,
+    |     ^^^^
+
+warning: struct `Widths` is never constructed
+   --> src/lib.rs:147:8
+    |
+147 | struct Widths {
+    |        ^^^^^^
+
+warning: function `Tflag_prints_t_for_tmp_and_dash_otherwise` should have a snake case name
+   --> src/lib.rs:631:8
+    |
+631 |     fn Tflag_prints_t_for_tmp_and_dash_otherwise() {
+    |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: convert the identifier to snake case: `tflag_prints_t_for_tmp_and_dash_otherwise`
+    |
+    = note: `#[warn(non_snake_case)]` (part of `#[warn(nonstandard_style)]`) on by default
+
+warning: function `names_are_quoted_with_needsrcquote_unless_Q` should have a snake case name
+   --> src/lib.rs:657:8
+    |
+657 |     fn names_are_quoted_with_needsrcquote_unless_Q() {
+    |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: convert the identifier to snake case: `names_are_quoted_with_needsrcquote_unless_q`
+
+warning: `ls` (lib test) generated 6 warnings (run `cargo fix --lib -p ls --tests` to apply 1 suggestion)
+    Finished `test` profile [optimized] target(s) in 0.64s
+     Running unittests src/lib.rs (sys/src/libstd_r9/examples/ls/target/debug/deps/ls-9968c9a61d661b9a)
+
+running 35 tests
+test tests::every_donor_flag_parses_alone_and_in_combination ... FAILED
+test tests::dirmodefmt_covers_the_donors_eleven_columns ... FAILED
+test tests::a_directory_that_cannot_be_read_is_errors ... FAILED
+test tests::a_directory_argument_lists_its_contents_under_its_name ... FAILED
+test tests::an_unknown_letter_is_the_usage_line_and_usage ... FAILED
+test tests::dflag_prints_the_directory_itself ... FAILED
+test tests::files_and_directories_sort_by_prefix_then_name ... FAILED
+test tests::a_write_failure_is_returned ... FAILED
+test tests::a_missing_argument_is_errors_and_the_rest_still_print ... FAILED
+test tests::a_cleaned_directory_argument_is_the_prefix ... FAILED
+test tests::Tflag_prints_t_for_tmp_and_dash_otherwise ... FAILED
+test tests::fflag_appends_the_kind ... FAILED
+test tests::a_file_argument_prints_itself_and_its_dirname ... FAILED
+test tests::dflag_with_long_format_prints_the_directory_record ... FAILED
+test tests::names_are_quoted_with_needsrcquote_unless_Q ... FAILED
+test tests::mflag_brackets_and_pads_the_muid ... FAILED
+test tests::malloc_fail_is_the_donors_message_and_status ... FAILED
+test tests::lm_prints_the_muid_before_the_long_fields ... FAILED
+test tests::nflag_keeps_the_read_order_and_rflag_reverses_the_sort ... FAILED
+test tests::no_arguments_list_the_current_directory ... FAILED
+test tests::operands_are_bytes_not_utf8 ... FAILED
+test tests::qflag_prints_the_qid_triple ... FAILED
+test tests::rlt_reverses_the_long_time_order ... FAILED
+test tests::sflag_prints_kibibytes ... FAILED
+test tests::sq_prints_the_size_then_the_qid ... FAILED
+test tests::tflag_sorts_latest_first ... FAILED
+test tests::the_long_line_is_the_donors_field_for_field ... FAILED
+test tests::the_quote_set_is_needsrcquotes ... FAILED
+test tests::the_time_is_short_inside_the_donors_window ... FAILED
+test tests::the_time_prints_the_donors_calendar ... FAILED
+test tests::the_type_word_is_printed_as_a_rune ... FAILED
+test tests::the_widths_carry_across_groups ... FAILED
+test tests::the_widths_span_the_group ... FAILED
+test tests::two_identical_names_are_both_printed ... FAILED
+test tests::utime_selects_the_atime_in_the_long_line ... FAILED
+
+failures:
+
+---- tests::every_donor_flag_parses_alone_and_in_combination stdout ----
+
+thread 'tests::every_donor_flag_parses_alone_and_in_combination' (97253817) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::dirmodefmt_covers_the_donors_eleven_columns stdout ----
+
+thread 'tests::dirmodefmt_covers_the_donors_eleven_columns' (97253816) panicked at src/lib.rs:182:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::a_directory_that_cannot_be_read_is_errors stdout ----
+
+thread 'tests::a_directory_that_cannot_be_read_is_errors' (97253809) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::a_directory_argument_lists_its_contents_under_its_name stdout ----
+
+thread 'tests::a_directory_argument_lists_its_contents_under_its_name' (97253808) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::an_unknown_letter_is_the_usage_line_and_usage stdout ----
+
+thread 'tests::an_unknown_letter_is_the_usage_line_and_usage' (97253813) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::dflag_prints_the_directory_itself stdout ----
+
+thread 'tests::dflag_prints_the_directory_itself' (97253814) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::files_and_directories_sort_by_prefix_then_name stdout ----
+
+thread 'tests::files_and_directories_sort_by_prefix_then_name' (97253819) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::a_write_failure_is_returned stdout ----
+
+thread 'tests::a_write_failure_is_returned' (97253812) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::a_missing_argument_is_errors_and_the_rest_still_print stdout ----
+
+thread 'tests::a_missing_argument_is_errors_and_the_rest_still_print' (97253811) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::a_cleaned_directory_argument_is_the_prefix stdout ----
+
+thread 'tests::a_cleaned_directory_argument_is_the_prefix' (97253807) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::Tflag_prints_t_for_tmp_and_dash_otherwise stdout ----
+
+thread 'tests::Tflag_prints_t_for_tmp_and_dash_otherwise' (97253806) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::fflag_appends_the_kind stdout ----
+
+thread 'tests::fflag_appends_the_kind' (97253818) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::a_file_argument_prints_itself_and_its_dirname stdout ----
+
+thread 'tests::a_file_argument_prints_itself_and_its_dirname' (97253810) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::dflag_with_long_format_prints_the_directory_record stdout ----
+
+thread 'tests::dflag_with_long_format_prints_the_directory_record' (97253815) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::names_are_quoted_with_needsrcquote_unless_Q stdout ----
+
+thread 'tests::names_are_quoted_with_needsrcquote_unless_Q' (97253823) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::mflag_brackets_and_pads_the_muid stdout ----
+
+thread 'tests::mflag_brackets_and_pads_the_muid' (97253822) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::malloc_fail_is_the_donors_message_and_status stdout ----
+
+thread 'tests::malloc_fail_is_the_donors_message_and_status' (97253821) panicked at src/lib.rs:188:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::lm_prints_the_muid_before_the_long_fields stdout ----
+
+thread 'tests::lm_prints_the_muid_before_the_long_fields' (97253820) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::nflag_keeps_the_read_order_and_rflag_reverses_the_sort stdout ----
+
+thread 'tests::nflag_keeps_the_read_order_and_rflag_reverses_the_sort' (97253824) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::no_arguments_list_the_current_directory stdout ----
+
+thread 'tests::no_arguments_list_the_current_directory' (97253825) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::operands_are_bytes_not_utf8 stdout ----
+
+thread 'tests::operands_are_bytes_not_utf8' (97253826) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::qflag_prints_the_qid_triple stdout ----
+
+thread 'tests::qflag_prints_the_qid_triple' (97253827) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::rlt_reverses_the_long_time_order stdout ----
+
+thread 'tests::rlt_reverses_the_long_time_order' (97253828) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::sflag_prints_kibibytes stdout ----
+
+thread 'tests::sflag_prints_kibibytes' (97253829) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::sq_prints_the_size_then_the_qid stdout ----
+
+thread 'tests::sq_prints_the_size_then_the_qid' (97253830) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::tflag_sorts_latest_first stdout ----
+
+thread 'tests::tflag_sorts_latest_first' (97253831) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::the_long_line_is_the_donors_field_for_field stdout ----
+
+thread 'tests::the_long_line_is_the_donors_field_for_field' (97253832) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::the_quote_set_is_needsrcquotes stdout ----
+
+thread 'tests::the_quote_set_is_needsrcquotes' (97253833) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::the_time_is_short_inside_the_donors_window stdout ----
+
+thread 'tests::the_time_is_short_inside_the_donors_window' (97253834) panicked at src/lib.rs:176:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::the_time_prints_the_donors_calendar stdout ----
+
+thread 'tests::the_time_prints_the_donors_calendar' (97253835) panicked at src/lib.rs:176:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::the_type_word_is_printed_as_a_rune stdout ----
+
+thread 'tests::the_type_word_is_printed_as_a_rune' (97253836) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::the_widths_carry_across_groups stdout ----
+
+thread 'tests::the_widths_carry_across_groups' (97253837) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::the_widths_span_the_group stdout ----
+
+thread 'tests::the_widths_span_the_group' (97253838) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::two_identical_names_are_both_printed stdout ----
+
+thread 'tests::two_identical_names_are_both_printed' (97253839) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+---- tests::utime_selects_the_atime_in_the_long_line stdout ----
+
+thread 'tests::utime_selects_the_atime_in_the_long_line' (97253840) panicked at src/lib.rs:169:5:
+not implemented: the core is written after its pins fail (11-04 RED)
+
+
+failures:
+    tests::Tflag_prints_t_for_tmp_and_dash_otherwise
+    tests::a_cleaned_directory_argument_is_the_prefix
+    tests::a_directory_argument_lists_its_contents_under_its_name
+    tests::a_directory_that_cannot_be_read_is_errors
+    tests::a_file_argument_prints_itself_and_its_dirname
+    tests::a_missing_argument_is_errors_and_the_rest_still_print
+    tests::a_write_failure_is_returned
+    tests::an_unknown_letter_is_the_usage_line_and_usage
+    tests::dflag_prints_the_directory_itself
+    tests::dflag_with_long_format_prints_the_directory_record
+    tests::dirmodefmt_covers_the_donors_eleven_columns
+    tests::every_donor_flag_parses_alone_and_in_combination
+    tests::fflag_appends_the_kind
+    tests::files_and_directories_sort_by_prefix_then_name
+    tests::lm_prints_the_muid_before_the_long_fields
+    tests::malloc_fail_is_the_donors_message_and_status
+    tests::mflag_brackets_and_pads_the_muid
+    tests::names_are_quoted_with_needsrcquote_unless_Q
+    tests::nflag_keeps_the_read_order_and_rflag_reverses_the_sort
+    tests::no_arguments_list_the_current_directory
+    tests::operands_are_bytes_not_utf8
+    tests::qflag_prints_the_qid_triple
+    tests::rlt_reverses_the_long_time_order
+    tests::sflag_prints_kibibytes
+    tests::sq_prints_the_size_then_the_qid
+    tests::tflag_sorts_latest_first
+    tests::the_long_line_is_the_donors_field_for_field
+    tests::the_quote_set_is_needsrcquotes
+    tests::the_time_is_short_inside_the_donors_window
+    tests::the_time_prints_the_donors_calendar
+    tests::the_type_word_is_printed_as_a_rune
+    tests::the_widths_carry_across_groups
+    tests::the_widths_span_the_group
+    tests::two_identical_names_are_both_printed
+    tests::utime_selects_the_atime_in_the_long_line
+
+test result: FAILED. 0 passed; 35 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--lib`
+== exit status: 101

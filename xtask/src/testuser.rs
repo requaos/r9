@@ -44,6 +44,11 @@ pub const CAT: &str = "cat";
 /// `std::os::r9::exit`, so `USER_SHELLS` does not build it for the host.
 pub const ECHO: &str = "echo";
 
+/// The third leaf (plan 11-04): like `cat` and `echo`, its shell reads
+/// r9's stat(5) records and exits through `std::os::r9::exit`, so
+/// `USER_SHELLS` does not build it for the host.
+pub const LS: &str = "ls";
+
 /// The crates whose pure core the leg tests, one command each.
 pub const USER_CORES: &[&str] = &[
     "cmdlib",
@@ -51,6 +56,7 @@ pub const USER_CORES: &[&str] = &[
     "wc",
     CAT,
     ECHO,
+    LS,
     "r9-9p",
     "factotum",
     "domctl",
@@ -386,7 +392,7 @@ mod tests {
                     assert_eq!(&shell.args[..3], ["build", "--bin", core], "{core}: its shell")
                 }
                 None => assert!(
-                    ["cmdlib", "r9-9p", "factotum"].contains(core) || [CAT, ECHO].contains(core),
+                    ["cmdlib", "r9-9p", "factotum"].contains(core) || [CAT, ECHO, LS].contains(core),
                     "{core}: a library alone or r9-only shell has no host shell"
                 ),
             }
@@ -405,6 +411,7 @@ mod tests {
                 "wc",
                 CAT,
                 ECHO,
+                LS,
                 "r9-9p",
                 "factotum",
                 "domctl",
