@@ -1976,7 +1976,7 @@ uartpl011 (tree-wide: no driver touches io.rs directly anymore).  The
 
 | File + identifier | Kind | Justification |
 |---|---|---|
-| aarch64/trap.rs `init` (vbar_el1), `unmask_irq` (DAIFClr), `trap_unsafe` (the trap.S entry ABI), `trap`'s 2 wfi blocks, `current_sp` (05-22's mov-from-sp) | block ×5 + extern ×1 | the trap-vector interface: asm entry/exit, vector-base install, IRQ mask, clean-halt parks, the secondary sched-stack seed read.  trap.S byte-untouched (gate-diffed); the extern is `unsafe extern trap_return` |
+| aarch64/trap.rs `init` (vbar_el1), `unmask_irq` (DAIFClr), `trap_unsafe` (the trap.S entry ABI), `trap`'s 2 wfi blocks, `current_sp` (05-22's mov-from-sp) | block ×5 + extern ×1 | the trap-vector interface: asm entry/exit, vector-base install, IRQ mask, clean-halt parks, the secondary sched-stack seed read.  trap.S gate-diffed (WINDOWS #70 adds `resume_el0_notes_exec` — see the delta section); the extern is `unsafe extern trap_return` |
 | aarch64/swtch.rs `unsafe extern swtch` | extern ×1 | the context-switch ABI (swtch.S) |
 | aarch64/vm.rs `PhysPage4K::clear`; `next_mut` ×2; `init_empty_root_page_table` (fn+block); `ttbr0_el1`/`ttbr1_el1`; `switch` (fn+block); `invalidate_all_tlb_entries` (fn+block); `write_entry`; `write_recursive_entry` | fn ×3, block ×9 | page-table machinery: TTBR/TLB/barrier asm, volatile hardware-visible entry writes, recursive-mapping resolution.  The MMU floor |
 | aarch64/kmem.rs extern block + 10 link-sym fns | extern ×1, block ×10 | kernel.ld boundary symbols — only the zero-sized markers' addresses are read (never contents) |
@@ -2094,7 +2094,7 @@ pre_mmu/vminit.rs (isb + tlbi in the MMU-enable), main.rs (the boot entry's
 global_asm!(l.S) only).  Everything formerly ad-hoc — fault.rs's cache
 sequence + park, proc.rs's sched idle arm, syscall.rs's all-exited halt,
 main.rs's brk/wfi/ctr — now calls those primitives.  trap.S/swtch.S/l.S
-remain byte-untouched (the gate's diff check).
+remain byte-untouched (the gate's diff check), except WINDOWS #70's `resume_el0_notes_exec` SP-handoff symbol (see the delta section).
 
 ## Descopes
 
@@ -2137,3 +2137,21 @@ no tracked file's block or unsafe-fn count moves.
   two, both arches in `perfbench`) and switch `segattach` to it; they
   are programs outside the overlay and the kernel counts, and each new
   block is under a `# Safety` section.
+
+## WINDOWS #70 delta — note-pending EL0 resume (2026-12-12)
+
+The aarch64 scheduler's note-delivery trampoline adds three production unsafe
+sites and one assembly symbol; no other tracked file's counts move.
+
+| File + identifier | Kind | Wrapper / invariant |
+|---|---|---|
+| `aarch64/src/proc.rs` `sched_loop`'s `Resume::ReturnWithNotes` arm | block ×1 | calls trap.S's `resume_el0_notes_exec` with the picked proc's live frame after `pick_next` claimed the proc's kstack token under `PROC_TABLE`; the lock is released, IRQs masked, and the scheduler stack is abandoned by the shim |
+| `aarch64/src/trap.rs` `resume_el0_with_notes` (fn + 2 blocks) | fn ×1, block ×2 | the trampoline's Rust half, entered on the proc's own kstack below the frame: `deliver_notes` (`&mut *frame`) then `trap_return`.  The fn is `#[unsafe(no_mangle)]` because trap.S branches to the symbol; its `# Safety` section states the kstack ownership.  The trap.S extern block gains one item (`resume_el0_notes_exec`), still one extern block |
+| `aarch64/src/trap.S` `resume_el0_notes_exec` | symbol ×1 | `mov sp, x0; b resume_el0_with_notes` — the two-instruction SP handoff from the scheduler stack to the proc's own kstack just below its frame; it never returns (the Rust half erets or swtches back to `sched_context`).  No memory operand; supersedes the "trap.S byte-untouched" note for this one symbol |
+
+aarch64 production totals move 196 → 199 blocks and 9 → 10 unsafe fns; the
+extern-block count stays 7.  Host tests add no unsafe: `pick_next_from` is
+driven over a private `RunQueues` with a table-resident mock.  The live
+in-guest check (`synctest`'s `first_run` module) is a userland example outside
+the audited crates; its two naked syscall stubs and note-handler stub each
+carry a `# Safety` section.

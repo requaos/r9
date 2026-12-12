@@ -2988,8 +2988,10 @@ fn release_left_proc() {
 }
 
 /// How the sched loop resumes the picked proc: swtch into its saved kernel
-/// context (blocked mid-syscall) or trap_return into its frame (everything
-/// else).  Raw pointers escape the PROC_TABLE guard by design — the lock is
+/// context (blocked mid-syscall), trap_return into its frame (everything
+/// else), or — when a note is queued for a non-blocked proc — through the
+/// proc's own kstack so the note boundary runs before EL0 (WINDOWS #70).
+/// Raw pointers escape the PROC_TABLE guard by design — the lock is
 /// never held across a swtch (the resumed proc's syscall handler may lock
 /// it), and what keeps them valid is the state they leave with: the proc
 /// was made `Running` with its kstack token under the lock (a stale queue
@@ -2999,6 +3001,7 @@ fn release_left_proc() {
 enum Resume {
     Switch(*mut swtch::Context),
     Return(*mut TrapFrame),
+    ReturnWithNotes(*mut TrapFrame),
 }
 
 /// The scheduler context — a per-CPU kernel-context switch target
@@ -3142,6 +3145,16 @@ fn sched_loop() -> ! {
             // under the lock just above); trap_return erets into it and
             // diverges.
             Some(Resume::Return(frame)) => unsafe { crate::trap::trap_return(frame) },
+            // SAFETY: frame names the picked proc's kstack-resident trap
+            // frame and the note trampoline (trap.S) moves SP onto that
+            // same kstack below the frame before running deliver_notes —
+            // never the scheduler stack.  pick_next installed
+            // cur_frame/cur_kstack and claimed the kstack token under the
+            // lock; PROC_TABLE is released here and IRQs stay masked, as
+            // at every other deliver_notes call site.
+            Some(Resume::ReturnWithNotes(frame)) => unsafe {
+                crate::trap::resume_el0_notes_exec(frame)
+            },
             None => {
                 #[cfg(dev_exec)]
                 {
@@ -3242,12 +3255,26 @@ pub(crate) fn dump_proc_states() {
 /// had (a proc that blocks via block() REMAINS the current proc while the
 /// sched loop runs, and its wake enqueues it — the pop finds it; the old
 /// skip-current scan bug of the cons read path has no analogue here).
+/// Run queues: the static table, or a host test's private copy so one
+/// test's enqueues never meet another's on the global queues (tests run
+/// in parallel).
 fn pick_next() -> Option<Resume> {
-    let my_cpu = port::smp::current_cpu_id();
-    let num = port::smp::num_online_cpus();
+    pick_next_from(&RUN_QUEUES, port::smp::current_cpu_id(), port::smp::num_online_cpus())
+}
+
+/// `pick_next`'s body, with this CPU's run queues and identity named:
+/// production passes `RUN_QUEUES`; the host tests pass a private queue
+/// (the global `RUN_QUEUES` is shared by parallel tests).  (The on_cpu
+/// skip arm's requeue still targets the global queue; a test never takes
+/// that arm.)
+fn pick_next_from(
+    queues: &port::sched::RunQueues<64>,
+    my_cpu: usize,
+    num: usize,
+) -> Option<Resume> {
     let mut first_skipped: Option<u64> = None;
     loop {
-        let pid = RUN_QUEUES.pop_or_steal(my_cpu, num)?;
+        let pid = queues.pop_or_steal(my_cpu, num)?;
         let node = LockNode::new();
         let mut table = PROC_TABLE.lock(&node);
         let Some(p) = table.procs.iter_mut().flatten().find(|q| q.pid == pid) else {
@@ -3300,9 +3327,14 @@ fn pick_next() -> Option<Resume> {
         }
         p.state = ProcState::Running;
         p.on_cpu.store(true, Ordering::Release);
-        set_current_proc(p);
-        write_curkstack(p.kstack_top);
-        write_curframe(p.frame);
+        // The per-CPU records trap.S reads.  A host test drives this
+        // decision without a TPIDR_EL1, so they are kernel-only.
+        #[cfg(not(test))]
+        {
+            set_current_proc(p);
+            write_curkstack(p.kstack_top);
+            write_curframe(p.frame);
+        }
         // Install: the proc's saved user FP/SIMD state goes live (every
         // path into the sched loop parked or dropped the previous one).
         crate::fpu::install(&mut p.fpsave);
@@ -3313,16 +3345,36 @@ fn pick_next() -> Option<Resume> {
         // The boot gates' preemption evidence: release_left_proc stored
         // the preempted proc's pid when it published this switch's
         // source.  PROC_TABLE → Console is the documented nesting order.
-        let from = crate::smp::this_cpu().sched_from.swap(0, Ordering::Relaxed);
+        let from = take_sched_from();
         if from != 0 {
             println!("sched: switch {from}->{}", p.pid);
         }
         return Some(if p.blocked_in_kernel {
             p.blocked_in_kernel = false;
             Resume::Switch(&mut p.context as *mut swtch::Context)
-        } else {
+        } else if p.note_queue.is_empty() || p.notified {
+            // The fast path: nothing to deliver — a bare trap_return.
             Resume::Return(p.frame)
+        } else {
+            // A note was posted while this proc was Ready and off-CPU
+            // (the fork child's first run, WINDOWS #70): deliver it on
+            // the proc's own kstack before EL0, not at the next tick,
+            // syscall or demand fault.
+            Resume::ReturnWithNotes(p.frame)
         });
+    }
+}
+
+/// The preemption source release_left_proc recorded for the switch marker
+/// (0 in a host test: there is no PerCpu).
+fn take_sched_from() -> u64 {
+    #[cfg(not(test))]
+    {
+        crate::smp::this_cpu().sched_from.swap(0, Ordering::Relaxed)
+    }
+    #[cfg(test)]
+    {
+        0
     }
 }
 
@@ -6819,5 +6871,83 @@ mod proc_info_tests {
         let node = LockNode::new();
         let mut table = PROC_TABLE.lock(&node);
         table.procs[usize::from(slot)] = None;
+    }
+}
+
+/// WINDOWS #70's scheduling decision: a picked `Ready` proc that is not
+/// blocked in the kernel resumes through the bare `trap_return` arm when
+/// it owes no note, and through the note trampoline (`ReturnWithNotes`)
+/// when a note was posted while it was off-CPU.  The host tests drive the
+/// real `pick_next_from` body over a private run queue (the global
+/// `RUN_QUEUES` is shared by parallel tests) and a table-resident mock.
+#[cfg(test)]
+mod sched_note_tests {
+    use super::{
+        LockNode, PROC_TABLE, ProcState, Resume, pick_next_from, post_note,
+        test_support::mock_in_table,
+    };
+    use crate::trap::TrapFrame;
+    use crate::vm::RootPageTable;
+
+    /// Make the mock schedulable: Ready, with the non-null EL0 frame and
+    /// root table every never-run child carries.  The frame is never
+    /// dereferenced here (the host switch is inert); its address is what
+    /// pick_next hands back.
+    fn ready_to_pick(slot: u16, pid: u64) -> *mut TrapFrame {
+        let frame = 0x1234_5000 as *mut TrapFrame;
+        let root = Box::leak(Box::new(RootPageTable::empty()));
+        let node = LockNode::new();
+        let mut table = PROC_TABLE.lock(&node);
+        let p = table.procs[usize::from(slot)]
+            .as_mut()
+            .filter(|p| p.pid == pid)
+            .expect("the mock is in its slot");
+        p.state = ProcState::Ready;
+        p.frame = frame;
+        p.root_table = root;
+        frame
+    }
+
+    /// Run the pick over `pid`'s own queue, then take the mock out again
+    /// (the test thread owns its FP slot — pick_next installed it).
+    fn pick_and_release(slot: u16, pid: u64) -> Option<Resume> {
+        let queues = port::sched::RunQueues::<64>::new();
+        queues.enqueue(0, pid, 1);
+        let picked = pick_next_from(&queues, 0, 1);
+        let node = LockNode::new();
+        let mut table = PROC_TABLE.lock(&node);
+        let taken = table.procs[usize::from(slot)].take();
+        drop(table);
+        if let Some(mut p) = taken {
+            crate::fpu::leave(&mut p.fpsave);
+        }
+        picked
+    }
+
+    #[test]
+    fn pick_next_returns_bare_return_without_notes() {
+        let (slot, pid) = mock_in_table("sched-note-fast");
+        let frame = ready_to_pick(slot, pid);
+        let picked = pick_and_release(slot, pid);
+        match picked {
+            Some(Resume::Return(got)) => assert_eq!(got, frame, "the bare arm restores the frame"),
+            Some(_) => panic!("a note-free Ready proc must take the bare trap_return path"),
+            None => panic!("the queued mock was not picked"),
+        }
+    }
+
+    #[test]
+    fn pick_next_returns_with_notes_when_a_ready_proc_has_one() {
+        let (slot, pid) = mock_in_table("sched-note-pending");
+        let frame = ready_to_pick(slot, pid);
+        post_note(pid, b"r9: note while ready").expect("a Ready proc takes a note");
+        let picked = pick_and_release(slot, pid);
+        match picked {
+            Some(Resume::ReturnWithNotes(got)) => {
+                assert_eq!(got, frame, "the note trampoline restores the same frame")
+            }
+            Some(_) => panic!("a note posted while Ready must take the note trampoline"),
+            None => panic!("the queued mock was not picked"),
+        }
     }
 }
