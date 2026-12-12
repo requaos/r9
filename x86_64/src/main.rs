@@ -55,6 +55,8 @@ mod swtch;
 mod swap_arch;
 #[allow(dead_code)]
 mod syscall;
+#[cfg(dev_vm)]
+mod vmm;
 
 extern crate alloc;
 
@@ -368,6 +370,16 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
         Err(msg) => println!("gpu: boot check FAIL: {msg}"),
     }
 
+    // The VirtIO-Sound bind (cfg(dev_audio)): four polled queues in the
+    // same pre-sti window; `#A/audiostat` is the gate's proof.
+    #[cfg(dev_audio)]
+    platform::pci::bind_virtio_sound();
+    #[cfg(dev_audio)]
+    match port::devaudio::boot_check() {
+        Ok(()) => println!("audio: boot check PASS"),
+        Err(msg) => println!("audio: boot check FAIL: {msg}"),
+    }
+
     // The VirtIO-console bind (Phase M.1, cfg(dev_vport)): the multiport
     // control queues and per-port data queues; the gate's #P/cc probe
     // follows, still in the pre-sti window (the queues poll).
@@ -377,6 +389,16 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
     match port::devvirtioport::cc_boot_check("x86_64", 2) {
         Ok(()) => println!("cc: boot check PASS"),
         Err(msg) => println!("cc: boot check FAIL: {msg}"),
+    }
+
+    // The hypervisor backend (cfg(dev_vm)): CPUID capability probe and the
+    // safe `#V` scaffolding, then the gate's clone proof.
+    #[cfg(dev_vm)]
+    crate::vmm::probe_and_publish();
+    #[cfg(dev_vm)]
+    match port::devvm::boot_check() {
+        Ok(()) => println!("vm: boot check PASS"),
+        Err(msg) => println!("vm: boot check FAIL: {msg}"),
     }
 
     // Unmask LAST (the Phase-3 hazard, x86 edition): sti happens here,

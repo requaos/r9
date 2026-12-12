@@ -1,0 +1,29 @@
+# The aarch64 VirtIO-Sound + hypervisor smoke profile: the kernel-only
+# venue `gates/audio/audio-smoke-a64.sh` boots.  `dev = ["audio", "vm"]`
+# compiles and serves `#A` and `#V`; the qemu `extra` tokens the gate
+# passes carry a modern `virtio-sound-pci` (1af4:1059) with no host audio
+# backend and no exec chain, so the boot reaches its pre-unmask #A/#V
+# self-checks and the idle loop.
+[build]
+target = "lib/aarch64-unknown-none-elf.json"
+buildflags = ["-Z", "build-std=core,alloc"]
+
+[link]
+script = 'aarch64/lib/kernel.ld'
+load-address = '0xffff800040080000'
+
+[config]
+platform = "virt"
+dev = ["audio", "vm"]
+
+[qemu]
+machine = "virt,gic-version=2"
+cpu = "cortex-a72"
+smp = 2
+memory = "1024M"
+accel = "tcg"
+dtb = "aarch64/lib/virt-gicv2.dtb"
+extra = ["-display", "none"]
+
+[dist]
+format = "elf"
