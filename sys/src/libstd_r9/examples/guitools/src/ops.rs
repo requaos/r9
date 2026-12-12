@@ -22,86 +22,13 @@ pub fn crop(image: &Image, x: i32, y: i32, w: i32, h: i32) -> Image {
 pub fn resample(image: &Image, width: u32, height: u32, filter: Filter) -> Image {
     let width = width.max(1);
     let height = height.max(1);
-    let mut out = Image::new(width, height);
-    let sx = image.width as f32 / width as f32;
-    let sy = image.height as f32 / height as f32;
-    for y in 0..height {
-        for x in 0..width {
-            let source_x = (x as f32 + 0.5) * sx - 0.5;
-            let source_y = (y as f32 + 0.5) * sy - 0.5;
-            let pixel = match filter {
-                Filter::Nearest => image.pixel(
-                    source_x.round().clamp(0.0, image.width as f32 - 1.0) as u32,
-                    source_y.round().clamp(0.0, image.height as f32 - 1.0) as u32,
-                ),
-                Filter::Bilinear => sample_bilinear(image, source_x, source_y),
-                Filter::Lanczos => sample_lanczos(image, source_x, source_y),
-            };
-            out.set(x, y, pixel);
-        }
-    }
-    out
-}
-
-fn sample_bilinear(image: &Image, x: f32, y: f32) -> Rgba {
-    let x0 = x.floor() as i32;
-    let y0 = y.floor() as i32;
-    let fx = x - x0 as f32;
-    let fy = y - y0 as f32;
-    let p = |dx: i32, dy: i32| {
-        let px = (x0 + dx).clamp(0, image.width as i32 - 1) as u32;
-        let py = (y0 + dy).clamp(0, image.height as i32 - 1) as u32;
-        image.pixel(px, py)
+    let filter = match filter {
+        Filter::Nearest => image::imageops::FilterType::Nearest,
+        Filter::Bilinear => image::imageops::FilterType::Triangle,
+        Filter::Lanczos => image::imageops::FilterType::Lanczos3,
     };
-    let top = p(0, 0).lerp(p(1, 0), fx);
-    let bottom = p(0, 1).lerp(p(1, 1), fx);
-    top.lerp(bottom, fy)
-}
-
-fn lanczos(x: f32) -> f32 {
-    if x.abs() < 1e-6 {
-        return 1.0;
-    }
-    if x.abs() >= 3.0 {
-        return 0.0;
-    }
-    let pix = std::f32::consts::PI * x;
-    3.0 * pix.sin() * (pix / 3.0).sin() / (pix * pix)
-}
-
-fn sample_lanczos(image: &Image, x: f32, y: f32) -> Rgba {
-    let x0 = x.floor() as i32;
-    let y0 = y.floor() as i32;
-    let mut r = 0.0f32;
-    let mut g = 0.0f32;
-    let mut b = 0.0f32;
-    let mut a = 0.0f32;
-    let mut total = 0.0f32;
-    for dy in -2..=3 {
-        for dx in -2..=3 {
-            let weight = lanczos(x - (x0 + dx) as f32) * lanczos(y - (y0 + dy) as f32);
-            if weight == 0.0 {
-                continue;
-            }
-            let px = (x0 + dx).clamp(0, image.width as i32 - 1) as u32;
-            let py = (y0 + dy).clamp(0, image.height as i32 - 1) as u32;
-            let pixel = image.pixel(px, py);
-            r += pixel.r as f32 * weight;
-            g += pixel.g as f32 * weight;
-            b += pixel.b as f32 * weight;
-            a += pixel.a as f32 * weight;
-            total += weight;
-        }
-    }
-    if total.abs() < 1e-6 {
-        return image.pixel(x.clamp(0.0, image.width as f32 - 1.0) as u32, y.clamp(0.0, image.height as f32 - 1.0) as u32);
-    }
-    Rgba::rgba(
-        (r / total).round().clamp(0.0, 255.0) as u8,
-        (g / total).round().clamp(0.0, 255.0) as u8,
-        (b / total).round().clamp(0.0, 255.0) as u8,
-        (a / total).round().clamp(0.0, 255.0) as u8,
-    )
+    let source = image.to_rgba_image();
+    Image::from_rgba_image(image::imageops::resize(&source, width, height, filter))
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -177,7 +104,13 @@ pub fn color_chart(width: i32, height: i32) -> Image {
         );
         image.fill_rect(x + 2, y + 2, cell_w - 4, cell_h - 4, color);
         use crate::canvas::Draw;
-        image.text(x + 4, y + cell_h - 12, name, 1, if color.luminance() > 128 { Rgba::BLACK } else { Rgba::WHITE });
+        image.text(
+            x + 4,
+            y + cell_h - 12,
+            name,
+            1,
+            if color.luminance() > 128 { Rgba::BLACK } else { Rgba::WHITE },
+        );
     }
     image
 }
@@ -187,7 +120,12 @@ pub fn getmap(image: &Image) -> Vec<Rgba> {
 }
 
 /// A contact sheet of thumbnails with captions, as `mug` produces.
-pub fn contact_sheet(entries: &[(String, Image)], cell_width: u32, cell_height: u32, cols: u32) -> Image {
+pub fn contact_sheet(
+    entries: &[(String, Image)],
+    cell_width: u32,
+    cell_height: u32,
+    cols: u32,
+) -> Image {
     use crate::canvas::Draw;
     let cols = cols.max(1);
     let rows = (entries.len() as u32).div_ceil(cols).max(1);
@@ -211,9 +149,7 @@ pub fn contact_sheet(entries: &[(String, Image)], cell_width: u32, cell_height: 
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Adjustment, Filter, color_chart, contact_sheet, crop, getmap, resample, tweak,
-    };
+    use super::{Adjustment, Filter, color_chart, contact_sheet, crop, getmap, resample, tweak};
     use crate::pixel::{Image, Rgba};
 
     fn gradient() -> Image {
@@ -265,12 +201,8 @@ mod tests {
     #[test]
     fn charts_and_sheets_are_rendered() {
         assert_eq!(color_chart(200, 120).width, 200);
-        let sheet = contact_sheet(
-            &[("one".into(), gradient()), ("two".into(), gradient())],
-            100,
-            80,
-            2,
-        );
+        let sheet =
+            contact_sheet(&[("one".into(), gradient()), ("two".into(), gradient())], 100, 80, 2);
         assert_eq_sheet(sheet);
         assert!(!getmap(&gradient()).is_empty());
     }

@@ -41,7 +41,7 @@ impl Format {
             Some(Format::Jpeg)
         } else if data.starts_with(b"BM") {
             Some(Format::Bmp)
-        } else if data.starts_with(b"P6") || data.starts_with(b"P3") {
+        } else if data.starts_with(b"P6") || data.starts_with(b"P3") || data.starts_with(b"P7") {
             Some(Format::Ppm)
         } else if data.len() >= 6
             && (data[..4] == [0, 0, 1, 0] || data[..4] == [0, 0, 2, 0])
@@ -163,9 +163,7 @@ pub fn decode_plan9(data: &[u8]) -> Result<Image, String> {
         for x in 0..width as usize {
             let at = (y * width as usize + x) * bytes_per_pixel;
             let pixel = match chan.as_str() {
-                "r8g8b8" | "bgr8" => {
-                    Rgba::new(body[at + 2], body[at + 1], body[at])
-                }
+                "r8g8b8" | "bgr8" => Rgba::new(body[at + 2], body[at + 1], body[at]),
                 "r8g8b8a8" => Rgba::rgba(body[at + 2], body[at + 1], body[at], body[at + 3]),
                 _ => {
                     let value = body[at];
@@ -224,7 +222,8 @@ pub fn encode_yuv420(image: &Image) -> Vec<u8> {
         for x in 0..w {
             let pixel = image.pixel(x as u32, y as u32);
             let (r, g, b) = (pixel.r as f32, pixel.g as f32, pixel.b as f32);
-            y_plane[y * w + x] = (0.299 * r + 0.587 * g + 0.114 * b).round().clamp(0.0, 255.0) as u8;
+            y_plane[y * w + x] =
+                (0.299 * r + 0.587 * g + 0.114 * b).round().clamp(0.0, 255.0) as u8;
             if x % 2 == 0 && y % 2 == 0 {
                 let index = (y / 2) * chroma_w + x / 2;
                 u_plane[index] = (-0.168_736 * r - 0.331_264 * g + 0.5 * b + 128.0)
@@ -397,7 +396,8 @@ mod tests {
 
     #[test]
     fn sniffing_identifies_the_wire_formats() {
-        for format in [Format::Ppm, Format::Bmp, Format::Tga, Format::Gif, Format::Png, Format::Ico] {
+        for format in [Format::Ppm, Format::Bmp, Format::Tga, Format::Gif, Format::Png, Format::Ico]
+        {
             let bytes = encode(&gradient(3, 3), format);
             assert_eq!(Format::sniff(&bytes), Some(format), "{format:?}");
         }

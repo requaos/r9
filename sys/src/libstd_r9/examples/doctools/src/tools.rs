@@ -177,8 +177,16 @@ fn htmlroff_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) 
 }
 
 fn tcs_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> Result<(), String> {
-    let from = flag_value(args, "-f").and_then(Charset::parse).unwrap_or(Charset::Utf8);
-    let to = flag_value(args, "-t").and_then(Charset::parse).unwrap_or(Charset::Utf8);
+    let from = match flag_value(args, "-f") {
+        Some(name) => Charset::parse(name)
+            .ok_or_else(|| format!("unknown character set {name}"))?,
+        None => Charset::Utf8,
+    };
+    let to = match flag_value(args, "-t") {
+        Some(name) => Charset::parse(name)
+            .ok_or_else(|| format!("unknown character set {name}"))?,
+        None => Charset::Utf8,
+    };
     let data = read_bytes(args, stdin)?;
     let text = decode(&data, from);
     write_output(args, stdout, &encode(&text, to))
