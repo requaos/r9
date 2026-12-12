@@ -9,12 +9,67 @@
 //! super-block and an arena of super-blocks ([`format::Geometry`]); and the
 //! index's 64-bit fold is only a hint ([`index::VentiTphtIndex`]).
 //!
-//! `no_std + alloc`, no `unsafe`, and the only dependencies are `crypto` and
+//! `no_std + alloc`, forbid-held, and the only dependencies are `crypto` and
 //! `ds` (D-08).
 
 extern crate alloc;
 
+use crate::blockdev::DevError;
+use crate::index::IndexError;
+use crate::tag::TagError;
+
+/// What a store operation can refuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VentiError {
+    /// The device refused a read, write or flush.
+    Device(DevError),
+    /// The image's header does not decode or does not fit its device.
+    BadHeader(&'static str),
+    /// A geometry the caller asked for is outside the format's bounds.
+    BadGeometry(&'static str),
+    /// The device is smaller than the format's floor.
+    TooSmall {
+        /// The smallest device the format accepts.
+        needed: u64,
+        /// The device offered.
+        device: u64,
+    },
+    /// Bytes from the device do not match the tag that names them.
+    Corrupt(&'static str),
+    /// No block is indexed at this score.
+    NotFound,
+    /// A block larger than one 64 KiB super-block.
+    BlockTooLarge,
+    /// Every data super-block is open: the store is full.
+    StoreFull,
+    /// The index refused the entry.
+    Index(IndexError),
+    /// A tag slab or record refused the read.
+    Tag(TagError),
+}
+
+impl From<DevError> for VentiError {
+    fn from(error: DevError) -> VentiError {
+        VentiError::Device(error)
+    }
+}
+
+impl From<IndexError> for VentiError {
+    fn from(error: IndexError) -> VentiError {
+        VentiError::Index(error)
+    }
+}
+
+impl From<TagError> for VentiError {
+    fn from(error: TagError) -> VentiError {
+        VentiError::Tag(error)
+    }
+}
+
 pub mod blockdev;
+pub mod compress;
+pub mod format;
 pub mod index;
 pub mod score;
+pub mod store;
 pub mod tag;

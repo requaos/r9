@@ -2,7 +2,7 @@
 //!
 //! Every byte the store reads or writes crosses this trait: `read_at`,
 //! `write_at` and `flush` over `u64` byte offsets and a `u64` size.  The core
-//! never names `std::fs`; the guest later supplies a `#S`-backed device and
+//! never reaches the host's file system; the guest later supplies a `#S`-backed device and
 //! the host tests supply the two alloc-only devices below.
 //!
 //! `SparseDevice` reports an arbitrary `u64` size and materialises only the

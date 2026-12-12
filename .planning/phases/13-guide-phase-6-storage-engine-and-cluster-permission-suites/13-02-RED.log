@@ -101,3 +101,77 @@ test result: FAILED. 6 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out
 Both the 2^33 block's tag address (8,796,093,088,704) and an ordinary
 64-bit offset are cut; STOR-08's past-32-bit proof catches it.
 
+## Task 3 — the store: geometry, super-blocks, tag slabs, dedup and reopen
+
+**Red (2026-12-12, the whole `store.rs` and `support/mod.rs` test files
+written, no `format`, `store` or `compress` module):**
+
+```
+$ nix develop -c cargo test -p venti --test store
+error[E0583]: file not found for module `compress`
+error[E0583]: file not found for module `format`
+error[E0583]: file not found for module `store`
+error: could not compile `venti` (lib) due to 3 previous errors
+```
+
+**Green:** `nix develop -c cargo test -p venti` — 33 passed, 0 failed
+(lib 2, `index` 8, `store` 14, `tag_codec` 9).
+
+### Mutation reds, each applied, run and caught
+
+**(a) Skip the dedup lookup** — `put` no longer asks the index before
+writing:
+
+```
+$ nix develop -c cargo test -p venti --test store identical_plaintext
+thread 'identical_plaintext_stores_once_and_the_second_put_writes_no_payload' panicked at venti/tests/store.rs:68:5:
+assertion `left == right` failed: the second put writes no payload
+  left: 2
+ right: 1
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 13 filtered out
+```
+
+The second put writes the payload again; T-13-05's counting device sees it.
+
+**(b) Drop the payload hash check** — `get` no longer re-hashes the
+plaintext:
+
+```
+$ nix develop -c cargo test -p venti --test store a_corrupt_payload
+thread 'a_corrupt_payload_is_refused_not_returned' panicked at venti/tests/store.rs:113:18:
+a payload that does not hash to its score must be Corrupt, got Ok([156, 111, 114, 114, 117, 112, 116, 32, 109, 101])
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 13 filtered out
+```
+
+A corrupted image is returned as bytes instead of refused: the failure
+T-13-04 and STOR-02's "refuses a payload that does not match its score"
+name.
+
+**(c) Swap the tag and data write order** — the tag is written before the
+payload it names:
+
+```
+$ nix develop -c cargo test -p venti --test store payload_then_tag
+thread 'payload_then_tag_then_header_and_only_a_new_super_block_moves_the_header' panicked at venti/tests/store.rs:182:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 13 filtered out
+```
+
+Line 182 is `assert!(payload_at < tag_at)`: the tag names bytes the device
+was not told about (D-13).
+
+**(d) Truncate `next_block` to `u32`** — the header writes
+`self.next_block as u32 as u64`:
+
+```
+$ nix develop -c cargo test -p venti --test store the_header_carries
+thread 'the_header_carries_next_block_and_the_roots_past_32_bits' panicked at venti/tests/store.rs:254:5:
+assertion `left == right` failed: next_block keeps its 64-bit width
+  left: 5
+ right: 4294967301
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 13 filtered out
+```
+
+A 300 TiB store's `next_block` legitimately passes 2^32; the header field
+width is a named part of STOR-08.
+
+

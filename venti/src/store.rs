@@ -1,0 +1,360 @@
+//! store — `VentiStore`: the append-only arena and the put/get/remove path
+//! with deduplication (STOR-07, D-12, D-13).
+//!
+//! A put scores the plaintext, returns the existing entry when the score is
+//! already indexed, otherwise writes the payload into the open super-block
+//! (opening and zeroing a new slab when it is full), flushes, writes the
+//! 64-byte tag, flushes, and rewrites the header when `next_block` moved.
+//! A tag never names bytes the device was not told about; crash consistency
+//! beyond that ordering is not claimed (D-13).
+//!
+//! `get` re-hashes the plaintext and refuses a payload that does not match
+//! its score (T-13-04); every size a corrupt tag names is bounded before an
+//! allocation (T-13-03).  `remove` clears the tag and drops the index entry;
+//! the payload bytes stay until GC (T-13-02, 13-06).
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use ds::tpht::store::TphtStore;
+
+use crate::VentiError;
+use crate::blockdev::BlockDevice;
+use crate::compress::{CompressLevel, Compressor, NoCompressor};
+use crate::format::{self, Geometry, Header};
+use crate::index::{IndexError, IndexPlan, Insert, VentiTphtIndex, WORDS, plan_index};
+use crate::score::{Score, score_of};
+use crate::tag::{
+    BLOCK_SIZE, BlockType, COMPRESS_NONE, TAG_ENTRY_SIZE, TAG_SLAB_SIZE, TAGS_PER_SLAB, TagEntry,
+    TagTable, tag_addr,
+};
+
+/// What a store is opened with.  `budget_bytes` is required — no default —
+/// so the mount line can set and print what sized the index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenOptions {
+    /// The index's memory budget in bytes.
+    pub budget_bytes: u64,
+}
+
+/// What an open found and what it built.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenReport {
+    /// The store's data super-blocks.
+    pub store_blocks: u64,
+    /// The index plan, including the rule that set each size.
+    pub index: IndexPlan,
+    /// Super-blocks whose tag slabs were replayed.
+    pub replay_blocks: u64,
+    /// The first super-block that has not been opened.
+    pub next_block: u64,
+}
+
+/// What a put did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PutOutcome {
+    /// The block's score.
+    pub score: Score,
+    /// The tag's address: the block's entry offset in the index.
+    pub entry_offset: u64,
+    /// Whether identical plaintext was already stored.
+    pub already_present: bool,
+}
+
+/// The super-block a put may still append to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OpenSuper {
+    block: u64,
+    /// Bytes used: the highest `offset + size` of its tags.
+    used: u32,
+    /// The next free tag slot.
+    slots: u32,
+}
+
+/// The content-addressed store over one `BlockDevice` and one index store.
+pub struct VentiStore<D: BlockDevice, S: TphtStore<WORDS>> {
+    dev: D,
+    geometry: Geometry,
+    header: Header,
+    index: VentiTphtIndex<S>,
+    open_super: Option<OpenSuper>,
+    compressor: NoCompressor,
+    scratch: Vec<u8>,
+    plan: IndexPlan,
+    replay_blocks: u64,
+}
+
+impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
+    /// Open a formatted device: plan the index, replay every tag slab below
+    /// `next_block`, and report what was built.
+    pub fn open(
+        dev: D,
+        options: OpenOptions,
+    ) -> Result<(VentiStore<D, S>, OpenReport), VentiError> {
+        let (geometry, header) = format::open(&dev)?;
+        let plan = plan_index(geometry.block_count, options.budget_bytes)?;
+        let index = VentiTphtIndex::new(plan.slots, plan.banks)?;
+        let replay_blocks = header.next_block;
+        let mut store = VentiStore {
+            dev,
+            geometry,
+            header,
+            index,
+            open_super: None,
+            compressor: NoCompressor,
+            scratch: vec![0u8; BLOCK_SIZE],
+            plan: plan.clone(),
+            replay_blocks,
+        };
+        store.replay()?;
+        let report = OpenReport {
+            store_blocks: geometry.block_count,
+            index: plan,
+            replay_blocks,
+            next_block: store.header.next_block,
+        };
+        Ok((store, report))
+    }
+
+    /// Replay the tag slabs below `next_block` into the index.
+    ///
+    /// A tag that does not decode, and a fold collision between two stored
+    /// blocks, refuse the open as `Corrupt`: a store with two names for one
+    /// entry must not be used.  `IndexFull` is named, never a silent skip.
+    fn replay(&mut self) -> Result<(), VentiError> {
+        let mut slab = [0u8; TAG_SLAB_SIZE];
+        for block in 0..self.header.next_block {
+            let base = self.geometry.tag_addr(block, 0).ok_or(VentiError::Corrupt("tag region"))?;
+            self.dev.read_at(base, &mut slab)?;
+            let table = TagTable::new(&mut slab)?;
+            let mut used = 0u32;
+            let mut slots = 0u32;
+            for slot in 0..TAGS_PER_SLAB as u8 {
+                if table.is_empty(slot).map_err(|_| VentiError::Corrupt("replayed tag"))? {
+                    continue;
+                }
+                let tag = table.entry(slot).map_err(|_| VentiError::Corrupt("replayed tag"))?;
+                let offset = tag_addr(self.geometry.tag_start, block, slot)
+                    .ok_or(VentiError::Corrupt("replayed tag address"))?;
+                match self.index.insert(&tag.blake3_tag, offset) {
+                    Ok(_) => {}
+                    Err(IndexError::IndexFull) => {
+                        return Err(VentiError::Corrupt("index full during replay"));
+                    }
+                    Err(IndexError::HintCollision) => {
+                        return Err(VentiError::Corrupt("fold collision during replay"));
+                    }
+                    Err(other) => return Err(VentiError::Index(other)),
+                }
+                used = used.max((tag.offset + tag.compressed_size) as u32);
+                slots = slots.max(slot as u32 + 1);
+            }
+            if block + 1 == self.header.next_block
+                && slots < TAGS_PER_SLAB as u32
+                && (used as usize) < BLOCK_SIZE
+            {
+                self.open_super = Some(OpenSuper { block, used, slots });
+            }
+        }
+        Ok(())
+    }
+
+    /// Store `plaintext` as a `block_type` block, deduplicating by score.
+    pub fn put(
+        &mut self,
+        block_type: BlockType,
+        plaintext: &[u8],
+    ) -> Result<PutOutcome, VentiError> {
+        if plaintext.len() > BLOCK_SIZE {
+            return Err(VentiError::BlockTooLarge);
+        }
+        let score = score_of(plaintext);
+        if let Some(entry_offset) = self.index.lookup(&score) {
+            return Ok(PutOutcome { score, entry_offset, already_present: true });
+        }
+
+        let (mut algo, mut len) =
+            self.compressor.compress(plaintext, CompressLevel::Three, &mut self.scratch);
+        if len >= plaintext.len() {
+            algo = COMPRESS_NONE;
+            len = plaintext.len();
+        }
+        if len > BLOCK_SIZE {
+            return Err(VentiError::BlockTooLarge);
+        }
+
+        let (block, slot, offset, opened) = self.reserve(len)?;
+        let payload_at = self
+            .geometry
+            .payload_addr(block, offset as u64)
+            .ok_or(VentiError::Corrupt("payload address"))?;
+        let data: &[u8] = if algo == COMPRESS_NONE { plaintext } else { &self.scratch[..len] };
+        self.dev.write_at(payload_at, data)?;
+        self.dev.flush()?;
+
+        let entry = TagEntry {
+            blake3_tag: score,
+            offset: offset as u64,
+            compressed_size: len as u64,
+            original_size: plaintext.len() as u64,
+            block_type: block_type as u8,
+            compression_algo: algo,
+            _reserved: [0; 6],
+        };
+        let mut tag_bytes = [0u8; TAG_ENTRY_SIZE];
+        entry.encode(&mut tag_bytes);
+        let tag_at =
+            self.geometry.tag_addr(block, slot as u8).ok_or(VentiError::Corrupt("tag address"))?;
+        self.dev.write_at(tag_at, &tag_bytes)?;
+        self.dev.flush()?;
+
+        if opened {
+            self.write_header()?;
+        }
+        self.open_super = Some(OpenSuper { block, used: offset + len as u32, slots: slot + 1 });
+
+        match self.index.insert(&score, tag_at) {
+            Ok(Insert::Inserted) => {
+                Ok(PutOutcome { score, entry_offset: tag_at, already_present: false })
+            }
+            Ok(Insert::AlreadyPresent(entry_offset)) => {
+                Ok(PutOutcome { score, entry_offset, already_present: true })
+            }
+            // The block is written but unindexed; the tag stays, and a later
+            // replay finds it (stated: this put reports the error).
+            Err(error) => Err(VentiError::Index(error)),
+        }
+    }
+
+    /// Reserve `len` bytes in the open super-block, or open a new one.
+    ///
+    /// A new super-block's 1 KiB slab is zeroed before its first tag, so a
+    /// tag slab a format pass never touched cannot replay as garbage.
+    fn reserve(&mut self, len: usize) -> Result<(u64, u32, u32, bool), VentiError> {
+        if let Some(open) = self.open_super
+            && open.used as usize + len <= BLOCK_SIZE
+            && open.slots < TAGS_PER_SLAB as u32
+        {
+            return Ok((open.block, open.slots, open.used, false));
+        }
+        let block = self.header.next_block;
+        if block >= self.geometry.block_count {
+            return Err(VentiError::StoreFull);
+        }
+        let slab_at = self.geometry.tag_addr(block, 0).ok_or(VentiError::Corrupt("tag region"))?;
+        let zeros = [0u8; TAG_SLAB_SIZE];
+        self.dev.write_at(slab_at, &zeros)?;
+        self.dev.flush()?;
+        self.header.next_block = block + 1;
+        Ok((block, 0, 0, true))
+    }
+
+    /// Read the block whose score is `score`, refusing corruption.
+    pub fn get(&self, score: &Score) -> Result<Vec<u8>, VentiError> {
+        let entry_offset = self.index.lookup(score).ok_or(VentiError::NotFound)?;
+        let (block, _slot) = self
+            .geometry
+            .block_slot_of_tag_addr(entry_offset)
+            .ok_or(VentiError::Corrupt("index names no tag slot"))?;
+        let mut tag_bytes = [0u8; TAG_ENTRY_SIZE];
+        self.dev.read_at(entry_offset, &mut tag_bytes)?;
+        let tag = TagEntry::decode(&tag_bytes).map_err(|_| VentiError::Corrupt("tag"))?;
+        if tag.blake3_tag != *score {
+            return Err(VentiError::Corrupt("tag names another score"));
+        }
+        let payload_at = self
+            .geometry
+            .payload_addr(block, tag.offset)
+            .ok_or(VentiError::Corrupt("payload address"))?;
+        let mut stored = vec![0u8; tag.compressed_size as usize];
+        self.dev.read_at(payload_at, &mut stored)?;
+        let plaintext = self.compressor.decompress(
+            tag.compression_algo,
+            &stored,
+            tag.original_size as usize,
+        )?;
+        if score_of(&plaintext) != *score {
+            return Err(VentiError::Corrupt("payload does not match its score"));
+        }
+        Ok(plaintext)
+    }
+
+    /// Remove `score`: clear its tag and drop its index entry.  The payload's
+    /// bytes remain until GC purges them (13-06).
+    pub fn remove(&mut self, score: &Score) -> Result<bool, VentiError> {
+        let Some(entry_offset) = self.index.remove(score) else {
+            return Ok(false);
+        };
+        let zeros = [0u8; TAG_ENTRY_SIZE];
+        self.dev.write_at(entry_offset, &zeros)?;
+        self.dev.flush()?;
+        Ok(true)
+    }
+
+    /// Store Fossil's filesystem root in the header.
+    pub fn set_user_root(&mut self, root: &Score) -> Result<(), VentiError> {
+        self.header.user_root = Some(*root);
+        self.write_header()
+    }
+
+    /// Store the snapshot table's root in the header.
+    pub fn set_aux_root(&mut self, root: &Score) -> Result<(), VentiError> {
+        self.header.aux_root = Some(*root);
+        self.write_header()
+    }
+
+    /// Fossil's filesystem root, if one was stored.
+    pub fn user_root(&self) -> Option<Score> {
+        self.header.user_root
+    }
+
+    /// The snapshot table's root, if one was stored.
+    pub fn aux_root(&self) -> Option<Score> {
+        self.header.aux_root
+    }
+
+    /// The store's geometry.
+    pub fn geometry(&self) -> &Geometry {
+        &self.geometry
+    }
+
+    /// The store's header.
+    pub fn header(&self) -> &Header {
+        &self.header
+    }
+
+    /// What the open found and built.
+    pub fn report(&self) -> OpenReport {
+        OpenReport {
+            store_blocks: self.geometry.block_count,
+            index: self.plan.clone(),
+            replay_blocks: self.replay_blocks,
+            next_block: self.header.next_block,
+        }
+    }
+
+    /// The device, for a test's corruption or inspection.
+    pub fn into_device(self) -> D {
+        self.dev
+    }
+
+    fn write_header(&mut self) -> Result<(), VentiError> {
+        let mut bytes = [0u8; format::HEADER_SIZE];
+        self.header.encode(&mut bytes);
+        self.dev.write_at(0, &bytes)?;
+        self.dev.flush()?;
+        Ok(())
+    }
+}
+
+/// The host and userland constructor: a store over a `BoxedStore` index.
+#[cfg(feature = "heap")]
+impl<D: BlockDevice> VentiStore<D, ds::tpht::store::BoxedStore<WORDS>> {
+    /// Open a formatted device with a heap-backed index.
+    pub fn open_heap(
+        dev: D,
+        options: OpenOptions,
+    ) -> Result<(VentiStore<D, ds::tpht::store::BoxedStore<WORDS>>, OpenReport), VentiError> {
+        VentiStore::open(dev, options)
+    }
+}

@@ -9,7 +9,7 @@
 //! `13-CONTEXT.md`, not built.
 //!
 //! The codec is explicit little-endian reads and writes, never a pointer
-//! cast: the crate forbids `unsafe`, and every decoded field is
+//! cast: the crate holds the forbid attribute, and every decoded field is
 //! bounds-checked before a caller can allocate from it (T-13-01, T-13-03).
 
 /// The data super-block size: 64 KiB, sixteen 4 KiB pages.
@@ -115,7 +115,7 @@ impl TagEntry {
         out[48..56].copy_from_slice(&self.original_size.to_le_bytes());
         out[56] = self.block_type;
         out[57] = self.compression_algo;
-        out[58..64].copy_from_slice(&self._reserved);
+        out[58..64].fill(0);
     }
 
     /// Decode and validate a 64-byte record.
@@ -259,7 +259,7 @@ pub fn block_slot_of_tag_addr(tag_start: u64, addr: u64) -> Option<(u64, u8)> {
     let delta = addr.checked_sub(tag_start)?;
     let block = delta / TAG_SLAB_SIZE as u64;
     let within = delta % TAG_SLAB_SIZE as u64;
-    if within % TAG_ENTRY_SIZE as u64 != 0 {
+    if !within.is_multiple_of(TAG_ENTRY_SIZE as u64) {
         return None;
     }
     Some((block, (within / TAG_ENTRY_SIZE as u64) as u8))

@@ -179,6 +179,24 @@ Read in `main` at `d5ebd72`:
   is in `IndexPlan`, and the capacity limit — an in-memory index cannot
   cover 300 TiB, so `put` returns `IndexFull` at the named capacity — is
   stated there and put to the owner).
+- **D-12 (2026-12-11, taken in plan 13-02): the on-disk geometry.**  A
+  4 KiB header at offset 0 (magic `R9VENTI1`, version 1, block size,
+  `arena_shift`, `block_count`, `tag_start = 64 KiB`, `arena_start`,
+  `next_block`, and a BLAKE3 checksum over the whole 4 KiB with the checksum
+  field zeroed); 64 KiB of zero padding so the tag region is 64 KiB-aligned;
+  one 1 KiB tag slab per data super-block (`tag_start + block * 1024`); the
+  arena after the tag region, 64 KiB-aligned.
+  `block_count = floor((size - 64 KiB) / (64 KiB + 1 KiB))`, rounded down to
+  a multiple of 64 — 300 TiB gives exactly 4,955,731,456 super-blocks and a
+  16 MiB device gives 192.  Arenas are implicit fixed ranges of
+  `1 << arena_shift` blocks (default 24, 1 TiB), so a block's arena and
+  arena-local index are a shift and a mask, not a table — the shape GC's
+  per-arena Roaring sets need at 300 TiB.  The tag region is not zeroed at
+  format (a 300 TiB image would need 4.9 GB of slab pages); every new
+  super-block zeroes its own 1 KiB slab before its first tag, so a replay
+  below `next_block` can never read a stale tag.  Two named-root slots
+  (Fossil's filesystem root, the snapshot table's) live in the header from
+  the start, so 13-03/13-04 need no format change.
 - **D-13 (2026-12-11, taken in plan 13-02): the seam and the ordering.**
   `BlockDevice` is the only device edge: `read_at`/`write_at`/`flush` over
   `u64` byte offsets and lengths and `size() -> u64`; no `std::fs` in the

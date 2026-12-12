@@ -146,7 +146,11 @@ pub fn plan_index(store_blocks: u64, budget_bytes: u64) -> Result<IndexPlan, Ind
          {banks} banks * {BANK_NODES} nodes = {capacity} entries"
     );
 
-    Ok(IndexPlan { slots: slots as usize, banks, head_bytes, pool_bytes, capacity, rule })
+    let slots = usize::try_from(slots).map_err(|_| IndexError::NoMemory {
+        needed: head_bytes.saturating_add(min_pool),
+        budget: budget_bytes,
+    })?;
+    Ok(IndexPlan { slots, banks, head_bytes, pool_bytes, capacity, rule })
 }
 
 /// One overflow bank's bytes for [`WORDS`]-word values.
