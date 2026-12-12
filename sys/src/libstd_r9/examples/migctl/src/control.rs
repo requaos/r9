@@ -1,0 +1,58 @@
+//! `/mnt/mig` control writes and status reads.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+
+pub fn format_migrate(pid: u32, target: &str) -> String {
+    format!("migrate pid={pid} target={target}\n")
+}
+
+pub fn format_drain(target: &str) -> String {
+    format!("drain target={target}\n")
+}
+
+fn append(root: &Path, line: &str) -> Result<(), String> {
+    let path = root.join("ctl");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    file.write_all(line.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub fn request_migrate(root: &Path, pid: u32, target: &str) -> Result<String, String> {
+    let line = format_migrate(pid, target);
+    append(root, &line)?;
+    Ok(line)
+}
+
+pub fn request_drain(root: &Path, target: &str, pids: &[u32]) -> Result<String, String> {
+    let mut out = format_drain(target);
+    append(root, &out)?;
+    for pid in pids {
+        let line = format_migrate(*pid, target);
+        append(root, &line)?;
+        out.push_str(&line);
+    }
+    Ok(out)
+}
+
+pub fn control_status(root: &Path) -> Result<String, String> {
+    let path = root.join("status");
+    fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Filter session status lines for one `<sid>` (exact `sid=` field match).
+pub fn filter_session(status: &str, sid: &str) -> String {
+    let mut out = String::new();
+    for line in status.lines() {
+        let matches = line.split_whitespace().any(|field| field.strip_prefix("sid=") == Some(sid));
+        if matches {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
