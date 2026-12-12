@@ -1,0 +1,17 @@
+[package]
+name = "sam"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Plan r9 pure-Rust sam: gap buffer, structural regex and command language"
+
+# Standalone workspace — never a member of the kernel workspace.
+# Zero external dependencies; builds via
+# `cargo xtask std --arch <arch> --program sam`.
+[workspace]
+
+[dependencies]
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
