@@ -591,14 +591,26 @@ pub struct Mnt {
     streams: Lock<BTreeMap<(u32, u32), StreamSend>>,
     /// The sealed adapter's credit records (None for a plain mount).
     stream_credit: Option<Arc<dyn StreamCredit>>,
-    /// The egress queues, one per mesh lane (RFC §6.3.2).
-    pending: [Lock<VecDeque<Vec<u8>>>; MeshLane::COUNT],
-    /// The O(1) occupancy mask over the three lanes.
-    lanes: Lock<LaneScheduler>,
+    /// Egress lane queues and O(1) scheduler under one lock.
+    tx: Lock<TxQueues>,
     /// The sealed adapter's volatility view (None for a plain mount).
     volatility: Option<Arc<Volatility>>,
     /// The read deadline in milliseconds (`0` = block forever).
     read_timeout: AtomicU64,
+}
+
+struct TxQueues {
+    pending: [VecDeque<Vec<u8>>; MeshLane::COUNT],
+    lanes: LaneScheduler,
+}
+
+impl TxQueues {
+    fn new() -> TxQueues {
+        TxQueues {
+            pending: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
+            lanes: LaneScheduler::new(),
+        }
+    }
 }
 
 /// The mount-session id sequence — 9k's mntalloc.id.
@@ -738,8 +750,9 @@ impl Mnt {
     fn send_lane(&self, lane: MeshLane, msg: &[u8]) -> Result<()> {
         {
             let node = LockNode::new();
-            self.pending[lane as usize].lock(&node).push_back(msg.to_vec());
-            self.lanes.lock(&node).mark(lane);
+            let mut tx = self.tx.lock(&node);
+            tx.pending[lane as usize].push_back(msg.to_vec());
+            tx.lanes.mark(lane);
         }
         loop {
             let Some(mut guard) = self.io_w.enter() else {
@@ -754,14 +767,15 @@ impl Mnt {
     /// Drain every marked lane in scheduler order (the write token is held).
     fn flush_lanes(&self, io: &mut MntIoBox) -> Result<()> {
         loop {
-            let lane = {
-                let node = LockNode::new();
-                self.lanes.lock(&node).next()
-            };
-            let Some(lane) = lane else { return Ok(()) };
             let entry = {
                 let node = LockNode::new();
-                self.pending[lane as usize].lock(&node).pop_front()
+                let mut tx = self.tx.lock(&node);
+                let Some(lane) = tx.lanes.next() else { return Ok(()) };
+                let msg = tx.pending[lane as usize].pop_front();
+                if !tx.pending[lane as usize].is_empty() {
+                    tx.lanes.mark(lane);
+                }
+                msg
             };
             let Some(msg) = entry else { continue };
             let w = io.0.write_msg(&msg)? as usize;
@@ -1094,12 +1108,7 @@ impl Mnt {
             },
             streams: Lock::new("mnt-streams", BTreeMap::new()),
             stream_credit: None,
-            pending: [
-                Lock::new("mnt-pending-control", VecDeque::new()),
-                Lock::new("mnt-pending-metadata", VecDeque::new()),
-                Lock::new("mnt-pending-bulk", VecDeque::new()),
-            ],
-            lanes: Lock::new("mnt-lanes", LaneScheduler::new()),
+            tx: Lock::new("mnt-tx", TxQueues::new()),
             volatility: None,
             read_timeout: AtomicU64::new(0),
         }
@@ -2344,7 +2353,7 @@ mod push_tests {
             let msg = control.clone();
             scope.spawn(move || sender.send_lane(MeshLane::Control, &msg).expect("control send"));
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while mnt.lanes.lock(&LockNode::new()).pending_mask() != 0b101 {
+            while mnt.tx.lock(&LockNode::new()).lanes.pending_mask() != 0b101 {
                 assert!(std::time::Instant::now() < deadline, "the two sends never queued");
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
@@ -2354,6 +2363,40 @@ mod push_tests {
         assert_eq!(order.len(), 2, "both frames crossed the wire");
         assert_eq!(order[0][5], 1, "the Control frame wins the first pop");
         assert_eq!(order[1][5], 2, "the queued BulkPage frame follows");
+    }
+
+    #[test]
+    fn same_lane_queued_frames_all_drain_without_stranding() {
+        set_contention_hook_for_test(std::thread::yield_now);
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mnt = Arc::new(Mnt::plain_session(
+            MntIoBox(Box::new(NullIo)),
+            MntIoBox(Box::new(RecordIo(Arc::clone(&order)))),
+            8192,
+            crate::chan::VERSION_AEAD.to_vec(),
+        ));
+        let guard = mnt.io_w.enter().expect("the write token starts free");
+        std::thread::scope(|scope| {
+            for tag in 1u8..=3 {
+                let sender = Arc::clone(&mnt);
+                scope.spawn(move || {
+                    let mut msg = vec![0u8; 7];
+                    msg[4] = TWALK;
+                    msg[5] = tag;
+                    sender.send_lane(MeshLane::Metadata, &msg).expect("metadata send");
+                });
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while mnt.tx.lock(&LockNode::new()).pending[MeshLane::Metadata as usize].len() < 3 {
+                assert!(std::time::Instant::now() < deadline, "the three sends never queued");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            drop(guard);
+        });
+        let order = order.lock().unwrap();
+        let mut tags: Vec<u8> = order.iter().map(|f| f[5]).collect();
+        tags.sort_unstable();
+        assert_eq!(tags, vec![1, 2, 3], "every queued same-lane frame must reach the wire");
     }
 
     struct TimeoutIo;
