@@ -388,7 +388,7 @@ pub fn pin(name: &str) -> Option<&'static Pin> {
 /// driver can say of that day it does: the budget spent, and how many
 /// processes exited meanwhile (many: a slow runner; none: a standstill).
 pub const PINS: &[(&str, Pin)] = &[
-    ("stdsuite", Pin::tests(600, 0, 137, 0, 15, 0)),
+    ("stdsuite", Pin::tests(600, 0, 149, 0, 15, 0)),
     ("ambiguous-hash_map", Pin::tests(600, 0, 0, 0, 0, 0)),
     ("builtin-clone", Pin::tests(600, 0, 1, 0, 0, 0)),
     ("create_dir_all_bare", Pin::tests(600, 0, 1, 0, 0, 0)),
@@ -608,6 +608,59 @@ pub fn runs(capture: &str) -> Vec<Option<Run>> {
     TARGETS.iter().map(|target| run_named(&lines, target.name)).collect()
 }
 
+/// libtest's last `test result:` line — the whole line, or the one the
+/// debug kernel's page-in line tore mid-write (`11-12`): the fault can
+/// land after the verdict word (`test result: ok`, then `. 149 passed; …`),
+/// at the head (`test result: fault: …`, then `ok. …`), or after the
+/// counts (`… 0 filtered outfault: …`).  A tear puts the kernel's own
+/// lines between the fragments (`fault: rodata page-in …`, a scheduler
+/// switch), so the continuation is the first line past those.  `lines`
+/// begins with the torn line; `None` where none holds a result line.
+fn torn_result(lines: &[&str]) -> Option<(bool, Counts)> {
+    let line = lines.first()?.trim();
+    let Some((head, _)) = line.split_once("fault: ") else {
+        return Counts::parse(line);
+    };
+    let head = head.trim_end();
+    if head == "test result:" {
+        // The fault landed at the head: the counts begin a later line.
+        let rest = continuation(&lines[1..], &["ok. ", "FAILED. "])?;
+        return Counts::parse(&format!("test result: {rest}"));
+    }
+    if let Some(found) = Counts::parse(head) {
+        // The fault landed after the counts: the head is the line libtest wrote.
+        return Some(found);
+    }
+    // The fault landed after the verdict word: the counts resume with the
+    // next program line's `. …`.
+    let rest = continuation(&lines[1..], &[". "])?;
+    Counts::parse(&format!("{head}{rest}"))
+}
+
+/// The first line past the kernel's own that starts with one of `starts`,
+/// with any fault tail it carries cut off; a program line that does not
+/// start so ends the search.
+fn continuation<'a>(lines: &[&'a str], starts: &[&str]) -> Option<&'a str> {
+    for line in lines {
+        let line = line.trim();
+        if kernel_line(line) {
+            continue;
+        }
+        return starts
+            .iter()
+            .any(|start| line.starts_with(start))
+            .then(|| line.split_once("fault: ").map_or(line, |(head, _)| head.trim_end()));
+    }
+    None
+}
+
+/// Whether a line is the kernel's own — a page-in, a scheduler switch, a
+/// process's end, a mount's error — and never a fragment of the program's.
+fn kernel_line(line: &str) -> bool {
+    ["fault: ", "sched: ", "exec: ", "devmnt: "].iter().any(|head| line.starts_with(head))
+        || line.starts_with("process ")
+}
+
 /// One binary's run in a capture's lines, by its markers ([`runs`]):
 /// `None` where the capture never began it.
 fn run_named(lines: &[&str], name: &str) -> Option<Run> {
@@ -617,7 +670,7 @@ fn run_named(lines: &[&str], name: &str) -> Option<Run> {
     let to = lines[from + 1..].iter().position(|line| carries(line, &end)).map(|to| from + 1 + to);
     let body = &lines[from + 1..to.unwrap_or(lines.len())];
     let mut run = Run::default();
-    for line in body {
+    for (at, line) in body.iter().enumerate() {
         let line = line.trim();
         // `---- <name> stdout ----` or `… stderr ----`: the stream is the last word.
         if let Some((name, _)) = line
@@ -628,7 +681,7 @@ fn run_named(lines: &[&str], name: &str) -> Option<Run> {
         {
             run.failed_tests.push(name.to_owned());
         }
-        if let Some(found) = Counts::parse(line) {
+        if let Some(found) = torn_result(&body[at..]) {
             run.counts = Some(found);
         }
     }
@@ -1154,6 +1207,68 @@ mod tests {
         assert_eq!(failed, Some((false, Counts { passed: 3, failed: 1, ignored: 0, filtered: 4 })));
         assert_eq!(Counts::parse("test env::tests::foo ... ok"), None);
         assert_eq!(Counts::parse("running 10 tests"), None);
+    }
+
+    /// The debug kernel's page-in line tears a `test result:` line three
+    /// ways — after the verdict word, at the head, and after the counts —
+    /// and each is read to the counts libtest printed (`11-12`'s torn
+    /// targets and the stdsuite's 149); a real FAILED line still reads,
+    /// and a line without `test result:` is no result line.
+    #[test]
+    fn a_torn_result_line_is_read() {
+        let capture = concat!(
+            "% echo R9-SUITE-BEGIN'' stdsuite\r\nR9-SUITE-BEGIN stdsuite\r\n",
+            "test result: okfault: rodata page-in va=0xe8000\r\n",
+            ". 149 passed; 0 failed; 15 ignored; 0 measured; 0 filtered outfault: text page-in va=0x6c000\r\n",
+            "% echo R9-SUITE-END'' stdsuite 0\r\nR9-SUITE-END stdsuite 0\r\n",
+            "% echo R9-SUITE-BEGIN'' ambiguous-hash_map\r\nR9-SUITE-BEGIN ambiguous-hash_map\r\n",
+            "test result: fault: text page-in va=0x1e000\r\n",
+            "fault: rodata page-in va=0x89000\r\n",
+            "ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered outfault: text page-in va=0x1f000\r\n",
+            "% echo R9-SUITE-END'' ambiguous-hash_map 0\r\nR9-SUITE-END ambiguous-hash_map 0\r\n",
+            "% echo R9-SUITE-BEGIN'' builtin-clone\r\nR9-SUITE-BEGIN builtin-clone\r\n",
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered outfault: text page-in va=0x1f000\r\n",
+            "% echo R9-SUITE-END'' builtin-clone 0\r\nR9-SUITE-END builtin-clone 0\r\n",
+            "% echo R9-SUITE-BEGIN'' env\r\nR9-SUITE-BEGIN env\r\n",
+            "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\r\n",
+            "% echo R9-SUITE-END'' env 0\r\nR9-SUITE-END env 0\r\n",
+            "% echo R9-SUITE-BEGIN'' path\r\nR9-SUITE-BEGIN path\r\n",
+            "test result: FAILED. 26 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out\r\n",
+            "% echo R9-SUITE-END'' path 101\r\nR9-SUITE-END path 101\r\n",
+            "% echo R9-SUITE-BEGIN'' time\r\nR9-SUITE-BEGIN time\r\n",
+            "fault: text page-in va=0x21000\r\nrunning 14 tests\r\n",
+            "% echo R9-SUITE-END'' time 0\r\nR9-SUITE-END time 0\r\n",
+        );
+        let runs = runs(capture);
+        let counts_of = |name: &str| runs[index(name).unwrap()].clone().unwrap().counts;
+        assert_eq!(
+            counts_of("ambiguous-hash_map"),
+            Some((true, Counts { passed: 0, failed: 0, ignored: 0, filtered: 0 })),
+            "the fault at the head: the counts begin the next line"
+        );
+        assert_eq!(
+            counts_of("builtin-clone"),
+            Some((true, Counts { passed: 1, failed: 0, ignored: 0, filtered: 0 })),
+            "the fault after the counts: the line's head is whole"
+        );
+        assert_eq!(
+            counts_of("env"),
+            Some((true, Counts { passed: 6, failed: 0, ignored: 0, filtered: 0 })),
+            "a whole result line is unchanged"
+        );
+        assert_eq!(
+            counts_of("path"),
+            Some((false, Counts { passed: 26, failed: 2, ignored: 0, filtered: 0 })),
+            "a real FAILED line still reads"
+        );
+        assert_eq!(counts_of("time"), None, "a line without `test result:` is no counts");
+        let verdicts = verdicts(capture, "x86_64");
+        let stdsuite = verdicts.iter().find(|verdict| verdict.name == "stdsuite").unwrap();
+        assert!(stdsuite.is_held(), "{}", stdsuite.why);
+        assert_eq!(
+            stdsuite.held,
+            format!("rc's `$status` 0; {}", Counts { passed: 149, failed: 0, ignored: 15, filtered: 0 })
+        );
     }
 
     /// A capture is read by its markers: each target's counts and the

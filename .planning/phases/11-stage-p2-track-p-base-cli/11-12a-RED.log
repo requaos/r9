@@ -1,0 +1,570 @@
+r9 devshell: rustc 1.95.0-nightly (842bd5be2 2026-01-29)
+QEMU emulator version 11.1.2
+apps: nix run .#build | nix run .#boot-virt | nix run .#default
+harvey supply: R9_HARVEY_DIR_ARM64=/nix/store/xv59xxmjf9d0q4lqfgiiv7p58x98l9cy-harvey-tree-arm64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_DIR_AMD64=/nix/store/24n9809l3fbciw0pv2iy72214bxkwzh3-harvey-tree-amd64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_REFERENCE_AMD64=/nix/store/bkikd62y4gg76aq512vmakjd15q0hisd-harvey-reference-amd64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_REFERENCE_ARM64=/nix/store/9v12xrgr6kflf5skgc1dcxjfmjjqqsix-harvey-reference-arm64-0 (lazy; realised on first use)
+   Compiling xtask v0.1.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/xtask)
+warning: field `frame_len` is never read
+   --> xtask/src/pcap.rs:228:9
+    |
+219 | pub struct Icmpv4Frame {
+    |            ----------- field in this struct
+...
+228 |     pub frame_len: usize,
+    |         ^^^^^^^^^
+    |
+    = note: `Icmpv4Frame` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `frame_len` is never read
+   --> xtask/src/pcap.rs:375:9
+    |
+359 | pub struct BootpFrame {
+    |            ---------- field in this struct
+...
+375 |     pub frame_len: usize,
+    |         ^^^^^^^^^
+    |
+    = note: `BootpFrame` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: fields `dst_mac` and `frame_len` are never read
+   --> xtask/src/pcap.rs:569:9
+    |
+566 | pub struct Icmpv6Frame {
+    |            ----------- fields in this struct
+...
+569 |     pub dst_mac: [u8; 6],
+    |         ^^^^^^^
+...
+579 |     pub frame_len: usize,
+    |         ^^^^^^^^^
+    |
+    = note: `Icmpv6Frame` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: fields `src_mac`, `dst_mac`, and `frame_len` are never read
+   --> xtask/src/pcap.rs:723:9
+    |
+721 | pub struct Tcpv4Frame {
+    |            ---------- fields in this struct
+722 |     /// Ethernet source/destination MAC.
+723 |     pub src_mac: [u8; 6],
+    |         ^^^^^^^
+724 |     pub dst_mac: [u8; 6],
+    |         ^^^^^^^
+...
+737 |     pub frame_len: usize,
+    |         ^^^^^^^^^
+    |
+    = note: `Tcpv4Frame` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: `xtask` (bin "xtask") generated 4 warnings
+warning: `xtask` (bin "xtask" test) generated 4 warnings (4 duplicates)
+    Finished `test` profile [optimized + debuginfo] target(s) in 2.72s
+     Running unittests src/lib.rs (target/debug/deps/xtask-2ead6044cfa6fda6)
+
+running 200 tests
+test config::tests::dist_format_elf_parses ... ok
+test config::tests::qemu_minimal_keys_emit_only_machine_and_dtb ... ok
+test config::tests::minimal_qemu_section_emits_neither_netdev_nor_extra ... ok
+test config::tests::netdev_args_unknown_mode_is_a_loud_error ... ok
+test config::tests::netdev_args_vmnet_emits_socket_path ... ok
+test config::tests::dist_absent_parses_to_none ... ok
+test config::tests::qemu_overrides_beat_toml ... ok
+test config::tests::netdev_args_without_pcap_path_emits_no_filter_dump ... ok
+test config::tests::netdev_table_requires_default_key ... ok
+test config::tests::netdev_tap_table_requires_br_and_helper ... ok
+test config::tests::qemu_initrd_emits_loader_and_patched_dtb ... ok
+test config::tests::q35_extra_args_emit_verbatim_after_structured_keys ... ok
+test config::tests::initrd_image_scheme_resolves_under_target_images ... ok
+test config::tests::q35_netdev_table_requires_all_three_keys ... ok
+test config::tests::qemu_full_keys_emit_all_flags ... ok
+test config::tests::q35_netdev_stanza_emits_from_data ... ok
+test config::tests::netdev_args_tap_emits_br_and_helper_verbatim ... ok
+test config::tests::netdev_args_matches_apply_netdev_default_path ... ok
+test config::tests::virt_netdev_stanza_is_virt_only ... ok
+test config::tests::virt_resolved_cpu_override_beats_hvf_default ... ok
+test config::tests::virt_resolved_hvf_leaves_gicv3_toml_untouched ... ok
+test config::tests::virt_resolved_hvf_swaps_machine_dtb_and_cpu ... ok
+test config::tests::virt_resolved_tcg_passes_through ... ok
+test harvey::tests::a_relative_value_resolves_against_the_workspace ... ok
+test harvey::tests::a_realise_without_the_tree_system_is_a_named_error ... ok
+test harvey::tests::a_missing_store_path_calls_the_realiser_once_and_rejects_a_mismatch ... ok
+test harvey::tests::empty_counts_as_unset ... ok
+test harvey::tests::harvey_src_is_the_lowest_precedence_alias ... ok
+test harvey::tests::override_wins_over_per_arch_and_alias ... ok
+test harvey::tests::riscv64_has_no_harvey_tree ... ok
+test harvey::tests::the_named_error_lists_every_variable_and_says_there_is_no_default ... ok
+test image::tests::compare_members_reports_r9_built_members_without_differing ... ok
+test image::tests::compare_members_treats_opaque_reference_hashes_by_path_size_and_mode ... ok
+test image::tests::compare_members_allows_r9_replaced_members_matching_kind_and_mode ... ok
+test image::tests::a_rust_entry_names_its_test_package_and_no_other_source_does ... ok
+test harvey::tests::no_other_source_reads_a_harvey_tree_variable ... ok
+test harvey::tests::a_per_arch_tree_without_a_stamp_is_rejected ... ok
+test harvey::tests::an_existing_tree_never_calls_the_realiser ... ok
+test image::tests::generated_entries_require_a_registered_generator ... ok
+test image::tests::generated_entries_require_their_per_generator_fields ... ok
+test image::tests::image_name_accepts_one_normal_component ... ok
+test image::tests::image_name_rejects_traversal_and_separators ... ok
+test image::tests::input_paths_lists_only_harvey_sources ... ok
+test harvey::tests::override_and_alias_paths_need_no_stamp ... ok
+test image::tests::library_in_image_true_is_rejected_and_members_paths_are_checked ... ok
+test image::tests::manifest_accepts_schema_one_with_files_and_dirs ... ok
+test image::tests::manifest_rejects_a_bad_octal_mode ... ok
+test image::tests::manifest_rejects_absolute_from ... ok
+test image::tests::manifest_rejects_dotdot_from ... ok
+test image::tests::manifest_rejects_duplicate_image_paths ... ok
+test image::tests::manifest_rejects_image_name_escape ... ok
+test image::tests::manifest_rejects_non_absolute_image_path ... ok
+test image::tests::manifest_rejects_unknown_keys ... ok
+test harvey::tests::a_wrong_arch_stamp_is_a_named_error ... ok
+test harvey::tests::per_arch_wins_over_the_alias ... ok
+test image::tests::assemble_refuses_an_escaping_image_name_before_any_deletion ... ok
+test image::tests::every_committed_manifest_parses ... ok
+test image::tests::a_generator_manifest_without_r9_authdomain_gen_is_a_named_error ... ok
+test image::tests::library_entries_are_never_staged_and_check_libraries_reports_gaps ... ok
+test image::tests::ndb_template_missing_seam_key_names_the_key ... ok
+test image::tests::rust_manifest_requires_from_and_a_valid_mode ... ok
+test image::tests::ndb_template_strip_that_matches_no_line_is_an_image_generator_error ... ok
+test image::tests::rust_provenance_rejects_a_source_under_a_harvey_root ... ok
+test image::tests::emit_manifest_maps_dirs_and_flags_opaque_hashes ... ok
+test image::tests::stage_copies_entries_with_manifest_mode_and_creates_dirs ... ok
+test image::tests::drift_reports_a_missing_entry ... ok
+test image::tests::stage_names_the_missing_source_and_the_manifest ... ok
+test image::tests::stage_rejects_a_harvey_source_symlink_escaping_the_tree ... ok
+test image::tests::std_programs_are_the_std_builds_members_new_or_standing_in ... ok
+test image::tests::stage_recreates_a_stale_stage_dir ... ok
+test image::tests::emit_manifest_marks_unmatched_files_unresolved_and_rejection_is_named ... ok
+test image::tests::compare_members_passes_on_identical_lists_and_names_each_difference ... ok
+test image::tests::rust_provenance_rejects_bytes_identical_to_the_replaced_artifact ... ok
+test image::tests::a_new_rust_member_must_be_an_std_builds_artifact_at_an_unoccupied_path ... ok
+test lintcontract::tests::lintcontract_ds_crate_doc_carries_the_funnel_note ... ok
+test image::tests::rust_provenance_accepts_a_distinct_workspace_artifact ... ok
+test image::tests::tree_entry_flags_a_changed_member ... ok
+test lintcontract::tests::lintcontract_ignores_token_in_line_comment_and_in_unsafe_code ... ok
+test image::tests::member_list_is_sorted_and_records_size_sha_mode_and_dirs ... ok
+test image::tests::tree_entry_expands_every_file_and_flags_an_unlisted_member ... ok
+test image::tests::tree_entry_flags_a_listed_file_absent_from_the_source ... ok
+test image::tests::drift_reports_an_unlisted_staged_file ... ok
+test lintcontract::tests::lintcontract_allows_the_heap_store_only_in_ds_tests_and_its_own_module ... ok
+test lintcontract::tests::lintcontract_rejects_missing_funnel_note ... ok
+test lintcontract::tests::lintcontract_accepts_port_depending_on_crypto_and_ds ... ok
+test lintcontract::tests::lintcontract_rejects_missing_forbid ... ok
+test lintcontract::tests::lintcontract_rejects_unsafe_in_crypto ... ok
+test miri::tests::miri_command_uses_the_toolchain_cargo ... ok
+test lintcontract::tests::lintcontract_rejects_roaring_outside_dev_dependencies ... ok
+test miri::tests::miri_empty_value_counts_as_unset ... ok
+test miri::tests::miri_counts_tests_under_tpht_only ... ok
+test miri::tests::miri_unset_variable_is_a_named_error ... ok
+test overlay_lints::tests::a_floor_is_named_by_its_path ... ok
+test overlay_lints::tests::a_safety_comment_above_documents_and_code_parts ... ok
+test overlay_lints::tests::a_safety_section_documents_a_function_an_impl_or_a_trait ... ok
+test overlay_lints::tests::a_signature_directory_declares_and_does_not_operate ... ok
+test miri::tests::miri_refuses_when_tpht_has_no_tests ... ok
+test overlay_lints::tests::an_attribute_is_skipped_whole ... ok
+test overlay_lints::tests::every_unsafe_construct_is_a_site_and_nothing_else_is ... ok
+test lintcontract::tests::lintcontract_rejects_funnel_file_and_mod ... ok
+test overlay_lints::tests::a_signature_directory_is_named_when_no_file_under_it_declares ... ok
+test rforkh::tests::rfork_flags_have_one_definition ... ok
+test overlay_lints::tests::the_overlay_keeps_its_policy ... ok
+test rforkh::tests::rforkh_mutated_render_differs ... ok
+test rforkh::tests::rforkh_render_is_stable_and_ascending ... ok
+test rforkh::tests::rforkh_render_pins_harvey_lines ... ok
+test std_build::tests::a_json_field_is_read_to_its_ends ... ok
+test std_build::tests::a_program_is_raw_when_its_root_says_no_std ... ok
+test std_build::tests::a_test_targets_package_is_under_the_std ... ok
+test std_build::tests::the_cap_comes_off_the_linted_crates_command_alone ... ok
+test std_build::tests::the_cap_is_found_by_its_flag ... ok
+test std_build::tests::the_diagnostics_are_the_rendered_texts ... ok
+test std_build::tests::the_harness_choice_reaches_a_test_target_alone ... ok
+test std_build::tests::the_overlay_directory_is_where_the_edits_expect_std ... ok
+test std_build::tests::the_paths_are_the_trees ... ok
+test std_build::tests::the_test_executable_is_cargos_own_account ... ok
+test rforkh::tests::rforkh_check_rejects_missing_empty_and_stale ... ok
+test overlay_lints::tests::the_root_is_the_whole_overlay ... ok
+test image::tests::emit_manifest_prefers_relative_path_then_basename_then_lexical ... ok
+test lintcontract::tests::lintcontract_rejects_toolchain_and_cargo_config_drift ... ok
+test std_overlay::tests::the_edits_are_the_plans ... ok
+test std_overlay::tests::the_overlay_files_are_where_the_tree_expects_them ... ok
+test lintcontract::tests::lintcontract_rejects_missing_lint_opt_in ... ok
+test std_overlay::tests::copy_tree_follows_symlinks_and_writes_writable ... ok
+test std_overlay::tests::the_test_edits_are_the_plans ... ok
+test std_upstream::tests::a_capture_is_judged_against_the_pins ... ok
+test std_upstream::tests::a_capture_is_read_by_its_markers ... ok
+test std_upstream::tests::a_file_without_the_markers_is_refused - should panic ... ok
+test std_upstream::tests::a_filtered_target_s_row_says_how_many ... ok
+test std_upstream::tests::a_result_line_is_read ... ok
+test std_upstream::tests::a_table_replaces_the_last_between_the_markers ... ok
+test std_upstream::tests::a_torn_result_line_is_read ... FAILED
+test lintcontract::tests::lintcontract_workspace_passes ... ok
+test std_upstream::tests::the_end_marker_s_status_is_read ... ok
+test std_upstream::tests::the_gate_runs_the_suite_and_every_target ... ok
+test std_upstream::tests::the_image_manifest_is_the_chain_s_entries_and_the_targets ... ok
+test std_upstream::tests::the_package_names_every_target_by_an_absolute_path ... ok
+test std_upstream::tests::the_pins_are_the_gate_s_binaries ... ok
+test std_upstream::tests::the_suite_image_is_the_chain_s_and_the_targets ... ok
+test std_upstream::tests::the_suite_image_parses_and_names_every_target_once ... ok
+test std_upstream::tests::the_table_names_what_each_came_to ... ok
+test lintcontract::tests::lintcontract_rejects_unsafe_outside_tpht ... ok
+test std_upstream::tests::the_targets_names_are_their_own ... ok
+test symbolize::tests::a_file_that_is_not_a_programs_elf_is_named_with_what_is_wrong ... ok
+test symbolize::tests::a_function_wins_over_a_label_and_the_smaller_over_the_larger ... ok
+test symbolize::tests::a_symbol_names_the_bytes_of_its_size_and_a_sizeless_one_its_address_alone ... ok
+test symbolize::tests::an_address_is_hexadecimal_and_may_carry_the_kernels_pc ... ok
+test symbolize::tests::refusals_are_by_name ... ok
+test symbolize::tests::rusts_names_are_demangled_and_an_unmangled_one_stays ... ok
+test symbolize::tests::the_report_names_each_address_or_says_that_nothing_does ... ok
+test test9p::tests::test9p_command_specs_name_every_listed_file ... ok
+test test9p::tests::test9p_has_a_scalar_backend_twin_for_every_leg ... ok
+test test9p::tests::test9p_lists_the_five_port_files_and_the_crypto_session_pins ... ok
+test std_overlay::tests::an_anchor_missing_or_twice_is_named ... ok
+test test9p::tests::test9p_refuses_when_a_listed_file_is_missing ... ok
+test test9p::tests::test9p_rejects_a_leg_with_one_zero_test_result_line ... ok
+test test9p::tests::test9p_reports_the_first_failing_leg ... ok
+test test9p::tests::test9p_runs_one_leg_per_listed_port_file ... ok
+test test9p::tests::test9p_treats_zero_tests_as_an_error ... ok
+test test9p::tests::test9p_uses_the_program_it_is_given ... ok
+test tests::netdev_all_q35_tomls_carry_the_mode_tables ... ok
+test tests::netdev_embedded_default_config_is_slirp ... ok
+test testuser::tests::testuser_a_shell_leg_is_judged_by_its_status_alone ... ok
+test testuser::tests::testuser_lists_the_pilots ... ok
+test testuser::tests::testuser_refuses_a_failed_result_line ... ok
+test testuser::tests::testuser_refuses_a_slow_core ... ok
+test lintcontract::tests::lintcontract_rejects_the_heap_store_outside_test_code_in_a_kernel_crate ... ok
+test testuser::tests::testuser_reports_the_first_failing_leg ... ok
+test testuser::tests::testuser_runs_every_leg_when_all_pass ... ok
+test testuser::tests::testuser_specs_name_every_listed_core ... ok
+test testuser::tests::testuser_treats_zero_tests_as_an_error ... ok
+test testuser::tests::testuser_uses_the_program_it_is_given ... ok
+test uregcheck::tests::amd64_drift_names_the_divergent_field ... ok
+test uregcheck::tests::amd64_field_count_drift_is_reported ... ok
+test uregcheck::tests::amd64_frozen_header_matches_the_pinned_table ... ok
+test uregcheck::tests::amd64_negative_control_fires_and_loudly_fails_when_broken ... ok
+test uregcheck::tests::amd64_quartet_removal_is_drift_not_a_pass ... ok
+test uregcheck::tests::amd64_typedef_form_is_not_the_bare_struct ... ok
+test uregcheck::tests::block_comments_are_stripped_before_parsing ... ok
+test uregcheck::tests::drift_names_the_divergent_field ... ok
+test uregcheck::tests::field_count_drift_is_reported ... ok
+test uregcheck::tests::frozen_header_matches_the_pinned_table ... ok
+test uregcheck::tests::union_counts_as_one_slot_under_either_name ... ok
+test std_overlay::tests::the_test_edits_apply_to_the_toolchains_own_tests ... ok
+test lintcontract::tests::lintcontract_rejects_kernel_dependency ... ok
+test std_overlay::tests::every_edit_applies_to_a_tree_holding_its_anchors ... ok
+test std_upstream::tests::the_crate_attributes_are_gates_their_files_lack ... ok
+test std_upstream::tests::the_targets_are_the_toolchains_own ... ok
+test testuser::tests::testuser_refuses_when_a_listed_core_is_missing ... ok
+test std_overlay::tests::the_edits_apply_to_the_toolchains_own_sources ... ok
+test image::tests::ndb_template_strips_the_named_rows_and_substitutes_the_seam_values ... ok
+test std_overlay::tests::the_zero_channel_s_packet_is_the_heap_s ... ok
+test test9p::tests::test9p_refuses_when_exactly_one_listed_file_is_missing ... ok
+test image::tests::ndb_template_rejects_a_named_token_with_no_value_source ... ok
+test image::tests::ndb_template_rejects_an_unsubstituted_token ... ok
+test image::tests::an_info_run_without_an_authdom_token_fails_named ... ok
+test image::tests::a_refused_pairing_is_an_image_generator_authdomain_pairing_error ... ok
+test image::tests::authdomain_stages_homes_writes_0600_creds_and_never_logs_the_password ... ok
+test image::tests::ndb_template_substitutes_the_named_tokens_and_appends_the_named_row ... ok
+test image::tests::a_second_bake_overwrites_the_creds_with_new_values ... ok
+
+failures:
+
+---- std_upstream::tests::a_torn_result_line_is_read stdout ----
+
+thread 'std_upstream::tests::a_torn_result_line_is_read' (101417316) panicked at xtask/src/std_upstream.rs:1190:9:
+assertion `left == right` failed: the fault at the head: the counts begin the next line
+  left: None
+ right: Some((true, Counts { passed: 0, failed: 0, ignored: 0, filtered: 0 }))
+
+
+failures:
+    std_upstream::tests::a_torn_result_line_is_read
+
+test result: FAILED. 199 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.38s
+
+error: test failed, to rerun pass `-p xtask --lib`
+
+=== RED 2 (the wire's tear: a kernel fault line between the fragments; 2026-12-12T12:20:58Z) ===
+r9 devshell: rustc 1.95.0-nightly (842bd5be2 2026-01-29)
+QEMU emulator version 11.1.2
+apps: nix run .#build | nix run .#boot-virt | nix run .#default
+harvey supply: R9_HARVEY_DIR_ARM64=/nix/store/xv59xxmjf9d0q4lqfgiiv7p58x98l9cy-harvey-tree-arm64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_DIR_AMD64=/nix/store/24n9809l3fbciw0pv2iy72214bxkwzh3-harvey-tree-amd64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_REFERENCE_AMD64=/nix/store/bkikd62y4gg76aq512vmakjd15q0hisd-harvey-reference-amd64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_REFERENCE_ARM64=/nix/store/9v12xrgr6kflf5skgc1dcxjfmjjqqsix-harvey-reference-arm64-0 (lazy; realised on first use)
+   Compiling xtask v0.1.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/xtask)
+warning: field `frame_len` is never read
+   --> xtask/src/pcap.rs:228:9
+    |
+219 | pub struct Icmpv4Frame {
+    |            ----------- field in this struct
+...
+228 |     pub frame_len: usize,
+    |         ^^^^^^^^^
+    |
+    = note: `Icmpv4Frame` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `frame_len` is never read
+   --> xtask/src/pcap.rs:375:9
+    |
+359 | pub struct BootpFrame {
+    |            ---------- field in this struct
+...
+375 |     pub frame_len: usize,
+    |         ^^^^^^^^^
+    |
+    = note: `BootpFrame` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: fields `dst_mac` and `frame_len` are never read
+   --> xtask/src/pcap.rs:569:9
+    |
+566 | pub struct Icmpv6Frame {
+    |            ----------- fields in this struct
+...
+569 |     pub dst_mac: [u8; 6],
+    |         ^^^^^^^
+...
+579 |     pub frame_len: usize,
+    |         ^^^^^^^^^
+    |
+    = note: `Icmpv6Frame` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: fields `src_mac`, `dst_mac`, and `frame_len` are never read
+   --> xtask/src/pcap.rs:723:9
+    |
+721 | pub struct Tcpv4Frame {
+    |            ---------- fields in this struct
+722 |     /// Ethernet source/destination MAC.
+723 |     pub src_mac: [u8; 6],
+    |         ^^^^^^^
+724 |     pub dst_mac: [u8; 6],
+    |         ^^^^^^^
+...
+737 |     pub frame_len: usize,
+    |         ^^^^^^^^^
+    |
+    = note: `Tcpv4Frame` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: `xtask` (bin "xtask") generated 4 warnings
+warning: `xtask` (bin "xtask" test) generated 4 warnings (4 duplicates)
+    Finished `test` profile [optimized + debuginfo] target(s) in 2.51s
+     Running unittests src/lib.rs (target/debug/deps/xtask-2ead6044cfa6fda6)
+
+running 200 tests
+test config::tests::dist_absent_parses_to_none ... ok
+test config::tests::qemu_full_keys_emit_all_flags ... ok
+test config::tests::dist_format_elf_parses ... ok
+test config::tests::netdev_args_unknown_mode_is_a_loud_error ... ok
+test config::tests::q35_extra_args_emit_verbatim_after_structured_keys ... ok
+test config::tests::qemu_overrides_beat_toml ... ok
+test config::tests::q35_netdev_table_requires_all_three_keys ... ok
+test config::tests::netdev_args_without_pcap_path_emits_no_filter_dump ... ok
+test config::tests::netdev_tap_table_requires_br_and_helper ... ok
+test config::tests::qemu_minimal_keys_emit_only_machine_and_dtb ... ok
+test config::tests::qemu_initrd_emits_loader_and_patched_dtb ... ok
+test config::tests::netdev_args_tap_emits_br_and_helper_verbatim ... ok
+test config::tests::netdev_table_requires_default_key ... ok
+test config::tests::minimal_qemu_section_emits_neither_netdev_nor_extra ... ok
+test config::tests::netdev_args_vmnet_emits_socket_path ... ok
+test config::tests::initrd_image_scheme_resolves_under_target_images ... ok
+test config::tests::netdev_args_matches_apply_netdev_default_path ... ok
+test config::tests::virt_netdev_stanza_is_virt_only ... ok
+test config::tests::virt_resolved_cpu_override_beats_hvf_default ... ok
+test config::tests::q35_netdev_stanza_emits_from_data ... ok
+test config::tests::virt_resolved_hvf_leaves_gicv3_toml_untouched ... ok
+test config::tests::virt_resolved_hvf_swaps_machine_dtb_and_cpu ... ok
+test config::tests::virt_resolved_tcg_passes_through ... ok
+test harvey::tests::a_relative_value_resolves_against_the_workspace ... ok
+test harvey::tests::harvey_src_is_the_lowest_precedence_alias ... ok
+test harvey::tests::a_missing_store_path_calls_the_realiser_once_and_rejects_a_mismatch ... ok
+test harvey::tests::a_realise_without_the_tree_system_is_a_named_error ... ok
+test harvey::tests::empty_counts_as_unset ... ok
+test harvey::tests::override_wins_over_per_arch_and_alias ... ok
+test harvey::tests::the_named_error_lists_every_variable_and_says_there_is_no_default ... ok
+test harvey::tests::riscv64_has_no_harvey_tree ... ok
+test image::tests::a_rust_entry_names_its_test_package_and_no_other_source_does ... ok
+test image::tests::compare_members_allows_r9_replaced_members_matching_kind_and_mode ... ok
+test image::tests::compare_members_reports_r9_built_members_without_differing ... ok
+test image::tests::compare_members_treats_opaque_reference_hashes_by_path_size_and_mode ... ok
+test harvey::tests::no_other_source_reads_a_harvey_tree_variable ... ok
+test harvey::tests::a_per_arch_tree_without_a_stamp_is_rejected ... ok
+test harvey::tests::override_and_alias_paths_need_no_stamp ... ok
+test image::tests::generated_entries_require_a_registered_generator ... ok
+test image::tests::generated_entries_require_their_per_generator_fields ... ok
+test image::tests::image_name_accepts_one_normal_component ... ok
+test image::tests::image_name_rejects_traversal_and_separators ... ok
+test image::tests::input_paths_lists_only_harvey_sources ... ok
+test harvey::tests::an_existing_tree_never_calls_the_realiser ... ok
+test image::tests::library_in_image_true_is_rejected_and_members_paths_are_checked ... ok
+test harvey::tests::per_arch_wins_over_the_alias ... ok
+test image::tests::manifest_accepts_schema_one_with_files_and_dirs ... ok
+test image::tests::manifest_rejects_a_bad_octal_mode ... ok
+test image::tests::manifest_rejects_absolute_from ... ok
+test image::tests::manifest_rejects_dotdot_from ... ok
+test image::tests::manifest_rejects_duplicate_image_paths ... ok
+test image::tests::manifest_rejects_image_name_escape ... ok
+test image::tests::manifest_rejects_non_absolute_image_path ... ok
+test image::tests::manifest_rejects_unknown_keys ... ok
+test harvey::tests::a_wrong_arch_stamp_is_a_named_error ... ok
+test image::tests::assemble_refuses_an_escaping_image_name_before_any_deletion ... ok
+test image::tests::every_committed_manifest_parses ... ok
+test image::tests::a_generator_manifest_without_r9_authdomain_gen_is_a_named_error ... ok
+test image::tests::library_entries_are_never_staged_and_check_libraries_reports_gaps ... ok
+test image::tests::ndb_template_missing_seam_key_names_the_key ... ok
+test image::tests::rust_manifest_requires_from_and_a_valid_mode ... ok
+test image::tests::ndb_template_strip_that_matches_no_line_is_an_image_generator_error ... ok
+test image::tests::rust_provenance_rejects_a_source_under_a_harvey_root ... ok
+test image::tests::emit_manifest_maps_dirs_and_flags_opaque_hashes ... ok
+test image::tests::stage_copies_entries_with_manifest_mode_and_creates_dirs ... ok
+test image::tests::stage_names_the_missing_source_and_the_manifest ... ok
+test image::tests::stage_recreates_a_stale_stage_dir ... ok
+test image::tests::stage_rejects_a_harvey_source_symlink_escaping_the_tree ... ok
+test image::tests::std_programs_are_the_std_builds_members_new_or_standing_in ... ok
+test image::tests::drift_reports_a_missing_entry ... ok
+test image::tests::a_new_rust_member_must_be_an_std_builds_artifact_at_an_unoccupied_path ... ok
+test image::tests::emit_manifest_marks_unmatched_files_unresolved_and_rejection_is_named ... ok
+test image::tests::rust_provenance_rejects_bytes_identical_to_the_replaced_artifact ... ok
+test image::tests::compare_members_passes_on_identical_lists_and_names_each_difference ... ok
+test lintcontract::tests::lintcontract_ds_crate_doc_carries_the_funnel_note ... ok
+test image::tests::rust_provenance_accepts_a_distinct_workspace_artifact ... ok
+test lintcontract::tests::lintcontract_ignores_token_in_line_comment_and_in_unsafe_code ... ok
+test image::tests::tree_entry_flags_a_listed_file_absent_from_the_source ... ok
+test lintcontract::tests::lintcontract_allows_the_heap_store_only_in_ds_tests_and_its_own_module ... ok
+test lintcontract::tests::lintcontract_accepts_port_depending_on_crypto_and_ds ... ok
+test lintcontract::tests::lintcontract_rejects_missing_funnel_note ... ok
+test image::tests::tree_entry_flags_a_changed_member ... ok
+test lintcontract::tests::lintcontract_rejects_missing_forbid ... ok
+test image::tests::drift_reports_an_unlisted_staged_file ... ok
+test image::tests::tree_entry_expands_every_file_and_flags_an_unlisted_member ... ok
+test lintcontract::tests::lintcontract_rejects_funnel_file_and_mod ... ok
+test lintcontract::tests::lintcontract_rejects_unsafe_in_crypto ... ok
+test miri::tests::miri_command_uses_the_toolchain_cargo ... ok
+test lintcontract::tests::lintcontract_rejects_roaring_outside_dev_dependencies ... ok
+test miri::tests::miri_empty_value_counts_as_unset ... ok
+test miri::tests::miri_counts_tests_under_tpht_only ... ok
+test miri::tests::miri_unset_variable_is_a_named_error ... ok
+test overlay_lints::tests::a_floor_is_named_by_its_path ... ok
+test overlay_lints::tests::a_safety_comment_above_documents_and_code_parts ... ok
+test overlay_lints::tests::a_safety_section_documents_a_function_an_impl_or_a_trait ... ok
+test overlay_lints::tests::a_signature_directory_declares_and_does_not_operate ... ok
+test miri::tests::miri_refuses_when_tpht_has_no_tests ... ok
+test overlay_lints::tests::an_attribute_is_skipped_whole ... ok
+test overlay_lints::tests::every_unsafe_construct_is_a_site_and_nothing_else_is ... ok
+test image::tests::ndb_template_strips_the_named_rows_and_substitutes_the_seam_values ... ok
+test image::tests::member_list_is_sorted_and_records_size_sha_mode_and_dirs ... ok
+test overlay_lints::tests::a_signature_directory_is_named_when_no_file_under_it_declares ... ok
+test rforkh::tests::rfork_flags_have_one_definition ... ok
+test rforkh::tests::rforkh_mutated_render_differs ... ok
+test rforkh::tests::rforkh_render_is_stable_and_ascending ... ok
+test rforkh::tests::rforkh_render_pins_harvey_lines ... ok
+test std_build::tests::a_json_field_is_read_to_its_ends ... ok
+test std_build::tests::a_program_is_raw_when_its_root_says_no_std ... ok
+test std_build::tests::a_test_targets_package_is_under_the_std ... ok
+test std_build::tests::the_cap_comes_off_the_linted_crates_command_alone ... ok
+test std_build::tests::the_cap_is_found_by_its_flag ... ok
+test std_build::tests::the_diagnostics_are_the_rendered_texts ... ok
+test std_build::tests::the_harness_choice_reaches_a_test_target_alone ... ok
+test std_build::tests::the_overlay_directory_is_where_the_edits_expect_std ... ok
+test std_build::tests::the_paths_are_the_trees ... ok
+test std_build::tests::the_test_executable_is_cargos_own_account ... ok
+test lintcontract::tests::lintcontract_rejects_missing_lint_opt_in ... ok
+test rforkh::tests::rforkh_check_rejects_missing_empty_and_stale ... ok
+test overlay_lints::tests::the_overlay_keeps_its_policy ... ok
+test overlay_lints::tests::the_root_is_the_whole_overlay ... ok
+test std_overlay::tests::the_edits_are_the_plans ... ok
+test std_overlay::tests::the_overlay_files_are_where_the_tree_expects_them ... ok
+test image::tests::emit_manifest_prefers_relative_path_then_basename_then_lexical ... ok
+test lintcontract::tests::lintcontract_rejects_toolchain_and_cargo_config_drift ... ok
+test std_overlay::tests::copy_tree_follows_symlinks_and_writes_writable ... ok
+test std_upstream::tests::a_capture_is_judged_against_the_pins ... ok
+test std_upstream::tests::a_capture_is_read_by_its_markers ... ok
+test std_upstream::tests::a_file_without_the_markers_is_refused - should panic ... ok
+test std_upstream::tests::a_filtered_target_s_row_says_how_many ... ok
+test std_upstream::tests::a_result_line_is_read ... ok
+test std_upstream::tests::a_table_replaces_the_last_between_the_markers ... ok
+test std_upstream::tests::a_torn_result_line_is_read ... FAILED
+test std_overlay::tests::the_test_edits_are_the_plans ... ok
+test std_upstream::tests::the_end_marker_s_status_is_read ... ok
+test std_upstream::tests::the_gate_runs_the_suite_and_every_target ... ok
+test std_upstream::tests::the_image_manifest_is_the_chain_s_entries_and_the_targets ... ok
+test std_upstream::tests::the_package_names_every_target_by_an_absolute_path ... ok
+test std_upstream::tests::the_pins_are_the_gate_s_binaries ... ok
+test std_upstream::tests::the_suite_image_is_the_chain_s_and_the_targets ... ok
+test std_upstream::tests::the_suite_image_parses_and_names_every_target_once ... ok
+test std_upstream::tests::the_table_names_what_each_came_to ... ok
+test lintcontract::tests::lintcontract_workspace_passes ... ok
+test std_upstream::tests::the_targets_names_are_their_own ... ok
+test symbolize::tests::a_file_that_is_not_a_programs_elf_is_named_with_what_is_wrong ... ok
+test symbolize::tests::a_function_wins_over_a_label_and_the_smaller_over_the_larger ... ok
+test symbolize::tests::a_symbol_names_the_bytes_of_its_size_and_a_sizeless_one_its_address_alone ... ok
+test symbolize::tests::an_address_is_hexadecimal_and_may_carry_the_kernels_pc ... ok
+test symbolize::tests::refusals_are_by_name ... ok
+test symbolize::tests::rusts_names_are_demangled_and_an_unmangled_one_stays ... ok
+test symbolize::tests::the_report_names_each_address_or_says_that_nothing_does ... ok
+test test9p::tests::test9p_command_specs_name_every_listed_file ... ok
+test test9p::tests::test9p_has_a_scalar_backend_twin_for_every_leg ... ok
+test test9p::tests::test9p_lists_the_five_port_files_and_the_crypto_session_pins ... ok
+test lintcontract::tests::lintcontract_rejects_unsafe_outside_tpht ... ok
+test std_overlay::tests::an_anchor_missing_or_twice_is_named ... ok
+test test9p::tests::test9p_rejects_a_leg_with_one_zero_test_result_line ... ok
+test test9p::tests::test9p_reports_the_first_failing_leg ... ok
+test test9p::tests::test9p_runs_one_leg_per_listed_port_file ... ok
+test test9p::tests::test9p_treats_zero_tests_as_an_error ... ok
+test test9p::tests::test9p_uses_the_program_it_is_given ... ok
+test tests::netdev_all_q35_tomls_carry_the_mode_tables ... ok
+test tests::netdev_embedded_default_config_is_slirp ... ok
+test testuser::tests::testuser_a_shell_leg_is_judged_by_its_status_alone ... ok
+test testuser::tests::testuser_lists_the_pilots ... ok
+test testuser::tests::testuser_refuses_a_failed_result_line ... ok
+test testuser::tests::testuser_refuses_a_slow_core ... ok
+test test9p::tests::test9p_refuses_when_a_listed_file_is_missing ... ok
+test testuser::tests::testuser_reports_the_first_failing_leg ... ok
+test testuser::tests::testuser_runs_every_leg_when_all_pass ... ok
+test testuser::tests::testuser_specs_name_every_listed_core ... ok
+test testuser::tests::testuser_treats_zero_tests_as_an_error ... ok
+test testuser::tests::testuser_uses_the_program_it_is_given ... ok
+test uregcheck::tests::amd64_drift_names_the_divergent_field ... ok
+test uregcheck::tests::amd64_field_count_drift_is_reported ... ok
+test uregcheck::tests::amd64_frozen_header_matches_the_pinned_table ... ok
+test uregcheck::tests::amd64_negative_control_fires_and_loudly_fails_when_broken ... ok
+test uregcheck::tests::amd64_quartet_removal_is_drift_not_a_pass ... ok
+test uregcheck::tests::amd64_typedef_form_is_not_the_bare_struct ... ok
+test uregcheck::tests::block_comments_are_stripped_before_parsing ... ok
+test uregcheck::tests::drift_names_the_divergent_field ... ok
+test uregcheck::tests::field_count_drift_is_reported ... ok
+test uregcheck::tests::frozen_header_matches_the_pinned_table ... ok
+test uregcheck::tests::union_counts_as_one_slot_under_either_name ... ok
+test std_upstream::tests::the_crate_attributes_are_gates_their_files_lack ... ok
+test std_overlay::tests::the_test_edits_apply_to_the_toolchains_own_tests ... ok
+test lintcontract::tests::lintcontract_rejects_kernel_dependency ... ok
+test lintcontract::tests::lintcontract_rejects_the_heap_store_outside_test_code_in_a_kernel_crate ... ok
+test std_overlay::tests::every_edit_applies_to_a_tree_holding_its_anchors ... ok
+test std_upstream::tests::the_targets_are_the_toolchains_own ... ok
+test testuser::tests::testuser_refuses_when_a_listed_core_is_missing ... ok
+test std_overlay::tests::the_edits_apply_to_the_toolchains_own_sources ... ok
+test std_overlay::tests::the_zero_channel_s_packet_is_the_heap_s ... ok
+test image::tests::an_info_run_without_an_authdom_token_fails_named ... ok
+test image::tests::a_refused_pairing_is_an_image_generator_authdomain_pairing_error ... ok
+test image::tests::ndb_template_rejects_a_named_token_with_no_value_source ... ok
+test image::tests::ndb_template_rejects_an_unsubstituted_token ... ok
+test test9p::tests::test9p_refuses_when_exactly_one_listed_file_is_missing ... ok
+test image::tests::authdomain_stages_homes_writes_0600_creds_and_never_logs_the_password ... ok
+test image::tests::ndb_template_substitutes_the_named_tokens_and_appends_the_named_row ... ok
+test image::tests::a_second_bake_overwrites_the_creds_with_new_values ... ok
+
+failures:
+
+---- std_upstream::tests::a_torn_result_line_is_read stdout ----
+
+thread 'std_upstream::tests::a_torn_result_line_is_read' (101447317) panicked at xtask/src/std_upstream.rs:1216:9:
+assertion `left == right` failed: the fault at the head: the counts begin the next line
+  left: None
+ right: Some((true, Counts { passed: 0, failed: 0, ignored: 0, filtered: 0 }))
+
+
+failures:
+    std_upstream::tests::a_torn_result_line_is_read
+
+test result: FAILED. 199 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.05s
+
+error: test failed, to rerun pass `-p xtask --lib`
