@@ -27,7 +27,7 @@ pub use fcall::{
 };
 pub use frame::{BAD_LENGTH, read_message, write_message};
 pub use serve::{
-    Fid, Handler, OCEXEC, OEXEC, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE, Result, serve,
+    Fid, Handler, OCEXEC, OEXEC, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE, Result, Server, serve,
 };
 pub use stat::{
     DMAPPEND, DMDIR, DMEXCL, DMEXEC, DMREAD, DMTMP, DMWRITE, STAT_FIXED_LEN, Stat, stat_check,
