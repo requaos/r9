@@ -153,7 +153,7 @@ proc stage {name re} {
             fail $name "the program failed (its FAIL lines are in the capture)"
         }
         -re {ventitest panicked|ventitest failed} { fail $name "the program died" }
-        -re {namec: [^\r\n]*|rc: [^\r\n]*} {
+        -re {namec: [^\r\n]*|/bin/ventitest:[^\r\n]*(not found|does not exist)} {
             fail $name "the shell refused the program (its words are in the capture)"
         }
         -re {ventitest: PASS [a-z]+} { fail $name "a PASS line this stage did not expect (the capture has it)" }
