@@ -26,7 +26,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::ffi::OsString;
+use crate::ffi::{OsStr, OsString};
 use crate::fmt;
 use crate::fs::TryLockError;
 use crate::hash::Hash;
@@ -59,6 +59,11 @@ pub use unsupported_fs::{FileTimes, link, readlink, symlink};
 const FIXED: usize = 41;
 
 /// Where the fixed part's fields sit.
+const TYPE: usize = 2;
+const DEV: usize = 4;
+const QID_TYPE: usize = 8;
+const QID_VERS: usize = 9;
+const QID_PATH: usize = 13;
 const MODE: usize = 21;
 const ATIME: usize = 25;
 const MTIME: usize = 29;
@@ -133,53 +138,146 @@ fn identity(p: &Path) -> Option<[u8; 17]> {
         let mut buf = [0u8; STAT_MAX];
         let n = cvt(raw::stat(name, &mut buf))?;
         let mut id = [0u8; 17];
-        id.copy_from_slice(&record(&buf[..n])?.0[4..21]);
+        id.copy_from_slice(&record(&buf[..n])?.fixed[4..21]);
         Ok(id)
     })
     .ok()
 }
 
-/// A stat(5) record starting at `b`'s first byte: its fixed part, its name
-/// and the record's whole length; `InvalidData` when what is there is not
-/// one whole record — too short for the fixed part, a size that ends
-/// before the fixed part or past the buffer, a name that runs past the end.
-fn record(b: &[u8]) -> io::Result<(&[u8; FIXED], &[u8], usize)> {
-    const NOT_ONE: io::Error =
-        io::const_error!(io::ErrorKind::InvalidData, "not one whole stat record");
+/// A stat(5) record that is not one: too short for the fixed part, a size
+/// that ends before the fixed part or past the buffer, or a name or owner
+/// that runs past the record's end.
+const NOT_ONE_RECORD: io::Error =
+    io::const_error!(io::ErrorKind::InvalidData, "not one whole stat record");
+
+/// One whole stat(5) record at `b`'s start: its fixed part, its name, its
+/// owners (uid, gid and muid, in the record's order) and its whole length.
+struct Record<'a> {
+    fixed: &'a [u8; FIXED],
+    name: &'a [u8],
+    owners: [&'a [u8]; 3],
+    /// The size word and what it counts: where the next record starts.
+    whole: usize,
+}
+
+/// The length-prefixed string at `at` within the record that ends at
+/// `whole`; `InvalidData` when its length word or its bytes run past it.
+fn field<'a>(b: &'a [u8], at: &mut usize, whole: usize) -> io::Result<&'a [u8]> {
+    if *at + 2 > whole {
+        return Err(NOT_ONE_RECORD);
+    }
+    let start = *at + 2;
+    let end = start + u16_at(b, *at) as usize;
+    if end > whole {
+        return Err(NOT_ONE_RECORD);
+    }
+    *at = end;
+    Ok(&b[start..end])
+}
+
+/// A stat(5) record starting at `b`'s first byte, decoded as one whole
+/// record (`Record`); `InvalidData` when what is there is not one.
+fn record(b: &[u8]) -> io::Result<Record<'_>> {
     if b.len() < FIXED {
-        return Err(NOT_ONE);
+        return Err(NOT_ONE_RECORD);
     }
     let whole = 2 + u16_at(b, 0) as usize;
     if whole < FIXED || whole > b.len() {
-        return Err(NOT_ONE);
+        return Err(NOT_ONE_RECORD);
     }
-    let name = FIXED + 2;
-    let name_len = u16_at(b, FIXED) as usize;
-    if name + name_len > whole {
-        return Err(NOT_ONE);
-    }
-    Ok((b[..FIXED].try_into().unwrap(), &b[name..name + name_len], whole))
+    let mut at = FIXED;
+    let name = field(b, &mut at, whole)?;
+    let uid = field(b, &mut at, whole)?;
+    let gid = field(b, &mut at, whole)?;
+    let muid = field(b, &mut at, whole)?;
+    Ok(Record { fixed: b[..FIXED].try_into().unwrap(), name, owners: [uid, gid, muid], whole })
 }
 
-/// What a file is, as the fixed part of its stat(5) record: kept as it
-/// came, so that every field of it stays reachable.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// What a file is, as its stat(5) record: the fixed part kept as it came,
+/// so that every field of it stays reachable, and the owners the record's
+/// variable tail holds.
+#[derive(Clone, PartialEq, Eq)]
 pub struct FileAttr {
     stat: [u8; FIXED],
+    uid: OsString,
+    gid: OsString,
+    muid: OsString,
 }
 
 impl FileAttr {
     /// The record at `b`'s start, which must be one whole record.
     fn of(b: &[u8]) -> io::Result<FileAttr> {
-        Ok(FileAttr { stat: *record(b)?.0 })
+        let record = record(b)?;
+        let [uid, gid, muid] = record.owners;
+        Ok(FileAttr {
+            stat: *record.fixed,
+            uid: os_string(uid),
+            gid: os_string(gid),
+            muid: os_string(muid),
+        })
     }
 
     fn u32_at(&self, at: usize) -> u32 {
         u32::from_le_bytes(self.stat[at..at + 4].try_into().unwrap())
     }
 
+    fn u64_at(&self, at: usize) -> u64 {
+        u64::from_le_bytes(self.stat[at..at + 8].try_into().unwrap())
+    }
+
+    /// The record's `type`: the server's word for the file, "for kernel
+    /// use" (stat(5)) — the kernel's own devices say zero.
+    pub(crate) fn type_(&self) -> u16 {
+        u16_at(&self.stat, TYPE)
+    }
+
+    /// The record's `dev`: the device the file lives on.
+    pub(crate) fn dev(&self) -> u32 {
+        self.u32_at(DEV)
+    }
+
+    /// The record's qid as (type, version, path).
+    pub(crate) fn qid(&self) -> (u8, u32, u64) {
+        (self.stat[QID_TYPE], self.u32_at(QID_VERS), self.u64_at(QID_PATH))
+    }
+
+    /// The record's mode word, the flags above the permission bits included.
+    pub(crate) fn mode(&self) -> u32 {
+        self.u32_at(MODE)
+    }
+
+    /// The record's `length`: the file's size in bytes.
+    pub(crate) fn length(&self) -> u64 {
+        self.u64_at(LENGTH)
+    }
+
+    /// The record's `atime`, in seconds since the epoch.
+    pub(crate) fn atime(&self) -> u32 {
+        self.u32_at(ATIME)
+    }
+
+    /// The record's `mtime`, in seconds since the epoch.
+    pub(crate) fn mtime(&self) -> u32 {
+        self.u32_at(MTIME)
+    }
+
+    /// The record's owner.
+    pub(crate) fn uid(&self) -> &OsStr {
+        self.uid.as_os_str()
+    }
+
+    /// The record's group.
+    pub(crate) fn gid(&self) -> &OsStr {
+        self.gid.as_os_str()
+    }
+
+    /// The record's last writer, which a server without one leaves its uid.
+    pub(crate) fn muid(&self) -> &OsStr {
+        self.muid.as_os_str()
+    }
+
     pub fn size(&self) -> u64 {
-        u64::from_le_bytes(self.stat[LENGTH..FIXED].try_into().unwrap())
+        self.length()
     }
 
     pub fn perm(&self) -> FilePermissions {
@@ -353,15 +451,24 @@ impl Iterator for ReadDir {
             }
             match record(&self.buf[self.pos..self.end]) {
                 // The directory's own entry, and its parent's, are not entries.
-                Ok((stat, name, whole)) if name == &b"."[..] || name == &b".."[..] => {
-                    self.pos += whole;
-                    self.at += whole as u64;
+                Ok(record) if record.name == &b"."[..] || record.name == &b".."[..] => {
+                    self.pos += record.whole;
+                    self.at += record.whole as u64;
                 }
-                Ok((stat, name, whole)) => {
-                    let path = self.root.join(os_string(name));
-                    self.pos += whole;
-                    self.at += whole as u64;
-                    return Some(Ok(DirEntry { path, stat: FileAttr { stat: *stat } }));
+                Ok(record) => {
+                    // The record the listing already holds is the entry's
+                    // metadata: its owners are read from it, no second stat.
+                    let stat = match FileAttr::of(&self.buf[self.pos..self.end]) {
+                        Ok(stat) => stat,
+                        Err(err) => {
+                            self.done = true;
+                            return Some(Err(err));
+                        }
+                    };
+                    let path = self.root.join(os_string(record.name));
+                    self.pos += record.whole;
+                    self.at += record.whole as u64;
+                    return Some(Ok(DirEntry { path, stat }));
                 }
                 Err(err) => {
                     self.done = true;
@@ -393,9 +500,10 @@ impl DirEntry {
         self.path.file_name().unwrap_or_default().to_os_string()
     }
 
-    /// The entry's record, read with the directory: no second call.
+    /// The entry's record, read with the directory: no second call, its
+    /// owners among what it holds.
     pub fn metadata(&self) -> io::Result<FileAttr> {
-        Ok(self.stat)
+        Ok(self.stat.clone())
     }
 
     pub fn file_type(&self) -> io::Result<FileType> {
@@ -822,7 +930,8 @@ pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
     named(old, &|old| {
         let mut buf = [0u8; STAT_MAX];
         let n = cvt(raw::stat(old, &mut buf))?;
-        let (_, was, whole) = record(&buf[..n])?;
+        let record = record(&buf[..n])?;
+        let (was, whole) = (record.name, record.whole);
         let mut edited = Vec::with_capacity(whole - was.len() + last.len());
         edited.extend_from_slice(&buf[..FIXED]);
         edited.extend_from_slice(&(last.len() as u16).to_le_bytes());

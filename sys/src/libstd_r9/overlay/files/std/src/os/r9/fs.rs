@@ -1,11 +1,13 @@
-//! Plan 9's additions to `std::fs`'s open options and permissions: the
-//! permission bits a new file takes, `open(2)`'s two flags, and the mode
-//! word read back (plan 09-19).
+//! Plan 9's additions to `std::fs`'s open options, permissions and
+//! metadata: the permission bits a new file takes, `open(2)`'s two flags,
+//! the mode word read back (plan 09-19), and the stat(5) record's fields
+//! with its owners (plan 11-01).
 //!
 //! `std::fs::OpenOptions` asks for an access mode, a create and a
 //! truncate; Plan 9's `open(2)` takes two bits more and `create(2)` a
 //! permission word, and these are them.  A unix program knows the same
-//! three as `std::os::unix::fs::OpenOptionsExt` and `PermissionsExt`.
+//! three as `std::os::unix::fs::OpenOptionsExt` and `PermissionsExt`, and
+//! the record's fields as `std::os::unix::fs::MetadataExt`.
 //!
 //! Under `std::os::r9`, one of the overlay's signature directories, for
 //! its parent's sake (`fork`'s `unsafe fn`): this file declares none, and
@@ -16,7 +18,8 @@
 #![forbid(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use crate::fs::{OpenOptions, Permissions};
+use crate::ffi::OsStr;
+use crate::fs::{Metadata, OpenOptions, Permissions};
 use crate::sys::{AsInner, AsInnerMut, FromInner};
 
 /// Plan 9's additions to [`OpenOptions`](crate::fs::OpenOptions).
@@ -101,5 +104,120 @@ impl PermissionsExt for Permissions {
 
     fn from_mode(mode: u32) -> Permissions {
         Permissions::from_inner(FromInner::from_inner(mode))
+    }
+}
+
+/// A file's qid — stat(5)'s identity of a file where unix keeps an inode
+/// number: `path` names it, `vers` changes with its contents and `typ` is
+/// its kind of file (`QTDIR` for a directory).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[stable(feature = "r9_ext", since = "1.95.0")]
+pub struct Qid {
+    /// The server's number for the file, unique on its device.
+    #[stable(feature = "r9_ext", since = "1.95.0")]
+    pub path: u64,
+    /// The version of the file's contents.
+    #[stable(feature = "r9_ext", since = "1.95.0")]
+    pub vers: u32,
+    /// The kind of file: `QTDIR`, or zero for a plain file (stat(5)).
+    #[stable(feature = "r9_ext", since = "1.95.0")]
+    pub typ: u8,
+}
+
+/// Plan 9's additions to [`Metadata`]: the stat(5) record's fields, as the
+/// file server wrote it — the fixed part and the owners the record's
+/// variable tail holds.
+///
+/// A unix program knows the same fields as `std::os::unix::fs::MetadataExt`;
+/// Plan 9's owners are byte strings rather than numbers, and its identity
+/// is a [`Qid`] rather than an inode.
+#[stable(feature = "r9_ext", since = "1.95.0")]
+pub trait MetadataExt {
+    /// The device the file is on: the stat(5) record's `dev`.
+    #[stable(feature = "r9_ext", since = "1.95.0")]
+    fn dev(&self) -> u32;
+
+    /// The file's qid: its server's name for it, its version and its kind.
+    #[stable(feature = "r9_ext", since = "1.95.0")]
+    fn qid(&self) -> Qid;
+
+    /// The mode word: the permission bits in its low nine, and the flags
+    /// above them (`DMDIR`, `DMAPPEND`, `DMEXCL`).
+    #[stable(feature = "r9_ext", since = "1.95.0")]
+    fn mode(&self) -> u32;
+
+    /// The file's length in bytes: the record's `length`.
+    #[stable(feature = "r9_ext", since = "1.95.0")]
+    fn length(&self) -> u64;
+
+    /// The last read, in seconds since the epoch — stat(5) keeps no
+    /// nanoseconds.
+    #[stable(feature = "r9_ext", since = "1.95.0")]
+    fn atime(&self) -> u32;
+
+    /// The last write, in seconds since the epoch.
+    #[stable(feature = "r9_ext", since = "1.95.0")]
+    fn mtime(&self) -> u32;
+
+    /// The record's `type`: the server's word for the file, "for kernel
+    /// use"; the kernel's own devices say zero.
+    #[stable(feature = "r9_ext", since = "1.95.0")]
+    fn type_(&self) -> u16;
+
+    /// The file's owner, a byte string rather than a uid.
+    #[stable(feature = "r9_ext", since = "1.95.0")]
+    fn uid(&self) -> &OsStr;
+
+    /// The file's group.
+    #[stable(feature = "r9_ext", since = "1.95.0")]
+    fn gid(&self) -> &OsStr;
+
+    /// The last writer of the file, which a server without one leaves its
+    /// uid.
+    #[stable(feature = "r9_ext", since = "1.95.0")]
+    fn muid(&self) -> &OsStr;
+}
+
+#[stable(feature = "r9_ext", since = "1.95.0")]
+impl MetadataExt for Metadata {
+    fn dev(&self) -> u32 {
+        self.as_inner().dev()
+    }
+
+    fn qid(&self) -> Qid {
+        let (typ, vers, path) = self.as_inner().qid();
+        Qid { path, vers, typ }
+    }
+
+    fn mode(&self) -> u32 {
+        self.as_inner().mode()
+    }
+
+    fn length(&self) -> u64 {
+        self.as_inner().length()
+    }
+
+    fn atime(&self) -> u32 {
+        self.as_inner().atime()
+    }
+
+    fn mtime(&self) -> u32 {
+        self.as_inner().mtime()
+    }
+
+    fn type_(&self) -> u16 {
+        self.as_inner().type_()
+    }
+
+    fn uid(&self) -> &OsStr {
+        self.as_inner().uid()
+    }
+
+    fn gid(&self) -> &OsStr {
+        self.as_inner().gid()
+    }
+
+    fn muid(&self) -> &OsStr {
+        self.as_inner().muid()
     }
 }
