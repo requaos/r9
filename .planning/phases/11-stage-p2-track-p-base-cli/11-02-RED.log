@@ -1,0 +1,104 @@
+== 11-02 RED — Task 1: the cat host pins before the core ==
+== 2026-12-12T03:12:21Z — nix develop -c cargo test --lib --manifest-path sys/src/libstd_r9/examples/cat/Cargo.toml
+r9 devshell: rustc 1.95.0-nightly (842bd5be2 2026-01-29)
+QEMU emulator version 11.1.2
+apps: nix run .#build | nix run .#boot-virt | nix run .#default
+harvey supply: R9_HARVEY_DIR_ARM64=/nix/store/xv59xxmjf9d0q4lqfgiiv7p58x98l9cy-harvey-tree-arm64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_DIR_AMD64=/nix/store/24n9809l3fbciw0pv2iy72214bxkwzh3-harvey-tree-amd64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_REFERENCE_AMD64=/nix/store/bkikd62y4gg76aq512vmakjd15q0hisd-harvey-reference-amd64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_REFERENCE_ARM64=/nix/store/9v12xrgr6kflf5skgc1dcxjfmjjqqsix-harvey-reference-arm64-0 (lazy; realised on first use)
+   Compiling cat v0.1.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/sys/src/libstd_r9/examples/cat)
+warning: function `message` is never used
+  --> src/lib.rs:67:4
+   |
+67 | fn message(prefix: &str, name: &OsStr, error: &io::Error) -> Message {
+   |    ^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `cat` (lib test) generated 1 warning
+    Finished `test` profile [optimized] target(s) in 1.09s
+     Running unittests src/lib.rs (sys/src/libstd_r9/examples/cat/target/debug/deps/cat-50a51c32e35c32cf)
+
+running 10 tests
+test tests::a_writer_whose_write_fails_says_write_error_copying ... FAILED
+test tests::no_operands_read_the_standard_input ... FAILED
+test tests::a_reader_that_fails_mid_file_says_error_reading ... FAILED
+test tests::the_copy_loop_uses_the_donor_s_sixteen_kib_buffer ... FAILED
+test tests::a_file_with_no_trailing_newline_is_copied_whole ... FAILED
+test tests::a_file_larger_than_the_buffer_is_copied_whole ... FAILED
+test tests::one_file_is_copied_byte_for_byte ... FAILED
+test tests::an_open_error_carries_its_name ... FAILED
+test tests::two_files_are_concatenated_in_order ... FAILED
+test tests::a_literal_dash_is_a_file_name ... FAILED
+
+failures:
+
+---- tests::a_writer_whose_write_fails_says_write_error_copying stdout ----
+
+thread 'tests::a_writer_whose_write_fails_says_write_error_copying' (94907508) panicked at src/lib.rs:93:5:
+not implemented: the core is written after its pins fail (11-02 RED)
+
+---- tests::no_operands_read_the_standard_input stdout ----
+
+thread 'tests::no_operands_read_the_standard_input' (94907510) panicked at src/lib.rs:93:5:
+not implemented: the core is written after its pins fail (11-02 RED)
+
+---- tests::a_reader_that_fails_mid_file_says_error_reading stdout ----
+
+thread 'tests::a_reader_that_fails_mid_file_says_error_reading' (94907507) panicked at src/lib.rs:93:5:
+not implemented: the core is written after its pins fail (11-02 RED)
+
+---- tests::the_copy_loop_uses_the_donor_s_sixteen_kib_buffer stdout ----
+
+thread 'tests::the_copy_loop_uses_the_donor_s_sixteen_kib_buffer' (94907512) panicked at src/lib.rs:93:5:
+not implemented: the core is written after its pins fail (11-02 RED)
+
+---- tests::a_file_with_no_trailing_newline_is_copied_whole stdout ----
+
+thread 'tests::a_file_with_no_trailing_newline_is_copied_whole' (94907505) panicked at src/lib.rs:93:5:
+not implemented: the core is written after its pins fail (11-02 RED)
+
+---- tests::a_file_larger_than_the_buffer_is_copied_whole stdout ----
+
+thread 'tests::a_file_larger_than_the_buffer_is_copied_whole' (94907504) panicked at src/lib.rs:93:5:
+not implemented: the core is written after its pins fail (11-02 RED)
+
+---- tests::one_file_is_copied_byte_for_byte stdout ----
+
+thread 'tests::one_file_is_copied_byte_for_byte' (94907511) panicked at src/lib.rs:93:5:
+not implemented: the core is written after its pins fail (11-02 RED)
+
+---- tests::an_open_error_carries_its_name stdout ----
+
+thread 'tests::an_open_error_carries_its_name' (94907509) panicked at src/lib.rs:93:5:
+not implemented: the core is written after its pins fail (11-02 RED)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::two_files_are_concatenated_in_order stdout ----
+
+thread 'tests::two_files_are_concatenated_in_order' (94907513) panicked at src/lib.rs:93:5:
+not implemented: the core is written after its pins fail (11-02 RED)
+
+---- tests::a_literal_dash_is_a_file_name stdout ----
+
+thread 'tests::a_literal_dash_is_a_file_name' (94907506) panicked at src/lib.rs:93:5:
+not implemented: the core is written after its pins fail (11-02 RED)
+
+
+failures:
+    tests::a_file_larger_than_the_buffer_is_copied_whole
+    tests::a_file_with_no_trailing_newline_is_copied_whole
+    tests::a_literal_dash_is_a_file_name
+    tests::a_reader_that_fails_mid_file_says_error_reading
+    tests::a_writer_whose_write_fails_says_write_error_copying
+    tests::an_open_error_carries_its_name
+    tests::no_operands_read_the_standard_input
+    tests::one_file_is_copied_byte_for_byte
+    tests::the_copy_loop_uses_the_donor_s_sixteen_kib_buffer
+    tests::two_files_are_concatenated_in_order
+
+test result: FAILED. 0 passed; 10 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--lib`
+== exit status: 101 (expected non-zero: every pin fails before the core exists)

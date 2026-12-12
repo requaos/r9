@@ -40,6 +40,7 @@ pub const USER_CORES: &[&str] = &[
     "cmdlib",
     "rhello",
     "wc",
+    "cat",
     "r9-9p",
     "factotum",
     "domctl",
@@ -375,7 +376,7 @@ mod tests {
                     assert_eq!(&shell.args[..3], ["build", "--bin", core], "{core}: its shell")
                 }
                 None => assert!(
-                    ["cmdlib", "r9-9p", "factotum"].contains(core),
+                    ["cmdlib", "r9-9p", "factotum", "cat"].contains(core),
                     "{core}: a library alone or r9-only shell has no host shell"
                 ),
             }
@@ -392,6 +393,7 @@ mod tests {
                 "cmdlib",
                 "rhello",
                 "wc",
+                "cat",
                 "r9-9p",
                 "factotum",
                 "domctl",
