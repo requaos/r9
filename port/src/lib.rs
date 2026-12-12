@@ -43,6 +43,7 @@ pub mod dat;
 pub mod devcons;
 #[forbid(unsafe_code)]
 pub mod devenv;
+#[forbid(unsafe_code)] pub mod devaudio;
 #[forbid(unsafe_code)]
 pub mod devdup;
 #[forbid(unsafe_code)]
