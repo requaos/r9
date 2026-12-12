@@ -180,3 +180,32 @@ error: test failed, to rerun pass `--lib`
    0 (the mount crate does not exist at HEAD)
 == grep -c '"mount"' xtask/src/testuser.rs at HEAD:
    0
+
+== 11-06 RED — Task 2: the clitest mount leg, the source red before the checks ==
+== 2026-12-12T08:52:34Z at HEAD (52037578)
+== grep -c 'clitest: PASS 16 checks' sys/src/libstd_r9/examples/clitest/src/main.rs
+   0 (the mount leg is not written)
+== grep -c 'r9_9p' sys/src/libstd_r9/examples/clitest/Cargo.toml
+   0 (clitest has no 9P dependency)
+
+== 11-06 RED — Tasks 2/3: the clitest mount leg before the image stages /bin/mount ==
+== 2026-12-12T09:03:01Z — env R9_SMOKE_DRIVER=target/11-06-red/smoke-r9-red.expect
+== R9_GATE_OUT=target/11-06-red/gates nix run .#boot-r9-smoke
+== (the temp driver expects clitest's first mount check to fail, so the red is named,
+== not left to a stage timeout; nothing in the committed tree changed for it)
+--
+clitest: the bind and mount legs in a private name space
+clitest: ok bind-c-default-replace
+clitest: ok bind-replace-after-c
+clitest: ok bind-a-after-replace
+clitest: ok bind-b-before-union
+clitest: ok bind-a-b-usage
+clitest: ok bind-missing-new-wording
+clitest: ok bind-missing-old-wording
+clitest: ok bind-file-target-wording
+clitest: ok bind-q-silent
+clitest: FAIL mount-n-service: mount -n /srv/clitest /mnt: status `exec`, stdout ``, stderr `clitest: exec /bin/mount: '/bin/mount' file does not exist (os error 1)`
+--
+smoke-r9: stage ok — clitest-mount-red
+smoke-r9: ALL STAGES PASS (the red stage matched, exit 0)
+== exit status: 0 (the driver named the red; the mount binary is absent from bootfs)
