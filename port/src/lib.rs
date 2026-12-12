@@ -48,6 +48,10 @@ pub mod devdup;
 #[forbid(unsafe_code)]
 pub mod devether;
 #[forbid(unsafe_code)]
+pub mod devdraw;
+#[forbid(unsafe_code)]
+pub mod devgpu;
+#[forbid(unsafe_code)]
 pub mod devip;
 // devip_waker (the file is port/src/devip/waker.rs) — the phase-08 ONE
 // named unsafe site in the devip work: the smoltcp socket-waker → r9

@@ -1,0 +1,317 @@
+//! Venus context lifecycle, command submission and fence waits.
+//!
+//! Opening `/dev/gpu/clone` allocates the kernel context; the context
+//! then holds `<ctx>/ctl`, `<ctx>/cmd`, `<ctx>/blob` and `<ctx>/fence`.
+//! Command bytes queue in a bounded 64 KiB buffer; `emit` asks the kernel
+//! to stamp and submit them with the next monotonic fence, and `wait`
+//! drives the fence to retirement.
+
+#![forbid(unsafe_code)]
+
+use alloc::format;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::cell::{Cell, RefCell};
+use core::fmt;
+
+use crate::BlobUsage;
+use crate::transport::{GpuTransport, Handle, Node};
+use crate::wire::{MAX_CMD_BUF, validate_stream};
+
+/// A 32-bit VirtIO-GPU host resource handle.
+pub type GpuResId = u32;
+/// A 64-bit monotonic `#G` fence sequence identifier.
+pub type FenceId = u64;
+
+/// Every refusal the userland transport reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VenusError {
+    OpenFailed(i32),
+    ReadFailed(i32),
+    WriteFailed(i32),
+    MalformedContextId,
+    FenceTimeout,
+    BlobAllocFailed,
+    SegmentMapFailed,
+    InvalidHeader,
+    OutOfBounds,
+    Unsupported,
+}
+
+impl fmt::Display for VenusError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            VenusError::OpenFailed(e) => write!(f, "r9-venus: open failed ({e})"),
+            VenusError::ReadFailed(e) => write!(f, "r9-venus: read failed ({e})"),
+            VenusError::WriteFailed(e) => write!(f, "r9-venus: write failed ({e})"),
+            VenusError::MalformedContextId => f.write_str("r9-venus: malformed context id"),
+            VenusError::FenceTimeout => f.write_str("r9-venus: fence did not retire"),
+            VenusError::BlobAllocFailed => f.write_str("r9-venus: blob allocation failed"),
+            VenusError::SegmentMapFailed => f.write_str("r9-venus: blob mapping failed"),
+            VenusError::InvalidHeader => f.write_str("r9-venus: invalid command header"),
+            VenusError::OutOfBounds => f.write_str("r9-venus: out of bounds"),
+            VenusError::Unsupported => f.write_str("r9-venus: unsupported request"),
+        }
+    }
+}
+
+/// How many times `wait_fence` polls the kernel before refusing.  The
+/// kernel side blocks on a real fence; the host mock retires on demand.
+pub const FENCE_WAIT_POLLS: usize = 1024;
+
+/// A Venus context.
+pub struct GpuContext<T: GpuTransport> {
+    pub ctx_id: u32,
+    clone: Handle,
+    ctl: Handle,
+    cmd: Handle,
+    blob: Handle,
+    fence: Handle,
+    transport: RefCell<T>,
+    next_obj_id: Cell<u64>,
+    next_blob_slot: Cell<u32>,
+    cmd_ring: RefCell<Vec<u8>>,
+}
+
+impl<T: GpuTransport> GpuContext<T> {
+    /// Allocate a kernel context and open its four nodes.
+    pub fn open(transport: T) -> Result<Arc<Self>, VenusError> {
+        let mut transport = transport;
+        let session = transport.open_clone()?;
+        let ctl = match transport.open_node(session.ctx_id, Node::Ctl) {
+            Ok(handle) => handle,
+            Err(e) => {
+                transport.close(session.handle);
+                return Err(e);
+            }
+        };
+        let cmd = match transport.open_node(session.ctx_id, Node::Cmd) {
+            Ok(handle) => handle,
+            Err(e) => {
+                transport.close(ctl);
+                transport.close(session.handle);
+                return Err(e);
+            }
+        };
+        let blob = match transport.open_node(session.ctx_id, Node::Blob) {
+            Ok(handle) => handle,
+            Err(e) => {
+                transport.close(cmd);
+                transport.close(ctl);
+                transport.close(session.handle);
+                return Err(e);
+            }
+        };
+        let fence = match transport.open_node(session.ctx_id, Node::Fence) {
+            Ok(handle) => handle,
+            Err(e) => {
+                transport.close(blob);
+                transport.close(cmd);
+                transport.close(ctl);
+                transport.close(session.handle);
+                return Err(e);
+            }
+        };
+        let this = Arc::new(Self {
+            ctx_id: session.ctx_id,
+            clone: session.handle,
+            ctl,
+            cmd,
+            blob,
+            fence,
+            transport: RefCell::new(transport),
+            next_obj_id: Cell::new(100),
+            next_blob_slot: Cell::new(1),
+            cmd_ring: RefCell::new(Vec::with_capacity(MAX_CMD_BUF)),
+        });
+        this.write_ctl(b"init capset=venus\n")?;
+        Ok(this)
+    }
+
+    pub fn ctl_fd(&self) -> Handle {
+        self.ctl
+    }
+
+    pub(crate) fn blob_fd(&self) -> Handle {
+        self.blob
+    }
+
+    pub(crate) fn transport(&self) -> &RefCell<T> {
+        &self.transport
+    }
+
+    /// A monotonically unique Venus object id.
+    pub fn alloc_venus_object_id(&self) -> u64 {
+        let id = self.next_obj_id.get();
+        self.next_obj_id.set(id.wrapping_add(1).max(100));
+        id
+    }
+
+    pub(crate) fn alloc_blob_slot_id(&self) -> u32 {
+        let id = self.next_blob_slot.get();
+        self.next_blob_slot.set(id.wrapping_add(1).max(1));
+        id
+    }
+
+    fn write_ctl(&self, bytes: &[u8]) -> Result<(), VenusError> {
+        let mut transport = self.transport.borrow_mut();
+        let n = transport.write(self.ctl, bytes)?;
+        if n != bytes.len() {
+            return Err(VenusError::WriteFailed(n as i32));
+        }
+        Ok(())
+    }
+
+    fn write_fence(&self, bytes: &[u8]) -> Result<(), VenusError> {
+        let mut transport = self.transport.borrow_mut();
+        let n = transport.write(self.fence, bytes)?;
+        if n != bytes.len() {
+            return Err(VenusError::WriteFailed(n as i32));
+        }
+        Ok(())
+    }
+
+    fn read_fence(&self) -> Result<(FenceId, FenceId), VenusError> {
+        let mut buf = [0u8; 64];
+        let mut transport = self.transport.borrow_mut();
+        let n = transport.read(self.fence, &mut buf)?;
+        let text = core::str::from_utf8(&buf[..n]).map_err(|_| VenusError::FenceTimeout)?;
+        let mut words = text.split_ascii_whitespace();
+        let completed =
+            words.next().and_then(|w| w.parse().ok()).ok_or(VenusError::FenceTimeout)?;
+        let last = words.next().and_then(|w| w.parse().ok()).ok_or(VenusError::FenceTimeout)?;
+        Ok((completed, last))
+    }
+
+    /// Queue an encoded Venus command stream.
+    pub fn submit_bytes(&self, encoded: &[u8]) -> Result<(), VenusError> {
+        validate_stream(encoded)?;
+        let mut ring = self.cmd_ring.borrow_mut();
+        if ring.len() + encoded.len() > MAX_CMD_BUF && !ring.is_empty() {
+            self.flush_commands_locked(&mut ring)?;
+        }
+        if encoded.len() > MAX_CMD_BUF {
+            return Err(VenusError::OutOfBounds);
+        }
+        ring.extend_from_slice(encoded);
+        Ok(())
+    }
+
+    fn flush_commands_locked(&self, ring: &mut Vec<u8>) -> Result<(), VenusError> {
+        if ring.is_empty() {
+            return Ok(());
+        }
+        let mut transport = self.transport.borrow_mut();
+        let n = transport.write(self.cmd, ring)?;
+        if n != ring.len() {
+            return Err(VenusError::WriteFailed(n as i32));
+        }
+        ring.clear();
+        Ok(())
+    }
+
+    /// Write every queued command to `<ctx>/cmd`.
+    pub fn flush_commands(&self) -> Result<(), VenusError> {
+        let mut ring = self.cmd_ring.borrow_mut();
+        self.flush_commands_locked(&mut ring)
+    }
+
+    /// Submit the queued stream and return the kernel-assigned fence.
+    pub fn flush_and_signal_fence(&self) -> Result<FenceId, VenusError> {
+        self.flush_commands()?;
+        self.write_fence(b"emit\n")?;
+        let (_, last) = self.read_fence()?;
+        Ok(last)
+    }
+
+    /// Drive a fence to retirement (bounded polling; the kernel blocks).
+    pub fn wait_fence(&self, target: FenceId) -> Result<(), VenusError> {
+        for _ in 0..FENCE_WAIT_POLLS {
+            self.write_fence(format!("wait {target}\n").as_bytes())?;
+            let (completed, last) = self.read_fence()?;
+            if completed >= target {
+                return Ok(());
+            }
+            if last < target {
+                return Err(VenusError::FenceTimeout);
+            }
+        }
+        Err(VenusError::FenceTimeout)
+    }
+
+    /// Ask the kernel for a host-to-host VRAM blit between two resources.
+    pub fn host_blit_resource(
+        &self,
+        src_res: GpuResId,
+        dst_res: GpuResId,
+        src_xywh: (u32, u32, u32, u32),
+        dst_xywh: (u32, u32, u32, u32),
+    ) -> Result<(), VenusError> {
+        let text = format!(
+            "blit {} {} {} {} {} {} {} {} {} {}\n",
+            src_res,
+            dst_res,
+            src_xywh.0,
+            src_xywh.1,
+            src_xywh.2,
+            src_xywh.3,
+            dst_xywh.0,
+            dst_xywh.1,
+            dst_xywh.2,
+            dst_xywh.3
+        );
+        self.write_ctl(text.as_bytes())
+    }
+
+    /// Allocate one blob through `<ctx>/blob`; the reply is
+    /// `gpu_res_id size slot`.
+    pub(crate) fn alloc_blob_reply(
+        &self,
+        slot: u32,
+        size: usize,
+        usage: BlobUsage,
+    ) -> Result<(GpuResId, usize), VenusError> {
+        let request = format!("alloc {slot} {size} {}\n", usage.mode_name());
+        {
+            let mut transport = self.transport.borrow_mut();
+            let n = transport.write(self.blob, request.as_bytes())?;
+            if n != request.len() {
+                return Err(VenusError::BlobAllocFailed);
+            }
+        }
+        let mut reply = [0u8; 64];
+        let mut transport = self.transport.borrow_mut();
+        let n = transport.read(self.blob, &mut reply).map_err(|_| VenusError::BlobAllocFailed)?;
+        let text = core::str::from_utf8(&reply[..n]).map_err(|_| VenusError::BlobAllocFailed)?;
+        let mut words = text.split_ascii_whitespace();
+        let resource =
+            words.next().and_then(|w| w.parse::<u32>().ok()).ok_or(VenusError::BlobAllocFailed)?;
+        let size = words
+            .next()
+            .and_then(|w| w.parse::<usize>().ok())
+            .ok_or(VenusError::BlobAllocFailed)?;
+        Ok((resource, size))
+    }
+
+    pub(crate) fn free_blob_reply(&self, resource: GpuResId) -> Result<(), VenusError> {
+        let request = format!("free {resource}\n");
+        let mut transport = self.transport.borrow_mut();
+        let n = transport.write(self.blob, request.as_bytes())?;
+        if n != request.len() {
+            return Err(VenusError::BlobAllocFailed);
+        }
+        Ok(())
+    }
+}
+
+impl<T: GpuTransport> Drop for GpuContext<T> {
+    fn drop(&mut self) {
+        let _ = self.write_ctl(b"close\n");
+        let mut transport = self.transport.borrow_mut();
+        transport.close(self.fence);
+        transport.close(self.blob);
+        transport.close(self.cmd);
+        transport.close(self.ctl);
+        transport.close(self.clone);
+    }
+}
