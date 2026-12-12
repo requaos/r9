@@ -243,6 +243,19 @@ trap_return_exec:
 	str	x0, [x9, #0]
 	b	trap_return
 
+// Note-pending resume (WINDOWS #70): x0 = the picked proc's live trap
+// frame on its OWN kernel stack.  Move SP off the scheduler stack onto
+// that kstack just below the frame (the stack grows down, so the Rust
+// trampoline's frames never touch the saved frame) and branch to it —
+// deliver_notes can take PROC_TABLE, page in user memory, or exit the
+// process, none of which may run on the scheduler stack.  The branch
+// never returns: the trampoline erets into EL0 or swtches back to
+// sched_context().  Bound in Rust as resume_el0_notes_exec (trap.rs).
+.globl	resume_el0_notes_exec
+resume_el0_notes_exec:
+	mov	sp, x0
+	b	resume_el0_with_notes
+
 
 /// The exception vector table for exceptions taken to EL1.
 /// Each entry is 16 instructions/128 bytes.

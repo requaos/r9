@@ -1,16 +1,15 @@
 ---
 schema_version: 1
-open_count: 15
+open_count: 14
 waived_count: 2
-fixed_count: 9
+fixed_count: 10
 total_count: 26
-last_updated: 2026-12-12T04:00:00.000Z
+last_updated: 2026-12-12T12:36:27.852Z
 ---
 
 # Broken Windows Ledger
 
 > Cross-phase defect register. With `workflow.windows_enforce` enabled, `/gsd-ship` blocks while `open_count > 0`.
-> Legacy Phase 8 items (`#49` → live `#24` fixed, `#66` → live `#25` waived/x86_64 re-test, `#70` → live `#26` open) were re-homed here from frozen `.planning/legacy/WINDOWS.md`; see `.planning/phases/08-smp-scale-out-and-deferred-verification/08-WINDOWS-TRIAGE.md`.
 > Waive with `gsd-tools windows waive <id> "<reason>"` (reason required).
 > Mark fixed with `gsd-tools windows fixed <id>`.
 
@@ -41,7 +40,7 @@ last_updated: 2026-12-12T04:00:00.000Z
 | 23 | 13 | unrun-verify | nix/gates/venti-scale-x64.sh |  | boot-r9-venti-scale-x64 live leg not run: this host is aarch64-darwin and the app is x86_64-linux (GATE-VENUE not-linux); the tick waits for CI or an x86_64-linux venue | waived | Owner D-35 (2026-12-12): no hardware backs a 300 TiB image, and CI must stay fast and cheap — the 300 TiB/1 TiB gate is manual-only, its CI job is removed, and STOR-09/11/12 stay unticked until a capable venue runs it. | 2026-12-12T03:11:44.325Z | 2026-12-12T03:26:04.310Z |
 | 24 | 08 | deviation | sys/src/cmd/rc/exec.c |  | [re-homed legacy WINDOWS #49] 08-09: rc's argv-stack-underflow flake residual — 'pushword but no argv!' + abort fired inside baked fixtures (netip-loopback.rc's udp spin; netip-static.rc's captures) AND in the plain 05-12 smoke's typed echo stage, on gicv3+hvf only (2/~6 HVF runs today; 0 TCG runs across the phase's whole gate history; the 06-07 Xbackq fix covered the top-level case — the residual fires in other op sequences; the aborted child's exit status prints <bad utf8>). Pre-existing class, HVF-timing-exposed; the CI/truth venue is TCG. Recorded in the phase's deferred-items.md | fixed | Re-homed from frozen .planning/legacy/WINDOWS.md #49 and CLOSED 2026-12-12 (Phase 8 SMP-06 hygiene): root-caused and fixed across TTBR0/TTBR1 isb (cb9cde3), dsb ishst + TLBI (57e2952), rfork_copy D-cache clean + I-cache invalidation (79c55b1), deterministic boot-time 64/64 TextCopy I-cache selftest (46a5c87), and SMP-2 kstack ownership (339036f); zero fork-child stale-instruction fires across Phase 9 HVF std/suite gates (29/29) and Phase 6 HVF multi-VM mesh gates. Reopener: any fork-child stale-instruction or rc argv fault in the Phase 8 SMP-05 full HVF series (see .planning/phases/08-smp-scale-out-and-deferred-verification/08-WINDOWS-TRIAGE.md). | 2026-11-06T06:30:00.000Z | 2026-12-12T04:00:00.000Z |
 | 25 | 08 | deviation | nix/gates/stress-r9-net-x64.sh |  | [re-homed legacy WINDOWS #66] x86_64 silent triple fault under 8-way concurrent bulk transfer (~8%/run at r9 8f3ff11, 2026-11-13; instrument: boot-r9-stress-x64); owner ruled 2026-11-22 to fix on an x86_64 KVM host venue (Phase 8 SMP-06). Not yet re-run post-667b545/b13744a/10f675e. | waived | Re-homed from frozen .planning/legacy/WINDOWS.md #66 (maintainer waiver ratified 2026-11-13T14:42:08Z, Neil Skinner; live on x86_64 KVM pending re-test). Reproduction & IST1 #DF capture plan: .planning/phases/08-smp-scale-out-and-deferred-verification/08-WINDOWS-TRIAGE.md. | 2026-11-11T20:04:55.434Z | 2026-11-13T14:42:08Z |
-| 26 | 08 | todo | aarch64/src/proc.rs | 3133 | [re-homed legacy WINDOWS #70] aarch64 sched_loop resumes a Ready non-blocked proc via bare Resume::Return(frame) => trap_return(frame) with no note delivery boundary; a note posted while off-CPU waits for the next tick, syscall, or demand fault (deferred to Phase 8 SMP-06). | open | Re-homed from frozen .planning/legacy/WINDOWS.md #70. Reproduction & kstack-trampoline fix design: .planning/phases/08-smp-scale-out-and-deferred-verification/08-WINDOWS-TRIAGE.md. | 2026-11-22T08:30:00.000Z |  |
+| 26 | 08 | todo | aarch64/src/proc.rs | 3133 | [re-homed legacy WINDOWS #70] aarch64 sched_loop resumes a Ready non-blocked proc via bare Resume::Return(frame) => trap_return(frame) with no note delivery boundary; a note posted while off-CPU waits for the next tick, syscall, or demand fault (deferred to Phase 8 SMP-06). | fixed | Re-homed from frozen .planning/legacy/WINDOWS.md #70. Reproduction & kstack-trampoline fix design: .planning/phases/08-smp-scale-out-and-deferred-verification/08-WINDOWS-TRIAGE.md. | 2026-11-22T08:30:00.000Z | 2026-12-12T12:36:27.852Z |
 
 ````json
 [
@@ -377,10 +376,10 @@ last_updated: 2026-12-12T04:00:00.000Z
     "file": "aarch64/src/proc.rs",
     "line": 3133,
     "description": "[re-homed legacy WINDOWS #70] aarch64 sched_loop resumes a Ready non-blocked proc via bare Resume::Return(frame) => trap_return(frame) with no note delivery boundary; a note posted while off-CPU waits for the next tick, syscall, or demand fault (deferred to Phase 8 SMP-06).",
-    "status": "open",
+    "status": "fixed",
     "reason": "Re-homed from frozen .planning/legacy/WINDOWS.md #70. Reproduction & kstack-trampoline fix design: .planning/phases/08-smp-scale-out-and-deferred-verification/08-WINDOWS-TRIAGE.md.",
     "recorded_at": "2026-11-22T08:30:00.000Z",
-    "resolved_at": null,
+    "resolved_at": "2026-12-12T12:36:27.852Z",
     "milestone": "v3.2"
   }
 ]

@@ -537,7 +537,334 @@ fn spoofed_stack_is_refused(where_: Spoof) -> R {
 fn note_stack_bounds() -> R {
     note_on_a_real_stack()?;
     spoofed_stack_is_refused(Spoof::Heap)?;
-    spoofed_stack_is_refused(Spoof::Rodata)
+    spoofed_stack_is_refused(Spoof::Rodata)?;
+    #[cfg(target_arch = "aarch64")]
+    first_run::note_on_first_run()?;
+    Ok(())
+}
+
+/// WINDOWS #70's live leg (aarch64): a note posted to a `Ready`, never-run
+/// fork child is delivered when the scheduler first resumes it at EL0 —
+/// before a single instruction of its own — rather than at its first
+/// syscall or tick.
+///
+/// The proof is the child's first two pipe bytes.  A custom note handler
+/// (installed before the fork, inherited by the child) writes `N`; the
+/// child's entry writes `E`.  With the fix the handler runs at first
+/// resume, so the pipe reads `NE`; the pre-fix kernel runs the entry
+/// first (its write's return boundary delivers the note), giving `EN` or
+/// just `E`.  The same shape with no handler proves the lethal default
+/// action: the child is killed before its entry can write anything.
+///
+/// A hog process keeps the other CPU off the target's run queue until
+/// the note is posted; the fork-then-post race is retried, and only an
+/// attempt whose note was posted is judged.
+#[cfg(target_arch = "aarch64")]
+mod first_run {
+    use super::{R, post_note};
+    use std::os::r9;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    const CLOSE: usize = 4;
+    const EXITS: usize = 8;
+    const PIPE: usize = 21;
+    const NOTIFY: usize = 28;
+    const NOTED: usize = 29;
+    const PREAD: usize = 50;
+    const PWRITE: usize = 51;
+
+    /// How many fork-then-post attempts each shape gets before the test
+    /// calls the race lost.  Each attempt is a few milliseconds.
+    const ATTEMPTS: usize = 16;
+
+    const NOTE: &[u8] = b"r9: note on first run";
+    const LETHAL: &[u8] = b"r9: lethal note on first run";
+
+    /// The write end the handler (in the child's copied address space)
+    /// and the child's entry write through.
+    static NOTE_FD: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    static MARK_N: [u8; 1] = *b"N";
+    static MARK_E: [u8; 1] = *b"E";
+    static EMPTY: [u8; 1] = [0];
+
+    /// The aarch64 trap with one argument (the reserved LR slot at SP,
+    /// the argument home at SP+8 — the frozen aarch64 syscall ABI).
+    ///
+    /// # Safety
+    ///
+    /// `nr` must be a syscall the kernel answers with one argument.
+    #[unsafe(naked)]
+    unsafe extern "C" fn sys1(nr: usize, a0: usize) -> isize {
+        core::arch::naked_asm!(
+            "sub sp, sp, #16",
+            "str x1, [sp, #8]",
+            "svc #0",
+            "add sp, sp, #16",
+            "ret",
+        )
+    }
+
+    /// The aarch64 trap with four arguments.
+    ///
+    /// # Safety
+    ///
+    /// `nr` must be a syscall the kernel answers with four arguments.
+    #[unsafe(naked)]
+    unsafe extern "C" fn sys4(nr: usize, a0: usize, a1: usize, a2: usize, a3: usize) -> isize {
+        core::arch::naked_asm!(
+            "sub sp, sp, #48",
+            "str x1, [sp, #8]",
+            "str x2, [sp, #16]",
+            "str x3, [sp, #24]",
+            "str x4, [sp, #32]",
+            "svc #0",
+            "add sp, sp, #48",
+            "ret",
+        )
+    }
+
+    /// The custom handler in the kernel's call form (deliver_notes): the
+    /// saved-Ureg pointer arrives in x0 and the note's address at SP+16.
+    ///
+    /// # Safety
+    ///
+    /// Never called from Rust: the kernel enters it with the frame
+    /// deliver_notes built on the child's own stack.
+    #[unsafe(naked)]
+    unsafe extern "C" fn note_handler() -> ! {
+        core::arch::naked_asm!(
+            "ldr x0, [sp, #16]", // the note's text
+            "mov x9, #-16",      // 16-byte align the stack for the call
+            "mov x10, sp",
+            "and x9, x10, x9",
+            "mov sp, x9",
+            "bl {taken}",
+            "brk #0",
+            taken = sym note_taken,
+        )
+    }
+
+    /// The handler's Rust half: one `N` byte on the pipe, then `NCONT` —
+    /// the interrupted first instruction (the child's entry) resumes.
+    extern "C" fn note_taken(_note: *const u8) -> ! {
+        // SAFETY: NOTE_FD is this child's inherited pipe end and MARK_N
+        // is one readable static byte; PWRITE takes fd/buf/n/offset.
+        unsafe {
+            sys4(PWRITE, NOTE_FD.load(Ordering::Relaxed), MARK_N.as_ptr() as usize, 1, usize::MAX);
+        }
+        // SAFETY: NOTED takes the action as one int; NCONT is 0, and the
+        // kernel entered this handler with the frame it restores.
+        unsafe {
+            sys1(NOTED, 0);
+        }
+        // NCONT never returns to the handler; a refused NOTED leaves no
+        // frame to return to either, so the only way on is an exit.
+        // SAFETY: EMPTY is a readable NUL-terminated static.
+        unsafe {
+            sys1(EXITS, EMPTY.as_ptr() as usize);
+        }
+        unreachable!("exits returned")
+    }
+
+    fn pipe() -> Result<(usize, usize), String> {
+        let mut fds = [0u32; 2];
+        // SAFETY: PIPE writes two 32-bit descriptors into this array.
+        let r = unsafe { sys1(PIPE, fds.as_mut_ptr() as usize) };
+        if r < 0 {
+            return Err("first-run note: pipe failed".into());
+        }
+        Ok((fds[0] as usize, fds[1] as usize))
+    }
+
+    fn close(fd: usize) {
+        // SAFETY: fd is this process's own descriptor.
+        unsafe {
+            sys1(CLOSE, fd);
+        }
+    }
+
+    /// Everything read from `fd` before end of file (the parent closed
+    /// its own write end, so the child's exit ends the pipe).
+    fn read_all(fd: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8];
+        loop {
+            // SAFETY: PREAD takes fd/buf/n/offset; buf is writable for
+            // its length and the offset is STREAM (usize::MAX).
+            let n = unsafe { sys4(PREAD, fd, buf.as_mut_ptr() as usize, buf.len(), usize::MAX) };
+            if n <= 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n as usize]);
+        }
+        out
+    }
+
+    struct Attempt {
+        posted: bool,
+        bytes: Vec<u8>,
+        msg: Vec<u8>,
+        code: Option<i32>,
+    }
+
+    /// One fork, an immediate note post, the pipe drain, and the child's
+    /// wait record.  `posted` is false when the child exited before the
+    /// post reached it (a lost race, not a failure).
+    fn attempt(note: &[u8]) -> Result<Attempt, String> {
+        let (read_fd, write_fd) = pipe()?;
+        NOTE_FD.store(write_fd, Ordering::Relaxed);
+        let note_copy = note.to_vec();
+        let child = move || {
+            // SAFETY: NOTE_FD and MARK_E are this child's own copy;
+            // PWRITE takes fd/buf/n/offset.
+            unsafe {
+                sys4(
+                    PWRITE,
+                    NOTE_FD.load(Ordering::Relaxed),
+                    MARK_E.as_ptr() as usize,
+                    1,
+                    usize::MAX,
+                );
+            }
+            // SAFETY: EMPTY is a readable NUL-terminated static.
+            unsafe {
+                sys1(EXITS, EMPTY.as_ptr() as usize);
+            }
+            unreachable!("exits returned")
+        };
+        // SAFETY: no other thread of this process runs (the hog is a
+        // separate process), and the child touches only its own copy:
+        // the inherited pipe end, its static markers and the closure.
+        // It never returns.
+        let pid = unsafe { r9::fork(child) }.map_err(|e| format!("first-run note: fork: {e}"))?;
+        // The parent's write end goes now: the child's is the only one, so
+        // the pipe reaches EOF when the child dies or exits.
+        close(write_fd);
+        let posted = post_note(pid, &note_copy).is_ok();
+        if posted {
+            yield_to_a_tick();
+        }
+        let bytes = read_all(read_fd);
+        close(read_fd);
+        let (msg, code) = wait_for(pid)?;
+        Ok(Attempt { posted, bytes, msg, code })
+    }
+
+    /// Spin at EL0 until the tick preempts this CPU: the parent's
+    /// preemption then picks the target with the note already pending, so
+    /// the child's first run follows a fresh tick (the pre-fix kernel can
+    /// only deliver from a later tick, never the resume).  A static
+    /// counter keeps the loop from being folded away.
+    fn yield_to_a_tick() {
+        static SPINS: AtomicUsize = AtomicUsize::new(0);
+        for _ in 0..500_000 {
+            SPINS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The waited-for child's message and code; another child's record
+    /// (the hog's) is consumed and skipped.
+    fn wait_for(pid: u32) -> Result<(Vec<u8>, Option<i32>), String> {
+        loop {
+            match r9::wait() {
+                Ok(Some(waited)) => {
+                    if waited.pid() == pid {
+                        return Ok((waited.message().to_vec(), waited.code()));
+                    }
+                }
+                Ok(None) => return Err(format!("first-run note: no wait record for {pid}")),
+                Err(e) => return Err(format!("first-run note: wait: {e}")),
+            }
+        }
+    }
+
+    /// A busy process on the other CPU: while it spins, the target stays
+    /// on this CPU's run queue until the parent blocks, so the note is
+    /// posted before the child's first run.  It times itself out (a plain
+    /// fork: no shared memory to carry a stop flag).
+    fn hog() -> Result<u32, String> {
+        // SAFETY: no other thread of this process runs; the hog is a
+        // separate process that touches only its own copy and never
+        // returns.
+        unsafe {
+            r9::fork(move || {
+                let stop = Instant::now() + Duration::from_millis(3000);
+                while Instant::now() < stop {
+                    for _ in 0..200_000 {
+                        core::hint::spin_loop();
+                    }
+                }
+                std::process::exit(0)
+            })
+        }
+        .map_err(|e| format!("first-run note: hog fork: {e}"))
+    }
+
+    pub(super) fn note_on_first_run() -> R {
+        let hog = hog()?;
+        let result = run();
+        // Always drain the hog, so a failure cannot leave its wait record
+        // to the next check's `wait`.
+        let _ = wait_for(hog);
+        result
+    }
+
+    fn run() -> R {
+        // Let the idle CPU steal the hog before the target exists.
+        std::thread::sleep(Duration::from_millis(2));
+
+        // SAFETY: NOTIFY takes the handler's address — this program's
+        // text, which is what the kernel checks.
+        if unsafe { sys1(NOTIFY, note_handler as *const () as usize) } != 0 {
+            return Err("first-run note: notify refused the handler".into());
+        }
+        let mut handled = false;
+        for _ in 0..ATTEMPTS {
+            let a = attempt(NOTE)?;
+            if !a.posted {
+                continue;
+            }
+            if a.bytes == b"NE" && a.msg.is_empty() && a.code == Some(0) {
+                handled = true;
+                break;
+            }
+        }
+        // SAFETY: NOTIFY with 0 clears the handler (the donor's
+        // notify(0)); the child below inherits none.
+        unsafe {
+            sys1(NOTIFY, 0);
+        }
+
+        let mut killed = false;
+        for _ in 0..ATTEMPTS {
+            let a = attempt(LETHAL)?;
+            if !a.posted {
+                continue;
+            }
+            // No handler: the kernel kills the child before its first
+            // instruction, with the note as its exit message.
+            if a.bytes.is_empty() && a.msg.windows(LETHAL.len()).any(|w| w == LETHAL) {
+                killed = true;
+                break;
+            }
+        }
+
+        if !handled {
+            return Err(format!(
+                "first-run note: a Ready child never took its note at EL0 resume \
+                 (handler case, {ATTEMPTS} attempts)"
+            ));
+        }
+        if !killed {
+            return Err(format!(
+                "first-run note: a handlerless Ready child ran before its lethal note \
+                 ({ATTEMPTS} attempts)"
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// A note boundary with SP on a forged stack.  NSEC takes no argument, so
