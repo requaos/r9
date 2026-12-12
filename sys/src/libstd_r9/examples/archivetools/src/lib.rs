@@ -14,7 +14,6 @@ pub mod archivefs;
 pub mod bzip2;
 pub mod cpio;
 pub mod crc32;
-pub mod deflate;
 pub mod gzip;
 pub mod lzip;
 pub mod lzw;
