@@ -247,6 +247,10 @@ impl SwapCrypto {
 pub struct SwapSlotAllocator {
     total_blocks: u32,
     free: RoaringBitmap,
+    /// The last generation written to each 4 KiB slot: 8 bytes a slot,
+    /// 0.2% of the device's bytes.  The on-disk frame does not depend on
+    /// this representation; a sparse form can replace it for very large
+    /// swap partitions without changing the format.
     generations: Vec<u64>,
     live: usize,
 }
