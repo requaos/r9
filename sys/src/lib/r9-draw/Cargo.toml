@@ -1,0 +1,21 @@
+[package]
+name = "r9-draw"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Safe pure-Rust Plan 9 draw(3) protocol, images, input and libframe text layout"
+license = "MIT OR Apache-2.0"
+
+# Standalone workspace — never a member of the kernel workspace.  Host tests
+# use ordinary std; the r9 ELF64 consumer builds through `cargo xtask std`.
+[workspace]
+
+[dev-dependencies]
+# The landed server interpreter is the wire-format oracle for the host
+# interoperability test.  It has no dependencies of its own.
+r9term-draw = { path = "../../../../tools/r9term/crates/r9term-draw" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
