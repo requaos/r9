@@ -1,0 +1,17 @@
+[package]
+name = "doctools"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Pure-Rust Plan 9 typesetting, character set and PostScript tools"
+
+# Standalone workspace: never a member of the kernel workspace.  Host tests
+# run here; the r9 ELF64 binary builds via
+# `cargo xtask std --arch <arch> --program doctools`.
+[workspace]
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"
