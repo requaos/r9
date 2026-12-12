@@ -870,6 +870,10 @@ pub const VIRTIO_NET_QUEUE_TX: u16 = 1;
 pub const VIRTIO_ISR_QUEUE: u8 = 0x1;
 pub const VIRTIO_ISR_CONFIG: u8 = 0x2;
 
+/// `VIRTIO_NET_S_LINK_UP` (§5.1.4): bit 0 of the device-config link-status
+/// le16 at offset 6.
+pub const VIRTIO_NET_S_LINK_UP: u16 = 0x0001;
+
 /// RX frame length from a used-ring length: strip the 12-byte header
 /// (§5.1.6 — the used len includes it).  Callers pass a len already
 /// bounds-validated by `Ring::next_used` (≥ VIRTIO_NET_HDR_LEN), so the

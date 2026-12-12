@@ -4813,3 +4813,97 @@ fn tcp_read_deadline_times_out_on_a_silent_listener() {
         .expect_err("pin (deadline): the silent peer times out");
     assert_eq!(e, "connection timed out", "pin (deadline): the donor's Etimedout text");
 }
+
+#[test]
+fn udp_addmulti_joins_the_ether_group_and_registers_its_mac() {
+    let _serial = fresh_scripted_stack();
+    crate::devip::stack::install_test_ether(StackCore::new_scripted_ether(
+        crate::devip::phyadapt::ScriptedEtherDev::new(GUEST_MAC),
+    ));
+    let id = crate::devip::conv::conv_alloc(Proto::Udp).expect("udp conv");
+    let mut group = [0u8; 16];
+    group[10] = 0xff;
+    group[11] = 0xff;
+    group[12] = 239;
+    group[13] = 9;
+    group[14] = 9;
+    group[15] = 9;
+    let mac = crate::netif::multicast_mac(&group).expect("group mac");
+    crate::devip::proto::ctl_write(Proto::Udp, id, b"addmulti 239.9.9.9 10.0.0.1")
+        .expect("addmulti joins the group");
+    assert!(crate::netif::multicast_has(mac), "the software RX filter subscribes the derived MAC");
+    {
+        let node = crate::mcslock::LockNode::new();
+        let t = crate::devip::conv::TABLES.lock(&node);
+        assert!(
+            t.table(Proto::Udp)[id].mcast.iter().any(|(m, _)| *m == group),
+            "the conv records the membership"
+        );
+    }
+    crate::devip::proto::ctl_write(Proto::Udp, id, b"remmulti 10.0.0.1")
+        .expect("remmulti leaves the membership");
+    assert!(!crate::netif::multicast_has(mac));
+    crate::devip::conv::conv_close(Proto::Udp, id);
+}
+
+#[test]
+fn ether_bind_derives_the_eui64_link_local_address() {
+    let got = stack::link_local_addr_for_test(GUEST_MAC);
+    let expected = smoltcp::wire::Ipv6Address::new(0xfe80, 0, 0, 0, 0x5054, 0x00ff, 0xfe12, 0x3456);
+    assert_eq!(got, expected.octets(), "the fe80::/64 EUI-64 address");
+}
+
+#[test]
+fn ipifc_remove_hangs_up_tcp_bound_to_the_removed_address() {
+    let _serial = fresh_scripted_stack();
+    crate::devip::stack::install_test_ether(StackCore::new_scripted_ether(
+        crate::devip::phyadapt::ScriptedEtherDev::new(GUEST_MAC),
+    ));
+    let ifc = crate::devip::conv::conv_alloc(Proto::Ipifc).expect("ifc conv");
+    crate::devip::ipifc::test_bind_ether(ifc);
+    crate::devip::ipifc::ctl(ifc, b"add", &[b"10.0.0.1", b"255.255.255.0"])
+        .expect("add the local address");
+
+    let tcp = crate::devip::conv::conv_alloc(Proto::Tcp).expect("tcp conv");
+    {
+        let node = crate::mcslock::LockNode::new();
+        let mut t = crate::devip::conv::TABLES.lock(&node);
+        let c = &mut t.table_mut(Proto::Tcp)[tcp];
+        c.sel = stack::CoreSel::Ether;
+        c.laddr[10] = 0xff;
+        c.laddr[11] = 0xff;
+        c.laddr[12] = 10;
+        c.laddr[13] = 0;
+        c.laddr[14] = 0;
+        c.laddr[15] = 1;
+    }
+    crate::devip::ipifc::ctl(ifc, b"remove", &[b"10.0.0.1", b"255.255.255.0"])
+        .expect("remove the local address");
+    {
+        let node = crate::mcslock::LockNode::new();
+        let t = crate::devip::conv::TABLES.lock(&node);
+        let c = &t.table(Proto::Tcp)[tcp];
+        assert!(
+            c.hangup.as_deref() == Some(b"devip: local address removed"),
+            "the bound TCP conv is hung up, not black-holed"
+        );
+    }
+    crate::devip::conv::conv_close(Proto::Tcp, tcp);
+    crate::devip::ipifc::test_unbind_ether();
+    crate::devip::conv::conv_close(Proto::Ipifc, ifc);
+}
+
+#[test]
+fn link_change_flushes_the_neighbor_view_and_bumps_generation() {
+    let _serial = fresh_scripted_stack();
+    crate::devip::arp::test_flush();
+    // Seed one view entry through the public test seam's peer table.
+    crate::devip::arp::test_seed([10, 0, 0, 2], [0x52, 0x54, 0, 0, 0, 2]);
+    assert_eq!(crate::devip::arp::test_len(), 1);
+    let before = crate::netif::link_generation();
+    crate::devether::on_link_change(false);
+    assert_eq!(crate::netif::link_generation(), before + 1);
+    crate::devip::stack::drain_link_debt_for_test();
+    assert_eq!(crate::devip::arp::test_len(), 0, "the stale neighbor view is flushed");
+    crate::devip::arp::test_flush();
+}

@@ -94,6 +94,18 @@ use crate::Result;
 // netif.rs with the model and ride through here).
 pub use crate::netif::{EtherHooks, rx_ingress, set_hooks, tx_retired};
 
+/// The config-change IRQ's port entry: update the link state, flush the
+/// address-dependent caches, and wake the devip poller.  Called from IRQ
+/// context after the VIRTIO_NET guard drops — no lock, no allocation here;
+/// the stack work is deferred to the `devip` kproc.
+pub fn on_link_change(up: bool) {
+    let before = crate::netif::link_generation();
+    crate::netif::on_link_change(up);
+    if crate::netif::link_generation() != before {
+        crate::devip::stack::link_changed();
+    }
+}
+
 /// Plan 9 Qid type bytes (sys/include/libc.h).
 const QTDIR: u8 = 0x80;
 const QTFILE: u8 = 0x00;
@@ -606,6 +618,11 @@ fn ifstats_content() -> Result<Vec<u8>> {
     let ops = driver()?;
     let queues = (ops.ifstats)();
     let mut out = Vec::new();
+    out.extend_from_slice(b"link: ");
+    out.extend_from_slice(&decu(u64::from(crate::netif::link_up())));
+    out.extend_from_slice(b"\nlinkgen: ");
+    out.extend_from_slice(&decu(crate::netif::link_generation()));
+    out.push(b'\n');
     for (q, (avail, used, lastused, nintr, nnote)) in queues.iter().enumerate() {
         out.extend_from_slice(b"vq");
         out.extend_from_slice(&decu(q as u64));
@@ -739,7 +756,16 @@ fn write_ctl(c: &mut Chan, buf: &[u8]) -> Result<u64> {
             Ok(n as u64)
         }
         b"nonblocking" => Err("devether: nonblocking unsupported (writes are synchronous)"),
-        b"addmulti" | b"remmulti" => Err("devether: multicast unsupported (no CTRL_VQ)"),
+        b"addmulti" | b"remmulti" => {
+            let Some(arg) = it.next() else { return Err("devether: bad ctl") };
+            let mac = parse_mac(arg).ok_or("devether: bad ctl")?;
+            if verb == b"addmulti" {
+                netif::add_multicast(mac);
+            } else {
+                netif::remove_multicast(mac);
+            }
+            Ok(n as u64)
+        }
         b"scanbs" | b"bridge" | b"headersonly" => Err("devether: ctl verb unsupported this era"),
         _ => Err("devether: bad ctl"),
     }
@@ -747,6 +773,19 @@ fn write_ctl(c: &mut Chan, buf: &[u8]) -> Result<u64> {
 
 /// A bounded decimal integer, optionally negative (the connect verb's
 /// argument; the donor's atoi with a range check — T-07-15).
+fn parse_mac(arg: &[u8]) -> Option<[u8; 6]> {
+    if arg.len() != 12 {
+        return None;
+    }
+    let mut out = [0u8; 6];
+    for i in 0..6 {
+        let hi = (arg[2 * i] as char).to_digit(16)?;
+        let lo = (arg[2 * i + 1] as char).to_digit(16)?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
+}
+
 fn parse_i32(arg: &[u8]) -> Option<i32> {
     if arg.is_empty() {
         return None;

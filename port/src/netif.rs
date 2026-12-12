@@ -182,9 +182,15 @@ pub(crate) struct Netif {
 /// absence here).
 pub(crate) static NETIF: Lock<Option<Netif>> = Lock::new("netif", None);
 
+/// The live link state and monotonic generation, IRQ-safe (the config
+/// change handler updates these without a lock).
+static LINK_UP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+static LINK_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// Publish the interface record at driver bind (devether::publish_driver
 /// is the only caller; boot context, before the first attach).
 pub(crate) fn publish(mac: [u8; 6]) {
+    LINK_UP.store(true, core::sync::atomic::Ordering::Release);
     let node = LockNode::new();
     let mut guard = NETIF.lock(&node);
     assert!(guard.is_none(), "netif: interface published twice");
@@ -205,6 +211,24 @@ pub(crate) fn publish(mac: [u8; 6]) {
     let mut ig = INGRESS.lock(&ig_node);
     ig.addr = mac;
     ig.bcast = [0xff; 6];
+}
+
+/// Update the link state; a change bumps the generation.  IRQ-safe: no lock,
+/// no allocation (the config-change handler runs in IRQ context).
+pub fn on_link_change(up: bool) {
+    if LINK_UP.swap(up, core::sync::atomic::Ordering::AcqRel) != up {
+        LINK_GEN.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// The current link state (`true` = up).
+pub fn link_up() -> bool {
+    LINK_UP.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// The monotonic link generation.
+pub fn link_generation() -> u64 {
+    LINK_GEN.load(core::sync::atomic::Ordering::Acquire)
 }
 
 // ---------------------------------------------------------------------------
@@ -321,11 +345,15 @@ impl ConvSlot {
     }
 }
 
+/// The interface-wide multicast MAC subscription table (the donor's
+/// activemulti).  Fixed capacity: the IRQ ingress never allocates.
+pub(crate) const MAX_MULTI: usize = 16;
+
 /// The handoff state the IRQ retire touches (plus the counters — the
 /// stats file reads them here, live).  All plain data under the
 /// IrqSpinLock: no atomics needed because the lock IS the
 /// synchronization — on two CPUs included (D-22).
-pub(crate) struct IngressState {
+struct IngressState {
     convs: [ConvSlot; NFILE],
     /// Pids blocked on a data read (any conversation) — a GLOBAL wake
     /// set: any ingress frame wakes them all; a spuriously-woken reader
@@ -353,6 +381,9 @@ pub(crate) struct IngressState {
     /// Count of promiscuous conversations (the donor's `nif->prom` —
     /// the multicast filter's global arm).
     prom: u32,
+    /// The subscribed multicast MACs (`addmulti`/`remmulti`).
+    multi: [[u8; 6]; MAX_MULTI],
+    multi_len: usize,
     /// The global ingress sequence counter (08-06): every inbound frame
     /// takes the next stamp BEFORE the demux loop, so the stamp order IS
     /// the arrival order across conversations (the devip ether adapter's
@@ -486,6 +517,8 @@ pub(crate) static INGRESS: IrqSpinLock<IngressState> = IrqSpinLock::new(
         addr: [0; 6],
         bcast: [0xff; 6],
         prom: 0,
+        multi: [[0; 6]; MAX_MULTI],
+        multi_len: 0,
         next_seq: 1,
     },
 );
@@ -750,6 +783,52 @@ pub(crate) fn conv_promiscuous(id: usize) -> Result<()> {
 // IrqSpinLock discipline above is what makes them safe there).
 // ---------------------------------------------------------------------------
 
+/// The Ethernet multicast MAC for a v4 (224/4) or v6 (ff00::/8) group.
+pub fn multicast_mac(ip: &[u8; 16]) -> Option<[u8; 6]> {
+    if ip[0] == 0xff {
+        return Some([0x33, 0x33, ip[12], ip[13], ip[14], ip[15]]);
+    }
+    let v4 = crate::devip::v4_of(ip)?;
+    if v4[0] & 0xf0 != 0xe0 {
+        return None;
+    }
+    Some([0x01, 0x00, 0x5e, v4[1] & 0x7f, v4[2], v4[3]])
+}
+
+/// Subscribe one multicast MAC (devether's `addmulti`).  Idempotent.
+pub(crate) fn add_multicast(mac: [u8; 6]) {
+    let node = LockNode::new();
+    let mut ig = INGRESS.lock(&node);
+    if ig.multi[..ig.multi_len].contains(&mac) {
+        return;
+    }
+    if ig.multi_len < MAX_MULTI {
+        let slot = ig.multi_len;
+        ig.multi[slot] = mac;
+        ig.multi_len = slot + 1;
+    }
+}
+
+/// Drop one multicast MAC subscription (devether's `remmulti`).
+pub(crate) fn remove_multicast(mac: [u8; 6]) {
+    let node = LockNode::new();
+    let mut ig = INGRESS.lock(&node);
+    if let Some(pos) = ig.multi[..ig.multi_len].iter().position(|m| *m == mac) {
+        for i in pos..ig.multi_len - 1 {
+            ig.multi[i] = ig.multi[i + 1];
+        }
+        ig.multi_len -= 1;
+    }
+}
+
+/// Whether a multicast MAC is subscribed (the host pins' assertion).
+#[cfg(test)]
+pub(crate) fn multicast_has(mac: [u8; 6]) -> bool {
+    let node = LockNode::new();
+    let ig = INGRESS.lock(&node);
+    ig.multi[..ig.multi_len].contains(&mac)
+}
+
 /// RX ingress (devether.c's etheriq): count EVERY inbound frame, demux
 /// to every conversation whose filter matches (typ == ethertype or -1)
 /// and whose delivery gate passes (to-me || multicast || promiscuous —
@@ -767,11 +846,15 @@ pub fn rx_ingress(frame: &[u8]) {
     }
     let tome = frame[0..6] == ig.addr;
     let multi = frame[0] & 1 != 0;
-    // The donor's multicast gate: a non-broadcast multicast with no
-    // promiscuous open and no activemulti (always empty this era) is
-    // dropped for everyone.
-    if multi && frame[0..6] != ig.bcast && ig.prom == 0 {
-        return;
+    let bcast = frame[0..6] == ig.bcast;
+    // The donor's multicast gate: a non-broadcast group frame is
+    // delivered only when a conversation is promiscuous or the group's
+    // MAC is subscribed (`addmulti`).
+    if multi && !bcast && ig.prom == 0 {
+        let mac: [u8; 6] = frame[0..6].try_into().unwrap();
+        if !ig.multi[..ig.multi_len].contains(&mac) {
+            return;
+        }
     }
     let etype = u16::from_be_bytes([frame[12], frame[13]]) as i32;
     // The arrival stamp: ONE counter per frame, taken before the demux
@@ -958,12 +1041,13 @@ fn hexaddr(addr: &[u8]) -> Vec<u8> {
 /// The counters are read live from INGRESS; the interface fields from
 /// NETIF (the two locks are taken SEQUENTIALLY, never nested).
 pub(crate) fn stats_content() -> Result<Vec<u8>> {
-    let (link, mbps, prom, addr, alen) = {
+    let (mbps, prom, addr, alen) = {
         let node = LockNode::new();
         let ng = NETIF.lock(&node);
         let Some(nif) = ng.as_ref() else { return Err("devether: no ether0") };
-        (nif.link, nif.mbps, nif.prom, nif.addr, nif.alen)
+        (nif.mbps, nif.prom, nif.addr, nif.alen)
     };
+    let link = u32::from(link_up());
     let (inp, outp, sov) = {
         let ig_node = LockNode::new();
         let ig = INGRESS.lock(&ig_node);

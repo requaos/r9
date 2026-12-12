@@ -1,6 +1,7 @@
 //! Authentication protocols implemented by `factotum` in plan 06-01:
 //! `p9any`, `p9sk1`, and `pass`.
 
+pub mod mesh_beacon;
 pub mod noise_ik;
 pub mod p9any;
 pub mod p9sk1;
@@ -38,6 +39,8 @@ pub enum ProtoKind {
     MeshId,
     MeshPeer,
     MeshCrl,
+    MeshBeaconSign,
+    MeshBeaconVerify,
 }
 
 impl ProtoKind {
@@ -51,6 +54,8 @@ impl ProtoKind {
             "mesh_id" => Some(Self::MeshId),
             "mesh_peer" => Some(Self::MeshPeer),
             "mesh_crl" => Some(Self::MeshCrl),
+            "mesh_beacon_sign" => Some(Self::MeshBeaconSign),
+            "mesh_beacon_verify" => Some(Self::MeshBeaconVerify),
             _ => None,
         }
     }
@@ -65,6 +70,8 @@ impl ProtoKind {
             Self::MeshId => "mesh_id",
             Self::MeshPeer => "mesh_peer",
             Self::MeshCrl => "mesh_crl",
+            Self::MeshBeaconSign => "mesh_beacon_sign",
+            Self::MeshBeaconVerify => "mesh_beacon_verify",
         }
     }
 
@@ -73,7 +80,13 @@ impl ProtoKind {
             Self::P9Any => "",
             Self::P9Sk1 => "user? !password?",
             Self::Pass => "user? !password?",
-            Self::NoiseIk | Self::MeshCa | Self::MeshId | Self::MeshPeer | Self::MeshCrl => "",
+            Self::NoiseIk
+            | Self::MeshCa
+            | Self::MeshId
+            | Self::MeshPeer
+            | Self::MeshCrl
+            | Self::MeshBeaconSign
+            | Self::MeshBeaconVerify => "",
         }
     }
 
@@ -100,7 +113,9 @@ impl ProtoKind {
         match self {
             Self::P9Any => Err(format!("proto {} doesn't take keys", self.name())),
             Self::Pass => Ok(ring.replace_key(self, attr, privattr, None, before)),
-            Self::NoiseIk => Err("proto noise_ik doesn't take keys".to_string()),
+            Self::NoiseIk | Self::MeshBeaconSign | Self::MeshBeaconVerify => {
+                Err(format!("proto {} doesn't take keys", self.name()))
+            }
             Self::MeshCa | Self::MeshId | Self::MeshPeer | Self::MeshCrl => {
                 Ok(ring.replace_key(self, attr, privattr, None, before))
             }
@@ -125,6 +140,8 @@ pub enum ProtoState {
     P9Sk1(p9sk1::P9Sk1State),
     P9Any(p9any::P9AnyState),
     NoiseIk(noise_ik::NoiseState),
+    MeshBeaconSign(mesh_beacon::BeaconState),
+    MeshBeaconVerify(mesh_beacon::BeaconState),
 }
 
 impl ProtoState {
@@ -134,6 +151,8 @@ impl ProtoState {
             Self::P9Sk1(_) => p9sk1::phase_name(phase),
             Self::P9Any(_) => p9any::phase_name(phase),
             Self::NoiseIk(state) => state.phase_name(phase),
+            Self::MeshBeaconSign(_) => mesh_beacon::phase_name(phase),
+            Self::MeshBeaconVerify(_) => mesh_beacon::phase_name(phase),
         }
     }
 }
@@ -191,6 +210,9 @@ pub fn proto_init<E: Env>(
         ProtoKind::P9Sk1 => p9sk1::init(fss, ctx),
         ProtoKind::P9Any => p9any::init(fss, ctx),
         ProtoKind::NoiseIk => noise_ik::init(fss, ctx),
+        ProtoKind::MeshBeaconSign | ProtoKind::MeshBeaconVerify => {
+            mesh_beacon::init(fss, ctx)
+        }
         ProtoKind::MeshCa | ProtoKind::MeshId | ProtoKind::MeshPeer | ProtoKind::MeshCrl => {
             fss.fail(ctx, "mesh key types are not protocol instances")
         }
@@ -208,6 +230,9 @@ pub fn proto_read<E: Env>(
         Some(ProtoKind::P9Sk1) => p9sk1::read(fss, out),
         Some(ProtoKind::P9Any) => p9any::read(fss, ctx, out),
         Some(ProtoKind::NoiseIk) => noise_ik::read(fss, ctx, out),
+        Some(ProtoKind::MeshBeaconSign) | Some(ProtoKind::MeshBeaconVerify) => {
+            mesh_beacon::read(fss, ctx, out)
+        }
         _ => fss.fail(ctx, "no current protocol"),
     }
 }
@@ -219,6 +244,9 @@ pub fn proto_write<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, data: &[
         Some(ProtoKind::P9Sk1) => p9sk1::write(fss, ctx, data),
         Some(ProtoKind::P9Any) => p9any::write(fss, ctx, data),
         Some(ProtoKind::NoiseIk) => noise_ik::write(fss, ctx, data),
+        Some(ProtoKind::MeshBeaconSign) | Some(ProtoKind::MeshBeaconVerify) => {
+            mesh_beacon::write(fss, ctx, data)
+        }
         _ => fss.fail(ctx, "no current protocol"),
     }
 }

@@ -1218,17 +1218,21 @@ pub fn virtio_net_irq() {
     if isr & virtio::VIRTIO_ISR_CONFIG == 0 {
         return;
     }
-    let mut guard = VIRTIO_NET.lock(&node);
-    let Some(state) = guard.as_mut() else { return };
-    if !state.link_reported {
-        // One-time print (the plan's IRQ-context carve-out): STATUS
-        // bit 0 is LINK_UP (§5.1.4).  qemu/slirp's link never
-        // actually changes, so this line exists for the audit
-        // trail, not the hot path.
-        state.link_reported = true;
-        let status = io::read_reg16(&state.devcfg, 6);
-        iprintln!("virtio-net: link {}", if status & 1 != 0 { "up" } else { "down" });
-    }
+    let status = {
+        let mut guard = VIRTIO_NET.lock(&node);
+        let Some(state) = guard.as_mut() else { return };
+        if !state.link_reported {
+            // One-time print (the plan's IRQ-context carve-out): STATUS
+            // bit 0 is LINK_UP (§5.1.4).
+            state.link_reported = true;
+            let status = io::read_reg16(&state.devcfg, 6);
+            iprintln!("virtio-net: link {}", if status & 1 != 0 { "up" } else { "down" });
+        }
+        io::read_reg16(&state.devcfg, 6)
+    };
+    // Every config change updates the link generation and wakes the devip
+    // poller (the port entry does the flush/drive after this guard drops).
+    port::devether::on_link_change(status & virtio::VIRTIO_NET_S_LINK_UP != 0);
 }
 
 // The capability-extent host pins (Harvey 20-17 Task 1): x86_64's

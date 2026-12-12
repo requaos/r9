@@ -1147,12 +1147,20 @@ pub(crate) fn exec_prologue_with_bootargs(
     let bootconf = platform::bootconf::parse_bootconf_pairs(bootargs)
         .unwrap_or_else(|err| panic!("bootconf: DTB bootargs parse failed: {err:?}"));
     port::devenv::set_group_hook(proc::current_env_group);
+    // `meshscale=<factor>` (D-13): default 1, clamped to 1..=1000.  The
+    // normalized pair is seeded once; the raw bootconf pair is dropped so
+    // the env group never sees a duplicate name.
+    let meshscale = port::devenv::meshscale(
+        bootconf.pairs().find(|(k, _)| *k == b"meshscale").map(|(_, v)| v),
+    );
+    let meshscale = alloc::format!("{meshscale}");
     let mut seed: alloc::vec::Vec<(&[u8], &[u8])> = alloc::vec![
         (b"cputype", b"arm64"),
         (b"nobootprompt", b"embed"),
         (b"readparts", b"0"),
     ];
-    seed.extend(bootconf.pairs());
+    seed.extend(bootconf.pairs().filter(|(k, _)| *k != b"meshscale"));
+    seed.push((b"meshscale", meshscale.as_bytes()));
     let root_env = port::devenv::seed_root_group(&seed);
     println!("devenv: seeded cputype=arm64 nobootprompt=embed readparts=0");
     // The loader-sourced keys on their OWN line (a gate pins the merge

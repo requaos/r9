@@ -98,6 +98,21 @@ type GroupHook = fn() -> Option<Arc<Lock<EnvGroup>>>;
 /// pre-EL0; read from syscall context thereafter).
 static GROUP_HOOK: Lock<Option<GroupHook>> = Lock::new("devenv", None);
 
+/// D-13's default lifecycle scale.
+pub const MESHSCALE_DEFAULT: u32 = 1;
+/// D-13's upper clamp (gates use 10; a hostile boot token cannot stall the
+/// discovery loop).
+pub const MESHSCALE_MAX: u32 = 1000;
+
+/// Parse the optional `meshscale=` boot value: absent or malformed is the
+/// default, out-of-range clamps to `1..=MESHSCALE_MAX`.
+pub fn meshscale(raw: Option<&[u8]>) -> u32 {
+    raw.and_then(|v| core::str::from_utf8(v).ok())
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(MESHSCALE_DEFAULT)
+        .clamp(1, MESHSCALE_MAX)
+}
+
 /// The seeded root group, published once at boot (the one-time-publish
 /// half of the DI idiom — PATTERNS).  pid 1 runs with this group; every
 /// later proc derives its group via rfork.
@@ -517,4 +532,16 @@ fn write_stat_record(
     w.string(b"glenda");
     w.string(b"glenda"); // muid — the fourth string statcheck walks
     Ok(w.finish())
+}
+
+#[cfg(test)]
+mod meshscale_tests {
+    #[test]
+    fn meshscale_defaults_and_clamps() {
+        assert_eq!(super::meshscale(None), 1);
+        assert_eq!(super::meshscale(Some(b"10")), 10);
+        assert_eq!(super::meshscale(Some(b"0")), 1);
+        assert_eq!(super::meshscale(Some(b"1001")), 1000);
+        assert_eq!(super::meshscale(Some(b"nope")), 1);
+    }
 }

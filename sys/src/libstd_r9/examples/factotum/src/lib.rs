@@ -851,6 +851,84 @@ mod noise_ik_tests {
     }
 
     #[test]
+    fn factotum_mesh_beacon_signs_and_verifies_against_the_crl() {
+        use crate::proto::mesh_beacon::{BEACON_LEN, BEACON_TBS_LEN};
+        let mut ctx = Ctx::new();
+        let sign_seed = [0x51u8; 32];
+        let sign_pub = DalekEd25519.pubkey_from_seed(&sign_seed);
+        ctx.ctl(&format!(
+            "key proto=mesh_ca dom={DOM} kid=1 epoch=1 pub={}",
+            authority_pub_hex()
+        ));
+        ctx.ctl(&format!(
+            "key proto=mesh_id dom={DOM} !priv={} !sign={}",
+            hex(&CLIENT_SEED),
+            hex(&sign_seed)
+        ));
+        ctx.ctl(&format!(
+            "key proto=mesh_peer dom={DOM} node={} sign={} cert={}",
+            node_hex(CLIENT_SEED),
+            hex(&sign_pub),
+            cert_hex(CLIENT_SEED, 9, 1001)
+        ));
+
+        let mut tbs = [0u8; BEACON_TBS_LEN];
+        tbs[0..6].copy_from_slice(b"R9MSH1");
+        tbs[6..8].copy_from_slice(&1u16.to_le_bytes());
+        tbs[8..10].copy_from_slice(&1u16.to_le_bytes());
+        tbs[10..18].copy_from_slice(&7u64.to_le_bytes());
+        tbs[18..34].copy_from_slice(&node_id_from_pubkey(&X25519.pubkey_from_secret(&CLIENT_SEED)));
+        tbs[34..50].copy_from_slice(&hash_auth_domain(DOM));
+        tbs[90..94].copy_from_slice(&9u32.to_le_bytes());
+        tbs[94] = 4;
+
+        let mut signer = FsState::new("glenda".to_string());
+        assert_eq!(
+            ctx.rpc(
+                &mut signer,
+                format!("start proto=mesh_beacon_sign dom={DOM}").as_bytes()
+            ),
+            b"ok"
+        );
+        let mut write = b"write ".to_vec();
+        write.extend_from_slice(&tbs);
+        assert_eq!(ctx.rpc(&mut signer, &write), b"ok");
+        let read_sig = ctx.rpc(&mut signer, b"read");
+        let sig = strip(&read_sig, b"ok done ");
+        assert_eq!(sig.len(), 64, "one Ed25519 signature");
+
+        let mut frame = [0u8; BEACON_LEN];
+        frame[..BEACON_TBS_LEN].copy_from_slice(&tbs);
+        frame[BEACON_TBS_LEN..].copy_from_slice(&sig);
+        let mut verifier = FsState::new("glenda".to_string());
+        assert_eq!(
+            ctx.rpc(
+                &mut verifier,
+                format!("start proto=mesh_beacon_verify dom={DOM} node={}", node_hex(CLIENT_SEED))
+                    .as_bytes()
+            ),
+            b"ok"
+        );
+        let mut wire = b"write ".to_vec();
+        wire.extend_from_slice(&frame);
+        assert_eq!(ctx.rpc(&mut verifier, &wire), b"ok");
+        assert_eq!(ctx.rpc(&mut verifier, b"read"), b"ok done ok");
+
+        ctx.ctl(&format!("key proto=mesh_crl dom={DOM} serials=9 floor=0"));
+        let mut revoked = FsState::new("glenda".to_string());
+        assert_eq!(
+            ctx.rpc(
+                &mut revoked,
+                format!("start proto=mesh_beacon_verify dom={DOM} node={}", node_hex(CLIENT_SEED))
+                    .as_bytes()
+            ),
+            b"ok"
+        );
+        assert_eq!(ctx.rpc(&mut revoked, &wire), b"ok");
+        assert_eq!(ctx.rpc(&mut revoked, b"read"), b"ok done revoked");
+    }
+
+    #[test]
     fn factotum_noise_ik_loads_a_signed_crl_file_and_revokes() {
         let mut ctx = Ctx::new();
         add_mesh_keys(&mut ctx);

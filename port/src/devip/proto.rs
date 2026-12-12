@@ -406,7 +406,7 @@ fn ctl_bind(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
 /// record the membership on the conv (the donor's c->multi list).  The
 /// loopback era has no multicast delivery machinery — the record is the
 /// honest file-level state (delivery arrives with the ether leg).
-fn ctl_addmulti(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
+fn ctl_addmulti_records(p: Proto, id: usize, args: &[&[u8]]) -> Result<Vec<[u8; 16]>> {
     let node = LockNode::new();
     let mut t = conv::TABLES.lock(&node);
     let c = &mut t.table_mut(p)[id];
@@ -418,7 +418,7 @@ fn ctl_addmulti(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
             }
             let ia = parse_ip(args[0]).ok_or("bad ip address syntax")?;
             c.mcast.push((c.raddr, ia));
-            Ok(())
+            Ok(alloc::vec![c.raddr])
         }
         2 => {
             let ma = parse_ip(args[0]).ok_or("bad ip address syntax")?;
@@ -427,9 +427,62 @@ fn ctl_addmulti(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
                 return Err("addmulti for a non multicast address");
             }
             c.mcast.push((ma, ia));
-            Ok(())
+            Ok(alloc::vec![ma])
         }
         _ => Err("addmulti needs interface address"),
+    }
+}
+
+fn ctl_addmulti(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
+    let groups = ctl_addmulti_records(p, id, args)?;
+    for group in groups {
+        join_group(group);
+    }
+    Ok(())
+}
+
+/// Join one IPv4/IPv6 multicast group on the ether core and register its
+/// derived MAC with the software RX filter.  Loopback-only tests no-op
+/// (smoltcp reports no ether core; the filter has no netif either).
+fn join_group(group: [u8; 16]) {
+    let sel = demux_addr(&group);
+    if sel != stack::CoreSel::Ether {
+        return;
+    }
+    let addr = if let Some(v4) = v4_of(&group) {
+        smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::from(v4))
+    } else {
+        smoltcp::wire::IpAddress::Ipv6(smoltcp::wire::Ipv6Address::from(group))
+    };
+    let node = LockNode::new();
+    let mut g = stack::STACK.lock(&node);
+    if let Some(core) = g.core_mut(sel) {
+        let _ = core.iface.join_multicast_group(addr);
+    }
+    drop(g);
+    if let Some(mac) = crate::netif::multicast_mac(&group) {
+        crate::netif::add_multicast(mac);
+    }
+}
+
+fn leave_group(group: [u8; 16]) {
+    let sel = demux_addr(&group);
+    if sel != stack::CoreSel::Ether {
+        return;
+    }
+    let addr = if let Some(v4) = v4_of(&group) {
+        smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::from(v4))
+    } else {
+        smoltcp::wire::IpAddress::Ipv6(smoltcp::wire::Ipv6Address::from(group))
+    };
+    let node = LockNode::new();
+    let mut g = stack::STACK.lock(&node);
+    if let Some(core) = g.core_mut(sel) {
+        let _ = core.iface.leave_multicast_group(addr);
+    }
+    drop(g);
+    if let Some(mac) = crate::netif::multicast_mac(&group) {
+        crate::netif::remove_multicast(mac);
     }
 }
 
@@ -438,14 +491,25 @@ fn ctl_remmulti(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
     if args.is_empty() {
         return Err("remmulti needs interface address");
     }
-    let node = LockNode::new();
-    let mut t = conv::TABLES.lock(&node);
-    let c = &mut t.table_mut(p)[id];
-    if !is_multicast(&c.raddr) {
-        return Err("remmulti for a non multicast address");
+    let groups = {
+        let node = LockNode::new();
+        let mut t = conv::TABLES.lock(&node);
+        let c = &mut t.table_mut(p)[id];
+        if !is_multicast(&c.raddr) && c.mcast.is_empty() {
+            return Err("remmulti for a non multicast address");
+        }
+        let ia = parse_ip(args[0]).ok_or("bad ip address syntax")?;
+        let before = c.mcast.clone();
+        c.mcast.retain(|e| e.1 != ia);
+        before
+            .iter()
+            .filter(|entry| !c.mcast.contains(entry))
+            .map(|(ma, _)| *ma)
+            .collect::<alloc::vec::Vec<_>>()
+    };
+    for group in groups {
+        leave_group(group);
     }
-    let ia = parse_ip(args[0]).ok_or("bad ip address syntax")?;
-    c.mcast.retain(|e| e.1 != ia);
     Ok(())
 }
 

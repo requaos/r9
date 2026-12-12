@@ -407,9 +407,6 @@ mod tests {
         assert_eq!(Class::from_name(b"Memory"), None);
     }
 
-    /// va and len are rounded as the page says — va down, va + len up —
-    /// and the two attributes are the ones kept; the class is by name.
-    #[test]
     #[test]
     fn the_ring_class_is_a_shared_file_backed_segment() {
         assert_eq!(Class::from_name(b"ring"), Some(Class::Ring));
@@ -418,6 +415,9 @@ mod tests {
         assert_eq!(segment.segment, None, "the fd path fills the segment handle");
     }
 
+    /// va and len are rounded as the page says — va down, va + len up —
+    /// and the two attributes are the ones kept; the class is by name.
+    #[test]
     fn attach_rounds_the_range_and_keeps_the_two_attributes() {
         let ro =
             attach(&image(), &[], Class::Memory, SG_RONLY, 0x1000_0123, 2 * K + 1, USTOP).unwrap();
