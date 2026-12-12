@@ -28,7 +28,13 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::Result;
+use crate::chan::EXT_OBINARY;
 use crate::dat::{Chan, OMASK, ORDWR, OREAD, OWRITE, Qid};
+use crate::migration_wire::{
+    GRES_FLAG_3D_PIPE, GRES_FLAG_BLOB, GRES_FLAG_HOST_VISIBLE, GRES_FLAG_MUTABLE_VRAM,
+    GRES_FLAG_RIO_SURFACE, GRES_FLAG_VENTI_SCORE, GpuResourceDesc, GpuStateHeader,
+    MAX_GPU_RESOURCES,
+};
 
 /// The device-table index this core will take when namec's `#G` arm is
 /// wired by the phase-14 follow-up.  Defined here because the only
@@ -46,6 +52,8 @@ pub const NODE_CTL: u8 = 0x03;
 pub const NODE_CMD: u8 = 0x04;
 pub const NODE_BLOB: u8 = 0x05;
 pub const NODE_FENCE: u8 = 0x06;
+/// Phase M.6's synthetic `R9GPUST1` migration snapshot.
+pub const NODE_STATE_BIN: u8 = 0x07;
 
 /// The roadmap's qid path packing.
 pub const fn qid_path(ctx_id: u32, node_type: u8) -> u64 {
@@ -172,6 +180,8 @@ pub const VIRTIO_GPU_BLOB_MEM_HOST3D: u32 = 2;
 pub const VIRTIO_GPU_BLOB_MEM_HOST3D_GUEST: u32 = 3;
 pub const VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE: u32 = 1;
 pub const VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE: u32 = 2;
+/// `VIRTIO_GPU_FLAG_FENCE`: the controlq header carries a fence to retire.
+pub const VIRTIO_GPU_FLAG_FENCE: u32 = 1;
 
 /// `struct virtio_gpu_ctrl_hdr` (little-endian on the wire).
 pub const CTRL_HDR_LEN: usize = 24;
@@ -395,6 +405,20 @@ pub fn encode_submit_3d(ctx_id: u32, fence_id: u64, cmds: &[u8]) -> Result<Vec<u
         return Err("devgpu: bad submission length");
     }
     let mut buf = packet(VIRTIO_GPU_CMD_SUBMIT_3D, ctx_id, fence_id);
+    put_u32(&mut buf, cmds.len() as u32);
+    put_u32(&mut buf, 0);
+    buf.extend_from_slice(cmds);
+    Ok(buf)
+}
+
+/// `SUBMIT_3D` carrying the `VIRTIO_GPU_FLAG_FENCE` barrier bit (Phase M.6
+/// freeze drains the controlq with one of these).
+pub fn encode_submit_3d_fence(ctx_id: u32, fence_id: u64, cmds: &[u8]) -> Result<Vec<u8>> {
+    if cmds.is_empty() || cmds.len() > MAX_SUBMIT_BYTES {
+        return Err("devgpu: bad submission length");
+    }
+    let mut buf = packet(VIRTIO_GPU_CMD_SUBMIT_3D, ctx_id, fence_id);
+    buf[4..8].copy_from_slice(&VIRTIO_GPU_FLAG_FENCE.to_le_bytes());
     put_u32(&mut buf, cmds.len() as u32);
     put_u32(&mut buf, 0);
     buf.extend_from_slice(cmds);
@@ -650,6 +674,270 @@ impl BlobInfo {
 }
 
 // ---------------------------------------------------------------------------
+// Phase M.6 migration state, `state.bin` and the resource remapper
+// ---------------------------------------------------------------------------
+
+/// How many controlq barrier polls a freeze performs before giving up.
+pub const FENCE_DRAIN_POLLS: usize = 1024;
+
+/// The `#G` context migration lifecycle.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum GpuCtxMigState {
+    Running = 0,
+    Freezing = 1,
+    Frozen = 2,
+}
+
+impl GpuCtxMigState {
+    /// The `ctl` status spelling.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Freezing => "freezing",
+            Self::Frozen => "frozen",
+        }
+    }
+}
+
+/// The deterministic `old_res_id -> new_res_id` table installed on a
+/// destination context.  Unknown ids pass through unchanged, so a
+/// non-migrated context pays nothing beyond an empty-map check.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GpuResRemapTable {
+    old_to_new: BTreeMap<u32, u32>,
+}
+
+impl GpuResRemapTable {
+    pub fn new() -> Self {
+        Self { old_to_new: BTreeMap::new() }
+    }
+
+    /// Install one translation.  Zero is never a valid resource id.
+    pub fn insert(&mut self, old_res_id: u32, new_res_id: u32) -> Result<()> {
+        if old_res_id == 0 || new_res_id == 0 {
+            return Err("devgpu: invalid resource id");
+        }
+        self.old_to_new.insert(old_res_id, new_res_id);
+        Ok(())
+    }
+
+    /// Translate a client resource id; absent entries are identity.
+    pub fn resolve(&self, client_res_id: u32) -> u32 {
+        if self.old_to_new.is_empty() {
+            return client_res_id;
+        }
+        self.old_to_new.get(&client_res_id).copied().unwrap_or(client_res_id)
+    }
+
+    pub fn get(&self, old_res_id: u32) -> Option<u32> {
+        self.old_to_new.get(&old_res_id).copied()
+    }
+
+    pub fn len(&self) -> usize {
+        self.old_to_new.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.old_to_new.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.old_to_new.clear();
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&u32, &u32)> {
+        self.old_to_new.iter()
+    }
+}
+
+/// One resource as it appears in `state.bin`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrackedGpuResource {
+    pub res_id: u32,
+    pub blob_mem_type: u16,
+    pub is_blob: bool,
+    pub is_host_visible: bool,
+    pub byte_size: u64,
+    pub blob_id: u64,
+    pub wsys_surface_id: u32,
+    pub immutable_venti_score: Option<[u8; 32]>,
+}
+
+impl TrackedGpuResource {
+    /// Render the canonical 64-byte `GpuResourceDesc`.
+    pub fn to_wire_desc(&self) -> GpuResourceDesc {
+        let mut flags = if self.is_blob { GRES_FLAG_BLOB } else { GRES_FLAG_3D_PIPE };
+        if self.is_host_visible {
+            flags |= GRES_FLAG_HOST_VISIBLE;
+        }
+        if self.wsys_surface_id != 0 {
+            flags |= GRES_FLAG_RIO_SURFACE;
+        }
+        let venti_score = match self.immutable_venti_score {
+            Some(score) => {
+                flags |= GRES_FLAG_VENTI_SCORE;
+                score
+            }
+            None => {
+                if self.is_blob {
+                    flags |= GRES_FLAG_MUTABLE_VRAM;
+                }
+                [0u8; 32]
+            }
+        };
+        GpuResourceDesc {
+            res_id: self.res_id,
+            blob_mem_type: self.blob_mem_type,
+            flags,
+            byte_size: self.byte_size,
+            blob_id: self.blob_id,
+            wsys_surface_id: self.wsys_surface_id,
+            venti_score,
+        }
+    }
+}
+
+/// Per-context migration tracker: lifecycle, fence watermark, resource
+/// descriptors and the destination remap table.
+#[derive(Clone, Debug)]
+pub struct GpuCtxMigTracker {
+    pub state: GpuCtxMigState,
+    pub replay_shm_seg_idx: u16,
+    pub negotiated_features: u64,
+    pub next_fence_id: u64,
+    pub resources: BTreeMap<u32, TrackedGpuResource>,
+    pub remap: GpuResRemapTable,
+}
+
+impl GpuCtxMigTracker {
+    pub fn new(negotiated_features: u64) -> Self {
+        Self {
+            state: GpuCtxMigState::Running,
+            replay_shm_seg_idx: 0,
+            negotiated_features,
+            next_fence_id: 1,
+            resources: BTreeMap::new(),
+            remap: GpuResRemapTable::new(),
+        }
+    }
+
+    /// Translate a client resource id through the post-migration table.
+    #[inline]
+    pub fn resolve_res_id(&self, client_res_id: u32) -> u32 {
+        self.remap.resolve(client_res_id)
+    }
+
+    /// The tracked descriptor for a client id (resolved through `remap`).
+    pub fn resource(&self, client_res_id: u32) -> Option<&TrackedGpuResource> {
+        self.resources.get(&self.resolve_res_id(client_res_id))
+    }
+
+    /// Mark a blob immutable and backed by the verified Venti score.
+    pub fn tag_resource_venti_immutable(
+        &mut self,
+        client_res_id: u32,
+        score: [u8; 32],
+    ) -> Result<()> {
+        if score == [0u8; 32] {
+            return Err("devgpu: venti score must be non-zero");
+        }
+        let actual_id = self.resolve_res_id(client_res_id);
+        let res = self.resources.get_mut(&actual_id).ok_or("devgpu: no such resource")?;
+        if !res.is_blob {
+            return Err("devgpu: only blob resources can be Venti-tagged");
+        }
+        res.immutable_venti_score = Some(score);
+        Ok(())
+    }
+
+    /// Record that the blob backs `rio` window `wsys_surface_id`.
+    pub fn bind_wsys_surface(&mut self, client_res_id: u32, wsys_surface_id: u32) -> Result<()> {
+        if wsys_surface_id == 0 {
+            return Err("devgpu: invalid wsys surface id");
+        }
+        let actual_id = self.resolve_res_id(client_res_id);
+        let res = self.resources.get_mut(&actual_id).ok_or("devgpu: no such resource")?;
+        if !res.is_blob {
+            return Err("devgpu: only blob resources can back a wsys surface");
+        }
+        res.wsys_surface_id = wsys_surface_id;
+        Ok(())
+    }
+
+    /// Enforce write-immutability on Venti-tagged VRAM blobs.
+    #[inline]
+    pub fn check_blob_writable(&self, client_res_id: u32) -> Result<u32> {
+        if self.state != GpuCtxMigState::Running {
+            return Err("devgpu: context frozen");
+        }
+        let actual_id = self.resolve_res_id(client_res_id);
+        let res = self.resources.get(&actual_id).ok_or("devgpu: no such resource")?;
+        if res.immutable_venti_score.is_some() {
+            return Err("devgpu: venti-backed blob is read-only");
+        }
+        Ok(actual_id)
+    }
+
+    /// Install one destination translation while frozen.  The target must
+    /// already be a resource this context owns, so a remap can never name a
+    /// host resource from another context.
+    pub fn install_remap(&mut self, old_res_id: u32, new_res_id: u32) -> Result<()> {
+        if self.state != GpuCtxMigState::Frozen {
+            return Err("devgpu: remap requires a frozen context");
+        }
+        if !self.resources.contains_key(&new_res_id) {
+            return Err("devgpu: remap target is not owned by this context");
+        }
+        self.remap.insert(old_res_id, new_res_id)
+    }
+
+    /// Seed the fence counter from `state.bin` without ever going backwards.
+    pub fn seed_fence_monotonic(&mut self, incoming_next_fence: u64) -> Result<()> {
+        if self.state != GpuCtxMigState::Frozen {
+            return Err("devgpu: setfence requires a frozen context");
+        }
+        if incoming_next_fence == 0 {
+            return Err("devgpu: invalid fence id");
+        }
+        if incoming_next_fence > self.next_fence_id {
+            self.next_fence_id = incoming_next_fence;
+        }
+        Ok(())
+    }
+
+    /// Serialize `state.bin` once the context is frozen.
+    pub fn serialize_state_bin(&self, ctx_id: u32) -> Result<Vec<u8>> {
+        if self.state != GpuCtxMigState::Frozen {
+            return Err("devgpu: state.bin requires a frozen context");
+        }
+        if self.resources.len() > MAX_GPU_RESOURCES as usize {
+            return Err("devgpu: too many resources for state.bin");
+        }
+
+        let hdr = GpuStateHeader {
+            ctx_id,
+            capset_id: VIRTIO_GPU_CAPSET_VENUS,
+            virtio_feature_mask: self.negotiated_features,
+            next_fence_id: self.next_fence_id,
+            resource_count: self.resources.len() as u32,
+            replay_shm_seg_idx: self.replay_shm_seg_idx,
+        };
+        let total_len = GpuStateHeader::LEN + self.resources.len() * GpuResourceDesc::LEN;
+        let mut out = alloc::vec![0u8; total_len];
+        hdr.encode(&mut out[..GpuStateHeader::LEN])
+            .map_err(|_| "devgpu: state.bin header encode failed")?;
+        for (index, res) in self.resources.values().enumerate() {
+            let desc = res.to_wire_desc();
+            let off = GpuStateHeader::LEN + index * GpuResourceDesc::LEN;
+            desc.encode(&mut out[off..off + GpuResourceDesc::LEN])
+                .map_err(|_| "devgpu: state.bin descriptor encode failed")?;
+        }
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The context state machine
 // ---------------------------------------------------------------------------
 
@@ -663,10 +951,11 @@ struct Context {
     completed_fence: u64,
     blob_replies: VecDeque<Vec<u8>>,
     initialized: bool,
+    mig: GpuCtxMigTracker,
 }
 
 impl Context {
-    fn new(id: u32) -> Self {
+    fn new(id: u32, negotiated_features: u64) -> Self {
         Self {
             id,
             refs: 1,
@@ -677,6 +966,7 @@ impl Context {
             completed_fence: 0,
             blob_replies: VecDeque::new(),
             initialized: false,
+            mig: GpuCtxMigTracker::new(negotiated_features),
         }
     }
 
@@ -787,6 +1077,7 @@ impl<B: GpuBackend> GpuDevice<B> {
                     b"cmd" => NODE_CMD,
                     b"blob" => NODE_BLOB,
                     b"fence" => NODE_FENCE,
+                    b"state.bin" => NODE_STATE_BIN,
                     _ => return Err("devgpu: no such file"),
                 };
                 (qid_path(ctx_id, node), QTFILE)
@@ -803,6 +1094,12 @@ impl<B: GpuBackend> GpuDevice<B> {
     /// Open a walked chan.  Opening `clone` allocates the context here,
     /// so every later qid in the tree carries its id.
     pub fn open(&mut self, c: &Chan, mode: u32) -> Result<Chan> {
+        self.open_ext(c, mode, 0)
+    }
+
+    /// Open a walked chan with the `9P2000.aead` extension mask.
+    /// `state.bin` is the only node that requires `EXT_OBINARY`.
+    pub fn open_ext(&mut self, c: &Chan, mode: u32, ext: u16) -> Result<Chan> {
         let node = qid_node(c.qid.path);
         let access = mode & OMASK;
         if c.qid.typ == QTDIR {
@@ -834,6 +1131,17 @@ impl<B: GpuBackend> GpuDevice<B> {
         match node {
             NODE_CMD if access == OWRITE || access == ORDWR => {}
             NODE_BLOB | NODE_FENCE | NODE_CTL if access == OREAD || access == ORDWR => {}
+            NODE_STATE_BIN => {
+                if ext & EXT_OBINARY == 0 {
+                    return Err("devgpu: state.bin requires EXT_OBINARY");
+                }
+                if access != OREAD {
+                    return Err("devgpu: state.bin opens OREAD");
+                }
+                if ctx.mig.state != GpuCtxMigState::Frozen {
+                    return Err("devgpu: state.bin requires a frozen context");
+                }
+            }
             NODE_CMD => return Err("devgpu: cmd opens OWRITE or ORDWR"),
             NODE_BLOB | NODE_FENCE | NODE_CTL => {
                 return Err("devgpu: file opens OREAD or ORDWR");
@@ -855,7 +1163,7 @@ impl<B: GpuBackend> GpuDevice<B> {
             return Err("devgpu: context id space exhausted");
         }
         self.next_ctx_id += 1;
-        self.contexts.insert(id, Context::new(id));
+        self.contexts.insert(id, Context::new(id, self.features.raw()));
         Ok(id)
     }
 
@@ -884,8 +1192,16 @@ impl<B: GpuBackend> GpuDevice<B> {
                 push_dec(&mut s, ctx.last_fence);
                 s.push_str(" completed ");
                 push_dec(&mut s, ctx.completed_fence);
+                s.push_str(" state ");
+                s.push_str(ctx.mig.state.label());
                 s.push('\n');
                 s.into_bytes()
+            }
+            NODE_STATE_BIN => {
+                let Some(ctx) = self.contexts.get(&ctx_id) else {
+                    return Err("devgpu: no such context");
+                };
+                ctx.mig.serialize_state_bin(ctx_id)?
             }
             NODE_BLOB => {
                 let start = offset as usize;
@@ -938,10 +1254,13 @@ impl<B: GpuBackend> GpuDevice<B> {
         let ctx_id = qid_ctx(c.qid.path);
         match node {
             NODE_CMD => {
-                validate_submit_payload(buf)?;
                 let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
                     return Err("devgpu: no such context");
                 };
+                if ctx.mig.state != GpuCtxMigState::Running {
+                    return Err("devgpu: context frozen");
+                }
+                validate_submit_payload(buf)?;
                 if ctx.pending.len() + buf.len() > MAX_SUBMIT_BYTES {
                     return Err("devgpu: command buffer full");
                 }
@@ -981,6 +1300,87 @@ impl<B: GpuBackend> GpuDevice<B> {
                     ctx.initialized = true;
                 }
                 "close" => {}
+                "freeze" => {
+                    if words.next().is_some() {
+                        return Err("devgpu: trailing freeze argument");
+                    }
+                    self.freeze_context(ctx_id)?;
+                }
+                "thaw" | "unfreeze" => {
+                    if words.next().is_some() {
+                        return Err("devgpu: trailing thaw argument");
+                    }
+                    self.thaw_context(ctx_id)?;
+                }
+                "tag-venti" | "tagventi" => {
+                    let res = words
+                        .next()
+                        .and_then(|w| parse_dec_u32(w.as_bytes()))
+                        .ok_or("devgpu: tag-venti takes a resource id and 64-hex score")?;
+                    let hex = words
+                        .next()
+                        .ok_or("devgpu: tag-venti takes a resource id and 64-hex score")?;
+                    if words.next().is_some() {
+                        return Err("devgpu: trailing tag-venti argument");
+                    }
+                    let score =
+                        parse_hex_32(hex).ok_or("devgpu: venti score must be 64 hex digits")?;
+                    let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
+                        return Err("devgpu: no such context");
+                    };
+                    ctx.mig.tag_resource_venti_immutable(res, score)?;
+                }
+                "bind-wsys" | "bindwsys" => {
+                    let res = words
+                        .next()
+                        .and_then(|w| parse_dec_u32(w.as_bytes()))
+                        .ok_or("devgpu: bind-wsys takes a resource id and surface id")?;
+                    let surface = words
+                        .next()
+                        .and_then(|w| parse_dec_u32(w.as_bytes()))
+                        .ok_or("devgpu: bind-wsys takes a resource id and surface id")?;
+                    if words.next().is_some() {
+                        return Err("devgpu: trailing bind-wsys argument");
+                    }
+                    let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
+                        return Err("devgpu: no such context");
+                    };
+                    ctx.mig.bind_wsys_surface(res, surface)?;
+                }
+                "setfence" => {
+                    let next = words
+                        .next()
+                        .and_then(|w| parse_dec_u64(w.as_bytes()))
+                        .ok_or("devgpu: setfence takes a fence id")?;
+                    if words.next().is_some() {
+                        return Err("devgpu: trailing setfence argument");
+                    }
+                    let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
+                        return Err("devgpu: no such context");
+                    };
+                    ctx.mig.seed_fence_monotonic(next)?;
+                    ctx.next_fence = ctx.next_fence.max(ctx.mig.next_fence_id);
+                    let watermark = next.saturating_sub(1);
+                    ctx.last_fence = ctx.last_fence.max(watermark);
+                    ctx.completed_fence = ctx.completed_fence.max(watermark);
+                }
+                "remap" => {
+                    let old = words
+                        .next()
+                        .and_then(|w| parse_dec_u32(w.as_bytes()))
+                        .ok_or("devgpu: remap takes an old and new resource id")?;
+                    let new = words
+                        .next()
+                        .and_then(|w| parse_dec_u32(w.as_bytes()))
+                        .ok_or("devgpu: remap takes an old and new resource id")?;
+                    if words.next().is_some() {
+                        return Err("devgpu: trailing remap argument");
+                    }
+                    let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
+                        return Err("devgpu: no such context");
+                    };
+                    ctx.mig.install_remap(old, new)?;
+                }
                 "blit" => {
                     let args: Vec<u32> = words
                         .map(|w| parse_dec_u32(w.as_bytes()))
@@ -997,11 +1397,84 @@ impl<B: GpuBackend> GpuDevice<B> {
         Ok(())
     }
 
+    /// Freeze a context: gate new submissions, submit a barrier fence that
+    /// carries any queued commands, and wait for the backend to retire it.
+    pub fn freeze_context(&mut self, ctx_id: u32) -> Result<()> {
+        let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
+            return Err("devgpu: no such context");
+        };
+        if ctx.mig.state != GpuCtxMigState::Running {
+            return Err("devgpu: context is not running");
+        }
+        ctx.mig.state = GpuCtxMigState::Freezing;
+        if let Err(e) = self.drain_ctx_fences(ctx_id) {
+            if let Some(ctx) = self.contexts.get_mut(&ctx_id) {
+                ctx.mig.state = GpuCtxMigState::Running;
+            }
+            return Err(e);
+        }
+        let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
+            return Err("devgpu: no such context");
+        };
+        ctx.mig.state = GpuCtxMigState::Frozen;
+        Ok(())
+    }
+
+    /// Resume normal submissions after a rollback or a completed cutover.
+    pub fn thaw_context(&mut self, ctx_id: u32) -> Result<()> {
+        let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
+            return Err("devgpu: no such context");
+        };
+        ctx.mig.state = GpuCtxMigState::Running;
+        Ok(())
+    }
+
+    fn drain_ctx_fences(&mut self, ctx_id: u32) -> Result<()> {
+        let (pending, barrier) = {
+            let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
+                return Err("devgpu: no such context");
+            };
+            let pending = core::mem::take(&mut ctx.pending);
+            let fence = ctx.next_fence;
+            ctx.next_fence += 1;
+            ctx.last_fence = fence;
+            ctx.mig.next_fence_id = ctx.next_fence;
+            (pending, fence)
+        };
+        let nop = [0u8; 4];
+        let payload: &[u8] = if pending.is_empty() { &nop } else { &pending };
+        let packet = encode_submit_3d_fence(ctx_id, barrier, payload)?;
+        self.backend.submit_control(&packet)?;
+        for _ in 0..FENCE_DRAIN_POLLS {
+            if self.backend.fence_completed(ctx_id, barrier)? {
+                if let Some(ctx) = self.contexts.get_mut(&ctx_id) {
+                    ctx.completed_fence = barrier;
+                }
+                return Ok(());
+            }
+        }
+        Err("devgpu: barrier fence did not retire")
+    }
+
+    /// The context's migration tracker (frozen fence watermark, resource
+    /// descriptors and remap table).
+    pub fn mig_tracker(&self, ctx_id: u32) -> Option<&GpuCtxMigTracker> {
+        self.contexts.get(&ctx_id).map(|ctx| &ctx.mig)
+    }
+
+    pub fn mig_tracker_mut(&mut self, ctx_id: u32) -> Option<&mut GpuCtxMigTracker> {
+        self.contexts.get_mut(&ctx_id).map(|ctx| &mut ctx.mig)
+    }
+
     fn host_blit(&mut self, ctx_id: u32, args: Vec<u32>) -> Result<()> {
-        let (src, dst) = (args[0], args[1]);
         let Some(ctx) = self.contexts.get(&ctx_id) else {
             return Err("devgpu: no such context");
         };
+        if ctx.mig.state != GpuCtxMigState::Running {
+            return Err("devgpu: context frozen");
+        }
+        let src = ctx.mig.resolve_res_id(args[0]);
+        let dst = ctx.mig.resolve_res_id(args[1]);
         if !ctx.owns(src) || !ctx.owns(dst) {
             return Err("devgpu: resource is not owned by this context");
         }
@@ -1011,6 +1484,12 @@ impl<B: GpuBackend> GpuDevice<B> {
     }
 
     fn blob_write(&mut self, ctx_id: u32, buf: &[u8]) -> Result<()> {
+        let Some(ctx) = self.contexts.get(&ctx_id) else {
+            return Err("devgpu: no such context");
+        };
+        if ctx.mig.state != GpuCtxMigState::Running {
+            return Err("devgpu: context frozen");
+        }
         let text = core::str::from_utf8(buf).map_err(|_| "devgpu: blob requests are text")?;
         for line in text.lines() {
             let mut words = line.split_ascii_whitespace();
@@ -1104,10 +1583,13 @@ impl<B: GpuBackend> GpuDevice<B> {
         slot: Option<u32>,
     ) -> Result<BlobInfo> {
         let size = align_up(size)?;
-        if !self.contexts.contains_key(&ctx_id) {
+        let Some(ctx) = self.contexts.get(&ctx_id) else {
             return Err("devgpu: no such context");
+        };
+        if ctx.mig.state != GpuCtxMigState::Running {
+            return Err("devgpu: context frozen");
         }
-        if self.contexts[&ctx_id].resources.len() >= MAX_RESOURCES_PER_CTX {
+        if ctx.resources.len() >= MAX_RESOURCES_PER_CTX {
             return Err("devgpu: too many resources");
         }
         let resource_id = self.next_resource_id;
@@ -1143,6 +1625,19 @@ impl<B: GpuBackend> GpuDevice<B> {
             resource_id,
             BlobInfo { ctx_id, gpu_res_id: resource_id, slot_id, size, usage },
         );
+        ctx.mig.resources.insert(
+            resource_id,
+            TrackedGpuResource {
+                res_id: resource_id,
+                blob_mem_type: VIRTIO_GPU_BLOB_MEM_HOST3D as u16,
+                is_blob: true,
+                is_host_visible: usage == BlobUsage::HostMappableStaging,
+                byte_size: size,
+                blob_id: slot_id as u64,
+                wsys_surface_id: 0,
+                immutable_venti_score: None,
+            },
+        );
         Ok(BlobInfo { ctx_id, gpu_res_id: resource_id, slot_id, size, usage })
     }
 
@@ -1151,6 +1646,10 @@ impl<B: GpuBackend> GpuDevice<B> {
         let Some(ctx) = self.contexts.get(&ctx_id) else {
             return Err("devgpu: no such context");
         };
+        if ctx.mig.state != GpuCtxMigState::Running {
+            return Err("devgpu: context frozen");
+        }
+        let resource_id = ctx.mig.resolve_res_id(resource_id);
         if !ctx.owns(resource_id) {
             return Err("devgpu: resource is not owned by this context");
         }
@@ -1158,6 +1657,7 @@ impl<B: GpuBackend> GpuDevice<B> {
         self.backend.submit_control(&encode_resource_unref(ctx_id, resource_id))?;
         if let Some(ctx) = self.contexts.get_mut(&ctx_id) {
             ctx.resources.remove(&resource_id);
+            ctx.mig.resources.remove(&resource_id);
         }
         Ok(())
     }
@@ -1174,6 +1674,10 @@ impl<B: GpuBackend> GpuDevice<B> {
         let Some(ctx) = self.contexts.get(&ctx_id) else {
             return Err("devgpu: no such context");
         };
+        if ctx.mig.state != GpuCtxMigState::Running {
+            return Err("devgpu: context frozen");
+        }
+        let resource_id = ctx.mig.resolve_res_id(resource_id);
         if !ctx.owns(resource_id) {
             return Err("devgpu: resource is not owned by this context");
         }
@@ -1186,9 +1690,13 @@ impl<B: GpuBackend> GpuDevice<B> {
         let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
             return Err("devgpu: no such context");
         };
+        if ctx.mig.state != GpuCtxMigState::Running {
+            return Err("devgpu: context frozen");
+        }
         let fence_id = ctx.next_fence;
         ctx.next_fence += 1;
         ctx.last_fence = fence_id;
+        ctx.mig.next_fence_id = ctx.next_fence;
         let packet = encode_submit_3d(ctx_id, fence_id, cmds)?;
         self.backend.submit_control(&packet)?;
         self.poll_fence(ctx_id)?;
@@ -1199,10 +1707,14 @@ impl<B: GpuBackend> GpuDevice<B> {
         let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
             return Err("devgpu: no such context");
         };
+        if ctx.mig.state != GpuCtxMigState::Running {
+            return Err("devgpu: context frozen");
+        }
         let pending = core::mem::take(&mut ctx.pending);
         let fence_id = ctx.next_fence;
         ctx.next_fence += 1;
         ctx.last_fence = fence_id;
+        ctx.mig.next_fence_id = ctx.next_fence;
         if !pending.is_empty() {
             let packet = encode_submit_3d(ctx_id, fence_id, &pending)?;
             self.backend.submit_control(&packet)?;
@@ -1234,7 +1746,10 @@ impl<B: GpuBackend> GpuDevice<B> {
     pub fn close(&mut self, c: &Chan) {
         let node = qid_node(c.qid.path);
         let ctx_id = qid_ctx(c.qid.path);
-        if !matches!(node, NODE_CLONE | NODE_CTL | NODE_CMD | NODE_BLOB | NODE_FENCE) {
+        if !matches!(
+            node,
+            NODE_CLONE | NODE_CTL | NODE_CMD | NODE_BLOB | NODE_FENCE | NODE_STATE_BIN
+        ) {
             return;
         }
         let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
@@ -1321,6 +1836,27 @@ fn push_dec(s: &mut String, mut value: u64) {
 
 fn parse_dec_u32(bytes: &[u8]) -> Option<u32> {
     parse_dec_u64(bytes).and_then(|v| u32::try_from(v).ok())
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_hex_32(text: &str) -> Option<[u8; 32]> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (index, slot) in out.iter_mut().enumerate() {
+        *slot = (hex_nibble(bytes[index * 2])? << 4) | hex_nibble(bytes[index * 2 + 1])?;
+    }
+    Some(out)
 }
 
 fn parse_dec_u64(bytes: &[u8]) -> Option<u64> {
