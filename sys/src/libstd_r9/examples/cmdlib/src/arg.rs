@@ -39,6 +39,7 @@
 //! is [`MissingValue`] from [`ArgParser::earg`], where `EARGF(x)` would
 //! call the tool's usage and abort.
 
+use std::ffi::OsString;
 use std::fmt;
 
 /// What `EARGF(x)` hands `x`: an option letter with no argument left to
@@ -144,6 +145,62 @@ impl<'a> ArgParser<'a> {
     /// whole command line before the first letter.
     pub fn operands(&self) -> &'a [String] {
         &self.args[self.next..]
+    }
+}
+
+/// The byte-clean twin of [`ArgParser`]: the same scanner over an
+/// `OsString` command line, for a tool whose operands and values are
+/// bytes that need not be UTF-8 (`ls`, `rc`).  The letters are ASCII,
+/// as `ARGBEGIN`'s are; [`OsArgParser::arg`] and [`OsArgParser::earg`]
+/// answer byte slices, and the operands are the `OsString`s themselves.
+///
+/// `new` takes the arguments WITHOUT the program's name (the `argv++` of
+/// `ARGBEGIN`).
+#[derive(Debug, Clone)]
+pub struct OsArgParser<'a> {
+    /// The command line.
+    args: &'a [OsString],
+    /// The next argument to look at: the one the options end at is the
+    /// first operand.
+    next: usize,
+    /// The bytes not yet visited of the argument being read, and empty
+    /// once that letter's value took the argument — or the rest of it.
+    rest: &'a [u8],
+    /// The letter last read, for [`OsArgParser::earg`] to name when
+    /// nothing is left to take; `-?` before any.
+    flag: u8,
+    /// The options are over (`ARGEND` was reached).
+    done: bool,
+}
+
+impl<'a> OsArgParser<'a> {
+    /// The command line `args`, its program name left off.
+    pub fn new(args: &'a [OsString]) -> Self {
+        todo!()
+    }
+
+    /// The next option letter (`ARGBEGIN`'s switch, `ARGC()`), or `None`
+    /// at `ARGEND` — and at every call after it.
+    pub fn next_flag(&mut self) -> Option<u8> {
+        todo!()
+    }
+
+    /// `ARGF`: the reading letter's value — the rest of its argument, or
+    /// the next argument — or `None` when neither is there.
+    pub fn arg(&mut self) -> Option<&'a [u8]> {
+        todo!()
+    }
+
+    /// `EARGF`: the reading letter's value — the rest of its argument, or
+    /// the next argument — or [`MissingValue`] when neither is there.
+    pub fn earg(&mut self) -> Result<&'a [u8], MissingValue> {
+        todo!()
+    }
+
+    /// What is left once the options end (`ARGEND`): the operands, in
+    /// their order.
+    pub fn operands(&self) -> &'a [OsString] {
+        todo!()
     }
 }
 
@@ -344,5 +401,192 @@ mod tests {
         assert_eq!(parser.earg().unwrap(), "x");
         assert_eq!(parser.next_flag(), None);
         assert_eq!(parser.operands(), ["y".to_string(), "-z".to_string()].as_slice());
+    }
+}
+
+/// The same pins for the byte-clean twin: every `ARGBEGIN` quirk, plus
+/// the bytes a `String` line cannot hold.
+#[cfg(test)]
+mod os_tests {
+    use super::*;
+
+    fn owned(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    fn letters(args: &[&str]) -> Vec<u8> {
+        let args = owned(args);
+        let mut parser = OsArgParser::new(&args);
+        let mut out = Vec::new();
+        while let Some(letter) = parser.next_flag() {
+            out.push(letter);
+        }
+        assert!(parser.next_flag().is_none(), "the end stays the end");
+        out
+    }
+
+    fn flags_then_value(args: &[&str]) -> (Vec<u8>, Result<Vec<u8>, MissingValue>) {
+        let args = owned(args);
+        let mut parser = OsArgParser::new(&args);
+        let mut out = Vec::new();
+        let value = loop {
+            let Some(letter) = parser.next_flag() else { break Ok(Vec::new()) };
+            if parser.rest.is_empty() {
+                break parser.earg().map(<[u8]>::to_vec);
+            }
+            out.push(letter);
+        };
+        (out, value)
+    }
+
+    /// A cluster is its letters, in order, across arguments; trailing
+    /// letters are letters even when the value is missing.
+    #[test]
+    fn a_cluster_is_its_letters_in_order() {
+        assert_eq!(letters(&["-abc"]), b"abc");
+        assert_eq!(letters(&["-a", "-bc", "-d"]), b"abcd");
+        assert_eq!(letters(&["-a", "--", "-bc"]), b"a");
+    }
+
+    /// A value is the rest of its argument, or the next one.
+    #[test]
+    fn a_value_is_attached_or_the_next_argument() {
+        let args = owned(&["-n30", "-o", "out", "-vw"]);
+        let mut parser = OsArgParser::new(&args);
+        assert_eq!(parser.next_flag(), Some(b'n'));
+        assert_eq!(parser.earg().unwrap(), b"30");
+        assert_eq!(parser.next_flag(), Some(b'o'));
+        assert_eq!(parser.arg().unwrap(), b"out");
+        assert_eq!(parser.next_flag(), Some(b'v'));
+        assert_eq!(parser.next_flag(), Some(b'w'));
+        assert!(parser.operands().is_empty(), "a value is not an operand");
+    }
+
+    /// A letter late in a cluster takes the next argument, whatever it
+    /// looks like.
+    #[test]
+    fn a_letter_late_in_a_cluster_takes_the_next_argument() {
+        assert_eq!(flags_then_value(&["-ab", "x"]), (b"a".to_vec(), Ok(b"x".to_vec())));
+        assert_eq!(
+            flags_then_value(&["-ab"]),
+            (b"a".to_vec(), Err(MissingValue { flag: 'b' }))
+        );
+        assert_eq!(flags_then_value(&["-ab", "-x"]), (b"a".to_vec(), Ok(b"-x".to_vec())));
+    }
+
+    /// `EARGF` takes the next argument whatever it looks like — even a
+    /// double dash.
+    #[test]
+    fn a_value_may_look_like_an_option() {
+        let args = owned(&["-n", "-x"]);
+        let mut parser = OsArgParser::new(&args);
+        assert_eq!(parser.next_flag(), Some(b'n'));
+        assert_eq!(parser.earg().unwrap(), b"-x");
+        assert_eq!(parser.next_flag(), None);
+        assert!(parser.operands().is_empty());
+
+        let args = owned(&["-n", "--", "x"]);
+        let mut parser = OsArgParser::new(&args);
+        assert_eq!(parser.next_flag(), Some(b'n'));
+        assert_eq!(parser.earg().unwrap(), b"--");
+        assert_eq!(parser.next_flag(), None);
+        assert_eq!(parser.operands(), [OsString::from("x")].as_slice());
+    }
+
+    /// `EARGF` with no value left names the letter.
+    #[test]
+    fn a_letter_with_no_value_is_an_error_naming_it() {
+        let args = owned(&["-n"]);
+        let mut parser = OsArgParser::new(&args);
+        assert_eq!(parser.next_flag(), Some(b'n'));
+        let missing = parser.earg().expect_err("nothing is left");
+        assert_eq!(missing, MissingValue { flag: 'n' });
+
+        let args = owned(&["-ab"]);
+        let mut parser = OsArgParser::new(&args);
+        assert_eq!(parser.next_flag(), Some(b'a'));
+        assert_eq!(parser.next_flag(), Some(b'b'));
+        assert_eq!(parser.earg(), Err(MissingValue { flag: 'b' }));
+    }
+
+    /// Options end after `--`, which is not an operand; a lone `-` is an
+    /// operand and ends them.
+    #[test]
+    fn the_end_is_the_double_dash_or_an_operand() {
+        let args = owned(&["-a", "--", "-b", "c"]);
+        let mut parser = OsArgParser::new(&args);
+        assert_eq!(parser.next_flag(), Some(b'a'));
+        assert_eq!(parser.next_flag(), None);
+        assert_eq!(
+            parser.operands(),
+            [OsString::from("-b"), OsString::from("c")].as_slice()
+        );
+        assert_eq!(letters(&["--", "-b"]), b"", "a leading `--` ends them at once");
+
+        let args = owned(&["-", "-a"]);
+        let mut parser = OsArgParser::new(&args);
+        assert!(parser.next_flag().is_none());
+        assert_eq!(
+            parser.operands(),
+            [OsString::from("-"), OsString::from("-a")].as_slice()
+        );
+
+        let args = owned(&["file", "-a"]);
+        let mut parser = OsArgParser::new(&args);
+        assert!(parser.next_flag().is_none());
+        assert_eq!(
+            parser.operands(),
+            [OsString::from("file"), OsString::from("-a")].as_slice()
+        );
+    }
+
+    /// An empty command line has no letter and no operand.
+    #[test]
+    fn no_arguments_is_no_letter_and_no_operand() {
+        let args = owned(&[]);
+        assert!(OsArgParser::new(&args).next_flag().is_none());
+        assert!(OsArgParser::new(&args).operands().is_empty());
+    }
+
+    /// The letters are bytes: a non-ASCII byte is one letter, as it is to
+    /// `ARGBEGIN`, and a value may be any bytes at all.
+    #[test]
+    fn a_letter_and_a_value_may_be_any_byte() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let args = vec![OsString::from_vec(b"-v\xff".to_vec())];
+        let mut parser = OsArgParser::new(&args);
+        assert_eq!(parser.next_flag(), Some(b'v'));
+        assert_eq!(parser.next_flag(), Some(0xff));
+
+        let args = vec![OsString::from_vec(b"-n\xff\xfe".to_vec())];
+        let mut parser = OsArgParser::new(&args);
+        assert_eq!(parser.next_flag(), Some(b'n'));
+        assert_eq!(parser.earg().unwrap(), b"\xff\xfe");
+
+        let args = vec![
+            OsString::from("-v"),
+            OsString::from_vec(b"\xff\xfe".to_vec()),
+        ];
+        let mut parser = OsArgParser::new(&args);
+        assert_eq!(parser.next_flag(), Some(b'v'));
+        assert_eq!(parser.next_flag(), None);
+        assert_eq!(parser.operands()[0].as_encoded_bytes(), b"\xff\xfe");
+    }
+
+    /// The operands are known before the end, and the end leaves them.
+    #[test]
+    fn the_operands_are_what_the_end_leaves() {
+        let args = owned(&["-ab", "x", "y", "-z"]);
+        let mut parser = OsArgParser::new(&args);
+        assert_eq!(parser.operands().len(), 4);
+        assert_eq!(parser.next_flag(), Some(b'a'));
+        assert_eq!(parser.next_flag(), Some(b'b'));
+        assert_eq!(parser.earg().unwrap(), b"x");
+        assert_eq!(parser.next_flag(), None);
+        assert_eq!(
+            parser.operands(),
+            [OsString::from("y"), OsString::from("-z")].as_slice()
+        );
     }
 }

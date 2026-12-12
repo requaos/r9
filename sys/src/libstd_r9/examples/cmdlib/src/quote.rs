@@ -139,6 +139,15 @@ pub fn quote_rc(s: &str) -> Cow<'_, str> {
     }
 }
 
+/// `%q` over bytes: the same rule as [`quote_rc`], for a word that need
+/// not be UTF-8 (`ls`, `rc`).  A byte is quoted when it is a blank or a
+/// control (`<= ' '`) or one of `needsrcquote`'s; a byte at or above
+/// `0x80` is not special to rc and is left as it is, as the C's
+/// `utfrune` leaves an undecodable one.
+pub fn quote_rc_bytes(word: &[u8]) -> Cow<'_, [u8]> {
+    todo!()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,5 +248,37 @@ mod tests {
     fn a_control_line_reads_back() {
         assert_eq!(words("'127.0.0.1!80' announce"), ["127.0.0.1!80", "announce"]);
         assert_eq!(words("0 pid 4242 'it''s a message'"), ["0", "pid", "4242", "it's a message"]);
+    }
+
+    /// `%q` over bytes quotes exactly `needsrcquote`'s set and the
+    /// blanks and controls, and borrows everything else — including a
+    /// byte that is not UTF-8.
+    #[test]
+    fn bytes_are_quoted_by_the_same_rule() {
+        fn q(word: &[u8]) -> Vec<u8> {
+            quote_rc_bytes(word).into_owned()
+        }
+        assert_eq!(q(b"abc"), b"abc");
+        assert!(matches!(quote_rc_bytes(b"abc"), Cow::Borrowed(_)));
+        assert_eq!(q(b""), b"''");
+        assert_eq!(q(b"a b"), b"'a b'");
+        assert_eq!(q(b"a\tb"), b"'a\tb'");
+        assert_eq!(q(b"a\x00b"), b"'a\x00b'");
+        assert_eq!(q(b"Don't"), b"'Don''t'");
+        assert_eq!(q(b"/amd64/bin/rc"), b"/amd64/bin/rc");
+        assert_eq!(q(b"\xff\xfe"), b"\xff\xfe", "a byte above ASCII is not special to rc");
+        assert!(matches!(quote_rc_bytes(b"\xff\xfe"), Cow::Borrowed(_)));
+        for special in RC_SPECIAL.bytes() {
+            let spelled: &[u8] = if special == b'\'' { b"''" } else { &[special] };
+            let mut want = vec![b'\''];
+            want.extend_from_slice(b"a");
+            want.extend_from_slice(spelled);
+            want.extend_from_slice(b"b");
+            want.push(b'\'');
+            let mut have = b"a".to_vec();
+            have.push(special);
+            have.extend_from_slice(b"b");
+            assert_eq!(q(&have), want, "{special:#04x}");
+        }
     }
 }

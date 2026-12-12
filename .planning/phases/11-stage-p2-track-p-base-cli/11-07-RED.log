@@ -1,0 +1,42 @@
+# 11-07 RED — the pins written before their implementations
+
+## Task 1 — r9-cmdlib's byte twins (stubs: todo!()/zero constants)
+
+$ nix develop -c cargo test --lib --manifest-path sys/src/libstd_r9/examples/cmdlib/Cargo.toml
+
+failures:
+thread 'arg::os_tests::a_letter_with_no_value_is_an_error_naming_it' (95177145) panicked at src/arg.rs:179:9:
+thread 'arg::os_tests::a_cluster_is_its_letters_in_order' (95177142) panicked at src/arg.rs:179:9:
+thread 'arg::os_tests::a_value_is_attached_or_the_next_argument' (95177146) panicked at src/arg.rs:179:9:
+thread 'arg::os_tests::a_letter_and_a_value_may_be_any_byte' (95177143) panicked at src/arg.rs:179:9:
+thread 'arg::os_tests::a_value_may_look_like_an_option' (95177147) panicked at src/arg.rs:179:9:
+thread 'arg::os_tests::a_letter_late_in_a_cluster_takes_the_next_argument' (95177144) panicked at src/arg.rs:179:9:
+thread 'arg::os_tests::the_operands_are_what_the_end_leaves' (95177150) panicked at src/arg.rs:179:9:
+thread 'arg::os_tests::no_arguments_is_no_letter_and_no_operand' (95177148) panicked at src/arg.rs:179:9:
+thread 'arg::os_tests::the_end_is_the_double_dash_or_an_operand' (95177149) panicked at src/arg.rs:179:9:
+thread 'clean::tests::a_clean_name_is_borrowed' (95177165) panicked at src/clean.rs:15:5:
+thread 'clean::tests::bytes_need_not_be_utf8' (95177166) panicked at src/clean.rs:15:5:
+thread 'clean::tests::dots_are_left_alone' (95177167) panicked at src/clean.rs:15:5:
+thread 'clean::tests::slashes_are_compressed_and_a_trailing_one_is_dropped' (95177168) panicked at src/clean.rs:15:5:
+thread 'mode::tests::the_bits_are_disjoint' (95177169) panicked at src/mode.rs:43:9:
+thread 'mode::tests::the_constants_are_libc_hs' (95177170) panicked at src/mode.rs:31:9:
+thread 'quote::tests::bytes_are_quoted_by_the_same_rule' (95177175) panicked at src/quote.rs:148:5:
+failures:
+    arg::os_tests::a_cluster_is_its_letters_in_order
+    arg::os_tests::a_letter_and_a_value_may_be_any_byte
+    arg::os_tests::a_letter_late_in_a_cluster_takes_the_next_argument
+    arg::os_tests::a_letter_with_no_value_is_an_error_naming_it
+    arg::os_tests::a_value_is_attached_or_the_next_argument
+    arg::os_tests::a_value_may_look_like_an_option
+    arg::os_tests::no_arguments_is_no_letter_and_no_operand
+    arg::os_tests::the_end_is_the_double_dash_or_an_operand
+    arg::os_tests::the_operands_are_what_the_end_leaves
+    clean::tests::a_clean_name_is_borrowed
+    clean::tests::bytes_need_not_be_utf8
+    clean::tests::dots_are_left_alone
+    clean::tests::slashes_are_compressed_and_a_trailing_one_is_dropped
+    mode::tests::the_bits_are_disjoint
+    mode::tests::the_constants_are_libc_hs
+    quote::tests::bytes_are_quoted_by_the_same_rule
+test result: FAILED. 21 passed; 16 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
