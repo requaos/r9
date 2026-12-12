@@ -21,12 +21,18 @@ extern crate alloc;
 pub mod blob;
 pub mod context;
 mod mapped;
+pub mod replay;
 pub mod transport;
 pub mod wire;
 
 pub use blob::{BLOB_ALIGN, BlobUsage, GpuBlob, MAX_BLOB_SIZE};
 pub use context::{FENCE_WAIT_POLLS, FenceId, GpuContext, GpuResId, VenusError};
 pub use mapped::MappedBlob;
+pub use replay::{
+    BlobBinding, GpuResRemapTable, MAX_VENUS_REPLAY_BYTES, MigWireError, RejectVentiWeights,
+    ReplayError, ReplayStats, VentiWeightResolver, VenusCmdKind, VenusReplayHeader,
+    VenusReplayRecordHdr, VenusShadowLog,
+};
 pub use transport::{CloneSession, FsGpuTransport, FsOps, GpuTransport, Handle, Node};
 pub use wire::{
     MAX_CMD_BUF, VENUS_CAPSET_ID, VenusCmdBuf, VenusCmdHeader, VkExtent2D, VkFormat, VkRect2D,

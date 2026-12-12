@@ -197,6 +197,22 @@ impl<T: GpuTransport> GpuContext<T> {
         Ok(())
     }
 
+    /// Queue a replayed creation packet.  Replay trusts the recorded bytes
+    /// (they came from this process's own creation ring), so the known-command
+    /// envelope check is intentionally skipped; the kernel still bounds and
+    /// aligns every submission.
+    pub fn submit_replay_bytes(&self, encoded: &[u8]) -> Result<(), VenusError> {
+        if encoded.is_empty() || encoded.len() > MAX_CMD_BUF || !encoded.len().is_multiple_of(4) {
+            return Err(VenusError::OutOfBounds);
+        }
+        let mut ring = self.cmd_ring.borrow_mut();
+        if ring.len() + encoded.len() > MAX_CMD_BUF && !ring.is_empty() {
+            self.flush_commands_locked(&mut ring)?;
+        }
+        ring.extend_from_slice(encoded);
+        Ok(())
+    }
+
     fn flush_commands_locked(&self, ring: &mut Vec<u8>) -> Result<(), VenusError> {
         if ring.is_empty() {
             return Ok(());
@@ -260,6 +276,54 @@ impl<T: GpuTransport> GpuContext<T> {
             dst_xywh.2,
             dst_xywh.3
         );
+        self.write_ctl(text.as_bytes())
+    }
+
+    /// Freeze the context for migration (`ctl: freeze`); new submissions
+    /// are refused until [`thaw`](Self::thaw).
+    pub fn freeze(&self) -> Result<(), VenusError> {
+        self.write_ctl(b"freeze\n")
+    }
+
+    /// Resume submissions (`ctl: thaw`).
+    pub fn thaw(&self) -> Result<(), VenusError> {
+        self.write_ctl(b"thaw\n")
+    }
+
+    /// Tag an immutable Venti-backed weight blob by its 32-byte BLAKE3 score.
+    pub fn tag_venti_score(&self, res_id: GpuResId, score: &[u8; 32]) -> Result<(), VenusError> {
+        let mut text = format!("tagventi {res_id} ");
+        for byte in score {
+            text.push(char::from_digit((byte >> 4) as u32, 16).unwrap());
+            text.push(char::from_digit((byte & 0xF) as u32, 16).unwrap());
+        }
+        text.push('\n');
+        self.write_ctl(text.as_bytes())
+    }
+
+    /// Bind a scanout blob to a `rio` window (`ExternalVenusSurface`).
+    pub fn bind_wsys_surface(
+        &self,
+        res_id: GpuResId,
+        wsys_surface_id: u32,
+    ) -> Result<(), VenusError> {
+        let text = format!("bindwsys {res_id} {wsys_surface_id}\n");
+        self.write_ctl(text.as_bytes())
+    }
+
+    /// Install one destination `old -> new` resource translation.
+    pub fn install_remap(
+        &self,
+        old_res_id: GpuResId,
+        new_res_id: GpuResId,
+    ) -> Result<(), VenusError> {
+        let text = format!("remap {old_res_id} {new_res_id}\n");
+        self.write_ctl(text.as_bytes())
+    }
+
+    /// Seed the destination fence watermark (`ctl: setfence`).
+    pub fn set_next_fence(&self, next_fence: FenceId) -> Result<(), VenusError> {
+        let text = format!("setfence {next_fence}\n");
         self.write_ctl(text.as_bytes())
     }
 

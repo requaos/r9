@@ -2,10 +2,14 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
+use crate::replay::{
+    BlobBinding, GpuResRemapTable, MAX_VENUS_REPLAY_BYTES, MigWireError, ReplayError,
+    VentiWeightResolver, VenusCmdKind, VenusReplayHeader, VenusReplayRecordHdr, VenusShadowLog,
+};
 use crate::{
-    BlobUsage, CloneSession, FsGpuTransport, FsOps, GpuBlob, GpuContext, GpuTransport, Handle,
-    MAX_BLOB_SIZE, MAX_CMD_BUF, MappedBlob, Node, VenusCmdBuf, VenusError, VkExtent2D, VkRect2D,
-    wire,
+    BlobUsage, CloneSession, FsGpuTransport, FsOps, GpuBlob, GpuContext, GpuResId, GpuTransport,
+    Handle, MAX_BLOB_SIZE, MAX_CMD_BUF, MappedBlob, Node, VenusCmdBuf, VenusError, VkExtent2D,
+    VkRect2D, wire,
 };
 
 #[derive(Clone, Debug)]
@@ -364,6 +368,285 @@ struct MockFs {
     expected_ctx: u32,
     last_seg_class: Vec<u8>,
     last_seg_fd: Handle,
+}
+
+#[derive(Default)]
+struct RecordingResolver {
+    calls: Vec<([u8; 32], u64, GpuResId)>,
+}
+
+impl VentiWeightResolver for RecordingResolver {
+    fn rehydrate(
+        &mut self,
+        score: &[u8; 32],
+        byte_size: u64,
+        new_res_id: GpuResId,
+    ) -> Result<(), VenusError> {
+        self.calls.push((*score, byte_size, new_res_id));
+        Ok(())
+    }
+}
+
+fn shader_payload(object: u64, words: &[u32]) -> Vec<u8> {
+    let mut cmds = VenusCmdBuf::new();
+    cmds.create_shader_module(object, words).expect("shader payload");
+    cmds.as_bytes().to_vec()
+}
+
+fn align8(value: usize) -> usize {
+    (value + 7) & !7
+}
+
+#[test]
+fn shadow_log_serializes_r9venus1_and_round_trips() {
+    let spv = shader_payload(500, &[0x0723_0203, 1, 2, 3]);
+    let mut pipeline = VenusCmdBuf::new();
+    pipeline.create_shader_module(501, &[0x0723_0203, 9, 9]).unwrap();
+    let pipeline_bytes = pipeline.as_bytes().to_vec();
+
+    let mut log = VenusShadowLog::new();
+    log.record_create(VenusCmdKind::CreateShaderModuleSpv, 100, &spv).expect("record");
+    log.record_create(VenusCmdKind::CreateComputePipeline, 200, &pipeline_bytes).expect("record");
+    let binding = BlobBinding {
+        old_res_id: 7,
+        byte_size: 32768,
+        usage: BlobUsage::DeviceRenderTarget,
+        wsys_surface_id: 0,
+        slot_id: 2,
+        venti_score: [0x5A; 32],
+    };
+    log.record_blob_binding(&binding).expect("binding");
+    assert_eq!(log.live_object_count(), 3);
+    assert_eq!((log.head_seq(), log.tail_seq()), (1, 3));
+
+    let bytes = log.serialize().expect("serialize");
+    assert_eq!(&bytes[0..8], b"R9VENUS1");
+    assert_eq!(u16::from_le_bytes(bytes[8..10].try_into().unwrap()), 1);
+    let hdr = VenusReplayHeader::decode(&bytes).expect("header");
+    assert_eq!(hdr.record_count, 3);
+    assert_eq!(hdr.head_seq, 1);
+    assert_eq!(hdr.tail_seq, 3);
+    assert_eq!(hdr.payload_byte_len as usize, bytes.len() - VenusReplayHeader::LEN);
+    assert_eq!(hdr.payload_byte_len % 8, 0);
+    assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 3);
+    assert_eq!(u32::from_le_bytes(bytes[20..24].try_into().unwrap()), hdr.payload_byte_len);
+    assert_eq!(u64::from_le_bytes(bytes[24..32].try_into().unwrap()), 1);
+    assert_eq!(u64::from_le_bytes(bytes[32..40].try_into().unwrap()), 3);
+    assert!(bytes[10..16].iter().all(|&b| b == 0));
+    assert!(bytes[40..64].iter().all(|&b| b == 0));
+
+    let mut cursor = VenusReplayHeader::LEN;
+    let mut kinds = Vec::new();
+    for _ in 0..hdr.record_count {
+        let at = cursor;
+        let rec = VenusReplayRecordHdr::decode(&bytes[at..at + 16]).expect("record hdr");
+        assert!(matches!(rec.cmd_kind as u16, 1..=9));
+        assert_eq!(u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap()), rec.cmd_kind as u16);
+        assert_eq!(&bytes[at + 2..at + 4], &[0, 0]);
+        assert_eq!(
+            u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()),
+            rec.venus_pkt_len
+        );
+        assert_eq!(
+            u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap()),
+            rec.object_handle_id
+        );
+        kinds.push(rec.cmd_kind);
+        cursor += 16 + align8(rec.venus_pkt_len as usize);
+    }
+    assert_eq!(
+        kinds,
+        vec![
+            VenusCmdKind::CreateShaderModuleSpv,
+            VenusCmdKind::CreateComputePipeline,
+            VenusCmdKind::AllocateAndBindBlob
+        ]
+    );
+    assert_eq!(cursor, bytes.len(), "records cover the payload exactly");
+
+    let decoded = VenusShadowLog::decode(&bytes).expect("decode");
+    assert_eq!(decoded.live_object_count(), 3);
+    assert_eq!(decoded.serialize().expect("reserialize"), bytes);
+
+    let mut pruned = VenusShadowLog::decode(&bytes).expect("decode");
+    assert!(pruned.on_destroy_object(100));
+    assert!(!pruned.on_destroy_object(999));
+    let pruned_bytes = pruned.serialize().expect("pruned");
+    assert_eq!(VenusReplayHeader::decode(&pruned_bytes).unwrap().record_count, 2);
+    assert!(pruned_bytes.len() < bytes.len());
+
+    let mut replaced = VenusShadowLog::new();
+    replaced.record_create(VenusCmdKind::CreateShaderModuleSpv, 42, &spv).unwrap();
+    replaced.record_create(VenusCmdKind::CreateShaderModuleSpv, 42, &pipeline_bytes).unwrap();
+    assert_eq!(replaced.live_object_count(), 1, "same handle is idempotent");
+    let replaced_bytes = replaced.serialize().unwrap();
+    assert!(replaced_bytes.windows(pipeline_bytes.len()).any(|w| w == pipeline_bytes));
+    assert!(!replaced_bytes.windows(spv.len()).any(|w| w == spv), "stale payload pruned");
+}
+
+#[test]
+fn shadow_log_enforces_the_16_mib_ring_cap() {
+    let payload_len =
+        MAX_VENUS_REPLAY_BYTES as usize - VenusReplayHeader::LEN - VenusReplayRecordHdr::LEN;
+    let payload = vec![0xABu8; payload_len];
+    let mut log = VenusShadowLog::new();
+    log.record_create(VenusCmdKind::CreateShaderModuleSpv, 1, &payload).expect("fills the ring");
+    assert_eq!(log.serialized_len(), MAX_VENUS_REPLAY_BYTES as usize);
+    assert_eq!(
+        log.record_create(VenusCmdKind::CreateSamplerOrView, 2, &[0u8; 8]),
+        Err(MigWireError::CountExceedsCeiling {
+            count: log.live_payload_bytes() as u32 + 24,
+            max: MAX_VENUS_REPLAY_BYTES,
+        })
+    );
+    assert_eq!(log.live_object_count(), 1, "a refused record leaves the ring untouched");
+    assert!(matches!(
+        log.record_create(VenusCmdKind::CreateInstance, 3, &payload),
+        Err(MigWireError::CountExceedsCeiling { .. })
+    ));
+    assert_eq!(log.live_object_count(), 1);
+
+    let before = log.live_payload_bytes();
+    let bigger = vec![0xCDu8; payload_len + 8];
+    assert!(matches!(
+        log.record_create(VenusCmdKind::CreateShaderModuleSpv, 1, &bigger),
+        Err(MigWireError::CountExceedsCeiling { .. })
+    ));
+    assert_eq!(log.live_object_count(), 1, "a refused replacement keeps the live entry");
+    assert_eq!(log.live_payload_bytes(), before);
+}
+
+#[test]
+fn blob_binding_is_a_fixed_64_byte_metadata_record() {
+    let binding = BlobBinding {
+        old_res_id: 0x1122_3344,
+        byte_size: 1 << 20,
+        usage: BlobUsage::HostMappableStaging,
+        wsys_surface_id: 77,
+        slot_id: 9,
+        venti_score: [0x42; 32],
+    };
+    let wire = binding.encode().expect("encode");
+    assert_eq!(wire.len(), 64);
+    assert_eq!(&wire[0..4], b"R9BB");
+    assert_eq!(u32::from_le_bytes(wire[4..8].try_into().unwrap()), 0x1122_3344);
+    assert_eq!(u64::from_le_bytes(wire[8..16].try_into().unwrap()), 1 << 20);
+    assert_eq!(wire[17], 0x03, "Venti and rio flags");
+    assert_eq!(u32::from_le_bytes(wire[20..24].try_into().unwrap()), 77);
+    assert_eq!(&wire[32..64], &[0x42; 32]);
+    assert_eq!(BlobBinding::decode(&wire).unwrap(), binding);
+
+    let mut zero_score = binding;
+    zero_score.venti_score = [0u8; 32];
+    zero_score.wsys_surface_id = 0;
+    let wire = zero_score.encode().unwrap();
+    assert_eq!(wire[17], 0);
+    assert_eq!(BlobBinding::decode(&wire).unwrap(), zero_score);
+
+    let mut bad = binding.encode().unwrap();
+    bad[0] = b'X';
+    assert_eq!(BlobBinding::decode(&bad), Err(MigWireError::BadMagic));
+    let mut bad = binding.encode().unwrap();
+    bad[18] = 1;
+    assert_eq!(BlobBinding::decode(&bad), Err(MigWireError::NonZeroReserved));
+    let mut bad = binding.encode().unwrap();
+    bad[17] |= 0x80;
+    assert_eq!(BlobBinding::decode(&bad), Err(MigWireError::UnknownFlags(0x83)));
+}
+
+#[test]
+fn replay_rehydrates_venti_weights_with_zero_wire_bytes() {
+    let mock = MockTransport::new();
+    let state = mock.shared();
+    let ctx = GpuContext::open(mock).expect("context");
+    let (new_weight, _) =
+        ctx.alloc_blob_reply(1, 1 << 20, BlobUsage::DeviceRenderTarget).expect("weight target");
+    let (new_kv, _) =
+        ctx.alloc_blob_reply(2, 8192, BlobUsage::HostMappableStaging).expect("kv target");
+    let (new_surface, _) =
+        ctx.alloc_blob_reply(3, 4096, BlobUsage::DeviceRenderTarget).expect("surface target");
+    let mut remap = GpuResRemapTable::new();
+    remap.insert(7, new_weight).unwrap();
+    remap.insert(8, new_kv).unwrap();
+    remap.insert(9, new_surface).unwrap();
+
+    let spv = shader_payload(500, &[0x0723_0203, 4, 5, 6]);
+    let mut log = VenusShadowLog::new();
+    log.record_create(VenusCmdKind::CreateShaderModuleSpv, 100, &spv).unwrap();
+    log.record_blob_binding(&BlobBinding {
+        old_res_id: 7,
+        byte_size: 1 << 20,
+        usage: BlobUsage::DeviceRenderTarget,
+        wsys_surface_id: 0,
+        slot_id: 1,
+        venti_score: [0x5A; 32],
+    })
+    .unwrap();
+    log.record_blob_binding(&BlobBinding {
+        old_res_id: 8,
+        byte_size: 8192,
+        usage: BlobUsage::HostMappableStaging,
+        wsys_surface_id: 0,
+        slot_id: 2,
+        venti_score: [0u8; 32],
+    })
+    .unwrap();
+    log.record_blob_binding(&BlobBinding {
+        old_res_id: 9,
+        byte_size: 4096,
+        usage: BlobUsage::DeviceRenderTarget,
+        wsys_surface_id: 77,
+        slot_id: 3,
+        venti_score: [0u8; 32],
+    })
+    .unwrap();
+
+    let ring = log.serialize().unwrap();
+    assert!(ring.len() < 1 << 20, "the ring never carries weight payload bytes");
+
+    let mut resolver = RecordingResolver::default();
+    let stats = log.replay_into(&ctx, &mut remap, &mut resolver).expect("replay");
+    assert_eq!(stats.records_replayed, 1);
+    assert_eq!(stats.blob_bindings, 3);
+    assert_eq!(stats.venti_weights, 1);
+    assert_eq!(stats.weight_bytes_skipped, 1 << 20);
+    assert_eq!(stats.mutable_blob_bytes, 8192 + 4096);
+    assert_eq!(stats.wsys_bindings, 1);
+    assert_eq!(stats.last_fence, Some(1));
+    assert_eq!(resolver.calls, vec![([0x5A; 32], 1 << 20, new_weight)]);
+    assert_eq!(remap.wsys_for(9), Some(77));
+
+    let state = state.borrow();
+    let cmd_handle = state.node_handle(1, Node::Cmd);
+    assert_eq!(state.writes[&cmd_handle], spv);
+    let ctl_handle = state.node_handle(1, Node::Ctl);
+    let ctl = String::from_utf8_lossy(&state.writes[&ctl_handle]);
+    assert!(ctl.contains(&format!("bindwsys {new_surface} 77\n")));
+    assert_eq!(state.fence_last, 1);
+
+    let mut no_remap = GpuResRemapTable::new();
+    assert_eq!(
+        log.replay_into(&ctx, &mut no_remap, &mut resolver),
+        Err(ReplayError::MissingRemap { old_res_id: 7 })
+    );
+}
+
+#[test]
+fn res_remap_table_translates_and_keeps_wsys_bindings() {
+    let mut table = GpuResRemapTable::new();
+    assert_eq!(table.resolve(7), 7);
+    assert!(table.insert(0, 1).is_err());
+    assert!(table.insert(1, 0).is_err());
+    table.insert(7, 70).unwrap();
+    table.insert(7, 70).unwrap();
+    assert_eq!(table.len(), 1);
+    assert_eq!(table.resolve(7), 70);
+    assert_eq!(table.resolve(8), 8);
+    table.bind_wsys(7, 4242);
+    assert_eq!(table.wsys_for(7), Some(4242));
+    table.clear();
+    assert!(table.is_empty());
+    assert_eq!(table.wsys_for(7), None);
 }
 
 impl FsOps for MockFs {
