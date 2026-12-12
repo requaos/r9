@@ -176,31 +176,64 @@ pub struct OsArgParser<'a> {
 impl<'a> OsArgParser<'a> {
     /// The command line `args`, its program name left off.
     pub fn new(args: &'a [OsString]) -> Self {
-        todo!()
+        Self { args, next: 0, rest: b"", flag: b'?', done: false }
     }
 
     /// The next option letter (`ARGBEGIN`'s switch, `ARGC()`), or `None`
     /// at `ARGEND` — and at every call after it.
     pub fn next_flag(&mut self) -> Option<u8> {
-        todo!()
+        loop {
+            if let Some((&letter, rest)) = self.rest.split_first() {
+                self.rest = rest;
+                self.flag = letter;
+                return Some(letter);
+            }
+            if self.done {
+                return None;
+            }
+            let Some(argument) = self.args.get(self.next) else {
+                self.done = true;
+                return None;
+            };
+            let bytes = argument.as_encoded_bytes();
+            if bytes == b"--" {
+                // The double dash ends the options and is not an operand.
+                self.next += 1;
+                self.done = true;
+                return None;
+            }
+            if bytes == b"-" || !bytes.starts_with(b"-") {
+                self.done = true;
+                return None;
+            }
+            self.next += 1;
+            self.rest = &bytes[1..];
+        }
     }
 
     /// `ARGF`: the reading letter's value — the rest of its argument, or
     /// the next argument — or `None` when neither is there.
     pub fn arg(&mut self) -> Option<&'a [u8]> {
-        todo!()
+        let attached = self.rest;
+        self.rest = b"";
+        if !attached.is_empty() {
+            return Some(attached);
+        }
+        let next = self.args.get(self.next)?;
+        self.next += 1;
+        Some(next.as_encoded_bytes())
     }
 
     /// `EARGF`: the reading letter's value — the rest of its argument, or
     /// the next argument — or [`MissingValue`] when neither is there.
     pub fn earg(&mut self) -> Result<&'a [u8], MissingValue> {
-        todo!()
+        self.arg().ok_or(MissingValue { flag: self.flag as char })
     }
 
     /// What is left once the options end (`ARGEND`): the operands, in
     /// their order.
     pub fn operands(&self) -> &'a [OsString] {
-        todo!()
+        &self.args[self.next..]
     }
 }
 

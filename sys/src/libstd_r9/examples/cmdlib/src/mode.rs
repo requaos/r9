@@ -6,19 +6,19 @@
 //! has to read them.  The values are `sys/include/libc.h`'s.
 
 /// `DMDIR`: the file is a directory.
-pub const DMDIR: u32 = 0;
+pub const DMDIR: u32 = 0x8000_0000;
 
 /// `DMAPPEND`: the file is append-only.
-pub const DMAPPEND: u32 = 0;
+pub const DMAPPEND: u32 = 0x4000_0000;
 
 /// `DMEXCL`: the file may be open by one client at a time.
-pub const DMEXCL: u32 = 0;
+pub const DMEXCL: u32 = 0x2000_0000;
 
 /// `DMAUTH`: the file is an authentication file.
-pub const DMAUTH: u32 = 0;
+pub const DMAUTH: u32 = 0x0800_0000;
 
 /// `DMTMP`: the file is not backed up.
-pub const DMTMP: u32 = 0;
+pub const DMTMP: u32 = 0x0400_0000;
 
 #[cfg(test)]
 mod tests {

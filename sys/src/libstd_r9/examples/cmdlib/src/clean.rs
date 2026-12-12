@@ -12,7 +12,17 @@ use std::borrow::Cow;
 /// trailing slash removed.  The root `/` keeps its slash, and `.` and
 /// `..` are not resolved.
 pub fn cleanname_bytes(name: &[u8]) -> Cow<'_, [u8]> {
-    todo!()
+    let mut out = Vec::with_capacity(name.len());
+    for (at, &b) in name.iter().enumerate() {
+        if b == b'/' && at > 0 && name[at - 1] == b'/' {
+            continue;
+        }
+        out.push(b);
+    }
+    while out.len() > 1 && out.last() == Some(&b'/') {
+        out.pop();
+    }
+    if out == name { Cow::Borrowed(name) } else { Cow::Owned(out) }
 }
 
 #[cfg(test)]

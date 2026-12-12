@@ -145,7 +145,25 @@ pub fn quote_rc(s: &str) -> Cow<'_, str> {
 /// `0x80` is not special to rc and is left as it is, as the C's
 /// `utfrune` leaves an undecodable one.
 pub fn quote_rc_bytes(word: &[u8]) -> Cow<'_, [u8]> {
-    todo!()
+    if word.is_empty() || word.iter().any(|&b| needs_quotes_rc_byte(b)) {
+        let mut out = Vec::with_capacity(word.len() + 2);
+        out.push(b'\'');
+        for &b in word {
+            if b == b'\'' {
+                out.push(b'\'');
+            }
+            out.push(b);
+        }
+        out.push(b'\'');
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(word)
+    }
+}
+
+/// `needsrcquote` over a byte: a blank or control, or one of `RC_SPECIAL`.
+fn needs_quotes_rc_byte(b: u8) -> bool {
+    b <= b' ' || RC_SPECIAL.as_bytes().contains(&b)
 }
 
 #[cfg(test)]
