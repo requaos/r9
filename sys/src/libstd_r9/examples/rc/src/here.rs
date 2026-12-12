@@ -25,7 +25,7 @@
 
 use std::io;
 
-use crate::ast::WordExpr;
+use crate::ast::{WordExpr, deglob};
 use crate::parse::{HereSink, HereSource};
 use crate::word::Env;
 
@@ -86,27 +86,161 @@ impl<'a, F: HereFiles> Here<'a, F> {
 
     /// The file a handle names, once reserved.
     pub fn name(&self, handle: usize) -> Option<&[u8]> {
-        let _ = handle;
-        todo!("11-09 task 3: the reserved names")
+        self.documents.get(handle).map(|document| document.name.as_slice())
     }
 
     /// Unlink the handle's file when its redirection runs (`Xdelhere`);
     /// the donor ignores a failure, so a caller may too.
     pub fn remove(&mut self, handle: usize) -> io::Result<()> {
-        let _ = handle;
-        todo!("11-09 task 3: unlink at execution")
+        match self.name(handle).map(|name| name.to_vec()) {
+            Some(name) => self.files.remove(&name),
+            None => Ok(()),
+        }
+    }
+
+    /// `readhere` for one reserved body (`here.c:50-93`).
+    fn collect(&mut self, index: usize, source: &mut dyn HereSource) -> io::Result<()> {
+        let (tag, quoted, name) = {
+            let document = &self.documents[index];
+            (document.tag.clone(), document.quoted, document.name.clone())
+        };
+        self.files.create(&name, HERE_MODE)?;
+        let mut body = Vec::new();
+        while let Some((chunk, newline)) = read_chunk(source)? {
+            if chunk == tag {
+                break;
+            }
+            if quoted {
+                body.extend_from_slice(&chunk);
+            } else {
+                substitute(&mut body, &chunk, self.env);
+            }
+            if newline {
+                body.push(b'\n');
+            }
+        }
+        self.files.write(&name, &body)
     }
 }
 
 impl<F: HereFiles> HereSink for Here<'_, F> {
+    /// `heredoc` (`here.c:24-41`): name the body while the tag parses.
     fn reserve(&mut self, tag: &WordExpr, quoted: bool) -> usize {
-        let _ = (tag, quoted);
-        todo!("11-09 task 3: reserve /tmp/herePID.SERIAL")
+        let tag = match tag {
+            WordExpr::Literal(bytes) => deglob(bytes),
+            WordExpr::Quoted(bytes) => bytes.clone(),
+            _ => Vec::new(),
+        };
+        let serial = self.serial;
+        self.serial = self.serial.wrapping_add(1);
+        let name =
+            format!("/tmp/here{:04x}.{:04x}", self.pid & 0xffff, serial & 0xffff).into_bytes();
+        self.documents.push(Document { tag, quoted, name });
+        self.documents.len() - 1
     }
 
+    /// `readhere` (`here.c:50-93`): fill every reservation made since the
+    /// last fill, in order.
     fn fill(&mut self, source: &mut dyn HereSource) -> io::Result<()> {
-        let _ = source;
-        todo!("11-09 task 3: read the bodies")
+        while self.collected < self.documents.len() {
+            let index = self.collected;
+            self.collect(index, source)?;
+            self.collected += 1;
+        }
+        Ok(())
+    }
+}
+
+/// One `NLINE`-bounded line of a body: the bytes, and whether a newline
+/// ended it.  `None` at the end; a partial tail is dropped, as the
+/// donor's loop never flushes one (`here.c:67-84`).
+fn read_chunk(source: &mut dyn HereSource) -> io::Result<Option<(Vec<u8>, bool)>> {
+    let mut chunk = Vec::new();
+    loop {
+        if chunk.len() == NLINE {
+            return Ok(Some((chunk, false)));
+        }
+        match source.read_here_byte()? {
+            Some(b'\n') => return Ok(Some((chunk, true))),
+            Some(byte) => chunk.push(byte),
+            None => return Ok(None),
+        }
+    }
+}
+
+/// `psubst` (`here.c:96-141`): `$name`, `$n` and `$$` in a here body.
+/// This is the donor's small substitution, not full word expansion:
+/// `$#` and `$"` are plain text here.
+fn substitute(out: &mut Vec<u8>, line: &[u8], env: &dyn Env) {
+    let mut at = 0;
+    while at < line.len() {
+        if line[at] != b'$' {
+            let len = rune_len(line, at);
+            out.extend_from_slice(&line[at..at + len]);
+            at += len;
+            continue;
+        }
+        at += 1;
+        if at < line.len() && line[at] == b'$' {
+            out.push(b'$');
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < line.len() && idchr(line[at]) {
+            at += 1;
+        }
+        let name = &line[start..at];
+        let mut n = 0usize;
+        let mut digits = 0;
+        while digits < name.len() && name[digits].is_ascii_digit() {
+            n = n.saturating_mul(10).saturating_add(usize::from(name[digits] - b'0'));
+            digits += 1;
+        }
+        if n != 0 && digits == name.len() {
+            if let Some(word) = env.get_n(n).first() {
+                out.extend_from_slice(word);
+            }
+        } else {
+            pstrs(out, &env.get(name));
+        }
+        // The lexer's free caret after a name joins (`here.c:135-137`).
+        if at < line.len() && line[at] == b'^' {
+            at += 1;
+        }
+    }
+}
+
+/// `pstrs` (`here.c:143-152`): a list with single spaces.
+fn pstrs(out: &mut Vec<u8>, words: &[Vec<u8>]) {
+    for (index, word) in words.iter().enumerate() {
+        if index > 0 {
+            out.push(b' ');
+        }
+        out.extend_from_slice(word);
+    }
+}
+
+/// `idchr` (`lex.c:19-30`).
+fn idchr(byte: u8) -> bool {
+    byte >= 0x80 || (byte > b' ' && !b"!\"#$%&'()+,-./:;<=>?@[\\]^`{|}~".contains(&byte))
+}
+
+/// The UTF-8 rune's length at `at`, one byte when `chartorune` would
+/// answer `Runeerror`.
+fn rune_len(bytes: &[u8], at: usize) -> usize {
+    let byte = bytes[at];
+    let len = match byte {
+        0x00..=0x7f => 1,
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf7 => 4,
+        _ => 1,
+    };
+    if at + len <= bytes.len() && std::str::from_utf8(&bytes[at..at + len]).is_ok() {
+        len
+    } else {
+        1
     }
 }
 
@@ -374,7 +508,7 @@ mod tests {
     #[test]
     fn a_tag_with_a_mark_is_deglobbed() {
         let (files, body) = collect(
-            b"body\n*F\n",
+            b"body\nEO*F\n",
             WordExpr::Literal(vec![b'E', b'O', GLOB, b'*', b'F']),
             false,
             &Store::default(),
