@@ -9,8 +9,8 @@ use std::fmt;
 use crypto::cert::hash_auth_domain;
 use crypto::mac::Blake3;
 use r9_rbac::{
-    ANON_ROLE_ID, ANON_UID, ClaimMapRecord, FEDERATED_UID_HIGH_BIT, PermMask, PrincipalRecord,
-    ProviderRecord, ScopeMode, ScopeRecord, ScopeRuleEntry, UserScopeOverride,
+    ANON_ROLE_ID, ANON_UID, ClaimMapRecord, PermMask, PrincipalRecord, ProviderRecord, ScopeMode,
+    ScopeRecord, ScopeRuleEntry, UserScopeOverride,
 };
 use rnix::ast::{self, HasEntry};
 use rowan::ast::AstNode;
@@ -197,29 +197,7 @@ pub fn compute_scope_path_hash64(domain_hash: &[u8; 16], canon_path: &str) -> u6
     ])
 }
 
-/// The high-partition local UID for a federated `roads` principal.
-pub fn derive_federated_local_uid(
-    domain_hash: &[u8; 16],
-    provider_slot: u16,
-    roads_uid: u32,
-) -> u32 {
-    if provider_slot == 0 {
-        return roads_uid & 0x7FFF_FFFE;
-    }
-    let mut key = [0u8; 32];
-    key[0..16].copy_from_slice(domain_hash);
-    key[16..32].copy_from_slice(b"r9 fed uid map01");
-    let mut msg = [0u8; 6];
-    msg[0..2].copy_from_slice(&provider_slot.to_le_bytes());
-    msg[2..6].copy_from_slice(&roads_uid.to_le_bytes());
-    let mut hasher = Blake3::new_keyed(&key);
-    hasher.update(b"r9 roads uid");
-    hasher.update(&msg);
-    let digest = hasher.finalize();
-    let raw31 = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) & 0x7FFF_FFFF;
-    let candidate = FEDERATED_UID_HIGH_BIT | raw31;
-    if candidate == ANON_UID { FEDERATED_UID_HIGH_BIT | 0x7FFF_FFFE } else { candidate }
-}
+pub use r9_rbac::derive_federated_local_uid;
 
 pub fn compile_nix_to_ir(
     domain_name: &str,
@@ -1325,6 +1303,7 @@ fn extract_bool(expr: &ast::Expr) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use r9_rbac::FEDERATED_UID_HIGH_BIT;
 
     const SAMPLE: &str = r#"
     # header

@@ -43,6 +43,34 @@ pub const ANON_UID: u32 = 0xFFFF_FFFF;
 /// The reserved synthetic role carrying Tier-0 anonymous scope grants.
 pub const ANON_ROLE_ID: u16 = 0xFFFF;
 
+/// Derives the local UID for a federated `roads` principal.
+///
+/// Native-domain UIDs stay below `0x8000_0000`; a non-zero provider slot is
+/// hashed into the upper partition so a remote `roads_uid` can never collide
+/// with a native file owner. `ANON_UID` is reserved and never returned.
+pub fn derive_federated_local_uid(
+    domain_hash: &[u8; 16],
+    provider_slot: u16,
+    roads_uid: u32,
+) -> u32 {
+    if provider_slot == 0 {
+        return roads_uid & 0x7FFF_FFFE;
+    }
+    let mut key = [0u8; 32];
+    key[0..16].copy_from_slice(domain_hash);
+    key[16..32].copy_from_slice(b"r9 fed uid map01");
+    let mut msg = [0u8; 6];
+    msg[0..2].copy_from_slice(&provider_slot.to_le_bytes());
+    msg[2..6].copy_from_slice(&roads_uid.to_le_bytes());
+    let mut hasher = Blake3::new_keyed(&key);
+    hasher.update(b"r9 roads uid");
+    hasher.update(&msg);
+    let digest = hasher.finalize();
+    let raw31 = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) & 0x7FFF_FFFF;
+    let candidate = FEDERATED_UID_HIGH_BIT | raw31;
+    if candidate == ANON_UID { FEDERATED_UID_HIGH_BIT | 0x7FFF_FFFE } else { candidate }
+}
+
 /// The header signature domain separator.
 pub const RBAC_HEADER_SIG_DOMAIN: &[u8] = b"r9 rbac hdr sig";
 /// The header signature domain separator (the documented spelling).
