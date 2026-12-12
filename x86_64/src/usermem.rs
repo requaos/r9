@@ -159,6 +159,10 @@ fn pin_page(
     writable: bool,
 ) -> Result<u64, &'static str> {
     for _ in 0..PIN_TRIES {
+        // Fault and pin one page at a time: the whole-range page-in before
+        // the pin walk left earlier pages open to the second-chance clock
+        // while later pages were still faulting in (the two-walk window).
+        proc.ensure_user_resident(page, page + PAGE_SIZE_4K, writable)?;
         let phys = proc.resident_phys(page).ok_or("usermem: page not resident")?;
         if crate::pagealloc::pin_frame(phys).is_err() {
             return Err("usermem: pin failed");
@@ -168,7 +172,6 @@ fn pin_page(
         }
         let _ = crate::pagealloc::unpin_frame(phys);
         proc.wait_out_the_pager();
-        proc.ensure_user_resident(page, page + PAGE_SIZE_4K, writable)?;
     }
     Err("usermem: the pager kept the page")
 }
@@ -198,7 +201,6 @@ impl UserSlice {
         len: u64,
     ) -> Result<UserSlice, &'static str> {
         proc.validate_user_range(va, len, false)?;
-        proc.ensure_user_resident(va as usize, va.wrapping_add(len) as usize, false)?;
         let pin = pin_user_span(proc, va, len, false)?;
         Ok(UserSlice { ptr: va as *const u8, len: len as usize, _pin: pin })
     }
@@ -264,7 +266,6 @@ impl UserSliceMut {
         len: u64,
     ) -> Result<UserSliceMut, &'static str> {
         proc.validate_user_range(va, len, true)?;
-        proc.ensure_user_resident(va as usize, va.wrapping_add(len) as usize, true)?;
         let pin = pin_user_span(proc, va, len, true)?;
         Ok(UserSliceMut { ptr: va as *mut u8, len: len as usize, _pin: pin })
     }

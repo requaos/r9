@@ -218,7 +218,7 @@ pub(crate) fn leaf_holds(proc: &Proc, page_va: usize, phys: u64) -> bool {
             .load(core::sync::atomic::Ordering::SeqCst)
     };
     let leaf = Entry(bits);
-    if !leaf.valid() || bits & crate::swap_arch::ENTRY_RETIRING != 0 {
+    if !leaf.valid() || bits & crate::swap_arch::ENTRY_RETIRING != 0 || !leaf.accessed() {
         return false;
     }
     let inside = if size == PageSize::Page2M { page_va & (port::mem::PAGE_SIZE_2M - 1) } else { 0 };
@@ -539,8 +539,12 @@ pub(crate) fn ensure_user_resident(
             if crate::swap_arch::try_cancel_evicting(proc, page) {
                 mapped = true;
             } else {
-                // Pass B may have taken the record meanwhile.
-                mapped = crate::maplog::lookup_mapping(&proc.mapping_log, page).is_some();
+                // Pass B may have taken the record meanwhile: wait it out
+                // and believe the leaf, never the log alone (a record still
+                // there is no proof that the PTE is valid).
+                let node = LockNode::new();
+                drop(proc::PROC_TABLE.lock(&node));
+                mapped = leaf_present(page);
             }
         }
         let kind = proc.segments.as_ref().and_then(|segments| segments.classify(page));
