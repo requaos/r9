@@ -30,6 +30,13 @@ use alloc::vec::Vec;
 
 use crate::Result;
 use crate::dat::{Chan, OMASK, ORDWR, OREAD, OWRITE, Qid};
+use crate::migration_wire::{
+    DIRTY_FLAG_CLEARED_ON_READ, DIRTY_FLAG_FROZEN_FINAL, DIRTY_FLAG_HAS_SHARED_SEG, DirtyDomain,
+    DirtyMapHeader, DirtySegmentDesc, IRQCHIP_AARCH64_VGICV3, IRQCHIP_X86_LAPIC_IOAPIC,
+    MAX_VM_VCPUS, MigArch, RoaringContainerHdr, RoaringContainerKind, SEG_FLAG_READ,
+    SEG_FLAG_SHARED, SEG_FLAG_WRITE, VmStateHeader, VolatilityClass,
+};
+use ds::roaring::RoaringBitmap;
 
 /// The device-table index this core will take when namec's `#V` arm is
 /// wired by the follow-up.
@@ -47,6 +54,8 @@ pub const NODE_MEM: u8 = 0x04;
 pub const NODE_REGS: u8 = 0x05;
 pub const NODE_WAIT: u8 = 0x06;
 pub const NODE_IRQ: u8 = 0x07;
+pub const NODE_DIRTY: u8 = 0x08;
+pub const NODE_SNAP: u8 = 0x09;
 
 const QID_ID_MASK: u32 = 0x00FF_FFFF;
 
@@ -205,6 +214,14 @@ pub enum CtlCommand {
     PioRead {
         value: u32,
     },
+    /// `dirtylog on|off`: arm or disarm guest-physical dirty tracking.
+    DirtyLog {
+        on: bool,
+    },
+    /// `quiesce`: stop every vCPU and latch the guest clock.
+    Quiesce,
+    /// `resume`: continue from the latched guest clock.
+    Resume,
 }
 
 impl CtlCommand {
@@ -224,6 +241,11 @@ impl CtlCommand {
             CtlCommand::IrqLine { vector, level } => format!("irqline {vector} {level}"),
             CtlCommand::MmioRead { value } => format!("mmio-read {value:#x}"),
             CtlCommand::PioRead { value } => format!("pio-read {value:#x}"),
+            CtlCommand::DirtyLog { on } => {
+                format!("dirtylog {}", if *on { "on" } else { "off" })
+            }
+            CtlCommand::Quiesce => String::from("quiesce"),
+            CtlCommand::Resume => String::from("resume"),
         }
     }
 
@@ -254,6 +276,10 @@ impl CtlCommand {
             }
             ["mmio-read", value] => Ok(CtlCommand::MmioRead { value: parse_u64(value)? }),
             ["pio-read", value] => Ok(CtlCommand::PioRead { value: parse_u32(value)? }),
+            ["dirtylog", "on"] => Ok(CtlCommand::DirtyLog { on: true }),
+            ["dirtylog", "off"] => Ok(CtlCommand::DirtyLog { on: false }),
+            ["quiesce"] => Ok(CtlCommand::Quiesce),
+            ["resume"] => Ok(CtlCommand::Resume),
             _ => Err("devvm: malformed ctl command"),
         }
     }
@@ -575,6 +601,140 @@ impl VcpuRegs {
     }
 }
 
+/// The architecture a register record describes.
+pub const fn regs_arch(regs: &VcpuRegs) -> MigArch {
+    match regs {
+        VcpuRegs::X86(_) => MigArch::X86_64,
+        VcpuRegs::Arm64(_) => MigArch::Aarch64,
+    }
+}
+
+/// The one irqchip kind an architecture may name.
+pub const fn irqchip_for(arch: MigArch) -> u16 {
+    match arch {
+        MigArch::X86_64 => IRQCHIP_X86_LAPIC_IOAPIC,
+        MigArch::Aarch64 => IRQCHIP_AARCH64_VGICV3,
+    }
+}
+
+/// The register record's wire length for a snapshot tag.
+const fn snap_record_len(tag: u32) -> Option<usize> {
+    match tag {
+        REGS_X86 => Some(X86_RECORD_LEN),
+        REGS_ARM64 => Some(ARM64_RECORD_LEN),
+        _ => None,
+    }
+}
+
+/// Append one 8-byte-aligned `VcpuRegs` record to a snapshot blob.
+fn push_snap_record(out: &mut Vec<u8>, regs: &VcpuRegs) {
+    out.extend_from_slice(&regs.encode());
+    while (out.len() & 0x7) != 0 {
+        out.push(0);
+    }
+}
+
+/// Decode one 8-byte-aligned snapshot record and its declared architecture.
+fn decode_snap_record(bytes: &[u8], arch: MigArch) -> Result<(VcpuRegs, usize)> {
+    let tag_bytes = bytes.get(0..4).ok_or("devvm: short snapshot record")?;
+    let tag = u32::from_le_bytes(tag_bytes.try_into().expect("4"));
+    let len = snap_record_len(tag).ok_or("devvm: unknown snapshot record tag")?;
+    let stride = (len + 7) & !7;
+    if bytes.len() < stride {
+        return Err("devvm: short snapshot record");
+    }
+    let regs = VcpuRegs::decode(&bytes[..len])?;
+    if regs_arch(&regs) != arch {
+        return Err("devvm: snapshot record does not match the header architecture");
+    }
+    if bytes[len..stride].iter().any(|&b| b != 0) {
+        return Err("devvm: malformed snapshot padding");
+    }
+    Ok((regs, stride))
+}
+
+// ---------------------------------------------------------------------------
+// Guest-physical dirty accumulation
+// ---------------------------------------------------------------------------
+
+/// Sorted dirty GPA pages, encoded as canonical `RoaringContainer` records.
+#[derive(Default)]
+struct DirtyGpaAccumulator {
+    bits: RoaringBitmap,
+}
+
+impl DirtyGpaAccumulator {
+    fn record_gpa(&mut self, gpa: u64) {
+        if let Ok(page) = u32::try_from(gpa / PAGE_SIZE) {
+            self.bits.insert(page);
+        }
+    }
+
+    fn total_dirty(&self) -> u64 {
+        self.bits.len()
+    }
+
+    /// Encode every container as `RoaringContainerHdr` + 8-byte-padded payload.
+    fn encode_containers(&self, out: &mut Vec<u8>) -> Result<u16> {
+        let mut chunks: Vec<(u32, Vec<u16>)> = Vec::new();
+        for page in self.bits.iter() {
+            let high = page >> 16;
+            let low = (page & 0xFFFF) as u16;
+            match chunks.last_mut() {
+                Some((key, lows)) if *key == high => lows.push(low),
+                _ => chunks.push((high, Vec::from([low]))),
+            }
+        }
+        if chunks.len() > u16::MAX as usize {
+            return Err("devvm: too many dirty containers");
+        }
+
+        for (high_key, lows) in &chunks {
+            let card = lows.len();
+            let card_minus_one =
+                u16::try_from(card - 1).map_err(|_| "devvm: dirty container overflow")?;
+            if card <= 4096 {
+                let payload_len =
+                    u32::try_from(card * 2).map_err(|_| "devvm: dirty container overflow")?;
+                let hdr = RoaringContainerHdr {
+                    high_key: *high_key,
+                    kind: RoaringContainerKind::Array,
+                    cardinality_minus_one: card_minus_one,
+                    payload_byte_len: payload_len,
+                };
+                let mut hdr_bytes = [0u8; ROARING_HDR_LEN];
+                hdr.encode(&mut hdr_bytes).map_err(|_| "devvm: bad dirty container")?;
+                out.extend_from_slice(&hdr_bytes);
+                for low in lows {
+                    out.extend_from_slice(&low.to_le_bytes());
+                }
+                while (out.len() & 0x7) != 0 {
+                    out.push(0);
+                }
+            } else {
+                let hdr = RoaringContainerHdr {
+                    high_key: *high_key,
+                    kind: RoaringContainerKind::Bitmap,
+                    cardinality_minus_one: card_minus_one,
+                    payload_byte_len: 8192,
+                };
+                let mut hdr_bytes = [0u8; ROARING_HDR_LEN];
+                hdr.encode(&mut hdr_bytes).map_err(|_| "devvm: bad dirty container")?;
+                out.extend_from_slice(&hdr_bytes);
+                let start = out.len();
+                out.resize(start + 8192, 0);
+                for low in lows {
+                    let bit = *low as usize;
+                    out[start + (bit >> 3)] |= 1u8 << (bit & 7);
+                }
+            }
+        }
+        Ok(chunks.len() as u16)
+    }
+}
+
+const ROARING_HDR_LEN: usize = RoaringContainerHdr::LEN;
+
 // ---------------------------------------------------------------------------
 // The safe hypervisor seam
 // ---------------------------------------------------------------------------
@@ -596,6 +756,38 @@ pub trait VmHypervisor {
     fn run_vcpu_until_exit(&mut self, vm_id: u32, vcpu: u32) -> Result<VmExit>;
     /// Assert or de-assert one virtual interrupt line.
     fn inject_irq(&mut self, vm_id: u32, gsi: u32, level: bool) -> Result<()>;
+
+    /// Arm or disarm EPT/Stage-2 dirty tracking for the VM's guest RAM.
+    fn enable_dirty_log(&mut self, _vm_id: u32, _on: bool) -> Result<()> {
+        Err("devvm: backend has no dirty tracking")
+    }
+
+    /// Harvest the guest-physical pages written since the last clear.  The
+    /// `clear` form is the atomic test-and-clear `/dev/vm/<id>/dirty` op.
+    fn harvest_dirty_gpas(&mut self, _vm_id: u32, _clear: bool) -> Result<Vec<u64>> {
+        Err("devvm: backend has no dirty tracking")
+    }
+
+    /// Stop every vCPU and drain in-flight exits.
+    fn quiesce_vcpus(&mut self, _vm_id: u32) -> Result<()> {
+        Err("devvm: backend cannot quiesce vCPUs")
+    }
+
+    /// Continue every vCPU from the quiesced state.
+    fn resume_vcpus(&mut self, _vm_id: u32) -> Result<()> {
+        Err("devvm: backend cannot resume vCPUs")
+    }
+
+    /// Read one vCPU's architectural register record.  A backend with a
+    /// single record keeps the `read_regs` default.
+    fn read_vcpu_regs(&mut self, vm_id: u32, _vcpu: u32) -> Result<VcpuRegs> {
+        self.read_regs(vm_id)
+    }
+
+    /// Replace one vCPU's architectural register record.
+    fn write_vcpu_regs(&mut self, vm_id: u32, _vcpu: u32, regs: &VcpuRegs) -> Result<()> {
+        self.write_regs(vm_id, regs)
+    }
 
     /// Copy guest RAM for the `<id>/mem` node.  Backends that hand the
     /// device a frame table override these; the default refuses.
@@ -630,6 +822,24 @@ impl<T: VmHypervisor + ?Sized> VmHypervisor for Box<T> {
     fn inject_irq(&mut self, vm_id: u32, gsi: u32, level: bool) -> Result<()> {
         (**self).inject_irq(vm_id, gsi, level)
     }
+    fn enable_dirty_log(&mut self, vm_id: u32, on: bool) -> Result<()> {
+        (**self).enable_dirty_log(vm_id, on)
+    }
+    fn harvest_dirty_gpas(&mut self, vm_id: u32, clear: bool) -> Result<Vec<u64>> {
+        (**self).harvest_dirty_gpas(vm_id, clear)
+    }
+    fn quiesce_vcpus(&mut self, vm_id: u32) -> Result<()> {
+        (**self).quiesce_vcpus(vm_id)
+    }
+    fn resume_vcpus(&mut self, vm_id: u32) -> Result<()> {
+        (**self).resume_vcpus(vm_id)
+    }
+    fn read_vcpu_regs(&mut self, vm_id: u32, vcpu: u32) -> Result<VcpuRegs> {
+        (**self).read_vcpu_regs(vm_id, vcpu)
+    }
+    fn write_vcpu_regs(&mut self, vm_id: u32, vcpu: u32, regs: &VcpuRegs) -> Result<()> {
+        (**self).write_vcpu_regs(vm_id, vcpu, regs)
+    }
     fn read_mem(&mut self, vm_id: u32, gpa: u64, out: &mut [u8]) -> Result<()> {
         (**self).read_mem(vm_id, gpa, out)
     }
@@ -644,8 +854,11 @@ struct MockVm {
     slots: BTreeMap<u32, MemSlot>,
     pages: BTreeMap<u64, Box<[u8; MOCK_PAGE_BYTES]>>,
     exits: VecDeque<VmExit>,
-    regs: Option<VcpuRegs>,
+    regs: BTreeMap<u32, VcpuRegs>,
     irqs: Vec<(u32, bool)>,
+    dirty_log: bool,
+    dirty_gpas: BTreeSet<u64>,
+    quiesced: bool,
 }
 
 impl MockVm {
@@ -654,8 +867,29 @@ impl MockVm {
             slots: BTreeMap::new(),
             pages: BTreeMap::new(),
             exits: VecDeque::new(),
-            regs: None,
+            regs: BTreeMap::new(),
             irqs: Vec::new(),
+            dirty_log: false,
+            dirty_gpas: BTreeSet::new(),
+            quiesced: false,
+        }
+    }
+
+    /// Record the 4 KiB pages a guest write touched.
+    fn mark_dirty(&mut self, gpa: u64, len: usize) {
+        if !self.dirty_log || len == 0 {
+            return;
+        }
+        let Some(last) = (len as u64 - 1).checked_add(gpa) else {
+            return;
+        };
+        let mut page = gpa / PAGE_SIZE * PAGE_SIZE;
+        loop {
+            self.dirty_gpas.insert(page);
+            if page >= last / PAGE_SIZE * PAGE_SIZE {
+                break;
+            }
+            page += PAGE_SIZE;
         }
     }
 }
@@ -699,7 +933,27 @@ impl MockHypervisor {
     }
 
     pub fn regs(&self, vm_id: u32) -> Option<VcpuRegs> {
-        self.vms.get(&vm_id).and_then(|vm| vm.regs)
+        self.vcpu_regs(vm_id, 0)
+    }
+
+    /// One vCPU's register record, if the test set it.
+    pub fn vcpu_regs(&self, vm_id: u32, vcpu: u32) -> Option<VcpuRegs> {
+        self.vms.get(&vm_id).and_then(|vm| vm.regs.get(&vcpu).copied())
+    }
+
+    /// Set one vCPU's register record (the test-side seam).
+    pub fn set_vcpu_regs(&mut self, vm_id: u32, vcpu: u32, regs: &VcpuRegs) -> Result<()> {
+        let vm = self.vms.get_mut(&vm_id).ok_or("devvm: no such VM")?;
+        vm.regs.insert(vcpu, *regs);
+        Ok(())
+    }
+
+    pub fn is_quiesced(&self, vm_id: u32) -> Option<bool> {
+        self.vms.get(&vm_id).map(|vm| vm.quiesced)
+    }
+
+    pub fn dirty_gpas(&self, vm_id: u32) -> Option<&BTreeSet<u64>> {
+        self.vms.get(&vm_id).map(|vm| &vm.dirty_gpas)
     }
 
     pub fn irqs(&self, vm_id: u32) -> Option<&[(u32, bool)]> {
@@ -723,6 +977,7 @@ impl MockHypervisor {
         let vm = self.vms.get_mut(&vm_id).ok_or("devvm: no such VM")?;
         validate_access(&vm.slots, gpa, data.len(), MEM_FLAG_WRITE)?;
         copy_in(&mut vm.pages, gpa, data);
+        vm.mark_dirty(gpa, data.len());
         Ok(())
     }
 }
@@ -760,23 +1015,71 @@ impl VmHypervisor for MockHypervisor {
 
     fn read_regs(&mut self, vm_id: u32) -> Result<VcpuRegs> {
         let vm = self.vms.get(&vm_id).ok_or("devvm: no such VM")?;
-        vm.regs.ok_or("devvm: no register state")
+        vm.regs.get(&0).copied().ok_or("devvm: no register state")
     }
 
     fn write_regs(&mut self, vm_id: u32, regs: &VcpuRegs) -> Result<()> {
         let vm = self.vms.get_mut(&vm_id).ok_or("devvm: no such VM")?;
-        vm.regs = Some(*regs);
+        vm.regs.insert(0, *regs);
+        Ok(())
+    }
+
+    fn read_vcpu_regs(&mut self, vm_id: u32, vcpu: u32) -> Result<VcpuRegs> {
+        let vm = self.vms.get(&vm_id).ok_or("devvm: no such VM")?;
+        vm.regs.get(&vcpu).copied().ok_or("devvm: no register state for that vCPU")
+    }
+
+    fn write_vcpu_regs(&mut self, vm_id: u32, vcpu: u32, regs: &VcpuRegs) -> Result<()> {
+        let vm = self.vms.get_mut(&vm_id).ok_or("devvm: no such VM")?;
+        vm.regs.insert(vcpu, *regs);
         Ok(())
     }
 
     fn run_vcpu_until_exit(&mut self, vm_id: u32, _vcpu: u32) -> Result<VmExit> {
         let vm = self.vms.get_mut(&vm_id).ok_or("devvm: no such VM")?;
+        if vm.quiesced {
+            return Err("devvm: vCPUs are quiesced");
+        }
         vm.exits.pop_front().ok_or("devvm: no scripted VM-exit")
     }
 
     fn inject_irq(&mut self, vm_id: u32, gsi: u32, level: bool) -> Result<()> {
         let vm = self.vms.get_mut(&vm_id).ok_or("devvm: no such VM")?;
         vm.irqs.push((gsi, level));
+        Ok(())
+    }
+
+    fn enable_dirty_log(&mut self, vm_id: u32, on: bool) -> Result<()> {
+        let vm = self.vms.get_mut(&vm_id).ok_or("devvm: no such VM")?;
+        vm.dirty_log = on;
+        vm.dirty_gpas.clear();
+        Ok(())
+    }
+
+    fn harvest_dirty_gpas(&mut self, vm_id: u32, clear: bool) -> Result<Vec<u64>> {
+        let vm = self.vms.get_mut(&vm_id).ok_or("devvm: no such VM")?;
+        let gpas: Vec<u64> = vm.dirty_gpas.iter().copied().collect();
+        if clear {
+            vm.dirty_gpas.clear();
+        }
+        Ok(gpas)
+    }
+
+    fn quiesce_vcpus(&mut self, vm_id: u32) -> Result<()> {
+        let vm = self.vms.get_mut(&vm_id).ok_or("devvm: no such VM")?;
+        if vm.quiesced {
+            return Err("devvm: vCPUs are already quiesced");
+        }
+        vm.quiesced = true;
+        Ok(())
+    }
+
+    fn resume_vcpus(&mut self, vm_id: u32) -> Result<()> {
+        let vm = self.vms.get_mut(&vm_id).ok_or("devvm: no such VM")?;
+        if !vm.quiesced {
+            return Err("devvm: vCPUs are not quiesced");
+        }
+        vm.quiesced = false;
         Ok(())
     }
 
@@ -872,10 +1175,18 @@ struct VmContext {
     had_nodes: bool,
     armed: bool,
     paused: bool,
+    quiesced: bool,
+    dirty_log: bool,
+    dirty_generation: u32,
+    guest_clock: u64,
+    paused_guest_clock: u64,
+    arch: MigArch,
     vcpus: BTreeSet<u32>,
     slots: BTreeMap<u32, MemBacking>,
     pending: Option<VmExit>,
     delivered: Option<VmExit>,
+    dirty_stream: Option<Vec<u8>>,
+    snap_stream: Option<Vec<u8>>,
 }
 
 impl VmContext {
@@ -887,10 +1198,18 @@ impl VmContext {
             had_nodes: false,
             armed: false,
             paused: false,
+            quiesced: false,
+            dirty_log: false,
+            dirty_generation: 0,
+            guest_clock: 0,
+            paused_guest_clock: 0,
+            arch: host_mig_arch(),
             vcpus: BTreeSet::new(),
             slots: BTreeMap::new(),
             pending: None,
             delivered: None,
+            dirty_stream: None,
+            snap_stream: None,
         }
     }
 
@@ -902,8 +1221,27 @@ impl VmContext {
         push_dec(&mut s, self.vcpus.len() as u64);
         s.push_str(" slots ");
         push_dec(&mut s, self.slots.len() as u64);
-        s.push_str(if self.paused { " paused\n" } else { " running\n" });
+        s.push_str(if self.paused || self.quiesced { " paused" } else { " running" });
+        if self.quiesced {
+            s.push_str(" quiesced");
+        }
+        if self.dirty_log {
+            s.push_str(" dirtylog");
+        }
+        s.push('\n');
         s.into_bytes()
+    }
+}
+
+/// The architecture this host build reports when a VM has no registers yet.
+const fn host_mig_arch() -> MigArch {
+    #[cfg(target_arch = "aarch64")]
+    {
+        MigArch::Aarch64
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        MigArch::X86_64
     }
 }
 
@@ -983,6 +1321,8 @@ impl<H: VmHypervisor> VmDevice<H> {
                     b"regs" => NODE_REGS,
                     b"wait" => NODE_WAIT,
                     b"irq" => NODE_IRQ,
+                    b"dirty" => NODE_DIRTY,
+                    b"snap" => NODE_SNAP,
                     _ => return Err("devvm: no such file"),
                 };
                 (qid_path(vm_id, node), QTFILE)
@@ -1024,13 +1364,13 @@ impl<H: VmHypervisor> VmDevice<H> {
             return Err("devvm: no such VM");
         };
         match node {
-            NODE_CTL | NODE_MEM | NODE_REGS if access == OREAD || access == ORDWR => {}
-            NODE_WAIT if access == OREAD => {}
+            NODE_CTL | NODE_MEM | NODE_REGS | NODE_SNAP if access == OREAD || access == ORDWR => {}
+            NODE_WAIT | NODE_DIRTY if access == OREAD => {}
             NODE_IRQ if access == OWRITE || access == ORDWR => {}
-            NODE_CTL | NODE_MEM | NODE_REGS => {
+            NODE_CTL | NODE_MEM | NODE_REGS | NODE_SNAP => {
                 return Err("devvm: file opens OREAD or ORDWR");
             }
-            NODE_WAIT => return Err("devvm: wait opens OREAD"),
+            NODE_WAIT | NODE_DIRTY => return Err("devvm: file opens OREAD"),
             NODE_IRQ => return Err("devvm: irq opens OWRITE"),
             _ => return Err("devvm: not a file"),
         }
@@ -1099,8 +1439,215 @@ impl<H: VmHypervisor> VmDevice<H> {
                 Ok(n as u64)
             }
             NODE_WAIT => self.wait_read(vm_id, buf, offset),
+            NODE_DIRTY => {
+                let n = self.dirty_read(vm_id, buf, offset)?;
+                c.offset = offset + n;
+                Ok(n)
+            }
+            NODE_SNAP => {
+                let n = self.snap_read(vm_id, buf, offset)?;
+                c.offset = offset + n;
+                Ok(n)
+            }
             _ => Err("devvm: file is not readable"),
         }
+    }
+
+    fn dirty_read(&mut self, vm_id: u32, buf: &mut [u8], offset: u64) -> Result<u64> {
+        let cached = if offset == 0 {
+            None
+        } else {
+            self.vms.get_mut(&vm_id).and_then(|vm| vm.dirty_stream.take())
+        };
+        let bytes = match cached {
+            Some(bytes) => bytes,
+            None => self.build_dirty_stream(vm_id)?,
+        };
+        let n = copy_bytes(buf, offset, &bytes);
+        if let Some(vm) = self.vms.get_mut(&vm_id) {
+            vm.dirty_stream = Some(bytes);
+        }
+        Ok(n as u64)
+    }
+
+    /// Build the canonical `R9DIRTY1` stream and atomically clear the log.
+    fn build_dirty_stream(&mut self, vm_id: u32) -> Result<Vec<u8>> {
+        let (arch, generation, slots) = {
+            let vm = self.vms.get_mut(&vm_id).ok_or("devvm: no such VM")?;
+            if !vm.dirty_log {
+                return Err("devvm: dirty logging is not enabled");
+            }
+            let slots: Vec<MemBacking> = vm.slots.values().copied().collect();
+            let generation = vm.dirty_generation.wrapping_add(1);
+            vm.dirty_generation = generation;
+            (vm.arch, generation, slots)
+        };
+
+        let mut slots = slots;
+        slots.sort_by_key(|slot| slot.gpa);
+        let mut segs = Vec::with_capacity(slots.len());
+        for slot in &slots {
+            let mut seg_flags = SEG_FLAG_READ | SEG_FLAG_SHARED;
+            if slot.flags & MEM_FLAG_WRITE != 0 {
+                seg_flags |= SEG_FLAG_WRITE;
+            }
+            segs.push(DirtySegmentDesc {
+                base_page: slot.gpa / PAGE_SIZE,
+                page_count: slot.size / PAGE_SIZE,
+                seg_flags,
+                volatility: VolatilityClass::Volatile,
+                backing_score: [0u8; 32],
+            });
+        }
+        DirtySegmentDesc::validate_set(&segs).map_err(|_| "devvm: bad dirty segment table")?;
+
+        let mut acc = DirtyGpaAccumulator::default();
+        for gpa in self.backend.harvest_dirty_gpas(vm_id, true)? {
+            if slots.iter().any(|slot| slot.gpa <= gpa && gpa < slot.end()) {
+                acc.record_gpa(gpa);
+            }
+        }
+
+        let mut roaring = Vec::new();
+        let container_count = acc.encode_containers(&mut roaring)?;
+
+        let mut flags = DIRTY_FLAG_CLEARED_ON_READ | DIRTY_FLAG_HAS_SHARED_SEG;
+        if self.vms.get(&vm_id).is_some_and(|vm| vm.quiesced) {
+            flags |= DIRTY_FLAG_FROZEN_FINAL;
+        }
+        let hdr = DirtyMapHeader {
+            arch,
+            domain: DirtyDomain::VmGuestPhys,
+            flags,
+            generation,
+            dirty_page_count: acc.total_dirty(),
+            roaring_byte_len: roaring.len() as u32,
+            proc_sec_flags: 0,
+            mm_epoch: 1,
+            segment_count: segs.len() as u16,
+            container_count,
+        };
+
+        let mut out = Vec::with_capacity(
+            DirtyMapHeader::LEN + segs.len() * DirtySegmentDesc::LEN + roaring.len(),
+        );
+        out.resize(DirtyMapHeader::LEN + segs.len() * DirtySegmentDesc::LEN, 0);
+        hdr.encode(&mut out[..DirtyMapHeader::LEN]).map_err(|_| "devvm: bad dirty header")?;
+        for (i, seg) in segs.iter().enumerate() {
+            let at = DirtyMapHeader::LEN + i * DirtySegmentDesc::LEN;
+            seg.encode(&mut out[at..at + DirtySegmentDesc::LEN])
+                .map_err(|_| "devvm: bad dirty segment")?;
+        }
+        out.extend_from_slice(&roaring);
+        Ok(out)
+    }
+
+    fn snap_read(&mut self, vm_id: u32, buf: &mut [u8], offset: u64) -> Result<u64> {
+        let cached = if offset == 0 {
+            None
+        } else {
+            self.vms.get_mut(&vm_id).and_then(|vm| vm.snap_stream.take())
+        };
+        let bytes = match cached {
+            Some(bytes) => bytes,
+            None => self.build_snap_stream(vm_id)?,
+        };
+        let n = copy_bytes(buf, offset, &bytes);
+        if let Some(vm) = self.vms.get_mut(&vm_id) {
+            vm.snap_stream = Some(bytes);
+        }
+        Ok(n as u64)
+    }
+
+    /// Build the `R9VMSNP1` snapshot; only a quiesced VM may be read.
+    fn build_snap_stream(&mut self, vm_id: u32) -> Result<Vec<u8>> {
+        let (arch, clock, guest_ram_pages, vcpus) = {
+            let vm = self.vms.get(&vm_id).ok_or("devvm: no such VM")?;
+            if !vm.quiesced {
+                return Err("devvm: VM is not quiesced");
+            }
+            if vm.vcpus.is_empty() || vm.vcpus.len() > MAX_VM_VCPUS as usize {
+                return Err("devvm: bad vCPU count for a snapshot");
+            }
+            let pages = vm.slots.values().fold(0u64, |acc, slot| acc + slot.size / PAGE_SIZE);
+            (vm.arch, vm.paused_guest_clock, pages, vm.vcpus.clone())
+        };
+        let mut vcpu_blob = Vec::new();
+        for vcpu in &vcpus {
+            let regs = self.backend.read_vcpu_regs(vm_id, *vcpu)?;
+            if regs_arch(&regs) != arch {
+                return Err("devvm: vCPU register architecture does not match the VM");
+            }
+            push_snap_record(&mut vcpu_blob, &regs);
+        }
+
+        let hdr = VmStateHeader {
+            arch,
+            vcpu_count: vcpus.len() as u16,
+            irqchip_kind: irqchip_for(arch),
+            guest_ram_pages,
+            tsc_or_cntvoff: clock,
+            vcpu_blob_bytes: vcpu_blob.len() as u32,
+            irqchip_blob_bytes: 0,
+        };
+        let mut out = Vec::with_capacity(VmStateHeader::LEN + vcpu_blob.len());
+        out.resize(VmStateHeader::LEN, 0);
+        hdr.encode(&mut out[..VmStateHeader::LEN]).map_err(|_| "devvm: bad snapshot header")?;
+        out.extend_from_slice(&vcpu_blob);
+        Ok(out)
+    }
+
+    /// Validate and apply a `R9VMSNP1` snapshot to a stopped or fresh VM.
+    fn snap_write(&mut self, vm_id: u32, buf: &[u8]) -> Result<()> {
+        {
+            let vm = self.vms.get(&vm_id).ok_or("devvm: no such VM")?;
+            if !vm.quiesced && !vm.vcpus.is_empty() {
+                return Err("devvm: refuse to restore over running vCPUs");
+            }
+        }
+        if buf.len() < VmStateHeader::LEN {
+            return Err("devvm: short snapshot header");
+        }
+        let hdr = VmStateHeader::decode(&buf[..VmStateHeader::LEN])
+            .map_err(|_| "devvm: malformed snapshot header")?;
+        if hdr.irqchip_blob_bytes != 0 {
+            return Err("devvm: unsupported irqchip snapshot");
+        }
+        let total = VmStateHeader::LEN
+            .checked_add(hdr.vcpu_blob_bytes as usize)
+            .and_then(|n| n.checked_add(hdr.irqchip_blob_bytes as usize))
+            .ok_or("devvm: snapshot length overflows")?;
+        if buf.len() != total {
+            return Err("devvm: snapshot length mismatch");
+        }
+
+        let mut regs = Vec::with_capacity(hdr.vcpu_count as usize);
+        let mut at = VmStateHeader::LEN;
+        for _ in 0..hdr.vcpu_count {
+            let (record, stride) = decode_snap_record(&buf[at..], hdr.arch)?;
+            regs.push(record);
+            at += stride;
+        }
+        if at != total {
+            return Err("devvm: snapshot blob length mismatch");
+        }
+
+        let was_quiesced = self.vms.get(&vm_id).is_some_and(|vm| vm.quiesced);
+        if !was_quiesced {
+            self.backend.quiesce_vcpus(vm_id)?;
+        }
+        for (vcpu, record) in regs.iter().enumerate() {
+            self.backend.write_vcpu_regs(vm_id, vcpu as u32, record)?;
+        }
+        let vm = self.vms.get_mut(&vm_id).ok_or("devvm: no such VM")?;
+        vm.vcpus = (0..hdr.vcpu_count as u32).collect();
+        vm.arch = hdr.arch;
+        vm.guest_clock = hdr.tsc_or_cntvoff;
+        vm.paused_guest_clock = hdr.tsc_or_cntvoff;
+        vm.quiesced = true;
+        vm.paused = true;
+        vm.snap_stream = None;
+        Ok(())
     }
 
     fn wait_read(&mut self, vm_id: u32, buf: &mut [u8], _offset: u64) -> Result<u64> {
@@ -1143,6 +1690,14 @@ impl<H: VmHypervisor> VmDevice<H> {
                 }
                 let regs = VcpuRegs::decode(buf)?;
                 self.backend.write_regs(vm_id, &regs)?;
+                let vm = self.vms.get_mut(&vm_id).ok_or("devvm: no such VM")?;
+                vm.arch = regs_arch(&regs);
+                vm.snap_stream = None;
+                Ok(buf.len() as u64)
+            }
+            NODE_SNAP => {
+                self.snap_write(vm_id, buf)?;
+                c.offset = offset + buf.len() as u64;
                 Ok(buf.len() as u64)
             }
             NODE_IRQ => {
@@ -1151,6 +1706,7 @@ impl<H: VmHypervisor> VmDevice<H> {
             }
             NODE_CLONE => Err("devvm: clone is not writable"),
             NODE_WAIT => Err("devvm: wait is not writable"),
+            NODE_DIRTY => Err("devvm: dirty is not writable"),
             _ => Err("devvm: file is not writable"),
         }
     }
@@ -1182,12 +1738,17 @@ impl<H: VmHypervisor> VmDevice<H> {
                 Ok(())
             }
             CtlCommand::Reset => {
+                if self.vms.get(&vm_id).is_some_and(|vm| vm.quiesced) {
+                    self.backend.resume_vcpus(vm_id)?;
+                }
                 let vm = self.vms.get_mut(&vm_id).ok_or("devvm: no such VM")?;
                 vm.vcpus.clear();
                 vm.vcpus.insert(0);
                 vm.paused = false;
+                vm.quiesced = false;
                 vm.pending = None;
                 vm.delivered = None;
+                vm.snap_stream = None;
                 Ok(())
             }
             CtlCommand::VcpuCreate { id } => {
@@ -1222,7 +1783,57 @@ impl<H: VmHypervisor> VmDevice<H> {
             }
             CtlCommand::MmioRead { .. } => self.complete_read(vm_id, Completion::Mmio),
             CtlCommand::PioRead { .. } => self.complete_read(vm_id, Completion::Pio),
+            CtlCommand::DirtyLog { on } => self.set_dirty_log(vm_id, on),
+            CtlCommand::Quiesce => self.quiesce(vm_id),
+            CtlCommand::Resume => self.resume(vm_id),
         }
+    }
+
+    fn set_dirty_log(&mut self, vm_id: u32, on: bool) -> Result<()> {
+        if !self.vms.contains_key(&vm_id) {
+            return Err("devvm: no such VM");
+        }
+        self.backend.enable_dirty_log(vm_id, on)?;
+        let vm = self.vms.get_mut(&vm_id).ok_or("devvm: no such VM")?;
+        vm.dirty_log = on;
+        vm.dirty_stream = None;
+        Ok(())
+    }
+
+    fn quiesce(&mut self, vm_id: u32) -> Result<()> {
+        let (quiesced, have_vcpus) = {
+            let vm = self.vms.get(&vm_id).ok_or("devvm: no such VM")?;
+            (vm.quiesced, !vm.vcpus.is_empty())
+        };
+        if quiesced {
+            return Err("devvm: VM is already quiesced");
+        }
+        if !have_vcpus {
+            return Err("devvm: no vCPUs to quiesce");
+        }
+        self.backend.quiesce_vcpus(vm_id)?;
+        let vm = self.vms.get_mut(&vm_id).ok_or("devvm: no such VM")?;
+        vm.quiesced = true;
+        vm.paused = true;
+        vm.paused_guest_clock = vm.guest_clock;
+        vm.snap_stream = None;
+        Ok(())
+    }
+
+    fn resume(&mut self, vm_id: u32) -> Result<()> {
+        {
+            let vm = self.vms.get(&vm_id).ok_or("devvm: no such VM")?;
+            if !vm.quiesced {
+                return Err("devvm: VM is not quiesced");
+            }
+        }
+        self.backend.resume_vcpus(vm_id)?;
+        let vm = self.vms.get_mut(&vm_id).ok_or("devvm: no such VM")?;
+        vm.quiesced = false;
+        vm.paused = false;
+        vm.guest_clock = vm.paused_guest_clock;
+        vm.snap_stream = None;
+        Ok(())
     }
 
     fn run_vm(&mut self, vm_id: u32, vcpu: u32) -> Result<()> {
@@ -1244,11 +1855,15 @@ impl<H: VmHypervisor> VmDevice<H> {
                 _ => {}
             }
         }
+        if self.vms.get(&vm_id).is_some_and(|vm| vm.quiesced) {
+            return Err("devvm: VM is quiesced");
+        }
         let exit = self.backend.run_vcpu_until_exit(vm_id, vcpu)?;
         let vm = self.vms.get_mut(&vm_id).ok_or("devvm: no such VM")?;
         vm.paused = false;
         vm.delivered = None;
         vm.pending = Some(exit);
+        vm.guest_clock = vm.guest_clock.wrapping_add(1);
         Ok(())
     }
 
@@ -1391,7 +2006,10 @@ impl<H: VmHypervisor> VmDevice<H> {
             }
             return;
         }
-        if !matches!(node, NODE_CTL | NODE_MEM | NODE_REGS | NODE_WAIT | NODE_IRQ) {
+        if !matches!(
+            node,
+            NODE_CTL | NODE_MEM | NODE_REGS | NODE_WAIT | NODE_IRQ | NODE_DIRTY | NODE_SNAP
+        ) {
             return;
         }
         let destroy = match self.vms.get_mut(&vm_id) {
