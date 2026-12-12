@@ -1,11 +1,11 @@
 # Phase 11 — Owner Stop: the base CLI
 
-**Branch:** `plan-11-base-cli` (unpushed, no upstream) · **tip:** `430daf55` (the landing merge) plus the final records commit (`git log -1`) · **phase base:** `b50e76b3` (rebased; original research base `b7c8f0e9`)
+**Branch:** `plan-11-base-cli` (unpushed, no upstream) · **tip:** the branch tip at this stop (`git log -1`) — the landing merge `430daf55` plus the records commits · **phase base:** `b50e76b3` (rebased; original research base `b7c8f0e9`)
 **Nothing is merged to `main`, nothing is pushed, and no plan after this one has started.**
 
 **Rebased onto `main` `b50e76b3`, then merged current `main` `d376dfbf` into the branch (`430daf55`) on 2026-12-12** at the owner's word. The original phase base was `b7c8f0e9`; the four large planning docs kept main's versions during the replay and the Phase 11 records were restored, then carried through the merge. The diff below is against `d376dfbf`.
 
-The phase's work is one diff (`11-PHASE-DIFF.patch`, `git diff --binary d376dfbf..HEAD` — 151 files, exactly one kernel-side path: the owner-approved `port/src/devmnt.rs`), one summary (`11-PHASE-SUMMARY.md`) and this sheet. `main` was not written by this phase; it has advanced in parallel to `b50e76b3` (Phase 12's landed waves U1–U6; `origin/main` = `ac8551df`), and `main` is now a parent of the branch through the merge commit `430daf55`, so a fast-forward is possible; if main has moved again, landing needs the procedure you name.
+The phase's work is one diff (`11-PHASE-DIFF.patch`, `git diff --binary d376dfbf..HEAD` — 151 files, exactly one kernel-side path: the owner-approved `port/src/devmnt.rs`), one summary (`11-PHASE-SUMMARY.md`) and this sheet. `main` was not written by this phase; its current tip `d376dfbf` (Phase 12's landed waves) is a parent of the branch through the merge commit `430daf55`, so a fast-forward is possible; if main has moved again, landing needs the procedure you name.
 
 ---
 

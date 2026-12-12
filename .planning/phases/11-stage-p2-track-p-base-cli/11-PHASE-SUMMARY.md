@@ -170,7 +170,7 @@ The branch was rebased onto `main` `b50e76b3`, then current `main` `d376dfbf` wa
 
 ### The branch
 
-- `plan-11-base-cli`, tip `73861151` before the close commit; no upstream, nothing pushed, no merge.
+- `plan-11-base-cli`, the branch tip at this stop (`git log -1`) — the landing merge `430daf55` plus the records commits; no upstream, nothing pushed, nothing merged into `main`.
 - Phase base `b50e76b3` (the rebase onto main; the original research commit was `b7c8f0e9`); the phase's own commits are the 92 between it and the close.
 - `main` was not written by this phase. It has advanced in parallel to `b50e76b3` (Phase 12's landed waves U1-U6; `origin/main` = `ac8551df`), and its merge-base with this branch is `b50e76b3` — on that main a fast-forward is possible; if main has moved, landing needs the procedure the owner names.
 - Two pre-existing untracked files, `.planning/config.json` and `.planning/state.json`, are not this phase's; the phase directory is clean.
