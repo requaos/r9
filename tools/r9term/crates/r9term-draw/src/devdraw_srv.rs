@@ -239,6 +239,7 @@ impl DevDrawServer {
             b'd' => self.draw(packet, false),
             b'D' => self.draw(packet, true),
             b'c' => self.clip(packet),
+            b'o' => self.origin(packet),
             b'O' => {
                 if packet.len() != 2 {
                     return Err(DrawError::Truncated);
@@ -417,6 +418,28 @@ impl DevDrawServer {
         image.clipr = clipr;
         Ok(())
     }
+
+    fn origin(&mut self, packet: &[u8]) -> Result<(), DrawError> {
+        if packet.len() != 21 {
+            return Err(DrawError::Truncated);
+        }
+        let id = u32::from_le_bytes(packet[1..5].try_into().expect("4"));
+        let min = Point::new(
+            i32::from_le_bytes(packet[5..9].try_into().expect("4")),
+            i32::from_le_bytes(packet[9..13].try_into().expect("4")),
+        );
+        let scr = Point::new(
+            i32::from_le_bytes(packet[13..17].try_into().expect("4")),
+            i32::from_le_bytes(packet[17..21].try_into().expect("4")),
+        );
+        let image = self.images.get_mut(&id).ok_or(DrawError::BadImage(id))?;
+        let dx = image.rect.dx();
+        let dy = image.rect.dy();
+        image.rect.min = min;
+        image.rect.max = Point::new(min.x + dx, min.y + dy);
+        image.origin = scr;
+        Ok(())
+    }
 }
 
 fn sample_x(image: &DrawImage, p0: i32, x: i32, r_min_x: i32) -> i32 {
@@ -546,6 +569,24 @@ mod tests {
         server.apply(&d).unwrap();
         assert_eq!(server.image(2).unwrap().pixels[..4].to_vec(), vec![0x00, 0x00, 0xFF, 0xFF]);
         assert_eq!(server.image(2).unwrap().pixels[4..8].to_vec(), vec![0x00, 0x00, 0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn origin_moves_the_logical_rectangle_without_realloc() {
+        let mut server = DevDrawServer::new();
+        alloc(&mut server, 1, 2, 2, 0x4444, 0x11223344);
+        let mut p = vec![0u8; 21];
+        p[0] = b'o';
+        p[1..5].copy_from_slice(&1u32.to_le_bytes());
+        p[5..9].copy_from_slice(&10i32.to_le_bytes());
+        p[9..13].copy_from_slice(&20i32.to_le_bytes());
+        p[13..17].copy_from_slice(&30i32.to_le_bytes());
+        p[17..21].copy_from_slice(&40i32.to_le_bytes());
+        server.apply(&p).unwrap();
+        let image = server.image(1).unwrap();
+        assert_eq!(image.rect, Rect::from_coords(10, 20, 12, 22));
+        assert_eq!(image.origin, Point::new(30, 40));
+        assert_eq!(image.pixels.len(), 16);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod atlas;
 pub mod chord;
 pub mod devdraw_srv;
 
