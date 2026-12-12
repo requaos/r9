@@ -9,6 +9,10 @@ inside the `aarch64` virtshell kernel, print their pass markers, and exit
 gates/apex/
 ├── apex-smoke-a64.sh      build, validate, overlay, boot, assert
 ├── apex-smoke-a64.expect  the serial driver
+├── bootstrap-vs-apex-a64.sh   SELF-05: carried 7c/7a/7l beside APEX
+├── bootstrap-vs-apex-a64.expect
+├── p9hello.c              the native Plan 9 C program
+├── p9tiny.s               the carried 7a's own input
 └── README.md
 ```
 
@@ -19,11 +23,14 @@ From the repository root:
 ```sh
 nix develop -c gates/apex/apex-smoke-a64.sh
 R9_ACCEL=tcg nix develop -c gates/apex/apex-smoke-a64.sh
+nix develop -c gates/apex/bootstrap-vs-apex-a64.sh
+R9_ACCEL=tcg nix develop -c gates/apex/bootstrap-vs-apex-a64.sh
 ```
 
-The script re-enters the root devshell itself when `qemu-system-aarch64`,
-`fdtput`, `expect` or `cargo` is missing, so a plain
-`gates/apex/apex-smoke-a64.sh` also works when `nix` is on `PATH`.
+The scripts re-enter the root devshell itself when `qemu-system-aarch64`,
+`fdtput`, `expect`, `cargo`, `python3` or `nm` is missing (and `SELF-05`
+also when `R9_HARVEY_DIR_ARM64` is unset), so a plain invocation also
+works when `nix` is on `PATH`.
 
 ## What it does
 
@@ -55,6 +62,25 @@ The script re-enters the root devshell itself when `qemu-system-aarch64`,
    - No `user fault`, `panicked at`, kernel panic, bad-fd or failed check
      anywhere in the capture.
 
+## `SELF-05`: carried bootstrap beside APEX
+
+`bootstrap-vs-apex-a64.sh` proves the two C runtimes live together in one
+r9 session without being mixed in one binary:
+
+1. Stages the carried Harvey `7c`/`7a`/`7l`, `/arm64/include`,
+   `/arm64/lib/libc.a`, the pinned `/sys/include`, `/tmp/p9hello.c`,
+   `/tmp/p9tiny.s` and a writable `/n/tmp` into the disposable
+   bootfs overlay, beside the two aarch64 APEX ELFs.
+2. From `rc` runs
+   `7c /tmp/p9hello.c && 7a /tmp/p9tiny.s && 7l -o p9hello p9hello.7 p9tiny.7 && ./p9hello`
+   and asserts `p9hello: bootstrap 7c/7l native Plan 9 C ok` plus the
+   clean exit-0 wait record.
+3. Runs `/arm64/bin/apex_c_smoke` and `/arm64/bin/apex_cpp_smoke` in the
+   same session and asserts their pass markers and exit-0 records.
+4. On the host, runs `r9-elfcheck --deny-warnings` over all four APEX
+   ELFs, rejects any `RUNTIME-MIX` finding, and checks with `nm` that
+   each carries an APEX marker and no classic-APE marker.
+
 ## Env
 
 | Variable | Default |
@@ -71,6 +97,11 @@ The script re-enters the root devshell itself when `qemu-system-aarch64`,
 | `R9_APEX_SKIP_BUILD` | unset (rebuild) |
 | `R9_APEX_SKIP_IMAGE` | unset (reassemble bootfs) |
 | `R9_APEX_SKIP_ELFCHECK` | unset (run the checker) |
+| `R9_HARVEY_DIR_ARM64` | required by `SELF-05` (the flake devshell exports it) |
+| `R9_HARVEY_SRC` | `nix flake archive`'s `harvey` input (for `/sys/include`) |
+| `R9_BOOTSTRAP_SKIP_BUILD` | unset (rebuild APEX) |
+| `R9_BOOTSTRAP_SKIP_IMAGE` | unset (reassemble bootfs) |
+| `R9_BOOTSTRAP_SKIP_ELFCHECK` | unset (run the checker) |
 
 ## Boundaries
 
