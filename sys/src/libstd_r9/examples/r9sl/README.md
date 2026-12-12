@@ -15,7 +15,7 @@ The whole VMM core, the MMIO bus and every device model are
 | `src/loader.rs` | x86_64 `bzImage`/`boot_params`/E820 and aarch64 `Image`/DTB loaders |
 | `src/fdt.rs` | Version-17 DTB builder and validating reader |
 | `src/mmio.rs` | VirtIO-MMIO v2 register bank and the guest MMIO bus |
-| `src/virtio/` | Split virtqueues and the console, block, 9P, GPU and input models |
+| `src/virtio/` | Split virtqueues and the net, console, block, 9P, GPU and input models |
 | `src/p9fs.rs` | Host directory exported as a 9P handler for `--share` |
 | `src/cli.rs` | `r9sl` command line, dry-run plan and live `#V` loop |
 
@@ -43,5 +43,5 @@ cargo xtask std --arch x86-64 --program r9sl
 
 The host suite drives scripted VM exits through `MockVmBackend`: the
 VirtIO-MMIO handshake, a console text round trip, block sector
-write/read/flush, 9P version and fid state, GPU Venus forwarding, and
-evdev input delivery from `r9-draw` events.
+write/read/flush, a net frame round trip, 9P version and fid state, GPU
+Venus forwarding, and evdev input delivery from `r9-draw` events.

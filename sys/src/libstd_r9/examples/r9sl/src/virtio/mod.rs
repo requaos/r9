@@ -14,6 +14,7 @@ pub mod blk;
 pub mod console;
 pub mod gpu;
 pub mod input;
+pub mod net;
 pub mod p9;
 pub mod queue;
 
@@ -21,6 +22,7 @@ pub use blk::{Blk, BlockBackend, FileBlock, MemBlock};
 pub use console::{Console, ConsoleBackend, FileConsole, VecConsole};
 pub use gpu::{Gpu, NullForwarder, VenusForwarder, VenusTransportForwarder};
 pub use input::{Input, InputEvent};
+pub use net::{Net, NetBackend, VecNet};
 pub use p9::{P9, P9Backend, ServeP9Backend};
 pub use queue::{Chain, Descriptor, VirtQueue};
 
