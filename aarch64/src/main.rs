@@ -996,6 +996,9 @@ pub(crate) fn exec_prologue_with_bootargs(
         slash: proc::current_slash,
         dot: proc::current_dot,
     });
+    port::mesh::set_fd_hooks(port::mesh::MeshFdHooks {
+        resolve: proc::current_fd_resolve,
+    });
     // #m leases (06-10): the shared table lives on this arch's real frames,
     // never on the heap.  Built lazily at the first accepted connection.
     port::mesh::set_lease_hooks(port::mesh::MeshLeaseHooks {

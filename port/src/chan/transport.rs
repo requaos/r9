@@ -970,6 +970,11 @@ pub struct Session {
 }
 
 impl Session {
+    /// The negotiated frame bound.
+    pub fn msize(&self) -> u32 {
+        self.config.msize
+    }
+
     /// The sending half, shareable across threads: every `send` seals, writes
     /// and advances under the one per-direction lock (D-21).
     pub fn send_half(&self) -> &SendHalf {
@@ -1092,6 +1097,51 @@ impl Session {
         }
     }
 
+    /// The datagram-mesh ingress: identical Stage-1/Stage-2 verification to
+    /// [`Self::open_lane`], but a malformed or unauthenticated datagram is
+    /// dropped without closing the session (a spoofed source must not be
+    /// able to tear down a live peer).
+    pub fn open_lane_lossy<'a>(
+        &mut self,
+        lane: MeshLane,
+        packet: Unverified<'a>,
+        now: u64,
+        decrypt_inline: bool,
+    ) -> core::result::Result<Verified<'a>, Closed> {
+        if !self.authenticated || self.send.is_closed() {
+            return Err(Closed);
+        }
+        if self.send.deadline_passed(now) {
+            return Err(Closed);
+        }
+        let buf = packet.take();
+        let (header, ct_start, body_end) = self.stage1_header_inner(lane, buf, false)?;
+        let flags = header.flags;
+        let seq = header.seq;
+        if wire::FrameFlags::has_payload(flags) {
+            let Ok(tag) = <[u8; PAYLOAD_MAC_LEN]>::try_from(&buf[body_end..body_end + PAYLOAD_MAC_LEN])
+            else {
+                return Err(Closed);
+            };
+            if self.recv_keys[lane as usize].verify_payload_mac(&buf[..body_end], &tag).is_err() {
+                return Err(Closed);
+            }
+            if decrypt_inline
+                && crypt_body(
+                    &self.recv_keys[lane as usize],
+                    seq,
+                    header.typ,
+                    &mut buf[ct_start..body_end],
+                )
+                .is_err()
+            {
+                return Err(Closed);
+            }
+        }
+        self.recv_window[lane as usize].commit(seq);
+        Verified::new_verified(header, buf).map_err(|_| Closed)
+    }
+
     /// Stage 1 of the ingress: bound, header MAC, header rules, replay check
     /// and TLV parse, all before any payload buffer is allocated (RFC §4.4).
     pub fn verify_header_stage<'a>(
@@ -1180,57 +1230,88 @@ impl Session {
         lane: MeshLane,
         buf: &[u8],
     ) -> core::result::Result<(Header, usize, usize), Closed> {
+        self.stage1_header_inner(lane, buf, true)
+    }
+
+    fn stage1_header_inner(
+        &mut self,
+        lane: MeshLane,
+        buf: &[u8],
+        fatal: bool,
+    ) -> core::result::Result<(Header, usize, usize), Closed> {
         let size = buf.len();
         if size < MIN_PACKET_LEN {
-            self.fail();
+            if fatal {
+                self.fail();
+            }
             return Err(Closed);
         }
         let Ok(header_bytes) = <&[u8; HEADER_LEN]>::try_from(&buf[..HEADER_LEN]) else {
-            self.fail();
+            if fatal {
+                self.fail();
+            }
             return Err(Closed);
         };
         let header = Header::decode(header_bytes);
         let ext_len = header.ext_len as usize;
         let Some(hdr_end) = HEADER_LEN.checked_add(ext_len) else {
-            self.fail();
+            if fatal {
+                self.fail();
+            }
             return Err(Closed);
         };
         let Some(ct_start) = hdr_end.checked_add(HEADER_MAC_LEN) else {
-            self.fail();
+            if fatal {
+                self.fail();
+            }
             return Err(Closed);
         };
         if size < ct_start {
-            self.fail();
+            if fatal {
+                self.fail();
+            }
             return Err(Closed);
         }
         if check_header(&header, size).is_err() {
-            self.fail();
+            if fatal {
+                self.fail();
+            }
             return Err(Closed);
         }
         if self.recv_window[lane as usize]
             .check(header.seq, self.semantics[lane as usize])
             .is_err()
         {
-            self.fail();
+            if fatal {
+                self.fail();
+            }
             return Err(Closed);
         }
         let Ok(header_mac) = <[u8; HEADER_MAC_LEN]>::try_from(&buf[hdr_end..ct_start]) else {
-            self.fail();
+            if fatal {
+                self.fail();
+            }
             return Err(Closed);
         };
         if self.recv_keys[lane as usize]
             .verify_header_mac(&buf[..hdr_end], &header_mac)
             .is_err()
         {
-            self.fail();
+            if fatal {
+                self.fail();
+            }
             return Err(Closed);
         }
         let Some(tlv_area) = buf.get(HEADER_LEN..hdr_end) else {
-            self.fail();
+            if fatal {
+                self.fail();
+            }
             return Err(Closed);
         };
         if tlv::parse(header.ext_mask, tlv_area).is_err() {
-            self.fail();
+            if fatal {
+                self.fail();
+            }
             return Err(Closed);
         }
         let has_payload = wire::FrameFlags::has_payload(header.flags);
@@ -1239,11 +1320,15 @@ impl Session {
         } else {
             Some(ct_start)
         }) else {
-            self.fail();
+            if fatal {
+                self.fail();
+            }
             return Err(Closed);
         };
         if body_end < ct_start {
-            self.fail();
+            if fatal {
+                self.fail();
+            }
             return Err(Closed);
         }
         Ok((header, ct_start, body_end))

@@ -39,7 +39,7 @@ use ds::roaring::RoaringBitmap;
 
 use crate::chan::transport::Role;
 use crate::dat::{Chan, DEV_MESH, OMASK, OREAD, ORDWR, OWRITE, QTDIR, QTFILE, Qid};
-use crate::devmnt::{FactotumRpcChan, Mnt, MntAuthError, MntIo};
+use crate::devmnt::{ChanIo, FactotumRpcChan, Mnt, MntAuthError, MntIo};
 use crate::exportfs::{ExportVfs, ServerBootstrapDriver, SessionControl};
 use crate::lease::LeaseBroker;
 use crate::ring::{MappedRing, RingError, RingIo};
@@ -91,6 +91,31 @@ pub struct MeshNsHooks {
 }
 
 static NS_HOOKS: Lock<Option<MeshNsHooks>> = Lock::new("meshns", None);
+
+/// The arch-side fd resolver for the `rebind <id> <fd>` form (a syscall
+/// context's own open fd table).
+#[derive(Clone, Copy)]
+pub struct MeshFdHooks {
+    /// Resolve the calling process's fd to its chan.
+    pub resolve: fn(u64) -> Option<Chan>,
+}
+
+static FD_HOOKS: Lock<Option<MeshFdHooks>> = Lock::new("meshfd", None);
+
+/// Register the arch fd resolver once.
+pub fn set_fd_hooks(hooks: MeshFdHooks) {
+    let node = LockNode::new();
+    *FD_HOOKS.lock(&node) = Some(hooks);
+}
+
+fn resolve_fd(fd: u32) -> Result<Chan> {
+    let hook = {
+        let node = LockNode::new();
+        *FD_HOOKS.lock(&node)
+    };
+    (hook.ok_or("mesh: fd hooks not registered")?.resolve)(u64::from(fd))
+        .ok_or("mesh: bad connection fd")
+}
 
 /// Register the arch namespace hooks (boot, beside the devcons user hooks).
 pub fn set_ns_hooks(hooks: MeshNsHooks) {
@@ -287,9 +312,17 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
                 .ok_or("mesh: rebind needs a mount id")?
                 .parse()
                 .map_err(|_| "mesh: bad mount id")?;
-            let ip = words.next().ok_or("mesh: rebind needs an address")?.as_bytes().to_vec();
-            let port = parse_u16(words.next().ok_or("mesh: rebind needs a port")?)?;
-            rebind_connection(id, &ip, port)?;
+            let target = words.next().ok_or("mesh: rebind needs an address or fd")?;
+            if let Ok(fd) = target.parse::<u32>() {
+                if words.next().is_some() {
+                    return Err("mesh: rebind fd form takes no extra fields");
+                }
+                rebind_connection_fd(id, fd)?;
+            } else {
+                let ip = target.as_bytes().to_vec();
+                let port = parse_u16(words.next().ok_or("mesh: rebind needs a port")?)?;
+                rebind_connection(id, &ip, port)?;
+            }
         }
         "health" => {
             let replica: u32 = words
@@ -1227,38 +1260,60 @@ fn dial(ip: &str, port: u16) -> Result<(Box<dyn MntIo>, Box<dyn MntIo>)> {
 /// dial the new endpoint, finish a fresh Noise session, replay every active
 /// handle's `Treclaim`, and resume each open `Tstream` from its committed
 /// page.  The user's mount and fids never leave the name space.
-fn rebind_connection(id: u32, ip: &[u8], port: u16) -> Result<()> {
-    let (mnt, auth) = {
+fn rebind_transport(id: u32, auth: AuthMode, io_r: Box<dyn MntIo>, io_w: Box<dyn MntIo>) -> Result<()> {
+    let mnt = {
         let node = LockNode::new();
         let mounts = MOUNTS.lock(&node);
-        let record = mounts.iter().find(|record| record.id == id).ok_or("mesh: unknown mount id")?;
-        (Arc::clone(&record.mnt), record.auth.clone())
+        Arc::clone(&mounts.iter().find(|record| record.id == id).ok_or("mesh: unknown mount id")?.mnt)
     };
-    let ip = core::str::from_utf8(ip).map_err(|_| "mesh: bad address")?;
-    let (io_r, io_w) = dial(ip, port)?;
     match auth {
         AuthMode::Seam(secret) => crate::aead_loop::rebind_mount(&mnt, io_r, io_w, 0, secret)?,
         AuthMode::Factotum { path, dom, node } => {
             let factotum = FactotumRpc::open(&path, &dom, &node)?;
-            crate::aead_loop::rebind_mount_noise(
-                &mnt,
-                io_r,
-                io_w,
-                0,
-                alloc::boxed::Box::new(factotum),
-            )?;
-        }
-    }
-    {
-        let node = LockNode::new();
-        let mut mounts = MOUNTS.lock(&node);
-        if let Some(record) = mounts.iter_mut().find(|record| record.id == id) {
-            record.ip = ip.as_bytes().to_vec();
-            record.port = port;
+            crate::aead_loop::rebind_mount_noise(&mnt, io_r, io_w, 0, Box::new(factotum))?;
         }
     }
     note("rebound", "transport swapped");
     Ok(())
+}
+
+fn rebind_connection(id: u32, ip: &[u8], port: u16) -> Result<()> {
+    let auth = {
+        let node = LockNode::new();
+        let mounts = MOUNTS.lock(&node);
+        mounts.iter().find(|record| record.id == id).ok_or("mesh: unknown mount id")?.auth.clone()
+    };
+    let ip = core::str::from_utf8(ip).map_err(|_| "mesh: bad address")?;
+    let (io_r, io_w) = dial(ip, port)?;
+    rebind_transport(id, auth, io_r, io_w)?;
+    let node = LockNode::new();
+    let mut mounts = MOUNTS.lock(&node);
+    if let Some(record) = mounts.iter_mut().find(|record| record.id == id) {
+        record.ip = ip.as_bytes().to_vec();
+        record.port = port;
+    }
+    Ok(())
+}
+
+/// The fd form: the caller has already dialed the new TCP conversation and
+/// passes its open data fd.  The kernel negotiates/finishes Noise over that
+/// fd (read/write halves share the one open conv via value dups).
+fn rebind_connection_fd(id: u32, fd: u32) -> Result<()> {
+    let chan = resolve_fd(fd)?;
+    if chan.dev != crate::dat::DEV_IP {
+        return Err("mesh: rebind fd is not a #I connection");
+    }
+    if chan.mode & OMASK != ORDWR {
+        return Err("mesh: rebind fd must be open ORDWR");
+    }
+    let auth = {
+        let node = LockNode::new();
+        let mounts = MOUNTS.lock(&node);
+        mounts.iter().find(|record| record.id == id).ok_or("mesh: unknown mount id")?.auth.clone()
+    };
+    let io_r: Box<dyn MntIo> = Box::new(ChanIo { chan: chan.dup() });
+    let io_w: Box<dyn MntIo> = Box::new(ChanIo { chan });
+    rebind_transport(id, auth, io_r, io_w)
 }
 
 /// Start the ring consumer pool once.

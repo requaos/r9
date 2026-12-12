@@ -372,6 +372,7 @@ impl MntIo for ChanIo {
         match self.chan.dev {
             DEV_PIPE => devpipe::write(&mut self.chan, buf, u64::MAX),
             DEV_SSL => crate::devssl::write(&mut self.chan, buf),
+            DEV_IP => crate::devip::write(&mut self.chan, buf, u64::MAX),
             _ => Err("devmnt: fd is not a 9P-capable connection"),
         }
     }
@@ -379,14 +380,17 @@ impl MntIo for ChanIo {
         match self.chan.dev {
             DEV_PIPE => devpipe::read(&mut self.chan, buf, u64::MAX),
             DEV_SSL => crate::devssl::read(&mut self.chan, buf, u64::MAX),
+            DEV_IP => crate::devip::read(&mut self.chan, buf, u64::MAX),
             _ => Err("devmnt: fd is not a 9P-capable connection"),
         }
     }
 
-    fn read_deadline(&mut self, buf: &mut [u8], _timeout_ms: u64) -> Result<u64> {
-        // devip/pipe reads block in the arch's park; the kernel keepalive
-        // closes a silent peer and wakes this read.  The host seam can
-        // override the trait method to inject a deadline.
+    fn read_deadline(&mut self, buf: &mut [u8], timeout_ms: u64) -> Result<u64> {
+        if self.chan.dev == DEV_IP {
+            return crate::devip::read_deadline(&mut self.chan, buf, timeout_ms);
+        }
+        // Pipe/SSL reads block in the arch's park; the kernel keepalive
+        // closes a silent peer and wakes this read.
         self.read_some(buf)
     }
     fn close_chan(&mut self) {
