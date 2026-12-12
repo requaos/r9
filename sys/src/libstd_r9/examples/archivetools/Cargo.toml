@@ -1,0 +1,27 @@
+[package]
+name = "archivetools"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone workspace, as every r9 std program's: the kernel workspace
+# builds its members with the kernel's target spec.  Host tests run with
+# `cargo test --manifest-path`; the r9 ELF64 builds with
+# `cargo xtask std --arch <arch> --program archivetools`.
+[workspace]
+
+[dependencies]
+r9-9p = { path = "../r9-9p" }
+venti = { path = "../../../../../venti" }
+# Raw RFC 1951 deflate/inflate: pure Rust, no C and no build script.
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+ds = { path = "../../../../../ds" }
+
+[dev-dependencies]
+crypto = { path = "../../../../../crypto" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"
