@@ -15,7 +15,8 @@
 #   fresh prompt without losing the marker anchor — the aarch64
 #   template lacked it; added per 14-07's flagged assumption) →
 #   ls /bin subset (rc ls cat echo ps — the binaries ship in the chain
-#   image since 14-07) → ps live-process lines incl rc →
+#   image since 14-07) → clitest's nine bind checks in a private name
+#   space (plan 11-05) → ps live-process lines incl rc →
 #   cat /lib/namespace's known line → cat /no/such's message and its
 #   status (the message) →
 #   DEL safety (the interrupt note re-prompts, rc survives; r9x64delok
@@ -204,6 +205,14 @@ expect_before {
         cleanup
         exit 1
     }
+    # the clitest stage's binary (plan 11-05): without /bin/clitest the
+    # stage can never pass, and idle dumps reset the stage clock — name
+    # the absence at once instead of riding a timeout.
+    -re {can't exec: '/bin/clitest'} {
+        puts stderr "smoke-r9-x64: clitest absent from the image (can't exec '/bin/clitest') — the bind leg cannot run"
+        cleanup
+        exit 1
+    }
 }
 
 # --- the hostfwd listener observation (19-09, cpu-bringup's chassis) ---
@@ -351,6 +360,16 @@ stage ls-long-mode {-rwxr-xr-x}
 stage ls-long-name {bin/rc}
 stage ls-long-prompt {% }
 puts stderr {smoke-r9-x64: stage ok — ls -l /bin/rc (the donor's mode string and name)}
+
+# 3a-ter. the clitest bind leg (plan 11-05, CLI-02; D-07): clitest takes a
+#     private name-space group first, forks and execs the chain image's
+#     /bin/bind, and checks the flags, the wordings and `unmount` through
+#     the std.  The stage requires the exact verdict line with its count,
+#     so a check that did not run cannot pass unseen.
+send "clitest\r"
+stage clitest-bind-pass {clitest: PASS 9 checks}
+stage clitest-bind-prompt {% }
+puts stderr {smoke-r9-x64: stage ok — clitest bind leg (nine checks in a private name space)}
 
 # 3b. ps — one line per LIVE process (devproc): at least 3 lines
 #     matching the pid-and-name shape ("glenda <pid> … <name>"), one
@@ -624,6 +643,6 @@ if {[string first "cpurc: DONE" $cpuwhole] < 0} {
 }
 puts stderr "smoke-r9-x64: cpu post-pass ok — the bootconf line + DONE present whole-capture"
 
-puts stderr "smoke-r9-x64: ALL STAGES PASS — chain leg: boot, echo (typed + answered), empty-line safety, ls (bare and -l)/ps/cat sweep, cat missing-file message and status, #c/sysname unset, written and read back, DEL safety, restart, pid-warning-absent, sysname-boot-line-absent, nic-bind; cpu-chain leg: §15 boot with the bootconf append, the hostfwd pair observed host-side (17010 + 5670), the cpurc ladder in order (PAIR-OK, ETHER-OK, KEYFS-OK, AUTHSRV-LISTEN, FACTOTUM-OK, LISTEN-17010, DONE), the post-cpurc prompt, zero FAIL, zero panic, zero desktop font-line markers"
+puts stderr "smoke-r9-x64: ALL STAGES PASS — chain leg: boot, echo (typed + answered), empty-line safety, ls (bare and -l), clitest's nine bind checks, /ps/cat sweep, cat missing-file message and status, #c/sysname unset, written and read back, DEL safety, restart, pid-warning-absent, sysname-boot-line-absent, nic-bind; cpu-chain leg: §15 boot with the bootconf append, the hostfwd pair observed host-side (17010 + 5670), the cpurc ladder in order (PAIR-OK, ETHER-OK, KEYFS-OK, AUTHSRV-LISTEN, FACTOTUM-OK, LISTEN-17010, DONE), the post-cpurc prompt, zero FAIL, zero panic, zero desktop font-line markers"
 cleanup
 exit 0
