@@ -109,3 +109,83 @@ test the_decompression_buffer_is_original_size_not_compressed_size ... FAILED
 thread '...' panicked at venti/tests/compress.rs:261:35:
 called `Result::unwrap()` on an `Err` value: Corrupt("the compressed frame does not decode")
 ```
+
+## Task 3 — the consolidation policy (STOR-04)
+
+**Red (2026-12-12, tree `c35d2537` + `venti/tests/consolidate.rs`, no
+`ConsolidationPolicy`, no `ArenaId`, no `Nine`):**
+
+```
+$ nix develop -c cargo test -p venti --test consolidate
+   Compiling venti v0.1.0 (.../venti)
+error[E0432]: unresolved imports `venti::compress::ArenaId`, `venti::compress::ConsolidationPolicy`
+ --> venti/tests/consolidate.rs:5:5
+  |
+5 |     ArenaId, CompressLevel, ConsolidationPolicy, NoCompressor, Compressor,
+  |     ^^^^^^^^                 ^^^^^^^^^^^^^^^^^^^ no `ConsolidationPolicy` in `compress`
+
+error[E0599]: no variant or associated item named `Nine` found for enum `CompressLevel`
+   --> venti/tests/consolidate.rs:12:46
+    |
+ 12 |     assert_eq!(policy.target, CompressLevel::Nine);
+    |                                              ^^^^ variant or associated item not found
+
+error[E0599]: no method named `algo` found for struct `NoCompressor`
+  --> venti/tests/consolidate.rs:66:48
+   |
+66 |     assert!(!plan.reencodes_under(NoCompressor.algo()), "no codec means zero re-encoded bytes");
+   |                                                ^^^^ method not found
+```
+
+**Green:** `nix develop -c cargo test -p venti --test consolidate` — 7
+passed, 0 failed.  The default policy, 0/1/20/39 planned, 40/41/50/80/100
+untouched, the empty arena, determinism and order, a custom threshold and
+target, and the `NoCompressor` no-op.
+
+### Mutation reds, each applied, run and caught
+
+**(d) `<= 40` instead of `< 40`** — the threshold comparison inverted.
+
+```
+$ nix develop -c cargo test -p venti --test consolidate forty_percent_and_above_are_left_alone
+test forty_percent_and_above_are_left_alone ... FAILED
+thread '...' panicked at venti/tests/consolidate.rs:33:9:
+assertion `left == right` failed: 40% must not be planned
+  left: Some(ConsolidationPlan { arena: 7, target: Nine, blocks: [3, 9] })
+ right: None
+```
+
+**(e) Plan an arena at 50%** — the default threshold raised to 51.
+
+```
+$ nix develop -c cargo test -p venti --test consolidate forty_percent_and_above_are_left_alone
+test forty_percent_and_above_are_left_alone ... FAILED
+thread '...' panicked at venti/tests/consolidate.rs:33:9:
+assertion `left == right` failed: 40% must not be planned
+  left: Some(ConsolidationPlan { arena: 7, target: Nine, blocks: [3, 9] })
+ right: None
+```
+
+**(f) Target level 3** — the default target changed from `Nine` to `Three`.
+
+```
+$ nix develop -c cargo test -p venti --test consolidate the_default_policy_is_forty_percent_and_level_nine
+test the_default_policy_is_forty_percent_and_level_nine ... FAILED
+thread '...' panicked at venti/tests/consolidate.rs:12:5:
+assertion `left == right` failed
+  left: Three
+ right: Nine
+```
+
+## The plan's full verification
+
+- `nix develop -c cargo test -p venti` — 54 passed, 0 failed.
+- `nix develop -c cargo xtask test` — see `13-05-SUMMARY.md`.
+- `nix develop -c cargo check -p venti --lib --target x86_64-unknown-none` —
+  finished, no errors.
+- `nix develop -c cargo check -p venti --lib --target aarch64-unknown-none` —
+  finished, no errors.
+- The dependency is the owner's pin and no other crate moved:
+  `git diff venti/Cargo.toml` names `structured-zstd = "=0.4.4"` only, and
+  `Cargo.lock` adds exactly `structured-zstd v0.4.4` with checksum
+  `5541de742174ab5d5309a27acc720e231c4194ebb4a83e3671aaeb8736caad06`.
