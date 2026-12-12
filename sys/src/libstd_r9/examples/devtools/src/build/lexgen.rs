@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
-use super::regex::{Node, Regex};
+use super::regex::{Node, parse};
 
 /// One rule, as parsed from the specification.
 #[derive(Clone, Debug)]
@@ -198,9 +198,9 @@ impl LexSpec {
         let mut builder = Nfa::new();
         let combined = builder.state();
         for (index, rule) in self.rules.iter().enumerate() {
-            let regex = Regex::compile(&rule.expanded)
+            let node = parse(&rule.expanded)
                 .map_err(|e| format!("rule {} ({}): {e}", rule.line, rule.pattern))?;
-            let (start, end) = builder.build(&regex.node)?;
+            let (start, end) = builder.build(&node)?;
             builder.eps(combined, start);
             builder.accept(end, index);
         }
