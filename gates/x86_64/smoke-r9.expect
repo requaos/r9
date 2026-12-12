@@ -291,6 +291,19 @@ stage echo-echoed   {r9x64shell7}
 stage echo-response {r9x64shell7}
 stage echo-prompt   {% }
 
+# 2c. the echo -n flush stage (plan 11-03, CLI-05; Pitfall 1, research
+#    assumption A4): the Rust echo writes its line and flushes before
+#    exit, so a line with no trailing newline survives `echo -n`.  The
+#    typed line joins the two tokens with rc's `^` and so never contains
+#    their concatenation; the marker is the output alone.  A partial
+#    line the shell did not flush leaves no marker (it is lost at exit).
+#    The kernel's page-in fault lines may stand between the marker and
+#    the prompt; the stages are presence assertions, as everywhere here.
+send "echo -n r9echo1^r9echo2; echo\r"
+stage echo-n-flush  {r9echo1r9echo2}
+stage echo-n-prompt {% }
+puts stderr {smoke-r9-x64: stage ok — echo -n flush (the two words on one line)}
+
 # 2b. EMPTY-LINE safety (14-07's flagged assumption, now a stage): a
 #     bare newline at the prompt is the degenerate command line — rc
 #     must return a FRESH prompt, and the marker anchor must survive
