@@ -80,15 +80,13 @@ A_SERIAL=1
 B_SERIAL=2
 AID=$("$DOMCTL" issue-cert dom=mesh ca_key="$KEYS/ca.key" kid=1 pub="$APUB" serial="$A_SERIAL" groups=0x4 \
     out_dir="$KEYS/peers" priv_file="$KEYS/a.key" | grep '^key proto=mesh_id ' \
-    | sed -e 's/ role=client / role=server /' -e 's/ cert=[0-9a-f]*//')
-AID="$AID node=$ANODE"
+    | sed 's/ role=client / role=server /')
 BID=$("$DOMCTL" issue-cert dom=mesh ca_key="$KEYS/ca.key" kid=1 pub="$BPUB" serial="$B_SERIAL" groups=0x4 \
     out_dir="$KEYS/peers" priv_file="$KEYS/b.key" | grep '^key proto=mesh_id ')
 [ -n "$AID" ] && [ -n "$BID" ] || err "issue-cert failed"
 {
     echo "$CA_LINE"
     echo "$AID"
-    echo "key proto=mesh_peer dom=mesh node=$BNODE rs=$BPUB sign=$BSIGN !psk=$PSK"
     echo "key proto=mesh_peer dom=mesh !psk=$PSK"
 } > "$KEYS/a.feed"
 {
@@ -110,10 +108,11 @@ R9_PHASE_RESTART1="$R9_GATE_OUT/phase-restart1"
 R9_PHASE_STOP2="$R9_GATE_OUT/phase-stop2"
 R9_PHASE_RESTART2="$R9_GATE_OUT/phase-restart2"
 R9_PHASE_ROAM="$R9_GATE_OUT/phase-roam"
+R9_PHASE_MOUNTED="$R9_GATE_OUT/phase-mounted"
 R9_PHASE_STOP="$R9_GATE_OUT/phase-stop"
 rm -f "$A_LOG" "$B_LOG" "$R9_A_READY" "$R9_STOP" \
     "$R9_PHASE_STOP1" "$R9_PHASE_RESTART1" "$R9_PHASE_STOP2" \
-    "$R9_PHASE_RESTART2" "$R9_PHASE_ROAM" "$R9_PHASE_STOP"
+    "$R9_PHASE_RESTART2" "$R9_PHASE_ROAM" "$R9_PHASE_MOUNTED" "$R9_PHASE_STOP"
 
 R9_RUN_TAG="mesh-disc-$$-$(date +%s)"
 export R9_RUN_TAG
@@ -134,21 +133,22 @@ export R9_MESH_VENUE=stream R9_MESH_SOCK
 export R9_NIC="virtio-net-pci-non-transitional"
 export R9_IPCONFIG="/arm64/bin/hipconfig"
 export R9_RAMFS="/arm64/bin/ramfs"
+export R9_HSLEEP="/arm64/bin/hsleep"
 export R9_FACTOTUM="/arm64/bin/factotum"
 export R9_A_FEED="$KEYS/a.feed" R9_B_FEED="$KEYS/b.feed"
 export R9_A_NODE="$ANODE" R9_B_NODE="$BNODE"
 export R9_A_IP="169.254.9.1" R9_B_IP="169.254.9.2" R9_ROAM_IP="169.254.9.11"
-export R9_A_MAC="52:54:00:09:0d:01" R9_B_MAC="52:54:00:09:0d:02"
+export R9_A_MAC="52:54:00:09:00:01" R9_B_MAC="52:54:00:09:00:02"
 export R9_A_LOG="$A_LOG" R9_B_LOG="$B_LOG" R9_A_READY R9_STOP
 export R9_PHASE_STOP1 R9_PHASE_RESTART1 R9_PHASE_STOP2 R9_PHASE_RESTART2
-export R9_PHASE_ROAM R9_PHASE_STOP
+export R9_PHASE_ROAM R9_PHASE_MOUNTED R9_PHASE_STOP
 export R9_APPEND="meshscale=10"
 
 R9_ROLE=a expect "$R9_ROOT/gates/mesh/two-vm-discovery.expect" \
     > "$R9_GATE_OUT/node-a.out" 2>&1 &
 A_PID=$!
 waited=0
-while [ ! -f "$R9_A_READY" ]; do
+while ! grep -q "mesh: announce ok" "$A_LOG" 2>/dev/null; do
     if ! kill -0 "$A_PID" 2>/dev/null; then
         wait "$A_PID" 2>/dev/null || true
         err "Node A exited before it announced (capture: $A_LOG, driver: $R9_GATE_OUT/node-a.out)"

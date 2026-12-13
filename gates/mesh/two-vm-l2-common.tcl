@@ -34,11 +34,15 @@ proc qemu_args {tag mac server append} {
     } else {
         lappend args -netdev "socket,id=mesh0,fd=3"
     }
-    lappend args -device "$nic,netdev=mesh0,mac=$mac" \
-        -kernel $env(R9_KERNEL) -dtb $env(R9_DTB) \
-        -device loader,file=$env(R9_INITRD),addr=0x48000000
-    if {$append ne ""} {
-        lappend args -append $append
+    lappend args -device "$nic,netdev=mesh0,mac=$mac"
+    if {[info exists env(R9_ISO)] && $env(R9_ISO) ne ""} {
+        lappend args -cdrom $env(R9_ISO)
+    } else {
+        lappend args -kernel $env(R9_KERNEL) -dtb $env(R9_DTB) \
+            -device loader,file=$env(R9_INITRD),addr=0x48000000
+        if {$append ne ""} {
+            lappend args -append $append
+        }
     }
     lappend args -nographic -name $name
     return $args
@@ -69,12 +73,15 @@ proc load_feed {who feed tag} {
             } else {
                 send "echo -n '$chunk' >> /tmp/k\r"
             }
-            after 120
+            expect -re {\n% } { } \
+                timeout { puts stderr "$who: feed chunk $tag-$n timeout"; exit 1 }
             incr i 91
         }
         send "cat /tmp/k > /mnt/factotum/ctl; echo $tag-$n\r"
         expect -re "\n$tag-$n\r" { } \
             timeout { puts stderr "$who: feed $tag-$n timeout"; exit 1 }
+        expect -re {\n% } { } \
+            timeout { puts stderr "$who: feed prompt $tag-$n timeout"; exit 1 }
         incr n
     }
     puts stderr "$who: feed $tag loaded ($n keys)"

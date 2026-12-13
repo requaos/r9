@@ -27,8 +27,9 @@ proc cleanup {} {
 expect_before -re {panic|Unhandled interrupt} { puts stderr "A: panic"; cleanup; exit 1 }
 stage A banner {r9 from the Internet}
 stage A prompt {\n% }
-send "$env(R9_RAMFS) /tmp\r"
-stage A ramfs {\n% }
+send "$env(R9_RAMFS)\r"
+stage A ramfs-mounted {ramfs: mounted on}
+stage A ramfs-prompt {\n% }
 send "$env(R9_FACTOTUM) -s factotum -m /mnt\r"
 after 2000
 send "ls /mnt/factotum/rpc >/dev/null; echo F-OK\r"
