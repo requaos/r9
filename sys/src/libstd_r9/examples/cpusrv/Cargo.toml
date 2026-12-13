@@ -18,3 +18,11 @@ zeroize = { version = "1", features = ["alloc"] }
 [dev-dependencies]
 r9term-draw = { path = "../../../../../tools/r9term/crates/r9term-draw" }
 r9term-vfs = { path = "../../../../../tools/r9term/crates/r9term-vfs" }
+
+# The paq format caps a file at 4 MiB; the daemon's debug info is 10 MB
+# of it.  The examples' profiles drop it and keep the symbols.
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"

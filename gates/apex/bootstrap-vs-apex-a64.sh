@@ -28,7 +28,7 @@
 #   R9_KERNEL_PKG        kernel-virt package dir (default: nix build .#kernel-virt)
 #   R9_KERNEL            kernel ELF (default: $R9_KERNEL_PKG/kernel-virt.elf)
 #   R9_DTB_SRC           DTB (default: $R9_KERNEL_PKG/aarch64/lib/virt-gicv3.dtb)
-#   R9_MKPAQFS           host mkpaqfs (default: nix build .#harvey-mkpaqfs)
+#   R9_MKPAQFS           host mkpaqfs (default: nix build .#r9-mkpaqfs)
 #   R9_QEMU              default qemu-system-aarch64
 #   R9_ACCEL             auto | hvf | kvm | tcg (default auto)
 #   R9_SMP               default 2
@@ -117,8 +117,8 @@ fi
 [ -n "${R9_DTB_SRC:-}" ] && [ -f "$R9_DTB_SRC" ] || err "virt-gicv3.dtb not found"
 
 if [ -z "${R9_MKPAQFS:-}" ]; then
-	R9_MKPAQFS=$(nix build --no-link --print-out-paths "$ROOT#harvey-mkpaqfs")/bin/mkpaqfs \
-		|| err "nix build .#harvey-mkpaqfs failed"
+	R9_MKPAQFS=$(nix build --no-link --print-out-paths "$ROOT#r9-mkpaqfs")/bin/mkpaqfs \
+		|| err "nix build .#r9-mkpaqfs failed"
 fi
 [ -x "$R9_MKPAQFS" ] || err "R9_MKPAQFS=$R9_MKPAQFS is not executable"
 

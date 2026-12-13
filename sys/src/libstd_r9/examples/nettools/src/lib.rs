@@ -44,13 +44,16 @@ pub const TOOLS: &[&str] = &[
 /// gates typed that name.
 pub const IMAGE_ALIASES: &[(&str, &str)] = &[("hipconfig", "ipconfig")];
 
-/// The tool `name` runs: itself when it is one, or the tool an image
-/// alias names.
+/// The tool `name` runs: itself when it is one, an image alias, or any
+/// `h<tool>` the images stage (`hcs`, `hdns`, `hlisten1`, …).
 pub fn canonical(name: &str) -> Option<&str> {
     if TOOLS.contains(&name) {
         return Some(name);
     }
-    IMAGE_ALIASES.iter().find(|(alias, _)| *alias == name).map(|(_, tool)| *tool)
+    if let Some((_, tool)) = IMAGE_ALIASES.iter().find(|(alias, _)| *alias == name) {
+        return Some(tool);
+    }
+    name.strip_prefix('h').filter(|tool| TOOLS.contains(tool))
 }
 
 /// Dispatch `tool`; the exit status is Plan 9's (0 success, 1 failure,
@@ -107,10 +110,14 @@ mod tests {
     }
 
     #[test]
-    fn the_images_h_prefixed_name_is_an_alias() {
+    fn the_images_h_prefixed_names_are_aliases() {
         assert_eq!(canonical("ipconfig"), Some("ipconfig"));
         assert_eq!(canonical("hipconfig"), Some("ipconfig"));
         assert_eq!(canonical("hget"), Some("hget"));
+        assert_eq!(canonical("hcs"), Some("cs"));
+        assert_eq!(canonical("hdns"), Some("dns"));
+        assert_eq!(canonical("hlisten1"), Some("listen1"));
+        assert_eq!(canonical("h6in4"), Some("6in4"));
         assert_eq!(canonical("hnotatool"), None);
         for (alias, tool) in IMAGE_ALIASES {
             assert!(!TOOLS.contains(alias), "{alias} is a tool of its own");

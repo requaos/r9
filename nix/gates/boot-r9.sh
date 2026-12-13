@@ -45,7 +45,7 @@
 #                  path (no caller-supplied kernel path is exec'd;
 #                  presence is validated before launch).
 #   R9_MKPAQFS     REQUIRED — the host mkpaqfs the image engine bakes
-#                  with (the flake's harvey-mkpaqfs).
+#                  with (the flake's r9-mkpaqfs).
 #   R9_GATE_OUT    output dir (default target/gates/boot-r9); the patched
 #                  DTB copy lives under it.
 #   R9_ACCEL       auto (default) | hvf | kvm | tcg — auto picks hvf on

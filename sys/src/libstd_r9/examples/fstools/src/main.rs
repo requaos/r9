@@ -9,8 +9,8 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let invoked = args.first().map(|name| basename(name)).unwrap_or("fstools").to_string();
-    let (tool, operands): (String, &[String]) = if fstools::TOOLS.contains(&invoked.as_str()) {
-        (invoked, &args[1..])
+    let (tool, operands): (String, &[String]) = if let Some(tool) = fstools::canonical(&invoked) {
+        (tool.to_string(), &args[1..])
     } else {
         match args.get(1).map(String::as_str) {
             Some("-l") | Some("--list") => {
@@ -19,11 +19,13 @@ fn main() -> ExitCode {
                 }
                 return ExitCode::SUCCESS;
             }
-            Some(tool) if fstools::TOOLS.contains(&tool) => (tool.to_string(), &args[2..]),
-            Some(other) => {
-                eprintln!("fstools: unknown tool {other}");
-                return ExitCode::from(2);
-            }
+            Some(tool) => match fstools::canonical(tool) {
+                Some(tool) => (tool.to_string(), &args[2..]),
+                None => {
+                    eprintln!("fstools: unknown tool {tool}");
+                    return ExitCode::from(2);
+                }
+            },
             None => {
                 eprintln!("usage: fstools <tool> [argument ...]");
                 eprintln!("tools: {}", fstools::TOOLS.join(" "));
