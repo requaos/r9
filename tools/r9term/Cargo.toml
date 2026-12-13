@@ -5,12 +5,18 @@ members = [
     "crates/r9term-draw",
     "crates/r9term-vfs",
     "crates/r9term-android-ffi",
+    "crates/r9term-desktop",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+[profile.release]
+# The pinned Apple ld misaligns LINKEDIT when Cargo strips debuginfo from
+# proc-macro dylibs; keep the plain release build unstripped.
+strip = "none"
 
 [workspace.dependencies]
 crypto = { path = "../../crypto" }
@@ -25,3 +31,4 @@ jni = { version = "0.21", default-features = false }
 wgpu = { version = "24", default-features = false, features = ["wgsl"] }
 raw-window-handle = "0.6"
 pollster = "0.4"
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland"] }
