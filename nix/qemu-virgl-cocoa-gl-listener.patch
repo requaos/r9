@@ -1,0 +1,22 @@
+From: r9 <r9@localhost>
+Subject: [PATCH] ui/cocoa: register the GL listener with its own ops
+
+The Venus Cocoa patch sets dcl.ops to dcl_gl_ops for a GL display, but
+cocoa_display_init still calls qemu_console_register_listener() with the
+hard-coded &dcl_ops.  QEMU 11's registration overwrites dcl->ops with that
+argument, so cocoa_gl_is_compatible_dcl() sees the 2D ops and rejects the
+GL console with "Display cocoa is incompatible with the GL context" --
+fatal, before the machine starts.  Pass the listener's own ops instead.
+
+diff --git a/ui/cocoa.m b/ui/cocoa.m
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -2614,7 +2614,7 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
+     addRemovableDevicesMenuItems();
+ 
+     qemu_console_register_listener(qemu_console_lookup_default(),
+-                                   &dcl, &dcl_ops);
++                                   &dcl, dcl.ops);
+     kbd = qkbd_state_init(dcl.con);
+     qemu_add_mouse_mode_change_notifier(&mouse_mode_change_notifier);
+     [cocoaView notifyMouseModeChange];
