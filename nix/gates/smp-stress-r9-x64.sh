@@ -15,7 +15,7 @@
 #
 #   1. the image — `cargo xtask image --arch x86-64 --image smpstress`
 #      writes target/images/x86_64/smpstress.paq (the chain image plus
-#      wc(1); nothing is written into the Harvey tree, HARN-02).
+#      wc(1); nothing is written outside the checkout, HARN-02).
 #   2. compose the ISO — r9's exported iso-builder (R9_ISO_BUILDER) builds
 #      the ISO from the pinned kernel-x64 + the smp-stress bake as
 #      /boot/bootfs.paq, with `--append="aeadloop=1"` on the GRUB bootconf.
@@ -26,7 +26,6 @@
 #      with zero watchdog/panic/rank faults.
 #
 # Env contract:
-#   R9_HARVEY_DIR_AMD64 REQUIRED — the read-only amd64 tree (harvey-tree-amd64).
 #   R9_ROOT             the r9 checkout root (default $PWD).
 #   R9_KERNEL_X64_PKG   REQUIRED — the kernel-x64 package store path.
 #   R9_ISO_BUILDER      REQUIRED — r9's iso-builder executable.
@@ -46,18 +45,12 @@
 
 set -euo pipefail
 
-HARVEY="${R9_HARVEY_DIR_AMD64:-}"
 R9_ROOT="${R9_ROOT:-$PWD}"
 R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/smp-stress-r9-x64}"
 
 err() { echo "error: $*" >&2; exit 1; }
 
-# --- step 0: the tree, checkout and driver contract --------------------
-
-[ -n "$HARVEY" ] || err "R9_HARVEY_DIR_AMD64 unset — run via the flake app (nix run .#smp-stress-r9-x64), which exports the read-only amd64 tree"
-[ -d "$HARVEY" ] || err "R9_HARVEY_DIR_AMD64=$HARVEY: not a directory (unrealised store path?)"
-[ -f "$HARVEY/HARVEY-TREE" ] \
-	|| err "$HARVEY does not look like the flake-built Harvey tree (missing HARVEY-TREE) — R9_HARVEY_DIR_AMD64 must name harvey-tree-amd64"
+# --- step 0: the checkout and driver contract --------------------------
 
 [ -f "$R9_ROOT/Cargo.toml" ] \
 	|| err "R9_ROOT=$R9_ROOT is not an r9 checkout (missing Cargo.toml) — run the app from the r9 repo root"
@@ -99,7 +92,6 @@ esac
 
 export KERNDATE="${KERNDATE:-$(date +%s)}"
 
-echo "== r9 tree:      $HARVEY"
 echo "== r9 root:      $R9_ROOT"
 echo "== gate output:  $R9_GATE_OUT"
 echo "== kernel:       $R9_KERNEL"
@@ -111,7 +103,7 @@ echo "== shape:        q35 accel=$R9_ACCEL cpu=$R9_CPU"
 mkdir -p "$R9_GATE_OUT"
 echo "== step 1/3: assembling image smpstress (cargo xtask image --arch x86-64 --image smpstress)"
 ( cd "$R9_ROOT" && cargo xtask image --arch x86-64 --image smpstress ) \
-	|| err "smpstress image assembly failed (the engine's diagnostics are above; tree: $HARVEY)"
+	|| err "smpstress image assembly failed (the engine's diagnostics are above)"
 IMAGE_PAQ="$R9_ROOT/target/images/x86_64/smpstress.paq"
 [ -s "$IMAGE_PAQ" ] || err "$IMAGE_PAQ missing/empty after assembly (the smpstress manifest bakes it)"
 echo "== image ok: $IMAGE_PAQ"

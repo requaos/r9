@@ -18,13 +18,13 @@
 #   1. the image — `cargo xtask image --arch x86-64 --image services`
 #      from the r9 checkout replaces Harvey's in-checkout stage-build +
 #      subset-build + mkimage pair.  The image engine stages from the
-#      read-only amd64 tree (including the 4303-file font tree) and
+#      committed fixture root (including the 4303-file font tree) and
 #      writes target/images/x86_64/services.paq.  Nothing is written
-#      into the Harvey tree (HARN-02).
+#      outside the checkout (HARN-02).
 #   2. the expected marker sets are COMPUTED here (step 2) from the
 #      committed tier data + the committed sweep script in the
-#      read-only tree — never a second hardcoded list (the donor
-#      gate's compute_svc_expected discipline).
+#      fixture root — never a second hardcoded list (the donor gate's
+#      compute_svc_expected discipline).
 #   3. compose — r9's exported iso-builder (R9_ISO_BUILDER) builds the
 #      ISO from the pinned kernel-x64 + the services bake as
 #      /boot/bootfs.paq.
@@ -41,8 +41,6 @@
 #
 # Env contract (the flake app apps.x86_64-linux.boot-r9-services-x64
 # exports the package paths; a standalone run needs the same values):
-#   R9_HARVEY_DIR_AMD64 REQUIRED — the read-only amd64 tree carrying
-#                      /HARVEY-TREE (the flake's harvey-tree-amd64).
 #   R9_ROOT            the r9 checkout root (default $PWD); the app is
 #                      run from the repo root.
 #   R9_KERNEL_X64_PKG  REQUIRED — the kernel-x64 package store path.
@@ -58,7 +56,7 @@
 #   R9_CPU             override the cpu model (default: host under kvm,
 #                      qemu64 under tcg).
 #   KERNDATE           bake-time timestamp override; the wall clock
-#                      otherwise (the tree is a store path with no .git).
+#                      otherwise.
 #
 # Hygiene: the capture is rm -f'd BEFORE launch (a pre-seeded stale log
 # cannot pass — it starts empty and only this run's boot writes it);
@@ -78,18 +76,13 @@
 
 set -euo pipefail
 
-HARVEY="${R9_HARVEY_DIR_AMD64:-}"
 R9_ROOT="${R9_ROOT:-$PWD}"
 R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/services-r9-x64}"
+R9_FIXTURE_ROOT="${R9_FIXTURE_ROOT:-$R9_ROOT/xtask/fixtures/root}"
 
 err() { echo "error: $*" >&2; exit 1; }
 
-# --- step 0: the tree, checkout and driver contract --------------------
-
-[ -n "$HARVEY" ] || err "R9_HARVEY_DIR_AMD64 unset — run via the flake app (nix run .#boot-r9-services-x64), which exports the read-only amd64 tree"
-[ -d "$HARVEY" ] || err "R9_HARVEY_DIR_AMD64=$HARVEY: not a directory (unrealised store path?)"
-[ -f "$HARVEY/HARVEY-TREE" ] \
-	|| err "$HARVEY does not look like the flake-built Harvey tree (missing HARVEY-TREE) — R9_HARVEY_DIR_AMD64 must name harvey-tree-amd64"
+# --- step 0: the checkout and driver contract --------------------------
 
 [ -f "$R9_ROOT/Cargo.toml" ] \
 	|| err "R9_ROOT=$R9_ROOT is not an r9 checkout (missing Cargo.toml) — run the app from the r9 repo root"
@@ -136,7 +129,6 @@ esac
 
 export KERNDATE="${KERNDATE:-$(date +%s)}"
 
-echo "== r9 tree:      $HARVEY"
 echo "== r9 root:      $R9_ROOT"
 echo "== gate output:  $R9_GATE_OUT"
 echo "== r9 kernel package: $R9_KERNEL_X64_PKG"
@@ -149,7 +141,7 @@ echo "   shape:       q35 accel=$R9_ACCEL cpu=$R9_CPU"
 mkdir -p "$R9_GATE_OUT"
 echo "== step 1/4: assembling image services (cargo xtask image --arch x86-64 --image services)"
 ( cd "$R9_ROOT" && cargo xtask image --arch x86-64 --image services ) \
-	|| err "services image assembly failed (the engine's diagnostics are above; tree: $HARVEY)"
+	|| err "services image assembly failed (the engine's diagnostics are above)"
 SVC_PAQ="$R9_ROOT/target/images/x86_64/services.paq"
 [ -s "$SVC_PAQ" ] || err "$SVC_PAQ missing/empty after assembly (the services manifest bakes it)"
 echo "== image ok: $SVC_PAQ"
@@ -166,8 +158,8 @@ echo "== image ok: $SVC_PAQ"
 #     CONDITIONAL, so this is the DECLARED set, not the expected
 #     emitted set; the post-pass checks OK-or-emitted-declared-SKIP per
 #     subject plus the converse on every emitted name). ---
-SVC_T2="$HARVEY/build/x86_64/tiers/tier2-services.txt"
-SVC_T1D="$HARVEY/build/x86_64/tiers/tier1-cmds.txt"
+SVC_T2="$R9_FIXTURE_ROOT/build/x86_64/tiers/tier2-services.txt"
+SVC_T1D="$R9_FIXTURE_ROOT/build/x86_64/tiers/tier1-cmds.txt"
 for e in cmd/mntgen cmd/ndb cmd/exportfs cmd/srv cmd/aux:listen cmd/auth/authsrv cmd/auth/keyfs; do
 	"$GREP" -q "^${e}[[:space:]#]" "$SVC_T2" || err "svc expectation: tier-2 data lacks the probe-subject entry $e"
 done
@@ -175,7 +167,7 @@ done
 # NOTE: `|| true` — the app wrapper runs `set -o pipefail` and grep
 # exits 1 on ZERO matches (a sweep with no declared conditional SKIPs
 # must compute an EMPTY set, not kill the driver).
-SVC_SKIP=$({ "$GREP" -oE '(^|[[:space:]])echo SVC-SKIP [A-Za-z0-9.-]+' "$HARVEY/build/x86_64/services-sweep.rc" || true; } \
+SVC_SKIP=$({ "$GREP" -oE '(^|[[:space:]])echo SVC-SKIP [A-Za-z0-9.-]+' "$R9_FIXTURE_ROOT/build/x86_64/services-sweep.rc" || true; } \
 	| awk '{print $NF}' | sort -u | tr '\n' ' ')
 SVC_OK_ALL="mntgen cs dns exportfs srv listen factotum keyfs authsrv"
 SVC_OK=""

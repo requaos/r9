@@ -7,10 +7,11 @@
 #
 #   1. the image — `cargo xtask image --arch x86-64 --image cpu` from the
 #      r9 checkout replaces Harvey's in-checkout userland build and bake.
-#      The image engine stages from the read-only flake tree, runs the
-#      per-bake p9sk1 authdomain, and writes target/images/x86_64/cpu.paq
-#      plus the 0600 target/images/x86_64/cpu.creds.  Nothing is written
-#      into the Harvey tree (HARN-02).
+#      The image engine stages from the committed fixture root, runs
+#      the per-bake p9sk1 authdomain, and writes
+#      target/images/x86_64/cpu.paq plus the 0600
+#      target/images/x86_64/cpu.creds.  Nothing is written outside the
+#      checkout (HARN-02).
 #   2. the creds — cpu.creds is parsed LOUDLY (user= then password=,
 #      CR/LF stripped, non-empty or an error NAMING THE PATH) before any
 #      compose or spawn.  The password is written to a 0600 file under
@@ -33,8 +34,6 @@
 #
 # Env contract (the flake app apps.x86_64-linux.drawterm-gate-x64 exports
 # the package paths; a standalone run needs the same values):
-#   R9_HARVEY_DIR_AMD64 REQUIRED — the read-only amd64 tree carrying
-#                       /HARVEY-TREE (the flake's harvey-tree-amd64).
 #   R9_ROOT             the r9 checkout root (default $PWD); the app is
 #                       run from the repo root.
 #   R9_KERNEL_X64_PKG   REQUIRED — the kernel-x64 package store path.
@@ -52,7 +51,7 @@
 #   GATE_SERIAL_CHECKS  newline-separated <cmd>=<marker> pairs (the driver).
 #   R9_QEMU             default qemu-system-x86_64.
 #   KERNDATE            bake-time timestamp override; the wall clock
-#                       otherwise (the tree is a store path with no .git).
+#                       otherwise.
 #
 # Hygiene: every output lands under R9_GATE_OUT or the run scratch dir;
 # the driver kills and reaps qemu/drawterm/Xvfb by recorded pid on every
@@ -64,7 +63,6 @@
 
 set -euo pipefail
 
-HARVEY="${R9_HARVEY_DIR_AMD64:-}"
 R9_ROOT="${R9_ROOT:-$PWD}"
 R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/drawterm-gate-x64}"
 GATE_MODE="${GATE_MODE:-session}"
@@ -72,12 +70,7 @@ GATE_DRIVER="${GATE_DRIVER:-$R9_ROOT/gates/x86_64/drawterm-gate.expect}"
 
 err() { echo "error: $*" >&2; exit 1; }
 
-# --- step 0: the tree, checkout and mode contract ----------------------
-
-[ -n "$HARVEY" ] || err "R9_HARVEY_DIR_AMD64 unset — run via the flake app (nix run .#drawterm-gate-x64), which exports the read-only amd64 tree"
-[ -d "$HARVEY" ] || err "R9_HARVEY_DIR_AMD64=$HARVEY: not a directory (unrealised store path?)"
-[ -f "$HARVEY/HARVEY-TREE" ] \
-	|| err "$HARVEY does not look like the flake-built Harvey tree (missing HARVEY-TREE) — R9_HARVEY_DIR_AMD64 must name harvey-tree-amd64"
+# --- step 0: the checkout and mode contract ----------------------------
 
 [ -f "$R9_ROOT/Cargo.toml" ] \
 	|| err "R9_ROOT=$R9_ROOT is not an r9 checkout (missing Cargo.toml) — run the app from the r9 repo root"
@@ -140,7 +133,6 @@ export R9_NETDEV_ARGV="$NETDEV_ARGV"
 
 export KERNDATE="${KERNDATE:-$(date +%s)}"
 
-echo "== r9 tree:      $HARVEY"
 echo "== r9 root:      $R9_ROOT"
 echo "== gate mode:    $GATE_MODE"
 echo "== gate output:  $R9_GATE_OUT"
@@ -184,7 +176,7 @@ trap cleanup EXIT
 
 echo "== step 1/4: assembling image cpu (cargo xtask image --arch x86-64 --image cpu)"
 ( cd "$R9_ROOT" && cargo xtask image --arch x86-64 --image cpu ) \
-	|| err "cpu image assembly failed (the engine's diagnostics are above; tree: $HARVEY)"
+	|| err "cpu image assembly failed (the engine's diagnostics are above)"
 
 CPU_PAQ="$R9_ROOT/target/images/x86_64/cpu.paq"
 [ -s "$CPU_PAQ" ] || err "$CPU_PAQ missing/empty after assembly (the cpu manifest bakes it)"

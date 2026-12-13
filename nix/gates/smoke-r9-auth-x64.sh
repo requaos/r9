@@ -23,10 +23,10 @@
 #   1. the image — `cargo xtask image --arch x86-64 --image auth` from
 #      the r9 checkout replaces Harvey's in-checkout stage-build +
 #      subset-build + mkimage trio.  The image engine stages from the
-#      read-only amd64 tree, runs the per-bake p9sk1 authdomain, and
+#      committed fixture root, runs the per-bake p9sk1 authdomain, and
 #      writes target/images/x86_64/auth.paq plus the 0600
-#      target/images/x86_64/auth.creds.  Nothing is written into the
-#      Harvey tree (HARN-02); the R9_SKIP_BUILD iteration hatch is
+#      target/images/x86_64/auth.creds.  Nothing is written outside the
+#      checkout (HARN-02); the R9_SKIP_BUILD iteration hatch is
 #      deleted (the assembler's own staleness check is the only cache).
 #      Harvey's script booted only the auth contract, so only
 #      `--image auth` is assembled — `--image substrate` is NOT
@@ -58,8 +58,6 @@
 #
 # Env contract (the flake app apps.x86_64-linux.boot-r9-auth-x64
 # exports the package paths; a standalone run needs the same values):
-#   R9_HARVEY_DIR_AMD64 REQUIRED — the read-only amd64 tree carrying
-#                       /HARVEY-TREE (the flake's harvey-tree-amd64).
 #   R9_ROOT             the r9 checkout root (default $PWD); the app is
 #                       run from the repo root.
 #   R9_KERNEL_X64_PKG   REQUIRED — the kernel-x64 package store path.
@@ -78,8 +76,7 @@
 #   R9_CPU              override the cpu model (default: host under kvm,
 #                       qemu64 under tcg).
 #   KERNDATE            bake-time timestamp override; the wall clock
-#                       otherwise (the tree is a store path with no
-#                       .git).
+#                       otherwise.
 #
 # Hygiene: the capture is rm -f'd BEFORE launch (a pre-seeded stale log
 # cannot pass — it starts empty and only this run's boot writes it);
@@ -92,7 +89,7 @@
 # SIBLING gate) is never matched.  The r9x64auth- prefix differs from
 # the sibling x64 gates' prefixes so the gates' survivor sweeps can
 # never cross-kill.  Every output lives under R9_GATE_OUT; nothing is
-# written under $HARVEY (T-01-78).
+# written outside the checkout (T-01-78).
 #
 # Wrapper provides (the flake app's runtimeInputs):
 # bootR9X64RuntimeInputs — the Rust toolchain (`cargo xtask image`),
@@ -105,18 +102,12 @@
 
 set -euo pipefail
 
-HARVEY="${R9_HARVEY_DIR_AMD64:-}"
 R9_ROOT="${R9_ROOT:-$PWD}"
 R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/smoke-r9-auth-x64}"
 
 err() { echo "error: $*" >&2; exit 1; }
 
-# --- step 0: the tree, checkout and driver contract --------------------
-
-[ -n "$HARVEY" ] || err "R9_HARVEY_DIR_AMD64 unset — run via the flake app (nix run .#boot-r9-auth-x64), which exports the read-only amd64 tree"
-[ -d "$HARVEY" ] || err "R9_HARVEY_DIR_AMD64=$HARVEY: not a directory (unrealised store path?)"
-[ -f "$HARVEY/HARVEY-TREE" ] \
-	|| err "$HARVEY does not look like the flake-built Harvey tree (missing HARVEY-TREE) — R9_HARVEY_DIR_AMD64 must name harvey-tree-amd64"
+# --- step 0: the checkout and driver contract --------------------------
 
 [ -f "$R9_ROOT/Cargo.toml" ] \
 	|| err "R9_ROOT=$R9_ROOT is not an r9 checkout (missing Cargo.toml) — run the app from the r9 repo root"
@@ -172,7 +163,6 @@ NETDEV_ARGV=$("$R9_NETDEV_EMITTER" --mode slirp) \
 [ -n "$NETDEV_ARGV" ] || err "the netdev emitter printed no netdev argv for mode slirp"
 export R9_NETDEV_ARGV="$NETDEV_ARGV"
 
-echo "== r9 tree:      $HARVEY"
 echo "== r9 root:      $R9_ROOT"
 echo "== gate output:  $R9_GATE_OUT"
 echo "== r9 kernel package: $R9_KERNEL_X64_PKG"
@@ -219,7 +209,7 @@ trap cleanup EXIT
 
 echo "== step 1/4: assembling image auth (cargo xtask image --arch x86-64 --image auth)"
 ( cd "$R9_ROOT" && cargo xtask image --arch x86-64 --image auth ) \
-	|| err "auth image assembly failed (the engine's diagnostics are above; tree: $HARVEY)"
+	|| err "auth image assembly failed (the engine's diagnostics are above)"
 AUTH_PAQ="$R9_ROOT/target/images/x86_64/auth.paq"
 [ -s "$AUTH_PAQ" ] || err "$AUTH_PAQ missing/empty after assembly (the auth manifest bakes it)"
 echo "== image ok: $AUTH_PAQ"

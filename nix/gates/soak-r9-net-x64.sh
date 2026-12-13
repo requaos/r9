@@ -30,8 +30,8 @@
 #       EXACTLY the way the doctor's seam_init reads it (grep-eval of
 #       the tap_gwv4/blastport keys — one seam, host-side too; the
 #       peer binds the seam's bridge address, the guest dials it).
-#       HARVEY_NETADDR_SEAM names the seam file INSIDE the read-only
-#       tree (D-19) — never a path in Harvey's build source.
+#       HARVEY_NETADDR_SEAM names the seam file in r9's fixture root
+#       (D-19) — never a path in Harvey's build source.
 #   0e. the emitter argv: NETDEV_ARGV via "$R9_NETDEV_EMITTER" --mode
 #       tap --pcap <evidence-dir>/netsoak.pcap — the pinned r9 TOML's
 #       tap stanza + a filter-dump capture (retained with this run's
@@ -66,10 +66,6 @@
 #      plan 01-27 owns this move's KVM witness.
 #
 # Env contract:
-#   R9_HARVEY_DIR_AMD64 REQUIRED — the read-only amd64 tree carrying
-#                      /HARVEY-TREE (the flake's harvey-tree-amd64);
-#                      the netaddr seam is read from it (or from
-#                      HARVEY_NETADDR_SEAM), nothing is written to it.
 #   R9_ROOT            the r9 checkout root (default $PWD).
 #   R9_KERNEL_X64_PKG  REQUIRED — the r9 kernel-x64 package's store
 #                      path; the flake app exports it.
@@ -82,10 +78,9 @@
 #   HOST_ECHO_X64      REQUIRED — the committed host echo peer binary
 #                      (the flake's hostEchoX64Pkg build of
 #                      nix/gates/host-echo.c; D-12).
-#   HARVEY_NETADDR_SEAM optional — the netaddr seam file inside the
-#                      read-only tree (the flake app exports the tree
-#                      path, D-19; the fallback below is the same
-#                      tree-relative shape — same bytes in a gate run).
+#   HARVEY_NETADDR_SEAM optional — the netaddr seam file (the default
+#                      is the committed fixture root's copy, D-19; same
+#                      bytes in a gate run).
 #   R9_GATE_OUT        output dir (default
 #                      target/gates/soak-r9-net-x64); the run scratch,
 #                      the retained evidence scratch and the capture
@@ -112,7 +107,7 @@
 # never cross-kill.  The evidence scratch dir (pcap + the peer's own
 # log) is RETAINED past the run — it is this run's capture evidence.
 # Every output lives under R9_GATE_OUT or the run scratch dir; nothing
-# is written under $HARVEY (T-01-78).
+# is written under the fixture root (T-01-78).
 #
 # Wrapper provides (the flake app's runtimeInputs): the Rust toolchain
 # (cargo xtask image), qemu, expect, procps (the survivor sweep) and
@@ -122,18 +117,13 @@
 
 set -euo pipefail
 
-HARVEY="${R9_HARVEY_DIR_AMD64:-}"
 R9_ROOT="${R9_ROOT:-$PWD}"
 R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/soak-r9-net-x64}"
+R9_FIXTURE_ROOT="${R9_FIXTURE_ROOT:-$R9_ROOT/xtask/fixtures/root}"
 
 err() { echo "error: $*" >&2; exit 1; }
 
-# --- step 0: the tree, checkout and driver contract --------------------
-
-[ -n "$HARVEY" ] || err "R9_HARVEY_DIR_AMD64 unset — run via the flake app (nix run .#boot-r9-net-soak-x64), which exports the read-only amd64 tree"
-[ -d "$HARVEY" ] || err "R9_HARVEY_DIR_AMD64=$HARVEY: not a directory (unrealised store path?)"
-[ -f "$HARVEY/HARVEY-TREE" ] \
-	|| err "$HARVEY does not look like the flake-built Harvey tree (missing HARVEY-TREE) — R9_HARVEY_DIR_AMD64 must name harvey-tree-amd64"
+# --- step 0: the checkout and driver contract --------------------------
 
 [ -f "$R9_ROOT/Cargo.toml" ] \
 	|| err "R9_ROOT=$R9_ROOT is not an r9 checkout (missing Cargo.toml) — run the app from the r9 repo root"
@@ -221,7 +211,7 @@ case "$R9_ACCEL" in
 	*) err "R9_ACCEL=$R9_ACCEL: want kvm|tcg" ;;
 esac
 
-echo "== r9 tree:        $HARVEY"
+echo "== fixture root:   $R9_FIXTURE_ROOT"
 echo "== r9 root:        $R9_ROOT"
 echo "== gate output:    $R9_GATE_OUT"
 echo "== r9 kernel package: $R9_KERNEL_X64_PKG"
@@ -272,7 +262,7 @@ trap cleanup EXIT
 
 DOCTOR_RC=0
 # shellcheck disable=SC2312  # the captured rc is the point: FAIL => abort
-DOCTOR_OUT=$(HARVEY="$HARVEY" "$R9_NET_DOCTOR" --mode tap) || DOCTOR_RC=$?
+DOCTOR_OUT=$(HARVEY="$R9_FIXTURE_ROOT" "$R9_NET_DOCTOR" --mode tap) || DOCTOR_RC=$?
 printf '%s\n' "$DOCTOR_OUT"
 if [ "$DOCTOR_RC" -ne 0 ]; then
 	err "tap prereqs unmet — the doctor's findings + per-issue remediation blocks are above; full report: nix run .#net-doctor -- --mode tap (the doctor is read-only: the human applies the remediations — the exact 'allow br0' line etc. — then the gate runs; no silent downgrade, ever)"
@@ -281,8 +271,8 @@ echo "== doctor preflight PASS (tap mode)"
 
 # --- step 0d: the seam parse (the doctor's seam_init shape) --------------
 
-SEAM_PATH="${HARVEY_NETADDR_SEAM:-$HARVEY/build/x86_64/root-tree/lib/netaddr.rc}"
-[ -f "$SEAM_PATH" ] || err "the netaddr seam is missing: $SEAM_PATH — run via the flake app (which exports the tree's seam path) or set HARVEY_NETADDR_SEAM (the peer binds the seam's tap_gwv4, the guest dials it)"
+SEAM_PATH="${HARVEY_NETADDR_SEAM:-$R9_FIXTURE_ROOT/build/x86_64/root-tree/lib/netaddr.rc}"
+[ -f "$SEAM_PATH" ] || err "the netaddr seam is missing: $SEAM_PATH — set HARVEY_NETADDR_SEAM or keep the committed fixture root (the peer binds the seam's tap_gwv4, the guest dials it)"
 # eval the grep-extracted key assignments (committed repo data — the
 # trusted seam, not probe output), exactly the doctor's read
 eval "$(grep -E '^(tap_gwv4|blastport)=' "$SEAM_PATH" || true)"
@@ -328,7 +318,7 @@ export KERNDATE="${KERNDATE:-$(date +%s)}"
 
 echo "== step 1/3: assembling image net (cargo xtask image --arch x86-64 --image net)"
 ( cd "$R9_ROOT" && cargo xtask image --arch x86-64 --image net ) \
-	|| err "net image assembly failed (the engine's diagnostics are above; tree: $HARVEY)"
+	|| err "net image assembly failed (the engine's diagnostics are above)"
 NET_PAQ="$R9_ROOT/target/images/x86_64/net.paq"
 [ -s "$NET_PAQ" ] || err "$NET_PAQ missing/empty after assembly (the net manifest bakes it)"
 echo "== image ok: $NET_PAQ"

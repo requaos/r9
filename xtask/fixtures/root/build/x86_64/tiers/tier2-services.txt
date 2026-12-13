@@ -1,0 +1,155 @@
+# tier2-services.txt — 15-01 append-only amd64 services-tier allowlist
+# (USPACE-07's compile half; the execution half is 15-02/15-03's probes).
+#
+# Plain data, one entry per line, sys/src-relative.  Consumers: the
+# objtype-gated mk filters' amd64 arms (sys/src/mkfile CMDS/SUBSYS,
+# sys/src/cmd/mkfile TARG/DIRS, the container mkfiles cmd/ip, cmd/auth,
+# cmd/auth/factotum, and the 15-01 aux leaf filter in cmd/aux — all six
+# reading the tier1+tier2 UNION in one multi-file awk through the
+# $HARVEY-absolute path), the tier driver build/x86_64/subset-build.sh's
+# tier-2 loop, and the Phase-15 venue gates (15-02 donor / 15-03 r9) —
+# every marker expectation is COMPUTED from this file, never a second
+# hardcoded list.
+#
+# APPEND-ONLY: growth is appending a line, after the entry's per-tier
+# gate passes.  Never reorder, edit, or delete existing lines.  A quiet
+# trim to reach T2 green is gate fraud, not a pass (D-12, the 14-08
+# discipline).
+#
+# Entry forms (the tier1 grammar verbatim):
+#   cmd/<single>           single-file command in cmd/ (cmd/mntgen)
+#   cmd/<dir>              whole dir recursed by the sweep (cmd/ndb)
+#   cmd/<container>/<dir>  nested dir inside a container (cmd/ip/ipconfig)
+#   cmd/<dir>:<target>     the dir is kept in the sweep; the <target>
+#                          qualifier is consumed by the tier driver
+#                          (per-target fresh build, never whole-dir:
+#                          the container-leaf link-only `mk 6.<target>`
+#                          + driver cp harvest) and by filter-equipped
+#                          leaf mkfiles (cmd/aux keeps ONLY its listed
+#                          :targets this way — the Pitfall-3 rule: a
+#                          bare `cmd/aux` container line is forbidden,
+#                          it would sweep aux's 39-member TARG whole)
+#
+# Keep-rule (uniform across all six filter mkfiles): a candidate survives
+# iff its name is the first path component after that mkfile's prefix in
+# some entry below — member (cmd/ndb keeps ndb), container
+# (cmd/ip/ipconfig keeps ip here and ipconfig in cmd/ip), and dir:target
+# (cmd/aux:listen keeps aux here and only listen in the aux leaf
+# filter).  `#` lines and trailing comments never match: the extraction
+# keeps only lines starting [a-z0-9] and cuts at the first whitespace.
+#
+# Comment safety: the mk keep-rule extraction keeps only lines starting
+# [a-z0-9] and cuts each at the first whitespace, so `#` full-line
+# comments and trailing `#` provenance notes can never match a candidate
+# name.
+#
+# Tracer 2026-11-09 (15-01 Task 1): the ONE-entry slice proving
+# data -> six filters (incl. the NEW aux leaf) -> namespace build ->
+# harvested binary -> T2-ART sha256 marker end-to-end.  Task 2 appends
+# the full USPACE-07 services set (the ip/ suite, ndb, the auth suite,
+# exportfs, dial, mntgen + the probe clients) below with per-entry
+# provenance.
+cmd/aux:listen		# USPACE-07/D-02: the services listener; its loopback-announce probe lands 15-02 (k10t1) / 15-03 (r9)
+cmd/aux:listen1		# 18-04/AUTH-04/D-09: the flags-carrying per-connection runner (listen1 -t tcp!*!567 /amd64/bin/authsrv -d — the auth gate's listener; aux/listen execs staged copies bare and cannot pass -d, RESEARCH Pitfall 7)
+
+# --- the services daemons + their probe clients (USPACE-07; D-02's
+#     functional-probe semantics — the probes land 15-02/15-03, this
+#     file is the compile half) ---
+cmd/ndb			# whole dir: cs+dns (the resolver pair, D-02's query subjects) + csquery/dnsquery (the probe clients, RESEARCH Pattern 8) + the mkdb/mkhash/mkhosts/query/dnstcp/dnsdebug/ipquery/inform tools — all 12 members are tier-2
+cmd/exportfs		# the 9P export server; the srv -e probe mounts through it (mkone, installs to /amd64/bin/exportfs)
+cmd/dial		# whole dir: the dial helper family — pass/expect are the probe topology's clients (at/drain ride along; installs to /amd64/bin/dial/*)
+cmd/mntgen		# the synthetic-mount scratch server (the 15-02/15-06 writable-/tmp provider); single .c
+cmd/ramfs		# 18-05/AUTH-08/D-14: the writable /adm/secstore venue (mntgen file-writes measured read-only, STATE 15-06 — ramfs mounts MREPL|MCREATE, the named alternative the probe falls back to); single .c
+cmd/srv			# the /srv registrar: `srv -e` launches+posts+mounts the exportfs probe (the write-flow/srv class the ancestor names)
+cmd/import		# the import client (pairs with exportfs/listen over a connection)
+
+# --- the ip/ suite (cmd/ip; the container's own mkfile filter scopes
+#     which members the default build carries — entries below are that
+#     membership) ---
+cmd/ip/6in4
+cmd/ip/dhcpclient
+cmd/ip/ftpd
+cmd/ip/hogports
+cmd/ip/httpfile
+cmd/ip/iscsisrv
+cmd/ip/linklocal
+cmd/ip/pppoe
+cmd/ip/pptp
+cmd/ip/pptpd
+cmd/ip/rarpd
+cmd/ip/rexexec
+cmd/ip/rip
+cmd/ip/rlogind
+cmd/ip/telnet
+cmd/ip/telnetd
+cmd/ip/tftpd
+cmd/ip/traceroute
+cmd/ip/wol
+cmd/ip/dhcpd		# dir; dhcpd+dhcpleases to /amd64/bin/ip
+cmd/ip/ftpfs		# dir; mkone with BIN at the root (installs /amd64/bin/ftpfs)
+cmd/ip/httpd		# dir; the httpd family to /amd64/bin/ip/httpd (closure: libhttpd — see tier0 appends)
+cmd/ip/ppp		# dir; mkone to /amd64/bin/ip/ppp
+cmd/ip/imap4d		# dir; to /amd64/bin/ip/imap4d
+cmd/ip/snoopy		# dir; BIN at the root (installs /amd64/bin/snoopy)
+# ip exclusions, named (D-10 — nothing carried unexamined):
+#   cmd/ip/gping       GUI class (links libdraw — measured live at the
+#                     first tier-2 run's 6l): a graphical tool, not a
+#                     service; joins with tier 3 (the GUI tier's
+#                     libdraw-family closure), the factotum:fgui
+#                     precedent
+#   cmd/ip/ipconfig   already a tier-1 line (cmd/ip/ipconfig in
+#                     tier1-cmds.txt — never duplicated here; the
+#                     filter reads the union)
+#   cmd/ip/ping       carried by the 14-09 net-gate payload section of
+#   cmd/ip/udpecho    subset-build.sh (link-only harvests, not sweep
+#                     subjects); the container filter keeps them out of
+#                     the aggregate sets either way — they append as
+#                     data members when a probe needs them
+
+# --- the auth suite (cmd/auth; factotum stays a tier-1 line — never
+#     moved; the D-08 probe subjects are authsrv/keyfs [+factotum]) ---
+cmd/auth/as
+cmd/auth/asn12dsa
+cmd/auth/asn12rsa
+cmd/auth/authsrv	# D-08: starts+listens (probe lands 15-02); the real p9sk1 handshake stays Phase 18's
+cmd/auth/changeuser
+cmd/auth/convkeys
+cmd/auth/convkeys2
+cmd/auth/cron
+cmd/auth/debug
+cmd/auth/dsa2pub
+cmd/auth/dsa2ssh
+cmd/auth/dsagen
+cmd/auth/guard.srv
+cmd/auth/keyfs		# D-08: serves over an absent test file (readnvram's amd64 zero-key path — RESEARCH Pattern 8)
+cmd/auth/login
+cmd/auth/netkey
+cmd/auth/newns
+cmd/auth/none
+cmd/auth/passwd
+cmd/auth/pemdecode
+cmd/auth/pemencode
+cmd/auth/printnetkey
+cmd/auth/readnvram
+cmd/auth/rsa2csr
+cmd/auth/rsa2pub
+cmd/auth/rsa2ssh
+cmd/auth/rsa2x509
+cmd/auth/rsafill
+cmd/auth/rsagen
+cmd/auth/uniq
+cmd/auth/warning
+cmd/auth/wrkey
+cmd/auth/secstore	# dir; secstore/secstored/secuser/aescbc to /amd64/bin/auth
+# auth exclusions, named:
+#   cmd/auth/factotum  tier-1's line (cmd/auth/factotum:factotum) —
+#                      never moved into tier 2 (the leaf filter's
+#                      seeded target)
+#   cmd/auth/lib       internal archive (lib.$O.a), built as a prereq
+#                      of the singles — never a data member
+
+# --- the cpu-server suite (19-07, CPU-01/CPU-03: the §15 cpu image's
+#     service binaries; the per-tier gate is the bring-up probe over
+#     the composed image — cpu-bringup's ladder proves the listener +
+#     the #! exec live at boot) ---
+cmd/cpu			# 19-07/CPU-01/CPU-03: the remoteside server (tcp17010's #! interpreter — /amd64/bin/cpu -R; mkone single-file, A2's resolution)

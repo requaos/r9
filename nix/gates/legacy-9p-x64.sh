@@ -16,7 +16,6 @@
 # Env contract (the flake app exports the package paths):
 #   R9_KERNEL_X64_PKG  REQUIRED — the kernel-x64 package
 #   R9_ISO_BUILDER     REQUIRED — r9's ISO builder
-#   R9_HARVEY_DIR_AMD64 REQUIRED — the read-only amd64 tree
 #   R9_LEGACY_LOG      default $R9_GATE_OUT/legacy-9p.log
 #   R9_LEGACY_DRIVER   default $R9_ROOT/gates/x86_64/legacy-9p.expect
 #   R9_LEGACY_PORT     default 29564 — the hostfwd's host port (the guest's is 564)
@@ -29,15 +28,11 @@
 
 set -euo pipefail
 
-HARVEY="${R9_HARVEY_DIR_AMD64:-}"
 R9_ROOT="${R9_ROOT:-$PWD}"
 R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/legacy-9p-x64}"
 
 err() { echo "error: $*" >&2; exit 1; }
 
-[ -n "$HARVEY" ] || err "R9_HARVEY_DIR_AMD64 unset — run via the flake app (nix run .#boot-r9-legacy-9p-x64)"
-[ -d "$HARVEY" ] || err "R9_HARVEY_DIR_AMD64=$HARVEY: not a directory"
-[ -f "$HARVEY/HARVEY-TREE" ] || err "$HARVEY does not look like the flake-built Harvey tree"
 [ -f "$R9_ROOT/Cargo.toml" ] || err "R9_ROOT=$R9_ROOT is not an r9 checkout"
 [ -f "$R9_ROOT/xtask/manifests/amd64/services.toml" ] || err "the services manifest is missing"
 
