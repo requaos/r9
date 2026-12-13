@@ -3,24 +3,31 @@
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use r9term_draw::chord::{InlinePacketBatch, PLAN9_MOUSE_PACKET_LEN, Plan9MouseRecord};
 
 const MAX_QUEUED_MOUSE_RECORDS: usize = 256;
 const MAX_QUEUED_CONS_BYTES: usize = 8192;
+const MAX_QUEUED_KBD_BYTES: usize = 4096;
 
 struct State {
     mouse: VecDeque<Plan9MouseRecord>,
     cons: VecDeque<u8>,
+    kbd: VecDeque<u8>,
     raw_mode: bool,
 }
 
-/// A wakeable, bounded input queue shared with the 9P read side.
-pub struct InputHub {
+struct Inner {
     state: Mutex<State>,
     wake: Condvar,
+}
+
+/// A wakeable, bounded input queue shared with the 9P read side.
+#[derive(Clone)]
+pub struct InputHub {
+    inner: Arc<Inner>,
 }
 
 impl Default for InputHub {
@@ -33,38 +40,41 @@ impl InputHub {
     /// An empty hub.
     pub fn new() -> Self {
         Self {
-            state: Mutex::new(State {
-                mouse: VecDeque::new(),
-                cons: VecDeque::new(),
-                raw_mode: false,
+            inner: Arc::new(Inner {
+                state: Mutex::new(State {
+                    mouse: VecDeque::new(),
+                    cons: VecDeque::new(),
+                    kbd: VecDeque::new(),
+                    raw_mode: false,
+                }),
+                wake: Condvar::new(),
             }),
-            wake: Condvar::new(),
         }
     }
 
     /// Queue a synthesized batch, coalescing only pure motion.
     pub fn push_mouse_batch(&self, batch: &InlinePacketBatch) {
-        let mut state = self.state.lock().expect("input hub lock");
+        let mut state = self.inner.state.lock().expect("input hub lock");
         for rec in batch.as_slice() {
             push_mouse(&mut state.mouse, *rec);
         }
         drop(state);
-        self.wake.notify_all();
+        self.inner.wake.notify_all();
     }
 
     /// Queue a resize record.
     pub fn notify_resize(&self, width: i32, height: i32, msec: u32) {
-        let mut state = self.state.lock().expect("input hub lock");
+        let mut state = self.inner.state.lock().expect("input hub lock");
         push_mouse(&mut state.mouse, Plan9MouseRecord::resize(width, height, msec));
         drop(state);
-        self.wake.notify_all();
+        self.inner.wake.notify_all();
     }
 
     /// Pop one record, waiting up to `timeout` for one.
     pub fn wait_mouse(&self, timeout: Duration) -> Option<Plan9MouseRecord> {
-        let mut state = self.state.lock().expect("input hub lock");
+        let mut state = self.inner.state.lock().expect("input hub lock");
         if state.mouse.is_empty() {
-            let (next, _) = self.wake.wait_timeout(state, timeout).expect("input hub wait");
+            let (next, _) = self.inner.wake.wait_timeout(state, timeout).expect("input hub wait");
             state = next;
         }
         state.mouse.pop_front()
@@ -72,7 +82,7 @@ impl InputHub {
 
     /// Pop one record without blocking.
     pub fn pop_mouse(&self) -> Option<Plan9MouseRecord> {
-        self.state.lock().expect("input hub lock").mouse.pop_front()
+        self.inner.state.lock().expect("input hub lock").mouse.pop_front()
     }
 
     /// Encode and pop one 49-byte record into `out`.
@@ -91,36 +101,54 @@ impl InputHub {
     pub fn push_cons_rune(&self, rune: char) {
         let mut buf = [0u8; 4];
         let text = rune.encode_utf8(&mut buf);
-        let mut state = self.state.lock().expect("input hub lock");
-        for b in text.bytes() {
-            if state.cons.len() == MAX_QUEUED_CONS_BYTES {
-                state.cons.pop_front();
-            }
-            state.cons.push_back(b);
-        }
+        let mut state = self.inner.state.lock().expect("input hub lock");
+        push_bounded(&mut state.cons, text.bytes(), MAX_QUEUED_CONS_BYTES);
         drop(state);
-        self.wake.notify_all();
+        self.inner.wake.notify_all();
     }
 
     /// Append bytes to `/dev/cons`.
     pub fn push_cons_bytes(&self, bytes: &[u8]) {
-        let mut state = self.state.lock().expect("input hub lock");
-        for &b in bytes {
-            if state.cons.len() == MAX_QUEUED_CONS_BYTES {
-                state.cons.pop_front();
-            }
-            state.cons.push_back(b);
-        }
+        let mut state = self.inner.state.lock().expect("input hub lock");
+        push_bounded(&mut state.cons, bytes.iter().copied(), MAX_QUEUED_CONS_BYTES);
         drop(state);
-        self.wake.notify_all();
+        self.inner.wake.notify_all();
     }
 
     /// Read up to `out.len()` console bytes without blocking.
     pub fn read_cons(&self, out: &mut [u8]) -> usize {
-        let mut state = self.state.lock().expect("input hub lock");
+        let mut state = self.inner.state.lock().expect("input hub lock");
         let n = out.len().min(state.cons.len());
         for slot in out.iter_mut().take(n) {
             *slot = state.cons.pop_front().expect("counted");
+        }
+        n
+    }
+
+    /// Append one UTF-8 rune to `/dev/kbd`.
+    pub fn push_kbd_rune(&self, rune: char) {
+        let mut buf = [0u8; 4];
+        let text = rune.encode_utf8(&mut buf);
+        let mut state = self.inner.state.lock().expect("input hub lock");
+        push_bounded(&mut state.kbd, text.bytes(), MAX_QUEUED_KBD_BYTES);
+        drop(state);
+        self.inner.wake.notify_all();
+    }
+
+    /// Append bytes to `/dev/kbd`.
+    pub fn push_kbd_bytes(&self, bytes: &[u8]) {
+        let mut state = self.inner.state.lock().expect("input hub lock");
+        push_bounded(&mut state.kbd, bytes.iter().copied(), MAX_QUEUED_KBD_BYTES);
+        drop(state);
+        self.inner.wake.notify_all();
+    }
+
+    /// Read up to `out.len()` keyboard bytes without blocking.
+    pub fn read_kbd(&self, out: &mut [u8]) -> usize {
+        let mut state = self.inner.state.lock().expect("input hub lock");
+        let n = out.len().min(state.kbd.len());
+        for slot in out.iter_mut().take(n) {
+            *slot = state.kbd.pop_front().expect("counted");
         }
         n
     }
@@ -129,11 +157,11 @@ impl InputHub {
     pub fn write_consctl(&self, cmd: &str) -> Result<(), &'static str> {
         match cmd {
             "rawon" => {
-                self.state.lock().expect("input hub lock").raw_mode = true;
+                self.inner.state.lock().expect("input hub lock").raw_mode = true;
                 Ok(())
             }
             "rawoff" => {
-                self.state.lock().expect("input hub lock").raw_mode = false;
+                self.inner.state.lock().expect("input hub lock").raw_mode = false;
                 Ok(())
             }
             _ => Err("unknown consctl command"),
@@ -142,17 +170,31 @@ impl InputHub {
 
     /// Whether raw mode is on.
     pub fn raw_mode(&self) -> bool {
-        self.state.lock().expect("input hub lock").raw_mode
+        self.inner.state.lock().expect("input hub lock").raw_mode
     }
 
     /// The queued mouse record count.
     pub fn mouse_len(&self) -> usize {
-        self.state.lock().expect("input hub lock").mouse.len()
+        self.inner.state.lock().expect("input hub lock").mouse.len()
     }
 
     /// The queued console byte count.
     pub fn cons_len(&self) -> usize {
-        self.state.lock().expect("input hub lock").cons.len()
+        self.inner.state.lock().expect("input hub lock").cons.len()
+    }
+
+    /// The queued keyboard byte count.
+    pub fn kbd_len(&self) -> usize {
+        self.inner.state.lock().expect("input hub lock").kbd.len()
+    }
+}
+
+fn push_bounded(queue: &mut VecDeque<u8>, bytes: impl Iterator<Item = u8>, max: usize) {
+    for byte in bytes {
+        if queue.len() == max {
+            queue.pop_front();
+        }
+        queue.push_back(byte);
     }
 }
 
@@ -240,5 +282,20 @@ mod tests {
         assert_eq!(hub.read_mouse_49b(&mut out), PLAN9_MOUSE_PACKET_LEN);
         assert_eq!(out[0], b'r');
         assert_eq!(&out[1..13], b"        640 ");
+    }
+
+    #[test]
+    fn cloned_hubs_share_the_console_and_keyboard_queues() {
+        let producer = InputHub::new();
+        let consumer = producer.clone();
+        producer.push_cons_rune('é');
+        producer.push_kbd_rune('x');
+        assert_eq!(consumer.cons_len(), 2);
+        assert_eq!(consumer.kbd_len(), 1);
+        let mut out = [0u8; 4];
+        assert_eq!(consumer.read_cons(&mut out), 2);
+        assert_eq!(&out[..2], "é".as_bytes());
+        assert_eq!(consumer.read_kbd(&mut out), 1);
+        assert_eq!(&out[..1], b"x");
     }
 }
