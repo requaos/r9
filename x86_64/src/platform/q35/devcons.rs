@@ -11,6 +11,12 @@ use crate::uart16550::COM1;
 
 const SCR: u16 = 7;
 
+/// COM1's architectural ISA IRQ line.  The GSI it routes to is resolved
+/// through the MADT IntSrcOverride fold at arm time — never hardcoded
+/// (ioapic.rs's zero-hardcode rule).
+#[cfg(dev_exec)]
+const COM1_ISA_IRQ: u32 = 4;
+
 struct Uart16550 {
     port: u16,
 }
@@ -39,6 +45,10 @@ pub fn init() {
                 return Err("no 16550 at COM1");
             }
         }
+        // 16550A FIFO mode: 16-byte RX/TX.  Without this QEMU models an
+        // 8250 one-byte RBR and a TCG feed burst overruns it before the
+        // tick/IRQ can drain.
+        uart16550::enable_fifo(COM1);
         static CONS: SyncUnsafeCell<Uart16550> = SyncUnsafeCell::new(Uart16550 { port: COM1 });
         // SAFETY: set_uart runs once at platform init (boot context on
         // CPU 0, IRQs masked, before start_aps brings up any second CPU);
@@ -46,4 +56,17 @@ pub fn init() {
         // published &'static dyn Uart only ever reads it.
         Ok(unsafe { &mut *CONS.get() })
     });
+}
+
+/// Arm COM1's RX interrupt (dev_exec): IER.RDA first, then the IOAPIC
+/// RTE — whose unmask write is last, inside the pre-sti arming window.
+/// The ISA IRQ 4 source is folded through the MADT IntSrcOverride table
+/// (identity on q35 today) exactly as the PCI binds route their GSIs.
+/// The 16550 line is level-sensitive (qemu raises it while its FIFO
+/// holds bytes), so the RTE is armed level/active-high.
+#[cfg(dev_exec)]
+pub fn init_rx() {
+    uart16550::init_rx_irq(COM1);
+    let gsi = super::ioapic::override_applies(COM1_ISA_IRQ);
+    super::ioapic::enable(gsi, uart16550::COM1_VECTOR, true);
 }

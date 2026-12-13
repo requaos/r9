@@ -179,7 +179,7 @@ impl Ioapic {
     /// to (identity when no override covers it).  The per-override
     /// provenance lines (q35: intsrc ...) are already printed and gated
     /// by 13-04's fact block.
-    #[allow(dead_code)] // the bind's ISA-source routing helper (the 13-05 dev_ether bind)
+    #[allow(dead_code)] // reached through the module-level fold below (dev_exec's COM1 RX line)
     pub fn override_applies(&self, source_irq: u32) -> u32 {
         let _ = self.noverrides; // the count rides the array; see fold
         overrides_fold(&self.overrides, source_irq)
@@ -243,13 +243,13 @@ pub fn init() {
 
 /// Program the GSI's redirection-table entry: vector | fixed delivery |
 /// level-or-edge trigger, destination cpu0 (physical, the BSP — the
-/// gicv2 ITARGETSR-cpu0 analog).  Boot context ONLY, from the bind
-/// inside the pre-sti window: the entry is configured masked, then the
-/// UNMASK write lands LAST so the line never goes live half-programmed
-/// (gicv2's trigger-before-enable discipline, and the Phase-3 rule that
-/// no interrupt may be deliverable before its handler exists — the trap
-/// dispatch arm guards on the published vector).
-#[allow(dead_code)] // the bind inside the pre-sti window is the first caller the 13-05 dev_ether bind (idle q35 leaves it unlinked)
+/// gicv2 ITARGETSR-cpu0 analog).  Boot context ONLY, from the bind or
+/// the COM1 RX arming inside the pre-sti window: the entry is configured
+/// masked, then the UNMASK write lands LAST so the line never goes live
+/// half-programmed (gicv2's trigger-before-enable discipline, and the
+/// Phase-3 rule that no interrupt may be deliverable before its handler
+/// exists — the trap dispatch arm guards on the published vector).
+#[allow(dead_code)] // callers are the dev_ether/dev_sd binds and dev_exec's COM1 RX init (idle q35 leaves them unlinked)
 pub fn enable(gsi: u32, vector: u8, level: bool) {
     with(|io| {
         let Some(idx) = io.rte_index(gsi) else {
@@ -280,6 +280,21 @@ fn with(f: impl FnOnce(&Ioapic)) {
     // the arming window (IF=0), read lock-free thereafter.
     if let Some(io) = (unsafe { &*IOAPIC.get() }).as_ref() {
         f(io);
+    }
+}
+
+/// Fold an ISA-source IRQ through the published MADT IntSrcOverride table
+/// (identity when no override covers it, or before the IOAPIC was
+/// published — the caller's `enable` then no-ops loudly at init).  This
+/// is the zero-hardcode route the COM1 RX line uses: ISA IRQ 4 becomes
+/// its MADT-declared GSI, never a baked 4.
+#[cfg(dev_exec)]
+pub fn override_applies(source_irq: u32) -> u32 {
+    // SAFETY: IOAPIC's write-once discipline — published at init inside
+    // the arming window (IF=0), read lock-free thereafter.
+    match (unsafe { &*IOAPIC.get() }).as_ref() {
+        Some(io) => io.override_applies(source_irq),
+        None => source_irq,
     }
 }
 

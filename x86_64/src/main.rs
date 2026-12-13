@@ -341,6 +341,12 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
     // land inside this window, before sti.
     platform::q35::ioapic::init();
 
+    // COM1's RX line (dev_exec): IER.RDA plus the MADT-folded GSI 4 RTE,
+    // unmasked last in this pre-sti window.  The tick poll remains the
+    // backup; the IRQ path drains on every received byte.
+    #[cfg(dev_exec)]
+    platform::q35::devcons::init_rx();
+
     // The NIC bind (D-01a's bound step, cfg(dev_ether) — the aarch64
     // main9 window shape): the whole virtio-net bring-up — BAR
     // sizing/assignment, the modern-only negotiation, queue bring-up,
