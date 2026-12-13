@@ -65,8 +65,9 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/brkprobe"
-source = "harvey"
-from = "build/aarch64/out/brkprobe"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/brkprobe"
 mode = "0755"
 
 # Plan 11-02 (CLI-04): Harvey's cat replaced by the Rust one — the status
@@ -80,8 +81,9 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/cexecprobe"
-source = "harvey"
-from = "build/aarch64/out/cexecprobe"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/cexecprobe"
 mode = "0755"
 
 # Plan 11-05 (D-07, CLI-02): clitest — the live bind checks in a private
@@ -101,8 +103,9 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/cpuprobe"
-source = "harvey"
-from = "build/aarch64/out/cpuprobe"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/cpuprobe"
 mode = "0755"
 
 [[file]]
@@ -130,14 +133,16 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/forkstress"
-source = "harvey"
-from = "build/aarch64/out/forkstress"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/forkstress"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/fpprobe"
-source = "harvey"
-from = "build/aarch64/out/fpprobe"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/fpprobe"
 mode = "0755"
 
 [[file]]
@@ -260,8 +265,9 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hdisktest"
-source = "harvey"
-from = "build/aarch64/out/hdisktest"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/hdisktest"
 mode = "0755"
 
 [[file]]
@@ -488,8 +494,9 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/htdraw"
-source = "harvey"
-from = "build/aarch64/out/htdraw"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/htdraw"
 mode = "0755"
 
 [[file]]
@@ -621,8 +628,9 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/netblast"
-source = "harvey"
-from = "build/aarch64/out/netblast"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/netblast"
 mode = "0755"
 
 # Phase 12 (RETIRE-02): Harvey's ps replaced by coreutils.
@@ -654,14 +662,16 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/rcloseprobe"
-source = "harvey"
-from = "build/aarch64/out/rcloseprobe"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/rcloseprobe"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/rfdprobe"
-source = "harvey"
-from = "build/aarch64/out/rfdprobe"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/rfdprobe"
 mode = "0755"
 
 [[file]]
@@ -680,26 +690,30 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/sslprobe"
-source = "harvey"
-from = "build/aarch64/out/sslprobe"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/sslprobe"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/stacksmoke"
-source = "harvey"
-from = "build/aarch64/out/stacksmoke"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/stacksmoke"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/tcpblast"
-source = "harvey"
-from = "build/aarch64/out/tcpblast"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/tcpblast"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/tcpecho"
-source = "harvey"
-from = "build/aarch64/out/tcpecho"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/tcpecho"
 mode = "0755"
 
 [[file]]
