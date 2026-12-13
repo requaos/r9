@@ -3,9 +3,9 @@
 # /lib/churn-cats.rc fixture that rides the skeleton.
 #
 # Derived from the reference bake's churn.members by `cargo xtask image
-# --emit-manifest`; every file maps to the tree file with the same
-# sha256, so every entry is source = "harvey".  No unresolved marker
-# remains.
+# --emit-manifest`.  Phase 12 (RETIRE-02) replaces the Harvey test/dc
+# tools (coreutils), churncats (gateprobes), and the boot chain (init,
+# boot, paqfs) with the landed Rust binaries.
 
 schema = 1
 arch = "amd64"
@@ -44,16 +44,21 @@ from = "target/std/x86_64/cat.elf"
 replaces = "amd64/bin/cat"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's churncats replaced by the Rust gateprobes
+# binary; argv[0] is `churncats`, the probe it runs.
 [[file]]
 path = "/amd64/bin/churncats"
-source = "harvey"
-from = "build/x86_64/smoke-out/churncats"
+source = "rust"
+from = "target/std/x86_64/gateprobes.elf"
+replaces = "build/x86_64/smoke-out/churncats"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's dc replaced by coreutils.
 [[file]]
 path = "/amd64/bin/dc"
-source = "harvey"
-from = "amd64/bin/dc"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+replaces = "amd64/bin/dc"
 mode = "0755"
 
 # Plan 11-03 (CLI-05): Harvey's echo replaced by the Rust one — the core
@@ -74,10 +79,12 @@ from = "target/std/x86_64/ls.elf"
 replaces = "amd64/bin/ls"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's ps replaced by coreutils.
 [[file]]
 path = "/amd64/bin/ps"
-source = "harvey"
-from = "amd64/bin/ps"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+replaces = "amd64/bin/ps"
 mode = "0755"
 
 [[file]]
@@ -87,16 +94,20 @@ from = "target/std/x86_64/rc.elf"
 replaces = "amd64/bin/rc"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's test replaced by coreutils.
 [[file]]
 path = "/amd64/bin/test"
-source = "harvey"
-from = "amd64/bin/test"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+replaces = "amd64/bin/test"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's init replaced by the Rust one.
 [[file]]
 path = "/amd64/init"
-source = "harvey"
-from = "amd64/init"
+source = "rust"
+from = "target/std/x86_64/init.elf"
+replaces = "amd64/init"
 mode = "0755"
 
 [[dir]]
@@ -114,16 +125,23 @@ mode = "0755"
 [[dir]]
 path = "/boot"
 
+# Phase 12 (RETIRE-02): Harvey's boot replaced by the Rust one — the
+# embed method's pipe to /boot/paqfs over /rootfs.img, the device binds,
+# settime, swap and the exec of /<objtype>/init.
 [[file]]
 path = "/boot/boot"
-source = "harvey"
-from = "build/x86_64/out/boot"
+source = "rust"
+from = "target/std/x86_64/boot.elf"
+replaces = "build/x86_64/out/boot"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's paqfs replaced by the Rust 9P2000 server
+# boot spawns with -iv.
 [[file]]
 path = "/boot/paqfs"
-source = "harvey"
-from = "amd64/bin/paqfs"
+source = "rust"
+from = "target/std/x86_64/paqfs.elf"
+replaces = "amd64/bin/paqfs"
 mode = "0755"
 
 [[dir]]
