@@ -1,5 +1,6 @@
 /target
 /result
+/.direnv/
 /graphify-out/
 
 # Standalone userland example builds (testuser uses the root target).
