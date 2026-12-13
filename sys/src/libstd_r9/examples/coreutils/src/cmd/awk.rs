@@ -136,7 +136,7 @@ fn lex(source: &str) -> Result<Vec<Token>, String> {
         let three: String = characters[index..(index + 3).min(characters.len())].iter().collect();
         if [
             "+=", "-=", "*=", "/=", "%=", "^=", "==", "!=", "<=", ">=", "&&", "||", "++", "--",
-            "!~", "**",
+            "!~", "**", ">>",
         ]
         .contains(&pair.as_str())
         {
@@ -155,7 +155,7 @@ fn lex(source: &str) -> Result<Vec<Token>, String> {
             previous = Previous::Operator;
             continue;
         }
-        if "{}()[],;+-*/%^!<>=~?:$".contains(character) {
+        if "{}()[],;+-*/%^!<>=~?:$|".contains(character) {
             match character {
                 '(' | '[' => depth += 1,
                 ')' | ']' => depth = depth.saturating_sub(1),
@@ -198,10 +198,19 @@ enum Expr {
     In(String, Box<Expr>),
 }
 
+/// Where a `print` writes: the default output, a file (created or
+/// appended to), or a command's standard input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Redirect {
+    Write,
+    Append,
+    Pipe,
+}
+
 #[derive(Clone, Debug)]
 enum Statement {
     Expression(Expr),
-    Print(Vec<Expr>, bool),
+    Print(Vec<Expr>, bool, Option<(Redirect, Box<Expr>)>),
     If(Expr, Box<Statement>, Option<Box<Statement>>),
     While(Expr, Box<Statement>),
     DoWhile(Box<Statement>, Expr),
@@ -237,10 +246,19 @@ struct Program {
 struct Parser {
     tokens: Vec<Token>,
     index: usize,
+    /// One past the last token an expression may read: a `print` stops
+    /// its operands where its redirection begins.
+    limit: usize,
 }
+
+/// What `peek` answers past [`Parser::limit`].
+static END: Token = Token::End;
 
 impl Parser {
     fn peek(&self) -> &Token {
+        if self.index >= self.limit {
+            return &END;
+        }
         &self.tokens[self.index]
     }
 
@@ -258,8 +276,33 @@ impl Parser {
         }
     }
 
-    fn accepting(&mut self, expected: &str) -> bool {
-        if matches!(self.peek(), Token::Symbol(symbol) if symbol == expected) {
+    /// Where a `print`'s output redirection begins, if it has one: the
+    /// first `>`, `>>` or `|` outside parentheses and brackets, so
+    /// `print (a > b)` is a comparison and `print a > "f"` a redirect.
+    fn redirection_at(&self) -> Option<usize> {
+        let mut depth = 0i32;
+        let mut at = self.index;
+        while let Some(token) = self.tokens.get(at) {
+            match token {
+                Token::End | Token::Newline => return None,
+                Token::Symbol(symbol) if symbol == ";" || symbol == "}" || symbol == "{" => {
+                    return None;
+                }
+                Token::Symbol(symbol) if symbol == "(" || symbol == "[" => depth += 1,
+                Token::Symbol(symbol) if symbol == ")" || symbol == "]" => depth -= 1,
+                Token::Symbol(symbol)
+                    if depth == 0 && (symbol == ">" || symbol == ">>" || symbol == "|") =>
+                {
+                    return Some(at);
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+        None
+    }
+
+    fn accepting(&mut self, expected: &str) -> bool {        if matches!(self.peek(), Token::Symbol(symbol) if symbol == expected) {
             self.index += 1;
             true
         } else {
@@ -424,6 +467,11 @@ impl Parser {
                 "print" | "printf" => {
                     self.next();
                     let printf = keyword == "printf";
+                    let redirect_at = self.redirection_at();
+                    let saved = self.limit;
+                    if let Some(at) = redirect_at {
+                        self.limit = at;
+                    }
                     let mut items = Vec::new();
                     loop {
                         if matches!(self.peek(), Token::Newline | Token::End)
@@ -436,7 +484,23 @@ impl Parser {
                             break;
                         }
                     }
-                    return Ok(Statement::Print(items, printf));
+                    self.limit = saved;
+                    let redirect = match redirect_at {
+                        Some(at) => {
+                            self.index = at;
+                            let kind = match self.next() {
+                                Token::Symbol(symbol) if symbol == ">" => Redirect::Write,
+                                Token::Symbol(symbol) if symbol == ">>" => Redirect::Append,
+                                Token::Symbol(symbol) if symbol == "|" => Redirect::Pipe,
+                                other => {
+                                    return Err(format!("expected a redirection, saw {other:?}"));
+                                }
+                            };
+                            Some((kind, Box::new(self.expression()?)))
+                        }
+                        None => None,
+                    };
+                    return Ok(Statement::Print(items, printf, redirect));
                 }
                 "next" => {
                     self.next();
@@ -445,7 +509,7 @@ impl Parser {
                 "exit" => {
                     self.next();
                     let value = if matches!(self.peek(), Token::Newline | Token::End)
-                        || matches!(self.peek(), Token::Symbol(symbol) if symbol == ";")
+                        || matches!(self.peek(), Token::Symbol(symbol) if symbol == ";" || symbol == "}")
                     {
                         None
                     } else {
@@ -811,8 +875,39 @@ struct Interpreter<'a> {
     fnr: i64,
     filename: String,
     ranges: Vec<bool>,
+    sinks: HashMap<String, Sink>,
     out: &'a mut dyn Write,
     exit_requested: bool,
+}
+
+/// A redirection's other end, kept open for the program's life.
+enum Sink {
+    File(std::fs::File),
+    Pipe(std::process::Child),
+}
+
+impl Sink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        match self {
+            Sink::File(file) => file.write_all(bytes),
+            Sink::Pipe(child) => match child.stdin.as_mut() {
+                Some(stdin) => stdin.write_all(bytes),
+                None => Ok(()),
+            },
+        }
+    }
+
+    fn close(self) {
+        match self {
+            Sink::File(mut file) => {
+                let _ = file.flush();
+            }
+            Sink::Pipe(mut child) => {
+                drop(child.stdin.take());
+                let _ = child.wait();
+            }
+        }
+    }
 }
 
 impl Interpreter<'_> {
@@ -1203,29 +1298,76 @@ impl Interpreter<'_> {
         }
     }
 
+    fn emit(&mut self, kind: Redirect, name: &str, text: &str) -> Result<(), String> {
+        if !self.sinks.contains_key(name) {
+            let opened = match kind {
+                Redirect::Write => {
+                    std::fs::File::create(name).map(Sink::File)
+                }
+                Redirect::Append => std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(name)
+                    .map(Sink::File),
+                Redirect::Pipe => std::process::Command::new("rc")
+                    .arg("-c")
+                    .arg(name)
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()
+                    .map(Sink::Pipe),
+            };
+            match opened {
+                Ok(sink) => {
+                    self.sinks.insert(name.to_string(), sink);
+                }
+                Err(error) => return Err(format!("can't open {name}: {error}")),
+            }
+        }
+        let sink = self.sinks.get_mut(name).expect("the sink was just inserted");
+        sink.write(text.as_bytes()).map_err(|error| format!("can't write {name}: {error}"))
+    }
+
+    /// Flush every redirection and wait for each command a `|` started.
+    fn finish(&mut self) {
+        for (_, sink) in std::mem::take(&mut self.sinks) {
+            sink.close();
+        }
+    }
+
     fn execute(&mut self, statement: &Statement) -> Result<Flow, String> {
         match statement {
             Statement::Expression(expression) => {
                 self.evaluate(expression)?;
                 Ok(Flow::Normal)
             }
-            Statement::Print(items, printf) => {
+            Statement::Print(items, printf, redirect) => {
                 let values =
                     items.iter().map(|item| self.evaluate(item)).collect::<Result<Vec<_>, _>>()?;
-                if *printf {
+                let text = if *printf {
                     let format = values.first().map(Value::text).unwrap_or_default();
-                    let _ = write!(self.out, "{}", format_values(&format, &values[1..]));
+                    format_values(&format, &values[1..])
                 } else {
                     let separator = self.variable("OFS").text();
                     let ending = self.variable("ORS").text();
-                    let text = if values.is_empty() {
-                        self.record.clone()
+                    if values.is_empty() {
+                        format!("{}{ending}", self.record)
                     } else {
-                        values.iter().map(Value::text).collect::<Vec<_>>().join(&separator)
-                    };
-                    let _ = write!(self.out, "{text}{ending}");
+                        let joined =
+                            values.iter().map(Value::text).collect::<Vec<_>>().join(&separator);
+                        format!("{joined}{ending}")
+                    }
+                };
+                match redirect {
+                    None => {
+                        let _ = self.out.write_all(text.as_bytes());
+                        Ok(Flow::Normal)
+                    }
+                    Some((kind, target)) => {
+                        let name = self.evaluate(target)?.text();
+                        self.emit(*kind, &name, &text)?;
+                        Ok(Flow::Normal)
+                    }
                 }
-                Ok(Flow::Normal)
             }
             Statement::If(condition, then, otherwise) => {
                 let condition = self.evaluate(condition)?;
@@ -1560,13 +1702,20 @@ pub fn run(args: &[String], stdin: &mut dyn Read, out: &mut dyn Write, err: &mut
             }
         }
     };
+    let read_records = match reads_input(&source) {
+        Ok(reads) => reads,
+        Err(error) => {
+            let _ = writeln!(err, "awk: {error}");
+            return 1;
+        }
+    };
     let mut input = String::new();
-    if names.is_empty() {
+    if read_records && names.is_empty() {
         if let Err(error) = stdin.read_to_string(&mut input) {
             let _ = writeln!(err, "awk: {error}");
             return 1;
         }
-    } else {
+    } else if read_records {
         for name in &names {
             match std::fs::read_to_string(name) {
                 Ok(text) => {
@@ -1591,15 +1740,24 @@ pub fn run(args: &[String], stdin: &mut dyn Read, out: &mut dyn Write, err: &mut
     }
 }
 
+/// Whether the program reads records at all: a main rule, or an `END`
+/// action that counts them.  A `BEGIN`-only program leaves its input
+/// unread (POSIX), so `awk 'BEGIN{…}'` at a terminal does not wait for one.
+pub fn reads_input(source: &str) -> Result<bool, String> {
+    let tokens = lex(source)?;
+    let mut parser = Parser { tokens, index: 0, limit: usize::MAX };
+    let program = parser.program()?;
+    Ok(!program.rules.is_empty() || !program.end.is_empty())
+}
+
 pub fn execute(
     source: &str,
     separator: Option<char>,
     assignments: &[(String, String)],
     input: &str,
     out: &mut dyn Write,
-) -> Result<(), String> {
-    let tokens = lex(source)?;
-    let mut parser = Parser { tokens, index: 0 };
+) -> Result<(), String> {    let tokens = lex(source)?;
+    let mut parser = Parser { tokens, index: 0, limit: usize::MAX };
     let program = parser.program()?;
     let mut interpreter = Interpreter {
         variables: HashMap::new(),
@@ -1610,6 +1768,7 @@ pub fn execute(
         fnr: 0,
         filename: String::new(),
         ranges: vec![false; program.rules.len()],
+        sinks: HashMap::new(),
         out,
         exit_requested: false,
     };
@@ -1647,6 +1806,7 @@ pub fn execute(
             break;
         }
     }
+    interpreter.finish();
     let _ = out.flush();
     Ok(())
 }
@@ -1661,6 +1821,38 @@ mod tests {
         String::from_utf8(out).unwrap()
     }
 
+    /// A `BEGIN`-only program never reads its input, so the float canary's
+    /// `awk 'BEGIN{printf …}'` at a terminal answers and exits instead of
+    /// waiting for a line (boot-r9-tier1's float-d01 stage).
+    #[test]
+    fn a_begin_only_program_does_not_read_stdin() {
+        struct Unread;
+        impl std::io::Read for Unread {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("awk read a stdin a BEGIN-only program must not"))
+            }
+        }
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &["BEGIN{printf \"%.3f\\n\", 1.0/3.0}".to_string()],
+            &mut Unread,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        assert_eq!(String::from_utf8(out).unwrap(), "0.333\n");
+    }
+
+    /// The record-reading programs still say so — `END` counts them.
+    #[test]
+    fn the_record_readers_are_known() {
+        assert!(!reads_input("BEGIN { print 1 }").unwrap());
+        assert!(reads_input("{ print }").unwrap());
+        assert!(reads_input("END { print NR }").unwrap());
+        assert!(reads_input("BEGIN { n = 0 } { n++ }").unwrap());
+    }
+
     fn awk_fs(program: &str, separator: char, input: &str) -> String {
         let mut out = Vec::new();
         execute(program, Some(separator), &[], input, &mut out).unwrap();
@@ -1668,8 +1860,7 @@ mod tests {
     }
 
     #[test]
-    fn fields_and_default_action() {
-        assert_eq!(awk("{ print $1 }", "a b\nc d\n"), "a\nc\n");
+    fn fields_and_default_action() {        assert_eq!(awk("{ print $1 }", "a b\nc d\n"), "a\nc\n");
         assert_eq!(awk("{ print $0 }", "a b\n"), "a b\n");
         assert_eq!(awk("{ print NF, $2 }", "a b c\n"), "3 b\n");
         assert_eq!(awk("1", "x\ny\n"), "x\ny\n");

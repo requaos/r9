@@ -44,7 +44,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     }
     let mut failed = false;
     for name in &names {
-        if let Err(error) = walk(name, all, summary, bytes, human, block, out) {
+        if let Err(error) = walk(name, all, summary, bytes, human, block, out, true) {
             let _ = writeln!(err, "du: {name}: {error}");
             failed = true;
         }
@@ -52,6 +52,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     if failed { 1 } else { 0 }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk(
     path: &str,
     all: bool,
@@ -60,6 +61,7 @@ fn walk(
     human: bool,
     block: u64,
     out: &mut dyn Write,
+    top: bool,
 ) -> Result<u64, String> {
     let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
     let total = if metadata.is_dir() {
@@ -69,7 +71,7 @@ fn walk(
             let entry = entry.map_err(|error| error.to_string())?;
             let child = entry.path();
             let child_name = child.to_string_lossy();
-            let size = walk(&child_name, all, false, bytes, human, block, out)?;
+            let size = walk(&child_name, all, summary, bytes, human, block, out, false)?;
             total += size;
         }
         if !summary {
@@ -77,7 +79,8 @@ fn walk(
         }
         total
     } else {
-        if all && !summary {
+        // Plan 9's du reports a named file, and every file under -a.
+        if all || top {
             report(metadata.len(), path, bytes, human, block, out);
         }
         metadata.len()
@@ -108,6 +111,18 @@ fn human_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_named_file_is_reported() {
+        let dir = crate::text::scratch("du-file");
+        std::fs::write(dir.join("one"), vec![b'x'; 2048]).unwrap();
+        let mut out = Vec::new();
+        let args = vec![dir.join("one").to_string_lossy().into_owned()];
+        assert_eq!(run(&args, &mut out, &mut Vec::new()), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text, format!("2\t{}\n", args[0]));
+        crate::text::remove_scratch(&dir);
+    }
 
     #[test]
     fn a_tree_is_summed_in_blocks() {

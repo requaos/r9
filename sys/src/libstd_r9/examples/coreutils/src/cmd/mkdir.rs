@@ -11,7 +11,7 @@ use crate::text;
 
 pub fn run(args: &[String], err: &mut dyn Write) -> i32 {
     let mut parents = false;
-    let mut mode = 0o777;
+    let mut mode: Option<u32> = None;
     let mut operands = Vec::new();
     let mut options = true;
     let mut index = 0;
@@ -41,7 +41,7 @@ pub fn run(args: &[String], err: &mut dyn Write) -> i32 {
                         };
                         match text::parse_mode(&value) {
                             Some(parsed) => {
-                                mode = parsed;
+                                mode = Some(parsed);
                                 at = letters.len();
                                 continue;
                             }
@@ -77,14 +77,19 @@ pub fn run(args: &[String], err: &mut dyn Write) -> i32 {
     if failed { 1 } else { 0 }
 }
 
-fn make(path: &Path, parents: bool, mode: u32) -> std::io::Result<()> {
+fn make(path: &Path, parents: bool, mode: Option<u32>) -> std::io::Result<()> {
     let existed = fs::metadata(path).is_ok_and(|meta| meta.is_dir());
     if parents {
         fs::create_dir_all(path)?;
     } else {
         fs::create_dir(path)?;
     }
-    if !existed {
+    // A bare `mkdir` creates with the server's own mode and leaves it
+    // alone: only `-m` asks for a wstat, which some mounted servers
+    // (ramfs through devmnt) do not implement.
+    if let Some(mode) = mode
+        && !existed
+    {
         text::set_permission_mode(path, mode)?;
     }
     Ok(())
