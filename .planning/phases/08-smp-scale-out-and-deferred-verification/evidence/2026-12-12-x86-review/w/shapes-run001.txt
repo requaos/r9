@@ -1,0 +1,13 @@
+# the most repeated line shapes of the committed-shape leg's -smp 8 run 001 (digits and hex letters folded to N), with their counts; 10473555 lines
+10472814	sNhN: switNh N->N
+533	tNpNlNst: rounN N ok
+31	NxN: rNlNsing N NttNhN sNgmNnt(s), kNping N
+29	NhurngNtN: hNp Nxit N N
+23	proNss N NxitN: ""
+8	Nvmnt: sNrvNr Nrror: NilN NoNs not Nxist
+7	smp: Npu N onlinN (NpiN NxN)
+7	qN: mNmory NxN..NxN (NxN) rNsNrvN
+7	lNpiN: Np N onlinN-rNy (moN XNpiN)
+7	
+6	proNss N NxitN: "|"
+5	qN: intsrN Nus N sourN N -> gsi N NlNgs NxN

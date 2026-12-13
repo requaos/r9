@@ -1,0 +1,93 @@
+ns per call                     after med         lo         hi   before med         lo         hi      delta      pct
+nsec                                   82         82         82           83         82         83         -1    -1.2%
+fork_exit_await                    717100     711572     729209       721855     709793     722950      -4755    -0.7%
+pwrite_100                            753        748        758          751        749        765         +2    +0.3%
+pwrite_4k                             763        762        769          762        760        763         +1    +0.1%
+pwrite_12k                            970        964        970          960        958        960        +10    +1.0%
+pread_12k                           25069      24872      25090        25062      24960      25066         +7    +0.0%
+touch_shared round=1                 1445       1423       1581         1541       1463       1588        -96    -6.2%
+touch_shared round=2                 1470       1397       1488         1453       1416       1485        +17    +1.2%
+pwrite_100_shared                    1083       1080       1085         1105       1102       1106        -22    -2.0%
+touch_private round=1                2733       2676       2799         2745       2664       2828        -12    -0.4%
+touch_private round=2                2389       2301       2395         2382       2335       2554         +7    +0.3%
+attach_detach                        2423       2416       2441         2445       2434       2476        -22    -0.9%
+attach_detach_shared                 5186       5109       5272         5358       5329       5394       -172    -3.2%
+
+   nsec                       after  boot 1: 82 83 82
+   nsec                       after  boot 2: 82 82 83
+   nsec                       after  boot 3: 82 83 82
+   nsec                       before boot 1: 82 82 83
+   nsec                       before boot 2: 82 83 83
+   nsec                       before boot 3: 83 83 82
+   fork_exit_await            after  boot 1: 672762 733578 717100
+   fork_exit_await            after  boot 2: 669325 740493 729209
+   fork_exit_await            after  boot 3: 677053 711572 720576
+   fork_exit_await            before boot 1: 671073 724314 722950
+   fork_exit_await            before boot 2: 676960 722122 721855
+   fork_exit_await            before boot 3: 656687 709793 729329
+   pwrite_100                 after  boot 1: 766 748 750
+   pwrite_100                 after  boot 2: 762 748 747
+   pwrite_100                 after  boot 3: 760 758 753
+   pwrite_100                 before boot 1: 750 741 763
+   pwrite_100                 before boot 2: 754 765 765
+   pwrite_100                 before boot 3: 751 749 749
+   pwrite_4k                  after  boot 1: 770 760 763
+   pwrite_4k                  after  boot 2: 763 761 762
+   pwrite_4k                  after  boot 3: 769 765 770
+   pwrite_4k                  before boot 1: 763 764 763
+   pwrite_4k                  before boot 2: 757 765 762
+   pwrite_4k                  before boot 3: 761 760 754
+   pwrite_12k                 after  boot 1: 970 971 970
+   pwrite_12k                 after  boot 2: 964 966 954
+   pwrite_12k                 after  boot 3: 972 961 970
+   pwrite_12k                 before boot 1: 960 960 951
+   pwrite_12k                 before boot 2: 960 958 966
+   pwrite_12k                 before boot 3: 958 963 958
+   pread_12k                  after  boot 1: 25653 24872 24781
+   pread_12k                  after  boot 2: 25554 24909 24938
+   pread_12k                  after  boot 3: 25090 25069 25133
+   pread_12k                  before boot 1: 25085 25062 24886
+   pread_12k                  before boot 2: 24960 25090 24929
+   pread_12k                  before boot 3: 25127 25066 24904
+   touch_shared round=1       after  boot 1: 1238 1581 1601
+   touch_shared round=1       after  boot 2: 1270 1530 1445
+   touch_shared round=1       after  boot 3: 1174 1423 1561
+   touch_shared round=1       before boot 1: 1642 1588 1541
+   touch_shared round=1       before boot 2: 1272 1489 1463
+   touch_shared round=1       before boot 3: 1214 1546 1548
+   touch_shared round=2       after  boot 1: 1488 1390 1649
+   touch_shared round=2       after  boot 2: 1554 1470 1415
+   touch_shared round=2       after  boot 3: 1551 1343 1397
+   touch_shared round=2       before boot 1: 1537 1485 1391
+   touch_shared round=2       before boot 2: 1417 1496 1453
+   touch_shared round=2       before boot 3: 1415 1416 1473
+   pwrite_100_shared          after  boot 1: 1104 1080 1079
+   pwrite_100_shared          after  boot 2: 1083 1083 1081
+   pwrite_100_shared          after  boot 3: 1085 1085 1089
+   pwrite_100_shared          before boot 1: 1111 1106 1094
+   pwrite_100_shared          before boot 2: 1095 1105 1113
+   pwrite_100_shared          before boot 3: 1108 1102 1098
+   touch_private round=1      after  boot 1: 2962 2793 2799
+   touch_private round=1      after  boot 2: 2791 2733 2624
+   touch_private round=1      after  boot 3: 2676 2628 2730
+   touch_private round=1      before boot 1: 4225 2769 2828
+   touch_private round=1      before boot 2: 2664 2613 2717
+   touch_private round=1      before boot 3: 2648 2745 2943
+   touch_private round=2      after  boot 1: 2389 2377 2609
+   touch_private round=2      after  boot 2: 2330 2675 2395
+   touch_private round=2      after  boot 3: 2246 2301 2533
+   touch_private round=2      before boot 1: 2320 2382 2335
+   touch_private round=2      before boot 2: 2236 2493 2382
+   touch_private round=2      before boot 3: 2214 2554 2629
+   attach_detach              after  boot 1: 2424 2423 2363
+   attach_detach              after  boot 2: 2441 2467 2407
+   attach_detach              after  boot 3: 2416 2362 2471
+   attach_detach              before boot 1: 2476 2526 2423
+   attach_detach              before boot 2: 2394 2477 2434
+   attach_detach              before boot 3: 2430 2470 2445
+   attach_detach_shared       after  boot 1: 5271 5186 5179
+   attach_detach_shared       after  boot 2: 4953 5168 5109
+   attach_detach_shared       after  boot 3: 5306 5272 5217
+   attach_detach_shared       before boot 1: 5359 5323 5329
+   attach_detach_shared       before boot 2: 5368 5401 5394
+   attach_detach_shared       before boot 3: 5358 5335 5351

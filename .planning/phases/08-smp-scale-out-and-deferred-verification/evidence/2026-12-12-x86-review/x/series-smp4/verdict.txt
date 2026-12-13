@@ -1,0 +1,1 @@
+CLEAN 25/25 (-smp 4) — every run ALL STAGES PASS

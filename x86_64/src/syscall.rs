@@ -366,33 +366,82 @@ pub(crate) fn copy_exec_args(
 /// The fd is held by a transient OP-REFERENCE (fd_op_ref/fd_op_done):
 /// the slot keeps its chan across a blocking write, so a shared-group
 /// sibling's concurrent op on the same fd never sees an emptied slot.
-/// The most bytes one pread/pwrite pins across a call: 64 pages.  The
-/// pin set is bounded even when a caller (std's `fs::read`) offers a
-/// multi-megabyte buffer; Plan 9's short read/write is the caller's
-/// loop.  Message-sized I/O (9P's msize, pipes' queues) is far below it.
+/// The most bytes one pread/pwrite window pins: 64 pages.  The pin set is
+/// bounded even when a caller (std's `fs::read`) offers a multi-megabyte
+/// buffer; a seekable request walks such a buffer in these windows below.
+/// Message-sized I/O (9P's msize, pipes' queues) is far below it.
 const MAX_IO_PIN: u64 = 256 * 1024;
+
+/// A seekable device's one-call bound, or `None` for a streaming one: a
+/// block write of 3 MiB still reports devsd's own 2 MiB clip (sdtest's
+/// one-call contract), while a file read walks to its end.  Streaming
+/// devices keep the single bounded window — Plan 9's short read/write is
+/// the caller's loop.
+fn seekable_limit(dev: usize, n: u64) -> Option<u64> {
+    match dev {
+        DEV_ROOT => Some(n),
+        DEV_SD => Some(n.min(port::devsd::SDMAXIO as u64)),
+        _ => None,
+    }
+}
+
+/// Walk one seekable request in MAX_IO_PIN windows, `io(at, want)` pinning
+/// and unpinning each.  A short window, EOF or an error after progress
+/// ends the walk with the bytes moved (Plan 9's short count); a first
+/// window's error is the syscall's.
+fn io_windows(
+    limit: u64,
+    mut io: impl FnMut(u64, u64) -> Result<usize, &'static str>,
+) -> Result<u64, &'static str> {
+    let mut done = 0u64;
+    while done < limit {
+        let want = (limit - done).min(MAX_IO_PIN);
+        match io(done, want) {
+            Ok(0) => break,
+            Ok(n) => {
+                let got = (n as u64).min(want);
+                done += got;
+                if got < want {
+                    break;
+                }
+            }
+            Err(e) if done == 0 => return Err(e),
+            Err(_) => break,
+        }
+    }
+    Ok(done)
+}
+
+/// A window's offset on a seekable chan: u64::MAX is the streaming offset
+/// (the device advances it a window at a time).
+fn window_offset(off: u64, at: u64) -> u64 {
+    if off == u64::MAX {
+        off
+    } else {
+        off.wrapping_add(at)
+    }
+}
 
 fn sys_pwrite(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 4) else {
         return err(proc, "pwrite: bad argument block");
     };
-    let (fd, buf, n, off) = (
-        args[0] & 0xffff_ffff,
-        args[1],
-        (args[2] & 0xffff_ffff).min(MAX_IO_PIN),
-        args[3],
-    ); // fd/n are ints
-    let src = match UserSlice::new(proc, buf, n) {
-        Ok(s) => s,
-        Err(_) => return err(proc, "pwrite: bad user buffer"),
-    };
+    let (fd, buf, n, off) = (args[0] & 0xffff_ffff, args[1], args[2] & 0xffff_ffff, args[3]); // fd/n are ints
     let Some(mut chan) = proc.fd_op_ref(fd) else {
         return err(proc, "pwrite: bad fd");
     };
-    let result = if chan.dev == DEV_CAP {
+    if chan.dev == DEV_CAP {
         // devcap's write carries a FORMATTED error variant (the donor's
         // "invalid capability %s@%s"), so its arm completes the syscall
         // here; every other device rides port::namec::pwrite.
+        let n = n.min(MAX_IO_PIN);
+        let src = match UserSlice::new(proc, buf, n) {
+            Ok(s) => s,
+            Err(_) => {
+                proc.fd_op_done(fd, chan);
+                return err(proc, "pwrite: bad user buffer");
+            }
+        };
         let r = port::devcap::write(&mut chan, src.as_slice());
         proc.fd_op_done(fd, chan);
         return match r {
@@ -402,8 +451,20 @@ fn sys_pwrite(frame: &mut Ureg, proc: &mut Proc) -> u64 {
                 err_dyn(proc, &String::from_utf8_lossy(&msg))
             }
         };
-    } else {
-        port::namec::pwrite(&mut chan, src.as_slice(), off)
+    }
+    let result = match seekable_limit(chan.dev, n) {
+        Some(limit) => io_windows(limit, |at, want| {
+            let src = UserSlice::new(&mut *proc, buf.wrapping_add(at), want)?;
+            port::namec::pwrite(&mut chan, src.as_slice(), window_offset(off, at))
+                .map(|wrote| wrote as usize)
+        }),
+        None => {
+            let n = n.min(MAX_IO_PIN);
+            match UserSlice::new(proc, buf, n) {
+                Ok(src) => port::namec::pwrite(&mut chan, src.as_slice(), off),
+                Err(_) => Err("pwrite: bad user buffer"),
+            }
+        }
     };
     proc.fd_op_done(fd, chan);
     match result {
@@ -419,20 +480,24 @@ fn sys_pread(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 4) else {
         return err(proc, "pread: bad argument block");
     };
-    let (fd, buf, n, off) = (
-        args[0] & 0xffff_ffff,
-        args[1],
-        (args[2] & 0xffff_ffff).min(MAX_IO_PIN),
-        args[3],
-    ); // fd/n are ints
-    let mut dst = match UserSliceMut::new(proc, buf, n) {
-        Ok(s) => s,
-        Err(_) => return err(proc, "pread: bad user buffer"),
-    };
+    let (fd, buf, n, off) = (args[0] & 0xffff_ffff, args[1], args[2] & 0xffff_ffff, args[3]); // fd/n are ints
     let Some(mut chan) = proc.fd_op_ref(fd) else {
         return err(proc, "pread: bad fd");
     };
-    let result = port::namec::pread(&mut chan, dst.as_slice_mut(), off);
+    let result = match seekable_limit(chan.dev, n) {
+        Some(limit) => io_windows(limit, |at, want| {
+            let mut dst = UserSliceMut::new(&mut *proc, buf.wrapping_add(at), want)?;
+            port::namec::pread(&mut chan, dst.as_slice_mut(), window_offset(off, at))
+                .map(|read| read as usize)
+        }),
+        None => {
+            let n = n.min(MAX_IO_PIN);
+            match UserSliceMut::new(proc, buf, n) {
+                Ok(mut dst) => port::namec::pread(&mut chan, dst.as_slice_mut(), off),
+                Err(_) => Err("pread: bad user buffer"),
+            }
+        }
+    };
     proc.fd_op_done(fd, chan);
     match result {
         Ok(read) => read,
@@ -2703,6 +2768,61 @@ mod tests {
     /// The test clock hook (nsec's seam — u64::MAX = unset).
     pub(crate) static TEST_NSEC: core::sync::atomic::AtomicU64 =
         core::sync::atomic::AtomicU64::new(u64::MAX);
+
+    /// A seekable request walks in MAX_IO_PIN windows: devsd's one-call
+    /// bound still clips 3 MiB to 2 MiB (each window pins at most 64
+    /// pages), a short window ends the walk with what moved, and an error
+    /// after progress is that short count — never a lost partial.  A
+    /// streaming device keeps the single window.
+    #[test]
+    fn io_windows_keep_the_one_call_bound_and_a_short_count() {
+        const MIB: u64 = 1024 * 1024;
+        let mut calls = Vec::new();
+        let full = io_windows(port::devsd::SDMAXIO as u64, |at, want| {
+            calls.push((at, want));
+            Ok(want as usize)
+        })
+        .expect("a full walk");
+        assert_eq!(full as usize, port::devsd::SDMAXIO);
+        assert_eq!(calls.len(), port::devsd::SDMAXIO / MAX_IO_PIN as usize);
+        for (i, &(at, want)) in calls.iter().enumerate() {
+            assert_eq!(at, i as u64 * MAX_IO_PIN);
+            assert_eq!(want, MAX_IO_PIN);
+        }
+
+        // sdtest's W4: 3 MiB asked, devsd's one-call bound moves 2 MiB.
+        assert_eq!(seekable_limit(DEV_SD, 3 * MIB), Some(2 * MIB));
+        assert_eq!(seekable_limit(DEV_ROOT, 3 * MIB), Some(3 * MIB));
+        assert_eq!(seekable_limit(DEV_IP, 3 * MIB), None);
+
+        // A short window is a short count; EOF after a full one keeps it.
+        let mut first = true;
+        let short = io_windows(2 * MAX_IO_PIN, |_, want| {
+            if first {
+                first = false;
+                Ok(want as usize)
+            } else {
+                Ok(want as usize - 7)
+            }
+        })
+        .expect("a short read is not an error");
+        assert_eq!(short, 2 * MAX_IO_PIN - 7);
+        assert_eq!(io_windows(MAX_IO_PIN, |_, _| Ok(0)).unwrap(), 0, "EOF");
+
+        // A first-window error is the call's; a later one is the count.
+        assert_eq!(io_windows(MAX_IO_PIN, |_, _| Err("no")), Err("no"));
+        let mut first = true;
+        let partial = io_windows(2 * MAX_IO_PIN, |_, want| {
+            if first {
+                first = false;
+                Ok(want as usize)
+            } else {
+                Err("devsd: i/o error")
+            }
+        })
+        .expect("a partial write is a short count");
+        assert_eq!(partial, MAX_IO_PIN);
+    }
 
     /// NOTED's decision table (plan_noted): NSAVE restarts on the
     /// handler's stack and keeps the saved Ureg; NCONT/NRSTR resume at the

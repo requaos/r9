@@ -1,0 +1,14 @@
+date:       2026-12-12T13:51:29-05:00
+tree:       /home/req/code/r9/target/ap-debug/wt-smp10
+commit:     b812b5a309ffa44ecb1b9396facb8618499c1f73 (fix(gates): the x86_64 two-guest and legacy gates name the NIC the ker)
+dirty:      
+kernel:     /nix/store/4lrnv93p8f1yfd350v94nzipy8qmlm9f-r9-kernel-x64-b812b5a
+kernel sha: e50dc646e5df4bd633fb38282b817789e5e713347d024e6bdacd0519b55ada41
+apps:       /nix/store/345z80qlbjglqvfl74if785a0pwc92z5-boot-r9-smoke-x64 /nix/store/pxx12xfdim5qjsrqxspj5zsljz2y988b-boot-r9-smp-stress-x64
+drivers:    /home/req/code/r9/target/ap-debug/review-1212/s/sysstat-smp-x64.expect sha256=83be2d6b72a9b2712003e7f02e61ce011ac79942c87d8d2217291f3558af5daa
+            /home/req/code/r9/target/ap-debug/review-1212/x/smp-stress-r9-smp.expect sha256=ca59bea0e913246780a7e4c4d75384a74325461b90a6b7854ada05382a303eec (the committed smp-stress driver, the count from R9_SMP)
+host:       Linux 7.4.0-rc6 qemu 11.1.2 nproc 16
+load:        8.16, 13.39, 14.45
+beside:     1 other guests were running when this lane started (KVM legs need no idle host; TCG legs take the flock)
+end:        2026-12-12T15:16:18-05:00
+driver sha at the end: 83be2d6b72a9b2712003e7f02e61ce011ac79942c87d8d2217291f3558af5daa

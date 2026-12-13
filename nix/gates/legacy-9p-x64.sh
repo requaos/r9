@@ -4,10 +4,11 @@
 #
 # The services image (it boots exportfs on TCP 564 from cpurc) is
 # composed into a q35 ISO and launched under gates/x86_64/legacy-9p.expect
-# with a slirp hostfwd rule 564->564.  The driver asserts the services
-# sweep, the in-guest TEST_MMU_RFNOLEGACY probe (rfork bit 18 live), and
-# a host plan9port `9p` mount of the guest's exportfs over the hostfwd
-# rule.
+# with a slirp hostfwd rule R9_LEGACY_PORT->564 (the host side is not 564:
+# a port under 1024 is root's alone — see the rule below).  The driver
+# asserts the services sweep, the in-guest TEST_MMU_RFNOLEGACY probe
+# (rfork bit 18 live), and a host plan9port `9p` mount of the guest's
+# exportfs over the hostfwd rule.
 #
 # x86_64-linux only (the BIOS ISO machinery is the q35 venue, X64-05);
 # the flake app is attribute-gated accordingly.
@@ -19,6 +20,7 @@
 #   R9_HARVEY_DIR_AMD64 REQUIRED — the read-only amd64 tree
 #   R9_LEGACY_LOG      default $R9_GATE_OUT/legacy-9p.log
 #   R9_LEGACY_DRIVER   default $R9_ROOT/gates/x86_64/legacy-9p.expect
+#   R9_LEGACY_PORT     default 29564 — the hostfwd's host port (the guest's is 564)
 #   R9_QEMU            default qemu-system-x86_64
 #   R9_ACCEL           kvm (default) | tcg — no silent downgrade
 #   R9_CPU             override (host under kvm, qemu64 under tcg)
@@ -97,14 +99,22 @@ R9_LEGACY_LOG="${R9_LEGACY_LOG:-$R9_GATE_OUT/legacy-9p.log}"
 R9_QEMU="${R9_QEMU:-qemu-system-x86_64}"
 rm -f "$R9_LEGACY_LOG"
 
-# The D-04 hostfwd pair: host 564 -> guest 564 (the legacy 9P port).  The
-# NIC is the non-transitional card: the kernel is modern-only and rejects
+# The legacy leg of the D-04 hostfwd pair: host R9_LEGACY_PORT -> guest 564
+# (the legacy 9P port), bound on the loopback side alone as the sibling
+# gates' pair is (xtask's emitter: tcp:127.0.0.1:17010-:17010); the driver
+# dials the same variable.  The host side is NOT 564, the plan's number:
+# this host's net.ipv4.ip_unprivileged_port_start is 1024, so a bind of 564
+# by the unprivileged user is refused (EACCES) where 1024 binds, and this
+# gate's first x86_64 runs (2026-12-12) died at spawn three times in a row
+# — "Could not set up host forwarding rule 'tcp::564-:564'".  The NIC is
+# the non-transitional card: the kernel is modern-only and rejects
 # 1af4:1000 at discovery.
-R9_NETDEV_ARGV="-netdev user,id=legacy0,hostfwd=tcp::564-:564 -device virtio-net-pci-non-transitional,netdev=legacy0"
-export R9_ISO R9_LEGACY_LOG R9_QEMU R9_MACHINE=q35 R9_CPU R9_ACCEL R9_NETDEV_ARGV
+R9_LEGACY_PORT="${R9_LEGACY_PORT:-29564}"
+R9_NETDEV_ARGV="-netdev user,id=legacy0,hostfwd=tcp:127.0.0.1:${R9_LEGACY_PORT}-:564 -device virtio-net-pci-non-transitional,netdev=legacy0"
+export R9_ISO R9_LEGACY_LOG R9_QEMU R9_MACHINE=q35 R9_CPU R9_ACCEL R9_NETDEV_ARGV R9_LEGACY_PORT
 export PLAN9
 
-echo "== step 3/4: the legacy interop gate (exportfs over hostfwd 564)"
+echo "== step 3/4: the legacy interop gate (exportfs over hostfwd $R9_LEGACY_PORT->564)"
 echo "== step 4/4: capture: $R9_LEGACY_LOG"
 
 set +e

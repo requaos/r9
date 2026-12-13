@@ -1,0 +1,65 @@
+# CI's gate jobs on the two tips, as the API answered them (ci/check/*.json)
+job                                    015cbfbd   b812b5a3
+  boot-r9-tier1                         RED 8m06   RED 11m39
+  boot-r9-net-smoke-iommu-x64           RED 20m15  RED 24m01
+  boot-r9-net-smoke-heap-growth-x64     RED 23m23  RED 21m32
+  boot-r9-mesh-two-vm-stream-a64        RED 12m43  RED 13m27
+  boot-r9-net-smoke                     RED 16m42  RED 19m17
+  boot-r9-net-smoke-high-frames-x64     RED 18m50  RED 18m35
+  boot-r9-net-smoke-x64                 RED 23m36  RED 21m38
+  boot-r9-std-suite-x64                 RED 16m06  RED 10m07
+  boot-r9-net-smoke-high-bar-x64        RED 23m30  RED 18m28
+  boot-r9-smp-stress-x64                RED 22m04  ok       
+  boot-r9-mesh-three-vm-vde-a64         RED 10m46  RED 13m28
+  boot-r9-sd                            RED 16m51  RED 17m01
+  boot-r9-mesh-two-vm-x64               RED 19m52  ok       
+  boot-r9-mesh-two-vm-stream-crl-a64    RED 12m39  RED 13m25
+  boot-r9-mesh-two-vm-stream-rekey-a64  RED 14m03  RED 13m40
+  boot-r9-std-suite-a64                 ok         RED 21m36
+  boot-r9-std-x64                       RED 14m09  RED 14m35
+  boot-r9-net-smoke-uefi-x64            RED 21m29  RED 22m20
+  boot-r9-mesh-three-vm-vde-star-a64    RED 13m20  RED 11m03
+015cbfbd: 17 of 35 jobs success (17 of 35 completed)
+b812b5a3: 18 of 35 jobs success (18 of 35 completed)
+
+# the reds at b812b5a3, with the failing step and its duration
+   boot-r9-smoke-x64-avx2-tcg            ok       
+   boot-r9-mem-pressure                  ok       
+   boot-r9-smp-stress                    ok       
+   b812b5a3 boot-r9-sd: failure at step 'composed aarch64 storage gate — `#S` over one pair of disks twice, through the shell' (16m45), job 17m01
+   b812b5a3 boot-r9-tier1: failure at step 'aarch64 tier-1 sweep (explicit TCG)' (11m19), job 11m39
+   boot-r9-large-memory-x64              ok       
+   boot-r9-smoke-x64-smp1                ok       
+   boot-r9-auth-x64                      ok       
+   b812b5a3 boot-r9-mesh-two-vm-stream-crl-a64: failure at step 'aarch64 certified two-guest mesh — revoked MeshCert refused, no ELF64 (explicit TCG)' (13m07), job 13m25
+   boot-r9-smoke                         ok       
+   boot-r9-sd-x64                        ok       
+   b812b5a3 boot-r9-net-smoke-x64: failure at step 'x64 composed net gate (explicit TCG)' (21m20), job 21m38
+   boot-r9-cpu                           ok       
+   quick-gate-tcg                        ok       
+   boot-r9-mesh-two-vm-x64               ok       
+   b812b5a3 boot-r9-std-suite-a64: failure at step "aarch64 -smp 2 suite gate — the std's suite and upstream's own tests, each to its pin (explicit TCG)" (21m15), job 21m36
+   b812b5a3 boot-r9-net-smoke-uefi-x64: failure at step 'x64 net gate under OVMF (explicit TCG)' (22m04), job 22m20
+   b812b5a3 boot-r9-mesh-three-vm-vde-star-a64: failure at step 'aarch64 concurrent mesh — vde_switch L2, B and C mount A together (explicit TCG)' (10m40), job 11m03
+   b812b5a3 boot-r9-std-x64: failure at step 'x64 -smp 2 std gate — an r9-built std program in the chain image (explicit TCG)' (14m19), job 14m35
+   b812b5a3 boot-r9-net-smoke: failure at step 'composed aarch64 net smoke' (19m02), job 19m17
+   b812b5a3 boot-r9-mesh-three-vm-vde-a64: failure at step 'aarch64 three-host mesh — vde_switch L2, A exports, B and C mount/exec (explicit TCG)' (13m08), job 13m28
+   b812b5a3 boot-r9-mesh-two-vm-stream-a64: failure at step 'aarch64 certified two-guest mesh — QEMU stream L2, factotum Noise, sealed mount, remote exec (explicit TCG)' (13m08), job 13m27
+   boot-r9-sd-high-frames-x64            ok       
+   boot-r9-smp-stress-x64                ok       
+   boot-r9-smoke-x64-release             ok       
+   boot-r9-mem-pressure-x64              ok       
+   b812b5a3 boot-r9-net-smoke-iommu-x64: failure at step "x64 net gate behind qemu's Intel IOMMU (explicit TCG)" (23m46), job 24m01
+   boot-r9-mesh-two-vm-a64               ok       
+   boot-r9-std-a64                       ok       
+   b812b5a3 boot-r9-net-smoke-heap-growth-x64: failure at step 'x64 net gate, the kernel heap growing (explicit TCG)' (21m16), job 21m32
+   b812b5a3 boot-r9-mesh-two-vm-stream-rekey-a64: failure at step 'aarch64 certified two-guest mesh — live in-band re-key at threshold 8, mount/exec continues (explicit TCG)' (13m23), job 13m40
+   boot-r9-smoke-release                 ok       
+   b812b5a3 boot-r9-std-suite-x64: failure at step "x64 -smp 2 suite gate — the std's suite and upstream's own tests, each to its pin (explicit TCG)" (9m43), job 10m07
+   b812b5a3 boot-r9-net-smoke-high-bar-x64: failure at step "x64 net gate, the NIC's BAR at 6 GiB (explicit TCG)" (18m04), job 18m28
+   b812b5a3 boot-r9-net-smoke-high-frames-x64: failure at step 'x64 net gate, 8G guest, every frame above 4 GiB (explicit TCG)' (18m19), job 18m35
+
+# xtask
+job                       015cbfbd   b812b5a3
+015cbfbd: 10 of 10 jobs success (10 of 10 completed)
+b812b5a3: 10 of 10 jobs success (10 of 10 completed)

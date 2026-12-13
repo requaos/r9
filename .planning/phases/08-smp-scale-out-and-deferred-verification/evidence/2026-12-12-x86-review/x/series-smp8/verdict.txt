@@ -1,0 +1,1 @@
+STOPPED at run 1 of 25 (-smp 8): OTHER	Boot failed: could not read the boot disk

@@ -484,14 +484,15 @@ mod tests {
     }
 
     /// A page a taker keeps: the pin gives up after its tries, releases
-    /// every count it took, and the constructor says so.
+    /// every count it took, and the constructor says so.  The fused loop
+    /// faults and pins one page a try, so the asks are exactly PIN_TRIES.
     #[test]
     fn a_pin_gives_up_on_a_page_the_pager_keeps() {
         assert_eq!(pins_held(), 0);
         let mut page = Page::new(usize::MAX, 0, true);
         let err = UserSlice::new(&mut page, 0x1000, 8).err().expect("the pager kept the page");
         assert_eq!(err, "usermem: the pager kept the page");
-        assert_eq!(page.ensures.get(), PIN_TRIES + 1, "asked for again each time");
+        assert_eq!(page.ensures.get(), PIN_TRIES, "one fused fault-and-pin a try");
         assert_eq!(page.waits.get(), PIN_TRIES);
         assert_eq!(pins_held(), 0, "no count is left on the frame");
     }

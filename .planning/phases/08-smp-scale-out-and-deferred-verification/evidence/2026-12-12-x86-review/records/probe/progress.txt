@@ -1,0 +1,3 @@
+start 2026-12-12 15:42:05: waiting for g-finish (pid 666908) to release the TCG lock
+tcg1 rc=0 at 15:58:46
+kvm1 rc=0 at 16:01:28

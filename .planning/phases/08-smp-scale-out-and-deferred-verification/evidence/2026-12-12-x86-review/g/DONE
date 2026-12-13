@@ -1,0 +1,6 @@
+lane G's matrix at 6b41a264, closed by g-finish.sh at 2026-12-12 15:52:45
+the positive stream gate under TCG: tcg1 RED (the agent's run), tcg2 rc=1, tcg3 skip
+the re-key gate under TCG: tcg1 INTERRUPTED (no verdict), tcg2 rc=1
+the CRL gate: kvm1, kvm2, tcg1 PASS; every gate's kvm1 and kvm2 PASS (matrix.log)
+the lane's agent stopped on its provider's usage limit about 15:08 and wrote no report
+DONE

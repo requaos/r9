@@ -1,0 +1,310 @@
+== the vCPUs (stopped by the stub at the read)
+  vcpu 0 ptid=2 cs=0x8 ss=0x0 cr3=0x61c000 pc=0xffffffff802d5902 (<port::mcslock::MCSLock>::lock + 82 in section .text) sp=0xffffffff8156fd50
+         +40 x86_64::proc::sched_loop + 272 in section .text
+        +104 <port::console::Console as core::fmt::Write>::write_fmt + 335 in section .text
+        +376 <u64 as core::fmt::Display>::fmt in section .text
+        +392 <u64 as core::fmt::Display>::fmt in section .text
+        +432 <x86_64::seg::Tss>::init + 143 in section .text
+        +528 port::console::print + 19 in section .text
+        +560 x86_64::platform::q35::lapic::init_ap + 1121 in section .text
+        +576 <u32 as core::fmt::Display>::fmt in section .text
+        +648 ap_main in section .text
+      line of pc: Line 4028 of "/nix/store/ypvsp48ial67d5frhk4y86crjsy764mp-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library/core/src/sync/atomic.rs" starts at
+  vcpu 1 ptid=3 cs=0x8 ss=0x0 cr3=0xfaef000 pc=0xffffffff8024569a (<x86_64::platform::q35::devcons::Uart16550 as port::console::Uart>::putb + 10 in section .) sp=0xffffffff815afac0
+          +8 <port::console::Locked as core::fmt::Write>::write_str + 107 in section .text
+         +72 <u64 as core::fmt::Display>::fmt + 77 in section .text
+        +136 core::fmt::write + 211 in section .text
+        +176 <port::console::Locked as core::fmt::Write>::write_str in section .text
+        +248 <port::console::Console as core::fmt::Write>::write_fmt + 335 in section .text
+        +376 x86_64::proc::rfmem_brk_set + 361 in section .text
+        +440 <port::sched::RunQueues>::pop_or_steal + 310 in section .text
+        +472 port::smp::rank_watch::acquire + 63 in section .text
+        +552 port::smp::rank_watch::release + 48 in section .text
+        +616 port::smp::rank_watch::begin_wait + 264 in section .text
+        +664 port::console::print + 19 in section .text
+        +696 x86_64::proc::sched_loop + 2134 in section .text
+        +760 <port::console::Console as core::fmt::Write>::write_fmt + 335 in section .text
+       +1032 <u64 as core::fmt::Display>::fmt in section .text
+       +1048 <u64 as core::fmt::Display>::fmt in section .text
+       +1088 <x86_64::seg::Tss>::init + 143 in section .text
+       +1184 port::console::print + 19 in section .text
+       +1216 x86_64::platform::q35::lapic::init_ap + 1121 in section .text
+       +1232 <u32 as core::fmt::Display>::fmt in section .text
+       +1304 ap_main in section .text
+      line of pc: Line 21 of "x86_64/src/platform/q35/devcons.rs" starts at address 0xffffffff8024569a <_RNvXNtNtNtCs4qJryKCVojh_6x86_648platform3q357devconsNtB2_9Uart16550NtNtCs
+  vcpu 2 ptid=4 cs=0x8 ss=0x0 cr3=0x61c000 pc=0xffffffff802d590e (<port::mcslock::MCSLock>::lock + 94 in section .text) sp=0xffffffff815efd50
+         +40 x86_64::proc::sched_loop + 1203 in section .text
+        +104 <port::console::Console as core::fmt::Write>::write_fmt + 335 in section .text
+        +376 <u64 as core::fmt::Display>::fmt in section .text
+        +392 <u64 as core::fmt::Display>::fmt in section .text
+        +432 <x86_64::seg::Tss>::init + 143 in section .text
+        +528 port::console::print + 19 in section .text
+        +560 x86_64::platform::q35::lapic::init_ap + 1121 in section .text
+        +576 <u32 as core::fmt::Display>::fmt in section .text
+        +648 ap_main in section .text
+      line of pc: Line 4028 of "/nix/store/ypvsp48ial67d5frhk4y86crjsy764mp-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library/core/src/sync/atomic.rs" starts at
+  vcpu 3 ptid=5 cs=0x8 ss=0x0 cr3=0x61c000 pc=0xffffffff802d5902 (<port::mcslock::MCSLock>::lock + 82 in section .text) sp=0xffffffff8162fd50
+         +40 x86_64::proc::sched_loop + 1203 in section .text
+        +104 <port::console::Console as core::fmt::Write>::write_fmt + 335 in section .text
+        +376 <u64 as core::fmt::Display>::fmt in section .text
+        +392 <u64 as core::fmt::Display>::fmt in section .text
+        +432 <x86_64::seg::Tss>::init + 143 in section .text
+        +528 port::console::print + 19 in section .text
+        +560 x86_64::platform::q35::lapic::init_ap + 1121 in section .text
+        +576 <u32 as core::fmt::Display>::fmt in section .text
+        +648 ap_main in section .text
+      line of pc: Line 4028 of "/nix/store/ypvsp48ial67d5frhk4y86crjsy764mp-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library/core/src/sync/atomic.rs" starts at
+  vcpu 4 ptid=6 cs=0x8 ss=0x0 cr3=0x61c000 pc=0xffffffff802d5902 (<port::mcslock::MCSLock>::lock + 82 in section .text) sp=0xffffffff8166fd50
+         +40 x86_64::proc::sched_loop + 1203 in section .text
+        +104 <port::console::Console as core::fmt::Write>::write_fmt + 335 in section .text
+        +376 <u64 as core::fmt::Display>::fmt in section .text
+        +392 <u64 as core::fmt::Display>::fmt in section .text
+        +432 <x86_64::seg::Tss>::init + 143 in section .text
+        +528 port::console::print + 19 in section .text
+        +560 x86_64::platform::q35::lapic::init_ap + 1121 in section .text
+        +576 <u32 as core::fmt::Display>::fmt in section .text
+        +648 ap_main in section .text
+      line of pc: Line 4028 of "/nix/store/ypvsp48ial67d5frhk4y86crjsy764mp-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library/core/src/sync/atomic.rs" starts at
+  vcpu 5 ptid=7 cs=0x8 ss=0x0 cr3=0x61c000 pc=0xffffffff802d5902 (<port::mcslock::MCSLock>::lock + 82 in section .text) sp=0xffffffff816afd50
+         +40 x86_64::proc::sched_loop + 272 in section .text
+        +104 <port::console::Console as core::fmt::Write>::write_fmt + 335 in section .text
+        +376 <u64 as core::fmt::Display>::fmt in section .text
+        +392 <u64 as core::fmt::Display>::fmt in section .text
+        +432 <x86_64::seg::Tss>::init + 143 in section .text
+        +528 port::console::print + 19 in section .text
+        +560 x86_64::platform::q35::lapic::init_ap + 1121 in section .text
+        +576 <u32 as core::fmt::Display>::fmt in section .text
+        +648 ap_main in section .text
+      line of pc: Line 4028 of "/nix/store/ypvsp48ial67d5frhk4y86crjsy764mp-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library/core/src/sync/atomic.rs" starts at
+  vcpu 6 ptid=8 cs=0x8 ss=0x0 cr3=0x61c000 pc=0xffffffff80246a40 (x86_64::smp::current_cpu_id in section .text) sp=0xffffffff816efd48
+          +0 <port::mcslock::MCSLock>::lock + 122 in section .text
+         +48 x86_64::proc::sched_loop + 272 in section .text
+        +112 <port::console::Console as core::fmt::Write>::write_fmt + 335 in section .text
+        +384 <u64 as core::fmt::Display>::fmt in section .text
+        +400 <u64 as core::fmt::Display>::fmt in section .text
+        +440 <x86_64::seg::Tss>::init + 143 in section .text
+        +536 port::console::print + 19 in section .text
+        +568 x86_64::platform::q35::lapic::init_ap + 1121 in section .text
+        +584 <u32 as core::fmt::Display>::fmt in section .text
+        +656 ap_main in section .text
+      line of pc: Line 275 of "x86_64/src/smp.rs" starts at address 0xffffffff80246a40 <_RNvNtCs4qJryKCVojh_6x86_643smp14current_cpu_id> and ends at 0xffffffff80246a44 <_RNvNtCs4
+  vcpu 7 ptid=1 cs=0x8 ss=0x0 cr3=0xfaa6000 pc=0xffffffff802d5902 (<port::mcslock::MCSLock>::lock + 82 in section .text) sp=0xffffffff8765fd10
+    (unreadable at 0xffffffff8765fd10)
+      line of pc: Line 4028 of "/nix/store/ypvsp48ial67d5frhk4y86crjsy764mp-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library/core/src/sync/atomic.rs" starts at
+
+== per-CPU Mach (x86_64::smp::AP_MACH_VAS)
+  (machs: Cannot convert value to long.)
+
+== processes
+  sizeof Proc=3904 state size=1 at +3886; Ureg pc+144 sp+168 cs+152
+  state discriminants: {0: 'Ready', 1: 'Running', 2: 'Blocked', 3: 'Moribund'}
+  procs at 0xffffffff80806b40, slot stride 3904
+  table read: 7995392 bytes
+pid 1   slot 0    Blocked   kproc=0 blk_kern=1 on_cpu=0 wake_pend=0 frozen=0 slot_ok=True name='' argv=''
+      kstack 0x0..0x0 saved_sp=0xffffffff87607b78 frame=0x48 user pc=0x0 sp=0x0 cs=0x0 pml4=0x0 wait_records=1 sleep_until=0
+pid 2   slot 1    Blocked   kproc=1 blk_kern=1 on_cpu=0 wake_pend=0 frozen=0 slot_ok=True name='' argv=''
+      kstack 0x0..0x0 saved_sp=0xffffffff8760fcb8 frame=0x0 user pc=0x0 sp=0x0 cs=0x0 pml4=0x0 wait_records=0 sleep_until=0
+pid 5   slot 2    Blocked   kproc=0 blk_kern=1 on_cpu=0 wake_pend=0 frozen=0 slot_ok=True name='' argv=''
+      kstack 0x0..0x0 saved_sp=0xffffffff87617b78 frame=0x48 user pc=0x0 sp=0x0 cs=0x0 pml4=0x0 wait_records=0 sleep_until=0
+pid 4   slot 3    Blocked   kproc=0 blk_kern=1 on_cpu=0 wake_pend=0 frozen=0 slot_ok=True name='' argv=''
+      kstack 0x0..0x0 saved_sp=0xffffffff8761f538 frame=0x48 user pc=0x0 sp=0x0 cs=0x0 pml4=0x0 wait_records=0 sleep_until=0
+pid 6   slot 4    Blocked   kproc=0 blk_kern=1 on_cpu=0 wake_pend=0 frozen=0 slot_ok=True name='' argv=''
+      kstack 0x0..0x0 saved_sp=0xffffffff87627538 frame=0x48 user pc=0x0 sp=0x0 cs=0x0 pml4=0x0 wait_records=0 sleep_until=0
+pid 18  slot 5    Running   kproc=0 blk_kern=1 on_cpu=1 wake_pend=1 frozen=0 slot_ok=True name='' argv=''
+      kstack 0x0..0x0 saved_sp=0xffffffff8762fea8 frame=0x48 user pc=0x0 sp=0x0 cs=0x0 pml4=0x0 wait_records=0 sleep_until=0
+pid 10  slot 6    Blocked   kproc=1 blk_kern=1 on_cpu=0 wake_pend=0 frozen=0 slot_ok=True name='' argv=''
+      kstack 0x0..0x0 saved_sp=0xffffffff87637cf8 frame=0x0 user pc=0x0 sp=0x0 cs=0x0 pml4=0x0 wait_records=0 sleep_until=0
+pid 22  slot 7    Ready     kproc=0 blk_kern=1 on_cpu=0 wake_pend=1 frozen=0 slot_ok=True name='' argv=''
+      kstack 0x0..0x0 saved_sp=0xffffffff8763fea8 frame=0x48 user pc=0x0 sp=0x0 cs=0x0 pml4=0x0 wait_records=0 sleep_until=0
+pid 26  slot 8    Running   kproc=0 blk_kern=0 on_cpu=1 wake_pend=1 frozen=0 slot_ok=True name='' argv=''
+      kstack 0x0..0x0 saved_sp=0xffffffff87647ea8 frame=0x48 user pc=0x0 sp=0x0 cs=0x0 pml4=0x0 wait_records=0 sleep_until=0
+pid 30  slot 9    Ready     kproc=0 blk_kern=1 on_cpu=0 wake_pend=1 frozen=0 slot_ok=True name='' argv=''
+      kstack 0x0..0x0 saved_sp=0xffffffff8764fea8 frame=0x48 user pc=0x0 sp=0x0 cs=0x0 pml4=0x0 wait_records=0 sleep_until=0
+pid 34  slot 10   Ready     kproc=0 blk_kern=1 on_cpu=0 wake_pend=1 frozen=0 slot_ok=True name='' argv=''
+      kstack 0x0..0x0 saved_sp=0xffffffff87657ea8 frame=0x48 user pc=0x0 sp=0x0 cs=0x0 pml4=0x0 wait_records=0 sleep_until=0
+pid 38  slot 11   Running   kproc=0 blk_kern=0 on_cpu=1 wake_pend=1 frozen=0 slot_ok=True name='' argv=''
+      kstack 0x0..0x0 saved_sp=0xffffffff8765fea8 frame=0x48 user pc=0x0 sp=0x0 cs=0x0 pml4=0x0 wait_records=0 sleep_until=0
+pid 42  slot 12   Ready     kproc=0 blk_kern=1 on_cpu=0 wake_pend=1 frozen=0 slot_ok=True name='' argv=''
+      kstack 0x0..0x0 saved_sp=0xffffffff87667ea8 frame=0x48 user pc=0x0 sp=0x0 cs=0x0 pml4=0x0 wait_records=0 sleep_until=0
+pid 46  slot 13   Running   kproc=0 blk_kern=1 on_cpu=1 wake_pend=1 frozen=0 slot_ok=True name='' argv=''
+      kstack 0x0..0x0 saved_sp=0xffffffff8766fea8 frame=0x48 user pc=0x0 sp=0x0 cs=0x0 pml4=0x0 wait_records=0 sleep_until=0
+pid 47  slot 14   Blocked   kproc=0 blk_kern=1 on_cpu=0 wake_pend=0 frozen=0 slot_ok=True name='' argv=''
+      kstack 0x0..0x0 saved_sp=0xffffffff87677b78 frame=0x48 user pc=0x0 sp=0x0 cs=0x0 pml4=0x0 wait_records=0 sleep_until=0
+pid 48  slot 15   Running   kproc=0 blk_kern=1 on_cpu=1 wake_pend=0 frozen=0 slot_ok=True name='' argv=''
+      kstack 0x0..0x0 saved_sp=0xffffffff8767fea8 frame=0x48 user pc=0x0 sp=0x0 cs=0x0 pml4=0x0 wait_records=0 sleep_until=0
+pid 49  slot 16   Ready     kproc=0 blk_kern=1 on_cpu=0 wake_pend=0 frozen=0 slot_ok=True name='' argv=''
+      kstack 0x0..0x0 saved_sp=0xffffffff87687ea8 frame=0x48 user pc=0x0 sp=0x0 cs=0x0 pml4=0x0 wait_records=0 sleep_until=0
+
+== kernel stacks (Running procs: from their CPU's live sp; Blocked: from the saved sp)
+  vcpu 0: no proc kstack names this sp
+  vcpu 1: no proc kstack names this sp
+  vcpu 2: no proc kstack names this sp
+  vcpu 3: no proc kstack names this sp
+  vcpu 4: no proc kstack names this sp
+  vcpu 5: no proc kstack names this sp
+  vcpu 6: no proc kstack names this sp
+  vcpu 7: runs pid 38 (kstack top 0xffffffff87660000)
+  pid 1 Blocked:
+          +0 x86_64::proc::sched + 561 in section .text
+         +80 x86_64::proc::push_note + 272 in section .text
+        +144 x86_64::usermem::pin_user_span::<x86_64::proc::Proc> + 933 in section .text
+        +304 x86_64::syscall::sys_await + 657 in section .text
+        +368 x86_64::usermem::pin_user_span::<x86_64::proc::Proc> + 933 in section .text
+        +384 <port::palloc::PageAlloc>::unpin_frame + 31 in section .text
+        +432 <x86_64::usermem::PinGuard>::unpin_all + 95 in section .text
+        +592 <port::image::Image>::page + 233 in section .text
+        +720 <port::image::Image>::is_exec + 33 in section .text
+        +752 x86_64::syscall::sys_notify + 75 in section .text
+        +832 x86_64::syscall::entry + 492 in section .text
+  pid 2 Blocked:
+          +0 x86_64::proc::sched + 561 in section .text
+         +32 port::smp::rank_watch::acquire + 63 in section .text
+         +48 port::smp::rank_watch::release + 48 in section .text
+         +96 <ds::roaring::Container>::cardinality + 66 in section .text
+        +112 port::smp::rank_watch::release + 48 in section .text
+        +176 port::smp::rank_watch::begin_wait + 264 in section .text
+        +192 port::smp::watchdog_end_wait + 43 in section .text
+        +208 x86_64::proc::pipe_block_current in section .text
+        +216 <x86_64::swap_arch::init::{closure#2} as core::ops::function::FnOnce<()>>::call_once in section .text
+        +224 x86_64::swap_arch::drain_quarantine_now in section .text
+        +232 x86_64::proc::pipe_wake in section .text
+  pid 5 Blocked:
+          +0 x86_64::proc::sched + 561 in section .text
+         +80 x86_64::proc::push_note + 272 in section .text
+        +144 x86_64::usermem::pin_user_span::<x86_64::proc::Proc> + 933 in section .text
+        +304 x86_64::syscall::sys_await + 657 in section .text
+        +368 port::smp::rank_watch::release + 48 in section .text
+        +432 port::smp::rank_watch::begin_wait + 264 in section .text
+        +448 port::smp::watchdog_end_wait + 43 in section .text
+        +832 x86_64::syscall::entry + 492 in section .text
+        +944 x86_64::trap::syscallentry + 156 in section .text
+  pid 4 Blocked:
+          +0 x86_64::proc::sched + 561 in section .text
+         +16 <port::globalalloc::global::GlobalQuickAlloc as core::alloc::global::GlobalAlloc>::alloc + 39 in section .text
+         +96 <alloc::raw_vec::RawVecInner>::finish_grow + 220 in section .text
+        +160 x86_64::proc::pipe_current_pid in section .text
+        +176 <alloc::raw_vec::RawVecInner>::grow_amortized + 136 in section .text
+        +240 x86_64::proc::pipe_current_pid in section .text
+        +256 port::devpipe::read + 1630 in section .text
+        +296 x86_64::proc::pipe_current_pid in section .text
+        +304 x86_64::proc::pipe_block_current in section .text
+        +312 x86_64::proc::pipe_wake in section .text
+        +320 x86_64::proc::note_pending in section .text
+  pid 6 Blocked:
+          +0 x86_64::proc::sched + 561 in section .text
+         +16 <port::globalalloc::global::GlobalQuickAlloc as core::alloc::global::GlobalAlloc>::alloc + 39 in section .text
+         +96 <alloc::raw_vec::RawVecInner>::finish_grow + 220 in section .text
+        +160 x86_64::proc::pipe_current_pid in section .text
+        +176 <alloc::raw_vec::RawVecInner>::grow_amortized + 136 in section .text
+        +240 x86_64::proc::pipe_current_pid in section .text
+        +256 port::devpipe::read + 1630 in section .text
+        +296 x86_64::proc::pipe_current_pid in section .text
+        +304 x86_64::proc::pipe_block_current in section .text
+        +312 x86_64::proc::pipe_wake in section .text
+        +320 x86_64::proc::note_pending in section .text
+  pid 18 Running:
+          +0 x86_64::trap::trap + 971 in section .text
+         +16 x86_64::syscall::entry + 467 in section .text
+        +144 x86_64::trap::intrcommon + 138 in section .text
+  pid 10 Blocked:
+          +0 x86_64::proc::sched + 561 in section .text
+        +208 x86_64::proc::pipe_block_current in section .text
+        +232 x86_64::proc::pipe_wake in section .text
+        +240 x86_64::proc::pipe_current_pid in section .text
+        +256 port::kproc::block_here + 224 in section .text
+        +512 port::devip::stack::devip_poller + 53 in section .text
+  pid 22 Ready:
+          +0 x86_64::trap::trap + 971 in section .text
+         +16 x86_64::syscall::entry + 467 in section .text
+        +144 x86_64::trap::intrcommon + 138 in section .text
+  pid 26 Running:
+          +0 x86_64::trap::trap + 971 in section .text
+         +16 x86_64::syscall::entry + 467 in section .text
+        +144 x86_64::trap::intrcommon + 138 in section .text
+  pid 30 Ready:
+          +0 x86_64::trap::trap + 971 in section .text
+         +16 x86_64::syscall::entry + 467 in section .text
+        +144 x86_64::trap::intrcommon + 138 in section .text
+  pid 34 Ready:
+          +0 x86_64::trap::trap + 971 in section .text
+         +16 x86_64::syscall::entry + 467 in section .text
+        +144 x86_64::trap::intrcommon + 138 in section .text
+  pid 38 Running (live on vcpu 7):
+         +40 x86_64::proc::tick_timeouts + 113 in section .text
+        +104 <port::sched::RunQueues>::any_enqueued + 249 in section .text
+        +136 port::smp::rank_watch::check_all + 175 in section .text
+        +280 port::smp::watchdog_heartbeat + 43 in section .text
+        +344 x86_64::platform::q35::timer::tick + 243 in section .text
+        +408 x86_64::trap::trap + 917 in section .text
+        +424 x86_64::syscall::entry + 467 in section .text
+        +552 x86_64::trap::intrcommon + 138 in section .text
+  pid 42 Ready:
+          +0 x86_64::trap::trap + 971 in section .text
+         +16 x86_64::syscall::entry + 467 in section .text
+        +144 x86_64::trap::intrcommon + 138 in section .text
+  pid 46 Running:
+          +0 x86_64::trap::trap + 971 in section .text
+         +16 x86_64::syscall::entry + 467 in section .text
+        +144 x86_64::trap::intrcommon + 138 in section .text
+  pid 47 Blocked:
+          +0 x86_64::proc::sched + 561 in section .text
+         +80 x86_64::proc::push_note + 272 in section .text
+        +144 x86_64::usermem::pin_user_span::<x86_64::proc::Proc> + 933 in section .text
+        +304 x86_64::syscall::sys_await + 657 in section .text
+        +368 port::smp::rank_watch::release + 48 in section .text
+        +432 port::smp::rank_watch::begin_wait + 264 in section .text
+        +448 port::smp::watchdog_end_wait + 43 in section .text
+        +832 x86_64::syscall::entry + 492 in section .text
+        +944 x86_64::trap::syscallentry + 156 in section .text
+  pid 48 Running:
+          +0 x86_64::trap::trap + 971 in section .text
+         +16 x86_64::syscall::entry + 467 in section .text
+        +144 x86_64::trap::intrcommon + 138 in section .text
+  pid 49 Ready:
+          +0 x86_64::trap::trap + 971 in section .text
+         +16 x86_64::syscall::entry + 467 in section .text
+        +144 x86_64::trap::intrcommon + 138 in section .text
+
+== run queues (x86_64::proc::RUN_QUEUES)
+  type port::sched::RunQueues<64> size 8256
+  field queues       at +0 [port::sched::CpuQueue; 64]
+  field idle_mask    at +8192 core::sync::atomic::AtomicU64
+  queue stride 128; queues[0] at 0xffffffff80804900
+  idle_mask = 0x0
+  q0  ffffffff806078b4 4 ffffffff806078b4 4 0 3cffffffff 10 ffffffff81dd8980 b 2
+      (typed read: There is no member named __0.)
+  q1  ffffffff806078b4 4 ffffffff806078b4 4 0 3cffffffff 4 ffffffff81738340 2 0
+      locked=? len=0 data=[]
+  q2  ffffffff806078b4 4 ffffffff806078b4 4 0 3cffffffff 4 ffffffff81934cc0 1 0
+      locked=? len=0 data=[]
+  q3  ffffffff806078b4 4 ffffffff806078b4 4 0 3cffffffff 4 ffffffff81740340 1 0
+      locked=? len=0 data=[]
+  q4  ffffffff806078b4 4 ffffffff806078b4 4 0 3cffffffff 4 ffffffff8173ca00 3 0
+      locked=? len=0 data=[]
+  q5  ffffffff806078b4 4 ffffffff806078b4 4 0 3cffffffff 4 ffffffff8173ca40 3 0
+      locked=? len=0 data=[]
+  q6  ffffffff806078b4 4 ffffffff806078b4 4 0 3cffffffff 4 ffffffff8173af40 0 0
+      locked=? len=0 data=[]
+  q7  ffffffff806078b4 4 ffffffff806078b4 4 0 3cffffffff 4 ffffffff8173ac40 1 0
+      locked=? len=0 data=[]
+  q8  ffffffff806078b4 4 ffffffff806078b4 4 0 3cffffffff 0 8 0 0
+      locked=? len=0 data=[]
+  q9  ffffffff806078b4 4 ffffffff806078b4 4 0 3cffffffff 0 8 0 0
+      locked=? len=0 data=[]
+  q10 ffffffff806078b4 4 ffffffff806078b4 4 0 3cffffffff 0 8 0 0
+      locked=? len=0 data=[]
+  q11 ffffffff806078b4 4 ffffffff806078b4 4 0 3cffffffff 0 8 0 0
+      locked=? len=0 data=[]
+  q12 ffffffff806078b4 4 ffffffff806078b4 4 0 3cffffffff 0 8 0 0
+      locked=? len=0 data=[]
+  q13 ffffffff806078b4 4 ffffffff806078b4 4 0 3cffffffff 0 8 0 0
+      locked=? len=0 data=[]
+  q14 ffffffff806078b4 4 ffffffff806078b4 4 0 3cffffffff 0 8 0 0
+      locked=? len=0 data=[]
+  q15 ffffffff806078b4 4 ffffffff806078b4 4 0 3cffffffff 0 8 0 0
+      locked=? len=0 data=[]
+
+== devip waiter sets, deadline, the tick
+  NET_WAITERS   pids=[] dropped=0
+  PENDING_WAKES pids=[] dropped=0
+  NET_DEADLINE=0xffffffffffffffff TICKS=45676

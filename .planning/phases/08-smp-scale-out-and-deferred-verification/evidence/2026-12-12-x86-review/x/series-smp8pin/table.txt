@@ -1,0 +1,9 @@
+run	rc	secs	verdict	note
+001	1	146	OTHER	TIMEOUT at stage: burst-wait
+002	1	141	OTHER	TIMEOUT at stage: burst-wait
+003	0	31	PASS	counted 9 tcpblast: done
+004	0	31	PASS	counted 9 tcpblast: done
+005	0	32	PASS	counted 9 tcpblast: done
+006	0	31	PASS	counted 9 tcpblast: done
+007	0	31	PASS	counted 9 tcpblast: done
+008	0	32	PASS	counted 9 tcpblast: done

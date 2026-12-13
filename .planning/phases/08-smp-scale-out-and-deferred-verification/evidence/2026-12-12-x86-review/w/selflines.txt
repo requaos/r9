@@ -1,0 +1,31 @@
+`sched: switch` lines in every run's serial capture, by shape (records/selflines.py)
+A clean run is a PASS row of the leg's own table.txt; its capture is run-NNN/gate/stress-r9.log.  `same-pid` is a preemption that gave the pid straight back.
+leg	smp	runs	pass	not-pass	sched-in-pass	same-in-pass	sched-in-not-pass	same-in-not-pass	tcpblast-in-pass
+smp1	1	25	25	0	5907..8444	2..4	-	-	4106
+smp2	2	50	50	0	10439..11510	5987..6804	-	-	4106
+smp4	4	25	25	0	13680..17189	9404..12926	-	-	4106
+smp8	8	1	0	1	-	-	10472814	10472511	-
+  smp8 run-001 not-pass: sched 10472814 same 10472511 tcpblast 534
+smp8h	8	25	6	19	9930..14129	7534..11405	360114..2639426	311833..2420600	4106
+  smp8h run-002 not-pass: sched 2639426 same 2420600 tcpblast 1290
+  smp8h run-003 not-pass: sched 404425 same 369994 tcpblast 530
+  smp8h run-004 not-pass: sched 380475 same 348049 tcpblast 499
+  smp8h run-005 not-pass: sched 383498 same 350851 tcpblast 382
+  smp8h run-006 not-pass: sched 387622 same 354573 tcpblast 510
+  smp8h run-007 not-pass: sched 399831 same 365569 tcpblast 519
+  smp8h run-008 not-pass: sched 401767 same 367469 tcpblast 529
+  smp8h run-009 not-pass: sched 388722 same 355624 tcpblast 401
+  smp8h run-010 not-pass: sched 381545 same 349043 tcpblast 494
+  smp8h run-011 not-pass: sched 366716 same 365743 tcpblast 1397
+  smp8h run-012 not-pass: sched 409770 same 374920 tcpblast 426
+  smp8h run-014 not-pass: sched 389693 same 356429 tcpblast 493
+  smp8h run-015 not-pass: sched 360114 same 358899 tcpblast 1665
+  smp8h run-017 not-pass: sched 431906 same 338675 tcpblast 455
+  smp8h run-019 not-pass: sched 463074 same 423372 tcpblast 604
+  smp8h run-021 not-pass: sched 469692 same 429068 tcpblast 598
+  smp8h run-023 not-pass: sched 466463 same 426171 tcpblast 686
+  smp8h run-024 not-pass: sched 458607 same 419197 tcpblast 628
+  smp8h run-025 not-pass: sched 477101 same 311833 tcpblast 444
+smp8pin	8	8	6	2	9929..11429	7548..9060	445045..452107	413734..443002	4106
+  smp8pin run-001 not-pass: sched 452107 same 413734 tcpblast 462
+  smp8pin run-002 not-pass: sched 445045 same 443002 tcpblast 3108

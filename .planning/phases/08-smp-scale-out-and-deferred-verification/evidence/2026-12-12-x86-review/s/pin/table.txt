@@ -1,0 +1,14 @@
+run	rc	secs	verdict	note
+sys4-kvm1	rc=0	secs=291	PASS	PASS — 4 CPUs online, shootdown ok, 4 sysstat lines, reset 2811 -> 291, every processor scheduled under load (least 8653 syscalls)
+sys8-kvm1	rc=0	secs=284	PASS	PASS — 8 CPUs online, shootdown ok, 8 sysstat lines, reset 2811 -> 291, every processor scheduled under load (least 1130 syscalls)
+stress4-kvm1	rc=0	secs=48	PASS	ALL STAGES PASS — boot (fpu/setops/aeadloop/smp), #M enumeration, 8x4096 read pass, concurrent read/clunk + exec-churn stress across 2 CPUs, SMP_STRES
+stress8-kvm1	rc=0	secs=42	PASS	ALL STAGES PASS — boot (fpu/setops/aeadloop/smp), #M enumeration, 8x4096 read pass, concurrent read/clunk + exec-churn stress across 2 CPUs, SMP_STRES
+smp4-kvm1	rc=0	secs=300	PASS	ALL STAGES PASS — chain leg: boot, echo (typed + answered), empty-line safety, ls (bare and -l), clitest's nine bind and seven mount checks, /ps/cat s
+smp8-kvm1	rc=0	secs=392	PASS	ALL STAGES PASS — chain leg: boot, echo (typed + answered), empty-line safety, ls (bare and -l), clitest's nine bind and seven mount checks, /ps/cat s
+sys4-kvm2	rc=0	secs=266	PASS	PASS — 4 CPUs online, shootdown ok, 4 sysstat lines, reset 2811 -> 291, every processor scheduled under load (least 10215 syscalls)
+sys8-kvm2	rc=0	secs=232	PASS	PASS — 8 CPUs online, shootdown ok, 8 sysstat lines, reset 2811 -> 291, every processor scheduled under load (least 2331 syscalls)
+sys4-tcg1	rc=0	secs=1234	PASS	PASS — 4 CPUs online, shootdown ok, 4 sysstat lines, reset 2811 -> 291, every processor scheduled under load (least 365 syscalls)
+sys8-tcg1	rc=0	secs=233	PASS	PASS — 8 CPUs online, shootdown ok, 8 sysstat lines, reset 2811 -> 291, every processor scheduled under load (least 341 syscalls)
+smp4-tcg1	rc=0	secs=801	PASS	ALL STAGES PASS — chain leg: boot, echo (typed + answered), empty-line safety, ls (bare and -l), clitest's nine bind and seven mount checks, /ps/cat s
+smp8-tcg1	rc=0	secs=966	PASS	ALL STAGES PASS — chain leg: boot, echo (typed + answered), empty-line safety, ls (bare and -l), clitest's nine bind and seven mount checks, /ps/cat s
+DONE3

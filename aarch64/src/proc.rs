@@ -3305,6 +3305,17 @@ pub(crate) fn dump_proc_states() {
 /// Run queues: the static table, or a host test's private copy so one
 /// test's enqueues never meet another's on the global queues (tests run
 /// in parallel).
+/// The marker's budget: the first switches print `sched: switch` (the
+/// gates' and xtask's preemption proof).  The print is a per-byte port
+/// write under the console lock, so an unbounded marker becomes the
+/// eight-CPU tick convoy; steady-state switches stay silent.
+const SWITCH_MARKER_LIMIT: u64 = 64;
+static SWITCH_MARKERS: AtomicU64 = AtomicU64::new(0);
+
+fn switch_marker_logged() -> bool {
+    SWITCH_MARKERS.fetch_add(1, Ordering::Relaxed) < SWITCH_MARKER_LIMIT
+}
+
 fn pick_next() -> Option<Resume> {
     pick_next_from(&RUN_QUEUES, port::smp::current_cpu_id(), port::smp::num_online_cpus())
 }
@@ -3393,7 +3404,7 @@ fn pick_next_from(
         // the preempted proc's pid when it published this switch's
         // source.  PROC_TABLE → Console is the documented nesting order.
         let from = take_sched_from();
-        if from != 0 {
+        if from != 0 && switch_marker_logged() {
             println!("sched: switch {from}->{}", p.pid);
         }
         return Some(if p.blocked_in_kernel {

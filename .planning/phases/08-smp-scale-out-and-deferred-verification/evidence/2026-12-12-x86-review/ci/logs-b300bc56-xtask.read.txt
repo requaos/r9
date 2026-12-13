@@ -1,0 +1,16 @@
+====================================================================================================
+tests  — 3964 log lines; failed step: Run tests
+   UNKNOWN STEP | test proc::attach_tests::a_family_break_is_refused_over_a_siblings_segment ... ok
+   UNKNOWN STEP | test platform::q35::acpi::tests::truncated_madt_entry_is_loud_and_never_panics ... ok
+   UNKNOWN STEP | test proc::notes::tests::a_spoofed_handler_is_refused ... ok
+   UNKNOWN STEP | test proc::notes::tests::non_stack_frames_are_refused ... ok
+   UNKNOWN STEP | test proc::tests::rfork_mem_shares_the_data_and_bss_pages_the_parent_never_touched ... ok
+   UNKNOWN STEP | test proc::tests::sem_wake_never_touches_other_words ... ok
+   UNKNOWN STEP | test proc_mig::tests::segment_descs_mark_text_read_only_and_never_overlap_writable_runs ... ok
+   UNKNOWN STEP | test smp::epoch_wait_tests::an_epoch_waiter_answered_in_the_spin_never_sleeps ... ok
+   UNKNOWN STEP | test swap_arch::tests::the_pager_never_takes_a_stack_page_an_rfstack_fork_shares ... ok
+   UNKNOWN STEP | test syscall::tests::wstat_over_an_unported_device_refuses_loudly_never_zero ... ok
+   UNKNOWN STEP | test usermem::tests::a_pin_gives_up_on_a_page_the_pager_keeps ... FAILED
+   UNKNOWN STEP | thread 'usermem::tests::a_pin_gives_up_on_a_page_the_pager_keeps' (20136) panicked at x86_64/src/usermem.rs:494:9:
+   UNKNOWN STEP | test result: FAILED. 312 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s
+   UNKNOWN STEP | ##[error]Process completed with exit code 1.

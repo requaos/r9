@@ -1,0 +1,1 @@
+RED at 015cbfbd, KVM, committed wrapper: Node A died at its first stage — "pci: virtio-net 1af4:1000 at 00:02.0 rejected (transitional, modern-only)", "devether: no ether0"; the driver sat in its 300 s announce timeout (stopped by hand). Capture: RED-node-a-015cbfbd-nic.log
