@@ -2193,3 +2193,38 @@ Counts: aarch64 lint-visible blocks 193 → 196 (+3 `// SAFETY:`
 annotations); x86_64 unchanged.  No new unsafe fn, unsafe impl or extern
 block; guest-memory copies go through the safe `port::attach::ring_*`
 word hooks, never a raw alias in `port/`.
+
+## Plan 06-14 delta — `BulkPage` sealed-frame demand pager (DIST-16, 2026-12-13)
+
+The new safe halves add **zero** unsafe sites: `ds/src/aead_pager.rs` carries
+`#![forbid(unsafe_code)]` (the `AeadBackingTable` CAS is three `AtomicU64`
+words, never a transmuted ticket) and `port/src/pager_bridge.rs` carries
+`#![forbid(unsafe_code)]` (the bridge stages, drains and materializes through
+`&[u8; 4096]` and the `ArchFaultCommit` trait).  `ds/` still has exactly the
+two owner-approved unsafe modules (`tpht`, `setops_simd`) and `port/` exactly
+the four named floors; no third/fifth module entered either crate.
+
+The pager's audited architecture sites:
+
+| File + identifier | Kind | Wrapper / invariant |
+|---|---|---|
+| `aarch64/src/aead_fault.rs::commit_locked` | unsafe fn ×1 | runs only under `fpu::with_simd`; `dst_kaddr` is a live 4 KiB direct-map frame, `plain` is a 4 KiB array, each 64-byte line is in bounds of both |
+| `aarch64/src/aead_fault.rs` line loop (hot / streamed) | block ×2 | `ldp q0..q3` from `plain`; `stp` (hot line) or `stnp` (streamed) to the frame; 16-byte pair alignment from the 64-byte line |
+| `aarch64/src/aead_fault.rs` barrier + scrub | block ×1 | `dmb ish` and `eor v0..v5`; no memory operand |
+| `aarch64/src/aead_fault.rs::commit_page` | unsafe fn ×1 | the safe-section wrapper; `_simd` proves the user vector state is parked |
+| `aarch64/src/aead_fault.rs::sync_icache_user` | block ×5 | CTR_EL0 read, `dc cvau`, `dsb ish`, `ic ivau`, `dsb ish`+`isb`; the caller owns a live user mapping |
+| `aarch64/src/aead_fault.rs::KernelFrames` | block ×3 | `KZERO+pa` alias over a frame the ingress/fault path reserved |
+| `x86_64/src/aead_fault.rs::commit_sse2` | unsafe fn ×1 | same frame contract; `MOVDQU`/`MOVNTDQ`, 16-byte line chunks |
+| `x86_64/src/aead_fault.rs::commit_sse2` loop + scrub | block ×3 | each operand names 16 bytes inside the caller's 64-byte line; `sfence` + `pxor xmm0..5` |
+| `x86_64/src/aead_fault.rs::commit_avx2` | unsafe fn ×1 | CPUID-gated (`fpu::avx2_enabled`); `VMOVDQU`/`VMOVNTDQ`, 32-byte operands |
+| `x86_64/src/aead_fault.rs::commit_avx2` loop + scrub | block ×3 | as above; `sfence` + `vpxor ymm0..5` |
+| `x86_64/src/aead_fault.rs::commit_page` | unsafe fn ×1 | `fpu::with_simd` wrapper with the AVX2/SSE2/scalar CPUID choice (`qemu64` takes SSE2) |
+| `x86_64/src/aead_fault.rs::KernelFrames` | block ×3 | `phys_ptr_mut` over a frame the ingress/fault path reserved |
+
+Counts: aarch64 lint-visible blocks +13 and unsafe fns +2; x86_64 lint-visible
+blocks +11 and unsafe fns +2.  Every site carries a `// SAFETY:` comment, so
+the workspace `undocumented_unsafe_blocks = deny` lint stays green on both
+architectures.  The two host pins (`port/tests/aead_pager_test.rs`) and the
+migd adapter (`DsAeadPager`) use safe frame buffers only; the in-guest
+`pager_bridge::selftest` runs the audited routines on two real kernel frames
+on every `dev_exec` boot.

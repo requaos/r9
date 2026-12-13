@@ -159,6 +159,15 @@ pub struct RekeyIncoming<'a> {
     pub message: &'a msg::Msg,
 }
 
+/// The retiring-generation drain seam for a generation cutover (DIST-16).
+///
+/// The callback receives the generation being retired and that generation's
+/// receive-direction lane keys.  It runs before those keys are zeroized, so a
+/// `BulkPage` backing table can materialize every still-sealed frame under the
+/// exact keys the wire sealed it with.
+pub type RetiringDrain<'a> =
+    &'a mut dyn FnMut(u32, &[LaneKeys; MeshLane::COUNT]) -> core::result::Result<(), Closed>;
+
 /// Whether a sealed message is in-band re-key traffic (DECISION P9).
 ///
 /// True only under the reserved tag `NOTAG` (P9): for the control messages
@@ -1334,6 +1343,22 @@ impl Session {
         Ok((header, ct_start, body_end))
     }
 
+    /// Decrypt the parameter block of a page-aligned data body at ChaCha20
+    /// block counter 0 (RFC 9200 §6.2).  The 4 KiB data pages stay sealed.
+    pub fn decrypt_lane_prefix(
+        &self,
+        lane: MeshLane,
+        packet_seq_nonce: u64,
+        buf: &mut [u8],
+    ) -> crate::Result<()> {
+        if buf.len() > msg::MAX_PARAMS_LEN {
+            return Err("chan: a parameter block is at most one ChaCha20 block");
+        }
+        self.recv_keys[lane as usize]
+            .keystream(packet_seq_nonce, 0, buf)
+            .map_err(|_| "chan: parameter keystream failed")
+    }
+
     /// Decrypt one 4 KiB DMA page of a BulkPage frame at ChaCha20 counter
     /// `1 + 64 * page_idx` (RFC §9.1; DIST-16's lazy path in 06-14).
     pub fn decrypt_single_dma_page(
@@ -1528,6 +1553,25 @@ impl Session {
         incoming: Option<RekeyIncoming<'_>>,
         now: u64,
     ) -> core::result::Result<Vec<Vec<u8>>, Closed> {
+        self.rekey_step_with_drain(exchange, incoming, now, &mut |_, _| Ok(()))
+    }
+
+    /// [`Self::rekey_step`] with the retiring-generation drain seam.
+    ///
+    /// `drain` runs with the generation being retired and that generation's
+    /// receive-direction lane keys **before** those keys are zeroized, so a
+    /// demand-paged `BulkPage` backing table can materialize every still-sealed
+    /// frame under exactly the keys the wire sealed them with (DIST-16).
+    pub fn rekey_step_with_drain(
+        &mut self,
+        exchange: &mut dyn SessionExchange,
+        incoming: Option<RekeyIncoming<'_>>,
+        now: u64,
+        drain: &mut dyn FnMut(
+            u32,
+            &[LaneKeys; MeshLane::COUNT],
+        ) -> core::result::Result<(), Closed>,
+    ) -> core::result::Result<Vec<Vec<u8>>, Closed> {
         if !self.authenticated {
             return Err(Closed);
         }
@@ -1546,7 +1590,7 @@ impl Session {
 
 
         if let Some(incoming) = incoming {
-            self.rekey_handle(incoming, exchange, now, &mut packets)?;
+            self.rekey_handle(incoming, exchange, now, drain, &mut packets)?;
         }
 
         // With nothing to answer, emit a marker once the exchange finished, or
@@ -1579,6 +1623,7 @@ impl Session {
         incoming: RekeyIncoming<'_>,
         exchange: &mut dyn SessionExchange,
         now: u64,
+        drain: RetiringDrain<'_>,
         packets: &mut Vec<Vec<u8>>,
     ) -> core::result::Result<(), Closed> {
         let RekeyIncoming { tag, message } = incoming;
@@ -1611,7 +1656,7 @@ impl Session {
                         }
                         Ok(())
                     }
-                    msg::REKEY_MARKER => self.handle_marker(*generation, packets),
+                    msg::REKEY_MARKER => self.handle_marker(*generation, drain, packets),
                     msg::REKEY_ACK => self.handle_ack(*generation, confirm),
                     _ => {
                         self.fail();
@@ -1732,6 +1777,7 @@ impl Session {
     fn handle_marker(
         &mut self,
         generation: u32,
+        drain: RetiringDrain<'_>,
         packets: &mut Vec<Vec<u8>>,
     ) -> core::result::Result<(), Closed> {
         let index = dir_index(self.recv_direction());
@@ -1743,13 +1789,22 @@ impl Session {
             self.fail();
             return Err(Closed);
         };
-        let old = core::mem::replace(&mut self.recv_keys, new_keys);
-        self.rekey.recv_superseded = Some(old);
-        if let Some(keys) = &mut self.rekey.recv_superseded {
-            for lane in keys.iter_mut() {
+        let mut old = core::mem::replace(&mut self.recv_keys, new_keys);
+        // DIST-16: materialize every still-sealed frame under the retiring
+        // generation's keys BEFORE they are scrubbed (strict forward secrecy).
+        let retiring_gen = generation.saturating_sub(1);
+        if drain(retiring_gen, &old).is_err() {
+            for lane in &mut old {
                 lane.zeroize();
             }
+            self.rekey.recv_superseded = Some(old);
+            self.fail();
+            return Err(Closed);
         }
+        for lane in &mut old {
+            lane.zeroize();
+        }
+        self.rekey.recv_superseded = Some(old);
         self.recv_window = [ReplayWindow::new(); MeshLane::COUNT];
         self.send_ack(generation, packets)
     }

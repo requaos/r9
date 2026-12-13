@@ -474,3 +474,490 @@ mod tests {
         assert_eq!(pager.free_frame_count(), 64);
     }
 }
+
+// ---------------------------------------------------------------------------
+// The live `ds::aead_pager` adapter (plan 06-14)
+// ---------------------------------------------------------------------------
+
+/// The number of sealed pages one migrated target can stage at once.
+pub const DS_PAGER_SLOTS: usize = 4096;
+
+use core::cell::RefCell;
+
+use ds::aead_pager::{
+    AeadBackingTable, FaultResolution, SealedFrameMaterializer, SealedPageTicket as DsTicket,
+};
+
+/// One page-frame pool plus its sealed-slot table, shared with the
+/// materializer through `RefCell` (the data-structure contract is `&self`).
+struct DsFrameStore {
+    frames: Vec<Option<[u8; PAGE_SIZE]>>,
+    free: Vec<PhysFrameId>,
+    scrub_count: u64,
+}
+
+impl DsFrameStore {
+    fn new() -> Self {
+        Self { frames: Vec::new(), free: Vec::new(), scrub_count: 0 }
+    }
+
+    fn alloc(&mut self, data: [u8; PAGE_SIZE]) -> PhysFrameId {
+        if let Some(id) = self.free.pop() {
+            if let Some(slot) = self.frames.get_mut(id.0 as usize) {
+                *slot = Some(data);
+            }
+            id
+        } else {
+            let id = PhysFrameId(self.frames.len() as u64);
+            self.frames.push(Some(data));
+            id
+        }
+    }
+
+    fn ensure(&mut self, id: PhysFrameId) {
+        if self.frames.len() <= id.0 as usize {
+            self.frames.resize((id.0 + 1) as usize, None);
+        }
+    }
+
+    fn get(&self, id: PhysFrameId) -> Option<[u8; PAGE_SIZE]> {
+        Some(*self.frames.get(id.0 as usize)?.as_ref()?)
+    }
+
+    fn put(&mut self, id: PhysFrameId, data: [u8; PAGE_SIZE]) {
+        self.ensure(id);
+        self.frames[id.0 as usize] = Some(data);
+    }
+
+    fn scrub_and_free(&mut self, id: PhysFrameId) {
+        if let Some(slot) = self.frames.get_mut(id.0 as usize) {
+            if let Some(mut frame) = slot.take() {
+                frame.fill(0);
+                self.free.push(id);
+                self.scrub_count += 1;
+            }
+        }
+    }
+
+    fn free_count(&self) -> usize {
+        self.free.len()
+    }
+}
+
+/// The materializer half: decrypt one frame in place under a generation key.
+struct DsMaterializer<'a> {
+    store: &'a RefCell<DsFrameStore>,
+    keys: &'a BTreeMap<u32, [u8; 32]>,
+    decrypt_count: &'a RefCell<u64>,
+}
+
+impl SealedFrameMaterializer for DsMaterializer<'_> {
+    fn materialize_page(
+        &self,
+        ticket: &DsTicket,
+        dst_pfn: u32,
+        _hot_cache_line: usize,
+    ) -> Result<(), ds::aead_pager::PagerFaultError> {
+        let key = *self
+            .keys
+            .get(&ticket.key_gen)
+            .ok_or(ds::aead_pager::PagerFaultError::SessionClosedOrGenerationScrubbed)?;
+        let mut frame = self
+            .store
+            .borrow()
+            .get(PhysFrameId(u64::from(ticket.cipher_pfn)))
+            .ok_or(ds::aead_pager::PagerFaultError::FrameAllocFailed)?;
+        let counter = 1 + 64 * ticket.pkt_page_idx;
+        chacha20_xor(
+            &key,
+            &page_nonce(ticket.mount_id as u32, ticket.packet_seq),
+            counter,
+            &mut frame,
+        )
+        .map_err(|_| ds::aead_pager::PagerFaultError::FrameAllocFailed)?;
+        self.store.borrow_mut().put(PhysFrameId(u64::from(dst_pfn)), frame);
+        *self.decrypt_count.borrow_mut() += 1;
+        Ok(())
+    }
+}
+
+/// `SealedPageStager` over the live `ds::aead_pager::AeadBackingTable`.
+///
+/// MockAeadPager remains the fast in-memory oracle; this adapter is the
+/// production path and the migration engine proves parity between the two.
+pub struct DsAeadPager {
+    backing: AeadBackingTable<DS_PAGER_SLOTS>,
+    store: RefCell<DsFrameStore>,
+    slots: BTreeMap<u64, usize>,
+    keys: BTreeMap<u32, [u8; 32]>,
+    retired: BTreeSet<u32>,
+    next_slot: usize,
+    mount_id: u16,
+    decrypt_count: RefCell<u64>,
+    staged_count: u64,
+    overwritten_count: u64,
+    bytes_sealed: u64,
+}
+
+impl Default for DsAeadPager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DsAeadPager {
+    pub fn new() -> Self {
+        Self {
+            backing: AeadBackingTable::new(),
+            store: RefCell::new(DsFrameStore::new()),
+            slots: BTreeMap::new(),
+            keys: BTreeMap::new(),
+            retired: BTreeSet::new(),
+            next_slot: 0,
+            mount_id: 0,
+            decrypt_count: RefCell::new(0),
+            staged_count: 0,
+            overwritten_count: 0,
+            bytes_sealed: 0,
+        }
+    }
+
+    /// Install RX key material for `generation`.
+    pub fn install_key(&mut self, generation: u32, key: [u8; 32]) -> Result<(), StageError> {
+        if self.retired.contains(&generation) {
+            return Err(StageError::RetiredGeneration(generation));
+        }
+        self.keys.insert(generation, key);
+        Ok(())
+    }
+
+    pub fn key_generation_retired(&self, generation: u32) -> bool {
+        self.retired.contains(&generation)
+    }
+
+    pub fn live_frames(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn free_frame_count(&self) -> usize {
+        self.store.borrow().free_count()
+    }
+
+    fn slot_for(&mut self, vpage: u64) -> Result<usize, StageError> {
+        if let Some(idx) = self.slots.get(&vpage).copied() {
+            return Ok(idx);
+        }
+        if self.next_slot >= DS_PAGER_SLOTS {
+            return Err(StageError::Crypto);
+        }
+        let idx = self.next_slot;
+        self.next_slot += 1;
+        self.slots.insert(vpage, idx);
+        self.staged_count += 1;
+        Ok(idx)
+    }
+
+    fn release_superseded(&mut self, vpage: u64) -> Option<PhysFrameId> {
+        let idx = self.slots.get(&vpage).copied()?;
+        let old = self
+            .backing
+            .sealed_ticket(idx)
+            .map(|t| PhysFrameId(u64::from(t.cipher_pfn)))
+            .or_else(|| self.backing.resident_pfn(idx).map(|p| PhysFrameId(u64::from(p))))?;
+        Some(old)
+    }
+
+    fn install_ticket(&mut self, vpage: u64, ticket: DsTicket) -> Result<Option<PhysFrameId>, StageError> {
+        let idx = self.slot_for(vpage)?;
+        let old = self.release_superseded(vpage);
+        if !self.backing.stage_verified_ciphertext(idx, ticket) {
+            return Err(StageError::Crypto);
+        }
+        if let Some(old) = old {
+            self.overwritten_count += 1;
+            self.store.borrow_mut().scrub_and_free(old);
+            return Ok(Some(old));
+        }
+        Ok(None)
+    }
+
+    fn materializer<'a>(
+        &'a self,
+        keys: &'a BTreeMap<u32, [u8; 32]>,
+    ) -> DsMaterializer<'a> {
+        DsMaterializer {
+            store: &self.store,
+            keys,
+            decrypt_count: &self.decrypt_count,
+        }
+    }
+}
+
+impl SealedPageStager for DsAeadPager {
+    fn stage_page(&mut self, seal: PageSeal<'_>) -> Result<Option<PhysFrameId>, StageError> {
+        if seal.pkt_page_idx >= MAX_PAGES_PER_PACKET {
+            return Err(StageError::BadPacketPageIndex(seal.pkt_page_idx));
+        }
+        if self.retired.contains(&seal.key_generation) {
+            return Err(StageError::RetiredGeneration(seal.key_generation));
+        }
+        let key = *self
+            .keys
+            .get(&seal.key_generation)
+            .ok_or(StageError::UnknownGeneration(seal.key_generation))?;
+        let mut frame = *seal.plaintext;
+        chacha20_xor(
+            &key,
+            &page_nonce(seal.session_id, seal.seq_nonce),
+            ticket_counter(seal.pkt_page_idx),
+            &mut frame,
+        )
+        .map_err(|_| StageError::Crypto)?;
+        let phys = self.store.borrow_mut().alloc(frame);
+        self.mount_id = (seal.session_id & 0xFFFF) as u16;
+        let ticket = DsTicket {
+            mount_id: self.mount_id,
+            lane_id: 2,
+            flags: 0,
+            key_gen: seal.key_generation,
+            packet_seq: seal.seq_nonce,
+            pkt_page_idx: u32::from(seal.pkt_page_idx),
+            cipher_pfn: phys.0 as u32,
+        };
+        self.bytes_sealed += PAGE_SIZE as u64;
+        self.install_ticket(seal.vpage, ticket)
+    }
+
+    fn stage_sealed_page(
+        &mut self,
+        vpage: u64,
+        ticket: SealedPageTicket,
+    ) -> Result<Option<PhysFrameId>, StageError> {
+        if ticket.pkt_page_idx >= MAX_PAGES_PER_PACKET {
+            return Err(StageError::BadPacketPageIndex(ticket.pkt_page_idx));
+        }
+        if self.retired.contains(&ticket.key_generation) {
+            return Err(StageError::RetiredGeneration(ticket.key_generation));
+        }
+        self.store.borrow_mut().ensure(ticket.phys_frame);
+        self.mount_id = (ticket.session_id & 0xFFFF) as u16;
+        let ds = DsTicket {
+            mount_id: self.mount_id,
+            lane_id: 2,
+            flags: 0,
+            key_gen: ticket.key_generation,
+            packet_seq: ticket.seq_nonce,
+            pkt_page_idx: u32::from(ticket.pkt_page_idx),
+            cipher_pfn: ticket.phys_frame.0 as u32,
+        };
+        self.bytes_sealed += PAGE_SIZE as u64;
+        self.install_ticket(vpage, ds)
+    }
+
+    fn materialize_retiring_generation(&mut self, retiring_gen: u32) -> Result<usize, StageError> {
+        let drained = {
+            let materializer = self.materializer(&self.keys);
+            self.backing
+                .materialize_retiring_generation(self.mount_id, retiring_gen, &materializer)
+                .map_err(|_| StageError::Crypto)?
+        };
+        if let Some(mut key) = self.keys.remove(&retiring_gen) {
+            key.fill(0);
+        }
+        self.retired.insert(retiring_gen);
+        Ok(drained)
+    }
+
+    fn fault_decrypt(&mut self, vpage: u64) -> Result<Option<[u8; PAGE_SIZE]>, StageError> {
+        let Some(idx) = self.slots.get(&vpage).copied() else {
+            return Ok(None);
+        };
+        if let Some(pfn) = self.backing.resident_pfn(idx) {
+            return Ok(self.store.borrow().get(PhysFrameId(u64::from(pfn))));
+        }
+        let Some(ticket) = self.backing.sealed_ticket(idx) else {
+            return Ok(None);
+        };
+        if self.retired.contains(&ticket.key_gen) {
+            return Err(StageError::RetiredGeneration(ticket.key_gen));
+        }
+        if !self.keys.contains_key(&ticket.key_gen) {
+            return Err(StageError::UnknownGeneration(ticket.key_gen));
+        }
+        let resolution = {
+            let materializer = self.materializer(&self.keys);
+            self.backing
+                .resolve_page_fault(idx, 0, ticket.cipher_pfn, &materializer)
+                .map_err(|_| StageError::Crypto)?
+        };
+        let pfn = match resolution {
+            FaultResolution::Materialized { plain_pfn }
+            | FaultResolution::AlreadyResident { plain_pfn } => plain_pfn,
+        };
+        Ok(self.store.borrow().get(PhysFrameId(u64::from(pfn))))
+    }
+
+    fn abort_and_drain_all(&mut self) -> Vec<PhysFrameId> {
+        let mut drained = Vec::with_capacity(self.slots.len());
+        let store = &self.store;
+        self.backing.abort_and_drain_all(|pfn| {
+            let id = PhysFrameId(u64::from(pfn));
+            store.borrow_mut().scrub_and_free(id);
+            drained.push(id);
+        });
+        for key in self.keys.values_mut() {
+            key.fill(0);
+        }
+        self.keys.clear();
+        self.retired.clear();
+        self.slots.clear();
+        self.next_slot = 0;
+        self.staged_count = 0;
+        drained
+    }
+
+    fn staged_count(&self) -> u64 {
+        self.staged_count
+    }
+
+    fn overwritten_count(&self) -> u64 {
+        self.overwritten_count
+    }
+
+    fn decrypt_count(&self) -> u64 {
+        *self.decrypt_count.borrow()
+    }
+
+    fn scrub_count(&self) -> u64 {
+        self.store.borrow().scrub_count
+    }
+
+    fn bytes_sealed(&self) -> u64 {
+        self.bytes_sealed
+    }
+
+    fn staged_vpages(&self) -> Vec<u64> {
+        self.slots.keys().copied().collect()
+    }
+}
+
+#[cfg(test)]
+mod ds_parity {
+    use super::*;
+
+    /// One command script's observable output, so the two stagers can be
+    /// compared byte-for-byte and counter-for-counter.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Trace {
+        faults: Vec<Option<[u8; PAGE_SIZE]>>,
+        drained: Vec<usize>,
+        abort_len: usize,
+        staged: u64,
+        overwritten: u64,
+        decrypts: u64,
+        scrubs: u64,
+        sealed_bytes: u64,
+        vpages: Vec<u64>,
+        live_frames: usize,
+    }
+
+    fn page(byte: u8) -> [u8; PAGE_SIZE] {
+        [byte; PAGE_SIZE]
+    }
+
+    fn seal(vpage: u64, byte: u8, generation: u32, idx: u16) -> PageSeal<'static> {
+        let page = Box::new(page(byte));
+        PageSeal {
+            vpage,
+            plaintext: Box::leak(page),
+            session_id: 7,
+            key_generation: generation,
+            seq_nonce: vpage,
+            pkt_page_idx: idx,
+            round: 1,
+        }
+    }
+
+    fn run<S: SealedPageStager>(pager: &mut S, install: fn(&mut S)) -> Trace {
+        install(pager);
+        assert_eq!(pager.stage_page(seal(4, 0xa1, 0, 0)).unwrap(), None);
+        assert_eq!(pager.stage_page(seal(5, 0xa2, 0, 3)).unwrap(), None);
+        assert_eq!(pager.stage_page(seal(6, 0xa3, 1, 2)).unwrap(), None);
+        assert_eq!(pager.bytes_sealed(), 3 * PAGE_SIZE as u64);
+
+        let mut faults = Vec::new();
+        faults.push(pager.fault_decrypt(4).unwrap());
+        // A newer round replaces vpage 4; the superseded frame is returned and
+        // scrubbed without decrypting the old ciphertext.
+        let old = pager.stage_page(seal(4, 0xb1, 0, 1)).unwrap();
+        assert!(old.is_some(), "the overwrite returns the superseded frame");
+        faults.push(pager.fault_decrypt(4).unwrap());
+
+        let drained = vec![pager.materialize_retiring_generation(0).unwrap()];
+        faults.push(pager.fault_decrypt(5).unwrap());
+        faults.push(pager.fault_decrypt(6).unwrap());
+
+        let vpages = pager.staged_vpages();
+        let live_frames = vpages.len();
+        let staged = pager.staged_count();
+        let overwritten = pager.overwritten_count();
+        let abort = pager.abort_and_drain_all();
+        Trace {
+            faults,
+            drained,
+            abort_len: abort.len(),
+            staged,
+            overwritten,
+            decrypts: pager.decrypt_count(),
+            scrubs: pager.scrub_count(),
+            sealed_bytes: pager.bytes_sealed(),
+            vpages,
+            live_frames,
+        }
+    }
+
+    fn mock_keys(pager: &mut MockAeadPager) {
+        pager.install_key(0, [1u8; 32]).unwrap();
+        pager.install_key(1, [2u8; 32]).unwrap();
+    }
+
+    fn ds_keys(pager: &mut DsAeadPager) {
+        pager.install_key(0, [1u8; 32]).unwrap();
+        pager.install_key(1, [2u8; 32]).unwrap();
+    }
+
+    #[test]
+    fn the_live_ds_adapter_matches_the_mock_byte_for_byte_and_in_counters() {
+        let mut mock = MockAeadPager::new();
+        let mut ds = DsAeadPager::new();
+        let a = run(&mut mock, mock_keys);
+        let b = run(&mut ds, ds_keys);
+        assert_eq!(a, b, "the ds::aead_pager adapter is the MockAeadPager contract");
+
+        assert_eq!(a.faults[0], Some(page(0xa1)));
+        assert_eq!(a.faults[1], Some(page(0xb1)), "the newer round is what faults read");
+        assert_eq!(a.faults[2], Some(page(0xa2)), "the retiring drain preserved page 5");
+        assert_eq!(a.faults[3], Some(page(0xa3)));
+        assert_eq!(a.drained, vec![1], "only the still-sealed generation-0 page drains");
+        assert_eq!(a.decrypts, 4, "the overwritten ciphertext is never decrypted");
+        assert_eq!(a.staged, 3);
+        assert_eq!(a.overwritten, 1);
+        assert_eq!(a.abort_len, 3);
+        assert_eq!(a.scrubs, 4, "one overwrite plus the three abort scrubs");
+        assert_eq!(a.live_frames, 3);
+    }
+
+    #[test]
+    fn the_ds_adapter_refuses_a_retired_generation() {
+        let mut ds = DsAeadPager::new();
+        ds.install_key(0, [3u8; 32]).unwrap();
+        ds.stage_page(seal(9, 0x33, 0, 0)).unwrap();
+        assert_eq!(ds.materialize_retiring_generation(0).unwrap(), 1);
+        assert!(ds.key_generation_retired(0));
+        assert!(matches!(
+            ds.install_key(0, [4u8; 32]),
+            Err(StageError::RetiredGeneration(0))
+        ));
+        assert_eq!(ds.fault_decrypt(9).unwrap(), Some(page(0x33)));
+    }
+}

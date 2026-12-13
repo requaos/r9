@@ -33,7 +33,7 @@ use r9_rbac::{
 use crate::chan::msg::{self, Msg};
 use crate::chan::tlv::{self, Exts, QidVolatility};
 use crate::chan::transport::{
-    Handshake, RekeyIncoming, Role, Session, TransportConfig, is_rekey_traffic,
+    Closed, Handshake, RekeyIncoming, Role, Session, TransportConfig, is_rekey_traffic,
 };
 use crate::devmnt::{FactotumExchange, FactotumRpcChan, MntAuthError, MntIo};
 use crate::lease::{LeaseBroker, LeaseControl, LeaseError};
@@ -1500,10 +1500,19 @@ impl ExportSession {
             let mut exchange = FactotumExchange::new(factotum, Role::Server);
             let mut replies = self
                 .session
-                .rekey_step(
+                .rekey_step_with_drain(
                     &mut exchange,
                     Some(RekeyIncoming { tag, message: &message }),
                     now,
+                    &mut |generation, keys| {
+                        crate::pager_bridge::drain_mount_generation(
+                            crate::pager_bridge::DEFAULT_MOUNT_ID,
+                            generation,
+                            keys,
+                        )
+                        .map(|_| ())
+                        .map_err(|_| Closed)
+                    },
                 )
                 .map_err(|_| MntAuthError::Protocol)?;
             let mut extra = self

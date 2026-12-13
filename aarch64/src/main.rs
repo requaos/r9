@@ -38,6 +38,8 @@ mod fault;
 // production caller yet — the dev_exec boot self-test is its only one
 // — so non-exec configs compile it unused.
 #[allow(dead_code)]
+#[allow(dead_code)]
+mod aead_fault;
 mod fpu;
 #[allow(dead_code)]
 mod proc;
@@ -553,6 +555,33 @@ pub extern "C" fn main9(dtb_va: usize) {
                 "fpu: kernel-SIMD selftest ok (user state parked and restored across the section; xor_fold16 {sum:#034x})"
             ),
             Err(why) => panic!("fpu: kernel-SIMD selftest FAILED: {why}"),
+        }
+        // DIST-16: the sealed-frame demand pager on two real kernel frames —
+        // stage two sealed BulkPage pages, fault one (ChaCha20 counter
+        // 1 + 64i, hot line + non-temporal stream, NEON scrub), then drain
+        // the other under its retiring generation.
+        {
+            let c0 = crate::pagealloc::allocate_physpage()
+                .expect("bulkpage: no frame for the pager self-test");
+            let c1 = crate::pagealloc::allocate_physpage()
+                .expect("bulkpage: no frame for the pager self-test");
+            let plain = crate::pagealloc::allocate_physpage()
+                .expect("bulkpage: no frame for the pager self-test");
+            let pfn =
+                |pa: port::mem::PhysAddr| (pa.addr() / port::mem::PAGE_SIZE_4K as u64) as u32;
+            match port::pager_bridge::selftest(
+                &crate::aead_fault::KernelFrames,
+                [pfn(c0), pfn(c1)],
+                pfn(plain),
+            ) {
+                Ok((faults, drained)) => println!(
+                    "mesh: bulkpage pager selftest ok faults={faults} drained={drained}"
+                ),
+                Err(why) => panic!("mesh: bulkpage pager selftest FAILED: {why}"),
+            }
+            let _ = crate::pagealloc::deallocate_physpage(c0);
+            let _ = crate::pagealloc::deallocate_physpage(c1);
+            let _ = crate::pagealloc::deallocate_physpage(plain);
         }
         // MEM-17: register the kernel-SIMD bracket, enable the ARMv8 NEON
         // path (mandatory on ARMv8), and prove the scalar and NEON set

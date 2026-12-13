@@ -252,6 +252,12 @@ pub fn avx2_enabled() -> bool {
     AVX2_ENABLED.load(Ordering::Relaxed)
 }
 
+/// Whether SSE2 is usable.  It is part of the x86_64 baseline, so the
+/// streaming-store fallback for `qemu64` TCG is always available.
+pub const fn sse2_available() -> bool {
+    true
+}
+
 /// One CPU's FP bookkeeping: which `fpsave` slot's user state is live
 /// in this CPU's registers (the owner; null: none) and whether a kernel
 /// SIMD section is open on it.  Per CPU because both describe this

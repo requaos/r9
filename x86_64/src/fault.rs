@@ -142,6 +142,19 @@ pub fn user_fault(frame: &mut Ureg, cr2: u64) {
     let kind = segments.classify(va);
     let page_va = va & !(PAGE_SIZE_4K - 1);
 
+    // DIST-16: a page of a BulkPage-backed segment is sealed wire ciphertext
+    // until this fault.  The pager decrypts it at ChaCha20 counter
+    // 1 + 64 * page_idx through the audited architecture commit routine,
+    // then the leaf and the mapping record go in exactly as for an image page.
+    if let Some((pager, _mount_id)) = port::pager_bridge::pager_for(proc.pid, va) {
+        let kind = kind.unwrap_or(SegKind::Text);
+        if let Err(reason) = page_in_bulkpage(&mut proc, pager, va, page_va, kind) {
+            println!("user fault: {reason}");
+            unresolvable(frame, cr2, "bulkpage page-in");
+        }
+        return;
+    }
+
     // A fault on an already-mapped page is a protection violation, except:
     // (0) 2 MiB promotion in flight (`promoting` cleared the leaves while
     //     keeping the records — block until promotion finishes, MEM-24),
@@ -419,6 +432,45 @@ fn leaf_for(kind: SegKind) -> u64 {
         SegKind::Rodata => USER_DATA_RO,
         _ => USER_DATA_RW & !PTE_D,
     }
+}
+
+/// Resolve one fault on a `BulkPage`-backed segment (DIST-16).
+///
+/// The pager owns the decrypted frame (so a second fault on the same virtual
+/// page maps the same frame); a frame this call allocated but did not use is
+/// returned to the allocator.
+fn page_in_bulkpage(
+    proc: &mut Proc,
+    pager: alloc::sync::Arc<dyn port::pager_bridge::BulkPagePager>,
+    fault_va: usize,
+    page_va: usize,
+    kind: SegKind,
+) -> Result<(), &'static str> {
+    let allocated = crate::swap_arch::alloc_phys_page_for_fault(proc, page_va)?;
+    let dst_pfn = (allocated / PAGE_SIZE_4K as u64) as u32;
+    let plain_pfn = match pager.resolve(fault_va, dst_pfn) {
+        Ok(port::pager_bridge::FaultResolution::Materialized { plain_pfn })
+        | Ok(port::pager_bridge::FaultResolution::AlreadyResident { plain_pfn }) => plain_pfn,
+        Err(_) => {
+            free_phys_page(allocated);
+            return Err("bulkpage: the sealed frame could not be materialized");
+        }
+    };
+    let pa = u64::from(plain_pfn) * PAGE_SIZE_4K as u64;
+    if plain_pfn != dst_pfn {
+        free_phys_page(allocated);
+    }
+    if let Err(reason) = map_user_leaf(proc, page_va, pa, leaf_for(kind)) {
+        return Err(reason);
+    }
+    if let Err(reason) = record_mapping(proc, page_va, pa, kind) {
+        super::pml4_unmap_user(proc.pml4_pa, page_va);
+        return Err(reason);
+    }
+    if TRACE.load(Ordering::Relaxed) {
+        println!("fault: bulkpage page-in va={page_va:#x} pfn={plain_pfn} gen-materialized");
+    }
+    Ok(())
 }
 
 /// Zero + fill one page through the KZERO alias with what the table says

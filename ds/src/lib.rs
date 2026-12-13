@@ -40,3 +40,8 @@ pub mod slab;
 // The 17-02 safe 4 KiB LZ4 raw block codec (MEM-21, D-12): zero unsafe.
 #[forbid(unsafe_code)]
 pub mod lz4;
+// The 06-14 demand-paged sealed-frame tracker (DIST-16): the atomic
+// CAS state machine and the retiring-generation drain.  Safe Rust only —
+// no third unsafe module enters ds/.
+#[forbid(unsafe_code)]
+pub mod aead_pager;

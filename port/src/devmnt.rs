@@ -2041,11 +2041,30 @@ pub trait FactotumRpcChan {
     }
 }
 
+/// Handle one peer re-key marker on a sealed mount (DIST-16).
+///
+/// The peer's marker retires this end's receive direction.  Before the
+/// transport scrubs that generation's RX keys, the drain materializes every
+/// still-sealed `BulkPage` frame staged under those keys, so a page that was
+/// received but never faulted is not lost to the cutover.
+pub fn on_peer_rekey_marker(
+    session: &mut Session,
+    mount_id: u16,
+    exchange: &mut dyn SessionExchange,
+    incoming: crate::chan::transport::RekeyIncoming<'_>,
+    now: u64,
+) -> core::result::Result<Vec<Vec<u8>>, crate::chan::transport::Closed> {
+    session.rekey_step_with_drain(exchange, Some(incoming), now, &mut |generation, keys| {
+        crate::pager_bridge::drain_mount_generation(mount_id, generation, keys)
+            .map(|_| ())
+            .map_err(|_| crate::chan::transport::Closed)
+    })
+}
+
 /// The live re-key pump a sealed `Mnt` drives when its send counter reaches
 /// the threshold.  The sealed adapter owns both raw halves, so the pump can
 /// exchange the control packets without the plain `Mnt` seeing them.
-pub trait RekeyPump: Send + Sync {
-    /// True when this session's send counter has reached the threshold and
+pub trait RekeyPump: Send + Sync {    /// True when this session's send counter has reached the threshold and
     /// no exchange is already in flight.
     fn due(&self) -> bool;
     /// Drive the exchange and its two cutovers to completion.  Ordinary

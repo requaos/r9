@@ -5,10 +5,10 @@ milestone_name: SMP Scale-Out and Native std
 current_phase: 6
 current_phase_name: Guide Phase 4 - Distributed 9P Extensions and Service Discovery
 status: executing
-stopped_at: Phase 6 Owner Stop 1 — Wave 1 plans 06-02..06-07 done (`DIST-07`/`DIST-13`/`DIST-14` ticked, `DIST-15` Part A built); 06-08's `#m` two-guest transport gate is green (a64 HVF x2 + TCG x2, sealed mount + remote ELF64), with `DIST-15` Part B's certified Noise/MeshCert/CRL leg still open; waiting for owner direction before Wave 2
-last_updated: "2026-12-12T00:00:00.000Z"
-last_activity: 2026-12-12
-last_activity_desc: Phase 13 plans 13-02..13-09 executed on phase-13-venti-fossil — venti/ and fossil/ built and merged to main; the live 300 TiB gate is manual only by the owner's D-35 (no hardware for a 300 TiB image, and CI must stay fast and cheap: not even a 1 TiB read runs there); STOR-01..08 ticked, STOR-09/11/12 pending the unrun live gate, STOR-10 partial, STOR-13 pending, SCALE-03 pending
+stopped_at: Phase 6 closed — Owner Stop 4 cleared 2026-12-13 and plan 06-14 merged to `main` (`DIST-16` ticked; pins 6–7 green, pin 8 mount/exec + in-guest pager self-test green); the exec-over-`BulkPage` wiring is a tracked follow-up; not pushed
+last_updated: "2026-12-13T00:00:00.000Z"
+last_activity: 2026-12-13
+last_activity_desc: Phase 6 plan 06-14 executed — DIST-16 sealed-frame BulkPage demand pager (`ds/src/aead_pager.rs`, `port/src/pager_bridge.rs`, both `forbid(unsafe_code)`; audited `{x86_64,aarch64}/src/aead_fault.rs`), migd `DsAeadPager` parity, §15.C pins 6–7 green, in-guest pager self-test wired into the two-VM gates, Owner Stop 4 written; Phase 6 closes on owner approval.  Before it, Phase 13 plans 13-02..13-09 executed on phase-13-venti-fossil — venti/ and fossil/ built and merged to main; the live 300 TiB gate is manual only by the owner's D-35 (no hardware for a 300 TiB image, and CI must stay fast and cheap: not even a 1 TiB read runs there); STOR-01..08 ticked, STOR-09/11/12 pending the unrun live gate, STOR-10 partial, STOR-13 pending, SCALE-03 pending
 state_head: 440fd2ae
 progress:
   total_phases: 3
