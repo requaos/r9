@@ -35,9 +35,9 @@ use std::{env, fmt};
 use crate::{Arch, DynError, Result};
 
 /// `R9_HARVEY_DIR`: the manual override (wins when set, D-21).
-const OVERRIDE_VAR: &str = "R9_HARVEY_DIR";
+pub(crate) const OVERRIDE_VAR: &str = "R9_HARVEY_DIR";
 /// `HARVEY_SRC`: the explicit alias, lowest precedence.
-const ALIAS_VAR: &str = "HARVEY_SRC";
+pub(crate) const ALIAS_VAR: &str = "HARVEY_SRC";
 /// `R9_HARVEY_TREE_SYSTEM`: the nix system a realise-on-first-use builds for.
 const TREE_SYSTEM_VAR: &str = "R9_HARVEY_TREE_SYSTEM";
 
@@ -71,7 +71,7 @@ pub struct Resolved {
 
 /// The per-architecture variable name for `arch` (a named error for an
 /// architecture the Harvey trees do not cover).
-fn per_arch_var(arch: Arch) -> Result<&'static str> {
+pub(crate) fn per_arch_var(arch: Arch) -> Result<&'static str> {
     match arch {
         Arch::Aarch64 => Ok("R9_HARVEY_DIR_ARM64"),
         Arch::X86_64 => Ok("R9_HARVEY_DIR_AMD64"),

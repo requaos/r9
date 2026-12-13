@@ -1,16 +1,17 @@
 # The x86_64 SERVICES image (build/x86_64/mkimage.sh §11 at c697666): the
 # chain tree + the tier-1 h* helpers + the computed tier-2 services set +
 # the net/utility members + the §11k host-built hmkdir + the DESK-03
-# payload (the whole font tree; /lib/ndb/local composed from the tree's
-# local.template through the netaddr seam with the auth row stripped).
+# payload (the whole font tree from the fixture root; /lib/ndb/local
+# composed from the fixture root's local.template through the netaddr seam
+# with the auth row stripped).
 #
 # Derived from the reference bake's services.members by `cargo xtask image
 # --emit-manifest`, then resolved: the 4303 font files are one [[tree]]
 # entry (fonts-bit.members), hmkdir and boot/sentinel.txt are tree
 # artifacts, /lib/ndb/local is the ndb-template composition (the §11e2
 # strip: this image has no auth domain, so the authdom row's whole line is
-# removed), and every other member is a plain harvey copy.  No unresolved
-# marker remains.
+# removed), and every other member is an r9 workspace fixture.  No
+# unresolved marker remains.
 
 # Phase 12 (RETIRE-02): every Harvey C binary is replaced by an r9 Rust
 # build — the dedicated tools by their own ELF, the auth/net/fs/gui and
@@ -23,8 +24,8 @@ image = "services"
 
 [[file]]
 path = "/README.md"
-source = "harvey"
-from = "build/x86_64/root-tree/README.md"
+source = "workspace"
+from = "xtask/fixtures/root/build/x86_64/root-tree/README.md"
 mode = "0644"
 
 [[dir]]
@@ -35,8 +36,8 @@ path = "/adm/timezone"
 
 [[file]]
 path = "/adm/timezone/local"
-source = "harvey"
-from = "adm/timezone/local"
+source = "workspace"
+from = "xtask/fixtures/root/adm/timezone/local"
 mode = "0644"
 
 [[dir]]
@@ -1081,8 +1082,8 @@ path = "/bin/service"
 
 [[file]]
 path = "/bin/service/tcp17010"
-source = "harvey"
-from = "build/x86_64/root-tree/bin/service/tcp17010"
+source = "workspace"
+from = "xtask/fixtures/root/build/x86_64/root-tree/bin/service/tcp17010"
 mode = "0755"
 
 [[dir]]
@@ -1104,14 +1105,14 @@ mode = "0755"
 
 [[file]]
 path = "/boot/rcmain"
-source = "harvey"
-from = "rc/lib/rcmain"
+source = "workspace"
+from = "xtask/fixtures/root/rc/lib/rcmain"
 mode = "0644"
 
 [[file]]
 path = "/boot/sentinel.txt"
-source = "harvey"
-from = "build/x86_64/tier1-sentinel.txt"
+source = "workspace"
+from = "xtask/fixtures/root/build/x86_64/tier1-sentinel.txt"
 mode = "0644"
 
 [[file]]
@@ -1142,8 +1143,8 @@ path = "/lib"
 
 [[file]]
 path = "/lib/churn-cats.rc"
-source = "harvey"
-from = "build/x86_64/root-tree/lib/churn-cats.rc"
+source = "workspace"
+from = "xtask/fixtures/root/build/x86_64/root-tree/lib/churn-cats.rc"
 mode = "0644"
 
 [[dir]]
@@ -1151,13 +1152,14 @@ path = "/lib/font"
 
 [[tree]]
 path = "/lib/font/bit"
-from = "lib/font/bit"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit"
 members = "fonts-bit.members"
 
 [[file]]
 path = "/lib/namespace"
-source = "harvey"
-from = "build/x86_64/root-tree/lib/namespace"
+source = "workspace"
+from = "xtask/fixtures/root/build/x86_64/root-tree/lib/namespace"
 mode = "0644"
 
 [[dir]]
@@ -1167,64 +1169,65 @@ path = "/lib/ndb"
 path = "/lib/ndb/local"
 source = "generated"
 generator = "ndb-template"
-from = "build/x86_64/root-tree/lib/ndb/local.template"
-seam = "build/x86_64/root-tree/lib/netaddr.rc"
+template_source = "workspace"
+from = "xtask/fixtures/root/build/x86_64/root-tree/lib/ndb/local.template"
+seam = "xtask/fixtures/root/build/x86_64/root-tree/lib/netaddr.rc"
 tokens = ["@GUESTV4@", "@MASKV4@", "@GWV4@", "@ETHER@"]
 strip = ["authdom=@AUTHDOM@"]
 mode = "0644"
 
 [[file]]
 path = "/lib/ndb/local.template"
-source = "harvey"
-from = "build/x86_64/root-tree/lib/ndb/local.template"
+source = "workspace"
+from = "xtask/fixtures/root/build/x86_64/root-tree/lib/ndb/local.template"
 mode = "0644"
 
 [[file]]
 path = "/lib/netaddr.rc"
-source = "harvey"
-from = "build/x86_64/root-tree/lib/netaddr.rc"
+source = "workspace"
+from = "xtask/fixtures/root/build/x86_64/root-tree/lib/netaddr.rc"
 mode = "0644"
 
 [[file]]
 path = "/lib/netip-dhcp.rc"
-source = "harvey"
-from = "build/x86_64/root-tree/lib/netip-dhcp.rc"
+source = "workspace"
+from = "xtask/fixtures/root/build/x86_64/root-tree/lib/netip-dhcp.rc"
 mode = "0644"
 
 [[file]]
 path = "/lib/netip-loopback.rc"
-source = "harvey"
-from = "build/x86_64/root-tree/lib/netip-loopback.rc"
+source = "workspace"
+from = "xtask/fixtures/root/build/x86_64/root-tree/lib/netip-loopback.rc"
 mode = "0644"
 
 [[file]]
 path = "/lib/netip-static.rc"
-source = "harvey"
-from = "build/x86_64/root-tree/lib/netip-static.rc"
+source = "workspace"
+from = "xtask/fixtures/root/build/x86_64/root-tree/lib/netip-static.rc"
 mode = "0644"
 
 [[file]]
 path = "/lib/netip-tap.rc"
-source = "harvey"
-from = "build/x86_64/root-tree/lib/netip-tap.rc"
+source = "workspace"
+from = "xtask/fixtures/root/build/x86_64/root-tree/lib/netip-tap.rc"
 mode = "0644"
 
 [[file]]
 path = "/lib/netip-tcp.rc"
-source = "harvey"
-from = "build/x86_64/root-tree/lib/netip-tcp.rc"
+source = "workspace"
+from = "xtask/fixtures/root/build/x86_64/root-tree/lib/netip-tcp.rc"
 mode = "0644"
 
 [[file]]
 path = "/lib/netstress.rc"
-source = "harvey"
-from = "build/x86_64/root-tree/lib/netstress.rc"
+source = "workspace"
+from = "xtask/fixtures/root/build/x86_64/root-tree/lib/netstress.rc"
 mode = "0644"
 
 [[file]]
 path = "/lib/services-sweep.rc"
-source = "harvey"
-from = "build/x86_64/services-sweep.rc"
+source = "workspace"
+from = "xtask/fixtures/root/build/x86_64/services-sweep.rc"
 mode = "0644"
 
 [[dir]]
@@ -1244,14 +1247,14 @@ path = "/rc/bin"
 
 [[file]]
 path = "/rc/bin/cpurc"
-source = "harvey"
-from = "build/x86_64/root-tree/rc/bin/cpurc"
+source = "workspace"
+from = "xtask/fixtures/root/build/x86_64/root-tree/rc/bin/cpurc"
 mode = "0755"
 
 [[file]]
 path = "/rc/bin/termrc"
-source = "harvey"
-from = "build/x86_64/services-termrc"
+source = "workspace"
+from = "xtask/fixtures/root/build/x86_64/services-termrc"
 mode = "0644"
 
 [[dir]]
@@ -1259,8 +1262,8 @@ path = "/rc/lib"
 
 [[file]]
 path = "/rc/lib/rcmain"
-source = "harvey"
-from = "rc/lib/rcmain"
+source = "workspace"
+from = "xtask/fixtures/root/rc/lib/rcmain"
 mode = "0644"
 
 [[dir]]
@@ -1283,6 +1286,6 @@ path = "/usr/glenda/lib"
 
 [[file]]
 path = "/usr/glenda/lib/profile"
-source = "harvey"
-from = "build/x86_64/root-tree/usr/glenda/lib/profile"
+source = "workspace"
+from = "xtask/fixtures/root/build/x86_64/root-tree/usr/glenda/lib/profile"
 mode = "0644"

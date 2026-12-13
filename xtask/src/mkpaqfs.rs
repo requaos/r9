@@ -114,6 +114,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+    use crate::{harvey, Arch};
 
     struct Scratch(PathBuf);
 
@@ -209,6 +210,40 @@ mod tests {
         let paq = ws.join("target/images/x86_64/chain.paq");
         assert!(paq.is_file(), "{}", paq.display());
         check_with_port_reader(&paq);
+    }
+
+    /// RETIRE-04 Part 2A: every fixture-migrated amd64 image assembles with
+    /// every Harvey-tree variable and the legacy builder override removed.
+    /// Expensive: run with `cargo test -p xtask -- --ignored`.
+    #[test]
+    #[ignore = "assembles every migrated amd64 image; run in nix develop"]
+    fn migrated_amd64_images_assemble_without_a_harvey_tree() {
+        let ws = workspace_root();
+        let status = Command::new(cargo())
+            .args(["build", "--quiet", "--package", "xtask", "--bin", "xtask"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        assert!(status.success(), "build the xtask binary");
+        let xtask = ws.join("target/debug/xtask");
+        for image in [
+            "marker", "substrate", "churn", "net", "auth", "cpu", "services", "smpstress",
+            "mempressure", "largemem", "suite",
+        ] {
+            let status = Command::new(&xtask)
+                .args(["image", "--arch", "x86-64", "--image", image])
+                .current_dir(&ws)
+                .env_remove(harvey::OVERRIDE_VAR)
+                .env_remove(harvey::per_arch_var(Arch::X86_64).unwrap())
+                .env_remove(harvey::per_arch_var(Arch::Aarch64).unwrap())
+                .env_remove(harvey::ALIAS_VAR)
+                .env_remove(ENV_OVERRIDE)
+                .status()
+                .unwrap();
+            assert!(status.success(), "image {image} must assemble with no Harvey tree");
+            let paq = ws.join(format!("target/images/x86_64/{image}.paq"));
+            assert!(paq.is_file(), "{}", paq.display());
+        }
     }
 
     /// Compile a tiny reader against the workspace's `port` rlib (the kernel

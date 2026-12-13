@@ -4146,10 +4146,11 @@ impl CleanStep {
 /// check the `[[library]]` table against the tier-0 list (HARN-03).
 ///
 /// Manifests live at `xtask/manifests/<amd64|arm64>/<image>.toml`; outputs
-/// at `target/images/<x86_64|aarch64>/<image>.{stage,paq,members}`.  The
-/// tree comes from the per-architecture resolver and the archive builder
-/// from the built-in `tools/r9-mkpaqfs` (`--mkpaqfs` or the legacy
-/// environment override wins).
+/// at `target/images/<x86_64|aarch64>/<image>.{stage,paq,members}`.  A
+/// manifest that carries Harvey sources resolves the tree through the
+/// per-architecture resolver; one that carries none reads only the
+/// workspace (RETIRE-04).  The archive builder is the built-in
+/// `tools/r9-mkpaqfs` (`--mkpaqfs` or the legacy environment override wins).
 struct ImageStep {
     arch: Arch,
     image_name: String,
@@ -4410,6 +4411,8 @@ fn assemble_named_image_with(
     }
     // The per-architecture resolver: R9_HARVEY_DIR wins, then
     // R9_HARVEY_DIR_ARM64/_AMD64 (D-21).  No built-in default path (D-01).
+    // A manifest with no Harvey sources resolves no tree at all (RETIRE-04):
+    // its files, directories and generated inputs live in the workspace.
     // The manifest's r9-built members are built first (Phase 9, STD-K05): a
     // `rust` entry whose artifact is under target/std/ names an example
     // program, and the assembler builds it here, so every gate that
@@ -4437,7 +4440,11 @@ fn assemble_named_image_with(
             }
         }
     }
-    let tree = harvey::harvey_dir(arch)?;
+    let tree = if image::uses_harvey_tree(&manifest) {
+        Some(harvey::harvey_dir(arch)?)
+    } else {
+        None
+    };
     let archive_builder = xtask::mkpaqfs::resolve(mkpaqfs, verbose)?;
     let out_dir = ws.join(format!("target/images/{}", arch_dir_name(arch)));
     if verbose {
@@ -4448,10 +4455,10 @@ fn assemble_named_image_with(
             out_dir.join(format!("{image_name}.stage")).display()
         );
     }
-    image::assemble_checked(
+    image::assemble_checked_optional(
         &manifest_path,
-        &tree,
-        std::slice::from_ref(&tree),
+        tree.as_deref(),
+        tree.as_ref().map(std::slice::from_ref).unwrap_or(&[]),
         &ws,
         &out_dir,
         &archive_builder,
@@ -4465,12 +4472,17 @@ fn image_stale(arch: Arch, image_name: &str, paq: &Path) -> Result<bool> {
     let ws = workspace();
     let manifest_path = image_manifest_path(arch, image_name)?;
     let manifest = read_manifest(&manifest_path)?;
-    let tree = harvey::harvey_dir(arch)?;
+    let tree = if image::uses_harvey_tree(&manifest) {
+        Some(harvey::harvey_dir(arch)?)
+    } else {
+        None
+    };
     let Some(paq_mtime) = std::fs::metadata(paq).and_then(|m| m.modified()).ok() else {
         return Ok(true);
     };
     let manifest_dir = manifest_path.parent().unwrap_or(&ws);
-    let mut inputs = image::input_paths(&manifest, manifest_dir, &tree, &ws);
+    let mut inputs =
+        image::input_paths_optional(&manifest, manifest_dir, tree.as_deref(), &ws);
     inputs.push(manifest_path);
     Ok(inputs.iter().any(|input| {
         std::fs::metadata(input)

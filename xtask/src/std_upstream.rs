@@ -208,6 +208,45 @@ pub fn image_manifest(chain: &str, arch_dir: &str) -> String {
     image_manifest_for(chain, arch_dir, "chain", "amd64")
 }
 
+/// The chain text fixtures RETIRE-04 moved into `xtask/fixtures/root/`.
+/// `chain.toml`'s own migration is a follow-up owned by another branch, so
+/// the suite generator resolves these entries through the fixture root
+/// while the chain still says `harvey`; once the chain is migrated the
+/// substitutions are no-ops.
+const WORKSPACE_FIXTURES: [&str; 17] = [
+    "build/x86_64/root-tree/README.md",
+    "adm/timezone/local",
+    "build/x86_64/root-tree/bin/service/tcp17010",
+    "build/x86_64/root-tree/lib/churn-cats.rc",
+    "build/x86_64/root-tree/lib/namespace",
+    "build/x86_64/root-tree/lib/ndb/local.template",
+    "build/x86_64/root-tree/lib/netaddr.rc",
+    "build/x86_64/root-tree/lib/netip-dhcp.rc",
+    "build/x86_64/root-tree/lib/netip-loopback.rc",
+    "build/x86_64/root-tree/lib/netip-static.rc",
+    "build/x86_64/root-tree/lib/netip-tap.rc",
+    "build/x86_64/root-tree/lib/netip-tcp.rc",
+    "build/x86_64/root-tree/lib/netstress.rc",
+    "build/x86_64/root-tree/rc/bin/cpurc",
+    "build/x86_64/root-tree/rc/bin/termrc",
+    "rc/lib/rcmain",
+    "build/x86_64/root-tree/usr/glenda/lib/profile",
+];
+
+fn with_workspace_fixtures(chain: &str, arch_name: &str) -> String {
+    if arch_name != "amd64" {
+        return chain.to_string();
+    }
+    let mut text = chain.to_string();
+    for path in WORKSPACE_FIXTURES {
+        text = text.replace(
+            &format!("source = \"harvey\"\nfrom = \"{path}\"\n"),
+            &format!("source = \"workspace\"\nfrom = \"xtask/fixtures/root/{path}\"\n"),
+        );
+    }
+    text
+}
+
 /// The suite image's manifest for the chain image `chain_image` of the
 /// architecture `arch_name` (`amd64`, `arm64`): the chain's own text, and
 /// the targets under `/t`, built for `arch_dir`.
@@ -217,6 +256,7 @@ pub fn image_manifest_for(
     chain_image: &str,
     arch_name: &str,
 ) -> String {
+    let chain = with_workspace_fixtures(chain, arch_name);
     let image = format!("image = \"{chain_image}\"\n");
     let at =
         chain.find(&image).unwrap_or_else(|| panic!("the chain manifest does not say `{image}`"));

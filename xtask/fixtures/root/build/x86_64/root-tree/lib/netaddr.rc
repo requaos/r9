@@ -1,0 +1,76 @@
+# netaddr.rc — the D-11 single addressing seam for the x86_64 net gates
+# (14-09, XEXEC-05 — the aarch64 Phase-8 seam re-keyed; re-key, don't
+# reinvent).
+#
+# One committed fixture defines guest/host addresses per leg; every
+# gate's assertions and the baked netip-*.rc sweeps derive from it —
+# sourced by root-tree/lib/netip-*.rc and by the composed net gate's
+# typed legs (`. /lib/netaddr.rc' before any $slirp_/$lo_ use).  NO
+# gate or fixture hardcodes a 10.0.2.x or other per-leg address
+# anywhere else (Pitfall 9/D-11's named failure mode, mechanically
+# asserted: the x64 bake gate greps root-tree/lib for venue literals
+# outside this file and a stray fails the gate).
+#
+# Shape: rc-syntax key=value assignments, one commented section per
+# leg, keys prefixed by leg so sourcing the whole file binds every leg
+# unambiguously (a bare guestv4 per leg would be last-wins on source).
+# Consumers take the leg prefix they serve.
+#
+# The x64 re-key carries the v4 keys the Phase-14 gates consume.  The
+# aarch64 seam's v6 keys (slirp_guestv6/gwv6, fec0::) are NOT carried:
+# the Phase-16 trivially-free clause (D-09) was evaluated at 16-02 and
+# v6 is NOT free to verify — no v6 key joins this phase; v6 stays
+# deferred to the phase that first needs it, re-keyed from the
+# aarch64 probe findings THEN.  (Verdict recorded here so the old
+# join-with-Phase-16 anticipation cannot be re-read as a promise.)
+
+# --- loopback leg (the netip-loopback/tcp fixtures: ping 127.0.0.1,
+#     udp echo, tcp/7 echo — all NIC-free, synchronous in the sender's
+#     own drive) ---
+lo_guestv4=127.0.0.1
+
+# --- slirp leg (the netip-static/dhcp fixtures: static ipconfig, DHCP
+#     via ipconfig's dhcpclient) ---
+# qemu -netdev user defaults: vnetwork 10.0.2.0/24, host 10.0.2.2, guest
+# 10.0.2.15 (DHCP start).  Hermetic/unprivileged/CI-able; every
+# slirp-green gate is labeled not-L2-truth (the NOT-L2-TRUTH venue
+# label is an ASSERTED STAGE in the gate capture — Pitfall 10: slirp
+# forgives L2 bugs by design; the tap-leg truth gate is Phase 16's
+# NETIP-08, out of scope here).
+slirp_guestv4=10.0.2.15
+slirp_maskv4=255.255.255.0
+slirp_gwv4=10.0.2.2
+
+# --- tap leg (16-02, D-06/D-08/D-09 — the netip-tap fixture: static
+#     ipconfig + the ARP L2-truth assert + the NETIP-08 soak legs) ---
+# The NAT'd private bridge br0 (D-08, libvirt-default style): the host
+# owns the bridge's .1, masqueraded out the default route, NO
+# LAN-to-bridge inbound; the subnet is collision-free with the slirp
+# leg's /24 and the host LAN (the primary host's existing br0 adopted
+# as the committed value — 16's OQ-1).  THIS is THE L2-truth venue:
+# unlike slirp there is no proxy answering ARP for the gateway — the
+# host's real ARP reply is the evidence NETIP-08 exists for (every
+# slirp-green capture stays labeled NOT-L2-truth, both directions of
+# the venue-honesty rule).
+tap_guestv4=192.168.122.15
+tap_maskv4=255.255.255.0
+tap_gwv4=192.168.122.1
+
+# tcpblast host-echo port (the aarch64 soak dialled slirp_gwv4:blastport
+# with the sweep owning the host-side echo listener; the x64 gate bakes
+# the binary this phase, the soak itself joins with the Phase-16 legs).
+blastport=7777
+
+# --- NIC hardware identity (18-04, AUTH-05/D-12 — OQ4's resolved home) --
+# The guest NIC's MAC: qemu's DEFAULT for an unspecified -device mac
+# (52:54:00:12:34:56 — the qemu virtio-net IAID-OUI default; the kernel
+# prints it per boot: `#l0: virtio: ... 52:54:00:12:34:56').  THIS is
+# the value's SINGLE HOME (the netaddr seam owns it like every other
+# venue constant): local.template's `ether=@ETHER@' token substitutes
+# from here, and mkimage's venue-literal grep extends over the
+# 52:54:00 prefix so a copy anywhere else in root-tree/lib reds the
+# bake (15-D-16's discipline).  Un-prefixed key: NIC hardware data,
+# not per-leg addressing — every leg's NIC carries the same default
+# unless a future leg pins its own (which would grow a leg-prefixed
+# key HERE, never a literal elsewhere).
+ether=52:54:00:12:34:56

@@ -59,6 +59,7 @@
 //! path = "/lib/ndb"                        # image directory
 //! from = "amd64/lib/ndb"                   # tree-relative source directory
 //! members = "smoke-tree.members"           # beside the manifest: `f <rel> <size> <sha256> <mode>`
+//! source = "workspace"                     # optional: harvey (default) | workspace
 //!
 //! [[library]]
 //! name = "libc"                            # tier-0 library audit row (HARN-03)
@@ -153,6 +154,11 @@ pub struct FileEntry {
     /// For `source = "generated"`: the registered generator name.
     #[serde(default)]
     pub generator: Option<String>,
+    /// For `generator = "ndb-template"`: where `from` and `seam` resolve —
+    /// `harvey` (the resolved tree, the default) or `workspace` (one r9
+    /// repository file).
+    #[serde(default)]
+    pub template_source: Option<Source>,
     /// For `generator = "ndb-template"`: the template tokens to
     /// substitute.  A token the list omits is left in the output and
     /// fails the bake (`@AUTHDOM@` and the netaddr seam keys are the
@@ -183,7 +189,11 @@ pub struct FileEntry {
 pub struct TreeEntry {
     /// Absolute path inside the image (the directory files land under).
     pub path: String,
-    /// Tree-relative source directory.
+    /// Where the directory comes from: `harvey` (the resolved tree, the
+    /// default) or `workspace` (r9's own tree).
+    #[serde(default)]
+    pub source: Option<Source>,
+    /// Tree- or workspace-relative source directory.
     pub from: String,
     /// Members file beside the manifest: `f <relpath> <size> <sha256> <mode>`.
     pub members: String,
@@ -378,6 +388,11 @@ pub fn validate(manifest: &Manifest) -> Result<()> {
             &manifest.image,
             &format!("[[tree]] {} `from`", tree.path),
         )?;
+        validate_dir_source(
+            tree.source,
+            &manifest.image,
+            &format!("[[tree]] {}", tree.path),
+        )?;
         validate_relative(
             &tree.members,
             &manifest.image,
@@ -413,6 +428,17 @@ pub fn validate(manifest: &Manifest) -> Result<()> {
 /// Per-source validation: each kind's required fields, absent fields it
 /// must not carry, and the generator registry (`IMAGE-GENERATOR`).
 fn validate_file_entry(file: &FileEntry, image: &str) -> Result<()> {
+    if file.template_source.is_some()
+        && !(file.source == Source::Generated
+            && file.generator.as_deref() == Some("ndb-template"))
+    {
+        return Err(format!(
+            "image manifest for \"{image}\": entry {} carries `template_source` but is not a \
+             generator = \"ndb-template\" entry",
+            file.path
+        )
+        .into());
+    }
     match file.source {
         Source::Harvey => {
             let from = require_field(file, image, "from")?;
@@ -503,6 +529,11 @@ fn validate_file_entry(file: &FileEntry, image: &str) -> Result<()> {
                         from,
                         image,
                         &format!("entry {} `from` (the template)", file.path),
+                    )?;
+                    validate_dir_source(
+                        file.template_source,
+                        image,
+                        &format!("entry {} `template_source`", file.path),
                     )?;
                     let seam = require_field(file, image, "seam")?;
                     validate_relative(
@@ -742,6 +773,36 @@ fn validate_relative(from: &str, image: &str, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// A directory source is one of the file-carrying roots: the Harvey tree or
+/// r9's workspace.  `rust`, `generated` and `tree` are not directory kinds.
+fn validate_dir_source(source: Option<Source>, image: &str, what: &str) -> Result<()> {
+    match source.unwrap_or(Source::Harvey) {
+        Source::Harvey | Source::Workspace => Ok(()),
+        other => Err(format!(
+            "image manifest for \"{image}\": {what} source = {other:?} is not one of \
+             \"harvey\", \"workspace\""
+        )
+        .into()),
+    }
+}
+
+/// Whether assembling `manifest` reads the resolved Harvey tree at all.
+///
+/// A manifest whose every file and directory is `rust`, `workspace` or a
+/// generator that reads the workspace carries no Harvey dependency: xtask
+/// must not resolve the per-architecture tree variables for it (RETIRE-04).
+pub fn uses_harvey_tree(manifest: &Manifest) -> bool {
+    let harvey = |source: Option<Source>| source.unwrap_or(Source::Harvey) == Source::Harvey;
+    manifest.file.iter().any(|file| match file.source {
+        Source::Harvey => true,
+        Source::Generated => {
+            file.generator.as_deref() == Some("ndb-template") && harvey(file.template_source)
+        }
+        _ => false,
+    }) || manifest.tree.iter().any(|tree| harvey(tree.source))
+        || !manifest.library.is_empty()
+}
+
 /// Parse an octal mode string.
 fn parse_mode(mode: &str, image: &str, path: &str) -> Result<u32> {
     match u32::from_str_radix(mode, 8) {
@@ -809,11 +870,11 @@ fn parse_tree_members(text: &str, image: &str, path: &Path) -> Result<Vec<TreeMe
     Ok(members)
 }
 
-/// Stage `manifest` from `tree` (and, for `rust` entries, `workspace`) into
-/// `stage_dir`.
+/// Stage `manifest` from `tree` (and, for `rust` and `workspace` entries,
+/// `workspace`) into `stage_dir`.
 ///
 /// `stage_dir` is recreated from scratch on every call.  Each `harvey`
-/// entry is copied from `<tree>/<from>`, each `rust` entry from
+/// entry is copied from `<tree>/<from>`, each `rust`/`workspace` entry from
 /// `<workspace>/<from>`, each `dir` entry created, and each `[[tree]]`
 /// source directory expanded to every file under it (the members file
 /// supplies the mode a listed file must carry).  A missing source is
@@ -828,24 +889,33 @@ pub fn stage_full(
     workspace: &Path,
     stage_dir: &Path,
 ) -> Result<()> {
-    stage_full_with(manifest, manifest_dir, tree, workspace, stage_dir, None)
+    stage_full_with(manifest, manifest_dir, Some(tree), workspace, stage_dir, None)
 }
 
 /// [`stage_full`] with the per-bake generator state: `generated` carries
 /// the authdomain directory and token when the bake ran the generator,
 /// and the `ndb-template` substitution reads it (plus the tree's seam).
+/// `tree` is `None` for a manifest with no Harvey sources (RETIRE-04):
+/// every input then resolves in the workspace.
 fn stage_full_with(
     manifest: &Manifest,
     manifest_dir: &Path,
-    tree: &Path,
+    tree: Option<&Path>,
     workspace: &Path,
     stage_dir: &Path,
     generated: Option<&GeneratedBake>,
 ) -> Result<()> {
-    let canonical_tree = tree.canonicalize().map_err(|e| -> crate::DynError {
-        format!("image manifest for \"{}\": Harvey tree {}: {e}", manifest.image, tree.display())
+    let canonical_tree = match tree {
+        Some(tree) => Some(tree.canonicalize().map_err(|e| -> crate::DynError {
+            format!(
+                "image manifest for \"{}\": Harvey tree {}: {e}",
+                manifest.image,
+                tree.display()
+            )
             .into()
-    })?;
+        })?),
+        None => None,
+    };
     let canonical_workspace = workspace.canonicalize().map_err(|e| -> crate::DynError {
         format!(
             "image manifest for \"{}\": workspace {}: {e}",
@@ -869,6 +939,15 @@ fn stage_full_with(
         match file.source {
             Source::Harvey => {
                 let from = file.from.as_deref().unwrap_or_default();
+                let tree = tree.ok_or_else(|| -> crate::DynError {
+                    format!(
+                        "image manifest for \"{}\": entry {} source = \"harvey\" needs a Harvey \
+                         tree, and this manifest resolves none",
+                        manifest.image, file.path
+                    )
+                    .into()
+                })?;
+                let canonical_tree = canonical_tree.as_deref().expect("a Harvey tree canonicalizes");
                 let src = tree.join(from);
                 if !src.is_file() {
                     return Err(missing_error(manifest, file, from, &src));
@@ -881,7 +960,7 @@ fn stage_full_with(
                     )
                     .into()
                 })?;
-                if !canonical_src.starts_with(&canonical_tree) {
+                if !canonical_src.starts_with(canonical_tree) {
                     return Err(format!(
                         "IMAGE-PATH: image \"{}\" entry {} source {} is a symlink resolving to {} \
                          outside the Harvey tree {} — a manifest source cannot escape the tree",
@@ -1004,7 +1083,19 @@ fn stage_full_with(
                     }
                     "ndb-template" => {
                         let from = file.from.as_deref().unwrap_or_default();
-                        let template_path = tree.join(from);
+                        let base = match file.template_source.unwrap_or(Source::Harvey) {
+                            Source::Harvey => tree.ok_or_else(|| -> crate::DynError {
+                                format!(
+                                    "IMAGE-GENERATOR ndb-template: image \"{}\" entry {} reads a \
+                                     Harvey template, and this manifest resolves no Harvey tree",
+                                    manifest.image, file.path
+                                )
+                                .into()
+                            })?,
+                            Source::Workspace => workspace,
+                            _ => unreachable!("validate_file_entry rejects other template sources"),
+                        };
+                        let template_path = base.join(from);
                         let template = fs::read_to_string(&template_path).map_err(
                             |e| -> crate::DynError {
                                 format!(
@@ -1017,7 +1108,7 @@ fn stage_full_with(
                                 .into()
                             },
                         )?;
-                        let seam_path = tree.join(file.seam.as_deref().unwrap_or_default());
+                        let seam_path = base.join(file.seam.as_deref().unwrap_or_default());
                         let seam = read_seam(&seam_path, &manifest.image, &file.path)?;
                         let template = strip_lines(
                             &template,
@@ -1079,11 +1170,26 @@ fn stage_full_with(
         let members = parse_tree_members(&text, &manifest.image, &members_path)?;
         let by_rel: HashMap<&str, &TreeMember> =
             members.iter().map(|member| (member.rel.as_str(), member)).collect();
-        let src_root = tree.join(&tree_entry.from);
+        let (base, canonical_base, where_) = match tree_entry.source.unwrap_or(Source::Harvey) {
+            Source::Harvey => {
+                let tree = tree.ok_or_else(|| -> crate::DynError {
+                    format!(
+                        "image manifest for \"{}\": [[tree]] {} reads the Harvey tree, and this \
+                         manifest resolves none",
+                        manifest.image, tree_entry.path
+                    )
+                    .into()
+                })?;
+                (tree, canonical_tree.as_deref().expect("a Harvey tree canonicalizes"), "the Harvey tree")
+            }
+            Source::Workspace => (workspace, canonical_workspace.as_path(), "the workspace"),
+            _ => unreachable!("validate rejects other tree sources"),
+        };
+        let src_root = base.join(&tree_entry.from);
         if !src_root.is_dir() {
             return Err(format!(
                 "IMAGE-DRIFT missing: image \"{}\" [[tree]] {} source {} is not a directory in \
-                 the resolved Harvey tree ({})",
+                 {where_} ({})",
                 manifest.image,
                 tree_entry.path,
                 tree_entry.from,
@@ -1100,15 +1206,14 @@ fn stage_full_with(
             )
             .into()
         })?;
-        if !canonical_root.starts_with(&canonical_tree) {
+        if !canonical_root.starts_with(canonical_base) {
             return Err(format!(
-                "IMAGE-PATH: image \"{}\" [[tree]] {} source {} resolves to {} outside the Harvey \
-                 tree {}",
+                "IMAGE-PATH: image \"{}\" [[tree]] {} source {} resolves to {} outside {where_} {}",
                 manifest.image,
                 tree_entry.path,
                 tree_entry.from,
                 canonical_root.display(),
-                canonical_tree.display()
+                canonical_base.display()
             )
             .into());
         }
@@ -1125,15 +1230,15 @@ fn stage_full_with(
             let canonical_src = src.canonicalize().map_err(|e| -> crate::DynError {
                 format!("tree member {}: {e}", src.display()).into()
             })?;
-            if !canonical_src.starts_with(&canonical_tree) {
+            if !canonical_src.starts_with(canonical_base) {
                 return Err(format!(
                     "IMAGE-PATH: image \"{}\" [[tree]] {} member {} is a symlink resolving to {} \
-                     outside the Harvey tree {}",
+                     outside {where_} {}",
                     manifest.image,
                     tree_entry.path,
                     rel,
                     canonical_src.display(),
-                    canonical_tree.display()
+                    canonical_base.display()
                 )
                 .into());
             }
@@ -1447,9 +1552,23 @@ fn check_drift(
 /// HARN-05 amended 2026-11-29): its artifact must be an std build's, under
 /// `target/std/`, and nothing else may occupy its path — another entry, or
 /// a file of the Harvey tree (to stand in for that, `replaces` names it).
+#[cfg(test)]
 fn check_provenance(
     manifest: &Manifest,
     tree: &Path,
+    harvey_roots: &[PathBuf],
+    workspace: &Path,
+) -> Result<()> {
+    check_provenance_optional(manifest, Some(tree), harvey_roots, workspace)
+}
+
+/// [`check_provenance`] for a manifest that resolves no Harvey tree: the
+/// workspace containment rule still holds, while `replaces` is history
+/// (there is no Harvey artifact left to compare) and a new member cannot
+/// collide with a tree nothing resolved.
+fn check_provenance_optional(
+    manifest: &Manifest,
+    tree: Option<&Path>,
     harvey_roots: &[PathBuf],
     workspace: &Path,
 ) -> Result<()> {
@@ -1505,6 +1624,9 @@ fn check_provenance(
             check_new_member(manifest, file, &canonical_src, &canonical_workspace, tree)?;
             continue;
         };
+        let Some(tree) = tree else {
+            continue;
+        };
         let replaced = tree.join(replaces);
         if !replaced.is_file() {
             return Err(format!(
@@ -1541,7 +1663,7 @@ fn check_new_member(
     file: &FileEntry,
     canonical_src: &Path,
     canonical_workspace: &Path,
-    tree: &Path,
+    tree: Option<&Path>,
 ) -> Result<()> {
     let from = file.from.as_deref().unwrap_or_default();
     let std_dir = canonical_workspace.join("target").join("std");
@@ -1575,6 +1697,9 @@ fn check_new_member(
         )
         .into());
     }
+    let Some(tree) = tree else {
+        return Ok(());
+    };
     let harveys = tree.join(relative);
     if harveys.exists() {
         return Err(format!(
@@ -1847,10 +1972,11 @@ fn find_at_token(text: &str) -> Option<String> {
 /// The bake-time p9sk1 domain: a fresh generator run (`-o`), the authdom
 /// token (`-i`), and the password read from the same run's `auth-creds` for
 /// output filtering.  Each bake gets a new directory and a new domain; the
-/// generator runs from the Harvey tree (its `authdomain.local` default).
+/// generator runs from the resolved tree when the manifest carries one
+/// (its `authdomain.local` default), the workspace otherwise.
 fn generate_authdomain(
     manifest: &Manifest,
-    tree: &Path,
+    base: &Path,
     out_dir: &Path,
     generator: Option<&Path>,
     log: &mut dyn Write,
@@ -1883,7 +2009,7 @@ fn generate_authdomain(
     let output = Command::new(generator)
         .arg("-o")
         .arg(&dir)
-        .current_dir(tree)
+        .current_dir(base)
         .output()
         .map_err(|e| -> crate::DynError {
             format!(
@@ -1930,7 +2056,7 @@ fn generate_authdomain(
     let info = Command::new(generator)
         .arg("-i")
         .arg(&dir)
-        .current_dir(tree)
+        .current_dir(base)
         .output()
         .map_err(|e| -> crate::DynError {
             format!(
@@ -1981,7 +2107,7 @@ fn generate_authdomain(
 fn verify_authdomain_pairing(
     manifest: &Manifest,
     stage_dir: &Path,
-    tree: &Path,
+    base: &Path,
     generator: &Path,
     out_dir: &Path,
     log: &mut dyn Write,
@@ -2016,7 +2142,7 @@ fn verify_authdomain_pairing(
     let output = Command::new(generator)
         .arg("-V")
         .arg(&verify)
-        .current_dir(tree)
+        .current_dir(base)
         .output()
         .map_err(|e| -> crate::DynError {
             format!(
@@ -2065,12 +2191,33 @@ pub fn assemble_checked(
     out_dir: &Path,
     mkpaqfs: &Path,
 ) -> Result<Assembled> {
+    assemble_checked_optional(
+        manifest_path,
+        Some(tree),
+        harvey_roots,
+        workspace,
+        out_dir,
+        mkpaqfs,
+    )
+}
+
+/// [`assemble_checked`] with the Harvey tree optional (RETIRE-04): a
+/// manifest with no Harvey sources passes `None`, and nothing resolves or
+/// reads a Harvey-tree variable.
+pub fn assemble_checked_optional(
+    manifest_path: &Path,
+    tree: Option<&Path>,
+    harvey_roots: &[PathBuf],
+    workspace: &Path,
+    out_dir: &Path,
+    mkpaqfs: &Path,
+) -> Result<Assembled> {
     let authdomain_gen = std::env::var("R9_AUTHDOMAIN_GEN")
         .ok()
         .filter(|value| !value.trim().is_empty())
         .map(PathBuf::from);
     let mut log = std::io::stdout();
-    assemble_checked_with(
+    assemble_checked_with_tree(
         manifest_path,
         tree,
         harvey_roots,
@@ -2085,9 +2232,32 @@ pub fn assemble_checked(
 /// The testable seam of [`assemble_checked`]: the generator path and the
 /// log sink are explicit, so a unit test can drive a fake generator and
 /// scan every line the assembler emits for a password.
+#[cfg(test)]
 fn assemble_checked_with(
     manifest_path: &Path,
     tree: &Path,
+    harvey_roots: &[PathBuf],
+    workspace: &Path,
+    out_dir: &Path,
+    mkpaqfs: &Path,
+    authdomain_gen: Option<&Path>,
+    log: &mut dyn std::io::Write,
+) -> Result<Assembled> {
+    assemble_checked_with_tree(
+        manifest_path,
+        Some(tree),
+        harvey_roots,
+        workspace,
+        out_dir,
+        mkpaqfs,
+        authdomain_gen,
+        log,
+    )
+}
+
+fn assemble_checked_with_tree(
+    manifest_path: &Path,
+    tree: Option<&Path>,
     harvey_roots: &[PathBuf],
     workspace: &Path,
     out_dir: &Path,
@@ -2104,14 +2274,15 @@ fn assemble_checked_with(
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(out_dir)?;
-    let generated = generate_authdomain(&manifest, tree, out_dir, authdomain_gen, log)?;
+    let base = tree.unwrap_or(workspace);
+    let generated = generate_authdomain(&manifest, base, out_dir, authdomain_gen, log)?;
     let stage_dir = out_dir.join(format!("{}.stage", manifest.image));
     stage_full_with(&manifest, manifest_dir, tree, workspace, &stage_dir, Some(&generated))?;
     if let Some(domain_dir) = &generated.authdomain_dir {
         let generator = authdomain_gen.ok_or_else(|| -> crate::DynError {
             "R9_AUTHDOMAIN_GEN disappeared between the generate and pairing steps".into()
         })?;
-        verify_authdomain_pairing(&manifest, &stage_dir, tree, generator, out_dir, log)?;
+        verify_authdomain_pairing(&manifest, &stage_dir, base, generator, out_dir, log)?;
         let creds_out = out_dir.join(format!("{}.creds", manifest.image));
         write_creds(&domain_dir.join("auth-creds"), &creds_out, &manifest.image)?;
         let _ = writeln!(log, "image: creds {} (mode 0600)", creds_out.display());
@@ -2121,7 +2292,7 @@ fn assemble_checked_with(
     }
     let expected = expected_members(&manifest, manifest_dir)?;
     check_drift(&manifest, &expected, &stage_dir)?;
-    check_provenance(&manifest, tree, harvey_roots, workspace)?;
+    check_provenance_optional(&manifest, tree, harvey_roots, workspace)?;
     fs::create_dir_all(out_dir)?;
     let paq = out_dir.join(format!("{}.paq", manifest.image));
     bake(mkpaqfs, &stage_dir, &paq)?;
@@ -2224,19 +2395,29 @@ fn std_program_name(from: &str) -> Option<&str> {
 }
 
 /// The paths a manifest's bake depends on (the staleness check reads their
-/// mtimes): every `harvey` source, every `rust` artifact, every `[[tree]]`
-/// source file, and the `[[tree]]` members files.
+/// mtimes): every `harvey` source, every `rust`/`workspace` input, every
+/// `[[tree]]` source file, and the `[[tree]]` members files.
 pub fn input_paths(
     manifest: &Manifest,
     manifest_dir: &Path,
     tree: &Path,
     workspace: &Path,
 ) -> Vec<PathBuf> {
+    input_paths_optional(manifest, manifest_dir, Some(tree), workspace)
+}
+
+/// [`input_paths`] with the Harvey tree optional (RETIRE-04).
+pub fn input_paths_optional(
+    manifest: &Manifest,
+    manifest_dir: &Path,
+    tree: Option<&Path>,
+    workspace: &Path,
+) -> Vec<PathBuf> {
     let mut inputs = Vec::new();
     for file in &manifest.file {
         match file.source {
             Source::Harvey => {
-                if let Some(from) = &file.from {
+                if let (Some(from), Some(tree)) = (&file.from, tree) {
                     inputs.push(tree.join(from));
                 }
             }
@@ -2252,12 +2433,17 @@ pub fn input_paths(
             }
             Source::Generated => {
                 if file.generator.as_deref() == Some("ndb-template") {
-                    if let Some(from) = &file.from {
-                        inputs.push(tree.join(from));
+                    let base = match file.template_source.unwrap_or(Source::Harvey) {
+                        Source::Harvey => tree,
+                        Source::Workspace => Some(workspace),
+                        _ => None,
+                    };
+                    if let (Some(from), Some(base)) = (&file.from, base) {
+                        inputs.push(base.join(from));
                     }
-                }
-                if let Some(seam) = &file.seam {
-                    inputs.push(tree.join(seam));
+                    if let (Some(seam), Some(base)) = (&file.seam, base) {
+                        inputs.push(base.join(seam));
+                    }
                 }
             }
             Source::Tree => {}
@@ -2265,9 +2451,16 @@ pub fn input_paths(
     }
     for tree_entry in &manifest.tree {
         inputs.push(manifest_dir.join(&tree_entry.members));
-        let mut files = Vec::new();
-        if walk_files(&tree.join(&tree_entry.from), &mut files).is_ok() {
-            inputs.extend(files);
+        let base = match tree_entry.source.unwrap_or(Source::Harvey) {
+            Source::Harvey => tree,
+            Source::Workspace => Some(workspace),
+            _ => None,
+        };
+        if let Some(base) = base {
+            let mut files = Vec::new();
+            if walk_files(&base.join(&tree_entry.from), &mut files).is_ok() {
+                inputs.extend(files);
+            }
         }
     }
     inputs
@@ -4248,5 +4441,84 @@ tokens = ["@GUESTV4@", "@MASKV4@", "@GWV4@", "@ETHER@"]
             .replace("seam = \"build/x86_64/root-tree/lib/netaddr.rc\"\n", "");
         let err = parse_manifest(&no_seam).unwrap_err().to_string();
         assert!(err.contains("seam"), "{err}");
+    }
+
+    /// RETIRE-04: a manifest with no Harvey source resolves no Harvey tree;
+    /// the fixture-migrated amd64 images are the proof.
+    #[test]
+    fn the_migrated_amd64_manifests_carry_no_harvey_sources() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("manifests/amd64");
+        for name in [
+            "auth", "churn", "cpu", "largemem", "marker", "mempressure", "net", "services",
+            "smpstress", "substrate", "suite",
+        ] {
+            let text = fs::read_to_string(root.join(format!("{name}.toml"))).unwrap();
+            let manifest = parse_manifest(&text).unwrap();
+            assert!(!uses_harvey_tree(&manifest), "{name}.toml still resolves a Harvey tree");
+        }
+        for name in ["chain", "libraries", "tier"] {
+            let text = fs::read_to_string(root.join(format!("{name}.toml"))).unwrap();
+            let manifest = parse_manifest(&text).unwrap();
+            assert!(uses_harvey_tree(&manifest), "{name}.toml must still resolve a Harvey tree");
+        }
+    }
+
+    /// A workspace-only manifest stages, bakes and member-lists with no
+    /// Harvey tree passed at all (RETIRE-04).
+    #[test]
+    fn a_workspace_only_manifest_assembles_without_a_harvey_tree() {
+        let scratch = Scratch::new("workspace-only");
+        let workspace = scratch.0.join("ws");
+        fs::create_dir_all(workspace.join("fixtures")).unwrap();
+        fs::write(workspace.join("fixtures/hello.rc"), b"echo hello\n").unwrap();
+        let manifest = "\
+schema = 1
+arch = \"amd64\"
+image = \"t\"
+
+[[file]]
+path = \"/hello.rc\"
+source = \"workspace\"
+from = \"fixtures/hello.rc\"
+mode = \"0644\"
+";
+        let manifest_path = workspace.join("t.toml");
+        fs::write(&manifest_path, manifest).unwrap();
+        let mkpaqfs = fake_mkpaqfs(&scratch);
+        let mut log = Vec::new();
+        let assembled = assemble_checked_with_tree(
+            &manifest_path,
+            None,
+            &[],
+            &workspace,
+            &scratch.0.join("out"),
+            &mkpaqfs,
+            None,
+            &mut log,
+        )
+        .expect("a workspace-only manifest needs no Harvey tree");
+        assert_eq!(assembled.members.len(), 1);
+        assert_eq!(assembled.r9_members, vec!["hello.rc".to_string()]);
+        assert_eq!(
+            fs::read(assembled.stage_dir.join("hello.rc")).unwrap(),
+            b"echo hello\n"
+        );
+    }
+
+    /// `template_source` belongs only to a generator = "ndb-template" entry
+    /// and names one of the two file-carrying roots.
+    #[test]
+    fn template_source_is_validated() {
+        let stray = sample_manifest().replace(
+            "from = \"build/aarch64/smoke-out/init\"\n",
+            "from = \"build/aarch64/smoke-out/init\"\ntemplate_source = \"workspace\"\n",
+        );
+        let err = parse_manifest(&stray).unwrap_err().to_string();
+        assert!(err.contains("template_source"), "{err}");
+
+        let bad = generator_manifest(None)
+            .replace("generator = \"ndb-template\"\n", "generator = \"ndb-template\"\ntemplate_source = \"rust\"\n");
+        let err = parse_manifest(&bad).unwrap_err().to_string();
+        assert!(err.contains("template_source"), "{err}");
     }
 }
