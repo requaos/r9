@@ -22,6 +22,7 @@ pub enum Node {
     Mouse,
     Cons,
     ConsCtl,
+    Kbd,
     Snarf,
     Draw,
     DrawNew,
@@ -61,6 +62,7 @@ impl Node {
             Self::Mouse => "mouse".to_string(),
             Self::Cons => "cons".to_string(),
             Self::ConsCtl => "consctl".to_string(),
+            Self::Kbd => "kbd".to_string(),
             Self::Snarf => "snarf".to_string(),
             Self::Draw => "draw".to_string(),
             Self::DrawNew => "new".to_string(),
@@ -87,6 +89,7 @@ impl Node {
             Self::Mouse => 3,
             Self::Cons => 4,
             Self::ConsCtl => 5,
+            Self::Kbd => 20,
             Self::Snarf => 6,
             Self::Draw => 7,
             Self::DrawNew => 8,
@@ -113,6 +116,7 @@ impl Node {
             Self::SafDir(_) => DMDIR | 0o555,
             Self::Mouse | Self::Audio | Self::CameraBack | Self::CameraFront => 0o600,
             Self::Cons | Self::Snarf | Self::Sensors | Self::CameraQr | Self::SafFile(_) => 0o666,
+            Self::Kbd => 0o600,
             Self::ConsCtl | Self::Notify => 0o222,
             Self::Intent => 0o200,
             Self::DrawNew | Self::AudioCtl => 0o660,
@@ -146,9 +150,14 @@ impl<H: PlatformHost> Term9pServer<H> {
 
     /// Build the handler over a host shared with the session runtime.
     pub fn new_shared(host: Arc<H>) -> Self {
+        Self::new_shared_with_input(host, InputHub::new())
+    }
+
+    /// Build the handler over a host and an input queue the UI also feeds.
+    pub fn new_shared_with_input(host: Arc<H>, input: InputHub) -> Self {
         Self {
             host,
-            input: InputHub::new(),
+            input,
             latched: HashMap::new(),
             files: HashMap::new(),
             draw: DevDrawServer::new(),
@@ -209,6 +218,7 @@ impl<H: PlatformHost> Term9pServer<H> {
             Node::Dev => vec![
                 Node::Cons,
                 Node::ConsCtl,
+                Node::Kbd,
                 Node::Mouse,
                 Node::Snarf,
                 Node::Draw,
@@ -386,6 +396,13 @@ impl<H: PlatformHost> Handler for Term9pServer<H> {
                 let n = available.min(buf.len());
                 let mut tmp = vec![0u8; n];
                 let n = self.input.read_cons(&mut tmp);
+                copy_out(&tmp[..n], offset, buf)
+            }
+            Node::Kbd => {
+                let available = self.input.kbd_len();
+                let n = available.min(buf.len());
+                let mut tmp = vec![0u8; n];
+                let n = self.input.read_kbd(&mut tmp);
                 copy_out(&tmp[..n], offset, buf)
             }
             Node::Snarf | Node::Sensors | Node::CameraBack | Node::CameraFront | Node::CameraQr => {
