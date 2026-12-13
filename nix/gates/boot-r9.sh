@@ -44,8 +44,6 @@
 #                  arrive ONLY via this nix-controlled, read-only store
 #                  path (no caller-supplied kernel path is exec'd;
 #                  presence is validated before launch).
-#   R9_MKPAQFS     REQUIRED — the host mkpaqfs the image engine bakes
-#                  with (the flake's r9-mkpaqfs).
 #   R9_GATE_OUT    output dir (default target/gates/boot-r9); the patched
 #                  DTB copy lives under it.
 #   R9_ACCEL       auto (default) | hvf | kvm | tcg — auto picks hvf on
@@ -92,9 +90,6 @@ err() { echo "error: $*" >&2; exit 1; }
 
 [ -n "${R9_KERNEL_PKG:-}" ] || err "R9_KERNEL_PKG unset — run via the flake app (nix run .#boot-r9), which exports the r9 kernel-virt store path"
 [ -d "$R9_KERNEL_PKG" ] || err "R9_KERNEL_PKG $R9_KERNEL_PKG: not a directory (unrealised store path?)"
-[ -n "${R9_MKPAQFS:-}" ] || err "R9_MKPAQFS unset — run via the flake app (nix run .#boot-r9), which exports the host mkpaqfs"
-[ -f "$R9_MKPAQFS" ] && [ -x "$R9_MKPAQFS" ] \
-	|| err "R9_MKPAQFS $R9_MKPAQFS: not an executable file (want <pkg>/bin/mkpaqfs)"
 
 R9_KERNEL="$R9_KERNEL_PKG/kernel-virt.elf"
 if [ ! -f "$R9_KERNEL" ]; then

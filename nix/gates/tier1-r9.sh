@@ -42,8 +42,6 @@
 #                  self.packages.<system>.kernel-virt.  Kernel and DTB
 #                  arrive ONLY via this nix-controlled, read-only store
 #                  path (presence validated before launch).
-#   R9_MKPAQFS     REQUIRED — the host mkpaqfs the image engine bakes
-#                  with (the flake's r9-mkpaqfs).
 #   R9_GATE_OUT    output dir (default target/gates/tier1-r9); the
 #                  patched DTB copy and the capture live under it.
 #   R9_TIER1_LOG   default $R9_GATE_OUT/tier1-r9.log (the serial capture).
@@ -95,9 +93,6 @@ R9_TIER1_DRIVER="${R9_TIER1_DRIVER:-$R9_ROOT/gates/aarch64/tier1-r9.expect}"
 
 [ -n "${R9_KERNEL_PKG:-}" ] || err "R9_KERNEL_PKG unset — run via the flake app (nix run .#boot-r9-tier1), which exports the r9 kernel-virt store path"
 [ -d "$R9_KERNEL_PKG" ] || err "R9_KERNEL_PKG $R9_KERNEL_PKG: not a directory (unrealised store path?)"
-[ -n "${R9_MKPAQFS:-}" ] || err "R9_MKPAQFS unset — run via the flake app (nix run .#boot-r9-tier1), which exports the host mkpaqfs"
-[ -f "$R9_MKPAQFS" ] && [ -x "$R9_MKPAQFS" ] \
-	|| err "R9_MKPAQFS $R9_MKPAQFS: not an executable file (want <pkg>/bin/mkpaqfs)"
 
 R9_KERNEL="$R9_KERNEL_PKG/kernel-virt.elf"
 if [ ! -f "$R9_KERNEL" ]; then

@@ -25,7 +25,7 @@ err() { echo "error: $*" >&2; exit 1; }
 R9_SMOKE_DRIVER="${R9_SMOKE_DRIVER:-$R9_ROOT/gates/x86_64/swap-tier2.expect}"
 [ -f "$R9_SMOKE_DRIVER" ] || err "R9_SMOKE_DRIVER=$R9_SMOKE_DRIVER missing"
 
-for v in R9_KERNEL_X64_PKG R9_ISO_BUILDER R9_MKPAQFS; do
+for v in R9_KERNEL_X64_PKG R9_ISO_BUILDER; do
 	[ -n "${!v:-}" ] || err "$v unset — run via nix run .#boot-r9-swap-x64"
 done
 [ -d "$R9_KERNEL_X64_PKG" ] || err "R9_KERNEL_X64_PKG not a directory"
@@ -36,7 +36,6 @@ if [ ! -f "$R9_KERNEL" ]; then
 fi
 [ -n "$R9_KERNEL" ] && [ -f "$R9_KERNEL" ] || err "kernel-x64.elf not found under $R9_KERNEL_X64_PKG"
 [ -x "$R9_ISO_BUILDER" ] || err "R9_ISO_BUILDER not executable"
-[ -x "$R9_MKPAQFS" ] || err "R9_MKPAQFS not executable"
 
 R9_MEM="${R9_MEM:-256M}"
 R9_PALLOC_MAX_FRAMES="${R9_PALLOC_MAX_FRAMES:-4096}"

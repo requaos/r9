@@ -15,7 +15,7 @@
 # factotum's proto=noise_ik RPC; each client mounts the sealed tree and
 # executes the remote ELF64.
 #
-# Env: R9_KERNEL_PKG, R9_HARVEY_DIR_ARM64, R9_MKPAQFS, R9_QEMU,
+# Env: R9_KERNEL_PKG, R9_HARVEY_DIR_ARM64, R9_QEMU,
 #      R9_MESH_VENUE, R9_ACCEL (hvf|tcg), R9_CPU,
 #      R9_SOCKET_VMNET_CLIENT, R9_SOCKET_VMNET (vmnet),
 #      R9_MESH_SOCK (stream), R9_VDE_SWITCH, R9_VDE_CTL (vde),
@@ -74,7 +74,6 @@ err() { echo "error: $*" >&2; exit 1; }
 [ -n "$HARVEY" ] || err "R9_HARVEY_DIR_ARM64 unset — run via the flake app"
 [ -f "$HARVEY/HARVEY-TREE" ] || err "$HARVEY is not the flake's arm64 tree"
 [ -n "${R9_KERNEL_PKG:-}" ] || err "R9_KERNEL_PKG unset"
-[ -n "${R9_MKPAQFS:-}" ] || err "R9_MKPAQFS unset"
 [ -f "$R9_ROOT/Cargo.toml" ] || err "R9_ROOT is not an r9 checkout"
 
 if [ "$R9_MESH_VENUE" = vmnet ]; then

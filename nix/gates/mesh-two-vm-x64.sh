@@ -7,7 +7,7 @@
 # /mnt/amd64/bin/rhello.
 #
 # Env: R9_KERNEL_X64_PKG, R9_ISO_BUILDER, R9_HARVEY_DIR_AMD64,
-#      R9_MKPAQFS, R9_QEMU, R9_ACCEL (kvm|tcg), R9_CPU, R9_GATE_OUT.
+#      R9_QEMU, R9_ACCEL (kvm|tcg), R9_CPU, R9_GATE_OUT.
 set -euo pipefail
 R9_ROOT="${R9_ROOT:-$PWD}"
 R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/mesh-two-vm-x64}"
@@ -15,7 +15,7 @@ HARVEY="${R9_HARVEY_DIR_AMD64:-}"
 err() { echo "error: $*" >&2; exit 1; }
 [ -n "$HARVEY" ] || err "R9_HARVEY_DIR_AMD64 unset — run via the flake app"
 [ -f "$HARVEY/HARVEY-TREE" ] || err "$HARVEY is not the flake's amd64 tree"
-for v in R9_KERNEL_X64_PKG R9_ISO_BUILDER R9_MKPAQFS; do
+for v in R9_KERNEL_X64_PKG R9_ISO_BUILDER; do
     [ -n "${!v:-}" ] || err "$v unset — run via the flake app"
 done
 R9_ACCEL="${R9_ACCEL:-tcg}"

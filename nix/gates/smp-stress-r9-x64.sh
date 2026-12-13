@@ -30,7 +30,6 @@
 #   R9_ROOT             the r9 checkout root (default $PWD).
 #   R9_KERNEL_X64_PKG   REQUIRED — the kernel-x64 package store path.
 #   R9_ISO_BUILDER      REQUIRED — r9's iso-builder executable.
-#   R9_MKPAQFS          REQUIRED — the host mkpaqfs (image bake).
 #   R9_GATE_OUT         output dir (default target/gates/smp-stress-r9-x64).
 #   R9_SMOKE_LOG        default $R9_GATE_OUT/smp-stress-r9-x64.log.
 #   R9_SMOKE_DRIVER     default $R9_ROOT/gates/x86_64/smp-stress.expect.
@@ -69,7 +68,7 @@ R9_SMOKE_DRIVER="${R9_SMOKE_DRIVER:-$R9_ROOT/gates/x86_64/smp-stress.expect}"
 
 # --- step 0: the kernel-package + builder + assembler contract ---------
 
-for v in R9_KERNEL_X64_PKG R9_ISO_BUILDER R9_MKPAQFS; do
+for v in R9_KERNEL_X64_PKG R9_ISO_BUILDER; do
 	[ -n "${!v:-}" ] \
 		|| err "$v unset — run via the flake app (nix run .#smp-stress-r9-x64), which exports the r9 supply"
 done
@@ -83,8 +82,6 @@ fi
 
 [ -f "$R9_ISO_BUILDER" ] && [ -x "$R9_ISO_BUILDER" ] \
 	|| err "R9_ISO_BUILDER $R9_ISO_BUILDER: not an executable file (want <pkg>/bin/r9-iso-builder)"
-[ -f "$R9_MKPAQFS" ] && [ -x "$R9_MKPAQFS" ] \
-	|| err "R9_MKPAQFS $R9_MKPAQFS: not an executable file (want <pkg>/bin/mkpaqfs)"
 
 # --- step 0b: accel selection (no silent downgrade) --------------------
 

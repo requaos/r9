@@ -19,9 +19,8 @@
 #       NOT-L2-TRUTH labels by contract.
 #   0b. the flake contract: R9_KERNEL_X64_PKG + R9_ISO_BUILDER (the
 #       14-07 contract) + R9_NETDEV_EMITTER/R9_NET_DOCTOR (16-04's)
-#       + HOST_ECHO_X64 (this plan's peer) + R9_MKPAQFS (r9's
-#       assembler) + accel selection (no silent downgrade, the
-#       Phase-13 discipline).
+#       + HOST_ECHO_X64 (this plan's peer) + accel selection (no
+#       silent downgrade, the Phase-13 discipline).
 #   0c. DOCTOR PREFLIGHT — "$R9_NET_DOCTOR" --mode tap FIRST: the
 #       16-03 ONE implementation (read-only diagnose+print), any FAIL
 #       aborts here with its per-issue remediation blocks inline —
@@ -83,7 +82,6 @@
 #   HOST_ECHO_X64      REQUIRED — the committed host echo peer binary
 #                      (the flake's hostEchoX64Pkg build of
 #                      nix/gates/host-echo.c; D-12).
-#   R9_MKPAQFS         REQUIRED — the host mkpaqfs (image bake).
 #   HARVEY_NETADDR_SEAM optional — the netaddr seam file inside the
 #                      read-only tree (the flake app exports the tree
 #                      path, D-19; the fallback below is the same
@@ -190,7 +188,7 @@ esac
 
 # --- step 0b: the flake contract + accel selection ----------------------
 
-for v in R9_KERNEL_X64_PKG R9_ISO_BUILDER R9_NETDEV_EMITTER R9_NET_DOCTOR HOST_ECHO_X64 R9_MKPAQFS; do
+for v in R9_KERNEL_X64_PKG R9_ISO_BUILDER R9_NETDEV_EMITTER R9_NET_DOCTOR HOST_ECHO_X64; do
 	[ -n "${!v:-}" ] \
 		|| err "$v unset — run via the flake app (nix run .#boot-r9-net-soak-x64), which exports the r9 supply"
 done
@@ -210,8 +208,6 @@ fi
 	|| err "R9_NET_DOCTOR $R9_NET_DOCTOR: not an executable file (want <pkg>/bin/r9-net-doctor)"
 [ -f "$HOST_ECHO_X64" ] && [ -x "$HOST_ECHO_X64" ] \
 	|| err "HOST_ECHO_X64 $HOST_ECHO_X64: not an executable file (want <hostEchoX64Pkg>/bin/host-echo)"
-[ -f "$R9_MKPAQFS" ] && [ -x "$R9_MKPAQFS" ] \
-	|| err "R9_MKPAQFS $R9_MKPAQFS: not an executable file (want <pkg>/bin/mkpaqfs)"
 
 R9_ACCEL="${R9_ACCEL:-kvm}"
 case "$R9_ACCEL" in

@@ -42,8 +42,6 @@
 #   R9_KERNEL_PKG  REQUIRED — a store path holding kernel-virt.elf and
 #                  aarch64/lib/virt-gicv{2,3}.dtb; the flake app exports
 #                  self.packages.<system>.kernel-virt-cpu.
-#   R9_MKPAQFS     REQUIRED — the host mkpaqfs the image engine bakes
-#                  with (the flake's r9-mkpaqfs).
 #   R9_GATE_OUT    output dir (default target/gates/cpu-r9); the patched
 #                  DTB copy and the capture live under it.
 #   R9_CPU_LOG     default $R9_GATE_OUT/cpu-r9.log.
@@ -88,9 +86,6 @@ R9_CPU_DRIVER="${R9_CPU_DRIVER:-$R9_ROOT/gates/aarch64/cpu-r9.expect}"
 
 [ -n "${R9_KERNEL_PKG:-}" ] || err "R9_KERNEL_PKG unset — run via the flake app (nix run .#boot-r9-cpu), which exports the r9 kernel-virt-cpu store path"
 [ -d "$R9_KERNEL_PKG" ] || err "R9_KERNEL_PKG $R9_KERNEL_PKG: not a directory (unrealised store path?)"
-[ -n "${R9_MKPAQFS:-}" ] || err "R9_MKPAQFS unset — run via the flake app (nix run .#boot-r9-cpu), which exports the host mkpaqfs"
-[ -f "$R9_MKPAQFS" ] && [ -x "$R9_MKPAQFS" ] \
-	|| err "R9_MKPAQFS $R9_MKPAQFS: not an executable file (want <pkg>/bin/mkpaqfs)"
 
 R9_KERNEL="$R9_KERNEL_PKG/kernel-virt.elf"
 if [ ! -f "$R9_KERNEL" ]; then

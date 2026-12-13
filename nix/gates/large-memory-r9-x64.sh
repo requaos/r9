@@ -51,7 +51,6 @@
 #   R9_ROOT             the r9 checkout root (default $PWD).
 #   R9_KERNEL_X64_PKG   REQUIRED — the kernel-x64 package store path.
 #   R9_ISO_BUILDER      REQUIRED — r9's iso-builder executable.
-#   R9_MKPAQFS          REQUIRED — the host mkpaqfs.
 #   R9_GATE_OUT         output dir (default target/gates/large-memory-r9-x64);
 #                      the run scratch dir and the captures live under it.
 #   R9_LARGEMEM_DRIVER  default $R9_ROOT/gates/x86_64/large-memory.expect.
@@ -102,7 +101,7 @@ R9_LARGEMEM_DRIVER="${R9_LARGEMEM_DRIVER:-$R9_ROOT/gates/x86_64/large-memory.exp
 
 # --- step 0: the kernel-package + builder + assembler contract ---------
 
-for v in R9_KERNEL_X64_PKG R9_ISO_BUILDER R9_MKPAQFS; do
+for v in R9_KERNEL_X64_PKG R9_ISO_BUILDER; do
 	[ -n "${!v:-}" ] \
 		|| err "$v unset — run via the flake app (nix run .#boot-r9-large-memory-x64), which exports the r9 supply"
 done
@@ -116,8 +115,6 @@ fi
 
 [ -f "$R9_ISO_BUILDER" ] && [ -x "$R9_ISO_BUILDER" ] \
 	|| err "R9_ISO_BUILDER $R9_ISO_BUILDER: not an executable file (want <pkg>/bin/r9-iso-builder)"
-[ -f "$R9_MKPAQFS" ] && [ -x "$R9_MKPAQFS" ] \
-	|| err "R9_MKPAQFS $R9_MKPAQFS: not an executable file (want <pkg>/bin/mkpaqfs)"
 
 R9_MEM_SIZES="${R9_MEM_SIZES:-8G}"
 R9_HEAP_CURSOR_SPREAD="${R9_HEAP_CURSOR_SPREAD:-$((8 * 1024 * 1024))}"

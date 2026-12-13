@@ -22,7 +22,6 @@
 #   R9_HARVEY_DIR_ARM64 REQUIRED — the read-only arm64 tree.
 #   R9_KERNEL_PKG       REQUIRED — the r9 kernel-virt package (the
 #                      virtshell profile: it declares the `sd` device).
-#   R9_MKPAQFS          REQUIRED — the host mkpaqfs.
 #   R9_GATE_OUT         default <root>/target/gates/sd-r9 — the captures.
 #   R9_MEM              default 1024M.
 #   R9_SD_REQUIRE       optional — `|`-separated regexps the capture must
@@ -49,11 +48,10 @@ err() { echo "error: $*" >&2; exit 1; }
 R9_SMOKE_DRIVER="${R9_SMOKE_DRIVER:-$R9_ROOT/gates/aarch64/sd-r9.expect}"
 [ -f "$R9_SMOKE_DRIVER" ] || err "R9_SMOKE_DRIVER=$R9_SMOKE_DRIVER missing"
 
-for v in R9_KERNEL_PKG R9_MKPAQFS; do
+for v in R9_KERNEL_PKG; do
 	[ -n "${!v:-}" ] || err "$v unset — run via nix run .#boot-r9-sd"
 done
 [ -d "$R9_KERNEL_PKG" ] || err "R9_KERNEL_PKG $R9_KERNEL_PKG: not a directory"
-[ -x "$R9_MKPAQFS" ] || err "R9_MKPAQFS $R9_MKPAQFS: not an executable file (want <pkg>/bin/mkpaqfs)"
 
 R9_KERNEL="$R9_KERNEL_PKG/kernel-virt.elf"
 if [ ! -f "$R9_KERNEL" ]; then

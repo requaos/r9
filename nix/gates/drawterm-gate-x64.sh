@@ -42,7 +42,6 @@
 #   R9_NETDEV_EMITTER   REQUIRED — r9's netdev-args emitter executable
 #                       (the slirp argv with the D-04 hostfwd pair comes
 #                       ONLY from its output).
-#   R9_MKPAQFS          REQUIRED — the host mkpaqfs (image bake).
 #   R9_AUTHDOMAIN_GEN   REQUIRED — the host p9sk1 domain generator (the
 #                       image's per-bake authdomain).
 #   DRAWTERM_BIN        REQUIRED — Harvey's drawterm package binary.
@@ -91,7 +90,7 @@ case "$GATE_MODE" in
 	*) err "GATE_MODE=$GATE_MODE: want session|rio|control-noG|force-no-rio" ;;
 esac
 
-for v in R9_KERNEL_X64_PKG R9_ISO_BUILDER R9_NETDEV_EMITTER R9_MKPAQFS R9_AUTHDOMAIN_GEN DRAWTERM_BIN; do
+for v in R9_KERNEL_X64_PKG R9_ISO_BUILDER R9_NETDEV_EMITTER R9_AUTHDOMAIN_GEN DRAWTERM_BIN; do
 	[ -n "${!v:-}" ] \
 		|| err "$v unset — run via the flake app (nix run .#drawterm-gate-x64), which exports the r9 supply"
 done
@@ -107,8 +106,6 @@ fi
 	|| err "R9_ISO_BUILDER $R9_ISO_BUILDER: not an executable file (want <pkg>/bin/r9-iso-builder)"
 [ -f "$R9_NETDEV_EMITTER" ] && [ -x "$R9_NETDEV_EMITTER" ] \
 	|| err "R9_NETDEV_EMITTER $R9_NETDEV_EMITTER: not an executable file (want <pkg>/bin/r9-netdev-args)"
-[ -f "$R9_MKPAQFS" ] && [ -x "$R9_MKPAQFS" ] \
-	|| err "R9_MKPAQFS $R9_MKPAQFS: not an executable file (want <pkg>/bin/mkpaqfs)"
 [ -f "$R9_AUTHDOMAIN_GEN" ] && [ -x "$R9_AUTHDOMAIN_GEN" ] \
 	|| err "R9_AUTHDOMAIN_GEN $R9_AUTHDOMAIN_GEN: not an executable file (want <pkg>/bin/authdomain-gen)"
 [ -f "$DRAWTERM_BIN" ] && [ -x "$DRAWTERM_BIN" ] \

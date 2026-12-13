@@ -6,7 +6,7 @@
 # hostfwd host 19564 -> guest 564; Node B dials 10.0.2.2:19564, mounts
 # the exported tree at /mnt and executes /mnt/arm64/bin/rhello.
 #
-# Env: R9_KERNEL_PKG, R9_HARVEY_DIR_ARM64, R9_MKPAQFS, R9_QEMU,
+# Env: R9_KERNEL_PKG, R9_HARVEY_DIR_ARM64, R9_QEMU,
 #      R9_ACCEL (hvf|tcg), R9_CPU, R9_GATE_OUT.
 set -euo pipefail
 R9_ROOT="${R9_ROOT:-$PWD}"
@@ -16,7 +16,6 @@ err() { echo "error: $*" >&2; exit 1; }
 [ -n "$HARVEY" ] || err "R9_HARVEY_DIR_ARM64 unset — run via the flake app"
 [ -f "$HARVEY/HARVEY-TREE" ] || err "$HARVEY is not the flake's amd64 tree"
 [ -n "${R9_KERNEL_PKG:-}" ] || err "R9_KERNEL_PKG unset"
-[ -n "${R9_MKPAQFS:-}" ] || err "R9_MKPAQFS unset"
 [ -f "$R9_ROOT/Cargo.toml" ] || err "R9_ROOT is not an r9 checkout"
 R9_ACCEL="${R9_ACCEL:-tcg}"
 case "$R9_ACCEL" in

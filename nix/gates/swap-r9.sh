@@ -30,7 +30,6 @@ R9_SMOKE_DRIVER="${R9_SMOKE_DRIVER:-$R9_ROOT/gates/aarch64/swap-r9.expect}"
 
 [ -n "${R9_KERNEL_PKG:-}" ] || err "R9_KERNEL_PKG unset"
 [ -d "$R9_KERNEL_PKG" ] || err "R9_KERNEL_PKG not a directory"
-[ -n "${R9_MKPAQFS:-}" ] && [ -x "$R9_MKPAQFS" ] || err "R9_MKPAQFS missing/not executable"
 
 R9_KERNEL="$R9_KERNEL_PKG/kernel-virt.elf"
 if [ ! -f "$R9_KERNEL" ]; then

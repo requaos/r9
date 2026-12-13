@@ -16,7 +16,6 @@
 # Env contract (the flake app exports the package paths):
 #   R9_KERNEL_X64_PKG  REQUIRED — the kernel-x64 package
 #   R9_ISO_BUILDER     REQUIRED — r9's ISO builder
-#   R9_MKPAQFS         REQUIRED — the host mkpaqfs
 #   R9_HARVEY_DIR_AMD64 REQUIRED — the read-only amd64 tree
 #   R9_LEGACY_LOG      default $R9_GATE_OUT/legacy-9p.log
 #   R9_LEGACY_DRIVER   default $R9_ROOT/gates/x86_64/legacy-9p.expect
@@ -45,7 +44,7 @@ err() { echo "error: $*" >&2; exit 1; }
 R9_LEGACY_DRIVER="${R9_LEGACY_DRIVER:-$R9_ROOT/gates/x86_64/legacy-9p.expect}"
 [ -f "$R9_LEGACY_DRIVER" ] || err "R9_LEGACY_DRIVER=$R9_LEGACY_DRIVER: the driver is missing"
 
-for v in R9_KERNEL_X64_PKG R9_ISO_BUILDER R9_MKPAQFS PLAN9; do
+for v in R9_KERNEL_X64_PKG R9_ISO_BUILDER PLAN9; do
 	[ -n "${!v:-}" ] || err "$v unset — run via the flake app, which exports the r9 supply"
 done
 [ -d "$R9_KERNEL_X64_PKG" ] || err "R9_KERNEL_X64_PKG $R9_KERNEL_X64_PKG: not a directory"
@@ -55,7 +54,6 @@ if [ ! -f "$R9_KERNEL" ]; then
 fi
 [ -n "$R9_KERNEL" ] && [ -f "$R9_KERNEL" ] || err "kernel-x64.elf not found under $R9_KERNEL_X64_PKG"
 [ -f "$R9_ISO_BUILDER" ] && [ -x "$R9_ISO_BUILDER" ] || err "R9_ISO_BUILDER: not executable"
-[ -f "$R9_MKPAQFS" ] && [ -x "$R9_MKPAQFS" ] || err "R9_MKPAQFS: not executable"
 [ -x "$PLAN9/bin/9p" ] || err "PLAN9=$PLAN9 has no executable bin/9p"
 
 R9_ACCEL="${R9_ACCEL:-kvm}"

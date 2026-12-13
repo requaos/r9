@@ -17,7 +17,6 @@
 #   R9_HARVEY_DIR_ARM64 REQUIRED — the read-only arm64 tree.
 #   R9_ROOT             the r9 checkout root (default $PWD).
 #   R9_KERNEL_PKG       REQUIRED — the kernel-virt package store path.
-#   R9_MKPAQFS          REQUIRED — the host mkpaqfs.
 #   R9_GATE_OUT         output dir (default target/gates/std-r9-a64).
 #   R9_STD_DRIVER       default $R9_ROOT/gates/aarch64/std-r9.expect.
 #   R9_STD_LOG          the capture (default $R9_GATE_OUT/std-r9-a64.log).
@@ -50,9 +49,6 @@ R9_STD_DRIVER="${R9_STD_DRIVER:-$R9_ROOT/gates/aarch64/std-r9.expect}"
 
 [ -n "${R9_KERNEL_PKG:-}" ] || err "R9_KERNEL_PKG unset — run via the flake app (nix run .#boot-r9-std-a64)"
 [ -d "$R9_KERNEL_PKG" ] || err "R9_KERNEL_PKG $R9_KERNEL_PKG: not a directory"
-[ -n "${R9_MKPAQFS:-}" ] || err "R9_MKPAQFS unset — run via the flake app"
-[ -f "$R9_MKPAQFS" ] && [ -x "$R9_MKPAQFS" ] \
-	|| err "R9_MKPAQFS $R9_MKPAQFS: not an executable file"
 
 R9_KERNEL="$R9_KERNEL_PKG/kernel-virt.elf"
 if [ ! -f "$R9_KERNEL" ]; then

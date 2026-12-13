@@ -20,7 +20,6 @@
 #   R9_HARVEY_DIR_ARM64 REQUIRED — the read-only arm64 tree.
 #   R9_ROOT             the r9 checkout root (default $PWD).
 #   R9_KERNEL_PKG       REQUIRED — the kernel-virt package store path.
-#   R9_MKPAQFS          REQUIRED — the host mkpaqfs.
 #   R9_GATE_OUT         output dir (default target/gates/std-suite-a64).
 #   R9_SUITE_DRIVER     default $R9_ROOT/gates/aarch64/std-suite.expect.
 #   R9_SUITE_LOG        the capture (default $R9_GATE_OUT/std-suite-a64.log).
@@ -56,9 +55,6 @@ R9_SUITE_DRIVER="${R9_SUITE_DRIVER:-$R9_ROOT/gates/aarch64/std-suite.expect}"
 
 [ -n "${R9_KERNEL_PKG:-}" ] || err "R9_KERNEL_PKG unset — run via the flake app (nix run .#boot-r9-std-suite-a64), which exports the r9 kernel-virt store path"
 [ -d "$R9_KERNEL_PKG" ] || err "R9_KERNEL_PKG $R9_KERNEL_PKG: not a directory (unrealised store path?)"
-[ -n "${R9_MKPAQFS:-}" ] || err "R9_MKPAQFS unset — run via the flake app (nix run .#boot-r9-std-suite-a64), which exports the host mkpaqfs"
-[ -f "$R9_MKPAQFS" ] && [ -x "$R9_MKPAQFS" ] \
-	|| err "R9_MKPAQFS $R9_MKPAQFS: not an executable file (want <pkg>/bin/mkpaqfs)"
 
 R9_KERNEL="$R9_KERNEL_PKG/kernel-virt.elf"
 if [ ! -f "$R9_KERNEL" ]; then

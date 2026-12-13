@@ -95,7 +95,6 @@
 #                       path (16-03/D-14, read-only); the tap leg runs
 #                       it FIRST and aborts on any FAIL with the
 #                       per-issue remediation blocks inline (D-03).
-#   R9_MKPAQFS          REQUIRED — the host mkpaqfs (image bake).
 #   R9_AUTHDOMAIN_GEN   REQUIRED when the selected image's manifest
 #                       carries an authdomain entry (cpu); ignored
 #                       otherwise.
@@ -170,10 +169,6 @@ fi
 # measured); the contract is the executable FILE <pkg>/bin/r9-iso-builder
 [ -f "$R9_ISO_BUILDER" ] && [ -x "$R9_ISO_BUILDER" ] \
 	|| err "R9_ISO_BUILDER $R9_ISO_BUILDER: not an executable file (want <pkg>/bin/r9-iso-builder — a directory here means the app exported the package root, or the pin predates r9's iso-builder export)"
-
-[ -n "${R9_MKPAQFS:-}" ] || err "R9_MKPAQFS unset — run via the flake app (nix run .#boot-r9-x64), which exports the r9 supply"
-[ -f "$R9_MKPAQFS" ] && [ -x "$R9_MKPAQFS" ] \
-	|| err "R9_MKPAQFS $R9_MKPAQFS: not an executable file (want <pkg>/bin/mkpaqfs)"
 
 # --- step 0b: accel selection (no silent downgrade) --------------------
 

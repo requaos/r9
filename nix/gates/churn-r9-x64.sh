@@ -41,7 +41,6 @@
 #                      run from the repo root.
 #   R9_KERNEL_X64_PKG  REQUIRED — the kernel-x64 package store path.
 #   R9_ISO_BUILDER     REQUIRED — r9's iso-builder executable.
-#   R9_MKPAQFS         REQUIRED — the host mkpaqfs (image bake).
 #   R9_GATE_OUT        output dir (default target/gates/churn-r9-x64);
 #                      the run scratch dir and the capture live under it.
 #   R9_CHURN_LOG       default $R9_GATE_OUT/churn-r9.log (the serial
@@ -93,7 +92,7 @@ R9_CHURN_DRIVER="${R9_CHURN_DRIVER:-$R9_ROOT/gates/x86_64/churn-r9.expect}"
 
 # --- step 0: the kernel-package + builder + assembler contract ---------
 
-for v in R9_KERNEL_X64_PKG R9_ISO_BUILDER R9_MKPAQFS; do
+for v in R9_KERNEL_X64_PKG R9_ISO_BUILDER; do
 	[ -n "${!v:-}" ] \
 		|| err "$v unset — run via the flake app (nix run .#boot-r9-churn-x64), which exports the r9 supply"
 done
@@ -107,8 +106,6 @@ fi
 
 [ -f "$R9_ISO_BUILDER" ] && [ -x "$R9_ISO_BUILDER" ] \
 	|| err "R9_ISO_BUILDER $R9_ISO_BUILDER: not an executable file (want <pkg>/bin/r9-iso-builder)"
-[ -f "$R9_MKPAQFS" ] && [ -x "$R9_MKPAQFS" ] \
-	|| err "R9_MKPAQFS $R9_MKPAQFS: not an executable file (want <pkg>/bin/mkpaqfs)"
 
 # --- step 0b: accel selection (no silent downgrade) --------------------
 

@@ -27,9 +27,8 @@
 #       venue is linux-only, vmnet never — the boot script's venue
 #       table).
 #   0b. the flake contract: R9_KERNEL_X64_PKG + R9_ISO_BUILDER +
-#       R9_NETDEV_EMITTER/R9_NET_DOCTOR + HOST_ECHO_X64 + R9_MKPAQFS
-#       (r9's assembler) + accel selection (no silent downgrade, the
-#       Phase-13 discipline).
+#       R9_NETDEV_EMITTER/R9_NET_DOCTOR + HOST_ECHO_X64 + accel
+#       selection (no silent downgrade, the Phase-13 discipline).
 #   0c. DOCTOR PREFLIGHT (tap mode only): "$R9_NET_DOCTOR" --mode
 #       tap; any FAIL aborts with the remediation inline (the
 #       operator remediates or reruns with --net=slirp — the labeled
@@ -74,7 +73,6 @@
 #   R9_NET_DOCTOR      REQUIRED — the r9 net-doctor app path (the tap
 #                      preflight; unused in slirp mode).
 #   HOST_ECHO_X64      REQUIRED — the committed host echo peer binary.
-#   R9_MKPAQFS         REQUIRED — the host mkpaqfs (image bake).
 #   HARVEY_NETADDR_SEAM optional — the netaddr seam file inside the
 #                      read-only tree (the flake app exports the tree
 #                      path, D-19).
@@ -172,7 +170,7 @@ esac
 
 # --- step 0b: the flake contract + accel selection ----------------------
 
-for v in R9_KERNEL_X64_PKG R9_ISO_BUILDER R9_NETDEV_EMITTER R9_NET_DOCTOR HOST_ECHO_X64 R9_MKPAQFS; do
+for v in R9_KERNEL_X64_PKG R9_ISO_BUILDER R9_NETDEV_EMITTER R9_NET_DOCTOR HOST_ECHO_X64; do
 	[ -n "${!v:-}" ] \
 		|| err "$v unset — run via the flake app (nix run .#boot-r9-stress-x64), which exports the r9 supply"
 done
@@ -192,8 +190,6 @@ fi
 	|| err "R9_NET_DOCTOR $R9_NET_DOCTOR: not an executable file (want <pkg>/bin/r9-net-doctor)"
 [ -f "$HOST_ECHO_X64" ] && [ -x "$HOST_ECHO_X64" ] \
 	|| err "HOST_ECHO_X64 $HOST_ECHO_X64: not an executable file (want <hostEchoX64Pkg>/bin/host-echo)"
-[ -f "$R9_MKPAQFS" ] && [ -x "$R9_MKPAQFS" ] \
-	|| err "R9_MKPAQFS $R9_MKPAQFS: not an executable file (want <pkg>/bin/mkpaqfs)"
 
 R9_ACCEL="${R9_ACCEL:-kvm}"
 case "$R9_ACCEL" in
