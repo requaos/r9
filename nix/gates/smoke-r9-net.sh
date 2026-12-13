@@ -69,7 +69,7 @@
 #                  arrive ONLY via this nix-controlled, read-only store
 #                  path (presence validated before launch).
 #   R9_MKPAQFS     REQUIRED — the host mkpaqfs the image engine bakes
-#                  with (the flake's harvey-mkpaqfs).
+#                  with (the flake's r9-mkpaqfs).
 #   R9_GATE_OUT    output dir (default target/gates/smoke-r9-net); the
 #                  patched DTB copy and the capture live under it.
 #   R9_SMOKE_LOG   default $R9_GATE_OUT/smoke-r9-net.log (the serial

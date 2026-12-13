@@ -43,7 +43,7 @@
 #                  aarch64/lib/virt-gicv{2,3}.dtb; the flake app exports
 #                  self.packages.<system>.kernel-virt-cpu.
 #   R9_MKPAQFS     REQUIRED — the host mkpaqfs the image engine bakes
-#                  with (the flake's harvey-mkpaqfs).
+#                  with (the flake's r9-mkpaqfs).
 #   R9_GATE_OUT    output dir (default target/gates/cpu-r9); the patched
 #                  DTB copy and the capture live under it.
 #   R9_CPU_LOG     default $R9_GATE_OUT/cpu-r9.log.

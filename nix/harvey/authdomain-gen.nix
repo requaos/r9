@@ -1,4 +1,5 @@
-# nix/harvey/authdomain-gen.nix — the host p9sk1 domain generator
+# nix/harvey/authdomain-gen.nix — r9's host p9sk1 domain generator
+# package (`r9-authdomain-gen`), installed as `bin/authdomain-gen`
 # (D-16, T-01-48).
 #
 # Harvey's mkimage.sh (sections 14 and 15) invokes a host build of
@@ -27,7 +28,7 @@
 }:
 
 pkgs.stdenv.mkDerivation {
-  pname = "harvey-authdomain-gen";
+  pname = "r9-authdomain-gen";
   version = "0";
 
   dontUnpack = true;

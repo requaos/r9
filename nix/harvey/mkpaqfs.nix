@@ -1,4 +1,5 @@
-# nix/harvey/mkpaqfs.nix — Harvey's in-tree mkpaqfs as a host binary.
+# nix/harvey/mkpaqfs.nix — r9's host mkpaqfs package (`r9-mkpaqfs`),
+# built from Harvey's in-tree source as `bin/mkpaqfs`.
 #
 # The paqfs byte format is Harvey's; r9 does not reimplement it (01-RESEARCH
 # "Don't Hand-Roll").  This is `build/aarch64/mkpaqfs-host.sh` as a
@@ -22,7 +23,7 @@ let
   plan9 = "${pkgs.plan9port}/plan9";
 in
 pkgs.stdenvNoCC.mkDerivation {
-  pname = "harvey-mkpaqfs";
+  pname = "r9-mkpaqfs";
   version = "0";
 
   dontUnpack = true;

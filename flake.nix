@@ -599,7 +599,7 @@ EARLY
             tree = harveyTreeAmd64;
             treeArm64 = harveyTreeArm64;
             hostbin = harveyEnv.hostbin;
-            mkpaqfs = harveyMkpaqfs;
+            mkpaqfs = r9Mkpaqfs;
             rev = harvey.rev or "unknown";
             kerndate = harvey.lastModified or 1795382101;
           };
@@ -610,13 +610,13 @@ EARLY
           # no domain is ever generated inside the derivation.  The
           # derivation renames the donor crypt.c's encrypt/decrypt pair
           # in its own copy, so the same tool builds on Linux and macOS.
-          harveyAuthdomainGen = import ./nix/harvey/authdomain-gen.nix {
+          r9AuthdomainGen = import ./nix/harvey/authdomain-gen.nix {
             inherit pkgs;
             harveySrc = harvey.outPath;
           };
           # The host mkpaqfs builds locally on every system from the flake
           # input path (it is a plan9port host tool, not a tree member).
-          harveyMkpaqfs = import ./nix/harvey/mkpaqfs.nix {
+          r9Mkpaqfs = import ./nix/harvey/mkpaqfs.nix {
             inherit pkgs;
             harveySrc = harvey.outPath;
           };
@@ -733,8 +733,8 @@ EARLY
         // {
           # The host mkpaqfs and authdomain-gen on all three systems
           # (01-08's R9_MKPAQFS and 01-14's R9_AUTHDOMAIN_GEN).
-          harvey-mkpaqfs = harveyMkpaqfs;
-          harvey-authdomain-gen = harveyAuthdomainGen;
+          r9-mkpaqfs = r9Mkpaqfs;
+          r9-authdomain-gen = r9AuthdomainGen;
         }
         // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
           inherit (builder) iso-builder;
@@ -814,8 +814,8 @@ EARLY
           # mkpaqfs and authdomain-gen are the EAGER exports: small host
           # tools, not trees, and every image assembly/bake needs them.
           # Both build on every system, macOS included.
-          harveyMkpaqfs = self.packages.${system}.harvey-mkpaqfs;
-          harveyAuthdomainGen = self.packages.${system}.harvey-authdomain-gen;
+          r9Mkpaqfs = self.packages.${system}.r9-mkpaqfs;
+          r9AuthdomainGen = self.packages.${system}.r9-authdomain-gen;
         in
         {
           default = pkgs.mkShellNoCC {
@@ -863,7 +863,7 @@ EARLY
                 export R9_HARVEY_REFERENCE_ARM64="${harveyReferenceArm64Path}"
               fi
               if [ -z "''${R9_MKPAQFS:-}" ]; then
-                export R9_MKPAQFS="${harveyMkpaqfs}/bin/mkpaqfs"
+                export R9_MKPAQFS="${r9Mkpaqfs}/bin/mkpaqfs"
               fi
               # D-13: Miri's own toolchain (RESEARCH C3).  The eager form,
               # like R9_MKPAQFS; a value the user already set wins.
@@ -875,9 +875,9 @@ EARLY
               # step itself prepends it).  Appending never shadows the pinned
               # toolchain's cargo or rustc.
               export PATH="$PATH:$R9_MIRI_TOOLCHAIN/bin"
-              ${pkgs.lib.optionalString (harveyAuthdomainGen != null) ''
+              ${pkgs.lib.optionalString (r9AuthdomainGen != null) ''
               if [ -z "''${R9_AUTHDOMAIN_GEN:-}" ]; then
-                export R9_AUTHDOMAIN_GEN="${harveyAuthdomainGen}/bin/authdomain-gen"
+                export R9_AUTHDOMAIN_GEN="${r9AuthdomainGen}/bin/authdomain-gen"
               fi
               ''}
               # The banner goes to stderr: `nix develop -c '<cmd>'` must not
@@ -890,7 +890,7 @@ EARLY
               echo "harvey supply: R9_HARVEY_DIR_AMD64=$R9_HARVEY_DIR_AMD64 (lazy; realised on first use)" >&2
               echo "harvey supply: R9_HARVEY_REFERENCE_AMD64=$R9_HARVEY_REFERENCE_AMD64 (lazy; realised on first use)" >&2
               echo "harvey supply: R9_HARVEY_REFERENCE_ARM64=$R9_HARVEY_REFERENCE_ARM64 (lazy; realised on first use)" >&2
-              ${pkgs.lib.optionalString (harveyAuthdomainGen != null) ''
+              ${pkgs.lib.optionalString (r9AuthdomainGen != null) ''
               echo "harvey supply: R9_AUTHDOMAIN_GEN=$R9_AUTHDOMAIN_GEN" >&2
               ''}
             '';
@@ -1017,7 +1017,7 @@ EARLY
             program = "${mkScriptApp pkgs "boot-r9" ./nix/gates/boot-r9.sh ''
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
               export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9RuntimeInputs}/bin/boot-r9";
           };
           boot-r9-smoke = {
@@ -1025,7 +1025,7 @@ EARLY
             program = "${mkScriptApp pkgs "boot-r9-smoke" ./nix/gates/smoke-r9.sh ''
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
               export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9RuntimeInputs}/bin/boot-r9-smoke";
           };
           # 2026-11-30: the composed aarch64 smoke on the RELEASE-profile
@@ -1037,7 +1037,7 @@ EARLY
             program = "${mkScriptApp pkgs "boot-r9-smoke-release" ./nix/gates/smoke-r9.sh ''
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt-release}"
               export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
               export R9_GATE_OUT="target/gates/smoke-r9-release"
             '' bootR9RuntimeInputs}/bin/boot-r9-smoke-release";
           };
@@ -1046,7 +1046,7 @@ EARLY
             program = "${mkScriptApp pkgs "boot-r9-tier1" ./nix/gates/tier1-r9.sh ''
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
               export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9RuntimeInputs}/bin/boot-r9-tier1";
           };
           # 01-30 (D-07/D-09/HARN-08): the last two moved aarch64 gate
@@ -1061,7 +1061,7 @@ EARLY
             program = "${mkScriptApp pkgs "boot-r9-net-smoke" ./nix/gates/smoke-r9-net.sh ''
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
               export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9RuntimeInputs}/bin/boot-r9-net-smoke";
           };
           boot-r9-cpu = {
@@ -1069,7 +1069,7 @@ EARLY
             program = "${mkScriptApp pkgs "boot-r9-cpu" ./nix/gates/cpu-r9.sh ''
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt-cpu}"
               export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9RuntimeInputs}/bin/boot-r9-cpu";
           };
           # 05-21 (SMP-08/SMP-09/MEM-15/D-24/D-27): the packaged aarch64
@@ -1084,7 +1084,7 @@ EARLY
             program = "${mkScriptApp pkgs "boot-r9-smp-stress" ./nix/gates/smp-stress-r9.sh ''
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
               export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9RuntimeInputs}/bin/boot-r9-smp-stress";
           };
           boot-r9-mem-pressure = {
@@ -1092,7 +1092,7 @@ EARLY
             program = "${mkScriptApp pkgs "boot-r9-mem-pressure" ./nix/gates/mem-pressure-r9.sh ''
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
               export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9RuntimeInputs}/bin/boot-r9-mem-pressure";
           };
           # Phase 17 (plan 17-02, MEM-20..23): aarch64 4 KiB zram swap gate.
@@ -1101,7 +1101,7 @@ EARLY
             program = "${mkScriptApp pkgs "boot-r9-swap" ./nix/gates/swap-r9.sh ''
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
               export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9RuntimeInputs}/bin/boot-r9-swap";
           };
           # Phase 17 (MEM-25): the aarch64 authenticated Tier-2 swap gate
@@ -1112,7 +1112,7 @@ EARLY
             program = "${mkScriptApp pkgs "boot-r9-swap-tier2" ./nix/gates/swap-tier2.sh ''
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
               export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9RuntimeInputs}/bin/boot-r9-swap-tier2";
           };
           # Phase 13 (plan 13-01, STOR-14): the aarch64 virtio-blk
@@ -1126,7 +1126,7 @@ EARLY
             program = "${mkScriptApp pkgs "boot-r9-sd" ./nix/gates/sd-r9.sh ''
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
               export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9RuntimeInputs}/bin/boot-r9-sd";
           };
           # Plan 09-14 (STD-01/STD-04/STD-07): the aarch64 std gate — a
@@ -1139,7 +1139,7 @@ EARLY
             program = "${mkScriptApp pkgs "boot-r9-std-a64" ./nix/gates/std-r9-a64.sh ''
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
               export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9RuntimeInputs}/bin/boot-r9-std-a64";
           };
           # Plan 09-14 (STD-01/STD-04/STD-07): the aarch64 suite gate — the
@@ -1153,7 +1153,7 @@ EARLY
             program = "${mkScriptApp pkgs "boot-r9-std-suite-a64" ./nix/gates/std-suite-a64.sh ''
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
               export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9RuntimeInputs}/bin/boot-r9-std-suite-a64";
           };
           # Plan 06-08 (DIST-15): the unprivileged two-guest mesh gate.
@@ -1162,7 +1162,7 @@ EARLY
             program = "${mkScriptApp pkgs "boot-r9-mesh-two-vm-a64" ./nix/gates/mesh-two-vm-a64.sh ''
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
               export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9RuntimeInputs}/bin/boot-r9-mesh-two-vm-a64";
           };
           # Plan 06-08 (DIST-15 Part B): the certified factotum/Noise gate
@@ -1175,7 +1175,7 @@ EARLY
               export R9_MESH_VENUE=stream
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
               export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9RuntimeInputs}/bin/boot-r9-mesh-two-vm-stream-a64";
           };
           # The revoked-client direction of the same gate: A carries the
@@ -1190,7 +1190,7 @@ EARLY
               export R9_MESH_REVOKE_B=1
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
               export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9RuntimeInputs}/bin/boot-r9-mesh-two-vm-stream-crl-a64";
           };
           # The live in-band re-key leg: B's send threshold is lowered to 8,
@@ -1203,7 +1203,7 @@ EARLY
               export R9_MESH_REKEY_AFTER=8
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
               export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9RuntimeInputs}/bin/boot-r9-mesh-two-vm-stream-rekey-a64";
           };
           # The concurrent-exporter check: B and C mount A at the same
@@ -1218,7 +1218,7 @@ EARLY
               export R9_VDE_SWITCH="${pkgs.vde2}/bin/vde_switch"
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
               export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' (bootR9RuntimeInputs ++ [ pkgs.vde2 ])}/bin/boot-r9-mesh-three-vm-vde-star-a64";
           };
           # The 3-host switch check: A exports, B and C each mount and run
@@ -1232,7 +1232,7 @@ EARLY
               export R9_VDE_SWITCH="${pkgs.vde2}/bin/vde_switch"
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
               export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' (bootR9RuntimeInputs ++ [ pkgs.vde2 ])}/bin/boot-r9-mesh-three-vm-vde-a64";
           };
         }
@@ -1246,7 +1246,7 @@ EARLY
               export R9_MESH_VENUE=vmnet
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
               export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
               export R9_SOCKET_VMNET_CLIENT="${pkgs.socket-vmnet}/bin/socket_vmnet_client"
             '' (bootR9RuntimeInputs ++ [ pkgs.socket-vmnet ])}/bin/boot-r9-mesh-two-vm-vmnet-a64";
           };
@@ -1268,8 +1268,8 @@ EARLY
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
-              export R9_AUTHDOMAIN_GEN="${self.packages.${system}.harvey-authdomain-gen}/bin/authdomain-gen"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
+              export R9_AUTHDOMAIN_GEN="${self.packages.${system}.r9-authdomain-gen}/bin/authdomain-gen"
               export DRAWTERM_BIN="${harvey.packages.${system}.drawterm}/bin/drawterm"
             '' [
               toolchain
@@ -1303,8 +1303,8 @@ EARLY
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
-              export R9_AUTHDOMAIN_GEN="${self.packages.${system}.harvey-authdomain-gen}/bin/authdomain-gen"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
+              export R9_AUTHDOMAIN_GEN="${self.packages.${system}.r9-authdomain-gen}/bin/authdomain-gen"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-smoke-x64";
           };
           # Plan 06-08 (DIST-15): the unprivileged two-guest mesh gate.
@@ -1314,7 +1314,7 @@ EARLY
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-mesh-two-vm-x64";
           };
           # Plan 06-07 (DIST-07, D-04): the legacy 9P interop gate — the
@@ -1326,7 +1326,7 @@ EARLY
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' (bootR9X64RuntimeInputs ++ [ pkgs.plan9port ])}/bin/boot-r9-legacy-9p-x64";
           };
           # 2026-11-30: the x64 composed smoke on the RELEASE-profile
@@ -1339,8 +1339,8 @@ EARLY
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
-              export R9_AUTHDOMAIN_GEN="${self.packages.${system}.harvey-authdomain-gen}/bin/authdomain-gen"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
+              export R9_AUTHDOMAIN_GEN="${self.packages.${system}.r9-authdomain-gen}/bin/authdomain-gen"
               export R9_GATE_OUT="target/gates/smoke-r9-x64-release"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-smoke-x64-release";
           };
@@ -1350,8 +1350,8 @@ EARLY
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
-              export R9_AUTHDOMAIN_GEN="${self.packages.${system}.harvey-authdomain-gen}/bin/authdomain-gen"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
+              export R9_AUTHDOMAIN_GEN="${self.packages.${system}.r9-authdomain-gen}/bin/authdomain-gen"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-tier1-x64";
           };
           boot-r9-churn-x64 = {
@@ -1360,8 +1360,8 @@ EARLY
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
-              export R9_AUTHDOMAIN_GEN="${self.packages.${system}.harvey-authdomain-gen}/bin/authdomain-gen"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
+              export R9_AUTHDOMAIN_GEN="${self.packages.${system}.r9-authdomain-gen}/bin/authdomain-gen"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-churn-x64";
           };
           boot-r9-services-x64 = {
@@ -1370,8 +1370,8 @@ EARLY
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
-              export R9_AUTHDOMAIN_GEN="${self.packages.${system}.harvey-authdomain-gen}/bin/authdomain-gen"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
+              export R9_AUTHDOMAIN_GEN="${self.packages.${system}.r9-authdomain-gen}/bin/authdomain-gen"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-services-x64";
           };
           # 05-21 (SMP-08/SMP-09/MEM-15/D-24/D-27): the packaged x86_64
@@ -1387,7 +1387,7 @@ EARLY
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-smp-stress-x64";
           };
           boot-r9-mem-pressure-x64 = {
@@ -1396,7 +1396,7 @@ EARLY
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-mem-pressure-x64";
           };
           # Phase 17 (plan 17-02, MEM-20..23): x86_64 4 KiB zram swap gate.
@@ -1406,7 +1406,7 @@ EARLY
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-swap-x64";
           };
           # Phase 17 (MEM-25): the x86_64 authenticated Tier-2 swap gate
@@ -1418,7 +1418,7 @@ EARLY
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-swap-tier2-x64";
           };
           # Phase 13 (plan 13-01, STOR-14): the x86_64 virtio-blk
@@ -1432,7 +1432,7 @@ EARLY
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-sd-x64";
           };
           # The same gate with every frame the kernel hands out above
@@ -1449,7 +1449,7 @@ EARLY
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
               export R9_MEM="8G"
               export R9_ISO_APPEND="palloc_high_first=1 blkbar=0x300000000"
               export R9_SD_REQUIRE="palloc: first frame above 4 GiB handed out|virtio-blk: 2 disks bound; pages above the 4 GiB alias: 2 of 2; BARs above it, mapped: 2 of 2|pci: bar4 0x300000000\+0x4000 above the 4 GiB alias: mapped|pci: bar4 0x300004000\+0x4000 above the 4 GiB alias: mapped"
@@ -1472,7 +1472,7 @@ EARLY
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-venti-scale-x64";
           };
           # Phase 9 (STD-01, STD-K05): the std gate — a program written with
@@ -1487,7 +1487,7 @@ EARLY
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-std-x64";
           };
           # Plan 09-13 (STD-07): the suite gate — the std's own test suite
@@ -1501,7 +1501,7 @@ EARLY
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-std-suite-x64";
           };
           # SCALE-01: the large-memory gate — the kernel manages and uses a
@@ -1517,7 +1517,7 @@ EARLY
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-large-memory-x64";
           };
         }
@@ -1554,7 +1554,7 @@ EARLY
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-net-smoke-x64";
           };
           # SCALE-AUDIT M8, the first leg: device memory above the 4 GiB
@@ -1571,7 +1571,7 @@ EARLY
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
               export R9_ISO_APPEND="nicbar=0x180000000"
               export R9_REQUIRE="pci: bar4 0x180000000+0x4000 above the 4 GiB alias: mapped"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-net-smoke-high-bar-x64";
@@ -1589,7 +1589,7 @@ EARLY
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
               export R9_MEM="8G"
               export R9_ISO_APPEND="palloc_high_first=1"
               export R9_REQUIRE="palloc: first frame above 4 GiB handed out"
@@ -1608,7 +1608,7 @@ EARLY
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
               export R9_QEMU_ARGV="-machine kernel-irqchip=split -device intel-iommu"
               export R9_REQUIRE="q35: iommu: DMAR"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-net-smoke-iommu-x64";
@@ -1626,7 +1626,7 @@ EARLY
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
               export R9_UEFI="1"
               export R9_QEMU_ARGV="-bios ${pkgs.OVMF.fd}/FV/OVMF.fd"
               export R9_REQUIRE="q35: boot: efi system table"
@@ -1645,7 +1645,7 @@ EARLY
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
               export R9_ISO_APPEND="heapselftest=1"
               export R9_REQUIRE="heap: selftest ok"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-net-smoke-heap-growth-x64";
@@ -1657,7 +1657,7 @@ EARLY
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
               export R9_NET_DOCTOR="${netDoctorPkg}/bin/r9-net-doctor"
               export HOST_ECHO_X64="${hostEchoX64Pkg}/bin/host-echo"
               export HARVEY_NETADDR_SEAM="${self.packages.${system}.harvey-tree-amd64}/build/x86_64/root-tree/lib/netaddr.rc"
@@ -1670,7 +1670,7 @@ EARLY
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
               export R9_NET_DOCTOR="${netDoctorPkg}/bin/r9-net-doctor"
               export HOST_ECHO_X64="${hostEchoX64Pkg}/bin/host-echo"
               export HARVEY_NETADDR_SEAM="${self.packages.${system}.harvey-tree-amd64}/build/x86_64/root-tree/lib/netaddr.rc"
@@ -1701,8 +1701,8 @@ EARLY
               export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
               export R9_NET_DOCTOR="${netDoctorPkg}/bin/r9-net-doctor"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
-              export R9_AUTHDOMAIN_GEN="${self.packages.${system}.harvey-authdomain-gen}/bin/authdomain-gen"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
+              export R9_AUTHDOMAIN_GEN="${self.packages.${system}.r9-authdomain-gen}/bin/authdomain-gen"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-x64";
           };
           boot-r9-auth-x64 = {
@@ -1712,8 +1712,8 @@ EARLY
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
-              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
-              export R9_AUTHDOMAIN_GEN="${self.packages.${system}.harvey-authdomain-gen}/bin/authdomain-gen"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
+              export R9_AUTHDOMAIN_GEN="${self.packages.${system}.r9-authdomain-gen}/bin/authdomain-gen"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-auth-x64";
           };
         }
