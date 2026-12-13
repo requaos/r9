@@ -4,15 +4,20 @@ use gateprobes::ModelFp;
 use gateprobes::probes::{fd, mem, net, smoke};
 
 fn run(probe: &str) -> (Result<(), String>, String) {
+    run_args(probe, &[])
+}
+
+fn run_args(probe: &str, args: &[&str]) -> (Result<(), String>, String) {
     let fp = ModelFp::default();
     let mut out = Vec::new();
-    let result = gateprobes::run(probe, &[], &mut out, &fp, &[]);
+    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+    let result = gateprobes::run(probe, &args, &mut out, &fp, &[]);
     (result, String::from_utf8(out).unwrap())
 }
 
 #[test]
 fn every_deliverable_probe_is_registered_once() {
-    assert_eq!(gateprobes::PROBES.len(), 22);
+    assert_eq!(gateprobes::PROBES.len(), 24);
     for probe in gateprobes::PROBES {
         assert!(gateprobes::is_known(probe), "{probe}");
     }
@@ -80,6 +85,21 @@ fn the_loopback_echo_and_blast_share_one_path() {
     net::blast_rounds(client, 1, &mut out).unwrap();
     assert_eq!(String::from_utf8(out).unwrap(), "tcpblast: round 0 ok\ntcpblast: done 1 rounds\n");
     let _ = server.join();
+}
+
+#[test]
+fn the_libtest_markers_are_the_donor_lines() {
+    let path = std::env::temp_dir().join(format!("gateprobes-libtest-{}", std::process::id()));
+    std::fs::File::create(&path).unwrap().set_len(1_048_576).unwrap();
+    let name = path.to_string_lossy().into_owned();
+    let (result, text) = run_args("disktest", &[&name]);
+    assert!(result.is_ok());
+    assert_eq!(text, "1 64 32 from guess\n");
+    let _ = std::fs::remove_file(&path);
+
+    let (result, text) = run_args("tdraw", &["0", "0", "8", "8", "32"]);
+    assert!(result.is_ok());
+    assert_eq!(text, "4n");
 }
 
 #[test]
