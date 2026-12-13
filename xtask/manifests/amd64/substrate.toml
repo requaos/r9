@@ -3,9 +3,9 @@
 # Mirrors Harvey's build/x86_64/mkimage.sh §13 (the 18-01 substrate bake:
 # the marker-image shape — the committed skeleton minus rc+usr, the empty
 # mount points — with randread as this image's /amd64/init) at
-# c697666ba315f137ca2fd11768f835d04bd9f018.  Phase 12 (RETIRE-02) leaves
-# that entry Harvey's: gateprobes dispatches on argv[0] and has no
-# init-role entry, so randread cannot answer as `init`.
+# c697666ba315f137ca2fd11768f835d04bd9f018.  Phase 12 (RETIRE-02) swaps
+# that entry to the substrateinit entry point, which names the same
+# randread probe.
 #
 # Derived by `cargo xtask image --arch x86-64 --image substrate
 # --emit-manifest` from harvey-reference-amd64's substrate.members (the
@@ -29,10 +29,13 @@ mode = "0644"
 [[dir]]
 path = "/amd64"
 
+# Phase 12 (RETIRE-02): substrateinit names randread directly, so
+# argv[0] `init` never reaches gateprobes' dispatch.
 [[file]]
 path = "/amd64/init"
-source = "harvey"
-from = "build/x86_64/smoke-out/randread"
+source = "rust"
+from = "target/std/x86_64/substrateinit.elf"
+replaces = "build/x86_64/smoke-out/randread"
 mode = "0755"
 
 [[dir]]
