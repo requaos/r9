@@ -170,6 +170,9 @@ fn resolve_principal_ctx(policy: &DecodedPolicy, uid: u32) -> Option<ResolvedPri
 /// recursive, on a 32 KiB kernel stack).
 pub const MAX_COMPOUND_OPS: usize = 16;
 
+/// A plain (single-fid) `Treclaim`: `handle[8] epoch[2] token[32]`.
+pub const PLAIN_RECLAIM_LEN: usize = 42;
+
 /// `Rcompound.status` values.  The RFC leaves the namespace to the
 /// implementation; these are the 9P errno-shaped values the host pins assert.
 pub const COMPOUND_OK: u16 = 0;
@@ -483,7 +486,10 @@ impl ServerBootstrapDriver {
         &mut self,
         frame: &[u8],
         factotum: &mut dyn crate::devmnt::FactotumRpcChan,
-    ) -> core::result::Result<(Vec<u8>, Option<ExportSession>, Option<DialectDecision>), MntAuthError>
+    ) -> core::result::Result<
+        (Vec<u8>, Option<alloc::boxed::Box<ExportSession>>, Option<DialectDecision>),
+        MntAuthError,
+    >
     {
         if frame.len() < 7 {
             return Err(MntAuthError::Protocol);
@@ -554,26 +560,32 @@ impl ServerBootstrapDriver {
                 self.handshake.absorb_plain(frame);
                 self.handshake.absorb_plain(&reply);
                 let secret = factotum.session_secret()?;
+                let peer = factotum.peer_node();
+                let cap = factotum.cap_token().unwrap_or([0u8; 32]);
                 stage(9);
                 self.session = Some(self.handshake.finish(secret));
-                let session = self.session.take().map(|session| ExportSession {
-                    session,
-                    msize: self.msize,
-                    fids: BTreeMap::new(),
-                    fid_meta: BTreeMap::new(),
-                    fid_generations: BTreeMap::new(),
-                    streams: StreamEngine::new(self.msize),
-                    generation: 0,
-                    lease: None,
-                    client_id: 0,
-                    lease_now: zero_now,
-                    rbac: None,
-                    principal_uid: ANON_UID,
-                    leases: BTreeMap::new(),
-                    reclaim_caller: None,
-                    reclaim_crl: Arc::new(NoRevocations),
-                    reclaim_epoch: self.epoch,
-                    reclaim_handoff_key: [0u8; 32],
+                let session = self.session.take().map(|session| {
+                    alloc::boxed::Box::new(ExportSession {
+                        session,
+                        msize: self.msize,
+                        fids: BTreeMap::new(),
+                        fid_meta: BTreeMap::new(),
+                        fid_generations: BTreeMap::new(),
+                        streams: StreamEngine::new(self.msize),
+                        generation: 0,
+                        lease: None,
+                        client_id: 0,
+                        lease_now: zero_now,
+                        rbac: None,
+                        principal_uid: ANON_UID,
+                        leases: BTreeMap::new(),
+                        reclaim_caller: None,
+                        reclaim_crl: Arc::new(NoRevocations),
+                        reclaim_epoch: self.epoch,
+                        reclaim_handoff_key: [0u8; 32],
+                        peer_node: peer,
+                        cap_token: cap,
+                    })
                 });
                 Ok((reply, session, None))
             }
@@ -601,12 +613,39 @@ pub struct ExportSession {
     reclaim_crl: ReclaimCrl,
     reclaim_epoch: u16,
     reclaim_handoff_key: [u8; 32],
+    peer_node: Option<[u8; 16]>,
+    cap_token: [u8; 32],
 }
 
 impl ExportSession {
     /// The negotiated msize.
     pub fn msize(&self) -> u32 {
         self.msize
+    }
+
+    /// Bind the authenticated peer identity and its capability token.
+    #[doc(hidden)]
+    pub fn set_peer(&mut self, peer: Option<[u8; 16]>, cap: Option<[u8; 32]>) {
+        self.peer_node = peer;
+        if let Some(cap) = cap {
+            self.cap_token = cap;
+        }
+    }
+
+    /// The authenticated peer node, when the transport named one.
+    #[doc(hidden)]
+    pub fn peer_node(&self) -> Option<[u8; 16]> {
+        self.peer_node
+    }
+
+    /// Adopt a fresh Noise transport from a reconnecting peer, keeping this
+    /// session's fids, handles and grants (the `rebind` seam).
+    #[doc(hidden)]
+    pub fn adopt_transport(&mut self, other: ExportSession) {
+        let ExportSession { session, msize, .. } = other;
+        self.session = session;
+        self.msize = msize;
+        self.generation = 0;
     }
 
     /// Attach the shared lease broker and this connection's client id.
@@ -1077,6 +1116,31 @@ impl ExportSession {
         })
     }
 
+    /// A plain, single-fid `Treclaim`: the connecting peer re-establishes
+    /// one of its handles on a session that already holds the fid (the
+    /// Noise transport was swapped by [`Self::adopt_transport`]).  The
+    /// capability token is the peer's `done` token, issued on the fid's
+    /// `Rattach`/`Rwalk` in `EXT_CAP_TOKEN`.
+    fn handle_plain_reclaim(
+        &mut self,
+        body: &[u8],
+        tag: u16,
+        now: u64,
+    ) -> core::result::Result<Vec<u8>, MntAuthError> {
+        let old: [u8; 8] = body[..8].try_into().map_err(|_| MntAuthError::Protocol)?;
+        let target_epoch = u16::from_le_bytes([body[8], body[9]]);
+        let token: [u8; 32] = body[10..PLAIN_RECLAIM_LEN]
+            .try_into()
+            .map_err(|_| MntAuthError::Protocol)?;
+        let (reply_handle, status) = plain_reclaim(&mut self.fid_meta, &self.cap_token, &old, &token, target_epoch);
+        let mut reply = Vec::with_capacity(10);
+        reply.extend_from_slice(&reply_handle);
+        reply.extend_from_slice(&status.to_le_bytes());
+        self.session
+            .seal(wire::RRECLAIM, tag, [0u8; 8], &Exts::default(), &reply, now)
+            .map_err(|_| MntAuthError::Protocol)
+    }
+
     fn handle_live_swap(
         &mut self,
         body: &[u8],
@@ -1363,6 +1427,9 @@ impl ExportSession {
                 return self.handle_live_swap(body, tag, handle, now, &handoff_key);
             }
         }
+        if typ == wire::TRECLAIM && body.len() == PLAIN_RECLAIM_LEN {
+            return Ok(alloc::vec![self.handle_plain_reclaim(body, tag, now)?]);
+        }
         let message = match msg::decode_body(typ, body) {
             Ok(message) => message,
             Err(_) => return Err(MntAuthError::Protocol),
@@ -1380,6 +1447,11 @@ impl ExportSession {
         }
         let lease_open = match &message {
             Msg::Topen { fid, mode } => Some((*fid, *mode)),
+            _ => None,
+        };
+        let new_fid = match &message {
+            Msg::Tattach { fid, .. } | Msg::Tcreate { fid, .. } => Some(*fid),
+            Msg::Twalk { newfid, .. } => Some(*newfid),
             _ => None,
         };
         let lease_clunk = match &message {
@@ -1505,10 +1577,17 @@ impl ExportSession {
             self.retire_fid(fid);
         }
         let body = if read_volatile { msg_body_unpadded(&reply)? } else { msg_body(&reply)? };
-        let exts = reply_volatility(&reply, vfs);
+        let cap_token = self.cap_token;
+        let exts = reply_volatility(&reply, vfs, &cap_token);
+        let reply_handle = match &reply {
+            Msg::Rattach { .. } | Msg::Rwalk { .. } | Msg::Rcreate { .. } => {
+                new_fid.map(|fid| self.peek_handle(fid).to_wire()).unwrap_or(handle)
+            }
+            _ => handle,
+        };
         let frame = self
             .session
-            .seal(reply_type, tag, handle, &exts, &body, now)
+            .seal(reply_type, tag, reply_handle, &exts, &body, now)
             .map_err(|_| MntAuthError::Protocol)?;
         Ok(alloc::vec![frame])
     }
@@ -1529,7 +1608,11 @@ impl ExportSession {
 
 /// The `EXT_QID_VOLATILITY` record an R-message carries, when it names a
 /// qid: Rwalk (the last walked element), Ropen, Rcreate or Rattach.
-pub(crate) fn reply_volatility(reply: &Msg, vfs: &dyn ExportVfs) -> Exts<'static> {
+pub(crate) fn reply_volatility<'a>(
+    reply: &Msg,
+    vfs: &dyn ExportVfs,
+    cap_token: &'a [u8; 32],
+) -> Exts<'a> {
     let qid = match reply {
         Msg::Rwalk { wqid } => wqid.last(),
         Msg::Ropen { qid, .. } => Some(qid),
@@ -1537,16 +1620,18 @@ pub(crate) fn reply_volatility(reply: &Msg, vfs: &dyn ExportVfs) -> Exts<'static
         Msg::Rattach { qid } => Some(qid),
         _ => None,
     };
-    match qid {
-        Some(qid) => Exts {
-            qid_volatility: Some(QidVolatility {
-                class: vfs.volatility(qid).as_byte(),
-                lease_gen: 0,
-                granted_mode: 0,
-            }),
-            ..Exts::default()
-        },
-        None => Exts::default(),
+    let named = matches!(
+        reply,
+        Msg::Rwalk { .. } | Msg::Ropen { .. } | Msg::Rcreate { .. } | Msg::Rattach { .. }
+    );
+    Exts {
+        cap_token: named.then_some(cap_token),
+        qid_volatility: qid.map(|qid| QidVolatility {
+            class: vfs.volatility(qid).as_byte(),
+            lease_gen: 0,
+            granted_mode: 0,
+        }),
+        ..Exts::default()
     }
 }
 
@@ -1822,6 +1907,35 @@ fn meta_fid(fids: &BTreeMap<u32, FidMeta>, handle: StatefulHandle) -> Option<u32
         .map(|(fid, _)| *fid)
 }
 
+/// Decide one plain `Treclaim`: the peer's token must match the session
+/// capability (or a seam session with no token), and the handle must name
+/// a fid this session still holds.  Returns the adopted handle and the
+/// `Rreclaim` status (0 ok, 1 token refused, 2 unknown handle).
+fn plain_reclaim(
+    fid_meta: &mut BTreeMap<u32, FidMeta>,
+    cap_token: &[u8; 32],
+    old: &[u8; 8],
+    token: &[u8; 32],
+    target_epoch: u16,
+) -> ([u8; 8], u16) {
+    let Ok(handle) = StatefulHandle::from_wire(old) else { return (*old, 2) };
+    if *cap_token != [0u8; 32] && token != cap_token {
+        return (*old, 1);
+    }
+    let found = fid_meta
+        .iter()
+        .find(|(_, meta)| {
+            meta.handle.slot_idx == handle.slot_idx
+                && meta.handle.r#gen == handle.r#gen
+                && meta.handle.shard_id == handle.shard_id
+        })
+        .map(|(fid, _)| *fid);
+    let Some(fid) = found else { return (*old, 2) };
+    let Some(meta) = fid_meta.get_mut(&fid) else { return (*old, 2) };
+    meta.handle.epoch = target_epoch;
+    (meta.handle.to_wire(), 0)
+}
+
 /// Encode one message body.
 fn msg_body(message: &Msg) -> core::result::Result<Vec<u8>, MntAuthError> {
     let mut out = Vec::new();
@@ -1944,3 +2058,59 @@ fn write_frame(io: &mut dyn crate::devmnt::MntIo, frame: &[u8]) -> core::result:
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(handle: StatefulHandle, path: &[u8], qid_path: u64) -> FidMeta {
+        FidMeta {
+            path: path.to_vec(),
+            scope_id: 0,
+            open_req_perms: PermMask::EMPTY,
+            validated_policy_seq: 0,
+            validated_perms: PermMask::EMPTY,
+            opened: true,
+            principal_uid: 0,
+            owner_client_id: 1,
+            qid: Qid { path: qid_path, vers: 0, typ: 0 },
+            volatility: VolatilityClass::Immutable,
+            lease_mode: 0,
+            lease_generation: 0,
+            handle,
+        }
+    }
+
+    #[test]
+    fn plain_reclaim_adopts_the_handle_on_the_same_session() {
+        let handle = StatefulHandle { slot_idx: 0, r#gen: 1, shard_id: 0, flags: 0, epoch: 0 };
+        let mut_meta = meta(handle, b"/lib/namespace", 7);
+        let mut fids = BTreeMap::new();
+        fids.insert(0u32, mut_meta.qid);
+        let mut fid_meta = BTreeMap::new();
+        fid_meta.insert(0u32, mut_meta);
+        let cap = [0x33u8; 32];
+        let (adopted, status) =
+            plain_reclaim(&mut fid_meta, &cap, &handle.to_wire(), &cap, 2);
+        assert_eq!(status, 0, "the same peer reclaims its own handle");
+        assert_eq!(adopted, StatefulHandle { epoch: 2, ..handle }.to_wire());
+        assert_eq!(fid_meta[&0].qid.path, 7, "the fid still names its qid");
+        assert_eq!(fids[&0].path, 7, "the session fid table is untouched");
+    }
+
+    #[test]
+    fn plain_reclaim_refuses_a_foreign_token_and_an_unknown_handle() {
+        let handle = StatefulHandle { slot_idx: 0, r#gen: 1, shard_id: 0, flags: 0, epoch: 0 };
+        let mut fid_meta = BTreeMap::new();
+        fid_meta.insert(0u32, meta(handle, b"/", 1));
+        let cap = [0x44u8; 32];
+        let (_, status) = plain_reclaim(&mut fid_meta, &cap, &handle.to_wire(), &[0x55; 32], 0);
+        assert_eq!(status, 1, "a different capability token never reclaims");
+        let other = StatefulHandle { slot_idx: 9, r#gen: 3, shard_id: 0, flags: 0, epoch: 0 };
+        let (_, status) = plain_reclaim(&mut fid_meta, &cap, &other.to_wire(), &cap, 0);
+        assert_eq!(status, 2, "a handle this session never held is refused");
+        let (_, status) = plain_reclaim(&mut fid_meta, &[0u8; 32], &handle.to_wire(), &[0u8; 32], 0);
+        assert_eq!(status, 0, "a seam session with no capability accepts its handle");
+    }
+}
+

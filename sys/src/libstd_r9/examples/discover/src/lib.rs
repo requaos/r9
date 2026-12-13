@@ -22,6 +22,27 @@ pub const NONCE_TTL_MS: u64 = 60_000;
 pub const MESH_ROUTE_HDR_LEN: usize = 40;
 pub const NOISE_PROLOGUE: &[u8] = b"9P2000.aead/factotum";
 
+/// factotum's `/mnt/factotum/rpc` rejects a read shorter than
+/// `MIN_RPC_READ` (`examples/factotum/src/rpc.rs`), so every RPC step
+/// reads into a full-size buffer even when the reply is just `ok`.
+pub const FACTOTUM_RPC_MIN_READ: usize = 64;
+/// The buffer one RPC read step hands to factotum.
+pub const FACTOTUM_RPC_READ_LEN: usize = 4096;
+
+/// The reply text of a successful `start` or `write` step.
+pub fn rpc_reply_ok(reply: &[u8]) -> bool {
+    reply == b"ok"
+}
+
+/// Decode the `read` step's verdict from `mesh_beacon_verify`.
+pub fn rpc_auth_reply(reply: &[u8]) -> Auth {
+    match reply {
+        b"ok done ok" => Auth::Ok,
+        b"ok done revoked" => Auth::Revoked,
+        _ => Auth::Bad,
+    }
+}
+
 /// The discovery policy: one domain, one local identity, one group mask.
 #[derive(Clone, Debug)]
 pub struct Policy {
@@ -1122,5 +1143,18 @@ fe80::5254:ff:fe09:2                          1 6u
         assert_eq!(v4, Some(IpAddr::V4(Ipv4Addr::new(169, 254, 9, 2))));
         assert!(matches!(v6, Some(IpAddr::V6(_))));
         assert_eq!(parse_linkgen("link: 1\nlinkgen: 7\n"), Some(7));
+    }
+
+    #[test]
+    fn factotum_verify_replies_follow_the_full_read_contract() {
+        assert!(FACTOTUM_RPC_MIN_READ >= 64);
+        assert!(FACTOTUM_RPC_READ_LEN >= FACTOTUM_RPC_MIN_READ);
+        assert_eq!(rpc_auth_reply(b"ok done ok"), Auth::Ok);
+        assert_eq!(rpc_auth_reply(b"ok done revoked"), Auth::Revoked);
+        assert_eq!(rpc_auth_reply(b"ok done bad"), Auth::Bad);
+        assert_eq!(rpc_auth_reply(b"done ok"), Auth::Bad);
+        assert_eq!(rpc_auth_reply(b"phase read"), Auth::Bad);
+        assert!(rpc_reply_ok(b"ok"));
+        assert!(!rpc_reply_ok(b"ok done ok"));
     }
 }

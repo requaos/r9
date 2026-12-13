@@ -137,9 +137,14 @@ const _: () = assert!(port::MAX_WAITERS == MAX_PROCS);
 /// 3..29 — the table must hold fds through 29 without making that fatal;
 /// pipe+dup flows hold several at once).
 pub const MAX_FDS: usize = 32;
-/// Per-process kernel stack: 32 KiB (8 pages) — the INTERRUPTSTACKSZ
+/// Per-process kernel stack: 48 KiB (12 pages) — the INTERRUPTSTACKSZ
 /// discipline (a dedicated fixed-size kernel stack per trap-taking context)
-/// widened from the donor's 16 KiB by the `smp-stress` gate (05-21).
+/// widened from the donor's 16 KiB by the `smp-stress` gate (05-21), and
+/// again from 32 KiB once the mesh exporter's sealed bootstrap
+/// (`port::exportfs::ServerBootstrapDriver::on_plain_frame`) joined the
+/// in-kernel 9P server paths: at 8 pages the driver's `Msg` decode slot sat
+/// on the last 8 bytes of the stack and the first Tversion took a guard
+/// fault.  12 pages leaves the deep port chain >12 KiB of headroom.
 ///
 /// Why the 4-page walk no longer fits: the in-kernel `9P2000.aead` loopback
 /// (#M, `port::aead_loop`) is a *coroutine* server — the CLIENT's syscall
@@ -158,7 +163,7 @@ pub const MAX_FDS: usize = 32;
 /// The LOWEST page is left UNMAPPED as a guard (see `create_proc`): an
 /// overflow now takes a named EL1 translation fault in the guard page
 /// instead of silently writing into a sibling proc's stack.
-pub(crate) const KSTACK_PAGES: usize = 8;
+pub(crate) const KSTACK_PAGES: usize = 12;
 /// The usable kernel-stack pages (the guard page below them is VA-only).
 pub(crate) const KSTACK_MAPPED_PAGES: usize = KSTACK_PAGES - 1;
 /// Queued-notes capacity (the note delivery path fills it).

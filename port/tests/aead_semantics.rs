@@ -93,7 +93,7 @@ fn plain_exchange(
     client.absorb(&tread);
     let (rread, session, _) = server.on_plain_frame(&tread, factotum).expect("Rread");
     client.absorb(&rread);
-    let session = session.expect("the final Tread finishes the session");
+    let session = *session.expect("the final Tread finishes the session");
     let secret = factotum_secret(factotum);
     let client_session = client.finish(secret);
     (session, client_session)
