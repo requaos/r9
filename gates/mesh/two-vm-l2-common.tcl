@@ -34,11 +34,15 @@ proc qemu_args {tag mac server append} {
     } else {
         lappend args -netdev "socket,id=mesh0,fd=3"
     }
-    lappend args -device "$nic,netdev=mesh0,mac=$mac" \
-        -kernel $env(R9_KERNEL) -dtb $env(R9_DTB) \
-        -device loader,file=$env(R9_INITRD),addr=0x48000000
-    if {$append ne ""} {
-        lappend args -append $append
+    lappend args -device "$nic,netdev=mesh0,mac=$mac"
+    if {[info exists env(R9_ISO)] && $env(R9_ISO) ne ""} {
+        lappend args -cdrom $env(R9_ISO)
+    } else {
+        lappend args -kernel $env(R9_KERNEL) -dtb $env(R9_DTB) \
+            -device loader,file=$env(R9_INITRD),addr=0x48000000
+        if {$append ne ""} {
+            lappend args -append $append
+        }
     }
     lappend args -nographic -name $name
     return $args
@@ -56,8 +60,17 @@ proc load_feed {who feed tag} {
     set data [read $fh]
     close $fh
     set lines [split [string trim $data] "\n"]
+    set expected 0
+    foreach line $lines {
+        if {[string trim $line] ne ""} {
+            incr expected
+        }
+    }
     set n 0
     foreach line $lines {
+        if {[string trim $line] eq ""} {
+            continue
+        }
         set len [string length $line]
         set i 0
         set first 1
@@ -69,15 +82,66 @@ proc load_feed {who feed tag} {
             } else {
                 send "echo -n '$chunk' >> /tmp/k\r"
             }
-            after 120
+            # TCG stretches every guest command; wait for the prompt
+            # after each chunk instead of firing an unpaced 120 ms burst
+            # that overruns the console RX ring while a prior command is
+            # still running (the review §5 12/12 pacing proof).
+            expect -re {\n% } { } \
+                timeout { puts stderr "$who: feed chunk $tag-$n timeout"; exit 1 }
             incr i 91
         }
-        send "cat /tmp/k > /mnt/factotum/ctl; echo $tag-$n\r"
+        # `&&` makes the key load's exit status part of the gate: a local
+        # factotum refusal must never be mistaken for a clean load.
+        send "cat /tmp/k > /mnt/factotum/ctl && echo $tag-$n\r"
         expect -re "\n$tag-$n\r" { } \
-            timeout { puts stderr "$who: feed $tag-$n timeout"; exit 1 }
+            timeout { puts stderr "$who: feed $tag-$n write refused"; exit 1 }
+        expect -re {\n% } { } \
+            timeout { puts stderr "$who: feed prompt $tag-$n timeout"; exit 1 }
         incr n
     }
-    puts stderr "$who: feed $tag loaded ($n keys)"
+    # Read back the keyring: every feed line must have become one key.
+    # This is the assertion that closes the hollow-CRL hole — a failed
+    # load can no longer reach the mount stage and masquerade as a
+    # server-side CRL refusal.  Count the `key ` lines from `cat` rather
+    # than grep: the x86 chain image carries no grep, the bootfs does.
+    send "cat /mnt/factotum/ctl\r"
+    set got 0
+    expect {
+        -re {\nkey } {
+            incr got
+            exp_continue
+        }
+        -re {\n% } { }
+        timeout {
+            puts stderr "$who: feed $tag keyring readback timeout"
+            exit 1
+        }
+    }
+    if {$got != $expected} {
+        puts stderr "$who: feed $tag loaded $got/$expected keys — factotum refused a key"
+        exit 1
+    }
+    puts stderr "$who: feed $tag loaded ($n keys, readback $got/$expected)"
+}
+
+proc wait_log {path re who what} {
+    set waited 0
+    while {1} {
+        if {[file exists $path]} {
+            set fh [open $path r]
+            set data [read $fh]
+            close $fh
+            if {[regexp -- $re $data]} {
+                return
+            }
+        }
+        after 200
+        incr waited
+        if {$waited > 150} {
+            puts stderr "$who: $what missing from $path"
+            exit 1
+        }
+    }
 }
 
 

@@ -980,6 +980,229 @@ fn a_wait_retries_on_interrupted() {
     assert_eq!(out.status(), b"done".to_vec());
 }
 
+// ----- the udp discovery loop's empty-word idiom -----
+
+/// `sport=''` stores one empty word, so `~ $sport ''` is `~ '' ''`: a
+/// true match.  The netip-loopback udp leg's `while (~ $sport '')`
+/// depends on it; a zero-word expansion would skip the loop and send
+/// `connect 127.0.0.1!` (the empty port), which devip rejects at the
+/// first data write.
+#[test]
+fn an_empty_quoted_assignment_is_one_empty_word() {
+    let out = run("sport=''; ~ $sport '' && echo matched; echo $#sport");
+    assert_eq!(
+        out.argv(),
+        vec![vec![b"echo".to_vec(), b"matched".to_vec()], vec![b"echo".to_vec(), b"1".to_vec()],],
+        "`~ '' ''` matches and `$#sport` is one"
+    );
+}
+
+/// The discovery loop's body with a failing `cat` must leave `sport` as
+/// the one empty word it started with.  A zero-word `p` that the
+/// `! ~ $p '' 0` guard lets through would overwrite `sport` with zero
+/// words and end the `while` before the server announces.
+#[test]
+fn a_failed_discovery_cat_does_not_empty_the_sport_word() {
+    let out = run("sport=''; n=0; \
+         while (~ $sport '' && ~ $n 0) { \
+             loc=`{cat /nope}; \
+             if (~ $loc *!*) { \
+                 p=`{echo $loc | sed 's/.*!//'}; \
+                 if (! ~ $p '' 0) { sport=$p } \
+             }; \
+             n=1 \
+         }; \
+         echo DONE $#sport");
+    assert_eq!(
+        out.argv().last(),
+        Some(&vec![b"echo".to_vec(), b"DONE".to_vec(), b"1".to_vec()]),
+        "sport is still one empty word after the failed cat"
+    );
+}
+
+/// `$x!$y` is one word: `!` reads as a word token inside a word, and
+/// adjacency concatenates even though the lexer's lastword reset made
+/// no free caret between `!` and `$y`.  The netip-loopback udp leg's
+/// `connect $lo_guestv4!$sport` depends on it; without the join devip
+/// receives `connect 127.0.0.1!` (an empty port) and the first data
+/// write is "unaddressable endpoint".
+#[test]
+fn a_keyword_inside_a_word_joins_across_no_space() {
+    let out = run("x=127.0.0.1; y=53026; echo $x!$y");
+    assert_eq!(
+        out.argv()[0],
+        vec![b"echo".to_vec(), b"127.0.0.1!53026".to_vec()],
+        "no space: one word"
+    );
+
+    let out = run("x=127.0.0.1; y=53026; echo $x !$y");
+    assert_eq!(
+        out.argv()[0],
+        vec![b"echo".to_vec(), b"127.0.0.1".to_vec(), b"!53026".to_vec()],
+        "space before `!` only: two words, the second starts with `!`"
+    );
+
+    let out = run("x=127.0.0.1; y=53026; echo $x ! $y");
+    assert_eq!(
+        out.argv()[0],
+        vec![b"echo".to_vec(), b"127.0.0.1".to_vec(), b"!".to_vec(), b"53026".to_vec()],
+        "spaces both sides: three words"
+    );
+}
+
+// ----- dup redirections name the donor's source and target -----
+
+/// The donor's `>[fd0=fd1]` makes `fd0` a copy of `fd1` (`rc(1)`:
+/// "fd0 becomes a new copy (in the sense of dup(3)) of it").  `lex.c`
+/// stores the written pair as `fd1=fd0`, so `Xdup` emits
+/// `Dup(t->fd0, t->fd1)`: the udp-echo gate's `>[1=4]` is fd 1 from
+/// fd 4, not fd 4 from fd 1.
+#[test]
+fn a_dup_redirection_copies_its_source_onto_its_target() {
+    for (script, from, to) in [("echo hi >[1=2]", Fd(2), STDOUT), ("cat <[0=4]", Fd(4), STDIN)] {
+        let out = run(script);
+        match &out.log().forks[0] {
+            Child::Exec { redirs, .. } => {
+                assert_eq!(redirs, &vec![Redir::Dup { from, to }], "{script}");
+            }
+            other => panic!("{script}: expected the command's child, got {other:?}"),
+        }
+    }
+}
+
+/// `>[3=]` is a close: `lex.c`'s CLOSE leaves `fd1` at 0, and
+/// `Xclose` pushes the target alone.
+#[test]
+fn a_close_redirection_stays_a_close() {
+    let out = run("echo hi >[3=]");
+    match &out.log().forks[0] {
+        Child::Exec { redirs, .. } => {
+            assert_eq!(redirs, &vec![Redir::Close(Fd(3))]);
+        }
+        other => panic!("expected the command's child, got {other:?}"),
+    }
+}
+
+/// The netip-loopback shape: `{ cat <[0=4] } <>[4]tmpfile` holds the
+/// clone file on fd 4, and the body's `<[0=4]` copies fd 4 onto stdin.
+/// The outer open is fd 3 (the mock's first free), applied first.
+#[test]
+fn an_outer_dup_fd_scopes_each_command() {
+    let out = run("{ cat <[0=4] } <>[4]tmpfile");
+    let log = out.log();
+    let redirs = match &log.forks[0] {
+        Child::Exec { redirs, .. } => redirs,
+        other => panic!("expected cat's child, got {other:?}"),
+    };
+    assert_eq!(
+        redirs,
+        &vec![Redir::Open { from: Fd(3), to: Fd(4) }, Redir::Dup { from: Fd(4), to: STDIN },],
+        "the clone file is on fd 4 when `<[0=4]` is applied"
+    );
+}
+
+/// The backquote's pipe is created while the outer `<>[5]` frame is
+/// pending, so its write end can be fd 5, the outer frame's target
+/// (`{ x=`{cat <[0=5]}; echo $x } <>[5]tmpfile`).  The child receives
+/// both frames; applying the outer one first must not destroy the pipe.
+#[test]
+fn a_backquote_pipe_is_inside_the_outer_fd_scope() {
+    let out = run("{ x=`{cat <[0=5]}; echo $x } <>[5]tmpfile");
+    let log = out.log();
+    let redirs = match &log.forks[0] {
+        Child::Run { redirs, .. } => redirs,
+        other => panic!("expected the backquote's child, got {other:?}"),
+    };
+    assert_eq!(
+        redirs,
+        &vec![Redir::Open { from: Fd(3), to: Fd(5) }, Redir::Open { from: Fd(5), to: STDOUT },],
+        "the pipe's write end is fd 5, the outer redirection's target"
+    );
+}
+
+/// `doredir` applies the stack in source order, but the donor would let
+/// frame 1's `dup(3, 5)` clobber frame 2's source if `pipe()` handed it
+/// fd 5.  A source another frame still needs is copied to a free
+/// descriptor first; `10` here is the mock's next free (`next_fd`).
+#[test]
+fn apply_frames_keeps_a_later_source_across_a_target_collision() {
+    let out = run_child_with(
+        Child::Exec {
+            argv: vec![b"cmd".to_vec()],
+            redirs: vec![
+                Redir::Open { from: Fd(3), to: Fd(5) },
+                Redir::Open { from: Fd(5), to: STDOUT },
+            ],
+        },
+        |log, _| log.next_fd = 10,
+    );
+    let log = out.log();
+    assert_eq!(
+        log.dups,
+        vec![(Fd(5), 10), (Fd(3), 5), (Fd(10), 1)],
+        "fd 5 is saved before `dup(3, 5)` overwrites it"
+    );
+    assert_eq!(log.closes, vec![Fd(3), Fd(10)], "both opens close their source");
+}
+
+/// A later `Open` source can also collide with a pending close.
+#[test]
+fn apply_frames_keeps_a_later_source_across_a_close() {
+    let out = run_child_with(
+        Child::Exec {
+            argv: vec![b"cmd".to_vec()],
+            redirs: vec![Redir::Close(Fd(5)), Redir::Open { from: Fd(5), to: STDIN }],
+        },
+        |log, _| log.next_fd = 10,
+    );
+    let log = out.log();
+    assert_eq!(log.dups, vec![(Fd(5), 10), (Fd(10), 0)]);
+}
+
+/// `|[fd0=fd1]` connects output to fd1 of the left and input to fd0 of
+/// the right (`rc(1)`); `lex.c` stores fd1=fd0 = the left's descriptor
+/// and fd0=fd1 = the right's.  `|[2=1]` is therefore left fd 1, right
+/// fd 2, not the other way around.
+#[test]
+fn a_decorated_pipe_names_the_left_fd_then_the_right_fd() {
+    let out = run("echo hi |[2=1] cat");
+    let log = out.log();
+    assert_eq!(log.pipes[0], (Fd(3), Fd(4)));
+    match &log.forks[0] {
+        Child::Run { redirs, .. } => {
+            assert_eq!(redirs, &vec![Redir::Open { from: Fd(4), to: STDOUT }]);
+        }
+        other => panic!("expected the left side's child, got {other:?}"),
+    }
+    assert_eq!(
+        log.forks[1],
+        Child::Exec {
+            argv: vec![b"cat".to_vec()],
+            redirs: vec![Redir::Open { from: Fd(3), to: Fd(2) }],
+        }
+    );
+}
+
+/// `|[fd]` decorates the left command's descriptor (`Xpipe`'s `lfd`).
+#[test]
+fn a_single_pipe_decoration_names_the_left_fd() {
+    let out = run("echo hi |[2] cat");
+    let log = out.log();
+    match &log.forks[0] {
+        Child::Run { redirs, .. } => {
+            assert_eq!(redirs, &vec![Redir::Open { from: Fd(4), to: Fd(2) }]);
+        }
+        other => panic!("expected the left side's child, got {other:?}"),
+    }
+    assert_eq!(
+        log.forks[1],
+        Child::Exec {
+            argv: vec![b"cat".to_vec()],
+            redirs: vec![Redir::Open { from: Fd(3), to: STDIN }],
+        }
+    );
+}
+
 #[test]
 fn a_here_file_is_unlinked_when_its_redirection_ends() {
     #[derive(Clone, Default)]

@@ -1009,6 +1009,18 @@ path = "/arm64/bin/domctl"
 source = "rust"
 from = "target/std/aarch64/domctl.elf"
 
+# Plan 06-13 (DIST-09/10/11): the signed MeshBeaconV1 broadcaster and the
+# discovery listener.
+[[file]]
+path = "/arm64/bin/beacon"
+source = "rust"
+from = "target/std/aarch64/beacon.elf"
+
+[[file]]
+path = "/arm64/bin/discover"
+source = "rust"
+from = "target/std/aarch64/discover.elf"
+
 [[file]]
 path = "/arm64/bin/factotumtest"
 source = "rust"

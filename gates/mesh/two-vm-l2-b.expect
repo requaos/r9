@@ -40,11 +40,12 @@ proc cleanup {} {
     catch { exec kill -KILL $spawn_pid 2>/dev/null }
 }
 
-expect_before -re {panic|Unhandled interrupt} { puts stderr "$client_id: panic"; cleanup; exit 1 }
+expect_before -re {panic|Unhandled interrupt|uart16550: WARNING: RX byte loss} { puts stderr "$client_id: panic or UART RX loss"; cleanup; exit 1 }
 stage $client_id banner {r9 from the Internet}
 stage $client_id prompt {\n% }
-send "$env(R9_RAMFS) /tmp\r"
-stage $client_id ramfs {\n% }
+send "$env(R9_RAMFS)\r"
+stage $client_id ramfs-mounted {ramfs: mounted on}
+stage $client_id ramfs-prompt {\n% }
 send "$env(R9_FACTOTUM) -s factotum -m /mnt\r"
 after 2000
 send "ls /mnt/factotum/rpc >/dev/null; echo F-OK\r"
@@ -61,9 +62,24 @@ if {$expect_mode eq "refused"} {
     stage $client_id refused {mesh: mount retry|mesh: mount did not complete}
     send "echo NEG-OK\r"
     stage $client_id neg {\nNEG-OK\r}
+    # The refusal must be the SERVER's CRL check, not a local factotum
+    # failure (the hollow-gate hole: a missing/refused B key produced
+    # "aead: factotum begin refused" and was accepted as a CRL pass).
+    # Both the direct serve and worker-serve paths print the same
+    # `mesh: bootstrap refused` tail.
+    wait_log $env(R9_A_LOG) {mesh: bootstrap refused} \
+        $client_id "server-side CRL refusal"
+    after 500
     set fh [open $client_log r]
     set data [read $fh]
     close $fh
+    if {[string first "aead: factotum begin refused" $data] >= 0 ||
+        [string first "aead: factotum exchange refused" $data] >= 0 ||
+        [string first "aead: factotum secret refused" $data] >= 0} {
+        puts stderr "$client_id: LOCAL factotum refusal — the revoked client never reached the server CRL check"
+        cleanup
+        exit 1
+    }
     if {[string first "hello from std" $data] >= 0} {
         puts stderr "$client_id: the revoked client still executed the remote ELF"
         cleanup
@@ -72,7 +88,7 @@ if {$expect_mode eq "refused"} {
     send "exit\r"
     after 1000
     cleanup
-    puts stderr "$client_id: revoked client refused before the mount"
+    puts stderr "$client_id: revoked client refused by the server CRL before the mount"
     exit 0
 }
 

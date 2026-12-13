@@ -1,0 +1,103 @@
+# Plan 06-13 — RED pins (before implementation)
+
+Date: 2026-12-12.  Captured before any implementation landed.
+
+## beacon (`sys/src/libstd_r9/examples/beacon`, `cargo test --lib`)
+
+```
+running 8 tests
+test tests::placeholder_red_compile_probe ... ok
+test tests::disc_wire_refuses_every_one_bit_flip ... ok   # vacuous: decode always errors
+test tests::disc_wire_round_trips_and_verifies ... FAILED
+test tests::disc_wire_has_the_exact_208_byte_layout ... FAILED
+test tests::beacon_emits_on_schedule_and_forces_an_update_on_ip_change ... FAILED
+test tests::beacon_interval_scales_and_clamps ... FAILED
+test tests::beacon_parses_the_selftab_and_the_link_generation ... FAILED
+
+---- tests::beacon_emits_on_schedule_and_forces_an_update_on_ip_change stdout ----
+thread panicked at src/lib.rs:452:63:
+the first cycle
+
+---- tests::beacon_interval_scales_and_clamps stdout ----
+assertion `left == right` failed
+  left: 5000
+ right: 500
+
+---- tests::beacon_parses_the_selftab_and_the_link_generation stdout ----
+assertion `left == right` failed
+  left: None
+ right: Some(169.254.9.1)
+
+---- tests::disc_wire_round_trips_and_verifies stdout ----
+thread panicked at src/lib.rs:409:53:
+the frame decodes: Length
+
+---- tests::disc_wire_has_the_exact_208_byte_layout stdout ----
+assertion `left == right` failed
+  left: [0, 0, 0, 0, 0, 0]
+ right: [82, 57, 77, 83, 72, 49]
+
+test result: FAILED. 2 passed; 5 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+## discover (`sys/src/libstd_r9/examples/discover`, `cargo test --lib`)
+
+```
+running 10 tests
+test tests::test_mesh_group_acl ... FAILED
+test tests::test_mesh_relay_flood ... FAILED
+test tests::test_mesh_route_shim_hop_decrements_without_touching_the_signed_body ... FAILED
+test tests::test_mesh_scale_and_local_table ... FAILED
+test tests::test_mesh_srv_and_dom_projection ... FAILED
+test tests::test_mesh_disc_wire ... FAILED
+test tests::test_mesh_roaming_rebind_and_forged_endpoint ... FAILED
+test tests::test_mesh_roaring_crl ... FAILED
+test tests::test_mesh_staged_degrade_and_alt_recovery ... FAILED
+test tests::test_mesh_noise_ingress ... FAILED
+
+---- tests::test_mesh_group_acl ----
+assertion failed: acl_allows(0x0005, 0x0004)
+
+---- tests::test_mesh_relay_flood ----
+thread panicked at src/lib.rs:510:9:
+B receives A's beacon
+
+---- tests::test_mesh_scale_and_local_table ----
+assertion `left == right` failed
+  left: None
+ right: Some(169.254.9.2)
+
+---- tests::test_mesh_route_shim_hop_decrements_without_touching_the_signed_body ----
+thread panicked at src/lib.rs:537:46:
+the shim decodes
+
+---- tests::test_mesh_srv_and_dom_projection ----
+assertion `left == right` failed
+  left: ""
+ right: "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1_gpu_compute"
+
+---- tests::test_mesh_disc_wire ----
+thread panicked at src/lib.rs:482:47:
+the exact frame validates: Length
+
+---- tests::test_mesh_roaming_rebind_and_forged_endpoint ----
+thread panicked at src/lib.rs:633:9:
+[]
+
+---- tests::test_mesh_roaring_crl ----
+thread panicked at src/lib.rs:633:9:
+[]
+
+---- tests::test_mesh_staged_degrade_and_alt_recovery ----
+thread panicked at src/lib.rs:633:9:
+[]
+
+---- tests::test_mesh_noise_ingress ----
+assertion failed: cert_allows(&auth.cert, &ca_pub, DOM, 1, &crl, &peer_static)
+
+test result: FAILED. 0 passed; 10 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+The RED run proves every matrix invariant (wire, relay flood, Noise ingress,
+group ACL, staged degrade, alternate recovery, Roaring CRL, roaming/rebind)
+and the beacon's dynamic endpoint clock fail before the implementation.

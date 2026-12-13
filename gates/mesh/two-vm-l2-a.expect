@@ -24,11 +24,12 @@ proc cleanup {} {
     catch { exec kill -KILL $spawn_pid 2>/dev/null }
 }
 
-expect_before -re {panic|Unhandled interrupt} { puts stderr "A: panic"; cleanup; exit 1 }
+expect_before -re {panic|Unhandled interrupt|uart16550: WARNING: RX byte loss} { puts stderr "A: panic or UART RX loss"; cleanup; exit 1 }
 stage A banner {r9 from the Internet}
 stage A prompt {\n% }
-send "$env(R9_RAMFS) /tmp\r"
-stage A ramfs {\n% }
+send "$env(R9_RAMFS)\r"
+stage A ramfs-mounted {ramfs: mounted on}
+stage A ramfs-prompt {\n% }
 send "$env(R9_FACTOTUM) -s factotum -m /mnt\r"
 after 2000
 send "ls /mnt/factotum/rpc >/dev/null; echo F-OK\r"

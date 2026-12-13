@@ -27,6 +27,7 @@ fn usage() {
         "usage:
   domctl init-ca    dom=<name> kid=<u16> [epoch=<u16>] out=<dir> ca_key=<path>
   domctl gen-node   out=<keyfile>
+  domctl sign-pub   priv_file=<keyfile>
   domctl issue-cert dom=<name> ca_key=<path> kid=<u16> pub=<64hex> serial=<u32>
                     [uid=<u32>] [groups=<0x...|dec>] [from=<u16>] [expires=<u16>]
                     [role=node,user,authority] [sign_pub=<64hex>] [out_dir=<peers_dir>]
@@ -75,6 +76,7 @@ fn main() {
     let result = match sub {
         "init-ca" => cmd_init_ca(rest),
         "gen-node" => cmd_gen_node(rest),
+        "sign-pub" => cmd_sign_pub(rest),
         "issue-cert" => cmd_issue_cert(rest),
         "pack-crl" => cmd_pack_crl(rest),
         "inspect" => cmd_inspect(rest),
@@ -114,8 +116,16 @@ fn cmd_gen_node(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_issue_cert(args: &[String]) -> Result<(), String> {
-    let dom = arg(args, "dom").ok_or("missing dom=")?;
+/// The Ed25519 public key a node's seed signs beacons with: factotum's
+/// `mesh_beacon_sign` falls back to `!priv` (the same 32-byte seed).
+fn cmd_sign_pub(args: &[String]) -> Result<(), String> {
+    let path = arg(args, "priv_file").ok_or("missing priv_file=")?;
+    let seed = read_seed(path)?;
+    println!("sign={}", hex_encode(&DalekEd25519.pubkey_from_seed(&seed)));
+    Ok(())
+}
+
+fn cmd_issue_cert(args: &[String]) -> Result<(), String> {    let dom = arg(args, "dom").ok_or("missing dom=")?;
     let ca_key = arg(args, "ca_key").ok_or("missing ca_key=")?;
     let kid = arg_u16(args, "kid", 1)?;
     let public = hex32(arg(args, "pub").ok_or("missing pub=")?)?;

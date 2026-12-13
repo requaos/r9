@@ -1239,10 +1239,17 @@ EARLY
               export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' (bootR9RuntimeInputs ++ [ pkgs.vde2 ])}/bin/boot-r9-mesh-three-vm-vde-a64";
           };
+          # Plan 06-13 (DIST-09/10/11): the two-guest discovery, staged
+          # lifecycle and roaming gate over the QEMU stream L2 link.
+          boot-r9-mesh-discovery-a64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-mesh-discovery-a64" ./nix/gates/mesh-discovery-a64.sh ''
+              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
+              export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
+            '' bootR9RuntimeInputs}/bin/boot-r9-mesh-discovery-a64";
+          };
         }
-        # Plan 06-08 (DIST-15 Part B): the same certified gate on the
-        # owner's socket_vmnet bridge.  macOS only — the daemon owns the
-        # vmnet entitlement.
         // nixpkgs.lib.optionalAttrs (system == "aarch64-darwin") {
           boot-r9-mesh-two-vm-vmnet-a64 = {
             type = "app";
@@ -1320,6 +1327,18 @@ EARLY
               export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
               export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-mesh-two-vm-x64";
+          };
+          # Plan 06-13 (DIST-09/10/11): the two-guest discovery, staged
+          # lifecycle and roaming gate on the q35 ISO, with the meshscale
+          # boot token baked into the ISO cmdline.
+          boot-r9-mesh-discovery-x64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-mesh-discovery-x64" ./nix/gates/mesh-discovery-x64.sh ''
+              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
+              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
+              export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
+              export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
+            '' bootR9X64RuntimeInputs}/bin/boot-r9-mesh-discovery-x64";
           };
           # Plan 06-07 (DIST-07, D-04): the legacy 9P interop gate — the
           # services image on hostfwd 564, the in-guest RFNOLEGACY probe,

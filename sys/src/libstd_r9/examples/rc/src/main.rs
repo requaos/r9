@@ -38,6 +38,16 @@
 //! `std::io::IsTerminal` through `Sys::is_terminal` (11-11's recorded
 //! choice; no new std overlay seam).
 
+#[cfg(not(target_os = "r9"))]
+fn main() {
+    eprintln!("rc shell is r9-only; run host unit tests with `cargo test --lib`");
+    std::process::exit(1);
+}
+
+#[cfg(target_os = "r9")]
+#[rustfmt::skip]
+mod r9_shell {
+
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
@@ -350,7 +360,7 @@ fn env_path(name_: &[u8]) -> Vec<u8> {
     path
 }
 
-fn main() {
+pub fn run() {
     let mut args = std::env::args_os();
     let argv0 = args.next().map(|arg| arg.as_encoded_bytes().to_vec()).unwrap_or_default();
     let rest: Vec<Vec<u8>> = args.map(|arg| arg.as_encoded_bytes().to_vec()).collect();
@@ -390,4 +400,11 @@ fn main() {
     let mut interp = Interp::new(&mut sys, &mut state, &hooks);
     let _ = interp.eval_text(&boot);
     interp.exit()
+}
+
+}
+
+#[cfg(target_os = "r9")]
+fn main() {
+    r9_shell::run()
 }

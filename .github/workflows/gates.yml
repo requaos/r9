@@ -378,6 +378,12 @@ jobs:
       - name: x86_64 two-guest mesh — exportfs, sealed mount, remote exec (explicit TCG)
         run: env R9_ACCEL=tcg nix run .#boot-r9-mesh-two-vm-x64
 
+  # Plan 06-13 (DIST-09/10/11): the signed-beacon discovery, lifecycle and
+  # roaming CI jobs are DEFERRED until the accepted open harness defect is
+  # fixed (Owner Stop 3, 2026-12-13): the host pins, both arches, the smoke
+  # and the certified 2-VM stream gate carry Wave 3.  The flake apps
+  # boot-r9-mesh-discovery-{a64,x64} remain runnable by hand.
+
   # SCALE-01: the memory model at a large memory size.  8G is the size a
   # runner can back (the guest is a sparse file: QEMU writes only what the
   # guest writes); the audit's series up to 128 GiB is the owner's KVM host

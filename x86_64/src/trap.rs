@@ -1019,6 +1019,11 @@ fn dispatch_irq(vector: u8, user_interrupted: bool) {
         // idle CPU's current is stale (the gate), so the arm is a no-op
         // there and its loop re-scans after the return.
         crate::smp::RESCHED_VECTOR => resched = true,
+        // COM1's RX line (dev_exec builds): drain the 16550 FIFO into
+        // the console ring and wake any #c/cons reader.  The 1 ms tick
+        // poll stays as the missed-edge backup (the PL011 precedent).
+        #[cfg(dev_exec)]
+        crate::uart16550::COM1_VECTOR => crate::uart16550::rx_irq(),
         // The virtio-net device line (dev_ether builds): guarded on the
         // vector the bind published — zero hardcoded vectors (the
         // aarch64 virtio_irq_intid guard re-keyed; the discovery cell
