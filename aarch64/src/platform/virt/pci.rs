@@ -30,6 +30,8 @@ use port::mcslock::{IrqSpinLock, LockNode};
 use port::smp::LockRank;
 #[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 use port::virtio::{self, CommonCfg, PciCfg, RingMem};
+#[cfg(dev_gpu)]
+use port::virtio::GpuDma;
 #[cfg(dev_sd)]
 use port::virtio::BlkQueue;
 #[cfg(dev_ether)]
@@ -520,6 +522,9 @@ static VIRTIO_NET: IrqSpinLock<Option<VirtioNetState>> =
 // PCI config-space offsets beyond the discovery set.
 #[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 const PCI_OFF_COMMAND: usize = 0x04;
+/// BARn's config-space dword (BAR0 at 0x10, four bytes apart).
+#[cfg(dev_gpu)]
+const PCI_OFF_BAR0: usize = 0x10;
 #[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 const PCI_OFF_BAR4: usize = 0x20;
 /// PCI_COMMAND bits: Memory Space (1) and Bus Master (2) — both explicit:
@@ -2076,12 +2081,14 @@ const GPU_SCANOUT_WIDTH: u32 = 256;
 const GPU_SCANOUT_HEIGHT: u32 = 256;
 #[cfg(dev_gpu)]
 const GPU_REQUEST_PAGES: usize = (port::devgpu::MAX_SUBMIT_BYTES + 32).div_ceil(4096);
-/// The GPU's BAR4 slot past the 64-bit window's base: clear of the NIC
-/// and of the four disks' 64 KiB steps.
+/// The GPU's registers-BAR slot past the 64-bit window's base: clear of
+/// the NIC and of the four disks' 64 KiB steps.  The slot holds whichever
+/// BAR the virtio caps name (BAR4 on the software device, BAR2 on the gl
+/// device whose BAR4 is the hostmem region).
 #[cfg(dev_gpu)]
 const GPU_BAR_OFFSET: u64 = 16 << 20;
 
-/// The GPU's BAR4 address in the DTB's 64-bit window.
+/// The GPU's registers-BAR address in the DTB's 64-bit window.
 #[cfg(dev_gpu)]
 fn gpu_bar_at(win_base: u64, win_size: u64, bar_size: u64) -> Option<u64> {
     if bar_size == 0 {
@@ -2151,6 +2158,152 @@ impl port::virtio::GpuDma for GpuDmaPages {
     }
 }
 
+/// The 2D scanout format the desktop backend serves.  The portable
+/// backend binds A8B8G8R8 (121), which qemu's software 2D device takes
+/// but virglrenderer's GLES format table refuses; B8G8R8A8 is in both.
+#[cfg(dev_gpu)]
+const VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM: u32 = 1;
+
+/// The desktop GPU backend: the portable controlq plus a scanout the
+/// gl device can serve.  Two port seams are shaped for the software
+/// device and cannot carry the gl device, so this wrapper owns them:
+/// the 2D resource is B8G8R8A8 (virglrenderer's GLES table has no
+/// A8B8G8R8), and GET_CAPSET_INFO is decoded from the spec's 40-byte
+/// response (id/version/size) instead of the portable decoder's shifted
+/// 44-byte shape.  Everything else — features, control packets, fences,
+/// host blit — delegates to the portable backend.
+#[cfg(dev_gpu)]
+struct DesktopGpu<M: RingMem> {
+    inner: port::virtio::VirtioGpuBackend<M, GpuDmaPages>,
+    scanout: GpuDmaPages,
+    width: u32,
+    height: u32,
+    bound: bool,
+}
+
+#[cfg(dev_gpu)]
+impl<M: RingMem> DesktopGpu<M> {
+    fn new(
+        inner: port::virtio::VirtioGpuBackend<M, GpuDmaPages>,
+        width: u32,
+        height: u32,
+    ) -> port::Result<DesktopGpu<M>> {
+        let pages = alloc_gpu_pages(
+            (width as usize * height as usize * 4).div_ceil(PAGE_SIZE_4K),
+            "virtgpufb",
+        )?;
+        Ok(DesktopGpu { inner, scanout: GpuDmaPages::new(pages), width, height, bound: false })
+    }
+
+    fn bind_scanout(&mut self) -> port::Result<()> {
+        if self.bound {
+            return Ok(());
+        }
+        let res = 1u32;
+        let create = port::devgpu::encode_resource_create_2d(
+            0,
+            res,
+            VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM,
+            self.width,
+            self.height,
+        );
+        port::devgpu::GpuBackend::submit_control(&mut self.inner, &create)?;
+        let attach = port::devgpu::encode_resource_attach_backing(0, res, self.scanout.entries())?;
+        port::devgpu::GpuBackend::submit_control(&mut self.inner, &attach)?;
+        let rect = port::devgpu::GpuRect::new(0, 0, self.width, self.height);
+        let set = port::devgpu::encode_set_scanout(0, rect, 0, res);
+        port::devgpu::GpuBackend::submit_control(&mut self.inner, &set)?;
+        self.bound = true;
+        Ok(())
+    }
+}
+
+#[cfg(dev_gpu)]
+impl<M: RingMem> port::devgpu::GpuBackend for DesktopGpu<M> {
+    fn features(&self) -> u64 {
+        port::devgpu::GpuBackend::features(&self.inner)
+    }
+
+    fn capset_info(&mut self, index: u32) -> port::Result<Option<port::devgpu::CapsetInfo>> {
+        let packet = port::devgpu::encode_get_capset_info(0, index);
+        let reply = port::devgpu::GpuBackend::submit_control(&mut self.inner, &packet)?;
+        let hdr = port::devgpu::decode_ctrl_hdr(&reply)?;
+        if hdr.typ != port::devgpu::VIRTIO_GPU_RESP_OK_CAPSET_INFO {
+            return Ok(None);
+        }
+        if reply.len() < 40 {
+            return Err("virtio-gpu: short capset info response");
+        }
+        Ok(Some(port::devgpu::CapsetInfo {
+            index,
+            capset_id: u32::from_le_bytes(reply[24..28].try_into().expect("4")),
+            max_version: u32::from_le_bytes(reply[28..32].try_into().expect("4")),
+            max_size: u32::from_le_bytes(reply[32..36].try_into().expect("4")),
+        }))
+    }
+
+    fn submit_control(&mut self, packet: &[u8]) -> port::Result<alloc::vec::Vec<u8>> {
+        port::devgpu::GpuBackend::submit_control(&mut self.inner, packet)
+    }
+
+    fn fence_completed(&mut self, ctx_id: u32, fence_id: u64) -> port::Result<bool> {
+        port::devgpu::GpuBackend::fence_completed(&mut self.inner, ctx_id, fence_id)
+    }
+
+    fn supports_host_blit(&self) -> bool {
+        port::devgpu::GpuBackend::supports_host_blit(&self.inner)
+    }
+
+    fn host_blit(
+        &mut self,
+        ctx_id: u32,
+        src: u32,
+        dst: u32,
+        src_rect: port::devgpu::GpuRect,
+        dst_rect: port::devgpu::GpuRect,
+    ) -> port::Result<()> {
+        port::devgpu::GpuBackend::host_blit(&mut self.inner, ctx_id, src, dst, src_rect, dst_rect)
+    }
+
+    fn venus(&self) -> bool {
+        port::devgpu::GpuBackend::venus(&self.inner)
+    }
+
+    fn scanout_size(&self) -> Option<(u32, u32)> {
+        (self.width != 0 && self.height != 0).then_some((self.width, self.height))
+    }
+
+    fn scanout_resource(&self) -> Option<u32> {
+        self.bound.then_some(1)
+    }
+
+    fn scanout_flush(&mut self, fb: &port::devdraw::Framebuffer2D) -> port::Result<()> {
+        self.bind_scanout()?;
+        let w = self.width.min(fb.width());
+        let h = self.height.min(fb.height());
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        let stride = self.width as usize * 4;
+        let mut row = alloc::vec![0u8; w as usize * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let pixel = fb.pixel(x as i32, y as i32).unwrap_or(0);
+                let at = x as usize * 4;
+                // Plan 9's 0xRRGGBBAA word as B,G,R,A bytes.
+                row[at..at + 4].copy_from_slice(&pixel.rotate_right(8).to_le_bytes());
+            }
+            self.scanout.write_bytes(y as usize * stride, &row);
+        }
+        let rect = port::devgpu::GpuRect::new(0, 0, w, h);
+        let transfer = port::devgpu::encode_transfer_to_host_2d(0, 1, 0, rect);
+        port::devgpu::GpuBackend::submit_control(&mut self.inner, &transfer)?;
+        let flush = port::devgpu::encode_resource_flush(0, 1, rect);
+        port::devgpu::GpuBackend::submit_control(&mut self.inner, &flush)?;
+        Ok(())
+    }
+}
+
 #[cfg(dev_gpu)]
 fn alloc_gpu_pages(n: usize, id: &str) -> port::Result<alloc::vec::Vec<(u64, VirtRange)>> {
     let mut pages = alloc::vec::Vec::with_capacity(n);
@@ -2186,39 +2339,53 @@ fn bind_gpu_inner(dt: &DeviceTree) -> port::Result<()> {
         mmio64_window(dt, node).ok_or("no 64-bit mmio window in dtb ranges")?;
 
     let cfg = (g.dev as usize) << 15;
-    let (bar_size, _bar_orig) = size_bar64(ecam, cfg, PCI_OFF_BAR4);
-    if bar_size == 0 || bar_size > (16 << 20) {
-        return Err("bar4 size implausible (device fault)");
-    }
-    let bar_pa = gpu_bar_at(win_base, win_size, bar_size)
-        .ok_or("no address for the gpu's bar4 in the 64-bit mmio window")?;
-    let cmd = io::read_reg16(ecam, cfg + PCI_OFF_COMMAND);
-    io::write_reg16(ecam, cfg + PCI_OFF_COMMAND, cmd & !PCI_COMMAND_MEMORY);
-    io::write_reg(ecam, cfg + PCI_OFF_BAR4, bar_pa as u32);
-    io::write_reg(ecam, cfg + PCI_OFF_BAR4 + 4, (bar_pa >> 32) as u32);
-    io::write_reg16(ecam, cfg + PCI_OFF_COMMAND, cmd | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
-    let rb = (u64::from(read_reg(ecam, cfg + PCI_OFF_BAR4 + 4)) << 32)
-        | (u64::from(read_reg(ecam, cfg + PCI_OFF_BAR4)) & !0xF);
-    println!("pci: gpu bar4 pa {bar_pa:#x} size {bar_size:#x} readback {rb:#x}");
-    if rb != bar_pa {
-        return Err("bar4 readback mismatch");
-    }
-    let bar_phys = PhysRange::with_pa_len(PhysAddr::new(bar_pa), bar_size as usize);
-    let bar4 = match map_device_register("virtgpubar4", bar_phys, vm::PageSize::Page4K) {
-        Ok(vr) => vr,
-        Err(msg) => {
-            println!("virtio-gpu: can't map bar4 {msg:?}");
-            return Err("bar4 map failed");
-        }
-    };
+    // The modern virtio registers live in the capability's own BAR: the
+    // software virtio-gpu-pci puts them in BAR4, the gl device (with its
+    // 256 MiB hostmem region in BAR4) in BAR2.  Read the caps first, size
+    // and place the BAR they name.
     let ecam_cfg = EcamCfg { range: ecam.clone(), base: cfg };
     let caps = virtio::Caps::parse(&ecam_cfg)?;
-    let _device = cap_extents_hold(&caps, bar_size)?;
+    let bar = caps.common.bar as usize;
+    if bar == 0 || bar >= 6 {
+        return Err("virtio: capability names no usable BAR");
+    }
     for t in [caps.common, caps.notify, caps.isr] {
-        if t.bar != 4 {
-            return Err("virtio: capability outside bar4 (unsupported)");
+        if t.bar as usize != bar {
+            return Err("virtio: capabilities span more than one BAR (unsupported)");
         }
     }
+    if let Some(device) = caps.device
+        && device.bar as usize != bar
+    {
+        return Err("virtio: device capability outside the registers' BAR (unsupported)");
+    }
+    let bar_off = PCI_OFF_BAR0 + 4 * bar;
+    let (bar_size, _bar_orig) = size_bar64(ecam, cfg, bar_off);
+    if bar_size == 0 || bar_size > (16 << 20) {
+        return Err("virtio-gpu: registers' BAR size implausible (device fault)");
+    }
+    let bar_pa = gpu_bar_at(win_base, win_size, bar_size)
+        .ok_or("no address for the gpu's BAR in the 64-bit mmio window")?;
+    let cmd = io::read_reg16(ecam, cfg + PCI_OFF_COMMAND);
+    io::write_reg16(ecam, cfg + PCI_OFF_COMMAND, cmd & !PCI_COMMAND_MEMORY);
+    io::write_reg(ecam, cfg + bar_off, bar_pa as u32);
+    io::write_reg(ecam, cfg + bar_off + 4, (bar_pa >> 32) as u32);
+    io::write_reg16(ecam, cfg + PCI_OFF_COMMAND, cmd | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    let rb = (u64::from(read_reg(ecam, cfg + bar_off + 4)) << 32)
+        | (u64::from(read_reg(ecam, cfg + bar_off)) & !0xF);
+    println!("pci: gpu bar{bar} pa {bar_pa:#x} size {bar_size:#x} readback {rb:#x}");
+    if rb != bar_pa {
+        return Err("virtio-gpu: BAR readback mismatch");
+    }
+    let bar_phys = PhysRange::with_pa_len(PhysAddr::new(bar_pa), bar_size as usize);
+    let regs_bar = match map_device_register("virtgpubar", bar_phys, vm::PageSize::Page4K) {
+        Ok(vr) => vr,
+        Err(msg) => {
+            println!("virtio-gpu: can't map bar{bar} {msg:?}");
+            return Err("virtio-gpu: registers' BAR map failed");
+        }
+    };
+    let _device = cap_extents_hold(&caps, bar_size)?;
     println!(
         "pci: gpu caps common@{:#x}+{:#x} notify@{:#x} isr@{:#x} mult {}",
         caps.common.offset,
@@ -2228,7 +2395,7 @@ fn bind_gpu_inner(dt: &DeviceTree) -> port::Result<()> {
         caps.notify_off_multiplier
     );
 
-    let at = |off: u32, len: u32| VirtRange::with_len(bar4.start() + off as usize, len as usize);
+    let at = |off: u32, len: u32| VirtRange::with_len(regs_bar.start() + off as usize, len as usize);
     let common = Regs { range: at(caps.common.offset, caps.common.length) };
     let notify = VolatileMem { range: at(caps.notify.offset, caps.notify.length) };
 
@@ -2290,19 +2457,21 @@ fn bind_gpu_inner(dt: &DeviceTree) -> port::Result<()> {
         queue.qsize()
     );
 
-    let fb_pages = alloc_gpu_pages(
-        (GPU_SCANOUT_WIDTH as usize * GPU_SCANOUT_HEIGHT as usize * 4).div_ceil(PAGE_SIZE_4K),
-        "virtgpufb",
-    )?;
-    let mut backend = port::virtio::VirtioGpuBackend::new(
-        queue,
-        notify,
-        notify_off,
-        neg,
-        GpuDmaPages::new(fb_pages),
+    let mut backend = DesktopGpu::new(
+        port::virtio::VirtioGpuBackend::new(
+            queue,
+            notify,
+            notify_off,
+            neg,
+            // The portable backend's 2D path is unused: DesktopGpu owns
+            // the scanout resource and its pages.
+            GpuDmaPages::new(alloc::vec::Vec::new()),
+            GPU_SCANOUT_WIDTH,
+            GPU_SCANOUT_HEIGHT,
+        ),
         GPU_SCANOUT_WIDTH,
         GPU_SCANOUT_HEIGHT,
-    );
+    )?;
     match backend.bind_scanout() {
         Ok(()) => println!(
             "virtio-gpu: 2D scanout {}x{} bound (resource {})",
