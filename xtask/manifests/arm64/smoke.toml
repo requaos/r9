@@ -1,9 +1,9 @@
 # The aarch64 smoke initrd (plan 01-08, D-15/D-16/D-29).
 #
 # One entry per image member: the flat root the virtexec family boots.  The
-# staged binaries come from the Harvey tree's build/aarch64/smoke-out/
-# (04-05's stage-build.sh); the init binds #p at /proc itself, so the image
-# ships the empty /proc dir.
+# probes are the Rust gateprobes multi-call binary; /init remains Harvey's
+# smoke driver (init.c), which gateprobes does not yet carry as a probe.
+# The init binds #p at /proc itself, so the image ships the empty /proc dir.
 #
 # Modes are the staged binaries' own modes (0775, and hello's 0755): the
 # D-29 member-list comparison against the pre-D-16 hard-coded assembler
@@ -15,52 +15,65 @@ schema = 1
 arch = "arm64"
 image = "smoke"
 
+# Phase 12 (RETIRE-02): Harvey's smoke driver rforks and reaps the five
+# probes below.  It is not Plan 9's /arm64/init, so init.elf cannot stand
+# in, and gateprobes answers only to its own probe names — leave /init
+# Harvey's until gateprobes carries the smoke-driver role.
 [[file]]
 path = "/init"
 source = "harvey"
 from = "build/aarch64/smoke-out/init"
 mode = "0775"
 
+# Phase 12 (RETIRE-02): the probes are the Rust gateprobes binary; each
+# path's basename is the probe it dispatches to.
 [[file]]
 path = "/hello"
-source = "harvey"
-from = "build/aarch64/smoke-out/hello"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/smoke-out/hello"
 mode = "0755"
 
 [[file]]
 path = "/smokefork"
-source = "harvey"
-from = "build/aarch64/smoke-out/smokefork"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/smoke-out/smokefork"
 mode = "0775"
 
 [[file]]
 path = "/smokenote"
-source = "harvey"
-from = "build/aarch64/smoke-out/smokenote"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/smoke-out/smokenote"
 mode = "0775"
 
 [[file]]
 path = "/stacksmoke"
-source = "harvey"
-from = "build/aarch64/smoke-out/stacksmoke"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/smoke-out/stacksmoke"
 mode = "0775"
 
 [[file]]
 path = "/smokesleep"
-source = "harvey"
-from = "build/aarch64/smoke-out/smokesleep"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/smoke-out/smokesleep"
 mode = "0775"
 
 [[file]]
 path = "/churnmark"
-source = "harvey"
-from = "build/aarch64/smoke-out/churnmark"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/smoke-out/churnmark"
 mode = "0775"
 
 [[file]]
 path = "/churnsem"
-source = "harvey"
-from = "build/aarch64/smoke-out/churnsem"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/smoke-out/churnsem"
 mode = "0775"
 
 [[dir]]
