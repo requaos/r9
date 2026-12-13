@@ -315,6 +315,15 @@ impl DevDrawServer {
         self.images.get(&id)
     }
 
+    /// The largest RGBA image, which is the screen a flush should present.
+    pub fn screen_image_id(&self) -> Option<u32> {
+        self.images
+            .values()
+            .filter(|image| image.format == PixelFormat::Rgba8)
+            .max_by_key(|image| image.rect.dx().max(0) as i64 * image.rect.dy().max(0) as i64)
+            .map(|image| image.id)
+    }
+
     fn alloc(&mut self, packet: &[u8]) -> Result<(), DrawError> {
         if packet.len() != 51 {
             return Err(DrawError::Truncated);
