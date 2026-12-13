@@ -19,8 +19,9 @@ pub mod util;
 
 /// Every name the binary answers to, in the order `-l` prints them.
 pub const TOOLS: &[&str] = &[
-    "mk", "yacc", "lex", "cb", "calls", "ar", "nm", "size", "strip", "hoc", "ratrace", "iostats",
-    "snap", "acid", "db", "prof", "tprof", "kprof", "ktrace", "trace", "rdbfs", "spin", "git",
+    "cpp", "mk", "yacc", "lex", "cb", "calls", "ar", "nm", "size", "strip", "hoc", "ratrace",
+    "iostats", "snap", "acid", "db", "prof", "tprof", "kprof", "ktrace", "trace", "rdbfs", "spin",
+    "git",
 ];
 
 /// The tool `name` runs: itself, or an image's `h<tool>` name.
@@ -49,6 +50,7 @@ pub fn run_with(
     err: &mut dyn std::io::Write,
 ) -> i32 {
     match tool {
+        "cpp" => build::cpp::main(args, out, err),
         "mk" => build::mk::main(args, out, err),
         "yacc" => build::yacc::main(args, out, err),
         "lex" => build::lexgen::main(args, out, err),
