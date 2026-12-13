@@ -4,8 +4,9 @@
 //! mitigation): a manifest lists every member of one image, each entry
 //! naming its source and image path, and the engine stages exactly those
 //! entries into a `target/` staging tree, verifies that manifest and image
-//! agree in BOTH directions, bakes the `.paq` with the devshell's `mkpaqfs`,
-//! and writes the member list the D-29 comparison reads.
+//! agree in BOTH directions, bakes the `.paq` with the archive builder
+//! (the built-in `tools/r9-mkpaqfs` by default), and writes the member list
+//! the D-29 comparison reads.
 //!
 //! The tree is READ-ONLY here: sources are copied out of it, never opened
 //! for writing (HARN-02's prohibition), and the staging tree, the baked
@@ -275,7 +276,7 @@ pub struct Assembled {
     pub arch: String,
     /// The image name.
     pub image: String,
-    /// The staging tree (mkpaqfs's exact input).
+    /// The staging tree (the archive builder's exact input).
     pub stage_dir: PathBuf,
     /// The baked `.paq`.
     pub paq: PathBuf,
@@ -283,7 +284,7 @@ pub struct Assembled {
     pub members_path: PathBuf,
     /// The sorted member list (D-29).
     pub members: Vec<Member>,
-    /// The baked `.paq`'s sha256 (per-bake: mkpaqfs embeds a time field).
+    /// The baked `.paq`'s sha256 (per-bake: the builder embeds a time field).
     pub sha256: String,
     /// The image paths (without the leading `/`) of the `rust` and
     /// `workspace` entries: r9-owned members the Harvey reference bake
@@ -2161,7 +2162,8 @@ pub fn write_members(list: &[Member], path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Bake `stage_dir` into the `.paq` at `out` with the host `mkpaqfs`.
+/// Bake `stage_dir` into the `.paq` at `out` with the archive builder
+/// (`tools/r9-mkpaqfs` unless a `--mkpaqfs`/environment override named one).
 pub fn bake(mkpaqfs: &Path, stage_dir: &Path, out: &Path) -> Result<()> {
     let mut cmd = Command::new(mkpaqfs);
     cmd.arg("-o").arg(out).arg(stage_dir);

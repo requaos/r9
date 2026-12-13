@@ -22,6 +22,7 @@ pub mod harvey;
 pub mod image;
 pub mod lintcontract;
 pub mod miri;
+pub mod mkpaqfs;
 pub mod overlay_lints;
 pub mod rforkh;
 pub mod std_build;

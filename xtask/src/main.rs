@@ -256,14 +256,18 @@ fn main() {
                 .about("Assemble target/bootfs.paq from xtask/manifests/arm64/smoke.toml \
                         through the stage-and-bake engine (D-15/D-16): the Harvey aarch64 tree \
                         comes from the per-architecture resolver (R9_HARVEY_DIR override, then \
-                        R9_HARVEY_DIR_ARM64, then HARVEY_SRC — no built-in default) and the host \
-                        mkpaqfs from R9_MKPAQFS")
+                        R9_HARVEY_DIR_ARM64, then HARVEY_SRC — no built-in default) and the \
+                        archive builder is the built-in tools/r9-mkpaqfs (the legacy environment \
+                        override is honoured when set; --mkpaqfs wins)")
                 .args(&[
                     clap::arg!(--arch <arch> "Target architecture")
                         .value_parser(clap::builder::EnumValueParser::<Arch>::new()),
                     clap::arg!(--config <name> "Configuration")
                         .value_parser(clap::builder::NonEmptyStringValueParser::new())
                         .default_value("default"),
+                    clap::arg!(--mkpaqfs <path> "Archive builder override (default: the built \
+                                                    tools/r9-mkpaqfs)")
+                        .value_parser(clap::builder::NonEmptyStringValueParser::new()),
                     clap::arg!(--verbose "Print commands"),
                 ]),
         )
@@ -291,6 +295,9 @@ fn main() {
                         .value_parser(clap::builder::NonEmptyStringValueParser::new()),
                     clap::arg!(--libraries "Check the manifest's [[library]] table against the \
                                             tree's tier-0 list"),
+                    clap::arg!(--mkpaqfs <path> "Archive builder override (default: the built \
+                                                    tools/r9-mkpaqfs)")
+                        .value_parser(clap::builder::NonEmptyStringValueParser::new()),
                     clap::arg!(--verbose "Print commands"),
                 ]),
         )
@@ -4140,14 +4147,16 @@ impl CleanStep {
 ///
 /// Manifests live at `xtask/manifests/<amd64|arm64>/<image>.toml`; outputs
 /// at `target/images/<x86_64|aarch64>/<image>.{stage,paq,members}`.  The
-/// tree comes from the per-architecture resolver, the host `mkpaqfs` from
-/// `R9_MKPAQFS` — both with named errors, no derived defaults.
+/// tree comes from the per-architecture resolver and the archive builder
+/// from the built-in `tools/r9-mkpaqfs` (`--mkpaqfs` or the legacy
+/// environment override wins).
 struct ImageStep {
     arch: Arch,
     image_name: String,
     compare_reference: bool,
     emit_manifest: Option<PathBuf>,
     libraries: bool,
+    mkpaqfs: Option<PathBuf>,
     verbose: bool,
 }
 
@@ -4159,6 +4168,7 @@ impl ImageStep {
             compare_reference: matches.get_flag("compare-reference"),
             emit_manifest: matches.get_one::<String>("emit-manifest").map(PathBuf::from),
             libraries: matches.get_flag("libraries"),
+            mkpaqfs: matches.get_one::<String>("mkpaqfs").map(PathBuf::from),
             verbose: verbose(matches),
         }
     }
@@ -4209,7 +4219,12 @@ impl ImageStep {
                     .into(),
             );
         }
-        let assembled = assemble_named_image(self.arch, &self.image_name, self.verbose)?;
+        let assembled = assemble_named_image_with(
+            self.arch,
+            &self.image_name,
+            self.verbose,
+            self.mkpaqfs.as_deref(),
+        )?;
         println!(
             "image: {arch_name}/{} {} sha256 {} members {}",
             self.image_name,
@@ -4272,11 +4287,12 @@ impl ImageStep {
 /// `xtask/manifests/arm64/smoke.toml` (D-15/D-16) through the checked
 /// engine: every member is staged from the resolved Harvey tree into
 /// `target/images/aarch64/`, drift-checked in both directions, baked with
-/// the host `mkpaqfs` named by `R9_MKPAQFS`, and the image's sha256 is
-/// printed for the evidence log.  The image, the staging tree and the
-/// member list are target/ build artifacts — never committed, and nothing
-/// is ever written into the Harvey tree (HARN-02).
+/// the built-in `tools/r9-mkpaqfs`, and the image's sha256 is printed for
+/// the evidence log.  The image, the staging tree and the member list are
+/// target/ build artifacts — never committed, and nothing is ever written
+/// into the Harvey tree (HARN-02).
 struct InitrdStep {
+    mkpaqfs: Option<PathBuf>,
     verbose: bool,
 }
 
@@ -4286,36 +4302,14 @@ const BOOTFS_PAQ: &str = "target/bootfs.paq";
 
 impl InitrdStep {
     fn new(matches: &clap::ArgMatches) -> Self {
-        Self { verbose: verbose(matches) }
+        Self {
+            mkpaqfs: matches.get_one::<String>("mkpaqfs").map(PathBuf::from),
+            verbose: verbose(matches),
+        }
     }
 
     fn run(self) -> Result<()> {
-        assemble_initrd(self.verbose)
-    }
-}
-
-/// The host `mkpaqfs` binary: `R9_MKPAQFS` names it explicitly (the nix
-/// devshell exports it from plan 01-13 onward; before that a checkout's
-/// `.build/bin/mkpaqfs` can be named).  There is no derived default —
-/// mkpaqfs is not part of the Harvey TREE contract.
-fn mkpaqfs_path() -> Result<PathBuf> {
-    match env::var("R9_MKPAQFS") {
-        Ok(value) if !value.trim().is_empty() => {
-            let path = PathBuf::from(value);
-            if !path.is_file() {
-                return Err(format!(
-                    "R9_MKPAQFS names {} but it is not a file — name the host mkpaqfs binary",
-                    path.display()
-                )
-                .into());
-            }
-            Ok(path)
-        }
-        _ => Err("R9_MKPAQFS is not set — name the host mkpaqfs binary explicitly (the nix \
-                  devshell exports it from plan 01-13 onward; before that a Harvey checkout's \
-                  .build/bin/mkpaqfs can be named, e.g. \
-                  R9_MKPAQFS=/path/to/harvey/.build/bin/mkpaqfs); xtask derives no default"
-            .into()),
+        assemble_initrd(self.verbose, self.mkpaqfs.as_deref())
     }
 }
 
@@ -4374,11 +4368,22 @@ fn read_manifest(path: &Path) -> Result<image::Manifest> {
 
 /// Assemble `arch`'s named image through the checked engine into
 /// `target/images/<arch>/`.  The drift and provenance checks run first
-/// (HARN-05), so a bad manifest or swapped binary never reaches mkpaqfs.
+/// (HARN-05), so a bad manifest or swapped binary never reaches the archive
+/// builder.  `mkpaqfs` is the optional `--mkpaqfs` override; the built-in
+/// `tools/r9-mkpaqfs` is resolved (and built) when it is absent.
 fn assemble_named_image(
     arch: Arch,
     image_name: &str,
     verbose: bool,
+) -> Result<image::Assembled> {
+    assemble_named_image_with(arch, image_name, verbose, None)
+}
+
+fn assemble_named_image_with(
+    arch: Arch,
+    image_name: &str,
+    verbose: bool,
+    mkpaqfs: Option<&Path>,
 ) -> Result<image::Assembled> {
     let ws = workspace();
     let manifest_path = image_manifest_path(arch, image_name)?;
@@ -4433,17 +4438,24 @@ fn assemble_named_image(
         }
     }
     let tree = harvey::harvey_dir(arch)?;
-    let mkpaqfs = mkpaqfs_path()?;
+    let archive_builder = xtask::mkpaqfs::resolve(mkpaqfs, verbose)?;
     let out_dir = ws.join(format!("target/images/{}", arch_dir_name(arch)));
     if verbose {
         println!(
             "Executing {} -o {} {}",
-            mkpaqfs.display(),
+            archive_builder.display(),
             out_dir.join(format!("{image_name}.paq")).display(),
             out_dir.join(format!("{image_name}.stage")).display()
         );
     }
-    image::assemble_checked(&manifest_path, &tree, std::slice::from_ref(&tree), &ws, &out_dir, &mkpaqfs)
+    image::assemble_checked(
+        &manifest_path,
+        &tree,
+        std::slice::from_ref(&tree),
+        &ws,
+        &out_dir,
+        &archive_builder,
+    )
 }
 
 /// Whether `arch`'s named image is missing or older than its manifest or
@@ -4531,16 +4543,18 @@ fn reference_member_list(arch: Arch, image_name: &str) -> Result<Vec<image::Memb
 /// checked engine (D-16): the smoke image gets the two-way drift and Rust
 /// provenance checks too.  The staged init binds #p at /proc itself in the
 /// namespace era (the real chain's connectembed shape), so the manifest
-/// carries the empty `/proc` dir.  A missing R9_MKPAQFS, a missing
-/// manifest source or a manifest/image disagreement is a loud build error,
-/// never a silent boot.
-fn assemble_initrd(verbose: bool) -> Result<()> {
+/// carries the empty `/proc` dir.  A missing manifest source or a
+/// manifest/image disagreement is a loud build error, never a silent boot;
+/// the archive builder is the built-in `tools/r9-mkpaqfs` unless
+/// `--mkpaqfs` overrides it.
+fn assemble_initrd(verbose: bool, mkpaqfs: Option<&Path>) -> Result<()> {
     let ws = workspace();
-    let assembled = assemble_named_image(Arch::Aarch64, "smoke", verbose)?;
+    let assembled = assemble_named_image_with(Arch::Aarch64, "smoke", verbose, mkpaqfs)?;
     let paq = ws.join(BOOTFS_PAQ);
     std::fs::copy(&assembled.paq, &paq)?;
-    // Evidence: print the image's sha256 (mkpaqfs embeds a time field, so the
-    // digest is per-bake — the phase log records each evidence run's value).
+    // Evidence: print the image's sha256 (an archive builder embeds a time
+    // field unless pinned, so the digest is per-bake — the phase log records
+    // each evidence run's value).
     println!("initrd: {} sha256 {}", paq.display(), assembled.sha256);
     Ok(())
 }
@@ -4748,9 +4762,9 @@ fn ensure_initrd_image(config: &Configuration, arch: Arch, verbose: bool) -> Res
     // the manifest file itself is an input too (an edited manifest rebakes).
     if image_stale(Arch::Aarch64, "smoke", &paq)? {
         // assemble_initrd fails loudly with the producing command named when
-        // R9_MKPAQFS or a manifest source is absent.
+        // a manifest source is absent.
         println!("xtask: initrd {} missing or stale — assembling", initrd.file);
-        assemble_initrd(verbose)?;
+        assemble_initrd(verbose, None)?;
     }
     Ok(())
 }
