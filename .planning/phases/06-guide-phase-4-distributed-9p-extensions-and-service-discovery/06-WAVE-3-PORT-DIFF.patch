@@ -1,0 +1,1671 @@
+diff --git a/port/src/attach.rs b/port/src/attach.rs
+index e128a942..542b4d82 100644
+--- a/port/src/attach.rs
++++ b/port/src/attach.rs
+@@ -407,9 +407,6 @@ mod tests {
+         assert_eq!(Class::from_name(b"Memory"), None);
+     }
+ 
+-    /// va and len are rounded as the page says — va down, va + len up —
+-    /// and the two attributes are the ones kept; the class is by name.
+-    #[test]
+     #[test]
+     fn the_ring_class_is_a_shared_file_backed_segment() {
+         assert_eq!(Class::from_name(b"ring"), Some(Class::Ring));
+@@ -418,6 +415,9 @@ mod tests {
+         assert_eq!(segment.segment, None, "the fd path fills the segment handle");
+     }
+ 
++    /// va and len are rounded as the page says — va down, va + len up —
++    /// and the two attributes are the ones kept; the class is by name.
++    #[test]
+     fn attach_rounds_the_range_and_keeps_the_two_attributes() {
+         let ro =
+             attach(&image(), &[], Class::Memory, SG_RONLY, 0x1000_0123, 2 * K + 1, USTOP).unwrap();
+diff --git a/port/src/devenv.rs b/port/src/devenv.rs
+index 78813562..124d4566 100644
+--- a/port/src/devenv.rs
++++ b/port/src/devenv.rs
+@@ -98,6 +98,21 @@ type GroupHook = fn() -> Option<Arc<Lock<EnvGroup>>>;
+ /// pre-EL0; read from syscall context thereafter).
+ static GROUP_HOOK: Lock<Option<GroupHook>> = Lock::new("devenv", None);
+ 
++/// D-13's default lifecycle scale.
++pub const MESHSCALE_DEFAULT: u32 = 1;
++/// D-13's upper clamp (gates use 10; a hostile boot token cannot stall the
++/// discovery loop).
++pub const MESHSCALE_MAX: u32 = 1000;
++
++/// Parse the optional `meshscale=` boot value: absent or malformed is the
++/// default, out-of-range clamps to `1..=MESHSCALE_MAX`.
++pub fn meshscale(raw: Option<&[u8]>) -> u32 {
++    raw.and_then(|v| core::str::from_utf8(v).ok())
++        .and_then(|v| v.parse::<u32>().ok())
++        .unwrap_or(MESHSCALE_DEFAULT)
++        .clamp(1, MESHSCALE_MAX)
++}
++
+ /// The seeded root group, published once at boot (the one-time-publish
+ /// half of the DI idiom — PATTERNS).  pid 1 runs with this group; every
+ /// later proc derives its group via rfork.
+@@ -518,3 +533,15 @@ fn write_stat_record(
+     w.string(b"glenda"); // muid — the fourth string statcheck walks
+     Ok(w.finish())
+ }
++
++#[cfg(test)]
++mod meshscale_tests {
++    #[test]
++    fn meshscale_defaults_and_clamps() {
++        assert_eq!(super::meshscale(None), 1);
++        assert_eq!(super::meshscale(Some(b"10")), 10);
++        assert_eq!(super::meshscale(Some(b"0")), 1);
++        assert_eq!(super::meshscale(Some(b"1001")), 1000);
++        assert_eq!(super::meshscale(Some(b"nope")), 1);
++    }
++}
+diff --git a/port/src/devether.rs b/port/src/devether.rs
+index 1c9a57a7..679fef93 100644
+--- a/port/src/devether.rs
++++ b/port/src/devether.rs
+@@ -94,6 +94,18 @@ use crate::Result;
+ // netif.rs with the model and ride through here).
+ pub use crate::netif::{EtherHooks, rx_ingress, set_hooks, tx_retired};
+ 
++/// The config-change IRQ's port entry: update the link state, flush the
++/// address-dependent caches, and wake the devip poller.  Called from IRQ
++/// context after the VIRTIO_NET guard drops — no lock, no allocation here;
++/// the stack work is deferred to the `devip` kproc.
++pub fn on_link_change(up: bool) {
++    let before = crate::netif::link_generation();
++    crate::netif::on_link_change(up);
++    if crate::netif::link_generation() != before {
++        crate::devip::stack::link_changed();
++    }
++}
++
+ /// Plan 9 Qid type bytes (sys/include/libc.h).
+ const QTDIR: u8 = 0x80;
+ const QTFILE: u8 = 0x00;
+@@ -606,6 +618,11 @@ fn ifstats_content() -> Result<Vec<u8>> {
+     let ops = driver()?;
+     let queues = (ops.ifstats)();
+     let mut out = Vec::new();
++    out.extend_from_slice(b"link: ");
++    out.extend_from_slice(&decu(u64::from(crate::netif::link_up())));
++    out.extend_from_slice(b"\nlinkgen: ");
++    out.extend_from_slice(&decu(crate::netif::link_generation()));
++    out.push(b'\n');
+     for (q, (avail, used, lastused, nintr, nnote)) in queues.iter().enumerate() {
+         out.extend_from_slice(b"vq");
+         out.extend_from_slice(&decu(q as u64));
+@@ -739,7 +756,16 @@ fn write_ctl(c: &mut Chan, buf: &[u8]) -> Result<u64> {
+             Ok(n as u64)
+         }
+         b"nonblocking" => Err("devether: nonblocking unsupported (writes are synchronous)"),
+-        b"addmulti" | b"remmulti" => Err("devether: multicast unsupported (no CTRL_VQ)"),
++        b"addmulti" | b"remmulti" => {
++            let Some(arg) = it.next() else { return Err("devether: bad ctl") };
++            let mac = parse_mac(arg).ok_or("devether: bad ctl")?;
++            if verb == b"addmulti" {
++                netif::add_multicast(mac);
++            } else {
++                netif::remove_multicast(mac);
++            }
++            Ok(n as u64)
++        }
+         b"scanbs" | b"bridge" | b"headersonly" => Err("devether: ctl verb unsupported this era"),
+         _ => Err("devether: bad ctl"),
+     }
+@@ -747,6 +773,19 @@ fn write_ctl(c: &mut Chan, buf: &[u8]) -> Result<u64> {
+ 
+ /// A bounded decimal integer, optionally negative (the connect verb's
+ /// argument; the donor's atoi with a range check — T-07-15).
++fn parse_mac(arg: &[u8]) -> Option<[u8; 6]> {
++    if arg.len() != 12 {
++        return None;
++    }
++    let mut out = [0u8; 6];
++    for i in 0..6 {
++        let hi = (arg[2 * i] as char).to_digit(16)?;
++        let lo = (arg[2 * i + 1] as char).to_digit(16)?;
++        out[i] = ((hi << 4) | lo) as u8;
++    }
++    Some(out)
++}
++
+ fn parse_i32(arg: &[u8]) -> Option<i32> {
+     if arg.is_empty() {
+         return None;
+diff --git a/port/src/devether_tests.rs b/port/src/devether_tests.rs
+index 4d8d0d2f..c7915ecc 100644
+--- a/port/src/devether_tests.rs
++++ b/port/src/devether_tests.rs
+@@ -570,3 +570,52 @@ fn an_ingress_wakes_every_registered_reader_however_many_chunks() {
+     devether::close(&data);
+     reset();
+ }
++
++#[test]
++fn multicast_group_mac_subscription_controls_delivery() {
++    let _ether = ETHER.lock().unwrap_or_else(|e| e.into_inner());
++    netif::publish_if_absent([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
++    let id = netif::conv_alloc().expect("conv_alloc");
++    netif::conv_connect(id, 0x0800).expect("connect ipv4");
++
++    let mut v4 = [0u8; 16];
++    v4[10] = 0xff;
++    v4[11] = 0xff;
++    v4[12] = 239;
++    v4[13] = 9;
++    v4[14] = 9;
++    v4[15] = 9;
++    let mac = netif::multicast_mac(&v4).expect("v4 group mac");
++    assert_eq!(mac, [0x01, 0x00, 0x5e, 0x09, 0x09, 0x09]);
++
++    let mut frame = [0u8; 60];
++    frame[..6].copy_from_slice(&mac);
++    frame[6..12].copy_from_slice(&[0x52, 0x54, 0x00, 0x00, 0x00, 0x01]);
++    frame[12] = 0x08;
++    frame[13] = 0x00;
++    let mut buf = [0u8; 1514];
++
++    netif::rx_ingress(&frame);
++    assert!(matches!(netif::pop_frame(id, &mut buf), Pop::Empty), "an unsubscribed group is dropped");
++    netif::add_multicast(mac);
++    assert!(netif::multicast_has(mac));
++    netif::rx_ingress(&frame);
++    assert!(matches!(netif::pop_frame(id, &mut buf), Pop::Frame(n) if n == 60));
++    netif::remove_multicast(mac);
++    assert!(!netif::multicast_has(mac));
++    netif::conv_close(id);
++}
++
++#[test]
++fn link_state_updates_the_generation_and_ifstats() {
++    let _ether = ETHER.lock().unwrap_or_else(|e| e.into_inner());
++    let before = netif::link_generation();
++    devether::on_link_change(false);
++    assert!(!netif::link_up(), "the link drops");
++    assert_eq!(netif::link_generation(), before + 1, "a transition bumps linkgen");
++    devether::on_link_change(false);
++    assert_eq!(netif::link_generation(), before + 1, "a repeat does not");
++    devether::on_link_change(true);
++    assert!(netif::link_up());
++    assert_eq!(netif::link_generation(), before + 2);
++}
+diff --git a/port/src/devip/arp.rs b/port/src/devip/arp.rs
+index e1c53261..d77497a9 100644
+--- a/port/src/devip/arp.rs
++++ b/port/src/devip/arp.rs
+@@ -352,6 +352,13 @@ fn parse_mac(s: &[u8]) -> Option<[u8; 6]> {
+ // process-global static the pins serialize against).
+ // ---------------------------------------------------------------------------
+ 
++/// Flush every neighbor-view entry (link change / address removal).
++pub(crate) fn flush_all() {
++    let node = LockNode::new();
++    let mut g = ARP.lock(&node);
++    g.entries.clear();
++}
++
+ /// Flush the view table (pin setup — the static survives across pins).
+ #[cfg(test)]
+ pub(crate) fn test_flush() {
+@@ -368,6 +375,18 @@ pub(crate) fn test_lookup(ip: &[u8; 16]) -> Option<([u8; 6], bool)> {
+     g.entries.iter().find(|e| &e.ip == ip).map(|e| (e.mac, e.ok))
+ }
+ 
++/// Seed the view table (pin setup).
++#[cfg(test)]
++pub(crate) fn test_seed(ip: [u8; 4], mac: [u8; 6]) {
++    let mut v6 = [0u8; 16];
++    v6[10] = 0xff;
++    v6[11] = 0xff;
++    v6[12..16].copy_from_slice(&ip);
++    let node = LockNode::new();
++    let mut g = ARP.lock(&node);
++    g.entries.push(ArpEntry { ip: v6, mac, ok: true, medium: b"ether", last: 1 });
++}
++
+ /// The entry count (the pin's table assertions).
+ #[cfg(test)]
+ pub(crate) fn test_len() -> usize {
+diff --git a/port/src/devip/ipifc.rs b/port/src/devip/ipifc.rs
+index e027096e..3c877fad 100644
+--- a/port/src/devip/ipifc.rs
++++ b/port/src/devip/ipifc.rs
+@@ -251,6 +251,9 @@ pub(crate) fn bind(id: usize, args: &[&[u8]]) -> Result<()> {
+     // the bind (a legal ordering — the record-only arm of
+     // mirror_default_add); the mirror lands NOW, into the fresh core.
+     super::route::replay_default_routes();
++    if kind == medium::MediumKind::Ether {
++        stack::ensure_poller();
++    }
+     Ok(())
+ }
+ 
+@@ -315,6 +318,9 @@ pub(crate) fn unbind(id: usize) -> Result<()> {
+             }
+         }
+     }
++    if kind == medium::MediumKind::Ether {
++        stack::stop_poller();
++    }
+     // The seam core goes away — TAKEN out of the cell and dropped only
+     // after the guard drops: ether's Drop closes the adapter's netif
+     // convs, and netif's close path takes NETIF/INGRESS — the seam
+@@ -503,6 +509,46 @@ pub(crate) fn add(id: usize, args: &[&[u8]], tentative: bool) -> Result<()> {
+     Ok(())
+ }
+ 
++/// Abort every TCP conversation still bound to the removed local address:
++/// the socket is dropped from the core and every waiter wakes with
++/// "devip: local address removed".  Conversations on surviving addresses
++/// (and the loopback core) are untouched.
++fn abort_local(sel: stack::CoreSel, local: &[u8; 16]) {
++    let mut pids: Vec<u64> = Vec::new();
++    {
++        let node = LockNode::new();
++        let mut t = conv::TABLES.lock(&node);
++        let mut removed: Vec<smoltcp::iface::SocketHandle> = Vec::new();
++        for c in t.table_mut(Proto::Tcp).iter_mut() {
++            if c.sel != sel || c.laddr != *local {
++                continue;
++            }
++            if let Some(handle) = c.sock.take() {
++                removed.push(handle);
++            }
++            c.pool = None;
++            let msg: Vec<u8> = b"devip: local address removed".to_vec();
++            if c.hangup.is_none() {
++                c.hangup = Some(msg.clone());
++            }
++            c.errq.push_back(msg);
++            c.waiters.drain_into(&mut pids);
++        }
++        if !removed.is_empty() {
++            let node = LockNode::new();
++            let mut g = stack::STACK.lock(&node);
++            if let Some(core) = g.core_mut(sel) {
++                for handle in removed {
++                    core.sockets.remove(handle);
++                }
++            }
++        }
++    }
++    for pid in pids {
++        let _ = crate::kproc::wake(&[pid]);
++    }
++}
++
+ /// `remove <local> <mask>` (ipifcrem): drop the lifc and its table
+ /// entries; not-found → the donor's "lifc not found" arm maps to a
+ /// plain error.
+@@ -550,6 +596,9 @@ pub(crate) fn remove(id: usize, args: &[&[u8]]) -> Result<()> {
+             }
+         }
+     }
++    if !lifc.absorbed && !lifc.tentative && sel == stack::CoreSel::Ether {
++        abort_local(sel, &lifc.local);
++    }
+     Ok(())
+ }
+ 
+diff --git a/port/src/devip/proto.rs b/port/src/devip/proto.rs
+index 96f95476..4a697889 100644
+--- a/port/src/devip/proto.rs
++++ b/port/src/devip/proto.rs
+@@ -406,7 +406,7 @@ fn ctl_bind(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
+ /// record the membership on the conv (the donor's c->multi list).  The
+ /// loopback era has no multicast delivery machinery — the record is the
+ /// honest file-level state (delivery arrives with the ether leg).
+-fn ctl_addmulti(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
++fn ctl_addmulti_records(p: Proto, id: usize, args: &[&[u8]]) -> Result<Vec<[u8; 16]>> {
+     let node = LockNode::new();
+     let mut t = conv::TABLES.lock(&node);
+     let c = &mut t.table_mut(p)[id];
+@@ -418,7 +418,7 @@ fn ctl_addmulti(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
+             }
+             let ia = parse_ip(args[0]).ok_or("bad ip address syntax")?;
+             c.mcast.push((c.raddr, ia));
+-            Ok(())
++            Ok(alloc::vec![c.raddr])
+         }
+         2 => {
+             let ma = parse_ip(args[0]).ok_or("bad ip address syntax")?;
+@@ -427,25 +427,89 @@ fn ctl_addmulti(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
+                 return Err("addmulti for a non multicast address");
+             }
+             c.mcast.push((ma, ia));
+-            Ok(())
++            Ok(alloc::vec![ma])
+         }
+         _ => Err("addmulti needs interface address"),
+     }
+ }
+ 
++fn ctl_addmulti(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
++    let groups = ctl_addmulti_records(p, id, args)?;
++    for group in groups {
++        join_group(group);
++    }
++    Ok(())
++}
++
++/// Join one IPv4/IPv6 multicast group on the ether core and register its
++/// derived MAC with the software RX filter.  Loopback-only tests no-op
++/// (smoltcp reports no ether core; the filter has no netif either).
++fn join_group(group: [u8; 16]) {
++    let sel = demux_addr(&group);
++    if sel != stack::CoreSel::Ether {
++        return;
++    }
++    let addr = if let Some(v4) = v4_of(&group) {
++        smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::from(v4))
++    } else {
++        smoltcp::wire::IpAddress::Ipv6(smoltcp::wire::Ipv6Address::from(group))
++    };
++    let node = LockNode::new();
++    let mut g = stack::STACK.lock(&node);
++    if let Some(core) = g.core_mut(sel) {
++        let _ = core.iface.join_multicast_group(addr);
++    }
++    drop(g);
++    if let Some(mac) = crate::netif::multicast_mac(&group) {
++        crate::netif::add_multicast(mac);
++    }
++}
++
++fn leave_group(group: [u8; 16]) {
++    let sel = demux_addr(&group);
++    if sel != stack::CoreSel::Ether {
++        return;
++    }
++    let addr = if let Some(v4) = v4_of(&group) {
++        smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::from(v4))
++    } else {
++        smoltcp::wire::IpAddress::Ipv6(smoltcp::wire::Ipv6Address::from(group))
++    };
++    let node = LockNode::new();
++    let mut g = stack::STACK.lock(&node);
++    if let Some(core) = g.core_mut(sel) {
++        let _ = core.iface.leave_multicast_group(addr);
++    }
++    drop(g);
++    if let Some(mac) = crate::netif::multicast_mac(&group) {
++        crate::netif::remove_multicast(mac);
++    }
++}
++
+ /// `remmulti <ip>` (devip.c:1157-1164).
+ fn ctl_remmulti(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
+     if args.is_empty() {
+         return Err("remmulti needs interface address");
+     }
+-    let node = LockNode::new();
+-    let mut t = conv::TABLES.lock(&node);
+-    let c = &mut t.table_mut(p)[id];
+-    if !is_multicast(&c.raddr) {
+-        return Err("remmulti for a non multicast address");
++    let groups = {
++        let node = LockNode::new();
++        let mut t = conv::TABLES.lock(&node);
++        let c = &mut t.table_mut(p)[id];
++        if !is_multicast(&c.raddr) && c.mcast.is_empty() {
++            return Err("remmulti for a non multicast address");
++        }
++        let ia = parse_ip(args[0]).ok_or("bad ip address syntax")?;
++        let before = c.mcast.clone();
++        c.mcast.retain(|e| e.1 != ia);
++        before
++            .iter()
++            .filter(|entry| !c.mcast.contains(entry))
++            .map(|(ma, _)| *ma)
++            .collect::<alloc::vec::Vec<_>>()
++    };
++    for group in groups {
++        leave_group(group);
+     }
+-    let ia = parse_ip(args[0]).ok_or("bad ip address syntax")?;
+-    c.mcast.retain(|e| e.1 != ia);
+     Ok(())
+ }
+ 
+diff --git a/port/src/devip/stack.rs b/port/src/devip/stack.rs
+index 52ac19b2..61ff11f5 100644
+--- a/port/src/devip/stack.rs
++++ b/port/src/devip/stack.rs
+@@ -77,7 +77,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use smoltcp::iface::{Config, Interface, PollIngressSingleResult, SocketHandle, SocketSet};
+ use smoltcp::socket::tcp;
+ use smoltcp::time::Instant;
+-use smoltcp::wire::HardwareAddress;
++use smoltcp::wire::{HardwareAddress, IpCidr};
+ 
+ use crate::mcslock::{IrqSpinLock, Lock, LockNode};
+ use crate::smp::LockRank;
+@@ -441,11 +441,95 @@ pub fn net_deadline() -> Option<u64> {
+     }
+ }
+ 
++/// A link-state change is pending: the devip poller flushes the address-
++/// dependent caches and drives before the next idle park.
++static LINK_DEBT: AtomicBool = AtomicBool::new(false);
++
++/// The devip poller kproc (0 = not spawned), its enable latch and the
++/// wake flag that closes the check-then-park window.
++static POLLER_PID: AtomicU64 = AtomicU64::new(0);
++static POLLER_ENABLED: AtomicBool = AtomicBool::new(false);
++static POLLER_WAKE: AtomicBool = AtomicBool::new(false);
++
+ /// The stack-debt flag: set when the deadline fires with NO registered
+ /// waiters (the idle corner — nothing is blocked, so nothing would drive
+ /// the retransmit).  The next devip-dispatched op drains it.
+ pub static STACK_DEBT: AtomicBool = AtomicBool::new(false);
+ 
++/// Mark a link-state change.  IRQ-safe: atomics only, then the poller
++/// wake.  The flush/drive runs in the poller's kernel context.
++pub fn link_changed() {
++    LINK_DEBT.store(true, Ordering::Release);
++    wake_poller();
++}
++
++/// Spawn the devip poller on the first ether bind and enable it.
++pub fn ensure_poller() {
++    POLLER_ENABLED.store(true, Ordering::Release);
++    if POLLER_PID.load(Ordering::Acquire) == 0 {
++        if let Ok(pid) = crate::kproc::kproc_create("devip-poll", devip_poller) {
++            POLLER_PID.store(pid, Ordering::Release);
++        }
++    }
++    wake_poller();
++}
++
++/// Park the poller on unbind (a later bind re-enables and wakes it).
++pub fn stop_poller() {
++    POLLER_ENABLED.store(false, Ordering::Release);
++    wake_poller();
++}
++
++fn wake_poller() {
++    let pid = POLLER_PID.load(Ordering::Acquire);
++    if pid == 0 || !POLLER_ENABLED.load(Ordering::Acquire) {
++        STACK_DEBT.store(true, Ordering::Release);
++        return;
++    }
++    POLLER_WAKE.store(true, Ordering::Release);
++    let _ = crate::kproc::wake(&[pid]);
++}
++
++#[cfg(test)]
++pub(crate) fn drain_link_debt_for_test() {
++    drain_link_debt();
++}
++
++fn drain_link_debt() {
++    if !LINK_DEBT.swap(false, Ordering::AcqRel) {
++        return;
++    }
++    {
++        let node = LockNode::new();
++        let mut guard = STACK.lock(&node);
++        if let Some(core) = guard.ether.as_mut() {
++            // update_ip_addrs flushes smoltcp's neighbor cache; the empty
++            // closure leaves the address list unchanged.
++            core.iface.update_ip_addrs(|_| {});
++        }
++    }
++    super::arp::flush_all();
++}
++
++/// The idle-guest poller: on every RX/deadline/link wake it flushes
++/// address-dependent state, drains the debt and drives the stack in a
++/// kernel context.  It parks on the kproc block/wake seam when idle.
++fn devip_poller() -> ! {
++    loop {
++        POLLER_WAKE.store(false, Ordering::Release);
++        if !POLLER_ENABLED.load(Ordering::Acquire) {
++            let _ = crate::kproc::block_here();
++            continue;
++        }
++        drain_link_debt();
++        drain_debt_if_set();
++        drive_stack();
++        if !POLLER_WAKE.load(Ordering::Acquire) {
++            let _ = crate::kproc::block_here();
++        }
++    }
++}
++
+ /// The timer leg's tick-sweep entry (08-04 wires it into the 1 ms tick):
+ /// when the armed deadline has passed, wake the devip waiters — the WOKEN
+ /// contexts drive the stack (poll NEVER runs in IRQ context).  With no
+@@ -458,6 +542,7 @@ pub fn tick_check(now_ticks: u64) {
+     }
+     if !drain_and_wake(&NET_WAITERS) {
+         STACK_DEBT.store(true, Ordering::Release);
++        wake_poller();
+     }
+ }
+ 
+@@ -477,6 +562,7 @@ pub fn tick_check(now_ticks: u64) {
+ pub fn note_rx_pending() {
+     if !drain_and_wake(&NET_WAITERS) {
+         STACK_DEBT.store(true, Ordering::Release);
++        wake_poller();
+     }
+ }
+ 
+@@ -514,6 +600,43 @@ pub struct StackCore {
+     pub(crate) linger: Vec<SocketHandle>,
+ }
+ 
++/// The Ethernet EUI-64 link-local address for `mac` (`fe80::/64`).
++fn link_local_addr(mac: [u8; 6]) -> [u8; 16] {
++    let mut addr = [0u8; 16];
++    addr[0] = 0xfe;
++    addr[1] = 0x80;
++    addr[8] = mac[0] ^ 0x02;
++    addr[9] = mac[1];
++    addr[10] = mac[2];
++    addr[11] = 0xff;
++    addr[12] = 0xfe;
++    addr[13] = mac[3];
++    addr[14] = mac[4];
++    addr[15] = mac[5];
++    addr
++}
++
++#[cfg(test)]
++pub(crate) fn link_local_addr_for_test(mac: [u8; 6]) -> [u8; 16] {
++    link_local_addr(mac)
++}
++
++/// Install the link-local address once (idempotent across a re-bind).
++fn add_link_local(iface: &mut Interface, mac: [u8; 6]) {
++    let addr = link_local_addr(mac);
++    iface.update_ip_addrs(|addrs| {
++        let present = addrs.iter().any(|a| {
++            matches!(a, IpCidr::Ipv6(c) if c.address().octets()[..2] == [0xfe, 0x80])
++        });
++        if !present {
++            let _ = addrs.push(IpCidr::Ipv6(smoltcp::wire::Ipv6Cidr::new(
++                smoltcp::wire::Ipv6Address::from(addr),
++                64,
++            )));
++        }
++    });
++}
++
+ impl StackCore {
+     /// Construct the loopback core (the `bind loopback` medium — 08-04's
+     /// ipifc path installs it into the seam).
+@@ -533,9 +656,12 @@ impl StackCore {
+         // — the D-17 DRBG's draw (a real CSPRNG seed, vs the loopback
+         // era's tick mix).
+         cfg.random_seed = crate::devcons::random_u64();
+-        cfg.slaac = false;
++        // RA6/SLAAC acceptance (06-12): the link-local EUI-64 address is
++        // installed below; a router advertisement may add a global prefix.
++        cfg.slaac = true;
+         let mut dev = dev;
+-        let iface = Interface::new(cfg, &mut dev, instant_now());
++        let mut iface = Interface::new(cfg, &mut dev, instant_now());
++        add_link_local(&mut iface, mac);
+         StackCore { iface, sockets: SocketSet::new(Vec::new()), dev: StackDev::Ether(dev), linger: Vec::new() }
+     }
+ 
+diff --git a/port/src/devip_tests.rs b/port/src/devip_tests.rs
+index b6ed4e0d..10aae043 100644
+--- a/port/src/devip_tests.rs
++++ b/port/src/devip_tests.rs
+@@ -4813,3 +4813,97 @@ fn tcp_read_deadline_times_out_on_a_silent_listener() {
+         .expect_err("pin (deadline): the silent peer times out");
+     assert_eq!(e, "connection timed out", "pin (deadline): the donor's Etimedout text");
+ }
++
++#[test]
++fn udp_addmulti_joins_the_ether_group_and_registers_its_mac() {
++    let _serial = fresh_scripted_stack();
++    crate::devip::stack::install_test_ether(StackCore::new_scripted_ether(
++        crate::devip::phyadapt::ScriptedEtherDev::new(GUEST_MAC),
++    ));
++    let id = crate::devip::conv::conv_alloc(Proto::Udp).expect("udp conv");
++    let mut group = [0u8; 16];
++    group[10] = 0xff;
++    group[11] = 0xff;
++    group[12] = 239;
++    group[13] = 9;
++    group[14] = 9;
++    group[15] = 9;
++    let mac = crate::netif::multicast_mac(&group).expect("group mac");
++    crate::devip::proto::ctl_write(Proto::Udp, id, b"addmulti 239.9.9.9 10.0.0.1")
++        .expect("addmulti joins the group");
++    assert!(crate::netif::multicast_has(mac), "the software RX filter subscribes the derived MAC");
++    {
++        let node = crate::mcslock::LockNode::new();
++        let t = crate::devip::conv::TABLES.lock(&node);
++        assert!(
++            t.table(Proto::Udp)[id].mcast.iter().any(|(m, _)| *m == group),
++            "the conv records the membership"
++        );
++    }
++    crate::devip::proto::ctl_write(Proto::Udp, id, b"remmulti 10.0.0.1")
++        .expect("remmulti leaves the membership");
++    assert!(!crate::netif::multicast_has(mac));
++    crate::devip::conv::conv_close(Proto::Udp, id);
++}
++
++#[test]
++fn ether_bind_derives_the_eui64_link_local_address() {
++    let got = stack::link_local_addr_for_test(GUEST_MAC);
++    let expected = smoltcp::wire::Ipv6Address::new(0xfe80, 0, 0, 0, 0x5054, 0x00ff, 0xfe12, 0x3456);
++    assert_eq!(got, expected.octets(), "the fe80::/64 EUI-64 address");
++}
++
++#[test]
++fn ipifc_remove_hangs_up_tcp_bound_to_the_removed_address() {
++    let _serial = fresh_scripted_stack();
++    crate::devip::stack::install_test_ether(StackCore::new_scripted_ether(
++        crate::devip::phyadapt::ScriptedEtherDev::new(GUEST_MAC),
++    ));
++    let ifc = crate::devip::conv::conv_alloc(Proto::Ipifc).expect("ifc conv");
++    crate::devip::ipifc::test_bind_ether(ifc);
++    crate::devip::ipifc::ctl(ifc, b"add", &[b"10.0.0.1", b"255.255.255.0"])
++        .expect("add the local address");
++
++    let tcp = crate::devip::conv::conv_alloc(Proto::Tcp).expect("tcp conv");
++    {
++        let node = crate::mcslock::LockNode::new();
++        let mut t = crate::devip::conv::TABLES.lock(&node);
++        let c = &mut t.table_mut(Proto::Tcp)[tcp];
++        c.sel = stack::CoreSel::Ether;
++        c.laddr[10] = 0xff;
++        c.laddr[11] = 0xff;
++        c.laddr[12] = 10;
++        c.laddr[13] = 0;
++        c.laddr[14] = 0;
++        c.laddr[15] = 1;
++    }
++    crate::devip::ipifc::ctl(ifc, b"remove", &[b"10.0.0.1", b"255.255.255.0"])
++        .expect("remove the local address");
++    {
++        let node = crate::mcslock::LockNode::new();
++        let t = crate::devip::conv::TABLES.lock(&node);
++        let c = &t.table(Proto::Tcp)[tcp];
++        assert!(
++            c.hangup.as_deref() == Some(b"devip: local address removed"),
++            "the bound TCP conv is hung up, not black-holed"
++        );
++    }
++    crate::devip::conv::conv_close(Proto::Tcp, tcp);
++    crate::devip::ipifc::test_unbind_ether();
++    crate::devip::conv::conv_close(Proto::Ipifc, ifc);
++}
++
++#[test]
++fn link_change_flushes_the_neighbor_view_and_bumps_generation() {
++    let _serial = fresh_scripted_stack();
++    crate::devip::arp::test_flush();
++    // Seed one view entry through the public test seam's peer table.
++    crate::devip::arp::test_seed([10, 0, 0, 2], [0x52, 0x54, 0, 0, 0, 2]);
++    assert_eq!(crate::devip::arp::test_len(), 1);
++    let before = crate::netif::link_generation();
++    crate::devether::on_link_change(false);
++    assert_eq!(crate::netif::link_generation(), before + 1);
++    crate::devip::stack::drain_link_debt_for_test();
++    assert_eq!(crate::devip::arp::test_len(), 0, "the stale neighbor view is flushed");
++    crate::devip::arp::test_flush();
++}
+diff --git a/port/src/netif.rs b/port/src/netif.rs
+index 8a170115..689daf89 100644
+--- a/port/src/netif.rs
++++ b/port/src/netif.rs
+@@ -182,9 +182,15 @@ pub(crate) struct Netif {
+ /// absence here).
+ pub(crate) static NETIF: Lock<Option<Netif>> = Lock::new("netif", None);
+ 
++/// The live link state and monotonic generation, IRQ-safe (the config
++/// change handler updates these without a lock).
++static LINK_UP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
++static LINK_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
++
+ /// Publish the interface record at driver bind (devether::publish_driver
+ /// is the only caller; boot context, before the first attach).
+ pub(crate) fn publish(mac: [u8; 6]) {
++    LINK_UP.store(true, core::sync::atomic::Ordering::Release);
+     let node = LockNode::new();
+     let mut guard = NETIF.lock(&node);
+     assert!(guard.is_none(), "netif: interface published twice");
+@@ -207,6 +213,24 @@ pub(crate) fn publish(mac: [u8; 6]) {
+     ig.bcast = [0xff; 6];
+ }
+ 
++/// Update the link state; a change bumps the generation.  IRQ-safe: no lock,
++/// no allocation (the config-change handler runs in IRQ context).
++pub fn on_link_change(up: bool) {
++    if LINK_UP.swap(up, core::sync::atomic::Ordering::AcqRel) != up {
++        LINK_GEN.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
++    }
++}
++
++/// The current link state (`true` = up).
++pub fn link_up() -> bool {
++    LINK_UP.load(core::sync::atomic::Ordering::Acquire)
++}
++
++/// The monotonic link generation.
++pub fn link_generation() -> u64 {
++    LINK_GEN.load(core::sync::atomic::Ordering::Acquire)
++}
++
+ // ---------------------------------------------------------------------------
+ // The IRQ↔syscall handoff (INGRESS — the IrqSpinLock discipline above).
+ // ---------------------------------------------------------------------------
+@@ -321,11 +345,15 @@ impl ConvSlot {
+     }
+ }
+ 
++/// The interface-wide multicast MAC subscription table (the donor's
++/// activemulti).  Fixed capacity: the IRQ ingress never allocates.
++pub(crate) const MAX_MULTI: usize = 16;
++
+ /// The handoff state the IRQ retire touches (plus the counters — the
+ /// stats file reads them here, live).  All plain data under the
+ /// IrqSpinLock: no atomics needed because the lock IS the
+ /// synchronization — on two CPUs included (D-22).
+-pub(crate) struct IngressState {
++struct IngressState {
+     convs: [ConvSlot; NFILE],
+     /// Pids blocked on a data read (any conversation) — a GLOBAL wake
+     /// set: any ingress frame wakes them all; a spuriously-woken reader
+@@ -353,6 +381,9 @@ pub(crate) struct IngressState {
+     /// Count of promiscuous conversations (the donor's `nif->prom` —
+     /// the multicast filter's global arm).
+     prom: u32,
++    /// The subscribed multicast MACs (`addmulti`/`remmulti`).
++    multi: [[u8; 6]; MAX_MULTI],
++    multi_len: usize,
+     /// The global ingress sequence counter (08-06): every inbound frame
+     /// takes the next stamp BEFORE the demux loop, so the stamp order IS
+     /// the arrival order across conversations (the devip ether adapter's
+@@ -486,6 +517,8 @@ pub(crate) static INGRESS: IrqSpinLock<IngressState> = IrqSpinLock::new(
+         addr: [0; 6],
+         bcast: [0xff; 6],
+         prom: 0,
++        multi: [[0; 6]; MAX_MULTI],
++        multi_len: 0,
+         next_seq: 1,
+     },
+ );
+@@ -750,6 +783,52 @@ pub(crate) fn conv_promiscuous(id: usize) -> Result<()> {
+ // IrqSpinLock discipline above is what makes them safe there).
+ // ---------------------------------------------------------------------------
+ 
++/// The Ethernet multicast MAC for a v4 (224/4) or v6 (ff00::/8) group.
++pub fn multicast_mac(ip: &[u8; 16]) -> Option<[u8; 6]> {
++    if ip[0] == 0xff {
++        return Some([0x33, 0x33, ip[12], ip[13], ip[14], ip[15]]);
++    }
++    let v4 = crate::devip::v4_of(ip)?;
++    if v4[0] & 0xf0 != 0xe0 {
++        return None;
++    }
++    Some([0x01, 0x00, 0x5e, v4[1] & 0x7f, v4[2], v4[3]])
++}
++
++/// Subscribe one multicast MAC (devether's `addmulti`).  Idempotent.
++pub(crate) fn add_multicast(mac: [u8; 6]) {
++    let node = LockNode::new();
++    let mut ig = INGRESS.lock(&node);
++    if ig.multi[..ig.multi_len].contains(&mac) {
++        return;
++    }
++    if ig.multi_len < MAX_MULTI {
++        let slot = ig.multi_len;
++        ig.multi[slot] = mac;
++        ig.multi_len = slot + 1;
++    }
++}
++
++/// Drop one multicast MAC subscription (devether's `remmulti`).
++pub(crate) fn remove_multicast(mac: [u8; 6]) {
++    let node = LockNode::new();
++    let mut ig = INGRESS.lock(&node);
++    if let Some(pos) = ig.multi[..ig.multi_len].iter().position(|m| *m == mac) {
++        for i in pos..ig.multi_len - 1 {
++            ig.multi[i] = ig.multi[i + 1];
++        }
++        ig.multi_len -= 1;
++    }
++}
++
++/// Whether a multicast MAC is subscribed (the host pins' assertion).
++#[cfg(test)]
++pub(crate) fn multicast_has(mac: [u8; 6]) -> bool {
++    let node = LockNode::new();
++    let ig = INGRESS.lock(&node);
++    ig.multi[..ig.multi_len].contains(&mac)
++}
++
+ /// RX ingress (devether.c's etheriq): count EVERY inbound frame, demux
+ /// to every conversation whose filter matches (typ == ethertype or -1)
+ /// and whose delivery gate passes (to-me || multicast || promiscuous —
+@@ -767,11 +846,15 @@ pub fn rx_ingress(frame: &[u8]) {
+     }
+     let tome = frame[0..6] == ig.addr;
+     let multi = frame[0] & 1 != 0;
+-    // The donor's multicast gate: a non-broadcast multicast with no
+-    // promiscuous open and no activemulti (always empty this era) is
+-    // dropped for everyone.
+-    if multi && frame[0..6] != ig.bcast && ig.prom == 0 {
+-        return;
++    let bcast = frame[0..6] == ig.bcast;
++    // The donor's multicast gate: a non-broadcast group frame is
++    // delivered only when a conversation is promiscuous or the group's
++    // MAC is subscribed (`addmulti`).
++    if multi && !bcast && ig.prom == 0 {
++        let mac: [u8; 6] = frame[0..6].try_into().unwrap();
++        if !ig.multi[..ig.multi_len].contains(&mac) {
++            return;
++        }
+     }
+     let etype = u16::from_be_bytes([frame[12], frame[13]]) as i32;
+     // The arrival stamp: ONE counter per frame, taken before the demux
+@@ -958,12 +1041,13 @@ fn hexaddr(addr: &[u8]) -> Vec<u8> {
+ /// The counters are read live from INGRESS; the interface fields from
+ /// NETIF (the two locks are taken SEQUENTIALLY, never nested).
+ pub(crate) fn stats_content() -> Result<Vec<u8>> {
+-    let (link, mbps, prom, addr, alen) = {
++    let (mbps, prom, addr, alen) = {
+         let node = LockNode::new();
+         let ng = NETIF.lock(&node);
+         let Some(nif) = ng.as_ref() else { return Err("devether: no ether0") };
+-        (nif.link, nif.mbps, nif.prom, nif.addr, nif.alen)
++        (nif.mbps, nif.prom, nif.addr, nif.alen)
+     };
++    let link = u32::from(link_up());
+     let (inp, outp, sov) = {
+         let ig_node = LockNode::new();
+         let ig = INGRESS.lock(&ig_node);
+diff --git a/port/src/virtio.rs b/port/src/virtio.rs
+index 76bf6c74..d3fe26a1 100644
+--- a/port/src/virtio.rs
++++ b/port/src/virtio.rs
+@@ -870,6 +870,10 @@ pub const VIRTIO_NET_QUEUE_TX: u16 = 1;
+ pub const VIRTIO_ISR_QUEUE: u8 = 0x1;
+ pub const VIRTIO_ISR_CONFIG: u8 = 0x2;
+ 
++/// `VIRTIO_NET_S_LINK_UP` (§5.1.4): bit 0 of the device-config link-status
++/// le16 at offset 6.
++pub const VIRTIO_NET_S_LINK_UP: u16 = 0x0001;
++
+ /// RX frame length from a used-ring length: strip the 12-byte header
+ /// (§5.1.6 — the used len includes it).  Callers pass a len already
+ /// bounds-validated by `Ring::next_used` (≥ VIRTIO_NET_HDR_LEN), so the
+diff --git a/port/src/chan/transport.rs b/port/src/chan/transport.rs
+index ebca7087..2be21043 100644
+--- a/port/src/chan/transport.rs
++++ b/port/src/chan/transport.rs
+@@ -970,6 +970,11 @@ pub struct Session {
+ }
+ 
+ impl Session {
++    /// The negotiated frame bound.
++    pub fn msize(&self) -> u32 {
++        self.config.msize
++    }
++
+     /// The sending half, shareable across threads: every `send` seals, writes
+     /// and advances under the one per-direction lock (D-21).
+     pub fn send_half(&self) -> &SendHalf {
+@@ -1092,6 +1097,51 @@ impl Session {
+         }
+     }
+ 
++    /// The datagram-mesh ingress: identical Stage-1/Stage-2 verification to
++    /// [`Self::open_lane`], but a malformed or unauthenticated datagram is
++    /// dropped without closing the session (a spoofed source must not be
++    /// able to tear down a live peer).
++    pub fn open_lane_lossy<'a>(
++        &mut self,
++        lane: MeshLane,
++        packet: Unverified<'a>,
++        now: u64,
++        decrypt_inline: bool,
++    ) -> core::result::Result<Verified<'a>, Closed> {
++        if !self.authenticated || self.send.is_closed() {
++            return Err(Closed);
++        }
++        if self.send.deadline_passed(now) {
++            return Err(Closed);
++        }
++        let buf = packet.take();
++        let (header, ct_start, body_end) = self.stage1_header_inner(lane, buf, false)?;
++        let flags = header.flags;
++        let seq = header.seq;
++        if wire::FrameFlags::has_payload(flags) {
++            let Ok(tag) = <[u8; PAYLOAD_MAC_LEN]>::try_from(&buf[body_end..body_end + PAYLOAD_MAC_LEN])
++            else {
++                return Err(Closed);
++            };
++            if self.recv_keys[lane as usize].verify_payload_mac(&buf[..body_end], &tag).is_err() {
++                return Err(Closed);
++            }
++            if decrypt_inline
++                && crypt_body(
++                    &self.recv_keys[lane as usize],
++                    seq,
++                    header.typ,
++                    &mut buf[ct_start..body_end],
++                )
++                .is_err()
++            {
++                return Err(Closed);
++            }
++        }
++        self.recv_window[lane as usize].commit(seq);
++        Verified::new_verified(header, buf).map_err(|_| Closed)
++    }
++
+     /// Stage 1 of the ingress: bound, header MAC, header rules, replay check
+     /// and TLV parse, all before any payload buffer is allocated (RFC §4.4).
+     pub fn verify_header_stage<'a>(
+@@ -1179,58 +1229,89 @@ impl Session {
+         &mut self,
+         lane: MeshLane,
+         buf: &[u8],
++    ) -> core::result::Result<(Header, usize, usize), Closed> {
++        self.stage1_header_inner(lane, buf, true)
++    }
++
++    fn stage1_header_inner(
++        &mut self,
++        lane: MeshLane,
++        buf: &[u8],
++        fatal: bool,
+     ) -> core::result::Result<(Header, usize, usize), Closed> {
+         let size = buf.len();
+         if size < MIN_PACKET_LEN {
+-            self.fail();
++            if fatal {
++                self.fail();
++            }
+             return Err(Closed);
+         }
+         let Ok(header_bytes) = <&[u8; HEADER_LEN]>::try_from(&buf[..HEADER_LEN]) else {
+-            self.fail();
++            if fatal {
++                self.fail();
++            }
+             return Err(Closed);
+         };
+         let header = Header::decode(header_bytes);
+         let ext_len = header.ext_len as usize;
+         let Some(hdr_end) = HEADER_LEN.checked_add(ext_len) else {
+-            self.fail();
++            if fatal {
++                self.fail();
++            }
+             return Err(Closed);
+         };
+         let Some(ct_start) = hdr_end.checked_add(HEADER_MAC_LEN) else {
+-            self.fail();
++            if fatal {
++                self.fail();
++            }
+             return Err(Closed);
+         };
+         if size < ct_start {
+-            self.fail();
++            if fatal {
++                self.fail();
++            }
+             return Err(Closed);
+         }
+         if check_header(&header, size).is_err() {
+-            self.fail();
++            if fatal {
++                self.fail();
++            }
+             return Err(Closed);
+         }
+         if self.recv_window[lane as usize]
+             .check(header.seq, self.semantics[lane as usize])
+             .is_err()
+         {
+-            self.fail();
++            if fatal {
++                self.fail();
++            }
+             return Err(Closed);
+         }
+         let Ok(header_mac) = <[u8; HEADER_MAC_LEN]>::try_from(&buf[hdr_end..ct_start]) else {
+-            self.fail();
++            if fatal {
++                self.fail();
++            }
+             return Err(Closed);
+         };
+         if self.recv_keys[lane as usize]
+             .verify_header_mac(&buf[..hdr_end], &header_mac)
+             .is_err()
+         {
+-            self.fail();
++            if fatal {
++                self.fail();
++            }
+             return Err(Closed);
+         }
+         let Some(tlv_area) = buf.get(HEADER_LEN..hdr_end) else {
+-            self.fail();
++            if fatal {
++                self.fail();
++            }
+             return Err(Closed);
+         };
+         if tlv::parse(header.ext_mask, tlv_area).is_err() {
+-            self.fail();
++            if fatal {
++                self.fail();
++            }
+             return Err(Closed);
+         }
+         let has_payload = wire::FrameFlags::has_payload(header.flags);
+@@ -1239,11 +1320,15 @@ impl Session {
+         } else {
+             Some(ct_start)
+         }) else {
+-            self.fail();
++            if fatal {
++                self.fail();
++            }
+             return Err(Closed);
+         };
+         if body_end < ct_start {
+-            self.fail();
++            if fatal {
++                self.fail();
++            }
+             return Err(Closed);
+         }
+         Ok((header, ct_start, body_end))
+diff --git a/port/src/devmnt.rs b/port/src/devmnt.rs
+index 4c851309..216a1f09 100644
+--- a/port/src/devmnt.rs
++++ b/port/src/devmnt.rs
+@@ -372,6 +372,7 @@ impl MntIo for ChanIo {
+         match self.chan.dev {
+             DEV_PIPE => devpipe::write(&mut self.chan, buf, u64::MAX),
+             DEV_SSL => crate::devssl::write(&mut self.chan, buf),
++            DEV_IP => crate::devip::write(&mut self.chan, buf, u64::MAX),
+             _ => Err("devmnt: fd is not a 9P-capable connection"),
+         }
+     }
+@@ -379,14 +380,17 @@ impl MntIo for ChanIo {
+         match self.chan.dev {
+             DEV_PIPE => devpipe::read(&mut self.chan, buf, u64::MAX),
+             DEV_SSL => crate::devssl::read(&mut self.chan, buf, u64::MAX),
++            DEV_IP => crate::devip::read(&mut self.chan, buf, u64::MAX),
+             _ => Err("devmnt: fd is not a 9P-capable connection"),
+         }
+     }
+ 
+-    fn read_deadline(&mut self, buf: &mut [u8], _timeout_ms: u64) -> Result<u64> {
+-        // devip/pipe reads block in the arch's park; the kernel keepalive
+-        // closes a silent peer and wakes this read.  The host seam can
+-        // override the trait method to inject a deadline.
++    fn read_deadline(&mut self, buf: &mut [u8], timeout_ms: u64) -> Result<u64> {
++        if self.chan.dev == DEV_IP {
++            return crate::devip::read_deadline(&mut self.chan, buf, timeout_ms);
++        }
++        // Pipe/SSL reads block in the arch's park; the kernel keepalive
++        // closes a silent peer and wakes this read.
+         self.read_some(buf)
+     }
+     fn close_chan(&mut self) {
+diff --git a/port/src/lib.rs b/port/src/lib.rs
+index 24431f8c..2d39c1c3 100644
+--- a/port/src/lib.rs
++++ b/port/src/lib.rs
+@@ -114,6 +114,7 @@ pub mod devsd;
+ pub mod exportfs;
+ pub mod legacy_9p;
+ pub mod mesh;
++pub mod mesh_route;
+ // elf (plan 09-18, STD-K06): what a static ELF64's program headers state,
+ // read into the image table.  Pure safe code.
+ #[forbid(unsafe_code)]
+diff --git a/port/src/mesh.rs b/port/src/mesh.rs
+index 66ff0bcf..07b0b691 100644
+--- a/port/src/mesh.rs
++++ b/port/src/mesh.rs
+@@ -39,7 +39,7 @@ use ds::roaring::RoaringBitmap;
+ 
+ use crate::chan::transport::Role;
+ use crate::dat::{Chan, DEV_MESH, OMASK, OREAD, ORDWR, OWRITE, QTDIR, QTFILE, Qid};
+-use crate::devmnt::{FactotumRpcChan, Mnt, MntAuthError, MntIo};
++use crate::devmnt::{ChanIo, FactotumRpcChan, Mnt, MntAuthError, MntIo};
+ use crate::exportfs::{ExportVfs, ServerBootstrapDriver, SessionControl};
+ use crate::lease::LeaseBroker;
+ use crate::ring::{MappedRing, RingError, RingIo};
+@@ -92,6 +92,31 @@ pub struct MeshNsHooks {
+ 
+ static NS_HOOKS: Lock<Option<MeshNsHooks>> = Lock::new("meshns", None);
+ 
++/// The arch-side fd resolver for the `rebind <id> <fd>` form (a syscall
++/// context's own open fd table).
++#[derive(Clone, Copy)]
++pub struct MeshFdHooks {
++    /// Resolve the calling process's fd to its chan.
++    pub resolve: fn(u64) -> Option<Chan>,
++}
++
++static FD_HOOKS: Lock<Option<MeshFdHooks>> = Lock::new("meshfd", None);
++
++/// Register the arch fd resolver once.
++pub fn set_fd_hooks(hooks: MeshFdHooks) {
++    let node = LockNode::new();
++    *FD_HOOKS.lock(&node) = Some(hooks);
++}
++
++fn resolve_fd(fd: u32) -> Result<Chan> {
++    let hook = {
++        let node = LockNode::new();
++        *FD_HOOKS.lock(&node)
++    };
++    (hook.ok_or("mesh: fd hooks not registered")?.resolve)(u64::from(fd))
++        .ok_or("mesh: bad connection fd")
++}
++
+ /// Register the arch namespace hooks (boot, beside the devcons user hooks).
+ pub fn set_ns_hooks(hooks: MeshNsHooks) {
+     let node = LockNode::new();
+@@ -287,9 +312,17 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
+                 .ok_or("mesh: rebind needs a mount id")?
+                 .parse()
+                 .map_err(|_| "mesh: bad mount id")?;
+-            let ip = words.next().ok_or("mesh: rebind needs an address")?.as_bytes().to_vec();
+-            let port = parse_u16(words.next().ok_or("mesh: rebind needs a port")?)?;
+-            rebind_connection(id, &ip, port)?;
++            let target = words.next().ok_or("mesh: rebind needs an address or fd")?;
++            if let Ok(fd) = target.parse::<u32>() {
++                if words.next().is_some() {
++                    return Err("mesh: rebind fd form takes no extra fields");
++                }
++                rebind_connection_fd(id, fd)?;
++            } else {
++                let ip = target.as_bytes().to_vec();
++                let port = parse_u16(words.next().ok_or("mesh: rebind needs a port")?)?;
++                rebind_connection(id, &ip, port)?;
++            }
+         }
+         "health" => {
+             let replica: u32 = words
+@@ -1227,40 +1260,62 @@ fn dial(ip: &str, port: u16) -> Result<(Box<dyn MntIo>, Box<dyn MntIo>)> {
+ /// dial the new endpoint, finish a fresh Noise session, replay every active
+ /// handle's `Treclaim`, and resume each open `Tstream` from its committed
+ /// page.  The user's mount and fids never leave the name space.
+-fn rebind_connection(id: u32, ip: &[u8], port: u16) -> Result<()> {
+-    let (mnt, auth) = {
++fn rebind_transport(id: u32, auth: AuthMode, io_r: Box<dyn MntIo>, io_w: Box<dyn MntIo>) -> Result<()> {
++    let mnt = {
+         let node = LockNode::new();
+         let mounts = MOUNTS.lock(&node);
+-        let record = mounts.iter().find(|record| record.id == id).ok_or("mesh: unknown mount id")?;
+-        (Arc::clone(&record.mnt), record.auth.clone())
++        Arc::clone(&mounts.iter().find(|record| record.id == id).ok_or("mesh: unknown mount id")?.mnt)
+     };
+-    let ip = core::str::from_utf8(ip).map_err(|_| "mesh: bad address")?;
+-    let (io_r, io_w) = dial(ip, port)?;
+     match auth {
+         AuthMode::Seam(secret) => crate::aead_loop::rebind_mount(&mnt, io_r, io_w, 0, secret)?,
+         AuthMode::Factotum { path, dom, node } => {
+             let factotum = FactotumRpc::open(&path, &dom, &node)?;
+-            crate::aead_loop::rebind_mount_noise(
+-                &mnt,
+-                io_r,
+-                io_w,
+-                0,
+-                alloc::boxed::Box::new(factotum),
+-            )?;
++            crate::aead_loop::rebind_mount_noise(&mnt, io_r, io_w, 0, Box::new(factotum))?;
+         }
+     }
+-    {
++    note("rebound", "transport swapped");
++    Ok(())
++}
++
++fn rebind_connection(id: u32, ip: &[u8], port: u16) -> Result<()> {
++    let auth = {
+         let node = LockNode::new();
+-        let mut mounts = MOUNTS.lock(&node);
+-        if let Some(record) = mounts.iter_mut().find(|record| record.id == id) {
+-            record.ip = ip.as_bytes().to_vec();
+-            record.port = port;
+-        }
++        let mounts = MOUNTS.lock(&node);
++        mounts.iter().find(|record| record.id == id).ok_or("mesh: unknown mount id")?.auth.clone()
++    };
++    let ip = core::str::from_utf8(ip).map_err(|_| "mesh: bad address")?;
++    let (io_r, io_w) = dial(ip, port)?;
++    rebind_transport(id, auth, io_r, io_w)?;
++    let node = LockNode::new();
++    let mut mounts = MOUNTS.lock(&node);
++    if let Some(record) = mounts.iter_mut().find(|record| record.id == id) {
++        record.ip = ip.as_bytes().to_vec();
++        record.port = port;
+     }
+-    note("rebound", "transport swapped");
+     Ok(())
+ }
+ 
++/// The fd form: the caller has already dialed the new TCP conversation and
++/// passes its open data fd.  The kernel negotiates/finishes Noise over that
++/// fd (read/write halves share the one open conv via value dups).
++fn rebind_connection_fd(id: u32, fd: u32) -> Result<()> {
++    let chan = resolve_fd(fd)?;
++    if chan.dev != crate::dat::DEV_IP {
++        return Err("mesh: rebind fd is not a #I connection");
++    }
++    if chan.mode & OMASK != ORDWR {
++        return Err("mesh: rebind fd must be open ORDWR");
++    }
++    let auth = {
++        let node = LockNode::new();
++        let mounts = MOUNTS.lock(&node);
++        mounts.iter().find(|record| record.id == id).ok_or("mesh: unknown mount id")?.auth.clone()
++    };
++    let io_r: Box<dyn MntIo> = Box::new(ChanIo { chan: chan.dup() });
++    let io_w: Box<dyn MntIo> = Box::new(ChanIo { chan });
++    rebind_transport(id, auth, io_r, io_w)
++}
++
+ /// Start the ring consumer pool once.
+ fn start_ring_worker() {
+     if RING_WORKER.swap(true, Ordering::AcqRel) {
+diff --git a/port/src/mesh_route.rs b/port/src/mesh_route.rs
+new file mode 100644
+index 00000000..40dfbc4e
+--- /dev/null
++++ b/port/src/mesh_route.rs
+@@ -0,0 +1,214 @@
++//! mesh_route — the authenticated UDP mesh-overlay endpoint table
++//! (`MeshRouteHeader`, RFC §4.1; plan 06-13 pre-start gate).
++//!
++//! One [`MeshPeer`] owns an established [`Session`] and its current
++//! `(address, port)` endpoint.  Incoming datagrams carry the 40-byte
++//! cleartext route shim; the sealed payload is opened with the session's
++//! two-stage MAC verification (`Session::open_lane`: Header MAC first,
++//! then Payload MAC).  Only a datagram that passes **both** stages may
++//! move the peer's endpoint, and a move bumps `path_epoch_le`; a forged or
++//! tampered source address changes nothing.
++//!
++//! `#[forbid(unsafe_code)]`.
++
++use alloc::vec::Vec;
++
++use crypto::lane::MeshLane;
++
++use crate::chan::transport::Session;
++use crate::chan::tlv::Exts;
++use crate::chan::MESH_ROUTE_HDR_LEN;
++use crate::chan::wire::{MeshRouteHeader, Unverified};
++use crate::Result;
++
++/// One peer's UDP endpoint.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Endpoint {
++    /// The native IPv6 or IPv4-mapped IPv6 address.
++    pub addr: [u8; 16],
++    /// The UDP source/destination port.
++    pub port: u16,
++}
++
++impl Endpoint {
++    /// A new endpoint.
++    pub fn new(addr: [u8; 16], port: u16) -> Endpoint {
++        Endpoint { addr, port }
++    }
++}
++
++/// One authenticated overlay peer.
++pub struct MeshPeer {
++    local_node: [u8; 16],
++    peer_node: [u8; 16],
++    endpoint: Endpoint,
++    path_epoch: u16,
++    session: Session,
++    msize: u32,
++}
++
++impl MeshPeer {
++    /// Build a peer around an established session.
++    pub fn new(
++        local_node: [u8; 16],
++        peer_node: [u8; 16],
++        endpoint: Endpoint,
++        session: Session,
++    ) -> MeshPeer {
++        let msize = session.msize();
++        MeshPeer { local_node, peer_node, endpoint, path_epoch: 1, session, msize }
++    }
++
++    /// The current endpoint.
++    pub fn endpoint(&self) -> Endpoint {
++        self.endpoint
++    }
++
++    /// The current route generation written into outgoing headers.
++    pub fn path_epoch(&self) -> u16 {
++        self.path_epoch
++    }
++
++    /// Open one inbound datagram: parse/validate the route shim, then run
++    /// the session's Stage-1 Header MAC and Stage-2 Payload MAC.  On a
++    /// successful authenticated source change, adopt the endpoint and bump
++    /// `path_epoch`.
++    pub fn receive(&mut self, src: Endpoint, datagram: &mut [u8], now: u64) -> Result<Vec<u8>> {
++        if datagram.len() < MESH_ROUTE_HDR_LEN {
++            return Err("mesh_route: truncated datagram");
++        }
++        let route = MeshRouteHeader::from_bytes(datagram)?;
++        if route.dst_node != self.local_node {
++            return Err("mesh_route: not this node's datagram");
++        }
++        if route.src_node != self.peer_node {
++            return Err("mesh_route: not this peer's datagram");
++        }
++        let payload_len = u32::from_le_bytes(route.payload_len_le) as usize;
++        if MESH_ROUTE_HDR_LEN.checked_add(payload_len) != Some(datagram.len()) {
++            return Err("mesh_route: route length disagrees with the datagram");
++        }
++        let lane = MeshLane::from_u8(route.lane).ok_or("mesh_route: bad lane")?;
++        let packet = Unverified::new(&mut datagram[MESH_ROUTE_HDR_LEN..], self.msize)?;
++        let verified = self
++            .session
++            .open_lane_lossy(lane, packet, now, true)
++            .map_err(|_| "mesh_route: sealed payload failed authentication")?;
++        let body = verified.body().to_vec();
++        if src != self.endpoint {
++            self.endpoint = src;
++            self.path_epoch = self.path_epoch.wrapping_add(1).max(1);
++        }
++        Ok(body)
++    }
++
++    /// Seal one outgoing message and prepend the route shim with the
++    /// current `path_epoch`.
++    #[allow(clippy::too_many_arguments)]
++    pub fn seal(
++        &mut self,
++        lane: MeshLane,
++        typ: u8,
++        tag: u16,
++        fid_handle: [u8; 8],
++        exts: &Exts<'_>,
++        body: &[u8],
++        now: u64,
++    ) -> Result<Vec<u8>> {
++        let sealed = self
++            .session
++            .seal_lane(lane, typ, tag, fid_handle, exts, body, now)
++            .map_err(|_| "mesh_route: session is closed")?;
++        let mut out = Vec::with_capacity(MESH_ROUTE_HDR_LEN + sealed.len());
++        let route = MeshRouteHeader {
++            dst_node: self.peer_node,
++            src_node: self.local_node,
++            payload_len_le: (sealed.len() as u32).to_le_bytes(),
++            path_epoch_le: self.path_epoch.to_le_bytes(),
++            lane: lane as u8,
++            hop_limit: 64,
++        };
++        out.extend_from_slice(&route.to_bytes());
++        out.extend_from_slice(&sealed);
++        Ok(out)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crypto::key::Key;
++    use crypto::lane::MeshLane;
++    use crate::chan::transport::{Handshake, Role, TransportConfig};
++    use crate::chan::wire;
++
++    fn pair() -> (Session, Session) {
++        let cfg = TransportConfig::default();
++        let mut client = Handshake::new(Role::Client, cfg);
++        let mut server = Handshake::new(Role::Server, cfg);
++        for (i, typ) in [wire::TVERSION, wire::RVERSION, wire::TAUTH, wire::RAUTH]
++            .into_iter()
++            .enumerate()
++        {
++            let mut frame = [0u8; 7];
++            frame[4] = typ;
++            frame[5..7].copy_from_slice(&(i as u16).to_le_bytes());
++            client.absorb_plain(&frame);
++            server.absorb_plain(&frame);
++        }
++        let key = Key::from_bytes([0x5a; 32]);
++        (client.finish(key.clone()), server.finish(key))
++    }
++
++    fn endpoint(last: u8, port: u16) -> Endpoint {
++        let mut addr = [0u8; 16];
++        addr[10] = 0xff;
++        addr[11] = 0xff;
++        addr[12] = 10;
++        addr[13] = 0;
++        addr[14] = 0;
++        addr[15] = last;
++        Endpoint::new(addr, port)
++    }
++
++    #[test]
++    fn only_a_two_stage_authenticated_source_change_roams() {
++        let (client_session, server_session) = pair();
++        let client_node = [0x11; 16];
++        let server_node = [0x22; 16];
++        let mut client = MeshPeer::new(client_node, server_node, endpoint(1, 9999), client_session);
++        let mut server = MeshPeer::new(server_node, client_node, endpoint(2, 564), server_session);
++
++        let mut first = client
++            .seal(MeshLane::Control, wire::TVERSION, 1, [0; 8], &Exts::default(), b"one", 0)
++            .expect("seal");
++        assert_eq!(server.receive(endpoint(1, 9999), &mut first, 0).expect("open"), b"one");
++        assert_eq!(server.endpoint(), endpoint(1, 9999));
++        assert_eq!(server.path_epoch(), 2, "the authenticated move bumped path_epoch");
++
++        let mut second = client
++            .seal(MeshLane::Control, wire::TVERSION, 2, [0; 8], &Exts::default(), b"two", 0)
++            .expect("seal");
++        assert_eq!(server.receive(endpoint(3, 9999), &mut second, 0).expect("open"), b"two");
++        assert_eq!(server.endpoint(), endpoint(3, 9999));
++        assert_eq!(server.path_epoch(), 3);
++
++        let mut forged = client
++            .seal(MeshLane::Control, wire::TVERSION, 3, [0; 8], &Exts::default(), b"forged", 0)
++            .expect("seal");
++        forged[40 + 8] ^= 0x80;
++        assert!(server.receive(endpoint(4, 9999), &mut forged, 0).is_err());
++        assert_eq!(server.endpoint(), endpoint(3, 9999), "a failed header MAC never moves the peer");
++        assert_eq!(server.path_epoch(), 3);
++
++        let mut payload_forged = client
++            .seal(MeshLane::Control, wire::TVERSION, 4, [0; 8], &Exts::default(), b"payload", 0)
++            .expect("seal");
++        let last = payload_forged.len() - 1;
++        payload_forged[last] ^= 0x80;
++        assert!(server.receive(endpoint(5, 9999), &mut payload_forged, 0).is_err());
++        assert_eq!(server.endpoint(), endpoint(3, 9999), "a failed payload MAC never moves the peer");
++        assert_eq!(server.path_epoch(), 3);
++
++    }
++}
+diff --git a/port/src/devcons.rs b/port/src/devcons.rs
+index d30f1a00..57c081c8 100644
+--- a/port/src/devcons.rs
++++ b/port/src/devcons.rs
+@@ -41,6 +41,9 @@ const QTFILE: u8 = 0x00;
+ 
+ /// Qid path values for the devcons files.
+ pub(crate) const QID_ROOT: u64 = 0;
++/// The synthetic `/dev/mnt` directory: one `ctl` entry delegating to the
++/// mesh device (the 06-13 discovery-facing surface).
++pub(crate) const QID_MNT: u64 = 14;
+ pub(crate) const QID_CONS: u64 = 1;
+ pub(crate) const QID_NULL: u64 = 2;
+ /// The per-proc user file (the donor's Quser): 0666; a read is
+@@ -136,7 +139,7 @@ static SYSNAME: Lock<alloc::vec::Vec<u8>> = Lock::new("sysname", alloc::vec::Vec
+ /// The per-file static metadata (name, qid, mode) — the walk table and the
+ /// directory listing share it.  lengths are computed at read/stat time
+ /// (hostowner's and time's vary).
+-const FILES: [(&[u8], u64, u32); 13] = [
++const FILES: [(&[u8], u64, u32); 14] = [
+     (b"cons", QID_CONS, 0o666),
+     (b"null", QID_NULL, 0o666),
+     (b"user", QID_USER, 0o666),
+@@ -150,6 +153,7 @@ const FILES: [(&[u8], u64, u32); 13] = [
+     (b"bintime", QID_BINTIME, 0o664),
+     (b"swap", QID_SWAP, 0o664),
+     (b"sysname", QID_SYSNAME, 0o664),
++    (b"mnt", QID_MNT, 0o555),
+ ];
+ 
+ /// The arch-side current-pid hook for the pid file (the devproc
+@@ -761,18 +765,25 @@ fn parse_decimal_fd(buf: &[u8]) -> Option<u32> {
+ 
+ /// Walk a single name component from the devcons root.
+ pub fn walk(c: &crate::dat::Chan, name: &[u8]) -> crate::Result<crate::dat::Chan> {
+-    if c.qid.typ != QTDIR || c.qid.path != QID_ROOT {
++    if c.qid.typ != QTDIR || (c.qid.path != QID_ROOT && c.qid.path != QID_MNT) {
+         return Err("devcons: walk of a non-directory");
+     }
+     if name.is_empty() || name.contains(&b'/') {
+         return Err("devcons: walk takes a single name component");
+     }
++    if c.qid.path == QID_MNT {
++        if name == b"ctl" {
++            return Ok(crate::mesh::ctl_chan());
++        }
++        return Err("devcons: name not found");
++    }
++    let typ = if name == b"mnt" { QTDIR } else { QTFILE };
+     let Some((_, qid, _)) = FILES.iter().find(|(n, _, _)| *n == name) else {
+         return Err("devcons: name not found");
+     };
+     let mut nc = crate::dat::Chan::new(
+         crate::dat::DEV_CONS,
+-        crate::dat::Qid { path: *qid, vers: 0, typ: QTFILE },
++        crate::dat::Qid { path: *qid, vers: 0, typ },
+         0,
+     );
+     nc.path = c.path.clone();
+@@ -892,6 +903,9 @@ fn write_stat_record(
+ 
+ /// stat of a devcons chan (sys_stat/sys_fstat's dispatch).
+ pub fn stat(c: &crate::dat::Chan, sb: &mut [u8]) -> crate::Result<u64> {
++    if c.qid.path == QID_MNT {
++        return write_stat_record(sb, b"mnt", QID_MNT, 0x8000_0000 | 0o555, 0);
++    }
+     if c.qid.typ == QTDIR {
+         // The root dir's entry (name "#c" per devattach convention).
+         return write_stat_record(sb, b"#c", QID_ROOT, 0x8000_0000 | 0o555, 0);
+@@ -977,6 +991,15 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
+         // bytes are available (see the input engine below).  Cons is a
+         // streaming device: the offset is ignored (the pread -1
+         // convention's advance is meaningless here, like devpipe).
++        QID_MNT => {
++            let mut listing = alloc::vec![0u8; 41 + (2 + 3) + 3 * (2 + 6)];
++            write_stat_record(&mut listing, b"ctl", crate::mesh::MESH_CTL, 0o666, 0)?;
++            let start = (off as usize).min(listing.len());
++            let avail = &listing[start..];
++            let n = avail.len().min(buf.len());
++            buf[..n].copy_from_slice(&avail[..n]);
++            n as u64
++        }
+         QID_CONS => return cons_read(buf),
+         QID_NULL => 0, // null reads EOF
+         QID_USER => {
+@@ -2994,3 +3017,19 @@ pub(crate) mod tests {
+         assert!(super::open(&walked, crate::dat::ORDWR).is_ok());
+     }
+ }
++
++#[cfg(test)]
++mod mnt_bridge_tests {
++    use super::*;
++
++    #[test]
++    fn dev_mnt_ctl_walks_to_the_mesh_control_file() {
++        let root = attach();
++        let mnt = walk(&root, b"mnt").expect("the /dev/mnt directory");
++        assert_eq!(mnt.qid.typ, QTDIR);
++        let ctl = walk(&mnt, b"ctl").expect("the /dev/mnt/ctl bridge");
++        assert_eq!(ctl.dev, crate::dat::DEV_MESH);
++        assert_eq!(ctl.qid.path, crate::mesh::MESH_CTL);
++        assert_eq!(ctl.qid.typ, QTFILE);
++    }
++}
+diff --git a/port/src/mesh.rs b/port/src/mesh.rs
+index 07b0b691..76596a32 100644
+--- a/port/src/mesh.rs
++++ b/port/src/mesh.rs
+@@ -69,7 +69,7 @@ enum AuthMode {
+ }
+ 
+ const MESH_DIR: u64 = 0;
+-const MESH_CTL: u64 = 1;
++pub const MESH_CTL: u64 = 1;
+ const MESH_STATUS: u64 = 2;
+ const MESH_HEALTH: u64 = 3;
+ const MESH_RING: u64 = 4;
+@@ -138,6 +138,13 @@ pub fn attach(spec: &[u8]) -> Result<Chan> {
+     Ok(c)
+ }
+ 
++/// The `#m/ctl` chan, for the `/dev/mnt/ctl` bridge (a cross-device walk).
++pub fn ctl_chan() -> Chan {
++    let mut c = Chan::new(DEV_MESH, Qid { path: MESH_CTL, vers: 0, typ: QTFILE }, 0);
++    c.path = b"/dev/mnt/ctl".to_vec();
++    c
++}
++
+ /// Walk one `#m` name.
+ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
+     if c.qid.typ != QTDIR {
+diff --git a/port/src/mesh.rs b/port/src/mesh.rs
+index 76596a32..90dde164 100644
+--- a/port/src/mesh.rs
++++ b/port/src/mesh.rs
+@@ -1483,6 +1483,26 @@ mod tests {
+         WORKERS.store(0, Ordering::Release);
+     }
+ 
++    #[test]
++    fn fd_rebind_refuses_a_non_ip_or_unopened_fd() {
++        fn pipe_fd(_fd: u64) -> Option<Chan> {
++            Some(Chan::new(crate::dat::DEV_PIPE, Qid { path: 1, vers: 0, typ: 0 }, OREAD))
++        }
++        set_fd_hooks(MeshFdHooks { resolve: pipe_fd });
++        assert_eq!(
++            rebind_connection_fd(1, 3).err().as_deref(),
++            Some("mesh: rebind fd is not a #I connection")
++        );
++        fn ip_fd(_fd: u64) -> Option<Chan> {
++            Some(Chan::new(crate::dat::DEV_IP, Qid { path: 1, vers: 0, typ: 0 }, OREAD))
++        }
++        set_fd_hooks(MeshFdHooks { resolve: ip_fd });
++        assert_eq!(
++            rebind_connection_fd(1, 3).err().as_deref(),
++            Some("mesh: rebind fd must be open ORDWR")
++        );
++    }
++
+     #[test]
+     fn chan_guard_closes_on_drop_and_disarms_without_closing() {
+         let qid = Qid { path: 1, vers: 0, typ: 0 };
