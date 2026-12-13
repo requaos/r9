@@ -1025,11 +1025,13 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
                 // both servers honour.
                 self.state.pending_heres.push((self.state.frames.len(), name));
             }
-            RedirKind::Dup { close, .. } => {
+            RedirKind::Dup { close } => {
                 if close {
                     self.state.frames.push(Redir::Close(to));
                 } else {
-                    self.state.frames.push(Redir::Dup { from: Fd(redir.fd1), to });
+                    // lex.c stores `>[fd1=fd0]`: fd0 is the source and
+                    // fd1 the target, so `Xdup` emits `Dup(fd0, fd1)`.
+                    self.state.frames.push(Redir::Dup { from: Fd(redir.fd0), to: Fd(redir.fd1) });
                 }
             }
         }
@@ -1412,9 +1414,26 @@ fn write_all<S: Sys>(sys: &mut S, fd: Fd, mut bytes: &[u8]) {
 }
 
 /// Apply a redirection stack in source order (`doredir`, `simple.c:75-94`).
+///
+/// The donor's left-to-right walk assumes a later frame's source is not
+/// also an earlier frame's target.  A deferred outer redirection and an
+/// inner pipe can break that assumption — `{ ... } <>[5]file` with a
+/// backquote whose pipe write lands on fd 5 — so a later open's source
+/// is copied to a free descriptor before an earlier frame overwrites
+/// it.  User-written dups keep the donor's left-to-right reading: only
+/// the interpreter's own `Open` sources move.
 fn apply_frames<S: Sys>(sys: &mut S, frames: &[Redir]) {
-    for frame in frames {
-        match frame {
+    let mut frames = frames.to_vec();
+    for index in 0..frames.len() {
+        let clobbered = match &frames[index] {
+            Redir::Open { from, to } | Redir::Dup { from, to } if from == to => None,
+            Redir::Open { to, .. } | Redir::Dup { to, .. } => Some(*to),
+            Redir::Close(fd) => Some(*fd),
+        };
+        if let Some(clobbered) = clobbered {
+            protect_open_sources(sys, &mut frames, index, clobbered);
+        }
+        match &frames[index] {
             Redir::Open { from, to } => {
                 if from != to {
                     if sys.dup(*from, to.0 as i32).is_err() {
@@ -1432,6 +1451,72 @@ fn apply_frames<S: Sys>(sys: &mut S, frames: &[Redir]) {
                 let _ = sys.close(*fd);
             }
         }
+    }
+}
+
+/// Before a frame overwrites `clobbered`, move every later open source
+/// that names it.  The copy lives in a descriptor no pending frame
+/// names, so it survives until its own frame runs.
+fn protect_open_sources<S: Sys>(sys: &mut S, frames: &mut [Redir], index: usize, clobbered: Fd) {
+    let reserved = pending_fds(frames, index);
+    for later in (index + 1)..frames.len() {
+        let Redir::Open { from, to } = &frames[later] else {
+            continue;
+        };
+        if *from != clobbered {
+            continue;
+        }
+        let Some(saved) = free_fd(sys, &reserved) else {
+            continue;
+        };
+        if sys.dup(*from, saved.0 as i32).is_err() {
+            let _ = sys.close(saved);
+            continue;
+        }
+        frames[later] = Redir::Open { from: saved, to: *to };
+    }
+}
+
+/// Every descriptor a frame from `index` on reads or writes: a saved
+/// source must avoid all of them, since a target would clobber it and
+/// an open's source would close it.
+fn pending_fds(frames: &[Redir], index: usize) -> Vec<Fd> {
+    let mut fds = Vec::new();
+    for frame in &frames[index..] {
+        match frame {
+            Redir::Open { from, to } | Redir::Dup { from, to } => {
+                fds.push(*from);
+                fds.push(*to);
+            }
+            Redir::Close(fd) => fds.push(*fd),
+        }
+    }
+    fds
+}
+
+/// A free descriptor away from `reserved`.  `/dev/null` at the lowest
+/// free number is the probe; a reserved number is held until the next
+/// open passes it.  The held descriptors were free, so closing them
+/// after the probe restores them.
+fn free_fd<S: Sys>(sys: &mut S, reserved: &[Fd]) -> Option<Fd> {
+    let mut held = Vec::new();
+    loop {
+        let fd = match sys.open(b"/dev/null", OpenMode::Read) {
+            Ok(fd) => fd,
+            Err(_) => {
+                for temporary in held {
+                    let _ = sys.close(temporary);
+                }
+                return None;
+            }
+        };
+        if !reserved.contains(&fd) {
+            for temporary in held {
+                let _ = sys.close(temporary);
+            }
+            return Some(fd);
+        }
+        held.push(fd);
     }
 }
 

@@ -17,10 +17,13 @@
 # and the shapes below read it only where plan9port prints the same
 # bytes the donor's `concstatus` builds (an empty left and right side).
 #
-# `<>` is not a row here: plan9port's rc rejects it (`token ';': syntax
-# error`), so it is host-pinned (interp's `push_redir`) only.  So are the
-# wait-pid table, `/fd/N`'s descriptor lifetime and the `RFNOTEG` flag,
-# which plan9port has no observable for; the summary says so.
+# `<>` rows create their own file: plan9port's rc accepts `<>[4]file`
+# (a bare `<>` with no word is its syntax error).  The backquote/fd
+# collision rows are host-pinned too (`apply_frames` in interp/tests.rs):
+# whether plan9port trips it depends on the descriptor its own command
+# reader holds.  The wait-pid table, `/fd/N`'s descriptor lifetime and
+# the `RFNOTEG` flag are likewise host-pinned: plan9port has no
+# observable for them; the summary says so.
 #
 # script	witness	stdout	exit
 echo hi | cat\n	a pipeline's output	hi\n	0
@@ -32,6 +35,14 @@ if(! ~ a a) echo no; if not echo yes\n	if not runs after a false if	yes\n	0
 x=1; @ { x=2 }; echo $x\n	a subshell's assignment is its own	1\n	0
 sleep 0 & echo $#apid; wait\n	& sets $apid	1\n	0
 echo err >[1=2]; echo done\n	a dup redirection sends stdout to stderr	done\n	0
+echo hi >[1=2]\n	>[fd0=fd1]: fd0 copies fd1	EMPTY	0
+echo hi >[1=2] |[2] cat\n	|[fd]: the left side's descriptor	hi\n	0
+x=127.0.0.1; y=53026; echo $x!$y\n	a keyword inside a word concatenates	127.0.0.1!53026\n	0
+echo hi |[2=1] cat <[0=2]\n	|[fd0=fd1]: right reads fd0, left writes fd1	hi\n	0
+>[3=] echo hi\n	>[fd=] closes, it does not copy	hi\n	0
+{ echo out >[1=4] } >[4]/tmp/rc-oracle-dup-$pid; cat /tmp/rc-oracle-dup-$pid; rm /tmp/rc-oracle-dup-$pid\n	a scoped fd 4 carries stdout	out\n	0
+echo probe > /tmp/rc-oracle-f-$pid; { x=`{cat <[0=4]}; echo $x } <>[4]/tmp/rc-oracle-f-$pid; rm /tmp/rc-oracle-f-$pid\n	the netip-loopback udp echo shape	probe\n	0
+echo probe > /tmp/rc-oracle-f-$pid; { x=`{cat <[0=5]}; echo $x } <>[5]/tmp/rc-oracle-f-$pid; rm /tmp/rc-oracle-f-$pid\n	a scoped fd 5 survives the backquote	probe\n	0
 x=`{echo a b}; echo $#x $x(1)\n	a backquote splits into words	2 a\n	0
 exec echo done\n	exec replaces the shell	done\n	0
 fn f { echo hi }; f\n	a function runs in this process	hi\n	0
