@@ -679,6 +679,34 @@ EARLY
               runHook postInstall
             '';
           };
+          # 2026-12-13: the RELEASE-profile desktop kernel — the
+          # kernel-virt-release build shape with --config virtdesktop
+          # (virtshell's dev set plus "gpu" and "audio").  The same
+          # store-path contract (kernel-virt.elf + both DTBs at their
+          # repo-relative paths), so boot-r9-desktop consumes it through
+          # the R9_KERNEL_PKG seam while the smoke/net gates keep
+          # kernel-virt.
+          kernel-virt-desktop-release = pkgs.stdenv.mkDerivation {
+            pname = "r9-kernel-virt-desktop-release";
+            version = self.shortRev or "wip";
+            src = ./.;
+            nativeBuildInputs = [ toolchain pkgs.rustPlatform.cargoSetupHook ];
+            inherit cargoDeps;
+            buildPhase = ''
+              runHook preBuild
+              ${objcopyExport toolchain}
+              cargo xtask build --arch aarch64 --config virtdesktop --release
+              runHook postBuild
+            '';
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out/aarch64/lib"
+              cp target/aarch64-unknown-none-elf/release/aarch64 "$out/kernel-virt.elf"
+              cp aarch64/lib/virt-gicv2.dtb "$out/aarch64/lib/virt-gicv2.dtb"
+              cp aarch64/lib/virt-gicv3.dtb "$out/aarch64/lib/virt-gicv3.dtb"
+              runHook postInstall
+            '';
+          };
           # 20-15 (ARM-09, the owner's separate-profile decision at 20-12):
           # the devcap-carrying arm64 kernel — kernel-virt's derivation with
           # --config virtcpu (virtshell's dev set plus "cap").  The SAME
@@ -938,6 +966,28 @@ EARLY
             # cmp: the storage gate compares each disk with the host's
             # model, byte for byte (plan 13-01) — from the flake's own
             # supply, never the runner's.
+            pkgs.diffutils
+          ];
+          # The desktop app's supply: qemu-virgl on Darwin (Cocoa GLES,
+          # ANGLE, VirGL + Venus), stock qemu elsewhere, plus the same
+          # image/DTB tools bootR9RuntimeInputs carries.  A Harvey-free
+          # image means no tree and no mkpaqfs are exported.
+          desktopQemu =
+            if pkgs.stdenv.hostPlatform.isDarwin
+            then self.packages.${system}.qemu-virgl
+            else pkgs.qemu;
+          bootR9DesktopRuntimeInputs = [
+            toolchain
+            pkgs.bash
+            pkgs.coreutils
+            pkgs.gawk
+            pkgs.gnugrep
+            pkgs.gnused
+            pkgs.findutils
+            desktopQemu
+            pkgs.dtc
+            pkgs.git
+            pkgs.expect
             pkgs.diffutils
           ];
           # The moved x86_64 composed gate apps' runtime inputs (01-23):
@@ -1256,6 +1306,17 @@ EARLY
               export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
               export R9_MKPAQFS="${self.packages.${system}.r9-mkpaqfs}/bin/mkpaqfs"
             '' bootR9RuntimeInputs}/bin/boot-r9-mesh-discovery-a64";
+          };
+          # 2026-12-13: the interactive desktop boot — the release
+          # GPU/audio kernel plus the Harvey-free arm64 desktop image,
+          # on qemu-virgl (Darwin) or stock qemu (Linux).  No Harvey
+          # tree, no mkpaqfs: `cargo xtask image` bakes the paq.
+          boot-r9-desktop = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-desktop" ./nix/gates/boot-r9-desktop.sh ''
+              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt-desktop-release}"
+              export R9_QEMU="${desktopQemu}/bin/qemu-system-aarch64"
+            '' bootR9DesktopRuntimeInputs}/bin/boot-r9-desktop";
           };
         }
         // nixpkgs.lib.optionalAttrs (system == "aarch64-darwin") {
