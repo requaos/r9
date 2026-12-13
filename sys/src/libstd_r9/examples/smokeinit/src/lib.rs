@@ -145,7 +145,7 @@ pub fn run(out: &mut dyn std::io::Write) -> Result<(), Failure> {
         }
     }
 
-    for (child, kid) in &mut kids {
+    for (_child, kid) in &mut kids {
         match kid {
             Some(kid) => match kid.wait() {
                 Ok(status) => {
