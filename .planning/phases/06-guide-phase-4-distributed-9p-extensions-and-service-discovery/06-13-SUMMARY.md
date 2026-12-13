@@ -12,6 +12,9 @@ Commits on top of `a0942dec`:
   sign-pub`, `testuser` registration.
 - `fa944a80` — the two-VM discovery gate, flake apps, CI jobs,
   manifests/suite regeneration and the threat-model row.
+- `f8961b84` — the RED record, this summary and Owner Stop 3.
+- `fa1461e8` — Owner Stop 3 cleared, `DIST-09..11` ticked and the
+  discovery CI jobs deferred; merged to `origin/main`.
 
 RED evidence: `06-13-RED.log` (all 8 matrix invariants fail before the
 implementation; the host legs are green after it).

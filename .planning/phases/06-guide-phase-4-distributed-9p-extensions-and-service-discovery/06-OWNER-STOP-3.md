@@ -3,7 +3,8 @@
 **Date:** 2026-12-13.  **Status: CLEARED by the owner.**
 **Scope:** plans 06-12, 06-13.
 **Commits:** `70a119ea` (06-12), `4fec24a4`, `3e0150ba`, `b837052b`
-(06-13 pre-start gates), `7f8bbb15`, `fa944a80`, `f8961b84` (06-13).
+(06-13 pre-start gates), `7f8bbb15`, `fa944a80`, `f8961b84`, `fa1461e8` (06-13).
+Merged to `origin/main` at `fa1461e8`.
 
 **Read this with:** `06-13-SUMMARY.md`, `06-13-RED.log` and
 `06-WAVE-3-PORT-DIFF.patch` (the four Wave 3 `port/src/` commits).
