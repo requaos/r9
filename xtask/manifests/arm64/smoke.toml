@@ -1,9 +1,9 @@
 # The aarch64 smoke initrd (plan 01-08, D-15/D-16/D-29).
 #
 # One entry per image member: the flat root the virtexec family boots.  The
-# probes are the Rust gateprobes multi-call binary; /init remains Harvey's
-# smoke driver (init.c), which gateprobes does not yet carry as a probe.
-# The init binds #p at /proc itself, so the image ships the empty /proc dir.
+# probes are the Rust gateprobes multi-call binary, and /init is the Rust
+# smokeinit harness — the port of Harvey's init.c.  The init binds #p at
+# /proc itself, so the image ships the empty /proc dir.
 #
 # Modes are the staged binaries' own modes (0775, and hello's 0755): the
 # D-29 member-list comparison against the pre-D-16 hard-coded assembler
@@ -15,14 +15,13 @@ schema = 1
 arch = "arm64"
 image = "smoke"
 
-# Phase 12 (RETIRE-02): Harvey's smoke driver rforks and reaps the five
-# probes below.  It is not Plan 9's /arm64/init, so init.elf cannot stand
-# in, and gateprobes answers only to its own probe names — leave /init
-# Harvey's until gateprobes carries the smoke-driver role.
+# Phase 12 (RETIRE-02): the Rust smoke driver rforks and reaps the five
+# probes below; its markers and failure statuses are init.c's verbatim.
 [[file]]
 path = "/init"
-source = "harvey"
-from = "build/aarch64/smoke-out/init"
+source = "rust"
+from = "target/std/aarch64/smokeinit.elf"
+replaces = "build/aarch64/smoke-out/init"
 mode = "0775"
 
 # Phase 12 (RETIRE-02): the probes are the Rust gateprobes binary; each

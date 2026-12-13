@@ -16,12 +16,16 @@ use cpusrv::bootstrap_srv::{
 };
 use crypto::noise_ik::{MSG1_LEN, MSG2_LEN};
 
-fn usage() {
+fn usage(program: &str) {
     eprintln!(
         "usage:
-  cpusrv serve addr=<host:port> dom=<name> factotum_rpc=<path>
+  {program} serve addr=<host:port> dom=<name> factotum_rpc=<path>
                [max_msize=<u32>] [required_groups=<0x...|dec>]"
     );
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit('/').find(|part| !part.is_empty()).unwrap_or(path)
 }
 
 fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -115,9 +119,12 @@ impl FactotumRpc for StdFactotum {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut argv = std::env::args();
+    let invoked = argv.next().map(|name| basename(&name).to_string()).unwrap_or_default();
+    let program = cpusrv::canonical(&invoked).unwrap_or("cpusrv");
+    let args: Vec<String> = argv.collect();
     if args.first().map(String::as_str) != Some("serve") {
-        usage();
+        usage(program);
         std::process::exit(1);
     }
     if let Err(e) = serve(&args[1..]) {

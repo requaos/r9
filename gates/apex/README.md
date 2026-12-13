@@ -88,7 +88,7 @@ r9 session without being mixed in one binary:
 | `R9_KERNEL_PKG` | `nix build .#kernel-virt` |
 | `R9_KERNEL` | `$R9_KERNEL_PKG/kernel-virt.elf` |
 | `R9_DTB_SRC` | `$R9_KERNEL_PKG/aarch64/lib/virt-gicv3.dtb` |
-| `R9_MKPAQFS` | `nix build .#harvey-mkpaqfs` |
+| `R9_MKPAQFS` | `nix build .#r9-mkpaqfs` |
 | `R9_QEMU` | `qemu-system-aarch64` |
 | `R9_ACCEL` | `auto` (`hvf` on darwin-aarch64, else `tcg`) |
 | `R9_SMP` | `2` |

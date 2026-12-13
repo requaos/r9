@@ -29,17 +29,18 @@ construction; nothing in the harness ever writes into them.
   the nix system the realise-on-first-use builds for — `aarch64-linux` on
   both aarch64-darwin and aarch64-linux hosts, `x86_64-linux` on
   x86_64-linux — and `R9_MKPAQFS` names the host `mkpaqfs` (attribute
-  `harvey-mkpaqfs`, built on every system).
+  `r9-mkpaqfs`, the pure-Rust `tools/r9-mkpaqfs` writer, built on every
+  system).
 - `R9_HARVEY_DIR` remains a manual override that wins over both per-arch
   variables when set (D-01, D-21).
-- xtask keeps no built-in default path (D-01): outside the devshell, with no
-  variable set, the resolver fails with a named error that lists the variables
-  it tried.
+- xtask resolves the archive builder as `--mkpaqfs`, then the legacy
+  `R9_MKPAQFS`, then the built-in `tools/r9-mkpaqfs`, which it builds on
+  demand when no override names one.
 
 ### Attribute names and build commands per host
 
 The trees are `packages.<system>.harvey-tree-<arch>` on the Linux systems;
-the host `mkpaqfs` is `packages.<system>.harvey-mkpaqfs` everywhere. The
+the host `mkpaqfs` is `packages.<system>.r9-mkpaqfs` everywhere. The
 devshell's `R9_HARVEY_TREE_SYSTEM` is the `<system>` in the tree attributes
 it names.
 
@@ -48,7 +49,7 @@ it names.
 | aarch64-darwin (this Mac) | `nix build --no-link --print-out-paths .#packages.aarch64-linux.harvey-tree-arm64` | Dispatched to the registered `ssh-ng://r9-lima-builder`; the Mac cannot realise an aarch64-linux derivation locally. The amd64 tree is the same command with `harvey-tree-amd64` (the builder builds amd64 content on aarch64-linux, S4). |
 | aarch64-linux | `nix build --no-link --print-out-paths .#packages.aarch64-linux.harvey-tree-arm64` | Local build. |
 | x86_64-linux | `nix build --no-link --print-out-paths .#packages.x86_64-linux.harvey-tree-arm64` | Local build; the amd64 tree there is `.#packages.x86_64-linux.harvey-tree-amd64`. |
-| all hosts (host tool) | `nix build .#harvey-mkpaqfs` | plan9port `9c`/`9l`; builds locally on every system. The devshell's `R9_MKPAQFS` points at it. |
+| all hosts (host tool) | `nix build .#r9-mkpaqfs` | The pure-Rust `tools/r9-mkpaqfs`; builds locally on every system. The devshell's `R9_MKPAQFS` points at it. |
 
 Verify a tree after the build:
 

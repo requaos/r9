@@ -12,6 +12,11 @@
 # plain harvey copy.  No unresolved marker remains.
 
 
+# Phase 12 (RETIRE-02): every Harvey C binary is replaced by an r9 Rust
+# build — the dedicated tools by their own ELF, the auth/net/fs/gui and
+# core suites by their multi-call binaries (the images' h-prefixed names
+# are aliases), and init/boot/paqfs/ramfs by their ports.
+
 schema = 1
 arch = "amd64"
 image = "cpu"
@@ -63,8 +68,9 @@ path = "/amd64/bin"
 
 [[file]]
 path = "/amd64/bin/authsrv"
-source = "harvey"
-from = "amd64/bin/auth/authsrv"
+source = "rust"
+from = "target/std/x86_64/auxtools.elf"
+replaces = "amd64/bin/auth/authsrv"
 mode = "0755"
 
 [[dir]]
@@ -72,14 +78,16 @@ path = "/amd64/bin/aux"
 
 [[file]]
 path = "/amd64/bin/aux/listen"
-source = "harvey"
-from = "amd64/bin/listen"
+source = "rust"
+from = "target/std/x86_64/nettools.elf"
+replaces = "amd64/bin/listen"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/awd"
-source = "harvey"
-from = "amd64/bin/awd"
+source = "rust"
+from = "target/std/x86_64/guitools.elf"
+replaces = "amd64/bin/awd"
 mode = "0755"
 
 # Plan 11-05 (CLI-02): Harvey's bind replaced by the Rust one — the tool
@@ -103,8 +111,9 @@ mode = "0755"
 
 [[file]]
 path = "/amd64/bin/cpu"
-source = "harvey"
-from = "amd64/bin/cpu"
+source = "rust"
+from = "target/std/x86_64/cpusrv.elf"
+replaces = "amd64/bin/cpu"
 mode = "0755"
 
 # Plan 11-03 (CLI-05): Harvey's echo replaced by the Rust one — the core
@@ -118,86 +127,100 @@ mode = "0755"
 
 [[file]]
 path = "/amd64/bin/haescbc"
-source = "harvey"
-from = "amd64/bin/auth/aescbc"
+source = "rust"
+from = "target/std/x86_64/auxtools.elf"
+replaces = "amd64/bin/auth/aescbc"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/has"
-source = "harvey"
-from = "amd64/bin/auth/as"
+source = "rust"
+from = "target/std/x86_64/auxtools.elf"
+replaces = "amd64/bin/auth/as"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hauthsrv"
-source = "harvey"
-from = "amd64/bin/auth/authsrv"
+source = "rust"
+from = "target/std/x86_64/auxtools.elf"
+replaces = "amd64/bin/auth/authsrv"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hcat"
-source = "harvey"
-from = "amd64/bin/cat"
+source = "rust"
+from = "target/std/x86_64/cat.elf"
+replaces = "amd64/bin/cat"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hchangeuser"
-source = "harvey"
-from = "amd64/bin/auth/changeuser"
+source = "rust"
+from = "target/std/x86_64/auxtools.elf"
+replaces = "amd64/bin/auth/changeuser"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hcs"
-source = "harvey"
-from = "amd64/bin/ndb/cs"
+source = "rust"
+from = "target/std/x86_64/nettools.elf"
+replaces = "amd64/bin/ndb/cs"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hcsquery"
-source = "harvey"
-from = "amd64/bin/ndb/csquery"
+source = "rust"
+from = "target/std/x86_64/nettools.elf"
+replaces = "amd64/bin/ndb/csquery"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hdebug"
-source = "harvey"
-from = "amd64/bin/auth/debug"
+source = "rust"
+from = "target/std/x86_64/auxtools.elf"
+replaces = "amd64/bin/auth/debug"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hdns"
-source = "harvey"
-from = "amd64/bin/ndb/dns"
+source = "rust"
+from = "target/std/x86_64/nettools.elf"
+replaces = "amd64/bin/ndb/dns"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hdnsdebug"
-source = "harvey"
-from = "amd64/bin/ndb/dnsdebug"
+source = "rust"
+from = "target/std/x86_64/nettools.elf"
+replaces = "amd64/bin/ndb/dnsdebug"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hdnsquery"
-source = "harvey"
-from = "amd64/bin/ndb/dnsquery"
+source = "rust"
+from = "target/std/x86_64/nettools.elf"
+replaces = "amd64/bin/ndb/dnsquery"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hdnstcp"
-source = "harvey"
-from = "amd64/bin/ndb/dnstcp"
+source = "rust"
+from = "target/std/x86_64/nettools.elf"
+replaces = "amd64/bin/ndb/dnstcp"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hecho"
-source = "harvey"
-from = "amd64/bin/echo"
+source = "rust"
+from = "target/std/x86_64/echo.elf"
+replaces = "amd64/bin/echo"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hexportfs"
-source = "harvey"
-from = "amd64/bin/exportfs"
+source = "rust"
+from = "target/std/x86_64/fstools.elf"
+replaces = "amd64/bin/exportfs"
 mode = "0755"
 
 # Plan 06-01 (USER-05): r9's Rust factotum replaces Harvey's C binary.
@@ -209,116 +232,135 @@ replaces = "amd64/bin/auth/factotum"
 
 [[file]]
 path = "/amd64/bin/hinform"
-source = "harvey"
-from = "amd64/bin/ndb/inform"
+source = "rust"
+from = "target/std/x86_64/nettools.elf"
+replaces = "amd64/bin/ndb/inform"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hipquery"
-source = "harvey"
-from = "amd64/bin/ndb/ipquery"
+source = "rust"
+from = "target/std/x86_64/nettools.elf"
+replaces = "amd64/bin/ndb/ipquery"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hkeyfs"
-source = "harvey"
-from = "amd64/bin/auth/keyfs"
+source = "rust"
+from = "target/std/x86_64/auxtools.elf"
+replaces = "amd64/bin/auth/keyfs"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hlisten1"
-source = "harvey"
-from = "amd64/bin/listen1"
+source = "rust"
+from = "target/std/x86_64/nettools.elf"
+replaces = "amd64/bin/listen1"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hls"
-source = "harvey"
-from = "amd64/bin/ls"
+source = "rust"
+from = "target/std/x86_64/ls.elf"
+replaces = "amd64/bin/ls"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hmkdb"
-source = "harvey"
-from = "amd64/bin/ndb/mkdb"
+source = "rust"
+from = "target/std/x86_64/nettools.elf"
+replaces = "amd64/bin/ndb/mkdb"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hmkhash"
-source = "harvey"
-from = "amd64/bin/ndb/mkhash"
+source = "rust"
+from = "target/std/x86_64/nettools.elf"
+replaces = "amd64/bin/ndb/mkhash"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hmkhosts"
-source = "harvey"
-from = "amd64/bin/ndb/mkhosts"
+source = "rust"
+from = "target/std/x86_64/nettools.elf"
+replaces = "amd64/bin/ndb/mkhosts"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hmntgen"
-source = "harvey"
-from = "amd64/bin/mntgen"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+replaces = "amd64/bin/mntgen"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hquery"
-source = "harvey"
-from = "amd64/bin/ndb/query"
+source = "rust"
+from = "target/std/x86_64/nettools.elf"
+replaces = "amd64/bin/ndb/query"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hramfs"
-source = "harvey"
-from = "amd64/bin/ramfs"
+source = "rust"
+from = "target/std/x86_64/ramfs.elf"
+replaces = "amd64/bin/ramfs"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hsecstore"
-source = "harvey"
-from = "amd64/bin/auth/secstore"
+source = "rust"
+from = "target/std/x86_64/auxtools.elf"
+replaces = "amd64/bin/auth/secstore"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hsecstored"
-source = "harvey"
-from = "amd64/bin/auth/secstored"
+source = "rust"
+from = "target/std/x86_64/auxtools.elf"
+replaces = "amd64/bin/auth/secstored"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hsecuser"
-source = "harvey"
-from = "amd64/bin/auth/secuser"
+source = "rust"
+from = "target/std/x86_64/auxtools.elf"
+replaces = "amd64/bin/auth/secuser"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hsed"
-source = "harvey"
-from = "amd64/bin/sed"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+replaces = "amd64/bin/sed"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hsha1sum"
-source = "harvey"
-from = "amd64/bin/sha1sum"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+replaces = "amd64/bin/sha1sum"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hsleep"
-source = "harvey"
-from = "amd64/bin/sleep"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+replaces = "amd64/bin/sleep"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hsrv"
-source = "harvey"
-from = "amd64/bin/srv"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+replaces = "amd64/bin/srv"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/htest"
-source = "harvey"
-from = "amd64/bin/test"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+replaces = "amd64/bin/test"
 mode = "0755"
 
 [[dir]]
@@ -326,8 +368,9 @@ path = "/amd64/bin/ip"
 
 [[file]]
 path = "/amd64/bin/ip/ipconfig"
-source = "harvey"
-from = "amd64/bin/ip/ipconfig"
+source = "rust"
+from = "target/std/x86_64/nettools.elf"
+replaces = "amd64/bin/ip/ipconfig"
 mode = "0755"
 
 # Plan 11-04 (CLI-06): Harvey's ls replaced by the Rust one — the first
@@ -352,26 +395,30 @@ mode = "0755"
 
 [[file]]
 path = "/amd64/bin/plumb"
-source = "harvey"
-from = "amd64/bin/plumb"
+source = "rust"
+from = "target/std/x86_64/guitools.elf"
+replaces = "amd64/bin/plumb"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/plumber"
-source = "harvey"
-from = "amd64/bin/plumber"
+source = "rust"
+from = "target/std/x86_64/guitools.elf"
+replaces = "amd64/bin/plumber"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/ps"
-source = "harvey"
-from = "amd64/bin/ps"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+replaces = "amd64/bin/ps"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/ramfs"
-source = "harvey"
-from = "amd64/bin/ramfs"
+source = "rust"
+from = "target/std/x86_64/ramfs.elf"
+replaces = "amd64/bin/ramfs"
 mode = "0755"
 
 [[file]]
@@ -383,26 +430,30 @@ mode = "0755"
 
 [[file]]
 path = "/amd64/bin/rio"
-source = "harvey"
-from = "amd64/bin/rio"
+source = "rust"
+from = "target/std/x86_64/rio.elf"
+replaces = "amd64/bin/rio"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/syscall"
-source = "harvey"
-from = "amd64/bin/syscall"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+replaces = "amd64/bin/syscall"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/test"
-source = "harvey"
-from = "amd64/bin/test"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+replaces = "amd64/bin/test"
 mode = "0755"
 
 [[file]]
 path = "/amd64/init"
-source = "harvey"
-from = "amd64/init"
+source = "rust"
+from = "target/std/x86_64/init.elf"
+replaces = "amd64/init"
 mode = "0755"
 
 [[dir]]
@@ -429,14 +480,16 @@ mode = "0444"
 
 [[file]]
 path = "/boot/boot"
-source = "harvey"
-from = "build/x86_64/out/boot"
+source = "rust"
+from = "target/std/x86_64/boot.elf"
+replaces = "build/x86_64/out/boot"
 mode = "0755"
 
 [[file]]
 path = "/boot/paqfs"
-source = "harvey"
-from = "amd64/bin/paqfs"
+source = "rust"
+from = "target/std/x86_64/paqfs.elf"
+replaces = "amd64/bin/paqfs"
 mode = "0755"
 
 [[dir]]
