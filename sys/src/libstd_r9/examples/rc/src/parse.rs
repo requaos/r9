@@ -8,7 +8,10 @@
 //! The shape follows plan9port's hand-written `parse.c`, which is the same
 //! grammar without yacc, with one deliberate difference: Harvey's lexer
 //! inserts the free carets (`lex.c:193-211`) and emits `SUB`, so the
-//! parser sees them as tokens instead of re-deriving adjacency.
+//! parser sees them as tokens instead of re-deriving adjacency.  The one
+//! adjacency the carets cannot carry is after a keyword (`lex.c` resets
+//! `lastword`), so [`Parser::word`] joins there when no whitespace
+//! intervened, as `parse.c`'s `iswordtok` does: `$x!$y` is one word.
 //!
 //! The productions the EBNF cannot show, and where the donor enforces them:
 //!
@@ -196,6 +199,7 @@ pub struct Parser<S: Source, H: Hooks = (), D: HereSink = ()> {
     lexer: Lexer<S, H>,
     heres: D,
     look: Option<Token>,
+    spaced: bool,
     depth: usize,
     last_if: bool,
 }
@@ -232,6 +236,7 @@ impl<S: Source, H: Hooks, D: HereSink> Parser<S, H, D> {
             lexer: Lexer::with_hooks(source, hooks),
             heres,
             look: None,
+            spaced: false,
             depth: 0,
             last_if: false,
         }
@@ -303,6 +308,7 @@ impl<S: Source, H: Hooks, D: HereSink> Parser<S, H, D> {
         }
         match self.lexer.next() {
             Ok(token) => {
+                self.spaced = self.lexer.spaced();
                 self.look = Some(token);
                 Ok(())
             }
@@ -645,7 +651,7 @@ impl<S: Source, H: Hooks, D: HereSink> Parser<S, H, D> {
     fn redir(&mut self, token: Token) -> Result<Redir, ParseError> {
         match token {
             Token::Dup { rtype, fd0, fd1 } => Ok(Redir {
-                kind: RedirKind::Dup { from: fd1 as i32, close: rtype == Rtype::Close },
+                kind: RedirKind::Dup { close: rtype == Rtype::Close },
                 fd0,
                 fd1,
                 target: None,
@@ -743,10 +749,26 @@ impl<S: Source, H: Hooks, D: HereSink> Parser<S, H, D> {
     /// `word: word1 | word '^' word1` (`syn.y:76-80`); the lexer inserts
     /// the free caret, so every `^` token joins.
     fn word(&mut self) -> Result<WordExpr, ParseError> {
+        // A keyword resets the lexer's `lastword`, so the free caret is
+        // absent between `!` and a following `$y` in `$x!$y`.  Plan 9's
+        // hand parser concatenates adjacent word tokens (`parse.c`'s
+        // `iswordtok`); do the same, but only across a keyword and only
+        // when no whitespace separated the two.
+        let mut after_keyword = matches!(self.tok()?, Token::Keyword(_));
         let mut parts = vec![self.word1()?];
-        while matches!(self.tok()?, Token::Caret) {
-            self.bump()?;
-            parts.push(self.word1()?);
+        loop {
+            if matches!(self.tok()?, Token::Caret) {
+                self.bump()?;
+                after_keyword = matches!(self.tok()?, Token::Keyword(_));
+                parts.push(self.word1()?);
+                continue;
+            }
+            if after_keyword && !self.spaced && adjacent_word(&self.tok()?) {
+                after_keyword = matches!(self.tok()?, Token::Keyword(_));
+                parts.push(self.word1()?);
+                continue;
+            }
+            break;
         }
         Ok(if parts.len() == 1 { parts.pop().expect("one part") } else { WordExpr::Concat(parts) })
     }
@@ -999,6 +1021,21 @@ fn starts_first(token: &Token) -> bool {
             | Token::DQuote
             | Token::Backquote
             | Token::LParen
+    )
+}
+
+/// The word-start tokens the donor's hand parser concatenates without a
+/// caret (`parse.c:532-556`'s `iswordtok`, minus the parens the donor
+/// refuses to join and the `=`/REDIRW forms this parser handles itself).
+fn adjacent_word(token: &Token) -> bool {
+    matches!(
+        token,
+        Token::Word(_)
+            | Token::Quoted(_)
+            | Token::Dollar
+            | Token::Count
+            | Token::DQuote
+            | Token::Backquote
     )
 }
 
@@ -1442,8 +1479,8 @@ mod tests {
             (b">>x\n", RedirKind::Append, 1, 0, Some(b"x")),
             (b"<x\n", RedirKind::Read, 0, 0, Some(b"x")),
             (b"<>x\n", RedirKind::ReadWrite, 0, 0, Some(b"x")),
-            (b">[2=1]\n", RedirKind::Dup { from: 2, close: false }, 1, 2, None),
-            (b">[3=]\n", RedirKind::Dup { from: 0, close: true }, 3, 0, None),
+            (b">[2=1]\n", RedirKind::Dup { close: false }, 1, 2, None),
+            (b">[3=]\n", RedirKind::Dup { close: true }, 3, 0, None),
         ];
         for (script, kind, fd0, fd1, target) in cases {
             match line(script) {
@@ -1456,6 +1493,18 @@ mod tests {
                 }
                 other => panic!("{:?}: {other:?}", String::from_utf8_lossy(script)),
             }
+        }
+    }
+
+    #[test]
+    fn dup_and_pipe_decorations_round_trip_through_the_printer() {
+        for script in [">[2=1] echo cmd", ">[3=] echo hi", "echo a|[2=1]echo b", "echo a|[2]echo b"]
+        {
+            let mut input = script.as_bytes().to_vec();
+            input.push(b'\n');
+            let printed = String::from_utf8(crate::ast::print(&line(&input)))
+                .expect("the printer writes ascii");
+            assert_eq!(printed, script, "{script} must print as it parses");
         }
     }
 
@@ -1941,11 +1990,11 @@ mod tests {
                 body: Box::new(Ast::Empty),
             },
             Ast::Redir {
-                redir: redir(RedirKind::Dup { from: 1, close: false }, 2, 1, None),
+                redir: redir(RedirKind::Dup { close: false }, 2, 1, None),
                 body: Box::new(echo(b"cmd")),
             },
             Ast::Redir {
-                redir: redir(RedirKind::Dup { from: 0, close: true }, 3, 0, None),
+                redir: redir(RedirKind::Dup { close: true }, 3, 0, None),
                 body: Box::new(Ast::Empty),
             },
             // Empty operands need a terminator the parser can see; a brace

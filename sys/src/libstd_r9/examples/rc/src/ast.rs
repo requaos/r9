@@ -143,10 +143,12 @@ pub enum RedirKind {
     Append,
     /// `<>`
     ReadWrite,
-    /// `>[from=fd]` and `>[fd=]` (`DUPFD` and `CLOSE`).
+    /// `>[fd0=fd1]` and `>[fd0=]` (`DUPFD` and `CLOSE`).
+    ///
+    /// The donor's lexer stores the written pair as `fd1=fd0` (read
+    /// `lex.c`): `>[2=1]` gives `fd1 = 2` (the target) and
+    /// `fd0 = 1` (the source), and `Xdup` emits `Dup(fd0, fd1)`.
     Dup {
-        /// The descriptor copied from; `0` for a close.
-        from: i32,
         /// The `>[fd=]` close.
         close: bool,
     },
@@ -165,9 +167,12 @@ pub enum RedirKind {
 pub struct Redir {
     /// The kind (`rtype`).
     pub kind: RedirKind,
-    /// The descriptor the redirection uses (`fd0`).
+    /// The donor tree's first descriptor (`fd0`): the target of `<`,
+    /// `>`, `>>`, `<>` and `<<`, and the **source** of a dup
+    /// (`>[fd0]` becomes a copy of `fd1`).
     pub fd0: u32,
-    /// The donor tree's second descriptor (`fd1`): a dup's source.
+    /// The donor tree's second descriptor (`fd1`): only a dup uses it,
+    /// as the target (`lex.c` reads `>[fd1=fd0]`).
     pub fd1: u32,
     /// The file or here tag; `None` for a [`RedirKind::Dup`], which needs
     /// no word.
@@ -273,9 +278,13 @@ pub enum Ast {
         left: Box<Ast>,
         /// The right side.
         right: Box<Ast>,
-        /// The reading/writing end (`PIPE`'s `fd0`, default 1).
+        /// `PIPE`'s first descriptor: the left side's descriptor for
+        /// `|` and `|[fd]`; the right side's descriptor for `|[fd0=fd1]`
+        /// (`lex.c` stores the written pair as `fd1=fd0`).
         fd0: u32,
-        /// The copy's source (`PIPE`'s `fd1`, default 0).
+        /// `PIPE`'s second descriptor: the left side's descriptor for
+        /// `|[fd0=fd1]`, and `0` otherwise.  The interpreter gives `fd0`
+        /// to the left and `fd1` to the right, as `Xpipe` does.
         fd1: u32,
     },
     /// `cmd &` (`syn.y:31`): async.
@@ -469,9 +478,9 @@ fn print_ast(ast: &Ast, out: &mut Vec<u8>) {
             out.push(b'|');
             if *fd1 != 0 {
                 out.push(b'[');
-                out.extend_from_slice(fd0.to_string().as_bytes());
-                out.push(b'=');
                 out.extend_from_slice(fd1.to_string().as_bytes());
+                out.push(b'=');
+                out.extend_from_slice(fd0.to_string().as_bytes());
                 out.push(b']');
             } else if *fd0 != 1 {
                 out.push(b'[');
@@ -532,13 +541,13 @@ fn print_redir(redir: &Redir, out: &mut Vec<u8>) {
             out.extend_from_slice(b"<<");
             fd(out, redir.fd0, 0);
         }
-        RedirKind::Dup { from, close } => {
+        RedirKind::Dup { close } => {
             out.extend_from_slice(b">[");
             if close {
                 out.extend_from_slice(redir.fd0.to_string().as_bytes());
                 out.push(b'=');
             } else {
-                out.extend_from_slice(from.to_string().as_bytes());
+                out.extend_from_slice(redir.fd1.to_string().as_bytes());
                 out.push(b'=');
                 out.extend_from_slice(redir.fd0.to_string().as_bytes());
             }
@@ -1037,6 +1046,11 @@ mod tests {
             ast_text(Ast::Pipe { left: a(), right: b(), fd0: 2, fd1: 0 }),
             "echo a|[2]echo b"
         );
+        assert_eq!(
+            ast_text(Ast::Pipe { left: a(), right: b(), fd0: 1, fd1: 2 }),
+            "echo a|[2=1]echo b",
+            "lex.c stores `[2=1]` as fd1=2, fd0=1; the printer puts them back in order"
+        );
         assert_eq!(ast_text(Ast::Async(a())), "echo a&");
     }
 
@@ -1046,6 +1060,11 @@ mod tests {
         assert_eq!(
             ast_text(Ast::Redir { redir, body: Box::new(echo(&[b"cmd"])) }),
             ">[2]file echo cmd"
+        );
+        let dup = Redir { kind: RedirKind::Dup { close: false }, fd0: 1, fd1: 2, target: None };
+        assert_eq!(
+            ast_text(Ast::Redir { redir: dup, body: Box::new(echo(&[b"cmd"])) }),
+            ">[2=1] echo cmd"
         );
         let here = Redir {
             kind: RedirKind::Here { quoted: true, handle: 7 },

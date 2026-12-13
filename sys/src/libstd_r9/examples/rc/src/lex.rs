@@ -289,6 +289,8 @@ pub struct Lexer<S: Source, H: Hooks = ()> {
     lastdol: bool,
     /// The last token was a word (`lex.c:183`).
     lastword: bool,
+    /// Whitespace (or a comment) was skipped before the last token.
+    spaced: bool,
     /// Reading a `'...'` word (`lex.c:34`).
     inquote: bool,
     /// Reading a `#...` comment (`lex.c:35`).
@@ -329,6 +331,7 @@ impl<S: Source, H: Hooks> Lexer<S, H> {
             lastc: None,
             lastdol: false,
             lastword: false,
+            spaced: false,
             inquote: false,
             incomm: false,
             eof: false,
@@ -344,6 +347,7 @@ impl<S: Source, H: Hooks> Lexer<S, H> {
 
     /// The next token (`yylex`, `lex.c:185-380`).
     pub fn next(&mut self) -> Result<Token, LexError> {
+        self.spaced = false;
         let d = self.nextc()?;
         // The donor's free carets (`lex.c:193-211`): after a word, `(`
         // is `SUB`, and a word-start character is preceded by `^`.  The
@@ -363,7 +367,7 @@ impl<S: Source, H: Hooks> Lexer<S, H> {
                 return Ok(Token::Caret);
             }
         }
-        self.skipwhite()?;
+        self.spaced = self.skipwhite()?;
         let Some(c) = self.advance()? else {
             self.lastdol = false;
             return Ok(Token::End);
@@ -504,11 +508,15 @@ impl<S: Source, H: Hooks> Lexer<S, H> {
         self.doprompt = false;
     }
 
-    /// `skipwhite` (`lex.c:116-139`): blanks and `#` comments.
-    fn skipwhite(&mut self) -> Result<(), LexError> {
+    /// `skipwhite` (`lex.c:116-139`): blanks and `#` comments.  Answers
+    /// whether it skipped anything, as the donor's hand parser's space
+    /// token does: adjacency is a concatenation, whitespace is not.
+    fn skipwhite(&mut self) -> Result<bool, LexError> {
+        let mut skipped = false;
         loop {
             let c = self.nextc()?;
             if c == Some('#') {
+                skipped = true;
                 self.incomm = true;
                 loop {
                     let c = self.nextc()?;
@@ -520,9 +528,10 @@ impl<S: Source, H: Hooks> Lexer<S, H> {
                 }
             }
             if c == Some(' ') || c == Some('\t') {
+                skipped = true;
                 self.advance()?;
             } else {
-                return Ok(());
+                return Ok(skipped);
             }
         }
     }
@@ -700,6 +709,14 @@ impl<S: Source, H: Hooks> Lexer<S, H> {
     /// `runq->lineno`: the lines begun so far.
     pub fn line(&self) -> u32 {
         self.lineno
+    }
+
+    /// Whether whitespace or a comment was skipped before the token
+    /// [`Lexer::next`] last answered.  The donor's hand parser sees the
+    /// same fact as a `' '` token, and it is what separates `$x!$y`
+    /// (one word) from `$x ! $y` (three).
+    pub fn spaced(&self) -> bool {
+        self.spaced
     }
 
     /// One byte of a here document's body, read from the same source at
