@@ -11,6 +11,12 @@
 # invocation (the 18-03 venue): plain host cc, -O2, the donor include
 # dir, the generator plus the ten donor .c files.
 #
+# The donor crypt.c declares `encrypt(void*, void*, int)`, which collides
+# with macOS <unistd.h>'s `encrypt(char *, int)`.  The build copies the
+# donors into its own directory and renames that pair; the algorithms and
+# the bytes the generator writes are unchanged, so one derivation serves
+# every host.
+#
 # Threat T-01-48: this derivation packages the TOOL only.  No domain is
 # generated inside the derivation and no key material is installed —
 # the generator runs at bake time, on the host, into a private
@@ -26,29 +32,43 @@ pkgs.stdenv.mkDerivation {
 
   dontUnpack = true;
 
-  nativeBuildInputs = [ pkgs.stdenv.cc ];
+  nativeBuildInputs = [ pkgs.stdenv.cc pkgs.gnused ];
 
   buildCommand = ''
     set -euo pipefail
-    mkdir -p "$out/bin"
+    mkdir -p "$out/bin" build
+
+    cp -R "${harveySrc}/build/x86_64/authdom-donors" build/
+    cp "${harveySrc}/build/x86_64/authdomain-gen.c" build/
+    chmod -R u+w build
+
+    # The donor pair takes Plan 9's (void*, void*, int) shape; macOS's
+    # unistd.h owns the name with (char *, int).  Rename only the donor's
+    # copy, so the header, the definitions and passtokey's call agree.
+    ${pkgs.gnused}/bin/sed -i \
+      -e 's/\<encrypt\>/r9encrypt/g' \
+      -e 's/\<decrypt\>/r9decrypt/g' \
+      build/authdom-donors/libc.h \
+      build/authdom-donors/crypt.c \
+      build/authdom-donors/passtokey.c
 
     # The donors are byte-verbatim Harvey sources with thin shim headers
     # (u.h/libc.h/authsrv.h/libsec.h/mp.h/os.h); the generator and every
     # donor .c compile together into one host binary.
     cc -O2 -Wno-unknown-pragmas \
-      -I"${harveySrc}/build/x86_64/authdom-donors" \
+      -Ibuild/authdom-donors \
       -o "$out/bin/authdomain-gen" \
-      "${harveySrc}/build/x86_64/authdomain-gen.c" \
-      "${harveySrc}/build/x86_64/authdom-donors/passtokey.c" \
-      "${harveySrc}/build/x86_64/authdom-donors/nvcsum.c" \
-      "${harveySrc}/build/x86_64/authdom-donors/crypt.c" \
-      "${harveySrc}/build/x86_64/authdom-donors/des.c" \
-      "${harveySrc}/build/x86_64/authdom-donors/desCBC.c" \
-      "${harveySrc}/build/x86_64/authdom-donors/desmodes.c" \
-      "${harveySrc}/build/x86_64/authdom-donors/sha1.c" \
-      "${harveySrc}/build/x86_64/authdom-donors/sha1block.c" \
-      "${harveySrc}/build/x86_64/authdom-donors/hmac.c" \
-      "${harveySrc}/build/x86_64/authdom-donors/strecpy.c"
+      build/authdomain-gen.c \
+      build/authdom-donors/passtokey.c \
+      build/authdom-donors/nvcsum.c \
+      build/authdom-donors/crypt.c \
+      build/authdom-donors/des.c \
+      build/authdom-donors/desCBC.c \
+      build/authdom-donors/desmodes.c \
+      build/authdom-donors/sha1.c \
+      build/authdom-donors/sha1block.c \
+      build/authdom-donors/hmac.c \
+      build/authdom-donors/strecpy.c
 
     # A compile-only proof: no generate/verify run happens here, so no
     # domain bytes can ever land in the store (T-01-48).

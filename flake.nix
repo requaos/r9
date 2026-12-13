@@ -607,13 +607,9 @@ EARLY
           harveyReferenceArm64 = harveyReference.arm64;
           # 01-14 (D-16, T-01-48): the host p9sk1 domain generator r9's
           # assembler runs at bake time (R9_AUTHDOMAIN_GEN).  Tool only —
-          # no domain is ever generated inside the derivation.
-          #
-          # Linux only: the vendored donor crypt.c declares
-          # `encrypt(void*, void*, int)`, which collides with macOS
-          # <unistd.h>'s `encrypt(char *, int)` under clang.  The plan's
-          # documented contingency: the cpu/auth images then assemble on
-          # Linux, and their Mac checks are parse/drift only.
+          # no domain is ever generated inside the derivation.  The
+          # derivation renames the donor crypt.c's encrypt/decrypt pair
+          # in its own copy, so the same tool builds on Linux and macOS.
           harveyAuthdomainGen = import ./nix/harvey/authdomain-gen.nix {
             inherit pkgs;
             harveySrc = harvey.outPath;
@@ -733,13 +729,12 @@ EARLY
           harvey-reference-amd64 = harveyReferenceAmd64;
           # 01-17 (D-29): the arm64 reference bake (bootfs.members).
           harvey-reference-arm64 = harveyReferenceArm64;
-          # 01-14 (D-16): the host authdomain-gen (Linux only — the donor
-          # crypt.c's encrypt() clashes with macOS's unistd.h declaration).
-          harvey-authdomain-gen = harveyAuthdomainGen;
         }
         // {
-          # The host mkpaqfs on all three systems (01-08's R9_MKPAQFS).
+          # The host mkpaqfs and authdomain-gen on all three systems
+          # (01-08's R9_MKPAQFS and 01-14's R9_AUTHDOMAIN_GEN).
           harvey-mkpaqfs = harveyMkpaqfs;
+          harvey-authdomain-gen = harveyAuthdomainGen;
         }
         // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
           inherit (builder) iso-builder;
@@ -818,14 +813,9 @@ EARLY
             builtins.unsafeDiscardStringContext harveyReferenceArm64.outPath;
           # mkpaqfs and authdomain-gen are the EAGER exports: small host
           # tools, not trees, and every image assembly/bake needs them.
-          # authdomain-gen is Linux-only (the donor crypt.c/encrypt clash
-          # with macOS unistd.h); on the Mac the cpu/auth bakes stay on the
-          # Linux host per the plan's venue note.
+          # Both build on every system, macOS included.
           harveyMkpaqfs = self.packages.${system}.harvey-mkpaqfs;
-          harveyAuthdomainGen =
-            if pkgs.stdenv.hostPlatform.isLinux
-            then self.packages.${system}.harvey-authdomain-gen
-            else null;
+          harveyAuthdomainGen = self.packages.${system}.harvey-authdomain-gen;
         in
         {
           default = pkgs.mkShellNoCC {
