@@ -1,0 +1,217 @@
+#!/usr/bin/expect -f
+# two-vm-discovery.expect — one role (A or B) of the two-guest mesh
+# discovery, lifecycle and roaming gate (plan 06-13, DIST-09/10/11).
+#
+# A: the mesh exporter and the `beacon` broadcaster.  It stops, restarts
+#    and finally moves its IP on the host's phase files.
+# B: mounts A through the kernel's Noise client (the already-mounted
+#    /n/remote), runs `discover`, and asserts /srv, /n/dom, the health
+#    transitions, the roaming rebind and the CRL prune.
+#
+# Env (the wrapper exports): R9_ROLE, R9_KERNEL, R9_DTB, R9_INITRD,
+# R9_QEMU, R9_MACHINE, R9_CPU, R9_ACCEL, R9_MESH_SOCK, R9_NIC,
+# R9_A_FEED/R9_B_FEED, R9_A_NODE/R9_B_NODE, R9_A_LOG/R9_B_LOG,
+# R9_A_READY, R9_STOP, R9_PHASE_*.
+
+source [file join [file dirname [info script]] two-vm-l2-common.tcl]
+set timeout 600
+set role [expr {[info exists env(R9_ROLE)] ? $env(R9_ROLE) : "b"}]
+set anode [expr {[info exists env(R9_A_NODE)] ? $env(R9_A_NODE) : "00"}]
+set bnode [expr {[info exists env(R9_B_NODE)] ? $env(R9_B_NODE) : "00"}]
+set aip [expr {[info exists env(R9_A_IP)] ? $env(R9_A_IP) : "169.254.9.1"}]
+set bip [expr {[info exists env(R9_B_IP)] ? $env(R9_B_IP) : "169.254.9.2"}]
+set roam_ip [expr {[info exists env(R9_ROAM_IP)] ? $env(R9_ROAM_IP) : "169.254.9.11"}]
+set append [expr {[info exists env(R9_APPEND)] ? $env(R9_APPEND) : "meshscale=10"}]
+
+if {$role eq "a"} {
+    eval spawn $env(R9_QEMU) {*}[qemu_args "mesh-disc-a" $env(R9_A_MAC) on $append]
+} else {
+    eval spawn $env(R9_QEMU) {*}[qemu_args "mesh-disc-b" $env(R9_B_MAC) off $append]
+}
+set spawn_pid [exp_pid]
+match_max 1048576
+log_file [expr {$role eq "a" ? $env(R9_A_LOG) : $env(R9_B_LOG)}]
+proc cleanup {} {
+    global spawn_pid role env
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+}
+expect_before -re {panic|Unhandled interrupt} { puts stderr "$role: panic"; cleanup; exit 1 }
+
+proc phase {name} {
+    global env
+    return [expr {[info exists env($name)] ? $env($name) : ""}]
+}
+
+proc wait_file {path} {
+    set waited 0
+    while {![file exists $path]} {
+        after 200
+        incr waited
+        if {$waited > 3000} {
+            puts stderr "two-vm-discovery: $path never appeared"
+            exit 1
+        }
+    }
+}
+
+proc start_beacon {} {
+    send "beacon -r gpu:compute -p 564 -g 0x4 -s 1 -d mesh & echo \$apid >/tmp/beacon.pid\r"
+    stage A beacon-start {beacon: groups}
+}
+
+proc kill_beacon {} {
+    send "kill `{cat /tmp/beacon.pid}; echo BKILL-OK\r"
+    stage A beacon-killed {\nBKILL-OK\r}
+}
+
+if {$role eq "a"} {
+    stage A banner {r9 from the Internet}
+    stage A prompt {\n% }
+    send "$env(R9_RAMFS) /tmp\r"
+    stage A ramfs {\n% }
+    send "$env(R9_FACTOTUM) -s factotum -m /mnt\r"
+    after 2000
+    send "ls /mnt/factotum/rpc >/dev/null; echo F-OK\r"
+    stage A factotum {\nF-OK\r}
+    load_feed A $env(R9_A_FEED) A
+    send "cd /mnt; echo CD-OK\r"
+    stage A cd {\nCD-OK\r}
+    send "mkdir /tmp/srv; bind -c /tmp/srv /srv; bind -a '#s' /srv; echo SRV-OK\r"
+    stage A srv {\nSRV-OK\r}
+    send "mkdir /tmp/n; mkdir /tmp/n/dom; bind /tmp/n /n; mkdir /n/remote; echo N-OK\r"
+    stage A n {\nN-OK\r}
+    send "echo hello-from-a > /tmp/hello; echo H-OK\r"
+    stage A hello {\nH-OK\r}
+    send "bind -a '#l' /net; bind -a '#I' /net; $env(R9_IPCONFIG) ether /net/ether0 add $aip 255.255.0.0; echo NET-OK\r"
+    stage A net {\nNET-OK\r}
+    send "echo export 564 factotum factotum/rpc mesh >'#m/ctl' &\r"
+    stage A announce {mesh: announce ok}
+    start_beacon
+    send "echo A-READY\r"
+    stage A ready {\nA-READY\r}
+    exec touch $env(R9_A_READY)
+
+    while {1} {
+        if {[file exists [phase R9_PHASE_STOP1]]} {
+            file delete [phase R9_PHASE_STOP1]
+            kill_beacon
+        }
+        if {[file exists [phase R9_PHASE_RESTART1]]} {
+            file delete [phase R9_PHASE_RESTART1]
+            start_beacon
+        }
+        if {[file exists [phase R9_PHASE_STOP2]]} {
+            file delete [phase R9_PHASE_STOP2]
+            kill_beacon
+        }
+        if {[file exists [phase R9_PHASE_RESTART2]]} {
+            file delete [phase R9_PHASE_RESTART2]
+            start_beacon
+        }
+        if {[file exists [phase R9_PHASE_ROAM]]} {
+            file delete [phase R9_PHASE_ROAM]
+            kill_beacon
+            send "echo remove $aip > /net/ipifc/0/ctl; echo RM-OK\r"
+            stage A rm {\nRM-OK\r}
+            send "$env(R9_IPCONFIG) ether /net/ether0 add $roam_ip 255.255.0.0; echo ADD-OK\r"
+            stage A add {\nADD-OK\r}
+            start_beacon
+            stage A roam {beacon: endpoint changed .* endpoint=169\.254\.9\.11!564}
+        }
+        if {[file exists [phase R9_PHASE_STOP]]} {
+            break
+        }
+        after 200
+    }
+    cleanup
+    exit 0
+}
+
+# --- B: the discovery client -------------------------------------------------
+stage B banner {r9 from the Internet}
+stage B prompt {\n% }
+send "$env(R9_RAMFS) /tmp\r"
+stage B ramfs {\n% }
+send "$env(R9_FACTOTUM) -s factotum -m /mnt\r"
+after 2000
+send "ls /mnt/factotum/rpc >/dev/null; echo F-OK\r"
+stage B factotum {\nF-OK\r}
+load_feed B $env(R9_B_FEED) B
+send "cd /mnt; echo CD-OK\r"
+stage B cd {\nCD-OK\r}
+send "mkdir /tmp/srv; bind -c /tmp/srv /srv; bind -a '#s' /srv; echo SRV-OK\r"
+stage B srv {\nSRV-OK\r}
+send "mkdir /tmp/n; mkdir /tmp/n/dom; bind /tmp/n /n; mkdir /n/remote; echo N-OK\r"
+stage B n {\nN-OK\r}
+send "bind -c '#m' /dev/mnt; echo MNT-OK\r"
+stage B mnt {\nMNT-OK\r}
+send "bind -a '#l' /net; bind -a '#I' /net; $env(R9_IPCONFIG) ether /net/ether0 add $bip 255.255.0.0; echo NET-OK\r"
+stage B net {\nNET-OK\r}
+wait_file $env(R9_A_READY)
+send "echo mount $aip 564 factotum factotum/rpc mesh $anode /n/remote >'#m/ctl'\r"
+after 3000
+send "cat /n/remote/tmp/hello; echo M-OK\r"
+stage B mounted {hello-from-a\r}
+stage B mok {\nM-OK\r}
+
+send "discover -d mesh -m 1 -g 0x4 & echo D-OK\r"
+stage B dok {\nD-OK\r}
+stage B healthy "discover: healthy node=$anode"
+stage B status1 "discover: status .*_gpu_compute healthy"
+send "cat /srv/${anode}_gpu_compute.status\r"
+stage B cat1 {healthy route=direct}
+send "cat /n/dom/mesh/services/gpu/compute/$anode\r"
+stage B project {status=healthy}
+send "x=`{cat /dev/mnt/healthy_replicas | grep '^1\$'}; if(~ \$x 1) echo BIT-SET; if not echo BIT-CLEAR\r"
+stage B bit1 {\nBIT-SET\r}
+
+# Phase 1: silence -> Unhealthy, the channel stays open.
+exec touch [phase R9_PHASE_STOP1]
+stage B unhealthy "discover: status .*_gpu_compute unhealthy"
+send "cat /srv/${anode}_gpu_compute.status\r"
+stage B cat2 {unhealthy silence=3s}
+send "x=`{cat /dev/mnt/healthy_replicas | grep '^1\$'}; if(~ \$x 1) echo BIT-SET; if not echo BIT-CLEAR\r"
+stage B bit2 {\nBIT-CLEAR\r}
+
+# Alternate heartbeat before the Dead threshold: Healthy without re-key.
+exec touch [phase R9_PHASE_RESTART1]
+stage B healthy2 "discover: status .*_gpu_compute healthy"
+send "cat /n/remote/tmp/hello; echo R1-OK\r"
+stage B reread {hello-from-a\r}
+stage B r1ok {\nR1-OK\r}
+
+# Phase 2: prolonged silence -> Dead, /srv and /n/dom pruned.
+exec touch [phase R9_PHASE_STOP2]
+stage B dead "discover: pruned srv ${anode}_gpu_compute"
+send "if(test -f /srv/${anode}_gpu_compute) echo STILL-SRV; if not echo GONE-SRV\r"
+stage B gonesrv {\nGONE-SRV\r}
+send "if(test -f /n/dom/mesh/services/gpu/compute/$anode) echo STILL-DOM; if not echo GONE-DOM\r"
+stage B gonedom {\nGONE-DOM\r}
+
+# Phase 3: the beacon returns; discovery re-dials and registers again.
+exec touch [phase R9_PHASE_RESTART2]
+stage B healthy3 "discover: healthy node=$anode"
+
+# Phase 4: A moves IP; discover rebinds the live mount.
+exec touch [phase R9_PHASE_ROAM]
+stage B roaming "discover: roaming node=$anode endpoint=169\\.254\\.9\\.11!564"
+stage B rebound "discover: rebound mount=1 node=$anode"
+after 2000
+send "cat /n/remote/tmp/hello; echo ROAM-OK\r"
+stage B roamread {hello-from-a\r}
+stage B roamok {\nROAM-OK\r}
+
+# Phase 5: revoke A's serial; the live verify prunes it at once.
+send "echo 'key proto=mesh_crl dom=mesh serials=1 floor=0' > /mnt/factotum/ctl; echo CRL-OK\r"
+stage B crl {\nCRL-OK\r}
+stage B revoked "discover: pruned srv ${anode}_gpu_compute"
+send "if(test -f /srv/${anode}_gpu_compute) echo STILL-REV; if not echo GONE-REV\r"
+stage B gonerev {\nGONE-REV\r}
+
+send "echo ALL-OK\r"
+stage B all {\nALL-OK\r}
+exec touch [phase R9_PHASE_STOP]
+after 1000
+cleanup
+exit 0

@@ -78,6 +78,8 @@ pub const USER_CORES: &[&str] = &[
     "r9-9p",
     "factotum",
     "domctl",
+    "beacon",
+    "discover",
     "enrollsrv",
     "cpusrv",
     "roadssrv",
@@ -91,7 +93,8 @@ pub const TRACK_M_CORES: &[&str] =
 /// libraries (`cmdlib`, `r9-9p`, the `r9term-*` crates) have none, and
 /// r9-only shells (`factotum`, `cat`, which use `std::os::r9`) build for
 /// r9 via `cargo xtask std`.
-pub const USER_SHELLS: &[&str] = &["rhello", "wc", "domctl", "enrollsrv", "cpusrv", "roadssrv"];
+pub const USER_SHELLS: &[&str] =
+    &["rhello", "wc", "domctl", "beacon", "discover", "enrollsrv", "cpusrv", "roadssrv"];
 
 /// What one core's unit tests may take by the test harness's own clock,
 /// in seconds (compilation is not in it).
@@ -431,12 +434,17 @@ mod tests {
                 "r9-9p",
                 "factotum",
                 "domctl",
+                "beacon",
+                "discover",
                 "enrollsrv",
                 "cpusrv",
                 "roadssrv"
             ][..]
         );
-        assert_eq!(USER_SHELLS, &["rhello", "wc", "domctl", "enrollsrv", "cpusrv", "roadssrv"][..]);
+        assert_eq!(
+            USER_SHELLS,
+            &["rhello", "wc", "domctl", "beacon", "discover", "enrollsrv", "cpusrv", "roadssrv"][..]
+        );
         assert_eq!(
             TRACK_M_CORES,
             &["r9term-proto", "r9term-draw", "r9term-vfs", "r9term-android-ffi"][..]
