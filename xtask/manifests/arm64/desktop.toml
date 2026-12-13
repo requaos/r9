@@ -78,6 +78,20 @@ source = "rust"
 from = "target/std/aarch64/factotum.elf"
 mode = "0755"
 
+# The CPU session daemon a native r9term-desktop dials (bootstrap listener).
+[[file]]
+path = "/arm64/bin/cpusrv"
+source = "rust"
+from = "target/std/aarch64/cpusrv.elf"
+mode = "0755"
+
+# The Domain Authority CLI, for generating the factotum key feed in-guest.
+[[file]]
+path = "/arm64/bin/domctl"
+source = "rust"
+from = "target/std/aarch64/domctl.elf"
+mode = "0755"
+
 # The 18 games, one multi-call binary.  As `games <tool> …` it names the
 # tool first; `-l` lists the names.
 [[file]]
@@ -111,6 +125,13 @@ mode = "0755"
 # The networking/IP/NDB userland (ipconfig/ping/hget/cs/dns/...), one binary.
 [[file]]
 path = "/arm64/bin/nettools"
+source = "rust"
+from = "target/std/aarch64/nettools.elf"
+mode = "0755"
+
+# The desktop boot's network configuration name (DHCP or static).
+[[file]]
+path = "/arm64/bin/ipconfig"
 source = "rust"
 from = "target/std/aarch64/nettools.elf"
 mode = "0755"
