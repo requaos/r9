@@ -3,7 +3,9 @@
 # Mirrors Harvey's build/x86_64/mkimage.sh §1-6 (the marker bake: the
 # committed skeleton minus the rc+usr subtrees, the empty mount points, the
 # smokesleep marker as /amd64/init, and churnmark/churnsem beside it) at
-# c697666ba315f137ca2fd11768f835d04bd9f018.
+# c697666ba315f137ca2fd11768f835d04bd9f018.  Phase 12 (RETIRE-02) swaps the
+# churn pair and smokesleep to the Rust gateprobes binary; /amd64/init
+# stays Harvey's smokesleep copy under init's name.
 #
 # Derived by `cargo xtask image --arch x86-64 --image marker
 # --emit-manifest` from harvey-reference-amd64's marker.members (the D-29
@@ -28,18 +30,26 @@ mode = "0644"
 [[dir]]
 path = "/amd64"
 
+# Phase 12 (RETIRE-02): the churn pair and the smokesleep marker are the
+# Rust gateprobes binary; each path's basename is its probe.
 [[file]]
 path = "/amd64/churnmark"
-source = "harvey"
-from = "build/x86_64/smoke-out/churnmark"
+source = "rust"
+from = "target/std/x86_64/gateprobes.elf"
+replaces = "build/x86_64/smoke-out/churnmark"
 mode = "0755"
 
 [[file]]
 path = "/amd64/churnsem"
-source = "harvey"
-from = "build/x86_64/smoke-out/churnsem"
+source = "rust"
+from = "target/std/x86_64/gateprobes.elf"
+replaces = "build/x86_64/smoke-out/churnsem"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): /amd64/init IS smokesleep under init's name (the
+# q35exec marker, D-08/D-09).  gateprobes dispatches on argv[0], so it
+# cannot answer as `init`; leave it Harvey's until gateprobes carries an
+# init-role entry.
 [[file]]
 path = "/amd64/init"
 source = "harvey"
@@ -48,8 +58,9 @@ mode = "0755"
 
 [[file]]
 path = "/amd64/smokesleep"
-source = "harvey"
-from = "build/x86_64/smoke-out/smokesleep"
+source = "rust"
+from = "target/std/x86_64/gateprobes.elf"
+replaces = "build/x86_64/smoke-out/smokesleep"
 mode = "0755"
 
 [[dir]]
