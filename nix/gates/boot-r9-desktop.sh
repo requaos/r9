@@ -33,12 +33,44 @@
 #                  is none, since a GL device has no context there).
 #   R9_AUDIODEV    the -audiodev backend (default coreaudio on Darwin, none
 #                  on any other host or when R9_DISPLAY=none).
-#   R9_VMNET       =1 selects socket_vmnet (R9_VMNET_SOCKET, default
-#                  /var/run/socket_vmnet) instead of user/slirp.
+#   R9_CPU_HOST_PORT   host loopback port forwarded to the guest cpusrv
+#                  :564 (default 1564, user-mode NAT only).
+#   R9_R9CPU_HOST_PORT host loopback port forwarded to the guest r9cpu
+#                  :17019 (default 17019, user-mode NAT only).
+#   R9_VMNET       =1 selects socket_vmnet instead of user/slirp.  QEMU is
+#                  launched through socket_vmnet_client with fd 3 as the
+#                  NIC socket (R9_VMNET_SOCKET, default /var/run/socket_vmnet;
+#                  /var/run/socket_vmnet_host selects the host-mode daemon).
+#   R9_SOCKET_VMNET_CLIENT  the wrapper binary (default socket_vmnet_client).
 #   R9_BOOTARGS    optional boot string written to /chosen/bootargs.
 #
+# Connect recipe — guest serial console first, then the macOS host:
+#
+#   guest (user-mode NAT: slirp's fixed 10.0.2.x shape):
+#     bind -a '#l' /net; bind -a '#I' /net
+#     ipconfig ether /net/ether0 add 10.0.2.15 255.255.255.0 10.0.2.2
+#     factotum -s factotum -m /mnt
+#     /bin/cpusrv serve 'addr=0.0.0.0:564' 'dom=r9' 'factotum_rpc=/mnt/factotum/rpc'
+#
+#   Under R9_VMNET=1 substitute the vmnet lease for the static line, e.g.
+#     ipconfig ether /net/ether0 add 192.168.105.2 255.255.255.0 192.168.105.1
+#   (192.168.106.x with gateway .1 for the host-mode daemon).
+#
+#   host (user-mode NAT):
+#     r9term-desktop -h 127.0.0.1 -p 1564 -u glenda -d r9 \
+#       --psk <64-hex> --server-pub <64-hex>
+#
+#   Under R9_VMNET=1 use the guest's vmnet lease instead of the forward:
+#     r9term-desktop -h 192.168.105.x -p 564 ...   # shared daemon
+#     r9term-desktop -h 192.168.106.x -p 564 ...   # host daemon
+#
+#   The --psk and --server-pub pins must match the guest factotum ring:
+#   `mesh_peer !psk=<psk>` and the `mesh_id role=server !priv=<seed>` public
+#   half.  `domctl init-ca` / `gen-node` / `issue-cert` produce the lines and
+#   `cat <feed> > /mnt/factotum/ctl` loads them.
+#
 # runtime inputs: the Rust toolchain (cargo xtask image), qemu, dtc
-# (fdtput), git and the core text tools.
+# (fdtput), git and the core text tools; socket_vmnet_client on Darwin.
 #
 # usage: nix run .#boot-r9-desktop   (from the r9 repo root)
 
@@ -72,6 +104,18 @@ if [ -z "${R9_AUDIODEV:-}" ]; then
 fi
 R9_SMP="${R9_SMP:-4}"
 R9_MEMORY="${R9_MEMORY:-1024M}"
+
+R9_CPU_HOST_PORT="${R9_CPU_HOST_PORT:-1564}"
+R9_R9CPU_HOST_PORT="${R9_R9CPU_HOST_PORT:-17019}"
+for port in "$R9_CPU_HOST_PORT" "$R9_R9CPU_HOST_PORT"; do
+	case "$port" in
+		''|*[!0-9]*) err "host port '$port': want a number in 1025..65535" ;;
+	esac
+	[ "$port" -gt 1024 ] && [ "$port" -lt 65536 ] \
+		|| err "host port $port: want an unprivileged port in 1025..65535"
+done
+[ "$R9_CPU_HOST_PORT" != "$R9_R9CPU_HOST_PORT" ] \
+	|| err "R9_CPU_HOST_PORT and R9_R9CPU_HOST_PORT must differ"
 
 # --- step 0: the checkout and kernel package contract ------------------
 
@@ -170,15 +214,29 @@ if [ -n "${R9_BOOTARGS:-}" ]; then
 		|| err "fdtput /chosen $R9_BOOTARGS_PROP patch failed"
 fi
 
+R9_NET_VENUE=user
 if [ "${R9_VMNET:-0}" = "1" ]; then
+	R9_NET_VENUE=vmnet
 	R9_VMNET_SOCKET="${R9_VMNET_SOCKET:-/var/run/socket_vmnet}"
-	[ -S "$R9_VMNET_SOCKET" ] || err "no socket_vmnet daemon at $R9_VMNET_SOCKET"
+	R9_SOCKET_VMNET_CLIENT="${R9_SOCKET_VMNET_CLIENT:-socket_vmnet_client}"
+	[ -S "$R9_VMNET_SOCKET" ] \
+		|| err "no socket_vmnet daemon at $R9_VMNET_SOCKET — start it, or set R9_VMNET_SOCKET (e.g. /var/run/socket_vmnet_host)"
+	command -v "$R9_SOCKET_VMNET_CLIENT" >/dev/null 2>&1 \
+		|| err "R9_SOCKET_VMNET_CLIENT=$R9_SOCKET_VMNET_CLIENT: not executable"
+	# socket_vmnet_client connects the daemon and passes the tap as fd 3.
 	# shellcheck disable=SC2054  # the commas are qemu's key=value syntax
-	NET=( -netdev "vmnet-socket,id=n0,path=$R9_VMNET_SOCKET" \
+	NET=( -netdev socket,id=n0,fd=3 \
 		-device virtio-net-pci-non-transitional,netdev=n0 )
+	echo "== net:         socket_vmnet $R9_VMNET_SOCKET via $R9_SOCKET_VMNET_CLIENT"
+	echo "== connect:     r9term-desktop -h <guest 192.168.105.x|192.168.106.x> -p 564 ..."
 else
+	# Strictly loopback: nothing on the LAN reaches the guest CPU service.
 	# shellcheck disable=SC2054  # the commas are qemu's key=value syntax
-	NET=( -netdev user,id=n0 -device virtio-net-pci-non-transitional,netdev=n0 )
+	NET=( -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:${R9_CPU_HOST_PORT}-:564,hostfwd=tcp:127.0.0.1:${R9_R9CPU_HOST_PORT}-:17019" \
+		-device virtio-net-pci-non-transitional,netdev=n0 )
+	echo "== net:         user (slirp) hostfwd tcp:127.0.0.1:$R9_CPU_HOST_PORT -> guest :564 (cpusrv)"
+	echo "==               hostfwd tcp:127.0.0.1:$R9_R9CPU_HOST_PORT -> guest :17019 (r9cpu)"
+	echo "== connect:     r9term-desktop -h 127.0.0.1 -p $R9_CPU_HOST_PORT ..."
 fi
 
 set -- "$R9_QEMU" \
@@ -196,6 +254,15 @@ set -- "$R9_QEMU" \
 echo "== step 2/3: DTB patched at $DTB"
 echo "== step 3/3: launching qemu — interactive on stdio (ctrl-a x to quit)"
 echo "== qemu argv: $*"
+
+if [ "$R9_NET_VENUE" = vmnet ]; then
+	# Close inherited fds before the wrapper execs qemu, or an unrelated
+	# fd 3 would be handed to qemu instead of socket_vmnet_client's tap.
+	# shellcheck disable=SC2016  # the fd loop runs in the child sh
+	set -- /bin/sh -c \
+		'for fd in $(seq 3 255); do eval "exec $fd>&-" 2>/dev/null; done; exec "$@"' -- \
+		"$R9_SOCKET_VMNET_CLIENT" "$R9_VMNET_SOCKET" "$@"
+fi
 
 set +e
 "$@"

@@ -989,6 +989,9 @@ EARLY
             pkgs.git
             pkgs.expect
             pkgs.diffutils
+          ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
+            # R9_VMNET=1 wraps qemu in socket_vmnet_client on macOS only.
+            pkgs.socket-vmnet
           ];
           # The moved x86_64 composed gate apps' runtime inputs (01-23):
           # qemu and expect as Harvey's had, procps for the EXIT trap's
