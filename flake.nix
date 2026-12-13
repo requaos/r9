@@ -838,7 +838,7 @@ EARLY
             # 01-18: the moved gate tools — expect + Xvfb + xdotool are
             # the drawterm driver's feed/venue, and Harvey's drawterm is
             # the gate binary (D-09); `cargo xtask gate` finds them here.
-            packages = [ toolchain pkgs.qemu pkgs.dtc ]
+            packages = [ toolchain pkgs.qemu pkgs.dtc pkgs.gh ]
               ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
                 pkgs.grub2
                 pkgs.xorriso
