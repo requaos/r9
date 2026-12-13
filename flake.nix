@@ -752,6 +752,14 @@ EARLY
             # re-derivation log (13-06 through plan 04-15) lives in git
             # history.
           };
+        }
+        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+          # macOS QEMU 11.1.2 with native `-display cocoa,gl=es`, ANGLE (Metal),
+          # virglrenderer 1.3.0 (VirGL + Venus), and MoltenVK.
+          qemu-virgl = import ./nix/qemu-virgl.nix {
+            inherit pkgs;
+            inherit (pkgs) lib;
+          };
         });
 
       # 01-10 (D-09, A13): the A13 probe. With
