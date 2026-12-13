@@ -82,7 +82,7 @@ let
   ];
 
   # The mkpaqfs shim: record the staging tree (mkpaqfs's exact input) as a
-  # member list BEFORE handing the args to the real Linux mkpaqfs.  The
+  # member list BEFORE handing the args to the host mkpaqfs.  The
   # stdenv is Linux here, so GNU stat/sha256sum/sort are the tools.
   recordShim = pkgs.writeScript "harvey-reference-mkpaqfs-shim" ''
     #!${bash}
@@ -266,7 +266,7 @@ in
       || fail "the tree lacks sys/include (tree-amd64.nix's install list must carry it for mkimage's host-side 6c builds)"
 
     # The shim at mkimage's own mkpaqfs path: it records the staging tree
-    # and then runs the real Linux mkpaqfs (the byte-format owner).
+    # and then runs the host mkpaqfs (the byte-format owner).
     mkdir -p "$work/.build/bin"
     cp ${recordShim} "$work/.build/bin/mkpaqfs"
     chmod 755 "$work/.build/bin/mkpaqfs"
@@ -421,7 +421,7 @@ in
       mkdir -p "$work/sys/src"
 
       # The shim at mkimage's own mkpaqfs path: it records the staging
-      # tree and then runs the real Linux mkpaqfs (the byte-format owner).
+      # tree and then runs the host mkpaqfs (the byte-format owner).
       mkdir -p "$work/.build/bin"
       cp ${arm64Shim} "$work/.build/bin/mkpaqfs"
       chmod 755 "$work/.build/bin/mkpaqfs"

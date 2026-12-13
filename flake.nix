@@ -449,6 +449,9 @@ EARLY
               (pkgs.rustPlatform.importCargoLock {
                 lockFile = "${toolchain}/lib/rustlib/src/rust/library/Cargo.lock";
               })
+              # tools/r9-mkpaqfs is its own workspace with its own lock;
+              # the host writer's derivation below vendors from it.
+              (pkgs.rustPlatform.importCargoLock { lockFile = ./tools/r9-mkpaqfs/Cargo.lock; })
             ];
           };
           # X64-05 (13-06): the x86_64 sibling of kernel-virt, built the
@@ -614,11 +617,12 @@ EARLY
             inherit pkgs;
             harveySrc = harvey.outPath;
           };
-          # The host mkpaqfs builds locally on every system from the flake
-          # input path (it is a plan9port host tool, not a tree member).
-          r9Mkpaqfs = import ./nix/harvey/mkpaqfs.nix {
-            inherit pkgs;
-            harveySrc = harvey.outPath;
+          # The host mkpaqfs is the built-in pure-Rust tools/r9-mkpaqfs
+          # (the image engine's own default), built on every system.
+          r9Mkpaqfs = import ./nix/r9-mkpaqfs.nix {
+            inherit pkgs toolchain cargoDeps;
+            src = ./.;
+            version = self.shortRev or "wip";
           };
         in
         {
