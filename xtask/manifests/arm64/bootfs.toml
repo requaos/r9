@@ -37,8 +37,9 @@ path = "/arm64/bin"
 
 [[file]]
 path = "/arm64/bin/aan"
-source = "harvey"
-from = "arm64/bin/aan"
+source = "rust"
+from = "target/std/aarch64/nettools.elf"
+replaces = "arm64/bin/aan"
 mode = "0755"
 
 [[dir]]
@@ -231,8 +232,9 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hcpp"
-source = "harvey"
-from = "arm64/bin/cpp"
+source = "rust"
+from = "target/std/aarch64/devtools.elf"
+replaces = "arm64/bin/cpp"
 mode = "0755"
 
 [[file]]
@@ -278,8 +280,9 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hed"
-source = "harvey"
-from = "arm64/bin/ed"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/ed"
 mode = "0755"
 
 # Plan 06-02 (USER-05): r9's Rust factotum replaces Harvey's C binary.
@@ -322,14 +325,16 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hlex"
-source = "harvey"
-from = "arm64/bin/lex"
+source = "rust"
+from = "target/std/aarch64/devtools.elf"
+replaces = "arm64/bin/lex"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hlook"
-source = "harvey"
-from = "arm64/bin/look"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/look"
 mode = "0755"
 
 [[file]]
@@ -348,8 +353,9 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hmk"
-source = "harvey"
-from = "arm64/bin/mk"
+source = "rust"
+from = "target/std/aarch64/devtools.elf"
+replaces = "arm64/bin/mk"
 mode = "0755"
 
 [[file]]
@@ -368,8 +374,9 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hnm"
-source = "harvey"
-from = "arm64/bin/nm"
+source = "rust"
+from = "target/std/aarch64/devtools.elf"
+replaces = "arm64/bin/nm"
 mode = "0755"
 
 [[file]]
@@ -474,8 +481,9 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/htar"
-source = "harvey"
-from = "arm64/bin/tar"
+source = "rust"
+from = "target/std/aarch64/archivetools.elf"
+replaces = "arm64/bin/tar"
 mode = "0755"
 
 [[file]]
@@ -549,8 +557,9 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hyacc"
-source = "harvey"
-from = "arm64/bin/yacc"
+source = "rust"
+from = "target/std/aarch64/devtools.elf"
+replaces = "arm64/bin/yacc"
 mode = "0755"
 
 [[dir]]
@@ -566,14 +575,16 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/ip/ping"
-source = "harvey"
-from = "arm64/bin/ip/ping"
+source = "rust"
+from = "target/std/aarch64/nettools.elf"
+replaces = "arm64/bin/ip/ping"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/ip/udpecho"
-source = "harvey"
-from = "arm64/bin/ip/udpecho"
+source = "rust"
+from = "target/std/aarch64/nettools.elf"
+replaces = "arm64/bin/ip/udpecho"
 mode = "0755"
 
 # Plan 11-04 (CLI-06): Harvey's ls replaced by the Rust one — the first
