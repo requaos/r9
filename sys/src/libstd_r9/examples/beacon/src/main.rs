@@ -220,35 +220,28 @@ impl Signer for FactotumSigner {
             .map_err(|e| format!("{}: {e}", self.path))?;
         rpc.write_all(format!("start proto=mesh_beacon_sign dom={}", self.dom).as_bytes())
             .map_err(|e| format!("factotum start: {e}"))?;
-        let mut ok = [0u8; 2];
-        read_once(&mut rpc, &mut ok)?;
-        if &ok != b"ok" {
+        let mut reply = [0u8; beacon::FACTOTUM_RPC_READ_LEN];
+        let n = read_once(&mut rpc, &mut reply)?;
+        if !beacon::rpc_reply_ok(&reply[..n]) {
             return Err("factotum mesh_beacon_sign refused".to_string());
         }
         let mut line = Vec::with_capacity(6 + tbs.len());
         line.extend_from_slice(b"write ");
         line.extend_from_slice(tbs);
         rpc.write_all(&line).map_err(|e| format!("factotum tbs: {e}"))?;
-        let mut ok = [0u8; 2];
-        read_once(&mut rpc, &mut ok)?;
-        rpc.write_all(b"read").map_err(|e| format!("factotum read cmd: {e}"))?;
-        let mut reply = [0u8; 3 + 5 + 64];
-        read_once(&mut rpc, &mut reply)?;
-        if &reply[..8] != b"ok done " {
-            return Err("factotum mesh_beacon_sign: no done".to_string());
+        let n = read_once(&mut rpc, &mut reply)?;
+        if !beacon::rpc_reply_ok(&reply[..n]) {
+            return Err("factotum mesh_beacon_sign tbs refused".to_string());
         }
-        let mut signature = [0u8; 64];
-        signature.copy_from_slice(&reply[8..]);
-        Ok(signature)
+        rpc.write_all(b"read").map_err(|e| format!("factotum read cmd: {e}"))?;
+        let n = read_once(&mut rpc, &mut reply)?;
+        beacon::rpc_reply_signature(&reply[..n])
+            .ok_or_else(|| "factotum mesh_beacon_sign: no done".to_string())
     }
 }
 
 fn read_once(file: &mut File, buf: &mut [u8]) -> Result<usize, String> {
-    let n = file.read(buf).map_err(|e| format!("factotum read: {e}"))?;
-    if n < buf.len() {
-        return Err(format!("factotum read: {n} of {} bytes", buf.len()));
-    }
-    Ok(n)
+    file.read(buf).map_err(|e| format!("factotum read: {e}"))
 }
 
 struct Sender {

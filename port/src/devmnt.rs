@@ -2031,6 +2031,14 @@ pub trait FactotumRpcChan {
     }
     /// The 32-byte session secret the exchange produced.
     fn session_secret(&mut self) -> core::result::Result<crypto::key::Key, MntAuthError>;
+    /// The peer node id the exchange authenticated (the `done` tail).
+    fn peer_node(&mut self) -> Option<[u8; 16]> {
+        None
+    }
+    /// The capability token the exchange produced (the `done` tail).
+    fn cap_token(&mut self) -> Option<[u8; 32]> {
+        None
+    }
 }
 
 /// The live re-key pump a sealed `Mnt` drives when its send counter reaches

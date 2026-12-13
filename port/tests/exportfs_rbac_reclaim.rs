@@ -106,7 +106,7 @@ fn plain_exchange(
     client.absorb(&tread);
     let (rread, session, _) = server.on_plain_frame(&tread, factotum).expect("Rread");
     client.absorb(&rread);
-    let session = session.expect("the final Tread finishes the session");
+    let session = *session.expect("the final Tread finishes the session");
     let secret = factotum.session_secret().expect("the factotum secret");
     (session, client.finish(secret))
 }
@@ -847,10 +847,11 @@ fn reclaim_live_swap_preserves_a_real_lease_hub_generation_without_a_revoke() {
 }
 
 #[test]
-fn reclaim_single_fid_reconnect_semantics_are_untouched() {
+fn plain_treclaim_reclaims_a_known_handle_and_refuses_an_unknown_one() {
     let (mut server, mut client) = new_session();
     let mut vfs = SimpleVfs::new();
     attach(&mut client, &mut server, &mut vfs);
+    let handle = server.fid_handle(1).expect("the attached root handle");
     let reply = one_rpc(
         &mut client,
         &mut server,
@@ -858,13 +859,35 @@ fn reclaim_single_fid_reconnect_semantics_are_untouched() {
         wire::TRECLAIM,
         9,
         &Msg::Treclaim {
-            old_handle: [0x11; 8],
+            old_handle: handle.to_wire(),
             target_epoch: EPOCH,
-            client_token: [0x22; 32],
+            client_token: [0u8; 32],
         },
     );
     match reply {
-        Msg::Rerror { ename } => assert_eq!(ename, b"unsupported"),
-        other => panic!("a non-live-swap Treclaim keeps the legacy path, got {other:?}"),
+        Msg::Rreclaim { new_handle, recovery_status } => {
+            assert_eq!(recovery_status, 0, "the same peer adopts its own handle");
+            assert_eq!(&new_handle[..6], &handle.to_wire()[..6]);
+            assert_eq!(u16::from_le_bytes([new_handle[6], new_handle[7]]), EPOCH);
+        }
+        other => panic!("a known plain Treclaim is adopted, got {other:?}"),
+    }
+    let reply = one_rpc(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TRECLAIM,
+        10,
+        &Msg::Treclaim {
+            old_handle: [0x11; 8],
+            target_epoch: EPOCH,
+            client_token: [0u8; 32],
+        },
+    );
+    match reply {
+        Msg::Rreclaim { recovery_status, .. } => {
+            assert_eq!(recovery_status, 2, "a handle this session never held is refused");
+        }
+        other => panic!("an unknown plain Treclaim is refused, got {other:?}"),
     }
 }

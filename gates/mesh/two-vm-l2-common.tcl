@@ -144,4 +144,37 @@ proc wait_log {path re who what} {
     }
 }
 
+# The discovery gate's ordered log reader: the console flood (relay and
+# probe lines) makes the sequential PTY matcher fall a stage behind the
+# guest, so each assertion reads the capture from the position after the
+# previous match.  The PTY is still drained, which is what keeps qemu's
+# console from blocking.
+proc wait_marker {path re who what} {
+    global log_pos
+    if {![info exists log_pos]} {
+        set log_pos 0
+    }
+    set waited 0
+    while {1} {
+        catch { expect -timeout 0 -re {.+} }
+        if {[file exists $path]} {
+            set fh [open $path r]
+            set data [read $fh]
+            close $fh
+            set window [string range $data $log_pos end]
+            if {[regexp -indices -- $re $window match]} {
+                set log_pos [expr {$log_pos + [lindex $match 1] + 1}]
+                puts stderr "$who: ok $what"
+                return
+            }
+        }
+        after 200
+        incr waited
+        if {$waited > 6000} {
+            puts stderr "$who: TIMEOUT $what"
+            exit 1
+        }
+    }
+}
+
 

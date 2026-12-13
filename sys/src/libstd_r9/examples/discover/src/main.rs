@@ -20,6 +20,7 @@ use discover::{
     parse_linkgen, parse_selftab, Action, Auth, Discovery, Endpoint, PeerKey, Policy, Verifier,
     DISCOVERY_PORT,
 };
+use r9_9p::{read_message, write_message, Msg, NOTAG};
 
 const RPC: &str = "/mnt/factotum/rpc";
 const CTL: &str = "/mnt/factotum/ctl";
@@ -178,12 +179,12 @@ impl Verifier for FactotumVerifier {
         if rpc.write_all(start.as_bytes()).is_err() {
             return Auth::Bad;
         }
-        let mut buf = [0u8; 256];
+        let mut buf = [0u8; discover::FACTOTUM_RPC_READ_LEN];
         let n = match rpc.read(&mut buf) {
             Ok(n) => n,
             Err(_) => return Auth::Bad,
         };
-        if &buf[..n] != b"ok" {
+        if !discover::rpc_reply_ok(&buf[..n]) {
             return Auth::Bad;
         }
         let mut line = Vec::with_capacity(6 + frame.len());
@@ -192,10 +193,12 @@ impl Verifier for FactotumVerifier {
         if rpc.write_all(&line).is_err() {
             return Auth::Bad;
         }
-        let mut ok = [0u8; 2];
-        match rpc_read(&mut rpc, &mut ok) {
-            Some(2) if &ok == b"ok" => {}
-            _ => return Auth::Bad,
+        let n = match rpc.read(&mut buf) {
+            Ok(n) => n,
+            Err(_) => return Auth::Bad,
+        };
+        if !discover::rpc_reply_ok(&buf[..n]) {
+            return Auth::Bad;
         }
         if rpc.write_all(b"read").is_err() {
             return Auth::Bad;
@@ -204,11 +207,7 @@ impl Verifier for FactotumVerifier {
             Ok(n) => n,
             Err(_) => return Auth::Bad,
         };
-        match &buf[..n] {
-            b"done ok" => Auth::Ok,
-            b"done revoked" => Auth::Revoked,
-            _ => Auth::Bad,
-        }
+        discover::rpc_auth_reply(&buf[..n])
     }
 }
 
@@ -386,12 +385,78 @@ fn open_tcp(endpoint: &Endpoint) -> Result<File, String> {
         .map_err(|e| format!("/net/tcp/{id}/data: {e}"))
 }
 
+const MSIZE: u32 = 8192;
+const VERSION_AEAD: &[u8] = b"9P2000.aead";
+const AFID: u32 = 7;
+/// `Rversion`'s type byte (9P2000 fcall.h).
+const RVERSION: u8 = 101;
+/// `Rread`'s type byte; its payload is page-padded to 4096 bytes.
+const RREAD: u8 = 117;
+
+/// One plain 9P bootstrap round: the server's cleartext half runs
+/// `Tversion`/`Tauth`/`Twrite`/`Tread` before the sealed session starts
+/// (`port/src/exportfs.rs`), exactly as the kernel's `finish_mount_noise`.
+fn nine_rpc<S: Read + Write>(stream: &mut S, request: Msg, step: &str) -> Result<Msg, String> {
+    let bytes = request.to_vec().ok_or("9p encode")?;
+    write_message(stream, &bytes).map_err(|e| format!("{step}: 9p write: {e}"))?;
+    let reply = read_message(stream, MSIZE as usize)
+        .map_err(|e| format!("{step}: 9p read: {e}"))?
+        .ok_or_else(|| format!("{step}: 9p eof"))?;
+    decode_reply(&reply).map_err(|e| format!("{step}: {e}"))
+}
+
+/// Decode one bootstrap reply.  The kernel's 9P encoder pads volatile
+/// `Rread` data to a 4096-byte page while `count` keeps the true length,
+/// and `9P2000.aead`'s Rversion carries the server epoch as a two-byte
+/// tail; the donor decoder is strict about the size field, so both shapes
+/// are read here.
+fn decode_reply(reply: &[u8]) -> Result<Msg, String> {
+    if let Some((msg, _)) = Msg::decode(reply) {
+        return Ok(msg);
+    }
+    if reply.len() >= 11 && reply.get(4) == Some(&RREAD) {
+        let tag = u16::from_le_bytes([reply[5], reply[6]]);
+        let count = u32::from_le_bytes(reply[7..11].try_into().expect("four bytes")) as usize;
+        if reply.len() >= 11 + count {
+            return Ok(Msg::Rread { tag, data: reply[11..11 + count].to_vec() });
+        }
+    }
+    if reply.len() >= 13 && reply.get(4) == Some(&RVERSION) {
+        let tag = u16::from_le_bytes([reply[5], reply[6]]);
+        let msize = u32::from_le_bytes(reply[7..11].try_into().expect("four bytes"));
+        let len = u16::from_le_bytes([reply[11], reply[12]]) as usize;
+        if reply.len() >= 13 + len {
+            return Ok(Msg::Rversion { tag, msize, version: reply[13..13 + len].to_vec() });
+        }
+    }
+    Err(format!("9p decode: {} bytes {:02x?}", reply.len(), &reply[..reply.len().min(16)]))
+}
+
 fn noise_client(rpc_path: &str, dom: &str, node_hex: &str, data: &mut File) -> Result<[u8; 32], String> {
     let mut rpc = OpenOptions::new()
         .read(true)
         .write(true)
         .open(rpc_path)
         .map_err(|e| format!("{rpc_path}: {e}"))?;
+    let rversion = nine_rpc(
+        data,
+        Msg::Tversion { tag: NOTAG, msize: MSIZE, version: VERSION_AEAD.to_vec() },
+        "version",
+    )?;
+    let Msg::Rversion { version, .. } = rversion else {
+        return Err(format!("noise: the version reply is not an Rversion: {rversion:?}"));
+    };
+    if version != VERSION_AEAD {
+        return Err(format!("noise: the server answered {}", String::from_utf8_lossy(&version)));
+    }
+    let rauth = nine_rpc(
+        data,
+        Msg::Tauth { tag: 1, afid: AFID, uname: b"none".to_vec(), aname: Vec::new() },
+        "auth",
+    )?;
+    if !matches!(rauth, Msg::Rauth { .. }) {
+        return Err(format!("noise: the auth reply is not an Rauth: {rauth:?}"));
+    }
     let start = format!("start proto=noise_ik role=client dom={dom} node={node_hex}");
     rpc.write_all(start.as_bytes()).map_err(|e| format!("noise start: {e}"))?;
     let ok = read_reply(&mut rpc, 16)?;
@@ -403,10 +468,23 @@ fn noise_client(rpc_path: &str, dom: &str, node_hex: &str, data: &mut File) -> R
     if !msg.starts_with(b"ok write ") || msg.len() != 3 + 6 + 296 {
         return Err(format!("noise: Message 1 was not written: {}", String::from_utf8_lossy(&msg)));
     }
-    data.write_all(&msg[9..]).map_err(|e| format!("noise msg1: {e}"))?;
-    let mut msg2 = [0u8; 112];
-    data.read_exact(&mut msg2).map_err(|e| format!("noise msg2: {e}"))?;
-    let mut line = Vec::with_capacity(6 + 112);
+    let rwrite = nine_rpc(
+        data,
+        Msg::Twrite { tag: 2, fid: AFID, offset: 0, data: msg[9..].to_vec() },
+        "msg1",
+    )?;
+    if !matches!(rwrite, Msg::Rwrite { .. }) {
+        return Err(format!("noise: Message 1 was not accepted: {rwrite:?}"));
+    }
+    let rread =
+        nine_rpc(data, Msg::Tread { tag: 3, fid: AFID, offset: 0, count: 65536 }, "msg2")?;
+    let Msg::Rread { data: msg2, .. } = rread else {
+        return Err(format!("noise: the exchange reply is not an Rread: {rread:?}"));
+    };
+    if msg2.len() != 112 {
+        return Err(format!("noise: Message 2 is {} bytes, want 112", msg2.len()));
+    }
+    let mut line = Vec::with_capacity(6 + msg2.len());
     line.extend_from_slice(b"write ");
     line.extend_from_slice(&msg2);
     rpc.write_all(&line).map_err(|e| format!("noise write: {e}"))?;
@@ -422,10 +500,6 @@ fn noise_client(rpc_path: &str, dom: &str, node_hex: &str, data: &mut File) -> R
     let mut cap = [0u8; 32];
     cap.copy_from_slice(&done[8 + 32..8 + 64]);
     Ok(cap)
-}
-
-fn rpc_read(file: &mut File, buf: &mut [u8]) -> Option<usize> {
-    file.read(buf).ok()
 }
 
 fn read_reply(file: &mut File, want: usize) -> Result<Vec<u8>, String> {
@@ -448,14 +522,17 @@ fn post_srv(name: &str, fd: i32) -> Result<(), String> {
 }
 
 fn write_mnt_ctl(text: &str) -> Result<(), String> {
+    let mut last = "no /dev/mnt/ctl".to_string();
     for path in MNT_CTL {
-        if let Ok(mut ctl) = OpenOptions::new().write(true).open(path) {
-            if ctl.write_all(format!("{text}\n").as_bytes()).is_ok() {
-                return Ok(());
-            }
+        match OpenOptions::new().write(true).open(path) {
+            Ok(mut ctl) => match ctl.write_all(format!("{text}\n").as_bytes()) {
+                Ok(()) => return Ok(()),
+                Err(e) => last = format!("{path}: {e}"),
+            },
+            Err(e) => last = format!("{path}: {e}"),
         }
     }
-    Err("no /dev/mnt/ctl".to_string())
+    Err(last)
 }
 
 fn open_listeners(port: u16, tx: &Sender<Vec<u8>>) -> Result<(), String> {
@@ -569,5 +646,101 @@ fn relay(wire: &[u8; 208]) {
         if let Ok(mut sender) = open_udp_sender(target) {
             let _ = sender.write_all(wire);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Script {
+        sent: Vec<u8>,
+        reply: Vec<u8>,
+        cursor: usize,
+    }
+
+    impl Write for Script {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.sent.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Read for Script {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let rest = &self.reply[self.cursor..];
+            let n = rest.len().min(buf.len());
+            buf[..n].copy_from_slice(&rest[..n]);
+            self.cursor += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn nine_rpc_frames_the_plain_aead_bootstrap() {
+        let request = Msg::Tversion {
+            tag: NOTAG,
+            msize: MSIZE,
+            version: VERSION_AEAD.to_vec(),
+        };
+        let reply = Msg::Rversion {
+            tag: NOTAG,
+            msize: MSIZE,
+            version: VERSION_AEAD.to_vec(),
+        };
+        let mut stream = Script {
+            sent: Vec::new(),
+            reply: reply.to_vec().expect("the reply encodes"),
+            cursor: 0,
+        };
+        let got = nine_rpc(&mut stream, request.clone(), "version")
+            .expect("the exchange completes");
+        assert_eq!(got, reply);
+        assert_eq!(stream.sent, request.to_vec().expect("the request encodes"));
+        assert_eq!(stream.sent[4], 100, "the first byte after the size is Tversion");
+    }
+
+    #[test]
+    fn decode_reply_accepts_the_aead_rversion_epoch_tail() {
+        let mut frame = Vec::new();
+        let size = 7 + 4 + 2 + VERSION_AEAD.len() + 2;
+        frame.extend_from_slice(&(size as u32).to_le_bytes());
+        frame.push(RVERSION);
+        frame.extend_from_slice(&NOTAG.to_le_bytes());
+        frame.extend_from_slice(&MSIZE.to_le_bytes());
+        frame.extend_from_slice(&(VERSION_AEAD.len() as u16).to_le_bytes());
+        frame.extend_from_slice(VERSION_AEAD);
+        frame.extend_from_slice(&1u16.to_le_bytes());
+        assert!(
+            Msg::decode(&frame).is_none(),
+            "the strict decoder stops on the unknown epoch tail"
+        );
+        assert_eq!(
+            decode_reply(&frame),
+            Ok(Msg::Rversion { tag: NOTAG, msize: MSIZE, version: VERSION_AEAD.to_vec() })
+        );
+    }
+
+    #[test]
+    fn decode_reply_accepts_page_padded_rread_data() {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(7 + 4 + 4096u32).to_le_bytes());
+        frame.push(RREAD);
+        frame.extend_from_slice(&3u16.to_le_bytes());
+        frame.extend_from_slice(&112u32.to_le_bytes());
+        frame.extend((0..112).map(|i| i as u8));
+        frame.resize(7 + 4 + 4096, 0);
+        assert!(
+            Msg::decode(&frame).is_none(),
+            "the strict decoder stops on the page padding"
+        );
+        let msg = decode_reply(&frame).expect("the padded reply decodes");
+        let Msg::Rread { data, .. } = msg else { panic!("not an Rread") };
+        assert_eq!(data.len(), 112);
+        assert_eq!(data[111], 111);
     }
 }

@@ -201,7 +201,7 @@ const _: () = assert!(port::MAX_WAITERS == MAX_PROCS);
 /// must hold fds through 29 without making that fatal; pipe+dup flows
 /// hold several at once).
 pub const MAX_FDS: usize = 32;
-/// Per-process kernel stack: 32 KiB (8 pages), the lowest of them the
+/// Per-process kernel stack: 48 KiB (12 pages), the lowest of them the
 /// unmapped guard page below the stack (kstack.rs).  The 9k donor's
 /// KSTACK is 16 KiB (mem.h: `#define KSTACK (16*1024)`) and so was this,
 /// but the in-kernel 9P2000.aead loopback (`#M`) is a coroutine server:
@@ -210,11 +210,15 @@ pub const MAX_FDS: usize = 32;
 /// slots `ls '#M'` ran off the bottom of its slot into the neighbouring
 /// one, and the root file server resumed onto the overflow (measured
 /// 2026-11-28 at two CPUs); the aarch64 port took the same path to the
-/// same answer (e5ae868).  One contiguous slot of the boot-reserved
+/// same answer (e5ae868).  The mesh exporter's sealed bootstrap
+/// (`port::exportfs::ServerBootstrapDriver::on_plain_frame`) joined that
+/// class of in-kernel 9P server paths and took the aarch64 8-page slot
+/// to its guard on the first Tversion; 12 pages carries it (06-13).
+/// One contiguous slot of the boot-reserved
 /// arena (kstack.rs), reached at the KZERO alias that every page table
 /// carries — so every CPU can write every other CPU's stack, which the
 /// MCS locks' stack-resident nodes require.
-pub(crate) const KSTACK_PAGES: usize = 8;
+pub(crate) const KSTACK_PAGES: usize = 12;
 /// The deferred moribund reap record (05-24, the aarch64 05-22
 /// moribund_reap port): an exiting proc's PML4 PA and the base PA of
 /// its kernel-stack slot, parked on the exiting CPU's

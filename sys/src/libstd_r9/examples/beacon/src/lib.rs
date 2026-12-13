@@ -24,6 +24,29 @@ pub const IPV6_LINK_LOCAL_GROUP: &str = "ff02::9:9!9999";
 pub const IPV4_GROUP: &str = "239.9.9.9!9999";
 pub const IPV6_SITE_GROUP: &str = "ff05::9:9!9999";
 
+/// factotum's `/mnt/factotum/rpc` rejects a read shorter than
+/// `MIN_RPC_READ` (`examples/factotum/src/rpc.rs`), so every RPC step
+/// reads into a full-size buffer even when the reply is just `ok`.
+pub const FACTOTUM_RPC_MIN_READ: usize = 64;
+/// The buffer one RPC read step hands to factotum.
+pub const FACTOTUM_RPC_READ_LEN: usize = 4096;
+
+/// The reply text of a successful `start` or `write` step.
+pub fn rpc_reply_ok(reply: &[u8]) -> bool {
+    reply == b"ok"
+}
+
+/// Parse the `read` step's `ok done <64-byte signature>` reply.
+pub fn rpc_reply_signature(reply: &[u8]) -> Option<[u8; 64]> {
+    let rest = reply.strip_prefix(b"ok done ")?;
+    if rest.len() != 64 {
+        return None;
+    }
+    let mut signature = [0u8; 64];
+    signature.copy_from_slice(rest);
+    Some(signature)
+}
+
 /// What can be wrong with a candidate frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WireError {
@@ -741,5 +764,22 @@ fe80::5254:ff:fe09:1                          1 6u
             ),
             Some([0xa1; 16])
         );
+    }
+
+    #[test]
+    fn factotum_rpc_replies_follow_the_full_read_contract() {
+        assert!(FACTOTUM_RPC_MIN_READ >= 64);
+        assert!(FACTOTUM_RPC_READ_LEN >= FACTOTUM_RPC_MIN_READ);
+        assert!(rpc_reply_ok(b"ok"));
+        assert!(!rpc_reply_ok(b"phase read"));
+        assert!(!rpc_reply_ok(b"ok done "));
+        let mut reply = b"ok done ".to_vec();
+        reply.extend_from_slice(&[0x5a; 64]);
+        assert_eq!(rpc_reply_signature(&reply), Some([0x5a; 64]));
+        assert_eq!(rpc_reply_signature(b"ok done "), None);
+        let mut short = b"ok done ".to_vec();
+        short.extend_from_slice(&[1u8; 63]);
+        assert_eq!(rpc_reply_signature(&short), None);
+        assert_eq!(rpc_reply_signature(b"done ok"), None);
     }
 }

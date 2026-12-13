@@ -40,7 +40,7 @@ use ds::roaring::RoaringBitmap;
 use crate::chan::transport::Role;
 use crate::dat::{Chan, DEV_MESH, OMASK, OREAD, ORDWR, OWRITE, QTDIR, QTFILE, Qid};
 use crate::devmnt::{ChanIo, FactotumRpcChan, Mnt, MntAuthError, MntIo};
-use crate::exportfs::{ExportVfs, ServerBootstrapDriver, SessionControl};
+use crate::exportfs::{ExportSession, ExportVfs, ServerBootstrapDriver, SessionControl};
 use crate::lease::LeaseBroker;
 use crate::ring::{MappedRing, RingError, RingIo};
 use crate::mcslock::{Lock, LockNode};
@@ -705,6 +705,12 @@ struct MountRecord {
 static MOUNTS: Lock<Vec<MountRecord>> = Lock::new("mesh-mounts", Vec::new());
 static NEXT_MOUNT_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 
+/// The exporter session kept per authenticated peer node across Noise
+/// reconnects: a roaming client's `rebind` reclaims its fids on the same
+/// state instead of a fresh, fid-less session (plan 06-13).
+static PEER_SESSIONS: Lock<BTreeMap<[u8; 16], Arc<Lock<ExportSession>>>> =
+    Lock::new("mesh-peers", BTreeMap::new());
+
 /// The file-backed ring each connection/mount exposes (`#m/<conn>/ring`).
 static CONN_RINGS: Lock<Vec<(u32, crate::attach::SharedId)>> =
     Lock::new("mesh-conn-rings", Vec::new());
@@ -882,6 +888,8 @@ struct FactotumRpc {
     dom: Vec<u8>,
     node: Vec<u8>,
     secret: Option<Key>,
+    peer_node: Option<[u8; 16]>,
+    cap_token: Option<[u8; 32]>,
 }
 
 impl FactotumRpc {
@@ -892,11 +900,21 @@ impl FactotumRpc {
             dom: dom.to_vec(),
             node: node.to_vec(),
             secret: None,
+            peer_node: None,
+            cap_token: None,
         })
     }
 
     fn from_chan(chan: Chan, dom: Vec<u8>, node: Vec<u8>) -> Result<FactotumRpc> {
-        Ok(FactotumRpc { chan, role: Role::Client, dom, node, secret: None })
+        Ok(FactotumRpc {
+            chan,
+            role: Role::Client,
+            dom,
+            node,
+            secret: None,
+            peer_node: None,
+            cap_token: None,
+        })
     }
 
     fn req(&mut self, line: &[u8]) -> Result<Vec<u8>> {
@@ -913,12 +931,17 @@ fn strip_prefix<'a>(reply: &'a [u8], prefix: &[u8]) -> Result<&'a [u8]> {
     reply.strip_prefix(prefix).ok_or("mesh: factotum reply shape")
 }
 
-fn done_secret(reply: &[u8]) -> Result<Key> {
+/// The `done` tail: the session secret, the capability token and the
+/// authenticated peer node (`[secret 32][cap 32][node 16]`).
+fn done_parts(reply: &[u8]) -> Result<(Key, [u8; 32], [u8; 16])> {
     let payload = strip_prefix(reply, b"ok done ")?;
-    if payload.len() < 32 {
+    if payload.len() < 80 {
         return Err("mesh: short factotum done");
     }
-    Ok(Key::from_bytes(payload[..32].try_into().map_err(|_| "mesh: done secret")?))
+    let secret = Key::from_bytes(payload[..32].try_into().map_err(|_| "mesh: done secret")?);
+    let cap = payload[32..64].try_into().map_err(|_| "mesh: done cap")?;
+    let peer = payload[64..80].try_into().map_err(|_| "mesh: done peer")?;
+    Ok((secret, cap, peer))
 }
 
 impl FactotumRpcChan for FactotumRpc {
@@ -962,7 +985,10 @@ impl FactotumRpcChan for FactotumRpc {
         }
         let reply = self.req(b"read").map_err(|_| MntAuthError::Protocol)?;
         if self.role == Role::Client {
-            self.secret = Some(done_secret(&reply).map_err(|_| MntAuthError::Protocol)?);
+            let (secret, cap, peer) = done_parts(&reply).map_err(|_| MntAuthError::Protocol)?;
+            self.secret = Some(secret);
+            self.cap_token = Some(cap);
+            self.peer_node = Some(peer);
             Ok(Vec::new())
         } else {
             Ok(strip_prefix(&reply, b"ok write ")
@@ -977,11 +1003,21 @@ impl FactotumRpcChan for FactotumRpc {
         }
         if self.role == Role::Server {
             let reply = self.req(b"read").map_err(|_| MntAuthError::Protocol)?;
-            let secret = done_secret(&reply).map_err(|_| MntAuthError::Protocol)?;
+            let (secret, cap, peer) = done_parts(&reply).map_err(|_| MntAuthError::Protocol)?;
             self.secret = Some(secret.clone());
+            self.cap_token = Some(cap);
+            self.peer_node = Some(peer);
             return Ok(secret);
         }
         Err(MntAuthError::NoSecret)
+    }
+
+    fn peer_node(&mut self) -> Option<[u8; 16]> {
+        self.peer_node
+    }
+
+    fn cap_token(&mut self) -> Option<[u8; 32]> {
+        self.cap_token
     }
 }
 
@@ -1078,7 +1114,25 @@ fn serve_with(
             write_frame(&mut *io_w, &reply)?;
             crate::exportfs::stage(11);
             let Some(session) = session else { continue };
-            let session = Arc::new(Lock::new("mesh-export", session));
+            let mut session = *session;
+            let peer = factotum.peer_node().filter(|peer| *peer != [0u8; 16]);
+            let cap = factotum.cap_token();
+            let session = if let Some(peer) = peer {
+                let node = LockNode::new();
+                let mut peers = PEER_SESSIONS.lock(&node);
+                if let Some(existing) = peers.get(&peer).cloned() {
+                    let node = LockNode::new();
+                    existing.lock(&node).adopt_transport(session);
+                    existing
+                } else {
+                    session.set_peer(Some(peer), cap);
+                    let session = Arc::new(Lock::new("mesh-export", session));
+                    peers.insert(peer, Arc::clone(&session));
+                    session
+                }
+            } else {
+                Arc::new(Lock::new("mesh-export", session))
+            };
             let io_w = Arc::new(Lock::new("mesh-io-w", io_w));
             let hub = lease_hub()?;
             let control = Arc::new(SessionControl::new(
@@ -1407,7 +1461,7 @@ fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
     let mnt = match auth.clone() {
         AuthMode::Seam(secret) => crate::aead_loop::finish_mount(io_r, io_w, 0, secret)?,
         AuthMode::Factotum { path, dom, node } => {
-            let mut factotum = FactotumRpc::open(&path, &dom, &node)?;
+            let factotum = FactotumRpc::open(&path, &dom, &node)?;
             crate::aead_loop::finish_mount_noise(io_r, io_w, 0, alloc::boxed::Box::new(factotum))?
         }
     };

@@ -123,7 +123,7 @@ echo "== step 4/5: Node A exporter + beacon and Node B mount + discover ($R9_ACC
 export R9_ISO
 export R9_QEMU R9_MACHINE="q35" R9_CPU R9_ACCEL
 export R9_MESH_VENUE=stream R9_MESH_SOCK
-export R9_NIC="virtio-net-pci"
+export R9_NIC="virtio-net-pci-non-transitional"
 export R9_IPCONFIG="/amd64/bin/hipconfig"
 export R9_RAMFS="/amd64/bin/ramfs"
 export R9_HSLEEP="/amd64/bin/hsleep"
