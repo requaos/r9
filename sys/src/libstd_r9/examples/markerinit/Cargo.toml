@@ -1,0 +1,22 @@
+[package]
+name = "markerinit"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone workspace: `cargo xtask std --program markerinit` builds the
+# amd64 marker image's `/amd64/init`; host tests run here.
+[workspace]
+
+[dependencies]
+gateprobes = { path = "../gateprobes" }
+
+[[bin]]
+name = "markerinit"
+path = "src/main.rs"
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"
