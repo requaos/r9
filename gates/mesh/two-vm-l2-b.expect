@@ -42,6 +42,7 @@ proc cleanup {} {
 
 expect_before -re {panic|Unhandled interrupt|uart16550: WARNING: RX byte loss} { puts stderr "$client_id: panic or UART RX loss"; cleanup; exit 1 }
 stage $client_id banner {r9 from the Internet}
+stage $client_id bulkpage {mesh: bulkpage pager selftest ok faults=1 drained=1}
 stage $client_id prompt {\n% }
 send "$env(R9_RAMFS)\r"
 stage $client_id ramfs-mounted {ramfs: mounted on}

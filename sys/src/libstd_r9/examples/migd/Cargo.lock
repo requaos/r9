@@ -374,6 +374,7 @@ name = "migd"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "ds",
  "port",
  "r9-9p",
 ]
@@ -402,6 +403,7 @@ dependencies = [
  "crypto",
  "ds",
  "miniz_oxide",
+ "r9-rbac",
  "smoltcp",
  "zeroize",
 ]
@@ -427,6 +429,13 @@ dependencies = [
 [[package]]
 name = "r9-9p"
 version = "0.1.0"
+
+[[package]]
+name = "r9-rbac"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
 
 [[package]]
 name = "rand_core"

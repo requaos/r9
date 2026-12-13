@@ -24,8 +24,8 @@ pub use engine::{
     VmPayload, migrate,
 };
 pub use pager_stage::{
-    MAX_PAGES_PER_PACKET, MockAeadPager, PAGE_SIZE, PageSeal, PhysFrameId, SealedPageStager,
-    SealedPageTicket, StageError, StagedSlotState,
+    DS_PAGER_SLOTS, DsAeadPager, MAX_PAGES_PER_PACKET, MockAeadPager, PAGE_SIZE, PageSeal,
+    PhysFrameId, SealedPageStager, SealedPageTicket, StageError, StagedSlotState,
 };
 pub use policy::{ConvergenceTracker, DirtyPageRun, PreCopyDecision, coalesce_dirty_runs};
 pub use port::migration_wire;

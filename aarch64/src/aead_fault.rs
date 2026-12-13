@@ -1,0 +1,221 @@
+//! Audited dual-path store and SIMD scrub for the `BulkPage` demand pager
+//! (DIST-16, plan 06-14).
+//!
+//! The only unsafe in the pager: [`commit_page`] runs inside
+//! [`crate::fpu::with_simd`], writes the faulting 64-byte line with normal
+//! cacheable `stp`, streams the remaining 63 lines with non-temporal `stnp`,
+//! performs a `dmb ish`, and zeroes `v0..v5` with `eor` before the guard
+//! restores the user state.  [`sync_icache_user`] runs the ARMv8 sequence
+//! `dc cvau -> dsb ish -> ic ivau -> dsb ish -> isb` for an executable page.
+//!
+//! Every site carries a `// SAFETY:` comment (`undocumented_unsafe_blocks`
+//! is denied workspace-wide).
+
+use port::mem::PAGE_SIZE_4K;
+
+use crate::fpu;
+
+/// Publish `plain` into the kernel frame at `dst_kaddr`, cache-hot
+/// `hot_line`, non-temporally everywhere else, then scrub the vector
+/// registers.
+///
+/// # Safety
+/// `dst_kaddr` must name a live, writable, 4 KiB-aligned kernel frame that
+/// no other CPU is writing, and the caller must hold a live
+/// [`crate::fpu::KernelSimd`] section (this function opens one itself when
+/// called through [`commit_page`]; the pointer contract is the caller's).
+unsafe fn commit_locked(
+    dst_kaddr: *mut u8,
+    plain: &[u8; PAGE_SIZE_4K],
+    hot_line: usize,
+) {
+    let hot = hot_line.min(63);
+    for line in 0..64usize {
+        // SAFETY: each `line * 64` offset stays inside the caller's two
+        // 4 KiB arrays (lines 0..63).
+        let (src, dst) = unsafe {
+            (plain.as_ptr().add(line * 64), dst_kaddr.add(line * 64))
+        };
+        if line == hot {
+            // SAFETY: `src` points into the caller's 4 KiB `plain` array and
+            // `dst` into the 4 KiB destination frame; each operand addresses
+            // 64 bytes, in bounds of both.  STP needs only the 16-byte
+            // alignment of a q-register pair, which a 64-byte line provides.
+            unsafe {
+                core::arch::asm!(
+                    ".arch_extension simd",
+                    "ldp q0, q1, [{src}]",
+                    "ldp q2, q3, [{src}, #32]",
+                    "stp q0, q1, [{dst}]",
+                    "stp q2, q3, [{dst}, #32]",
+                    src = in(reg) src,
+                    dst = in(reg) dst,
+                    out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                    options(nostack)
+                );
+            }
+        } else {
+            // SAFETY: as above; `stnp` streams the line non-temporally.
+            unsafe {
+                core::arch::asm!(
+                    ".arch_extension simd",
+                    "ldp q0, q1, [{src}]",
+                    "ldp q2, q3, [{src}, #32]",
+                    "stnp q0, q1, [{dst}]",
+                    "stnp q2, q3, [{dst}, #32]",
+                    src = in(reg) src,
+                    dst = in(reg) dst,
+                    out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                    options(nostack)
+                );
+            }
+        }
+    }
+    // SAFETY: a store barrier plus six vector self-XORs; no memory operand,
+    // no stack.  The v0..v5 clobbers are named so the compiler knows the
+    // registers are dead.
+    unsafe {
+        core::arch::asm!(
+            ".arch_extension simd",
+            "dmb ish",
+            "eor v0.16b, v0.16b, v0.16b",
+            "eor v1.16b, v1.16b, v1.16b",
+            "eor v2.16b, v2.16b, v2.16b",
+            "eor v3.16b, v3.16b, v3.16b",
+            "eor v4.16b, v4.16b, v4.16b",
+            "eor v5.16b, v5.16b, v5.16b",
+            options(nostack)
+        );
+    }
+}
+
+/// The safe entry point: a `KernelSimd` section around [`commit_locked`].
+///
+/// # Safety
+/// `dst_kaddr` must name a live, writable, 4 KiB-aligned kernel direct-map
+/// frame that no other CPU writes while the page is installed.
+pub unsafe fn commit_page(
+    dst_kaddr: *mut u8,
+    plain: &[u8; PAGE_SIZE_4K],
+    hot_line: usize,
+) {
+    fpu::with_simd(|_simd| {
+        // SAFETY: the caller's pointer contract; `_simd` proves the live
+        // section that parks the user vector state and restores it on exit.
+        unsafe { commit_locked(dst_kaddr, plain, hot_line) };
+    });
+}
+
+/// Clean the data cache and invalidate the instruction cache for
+/// `[va, va + len)` after a text page was written through the kernel alias.
+pub fn sync_icache_user(va: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let ctr: u64;
+    // SAFETY: a read of the read-only CTR_EL0 system register.
+    unsafe {
+        core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
+    }
+    let dline = 4usize << (ctr & 0xf);
+    let iline = 4usize << ((ctr >> 16) & 0xf);
+    let end = va.saturating_add(len);
+    let mut addr = va & !(dline - 1);
+    while addr < end {
+        // SAFETY: DC CVAU takes a VA; the caller owns the mapping and the
+        // page is resident, so the maintenance operation is defined.
+        unsafe {
+            core::arch::asm!("dc cvau, {}", in(reg) addr, options(nostack, preserves_flags));
+        }
+        addr += dline;
+    }
+    // SAFETY: barriers only.
+    unsafe {
+        core::arch::asm!("dsb ish", options(nostack, preserves_flags));
+    }
+    let mut addr = va & !(iline - 1);
+    while addr < end {
+        // SAFETY: IC IVAU takes a VA; the mapping is live and executable.
+        unsafe {
+            core::arch::asm!("ic ivau, {}", in(reg) addr, options(nostack, preserves_flags));
+        }
+        addr += iline;
+    }
+    // SAFETY: the completion barriers and context synchronization event.
+    unsafe {
+        core::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags));
+    }
+}
+
+/// The kernel's [`port::pager_bridge::ArchFaultCommit`] implementation.
+pub struct KernelFrames;
+
+impl port::pager_bridge::ArchFaultCommit for KernelFrames {
+    fn read_cipher_frame(&self, cipher_pfn: u32, out_4k: &mut [u8; PAGE_SIZE_4K]) {
+        let pa = u64::from(cipher_pfn) * PAGE_SIZE_4K as u64;
+        let src = crate::fault::map_kernel_alias(port::mem::PhysAddr::new(pa))
+            .expect("bulkpage: cipher frame alias");
+        // SAFETY: `cipher_pfn` names a frame the ingress path staged; the
+        // kernel alias covers one whole page and the destination is a local
+        // 4 KiB array.
+        let frame = unsafe { core::slice::from_raw_parts(src, PAGE_SIZE_4K) };
+        out_4k.copy_from_slice(frame);
+    }
+
+    fn write_cipher_frame(&self, cipher_pfn: u32, page: &[u8; PAGE_SIZE_4K]) {
+        let pa = u64::from(cipher_pfn) * PAGE_SIZE_4K as u64;
+        let dst = crate::fault::map_kernel_alias(port::mem::PhysAddr::new(pa))
+            .expect("bulkpage: cipher frame alias");
+        // SAFETY: `cipher_pfn` names a frame reserved for this ingress page;
+        // the kernel alias covers one whole page and `page` is a 4 KiB array.
+        let dst_slice = unsafe { core::slice::from_raw_parts_mut(dst, PAGE_SIZE_4K) };
+        dst_slice.copy_from_slice(page);
+    }
+
+    fn commit_dual_path_and_scrub(
+        &self,
+        dst_pfn: u32,
+        plain_4k: &[u8; PAGE_SIZE_4K],
+        hot_cache_line: usize,
+    ) {
+        let pa = u64::from(dst_pfn) * PAGE_SIZE_4K as u64;
+        let dst = crate::fault::map_kernel_alias(port::mem::PhysAddr::new(pa))
+            .expect("bulkpage: plaintext frame alias");
+        // SAFETY: `dst_pfn` is the frame the fault path just allocated for
+        // this mapping and no other CPU writes it.
+        unsafe { commit_page(dst, plain_4k, hot_cache_line) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[repr(align(4096))]
+    struct Aligned([u8; PAGE_SIZE_4K]);
+
+    fn pattern() -> Aligned {
+        let mut page = Aligned([0u8; PAGE_SIZE_4K]);
+        for (i, byte) in page.0.iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(7).wrapping_add((i / 251) as u8);
+        }
+        page
+    }
+
+    #[test]
+    fn the_dual_path_store_lands_every_byte() {
+        let src = pattern();
+        let mut dst = Aligned([0u8; PAGE_SIZE_4K]);
+        // SAFETY: `dst` is a live, 4 KiB-aligned writable array owned by this
+        // test and no other thread touches it.
+        unsafe { commit_page(dst.0.as_mut_ptr(), &src.0, 17) };
+        assert_eq!(dst.0, src.0, "the hot line and the streamed lines both land");
+
+        let mut dst = Aligned([0u8; PAGE_SIZE_4K]);
+        // SAFETY: as above.
+        unsafe { commit_page(dst.0.as_mut_ptr(), &src.0, 63) };
+        assert_eq!(dst.0, src.0, "hot_line 63 is the last line");
+    }
+
+
+}

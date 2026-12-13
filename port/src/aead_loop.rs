@@ -1328,9 +1328,14 @@ impl RekeyPump for ClientSealed {
             }
             let (tag, message) =
                 self.read_rekey_message(&mut **raw_r, &mut session, on_plain)?;
-            packets = session
-                .rekey_step(&mut exchange, Some(RekeyIncoming { tag, message: &message }), NOW)
-                .map_err(|_| "aeadloop: re-key step refused")?;
+            packets = crate::devmnt::on_peer_rekey_marker(
+                &mut session,
+                crate::pager_bridge::DEFAULT_MOUNT_ID,
+                &mut exchange,
+                RekeyIncoming { tag, message: &message },
+                NOW,
+            )
+            .map_err(|_| "aeadloop: re-key step refused")?;
             let mut extra = session
                 .rekey_step(&mut exchange, None, NOW)
                 .map_err(|_| "aeadloop: re-key marker refused")?;

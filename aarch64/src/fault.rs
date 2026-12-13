@@ -97,6 +97,19 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
     };
     let kind = segments.classify(va);
 
+    // DIST-16: a page of a BulkPage-backed segment is sealed wire ciphertext
+    // until this abort.  The pager decrypts it at ChaCha20 counter
+    // 1 + 64 * page_idx through the audited NEON commit routine; an
+    // executable page then gets the ARMv8 icache maintenance sequence.
+    if let Some((pager, _mount_id)) = port::pager_bridge::pager_for(proc.pid, va) {
+        let kind = kind.unwrap_or(SegKind::Text);
+        if let Err(reason) = page_in_bulkpage(&mut proc, pager, va, page_va, kind) {
+            println!("user fault: {reason}");
+            unresolvable(frame, class, far, "bulkpage page-in");
+        }
+        return;
+    }
+
     // A fault on an already-mapped page is a protection/access violation —
     // except the ONE sanctioned case: MEM-15's write-protect dirty
     // promotion for an untouched initialised-data page.  A write to text
@@ -363,6 +376,40 @@ pub(crate) fn page_entry(kind: SegKind) -> Entry {
         SegKind::Text => Entry::ro_user_text(),
         _ => Entry::ro_user_data(),
     }
+}
+
+/// Resolve one abort on a `BulkPage`-backed segment (DIST-16).
+fn page_in_bulkpage(
+    proc: &mut Proc,
+    pager: alloc::sync::Arc<dyn port::pager_bridge::BulkPagePager>,
+    fault_va: usize,
+    page_va: usize,
+    kind: SegKind,
+) -> Result<(), &'static str> {
+    let allocated = crate::swap_arch::alloc_phys_page_for_fault(proc, page_va)?;
+    let dst_pfn = (allocated.addr() / PAGE_SIZE_4K as u64) as u32;
+    let plain_pfn = match pager.resolve(fault_va, dst_pfn) {
+        Ok(port::pager_bridge::FaultResolution::Materialized { plain_pfn })
+        | Ok(port::pager_bridge::FaultResolution::AlreadyResident { plain_pfn }) => plain_pfn,
+        Err(_) => {
+            let _ = pagealloc::deallocate_physpage(allocated);
+            return Err("bulkpage: the sealed frame could not be materialized");
+        }
+    };
+    let pa = PhysAddr::new(u64::from(plain_pfn) * PAGE_SIZE_4K as u64);
+    if plain_pfn != dst_pfn {
+        let _ = pagealloc::deallocate_physpage(allocated);
+    }
+    map_active_user(page_va, page_entry(kind).with_phys_addr(pa))?;
+    if kind == SegKind::Text {
+        crate::aead_fault::sync_icache_user(page_va, PAGE_SIZE_4K);
+    }
+    mark_page_in(kind, page_va);
+    if let Err(reason) = record_mapping(proc, page_va, pa, kind) {
+        let _ = map_active_user(page_va, Entry::empty());
+        return Err(reason);
+    }
+    Ok(())
 }
 
 /// A page-in's evidence marker (exec-profile proof of demand paging).

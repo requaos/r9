@@ -35,6 +35,8 @@ mod uart16550;
 #[allow(dead_code)]
 mod exec;
 #[allow(dead_code)]
+#[allow(dead_code)]
+mod aead_fault;
 mod fpu;
 #[allow(dead_code)]
 mod proc;
@@ -474,6 +476,34 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
             "fpu: kernel-SIMD selftest ok (user state parked and restored across the section; xor_fold16 {sum:#034x})"
         ),
         Err(why) => panic!("fpu: kernel-SIMD selftest FAILED: {why}"),
+    }
+
+    // DIST-16: the sealed-frame demand pager on two real kernel frames —
+    // stage two sealed BulkPage pages, fault one (ChaCha20 counter 1 + 64i,
+    // dual-path store, SIMD scrub), then drain the other under its retiring
+    // generation.  A failure halts the boot by name.
+    #[cfg(dev_exec)]
+    {
+        let c0 = crate::pagealloc::allocate_physpage()
+            .expect("bulkpage: no frame for the pager self-test");
+        let c1 = crate::pagealloc::allocate_physpage()
+            .expect("bulkpage: no frame for the pager self-test");
+        let plain = crate::pagealloc::allocate_physpage()
+            .expect("bulkpage: no frame for the pager self-test");
+        let pfn = |pa: port::mem::PhysAddr| (pa.addr() / port::mem::PAGE_SIZE_4K as u64) as u32;
+        match port::pager_bridge::selftest(
+            &crate::aead_fault::KernelFrames,
+            [pfn(c0), pfn(c1)],
+            pfn(plain),
+        ) {
+            Ok((faults, drained)) => println!(
+                "mesh: bulkpage pager selftest ok faults={faults} drained={drained}"
+            ),
+            Err(why) => panic!("mesh: bulkpage pager selftest FAILED: {why}"),
+        }
+        let _ = crate::pagealloc::deallocate_physpage(c0);
+        let _ = crate::pagealloc::deallocate_physpage(c1);
+        let _ = crate::pagealloc::deallocate_physpage(plain);
     }
 
     // MEM-17: register the kernel-SIMD bracket, enable AVX2 only when the

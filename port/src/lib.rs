@@ -67,6 +67,11 @@ pub mod devip;
 pub mod devip_waker;
 #[forbid(unsafe_code)]
 pub mod devmnt;
+// pager_bridge (06-14, DIST-16): the safe join between verified BulkPage
+// ciphertext frames, the ds/ sealed-frame table, the per-arch fault commit
+// routine and the retiring-generation rekey drain.  Zero unsafe.
+#[forbid(unsafe_code)]
+pub mod pager_bridge;
 #[forbid(unsafe_code)]
 pub mod devpipe;
 #[forbid(unsafe_code)]
