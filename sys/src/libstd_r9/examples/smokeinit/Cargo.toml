@@ -1,0 +1,19 @@
+[package]
+name = "smokeinit"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone workspace: `cargo xtask std --program smokeinit` builds the
+# aarch64 smoke initrd's `/init`, and host tests run here.
+[workspace]
+
+[[bin]]
+name = "smokeinit"
+path = "src/main.rs"
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"
