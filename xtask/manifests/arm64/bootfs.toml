@@ -93,8 +93,9 @@ from = "target/std/aarch64/clitest.elf"
 
 [[file]]
 path = "/arm64/bin/cp"
-source = "harvey"
-from = "arm64/bin/cp"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/cp"
 mode = "0755"
 
 [[file]]
@@ -105,14 +106,16 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/date"
-source = "harvey"
-from = "arm64/bin/date"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/date"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/dd"
-source = "harvey"
-from = "arm64/bin/dd"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/dd"
 mode = "0755"
 
 # Plan 11-03 (CLI-05): Harvey's echo replaced by the Rust one — the core
@@ -138,8 +141,9 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/grep"
-source = "harvey"
-from = "arm64/bin/grep"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/grep"
 mode = "0755"
 
 [[file]]
@@ -171,50 +175,58 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hbasename"
-source = "harvey"
-from = "arm64/bin/basename"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/basename"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hbc"
-source = "harvey"
-from = "arm64/bin/bc"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/bc"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hcal"
-source = "harvey"
-from = "arm64/bin/cal"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/cal"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hcat"
-source = "harvey"
-from = "arm64/bin/cat"
+source = "rust"
+from = "target/std/aarch64/cat.elf"
+replaces = "arm64/bin/cat"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hchmod"
-source = "harvey"
-from = "arm64/bin/chmod"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/chmod"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hcmp"
-source = "harvey"
-from = "arm64/bin/cmp"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/cmp"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hcomm"
-source = "harvey"
-from = "arm64/bin/comm"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/comm"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hcp"
-source = "harvey"
-from = "arm64/bin/cp"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/cp"
 mode = "0755"
 
 [[file]]
@@ -225,20 +237,23 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hdate"
-source = "harvey"
-from = "arm64/bin/date"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/date"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hdc"
-source = "harvey"
-from = "arm64/bin/dc"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/dc"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hdd"
-source = "harvey"
-from = "arm64/bin/dd"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/dd"
 mode = "0755"
 
 [[file]]
@@ -249,14 +264,16 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hdu"
-source = "harvey"
-from = "arm64/bin/du"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/du"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hecho"
-source = "harvey"
-from = "arm64/bin/echo"
+source = "rust"
+from = "target/std/aarch64/echo.elf"
+replaces = "arm64/bin/echo"
 mode = "0755"
 
 [[file]]
@@ -275,14 +292,16 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hfmt"
-source = "harvey"
-from = "arm64/bin/fmt"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/fmt"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hgrep"
-source = "harvey"
-from = "arm64/bin/grep"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/grep"
 mode = "0755"
 
 # Phase 12 (RETIRE-02): Harvey's ipconfig replaced by nettools;
@@ -296,8 +315,9 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hjoin"
-source = "harvey"
-from = "arm64/bin/join"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/join"
 mode = "0755"
 
 [[file]]
@@ -314,14 +334,16 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hls"
-source = "harvey"
-from = "arm64/bin/ls"
+source = "rust"
+from = "target/std/aarch64/ls.elf"
+replaces = "arm64/bin/ls"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hmd5sum"
-source = "harvey"
-from = "arm64/bin/md5sum"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/md5sum"
 mode = "0755"
 
 [[file]]
@@ -332,14 +354,16 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hmkdir"
-source = "harvey"
-from = "arm64/bin/mkdir"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/mkdir"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hmv"
-source = "harvey"
-from = "arm64/bin/mv"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/mv"
 mode = "0755"
 
 [[file]]
@@ -350,38 +374,44 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hpr"
-source = "harvey"
-from = "arm64/bin/pr"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/pr"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hps"
-source = "harvey"
-from = "arm64/bin/ps"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/ps"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hrc"
-source = "harvey"
-from = "arm64/bin/rc"
+source = "rust"
+from = "target/std/aarch64/rc.elf"
+replaces = "arm64/bin/rc"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hread"
-source = "harvey"
-from = "arm64/bin/read"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/read"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hrm"
-source = "harvey"
-from = "arm64/bin/rm"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/rm"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hsed"
-source = "harvey"
-from = "arm64/bin/sed"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/sed"
 mode = "0755"
 
 # Phase 12 (RETIRE-02): Harvey's seq/sort replaced by coreutils under
@@ -395,14 +425,16 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hsha1sum"
-source = "harvey"
-from = "arm64/bin/sha1sum"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/sha1sum"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hsleep"
-source = "harvey"
-from = "arm64/bin/sleep"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/sleep"
 mode = "0755"
 
 [[file]]
@@ -414,26 +446,30 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hsplit"
-source = "harvey"
-from = "arm64/bin/split"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/split"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hstrings"
-source = "harvey"
-from = "arm64/bin/strings"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/strings"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hsum"
-source = "harvey"
-from = "arm64/bin/sum"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/sum"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/htail"
-source = "harvey"
-from = "arm64/bin/tail"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/tail"
 mode = "0755"
 
 [[file]]
@@ -450,56 +486,65 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/htee"
-source = "harvey"
-from = "arm64/bin/tee"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/tee"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/htest"
-source = "harvey"
-from = "arm64/bin/test"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/test"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/htime"
-source = "harvey"
-from = "arm64/bin/time"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/time"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/htouch"
-source = "harvey"
-from = "arm64/bin/touch"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/touch"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/htr"
-source = "harvey"
-from = "arm64/bin/tr"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/tr"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/huniq"
-source = "harvey"
-from = "arm64/bin/uniq"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/uniq"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hunits"
-source = "harvey"
-from = "arm64/bin/units"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/units"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hwc"
-source = "harvey"
-from = "arm64/bin/wc"
+source = "rust"
+from = "target/std/aarch64/wc.elf"
+replaces = "arm64/bin/wc"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hxd"
-source = "harvey"
-from = "arm64/bin/xd"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/xd"
 mode = "0755"
 
 [[file]]
@@ -551,14 +596,16 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/mkdir"
-source = "harvey"
-from = "arm64/bin/mkdir"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/mkdir"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/mv"
-source = "harvey"
-from = "arm64/bin/mv"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/mv"
 mode = "0755"
 
 [[file]]
@@ -608,14 +655,16 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/rm"
-source = "harvey"
-from = "arm64/bin/rm"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/rm"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/sed"
-source = "harvey"
-from = "arm64/bin/sed"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/sed"
 mode = "0755"
 
 [[file]]
@@ -644,8 +693,9 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/test"
-source = "harvey"
-from = "arm64/bin/test"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/test"
 mode = "0755"
 
 # Phase 12 (RETIRE-02): Harvey's init replaced by the Rust one.
