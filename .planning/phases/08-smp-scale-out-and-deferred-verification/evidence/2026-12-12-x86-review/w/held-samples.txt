@@ -1,0 +1,72 @@
+# sample 1 of 8 (the drain running; about a second apart; " <- " joins the nearest kernel return addresses)
+ptid 1 ring 0 cr3 0xfaa6000 pc 0xffffffff80246a40 x86_64::smp::current_cpu_id sp 0xffffffff8765fd08 | 
+ptid 2 ring 0 cr3 0x61c000 pc 0xffffffff80246a41 x86_64::smp::current_cpu_id + 1 sp 0xffffffff8156fd40 |  <- <port::mcslock::MCSLock>::lock + 122 <-  in section .bss <-  in section .bss
+ptid 3 ring 0 cr3 0xfaef000 pc 0xffffffff8024569a <x86_64::platform::q35::devcons::Uart16550 as port::console::Uart>::putb + 10 sp 0xffffffff815afac0 |  <- <port::console::Locked as core::fmt::Write>::write_str + 107 <-  in section .bss <-  in section .bss
+ptid 4 ring 0 cr3 0x61c000 pc 0xffffffff80246a41 x86_64::smp::current_cpu_id + 1 sp 0xffffffff815efd40 |  <- <port::mcslock::MCSLock>::lock + 122 <-  in section .bss <-  in section .bss
+ptid 5 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff8162fd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 6 ring 0 cr3 0x61c000 pc 0xffffffff80246a41 x86_64::smp::current_cpu_id + 1 sp 0xffffffff8166fd40 |  <- <port::mcslock::MCSLock>::lock + 122 <-  in section .bss <-  in section .bss
+ptid 7 ring 0 cr3 0x61c000 pc 0xffffffff802d5906 <port::mcslock::MCSLock>::lock + 86 sp 0xffffffff816afd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 1203 <- No symbol matches 0xffffffff80607850.
+ptid 8 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff816efd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 1203 <- No symbol matches 0xffffffff80607850.
+# sample 2 of 8 (the drain running; about a second apart; " <- " joins the nearest kernel return addresses)
+ptid 1 ring 0 cr3 0xfb53000 pc 0xffffffff8024569a <x86_64::platform::q35::devcons::Uart16550 as port::console::Uart>::putb + 10 sp 0xffffff000011fb00 | <port::console::Locked as core::fmt::Write>::write_str + 107 <- No symbol matches 0xffffffff80605a73. <- No symbol matches 0xffffffff80605a72. <- <u64 as core::fmt::Display>::fmt + 77
+ptid 2 ring 0 cr3 0x61c000 pc 0xffffffff802d5906 <port::mcslock::MCSLock>::lock + 86 sp 0xffffffff8156fd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 3 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff815afd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 4 ring 0 cr3 0x61c000 pc 0xffffffff802d5906 <port::mcslock::MCSLock>::lock + 86 sp 0xffffffff815efd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 5 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff8162fd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 6 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff8166fd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 7 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff816afd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 1203 <- No symbol matches 0xffffffff80607850.
+ptid 8 ring 0 cr3 0x61c000 pc 0xffffffff80246a40 x86_64::smp::current_cpu_id sp 0xffffffff816efd48 | <port::mcslock::MCSLock>::lock + 122 <-  <-  in section .bss <- x86_64::proc::sched_loop + 1203
+# sample 3 of 8 (the drain running; about a second apart; " <- " joins the nearest kernel return addresses)
+ptid 1 ring 0 cr3 0x61c000 pc 0xffffffff802d5928 <port::mcslock::MCSLock>::lock + 120 sp 0xffffff000011fd90 | x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850. <-  <- <u64 as core::fmt::Display>::fmt
+ptid 2 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff8156fd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 3 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff815afd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 4 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff815efd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 5 ring 0 cr3 0xfe4f000 pc 0xffffffff8024569a <x86_64::platform::q35::devcons::Uart16550 as port::console::Uart>::putb + 10 sp 0xffffffff8162fb00 |  <- <port::console::Locked as core::fmt::Write>::write_str + 107 <- No symbol matches 0xffffffff80605a72. <-  in section .bss
+ptid 6 ring 0 cr3 0x61c000 pc 0xffffffff80246a40 x86_64::smp::current_cpu_id sp 0xffffffff8166fd48 | <port::mcslock::MCSLock>::lock + 122 <-  <-  in section .bss <- x86_64::proc::sched_loop + 1203
+ptid 7 ring 0 cr3 0x61c000 pc 0xffffffff802d5900 <port::mcslock::MCSLock>::lock + 80 sp 0xffffffff816afd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 1203 <- No symbol matches 0xffffffff80607850.
+ptid 8 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff816efd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 1203 <- No symbol matches 0xffffffff80607850.
+# sample 4 of 8 (the drain running; about a second apart; " <- " joins the nearest kernel return addresses)
+ptid 1 ring 0 cr3 0x61c000 pc 0xffffffff802d591a <port::mcslock::MCSLock>::lock + 106 sp 0xffffff000011fd90 | x86_64::proc::sched_loop + 1203 <- No symbol matches 0xffffffff80607850. <-  <- <u64 as core::fmt::Display>::fmt
+ptid 2 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff8156fd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 3 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff815afd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 4 ring 0 cr3 0x61c000 pc 0xffffffff80246a41 x86_64::smp::current_cpu_id + 1 sp 0xffffffff815efd40 |  <- <port::mcslock::MCSLock>::lock + 122 <-  in section .bss <-  in section .bss
+ptid 5 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff8162fd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 6 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff8166fd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 1203 <- No symbol matches 0xffffffff80607850.
+ptid 7 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff816afd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 1203 <- No symbol matches 0xffffffff80607850.
+ptid 8 ring 0 cr3 0xfb52000 pc 0xffffffff8024569a <x86_64::platform::q35::devcons::Uart16550 as port::console::Uart>::putb + 10 sp 0xffffffff816efb00 |  <- <port::console::Locked as core::fmt::Write>::write_str + 107 <- No symbol matches 0xffffffff80605a72. <-  in section .bss
+# sample 5 of 8 (the drain running; about a second apart; " <- " joins the nearest kernel return addresses)
+ptid 1 ring 0 cr3 0xfaa6000 pc 0xffffffff802d5906 <port::mcslock::MCSLock>::lock + 86 sp 0xffffffff8765fd10 | 
+ptid 2 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff8156fd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 1203 <- No symbol matches 0xffffffff80607850.
+ptid 3 ring 0 cr3 0xfaef000 pc 0xffffffff8024569a <x86_64::platform::q35::devcons::Uart16550 as port::console::Uart>::putb + 10 sp 0xffffffff815afb00 |  <- <port::console::Locked as core::fmt::Write>::write_str + 107 <- No symbol matches 0xffffffff80605a72. <-  in section .bss
+ptid 4 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff815efd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 5 ring 0 cr3 0x61c000 pc 0xffffffff80246a41 x86_64::smp::current_cpu_id + 1 sp 0xffffffff8162fd40 |  <- <port::mcslock::MCSLock>::lock + 122 <-  in section .bss <-  in section .bss
+ptid 6 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff8166fd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 7 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff816afd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 8 ring 0 cr3 0x61c000 pc 0xffffffff80246a44 x86_64::smp::current_cpu_id + 4 sp 0xffffffff816efd40 |  <- <port::mcslock::MCSLock>::lock + 122 <-  in section .bss <-  in section .bss
+# sample 6 of 8 (the drain running; about a second apart; " <- " joins the nearest kernel return addresses)
+ptid 1 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffff000011fd90 | x86_64::proc::sched_loop + 1203 <- No symbol matches 0xffffffff80607850. <-  <- <u64 as core::fmt::Display>::fmt
+ptid 2 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff8156fd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 3 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff815afd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 1203 <- No symbol matches 0xffffffff80607850.
+ptid 4 ring 0 cr3 0xfa97000 pc 0xffffffff8024569a <x86_64::platform::q35::devcons::Uart16550 as port::console::Uart>::putb + 10 sp 0xffffffff815efb00 |  <- <port::console::Locked as core::fmt::Write>::write_str + 107 <- No symbol matches 0xffffffff80605a72. <-  in section .bss
+ptid 5 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff8162fd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 6 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff8166fd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 7 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff816afd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 1203 <- No symbol matches 0xffffffff80607850.
+ptid 8 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff816efd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+# sample 7 of 8 (the drain running; about a second apart; " <- " joins the nearest kernel return addresses)
+ptid 1 ring 0 cr3 0xfb53000 pc 0xffffffff802d593b <port::mcslock::MCSLock>::lock + 139 sp 0xffffffff8764fd10 | 
+ptid 2 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff8156fd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 1203 <- No symbol matches 0xffffffff80607850.
+ptid 3 ring 0 cr3 0x61c000 pc 0xffffffff802d5906 <port::mcslock::MCSLock>::lock + 86 sp 0xffffffff815afd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 4 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff815efd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 5 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff8162fd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 6 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff8166fd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 7 ring 0 cr3 0xf8d8000 pc 0xffffffff8024569a <x86_64::platform::q35::devcons::Uart16550 as port::console::Uart>::putb + 10 sp 0xffffffff816afb00 |  <- <port::console::Locked as core::fmt::Write>::write_str + 107 <- No symbol matches 0xffffffff80605a72. <-  in section .bss
+ptid 8 ring 0 cr3 0x61c000 pc 0xffffffff802d5900 <port::mcslock::MCSLock>::lock + 80 sp 0xffffffff816efd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 1203 <- No symbol matches 0xffffffff80607850.
+# sample 8 of 8 (the drain running; about a second apart; " <- " joins the nearest kernel return addresses)
+ptid 1 ring 0 cr3 0xfb53000 pc 0xffffffff8024569a <x86_64::platform::q35::devcons::Uart16550 as port::console::Uart>::putb + 10 sp 0xffffff000011fb40 | <port::console::Locked as core::fmt::Write>::write_str + 107 <- No symbol matches 0xffffffff80605a79. <- No symbol matches 0xffffffff80605a78. <- No symbol matches 0xffffffff80605a77.
+ptid 2 ring 0 cr3 0x61c000 pc 0xffffffff802d5906 <port::mcslock::MCSLock>::lock + 86 sp 0xffffffff8156fd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 1203 <- No symbol matches 0xffffffff80607850.
+ptid 3 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff815afd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 4 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff815efd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 5 ring 0 cr3 0x61c000 pc 0xffffffff802d592a <port::mcslock::MCSLock>::lock + 122 sp 0xffffffff8162fd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 6 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff8166fd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 272 <- No symbol matches 0xffffffff80607850.
+ptid 7 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff816afd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 1203 <- No symbol matches 0xffffffff80607850.
+ptid 8 ring 0 cr3 0x61c000 pc 0xffffffff802d5902 <port::mcslock::MCSLock>::lock + 82 sp 0xffffffff816efd50 |  <-  in section .bss <- x86_64::proc::sched_loop + 1203 <- No symbol matches 0xffffffff80607850.

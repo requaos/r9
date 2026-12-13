@@ -1,0 +1,15 @@
+# tcpblast as the pinned Harvey tree builds it (build/x86_64/out/tcpblast, a Plan 9 amd64 executable: 40 bytes of
+# header, its text loaded at 0x200000), disassembled with objdump -b binary --adjust-vma=0x200000 around the two
+# user pcs the held guest's frozen frames carry.  Each stub is: spill the stack slot, load the syscall
+# number into rbp, syscall, ret.  The kernel's table (x86_64/src/syscall.rs at b300bc56): 50 is PREAD, 51 PWRITE.
+  204267:	48 89 6c 24 08       	mov    QWORD PTR [rsp+0x8],rbp
+  20426c:	48 c7 c5 33 00 00 00 	mov    rbp,0x33
+  204273:	0f 05                	syscall
+  204275:	c3                   	ret
+  204276:	48 89 6c 24 08       	mov    QWORD PTR [rsp+0x8],rbp
+  20427b:	48 c7 c5 32 00 00 00 	mov    rbp,0x32
+  204282:	0f 05                	syscall
+  204284:	c3                   	ret
+--- the kernel's numbers:
+96:const PREAD: u64 = 50;
+97:const PWRITE: u64 = 51;

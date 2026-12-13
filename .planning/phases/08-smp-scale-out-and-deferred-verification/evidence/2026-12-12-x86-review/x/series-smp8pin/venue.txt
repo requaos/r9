@@ -1,0 +1,14 @@
+date:       2026-12-12T19:33:36-05:00
+tree:       /home/req/code/r9/target/ap-debug/wt-smp10
+commit:     b812b5a309ffa44ecb1b9396facb8618499c1f73 (fix(gates): the x86_64 two-guest and legacy gates name the NIC the ker)
+kernel:     /nix/store/4lrnv93p8f1yfd350v94nzipy8qmlm9f-r9-kernel-x64-b812b5a
+kernel sha: e50dc646e5df4bd633fb38282b817789e5e713347d024e6bdacd0519b55ada41
+app:        /nix/store/pg08f8l4xn2y6jl010zyf2hqi37br3fp-boot-r9-stress-x64/bin/boot-r9-stress-x64
+host:       Linux 7.4.0-rc6 qemu 11.1.2 nproc 16
+load:        6.33, 7.82, 8.73
+shape:      -smp 8, rounds=1 burstn=8 burstrounds=512, KVM, tap, unpinned; runs=8, the leg does not stop at a failure
+driver:     /home/req/code/r9/target/ap-debug/review-1212/x/stress-r9-smp-hold.expect sha256=e8df4162666aa05afdb9163f11093c820beed9a523c60c6ce0c2bf56fee0486b
+            (the HOLD copy of stress-r9-smp.expect: the count from R9_SMP; burst budget R9_BURST_BUDGET=120 s; the first stage timeout holds the guest until /home/req/code/r9/target/ap-debug/review-1212/x/series-smp8pin/go exists)
+stub:       none
+start:      2026-12-12T19:33:36-05:00
+end:        2026-12-12T19:41:31-05:00

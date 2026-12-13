@@ -1,0 +1,2 @@
+run	rc	secs	verdict	note
+001	1	2722	OTHER	Boot failed: could not read the boot disk

@@ -1,0 +1,7 @@
+# payload bytes per second on the wire of the committed-shape leg's -smp 8 run 001, every second that carried more than 100000 bytes (records/pcapread.py, 1 s buckets)
+       3 s   guest->host     278528   host->guest     264192
+       4 s   guest->host   12621824   host->guest   12591104
+       5 s   guest->host    4662708   host->guest    4636672
+    2703 s   guest->host    6779468   host->guest    6705152
+    2704 s   guest->host   16618344   host->guest   16621568
+    2705 s   guest->host    4133452   host->guest    4124672

@@ -1,0 +1,26 @@
+# The frozen frames of the held guest (the diagnostic leg's run 002, read at
+# 18:44 through the gdb stub by held/dbg12.py).  A TRANSCRIPT: the script
+# printed this table to the terminal and it is copied here unchanged; the
+# guest was released afterwards, so it cannot be printed again.  Each line is
+# one process's saved user frame (the kernel's Ureg at syscall entry): pc is
+# the user instruction the syscall returns to, ax the value the kernel put
+# there (the syscall's result, once it has returned), the next three columns
+# are user registers as saved (the 9 ABI passes arguments on the stack, so
+# they are NOT arguments), then the user sp.  The frame addresses are those
+# the second held read (held-read-2.txt) printed.
+pid   pc         ax(return)   di(arg0 fd)  si(arg1 buf)  dx(arg2 n)   sp
+1     0x207646   0            4225732       0x406f68      4229304      0x7fffffffdbe0
+4     0x20d6a1   41e3b0       0             0x0           0            0x7fffffffdd90
+5     0x267d60   7fffffffbb20 0             0x7fffffffbb20 296          0x7fffffffbaa8
+6     0x267d8b   0            18446744073709551615 0x4           140737488337648 0x7fffffffb958
+18    0x204275   17           4222773       0x7fffffffddc0 140737488346560 0x7fffffffdc40
+22    0x204284   800          4222773       0x7fffffffddc0 2048         0x7fffffffde18
+26    0x204284   800          4222773       0x7fffffffddc0 20480        0x7fffffffde18
+30    0x204284   800          4222773       0x7fffffffddc0 20480        0x7fffffffde18
+34    0x204284   800          4222773       0x7fffffffddc0 14336        0x7fffffffde18
+38    0x204284   800          4222773       0x7fffffffddc0 6144        0x7fffffffde18
+42    0x204275   8000         4222773       0x7fffffffddc0 0            0x7fffffffde18
+46    0x204275   8000         4222773       0x7fffffffddc0 0            0x7fffffffde18
+47    0x267d60   7fffffffae00 0             0x7fffffffae00 296          0x7fffffffad88
+48    0x267d4b    0            64            0x7ffeff000000 140737488335984 0x7fffffffb350
+49    0x267d4b    0            0             0x7ffeff000000 140737488335056 0x7fffffffafe0

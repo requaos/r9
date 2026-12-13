@@ -1,0 +1,293 @@
+====================================================================================================
+boot-r9-mesh-three-vm-vde-a64  — 2262 log lines; failed step: aarch64 three-host mesh — vde_switch L2, A exports, B and C mount/exec (explicit TCG)
+   UNKNOWN STEP | warning: field `frame_len` is never read
+   UNKNOWN STEP | warning: field `frame_len` is never read
+   UNKNOWN STEP | warning: fields `dst_mac` and `frame_len` are never read
+   UNKNOWN STEP | warning: fields `src_mac`, `dst_mac`, and `frame_len` are never read
+   UNKNOWN STEP |    Compiling panic_abort v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_abort)
+   UNKNOWN STEP |    Compiling panic_unwind v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_unwind)
+   UNKNOWN STEP | warning: constant `SEQ_INC` is never used
+   UNKNOWN STEP |    Compiling panic_abort v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_abort)
+   UNKNOWN STEP |    Compiling panic_unwind v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_unwind)
+   UNKNOWN STEP | warning: constant `SEQ_INC` is never used
+   UNKNOWN STEP | error: Node B never announced its chain export
+   UNKNOWN STEP | ##[error]Process completed with exit code 1.
+   -- the last lines --
+   UNKNOWN STEP | Cleaning up orphan processes
+   UNKNOWN STEP | ##[warning]Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@11d5960a326750d5838078e36cf38b85af677262. For more information see: https://gi
+====================================================================================================
+boot-r9-mesh-three-vm-vde-star-a64  — 2263 log lines; failed step: aarch64 concurrent mesh — vde_switch L2, B and C mount A together (explicit TCG)
+   UNKNOWN STEP | warning: field `frame_len` is never read
+   UNKNOWN STEP | warning: field `frame_len` is never read
+   UNKNOWN STEP | warning: fields `dst_mac` and `frame_len` are never read
+   UNKNOWN STEP | warning: fields `src_mac`, `dst_mac`, and `frame_len` are never read
+   UNKNOWN STEP |    Compiling panic_abort v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_abort)
+   UNKNOWN STEP |    Compiling panic_unwind v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_unwind)
+   UNKNOWN STEP | warning: constant `SEQ_INC` is never used
+   UNKNOWN STEP |    Compiling panic_abort v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_abort)
+   UNKNOWN STEP |    Compiling panic_unwind v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_unwind)
+   UNKNOWN STEP | warning: constant `SEQ_INC` is never used
+   UNKNOWN STEP | error: mesh-three-vm-vde-star-a64: Node B failed (capture: /home/runner/work/r9/r9/target/gates/mesh-three-vm-vde-star-a64/node-b.log, driver: /home/runner/work/r9/r9/target/gates/mesh-three-vm-vde-star-a64/node-b.o
+   UNKNOWN STEP | ##[error]Process completed with exit code 1.
+   -- the last lines --
+   UNKNOWN STEP | Cleaning up orphan processes
+   UNKNOWN STEP | ##[warning]Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@11d5960a326750d5838078e36cf38b85af677262. For more information see: https://gi
+====================================================================================================
+boot-r9-mesh-two-vm-stream-a64  — 2261 log lines; failed step: aarch64 certified two-guest mesh — QEMU stream L2, factotum Noise, sealed mount, remote exec (explicit TCG)
+   UNKNOWN STEP | warning: field `frame_len` is never read
+   UNKNOWN STEP | warning: field `frame_len` is never read
+   UNKNOWN STEP | warning: fields `dst_mac` and `frame_len` are never read
+   UNKNOWN STEP | warning: fields `src_mac`, `dst_mac`, and `frame_len` are never read
+   UNKNOWN STEP |    Compiling panic_abort v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_abort)
+   UNKNOWN STEP |    Compiling panic_unwind v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_unwind)
+   UNKNOWN STEP | warning: constant `SEQ_INC` is never used
+   UNKNOWN STEP |    Compiling panic_abort v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_abort)
+   UNKNOWN STEP |    Compiling panic_unwind v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_unwind)
+   UNKNOWN STEP | warning: constant `SEQ_INC` is never used
+   UNKNOWN STEP | error: mesh-two-vm-stream-a64: Node B failed (capture: /home/runner/work/r9/r9/target/gates/mesh-two-vm-stream-a64/node-b.log, driver: /home/runner/work/r9/r9/target/gates/mesh-two-vm-stream-a64/node-b.out)
+   UNKNOWN STEP | ##[error]Process completed with exit code 1.
+   -- the last lines --
+   UNKNOWN STEP | Cleaning up orphan processes
+   UNKNOWN STEP | ##[warning]Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@11d5960a326750d5838078e36cf38b85af677262. For more information see: https://gi
+====================================================================================================
+boot-r9-mesh-two-vm-stream-rekey-a64  — 2261 log lines; failed step: aarch64 certified two-guest mesh — live in-band re-key at threshold 8, mount/exec continues (explicit TCG)
+   UNKNOWN STEP | warning: field `frame_len` is never read
+   UNKNOWN STEP | warning: field `frame_len` is never read
+   UNKNOWN STEP | warning: fields `dst_mac` and `frame_len` are never read
+   UNKNOWN STEP | warning: fields `src_mac`, `dst_mac`, and `frame_len` are never read
+   UNKNOWN STEP |    Compiling panic_abort v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_abort)
+   UNKNOWN STEP |    Compiling panic_unwind v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_unwind)
+   UNKNOWN STEP | warning: constant `SEQ_INC` is never used
+   UNKNOWN STEP |    Compiling panic_abort v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_abort)
+   UNKNOWN STEP |    Compiling panic_unwind v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_unwind)
+   UNKNOWN STEP | warning: constant `SEQ_INC` is never used
+   UNKNOWN STEP | error: mesh-two-vm-stream-rekey-a64: Node B failed (capture: /home/runner/work/r9/r9/target/gates/mesh-two-vm-stream-rekey-a64/node-b.log, driver: /home/runner/work/r9/r9/target/gates/mesh-two-vm-stream-rekey-a64/no
+   UNKNOWN STEP | ##[error]Process completed with exit code 1.
+   -- the last lines --
+   UNKNOWN STEP | Cleaning up orphan processes
+   UNKNOWN STEP | ##[warning]Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@11d5960a326750d5838078e36cf38b85af677262. For more information see: https://gi
+====================================================================================================
+boot-r9-net-smoke  — 17416 log lines; failed step: composed aarch64 net smoke
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | netip: FAIL selftab
+   UNKNOWN STEP | smoke-r9-net: a fixture printed netip: FAIL — aborting (the failing stage is named on the wire)
+   UNKNOWN STEP | error: composed net smoke FAILED (the driver named the stage on stderr; capture: /home/runner/work/r9/r9/target/gates/smoke-r9-net/smoke-r9-net.log)
+   UNKNOWN STEP | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-net-smoke-heap-growth-x64  — 3006 log lines; failed step: x64 net gate, the kernel heap growing (explicit TCG)
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | smoke-r9-net-x64: TIMEOUT at stage: udp-echo
+   UNKNOWN STEP | error: composed net gate FAILED (the driver named the stage on stderr; capture: /home/runner/work/r9/r9/target/gates/net-smoke-heap-growth-x64/smoke-r9-net.log)
+   UNKNOWN STEP | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-net-smoke-high-bar-x64  — 2754 log lines; failed step: x64 net gate, the NIC's BAR at 6 GiB (explicit TCG)
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | smoke-r9-net-x64: TIMEOUT at stage: udp-echo
+   UNKNOWN STEP | error: composed net gate FAILED (the driver named the stage on stderr; capture: /home/runner/work/r9/r9/target/gates/net-smoke-high-bar-x64/smoke-r9-net.log)
+   UNKNOWN STEP | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-net-smoke-high-frames-x64  — 2818 log lines; failed step: x64 net gate, 8G guest, every frame above 4 GiB (explicit TCG)
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | smoke-r9-net-x64: TIMEOUT at stage: udp-echo
+   UNKNOWN STEP | error: composed net gate FAILED (the driver named the stage on stderr; capture: /home/runner/work/r9/r9/target/gates/net-smoke-high-frames-x64/smoke-r9-net.log)
+   UNKNOWN STEP | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-net-smoke-iommu-x64  — 2906 log lines; failed step: x64 net gate behind qemu's Intel IOMMU (explicit TCG)
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | smoke-r9-net-x64: TIMEOUT at stage: udp-echo
+   UNKNOWN STEP | error: composed net gate FAILED (the driver named the stage on stderr; capture: /home/runner/work/r9/r9/target/gates/net-smoke-iommu-x64/smoke-r9-net.log)
+   UNKNOWN STEP | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-net-smoke-uefi-x64  — 2926 log lines; failed step: x64 net gate under OVMF (explicit TCG)
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | smoke-r9-net-x64: TIMEOUT at stage: udp-echo
+   UNKNOWN STEP | error: composed net gate FAILED (the driver named the stage on stderr; capture: /home/runner/work/r9/r9/target/gates/net-smoke-uefi-x64/smoke-r9-net.log)
+   UNKNOWN STEP | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-net-smoke-x64  — 2706 log lines; failed step: x64 composed net gate (explicit TCG)
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | smoke-r9-net-x64: TIMEOUT at stage: udp-echo
+   UNKNOWN STEP | error: composed net gate FAILED (the driver named the stage on stderr; capture: /home/runner/work/r9/r9/target/gates/smoke-r9-net-x64/smoke-r9-net.log)
+   UNKNOWN STEP | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-sd  — 15250 log lines; failed step: composed aarch64 storage gate — `#S` over one pair of disks twice, through the shell
+   UNKNOWN STEP | warning: field `frame_len` is never read
+   UNKNOWN STEP | warning: field `frame_len` is never read
+   UNKNOWN STEP | warning: fields `dst_mac` and `frame_len` are never read
+   UNKNOWN STEP | warning: fields `src_mac`, `dst_mac`, and `frame_len` are never read
+   UNKNOWN STEP |    Compiling panic_abort v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_abort)
+   UNKNOWN STEP |    Compiling panic_unwind v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_unwind)
+   UNKNOWN STEP | warning: constant `SEQ_INC` is never used
+   UNKNOWN STEP |    Compiling panic_abort v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_abort)
+   UNKNOWN STEP |    Compiling panic_unwind v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_unwind)
+   UNKNOWN STEP | warning: constant `SEQ_INC` is never used
+   UNKNOWN STEP | sd-r9: FAIL (tree) — timed out
+   UNKNOWN STEP | error: sd-r9 FAILED at boot 1 (capture: /home/runner/work/r9/r9/target/gates/sd-r9/sd-r9-boot1.log, run directory: /home/runner/work/r9/r9/target/gates/sd-r9/run.fxm16m)
+   UNKNOWN STEP | ##[error]Process completed with exit code 1.
+   -- the last lines --
+   UNKNOWN STEP | ##[warning]Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@11d5960a326750d5838078e36cf38b85af677262. For more information see: https://gi
+====================================================================================================
+boot-r9-sd-high-frames-x64  — 2744 log lines; failed step: x64 storage gate, 8G guest, every frame and both BARs above 4 GiB (explicit TCG)
+   UNKNOWN STEP |    Compiling panic_abort v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_abort)
+   UNKNOWN STEP |    Compiling panic_unwind v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_unwind)
+   UNKNOWN STEP | warning: constant `SEQ_INC` is never used
+   UNKNOWN STEP | warning: constant `SEQ_INC` is never used
+   UNKNOWN STEP | warning: constant `SEQ_INC` is never used
+   UNKNOWN STEP | sdtest: FAIL #S/sdF0: write 2097152 bytes at 2097152, the one-call bound: 262144 came back, wanted 2097152
+   UNKNOWN STEP | sdtest: FAIL #S/sdF0: write 3145728 bytes at 4194304, clipped at the one-call bound: 262144 came back, wanted 2097152
+   UNKNOWN STEP | sdtest: FAIL #S/sdF0: write 3145728 bytes at 66060288, clipped at the disk's end: 262144 came back, wanted 1048576
+   UNKNOWN STEP | sdtest: FAIL #S/sdF0: the first 8 MiB read back against the model: byte 0x00 at 2359296, wanted 0x33
+   UNKNOWN STEP | sdtest: FAIL #S/sdF0: the last mebibyte and the page before it: byte 0x00 at 66322432, wanted 0x45
+   UNKNOWN STEP | sdtest: FAIL
+   UNKNOWN STEP | sd-r9-x64: FAIL (w3) — the program failed (its FAIL lines are in the capture)
+   UNKNOWN STEP | error: sd-r9-x64 FAILED at boot 1 (capture: /home/runner/work/r9/r9/target/gates/sd-r9-high-frames-x64/sd-r9-x64-boot1.log, run directory: /home/runner/work/r9/r9/target/gates/sd-r9-high-frames-x64/run.PunGBV)
+   UNKNOWN STEP | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-sd-x64  — 2746 log lines; failed step: x64 storage gate — `#S` over one pair of disks twice (explicit TCG)
+   UNKNOWN STEP |    Compiling panic_abort v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_abort)
+   UNKNOWN STEP |    Compiling panic_unwind v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_unwind)
+   UNKNOWN STEP | warning: constant `SEQ_INC` is never used
+   UNKNOWN STEP | warning: constant `SEQ_INC` is never used
+   UNKNOWN STEP | warning: constant `SEQ_INC` is never used
+   UNKNOWN STEP | sdtest: FAIL #S/sdF0: write 2097152 bytes at 2097152, the one-call bound: 262144 came back, wanted 2097152
+   UNKNOWN STEP | sdtest: FAIL #S/sdF0: write 3145728 bytes at 4194304, clipped at the one-call bound: 262144 came back, wanted 2097152
+   UNKNOWN STEP | sdtest: FAIL #S/sdF0: write 3145728 bytes at 66060288, clipped at the disk's end: 262144 came back, wanted 1048576
+   UNKNOWN STEP | sdtest: FAIL #S/sdF0: the first 8 MiB read back against the model: byte 0x00 at 2359296, wanted 0x33
+   UNKNOWN STEP | sdtest: FAIL #S/sdF0: the last mebibyte and the page before it: byte 0x00 at 66322432, wanted 0x45
+   UNKNOWN STEP | sdtest: FAIL
+   UNKNOWN STEP | sd-r9-x64: FAIL (w3) — the program failed (its FAIL lines are in the capture)
+   UNKNOWN STEP | error: sd-r9-x64 FAILED at boot 1 (capture: /home/runner/work/r9/r9/target/gates/sd-r9-x64/sd-r9-x64-boot1.log, run directory: /home/runner/work/r9/r9/target/gates/sd-r9-x64/run.xqYsNv)
+   UNKNOWN STEP | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-std-suite-a64  — 813209 log lines; failed step: aarch64 -smp 2 suite gate — the std's suite and upstream's own tests, each to its pin (explicit TCG)
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | warning: field `frame_len` is never read
+   UNKNOWN STEP | warning: field `frame_len` is never read
+   UNKNOWN STEP | warning: fields `dst_mac` and `frame_len` are never read
+   UNKNOWN STEP | warning: fields `src_mac`, `dst_mac`, and `frame_len` are never read
+   UNKNOWN STEP | suite error: held — rc's `$status` 0; 14 passed; 0 failed; 0 ignored; 0 filtered out
+   UNKNOWN STEP | suite panic: held — rc's `$status` 0; 1 passed; 0 failed; 0 ignored; 0 filtered out
+   UNKNOWN STEP | error: suite FAILED — a binary is not at its pin (the checker named each above; capture: /home/runner/work/r9/r9/target/gates/std-suite-a64/std-suite-a64.log)
+   UNKNOWN STEP | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-std-suite-x64  — 3747 log lines; failed step: x64 -smp 2 suite gate — the std's suite and upstream's own tests, each to its pin (explicit TCG)
+   UNKNOWN STEP | warning: fields `src_mac`, `dst_mac`, and `frame_len` are never read
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | note: pid 21 refused: note: bad note stack (stack spoofing refused)
+   UNKNOWN STEP | process 21 exited: "note: bad note stack (stack spoofing refused)"
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | note: bad note stack (stack spoofing refused)
+   UNKNOWN STEP | std-suite-x64: FAILED — FAILED at stage: stdsuite — rc wrote no status to /tmp/stdsuite.done (the capture has what `cat` answered)
+   UNKNOWN STEP | error: suite FAILED (the driver named the stage on stderr; capture: /home/runner/work/r9/r9/target/gates/std-suite-x64/std-suite-x64.log)
+   UNKNOWN STEP | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-std-x64  — 3475 log lines; failed step: x64 -smp 2 std gate — an r9-built std program in the chain image (explicit TCG)
+   UNKNOWN STEP | devmnt: server error: directory not empty
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | std-r9-x64: TIMEOUT at stage: fs-dev
+   UNKNOWN STEP | error: std FAILED (the driver named the stage on stderr; capture: /home/runner/work/r9/r9/target/gates/std-r9-x64/std-r9-x64.log)
+   UNKNOWN STEP | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-tier1  — 17532 log lines; failed step: aarch64 tier-1 sweep (explicit TCG)
+   UNKNOWN STEP | warning: field `frame_len` is never read
+   UNKNOWN STEP | warning: field `frame_len` is never read
+   UNKNOWN STEP | warning: fields `dst_mac` and `frame_len` are never read
+   UNKNOWN STEP | warning: fields `src_mac`, `dst_mac`, and `frame_len` are never read
+   UNKNOWN STEP |    Compiling panic_abort v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_abort)
+   UNKNOWN STEP |    Compiling panic_unwind v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_unwind)
+   UNKNOWN STEP | warning: constant `SEQ_INC` is never used
+   UNKNOWN STEP |    Compiling panic_abort v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_abort)
+   UNKNOWN STEP |    Compiling panic_unwind v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_unwind)
+   UNKNOWN STEP | warning: constant `SEQ_INC` is never used
+   UNKNOWN STEP | == expected on r9: 44 T1-OK markers + 23 T1-SKIP markers (computed)
+   UNKNOWN STEP | tier1-r9: TIMEOUT at stage: float-canary
+   UNKNOWN STEP | error: tier-1 r9 gate FAILED (the driver named the stage on stderr; capture: /home/runner/work/r9/r9/target/gates/tier1-r9/tier1-r9.log)
+   UNKNOWN STEP | ##[error]Process completed with exit code 1.

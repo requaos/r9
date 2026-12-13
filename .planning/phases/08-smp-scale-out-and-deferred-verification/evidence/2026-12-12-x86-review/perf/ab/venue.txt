@@ -1,0 +1,6 @@
+date:   2026-12-12T16:03:26-05:00
+after:  /home/req/code/r9/target/ap-debug/wt-stress b300bc5634fad390ca6ad0bb1f3d49f107e7529a  /nix/store/8idmwd0ichmgd7hk7z7j091rwrj3ziky-boot-r9-swap-x64/bin/boot-r9-swap-x64
+before: /home/req/code/r9/target/ap-debug/wt-perf-before 2148463bf58af03b8f1417b22fdfddfe0102bea0  /nix/store/72y98n7cki2qaflqzmfdy8s463gxv3hw-boot-r9-swap-x64/bin/boot-r9-swap-x64
+host:   Linux 7.4.0-rc6 qemu 11.1.2
+load:    4.14, 2.86, 2.90
+shape:  q35, KVM, -cpu host, -smp 2 on taskset 2,3 (one P-core), 1G, 200000 frames, zram 8M, R9_PERF_RUNS=3, 3 boots a side, alternating after/before

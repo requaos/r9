@@ -1,0 +1,26 @@
+run	rc	secs	verdict	note
+001	0	30	PASS	counted 9 tcpblast: done
+002	0	30	PASS	counted 9 tcpblast: done
+003	0	30	PASS	counted 9 tcpblast: done
+004	0	31	PASS	counted 9 tcpblast: done
+005	0	30	PASS	counted 9 tcpblast: done
+006	0	30	PASS	counted 9 tcpblast: done
+007	0	31	PASS	counted 9 tcpblast: done
+008	0	30	PASS	counted 9 tcpblast: done
+009	0	31	PASS	counted 9 tcpblast: done
+010	0	31	PASS	counted 9 tcpblast: done
+011	0	31	PASS	counted 9 tcpblast: done
+012	0	31	PASS	counted 9 tcpblast: done
+013	0	31	PASS	counted 9 tcpblast: done
+014	0	30	PASS	counted 9 tcpblast: done
+015	0	30	PASS	counted 9 tcpblast: done
+016	0	31	PASS	counted 9 tcpblast: done
+017	0	30	PASS	counted 9 tcpblast: done
+018	0	31	PASS	counted 9 tcpblast: done
+019	0	30	PASS	counted 9 tcpblast: done
+020	0	31	PASS	counted 9 tcpblast: done
+021	0	32	PASS	counted 9 tcpblast: done
+022	0	31	PASS	counted 9 tcpblast: done
+023	0	32	PASS	counted 9 tcpblast: done
+024	0	30	PASS	counted 9 tcpblast: done
+025	0	31	PASS	counted 9 tcpblast: done

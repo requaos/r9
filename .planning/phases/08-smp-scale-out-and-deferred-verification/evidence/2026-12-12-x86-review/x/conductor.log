@@ -1,0 +1,17 @@
+2026-12-12 14:08:43	conductor start (pid 389077): waiting for 4 markers and a quiet host
+2026-12-12 15:33:02\tconductor stopped by hand before its window: main moved to b300bc56 at the owner's word (a kernel fix); the host-alone work is re-pinned there
+2026-12-12 15:34:24	conductor2 start (pid 678864): waiting for 4 markers and a quiet host; the pin is b300bc56
+2026-12-12 15:42:06	conductor2 start (pid 696514): waiting for 5 markers and a quiet host; the pin is b300bc56
+2026-12-12 16:02:37	every lane has ended and no guest runs — the host is alone (load 1.83, 2.33, 2.74)
+2026-12-12 16:02:37	smoke: one run of boot-r9-stress-x64 at b300bc56, -smp 2, alone
+2026-12-12 16:03:18	smoke: exit=0 — CLEAN 1/1 (-smp 2) — every run ALL STAGES PASS
+2026-12-12 16:03:18	perfbench: after b300bc56, before 2148463b, 3 boots a side
+2026-12-12 16:33:42	perfbench: ab exit=0 — DONE 3 boots a side
+2026-12-12 16:33:42	perfbench table: perf/ab/TABLE.txt
+2026-12-12 16:35:42	soak queue: b300bc56, -smp 2 x 50 then 1, 4, 8 x 25
+2026-12-12 18:10:51	soak queue: exit=0
+2026-12-12 18:10:51	  smp2: CLEAN 50/50 (-smp 2) — every run ALL STAGES PASS — 50 runs
+2026-12-12 18:10:51	  smp1: CLEAN 25/25 (-smp 1) — every run ALL STAGES PASS — 25 runs
+2026-12-12 18:10:51	  smp4: CLEAN 25/25 (-smp 4) — every run ALL STAGES PASS — 25 runs
+2026-12-12 18:10:51	  smp8: STOPPED at run 1 of 25 (-smp 8): OTHER	Boot failed: could not read the boot disk — 1 runs
+2026-12-12 18:10:51	conductor2 end
