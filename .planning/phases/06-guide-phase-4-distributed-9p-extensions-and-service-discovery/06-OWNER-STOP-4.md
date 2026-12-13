@@ -4,6 +4,9 @@
 **Plan:** `06-14` — `BulkPage` sealed-frame demand pager (`DIST-16`)
 **Branch:** `phase-06/aead-pager` (worktree `.worktrees/phase-06-aead-pager`)
 **State:** implementation complete, verification green twice, **not pushed**.
+**Cleared (2026-12-13):** the owner approved merging `phase-06/aead-pager`
+into `main`; the pin 8 exec-over-`BulkPage` wiring is accepted as a tracked
+follow-up.  No push.
 
 ## What is ready for review
 
