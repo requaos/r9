@@ -8,8 +8,9 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let invoked = args.first().map(|name| basename(name)).unwrap_or("devtools").to_string();
-    let (tool, operands): (String, &[String]) = if devtools::TOOLS.contains(&invoked.as_str()) {
-        (invoked, &args[1..])
+    let (tool, operands): (String, &[String]) = if let Some(tool) = devtools::canonical(&invoked)
+    {
+        (tool.to_string(), &args[1..])
     } else {
         match args.get(1).map(String::as_str) {
             Some("-l") | Some("--list") => {
@@ -18,11 +19,13 @@ fn main() -> ExitCode {
                 }
                 return ExitCode::SUCCESS;
             }
-            Some(tool) if devtools::TOOLS.contains(&tool) => (tool.to_string(), &args[2..]),
-            Some(other) => {
-                eprintln!("devtools: unknown tool {other}");
-                return ExitCode::from(2);
-            }
+            Some(tool) => match devtools::canonical(tool) {
+                Some(tool) => (tool.to_string(), &args[2..]),
+                None => {
+                    eprintln!("devtools: unknown tool {tool}");
+                    return ExitCode::from(2);
+                }
+            },
             None => {
                 eprintln!("usage: devtools <tool> [argument ...]");
                 eprintln!("tools: {}", devtools::TOOLS.join(" "));

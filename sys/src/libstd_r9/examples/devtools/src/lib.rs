@@ -23,6 +23,14 @@ pub const TOOLS: &[&str] = &[
     "snap", "acid", "db", "prof", "tprof", "kprof", "ktrace", "trace", "rdbfs", "spin", "git",
 ];
 
+/// The tool `name` runs: itself, or an image's `h<tool>` name.
+pub fn canonical(name: &str) -> Option<&str> {
+    if TOOLS.contains(&name) {
+        return Some(name);
+    }
+    name.strip_prefix('h').filter(|tool| TOOLS.contains(tool))
+}
+
 /// Run `tool` with `args`, writing to the standard streams.  The exit
 /// status is the tool's, clamped to what a process can return.
 pub fn run(tool: &str, args: &[String]) -> i32 {
@@ -72,3 +80,19 @@ pub fn run_with(
 }
 
 pub use std::io::Write as _;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_images_h_prefixed_names_are_aliases() {
+        assert_eq!(canonical("nm"), Some("nm"));
+        assert_eq!(canonical("hnm"), Some("nm"));
+        assert_eq!(canonical("hacid"), Some("acid"));
+        assert_eq!(canonical("hhead"), None);
+        for tool in TOOLS {
+            assert_eq!(canonical(&format!("h{tool}")), Some(*tool));
+        }
+    }
+}

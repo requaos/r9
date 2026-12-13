@@ -107,13 +107,16 @@ pub const TOOLS: &[&str] = &[
 /// and `hawk`, and the gates typed those names.
 pub const IMAGE_ALIASES: &[(&str, &str)] = &[("hawk", "awk"), ("hseq", "seq"), ("hsort", "sort")];
 
-/// The tool `name` runs: itself when it is one, or the tool an image
-/// alias names.
+/// The tool `name` runs: itself when it is one, an image alias, or any
+/// `h<tool>` the images stage (`hbasename`, `hunits`, …).
 pub fn canonical(name: &str) -> Option<&str> {
     if TOOLS.contains(&name) {
         return Some(name);
     }
-    IMAGE_ALIASES.iter().find(|(alias, _)| *alias == name).map(|(_, tool)| *tool)
+    if let Some((_, tool)) = IMAGE_ALIASES.iter().find(|(alias, _)| *alias == name) {
+        return Some(tool);
+    }
+    name.strip_prefix('h').filter(|tool| TOOLS.contains(tool))
 }
 
 /// Run `tool` with `args` (the program name left off).  The exit status is
@@ -224,7 +227,12 @@ mod tests {
         assert_eq!(canonical("hseq"), Some("seq"));
         assert_eq!(canonical("hsort"), Some("sort"));
         assert_eq!(canonical("hawk"), Some("awk"));
+        assert_eq!(canonical("hbasename"), Some("basename"));
+        assert_eq!(canonical("hunits"), Some("units"));
         assert_eq!(canonical("hcat"), None);
+        for tool in TOOLS {
+            assert_eq!(canonical(&format!("h{tool}")), Some(*tool));
+        }
         for (alias, tool) in IMAGE_ALIASES {
             assert!(!TOOLS.contains(alias), "{alias} is a tool of its own");
             assert!(TOOLS.contains(tool), "{tool} is not a tool");
