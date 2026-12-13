@@ -1,0 +1,62 @@
+#!/usr/bin/env expect -f
+# parsecheck-hold — the no-guest walk of the HOLD copy of the stress driver
+# (2026-12-12 review): every guest-side command stubbed; the stubbed expect
+# takes the timeout arm at the burst-wait stage, and feeds the hold's own
+# expect three times before it creates the release file — so hold_guest's
+# loop, its marker file and the driver's bail are all executed as text.
+# usage: expect parsecheck-hold.expx <driver> <smp> <release-file>
+set driver [lindex $argv 0]
+set smp [lindex $argv 1]
+set rel [lindex $argv 2]
+proc spawn {args} { return 0 }
+proc send {args} { return }
+proc log_file {args} { return }
+proc exp_pid {} { return 0 }
+proc expect_before {args} { return }
+proc exec {args} { return "" }
+set ::holdcalls 0
+set ::calls 0
+proc expect {args} {
+	# one argument: the braced block (patterns and bodies as words)
+	if {[llength $args] != 1} { puts stderr "PARSECHECK: expect got [llength $args] words"; exit 3 }
+	set body [lindex $args 0]
+	if {[llength $body] % 2 != 1 || [lindex $body 0] ne "-re"} { puts stderr "PARSECHECK: not -re pattern body … ([llength $body] words)"; exit 3 }
+	set words {}
+	foreach w $body { lappend words $w }
+	incr ::calls
+	if {$::calls > 60} { puts stderr "PARSECHECK: more than 60 expect calls — stopping"; exit 4 }
+	set caller [lindex [uplevel 1 {info level 0}] 0]
+	if {$caller eq "hold_guest"} {
+		# the hold's own call: -re {pattern} {} timeout {} eof {…}
+		incr ::holdcalls
+		if {$::holdcalls == 3} { close [open $::env(R9_HOLD_FILE) w] }
+		return {}
+	}
+	# a stage: -re <regex> {body} timeout {body} eof {body}
+	if {$caller ne "stage"} { puts stderr "PARSECHECK: expect called from $caller — not stubbed"; exit 3 }
+	set name [uplevel 1 {set name}]
+	if {$name eq "burst-wait"} {
+		set i [lsearch -exact $words timeout]
+		uplevel 1 [lindex $words [expr {$i + 1}]]
+	} else {
+		uplevel 1 [lindex $words 2]
+	}
+	return {}
+}
+set env(R9_ISO) /nonexistent/boot.iso
+set cap [file join [pwd] parsecheck-hold-capture.log]
+set fh [open $cap w]
+puts $fh "tcpblast: done"
+close $fh
+set env(R9_STRESS_LOG) $cap
+set env(R9_NETDEV_ARGV) "-netdev user,id=n0"
+set env(R9_SMP) $smp
+set env(R9_STRESS_VENUE) tap
+set env(R9_MACHINE) q35
+set env(R9_CPU) host
+set env(R9_ACCEL) kvm
+set env(R9_RUN_TAG) parsecheck
+set env(R9_BURST_BUDGET) 120
+set env(R9_HOLD_FILE) $rel
+file delete -force $rel "$rel.held"
+source $driver

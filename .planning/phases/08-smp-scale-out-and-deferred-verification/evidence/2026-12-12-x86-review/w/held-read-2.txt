@@ -1,0 +1,40 @@
+== processes (table at 0xffffffff80806b40, stride 3904, read 7995392 bytes)
+pid  slot state     kproc blk oncpu wakep frz conswait pml4        kstack_top        saved_sp          frame            user pc        user sp        cs   waitrec sleep_until pri name argv
+1    0    Blocked   0     1   0     0    0   0       0xb729000   0xffffffff87608000 0xffffffff87607b78 0xffffffff87607f48 0x207646       0x7fffffffdbe0 0x23 1      0           10   'init' 'init\x00-t\x00'
+2    1    Blocked   1     1   0     0    0   0       0xb76f000   0xffffffff87610000 0xffffffff8760fcb8 0x0              0x0            0x0            0x0  0      0           0   'pager' ''
+4    3    Blocked   0     1   0     0    0   0       0xf61c000   0xffffffff87620000 0xffffffff8761f538 0xffffffff8761ff48 0x20d6a1       0x7fffffffdd90 0x23 0      0           0   'paqfs' ''
+5    2    Blocked   0     1   0     0    0   0       0xb7d0000   0xffffffff87618000 0xffffffff87617b78 0xffffffff87617f48 0x267d60       0x7fffffffbaa8 0x23 0      0           10   'rc' '/bin/rc\x00-i\x00'
+6    4    Blocked   0     1   0     0    0   0       0xf75c000   0xffffffff87628000 0xffffffff87627538 0xffffffff87627f48 0x267d8b       0x7fffffffb958 0x23 0      0           10   'rc' '/bin/rc\x00/lib/netstress.rc\x00tap\x001\x008\x00512\x00'
+10   6    Blocked   1     1   0     0    0   0       0xf880000   0xffffffff87638000 0xffffffff87637cf8 0x0              0x0            0x0            0x0  0      0           0   'devip-poll' ''
+18   5    Running   0     0   1     1    0   0       0xf8d8000   0xffffffff87630000 0xffffffff8762fea8 0xffffffff8762ff48 0x204275       0x7fffffffdc40 0x23 0      0           10   'tcpblast' '/bin/tcpblast\x00192.168.122.1\x007777\x00512\x00'
+22   7    Running   0     1   1     1    0   0       0xfa97000   0xffffffff87640000 0xffffffff8763fea8 0xffffffff8763ff48 0x204284       0x7fffffffde18 0x23 0      0           10   'tcpblast' '/bin/tcpblast\x00192.168.122.1\x007777\x00512\x00'
+26   8    Ready     0     1   0     1    0   0       0xfaef000   0xffffffff87648000 0xffffffff87647ea8 0xffffffff87647f48 0x204284       0x7fffffffde18 0x23 0      0           10   'tcpblast' '/bin/tcpblast\x00192.168.122.1\x007777\x00512\x00'
+30   9    Ready     0     1   0     1    0   0       0xfb53000   0xffffffff87650000 0xffffffff8764fea8 0xffffffff8764ff48 0x204284       0x7fffffffde18 0x23 0      0           10   'tcpblast' '/bin/tcpblast\x00192.168.122.1\x007777\x00512\x00'
+34   10   Running   0     1   1     1    0   0       0xfa3a000   0xffffffff87658000 0xffffffff87657ea8 0xffffffff87657f48 0x204284       0x7fffffffde18 0x23 0      0           10   'tcpblast' '/bin/tcpblast\x00192.168.122.1\x007777\x00512\x00'
+38   11   Ready     0     1   0     1    0   0       0xfaa6000   0xffffffff87660000 0xffffffff8765fea8 0xffffffff8765ff48 0x204284       0x7fffffffde18 0x23 0      0           10   'tcpblast' '/bin/tcpblast\x00192.168.122.1\x007777\x00512\x00'
+42   12   Running   0     1   1     1    0   0       0xfaf7000   0xffffffff87668000 0xffffffff87667ea8 0xffffffff87667f48 0x204275       0x7fffffffde18 0x23 0      0           10   'tcpblast' '/bin/tcpblast\x00192.168.122.1\x007777\x00512\x00'
+46   13   Ready     0     1   0     1    0   0       0xfb52000   0xffffffff87670000 0xffffffff8766fea8 0xffffffff8766ff48 0x204275       0x7fffffffde18 0x23 0      0           10   'tcpblast' '/bin/tcpblast\x00192.168.122.1\x007777\x00512\x00'
+47   14   Blocked   0     1   0     0    0   0       0xfc1f000   0xffffffff87678000 0xffffffff87677b78 0xffffffff87677f48 0x267d60       0x7fffffffad88 0x23 0      0           10   'rc' ''
+48   15   Running   0     1   1     0    0   0       0xfd44000   0xffffffff87680000 0xffffffff8767fea8 0xffffffff8767ff48 0x267d4b       0x7fffffffb350 0x23 0      0           10   'rc' ''
+49   16   Running   0     1   1     0    0   0       0xfe4f000   0xffffffff87688000 0xffffffff87687ea8 0xffffffff87687f48 0x267d4b       0x7fffffffafe0 0x23 0      0           10   'rc' ''
+
+== run queues
+  idle_mask = 0x0
+  q0 cap=16 head=4 len=2 entries(front first)=[30, 38] queued=2 owner_cpu=4294967295 rank=60
+  q1 cap=4 head=0 len=0 entries(front first)=[] queued=0 owner_cpu=4294967295 rank=60
+  q2 cap=4 head=0 len=0 entries(front first)=[] queued=0 owner_cpu=4294967295 rank=60
+  q3 cap=4 head=1 len=0 entries(front first)=[] queued=0 owner_cpu=4294967295 rank=60
+  q4 cap=4 head=2 len=0 entries(front first)=[] queued=0 owner_cpu=4294967295 rank=60
+  q5 cap=4 head=0 len=0 entries(front first)=[] queued=0 owner_cpu=4294967295 rank=60
+  q6 cap=4 head=3 len=0 entries(front first)=[] queued=0 owner_cpu=4294967295 rank=60
+  q7 cap=4 head=0 len=0 entries(front first)=[] queued=0 owner_cpu=4294967295 rank=60
+
+== per-CPU Mach
+  cpu 0 mach=0xffffff0000100000 online=1 current_proc=0xffffffff80812240 (pid 42) cur_frame=0xffffffff87667f48 cur_kstack=0x7667000 sched_from=0 ticks=0 syscalls=0
+  cpu 1 mach=0xffffffff81550000 online=1 current_proc=0xffffffff80815000 (pid 48) cur_frame=0xffffffff8767ff48 cur_kstack=0x767f000 sched_from=0 ticks=0 syscalls=0
+  cpu 2 mach=0xffffffff81590000 online=1 current_proc=0x0 (pid 0) cur_frame=0x0 cur_kstack=0x0 sched_from=26 ticks=0 syscalls=0
+  cpu 3 mach=0xffffffff815d0000 online=1 current_proc=0xffffffff8080d600 (pid 22) cur_frame=0xffffffff8763ff48 cur_kstack=0x763f000 sched_from=0 ticks=0 syscalls=0
+  cpu 4 mach=0xffffffff81610000 online=1 current_proc=0xffffffff80815f40 (pid 49) cur_frame=0xffffffff87687f48 cur_kstack=0x7687000 sched_from=0 ticks=0 syscalls=0
+  cpu 5 mach=0xffffffff81650000 online=1 current_proc=0xffffffff808103c0 (pid 34) cur_frame=0xffffffff87657f48 cur_kstack=0x7657000 sched_from=0 ticks=0 syscalls=0
+  cpu 6 mach=0xffffffff81690000 online=1 current_proc=0xffffffff8080b780 (pid 18) cur_frame=0xffffffff8762ff48 cur_kstack=0x762f000 sched_from=0 ticks=0 syscalls=0
+  cpu 7 mach=0xffffffff816d0000 online=1 current_proc=0x0 (pid 0) cur_frame=0x0 cur_kstack=0x0 sched_from=46 ticks=0 syscalls=0

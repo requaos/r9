@@ -1,0 +1,30 @@
+# the committed-shape leg's -smp 8 run 001 (b300bc56), its serial capture reduced by records/capread.py
+capture: target/ap-debug/review-1212/x/series-smp8/run-001/gate/stress-r9.log
+lines: 10473555
+sched: switch lines: 10472814 — a preemption that re-picked the same pid: 10472511; every other: 303
+   1496124  22->22
+   1496091  30->30
+   1496088  34->34
+   1496073  4->4
+   1496065  38->38
+   1496029  42->42
+   1495848  44->44
+       102  26->26
+        63  18->18
+         6  6->6
+         4  35->35
+         3  27->27
+         3  43->43
+         2  31->31
+         2  32->32
+         1  25->25
+         1  23->23
+         1  28->28
+         1  29->29
+         1  33->33
+         1  37->37
+         1  40->40
+         1  41->41
+the first same-pid switch of the pids that each recur a million times: line 225 (22+30+34+38+4+42+44); the last tcpblast line is line 1754, so it comes before it
+tcpblast lines: 534 (round lines 533, the largest round number 150; done lines 1); the last is line 1754: tcpblast: round 23 ok
+lines after the last tcpblast line: 10473400; of those not a same-pid switch: 890

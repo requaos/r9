@@ -1,0 +1,24 @@
+# where each connection stood when the wire went idle — the committed-shape leg's -smp 8 run 001 (records/pcapstall.py, read as of its last packet before t=100 s;
+# t is seconds from the capture's first IPv4 packet; G is the guest, H the host; sequence numbers relative to each side's ISN; the last two
+# columns are the windows each side advertised last).  The eight host probes after the stall, at their back-off
+# intervals, drew no answer from the guest: the rings pcapstall prints show them alone.
+as of the last packet before t=100s (ISS-relative sequence numbers; +1 skips the SYN)
+port   syn     last     G_sent   H_sent  G_ack_of_H  H_ack_of_G  G_sent-H_acked H_sent-G_acked winG winH  G_lastpay H_lastpay
+55942   0.000    0.017    32768    32768      32769      32769             -1             -1 2048 85  0.014 0.016
+47748   0.119   54.198  4978688  4950016    4950016    4978688              0              0 0 1070  1.649 1.639
+    14.7745 H>G seq=1117202048  ack=2298061310  len=0      ACK        win=1070
+    28.0865 H>G seq=1117202048  ack=2298061310  len=0      ACK        win=1070
+    54.1985 H>G seq=1117202048  ack=2298061310  len=0      ACK        win=1070
+64173   0.330    1.649  4489216  4489216    4489216    4489216              0              0 2048 1070  1.637 1.648
+47850   0.556    1.653  3246080  3246080    3246080    3246080              0              0 0 1070  1.651 1.651
+59134   0.792   54.199  2326528  2314240    2314240    2326528              0              0 0 1070  1.645 1.651
+    14.7745 H>G seq=2928082528  ack=167515525   len=0      ACK        win=1070
+    28.0865 H>G seq=2928082528  ack=167515525   len=0      ACK        win=1070
+    54.1985 H>G seq=2928082528  ack=167515525   len=0      ACK        win=1070
+46955   1.020   54.198  1572276  1542144    1542144    1572276              0              0 0 1070  1.653 1.642
+    14.7745 H>G seq=487543515   ack=576300500   len=0      ACK        win=1070
+    28.0865 H>G seq=487543515   ack=576300500   len=0      ACK        win=1070
+    54.1985 H>G seq=487543515   ack=576300500   len=0      ACK        win=1070
+51887   1.269    1.649   786432   786432     786432     786432              0              0 2048 1070  1.642 1.649
+55830   1.535    1.649   131072   131072     131072     131072              0              0 2048 265  1.641 1.649
+61106  2699.970        -        0        0       None       None           None           None None None  - -

@@ -1,0 +1,32 @@
+== RUN boot-r9-mesh-two-vm-stream-x64 kvm kvm1 start 14:12:37
+== RUN boot-r9-mesh-two-vm-stream-x64 kvm kvm1 rc=0 end 14:18:14
+== mesh-two-vm-stream-x64 PASS (stream) — captures retained at /home/req/code/r9/target/ap-debug/review-1212/g/boot-r9-mesh-two-vm-stream-x64-kvm1/node-a.log / /home/req/code/r9/target/ap-debug/review-1212/g/boot-r9-mesh-two-vm-stream-x64-kvm1/node-b.log
+== RUN boot-r9-mesh-two-vm-stream-x64 kvm kvm2 start 14:18:14
+== RUN boot-r9-mesh-two-vm-stream-x64 kvm kvm2 rc=0 end 14:21:32
+== mesh-two-vm-stream-x64 PASS (stream) — captures retained at /home/req/code/r9/target/ap-debug/review-1212/g/boot-r9-mesh-two-vm-stream-x64-kvm2/node-a.log / /home/req/code/r9/target/ap-debug/review-1212/g/boot-r9-mesh-two-vm-stream-x64-kvm2/node-b.log
+== RUN boot-r9-mesh-two-vm-stream-x64 tcg tcg1 start 14:21:32
+== RUN boot-r9-mesh-two-vm-stream-x64 tcg tcg1 rc=1 end 14:38:05
+error: mesh-two-vm-stream-x64: Node B failed (capture: /home/req/code/r9/target/ap-debug/review-1212/g/boot-r9-mesh-two-vm-stream-x64-tcg1/node-b.log, driver: /home/req/code/r9/target/ap-debug/review-1212/g/boot-r9-mesh-two-vm-stream-x64-tcg1/node-b.out)
+== RUN boot-r9-mesh-two-vm-stream-crl-x64 kvm kvm1 start 14:38:05
+== RUN boot-r9-mesh-two-vm-stream-crl-x64 kvm kvm1 rc=0 end 14:40:50
+== mesh-two-vm-stream-crl-x64 PASS (stream) — captures retained at /home/req/code/r9/target/ap-debug/review-1212/g/boot-r9-mesh-two-vm-stream-crl-x64-kvm1/node-a.log / /home/req/code/r9/target/ap-debug/review-1212/g/boot-r9-mesh-two-vm-stream-crl-x64-kvm1/node-b.log
+== RUN boot-r9-mesh-two-vm-stream-crl-x64 kvm kvm2 start 14:40:50
+== RUN boot-r9-mesh-two-vm-stream-crl-x64 kvm kvm2 rc=0 end 14:43:43
+== mesh-two-vm-stream-crl-x64 PASS (stream) — captures retained at /home/req/code/r9/target/ap-debug/review-1212/g/boot-r9-mesh-two-vm-stream-crl-x64-kvm2/node-a.log / /home/req/code/r9/target/ap-debug/review-1212/g/boot-r9-mesh-two-vm-stream-crl-x64-kvm2/node-b.log
+== RUN boot-r9-mesh-two-vm-stream-crl-x64 tcg tcg1 start 14:43:43
+== RUN boot-r9-mesh-two-vm-stream-crl-x64 tcg tcg1 rc=0 end 14:53:02
+== mesh-two-vm-stream-crl-x64 PASS (stream) — captures retained at /home/req/code/r9/target/ap-debug/review-1212/g/boot-r9-mesh-two-vm-stream-crl-x64-tcg1/node-a.log / /home/req/code/r9/target/ap-debug/review-1212/g/boot-r9-mesh-two-vm-stream-crl-x64-tcg1/node-b.log
+== RUN boot-r9-mesh-two-vm-stream-rekey-x64 kvm kvm1 start 14:53:02
+== RUN boot-r9-mesh-two-vm-stream-rekey-x64 kvm kvm1 rc=0 end 14:56:01
+== mesh-two-vm-stream-rekey-x64 PASS (stream) — captures retained at /home/req/code/r9/target/ap-debug/review-1212/g/boot-r9-mesh-two-vm-stream-rekey-x64-kvm1/node-a.log / /home/req/code/r9/target/ap-debug/review-1212/g/boot-r9-mesh-two-vm-stream-rekey-x64-kvm1/node-b.log
+== RUN boot-r9-mesh-two-vm-stream-rekey-x64 kvm kvm2 start 14:56:01
+== RUN boot-r9-mesh-two-vm-stream-rekey-x64 kvm kvm2 rc=0 end 14:58:56
+== mesh-two-vm-stream-rekey-x64 PASS (stream) — captures retained at /home/req/code/r9/target/ap-debug/review-1212/g/boot-r9-mesh-two-vm-stream-rekey-x64-kvm2/node-a.log / /home/req/code/r9/target/ap-debug/review-1212/g/boot-r9-mesh-two-vm-stream-rekey-x64-kvm2/node-b.log
+== RUN boot-r9-mesh-two-vm-stream-rekey-x64 tcg tcg1 start 14:58:56
+== INTERRUPTED boot-r9-mesh-two-vm-stream-rekey-x64 tcg tcg1 — the lane's agent stopped on its provider's usage limit about 15:08 with the driver in step 4/4; no verdict (run log and captures kept as *-tcg1*)
+== RUN boot-r9-mesh-two-vm-stream-x64 tcg tcg2 start 15:18:00
+== RUN boot-r9-mesh-two-vm-stream-x64 tcg tcg2 rc=1 end 15:34:20
+error: mesh-two-vm-stream-x64: Node B failed (capture: /home/req/code/r9/target/ap-debug/review-1212/g/boot-r9-mesh-two-vm-stream-x64-tcg2/node-b.log, driver: /home/req/code/r9/target/ap-debug/review-1212/g/boot-r9-mesh-two-vm-stream-x64-tcg2/node-b.out)
+== RUN boot-r9-mesh-two-vm-stream-rekey-x64 tcg tcg2 start 15:34:20
+== RUN boot-r9-mesh-two-vm-stream-rekey-x64 tcg tcg2 rc=1 end 15:52:45
+error: mesh-two-vm-stream-rekey-x64: Node B failed (capture: /home/req/code/r9/target/ap-debug/review-1212/g/boot-r9-mesh-two-vm-stream-rekey-x64-tcg2/node-b.log, driver: /home/req/code/r9/target/ap-debug/review-1212/g/boot-r9-mesh-two-vm-stream-rekey-x64-tcg2/node-b.out)

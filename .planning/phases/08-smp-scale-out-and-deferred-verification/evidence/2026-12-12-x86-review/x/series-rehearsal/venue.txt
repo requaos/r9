@@ -1,0 +1,13 @@
+date:       2026-12-12T13:38:40-05:00
+tree:       /home/req/code/r9/target/ap-debug/wt-stress
+commit:     b812b5a309ffa44ecb1b9396facb8618499c1f73 (fix(gates): the x86_64 two-guest and legacy gates name the NIC the ker)
+kernel:     /nix/store/4lrnv93p8f1yfd350v94nzipy8qmlm9f-r9-kernel-x64-b812b5a
+kernel sha: e50dc646e5df4bd633fb38282b817789e5e713347d024e6bdacd0519b55ada41
+app:        /nix/store/pg08f8l4xn2y6jl010zyf2hqi37br3fp-boot-r9-stress-x64/bin/boot-r9-stress-x64
+harvey:     /nix/store/002vay29nmgw2d81nvmi2i6adgz7h1md-harvey-tree-amd64-0
+host:       Linux 7.4.0-rc6 qemu version nproc 16
+load:        23.27, 19.25, 13.28
+shape:      -smp 2, rounds=1 burstn=8 burstrounds=1, KVM, tap, unpinned; runs=1
+driver:     committed gates/x86_64/stress-r9.expect
+start:      2026-12-12T13:38:41-05:00
+end:        2026-12-12T13:40:58-05:00

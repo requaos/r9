@@ -1,0 +1,13 @@
+date:       2026-12-12T17:25:29-05:00
+tree:       /home/req/code/r9/target/ap-debug/wt-stress
+commit:     b300bc5634fad390ca6ad0bb1f3d49f107e7529a (merge: land Phase 12 Wave 1 manifest swaps)
+kernel:     /nix/store/4fkmnsl6zxac1fb66c9fff38l72wb20l-r9-kernel-x64-b300bc5
+kernel sha: 1be8a014993ce045f67587a6f10438fac38ee50b91384df95778bdf32ab94aeb
+app:        /nix/store/0f19jfmsk7vjkyq1493fxwbyds3qpi5c-boot-r9-stress-x64/bin/boot-r9-stress-x64
+harvey:     /nix/store/002vay29nmgw2d81nvmi2i6adgz7h1md-harvey-tree-amd64-0
+host:       Linux 7.4.0-rc6 qemu 11.1.2 nproc 16
+load:        4.10, 3.95, 3.50
+shape:      -smp 8, rounds=1 burstn=8 burstrounds=512, KVM, tap, unpinned; runs=25
+driver:     scratch stress-r9-smp.expect (the count from R9_SMP)
+start:      2026-12-12T17:25:29-05:00
+end:        2026-12-12T18:10:51-05:00

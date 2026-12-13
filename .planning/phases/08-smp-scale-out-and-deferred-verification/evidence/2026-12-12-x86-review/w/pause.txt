@@ -1,0 +1,17 @@
+# payload bytes per second of the held guest's wire (the diagnostic leg's run 002), every second that carried any
+# t is seconds from the capture's first packet.  The first burst ran at t=3..5.  The host's drain of the serial
+# was paused twice: 18:45:44..18:45:50 (t=756..762) and 18:46:20..18:46:25 (t=791..794); the guest was otherwise held in the wedge.
+       3 s   guest->host     161204   host->guest     133120
+       4 s   guest->host    6107724   host->guest    6074368
+       5 s   guest->host    8607744   host->guest    8534016
+     756 s   guest->host    4747264   host->guest    4809728
+     757 s   guest->host   14226868   host->guest   14200832
+     758 s   guest->host   15274572   host->guest   15278080
+     759 s   guest->host   13860276   host->guest   13861888
+     760 s   guest->host    9325132   host->guest    9346048
+     761 s   guest->host    9578496   host->guest    9562112
+     762 s   guest->host    6821300   host->guest    6840320
+     791 s   guest->host    9987508   host->guest    9954304
+     792 s   guest->host   13400064   host->guest   13392896
+     793 s   guest->host   14149632   host->guest   14233600
+     794 s   guest->host    8002712   host->guest    8073216

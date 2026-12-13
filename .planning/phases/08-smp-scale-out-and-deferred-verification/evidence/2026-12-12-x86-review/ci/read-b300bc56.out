@@ -1,0 +1,52 @@
+rate: 60 of 60 left
+runs for b300bc5634fad390ca6ad0bb1f3d49f107e7529a: 2
+  run 49021967789 | xtask | completed | failure | 2026-12-12T20:23:49Z -> 2026-12-12T20:37:04Z
+    jobs: 10
+      build-riscv64                      completed    success    2026-12-12T20:23:52Z -> 2026-12-12T20:25:35Z
+      tests                              completed    failure    2026-12-12T20:23:52Z -> 2026-12-12T20:27:58Z
+      build-aarch64-virtcpu              completed    success    2026-12-12T20:23:53Z -> 2026-12-12T20:26:01Z
+      build-aarch64                      completed    success    2026-12-12T20:23:53Z -> 2026-12-12T20:25:59Z
+      test-aarch64-host                  completed    success    2026-12-12T20:25:37Z -> 2026-12-12T20:31:38Z
+      boot-test-x86-64                   completed    success    2026-12-12T20:23:53Z -> 2026-12-12T20:37:04Z
+      build-aarch64-virtchurn            completed    success    2026-12-12T20:23:53Z -> 2026-12-12T20:25:50Z
+      build-x86_64                       completed    success    2026-12-12T20:23:53Z -> 2026-12-12T20:25:32Z
+      lint                               completed    success    2026-12-12T20:23:53Z -> 2026-12-12T20:27:26Z
+      build-aarch64-virtshell            completed    success    2026-12-12T20:23:52Z -> 2026-12-12T20:25:46Z
+  run 49021967822 | gates | completed | failure | 2026-12-12T20:23:49Z -> 2026-12-12T21:06:06Z
+    jobs: 35
+      boot-r9-smoke                      completed    success    2026-12-12T20:23:53Z -> 2026-12-12T21:06:06Z
+      boot-r9-mesh-two-vm-stream-a64     completed    failure    2026-12-12T20:23:53Z -> 2026-12-12T20:37:47Z
+      boot-r9-tier1                      completed    failure    2026-12-12T20:23:53Z -> 2026-12-12T20:41:28Z
+      boot-r9-cpu                        completed    success    2026-12-12T20:23:53Z -> 2026-12-12T20:31:04Z
+      boot-r9-std-a64                    completed    success    2026-12-12T20:23:53Z -> 2026-12-12T20:35:21Z
+      boot-r9-smoke-x64-smp1             completed    success    2026-12-12T20:23:53Z -> 2026-12-12T20:42:16Z
+      boot-r9-auth-x64                   completed    success    2026-12-12T20:23:53Z -> 2026-12-12T20:34:35Z
+      boot-r9-sd-x64                     completed    failure    2026-12-12T20:23:53Z -> 2026-12-12T20:39:11Z
+      boot-r9-net-smoke                  completed    failure    2026-12-12T20:23:53Z -> 2026-12-12T20:31:33Z
+      boot-r9-net-smoke-x64              completed    failure    2026-12-12T20:23:53Z -> 2026-12-12T20:43:21Z
+      boot-r9-mem-pressure               completed    success    2026-12-12T20:23:53Z -> 2026-12-12T20:32:18Z
+      boot-r9-mem-pressure-x64           completed    success    2026-12-12T20:23:53Z -> 2026-12-12T20:33:33Z
+      boot-r9-sd                         completed    failure    2026-12-12T20:23:53Z -> 2026-12-12T20:40:59Z
+      boot-r9-net-smoke-uefi-x64         completed    failure    2026-12-12T20:23:53Z -> 2026-12-12T20:43:31Z
+      boot-r9-std-x64                    completed    failure    2026-12-12T20:23:53Z -> 2026-12-12T20:37:10Z
+      boot-r9-mesh-two-vm-stream-crl-a64 completed    success    2026-12-12T20:23:53Z -> 2026-12-12T20:35:18Z
+      boot-r9-net-smoke-high-bar-x64     completed    failure    2026-12-12T20:23:53Z -> 2026-12-12T20:44:03Z
+      boot-r9-net-smoke-heap-growth-x64  completed    failure    2026-12-12T20:23:53Z -> 2026-12-12T20:45:25Z
+      quick-gate-tcg                     completed    success    2026-12-12T20:23:53Z -> 2026-12-12T20:41:19Z
+      boot-r9-std-suite-x64              completed    failure    2026-12-12T20:23:53Z -> 2026-12-12T20:36:00Z
+      boot-r9-std-suite-a64              completed    failure    2026-12-12T20:23:53Z -> 2026-12-12T20:47:49Z
+      boot-r9-mesh-two-vm-a64            completed    success    2026-12-12T20:23:53Z -> 2026-12-12T20:31:13Z
+      boot-r9-smoke-release              completed    success    2026-12-12T20:23:53Z -> 2026-12-12T20:40:55Z
+      boot-r9-mesh-three-vm-vde-star-a64 completed    failure    2026-12-12T20:23:53Z -> 2026-12-12T20:37:56Z
+      boot-r9-net-smoke-iommu-x64        completed    failure    2026-12-12T20:23:53Z -> 2026-12-12T20:45:10Z
+      boot-r9-smoke-x64-release          completed    success    2026-12-12T20:23:53Z -> 2026-12-12T20:38:46Z
+      boot-r9-smoke-x64-avx2-tcg         completed    success    2026-12-12T20:23:53Z -> 2026-12-12T20:40:09Z
+      boot-r9-large-memory-x64           completed    success    2026-12-12T20:25:37Z -> 2026-12-12T20:35:09Z
+      boot-r9-mesh-two-vm-x64            completed    success    2026-12-12T20:23:53Z -> 2026-12-12T20:37:53Z
+      boot-r9-smp-stress                 completed    success    2026-12-12T20:23:53Z -> 2026-12-12T20:34:00Z
+      boot-r9-mesh-two-vm-stream-rekey-a64 completed    failure    2026-12-12T20:23:53Z -> 2026-12-12T20:37:12Z
+      boot-r9-mesh-three-vm-vde-a64      completed    failure    2026-12-12T20:23:53Z -> 2026-12-12T20:38:18Z
+      boot-r9-sd-high-frames-x64         completed    failure    2026-12-12T20:25:53Z -> 2026-12-12T20:37:46Z
+      boot-r9-smp-stress-x64             completed    success    2026-12-12T20:25:48Z -> 2026-12-12T20:37:15Z
+      boot-r9-net-smoke-high-frames-x64  completed    failure    2026-12-12T20:26:01Z -> 2026-12-12T20:47:11Z
+check-runs: 45

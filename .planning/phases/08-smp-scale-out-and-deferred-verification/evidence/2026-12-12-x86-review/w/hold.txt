@@ -1,0 +1,8 @@
+# the hold of the diagnostic leg's run 002, and the two pauses of the host's reading of its serial during it
+# x/series-smp8h/go.held, which the driver wrote when it began to hold:
+#   2026-12-12T18:35:10 stage burst-wait
+# x/series-smp8h/go, written to release it — its mtime: 2026-12-12 18:46:47
+# The pauses: the driver's expect process was sent SIGSTOP and, seconds later, SIGCONT.  The four times are a
+# TRANSCRIPT of what the terminal printed as each was done; the capture's own seconds are in pause.txt.
+#   driver STOPPED 18:45:44   driver CONTINUED 18:45:50
+#   driver STOPPED 18:46:20   driver CONTINUED 18:46:25

@@ -1,0 +1,8 @@
+smp4-kvm1	rc=0	secs=388	== smoke PASS (chain leg + cpu-chain leg) — captures retained at /home/req/code/r9/target/
+smp8-kvm1	rc=0	secs=307	== smoke PASS (chain leg + cpu-chain leg) — captures retained at /home/req/code/r9/target/
+DONE
+sys4-kvm1	rc=1	secs=288	error: smoke FAILED (the driver named the stage on stderr; captures: /home/req/code/r9/target/ap-debug/review-1212/s/sys
+sys8-kvm1	rc=1	secs=361	error: smoke FAILED (the driver named the stage on stderr; captures: /home/req/code/r9/target/ap-debug/review-1212/s/sys
+smp4-kvm2	rc=0	secs=432	== smoke PASS (chain leg + cpu-chain leg) — captures retained at /home/req/code/r9/target/ap-debug/review-1212/s/smp4-kv
+smp8-kvm2	rc=0	secs=281	== smoke PASS (chain leg + cpu-chain leg) — captures retained at /home/req/code/r9/target/ap-debug/review-1212/s/smp8-kv
+stress4-kvm1	rc=0	secs=45	== smp-stress PASS — capture retained at /home/req/code/r9/target/ap-debug/review-1212/s/stress4-kvm1/smp-stress-r9-x64.
