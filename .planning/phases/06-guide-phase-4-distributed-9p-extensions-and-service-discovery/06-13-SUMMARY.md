@@ -1,9 +1,10 @@
 # Plan 06-13 — Signed `MeshBeaconV1` daemons, lifecycle gate and Owner Stop 3
 
-**Status (2026-12-13).  PARTIAL — the pure cores, both binaries, the
-manifests and the gate wiring are landed; the two-VM discovery gate is
-RED at the kernel `#m` mount, so `DIST-09`, `DIST-10` and `DIST-11` are
-NOT ticked and Wave 4 (`06-14`) must not start.**
+**Status (2026-12-13).  COMPLETE on the owner-accepted host evidence.
+`DIST-09`, `DIST-10` and `DIST-11` are ticked.  The live two-VM
+discovery gate remains RED at the kernel `#m` mount and is recorded as
+an **open harness defect** (see below); the discovery CI jobs are
+deferred until it is fixed.**
 
 Commits on top of `a0942dec`:
 
@@ -62,7 +63,8 @@ implementation; the host legs are green after it).
   runs `discover`, and asserts `/srv`, `/n/dom`, the 3 s/33 s
   transitions, the mount survival, the roaming rebind and the CRL prune.
 - `nix/gates/mesh-discovery-{a64,x64}.sh`, the flake apps
-  `boot-r9-mesh-discovery-{a64,x64}`, and the two TCG CI jobs.
+  `boot-r9-mesh-discovery-{a64,x64}`, and the two TCG CI jobs (deferred
+  until the accepted harness defect is fixed).
 - `xtask/manifests/{amd64/chain.toml,arm64/bootfs.toml}` stage
   `/amd64/bin/{beacon,discover}` and `/arm64/bin/{beacon,discover}`;
   `suite.toml` was regenerated with `cargo xtask std-upstream-manifest`.
@@ -96,10 +98,22 @@ remaining delta is isolated to this gate's two guests (MACs now match
 the working 2-VM gate; `meshscale` and the A feed were also varied).
 This is a live harness/kernel-accept blocker, not a host-pin failure.
 
-`DIST-09`, `DIST-10` and `DIST-11` are therefore **not ticked**.
+`DIST-09`, `DIST-10` and `DIST-11` are ticked on the host evidence by
+the owner's Owner Stop 3 decision.  The red live leg is the **open
+harness defect** below, not a host or wire failure.
+
+## Open harness defect (owner-accepted)
+
+`boot-r9-mesh-discovery-{a64,x64}`: B's kernel `#m` mount never reaches
+A's exporter.  A prints `mesh: announce ok conv=0; waiting for a call`
+and both guests report `/net/ether0/ifstats` `link: 1`; B prints
+`mesh: dialing 169.254.9.1!564` and never sees `mesh: incoming call
+accepted`.  The same A/B image, feed shape and QEMU stream venue pass
+`boot-r9-mesh-two-vm-stream-a64`, so the defect is isolated to this
+gate's two-guest `#I/tcp` accept path.  The discovery CI jobs are deferred
+until it is fixed.
 
 ## Next
 
-Owner Stop 3.  Do not start Wave 4 (`06-14` `aead_pager`) until the
-owner reviews the red two-VM leg and either clears the host evidence or
-directs the next diagnostic.
+Wave 4 (`06-14` `aead_pager`) may start; Owner Stop 4 remains its
+pause.
