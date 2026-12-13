@@ -34,12 +34,21 @@ pub const TOOLS: &[&str] = &[
     "v210", "vncv", "vncs", "vt", "winwatch", "yuv",
 ];
 
+/// The tool `name` runs: itself when it is one, or any `h<tool>` the
+/// images stage (`hpage`, `hvt`, …).
+pub fn canonical(name: &str) -> Option<&str> {
+    if TOOLS.contains(&name) {
+        return Some(name);
+    }
+    name.strip_prefix('h').filter(|tool| TOOLS.contains(tool))
+}
+
 pub use vnc::{Client as VncClient, Encoding, PixelFormat, Server as VncServer};
 pub use vt::Terminal;
 
 #[cfg(test)]
 mod tests {
-    use super::TOOLS;
+    use super::{TOOLS, canonical};
 
     #[test]
     fn every_gui_tool_is_named() {
@@ -52,5 +61,13 @@ mod tests {
         }
         assert!(!TOOLS.contains(&"abaco_typo_check"));
         assert!(TOOLS.contains(&"abaco"));
+    }
+
+    #[test]
+    fn the_images_h_prefixed_names_are_aliases() {
+        assert_eq!(canonical("png"), Some("png"));
+        assert_eq!(canonical("hpage"), Some("page"));
+        assert_eq!(canonical("hvt"), Some("vt"));
+        assert_eq!(canonical("hnotatool"), None);
     }
 }

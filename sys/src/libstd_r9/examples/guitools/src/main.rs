@@ -11,8 +11,9 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let invoked = args.first().map(|name| basename(name)).unwrap_or("guitools").to_string();
-    let (tool, operands): (String, &[String]) = if guitools::TOOLS.contains(&invoked.as_str()) {
-        (invoked, &args[1..])
+    let (tool, operands): (String, &[String]) = if let Some(tool) = guitools::canonical(&invoked)
+    {
+        (tool.to_string(), &args[1..])
     } else {
         match args.get(1).map(String::as_str) {
             Some("-l") | Some("--list") => {
@@ -21,11 +22,13 @@ fn main() -> ExitCode {
                 }
                 return ExitCode::SUCCESS;
             }
-            Some(tool) if guitools::TOOLS.contains(&tool) => (tool.to_string(), &args[2..]),
-            Some(other) => {
-                eprintln!("guitools: unknown tool {other}");
-                return ExitCode::from(2);
-            }
+            Some(tool) => match guitools::canonical(tool) {
+                Some(tool) => (tool.to_string(), &args[2..]),
+                None => {
+                    eprintln!("guitools: unknown tool {tool}");
+                    return ExitCode::from(2);
+                }
+            },
             None => {
                 eprintln!("usage: guitools <tool> [argument ...]");
                 eprintln!("tools: {}", guitools::TOOLS.join(" "));
