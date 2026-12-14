@@ -243,12 +243,13 @@ impl BigDec {
             if self.is_zero() {
                 return Err("divide by zero".into());
             }
-            let positive = self.pow(-exponent, scale.max(self.scale))?;
+            let pos_exp = exponent.checked_neg().ok_or_else(|| "exponent underflow".to_string())?;
+            let positive = self.pow(pos_exp, scale.max(self.scale))?;
             return BigDec::from_i64(1, 0).div(&positive, scale);
         }
         let mut result = BigDec::from_i64(1, 0);
         let mut base = self.clone();
-        let mut exponent = exponent as u32;
+        let mut exponent = exponent as u64;
         while exponent > 0 {
             if exponent & 1 == 1 {
                 result = result.mul(&base, scale);
@@ -408,5 +409,11 @@ mod tests {
         let (quotient, remainder) = a.negate().mul(&b).div_rem(&b).unwrap();
         assert_eq!(quotient.to_string(), a.negate().to_string());
         assert!(remainder.is_zero());
+    }
+
+    #[test]
+    fn pow_min_i64_no_overflow_panic() {
+        let dec = BigDec::from_i64(2, 0);
+        assert!(dec.pow(i64::MIN, 0).is_err());
     }
 }

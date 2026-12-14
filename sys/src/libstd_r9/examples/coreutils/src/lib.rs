@@ -174,7 +174,7 @@ pub fn run(
         "comm" => cmd::comm::run(args, stdout, stderr),
         "basename" => cmd::basename::run(args, stdout, stderr),
         "split" => cmd::split::run(args, stdin, stderr),
-        "bsplit" => cmd::bsplit::run(args, stderr),
+        "bsplit" => cmd::bsplit::run(args, stdin, stderr),
         "strings" => cmd::strings::run(args, stdin, stdout, stderr),
         "sum" => cmd::sum::run(args, stdin, stdout, stderr),
         "md5sum" => cmd::md5sum::run(args, stdin, stdout, stderr),
