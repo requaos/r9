@@ -96,9 +96,18 @@ pub fn config_from_lease(mut cfg: IfaceConfig, lease: &super::dhcp::Lease, hostn
     cfg
 }
 
-/// Apply the configuration to a live `/net`, one ctl write at a time.
-pub fn apply(net: &mut dyn NetFs, cfg: &IfaceConfig) -> Result<String, String> {
+/// Write the interface's `bind` verb alone — the donor's `binddevice`,
+/// which `dhcpquery` needs before it opens its broadcast socket.
+pub fn bind_media(net: &mut dyn NetFs, cfg: &IfaceConfig) -> Result<(), String> {
     let conv = clone_conv(net, "ipifc").map_err(|e| e.to_string())?;
+    for verb in cfg.verbs().into_iter().filter(|verb| verb.starts_with("bind ")) {
+        net.write_str(&format!("{conv}/ctl"), &verb).map_err(|e| format!("{verb}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Apply the configuration to a live `/net`, one ctl write at a time.
+pub fn apply(net: &mut dyn NetFs, cfg: &IfaceConfig) -> Result<String, String> {    let conv = clone_conv(net, "ipifc").map_err(|e| e.to_string())?;
     for verb in cfg.verbs() {
         net.write_str(&format!("{conv}/ctl"), &verb).map_err(|e| format!("{verb}: {e}"))?;
     }
@@ -154,11 +163,21 @@ pub fn cmd_ipconfig(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wr
         ipv6: a.has('6'),
         ..IfaceConfig::default()
     };
-    if a.has('D') {
+    // `ipconfig type dev` with no address and no verb is the donor's DHCP
+    // default (`main.c`'s doadd → dhcpquery); `-D` asks for it explicitly.
+    let dhcp_by_default = a.operands.len() == 2 && media != "loopback";
+    if a.has('D') || dhcp_by_default {
+        // The donor's order: bind the medium, then run the DORA over it
+        // (`binddevice` before `dhcpquery`), then fold the lease in.
+        let mut net = RealNet::net();
+        if let Err(e) = bind_media(&mut net, &cfg) {
+            let _ = writeln!(stderr, "ipconfig: dhcp bind: {e}");
+            return 1;
+        }
         let mac = read_mac(&mut RealNet::net(), &cfg.dev).unwrap_or(Mac([2, 0, 0, 0, 0, 1]));
         let host = cfg.hostname.clone().unwrap_or_else(|| "r9".into());
         let xid = std::process::id() ^ 0x4448_4350;
-        let mut t = match super::dhcp::UdpDhcpTransport::new("255.255.255.255") {
+        let mut t = match super::dhcp::NetDhcpTransport::new("255.255.255.255") {
             Ok(t) => t,
             Err(e) => {
                 let _ = writeln!(stderr, "ipconfig: {e}");
@@ -174,6 +193,32 @@ pub fn cmd_ipconfig(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wr
                 let _ = writeln!(stderr, "ipconfig: dhcp: {e}");
                 return 1;
             }
+        }
+        // The bind is already written; the lease's own verbs follow it.
+        let conv = match clone_conv(&mut net, "ipifc") {
+            Ok(conv) => conv,
+            Err(e) => {
+                let _ = writeln!(stderr, "ipconfig: {e}");
+                return 1;
+            }
+        };
+        for verb in cfg.verbs().into_iter().filter(|verb| !verb.starts_with("bind ")) {
+            if let Err(e) = net.write_str(&format!("{conv}/ctl"), &verb) {
+                let _ = writeln!(stderr, "ipconfig: {verb}: {e}");
+                return 1;
+            }
+        }
+        for verb in cfg.route_verbs() {
+            if let Err(e) = net.write_str("iproute", &verb) {
+                let _ = writeln!(stderr, "ipconfig: {verb}: {e}");
+                return 1;
+            }
+        }
+        if !cfg.ndb_record().is_empty()
+            && let Err(e) = net.write_str("ndb", &cfg.ndb_record())
+        {
+            let _ = writeln!(stderr, "ipconfig: ndb: {e}");
+            return 1;
         }
     } else {
         match a.operands.len() {
@@ -293,7 +338,7 @@ pub fn cmd_dhcpclient(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn 
     let host = a.value('h').unwrap_or("r9");
     let server = a.value('s').unwrap_or("255.255.255.255");
     let mac = a.value('m').and_then(|m| Mac::parse(m).ok()).unwrap_or(Mac([2, 0, 0, 0, 0, 1]));
-    let mut t = match super::dhcp::UdpDhcpTransport::new(server) {
+    let mut t = match super::dhcp::NetDhcpTransport::new(server) {
         Ok(t) => t,
         Err(e) => {
             let _ = writeln!(stderr, "dhcpclient: {e}");

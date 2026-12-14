@@ -159,45 +159,111 @@ pub fn pattern(size: usize) -> Vec<u8> {
     (0..size).map(|i| alphabet[i % alphabet.len()]).collect()
 }
 
+/// The address a bound interface holds — the donor's `myipvnaddr`.
+fn source_address(net: &mut dyn NetFs, v6: bool, dst: Ip) -> Option<Ip> {
+    let table = net.read_str("ipselftab").ok()?;
+    let addresses: Vec<Ip> =
+        table.split_whitespace().filter_map(|word| word.parse::<Ip>().ok()).collect();
+    let family = |ip: &Ip| if v6 { !ip.is_v4() } else { ip.is_v4() };
+    let candidates: Vec<Ip> =
+        addresses.into_iter().filter(|ip| family(ip) && !ip.is_unspecified()).collect();
+    let loopback = dst.is_loopback();
+    candidates.iter().copied().find(|ip| ip.is_loopback() == loopback).or(candidates.first().copied())
+}
+
 /// Run ping over `/net`: clone `icmp`, connect to `host!1`, then write a
 /// full packet and read the reply for each sequence.
 pub fn ping_net(net: &mut dyn NetFs, host: &str, cfg: &PingConfig, out: &mut dyn Write) -> Result<usize, String> {
     let proto = if cfg.v6 { "icmpv6" } else { "icmp" };
-    let conv = crate::netio::clone_conv(net, proto).map_err(|e| e.to_string())?;
     let (addr, _port) = crate::addr::parse_dial(&format!("{host}!1"))?;
-    net.write_str(&format!("{conv}/ctl"), &format!("connect {addr}!1"))
-        .map_err(|e| e.to_string())?;
+    let conv = net.connect(proto, &format!("{addr}!1")).map_err(|e| e.to_string())?;
     if cfg.v6 {
         net.write_str(&format!("{conv}/ctl"), "headers").map_err(|e| e.to_string())?;
     }
     let id = std::process::id() as u16;
     let payload = pattern(cfg.size);
-    let mut replies = 0usize;
+    let dst: Ip = addr.parse().map_err(|e: String| e)?;
+    let src = source_address(net, cfg.v6, dst).unwrap_or(Ip::V4([0; 4]));
+    // The replies are read by a thread of their own: devip's data read
+    // blocks until a message lands, and a sender that waited on its own
+    // first echo would never send the second (the donor's sender/reply
+    // split, `ping.c`).  The conversation stays open because `net` holds
+    // the clone descriptor for the call's life.
+    let data = format!("{conv}/data");
+    let reader = data.clone();
+    let answered: std::sync::Arc<std::sync::Mutex<Vec<u16>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = answered.clone();
+    let v6 = cfg.v6;
+    let count = cfg.count;
+    let _ = std::thread::spawn(move || {
+        let mut net = crate::netio::RealNet::net();
+        while let Ok(bytes) = net.read(&reader) {
+            let seq = if v6 {
+                crate::ip::ipv6::parse_echo6(&bytes).map(|(_, seq, _)| seq)
+            } else {
+                parse_echo(&bytes).map(|r| r.seq)
+            };
+            // The kernel overwrites the request's ident with the conv's own
+            // port (icmpkick), so a reply is matched by sequence: the conv
+            // carries one remote, and its socket filters by ident already.
+            let Some(seq) = seq.filter(|seq| u32::from(*seq) < count) else {
+                continue;
+            };
+            let Ok(mut guard) = seen.lock() else { break };
+            if guard.contains(&seq) {
+                continue;
+            }
+            guard.push(seq);
+            let enough = guard.len() >= count as usize;
+            drop(guard);
+            if enough {
+                break;
+            }
+        }
+    });
     let start = std::time::Instant::now();
     for seq in 0..cfg.count {
-        let dst: Ip = addr.parse().map_err(|e: String| e)?;
         let packet = if cfg.v6 {
-            crate::ip::ipv6::echo_request6(id, seq as u16, &payload, dst)
+            crate::ip::ipv6::echo_request6(id, seq as u16, &payload, src, dst)
         } else {
-            echo_request(id, seq as u16, &payload, Ip::V4([0; 4]), dst, 64)
+            echo_request(id, seq as u16, &payload, src, dst, 64)
         };
-        net.write(&format!("{conv}/data"), &packet).map_err(|e| e.to_string())?;
-        let reply = net.read(&format!("{conv}/data")).map_err(|e| e.to_string())?;
-        let ok = if cfg.v6 {
-            crate::ip::ipv6::parse_echo6(&reply).map(|(rid, rseq, _)| rid == id && rseq == seq as u16).unwrap_or(false)
-        } else {
-            parse_echo(&reply).map(|r| r.id == id && r.seq == seq as u16).unwrap_or(false)
-        };
-        if ok {
-            replies += 1;
-            if !cfg.quiet {
-                let _ = writeln!(out, "{seq}: 64 bytes from {host}: seq={seq} time={} ms", start.elapsed().as_millis());
-            }
-        } else if !cfg.quiet {
-            let _ = writeln!(out, "{seq}: bad reply from {host}");
-        }
-        if !cfg.flood && cfg.interval_ms > 0 {
+        net.write(&data, &packet).map_err(|e| e.to_string())?;
+        if !cfg.flood && cfg.interval_ms > 0 && seq + 1 < cfg.count {
             std::thread::sleep(std::time::Duration::from_millis(cfg.interval_ms));
+        }
+    }
+    // The donor's alarm bounds the whole run: the sends' own spacing plus
+    // two seconds for the last reply to land.
+    let budget = u64::from(cfg.count) * cfg.interval_ms + 2000;
+    let deadline = start + std::time::Duration::from_millis(budget);
+    loop {
+        {
+            let guard = answered.lock().map_err(|_| "ping: the reply lock is poisoned")?;
+            if guard.len() >= cfg.count as usize {
+                break;
+            }
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let mut ordered = answered
+        .lock()
+        .map_err(|_| "ping: the reply lock is poisoned")?
+        .clone();
+    ordered.sort_unstable();
+    let replies = ordered.len();
+    if !cfg.quiet {
+        for seq in &ordered {
+            let _ = writeln!(
+                out,
+                "{seq}: 64 bytes from {host}: seq={seq} time={} ms",
+                start.elapsed().as_millis()
+            );
         }
     }
     if !cfg.quiet {

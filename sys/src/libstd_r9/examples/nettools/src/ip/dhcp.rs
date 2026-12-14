@@ -339,7 +339,10 @@ impl UdpDhcpTransport {
         let sock = std::net::UdpSocket::bind(("0.0.0.0", DHCP_CLIENT_PORT))
             .or_else(|_| std::net::UdpSocket::bind(("0.0.0.0", 0)))
             .map_err(|e| format!("dhcp bind: {e}"))?;
-        sock.set_broadcast(true).map_err(|e| format!("dhcp broadcast: {e}"))?;
+        // Plan 9 has no SO_BROADCAST knob: a datagram to 255.255.255.255
+        // rides the route table's broadcast entry, so the knob's refusal is
+        // not fatal.
+        let _ = sock.set_broadcast(true);
         Ok(UdpDhcpTransport { sock, server: server.into() })
     }
 }
@@ -360,6 +363,67 @@ impl DhcpTransport for UdpDhcpTransport {
         let n = self.sock.recv(&mut buf).map_err(|e| format!("dhcp recv: {e}"))?;
         buf.truncate(n);
         Ok(buf)
+    }
+}
+
+/// A transport over r9's own `/net`: one conversation announces the DHCP
+/// client port for the replies, another sends the requests to the server.
+/// A conversation has no SO_BROADCAST and no read timeout, so the send
+/// rides the route table's broadcast entry and the waiting is ours (a
+/// reader thread and a bounded poll, as ping's).
+pub struct NetDhcpTransport {
+    net: crate::netio::RealNet,
+    broadcast: String,
+    replies: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>>,
+}
+
+impl NetDhcpTransport {
+    pub fn new(server: &str) -> Result<NetDhcpTransport, String> {
+        use crate::netio::NetFs as _;
+        let mut net = crate::netio::RealNet::net();
+        let broadcast = net
+            .connect("udp", &format!("{server}!{DHCP_SERVER_PORT}"))
+            .map_err(|e| format!("dhcp send socket: {e}"))?;
+        let listening = net
+            .announce("udp", &format!("*!{DHCP_CLIENT_PORT}"))
+            .map_err(|e| format!("dhcp announce: {e}"))?;
+        let replies =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<Vec<u8>>::new()));
+        let queue = replies.clone();
+        let data = format!("{listening}/data");
+        let _ = std::thread::spawn(move || {
+            let mut net = crate::netio::RealNet::net();
+            while let Ok(bytes) = net.read(&data) {
+                let Ok(mut queue) = queue.lock() else { return };
+                queue.push_back(bytes);
+            }
+        });
+        Ok(NetDhcpTransport { net, broadcast, replies })
+    }
+}
+
+impl DhcpTransport for NetDhcpTransport {
+    fn send(&mut self, packet: &[u8]) -> Result<(), String> {
+        use crate::netio::NetFs as _;
+        let path = format!("{}/data", self.broadcast);
+        self.net.write(&path, packet).map_err(|e| format!("dhcp send: {e}"))
+    }
+
+    fn recv(&mut self, timeout_ms: u64) -> Result<Vec<u8>, String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        loop {
+            {
+                let mut queue =
+                    self.replies.lock().map_err(|_| "dhcp: the reply lock is poisoned")?;
+                if let Some(reply) = queue.pop_front() {
+                    return Ok(reply);
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("dhcp recv: timeout".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 }
 

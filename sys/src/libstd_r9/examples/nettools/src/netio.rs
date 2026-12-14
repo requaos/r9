@@ -20,17 +20,51 @@ pub trait NetFs {
     fn write_str(&mut self, path: &str, s: &str) -> io::Result<()> {
         self.write(path, s.as_bytes())
     }
+
+    /// Open a conversation and control it through the descriptor `clone`
+    /// handed back — libc's `socket()` shape, which is how `dial` drives
+    /// the proto: the clone's own fd *is* the new conv's ctl, so the
+    /// connect rides it rather than a re-walked `N/ctl`.  Returns the
+    /// conv's path (`icmp/0`) for the data files.
+    fn connect(&mut self, proto: &str, addr: &str) -> io::Result<String> {
+        let conv = self.clone_conv(proto)?;
+        self.write_str(&format!("{conv}/ctl"), &format!("connect {addr}"))?;
+        Ok(conv)
+    }
+
+    /// Clone a conversation and return its path.
+    fn clone_conv(&mut self, proto: &str) -> io::Result<String> {
+        let text = self.read_str(&format!("{proto}/clone"))?;
+        let n = text.trim();
+        if n.is_empty() || !n.chars().all(|c| c.is_ascii_digit()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "clone did not name a conversation"));
+        }
+        Ok(format!("{proto}/{n}"))
+    }
+
+    /// Clone a conversation and announce `addr` on it — the donor's
+    /// `announce(3)`, whose clone descriptor stays open like `connect`'s.
+    fn announce(&mut self, proto: &str, addr: &str) -> io::Result<String> {
+        let conv = self.clone_conv(proto)?;
+        self.write_str(&format!("{conv}/ctl"), &format!("announce {addr}"))?;
+        Ok(conv)
+    }
 }
 
 /// The mounted tree, normally `/net`.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct RealNet {
     pub root: PathBuf,
+    /// Descriptors held for the caller's lifetime: a conversation is freed
+    /// when its LAST file closes (devip's `inuse`), so the clone's own
+    /// descriptor — libc's `socket()` — must stay open between the ctl
+    /// writes and the data.
+    held: Vec<fs::File>,
 }
 
 impl RealNet {
     pub fn new(root: impl Into<PathBuf>) -> RealNet {
-        RealNet { root: root.into() }
+        RealNet { root: root.into(), held: Vec::new() }
     }
 
     pub fn net() -> RealNet {
@@ -44,7 +78,15 @@ impl RealNet {
 
 impl NetFs for RealNet {
     fn read(&mut self, path: &str) -> io::Result<Vec<u8>> {
-        fs::read(self.path(path))
+        // ONE read, never `fs::read`: a conversation's data file is a
+        // datagram device with no end of file — after the first message a
+        // read blocks for the next, so a read-to-EOF would never return.
+        use std::io::Read;
+        let mut file = fs::File::open(self.path(path))?;
+        let mut buf = vec![0u8; 64 * 1024];
+        let n = file.read(&mut buf)?;
+        buf.truncate(n);
+        Ok(buf)
     }
 
     fn write(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
@@ -60,6 +102,30 @@ impl NetFs for RealNet {
         }
         out.sort();
         Ok(out)
+    }
+
+    /// libc's `socket()` then `dial`'s connect: the clone descriptor *is*
+    /// the new conv's ctl, and the connect rides it.
+    fn connect(&mut self, proto: &str, addr: &str) -> io::Result<String> {
+        use std::io::{Read as _, Write as _};
+        let mut clone = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.path(&format!("{proto}/clone")))?;
+        let mut number = String::new();
+        clone.read_to_string(&mut number)?;
+        let n = number.trim();
+        if n.is_empty() || !n.chars().all(|c| c.is_ascii_digit()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "clone did not name a conversation",
+            ));
+        }
+        clone.write_all(format!("connect {addr}").as_bytes())?;
+        // The clone's descriptor IS the conv's ctl and its open reference:
+        // drop it here and the connect would free the conversation.
+        self.held.push(clone);
+        Ok(format!("{proto}/{n}"))
     }
 }
 
