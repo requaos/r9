@@ -1,0 +1,4 @@
+# Desktop shells inherit the running rio; never start a second instance.
+path=(/bin /arm64/bin /rc/bin /usr/glenda/bin/rc /usr/glenda/bin/$cputype .)
+prompt=('term% ' '	')
+fn term%{ $* }

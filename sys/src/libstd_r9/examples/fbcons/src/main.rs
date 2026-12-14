@@ -1,0 +1,131 @@
+//! `fbcons`: authenticate before termrc starts any desktop services.
+
+#![forbid(unsafe_code)]
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+
+use guitools::canvas::{self, Draw};
+use guitools::pixel::{Image, Rgba};
+use r9_draw::display::{Display, DrawTransport, FsDrawTransport};
+use r9_draw::input::Keyboardctl;
+
+const MAX_LOGIN_CHARS: usize = 1024;
+
+struct RawConsole(File);
+
+impl RawConsole {
+    fn enable() -> io::Result<Self> {
+        let mut file = OpenOptions::new().write(true).open("/dev/consctl")?;
+        Write::write_all(&mut file, b"rawon")?;
+        Write::flush(&mut file)?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for RawConsole {
+    fn drop(&mut self) {
+        let _ = Write::write_all(&mut self.0, b"rawoff");
+        let _ = Write::flush(&mut self.0);
+    }
+}
+
+fn main() {
+    if std::env::args().skip(1).any(|arg| arg == "--version") {
+        println!("fbcons graphical-login-1");
+        return;
+    }
+    if let Err(error) = run() {
+        eprintln!("fbcons: {error}; authentication remains closed");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> io::Result<()> {
+    let mut display = Display::<FsDrawTransport>::connect()
+        .map_err(|error| io::Error::new(error.kind(), format!("open /dev/draw: {error}")))?;
+    let rect = display.screen_rect();
+    let mut raster = Image::filled(rect.dx().max(1) as u32, rect.dy().max(1) as u32, Rgba::DARK);
+    // Raw mode suppresses kernel echo. Unlike Keyboardctl::open's optional
+    // consctl handling, login refuses to continue unless rawon succeeds.
+    let _raw_console = RawConsole::enable()
+        .map_err(|error| io::Error::new(error.kind(), format!("enable raw #c/consctl: {error}")))?;
+    let input = File::open("/dev/cons")
+        .map_err(|error| io::Error::new(error.kind(), format!("open /dev/cons: {error}")))?;
+    let mut keyboard = Keyboardctl::with_transport(input);
+    let mut status = "local first-boot authentication";
+    loop {
+        let credential = fbcons::load(fbcons::CREDENTIAL_PATH).map_err(|error| {
+            let _ = paint(
+                &mut display,
+                &mut raster,
+                "credential unavailable; authentication closed",
+                "",
+                "",
+            );
+            io::Error::new(error.kind(), format!("read {}: {error}", fbcons::CREDENTIAL_PATH))
+        })?;
+        let user = read_line(&mut display, &mut raster, &mut keyboard, "user: ", true, status)?;
+        let password =
+            read_line(&mut display, &mut raster, &mut keyboard, "password: ", false, status)?;
+        if credential.matches(&user, &password) {
+            paint(&mut display, &mut raster, "login accepted", "", "")?;
+            return Ok(());
+        }
+        status = "login incorrect; try again";
+        paint(&mut display, &mut raster, status, "", "")?;
+    }
+}
+
+fn read_line<T: DrawTransport + 'static>(
+    display: &mut Display<T>,
+    raster: &mut Image,
+    keyboard: &mut Keyboardctl,
+    prompt: &str,
+    echo: bool,
+    status: &str,
+) -> io::Result<String> {
+    let mut line = String::new();
+    paint(display, raster, status, prompt, "")?;
+    loop {
+        let rune = keyboard
+            .read_rune()
+            .map_err(|error| io::Error::new(error.kind(), format!("read /dev/cons: {error}")))?;
+        match rune {
+            '\n' | '\r' => return Ok(line),
+            '\u{04}' => {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "login input cancelled"));
+            }
+            '\u{08}' | '\u{7f}' => {
+                line.pop();
+            }
+            '\u{15}' => line.clear(),
+            ch if !ch.is_control() && line.chars().count() < MAX_LOGIN_CHARS => line.push(ch),
+            _ => {}
+        }
+        let visible = if echo { line.as_str() } else { "" };
+        paint(display, raster, status, prompt, visible)?;
+    }
+}
+
+fn paint<T: DrawTransport + 'static>(
+    display: &mut Display<T>,
+    raster: &mut Image,
+    status: &str,
+    prompt: &str,
+    input: &str,
+) -> io::Result<()> {
+    raster.clear(Rgba::new(14, 20, 30));
+    raster.fill_rect(0, 0, raster.width as i32, 42, Rgba::new(30, 48, 68));
+    raster.text(18, 12, "R9 GRAPHICAL CONSOLE", 2, Rgba::new(220, 235, 245));
+    raster.text(18, 68, "boot complete -- local login required", 2, Rgba::WHITE);
+    raster.text(18, 104, status, 1, Rgba::new(150, 190, 210));
+    if !prompt.is_empty() {
+        raster.text(18, 150, prompt, 2, Rgba::new(215, 225, 220));
+        let x = 18 + prompt.chars().count() as i32 * 12;
+        raster.text(x, 150, input, 2, Rgba::new(215, 225, 220));
+        let cursor_x = x + input.chars().count() as i32 * 12;
+        raster.fill_rect(cursor_x, 165, 12, 2, Rgba::new(90, 220, 180));
+    }
+    canvas::paint(display, raster)
+}
