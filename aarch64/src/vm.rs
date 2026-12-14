@@ -1014,6 +1014,11 @@ impl RootPageTable {
             } else {
                 None
             };
+            // ARMv8 Break-Before-Make when replacing a valid L2 table or block
+            // descriptor with a new 2 MiB block descriptor.
+            if old.valid() {
+                vmtrait_impl.write_entry(l2_slot, Entry::empty());
+            }
             // Level 2 block descriptor MUST have page_or_table = false.
             let block_entry = entry.with_page_or_table(false);
             vmtrait_impl.write_entry(l2_slot, block_entry);
@@ -1812,16 +1817,21 @@ mod tests {
 
     struct TestVmTrait {
         root_page_table: RootPageTable,
+        transitions: core::cell::RefCell<alloc::vec::Vec<(bool, bool)>>,
     }
 
     impl TestVmTrait {
         fn new() -> Self {
-            Self { root_page_table: RootPageTable::empty() }
+            Self {
+                root_page_table: RootPageTable::empty(),
+                transitions: core::cell::RefCell::new(alloc::vec::Vec::new()),
+            }
         }
     }
 
     impl VmTrait for TestVmTrait {
         fn write_entry(&self, dest_entry: &mut Entry, entry: Entry) {
+            self.transitions.borrow_mut().push((dest_entry.valid(), entry.valid()));
             *dest_entry = entry;
         }
 
@@ -1983,5 +1993,45 @@ mod tests {
         assert_eq!(ro_slot.access_permission(), AccessPermission::AllRo);
         assert!(table.unmap_2m(&mut vmt, RootPageTableType::User, ro_va));
         assert!(table.leaf_entry_with_size_mut(&vmt, RootPageTableType::User, ro_va).is_none());
+    }
+
+    #[test]
+    fn map_user_2m_replacing_l3_obeys_break_before_make() {
+        let mut alloc = TestPageAllocator::new();
+        let mut vmt = TestVmTrait::new();
+        let mut table = RootPageTable::empty();
+
+        let base_va: usize = 0x0000_0000_4000_0000;
+        let block_pa = PhysAddr::new(0x0000_0000_8020_0000);
+        table
+            .map_to(
+                &mut alloc,
+                &mut vmt,
+                Entry::rw_user_data().with_phys_addr(PhysAddr::new(0x8000_1000)),
+                base_va,
+                PageSize::Page4K,
+                RootPageTableType::User,
+            )
+            .expect("seed L3 table");
+        let (slot4k, _) = table
+            .leaf_entry_with_size_mut(&vmt, RootPageTableType::User, base_va)
+            .expect("4k leaf");
+        *slot4k = Entry::empty();
+
+        vmt.transitions.borrow_mut().clear();
+        let replaced = table
+            .map_user_2m_replacing_l3(
+                &mut alloc,
+                &mut vmt,
+                Entry::rw_user_data().with_phys_addr(block_pa),
+                base_va,
+                RootPageTableType::User,
+            )
+            .expect("replace valid L2 table descriptor with 2M block");
+        assert!(replaced.is_some());
+        // Replacing a valid L2 table descriptor with a 2M block descriptor must
+        // clear the slot to invalid first (`(true, false)` then `(false, true)`),
+        // never overwrite a valid descriptor directly (`(true, true)`).
+        assert_eq!(*vmt.transitions.borrow(), alloc::vec![(true, false), (false, true)]);
     }
 }
