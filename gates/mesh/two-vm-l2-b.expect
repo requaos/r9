@@ -95,6 +95,8 @@ if {$expect_mode eq "refused"} {
 
 stage $client_id mounted {\n% }
 send "cd $target; $env(R9_BIN)\r"
+stage $client_id bulkpage-exec {mesh: bulkpage exec staged mount=[0-9]+ pages=[0-9]+}
+stage $client_id bulkpage-fault {mesh: bulkpage fault pid=[0-9]+ va=0x[0-9a-f]{5,}}
 stage $client_id hello {hello from std on r9: 1 argument\(s\), pid [0-9]+}
 
 if {[info exists env(R9_RINGTEST)] && $env(R9_RINGTEST) ne ""} {
