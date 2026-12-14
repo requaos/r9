@@ -962,8 +962,13 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
     let mut va = old_end.next_multiple_of(PAGE_SIZE_4K);
     let limit = new_end.next_multiple_of(PAGE_SIZE_4K);
     while va < limit {
-        let pa = pagealloc::allocate_physpage().map_err(|_| "brk: out of memory")?;
-        map_kernel_alias(pa.addr())?;
+        let Ok(pa) = pagealloc::allocate_physpage() else {
+            break;
+        };
+        if map_kernel_alias(pa.addr()).is_err() {
+            let _ = pagealloc::deallocate_physpage(pa);
+            break;
+        }
         // SAFETY: the page's KZERO+PA alias was just (re)mapped r/w in
         // the kernel table above; one full fresh page, owned.
         unsafe {
@@ -2239,16 +2244,57 @@ impl Proc {
     /// back into the new image's tables, each with its own leaf, and
     /// their records into the log.
     pub fn remap_attached_pages(&mut self, records: &[MappingRecord]) -> Result<()> {
-        for rec in records {
-            let entry = rec.kind.entry().with_phys_addr(PhysAddr::new(rec.phys as u64));
-            if rec.size == port::mem::PAGE_SIZE_2M {
-                if let Some(l3) = crate::fault::map_active_user_2m(rec.va, entry)? {
-                    crate::swap_arch::quarantine_frame(l3.addr(), port::smp::request_epoch());
+        let root = self.root_table;
+        self.remap_attached_pages_with(
+            records,
+            |rec| {
+                let entry = rec.kind.entry().with_phys_addr(PhysAddr::new(rec.phys as u64));
+                if rec.size == port::mem::PAGE_SIZE_2M {
+                    if let Some(l3) = crate::fault::map_active_user_2m(rec.va, entry)? {
+                        crate::swap_arch::quarantine_frame(l3.addr(), port::smp::request_epoch());
+                    }
+                } else {
+                    crate::fault::map_active_user(rec.va, entry)?;
                 }
-            } else {
-                crate::fault::map_active_user(rec.va, entry)?;
+                Ok(())
+            },
+            |rec| {
+                if rec.size == port::mem::PAGE_SIZE_2M {
+                    if !root.is_null() {
+                        let mut vmt = VmTraitImpl {};
+                        // SAFETY: `root` names this proc's own user root table on
+                        // the executing CPU during `exec_replace`.
+                        let _ = unsafe { (*root).unmap_2m(&mut vmt, RootPageTableType::User, rec.va) };
+                    }
+                } else {
+                    let _ = crate::fault::map_active_user(rec.va, Entry::empty());
+                }
+            },
+        )
+    }
+
+    fn remap_attached_pages_with(
+        &mut self,
+        records: &[MappingRecord],
+        mut map_one: impl FnMut(&MappingRecord) -> Result<()>,
+        mut unmap_one: impl FnMut(&MappingRecord),
+    ) -> Result<()> {
+        for (idx, rec) in records.iter().enumerate() {
+            if let Err(err) = map_one(rec) {
+                for prev in &records[..idx] {
+                    unmap_one(prev);
+                    self.mapping_log.remove(prev.va);
+                }
+                return Err(err);
             }
-            self.mapping_log.insert(*rec).map_err(|_| "exec: attached page record failed")?;
+            if self.mapping_log.insert(*rec).is_err() {
+                unmap_one(rec);
+                for prev in &records[..idx] {
+                    unmap_one(prev);
+                    self.mapping_log.remove(prev.va);
+                }
+                return Err("exec: attached page record failed");
+            }
         }
         Ok(())
     }
@@ -2620,7 +2666,7 @@ fn alloc_proc(name: &str, is_kproc: bool) -> Result<ProcGuard> {
     {
         let mut physalloc = PhysPageAllocator {};
         let mut vmt = VmTraitImpl {};
-        vm::kernel_pagetable()
+        if vm::kernel_pagetable()
             .map_phys_range(
                 &mut physalloc,
                 &mut vmt,
@@ -2631,7 +2677,11 @@ fn alloc_proc(name: &str, is_kproc: bool) -> Result<ProcGuard> {
                 PageSize::Page4K,
                 RootPageTableType::Kernel,
             )
-            .map_err(|_| "proc: root table map failed")?;
+            .is_err()
+        {
+            let _ = pagealloc::deallocate_physpage(root_pa);
+            return Err("proc: root table map failed");
+        }
     }
     let root_ptr = physaddr_as_ptr_mut_offset_from_kzero::<RootPageTable>(root_pa);
     // SAFETY: root_pa's KZERO+PA alias was just mapped r/w in the kernel
@@ -5030,7 +5080,10 @@ fn rfork_copy(
                     Some(SegKind::Bss) => {
                         let pa =
                             pagealloc::allocate_physpage().map_err(|_| "rfork: sweep page alloc failed")?;
-                        map_kernel_alias(pa.addr())?;
+                        if let Err(err) = map_kernel_alias(pa.addr()) {
+                            let _ = pagealloc::deallocate_physpage(pa);
+                            return Err(err);
+                        }
                         // SAFETY: the page's KZERO+PA alias was just (re)mapped r/w
                         // in the kernel table above; one full fresh page, owned.
                         unsafe {
@@ -7170,5 +7223,39 @@ mod exit_probe_tests {
         let mut table = PROC_TABLE.lock(&node);
         table.procs[usize::from(user_slot)] = None;
         table.procs[usize::from(kproc_slot)] = None;
+    }
+
+    #[test]
+    fn partial_remap_attached_pages_failure_unwinds_reinserted_records() {
+        use super::{MappingRecord, SegKind};
+        let (slot, _pid) = mock_in_table("remap-unwind");
+        let mut proc = {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            table.procs[usize::from(slot)].take().expect("mock proc")
+        };
+        let r0 = MappingRecord::at(0x3000_0000, 0x8010_0000, SegKind::Attached);
+        let r1 = MappingRecord::at(0x3000_1000, 0x8010_1000, SegKind::Attached);
+        let mut unmapped = alloc::vec::Vec::new();
+        let res = proc.remap_attached_pages_with(
+            &[r0, r1],
+            |rec| {
+                if rec.va == r1.va {
+                    Err("fault: user map failed")
+                } else {
+                    Ok(())
+                }
+            },
+            |rec| unmapped.push(rec.va),
+        );
+        assert_eq!(res, Err("fault: user map failed"));
+        // `exec_replace` calls `free_detached_pages(&kept_records)` and then
+        // `exit_tail` -> `free_user_mappings()`; leaving `r0` in `mapping_log`
+        // causes `r0` to be released/freed twice!
+        assert!(
+            proc.mapping_log.get(r0.va).is_none(),
+            "failed remap must unwind already-inserted records out of mapping_log",
+        );
+        assert_eq!(unmapped, alloc::vec![r0.va]);
     }
 }

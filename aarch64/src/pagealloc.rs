@@ -504,6 +504,7 @@ pub fn allocate_virtpage(
     ) {
         Ok(VirtPage4KGuard(page_va.start() as *mut VirtPage4K))
     } else {
+        let _ = deallocate_physpage(page_pa);
         println!("error:pagealloc:allocate_virtpage:unable to map");
         Err(PageAllocError::UnableToMap)
     }

@@ -1049,7 +1049,7 @@ fn map_one_user_page(
     unsafe {
         let mut physalloc = PhysPageAllocator {};
         let mut vmt = VmTraitImpl {};
-        (*proc.root_table)
+        if (*proc.root_table)
             .map_to(
                 &mut physalloc,
                 &mut vmt,
@@ -1058,12 +1058,16 @@ fn map_one_user_page(
                 PageSize::Page4K,
                 RootPageTableType::User,
             )
-            .map_err(|_| "exec: user page map failed")?;
+            .is_err()
+        {
+            let _ = pagealloc::deallocate_physpage(pa);
+            return Err("exec: user page map failed");
+        }
     }
     {
         let mut physalloc = PhysPageAllocator {};
         let mut vmt = VmTraitImpl {};
-        vm::kernel_pagetable()
+        if vm::kernel_pagetable()
             .map_phys_range(
                 &mut physalloc,
                 &mut vmt,
@@ -1074,7 +1078,23 @@ fn map_one_user_page(
                 PageSize::Page4K,
                 RootPageTableType::Kernel,
             )
-            .map_err(|_| "exec: kernel alias map failed")?;
+            .is_err()
+        {
+            // SAFETY: `proc.root_table` is under construction on this CPU; roll
+            // back the unrecorded user leaf before returning `pa` to pagealloc.
+            unsafe {
+                let _ = (*proc.root_table).map_to(
+                    &mut physalloc,
+                    &mut vmt,
+                    Entry::empty(),
+                    va,
+                    PageSize::Page4K,
+                    RootPageTableType::User,
+                );
+            }
+            let _ = pagealloc::deallocate_physpage(pa);
+            return Err("exec: kernel alias map failed");
+        }
     }
     // SAFETY: pa's KZERO+PA alias was just mapped r/w in the kernel
     // table above; one full page is zeroed.
