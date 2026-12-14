@@ -1,13 +1,14 @@
 # Plan 06-14 — `BulkPage` Sealed-Frame Demand Pager (`DIST-16`)
 
 **Status (2026-12-13).  Implementation complete; `DIST-16` ticked.  §15.C
-pins 6 and 7 are RED → GREEN; the pin 8 two-VM gate is green with an
-in-guest `BulkPage` pager self-test, and the remaining "remote file bytes
-themselves arrive as `BulkPage` DMA frames" step is called out below as the
-one open harness item for the owner's decision at Stop 4.**
+pins 6–8 are RED → GREEN.  The pin 8 follow-up — the mounted binary's own
+bytes arriving as staged `BulkPage` DMA frames and its text faulting lazily
+through the pager — is landed on `phase-06/bulkpage-remote-exec` and 100%
+closed (see §15.C pin 8 below and the 06-15 follow-up section).**
 
 Implementation commit: `0601a74a` (`feat(pager): land the BulkPage
 sealed-frame demand pager (DIST-16)`), followed by the records commit.
+Pin 8 follow-up: `phase-06/bulkpage-remote-exec` (06-15 commits, below).
 
 RED evidence: `06-14-RED.log` — `port/tests/aead_pager_test.rs` does not
 build before `ds::aead_pager` exists and the retiring-generation drain seam
@@ -153,14 +154,103 @@ in-tree default path is short enough on `main` and unchanged.
   same `handle_marker`/drain seam on the server side.)
 - **Pin 8** — `aead_exportfs_two_vm_virtionet_mount_and_exec`: the slirp
   gate (`two-vm-virtionet.expect`) and the certified stream/rekey/discovery
-  gates mount `/n/remote` and execute the remote ELF64 on aarch64; the
-  x86_64 kernel builds.  The in-guest pager self-test proves the sealed-page
-  CAS, the arch dual-path store/scrub and the retiring-generation drain on
-  real frames on every boot.  **Open item for Stop 4:** the mounted binary's
-  bytes still travel the Metadata `Rread` path; routing the exec image
-  itself through staged `BulkPage` frames (and registering its text segment
-  with `pager_bridge`) is the remaining end-to-end demand-paged-exec step.
-  It is recorded here rather than claimed done.
+  gates mount `/n/remote` (or `/mnt`) and execute the remote ELF64 on
+  aarch64; the x86_64 kernel builds.  **100% CLOSED (2026-12-13):** the
+  mounted binary's own `Exec`/`Rodata` pages now arrive as staged
+  `MeshLane::BulkPage` `Rread` frames, are decrypted lazily on the first
+  fault through `pager_bridge` + `aead_fault`, and drain under an in-band
+  marker before the retiring keys are scrubbed.  The gate asserts
+  `mesh: bulkpage exec staged mount=0 pages=45` and
+  `mesh: bulkpage fault pid=… va=…` on Node B before `hello from std`.  See
+  the 06-15 follow-up below.
+
+## 06-15 follow-up — remote `exec` text over staged `BulkPage` frames
+
+Landed on branch `phase-06/bulkpage-remote-exec` (worktree
+`.worktrees/phase-06-bulkpage-remote-exec`).
+
+Commits: `2a10d108` (server `Rread` lane), `fd8a1c55` (client staging,
+pager plumbing and the host pin), `fb59e655` (arch exec registration and
+faults), `28794da3` (gate markers), followed by this records commit.
+
+### Server `Rread` on the bulk lane (`port/src/exportfs.rs`)
+
+A `Tread` whose offset is 4 KiB-aligned and whose count is at least 4096
+(only an exec page request, since `devmnt`'s ordinary per-RPC cap is 4072)
+is answered with an `Rread` on `MeshLane::BulkPage`: the 4-byte count is
+encrypted at ChaCha20 counter 0 and each 4 KiB page at `1 + 64 * pkt_page_idx`.
+Small/unaligned and volatile reads stay on Metadata/Control unchanged.
+
+### Client staging (`port/src/{devmnt.rs,aead_loop.rs,pager_bridge.rs}`)
+
+- `devmnt::read_sealed_pages(chan, file_off, page_count, pager)` sends one
+  page-aligned `Tread` per page and registers a pending read with the sealed
+  adapter by tag; the adapter opens the reply with `decrypt_inline = false`
+  and calls `BulkPagePager::stage_bulk`, which allocates one frame per page
+  and stages the verified ciphertext.  Nothing decrypts a page on RX.
+- `read_all_except` / `pread` (quiet variants for exec) build the plaintext
+  file around the sealed page holes, so the retained byte source has no
+  plaintext copy of the staged pages.
+- Ordinary `devmnt::read` is untouched: its 4072-byte cap never produces a
+  bulk-lane request, so `cat`, `ls`, `dd` and non-aligned reads stay on the
+  Metadata path byte-for-byte.
+- `SealedSegmentPager` gained the in-place materializer, frame reservation
+  and a drop sweep for un-faulted frames; `install_mount_generation` now runs
+  after the client cutover, and `drain_mount_generation` materializes every
+  still-sealed exec page under the retiring keys.
+
+### Remote exec registration (`{aarch64,x86_64}/src/{exec.rs,syscall.rs,proc.rs,fault.rs,aead_fault.rs}`)
+
+- `exec_backing_for` reads the ELF/a.out header and program headers normally,
+  enumerates the page-aligned `Exec`/`Rodata` pages, stages them through
+  `devmnt::read_sealed_pages` into one `SealedSegmentPager` per page, closes
+  the exec fid without pumping a due re-key, and returns
+  `ByteBacking::MntSealed`.
+- `exec_replace` registers every page in `pager_bridge` after the new tables
+  stand, prints `mesh: bulkpage exec staged mount=<id> pages=<n>`, then pumps
+  the deferred cutover; its drain sees every staged page before the keys are
+  scrubbed.
+- The first materialization per proc prints
+  `mesh: bulkpage fault pid=<pid> va=<va>`.  `ensure_user_resident` now takes
+  the pager path too (a syscall-context read of a staged rodata page must not
+  read the zeroed backing), and `Proc::free_user_mappings` calls
+  `pager_bridge::unregister_process(pid)` so exit/re-exec releases every
+  staged frame (mapped frames are freed by the mapping walk; sealed and
+  drain-resident frames by the pager drop sweep).
+- `KernelFrames` reserves/releases frames through the safe `pagealloc`
+  interface; the in-place decryption reuses the audited `commit_page` /
+  SIMD-scrub routines.  Zero new unsafe.
+
+### Host pin
+
+`aead_exportfs_bulkpage_rread_stages_sealed_and_fault_decrypts` in
+`port/tests/aead_pager_test.rs`: exportfs answers a 4096-byte aligned
+`Tread` with a `PAGE_ALIGNED` `Rread` sealed on `MeshLane::BulkPage`; opening
+it without inline decryption leaves the page as ciphertext; staging decrypts
+nothing; the first fault materializes the exact plaintext bytes; a second
+page stages unfaulted and the in-band marker drain materializes it
+byte-for-byte before `superseded_keys` reports `Zeroized`.
+
+### Verification (twice consecutively, `nix develop`)
+
+Both passes are byte-identical in outcome.  Pass B counts:
+
+| Leg | Result |
+|---|---|
+| `cargo xtask check` | PASS |
+| `cargo xtask clippy` | PASS |
+| `cargo xtask test` | 3,035 passed / 0 failed / 6 ignored (148 legs) |
+| `cargo xtask test-9p` | 428 passed / 0 failed (34 legs: 17 files × default + scalar) |
+| `cargo xtask test-user` | 643 passed / 0 failed (21 legs) |
+| `cargo xtask build --arch aarch64 --config virtshell` | PASS |
+| `cargo xtask build --arch x86-64 --config q35cpu` | PASS |
+| `nix run .#boot-r9-mesh-two-vm-stream-a64` | PASS — Node B stages 45 pages over BulkPage and faults lazily before `hello from std` |
+| `nix run .#boot-r9-mesh-two-vm-stream-rekey-a64` | PASS — `mesh: bulkpage exec staged` → client/server generation 1 → first fault |
+| `nix run .#boot-r9-mesh-discovery-a64` | PASS |
+| `nix run .#boot-r9-smoke` | PASS (all stages) |
+
+Gate note: QEMU's Unix-socket `sun_path` limit still needs
+`R9_GATE_OUT=/tmp/...` for the worktree paths (unchanged from 06-14).
 
 ## Scope boundary (unchanged)
 

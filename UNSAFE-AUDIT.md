@@ -2228,3 +2228,13 @@ architectures.  The two host pins (`port/tests/aead_pager_test.rs`) and the
 migd adapter (`DsAeadPager`) use safe frame buffers only; the in-guest
 `pager_bridge::selftest` runs the audited routines on two real kernel frames
 on every `dev_exec` boot.
+
+### Plan 06-15 delta — mounted exec over `BulkPage` (2026-12-13)
+
+**Zero new unsafe.**  The follow-up routes `#m` exec images through the same
+audited routines: `ArchFaultCommit::alloc_cipher_frame`/`free_cipher_frame`
+call the safe `pagealloc` interface, the in-place materializer reuses
+`commit_page`, and the three host pins (`aead_pager_test.rs` now carries
+pins 6, 7 and the pin-8 exportfs/staging/drain pin) are safe frame buffers.
+No block, unsafe fn, unsafe impl or extern block changed the counts above;
+`ds/`, `port/` and `crypto/` remain at their approved floors.

@@ -8,6 +8,23 @@
 into `main`; the pin 8 exec-over-`BulkPage` wiring is accepted as a tracked
 follow-up.  No push.
 
+## Addendum (2026-12-13, later) — pin 8 follow-up landed
+
+Branch `phase-06/bulkpage-remote-exec` (worktree
+`.worktrees/phase-06-bulkpage-remote-exec`) closes the follow-up:
+`exportfs` sends page-aligned `Rread` replies on `MeshLane::BulkPage`;
+`devmnt`/`aead_loop` stage their ciphertext into `SealedSegmentPager`s
+without RX decryption; and `sys_exec` on a `DEV_MNT` AEAD mount stages the
+binary's `Exec`/`Rodata` pages, registers them, and faults them in lazily
+through `pager_bridge` + `aead_fault`.  Node B now prints
+`mesh: bulkpage exec staged mount=0 pages=45` and
+`mesh: bulkpage fault pid=51 va=0x10000` before `hello from std`, and the
+rekey gate drains the staged text before scrubbing generation 0.  Host pin:
+`aead_exportfs_bulkpage_rread_stages_sealed_and_fault_decrypts`.  All
+verification (check, clippy, test, test-9p, test-user, both builds, stream,
+rekey, discovery, smoke) is green twice consecutively; details and commit
+hashes are in `06-14-SUMMARY.md` §06-15.  **§15.C pin 8 is 100% CLOSED.**
+
 ## What is ready for review
 
 1. **`ds/src/aead_pager.rs`** — `#![forbid(unsafe_code)]`.  The ticket state
