@@ -13,15 +13,11 @@
 
 set -euo pipefail
 
-HARVEY="${R9_HARVEY_DIR_ARM64:-}"
 R9_ROOT="${R9_ROOT:-$PWD}"
 R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/swap-r9}"
 
 err() { echo "error: $*" >&2; exit 1; }
 
-[ -n "$HARVEY" ] || err "R9_HARVEY_DIR_ARM64 unset — run via nix run .#boot-r9-swap"
-[ -d "$HARVEY" ] || err "R9_HARVEY_DIR_ARM64=$HARVEY: not a directory"
-[ -f "$HARVEY/HARVEY-TREE" ] || err "$HARVEY missing HARVEY-TREE"
 [ -f "$R9_ROOT/Cargo.toml" ] || err "R9_ROOT=$R9_ROOT is not an r9 checkout"
 [ -f "$R9_ROOT/xtask/manifests/arm64/swap.toml" ] || err "xtask/manifests/arm64/swap.toml missing"
 
@@ -64,7 +60,6 @@ R9_PALLOC_MAX_FRAMES="${R9_PALLOC_MAX_FRAMES:-4096}"
 R9_ZRAM="${R9_ZRAM:-8M}"
 export R9_MEM R9_PALLOC_MAX_FRAMES R9_ZRAM
 
-echo "== r9 tree:     $HARVEY"
 echo "== r9 root:     $R9_ROOT"
 echo "== gate output: $R9_GATE_OUT"
 echo "== kernel:      $R9_KERNEL"

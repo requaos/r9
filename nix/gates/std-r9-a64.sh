@@ -14,7 +14,6 @@
 # (nix/gates/std-suite-a64.sh, boot-r9-std-suite-a64).
 #
 # Env contract:
-#   R9_HARVEY_DIR_ARM64 REQUIRED — the read-only arm64 tree.
 #   R9_ROOT             the r9 checkout root (default $PWD).
 #   R9_KERNEL_PKG       REQUIRED — the kernel-virt package store path.
 #   R9_GATE_OUT         output dir (default target/gates/std-r9-a64).
@@ -29,16 +28,10 @@
 
 set -euo pipefail
 
-HARVEY="${R9_HARVEY_DIR_ARM64:-}"
 R9_ROOT="${R9_ROOT:-$PWD}"
 R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/std-r9-a64}"
 
 err() { echo "error: $*" >&2; exit 1; }
-
-[ -n "$HARVEY" ] || err "R9_HARVEY_DIR_ARM64 unset — run via the flake app (nix run .#boot-r9-std-a64), which exports the read-only arm64 tree"
-[ -d "$HARVEY" ] || err "R9_HARVEY_DIR_ARM64=$HARVEY: not a directory (unrealised store path?)"
-[ -f "$HARVEY/HARVEY-TREE" ] \
-	|| err "$HARVEY does not look like the flake-built Harvey tree (missing HARVEY-TREE)"
 
 [ -f "$R9_ROOT/Cargo.toml" ] \
 	|| err "R9_ROOT=$R9_ROOT is not an r9 checkout (missing Cargo.toml)"
@@ -83,7 +76,6 @@ if [ ! -f "$R9_DTB_SRC" ]; then
 fi
 [ -n "$R9_DTB_SRC" ] && [ -f "$R9_DTB_SRC" ] || err "$R9_DTB_NAME not found under $R9_KERNEL_PKG"
 
-echo "== r9 tree:     $HARVEY"
 echo "== r9 root:     $R9_ROOT"
 echo "== gate output: $R9_GATE_OUT"
 echo "== kernel:      $R9_KERNEL"
@@ -92,7 +84,7 @@ echo "== shape:       $R9_MACHINE accel=$R9_ACCEL cpu=$R9_CPU mem=$R9_MEM"
 mkdir -p "$R9_GATE_OUT"
 echo "== step 1/3: assembling image bootfs (cargo xtask image --arch aarch64 --image bootfs)"
 ( cd "$R9_ROOT" && cargo xtask image --arch aarch64 --image bootfs ) \
-	|| err "bootfs image assembly failed (the engine's diagnostics are above; tree: $HARVEY)"
+	|| err "bootfs image assembly failed (the engine's diagnostics are above)"
 R9_INITRD="$R9_ROOT/target/images/aarch64/bootfs.paq"
 [ -s "$R9_INITRD" ] || err "$R9_INITRD missing/empty after assembly"
 echo "== image ok: $R9_INITRD"

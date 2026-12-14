@@ -7,18 +7,14 @@
 # Noise client and runs `discover`.  The roles are driven by phase files
 # under R9_GATE_OUT (the expect processes poll them on the host side).
 #
-# Env: R9_KERNEL_PKG, R9_HARVEY_DIR_ARM64, R9_MKPAQFS, R9_QEMU,
+# Env: R9_KERNEL_PKG, R9_QEMU,
 #      R9_ACCEL (hvf|tcg), R9_CPU, R9_GATE_OUT.
 set -euo pipefail
 R9_ROOT="${R9_ROOT:-$PWD}"
 R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/mesh-discovery-a64}"
-HARVEY="${R9_HARVEY_DIR_ARM64:-}"
 err() { echo "error: $*" >&2; exit 1; }
 
-[ -n "$HARVEY" ] || err "R9_HARVEY_DIR_ARM64 unset — run via the flake app"
-[ -f "$HARVEY/HARVEY-TREE" ] || err "$HARVEY is not the flake's arm64 tree"
 [ -n "${R9_KERNEL_PKG:-}" ] || err "R9_KERNEL_PKG unset"
-[ -n "${R9_MKPAQFS:-}" ] || err "R9_MKPAQFS unset"
 [ -f "$R9_ROOT/Cargo.toml" ] || err "R9_ROOT is not an r9 checkout"
 
 R9_ACCEL="${R9_ACCEL:-}"

@@ -77,10 +77,6 @@ if [ -n "${R9_VENTI_CHECK_CAPTURE:-}" ]; then
 	exit 0
 fi
 
-HARVEY="${R9_HARVEY_DIR_AMD64:-}"
-[ -n "$HARVEY" ] || err "R9_HARVEY_DIR_AMD64 unset — run via nix run .#boot-r9-venti-scale-x64"
-[ -d "$HARVEY" ] || err "R9_HARVEY_DIR_AMD64=$HARVEY: not a directory"
-[ -f "$HARVEY/HARVEY-TREE" ] || err "$HARVEY missing HARVEY-TREE"
 [ -f "$R9_ROOT/Cargo.toml" ] || err "R9_ROOT=$R9_ROOT is not an r9 checkout"
 [ -f "$R9_ROOT/xtask/manifests/amd64/chain.toml" ] || err "chain.toml missing"
 
@@ -116,7 +112,6 @@ esac
 
 export KERNDATE="${KERNDATE:-$(date +%s)}"
 
-echo "== r9 tree:      $HARVEY"
 echo "== r9 root:      $R9_ROOT"
 echo "== gate output:  $R9_GATE_OUT"
 echo "== kernel:       $R9_KERNEL"

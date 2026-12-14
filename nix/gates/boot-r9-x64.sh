@@ -74,8 +74,6 @@
 #
 # Env contract (the flake app apps.x86_64-linux.boot-r9-x64 exports the
 # package paths; a standalone run needs the same values):
-#   R9_HARVEY_DIR_AMD64 REQUIRED — the read-only amd64 tree carrying
-#                       /HARVEY-TREE (the flake's harvey-tree-amd64);
 #                       the image engine stages from it and nothing is
 #                       written to it.
 #   R9_ROOT             the r9 checkout root (default $PWD); the app is
@@ -123,7 +121,6 @@
 #                       .git).
 #
 # Hygiene: every output lands under R9_GATE_OUT or the run scratch dir;
-# nothing is written under $HARVEY (HARN-02, T-01-78).
 #
 # Wrapper provides (the flake app's runtimeInputs):
 # bootR9X64RuntimeInputs — the Rust toolchain (`cargo xtask image`),
@@ -133,18 +130,12 @@
 
 set -euo pipefail
 
-HARVEY="${R9_HARVEY_DIR_AMD64:-}"
 R9_ROOT="${R9_ROOT:-$PWD}"
 R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/boot-r9-x64}"
 
 err() { echo "error: $*" >&2; exit 1; }
 
 # --- step 0: the tree, checkout and kernel-package contract ------------
-
-[ -n "$HARVEY" ] || err "R9_HARVEY_DIR_AMD64 unset — run via the flake app (nix run .#boot-r9-x64), which exports the read-only amd64 tree"
-[ -d "$HARVEY" ] || err "R9_HARVEY_DIR_AMD64=$HARVEY: not a directory (unrealised store path?)"
-[ -f "$HARVEY/HARVEY-TREE" ] \
-	|| err "$HARVEY does not look like the flake-built Harvey tree (missing HARVEY-TREE) — R9_HARVEY_DIR_AMD64 must name harvey-tree-amd64"
 
 [ -f "$R9_ROOT/Cargo.toml" ] \
 	|| err "R9_ROOT=$R9_ROOT is not an r9 checkout (missing Cargo.toml) — run the app from the r9 repo root"
@@ -267,7 +258,7 @@ if [ "$NET_MODE" = tap ]; then
 		|| err "R9_NET_DOCTOR $R9_NET_DOCTOR: not an executable file (want <pkg>/bin/r9-net-doctor)"
 	DOCTOR_RC=0
 	# shellcheck disable=SC2312  # the captured rc is the point: FAIL => print + abort
-	DOCTOR_OUT=$(HARVEY="$HARVEY" "$R9_NET_DOCTOR" --mode tap) || DOCTOR_RC=$?
+	DOCTOR_OUT=$(HARVEY="$R9_ROOT/xtask/fixtures/root" "$R9_NET_DOCTOR" --mode tap) || DOCTOR_RC=$?
 	if [ "$DOCTOR_RC" -ne 0 ]; then
 		printf '%s\n' "$DOCTOR_OUT" >&2
 		err "tap prereqs unmet — the doctor's findings + per-issue remediation blocks are above; full report: nix run .#net-doctor -- --mode tap (the doctor is read-only: the human applies the remediations, then retries — no silent downgrade, ever)"
@@ -280,7 +271,6 @@ NETDEV_ARGV=$("$R9_NETDEV_EMITTER" --mode "$NET_MODE") \
 	|| err "the netdev emitter failed for mode $NET_MODE (its diagnostics are above; the argv comes only from the pinned r9 TOML — D-05)"
 [ -n "$NETDEV_ARGV" ] || err "the netdev emitter printed no netdev argv for mode $NET_MODE"
 
-echo "== r9 tree:      $HARVEY"
 echo "== r9 root:      $R9_ROOT"
 echo "== gate output:  $R9_GATE_OUT"
 echo "== r9 kernel package: $R9_KERNEL_X64_PKG"
@@ -316,7 +306,7 @@ else
 fi
 echo "== step 1/3: assembling image $IMAGE (cargo xtask image --arch x86-64 --image $IMAGE)"
 ( cd "$R9_ROOT" && cargo xtask image --arch x86-64 --image "$IMAGE" ) \
-	|| err "$IMAGE image assembly failed (the engine's diagnostics are above; tree: $HARVEY)"
+	|| err "$IMAGE image assembly failed (the engine's diagnostics are above)"
 BOOT_PAQ="$R9_ROOT/target/images/x86_64/$IMAGE.paq"
 [ -s "$BOOT_PAQ" ] || err "$BOOT_PAQ missing/empty after assembly (the $IMAGE manifest bakes it)"
 echo "== image ok: $BOOT_PAQ"

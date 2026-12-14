@@ -36,7 +36,7 @@
 #   vmnet: socket-vmnet-info (the darwin manual leg; INFO n/a on linux)
 #
 # Env contract:
-#   HARVEY          optional — the harvey checkout root (default $PWD).
+#   HARVEY          optional — the fixture root (default $PWD/xtask/fixtures/root).
 #                   Only TAP mode reads the netaddr seam under it
 #                   (tap_gwv4/blastport — the seam is the single
 #                   address source host-side too, 16-02's keys);
@@ -258,9 +258,9 @@ seam_init() {
 	# keys are the doctor's address source) — err loudly, never
 	# silently skip.  Only TAP mode calls this: slirp/vmnet preflights
 	# stay independent of the seam (and of 16-02's landing order).
-	HARVEY="${HARVEY:-$PWD}"
+	HARVEY="${HARVEY:-$PWD/xtask/fixtures/root}"
 	SEAM_PATH="$HARVEY/build/x86_64/root-tree/lib/netaddr.rc"
-	[ -f "$SEAM_PATH" ] || err "tap mode needs the netaddr seam: $SEAM_PATH missing — run from the harvey repo root or set HARVEY (the tap checks key on its tap_gwv4/blastport)"
+	[ -f "$SEAM_PATH" ] || err "tap mode needs the netaddr seam: $SEAM_PATH missing — run from the r9 repo root or set HARVEY (the tap checks key on its tap_gwv4/blastport)"
 	# eval the grep-extracted key assignments (committed repo data —
 	# the trusted seam, not probe output)
 	eval "$(grep -E '^(tap_gwv4|blastport)=' "$SEAM_PATH" || true)"

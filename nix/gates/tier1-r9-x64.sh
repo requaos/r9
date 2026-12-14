@@ -36,8 +36,6 @@
 #
 # Env contract (the flake app apps.x86_64-linux.boot-r9-tier1-x64
 # exports the package paths; a standalone run needs the same values):
-#   R9_HARVEY_DIR_AMD64 REQUIRED — the read-only amd64 tree carrying
-#                      /HARVEY-TREE (the flake's harvey-tree-amd64).
 #   R9_ROOT            the r9 checkout root (default $PWD); the app is
 #                      run from the repo root.
 #   R9_KERNEL_X64_PKG  REQUIRED — the kernel-x64 package store path.
@@ -73,18 +71,12 @@
 
 set -euo pipefail
 
-HARVEY="${R9_HARVEY_DIR_AMD64:-}"
 R9_ROOT="${R9_ROOT:-$PWD}"
 R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/tier1-r9-x64}"
 
 err() { echo "error: $*" >&2; exit 1; }
 
 # --- step 0: the tree, checkout and driver contract --------------------
-
-[ -n "$HARVEY" ] || err "R9_HARVEY_DIR_AMD64 unset — run via the flake app (nix run .#boot-r9-tier1-x64), which exports the read-only amd64 tree"
-[ -d "$HARVEY" ] || err "R9_HARVEY_DIR_AMD64=$HARVEY: not a directory (unrealised store path?)"
-[ -f "$HARVEY/HARVEY-TREE" ] \
-	|| err "$HARVEY does not look like the flake-built Harvey tree (missing HARVEY-TREE) — R9_HARVEY_DIR_AMD64 must name harvey-tree-amd64"
 
 [ -f "$R9_ROOT/Cargo.toml" ] \
 	|| err "R9_ROOT=$R9_ROOT is not an r9 checkout (missing Cargo.toml) — run the app from the r9 repo root"
@@ -131,7 +123,6 @@ esac
 
 export KERNDATE="${KERNDATE:-$(date +%s)}"
 
-echo "== r9 tree:      $HARVEY"
 echo "== r9 root:      $R9_ROOT"
 echo "== gate output:  $R9_GATE_OUT"
 echo "== r9 kernel package: $R9_KERNEL_X64_PKG"
@@ -144,7 +135,7 @@ echo "   shape:       q35 accel=$R9_ACCEL cpu=$R9_CPU"
 mkdir -p "$R9_GATE_OUT"
 echo "== step 1/4: assembling image tier (cargo xtask image --arch x86-64 --image tier)"
 ( cd "$R9_ROOT" && cargo xtask image --arch x86-64 --image tier ) \
-	|| err "tier image assembly failed (the engine's diagnostics are above; tree: $HARVEY)"
+	|| err "tier image assembly failed (the engine's diagnostics are above)"
 TIER_PAQ="$R9_ROOT/target/images/x86_64/tier.paq"
 [ -s "$TIER_PAQ" ] || err "$TIER_PAQ missing/empty after assembly (the tier manifest bakes it)"
 echo "== image ok: $TIER_PAQ"
@@ -160,10 +151,10 @@ echo "== image ok: $TIER_PAQ"
 # exits 1 on ZERO matches: the 15-03 SKIP-flip emptied the sweep's SKIP
 # block (ipconfig + factotum run live), and the bare pipeline killed
 # the driver silently between the bake and the expectations print.
-T1_SKIP=$({ "$GREP" -oE '(^|[[:space:]])echo T1-SKIP [A-Za-z0-9.-]+' "$HARVEY/build/x86_64/tier1-sweep.rc" || true; } \
+T1_SKIP=$({ "$GREP" -oE '(^|[[:space:]])echo T1-SKIP [A-Za-z0-9.-]+' "$R9_ROOT/xtask/fixtures/root/build/x86_64/tier1-sweep.rc" || true; } \
 	| awk '{print $NF}' | sort -u | tr '\n' ' ')
 T1_OK_ALL=$(
-	awk 'NF && $1 !~ /^#/ { print $1 }' "$HARVEY/build/x86_64/tiers/tier1-cmds.txt" |
+	awk 'NF && $1 !~ /^#/ { print $1 }' "$R9_ROOT/xtask/fixtures/root/build/x86_64/tiers/tier1-cmds.txt" |
 	while read -r e; do
 		case "$e" in
 		9k/boot|stage/*|cmd/paqfs:paqfs|cmd/cc) continue ;;
