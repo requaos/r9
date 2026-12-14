@@ -458,6 +458,11 @@ fn read_dir(image: &[u8], record: &Record, prefix: &str, out: &mut Vec<Entry>) -
     Ok(())
 }
 
+#[cfg(test)]
+pub fn parse_record_test(bytes: &[u8]) -> Result<(), String> {
+    parse_record(bytes).map(|_| ())
+}
+
 fn parse_record(bytes: &[u8]) -> Result<Record, String> {
     if bytes.len() < 33 {
         return Err("9660srv: short directory record".into());
@@ -490,9 +495,11 @@ fn parse_record(bytes: &[u8]) -> Result<Record, String> {
         let entry = &bytes[at..at + len];
         match &entry[..2] {
             b"NM" => {
-                let flags = entry[4];
-                if flags & 0x06 == 0 {
-                    name = String::from_utf8_lossy(&entry[5..]).to_string();
+                if len >= 5 {
+                    let flags = entry[4];
+                    if flags & 0x06 == 0 {
+                        name = String::from_utf8_lossy(&entry[5..]).to_string();
+                    }
                 }
             }
             b"PX" => {
