@@ -67,9 +67,9 @@ pub const GICR_ICFGR0: usize = 0xC00; // Interrupt trigger config (SGIs/PPIs)
 const GICR_RD_FRAME_SIZE: usize = 0x10000;
 /// Size of one redistributor's RD+SGI frame pair.
 const GICR_REDIST_STRIDE: usize = 2 * GICR_RD_FRAME_SIZE;
-/// Bound on the redistributor scan; GICR_TYPER.Last terminates it first in
-/// practice (the DTB window covers 123 frames — scanning them all is waste).
-const GICR_SCAN_MAX: usize = 16;
+/// Bound on the redistributor scan (`MAX_CPUS`); `GICR_TYPER.Last` terminates
+/// it earlier when fewer redistributors are implemented.
+const GICR_SCAN_MAX: usize = port::smp::MAX_CPUS;
 
 pub struct Gicv3 {
     gicd: RegBlock,
@@ -82,6 +82,44 @@ pub struct Gicv3 {
     /// The GICR physical range from the DTB (stored at BSP init so
     /// `init_secondary_cpu` can map the calling CPU's RD+SGI frames).
     gicr_physrange: PhysRange,
+}
+
+fn sgi1r_for_mpidr(mpidr: u64, sgi_id: u8) -> u64 {
+    let aff0 = mpidr & 0xff;
+    let aff1 = (mpidr >> 8) & 0xff;
+    let aff2 = (mpidr >> 16) & 0xff;
+    let aff3 = (mpidr >> 32) & 0xff;
+    let rs = (aff0 >> 4) & 0xf;
+    let target_list = 1u64 << (aff0 & 0xf);
+    target_list
+        | (aff1 << 16)
+        | ((u64::from(sgi_id) & 0xF) << 24)
+        | (aff2 << 32)
+        | (rs << 44)
+        | (aff3 << 48)
+}
+
+fn configure_sgi_or_ppi(sgi: &RegBlock, intid: usize, prio: u8) {
+    let byte_shift = (intid % 4) * 8;
+    let icfgr_bit = 0b10 << (2 * (intid % 16));
+    let icfgr_off = GICR_ICFGR0 + 4 * (intid / 16);
+    let icfgr = sgi.read(icfgr_off);
+    sgi.write(icfgr_off, icfgr & !icfgr_bit);
+    let iprio_off = GICR_IPRIORITYR0 + 4 * (intid / 4);
+    let iprio = sgi.read(iprio_off);
+    sgi.write(iprio_off, (iprio & !(0xff << byte_shift)) | (u32::from(prio) << byte_shift));
+    let isenabler = sgi.read(GICR_ISENABLER0);
+    sgi.write(GICR_ISENABLER0, isenabler | (1 << (intid % 32)));
+}
+
+fn init_secondary_sgi_frame(sgi: &RegBlock) {
+    // SGIs/PPIs Group-1 via this CPU's SGI frame, then program level trigger,
+    // priority 0xA0 (< ICC_PMR_EL1 = 0xff), and set-enable for SGI 0 (resched),
+    // SGI 1 (shootdown), and PPI 30 (arch timer).
+    sgi.write(GICR_IGROUPR0, !0);
+    configure_sgi_or_ppi(sgi, 0, 0xA0);
+    configure_sgi_or_ppi(sgi, 1, 0xA0);
+    configure_sgi_or_ppi(sgi, 30, 0xA0);
 }
 
 impl Gicv3 {
@@ -237,14 +275,7 @@ impl Gicv3 {
         if intid < 32 {
             // SGI/PPI: one bank total in the SGI frame (IGROUPR0 was set
             // all-Group-1 at init).
-            let icfgr_off = GICR_ICFGR0 + 4 * (intid / 16);
-            let icfgr = self.sgi.read(icfgr_off);
-            self.sgi.write(icfgr_off, icfgr & !icfgr_bit);
-            let isenabler = self.sgi.read(GICR_ISENABLER0);
-            self.sgi.write(GICR_ISENABLER0, isenabler | (1 << (intid % 32)));
-            let iprio_off = GICR_IPRIORITYR0 + 4 * (intid / 4);
-            let iprio = self.sgi.read(iprio_off);
-            self.sgi.write(iprio_off, (iprio & !(0xff << byte_shift)) | ((prio as u32) << byte_shift));
+            configure_sgi_or_ppi(&self.sgi, intid, prio);
         } else {
             let icfgr_off = GICD_ICFGR0 + 4 * (intid / 16);
             let icfgr = self.gicd.read(icfgr_off);
@@ -279,12 +310,14 @@ impl Gicv3 {
     }
 
     /// Send a software-generated interrupt to a target CPU (SMP-07).
-    /// ICC_SGI1R_EL1: TargetList [15:0] carries one bit per Aff0 target
-    /// within the cluster (both QEMU virt CPUs sit at Aff1=Aff2=Aff3=0),
-    /// SGIID [27:24] carries the SGI ID, IRM [40] clear = affinity routing.
-    /// The dsb ishst orders prior memory writes before the SGI fires.
+    /// Encodes `ICC_SGI1R_EL1` from the target CPU's `MPIDR_EL1` affinities
+    /// (`Aff3`, `RS`, `Aff2`, `Aff1`, and 16-bit `TargetList`, with `IRM=0`).
+    /// The `dsb ishst` orders prior memory writes before the SGI fires.
     pub fn send_sgi(&self, target_cpu: usize, sgi_id: u8) {
-        let val: u64 = (1u64 << target_cpu) | ((sgi_id as u64 & 0xF) << 24);
+        let Some(mpidr) = crate::smp::cpu_mpidr(target_cpu) else {
+            return;
+        };
+        let val = sgi1r_for_mpidr(mpidr, sgi_id);
         // SAFETY: dsb ishst is a pure barrier — no memory operands, safe
         // at EL1 at any time.
         unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
@@ -333,10 +366,10 @@ impl Gicv3 {
             let selected = if typer != 0 {
                 affinity_matches
             } else {
-                // HVF vGIC: TYPER reads 0 — select by qemu's cpu-order
-                // frame numbering (Aff0 == the PSCI/DTB cpu index on
-                // qemu virt).
-                i as u64 == mpidr & 0xff
+                // HVF vGIC: TYPER reads 0 — select by qemu virt's cpu-order
+                // frame numbering (16 PEs per Aff1 cluster + Aff0).
+                let linear_cpu = (((mpidr >> 8) & 0xff) << 4) | (mpidr & 0xff);
+                i as u64 == linear_cpu
             };
             if !selected {
                 if typer & GICR_TYPER_LAST != 0 {
@@ -372,11 +405,7 @@ impl Gicv3 {
             };
             let sgi = RegBlock::new(sgi_vr);
 
-            // SGIs/PPIs Group-1 via this CPU's SGI frame.
-            sgi.write(GICR_IGROUPR0, !0);
-            // Enable PPI 30 (timer) + SGI 0 (resched) + SGI 1 (shootdown).
-            let en = sgi.read(GICR_ISENABLER0);
-            sgi.write(GICR_ISENABLER0, en | (1 << 30) | (1 << 0) | (1 << 1));
+            init_secondary_sgi_frame(&sgi);
 
             // CPU interface: system-register access on, accept-all
             // priority mask, Group-1 enable.
@@ -454,4 +483,52 @@ fn icc_sgi1r_el1_write(val: u64) {
     // (init's step 4); this is the SGI emission register — one Group-1
     // SGI per write, followed by isb at the call site.
     unsafe { asm!("msr ICC_SGI1R_EL1, {val}", val = in(reg) val) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        GICR_ICFGR0, GICR_IGROUPR0, GICR_IPRIORITYR0, GICR_ISENABLER0, init_secondary_sgi_frame,
+        sgi1r_for_mpidr,
+    };
+    use crate::regblock::RegBlock;
+    use port::mem::VirtRange;
+
+    #[test]
+    fn gicv3_sgi1r_encodes_affinities_and_range_selector_past_cpu_15() {
+        // Cluster 0, CPU 1 (MPIDR 0x01), SGI 1: TargetList=0x2, SGIID=1.
+        assert_eq!(sgi1r_for_mpidr(0x01, 1), 0x0100_0002);
+        // QEMU virt CPU 16 sits at Aff1=1, Aff0=0 (MPIDR 0x100):
+        // TargetList[15:0]=0x1, Aff1[23:16]=0x01, SGIID[27:24]=0x1, IRM[40]=0.
+        assert_eq!(sgi1r_for_mpidr(0x0100, 1), 0x0101_0001);
+        // QEMU virt CPU 40 sits at Aff1=2, Aff0=8 (MPIDR 0x0208): must NOT set
+        // bit 40 (IRM broadcast)!
+        let cpu40 = sgi1r_for_mpidr(0x0208, 0);
+        assert_eq!(cpu40 & (1 << 40), 0, "IRM bit 40 must remain clear");
+        assert_eq!(cpu40, (0x02 << 16) | (1 << 8));
+        // RSS Aff0=18 (MPIDR 0x12): RS[47:44]=1, TargetList=1<<(18&0xf)=0x4.
+        assert_eq!(sgi1r_for_mpidr(0x12, 1), (1u64 << 44) | (1u64 << 24) | 0x4);
+    }
+
+    #[test]
+    fn secondary_sgi_frame_programs_priority_and_level_trigger_before_enable() {
+        let mut backing = [0xffff_ffffu32; 1024];
+        backing[GICR_ISENABLER0 / 4] = 0;
+        let range = VirtRange::with_len(backing.as_mut_ptr() as usize, core::mem::size_of_val(&backing));
+        let sgi = RegBlock::new(range);
+        init_secondary_sgi_frame(&sgi);
+
+        assert_eq!(sgi.read(GICR_IGROUPR0), !0);
+        assert_eq!(sgi.read(GICR_ISENABLER0), (1 << 0) | (1 << 1) | (1 << 30));
+        // SGI 0 and SGI 1 priorities in GICR_IPRIORITYR0 must be 0xA0 (not 0xFF!).
+        let p0 = sgi.read(GICR_IPRIORITYR0);
+        assert_eq!(p0 & 0xff, 0xA0, "SGI 0 priority");
+        assert_eq!((p0 >> 8) & 0xff, 0xA0, "SGI 1 priority");
+        // PPI 30 priority in GICR_IPRIORITYR7 byte 2 must be 0xA0.
+        let p7 = sgi.read(GICR_IPRIORITYR0 + 4 * (30 / 4));
+        assert_eq!((p7 >> 16) & 0xff, 0xA0, "PPI 30 priority");
+        // PPI 30 trigger bit in GICR_ICFGR1 must be cleared (level-triggered).
+        let icfgr1 = sgi.read(GICR_ICFGR0 + 4);
+        assert_eq!(icfgr1 & (0b10 << (2 * (30 % 16))), 0, "PPI 30 level trigger");
+    }
 }

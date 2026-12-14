@@ -165,6 +165,25 @@ impl PerCpu {
 #[unsafe(no_mangle)]
 pub static PER_CPU: [PerCpu; MAX_CPUS] = [const { PerCpu::new() }; MAX_CPUS];
 
+/// Per-CPU MPIDR_EL1 affinity values (`u64::MAX` until discovered/online),
+/// read lock-free by GICv3 `send_sgi` to encode `ICC_SGI1R_EL1`.
+static CPU_MPIDR: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(u64::MAX) }; MAX_CPUS];
+
+/// Return the recorded `MPIDR_EL1` for `cpu_id`, falling back to QEMU virt's
+/// 16-PE-per-cluster topology (`Aff1 = cpu / 16, Aff0 = cpu % 16`) if queried
+/// before DTB/bring-up publication.
+pub fn cpu_mpidr(cpu_id: usize) -> Option<u64> {
+    if cpu_id >= MAX_CPUS {
+        return None;
+    }
+    let raw = CPU_MPIDR[cpu_id].load(Ordering::Acquire);
+    if raw != u64::MAX {
+        Some(raw)
+    } else {
+        Some((((cpu_id / 16) as u64) << 8) | ((cpu_id % 16) as u64))
+    }
+}
+
 /// The number of CPUs currently online (dense 0..n).  Bumped once per
 /// CPU as it completes bring-up (init_bsp for CPU 0, secondary_start's
 /// Rust tail for secondaries).
@@ -196,6 +215,15 @@ pub fn this_cpu() -> &'static PerCpu {
 /// the rest).
 pub fn mark_online(cpu_id: usize) {
     let slot = &PER_CPU[cpu_id];
+    #[cfg(not(test))]
+    {
+        let mpidr: u64;
+        // SAFETY: MPIDR_EL1 is a read-only affinity register at EL1.
+        unsafe {
+            core::arch::asm!("mrs {}, mpidr_el1", out(reg) mpidr, options(nomem, nostack, preserves_flags));
+        }
+        CPU_MPIDR[cpu_id].store(mpidr, Ordering::Release);
+    }
     // SAFETY: write-once before online publication — single-writer
     // bring-up context (BSP at early boot; the secondary under PSCI's
     // serialization), before `online` is set (Release) and before any
@@ -422,10 +450,14 @@ pub fn secondary_start_pa() -> u64 {
 /// self-check cleanly.
 pub fn start_secondaries(dt: &DeviceTree) -> usize {
     let topo = discover(dt);
+    if let Some(bsp_mpidr) = topo.mpidrs[0] {
+        CPU_MPIDR[0].store(bsp_mpidr, Ordering::Release);
+    }
     let entry_pa = secondary_start_pa();
     let mut started = 0;
     for cpu_id in 1..topo.count {
         let Some(mpidr) = topo.mpidrs[cpu_id] else { continue };
+        CPU_MPIDR[cpu_id].store(mpidr, Ordering::Release);
         match psci_cpu_on(topo.method, mpidr, entry_pa, cpu_id as u64) {
             Ok(true) => {
                 started += 1;

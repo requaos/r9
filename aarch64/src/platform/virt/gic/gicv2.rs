@@ -37,6 +37,13 @@ pub struct Gicv2 {
     gicc: RegBlock,
 }
 
+fn sgir_for_cpu(target_cpu: usize, sgi_id: u8) -> Option<u32> {
+    if target_cpu >= 8 {
+        return None;
+    }
+    Some(((1u32 << target_cpu) << 16) | (u32::from(sgi_id) & 0xF))
+}
+
 impl Gicv2 {
     pub fn new(dt: &DeviceTree) -> Result<Gicv2> {
         // qemu 11.1.2's gicv2 machine reports the GIC as "arm,cortex-a15-gic";
@@ -142,7 +149,9 @@ impl Gicv2 {
     /// [3:0] carry the SGI ID.  The dsb ishst orders prior memory writes
     /// before the SGI fires (the IPI's data-before-signal rule).
     pub fn send_sgi(&self, target_cpu: usize, sgi_id: u8) {
-        let val = ((1u32 << target_cpu) << 16) | (sgi_id as u32 & 0xF);
+        let Some(val) = sgir_for_cpu(target_cpu, sgi_id) else {
+            return;
+        };
         // SAFETY: dsb ishst is a pure barrier — no memory operands, safe
         // at EL1 at any time.
         unsafe { core::arch::asm!("dsb ishst", options(nostack, preserves_flags)) };
@@ -167,5 +176,20 @@ impl Gicv2 {
         self.enable(0, 0xA0);
         self.enable(1, 0xA0);
         self.enable(30, 0xA0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sgir_for_cpu;
+
+    #[test]
+    fn gicv2_sgir_bounds_checks_8_cpu_target_list_without_corrupting_filter() {
+        assert_eq!(sgir_for_cpu(0, 1), Some((1 << 16) | 1));
+        assert_eq!(sgir_for_cpu(7, 0), Some(0x80 << 16));
+        // target_cpu == 8 must NOT shift into TargetListFilter[25:24] (0b01 =
+        // broadcast to all other CPUs!) or panic on target_cpu >= 16.
+        assert_eq!(sgir_for_cpu(8, 1), None);
+        assert_eq!(sgir_for_cpu(32, 1), None);
     }
 }
