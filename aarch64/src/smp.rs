@@ -359,24 +359,27 @@ pub fn psci_cpu_on(
     // SAFETY: hvc/smc #0 is the architected PSCI conduit — a
     // hypervisor/firmware call at EL1.  x0 = CPU_ON fn id, x1 = target
     // MPIDR, x2 = entry physical address, x3 = context id; x0 returns the
-    // status code.  No memory operands; the clobber set is the PSCI-call
-    // ABI's (x0 alone is declared; x1-x3 are inputs).
+    // status code.  Per ARM SMCCC (DEN 0028), HVC/SMC conduits may clobber
+    // x1..x17, so x1..x3 are declared inout and clobber_abi("C") covers the
+    // caller-saved scratch registers.
     unsafe {
         match method {
             PsciMethod::Hvc => core::arch::asm!(
                 "hvc #0",
                 inout("x0") PSCI_0_2_FN64_CPU_ON => ret,
-                in("x1") target_mpidr,
-                in("x2") entry_pa,
-                in("x3") context_id,
+                inout("x1") target_mpidr => _,
+                inout("x2") entry_pa => _,
+                inout("x3") context_id => _,
+                clobber_abi("C"),
                 options(nomem, nostack),
             ),
             PsciMethod::Smc => core::arch::asm!(
                 "smc #0",
                 inout("x0") PSCI_0_2_FN64_CPU_ON => ret,
-                in("x1") target_mpidr,
-                in("x2") entry_pa,
-                in("x3") context_id,
+                inout("x1") target_mpidr => _,
+                inout("x2") entry_pa => _,
+                inout("x3") context_id => _,
+                clobber_abi("C"),
                 options(nomem, nostack),
             ),
         }
@@ -598,6 +601,8 @@ thread_local! {
     static EPOCH_CPUS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
     /// What the last waiter did: `(asks, turns, slept)`.
     static EPOCH_SEEN: Cell<(u32, u32, bool)> = const { Cell::new((0, 0, false)) };
+    /// Shootdown polls serviced while spinning inside `wait_for_epoch`.
+    static EPOCH_POLLS: Cell<u32> = const { Cell::new(0) };
     /// Whether the epoch has passed, in place of the port's answer.
     static EPOCH_PASSED: Cell<Option<Box<dyn FnMut(u64) -> bool>>> = const { Cell::new(None) };
 }
@@ -648,6 +653,12 @@ fn epoch_passed(seq: u64) -> bool {
     }
 }
 
+fn poll_shootdown() {
+    port::smp::poll_shootdown_if_pending();
+    #[cfg(test)]
+    EPOCH_POLLS.with(|polls| polls.set(polls.get() + 1));
+}
+
 #[cfg(test)]
 fn note_epoch(turns: u32, slept: bool) {
     EPOCH_SEEN.with(|seen| seen.set((seen.get().0, turns, slept)));
@@ -681,6 +692,7 @@ pub(crate) fn wait_for_epoch(seq: u64, sleep: impl Fn(u64)) {
     }
     let mut turns = 0;
     while turns < EPOCH_SPINS {
+        poll_shootdown();
         if epoch_passed(seq) {
             note_epoch(turns, false);
             return;
@@ -706,6 +718,7 @@ mod epoch_wait_tests {
     fn arm(cpus: (usize, usize), answered_at: Option<u32>) {
         EPOCH_CPUS.with(|slot| slot.set(Some(cpus)));
         EPOCH_SEEN.with(|seen| seen.set((0, 0, false)));
+        EPOCH_POLLS.with(|polls| polls.set(0));
         EPOCH_PASSED.with(|slot| {
             slot.set(answered_at.map(|at| {
                 let mut looks = 0;
@@ -747,6 +760,16 @@ mod epoch_wait_tests {
         arm((0, 3), None);
         wait_for_epoch(0, |_| panic!("seq 0 is passed"));
         assert_eq!(seen(), (0, 0, false));
+    }
+
+    /// An IRQ-masked epoch spinner must poll incoming shootdowns on each turn
+    /// so two concurrent shootdown/epoch initiators cannot stall each other.
+    #[test]
+    fn an_epoch_waiter_polls_pending_shootdowns_on_every_spin_turn() {
+        arm((0, 2), Some(4));
+        wait_for_epoch(11, |_| panic!("answered in spin"));
+        assert_eq!(seen(), (1, 3, false));
+        assert_eq!(EPOCH_POLLS.with(Cell::get), 4);
     }
 }
 
