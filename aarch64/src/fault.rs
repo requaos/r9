@@ -33,6 +33,42 @@ use crate::trap::TrapFrame;
 use crate::vm::{self, Entry, PageSize, PhysPageAllocator, RootPageTableType, VmTraitImpl};
 use crate::pagealloc;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MappedFault {
+    PromoteData,
+    Kill(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FaultRoute {
+    Mapped(MappedFault),
+    BulkPageIn(SegKind),
+    StandardPageIn,
+}
+
+fn select_fault_route(
+    already_mapped: bool,
+    access: &'static str,
+    kind: Option<SegKind>,
+    has_bulkpage: bool,
+) -> FaultRoute {
+    if already_mapped {
+        if access == "write" && kind == Some(SegKind::Data) {
+            return FaultRoute::Mapped(MappedFault::PromoteData);
+        }
+        let reason = match (access, kind) {
+            ("write", Some(SegKind::AttachedReadOnly)) => "write to a read-only segment",
+            ("write", Some(SegKind::Rodata)) => "write to read-only data",
+            (other, _) => other,
+        };
+        return FaultRoute::Mapped(MappedFault::Kill(reason));
+    }
+    if has_bulkpage {
+        return FaultRoute::BulkPageIn(kind.unwrap_or(SegKind::Text));
+    }
+    FaultRoute::StandardPageIn
+}
+
 /// The EC 0x20/0x24 entry from trap()'s split.  Returns with the fault
 /// resolved (the restore path erets back into EL0) or kills the process and
 /// parks (unresolvable).
@@ -97,19 +133,6 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
     };
     let kind = segments.classify(va);
 
-    // DIST-16: a page of a BulkPage-backed segment is sealed wire ciphertext
-    // until this abort.  The pager decrypts it at ChaCha20 counter
-    // 1 + 64 * page_idx through the audited NEON commit routine; an
-    // executable page then gets the ARMv8 icache maintenance sequence.
-    if let Some((pager, _mount_id)) = port::pager_bridge::pager_for(proc.pid, va) {
-        let kind = kind.unwrap_or(SegKind::Text);
-        if let Err(reason) = page_in_bulkpage(&mut proc, pager, va, page_va, kind) {
-            println!("user fault: {reason}");
-            unresolvable(frame, class, far, "bulkpage page-in");
-        }
-        return;
-    }
-
     // A fault on an already-mapped page is a protection/access violation —
     // except the ONE sanctioned case: MEM-15's write-protect dirty
     // promotion for an untouched initialised-data page.  A write to text
@@ -143,28 +166,41 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
         }
     }
 
-    if already_mapped {
-        // Software-managed ARMv8 Access Flag second-chance fault (plan 17-02):
-        // Pass A cleared AF=0 on a cold leaf; re-enable AF=1 and resume.
-        if matches!(class, 8..=11) && vm::ensure_user_leaf_accessed(page_va) {
-            return;
-        }
-        if access == "write" && kind == Some(SegKind::Data) {
+    // Software-managed ARMv8 Access Flag second-chance fault (plan 17-02):
+    // Pass A cleared AF=0 on a cold leaf; re-enable AF=1 and resume.
+    if already_mapped && matches!(class, 8..=11) && vm::ensure_user_leaf_accessed(page_va) {
+        return;
+    }
+
+    let bulkpage = if already_mapped {
+        None
+    } else {
+        port::pager_bridge::pager_for(proc.pid, va)
+    };
+    match select_fault_route(already_mapped, access, kind, bulkpage.is_some()) {
+        FaultRoute::Mapped(MappedFault::PromoteData) => {
             if let Err(reason) = promote_data_page(&mut proc, page_va) {
                 println!("user fault: {reason}");
                 unresolvable(frame, class, far, access);
             }
             return;
         }
-        // A write to a read-only attached segment's page is the guard
-        // page of a thread stack (plan 09-05), and to the image's
-        // read-only data: named as what they are.
-        let access = match (access, kind) {
-            ("write", Some(SegKind::AttachedReadOnly)) => "write to a read-only segment",
-            ("write", Some(SegKind::Rodata)) => "write to read-only data",
-            (other, _) => other,
-        };
-        unresolvable(frame, class, far, access);
+        FaultRoute::Mapped(MappedFault::Kill(reason)) => {
+            unresolvable(frame, class, far, reason);
+        }
+        // DIST-16: an unmapped page of a BulkPage-backed segment is sealed wire
+        // ciphertext until this abort.  The pager decrypts it at ChaCha20
+        // counter 1 + 64 * page_idx through the audited NEON commit routine; an
+        // executable page then gets the ARMv8 icache maintenance sequence.
+        FaultRoute::BulkPageIn(bulk_kind) => {
+            let (pager, _mount_id) = bulkpage.expect("bulkpage route requires pager");
+            if let Err(reason) = page_in_bulkpage(&mut proc, pager, va, page_va, bulk_kind) {
+                println!("user fault: {reason}");
+                unresolvable(frame, class, far, "bulkpage page-in");
+            }
+            return;
+        }
+        FaultRoute::StandardPageIn => {}
     }
 
     // The image's pages — text, read-only data, initialised data — come
@@ -881,5 +917,33 @@ mod tests {
             "untouched data maps as rodata until it is written"
         );
         assert_eq!(SegKind::Rodata.entry(), rodata, "and a zero page of rodata likewise");
+    }
+
+    #[test]
+    fn mapped_bulkpage_permission_faults_kill_instead_of_reentering_pager() {
+        // Unmapped first-touch on a BulkPage-backed segment materializes it.
+        assert_eq!(
+            select_fault_route(false, "fetch", Some(SegKind::Text), true),
+            FaultRoute::BulkPageIn(SegKind::Text),
+        );
+        assert_eq!(
+            select_fault_route(false, "read", Some(SegKind::Rodata), true),
+            FaultRoute::BulkPageIn(SegKind::Rodata),
+        );
+        // Once mapped, a write or UXN permission fault on that BulkPage must
+        // route to Mapped(Kill(...)) rather than re-running page_in_bulkpage
+        // in an infinite read-only PTE reinstall loop.
+        assert_eq!(
+            select_fault_route(true, "write", Some(SegKind::Text), true),
+            FaultRoute::Mapped(MappedFault::Kill("write")),
+        );
+        assert_eq!(
+            select_fault_route(true, "write", Some(SegKind::Rodata), true),
+            FaultRoute::Mapped(MappedFault::Kill("write to read-only data")),
+        );
+        assert_eq!(
+            select_fault_route(true, "fetch", Some(SegKind::Rodata), true),
+            FaultRoute::Mapped(MappedFault::Kill("fetch")),
+        );
     }
 }
