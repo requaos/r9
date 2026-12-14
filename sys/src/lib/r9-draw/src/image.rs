@@ -31,6 +31,16 @@ impl Image {
         Self { id: 0, rect, clipr: rect, channel, replicated: false, inner, owned: false }
     }
 
+    pub(crate) fn named_screen(
+        inner: Rc<RefCell<DisplayInner>>,
+        id: u32,
+        rect: Rectangle,
+        clipr: Rectangle,
+        channel: Channel,
+    ) -> Self {
+        Self { id, rect, clipr, channel, replicated: false, inner, owned: true }
+    }
+
     pub(crate) fn owned(
         inner: Rc<RefCell<DisplayInner>>,
         id: u32,

@@ -210,6 +210,18 @@ impl Image {
         out
     }
 
+    /// The image in r9 `devdraw` RGBA32 `[r, g, b, a]` byte order.
+    pub fn wire_rgba(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.pixels.len() * 4);
+        for pixel in &self.pixels {
+            out.push(pixel.r);
+            out.push(pixel.g);
+            out.push(pixel.b);
+            out.push(pixel.a);
+        }
+        out
+    }
+
     pub fn rgb_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.pixels.len() * 3);
         for pixel in &self.pixels {

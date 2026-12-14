@@ -97,6 +97,7 @@ pub struct DisplayInner {
     color_tiles: HashMap<u32, u32>,
     screen_rect: Rectangle,
     screen_channel: Channel,
+    client_id: Option<u32>,
 }
 
 impl DisplayInner {
@@ -112,6 +113,7 @@ impl DisplayInner {
             color_tiles: HashMap::new(),
             screen_rect,
             screen_channel,
+            client_id: None,
         }
     }
 
@@ -251,7 +253,7 @@ impl<T: DrawTransport + 'static> Display<T> {
     pub fn fill_screen(&self, r: Rectangle, color: Color) -> io::Result<()> {
         let mut inner = self.inner.borrow_mut();
         let tile = inner.color_tile(color)?;
-        let packet = wire::encode_draw(0, tile, 0, r, ZP);
+        let packet = wire::encode_draw(self.screen.id, tile, 0, r, ZP);
         inner.queue(&packet)
     }
 
@@ -264,20 +266,118 @@ impl<T: DrawTransport + 'static> Display<T> {
         p0: Point,
     ) -> io::Result<()> {
         let mask_id = mask.map_or(0, Image::id);
-        let packet = wire::encode_draw(0, src.id(), mask_id, r, p0);
+        let packet = wire::encode_draw(self.screen.id, src.id(), mask_id, r, p0);
         self.inner.borrow_mut().queue(&packet)
+    }
+
+    /// Publish an image under a global `/dev/draw` name (`b'N'`).
+    pub fn publish_named(&self, img: &Image, name: &str) -> io::Result<()> {
+        let packet = wire::encode_named_define(img.id(), true, name).map_err(io::Error::other)?;
+        let mut inner = self.inner.borrow_mut();
+        inner.queue(&packet)?;
+        inner.flush_pending()
+    }
+
+    /// Withdraw a previously published global `/dev/draw` name (`b'N'`).
+    pub fn unpublish_named(&self, img: &Image, name: &str) -> io::Result<()> {
+        let packet = wire::encode_named_define(img.id(), false, name).map_err(io::Error::other)?;
+        let mut inner = self.inner.borrow_mut();
+        inner.queue(&packet)?;
+        inner.flush_pending()
     }
 }
 
 impl Display<FsDrawTransport> {
-    /// Connect to the namespace's `/dev/draw`.
+    /// Connect to the namespace's `/dev/draw`, automatically attaching to
+    /// `/dev/winname` when running inside a `rio` window.
     pub fn connect() -> io::Result<Self> {
+        let (mut transport, ctl) = FsDrawTransport::connect()?;
+        if let Ok(raw) = std::fs::read_to_string("/dev/winname") {
+            let winname = raw.trim();
+            if !winname.is_empty() {
+                let win_id = 1u32;
+                let attach = wire::encode_named_attach(win_id, winname).map_err(io::Error::other)?;
+                transport.write_all(&attach)?;
+                transport.flush()?;
+                let mut ctl_file = File::open(format!("/dev/draw/{}/ctl", ctl.client_id))?;
+                let win_ctl = read_ctl(&mut ctl_file)?;
+                let mut inner_state =
+                    DisplayInner::new(Box::new(transport), win_ctl.rect, win_ctl.channel);
+                inner_state.client_id = Some(ctl.client_id);
+                let inner = Rc::new(RefCell::new(inner_state));
+                let screen = Image::named_screen(
+                    inner.clone(),
+                    win_id,
+                    win_ctl.rect,
+                    win_ctl.clipr,
+                    win_ctl.channel,
+                );
+                return Ok(Self {
+                    inner,
+                    screen,
+                    default_font: Font::builtin_8x16(),
+                    _transport: PhantomData,
+                });
+            }
+        }
+        Ok(Self::from_ctl(transport, ctl))
+    }
+
+    /// Connect directly to the root `/dev/draw` screen, ignoring `/dev/winname`.
+    pub fn connect_root() -> io::Result<Self> {
         let (transport, ctl) = FsDrawTransport::connect()?;
         Ok(Self::from_ctl(transport, ctl))
+    }
+
+    /// Re-attach to `/dev/winname` after a `rio` window resize (`'r'` mouse record).
+    pub fn reattach_winname(&mut self) -> io::Result<Rectangle> {
+        let raw = std::fs::read_to_string("/dev/winname")?;
+        let winname = raw.trim();
+        if winname.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "empty /dev/winname"));
+        }
+        let (new_id, client_id) = {
+            let mut inner = self.inner.borrow_mut();
+            (inner.next_id(), inner.client_id)
+        };
+        let attach = wire::encode_named_attach(new_id, winname).map_err(io::Error::other)?;
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.queue(&attach)?;
+            inner.flush_pending()?;
+            inner.transport.flush()?;
+        }
+        // Re-read client ctl to atomically learn the attached named image's exact rect/clipr.
+        let (win_rect, win_clipr, channel) = if let Some(cid) = client_id
+            && let Ok(mut ctl_file) = File::open(format!("/dev/draw/{cid}/ctl"))
+            && let Ok(win_ctl) = read_ctl(&mut ctl_file)
+        {
+            (win_ctl.rect, win_ctl.clipr, win_ctl.channel)
+        } else {
+            let r = parse_window_file().unwrap_or(self.screen.rect);
+            (r, r, self.screen.channel)
+        };
+        let old = std::mem::replace(
+            &mut self.screen,
+            Image::named_screen(self.inner.clone(), new_id, win_rect, win_clipr, channel),
+        );
+        drop(old);
+        self.inner.borrow_mut().screen_rect = win_rect;
+        Ok(win_rect)
     }
 
     /// Compatibility spelling for graphical clients.
     pub fn init(_label: &str) -> io::Result<Self> {
         Self::connect()
+    }
+}
+
+fn parse_window_file() -> Option<Rectangle> {
+    let text = std::fs::read_to_string("/dev/window").ok()?;
+    let nums: Vec<i32> = text.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+    if nums.len() >= 4 {
+        Some(Rectangle::from_coords(nums[0], nums[1], nums[2], nums[3]))
+    } else {
+        None
     }
 }

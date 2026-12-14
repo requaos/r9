@@ -362,6 +362,10 @@ pub struct DrawClient {
     refresh_bytes: Vec<u8>,
     colormap: Vec<u8>,
     label: String,
+    /// Local image ids attached via `b'n'` mapped to `(owner_client, owner_image)`.
+    named_links: BTreeMap<u32, (u32, u32)>,
+    /// Most recently attached named image id (returned by `ctl` per Plan 9 draw(3)).
+    last_named_id: Option<u32>,
 }
 
 impl DrawClient {
@@ -396,6 +400,8 @@ impl DrawClient {
             refresh_bytes: Vec::new(),
             colormap,
             label: String::new(),
+            named_links: BTreeMap::new(),
+            last_named_id: None,
         }
     }
 
@@ -1031,6 +1037,10 @@ impl DrawDevice {
                 if client.images.remove(&id).is_none() {
                     return Err(DrawError::BadImage(id).message());
                 }
+                client.named_links.remove(&id);
+                if client.last_named_id == Some(id) {
+                    client.last_named_id = None;
+                }
                 self.named.retain(|_, (owner, image)| !(*owner == client_id && *image == id));
                 Ok(())
             }
@@ -1089,6 +1099,8 @@ impl DrawDevice {
                     return Err(DrawError::BadImage(new_id).message());
                 }
                 client.images.insert(new_id, copy);
+                client.named_links.insert(new_id, (owner, source));
+                client.last_named_id = Some(new_id);
                 if new_id >= client.next_image_id {
                     client.next_image_id = new_id.saturating_add(1);
                 }
@@ -1117,7 +1129,9 @@ impl DrawDevice {
                     if !self.clients.contains_key(&client_id) {
                         return Err("devdraw: unknown client");
                     }
-                    if self.named.contains_key(&name) {
+                    if let Some(&(existing_owner, _)) = self.named.get(&name)
+                        && existing_owner != client_id
+                    {
                         return Err(DrawError::NameInUse.message());
                     }
                     self.named.insert(name, (client_id, id));
@@ -1179,8 +1193,14 @@ impl DrawDevice {
                     client.refresh.extend(dirty);
                 }
                 // The outer entry point invokes the GPU hook after releasing DRAW.
+                let flush_owner = self
+                    .clients
+                    .get(&client_id)
+                    .and_then(|c| c.named_links.values().next().map(|&(owner, _)| owner))
+                    .filter(|&owner| owner != client_id && self.clients.contains_key(&owner))
+                    .unwrap_or(client_id);
                 self.pending_flush =
-                    self.clients.get(&client_id).map(|client| (Arc::clone(&client.fb), bounds));
+                    self.clients.get(&flush_owner).map(|client| (Arc::clone(&client.fb), bounds));
                 Ok(())
             }
             b'y' => self.load_uncompressed(client_id, packet),
@@ -1262,7 +1282,50 @@ impl DrawDevice {
             }
         }
         client.push_dirty(r);
+        self.mirror_named_pixels(client_id, id, r);
         Ok(())
+    }
+
+    fn mirror_named_pixels(&mut self, client_id: u32, id: u32, r: Rect) {
+        let Some(&(owner_id, owner_img_id)) =
+            self.clients.get(&client_id).and_then(|c| c.named_links.get(&id))
+        else {
+            return;
+        };
+        if owner_id == client_id {
+            return;
+        }
+        let Some(owner_rect) = self.clients.get(&owner_id).and_then(|o| o.meta(owner_img_id)).map(|m| m.rect) else {
+            return;
+        };
+        let Some(area) = r.intersect(owner_rect) else {
+            return;
+        };
+        let Some(src_pixels) = self.clients.get(&client_id).map(|c| {
+            let mut buf = Vec::with_capacity(area.dx() as usize * area.dy() as usize);
+            for y in area.min.y..area.max.y {
+                for x in area.min.x..area.max.x {
+                    buf.push(c.pixel(id, x, y).unwrap_or(0x0000_00FF));
+                }
+            }
+            buf
+        }) else {
+            return;
+        };
+        let Some(owner) = self.clients.get_mut(&owner_id) else {
+            return;
+        };
+        let mut idx = 0;
+        for y in area.min.y..area.max.y {
+            for x in area.min.x..area.max.x {
+                let pixel = src_pixels[idx];
+                idx += 1;
+                if owner_img_id != 0 {
+                    owner.set_pixel(owner_img_id, x, y, pixel);
+                }
+                owner.set_pixel(0, x, y, pixel);
+            }
+        }
     }
 
     fn load_compressed(&mut self, client_id: u32, packet: &[u8]) -> Result<()> {
@@ -1401,6 +1464,7 @@ impl DrawDevice {
         let client = self.client_mut_or(client_id)?;
         client.push_dirty(area);
         client.op = OP_SOVERD;
+        self.mirror_named_pixels(client_id, dst_id, area);
         Ok(())
     }
 }
@@ -1759,20 +1823,26 @@ fn ctl_field(record: &mut Vec<u8>, text: impl Into<String>) {
 }
 
 fn draw_ctl(client: &DrawClient) -> Vec<u8> {
+    let (img_id, repl, rect, clipr) = client
+        .last_named_id
+        .and_then(|id| client.images.get(&id))
+        .map_or((0, client.screen.repl, client.screen.rect, client.screen.clipr), |img| {
+            (img.id, img.repl, img.rect, img.clipr)
+        });
     let mut record = Vec::with_capacity(144);
     ctl_field(&mut record, client.id.to_string());
-    ctl_field(&mut record, "0");
+    ctl_field(&mut record, img_id.to_string());
     ctl_field(&mut record, "4444");
-    ctl_field(&mut record, if client.screen.repl { "1" } else { "0" });
+    ctl_field(&mut record, if repl { "1" } else { "0" });
     for value in [
-        client.screen.rect.min.x,
-        client.screen.rect.min.y,
-        client.screen.rect.max.x,
-        client.screen.rect.max.y,
-        client.screen.clipr.min.x,
-        client.screen.clipr.min.y,
-        client.screen.clipr.max.x,
-        client.screen.clipr.max.y,
+        rect.min.x,
+        rect.min.y,
+        rect.max.x,
+        rect.max.y,
+        clipr.min.x,
+        clipr.min.y,
+        clipr.max.x,
+        clipr.max.y,
     ] {
         ctl_field(&mut record, value.to_string());
     }

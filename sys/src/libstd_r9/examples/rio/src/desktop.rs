@@ -1,66 +1,57 @@
-//! Native windowed Plan 9 `rio` desktop over `/dev/draw`, `/dev/mouse`,
-//! and `/dev/cons`.
+//! Authentic Plan 9 `rio` desktop over `/dev/draw`, `/dev/mouse`, and `/dev/cons`.
 //!
-//! Window management, line editing, transcripts, and pointer interactions
-//! live in pure data structures so host unit tests exercise the entire
-//! desktop without a live draw server.
+//! Windows are bare bordered frames running a persistent `/bin/rc -i` shell
+//! (no titlebars, no window buttons, no top panel).  Button 3 opens the classic
+//! `rio` menu (`New`, `Resize`, `Move`, `Delete`, `Hide`, plus hidden windows);
+//! border edges move windows, border corners resize them, and exiting a
+//! window's `rc` shell (`exit` or Ctrl-D) closes its window.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io;
-use std::process::Command;
-use std::sync::mpsc;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
 
 use guitools::canvas::Draw;
 use guitools::pixel::{Image, Rgba};
+use r9_draw::color::{Color, RGBA32};
 use r9_draw::display::{Display, DrawTransport, FsDrawTransport};
-use r9_draw::geom::{Point, Rectangle};
+use r9_draw::geom::{Point, Rectangle, ZP};
 use r9_draw::input::{BUTTON_1, BUTTON_3, Keyboardctl, MouseEvent, Mousectl};
 
-use crate::vdesk::StrutEdge;
+use crate::windev::{WinDevNotice, WinDevShared, serve_window_dev};
 use crate::window::{BORDER_PX, MIN_WIN_H, MIN_WIN_W, WinId, WindowManager};
 
 pub const PROMPT: &str = "term% ";
-const BAR_H: i32 = 28;
-const WIN_PAD: i32 = 8;
+const SCROLL_W: i32 = 12;
+const WIN_PAD: i32 = 6;
 const CELL_W: i32 = 12;
 const CELL_H: i32 = 18;
 const TEXT_SCALE: i32 = 2;
 const SMALL_CHAR_W: i32 = 6;
-const BTN_W: i32 = 18;
-const BTN_H: i32 = 16;
-const BTN_GAP: i32 = 3;
-const RESIZE_GRIP: i32 = 16;
-const MENU_W: i32 = 136;
+const BORDER_GRAB: i32 = BORDER_PX + 3;
+const CORNER_GRAB: i32 = 18;
+const MENU_W: i32 = 124;
 const MENU_ITEM_H: i32 = 22;
 const CURSOR_W: i32 = 12;
 const CURSOR_H: i32 = 16;
 const MAX_TRANSCRIPT_LINES: usize = 2048;
 const MAX_INPUT_CHARS: usize = 16 * 1024;
 
-// Desktop and chrome palette (true RGBA matching devdraw's RGBA32 wire order).
-const COL_DESKTOP: Rgba = Rgba::new(112, 148, 144);
-const COL_BAR: Rgba = Rgba::new(26, 36, 48);
-const COL_BAR_BORDER: Rgba = Rgba::new(56, 74, 92);
-const COL_NEW_BTN: Rgba = Rgba::new(42, 128, 96);
-const COL_TAB_ACTIVE: Rgba = Rgba::new(64, 102, 132);
-const COL_TAB_IDLE: Rgba = Rgba::new(42, 56, 72);
-const COL_TAB_HIDDEN: Rgba = Rgba::new(34, 42, 52);
-const COL_FOCUS_BORDER: Rgba = Rgba::new(42, 146, 106);
-const COL_IDLE_BORDER: Rgba = Rgba::new(132, 144, 150);
-const COL_TITLE_FOCUS: Rgba = Rgba::new(212, 226, 224);
-const COL_TITLE_IDLE: Rgba = Rgba::new(176, 186, 190);
-const COL_TITLE_TEXT: Rgba = Rgba::new(20, 28, 34);
-const COL_BTN_BG: Rgba = Rgba::new(186, 200, 198);
-const COL_BTN_CLOSE: Rgba = Rgba::new(196, 82, 76);
-const COL_TERM_BG: Rgba = Rgba::new(20, 26, 34);
-const COL_TERM_FG: Rgba = Rgba::new(224, 232, 228);
-const COL_CURSOR_CARET: Rgba = Rgba::new(90, 220, 180);
-const COL_GRIP: Rgba = Rgba::new(96, 118, 132);
-const COL_MENU_BG: Rgba = Rgba::new(236, 242, 240);
-const COL_MENU_BORDER: Rgba = Rgba::new(40, 88, 72);
-const COL_MENU_HOVER: Rgba = Rgba::new(42, 128, 96);
-const COL_MENU_TEXT: Rgba = Rgba::new(20, 28, 34);
-const COL_SWEEP: Rgba = Rgba::new(235, 96, 76);
+// Classic Plan 9 rio palette (true RGBA matching devdraw's RGBA32 wire order).
+const COL_DESKTOP: Rgba = Rgba::new(119, 119, 119);
+const COL_FOCUS_BORDER: Rgba = Rgba::new(85, 170, 170);
+const COL_IDLE_BORDER: Rgba = Rgba::new(158, 238, 238);
+const COL_WIN_BG: Rgba = Rgba::WHITE;
+const COL_WIN_FG: Rgba = Rgba::BLACK;
+const COL_SCROLL_BG: Rgba = Rgba::new(204, 204, 204);
+const COL_SCROLL_THUMB: Rgba = Rgba::new(119, 119, 119);
+const COL_SCROLL_RULE: Rgba = Rgba::new(136, 136, 136);
+const COL_MENU_BG: Rgba = Rgba::new(234, 255, 234);
+const COL_MENU_BORDER: Rgba = Rgba::new(68, 136, 68);
+const COL_MENU_HOVER: Rgba = Rgba::new(68, 136, 68);
+const COL_MENU_TEXT: Rgba = Rgba::BLACK;
+const COL_SWEEP: Rgba = Rgba::new(220, 48, 48);
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LineEditor {
@@ -151,8 +142,8 @@ impl LineEditor {
         std::mem::take(&mut self.text)
     }
 
-    /// Apply one raw console rune. `Some(true)` submits, `Some(false)` asks
-    /// to close/leave the console, and `None` only edits (or ignores) the rune.
+    /// Apply one raw console rune. `Some(true)` submits, `Some(false)` signals
+    /// EOF (Ctrl-D on an empty line), and `None` edits or ignores the rune.
     pub fn handle_rune(&mut self, rune: char) -> Option<bool> {
         match rune {
             '\n' | '\r' => return Some(true),
@@ -226,6 +217,23 @@ impl Transcript {
         wrap_line(&input, cols, &mut out);
         out
     }
+
+    /// Wrap lines for a live shell whose prompt lives in `self.partial`: the
+    /// current `editor` text appends directly onto `self.partial` on one line.
+    pub fn wrapped_live_lines(&self, editor: &LineEditor, cols: usize) -> (Vec<String>, usize, usize) {
+        let mut out = Vec::new();
+        for line in &self.lines {
+            wrap_line(line, cols, &mut out);
+        }
+        let base_row = out.len();
+        let active = format!("{}{}", self.partial, editor.text());
+        let cursor_chars = self.partial.chars().count() + editor.cursor();
+        let cols = cols.max(1);
+        wrap_line(&active, cols, &mut out);
+        let cursor_row = (base_row + cursor_chars / cols).min(out.len().saturating_sub(1));
+        let cursor_col = cursor_chars % cols;
+        (out, cursor_row, cursor_col)
+    }
 }
 
 pub fn wrap_line(line: &str, cols: usize, out: &mut Vec<String>) {
@@ -280,15 +288,12 @@ pub struct DesktopModel {
 
 impl Default for DesktopModel {
     fn default() -> Self {
-        let mut model = Self {
+        Self {
             transcript: Transcript::default(),
             editor: LineEditor::default(),
             mouse: MouseEvent::default(),
             scrollback: 0,
-        };
-        model.transcript.push("r9 rio window\n");
-        model.transcript.push("Right-click, [+ New], or Ctrl-N for windows; Ctrl-D closes.\n\n");
-        model
+        }
     }
 }
 
@@ -317,38 +322,38 @@ impl DesktopModel {
     }
 }
 
+/// Inner content rectangle of a frameless Plan 9 rio window (no titlebar).
+pub fn window_inner_rect(outer: Rectangle) -> Rectangle {
+    let x0 = outer.min.x + BORDER_PX;
+    let y0 = outer.min.y + BORDER_PX;
+    Rectangle::from_coords(x0, y0, (outer.max.x - BORDER_PX).max(x0), (outer.max.y - BORDER_PX).max(y0))
+}
+
+fn window_scrollbar_rect(outer: Rectangle) -> Rectangle {
+    let inner = window_inner_rect(outer);
+    Rectangle::from_coords(inner.min.x, inner.min.y, (inner.min.x + SCROLL_W).min(inner.max.x), inner.max.y)
+}
+
+fn window_text_rect(outer: Rectangle) -> Rectangle {
+    let inner = window_inner_rect(outer);
+    let x0 = (inner.min.x + SCROLL_W + 1).min(inner.max.x);
+    Rectangle::from_coords(x0, inner.min.y, inner.max.x, inner.max.y)
+}
+
 /// Per-window terminal state owned by [`WindowedDesktop`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct TermWindow {
     pub transcript: Transcript,
     pub editor: LineEditor,
     pub scrollback: usize,
-    pub running: bool,
-    pub saved_rect: Option<Rectangle>,
+    /// True while a GUI client inside this window owns `/dev/mouse` or raw `/dev/cons`.
+    pub gui_active: bool,
 }
 
 impl TermWindow {
-    fn new(id: WinId, initial_banner: bool) -> Self {
-        let mut transcript = Transcript::default();
-        if initial_banner {
-            transcript.push("r9 rio desktop\n");
-            transcript.push("Right-click, [+ New], or Ctrl-N to open windows.\n");
-            transcript.push("Drag titlebar to move, corner to resize, [+] to maximize.\n\n");
-        } else {
-            transcript.push(&format!("rio window {id}\n\n"));
-        }
-        Self {
-            transcript,
-            editor: LineEditor::default(),
-            scrollback: 0,
-            running: false,
-            saved_rect: None,
-        }
-    }
-
     fn scroll(&mut self, delta: i32, cols: usize, rows: usize) {
-        let count = self.transcript.wrapped_lines(PROMPT, &self.editor, cols).len();
-        let maximum = count.saturating_sub(rows);
+        let (lines, _, _) = self.transcript.wrapped_live_lines(&self.editor, cols);
+        let maximum = lines.len().saturating_sub(rows);
         self.scrollback = if delta < 0 {
             (self.scrollback + delta.unsigned_abs() as usize).min(maximum)
         } else {
@@ -362,8 +367,8 @@ pub enum MenuAction {
     New,
     Resize,
     Move,
-    Hide,
     Delete,
+    Hide,
     Unhide(WinId),
 }
 
@@ -398,31 +403,75 @@ impl ContextMenu {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ResizeCorner {
+    NW,
+    NE,
+    SW,
+    SE,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum BorderHit {
+    Corner(ResizeCorner),
+    Edge,
+    Inside,
+}
+
+fn classify_window_hit(rect: Rectangle, pt: Point) -> BorderHit {
+    let near_left = pt.x - rect.min.x < BORDER_GRAB;
+    let near_right = rect.max.x - pt.x <= BORDER_GRAB;
+    let near_top = pt.y - rect.min.y < BORDER_GRAB;
+    let near_bottom = rect.max.y - pt.y <= BORDER_GRAB;
+    if !(near_left || near_right || near_top || near_bottom) {
+        return BorderHit::Inside;
+    }
+    let c_left = pt.x - rect.min.x < CORNER_GRAB;
+    let c_right = rect.max.x - pt.x <= CORNER_GRAB;
+    let c_top = pt.y - rect.min.y < CORNER_GRAB;
+    let c_bottom = rect.max.y - pt.y <= CORNER_GRAB;
+    if c_left && c_top {
+        BorderHit::Corner(ResizeCorner::NW)
+    } else if c_right && c_top {
+        BorderHit::Corner(ResizeCorner::NE)
+    } else if c_left && c_bottom {
+        BorderHit::Corner(ResizeCorner::SW)
+    } else if c_right && c_bottom {
+        BorderHit::Corner(ResizeCorner::SE)
+    } else {
+        BorderHit::Edge
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PickTarget {
     Resize,
     Move,
-    Hide,
     Delete,
+    Hide,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DragMode {
     None,
-    Moving { id: WinId, offset: Point },
-    Resizing { id: WinId, anchor: Point, orig_w: i32, orig_h: i32 },
-    SweepNew { start: Option<Point>, current: Point },
-    SweepResize { id: WinId, start: Option<Point>, current: Point },
+    Moving { id: WinId, offset: Point, button: i32 },
+    Resizing { id: WinId, corner: ResizeCorner, anchor: Point, orig: Rectangle },
+    SweepNew { start: Option<Point>, current: Point, button: i32 },
+    SweepResize { id: WinId, start: Option<Point>, current: Point, button: i32 },
     Picking(PickTarget),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DesktopAction {
     None,
-    RunCommand { win_id: WinId, command: String },
-    Quit,
+    SpawnShell { win_id: WinId, rect: Rectangle },
+    SendInput { win_id: WinId, data: String },
+    CloseStdin { win_id: WinId },
+    KillShell { win_id: WinId },
+    ForwardCons { win_id: WinId, rune: char },
+    ForwardMouse { win_id: WinId, event: MouseEvent },
 }
 
-/// Complete windowed `rio` desktop state.
+/// Complete Plan 9 `rio` desktop state (pure, host-testable).
 pub struct WindowedDesktop {
     pub wm: WindowManager,
     pub terms: BTreeMap<WinId, TermWindow>,
@@ -433,10 +482,10 @@ pub struct WindowedDesktop {
 }
 
 impl WindowedDesktop {
-    pub fn new(screen: Rectangle) -> Self {
+    /// Create a desktop with one initial windowed `rc` frame and return its id.
+    pub fn new(screen: Rectangle) -> (Self, WinId) {
         let screen = screen.canonical();
-        let mut wm = WindowManager::new(screen);
-        wm.vdesk.set_strut(0, StrutEdge::Top, BAR_H as u32);
+        let wm = WindowManager::new(screen);
         let mut desktop = Self {
             wm,
             terms: BTreeMap::new(),
@@ -449,64 +498,54 @@ impl WindowedDesktop {
             menu: None,
         };
         let initial = desktop.initial_window_rect();
-        desktop.spawn_window_at(Some(initial), true);
-        desktop
+        let id = desktop.alloc_term_window(Some(initial));
+        (desktop, id)
     }
 
     fn initial_window_rect(&self) -> Rectangle {
-        let work = self.wm.vdesk.work_area();
-        let w = ((work.w as i32 * 2) / 3).clamp(MIN_WIN_W.max(360).min(work.w as i32), work.w as i32);
-        let h = ((work.h as i32 * 2) / 3).clamp(MIN_WIN_H.max(240).min(work.h as i32), work.h as i32);
-        let x0 = work.x + ((work.w as i32 - w) / 4).max(16).min((work.w as i32 - w).max(0));
-        let y0 = work.y + ((work.h as i32 - h) / 4).max(16).min((work.h as i32 - h).max(0));
+        let s = self.wm.screen();
+        let w = ((s.dx() * 2) / 3).clamp(MIN_WIN_W.max(360).min(s.dx()), s.dx());
+        let h = ((s.dy() * 3) / 5).clamp(MIN_WIN_H.max(240).min(s.dy()), s.dy());
+        let x0 = s.min.x + ((s.dx() - w) / 4).max(24).min((s.dx() - w).max(0));
+        let y0 = s.min.y + ((s.dy() - h) / 4).max(24).min((s.dy() - h).max(0));
         self.wm.clamp_outer(Rectangle::from_coords(x0, y0, x0 + w, y0 + h))
     }
 
     fn default_new_rect(&self) -> Rectangle {
-        let work = self.wm.vdesk.work_area();
+        let s = self.wm.screen();
         let count = self.terms.len() as i32;
         let step = (count % 8) * 28;
-        let w = ((work.w as i32 * 3) / 5).clamp(MIN_WIN_W.max(320).min(work.w as i32), work.w as i32);
-        let h = ((work.h as i32 * 3) / 5).clamp(MIN_WIN_H.max(220).min(work.h as i32), work.h as i32);
-        let x0 = work.x + 36 + step;
-        let y0 = work.y + 24 + step;
+        let w = ((s.dx() * 3) / 5).clamp(MIN_WIN_W.max(320).min(s.dx()), s.dx());
+        let h = ((s.dy() * 3) / 5).clamp(MIN_WIN_H.max(220).min(s.dy()), s.dy());
+        let x0 = s.min.x + 36 + step;
+        let y0 = s.min.y + 36 + step;
         self.wm.clamp_outer(Rectangle::from_coords(x0, y0, x0 + w, y0 + h))
     }
 
-    pub fn spawn_window_at(&mut self, rect: Option<Rectangle>, initial_banner: bool) -> WinId {
+    pub fn alloc_term_window(&mut self, rect: Option<Rectangle>) -> WinId {
         let chosen = rect.unwrap_or_else(|| self.default_new_rect());
         let spec = format!("-r {} {} {} {}", chosen.min.x, chosen.min.y, chosen.max.x, chosen.max.y);
-        let label = format!("term {}", self.wm.windows().len() + 1);
-        let id = self.wm.alloc_window(&label, &spec);
+        let id = self.wm.alloc_window("rc", &spec);
         if let Some(win) = self.wm.window_mut(id) {
-            win.label = format!("term {id}");
+            win.label = format!("rc {id}");
         }
-        self.terms.insert(id, TermWindow::new(id, initial_banner));
+        self.terms.insert(id, TermWindow::default());
         id
     }
 
-    pub fn close_window(&mut self, id: WinId) {
-        self.wm.close_window(id);
+    pub fn remove_window(&mut self, id: WinId) -> bool {
+        let existed = self.wm.close_window(id);
         self.terms.remove(&id);
-    }
-
-    pub fn toggle_maximize(&mut self, id: WinId) {
-        let work = self.wm.vdesk.work_area();
-        let full = Rectangle::from_coords(
-            work.x,
-            work.y,
-            work.x + work.w as i32,
-            work.y + work.h as i32,
-        );
-        let Some(current_rect) = self.wm.window(id).map(|w| w.rect) else { return };
-        let Some(term) = self.terms.get_mut(&id) else { return };
-        if let Some(prev) = term.saved_rect.take() {
-            self.wm.set_geometry(id, prev);
-        } else {
-            term.saved_rect = Some(current_rect);
-            self.wm.set_geometry(id, full);
+        if matches!(
+            self.drag,
+            DragMode::Moving { id: d, .. }
+                | DragMode::Resizing { id: d, .. }
+                | DragMode::SweepResize { id: d, .. }
+                if d == id
+        ) {
+            self.drag = DragMode::None;
         }
-        self.wm.focus_and_raise(id);
+        existed
     }
 
     pub fn resize_screen(&mut self, rect: Rectangle) {
@@ -515,13 +554,12 @@ impl WindowedDesktop {
         self.drag = DragMode::None;
     }
 
-    pub fn apply_command_output(&mut self, win_id: WinId, text: &str) -> bool {
+    pub fn apply_shell_output(&mut self, win_id: WinId, text: &str) -> bool {
         let Some(term) = self.terms.get_mut(&win_id) else { return false };
-        if !text.is_empty() {
-            term.transcript.push(text);
-            term.transcript.finish_line();
+        if text.is_empty() {
+            return false;
         }
-        term.running = false;
+        term.transcript.push(text);
         term.scrollback = 0;
         true
     }
@@ -533,52 +571,47 @@ impl WindowedDesktop {
             return (DesktopAction::None, true);
         }
         if rune == '\u{0e}' {
-            // Ctrl-N: open a new windowed terminal.
+            // Ctrl-N convenience shortcut to open a new cascaded rc window.
             self.menu = None;
             self.drag = DragMode::None;
-            self.spawn_window_at(None, false);
-            return (DesktopAction::None, true);
+            let id = self.alloc_term_window(None);
+            let rect = self.wm.window(id).map(|w| w.rect).unwrap_or_else(|| self.wm.screen());
+            return (DesktopAction::SpawnShell { win_id: id, rect }, true);
         }
         let Some(focused) = self.wm.focused() else {
-            if rune == '\u{04}' {
-                return (DesktopAction::Quit, false);
-            }
             return (DesktopAction::None, false);
         };
-        if rune == '\u{17}' {
-            // Let LineEditor's Ctrl-W kill-word keep working as before.
-        }
         let Some(term) = self.terms.get_mut(&focused) else {
             return (DesktopAction::None, false);
         };
+        if term.gui_active {
+            return (DesktopAction::ForwardCons { win_id: focused, rune }, false);
+        }
         match term.editor.handle_rune(rune) {
             Some(true) => {
-                let command = term.editor.take();
-                term.transcript.push(&format!("{PROMPT}{command}\n"));
+                let mut line = term.editor.take();
+                line.push('\n');
+                term.transcript.push(&line);
                 term.scrollback = 0;
-                if command.trim().is_empty() {
-                    return (DesktopAction::None, true);
-                }
-                term.running = true;
-                (DesktopAction::RunCommand { win_id: focused, command }, true)
+                (DesktopAction::SendInput { win_id: focused, data: line }, true)
             }
             Some(false) => {
-                self.close_window(focused);
-                (DesktopAction::None, true)
+                // Ctrl-D on an empty line: send EOF to rc; rc exits and closes the window.
+                (DesktopAction::CloseStdin { win_id: focused }, false)
             }
             None => (DesktopAction::None, true),
         }
     }
 
-    /// Apply a mouse event. Returns `true` if desktop pixels (not just the
-    /// cursor sprite) need recompositing.
-    pub fn handle_mouse(&mut self, event: MouseEvent) -> bool {
+    /// Apply a mouse event. Returns `(action, scene_dirty)`.
+    pub fn handle_mouse(&mut self, event: MouseEvent) -> (DesktopAction, bool) {
         let prev_b = self.prev_buttons;
         let curr_b = event.buttons;
         let b1_down = (curr_b & BUTTON_1) != 0 && (prev_b & BUTTON_1) == 0;
         let b1_held = (curr_b & BUTTON_1) != 0;
         let b1_up = (curr_b & BUTTON_1) == 0 && (prev_b & BUTTON_1) != 0;
         let b3_down = (curr_b & BUTTON_3) != 0 && (prev_b & BUTTON_3) == 0;
+        let b3_held = (curr_b & BUTTON_3) != 0;
         let b3_up = (curr_b & BUTTON_3) == 0 && (prev_b & BUTTON_3) != 0;
         let pt = event.xy;
         self.mouse = event;
@@ -591,16 +624,16 @@ impl WindowedDesktop {
         if scroll != 0 {
             let target = self.wm.hit_test(pt).or_else(|| self.wm.focused());
             if let Some(id) = target
-                && let Some(content) = self.wm.window(id).map(|w| w.content_rect())
+                && let Some(rect) = self.wm.window(id).map(|w| w.rect)
                 && let Some(term) = self.terms.get_mut(&id)
             {
-                let layout = ConsoleLayout::new(content);
+                let layout = ConsoleLayout::new(window_text_rect(rect));
                 term.scroll(-scroll, layout.cols, layout.rows);
                 dirty = true;
             }
         }
 
-        // Active context menu handling (supports both hold-B3-release and right-click-then-left-click).
+        // Active Button-3 rio menu (supports both Plan 9 hold-B3-release and right-click then left-click).
         if let Some(mut menu) = self.menu.take() {
             let new_hover = menu.hit_index(pt);
             if new_hover != menu.hovered {
@@ -614,123 +647,165 @@ impl WindowedDesktop {
                     let action = menu.items[idx].action.clone();
                     self.activate_menu_action(action, pt);
                 }
-                return true;
+                return (DesktopAction::None, true);
             }
             if b3_down {
                 self.open_menu_at(pt);
-                return true;
+                return (DesktopAction::None, true);
             }
             self.menu = Some(menu);
-            return dirty;
-        }
-
-        // Right-click opens the rio menu (cancelling any in-flight pick/sweep).
-        if b3_down {
-            self.drag = DragMode::None;
-            self.open_menu_at(pt);
-            return true;
+            return (DesktopAction::None, dirty);
         }
 
         // Ongoing drag / sweep / pick modes.
         match self.drag {
-            DragMode::Moving { id, offset } => {
-                if b1_held {
+            DragMode::Moving { id, offset, button } => {
+                let held = (curr_b & button) != 0;
+                let released = (curr_b & button) == 0 && (prev_b & button) != 0;
+                if held {
                     if let Some(rect) = self.wm.window(id).map(|w| w.rect) {
                         let nx = pt.x - offset.x;
                         let ny = pt.y - offset.y;
                         let moved = Rectangle::from_coords(nx, ny, nx + rect.dx(), ny + rect.dy());
                         if moved != rect {
                             self.wm.set_geometry(id, moved);
-                            if let Some(term) = self.terms.get_mut(&id) {
-                                term.saved_rect = None;
-                            }
                             dirty = true;
                         }
                     }
                 }
-                if b1_up || !b1_held {
+                if released || !held {
                     self.drag = DragMode::None;
                     dirty = true;
                 }
-                return dirty;
+                return (DesktopAction::None, dirty);
             }
-            DragMode::Resizing { id, anchor, orig_w, orig_h } => {
+            DragMode::Resizing { id, corner, anchor, orig } => {
                 if b1_held {
-                    if let Some(rect) = self.wm.window(id).map(|w| w.rect) {
-                        let nw = (orig_w + (pt.x - anchor.x)).max(MIN_WIN_W);
-                        let nh = (orig_h + (pt.y - anchor.y)).max(MIN_WIN_H);
-                        let resized =
-                            Rectangle::from_coords(rect.min.x, rect.min.y, rect.min.x + nw, rect.min.y + nh);
-                        if resized != rect {
-                            self.wm.set_geometry(id, resized);
-                            if let Some(term) = self.terms.get_mut(&id) {
-                                term.saved_rect = None;
-                            }
-                            dirty = true;
-                        }
+                    let dx = pt.x - anchor.x;
+                    let dy = pt.y - anchor.y;
+                    let resized = match corner {
+                        ResizeCorner::SE => Rectangle::from_coords(
+                            orig.min.x,
+                            orig.min.y,
+                            (orig.max.x + dx).max(orig.min.x + MIN_WIN_W),
+                            (orig.max.y + dy).max(orig.min.y + MIN_WIN_H),
+                        ),
+                        ResizeCorner::NE => Rectangle::from_coords(
+                            orig.min.x,
+                            (orig.min.y + dy).min(orig.max.y - MIN_WIN_H),
+                            (orig.max.x + dx).max(orig.min.x + MIN_WIN_W),
+                            orig.max.y,
+                        ),
+                        ResizeCorner::SW => Rectangle::from_coords(
+                            (orig.min.x + dx).min(orig.max.x - MIN_WIN_W),
+                            orig.min.y,
+                            orig.max.x,
+                            (orig.max.y + dy).max(orig.min.y + MIN_WIN_H),
+                        ),
+                        ResizeCorner::NW => Rectangle::from_coords(
+                            (orig.min.x + dx).min(orig.max.x - MIN_WIN_W),
+                            (orig.min.y + dy).min(orig.max.y - MIN_WIN_H),
+                            orig.max.x,
+                            orig.max.y,
+                        ),
+                    };
+                    if self.wm.window(id).is_some_and(|w| w.rect != resized) {
+                        self.wm.set_geometry(id, resized);
+                        dirty = true;
                     }
                 }
                 if b1_up || !b1_held {
                     self.drag = DragMode::None;
                     dirty = true;
                 }
-                return dirty;
+                return (DesktopAction::None, dirty);
             }
-            DragMode::SweepNew { start, .. } => {
-                if b1_down && start.is_none() {
-                    self.drag = DragMode::SweepNew { start: Some(pt), current: pt };
-                    return true;
+            DragMode::SweepNew { start, button, .. } => {
+                if start.is_none() {
+                    let btn = if b3_down {
+                        BUTTON_3
+                    } else if b1_down {
+                        BUTTON_1
+                    } else {
+                        0
+                    };
+                    if btn != 0 {
+                        self.drag = DragMode::SweepNew { start: Some(pt), current: pt, button: btn };
+                        return (DesktopAction::None, true);
+                    }
+                    return (DesktopAction::None, dirty);
                 }
                 if let Some(s) = start {
-                    if b1_held {
-                        self.drag = DragMode::SweepNew { start: Some(s), current: pt };
-                        return true;
+                    let held = (curr_b & button) != 0;
+                    if held {
+                        self.drag = DragMode::SweepNew { start: Some(s), current: pt, button };
+                        return (DesktopAction::None, true);
                     }
-                    if b1_up || !b1_held {
-                        let swept = Rectangle::from_coords(s.x, s.y, pt.x, pt.y).canonical();
-                        let rect = if swept.dx() >= 40 && swept.dy() >= 40 {
-                            Some(self.wm.clamp_outer(swept))
-                        } else {
-                            None
-                        };
-                        self.drag = DragMode::None;
-                        self.spawn_window_at(rect, false);
-                        return true;
-                    }
+                    let swept = Rectangle::from_coords(s.x, s.y, pt.x, pt.y).canonical();
+                    let rect = if swept.dx() >= 40 && swept.dy() >= 40 {
+                        Some(self.wm.clamp_outer(swept))
+                    } else {
+                        None
+                    };
+                    self.drag = DragMode::None;
+                    let id = self.alloc_term_window(rect);
+                    let placed = self.wm.window(id).map(|w| w.rect).unwrap_or_else(|| self.wm.screen());
+                    return (DesktopAction::SpawnShell { win_id: id, rect: placed }, true);
                 }
-                return dirty;
+                return (DesktopAction::None, dirty);
             }
-            DragMode::SweepResize { id, start, .. } => {
-                if b1_down && start.is_none() {
-                    self.drag = DragMode::SweepResize { id, start: Some(pt), current: pt };
-                    return true;
+            DragMode::SweepResize { id, start, button, .. } => {
+                if start.is_none() {
+                    let btn = if b3_down {
+                        BUTTON_3
+                    } else if b1_down {
+                        BUTTON_1
+                    } else {
+                        0
+                    };
+                    if btn != 0 {
+                        self.drag =
+                            DragMode::SweepResize { id, start: Some(pt), current: pt, button: btn };
+                        return (DesktopAction::None, true);
+                    }
+                    return (DesktopAction::None, dirty);
                 }
                 if let Some(s) = start {
-                    if b1_held {
-                        self.drag = DragMode::SweepResize { id, start: Some(s), current: pt };
-                        return true;
+                    let held = (curr_b & button) != 0;
+                    if held {
+                        self.drag =
+                            DragMode::SweepResize { id, start: Some(s), current: pt, button };
+                        return (DesktopAction::None, true);
                     }
-                    if b1_up || !b1_held {
-                        let swept = Rectangle::from_coords(s.x, s.y, pt.x, pt.y).canonical();
-                        if swept.dx() >= 40 && swept.dy() >= 40 {
-                            self.wm.set_geometry(id, swept);
-                            if let Some(term) = self.terms.get_mut(&id) {
-                                term.saved_rect = None;
-                            }
-                        }
-                        self.drag = DragMode::None;
-                        return true;
+                    let swept = Rectangle::from_coords(s.x, s.y, pt.x, pt.y).canonical();
+                    if swept.dx() >= 40 && swept.dy() >= 40 {
+                        self.wm.set_geometry(id, swept);
                     }
+                    self.drag = DragMode::None;
+                    return (DesktopAction::None, true);
                 }
-                return dirty;
+                return (DesktopAction::None, dirty);
             }
             DragMode::Picking(target) => {
-                if b1_down {
+                let pick_btn = if b3_down {
+                    BUTTON_3
+                } else if b1_down {
+                    BUTTON_1
+                } else {
+                    0
+                };
+                if pick_btn != 0 {
                     if let Some(id) = self.wm.hit_test(pt) {
                         match target {
                             PickTarget::Resize => {
                                 self.wm.focus_and_raise(id);
-                                self.drag = DragMode::SweepResize { id, start: None, current: pt };
+                                self.drag = DragMode::SweepResize {
+                                    id,
+                                    start: None,
+                                    current: pt,
+                                    button: 0,
+                                };
+                                return (DesktopAction::None, true);
                             }
                             PickTarget::Move => {
                                 self.wm.focus_and_raise(id);
@@ -738,65 +813,104 @@ impl WindowedDesktop {
                                     self.drag = DragMode::Moving {
                                         id,
                                         offset: Point::new(pt.x - rect.min.x, pt.y - rect.min.y),
+                                        button: pick_btn,
                                     };
                                 } else {
                                     self.drag = DragMode::None;
                                 }
+                                return (DesktopAction::None, true);
                             }
                             PickTarget::Hide => {
                                 self.wm.hide_window(id);
                                 self.drag = DragMode::None;
+                                return (DesktopAction::None, true);
                             }
                             PickTarget::Delete => {
-                                self.close_window(id);
                                 self.drag = DragMode::None;
+                                self.remove_window(id);
+                                return (DesktopAction::KillShell { win_id: id }, true);
                             }
                         }
                     } else {
                         self.drag = DragMode::None;
+                        return (DesktopAction::None, true);
                     }
-                    return true;
                 }
-                return dirty;
+                let _ = b3_held;
+                return (DesktopAction::None, dirty);
             }
             DragMode::None => {}
         }
 
-        // Normal left-click dispatch: top bar first, then windows.
-        if b1_down {
-            if pt.y < BAR_H {
-                return self.handle_bar_click(pt) || dirty;
-            }
-            if let Some(id) = self.wm.hit_test(pt) {
+        // Right-click inside an active GUI window goes to that GUI app; on desktop/border/rc it opens the rio menu.
+        if b3_down {
+            if let Some(id) = self.wm.hit_test(pt)
+                && self.terms.get(&id).is_some_and(|t| t.gui_active)
+                && let Some(rect) = self.wm.window(id).map(|w| w.rect)
+                && classify_window_hit(rect, pt) == BorderHit::Inside
+            {
+                let was_focused = self.wm.focused() == Some(id);
                 self.wm.focus_and_raise(id);
-                let Some(win) = self.wm.window(id) else { return true };
-                let rect = win.rect;
-                let title = win.titlebar_rect();
-                let (hide_r, max_r, close_r) = titlebar_buttons(title);
-                if close_r.contains(pt) {
-                    self.close_window(id);
-                } else if max_r.contains(pt) {
-                    self.toggle_maximize(id);
-                } else if hide_r.contains(pt) {
-                    self.wm.hide_window(id);
-                } else if resize_grip_rect(rect).contains(pt) {
-                    self.drag = DragMode::Resizing {
-                        id,
-                        anchor: pt,
-                        orig_w: rect.dx(),
-                        orig_h: rect.dy(),
-                    };
-                } else if title.contains(pt) {
-                    self.drag = DragMode::Moving {
-                        id,
-                        offset: Point::new(pt.x - rect.min.x, pt.y - rect.min.y),
-                    };
+                return (DesktopAction::ForwardMouse { win_id: id, event }, !was_focused || dirty);
+            }
+            self.open_menu_at(pt);
+            return (DesktopAction::None, true);
+        }
+
+        // Left-click on a window: focus/raise, border edge moves, border corner resizes, scrollbar scrolls (or forward to GUI app).
+        if b1_down {
+            if let Some(id) = self.wm.hit_test(pt) {
+                let was_focused = self.wm.focused() == Some(id);
+                self.wm.focus_and_raise(id);
+                let Some(rect) = self.wm.window(id).map(|w| w.rect) else {
+                    return (DesktopAction::None, !was_focused || dirty);
+                };
+                match classify_window_hit(rect, pt) {
+                    BorderHit::Corner(corner) => {
+                        self.drag = DragMode::Resizing { id, corner, anchor: pt, orig: rect };
+                        return (DesktopAction::None, true);
+                    }
+                    BorderHit::Edge => {
+                        self.drag = DragMode::Moving {
+                            id,
+                            offset: Point::new(pt.x - rect.min.x, pt.y - rect.min.y),
+                            button: BUTTON_1,
+                        };
+                        return (DesktopAction::None, true);
+                    }
+                    BorderHit::Inside => {
+                        if self.terms.get(&id).is_some_and(|t| t.gui_active) {
+                            return (
+                                DesktopAction::ForwardMouse { win_id: id, event },
+                                !was_focused || dirty,
+                            );
+                        }
+                        let sb = window_scrollbar_rect(rect);
+                        if sb.contains(pt)
+                            && let Some(term) = self.terms.get_mut(&id)
+                        {
+                            let layout = ConsoleLayout::new(window_text_rect(rect));
+                            let mid = sb.min.y + sb.dy() / 2;
+                            let step = (layout.rows / 3).max(1) as i32;
+                            term.scroll(if pt.y < mid { -step } else { step }, layout.cols, layout.rows);
+                            return (DesktopAction::None, true);
+                        }
+                        return (DesktopAction::None, !was_focused || dirty);
+                    }
                 }
-                return true;
             }
         }
 
-        dirty
+        // Plain motion / button release inside a focused GUI window forwards to its /dev/mouse.
+        if let Some(focused) = self.wm.focused()
+            && self.terms.get(&focused).is_some_and(|t| t.gui_active)
+            && let Some(rect) = self.wm.window(focused).map(|w| w.rect)
+            && window_inner_rect(rect).contains(pt)
+        {
+            return (DesktopAction::ForwardMouse { win_id: focused, event }, dirty);
+        }
+
+        (DesktopAction::None, dirty)
     }
 
     fn open_menu_at(&mut self, pt: Point) {
@@ -804,21 +918,18 @@ impl WindowedDesktop {
             MenuItem { label: "New".into(), action: MenuAction::New },
             MenuItem { label: "Resize".into(), action: MenuAction::Resize },
             MenuItem { label: "Move".into(), action: MenuAction::Move },
-            MenuItem { label: "Hide".into(), action: MenuAction::Hide },
             MenuItem { label: "Delete".into(), action: MenuAction::Delete },
+            MenuItem { label: "Hide".into(), action: MenuAction::Hide },
         ];
         for (&id, win) in self.wm.windows() {
             if win.hidden {
-                items.push(MenuItem {
-                    label: format!("Show {}", win.label),
-                    action: MenuAction::Unhide(id),
-                });
+                items.push(MenuItem { label: win.label.clone(), action: MenuAction::Unhide(id) });
             }
         }
         let screen = self.wm.screen();
         let h = items.len() as i32 * MENU_ITEM_H + 4;
         let x = pt.x.clamp(screen.min.x, (screen.max.x - MENU_W).max(screen.min.x));
-        let y = pt.y.clamp(BAR_H, (screen.max.y - h).max(BAR_H));
+        let y = pt.y.clamp(screen.min.y, (screen.max.y - h).max(screen.min.y));
         self.menu = Some(ContextMenu {
             origin: Point::new(x, y),
             items,
@@ -830,53 +941,19 @@ impl WindowedDesktop {
     fn activate_menu_action(&mut self, action: MenuAction, pt: Point) {
         match action {
             MenuAction::New => {
-                self.drag = DragMode::SweepNew { start: None, current: pt };
+                self.drag = DragMode::SweepNew { start: None, current: pt, button: 0 };
             }
             MenuAction::Resize => self.drag = DragMode::Picking(PickTarget::Resize),
             MenuAction::Move => self.drag = DragMode::Picking(PickTarget::Move),
-            MenuAction::Hide => self.drag = DragMode::Picking(PickTarget::Hide),
             MenuAction::Delete => self.drag = DragMode::Picking(PickTarget::Delete),
+            MenuAction::Hide => self.drag = DragMode::Picking(PickTarget::Hide),
             MenuAction::Unhide(id) => self.wm.unhide_window(id),
         }
     }
 
-    fn new_button_rect(&self) -> Rectangle {
-        Rectangle::from_coords(64, 4, 128, BAR_H - 4)
-    }
-
-    fn tab_rects(&self) -> Vec<(WinId, Rectangle)> {
-        let mut out = Vec::new();
-        let mut x = 138;
-        let max_x = self.wm.screen().max.x - 110;
-        for (&id, win) in self.wm.windows() {
-            let label_w = (win.label.chars().count() as i32 + if win.hidden { 2 } else { 0 }) * SMALL_CHAR_W + 14;
-            let w = label_w.clamp(52, 112);
-            if x + w > max_x {
-                break;
-            }
-            out.push((id, Rectangle::from_coords(x, 4, x + w, BAR_H - 4)));
-            x += w + 6;
-        }
-        out
-    }
-
-    fn handle_bar_click(&mut self, pt: Point) -> bool {
-        if self.new_button_rect().contains(pt) {
-            self.spawn_window_at(None, false);
-            return true;
-        }
-        for (id, rect) in self.tab_rects() {
-            if rect.contains(pt) {
-                self.wm.unhide_window(id);
-                return true;
-            }
-        }
-        false
-    }
-
     pub fn sweep_outline(&self) -> Option<Rectangle> {
         match self.drag {
-            DragMode::SweepNew { start: Some(s), current }
+            DragMode::SweepNew { start: Some(s), current, .. }
             | DragMode::SweepResize { start: Some(s), current, .. } => {
                 Some(Rectangle::from_coords(s.x, s.y, current.x, current.y).canonical())
             }
@@ -885,53 +962,62 @@ impl WindowedDesktop {
     }
 }
 
-fn titlebar_buttons(title: Rectangle) -> (Rectangle, Rectangle, Rectangle) {
-    let y0 = title.min.y + ((title.dy() - BTN_H) / 2).max(0);
-    let y1 = (y0 + BTN_H).min(title.max.y);
-    let close_x1 = (title.max.x - 3).max(title.min.x);
-    let close_x0 = (close_x1 - BTN_W).max(title.min.x);
-    let max_x1 = (close_x0 - BTN_GAP).max(title.min.x);
-    let max_x0 = (max_x1 - BTN_W).max(title.min.x);
-    let hide_x1 = (max_x0 - BTN_GAP).max(title.min.x);
-    let hide_x0 = (hide_x1 - BTN_W).max(title.min.x);
-    (
-        Rectangle::from_coords(hide_x0, y0, hide_x1, y1),
-        Rectangle::from_coords(max_x0, y0, max_x1, y1),
-        Rectangle::from_coords(close_x0, y0, close_x1, y1),
-    )
+struct LiveWindow {
+    stdin: Option<ChildStdin>,
+    child: Child,
+    shared: Arc<WinDevShared>,
+    draw_img: Option<r9_draw::Image>,
+    published_rect: Rectangle,
+    _srv_posting: Option<File>,
 }
 
-fn resize_grip_rect(win_rect: Rectangle) -> Rectangle {
-    Rectangle::from_coords(
-        (win_rect.max.x - RESIZE_GRIP).max(win_rect.min.x),
-        (win_rect.max.y - RESIZE_GRIP).max(win_rect.min.y),
-        win_rect.max.x,
-        win_rect.max.y,
-    )
+impl LiveWindow {
+    fn shutdown(mut self, display: &Display<FsDrawTransport>) {
+        self.shared.close();
+        self.stdin = None;
+        if let Some(img) = self.draw_img.take() {
+            let _ = display.unpublish_named(&img, &self.shared.winname());
+            drop(img);
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 enum InputEvent {
     Rune(char),
     Mouse(MouseEvent),
-    CommandDone { win_id: WinId, output: String },
+    ShellOutput { win_id: WinId, text: String },
+    ShellExited { win_id: WinId },
+    #[allow(dead_code)]
+    WinNotice(WinDevNotice),
     Failed(String),
 }
 
 pub fn serve_native() -> io::Result<()> {
-    let mut display = Display::<FsDrawTransport>::connect()?;
+    let mut display = Display::<FsDrawTransport>::connect_root()?;
     let screen = display.screen_rect();
-    let mut desktop = WindowedDesktop::new(screen);
+    let (mut desktop, initial_win) = WindowedDesktop::new(screen);
+    let mut windows: BTreeMap<WinId, LiveWindow> = BTreeMap::new();
+    let snarf = Arc::new(Mutex::new(Vec::new()));
     let mut base = raster_for(screen);
-    let mut presented = raster_for(screen);
-
-    render_desktop(&mut base, &desktop);
-    presented.pixels.copy_from_slice(&base.pixels);
-    draw_cursor(&mut presented, desktop.mouse.xy);
-    upload_rect(&mut display, &presented, screen)?;
-    display.flush()?;
-    let mut last_cursor = Some(desktop.mouse.xy);
+    let (cursor_img, cursor_mask) = alloc_cursor_images(&mut display)?;
 
     let (tx, rx) = mpsc::channel();
+    let initial_rect = desktop.wm.window(initial_win).map(|w| w.rect).unwrap_or(screen);
+    start_window_session(
+        initial_win,
+        initial_rect,
+        &mut display,
+        &mut desktop,
+        &mut windows,
+        &snarf,
+        &tx,
+    );
+
+    present_full(&mut display, &mut base, &desktop, &windows, &cursor_img, &cursor_mask)?;
+    let mut last_cursor = Some(desktop.mouse.xy);
+
     let keyboard_tx = tx.clone();
     std::thread::Builder::new().name("rio-keyboard".into()).spawn(move || {
         if let Err(error) = keyboard_loop(&keyboard_tx) {
@@ -960,13 +1046,8 @@ pub fn serve_native() -> io::Result<()> {
                 InputEvent::Rune(rune) => {
                     let (action, dirty) = desktop.handle_rune(rune);
                     scene_dirty |= dirty;
-                    match action {
-                        DesktopAction::None => {}
-                        DesktopAction::Quit => return Ok(()),
-                        DesktopAction::RunCommand { win_id, command } => {
-                            spawn_command(win_id, command, tx.clone());
-                        }
-                    }
+                    scene_dirty |=
+                        apply_action(action, &mut display, &mut desktop, &mut windows, &snarf, &tx);
                 }
                 InputEvent::Mouse(mouse) => {
                     if mouse.resized {
@@ -975,7 +1056,6 @@ pub fn serve_native() -> io::Result<()> {
                         display.resize_screen(rect);
                         desktop.resize_screen(rect);
                         base = raster_for(rect);
-                        presented = raster_for(rect);
                         last_cursor = None;
                         screen_resized = true;
                         scene_dirty = true;
@@ -983,67 +1063,466 @@ pub fn serve_native() -> io::Result<()> {
                         if Some(mouse.xy) != last_cursor {
                             cursor_moved = true;
                         }
-                        scene_dirty |= desktop.handle_mouse(mouse);
+                        let (action, dirty) = desktop.handle_mouse(mouse);
+                        scene_dirty |= dirty;
+                        scene_dirty |= apply_action(
+                            action,
+                            &mut display,
+                            &mut desktop,
+                            &mut windows,
+                            &snarf,
+                            &tx,
+                        );
                     }
                 }
-                InputEvent::CommandDone { win_id, output } => {
-                    scene_dirty |= desktop.apply_command_output(win_id, &output);
+                InputEvent::ShellOutput { win_id, text } => {
+                    let updated = desktop.apply_shell_output(win_id, &text);
+                    if updated && !desktop.terms.get(&win_id).is_some_and(|t| t.gui_active) {
+                        scene_dirty = true;
+                    }
                 }
+                InputEvent::ShellExited { win_id } => {
+                    if let Some(mut live) = windows.remove(&win_id) {
+                        live.shared.close();
+                        drop(live.stdin.take());
+                        if let Some(img) = live.draw_img.take() {
+                            let _ = display.unpublish_named(&img, &live.shared.winname());
+                        }
+                        let _ = live.child.wait();
+                    }
+                    if desktop.remove_window(win_id) {
+                        scene_dirty = true;
+                    }
+                }
+                InputEvent::WinNotice(notice) => match notice {
+                    WinDevNotice::GuiChanged { win_id, active } => {
+                        if let Some(term) = desktop.terms.get_mut(&win_id)
+                            && term.gui_active != active
+                        {
+                            term.gui_active = active;
+                            scene_dirty = true;
+                        }
+                    }
+                    WinDevNotice::ConsWrite { win_id, text } => {
+                        if desktop.apply_shell_output(win_id, &text)
+                            && !desktop.terms.get(&win_id).is_some_and(|t| t.gui_active)
+                        {
+                            scene_dirty = true;
+                        }
+                    }
+                    WinDevNotice::Label { win_id, label } => {
+                        if let Some(win) = desktop.wm.window_mut(win_id) {
+                            win.label = label;
+                        }
+                    }
+                    WinDevNotice::Wctl { win_id, command } => {
+                        if let Ok(verbs) = crate::wctl::parse_wctl(&command) {
+                            for verb in verbs {
+                                match verb {
+                                    crate::wctl::WctlVerb::Delete => {
+                                        if let Some(live) = windows.remove(&win_id) {
+                                            live.shutdown(&display);
+                                        }
+                                        desktop.remove_window(win_id);
+                                        scene_dirty = true;
+                                    }
+                                    crate::wctl::WctlVerb::Hide => {
+                                        desktop.wm.hide_window(win_id);
+                                        scene_dirty = true;
+                                    }
+                                    crate::wctl::WctlVerb::Unhide
+                                    | crate::wctl::WctlVerb::Current
+                                    | crate::wctl::WctlVerb::Top => {
+                                        desktop.wm.focus_and_raise(win_id);
+                                        scene_dirty = true;
+                                    }
+                                    crate::wctl::WctlVerb::Resize(r) => {
+                                        desktop.wm.set_geometry(win_id, r);
+                                        scene_dirty = true;
+                                    }
+                                    crate::wctl::WctlVerb::Move { minx, miny } => {
+                                        if let Some(cur) = desktop.wm.window(win_id).map(|w| w.rect)
+                                        {
+                                            let nx = minx.unwrap_or(cur.min.x);
+                                            let ny = miny.unwrap_or(cur.min.y);
+                                            desktop.wm.set_geometry(
+                                                win_id,
+                                                Rectangle::from_coords(
+                                                    nx,
+                                                    ny,
+                                                    nx + cur.dx(),
+                                                    ny + cur.dy(),
+                                                ),
+                                            );
+                                            scene_dirty = true;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                },
                 InputEvent::Failed(error) => return Err(io::Error::other(error)),
             }
         }
 
+        sync_live_windows(&mut display, &desktop, &mut windows);
+
         let screen = display.screen_rect();
         if scene_dirty || screen_resized {
-            render_desktop(&mut base, &desktop);
-            presented.pixels.copy_from_slice(&base.pixels);
-            draw_cursor(&mut presented, desktop.mouse.xy);
-            upload_rect(&mut display, &presented, screen)?;
-            display.flush()?;
+            present_full(&mut display, &mut base, &desktop, &windows, &cursor_img, &cursor_mask)?;
             last_cursor = Some(desktop.mouse.xy);
         } else if cursor_moved {
-            let mut uploaded = false;
-            if let Some(old) = last_cursor {
-                let old_r = cursor_rect(old, screen);
-                if !old_r.is_empty() {
-                    copy_rect(&base, &mut presented, old_r);
-                    upload_rect(&mut display, &presented, old_r)?;
-                    uploaded = true;
-                }
-            }
-            let new_r = cursor_rect(desktop.mouse.xy, screen);
-            if !new_r.is_empty() {
-                draw_cursor(&mut presented, desktop.mouse.xy);
-                upload_rect(&mut display, &presented, new_r)?;
-                uploaded = true;
-            }
-            if uploaded {
-                display.flush()?;
-            }
+            present_cursor_move(
+                &mut display,
+                &base,
+                &desktop,
+                &windows,
+                &cursor_img,
+                &cursor_mask,
+                last_cursor,
+                screen,
+            )?;
             last_cursor = Some(desktop.mouse.xy);
         }
     }
     Err(io::Error::new(io::ErrorKind::UnexpectedEof, "both input streams closed"))
 }
 
-fn spawn_command(win_id: WinId, command: String, tx: mpsc::Sender<InputEvent>) {
-    let _ = std::thread::Builder::new().name(format!("rio-cmd-{win_id}")).spawn(move || {
-        let mut out = String::new();
-        match Command::new("/bin/rc").arg("-c").arg(&command).output() {
-            Ok(output) => {
-                out.push_str(&String::from_utf8_lossy(&output.stdout));
-                out.push_str(&String::from_utf8_lossy(&output.stderr));
-                if !output.status.success() {
-                    if !out.is_empty() && !out.ends_with('\n') {
-                        out.push('\n');
-                    }
-                    out.push_str(&format!("[command status: {}]\n", output.status));
+fn sync_live_windows(
+    display: &mut Display<FsDrawTransport>,
+    desktop: &WindowedDesktop,
+    windows: &mut BTreeMap<WinId, LiveWindow>,
+) {
+    let focused = desktop.wm.focused();
+    for (&id, live) in windows.iter_mut() {
+        let Some(win) = desktop.wm.window(id) else { continue };
+        let inner = window_inner_rect(win.rect);
+        if inner != live.published_rect && !inner.is_empty() {
+            if let Ok(new_img) = display.alloc_image(inner, RGBA32, false, Color::WHITE) {
+                let winname = live.shared.winname();
+                if display.publish_named(&new_img, &winname).is_ok() {
+                    live.draw_img = Some(new_img);
+                    live.published_rect = inner;
                 }
             }
-            Err(error) => out.push_str(&format!("rio: could not run /bin/rc: {error}\n")),
         }
-        let _ = tx.send(InputEvent::CommandDone { win_id, output: out });
+        live.shared.set_window_state(inner, focused == Some(id), win.hidden);
+    }
+}
+
+fn present_full(
+    display: &mut Display<FsDrawTransport>,
+    base: &mut Image,
+    desktop: &WindowedDesktop,
+    windows: &BTreeMap<WinId, LiveWindow>,
+    cursor_img: &r9_draw::Image,
+    cursor_mask: &r9_draw::Image,
+) -> io::Result<()> {
+    let screen = display.screen_rect();
+    render_desktop(base, desktop);
+    upload_rect(display, base, screen)?;
+    // Composite active GUI window images in Z-order on top of the desktop/borders.
+    for id in desktop.wm.visible_windows() {
+        if !desktop.terms.get(&id).is_some_and(|t| t.gui_active) {
+            continue;
+        }
+        let Some(win) = desktop.wm.window(id) else { continue };
+        let Some(live) = windows.get(&id) else { continue };
+        let Some(img) = live.draw_img.as_ref() else { continue };
+        let inner = window_inner_rect(win.rect);
+        if let Some(clip) = inner.intersect(img.rect())
+            && !clip.is_empty()
+        {
+            display.draw_screen(clip, img, None, clip.min)?;
+        }
+    }
+    let cur_r = cursor_rect(desktop.mouse.xy, screen);
+    if !cur_r.is_empty() {
+        display.draw_screen(cur_r, cursor_img, Some(cursor_mask), ZP)?;
+    }
+    display.flush()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_cursor_move(
+    display: &mut Display<FsDrawTransport>,
+    base: &Image,
+    desktop: &WindowedDesktop,
+    windows: &BTreeMap<WinId, LiveWindow>,
+    cursor_img: &r9_draw::Image,
+    cursor_mask: &r9_draw::Image,
+    last_cursor: Option<Point>,
+    screen: Rectangle,
+) -> io::Result<()> {
+    let mut touched = false;
+    if let Some(old) = last_cursor {
+        let old_r = cursor_rect(old, screen);
+        if !old_r.is_empty() {
+            upload_rect(display, base, old_r)?;
+            // Re-composite any live GUI window slice uncovered by the old cursor.
+            for id in desktop.wm.visible_windows() {
+                if !desktop.terms.get(&id).is_some_and(|t| t.gui_active) {
+                    continue;
+                }
+                let Some(win) = desktop.wm.window(id) else { continue };
+                let Some(live) = windows.get(&id) else { continue };
+                let Some(img) = live.draw_img.as_ref() else { continue };
+                let inner = window_inner_rect(win.rect);
+                if let Some(clip) = old_r.intersect(inner).and_then(|r| r.intersect(img.rect()))
+                    && !clip.is_empty()
+                {
+                    display.draw_screen(clip, img, None, clip.min)?;
+                }
+            }
+            touched = true;
+        }
+    }
+    let new_r = cursor_rect(desktop.mouse.xy, screen);
+    if !new_r.is_empty() {
+        display.draw_screen(new_r, cursor_img, Some(cursor_mask), ZP)?;
+        touched = true;
+    }
+    if touched {
+        display.flush()?;
+    }
+    Ok(())
+}
+
+fn alloc_cursor_images(
+    display: &mut Display<FsDrawTransport>,
+) -> io::Result<(r9_draw::Image, r9_draw::Image)> {
+    const ARROW: [&str; 16] = [
+        "2...........",
+        "22..........",
+        "212.........",
+        "2112........",
+        "21112.......",
+        "211112......",
+        "2111112.....",
+        "21111112....",
+        "211111112...",
+        "2111122222..",
+        "211212......",
+        "212.212.....",
+        "22..212.....",
+        "2....212....",
+        ".....212....",
+        "......2.....",
+    ];
+    let rect = Rectangle::from_coords(0, 0, CURSOR_W, CURSOR_H);
+    let mut img = display.alloc_image(rect, RGBA32, false, Color::TRANSPARENT)?;
+    let mut mask = display.alloc_image(rect, RGBA32, false, Color::TRANSPARENT)?;
+    let mut img_wire = Vec::with_capacity((CURSOR_W * CURSOR_H * 4) as usize);
+    let mut mask_wire = Vec::with_capacity((CURSOR_W * CURSOR_H * 4) as usize);
+    for row in &ARROW {
+        for ch in row.bytes() {
+            match ch {
+                b'1' => {
+                    img_wire.extend_from_slice(&[255, 255, 255, 255]);
+                    mask_wire.extend_from_slice(&[255, 255, 255, 255]);
+                }
+                b'2' => {
+                    img_wire.extend_from_slice(&[0, 0, 0, 255]);
+                    mask_wire.extend_from_slice(&[255, 255, 255, 255]);
+                }
+                _ => {
+                    img_wire.extend_from_slice(&[0, 0, 0, 0]);
+                    mask_wire.extend_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+    }
+    img.load_pixels(rect, &img_wire, 4)?;
+    mask.load_pixels(rect, &mask_wire, 4)?;
+    Ok((img, mask))
+}
+
+fn apply_action(
+    action: DesktopAction,
+    display: &mut Display<FsDrawTransport>,
+    desktop: &mut WindowedDesktop,
+    windows: &mut BTreeMap<WinId, LiveWindow>,
+    snarf: &Arc<Mutex<Vec<u8>>>,
+    tx: &mpsc::Sender<InputEvent>,
+) -> bool {
+    match action {
+        DesktopAction::None => false,
+        DesktopAction::SpawnShell { win_id, rect } => {
+            start_window_session(win_id, rect, display, desktop, windows, snarf, tx);
+            true
+        }
+        DesktopAction::SendInput { win_id, data } => {
+            if let Some(live) = windows.get_mut(&win_id)
+                && let Some(stdin) = live.stdin.as_mut()
+            {
+                if stdin.write_all(data.as_bytes()).is_err() || stdin.flush().is_err() {
+                    live.stdin = None;
+                }
+            }
+            false
+        }
+        DesktopAction::CloseStdin { win_id } => {
+            if let Some(live) = windows.get_mut(&win_id) {
+                live.stdin = None;
+            }
+            false
+        }
+        DesktopAction::KillShell { win_id } => {
+            if let Some(live) = windows.remove(&win_id) {
+                live.shutdown(display);
+            }
+            true
+        }
+        DesktopAction::ForwardCons { win_id, rune } => {
+            if let Some(live) = windows.get(&win_id) {
+                live.shared.push_cons_rune(rune);
+            }
+            false
+        }
+        DesktopAction::ForwardMouse { win_id, event } => {
+            if let Some(live) = windows.get(&win_id) {
+                live.shared.push_mouse(&event);
+            }
+            false
+        }
+    }
+}
+
+fn start_window_session(
+    win_id: WinId,
+    rect: Rectangle,
+    display: &mut Display<FsDrawTransport>,
+    desktop: &mut WindowedDesktop,
+    windows: &mut BTreeMap<WinId, LiveWindow>,
+    snarf: &Arc<Mutex<Vec<u8>>>,
+    tx: &mpsc::Sender<InputEvent>,
+) {
+    let inner = window_inner_rect(rect);
+    let winname = format!("win.{win_id}");
+    let draw_img = display.alloc_image(inner, RGBA32, false, Color::WHITE).ok().and_then(|img| {
+        if display.publish_named(&img, &winname).is_ok() { Some(img) } else { None }
     });
+    let shared = Arc::new(WinDevShared::new(
+        win_id,
+        winname,
+        inner,
+        format!("rc {win_id}"),
+        Arc::clone(snarf),
+    ));
+
+    let (srv_posting, srv_path) = spawn_win_dev_server(win_id, Arc::clone(&shared), tx.clone());
+
+    let (mut reader, writer) = match io::pipe() {
+        Ok(pair) => pair,
+        Err(error) => {
+            desktop.apply_shell_output(win_id, &format!("rio: pipe failed: {error}\n"));
+            return;
+        }
+    };
+    let writer_err = match writer.try_clone() {
+        Ok(dup) => dup,
+        Err(error) => {
+            desktop.apply_shell_output(win_id, &format!("rio: pipe dup failed: {error}\n"));
+            return;
+        }
+    };
+    let mut cmd = match srv_path {
+        Some(path) => {
+            let exe = std::env::current_exe().unwrap_or_else(|_| "/arm64/bin/rio".into());
+            let mut c = Command::new(exe);
+            c.arg("--win-shell").arg(path);
+            c
+        }
+        None => {
+            let mut c = Command::new("/bin/rc");
+            c.arg("-i");
+            c
+        }
+    };
+    cmd.env("winid", win_id.to_string())
+        .env("window", format!("{} {} {} {}", inner.min.x, inner.min.y, inner.max.x, inner.max.y))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::from(writer_err));
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            desktop.apply_shell_output(win_id, &format!("rio: could not start shell: {error}\n"));
+            return;
+        }
+    };
+    let stdin = child.stdin.take();
+    windows.insert(
+        win_id,
+        LiveWindow {
+            stdin,
+            child,
+            shared,
+            draw_img,
+            published_rect: inner,
+            _srv_posting: srv_posting,
+        },
+    );
+
+    let out_tx = tx.clone();
+    let _ = std::thread::Builder::new().name(format!("rio-rc-{win_id}")).spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    if out_tx.send(InputEvent::ShellOutput { win_id, text }).is_err() {
+                        return;
+                    }
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = out_tx.send(InputEvent::ShellExited { win_id });
+    });
+}
+
+#[cfg(target_os = "r9")]
+fn spawn_win_dev_server(
+    win_id: WinId,
+    shared: Arc<WinDevShared>,
+    tx: mpsc::Sender<InputEvent>,
+) -> (Option<File>, Option<String>) {
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::os::r9::post_service;
+
+    let Ok((server_end, client_end)) = io::pipe() else {
+        return (None, None);
+    };
+    let srv_read = File::from(OwnedFd::from(server_end));
+    let Ok(srv_write) = srv_read.try_clone() else {
+        return (None, None);
+    };
+    let srv_name = format!("rio.{}.{win_id}", std::process::id());
+    let Ok(posting) = post_service(&srv_name, client_end.as_fd()) else {
+        return (None, None);
+    };
+    drop(client_end);
+    let _ = std::thread::Builder::new().name(format!("rio-dev-{win_id}")).spawn(move || {
+        let _ = serve_window_dev(srv_read, srv_write, shared, move |notice| {
+            let _ = tx.send(InputEvent::WinNotice(notice));
+        });
+    });
+    (Some(posting), Some(format!("/srv/{srv_name}")))
+}
+
+#[cfg(not(target_os = "r9"))]
+fn spawn_win_dev_server(
+    _win_id: WinId,
+    _shared: Arc<WinDevShared>,
+    _tx: mpsc::Sender<InputEvent>,
+) -> (Option<File>, Option<String>) {
+    let _ = serve_window_dev::<io::Empty, io::Sink, fn(WinDevNotice)>;
+    (None, None)
 }
 
 fn keyboard_loop(tx: &mpsc::Sender<InputEvent>) -> io::Result<()> {
@@ -1078,21 +1557,6 @@ fn cursor_rect(pt: Point, screen: Rectangle) -> Rectangle {
     Rectangle::from_coords(x0, y0, x1, y1)
 }
 
-fn copy_rect(src: &Image, dst: &mut Image, rect: Rectangle) {
-    let x0 = rect.min.x.max(0) as usize;
-    let x1 = (rect.max.x.max(0) as usize).min(src.width as usize).min(dst.width as usize);
-    let y0 = rect.min.y.max(0) as usize;
-    let y1 = (rect.max.y.max(0) as usize).min(src.height as usize).min(dst.height as usize);
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-    let sw = src.width as usize;
-    let dw = dst.width as usize;
-    for y in y0..y1 {
-        dst.pixels[y * dw + x0..y * dw + x1].copy_from_slice(&src.pixels[y * sw + x0..y * sw + x1]);
-    }
-}
-
 /// Upload `rect` in devdraw's RGBA32 `[r, g, b, a]` wire order.
 fn upload_rect<T: DrawTransport + 'static>(
     display: &mut Display<T>,
@@ -1124,166 +1588,80 @@ fn upload_rect<T: DrawTransport + 'static>(
     display.screen.load_pixels(clipped, &wire, 4)
 }
 
-fn draw_cursor(raster: &mut Image, pt: Point) {
-    // Crisp 12x16 arrow pointer (1 = white fill, 2 = black outline).
-    const ARROW: [&str; 16] = [
-        "2...........",
-        "22..........",
-        "212.........",
-        "2112........",
-        "21112.......",
-        "211112......",
-        "2111112.....",
-        "21111112....",
-        "211111112...",
-        "2111122222..",
-        "211212......",
-        "212.212.....",
-        "22..212.....",
-        "2....212....",
-        ".....212....",
-        "......2.....",
-    ];
-    for (dy, row) in ARROW.iter().enumerate() {
-        let y = pt.y + dy as i32;
-        if y < 0 || y >= raster.height as i32 {
-            continue;
-        }
-        for (dx, ch) in row.bytes().enumerate() {
-            let x = pt.x + dx as i32;
-            if x < 0 || x >= raster.width as i32 {
-                continue;
-            }
-            match ch {
-                b'1' => raster.set(x as u32, y as u32, Rgba::WHITE),
-                b'2' => raster.set(x as u32, y as u32, Rgba::new(12, 16, 20)),
-                _ => {}
-            }
-        }
-    }
-}
-
 fn render_desktop(raster: &mut Image, desktop: &WindowedDesktop) {
-    let screen = desktop.wm.screen();
     raster.clear(COL_DESKTOP);
 
-    // Top bar.
-    raster.fill_rect(0, 0, screen.dx(), BAR_H, COL_BAR);
-    raster.fill_rect(0, BAR_H - 1, screen.dx(), 1, COL_BAR_BORDER);
-    raster.text(10, 10, "R9 RIO", 1, Rgba::new(220, 236, 232));
-
-    let new_r = desktop.new_button_rect();
-    raster.fill_rect(new_r.min.x, new_r.min.y, new_r.dx(), new_r.dy(), COL_NEW_BTN);
-    raster.text(new_r.min.x + 12, new_r.min.y + 6, "+ New", 1, Rgba::WHITE);
-
-    for (id, rect) in desktop.tab_rects() {
-        let Some(win) = desktop.wm.window(id) else { continue };
-        let bg = if win.hidden {
-            COL_TAB_HIDDEN
-        } else if win.current {
-            COL_TAB_ACTIVE
-        } else {
-            COL_TAB_IDLE
-        };
-        raster.fill_rect(rect.min.x, rect.min.y, rect.dx(), rect.dy(), bg);
-        let label = if win.hidden { format!("({})", win.label) } else { win.label.clone() };
-        let max_chars = ((rect.dx() - 10) / SMALL_CHAR_W).max(1) as usize;
-        let clipped: String = label.chars().take(max_chars).collect();
-        raster.text(rect.min.x + 5, rect.min.y + 6, &clipped, 1, Rgba::new(225, 235, 235));
-    }
-
-    let hint = match desktop.drag {
-        DragMode::SweepNew { .. } => "sweep new window".to_owned(),
-        DragMode::SweepResize { .. } => "sweep new size".to_owned(),
-        DragMode::Picking(PickTarget::Resize) => "click window to resize".to_owned(),
-        DragMode::Picking(PickTarget::Move) => "click window to move".to_owned(),
-        DragMode::Picking(PickTarget::Hide) => "click window to hide".to_owned(),
-        DragMode::Picking(PickTarget::Delete) => "click window to delete".to_owned(),
-        _ => format!("{}x{}", screen.dx(), screen.dy()),
-    };
-    let hint_w = hint.chars().count() as i32 * SMALL_CHAR_W;
-    raster.text((screen.dx() - hint_w - 10).max(140), 10, &hint, 1, Rgba::new(150, 178, 190));
-
-    // Windows back-to-front.
+    // Windows back-to-front: pure Plan 9 4px teal frame + left scrollbar + white interior.
     for id in desktop.wm.visible_windows() {
         let Some(win) = desktop.wm.window(id) else { continue };
         let r = win.rect;
         let border = if win.current { COL_FOCUS_BORDER } else { COL_IDLE_BORDER };
-        let title_bg = if win.current { COL_TITLE_FOCUS } else { COL_TITLE_IDLE };
-
         raster.fill_rect(r.min.x, r.min.y, r.dx(), r.dy(), border);
-        let title = win.titlebar_rect();
-        raster.fill_rect(title.min.x, title.min.y, title.dx(), title.dy(), title_bg);
 
-        let (hide_r, max_r, close_r) = titlebar_buttons(title);
-        let title_max_x = (hide_r.min.x - 6).max(title.min.x + 4);
-        let running = desktop.terms.get(&id).is_some_and(|t| t.running);
-        let title_label = if running { format!("{} [running]", win.label) } else { win.label.clone() };
-        let max_title_chars = ((title_max_x - (title.min.x + 6)) / SMALL_CHAR_W).max(0) as usize;
-        let shown_title: String = title_label.chars().take(max_title_chars).collect();
-        raster.text(title.min.x + 6, title.min.y + 7, &shown_title, 1, COL_TITLE_TEXT);
+        let inner = window_inner_rect(r);
+        raster.fill_rect(inner.min.x, inner.min.y, inner.dx(), inner.dy(), COL_WIN_BG);
 
-        // Titlebar buttons: [_] hide, [+] max/restore, [x] close.
-        raster.fill_rect(hide_r.min.x, hide_r.min.y, hide_r.dx(), hide_r.dy(), COL_BTN_BG);
-        raster.text(hide_r.min.x + 6, hide_r.min.y + 4, "_", 1, COL_TITLE_TEXT);
-        raster.fill_rect(max_r.min.x, max_r.min.y, max_r.dx(), max_r.dy(), COL_BTN_BG);
-        let max_glyph = if desktop.terms.get(&id).is_some_and(|t| t.saved_rect.is_some()) {
-            "-"
-        } else {
-            "+"
-        };
-        raster.text(max_r.min.x + 6, max_r.min.y + 4, max_glyph, 1, COL_TITLE_TEXT);
-        raster.fill_rect(close_r.min.x, close_r.min.y, close_r.dx(), close_r.dy(), COL_BTN_CLOSE);
-        raster.text(close_r.min.x + 6, close_r.min.y + 4, "x", 1, Rgba::WHITE);
+        if desktop.terms.get(&id).is_some_and(|t| t.gui_active) {
+            continue;
+        }
 
-        // Terminal content area.
-        let content = win.content_rect();
-        raster.fill_rect(content.min.x, content.min.y, content.dx(), content.dy(), COL_TERM_BG);
+        let sb = window_scrollbar_rect(r);
+        raster.fill_rect(sb.min.x, sb.min.y, sb.dx(), sb.dy(), COL_SCROLL_BG);
+        if sb.max.x < inner.max.x {
+            raster.fill_rect(sb.max.x, inner.min.y, 1, inner.dy(), COL_SCROLL_RULE);
+        }
 
+        let text_r = window_text_rect(r);
         if let Some(term) = desktop.terms.get(&id) {
-            let layout = ConsoleLayout::new(content);
-            let lines = term.transcript.wrapped_lines(PROMPT, &term.editor, layout.cols);
+            let layout = ConsoleLayout::new(text_r);
+            let (lines, cursor_row, cursor_col) =
+                term.transcript.wrapped_live_lines(&term.editor, layout.cols);
+            let total = lines.len().max(1);
             let maximum_scroll = lines.len().saturating_sub(layout.rows);
             let scrollback = term.scrollback.min(maximum_scroll);
             let start = lines.len().saturating_sub(layout.rows + scrollback);
+
+            // Plan 9 scrollbar thumb reflecting visible fraction and scroll offset.
+            if sb.dy() > 4 {
+                let thumb_h =
+                    ((sb.dy() as usize * layout.rows.min(total)) / total).max(8) as i32;
+                let thumb_y = sb.min.y
+                    + ((sb.dy() - thumb_h) as usize * start / maximum_scroll.max(1)) as i32;
+                raster.fill_rect(
+                    sb.min.x + 2,
+                    thumb_y.clamp(sb.min.y, (sb.max.y - thumb_h).max(sb.min.y)),
+                    (sb.dx() - 4).max(1),
+                    thumb_h.min(sb.dy()),
+                    COL_SCROLL_THUMB,
+                );
+            }
+
             for (row, line) in lines.iter().skip(start).take(layout.rows).enumerate() {
                 raster.text(
                     layout.text_x,
                     layout.text_y + row as i32 * CELL_H,
                     line,
                     TEXT_SCALE,
-                    COL_TERM_FG,
+                    COL_WIN_FG,
                 );
             }
-            if win.current && scrollback == 0 && !lines.is_empty() {
-                let input_chars = PROMPT.chars().count() + term.editor.cursor();
-                let cursor_row = lines.len() - 1;
-                let cursor_col = input_chars % layout.cols;
-                if cursor_row >= start && cursor_row < start + layout.rows {
-                    let cx = layout.text_x + cursor_col as i32 * CELL_W;
-                    let cy = layout.text_y + (cursor_row - start) as i32 * CELL_H + CELL_H - 3;
-                    if cx + CELL_W <= content.max.x && cy + 2 <= content.max.y {
-                        raster.fill_rect(cx, cy, CELL_W, 2, COL_CURSOR_CARET);
-                    }
+            if win.current && scrollback == 0 && cursor_row >= start && cursor_row < start + layout.rows
+            {
+                let cx = layout.text_x + cursor_col as i32 * CELL_W;
+                let cy = layout.text_y + (cursor_row - start) as i32 * CELL_H;
+                if cx + 2 <= text_r.max.x && cy + CELL_H - 2 <= text_r.max.y {
+                    raster.fill_rect(cx, cy, 2, CELL_H - 2, COL_WIN_FG);
                 }
             }
         }
-
-        // Bottom-right resize grip ticks.
-        let gx = r.max.x - BORDER_PX - 10;
-        let gy = r.max.y - BORDER_PX - 10;
-        if gx > content.min.x && gy > content.min.y {
-            raster.line(gx + 2, gy + 9, gx + 9, gy + 2, COL_GRIP);
-            raster.line(gx + 6, gy + 9, gx + 9, gy + 6, COL_GRIP);
-        }
     }
 
-    // Rubber-band sweep outline.
+    // Rubber-band sweep outline (Plan 9 red frame).
     if let Some(sweep) = desktop.sweep_outline() {
         raster.frame_rect(sweep.min.x, sweep.min.y, sweep.dx().max(1), sweep.dy().max(1), 2, COL_SWEEP);
     }
 
-    // Classic rio Button-3 popup menu.
+    // Classic Plan 9 pale-green Button-3 rio popup menu.
     if let Some(menu) = &desktop.menu {
         let mr = menu.rect();
         raster.fill_rect(mr.min.x, mr.min.y, mr.dx(), mr.dy(), COL_MENU_BG);
@@ -1385,83 +1763,67 @@ mod tests {
     }
 
     #[test]
-    fn starts_windowed_not_fullscreen_and_creates_multiple_windows() {
+    fn starts_frameless_windowed_and_spawns_via_button3_menu_sweep() {
         let screen = Rectangle::from_coords(0, 0, 1024, 768);
-        let mut desktop = WindowedDesktop::new(screen);
+        let (mut desktop, first) = WindowedDesktop::new(screen);
         assert_eq!(desktop.wm.windows().len(), 1);
-        let first = desktop.wm.focused().expect("initial window focused");
-        let rect = desktop.wm.window(first).expect("first window").rect;
-        assert!(rect.dx() < screen.dx(), "initial window must be windowed, not full width");
-        assert!(rect.dy() < screen.dy() - BAR_H, "initial window must be windowed, not full height");
-        assert!(rect.min.y >= BAR_H, "initial window must sit below the top bar");
+        let rect = desktop.wm.window(first).unwrap().rect;
+        assert!(rect.dx() < screen.dx() && rect.dy() < screen.dy());
 
-        // Clicking [+ New] in the top bar spawns a second window and focuses it.
-        let new_btn = desktop.new_button_rect();
-        assert!(desktop.handle_mouse(mouse_at(new_btn.min.x + 5, new_btn.min.y + 5, BUTTON_1)));
-        assert!(!desktop.handle_mouse(mouse_at(new_btn.min.x + 5, new_btn.min.y + 5, 0)));
-        assert_eq!(desktop.wm.windows().len(), 2);
-        let second = desktop.wm.focused().expect("second window focused");
-        assert_ne!(first, second);
+        // Inner rect has only the 4px border inset (no titlebar).
+        let inner = window_inner_rect(rect);
+        assert_eq!(inner.min.y, rect.min.y + BORDER_PX);
 
-        // Ctrl-N spawns a third window.
-        let (action, dirty) = desktop.handle_rune('\u{0e}');
-        assert_eq!(action, DesktopAction::None);
-        assert!(dirty);
-        assert_eq!(desktop.wm.windows().len(), 3);
-    }
-
-    #[test]
-    fn right_click_menu_new_sweep_creates_window_at_swept_rect() {
-        let screen = Rectangle::from_coords(0, 0, 1024, 768);
-        let mut desktop = WindowedDesktop::new(screen);
-        // Right-click desktop corner to open rio menu.
-        assert!(desktop.handle_mouse(mouse_at(800, 100, BUTTON_3)));
-        assert!(desktop.menu.is_some());
-        // Release B3 over first item ("New").
+        // Right-click desktop to open rio menu, release B3 over "New".
+        let (_, dirty) = desktop.handle_mouse(mouse_at(800, 100, BUTTON_3));
+        assert!(dirty && desktop.menu.is_some());
         let mr = desktop.menu.as_ref().unwrap().rect();
-        assert!(desktop.handle_mouse(mouse_at(mr.min.x + 10, mr.min.y + 8, 0)));
+        desktop.handle_mouse(mouse_at(mr.min.x + 10, mr.min.y + 8, 0));
         assert!(matches!(desktop.drag, DragMode::SweepNew { start: None, .. }));
 
-        // Sweep out a 300x200 window with left button.
-        assert!(desktop.handle_mouse(mouse_at(500, 200, BUTTON_1)));
-        assert!(desktop.handle_mouse(mouse_at(800, 400, BUTTON_1)));
-        assert!(desktop.handle_mouse(mouse_at(800, 400, 0)));
+        // Sweep out a new window with Button 3 (classic Plan 9 rio).
+        desktop.handle_mouse(mouse_at(500, 200, BUTTON_3));
+        desktop.handle_mouse(mouse_at(820, 460, BUTTON_3));
+        let (action, dirty) = desktop.handle_mouse(mouse_at(820, 460, 0));
+        assert!(dirty);
+        assert!(matches!(action, DesktopAction::SpawnShell { .. }));
         assert_eq!(desktop.wm.windows().len(), 2);
-        let created = desktop.wm.window(desktop.wm.focused().unwrap()).unwrap().rect;
-        assert_eq!(created, Rectangle::from_coords(500, 200, 800, 400));
+        let second = desktop.wm.focused().unwrap();
+        assert_eq!(desktop.wm.window(second).unwrap().rect, Rectangle::from_coords(500, 200, 820, 460));
     }
 
     #[test]
-    fn titlebar_drag_resize_maximize_hide_and_close_work() {
+    fn border_edge_moves_corner_resizes_and_shell_exit_closes_window() {
         let screen = Rectangle::from_coords(0, 0, 1024, 768);
-        let mut desktop = WindowedDesktop::new(screen);
-        let id = desktop.wm.focused().unwrap();
+        let (mut desktop, id) = WindowedDesktop::new(screen);
         let orig = desktop.wm.window(id).unwrap().rect;
 
-        // Drag titlebar by (+50, +40).
-        let title = desktop.wm.window(id).unwrap().titlebar_rect();
-        desktop.handle_mouse(mouse_at(title.min.x + 20, title.min.y + 8, BUTTON_1));
-        desktop.handle_mouse(mouse_at(title.min.x + 70, title.min.y + 48, BUTTON_1));
-        desktop.handle_mouse(mouse_at(title.min.x + 70, title.min.y + 48, 0));
+        // Drag top border midpoint (+50, +30) to move.
+        let mid_x = (orig.min.x + orig.max.x) / 2;
+        desktop.handle_mouse(mouse_at(mid_x, orig.min.y + 2, BUTTON_1));
+        desktop.handle_mouse(mouse_at(mid_x + 50, orig.min.y + 32, BUTTON_1));
+        desktop.handle_mouse(mouse_at(mid_x + 50, orig.min.y + 32, 0));
         let moved = desktop.wm.window(id).unwrap().rect;
-        assert_eq!((moved.min.x, moved.min.y), (orig.min.x + 50, orig.min.y + 40));
+        assert_eq!((moved.min.x, moved.min.y), (orig.min.x + 50, orig.min.y + 30));
 
-        // Maximize then restore via toggle_maximize.
-        desktop.toggle_maximize(id);
-        let maxed = desktop.wm.window(id).unwrap().rect;
-        assert_eq!(maxed, Rectangle::from_coords(0, BAR_H, 1024, 768));
-        desktop.toggle_maximize(id);
-        assert_eq!(desktop.wm.window(id).unwrap().rect, moved);
+        // Drag bottom-right corner (+40, +25) to resize.
+        desktop.handle_mouse(mouse_at(moved.max.x - 2, moved.max.y - 2, BUTTON_1));
+        desktop.handle_mouse(mouse_at(moved.max.x + 38, moved.max.y + 23, BUTTON_1));
+        desktop.handle_mouse(mouse_at(moved.max.x + 38, moved.max.y + 23, 0));
+        let resized = desktop.wm.window(id).unwrap().rect;
+        assert_eq!((resized.dx(), resized.dy()), (moved.dx() + 40, moved.dy() + 25));
 
-        // Hide and unhide via top bar tab.
-        desktop.wm.hide_window(id);
-        assert!(desktop.wm.window(id).unwrap().hidden);
-        let tab = desktop.tab_rects().into_iter().find(|(tid, _)| *tid == id).unwrap().1;
-        desktop.handle_mouse(mouse_at(tab.min.x + 5, tab.min.y + 5, BUTTON_1));
-        desktop.handle_mouse(mouse_at(tab.min.x + 5, tab.min.y + 5, 0));
-        assert!(!desktop.wm.window(id).unwrap().hidden);
+        // Typing `exit\n` forwards `exit\n` to rc; shell exit removes the window.
+        desktop.apply_shell_output(id, "term% ");
+        for ch in "exit".chars() {
+            desktop.handle_rune(ch);
+        }
+        let (action, _) = desktop.handle_rune('\n');
+        assert_eq!(action, DesktopAction::SendInput { win_id: id, data: "exit\n".into() });
+        assert!(desktop.remove_window(id));
+        assert!(desktop.wm.windows().is_empty());
 
-        // Pure pointer motion without buttons/menu/drag does not dirty the scene.
-        assert!(!desktop.handle_mouse(mouse_at(10, 400, 0)));
+        // Pure pointer motion without drag/menu does not dirty the scene.
+        assert_eq!(desktop.handle_mouse(mouse_at(10, 400, 0)), (DesktopAction::None, false));
     }
 }

@@ -173,6 +173,9 @@ fn colors_tool(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
         }
         return Ok(());
     }
+    if should_run_windowed(args) {
+        return run_win_gui(None, |w, h, _| ops::color_chart(w as i32, h as i32));
+    }
     write_output(args, stdout, &codec::encode(&ops::color_chart(320, 200), Format::Ppm))
 }
 
@@ -248,16 +251,55 @@ fn page_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> R
 }
 
 fn clock_tool(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
-    let hour = flag_value(args, "-h").and_then(|value| value.parse().ok()).unwrap_or(12);
-    let minute = flag_value(args, "-m").and_then(|value| value.parse().ok()).unwrap_or(0);
-    let second = flag_value(args, "-s").and_then(|value| value.parse().ok()).unwrap_or(0);
+    let explicit_h = flag_value(args, "-h").and_then(|value| value.parse().ok());
+    let explicit_m = flag_value(args, "-m").and_then(|value| value.parse().ok());
+    let explicit_s = flag_value(args, "-s").and_then(|value| value.parse().ok());
+    if should_run_windowed(args) {
+        let base_secs: u64 = if explicit_h.is_some() || explicit_m.is_some() || explicit_s.is_some() {
+            u64::from(explicit_h.unwrap_or(12)) * 3600
+                + u64::from(explicit_m.unwrap_or(0)) * 60
+                + u64::from(explicit_s.unwrap_or(0))
+        } else {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(12 * 3600)
+        };
+        return run_win_gui(Some(1000), move |w, h, tick| {
+            let secs = base_secs.wrapping_add(tick as u64);
+            let hh = ((secs / 3600) % 24) as u32;
+            let mm = ((secs / 60) % 60) as u32;
+            let ss = (secs % 60) as u32;
+            let side = w.min(h).max(16);
+            let dial = viewers::clock_image(hh, mm, ss, side);
+            center_on_canvas(&dial, w, h, Rgba::WHITE)
+        });
+    }
+    let hour = explicit_h.unwrap_or(12);
+    let minute = explicit_m.unwrap_or(0);
+    let second = explicit_s.unwrap_or(0);
     write_output(args, stdout, &codec::encode(&viewers::clock_image(hour, minute, second, 200), Format::Ppm))
 }
 
 fn mclock_tool(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
-    let clock = viewers::Mclock::new(&[("UTC", 0), ("EST", -5), ("CET", 1), ("JST", 9)], 12, 0, 0);
     let zones = flag_value(args, "-z").map(|value| value.parse().unwrap_or(4)).unwrap_or(4);
-    let mut clock = clock;
+    if should_run_windowed(args) {
+        let base_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(12 * 3600);
+        return run_win_gui(Some(1000), move |w, h, tick| {
+            let secs = base_secs.wrapping_add(tick as u64);
+            let hh = ((secs / 3600) % 24) as u32;
+            let mm = ((secs / 60) % 60) as u32;
+            let ss = (secs % 60) as u32;
+            let mut clock =
+                viewers::Mclock::new(&[("UTC", 0), ("EST", -5), ("CET", 1), ("JST", 9)], hh, mm, ss);
+            clock.zones_truncate(zones);
+            clock.render(w, h)
+        });
+    }
+    let mut clock = viewers::Mclock::new(&[("UTC", 0), ("EST", -5), ("CET", 1), ("JST", 9)], 12, 0, 0);
     clock.zones_truncate(zones);
     write_output(args, stdout, &codec::encode(&clock.render(260, 40 + zones as u32 * 36), Format::Ppm))
 }
@@ -454,6 +496,112 @@ fn vncv_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> R
     }
     if let Some(framebuffer) = &client.framebuffer {
         write_output(args, stdout, &codec::encode(framebuffer, Format::Ppm))?;
+    }
+    Ok(())
+}
+
+fn should_run_windowed(args: &[String]) -> bool {
+    flag_value(args, "-o").is_none() && std::path::Path::new("/dev/winname").exists()
+}
+
+fn center_on_canvas(src: &Image, w: u32, h: u32, bg: Rgba) -> Image {
+    let mut out = Image::filled(w.max(1), h.max(1), bg);
+    let ox = (w.saturating_sub(src.width)) / 2;
+    let oy = (h.saturating_sub(src.height)) / 2;
+    for y in 0..src.height.min(h) {
+        for x in 0..src.width.min(w) {
+            out.set(ox + x, oy + y, src.pixel(x, y));
+        }
+    }
+    out
+}
+
+fn run_win_gui(
+    tick_ms: Option<u64>,
+    mut render: impl FnMut(u32, u32, u32) -> Image,
+) -> Result<(), String> {
+    use r9_draw::display::{Display, FsDrawTransport};
+    use r9_draw::input::{BUTTON_3, Keyboardctl, MouseEvent, Mousectl};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    enum Ev {
+        Mouse(MouseEvent),
+        Key(char),
+        Tick,
+    }
+
+    let mut display = Display::<FsDrawTransport>::connect().map_err(|e| format!("draw: {e}"))?;
+    let mut tick = 0u32;
+
+    let mut paint = |display: &mut Display<FsDrawTransport>, tick: u32| -> Result<(), String> {
+        let r = display.screen_rect();
+        if r.dx() <= 0 || r.dy() <= 0 {
+            return Ok(());
+        }
+        let img = render(r.dx() as u32, r.dy() as u32, tick);
+        display.screen.load_pixels(r, &img.wire_rgba(), 4).map_err(|e| e.to_string())?;
+        display.flush().map_err(|e| e.to_string())
+    };
+    paint(&mut display, tick)?;
+
+    let (tx, rx) = mpsc::channel();
+    let mtx = tx.clone();
+    let _ = std::thread::Builder::new().name("guitools-mouse".into()).spawn(move || {
+        if let Ok(mut mouse) = Mousectl::open() {
+            while let Ok(ev) = mouse.read() {
+                if mtx.send(Ev::Mouse(ev)).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let ktx = tx.clone();
+    let _ = std::thread::Builder::new().name("guitools-kbd".into()).spawn(move || {
+        if let Ok(mut kbd) = Keyboardctl::open() {
+            while let Ok(ch) = kbd.read_rune() {
+                if ktx.send(Ev::Key(ch)).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    if let Some(ms) = tick_ms {
+        let ttx = tx.clone();
+        let _ = std::thread::Builder::new().name("guitools-tick".into()).spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(ms));
+            if ttx.send(Ev::Tick).is_err() {
+                break;
+            }
+        });
+    }
+    drop(tx);
+
+    while let Ok(first) = rx.recv() {
+        let mut batch = vec![first];
+        while let Ok(more) = rx.try_recv() {
+            batch.push(more);
+        }
+        let mut dirty = false;
+        for ev in batch {
+            match ev {
+                Ev::Key('q' | 'Q' | '\x1b' | '\u{03}' | '\u{04}') => return Ok(()),
+                Ev::Key(_) => {}
+                Ev::Mouse(m) if m.resized => {
+                    let _ = display.reattach_winname();
+                    dirty = true;
+                }
+                Ev::Mouse(m) if (m.buttons & BUTTON_3) != 0 => return Ok(()),
+                Ev::Mouse(_) => {}
+                Ev::Tick => {
+                    tick = tick.wrapping_add(1);
+                    dirty = true;
+                }
+            }
+        }
+        if dirty {
+            paint(&mut display, tick)?;
+        }
     }
     Ok(())
 }

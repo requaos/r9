@@ -96,8 +96,126 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.iter().position(|arg| arg == flag).and_then(|index| args.get(index + 1)).map(String::as_str)
 }
 
+fn should_run_windowed(args: &[String]) -> bool {
+    !args.iter().any(|a| a == "--text" || a == "-t")
+        && std::path::Path::new("/dev/winname").exists()
+}
+
+enum GameEvent {
+    Mouse(r9_draw::input::MouseEvent),
+    Key(char),
+    Tick,
+}
+
+fn run_game_gui(
+    tick_ms: Option<u64>,
+    mut render: impl FnMut(i32, i32) -> crate::canvas::Canvas,
+    mut on_event: impl FnMut(GameEvent, r9_draw::geom::Rectangle) -> bool,
+) -> Result<(), String> {
+    use r9_draw::display::{Display, FsDrawTransport};
+    use r9_draw::input::{BUTTON_3, Keyboardctl, Mousectl};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let mut display = Display::<FsDrawTransport>::connect().map_err(|e| format!("draw: {e}"))?;
+    let mut paint = |display: &mut Display<FsDrawTransport>| -> Result<(), String> {
+        let r = display.screen_rect();
+        if r.dx() <= 0 || r.dy() <= 0 {
+            return Ok(());
+        }
+        let canvas = render(r.dx(), r.dy());
+        display.screen.load_pixels(r, &canvas.wire_rgba(), 4).map_err(|e| e.to_string())?;
+        display.flush().map_err(|e| e.to_string())
+    };
+    paint(&mut display)?;
+
+    let (tx, rx) = mpsc::channel();
+    let mtx = tx.clone();
+    let _ = std::thread::Builder::new().name("game-mouse".into()).spawn(move || {
+        if let Ok(mut mouse) = Mousectl::open() {
+            while let Ok(ev) = mouse.read() {
+                if mtx.send(GameEvent::Mouse(ev)).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let ktx = tx.clone();
+    let _ = std::thread::Builder::new().name("game-kbd".into()).spawn(move || {
+        if let Ok(mut kbd) = Keyboardctl::open() {
+            while let Ok(ch) = kbd.read_rune() {
+                if ktx.send(GameEvent::Key(ch)).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    if let Some(ms) = tick_ms {
+        let ttx = tx.clone();
+        let _ = std::thread::Builder::new().name("game-tick".into()).spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(ms));
+            if ttx.send(GameEvent::Tick).is_err() {
+                break;
+            }
+        });
+    }
+    drop(tx);
+
+    while let Ok(first) = rx.recv() {
+        let mut batch = vec![first];
+        while let Ok(more) = rx.try_recv() {
+            batch.push(more);
+        }
+        let mut dirty = false;
+        for ev in batch {
+            match ev {
+                GameEvent::Key('q' | 'Q' | '\x1b' | '\u{03}' | '\u{04}') => return Ok(()),
+                GameEvent::Mouse(m) if m.resized => {
+                    let _ = display.reattach_winname();
+                    dirty = true;
+                }
+                GameEvent::Mouse(m) if (m.buttons & BUTTON_3) != 0 => return Ok(()),
+                other => {
+                    dirty |= on_event(other, display.screen_rect());
+                }
+            }
+        }
+        if dirty {
+            paint(&mut display)?;
+        }
+    }
+    Ok(())
+}
+
 fn block_cli(set: PieceSet, args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
     let seed = flag_value(args, "-s").and_then(|value| value.parse().ok()).unwrap_or(1);
+    if should_run_windowed(args) {
+        let game = std::cell::RefCell::new(BlockGame::new(set, seed));
+        return run_game_gui(
+            Some(450),
+            |w, h| crate::render::render_blocks(&game.borrow(), w, h),
+            |ev, _| {
+                let mut g = game.borrow_mut();
+                match ev {
+                    GameEvent::Tick => !g.game_over && g.tick_gravity(),
+                    GameEvent::Key('h' | 'a' | 'A') => g.move_left(),
+                    GameEvent::Key('l' | 'd' | 'D') => g.move_right(),
+                    GameEvent::Key('j' | 's' | 'S') => g.move_by(0, 1),
+                    GameEvent::Key('k' | 'w' | 'W') => g.rotate_cw(),
+                    GameEvent::Key('z' | 'Z') => g.rotate_ccw(),
+                    GameEvent::Key(' ') => {
+                        g.hard_drop();
+                        true
+                    }
+                    GameEvent::Key('r' | 'R') => {
+                        g.reset(seed.wrapping_add(1));
+                        true
+                    }
+                    _ => false,
+                }
+            },
+        );
+    }
     let drops = flag_value(args, "-d").and_then(|value| value.parse().ok()).unwrap_or(5);
     let mut game = BlockGame::new(set, seed);
     for _ in 0..drops {
@@ -118,10 +236,11 @@ fn block_cli(set: PieceSet, args: &[String], stdout: &mut dyn Write) -> Result<(
 }
 
 fn life_cli(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> Result<(), String> {
+    let windowed = should_run_windowed(args);
     let mut text = String::new();
     if let Some(path) = args.iter().find(|arg| !arg.starts_with('-')) {
         text = std::fs::read_to_string(path).map_err(|err| err.to_string())?;
-    } else {
+    } else if !windowed {
         let _ = stdin.read_to_string(&mut text);
     }
     let mut life = if text.contains("x =") || text.contains("x=") {
@@ -130,11 +249,50 @@ fn life_cli(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> Re
         let mut life = Life::new(width.max(8), height.max(8), rule.unwrap_or(Rule::CONWAY));
         life.stamp(1, 1, &cells);
         life
+    } else if windowed {
+        let mut life = Life::new(48, 32, Rule::CONWAY);
+        // Classic R-pentomino + glider so life immediately comes alive.
+        life.stamp(22, 14, &[(1, 0), (2, 0), (0, 1), (1, 1), (1, 2)]);
+        life.stamp(4, 4, &[(1, 0), (2, 1), (0, 2), (1, 2), (2, 2)]);
+        life
     } else {
         let mut life = Life::new(32, 16, Rule::CONWAY);
         life.stamp(4, 4, &[(0, 0), (1, 0), (2, 0)]);
         life
     };
+    if windowed {
+        let state = std::cell::RefCell::new((life, true));
+        return run_game_gui(
+            Some(200),
+            |w, h| crate::render::render_life(&state.borrow().0, w, h),
+            |ev, r| {
+                let mut st = state.borrow_mut();
+                match ev {
+                    GameEvent::Tick if st.1 => {
+                        st.0.step();
+                        true
+                    }
+                    GameEvent::Key(' ') => {
+                        st.1 = !st.1;
+                        false
+                    }
+                    GameEvent::Key('s' | 'n') => {
+                        st.0.step();
+                        true
+                    }
+                    GameEvent::Mouse(m) if (m.buttons & r9_draw::input::BUTTON_1) != 0 => {
+                        let cw = (r.dx() / st.0.width.max(1)).max(1);
+                        let ch = (r.dy() / st.0.height.max(1)).max(1);
+                        let gx = (m.xy.x - r.min.x) / cw;
+                        let gy = (m.xy.y - r.min.y) / ch;
+                        st.0.toggle(gx, gy);
+                        true
+                    }
+                    _ => false,
+                }
+            },
+        );
+    }
     let generations = flag_value(args, "-g").and_then(|value| value.parse().ok()).unwrap_or(10);
     life.step_many(generations);
     for y in 0..life.height {
@@ -156,6 +314,51 @@ fn sokoban_cli(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
         let (name, text) = LEVELS[0];
         Sokoban::parse(name, text)?
     };
+    if should_run_windowed(args) {
+        use crate::sokoban::Direction;
+        let state = std::cell::RefCell::new((level, 0usize));
+        return run_game_gui(
+            None,
+            |w, h| crate::render::render_sokoban(&state.borrow().0, w, h),
+            |ev, _| {
+                let mut st = state.borrow_mut();
+                match ev {
+                    GameEvent::Key('h' | 'a' | 'A') => {
+                        st.0.step(Direction::Left);
+                        true
+                    }
+                    GameEvent::Key('l' | 'd' | 'D') => {
+                        st.0.step(Direction::Right);
+                        true
+                    }
+                    GameEvent::Key('k' | 'w' | 'W') => {
+                        st.0.step(Direction::Up);
+                        true
+                    }
+                    GameEvent::Key('j' | 's' | 'S') => {
+                        st.0.step(Direction::Down);
+                        true
+                    }
+                    GameEvent::Key('n' | 'N') => {
+                        st.1 = (st.1 + 1) % LEVELS.len();
+                        let (name, text) = LEVELS[st.1];
+                        if let Ok(lvl) = Sokoban::parse(name, text) {
+                            st.0 = lvl;
+                        }
+                        true
+                    }
+                    GameEvent::Key('r' | 'R') => {
+                        let (name, text) = LEVELS[st.1];
+                        if let Ok(lvl) = Sokoban::parse(name, text) {
+                            st.0 = lvl;
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            },
+        );
+    }
     let _ = write!(stdout, "{}", level.render_text());
     let _ = writeln!(stdout, "{}x{} boxes {}", level.width, level.height, level.boxes.len());
     Ok(())
@@ -165,6 +368,9 @@ fn sudoku_cli(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
     let seed = flag_value(args, "-s").and_then(|value| value.parse().ok()).unwrap_or(1);
     let clues = flag_value(args, "-c").and_then(|value| value.parse().ok()).unwrap_or(32);
     let game = SudokuGame::generate(seed, clues);
+    if should_run_windowed(args) {
+        return run_game_gui(None, |w, h| crate::render::render_sudoku(&game, w, h), |_, _| false);
+    }
     let _ = writeln!(stdout, "{}", game.puzzle.render());
     let _ = writeln!(stdout, "remaining {}", game.remaining());
     Ok(())
@@ -173,6 +379,13 @@ fn sudoku_cli(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
 fn mahjongg_cli(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
     let seed = flag_value(args, "-s").and_then(|value| value.parse().ok()).unwrap_or(1);
     let board = Board::new(rectangular_layout(8, 4, 1), seed);
+    if should_run_windowed(args) {
+        return run_game_gui(
+            None,
+            |w, h| crate::render::render_mahjongg(&board, w, h),
+            |_, _| false,
+        );
+    }
     let _ = writeln!(stdout, "tiles {} free hint {:?}", board.remaining(), board.hint());
     Ok(())
 }
@@ -180,6 +393,36 @@ fn mahjongg_cli(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
 fn catclock_cli(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
     let hour = flag_value(args, "-h").and_then(|value| value.parse().ok()).unwrap_or(12);
     let minute = flag_value(args, "-m").and_then(|value| value.parse().ok()).unwrap_or(0);
+    if should_run_windowed(args) {
+        let state = std::cell::RefCell::new((CatClock::new(hour, minute, 0), 0u32));
+        return run_game_gui(
+            Some(250),
+            |w, h| crate::render::render_catclock(&state.borrow().0, w, h),
+            |ev, r| {
+                let mut st = state.borrow_mut();
+                match ev {
+                    GameEvent::Mouse(m) => {
+                        let lx = (m.xy.x - r.min.x) as f32;
+                        let ly = (m.xy.y - r.min.y) as f32;
+                        let cx = r.dx() as f32 * 0.5;
+                        let cy = r.dy() as f32 * 0.35;
+                        let rad = (r.dx().min(r.dy()) as f32) * 0.25;
+                        st.0.look_at((lx, ly), (cx, cy), rad);
+                        true
+                    }
+                    GameEvent::Tick => {
+                        st.1 = st.1.wrapping_add(1);
+                        if st.1 % 4 == 0 {
+                            st.0.time.advance(1);
+                        }
+                        st.0.tail = ((st.1 as f32) * 0.6).sin();
+                        true
+                    }
+                    GameEvent::Key(_) => false,
+                }
+            },
+        );
+    }
     let clock = CatClock::new(hour, minute, 0);
     let _ = writeln!(
         stdout,
@@ -197,6 +440,20 @@ fn juggle_cli(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
     let pattern = args.iter().find(|arg| !arg.starts_with('-')).map(String::as_str).unwrap_or("531");
     let siteswap = Siteswap::parse(pattern)?;
     let mut juggler = Juggler::new(siteswap.clone(), 1);
+    if should_run_windowed(args) {
+        let juggler = std::cell::RefCell::new(juggler);
+        return run_game_gui(
+            Some(100),
+            |w, h| crate::render::render_juggle(&juggler.borrow(), w, h),
+            |ev, _| match ev {
+                GameEvent::Tick => {
+                    juggler.borrow_mut().tick(0.1);
+                    true
+                }
+                _ => false,
+            },
+        );
+    }
     juggler.tick(0.5);
     let _ = writeln!(stdout, "{} balls {} live", siteswap.balls(), juggler.balls().len());
     Ok(())
