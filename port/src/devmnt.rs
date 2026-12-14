@@ -694,8 +694,32 @@ pub struct Mnt {
     read_timeout: AtomicU64,
 }
 
+struct TxEntry {
+    msg: Vec<u8>,
+    outcome: Lock<Option<Result<()>>>,
+}
+
+impl TxEntry {
+    fn new(msg: Vec<u8>) -> TxEntry {
+        TxEntry {
+            msg,
+            outcome: Lock::new("mnttx-entry", None),
+        }
+    }
+
+    fn set_outcome(&self, res: Result<()>) {
+        let node = LockNode::new();
+        *self.outcome.lock(&node) = Some(res);
+    }
+
+    fn take_outcome(&self) -> Option<Result<()>> {
+        let node = LockNode::new();
+        self.outcome.lock(&node).take()
+    }
+}
+
 struct TxQueues {
-    pending: [VecDeque<Vec<u8>>; MeshLane::COUNT],
+    pending: [VecDeque<Arc<TxEntry>>; MeshLane::COUNT],
     lanes: LaneScheduler,
 }
 
@@ -844,39 +868,64 @@ impl Mnt {
     /// queued lanes, so a Control message queued behind a BulkPage frame
     /// still reaches the wire first.
     fn send_lane(&self, lane: MeshLane, msg: &[u8]) -> Result<()> {
+        let entry = Arc::new(TxEntry::new(msg.to_vec()));
         {
             let node = LockNode::new();
             let mut tx = self.tx.lock(&node);
-            tx.pending[lane as usize].push_back(msg.to_vec());
+            tx.pending[lane as usize].push_back(Arc::clone(&entry));
             tx.lanes.mark(lane);
         }
         loop {
+            if let Some(res) = entry.take_outcome() {
+                return res;
+            }
             let Some(mut guard) = self.io_w.enter() else {
-                contention_wait()?;
+                if let Err(e) = contention_wait() {
+                    let node = LockNode::new();
+                    let mut tx = self.tx.lock(&node);
+                    tx.pending[lane as usize].retain(|queued| !Arc::ptr_eq(queued, &entry));
+                    drop(tx);
+                    if let Some(res) = entry.take_outcome() {
+                        return res;
+                    }
+                    return Err(e);
+                }
                 continue;
             };
-            self.flush_lanes(&mut guard)?;
-            return Ok(());
+            self.flush_lanes(&mut guard);
+            drop(guard);
+            if let Some(res) = entry.take_outcome() {
+                return res;
+            }
         }
     }
 
     /// Drain every marked lane in scheduler order (the write token is held).
-    fn flush_lanes(&self, io: &mut MntIoBox) -> Result<()> {
+    /// Each entry's result is delivered directly to its owning caller so an
+    /// error on a later queued frame never poisons an earlier frame that
+    /// already crossed the wire.
+    fn flush_lanes(&self, io: &mut MntIoBox) {
         loop {
             let entry = {
                 let node = LockNode::new();
                 let mut tx = self.tx.lock(&node);
-                let Some(lane) = tx.lanes.next() else { return Ok(()) };
-                let msg = tx.pending[lane as usize].pop_front();
+                let Some(lane) = tx.lanes.next() else { return };
+                let entry = tx.pending[lane as usize].pop_front();
                 if !tx.pending[lane as usize].is_empty() {
                     tx.lanes.mark(lane);
                 }
-                msg
+                entry
             };
-            let Some(msg) = entry else { continue };
-            let w = io.0.write_msg(&msg)? as usize;
-            if w != msg.len() {
-                return Err("devmnt: short write on the 9P connection");
+            let Some(entry) = entry else { continue };
+            let res = match io.0.write_msg(&entry.msg) {
+                Ok(w) if w as usize == entry.msg.len() => Ok(()),
+                Ok(_) => Err("devmnt: short write on the 9P connection"),
+                Err(e) => Err(e),
+            };
+            let failed = res.is_err();
+            entry.set_outcome(res);
+            if failed {
+                return;
             }
         }
     }
@@ -2854,12 +2903,15 @@ mod push_tests {
         }
     }
 
+    static CONTENTION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn park_one_tick() {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 
     #[test]
     fn egress_scheduler_sends_control_before_a_queued_bulk_frame() {
+        let _serial = CONTENTION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_contention_hook_for_test(park_one_tick);
         let order = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mnt = Arc::new(Mnt::plain_session(
@@ -2897,6 +2949,7 @@ mod push_tests {
 
     #[test]
     fn same_lane_queued_frames_all_drain_without_stranding() {
+        let _serial = CONTENTION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_contention_hook_for_test(std::thread::yield_now);
         let order = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mnt = Arc::new(Mnt::plain_session(
@@ -3104,5 +3157,117 @@ mod push_tests {
         assert!(mnt.route(callback.clone(), 0x8000), "0x8000 still queues as a server callback");
         assert_eq!(mnt.take_callback(), Some(callback), "the callback is delivered intact");
         assert_eq!(mnt.callback_len(), 0);
+    }
+
+    struct FailSecondWriteIo {
+        calls: usize,
+        entered_first: Arc<std::sync::Barrier>,
+        release_first: Arc<std::sync::Barrier>,
+        sent_tags: Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    impl MntIo for FailSecondWriteIo {
+        fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
+            self.calls += 1;
+            if self.calls == 1 {
+                self.entered_first.wait();
+                self.release_first.wait();
+                self.sent_tags.lock().unwrap().push(buf[5]);
+                return Ok(buf.len() as u64);
+            }
+            Err("devmnt: injected second write failure")
+        }
+        fn read_some(&mut self, _buf: &mut [u8]) -> Result<u64> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn flush_lanes_attributes_write_error_to_failing_entry_not_prior_sender() {
+        let _serial = CONTENTION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_contention_hook_for_test(std::thread::yield_now);
+        let entered_first = Arc::new(std::sync::Barrier::new(2));
+        let release_first = Arc::new(std::sync::Barrier::new(2));
+        let sent_tags = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mnt = Arc::new(Mnt::plain_session(
+            MntIoBox(Box::new(NullIo)),
+            MntIoBox(Box::new(FailSecondWriteIo {
+                calls: 0,
+                entered_first: Arc::clone(&entered_first),
+                release_first: Arc::clone(&release_first),
+                sent_tags: Arc::clone(&sent_tags),
+            })),
+            8192,
+            crate::chan::VERSION_AEAD.to_vec(),
+        ));
+
+        // Sender A enters `io_w` and pauses mid-write on tag 1; while A holds `io_w`,
+        // Sender B queues tag 2 (which fails `write_msg` when A drains the next entry).
+        let (res_a, res_b) = std::thread::scope(|scope| {
+            let mnt_a = Arc::clone(&mnt);
+            let h_a = scope.spawn(move || {
+                let mut msg = vec![0u8; 7];
+                msg[4] = TRECLAIM;
+                msg[5] = 1;
+                mnt_a.send_lane(MeshLane::Control, &msg)
+            });
+            entered_first.wait();
+
+            let mnt_b = Arc::clone(&mnt);
+            let h_b = scope.spawn(move || {
+                let mut msg = vec![0u8; 7];
+                msg[4] = TSTREAM;
+                msg[5] = 2;
+                mnt_b.send_lane(MeshLane::BulkPage, &msg)
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while mnt.tx.lock(&LockNode::new()).pending[MeshLane::BulkPage as usize].is_empty() {
+                assert!(std::time::Instant::now() < deadline, "sender B must queue while A writes");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            release_first.wait();
+            (h_a.join().unwrap(), h_b.join().unwrap())
+        });
+
+        assert_eq!(*sent_tags.lock().unwrap(), vec![1], "tag 1 was written to the wire");
+        assert_eq!(res_a, Ok(()), "sender A whose frame reached the wire must get Ok(())");
+        assert_eq!(
+            res_b,
+            Err("devmnt: injected second write failure"),
+            "sender B whose frame failed write_msg must receive the Err"
+        );
+    }
+
+    #[test]
+    fn send_lane_removes_unsent_entry_when_contention_park_has_no_hook() {
+        let _serial = CONTENTION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let node = LockNode::new();
+            *CONTENTION_WAIT.lock(&node) = None;
+        }
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mnt = Mnt::plain_session(
+            MntIoBox(Box::new(NullIo)),
+            MntIoBox(Box::new(RecordIo(Arc::clone(&sent)))),
+            8192,
+            crate::chan::VERSION_AEAD.to_vec(),
+        );
+        let guard = mnt.io_w.enter().expect("hold write token");
+        let mut rejected = vec![0u8; 7];
+        rejected[4] = TWALK;
+        rejected[5] = 99;
+        assert_eq!(
+            mnt.send_lane(MeshLane::Metadata, &rejected),
+            Err("devmnt: concurrent rpc this era")
+        );
+        drop(guard);
+
+        let mut next = vec![0u8; 7];
+        next[4] = TWALK;
+        next[5] = 7;
+        set_contention_hook_for_test(std::thread::yield_now);
+        mnt.send_lane(MeshLane::Metadata, &next).expect("subsequent send");
+        let tags: Vec<u8> = sent.lock().unwrap().iter().map(|f| f[5]).collect();
+        assert_eq!(tags, vec![7], "failed contention send must not linger as an orphan frame");
     }
 }
