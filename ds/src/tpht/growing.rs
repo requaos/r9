@@ -614,12 +614,45 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
             self.current.set(self.build_first()?);
         }
         let mut again = false;
-        match self.place(key, value, &mut again)? {
+        match self.place(key, value, &mut again, false)? {
             Placed::Now => Ok(Insert::Done),
             Placed::There(_) => Err(TphtError::Exists),
             Placed::Full { block, in_new } => Ok(Insert::Replace { block, in_new }),
             Placed::Evict { block } => Ok(Insert::Evict { block }),
         }
+    }
+
+    /// Replace `key`'s value with `new` in place when it currently equals
+    /// `expected`.  Allocates nothing and never removes the key between the
+    /// check and the update; retries cleanly if a concurrent step moves `key`'s
+    /// block mid-update.
+    pub fn compare_exchange_value(
+        &self,
+        key: u64,
+        expected: [u64; WORDS],
+        new: [u64; WORDS],
+    ) -> bool {
+        debug_assert_eq!(expected[0], key, "a growing table's value starts with its key");
+        debug_assert_eq!(new[0], key, "a growing table's value starts with its key");
+        if expected == new {
+            return self.stable(|me| me.get_here(key) == Some(expected));
+        }
+        let mut updated = false;
+        self.stable(|me| {
+            let in_old = me
+                .old
+                .get()
+                .is_some_and(|old| home_block(key, old.blocks()) >= me.watermark.load(Ordering::Relaxed));
+            let table = match (in_old, me.old.get(), me.current.get()) {
+                (true, Some(old), _) => old,
+                (_, _, Some(current)) => current,
+                _ => return,
+            };
+            if table.shard.compare_exchange_value(key, &expected, &new, |c| c[0] == key) {
+                updated = true;
+            }
+        });
+        updated
     }
 
     /// Insert `value` under `key` without changing the structure, from any
@@ -638,19 +671,44 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
     /// lock — [`Self::install_first`], [`Self::replace_with`],
     /// [`Self::move_to`], [`Self::finish`] — and calls this again.
     pub fn insert_in_place(&self, key: u64, value: [u64; WORDS]) -> Result<Placed<WORDS>, TphtError> {
+        self.insert_in_place_inner(key, value, false)
+    }
+
+    /// Like [`Self::insert_in_place`], except when a concurrent step moves the
+    /// entry placed by this call's own earlier attempt into the new table,
+    /// answers [`Placed::Now`] instead of [`Placed::There`] so an upsert caller
+    /// never mistakes its own newly placed entry for a prior occupant.
+    pub fn insert_in_place_exact(
+        &self,
+        key: u64,
+        value: [u64; WORDS],
+    ) -> Result<Placed<WORDS>, TphtError> {
+        self.insert_in_place_inner(key, value, true)
+    }
+
+    fn insert_in_place_inner(
+        &self,
+        key: u64,
+        value: [u64; WORDS],
+        own_move_is_now: bool,
+    ) -> Result<Placed<WORDS>, TphtError> {
         debug_assert_eq!(value[0], key, "a growing table's value starts with its key");
         if self.needs_table() {
             return Ok(Placed::Full { block: 0, in_new: false });
         }
         let mut again = false;
-        let placed = self.stable(|me| me.place(key, value, &mut again));
+        let placed = self.stable(|me| me.place(key, value, &mut again, own_move_is_now));
         if again && !matches!(placed, Ok(Placed::Now)) {
             // An earlier run put the entry in, and the step that started
             // this one again may have lost it with its block.  Placed
             // again, the count was put right in `place`; not placed — the
             // table asked for room, or another CPU's entry is there — the
             // lost one comes off here.
-            if self.stable(|me| me.get_here(key)) != Some(value) {
+            if self.stable(|me| me.get_here(key)) == Some(value) {
+                if own_move_is_now {
+                    return Ok(Placed::Now);
+                }
+            } else {
                 self.len.fetch_sub(1, Ordering::Relaxed);
             }
         }
@@ -664,7 +722,13 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
     /// `again` says this is a second run, a step having run under the
     /// first: the entry the first run placed may have been lost with its
     /// block, and is taken off the count before this one goes on.
-    fn place(&self, key: u64, value: [u64; WORDS], again: &mut bool) -> Result<Placed<WORDS>, TphtError> {
+    fn place(
+        &self,
+        key: u64,
+        value: [u64; WORDS],
+        again: &mut bool,
+        own_move_is_now: bool,
+    ) -> Result<Placed<WORDS>, TphtError> {
         if self.old.get().is_none()
             && let Some(current) = self.current.get()
             && current.banked
@@ -716,6 +780,9 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
                     // Another CPU's entry, or this one's own from a run a
                     // step interrupted.
                     if let Some(existing) = table.get(key) {
+                        if own_move_is_now && *again && existing == value {
+                            return Ok(Placed::Now);
+                        }
                         return Ok(Placed::There(existing));
                     }
                     // Removed between the two: the place is open again.
@@ -907,14 +974,14 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
     /// step ran, not that two did.
     fn stepped<T>(&self, step: impl FnOnce(&Self) -> T) -> T {
         let generation = self.structure.load(Ordering::Relaxed);
-        self.structure.store(generation + 1, Ordering::Relaxed);
+        self.structure.store(generation.wrapping_add(1), Ordering::Relaxed);
         // A release store orders what came before it, not what follows: the
         // fence is what puts the odd value before every write of the step.
         // Without it a reader could meet a step's write, read the old even
         // value, and take the half-changed structure for whole.
         fence(Ordering::Release);
         let value = step(self);
-        self.structure.store(generation + 2, Ordering::Release);
+        self.structure.store(generation.wrapping_add(2), Ordering::Release);
         value
     }
 
@@ -2243,5 +2310,39 @@ mod tests {
         }
         assert_eq!(table.sweep_home(0, Some(8)), Sweep::Young { lowest: 15 });
         assert_eq!(table.len(), 4, "a touch changes no count");
+    }
+
+    #[test]
+    fn insert_in_place_exact_reports_now_when_step_moves_entry() {
+        let mut table = Log::new(Growth {
+            start_blocks: 2,
+            banked_from: 64,
+            grow_percent: 85,
+            inserts_per_step: usize::MAX,
+            max_blocks: None,
+        });
+        let mut model = BTreeMap::new();
+        let mut rng = SplitMix64(0x0000_0000_0000_1d07);
+        while !table.replacing() {
+            let key = rng.next();
+            if feistel::split(key, 1).0 != 0 {
+                continue;
+            }
+            make_room_and_insert(&mut table, key);
+            model.insert(key, value(key));
+        }
+        let key = loop {
+            let key = rng.next();
+            if feistel::split(key, 1).0 == 1 {
+                break key;
+            }
+        };
+        table.a_step_runs_under_the_next_read(1, key, 0);
+        assert_eq!(table.insert_in_place_exact(key, value(key)), Ok(Placed::Now));
+        assert_eq!(table.insert_in_place_exact(key, value(key)), Ok(Placed::There(value(key))));
+        assert!(table.compare_exchange_value(key, value(key), [key, 999]));
+        assert!(!table.compare_exchange_value(key, value(key), [key, 888]));
+        assert_eq!(table.lookup(key), Some([key, 999]));
+        assert_eq!(table.len(), model.len() + 1);
     }
 }

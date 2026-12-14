@@ -568,6 +568,53 @@ impl<const WORDS: usize, P: Probe, S: TphtStore<WORDS>> FlattenedTphtShard<WORDS
         removed
     }
 
+    /// Replace `key`'s value with `new` in place under the home block's
+    /// seqlock when `same` matches the key and the stored value equals
+    /// `expected`.  Allocates nothing and never exposes an intermediate empty
+    /// lookup state.
+    pub fn compare_exchange_value(
+        &self,
+        key: u64,
+        expected: &[u64; WORDS],
+        new: &[u64; WORDS],
+        same: impl Fn(&[u64; WORDS]) -> bool,
+    ) -> bool {
+        let (block, remainder) = self.split_key(key);
+        let fingerprint = feistel::fingerprint(remainder);
+        let header = self.home.header(block);
+        let generation = Self::lock(header);
+        let occupied = header.occupied_mask.load(Ordering::Relaxed);
+        let mut found_home = false;
+        let mut updated = false;
+        for slot in 0..HOME_SLOTS {
+            if occupied & (1u16 << slot) == 0 {
+                continue;
+            }
+            if header.quotients[slot].load(Ordering::Relaxed) != fingerprint {
+                continue;
+            }
+            let Some(ptr) = TinyPtr::new(header.tiny_ptrs[slot].load(Ordering::Relaxed)) else {
+                continue;
+            };
+            let slot_idx = self.slot_index(block, ptr);
+            let candidate = self.read_value(slot_idx);
+            if !same(&candidate) {
+                continue;
+            }
+            found_home = true;
+            if &candidate == expected {
+                self.write_value(slot_idx, new);
+                updated = true;
+            }
+            break;
+        }
+        if !found_home && let Some(overflow) = &self.overflow {
+            updated = overflow.compare_exchange_value(block, key, expected, new);
+        }
+        Self::unlock(header, generation);
+        updated
+    }
+
     /// Note a hit on a home entry (plan 17-01): the slot's counter goes to
     /// [`CLOCK_TOUCHED`].  One load of the clock word, and one
     /// read-modify-write only while the counter is below that — a hot
@@ -922,7 +969,7 @@ impl<const WORDS: usize, P: Probe, S: TphtStore<WORDS>> FlattenedTphtShard<WORDS
             }
             match header.seq_lock.compare_exchange(
                 generation,
-                generation + 1,
+                generation.wrapping_add(1),
                 Ordering::Acquire,
                 Ordering::Relaxed,
             ) {
@@ -934,7 +981,7 @@ impl<const WORDS: usize, P: Probe, S: TphtStore<WORDS>> FlattenedTphtShard<WORDS
 
     /// Release the block and publish the new stable generation.
     fn unlock(header: &TphtBucketHeader, generation: u32) {
-        header.seq_lock.store(generation + 2, Ordering::Release);
+        header.seq_lock.store(generation.wrapping_add(2), Ordering::Release);
     }
 
     /// Maintain `spilled_mask` for one slot: a pointer above the home window
@@ -2360,5 +2407,29 @@ mod tests {
         assert_eq!((value, home), ([key, !key], Some(ptr)));
         let sweep = shard.sweep_home(0, None);
         assert_eq!(sweep.coldest()[0].ptr, entries[1].1, "the untouched entry is the coldest");
+    }
+
+    #[test]
+    fn seq_lock_wraps_past_u32_max_without_overflow() {
+        let shard = one_block();
+        shard.home_store().header(0).seq_lock.store(u32::MAX - 1, Ordering::Relaxed);
+        let key = 0xCAFE_BABEu64;
+        shard.insert(key, [key, 42], |v| v[0] == key).expect("insert wraps seq_lock cleanly");
+        assert_eq!(shard.home_store().header(0).seq_lock.load(Ordering::Relaxed), 0);
+        assert_eq!(shard.lookup(key, |v| v[0] == key).map(|f| f.value), Some([key, 42]));
+    }
+
+    #[test]
+    fn compare_exchange_value_updates_home_and_spilled_in_place() {
+        let shard = Shard::with_banks(1, 1).expect("one block and one bank");
+        for key in 1..=(HOME_SLOTS as u64 + 1) {
+            shard.insert(key, [key, key * 10], |v| v[0] == key).expect("insert");
+        }
+        // Home entry (key 1) and spilled entry (key 17).
+        for key in [1u64, HOME_SLOTS as u64 + 1] {
+            assert!(!shard.compare_exchange_value(key, &[key, 999], &[key, 777], |v| v[0] == key));
+            assert!(shard.compare_exchange_value(key, &[key, key * 10], &[key, 777], |v| v[0] == key));
+            assert_eq!(shard.lookup(key, |v| v[0] == key).map(|f| f.value), Some([key, 777]));
+        }
     }
 }

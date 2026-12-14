@@ -209,6 +209,45 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> ChainedTphtOverflow<WORDS, S> {
         self.find(block, key, Self::fingerprint_of(key)).map(|(value, _link)| value)
     }
 
+    /// Replace `key`'s value with `new` in place when its stored value equals
+    /// `expected`.  The caller holds the home block's seqlock.
+    pub fn compare_exchange_value(
+        &self,
+        block: usize,
+        key: u64,
+        expected: &[u64; WORDS],
+        new: &[u64; WORDS],
+    ) -> bool {
+        let fingerprint = Self::fingerprint_of(key);
+        let (first, second) = self.candidate_banks(block);
+        let mut link = self.store.chain_head(block).load(Ordering::Acquire);
+        while link != END {
+            let (choice, index) = decode(link);
+            let bank = if choice == 0 { first } else { second };
+            let node = self.store.node(bank, index);
+            if node.state.load(Ordering::Acquire) != LIVE {
+                return false;
+            }
+            if node.fingerprint.load(Ordering::Relaxed) == fingerprint
+                && node.key.load(Ordering::Relaxed) == key
+            {
+                let mut current = [0u64; WORDS];
+                for (word, out) in node.value.iter().zip(current.iter_mut()) {
+                    *out = word.load(Ordering::Relaxed);
+                }
+                if &current != expected {
+                    return false;
+                }
+                for (word, out) in node.value.iter().zip(new.iter()) {
+                    word.store(*out, Ordering::Release);
+                }
+                return true;
+            }
+            link = node.next.load(Ordering::Acquire);
+        }
+        false
+    }
+
     /// Remove `key` from `block`'s overflow chain, returning whether an entry
     /// was removed.  The caller serialises mutations of the block's chain.
     pub fn remove(&self, block: usize, key: u64) -> bool {
@@ -804,5 +843,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn compare_exchange_value_updates_chain_node_in_place() {
+        let overflow = Overflow::new(miri_scaled(2, 1), 1).expect("valid overflow");
+        overflow.insert(0, 77, [77, 100]).expect("insert");
+        assert!(!overflow.compare_exchange_value(0, 77, &[77, 999], &[77, 200]));
+        assert_eq!(overflow.lookup(0, 77), Some([77, 100]));
+        assert!(overflow.compare_exchange_value(0, 77, &[77, 100], &[77, 200]));
+        assert_eq!(overflow.lookup(0, 77), Some([77, 200]));
+        assert_eq!(overflow.fill().0, 1, "in-place update allocates no extra node");
     }
 }
