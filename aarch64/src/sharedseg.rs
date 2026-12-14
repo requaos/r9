@@ -296,68 +296,104 @@ pub(crate) fn alive(id: SharedId) -> bool {
     segment(id).is_some()
 }
 
-/// The kernel's word view of one ring page: allocate and zero it on first
-/// use, place it in the segment's page map, and return a writable alias.
-fn ring_word_ptr(id: SharedId, index: usize) -> Option<*mut u32> {
-    let offset = index.checked_mul(4)?;
-    let page = offset & !(PAGE_SIZE_4K - 1);
-    let within = offset & (PAGE_SIZE_4K - 1);
-    let segment = segment(id)?;
-    let mut frame = segment.pages.get(page).filter(|record| !record.is_block).map(|record| record.frame);
-    if frame.is_none() {
-        let pa = crate::pagealloc::allocate_physpage().ok()?;
-        let alias = map_kernel_alias(pa).ok()?;
-        // SAFETY: the frame is ours alone until it enters the page map.
-        unsafe { core::slice::from_raw_parts_mut(alias, PAGE_SIZE_4K) }.fill(0);
-        let node = LockNode::new();
-        SHARED_PAGES.lock(&node).share_new(pa.addr(), 2);
-        match segment.pages.get_or_insert(PageRecord::page(page, pa.addr())) {
-            Ok(found) if !found.is_block && found.frame == pa.addr() => frame = Some(pa.addr()),
-            Ok(found) => {
-                // A concurrent fault/touch placed the page first: drop ours.
-                let node = LockNode::new();
-                let mut counts = SHARED_PAGES.lock(&node);
-                let one = counts.release(pa.addr());
-                let last = counts.release(pa.addr());
-                drop(counts);
-                if one || last {
-                    let _ = crate::pagealloc::deallocate_physpage(pa);
-                }
-                frame = Some(found.frame);
-            }
-            Err(_) => {
-                let node = LockNode::new();
-                let mut counts = SHARED_PAGES.lock(&node);
-                let one = counts.release(pa.addr());
-                let last = counts.release(pa.addr());
-                drop(counts);
-                if one || last {
-                    let _ = crate::pagealloc::deallocate_physpage(pa);
-                }
-                return None;
-            }
+fn install_ring_page_in_map(
+    segment: &SharedSegment,
+    page: usize,
+    pa: PhysAddr,
+    dealloc: impl FnOnce(PhysAddr),
+) -> Option<u64> {
+    // A kernel-created ring page starts with a single owner (`segment.pages`)
+    // and zero user `mapping_log` holders, represented in `SharedPages` by
+    // absence from the map until a user process or concurrent accessor calls
+    // `counts.share(...)`.
+    match segment.pages.get_or_insert(PageRecord::page(page, pa.addr())) {
+        Ok(found) if !found.is_block && found.frame == pa.addr() => Some(pa.addr()),
+        Ok(found) => {
+            dealloc(pa);
+            (!found.is_block).then_some(found.frame)
+        }
+        Err(_) => {
+            dealloc(pa);
+            None
         }
     }
-    let frame = frame?;
-    let alias = map_kernel_alias(PhysAddr::new(frame)).ok()?;
-    // SAFETY: the alias is one page of a frame the segment holds; `within`
-    // is a 4-byte-aligned offset inside it.
-    Some(unsafe { alias.add(within) as *mut u32 })
+}
+
+fn settle_with_rollback<T>(
+    frame: u64,
+    is_block: bool,
+    f: impl FnOnce() -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
+    let out = f();
+    if out.is_err() {
+        if is_block {
+            let _ = give_block(frame);
+        } else {
+            let _ = give(frame);
+        }
+    }
+    out
+}
+
+/// Pin `id` and invoke `f` on the kernel's alias of the 4-byte ring word at
+/// `index`, allocating and zeroing its backing page on first use.
+fn with_ring_word<R>(id: SharedId, index: usize, f: impl FnOnce(*mut u32) -> R) -> Option<R> {
+    let offset = index.checked_mul(4)?;
+    let page = offset & !(PAGE_SIZE_4K - 1);
+    let win_off = offset & !(PAGE_SIZE_2M - 1);
+    let within = offset & (PAGE_SIZE_4K - 1);
+    let (segment, _flight) = pin_for_pager(id)?;
+    let already_present = segment.pages.get(win_off).is_some_and(|r| r.is_block)
+        || segment.pages.get(page).is_some_and(|r| !r.is_block);
+    if !already_present {
+        let pa = crate::pagealloc::allocate_physpage().ok()?;
+        let Ok(alias) = map_kernel_alias(pa) else {
+            let _ = crate::pagealloc::deallocate_physpage(pa);
+            return None;
+        };
+        // SAFETY: the frame is ours alone until it enters the page map.
+        unsafe { core::slice::from_raw_parts_mut(alias, PAGE_SIZE_4K) }.fill(0);
+        let _ = install_ring_page_in_map(segment, page, pa, |unused| {
+            let _ = crate::pagealloc::deallocate_physpage(unused);
+        });
+    }
+    let (pin_key, is_block, page_pa) = {
+        let node = LockNode::new();
+        let mut counts = SHARED_PAGES.lock(&node);
+        if let Some(blk) = segment.pages.get(win_off).filter(|r| r.is_block) {
+            counts.share(blk.frame);
+            (blk.frame, true, blk.frame + (page - win_off) as u64)
+        } else if let Some(pg) = segment.pages.get(page).filter(|r| !r.is_block) {
+            counts.share(pg.frame);
+            (pg.frame, false, pg.frame)
+        } else {
+            return None;
+        }
+    };
+    let out = map_kernel_alias(PhysAddr::new(page_pa)).ok().map(|alias| {
+        // SAFETY: `alias` maps the 4 KiB page at `page_pa`, kept alive across `f`
+        // by `pin_key`'s `SHARED_PAGES` share; `within` is 4-byte-aligned inside it.
+        let ptr = unsafe { alias.add(within) as *mut u32 };
+        f(ptr)
+    });
+    if is_block {
+        let _ = give_block(pin_key);
+    } else {
+        let _ = give(pin_key);
+    }
+    out
 }
 
 /// Read one ring word from the kernel's alias.
 pub(crate) fn ring_read(id: SharedId, index: usize) -> Option<u32> {
-    let ptr = ring_word_ptr(id, index)?;
-    // SAFETY: `ptr` is a live 4-byte word of the ring's segment.
-    Some(unsafe { ptr.read_volatile() })
+    // SAFETY: `with_ring_word` pins the segment and backing frame across the read.
+    with_ring_word(id, index, |ptr| unsafe { ptr.read_volatile() })
 }
 
 /// Write one ring word through the kernel's alias.
 pub(crate) fn ring_write(id: SharedId, index: usize, value: u32) {
-    if let Some(ptr) = ring_word_ptr(id, index) {
-        // SAFETY: `ptr` is a live 4-byte word of the ring's segment.
-        unsafe { ptr.write_volatile(value) };
-    }
+    // SAFETY: `with_ring_word` pins the segment and backing frame across the write.
+    let _ = with_ring_word(id, index, |ptr| unsafe { ptr.write_volatile(value) });
 }
 
 pub(crate) fn segment(id: SharedId) -> Option<&'static SharedSegment> {
@@ -666,7 +702,9 @@ pub(crate) fn install_restored_block(
             drop(counts);
             let _ = pagealloc::deallocate_physblock(block_pa);
             if still {
-                let _ = settle_block(proc, id, segment, va_win, win_off, found.frame, kind)?;
+                let _ = settle_with_rollback(found.frame, true, || {
+                    settle_block(proc, id, segment, va_win, win_off, found.frame, kind)
+                })?;
             }
             Ok(())
         }
@@ -735,7 +773,9 @@ pub(crate) fn install_restored_page(
             drop(counts);
             let _ = pagealloc::deallocate_physpage(frame);
             if still {
-                let _ = settle(proc, id, segment, va, page, found.frame, kind, win_off_opt)?;
+                let _ = settle_with_rollback(found.frame, false, || {
+                    settle(proc, id, segment, va, page, found.frame, kind, win_off_opt)
+                })?;
             }
             Ok(())
         }
@@ -878,7 +918,9 @@ pub(crate) fn first_touch_step(
         if !still {
             return Ok(TouchOutcome::Again);
         }
-        return match settle_block(proc, id, segment, va_win, win_off, found.frame, kind)? {
+        return match settle_with_rollback(found.frame, true, || {
+            settle_block(proc, id, segment, va_win, win_off, found.frame, kind)
+        })? {
             Settled::Mapped => Ok(TouchOutcome::Mapped),
             Settled::Again => Ok(TouchOutcome::Again),
         };
@@ -900,7 +942,9 @@ pub(crate) fn first_touch_step(
         if !still {
             return Ok(TouchOutcome::Again);
         }
-        return match settle(proc, id, segment, va, page, found.frame, kind, win_off_opt)? {
+        return match settle_with_rollback(found.frame, false, || {
+            settle(proc, id, segment, va, page, found.frame, kind, win_off_opt)
+        })? {
             Settled::Mapped => Ok(TouchOutcome::Mapped),
             Settled::Again => Ok(TouchOutcome::Again),
         };
@@ -929,8 +973,15 @@ pub(crate) fn first_touch_step(
 
     // 5. Ordinary 4 KiB first touch.
     let frame = crate::swap_arch::alloc_phys_page_for_fault(proc, va)?;
+    let alias = match map_kernel_alias(frame) {
+        Ok(ptr) => ptr,
+        Err(err) => {
+            let _ = pagealloc::deallocate_physpage(frame);
+            return Err(err);
+        }
+    };
     // SAFETY: the alias is one page of a frame this touch holds alone.
-    unsafe { core::slice::from_raw_parts_mut(map_kernel_alias(frame)?, PAGE_SIZE_4K).fill(0) };
+    unsafe { core::slice::from_raw_parts_mut(alias, PAGE_SIZE_4K).fill(0) };
     {
         let node = LockNode::new();
         SHARED_PAGES.lock(&node).share_new(frame.addr(), 2);
@@ -977,7 +1028,9 @@ pub(crate) fn first_touch_step(
             if !still {
                 return Ok(TouchOutcome::Again);
             }
-            match settle(proc, id, segment, va, page, found.frame, kind, win_off_opt)? {
+            match settle_with_rollback(found.frame, false, || {
+                settle(proc, id, segment, va, page, found.frame, kind, win_off_opt)
+            })? {
                 Settled::Mapped => Ok(TouchOutcome::Mapped),
                 Settled::Again => Ok(TouchOutcome::Again),
             }
@@ -2229,5 +2282,51 @@ mod tests {
         assert!(span_partially_cuts_window(win_start + 5 * P, win_start + 6 * P, win_start));
         assert!(span_partially_cuts_window(win_end - P, win_end, win_start));
         assert!(span_partially_cuts_window(win_start - P, win_start + P, win_start));
+    }
+
+    #[test]
+    fn ring_page_install_carries_only_the_segments_single_reference() {
+        let id = attach().expect("a slot");
+        let seg = segment(id).expect("held");
+        let frame = ((u64::from(id.slot) & 0xFF) << 40)
+            | ((u64::from(id.generation) & 0xFFFF) << 24)
+            | 0x7000;
+        let mut deallocated = false;
+        assert_eq!(
+            install_ring_page_in_map(seg, 0, PhysAddr::new(frame), |_| deallocated = true),
+            Some(frame),
+        );
+        assert!(!deallocated);
+        // Pin one extra test reference so host `release(id)` drops the
+        // segment's reference without invoking uninitialized `pagealloc`.
+        {
+            let node = LockNode::new();
+            SHARED_PAGES.lock(&node).share(frame);
+        }
+        assert_eq!(sharers(frame), Some(2), "segment + test pin (no phantom third ref)");
+        release(id);
+        assert_eq!(sharers(frame), Some(1), "only the test pin remains after segment release");
+        forget(frame);
+        assert_eq!(sharers(frame), None);
+    }
+
+    #[test]
+    fn settle_error_rolls_back_the_callers_shared_page_reference() {
+        let id = attach().expect("a slot");
+        let frame = page(id, 0);
+        assert_eq!(sharers(frame), Some(2), "segment + test");
+        {
+            let node = LockNode::new();
+            SHARED_PAGES.lock(&node).share(frame);
+        }
+        assert_eq!(sharers(frame), Some(3), "segment + test + upcoming mapping");
+        assert_eq!(
+            settle_with_rollback::<()>(frame, false, || Err("fault: user map failed")),
+            Err("fault: user map failed"),
+        );
+        assert_eq!(sharers(frame), Some(2), "failed settle must release the mapping's share");
+        release(id);
+        assert_eq!(sharers(frame), Some(1));
+        forget(frame);
     }
 }
