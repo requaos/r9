@@ -1330,6 +1330,7 @@ mod tests {
         bitmap.insert_run(1 << 16..3 << 16);
         assert_eq!(bitmap.iter().collect::<Vec<u32>>(), (1u32 << 16..3u32 << 16).collect::<Vec<u32>>());
         bitmap.insert_run(5..5);
+        #[allow(clippy::reversed_empty_ranges)]
         bitmap.insert_run(9..3);
         assert_eq!(bitmap.iter().collect::<Vec<u32>>(), (1u32 << 16..3u32 << 16).collect::<Vec<u32>>());
     }
