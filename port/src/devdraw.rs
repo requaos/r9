@@ -100,11 +100,19 @@ impl Rect {
     }
 
     pub const fn dx(&self) -> i32 {
-        self.max.x - self.min.x
+        self.max.x.saturating_sub(self.min.x)
     }
 
     pub const fn dy(&self) -> i32 {
-        self.max.y - self.min.y
+        self.max.y.saturating_sub(self.min.y)
+    }
+
+    fn width_usize(&self) -> usize {
+        (i64::from(self.max.x) - i64::from(self.min.x)).max(0) as usize
+    }
+
+    fn height_usize(&self) -> usize {
+        (i64::from(self.max.y) - i64::from(self.min.y)).max(0) as usize
     }
 
     pub const fn is_empty(&self) -> bool {
@@ -124,7 +132,12 @@ impl Rect {
     }
 
     pub fn translated(&self, dx: i32, dy: i32) -> Rect {
-        Rect::from_coords(self.min.x + dx, self.min.y + dy, self.max.x + dx, self.max.y + dy)
+        Rect::from_coords(
+            self.min.x.saturating_add(dx),
+            self.min.y.saturating_add(dy),
+            self.max.x.saturating_add(dx),
+            self.max.y.saturating_add(dy),
+        )
     }
 }
 
@@ -339,8 +352,10 @@ impl Image {
         if !self.rect.contains(x, y) {
             return None;
         }
-        let w = self.rect.dx() as usize;
-        Some((y - self.rect.min.y) as usize * w + (x - self.rect.min.x) as usize)
+        let w = self.rect.width_usize();
+        let row = (i64::from(y) - i64::from(self.rect.min.y)) as usize;
+        let col = (i64::from(x) - i64::from(self.rect.min.x)) as usize;
+        row.checked_mul(w)?.checked_add(col)
     }
 
     pub fn pixel(&self, x: i32, y: i32) -> Option<u32> {
@@ -497,10 +512,12 @@ impl DrawClient {
         let Some(format) = format_from_chan(spec.chan) else {
             return Err(DrawError::BadFormat);
         };
+        let width = spec.rect.width_usize();
+        let height = spec.rect.height_usize();
         if spec.rect.is_empty()
-            || spec.rect.dx() > MAX_IMAGE_DIM
-            || spec.rect.dy() > MAX_IMAGE_DIM
-            || (spec.rect.dx() as usize).saturating_mul(spec.rect.dy() as usize) > MAX_IMAGE_PIXELS
+            || width > MAX_IMAGE_DIM as usize
+            || height > MAX_IMAGE_DIM as usize
+            || width.saturating_mul(height) > MAX_IMAGE_PIXELS
         {
             return Err(DrawError::BadRect);
         }
@@ -510,7 +527,7 @@ impl DrawClient {
             spec.clipr.intersect(spec.rect).unwrap_or_default()
         };
         let color = normalize_color(spec.color, format);
-        let len = spec.rect.dx() as usize * spec.rect.dy() as usize;
+        let len = width * height;
         self.images.insert(
             spec.id,
             Image {
@@ -572,8 +589,8 @@ impl DrawDevice {
             next_client_id: 1,
             named: BTreeMap::new(),
             host_blit: None,
-            width: width.max(1),
-            height: height.max(1),
+            width: width.clamp(1, MAX_IMAGE_DIM as u32),
+            height: height.clamp(1, MAX_IMAGE_DIM as u32),
             scanout_res: None,
             cons_x: 0,
             cons_y: 0,
@@ -591,8 +608,8 @@ impl DrawDevice {
     }
 
     pub fn resize_screen(&mut self, width: u32, height: u32, res: u32) {
-        let width = width.max(1);
-        let height = height.max(1);
+        let width = width.clamp(1, MAX_IMAGE_DIM as u32);
+        let height = height.clamp(1, MAX_IMAGE_DIM as u32);
         let rect = Rect::from_coords(0, 0, width as i32, height as i32);
         self.width = width;
         self.height = height;
@@ -842,7 +859,7 @@ impl DrawDevice {
             if start + n == client.refresh_bytes.len() {
                 client.refresh_bytes.clear();
             }
-            c.offset = offset + n as u64;
+            c.offset = offset.saturating_add(n as u64);
             return Ok(n as u64);
         }
         let bytes = match node {
@@ -866,7 +883,7 @@ impl DrawDevice {
         }
         let n = core::cmp::min(buf.len(), bytes.len() - start);
         buf[..n].copy_from_slice(&bytes[start..start + n]);
-        c.offset = offset + n as u64;
+        c.offset = offset.saturating_add(n as u64);
         Ok(n as u64)
     }
 
@@ -910,6 +927,9 @@ impl DrawDevice {
         }
         self.clients.remove(&id);
         self.named.retain(|_, (owner, _)| *owner != id);
+        for other in self.clients.values_mut() {
+            other.named_links.retain(|_, (owner, _)| *owner != id);
+        }
     }
 
     // -- ctl and the data stream -------------------------------------------
@@ -986,7 +1006,11 @@ impl DrawDevice {
                 break;
             }
         }
-        pending.drain(..consumed);
+        if result.is_err() {
+            pending.clear();
+        } else {
+            pending.drain(..consumed);
+        }
         let client = self.client_mut_or(id)?;
         client.pending = pending;
         result
@@ -1042,6 +1066,9 @@ impl DrawDevice {
                     client.last_named_id = None;
                 }
                 self.named.retain(|_, (owner, image)| !(*owner == client_id && *image == id));
+                for other in self.clients.values_mut() {
+                    other.named_links.retain(|_, &mut link| link != (client_id, id));
+                }
                 Ok(())
             }
             b'n' => {
@@ -1159,7 +1186,12 @@ impl DrawDevice {
                     };
                     let dx = image.rect.dx();
                     let dy = image.rect.dy();
-                    image.rect = Rect::from_coords(min.x, min.y, min.x + dx, min.y + dy);
+                    let (Some(max_x), Some(max_y)) =
+                        (min.x.checked_add(dx), min.y.checked_add(dy))
+                    else {
+                        return Err(DrawError::BadRect.message());
+                    };
+                    image.rect = Rect::from_coords(min.x, min.y, max_x, max_y);
                     image.origin = scr;
                 }
                 Ok(())
@@ -1233,7 +1265,12 @@ impl DrawDevice {
             return Err(DrawError::BadRect.message());
         }
         let bpp = meta.format.bytes_per_pixel();
-        let need = 21 + r.dx() as usize * r.dy() as usize * bpp;
+        let need = r
+            .width_usize()
+            .checked_mul(r.height_usize())
+            .and_then(|px| px.checked_mul(bpp))
+            .and_then(|bytes| 21usize.checked_add(bytes))
+            .ok_or(DrawError::BadRect.message())?;
         if packet.len() != need {
             return Err(DrawError::Truncated.message());
         }
@@ -1348,8 +1385,8 @@ impl DrawDevice {
             return Err(DrawError::BadRect.message());
         }
         let bpp = meta.format.bytes_per_pixel();
-        let bpl = r.dx() as usize * bpp;
-        let out_len = bpl * r.dy() as usize;
+        let bpl = r.width_usize().checked_mul(bpp).ok_or(DrawError::BadRect.message())?;
+        let out_len = bpl.checked_mul(r.height_usize()).ok_or(DrawError::BadRect.message())?;
         let decoded = decode_compressed(&packet[21..], out_len, bpl)?;
         self.store_wire_pixels(client_id, id, r, &decoded, meta.format, bpp)?;
         Ok(())
@@ -1391,19 +1428,27 @@ impl DrawDevice {
             && mask.is_none()
         {
             let src_rect = if src.repl {
-                Rect::from_coords(
-                    src.rect.min.x,
-                    src.rect.min.y,
-                    src.rect.min.x + 1,
-                    src.rect.min.y + 1,
-                )
+                let Some(max_x) = src.rect.min.x.checked_add(1) else {
+                    return Err(DrawError::BadRect.message());
+                };
+                let Some(max_y) = src.rect.min.y.checked_add(1) else {
+                    return Err(DrawError::BadRect.message());
+                };
+                Rect::from_coords(src.rect.min.x, src.rect.min.y, max_x, max_y)
             } else {
-                Rect::from_coords(
-                    p0.x + (area.min.x - r.min.x),
-                    p0.y + (area.min.y - r.min.y),
-                    p0.x + (area.max.x - r.min.x),
-                    p0.y + (area.max.y - r.min.y),
-                )
+                let min_x =
+                    i32::try_from(i64::from(p0.x) + (i64::from(area.min.x) - i64::from(r.min.x)))
+                        .map_err(|_| DrawError::BadRect.message())?;
+                let min_y =
+                    i32::try_from(i64::from(p0.y) + (i64::from(area.min.y) - i64::from(r.min.y)))
+                        .map_err(|_| DrawError::BadRect.message())?;
+                let max_x =
+                    i32::try_from(i64::from(p0.x) + (i64::from(area.max.x) - i64::from(r.min.x)))
+                        .map_err(|_| DrawError::BadRect.message())?;
+                let max_y =
+                    i32::try_from(i64::from(p0.y) + (i64::from(area.max.y) - i64::from(r.min.y)))
+                        .map_err(|_| DrawError::BadRect.message())?;
+                Rect::from_coords(min_x, min_y, max_x, max_y)
             };
             hook.blit(&BlitCmd { src_res, dst_res, src_rect, dst_point: area.min })?;
             let client = self.client_mut_or(client_id)?;
@@ -1412,18 +1457,46 @@ impl DrawDevice {
         }
 
         let op = self.clients.get(&client_id).map_or(OP_SOVERD, |c| c.op);
-        let mut src_samples = Vec::with_capacity(area.dx() as usize * area.dy() as usize);
+        let sample_count = area.width_usize() * area.height_usize();
+        let mut src_samples = Vec::with_capacity(sample_count);
         let mut mask_samples = Vec::with_capacity(src_samples.capacity());
         for y in area.min.y..area.max.y {
             for x in area.min.x..area.max.x {
-                let sx = if src.repl { src.rect.min.x } else { p0.x + (x - r.min.x) };
-                let sy = if src.repl { src.rect.min.y } else { p0.y + (y - r.min.y) };
-                src_samples.push(self.clients.get(&client_id).and_then(|c| c.sample(&src, sx, sy)));
+                let sx = if src.repl {
+                    Some(src.rect.min.x)
+                } else {
+                    i32::try_from(i64::from(p0.x) + (i64::from(x) - i64::from(r.min.x))).ok()
+                };
+                let sy = if src.repl {
+                    Some(src.rect.min.y)
+                } else {
+                    i32::try_from(i64::from(p0.y) + (i64::from(y) - i64::from(r.min.y))).ok()
+                };
+                let sample = match (sx, sy) {
+                    (Some(sx), Some(sy)) => {
+                        self.clients.get(&client_id).and_then(|c| c.sample(&src, sx, sy))
+                    }
+                    _ => None,
+                };
+                src_samples.push(sample);
                 if let Some(mask) = &mask {
-                    let mx = if mask.repl { mask.rect.min.x } else { p1.x + (x - r.min.x) };
-                    let my = if mask.repl { mask.rect.min.y } else { p1.y + (y - r.min.y) };
-                    mask_samples
-                        .push(self.clients.get(&client_id).and_then(|c| c.sample(mask, mx, my)));
+                    let mx = if mask.repl {
+                        Some(mask.rect.min.x)
+                    } else {
+                        i32::try_from(i64::from(p1.x) + (i64::from(x) - i64::from(r.min.x))).ok()
+                    };
+                    let my = if mask.repl {
+                        Some(mask.rect.min.y)
+                    } else {
+                        i32::try_from(i64::from(p1.y) + (i64::from(y) - i64::from(r.min.y))).ok()
+                    };
+                    let msample = match (mx, my) {
+                        (Some(mx), Some(my)) => {
+                            self.clients.get(&client_id).and_then(|c| c.sample(mask, mx, my))
+                        }
+                        _ => None,
+                    };
+                    mask_samples.push(msample);
                 }
             }
         }
@@ -1590,10 +1663,19 @@ fn packet_len(client: &DrawClient, pending: &[u8]) -> Result<Option<usize>> {
             let Some(meta) = client.meta(id) else {
                 return Err(DrawError::BadImage(id).message());
             };
-            if r.is_empty() {
+            if r.is_empty()
+                || r.min.x < meta.rect.min.x
+                || r.min.y < meta.rect.min.y
+                || r.max.x > meta.rect.max.x
+                || r.max.y > meta.rect.max.y
+            {
                 return Err(DrawError::BadRect.message());
             }
-            21 + r.dx() as usize * r.dy() as usize * meta.format.bytes_per_pixel()
+            r.width_usize()
+                .checked_mul(r.height_usize())
+                .and_then(|px| px.checked_mul(meta.format.bytes_per_pixel()))
+                .and_then(|bytes| 21usize.checked_add(bytes))
+                .ok_or(DrawError::BadRect.message())?
         }
         b'Y' => {
             if pending.len() < 21 {
@@ -1604,13 +1686,21 @@ fn packet_len(client: &DrawClient, pending: &[u8]) -> Result<Option<usize>> {
             let Some(meta) = client.meta(id) else {
                 return Err(DrawError::BadImage(id).message());
             };
-            if r.is_empty() {
+            if r.is_empty()
+                || r.min.x < meta.rect.min.x
+                || r.min.y < meta.rect.min.y
+                || r.max.x > meta.rect.max.x
+                || r.max.y > meta.rect.max.y
+            {
                 return Err(DrawError::BadRect.message());
             }
-            let bpl = r.dx() as usize * meta.format.bytes_per_pixel();
-            let out_len = bpl * r.dy() as usize;
+            let bpl = r
+                .width_usize()
+                .checked_mul(meta.format.bytes_per_pixel())
+                .ok_or(DrawError::BadRect.message())?;
+            let out_len = bpl.checked_mul(r.height_usize()).ok_or(DrawError::BadRect.message())?;
             match compressed_consumed(&pending[21..], out_len, bpl) {
-                Some(used) => 21 + used,
+                Some(used) => 21usize.checked_add(used).ok_or(DrawError::BadRect.message())?,
                 None => return Ok(None),
             }
         }
@@ -2035,8 +2125,8 @@ pub fn publish_screen(width: u32, height: u32, res: Option<u32>) {
             if let Some(res) = res {
                 device.resize_screen(width, height, res);
             } else {
-                device.width = width.max(1);
-                device.height = height.max(1);
+                device.width = width.clamp(1, MAX_IMAGE_DIM as u32);
+                device.height = height.clamp(1, MAX_IMAGE_DIM as u32);
             }
         }
         None => {
