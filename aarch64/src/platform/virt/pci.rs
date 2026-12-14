@@ -2322,9 +2322,12 @@ struct DesktopGpu<M: RingMem> {
     next_resource: u32,
 }
 
+#[cfg(any(test, dev_gpu))]
+const GPU_EVENT_LOCK_RANK: port::smp::LockRank = port::smp::LockRank::InputIrq;
+
 #[cfg(dev_gpu)]
 static GPU_EVENT_REGS: IrqSpinLock<Option<Regs>> =
-    IrqSpinLock::new("virtio_gpu_events", LockRank::DevTop, None);
+    IrqSpinLock::new("virtio_gpu_events", GPU_EVENT_LOCK_RANK, None);
 
 #[cfg(dev_gpu)]
 fn gpu_display_event_pending() -> bool {
@@ -3567,6 +3570,14 @@ mod cap_extents_tests {
         let mut caps = live_caps();
         caps.device = None;
         assert_eq!(check_cap_extents(&caps, 0x4000), Err("virtio: no device config capability"));
+    }
+
+    #[test]
+    fn gpu_event_regs_lock_rank_is_irq_safe_above_heap_alloc() {
+        // `virtio_input_pending` -> `gpu_display_event_pending` runs from the
+        // EL1 timer IRQ handler (`timer::handle_irq`), so `GPU_EVENT_REGS` must
+        // sit in the IRQ-rank band above process/heap locks rather than `DevTop`.
+        assert!(super::GPU_EVENT_LOCK_RANK > port::smp::LockRank::HeapAlloc);
     }
 }
 
