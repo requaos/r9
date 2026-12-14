@@ -268,6 +268,9 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
         if pid == 0 {
             return Err("devproc: not a numeric process name");
         }
+        if pid > (u64::MAX - 7) / 8 {
+            return Err("devproc: process name overflows");
+        }
         let mut nc = Chan::new(DEV_PROC, dir_qid(pid), 0);
         nc.path = c.path.clone();
         nc.path.push(b'/');
