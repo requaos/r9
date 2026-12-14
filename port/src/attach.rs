@@ -280,6 +280,10 @@ pub fn round_up_page(va: usize) -> usize {
     va.saturating_add(PAGE_SIZE_4K - 1) & !(PAGE_SIZE_4K - 1)
 }
 
+fn checked_round_up_page(va: usize) -> Option<usize> {
+    va.checked_add(PAGE_SIZE_4K - 1).map(|v| v & !(PAGE_SIZE_4K - 1))
+}
+
 /// Whether `[start, end)` meets the range at all.
 pub fn overlaps(range: &VirtRange, start: usize, end: usize) -> bool {
     start < range.0.end && range.0.start < end
@@ -344,10 +348,10 @@ pub fn attach(
     // one — so the span the caller asked for lies whole inside.  (A
     // rounded length added to the rounded base falls short of va + len
     // whenever va is unaligned: the first test run caught it.)
-    let Some(end) = va.checked_add(len) else {
+    let Some(end) = va.checked_add(len).and_then(checked_round_up_page) else {
         return Err(AttachError::BadArg);
     };
-    let len = round_up_page(end) - round_down_page(va);
+    let len = end - round_down_page(va);
     if len == 0 {
         return Err(AttachError::BadArg);
     }
@@ -369,6 +373,9 @@ pub fn attach(
         || attached.iter().any(|seg| meets(seg.base, seg.top))
     {
         return Err(AttachError::Overlap);
+    }
+    if va != 0 && top > ustop {
+        return Err(AttachError::BadArg);
     }
     Ok(AttachedSeg {
         base,
@@ -410,7 +417,7 @@ pub fn span_within(
     len: usize,
 ) -> Result<VirtRange, AttachError> {
     let from = round_down_page(va);
-    let Some(to) = va.checked_add(len).map(round_up_page) else {
+    let Some(to) = va.checked_add(len).and_then(checked_round_up_page) else {
         return Err(AttachError::BadArg);
     };
     if from < base || to > top {
@@ -706,5 +713,36 @@ mod tests {
         assert_eq!(AttachError::BadArg.message(), "bad arg in system call");
         assert_eq!(AttachError::Overlap.message(), "segments overlap");
         assert_eq!(AttachError::NoRoom.message(), "virtual memory exhausted");
+    }
+
+    #[test]
+    fn audit_t2a_page_round_up_overflow_and_ustop_overrun_are_refused() {
+        let near_max_base = usize::MAX & !(K - 1); // 0xffff_ffff_ffff_f000 on 64-bit
+        let two_below = near_max_base - K; // 0xffff_ffff_ffff_e000
+
+        // 1. `va + len == usize::MAX` cannot round up to a page boundary without
+        //    overflowing `usize`; previously `round_up_page` truncated DOWN to
+        //    `near_max_base`, returning a 1-page segment for a 2-page request!
+        assert_eq!(
+            attach(&[], &[], Class::Memory, 0, two_below, 2 * K - 1, usize::MAX),
+            Err(AttachError::BadArg),
+            "end > usize::MAX - (PAGE_SIZE_4K - 1) must be BadArg, never truncated"
+        );
+
+        // 2. Same truncation bug in `span_within`: `va + len == usize::MAX` lies
+        //    past `top = near_max_base` and must return `BadArg`.
+        assert_eq!(
+            span_within(two_below - K, near_max_base, two_below, 2 * K - 1),
+            Err(AttachError::BadArg),
+            "span_within must refuse end > top instead of rounding end down to top"
+        );
+
+        // 3. Non-zero `va` below `ustop` whose rounded `top` exceeds `ustop`
+        //    must be refused even when `images` has no stack range above `ustop`.
+        assert_eq!(
+            attach(&[], &[], Class::Memory, 0, USTOP - K, 2 * K, USTOP),
+            Err(AttachError::BadArg),
+            "segment extending past ustop must be refused"
+        );
     }
 }
