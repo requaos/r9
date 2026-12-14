@@ -623,6 +623,11 @@ impl ExportSession {
         self.msize
     }
 
+    /// The sealed transport session (the re-key seam and the host pins).
+    pub fn session_mut(&mut self) -> &mut Session {
+        &mut self.session
+    }
+
     /// Bind the authenticated peer identity and its capability token.
     #[doc(hidden)]
     pub fn set_peer(&mut self, peer: Option<[u8; 16]>, cap: Option<[u8; 32]>) {
@@ -1481,6 +1486,14 @@ impl ExportSession {
                 .is_some_and(|qid| vfs.volatility(qid) == VolatilityClass::Volatile),
             _ => false,
         };
+        // A whole-page OEXEC read is eligible for the bulk lane: its offset is
+        // page-aligned and it asks for at least one full page.  The exec ingress
+        // opens it with `decrypt_inline = false` and stages the sealed pages.
+        let bulk_read = match &message {
+            Msg::Tread { offset, count, .. } => *offset % crate::chan::PAGE_LEN as u64 == 0
+                && *count >= crate::chan::PAGE_LEN as u32,
+            _ => false,
+        };
         if let Msg::Tcompound { num_ops, op_stream } = &message {
             let (num_completed, status, result_stream) =
                 self.handle_compound(*num_ops, op_stream, vfs);
@@ -1585,7 +1598,15 @@ impl ExportSession {
         if let Some(fid) = clunk_fid {
             self.retire_fid(fid);
         }
-        let body = if read_volatile { msg_body_unpadded(&reply)? } else { msg_body(&reply)? };
+        let bulk_reply = bulk_read
+            && !read_volatile
+            && reply_type == wire::RREAD
+            && matches!(&reply, Msg::Rread { data } if !data.is_empty());
+        let body = if read_volatile {
+            msg_body_unpadded(&reply)?
+        } else {
+            msg_body(&reply)?
+        };
         let cap_token = self.cap_token;
         let exts = reply_volatility(&reply, vfs, &cap_token);
         let reply_handle = match &reply {
@@ -1594,9 +1615,10 @@ impl ExportSession {
             }
             _ => handle,
         };
+        let lane = if bulk_reply { MeshLane::BulkPage } else { MeshLane::Control };
         let frame = self
             .session
-            .seal(reply_type, tag, reply_handle, &exts, &body, now)
+            .seal_lane(lane, reply_type, tag, reply_handle, &exts, &body, now)
             .map_err(|_| MntAuthError::Protocol)?;
         Ok(alloc::vec![frame])
     }
