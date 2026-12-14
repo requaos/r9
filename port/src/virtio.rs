@@ -134,6 +134,9 @@ impl Caps {
     /// accepted).  A truncated or non-terminating list errors loudly, as
     /// does a missing common/notify/ISR triple.
     pub fn parse(cfg: &impl PciCfg) -> Result<Caps> {
+        if cfg.len() <= PCI_OFF_CAP_LIST {
+            return Err("virtio: truncated PCI configuration header");
+        }
         if cfg.read_u8(PCI_OFF_STATUS) & PCI_STATUS_CAP_LIST == 0 {
             return Err("virtio: device presents no capability list");
         }
@@ -1370,8 +1373,7 @@ impl<M: RingMem> GpuQueue<M> {
         }
         // One descriptor a request page plus the response descriptor must
         // fit the table.
-        let needed = request.len() as u16 + 1;
-        if needed > qsize {
+        if request.len().saturating_add(1) > usize::from(qsize) {
             return Err("virtio-gpu: request buffer pages exceed the descriptor table");
         }
         if response_cap < crate::devgpu::CTRL_HDR_LEN as u32 || response_cap as usize > GPU_PAGE {
@@ -1718,6 +1720,13 @@ impl<M: RingMem, D: GpuDma> VirtioGpuBackend<M, D> {
         if self.width == 0 || self.height == 0 {
             return Err("virtio-gpu: no scanout size");
         }
+        let valid_dma = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .is_some_and(|need| need <= self.dma.len());
+        if !valid_dma {
+            return Err("virtio-gpu: scanout dimensions exceed DMA buffer");
+        }
         let res = 1u32;
         let (width, height) = (self.width, self.height);
         let entries = self.dma.entries().to_vec();
@@ -1780,7 +1789,17 @@ impl<M: RingMem, D: GpuDma> crate::devgpu::GpuBackend for VirtioGpuBackend<M, D>
         if w == 0 || h == 0 {
             return Ok(());
         }
-        let stride = self.width as usize * 4;
+        let stride = (self.width as usize)
+            .checked_mul(4)
+            .ok_or("virtio-gpu: scanout stride overflows")?;
+        let needed = (h as usize)
+            .checked_sub(1)
+            .and_then(|last_y| last_y.checked_mul(stride))
+            .and_then(|off| off.checked_add((w as usize).checked_mul(4)?))
+            .ok_or("virtio-gpu: scanout flush bounds overflow")?;
+        if needed > self.dma.len() {
+            return Err("virtio-gpu: scanout flush exceeds DMA buffer");
+        }
         let mut row = alloc::vec![0u8; w as usize * 4];
         for y in 0..h {
             for x in 0..w {
@@ -2495,6 +2514,7 @@ impl<M: RingMem> ConsoleQueues<M> {
         };
         let used = used?;
         if used.len as usize > out.len() {
+            let _ = queue.post(used.slot as usize, queue.buffer_cap(), notify);
             return Err("virtio-console: control message exceeds the receive buffer");
         }
         queue.read_buffer(used.slot as usize, out, used.len);
@@ -2550,6 +2570,7 @@ pub struct VirtioConsoleBackend<M: RingMem> {
     notify: M,
     features: u64,
     synthetic: alloc::collections::VecDeque<Vec<u8>>,
+    rx_pending: [alloc::collections::VecDeque<u8>; crate::devvirtioport::MAX_VIRTIO_PORTS],
 }
 
 impl<M: RingMem> VirtioConsoleBackend<M> {
@@ -2577,7 +2598,13 @@ impl<M: RingMem> VirtioConsoleBackend<M> {
                 crate::devvirtioport::CC_ALIAS_NAME.as_bytes(),
             ));
         }
-        VirtioConsoleBackend { queues, notify, features, synthetic }
+        VirtioConsoleBackend {
+            queues,
+            notify,
+            features,
+            synthetic,
+            rx_pending: core::array::from_fn(|_| alloc::collections::VecDeque::new()),
+        }
     }
 
     /// The negotiated feature bits.
@@ -2614,7 +2641,34 @@ impl<M: RingMem> crate::devvirtioport::VirtioPortBackend for VirtioConsoleBacken
     }
 
     fn read_port(&mut self, port_id: u32, buf: &mut [u8]) -> Result<usize> {
-        self.queues.read_port(port_id, buf, &self.notify)
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let idx = port_id as usize;
+        if idx >= self.rx_pending.len() {
+            return Err("virtio-console: no such port queue");
+        }
+        if !self.rx_pending[idx].is_empty() {
+            let n = core::cmp::min(buf.len(), self.rx_pending[idx].len());
+            for (slot, byte) in buf[..n].iter_mut().zip(self.rx_pending[idx].drain(..n)) {
+                *slot = byte;
+            }
+            return Ok(n);
+        }
+        if buf.len() >= CONSOLE_PORT_BUF as usize {
+            return self.queues.read_port(port_id, buf, &self.notify);
+        }
+        let mut stage = [0u8; CONSOLE_PORT_BUF as usize];
+        let total = self.queues.read_port(port_id, &mut stage, &self.notify)?;
+        if total == 0 {
+            return Ok(0);
+        }
+        let take = core::cmp::min(buf.len(), total);
+        buf[..take].copy_from_slice(&stage[..take]);
+        if take < total {
+            self.rx_pending[idx].extend(&stage[take..total]);
+        }
+        Ok(take)
     }
 
     fn recv_control(&mut self, buf: &mut [u8]) -> Result<Option<usize>> {
@@ -3333,7 +3387,8 @@ impl<M: RingMem> SoundPcmQueue<M> {
         let data_len = self.posted_len[slot];
         // Devices report either the status record alone or the data and
         // the status; both are the same chain.
-        if len != SOUND_PCM_STATUS_LEN as u32 && len != data_len + SOUND_PCM_STATUS_LEN as u32 {
+        let status_len = SOUND_PCM_STATUS_LEN as u32;
+        if len != status_len && data_len.checked_add(status_len) != Some(len) {
             return Some(Err("virtio-sound: PCM used-ring length is not the status chain"));
         }
         let spec = &self.slots[slot];
@@ -3517,6 +3572,9 @@ impl<M: RingMem> SoundQueues<M> {
 
     /// Post one capture buffer on the RX queue and poll it to completion.
     pub fn capture(&mut self, buf: &mut [u8]) -> Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         if let Some(done) = self.rx.reap() {
             done?;
         }

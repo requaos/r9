@@ -38,8 +38,8 @@ fn bytes_to_u32_as_u64(bytes: &[u8]) -> Option<u64> {
     Some(u32::from_be_bytes(init_bytes.try_into().unwrap()).into())
 }
 
-fn align4(n: usize) -> usize {
-    n + (0usize.wrapping_sub(n) & 3)
+fn checked_align4(n: usize) -> Option<usize> {
+    n.checked_add(3).map(|v| v & !3)
 }
 
 /// DeviceTree is the class entrypoint to the Devicetree operations.
@@ -376,7 +376,7 @@ impl<'a> DeviceTree<'a> {
         let child_intr_cells = self.node_interrupt_cells(node)?;
         // The parent half of the stride comes from the FIRST tuple's
         // phandle (all 16 committed entries share the GIC parent).
-        let phandle_off = (child_addr_cells + child_intr_cells) * 4;
+        let phandle_off = child_addr_cells.checked_add(child_intr_cells)?.checked_mul(4)?;
         let parent_phandle = value.get(phandle_off..).and_then(bytes_to_u32)?;
         let parent = self.find_phandle(parent_phandle)?;
         let parent_addr_cells = self
@@ -527,6 +527,9 @@ impl<'a> DeviceTree<'a> {
                     i += ctx.total_len;
                 }
                 Some(FdtToken::EndNode(ctx)) => {
+                    if depth <= node_depth {
+                        return None;
+                    }
                     depth -= 1;
                     if depth == node_depth {
                         return begin_node_ctx.map(|begin_ctx| Node {
@@ -542,10 +545,10 @@ impl<'a> DeviceTree<'a> {
                 Some(FdtToken::Prop(ctx)) => {
                     i += ctx.total_len;
                 }
-                Some(FdtToken::Nop(ctx) | FdtToken::End(ctx)) => {
+                Some(FdtToken::Nop(ctx)) => {
                     i += ctx.total_len;
                 }
-                None => return None, // Shouldn't get here normally, so just None
+                Some(FdtToken::End) | None => return None,
             }
         }
         // Node returned at FDT_END_NODE
@@ -583,6 +586,9 @@ impl<'a> DeviceTree<'a> {
                         }
 
                         FdtToken::EndNode(ctx) => {
+                            if depth == 0 {
+                                return None;
+                            }
                             if begin_node_ctx.is_some() && (depth - 1) == node_depth {
                                 // Reset i for the next node iteration
                                 i = next_token_start;
@@ -602,9 +608,10 @@ impl<'a> DeviceTree<'a> {
                         FdtToken::Prop(ctx) => {
                             i += ctx.total_len;
                         }
-                        FdtToken::Nop(ctx) | FdtToken::End(ctx) => {
+                        FdtToken::Nop(ctx) => {
                             i += ctx.total_len;
                         }
+                        FdtToken::End => return None,
                     }
                 } else {
                     return None;
@@ -647,36 +654,41 @@ impl<'a> DeviceTree<'a> {
     }
 
     fn parse_token(structs: &[u8], i: usize) -> Option<FdtToken> {
-        let token = structs.get(i..).and_then(bytes_to_u32);
+        let token = structs.get(i..).and_then(bytes_to_u32)?;
+        let rem = structs.len().checked_sub(i)?;
 
         match token {
-            Some(0x1) => {
-                // Null terminated string follow token
-                let str_size = structs
-                    .get((i + 4)..)
-                    .and_then(|bs| bs.iter().position(|&b| b == 0))
-                    .map(|sz| align4(sz + 1))
-                    .unwrap_or(0);
-                Some(FdtToken::BeginNode(FdtBeginNodeContext {
-                    start: i,
-                    name_start: i + 4,
-                    total_len: 4 + str_size,
-                }))
+            0x1 => {
+                // Null terminated string follows token
+                let name_start = i.checked_add(4)?;
+                let sz = structs.get(name_start..)?.iter().position(|&b| b == 0)?;
+                let str_size = checked_align4(sz.checked_add(1)?)?;
+                let total_len = 4usize.checked_add(str_size)?;
+                if total_len > rem {
+                    return None;
+                }
+                Some(FdtToken::BeginNode(FdtBeginNodeContext { start: i, name_start, total_len }))
             }
-            Some(0x2) => Some(FdtToken::EndNode(FdtTokenContext { start: i, total_len: 4 })),
-            Some(0x3) => {
-                let len = structs.get((i + 4)..).and_then(bytes_to_u32).unwrap_or(0);
-                let nameoff = structs.get((i + 8)..).and_then(bytes_to_u32).unwrap_or(0);
+            0x2 => (rem >= 4).then_some(FdtToken::EndNode(FdtTokenContext { start: i, total_len: 4 })),
+            0x3 => {
+                let len = structs.get(i.checked_add(4)?..).and_then(bytes_to_u32)? as usize;
+                let nameoff = structs.get(i.checked_add(8)?..).and_then(bytes_to_u32)? as usize;
+                let value_start = i.checked_add(12)?;
+                let aligned = checked_align4(len)?;
+                let total_len = 12usize.checked_add(aligned)?;
+                if total_len > rem {
+                    return None;
+                }
                 Some(FdtToken::Prop(FdtPropContext {
                     start: i,
-                    name_start: nameoff as usize,
-                    value_start: i + 12,
-                    value_len: len as usize,
-                    total_len: 12 + align4(len as usize),
+                    name_start: nameoff,
+                    value_start,
+                    value_len: len,
+                    total_len,
                 }))
             }
-            Some(0x4) => Some(FdtToken::Nop(FdtTokenContext { start: i, total_len: 4 })),
-            Some(0x9) => Some(FdtToken::End(FdtTokenContext { start: i, total_len: 4 })),
+            0x4 => (rem >= 4).then_some(FdtToken::Nop(FdtTokenContext { start: i, total_len: 4 })),
+            0x9 => (rem >= 4).then_some(FdtToken::End),
             _ => None,
         }
     }
@@ -719,13 +731,28 @@ impl FdtHeader {
             })
         }
 
-        let len = data.len() as u32;
-        new_header(data)
-            .ok_or(ParseError::InvalidHeader)
-            .and_then(|h| (h.magic == 0xd00dfeed).then_some(h).ok_or(ParseError::InvalidMagic))
-            .and_then(|h| {
-                (len == h.totalsize || ignore_size).then_some(h).ok_or(ParseError::BufferTooSmall)
-            })
+        let h = new_header(data).ok_or(ParseError::InvalidHeader)?;
+        if h.magic != 0xd00dfeed {
+            return Err(ParseError::InvalidMagic);
+        }
+        let total = h.totalsize as usize;
+        if total < FDT_HEADER_SIZE {
+            return Err(ParseError::InvalidHeader);
+        }
+        if !ignore_size && data.len() != total {
+            return Err(ParseError::BufferTooSmall);
+        }
+        let struct_ok = (h.off_dt_struct as usize)
+            .checked_add(h.size_dt_struct as usize)
+            .is_some_and(|end| end <= total);
+        let strings_ok = (h.off_dt_strings as usize)
+            .checked_add(h.size_dt_strings as usize)
+            .is_some_and(|end| end <= total);
+        let rsv_ok = (h.off_mem_rsvmap as usize) <= total;
+        if !struct_ok || !strings_ok || !rsv_ok {
+            return Err(ParseError::InvalidHeader);
+        }
+        Ok(h)
     }
 }
 
@@ -737,7 +764,7 @@ enum FdtToken {
     EndNode(FdtTokenContext),       // End of current node
     Prop(FdtPropContext),           // New property in current node
     Nop(FdtTokenContext),           // To be ignored
-    End(FdtTokenContext),           // End of FDT structure
+    End,                            // End of FDT structure
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -809,7 +836,7 @@ impl RegBlock {
     }
 
     pub fn with_offset(self, offset: u64) -> RegBlock {
-        RegBlock { addr: self.addr + offset, len: self.len }
+        RegBlock { addr: self.addr.saturating_add(offset), len: self.len }
     }
 }
 
@@ -847,8 +874,11 @@ impl Range {
         match self {
             Range::Identity => Some(r),
             Range::Translated(map) => {
-                if r.addr >= map.child_bus_addr && r.addr < map.child_bus_addr + map.len {
-                    let addr = r.addr - map.child_bus_addr + map.parent_bus_addr;
+                let _ = map.child_bus_addr.checked_add(map.len)?;
+                let _ = map.parent_bus_addr.checked_add(map.len)?;
+                let off = r.addr.checked_sub(map.child_bus_addr)?;
+                if off < map.len {
+                    let addr = map.parent_bus_addr.checked_add(off)?;
                     return Some(RegBlock { addr, len: r.len });
                 }
                 None
@@ -883,8 +913,13 @@ fn decode_interrupt_map(
     parent_addr_cells: usize,
     parent_intr_cells: usize,
 ) -> impl Iterator<Item = PciIrqMap> + '_ {
-    let stride =
-        (child_addr_cells + child_intr_cells + 1 + parent_addr_cells + parent_intr_cells) * 4;
+    let stride = child_addr_cells
+        .checked_add(child_intr_cells)
+        .and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_add(parent_addr_cells))
+        .and_then(|n| n.checked_add(parent_intr_cells))
+        .and_then(|n| n.checked_mul(4))
+        .unwrap_or(0);
     let mut i = 0usize;
     core::iter::from_fn(move || {
         if stride == 0 {
