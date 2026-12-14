@@ -422,16 +422,21 @@ impl ExportVfs for SimpleVfs {
         if start >= bytes.len() {
             return Ok(Vec::new());
         }
-        let end = (start + count as usize).min(bytes.len());
+        let end = start.saturating_add(count as usize).min(bytes.len());
         Ok(bytes[start..end].to_vec())
     }
     fn write(&mut self, qid: &Qid, offset: u64, data: &[u8]) -> core::result::Result<u32, &'static str> {
+        const MAX_SIMPLE_FILE_BYTES: usize = 64 * 1024 * 1024;
         let (_, bytes) = self.entries.values_mut().find(|(q, _)| q.path == qid.path).ok_or("exportfs: no such file")?;
         let start = usize::try_from(offset).map_err(|_| "exportfs: offset")?;
-        if start + data.len() > bytes.len() {
-            bytes.resize(start + data.len(), 0);
+        let end = start.checked_add(data.len()).ok_or("exportfs: offset")?;
+        if end > MAX_SIMPLE_FILE_BYTES {
+            return Err("exportfs: offset");
         }
-        bytes[start..start + data.len()].copy_from_slice(data);
+        if end > bytes.len() {
+            bytes.resize(end, 0);
+        }
+        bytes[start..end].copy_from_slice(data);
         Ok(data.len() as u32)
     }
     fn create(&mut self, from: &Qid, name: &[u8], _mode: u8) -> core::result::Result<Qid, &'static str> {
@@ -1545,17 +1550,26 @@ impl ExportSession {
         };
         let (reply_type, reply) = match dispatch_base(message, &mut self.fids, vfs, self.msize) {
             Ok(pair) => pair,
-            Err(ename) => return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]),
+            Err(ename) => {
+                // Per 9P2000 remove(5), Tremove clunks the fid even when removing
+                // the underlying file fails; release any held lease and retire
+                // fid_meta so handle generations and lease pins stay balanced.
+                if let FidAction::Remove { fid } = action
+                    && !self.fids.contains_key(&fid)
+                {
+                    if let (Some(lease), Some((qid, owner))) = (&self.lease, lease_clunk) {
+                        let _ = lease.release(qid.path, owner);
+                    }
+                    self.retire_fid(fid);
+                }
+                return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]);
+            }
         };
-        self.apply_fid_action(action);
-        if let Some(fid) = sync_target {
-            self.sync_fid(fid, vfs);
-        }
-        if let Some(lease) = self.lease.clone()
+        let pending_lease = if let Some(lease) = self.lease.clone()
             && let Some((fid, mode)) = lease_open
             && let Some(qid) = self.fids.get(&fid).copied()
         {
-            let write = mode & crate::dat::OWRITE as u8 != 0;
+            let write = open_perms(mode).contains(PermMask::WRITE);
             let generation = if write {
                 match lease.request_write(qid.path, self.client_id, now) {
                     Ok(Some(wait)) => match lease.wait(&wait, &self.lease_now) {
@@ -1590,7 +1604,16 @@ impl ExportSession {
             } else {
                 ReclaimLeaseMode::SharedRead
             };
-            self.record_lease(fid, qid.path, lease_mode, generation, self.client_id);
+            Some((fid, qid.path, lease_mode, generation))
+        } else {
+            None
+        };
+        self.apply_fid_action(action);
+        if let Some(fid) = sync_target {
+            self.sync_fid(fid, vfs);
+        }
+        if let Some((fid, qid_path, lease_mode, generation)) = pending_lease {
+            self.record_lease(fid, qid_path, lease_mode, generation, self.client_id);
         }
         if let (Some(lease), Some((qid, owner))) = (&self.lease, lease_clunk) {
             let _ = lease.release(qid.path, owner);

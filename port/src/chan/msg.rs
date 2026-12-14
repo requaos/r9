@@ -942,9 +942,6 @@ fn take_data(cur: &mut Cur<'_>) -> crate::Result<Vec<u8>> {
 /// padding bound is derived from it instead of the last nonzero byte.
 fn take_stream_tail(cur: &mut Cur<'_>, count: usize) -> crate::Result<Vec<u8>> {
     let data = cur.rest();
-    if !data.len().is_multiple_of(PAGE_LEN) {
-        return Err("chan: stream data area is not a whole number of pages");
-    }
     if data.is_empty() {
         // A read request carries no payload; `count` is the requested length.
         return Ok(Vec::new());
@@ -952,6 +949,9 @@ fn take_stream_tail(cur: &mut Cur<'_>, count: usize) -> crate::Result<Vec<u8>> {
     if data.len() == count {
         // The volatile/small-body form: count bytes, no page padding.
         return Ok(data.to_vec());
+    }
+    if !data.len().is_multiple_of(PAGE_LEN) {
+        return Err("chan: stream data area is not a whole number of pages");
     }
     if count > data.len() {
         return Err("chan: stream count exceeds the data area");
