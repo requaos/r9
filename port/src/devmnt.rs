@@ -640,6 +640,8 @@ pub trait SealedTransport: Send + Sync {
         first_vpage: usize,
         pager: Arc<dyn BulkPagePager>,
     ) -> Result<Arc<SealedReadDone>>;
+    /// Cancel an uncompleted `begin_sealed_read` registration on RPC failure.
+    fn cancel_sealed_read(&self, _tag: u16) {}
     /// The mount id and current receive generation/keys for a new pager.
     fn bulkpage_mount(&self) -> Option<(u16, u32, [LaneKeys; MeshLane::COUNT])>;
 }
@@ -1285,7 +1287,10 @@ impl Mnt {
         pw64(&mut body, file_off);
         pw32(&mut body, STREAM_CHUNK as u32);
         let msg = tmsg(TREAD, tag, &body);
-        let _ = self.transact_raw_quiet(&msg, tag)?;
+        if let Err(e) = self.transact_raw_quiet(&msg, tag) {
+            transport.cancel_sealed_read(tag);
+            return Err(e);
+        }
         match done.take() {
             Some(Ok(staged)) => Ok(staged),
             Some(Err(e)) => Err(e),
