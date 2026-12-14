@@ -200,6 +200,12 @@ impl VdeskManager {
         }
     }
 
+    /// Update the physical screen dimensions after a host display resize.
+    pub fn set_screen_size(&mut self, physical_w: u32, physical_h: u32) {
+        self.physical_w = physical_w.max(1);
+        self.physical_h = physical_h.max(1);
+    }
+
     /// The version bumped by every observable change.
     pub fn qid_vers(&self) -> u64 {
         self.qid_vers

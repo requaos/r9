@@ -239,6 +239,18 @@ impl WindowManager {
         self.screen
     }
 
+    /// Resize the managed screen and re-clamp every window into the work area.
+    pub fn resize_screen(&mut self, screen: Rectangle) {
+        self.screen = screen.canonical();
+        self.vdesk.set_screen_size(self.screen.dx().max(1) as u32, self.screen.dy().max(1) as u32);
+        let ids: Vec<WinId> = self.windows.keys().copied().collect();
+        for id in ids {
+            if let Some(rect) = self.windows.get(&id).map(|w| w.rect) {
+                self.set_geometry(id, rect);
+            }
+        }
+    }
+
     /// The windows, by id.
     pub fn windows(&self) -> &BTreeMap<WinId, Window> {
         &self.windows
