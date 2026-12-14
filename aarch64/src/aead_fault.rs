@@ -84,6 +84,8 @@ unsafe fn commit_locked(
             "eor v3.16b, v3.16b, v3.16b",
             "eor v4.16b, v4.16b, v4.16b",
             "eor v5.16b, v5.16b, v5.16b",
+            out("v0") _, out("v1") _, out("v2") _,
+            out("v3") _, out("v4") _, out("v5") _,
             options(nostack)
         );
     }
@@ -106,6 +108,14 @@ pub unsafe fn commit_page(
     });
 }
 
+/// Extract `(dline, iline)` byte strides from `CTR_EL0` (`DminLine` at
+/// bits `[19:16]`, `IminLine` at bits `[3:0]`).
+fn ctr_cache_line_sizes(ctr: u64) -> (usize, usize) {
+    let dline = 4usize << ((ctr >> 16) & 0xf);
+    let iline = 4usize << (ctr & 0xf);
+    (dline, iline)
+}
+
 /// Clean the data cache and invalidate the instruction cache for
 /// `[va, va + len)` after a text page was written through the kernel alias.
 pub fn sync_icache_user(va: usize, len: usize) {
@@ -117,8 +127,7 @@ pub fn sync_icache_user(va: usize, len: usize) {
     unsafe {
         core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
     }
-    let dline = 4usize << (ctr & 0xf);
-    let iline = 4usize << ((ctr >> 16) & 0xf);
+    let (dline, iline) = ctr_cache_line_sizes(ctr);
     let end = va.saturating_add(len);
     let mut addr = va & !(dline - 1);
     while addr < end {
@@ -127,7 +136,8 @@ pub fn sync_icache_user(va: usize, len: usize) {
         unsafe {
             core::arch::asm!("dc cvau, {}", in(reg) addr, options(nostack, preserves_flags));
         }
-        addr += dline;
+        let Some(next) = addr.checked_add(dline) else { break };
+        addr = next;
     }
     // SAFETY: barriers only.
     unsafe {
@@ -139,7 +149,8 @@ pub fn sync_icache_user(va: usize, len: usize) {
         unsafe {
             core::arch::asm!("ic ivau, {}", in(reg) addr, options(nostack, preserves_flags));
         }
-        addr += iline;
+        let Some(next) = addr.checked_add(iline) else { break };
+        addr = next;
     }
     // SAFETY: the completion barriers and context synchronization event.
     unsafe {
@@ -236,5 +247,30 @@ mod tests {
         assert_eq!(dst.0, src.0, "hot_line 63 is the last line");
     }
 
+    #[test]
+    fn ctr_el0_extracts_dminline_from_bits_19_16_and_iminline_from_bits_3_0() {
+        // Asymmetric cache lines (Apple M-series / HVF shape): IminLine = 5
+        // (128 B = 4 << 5) in bits [3:0], DminLine = 4 (64 B = 4 << 4) in
+        // bits [19:16].  Swapping the fields steps DC CVAU by 128 B and skips
+        // every odd 64 B data cache line.
+        let ctr = (4u64 << 16) | 5u64;
+        assert_eq!(ctr_cache_line_sizes(ctr), (64, 128));
+    }
 
+    #[test]
+    fn commit_locked_preserves_live_simd_state_outside_declared_clobbers() {
+        let src = pattern();
+        let mut dst = Aligned([0u8; PAGE_SIZE_4K]);
+        // Keep six 128-bit values live across commit_locked so the compiler
+        // must spill/allocate around v0..v5 rather than seeing them silently
+        // zeroed by undeclared EOR clobbers.
+        let a = core::hint::black_box(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10u128);
+        let b = core::hint::black_box(0x1112_1314_1516_1718_191a_1b1c_1d1e_1f20u128);
+        let c = core::hint::black_box(0x2122_2324_2526_2728_292a_2b2c_2d2e_2f30u128);
+        // SAFETY: `dst` is a live, 4 KiB-aligned writable array owned by this
+        // test and no other thread touches it.
+        unsafe { commit_locked(dst.0.as_mut_ptr(), &src.0, 0) };
+        assert_eq!(dst.0, src.0);
+        assert_eq!(a ^ b ^ c, 0x3132_3334_3536_3738_393a_3b3c_3d3e_3f00u128);
+    }
 }
