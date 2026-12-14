@@ -88,11 +88,11 @@ impl Rect {
     }
 
     pub const fn dx(&self) -> i32 {
-        self.max.x - self.min.x
+        self.max.x.saturating_sub(self.min.x)
     }
 
     pub const fn dy(&self) -> i32 {
-        self.max.y - self.min.y
+        self.max.y.saturating_sub(self.min.y)
     }
 
     pub const fn is_empty(&self) -> bool {
@@ -334,10 +334,19 @@ impl DevDrawServer {
         let rect = rect_at(packet, 19)?;
         let clipr = rect_at(packet, 35)?;
         let color = u32::from_le_bytes(packet[47..51].try_into().expect("4"));
-        if rect.is_empty() {
+        let (format, order) = PixelFormat::from_wire_chan(chan);
+        if rect.is_empty() || rect.dx() > 16_384 || rect.dy() > 16_384 {
             return Err(DrawError::BadRect);
         }
-        let (format, order) = PixelFormat::from_wire_chan(chan);
+        let Some(num_bytes) = (rect.dx() as usize)
+            .checked_mul(rect.dy() as usize)
+            .and_then(|px| px.checked_mul(format.bytes_per_pixel()))
+        else {
+            return Err(DrawError::BadRect);
+        };
+        if num_bytes > 256 * 1024 * 1024 {
+            return Err(DrawError::BadRect);
+        }
         let id = if id == 0 { self.next_id } else { id };
         self.next_id = self.next_id.max(id.saturating_add(1));
         self.images.insert(id, DrawImage::new(id, format, order, repl, rect, clipr, color));
@@ -353,8 +362,16 @@ impl DevDrawServer {
         let image = self.images.get_mut(&id).ok_or(DrawError::BadImage(id))?;
         let Some(area) = image.rect.intersect(r) else { return Ok(()) };
         let bpp = image.order.wire_bpp();
-        let need = (r.dx().max(0) * r.dy().max(0)) as usize * bpp;
-        if packet.len() != 21 + need {
+        let Some(need) = (r.dx().max(0) as usize)
+            .checked_mul(r.dy().max(0) as usize)
+            .and_then(|px| px.checked_mul(bpp))
+        else {
+            return Err(DrawError::BadRect);
+        };
+        let Some(expected_len) = 21usize.checked_add(need) else {
+            return Err(DrawError::Truncated);
+        };
+        if packet.len() != expected_len {
             return Err(DrawError::Truncated);
         }
         let src = &packet[21..];
@@ -483,18 +500,18 @@ impl DevDrawServer {
         let dx = image.rect.dx();
         let dy = image.rect.dy();
         image.rect.min = min;
-        image.rect.max = Point::new(min.x + dx, min.y + dy);
+        image.rect.max = Point::new(min.x.saturating_add(dx), min.y.saturating_add(dy));
         image.origin = scr;
         Ok(())
     }
 }
 
 fn sample_x(image: &DrawImage, p0: i32, x: i32, r_min_x: i32) -> i32 {
-    if image.repl { image.rect.min.x } else { p0 + (x - r_min_x) }
+    if image.repl { image.rect.min.x } else { p0.saturating_add(x.saturating_sub(r_min_x)) }
 }
 
 fn sample_y(image: &DrawImage, p0: i32, y: i32, r_min_y: i32) -> i32 {
-    if image.repl { image.rect.min.y } else { p0 + (y - r_min_y) }
+    if image.repl { image.rect.min.y } else { p0.saturating_add(y.saturating_sub(r_min_y)) }
 }
 
 fn rect_at(packet: &[u8], offset: usize) -> Result<Rect, DrawError> {
@@ -643,6 +660,16 @@ mod tests {
         assert_eq!(server.apply(b"q"), Err(DrawError::Unsupported(b'q')));
         assert_eq!(server.apply(&[b'f', 1, 0, 0, 0]), Err(DrawError::BadImage(1)));
         assert_eq!(server.apply(b"b"), Err(DrawError::Truncated));
+
+        // Test oversize allocation rejection
+        let mut b = vec![0u8; 51];
+        b[0] = b'b';
+        b[1..5].copy_from_slice(&2u32.to_le_bytes());
+        b[19..23].copy_from_slice(&0i32.to_le_bytes());
+        b[23..27].copy_from_slice(&0i32.to_le_bytes());
+        b[27..31].copy_from_slice(&100_000i32.to_le_bytes()); // width > 16384
+        b[31..35].copy_from_slice(&100_000i32.to_le_bytes());
+        assert_eq!(server.apply(&b), Err(DrawError::BadRect));
     }
 
     struct Recorder {

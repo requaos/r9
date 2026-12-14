@@ -343,6 +343,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         /// must be a live local `android.view.Surface` reference.  The call
         /// retains its own `ANativeWindow` reference.
         pub unsafe fn from_surface(env: *mut c_void, surface: *mut c_void) -> Option<Self> {
+            if env.is_null() || surface.is_null() {
+                return None;
+            }
             // SAFETY: the caller guarantees both pointers are live JNI values;
             // the returned pointer is an owned refcounted reference.
             let ptr = unsafe { ANativeWindow_fromSurface(env, surface) };
