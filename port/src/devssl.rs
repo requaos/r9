@@ -397,6 +397,15 @@ pub(crate) fn test_fd_put(fd: u64, c: Chan) {
     TEST_FDS.lock(&node).push((fd, c));
 }
 
+#[cfg(test)]
+pub(crate) fn test_set_mid(conv: usize, mid: u32) {
+    let arc = conv_arc(conv).expect("conv exists");
+    let mut indir = claim_in(&arc).expect("claim in");
+    let mut outdir = claim_out(&arc).expect("claim out");
+    indir.way.mid = mid;
+    outdir.way.mid = mid;
+}
+
 /// attach: the `#D` root dir chan (donor sslattach — qid Qtopdir).
 pub fn attach() -> Chan {
     let mut c = Chan::new(DEV_SSL, Qid { path: qid(0, QTOPDIR), vers: 0, typ: QTDIR }, 0);
@@ -557,7 +566,7 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
 /// later rpc of the mounted session (the measured post-mount walk
 /// failures: /mnt/term/dev/cpunote + /mnt/term/dev/cons).
 pub(crate) fn ref_open(qid_path: u64) {
-    if !matches!(typ_of(qid_path), QCTL | QDATA) {
+    if !matches!(typ_of(qid_path), QCTL | QDATA | QSECRETIN | QSECRETOUT) {
         return;
     }
     let conv = conv_of(qid_path);
@@ -728,7 +737,8 @@ fn sslbread(dir: &mut InDir, p: &AlgParams) -> Result<()> {
             (len, pad, 3)
         }
     };
-    ensure(dir.io.as_mut().unwrap(), &mut dir.unprocessed, toconsume + len)?;
+    let io = dir.io.as_mut().ok_or("inappropriate use of fd")?;
+    ensure(io, &mut dir.unprocessed, toconsume + len)?;
     dir.unprocessed.drain(..toconsume);
     let mut body: Vec<u8> = dir.unprocessed.drain(..len).collect();
     let mut plen = len;
@@ -760,7 +770,7 @@ fn sslbread(dir: &mut InDir, p: &AlgParams) -> Result<()> {
         body.truncate(plen - pad);
     }
     dir.processed = body;
-    dir.way.mid += 1;
+    dir.way.mid = dir.way.mid.wrapping_add(1);
     Ok(())
 }
 
@@ -795,7 +805,7 @@ fn sslput_record(dir: &mut OutDir, p: &AlgParams, chunk: &[u8]) -> Result<()> {
     }
     let io = dir.io.as_mut().ok_or("inappropriate use of fd")?;
     io_write(io, &rec)?;
-    dir.way.mid += 1;
+    dir.way.mid = dir.way.mid.wrapping_add(1);
     Ok(())
 }
 
@@ -824,7 +834,32 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
             }
             Ok(buf.len() as u64)
         }
-        QSECRETIN | QSECRETOUT | QCTL => {
+        QSECRETIN | QSECRETOUT => {
+            if buf.is_empty() {
+                return Err("bad arg in system call");
+            }
+            if buf.len() > MAXDMSG {
+                return Err("arg too long");
+            }
+            let arc = conv_arc(conv)?;
+            let mut indir = claim_in(&arc)?;
+            let mut outdir = claim_out(&arc)?;
+            let node = LockNode::new();
+            let d = arc.shared.lock(&node);
+            if typ_of(c.qid.path) == QSECRETIN {
+                indir.way.secret = buf.to_vec();
+                if d.encryptalg == RC4ALG {
+                    indir.way.rc4 = Some(rc4::setup_rc4_state(&indir.way.secret));
+                }
+            } else {
+                outdir.way.secret = buf.to_vec();
+                if d.encryptalg == RC4ALG {
+                    outdir.way.rc4 = Some(rc4::setup_rc4_state(&outdir.way.secret));
+                }
+            }
+            Ok(buf.len() as u64)
+        }
+        QCTL => {
             let arc = conv_arc(conv)?;
             // The donor's ctl-path locks (in.ctlq THEN out.q), taken
             // in that order; mutations hold BOTH, so a direction

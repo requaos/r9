@@ -326,3 +326,139 @@ fn registry_level_name_resolution_of_the_d_walk() {
     let n = devssl::read(&mut ctl, &mut buf, 0).expect("ctl read") as usize;
     assert_eq!(&buf[..n], b"0", "the fresh conv's decimal id");
 }
+
+#[test]
+fn audit_t2a_secretin_secretout_dup_preserves_conv_refcount() {
+    let _g = ready();
+    let (e0, e1) = pipe_pair();
+    devssl::test_fd_put(7, e0);
+    devssl::test_fd_put(8, e1);
+    let (mut ctl_a, mut data_a, id_a) = new_conv();
+    let (mut ctl_b, mut data_b, _) = new_conv();
+    arm(&mut ctl_a, 7, Some(FC), Some(FS), b"rc4_256 sha1");
+    arm(&mut ctl_b, 8, Some(FS), Some(FC), b"rc4_256 sha1");
+
+    // Walk and open secretin + secretout on conv A, dup() both (as fork/dup
+    // does), then close all 4 secret file handles while ctl_a and data_a
+    // remain open.
+    let root = devssl::attach();
+    let ssl = devssl::walk(&root, b"ssl").expect("walk ssl");
+    let convdir = devssl::walk(&ssl, format!("{id_a}").as_bytes()).expect("walk conv");
+    let sin_w = devssl::walk(&convdir, b"secretin").expect("walk secretin");
+    let sout_w = devssl::walk(&convdir, b"secretout").expect("walk secretout");
+    let sin = namec::open_chan(&sin_w, crate::dat::OWRITE).expect("open secretin");
+    let sout = namec::open_chan(&sout_w, crate::dat::OWRITE).expect("open secretout");
+    let sin_dup = sin.dup();
+    let sout_dup = sout.dup();
+
+    namec::close_chan(&sin);
+    namec::close_chan(&sin_dup);
+    namec::close_chan(&sout);
+    namec::close_chan(&sout_dup);
+
+    // Conv A must still be alive because ctl_a and data_a are still open!
+    assert_eq!(devssl::write(&mut data_a, b"still-live"), Ok(10));
+    let mut got = [0u8; 32];
+    let n = devssl::read(&mut data_b, &mut got, u64::MAX).expect("peer read") as usize;
+    assert_eq!(&got[..n], b"still-live");
+
+    namec::close_chan(&ctl_a);
+    namec::close_chan(&data_a);
+    namec::close_chan(&ctl_b);
+    namec::close_chan(&data_b);
+}
+
+#[test]
+fn audit_t2a_raw_secretin_and_secretout_file_writes_round_trip() {
+    let _g = ready();
+    let (e0, e1) = pipe_pair();
+    devssl::test_fd_put(7, e0);
+    devssl::test_fd_put(8, e1);
+    let (mut ctl_a, mut data_a, id_a) = new_conv();
+    let (mut ctl_b, mut data_b, id_b) = new_conv();
+
+    devssl::write(&mut ctl_a, b"fd 7").expect("fd 7");
+    devssl::write(&mut ctl_b, b"fd 8").expect("fd 8");
+
+    let root = devssl::attach();
+    let ssl = devssl::walk(&root, b"ssl").expect("walk ssl");
+    let dir_a = devssl::walk(&ssl, format!("{id_a}").as_bytes()).expect("dir a");
+    let dir_b = devssl::walk(&ssl, format!("{id_b}").as_bytes()).expect("dir b");
+
+    let mut sin_a =
+        namec::open_chan(&devssl::walk(&dir_a, b"secretin").unwrap(), crate::dat::OWRITE).unwrap();
+    let mut sout_a =
+        namec::open_chan(&devssl::walk(&dir_a, b"secretout").unwrap(), crate::dat::OWRITE).unwrap();
+    let mut sin_b =
+        namec::open_chan(&devssl::walk(&dir_b, b"secretin").unwrap(), crate::dat::OWRITE).unwrap();
+    let mut sout_b =
+        namec::open_chan(&devssl::walk(&dir_b, b"secretout").unwrap(), crate::dat::OWRITE).unwrap();
+
+    // Raw binary secrets (including >128 bytes and non-UTF8 bytes, matching donor setsecret).
+    let raw_c2s: Vec<u8> = (0u8..160u8).map(|i| i.wrapping_mul(37) ^ 0xa5).collect();
+    let raw_s2c: Vec<u8> = (0u8..160u8).map(|i| i.wrapping_mul(73) ^ 0x5a).collect();
+
+    assert_eq!(devssl::write(&mut sout_a, &raw_c2s), Ok(raw_c2s.len() as u64));
+    assert_eq!(devssl::write(&mut sin_a, &raw_s2c), Ok(raw_s2c.len() as u64));
+    assert_eq!(devssl::write(&mut sin_b, &raw_c2s), Ok(raw_c2s.len() as u64));
+    assert_eq!(devssl::write(&mut sout_b, &raw_s2c), Ok(raw_s2c.len() as u64));
+
+    devssl::write(&mut ctl_a, b"alg rc4_256 sha1").expect("alg a");
+    devssl::write(&mut ctl_b, b"alg rc4_256 sha1").expect("alg b");
+
+    devssl::write(&mut data_a, b"raw-secret-payload").expect("write a");
+    let mut got = [0u8; 64];
+    let n = devssl::read(&mut data_b, &mut got, u64::MAX).expect("read b") as usize;
+    assert_eq!(&got[..n], b"raw-secret-payload");
+
+    namec::close_chan(&sin_a);
+    namec::close_chan(&sout_a);
+    namec::close_chan(&sin_b);
+    namec::close_chan(&sout_b);
+    namec::close_chan(&ctl_a);
+    namec::close_chan(&data_a);
+    namec::close_chan(&ctl_b);
+    namec::close_chan(&data_b);
+}
+
+#[test]
+fn audit_t2a_mid_u32_max_wraps_without_panic() {
+    let _g = ready();
+    let (e0, e1) = pipe_pair();
+    devssl::test_fd_put(7, e0);
+    devssl::test_fd_put(8, e1);
+    let (mut ctl_a, mut data_a, id_a) = new_conv();
+    let (mut ctl_b, mut data_b, id_b) = new_conv();
+    arm(&mut ctl_a, 7, Some(FC), Some(FS), b"rc4_256 sha1");
+    arm(&mut ctl_b, 8, Some(FS), Some(FC), b"rc4_256 sha1");
+
+    devssl::test_set_mid(id_a as usize, u32::MAX);
+    devssl::test_set_mid(id_b as usize, u32::MAX);
+
+    let mut got = [0u8; 64];
+    // Record at mid = u32::MAX (increments to 0 on both ends)
+    devssl::write(&mut data_a, b"at-u32-max").expect("write u32::MAX");
+    let n1 = devssl::read(&mut data_b, &mut got, u64::MAX).expect("read u32::MAX") as usize;
+    assert_eq!(&got[..n1], b"at-u32-max");
+
+    // Next record at wrapped mid = 0
+    devssl::write(&mut data_a, b"after-wrap").expect("write after wrap");
+    let n2 = devssl::read(&mut data_b, &mut got, u64::MAX).expect("read after wrap") as usize;
+    assert_eq!(&got[..n2], b"after-wrap");
+
+    namec::close_chan(&ctl_a);
+    namec::close_chan(&data_a);
+    namec::close_chan(&ctl_b);
+    namec::close_chan(&data_b);
+}
+
+#[test]
+fn audit_t2a_rc4_ssl_max_edge_inputs_do_not_panic() {
+    assert_eq!(crate::rc4::ssl_max(1, 20), 32768 - 20 - 1);
+    assert_eq!(crate::rc4::ssl_maxpad(1, 20), 32768 - 20 - 1);
+    // Zero blocklen and oversized diglen must saturate/fallback safely instead of panicking.
+    let _ = crate::rc4::ssl_max(0, 20);
+    let _ = crate::rc4::ssl_maxpad(0, 20);
+    assert_eq!(crate::rc4::ssl_max(8, 40_000), 0);
+    assert_eq!(crate::rc4::ssl_maxpad(8, 40_000), 0);
+}

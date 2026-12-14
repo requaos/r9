@@ -103,8 +103,8 @@ impl Rc4state {
 /// interop silently (Pitfall 11), so the formula is pinned, not
 /// restyled.
 pub fn ssl_max(blocklen: u16, diglen: u16) -> u32 {
-    let max = 32768 - diglen as u32 - 1;
-    if blocklen != 1 {
+    let max = 32767u32.saturating_sub(diglen as u32);
+    if blocklen > 1 {
         max - max % blocklen as u32
     } else {
         max
@@ -116,8 +116,8 @@ pub fn ssl_max(blocklen: u16, diglen: u16) -> u32 {
 /// rounded down to a block multiple.  rc4_256 never pads — the value
 /// exists because the framing arithmetic is one pinned whole.
 pub fn ssl_maxpad(blocklen: u16, diglen: u16) -> u32 {
-    if blocklen != 1 {
-        let maxpad = 16384 - diglen as u32 - 1;
+    if blocklen > 1 {
+        let maxpad = 16383u32.saturating_sub(diglen as u32);
         maxpad - maxpad % blocklen as u32
     } else {
         ssl_max(blocklen, diglen)
