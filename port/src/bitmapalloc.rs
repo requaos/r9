@@ -103,24 +103,39 @@ impl<const NUM_BITMAPS: usize, const BITMAP_SIZE_BYTES: usize>
         available_mem: PhysRange,
         used_ranges: impl Iterator<Item = PhysRange>,
     ) -> Result<(), PageAllocError> {
-        let mut next_start = available_mem.start();
-        for range in used_ranges {
-            if next_start < range.0.start {
-                self.mark_free(&PhysRange::new(next_start, range.0.start))?;
-            }
-            if next_start < range.0.end {
-                next_start = range.0.end;
-            }
+        let page = self.alloc_page_size as u64;
+        let max_pa = PhysAddr::new(self.max_bytes() as u64);
+        let avail_start = available_mem.start().round_up2(page);
+        let avail_end = available_mem.end().round_down2(page);
+        if avail_end > max_pa {
+            return Err(PageAllocError::OutOfBounds);
         }
-        if next_start < available_mem.end() {
-            self.mark_free(&PhysRange::new(next_start, available_mem.end()))?;
-        }
+        self.end = avail_end;
 
-        self.end = available_mem.0.end;
+        let mut next_start = avail_start;
+        for range in used_ranges {
+            if range.start() >= range.end() {
+                continue;
+            }
+            let used_start = range.start().round_down2(page);
+            let used_end = range.end().round_up2(page);
+            let free_end = core::cmp::min(used_start, avail_end);
+            if next_start < free_end {
+                self.mark_free(&PhysRange::new(next_start, free_end))?;
+            }
+            if next_start < used_end {
+                next_start = used_end;
+            }
+        }
+        if next_start < avail_end {
+            self.mark_free(&PhysRange::new(next_start, avail_end))?;
+        }
 
         // Mark everything past the end point as allocated
-        let end_range = PhysRange::new(self.end, PhysAddr::new(self.max_bytes() as u64));
-        self.mark_range(&end_range, true, false)?;
+        if self.end < max_pa {
+            let end_range = PhysRange::new(self.end, max_pa);
+            self.mark_range(&end_range, true, false)?;
+        }
 
         self.next_pa_to_scan = PhysAddr::new(0); // Just set to 0 for simplicity - could be smarter
 
@@ -151,11 +166,17 @@ impl<const NUM_BITMAPS: usize, const BITMAP_SIZE_BYTES: usize>
 
     /// Deallocate the page corresponding to the given PhysAddr.
     pub fn deallocate(&mut self, pa: PhysAddr) -> Result<(), PageAllocError> {
-        if pa > self.end {
+        if !pa.is_multiple_of(self.alloc_page_size as u64) {
+            return Err(PageAllocError::MisalignedAddr);
+        }
+        if pa >= self.end {
             return Err(PageAllocError::OutOfBounds);
         }
 
         let (bitmap_idx, byte_idx, bit_idx) = self.physaddr_as_indices(pa);
+        if bitmap_idx >= self.bitmaps.len() {
+            return Err(PageAllocError::OutOfBounds);
+        }
 
         let bitmap = &mut self.bitmaps[bitmap_idx];
         if !bitmap.is_set(8 * byte_idx + bit_idx) {
@@ -254,33 +275,40 @@ impl<const NUM_BITMAPS: usize, const BITMAP_SIZE_BYTES: usize>
         start_bitmap_idx: usize,
         start_byte_idx: usize,
     ) -> impl Iterator<Item = ByteIndices> + '_ {
-        let mut bitmap_idx = start_bitmap_idx;
-        let mut byte_idx = start_byte_idx;
+        let out_of_range = start_bitmap_idx >= self.bitmaps.len()
+            || start_byte_idx >= BITMAP_SIZE_BYTES
+            || self.indices_as_physaddr(start_bitmap_idx, start_byte_idx, 0) >= self.end;
+        let (norm_bitmap, norm_byte) =
+            if out_of_range { (0, 0) } else { (start_bitmap_idx, start_byte_idx) };
+        let mut bitmap_idx = norm_bitmap;
+        let mut byte_idx = norm_byte;
         let mut passed_first = false;
-        let mut currpa = self.indices_as_physaddr(bitmap_idx, byte_idx, 0);
 
         core::iter::from_fn(move || {
-            // Catch when we've iterated to the end of the last bitmap and need to
-            // cycle back to the start
-            if bitmap_idx >= self.bitmaps.len() || currpa >= self.end {
+            if self.end.addr() == 0 || self.bitmaps.is_empty() || BITMAP_SIZE_BYTES == 0 {
+                return None;
+            }
+            // Catch when we've iterated to the end of the last bitmap (or `end`)
+            // and need to cycle back to the start.
+            if bitmap_idx >= self.bitmaps.len()
+                || self.indices_as_physaddr(bitmap_idx, byte_idx, 0) >= self.end
+            {
                 bitmap_idx = 0;
                 byte_idx = 0;
-                currpa = PhysAddr::new(0);
             }
 
-            // Catch when we've iterated over all the bytes
-            if passed_first && bitmap_idx == start_bitmap_idx && byte_idx == start_byte_idx {
+            // Catch when we've iterated over all the bytes.
+            if passed_first && bitmap_idx == norm_bitmap && byte_idx == norm_byte {
                 return None;
             }
             passed_first = true;
 
-            // Return the byte and prepare for the next
+            // Return the byte and prepare for the next.
             let indices = ByteIndices { bitmap: bitmap_idx, byte: byte_idx };
             byte_idx += 1;
             if byte_idx >= BITMAP_SIZE_BYTES {
                 byte_idx = 0;
                 bitmap_idx += 1;
-                currpa.0 += self.alloc_page_size as u64;
             }
             Some(indices)
         })
@@ -471,5 +499,28 @@ mod tests {
         assert_eq!(alloc.indices_as_physaddr(0, 1, 1), PhysAddr::new(4096 * 9));
         assert_eq!(alloc.indices_as_physaddr(1, 0, 0), PhysAddr::new(bytes_per_bitmap));
         assert_eq!(alloc.indices_as_physaddr(1, 1, 1), PhysAddr::new(bytes_per_bitmap + 4096 * 9));
+    }
+
+    #[test]
+    fn deallocate_bounds_alignment_and_subpage_reserved_ranges_are_preserved() {
+        // 1 bitmap, 2 bytes, 4096-byte pages -> 16 pages [0x0, 0x10000).
+        let mut alloc = BitmapPageAlloc::<1, 2>::new_all_allocated(4096);
+        assert_eq!(alloc.deallocate(PhysAddr::new(0x10000)), Err(PageAllocError::OutOfBounds));
+        assert_eq!(alloc.deallocate(PhysAddr::new(1)), Err(PageAllocError::MisalignedAddr));
+
+        // Available [0x0, 0x4000) with sub-page reserved [0x1200, 0x2800):
+        // pages 0x1000 and 0x2000 overlap the reserved region and MUST stay allocated;
+        // only pages 0x0000 and 0x3000 may be handed out!
+        alloc
+            .free_unused_ranges(
+                PhysRange::with_end(0, 0x4000),
+                [PhysRange::with_end(0x1200, 0x2800)].into_iter(),
+            )
+            .unwrap();
+        assert_eq!(alloc.deallocate(PhysAddr::new(0x4000)), Err(PageAllocError::OutOfBounds));
+        assert_eq!(alloc.usage_bytes(), (0x2000, 0x4000));
+        assert_eq!(alloc.allocate(), Ok(PhysAddr::new(0x0000)));
+        assert_eq!(alloc.allocate(), Ok(PhysAddr::new(0x3000)));
+        assert_eq!(alloc.allocate(), Err(PageAllocError::OutOfSpace));
     }
 }

@@ -101,6 +101,9 @@ impl BumpAlloc {
     /// (always a power of two, from the Layout) is what align_offset
     /// consumes.)
     pub fn try_alloc(&self, size: usize, align: usize) -> Option<(Block, Block)> {
+        if !align.is_power_of_two() {
+            return None;
+        }
         let base = self.arena.as_ptr();
         let mut first = ptr::null_mut();
         let mut adjust = 0;
@@ -108,17 +111,17 @@ impl BumpAlloc {
             .fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |current| {
                 first = base.wrapping_add(current);
                 adjust = first.align_offset(align);
-                let offset = current.checked_add(adjust).expect("alignment overflow");
-                let next = offset.checked_add(size).expect("size overflow");
+                let offset = current.checked_add(adjust)?;
+                let next = offset.checked_add(size)?;
                 (next <= self.arena.len()).then_some(next)
             })
             .ok()?;
         // The fetch_update above proved next <= arena.len(), so both
         // sub-regions lie inside the arena (the cursor never passes the
         // end) — plain field construction.
-        let prefix = Block::from_nonnull(NonNull::new(first).expect("arena cursor"), adjust);
+        let prefix = Block::from_nonnull(NonNull::new(first)?, adjust);
         let ptr = first.wrapping_add(adjust);
-        let block = Block::from_nonnull(NonNull::new(ptr).expect("arena block"), size);
+        let block = Block::from_nonnull(NonNull::new(ptr)?, size);
         Some((prefix, block))
     }
 }

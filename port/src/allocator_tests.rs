@@ -436,3 +436,75 @@ fn churn_ladder_reaches_steady_pool() {
         "the pool must reach steady state, not strand rungs per cycle: {pooled_bytes_a} -> {pooled_bytes_b} ({pooled_b:?})"
     );
 }
+
+#[test]
+fn global_quick_alloc_shrink_realloc_via_extent_does_not_overrun_new_block() {
+    use crate::globalalloc::GlobalQuickAlloc;
+    use alloc::alloc::GlobalAlloc;
+    use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+
+    static EXTENT_PTR: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+    static EXTENT_LEN: AtomicUsize = AtomicUsize::new(0);
+    fn supply_extent(_bytes: usize) -> Option<Block> {
+        let ptr = EXTENT_PTR.swap(core::ptr::null_mut(), Ordering::SeqCst);
+        let len = EXTENT_LEN.load(Ordering::SeqCst);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: test owns the static Vec slice handed out at most once here.
+        Some(unsafe { Block::new_from_raw_parts(ptr, len) })
+    }
+
+    // First arena has room ONLY for one 20_000-byte misc block (aligned to 64),
+    // leaving 0 bytes in the tail so shrinking to 64 bytes via QuickFit::realloc
+    // fails in the first extent and falls back to GlobalQuickAlloc::allocate.
+    let mut first = alloc::vec![0u8; 20_096];
+    let mut second = alloc::vec![0xCCu8; 64 * 1024];
+    EXTENT_LEN.store(second.len(), Ordering::SeqCst);
+    EXTENT_PTR.store(second.as_mut_ptr(), Ordering::SeqCst);
+    GlobalQuickAlloc::set_extent_supplier(supply_extent);
+
+    // SAFETY: first lives across qf and gqa for the duration of this test.
+    let tail = BumpAlloc::new(unsafe { Block::new_from_raw_parts(first.as_mut_ptr(), first.len()) });
+    let mut qf = QuickFit::new(tail);
+    let gqa = GlobalQuickAlloc::new(&raw mut qf);
+
+    let big = Layout::from_size_align(20_000, 64).unwrap();
+    // SAFETY: big is a valid non-zero layout.
+    let p = unsafe { gqa.alloc(big) };
+    assert!(!p.is_null());
+    // SAFETY: p is 20_000 live bytes.
+    unsafe { p.write_bytes(0x5A, 20_000) };
+
+    // Shrink 20_000 -> 64 when first extent has < 64 bytes left: triggers extent
+    // fallback.  Must copy ONLY 64 bytes; even after quick.free carves one 8 KiB
+    // header chunk from `second`, bytes 9_000..20_000 must stay 0xCC (never 0x5A).
+    // SAFETY: p was allocated with big from gqa; 64 is a valid new_size.
+    let shrunk = unsafe { gqa.realloc(p, big, 64) };
+    assert!(!shrunk.is_null());
+    let off = shrunk.addr() - second.as_ptr().addr();
+    assert_eq!(&second[off..off + 64], &[0x5Au8; 64]);
+    assert!(
+        second[off + 9_000..off + 20_000].iter().all(|&b| b == 0xCC),
+        "shrink realloc overwrote memory past the 64-byte destination allocation"
+    );
+}
+
+#[test]
+fn realloc_and_bump_alloc_reject_size_and_alignment_overflow_without_panic() {
+    let mut arena = alloc::vec![0u8; 32 * 1024];
+    // SAFETY: arena owns start..start+len for this test.
+    let tail = BumpAlloc::new(unsafe { Block::new_from_raw_parts(arena.as_mut_ptr(), arena.len()) });
+    assert!(tail.try_alloc(usize::MAX, 64).is_none());
+    assert!(tail.try_alloc(64, 0).is_none());
+    assert!(tail.try_alloc(64, 3).is_none());
+
+    let mut qf = QuickFit::new(tail);
+    let layout = Layout::from_size_align(64, 64).unwrap();
+    let p = qf.malloc(layout);
+    assert!(!p.is_null());
+    // SAFETY: p is live with layout; overflowing new_size must return null without panicking.
+    let bad = unsafe { qf.realloc(p, layout, usize::MAX) };
+    assert!(bad.is_null());
+    qf.free(p, layout);
+}

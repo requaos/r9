@@ -36,9 +36,7 @@ use core::sync::atomic::Ordering;
 use core::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize};
 
 use ds::tpht::flattened::TphtBucketHeader;
-use ds::tpht::store::{
-    CHAIN_END, OverflowNode, TphtStore, bank_layout, home_layout, overflow_layout,
-};
+use ds::tpht::store::{CHAIN_END, OverflowNode, TphtStore, bank_layout};
 use ds::tpht::{HOME_SLOTS, TphtError};
 
 use crate::mem::PAGE_SIZE_4K;
@@ -140,7 +138,9 @@ impl<F: Frames> FrameDir<F> {
             return Ok(());
         }
         let past = self.count - INLINE_FRAMES;
-        assert!(past < DIRECTORY_ENTRIES * DIRECTORY_ENTRIES * TOP_FRAMES, "a store past its directory");
+        if past >= DIRECTORY_ENTRIES * DIRECTORY_ENTRIES * TOP_FRAMES {
+            return Err(TphtError::NoMemory);
+        }
         if self.top[past >> 18] == 0 {
             self.top[past >> 18] = F::take().map_err(|_| TphtError::NoMemory)?;
         }
@@ -231,6 +231,13 @@ impl<F: Frames> FrameStore<F> {
     /// home blocks and `banks` banks (none for a home store).  Every frame
     /// comes back if one cannot be had.
     fn build(blocks: usize, banks: usize, bytes: [usize; 2]) -> Result<Self, TphtError> {
+        let total_frames = bytes[0]
+            .div_ceil(PAGE_SIZE_4K)
+            .checked_add(bytes[1].div_ceil(PAGE_SIZE_4K))
+            .ok_or(TphtError::NoMemory)?;
+        if total_frames > INLINE_FRAMES + DIRECTORY_ENTRIES * DIRECTORY_ENTRIES * TOP_FRAMES {
+            return Err(TphtError::NoMemory);
+        }
         let mut frames = FrameDir::new();
         let mut regions = [(0usize, 0usize); 2];
         for (region, &len) in bytes.iter().enumerate() {
@@ -295,17 +302,35 @@ impl<F: Frames> Drop for FrameStore<F> {
 
 impl<F: Frames, const WORDS: usize> TphtStore<WORDS> for FrameStore<F> {
     fn empty_home(blocks: usize) -> Result<Self, TphtError> {
-        let (headers, arena) = home_layout::<WORDS>(blocks);
+        ds::tpht::index_bits(blocks)?;
+        let headers = blocks
+            .checked_mul(core::mem::size_of::<TphtBucketHeader>())
+            .ok_or(TphtError::NoMemory)?;
+        let arena = blocks
+            .checked_mul(HOME_SLOTS)
+            .and_then(|slots| slots.checked_mul(WORDS))
+            .and_then(|words| words.checked_mul(core::mem::size_of::<AtomicU64>()))
+            .ok_or(TphtError::NoMemory)?;
         Self::build(blocks, 0, [headers, arena])
     }
 
     fn empty_overflow(blocks: usize, banks: usize) -> Result<Self, TphtError> {
+        ds::tpht::index_bits(blocks)?;
+        if banks == 0 {
+            return Err(TphtError::BadBlockCount);
+        }
         assert_eq!(
             PAGE_SIZE_4K % store_bank_layout::<WORDS>().node,
             0,
             "an overflow node never straddles two frames"
         );
-        let store = Self::build(blocks, banks, [overflow_layout(blocks), Self::bank_stride::<WORDS>() * banks])?;
+        let heads = blocks
+            .checked_mul(core::mem::size_of::<AtomicU16>())
+            .ok_or(TphtError::NoMemory)?;
+        let bank_bytes = Self::bank_stride::<WORDS>()
+            .checked_mul(banks)
+            .ok_or(TphtError::NoMemory)?;
+        let store = Self::build(blocks, banks, [heads, bank_bytes])?;
         // An all-zero frame names node 0 of a chain; the chain-end marker
         // is what an empty chain holds.
         for block in 0..blocks {
@@ -626,5 +651,13 @@ mod tests {
         drop(store);
         budget(usize::MAX);
         assert_eq!(outstanding(), before, "every frame comes back");
+    }
+
+    #[test]
+    fn empty_store_validates_block_counts_and_overflow_without_panic() {
+        assert_eq!(<Store as TphtStore<2>>::empty_home(0).err(), Some(TphtError::BadBlockCount));
+        assert_eq!(<Store as TphtStore<2>>::empty_home(3).err(), Some(TphtError::BadBlockCount));
+        assert_eq!(<Store as TphtStore<2>>::empty_overflow(64, 0).err(), Some(TphtError::BadBlockCount));
+        assert_eq!(<Store as TphtStore<2>>::empty_overflow(64, usize::MAX).err(), Some(TphtError::NoMemory));
     }
 }

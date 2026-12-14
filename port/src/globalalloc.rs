@@ -114,7 +114,9 @@ impl QuickFit {
         if block.is_null() {
             return self.malloc(layout);
         }
-        let new_layout = Layout::from_size_align(new_size, layout.align()).expect("layout");
+        let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
+            return core::ptr::null_mut();
+        };
         let (size, align) = Self::adjust(new_layout);
         if size == layout.size() && align == layout.align() {
             return block;
@@ -160,7 +162,7 @@ unsafe impl alloc::alloc::Allocator for BumpAlloc {
     }
 }
 
-#[cfg(not(test))]
+#[cfg_attr(test, allow(dead_code))]
 mod global {
     use crate::allocator::{Block, QuickFit, EXTENT_SPACE};
     use crate::mcslock::{IrqSpinLock, LockNode};
@@ -406,13 +408,21 @@ mod global {
                 self.keep_room(low);
                 return grown;
             }
-            // The bigger block did not fit: the growth an allocation
-            // gets, then the copy and the free of the old block.
-            let p = self.allocate(Layout::from_size_align(new_size, layout.align()).expect("realloc: new_size overflows"));
+            // The Fallback extent path: `new_size` may be larger OR smaller
+            // than `layout.size()` (shrinking when the first extent's tail
+            // cannot fit the smaller class's fresh block), so copy at most
+            // `min(layout.size(), new_size)` bytes.
+            let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
+                return core::ptr::null_mut();
+            };
+            let p = self.allocate(new_layout);
             if !p.is_null() {
                 // SAFETY: the new block is `new_size` bytes and the old
-                // `layout.size()`, distinct and live (the trait protocol).
-                unsafe { core::ptr::copy_nonoverlapping(ptr, p, layout.size()) };
+                // `layout.size()`, distinct and live (the trait protocol);
+                // copying `min(layout.size(), new_size)` stays in bounds of both.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(ptr, p, usize::min(layout.size(), new_size));
+                }
                 self.with_allocator(|quick| quick.free(ptr, layout));
             }
             p
@@ -420,5 +430,4 @@ mod global {
     }
 }
 
-#[cfg(not(test))]
 pub use global::{GlobalHeap, GlobalQuickAlloc};
