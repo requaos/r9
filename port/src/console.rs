@@ -61,6 +61,25 @@ pub trait Uart: Sync {
 /// boot; each print copies the reference out and lets go of the cell at
 /// once, so neither print lock is ever held across this one.
 static UART: Lock<Option<&'static dyn Uart>> = Lock::new("cons-uart", None);
+type MirrorHook = fn(&[u8]);
+static MIRROR: Lock<Option<MirrorHook>> = Lock::new("cons-mirror", None);
+
+pub fn set_mirror(hook: MirrorHook) {
+    let node = LockNode::new();
+    *MIRROR.lock(&node) = Some(hook);
+}
+
+fn mirror(bytes: &[u8]) {
+    let node = LockNode::new();
+    if let Some(hook) = *MIRROR.lock(&node) {
+        hook(bytes);
+    }
+}
+
+fn has_mirror() -> bool {
+    let node = LockNode::new();
+    MIRROR.lock(&node).is_some()
+}
 
 /// The thread-context print lock, held across a whole formatted call.
 static PRINTLOCK: Lock<()> = Lock::new("cons", ());
@@ -152,8 +171,10 @@ impl Console {
     /// a piece at a time interleaves with another CPU's.
     pub fn putstr(&mut self, s: &str) {
         let node = LockNode::new();
-        let _held = printlock(&node);
+        let held = printlock(&node);
         write_all(uart(), s.as_bytes());
+        drop(held);
+        mirror(s.as_bytes());
     }
 }
 
@@ -161,11 +182,39 @@ impl Console {
 /// formatted line goes through this, so one lock covers the WHOLE line.
 struct Locked<'a> {
     uart: Option<&'a dyn Uart>,
+    mirror: Option<Mirror>,
 }
 
 impl fmt::Write for Locked<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         write_all(self.uart, s.as_bytes());
+        if let Some(mirror) = &mut self.mirror {
+            fmt::Write::write_str(mirror, s)?;
+        }
+        Ok(())
+    }
+}
+
+struct Mirror {
+    bytes: [u8; 2048],
+    len: usize,
+}
+
+impl Mirror {
+    fn new() -> Self {
+        Self { bytes: [0; 2048], len: 0 }
+    }
+
+    fn finish(self) {
+        mirror(&self.bytes[..self.len]);
+    }
+}
+
+impl fmt::Write for Mirror {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let n = s.len().min(self.bytes.len() - self.len);
+        self.bytes[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
         Ok(())
     }
 }
@@ -188,14 +237,18 @@ fn printlock(node: &LockNode) -> LockGuard<'_, ()> {
 }
 
 impl fmt::Write for Console {
-    /// One console lock across the whole formatted output.  The default
-    /// `write_fmt` calls `write_str` once per piece (each literal and
-    /// each formatted argument); with the lock taken per piece, two
-    /// CPUs' lines interleave mid-line.
+    /// Format first, then hold one console lock across the UART write.
+    /// The optional framebuffer mirror runs after that lock is released.
     fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> fmt::Result {
         let node = LockNode::new();
-        let _held = printlock(&node);
-        fmt::write(&mut Locked { uart: uart() }, args)
+        let held = printlock(&node);
+        let mut locked = Locked { uart: uart(), mirror: has_mirror().then(Mirror::new) };
+        let result = fmt::write(&mut locked, args);
+        drop(held);
+        if let Some(mirror) = locked.mirror {
+            mirror.finish();
+        }
+        result
     }
 
     fn write_str(&mut self, s: &str) -> fmt::Result {
@@ -204,7 +257,7 @@ impl fmt::Write for Console {
     }
 }
 
-/// Thread context: the whole of `args` under [`PRINTLOCK`], interrupts
+/// Thread context: the rendered UART write under [`PRINTLOCK`], interrupts
 /// unmasked.  Panics in an interrupt handler.
 pub fn print(args: fmt::Arguments) {
     use fmt::Write;
@@ -218,7 +271,7 @@ pub fn iprint(args: fmt::Arguments) {
     let saved = smp::irq_save_disable();
     let node = LockNode::new();
     let held = iprint_can_lock(&node);
-    let _ = fmt::write(&mut Locked { uart: uart() }, args);
+    let _ = fmt::write(&mut Locked { uart: uart(), mirror: None }, args);
     drop(held);
     smp::irq_restore(saved);
 }
@@ -254,7 +307,7 @@ fn try_iprintlock(node: &LockNode) -> Option<LockGuard<'_, ()>> {
 /// the number of bytes written.
 pub fn write_bytes(buf: &[u8]) -> usize {
     let node = LockNode::new();
-    let _held = printlock(&node);
+    let held = printlock(&node);
     let Some(uart) = uart() else {
         // Console never initialised (pre-devcons::init) — the write goes
         // nowhere, but a syscall-era caller always has a registered uart.
@@ -263,6 +316,8 @@ pub fn write_bytes(buf: &[u8]) -> usize {
     for &b in buf {
         uart.putb(b);
     }
+    drop(held);
+    mirror(buf);
     buf.len()
 }
 

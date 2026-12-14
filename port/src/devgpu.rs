@@ -154,6 +154,30 @@ pub fn select_venus_capset<B: GpuBackend + ?Sized>(backend: &mut B) -> Result<Ca
 // Control-queue wire format
 // ---------------------------------------------------------------------------
 
+pub const DEFAULT_SCANOUT_WIDTH: u32 = 1024;
+pub const DEFAULT_SCANOUT_HEIGHT: u32 = 768;
+pub const MIN_SCANOUT_WIDTH: u32 = 64;
+pub const MIN_SCANOUT_HEIGHT: u32 = 64;
+pub const MAX_SCANOUT_WIDTH: u32 = 3840;
+pub const MAX_SCANOUT_HEIGHT: u32 = 2160;
+
+pub fn clamp_scanout_size(width: u32, height: u32) -> (u32, u32) {
+    (
+        width.clamp(MIN_SCANOUT_WIDTH, MAX_SCANOUT_WIDTH),
+        height.clamp(MIN_SCANOUT_HEIGHT, MAX_SCANOUT_HEIGHT),
+    )
+}
+
+pub fn parse_scanout_size(text: &str) -> Option<(u32, u32)> {
+    let (width, height) = text.split_once(['x', 'X'])?;
+    if width.is_empty() || height.is_empty() || height.contains(['x', 'X']) {
+        return None;
+    }
+    let width = width.parse().ok()?;
+    let height = height.parse().ok()?;
+    (width > 0 && height > 0).then_some((width, height))
+}
+
 pub const VIRTIO_GPU_CMD_GET_DISPLAY_INFO: u32 = 0x0100;
 pub const VIRTIO_GPU_CMD_RESOURCE_CREATE_2D: u32 = 0x0101;
 pub const VIRTIO_GPU_CMD_RESOURCE_UNREF: u32 = 0x0102;
@@ -721,6 +745,17 @@ pub struct DisplayMode {
     pub flags: u32,
 }
 
+pub fn initial_scanout_size(modes: &[DisplayMode], requested: Option<(u32, u32)>) -> (u32, u32) {
+    if let Some(size) = requested {
+        return clamp_scanout_size(size.0, size.1);
+    }
+    modes
+        .first()
+        .filter(|mode| mode.rect.width != 0 && mode.rect.height != 0)
+        .map(|mode| clamp_scanout_size(mode.rect.width, mode.rect.height))
+        .unwrap_or((DEFAULT_SCANOUT_WIDTH, DEFAULT_SCANOUT_HEIGHT))
+}
+
 /// Decode a `RESP_OK_DISPLAY_INFO` reply (16 scanouts, 24 bytes each).
 pub fn decode_display_info_resp(buf: &[u8]) -> Result<Vec<DisplayMode>> {
     let hdr = decode_ctrl_hdr(buf)?;
@@ -805,6 +840,10 @@ pub trait GpuBackend {
     fn scanout_resource(&self) -> Option<u32> {
         None
     }
+    /// Poll (or force) a host display change and replace the 2D scanout.
+    fn resize_scanout(&mut self, _force: bool) -> Result<Option<(u32, u32, u32)>> {
+        Ok(None)
+    }
 }
 
 impl<T: GpuBackend + ?Sized> GpuBackend for alloc::boxed::Box<T> {
@@ -847,6 +886,9 @@ impl<T: GpuBackend + ?Sized> GpuBackend for alloc::boxed::Box<T> {
     }
     fn scanout_resource(&self) -> Option<u32> {
         (**self).scanout_resource()
+    }
+    fn resize_scanout(&mut self, force: bool) -> Result<Option<(u32, u32, u32)>> {
+        (**self).resize_scanout(force)
     }
 }
 
@@ -2304,6 +2346,18 @@ fn live_device<R>(f: impl FnOnce(&mut GpuDevice<LiveBackend>) -> Result<R>) -> R
     f(device)
 }
 
+/// Retire and replace a changed host scanout before notifying draw clients.
+/// The GPU lock is released before taking the draw lock (the flush path's
+/// lock order is draw then GPU).
+pub fn poll_resize() -> Result<bool> {
+    let resized = live_device(|device| device.backend_mut().resize_scanout(false))?;
+    let Some((width, height, resource)) = resized else {
+        return Ok(false);
+    };
+    crate::devdraw::resize_live_screen(width, height, resource);
+    Ok(true)
+}
+
 /// `#G`'s attach (namec's registry arm).
 pub fn attach() -> Result<Chan> {
     live_device(|device| Ok(device.attach()))
@@ -2321,11 +2375,13 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
 
 /// Read a node at an offset.
 pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+    let _ = poll_resize();
     live_device(|device| device.read(c, buf, offset))
 }
 
 /// Write a node at an offset.
 pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
+    let _ = poll_resize();
     live_device(|device| device.write(c, buf, offset))
 }
 
@@ -2387,27 +2443,24 @@ impl crate::devdraw::HostBlit for LiveHostBlit {
 /// (which issues `GET_DISPLAY_INFO` through the live backend), then the
 /// `#i` draw+flush check.  Boot context, once.
 pub fn boot_check() -> Result<()> {
-    let ctl = live_device(|device| {
+    let (ctx, ctl) = live_device(|device| {
         let root = device.attach();
         let clone = device.walk(&root, b"clone")?;
         let mut clone = device.open(&clone, OREAD)?;
         let mut buf = [0u8; 64];
         let n = device.read(&mut clone, &mut buf, 0)? as usize;
-        let text = core::str::from_utf8(&buf[..n])
-            .map_err(|_| "devgpu: clone text is not UTF-8")?
-            .trim();
+        let text =
+            core::str::from_utf8(&buf[..n]).map_err(|_| "devgpu: clone text is not UTF-8")?.trim();
         let ctx: u32 = text.parse().map_err(|_| "devgpu: clone text is not a context id")?;
         let ctxdir = device.walk(&root, text.as_bytes())?;
         let ctl = device.walk(&ctxdir, b"ctl")?;
         let mut ctl = device.open(&ctl, OREAD)?;
         let mut cbuf = [0u8; 512];
         let n = device.read(&mut ctl, &mut cbuf, 0)? as usize;
-        let text = core::str::from_utf8(&cbuf[..n])
-            .map_err(|_| "devgpu: ctl text is not UTF-8")?
-            .trim();
-        crate::println!("devgpu: #G clone ctx {ctx} ctl \"{text}\"");
-        Ok(alloc::string::String::from(text))
+        let text =
+            core::str::from_utf8(&cbuf[..n]).map_err(|_| "devgpu: ctl text is not UTF-8")?.trim();
+        Ok((ctx, alloc::string::String::from(text)))
     })?;
-    let _ = ctl;
+    crate::println!("devgpu: #G clone ctx {ctx} ctl \"{ctl}\"");
     crate::devdraw::boot_check()
 }

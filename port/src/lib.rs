@@ -304,6 +304,8 @@ mod virtio_tests;
 // alloc/std while port::virtio keeps its unsafe-free forbid attribute.
 #[cfg(test)]
 mod virtio_gpu_tests;
+#[cfg(test)]
+mod virtio_input_tests;
 // The VirtIO-Console queue pins (Phase M.1) live here for the same reason.
 #[cfg(test)]
 mod virtio_console_tests;

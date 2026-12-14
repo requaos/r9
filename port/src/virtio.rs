@@ -1288,6 +1288,23 @@ pub const GPU_ACCEPT_LO: u32 = (1 << VIRTIO_GPU_F_VIRGL)
 
 /// The control queue's index (§5.7.2: queue 0).
 pub const VIRTIO_GPU_QUEUE_CONTROL: u16 = 0;
+pub const VIRTIO_GPU_EVENT_DISPLAY: u32 = 1;
+pub const GPU_CFG_EVENTS_READ: usize = 0;
+pub const GPU_CFG_EVENTS_CLEAR: usize = 4;
+
+/// Whether the device has an unacknowledged display event.
+pub fn display_event_pending(cfg: &impl CommonCfg) -> bool {
+    cfg.read32(GPU_CFG_EVENTS_READ) & VIRTIO_GPU_EVENT_DISPLAY != 0
+}
+
+/// Acknowledge a pending display event and report whether a query is due.
+pub fn take_display_event(cfg: &impl CommonCfg, force: bool) -> bool {
+    let pending = display_event_pending(cfg);
+    if pending {
+        cfg.write32(GPU_CFG_EVENTS_CLEAR, VIRTIO_GPU_EVENT_DISPLAY);
+    }
+    force || pending
+}
 
 /// The GPU accept mask through the one §3.1.1 machine.
 pub fn negotiate_gpu(cfg: &impl CommonCfg) -> Result<FeatureMask> {
@@ -1491,10 +1508,14 @@ impl<M: RingMem> GpuQueue<M> {
         };
         self.outstanding = None;
         if id != u32::from(DESC_REQ0) {
-            return Some(Err("virtio-gpu: used-ring id is not the request's chain head (device fault)"));
+            return Some(Err(
+                "virtio-gpu: used-ring id is not the request's chain head (device fault)",
+            ));
         }
         if len < crate::devgpu::CTRL_HDR_LEN as u32 || len > cap {
-            return Some(Err("virtio-gpu: used-ring len outside the response buffer (device fault)"));
+            return Some(Err(
+                "virtio-gpu: used-ring len outside the response buffer (device fault)",
+            ));
         }
         let mut reply = alloc::vec![0u8; len as usize];
         read_region_bytes(&self.response, 0, &mut reply);
@@ -1569,6 +1590,36 @@ pub trait GpuDma {
     fn read_bytes(&self, offset: usize, out: &mut [u8]);
     /// The backing entries, in resource-offset order.
     fn entries(&self) -> &[(u64, u32)];
+}
+
+pub fn retire_scanout<B: crate::devgpu::GpuBackend + ?Sized>(
+    backend: &mut B,
+    resource: u32,
+) -> Result<()> {
+    let disabled = crate::devgpu::GpuRect::new(0, 0, 0, 0);
+    backend.submit_control(&crate::devgpu::encode_set_scanout(0, disabled, 0, 0))?;
+    backend.submit_control(&crate::devgpu::encode_resource_unref(0, resource))?;
+    Ok(())
+}
+
+pub fn bind_scanout_resource<B: crate::devgpu::GpuBackend + ?Sized>(
+    backend: &mut B,
+    resource: u32,
+    format: u32,
+    width: u32,
+    height: u32,
+    entries: &[(u64, u32)],
+) -> Result<()> {
+    if resource == 0 || width == 0 || height == 0 {
+        return Err("virtio-gpu: invalid scanout resource or size");
+    }
+    let create = crate::devgpu::encode_resource_create_2d(0, resource, format, width, height);
+    backend.submit_control(&create)?;
+    let attach = crate::devgpu::encode_resource_attach_backing(0, resource, entries)?;
+    backend.submit_control(&attach)?;
+    let rect = crate::devgpu::GpuRect::new(0, 0, width, height);
+    backend.submit_control(&crate::devgpu::encode_set_scanout(0, rect, 0, resource))?;
+    Ok(())
 }
 
 /// How many used-ring polls one synchronous control request makes.
@@ -1668,18 +1719,16 @@ impl<M: RingMem, D: GpuDma> VirtioGpuBackend<M, D> {
             return Err("virtio-gpu: no scanout size");
         }
         let res = 1u32;
-        let create = crate::devgpu::encode_resource_create_2d(
-            0,
+        let (width, height) = (self.width, self.height);
+        let entries = self.dma.entries().to_vec();
+        bind_scanout_resource(
+            self,
             res,
             crate::devgpu::VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM,
-            self.width,
-            self.height,
-        );
-        self.command(&create)?;
-        let attach = crate::devgpu::encode_resource_attach_backing(0, res, self.dma.entries())?;
-        self.command(&attach)?;
-        let rect = crate::devgpu::GpuRect::new(0, 0, self.width, self.height);
-        self.command(&crate::devgpu::encode_set_scanout(0, rect, 0, res))?;
+            width,
+            height,
+            &entries,
+        )?;
         self.scanout_res = Some(res);
         Ok(())
     }
@@ -1751,6 +1800,324 @@ impl<M: RingMem, D: GpuDma> crate::devgpu::GpuBackend for VirtioGpuBackend<M, D>
 }
 
 // ---------------------------------------------------------------------------
+// virtio-input — polled event queues and evdev translation (VirtIO 1.2 §5.8).
+// ---------------------------------------------------------------------------
+
+pub const VIRTIO_INPUT_QUEUE_EVENT: u16 = 0;
+pub const INPUT_EVENT_LEN: u32 = 8;
+
+pub fn negotiate_input(cfg: &impl CommonCfg) -> Result<FeatureMask> {
+    negotiate_with(cfg, FeatureMask { lo: 0, hi: 0 })
+}
+
+pub struct InputQueue<M: RingMem> {
+    desc: M,
+    avail: M,
+    used: M,
+    qsize: u16,
+    posted: [bool; MAX_QSIZE as usize],
+    avail_idx: u16,
+    last_used: u16,
+}
+
+impl<M: RingMem> InputQueue<M> {
+    pub fn new(desc: M, avail: M, used: M, qsize: u16) -> Result<Self> {
+        if !(2..=MAX_QSIZE).contains(&qsize) || !qsize.is_power_of_two() {
+            return Err("virtio-input: bad event queue size");
+        }
+        avail.write_u16(AVAIL_OFF_FLAGS, 0);
+        Ok(Self {
+            desc,
+            avail,
+            used,
+            qsize,
+            posted: [false; MAX_QSIZE as usize],
+            avail_idx: 0,
+            last_used: 0,
+        })
+    }
+
+    fn post(&mut self, slot: u16, pa: u64, notify: &M, notify_off: usize) -> Result<()> {
+        if slot >= self.qsize {
+            return Err("virtio-input: event slot outside the queue");
+        }
+        let index = slot as usize;
+        if self.posted[index] {
+            return Err("virtio-input: event slot posted twice");
+        }
+        let d = index * DESC_STRIDE;
+        self.desc.write_u64(d + DESC_OFF_ADDR, pa);
+        self.desc.write_u32(d + DESC_OFF_LEN, INPUT_EVENT_LEN);
+        self.desc.write_u16(d + DESC_OFF_FLAGS, DESC_F_WRITE);
+        self.desc.write_u16(d + DESC_OFF_NEXT, 0);
+        let p = (self.avail_idx & (self.qsize - 1)) as usize;
+        self.avail.write_u16(AVAIL_OFF_RING + 2 * p, slot);
+        self.avail.fence(Ordering::Release);
+        self.avail_idx = self.avail_idx.wrapping_add(1);
+        self.avail.write_u16(AVAIL_OFF_IDX, self.avail_idx);
+        self.used.fence(Ordering::Release);
+        if self.used.read_u16(USED_OFF_FLAGS) & USED_F_NO_NOTIFY == 0 {
+            notify.write_u16(notify_off, VIRTIO_INPUT_QUEUE_EVENT);
+        }
+        self.posted[index] = true;
+        Ok(())
+    }
+
+    fn reap(&mut self) -> Option<Result<(u16, u32)>> {
+        let used_idx = self.used.read_u16(USED_OFF_IDX);
+        if self.last_used == used_idx {
+            return None;
+        }
+        self.used.fence(Ordering::Acquire);
+        let at = USED_OFF_RING + (self.last_used & (self.qsize - 1)) as usize * USED_ELEM_STRIDE;
+        let id = self.used.read_u32(at);
+        let len = self.used.read_u32(at + 4);
+        self.last_used = self.last_used.wrapping_add(1);
+        if id >= u32::from(self.qsize) || len != INPUT_EVENT_LEN {
+            return Some(Err("virtio-input: malformed used event"));
+        }
+        let slot = id as u16;
+        if !self.posted[slot as usize] {
+            return Some(Err("virtio-input: used event for an unposted slot"));
+        }
+        self.posted[slot as usize] = false;
+        Some(Ok((slot, len)))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputEvent {
+    pub typ: u16,
+    pub code: u16,
+    pub value: i32,
+}
+
+pub struct InputQueues<M: RingMem> {
+    event: InputQueue<M>,
+    buffers: Vec<(M, u64)>,
+    notify: M,
+    notify_off: usize,
+}
+
+impl<M: RingMem> InputQueues<M> {
+    pub fn new(
+        event: InputQueue<M>,
+        buffers: Vec<(M, u64)>,
+        notify: M,
+        notify_off: usize,
+    ) -> Result<Self> {
+        if buffers.len() != usize::from(event.qsize) {
+            return Err("virtio-input: event buffer count differs from queue size");
+        }
+        Ok(Self { event, buffers, notify, notify_off })
+    }
+
+    pub fn post_all(&mut self) -> Result<()> {
+        for slot in 0..self.buffers.len() {
+            let pa = self.buffers[slot].1;
+            self.event.post(slot as u16, pa, &self.notify, self.notify_off)?;
+        }
+        Ok(())
+    }
+
+    pub fn pending(&self) -> bool {
+        self.event.last_used != self.event.used.read_u16(USED_OFF_IDX)
+    }
+
+    pub fn poll(&mut self) -> Result<Option<InputEvent>> {
+        let Some((slot, _)) = self.event.reap().transpose()? else {
+            return Ok(None);
+        };
+        let (buffer, pa) = &self.buffers[usize::from(slot)];
+        let event = InputEvent {
+            typ: buffer.read_u16(0),
+            code: buffer.read_u16(2),
+            value: buffer.read_u32(4) as i32,
+        };
+        self.event.post(slot, *pa, &self.notify, self.notify_off)?;
+        Ok(Some(event))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EvdevKeymap {
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+}
+
+impl EvdevKeymap {
+    pub const fn new() -> Self {
+        Self { shift: false, ctrl: false, alt: false }
+    }
+
+    pub fn map(&mut self, event: InputEvent) -> Option<char> {
+        if event.typ != 1 {
+            return None;
+        }
+        let down = event.value != 0;
+        match event.code {
+            42 | 54 => self.shift = down,
+            29 | 97 => self.ctrl = down,
+            56 | 100 => self.alt = down,
+            _ => {}
+        }
+        if !down || self.alt {
+            return None;
+        }
+        let ordinary = match event.code {
+            1 => '\x1b',
+            14 => '\x08',
+            15 => '\t',
+            28 => '\n',
+            57 => ' ',
+            111 => '\x7f',
+            2..=11 => {
+                const PLAIN: &[u8; 10] = b"1234567890";
+                const SHIFTED: &[u8; 10] = b"!@#$%^&*()";
+                let at = usize::from(event.code - 2);
+                (if self.shift { SHIFTED[at] } else { PLAIN[at] }) as char
+            }
+            16..=25 => {
+                const PLAIN: &[u8; 10] = b"qwertyuiop";
+                let ch = PLAIN[usize::from(event.code - 16)] as char;
+                if self.shift { ch.to_ascii_uppercase() } else { ch }
+            }
+            30..=38 => {
+                const PLAIN: &[u8; 9] = b"asdfghjkl";
+                let ch = PLAIN[usize::from(event.code - 30)] as char;
+                if self.shift { ch.to_ascii_uppercase() } else { ch }
+            }
+            46 => {
+                if self.ctrl {
+                    '\x03'
+                } else if self.shift {
+                    'C'
+                } else {
+                    'c'
+                }
+            }
+            44..=50 => {
+                const PLAIN: &[u8; 7] = b"zxcvbnm";
+                let ch = PLAIN[usize::from(event.code - 44)] as char;
+                if self.shift { ch.to_ascii_uppercase() } else { ch }
+            }
+            12 => {
+                if self.shift {
+                    '_'
+                } else {
+                    '-'
+                }
+            }
+            13 => {
+                if self.shift {
+                    '+'
+                } else {
+                    '='
+                }
+            }
+            26 => {
+                if self.shift {
+                    '{'
+                } else {
+                    '['
+                }
+            }
+            27 => {
+                if self.shift {
+                    '}'
+                } else {
+                    ']'
+                }
+            }
+            39 => {
+                if self.shift {
+                    ':'
+                } else {
+                    ';'
+                }
+            }
+            40 => {
+                if self.shift {
+                    '"'
+                } else {
+                    '\''
+                }
+            }
+            41 => {
+                if self.shift {
+                    '~'
+                } else {
+                    '`'
+                }
+            }
+            43 => {
+                if self.shift {
+                    '|'
+                } else {
+                    '\\'
+                }
+            }
+            51 => {
+                if self.shift {
+                    '<'
+                } else {
+                    ','
+                }
+            }
+            52 => {
+                if self.shift {
+                    '>'
+                } else {
+                    '.'
+                }
+            }
+            53 => {
+                if self.shift {
+                    '?'
+                } else {
+                    '/'
+                }
+            }
+            _ => return None,
+        };
+        if self.ctrl && ordinary.is_ascii_alphabetic() {
+            return Some(((ordinary as u8) & 0x1f) as char);
+        }
+        Some(ordinary)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TabletState {
+    pub x: i32,
+    pub y: i32,
+    pub buttons: i32,
+}
+
+impl TabletState {
+    pub const fn new() -> Self {
+        Self { x: 0, y: 0, buttons: 0 }
+    }
+
+    pub fn apply(&mut self, event: InputEvent, width: u32, height: u32) -> bool {
+        let scale = |value: i32, extent: u32| {
+            let value = value.clamp(0, 32767) as i64;
+            ((value * i64::from(extent.saturating_sub(1)) + 16383) / 32767) as i32
+        };
+        match (event.typ, event.code) {
+            (3, 0) => self.x = scale(event.value, width),
+            (3, 1) => self.y = scale(event.value, height),
+            (1, 0x110) => self.buttons = (self.buttons & !1) | i32::from(event.value != 0),
+            (1, 0x111) => self.buttons = (self.buttons & !4) | if event.value != 0 { 4 } else { 0 },
+            (1, 0x112) => self.buttons = (self.buttons & !2) | if event.value != 0 { 2 } else { 0 },
+            _ => return false,
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
 // virtio-console — the transport's fourth consumer (Phase M.1): the §5.3
 // multiport feature bits, the control queues (`vq 2`/`vq 3`) and the
 // per-port data queues (`vq 0`/`vq 1`, `vq 4`/`vq 5`, ...), and the backend
@@ -1798,8 +2165,8 @@ pub fn negotiate_console(cfg: &impl CommonCfg) -> Result<FeatureMask> {
     cfg.write32(CFG_DEVICE_FEATURE_SELECT, 0);
     let offered_lo = cfg.read32(CFG_DEVICE_FEATURE);
     let multiport = offered_lo & (1 << VIRTIO_CONSOLE_F_MULTIPORT) != 0;
-    let want_lo = (1 << VIRTIO_CONSOLE_F_SIZE)
-        | if multiport { 1 << VIRTIO_CONSOLE_F_MULTIPORT } else { 0 };
+    let want_lo =
+        (1 << VIRTIO_CONSOLE_F_SIZE) | if multiport { 1 << VIRTIO_CONSOLE_F_MULTIPORT } else { 0 };
     negotiate_with(cfg, FeatureMask { lo: want_lo, hi: 1 })
 }
 
@@ -1988,9 +2355,7 @@ impl<M: RingMem> ConsoleQueue<M> {
         }
         let slot = id as usize;
         if slot >= self.buffers.len() || !self.posted[slot] {
-            return Some(Err(
-                "virtio-console: used-ring id for an unposted slot (device fault)",
-            ));
+            return Some(Err("virtio-console: used-ring id for an unposted slot (device fault)"));
         }
         if len > self.buffer_cap {
             return Some(Err("virtio-console: used-ring len beyond the buffer (device fault)"));
@@ -2109,9 +2474,7 @@ impl<M: RingMem> ConsoleQueues<M> {
                 None => {}
             }
         }
-        let slot = queue
-            .free_slot()
-            .ok_or("virtio-console: control TX ring full")?;
+        let slot = queue.free_slot().ok_or("virtio-console: control TX ring full")?;
         if message.len() > queue.buffer_cap() as usize {
             return Err("virtio-console: control message exceeds the buffer");
         }
@@ -2380,7 +2743,12 @@ pub fn encode_sound_hdr(code: u32) -> [u8; SOUND_HDR_LEN] {
 }
 
 /// `virtio_snd_query_info` (PCM_INFO).
-pub fn encode_sound_query_info(code: u32, start_id: u32, count: u32, size: u32) -> [u8; SOUND_QUERY_INFO_LEN] {
+pub fn encode_sound_query_info(
+    code: u32,
+    start_id: u32,
+    count: u32,
+    size: u32,
+) -> [u8; SOUND_QUERY_INFO_LEN] {
     let mut out = [0u8; SOUND_QUERY_INFO_LEN];
     out[0..4].copy_from_slice(&code.to_le_bytes());
     out[4..8].copy_from_slice(&start_id.to_le_bytes());
@@ -2856,8 +3224,7 @@ impl<M: RingMem> SoundPcmQueue<M> {
             let d = data as usize * DESC_STRIDE;
             queue.desc.write_u64(d + DESC_OFF_ADDR, spec.data_pa);
             queue.desc.write_u32(d + DESC_OFF_LEN, spec.data_cap);
-            let data_flags =
-                DESC_F_NEXT | if queue.dir == Dir::Rx { DESC_F_WRITE } else { 0 };
+            let data_flags = DESC_F_NEXT | if queue.dir == Dir::Rx { DESC_F_WRITE } else { 0 };
             queue.desc.write_u16(d + DESC_OFF_FLAGS, data_flags);
             queue.desc.write_u16(d + DESC_OFF_NEXT, status);
             let d = status as usize * DESC_STRIDE;
@@ -2905,13 +3272,7 @@ impl<M: RingMem> SoundPcmQueue<M> {
 
     /// Publish one PCM transfer.  TX data is driver-read; RX data is
     /// device-writable and must cover the whole slot buffer.
-    pub fn post(
-        &mut self,
-        slot: usize,
-        stream_id: u32,
-        data_len: u32,
-        notify: &M,
-    ) -> Result<bool> {
+    pub fn post(&mut self, slot: usize, stream_id: u32, data_len: u32, notify: &M) -> Result<bool> {
         if slot >= self.slots.len() || self.posted[slot] {
             return Err("virtio-sound: posting an unposted PCM slot");
         }
@@ -3067,12 +3428,8 @@ impl<M: RingMem> SoundQueues<M> {
 
     /// Query the first stream's PCM info (status + one record).
     pub fn pcm_info(&mut self, count: u32) -> Result<SoundPcmInfo> {
-        let request = encode_sound_query_info(
-            VIRTIO_SND_R_PCM_INFO,
-            0,
-            count,
-            SOUND_PCM_INFO_LEN as u32,
-        );
+        let request =
+            encode_sound_query_info(VIRTIO_SND_R_PCM_INFO, 0, count, SOUND_PCM_INFO_LEN as u32);
         let reply = self.control.transact(&request, &self.notify, self.control_notify_off)?;
         decode_sound_pcm_info(&reply, 0)
     }
@@ -3241,11 +3598,7 @@ impl<M: RingMem> crate::devaudio::AudioDmaBackend for VirtioSoundBackend<M> {
         })
     }
 
-    fn capture(
-        &mut self,
-        buf: &mut [u8],
-        format: crate::devaudio::PcmFormat,
-    ) -> Result<u64> {
+    fn capture(&mut self, buf: &mut [u8], format: crate::devaudio::PcmFormat) -> Result<u64> {
         let frame = format.frame_bytes();
         let frames = buf.len() / frame;
         if frames == 0 {

@@ -194,6 +194,25 @@ fn alloc_load_draw_and_flush_are_pixel_exact() {
 }
 
 #[test]
+fn uncompressed_load_writes_the_screen_directly() {
+    let mut dev = DrawDevice::with_screen(2, 2);
+    let (id, _new) = new_client(&mut dev);
+    let mut data = open_file(&mut dev, id, b"data", OWRITE);
+    let green: Vec<u8> = [rgba(0, 255, 0, 255); 4].concat();
+    dev.write(&mut data, &load_packet(0, 0, 0, 2, 1, &green[..8]), 0).expect("load top");
+    let red: Vec<u8> = [rgba(255, 0, 0, 255); 2].concat();
+    dev.write(&mut data, &load_packet(0, 0, 1, 2, 1, &red), 0).expect("load bottom");
+    dev.write(&mut data, b"v", 0).expect("flush");
+    let client = dev.client(id).unwrap();
+    for (x, y) in [(0, 0), (1, 0)] {
+        assert_eq!(client.framebuffer().pixel(x, y), Some(GREEN));
+    }
+    for (x, y) in [(0, 1), (1, 1)] {
+        assert_eq!(client.framebuffer().pixel(x, y), Some(RED));
+    }
+}
+
+#[test]
 fn clip_and_repl_limit_the_drawn_rectangle() {
     let mut dev = DrawDevice::with_screen(4, 4);
     let (id, _new) = new_client(&mut dev);

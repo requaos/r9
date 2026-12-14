@@ -25,6 +25,7 @@ use crate::vm::VmTraitImpl;
 use port::fdt::DeviceTree;
 use port::mem::PhysAddr;
 use port::mem::PhysRange;
+use crate::param::KZERO;
 use port::pagealloc::PageAllocError;
 use port::palloc::{self as palloc, FRAME_SIZE, PageAlloc};
 use crate::maplog::ArchFrames;
@@ -303,6 +304,30 @@ pub fn deallocate_physpage(pa: PhysAddr) -> Result<(), PageAllocError> {
     page_alloc().free_frame(pa)?;
     ALLOCATED_FRAMES.fetch_sub(1, Ordering::Relaxed);
     Ok(())
+}
+
+/// Take a contiguous run for a kernel-heap extent and map it at KZERO+PA.
+pub(crate) fn heap_extent(bytes: usize) -> Option<usize> {
+    let frames = bytes.div_ceil(FRAME_SIZE);
+    if frames == 0 {
+        return None;
+    }
+    let first = page_alloc().take_run(frames)?;
+    for frame in 0..frames as u64 {
+        let pa = PhysAddr::new(first.addr() + frame * FRAME_SIZE as u64);
+        let Ok(alias) = crate::fault::map_kernel_alias(pa) else {
+            for rollback in 0..frames as u64 {
+                let pa = PhysAddr::new(first.addr() + rollback * FRAME_SIZE as u64);
+                let _ = page_alloc().free_frame(pa);
+            }
+            return None;
+        };
+        // SAFETY: map_kernel_alias just mapped this exclusively owned frame
+        // read/write in the kernel table; the write covers exactly that page.
+        unsafe { core::ptr::write_bytes(alias, 0, PAGE_SIZE_4K) };
+    }
+    ALLOCATED_FRAMES.fetch_add(frames, Ordering::Relaxed);
+    Some(KZERO + first.addr() as usize)
 }
 
 /// Allocate one 2 MiB-aligned, zeroed block of 512 frames (MEM-24).

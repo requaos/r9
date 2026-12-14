@@ -23,15 +23,17 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::Result;
 use crate::dat::{Chan, OMASK, ORDWR, OREAD, OWRITE, Qid};
-use crate::mcslock::{Lock, LockNode};
+use crate::mcslock::{IrqSpinLock, Lock, LockNode};
+use crate::smp::LockRank;
 
 /// The device-table index this core takes in namec's `#i` arm.
 pub use crate::dat::DEV_DRAW;
+use alloc::sync::Arc;
 
 const QTDIR: u8 = 0x80;
 const QTFILE: u8 = 0x00;
@@ -43,6 +45,7 @@ pub const NODE_CTL: u8 = 0x03;
 pub const NODE_DATA: u8 = 0x04;
 pub const NODE_COLORMAP: u8 = 0x05;
 pub const NODE_REFRESH: u8 = 0x06;
+pub const NODE_MOUSE: u8 = 0x07;
 
 /// The qid packing shared with the other synthetic devices.
 pub const fn qid_path(client_id: u32, node_type: u8) -> u64 {
@@ -213,6 +216,32 @@ impl Framebuffer2D {
             }
         }
     }
+
+    pub fn resize_preserve(&mut self, width: u32, height: u32, color: u32) {
+        if self.width == width && self.height == height {
+            return;
+        }
+        let mut pixels = alloc::vec![color; width as usize * height as usize];
+        let copy_width = self.width.min(width) as usize;
+        let copy_height = self.height.min(height) as usize;
+        for y in 0..copy_height {
+            let old = y * self.width as usize;
+            let new = y * width as usize;
+            pixels[new..new + copy_width].copy_from_slice(&self.pixels[old..old + copy_width]);
+        }
+        self.width = width;
+        self.height = height;
+        self.pixels = pixels;
+    }
+
+    fn scroll_up(&mut self, rows: u32, color: u32) {
+        let rows = rows.min(self.height);
+        let width = self.width as usize;
+        let count = rows as usize * width;
+        self.pixels.copy_within(count.., 0);
+        let end = self.pixels.len();
+        self.pixels[end - count..].fill(color);
+    }
 }
 
 /// A refusal from the draw codec.
@@ -322,7 +351,7 @@ impl Image {
 pub struct DrawClient {
     id: u32,
     refs: usize,
-    fb: Framebuffer2D,
+    fb: Arc<Framebuffer2D>,
     screen: ImageMeta,
     images: BTreeMap<u32, Image>,
     next_image_id: u32,
@@ -347,7 +376,7 @@ impl DrawClient {
         Self {
             id,
             refs: 1,
-            fb: Framebuffer2D::new(width, height, 0x0000_00FF),
+            fb: Arc::new(Framebuffer2D::new(width, height, 0x0000_00FF)),
             screen: ImageMeta {
                 id: 0,
                 rect,
@@ -375,7 +404,7 @@ impl DrawClient {
     }
 
     pub fn framebuffer_mut(&mut self) -> &mut Framebuffer2D {
-        &mut self.fb
+        Arc::make_mut(&mut self.fb)
     }
 
     pub fn screen(&self) -> &ImageMeta {
@@ -435,7 +464,7 @@ impl DrawClient {
 
     fn set_pixel(&mut self, id: u32, x: i32, y: i32, color: u32) {
         if id == 0 {
-            self.fb.put_pixel(x, y, color);
+            Arc::make_mut(&mut self.fb).put_pixel(x, y, color);
         } else if let Some(image) = self.images.get_mut(&id)
             && let Some(index) = image.index(x, y)
             && let Some(slot) = image.pixels.get_mut(index)
@@ -518,6 +547,10 @@ pub struct DrawDevice {
     /// The host scanout resource every client's screen is bound to (the
     /// live 2D backend's), when one was published.
     scanout_res: Option<u32>,
+    cons_x: i32,
+    cons_y: i32,
+    console_claimed: bool,
+    pending_flush: Option<Arc<Framebuffer2D>>,
 }
 
 impl DrawDevice {
@@ -536,6 +569,10 @@ impl DrawDevice {
             width: width.max(1),
             height: height.max(1),
             scanout_res: None,
+            cons_x: 0,
+            cons_y: 0,
+            console_claimed: false,
+            pending_flush: None,
         }
     }
 
@@ -545,6 +582,76 @@ impl DrawDevice {
         for client in self.clients.values_mut() {
             client.screen.gpu_res_id = Some(res);
         }
+    }
+
+    pub fn resize_screen(&mut self, width: u32, height: u32, res: u32) {
+        let width = width.max(1);
+        let height = height.max(1);
+        let rect = Rect::from_coords(0, 0, width as i32, height as i32);
+        self.width = width;
+        self.height = height;
+        self.scanout_res = Some(res);
+        for client in self.clients.values_mut() {
+            Arc::make_mut(&mut client.fb).resize_preserve(width, height, 0x0000_00FF);
+            client.screen.rect = rect;
+            client.screen.clipr = client.screen.clipr.intersect(rect).unwrap_or(rect);
+            client.screen.gpu_res_id = Some(res);
+            client.refresh_bytes.clear();
+            client.refresh.push(rect);
+        }
+    }
+
+    fn console_write(&mut self, bytes: &[u8]) {
+        if self.console_claimed {
+            return;
+        }
+        if !self.clients.contains_key(&0) {
+            self.clients.insert(0, DrawClient::new(0, self.width, self.height, self.scanout_res));
+        }
+        let mut x = self.cons_x;
+        let mut y = self.cons_y;
+        let client = self.clients.get_mut(&0).expect("boot console client");
+        for &byte in bytes {
+            match byte {
+                b'\r' => x = 0,
+                b'\n' => {
+                    x = 0;
+                    y += 8;
+                }
+                8 => {
+                    x = (x - 6).max(0);
+                    Arc::make_mut(&mut client.fb).fill_rect(Rect::from_coords(x, y, x + 6, y + 8), 0x0000_00FF);
+                }
+                b'\t' => x = (x + 24) & !23,
+                32..=126 => {
+                    if x + 6 > self.width as i32 {
+                        x = 0;
+                        y += 8;
+                    }
+                    if y + 8 > self.height as i32 {
+                        Arc::make_mut(&mut client.fb).scroll_up(8, 0x0000_00FF);
+                        y -= 8;
+                    }
+                    Arc::make_mut(&mut client.fb).fill_rect(Rect::from_coords(x, y, x + 6, y + 8), 0x0000_00FF);
+                    for (row, bits) in console_glyph(byte).iter().enumerate() {
+                        for col in 0..5 {
+                            if bits & (1 << (4 - col)) != 0 {
+                                Arc::make_mut(&mut client.fb).put_pixel(x + col, y + row as i32, 0xFFFF_FFFF);
+                            }
+                        }
+                    }
+                    x += 6;
+                }
+                _ => {}
+            }
+            if y + 8 > self.height as i32 {
+                Arc::make_mut(&mut client.fb).scroll_up(8, 0x0000_00FF);
+                y -= 8;
+            }
+        }
+        self.cons_x = x;
+        self.cons_y = y;
+        self.pending_flush = Some(Arc::clone(&client.fb));
     }
 
     /// Install the host VRAM copy hook.
@@ -608,6 +715,8 @@ impl DrawDevice {
             NODE_ROOT => {
                 if name == b"new" {
                     (qid_path(0, NODE_NEW), QTFILE)
+                } else if name == b"mouse" {
+                    (qid_path(0, NODE_MOUSE), QTFILE)
                 } else {
                     let Some(id) = parse_dec_u32(name) else {
                         return Err("devdraw: no such file");
@@ -653,6 +762,9 @@ impl DrawDevice {
             };
         }
         if node == NODE_NEW {
+            if !matches!(access, OREAD | OWRITE | ORDWR) {
+                return Err("devdraw: new opens for reading or writing");
+            }
             if self.clients.len() >= MAX_CLIENTS {
                 return Err("devdraw: too many clients");
             }
@@ -661,10 +773,17 @@ impl DrawDevice {
                 return Err("devdraw: client id space exhausted");
             }
             self.next_client_id += 1;
-            self.clients
-                .insert(id, DrawClient::new(id, self.width, self.height, self.scanout_res));
+            self.clients.insert(id, DrawClient::new(id, self.width, self.height, self.scanout_res));
             let mut nc = c.dup();
             nc.qid = Qid { path: qid_path(id, NODE_NEW), vers: 0, typ: QTFILE };
+            nc.mode = mode;
+            return Ok(nc);
+        }
+        if node == NODE_MOUSE {
+            if access != OREAD {
+                return Err("devdraw: mouse opens read-only");
+            }
+            let mut nc = c.dup();
             nc.mode = mode;
             return Ok(nc);
         }
@@ -688,8 +807,12 @@ impl DrawDevice {
     }
 
     pub fn read(&mut self, c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+        let offset = if offset == u64::MAX { c.offset } else { offset };
         let node = qid_node(c.qid.path);
         let id = qid_client(c.qid.path);
+        if node == NODE_MOUSE {
+            return Ok(read_mouse(buf));
+        }
         if node == NODE_REFRESH {
             let Some(client) = self.clients.get_mut(&id) else {
                 return Err("devdraw: unknown client");
@@ -721,14 +844,7 @@ impl DrawDevice {
                 let Some(client) = self.clients.get(&id) else {
                     return Err("devdraw: unknown client");
                 };
-                let mut s = String::new();
-                push_dec(&mut s, client.id as u64);
-                s.push(' ');
-                push_dec(&mut s, self.width as u64);
-                s.push(' ');
-                push_dec(&mut s, self.height as u64);
-                s.push_str(" 4444\n");
-                s.into_bytes()
+                draw_ctl(client)
             }
             NODE_COLORMAP => {
                 let Some(client) = self.clients.get(&id) else {
@@ -752,7 +868,7 @@ impl DrawDevice {
         let node = qid_node(c.qid.path);
         let id = qid_client(c.qid.path);
         match node {
-            NODE_DATA => {
+            NODE_NEW | NODE_DATA => {
                 self.write_data(id, buf)?;
                 Ok(buf.len() as u64)
             }
@@ -830,7 +946,8 @@ impl DrawDevice {
     }
 
     /// Append bytes to a client's opcode stream and apply every complete
-    /// packet.  A short trailing packet stays buffered for the next write.
+    /// packet in place, without a second full-screen packet allocation.  A
+    /// short trailing packet stays buffered for the next write.
     pub fn write_data(&mut self, id: u32, bytes: &[u8]) -> Result<()> {
         let Some(client) = self.clients.get_mut(&id) else {
             return Err("devdraw: unknown client");
@@ -838,24 +955,35 @@ impl DrawDevice {
         if client.pending.len() + bytes.len() > 4 * 1024 * 1024 {
             return Err("devdraw: draw stream buffer full");
         }
-        client.pending.extend_from_slice(bytes);
+        let mut pending = core::mem::take(&mut client.pending);
+        pending.extend_from_slice(bytes);
+        let mut consumed = 0;
+        let mut result = Ok(());
         loop {
             let len = {
                 let Some(client) = self.clients.get(&id) else {
                     return Err("devdraw: unknown client");
                 };
-                packet_len(client, &client.pending)?
+                match packet_len(client, &pending[consumed..]) {
+                    Ok(len) => len,
+                    Err(error) => {
+                        result = Err(error);
+                        break;
+                    }
+                }
             };
             let Some(len) = len else { break };
-            let packet = {
-                let Some(client) = self.clients.get_mut(&id) else {
-                    return Err("devdraw: unknown client");
-                };
-                client.pending.drain(..len).collect::<Vec<_>>()
-            };
-            self.apply_packet(id, &packet)?;
+            let end = consumed + len;
+            result = self.apply_packet(id, &pending[consumed..end]);
+            consumed = end;
+            if result.is_err() {
+                break;
+            }
         }
-        Ok(())
+        pending.drain(..consumed);
+        let client = self.client_mut_or(id)?;
+        client.pending = pending;
+        result
     }
 
     /// Apply one complete binary packet.
@@ -1038,14 +1166,8 @@ impl DrawDevice {
                     let dirty = core::mem::take(&mut client.dirty);
                     client.refresh.extend(dirty);
                 }
-                // The flush opcode is the scanout boundary: copy the
-                // client's framebuffer to the host resource when a live
-                // 2D backend published a hook.
-                if let Some(hook) = scanout_hook()
-                    && let Some(client) = self.clients.get(&client_id)
-                {
-                    hook(&client.fb)?;
-                }
+                // The outer entry point invokes the GPU hook after releasing DRAW.
+                self.pending_flush = self.clients.get(&client_id).map(|client| Arc::clone(&client.fb));
                 Ok(())
             }
             b'y' => self.load_uncompressed(client_id, packet),
@@ -1291,7 +1413,14 @@ fn read_rect(packet: &[u8], off: usize) -> Result<Rect> {
 
 fn parse_alloc(packet: &[u8]) -> Result<AllocSpec> {
     let (id_at, chan_at, repl_at, rect_at, clip_at, color_at, total) = match packet.len() {
-        51 => (1, 10, 14, 15, 31, 47, 51),
+        51 => {
+            let compact = u32::from_le_bytes(packet[10..14].try_into().expect("4"));
+            if format_from_chan(compact).is_some() {
+                (1, 10, 14, 15, 31, 47, 51)
+            } else {
+                (1, 14, 18, 19, 35, 47, 51)
+            }
+        }
         49 => (1, 8, 12, 13, 29, 45, 49),
         _ => return Err(DrawError::Truncated.message()),
     };
@@ -1310,8 +1439,12 @@ fn parse_alloc(packet: &[u8]) -> Result<AllocSpec> {
 
 fn looks_like_alloc51(pending: &[u8]) -> bool {
     pending.len() >= 14
-        && pending[9] <= 2
-        && format_from_chan(u32::from_le_bytes(pending[10..14].try_into().expect("4"))).is_some()
+        && ((pending[9] <= 2
+            && format_from_chan(u32::from_le_bytes(pending[10..14].try_into().expect("4")))
+                .is_some())
+            || (pending.len() >= 18
+                && format_from_chan(u32::from_le_bytes(pending[14..18].try_into().expect("4")))
+                    .is_some()))
 }
 
 /// The length of the complete packet at the front of `pending`, if any.
@@ -1585,27 +1718,171 @@ fn parse_dec_u64(bytes: &[u8]) -> Option<u64> {
     Some(value)
 }
 
-fn push_dec(s: &mut String, mut value: u64) {
-    let mut digits = [0u8; 20];
-    let mut n = 0;
-    loop {
-        digits[n] = b'0' + (value % 10) as u8;
-        n += 1;
-        value /= 10;
-        if value == 0 {
-            break;
-        }
+fn ctl_field(record: &mut Vec<u8>, text: impl Into<String>) {
+    let text = text.into();
+    let start = record.len();
+    record.resize(start + 12, b' ');
+    let at = start + 11 - text.len();
+    record[at..at + text.len()].copy_from_slice(text.as_bytes());
+}
+
+fn draw_ctl(client: &DrawClient) -> Vec<u8> {
+    let mut record = Vec::with_capacity(144);
+    ctl_field(&mut record, client.id.to_string());
+    ctl_field(&mut record, "0");
+    ctl_field(&mut record, "4444");
+    ctl_field(&mut record, if client.screen.repl { "1" } else { "0" });
+    for value in [
+        client.screen.rect.min.x,
+        client.screen.rect.min.y,
+        client.screen.rect.max.x,
+        client.screen.rect.max.y,
+        client.screen.clipr.min.x,
+        client.screen.clipr.min.y,
+        client.screen.clipr.max.x,
+        client.screen.clipr.max.y,
+    ] {
+        ctl_field(&mut record, value.to_string());
     }
-    while n > 0 {
-        n -= 1;
-        s.push(digits[n] as char);
-    }
+    record
 }
 
 // ---------------------------------------------------------------------------
 // The live device: namec's `#i` arms and the 2D scanout hook.
 // ---------------------------------------------------------------------------
 
+struct MouseStream {
+    records: [[u8; 49]; 256],
+    head: usize,
+    len: usize,
+    partial: Option<([u8; 49], usize)>,
+    msec: u32,
+}
+
+impl MouseStream {
+    fn push(&mut self, record: [u8; 49]) {
+        if self.len == self.records.len() {
+            self.head = (self.head + 1) % self.records.len();
+            self.len -= 1;
+        }
+        let at = (self.head + self.len) % self.records.len();
+        self.records[at] = record;
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<[u8; 49]> {
+        if self.len == 0 {
+            return None;
+        }
+        let record = self.records[self.head];
+        self.head = (self.head + 1) % self.records.len();
+        self.len -= 1;
+        Some(record)
+    }
+}
+
+static MOUSE: IrqSpinLock<MouseStream> = IrqSpinLock::new(
+    "devmouse",
+    LockRank::MouseIrq,
+    MouseStream { records: [[b' '; 49]; 256], head: 0, len: 0, partial: None, msec: 0 },
+);
+type MousePollHook = fn();
+static MOUSE_POLL_HOOK: Lock<Option<MousePollHook>> = Lock::new("devmousepoll", None);
+
+pub fn set_mouse_poll_hook(hook: MousePollHook) {
+    let node = LockNode::new();
+    *MOUSE_POLL_HOOK.lock(&node) = Some(hook);
+}
+
+fn mouse_field(out: &mut [u8], value: i32) {
+    out.fill(b' ');
+    let negative = value < 0;
+    let mut magnitude = value.unsigned_abs();
+    let mut digits = [0u8; 12];
+    let mut len = 0;
+    loop {
+        digits[len] = b'0' + (magnitude % 10) as u8;
+        len += 1;
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    let mut at = out.len() - 1 - len - usize::from(negative);
+    if negative {
+        out[at] = b'-';
+        at += 1;
+    }
+    while len > 0 {
+        len -= 1;
+        out[at] = digits[len];
+        at += 1;
+    }
+}
+
+fn queue_mouse(opcode: u8, x: i32, y: i32, buttons: i32) {
+    let node = LockNode::new();
+    let mut mouse = MOUSE.lock(&node);
+    mouse.msec = mouse.msec.wrapping_add(1);
+    let mut record = [b' '; 49];
+    record[0] = opcode;
+    mouse_field(&mut record[1..13], x);
+    mouse_field(&mut record[13..25], y);
+    mouse_field(&mut record[25..37], buttons);
+    mouse_field(&mut record[37..49], mouse.msec as i32);
+    mouse.push(record);
+}
+
+pub fn push_mouse(x: i32, y: i32, buttons: i32) {
+    queue_mouse(b'm', x, y, buttons);
+}
+
+pub fn mouse_pending() -> bool {
+    let node = LockNode::new();
+    let mouse = MOUSE.lock(&node);
+    mouse.partial.is_some() || mouse.len != 0
+}
+
+fn push_resize_mouse(width: u32, height: u32) {
+    queue_mouse(b'r', width as i32, height as i32, 0);
+}
+
+fn read_mouse(buf: &mut [u8]) -> u64 {
+    loop {
+        // The timer wakes blocked readers on a display event; the controlq
+        // transaction runs here in process context, outside the DRAW lock.
+        let _ = crate::devgpu::poll_resize();
+        if let Some(hook) = {
+            let node = LockNode::new();
+            *MOUSE_POLL_HOOK.lock(&node)
+        } {
+            hook();
+        }
+        crate::smp::prepare_block();
+        let node = LockNode::new();
+        let mut mouse = MOUSE.lock(&node);
+        let (record, mut at) = match mouse.partial.take() {
+            Some(partial) => partial,
+            None => match mouse.pop() {
+                Some(record) => (record, 0),
+                None => {
+                    drop(mouse);
+                    crate::devcons::block_current();
+                    continue;
+                }
+            },
+        };
+        let n = core::cmp::min(buf.len(), 49 - at);
+        buf[..n].copy_from_slice(&record[at..at + n]);
+        at += n;
+        if at < 49 {
+            mouse.partial = Some((record, at));
+        }
+        return n as u64;
+    }
+}
+
+static EARLY_CONS: Lock<Vec<u8>> = Lock::new("earlycons", Vec::new());
 static DRAW: Lock<Option<DrawDevice>> = Lock::new("devdraw", None);
 type ScanoutHook = fn(&Framebuffer2D) -> Result<()>;
 static SCANOUT_HOOK: Lock<Option<ScanoutHook>> = Lock::new("drawscanout", None);
@@ -1614,11 +1891,35 @@ static SCANOUT_HOOK: Lock<Option<ScanoutHook>> = Lock::new("drawscanout", None);
 pub fn set_scanout_hook(hook: ScanoutHook) {
     let node = LockNode::new();
     *SCANOUT_HOOK.lock(&node) = Some(hook);
+    let early = core::mem::take(&mut *EARLY_CONS.lock(&node));
+    if !early.is_empty() {
+        console_write(&early);
+    }
 }
 
 fn scanout_hook() -> Option<ScanoutHook> {
     let node = LockNode::new();
     *SCANOUT_HOOK.lock(&node)
+}
+
+pub fn console_write(bytes: &[u8]) {
+    let Some(hook) = scanout_hook() else {
+        let node = LockNode::new();
+        let mut early = EARLY_CONS.lock(&node);
+        let excess = early.len().saturating_add(bytes.len()).saturating_sub(64 * 1024);
+        if excess > 0 {
+            early.drain(..excess);
+        }
+        early.extend_from_slice(bytes);
+        return;
+    };
+    let pending = with_device(|device| {
+        device.console_write(bytes);
+        Ok(device.pending_flush.take())
+    });
+    if let Ok(Some(fb)) = pending {
+        let _ = hook(&fb);
+    }
 }
 
 /// Publish the live screen: its size and the host scanout resource every
@@ -1629,10 +1930,11 @@ pub fn publish_screen(width: u32, height: u32, res: Option<u32>) {
     let mut guard = DRAW.lock(&node);
     match guard.as_mut() {
         Some(device) => {
-            device.width = width.max(1);
-            device.height = height.max(1);
             if let Some(res) = res {
-                device.set_scanout_resource(res);
+                device.resize_screen(width, height, res);
+            } else {
+                device.width = width.max(1);
+                device.height = height.max(1);
             }
         }
         None => {
@@ -1643,6 +1945,22 @@ pub fn publish_screen(width: u32, height: u32, res: Option<u32>) {
             *guard = Some(device);
         }
     }
+}
+
+pub fn resize_live_screen(width: u32, height: u32, res: u32) {
+    let node = LockNode::new();
+    let mut guard = DRAW.lock(&node);
+    guard
+        .get_or_insert_with(|| DrawDevice::with_screen(width, height))
+        .resize_screen(width, height, res);
+    drop(guard);
+    push_resize_mouse(width, height);
+}
+
+pub fn live_screen_size() -> (u32, u32) {
+    let node = LockNode::new();
+    let guard = DRAW.lock(&node);
+    guard.as_ref().map_or((1024, 768), |device| (device.width, device.height))
 }
 
 /// Install the GFX-04 host-blit hook.
@@ -1670,17 +1988,37 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
 
 /// Open a walked node.
 pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
-    with_device(|device| device.open(c, mode))
+    let opened = with_device(|device| device.open(c, mode))?;
+    if qid_node(opened.qid.path) == NODE_NEW {
+        let _ = with_device(|device| {
+            device.clients.remove(&0);
+            device.cons_x = 0;
+            device.cons_y = 0;
+            device.console_claimed = true;
+            Ok(())
+        });
+    }
+    Ok(opened)
 }
 
 /// Read a node at an offset.
 pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+    if qid_node(c.qid.path) == NODE_MOUSE {
+        return Ok(read_mouse(buf));
+    }
+    let _ = crate::devgpu::poll_resize();
     with_device(|device| device.read(c, buf, offset))
 }
 
 /// Write a node at an offset.
 pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
-    with_device(|device| device.write(c, buf, offset))
+    let _ = crate::devgpu::poll_resize();
+    let written = with_device(|device| device.write(c, buf, offset))?;
+    let pending = with_device(|device| Ok(device.pending_flush.take()))?;
+    if let (Some(hook), Some(fb)) = (scanout_hook(), pending) {
+        hook(&fb)?;
+    }
+    Ok(written)
 }
 
 /// Close one open reference.
@@ -1725,6 +2063,7 @@ impl DrawDevice {
             NODE_DATA => b"data",
             NODE_COLORMAP => b"colormap",
             NODE_REFRESH => b"refresh",
+            NODE_MOUSE => b"mouse",
             _ => return Err("devdraw: stat of unknown file"),
         };
         let need = 41 + (2 + name.len()) + 3 * (2 + 6);
@@ -1754,7 +2093,7 @@ impl DrawDevice {
 /// screen, the `'v'` flush (which reaches the live 2D scanout when one is
 /// published), and the refresh stream's rect.  Boot context, once.
 pub fn boot_check() -> Result<()> {
-    with_device(|device| {
+    let (client, width, height, pending) = with_device(|device| {
         let root = device.attach();
         let new = device.walk(&root, b"new")?;
         let opened = device.open(&new, ORDWR)?;
@@ -1800,13 +2139,79 @@ pub fn boot_check() -> Result<()> {
         if rect.dx() != 64 || rect.dy() != 64 {
             return Err("devdraw: the flushed rect is not the drawn 64x64");
         }
-        crate::println!(
-            "devdraw: #i client {client} screen {}x{} draw 64x64 flush ok",
-            device.width,
-            device.height
-        );
-        Ok(())
-    })
+        Ok((client, device.width, device.height, device.pending_flush.take()))
+    })?;
+    if let (Some(hook), Some(fb)) = (scanout_hook(), pending) {
+        hook(&fb)?;
+    }
+    crate::println!("devdraw: #i client {client} screen {width}x{height} draw 64x64 flush ok");
+    Ok(())
+}
+
+fn console_glyph(byte: u8) -> [u8; 7] {
+    match byte.to_ascii_uppercase() as char {
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        '.' => [0, 0, 0, 0, 0, 0x0C, 0x0C],
+        ',' => [0, 0, 0, 0, 0x0C, 0x04, 0x08],
+        ':' => [0, 0x0C, 0x0C, 0, 0x0C, 0x0C, 0],
+        '-' => [0, 0, 0, 0x1F, 0, 0, 0],
+        '_' => [0, 0, 0, 0, 0, 0, 0x1F],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        '\\' => [0x10, 0x08, 0x08, 0x04, 0x02, 0x02, 0x01],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
+        ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+        '+' => [0, 0x04, 0x04, 0x1F, 0x04, 0x04, 0],
+        '=' => [0, 0, 0x1F, 0, 0x1F, 0, 0],
+        '*' => [0, 0x0A, 0x04, 0x1F, 0x04, 0x0A, 0],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0, 0x04],
+        '?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0, 0x04],
+        '\'' => [0x04, 0x04, 0x08, 0, 0, 0, 0],
+        '"' => [0x0A, 0x0A, 0, 0, 0, 0, 0],
+        '#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
+        '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
+        '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
+        '>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
+        '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        '@' => [0x0E, 0x11, 0x01, 0x0D, 0x15, 0x15, 0x0E],
+        _ => [0; 7],
+    }
 }
 
 fn rect_bytes(rect: Rect) -> [u8; 16] {
@@ -1816,4 +2221,98 @@ fn rect_bytes(rect: Rect) -> [u8; 16] {
     b[8..12].copy_from_slice(&rect.max.x.to_le_bytes());
     b[12..16].copy_from_slice(&rect.max.y.to_le_bytes());
     b
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::*;
+
+    #[test]
+    fn default_screen_is_1024_by_768() {
+        let device = DrawDevice::new();
+        assert_eq!((device.width, device.height), (1024, 768));
+    }
+
+    #[test]
+    fn mouse_records_are_fixed_width_and_the_ring_drops_oldest() {
+        let mut field = [b' '; 12];
+        mouse_field(&mut field, -123);
+        assert_eq!(&field, b"       -123 ");
+        let mut stream =
+            MouseStream { records: [[b' '; 49]; 256], head: 0, len: 0, partial: None, msec: 0 };
+        for n in 0..=256u16 {
+            let mut record = [b' '; 49];
+            record[0] = n as u8;
+            stream.push(record);
+        }
+        assert_eq!(stream.len, 256);
+        assert_eq!(stream.head, 1);
+        assert_eq!(stream.pop().expect("oldest live record")[0], 1);
+    }
+
+    #[test]
+    fn new_control_record_is_144_bytes_and_new_accepts_draw_writes() {
+        let mut device = DrawDevice::with_screen(1024, 768);
+        let root = device.attach();
+        let new = device.walk(&root, b"new").expect("walk new");
+        let mut opened = device.open(&new, ORDWR).expect("open new");
+        let mut record = [0u8; 144];
+        assert_eq!(device.read(&mut opened, &mut record, u64::MAX).expect("read ctl"), 144);
+        assert_eq!(opened.offset, 144);
+        assert_eq!(record.chunks_exact(12).count(), 12);
+        assert!(record.chunks_exact(12).any(|field| field == b"       4444 "));
+        assert!(record.chunks_exact(12).any(|field| field == b"       1024 "));
+        assert!(record.chunks_exact(12).any(|field| field == b"        768 "));
+        device.write(&mut opened, b"v", 0).expect("flush through new");
+        let client_id = qid_client(opened.qid.path);
+        let mut alloc = [0u8; 51];
+        alloc[0] = b'b';
+        alloc[1..5].copy_from_slice(&1u32.to_le_bytes());
+        alloc[14..18].copy_from_slice(&CHAN_RGBA32.to_le_bytes());
+        alloc[19..35].copy_from_slice(&rect_bytes(Rect::from_coords(0, 0, 16, 16)));
+        alloc[35..51].copy_from_slice(&rect_bytes(Rect::from_coords(0, 0, 16, 16)));
+        device.write(&mut opened, &alloc, 0).expect("client-library alloc layout");
+        let client = device.client(client_id).expect("client");
+        assert_eq!(client.image(1).expect("allocated image").rect, Rect::from_coords(0, 0, 16, 16));
+    }
+
+    #[test]
+    fn resize_preserves_overlap_rebinds_and_notifies_refresh() {
+        let mut device = DrawDevice::with_screen(64, 64);
+        let root = device.attach();
+        let new = device.walk(&root, b"new").expect("walk new");
+        let opened = device.open(&new, ORDWR).expect("open new");
+        let client_id = qid_client(opened.qid.path);
+        let client = device.client_mut(client_id).expect("client");
+        Arc::make_mut(&mut client.fb).put_pixel(3, 4, 0x1122_3344);
+
+        device.resize_screen(128, 96, 7);
+        let client = device.client(client_id).expect("resized client");
+        assert_eq!((client.fb.width(), client.fb.height()), (128, 96));
+        assert_eq!(client.fb.pixel(3, 4), Some(0x1122_3344));
+        assert_eq!(client.fb.pixel(100, 80), Some(0x0000_00FF));
+        assert_eq!(client.screen.rect, Rect::from_coords(0, 0, 128, 96));
+        assert_eq!(client.screen.gpu_res_id, Some(7));
+
+        let dir = device.walk(&root, client_id.to_string().as_bytes()).expect("client dir");
+        let refresh = device.walk(&dir, b"refresh").expect("refresh");
+        let mut refresh = device.open(&refresh, OREAD).expect("open refresh");
+        let mut bytes = [0u8; 16];
+        assert_eq!(device.read(&mut refresh, &mut bytes, 0).expect("read refresh"), 16);
+        assert_eq!(
+            Rect::from_coords(
+                i32::from_le_bytes(bytes[0..4].try_into().expect("4")),
+                i32::from_le_bytes(bytes[4..8].try_into().expect("4")),
+                i32::from_le_bytes(bytes[8..12].try_into().expect("4")),
+                i32::from_le_bytes(bytes[12..16].try_into().expect("4")),
+            ),
+            Rect::from_coords(0, 0, 128, 96)
+        );
+
+        device.resize_screen(32, 32, 8);
+        let client = device.client(client_id).expect("shrunk client");
+        assert_eq!(client.fb.pixel(3, 4), Some(0x1122_3344));
+        assert_eq!(client.fb.pixel(40, 40), None);
+        assert_eq!(client.screen.gpu_res_id, Some(8));
+    }
 }

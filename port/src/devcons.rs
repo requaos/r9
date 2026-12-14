@@ -1439,6 +1439,12 @@ fn cons_hooks() -> crate::Result<ConsHooks> {
     CONS_HOOKS.lock(&node).ok_or("devcons: cons read path not initialized (no hooks)")
 }
 
+pub fn block_current() {
+    if let Ok(hooks) = cons_hooks() {
+        (hooks.block)();
+    }
+}
+
 /// The cooked-mode special bytes (the donor's switch; BACKSPACE/DELETE/
 /// CTLU/CTLD constants live at the top of this file).
 const CR: u8 = b'\r';

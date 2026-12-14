@@ -39,6 +39,8 @@ pub fn init(dt: &DeviceTree) {
             }
         }
     });
+    #[cfg(dev_gpu)]
+    port::console::set_mirror(port::devdraw::console_write);
 }
 
 /// devcons device write: the syscall PWRITE path for devcons
@@ -55,8 +57,17 @@ pub fn cons_write(buf: &[u8]) -> u64 {
 /// phase).  Under cfg(not(dev_exec)) no RX ring exists (bytes echo
 /// instead), and no EL0 reader can exist either — return 0.
 #[cfg(dev_exec)]
-pub fn cons_read(buf: &mut [u8]) -> u64 {
-    super::pl011::cons_rx_drain(buf) as u64
+pub fn cons_read(buf: &mut [u8]) -> usize {
+    let serial = super::pl011::cons_rx_drain(buf);
+    #[cfg(dev_gpu)]
+    {
+        let input = super::pci::virtio_input_read_cons(&mut buf[serial..]);
+        return serial + input;
+    }
+    #[cfg(not(dev_gpu))]
+    {
+        serial
+    }
 }
 
 #[cfg(not(dev_exec))]
@@ -102,7 +113,8 @@ pub fn rng_seed_read(buf: &mut [u8]) -> usize {
         let Ok(total) = port::fdt::DeviceTree::header_totalsize(prefix) else {
             return 0;
         };
-        let Ok(dt) = port::fdt::DeviceTree::new(core::slice::from_raw_parts(va as *const u8, total))
+        let Ok(dt) =
+            port::fdt::DeviceTree::new(core::slice::from_raw_parts(va as *const u8, total))
         else {
             return 0;
         };
