@@ -447,14 +447,18 @@ impl Regex {
                 if position >= text.len() {
                     break;
                 }
-                let advance = text[position..].chars().next().expect("in range").len_utf8();
-                position += advance;
+                let Some(ch) = text.get(position..).and_then(|s| s.chars().next()) else {
+                    break;
+                };
+                position += ch.len_utf8();
                 continue;
             }
             if position >= text.len() {
                 break;
             }
-            let ch = text[position..].chars().next().expect("in range");
+            let Some(ch) = text.get(position..).and_then(|s| s.chars().next()) else {
+                break;
+            };
             let next_position = position + ch.len_utf8();
             generation += 1;
             let mut nlist = Vec::new();

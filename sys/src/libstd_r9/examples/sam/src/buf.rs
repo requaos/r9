@@ -113,12 +113,14 @@ impl Buffer {
     }
 
     pub fn text(&self) -> String {
-        String::from_utf8(self.logical_bytes(0, self.len())).expect("buffer is always UTF-8")
+        String::from_utf8(self.logical_bytes(0, self.len()))
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
     }
 
     pub fn slice(&self, span: Span) -> Result<String, BufferError> {
         self.validate_span(span)?;
-        Ok(String::from_utf8(self.logical_bytes(span.start, span.end)).expect("UTF-8"))
+        let bytes = self.logical_bytes(span.start, span.end);
+        String::from_utf8(bytes).map_err(|_| BufferError::NotCharBoundary(span.start))
     }
 
     pub fn len(&self) -> usize {
@@ -205,7 +207,8 @@ impl Buffer {
         if span.is_empty() {
             return Ok(());
         }
-        let text = String::from_utf8(self.logical_bytes(span.start, span.end)).expect("UTF-8");
+        let text = String::from_utf8(self.logical_bytes(span.start, span.end))
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
         self.move_gap(span.start);
         self.gap_end += span.len();
         self.cursor = if self.cursor <= span.start {
