@@ -782,7 +782,10 @@ fn sys_bind(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     };
     let tgt = match namec::namec(&old, slash, dot, &proc.pgrp, NamecMode::MountTarget) {
         Ok(c) => c,
-        Err(msg) => return err(proc, msg),
+        Err(msg) => {
+            port::namec::close_chan(&src);
+            return err(proc, msg);
+        }
     };
     let pg = proc.pgrp.clone();
     let node = LockNode::new();
@@ -1018,11 +1021,15 @@ fn sys_mount(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     mnt_chan.untrusted_wire = legacy_wire;
 
     let (Some(slash), Some(dot)) = (proc.slash.as_ref(), proc.dot.as_ref()) else {
+        port::namec::close_chan(&mnt_chan);
         return err(proc, "mount: no namespace (pre-exec)");
     };
     let tgt = match namec::namec(&old, slash, dot, &proc.pgrp, NamecMode::MountTarget) {
         Ok(c) => c,
-        Err(msg) => return err(proc, msg),
+        Err(msg) => {
+            port::namec::close_chan(&mnt_chan);
+            return err(proc, msg);
+        }
     };
     mnt_chan.path = tgt.path.clone();
     let pg = proc.pgrp.clone();
@@ -1442,6 +1449,26 @@ fn sys_semacquire(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     1
 }
 
+/// Atomic checked release on a user semaphore word: refuses negative `delta`,
+/// negative current word values, and signed `i32` overflow (`cur + delta >
+/// i32::MAX`) without mutating the word.
+fn sem_try_release(atom: &AtomicI32, delta: i32) -> Option<i32> {
+    if delta < 0 {
+        return None;
+    }
+    let mut cur = atom.load(Ordering::Acquire);
+    loop {
+        if cur < 0 {
+            return None;
+        }
+        let next = cur.checked_add(delta)?;
+        match atom.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::Acquire) {
+            Ok(_) => return Some(next),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 /// SEMRELEASE(38): addr, delta.  Add `delta` to the word, then wake up
 /// to `delta` waiters registered on the word's PA.  Returns the new
 /// value.
@@ -1451,24 +1478,19 @@ fn sys_semrelease(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     };
     let addr = args[0]; // a full-width pointer arg (no masking)
     let delta = (args[1] & 0xffff_ffff) as i32; // delta is an int
-    if addr & 3 != 0 {
+    if addr & 3 != 0 || delta < 0 {
         return err(proc, "bad arg in system call");
     }
     let word = match UserSliceMut::new(proc, addr, 4) {
         Ok(w) => w,
         Err(_) => return err(proc, "bad arg in system call"),
     };
-    let value = sem_word_read(&word);
-    if delta < 0 || value < 0 {
-        return err(proc, "bad arg in system call");
-    }
     let Some(pa) = sem_word_pa(proc, addr) else {
         return err(proc, "bad arg in system call");
     };
-    let new = value + delta;
-    // The donor's release is a cmpswap add (`while(!cmpswap(addr, value,
-    // value+delta))`): two releases on two processors must both land.
-    sem_word(&word).fetch_add(delta, Ordering::SeqCst);
+    let Some(new) = sem_try_release(sem_word(&word), delta) else {
+        return err(proc, "bad arg in system call");
+    };
     proc::sem_wake(pa, delta as u64);
     new as u64
 }
@@ -1668,6 +1690,7 @@ fn sys_dup(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         };
     }
     if new < 0 {
+        port::namec::close_chan(&c);
         return err(proc, "dup: bad new fd");
     }
     match proc.fd_install_at(new as u64, c) {
@@ -4109,6 +4132,64 @@ mod tests {
         // No child left, the note still queued: the children are answered.
         assert_eq!(call(&mut mock), u64::MAX);
         assert_eq!(errstr_of(mock.proc()), "await: no children");
+    }
+
+    #[test]
+    fn semrelease_rejects_i32_overflow_without_mutating_word() {
+        let mut mock = MockStack::new("tsemovf");
+        let sem_va = (mock.base() + 64) & !3;
+        let sem_off = (sem_va - mock.base()) as usize;
+        mock.buf[sem_off..sem_off + 4].copy_from_slice(&1i32.to_le_bytes());
+
+        let mut frame = Ureg::zeroed();
+        frame.bp = SEMRELEASE;
+        frame.sp = mock.base();
+        mock.put(8, sem_va);
+        mock.put(16, i32::MAX as u32 as u64);
+        dispatch_proc(SEMRELEASE, &mut frame, mock.proc());
+        assert_eq!(frame.ax, u64::MAX);
+        assert_eq!(errstr_of(mock.proc()), "bad arg in system call");
+        assert_eq!(
+            i32::from_le_bytes(mock.buf[sem_off..sem_off + 4].try_into().unwrap()),
+            1,
+            "overflowing semrelease must leave user word untouched"
+        );
+
+        mock.put(16, 4);
+        dispatch_proc(SEMRELEASE, &mut frame, mock.proc());
+        assert_eq!(frame.ax, 5);
+        assert_eq!(i32::from_le_bytes(mock.buf[sem_off..sem_off + 4].try_into().unwrap()), 5);
+    }
+
+    #[test]
+    fn dup_negative_target_closes_cloned_pipe_chan() {
+        let mut mock = MockStack::new("tdupleak");
+        let call = |mock: &mut MockStack, nr: u64, a0: u64, a1: u64, a2: u64, a3: u64| -> u64 {
+            let mut frame = Ureg::zeroed();
+            frame.bp = nr;
+            frame.sp = mock.base();
+            mock.put(8, a0);
+            mock.put(16, a1);
+            mock.put(24, a2);
+            mock.put(32, a3);
+            dispatch_proc(nr, &mut frame, mock.proc());
+            frame.ax
+        };
+        let fds_va = mock.base() + 64;
+        assert_eq!(call(&mut mock, PIPE, fds_va, 0, 0, 0), 0);
+        let fd0 = u32::from_le_bytes(mock.buf[64..68].try_into().unwrap()) as u64;
+        let fd1 = u32::from_le_bytes(mock.buf[68..72].try_into().unwrap()) as u64;
+
+        // `dup(fd0, -2)` must fail AND close its cloned reference to `fd0`.
+        assert_eq!(call(&mut mock, DUP, fd0, (-2i32 as u32) as u64, 0, 0), u64::MAX);
+        assert_eq!(errstr_of(mock.proc()), "dup: bad new fd");
+
+        // Closing `fd0` drops the reader open-count to 0; writing to `fd1` must now
+        // fail immediately instead of succeeding into a leaked reader reference.
+        assert_eq!(call(&mut mock, CLOSE, fd0, 0, 0, 0), 0);
+        mock.buf[96] = b'z';
+        assert_eq!(call(&mut mock, PWRITE, fd1, mock.base() + 96, 1, u64::MAX), u64::MAX);
+        assert_eq!(call(&mut mock, CLOSE, fd1, 0, 0, 0), 0);
     }
 }
 
