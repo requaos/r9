@@ -978,16 +978,28 @@ pub(crate) fn pml4_map_user(
     pa: u64,
     leaf: u64,
 ) -> Result<[Option<u64>; 3]> {
+    if va >= (USER_PML4_SLOTS << 39) {
+        return Err("pml4_map_user: VA outside canonical user half");
+    }
     let mut created: [Option<u64>; 3] = [None, None, None];
+    let mut parents: [u64; 3] = [0; 3];
     let inter = PTE_P | PTE_RW | PTE_US;
     let mut table_pa = pml4_pa;
     for level in 0..3 {
+        parents[level] = table_pa;
         let shift = 39 - 9 * level;
         let idx = (va >> shift) & 0x1ff;
         let next = {
             let e = table_entry(table_pa, idx);
             if e & PTE_P != 0 {
                 if level == 2 && (e & PTE_PS != 0) {
+                    for l in (0..level).rev() {
+                        if let Some(child) = created[l] {
+                            let pidx = (va >> (39 - 9 * l)) & 0x1ff;
+                            set_table_entry(parents[l], pidx, 0);
+                            free_phys_page(child);
+                        }
+                    }
                     return Err("pml4_map_user: 2 MiB leaf present at VA");
                 }
                 e & 0x000f_ffff_ffff_f000
@@ -996,10 +1008,11 @@ pub(crate) fn pml4_map_user(
                     Ok(np) => np,
                     Err(msg) => {
                         for l in (0..level).rev() {
-                            let pidx = (va >> (39 - 9 * l)) & 0x1ff;
-                            let parent = if l == 0 { pml4_pa } else { created[l - 1].unwrap() };
-                            set_table_entry(parent, pidx, 0);
-                            free_phys_page(created[l].unwrap());
+                            if let Some(child) = created[l] {
+                                let pidx = (va >> (39 - 9 * l)) & 0x1ff;
+                                set_table_entry(parents[l], pidx, 0);
+                                free_phys_page(child);
+                            }
                         }
                         return Err(msg);
                     }
@@ -1032,13 +1045,18 @@ pub(crate) fn pml4_map_user_2m(
     pa: u64,
     leaf: u64,
 ) -> Result<([Option<u64>; 2], Option<u64>)> {
+    if va >= (USER_PML4_SLOTS << 39) {
+        return Err("pml4_map_user_2m: VA outside canonical user half");
+    }
     if va & PAGE_MASK_2M != 0 || pa & (PAGE_MASK_2M as u64) != 0 {
         return Err("pml4_map_user_2m: unaligned VA or PA");
     }
     let mut created: [Option<u64>; 2] = [None, None];
+    let mut parents: [u64; 2] = [0; 2];
     let inter = PTE_P | PTE_RW | PTE_US;
     let mut table_pa = pml4_pa;
     for level in 0..2 {
+        parents[level] = table_pa;
         let shift = 39 - 9 * level;
         let idx = (va >> shift) & 0x1ff;
         let next = {
@@ -1050,10 +1068,11 @@ pub(crate) fn pml4_map_user_2m(
                     Ok(np) => np,
                     Err(msg) => {
                         for l in (0..level).rev() {
-                            let pidx = (va >> (39 - 9 * l)) & 0x1ff;
-                            let parent = if l == 0 { pml4_pa } else { created[l - 1].unwrap() };
-                            set_table_entry(parent, pidx, 0);
-                            free_phys_page(created[l].unwrap());
+                            if let Some(child) = created[l] {
+                                let pidx = (va >> (39 - 9 * l)) & 0x1ff;
+                                set_table_entry(parents[l], pidx, 0);
+                                free_phys_page(child);
+                            }
                         }
                         return Err(msg);
                     }
@@ -8592,6 +8611,52 @@ mod attach_tests {
         }
         free_phys_page(pml4_pa);
         assert_eq!(frames_outstanding(), before, "no leaked mock table pages");
+    }
+
+    #[test]
+    fn pml4_map_user_and_2m_oom_rollback_preserve_existing_upper_tables_and_reject_kernel_va() {
+        let before = frames_outstanding();
+        let pml4_pa = alloc_phys_page().expect("pml4");
+
+        // Reject non-user VAs (>= 1 << 47) without touching kernel PML4[256..512].
+        assert!(pml4_map_user(pml4_pa, 1usize << 47, 0x10_0000, SegKind::Bss.pte()).is_err());
+        assert!(pml4_map_user_2m(pml4_pa, 1usize << 47, 0x40_0000, SegKind::Attached.pte()).is_err());
+        assert!(pml4_map_user(pml4_pa, 0xffff_8000_0000_0000, 0x10_0000, SegKind::Bss.pte()).is_err());
+
+        // Seed PML4[0] -> PDPT -> PD[0] -> PT via one live 4 KiB mapping.
+        let seeded = pml4_map_user(pml4_pa, 0x20_0000, 0x10_0000, SegKind::Text.pte())
+            .expect("seed mapping");
+        let pml4_0 = table_entry(pml4_pa, 0);
+        let pdpt_pa = seeded[0].expect("pdpt");
+        assert_ne!(pml4_0 & PTE_P, 0);
+        let baseline = frames_outstanding();
+
+        // 1) Fail at level 1 (PD alloc) with preexisting PML4[0]: must NOT
+        //    clear PML4[0] or panic on created[0].unwrap().
+        set_mock_page_limit(Some(baseline));
+        assert!(pml4_map_user(pml4_pa, 0x4000_0000, 0x20_0000, SegKind::Bss.pte()).is_err());
+        assert!(pml4_map_user_2m(pml4_pa, 0x4000_0000, 0x40_0000, SegKind::Attached.pte()).is_err());
+        set_mock_page_limit(None);
+        assert_eq!(table_entry(pml4_pa, 0), pml4_0, "live PML4[0] preserved");
+        assert_eq!(table_entry(pdpt_pa, 1), 0);
+        assert_eq!(frames_outstanding(), baseline);
+
+        // 2) Succeed at level 1 (PD alloc) and fail at level 2 (PT alloc)
+        //    with preexisting PML4[0]: must unlink PDPT[1], free the new PD,
+        //    and keep PML4[0] intact without panicking.
+        set_mock_page_limit(Some(baseline + 1));
+        assert!(pml4_map_user(pml4_pa, 0x4000_0000, 0x20_0000, SegKind::Bss.pte()).is_err());
+        set_mock_page_limit(None);
+        assert_eq!(table_entry(pml4_pa, 0), pml4_0, "live PML4[0] preserved");
+        assert_eq!(table_entry(pdpt_pa, 1), 0, "unwound PDPT[1] cleared");
+        assert_eq!(frames_outstanding(), baseline, "allocated PD freed on PT OOM");
+        assert!(pml4_leaf_slot(pml4_pa, 0x20_0000).is_some(), "seeded leaf still reachable");
+
+        for table in seeded.into_iter().flatten() {
+            free_phys_page(table);
+        }
+        free_phys_page(pml4_pa);
+        assert_eq!(frames_outstanding(), before);
     }
 }
 
