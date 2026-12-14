@@ -241,6 +241,21 @@ fn retire_02_carries_classic_ape_archives() {
 }
 
 #[test]
+fn retire_02_classifies_the_vendored_workspace_bootstrap_as_carried() {
+    let repo = base_repo();
+    repo.append(
+        "xtask/manifests/amd64/chain.toml",
+        "\n[[file]]\npath = \"/amd64/bin/h6c\"\nsource = \"workspace\"\n\
+         from = \"sys/bootstrap/amd64/bin/6c\"\nmode = \"0755\"\n",
+    );
+    let report = check(repo.path());
+    assert_eq!(status(&report, "RETIRE-02"), Status::Pass, "{}", findings(&report, "RETIRE-02"));
+    let requirement = report.requirement("RETIRE-02").expect("RETIRE-02");
+    assert_eq!(requirement.counts.get("carried_bootstrap_entries"), 2);
+    assert_eq!(requirement.counts.get("r9_native_entries"), 1);
+}
+
+#[test]
 fn retire_02_fails_loudly_on_a_staged_harvey_cat() {
     let repo = base_repo();
     repo.append(

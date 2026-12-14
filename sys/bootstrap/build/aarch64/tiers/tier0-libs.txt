@@ -1,0 +1,60 @@
+# tier0-libs.txt — D-13 append-only arm64 library allowlist (USPACE-04).
+#
+# Plain data, one entry per line: the bare lib dir name (sys/src-relative),
+# `libname` entry form.  Consumers: the objtype-gated LIBS filter in
+# sys/src/mkfile (backquote read through the $HARVEY-absolute path — live
+# under unshare -m; /build is never bound in the namespace) and the tier
+# drivers (build/aarch64 subset/tier scripts).
+#
+# APPEND-ONLY: growth is appending a line, after the lib's per-tier gate
+# passes.  Never reorder, edit, or delete existing lines — later tiers
+# (Phase 10) append, and the coverage report + CI diff assert against this
+# file (D-13 is rated one-way).
+#
+# Comment safety: the mk keep-rule extraction keeps only lines starting
+# [a-z0-9] and cuts each at the first whitespace, so `#` full-line comments
+# and trailing `#` provenance notes can never match a candidate name.
+#
+# Seeded 2026-11-04 with the 13 v1.0-inherited libs (subset-build.sh's green
+# loop), in the v1.0 subset order (libc first).  The mk filter emits the
+# sweep in ALLLIBS on-disk order, not in this file's order; libc's primacy
+# is carried by build_arm64's explicit libc bootstrap line, which stays.
+# The 22 outstanding libs (USPACE-05) append here in 06-05, one line each,
+# after their per-lib artifact gates; no lib is silently dropped.
+libc		# v1.0 gate: subset-build green; also linux-build's explicit nuke/install/clean bootstrap
+libbio		# v1.0 gate: subset-build green (ls/ps/sed/wc/grep closure)
+libregexp	# v1.0 gate: subset-build green (sed closure)
+libip		# v1.0 gate: subset-build green (ipconfig closure)
+libndb		# v1.0 gate: subset-build green (ipconfig closure)
+libmp		# v1.0 gate: subset-build green (factotum transitive)
+libsec		# v1.0 gate: subset-build green (factotum transitive)
+libString	# v1.0 gate: subset-build green (factotum closure)
+libthread	# v1.0 gate: subset-build green (factotum closure)
+lib9p		# v1.0 gate: subset-build green (factotum closure)
+libauth		# v1.0 gate: subset-build green (factotum closure)
+libauthsrv	# v1.0 gate: subset-build green (factotum closure)
+libflate	# v1.0 gate: subset-build green (paqfs closure; flate.h #pragma lib)
+# --- 06-03 tracer: first growth beyond the v1.0 baseline ---
+libavl		# 06-03 tracer (USPACE-04): 1-file lib proves the tier-0 loop end-to-end (D-07 fresh-archive + T0-ART)
+# --- tier-0 wave (Phase 6, USPACE-05) ---
+libbin		# 06-05 wave (USPACE-05); consumers: upas/bayes/dfa.c, venti/copy.c (Phase 10)
+libcomplete	# 06-05 wave; consumers: acme/text.c (tier-3), gs (excluded)
+libgeometry	# 06-05 wave; libdraw-adjacent, no tier-1 carrier
+liblex		# 06-05 wave; lex runtime — lex joins the tier-1 build chain in 06-06
+libstdio	# 06-05 wave; 153 cmd files include <stdio.h> (ape-flavored cmds, mostly Phase 10)
+libdisk		# 06-05 wave; disk/prep class (Phase 10)
+libplumb	# 06-05 wave; plumber (tier-3)
+libscribble	# 06-05 wave; sole consumer libcontrol/scribble.c (tier-3 chain)
+libmemdraw	# 06-05 wave; libdraw family consumers (tier-3)
+libmemlayer	# 06-05 wave; tier-3 GUI
+libdraw		# 06-05 wave; rio/acme (tier-3)
+libframe	# 06-05 wave; acme/sam (tier-3)
+libcontrol	# 06-05 wave; GUI apps (tier-3); pulls libscribble via scribble.c
+libhtml		# 06-05 wave; webfs/links class (Phase 10)
+libhttpd	# 06-05 wave; ip/httpd (tier-2/Phase 10)
+libsunrpc	# 06-05 wave; 9nfs/nfs (Phase 10)
+libventi	# 06-05 wave; venti suite (Phase 10)
+liboventi	# 06-05 wave; venti suite (Phase 10)
+libmach		# 06-05 wave; nm carrier (nm.c includes mach.h — nm joins tier-1 in 06-06)
+libaml		# 06-05 wave; zero consumers (9k kernel doesn't include aml.h) — execution-leg documented exclusion
+libdynld	# 06-05 wave; zero dynld.h consumers outside libdynld; compile leg kept via the dynld-aarch64 rename verdict (2d2fa5725, D-08)

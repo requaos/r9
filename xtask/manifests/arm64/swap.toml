@@ -149,20 +149,20 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/h7a"
-source = "harvey"
-from = "arm64/bin/7a"
+source = "workspace"
+from = "sys/bootstrap/arm64/bin/7a"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/h7c"
-source = "harvey"
-from = "arm64/bin/7c"
+source = "workspace"
+from = "sys/bootstrap/arm64/bin/7c"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/h7l"
-source = "harvey"
-from = "arm64/bin/7l"
+source = "workspace"
+from = "sys/bootstrap/arm64/bin/7l"
 mode = "0755"
 
 # Phase 12 (RETIRE-02): Harvey's awk replaced by coreutils (`hawk` is

@@ -470,6 +470,12 @@ fn looks_like_binary_location(path: &str, from: &str) -> bool {
 }
 
 fn classify(source: &str, path: &str, from: &str) -> BinaryClass {
+    // Phase 16 vendored the six carried compilers into `sys/bootstrap/`:
+    // a workspace entry there is the same carried bootstrap supply, not an
+    // r9-native replacement.
+    if is_workspace_bootstrap(source, from) {
+        return BinaryClass::CarriedBootstrap;
+    }
     if source != "harvey" {
         return BinaryClass::R9Native;
     }
@@ -478,6 +484,14 @@ fn classify(source: &str, path: &str, from: &str) -> BinaryClass {
     } else {
         BinaryClass::HarveyRemaining
     }
+}
+
+fn is_workspace_bootstrap(source: &str, from: &str) -> bool {
+    if source != "workspace" {
+        return false;
+    }
+    let under = from.strip_prefix("./").unwrap_or(from).starts_with("sys/bootstrap/");
+    under && BOOTSTRAP_COMPILERS.contains(&from.rsplit('/').next().unwrap_or(from))
 }
 
 fn is_carried_bootstrap(path: &str, from: &str) -> bool {

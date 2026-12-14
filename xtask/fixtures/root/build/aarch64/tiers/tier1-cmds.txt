@@ -1,0 +1,134 @@
+# tier1-cmds.txt — D-13 append-only arm64 command allowlist (USPACE-04).
+#
+# Plain data, one entry per line, sys/src-relative.  Consumers: the
+# objtype-gated mk filters (sys/src/mkfile CMDS/SUBSYS, sys/src/cmd/mkfile
+# TARG/DIRS, and the container mkfiles cmd/ip, cmd/auth, cmd/auth/factotum),
+# all reading through the $HARVEY-absolute path, and the tier drivers
+# (build/aarch64 subset/tier scripts, 06-03+).
+#
+# APPEND-ONLY: growth is appending a line, after the entry's per-tier gate
+# passes.  Never reorder, edit, or delete existing lines — later tiers
+# (Phase 10) append, and the coverage report + CI diff assert against this
+# file (D-13 is rated one-way).
+#
+# Entry forms:
+#   cmd/<single>           single-file command in cmd/ (cmd/cat)
+#   cmd/<dir>              whole dir recursed by the sweep (cmd/rc)
+#   cmd/<container>/<dir>  nested dir inside a container (cmd/ip/ipconfig)
+#   cmd/<dir>:<target>     the dir is kept in the sweep (its mk recursion
+#                          builds the dir's TARG); the <target> qualifier is
+#                          consumed by the tier drivers (per-target
+#                          `mk <target>.install`, never whole-dir) and by
+#                          filter-equipped leaf mkfiles (cmd/auth/factotum
+#                          drops fgui this way)
+#   9k/boot, stage/<name>  driver-only: never seen by the mk sweep
+#                          (9k/boot builds via 9k/boot/mkfile.arm64;
+#                          stage/* are harvested by the subset/stage scripts)
+#
+# Keep-rule (uniform across all five filter mkfiles): a candidate survives
+# iff its name is the first path component after that mkfile's prefix in
+# some entry below — member (cmd/rc keeps rc), container (cmd/ip/ipconfig
+# keeps ip here and ipconfig in cmd/ip), and dir:target (cmd/paqfs:paqfs
+# keeps paqfs here and only paqfs in a filter-equipped leaf).  `#` lines and
+# trailing comments never match: the extraction keeps only lines starting
+# [a-z0-9] and cuts at the first whitespace.
+#
+# Seeded 2026-11-04 with the 24-entry v1.0-inherited baseline so the default
+# build never regresses: the v1.0 16-subset, the boot chain, and the guest
+# build chain's already-green members.
+#
+# Documented exclusions from the arm64 sweep (USPACE-04 transparency —
+# nothing is dropped silently):
+#   ape                 subsystem excluded by milestone decision (not cmd/)
+#   gs                  ghostscript: tier-excluded (Phase 10 long tail)
+#   games               no tier-1 members (Phase 10)
+#   nboot               bootloader tree, not a userspace sweep member
+#   cmd/4a..9l letters  other-arch toolchains are HOST tools via
+#                       BUILDTOOLCHAIN only, never arm64 targets
+#   cmd/cpp cmd/mk cmd/yacc cmd/lex   LANDED 06-06 with their per-tool
+#                       execution gates (the build-chain banner below)
+#   cmd/init            staged via the driver-only stage/init entry
+# Everything else not listed above is simply not yet gated: growth is
+# append-a-line after the dir's per-tier gate passes (06-03+).
+#
+# --- v1.0 16-subset: directory commands (subset-build green) ---
+cmd/rc
+cmd/grep
+# --- v1.0 16-subset: single-file commands (subset-build green) ---
+cmd/cat
+cmd/cp
+cmd/date
+cmd/echo
+cmd/ls
+cmd/mkdir
+cmd/mv
+cmd/ps
+cmd/rm
+cmd/sed
+cmd/test
+cmd/wc
+# --- v1.0 16-subset: nested container members (subset-build green) ---
+cmd/ip/ipconfig
+cmd/auth/factotum:factotum	# fgui excluded: needs the out-of-tier graphics stack (libdraw/libcontrol)
+# --- boot chain (v1.0 donor/r9 image gates) ---
+9k/boot				# driver-only: sys/src/9k/boot/mkfile.arm64, harvested to build/aarch64/out
+stage/init			# driver-only: cmd/init.c via per-target init.install, harvested from /arm64/init
+stage/stacksmoke		# driver-only: build/aarch64/stacksmoke.c compiled by the subset script
+cmd/paqfs:paqfs			# mkpaqfs stays host-only: only the host bakes images; drivers install paqfs per-target
+# --- guest build chain (v1.0-green arm64 target toolchain) ---
+cmd/7a
+cmd/7c
+cmd/7l
+cmd/cc				# shared frontend; tier evidence is the cc.a7 archive the 7c build links
+# --- 06-03 tracer: first expansion beyond the v1.0 baseline ---
+cmd/awk				# 06-03 tracer (USPACE-04, D-01): dir entry exercising the G1 host-safe maketab generator; carries the mandatory float canary (T1-OK float-d01)
+# --- 06-06: guest build chain completion (USPACE-06, D-09).  Per-tool
+# fixed-input execution evidence in tier1-sweep.rc (RESEARCH OQ-2's
+# letter: every named SC#5 chain member executes; no SC#5 chain member
+# lands artifact-only).  All four run their checks in the guest's
+# writable /tmp scratch under the donor-venue guard; r9 names them
+# T1-SKIP until its writable scratch exists (D-12 preparation). ---
+cmd/cpp				# -D smoke over a sweep-generated input (/tmp; no committed file)
+cmd/mk				# mk -f /boot/tiny.mk — the committed trivial mkfile's echo recipe
+cmd/yacc			# yacc /boot/tiny.y → y.tab.c greps yyparse (committed one-rule grammar)
+cmd/lex				# lex /boot/tiny.l → lex.yy.c greps yylex (committed one-rule scanner)
+# --- 06-06: researcher-proposed coreutils classics (06-RESEARCH
+# §Tier-1 Membership — every entry verified on-disk in BOTH Harvey's
+# tree and the 9front donor baseline).  Verified absences, recorded
+# factually (not scope cuts): xargs, dirname, and kill are missing from
+# BOTH trees — process control is /proc/n/ctl writes and rc/basename
+# idioms cover dirname; they are not tier members because they do not
+# exist on Plan 9. ---
+cmd/bc				# second float canary (A7: exact output observed in the ledger evidence)
+cmd/sort
+cmd/tr
+cmd/uniq
+cmd/tail
+cmd/dd				# write-flow (dash-pair -if/-of syntax — 07-04's measured dialect)
+cmd/tar				# write-flow (create + list round-trip)
+cmd/chmod			# write-flow
+cmd/tee				# write-flow (stdout + file both asserted)
+cmd/basename
+cmd/sleep
+cmd/cmp
+cmd/comm
+cmd/fmt
+cmd/join
+cmd/look			# binary-search over a sweep-generated sorted db (the sentinel is unsorted)
+cmd/pr
+cmd/split			# write-flow
+cmd/strings
+cmd/sum
+cmd/md5sum			# exact known-content assert (digest of the baked sentinel)
+cmd/sha1sum			# exact known-content assert (digest of the baked sentinel)
+cmd/ed
+cmd/dc
+cmd/units			# usage-level (the donor image carries no /lib/units db)
+cmd/cal
+cmd/touch			# write-flow
+cmd/time
+cmd/seq
+cmd/read
+cmd/du
+cmd/xd
+cmd/nm				# links libmach (nm.c:8 <mach.h>) — consumer-carries tier-0 libmach (D-06); fixed input is the committed baked nm-input.7

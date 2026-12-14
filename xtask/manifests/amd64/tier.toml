@@ -63,24 +63,24 @@ replaces = "build/x86_64/smoke-out/fpprobe"
 mode = "0755"
 
 # Phase 12 (RETIRE-03): the amd64 Plan 9 bootstrap toolchain, carried as
-# the arm64 bootfs carries 7a/7c/7l — Harvey's assembler, compiler and
-# linker under the image's h-prefixed names.
+# the arm64 bootfs carries 7a/7c/7l — the assembler, compiler and linker
+# in the self-contained sys/bootstrap supply (Phase 16 vendored them).
 [[file]]
 path = "/amd64/bin/h6a"
-source = "harvey"
-from = "amd64/bin/6a"
+source = "workspace"
+from = "sys/bootstrap/amd64/bin/6a"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/h6c"
-source = "harvey"
-from = "amd64/bin/6c"
+source = "workspace"
+from = "sys/bootstrap/amd64/bin/6c"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/h6l"
-source = "harvey"
-from = "amd64/bin/6l"
+source = "workspace"
+from = "sys/bootstrap/amd64/bin/6l"
 mode = "0755"
 
 [[file]]

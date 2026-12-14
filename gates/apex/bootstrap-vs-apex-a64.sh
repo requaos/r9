@@ -6,10 +6,11 @@
 # vendor/apex/'s Clang + ld.lld static ELF64 C/C++ binaries, with zero
 # APEX/classic-APE runtime mixing.
 #
-# The gate stages a disposable bootfs overlay: the carried 7c/7a/7l,
-# /arm64/include, /arm64/lib/libc.a, the pinned Harvey /sys/include, a
-# writable /n/tmp, /tmp/p9hello.c and /tmp/p9tiny.s, and the two APEX
-# ELFs.  It boots the aarch64 virtshell kernel under QEMU, runs
+# The gate stages a disposable bootfs overlay from the self-contained
+# sys/bootstrap supply: the carried 7c/7a/7l, /arm64/include,
+# /arm64/lib/libc.a and the pinned Plan 9 /sys/include, plus a writable
+# /n/tmp, /tmp/p9hello.c and /tmp/p9tiny.s, and the two APEX ELFs.  It
+# boots the aarch64 virtshell kernel under QEMU, runs
 #   ramfs -m /n/tmp
 #   7c /tmp/p9hello.c && 7a /tmp/p9tiny.s && 7l -o p9hello p9hello.7 p9tiny.7 && ./p9hello
 #   /arm64/bin/apex_c_smoke
@@ -23,12 +24,10 @@
 # xtask/manifests are read-only inputs.
 #
 # Env:
-#   R9_HARVEY_DIR_ARM64  required; the flake-built arm64 Harvey tree
-#   R9_HARVEY_SRC        optional; pinned Harvey source (for /sys/include)
 #   R9_KERNEL_PKG        kernel-virt package dir (default: nix build .#kernel-virt)
 #   R9_KERNEL            kernel ELF (default: $R9_KERNEL_PKG/kernel-virt.elf)
 #   R9_DTB_SRC           DTB (default: $R9_KERNEL_PKG/aarch64/lib/virt-gicv3.dtb)
-#   R9_MKPAQFS           host mkpaqfs (default: nix build .#r9-mkpaqfs)
+#   MKPAQFS_BIN          host mkpaqfs (default: nix build .#r9-mkpaqfs)
 #   R9_QEMU              default qemu-system-aarch64
 #   R9_ACCEL             auto | hvf | kvm | tcg (default auto)
 #   R9_SMP               default 2
@@ -49,17 +48,16 @@ ROOT=$(CDPATH= cd -- "$SELF_DIR/../.." && pwd)
 
 err() { echo "bootstrap-vs-apex-a64: $*" >&2; exit 2; }
 
-# Re-enter the root devshell when a host tool is missing, or when the
-# flake-built Harvey tree is not in the environment.  The guard keeps a
-# second nix develop from nesting forever.
+# Re-enter the root devshell when a host tool is missing.  The guard keeps
+# a second nix develop from nesting forever.
 if [ "${R9_BOOTSTRAP_IN_DEVSHELL:-0}" != "1" ]; then
 	missing=0
 	for tool in qemu-system-aarch64 fdtput expect cargo python3 nm; do
 		command -v "$tool" >/dev/null 2>&1 || missing=1
 	done
-	if [ "$missing" = "1" ] || [ -z "${R9_HARVEY_DIR_ARM64:-}" ]; then
+	if [ "$missing" = "1" ]; then
 		command -v nix >/dev/null 2>&1 \
-			|| err "host tools or R9_HARVEY_DIR_ARM64 missing and nix is not on PATH"
+			|| err "host tools missing and nix is not on PATH"
 		exec nix develop "$ROOT" -c env R9_BOOTSTRAP_IN_DEVSHELL=1 "$SELF" "$@"
 	fi
 fi
@@ -68,29 +66,13 @@ fi
 [ -f "$ROOT/xtask/manifests/arm64/bootfs.toml" ] \
 	|| err "$ROOT/xtask/manifests/arm64/bootfs.toml is missing"
 
-HARVEY="${R9_HARVEY_DIR_ARM64:-}"
-[ -n "$HARVEY" ] || err "R9_HARVEY_DIR_ARM64 unset — run via the flake devshell"
-[ -d "$HARVEY" ] || err "R9_HARVEY_DIR_ARM64=$HARVEY is not a directory"
-[ -f "$HARVEY/HARVEY-TREE" ] \
-	|| err "$HARVEY does not look like the flake-built Harvey tree (missing HARVEY-TREE)"
+BOOTSTRAP="$ROOT/sys/bootstrap"
+[ -d "$BOOTSTRAP" ] || err "$BOOTSTRAP is missing (the carried bootstrap supply)"
 for f in arm64/bin/7c arm64/bin/7a arm64/bin/7l arm64/include/u.h arm64/lib/libc.a; do
-	[ -f "$HARVEY/$f" ] || err "$HARVEY/$f is missing (the carried bootstrap toolchain)"
+	[ -f "$BOOTSTRAP/$f" ] || err "$BOOTSTRAP/$f is missing (the carried bootstrap toolchain)"
 done
-
-# /sys/include is not staged in harvey-tree-arm64 (its install list carries
-# only /arm64/include); the pinned Harvey source supplies it.  Prefer an
-# explicit R9_HARVEY_SRC, then the flake input's realised store path.
-if [ -n "${R9_HARVEY_SRC:-}" ]; then
-	HARVEY_SRC="$R9_HARVEY_SRC"
-else
-	command -v nix >/dev/null 2>&1 \
-		|| err "R9_HARVEY_SRC unset and nix is not on PATH to resolve the Harvey source"
-	HARVEY_SRC=$(nix flake archive --json "$ROOT" 2>/dev/null \
-		| python3 -c 'import json,sys; print(json.load(sys.stdin)["inputs"]["harvey"]["path"])') \
-		|| err "cannot resolve the pinned Harvey source via nix flake archive"
-fi
-[ -f "$HARVEY_SRC/sys/include/libc.h" ] \
-	|| err "R9_HARVEY_SRC=$HARVEY_SRC has no sys/include/libc.h"
+[ -f "$BOOTSTRAP/sys/include/libc.h" ] \
+	|| err "$BOOTSTRAP/sys/include/libc.h is missing (the carried Plan 9 headers)"
 
 R9_GATE_OUT="${R9_GATE_OUT:-$ROOT/target/gates/bootstrap-vs-apex-a64}"
 mkdir -p "$R9_GATE_OUT"
@@ -116,11 +98,11 @@ if [ -z "${R9_DTB_SRC:-}" ]; then
 fi
 [ -n "${R9_DTB_SRC:-}" ] && [ -f "$R9_DTB_SRC" ] || err "virt-gicv3.dtb not found"
 
-if [ -z "${R9_MKPAQFS:-}" ]; then
-	R9_MKPAQFS=$(nix build --no-link --print-out-paths "$ROOT#r9-mkpaqfs")/bin/mkpaqfs \
+if [ -z "${MKPAQFS_BIN:-}" ]; then
+	MKPAQFS_BIN=$(nix build --no-link --print-out-paths "$ROOT#r9-mkpaqfs")/bin/mkpaqfs \
 		|| err "nix build .#r9-mkpaqfs failed"
 fi
-[ -x "$R9_MKPAQFS" ] || err "R9_MKPAQFS=$R9_MKPAQFS is not executable"
+[ -x "$MKPAQFS_BIN" ] || err "MKPAQFS_BIN=$MKPAQFS_BIN is not executable"
 
 # --- machine shape ----------------------------------------------------
 R9_ACCEL="${R9_ACCEL:-auto}"
@@ -202,13 +184,13 @@ mkdir -p "$ROOTFS"
 cp -a "$STAGE/." "$ROOTFS/"
 
 # The carried bootstrap compilers and their runtime.
-install -m 0755 "$HARVEY/arm64/bin/7c" "$ROOTFS/arm64/bin/7c"
-install -m 0755 "$HARVEY/arm64/bin/7a" "$ROOTFS/arm64/bin/7a"
-install -m 0755 "$HARVEY/arm64/bin/7l" "$ROOTFS/arm64/bin/7l"
+install -m 0755 "$BOOTSTRAP/arm64/bin/7c" "$ROOTFS/arm64/bin/7c"
+install -m 0755 "$BOOTSTRAP/arm64/bin/7a" "$ROOTFS/arm64/bin/7a"
+install -m 0755 "$BOOTSTRAP/arm64/bin/7l" "$ROOTFS/arm64/bin/7l"
 mkdir -p "$ROOTFS/arm64/include" "$ROOTFS/arm64/lib" "$ROOTFS/sys"
-cp -a "$HARVEY/arm64/include/." "$ROOTFS/arm64/include/"
-install -m 0644 "$HARVEY/arm64/lib/libc.a" "$ROOTFS/arm64/lib/libc.a"
-cp -a "$HARVEY_SRC/sys/include/." "$ROOTFS/sys/include/"
+cp -a "$BOOTSTRAP/arm64/include/." "$ROOTFS/arm64/include/"
+install -m 0644 "$BOOTSTRAP/arm64/lib/libc.a" "$ROOTFS/arm64/lib/libc.a"
+cp -a "$BOOTSTRAP/sys/include/." "$ROOTFS/sys/include/"
 chmod -R u+w "$ROOTFS/arm64/include" "$ROOTFS/sys/include"
 
 # The writable scratch and the two source fixtures.  /tmp stays the
@@ -220,7 +202,7 @@ install -m 0644 "$ROOT/gates/apex/p9tiny.s" "$ROOTFS/tmp/p9tiny.s"
 install -m 0755 "$A64_C" "$ROOTFS/arm64/bin/apex_c_smoke"
 install -m 0755 "$A64_CPP" "$ROOTFS/arm64/bin/apex_cpp_smoke"
 
-"$R9_MKPAQFS" -o "$TMPD/bootstrap-apex-bootfs.paq" "$ROOTFS"
+"$MKPAQFS_BIN" -o "$TMPD/bootstrap-apex-bootfs.paq" "$ROOTFS"
 R9_INITRD="$TMPD/bootstrap-apex-bootfs.paq"
 [ -s "$R9_INITRD" ] || err "mkpaqfs produced an empty image"
 
