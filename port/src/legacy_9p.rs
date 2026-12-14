@@ -36,6 +36,9 @@ use crate::mcslock::{Lock, LockNode};
 /// transport's default `msize` plus envelope headroom.
 const BOUNCE_CAP: usize = 8192 + 184;
 
+/// Minimum negotiated `msize` so every base 9P header and `Rerror` fits.
+const MSIZE_MIN: u32 = 256;
+
 /// The arch cache-clean hook: `(address, length)` of a released bounce
 /// frame.  Unregistered (host tests) is a no-op.
 static CACHE_CLEAN: Lock<Option<fn(usize, usize)>> = Lock::new("legacycache", None);
@@ -188,9 +191,10 @@ pub struct LegacySession {
 }
 
 impl LegacySession {
-    /// A session that will agree to at most `max_msize`.
+    /// A session that will agree to at most `max_msize` (clamped to bounce capacity).
     pub fn new(max_msize: u32) -> LegacySession {
         reserve_bounces(2);
+        let max_msize = max_msize.clamp(MSIZE_MIN, BOUNCE_CAP as u32);
         LegacySession {
             dialect: None,
             max_msize,
@@ -245,6 +249,9 @@ impl LegacySession {
         self.ingress.scrub();
         self.scrub_cycles += 1;
 
+        if reply.len() > self.egress.capacity() {
+            return Err("legacy: reply exceeds bounce capacity");
+        }
         self.egress.load(&reply);
         let out = self.egress.as_slice(reply.len()).to_vec();
         self.egress.scrub();
@@ -266,9 +273,15 @@ impl LegacySession {
             else {
                 return Err("legacy: bad Tversion");
             };
+            if msize < MSIZE_MIN {
+                return Err("legacy: msize too small");
+            }
             let Some(dialect) = LegacyDialect::from_version(&version) else {
                 return Err("legacy: unsupported version");
             };
+            for (_, qid) in core::mem::take(&mut self.fids) {
+                vfs.clunk(&qid);
+            }
             self.dialect = Some(dialect);
             self.msize = msize.min(self.max_msize);
             return Ok(version_frame(tag, self.msize, dialect.version()));
@@ -276,10 +289,41 @@ impl LegacySession {
         if self.dialect.is_none() {
             return Err("legacy: version not negotiated");
         }
-        let message = msg::decode_body(typ, &body)?;
+        if size > self.msize as usize {
+            return Err("legacy: frame exceeds msize");
+        }
+        let mut message = msg::decode_body(typ, &body)?;
+        match &mut message {
+            Msg::Tattach { fid, .. } => {
+                if self.fids.contains_key(fid) {
+                    return Err("fid in use");
+                }
+            }
+            Msg::Twalk { fid, newfid, .. } => {
+                if !self.fids.contains_key(fid) {
+                    return Err("bad fid");
+                }
+                if newfid != fid && self.fids.contains_key(newfid) {
+                    return Err("fid in use");
+                }
+            }
+            Msg::Topen { fid, .. } => {
+                if !self.fids.contains_key(fid) {
+                    return Err("bad fid");
+                }
+            }
+            Msg::Tread { count, .. } => {
+                *count = (*count).min(self.msize.saturating_sub(11));
+            }
+            _ => {}
+        }
         let (reply_type, reply) = dispatch_base(message, &mut self.fids, vfs, self.msize)?;
         let body = encode_body(&reply)?;
-        Ok(frame(reply_type, tag, &body))
+        let out = frame(reply_type, tag, &body);
+        if out.len() > self.msize as usize || out.len() > self.egress.capacity() {
+            return Err("legacy: reply exceeds msize");
+        }
+        Ok(out)
     }
 }
 
@@ -299,6 +343,15 @@ pub fn mark_untrusted(c: &mut Chan) {
 }
 
 fn encode_body(message: &Msg) -> core::result::Result<Vec<u8>, &'static str> {
+    if let Msg::Rread { data } = message {
+        // Cleartext 9P2000 Rread carries `count[4] data[count]` with no D-09
+        // 4096-byte page padding.
+        let count = u32::try_from(data.len()).map_err(|_| "legacy: encode failed")?;
+        let mut out = Vec::with_capacity(4 + data.len());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(data);
+        return Ok(out);
+    }
     let mut out = Vec::new();
     msg::encode_body(message, &mut out).map_err(|_| "legacy: encode failed")?;
     Ok(out)
