@@ -1,5 +1,5 @@
 From: r9 <r9@localhost>
-Subject: [PATCH] ui/cocoa: register and size the GL console correctly
+Subject: [PATCH] ui/cocoa: register/size GL console and fix 2D surface/cursor lifetimes
 
 The Venus Cocoa patch sets dcl.ops to dcl_gl_ops for a GL display, but
 both cocoa_display_init and the console-switch path call
@@ -12,10 +12,44 @@ both registration sites.  Also size the GL sublayer at allocation and
 when the console geometry changes; surface consoles otherwise leave it
 zero-sized.  Redraw the whole 2D surface on each update.
 
+In 2D mode (gl=off), QemuCocoaView is layer-backed so CGContextDrawImage
+defers reading the CGDataProvider pixel buffer onto CA::CG::Queue until
+CA::Transaction::flush(), after drawRect: returns and releases the BQL.
+Wrapping raw surface_data(surface) without retaining surface->image lets
+qemu_main free the old DisplaySurface across a surface switch/resize
+while CA::CG::Queue is still rasterizing it (SIGSEGV in
+ERROR_CGDataProvider_BufferIsNotBigEnough).  Retain surface->image for
+the CGDataProvider lifetime and release it back on the main queue under
+the BQL (pixman_image_ref/unref is non-atomic), do the same for the
+atomic QEMUCursor refcount in setCursor:, guard NULL surface/clipImageRef
+in drawRect: and cocoa_switch:, and repaint on 2D surface switches.
+
 diff --git a/ui/cocoa.m b/ui/cocoa.m
 --- a/ui/cocoa.m
 +++ b/ui/cocoa.m
-@@ -387,6 +388,8 @@
+@@ -233,6 +233,21 @@
+         bql_unlock();
+     }
+     return val;
++}
++
++static void cocoa_release_pixman_image(void *info, const void *data, size_t size)
++{
++    pixman_image_t *image = info;
++    dispatch_async(dispatch_get_main_queue(), ^{
++        with_bql(^{
++            pixman_image_unref(image);
++        });
++    });
++}
++
++static void cocoa_release_cursor(void *info, const void *data, size_t size)
++{
++    cursor_unref(info);
+ }
+ 
+ static int cocoa_keycode_to_linux(int keycode)
+@@ -387,6 +402,8 @@
  #ifdef CONFIG_OPENGL
          if (cgl) {
              _glLayer = [[QemuCGLLayer alloc] init];
@@ -24,8 +58,8 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
          } else {
              _glLayer = [[CALayer alloc] init];
          }
-@@ -450,7 +453,7 @@
-
+@@ -450,7 +467,7 @@
+ 
      qemu_console_unregister_listener(&dcl);
      qkbd_state_switch_console(kbd, con);
 -    qemu_console_register_listener(con, &dcl, &dcl_ops);
@@ -33,31 +67,145 @@ diff --git a/ui/cocoa.m b/ui/cocoa.m
      [self notifyMouseModeChange];
      [self updateUIInfo];
  }
-@@ -674,6 +677,7 @@
-
+@@ -509,21 +526,31 @@
+     CGDataProviderRef provider;
+     CGImageRef image;
+ 
++    if (given_cursor) {
++        cursor_ref(given_cursor);
++    }
+     cursor_unref(cursor);
+     cursor = given_cursor;
+ 
+     if (!cursor) {
++        [CATransaction begin];
++        [CATransaction setDisableActions:YES];
++        [self.cursorLayer setContents:nil];
++        [CATransaction commit];
+         return;
+     }
+ 
+     cursor_ref(cursor);
+-
+     provider = CGDataProviderCreateWithData(
+-        NULL,
++        cursor,
+         cursor->data,
+         cursor->width * cursor->height * 4,
+-        NULL
++        cocoa_release_cursor
+     );
++    if (!provider) {
++        cursor_unref(cursor);
++        return;
++    }
+ 
+     image = CGImageCreate(
+         cursor->width, //width
+@@ -560,19 +587,32 @@
+                                      zoom_interpolation ? kCGInterpolationLow :
+                                                           kCGInterpolationNone);
+     CGContextSetShouldAntialias (viewContextRef, NO);
++
++    if (!surface || !surface->image ||
++        surface_width(surface) <= 0 || surface_height(surface) <= 0) {
++        CGContextSetRGBFillColor(viewContextRef, 0, 0, 0, 1.0);
++        CGContextFillRect(viewContextRef, NSRectToCGRect(rect));
++        return;
++    }
+ 
+     // draw screen bitmap directly to Core Graphics context
++    pixman_image_t *image = surface->image;
+     int w = surface_width(surface);
+     int h = surface_height(surface);
+     int bitsPerPixel = PIXMAN_FORMAT_BPP(surface_format(surface));
+     int stride = surface_stride(surface);
+ 
++    pixman_image_ref(image);
+     CGDataProviderRef dataProviderRef = CGDataProviderCreateWithData(
+-        NULL,
++        image,
+         surface_data(surface),
+         stride * h,
+-        NULL
++        cocoa_release_pixman_image
+     );
++    if (!dataProviderRef) {
++        pixman_image_unref(image);
++        return;
++    }
+     CGImageRef imageRef = CGImageCreate(
+         w, //width
+         h, //height
+@@ -586,6 +626,10 @@
+         0, //interpolate
+         kCGRenderingIntentDefault //intent
+     );
++    if (!imageRef) {
++        CGDataProviderRelease(dataProviderRef);
++        return;
++    }
+     // selective drawing code (draws only dirty rectangles) (OS X >= 10.4)
+     const NSRect *rectList;
+     NSInteger rectCount;
+@@ -601,8 +645,10 @@
+                                                     imageRef,
+                                                     clipRect
+                                                     );
+-        CGContextDrawImage (viewContextRef, cgrect(rectList[i]), clipImageRef);
+-        CGImageRelease (clipImageRef);
++        if (clipImageRef) {
++            CGContextDrawImage (viewContextRef, cgrect(rectList[i]), clipImageRef);
++            CGImageRelease (clipImageRef);
++        }
+     }
+     CGImageRelease (imageRef);
+     CGDataProviderRelease(dataProviderRef);
+@@ -674,6 +720,7 @@
+ 
  - (void) updateScale
  {
 +        [self.glLayer setFrame:[self bounds]];
      if (display_opengl) {
  #ifdef CONFIG_OPENGL
          [self.glLayer setContentsScale:[[self window] backingScaleFactor]];
-@@ -2149,12 +2153,10 @@
+@@ -2149,12 +2196,10 @@
  static void cocoa_update(DisplayChangeListener *dcl,
                           int x, int y, int w, int h)
  {
 -    NSRect rect = NSMakeRect(x, surface_height(surface) - y - h, w, h);
 -
      COCOA_DEBUG("qemu_cocoa: cocoa_update\n");
-
+ 
      dispatch_async(dispatch_get_main_queue(), ^{
 -        [cocoaView setNeedsDisplayInRect:rect];
 +        [cocoaView setNeedsDisplay:YES];
      });
  }
-
-@@ -2582,7 +2584,7 @@
+ 
+@@ -2167,10 +2212,19 @@
+ 
+     dispatch_async(dispatch_get_main_queue(), ^{
+         BQL_LOCK_GUARD();
++        if (!surface) {
++            if (!display_opengl) {
++                [cocoaView setNeedsDisplay:YES];
++            }
++            return;
++        }
+         int w = surface_width(surface);
+         int h = surface_height(surface);
+ 
+         [cocoaView updateScreenWidth:w height:h];
++        if (!display_opengl) {
++            [cocoaView setNeedsDisplay:YES];
++        }
+     });
+ }
+ 
+@@ -2582,7 +2636,7 @@
      addRemovableDevicesMenuItems();
-
+ 
      qemu_console_register_listener(qemu_console_lookup_default(),
 -                                   &dcl, &dcl_ops);
 +                                   &dcl, dcl.ops);
