@@ -1,20 +1,16 @@
 //! The cross-repo trap-frame drift gate, dual-arch (D-02b).  Parses
-//! the frozen `arm64/include/ureg.h` AND `amd64/include/ureg.h` in
-//! the per-architecture Harvey tree resolved by
-//! [`crate::harvey::harvey_dir`] and asserts the Ureg
-//! field names/order/count match the pinned tables r9's TrapFrame and
-//! x86_64 Ureg are built against (aarch64/ABI.md and amd64/ABI.md
-//! kernel-side enforcement appendices).  The in-crate const asserts
+//! the frozen `sys/bootstrap/arm64/include/ureg.h` AND
+//! `sys/bootstrap/amd64/include/ureg.h` and asserts the Ureg field
+//! names/order/count match the pinned tables r9's TrapFrame and x86_64
+//! Ureg are built against (aarch64/ABI.md and amd64/ABI.md kernel-side
+//! enforcement appendices).  The in-crate const asserts
 //! (aarch64/src/trap.rs, x86_64/src/dat.rs) are always on; this gate
 //! fails every boot-test profile on drift — an ABI mismatch is a
 //! build failure, not a runtime mystery.
 //!
-//! Each arm resolves ITS OWN tree through the one resolver: the aarch64
-//! header comes from `harvey_dir(Arch::Aarch64)`, the amd64 header from
-//! `harvey_dir(Arch::X86_64)` (D-21).  There is no built-in default path
-//! and no zero-argument resolver here any more (D-01): an unset
-//! environment is a named error from the resolver, never a silent
-//! relative-path guess.
+//! Phase 16 retired the external-tree resolver: the headers are the
+//! committed carried supply, so each arm reads its own arch directory
+//! with no environment variable in play.
 //!
 //! Plain text parsing — no crate.  The headers are frozen,
 //! hand-maintained files, so the parser is deliberately narrow, per
@@ -31,7 +27,7 @@
 
 use std::fs;
 
-use crate::{harvey, Arch, DynError, Result};
+use crate::{bootstrap, Arch, DynError, Result};
 
 /// The pinned aarch64 Ureg field order r9's TrapFrame matches: 35
 /// slots, the r30/link union occupying one (aarch64/ABI.md's
@@ -64,35 +60,30 @@ const PINNED_FIELDS_AMD64: [&str; 26] = [
 pub enum CheckStatus {
     /// The live header matches the pinned table.
     Match,
-    /// No Harvey checkout at the resolved path — the caller decides whether
-    /// that is tolerable (bare builds) or fatal (boot-test).
-    SkippedNoHarvey,
+    /// No header at the carried path — the caller decides whether that is
+    /// tolerable (bare builds) or fatal (boot-test).
+    SkippedNoHeader,
 }
 
-/// Run the check against both per-architecture Harvey trees.
-/// Standalone (`cargo xtask ureg-check`) resolves each arm through the one
-/// resolver and reports each arm's resolution error instead of skipping it;
-/// with neither arch resolvable the combined error is returned, so an
-/// unset environment fails the standalone command with the named error.
-/// A named-but-headerless tree keeps the historical skip line per header
-/// (the const asserts still guard); drift is always a hard error with a
-/// named-field diff.  The amd64 arm is followed by the D-02b negative
-/// control (after the real check).
+/// Run the check against both carried headers.
+/// A headerless supply keeps the skip line per header (the const asserts
+/// still guard); drift is always a hard error with a named-field diff.
+/// The amd64 arm is followed by the D-02b negative control.
 pub fn run_check() -> Result<CheckStatus> {
     let mut errors: Vec<String> = Vec::new();
 
     // Arm 1: aarch64 (frozen at the v2.0 pin — checked, not changed).
-    let mut aarch64 = CheckStatus::SkippedNoHarvey;
-    match harvey::harvey_dir(Arch::Aarch64) {
+    let mut aarch64 = CheckStatus::SkippedNoHeader;
+    match bootstrap::dir(Arch::Aarch64) {
         Err(e) => {
-            eprintln!("ureg-check: arm64 tree: {e}");
-            errors.push(format!("arm64 tree: {e}"));
+            eprintln!("ureg-check: arm64 supply: {e}");
+            errors.push(format!("arm64 supply: {e}"));
         }
         Ok(dir) => {
             let header = dir.join("arm64/include/ureg.h");
             if !header.exists() {
                 println!(
-                    "ureg-check: SKIP — {} not found (no Harvey checkout; the layer-1 const asserts still guard the layout)",
+                    "ureg-check: SKIP — {} not found (the carried supply; the layer-1 const asserts still guard the layout)",
                     header.display()
                 );
             } else {
@@ -109,17 +100,17 @@ pub fn run_check() -> Result<CheckStatus> {
     }
 
     // Arm 2: amd64 (the Phase 14 XEXEC-01 frozen header).
-    let mut amd64 = CheckStatus::SkippedNoHarvey;
-    match harvey::harvey_dir(Arch::X86_64) {
+    let mut amd64 = CheckStatus::SkippedNoHeader;
+    match bootstrap::dir(Arch::X86_64) {
         Err(e) => {
-            eprintln!("ureg-check: amd64 tree: {e}");
-            errors.push(format!("amd64 tree: {e}"));
+            eprintln!("ureg-check: amd64 supply: {e}");
+            errors.push(format!("amd64 supply: {e}"));
         }
         Ok(dir) => {
             let header = dir.join("amd64/include/ureg.h");
             if !header.exists() {
                 println!(
-                    "ureg-check: SKIP — {} not found (no Harvey checkout; the layer-1 const asserts still guard the layout)",
+                    "ureg-check: SKIP — {} not found (the carried supply; the layer-1 const asserts still guard the layout)",
                     header.display()
                 );
             } else {
@@ -141,17 +132,17 @@ pub fn run_check() -> Result<CheckStatus> {
     match (aarch64, amd64) {
         (CheckStatus::Match, _) | (_, CheckStatus::Match) => Ok(CheckStatus::Match),
         _ if !errors.is_empty() => Err(errors.join("\n").into()),
-        _ => Ok(CheckStatus::SkippedNoHarvey),
+        _ => Ok(CheckStatus::SkippedNoHeader),
     }
 }
 
-/// The boot-test precondition: drift fails the run, and so does an
-/// unset or headerless Harvey tree — the cross-repo gate is the
-/// point of the harness.  Each arch requires ITS OWN frozen header from
-/// that arch's tree: aarch64 profiles pin arm64/include/ureg.h, x86_64
-/// profiles pin amd64/include/ureg.h (D-21).
+/// The boot-test precondition: drift fails the run, and so does a
+/// missing header — the cross-repo gate is the point of the harness.
+/// Each arch requires ITS OWN frozen header: aarch64 profiles pin
+/// sys/bootstrap/arm64/include/ureg.h, x86_64 profiles pin
+/// sys/bootstrap/amd64/include/ureg.h.
 pub fn check_for_boot_test(arch: Arch) -> Result<()> {
-    let dir = harvey::harvey_dir(arch)?;
+    let dir = bootstrap::dir(arch)?;
     let (header, arm) = match arch {
         Arch::Aarch64 => (dir.join("arm64/include/ureg.h"), "arm64/include/ureg.h"),
         Arch::X86_64 => (dir.join("amd64/include/ureg.h"), "amd64/include/ureg.h"),
@@ -161,10 +152,8 @@ pub fn check_for_boot_test(arch: Arch) -> Result<()> {
     };
     if !header.exists() {
         return Err(format!(
-            "ureg-check: boot-test requires the Harvey tree (the per-architecture resolver \
-             names it — R9_HARVEY_DIR first, then R9_HARVEY_DIR_ARM64/_AMD64; it must contain \
-             {arm}; D-01 removed the ../harvey default) — the cross-repo gate is the point of \
-             the harness"
+            "ureg-check: boot-test requires the carried supply to contain \
+             sys/bootstrap/{arm} — the cross-repo gate is the point of the harness"
         )
         .into());
     }

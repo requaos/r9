@@ -1,24 +1,19 @@
 //! The xtask library target (16-01, D-05): the ONE shared netdev
 //! arg-emission implementation consumed by BOTH front-ends — the
 //! xtask bin's in-process qemu boots (config::apply_netdev) and the
-//! exported r9-netdev-args bin (Harvey's flake input, consumed at the
-//! 16-04 pin advance).  Every -netdev/-device/filter-dump token for
-//! every mode comes from config::netdev_args; nothing re-assembles
+//! exported r9-netdev-args bin.  Every -netdev/-device/filter-dump token
+//! for every mode comes from config::netdev_args; nothing re-assembles
 //! netdev argv by hand (the phase's standing prohibition).
 //!
 //! The crate split is the least-churn shape (16-RESEARCH Pattern 1,
 //! A5): config + uregcheck and the root types they close over (Arch,
 //! Profile, DynError/Result, env_or) move here verbatim from the old
 //! single-bin root; src/main.rs and the emitter bin are consumers of
-//! this lib.  uregcheck rides along because config's initrd
-//! resolution reaches through the Harvey-tree resolver (the
-//! R9_HARVEY_DIR channel) and uregcheck's boot-test entry takes the root
-//! Arch — the three files were one dependency island in the old crate, and
-//! the island moves whole.  The resolver itself lives in `harvey` (plan
-//! 01-08, D-01/D-21): it is the ONE reader of the tree variables.
+//! this lib.  The carried supply the image engine and ureg-check read is
+//! `sys/bootstrap/`, resolved by `bootstrap` with no environment variable.
 
 pub mod config;
-pub mod harvey;
+pub mod bootstrap;
 pub mod image;
 pub mod lintcontract;
 pub mod miri;

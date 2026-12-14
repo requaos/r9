@@ -99,12 +99,11 @@ const ETHERMINTU: usize = 60;
 // ---- The D-11 addressing seam reader (08-06) ---------------------------
 //
 // The netip static gate's assertions derive their addresses from the
-// resolved aarch64 Harvey tree's build/aarch64/netaddr.rc (the rc
-// KEY=VALUE seam file the fixture sources in-guest; the tree comes from
-// xtask::harvey::harvey_dir(Arch::Aarch64) — D-21) — NO 10.0.2.x literal
-// in the 08-06 assertions (the phase's transparency prohibition: the
-// sweep, the baked fragments, and these assertions all derive from the
-// seam).
+// committed aarch64 netaddr.rc (the rc KEY=VALUE seam file the fixture
+// sources in-guest; xtask/fixtures/root is the Phase 16 retirement
+// home) — NO 10.0.2.x literal in the 08-06 assertions (the phase's
+// transparency prohibition: the sweep, the baked fragments, and these
+// assertions all derive from the seam).
 
 /// A dotted-quad parse ("10.0.2.15" → [10,0,2,15]).
 fn parse_ipv4_dotted(s: &str) -> Option<[u8; 4]> {
@@ -119,15 +118,18 @@ fn parse_ipv4_dotted(s: &str) -> Option<[u8; 4]> {
     Some(out)
 }
 
+/// The committed aarch64 addressing seam (`xtask/fixtures/root`).
+fn netaddr_path() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures/root/build/aarch64/netaddr.rc")
+}
+
 /// The slirp leg's (guest, gateway) addresses, parsed from the seam
 /// file's `slirp_guestv4=` / `slirp_gwv4=` lines.  An unreadable file or
-/// an absent/malformed key is a loud error naming the file/key (the
-/// 07-01 harvey:-channel precedent — a pre-spawn harness bug, never a
-/// silent default).
+/// an absent/malformed key is a loud error naming the file/key — a
+/// pre-spawn harness bug, never a silent default.
 pub fn netaddr_slirp() -> Result<([u8; 4], [u8; 4]), String> {
-    let path = xtask::harvey::harvey_dir(xtask::Arch::Aarch64)
-        .map_err(|e| format!("{e}"))?
-        .join("build/aarch64/netaddr.rc");
+    let path = netaddr_path();
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("net gate: read {}: {e}", path.display()))?;
     let get = |key: &str| -> Result<[u8; 4], String> {
@@ -188,9 +190,7 @@ fn parse_ipv6(s: &str) -> Option<[u8; 16]> {
 /// `slirp_guestv6=` / `slirp_gwv6=` lines (08-07's NETIP-06 gate — same
 /// loud-error discipline as netaddr_slirp).
 pub fn netaddr_slirp_v6() -> Result<([u8; 16], [u8; 16]), String> {
-    let path = xtask::harvey::harvey_dir(xtask::Arch::Aarch64)
-        .map_err(|e| format!("{e}"))?
-        .join("build/aarch64/netaddr.rc");
+    let path = netaddr_path();
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("net gate: read {}: {e}", path.display()))?;
     let get = |key: &str| -> Result<[u8; 16], String> {
@@ -847,9 +847,7 @@ pub fn assert_tcp_bidirectional(
 /// unreadable file or absent/malformed key is a loud pre-spawn harness
 /// error naming the file/key).
 pub fn netaddr_blastport() -> Result<u16, String> {
-    let path = xtask::harvey::harvey_dir(xtask::Arch::Aarch64)
-        .map_err(|e| format!("{e}"))?
-        .join("build/aarch64/netaddr.rc");
+    let path = netaddr_path();
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("net gate: read {}: {e}", path.display()))?;
     for line in text.lines() {

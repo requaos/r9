@@ -4,10 +4,8 @@
 //! `tools/r9-mkpaqfs/target/release/r9-mkpaqfs`.  No Harvey C `mkpaqfs` and
 //! no environment variable are required.
 //!
-//! An explicit `--mkpaqfs <path>` wins, then the legacy environment override
-//! (kept for callers that still name a builder), then the native tool.  A
-//! named override that is not a file is a loud error, never a silent
-//! fallback.
+//! An explicit `--mkpaqfs <path>` wins, then the native tool.  A named
+//! override that is not a file is a loud error, never a silent fallback.
 
 use std::env;
 use std::ffi::OsString;
@@ -15,9 +13,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::Result;
-
-/// The legacy override variable, honoured after `--mkpaqfs`.
-pub const ENV_OVERRIDE: &str = "R9_MKPAQFS";
 
 /// r9-mkpaqfs's own workspace root, relative to the r9 workspace.
 const TOOL_DIR: &str = "tools/r9-mkpaqfs";
@@ -30,22 +25,15 @@ fn cargo() -> OsString {
     env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"))
 }
 
-/// Resolve the archive builder: `--mkpaqfs`, then the legacy environment
-/// override, then the native `tools/r9-mkpaqfs` (built here when stale).
+/// Resolve the archive builder: `--mkpaqfs`, then the native
+/// `tools/r9-mkpaqfs` (built here when stale).
 pub fn resolve(override_path: Option<&Path>, verbose: bool) -> Result<PathBuf> {
-    resolve_with(override_path, env::var_os(ENV_OVERRIDE), verbose)
+    resolve_with(override_path, verbose)
 }
 
-fn resolve_with(
-    override_path: Option<&Path>,
-    env_value: Option<OsString>,
-    verbose: bool,
-) -> Result<PathBuf> {
+fn resolve_with(override_path: Option<&Path>, verbose: bool) -> Result<PathBuf> {
     if let Some(path) = override_path {
         return checked(path, "--mkpaqfs");
-    }
-    if let Some(value) = env_value.filter(|value| !value.to_string_lossy().trim().is_empty()) {
-        return checked(Path::new(&value), ENV_OVERRIDE);
     }
     native_builder(verbose)
 }
@@ -114,7 +102,6 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
-    use crate::{harvey, Arch};
 
     struct Scratch(PathBuf);
 
@@ -142,16 +129,12 @@ mod tests {
     }
 
     #[test]
-    fn explicit_then_env_then_native_precedence() {
+    fn explicit_then_native_precedence() {
         let scratch = Scratch::new("precedence");
         let explicit = fake_builder(&scratch, "explicit");
-        let env_builder = fake_builder(&scratch, "env");
-        let resolved =
-            resolve_with(Some(&explicit), Some(env_builder.clone().into()), false).unwrap();
+        let resolved = resolve_with(Some(&explicit), false).unwrap();
         assert_eq!(resolved, explicit);
-        let resolved = resolve_with(None, Some(env_builder.clone().into()), false).unwrap();
-        assert_eq!(resolved, env_builder);
-        let resolved = resolve_with(None, None, false).unwrap();
+        let resolved = resolve_with(None, false).unwrap();
         assert_eq!(resolved, workspace_root().join(TOOL_DIR).join("target/release/r9-mkpaqfs"));
         assert!(resolved.is_file(), "the native builder is built on demand");
     }
@@ -160,11 +143,8 @@ mod tests {
     fn a_missing_override_is_a_named_error() {
         let scratch = Scratch::new("missing");
         let missing = scratch.0.join("absent");
-        let err = resolve_with(Some(&missing), None, false).unwrap_err().to_string();
+        let err = resolve_with(Some(&missing), false).unwrap_err().to_string();
         assert!(err.contains("--mkpaqfs"), "{err}");
-        assert!(err.contains("not a file"), "{err}");
-        let err = resolve_with(None, Some(missing.into()), false).unwrap_err().to_string();
-        assert!(err.contains(ENV_OVERRIDE), "{err}");
         assert!(err.contains("not a file"), "{err}");
     }
 
@@ -175,7 +155,7 @@ mod tests {
         fs::create_dir_all(stage.join("sub")).unwrap();
         fs::write(stage.join("hello"), b"hello from r9-mkpaqfs\n").unwrap();
         fs::write(stage.join("sub/file"), b"nested\n").unwrap();
-        let builder = resolve_with(None, None, false).unwrap();
+        let builder = resolve_with(None, false).unwrap();
         let out = scratch.0.join("out.paq");
         crate::image::bake(&builder, &stage, &out).unwrap();
         let image = fs::read(&out).unwrap();
@@ -184,12 +164,11 @@ mod tests {
     }
 
     /// Live end-to-end leg (RETIRE-04 Part 1): the exact `cargo xtask image`
-    /// invocation for the chain image, with the legacy builder variable
-    /// removed from the child's environment, then a `port::paqfs` read of
-    /// the baked image.  Expensive: run with `cargo test -p xtask -- --ignored`.
+    /// invocation for the chain image, then a `port::paqfs` read of the
+    /// baked image.  Expensive: run with `cargo test -p xtask -- --ignored`.
     #[test]
     #[ignore = "assembles the full chain image; run in nix develop"]
-    fn chain_image_assembles_without_the_legacy_builder_env() {
+    fn chain_image_assembles_with_the_native_builder() {
         let ws = workspace_root();
         let cargo = cargo();
         let status = Command::new(cargo)
@@ -203,21 +182,20 @@ mod tests {
         let status = Command::new(&xtask)
             .args(["image", "--arch", "x86-64", "--image", "chain"])
             .current_dir(&ws)
-            .env_remove(ENV_OVERRIDE)
             .status()
             .unwrap();
-        assert!(status.success(), "chain image assembly without {ENV_OVERRIDE}");
+        assert!(status.success(), "chain image assembly with the native builder");
         let paq = ws.join("target/images/x86_64/chain.paq");
         assert!(paq.is_file(), "{}", paq.display());
         check_with_port_reader(&paq);
     }
 
-    /// RETIRE-04 Part 2A: every fixture-migrated amd64 image assembles with
-    /// every Harvey-tree variable and the legacy builder override removed.
-    /// Expensive: run with `cargo test -p xtask -- --ignored`.
+    /// RETIRE-04 Part 2A: every fixture-migrated amd64 image assembles from
+    /// the workspace alone.  Expensive: run with
+    /// `cargo test -p xtask -- --ignored`.
     #[test]
     #[ignore = "assembles every migrated amd64 image; run in nix develop"]
-    fn migrated_amd64_images_assemble_without_a_harvey_tree() {
+    fn migrated_amd64_images_assemble_without_an_external_tree() {
         let ws = workspace_root();
         let status = Command::new(cargo())
             .args(["build", "--quiet", "--package", "xtask", "--bin", "xtask"])
@@ -233,14 +211,9 @@ mod tests {
             let status = Command::new(&xtask)
                 .args(["image", "--arch", "x86-64", "--image", image])
                 .current_dir(&ws)
-                .env_remove(harvey::OVERRIDE_VAR)
-                .env_remove(harvey::per_arch_var(Arch::X86_64).unwrap())
-                .env_remove(harvey::per_arch_var(Arch::Aarch64).unwrap())
-                .env_remove(harvey::ALIAS_VAR)
-                .env_remove(ENV_OVERRIDE)
                 .status()
                 .unwrap();
-            assert!(status.success(), "image {image} must assemble with no Harvey tree");
+            assert!(status.success(), "image {image} must assemble from the workspace alone");
             let paq = ws.join(format!("target/images/x86_64/{image}.paq"));
             assert!(paq.is_file(), "{}", paq.display());
         }

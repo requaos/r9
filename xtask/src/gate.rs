@@ -43,7 +43,7 @@ use std::{
 
 use crate::{
     Arch, BuildStep, DynError, Profile, Result, assemble_named_image, build_x86_64_iso,
-    harvey, load_named_config, workspace,
+    bootstrap, load_named_config, workspace,
 };
 use xtask::config::netdev_args;
 
@@ -419,7 +419,7 @@ impl GateStep {
         println!("gate: venue accel={accel} cpu={cpu} run={run_id}");
 
         // 1. the tree identity (store path, or a digest for an override).
-        let tree = harvey::harvey_dir(Arch::X86_64)?;
+        let tree = bootstrap::dir(Arch::X86_64)?;
         let store_tree = tree.starts_with("/nix/store");
         let tree_before = if store_tree { None } else { Some(tree_digest(&tree)?) };
         println!(

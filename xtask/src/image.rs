@@ -4443,25 +4443,25 @@ tokens = ["@GUESTV4@", "@MASKV4@", "@GWV4@", "@ETHER@"]
         assert!(err.contains("seam"), "{err}");
     }
 
-    /// RETIRE-04: a manifest with no Harvey source resolves no Harvey tree;
-    /// the fixture-migrated amd64 images are the proof, the chain among them
-    /// (Phase 12 moved its last text fixtures into xtask/fixtures/root/).
+    /// RETIRE-04: a manifest with no tree-relative source resolves no
+    /// supply; every staged amd64 image is now the proof (Phase 12 moved
+    /// the text fixtures and Phase 16 the six carried compilers).
     #[test]
     fn the_migrated_amd64_manifests_carry_no_harvey_sources() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("manifests/amd64");
         for name in [
             "auth", "chain", "churn", "cpu", "largemem", "marker", "mempressure", "net",
-            "services", "smpstress", "substrate", "suite",
+            "services", "smpstress", "substrate", "suite", "tier",
         ] {
             let text = fs::read_to_string(root.join(format!("{name}.toml"))).unwrap();
             let manifest = parse_manifest(&text).unwrap();
             assert!(!uses_harvey_tree(&manifest), "{name}.toml still resolves a Harvey tree");
         }
-        for name in ["libraries", "tier"] {
-            let text = fs::read_to_string(root.join(format!("{name}.toml"))).unwrap();
-            let manifest = parse_manifest(&text).unwrap();
-            assert!(uses_harvey_tree(&manifest), "{name}.toml must still resolve a Harvey tree");
-        }
+        // The audit-only library table keeps its provenance rows; it is
+        // never assembled as an image.
+        let text = fs::read_to_string(root.join("libraries.toml")).unwrap();
+        let manifest = parse_manifest(&text).unwrap();
+        assert!(uses_harvey_tree(&manifest), "libraries.toml keeps the audit rows");
     }
 
     /// A workspace-only manifest stages, bakes and member-lists with no

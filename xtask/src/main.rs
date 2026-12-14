@@ -3,7 +3,7 @@ use xtask::config::{
     apply_to_qemu_step_with_overrides, apply_to_test_step, apply_virt_netdev, prepare_initrd_dtb,
     virt_resolved,
 };
-use xtask::{Arch, DynError, Profile, Result, env_or, harvey, image, uregcheck};
+use xtask::{Arch, DynError, Profile, Result, bootstrap, env_or, image, uregcheck};
 use std::{
     env, fmt,
     io::{Read, Write},
@@ -202,11 +202,9 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("ureg-check").about(
-                "Verify the Harvey trees' arm64/include/ureg.h and \
-                 amd64/include/ureg.h match the pinned layouts (D-06/D-02b layer 2, \
-                 amd64 arm + negative control; the per-architecture resolver names each \
-                 tree: R9_HARVEY_DIR override first, then R9_HARVEY_DIR_ARM64 / \
-                 R9_HARVEY_DIR_AMD64, then HARVEY_SRC — no built-in default, D-01/D-21)",
+                "Verify sys/bootstrap/arm64/include/ureg.h and \
+                 sys/bootstrap/amd64/include/ureg.h match the pinned layouts \
+                 (D-06/D-02b layer 2, amd64 arm + negative control)",
             ),
         )
         .subcommand(
@@ -254,11 +252,9 @@ fn main() {
         .subcommand(
             clap::Command::new("initrd")
                 .about("Assemble target/bootfs.paq from xtask/manifests/arm64/smoke.toml \
-                        through the stage-and-bake engine (D-15/D-16): the Harvey aarch64 tree \
-                        comes from the per-architecture resolver (R9_HARVEY_DIR override, then \
-                        R9_HARVEY_DIR_ARM64, then HARVEY_SRC — no built-in default) and the \
-                        archive builder is the built-in tools/r9-mkpaqfs (the legacy environment \
-                        override is honoured when set; --mkpaqfs wins)")
+                        through the stage-and-bake engine (D-15/D-16): the carried \
+                        sys/bootstrap supply resolves the tree-relative sources and the \
+                        archive builder is the built-in tools/r9-mkpaqfs (--mkpaqfs wins)")
                 .args(&[
                     clap::arg!(--arch <arch> "Target architecture")
                         .value_parser(clap::builder::EnumValueParser::<Arch>::new()),
@@ -1361,9 +1357,9 @@ const Q35_PCIEXBAR_NEW_DEFAULT: &str = "-> 0xb0000001";
 const Q35_PCIEXBAR_NEW_MOVED: &str = "-> 0xe0000001";
 const Q35_NET_ROUTE_MARKER: &str = "pci: inta -> gsi 22";
 
-/// Net profile (virtnet, 07-05): the config boots the REAL Harvey boot
-/// chain (dev = ["exec", "bootchain", "ether"], the Harvey-baked
-/// bootfs.paq via the 07-01 harvey: initrd channel) to the rc `% `
+/// Net profile (virtnet, 07-05): the config boots the composed boot
+/// chain (dev = ["exec", "bootchain", "ether"], the assembled bootfs.paq
+/// via the `image:` initrd channel) to the rc `% `
 /// prompt; the harness then types the one-line sweep invocation and the
 /// sweep's markers come back over the socket serial.  The boot-chain
 /// staging matches the packaged smoke's (r9's gates/aarch64/smoke-r9.expect; in
@@ -1981,10 +1977,9 @@ impl BootTestStep {
         if self.config_name == "virtip" {
             let mode = netip_sweep_mode()?;
             // The slirp-leg modes' pcap assertions derive their addresses
-            // from the Harvey checkout's netaddr.rc seam (D-11) — resolve
-            // it BEFORE qemu spawns, so an absent/unreadable seam is a
-            // loud pre-spawn harness error (the 07-01 harvey:-channel
-            // precedent), never a wasted boot.
+            // from the committed netaddr.rc seam (D-11) — resolve it BEFORE
+            // qemu spawns, so an absent/unreadable seam is a loud
+            // pre-spawn harness error, never a wasted boot.
             if mode == "static" || mode == "dhcp" {
                 pcap::netaddr_slirp().map_err(|e| format!("netip {mode} gate: {e}"))?;
             }
@@ -4196,14 +4191,14 @@ impl ImageStep {
             };
             let manifest_path = image_manifest_path(self.arch, image_name)?;
             let manifest = read_manifest(&manifest_path)?;
-            let tree = harvey::harvey_dir(self.arch)?;
+            let tree = bootstrap::dir(self.arch)?;
             let tier_path = tree.join(format!(
                 "build/{}/tiers/tier0-libs.txt",
                 build_dir_name(self.arch)
             ));
             let tier_text = std::fs::read_to_string(&tier_path).map_err(|e| -> DynError {
                 format!(
-                    "tier-0 list {}: {e} — the resolved Harvey tree must carry \
+                    "tier-0 list {}: {e} — the carried supply must carry \
                      build/{{x86_64|aarch64}}/tiers/tier0-libs.txt (HARN-03)",
                     tier_path.display()
                 )
@@ -4251,7 +4246,7 @@ impl ImageStep {
     /// file (T-01-39).
     fn emit(&self, path: &Path) -> Result<()> {
         let reference = reference_member_list(self.arch, &self.image_name)?;
-        let tree = harvey::harvey_dir(self.arch)?;
+        let tree = bootstrap::dir(self.arch)?;
         let emitted =
             image::emit_manifest(&reference, &tree, objtype(self.arch)?, &self.image_name)?;
         if let Some(parent) = path.parent() {
@@ -4409,11 +4404,10 @@ fn assemble_named_image_with(
         )
         .into());
     }
-    // The per-architecture resolver: R9_HARVEY_DIR wins, then
-    // R9_HARVEY_DIR_ARM64/_AMD64 (D-21).  No built-in default path (D-01).
-    // A manifest with no Harvey sources resolves no tree at all (RETIRE-04):
-    // its files, directories and generated inputs live in the workspace.
-    // The manifest's r9-built members are built first (Phase 9, STD-K05): a
+    // A manifest with no tree-relative sources resolves no supply at all
+    // (RETIRE-04): its files, directories and generated inputs live in the
+    // workspace.  The manifest's r9-built members are built first (Phase 9,
+    // STD-K05): a
     // `rust` entry whose artifact is under target/std/ names an example
     // program, and the assembler builds it here, so every gate that
     // assembles the image stages a fresh artifact.  An entry with `test`
@@ -4441,7 +4435,7 @@ fn assemble_named_image_with(
         }
     }
     let tree = if image::uses_harvey_tree(&manifest) {
-        Some(harvey::harvey_dir(arch)?)
+        Some(bootstrap::dir(arch)?)
     } else {
         None
     };
@@ -4473,7 +4467,7 @@ fn image_stale(arch: Arch, image_name: &str, paq: &Path) -> Result<bool> {
     let manifest_path = image_manifest_path(arch, image_name)?;
     let manifest = read_manifest(&manifest_path)?;
     let tree = if image::uses_harvey_tree(&manifest) {
-        Some(harvey::harvey_dir(arch)?)
+        Some(bootstrap::dir(arch)?)
     } else {
         None
     };
@@ -4735,24 +4729,6 @@ fn ensure_initrd_image(config: &Configuration, arch: Arch, verbose: bool) -> Res
         // ImageStep runs, so the smoke image and every later image carry
         // the drift and provenance checks.
         ensure_named_image(arch, name, verbose)?;
-        return Ok(());
-    }
-    // A harvey:-prefixed image is produced by the Harvey checkout's own
-    // pipeline and consumed as-is: it passes through the target/-resident
-    // auto-bake untouched, but absence is a loud error naming the producers
-    // (07-05's virtnet profile boots the Harvey-baked bootfs.paq).  The
-    // path resolves through the config arch's tree (D-21).
-    if initrd.file.starts_with("harvey:") {
-        let path = initrd.resolved_file(arch)?;
-        if !path.is_file() {
-            return Err(format!(
-                "initrd image {} not found at {} — produce it in the Harvey checkout with \
-                 `sh build/aarch64/subset-build.sh` then `sh build/aarch64/mkimage.sh`",
-                initrd.file,
-                path.display()
-            )
-            .into());
-        }
         return Ok(());
     }
     if !initrd.file.starts_with("target/") {
@@ -5109,11 +5085,9 @@ fn emit_grub_cfg(template: &str, module_staged: bool, append: Option<&str>) -> s
 
 /// Resolve a [dist] module path: an `image:`-prefixed value names an r9
 /// image assembled on demand into `target/images/<arch>/<name>.paq` (D-16);
-/// a `harvey:`-prefixed value names a file under `arch`'s tree
-/// (harvey::harvey_dir — the 07-05 initrd channel's discipline; r9 never
-/// hardcodes a sibling layout); ordinary workspace-relative values pass
-/// through.  Absence is a LOUD error naming the producers — never a silent
-/// kernel-only ISO when the profile expects its bootfs.
+/// ordinary workspace-relative values pass through.  Absence is a LOUD
+/// error — never a silent kernel-only ISO when the profile expects its
+/// bootfs.
 fn resolve_boot_module(spec: &str, arch: Arch) -> Result<PathBuf> {
     if let Some(name) = spec.strip_prefix("image:") {
         if name.is_empty() {
@@ -5131,24 +5105,10 @@ fn resolve_boot_module(spec: &str, arch: Arch) -> Result<PathBuf> {
         }
         return Ok(path);
     }
-    let path = match spec.strip_prefix("harvey:") {
-        Some(rest) if !rest.is_empty() => {
-            let dir = harvey::harvey_dir(arch).map_err(|e| e.to_string())?;
-            dir.join(rest)
-        }
-        Some(_) => {
-            return Err(
-                "dist module: bare `harvey:` prefix names no file within the Harvey checkout"
-                    .into(),
-            )
-        }
-        None => workspace().join(spec),
-    };
+    let path = workspace().join(spec);
     if !path.is_file() {
         return Err(format!(
-            "boot module {spec} not found at {} — produce it in the Harvey checkout with \
-             `sh build/x86_64/stage-build.sh` then `sh build/x86_64/mkimage.sh` (the 14-05 \
-             bake; R9_HARVEY_DIR names the checkout)",
+            "boot module {spec} not found at {} — produce it with `cargo xtask image` first",
             path.display()
         )
         .into());

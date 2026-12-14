@@ -1,6 +1,6 @@
 /// Test
 ///
-use crate::{Arch, DynError, Profile, harvey};
+use crate::{Arch, DynError, Profile};
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -237,24 +237,9 @@ pub struct Initrd {
 
 impl Initrd {
     /// Resolve the initrd image path.  Ordinary values pass through
-    /// unchanged (workspace-relative, as today — the qemu steps run with
-    /// the workspace as cwd); a `harvey:`-prefixed value resolves the
-    /// remainder under `arch`'s tree via [`harvey::harvey_dir`] — the
-    /// established cross-repo channel (D-01/D-21: r9 never hardcodes a
-    /// sibling layout, and the tree is chosen per guest architecture).
-    /// This is the channel 07-05's virtnet profile uses to boot the
-    /// Harvey-baked image.
+    /// unchanged (workspace-relative — the qemu steps run with the
+    /// workspace as cwd); `image:<name>` names an r9-assembled image.
     pub fn resolved_file(&self, arch: Arch) -> Result<PathBuf, String> {
-        if let Some(rest) = self.file.strip_prefix("harvey:") {
-            if rest.is_empty() {
-                return Err(
-                    "qemu initrd: bare `harvey:` prefix names no file within the Harvey checkout"
-                        .to_string(),
-                );
-            }
-            let dir = harvey::harvey_dir(arch).map_err(|e| e.to_string())?;
-            return Ok(dir.join(rest));
-        }
         // D-16: `image:<name>` names an r9-assembled image, placed by the
         // assembler at target/images/<arch>/<name>.paq.  The path stays
         // workspace-relative like every other target/ path (the qemu steps
@@ -275,8 +260,7 @@ impl Initrd {
 
     /// The `-device` argument placing the image in guest RAM: qemu's generic
     /// loader is machine-agnostic and works for ELF kernels, unlike `-initrd`.
-    /// A `harvey:`-prefixed file emits its resolved path; ordinary values
-    /// emit byte-identically to the pre-resolution form.
+    /// An `image:`-prefixed file emits its resolved path.
     pub fn loader_device_arg(&self, arch: Arch) -> String {
         let file = match self.resolved_file(arch) {
             Ok(path) => path.display().to_string(),
@@ -316,13 +300,11 @@ pub struct Dist {
     /// Boot module staged into the x86_64 ISO at /boot/bootfs.paq with
     /// the grub.cfg `module2` placeholder line emitted IN (14-05, D-03
     /// — GRUB delivers bootfs as an mb2 tag-3 module; the kernel finds
-    /// it through the tag walker, never a fixed address).  A `harvey:`
-    /// prefix resolves the remainder under the Harvey checkout named by
-    /// R9_HARVEY_DIR (the 07-05 initrd channel's discipline — absence is
-    /// a loud error naming the Harvey-side producers).  Absent key =
-    /// kernel-only ISO: no module staged, no module2 line emitted (the
-    /// staged loader config stays byte-identical to Phase 13's, so the
-    /// wired boot-iso FOD hash holds).
+    /// it through the tag walker, never a fixed address).  `image:<name>`
+    /// names an r9-assembled image.  Absent key = kernel-only ISO: no
+    /// module staged, no module2 line emitted (the staged loader config
+    /// stays byte-identical to Phase 13's, so the wired boot-iso FOD hash
+    /// holds).
     pub module: Option<String>,
 
     /// The kernel cmdline append (19-01, CPU-02): substituted for the
@@ -772,14 +754,7 @@ pub fn prepare_initrd_dtb(
     };
 
     let resolved = initrd.resolved_file(arch)?;
-    // Ordinary values are workspace-relative (as today); a harvey:-resolved
-    // path is used as-is — the resolver already joined a relative value onto
-    // the workspace root.
-    let image = if initrd.file.starts_with("harvey:") {
-        resolved
-    } else {
-        std::path::Path::new(workspace_path).join(resolved)
-    };
+    let image = std::path::Path::new(workspace_path).join(resolved);
     let size = fs::metadata(&image).map_err(|e| format!("initrd image {}: {e}", initrd.file))?.len();
     let patched = Initrd::patched_dtb_path(dtb);
     if let Some(parent) = std::path::Path::new(&patched).parent() {
