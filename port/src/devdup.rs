@@ -123,7 +123,11 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
         None => (name, false),
     };
     let fd = parse_fd(digits)?;
-    let qid_path = if ctl { 2 * fd + 2 } else { 2 * fd + 1 };
+    let add = if ctl { 2 } else { 1 };
+    let qid_path = fd
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(add))
+        .ok_or("devdup: fd number overflows")?;
     let mut nc = Chan::new(DEV_DUP, Qid { path: qid_path, vers: 0, typ: QTFILE }, 0);
     nc.path = c.path.clone();
     nc.path.push(b'/');
@@ -162,6 +166,7 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
     };
     let target_access = target.mode & crate::dat::OMASK;
     if target_access != access && target_access != ORDWR {
+        crate::namec::close_chan(&target);
         return Err("devdup: mode mismatch with the referenced fd");
     }
     Ok(target)
@@ -290,6 +295,7 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
         let target = (hooks()?.resolve)(fd).ok_or("devdup: no such fd")?;
         let mut line = Vec::new();
         fd_line(fd, &target, &mut line);
+        crate::namec::close_chan(&target);
         let off = if offset == u64::MAX { c.offset } else { offset };
         let start = (off as usize).min(line.len());
         let avail = &line[start..];
@@ -377,6 +383,7 @@ pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
         crate::dat::OWRITE => 0o200,
         _ => 0o600,
     };
+    crate::namec::close_chan(&target);
     write_stat_record(sb, &name, c.qid.path, QTFILE, perm, 0)
 }
 
