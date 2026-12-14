@@ -546,31 +546,51 @@ pub fn open_reclaim_window(
 ) -> ReclaimWindow {
     let window = ReclaimWindow::new(now_ms, grace_ms);
     *table.reclaim_deadline.lock(&LockNode::new()) = Some(window.deadline_ms());
+    let weak_table = Arc::downgrade(table);
     let node = LockNode::new();
     let mut watchers = RECLAIM_WATCHERS.lock(&node);
-    watchers.retain(|(weak, _)| weak.strong_count() > 0);
-    watchers.push((Arc::downgrade(table), window.deadline_ms()));
+    watchers.retain(|(weak, _)| weak.strong_count() > 0 && !Weak::ptr_eq(weak, &weak_table));
+    watchers.push((weak_table, window.deadline_ms()));
     window
 }
 
 /// Sweep every table whose reclaim deadline has passed.  Returns how many
 /// tables were swept.  Called by `devmnt::poll_sessions` on every tick.
 pub fn poll_reclaims(now_ms: u64) -> usize {
-    let node = LockNode::new();
-    let mut watchers = RECLAIM_WATCHERS.lock(&node);
+    let due = {
+        let node = LockNode::new();
+        let mut watchers = RECLAIM_WATCHERS.lock(&node);
+        let mut due = Vec::new();
+        let mut keep = Vec::with_capacity(watchers.len());
+        for (weak, deadline) in watchers.drain(..) {
+            let Some(table) = weak.upgrade() else { continue };
+            if now_ms >= deadline {
+                due.push(table);
+            } else {
+                keep.push((weak, deadline));
+            }
+        }
+        *watchers = keep;
+        due
+    };
     let mut swept = 0usize;
-    let mut keep = Vec::with_capacity(watchers.len());
-    for (weak, deadline) in watchers.drain(..) {
-        let Some(table) = weak.upgrade() else { continue };
-        if now_ms >= deadline {
+    for table in due {
+        let should_sweep = {
+            let node = LockNode::new();
+            let mut dl = table.reclaim_deadline.lock(&node);
+            match *dl {
+                Some(d) if now_ms >= d => {
+                    *dl = None;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if should_sweep {
             table.sweep_unreclaimed();
-            *table.reclaim_deadline.lock(&LockNode::new()) = None;
             swept += 1;
-        } else {
-            keep.push((weak, deadline));
         }
     }
-    *watchers = keep;
     swept
 }
 
@@ -642,7 +662,11 @@ impl FidTable<NoSlabProbe> {
     /// The shard count for a machine: `(num_cpus *
     /// 2).next_power_of_two().clamp(4, 256)` (D-12).
     pub fn shard_count_for_cpus(num_cpus: usize) -> usize {
-        (num_cpus * 2).next_power_of_two().clamp(4, MAX_SHARDS)
+        num_cpus
+            .saturating_mul(2)
+            .checked_next_power_of_two()
+            .unwrap_or(MAX_SHARDS)
+            .clamp(4, MAX_SHARDS)
     }
 }
 

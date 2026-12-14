@@ -72,7 +72,7 @@ impl Header {
     /// The table's place in the image: its first byte and its length —
     /// what an exec reads through its byte source's window.
     pub fn table(&self) -> (usize, usize) {
-        (self.table_at, self.phdrs * self.phdr_size)
+        (self.table_at, self.phdrs.saturating_mul(self.phdr_size))
     }
 }
 
@@ -173,7 +173,8 @@ impl Header {
     /// every address): what an exec reads through its byte source's
     /// window, one header at a time.
     pub fn phdr_at(&self, i: usize) -> Option<usize> {
-        (self.table_at as u64).checked_add((i * self.phdr_size) as u64)?.try_into().ok()
+        let off = (i as u64).checked_mul(self.phdr_size as u64)?;
+        (self.table_at as u64).checked_add(off)?.try_into().ok()
     }
 }
 

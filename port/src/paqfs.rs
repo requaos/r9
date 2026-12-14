@@ -26,6 +26,7 @@ const TRAILER_SIZE: usize = 28;
 const BLOCK_HEADER_SIZE: usize = 12;
 /// Minimum legal PaqDir entry: 22 fixed bytes + three 2-byte string prefixes.
 const MIN_DIR_SIZE: usize = 28;
+const DMDIR: u32 = 0x8000_0000;
 
 /// Block type byte at block-header offset 6.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,6 +235,9 @@ impl<'img> Paqfs<'img> {
     /// zero-padded — stop at the first 0, paqfs.c:677/:753-754), scan each
     /// DirBlock's PaqDir entries with checkDirSize bounds discipline.
     pub fn read_dir(&self, dir: &PaqDir) -> Result<Vec<PaqDir>> {
+        if dir.mode & DMDIR == 0 {
+            return Err("paqfs: not a directory");
+        }
         let ptr = self.read_block(dir.offset, BlockType::PointerBlock)?;
         let mut out = Vec::new();
         for i in 0..self.blocksize / 4 {
@@ -266,6 +270,9 @@ impl<'img> Paqfs<'img> {
             }
             cur = found.ok_or("paqfs: path not found")?;
         }
+        if path.ends_with('/') && cur.mode & DMDIR == 0 {
+            return Err("paqfs: not a directory");
+        }
         Ok(cur)
     }
 
@@ -275,6 +282,9 @@ impl<'img> Paqfs<'img> {
     /// file (data file offset is 40+textsize, not page-aligned —
     /// byte-granular windows are the contract).
     pub fn read_at(&self, dir: &PaqDir, off: u64, buf: &mut [u8]) -> Result<usize> {
+        if dir.mode & DMDIR != 0 {
+            return Err("paqfs: is a directory");
+        }
         let length = u64::from(dir.length);
         if off >= length {
             return Ok(0);

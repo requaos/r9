@@ -202,6 +202,9 @@ impl NsMountEntry {
         }
         let spec_len = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
         let point_len = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+        if spec_len == 0 || point_len == 0 {
+            return Err("proc_mig: empty mount-namespace entry");
+        }
 
         let spec_start = Self::HDR_LEN;
         let spec_end =
