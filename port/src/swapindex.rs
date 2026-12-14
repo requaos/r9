@@ -417,31 +417,14 @@ impl<F: Frames> SwapIndex<F> {
         expected: SwapHandle,
         new: SwapHandle,
     ) -> Result<bool, &'static str> {
-        let mut restore = false;
-        let remapped = {
-            let node = LockNode::new();
-            let _step = self.step_lock.lock(&node);
-            let _reader = Reader::enter(&self.readers);
-            match self.table.lookup(key.0).map(|words| SwapEntry::from_word(words[1])) {
-                Some(SwapEntry::Swapped(current)) if current == expected => {}
-                _ => return Ok(false),
-            }
-            if !self.table.remove(key.0) {
-                return Ok(false);
-            }
-            match self.table.insert_in_place(key.0, [key.0, SwapEntry::Swapped(new).to_word()]) {
-                Ok(PlacedInTable::Now) => true,
-                _ => {
-                    restore = true;
-                    false
-                }
-            }
-        };
-        if restore {
-            let _ = self.insert(key, SwapEntry::Swapped(expected));
-            return Ok(false);
-        }
-        Ok(remapped)
+        let node = LockNode::new();
+        let _step = self.step_lock.lock(&node);
+        let _reader = Reader::enter(&self.readers);
+        Ok(self.table.compare_exchange_value(
+            key.0,
+            [key.0, SwapEntry::Swapped(expected).to_word()],
+            [key.0, SwapEntry::Swapped(new).to_word()],
+        ))
     }
 
     /// Insert or replace `key -> entry`.  Returns the prior entry if `key` was
@@ -462,15 +445,21 @@ impl<F: Frames> SwapIndex<F> {
             }
             let placed = {
                 let _reader = Reader::enter(&self.readers);
-                self.table.insert_in_place(key.0, value)
+                self.table.insert_in_place_exact(key.0, value)
             };
             match placed {
                 Ok(PlacedInTable::Now) => break,
                 Ok(PlacedInTable::There(existing)) => {
-                    // Upsert: remove the existing entry and retry placement.
-                    let _reader = Reader::enter(&self.readers);
-                    if self.table.remove(key.0) {
+                    // Upsert in place under the bucket seqlock so concurrent
+                    // lock-free readers never see a transient `None` gap and
+                    // an OOM cannot drop the prior entry.
+                    let updated = {
+                        let _reader = Reader::enter(&self.readers);
+                        self.table.compare_exchange_value(key.0, existing, value)
+                    };
+                    if updated {
                         replaced_entry = Some(SwapEntry::from_word(existing[1]));
+                        break;
                     }
                     continue;
                 }
@@ -859,5 +848,49 @@ mod tests {
         assert_eq!(aliases.count(h), 1);
         // Final owner's release -> free the swap slot!
         assert!(aliases.release(h));
+    }
+
+    #[test]
+    fn concurrent_remap_and_upsert_never_expose_none_gap_to_readers() {
+        use std::sync::{Arc, Barrier};
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+
+        let index = Arc::new(SwapIndex::<HeapFrames>::new());
+        let key = AnonKey::private(SpaceId { slot: 42, generation: 1 }, 7);
+        assert_eq!(index.insert(key, SwapEntry::Swapped(zram_handle(1))).unwrap(), None);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let idx_r = Arc::clone(&index);
+        let bar_r = Arc::clone(&barrier);
+        let done_r = Arc::clone(&done);
+        let reader = thread::spawn(move || {
+            bar_r.wait();
+            while !done_r.load(Ordering::Acquire) {
+                assert!(
+                    idx_r.get(key).is_some(),
+                    "concurrent remap/upsert exposed transient None gap"
+                );
+            }
+        });
+
+        barrier.wait();
+        let mut cur = zram_handle(1);
+        for step in 2..=5_000u64 {
+            let next = zram_handle(step);
+            if step % 2 == 0 {
+                assert!(index.remap_swapped(key, cur, next).unwrap());
+            } else {
+                assert_eq!(
+                    index.insert(key, SwapEntry::Swapped(next)).unwrap(),
+                    Some(SwapEntry::Swapped(cur))
+                );
+            }
+            cur = next;
+        }
+        done.store(true, Ordering::Release);
+        reader.join().unwrap();
     }
 }

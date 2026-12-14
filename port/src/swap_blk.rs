@@ -326,7 +326,10 @@ impl SwapSlotAllocator {
     pub fn free_run(&mut self, start: u32, len: u32) -> usize {
         let mut freed = 0;
         for i in 0..len {
-            if self.free_single(start + i) {
+            let Some(slot) = start.checked_add(i) else {
+                break;
+            };
+            if self.free_single(slot) {
                 freed += 1;
             }
         }
@@ -494,16 +497,26 @@ impl Tier2Swap {
         freed
     }
 
-    /// Free `len` slots starting at `start`, trimming each.
+    /// Free `len` slots starting at `start`, trimming each slot that was live.
     pub fn free_run(&self, start: u32, len: u32) -> usize {
-        let freed = {
+        let mut freed_slots = Vec::new();
+        {
             let node = LockNode::new();
-            self.alloc.lock(&node).free_run(start, len)
-        };
+            let mut alloc = self.alloc.lock(&node);
+            for i in 0..len {
+                let Some(slot) = start.checked_add(i) else {
+                    break;
+                };
+                if alloc.free_single(slot) {
+                    freed_slots.push(slot);
+                }
+            }
+        }
+        let freed = freed_slots.len();
         if freed > 0 {
             self.used.fetch_sub(freed, Ordering::Relaxed);
-            for i in 0..len {
-                if self.dev.discard_block(u64::from(start + i)).is_ok() {
+            for slot in freed_slots {
+                if self.dev.discard_block(u64::from(slot)).is_ok() {
                     self.discards.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -580,9 +593,8 @@ impl Tier2Swap {
             let alloc = self.alloc.lock(&node);
             let mut generations = [0u64; BLOCKS_PER_2M as usize];
             for (i, generation) in generations.iter_mut().enumerate() {
-                *generation = alloc
-                    .generation(first + i as u32)
-                    .ok_or(SwapBlkError::BadSlot)?;
+                let slot = first.checked_add(i as u32).ok_or(SwapBlkError::BadSlot)?;
+                *generation = alloc.generation(slot).ok_or(SwapBlkError::BadSlot)?;
             }
             generations
         };
@@ -590,13 +602,14 @@ impl Tier2Swap {
         self.dev.read_block(u64::from(first), &mut frames)?;
         let mut total = 0usize;
         for i in 0..BLOCKS_PER_2M as usize {
+            let slot = first.checked_add(i as u32).ok_or(SwapBlkError::BadSlot)?;
             let frame = &frames[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE];
             if total > out.len() {
                 return Err(SwapBlkError::TooLarge);
             }
             let len = match self
                 .crypto
-                .open_4k(first + i as u32, generations[i], flags, frame, &mut out[total..])
+                .open_4k(slot, generations[i], flags, frame, &mut out[total..])
             {
                 Ok(len) => len,
                 Err(err) => {
@@ -740,7 +753,8 @@ impl SwapBlockDev for RamSwapDisk {
         }
         let start = usize::try_from(slot).map_err(|_| SwapBlkError::BadSlot)?;
         let count = buf.len() / BLOCK_SIZE;
-        if start + count > self.total as usize {
+        let end = start.checked_add(count).ok_or(SwapBlkError::BadSlot)?;
+        if end > self.total as usize {
             return Err(SwapBlkError::BadSlot);
         }
         let node = LockNode::new();
@@ -758,7 +772,8 @@ impl SwapBlockDev for RamSwapDisk {
         }
         let start = usize::try_from(slot).map_err(|_| SwapBlkError::BadSlot)?;
         let count = buf.len() / BLOCK_SIZE;
-        if start + count > self.total as usize {
+        let end = start.checked_add(count).ok_or(SwapBlkError::BadSlot)?;
+        if end > self.total as usize {
             return Err(SwapBlkError::BadSlot);
         }
         let node = LockNode::new();
@@ -782,5 +797,23 @@ impl SwapBlockDev for RamSwapDisk {
         let node = LockNode::new();
         self.discarded.lock(&node).push(slot);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tier2_and_ram_disk_reject_u32_and_usize_slot_overflows() {
+        let disk = RamSwapDisk::new(8);
+        let mut buf = [0u8; 2 * BLOCK_SIZE];
+        assert_eq!(disk.read_block(usize::MAX as u64, &mut buf), Err(SwapBlkError::BadSlot));
+        assert_eq!(disk.write_block(usize::MAX as u64, &buf), Err(SwapBlkError::BadSlot));
+
+        let tier2 = Tier2Swap::new(disk, &[0x55; 32], 7).unwrap();
+        let mut lens = [0u16; BLOCKS_PER_2M as usize];
+        assert_eq!(tier2.load_2m(u32::MAX, 0, &mut [], &mut lens), Err(SwapBlkError::BadSlot));
+        assert_eq!(tier2.free_run(u32::MAX, 4), 0);
     }
 }

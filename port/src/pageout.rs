@@ -510,9 +510,9 @@ struct ForkGuard<'a> {
 
 impl<'a> ForkGuard<'a> {
     fn enter(forking: &'a AtomicUsize, spills: &'a AtomicUsize) -> Self {
-        forking.fetch_add(1, Ordering::AcqRel);
+        forking.fetch_add(1, Ordering::SeqCst);
         let mut spins = 0u32;
-        while spills.load(Ordering::Acquire) != 0 {
+        while spills.load(Ordering::SeqCst) != 0 {
             if spins.is_multiple_of(1024) {
                 // The pager must run to finish the in-flight spill; a pure
                 // spin here starves it (the fork caller holds PROC_TABLE,
@@ -528,7 +528,7 @@ impl<'a> ForkGuard<'a> {
 
 impl Drop for ForkGuard<'_> {
     fn drop(&mut self) {
-        self.forking.fetch_sub(1, Ordering::AcqRel);
+        self.forking.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -537,7 +537,7 @@ struct SpillGuard<'a>(&'a AtomicUsize);
 
 impl Drop for SpillGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -691,21 +691,28 @@ impl<F: Frames> PageOutEngine<F> {
             return Ok(0);
         }
         let mut moved = Vec::with_capacity(vpns.len());
-        for &vpn in &vpns {
+        for (idx, &vpn) in vpns.iter().enumerate() {
             let src_key = AnonKey::private(from, vpn);
             let Some(entry) = self.index.remove(src_key) else {
                 continue;
             };
             let dst_key = AnonKey::private(to, vpn);
             if let Err(err) = self.index.insert(dst_key, entry) {
-                // Best-effort restore on index OOM so no entry is lost.
+                // Best-effort restore on index OOM so no entry or remaining VPN is lost.
                 let _ = self.index.insert(src_key, entry);
                 let node = LockNode::new();
                 let mut st = self.state.lock(&node);
-                let src_owner = st.owners.entry(OwnerId::Private(from)).or_default();
-                src_owner.swapped.insert(vpn);
-                for &already in &moved {
-                    let _ = st.owners.entry(OwnerId::Private(to)).or_default().swapped.insert(already);
+                {
+                    let src_owner = st.owners.entry(OwnerId::Private(from)).or_default();
+                    for &rem in &vpns[idx..] {
+                        src_owner.swapped.insert(rem);
+                    }
+                }
+                if !moved.is_empty() {
+                    let dst_owner = st.owners.entry(OwnerId::Private(to)).or_default();
+                    for &already in &moved {
+                        let _ = dst_owner.swapped.insert(already);
+                    }
                 }
                 return Err(err);
             }
@@ -840,9 +847,9 @@ impl<F: Frames> PageOutEngine<F> {
         if max_pages == 0 || !self.store.over_high_watermark() {
             return 0;
         }
-        self.spills.fetch_add(1, Ordering::AcqRel);
-        if self.forking.load(Ordering::Acquire) != 0 {
-            self.spills.fetch_sub(1, Ordering::AcqRel);
+        self.spills.fetch_add(1, Ordering::SeqCst);
+        if self.forking.load(Ordering::SeqCst) != 0 {
+            self.spills.fetch_sub(1, Ordering::SeqCst);
             return 0;
         }
         let _spill = SpillGuard(&self.spills);
@@ -920,12 +927,15 @@ impl<F: Frames> PageOutEngine<F> {
     /// the detached tier is discarded by design.
     pub fn detach_tier2(&self) -> usize {
         let mut victims: Vec<(AnonKey, SwapHandle)> = Vec::new();
-        self.index.for_each(|key, entry| {
-            if let SwapEntry::Swapped(handle) = entry
-                && handle.tier() == TIER_BLOCK_SWAP
-            {
+        let mut ht_candidates: Vec<(AnonKey, PhysAddr)> = Vec::new();
+        self.index.for_each(|key, entry| match entry {
+            SwapEntry::Swapped(handle) if handle.tier() == TIER_BLOCK_SWAP => {
                 victims.push((key, handle));
             }
+            SwapEntry::HandleTable(ht_pa) => {
+                ht_candidates.push((key, ht_pa));
+            }
+            _ => {}
         });
         let mut detached = 0usize;
         for (key, handle) in victims {
@@ -935,6 +945,37 @@ impl<F: Frames> PageOutEngine<F> {
             }
             if self.aliases.release(handle) {
                 detached += 1;
+            }
+        }
+        if let Some(hooks) = self.handle_hooks {
+            for (key, ht_pa) in ht_candidates {
+                let mut raw = alloc::boxed::Box::new([0u8; 4096]);
+                (hooks.read_frame)(ht_pa, &mut raw);
+                let uses_tier2 = raw.chunks_exact(8).any(|chunk| {
+                    let h = SwapHandle(u64::from_le_bytes(chunk.try_into().unwrap()));
+                    h.tier() == TIER_BLOCK_SWAP
+                });
+                if !uses_tier2 {
+                    continue;
+                }
+                if !matches!(self.index.remove(key), Some(SwapEntry::HandleTable(cur)) if cur == ht_pa)
+                {
+                    continue;
+                }
+                if let Some((owner, vpn)) = OwnerId::from_key(key) {
+                    self.forget_swapped(owner, vpn);
+                }
+                for chunk in raw.chunks_exact(8) {
+                    let h = SwapHandle(u64::from_le_bytes(chunk.try_into().unwrap()));
+                    if self.aliases.release(h) {
+                        if h.tier() == TIER_BLOCK_SWAP {
+                            detached += 1;
+                        } else {
+                            self.store.free_swap_slot(h);
+                        }
+                    }
+                }
+                (hooks.free_frame)(ht_pa);
             }
         }
         if self.store.detach_authenticated_swap() {
@@ -2648,5 +2689,130 @@ mod tests {
         assert_eq!(engine.index.len(), 0);
         assert_eq!(engine.store_stats().stored_pages, 0);
         assert_eq!(HW.lock().unwrap().live_arenas, 0);
+    }
+
+    #[test]
+    fn move_swapped_vpns_oom_preserves_source_vpns_and_detach_tier2_cleans_handle_table() {
+        let _guard = HW_TEST_LOCK.lock().unwrap();
+        let _stats = crate::palloc::stats_test_guard();
+        reset_hw(600);
+        let mut engine = make_engine(16 * ARENA_BYTES);
+
+        // Part A: Swap out 3 private VPNs for space_src outside `target_block`,
+        // pack `target_block` to all 16 home slots in the 16-block initial table,
+        // then deny frames (`budget(0)`) so `move_swapped_vpns` deterministically
+        // hits OOM on the first insert without losing the other 2 VPNs!
+        let space_src = SpaceId { slot: 10, generation: 1 };
+        let space_dst = SpaceId { slot: 20, generation: 2 };
+        let space_fill = SpaceId { slot: 99, generation: 1 };
+        let mut src_vpns = Vec::new();
+        let mut cand_vpn = 1u64;
+        let dst_block = loop {
+            let b_src = ds::tpht::feistel::split(AnonKey::private(space_src, cand_vpn).0, 4).0;
+            let b_dst = ds::tpht::feistel::split(AnonKey::private(space_dst, cand_vpn).0, 4).0;
+            if b_src != b_dst {
+                src_vpns.push(cand_vpn);
+                break b_dst;
+            }
+            cand_vpn += 1;
+        };
+        while src_vpns.len() < 3 {
+            cand_vpn += 1;
+            let b_src = ds::tpht::feistel::split(AnonKey::private(space_src, cand_vpn).0, 4).0;
+            if b_src != dst_block {
+                src_vpns.push(cand_vpn);
+            }
+        }
+        for (idx, &vpn) in src_vpns.iter().enumerate() {
+            let owner = OwnerId::Private(space_src);
+            assert!(engine.mark_evicting(owner, vpn));
+            let cand = EvictCandidate {
+                owner,
+                vpn,
+                va: (vpn as usize) << 12,
+                pa: ((idx as u64) + 1) << 12,
+                kind_code: 0,
+                pid: 10,
+                is_rfmem: false,
+            };
+            assert_eq!(
+                engine.finish_pass_b_one(
+                    &cand,
+                    false,
+                    || engine.commit_evicting_to_swapped(owner, vpn),
+                    || panic!("no skip"),
+                ),
+                PassBResult::SwappedOut
+            );
+        }
+        let mut filled = 0usize;
+        let mut fill_vpn = 0u64;
+        while filled < 16 {
+            let key = AnonKey::private(space_fill, fill_vpn);
+            if ds::tpht::feistel::split(key.0, 4).0 == dst_block {
+                engine.index.insert(key, SwapEntry::Swapped(SwapHandle((1u64 << 62) | 1))).unwrap();
+                filled += 1;
+            }
+            fill_vpn += 1;
+        }
+        assert_eq!(engine.index.blocks(), 16, "still on the initial 16-block table");
+        crate::framestore::test_frames::budget(0);
+        let oom_res = engine.move_swapped_vpns(space_src, space_dst, 0, cand_vpn + 10);
+        crate::framestore::test_frames::budget(usize::MAX);
+        assert!(oom_res.is_err(), "packed target home block must trigger SwapIndex OOM");
+        assert_eq!(
+            engine.swapped_count(OwnerId::Private(space_src)),
+            3,
+            "OOM during move_swapped_vpns orphaned remaining source VPNs!"
+        );
+
+        // Part B: Detaching Tier 2 must also drop 2 MiB HandleTable entries backed by Tier 2!
+        static HT_FREED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        fn read_ht(pa: PhysAddr, dst: &mut [u8; 4096]) {
+            let pfn = (pa.addr() >> 12) as usize;
+            dst.copy_from_slice(&HW.lock().unwrap().pages[pfn]);
+        }
+        fn free_ht(pa: PhysAddr) {
+            let pfn = (pa.addr() >> 12) as usize;
+            HW.lock().unwrap().pages[pfn].fill(0);
+            HT_FREED.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        }
+        engine.set_handle_table_hooks(HandleTableHooks { read_frame: read_ht, free_frame: free_ht });
+
+        let disk = crate::swap_blk::RamSwapDisk::new(1024);
+        engine.store.attach_authenticated_swap(disk, &[0x77; 32], 9).unwrap();
+
+        let owner = OwnerId::Private(SpaceId { slot: 55, generation: 1 });
+        let base_vpn = 512;
+        let ht_pa = PhysAddr::new(550 << 12);
+        assert!(engine.mark_evicting(owner, base_vpn));
+        assert_eq!(
+            engine.finish_pass_b_block(
+                owner,
+                base_vpn,
+                0,
+                false,
+                || Some(ht_pa),
+                |pa, buf| {
+                    HW.lock().unwrap().pages[(pa.addr() >> 12) as usize].copy_from_slice(buf);
+                },
+                |_| panic!("no rollback"),
+                || engine.commit_evicting_to_swapped(owner, base_vpn),
+                || panic!("no skip"),
+            ),
+            PassBResult::SwappedOut
+        );
+        assert!(engine.is_swapped(owner, base_vpn));
+        let before_freed = HT_FREED.load(core::sync::atomic::Ordering::SeqCst);
+        assert!(engine.detach_tier2() > 0);
+        assert!(
+            !engine.is_swapped(owner, base_vpn),
+            "Tier-2 backed 2 MiB HandleTable entry must be detached with Tier 2"
+        );
+        assert_eq!(
+            HT_FREED.load(core::sync::atomic::Ordering::SeqCst),
+            before_freed + 1,
+            "HandleTable frame must be freed on Tier 2 detach"
+        );
     }
 }

@@ -1055,7 +1055,16 @@ impl TieredSwapStore {
         let Some(dev) = dev else {
             debug_assert!(has_tier2);
             for (i, &pfn) in src_pfns.iter().enumerate() {
-                out_handles[i] = self.write_page_4k(pfn)?;
+                match self.write_page_4k(pfn) {
+                    Ok(h) => out_handles[i] = h,
+                    Err(e) => {
+                        for &h in &out_handles[..i] {
+                            self.free_swap_slot(h);
+                        }
+                        out_handles[..i].fill(SwapHandle(0));
+                        return Err(e);
+                    }
+                }
             }
             return Ok(());
         };
@@ -1077,7 +1086,16 @@ impl TieredSwapStore {
         }
         // Fragmented fallback: write individually to Tier 2 (or Tier 0/1 if compressible).
         for (i, &pfn) in src_pfns.iter().enumerate() {
-            out_handles[i] = self.write_page_4k(pfn)?;
+            match self.write_page_4k(pfn) {
+                Ok(h) => out_handles[i] = h,
+                Err(e) => {
+                    for &h in &out_handles[..i] {
+                        self.free_swap_slot(h);
+                    }
+                    out_handles[..i].fill(SwapHandle(0));
+                    return Err(e);
+                }
+            }
         }
         Ok(())
     }
@@ -1096,7 +1114,16 @@ impl TieredSwapStore {
         }
         let Some(tier2) = self.tier2() else {
             for i in 0..units {
-                out_handles[i] = self.write_page_4k(src_pfns[i])?;
+                match self.write_page_4k(src_pfns[i]) {
+                    Ok(h) => out_handles[i] = h,
+                    Err(e) => {
+                        for &h in &out_handles[..i] {
+                            self.free_swap_slot(h);
+                        }
+                        out_handles[..i].fill(SwapHandle(0));
+                        return Err(e);
+                    }
+                }
             }
             return Ok(());
         };
@@ -1558,6 +1585,42 @@ mod tests {
         assert_eq!(default_zram_bytes(4 * GIB + 4096), GIB);
         assert_eq!(default_zram_bytes(32 * GIB), GIB);
         assert_eq!(default_zram_bytes(64 * GIB), 4 * GIB);
+    }
+
+    #[test]
+    fn partial_superblock_write_failure_rolls_back_already_written_slots() {
+        let _guard = MOCK_TEST_LOCK.lock().unwrap();
+        reset_mock(32, None);
+        {
+            let mut m = MOCK.lock().unwrap();
+            for p in 0..16usize {
+                for (j, b) in m.pages[p].iter_mut().enumerate() {
+                    // Non-uniform compressible pattern (~200B compressed) for p < 2,
+                    // incompressible pseudo-random noise for p >= 2!
+                    if p < 2 {
+                        *b = ((p ^ (j >> 5)) & 0xFF) as u8;
+                    } else {
+                        let mut x = ((p as u64 + 1) << 32) ^ (j as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                        x ^= x >> 30;
+                        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                        x ^= x >> 27;
+                        *b = (x & 0xFF) as u8;
+                    }
+                }
+            }
+        }
+        let disk = crate::swap_blk::RamSwapDisk::new(16);
+        let store = TieredSwapStore::new(Lz4ZramPool::new(mock_ops(), 2, 4 * ARENA_BYTES));
+        store.attach_authenticated_swap(disk, &[0xAB; 32], 1).unwrap();
+
+        let pfns: [usize; 16] = core::array::from_fn(|i| i);
+        let mut handles = [SwapHandle(0); 16];
+        assert!(store.write_incompressible_superblock(&pfns, &mut handles).is_err());
+        assert_eq!(
+            store.stats().stored_pages,
+            0,
+            "failed superblock write leaked already-written ZRAM slots"
+        );
     }
 }
 
