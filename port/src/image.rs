@@ -53,24 +53,24 @@ pub struct ImageSeg {
 impl ImageSeg {
     /// Where the segment ends in the process's address space.
     pub fn end(&self) -> usize {
-        self.va + self.mem_len
+        self.va.saturating_add(self.mem_len)
     }
 
     /// Where its file bytes end there: the rest of the segment reads as
     /// zeros.
     pub fn file_end(&self) -> usize {
-        self.va + self.file_len
+        self.va.saturating_add(self.file_len)
     }
 
     /// Whether the segment holds a byte of the page at `page` (a page's
     /// address).
     pub fn in_page(&self, page: usize) -> bool {
-        self.va < page + PAGE_SIZE_4K && page < self.end()
+        self.va.saturating_sub(page) < PAGE_SIZE_4K && page < self.end()
     }
 
     /// Whether it holds a FILE byte of that page.
     pub fn file_in_page(&self, page: usize) -> bool {
-        self.file_len > 0 && self.va < page + PAGE_SIZE_4K && page < self.file_end()
+        self.file_len > 0 && self.va.saturating_sub(page) < PAGE_SIZE_4K && page < self.file_end()
     }
 }
 
@@ -124,8 +124,11 @@ impl PageRead {
     /// between two pages of the image (a.out's data) is no page of the
     /// image and answers `None`.
     pub fn file_page(&self) -> Option<u32> {
-        (self.into == 0 && self.len > 0 && self.file_off.is_multiple_of(PAGE_SIZE_4K as u64))
-            .then_some((self.file_off / PAGE_SIZE_4K as u64) as u32)
+        if self.into == 0 && self.len > 0 && self.file_off.is_multiple_of(PAGE_SIZE_4K as u64) {
+            u32::try_from(self.file_off / PAGE_SIZE_4K as u64).ok()
+        } else {
+            None
+        }
     }
 }
 
@@ -175,7 +178,11 @@ impl Image {
             if seg.exec && seg.write {
                 return Err("exec: segment is writable and executable");
             }
-            if seg.va.checked_add(seg.mem_len).is_none_or(|end| end > limit) {
+            if seg
+                .va
+                .checked_add(seg.mem_len)
+                .is_none_or(|end| end > limit || end > round_down_page(usize::MAX))
+            {
                 return Err("exec: image exceeds USTOP");
             }
             let file_end = (seg.file_off as u64).checked_add(seg.file_len as u64);
@@ -205,6 +212,15 @@ impl Image {
             // a read-only segment that does not start on a page boundary.
             if (seg.write || seg.va & (PAGE_SIZE_4K - 1) != 0) && seg.end() > PRIVATE_KEY_LIMIT {
                 return Err("exec: a private page above 16 TiB overflows its cache key");
+            }
+            // Likewise a shared read-only file page is keyed by its 32-bit
+            // file page index, so file bytes above 16 TiB cannot be keyed
+            // without aliasing.
+            if !seg.write
+                && seg.file_len > 0
+                && seg.file_off.saturating_add(seg.file_len) > PRIVATE_KEY_LIMIT
+            {
+                return Err("exec: a shared page above 16 TiB overflows its cache key");
             }
         }
         let mut table = [EMPTY_SEG; MAX_IMAGE_SEGS];
@@ -281,7 +297,7 @@ impl Image {
                 continue;
             }
             let seg_from = page.max(seg.va);
-            let seg_to = (page + PAGE_SIZE_4K).min(seg.file_end());
+            let seg_to = page.saturating_add(PAGE_SIZE_4K).min(seg.file_end());
             if to == 0 || seg_from < from {
                 from = seg_from;
                 off = (seg.file_off + (seg_from - seg.va)) as u64;
@@ -455,7 +471,7 @@ fn check_pair(a: &ImageSeg, b: &ImageSeg) -> Result<()> {
     }
     if !a.write && !b.write {
         let file_pages = |seg: &ImageSeg| {
-            (round_down_page(seg.file_off), round_up_page(seg.file_off + seg.file_len))
+            (round_down_page(seg.file_off), round_up_page(seg.file_off.saturating_add(seg.file_len)))
         };
         let (a_from, a_to) = file_pages(a);
         let (b_from, b_to) = file_pages(b);
@@ -1288,6 +1304,58 @@ mod tests {
         assert_eq!(
             image.classify(0x2000, &VirtRange::with_end(0x1000, 0x3000)),
             Some(ImageKind::Bss)
+        );
+    }
+
+    #[test]
+    fn top_page_queries_and_16tib_shared_file_pages_never_overflow_or_alias() {
+        let image = loads();
+        let empty = VirtRange::with_end(0, 0);
+        // Querying canonical-high / top-page fault VAs must return None, never panic on `page + 0x1000`.
+        for va in [usize::MAX, usize::MAX - 0xfff, usize::MAX - 1] {
+            assert_eq!(image.page(va), None);
+            assert_eq!(image.classify(va, &empty), None);
+            assert!(!image.is_exec(va));
+            assert_eq!(image.reach(va), None);
+            assert_eq!(image.cache_key(1, 1, 1, va), None);
+        }
+
+        // A segment extending into the final unroundable page `[usize::MAX - 0xfff, usize::MAX]`
+        // cannot have a page-aligned upper bound in `usize` and must be refused at `Image::new`.
+        let top_page = round_down_page(usize::MAX);
+        assert_eq!(
+            Image::new(
+                &[seg(top_page, 0x100, 0, 0x100, true, false)],
+                top_page,
+                0x1000,
+                usize::MAX,
+            )
+            .unwrap_err(),
+            "exec: image exceeds USTOP"
+        );
+
+        // `PageRead::file_page()` must not truncate file offsets at or above 16 TiB (`1 << 44`) to u32.
+        let high_read = PageRead {
+            into: 0,
+            file_off: (PRIVATE_KEY_LIMIT as u64) + (PAGE_SIZE_4K as u64),
+            len: PAGE_SIZE_4K,
+        };
+        assert_eq!(high_read.file_page(), None);
+
+        // `Image::new` must refuse read-only file-backed segments above 16 TiB file offset
+        // so two distinct pages in a huge sparse file can never collide on `PageKey`.
+        assert_eq!(
+            Image::new(
+                &[
+                    text(0x2000, 0x1000, 0x1000),
+                    rodata(0x4000, 0x1000, PRIVATE_KEY_LIMIT + 0x1000),
+                ],
+                0x2000,
+                (PRIVATE_KEY_LIMIT as u64) + 0x2000,
+                LIMIT,
+            )
+            .unwrap_err(),
+            "exec: a shared page above 16 TiB overflows its cache key"
         );
     }
 }
