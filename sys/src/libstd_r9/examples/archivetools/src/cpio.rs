@@ -34,13 +34,14 @@ fn newc(data: &[u8]) -> Result<Vec<Entry>, String> {
         let size = fields[6] as usize;
         let name_len = fields[11] as usize;
         let name_at = at + 110;
-        let name_bytes = data.get(name_at..name_at + name_len).ok_or("cpio: truncated name")?;
+        let name_end = name_at.checked_add(name_len).ok_or("cpio: name length overflow")?;
+        let name_bytes = data.get(name_at..name_end).ok_or("cpio: truncated name")?;
         let name = String::from_utf8_lossy(name_bytes.split(|&b| b == 0).next().unwrap_or(name_bytes))
             .into_owned();
-        let mut body_at = name_at + name_len;
-        body_at = (body_at + 3) & !3;
-        let body = data.get(body_at..body_at + size).ok_or("cpio: truncated member")?;
-        at = (body_at + size + 3) & !3;
+        let body_at = (name_end.checked_add(3).ok_or("cpio: overflow")?) & !3;
+        let body_end = body_at.checked_add(size).ok_or("cpio: size overflow")?;
+        let body = data.get(body_at..body_end).ok_or("cpio: truncated member")?;
+        at = (body_end.checked_add(3).ok_or("cpio: overflow")?) & !3;
         if name == "TRAILER!!!" {
             break;
         }
@@ -66,12 +67,14 @@ fn odc(data: &[u8]) -> Result<Vec<Entry>, String> {
         let name_len = text(59, 6)? as usize;
         let size = text(65, 11)? as usize;
         let name_at = at + 76;
-        let name_bytes = data.get(name_at..name_at + name_len).ok_or("cpio: truncated name")?;
+        let name_end = name_at.checked_add(name_len).ok_or("cpio: name length overflow")?;
+        let name_bytes = data.get(name_at..name_end).ok_or("cpio: truncated name")?;
         let name = String::from_utf8_lossy(name_bytes.split(|&b| b == 0).next().unwrap_or(name_bytes))
             .into_owned();
-        let body_at = name_at + name_len;
-        let body = data.get(body_at..body_at + size).ok_or("cpio: truncated member")?;
-        at = body_at + size;
+        let body_at = name_end;
+        let body_end = body_at.checked_add(size).ok_or("cpio: size overflow")?;
+        let body = data.get(body_at..body_end).ok_or("cpio: truncated member")?;
+        at = body_end;
         if name == "TRAILER!!!" {
             break;
         }
