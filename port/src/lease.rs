@@ -368,13 +368,13 @@ impl<S: TphtStore<8>> LeaseTable<S> {
             return Err(LeaseError::Fenced);
         }
         let mut record = inner.load(qid).unwrap_or_else(|| LeaseRecord::new(qid));
-        if record.state() == LeaseState::Exclusive && !record.contains(client_id) {
+        if record.state() == LeaseState::Exclusive && !inner.contains(&record, client_id) {
             return Err(LeaseError::Conflict);
         }
-        if record.state() == LeaseState::Revoking && !record.contains(client_id) {
+        if record.state() == LeaseState::Revoking && !inner.contains(&record, client_id) {
             return Err(LeaseError::Conflict);
         }
-        if record.reader_count == 0 {
+        if record.reader_count == 0 && !record.is_roaring() {
             record.set_shared();
         }
         inner.add_reader(&mut record, client_id);
@@ -406,7 +406,11 @@ impl<S: TphtStore<8>> LeaseTable<S> {
             return Ok(None);
         };
         if record.state() == LeaseState::Exclusive {
-            return if record.contains(client_id) { Ok(None) } else { Err(LeaseError::Conflict) };
+            return if inner.contains(&record, client_id) {
+                Ok(None)
+            } else {
+                Err(LeaseError::Conflict)
+            };
         }
         if record.state() == LeaseState::Revoking {
             return if inner.pending.get(&qid).is_some_and(|pending| pending.writer == client_id) {
@@ -530,11 +534,14 @@ impl<S: TphtStore<8>> LeaseTable<S> {
             return Ok(());
         }
         let Some(mut record) = inner.load(qid) else { return Err(LeaseError::NotFound) };
-        if record.is_roaring() {
+        let empty = if record.is_roaring() {
             if let Some(bitmap) = inner.roaring.get_mut(&qid) {
-                if bitmap.remove(client_id) {
-                    record.reader_count = record.reader_count.saturating_sub(1);
-                }
+                let _ = bitmap.remove(client_id);
+                let remaining = bitmap.len();
+                record.reader_count = remaining.min(u8::MAX as u64) as u8;
+                remaining == 0
+            } else {
+                true
             }
         } else if record.contains(client_id) {
             let used = record.reader_count as usize;
@@ -545,8 +552,11 @@ impl<S: TphtStore<8>> LeaseTable<S> {
             record.readers.copy_within(at + 1..used, at);
             record.readers[used - 1] = 0;
             record.reader_count -= 1;
-        }
-        if record.reader_count == 0 {
+            record.reader_count == 0
+        } else {
+            record.reader_count == 0
+        };
+        if empty {
             let _ = inner.shard.remove(qid, |_| true);
             inner.roaring.remove(&qid);
         } else {
@@ -634,8 +644,12 @@ impl<S: TphtStore<8>> LeaseHub<S> {
             let map = self.controls.lock(&node);
             plan.clients.iter().filter_map(|client| map.get(client).cloned()).collect()
         };
+        // Best-effort fanout: a dead sharer whose socket broke before
+        // `deregister` must not abort revokes to healthy sharers or leave
+        // `LeaseTable` wedged in `Revoking` — `wait` fences silent/dead
+        // sharers at `deadline_ms`.
         for control in controls {
-            control.send_revoke(plan.tag, &message)?;
+            let _ = control.send_revoke(plan.tag, &message);
         }
         Ok(Some(LeaseWait {
             qid_path: qid,
@@ -787,6 +801,16 @@ impl<S: TphtStore<8>> Inner<S> {
             .insert(record.qid_path, record.to_words(), |_| true)
             .map_err(LeaseError::Table)?;
         Ok(())
+    }
+
+    fn contains(&self, record: &LeaseRecord, client_id: u32) -> bool {
+        if record.is_roaring() {
+            self.roaring
+                .get(&record.qid_path)
+                .is_some_and(|bitmap| bitmap.contains(client_id))
+        } else {
+            record.contains(client_id)
+        }
     }
 
     fn client_ids(&self, record: &LeaseRecord) -> Vec<u32> {
