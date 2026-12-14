@@ -295,6 +295,15 @@ fn with_table<R>(f: impl FnOnce(&mut Table) -> Result<R>) -> Result<R> {
 /// other bounds, check the range, fill the slot.  The donor's search for a
 /// duplicate stops at the first free slot — kept, and pinned.
 fn addpart(unit: &mut Unit, name: &[u8], start: u64, end: u64) -> Result<()> {
+    if name.is_empty()
+        || name == b"."
+        || name == b".."
+        || name == b"ctl"
+        || name.contains(&b'/')
+        || name.contains(&0)
+    {
+        return Err(EBADCTL);
+    }
     // Check name not already used and look for a free slot (devsd.c:83-98).
     let mut partno: Option<usize> = None;
     if !unit.parts.is_empty() {
@@ -895,12 +904,14 @@ impl SwapBlockDev for DevsdSwapDev {
     }
 
     fn discard_block(&self, slot: u64) -> core::result::Result<(), SwapBlkError> {
-        let sector = self
-            .start
-            .checked_add(slot.saturating_mul((BLOCK_SIZE / SECSIZE as usize) as u64))
-            .ok_or(SwapBlkError::BadSlot)?;
-        let sectors = (BLOCK_SIZE / SECSIZE as usize) as u32;
-        if sector.saturating_add(u64::from(sectors)) > self.end {
+        if slot >= self.blocks {
+            return Err(SwapBlkError::BadSlot);
+        }
+        let sectors_per_block = (BLOCK_SIZE / SECSIZE as usize) as u64;
+        let offset_sectors = slot.checked_mul(sectors_per_block).ok_or(SwapBlkError::BadSlot)?;
+        let sector = self.start.checked_add(offset_sectors).ok_or(SwapBlkError::BadSlot)?;
+        let sectors = sectors_per_block as u32;
+        if sector.checked_add(u64::from(sectors)).is_none_or(|end| end > self.end) {
             return Err(SwapBlkError::BadSlot);
         }
         acquire(self.unit).map_err(|_| SwapBlkError::Io)?;
@@ -929,11 +940,21 @@ pub fn open_swap_device(c: &Chan) -> Result<Arc<dyn SwapBlockDev>> {
     let unit = qunit(c.qid.path);
     let part = qpart(c.qid.path);
     let (ops, start, end) = extent(unit, part, c.qid.vers)?;
-    let blocks = end.saturating_sub(start).saturating_mul(SECSIZE) / BLOCK_SIZE as u64;
+    let blocks = end.saturating_sub(start) / (BLOCK_SIZE as u64 / SECSIZE);
     if blocks == 0 {
         return Err("swap: #S partition is smaller than one 4 KiB block");
     }
     Ok(Arc::new(DevsdSwapDev { ops, unit, start, end, blocks }))
+}
+
+#[cfg(test)]
+pub(crate) fn swap_dev_for_extent_test(start: u64, end: u64) -> Result<Arc<dyn SwapBlockDev>> {
+    let ops = with_table(|table| Ok(table.ops))?;
+    let blocks = end.saturating_sub(start) / (BLOCK_SIZE as u64 / SECSIZE);
+    if blocks == 0 {
+        return Err("swap: #S partition is smaller than one 4 KiB block");
+    }
+    Ok(Arc::new(DevsdSwapDev { ops, unit: 0, start, end, blocks }))
 }
 
 /// A read's chunks: a full one lands in the caller's buffer straight from
@@ -1351,12 +1372,12 @@ fn dir_listing(c: &Chan) -> Result<Vec<u8>> {
 /// semantics, u64::MAX = the streaming chan offset.
 fn read_str(c: &mut Chan, buf: &mut [u8], offset: u64, content: &[u8]) -> u64 {
     let off = if offset == u64::MAX { c.offset } else { offset };
-    let start = (off as usize).min(content.len());
+    let start = usize::try_from(off).map(|o| o.min(content.len())).unwrap_or(content.len());
     let avail = &content[start..];
     let n = avail.len().min(buf.len());
     buf[..n].copy_from_slice(&avail[..n]);
     if offset == u64::MAX {
-        c.offset += n as u64;
+        c.offset = c.offset.saturating_add(n as u64);
     }
     n as u64
 }
@@ -1379,7 +1400,7 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
             let off = if offset == u64::MAX { c.offset } else { offset };
             let n = sdbio_read(c, buf, off)?;
             if offset == u64::MAX {
-                c.offset += n as u64;
+                c.offset = c.offset.saturating_add(n as u64);
             }
             Ok(n as u64)
         }
@@ -1443,7 +1464,7 @@ pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
             let off = if offset == u64::MAX { c.offset } else { offset };
             let n = sdbio_write(c, buf, off)?;
             if offset == u64::MAX {
-                c.offset += n as u64;
+                c.offset = c.offset.saturating_add(n as u64);
             }
             Ok(n as u64)
         }

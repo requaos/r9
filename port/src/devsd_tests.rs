@@ -1055,3 +1055,28 @@ fn swap_device_adapter_uses_the_partition_and_discards() {
         Some(crate::swap::SWAP_M_RING_MSG)
     );
 }
+
+#[test]
+fn part_rejects_reserved_or_slash_names_and_max_sector_swap_discard_bounds_check() {
+    let _g = mounted();
+    let root = devsd::attach(b"").unwrap();
+    let unit = devsd::walk(&root, b"sdF0").unwrap();
+    let ctl = devsd::walk(&unit, b"ctl").unwrap();
+    let mut ctl = devsd::open(&ctl, OWRITE).unwrap();
+
+    for bad in [&b"part ctl 0 10\n"[..], b"part . 0 10\n", b"part .. 0 10\n", b"part a/b 0 10\n"] {
+        assert_eq!(
+            devsd::write(&mut ctl, bad, 0).err(),
+            Some(EBADCTL),
+            "accepted invalid partition spec: {:?}",
+            core::str::from_utf8(bad)
+        );
+    }
+
+    // Large partition `[0, u64::MAX)` must not saturate `blocks` via `sectors * 512 / 4096`
+    // and must reject out-of-bounds `discard_block(u64::MAX)` with `BadSlot` before I/O.
+    let huge = devsd::swap_dev_for_extent_test(0, u64::MAX).unwrap();
+    assert_eq!(huge.total_blocks(), u64::MAX / 8);
+    assert_eq!(huge.discard_block(u64::MAX), Err(crate::swap_blk::SwapBlkError::BadSlot));
+    assert_eq!(huge.discard_block(u64::MAX / 8), Err(crate::swap_blk::SwapBlkError::BadSlot));
+}

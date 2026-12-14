@@ -236,13 +236,11 @@ impl Tod {
             if words.hz != 0 || hz == 0 {
                 return false;
             }
-            *words = Words {
-                anchor_ns: (i128::from(epoch_ns) - Self::counter_ns(ticks, hz)) as i64,
-                hz,
-                delta_ns: 0,
-                period_ns: 0,
-                start_ns: 0,
+            let Ok(anchor_ns) = i64::try_from(i128::from(epoch_ns) - Self::counter_ns(ticks, hz))
+            else {
+                return false;
             };
+            *words = Words { anchor_ns, hz, delta_ns: 0, period_ns: 0, start_ns: 0 };
             true
         })
     }
@@ -276,21 +274,28 @@ impl Tod {
     }
 
     /// Apply one of the three writes, `ticks` the counter now.  A clock
-    /// that was never anchored is the one refusal.
+    /// that was never anchored is the one refusal; an adjustment whose
+    /// anchor or start would overflow `i64` answers `EBADTIMECTL`.
     pub fn adjust(&self, ticks: u64, adjust: Adjust) -> crate::Result<()> {
-        let mut unanchored = false;
+        let mut err: Option<&'static str> = None;
         self.write(|words| {
             if words.hz == 0 {
-                unanchored = true;
+                err = Some(ENOCLOCK);
                 return false;
             }
             // The clock as it stands at `ticks`, and the anchor that reads
             // it there with no trim.
             let now = Self::reading(ticks, words);
-            let anchor_at = |hz: u64| (now - Self::counter_ns(ticks, hz)) as i64;
+            let anchor_at = |hz: u64| i64::try_from(now - Self::counter_ns(ticks, hz)).ok();
             match adjust {
                 Adjust::Nanoseconds(nsec) => {
-                    words.anchor_ns = (i128::from(nsec) - Self::counter_ns(ticks, words.hz)) as i64;
+                    let Ok(anchor_ns) =
+                        i64::try_from(i128::from(nsec) - Self::counter_ns(ticks, words.hz))
+                    else {
+                        err = Some(EBADTIMECTL);
+                        return false;
+                    };
+                    words.anchor_ns = anchor_ns;
                     // The time is set: a trim in progress is over.
                     words.delta_ns = 0;
                     words.period_ns = 0;
@@ -298,8 +303,14 @@ impl Tod {
                 Adjust::Drift { delta, period } => {
                     // The part of a trim already gone is kept: the new one
                     // runs from where the clock stands.
-                    words.anchor_ns = anchor_at(words.hz);
-                    words.start_ns = now as i64;
+                    let (Some(anchor_ns), Ok(start_ns)) =
+                        (anchor_at(words.hz), i64::try_from(now))
+                    else {
+                        err = Some(EBADTIMECTL);
+                        return false;
+                    };
+                    words.anchor_ns = anchor_ns;
+                    words.start_ns = start_ns;
                     words.delta_ns = 0;
                     words.period_ns = 0;
                     if delta != 0 {
@@ -309,6 +320,10 @@ impl Tod {
                     }
                 }
                 Adjust::Frequency(hz) => {
+                    if hz == 0 {
+                        err = Some(EBADTIMECTL);
+                        return false;
+                    }
                     // The same reading on both sides of the new rate, and
                     // a trim in progress goes on at its own slope: the
                     // part of it gone joins the anchor, and what is left
@@ -316,21 +331,40 @@ impl Tod {
                     // (Both read off the words as they stand, before the
                     // anchor moves.)
                     let (part, gone) = (Self::trim(ticks, words), Self::gone(ticks, words));
-                    words.anchor_ns = anchor_at(hz);
+                    let Some(anchor_ns) = anchor_at(hz) else {
+                        err = Some(EBADTIMECTL);
+                        return false;
+                    };
                     if words.period_ns != 0 {
-                        words.delta_ns -= part as i64;
-                        words.period_ns = (i128::from(words.period_ns) - gone) as u64;
-                        words.start_ns = now as i64;
+                        let (Ok(part_i64), Ok(start_ns), Ok(rem_period)) = (
+                            i64::try_from(part),
+                            i64::try_from(now),
+                            u64::try_from(i128::from(words.period_ns) - gone),
+                        ) else {
+                            err = Some(EBADTIMECTL);
+                            return false;
+                        };
+                        let Some(new_delta) = words.delta_ns.checked_sub(part_i64) else {
+                            err = Some(EBADTIMECTL);
+                            return false;
+                        };
+                        words.delta_ns = new_delta;
+                        words.period_ns = rem_period;
+                        words.start_ns = start_ns;
                         if words.period_ns == 0 {
                             words.delta_ns = 0;
                         }
                     }
+                    words.anchor_ns = anchor_ns;
                     words.hz = hz;
                 }
             }
             true
         });
-        if unanchored { Err(ENOCLOCK) } else { Ok(()) }
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
@@ -650,5 +684,19 @@ mod tests {
             "{bad} of {} readings were two states mixed; the first: {mixed:?}",
             total.0
         );
+    }
+
+    #[test]
+    fn adjust_refuses_anchor_i64_overflow_without_corrupting_clock() {
+        let tod = anchored();
+        // At `ticks = 20_000_000_000` (20s at 1 GHz), switching `hz` to 1 Hz makes
+        // `counter_ns(ticks, 1) = 2e19 > i64::MAX`, so `now - counter_ns < i64::MIN`.
+        // `adjust` must refuse with `EBADTIMECTL` rather than wrapping `i128 as i64`!
+        let ticks_20s = 20_000_000_000u64;
+        let before = tod.get(ticks_20s).unwrap();
+        assert_eq!(tod.adjust(ticks_20s, Adjust::Frequency(1)), Err(EBADTIMECTL));
+        assert_eq!(tod.adjust(10_000_000_000_000_000_000, Adjust::Nanoseconds(0)), Err(EBADTIMECTL));
+        assert_eq!(tod.adjust(ticks_20s, Adjust::Frequency(0)), Err(EBADTIMECTL));
+        assert_eq!(tod.get(ticks_20s), Some(before));
     }
 }
