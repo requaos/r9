@@ -126,22 +126,52 @@ pub fn stage_verified_bulk<const PAGES: usize, S: IngressFrameSink>(
     sink: &S,
     backing: &AeadBackingTable<PAGES>,
 ) -> crate::Result<StagedBulk> {
+    stage_verified_bulk_counted(
+        session,
+        mount_id,
+        verified,
+        ciphertext,
+        frame_pfns,
+        base_vpage_idx,
+        sink,
+        backing,
+    )
+    .map_err(|(err, _)| err)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_verified_bulk_counted<const PAGES: usize, S: IngressFrameSink>(
+    session: &Session,
+    mount_id: u16,
+    verified: &Verified<'_>,
+    ciphertext: &[u8],
+    frame_pfns: &[u32],
+    base_vpage_idx: usize,
+    sink: &S,
+    backing: &AeadBackingTable<PAGES>,
+) -> core::result::Result<StagedBulk, (&'static str, usize)> {
     let header = verified.header();
     if !FrameFlags::is_page_aligned(header.flags) {
-        return Err("pager_bridge: not a PAGE_ALIGNED frame");
+        return Err(("pager_bridge: not a PAGE_ALIGNED frame", 0));
     }
     let op = header.typ;
     let param_len = match op {
         wire::RREAD => 4,
         wire::RSTREAM => 16,
-        _ => return Err("pager_bridge: BulkPage data opcode is not Rread/Rstream"),
+        _ => return Err(("pager_bridge: BulkPage data opcode is not Rread/Rstream", 0)),
     };
     if ciphertext.len() < param_len || !(ciphertext.len() - param_len).is_multiple_of(PAGE_SIZE) {
-        return Err("pager_bridge: page-aligned body is not params plus whole pages");
+        return Err(("pager_bridge: page-aligned body is not params plus whole pages", 0));
     }
     let pages = (ciphertext.len() - param_len) / PAGE_SIZE;
     if frame_pfns.len() < pages {
-        return Err("pager_bridge: fewer DMA frames than pages");
+        return Err(("pager_bridge: fewer DMA frames than pages", 0));
+    }
+    let end_vpage = base_vpage_idx
+        .checked_add(pages)
+        .ok_or(("pager_bridge: backing slot is contended or out of range", 0))?;
+    if end_vpage > PAGES {
+        return Err(("pager_bridge: backing slot is contended or out of range", 0));
     }
 
     let seq = header.seq;
@@ -149,10 +179,13 @@ pub fn stage_verified_bulk<const PAGES: usize, S: IngressFrameSink>(
     params[..param_len].copy_from_slice(&ciphertext[..param_len]);
     session
         .decrypt_lane_prefix(MeshLane::BulkPage, seq, &mut params[..param_len])
-        .map_err(|_| "pager_bridge: parameter block decrypt failed")?;
+        .map_err(|_| ("pager_bridge: parameter block decrypt failed", 0))?;
 
     let generation = session.generation();
     for (idx, &pfn) in frame_pfns.iter().take(pages).enumerate() {
+        let Ok(pkt_page_idx) = u32::try_from(idx) else {
+            return Err(("pager_bridge: packet page index overflow", idx));
+        };
         let start = param_len + idx * PAGE_SIZE;
         let page: &[u8; PAGE_SIZE] = ciphertext[start..start + PAGE_SIZE]
             .try_into()
@@ -164,11 +197,14 @@ pub fn stage_verified_bulk<const PAGES: usize, S: IngressFrameSink>(
             flags: header.flags,
             key_gen: generation,
             packet_seq: seq,
-            pkt_page_idx: idx as u32,
+            pkt_page_idx,
             cipher_pfn: pfn,
         };
+        if ticket.checked_chacha_block_counter().is_none() {
+            return Err(("pager_bridge: packet page counter overflow", idx));
+        }
         if !backing.stage_verified_ciphertext(base_vpage_idx + idx, ticket) {
-            return Err("pager_bridge: backing slot is contended or out of range");
+            return Err(("pager_bridge: backing slot is contended or out of range", idx));
         }
     }
     Ok(StagedBulk { pages, params, param_len })
@@ -201,10 +237,13 @@ impl<A: ArchFaultCommit> SealedFrameMaterializer for SessionPageMaterializer<'_,
         if lane != MeshLane::BulkPage {
             return Err(PagerFaultError::SessionClosedOrGenerationScrubbed);
         }
+        let counter = ticket
+            .checked_chacha_block_counter()
+            .ok_or(PagerFaultError::FrameAllocFailed)?;
         let mut page = [0u8; PAGE_SIZE];
         self.arch.read_cipher_frame(ticket.cipher_pfn, &mut page);
         self.keys[lane as usize]
-            .keystream(ticket.packet_seq, ticket.chacha_block_counter(), &mut page)
+            .keystream(ticket.packet_seq, counter, &mut page)
             .map_err(|_| PagerFaultError::FrameAllocFailed)?;
         self.arch.commit_dual_path_and_scrub(dst_pfn, &page, hot_cache_line.min(63));
         page.fill(0);
@@ -303,41 +342,32 @@ impl<const PAGES: usize, A: ArchFaultCommit> SealedSegmentPager<PAGES, A> {
     pub fn backing(&self) -> &Arc<AeadBackingTable<PAGES>> {
         &self.backing
     }
-
-    fn keys_for(&self, generation: u32) -> Option<[LaneKeys; MeshLane::COUNT]> {
-        let node = crate::mcslock::LockNode::new();
-        self.keys
-            .lock(&node)
-            .as_ref()
-            .filter(|(_, kgen)| *kgen == generation)
-            .map(|(keys, _)| keys.clone())
-    }
 }
 
 impl<const PAGES: usize, A: ArchFaultCommit + IngressFrameSink> BulkPagePager
     for SealedSegmentPager<PAGES, A>
 {
     fn resolve(&self, fault_va: usize, dst_pfn: u32) -> Result<FaultResolution, PagerFaultError> {
-        if fault_va < self.va_start || fault_va >= self.va_start + PAGES * PAGE_SIZE {
+        let seg_bytes = PAGES.checked_mul(PAGE_SIZE).ok_or(PagerFaultError::UnmappedSlot)?;
+        let va_end = self.va_start.checked_add(seg_bytes).ok_or(PagerFaultError::UnmappedSlot)?;
+        if fault_va < self.va_start || fault_va >= va_end {
             return Err(PagerFaultError::UnmappedSlot);
         }
-        let generation = {
+        let (keys, generation) = {
             let node = crate::mcslock::LockNode::new();
-            match self.keys.lock(&node).as_ref() {
-                Some((_, kgen)) => *kgen,
-                None => return Err(PagerFaultError::SessionClosedOrGenerationScrubbed),
-            }
+            self.keys
+                .lock(&node)
+                .clone()
+                .ok_or(PagerFaultError::SessionClosedOrGenerationScrubbed)?
         };
-        let keys = self
-            .keys_for(generation)
-            .ok_or(PagerFaultError::SessionClosedOrGenerationScrubbed)?;
         let materializer = SessionPageMaterializer {
             mount_id: self.mount_id,
             key_gen: generation,
             keys: &keys,
             arch: &*self.arch,
         };
-        let vpage = self.base_vpage_idx + (fault_va - self.va_start) / PAGE_SIZE;
+        let page_off = (fault_va - self.va_start) / PAGE_SIZE;
+        let vpage = self.base_vpage_idx.checked_add(page_off).ok_or(PagerFaultError::UnmappedSlot)?;
         if self.in_place {
             self.backing.resolve_page_fault_in_place(vpage, fault_va, &materializer)
         } else {
@@ -391,7 +421,24 @@ impl<const PAGES: usize, A: ArchFaultCommit + IngressFrameSink> BulkPagePager
             };
             pfns.push(pfn);
         }
-        match stage_verified_bulk::<PAGES, A>(
+        // Pre- collect any superseded unmapped frames in the target range so
+        // restaging a slot never leaks its prior frame.
+        let mut superseded = Vec::new();
+        if let Some(end_vpage) = first_vpage.checked_add(pages)
+            && end_vpage <= PAGES
+        {
+            for i in 0..pages {
+                let vpage = first_vpage + i;
+                let mapped_idx = vpage.checked_sub(self.base_vpage_idx);
+                let is_mapped = mapped_idx
+                    .and_then(|m| self.mapped.get(m))
+                    .is_some_and(|flag| flag.load(core::sync::atomic::Ordering::Acquire));
+                if !is_mapped && let Some(old_pfn) = self.backing.slot_pfn(vpage) {
+                    superseded.push((i, old_pfn));
+                }
+            }
+        }
+        match stage_verified_bulk_counted::<PAGES, A>(
             session,
             self.mount_id,
             verified,
@@ -401,17 +448,18 @@ impl<const PAGES: usize, A: ArchFaultCommit + IngressFrameSink> BulkPagePager
             &*self.arch,
             &self.backing,
         ) {
-            Ok(staged) => Ok(staged),
-            Err(e) => {
-                let staged: Vec<u32> = (0..pages)
-                    .filter_map(|i| {
-                        self.backing.sealed_ticket(first_vpage + i).map(|t| t.cipher_pfn)
-                    })
-                    .collect();
-                for pfn in pfns {
-                    if !staged.contains(&pfn) {
-                        self.arch.free_cipher_frame(pfn);
-                    }
+            Ok(staged) => {
+                for (_, old_pfn) in superseded {
+                    self.arch.free_cipher_frame(old_pfn);
+                }
+                Ok(staged)
+            }
+            Err((e, staged_count)) => {
+                for (_, old_pfn) in superseded.into_iter().filter(|(i, _)| *i < staged_count) {
+                    self.arch.free_cipher_frame(old_pfn);
+                }
+                for &pfn in &pfns[staged_count..] {
+                    self.arch.free_cipher_frame(pfn);
                 }
                 Err(e)
             }
@@ -435,7 +483,10 @@ impl<const PAGES: usize, A: ArchFaultCommit> Drop for SealedSegmentPager<PAGES, 
             if slot.load(core::sync::atomic::Ordering::Acquire) {
                 continue;
             }
-            if let Some(pfn) = self.backing.slot_pfn(i) {
+            let Some(vpage) = self.base_vpage_idx.checked_add(i) else {
+                continue;
+            };
+            if let Some(pfn) = self.backing.slot_pfn(vpage) {
                 self.arch.free_cipher_frame(pfn);
             }
         }
@@ -737,5 +788,268 @@ mod tests {
             page
         };
         assert_eq!(frames.frames.lock(&node)[3], want);
+    }
+
+    #[test]
+    fn stage_bulk_partial_error_and_base_vpage_drop_never_double_free_or_overflow_va() {
+        use crate::chan::transport::{Handshake, Role, TransportConfig};
+        use crate::chan::wire::Unverified;
+
+        struct HookSink {
+            backing: Arc<AeadBackingTable<2>>,
+            next_pfn: core::sync::atomic::AtomicU32,
+            live: Lock<Vec<u32>>,
+        }
+        impl ArchFaultCommit for HookSink {
+            fn read_cipher_frame(&self, _pfn: u32, dst: &mut [u8; PAGE_SIZE]) {
+                dst.fill(0);
+            }
+            fn write_cipher_frame(&self, pfn: u32, src: &[u8; PAGE_SIZE]) {
+                IngressFrameSink::write_cipher_frame(self, pfn, src);
+            }
+            fn commit_dual_path_and_scrub(&self, _dst: u32, _src: &[u8; PAGE_SIZE], _hot: usize) {}
+            fn alloc_cipher_frame(&self) -> Option<u32> {
+                let pfn = self.next_pfn.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+                let node = crate::mcslock::LockNode::new();
+                self.live.lock(&node).push(pfn);
+                Some(pfn)
+            }
+            fn free_cipher_frame(&self, pfn: u32) {
+                let node = crate::mcslock::LockNode::new();
+                let mut live = self.live.lock(&node);
+                let pos = live
+                    .iter()
+                    .position(|&x| x == pfn)
+                    .unwrap_or_else(|| panic!("double or invalid free of pfn {pfn}"));
+                live.remove(pos);
+            }
+        }
+        impl IngressFrameSink for HookSink {
+            fn write_cipher_frame(&self, pfn: u32, _src: &[u8; PAGE_SIZE]) {
+                // When writing the second page (pfn == 11), simulate a concurrent
+                // CPU resolving the already-staged first page (slot 1, pfn == 10)
+                // in-place to STATE_RESIDENT before slot 2 fails out-of-range.
+                if pfn == 11 {
+                    struct NoopMat;
+                    impl SealedFrameMaterializer for NoopMat {
+                        fn materialize_page(
+                            &self,
+                            _t: &SealedPageTicket,
+                            _dst: u32,
+                            _hot: usize,
+                        ) -> Result<(), PagerFaultError> {
+                            Ok(())
+                        }
+                    }
+                    let _ = self.backing.resolve_page_fault_in_place(1, 0x2000, &NoopMat);
+                }
+            }
+        }
+
+        let cfg = TransportConfig {
+            msize: 32 * 1024,
+            datagram_mesh: true,
+            ..TransportConfig::default()
+        };
+        let mut hs_s = Handshake::new(Role::Server, cfg);
+        let mut hs_c = Handshake::new(Role::Client, cfg);
+        for msg in [&[5, 0, 0, 0, wire::TAUTH], &[5, 0, 0, 0, wire::RAUTH]] {
+            hs_s.absorb_plain(msg);
+            hs_c.absorb_plain(msg);
+        }
+        let mut server = hs_s.finish(crypto::key::Key::from_bytes([0x42; 32]));
+        let mut client = hs_c.finish(crypto::key::Key::from_bytes([0x42; 32]));
+
+        // Build a valid sealed 2-page BulkPage Rread packet from server -> client.
+        let mut body = vec![0u8; 4 + 2 * PAGE_SIZE];
+        body[..4].copy_from_slice(&((2 * PAGE_SIZE) as u32).to_le_bytes());
+        let mut wire_pkt = server
+            .seal_lane(
+                MeshLane::BulkPage,
+                wire::RREAD,
+                1,
+                [0u8; 8],
+                &Default::default(),
+                &body,
+                0,
+            )
+            .expect("seal bulk Rread");
+        let verified = client
+            .open_lane(
+                MeshLane::BulkPage,
+                Unverified::new(&mut wire_pkt, 32 * 1024).expect("frame"),
+                0,
+                false,
+            )
+            .expect("verify bulk Rread");
+        let ct = verified.body().to_vec();
+
+        let backing = Arc::new(AeadBackingTable::<2>::new());
+        let sink = Arc::new(HookSink {
+            backing: Arc::clone(&backing),
+            next_pfn: core::sync::atomic::AtomicU32::new(10),
+            live: Lock::new("hooksink.live", Vec::new()),
+        });
+        let pager = SealedSegmentPager::<2, HookSink>::new(
+            7,
+            usize::MAX - PAGE_SIZE + 1,
+            1, // base_vpage_idx = 1
+            Arc::clone(&backing),
+            client.generation(),
+            client.recv_keys_snapshot(),
+            Arc::clone(&sink),
+            true,
+        );
+        // Overflowing va_start + PAGES * PAGE_SIZE must return UnmappedSlot without panicking.
+        assert_eq!(pager.resolve(usize::MAX, 99), Err(PagerFaultError::UnmappedSlot));
+
+        let pager2 = SealedSegmentPager::<1, HookSink>::new(
+            7,
+            0x20_0000,
+            1, // base_vpage_idx = 1 inside AeadBackingTable<2>? Wait: PAGES=2 for shared backing:
+            Arc::new(AeadBackingTable::<1>::new()),
+            client.generation(),
+            client.recv_keys_snapshot(),
+            Arc::clone(&sink),
+            true,
+        );
+        drop(pager2);
+        drop(pager);
+
+        // Also exercise mid-batch contention at slot 2 on PAGES = 3 while HookSink
+        // transitions newly-staged slot 1 (pfn) to STATE_RESIDENT before slot 2 fails!
+        let backing3 = Arc::new(AeadBackingTable::<3>::new());
+        let sink3 = Arc::new(HookSink {
+            backing: Arc::new(AeadBackingTable::<2>::new()),
+            next_pfn: core::sync::atomic::AtomicU32::new(10),
+            live: Lock::new("hooksink3.live", Vec::new()),
+        });
+        struct MidBatchSink {
+            backing: Arc<AeadBackingTable<3>>,
+            inner: Arc<HookSink>,
+        }
+        impl ArchFaultCommit for MidBatchSink {
+            fn read_cipher_frame(&self, pfn: u32, dst: &mut [u8; PAGE_SIZE]) {
+                self.inner.read_cipher_frame(pfn, dst);
+            }
+            fn write_cipher_frame(&self, pfn: u32, src: &[u8; PAGE_SIZE]) {
+                IngressFrameSink::write_cipher_frame(self, pfn, src);
+            }
+            fn commit_dual_path_and_scrub(&self, d: u32, s: &[u8; PAGE_SIZE], h: usize) {
+                self.inner.commit_dual_path_and_scrub(d, s, h);
+            }
+            fn alloc_cipher_frame(&self) -> Option<u32> {
+                self.inner.alloc_cipher_frame()
+            }
+            fn free_cipher_frame(&self, pfn: u32) {
+                self.inner.free_cipher_frame(pfn);
+            }
+        }
+        impl IngressFrameSink for MidBatchSink {
+            fn write_cipher_frame(&self, pfn: u32, _src: &[u8; PAGE_SIZE]) {
+                // On the 2nd page of stage_bulk (pfn == 12), resolve slot 1 (pfn == 11)
+                // to STATE_RESIDENT while slot 2 is held in STATE_DECRYPTING.
+                if pfn == 12 {
+                    struct NoopMat;
+                    impl SealedFrameMaterializer for NoopMat {
+                        fn materialize_page(
+                            &self,
+                            _t: &SealedPageTicket,
+                            _d: u32,
+                            _h: usize,
+                        ) -> Result<(), PagerFaultError> {
+                            Ok(())
+                        }
+                    }
+                    let _ = self.backing.resolve_page_fault_in_place(1, 0x40_0000, &NoopMat);
+                    assert_eq!(self.backing.resident_pfn(1), Some(11));
+                }
+            }
+        }
+        let pre_pfn = sink3.alloc_cipher_frame().unwrap(); // pfn 10 in slot 2
+        assert!(backing3.stage_verified_ciphertext(
+            2,
+            SealedPageTicket {
+                mount_id: 7,
+                lane_id: MeshLane::BulkPage as u8,
+                flags: 0,
+                key_gen: 0,
+                packet_seq: 1,
+                pkt_page_idx: 0,
+                cipher_pfn: pre_pfn,
+            },
+        ));
+        let hold_entered = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let hold_release = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let b_hold = Arc::clone(&backing3);
+        let he = Arc::clone(&hold_entered);
+        let hr = Arc::clone(&hold_release);
+        let holder = std::thread::spawn(move || {
+            struct HoldMat(Arc<core::sync::atomic::AtomicBool>, Arc<core::sync::atomic::AtomicBool>);
+            impl SealedFrameMaterializer for HoldMat {
+                fn materialize_page(
+                    &self,
+                    _t: &SealedPageTicket,
+                    _d: u32,
+                    _h: usize,
+                ) -> Result<(), PagerFaultError> {
+                    self.0.store(true, core::sync::atomic::Ordering::SeqCst);
+                    while !self.1.load(core::sync::atomic::Ordering::SeqCst) {
+                        core::hint::spin_loop();
+                    }
+                    Ok(())
+                }
+            }
+            let _ = b_hold.resolve_page_fault_in_place(2, 0x40_1000, &HoldMat(he, hr));
+        });
+        while !hold_entered.load(core::sync::atomic::Ordering::SeqCst) {
+            core::hint::spin_loop();
+        }
+
+        let mid_sink = Arc::new(MidBatchSink {
+            backing: Arc::clone(&backing3),
+            inner: Arc::clone(&sink3),
+        });
+        let pager3 = SealedSegmentPager::<3, MidBatchSink>::new(
+            7,
+            0x40_0000,
+            1, // base_vpage_idx = 1 -> manages slots 1 and 2
+            Arc::clone(&backing3),
+            client.generation(),
+            client.recv_keys_snapshot(),
+            mid_sink,
+            true,
+        );
+        // Page 0 (pfn 11) stages at slot 1 and becomes RESIDENT; Page 1 (pfn 12)
+        // fails at contended slot 2 and is freed once.
+        assert!(pager3.stage_bulk(&client, &verified, &ct, 1).is_err());
+        hold_release.store(true, core::sync::atomic::Ordering::SeqCst);
+        holder.join().unwrap();
+        // Dropping pager3 frees unmapped slots 1 (pfn 11) and 2 (pfn 10) cleanly!
+        drop(pager3);
+        let node = crate::mcslock::LockNode::new();
+        assert!(
+            sink3.live.lock(&node).is_empty(),
+            "mid-batch rollback + drop must leave zero leaked frames: {:?}",
+            *sink3.live.lock(&node)
+        );
+        let pager_shared = SealedSegmentPager::<2, HookSink>::new(
+            7,
+            0x40_0000,
+            1, // base_vpage_idx = 1
+            Arc::clone(&backing),
+            client.generation(),
+            client.recv_keys_snapshot(),
+            Arc::clone(&sink),
+            true,
+        );
+        assert!(pager_shared.stage_bulk(&client, &verified, &ct, 1).is_err());
+        drop(pager_shared);
+        let node = crate::mcslock::LockNode::new();
+        assert!(
+            sink.live.lock(&node).is_empty(),
+            "all cipher frames must be freed once with zero leaks: {:?}",
+            *sink.live.lock(&node)
+        );
     }
 }

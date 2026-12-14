@@ -1104,11 +1104,11 @@ fn sweep_block<F: Frames>(
         let Some((key, pa, kind)) = words_at(state, block, cold.ptr) else {
             continue;
         };
-        if is_pinned(pa) {
-            record_pinned_skipped();
+        if is_mapped(state, key.packed()) {
             continue;
         }
-        if is_mapped(state, key.packed()) {
+        if is_pinned(pa) {
+            record_pinned_skipped();
             continue;
         }
         if let Some(candidate) = take_unmapped(state, key, pa, kind) {
@@ -1123,6 +1123,10 @@ fn sweep_block<F: Frames>(
             continue;
         };
         if !is_mapped(state, key.packed()) {
+            continue;
+        }
+        if is_pinned(pa) {
+            record_pinned_skipped();
             continue;
         }
         match try_evict(state, key, pa, kind, evict) {
@@ -2087,5 +2091,28 @@ mod tests {
         }
         assert!(cache.blocks() > 64);
         assert_eq!(cache.cached(), 1_200);
+    }
+
+    #[test]
+    fn mapped_pinned_frame_is_never_evicted() {
+        let _stats = crate::palloc::stats_test_guard();
+        let cache = cache();
+        let key = PageKey::new(77, 1);
+        let entry = RmapEntry { proc_slot: 1, page_va: 0x40_0000 };
+        cache.insert_text(key, pa(0x9000)).unwrap();
+        cache.claim(key, entry).expect("mapped hit");
+
+        let mut evictor_called = false;
+        let victim = cache.evict_one(
+            |p| p == pa(0x9000),
+            |_| {
+                evictor_called = true;
+                EvictOutcome::Dropped(None)
+            },
+        );
+        assert!(victim.is_none(), "mapped pinned frame must never be evicted");
+        assert!(!evictor_called, "pinned frame must not reach arch evictor");
+        assert_eq!(cache.lookup(key).map(|p| p.pa), Some(pa(0x9000)));
+        assert!(crate::palloc::evictor_stats().pinned_skipped >= 1);
     }
 }
