@@ -875,13 +875,23 @@ impl LeaseCache {
         self.classes.get(&qid).map(|(class, _)| *class)
     }
 
-    /// Cache one page.  Volatile pages are ignored.
+    /// Cache whole page-aligned 4 KiB pages.  Volatile, partial, or unaligned
+    /// slices are ignored so chunked sub-page reads never poison cached pages.
     pub fn store(&mut self, qid: u64, offset: u64, data: &[u8]) {
         let Some((class, _)) = self.classes.get(&qid).copied() else { return };
-        if class == VolatilityClass::Volatile || data.is_empty() {
+        let page_len = PAGE as usize;
+        if class == VolatilityClass::Volatile
+            || data.is_empty()
+            || !offset.is_multiple_of(PAGE)
+            || !data.len().is_multiple_of(page_len)
+        {
             return;
         }
-        self.pages.insert((qid, offset / PAGE), data.to_vec());
+        let base_page = offset / PAGE;
+        for (idx, chunk) in data.chunks_exact(page_len).enumerate() {
+            self.pages
+                .insert((qid, base_page.saturating_add(idx as u64)), chunk.to_vec());
+        }
     }
 
     /// A cached read, or `None` when the range is not wholly cached (or the
@@ -891,15 +901,16 @@ impl LeaseCache {
         if class == VolatilityClass::Volatile || count == 0 {
             return None;
         }
+        let end_off = offset.checked_add(count as u64)?;
         let start = offset / PAGE;
-        let end = (offset.saturating_add(count as u64)).div_ceil(PAGE);
+        let end = end_off.div_ceil(PAGE);
         let mut out = Vec::new();
         for page in start..end {
             let data = self.pages.get(&(qid, page))?;
             out.extend_from_slice(data);
         }
         let first = (offset % PAGE) as usize;
-        let last = first + count as usize;
+        let last = first.checked_add(count as usize)?;
         if last > out.len() {
             return None;
         }
@@ -908,6 +919,9 @@ impl LeaseCache {
 
     /// Drop every cached page of `qid` in `[start_block, end_block)`.
     pub fn invalidate(&mut self, qid: u64, start_block: u32, end_block: u32) -> usize {
+        if start_block >= end_block {
+            return 0;
+        }
         let before = self.pages.len();
         self.pages.retain(|(cached, page), _| {
             *cached != qid || *page < start_block as u64 || *page >= end_block as u64
@@ -982,15 +996,22 @@ impl LeaseCache {
 
     /// Drop the leased pages in the revoke range; returns how many left.
     pub fn revoke(&mut self, qid: u64, start_block: u32, end_block: u32) -> usize {
+        if start_block >= end_block {
+            return 0;
+        }
         let Some((class, _)) = self.classes.get(&qid).copied() else { return 0 };
         if class != VolatilityClass::Leased {
             return 0;
         }
         let removed = self.invalidate(qid, start_block, end_block);
-        if end_block >= 64 {
-            self.dirty.insert(qid, 0);
-        } else {
-            let mask = ((1u64 << end_block) - 1) & !((1u64 << start_block) - 1);
+        if start_block < 64 {
+            let hi = if end_block >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << end_block) - 1
+            };
+            let lo = (1u64 << start_block) - 1;
+            let mask = hi & !lo;
             if let Some(dirty) = self.dirty.get_mut(&qid) {
                 *dirty &= !mask;
             }
