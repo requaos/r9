@@ -1,0 +1,15 @@
+# Desktop boot namespace. Reattach the paqfs root after newns replaces the
+# boot mount table, then install the standard process and binary surfaces.
+mount -a #s/boot /root
+bind -a /root /
+bind -a #c /dev
+bind #d /fd
+bind -c #e /env
+bind #p /proc
+bind -c #s /srv
+bind /root/$cputype/bin /bin
+bind -a /root/rc/bin /bin
+
+# Native draw is required. Optional GPU/audio/network devices are attached
+# by termrc after authentication so their absence remains a soft fallback.
+bind #i /dev/draw

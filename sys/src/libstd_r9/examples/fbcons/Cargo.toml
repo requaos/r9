@@ -1,0 +1,20 @@
+[package]
+name = "fbcons"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Fail-closed graphical first-boot login console for r9"
+
+# Standalone workspace — never a member of the kernel workspace. Host tests
+# run here; the r9 ELF64 builds with `cargo xtask std --program fbcons`.
+[workspace]
+
+[dependencies]
+guitools = { path = "../guitools" }
+r9-draw = { path = "../../../lib/r9-draw" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"

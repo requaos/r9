@@ -274,6 +274,8 @@ pub extern "C" fn main9(dtb_va: usize) {
     if let Err(err) = pagealloc::init_page_allocator(&dt, physranges.into_iter().flatten()) {
         panic!("error:Couldn't mark unused pages as free: err: {:?}", err);
     }
+    #[cfg(not(test))]
+    allocator::heap_grows_from_the_page_allocator();
 
     platform::devcons::init(&dt);
     #[cfg(not(platform = "virt"))]
@@ -454,6 +456,9 @@ pub extern "C" fn main9(dtb_va: usize) {
 
         // The VirtIO-Sound bind (cfg(dev_audio)): four polled queues in
         // the same pre-unmask window; `#A/audiostat` is the gate's proof.
+        #[cfg(dev_gpu)]
+        platform::pci::bind_virtio_input(&dt);
+
         #[cfg(dev_audio)]
         platform::pci::bind_virtio_sound(&dt);
         #[cfg(dev_audio)]
@@ -1173,7 +1178,7 @@ pub(crate) fn exec_prologue_with_bootargs(
     port::devssl::set_fd_resolve_hook(proc::current_fd_resolve);
 
     // devcons's read-path hooks — the console's input
-    // engine rides the arch's lock-free PL011 RX ring (drain_rx), the
+    // engine rides the arch's combined PL011/VirtIO-input drain, the
     // sched machinery (block), and the note-group post (the DEL
     // path's foreground-group target).  virt-only this era (the PL011 RX
     // ring is a virt driver; dev_exec configs are all virt).
@@ -1184,7 +1189,7 @@ pub(crate) fn exec_prologue_with_bootargs(
     #[cfg(platform = "virt")]
     port::devcons::set_cons_hooks(port::devcons::ConsHooks {
         current: proc::current_pid,
-        drain_rx: platform::pl011::cons_rx_drain,
+        drain_rx: platform::devcons::cons_read,
         block: proc::cons_block_current,
         post_group: proc::post_note_group_of_members,
         echo: cons_echo,

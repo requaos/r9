@@ -691,10 +691,10 @@ fn draw_attaches_walks_opens_reads_and_closes_through_namec() {
     assert_eq!(root.dev, DEV_DRAW);
     let new = namec::walk_one(&root, b"new").expect("walk new");
     let mut opened = namec::open_chan(&new, ORDWR).expect("open new");
-    let mut buf = [0u8; 32];
-    let n = namec::pread(&mut opened, &mut buf, 0).expect("read new");
-    let text = core::str::from_utf8(&buf[..n as usize]).expect("new text");
-    assert!(text.contains(" 4444"), "{text}");
+    let mut buf = [0u8; 144];
+    let n = namec::pread(&mut opened, &mut buf, u64::MAX).expect("read new");
+    assert_eq!(n, 144);
+    assert_eq!(&buf[24..36], b"       4444 ");
     namec::close_chan(&opened);
 }
 

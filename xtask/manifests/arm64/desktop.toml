@@ -30,6 +30,13 @@ source = "workspace"
 from = "xtask/fixtures/root/adm/timezone/local"
 mode = "0644"
 
+# Local first-boot login consumed by fbcons; never an authentication server key.
+[[file]]
+path = "/adm/desktop.auth"
+source = "workspace"
+from = "xtask/fixtures/desktop/desktop.auth"
+mode = "0600"
+
 [[dir]]
 path = "/arm64"
 
@@ -41,6 +48,19 @@ path = "/arm64/bin"
 path = "/arm64/bin/acme"
 source = "rust"
 from = "target/std/aarch64/acme.elf"
+mode = "0755"
+
+# System helpers and the real plumber 9P provider (one multicall ELF).
+[[file]]
+path = "/arm64/bin/auxtools"
+source = "rust"
+from = "target/std/aarch64/auxtools.elf"
+mode = "0755"
+
+[[file]]
+path = "/arm64/bin/plumber"
+source = "rust"
+from = "target/std/aarch64/auxtools.elf"
 mode = "0755"
 
 # Plan 11-05 (CLI-02): Harvey's bind replaced by the Rust one.
@@ -76,6 +96,13 @@ mode = "0755"
 path = "/arm64/bin/factotum"
 source = "rust"
 from = "target/std/aarch64/factotum.elf"
+mode = "0755"
+
+# Fail-closed graphical login; successful exit is required before rio starts.
+[[file]]
+path = "/arm64/bin/fbcons"
+source = "rust"
+from = "target/std/aarch64/fbcons.elf"
 mode = "0755"
 
 # The CPU session daemon a native r9term-desktop dials (bootstrap listener).
@@ -305,6 +332,17 @@ mode = "0755"
 path = "/dev"
 
 [[dir]]
+path = "/dev/draw"
+
+# A root-tree bind target for early namespace setup. The desktop namespace
+# subsequently replaces this with the kernel's 49-byte #i/mouse stream.
+[[file]]
+path = "/dev/mouse"
+source = "workspace"
+from = "xtask/fixtures/desktop/mouse"
+mode = "0666"
+
+[[dir]]
 path = "/env"
 
 [[dir]]
@@ -318,7 +356,7 @@ path = "/lib"
 [[file]]
 path = "/lib/namespace"
 source = "workspace"
-from = "xtask/fixtures/root/build/x86_64/root-tree/lib/namespace"
+from = "xtask/fixtures/desktop/namespace"
 mode = "0644"
 
 [[dir]]
@@ -326,6 +364,12 @@ path = "/mnt"
 
 [[dir]]
 path = "/net"
+
+[[dir]]
+path = "/n"
+
+[[dir]]
+path = "/n/tmp"
 
 [[dir]]
 path = "/proc"
@@ -336,11 +380,11 @@ path = "/rc"
 [[dir]]
 path = "/rc/bin"
 
-# The terminal rc: exec rc -i → rcmain → the interactive `% ` prompt.
+# Graphical login, authenticated service bring-up, then native rio.
 [[file]]
 path = "/rc/bin/termrc"
 source = "workspace"
-from = "xtask/fixtures/root/build/x86_64/root-tree/rc/bin/termrc"
+from = "xtask/fixtures/desktop/termrc"
 mode = "0644"
 
 [[dir]]
@@ -373,5 +417,5 @@ path = "/usr/glenda/lib"
 [[file]]
 path = "/usr/glenda/lib/profile"
 source = "workspace"
-from = "xtask/fixtures/root/build/x86_64/root-tree/usr/glenda/lib/profile"
+from = "xtask/fixtures/desktop/profile"
 mode = "0644"

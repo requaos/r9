@@ -9,10 +9,10 @@ serial proof of `GFX-01`..`GFX-04`:
 | `pci: virtio-gpu 1af4:1050 at` | the PCI walk found the modern device (`0x1010` is refused as transitional) |
 | `virtio-gpu: 1af4:1050 features offered … venus off (2D scanout)` | the `0|3|4` negotiation ran; the software device offers none and the 2D path is chosen |
 | `virtio-gpu: controlq 0 of 64 entries up` | `GpuQueue` over split virtqueue 0 (`controlq`), NO_INTERRUPT, polled |
-| `virtio-gpu: 2D scanout 256x256 bound (resource 1)` | `RESOURCE_CREATE_2D` + `RESOURCE_ATTACH_BACKING` + `SET_SCANOUT` |
+| `virtio-gpu: 2D scanout <w>x<h> bound (resource 1)` | host mode (or 1024×768 fallback) through `RESOURCE_CREATE_2D` + `RESOURCE_ATTACH_BACKING` + `SET_SCANOUT` |
 | `virtio-gpu: live backend published` | `port::devgpu` owns the backend; `#i`'s flush hook is installed |
-| `devgpu: #G clone ctx 1 ctl "… mode 2d display 1280x800"` | `#G/clone` attach and the ctl's `GET_DISPLAY_INFO` round trip |
-| `devdraw: #i client 1 screen 256x256 draw 64x64 flush ok` | `#i/new` → `data` `b`/`d`/`v` → the scanout `TRANSFER_TO_HOST_2D` + `RESOURCE_FLUSH` and the refresh rect |
+| `devgpu: #G clone ctx 1 ctl "… mode 2d display <w>x<h>"` | `#G/clone` attach and the ctl's `GET_DISPLAY_INFO` round trip |
+| `devdraw: #i client 1 screen <w>x<h> draw 64x64 flush ok` | `#i/new` → `data` `b`/`d`/`v` → the scanout `TRANSFER_TO_HOST_2D` + `RESOURCE_FLUSH` and the refresh rect |
 | `gpu: boot check PASS` | no panic/fault line |
 
 Run it inside `nix develop`:

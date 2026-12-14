@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod desktop;
 pub mod gpui_compositor;
 pub mod vdesk;
 pub mod wctl;

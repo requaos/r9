@@ -194,10 +194,9 @@ let
       "qemu-venus-cocoa.patch"
       "gpu-spike-resolution-fix.patch"
     ]) ++ [
-      # The Venus Cocoa patch sets dcl.ops but still registers the hard-
-      # coded 2D ops; QEMU 11's register call overwrites dcl->ops with it,
-      # so every GL device under -display cocoa,gl=es is rejected as
-      # incompatible.  One-line fix, applied after the series above.
+      # The Venus Cocoa patch sets dcl.ops but both initial registration
+      # and console switching register the hard-coded 2D ops.  Preserve
+      # the active GL ops at both sites, after the series above.
       ./qemu-virgl-cocoa-gl-listener.patch
     ];
     buildInputs =

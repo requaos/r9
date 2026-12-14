@@ -2238,3 +2238,33 @@ call the safe `pagealloc` interface, the in-place materializer reuses
 pins 6, 7 and the pin-8 exportfs/staging/drain pin) are safe frame buffers.
 No block, unsafe fn, unsafe impl or extern block changed the counts above;
 `ds/`, `port/` and `crypto/` remain at their approved floors.
+## VirtIO-GPU scanout resize delta (2026-12-13)
+
+The scanout path adds no unsafe site.  `port/src/devgpu.rs`, `devdraw.rs`,
+and `virtio.rs` remain `#![forbid(unsafe_code)]`.  The existing `GpuDmaPages` copy blocks in
+`aarch64/src/platform/virt/pci.rs` keep their SAFETY contracts: each scanout
+owns its mapped frames until `SET_SCANOUT(0)` and `RESOURCE_UNREF` complete;
+only then are those frames returned to `pagealloc`.  Replacement pages are
+allocated before the old resource is retired, partial allocation failure
+returns every frame already obtained, and a failed replacement remains owned
+for retry rather than being freed while the device may still reference it.
+The stale `KZERO+PA` mappings are never used after retirement and need no new
+raw-pointer operation.
+
+The VirtIO-input bind adds two audited `SyncUnsafeCell` dereferences in the
+same file: discovery publishes the two-device array plus ECAM mapping once,
+and the boot-context bind reads it once.  Both carry concrete SAFETY comments.
+MMIO remains behind `EcamCfg`/`Regs`/`VolatileMem`; event records, keymaps,
+absolute scaling, and the fixed mouse queue are safe code and add no raw
+pointer site.  Counts: aarch64 lint-visible blocks 196 → 198 (+2 `// SAFETY:`
+annotations); x86_64 and the portable crates are unchanged.
+
+The deferred display-event wake uses an `IrqSpinLock` around the device-config
+register seam and adds no unsafe operation.  The aarch64 heap extent supplier
+needed by large preserved framebuffer resizes adds two blocks:
+`pagealloc::heap_extent` zeroes each exclusively owned frame after
+`map_kernel_alias` maps it at `KZERO+PA`, and
+`allocator::heap_grows_from_the_page_allocator` constructs the `Block` covering
+that contiguous, mapped run.  Mapping failure returns every frame before the
+block is published.  Counts: aarch64 lint-visible blocks 198 → 200 (+2
+`// SAFETY:` annotations); x86_64 and the portable crates are unchanged.

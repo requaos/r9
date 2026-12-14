@@ -1,19 +1,63 @@
 From: r9 <r9@localhost>
-Subject: [PATCH] ui/cocoa: register the GL listener with its own ops
+Subject: [PATCH] ui/cocoa: register and size the GL console correctly
 
 The Venus Cocoa patch sets dcl.ops to dcl_gl_ops for a GL display, but
-cocoa_display_init still calls qemu_console_register_listener() with the
-hard-coded &dcl_ops.  QEMU 11's registration overwrites dcl->ops with that
-argument, so cocoa_gl_is_compatible_dcl() sees the 2D ops and rejects the
-GL console with "Display cocoa is incompatible with the GL context" --
-fatal, before the machine starts.  Pass the listener's own ops instead.
+both cocoa_display_init and the console-switch path call
+qemu_console_register_listener() with the hard-coded &dcl_ops.  QEMU 11's
+registration overwrites dcl->ops with that argument, so
+cocoa_gl_is_compatible_dcl() sees the 2D ops and rejects the GL console
+with "Display cocoa is incompatible with the GL context" -- fatal at
+startup or when switching back to the GPU.  Preserve the active ops for
+both registration sites.  Also size the GL sublayer at allocation and
+when the console geometry changes; surface consoles otherwise leave it
+zero-sized.  Redraw the whole 2D surface on each update.
 
 diff --git a/ui/cocoa.m b/ui/cocoa.m
 --- a/ui/cocoa.m
 +++ b/ui/cocoa.m
-@@ -2614,7 +2614,7 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
+@@ -387,6 +388,8 @@
+ #ifdef CONFIG_OPENGL
+         if (cgl) {
+             _glLayer = [[QemuCGLLayer alloc] init];
++        _glLayer.frame = self.bounds;
++        _glLayer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+         } else {
+             _glLayer = [[CALayer alloc] init];
+         }
+@@ -450,7 +453,7 @@
+
+     qemu_console_unregister_listener(&dcl);
+     qkbd_state_switch_console(kbd, con);
+-    qemu_console_register_listener(con, &dcl, &dcl_ops);
++    qemu_console_register_listener(con, &dcl, dcl.ops);
+     [self notifyMouseModeChange];
+     [self updateUIInfo];
+ }
+@@ -674,6 +677,7 @@
+
+ - (void) updateScale
+ {
++        [self.glLayer setFrame:[self bounds]];
+     if (display_opengl) {
+ #ifdef CONFIG_OPENGL
+         [self.glLayer setContentsScale:[[self window] backingScaleFactor]];
+@@ -2149,12 +2153,10 @@
+ static void cocoa_update(DisplayChangeListener *dcl,
+                          int x, int y, int w, int h)
+ {
+-    NSRect rect = NSMakeRect(x, surface_height(surface) - y - h, w, h);
+-
+     COCOA_DEBUG("qemu_cocoa: cocoa_update\n");
+
+     dispatch_async(dispatch_get_main_queue(), ^{
+-        [cocoaView setNeedsDisplayInRect:rect];
++        [cocoaView setNeedsDisplay:YES];
+     });
+ }
+
+@@ -2582,7 +2584,7 @@
      addRemovableDevicesMenuItems();
- 
+
      qemu_console_register_listener(qemu_console_lookup_default(),
 -                                   &dcl, &dcl_ops);
 +                                   &dcl, dcl.ops);

@@ -220,7 +220,15 @@ pub fn tick() {
         // — a byte that misses its RX/RT interrupt is collected here
         // within one tick, never lost until the next byte arrives.
         crate::platform::pl011::cons_rx_poll();
-        if crate::platform::pl011::cons_rx_pending() {
+        #[cfg(dev_gpu)]
+        let input_pending = crate::platform::pci::virtio_input_pending();
+        #[cfg(not(dev_gpu))]
+        let input_pending = false;
+        #[cfg(dev_gpu)]
+        let mouse_pending = port::devdraw::mouse_pending();
+        #[cfg(not(dev_gpu))]
+        let mouse_pending = false;
+        if crate::platform::pl011::cons_rx_pending() || input_pending || mouse_pending {
             crate::proc::cons_input_wake();
         }
     }

@@ -550,6 +550,8 @@ pub fn prepare_block() {
 /// | 80 | `HeapAlloc` | the global heap — above every lock that may allocate while held |
 /// | 90 | `NetIrq` | IRQ-path net state (INGRESS, NET_WAITERS, PENDING_WAKES) |
 /// | 91 | `BlkIrq` | IRQ-path block state (devsd's `XFER`: a unit's owner, waiters, completion) |
+/// | 92 | `InputIrq` | VirtIO-input queues polled from the timer and console readers |
+/// | 93 | `MouseIrq` | the bounded `#i/mouse` record stream and its timer peek |
 /// | 100 | `Console` | the console/UART leaf lock — never acquires anything |
 ///
 /// HeapAlloc at 80 — above PageAlloc and below only NetIrq/BlkIrq/Console,
@@ -584,6 +586,8 @@ pub enum LockRank {
     /// Plan 13-01 (STOR-14): the block device's IRQ-path transfer state —
     /// above NetIrq so neither handler nests the other's locks.
     BlkIrq = 91,
+    InputIrq = 92,
+    MouseIrq = 93,
     Console = 100,
 }
 

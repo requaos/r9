@@ -45,6 +45,17 @@ mod global {
     {
         GLOBAL_ALLOCATOR.split_census()
     }
+
+    /// Grow beyond the static arena with mapped page-allocator extents.
+    pub(crate) fn heap_grows_from_the_page_allocator() {
+        GlobalQuickAlloc::set_extent_supplier(|bytes| {
+            crate::pagealloc::heap_extent(bytes).map(|at| {
+                // SAFETY: heap_extent exclusively owns and zeroes this
+                // contiguous run, with every frame mapped at KZERO+PA.
+                unsafe { Block::new_from_raw_parts(at as *mut u8, bytes) }
+            })
+        });
+    }
 }
 
 // The module is kernel-only (the host test harness cannot link the
@@ -54,4 +65,4 @@ mod global {
 // catch).
 #[cfg(not(test))]
 #[cfg_attr(not(dev_churn), allow(unused_imports))]
-pub(crate) use global::{heap_census, heap_stats};
+pub(crate) use global::{heap_census, heap_grows_from_the_page_allocator, heap_stats};

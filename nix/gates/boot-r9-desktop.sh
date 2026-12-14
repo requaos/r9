@@ -9,10 +9,10 @@
 #   2. DTB patch — a throwaway copy of the package's virt-gicv3.dtb gets
 #      /chosen linux,initrd-start/-end as two 32-bit BE cells, high word
 #      first (mirrors r9's xtask/src/config.rs prepare_initrd_dtb).
-#   3. launch — the release kernel under HVF (TCG fallback) with a real
-#      virtio-gpu-gl-pci (Venus/blob enabled) on the Cocoa GLES display and
-#      a VirtIO-Sound card on CoreAudio.  The serial console rides stdio, so
-#      the interactive `% ` prompt and the Cocoa GPU window coexist.
+#   3. launch — the release kernel under HVF (TCG fallback) with a 2D
+#      virtio-gpu-pci on the Cocoa display and a VirtIO-Sound card on
+#      CoreAudio.  GUI runs put the serial VC and graphical console in
+#      Cocoa; headless/debug runs keep serial stdio.
 #
 # Env contract:
 #   R9_KERNEL_PKG  REQUIRED — the r9 kernel-virt-desktop-release store path
@@ -26,11 +26,10 @@
 #                  darwin-aarch64 when the binary supports it.
 #   R9_SMP         the -smp count (default 4).
 #   R9_MEMORY      the -m size (default 1024M).
-#   R9_DISPLAY     the -display value (default cocoa,gl=es on Darwin, none
+#   R9_DISPLAY     the -display value (default cocoa,gl=off on Darwin, none
 #                  elsewhere; R9_DISPLAY=none is the headless venue).
-#   R9_GPU_DEVICE  the -device value (default virtio-gpu-gl-pci with Venus
-#                  on a GL display; the 2D virtio-gpu-pci when the display
-#                  is none, since a GL device has no context there).
+#   R9_GPU_DEVICE  the -device value (default 2D virtio-gpu-pci; GL/Venus
+#                  devices remain available by explicit override).
 #   R9_AUDIODEV    the -audiodev backend (default coreaudio on Darwin, none
 #                  on any other host or when R9_DISPLAY=none).
 #   R9_CPU_HOST_PORT   host loopback port forwarded to the guest cpusrv
@@ -43,6 +42,10 @@
 #                  /var/run/socket_vmnet_host selects the host-mode daemon).
 #   R9_SOCKET_VMNET_CLIENT  the wrapper binary (default socket_vmnet_client).
 #   R9_BOOTARGS    optional boot string written to /chosen/bootargs.
+#   R9_RESOLUTION  initial WxH (default 1024x768; R9_GPU_XRES/R9_GPU_YRES
+#                  override its components).  CLI: --resolution WxH,
+#                  --xres W, --yres H.  Forwarded to QEMU and gpu_res=.
+#   R9_SERIAL_STDIO=1 keeps -serial mon:stdio for an interactive GUI run.
 #
 # Connect recipe — guest serial console first, then the macOS host:
 #
@@ -85,15 +88,11 @@ err() { echo "error: $*" >&2; exit 1; }
 HOST_DARWIN=0
 if [ "$(uname -s)" = "Darwin" ]; then HOST_DARWIN=1; fi
 
-R9_DISPLAY="${R9_DISPLAY:-$([ "$HOST_DARWIN" = 1 ] && echo 'cocoa,gl=es' || echo none)}"
+R9_DISPLAY="${R9_DISPLAY:-$([ "$HOST_DARWIN" = 1 ] && echo 'cocoa,gl=off' || echo none)}"
 if [ -z "${R9_GPU_DEVICE:-}" ]; then
-	if [ "$R9_DISPLAY" = "none" ]; then
-		# A virtio-gpu-gl device needs the display's GL context; the
-		# headless venue gets the software 2D device instead.
-		R9_GPU_DEVICE=virtio-gpu-pci
-	else
-		R9_GPU_DEVICE=virtio-gpu-gl-pci,venus=on,blob=on,hostmem=256M
-	fi
+	# The native desktop is a 2D scanout client.  GL/Venus remains an
+	# explicit override, not the default release path.
+	R9_GPU_DEVICE=virtio-gpu-pci
 fi
 if [ -z "${R9_AUDIODEV:-}" ]; then
 	if [ "$R9_DISPLAY" = "none" ] || [ "$HOST_DARWIN" != 1 ]; then
@@ -104,6 +103,66 @@ if [ -z "${R9_AUDIODEV:-}" ]; then
 fi
 R9_SMP="${R9_SMP:-4}"
 R9_MEMORY="${R9_MEMORY:-1024M}"
+
+CLI_RESOLUTION=
+CLI_XRES=
+CLI_YRES=
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--resolution)
+			[ "$#" -ge 2 ] || err "--resolution needs WxH"
+			CLI_RESOLUTION=$2
+			shift 2
+			;;
+		--xres)
+			[ "$#" -ge 2 ] || err "--xres needs a width"
+			CLI_XRES=$2
+			shift 2
+			;;
+		--yres)
+			[ "$#" -ge 2 ] || err "--yres needs a height"
+			CLI_YRES=$2
+			shift 2
+			;;
+		*) err "unknown argument '$1' (want --resolution WxH or --xres W --yres H)" ;;
+	esac
+done
+
+R9_RESOLUTION="${CLI_RESOLUTION:-${R9_RESOLUTION:-${R9_DEFAULT_RESOLUTION:-1024x768}}}"
+case "$R9_RESOLUTION" in
+	*x*|*X*) ;;
+	*) err "resolution '$R9_RESOLUTION': want WxH" ;;
+esac
+R9_XRES="${R9_RESOLUTION%%[xX]*}"
+R9_YRES="${R9_RESOLUTION##*[xX]}"
+if [ -n "$CLI_RESOLUTION" ]; then
+	R9_XRES="${CLI_XRES:-$R9_XRES}"
+	R9_YRES="${CLI_YRES:-$R9_YRES}"
+else
+	R9_XRES="${CLI_XRES:-${R9_GPU_XRES:-$R9_XRES}}"
+	R9_YRES="${CLI_YRES:-${R9_GPU_YRES:-$R9_YRES}}"
+fi
+for dimension in "$R9_XRES" "$R9_YRES"; do
+	case "$dimension" in
+		''|*[!0-9]*) err "resolution '$R9_XRES x $R9_YRES': dimensions must be numbers" ;;
+	esac
+done
+[ "$R9_XRES" -ge 64 ] && [ "$R9_XRES" -le 3840 ] \
+	|| err "width $R9_XRES: want 64..3840"
+[ "$R9_YRES" -ge 64 ] && [ "$R9_YRES" -le 2160 ] \
+	|| err "height $R9_YRES: want 64..2160"
+R9_GPU_DEVICE="${R9_GPU_DEVICE},xres=${R9_XRES},yres=${R9_YRES}"
+R9_BOOTARGS_FILTERED=
+# shellcheck disable=SC2086  # bootargs is intentionally whitespace-tokenized
+for token in ${R9_BOOTARGS:-}; do
+	case "$token" in
+		gpu_res=*|desktop_autologin=*) ;;
+		*) R9_BOOTARGS_FILTERED="${R9_BOOTARGS_FILTERED:+$R9_BOOTARGS_FILTERED }$token" ;;
+	esac
+done
+R9_DESKTOP_AUTOLOGIN=0
+if [ "$R9_DISPLAY" = "none" ]; then R9_DESKTOP_AUTOLOGIN=1; fi
+R9_BOOTARGS="${R9_BOOTARGS_FILTERED:+$R9_BOOTARGS_FILTERED }gpu_res=${R9_XRES}x${R9_YRES} desktop_autologin=${R9_DESKTOP_AUTOLOGIN}"
 
 R9_CPU_HOST_PORT="${R9_CPU_HOST_PORT:-1564}"
 R9_R9CPU_HOST_PORT="${R9_R9CPU_HOST_PORT:-17019}"
@@ -169,6 +228,7 @@ echo "== dtb:         $R9_DTB_SRC"
 echo "== shape:       $R9_MACHINE accel=$R9_ACCEL cpu=$R9_CPU smp=$R9_SMP"
 echo "== display:     $R9_DISPLAY"
 echo "== gpu:         $R9_GPU_DEVICE"
+echo "== resolution:  ${R9_XRES}x${R9_YRES}"
 echo "== audio:       -audiodev $R9_AUDIODEV,id=snd0 -device virtio-sound-pci"
 
 # --- step 1: the desktop image ----------------------------------------
@@ -239,6 +299,17 @@ else
 	echo "== connect:     r9term-desktop -h 127.0.0.1 -p $R9_CPU_HOST_PORT ..."
 fi
 
+INPUT=()
+SERIAL=( -serial mon:stdio )
+if [ "$R9_DISPLAY" != "none" ]; then
+	# shellcheck disable=SC2054  # the commas are qemu's key=value syntax
+	INPUT=( -device virtio-keyboard-pci,disable-legacy=on \
+		-device virtio-tablet-pci,disable-legacy=on )
+	if [ "${R9_SERIAL_STDIO:-0}" != "1" ]; then
+		SERIAL=( -serial vc )
+	fi
+fi
+
 set -- "$R9_QEMU" \
 	-M "$R9_MACHINE" -cpu "$R9_CPU" -smp "$R9_SMP" -m "$R9_MEMORY" -accel "$R9_ACCEL" \
 	-kernel "$R9_KERNEL" \
@@ -248,11 +319,12 @@ set -- "$R9_QEMU" \
 	-device "$R9_GPU_DEVICE" \
 	-audiodev "$R9_AUDIODEV,id=snd0" \
 	-device "virtio-sound-pci,audiodev=snd0,disable-legacy=on" \
+	${INPUT[@]+"${INPUT[@]}"} \
 	"${NET[@]}" \
-	-serial mon:stdio
+	"${SERIAL[@]}"
 
 echo "== step 2/3: DTB patched at $DTB"
-echo "== step 3/3: launching qemu — interactive on stdio (ctrl-a x to quit)"
+echo "== step 3/3: launching qemu — serial ${SERIAL[*]} (ctrl-a x to quit on stdio)"
 echo "== qemu argv: $*"
 
 if [ "$R9_NET_VENUE" = vmnet ]; then

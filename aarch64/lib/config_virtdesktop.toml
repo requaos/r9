@@ -23,7 +23,7 @@ platform = "virt"
 # exec — the first-process orchestration and the EL0 boot chain.
 # bootchain — pid 1 is /boot/boot (the Rust boot(8) port).
 # ether/ip/sd/cap — the standard device set, as virtshell carries it.
-# gpu — #G (devgpu) and #i (devdraw) over the supplied virtio-gpu.
+# gpu — #G (devgpu), #i (devdraw), and VirtIO keyboard/tablet input.
 # audio — #A (devaudio) over the supplied VirtIO-Sound card.
 dev = ["exec", "bootchain", "ether", "ip", "sd", "cap", "gpu", "audio"]
 

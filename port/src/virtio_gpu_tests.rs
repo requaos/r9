@@ -14,14 +14,11 @@ use crate::devdraw::{Framebuffer2D, Rect};
 use crate::devgpu::{
     self, CapsetInfo, GpuBackend, GpuDevice, GpuRect, VIRTIO_GPU_CMD_GET_CAPSET_INFO,
     VIRTIO_GPU_CMD_GET_DISPLAY_INFO, VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING,
-    VIRTIO_GPU_CMD_RESOURCE_CREATE_2D, VIRTIO_GPU_CMD_RESOURCE_FLUSH,
-    VIRTIO_GPU_CMD_SET_SCANOUT, VIRTIO_GPU_CMD_SUBMIT_3D, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
-    VIRTIO_GPU_FLAG_FENCE, VIRTIO_GPU_RESP_OK_DISPLAY_INFO, VIRTIO_GPU_RESP_OK_NODATA,
-    decode_ctrl_hdr,
+    VIRTIO_GPU_CMD_RESOURCE_CREATE_2D, VIRTIO_GPU_CMD_RESOURCE_FLUSH, VIRTIO_GPU_CMD_SET_SCANOUT,
+    VIRTIO_GPU_CMD_SUBMIT_3D, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D, VIRTIO_GPU_FLAG_FENCE,
+    VIRTIO_GPU_RESP_OK_DISPLAY_INFO, VIRTIO_GPU_RESP_OK_NODATA, decode_ctrl_hdr,
 };
-use crate::virtio::{
-    self, CommonCfg, GpuDma, GpuQueue, RingMem, VirtioGpuBackend, GPU_ACCEPT_LO,
-};
+use crate::virtio::{self, CommonCfg, GPU_ACCEPT_LO, GpuDma, GpuQueue, RingMem, VirtioGpuBackend};
 
 const PAGE: usize = 4096;
 const QSIZE: u16 = 8;
@@ -234,7 +231,8 @@ impl RingMem for Mem {
         }
         self.poke(off, &v.to_le_bytes());
         self.mirrored_write(off, &v.to_le_bytes());
-        if self.role == Role::Avail && off == AVAIL_OFF_IDX
+        if self.role == Role::Avail
+            && off == AVAIL_OFF_IDX
             && let Some(sim) = &self.sim
         {
             sim.complete();
@@ -282,15 +280,9 @@ fn ordering_queue(log: &Rc<RefCell<Vec<Op>>>) -> GpuQueue<Mem> {
 
 #[test]
 fn the_2d_transfer_is_the_rect_offset_resource_shape() {
-    let packet = devgpu::encode_transfer_to_host_2d(
-        0,
-        7,
-        0x100,
-        GpuRect::new(1, 2, 3, 4),
-    );
+    let packet = devgpu::encode_transfer_to_host_2d(0, 7, 0x100, GpuRect::new(1, 2, 3, 4));
     assert_eq!(packet.len(), 24 + 16 + 8 + 4 + 4, "hdr + rect + offset + resource");
-    let (_, offset, resource, rect) =
-        devgpu::decode_transfer_to_host_2d(&packet).expect("decode");
+    let (_, offset, resource, rect) = devgpu::decode_transfer_to_host_2d(&packet).expect("decode");
     assert_eq!((offset, resource, rect), (0x100, 7, GpuRect::new(1, 2, 3, 4)));
     assert_eq!(u32::from_le_bytes(packet[24..28].try_into().expect("4")), 1, "rect x");
     assert_eq!(u64::from_le_bytes(packet[40..48].try_into().expect("8")), 0x100, "offset");
@@ -352,12 +344,10 @@ fn retiring_a_used_entry_fences_before_the_idx_and_entry_reads() {
     queue.post(&[0u8; 24], 4096, &notify, 8).expect("post");
     log.borrow_mut().clear();
     // The device writes a 24-byte response and publishes its used entry.
-    used_buf.borrow_mut()[USED_OFF_RING..USED_OFF_RING + 4]
-        .copy_from_slice(&0u32.to_le_bytes());
+    used_buf.borrow_mut()[USED_OFF_RING..USED_OFF_RING + 4].copy_from_slice(&0u32.to_le_bytes());
     used_buf.borrow_mut()[USED_OFF_RING + 4..USED_OFF_RING + 8]
         .copy_from_slice(&24u32.to_le_bytes());
-    used_buf.borrow_mut()[USED_OFF_IDX..USED_OFF_IDX + 2]
-        .copy_from_slice(&1u16.to_le_bytes());
+    used_buf.borrow_mut()[USED_OFF_IDX..USED_OFF_IDX + 2].copy_from_slice(&1u16.to_le_bytes());
     let reply = queue.reap().expect("a used entry").expect("valid");
     assert_eq!(reply.len(), 24);
     assert_subsequence(
@@ -531,9 +521,7 @@ impl CommonCfg for Cfg {
     fn read32(&self, off: usize) -> u32 {
         if off == virtio::CFG_DEVICE_FEATURE {
             let sel = u32::from_le_bytes(
-                self.regs.borrow()[virtio::CFG_DEVICE_FEATURE_SELECT..][..4]
-                    .try_into()
-                    .expect("4"),
+                self.regs.borrow()[virtio::CFG_DEVICE_FEATURE_SELECT..][..4].try_into().expect("4"),
             ) as usize;
             return self.features[sel];
         }
@@ -627,4 +615,130 @@ fn a_2d_only_device_serves_clone_and_ctl_without_venus() {
     // The Venus-only nodes refuse without the feature set.
     assert!(device.alloc_blob(ctx, 4096, devgpu::BlobUsage::HostMappableStaging, None).is_err());
     assert!(device.submit_3d(ctx, &[0u8; 4]).is_err());
+}
+
+struct EventCfg {
+    words: RefCell<[u32; 2]>,
+}
+
+impl CommonCfg for EventCfg {
+    fn read8(&self, off: usize) -> u8 {
+        self.read32(off & !3).to_le_bytes()[off & 3]
+    }
+    fn read16(&self, off: usize) -> u16 {
+        let bytes = self.read32(off & !3).to_le_bytes();
+        let at = off & 3;
+        u16::from_le_bytes([bytes[at], bytes[at + 1]])
+    }
+    fn read32(&self, off: usize) -> u32 {
+        self.words.borrow()[off / 4]
+    }
+    fn write8(&self, off: usize, v: u8) {
+        let mut bytes = self.read32(off & !3).to_le_bytes();
+        bytes[off & 3] = v;
+        self.write32(off & !3, u32::from_le_bytes(bytes));
+    }
+    fn write16(&self, off: usize, v: u16) {
+        let mut bytes = self.read32(off & !3).to_le_bytes();
+        bytes[off & 3..(off & 3) + 2].copy_from_slice(&v.to_le_bytes());
+        self.write32(off & !3, u32::from_le_bytes(bytes));
+    }
+    fn write32(&self, off: usize, v: u32) {
+        self.words.borrow_mut()[off / 4] = v;
+    }
+}
+
+#[test]
+fn scanout_defaults_overrides_and_display_events_are_pinned() {
+    assert_eq!(devgpu::DEFAULT_SCANOUT_WIDTH, 1024);
+    assert_eq!(devgpu::DEFAULT_SCANOUT_HEIGHT, 768);
+    assert_eq!(devgpu::parse_scanout_size("1280x800"), Some((1280, 800)));
+    assert_eq!(devgpu::parse_scanout_size("1280X800"), Some((1280, 800)));
+    assert_eq!(devgpu::parse_scanout_size("1280x800x1"), None);
+    assert_eq!(devgpu::parse_scanout_size("0x800"), None);
+    assert_eq!(devgpu::initial_scanout_size(&[], None), (1024, 768));
+
+    let mut modes = vec![devgpu::DisplayMode::default(); 16];
+    modes[0].rect = GpuRect::new(0, 0, 1440, 900);
+    assert_eq!(devgpu::initial_scanout_size(&modes, None), (1440, 900));
+    assert_eq!(devgpu::initial_scanout_size(&modes, Some((1280, 800))), (1280, 800));
+    modes[0].rect = GpuRect::new(0, 0, 8192, 16);
+    assert_eq!(devgpu::initial_scanout_size(&modes, None), (3840, 64));
+
+    let cfg = EventCfg { words: RefCell::new([0, 0]) };
+    assert!(!virtio::display_event_pending(&cfg));
+    assert!(!virtio::take_display_event(&cfg, false));
+    cfg.words.borrow_mut()[0] = virtio::VIRTIO_GPU_EVENT_DISPLAY;
+    assert!(virtio::display_event_pending(&cfg));
+    assert!(virtio::take_display_event(&cfg, false));
+    assert_eq!(cfg.read32(virtio::GPU_CFG_EVENTS_CLEAR), 1);
+    assert!(virtio::take_display_event(&cfg, true));
+}
+
+#[test]
+fn display_resize_retires_and_recreates_resources_repeatedly() {
+    let sim = SimDevice::new(2);
+    let queue = GpuQueue::new(
+        Mem::plain("desc", 16 * QSIZE as usize),
+        Mem::avail(&sim),
+        Mem::used(&sim),
+        vec![(Mem::request_page(0, &sim), 0x4000_0000), (Mem::request_page(1, &sim), 0x4000_1000)],
+        Mem::response(&sim),
+        0x5000_0000,
+        PAGE as u32,
+        QSIZE,
+    )
+    .expect("queue");
+    let mut backend = VirtioGpuBackend::new(
+        queue,
+        Mem::plain("notify", 64),
+        8,
+        0,
+        MockDma::new(1024, 768),
+        1024,
+        768,
+    );
+    backend.scanout_flush(&Framebuffer2D::new(1024, 768, 0)).expect("initial bind");
+    sim.packets.borrow_mut().clear();
+
+    let mut old_resource = 1;
+    for (resource, width, height) in [(2, 1280, 800), (3, 1440, 900), (4, 1024, 768)] {
+        let modes = backend.display_info().expect("display query");
+        assert_eq!(modes.len(), 16);
+        virtio::retire_scanout(&mut backend, old_resource).expect("retire");
+        let dma = MockDma::new(width, height);
+        virtio::bind_scanout_resource(
+            &mut backend,
+            resource,
+            devgpu::VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM,
+            width,
+            height,
+            dma.entries(),
+        )
+        .expect("replacement");
+        old_resource = resource;
+    }
+
+    let packets = sim.packets.borrow();
+    let types: Vec<u32> = packets.iter().map(|p| decode_ctrl_hdr(p).expect("hdr").typ).collect();
+    let mut expected = Vec::new();
+    for _ in 0..3 {
+        expected.extend_from_slice(&[
+            VIRTIO_GPU_CMD_GET_DISPLAY_INFO,
+            VIRTIO_GPU_CMD_SET_SCANOUT,
+            devgpu::VIRTIO_GPU_CMD_RESOURCE_UNREF,
+            VIRTIO_GPU_CMD_RESOURCE_CREATE_2D,
+            VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING,
+            VIRTIO_GPU_CMD_SET_SCANOUT,
+        ]);
+    }
+    assert_eq!(types, expected);
+    let creates: Vec<u32> = packets
+        .iter()
+        .filter(|packet| {
+            decode_ctrl_hdr(packet).expect("hdr").typ == VIRTIO_GPU_CMD_RESOURCE_CREATE_2D
+        })
+        .map(|packet| devgpu::decode_resource_create_2d(packet).expect("create").resource_id)
+        .collect();
+    assert_eq!(creates, [2, 3, 4]);
 }

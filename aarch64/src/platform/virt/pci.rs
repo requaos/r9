@@ -21,22 +21,6 @@ use crate::io::read_reg;
 use crate::vm;
 
 #[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
-use core::cell::SyncUnsafeCell;
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
-use port::mem::{VirtRange, PAGE_SIZE_4K};
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
-use port::mcslock::{IrqSpinLock, LockNode};
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
-use port::smp::LockRank;
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
-use port::virtio::{self, CommonCfg, PciCfg, RingMem};
-#[cfg(dev_gpu)]
-use port::virtio::GpuDma;
-#[cfg(dev_sd)]
-use port::virtio::BlkQueue;
-#[cfg(dev_ether)]
-use port::virtio::Ring;
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 use crate::io;
 #[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 use crate::pagealloc;
@@ -44,6 +28,24 @@ use crate::pagealloc;
 use crate::param::KZERO;
 #[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 use crate::vm::{Entry, RootPageTableType, VaMapping};
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
+use core::cell::SyncUnsafeCell;
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+use port::mcslock::{IrqSpinLock, LockNode};
+#[cfg(dev_gpu)]
+use port::mcslock::Lock;
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
+use port::mem::{PAGE_SIZE_4K, VirtRange};
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+use port::smp::LockRank;
+#[cfg(dev_sd)]
+use port::virtio::BlkQueue;
+#[cfg(dev_gpu)]
+use port::virtio::GpuDma;
+#[cfg(dev_ether)]
+use port::virtio::Ring;
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
+use port::virtio::{self, CommonCfg, PciCfg, RingMem};
 
 #[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
 use port::iprintln;
@@ -75,6 +77,9 @@ const VIRTIO_CONSOLE_MODERN: u32 = 0x1043;
 /// the modern one this kernel binds (VirtIO 1.2 §5.14).
 const VIRTIO_SOUND_TRANSITIONAL: u32 = 0x1005;
 const VIRTIO_SOUND_MODERN: u32 = 0x1059;
+const VIRTIO_INPUT_TRANSITIONAL: u32 = 0x1012;
+const VIRTIO_INPUT_MODERN: u32 = 0x1052;
+const MAX_INPUT_DEVICES: usize = 2;
 /// INTA, the pin the standard boot's NIC raises.
 const INTA: u8 = 1;
 
@@ -98,6 +103,10 @@ fn is_console_device(device: u32) -> bool {
 /// Whether a virtio function at `device` is the modern sound device.
 fn is_sound_device(device: u32) -> bool {
     device == VIRTIO_SOUND_MODERN
+}
+
+fn is_input_device(device: u32) -> bool {
+    device == VIRTIO_INPUT_MODERN
 }
 
 /// What the walk learned of the virtio-gpu device — the facts the GPU bind
@@ -138,6 +147,16 @@ pub struct VirtioSoundDiscovery {
     pub flags: u32,
 }
 
+#[cfg(dev_gpu)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtioInputDiscovery {
+    pub dev: u32,
+    pub device: u32,
+    pub rev: u8,
+    pub spi: u32,
+    pub flags: u32,
+}
+
 /// The words for an interrupt route's flags cell, as the route lines
 /// print them (the DTB's GIC bindings: bit 2 level-high, bit 0
 /// edge-rising).  Pure: pinned beside the walk.
@@ -168,7 +187,7 @@ pub struct VirtioBlkDiscovery {
 }
 
 /// The disks this kernel binds — `#S`'s unit slots, in the walk's order.
-#[cfg(any(test, dev_sd, dev_gpu, dev_vport, dev_audio))]
+#[cfg(any(test, dev_sd, dev_gpu, dev_vport, dev_audio, dev_gpu))]
 pub const MAX_BLK_DEVICES: usize = port::devsd::MAX_UNITS;
 
 /// One bus's ECAM span: (bus<<20) | (dev<<15) | (fn<<12) | reg.
@@ -264,6 +283,8 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<VirtioNetDiscovery> {
     let mut vport: Option<VirtioConsoleDiscovery> = None;
     #[cfg(dev_audio)]
     let mut sound: Option<VirtioSoundDiscovery> = None;
+    #[cfg(dev_gpu)]
+    let mut input: [Option<VirtioInputDiscovery>; MAX_INPUT_DEVICES] = [None; MAX_INPUT_DEVICES];
     for dev in 0..max_dev {
         let cfg_off = (dev as usize) << 15;
         let id = read_reg(&ecam, cfg_off);
@@ -276,15 +297,24 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<VirtioNetDiscovery> {
             continue;
         }
         if device == VIRTIO_NET_TRANSITIONAL {
-            println!("pci: virtio-net {:04x}:{:04x} at 00:{dev:02x}.0 rejected (transitional, modern-only)", vendor, device);
+            println!(
+                "pci: virtio-net {:04x}:{:04x} at 00:{dev:02x}.0 rejected (transitional, modern-only)",
+                vendor, device
+            );
             continue;
         }
         if device == VIRTIO_NET_MODERN && rev == 0 {
-            println!("pci: virtio-net {:04x}:{:04x} at 00:{dev:02x}.0 rev {rev:02x} rejected (pre-1.0)", vendor, device);
+            println!(
+                "pci: virtio-net {:04x}:{:04x} at 00:{dev:02x}.0 rev {rev:02x} rejected (pre-1.0)",
+                vendor, device
+            );
             continue;
         }
         if device == VIRTIO_NET_MODERN {
-            println!("pci: virtio-net {:04x}:{:04x} at 00:{dev:02x}.0 rev {rev:02x}", vendor, device);
+            println!(
+                "pci: virtio-net {:04x}:{:04x} at 00:{dev:02x}.0 rev {rev:02x}",
+                vendor, device
+            );
             // The walk goes on: the disks may sit past the NIC, and the
             // first NIC is the one bound.
             found = found.or(Some((dev, rev)));
@@ -292,11 +322,17 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<VirtioNetDiscovery> {
         }
         // A virtio-gpu device (Phase 14): the modern 1af4:1050 only.
         if device == VIRTIO_GPU_TRANSITIONAL {
-            println!("pci: virtio-gpu {:04x}:{device:04x} at 00:{dev:02x}.0 rejected (transitional, modern-only)", vendor);
+            println!(
+                "pci: virtio-gpu {:04x}:{device:04x} at 00:{dev:02x}.0 rejected (transitional, modern-only)",
+                vendor
+            );
             continue;
         }
         if device == VIRTIO_GPU_MODERN && rev == 0 {
-            println!("pci: virtio-gpu {:04x}:{device:04x} at 00:{dev:02x}.0 rev {rev:02x} rejected (pre-1.0)", vendor);
+            println!(
+                "pci: virtio-gpu {:04x}:{device:04x} at 00:{dev:02x}.0 rev {rev:02x} rejected (pre-1.0)",
+                vendor
+            );
             continue;
         }
         if is_gpu_device(device) {
@@ -319,15 +355,23 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<VirtioNetDiscovery> {
         }
         // A virtio-console device (Phase M.1): the modern 1af4:1043 only.
         if device == VIRTIO_CONSOLE_TRANSITIONAL {
-            println!("pci: virtio-console {:04x}:{device:04x} at 00:{dev:02x}.0 rejected (transitional, modern-only)", vendor);
+            println!(
+                "pci: virtio-console {:04x}:{device:04x} at 00:{dev:02x}.0 rejected (transitional, modern-only)",
+                vendor
+            );
             continue;
         }
         if device == VIRTIO_CONSOLE_MODERN && rev == 0 {
-            println!("pci: virtio-console {:04x}:{device:04x} at 00:{dev:02x}.0 rev {rev:02x} rejected (pre-1.0)", vendor);
+            println!(
+                "pci: virtio-console {:04x}:{device:04x} at 00:{dev:02x}.0 rev {rev:02x} rejected (pre-1.0)",
+                vendor
+            );
             continue;
         }
         if is_console_device(device) {
-            println!("pci: virtio-console {vendor:04x}:{device:04x} at 00:{dev:02x}.0 rev {rev:02x}");
+            println!(
+                "pci: virtio-console {vendor:04x}:{device:04x} at 00:{dev:02x}.0 rev {rev:02x}"
+            );
             #[cfg(dev_vport)]
             {
                 let Some((spi, flags)) = decode_inta(dt, node, dev) else {
@@ -344,13 +388,46 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<VirtioNetDiscovery> {
             );
             continue;
         }
+        if device == VIRTIO_INPUT_TRANSITIONAL {
+            println!(
+                "pci: virtio-input {:04x}:{device:04x} at 00:{dev:02x}.0 rejected (transitional, modern-only)",
+                vendor
+            );
+            continue;
+        }
+        if is_input_device(device) {
+            println!("pci: virtio-input {vendor:04x}:{device:04x} at 00:{dev:02x}.0 rev {rev:02x}");
+            #[cfg(dev_gpu)]
+            {
+                let Some((spi, flags)) = decode_inta(dt, node, dev) else {
+                    println!(
+                        "pci: virtio-input at 00:{dev:02x}.0 is not bound without its interrupt route"
+                    );
+                    continue;
+                };
+                if let Some(slot) = input.iter_mut().find(|slot| slot.is_none()) {
+                    *slot = Some(VirtioInputDiscovery { dev, device, rev, spi, flags });
+                }
+            }
+            #[cfg(not(dev_gpu))]
+            println!(
+                "pci: virtio-input at 00:{dev:02x}.0 is not bound: this kernel's profile declares no `input` device"
+            );
+            continue;
+        }
         // A virtio-sound device: the modern 1af4:1059 only.
         if device == VIRTIO_SOUND_TRANSITIONAL {
-            println!("pci: virtio-sound {:04x}:{device:04x} at 00:{dev:02x}.0 rejected (transitional, modern-only)", vendor);
+            println!(
+                "pci: virtio-sound {:04x}:{device:04x} at 00:{dev:02x}.0 rejected (transitional, modern-only)",
+                vendor
+            );
             continue;
         }
         if device == VIRTIO_SOUND_MODERN && rev == 0 {
-            println!("pci: virtio-sound {:04x}:{device:04x} at 00:{dev:02x}.0 rev {rev:02x} rejected (pre-1.0)", vendor);
+            println!(
+                "pci: virtio-sound {:04x}:{device:04x} at 00:{dev:02x}.0 rev {rev:02x} rejected (pre-1.0)",
+                vendor
+            );
             continue;
         }
         if is_sound_device(device) {
@@ -446,6 +523,17 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<VirtioNetDiscovery> {
             *PCI_SOUND_DISCOVERY.get() = Some((sound.unwrap(), ecam.clone()));
         }
     }
+    #[cfg(dev_gpu)]
+    if input.iter().all(Option::is_none) {
+        println!("pci: no virtio-input device found");
+    }
+    // SAFETY: publish-once — discovery runs before the input bind and IRQ unmask.
+    #[cfg(dev_gpu)]
+    unsafe {
+        if input.iter().any(Option::is_some) {
+            *PCI_INPUT_DISCOVERY.get() = Some((input, ecam.clone()));
+        }
+    }
 
     let Some((dev, rev)) = found else {
         println!("pci: no virtio-net device found");
@@ -453,8 +541,16 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<VirtioNetDiscovery> {
     };
     let (spi, flags) = decode_inta(dt, node, dev)?;
 
-    let discovery =
-        VirtioNetDiscovery { ecam_base: base, ecam_size: size, bus: 0, dev, fun: 0, rev, spi, flags };
+    let discovery = VirtioNetDiscovery {
+        ecam_base: base,
+        ecam_size: size,
+        bus: 0,
+        dev,
+        fun: 0,
+        rev,
+        spi,
+        flags,
+    };
     // Under dev_ether the bind path consumes this same probe (same ECAM
     // mapping, same facts — no second bus walk) via the publish-once cell.
     // SAFETY: publish-once — discovery runs once from print_machine_info
@@ -505,6 +601,11 @@ static PCI_VPORT_DISCOVERY: SyncUnsafeCell<Option<(VirtioConsoleDiscovery, VirtR
 #[cfg(dev_audio)]
 static PCI_SOUND_DISCOVERY: SyncUnsafeCell<Option<(VirtioSoundDiscovery, VirtRange)>> =
     SyncUnsafeCell::new(None);
+
+#[cfg(dev_gpu)]
+static PCI_INPUT_DISCOVERY: SyncUnsafeCell<
+    Option<([Option<VirtioInputDiscovery>; MAX_INPUT_DEVICES], VirtRange)>,
+> = SyncUnsafeCell::new(None);
 
 /// The bound device's GIC INTID (0 = unbound).  trap.rs's dispatch guard
 /// keys on this — zero hardcoded interrupt numbers (NETDRV-01).
@@ -772,18 +873,22 @@ fn alloc_ring_page(id: &str) -> port::Result<(u64, VirtRange)> {
     let physrange = PhysRange::with_pa_len(pa, PAGE_SIZE_4K);
     let mut physpage_allocator = vm::PhysPageAllocator {};
     let mut vmtrait_impl = vm::VmTraitImpl {};
-    let vr = vm::kernel_pagetable()
-        .map_phys_range(
-            &mut physpage_allocator,
-            &mut vmtrait_impl,
-            id,
-            &physrange,
-            VaMapping::Offset(KZERO),
-            Entry::rw_kernel_data(),
-            vm::PageSize::Page4K,
-            RootPageTableType::Kernel,
-        )
-        .map_err(|_| "virtio: ring page map failed")?;
+    let vr = match vm::kernel_pagetable().map_phys_range(
+        &mut physpage_allocator,
+        &mut vmtrait_impl,
+        id,
+        &physrange,
+        VaMapping::Offset(KZERO),
+        Entry::rw_kernel_data(),
+        vm::PageSize::Page4K,
+        RootPageTableType::Kernel,
+    ) {
+        Ok(vr) => vr,
+        Err(_) => {
+            let _ = pagealloc::deallocate_physpage(pa);
+            return Err("virtio: ring page map failed");
+        }
+    };
     // SAFETY: the page is freshly allocated (exclusively ours) and was
     // just mapped r/w at KZERO+PA above; the zero fill writes exactly the
     // one mapped page (T-07-08 hygiene: no stale data in DMA buffers).
@@ -1167,7 +1272,11 @@ fn virtnet_tx_post(frame: &[u8]) -> port::Result<bool> {
     // path bounds-checked it); the slot is free (tx_next_slot), so the
     // page carries no live frame.
     unsafe {
-        core::ptr::copy_nonoverlapping(frame.as_ptr(), (KZERO as usize + pa as usize) as *mut u8, frame.len())
+        core::ptr::copy_nonoverlapping(
+            frame.as_ptr(),
+            (KZERO as usize + pa as usize) as *mut u8,
+            frame.len(),
+        )
     };
     let posted = state.tx.tx_post(
         pa,
@@ -1337,7 +1446,9 @@ pub fn virtio_net_irq() {
                             // the page by construction.
                             let frame = unsafe {
                                 core::slice::from_raw_parts(
-                                    (KZERO as usize + pa as usize + virtio::virtio_net_frame_offset())
+                                    (KZERO as usize
+                                        + pa as usize
+                                        + virtio::virtio_net_frame_offset())
                                         as *const u8,
                                     frame_len,
                                 )
@@ -1462,7 +1573,7 @@ pub fn virtio_net_irq() {
 /// refused: nothing could promise that its writes persist, and `#S` is
 /// where this kernel keeps what must survive a kill.  Pure: pinned beside
 /// the bind.
-#[cfg(any(test, dev_sd, dev_gpu, dev_vport, dev_audio))]
+#[cfg(any(test, dev_sd, dev_gpu, dev_vport, dev_audio, dev_gpu))]
 fn blk_cache_policy(negotiated: &port::virtio::FeatureMask) -> port::Result<bool> {
     if negotiated.has(port::virtio::VIRTIO_BLK_F_CONFIG_WCE) {
         Ok(false)
@@ -1479,7 +1590,7 @@ fn blk_cache_policy(negotiated: &port::virtio::FeatureMask) -> port::Result<bool
 /// the device configuration held to `need` bytes: virtio_blk.h's capacity
 /// is a le64 (8), and the write-back byte the bind clears sits at offset
 /// 32 (33 with CONFIG_WCE).  Pure: pinned beside the NIC's.
-#[cfg(any(test, dev_sd, dev_gpu, dev_vport, dev_audio))]
+#[cfg(any(test, dev_sd, dev_gpu, dev_vport, dev_audio, dev_gpu))]
 fn check_blk_cap_extents(caps: &port::virtio::Caps, bar_size: u64, need: u32) -> port::Result<()> {
     let device = cap_extents_hold(caps, bar_size)?;
     if device.length < need {
@@ -1494,7 +1605,7 @@ fn check_blk_cap_extents(caps: &port::virtio::Caps, bar_size: u64, need: u32) ->
 /// notify_off within the notify cap) must land inside the cap's declared
 /// length — a device advertising a short notify region faults at the
 /// first notify.  Pure: pinned beside the bind.
-#[cfg(any(test, dev_sd, dev_gpu, dev_vport, dev_audio))]
+#[cfg(any(test, dev_sd, dev_gpu, dev_vport, dev_audio, dev_gpu))]
 fn notify_reachable(notify_off: usize, notify_len: u32) -> bool {
     notify_off + 2 <= notify_len as usize
 }
@@ -1502,7 +1613,7 @@ fn notify_reachable(notify_off: usize, notify_len: u32) -> bool {
 /// How far apart the disks' BAR4s sit in the DTB's 64-bit MMIO window,
 /// and how far the first sits past the NIC's own (the window's base): one
 /// 64 KiB step a disk, the first free one.
-#[cfg(any(test, dev_sd, dev_gpu, dev_vport, dev_audio))]
+#[cfg(any(test, dev_sd, dev_gpu, dev_vport, dev_audio, dev_gpu))]
 const BLK_BAR_STRIDE: u64 = 64 << 10;
 
 /// The BAR4 the bind gives disk `n` of the walk: the window's base plus
@@ -1511,7 +1622,7 @@ const BLK_BAR_STRIDE: u64 = 64 << 10;
 /// aligned to, a BAR that runs past the window's end, or a step past a
 /// u64.  The disk is then not bound, loudly.  Pure: pinned beside the
 /// bind.
-#[cfg(any(test, dev_sd, dev_gpu, dev_vport, dev_audio))]
+#[cfg(any(test, dev_sd, dev_gpu, dev_vport, dev_audio, dev_gpu))]
 fn blk_bar_at(win_base: u64, win_size: u64, n: u64, bar_size: u64) -> Option<u64> {
     if bar_size == 0 || bar_size > BLK_BAR_STRIDE {
         return None;
@@ -1524,7 +1635,7 @@ fn blk_bar_at(win_base: u64, win_size: u64, n: u64, bar_size: u64) -> Option<u64
 /// Which unit's disk raises `intid`: the bind published each bound
 /// disk's INTID (0 = no disk at that unit).  Pure: pinned beside the
 /// handler.
-#[cfg(any(test, dev_sd, dev_gpu, dev_vport, dev_audio))]
+#[cfg(any(test, dev_sd, dev_gpu, dev_vport, dev_audio, dev_gpu))]
 fn blk_unit_for_intid(intids: &[u32; MAX_BLK_DEVICES], intid: u32) -> Option<usize> {
     intids.iter().position(|&mine| mine != 0 && mine == intid)
 }
@@ -1575,7 +1686,8 @@ static VIRTIO_BLK: IrqSpinLock<[Option<BlkDisk>; MAX_BLK_DEVICES]> =
 /// read by its two ops.
 #[cfg(dev_sd)]
 static BLK_FACTS: SyncUnsafeCell<[BlkFacts; MAX_BLK_DEVICES]> = SyncUnsafeCell::new(
-    [BlkFacts { sectors: 0, flush_after_write: false, read_only: false, discard: false }; MAX_BLK_DEVICES],
+    [BlkFacts { sectors: 0, flush_after_write: false, read_only: false, discard: false };
+        MAX_BLK_DEVICES],
 );
 
 /// Each bound disk's GIC INTID (0 = no disk at that unit), one cell a
@@ -1631,7 +1743,8 @@ fn bind_blk_inner(dt: &DeviceTree) -> port::Result<()> {
         mmio64_window(dt, node).ok_or("no 64-bit mmio window in dtb ranges")?;
 
     let mut facts =
-        [BlkFacts { sectors: 0, flush_after_write: false, read_only: false, discard: false }; MAX_BLK_DEVICES];
+        [BlkFacts { sectors: 0, flush_after_write: false, read_only: false, discard: false };
+            MAX_BLK_DEVICES];
     let mut intids = [0u32; MAX_BLK_DEVICES];
     let mut units = 0usize;
     for (n, d) in disc.iter().flatten().enumerate() {
@@ -2076,9 +2189,27 @@ pub fn virtio_blk_irq(intid: u32) {
 // ---------------------------------------------------------------------------
 
 #[cfg(dev_gpu)]
-const GPU_SCANOUT_WIDTH: u32 = 256;
+const GPU_SCANOUT_WIDTH: u32 = port::devgpu::DEFAULT_SCANOUT_WIDTH;
 #[cfg(dev_gpu)]
-const GPU_SCANOUT_HEIGHT: u32 = 256;
+const GPU_SCANOUT_HEIGHT: u32 = port::devgpu::DEFAULT_SCANOUT_HEIGHT;
+
+#[cfg(all(dev_gpu, dev_exec))]
+fn gpu_resolution_override(dt: &DeviceTree) -> Option<(u32, u32)> {
+    let args = crate::platform::bootconf::read_bootargs(dt);
+    let conf = crate::platform::bootconf::parse_bootconf_pairs(args.as_bytes()).ok()?;
+    let mut size = None;
+    for (key, value) in conf.pairs() {
+        if key == b"gpu_res" {
+            size = core::str::from_utf8(value).ok().and_then(port::devgpu::parse_scanout_size);
+        }
+    }
+    size
+}
+
+#[cfg(all(dev_gpu, not(dev_exec)))]
+fn gpu_resolution_override(_dt: &DeviceTree) -> Option<(u32, u32)> {
+    None
+}
 #[cfg(dev_gpu)]
 const GPU_REQUEST_PAGES: usize = (port::devgpu::MAX_SUBMIT_BYTES + 32).div_ceil(4096);
 /// The GPU's registers-BAR slot past the 64-bit window's base: clear of
@@ -2112,6 +2243,14 @@ impl GpuDmaPages {
         let entries = pages.iter().map(|&(pa, _)| (pa, PAGE_SIZE_4K as u32)).collect();
         GpuDmaPages { len: pages.len() * PAGE_SIZE_4K, pages, entries }
     }
+
+    fn free(self) {
+        for (pa, _) in self.pages {
+            if let Err(error) = pagealloc::deallocate_physpage(PhysAddr::new(pa)) {
+                println!("virtio-gpu: can't free scanout frame {pa:#x}: {error:?}");
+            }
+        }
+    }
 }
 
 #[cfg(dev_gpu)]
@@ -2130,9 +2269,7 @@ impl port::virtio::GpuDma for GpuDmaPages {
             let va = self.pages[page].1.start() + within;
             // SAFETY: the page is one of the bind's mapped pagealloc
             // frames; `within + n` stays inside its 4 KiB span.
-            unsafe {
-                core::ptr::copy_nonoverlapping(bytes[at..at + n].as_ptr(), va as *mut u8, n)
-            };
+            unsafe { core::ptr::copy_nonoverlapping(bytes[at..at + n].as_ptr(), va as *mut u8, n) };
             at += n;
         }
     }
@@ -2175,16 +2312,30 @@ const VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM: u32 = 1;
 #[cfg(dev_gpu)]
 struct DesktopGpu<M: RingMem> {
     inner: port::virtio::VirtioGpuBackend<M, GpuDmaPages>,
+    device: Option<Regs>,
     scanout: GpuDmaPages,
     width: u32,
     height: u32,
-    bound: bool,
+    resource: Option<u32>,
+    next_resource: u32,
+}
+
+#[cfg(dev_gpu)]
+static GPU_EVENT_REGS: IrqSpinLock<Option<Regs>> =
+    IrqSpinLock::new("virtio_gpu_events", LockRank::DevTop, None);
+
+#[cfg(dev_gpu)]
+fn gpu_display_event_pending() -> bool {
+    let node = LockNode::new();
+    let guard = GPU_EVENT_REGS.lock(&node);
+    guard.as_ref().is_some_and(virtio::display_event_pending)
 }
 
 #[cfg(dev_gpu)]
 impl<M: RingMem> DesktopGpu<M> {
     fn new(
         inner: port::virtio::VirtioGpuBackend<M, GpuDmaPages>,
+        device: Option<Regs>,
         width: u32,
         height: u32,
     ) -> port::Result<DesktopGpu<M>> {
@@ -2192,29 +2343,74 @@ impl<M: RingMem> DesktopGpu<M> {
             (width as usize * height as usize * 4).div_ceil(PAGE_SIZE_4K),
             "virtgpufb",
         )?;
-        Ok(DesktopGpu { inner, scanout: GpuDmaPages::new(pages), width, height, bound: false })
+        Ok(DesktopGpu {
+            inner,
+            device,
+            scanout: GpuDmaPages::new(pages),
+            width,
+            height,
+            resource: None,
+            next_resource: 1,
+        })
     }
 
     fn bind_scanout(&mut self) -> port::Result<()> {
-        if self.bound {
+        if self.resource.is_some() {
             return Ok(());
         }
-        let res = 1u32;
-        let create = port::devgpu::encode_resource_create_2d(
-            0,
+        let res = self.next_resource;
+        self.next_resource =
+            res.checked_add(1).ok_or("virtio-gpu: scanout resource ids exhausted")?;
+        let entries = self.scanout.entries().to_vec();
+        port::virtio::bind_scanout_resource(
+            &mut self.inner,
             res,
             VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM,
             self.width,
             self.height,
-        );
-        port::devgpu::GpuBackend::submit_control(&mut self.inner, &create)?;
-        let attach = port::devgpu::encode_resource_attach_backing(0, res, self.scanout.entries())?;
-        port::devgpu::GpuBackend::submit_control(&mut self.inner, &attach)?;
-        let rect = port::devgpu::GpuRect::new(0, 0, self.width, self.height);
-        let set = port::devgpu::encode_set_scanout(0, rect, 0, res);
-        port::devgpu::GpuBackend::submit_control(&mut self.inner, &set)?;
-        self.bound = true;
+            &entries,
+        )?;
+        self.resource = Some(res);
         Ok(())
+    }
+
+    fn resize(&mut self, force: bool) -> port::Result<Option<(u32, u32, u32)>> {
+        let query = match self.device.as_ref() {
+            Some(device) => virtio::take_display_event(device, force),
+            None => force,
+        };
+        if !query {
+            return Ok(None);
+        }
+        let modes = port::devgpu::GpuBackend::display_info(&mut self.inner)?;
+        let Some(mode) = modes.first() else {
+            return Err("virtio-gpu: empty display info response");
+        };
+        if mode.rect.width == 0 || mode.rect.height == 0 {
+            return Ok(None);
+        }
+        let (width, height) = port::devgpu::clamp_scanout_size(mode.rect.width, mode.rect.height);
+        if (width, height) == (self.width, self.height) && self.resource.is_some() {
+            return Ok(None);
+        }
+        let pages = alloc_gpu_pages(
+            (width as usize * height as usize * 4).div_ceil(PAGE_SIZE_4K),
+            "virtgpufb",
+        )?;
+        let scanout = GpuDmaPages::new(pages);
+        if let Some(old) = self.resource
+            && let Err(error) = port::virtio::retire_scanout(&mut self.inner, old)
+        {
+            scanout.free();
+            return Err(error);
+        }
+        self.resource = None;
+        let old = core::mem::replace(&mut self.scanout, scanout);
+        self.width = width;
+        self.height = height;
+        old.free();
+        self.bind_scanout()?;
+        Ok(self.resource.map(|res| (width, height, res)))
     }
 }
 
@@ -2274,7 +2470,11 @@ impl<M: RingMem> port::devgpu::GpuBackend for DesktopGpu<M> {
     }
 
     fn scanout_resource(&self) -> Option<u32> {
-        self.bound.then_some(1)
+        self.resource
+    }
+
+    fn resize_scanout(&mut self, force: bool) -> port::Result<Option<(u32, u32, u32)>> {
+        self.resize(force)
     }
 
     fn scanout_flush(&mut self, fb: &port::devdraw::Framebuffer2D) -> port::Result<()> {
@@ -2295,10 +2495,14 @@ impl<M: RingMem> port::devgpu::GpuBackend for DesktopGpu<M> {
             }
             self.scanout.write_bytes(y as usize * stride, &row);
         }
+        for page in &self.scanout.pages {
+            crate::cache::clean_invalidate_range(page.1.start(), PAGE_SIZE_4K);
+        }
         let rect = port::devgpu::GpuRect::new(0, 0, w, h);
-        let transfer = port::devgpu::encode_transfer_to_host_2d(0, 1, 0, rect);
+        let res = self.resource.ok_or("virtio-gpu: no scanout resource")?;
+        let transfer = port::devgpu::encode_transfer_to_host_2d(0, res, 0, rect);
         port::devgpu::GpuBackend::submit_control(&mut self.inner, &transfer)?;
-        let flush = port::devgpu::encode_resource_flush(0, 1, rect);
+        let flush = port::devgpu::encode_resource_flush(0, res, rect);
         port::devgpu::GpuBackend::submit_control(&mut self.inner, &flush)?;
         Ok(())
     }
@@ -2308,7 +2512,13 @@ impl<M: RingMem> port::devgpu::GpuBackend for DesktopGpu<M> {
 fn alloc_gpu_pages(n: usize, id: &str) -> port::Result<alloc::vec::Vec<(u64, VirtRange)>> {
     let mut pages = alloc::vec::Vec::with_capacity(n);
     for _ in 0..n {
-        pages.push(alloc_ring_page(id)?);
+        match alloc_ring_page(id) {
+            Ok(page) => pages.push(page),
+            Err(error) => {
+                GpuDmaPages::new(pages).free();
+                return Err(error);
+            }
+        }
     }
     Ok(pages)
 }
@@ -2385,7 +2595,10 @@ fn bind_gpu_inner(dt: &DeviceTree) -> port::Result<()> {
             return Err("virtio-gpu: registers' BAR map failed");
         }
     };
-    let _device = cap_extents_hold(&caps, bar_size)?;
+    let device_cap = cap_extents_hold(&caps, bar_size)?;
+    if device_cap.length < 8 {
+        return Err("virtio-gpu: device config is shorter than events_read/events_clear");
+    }
     println!(
         "pci: gpu caps common@{:#x}+{:#x} notify@{:#x} isr@{:#x} mult {}",
         caps.common.offset,
@@ -2395,7 +2608,8 @@ fn bind_gpu_inner(dt: &DeviceTree) -> port::Result<()> {
         caps.notify_off_multiplier
     );
 
-    let at = |off: u32, len: u32| VirtRange::with_len(regs_bar.start() + off as usize, len as usize);
+    let at =
+        |off: u32, len: u32| VirtRange::with_len(regs_bar.start() + off as usize, len as usize);
     let common = Regs { range: at(caps.common.offset, caps.common.length) };
     let notify = VolatileMem { range: at(caps.notify.offset, caps.notify.length) };
 
@@ -2445,8 +2659,9 @@ fn bind_gpu_inner(dt: &DeviceTree) -> port::Result<()> {
         avail_pa,
         used_pa,
     );
-    let notify_off = usize::from(virtio::queue_notify_off(&common, virtio::VIRTIO_GPU_QUEUE_CONTROL))
-        * caps.notify_off_multiplier as usize;
+    let notify_off =
+        usize::from(virtio::queue_notify_off(&common, virtio::VIRTIO_GPU_QUEUE_CONTROL))
+            * caps.notify_off_multiplier as usize;
     if !notify_reachable(notify_off, caps.notify.length) {
         return Err("virtio: notify offset beyond the notify capability (device fault)");
     }
@@ -2457,26 +2672,39 @@ fn bind_gpu_inner(dt: &DeviceTree) -> port::Result<()> {
         queue.qsize()
     );
 
-    let mut backend = DesktopGpu::new(
-        port::virtio::VirtioGpuBackend::new(
-            queue,
-            notify,
-            notify_off,
-            neg,
-            // The portable backend's 2D path is unused: DesktopGpu owns
-            // the scanout resource and its pages.
-            GpuDmaPages::new(alloc::vec::Vec::new()),
-            GPU_SCANOUT_WIDTH,
-            GPU_SCANOUT_HEIGHT,
-        ),
+    let event_regs = Regs { range: at(device_cap.offset, device_cap.length) };
+    let device = Some(Regs { range: event_regs.range.clone() });
+    *GPU_EVENT_REGS.lock(&LockNode::new()) = Some(event_regs);
+    let mut inner = port::virtio::VirtioGpuBackend::new(
+        queue,
+        notify,
+        notify_off,
+        neg,
+        // The portable backend's 2D path is unused: DesktopGpu owns
+        // the scanout resource and its pages.
+        GpuDmaPages::new(alloc::vec::Vec::new()),
         GPU_SCANOUT_WIDTH,
         GPU_SCANOUT_HEIGHT,
-    )?;
+    );
+    let requested = gpu_resolution_override(dt);
+    let modes = match port::devgpu::GpuBackend::display_info(&mut inner) {
+        Ok(modes) => modes,
+        Err(error) => {
+            println!("virtio-gpu: initial display info unavailable: {error}");
+            alloc::vec::Vec::new()
+        }
+    };
+    let (width, height) = port::devgpu::initial_scanout_size(&modes, requested);
+    println!(
+        "virtio-gpu: initial scanout {width}x{height} ({})",
+        if requested.is_some() { "bootargs" } else { "host/default" }
+    );
+    let mut backend = DesktopGpu::new(inner, device, width, height)?;
     match backend.bind_scanout() {
         Ok(()) => println!(
             "virtio-gpu: 2D scanout {}x{} bound (resource {})",
-            GPU_SCANOUT_WIDTH,
-            GPU_SCANOUT_HEIGHT,
+            width,
+            height,
             port::devgpu::GpuBackend::scanout_resource(&backend).unwrap_or(0)
         ),
         Err(msg) => println!("virtio-gpu: 2D scanout not bound: {msg}"),
@@ -2487,6 +2715,204 @@ fn bind_gpu_inner(dt: &DeviceTree) -> port::Result<()> {
         if negotiated.venus() { "venus" } else { "2d" }
     );
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// VirtIO-input: two polled event queues, keyboard to #c/cons and tablet to
+// #i/mouse.  No statusq is needed for the release desktop's input-only path.
+// ---------------------------------------------------------------------------
+
+#[cfg(dev_gpu)]
+struct VirtioInputState {
+    queues: port::virtio::InputQueues<VolatileMem>,
+}
+
+#[cfg(dev_gpu)]
+static VIRTIO_INPUT: IrqSpinLock<[Option<VirtioInputState>; MAX_INPUT_DEVICES]> =
+    IrqSpinLock::new("virtio_input", LockRank::InputIrq, [None, None]);
+#[cfg(dev_gpu)]
+static INPUT_KEYMAP: Lock<port::virtio::EvdevKeymap> =
+    Lock::new("input_keymap", port::virtio::EvdevKeymap::new());
+#[cfg(dev_gpu)]
+static INPUT_TABLET: Lock<port::virtio::TabletState> =
+    Lock::new("input_tablet", port::virtio::TabletState::new());
+
+#[cfg(dev_gpu)]
+fn input_bar_at(index: usize, win_base: u64, win_size: u64, bar_size: u64) -> Option<u64> {
+    if bar_size == 0 {
+        return None;
+    }
+    let at = win_base.checked_add(((64 + 16 * index) as u64) << 20)?;
+    let inside = at.checked_add(bar_size)? <= win_base.checked_add(win_size)?;
+    (inside && at % bar_size == 0).then_some(at)
+}
+
+#[cfg(dev_gpu)]
+pub fn bind_virtio_input(dt: &DeviceTree) {
+    // SAFETY: discovery publishes this cell once before this boot-context bind.
+    let found = unsafe { &*PCI_INPUT_DISCOVERY.get() };
+    let Some((devices, ecam)) = found.as_ref() else {
+        return;
+    };
+    for (index, device) in devices.iter().enumerate() {
+        let Some(device) = device else { continue };
+        if let Err(error) = bind_input_inner(dt, device, ecam, index) {
+            println!("virtio-input: device {index} bind failed: {error}");
+        }
+    }
+}
+
+#[cfg(dev_gpu)]
+fn bind_input_inner(
+    dt: &DeviceTree,
+    found: &VirtioInputDiscovery,
+    ecam: &VirtRange,
+    index: usize,
+) -> port::Result<()> {
+    let node = dt
+        .find_device_type("pci")
+        .next()
+        .or_else(|| dt.find_compatible("pci-host-ecam-generic").next())
+        .ok_or("no pci node in dtb")?;
+    let (win_base, win_size) = mmio64_window(dt, node).ok_or("no 64-bit mmio window")?;
+    let cfg = (found.dev as usize) << 15;
+    let ecam_cfg = EcamCfg { range: ecam.clone(), base: cfg };
+    let caps = virtio::Caps::parse(&ecam_cfg)?;
+    let bar = caps.common.bar as usize;
+    if bar == 0 || bar >= 6 {
+        return Err("virtio-input: capability names no usable BAR");
+    }
+    for triple in [caps.common, caps.notify, caps.isr] {
+        if triple.bar as usize != bar {
+            return Err("virtio-input: capabilities span more than one BAR");
+        }
+    }
+    if let Some(device) = caps.device
+        && device.bar as usize != bar
+    {
+        return Err("virtio-input: device capability outside the registers' BAR");
+    }
+    let bar_off = PCI_OFF_BAR0 + 4 * bar;
+    let (bar_size, _) = size_bar64(ecam, cfg, bar_off);
+    if bar_size == 0 || bar_size > (16 << 20) {
+        return Err("virtio-input: implausible BAR size");
+    }
+    let bar_pa = input_bar_at(index, win_base, win_size, bar_size)
+        .ok_or("virtio-input: no address for BAR")?;
+    let cmd = io::read_reg16(ecam, cfg + PCI_OFF_COMMAND);
+    io::write_reg16(ecam, cfg + PCI_OFF_COMMAND, cmd & !PCI_COMMAND_MEMORY);
+    io::write_reg(ecam, cfg + bar_off, bar_pa as u32);
+    io::write_reg(ecam, cfg + bar_off + 4, (bar_pa >> 32) as u32);
+    io::write_reg16(ecam, cfg + PCI_OFF_COMMAND, cmd | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    let bar_phys = PhysRange::with_pa_len(PhysAddr::new(bar_pa), bar_size as usize);
+    let regs_bar = map_device_register("virtinputbar", bar_phys, vm::PageSize::Page4K)
+        .map_err(|_| "virtio-input: BAR map failed")?;
+    let _device = cap_extents_hold(&caps, bar_size)?;
+    let at =
+        |off: u32, len: u32| VirtRange::with_len(regs_bar.start() + off as usize, len as usize);
+    let common = Regs { range: at(caps.common.offset, caps.common.length) };
+    let notify = VolatileMem { range: at(caps.notify.offset, caps.notify.length) };
+    let negotiated = virtio::negotiate_input(&common)?;
+    let neg = (u64::from(negotiated.hi) << 32) | u64::from(negotiated.lo);
+    let qsize = virtio::queue_size(&common, virtio::VIRTIO_INPUT_QUEUE_EVENT);
+    if qsize == 0 {
+        return Err("virtio-input: event queue absent");
+    }
+    let (desc_pa, desc_vr) = alloc_ring_page("virtinputdesc")?;
+    let (avail_pa, avail_vr) = alloc_ring_page("virtinputavail")?;
+    let (used_pa, used_vr) = alloc_ring_page("virtinputused")?;
+    let event = port::virtio::InputQueue::new(
+        VolatileMem { range: desc_vr },
+        VolatileMem { range: avail_vr },
+        VolatileMem { range: used_vr },
+        qsize,
+    )?;
+    let mut buffers = alloc::vec::Vec::with_capacity(usize::from(qsize));
+    for _ in 0..qsize {
+        let (pa, vr) = alloc_ring_page("virtinputevent")?;
+        buffers.push((VolatileMem { range: vr }, pa));
+    }
+    virtio::set_queue_addresses(
+        &common,
+        virtio::VIRTIO_INPUT_QUEUE_EVENT,
+        desc_pa,
+        avail_pa,
+        used_pa,
+    );
+    let notify_off =
+        usize::from(virtio::queue_notify_off(&common, virtio::VIRTIO_INPUT_QUEUE_EVENT))
+            * caps.notify_off_multiplier as usize;
+    if !notify_reachable(notify_off, caps.notify.length) {
+        return Err("virtio-input: notify offset beyond capability");
+    }
+    virtio::enable_queue(&common, virtio::VIRTIO_INPUT_QUEUE_EVENT);
+    virtio::set_driver_ok(&common);
+    let mut queues = port::virtio::InputQueues::new(event, buffers, notify, notify_off)?;
+    queues.post_all()?;
+    let node = LockNode::new();
+    VIRTIO_INPUT.lock(&node)[index] = Some(VirtioInputState { queues });
+    println!(
+        "virtio-input: {} at 00:{:02x}.0 eventq {} entries up features {neg:#x}",
+        if index == 0 { "keyboard" } else { "tablet" },
+        found.dev,
+        qsize
+    );
+    if index == 1 {
+        port::devdraw::set_mouse_poll_hook(poll_virtio_tablet);
+    }
+    Ok(())
+}
+
+#[cfg(dev_gpu)]
+pub fn virtio_input_read_cons(out: &mut [u8]) -> usize {
+    let node = LockNode::new();
+    let mut keymap = INPUT_KEYMAP.lock(&node);
+    let mut guard = VIRTIO_INPUT.lock(&node);
+    let Some(input) = guard[0].as_mut() else { return 0 };
+    let mut used = 0;
+    while used < out.len() {
+        let event = match input.queues.poll() {
+            Ok(Some(event)) => event,
+            Ok(None) => break,
+            Err(error) => {
+                iprintln!("virtio-input: poll failed: {error}");
+                break;
+            }
+        };
+        let Some(ch) = keymap.map(event) else { continue };
+        let mut encoded = [0u8; 4];
+        let bytes = ch.encode_utf8(&mut encoded).as_bytes();
+        if used + bytes.len() > out.len() {
+            break;
+        }
+        out[used..used + bytes.len()].copy_from_slice(bytes);
+        used += bytes.len();
+    }
+    used
+}
+
+#[cfg(dev_gpu)]
+pub fn poll_virtio_tablet() {
+    let node = LockNode::new();
+    let mut tablet = INPUT_TABLET.lock(&node);
+    let mut guard = VIRTIO_INPUT.lock(&node);
+    let Some(input) = guard[1].as_mut() else { return };
+    let (width, height) = port::devdraw::live_screen_size();
+    while let Ok(Some(event)) = input.queues.poll() {
+        if tablet.apply(event, width, height) {
+            port::devdraw::push_mouse(tablet.x, tablet.y, tablet.buttons);
+        }
+    }
+}
+
+#[cfg(dev_gpu)]
+pub fn virtio_input_pending() -> bool {
+    let input_pending = {
+        let node = LockNode::new();
+        let guard = VIRTIO_INPUT.lock(&node);
+        guard.iter().flatten().any(|input| input.queues.pending())
+    };
+    input_pending || gpu_display_event_pending()
 }
 
 // ---------------------------------------------------------------------------
@@ -2616,7 +3042,10 @@ fn bind_console_inner(dt: &DeviceTree) -> port::Result<()> {
     }
     println!(
         "pci: vport caps common@{:#x}+{:#x} notify@{:#x} isr@{:#x} mult {}",
-        caps.common.offset, caps.common.length, caps.notify.offset, caps.isr.offset,
+        caps.common.offset,
+        caps.common.length,
+        caps.notify.offset,
+        caps.isr.offset,
         caps.notify_off_multiplier
     );
 
@@ -2639,11 +3068,8 @@ fn bind_console_inner(dt: &DeviceTree) -> port::Result<()> {
     );
     let devcfg = Regs { range: at(device.offset, device.length) };
     let (cols, rows, raw_max) = virtio::console_read_config(&devcfg);
-    let max_ports = if multiport {
-        raw_max.clamp(1, port::devvirtioport::MAX_VIRTIO_PORTS as u32)
-    } else {
-        1
-    };
+    let max_ports =
+        if multiport { raw_max.clamp(1, port::devvirtioport::MAX_VIRTIO_PORTS as u32) } else { 1 };
 
     let (control_rx, control_tx) = if multiport {
         let (rx, _) = bring_up_console_queue(
@@ -2780,7 +3206,13 @@ fn bring_up_sound_control(
         port::virtio::SOUND_CONTROL_BUF,
         qsize,
     )?;
-    virtio::set_queue_addresses(common, virtio::VIRTIO_SND_QUEUE_CONTROL, desc_pa, avail_pa, used_pa);
+    virtio::set_queue_addresses(
+        common,
+        virtio::VIRTIO_SND_QUEUE_CONTROL,
+        desc_pa,
+        avail_pa,
+        used_pa,
+    );
     virtio::enable_queue(common, virtio::VIRTIO_SND_QUEUE_CONTROL);
     Ok((queue, notify_off))
 }
@@ -2925,7 +3357,10 @@ fn bind_sound_inner(dt: &DeviceTree) -> port::Result<()> {
     }
     println!(
         "pci: audio caps common@{:#x}+{:#x} notify@{:#x} isr@{:#x} mult {}",
-        caps.common.offset, caps.common.length, caps.notify.offset, caps.isr.offset,
+        caps.common.offset,
+        caps.common.length,
+        caps.notify.offset,
+        caps.isr.offset,
         caps.notify_off_multiplier
     );
 
@@ -2952,10 +3387,8 @@ fn bind_sound_inner(dt: &DeviceTree) -> port::Result<()> {
 
     let (control, control_notify_off) = bring_up_sound_control(&common, &caps)?;
     let events = bring_up_sound_events(&common, &caps)?;
-    let (tx, _) =
-        bring_up_sound_pcm(&common, &caps, virtio::VIRTIO_SND_QUEUE_TX, virtio::Dir::Tx)?;
-    let (rx, _) =
-        bring_up_sound_pcm(&common, &caps, virtio::VIRTIO_SND_QUEUE_RX, virtio::Dir::Rx)?;
+    let (tx, _) = bring_up_sound_pcm(&common, &caps, virtio::VIRTIO_SND_QUEUE_TX, virtio::Dir::Tx)?;
+    let (rx, _) = bring_up_sound_pcm(&common, &caps, virtio::VIRTIO_SND_QUEUE_RX, virtio::Dir::Rx)?;
     virtio::set_driver_ok(&common);
 
     let mut queues = port::virtio::SoundQueues::new(
