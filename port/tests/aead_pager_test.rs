@@ -26,11 +26,17 @@ use ds::aead_pager::{
     PAGE_SIZE,
 };
 use port::chan::msg::{self, Msg};
-use port::chan::transport::{RekeyIncoming, SessionExchange, Superseded, TransportConfig};
+use port::chan::tlv::Exts;
+use port::chan::transport::{
+    RekeyIncoming, Role, Session, SessionExchange, Superseded, TransportConfig,
+};
 use port::chan::wire::{self, Unverified};
 use port::chan::NOTAG;
+use port::devmnt::{ClientBootstrapDriver, FactotumRpcChan, MntAuthError, on_peer_rekey_marker};
+use port::exportfs::{DialectDecision, ExportSession, ExportVfs, ServerBootstrapDriver, SimpleVfs};
 use port::pager_bridge::{
-    ArchFaultCommit, IngressFrameSink, SessionPageMaterializer, stage_verified_bulk,
+    ArchFaultCommit, BulkPagePager, BulkPageSegment, IngressFrameSink, SealedSegmentPager,
+    SessionPageMaterializer, register_segment, stage_verified_bulk, unregister_process,
 };
 
 use common::aead_link::{
@@ -408,4 +414,440 @@ fn aead_pager_rekey_marker_drains_retiring_generation_frames() {
         "generation 0's RX keys are scrubbed after the drain"
     );
     assert_eq!(client.session.generation(), 1, "the client cut over to generation 1");
+}
+
+// ---------------------------------------------------------------------------
+// Pin 8 follow-up: exportfs BulkPage Rread -> sealed exec staging -> fault
+// ---------------------------------------------------------------------------
+
+/// The server-side factotum seam the exportfs bootstrap driver asks for.
+struct ExportFactotum;
+
+impl FactotumRpcChan for ExportFactotum {
+    fn rpc(&mut self, _request: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
+        Ok(b"server exchange bytes".to_vec())
+    }
+    fn session_secret(&mut self) -> core::result::Result<Key, MntAuthError> {
+        Ok(Key::from_bytes(SECRET))
+    }
+}
+
+fn framed(typ: u8, tag: u16, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(7 + body.len());
+    out.extend_from_slice(&((7 + body.len()) as u32).to_le_bytes());
+    out.push(typ);
+    out.extend_from_slice(&tag.to_le_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn encoded(message: &Msg) -> Vec<u8> {
+    let mut out = Vec::new();
+    msg::encode_body(message, &mut out).expect("the message encodes");
+    out
+}
+
+/// Establish the exportfs/client sealed session with a small re-key threshold.
+fn exportfs_sessions() -> (ExportSession, Session) {
+    let config = TransportConfig {
+        msize: 128 * 1024,
+        rekey_after_packets: 8,
+        ..TransportConfig::default()
+    };
+    let mut server = ServerBootstrapDriver::new(7, config);
+    let mut factotum = ExportFactotum;
+    let mut client = ClientBootstrapDriver::new(Role::Client, config);
+
+    let tversion = framed(
+        wire::TVERSION,
+        NOTAG,
+        &encoded(&Msg::Tversion { msize: 8192, version: port::chan::VERSION_AEAD.to_vec() }),
+    );
+    client.absorb(&tversion);
+    let (rversion, _, decision) = server
+        .on_plain_frame(&tversion, &mut factotum)
+        .expect("the server answers Tversion");
+    assert!(matches!(decision, Some(DialectDecision::NativeAead { .. })));
+    client.absorb(&rversion);
+
+    let tauth = framed(
+        wire::TAUTH,
+        1,
+        &encoded(&Msg::Tauth { afid: 7, uname: b"glenda".to_vec(), aname: Vec::new() }),
+    );
+    client.absorb(&tauth);
+    let (rauth, _, _) = server.on_plain_frame(&tauth, &mut factotum).expect("Rauth");
+    client.absorb(&rauth);
+
+    let twrite = framed(
+        wire::TWRITE,
+        2,
+        &encoded(&Msg::Twrite { fid: 7, offset: 0, data: b"client exchange bytes".to_vec() }),
+    );
+    client.absorb(&twrite);
+    let (rwrite, _, _) = server.on_plain_frame(&twrite, &mut factotum).expect("Rwrite");
+    client.absorb(&rwrite);
+
+    let tread = framed(wire::TREAD, 3, &encoded(&Msg::Tread { fid: 7, offset: 0, count: 512 }));
+    client.absorb(&tread);
+    let (rread, session, _) = server.on_plain_frame(&tread, &mut factotum).expect("Rread");
+    client.absorb(&rread);
+    let session = *session.expect("the final Tread finishes the session");
+    let secret = factotum.session_secret().expect("the factotum secret");
+    let client_session = client.finish(secret);
+    (session, client_session)
+}
+
+/// One ordinary (Control-lane) request/reply pair through exportfs.
+fn exportfs_rpc(
+    client: &mut Session,
+    server: &mut ExportSession,
+    vfs: &mut SimpleVfs,
+    typ: u8,
+    tag: u16,
+    message: &Msg,
+) -> Msg {
+    let mut packet = client
+        .seal(typ, tag, [0u8; 8], &Exts::default(), &encoded(message), 0)
+        .expect("the client seals");
+    let replies = server
+        .handle_packet(&mut packet, vfs, 0, &mut ExportFactotum)
+        .expect("the server handles");
+    let mut reply = replies.into_iter().next().expect("the server replies");
+    let verified = client
+        .open(Unverified::new(&mut reply, 8192).expect("the reply frames"), 0)
+        .expect("the client opens the reply");
+    msg::decode_body(verified.header().typ, verified.body()).expect("the reply decodes")
+}
+
+/// One page-aligned `Tread` reply, asserted to be sealed on BulkPage.
+fn exportfs_bulk_read(
+    client: &mut Session,
+    server: &mut ExportSession,
+    vfs: &mut SimpleVfs,
+    fid: u32,
+    tag: u16,
+    offset: u64,
+) -> Vec<u8> {
+    let mut packet = client
+        .seal(
+            wire::TREAD,
+            tag,
+            [0u8; 8],
+            &Exts::default(),
+            &encoded(&Msg::Tread { fid, offset, count: PAGE_SIZE as u32 }),
+            0,
+        )
+        .expect("the client seals the bulk Tread");
+    let replies = server
+        .handle_packet(&mut packet, vfs, 0, &mut ExportFactotum)
+        .expect("the server handles the bulk Tread");
+    let reply = replies.into_iter().next().expect("the server replies");
+    assert_eq!(reply[4], wire::RREAD);
+    assert!(
+        wire::FrameFlags::is_page_aligned(reply[7]),
+        "the exportfs Rread is PAGE_ALIGNED"
+    );
+    reply
+}
+
+/// A frame pool that grows on allocation and counts decrypts/commit calls.
+#[derive(Clone)]
+struct SharedFramePool {
+    frames: Arc<std::sync::Mutex<Vec<[u8; PAGE_SIZE]>>>,
+    decrypts: Arc<AtomicUsize>,
+    freed: Arc<AtomicUsize>,
+}
+
+impl SharedFramePool {
+    fn new() -> Self {
+        Self {
+            frames: Arc::new(std::sync::Mutex::new(Vec::new())),
+            decrypts: Arc::new(AtomicUsize::new(0)),
+            freed: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn frame(&self, pfn: u32) -> [u8; PAGE_SIZE] {
+        self.frames.lock().expect("pool")[pfn as usize]
+    }
+
+    fn decrypts(&self) -> usize {
+        self.decrypts.load(Ordering::SeqCst)
+    }
+
+    fn freed_count(&self) -> usize {
+        self.freed.load(Ordering::SeqCst)
+    }
+}
+
+impl IngressFrameSink for SharedFramePool {
+    fn write_cipher_frame(&self, cipher_pfn: u32, page: &[u8; PAGE_SIZE]) {
+        self.frames.lock().expect("pool")[cipher_pfn as usize].copy_from_slice(page);
+    }
+}
+
+impl ArchFaultCommit for SharedFramePool {
+    fn read_cipher_frame(&self, cipher_pfn: u32, out_4k: &mut [u8; PAGE_SIZE]) {
+        *out_4k = self.frame(cipher_pfn);
+    }
+
+    fn write_cipher_frame(&self, cipher_pfn: u32, page: &[u8; PAGE_SIZE]) {
+        <Self as IngressFrameSink>::write_cipher_frame(self, cipher_pfn, page);
+    }
+
+    fn commit_dual_path_and_scrub(
+        &self,
+        dst_pfn: u32,
+        plain_4k: &[u8; PAGE_SIZE],
+        _hot_cache_line: usize,
+    ) {
+        self.decrypts.fetch_add(1, Ordering::SeqCst);
+        self.frames.lock().expect("pool")[dst_pfn as usize].copy_from_slice(plain_4k);
+    }
+
+    fn alloc_cipher_frame(&self) -> Option<u32> {
+        let mut frames = self.frames.lock().expect("pool");
+        let pfn = frames.len() as u32;
+        frames.push([0u8; PAGE_SIZE]);
+        Some(pfn)
+    }
+
+    fn free_cipher_frame(&self, _cipher_pfn: u32) {
+        self.freed.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Drive one client-initiated exchange on a raw `Session` pair.
+fn drive_session_exchange(
+    client: &mut Session,
+    server: &mut Session,
+    ce: &mut dyn SessionExchange,
+    se: &mut dyn SessionExchange,
+    now: u64,
+) {
+    let started = client.rekey_step(ce, None, now).expect("the client starts");
+    assert_eq!(started.len(), 1, "the client sends Tauth sealed");
+    let mut packet = started.into_iter().next().unwrap();
+    let msg = server
+        .receive(&mut packet, now)
+        .map(|verified| msg::decode_body(verified.header().typ, verified.body()).unwrap())
+        .expect("the server opens the sealed Tauth");
+    assert!(matches!(msg, Msg::Tauth { .. }));
+    let rauth = server.rekey_step(se, Some(RekeyIncoming { tag: NOTAG, message: &msg }), now);
+    let rauth = rauth.expect("the server answers Rauth");
+    assert_eq!(rauth.len(), 1);
+    let mut packet = rauth.into_iter().next().unwrap();
+    let msg = client
+        .receive(&mut packet, now)
+        .map(|verified| msg::decode_body(verified.header().typ, verified.body()).unwrap())
+        .expect("the client opens Rauth");
+    assert!(matches!(msg, Msg::Rauth { .. }));
+
+    let twrite = client
+        .rekey_step(ce, Some(RekeyIncoming { tag: NOTAG, message: &msg }), now)
+        .expect("the client sends Twrite");
+    assert_eq!(twrite.len(), 1);
+    let mut packet = twrite.into_iter().next().unwrap();
+    let msg = server
+        .receive(&mut packet, now)
+        .map(|verified| msg::decode_body(verified.header().typ, verified.body()).unwrap())
+        .expect("the server opens Twrite");
+    assert!(matches!(msg, Msg::Twrite { .. }));
+
+    let rwrite = server
+        .rekey_step(se, Some(RekeyIncoming { tag: NOTAG, message: &msg }), now)
+        .expect("the server answers Rwrite");
+    let mut packet = rwrite.into_iter().next().unwrap();
+    let msg = client
+        .receive(&mut packet, now)
+        .map(|verified| msg::decode_body(verified.header().typ, verified.body()).unwrap())
+        .expect("the client opens Rwrite");
+    assert!(matches!(msg, Msg::Rwrite { .. }));
+
+    let tread = client
+        .rekey_step(ce, Some(RekeyIncoming { tag: NOTAG, message: &msg }), now)
+        .expect("the client sends Tread");
+    let mut packet = tread.into_iter().next().unwrap();
+    let msg = server
+        .receive(&mut packet, now)
+        .map(|verified| msg::decode_body(verified.header().typ, verified.body()).unwrap())
+        .expect("the server opens Tread");
+    assert!(matches!(msg, Msg::Tread { .. }));
+
+    let rread = server
+        .rekey_step(se, Some(RekeyIncoming { tag: NOTAG, message: &msg }), now)
+        .expect("the server answers Rread");
+    let mut packet = rread.into_iter().next().unwrap();
+    let msg = client
+        .receive(&mut packet, now)
+        .map(|verified| msg::decode_body(verified.header().typ, verified.body()).unwrap())
+        .expect("the client opens Rread");
+    assert!(matches!(msg, Msg::Rread { .. }));
+
+    let done = client
+        .rekey_step(ce, Some(RekeyIncoming { tag: NOTAG, message: &msg }), now)
+        .expect("the client derives generation 1");
+    assert!(done.is_empty(), "deriving keys sends nothing by itself");
+}
+
+#[test]
+fn aead_exportfs_bulkpage_rread_stages_sealed_and_fault_decrypts() {
+    const VA: usize = 0x40_0000;
+    const PID: u64 = 77;
+
+    let (mut server, mut client) = exportfs_sessions();
+    let mut vfs = SimpleVfs::new();
+    let original: Vec<[u8; PAGE_SIZE]> = (0..2).map(page_fill).collect();
+    let file = vfs.add_file(b"rhello", &original.concat());
+    let root = vfs.root_qid();
+
+    let attach = exportfs_rpc(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TATTACH,
+        1,
+        &Msg::Tattach { fid: 1, afid: 0, uname: b"glenda".to_vec(), aname: Vec::new() },
+    );
+    assert_eq!(attach, Msg::Rattach { qid: root });
+    let walk = exportfs_rpc(
+        &mut client,
+        &mut server,
+        &mut vfs,
+        wire::TWALK,
+        2,
+        &Msg::Twalk { fid: 1, newfid: 2, wname: vec![b"rhello".to_vec()] },
+    );
+    assert_eq!(walk, Msg::Rwalk { wqid: vec![file] });
+
+    // The first page arrives as a page-aligned BulkPage frame; nothing on RX
+    // decrypts it, and the ciphertext differs from the file's plaintext.
+    let mut reply = exportfs_bulk_read(&mut client, &mut server, &mut vfs, 2, 3, 0);
+    let verified = client
+        .open_lane(
+            MeshLane::BulkPage,
+            Unverified::new(&mut reply, 8192).expect("the bulk reply frames"),
+            0,
+            false,
+        )
+        .expect("the exportfs Rread is sealed on MeshLane::BulkPage");
+    assert_eq!(verified.body().len(), 4 + PAGE_SIZE, "count plus one sealed page");
+    let ciphertext = verified.body().to_vec();
+    assert_ne!(&ciphertext[4..], &original[0][..], "the page is ciphertext on RX");
+
+    let pool = SharedFramePool::new();
+    let backing = Arc::new(AeadBackingTable::<2>::new());
+    let pager = Arc::new(SealedSegmentPager::<2, SharedFramePool>::new(
+        MOUNT_ID,
+        VA,
+        0,
+        Arc::clone(&backing),
+        client.generation(),
+        client.recv_keys_snapshot(),
+        Arc::new(pool.clone()),
+        true,
+    ));
+    let staged = pager
+        .stage_bulk(&client, &verified, &ciphertext, 0)
+        .expect("the verified ciphertext stages");
+    assert_eq!(staged.pages, 1);
+    assert_eq!(staged.data_len(), PAGE_SIZE as u32);
+    assert_eq!(backing.sealed_count(MOUNT_ID, 0), 1, "one sealed frame");
+    assert_eq!(pool.decrypts(), 0, "staging decrypts no page");
+    let cipher_pfn = backing.sealed_ticket(0).expect("sealed").cipher_pfn;
+    assert_ne!(pool.frame(cipher_pfn), original[0], "the staged frame stays ciphertext");
+
+    // Only the first fault materializes the page.
+    let first = pager.resolve(VA + 3, 99).expect("the first fault resolves");
+    let plain_pfn = match first {
+        FaultResolution::Materialized { plain_pfn }
+        | FaultResolution::AlreadyResident { plain_pfn } => plain_pfn,
+    };
+    pager.note_mapped(VA + 3);
+    assert_eq!(pool.frame(plain_pfn), original[0], "the fault decrypts the exact bytes");
+    assert_eq!(pool.decrypts(), 1, "one decrypt for the first fault");
+    let again = pager.resolve(VA + 0x40, 100).expect("a resident fault");
+    assert!(matches!(again, FaultResolution::AlreadyResident { .. }));
+    assert_eq!(pool.decrypts(), 1, "a resident page never re-decrypts");
+
+    // The second page arrives sealed and is staged but never faulted.
+    let mut reply = exportfs_bulk_read(&mut client, &mut server, &mut vfs, 2, 4, PAGE_SIZE as u64);
+    let verified = client
+        .open_lane(
+            MeshLane::BulkPage,
+            Unverified::new(&mut reply, 8192).expect("the bulk reply frames"),
+            0,
+            false,
+        )
+        .expect("the second exportfs Rread is sealed on BulkPage");
+    let staged = pager
+        .stage_bulk(&client, &verified, verified.body(), 1)
+        .expect("the second page stages");
+    assert_eq!(staged.pages, 1);
+    assert_eq!(backing.sealed_count(MOUNT_ID, 0), 1);
+
+    assert!(register_segment(BulkPageSegment {
+        pid: PID,
+        va_start: VA,
+        va_end: VA + 2 * PAGE_SIZE,
+        pager: pager.clone(),
+        mount_id: MOUNT_ID,
+    }));
+    assert!(port::pager_bridge::pager_for(PID, VA + PAGE_SIZE).is_some());
+
+    // Cross the client's eight-packet threshold, then run the exchange.  The
+    // server's in-band marker retires generation 0 and the mount drain
+    // materializes the unfaulted second page before the keys are scrubbed.
+    for i in 0..6u16 {
+        let msg = exportfs_rpc(
+            &mut client,
+            &mut server,
+            &mut vfs,
+            wire::TCLUNK,
+            100 + i,
+            &Msg::Tclunk { fid: 100 + i as u32 },
+        );
+        assert!(matches!(msg, Msg::Rclunk));
+    }
+    assert!(client.rekey_due(), "eight client packets make a re-key due");
+    let mut ce = TestExchange::with_payload(vec![Key::from_bytes([0x22; 32])], b"next-client".to_vec());
+    let mut se = TestExchange::with_payload(vec![Key::from_bytes([0x22; 32])], b"next-server".to_vec());
+    drive_session_exchange(&mut client, &mut server.session_mut(), &mut ce, &mut se, 0);
+    let marker = server
+        .session_mut()
+        .rekey_step(&mut se, None, 0)
+        .expect("the server sends its marker");
+    assert_eq!(marker.len(), 1);
+    let mut packet = marker.into_iter().next().unwrap();
+    let msg = client
+        .receive(&mut packet, 0)
+        .map(|verified| msg::decode_body(verified.header().typ, verified.body()).unwrap())
+        .expect("the client opens the marker");
+    assert!(matches!(msg, Msg::Rrekey { kind: msg::REKEY_MARKER, .. }));
+    let _replies = on_peer_rekey_marker(
+        &mut client,
+        MOUNT_ID,
+        &mut ce,
+        RekeyIncoming { tag: NOTAG, message: &msg },
+        0,
+    )
+    .expect("the marker cutover drains before the scrub");
+    assert_eq!(pool.decrypts(), 2, "the drain materializes the unfaulted page");
+    let drained_pfn = backing.resident_pfn(1).expect("the drained page is resident");
+    assert_eq!(pool.frame(drained_pfn), original[1], "the drained page is exact");
+    assert_eq!(backing.sealed_count(MOUNT_ID, 0), 0, "no gen-0 frame stays sealed");
+    assert_eq!(
+        client.superseded_keys(Direction::ServerToClient),
+        Superseded::Zeroized,
+        "generation 0's RX keys are scrubbed after the drain"
+    );
+    assert_eq!(client.generation(), 1);
+
+    assert_eq!(unregister_process(PID), 1);
+    assert!(port::pager_bridge::pager_for(PID, VA).is_none());
+
+    // Dropping the last pager reference releases the one still-owned frame.
+    drop(pager);
+    assert_eq!(pool.freed_count(), 1, "no sealed frame leaks at process exit");
 }

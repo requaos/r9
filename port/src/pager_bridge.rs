@@ -25,9 +25,9 @@ use alloc::vec::Vec;
 
 use crypto::lane::{LaneKeys, MeshLane};
 use ds::aead_pager::{
-    AeadBackingTable, PagerFaultError, SealedFrameMaterializer, SealedPageTicket, PAGE_SIZE,
+    PagerFaultError, SealedFrameMaterializer, SealedPageTicket, PAGE_SIZE,
 };
-pub use ds::aead_pager::FaultResolution;
+pub use ds::aead_pager::{AeadBackingTable, FaultResolution};
 
 use crate::chan::msg;
 use crate::chan::transport::Session;
@@ -66,6 +66,16 @@ pub trait ArchFaultCommit: Send + Sync {
         plain_4k: &[u8; PAGE_SIZE],
         hot_cache_line: usize,
     );
+
+    /// Reserve one 4 KiB frame to hold a sealed exec page (the default
+    /// refuses: a copying ingress path supplies frames through its sink).
+    fn alloc_cipher_frame(&self) -> Option<u32> {
+        None
+    }
+
+    /// Return a frame reserved by [`Self::alloc_cipher_frame`] whose page was
+    /// never faulted.
+    fn free_cipher_frame(&self, _cipher_pfn: u32) {}
 }
 
 /// The ingress destination for verified ciphertext pages.
@@ -230,6 +240,23 @@ pub trait BulkPagePager: Send + Sync {
 
     /// Install the next generation's RX keys after a cutover.
     fn install_keys(&self, generation: u32, keys: [LaneKeys; MeshLane::COUNT]);
+
+    /// Stage one verified page-aligned `BulkPage` packet into this pager
+    /// without decrypting its pages (the exec ingress path).  The default
+    /// refuses; a segment pager over real frames implements it.
+    fn stage_bulk(
+        &self,
+        _session: &Session,
+        _verified: &Verified<'_>,
+        _ciphertext: &[u8],
+        _first_vpage: usize,
+    ) -> crate::Result<StagedBulk> {
+        Err("pager_bridge: this pager does not stage wire pages")
+    }
+
+    /// Note that `fault_va`'s materialized frame is now owned by a user
+    /// mapping, so process teardown must not free it twice.
+    fn note_mapped(&self, _fault_va: usize) {}
 }
 
 /// A `BulkPageSegment` pager over an [`AeadBackingTable`](AeadBackingTable).
@@ -240,10 +267,16 @@ pub struct SealedSegmentPager<const PAGES: usize, A: ArchFaultCommit> {
     backing: Arc<AeadBackingTable<PAGES>>,
     keys: Lock<Option<([LaneKeys; MeshLane::COUNT], u32)>>,
     arch: Arc<A>,
+    /// Materialize a fault over the frame that holds the ciphertext (the
+    /// exec path owns one frame per staged page).
+    in_place: bool,
+    /// Pages whose materialized frame a user mapping now owns.
+    mapped: Vec<core::sync::atomic::AtomicBool>,
 }
 
 impl<const PAGES: usize, A: ArchFaultCommit> SealedSegmentPager<PAGES, A> {
     /// Build a pager for `[va_start, va_start + PAGES * 4 KiB)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         mount_id: u16,
         va_start: usize,
@@ -252,6 +285,7 @@ impl<const PAGES: usize, A: ArchFaultCommit> SealedSegmentPager<PAGES, A> {
         generation: u32,
         keys: [LaneKeys; MeshLane::COUNT],
         arch: Arc<A>,
+        in_place: bool,
     ) -> Self {
         Self {
             mount_id,
@@ -260,6 +294,8 @@ impl<const PAGES: usize, A: ArchFaultCommit> SealedSegmentPager<PAGES, A> {
             backing,
             keys: Lock::new("pager_bridge.keys", Some((keys, generation))),
             arch,
+            in_place,
+            mapped: (0..PAGES).map(|_| core::sync::atomic::AtomicBool::new(false)).collect(),
         }
     }
 
@@ -278,7 +314,9 @@ impl<const PAGES: usize, A: ArchFaultCommit> SealedSegmentPager<PAGES, A> {
     }
 }
 
-impl<const PAGES: usize, A: ArchFaultCommit> BulkPagePager for SealedSegmentPager<PAGES, A> {
+impl<const PAGES: usize, A: ArchFaultCommit + IngressFrameSink> BulkPagePager
+    for SealedSegmentPager<PAGES, A>
+{
     fn resolve(&self, fault_va: usize, dst_pfn: u32) -> Result<FaultResolution, PagerFaultError> {
         if fault_va < self.va_start || fault_va >= self.va_start + PAGES * PAGE_SIZE {
             return Err(PagerFaultError::UnmappedSlot);
@@ -300,7 +338,11 @@ impl<const PAGES: usize, A: ArchFaultCommit> BulkPagePager for SealedSegmentPage
             arch: &*self.arch,
         };
         let vpage = self.base_vpage_idx + (fault_va - self.va_start) / PAGE_SIZE;
-        self.backing.resolve_page_fault(vpage, fault_va, dst_pfn, &materializer)
+        if self.in_place {
+            self.backing.resolve_page_fault_in_place(vpage, fault_va, &materializer)
+        } else {
+            self.backing.resolve_page_fault(vpage, fault_va, dst_pfn, &materializer)
+        }
     }
 
     fn drain_generation(
@@ -321,10 +363,118 @@ impl<const PAGES: usize, A: ArchFaultCommit> BulkPagePager for SealedSegmentPage
         let node = crate::mcslock::LockNode::new();
         *self.keys.lock(&node) = Some((keys, generation));
     }
+
+    fn stage_bulk(
+        &self,
+        session: &Session,
+        verified: &Verified<'_>,
+        ciphertext: &[u8],
+        first_vpage: usize,
+    ) -> crate::Result<StagedBulk> {
+        if verified.header().typ != wire::RREAD
+            || ciphertext.len() < 4
+            || !(ciphertext.len() - 4).is_multiple_of(PAGE_SIZE)
+        {
+            return Err("pager_bridge: staging wants a page-aligned Rread");
+        }
+        let pages = (ciphertext.len() - 4) / PAGE_SIZE;
+        if pages == 0 {
+            return Err("pager_bridge: staging wants at least one page");
+        }
+        let mut pfns = Vec::with_capacity(pages);
+        for _ in 0..pages {
+            let Some(pfn) = self.arch.alloc_cipher_frame() else {
+                for pfn in &pfns {
+                    self.arch.free_cipher_frame(*pfn);
+                }
+                return Err("pager_bridge: no frame for a sealed exec page");
+            };
+            pfns.push(pfn);
+        }
+        match stage_verified_bulk::<PAGES, A>(
+            session,
+            self.mount_id,
+            verified,
+            ciphertext,
+            &pfns,
+            first_vpage,
+            &*self.arch,
+            &self.backing,
+        ) {
+            Ok(staged) => Ok(staged),
+            Err(e) => {
+                let staged: Vec<u32> = (0..pages)
+                    .filter_map(|i| {
+                        self.backing.sealed_ticket(first_vpage + i).map(|t| t.cipher_pfn)
+                    })
+                    .collect();
+                for pfn in pfns {
+                    if !staged.contains(&pfn) {
+                        self.arch.free_cipher_frame(pfn);
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn note_mapped(&self, fault_va: usize) {
+        if fault_va < self.va_start {
+            return;
+        }
+        let vpage = (fault_va - self.va_start) / PAGE_SIZE;
+        if let Some(slot) = self.mapped.get(vpage) {
+            slot.store(true, core::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+impl<const PAGES: usize, A: ArchFaultCommit> Drop for SealedSegmentPager<PAGES, A> {
+    fn drop(&mut self) {
+        for (i, slot) in self.mapped.iter().enumerate() {
+            if slot.load(core::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
+            if let Some(pfn) = self.backing.slot_pfn(i) {
+                self.arch.free_cipher_frame(pfn);
+            }
+        }
+    }
+}
+
+/// One installed exec page: its user VA and the pager that owns its frame.
+#[derive(Clone)]
+pub struct SealedImagePage {
+    /// The page's user virtual address (4 KiB aligned).
+    pub va: usize,
+    /// The pager that stages and resolves it.
+    pub pager: Arc<dyn BulkPagePager>,
+    /// The mount the frame's keys belong to.
+    pub mount_id: u16,
 }
 
 /// The installed BulkPage segments, keyed by `(pid, va_start)`.
 static SEGMENTS: Lock<Vec<BulkPageSegment>> = Lock::new("pager_bridge.segments", Vec::new());
+
+/// The pids whose first BulkPage fault already printed its marker.
+static FAULTED: Lock<Vec<u64>> = Lock::new("pager_bridge.faulted", Vec::new());
+
+/// Record the first lazy fault of `pid`; true exactly once per process.
+pub fn first_bulkpage_fault(pid: u64) -> bool {
+    let node = crate::mcslock::LockNode::new();
+    let mut faulted = FAULTED.lock(&node);
+    if faulted.contains(&pid) {
+        return false;
+    }
+    faulted.push(pid);
+    true
+}
+
+/// Forget a process's first-fault record (re-exec / pid reuse).
+pub fn forget_bulkpage_faults(pid: u64) {
+    let node = crate::mcslock::LockNode::new();
+    FAULTED.lock(&node).retain(|p| *p != pid);
+}
 
 /// Install a `BulkPage`-backed segment.  Replaces an existing range with the
 /// same `(pid, va_start)`.
@@ -345,7 +495,10 @@ pub fn unregister_process(pid: u64) -> usize {
     let mut segments = SEGMENTS.lock(&node);
     let before = segments.len();
     segments.retain(|s| s.pid != pid);
-    before - segments.len()
+    let removed = before - segments.len();
+    drop(segments);
+    forget_bulkpage_faults(pid);
+    removed
 }
 
 /// The pager covering `(pid, va)`, if the page is BulkPage-backed.

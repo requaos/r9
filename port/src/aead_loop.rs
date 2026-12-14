@@ -47,11 +47,12 @@ use crate::chan::{self, tlv, wire, PAGE_LEN};
 use crate::dat::{Chan, Qid, QTDIR, QTFILE};
 use crate::devmnt::{
     Dialect, FactotumExchange, FactotumRpcChan, Mnt, MntIo, Negotiated, RekeyPump, SealedHandles,
-    SealedTransport, StreamCredit, Volatility,
+    SealedReadDone, SealedTransport, StreamCredit, Volatility,
 };
 use crate::exportfs::{ExportVfs, StreamEngine, StreamReply};
 use crate::fid::{FidEntry, FidTable, StatefulHandle, VolatilityClass};
 use crate::mcslock::{Lock, LockNode};
+use crate::pager_bridge::BulkPagePager;
 use crate::smp::LockRank;
 use crate::Result;
 
@@ -949,6 +950,9 @@ pub(crate) struct ClientSealed {
     volatility: Option<Arc<Volatility>>,
     pending_fid: Lock<Vec<(u16, u32)>>,
     tokens: Lock<Vec<(u32, [u8; 32])>>,
+    /// Page-aligned reads awaiting sealed staging: tag, first vpage, pager,
+    /// completion slot.
+    sealed_reads: Lock<Vec<(u16, usize, Arc<dyn BulkPagePager>, Arc<SealedReadDone>)>>,
     me: Lock<Weak<ClientSealed>>,
 }
 
@@ -972,6 +976,7 @@ impl ClientSealed {
             volatility,
             pending_fid: Lock::new("aeadloop-client-fid", Vec::new()),
             tokens: Lock::new("aeadloop-client-tokens", Vec::new()),
+            sealed_reads: Lock::new("aeadloop-client-sealed-reads", Vec::new()),
             me: Lock::new("aeadloop-client-me", Weak::new()),
         }
     }
@@ -1030,6 +1035,17 @@ impl ClientSealed {
         let mut guard = self.pending_fid.lock(&node);
         let pos = guard.iter().position(|(pending, _)| *pending == tag)?;
         Some(guard.remove(pos).1)
+    }
+
+    fn take_sealed_read(
+        &self,
+        tag: u16,
+    ) -> Option<(usize, Arc<dyn BulkPagePager>, Arc<SealedReadDone>)> {
+        let node = LockNode::new();
+        let mut guard = self.sealed_reads.lock(&node);
+        let pos = guard.iter().position(|(pending, ..)| *pending == tag)?;
+        let (_, first, pager, done) = guard.remove(pos);
+        Some((first, pager, done))
     }
 
     /// Record a reply's qid and `EXT_QID_VOLATILITY` class for its fid.
@@ -1230,6 +1246,32 @@ impl SealedTransport for ClientSealed {
             None => Box::new(DeadIo),
         }
     }
+
+    fn begin_sealed_read(
+        &self,
+        tag: u16,
+        first_vpage: usize,
+        pager: Arc<dyn BulkPagePager>,
+    ) -> Result<Arc<SealedReadDone>> {
+        let done = Arc::new(SealedReadDone::new());
+        let node = LockNode::new();
+        let mut reads = self.sealed_reads.lock(&node);
+        if reads.iter().any(|(pending, ..)| *pending == tag) {
+            return Err("aeadloop: tag already awaits a sealed read");
+        }
+        reads.push((tag, first_vpage, pager, Arc::clone(&done)));
+        Ok(done)
+    }
+
+    fn bulkpage_mount(&self) -> Option<(u16, u32, [crypto::lane::LaneKeys; MeshLane::COUNT])> {
+        let node = LockNode::new();
+        let session = self.session.lock(&node);
+        Some((
+            crate::pager_bridge::DEFAULT_MOUNT_ID,
+            session.generation(),
+            session.recv_keys_snapshot(),
+        ))
+    }
 }
 
 /// A half whose adapter is gone (a rebind after the mount dropped).
@@ -1342,6 +1384,11 @@ impl RekeyPump for ClientSealed {
             packets.append(&mut extra);
         }
         crate::println!("mesh: rekey client generation={}", session.generation());
+        crate::pager_bridge::install_mount_generation(
+            crate::pager_bridge::DEFAULT_MOUNT_ID,
+            session.generation(),
+            session.recv_keys_snapshot(),
+        );
         Ok(())
     }
 }
@@ -1501,11 +1548,25 @@ impl SealedReadIo {
             let mut inner = self.inner.lock(&node);
             read_exact_deadline(&mut **inner, &mut packet[4..], timeout_ms)?;
         }
-        let (typ, tag, handle, body, ext_mask, tlvs) = {
-            let node = LockNode::new();
+        let tag = u16::from_le_bytes([packet[5], packet[6]]);
+        let pending = self.sealed.take_sealed_read(tag);
+        let staged = pending.is_some()
+            && packet[4] == wire::RREAD
+            && wire::FrameFlags::is_page_aligned(packet[7]);
+        if let Some((.., done)) = &pending
+            && !staged
+        {
+            done.complete(Err("aeadloop: not a page-aligned Rread"));
+        }
+        let (typ, tag, handle, body, ext_mask, tlvs) = {            let node = LockNode::new();
             let mut session = self.sealed.session.lock(&node);
-            let bulk = packet.len() >= 5 && packet[4] == wire::RSTREAM;
-            let verified = if bulk {
+            let verified = if staged {
+                let unverified = wire::Unverified::new(&mut packet, session.msize())
+                    .map_err(|_| "aeadloop: bad sealed bulk reply")?;
+                session
+                    .open_lane(MeshLane::BulkPage, unverified, NOW, false)
+                    .map_err(|_| "aeadloop: client bulk receive failed")?
+            } else if packet.len() >= 5 && packet[4] == wire::RSTREAM {
                 session
                     .receive_lane(&mut packet, NOW, MeshLane::BulkPage)
                     .map_err(|_| "aeadloop: client receive failed")?
@@ -1515,6 +1576,15 @@ impl SealedReadIo {
                     .map_err(|_| "aeadloop: client receive failed")?
             };
             let header = *verified.header();
+            if staged {
+                let (first, pager, done) = pending.as_ref().expect("a staged read is pending");
+                let ciphertext = verified.body().to_vec();
+                let result = pager.stage_bulk(&session, &verified, &ciphertext, *first);
+                done.complete(result);
+                let frame = plain_frame(wire::RREAD, tag, &0u32.to_le_bytes());
+                self.sealed.plain.lock(&node).extend(frame);
+                return Ok(());
+            }
             (
                 header.typ,
                 header.tag,

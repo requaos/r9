@@ -81,10 +81,11 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crypto::lane::MeshLane;
+use crypto::lane::{LaneKeys, MeshLane};
 
 use crate::fid::VolatilityClass;
 use crate::lease::LeaseCache;
+use crate::pager_bridge::{BulkPagePager, StagedBulk};
 
 use crate::Result;
 use crate::chan::msg::{self, Msg};
@@ -585,6 +586,37 @@ pub trait SealedHandles: Send + Sync {
     fn forget(&self, fid: u32);
 }
 
+/// The completion slot of one page-aligned read the sealed adapter stages
+/// into a pager instead of handing back plaintext.
+pub struct SealedReadDone {
+    result: Lock<Option<Result<StagedBulk>>>,
+}
+
+impl SealedReadDone {
+    /// An incomplete read.
+    pub fn new() -> SealedReadDone {
+        SealedReadDone { result: Lock::new("mnt-sealed-read", None) }
+    }
+
+    /// Publish the staged packet (or the refusal).
+    pub fn complete(&self, result: Result<StagedBulk>) {
+        let node = LockNode::new();
+        *self.result.lock(&node) = Some(result);
+    }
+
+    /// Take the result once.
+    pub fn take(&self) -> Option<Result<StagedBulk>> {
+        let node = LockNode::new();
+        self.result.lock(&node).take()
+    }
+}
+
+impl Default for SealedReadDone {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The sealed adapter's transport view: after a fresh Noise session finishes
 /// over new halves, replace the session and its raw link in place, keeping
 /// every handle, token, credit record and stream cursor.
@@ -600,6 +632,16 @@ pub trait SealedTransport: Send + Sync {
     fn sealed_reader(&self, raw_r: Arc<Lock<Box<dyn MntIo>>>) -> Box<dyn MntIo>;
     /// A sealed write half over `raw_w`.
     fn sealed_writer(&self, raw_w: Arc<Lock<Box<dyn MntIo>>>) -> Box<dyn MntIo>;
+    /// Register a page-aligned `Rread` that must be staged (not decrypted)
+    /// when its tag arrives.
+    fn begin_sealed_read(
+        &self,
+        tag: u16,
+        first_vpage: usize,
+        pager: Arc<dyn BulkPagePager>,
+    ) -> Result<Arc<SealedReadDone>>;
+    /// The mount id and current receive generation/keys for a new pager.
+    fn bulkpage_mount(&self) -> Option<(u16, u32, [LaneKeys; MeshLane::COUNT])>;
 }
 
 /// A 9P client session (the donor's `Mnt`): one connection's
@@ -1026,8 +1068,13 @@ impl Mnt {
     /// Drive the sealed session's pending re-key before a new RPC queues.
     /// The caller holds neither the reader nor the writer token here; the
     /// pump takes both so no ordinary frame is read concurrently.
-    fn maybe_rekey(&self) -> Result<()> {
-        let Some(pump) = &self.rekey else { return Ok(()) };
+    /// Drive a due re-key now.  The sealed exec path registers its pagers
+    /// first, so this cutover drains every still-sealed exec page.
+    pub fn pump_rekey(&self) -> Result<()> {
+        self.maybe_rekey()
+    }
+
+    fn maybe_rekey(&self) -> Result<()> {        let Some(pump) = &self.rekey else { return Ok(()) };
         if !pump.due() {
             return Ok(());
         }
@@ -1114,8 +1161,27 @@ impl Mnt {
         expect_tag: u16,
         deadline_ms: u64,
     ) -> Result<Vec<u8>> {
-        self.maybe_rekey()?;
-        self.service_callbacks()?;
+        self.transact_raw_inner(msg, expect_tag, deadline_ms, true)
+    }
+
+    /// `transact_raw` without the re-key pump or callback service: the sealed
+    /// exec ingress stages a run of pages under one generation and lets the
+    /// next ordinary RPC drive any due cutover.
+    fn transact_raw_quiet(&self, msg: &[u8], expect_tag: u16) -> Result<Vec<u8>> {
+        self.transact_raw_inner(msg, expect_tag, 0, false)
+    }
+
+    fn transact_raw_inner(
+        &self,
+        msg: &[u8],
+        expect_tag: u16,
+        deadline_ms: u64,
+        allow_rekey: bool,
+    ) -> Result<Vec<u8>> {
+        if allow_rekey {
+            self.maybe_rekey()?;
+            self.service_callbacks()?;
+        }
         let slot = Arc::new(MntSlot::new(expect_tag));
         {
             let node = LockNode::new();
@@ -1143,6 +1209,38 @@ impl Mnt {
                 }
                 None => contention_wait()?,
             }
+        }
+    }
+
+    /// Stage one page-aligned `BulkPage` `Rread` into `pager` without
+    /// decrypting it.  The tag's reply is claimed by the sealed adapter,
+    /// which completes the pending read after `stage_bulk` verifies the
+    /// ticket/counter layout.
+    pub fn read_sealed_page(
+        &self,
+        fid: u32,
+        file_off: u64,
+        first_vpage: usize,
+        pager: Arc<dyn BulkPagePager>,
+    ) -> Result<StagedBulk> {
+        let Some(transport) = &self.sealed_transport else {
+            return Err("devmnt: sealed pages on a plain mount");
+        };
+        if !file_off.is_multiple_of(STREAM_CHUNK as u64) {
+            return Err("devmnt: a sealed page read starts on a 4 KiB boundary");
+        }
+        let tag = self.alloc_tag();
+        let done = transport.begin_sealed_read(tag, first_vpage, pager)?;
+        let mut body = Vec::new();
+        pw32(&mut body, fid);
+        pw64(&mut body, file_off);
+        pw32(&mut body, STREAM_CHUNK as u32);
+        let msg = tmsg(TREAD, tag, &body);
+        let _ = self.transact_raw_quiet(&msg, tag)?;
+        match done.take() {
+            Some(Ok(staged)) => Ok(staged),
+            Some(Err(e)) => Err(e),
+            None => Err("devmnt: the sealed read did not complete"),
         }
     }
 
@@ -1588,13 +1686,34 @@ impl Mnt {
                 return Ok(data);
             }
         }
+        let data = self.read_uncached(fid, off, count, true)?;
+        if let Some(volatility) = &self.volatility {
+            volatility.store(fid, off, &data);
+        }
+        Ok(data)
+    }
+
+    /// One Tread RPC that neither consults the lease cache nor pumps a due
+    /// re-key: the sealed exec ingress stages a whole image under one
+    /// generation and lets the registration-time pump cut over.
+    pub fn read_quiet(&self, fid: u32, off: u64, count: u32) -> Result<Vec<u8>> {
+        self.read_uncached(fid, off, count, false)
+    }
+
+    fn read_uncached(&self, fid: u32, off: u64, count: u32, allow_rekey: bool) -> Result<Vec<u8>> {
         let tag = self.alloc_tag();
         let mut body = Vec::new();
         pw32(&mut body, fid);
         pw64(&mut body, off);
         pw32(&mut body, count);
         let msg = tmsg(TREAD, tag, &body);
-        let reply = self.rpc(&msg, RREAD, tag)?;
+        let reply = if allow_rekey {
+            self.rpc(&msg, RREAD, tag)?
+        } else {
+            let reply = self.transact_raw_quiet(&msg, tag)?;
+            Self::check_reply(&reply, RREAD, tag)?;
+            reply
+        };
         let mut cur = RepCur::new(&reply[7..]);
         let rcount = cur.u32()? as usize;
         let remaining = cur.b.len() - cur.p;
@@ -1604,11 +1723,7 @@ impl Mnt {
         let keep = rcount.min(count as usize);
         let data = cur.bytes(rcount)?.to_vec();
         cur.done()?;
-        let data = data[..keep].to_vec();
-        if let Some(volatility) = &self.volatility {
-            volatility.store(fid, off, &data);
-        }
-        Ok(data)
+        Ok(data[..keep].to_vec())
     }
 
     /// One Twrite RPC (donor mntrdwr's write inner loop): count is clamped
@@ -1897,6 +2012,22 @@ impl Mnt {
         pw32(&mut body, fid);
         let msg = tmsg(TCLUNK, tag, &body);
         let reply = self.rpc(&msg, RCLUNK, tag)?;
+        RepCur::new(&reply[7..]).done()?;
+        if let Some(handles) = &self.sealed_handles {
+            handles.forget(fid);
+        }
+        Ok(())
+    }
+
+    /// Tclunk without pumping a due re-key: the sealed exec closes its own
+    /// chan before registering the pagers that the cutover must drain.
+    pub fn clunk_quiet(&self, fid: u32) -> Result<()> {
+        let tag = self.alloc_tag();
+        let mut body = Vec::new();
+        pw32(&mut body, fid);
+        let msg = tmsg(TCLUNK, tag, &body);
+        let reply = self.transact_raw_quiet(&msg, tag)?;
+        Self::check_reply(&reply, RCLUNK, tag)?;
         RepCur::new(&reply[7..]).done()?;
         if let Some(handles) = &self.sealed_handles {
             handles.forget(fid);
@@ -2476,6 +2607,181 @@ pub fn clunk_if_last(c: &Chan) {
         return;
     }
     clunk(c);
+}
+
+/// The sealed transport of a mounted chan (None for a plain mount).
+pub fn sealed_transport(c: &Chan) -> Option<Arc<dyn SealedTransport>> {
+    c.mnt.as_ref()?.sealed_transport()
+}
+
+/// The 9P session a mounted chan carries.
+pub fn mnt_of(c: &Chan) -> Option<Arc<Mnt>> {
+    c.mnt.clone()
+}
+
+/// Close an exec-open mount chan without pumping a due re-key (the pager
+/// registration in `exec_replace` runs the cutover, so the drain sees every
+/// staged page).
+pub fn clunk_exec(c: &mut Chan) {
+    let Some(fid) = c.mnt_fid.take() else { return };
+    if Arc::strong_count(&fid) != 1 {
+        return;
+    }
+    if let Some(mnt) = &c.mnt
+        && let Err(msg) = mnt.clunk_quiet(*fid)
+    {
+        println!("devmnt: clunk of fid {} failed: {msg}", *fid);
+    }
+}
+
+/// Read exactly up to `dst.len()` bytes at `off` through ordinary reads
+/// (the Metadata path; never staged).
+pub fn pread(c: &Chan, off: u64, dst: &mut [u8]) -> Result<usize> {
+    pread_inner(c, off, dst, false)
+}
+
+/// [`pread`] without consulting the lease cache or pumping a due re-key.
+pub fn pread_quiet(c: &Chan, off: u64, dst: &mut [u8]) -> Result<usize> {
+    pread_inner(c, off, dst, true)
+}
+
+fn pread_inner(c: &Chan, off: u64, dst: &mut [u8], quiet: bool) -> Result<usize> {
+    let Some(mnt) = &c.mnt else { return Err("devmnt: read of a non-mount chan") };
+    let Some(fid) = &c.mnt_fid else {
+        return Err("devmnt: read of an fid-less chan");
+    };
+    let rpc_cap = rpc_data_cap(mnt.msize());
+    let mut got = 0usize;
+    while got < dst.len() {
+        let want = (dst.len() - got).min(rpc_cap);
+        let data = if quiet {
+            mnt.read_quiet(**fid, off + got as u64, want as u32)?
+        } else {
+            mnt.read(**fid, off + got as u64, want as u32)?
+        };
+        if data.is_empty() {
+            break;
+        }
+        let n = data.len().min(dst.len() - got);
+        dst[got..got + n].copy_from_slice(&data[..n]);
+        got += n;
+        if data.len() < want {
+            break;
+        }
+    }
+    Ok(got)
+}
+
+/// Append ordinary reads from `at` to `end` (or EOF) into `out`.
+fn read_extend(
+    mnt: &Mnt,
+    fid: u32,
+    out: &mut Vec<u8>,
+    mut at: u64,
+    end: Option<u64>,
+    cap: usize,
+    quiet: bool,
+) -> Result<u64> {
+    let rpc_cap = rpc_data_cap(mnt.msize());
+    loop {
+        if let Some(end) = end
+            && at >= end
+        {
+            return Ok(at);
+        }
+        if out.len() >= cap {
+            return Err("devmnt: file too large to stage for exec");
+        }
+        let room = end.map_or(rpc_cap, |end| (end - at).min(rpc_cap as u64) as usize);
+        let want = room.max(1);
+        let data = if quiet {
+            mnt.read_quiet(fid, at, want as u32)?
+        } else {
+            mnt.read(fid, at, want as u32)?
+        };
+        if data.is_empty() {
+            return Ok(at);
+        }
+        if out.len() + data.len() > cap {
+            return Err("devmnt: file too large to stage for exec");
+        }
+        out.extend_from_slice(&data);
+        at += data.len() as u64;
+        if data.len() < want {
+            return Ok(at);
+        }
+    }
+}
+
+/// Read the whole mounted file except the page-aligned `holes`, which stay
+/// zeroed (their bytes arrive sealed through [`read_sealed_pages`]).
+pub fn read_all_except(c: &Chan, cap: usize, holes: &[(u64, u64)]) -> Result<Vec<u8>> {
+    read_all_except_inner(c, cap, holes, false)
+}
+
+/// [`read_all_except`] under one generation: no lease cache, no re-key pump.
+pub fn read_all_except_quiet(c: &Chan, cap: usize, holes: &[(u64, u64)]) -> Result<Vec<u8>> {
+    read_all_except_inner(c, cap, holes, true)
+}
+
+fn read_all_except_inner(
+    c: &Chan,
+    cap: usize,
+    holes: &[(u64, u64)],
+    quiet: bool,
+) -> Result<Vec<u8>> {
+    let Some(mnt) = &c.mnt else { return Err("devmnt: read of a non-mount chan") };
+    let Some(fid) = &c.mnt_fid else {
+        return Err("devmnt: read of an fid-less chan");
+    };
+    let mut out = Vec::new();
+    let mut at = 0u64;
+    for &(start, end) in holes {
+        if end < start || start < at {
+            return Err("devmnt: exec page holes are not ascending");
+        }
+        at = read_extend(mnt, **fid, &mut out, at, Some(start), cap, quiet)?;
+        if at < start {
+            return Err("devmnt: a sealed page starts past EOF");
+        }
+        let end = usize::try_from(end).map_err(|_| "devmnt: page hole overflows")?;
+        if end > cap {
+            return Err("devmnt: file too large to stage for exec");
+        }
+        if out.len() < end {
+            out.resize(end, 0);
+        }
+        at = end as u64;
+    }
+    read_extend(mnt, **fid, &mut out, at, None, cap, quiet)?;
+    Ok(out)
+}
+
+/// Stage `page_count` whole pages at `file_off` into `pager` through
+/// page-aligned BulkPage `Rread`s, without decrypting them on RX.
+///
+/// Each page is one packet; the last packet's `StagedBulk` is returned (its
+/// `data_len` is the true byte count, which detects a short final page).
+pub fn read_sealed_pages(
+    c: &Chan,
+    file_off: u64,
+    page_count: u32,
+    pager: Arc<dyn BulkPagePager>,
+) -> Result<StagedBulk> {
+    let Some(mnt) = &c.mnt else { return Err("devmnt: read of a non-mount chan") };
+    let Some(fid) = &c.mnt_fid else {
+        return Err("devmnt: read of an fid-less chan");
+    };
+    let mut last = None;
+    for page in 0..page_count {
+        last = Some(mnt.read_sealed_page(
+            **fid,
+            file_off + page as u64 * STREAM_CHUNK as u64,
+            page as usize,
+            Arc::clone(&pager),
+        )?);
+    }
+    last.ok_or("devmnt: no sealed pages requested")
 }
 
 /// sys_exec's byte source for a mounted binary:

@@ -1493,6 +1493,12 @@ impl Session {
         self.generation
     }
 
+    /// A snapshot of the receive-direction lane keys (a pager's materializer
+    /// contract).  The caller never writes them back.
+    pub fn recv_keys_snapshot(&self) -> [LaneKeys; MeshLane::COUNT] {
+        self.recv_keys.clone()
+    }
+
     /// True while an exchange, its markers, or an acknowledgement is still
     /// outstanding.  The live pump uses this to know when to stop reading.
     pub fn rekey_in_progress(&self) -> bool {

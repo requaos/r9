@@ -270,6 +270,27 @@ impl<const PAGES: usize> AeadBackingTable<PAGES> {
         dst_pfn: u32,
         materializer: &M,
     ) -> Result<FaultResolution, PagerFaultError> {
+        self.resolve_fault(vpage_idx, fault_va, Some(dst_pfn), materializer)
+    }
+
+    /// Resolve one page fault into the frame that holds the sealed ciphertext
+    /// (the exec path pre-allocates that frame at staging time).
+    pub fn resolve_page_fault_in_place<M: SealedFrameMaterializer>(
+        &self,
+        vpage_idx: usize,
+        fault_va: usize,
+        materializer: &M,
+    ) -> Result<FaultResolution, PagerFaultError> {
+        self.resolve_fault(vpage_idx, fault_va, None, materializer)
+    }
+
+    fn resolve_fault<M: SealedFrameMaterializer>(
+        &self,
+        vpage_idx: usize,
+        fault_va: usize,
+        dst_pfn: Option<u32>,
+        materializer: &M,
+    ) -> Result<FaultResolution, PagerFaultError> {
         let slot = self.slots.get(vpage_idx).ok_or(PagerFaultError::UnmappedSlot)?;
         let hot_line = (fault_va & (PAGE_SIZE - 1)) >> 6;
 
@@ -301,19 +322,27 @@ impl<const PAGES: usize> AeadBackingTable<PAGES> {
 
         self.in_flight.fetch_add(1, Ordering::AcqRel);
         let ticket = slot.ticket.load_ticket();
-        let resolved = materializer.materialize_page(&ticket, dst_pfn, hot_line.min(63));
+        let target = dst_pfn.unwrap_or(ticket.cipher_pfn);
+        let resolved = materializer.materialize_page(&ticket, target, hot_line.min(63));
         self.in_flight.fetch_sub(1, Ordering::AcqRel);
         match resolved {
             Ok(()) => {
-                slot.ticket.store_resident_pfn(dst_pfn);
+                slot.ticket.store_resident_pfn(target);
                 slot.state.store(STATE_RESIDENT, Ordering::Release);
-                Ok(FaultResolution::Materialized { plain_pfn: dst_pfn })
+                Ok(FaultResolution::Materialized { plain_pfn: target })
             }
             Err(e) => {
                 slot.state.store(STATE_SEALED, Ordering::Release);
                 Err(e)
             }
         }
+    }
+
+    /// The frame a non-empty slot owns: ciphertext while sealed, plaintext
+    /// while resident.
+    pub fn slot_pfn(&self, vpage_idx: usize) -> Option<u32> {
+        let slot = self.slots.get(vpage_idx)?;
+        (slot.observe() != STATE_EMPTY).then(|| slot.ticket.load_ticket().cipher_pfn)
     }
 
     /// The plaintext frame of a resident page, if it is resident.
