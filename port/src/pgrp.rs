@@ -176,21 +176,37 @@ impl Pgrp {
     /// first — Pitfall-8: MCREATE permits later creation IN the mounted
     /// directory; it never conjures the mount target).
     pub fn bind(&mut self, from: Chan, target: &Chan, flag: u32) -> Result<u64> {
+        self.bind_reclaim(from, target, flag).map(|(id, _)| id).map_err(|(err, _)| err)
+    }
+
+    /// Insert a bind/mount entry while returning any evicted `MREPL` mount channels
+    /// on success or the rejected `from` channel on validation failure so callers
+    /// can `close_chan` outside the `Pgrp` lock.
+    pub fn bind_reclaim(
+        &mut self,
+        from: Chan,
+        target: &Chan,
+        flag: u32,
+    ) -> core::result::Result<(u64, Vec<Chan>), (&'static str, Chan)> {
         if crate::namec::legacy_refused(&from) {
-            return Err("bind: permission denied: RFNOLEGACY");
+            return Err(("bind: permission denied: RFNOLEGACY", from));
         }
         let order = flag & MORDER;
         let from_dir = from.qid.typ & QTDIR != 0;
         let target_dir = target.qid.typ & QTDIR != 0;
         if from_dir != target_dir {
-            return Err("bind: mount dir/file mismatch");
+            return Err(("bind: mount dir/file mismatch", from));
         }
         if !target_dir && order != MREPL {
-            return Err("bind: union mount of a non-directory");
+            return Err(("bind: union mount of a non-directory", from));
+        }
+        if !matches!(order, MREPL | MBEFORE | MAFTER) {
+            return Err(("bind: bad order bits", from));
         }
         let id = self.next_mountid;
         self.next_mountid += 1;
         let entry = MountEntry { to: from, mflag: flag & (MCREATE | MNT_MESH_SOFT), mountid: id };
+        let mut evicted = Vec::new();
         match order {
             MREPL => {
                 // cmount: mountfree the whole chain; the underlying
@@ -202,7 +218,9 @@ impl Pgrp {
                     union: None,
                 };
                 if let Some(i) = self.mounts.iter().position(|m| same_point(&m.from, target)) {
-                    self.mounts[i] = replaced;
+                    let old = core::mem::replace(&mut self.mounts[i], replaced);
+                    evicted.push(old.from);
+                    evicted.extend(old.chain.into_iter().map(|e| e.to));
                 } else {
                     self.mounts.push(replaced);
                 }
@@ -235,12 +253,12 @@ impl Pgrp {
                     });
                 }
             }
-            _ => return Err("bind: bad order bits"),
+            _ => unreachable!("order bits validated above"),
         }
         for point in &mut self.mounts {
             point.union = union_for(&point.chain);
         }
-        Ok(id)
+        Ok((id, evicted))
     }
 
     /// unmount(name, old) (9k cunmount): `from` None removes the whole

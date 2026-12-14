@@ -790,13 +790,21 @@ fn sys_bind(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let pg = proc.pgrp.clone();
     let node = LockNode::new();
     let mut guard = pg.lock(&node);
-    let result = guard.bind(src, &tgt, flag);
+    let result = guard.bind_reclaim(src, &tgt, flag);
     drop(guard);
     // The resolved TARGET chan is never installed — close-dispatch it.
     port::namec::close_chan(&tgt);
     match result {
-        Ok(_) => 0,
-        Err(msg) => err(proc, msg),
+        Ok((_, evicted)) => {
+            for ch in &evicted {
+                port::namec::close_chan(ch);
+            }
+            0
+        }
+        Err((msg, failed_src)) => {
+            port::namec::close_chan(&failed_src);
+            err(proc, msg)
+        }
     }
 }
 
@@ -1035,12 +1043,20 @@ fn sys_mount(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let pg = proc.pgrp.clone();
     let node = LockNode::new();
     let mut guard = pg.lock(&node);
-    let result = guard.bind(mnt_chan, &tgt, flag);
+    let result = guard.bind_reclaim(mnt_chan, &tgt, flag);
     drop(guard);
     port::namec::close_chan(&tgt);
     match result {
-        Ok(_) => 0,
-        Err(msg) => err(proc, msg),
+        Ok((_, evicted)) => {
+            for ch in &evicted {
+                port::namec::close_chan(ch);
+            }
+            0
+        }
+        Err((msg, failed_mnt)) => {
+            port::namec::close_chan(&failed_mnt);
+            err(proc, msg)
+        }
     }
 }
 

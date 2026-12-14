@@ -343,6 +343,15 @@ impl Chan {
         if self.copen && self.dev == DEV_VM {
             crate::devvm::ref_open(self.qid.path);
         }
+        if self.copen && self.dev == DEV_VIRTIO_PORT {
+            crate::devvirtioport::ref_open(self.qid.path);
+        }
+        if let Some(id) = self.ring
+            && self.dev != DEV_VM
+            && self.dev != DEV_GPU
+        {
+            crate::attach::retain_ring(id);
+        }
         Chan {
             qid: self.qid,
             untrusted_wire: self.untrusted_wire,

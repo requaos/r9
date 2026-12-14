@@ -303,13 +303,24 @@ fn finish_bind_or_mount(
     let pg = pgrp.clone();
     let node = LockNode::new();
     let mut guard = pg.lock(&node);
-    let result = guard.bind(src, &tgt, flag).map_err(port::errstr::Words::from);
+    let result = guard.bind_reclaim(src, &tgt, flag);
     drop(guard);
     // The resolved TARGET chan is never installed anywhere — close-dispatch it
     // (a mount-crossing resolution can leave a last-ref DEV_MNT fid on it; the
     // SOURCE is table-pinned on success by design).
     port::namec::close_chan(&tgt);
-    result.map(|_| ())
+    match result {
+        Ok((_, evicted)) => {
+            for ch in &evicted {
+                port::namec::close_chan(ch);
+            }
+            Ok(())
+        }
+        Err((msg, failed_src)) => {
+            port::namec::close_chan(&failed_src);
+            Err(port::errstr::Words::from(msg))
+        }
+    }
 }
 
 /// Error return: set the proc's errstr, return -1 on the wire.

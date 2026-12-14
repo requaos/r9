@@ -853,8 +853,21 @@ impl<B: VirtioPortBackend> VirtioPortDevice<B> {
             return Err(e);
         }
         let mut nc = c.dup();
+        nc.copen = true;
         nc.mode = mode;
         Ok(nc)
+    }
+
+    /// Increment one open guest reference when an already-open port channel is duplicated.
+    pub fn ref_open(&mut self, path: u64) {
+        let Some(port_id) = qid_port_id(path) else {
+            return;
+        };
+        if let Some(slot) = self.ports.get_mut(port_id as usize)
+            && slot.guest_opens > 0
+        {
+            slot.guest_opens = slot.guest_opens.saturating_add(1);
+        }
     }
 
     /// Close one guest open reference; the last close sends `PORT_OPEN(0)`.
@@ -1136,6 +1149,14 @@ pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
 pub fn close(c: &Chan) {
     let _ = live_device(|device| {
         device.close(c);
+        Ok(())
+    });
+}
+
+/// Retain one open reference on `Chan::dup`.
+pub fn ref_open(path: u64) {
+    let _ = live_device(|device| {
+        device.ref_open(path);
         Ok(())
     });
 }

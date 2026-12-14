@@ -1734,7 +1734,7 @@ pub(crate) fn dispatch_base(
                 let Some(qid) = fids.get(&fid).copied() else {
                     return Err("bad fid");
                 };
-                let data = vfs.read(&qid, offset, count)?;
+                let data = vfs.read(&qid, offset, count.min(msize))?;
                 (wire::RREAD, Msg::Rread { data })
             }
             Msg::Twrite { fid, offset, data } => {

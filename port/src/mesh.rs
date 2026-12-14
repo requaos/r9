@@ -209,6 +209,7 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
             if let Some(id) = existing
                 && crate::attach::ring_alive(id)
             {
+                crate::attach::retain_ring(id);
                 nc.ring = Some(id);
                 return Ok(nc);
             }
@@ -221,6 +222,7 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
                 }
             };
             crate::ring::hold(id);
+            crate::attach::retain_ring(id);
             let mut retired = None;
             {
                 let node = LockNode::new();
@@ -1556,9 +1558,19 @@ fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
 
     let node = LockNode::new();
     let mut guard = pg.lock(&node);
-    let result = guard.bind(root, tgt.get(), 0);
+    let result = guard.bind_reclaim(root, tgt.get(), 0);
     drop(guard);
-    result?;
+    match result {
+        Ok((_, evicted)) => {
+            for ch in &evicted {
+                crate::namec::close_chan(ch);
+            }
+        }
+        Err((msg, failed_root)) => {
+            crate::namec::close_chan(&failed_root);
+            return Err(msg);
+        }
+    }
     {
         let node = LockNode::new();
         STATUS.lock(&node).mounts += 1;

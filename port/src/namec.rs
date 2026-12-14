@@ -1280,6 +1280,7 @@ pub fn create_chan_union(
 pub fn close_chan(c: &Chan) {
     if let Some(id) = c.ring
         && c.dev != DEV_VM
+        && c.dev != DEV_GPU
     {
         crate::attach::release_ring(id);
     }

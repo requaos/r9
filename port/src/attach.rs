@@ -86,6 +86,7 @@ pub struct RingHooks {
 }
 
 static RING_HOOKS: Lock<Option<RingHooks>> = Lock::new("ring-hooks", None);
+static RING_REFS: Lock<Vec<(SharedId, usize)>> = Lock::new("ring-refs", Vec::new());
 
 /// Register the arch's ring-segment operations once.
 pub fn set_ring_hooks(hooks: RingHooks) {
@@ -107,7 +108,26 @@ pub fn ring_hooks_registered() -> bool {
 
 /// A fresh ring segment from the arch.
 pub fn create_ring() -> Result<SharedId, &'static str> {
-    ring_hooks().ok_or("attach: ring hooks not registered").and_then(|hooks| (hooks.create)())
+    let id = ring_hooks().ok_or("attach: ring hooks not registered").and_then(|hooks| (hooks.create)())?;
+    let node = LockNode::new();
+    let mut refs = RING_REFS.lock(&node);
+    if let Some(slot) = refs.iter_mut().find(|(k, _)| *k == id) {
+        slot.1 = 1;
+    } else {
+        refs.push((id, 1));
+    }
+    Ok(id)
+}
+
+/// Retain an additional fd/owner reference on an existing ring segment.
+pub fn retain_ring(id: SharedId) {
+    let node = LockNode::new();
+    let mut refs = RING_REFS.lock(&node);
+    if let Some(slot) = refs.iter_mut().find(|(k, _)| *k == id) {
+        slot.1 = slot.1.saturating_add(1);
+    } else {
+        refs.push((id, 2));
+    }
 }
 
 /// Whether a ring handle still names a live segment.
@@ -117,6 +137,17 @@ pub fn ring_alive(id: SharedId) -> bool {
 
 /// Release one fd's reference to a ring segment.
 pub fn release_ring(id: SharedId) {
+    {
+        let node = LockNode::new();
+        let mut refs = RING_REFS.lock(&node);
+        if let Some(idx) = refs.iter().position(|(k, _)| *k == id) {
+            if refs[idx].1 > 1 {
+                refs[idx].1 -= 1;
+                return;
+            }
+            refs.swap_remove(idx);
+        }
+    }
     // A live MappedRing consumer still reads these pages; the segment stays
     // until the consumer unmaps (a per-connection node's lifetime).
     if crate::ring::held(id) {
