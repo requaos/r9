@@ -232,12 +232,36 @@ impl Ureg {
     /// gates TF and NT, intrcommon DF), and IRETQ's NT check reads the
     /// kernel's live RFLAGS, never this image.  VM, VIF and VIP are inert
     /// in IA-32e mode without CR4.VME/PVI.
+    pub(crate) const fn is_canonical_va(va: u64) -> bool {
+        let top = (va as i64) >> 47;
+        top == 0 || top == -1
+    }
+
+    pub(crate) const fn is_canonical_user_va(va: u64) -> bool {
+        (va >> 47) == 0
+    }
+
+    const fn sanitize_user_data_sel(sel: u16) -> u16 {
+        if sel == 0 || sel == crate::trap::USER_DATA_SEL {
+            sel
+        } else {
+            crate::trap::USER_DATA_SEL
+        }
+    }
+
     pub(crate) fn force_user_return(&mut self) {
         const IF: u64 = 0x200;
         const IOPL: u64 = 3 << 12;
+        self.ds = Self::sanitize_user_data_sel(self.ds);
+        self.es = Self::sanitize_user_data_sel(self.es);
+        self.fs = Self::sanitize_user_data_sel(self.fs);
+        self.gs = Self::sanitize_user_data_sel(self.gs);
         self.cs = crate::trap::USER_TEXT_SEL as u64;
         self.ss = crate::trap::USER_DATA_SEL as u64;
         self.flags = (self.flags & !IOPL) | IF;
+        if !Self::is_canonical_va(self.pc) {
+            self.pc = 0xffff_8000_0000_0000;
+        }
     }
 }
 
@@ -750,5 +774,56 @@ impl Stack for KStack {
 
     fn len(&self) -> usize {
         self.0.len() * self.0[0].len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trap::{USER_DATA_SEL, USER_TEXT_SEL};
+
+    #[test]
+    fn force_user_return_sanitizes_data_selectors_flags_and_noncanonical_pc() {
+        let mut frame = Ureg::zeroed();
+        frame.ds = 0xdead;
+        frame.es = 0x0010; // kernel data selector
+        frame.fs = 0x0030; // TSS selector
+        frame.gs = 0x0013; // kernel data | RPL3
+        frame.cs = 0x0008;
+        frame.ss = 0x0010;
+        frame.flags = 3 << 12; // IOPL=3, IF=0
+        frame.pc = 0x0000_8000_0000_0000; // non-canonical
+        frame.force_user_return();
+
+        assert_eq!(frame.ds, USER_DATA_SEL);
+        assert_eq!(frame.es, USER_DATA_SEL);
+        assert_eq!(frame.fs, USER_DATA_SEL);
+        assert_eq!(frame.gs, USER_DATA_SEL);
+        assert_eq!(frame.cs, USER_TEXT_SEL as u64);
+        assert_eq!(frame.ss, USER_DATA_SEL as u64);
+        assert_eq!(frame.flags & (3 << 12), 0);
+        assert_ne!(frame.flags & 0x200, 0);
+        assert!(Ureg::is_canonical_va(frame.pc));
+
+        // Null selectors (0) are valid in 64-bit mode and preserved.
+        let mut null_sels = Ureg::zeroed();
+        null_sels.pc = 0x20_0028;
+        null_sels.force_user_return();
+        assert_eq!((null_sels.ds, null_sels.es, null_sels.fs, null_sels.gs), (0, 0, 0, 0));
+        assert_eq!(null_sels.pc, 0x20_0028);
+    }
+
+    #[test]
+    fn canonical_va_predicates_pin_48bit_split() {
+        assert!(Ureg::is_canonical_user_va(0));
+        assert!(Ureg::is_canonical_user_va(0x0000_7fff_ffff_ffff));
+        assert!(!Ureg::is_canonical_user_va(0x0000_8000_0000_0000));
+        assert!(!Ureg::is_canonical_user_va(0xffff_8000_0000_0000));
+
+        assert!(Ureg::is_canonical_va(0x0000_7fff_ffff_ffff));
+        assert!(!Ureg::is_canonical_va(0x0000_8000_0000_0000));
+        assert!(!Ureg::is_canonical_va(0xffff_7fff_ffff_ffff));
+        assert!(Ureg::is_canonical_va(0xffff_8000_0000_0000));
+        assert!(Ureg::is_canonical_va(u64::MAX));
     }
 }

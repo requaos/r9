@@ -303,6 +303,7 @@ pub unsafe extern "C" fn intrspecial() {
         // compare would never recognize it), and every user GS base is
         // a canonical low-half address with bit 63 = 0.  testq sets SF
         // from bit 63; the pops leave the flags alone for the js.
+        movl $0, {CS_WITNESS_OFFSET}(%rsp);
         pushq %rax;
         pushq %rcx;
         pushq %rdx;
@@ -316,13 +317,12 @@ pub unsafe extern "C" fn intrspecial() {
         popq %rax;
         js 1f;
         swapgs;
-        // No witness bit: the return side re-tests the saved CS word
-        // itself (the donor's CMPW discipline — a stale upper byte in
-        // the pushed CS qword can never forge the swap-back decision).
+        movl $1, {CS_WITNESS_OFFSET}(%rsp);
         1:
         pushq ${intrcommon};
         retq;
         "#,
+        CS_WITNESS_OFFSET = const 28,
         MSR_GS_BASE = const cpu::MSR_GS_BASE,
         intrcommon = sym intrcommon,
         options(att_syntax))
@@ -340,16 +340,20 @@ pub unsafe extern "C" fn intrspecial() {
 #[unsafe(naked)]
 unsafe extern "C" fn intrregular() {
     naked_asm!(r#"
-        // Check if we need to execute `SWAPGS`.
-        // Skip if we're already in kernel mode.
+        // Initialize the per-entry SWAPGS witness unconditionally so
+        // stale stack bytes in the upper half of the pushed CS slot can
+        // never forge a swap-back on kernel-origin traps.
+        movl $0, {CS_WITNESS_OFFSET}(%rsp);
         cmpw ${KTEXT_SEL}, {CS_OFFSET}(%rsp);
         je 1f;
         swapgs;
+        movl $1, {CS_WITNESS_OFFSET}(%rsp);
         1:
         jmp {intrcommon}
         "#,
         KTEXT_SEL = const 8,
         CS_OFFSET = const 24,
+        CS_WITNESS_OFFSET = const 28,
         intrcommon = sym intrcommon,
         options(att_syntax));
 }
@@ -387,6 +391,8 @@ unsafe extern "C" fn intrcommon() {
         movq %r14, 13*8(%rsp);
         movq %r13, 12*8(%rsp);
         movq %r12, 11*8(%rsp);
+        movl {RCS_WITNESS_OFFSET}(%rsp), %r12d;
+        movl $0, {RCS_WITNESS_OFFSET}(%rsp);
         movq %r11, 10*8(%rsp);
         movq %r10, 9*8(%rsp);
         movq %r9, 8*8(%rsp);
@@ -441,22 +447,13 @@ unsafe extern "C" fn intrcommon() {
         andq $-16, %rsp;
         callq {trap};
         movq %rbx, %rsp;
-        // If we're returning to kernel mode, don't swap %gs — the
-        // donor's discipline (l64idt.s's return-side CMPW 48(SP)):
-        // re-test the SAVED CS WORD itself instead of a witness bit.
-        // A witness bit in the pushed CS qword's upper bytes is only
-        // ever written on the from-user arm, so a kernel-origin frame
-        // inherits whatever stale bytes sit at that stack slot — on
-        // the Mach scheduler stack (the idle ticks) a stale set bit
-        // made the return swap %gs spuriously and left the per-CPU GS
-        // pair at ring-3 orientation mid-kernel, so the next SYSCALL
-        // entry's Mach-scratch store faulted (the 14-07 composed-gate
-        // root cause, caught by a GS-observation ring: the flip
-        // happened inside an idle-hlt tick's return).  The 16-bit
-        // compare reads only the selector bits the CPU pushed —
-        // immune to the stale upper bytes by construction.
-        cmpw ${KTEXT_SEL}, {RCS_OFFSET}(%rsp);
-        je 1f;
+        // Swap %gs back iff THIS entry executed swapgs (witnessed in
+        // callee-saved %r12d across trap() and any swtch inside it, with
+        // the high dword of Ureg.cs cleared before Rust saw the frame).
+        // Testing CS==8 here broke intrspecial (#DB/NMI/#BP/#DF) whenever
+        // it interrupted an entry/exit window with CS==8 and user GSBASE.
+        testl %r12d, %r12d;
+        jz 1f;
         swapgs;
         1:
         // Restore the general purpose registers.
@@ -494,8 +491,7 @@ unsafe extern "C" fn intrcommon() {
         "#,
         TRAPNO_OFFSET = const UREG_TRAPNO_OFFSET,
         trap = sym trap,
-        KTEXT_SEL = const 8,
-        RCS_OFFSET = const UREG_CS_OFFSET,
+        RCS_WITNESS_OFFSET = const (UREG_CS_OFFSET + 4),
         options(att_syntax))
 }
 
@@ -735,6 +731,7 @@ pub unsafe extern "C" fn trap_return(frame: *mut Ureg) -> ! {
         testb $3, 19*8(%rsp);
         je 1f;
         swapgs;
+        movw 15*8+6(%rsp), %gs;
         1:
         // The GP half — true user values, from the frame.
         movq 0*8(%rsp), %rax;
@@ -752,11 +749,12 @@ pub unsafe extern "C" fn trap_return(frame: *mut Ureg) -> ! {
         movq 12*8(%rsp), %r13;
         movq 13*8(%rsp), %r14;
         movq 14*8(%rsp), %r15;
-        // The packed segment quartet (frame 120..126).
+        // The packed segment quartet (frame 120..126); %gs is loaded
+        // only on the CPL3 branch above so a kernel resume never zeroes
+        // IA32_GS_BASE (&Mach).
         movw 15*8+0(%rsp), %ds;
         movw 15*8+2(%rsp), %es;
         movw 15*8+4(%rsp), %fs;
-        movw 15*8+6(%rsp), %gs;
         // Skip the carve + type + error (18 qwords) to the hardware
         // half; iretq pops ip/cs/flags, plus sp/ss when the target is
         // ring 3 (every frame this era).
@@ -1076,6 +1074,35 @@ mod tests {
             body[..call].lines().any(|l| l.trim() == "cld;"),
             "intrcommon must execute cld before `callq {{trap}}`"
         );
+    }
+
+    #[test]
+    fn intr_entries_track_swapgs_witness_without_stale_stack_bytes() {
+        let src = include_str!("trap.rs");
+        let spec = src
+            .split("pub unsafe extern \"C\" fn intrspecial()")
+            .nth(1)
+            .and_then(|s| s.split("unsafe extern \"C\" fn intrregular()").next())
+            .expect("intrspecial body");
+        assert!(spec.contains("movl $0, {CS_WITNESS_OFFSET}(%rsp);"));
+        assert!(spec.contains("movl $1, {CS_WITNESS_OFFSET}(%rsp);"));
+
+        let reg = src
+            .split("unsafe extern \"C\" fn intrregular()")
+            .nth(1)
+            .and_then(|s| s.split("unsafe extern \"C\" fn intrcommon()").next())
+            .expect("intrregular body");
+        assert!(reg.contains("movl $0, {CS_WITNESS_OFFSET}(%rsp);"));
+        assert!(reg.contains("movl $1, {CS_WITNESS_OFFSET}(%rsp);"));
+
+        let common = src
+            .split("unsafe extern \"C\" fn intrcommon()")
+            .nth(1)
+            .and_then(|s| s.split("pub unsafe extern \"C\" fn syscallentry()").next())
+            .expect("intrcommon body");
+        assert!(common.contains("movl {RCS_WITNESS_OFFSET}(%rsp), %r12d;"));
+        assert!(common.contains("movl $0, {RCS_WITNESS_OFFSET}(%rsp);"));
+        assert!(common.contains("testl %r12d, %r12d;"));
     }
 
     /// The boot CPU never sets CR4.FSGSBASE (l.S), so an FSGSBASE

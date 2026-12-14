@@ -220,6 +220,20 @@ pub fn dispatch(frame: &mut Ureg) -> bool {
 pub fn entry(_number: u64, frame: &mut Ureg) {
     let restored = dispatch(frame);
     deliver_notes(frame);
+    // Guard SYSRETQ (CVE-2012-0217) and IRETQ against a non-canonical
+    // user return PC (e.g. SYSCALL placed at 0x0000_7fff_ffff_fffe
+    // advancing RCX to 0x0000_8000_0000_0000): executing SYSRETQ at CPL0
+    // with a non-canonical RCX raises #GP(0) on the user RSP.
+    if !Ureg::is_canonical_user_va(frame.pc) {
+        if let Some(mut p) = crate::proc::current() {
+            exit_tail(&mut p, b"sys: trap");
+        }
+        frame.force_user_return();
+        // SAFETY: `frame` is this CPU's live kstack-top Ureg and
+        // `force_user_return` coerced `cs`/`ss`/`flags`/selectors/`pc`
+        // to valid canonical user-return state for `iretq`.
+        unsafe { crate::trap::trap_return(frame) }
+    }
     if restored {
         // SAFETY: frame is this proc's live SYSCALL Ureg at its kstack
         // top (the entry built it there — the same placement as an IDT
@@ -3097,6 +3111,60 @@ mod tests {
         assert!(!restored, "a refused NOTED writes -1 back through frame.ax");
         assert_eq!(frame.ax, u64::MAX);
         assert!(heap.iter().all(|&byte| byte == 0x5a), "the tampered memory is untouched");
+    }
+
+    #[test]
+    fn noted_sanitizes_tampered_data_selectors_in_saved_ureg() {
+        let mut mock = MockStack::new("tnotedsels");
+        let base = mock.base();
+        let len = mock.buf.len() as u64;
+        let first_page = (base as usize) & !(PAGE_SIZE_4K - 1);
+        let last_page = ((base as usize) + (len as usize) - 1) & !(PAGE_SIZE_4K - 1);
+        if last_page != first_page {
+            mock.proc()
+                .mapping_log
+                .insert(crate::proc::MappingRecord::at(last_page, last_page, SegKind::Stack))
+                .expect("second mock stack page");
+        }
+        mock.proc().segments.as_mut().unwrap().image = port::image::Image::new(
+            &[crate::proc::image_seg(0x20_0000, 0x1000, 0, 0x1000, true, false)],
+            0x20_0028,
+            0x1000,
+            usize::MAX,
+        )
+        .unwrap();
+        mock.proc().note_stack =
+            Some(crate::proc::notes::StackRange::new(base, base + len));
+        mock.proc().notified = true;
+        let nureg = base + 64;
+        mock.proc().note_ureg = nureg;
+
+        let mut saved = Ureg::zeroed();
+        saved.pc = 0x20_0028;
+        saved.sp = base + 32;
+        saved.ds = 0xdead;
+        saved.es = 0x0010;
+        saved.fs = 0x0030;
+        saved.gs = 0x0013;
+        saved.cs = 0x0008;
+        saved.ss = 0x0010;
+        saved.flags = 3 << 12;
+        mock.put(56, 0); // chain word at nureg - 8
+        saved.copy_to_saved(&mut mock.buf[64..64 + UREG_SIZE]);
+
+        let mut frame = Ureg::zeroed();
+        frame.bp = NOTED;
+        frame.sp = base;
+        mock.put(8, NCONT);
+        let restored = dispatch_proc(NOTED, &mut frame, mock.proc());
+        assert!(restored);
+        assert_eq!(frame.ds, crate::trap::USER_DATA_SEL);
+        assert_eq!(frame.es, crate::trap::USER_DATA_SEL);
+        assert_eq!(frame.fs, crate::trap::USER_DATA_SEL);
+        assert_eq!(frame.gs, crate::trap::USER_DATA_SEL);
+        assert_eq!(frame.cs, crate::trap::USER_TEXT_SEL as u64);
+        assert_eq!(frame.ss, crate::trap::USER_DATA_SEL as u64);
+        assert_eq!(frame.flags & (3 << 12), 0);
     }
 
     /// ERRSTR(41) routed from frame.bp: args materialize from SP+8
