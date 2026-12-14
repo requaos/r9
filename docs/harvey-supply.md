@@ -1,5 +1,10 @@
 # Harvey supply: the pinned input, the Mac builders, pin bumps and local overrides
 
+> **Retired (Phase 16, 2026-12-14).** `inputs.harvey`, the tree
+> derivations and every Harvey environment variable are gone. The
+> carried supply lives in [`sys/bootstrap/`](../sys/bootstrap/); the rest
+> of this document is the historical pin and supply record.
+
 This document is the owner's and the executor's reference for how r9 obtains
 Harvey: the pinned flake input, the Mac Linux-builder registration that lets
 the tree derivations build on this aarch64-darwin host, the pin-bump practice,

@@ -8,6 +8,13 @@
 
 r9 is a multi-core Plan 9 kernel, authenticated `9P2000.aead` mesh fabric, and native Rust standard library (`libstd_r9`). It boots a full Plan 9 environment (`init` → `paqfs` → `rc` → `cpu` / `drawterm` → `rio`) on QEMU `q35` (`x86_64`) and `virt` (`aarch64`), and runs ordinary Rust `std` binaries compiled directly to static ELF64 over Plan 9 system calls.
 
+> **Harvey is retired and archived read-only (Phase 16).** The `inputs.harvey` flake input, the
+> `vendor/harvey/` tree and every composed gate's Harvey dependency are
+> gone; the last Harvey pin (`c697666`) is archived read-only. The six
+> carried Plan 9 compilers and their headers live in
+> [`sys/bootstrap/`](sys/bootstrap/), and [`tools/r9term`](tools/r9term/)
+> replaces the legacy Harvey drawterm.
+
 ---
 
 ## Historical Lineage
