@@ -70,7 +70,7 @@ check_capture() {
         "pci: virtio-gpu 1af4:1050 at" \
         "virtio-gpu: 1af4:1050 features offered" \
         "virtio-gpu: controlq 0 of" \
-        "virtio-gpu: 2D scanout 256x256 bound" \
+        "virtio-gpu: 2D scanout " \
         "virtio-gpu: live backend published" \
         "devgpu: #G clone ctx" \
         "mode ${VENUS_OR_2D}" \

@@ -21,6 +21,7 @@
     let
       # Intel-Mac tuple deliberately omitted — out of project scope (REQUIREMENTS.md)
       systems = [ "aarch64-darwin" "aarch64-linux" "x86_64-linux" ];
+      defaultResolution = "1024x768";
       forAllSystems = nixpkgs.lib.genAttrs systems;
       pkgsFor = system: import nixpkgs {
         inherit system;
@@ -1319,6 +1320,7 @@ EARLY
             program = "${mkScriptApp pkgs "boot-r9-desktop" ./nix/gates/boot-r9-desktop.sh ''
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt-desktop-release}"
               export R9_QEMU="${desktopQemu}/bin/qemu-system-aarch64"
+              export R9_DEFAULT_RESOLUTION="${defaultResolution}"
             '' bootR9DesktopRuntimeInputs}/bin/boot-r9-desktop";
           };
         }
