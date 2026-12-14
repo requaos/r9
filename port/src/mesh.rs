@@ -194,29 +194,59 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
         if c.devno != 0 && mount_endpoint(c.devno).is_none() {
             return Err("mesh: unknown connection");
         }
-        let id = crate::attach::create_ring().map_err(|_| "mesh: ring segment unavailable")?;
-        if c.devno != 0 {
-            let node = LockNode::new();
-            let mut rings = CONN_RINGS.lock(&node);
-            if let Some(slot) = rings.iter_mut().find(|(conn, _)| *conn == c.devno) {
-                slot.1 = id;
-            } else {
-                rings.push((c.devno, id));
+        if c.devno == 0 {
+            let id = crate::attach::create_ring().map_err(|_| "mesh: ring segment unavailable")?;
+            nc.ring = Some(id);
+        } else {
+            let existing = {
+                let node = LockNode::new();
+                CONN_RINGS
+                    .lock(&node)
+                    .iter()
+                    .find(|(conn, _)| *conn == c.devno)
+                    .map(|(_, id)| *id)
+            };
+            if let Some(id) = existing
+                && crate::attach::ring_alive(id)
+            {
+                nc.ring = Some(id);
+                return Ok(nc);
             }
-            if let Ok(ring) = MappedRing::attach(id, 16, 64 * 1024) {
-                crate::ring::hold(id);
+            let id = crate::attach::create_ring().map_err(|_| "mesh: ring segment unavailable")?;
+            let ring = match MappedRing::attach(id, 16, 64 * 1024) {
+                Ok(ring) => Arc::new(ring),
+                Err(_) => {
+                    crate::attach::release_ring(id);
+                    return Err("mesh: ring attach failed");
+                }
+            };
+            crate::ring::hold(id);
+            let mut retired = None;
+            {
+                let node = LockNode::new();
+                let mut rings = CONN_RINGS.lock(&node);
+                if let Some(slot) = rings.iter_mut().find(|(conn, _)| *conn == c.devno) {
+                    retired = Some(slot.1);
+                    slot.1 = id;
+                } else {
+                    rings.push((c.devno, id));
+                }
                 let mut jobs = RING_JOBS.lock(&node);
                 if let Some(slot) = jobs.iter_mut().find(|job| job.conn == c.devno) {
-                    slot.ring = Arc::new(ring);
+                    slot.ring = ring;
                 } else {
-                    jobs.push(RingJob { conn: c.devno, ring: Arc::new(ring) });
+                    jobs.push(RingJob { conn: c.devno, ring });
                 }
-                drop(jobs);
-                drop(rings);
-                start_ring_worker();
             }
+            if let Some(old) = retired
+                && old != id
+            {
+                crate::ring::unhold(old);
+                crate::attach::release_ring(old);
+            }
+            start_ring_worker();
+            nc.ring = Some(id);
         }
-        nc.ring = Some(id);
     }
     Ok(nc)
 }
@@ -927,6 +957,12 @@ impl FactotumRpc {
     }
 }
 
+impl Drop for FactotumRpc {
+    fn drop(&mut self) {
+        crate::namec::close_chan(&self.chan);
+    }
+}
+
 fn strip_prefix<'a>(reply: &'a [u8], prefix: &[u8]) -> Result<&'a [u8]> {
     reply.strip_prefix(prefix).ok_or("mesh: factotum reply shape")
 }
@@ -1206,10 +1242,14 @@ fn write_frame(io: &mut dyn MntIo, frame: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// The exported tree: the boot paqfs root, with one chan per walked qid.
+/// Cap single exported `RootVfs::read` allocations against untrusted `Tread`
+/// counts (`dispatch_base` forwards `Tread.count` unclamped).
+const MAX_ROOT_VFS_READ: usize = 64 * 1024;
+
+/// The exported tree: the boot paqfs root, with refcounted chans per walked qid.
 struct RootVfs {
     root: Chan,
-    chans: BTreeMap<u64, Chan>,
+    chans: BTreeMap<u64, (Chan, usize)>,
 }
 
 impl RootVfs {
@@ -1221,12 +1261,21 @@ impl RootVfs {
     }
 
     fn opened(&mut self, qid: &Qid, mode: u32) -> core::result::Result<&mut Chan, &'static str> {
-        let c = self.chans.get_mut(&qid.path).ok_or("mesh: no such qid")?;
+        let (c, _) = self.chans.get_mut(&qid.path).ok_or("mesh: no such qid")?;
         if !c.copen {
             let opened = crate::namec::open_chan(c, mode).map_err(|_| "mesh: open failed")?;
             *c = opened;
         }
         Ok(c)
+    }
+}
+
+impl Drop for RootVfs {
+    fn drop(&mut self) {
+        for (_, (c, _)) in core::mem::take(&mut self.chans) {
+            crate::namec::close_chan(&c);
+        }
+        crate::namec::close_chan(&self.root);
     }
 }
 
@@ -1236,13 +1285,20 @@ impl ExportVfs for RootVfs {
     }
 
     fn walk(&mut self, from: &Qid, name: &[u8]) -> core::result::Result<Qid, &'static str> {
-        let base = match self.chans.get(&from.path) {
-            Some(c) => c.dup(),
-            None => self.root.dup(),
+        let nc = if let Some((base, _)) = self.chans.get(&from.path) {
+            crate::namec::walk_one(base, name).map_err(|_| "mesh: no such file")?
+        } else if from.path == self.root.qid.path {
+            crate::namec::walk_one(&self.root, name).map_err(|_| "mesh: no such file")?
+        } else {
+            return Err("mesh: no such qid");
         };
-        let nc = crate::namec::walk_one(&base, name).map_err(|_| "mesh: no such file")?;
         let qid = nc.qid;
-        self.chans.insert(qid.path, nc);
+        if let Some((_, refs)) = self.chans.get_mut(&qid.path) {
+            *refs = refs.saturating_add(1);
+            crate::namec::close_chan(&nc);
+        } else {
+            self.chans.insert(qid.path, (nc, 1));
+        }
         Ok(qid)
     }
 
@@ -1253,9 +1309,10 @@ impl ExportVfs for RootVfs {
         count: u32,
     ) -> core::result::Result<Vec<u8>, &'static str> {
         let c = self.opened(qid, OREAD)?;
-        let mut buf = vec![0u8; count as usize];
+        let cap = (count as usize).min(MAX_ROOT_VFS_READ);
+        let mut buf = vec![0u8; cap];
         let n = crate::namec::pread(c, &mut buf, offset).map_err(|_| "mesh: read failed")? as usize;
-        buf.truncate(n);
+        buf.truncate(n.min(cap));
         Ok(buf)
     }
 
@@ -1269,7 +1326,15 @@ impl ExportVfs for RootVfs {
     }
 
     fn clunk(&mut self, qid: &Qid) {
-        if let Some(c) = self.chans.remove(&qid.path) {
+        let drop_chan = match self.chans.get_mut(&qid.path) {
+            Some((_, refs)) if *refs > 1 => {
+                *refs -= 1;
+                None
+            }
+            Some(_) => self.chans.remove(&qid.path).map(|(c, _)| c),
+            None => None,
+        };
+        if let Some(c) = drop_chan {
             crate::namec::close_chan(&c);
         }
     }
@@ -1400,6 +1465,14 @@ fn ring_worker() -> ! {
             }
             let Some((mnt, root_fid)) = mount_endpoint(conn) else {
                 ring.set_flags(crate::ring::RING_ENABLED | crate::ring::RING_HUNGUP);
+                let id = ring.id();
+                {
+                    let node = LockNode::new();
+                    RING_JOBS.lock(&node).retain(|job| !Arc::ptr_eq(&job.ring, &ring));
+                    CONN_RINGS.lock(&node).retain(|(c, seg)| !(*c == conn && *seg == id));
+                }
+                crate::ring::unhold(id);
+                crate::attach::release_ring(id);
                 continue;
             };
             let mut io = MountRingIo { mnt, fid: root_fid, offset: 0 };
@@ -1564,5 +1637,38 @@ mod tests {
         drop(guard);
         let guard = ChanGuard::new(Chan::new(DEV_MNT, qid, 0));
         let _ = guard.disarm();
+    }
+
+    #[test]
+    fn root_vfs_refcounts_multi_fid_walks_rejects_bogus_from_qid_and_caps_huge_reads() {
+        let root = attach(b"").expect("#m root");
+        let mut vfs = RootVfs { root, chans: BTreeMap::new() };
+        let root_qid = vfs.root_qid();
+
+        // Unknown `from` qid must fail instead of silently walking from `self.root`!
+        let bogus = Qid { path: 0xDEAD_BEEF, vers: 0, typ: QTDIR };
+        assert!(
+            vfs.walk(&bogus, b"status").is_err(),
+            "walk from unknown qid must not silently fall back to root"
+        );
+
+        // Two distinct client fids walk the same `status` file -> same qid.path.
+        let q1 = vfs.walk(&root_qid, b"status").expect("first walk status");
+        let q2 = vfs.walk(&root_qid, b"status").expect("second walk status");
+        assert_eq!(q1.path, q2.path);
+
+        // First fid reads and clunks; second fid must STILL be able to read!
+        let d1 = vfs.read(&q1, 0, 64).expect("read via first fid");
+        assert!(!d1.is_empty());
+        vfs.clunk(&q1);
+
+        // Huge untrusted `count` (u32::MAX -> 4 GiB) must be capped safely,
+        // and `q2` must still be alive after `q1` clunked.
+        let d2 = vfs
+            .read(&q2, 0, u32::MAX)
+            .expect("second fid on same qid must survive first fid's clunk and cap u32::MAX");
+        assert_eq!(d2, d1);
+        vfs.clunk(&q2);
+        assert!(vfs.read(&q2, 0, 64).is_err(), "final clunk drops the qid chan");
     }
 }

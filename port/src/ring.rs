@@ -207,7 +207,8 @@ impl RingShared {
             .and_then(|bytes| bytes.checked_mul(2))
             .ok_or(RingError::Invalid)?;
         let data_off = (RING_HEADER_LEN + desc_bytes).div_ceil(4096) * 4096;
-        if data_off.checked_add(data_len).is_none() {
+        let total_bytes = data_off.checked_add(data_len).ok_or(RingError::Invalid)?;
+        if u32::try_from(total_bytes).is_err() {
             return Err(RingError::Invalid);
         }
         let words = entries * DESC_WORDS * 2;
@@ -496,6 +497,13 @@ pub fn held(id: crate::attach::SharedId) -> bool {
     HELD.lock(&node).contains(&id)
 }
 
+/// Drop the kernel consumer reference to `id` once the connection's ring
+/// retires so `attach::release_ring` can free the backing pages.
+pub fn unhold(id: crate::attach::SharedId) {
+    let node = crate::mcslock::LockNode::new();
+    HELD.lock(&node).retain(|held| *held != id);
+}
+
 /// A ring whose words live in an arch file-backed `SharedSegment` (the live
 /// `#m/<conn>/ring` node).  `port` reaches the pages only through the safe
 /// word hooks, so this module stays `#[forbid(unsafe_code)]`.
@@ -526,7 +534,8 @@ impl MappedRing {
             .and_then(|bytes| bytes.checked_mul(2))
             .ok_or(RingError::Invalid)?;
         let data_off = (RING_HEADER_LEN + desc_bytes).div_ceil(4096) * 4096;
-        if data_off.checked_add(data_len).is_none() {
+        let total_bytes = data_off.checked_add(data_len).ok_or(RingError::Invalid)?;
+        if u32::try_from(total_bytes).is_err() {
             return Err(RingError::Invalid);
         }
         let ring = MappedRing { id, entries, data_off, data_len };
@@ -544,6 +553,11 @@ impl MappedRing {
         ring.store(10, 0, Ordering::Release);
         ring.store(11, RING_ENABLED, Ordering::Release);
         Ok(ring)
+    }
+
+    /// Backing shared segment handle.
+    pub fn id(&self) -> crate::attach::SharedId {
+        self.id
     }
 
     fn load(&self, index: usize) -> u32 {
@@ -582,10 +596,10 @@ impl MappedRing {
     }
 
     fn read_arena(&self, off: u32, len: u32) -> Vec<u8> {
-        let base = (self.data_off as u32 + off) / 4;
+        let base = (self.data_off + off as usize) / 4;
         let mut out = Vec::with_capacity(len as usize);
         let mut left = len as usize;
-        let mut at = base as usize;
+        let mut at = base;
         while left > 0 {
             let word = self.load(at).to_le_bytes();
             let take = left.min(4);
@@ -597,16 +611,23 @@ impl MappedRing {
     }
 
     fn write_arena(&self, off: u32, data: &[u8]) {
-        let base = (self.data_off as u32 + off) / 4;
+        let base = (self.data_off + off as usize) / 4;
         for (i, chunk) in data.chunks(4).enumerate() {
             let mut word = [0u8; 4];
             word[..chunk.len()].copy_from_slice(chunk);
-            self.store(base as usize + i, u32::from_le_bytes(word), Ordering::Release);
+            self.store(base + i, u32::from_le_bytes(word), Ordering::Release);
         }
     }
 
     /// Submit one descriptor and payload (the host/live producer seam).
     pub fn submit(&self, desc: RingDesc, payload: &[u8]) -> Result<u32, RingError> {
+        let flags = self.flags();
+        if flags & RING_HUNGUP != 0 {
+            return Err(RingError::Hungup);
+        }
+        if flags & RING_ENABLED == 0 {
+            return Err(RingError::Invalid);
+        }
         if !desc.is_valid(self.data_len) {
             return Err(RingError::Invalid);
         }
