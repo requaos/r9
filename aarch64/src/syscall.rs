@@ -256,8 +256,12 @@ pub fn dispatch(frame: &mut TrapFrame) {
 /// never saw it because fresh demand-paged pages are zeroed).  (Arg0 is
 /// always clean: the stub materializes it from R0, whose upper half the
 /// caller's 32-bit op already zeroed.)
+fn sargs_base(sp: u64) -> Option<u64> {
+    sp.checked_add(8)
+}
+
 fn sargs(frame: &mut TrapFrame, proc: &mut Proc, arity: usize) -> Option<[u64; 5]> {
-    let base = frame.sp + 8;
+    let base = sargs_base(frame.sp)?;
     // Force resident + pin the syscall arg block on stack (plan 17-02, D-01:
     // stack pages may page out between syscalls).
     let block = UserSlice::new(proc, base, 8 * arity as u64).ok()?;
@@ -1473,6 +1477,27 @@ fn sys_semacquire(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     1
 }
 
+/// The donor's release is a cmpswap add (`while(!cmpswap(addr, value,
+/// value+delta))`): two releases on two processors must both land, a
+/// negative word or delta is rejected, and `i32` overflow is refused
+/// instead of panicking or wrapping the semaphore negative.
+fn sem_try_release(word: &core::sync::atomic::AtomicI32, delta: i32) -> Result<i32, &'static str> {
+    if delta < 0 {
+        return Err("bad arg in system call");
+    }
+    let mut cur = word.load(Ordering::SeqCst);
+    loop {
+        if cur < 0 {
+            return Err("bad arg in system call");
+        }
+        let next = cur.checked_add(delta).ok_or("bad arg in system call")?;
+        match word.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return Ok(next),
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
 /// SEMRELEASE(38): addr, delta.  The donor's syssemrelease: add `delta`
 /// to the word, then wake up to `delta` waiters registered on the
 /// word's PA (registration order, the donor semwakeup's list walk).
@@ -1490,17 +1515,12 @@ fn sys_semrelease(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         Ok(w) => w,
         Err(_) => return err(proc, "bad arg in system call"),
     };
-    let value = sem_word_read(&word);
-    if delta < 0 || value < 0 {
-        return err(proc, "bad arg in system call");
-    }
     let Some(pa) = sem_word_pa(proc, addr) else {
         return err(proc, "bad arg in system call");
     };
-    let new = value + delta;
-    // The donor's release is a cmpswap add (`while(!cmpswap(addr, value,
-    // value+delta))`): two releases on two processors must both land.
-    sem_word(&word).fetch_add(delta, Ordering::SeqCst);
+    let Ok(new) = sem_try_release(sem_word(&word), delta) else {
+        return err(proc, "bad arg in system call");
+    };
     proc::sem_wake(pa, delta as u64);
     new as u64
 }
@@ -1529,7 +1549,8 @@ pub(crate) fn copy_exec_args(
             if argv.len() >= MAX_EXEC_ARGS {
                 return Err("exec: too many args");
             }
-            let slot_va = argv_va + 8 * argv.len() as u64;
+            let slot_va =
+                argv_va.checked_add(8 * argv.len() as u64).ok_or("exec: bad argv block")?;
             // Force resident + pin the argv slot (plan 17-02, D-01).
             let slot = UserSlice::new(proc, slot_va, 8).map_err(|_| "exec: bad argv block")?;
             let ptr = slot.read_u64(0).ok_or("exec: bad argv block")?;
@@ -3330,5 +3351,50 @@ mod segattach_slot_tests {
             );
         }
         assert_eq!(DISPATCH[33], None, "SEGFLUSH stays loud-None");
+    }
+}
+
+#[cfg(test)]
+mod semrelease_and_sargs_tests {
+    use super::{sargs_base, sem_try_release};
+    use core::sync::atomic::{AtomicI32, Ordering};
+
+    #[test]
+    fn semrelease_rejects_i32_overflow_without_panicking_or_mutating_word() {
+        let word = AtomicI32::new(i32::MAX);
+        assert_eq!(sem_try_release(&word, 1), Err("bad arg in system call"));
+        assert_eq!(word.load(Ordering::SeqCst), i32::MAX);
+
+        let neg = AtomicI32::new(-1);
+        assert_eq!(sem_try_release(&neg, 1), Err("bad arg in system call"));
+        assert_eq!(neg.load(Ordering::SeqCst), -1);
+
+        let ok = AtomicI32::new(2);
+        assert_eq!(sem_try_release(&ok, 3), Ok(5));
+        assert_eq!(ok.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn semrelease_concurrent_cas_never_wraps_negative_or_returns_duplicate_totals() {
+        let word = AtomicI32::new(0);
+        let (r1, r2) = std::thread::scope(|s| {
+            let a = s.spawn(|| sem_try_release(&word, 0x5000_0000));
+            let b = s.spawn(|| sem_try_release(&word, 0x5000_0000));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        // Exactly one 0x5000_0000 release fits in i32; the second must fail
+        // cleanly without wrapping the semaphore negative.
+        assert!(
+            (r1 == Ok(0x5000_0000) && r2.is_err()) || (r2 == Ok(0x5000_0000) && r1.is_err()),
+            "unexpected concurrent results: {r1:?}, {r2:?}",
+        );
+        assert_eq!(word.load(Ordering::SeqCst), 0x5000_0000);
+    }
+
+    #[test]
+    fn sargs_base_rejects_sp_near_u64_max_without_overflow_panic() {
+        assert_eq!(sargs_base(u64::MAX - 3), None);
+        assert_eq!(sargs_base(u64::MAX), None);
+        assert_eq!(sargs_base(0x1000), Some(0x1008));
     }
 }

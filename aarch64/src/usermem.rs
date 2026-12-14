@@ -309,7 +309,7 @@ impl UserString {
             if out.len() >= max {
                 return Err("string too long");
             }
-            let addr = va + out.len() as u64;
+            let addr = va.checked_add(out.len() as u64).ok_or("bad user address")?;
             proc.validate_user_range(addr, 1, false)?;
             let page = addr as usize & !(PAGE_SIZE_4K - 1);
             if ensured != Some(page) {
