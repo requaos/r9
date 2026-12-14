@@ -85,10 +85,13 @@ pub const MAX_CONTROL_MESSAGE: usize = 256;
 /// The port id packed into a qid path, if the path names a port.
 pub fn qid_port_id(path: u64) -> Option<u32> {
     if path & QID_CC_ALIAS_BIT != 0 {
+        if path & !(QID_CC_ALIAS_BIT | 0xFF) != 0 {
+            return None;
+        }
         let id = (path & 0xFF) as u32;
         (id < MAX_VIRTIO_PORTS as u32).then_some(id)
     } else if path >= QID_PORT_BASE {
-        let id = (path - QID_PORT_BASE) as u32;
+        let id = u32::try_from(path - QID_PORT_BASE).ok()?;
         (id < MAX_VIRTIO_PORTS as u32).then_some(id)
     } else {
         None
@@ -607,9 +610,14 @@ impl<B: VirtioPortBackend> VirtioPortDevice<B> {
 
     /// Drain the control queue and every port's RX queue.
     pub fn poll(&mut self) -> usize {
+        const MAX_POLL_CONTROLS: usize = 64;
         let mut handled = 0;
         let mut buf = vec![0u8; MAX_CONTROL_MESSAGE];
-        while let Ok(Some(n)) = self.backend.recv_control(&mut buf) {
+        for _ in 0..MAX_POLL_CONTROLS {
+            let Ok(Some(n)) = self.backend.recv_control(&mut buf) else {
+                break;
+            };
+            let n = min(n, buf.len());
             let message = Vec::from(&buf[..n]);
             if self.handle_control(&message).is_ok() {
                 handled += 1;
@@ -638,11 +646,22 @@ impl<B: VirtioPortBackend> VirtioPortDevice<B> {
                 self.ready = hdr.value != 0;
             }
             VIRTIO_CONSOLE_DEVICE_ADD => {
-                let slot = &mut self.ports[port_id as usize];
-                slot.active = true;
-                if slot.name.is_empty() {
-                    slot.name = format!("port{port_id}");
+                let name_collides = {
+                    let cur = &self.ports[port_id as usize].name;
+                    !cur.is_empty()
+                        && self.ports.iter().any(|p| p.active && p.id != port_id && p.name == *cur)
+                };
+                if self.ports[port_id as usize].name.is_empty() || name_collides {
+                    let mut fallback = format!("port{port_id}");
+                    if self.ports.iter().any(|p| p.active && p.id != port_id && p.name == fallback)
+                    {
+                        fallback = format!("port{port_id}-{port_id}");
+                    }
+                    let slot = &mut self.ports[port_id as usize];
+                    slot.name = fallback;
+                    slot.alias_cc = false;
                 }
+                self.ports[port_id as usize].active = true;
                 self.send_control_event(port_id, VIRTIO_CONSOLE_PORT_READY, 1, &[])?;
             }
             VIRTIO_CONSOLE_DEVICE_REMOVE => {
@@ -826,8 +845,12 @@ impl<B: VirtioPortBackend> VirtioPortDevice<B> {
             slot.guest_opens = slot.guest_opens.saturating_add(1);
             first
         };
-        if first {
-            self.send_control_event(port_id, VIRTIO_CONSOLE_PORT_OPEN, 1, &[])?;
+        if first
+            && let Err(e) = self.send_control_event(port_id, VIRTIO_CONSOLE_PORT_OPEN, 1, &[])
+        {
+            self.ports[port_id as usize].guest_opens =
+                self.ports[port_id as usize].guest_opens.saturating_sub(1);
+            return Err(e);
         }
         let mut nc = c.dup();
         nc.mode = mode;
@@ -857,17 +880,18 @@ impl<B: VirtioPortBackend> VirtioPortDevice<B> {
     // -- reads and writes ---------------------------------------------------
 
     pub fn read(&mut self, c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+        let eff_offset = if offset == u64::MAX { c.offset } else { offset };
         match c.qid.path {
             QID_PORTS_DIR => {
                 let listing = self.dir_listing()?;
-                let n = copy_window(&listing, buf, offset);
-                c.offset = offset + n;
+                let n = copy_window(&listing, buf, eff_offset);
+                c.offset = eff_offset.saturating_add(n);
                 Ok(n)
             }
             QID_PORTS_CTL => {
                 let text = self.ctl_text();
-                let n = copy_window(text.as_bytes(), buf, offset);
-                c.offset = offset + n;
+                let n = copy_window(text.as_bytes(), buf, eff_offset);
+                c.offset = eff_offset.saturating_add(n);
                 Ok(n)
             }
             path => {
@@ -879,7 +903,7 @@ impl<B: VirtioPortBackend> VirtioPortDevice<B> {
                 let slot = &mut self.ports[port_id as usize];
                 let n = slot.rx_ring.pop_slice(buf);
                 if n > 0 {
-                    c.offset += n as u64;
+                    c.offset = c.offset.saturating_add(n as u64);
                     return Ok(n as u64);
                 }
                 if !slot.host_open {
@@ -1015,7 +1039,7 @@ fn push_dec(out: &mut String, value: u64) {
 }
 
 fn copy_window(bytes: &[u8], buf: &mut [u8], offset: u64) -> u64 {
-    let start = min(offset as usize, bytes.len());
+    let start = usize::try_from(offset).map(|o| min(o, bytes.len())).unwrap_or(bytes.len());
     let n = min(buf.len(), bytes.len() - start);
     buf[..n].copy_from_slice(&bytes[start..start + n]);
     n as u64

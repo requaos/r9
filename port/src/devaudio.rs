@@ -819,23 +819,24 @@ impl<B: AudioDmaBackend> AudioDevice<B> {
     // -- reads and writes ---------------------------------------------------
 
     pub fn read(&mut self, c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+        let eff_offset = if offset == u64::MAX { c.offset } else { offset };
         let node = qid_node(c.qid.path);
         match node {
             NODE_AUDIO => self.read_audio(buf),
             NODE_AUDIOCTL => {
                 let text = self.audiocontrol_text();
-                let n = copy_window(text.as_bytes(), buf, offset);
-                c.offset = offset + n;
+                let n = copy_window(text.as_bytes(), buf, eff_offset);
+                c.offset = eff_offset.saturating_add(n);
                 Ok(n)
             }
             NODE_AUDIOSTAT => {
                 let n = if self.stat_text_mode {
                     let text = self.audiostat_text();
-                    copy_window(text.as_bytes(), buf, offset)
+                    copy_window(text.as_bytes(), buf, eff_offset)
                 } else {
-                    copy_window(&self.audiostat_bytes(), buf, offset)
+                    copy_window(&self.audiostat_bytes(), buf, eff_offset)
                 };
-                c.offset = offset + n;
+                c.offset = eff_offset.saturating_add(n);
                 Ok(n)
             }
             _ => Err("devaudio: file is not readable"),
@@ -889,7 +890,9 @@ impl<B: AudioDmaBackend> AudioDevice<B> {
 }
 
 fn copy_window(bytes: &[u8], buf: &mut [u8], offset: u64) -> u64 {
-    let start = offset as usize;
+    let Ok(start) = usize::try_from(offset) else {
+        return 0;
+    };
     if start >= bytes.len() {
         return 0;
     }
