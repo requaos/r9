@@ -4907,3 +4907,85 @@ fn link_change_flushes_the_neighbor_view_and_bumps_generation() {
     assert_eq!(crate::devip::arp::test_len(), 0, "the stale neighbor view is flushed");
     crate::devip::arp::test_flush();
 }
+
+#[test]
+fn ipifc_remove_tears_down_announced_tcp_accept_pool_and_wakes_via_hooks() {
+    let _serial = fresh_scripted_stack();
+    crate::devip::stack::install_test_ether(StackCore::new_scripted_ether(
+        crate::devip::phyadapt::ScriptedEtherDev::new(GUEST_MAC),
+    ));
+    let ifc = crate::devip::conv::conv_alloc(Proto::Ipifc).expect("ifc conv");
+    crate::devip::ipifc::test_bind_ether(ifc);
+    crate::devip::ipifc::ctl(ifc, b"add", &[b"10.0.0.1", b"255.255.255.0"])
+        .expect("add 10.0.0.1");
+
+    let tcp = crate::devip::conv::conv_alloc(Proto::Tcp).expect("tcp listener");
+    crate::devip::proto::ctl_write(Proto::Tcp, tcp, b"announce 10.0.0.1!8080")
+        .expect("announce on 10.0.0.1!8080");
+    {
+        let g = stack::enter_stack();
+        let ether = g.ether.as_ref().expect("ether core");
+        assert!(
+            ether.sockets.iter().count() > 0,
+            "AcceptPool listening sockets must exist in ether core"
+        );
+    }
+    {
+        let node = crate::mcslock::LockNode::new();
+        let mut t = crate::devip::conv::TABLES.lock(&node);
+        t.table_mut(Proto::Tcp)[tcp].waiters.register(STUB_PID);
+    }
+    take_wake_log();
+
+    crate::devip::ipifc::ctl(ifc, b"remove", &[b"10.0.0.1", b"255.255.255.0"])
+        .expect("remove 10.0.0.1");
+
+    {
+        let g = stack::enter_stack();
+        let ether = g.ether.as_ref().expect("ether core");
+        assert_eq!(
+            ether.sockets.iter().count(),
+            0,
+            "ipifc remove must tear down all AcceptPool listening sockets"
+        );
+    }
+    assert!(
+        take_wake_log().contains(&STUB_PID),
+        "ipifc remove must wake blocked conv waiters via DevipHooks"
+    );
+
+    crate::devip::conv::conv_close(Proto::Tcp, tcp);
+    crate::devip::ipifc::test_unbind_ether();
+    crate::devip::conv::conv_close(Proto::Ipifc, ifc);
+}
+
+#[test]
+fn failed_announce_and_two_arg_connect_rollback_conv_state_to_idle() {
+    let _serial = fresh_scripted_stack();
+
+    let held = crate::devip::conv::conv_alloc(Proto::Tcp).expect("held listener");
+    crate::devip::proto::ctl_write(Proto::Tcp, held, b"announce *!9090").expect("announce 9090");
+
+    // Failed `announce` (port already in use) must roll ConvState::Announcing back to Idle.
+    let retry_ann = crate::devip::conv::conv_alloc(Proto::Tcp).expect("second listener");
+    assert!(
+        crate::devip::proto::ctl_write(Proto::Tcp, retry_ann, b"announce *!9090").is_err(),
+        "duplicate port announce must fail"
+    );
+    crate::devip::proto::ctl_write(Proto::Tcp, retry_ann, b"announce *!9091")
+        .expect("conv must return to Idle after failed announce so retry succeeds");
+
+    // Failed 2-arg `connect <remote> <taken_lport>` fails in `set_laddrport` and must
+    // roll ConvState::Connecting back to Idle rather than wedging in `connection in use`.
+    let dialer = crate::devip::conv::conv_alloc(Proto::Tcp).expect("dialer");
+    assert!(
+        crate::devip::proto::ctl_write(Proto::Tcp, dialer, b"connect 127.0.0.1!9090 9090").is_err(),
+        "2-arg connect with taken local port must fail"
+    );
+    crate::devip::proto::ctl_write(Proto::Tcp, dialer, b"announce *!9092")
+        .expect("conv must return to Idle after failed 2-arg connect");
+
+    crate::devip::conv::conv_close(Proto::Tcp, dialer);
+    crate::devip::conv::conv_close(Proto::Tcp, retry_ann);
+    crate::devip::conv::conv_close(Proto::Tcp, held);
+}

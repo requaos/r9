@@ -525,6 +525,8 @@ fn abort_local(sel: stack::CoreSel, local: &[u8; 16]) {
         let node = LockNode::new();
         let mut t = conv::TABLES.lock(&node);
         let mut removed: Vec<smoltcp::iface::SocketHandle> = Vec::new();
+        let mut pools: Vec<stack::AcceptPool> = Vec::new();
+        let mut estab_dec = 0usize;
         for c in t.table_mut(Proto::Tcp).iter_mut() {
             if c.sel != sel || c.laddr != *local {
                 continue;
@@ -532,13 +534,25 @@ fn abort_local(sel: stack::CoreSel, local: &[u8; 16]) {
             if let Some(handle) = c.sock.take() {
                 removed.push(handle);
             }
-            c.pool = None;
+            if let Some(pool) = c.pool.take() {
+                pools.push(pool);
+            }
+            if c.estab {
+                c.estab = false;
+                estab_dec += 1;
+            }
             let msg: Vec<u8> = b"devip: local address removed".to_vec();
             if c.hangup.is_none() {
                 c.hangup = Some(msg.clone());
             }
             c.errq.push_back(msg);
             c.waiters.drain_into(&mut pids);
+        }
+        for _ in 0..estab_dec {
+            super::proto::tcp_curr_estab_dec();
+        }
+        for pool in pools {
+            pool.teardown();
         }
         if !removed.is_empty() {
             let node = LockNode::new();
@@ -550,8 +564,12 @@ fn abort_local(sel: stack::CoreSel, local: &[u8; 16]) {
             }
         }
     }
-    for pid in pids {
-        let _ = crate::kproc::wake(&[pid]);
+    if !pids.is_empty() {
+        if let Ok(h) = stack::hooks() {
+            (h.wake)(&pids);
+        } else {
+            let _ = crate::kproc::wake(&pids);
+        }
     }
 }
 

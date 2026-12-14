@@ -296,21 +296,31 @@ fn ctl_connect(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
             c.restricted = true;
         }
         c.state = ConvState::Connecting;
-        match args.len() {
+        let bind_res = match args.len() {
             1 => {
                 // setladdr: the local address closest to the remote
                 // (address-class demux — contract §12.4), then setlport.
                 c.laddr = super::ipifc::find_local_ip(&c.raddr);
-                conv::setlport(&mut t, p, id)?;
+                conv::setlport(&mut t, p, id)
             }
             2 => {
                 let (ra, rp) = {
                     let c2 = &t.table(p)[id];
                     (c2.raddr, c2.rport)
                 };
-                set_laddrport(&mut t, p, id, args[1], false, ra, rp)?;
+                set_laddrport(&mut t, p, id, args[1], false, ra, rp)
             }
             _ => unreachable!(),
+        };
+        if let Err(e) = bind_res {
+            let c = &mut t.table_mut(p)[id];
+            c.state = ConvState::Idle;
+            c.laddr = IP_NOADDR;
+            c.lport = 0;
+            c.raddr = IP_NOADDR;
+            c.rport = 0;
+            c.restricted = false;
+            return Err(e);
         }
     }
     // The proto connect (icmp: create + bind the socket, Connected now).
@@ -375,9 +385,25 @@ fn ctl_announce(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
             c.rport = 0;
             c.state = ConvState::Announcing;
         }
-        set_laddrport(&mut t, p, id, args[0], true, IP_NOADDR, 0)?;
+        if let Err(e) = set_laddrport(&mut t, p, id, args[0], true, IP_NOADDR, 0) {
+            let c = &mut t.table_mut(p)[id];
+            c.state = ConvState::Idle;
+            c.laddr = IP_NOADDR;
+            c.lport = 0;
+            return Err(e);
+        }
     }
-    announce_proto(p, id)?;
+    if let Err(reason) = announce_proto(p, id) {
+        let node = LockNode::new();
+        let mut t = conv::TABLES.lock(&node);
+        let c = &mut t.table_mut(p)[id];
+        if c.state == ConvState::Announcing {
+            c.state = ConvState::Idle;
+            c.laddr = IP_NOADDR;
+            c.lport = 0;
+        }
+        return Err(reason);
+    }
     {
         let node = LockNode::new();
         let mut t = conv::TABLES.lock(&node);
