@@ -409,6 +409,10 @@ fn page_in_bulkpage(
         let _ = map_active_user(page_va, Entry::empty());
         return Err(reason);
     }
+    pager.note_mapped(fault_va);
+    if port::pager_bridge::first_bulkpage_fault(proc.pid) {
+        println!("mesh: bulkpage fault pid={} va={:#x}", proc.pid, page_va);
+    }
     Ok(())
 }
 
@@ -606,7 +610,11 @@ pub(crate) fn ensure_user_resident(
                     });
                 }
                 if !mapped {
-                    page_in_from_image(proc, page, kind)?;
+                    if let Some((pager, _)) = port::pager_bridge::pager_for(proc.pid, page) {
+                        page_in_bulkpage(proc, pager, page, page, kind)?;
+                    } else {
+                        page_in_from_image(proc, page, kind)?;
+                    }
                 }
             }
             Some(SegKind::Data) => {

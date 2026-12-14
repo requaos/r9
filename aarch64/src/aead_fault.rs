@@ -185,6 +185,25 @@ impl port::pager_bridge::ArchFaultCommit for KernelFrames {
         // this mapping and no other CPU writes it.
         unsafe { commit_page(dst, plain_4k, hot_cache_line) };
     }
+
+    fn alloc_cipher_frame(&self) -> Option<u32> {
+        crate::pagealloc::allocate_physpage()
+            .ok()
+            .map(|pa| (pa.addr() / PAGE_SIZE_4K as u64) as u32)
+    }
+
+    fn free_cipher_frame(&self, cipher_pfn: u32) {
+        let pa = port::mem::PhysAddr::new(u64::from(cipher_pfn) * PAGE_SIZE_4K as u64);
+        if let Err(err) = crate::pagealloc::deallocate_physpage(pa) {
+            port::println!("bulkpage: cipher frame {cipher_pfn} free failed: {err:?}");
+        }
+    }
+}
+
+impl port::pager_bridge::IngressFrameSink for KernelFrames {
+    fn write_cipher_frame(&self, cipher_pfn: u32, page: &[u8; PAGE_SIZE_4K]) {
+        <Self as port::pager_bridge::ArchFaultCommit>::write_cipher_frame(self, cipher_pfn, page);
+    }
 }
 
 #[cfg(test)]

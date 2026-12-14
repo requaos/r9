@@ -462,11 +462,21 @@ pub enum ByteBacking {
     /// block on the server), so the bytes are kernel-owned from exec on.
     /// Arc-shared across rfork (the source-handle clone).
     Mnt { file: Arc<Vec<u8>> },
+    /// The header/program-header window an exec parses before staging
+    /// (its nominal `len` stands in for the file length).
+    MntProbe { file: Arc<Vec<u8>>, len: u64 },
+    /// A mounted exec image whose Exec/Rodata whole pages arrived as
+    /// sealed `BulkPage` frames; `file` holds every other byte.
+    MntSealed {
+        file: Arc<Vec<u8>>,
+        pages: Vec<port::pager_bridge::SealedImagePage>,
+        mnt: Arc<port::devmnt::Mnt>,
+    },
 }
 
 impl ByteBacking {
     /// Read the file's bytes at `file_off` into `dst` (exec + the pager's
-    /// shared byte window), clamped to the file's length; returns the byte
+    /// shared byte window), clamped to the backing's length; returns the byte
     /// count (0 at/past EOF).
     pub fn read_at(&self, file_off: u64, dst: &mut [u8]) -> Result<usize> {
         match self {
@@ -474,7 +484,9 @@ impl ByteBacking {
                 let fs = port::paqfs::Paqfs::open_image(image)?;
                 fs.read_at(dir, file_off, dst)
             }
-            ByteBacking::Mnt { file } => {
+            ByteBacking::Mnt { file }
+            | ByteBacking::MntProbe { file, .. }
+            | ByteBacking::MntSealed { file, .. } => {
                 if file_off >= file.len() as u64 {
                     return Ok(0);
                 }
@@ -487,11 +499,29 @@ impl ByteBacking {
     }
 
     /// The backing file's total length (the truncated-binary check):
-    /// the paqfs entry's recorded length / the staged buffer's length.
+    /// the paqfs entry's recorded length, the probe's nominal length, or the
+    /// staged buffer's length.
     pub fn file_len(&self) -> u64 {
         match self {
             ByteBacking::Paq { dir, .. } => u64::from(dir.length),
-            ByteBacking::Mnt { file } => file.len() as u64,
+            ByteBacking::MntProbe { len, .. } => *len,
+            ByteBacking::Mnt { file } | ByteBacking::MntSealed { file, .. } => file.len() as u64,
+        }
+    }
+
+    /// The exec pages staged through sealed `BulkPage` frames.
+    pub fn sealed_pages(&self) -> &[port::pager_bridge::SealedImagePage] {
+        match self {
+            ByteBacking::MntSealed { pages, .. } => pages,
+            _ => &[],
+        }
+    }
+
+    /// The mounted session whose pager registration runs the first cutover.
+    pub fn sealed_mnt(&self) -> Option<&Arc<port::devmnt::Mnt>> {
+        match self {
+            ByteBacking::MntSealed { mnt, .. } => Some(mnt),
+            _ => None,
         }
     }
 }
@@ -1270,7 +1300,9 @@ fn derive_image_id(backing: &ByteBacking) -> u32 {
         ByteBacking::Paq { dir, image } => {
             dir.qid ^ (image.as_ptr() as usize as u32).rotate_left(16)
         }
-        ByteBacking::Mnt { file } => content_image_id(file),
+        ByteBacking::Mnt { file }
+        | ByteBacking::MntProbe { file, .. }
+        | ByteBacking::MntSealed { file, .. } => content_image_id(file),
     };
     if id == 0 { 1 } else { id }
 }
@@ -1971,6 +2003,10 @@ impl Proc {
     /// A written data page left the cache at its first write, so it is the
     /// proc's, and is freed here like any private page.
     pub fn free_user_mappings(&mut self) {
+        // DIST-16: drop this process's sealed exec pages from the pager
+        // registry first.  The pagers' frames that a mapping owns are freed
+        // by the walk below; frames still sealed are released at pager drop.
+        port::pager_bridge::unregister_process(self.pid);
         // An RFMEM member leaves its family BEFORE anything of its address
         // space goes, and waits the brk arms out (FAMILY_ARMS): a brk on a
         // sibling CPU edits the members through pointers, without the

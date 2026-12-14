@@ -21,7 +21,6 @@
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use core::sync::atomic::{AtomicI32, Ordering};
@@ -1474,7 +1473,7 @@ fn exec_backing_for(proc: &mut Proc, path: &[u8]) -> Result<ByteBacking, port::e
         return Err(port::errstr::Words::from("exec: no namespace (pre-exec)"));
     };
     let c = namec::namec(path, slash, dot, &proc.pgrp, NamecMode::Open)?;
-    let opened = match namec::open_chan(&c, OEXEC) {
+    let mut opened = match namec::open_chan(&c, OEXEC) {
         Ok(c) => c,
         Err(msg) => {
             port::namec::close_chan(&c);
@@ -1500,13 +1499,25 @@ fn exec_backing_for(proc: &mut Proc, path: &[u8]) -> Result<ByteBacking, port::e
             }
         }
         DEV_MNT => {
-            // A mounted binary is read WHOLE here — syscall context,
-            // where the 9P client's blocking is by design.
-            match port::devmnt::read_all(&opened, EXEC_STAGE_CAP) {
-                Ok(bytes) => ByteBacking::Mnt { file: Arc::new(bytes) },
-                Err(msg) => {
-                    port::namec::close_chan(&opened);
-                    return Err(port::errstr::Words::from(msg));
+            // A sealed mount stages its Exec/Rodata pages through page-aligned
+            // BulkPage Rreads; every other mount keeps the whole-file plain
+            // read (syscall context can block on RPCs by design).
+            if port::devmnt::sealed_transport(&opened).is_some() {
+                let staged = crate::exec::read_sealed_mnt_backing(&opened, EXEC_STAGE_CAP);
+                // The pager registration runs the deferred cutover; close the
+                // exec fid without pumping that cutover early.
+                port::devmnt::clunk_exec(&mut opened);
+                match staged {
+                    Ok(backing) => backing,
+                    Err(msg) => return Err(port::errstr::Words::from(msg)),
+                }
+            } else {
+                match port::devmnt::read_all(&opened, EXEC_STAGE_CAP) {
+                    Ok(bytes) => ByteBacking::Mnt { file: alloc::sync::Arc::new(bytes) },
+                    Err(msg) => {
+                        port::namec::close_chan(&opened);
+                        return Err(port::errstr::Words::from(msg));
+                    }
                 }
             }
         }

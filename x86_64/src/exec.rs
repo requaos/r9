@@ -25,6 +25,7 @@
 //! HEADTYPE 2 defaults: HEADR 40, INITTEXT 0x200000+HEADR, INITRND
 //! 0x200000) — published as amd64/ABI.md's stack-top policy section.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use port::mem::{PAGE_SIZE_4K, VirtRange};
 use port::Result;
@@ -285,6 +286,152 @@ fn read_image(backing: &ByteBacking) -> Result<Loaded> {
     }
     let aout = read_aout(backing)?;
     aout_loaded(&aout, backing.file_len())
+}
+
+/// The bytes an image parser must read plaintext: the ELF header plus its
+/// program-header table, or the 40-byte a.out header.
+fn header_prefix_len(head: &[u8]) -> Result<usize> {
+    if head.starts_with(&port::elf::MAGIC) {
+        if head.len() < port::elf::HEADER_SIZE {
+            return Err("exec: short ELF64 header");
+        }
+        let header = port::elf::parse_header(head, port::elf::Machine::X86_64)?;
+        let (at, len) = header.table();
+        at.checked_add(len).ok_or("exec: truncated binary")
+    } else {
+        Ok(HDR_SIZE)
+    }
+}
+
+/// Build the byte backing for a mounted binary whose session speaks sealed
+/// `BulkPage`.  The header and program headers are read normally; every
+/// page-aligned `Exec`/`Rodata` page is then staged as ciphertext through
+/// `devmnt::read_sealed_pages`, and only the remaining bytes are read
+/// plaintext.
+pub(crate) fn read_sealed_mnt_backing(c: &port::dat::Chan, cap: usize) -> Result<ByteBacking> {
+    let transport =
+        port::devmnt::sealed_transport(c).ok_or("exec: mount has no sealed transport")?;
+
+    // The plaintext parse window: the first page, extended when the program
+    // header table starts beyond it.  All exec reads are quiet: the whole
+    // image stages under one generation, and the registration-time pump
+    // below runs the cutover with every pager visible to its drain.
+    let mut head = alloc::vec![0u8; PAGE_SIZE_4K];
+    let n = port::devmnt::pread_quiet(c, 0, &mut head)?;
+    head.truncate(n);
+    if head.len() < HDR_SIZE {
+        return Err("exec: short read of a.out header");
+    }
+    // A #! script has no image of its own: the pre-pass re-resolves the
+    // interpreter, whose own mount decides whether its text is sealed.
+    if head.starts_with(b"#!") {
+        let file = port::devmnt::read_all(c, cap)?;
+        return Ok(ByteBacking::Mnt { file: Arc::new(file) });
+    }
+    let keep = header_prefix_len(&head)?;
+    if keep > head.len() {
+        let mut tail = alloc::vec![0u8; keep - head.len()];
+        let got = port::devmnt::pread_quiet(c, head.len() as u64, &mut tail)?;
+        if got < tail.len() {
+            return Err("exec: truncated binary");
+        }
+        head.extend_from_slice(&tail);
+    }
+
+    let probe = ByteBacking::MntProbe { file: Arc::new(head.clone()), len: u64::MAX };
+    let loaded = read_image(&probe)?;
+    let mut sealed = Vec::new();
+    for range in loaded.image.page_ranges() {
+        let mut va = range.start();
+        while va < range.end() {
+            if let Some(info) = loaded.image.page(va) {
+                if matches!(
+                    info.kind,
+                    port::image::ImageKind::Exec | port::image::ImageKind::Rodata
+                ) && info.read.len > 0
+                    && info.read.file_page().is_some()
+                {
+                    sealed.push((va, info.read.file_off));
+                }
+            }
+            va += PAGE_SIZE_4K;
+        }
+    }
+    if sealed.is_empty() {
+        return Err("exec: no page-aligned text to seal");
+    }
+    let (mount_id, generation, keys) =
+        transport.bulkpage_mount().ok_or("exec: mount has no bulkpage session")?;
+    let mnt = port::devmnt::mnt_of(c).ok_or("exec: mount has no 9P session")?;
+
+    let arch = Arc::new(crate::aead_fault::KernelFrames);
+    let mut pages = Vec::with_capacity(sealed.len());
+    let mut holes = Vec::with_capacity(sealed.len());
+    let mut file_len_hint = None;
+    for (va, file_off) in sealed {
+        let pager: Arc<dyn port::pager_bridge::BulkPagePager> = Arc::new(
+            port::pager_bridge::SealedSegmentPager::<1, crate::aead_fault::KernelFrames>::new(
+                mount_id,
+                va,
+                0,
+                Arc::new(port::pager_bridge::AeadBackingTable::<1>::new()),
+                generation,
+                keys.clone(),
+                Arc::clone(&arch),
+                true,
+            ),
+        );
+        let staged = port::devmnt::read_sealed_pages(c, file_off, 1, Arc::clone(&pager))?;
+        if staged.pages != 1 || staged.data_len() == 0 {
+            return Err("exec: a sealed text page did not stage");
+        }
+        let end = file_off + staged.data_len() as u64;
+        if (staged.data_len() as usize) < PAGE_SIZE_4K {
+            file_len_hint = Some(end);
+        }
+        holes.push((file_off, end));
+        pages.push(port::pager_bridge::SealedImagePage { va, pager, mount_id });
+    }
+    holes.sort_unstable();
+
+    let mut file = port::devmnt::read_all_except_quiet(c, cap, &holes)?;
+    if let Some(len) = file_len_hint
+        && file.len() as u64 > len
+    {
+        file.truncate(len as usize);
+    }
+    let keep = keep.min(file.len());
+    file[..keep].copy_from_slice(&head[..keep]);
+    Ok(ByteBacking::MntSealed { file: Arc::new(file), pages, mnt })
+}
+
+/// Install the sealed exec pages in the pager registry once the new image's
+/// tables stand, then run the deferred cutover: its drain now sees every
+/// staged page before the retiring keys are scrubbed.
+pub(crate) fn register_sealed_pages(
+    pid: u64,
+    pages: &[port::pager_bridge::SealedImagePage],
+    mnt: Option<&Arc<port::devmnt::Mnt>>,
+) {
+    if pages.is_empty() {
+        return;
+    }
+    let mount_id = pages[0].mount_id;
+    for page in pages {
+        port::pager_bridge::register_segment(port::pager_bridge::BulkPageSegment {
+            pid,
+            va_start: page.va,
+            va_end: page.va + PAGE_SIZE_4K,
+            pager: Arc::clone(&page.pager),
+            mount_id: page.mount_id,
+        });
+    }
+    port::println!("mesh: bulkpage exec staged mount={} pages={}", mount_id, pages.len());
+    if let Some(mnt) = mnt
+        && let Err(msg) = mnt.pump_rekey()
+    {
+        port::println!("mesh: bulkpage exec rekey deferred: {msg}");
+    }
 }
 
 /// A static ELF64 as its header and its program headers state it: the
@@ -634,6 +781,8 @@ pub fn exec_replace(
 ) -> Result<u64> {
     // PARSE first.
     let loaded = read_image(&backing)?;
+    let sealed_pages = backing.sealed_pages().to_vec();
+    let sealed_mnt = backing.sealed_mnt().cloned();
     // Every remaining VALIDATION check runs BEFORE the free: the
     // seed-fit arithmetic.
     check_seed_fit(args)?;
@@ -734,6 +883,10 @@ pub fn exec_replace(
         proc.free_detached_pages(&kept_records);
         crate::syscall::exit_tail(proc, msg.as_bytes());
     }
+
+    // DIST-16: the sealed exec pages enter the registry only once the new
+    // image's tables stand, so no fault can race the install.
+    register_sealed_pages(proc.pid, &sealed_pages, sealed_mnt.as_ref());
 
     // REWRITE THE LIVE UREG in place — the return path's restore +
     // SYSRETQ enters the new image.

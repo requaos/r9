@@ -467,6 +467,10 @@ fn page_in_bulkpage(
         super::pml4_unmap_user(proc.pml4_pa, page_va);
         return Err(reason);
     }
+    pager.note_mapped(fault_va);
+    if port::pager_bridge::first_bulkpage_fault(proc.pid) {
+        println!("mesh: bulkpage fault pid={} va={:#x}", proc.pid, page_va);
+    }
     if TRACE.load(Ordering::Relaxed) {
         println!("fault: bulkpage page-in va={page_va:#x} pfn={plain_pfn} gen-materialized");
     }
@@ -631,7 +635,11 @@ pub(crate) fn ensure_user_resident(
                     });
                 }
                 if !mapped {
-                    page_in_from_image(proc, page, kind)?;
+                    if let Some((pager, _)) = port::pager_bridge::pager_for(proc.pid, page) {
+                        page_in_bulkpage(proc, pager, page, page, kind)?;
+                    } else {
+                        page_in_from_image(proc, page, kind)?;
+                    }
                 }
             }
             Some(SegKind::Data) => {
