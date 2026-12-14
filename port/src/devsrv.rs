@@ -248,9 +248,11 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
     };
     let posted_access = posted.mode & crate::dat::OMASK;
     if posted_access != access && posted_access != ORDWR {
+        crate::namec::close_chan(&posted);
         return Err("devsrv: mode mismatch with the posted fd");
     }
     if !perm_allows(&owner, perm, mode) {
+        crate::namec::close_chan(&posted);
         return Err("devsrv: service permission denied");
     }
     Ok(posted)
@@ -276,29 +278,42 @@ pub fn write(c: &mut Chan, buf: &[u8], _offset: u64) -> Result<u64> {
     }
     let mut fd: u64 = 0;
     for &b in buf {
-        fd = fd * 10 + u64::from(b - b'0');
+        fd = fd
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(u64::from(b - b'0')))
+            .ok_or("devsrv: bad fd")?;
     }
     let chan = resolve_fd(fd)?;
     // The donor's srvwrite guards: a posted fd is a live, plain file —
     // never close-on-exec, remove-on-close, or an auth chan.
     if chan.cexec {
+        crate::namec::close_chan(&chan);
         return Err("devsrv: posted fd has close-on-exec");
     }
     if chan.rclose.is_some() {
+        crate::namec::close_chan(&chan);
         return Err("devsrv: posted fd has remove-on-close");
     }
     if chan.qid.typ & QTAUTH != 0 {
+        crate::namec::close_chan(&chan);
         return Err("devsrv: cannot post auth file in srv");
     }
-    let node = LockNode::new();
-    let mut guard = SRV.lock(&node);
-    let Some(e) = guard.0.iter_mut().find(|e| e.qid_path == c.qid.path) else {
-        return Err("devsrv: nonexistent service");
+    let post_err = {
+        let node = LockNode::new();
+        let mut guard = SRV.lock(&node);
+        match guard.0.iter_mut().find(|e| e.qid_path == c.qid.path) {
+            None => Some((chan, "devsrv: nonexistent service")),
+            Some(e) if e.chan.is_some() => Some((chan, "devsrv: service already posted")),
+            Some(e) => {
+                e.chan = Some(chan);
+                None
+            }
+        }
     };
-    if e.chan.is_some() {
-        return Err("devsrv: service already posted");
+    if let Some((rejected, err)) = post_err {
+        crate::namec::close_chan(&rejected);
+        return Err(err);
     }
-    e.chan = Some(chan);
     Ok(buf.len() as u64)
 }
 
@@ -352,7 +367,8 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
         let guard = SRV.lock(&node);
         for e in &guard.0 {
             let start = listing.len();
-            listing.resize(start + 41 + (2 + e.name.len()) + 3 * (2 + 6), 0);
+            let need = 41 + (2 + e.name.len()) + 2 * (2 + e.owner.len()) + (2 + 6);
+            listing.resize(start + need, 0);
             write_stat_record(
                 &mut listing[start..],
                 &e.name,
