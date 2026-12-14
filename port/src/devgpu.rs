@@ -634,7 +634,10 @@ pub fn decode_resource_attach_backing(buf: &[u8]) -> Result<AttachBacking> {
     }
     let resource = u32::from_le_bytes(buf[24..28].try_into().expect("4"));
     let count = u32::from_le_bytes(buf[28..32].try_into().expect("4")) as usize;
-    let need = CTRL_HDR_LEN + 8 + count * 16;
+    let Some(need) = count.checked_mul(16).and_then(|bytes| (CTRL_HDR_LEN + 8).checked_add(bytes))
+    else {
+        return Err("devgpu: bad RESOURCE_ATTACH_BACKING entry count");
+    };
     if count == 0 || buf.len() < need {
         return Err("devgpu: bad RESOURCE_ATTACH_BACKING entry count");
     }
@@ -1181,7 +1184,7 @@ impl GpuCtxMigTracker {
         if self.state != GpuCtxMigState::Frozen {
             return Err("devgpu: setfence requires a frozen context");
         }
-        if incoming_next_fence == 0 {
+        if incoming_next_fence == 0 || incoming_next_fence == u64::MAX {
             return Err("devgpu: invalid fence id");
         }
         if incoming_next_fence > self.next_fence_id {
@@ -1484,6 +1487,7 @@ impl<B: GpuBackend> GpuDevice<B> {
     // -- reads --------------------------------------------------------------
 
     pub fn read(&mut self, c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+        let eff_offset = if offset == u64::MAX { c.offset } else { offset };
         let node = qid_node(c.qid.path);
         let ctx_id = qid_ctx(c.qid.path);
         let bytes = match node {
@@ -1537,23 +1541,30 @@ impl<B: GpuBackend> GpuDevice<B> {
                 ctx.mig.serialize_state_bin(ctx_id)?
             }
             NODE_BLOB => {
-                let start = offset as usize;
                 let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
                     return Err("devgpu: no such context");
                 };
                 let Some(reply) = ctx.blob_replies.front() else {
                     return Err("devgpu: no blob reply pending");
                 };
+                let Ok(start) = usize::try_from(eff_offset) else {
+                    ctx.blob_replies.pop_front();
+                    c.offset = 0;
+                    return Ok(0);
+                };
                 if start >= reply.len() {
                     ctx.blob_replies.pop_front();
+                    c.offset = 0;
                     return Ok(0);
                 }
                 let n = core::cmp::min(buf.len(), reply.len() - start);
                 buf[..n].copy_from_slice(&reply[start..start + n]);
                 if start + n == reply.len() {
                     ctx.blob_replies.pop_front();
+                    c.offset = 0;
+                } else {
+                    c.offset = eff_offset.saturating_add(n as u64);
                 }
-                c.offset = offset + n as u64;
                 return Ok(n as u64);
             }
             NODE_FENCE => {
@@ -1570,13 +1581,15 @@ impl<B: GpuBackend> GpuDevice<B> {
             }
             _ => return Err("devgpu: file is not readable"),
         };
-        let start = offset as usize;
+        let Ok(start) = usize::try_from(eff_offset) else {
+            return Ok(0);
+        };
         if start >= bytes.len() {
             return Ok(0);
         }
         let n = core::cmp::min(buf.len(), bytes.len() - start);
         buf[..n].copy_from_slice(&bytes[start..start + n]);
-        c.offset = offset + n as u64;
+        c.offset = eff_offset.saturating_add(n as u64);
         Ok(n as u64)
     }
 
@@ -1773,9 +1786,10 @@ impl<B: GpuBackend> GpuDevice<B> {
             let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
                 return Err("devgpu: no such context");
             };
-            let pending = core::mem::take(&mut ctx.pending);
             let fence = ctx.next_fence;
-            ctx.next_fence += 1;
+            let next = fence.checked_add(1).ok_or("devgpu: fence id space exhausted")?;
+            let pending = core::mem::take(&mut ctx.pending);
+            ctx.next_fence = next;
             ctx.last_fence = fence;
             ctx.mig.next_fence_id = ctx.next_fence;
             (pending, fence)
@@ -1819,6 +1833,15 @@ impl<B: GpuBackend> GpuDevice<B> {
         }
         let src_rect = GpuRect::new(args[2], args[3], args[4], args[5]);
         let dst_rect = GpuRect::new(args[6], args[7], args[8], args[9]);
+        let valid_rect = |r: GpuRect| {
+            r.width > 0
+                && r.height > 0
+                && r.x.checked_add(r.width).is_some()
+                && r.y.checked_add(r.height).is_some()
+        };
+        if !valid_rect(src_rect) || !valid_rect(dst_rect) {
+            return Err("devgpu: invalid blit rectangle");
+        }
         self.backend.host_blit(ctx_id, src, dst, src_rect, dst_rect)
     }
 
@@ -1851,6 +1874,13 @@ impl<B: GpuBackend> GpuDevice<B> {
                     };
                     if words.next().is_some() {
                         return Err("devgpu: trailing blob alloc argument");
+                    }
+                    if self
+                        .contexts
+                        .get(&ctx_id)
+                        .is_some_and(|ctx| ctx.blob_replies.len() >= MAX_RESOURCES_PER_CTX)
+                    {
+                        return Err("devgpu: blob reply queue full");
                     }
                     let info = self.alloc_blob(ctx_id, size, usage, Some(slot))?;
                     // The opened blob fd names the staging segment, so the
@@ -1962,16 +1992,36 @@ impl<B: GpuBackend> GpuDevice<B> {
             slot_id as u64,
         );
         self.backend.submit_control(&create)?;
-        self.backend.submit_control(&encode_ctx_attach_resource(ctx_id, resource_id))?;
+        if let Err(e) = self.backend.submit_control(&encode_ctx_attach_resource(ctx_id, resource_id))
+        {
+            let _ = self.backend.submit_control(&encode_resource_unref(ctx_id, resource_id));
+            return Err(e);
+        }
         // A host-mappable staging blob is backed by a shared segment the
         // fd names: the user mapping is the same DMA-visible frames.
         let segment = match usage {
             BlobUsage::HostMappableStaging if crate::attach::ring_hooks_registered() => {
-                Some(crate::attach::create_ring()?)
+                match crate::attach::create_ring() {
+                    Ok(seg) => Some(seg),
+                    Err(e) => {
+                        let _ = self
+                            .backend
+                            .submit_control(&encode_ctx_detach_resource(ctx_id, resource_id));
+                        let _ = self
+                            .backend
+                            .submit_control(&encode_resource_unref(ctx_id, resource_id));
+                        return Err(e);
+                    }
+                }
             }
             _ => None,
         };
         let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
+            if let Some(seg) = segment {
+                crate::attach::release_ring(seg);
+            }
+            let _ = self.backend.submit_control(&encode_ctx_detach_resource(ctx_id, resource_id));
+            let _ = self.backend.submit_control(&encode_resource_unref(ctx_id, resource_id));
             return Err("devgpu: no such context");
         };
         ctx.resources.insert(
@@ -2059,7 +2109,8 @@ impl<B: GpuBackend> GpuDevice<B> {
             return Err("devgpu: context frozen");
         }
         let fence_id = ctx.next_fence;
-        ctx.next_fence += 1;
+        let next = fence_id.checked_add(1).ok_or("devgpu: fence id space exhausted")?;
+        ctx.next_fence = next;
         ctx.last_fence = fence_id;
         ctx.mig.next_fence_id = ctx.next_fence;
         let packet = encode_submit_3d(ctx_id, fence_id, cmds)?;
@@ -2075,9 +2126,10 @@ impl<B: GpuBackend> GpuDevice<B> {
         if ctx.mig.state != GpuCtxMigState::Running {
             return Err("devgpu: context frozen");
         }
-        let pending = core::mem::take(&mut ctx.pending);
         let fence_id = ctx.next_fence;
-        ctx.next_fence += 1;
+        let next = fence_id.checked_add(1).ok_or("devgpu: fence id space exhausted")?;
+        let pending = core::mem::take(&mut ctx.pending);
+        ctx.next_fence = next;
         ctx.last_fence = fence_id;
         ctx.mig.next_fence_id = ctx.next_fence;
         if !pending.is_empty() {
@@ -2124,25 +2176,31 @@ impl<B: GpuBackend> GpuDevice<B> {
         if ctx.refs != 0 {
             return;
         }
-        let resources: Vec<u32> = ctx.resources.keys().copied().collect();
-        for resource in resources {
-            let _ = self.free_blob(ctx_id, resource);
-        }
-        let _ = self.backend.submit_control(&encode_ctx_destroy(ctx_id));
-        self.contexts.remove(&ctx_id);
+        self.teardown_context(ctx_id);
     }
 
     /// Close a context by id (the kernel's `close` path in tests).
     pub fn close_context(&mut self, ctx_id: u32) {
-        let resources: Vec<u32> = match self.contexts.get(&ctx_id) {
-            Some(ctx) => ctx.resources.keys().copied().collect(),
-            None => return,
+        self.teardown_context(ctx_id);
+    }
+
+    fn teardown_context(&mut self, ctx_id: u32) {
+        let Some(ctx) = self.contexts.remove(&ctx_id) else {
+            return;
         };
-        for resource in resources {
-            let _ = self.free_blob(ctx_id, resource);
+        for (resource_id, blob) in ctx.resources {
+            if self.venus {
+                let _ =
+                    self.backend.submit_control(&encode_ctx_detach_resource(ctx_id, resource_id));
+                let _ = self.backend.submit_control(&encode_resource_unref(ctx_id, resource_id));
+            }
+            if let Some(segment) = blob.segment {
+                crate::attach::release_ring(segment);
+            }
         }
-        let _ = self.backend.submit_control(&encode_ctx_destroy(ctx_id));
-        self.contexts.remove(&ctx_id);
+        if self.venus {
+            let _ = self.backend.submit_control(&encode_ctx_destroy(ctx_id));
+        }
     }
 
     /// Bump the context's open count for a dup'd chan (the arch-side
