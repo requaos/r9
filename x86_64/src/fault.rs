@@ -142,19 +142,6 @@ pub fn user_fault(frame: &mut Ureg, cr2: u64) {
     let kind = segments.classify(va);
     let page_va = va & !(PAGE_SIZE_4K - 1);
 
-    // DIST-16: a page of a BulkPage-backed segment is sealed wire ciphertext
-    // until this fault.  The pager decrypts it at ChaCha20 counter
-    // 1 + 64 * page_idx through the audited architecture commit routine,
-    // then the leaf and the mapping record go in exactly as for an image page.
-    if let Some((pager, _mount_id)) = port::pager_bridge::pager_for(proc.pid, va) {
-        let kind = kind.unwrap_or(SegKind::Text);
-        if let Err(reason) = page_in_bulkpage(&mut proc, pager, va, page_va, kind) {
-            println!("user fault: {reason}");
-            unresolvable(frame, cr2, "bulkpage page-in");
-        }
-        return;
-    }
-
     // A fault on an already-mapped page is a protection violation, except:
     // (0) 2 MiB promotion in flight (`promoting` cleared the leaves while
     //     keeping the records — block until promotion finishes, MEM-24),
@@ -209,13 +196,11 @@ pub fn user_fault(frame: &mut Ureg, cr2: u64) {
         unresolvable(frame, cr2, access);
     }
 
-    // A write to a read-only page of the image is never a demand fault.
-    if err.write {
-        match kind {
-            Some(SegKind::Text) => unresolvable(frame, cr2, "text write"),
-            Some(SegKind::Rodata) => unresolvable(frame, cr2, "write to read-only data"),
-            _ => {}
-        }
+    // Reject writes to read-only segments and instruction fetches from
+    // non-executable segments BEFORE demand page-in (including sealed
+    // BulkPage segments, which otherwise livelock on AlreadyResident).
+    if let Some(access) = unmapped_fault_violation(err, kind) {
+        unresolvable(frame, cr2, access);
     }
 
     // The image's pages — text, read-only data, initialised data — come
@@ -223,7 +208,11 @@ pub fn user_fault(frame: &mut Ureg, cr2: u64) {
     // cached under are the table's word.
     let resolved = match kind {
         Some(kind @ (SegKind::Text | SegKind::Rodata)) => {
-            page_in_from_image(&mut proc, page_va, kind)
+            if let Some((pager, _mount_id)) = port::pager_bridge::pager_for(proc.pid, va) {
+                page_in_bulkpage(&mut proc, pager, va, page_va, kind)
+            } else {
+                page_in_from_image(&mut proc, page_va, kind)
+            }
         }
         Some(SegKind::Data) => {
             match crate::swap_arch::try_page_in_private(&mut proc, page_va, SegKind::Data) {
@@ -249,6 +238,27 @@ pub fn user_fault(frame: &mut Ureg, cr2: u64) {
         println!("user fault: {reason}");
         unresolvable(frame, cr2, "page-in");
     }
+}
+
+/// Protection check for a not-yet-mapped page before demand page-in:
+/// refuses writes to read-only segments (`Text`, `Rodata`, `AttachedReadOnly`)
+/// and instruction fetches from non-executable segments (`PTE_NX`).
+pub(crate) fn unmapped_fault_violation(err: PfError, kind: Option<SegKind>) -> Option<&'static str> {
+    if err.write {
+        match kind {
+            Some(SegKind::Text) => return Some("text write"),
+            Some(SegKind::Rodata) => return Some("write to read-only data"),
+            Some(SegKind::AttachedReadOnly) => return Some("write to a read-only segment"),
+            _ => {}
+        }
+    }
+    if err.instruction {
+        match kind {
+            Some(SegKind::Text) | None => {}
+            Some(_) => return Some("instruction fetch from non-executable segment"),
+        }
+    }
+    None
 }
 
 /// Map `pa` (or a cached shared frame) at `page_va` with `leaf`.
@@ -370,9 +380,13 @@ fn page_in_from_image(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<
             map_cached_frame(proc, cache, key, entry, page_va, pa, kind)
         }
         None => {
-            record_mapping(proc, page_va, pa, kind)?;
+            if let Err(reason) = record_mapping(proc, page_va, pa, kind) {
+                free_phys_page(pa);
+                return Err(reason);
+            }
             if let Err(reason) = map_user_leaf(proc, page_va, pa, leaf_for(kind)) {
                 proc.mapping_log.remove(page_va);
+                free_phys_page(pa);
                 return Err(reason);
             }
             trace_page_in(kind, page_va);
@@ -849,5 +863,99 @@ mod tests {
             fill_page_from_source(proc, 0x40_0000, pa),
             Err("fault: page-in of a page the image does not hold")
         );
+    }
+
+    #[test]
+    fn unmapped_fault_violation_rejects_ro_writes_and_nx_instruction_fetches() {
+        let w = PfError { present: false, write: true, user: true, instruction: false };
+        assert_eq!(unmapped_fault_violation(w, Some(SegKind::Text)), Some("text write"));
+        assert_eq!(
+            unmapped_fault_violation(w, Some(SegKind::Rodata)),
+            Some("write to read-only data")
+        );
+        assert_eq!(
+            unmapped_fault_violation(w, Some(SegKind::AttachedReadOnly)),
+            Some("write to a read-only segment")
+        );
+        assert_eq!(unmapped_fault_violation(w, Some(SegKind::Data)), None);
+        assert_eq!(unmapped_fault_violation(w, Some(SegKind::Stack)), None);
+
+        let x = PfError { present: false, write: false, user: true, instruction: true };
+        assert_eq!(unmapped_fault_violation(x, Some(SegKind::Text)), None);
+        assert_eq!(unmapped_fault_violation(x, None), None);
+        for nx_kind in [
+            SegKind::Rodata,
+            SegKind::Data,
+            SegKind::Bss,
+            SegKind::Stack,
+            SegKind::Tos,
+            SegKind::Attached,
+            SegKind::AttachedReadOnly,
+        ] {
+            assert_eq!(
+                unmapped_fault_violation(x, Some(nx_kind)),
+                Some("instruction fetch from non-executable segment")
+            );
+        }
+    }
+
+    #[test]
+    fn page_in_from_image_frees_uncached_frame_on_record_or_map_failure() {
+        use crate::proc::{
+            ByteBacking, ByteSource, MappingRecord, ProcState, Segments, frames_outstanding,
+            free_dead_slot, free_phys_page, image_seg, new_user_proc, set_mock_page_limit,
+        };
+        use alloc::sync::Arc;
+        use alloc::vec;
+        use port::mem::{PAGE_SIZE_4K, VirtRange};
+
+        let mut proc = new_user_proc("imgleak").expect("a proc");
+        proc.segments = Some(Segments {
+            image: port::image::Image::new(
+                &[image_seg(0x20_0000, 0x2000, 0, 0x2000, true, false)],
+                0x20_0000,
+                0x2000,
+                usize::MAX,
+            )
+            .unwrap(),
+            heap: VirtRange::with_end(0, 0),
+            stack: VirtRange::with_end(0, 0),
+            tos: VirtRange::with_end(0, 0),
+            attached: Vec::new(),
+        });
+        proc.text_source =
+            Some(ByteSource::new(ByteBacking::Mnt { file: Arc::new(vec![0x90u8; 0x2000]) }));
+
+        // 1) Allow `alloc_phys_page_for_fault` (+1) then fail `record_mapping` OOM.
+        let before = frames_outstanding();
+        set_mock_page_limit(Some(before + 1));
+        let res = page_in_from_image(&mut proc, 0x20_0000, SegKind::Text);
+        set_mock_page_limit(None);
+        assert!(res.is_err());
+        assert_eq!(frames_outstanding(), before, "record_mapping failure must free pa");
+
+        // 2) Pre-allocate mapping_log's block so `record_mapping` succeeds (+0),
+        //    then allow `alloc_phys_page_for_fault` (+1) and fail `map_user_leaf` OOM.
+        proc.mapping_log
+            .insert(MappingRecord::at(0x20_1000, 0x1000, SegKind::Text))
+            .expect("warm mapping_log block");
+        proc.mapping_log.remove(0x20_1000);
+        let warm = frames_outstanding();
+        set_mock_page_limit(Some(warm + 1));
+        let res = page_in_from_image(&mut proc, 0x20_0000, SegKind::Text);
+        set_mock_page_limit(None);
+        assert!(res.is_err());
+        assert!(proc.mapping_log.get(0x20_0000).is_none());
+        assert_eq!(frames_outstanding(), warm, "map_user_leaf failure must free pa");
+
+        let pid = proc.pid;
+        proc.free_user_mappings();
+        proc.state = ProcState::Moribund;
+        let reap = proc.take_reap_record();
+        free_phys_page(reap.pml4_pa);
+        if reap.kstack_pa != 0 {
+            crate::kstack::free(reap.kstack_pa);
+        }
+        free_dead_slot(reap.slot, pid);
     }
 }
