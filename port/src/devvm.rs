@@ -664,10 +664,11 @@ struct DirtyGpaAccumulator {
 }
 
 impl DirtyGpaAccumulator {
-    fn record_gpa(&mut self, gpa: u64) {
-        if let Ok(page) = u32::try_from(gpa / PAGE_SIZE) {
-            self.bits.insert(page);
-        }
+    fn record_gpa(&mut self, gpa: u64) -> Result<()> {
+        let page = u32::try_from(gpa / PAGE_SIZE)
+            .map_err(|_| "devvm: dirty GPA exceeds 16 TiB bitmap limit")?;
+        self.bits.insert(page);
+        Ok(())
     }
 
     fn total_dirty(&self) -> u64 {
@@ -1418,6 +1419,7 @@ impl<H: VmHypervisor> VmDevice<H> {
     // -- reads --------------------------------------------------------------
 
     pub fn read(&mut self, c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+        let eff_offset = if offset == u64::MAX { c.offset } else { offset };
         let node = qid_node(c.qid.path);
         let vm_id = qid_vm(c.qid.path);
         match node {
@@ -1425,10 +1427,12 @@ impl<H: VmHypervisor> VmDevice<H> {
                 let Some(vm) = self.vms.get_mut(&vm_id) else {
                     return Err("devvm: no such VM");
                 };
-                vm.armed = true;
                 let bytes = text_id(vm_id);
-                let n = copy_bytes(buf, offset, &bytes);
-                c.offset = offset + n as u64;
+                let n = copy_bytes(buf, eff_offset, &bytes);
+                if n > 0 || eff_offset == 0 {
+                    vm.armed = true;
+                }
+                c.offset = eff_offset.saturating_add(n as u64);
                 Ok(n as u64)
             }
             NODE_CTL => {
@@ -1436,30 +1440,30 @@ impl<H: VmHypervisor> VmDevice<H> {
                     return Err("devvm: no such VM");
                 };
                 let bytes = vm.status_line();
-                let n = copy_bytes(buf, offset, &bytes);
-                c.offset = offset + n as u64;
+                let n = copy_bytes(buf, eff_offset, &bytes);
+                c.offset = eff_offset.saturating_add(n as u64);
                 Ok(n as u64)
             }
             NODE_MEM => {
-                self.mem_read(vm_id, offset, buf)?;
-                c.offset = offset + buf.len() as u64;
+                self.mem_read(vm_id, eff_offset, buf)?;
+                c.offset = eff_offset.saturating_add(buf.len() as u64);
                 Ok(buf.len() as u64)
             }
             NODE_REGS => {
                 let bytes = self.backend.read_regs(vm_id)?.encode();
-                let n = copy_bytes(buf, offset, &bytes);
-                c.offset = offset + n as u64;
+                let n = copy_bytes(buf, eff_offset, &bytes);
+                c.offset = eff_offset.saturating_add(n as u64);
                 Ok(n as u64)
             }
-            NODE_WAIT => self.wait_read(vm_id, buf, offset),
+            NODE_WAIT => self.wait_read(vm_id, buf, eff_offset),
             NODE_DIRTY => {
-                let n = self.dirty_read(vm_id, buf, offset)?;
-                c.offset = offset + n;
+                let n = self.dirty_read(vm_id, buf, eff_offset)?;
+                c.offset = eff_offset.saturating_add(n);
                 Ok(n)
             }
             NODE_SNAP => {
-                let n = self.snap_read(vm_id, buf, offset)?;
-                c.offset = offset + n;
+                let n = self.snap_read(vm_id, buf, eff_offset)?;
+                c.offset = eff_offset.saturating_add(n);
                 Ok(n)
             }
             _ => Err("devvm: file is not readable"),
@@ -1486,13 +1490,12 @@ impl<H: VmHypervisor> VmDevice<H> {
     /// Build the canonical `R9DIRTY1` stream and atomically clear the log.
     fn build_dirty_stream(&mut self, vm_id: u32) -> Result<Vec<u8>> {
         let (arch, generation, slots) = {
-            let vm = self.vms.get_mut(&vm_id).ok_or("devvm: no such VM")?;
+            let vm = self.vms.get(&vm_id).ok_or("devvm: no such VM")?;
             if !vm.dirty_log {
                 return Err("devvm: dirty logging is not enabled");
             }
             let slots: Vec<MemBacking> = vm.slots.values().copied().collect();
             let generation = vm.dirty_generation.wrapping_add(1);
-            vm.dirty_generation = generation;
             (vm.arch, generation, slots)
         };
 
@@ -1500,6 +1503,9 @@ impl<H: VmHypervisor> VmDevice<H> {
         slots.sort_by_key(|slot| slot.gpa);
         let mut segs = Vec::with_capacity(slots.len());
         for slot in &slots {
+            if slot.size > 0 && (slot.end() - 1) / PAGE_SIZE > u64::from(u32::MAX) {
+                return Err("devvm: dirty GPA slot exceeds 16 TiB bitmap limit");
+            }
             let mut seg_flags = SEG_FLAG_READ | SEG_FLAG_SHARED;
             if slot.flags & MEM_FLAG_WRITE != 0 {
                 seg_flags |= SEG_FLAG_WRITE;
@@ -1517,8 +1523,11 @@ impl<H: VmHypervisor> VmDevice<H> {
         let mut acc = DirtyGpaAccumulator::default();
         for gpa in self.backend.harvest_dirty_gpas(vm_id, true)? {
             if slots.iter().any(|slot| slot.gpa <= gpa && gpa < slot.end()) {
-                acc.record_gpa(gpa);
+                acc.record_gpa(gpa)?;
             }
+        }
+        if let Some(vm) = self.vms.get_mut(&vm_id) {
+            vm.dirty_generation = generation;
         }
 
         let mut roaring = Vec::new();
@@ -1650,15 +1659,27 @@ impl<H: VmHypervisor> VmDevice<H> {
             self.backend.quiesce_vcpus(vm_id)?;
         }
         for (vcpu, record) in regs.iter().enumerate() {
-            self.backend.write_vcpu_regs(vm_id, vcpu as u32, record)?;
+            if let Err(e) = self.backend.write_vcpu_regs(vm_id, vcpu as u32, record) {
+                if !was_quiesced {
+                    let _ = self.backend.resume_vcpus(vm_id);
+                }
+                return Err(e);
+            }
         }
-        let vm = self.vms.get_mut(&vm_id).ok_or("devvm: no such VM")?;
+        let Some(vm) = self.vms.get_mut(&vm_id) else {
+            if !was_quiesced {
+                let _ = self.backend.resume_vcpus(vm_id);
+            }
+            return Err("devvm: no such VM");
+        };
         vm.vcpus = (0..hdr.vcpu_count as u32).collect();
         vm.arch = hdr.arch;
         vm.guest_clock = hdr.tsc_or_cntvoff;
         vm.paused_guest_clock = hdr.tsc_or_cntvoff;
         vm.quiesced = true;
         vm.paused = true;
+        vm.pending = None;
+        vm.delivered = None;
         vm.snap_stream = None;
         Ok(())
     }
@@ -1685,6 +1706,7 @@ impl<H: VmHypervisor> VmDevice<H> {
         if c.mode & OMASK == OREAD {
             return Err("devvm: file is not open for writing");
         }
+        let eff_offset = if offset == u64::MAX { c.offset } else { offset };
         let node = qid_node(c.qid.path);
         let vm_id = qid_vm(c.qid.path);
         match node {
@@ -1693,8 +1715,8 @@ impl<H: VmHypervisor> VmDevice<H> {
                 Ok(buf.len() as u64)
             }
             NODE_MEM => {
-                self.mem_write(vm_id, offset, buf)?;
-                c.offset = offset + buf.len() as u64;
+                self.mem_write(vm_id, eff_offset, buf)?;
+                c.offset = eff_offset.saturating_add(buf.len() as u64);
                 Ok(buf.len() as u64)
             }
             NODE_REGS => {
@@ -1710,7 +1732,7 @@ impl<H: VmHypervisor> VmDevice<H> {
             }
             NODE_SNAP => {
                 self.snap_write(vm_id, buf)?;
-                c.offset = offset + buf.len() as u64;
+                c.offset = eff_offset.saturating_add(buf.len() as u64);
                 Ok(buf.len() as u64)
             }
             NODE_IRQ => {
@@ -2076,6 +2098,31 @@ impl<H: VmHypervisor> VmDevice<H> {
             self.teardown(vm_id);
         }
     }
+
+    /// Bump a VM's open reference count when an open file channel is dup'd.
+    pub fn ref_open(&mut self, path: u64) {
+        let node = qid_node(path);
+        if !matches!(
+            node,
+            NODE_CLONE
+                | NODE_CTL
+                | NODE_MEM
+                | NODE_REGS
+                | NODE_WAIT
+                | NODE_IRQ
+                | NODE_DIRTY
+                | NODE_SNAP
+        ) {
+            return;
+        }
+        if let Some(vm) = self.vms.get_mut(&qid_vm(path)) {
+            vm.refs += 1;
+            if node != NODE_CLONE {
+                vm.node_opens += 1;
+                vm.had_nodes = true;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2211,14 +2258,7 @@ pub fn close(c: &Chan) {
 /// Bump a VM context's open count for a dup'd chan.
 pub fn ref_open(path: u64) {
     let _ = live_device(|device| {
-        let node = qid_node(path);
-        if let Some(vm) = device.vms.get_mut(&qid_vm(path)) {
-            vm.refs += 1;
-            if node != NODE_CLONE {
-                vm.node_opens += 1;
-                vm.had_nodes = true;
-            }
-        }
+        device.ref_open(path);
         Ok(())
     });
 }
