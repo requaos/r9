@@ -3510,7 +3510,8 @@ pub fn rfork_namespace_split(proc: &mut Proc, copy: bool) {
     } else {
         Pgrp::new()
     };
-    proc.pgrp = Arc::new(Lock::new("pgrp", next));
+    let fresh = Arc::new(Lock::new("pgrp", next));
+    release_pgrp(&mut proc.pgrp, fresh, port::namec::close_chan);
 }
 
 /// Non-RFPROC rfork's env-group half (9k sysproc.c's
@@ -3772,13 +3773,14 @@ static EMPTY_RENDEZGROUP: Lock<Option<Arc<Lock<RendezGroup>>>> = Lock::new("empt
 /// window whose shell exits never deletes).
 pub(crate) fn release_pgrp(slot: &mut Arc<Lock<Pgrp>>, fresh: Arc<Lock<Pgrp>>, mut close: impl FnMut(&Chan)) {
     let detached = core::mem::replace(slot, fresh);
-    if Arc::strong_count(&detached) == 1 {
-        let chans = {
+    if let Some(group) = Arc::into_inner(detached) {
+        let mut chans = {
             let node = LockNode::new();
-            detached.lock(&node).take_mount_chans()
+            group.lock(&node).take_mount_chans()
         };
-        for c in chans {
+        for c in chans.drain(..) {
             close(&c);
+            drop(c);
         }
     }
 }
@@ -5831,6 +5833,85 @@ mod husk_sweep_tests {
         assert!(Arc::ptr_eq(&empty_rendez_group(), &empty_rendez_group()));
         let node = LockNode::new();
         assert!(empty_pgrp().lock(&node).take_mount_chans().is_empty());
+    }
+
+    #[test]
+    fn rfork_namespace_split_closes_replaced_pgrp_mount_chans() {
+        let (slot, _pid) = super::test_support::mock_in_table("rfork-ns-split");
+        let mut proc = {
+            let node = LockNode::new();
+            let mut table = super::PROC_TABLE.lock(&node);
+            table.procs[usize::from(slot)].take().expect("mock proc")
+        };
+
+        // Case 1: RFCNAMEG (copy == false) on an unshared namespace must
+        // close-dispatch every mounted chan in the replaced Pgrp.
+        let dir = devpipe::attach();
+        let c0 = devpipe::walk(&dir, b"data").expect("walk data");
+        let c1 = devpipe::walk(&dir, b"data1").expect("walk data1");
+        let reader = namec::open_chan(&c0, ORDWR).expect("open data");
+        let mut writer = namec::open_chan(&c1, ORDWR).expect("open data1");
+        let point = Chan::new(DEV_CONS, Qid { path: 9, vers: 0, typ: 0 }, ORDWR);
+        {
+            let node = LockNode::new();
+            proc.pgrp.lock(&node).bind(reader, &point, MREPL).expect("bind reader");
+        }
+        super::rfork_namespace_split(&mut proc, false);
+        assert!(
+            devpipe::write(&mut writer, b"x", 0).is_err(),
+            "RFCNAMEG must close-dispatch the replaced unshared Pgrp's mount table",
+        );
+        namec::close_chan(&writer);
+
+        // Case 2: RFNAMEG (copy == true) on an unshared namespace deep-copies
+        // the mount table (bumping pipe open counts via Chan::dup) and must
+        // close-dispatch the old Pgrp so releasing the new Pgrp closes the pipe.
+        let dir2 = devpipe::attach();
+        let d0 = devpipe::walk(&dir2, b"data").expect("walk data");
+        let d1 = devpipe::walk(&dir2, b"data1").expect("walk data1");
+        let reader2 = namec::open_chan(&d0, ORDWR).expect("open data");
+        let mut writer2 = namec::open_chan(&d1, ORDWR).expect("open data1");
+        {
+            let node = LockNode::new();
+            proc.pgrp.lock(&node).bind(reader2, &point, MREPL).expect("bind reader2");
+        }
+        super::rfork_namespace_split(&mut proc, true);
+        release_pgrp(&mut proc.pgrp, fresh(), namec::close_chan);
+        assert!(
+            devpipe::write(&mut writer2, b"x", 0).is_err(),
+            "RFNAMEG must not leak the old Pgrp's dup'd open count",
+        );
+        namec::close_chan(&writer2);
+    }
+
+    #[test]
+    fn sharers_leaving_pgrp_together_drain_exactly_once() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        for _ in 0..256 {
+            let (mut a, mut reader) = ns_with_mounted_writer();
+            let mut b = a.clone();
+            let barrier = std::sync::Barrier::new(2);
+            let closes = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    barrier.wait();
+                    release_pgrp(&mut a, fresh(), |c| {
+                        closes.fetch_add(1, Ordering::SeqCst);
+                        namec::close_chan(c);
+                    });
+                });
+                s.spawn(|| {
+                    barrier.wait();
+                    release_pgrp(&mut b, fresh(), |c| {
+                        closes.fetch_add(1, Ordering::SeqCst);
+                        namec::close_chan(c);
+                    });
+                });
+            });
+            assert_eq!(closes.load(Ordering::SeqCst), 2, "concurrent exit drains exactly once");
+            assert!(at_eof(&mut reader), "the mounted writer closed on the last sharer");
+            namec::close_chan(&reader);
+        }
     }
 }
 
