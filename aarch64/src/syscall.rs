@@ -281,6 +281,37 @@ fn copy_user_str(proc: &mut Proc, va: u64, max: usize) -> Result<Vec<u8>, &'stat
     UserString::copy_from(proc, va, max)
 }
 
+fn finish_bind_or_mount(
+    pgrp: &alloc::sync::Arc<port::mcslock::Lock<port::pgrp::Pgrp>>,
+    slash: &Chan,
+    dot: &Chan,
+    mut src: Chan,
+    old: &[u8],
+    flag: u32,
+    adopt_target_path: bool,
+) -> core::result::Result<(), port::errstr::Words> {
+    let tgt = match namec::namec(old, slash, dot, pgrp, NamecMode::MountTarget) {
+        Ok(c) => c,
+        Err(msg) => {
+            port::namec::close_chan(&src);
+            return Err(msg);
+        }
+    };
+    if adopt_target_path {
+        src.path = tgt.path.clone();
+    }
+    let pg = pgrp.clone();
+    let node = LockNode::new();
+    let mut guard = pg.lock(&node);
+    let result = guard.bind(src, &tgt, flag).map_err(port::errstr::Words::from);
+    drop(guard);
+    // The resolved TARGET chan is never installed anywhere — close-dispatch it
+    // (a mount-crossing resolution can leave a last-ref DEV_MNT fid on it; the
+    // SOURCE is table-pinned on success by design).
+    port::namec::close_chan(&tgt);
+    result.map(|_| ())
+}
+
 /// Error return: set the proc's errstr, return -1 on the wire.
 fn err(proc: &mut Proc, msg: impl Into<port::errstr::Words>) -> u64 {
     proc.set_errstr_words(&msg.into());
@@ -746,22 +777,10 @@ fn sys_bind(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         Ok(c) => c,
         Err(msg) => return err(proc, msg),
     };
-    let tgt = match namec::namec(&old, slash, dot, &proc.pgrp, NamecMode::MountTarget) {
-        Ok(c) => c,
-        Err(msg) => return err(proc, msg),
-    };
     let pg = proc.pgrp.clone();
-    let node = LockNode::new();
-    let mut guard = pg.lock(&node);
-    let result = guard.bind(src, &tgt, flag);
-    drop(guard);
-    // The resolved TARGET chan is never installed
-    // anywhere — close-dispatch it (a mount-crossing resolution can leave
-    // a last-ref DEV_MNT fid on it; the SOURCE is table-pinned on success
-    // by design).
-    port::namec::close_chan(&tgt);
-    match result {
-        Ok(_) => 0,
+    let res = finish_bind_or_mount(&pg, slash, dot, src, &old, flag, false);
+    match res {
+        Ok(()) => 0,
         Err(msg) => err(proc, msg),
     }
 }
@@ -1033,24 +1052,13 @@ fn sys_mount(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     // snapshots — a mount-crossing walk RPCs); the lock covers the
     // mount-table INSERT only.
     let (Some(slash), Some(dot)) = (proc.slash.as_ref(), proc.dot.as_ref()) else {
+        port::namec::close_chan(&mnt_chan);
         return err(proc, "mount: no namespace (pre-exec)");
     };
-    let tgt = match namec::namec(&old, slash, dot, &proc.pgrp, NamecMode::MountTarget) {
-        Ok(c) => c,
-        Err(msg) => return err(proc, msg),
-    };
-    mnt_chan.path = tgt.path.clone();
     let pg = proc.pgrp.clone();
-    let node = LockNode::new();
-    let mut guard = pg.lock(&node);
-    let result = guard.bind(mnt_chan, &tgt, flag);
-    drop(guard);
-    // The resolved TARGET chan is never installed —
-    // close-dispatch it (the mount-root chan itself is table-pinned on
-    // success by design; on failure it dies inside bind).
-    port::namec::close_chan(&tgt);
-    match result {
-        Ok(_) => 0,
+    let res = finish_bind_or_mount(&pg, slash, dot, mnt_chan, &old, flag, true);
+    match res {
+        Ok(()) => 0,
         Err(msg) => err(proc, msg),
     }
 }
@@ -1773,31 +1781,36 @@ fn sys_pipe(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
 /// installs at the lowest free slot; an occupied newfd is EVICTED and
 /// close-dispatched AFTER the install ("close after dup'ing, so
 /// date > #d/1 works").  Returns newfd.
-fn sys_dup(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
-    let Some(args) = sargs(frame, proc, 2) else {
-        return err(proc, "dup: bad argument block");
-    };
-    let (old, new) = (args[0] & 0xffff_ffff, (args[1] & 0xffff_ffff) as u32 as i32); // both ints
+fn dup_fd(proc: &mut Proc, old: u64, new: i32) -> Result<u64, &'static str> {
     let Some(c) = proc.fd_ref_clone(old) else {
-        return err(proc, "dup: bad old fd");
+        return Err("dup: bad old fd");
     };
     if new == -1 {
-        return match proc.fd_install_lowest(c) {
-            Some(slot) => slot,
-            None => err(proc, "dup: no free fd"),
-        };
+        return proc.fd_install_lowest(c).ok_or("dup: no free fd");
     }
     if new < 0 {
-        return err(proc, "dup: bad new fd");
+        port::namec::close_chan(&c);
+        return Err("dup: bad new fd");
     }
     match proc.fd_install_at(new as u64, c) {
         Some(evicted) => {
             if let Some(old_chan) = evicted {
                 port::namec::close_chan(&old_chan);
             }
-            new as u64
+            Ok(new as u64)
         }
-        None => err(proc, "dup: bad new fd"),
+        None => Err("dup: bad new fd"),
+    }
+}
+
+fn sys_dup(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+    let Some(args) = sargs(frame, proc, 2) else {
+        return err(proc, "dup: bad argument block");
+    };
+    let (old, new) = (args[0] & 0xffff_ffff, (args[1] & 0xffff_ffff) as u32 as i32); // both ints
+    match dup_fd(proc, old, new) {
+        Ok(slot) => slot,
+        Err(msg) => err(proc, msg),
     }
 }
 
@@ -3396,5 +3409,72 @@ mod semrelease_and_sargs_tests {
         assert_eq!(sargs_base(u64::MAX - 3), None);
         assert_eq!(sargs_base(u64::MAX), None);
         assert_eq!(sargs_base(0x1000), Some(0x1008));
+    }
+}
+
+#[cfg(test)]
+mod chan_rollback_tests {
+    use super::{dup_fd, finish_bind_or_mount};
+    use crate::proc::{PROC_TABLE, test_support::mock_in_table};
+    use alloc::sync::Arc;
+    use port::dat::{Chan, ORDWR};
+    use port::mcslock::{Lock, LockNode};
+    use port::pgrp::{MREPL, Pgrp};
+    use port::{devcons, devpipe, namec};
+
+    fn open_pipe_pair() -> (Chan, Chan) {
+        let dir = devpipe::attach();
+        let c0 = devpipe::walk(&dir, b"data").expect("walk data");
+        let c1 = devpipe::walk(&dir, b"data1").expect("walk data1");
+        let reader = namec::open_chan(&c0, ORDWR).expect("open data");
+        let writer = namec::open_chan(&c1, ORDWR).expect("open data1");
+        (reader, writer)
+    }
+
+    #[test]
+    fn dup_negative_newfd_closes_cloned_chan_reference() {
+        let (slot, _pid) = mock_in_table("dup-leak-test");
+        let mut proc = {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            table.procs[usize::from(slot)].take().expect("mock proc")
+        };
+        let (reader, mut writer) = open_pipe_pair();
+        proc.fd_store(3, reader);
+        assert_eq!(dup_fd(&mut proc, 3, -2), Err("dup: bad new fd"));
+
+        let last_reader = proc.fd_take(3).expect("fd 3 still present");
+        namec::close_chan(&last_reader);
+        // If dup_fd leaked its cloned Chan, qref[0] stays 1 and this write
+        // succeeds instead of reporting a closed peer.
+        assert!(
+            devpipe::write(&mut writer, b"x", 0).is_err(),
+            "closing fd 3 must hang up the pipe after a failed dup(3, -2)",
+        );
+        namec::close_chan(&writer);
+    }
+
+    #[test]
+    fn bind_or_mount_target_resolution_failure_closes_source_chan() {
+        let (reader, mut writer) = open_pipe_pair();
+        let pgrp = Arc::new(Lock::new("pgrp-leak-test", Pgrp::new()));
+        let root = devcons::attach();
+        assert!(
+            finish_bind_or_mount(
+                &pgrp,
+                &root,
+                &root,
+                reader,
+                b"#c/no-such-target",
+                MREPL,
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            devpipe::write(&mut writer, b"x", 0).is_err(),
+            "target namec failure must close-dispatch the resolved source/mount chan",
+        );
+        namec::close_chan(&writer);
     }
 }

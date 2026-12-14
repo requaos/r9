@@ -304,26 +304,34 @@ fn kick_pager() {
     port::pageout::wake_pager();
 }
 
+fn attach_swap_chan(chan: port::dat::Chan) -> port::Result<()> {
+    let res = (|| {
+        let dev = port::devsd::open_swap_device(&chan)?;
+        let Some(e) = engine() else {
+            return Err(NO_BLOCK_DEVICE_MSG);
+        };
+        let mut entropy = [0u8; 32];
+        for chunk in entropy.chunks_exact_mut(8) {
+            chunk.copy_from_slice(&port::devcons::random_u64().to_le_bytes());
+        }
+        let boot_nonce = port::devcons::random_u64();
+        e.store.attach_authenticated_swap(dev, &entropy, boot_nonce).map_err(|err| match err {
+            PagerError::SwapFull => "swap: a block device is already attached",
+            PagerError::Device => "swap: block device attach failed",
+            _ => "swap: authenticated tier refused",
+        })
+    })();
+    port::namec::close_chan(&chan);
+    res
+}
+
 /// `#c/swap`'s fd write: resolve the calling process's fd, require a raw
 /// `#S` partition open ORDWR, and attach it as the authenticated tier.
 fn attach_swap_fd(fd: u32) -> port::Result<()> {
     let Some(chan) = proc::current_fd_resolve(u64::from(fd)) else {
         return Err("swap: bad fd");
     };
-    let dev = port::devsd::open_swap_device(&chan)?;
-    let Some(e) = engine() else {
-        return Err(NO_BLOCK_DEVICE_MSG);
-    };
-    let mut entropy = [0u8; 32];
-    for chunk in entropy.chunks_exact_mut(8) {
-        chunk.copy_from_slice(&port::devcons::random_u64().to_le_bytes());
-    }
-    let boot_nonce = port::devcons::random_u64();
-    e.store.attach_authenticated_swap(dev, &entropy, boot_nonce).map_err(|err| match err {
-        PagerError::SwapFull => "swap: a block device is already attached",
-        PagerError::Device => "swap: block device attach failed",
-        _ => "swap: authenticated tier refused",
-    })
+    attach_swap_chan(chan)
 }
 
 /// `#c/swap`'s `detach`: clear Tier-2 index entries, drain and TRIM the
@@ -3210,5 +3218,26 @@ mod tests {
         eng.destroy_shared_seg(id);
         drop(_engine);
         drop(eng);
+    }
+
+    #[test]
+    fn attach_swap_chan_closes_resolved_fd_clone_on_bad_channel() {
+        let dir = port::devpipe::attach();
+        let c0 = port::devpipe::walk(&dir, b"data").expect("walk data");
+        let c1 = port::devpipe::walk(&dir, b"data1").expect("walk data1");
+        let reader = port::namec::open_chan(&c0, port::dat::ORDWR).expect("open data");
+        let mut writer = port::namec::open_chan(&c1, port::dat::ORDWR).expect("open data1");
+
+        // `current_fd_resolve` returns `fd_ref_clone`, which calls `Chan::dup()`
+        // and bumps the pipe open count; `attach_swap_chan` must close-dispatch
+        // its owned clone before returning.
+        let fd_clone = reader.dup();
+        assert!(super::attach_swap_chan(fd_clone).is_err());
+        port::namec::close_chan(&reader);
+        assert!(
+            port::devpipe::write(&mut writer, b"x", 0).is_err(),
+            "attach_swap_chan must close its resolved fd clone so pipe peer sees hangup",
+        );
+        port::namec::close_chan(&writer);
     }
 }
