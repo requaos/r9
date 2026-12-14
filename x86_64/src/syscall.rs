@@ -1312,6 +1312,9 @@ fn sys_brk_(frame: &mut Ureg, proc: &mut Proc) -> u64 {
             let mut va = grown_start;
             while va < grown_end {
                 if let Err(reason) = proc.map_user_page(va, SegKind::Bss) {
+                    if va > grown_start {
+                        proc.release_pages(grown_start, va);
+                    }
                     return brk_failed(proc, addr, reason);
                 }
                 va += page;

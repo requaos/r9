@@ -2063,6 +2063,8 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
     if arm.break_meets_a_member_segment(old_end, new_end) {
         return Err("brk: segments overlap");
     }
+    let start = round_up_page(old_end);
+    let limit = round_up_page(new_end);
     if members.len() < 2 {
         if let Some(&m) = members.first() {
             // 17-02 (the churn gate's contention-leg finding): a family
@@ -2075,11 +2077,28 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
             // malloc pool's first growth, precisely the churn sem
             // parent's post-reap print — fault-killed it at the pool
             // header (33/39 generations died at exactly this page).
+            if limit < start {
+                // SAFETY: `m` is kept alive and in place for `arm`'s life (`FAMILY_ARMS`).
+                unsafe {
+                    (*m).release_pages(limit, start);
+                }
+            }
             let page = PAGE_SIZE_4K;
-            let mut va = round_up_page(old_end);
-            let limit = round_up_page(new_end);
+            let mut va = start;
             while va < limit {
-                let pa = alloc_phys_page().map_err(|_| "brk: out of memory")?;
+                let pa = match alloc_phys_page() {
+                    Ok(pa) => pa,
+                    Err(_) => {
+                        if va > start {
+                            // SAFETY: `m` is kept alive by `arm` (`FAMILY_ARMS`); unwinds
+                            // only `[start, va)` mapped earlier in this loop.
+                            unsafe {
+                                (*m).release_pages(start, va);
+                            }
+                        }
+                        return Err("brk: out of memory");
+                    }
+                };
                 // SAFETY: `m` is a member of a live arm (FAMILY_ARMS): a
                 // member leaves its family before it touches its own
                 // mappings and then waits every arm out, so the Proc `m`
@@ -2099,18 +2118,19 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
                             }
                         }
                         Err(_) => {
-                            // The walk freed its own intermediates; the
-                            // fresh leaf was never recorded — free it
-                            // (the record-or-unwind hygiene).
                             free_phys_page(pa);
+                            if va > start {
+                                p.release_pages(start, va);
+                            }
                             return Err("brk: growth page map failed");
                         }
                     }
                     if let Err(msg) = p.mapping_log.insert(MappingRecord::at(va, pa as usize, SegKind::Bss)) {
-                        // Mapped but unrecorded: undo the map and free
-                        // the page (the record-or-unwind hygiene).
                         pml4_unmap_user(p.pml4_pa, va);
                         free_phys_page(pa);
+                        if va > start {
+                            p.release_pages(start, va);
+                        }
                         return Err(msg);
                     }
                 }
@@ -2125,11 +2145,45 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
         }
         return Ok(());
     }
+    if limit < start {
+        // SAFETY: `members[0]` is kept alive in place by `arm` (`FAMILY_ARMS`).
+        unsafe {
+            crate::swap_arch::drain_proc_span(&*members[0], limit, start);
+        }
+        let mut to_release: Vec<u64> = Vec::new();
+        let mut unmapped_any = false;
+        for &m in members {
+            // SAFETY: `m` is a member of the live `arm` (`FAMILY_ARMS`) and
+            // cannot exit or exec until `arm` drops.
+            let p = unsafe { &mut *m };
+            let mut va = limit;
+            while va < start {
+                if let Some(rec) = p.mapping_log.remove(va) {
+                    if pml4_unmap_user(p.pml4_pa, va) {
+                        unmapped_any = true;
+                    }
+                    p.reclaim_emptied_table(va);
+                    to_release.push(rec.phys as u64);
+                }
+                va += PAGE_SIZE_4K;
+            }
+        }
+        if unmapped_any {
+            port::smp::request_shootdown(None);
+        }
+        for pa in to_release {
+            if release_user_page(pa) {
+                free_phys_page(pa);
+            }
+        }
+    }
     let mut done: Vec<(usize, u64)> = Vec::new();
-    let mut va = round_up_page(old_end);
-    let limit = round_up_page(new_end);
+    let mut va = start;
     while va < limit {
-        let pa = alloc_phys_page().map_err(|_| "brk: out of memory")?;
+        let pa = match alloc_phys_page() {
+            Ok(pa) => pa,
+            Err(_) => break,
+        };
         // (The page is pre-zeroed by the seam.)
         let mut mapped: Vec<*mut Proc> = Vec::new();
         let mut failed = false;
@@ -2167,21 +2221,19 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
         }
         if failed {
             // This page never published a refcount: unmap it from the
-            // members that took it, drop their records, free the page.
+            // members that took it, shoot down sibling TLBs if any took it,
+            // and only then free the page.
             for &m in &mapped {
-                // SAFETY: `m` is a member of the live arm (FAMILY_ARMS),
-                // taken from `mapped`, the list this growth just built;
-                // the unmap targets the VA this loop's own pml4_map_user
-                // installed (with its per-write TLB invalidate); the
-                // removal drops exactly that mapping's log record.  The
-                // member is not running on this CPU (the caller's syscall
-                // holds it); a sibling-CPU member's TLB cannot hold the
-                // VA (it was unmapped at entry).
+                // SAFETY: `m` is a member of the live arm (`FAMILY_ARMS`),
+                // taken from `mapped`, the list this growth just built.
                 unsafe {
                     let p = &mut *m;
                     pml4_unmap_user(p.pml4_pa, va);
                     p.mapping_log.remove(va);
                 }
+            }
+            if !mapped.is_empty() {
+                port::smp::request_shootdown(None);
             }
             free_phys_page(pa);
             break;
@@ -2192,20 +2244,23 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
     }
     let completed_all = va >= limit;
     if !completed_all {
-        // Unwind the completed pages: unmap from every member and
-        // release per member — the last release frees.
-        for &(done_va, done_pa) in &done {
+        // Unwind the completed pages: unmap from every member FIRST, flush
+        // sibling CPUs' TLBs, and ONLY THEN release/free physical frames.
+        for &(done_va, _) in &done {
             for &m in members {
-                // SAFETY: a member of the live arm (FAMILY_ARMS).
-                // `done_va` was mapped into this member by this
-                // function's own pml4_map_user (per-write TLB invalidate
-                // inside the unmap), so the unmap and the removal target
-                // exactly that record.
+                // SAFETY: `m` is a member of the live arm (`FAMILY_ARMS`).
                 unsafe {
                     let p = &mut *m;
                     pml4_unmap_user(p.pml4_pa, done_va);
                     p.mapping_log.remove(done_va);
                 }
+            }
+        }
+        if !done.is_empty() {
+            port::smp::request_shootdown(None);
+        }
+        for &(_, done_pa) in &done {
+            for _ in members {
                 if release_user_page(done_pa) {
                     free_phys_page(done_pa);
                 }
@@ -2213,7 +2268,7 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
         }
         return Err("brk: out of memory");
     }
-    // Move every member's break (shrink included — ends only).
+    // Move every member's break.
     for &m in members {
         // SAFETY: as above.
         unsafe {
@@ -3145,29 +3200,58 @@ impl Proc {
     /// back into the new image's tables, each with its own leaf, and
     /// their records into the log.
     pub fn remap_attached_pages(&mut self, records: &[MappingRecord]) -> Result<()> {
-        for rec in records {
-            if rec.size == port::mem::PAGE_SIZE_2M {
-                let (created, replaced_pt) =
-                    pml4_map_user_2m(self.pml4_pa, rec.va, rec.phys as u64, rec.kind.pte())
-                        .map_err(|_| "exec: attached 2m page map failed")?;
-                for c in created.into_iter().flatten() {
-                    self.mapping_tables.push(c);
-                }
-                if let Some(pt) = replaced_pt {
-                    if let Some(pos) = self.mapping_tables.iter().position(|&p| p == pt) {
-                        self.mapping_tables.swap_remove(pos);
+        for (idx, rec) in records.iter().enumerate() {
+            let step: Result<()> = if rec.size == port::mem::PAGE_SIZE_2M {
+                match pml4_map_user_2m(self.pml4_pa, rec.va, rec.phys as u64, rec.kind.pte()) {
+                    Ok((created, replaced_pt)) => {
+                        for c in created.into_iter().flatten() {
+                            self.mapping_tables.push(c);
+                        }
+                        if let Some(pt) = replaced_pt {
+                            if let Some(pos) = self.mapping_tables.iter().position(|&p| p == pt) {
+                                self.mapping_tables.swap_remove(pos);
+                            }
+                            free_phys_page(pt);
+                        }
+                        if self.mapping_log.insert(*rec).is_err() {
+                            pml4_unmap_user_2m(self.pml4_pa, rec.va);
+                            Err("exec: attached page record failed")
+                        } else {
+                            Ok(())
+                        }
                     }
-                    free_phys_page(pt);
+                    Err(_) => Err("exec: attached 2m page map failed"),
                 }
-                self.mapping_log.insert(*rec).map_err(|_| "exec: attached page record failed")?;
-                continue;
+            } else {
+                match pml4_map_user(self.pml4_pa, rec.va, rec.phys as u64, rec.kind.pte()) {
+                    Ok(created) => {
+                        for c in created.into_iter().flatten() {
+                            self.mapping_tables.push(c);
+                        }
+                        if self.mapping_log.insert(*rec).is_err() {
+                            pml4_unmap_user(self.pml4_pa, rec.va);
+                            Err("exec: attached page record failed")
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Err(_) => Err("exec: attached page map failed"),
+                }
+            };
+            if let Err(err) = step {
+                // Roll back `records[..idx]` without freeing their frames so the
+                // caller's `free_detached_pages(records)` + `exit_tail` frees
+                // each frame once (avoiding double-free / shared-frame UAF).
+                for done in &records[..idx] {
+                    self.mapping_log.remove(done.va);
+                    if done.size == port::mem::PAGE_SIZE_2M {
+                        pml4_unmap_user_2m(self.pml4_pa, done.va);
+                    } else {
+                        pml4_unmap_user(self.pml4_pa, done.va);
+                    }
+                }
+                return Err(err);
             }
-            let created = pml4_map_user(self.pml4_pa, rec.va, rec.phys as u64, rec.kind.pte())
-                .map_err(|_| "exec: attached page map failed")?;
-            for c in created.into_iter().flatten() {
-                self.mapping_tables.push(c);
-            }
-            self.mapping_log.insert(*rec).map_err(|_| "exec: attached page record failed")?;
         }
         Ok(())
     }
@@ -5141,9 +5225,21 @@ pub fn rfork_clone(parent: &mut Proc, frame: &Ureg, flag: u64, child_sp: Option<
     // instead: mark Moribund, free the pages already copied, then the
     // PML4, the kstack and the table slot by what the child recorded.
     let undo = flag & RFSTACK != 0;
+    let prev_stack_shared = parent.stack_shared;
+    let prev_at_shared = undo.then(|| {
+        parent
+            .segments
+            .as_ref()
+            .and_then(|s| s.attached.iter().find(|seg| seg.contains(frame.sp as usize)))
+            .map(|seg| seg.shared)
+    });
+    let had_rfmem_family = parent.rfmem_family.is_some();
     if let Err(msg) = rfork_copy(parent, &mut child, frame, flag, child_sp) {
         if undo {
-            rfstack_undo(parent, frame.sp as usize);
+            rfstack_undo(parent, frame.sp as usize, prev_stack_shared, prev_at_shared.flatten());
+        }
+        if (flag & RFMEM != 0) && !had_rfmem_family {
+            crate::swap_arch::fork_rfmem_undo(parent);
         }
         return Err(unwind_unrun_child(child, msg));
     }
@@ -5247,10 +5343,14 @@ fn rfork_share_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
     if let Some(cache) = crate::pagealloc::page_cache() {
         cache.mark_data_dirty(PhysAddr::new(rec.phys as u64));
     }
-    child
-        .mapping_log
-        .insert(*rec)
-        .map_err(|_| "rfork: child mapping record failed")
+    if child.mapping_log.insert(*rec).is_err() {
+        pml4_unmap_user(child.pml4_pa, rec.va);
+        if release_user_page(rec.phys as u64) {
+            free_phys_page(rec.phys as u64);
+        }
+        return Err("rfork: child mapping record failed");
+    }
+    Ok(())
 }
 
 /// RAII frame pin holding a parent page resident across `alloc_phys_page()`
@@ -5425,12 +5525,17 @@ fn rfstack_prepare(parent: &mut Proc, sp: usize) -> Result<()> {
 /// stack pages as before, and the segment it runs on is private again
 /// (a plain fork copies a private segment; the next RFSTACK one flips
 /// it anew).
-fn rfstack_undo(parent: &mut Proc, sp: usize) {
-    parent.stack_shared = false;
-    if let Some(segments) = parent.segments.as_mut()
+fn rfstack_undo(
+    parent: &mut Proc,
+    sp: usize,
+    prev_stack_shared: bool,
+    prev_at_shared: Option<bool>,
+) {
+    parent.stack_shared = prev_stack_shared;
+    if let (Some(was_shared), Some(segments)) = (prev_at_shared, parent.segments.as_mut())
         && let Some(at) = segments.attached.iter_mut().find(|seg| seg.contains(sp))
     {
-        at.shared = false;
+        at.shared = was_shared;
     }
 }
 
@@ -8657,6 +8762,130 @@ mod attach_tests {
         }
         free_phys_page(pml4_pa);
         assert_eq!(frames_outstanding(), before);
+    }
+
+    #[test]
+    fn remap_attached_pages_rolls_back_on_failure_without_double_free() {
+        let mut proc = new_user_proc("remapt").expect("proc");
+        let before = frames_outstanding();
+        let pa0 = alloc_phys_page().expect("pa0");
+        let pa1 = alloc_phys_page().expect("pa1");
+        let kept = [
+            MappingRecord::at(0x3000_0000, pa0 as usize, SegKind::Attached),
+            MappingRecord::at(0x4000_0000, pa1 as usize, SegKind::Attached),
+        ];
+
+        // Allow mapping + logging `kept[0]` (needs 3 PT pages + 2 log pages = 5),
+        // then fail `kept[1]` (which needs a new PD + PT at 0x4000_0000).
+        let mid = frames_outstanding();
+        set_mock_page_limit(Some(mid + 5));
+        let res = proc.remap_attached_pages(&kept);
+        set_mock_page_limit(None);
+        assert!(res.is_err());
+        assert!(proc.mapping_log.is_empty(), "partial remap records must be rolled back");
+        assert!(pml4_leaf_slot(proc.pml4_pa, 0x3000_0000).is_none(), "rolled-back PTE cleared");
+
+        // Now run the exact `exec_replace` cleanup sequence: `free_detached_pages`
+        // followed by `free_user_mappings` — neither `pa0` nor `pa1` is double-freed.
+        proc.free_detached_pages(&kept);
+        proc.free_user_mappings();
+        assert_eq!(frames_outstanding(), before, "exact frame balance with no double-free");
+
+        let pid = proc.pid;
+        proc.state = ProcState::Moribund;
+        let reap = proc.take_reap_record();
+        free_phys_page(reap.pml4_pa);
+        if reap.kstack_pa != 0 {
+            crate::kstack::free(reap.kstack_pa);
+        }
+        free_dead_slot(reap.slot, pid);
+    }
+
+    #[test]
+    fn rfork_share_mapping_4k_insert_failure_releases_refcount_and_pte() {
+        let mut child = new_user_proc("rfsh4k").expect("child");
+        let before = frames_outstanding();
+        let pa = alloc_phys_page().expect("shared frame");
+        let rec = MappingRecord::at(0x40_0000, pa as usize, SegKind::Data);
+
+        // Allow 3 intermediate table pages for `pml4_map_user`, then fail `mapping_log.insert`.
+        let mid = frames_outstanding();
+        set_mock_page_limit(Some(mid + 3));
+        let res = rfork_share_mapping(&mut child, &rec);
+        set_mock_page_limit(None);
+        assert!(res.is_err());
+        assert!(pml4_leaf_slot(child.pml4_pa, 0x40_0000).is_none(), "PTE unmapped on insert error");
+        assert!(
+            release_user_page(pa),
+            "parent's sole reference must drop to 0 without a leaked child share count"
+        );
+        free_phys_page(pa);
+
+        child.free_user_mappings();
+        assert_eq!(frames_outstanding(), before);
+        let pid = child.pid;
+        child.state = ProcState::Moribund;
+        let reap = child.take_reap_record();
+        free_phys_page(reap.pml4_pa);
+        if reap.kstack_pa != 0 {
+            crate::kstack::free(reap.kstack_pa);
+        }
+        free_dead_slot(reap.slot, pid);
+    }
+
+    #[test]
+    fn rfmem_brk_shrink_releases_shared_frames_for_family_and_lone_member() {
+        let frame = crate::dat::Ureg::zeroed();
+        let mut parent = new_user_proc("rfbrk").expect("parent");
+        let empty = VirtRange::with_end(0x10_0000, 0x10_0000);
+        parent.segments = Some(aout_shaped(
+            VirtRange::with_end(0x20_0000, 0x20_1000),
+            VirtRange::with_end(0x40_0000, 0x40_1000),
+            VirtRange::with_end(0x40_1000, 0x40_1000),
+            VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f001_0000),
+            empty,
+        ));
+        let child_pid =
+            rfork_clone(&mut parent, &frame, RFPROC | RFMEM | RFNOWAIT, None).expect("rfork");
+        let family = parent.rfmem_family.expect("family");
+
+        let base_frames = frames_outstanding();
+        rfmem_brk_set(family, 0x40_1000, 0x40_4000).expect("grow 3 pages");
+        let grown_frames = frames_outstanding();
+        assert!(grown_frames >= base_frames + 3);
+
+        // Shrink all 3 shared pages across the 2-member family, then re-grow:
+        // must release all 3 shared frames rather than leaking them.
+        rfmem_brk_set(family, 0x40_4000, 0x40_1000).expect("shrink 3 pages");
+        let after_shrink = frames_outstanding();
+        assert!(after_shrink <= grown_frames - 3, "shrunk shared frames must be freed");
+
+        // Retire child so parent is the lone member, grow 2 pages and shrink back.
+        with_child_mut(child_pid, |child| {
+            let pid = child.pid;
+            child.free_user_mappings();
+            child.state = ProcState::Moribund;
+            let reap = child.take_reap_record();
+            free_phys_page(reap.pml4_pa);
+            if reap.kstack_pa != 0 {
+                crate::kstack::free(reap.kstack_pa);
+            }
+            free_dead_slot(reap.slot, pid);
+        });
+        let lone_base = frames_outstanding();
+        rfmem_brk_set(family, 0x40_1000, 0x40_3000).expect("lone grow 2 pages");
+        rfmem_brk_set(family, 0x40_3000, 0x40_1000).expect("lone shrink 2 pages");
+        assert!(frames_outstanding() <= lone_base + 5, "lone shrink frees data frames");
+
+        let pid = parent.pid;
+        parent.free_user_mappings();
+        parent.state = ProcState::Moribund;
+        let reap = parent.take_reap_record();
+        free_phys_page(reap.pml4_pa);
+        if reap.kstack_pa != 0 {
+            crate::kstack::free(reap.kstack_pa);
+        }
+        free_dead_slot(reap.slot, pid);
     }
 }
 

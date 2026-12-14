@@ -1801,16 +1801,18 @@ fn reclaim_own_anon_pages(
                         if rec.kind == SegKind::Data && (pte & PTE_D) == 0 {
                             return;
                         }
+                        let Some(cand_space) = proc.swap_space_for(rec.kind) else { return };
+                        let cand_owner = OwnerId::Private(cand_space);
                         let vpn = (rec.va >> 12) as u64;
-                        if !e.mark_evicting(owner, vpn) {
+                        if !e.mark_evicting(cand_owner, vpn) {
                             return;
                         }
-                        if !take_leaves(e, owner, vpn, pa, false, &mut |on| on(slot)) {
+                        if !take_leaves(e, cand_owner, vpn, pa, false, &mut |on| on(slot)) {
                             return;
                         }
                         invlpg(rec.va);
                         cands[ncand] = Some(EvictCandidate {
-                            owner,
+                            owner: cand_owner,
                             vpn,
                             va: rec.va,
                             pa,
@@ -2437,7 +2439,8 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                     if second_chance_keeps(proc, slot) {
                         return;
                     }
-                    let owner = OwnerId::Private(priv_space);
+                    let Some(cand_space) = proc.swap_space_for(rec.kind) else { return };
+                    let owner = OwnerId::Private(cand_space);
                     let vpn = (rec.va >> 12) as u64;
                     if !e.mark_evicting(owner, vpn) {
                         return;
@@ -3012,8 +3015,12 @@ pub(crate) fn fork_prepare_parent(parent: &Proc) {
 /// `parent.private_space`), and increments its refcount for `child`.
 pub(crate) fn fork_rfmem_setup(parent: &mut Proc, child: &mut Proc) -> Result<(), &'static str> {
     let Some(e) = engine() else { return Ok(()) };
-    let ds = match parent.shared_data_space {
-        Some(ds) => ds,
+    match parent.shared_data_space {
+        Some(ds) => {
+            e.acquire_space(ds)?;
+            child.shared_data_space = Some(ds);
+            Ok(())
+        }
         None => {
             let ds = e.alloc_space()?;
             if let (Some(p_space), Some(segs)) = (parent.private_space, parent.segments.as_ref()) {
@@ -3023,18 +3030,37 @@ pub(crate) fn fork_rfmem_setup(parent: &mut Proc, child: &mut Proc) -> Result<()
                     let start_vpn = (range.start() >> 12) as u64;
                     let end_vpn = (range.end() >> 12) as u64;
                     if let Err(err) = e.move_swapped_vpns(p_space, ds, start_vpn, end_vpn) {
+                        let _ = e.move_swapped_vpns(ds, p_space, 0, u64::MAX);
                         e.release_space(ds, release_resident_anchor);
                         return Err(err);
                     }
                 }
             }
+            if let Err(err) = e.acquire_space(ds) {
+                if let Some(p_space) = parent.private_space {
+                    let _ = e.move_swapped_vpns(ds, p_space, 0, u64::MAX);
+                }
+                e.release_space(ds, release_resident_anchor);
+                return Err(err);
+            }
             parent.shared_data_space = Some(ds);
-            ds
+            child.shared_data_space = Some(ds);
+            Ok(())
         }
-    };
-    e.acquire_space(ds)?;
-    child.shared_data_space = Some(ds);
-    Ok(())
+    }
+}
+
+/// Undo `fork_rfmem_setup` on the founding parent when its first `rfork(RFMEM)`
+/// fails mid-copy before `rfmem_join`: move any swapped `Data`/`Bss` VPNs back
+/// into `parent.private_space` and release `parent`'s reference to `ds` (the
+/// unrun child's reference is released by `unwind_unrun_child`).
+pub(crate) fn fork_rfmem_undo(parent: &mut Proc) {
+    let Some(e) = engine() else { return };
+    let Some(ds) = parent.shared_data_space.take() else { return };
+    if let Some(p_space) = parent.private_space {
+        let _ = e.move_swapped_vpns(ds, p_space, 0, u64::MAX);
+    }
+    e.release_space(ds, release_resident_anchor);
 }
 
 /// True when `va` in `parent`'s `Data`/`Bss` is already swapped in its
@@ -4135,6 +4161,54 @@ mod tests {
         retire_holder(a);
         sharedseg::release(id);
         eng.destroy_shared_seg(id);
+        drop(_engine);
+        drop(eng);
+        drain_test_quarantine();
+        assert_eq!(frames_outstanding(), before);
+    }
+
+    #[test]
+    fn fork_rfmem_undo_restores_swapped_bss_to_parent_private_space() {
+        let before = frames_outstanding();
+        let eng = test_engine(16 * ARENA_BYTES);
+        let _engine = TestEngine::new(&eng);
+        let mut parent = new_user_proc("rfundo_p").expect("parent");
+        let mut child = new_user_proc("rfundo_c").expect("child");
+        parent.private_space = alloc_space();
+        child.private_space = alloc_space();
+        let empty = VirtRange::with_end(0x10_0000, 0x10_0000);
+        parent.segments = Some(crate::proc::aout_shaped(
+            VirtRange::with_end(0x20_0000, 0x20_1000),
+            VirtRange::with_end(0x40_0000, 0x40_1000),
+            VirtRange::with_end(0x40_1000, 0x40_2000),
+            VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f001_0000),
+            empty,
+        ));
+        let bss_va = 0x40_1000;
+        let pa = parent.map_user_page(bss_va, SegKind::Bss).expect("bss page");
+        // SAFETY: `pa` is a freshly allocated mock frame; writing 8 bytes is in bounds.
+        unsafe { (phys_ptr_mut(pa) as *mut u64).write(0xCAFE_BABE_1234_5678) };
+        let (reclaimed, _) = reclaim_own_anon_pages(&parent, 0);
+        assert_eq!(reclaimed, 1);
+        assert!(parent.mapping_log.get(bss_va).is_none());
+
+        fork_rfmem_setup(&mut parent, &mut child).expect("rfmem setup");
+        assert!(parent.shared_data_space.is_some());
+
+        // Simulate mid-copy failure before `rfmem_join`: undo on parent, release child spaces.
+        fork_rfmem_undo(&mut parent);
+        release_proc_spaces(&mut child);
+        assert!(parent.shared_data_space.is_none());
+
+        // Parent's swapped Bss page must still fault back in with its exact contents!
+        assert!(try_page_in_private(&mut parent, bss_va, SegKind::Bss).expect("page in"));
+        let new_pa = parent.mapping_log.get(bss_va).expect("resident again").phys as u64;
+        // SAFETY: `new_pa` is the resident frame mapped into `parent`.
+        let word = unsafe { (phys_ptr(new_pa) as *const u64).read() };
+        assert_eq!(word, 0xCAFE_BABE_1234_5678);
+
+        retire_holder(child);
+        retire_holder(parent);
         drop(_engine);
         drop(eng);
         drain_test_quarantine();
