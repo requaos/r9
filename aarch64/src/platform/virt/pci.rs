@@ -636,6 +636,8 @@ const PCI_OFF_BAR4: usize = 0x20;
 const PCI_COMMAND_MEMORY: u16 = 1 << 1;
 #[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 const PCI_COMMAND_MASTER: u16 = 1 << 2;
+#[cfg(any(dev_gpu, dev_vport, dev_audio))]
+const PCI_COMMAND_INTX_DISABLE: u16 = 1 << 10;
 
 /// One 4 KiB page per RX buffer (12-byte header + 1514 max frame fits
 /// trivially; the slab/packing optimization is deferred by the research).
@@ -2580,7 +2582,11 @@ fn bind_gpu_inner(dt: &DeviceTree) -> port::Result<()> {
     io::write_reg16(ecam, cfg + PCI_OFF_COMMAND, cmd & !PCI_COMMAND_MEMORY);
     io::write_reg(ecam, cfg + bar_off, bar_pa as u32);
     io::write_reg(ecam, cfg + bar_off + 4, (bar_pa >> 32) as u32);
-    io::write_reg16(ecam, cfg + PCI_OFF_COMMAND, cmd | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    io::write_reg16(
+        ecam,
+        cfg + PCI_OFF_COMMAND,
+        cmd | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER | PCI_COMMAND_INTX_DISABLE,
+    );
     let rb = (u64::from(read_reg(ecam, cfg + bar_off + 4)) << 32)
         | (u64::from(read_reg(ecam, cfg + bar_off)) & !0xF);
     println!("pci: gpu bar{bar} pa {bar_pa:#x} size {bar_size:#x} readback {rb:#x}");
@@ -2803,7 +2809,11 @@ fn bind_input_inner(
     io::write_reg16(ecam, cfg + PCI_OFF_COMMAND, cmd & !PCI_COMMAND_MEMORY);
     io::write_reg(ecam, cfg + bar_off, bar_pa as u32);
     io::write_reg(ecam, cfg + bar_off + 4, (bar_pa >> 32) as u32);
-    io::write_reg16(ecam, cfg + PCI_OFF_COMMAND, cmd | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    io::write_reg16(
+        ecam,
+        cfg + PCI_OFF_COMMAND,
+        cmd | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER | PCI_COMMAND_INTX_DISABLE,
+    );
     let bar_phys = PhysRange::with_pa_len(PhysAddr::new(bar_pa), bar_size as usize);
     let regs_bar = map_device_register("virtinputbar", bar_phys, vm::PageSize::Page4K)
         .map_err(|_| "virtio-input: BAR map failed")?;
@@ -3017,7 +3027,11 @@ fn bind_console_inner(dt: &DeviceTree) -> port::Result<()> {
     io::write_reg16(ecam, cfg + PCI_OFF_COMMAND, cmd & !PCI_COMMAND_MEMORY);
     io::write_reg(ecam, cfg + PCI_OFF_BAR4, bar_pa as u32);
     io::write_reg(ecam, cfg + PCI_OFF_BAR4 + 4, (bar_pa >> 32) as u32);
-    io::write_reg16(ecam, cfg + PCI_OFF_COMMAND, cmd | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    io::write_reg16(
+        ecam,
+        cfg + PCI_OFF_COMMAND,
+        cmd | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER | PCI_COMMAND_INTX_DISABLE,
+    );
     let rb = (u64::from(read_reg(ecam, cfg + PCI_OFF_BAR4 + 4)) << 32)
         | (u64::from(read_reg(ecam, cfg + PCI_OFF_BAR4)) & !0xF);
     println!("pci: vport bar4 pa {bar_pa:#x} size {bar_size:#x} readback {rb:#x}");
@@ -3332,7 +3346,11 @@ fn bind_sound_inner(dt: &DeviceTree) -> port::Result<()> {
     io::write_reg16(ecam, cfg + PCI_OFF_COMMAND, cmd & !PCI_COMMAND_MEMORY);
     io::write_reg(ecam, cfg + PCI_OFF_BAR4, bar_pa as u32);
     io::write_reg(ecam, cfg + PCI_OFF_BAR4 + 4, (bar_pa >> 32) as u32);
-    io::write_reg16(ecam, cfg + PCI_OFF_COMMAND, cmd | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    io::write_reg16(
+        ecam,
+        cfg + PCI_OFF_COMMAND,
+        cmd | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER | PCI_COMMAND_INTX_DISABLE,
+    );
     let rb = (u64::from(read_reg(ecam, cfg + PCI_OFF_BAR4 + 4)) << 32)
         | (u64::from(read_reg(ecam, cfg + PCI_OFF_BAR4)) & !0xF);
     println!("pci: audio bar4 pa {bar_pa:#x} size {bar_size:#x} readback {rb:#x}");

@@ -1825,7 +1825,8 @@ impl<M: RingMem> InputQueue<M> {
         if !(2..=MAX_QSIZE).contains(&qsize) || !qsize.is_power_of_two() {
             return Err("virtio-input: bad event queue size");
         }
-        avail.write_u16(AVAIL_OFF_FLAGS, 0);
+        // Polled queue: suppress unused host interrupts.
+        avail.write_u16(AVAIL_OFF_FLAGS, 1);
         Ok(Self {
             desc,
             avail,
