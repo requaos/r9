@@ -1,30 +1,23 @@
-# nix/harvey/authdomain-gen.nix — r9's host p9sk1 domain generator
-# package (`r9-authdomain-gen`), installed as `bin/authdomain-gen`
-# (D-16, T-01-48).
+# nix/authdomain-gen.nix — r9's host p9sk1 domain generator package
+# (`r9-authdomain-gen`), installed as `bin/authdomain-gen` (D-16, T-01-48).
 #
-# Harvey's mkimage.sh (sections 14 and 15) invokes a host build of
-# build/x86_64/authdomain-gen.c over the vendored donor algorithm files
-# in build/x86_64/authdom-donors/ to create the per-bake p9sk1 domain.
-# Plan 01-16 moves that bake-time step into r9's assembler, which names
-# this derivation through the devshell's R9_AUTHDOMAIN_GEN.
-#
-# The build line is the committed authdomain-selftest.sh's own
-# invocation (the 18-03 venue): plain host cc, -O2, the donor include
-# dir, the generator plus the ten donor .c files.
+# The assembler's `generator = "authdomain"` entries run this tool at
+# bake time. The sources under ./authdomain-gen are the last Harvey pin's
+# (c697666) build/x86_64 generator and donor files, vendored verbatim in
+# Phase 16 so the tool builds with no flake input.
 #
 # The donor crypt.c declares `encrypt(void*, void*, int)`, which collides
-# with macOS <unistd.h>'s `encrypt(char *, int)`.  The build copies the
+# with macOS <unistd.h>'s `encrypt(char *, int)`. The build copies the
 # donors into its own directory and renames that pair; the algorithms and
 # the bytes the generator writes are unchanged, so one derivation serves
 # every host.
 #
-# Threat T-01-48: this derivation packages the TOOL only.  No domain is
+# Threat T-01-48: this derivation packages the TOOL only. No domain is
 # generated inside the derivation and no key material is installed —
 # the generator runs at bake time, on the host, into a private
 # directory; the world-readable store carries only the executable.
 {
   pkgs,
-  harveySrc,
 }:
 
 pkgs.stdenv.mkDerivation {
@@ -39,8 +32,8 @@ pkgs.stdenv.mkDerivation {
     set -euo pipefail
     mkdir -p "$out/bin" build
 
-    cp -R "${harveySrc}/build/x86_64/authdom-donors" build/
-    cp "${harveySrc}/build/x86_64/authdomain-gen.c" build/
+    cp -R ${./authdomain-gen/donors} build/authdom-donors
+    cp ${./authdomain-gen/authdomain-gen.c} build/authdomain-gen.c
     chmod -R u+w build
 
     # The donor pair takes Plan 9's (void*, void*, int) shape; macOS's
@@ -53,7 +46,7 @@ pkgs.stdenv.mkDerivation {
       build/authdom-donors/crypt.c \
       build/authdom-donors/passtokey.c
 
-    # The donors are byte-verbatim Harvey sources with thin shim headers
+    # The donors are byte-verbatim Plan 9 sources with thin shim headers
     # (u.h/libc.h/authsrv.h/libsec.h/mp.h/os.h); the generator and every
     # donor .c compile together into one host binary.
     cc -O2 -Wno-unknown-pragmas \

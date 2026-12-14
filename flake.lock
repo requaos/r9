@@ -1,25 +1,5 @@
 {
   "nodes": {
-    "harvey": {
-      "inputs": {
-        "nixpkgs": [
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "lastModified": 1795464151,
-        "narHash": "sha256-VhB2RKggOVWGNjiMHC0s6OMK7q3khwskByCyaTFbKwg=",
-        "owner": "requaos",
-        "repo": "harvey",
-        "rev": "c697666ba315f137ca2fd11768f835d04bd9f018",
-        "type": "github"
-      },
-      "original": {
-        "owner": "requaos",
-        "repo": "harvey",
-        "type": "github"
-      }
-    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1793341285,
@@ -38,7 +18,6 @@
     },
     "root": {
       "inputs": {
-        "harvey": "harvey",
         "nixpkgs": "nixpkgs",
         "rust-overlay": "rust-overlay"
       }

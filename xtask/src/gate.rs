@@ -719,7 +719,7 @@ fn drawterm_bin() -> Result<PathBuf> {
     }
     command_in_path("drawterm").ok_or_else(|| -> DynError {
         "GATE-VENUE drawterm-missing — drawterm is not in PATH and DRAWTERM_BIN is unset; run \
-         inside the Linux devshell (`nix develop`, which carries Harvey's drawterm) or pass \
+         inside the Linux devshell (`nix develop`, which carries drawterm) or pass \
          DRAWTERM_BIN"
             .into()
     })
