@@ -231,7 +231,7 @@ impl Transcript {
 /// the input keying material.  Each of the six 18-byte `info` strings then
 /// differs in its direction and purpose byte, so no two outputs can collide.
 pub fn derive(secret: &Key, transcript: &[u8; 32], generation: u32) -> SessionKeys {
-    let prk = crate::kdf::hkdf_extract(transcript, secret.bytes());
+    let prk = Zeroizing::new(crate::kdf::hkdf_extract(transcript, secret.bytes()));
     SessionKeys {
         c2s: derive_direction(&prk, Direction::ClientToServer, generation),
         s2c: derive_direction(&prk, Direction::ServerToClient, generation),
@@ -256,13 +256,13 @@ fn derive_direction(
     direction: Direction,
     generation: u32,
 ) -> DirectionKeys {
-    let mut k_enc = [0u8; 32];
-    let mut k_mac = [0u8; 32];
-    let mut prefix = [0u8; PREFIX_LEN];
+    let mut k_enc = Zeroizing::new([0u8; 32]);
+    let mut k_mac = Zeroizing::new([0u8; 32]);
+    let mut prefix = Zeroizing::new([0u8; PREFIX_LEN]);
     expand(prk, direction, PURPOSE_CIPHER, generation, &mut k_enc[..]);
     expand(prk, direction, PURPOSE_MAC, generation, &mut k_mac[..]);
     expand(prk, direction, PURPOSE_PREFIX, generation, &mut prefix[..]);
-    DirectionKeys::from_parts(k_enc, k_mac, prefix)
+    DirectionKeys::from_parts(*k_enc, *k_mac, *prefix)
 }
 
 /// An incremental keyed BLAKE3 packet MAC (D-07, T-04-05).
@@ -428,8 +428,6 @@ impl DirectionKeys {
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
-    use zeroize::Zeroizing;
-
     use super::*;
 
     /// The fixed 32-byte secret: bytes 0x00..=0x1f.

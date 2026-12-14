@@ -999,7 +999,8 @@ impl RoaringSet {
         &self.values
     }
 
-    /// Serialize as the portable array-only Roaring form.
+    /// Serialize as the standard portable no-run Roaring form (array containers
+    /// up to 4096 entries, 8192-byte bitmap containers above 4096).
     pub fn to_bytes(&self) -> alloc::vec::Vec<u8> {
         let mut containers: alloc::vec::Vec<(u16, alloc::vec::Vec<u16>)> = alloc::vec::Vec::new();
         for value in &self.values {
@@ -1017,23 +1018,37 @@ impl RoaringSet {
             out.extend_from_slice(&key.to_le_bytes());
             out.extend_from_slice(&((vals.len() - 1) as u16).to_le_bytes());
         }
-        let header_len = 8 + 4 * containers.len() + if containers.len() >= 4 { 4 * containers.len() } else { 0 };
+        let header_len =
+            8 + 4 * containers.len() + if containers.len() >= 4 { 4 * containers.len() } else { 0 };
         if containers.len() >= 4 {
-            let mut offset = header_len as u32;
+            let mut offset = header_len;
             for (_, vals) in &containers {
-                out.extend_from_slice(&offset.to_le_bytes());
-                offset += (2 * vals.len()) as u32;
+                out.extend_from_slice(&(offset as u32).to_le_bytes());
+                let body_len = if vals.len() <= 4096 { 2 * vals.len() } else { 8192 };
+                offset += body_len;
             }
         }
         for (_, vals) in &containers {
-            for value in vals {
-                out.extend_from_slice(&value.to_le_bytes());
+            if vals.len() <= 4096 {
+                for value in vals {
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+            } else {
+                let mut bitmap = [0u64; 1024];
+                for &value in vals {
+                    bitmap[(value >> 6) as usize] |= 1u64 << (value & 63);
+                }
+                for word in bitmap {
+                    out.extend_from_slice(&word.to_le_bytes());
+                }
             }
         }
         out
     }
 
-    /// Parse the portable array-only Roaring form.
+    /// Parse the standard portable no-run Roaring form, validating container
+    /// key ordering, offset-table entries, array value ordering, and bitmap
+    /// cardinality.
     pub fn from_bytes(buf: &[u8]) -> Result<RoaringSet, CertError> {
         if buf.len() < 8 {
             return Err(CertError::Truncated);
@@ -1054,28 +1069,80 @@ impl RoaringSet {
         }
         let mut values = alloc::vec::Vec::new();
         let mut at = data_start;
+        let mut prev_key: Option<u16> = None;
         for i in 0..count {
             let desc = 8 + 4 * i;
             let key = u16::from_le_bytes([buf[desc], buf[desc + 1]]);
-            let card = u16::from_le_bytes([buf[desc + 2], buf[desc + 3]]) as usize + 1;
-            if card > 4096 {
+            if let Some(pk) = prev_key
+                && key <= pk
+            {
                 return Err(CertError::CrlMagicOrVersionInvalid);
             }
-            let end = at.checked_add(2 * card).ok_or(CertError::Truncated)?;
-            if end > buf.len() {
-                return Err(CertError::Truncated);
+            prev_key = Some(key);
+            if count >= 4 {
+                let off_pos = descriptors + 4 * i;
+                let recorded = u32::from_le_bytes([
+                    buf[off_pos],
+                    buf[off_pos + 1],
+                    buf[off_pos + 2],
+                    buf[off_pos + 3],
+                ]) as usize;
+                if recorded != at {
+                    return Err(CertError::CrlMagicOrVersionInvalid);
+                }
             }
-            for j in 0..card {
-                let low = u16::from_le_bytes([buf[at + 2 * j], buf[at + 2 * j + 1]]);
-                values.push(((key as u32) << 16) | low as u32);
+            let card = u16::from_le_bytes([buf[desc + 2], buf[desc + 3]]) as usize + 1;
+            if card <= 4096 {
+                let end = at.checked_add(2 * card).ok_or(CertError::Truncated)?;
+                if end > buf.len() {
+                    return Err(CertError::Truncated);
+                }
+                let mut prev_low: Option<u16> = None;
+                for j in 0..card {
+                    let low = u16::from_le_bytes([buf[at + 2 * j], buf[at + 2 * j + 1]]);
+                    if let Some(pl) = prev_low
+                        && low <= pl
+                    {
+                        return Err(CertError::CrlMagicOrVersionInvalid);
+                    }
+                    prev_low = Some(low);
+                    values.push(((key as u32) << 16) | low as u32);
+                }
+                at = end;
+            } else {
+                let end = at.checked_add(8192).ok_or(CertError::Truncated)?;
+                if end > buf.len() {
+                    return Err(CertError::Truncated);
+                }
+                let mut pop = 0usize;
+                for w in 0..1024 {
+                    let base = at + 8 * w;
+                    let mut word = u64::from_le_bytes([
+                        buf[base],
+                        buf[base + 1],
+                        buf[base + 2],
+                        buf[base + 3],
+                        buf[base + 4],
+                        buf[base + 5],
+                        buf[base + 6],
+                        buf[base + 7],
+                    ]);
+                    pop += word.count_ones() as usize;
+                    while word != 0 {
+                        let bit = word.trailing_zeros();
+                        values.push(((key as u32) << 16) | ((w as u32) * 64 + bit));
+                        word &= word - 1;
+                    }
+                }
+                if pop != card {
+                    return Err(CertError::CrlMagicOrVersionInvalid);
+                }
+                at = end;
             }
-            at = end;
         }
         if at != buf.len() {
             return Err(CertError::Truncated);
         }
-        values.sort_unstable();
-        values.dedup();
         Ok(RoaringSet { values })
     }
 }
@@ -1125,5 +1192,33 @@ mod roaring_tests {
         let bytes = set.to_bytes();
         assert_eq!(bytes.len(), 8);
         assert_eq!(RoaringSet::from_bytes(&bytes), Ok(set));
+    }
+
+    #[test]
+    fn cert_roaring_dense_chunk_over_4096_round_trips_and_malformed_streams_fail() {
+        // 5000 serials in chunk 0 (> 4096 threshold) + 4 more chunks so offset table (>= 4) is exercised.
+        let mut items: alloc::vec::Vec<u32> = (0..5000u32).collect();
+        items.extend([0x1_0005, 0x2_0009, 0x3_0001, 0x4_0002]);
+        let dense = RoaringSet::from_values(items);
+        let wire = dense.to_bytes();
+        let decoded = RoaringSet::from_bytes(&wire).expect("dense CRL RoaringSet round-trips");
+        assert_eq!(decoded, dense);
+        assert!(decoded.contains(4999));
+        assert!(!decoded.contains(5000));
+        assert!(decoded.contains(0x4_0002));
+
+        // Corrupt an offset-table entry (container count = 5 >= 4).
+        let mut bad_offset = wire.clone();
+        let off0 = 8 + 4 * 5;
+        bad_offset[off0] ^= 0x04;
+        assert_eq!(RoaringSet::from_bytes(&bad_offset), Err(CertError::CrlMagicOrVersionInvalid));
+
+        // Unsorted values inside an array container must be rejected.
+        let small = RoaringSet::from_values([10u32, 20u32]);
+        let mut unsorted = small.to_bytes();
+        let n = unsorted.len();
+        unsorted.swap(n - 4, n - 2);
+        unsorted.swap(n - 3, n - 1);
+        assert_eq!(RoaringSet::from_bytes(&unsorted), Err(CertError::CrlMagicOrVersionInvalid));
     }
 }

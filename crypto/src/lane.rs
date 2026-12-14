@@ -25,6 +25,8 @@
 //! only after both MAC stages verify, so a forged packet cannot advance the
 //! window.
 
+use zeroize::Zeroizing;
+
 use crate::key::Key;
 use crate::session::DirectionKeys;
 
@@ -223,7 +225,7 @@ pub fn derive_lanes(
     transcript: &[u8; 32],
     generation: u32,
 ) -> LaneSessionKeys {
-    let prk = crate::kdf::hkdf_extract(transcript, secret.bytes());
+    let prk = Zeroizing::new(crate::kdf::hkdf_extract(transcript, secret.bytes()));
     LaneSessionKeys {
         c2s: MeshLane::ALL.map(|lane| derive_lane(&prk, Direction::ClientToServer, lane, generation)),
         s2c: MeshLane::ALL.map(|lane| derive_lane(&prk, Direction::ServerToClient, lane, generation)),
@@ -244,22 +246,20 @@ fn derive_lane(
     info[14] = lane as u8;
     info[15..19].copy_from_slice(&generation.to_le_bytes());
 
-    let mut cipher = [0u8; 32];
+    let mut cipher = Zeroizing::new([0u8; 32]);
     info[13] = 0x01;
-    expand(prk, &info, &mut cipher);
+    expand(prk, &info, &mut cipher[..]);
 
-    let mut mac = [0u8; 32];
+    let mut mac = Zeroizing::new([0u8; 32]);
     info[13] = 0x02;
-    expand(prk, &info, &mut mac);
+    expand(prk, &info, &mut mac[..]);
 
-    let mut prefix_full = [0u8; 32];
+    let mut prefix_full = Zeroizing::new([0u8; 32]);
     info[13] = 0x03;
-    expand(prk, &info, &mut prefix_full);
+    expand(prk, &info, &mut prefix_full[..]);
     let prefix = [prefix_full[0], prefix_full[1], prefix_full[2], prefix_full[3]];
-    prefix_full.fill(0);
-    core::hint::black_box(&prefix_full);
 
-    LaneKeys::from_direction(DirectionKeys::from_parts(cipher, mac, prefix))
+    LaneKeys::from_direction(DirectionKeys::from_parts(*cipher, *mac, prefix))
 }
 
 /// Expand `out` from `prk` under one 19-byte `info`.
