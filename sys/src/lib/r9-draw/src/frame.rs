@@ -364,10 +364,13 @@ impl Frame {
             return self.rect.min;
         }
         let index = index.min(self.nchars);
+        let Some(last) = lines.last() else {
+            return self.rect.min;
+        };
         let line = lines
             .iter()
             .find(|line| index < line.end)
-            .unwrap_or_else(|| lines.last().expect("non-empty lines"));
+            .unwrap_or(last);
         let fw = self.font_width.max(1);
         if index < line.content_end {
             for span in &line.spans {
@@ -387,7 +390,7 @@ impl Frame {
             return 0;
         }
         let line_height = self.line_height.max(1);
-        let relative_y = p.y - self.rect.min.y;
+        let relative_y = p.y.saturating_sub(self.rect.min.y);
         if relative_y < 0 {
             return lines[0].start;
         }
