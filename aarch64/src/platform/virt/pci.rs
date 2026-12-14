@@ -2480,29 +2480,58 @@ impl<M: RingMem> port::devgpu::GpuBackend for DesktopGpu<M> {
     }
 
     fn scanout_flush(&mut self, fb: &port::devdraw::Framebuffer2D) -> port::Result<()> {
+        self.scanout_flush_rect(fb, None)
+    }
+
+    fn scanout_flush_rect(
+        &mut self,
+        fb: &port::devdraw::Framebuffer2D,
+        dirty: Option<port::devdraw::Rect>,
+    ) -> port::Result<()> {
         self.bind_scanout()?;
         let w = self.width.min(fb.width());
         let h = self.height.min(fb.height());
         if w == 0 || h == 0 {
             return Ok(());
         }
-        let stride = self.width as usize * 4;
-        let mut row = alloc::vec![0u8; w as usize * 4];
-        for y in 0..h {
-            for x in 0..w {
-                let pixel = fb.pixel(x as i32, y as i32).unwrap_or(0);
-                let at = x as usize * 4;
-                // Plan 9's 0xRRGGBBAA word as B,G,R,A bytes.
-                row[at..at + 4].copy_from_slice(&pixel.rotate_right(8).to_le_bytes());
+        let (x0, y0, x1, y1) = match dirty {
+            Some(r) => {
+                let x0 = r.min.x.clamp(0, w as i32) as u32;
+                let y0 = r.min.y.clamp(0, h as i32) as u32;
+                let x1 = r.max.x.clamp(0, w as i32) as u32;
+                let y1 = r.max.y.clamp(0, h as i32) as u32;
+                if x0 >= x1 || y0 >= y1 {
+                    return Ok(());
+                }
+                (x0, y0, x1, y1)
             }
-            self.scanout.write_bytes(y as usize * stride, &row);
+            None => (0, 0, w, h),
+        };
+        let rw = x1 - x0;
+        let rh = y1 - y0;
+        let stride = self.width as usize * 4;
+        let fb_w = fb.width() as usize;
+        let pixels = fb.pixels();
+        let mut row = alloc::vec![0u8; rw as usize * 4];
+        for y in y0..y1 {
+            let src = &pixels[y as usize * fb_w + x0 as usize..y as usize * fb_w + x1 as usize];
+            for (dst, &pixel) in row.chunks_exact_mut(4).zip(src.iter()) {
+                // Plan 9's 0xRRGGBBAA word as B,G,R,A bytes.
+                dst.copy_from_slice(&pixel.rotate_right(8).to_le_bytes());
+            }
+            self.scanout.write_bytes(y as usize * stride + x0 as usize * 4, &row);
         }
-        for page in &self.scanout.pages {
+        let first_byte = y0 as usize * stride + x0 as usize * 4;
+        let last_byte = ((y1 as usize - 1) * stride + x1 as usize * 4).saturating_sub(1);
+        let first_page = first_byte / PAGE_SIZE_4K;
+        let last_page = (last_byte / PAGE_SIZE_4K).min(self.scanout.pages.len().saturating_sub(1));
+        for page in &self.scanout.pages[first_page..=last_page] {
             crate::cache::clean_invalidate_range(page.1.start(), PAGE_SIZE_4K);
         }
-        let rect = port::devgpu::GpuRect::new(0, 0, w, h);
+        let rect = port::devgpu::GpuRect::new(x0, y0, rw, rh);
+        let offset = (y0 as usize * stride + x0 as usize * 4) as u64;
         let res = self.resource.ok_or("virtio-gpu: no scanout resource")?;
-        let transfer = port::devgpu::encode_transfer_to_host_2d(0, res, 0, rect);
+        let transfer = port::devgpu::encode_transfer_to_host_2d(0, res, offset, rect);
         port::devgpu::GpuBackend::submit_control(&mut self.inner, &transfer)?;
         let flush = port::devgpu::encode_resource_flush(0, res, rect);
         port::devgpu::GpuBackend::submit_control(&mut self.inner, &flush)?;
@@ -2875,9 +2904,10 @@ fn bind_input_inner(
 
 #[cfg(dev_gpu)]
 pub fn virtio_input_read_cons(out: &mut [u8]) -> usize {
-    let node = LockNode::new();
-    let mut keymap = INPUT_KEYMAP.lock(&node);
-    let mut guard = VIRTIO_INPUT.lock(&node);
+    let keymap_node = LockNode::new();
+    let mut keymap = INPUT_KEYMAP.lock(&keymap_node);
+    let input_node = LockNode::new();
+    let mut guard = VIRTIO_INPUT.lock(&input_node);
     let Some(input) = guard[0].as_mut() else { return 0 };
     let mut used = 0;
     while used < out.len() {
@@ -2903,15 +2933,27 @@ pub fn virtio_input_read_cons(out: &mut [u8]) -> usize {
 
 #[cfg(dev_gpu)]
 pub fn poll_virtio_tablet() {
-    let node = LockNode::new();
-    let mut tablet = INPUT_TABLET.lock(&node);
-    let mut guard = VIRTIO_INPUT.lock(&node);
-    let Some(input) = guard[1].as_mut() else { return };
     let (width, height) = port::devdraw::live_screen_size();
+    let tablet_node = LockNode::new();
+    let mut tablet = INPUT_TABLET.lock(&tablet_node);
+    let input_node = LockNode::new();
+    let mut guard = VIRTIO_INPUT.lock(&input_node);
+    let Some(input) = guard[1].as_mut() else { return };
+    let mut moved = false;
+    let mut last_buttons = tablet.buttons;
     while let Ok(Some(event)) = input.queues.poll() {
         if tablet.apply(event, width, height) {
-            port::devdraw::push_mouse(tablet.x, tablet.y, tablet.buttons);
+            if tablet.buttons != last_buttons {
+                port::devdraw::push_mouse(tablet.x, tablet.y, tablet.buttons);
+                last_buttons = tablet.buttons;
+                moved = false;
+            } else {
+                moved = true;
+            }
         }
+    }
+    if moved {
+        port::devdraw::push_mouse(tablet.x, tablet.y, tablet.buttons);
     }
 }
 

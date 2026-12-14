@@ -828,6 +828,14 @@ pub trait GpuBackend {
     fn scanout_flush(&mut self, _fb: &crate::devdraw::Framebuffer2D) -> Result<()> {
         Err("devgpu: no 2D scanout")
     }
+    /// Copy the dirty sub-rectangle (or full frame if `None`) to the bound 2D scanout.
+    fn scanout_flush_rect(
+        &mut self,
+        fb: &crate::devdraw::Framebuffer2D,
+        _dirty: Option<crate::devdraw::Rect>,
+    ) -> Result<()> {
+        self.scanout_flush(fb)
+    }
     /// Whether this device's host blit runs in host VRAM (Venus offered).
     fn venus(&self) -> bool {
         self.features() & REQUIRED_FEATURES == REQUIRED_FEATURES
@@ -877,6 +885,13 @@ impl<T: GpuBackend + ?Sized> GpuBackend for alloc::boxed::Box<T> {
     }
     fn scanout_flush(&mut self, fb: &crate::devdraw::Framebuffer2D) -> Result<()> {
         (**self).scanout_flush(fb)
+    }
+    fn scanout_flush_rect(
+        &mut self,
+        fb: &crate::devdraw::Framebuffer2D,
+        dirty: Option<crate::devdraw::Rect>,
+    ) -> Result<()> {
+        (**self).scanout_flush_rect(fb, dirty)
     }
     fn venus(&self) -> bool {
         (**self).venus()
@@ -2414,8 +2429,11 @@ pub fn blob_segment(ctx_id: u32, slot_id: u32) -> Option<crate::attach::SharedId
 }
 
 /// `#i`'s flush hook: copy the client's framebuffer to the 2D scanout.
-fn scanout_hook(fb: &crate::devdraw::Framebuffer2D) -> Result<()> {
-    live_device(|device| device.backend_mut().scanout_flush(fb))
+fn scanout_hook(
+    fb: &crate::devdraw::Framebuffer2D,
+    dirty: Option<crate::devdraw::Rect>,
+) -> Result<()> {
+    live_device(|device| device.backend_mut().scanout_flush_rect(fb, dirty))
 }
 
 /// devdraw's GFX-04 hook: a host blit through the live backend.

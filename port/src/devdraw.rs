@@ -550,7 +550,7 @@ pub struct DrawDevice {
     cons_x: i32,
     cons_y: i32,
     console_claimed: bool,
-    pending_flush: Option<Arc<Framebuffer2D>>,
+    pending_flush: Option<(Arc<Framebuffer2D>, Option<Rect>)>,
 }
 
 impl DrawDevice {
@@ -651,7 +651,7 @@ impl DrawDevice {
         }
         self.cons_x = x;
         self.cons_y = y;
-        self.pending_flush = Some(Arc::clone(&client.fb));
+        self.pending_flush = Some((Arc::clone(&client.fb), None));
     }
 
     /// Install the host VRAM copy hook.
@@ -1161,13 +1161,26 @@ impl DrawDevice {
             }
             b'v' => {
                 require_len(packet, 1)?;
+                let mut bounds: Option<Rect> = None;
                 {
                     let client = self.client_mut_or(client_id)?;
                     let dirty = core::mem::take(&mut client.dirty);
+                    for &rect in &dirty {
+                        bounds = Some(match bounds {
+                            None => rect,
+                            Some(acc) => Rect::from_coords(
+                                acc.min.x.min(rect.min.x),
+                                acc.min.y.min(rect.min.y),
+                                acc.max.x.max(rect.max.x),
+                                acc.max.y.max(rect.max.y),
+                            ),
+                        });
+                    }
                     client.refresh.extend(dirty);
                 }
                 // The outer entry point invokes the GPU hook after releasing DRAW.
-                self.pending_flush = self.clients.get(&client_id).map(|client| Arc::clone(&client.fb));
+                self.pending_flush =
+                    self.clients.get(&client_id).map(|client| (Arc::clone(&client.fb), bounds));
                 Ok(())
             }
             b'y' => self.load_uncompressed(client_id, packet),
@@ -1217,18 +1230,37 @@ impl DrawDevice {
         format: PixelFormat,
         bpp: usize,
     ) -> Result<()> {
+        let client = self.client_mut_or(client_id)?;
+        if id == 0 && format == PixelFormat::Rgba32 && r.min.x >= 0 && r.min.y >= 0 {
+            let fb = Arc::make_mut(&mut client.fb);
+            let fw = fb.width as usize;
+            let fh = fb.height as usize;
+            let x0 = (r.min.x as usize).min(fw);
+            let x1 = (r.max.x as usize).min(fw);
+            let y0 = (r.min.y as usize).min(fh);
+            let y1 = (r.max.y as usize).min(fh);
+            let row_w = r.dx() as usize;
+            let copy_w = x1.saturating_sub(x0);
+            for (dy, y) in (y0..y1).enumerate() {
+                let src_row = dy * row_w * 4;
+                let dst_row = y * fw + x0;
+                let dst = &mut fb.pixels[dst_row..dst_row + copy_w];
+                let src = &wire[src_row..src_row + copy_w * 4];
+                for (slot, chunk) in dst.iter_mut().zip(src.chunks_exact(4)) {
+                    *slot = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                }
+            }
+            client.push_dirty(r);
+            return Ok(());
+        }
         let mut off = 0;
         for y in r.min.y..r.max.y {
             for x in r.min.x..r.max.x {
                 let pixel = wire_to_rgba(&wire[off..off + bpp], format);
                 off += bpp;
-                let Some(client) = self.clients.get_mut(&client_id) else {
-                    return Err("devdraw: unknown client");
-                };
                 client.set_pixel(id, x, y, pixel);
             }
         }
-        let client = self.client_mut_or(client_id)?;
         client.push_dirty(r);
         Ok(())
     }
@@ -1884,7 +1916,7 @@ fn read_mouse(buf: &mut [u8]) -> u64 {
 
 static EARLY_CONS: Lock<Vec<u8>> = Lock::new("earlycons", Vec::new());
 static DRAW: Lock<Option<DrawDevice>> = Lock::new("devdraw", None);
-type ScanoutHook = fn(&Framebuffer2D) -> Result<()>;
+type ScanoutHook = fn(&Framebuffer2D, Option<Rect>) -> Result<()>;
 static SCANOUT_HOOK: Lock<Option<ScanoutHook>> = Lock::new("drawscanout", None);
 
 /// Install the live backend's 2D flush (the `'v'` opcode calls it).
@@ -1917,8 +1949,8 @@ pub fn console_write(bytes: &[u8]) {
         device.console_write(bytes);
         Ok(device.pending_flush.take())
     });
-    if let Ok(Some(fb)) = pending {
-        let _ = hook(&fb);
+    if let Ok(Some((fb, dirty))) = pending {
+        let _ = hook(&fb, dirty);
     }
 }
 
@@ -2015,8 +2047,8 @@ pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
     let _ = crate::devgpu::poll_resize();
     let written = with_device(|device| device.write(c, buf, offset))?;
     let pending = with_device(|device| Ok(device.pending_flush.take()))?;
-    if let (Some(hook), Some(fb)) = (scanout_hook(), pending) {
-        hook(&fb)?;
+    if let (Some(hook), Some((fb, dirty))) = (scanout_hook(), pending) {
+        hook(&fb, dirty)?;
     }
     Ok(written)
 }
@@ -2141,8 +2173,8 @@ pub fn boot_check() -> Result<()> {
         }
         Ok((client, device.width, device.height, device.pending_flush.take()))
     })?;
-    if let (Some(hook), Some(fb)) = (scanout_hook(), pending) {
-        hook(&fb)?;
+    if let (Some(hook), Some((fb, dirty))) = (scanout_hook(), pending) {
+        hook(&fb, dirty)?;
     }
     crate::println!("devdraw: #i client {client} screen {width}x{height} draw 64x64 flush ok");
     Ok(())
