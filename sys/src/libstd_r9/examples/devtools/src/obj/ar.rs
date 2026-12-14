@@ -357,6 +357,14 @@ pub fn main(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                 if !files.is_empty() && !files.iter().any(|f| trim_name(f) == member.name) {
                     continue;
                 }
+                if member.name.starts_with('/')
+                    || member.name.starts_with('\\')
+                    || member.name.split('/').any(|p| p == "..")
+                {
+                    let _ = writeln!(err, "ar: refusing unsafe path {}", member.name);
+                    status = 1;
+                    continue;
+                }
                 if verbose {
                     let _ = writeln!(out, "x {}", member.name);
                 }
@@ -442,5 +450,24 @@ mod tests {
         assert_eq!(ARMAG, b"!<arch>\n");
         assert_eq!(HDR, 16 + 12 + 6 + 6 + 8 + 10 + 2);
         assert_eq!(crate::util::be32(&[0, 0, 0, 1], 0), 1);
+    }
+
+    #[test]
+    fn extract_refuses_unsafe_paths() {
+        let mut archive = Archive::default();
+        archive.members.push(Member::object("../evil.o", vec![1, 2, 3]));
+        let bytes = archive.write(false);
+        let temp_dir = std::env::temp_dir().join("ar_test_safety");
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let ar_path = temp_dir.join("test.a");
+        std::fs::write(&ar_path, bytes).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let args = vec!["x".to_string(), ar_path.to_str().unwrap().to_string()];
+        let status = main(&args, &mut out, &mut err);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        assert_eq!(status, 1);
+        let err_str = String::from_utf8_lossy(&err);
+        assert!(err_str.contains("refusing unsafe path"), "actual err: {err_str}");
     }
 }
