@@ -742,3 +742,112 @@ fn gpu_attaches_walks_opens_reads_and_closes_through_namec() {
     assert_eq!(n, 2, "the first clone's context id and its newline");
     namec::close_chan(&opened);
 }
+
+#[test]
+fn audit_t2a_mount_snapshots_balance_open_chan_refs_across_walks_and_redirects() {
+    let _seam = seam_guard();
+    install_group_hook_once();
+    set_current_group(Arc::new(Lock::new("env", EnvGroup::new())));
+
+    // 1. File MREPL mount (`bind("#|/data", "/dev/cons", MREPL)`):
+    //    exercising final-component mount crossing in `namec_walk`.
+    let pipe_dir = crate::devpipe::attach();
+    let w0 = crate::devpipe::walk(&pipe_dir, b"data").expect("walk data");
+    let w1 = crate::devpipe::walk(&pipe_dir, b"data1").expect("walk data1");
+    let e0 = namec::open_chan(&w0, ORDWR).expect("open data");
+    let mut e1 = namec::open_chan(&w1, ORDWR).expect("open data1");
+
+    let pg = Lock::new("pgrp-audit", Pgrp::new());
+    let s = slash();
+    let cons_tgt =
+        namec::namec(b"/dev/cons", &s, &s, &pg, NamecMode::MountTarget).expect("target /dev/cons");
+    {
+        let n = LockNode::new();
+        pg.lock(&n).bind(e0.dup(), &cons_tgt, pgrp::MREPL).expect("bind pipe over /dev/cons");
+    }
+
+    for mode in [NamecMode::Open, NamecMode::BindSource] {
+        let resolved = namec::namec(b"/dev/cons", &s, &s, &pg, mode).expect("resolve /dev/cons");
+        assert_eq!(resolved.dev, crate::dat::DEV_PIPE);
+        namec::close_chan(&resolved);
+    }
+
+    let evicted = {
+        let n = LockNode::new();
+        pg.lock(&n).unmount(&cons_tgt, None, None).expect("unmount /dev/cons")
+    };
+    for c in evicted {
+        namec::close_chan(&c);
+    }
+    namec::close_chan(&e0);
+
+    assert_eq!(
+        crate::devpipe::write(&mut e1, b"x", u64::MAX),
+        Err("devpipe: write on closed pipe"),
+        "file MREPL mount crossings in namec must not leak Chan::dup() open refs"
+    );
+    namec::close_chan(&e1);
+
+    // 2. Directory union mount (`MBEFORE` + `MAFTER` on `/dev`) with a refcounted
+    //    open member: exercises `namec_walk` intermediate union steps (`union_snapshot`
+    //    + `.` step + failing walk), `walk_one_union`, and `create_chan_union`.
+    let pipe_dir2 = crate::devpipe::attach();
+    let u0 = crate::devpipe::walk(&pipe_dir2, b"data").expect("walk data");
+    let u1 = crate::devpipe::walk(&pipe_dir2, b"data1").expect("walk data1");
+    let mut dir_pipe = namec::open_chan(&u0, ORDWR).expect("open data");
+    let mut peer = namec::open_chan(&u1, ORDWR).expect("open data1");
+    // Mark `dir_pipe` as QTDIR while preserving QDATA0 path (1) so `Pgrp::bind`
+    // accepts it in a directory union, `Chan::dup()` bumps `qref[0]`, and
+    // `devpipe::walk` errors cleanly to fall through to later union members!
+    dir_pipe.qid.typ = crate::dat::QTDIR;
+
+    let dev_tgt =
+        namec::namec(b"/dev", &s, &s, &pg, NamecMode::MountTarget).expect("target /dev");
+    let env_root = devenv::attach(b"").expect("#e attach");
+    {
+        let n = LockNode::new();
+        let mut g = pg.lock(&n);
+        g.bind(dir_pipe.dup(), &dev_tgt, pgrp::MBEFORE).expect("bind dir_pipe MBEFORE /dev");
+        g.bind(env_root, &dev_tgt, pgrp::MAFTER).expect("bind #e MAFTER /dev");
+    }
+
+    // (a) Intermediate union walk that resolves in member 1 (`/dev/cons`)
+    let c_cons = namec::namec(b"/dev/cons", &s, &s, &pg, NamecMode::Open).expect("walk /dev/cons");
+    namec::close_chan(&c_cons);
+
+    // (b) Intermediate `.` step on union (`/dev/.`) -> redirects to union head (`dir_pipe`)
+    let c_dot =
+        namec::namec(b"/dev/.", &s, &s, &pg, NamecMode::BindSource).expect("walk /dev/.");
+    namec::close_chan(&c_dot);
+
+    // (c) Failing walk through all union members (`/dev/nonexistent_audit_file`)
+    assert!(namec::namec(b"/dev/nonexistent_audit_file", &s, &s, &pg, NamecMode::Open).is_err());
+
+    // (d) `walk_one_union` (hit + miss)
+    let walked_hit =
+        namec::walk_one_union(&dev_tgt, b"cons", &pg, false).expect("walk_one_union hit");
+    namec::close_chan(&walked_hit);
+    assert!(namec::walk_one_union(&dev_tgt, b"nonexistent_audit_file", &pg, false).is_err());
+
+    // (e) `create_chan_union` (skips `DEV_PIPE` head, lands in `#e` tail)
+    let created = namec::create_chan_union(&dev_tgt, b"audit_key", OWRITE, 0o644, &pg, false)
+        .expect("create_chan_union");
+    namec::close_chan(&created);
+
+    // Drain mount table and close original `dir_pipe`.
+    let drained = {
+        let n = LockNode::new();
+        pg.lock(&n).take_mount_chans()
+    };
+    for c in drained {
+        namec::close_chan(&c);
+    }
+    namec::close_chan(&dir_pipe);
+
+    assert_eq!(
+        crate::devpipe::write(&mut peer, b"x", u64::MAX),
+        Err("devpipe: write on closed pipe"),
+        "union snapshots in namec/walk_one_union/create_chan_union must not leak Chan::dup() refs"
+    );
+    namec::close_chan(&peer);
+}

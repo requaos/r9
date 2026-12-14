@@ -483,8 +483,37 @@ impl Drop for UnionRead {
         if let Some(umc) = self.umc.take() {
             close_chan(&umc);
         }
-        for member in &self.members {
+        for member in &mut self.members {
+            member.ring = None;
             close_chan(member);
+        }
+    }
+}
+
+/// RAII guard for a `pgrp` mount-chain snapshot (`chain_snapshot` /
+/// `union_snapshot`).  Every `MountEntry.to` in the snapshot was produced by
+/// `Chan::dup()`, which increments device open counts (`DEV_PIPE`, `DEV_SSL`,
+/// `DEV_IP`, `DEV_ETHER`, `DEV_GPU`, `DEV_DRAW`, `DEV_VM`) and clones `mnt_fid`
+/// / `rclose` `Arc`s.  Unless handed off to `UnionRead` via `into_members()`,
+/// dropping the snapshot outside `pg.lock` balances each `dup()` via
+/// `close_chan`.
+struct ChainSnap(Vec<MountEntry>);
+
+impl ChainSnap {
+    fn as_slice(&self) -> &[MountEntry] {
+        &self.0
+    }
+
+    fn into_members(mut self) -> Vec<Chan> {
+        core::mem::take(&mut self.0).into_iter().map(|entry| entry.to).collect()
+    }
+}
+
+impl Drop for ChainSnap {
+    fn drop(&mut self) {
+        for entry in &mut self.0 {
+            entry.to.ring = None;
+            close_chan(&entry.to);
         }
     }
 }
@@ -637,34 +666,16 @@ fn namec_walk(
         if c.qid.typ & QTDIR == 0 {
             return Err(prefix_err(path, prev_end, Words::from("not a directory")));
         }
-        let union_snap = if nomount {
-            None
+        let (chain, union_cache) = if nomount {
+            (None, None)
         } else {
             let node = LockNode::new();
             let guard = pg.lock(&node);
-            guard.union_snapshot(&c)
+            match guard.union_snapshot(c) {
+                Some((entries, cache)) => (Some(ChainSnap(entries)), Some(cache)),
+                None => (guard.chain_snapshot(c).map(ChainSnap), None),
+            }
         };
-        let chain = union_snap
-            .as_ref()
-            .map(|(chain, _)| {
-                chain
-                    .iter()
-                    .map(|entry| MountEntry {
-                        to: entry.to.dup(),
-                        mflag: entry.mflag,
-                        mountid: entry.mountid,
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .or_else(|| {
-                if nomount {
-                    None
-                } else {
-                    let node = LockNode::new();
-                    let guard = pg.lock(&node);
-                    guard.chain_snapshot(&c)
-                }
-            });
         // "." is the devwalk Accept arm (9k dev.c devwalk:
         // `strcmp(n, ".") == 0` keeps the current qid) — AFTER the mount
         // consultation, so "x/." (and ps's chdir("/proc") + open("."))
@@ -673,7 +684,7 @@ fn namec_walk(
         // era — the device walk errors loudly).
         if comp == b"." {
             if let Some(chain) = chain {
-                let Some(head) = chain.first() else {
+                let Some(head) = chain.as_slice().first() else {
                     return Err(prefix_err(
                         path,
                         prev_end,
@@ -696,12 +707,12 @@ fn namec_walk(
             continue;
         }
         if let Some(chain) = chain {
-            let walked = if let Some((_, cache)) = &union_snap {
-                union_walk(c, comp, &chain, cache)
+            let walked = if let Some(cache) = &union_cache {
+                union_walk(c, comp, chain.as_slice(), cache)
             } else {
                 let mut walked = None;
                 let mut last_err = Words::from("namec: empty union chain");
-                for entry in &chain {
+                for entry in chain.as_slice() {
                     // Re-root the chain entry's path at the mount point so the
                     // walked chan carries the caller-visible path (fd2path's
                     // future input; deeper mount points match on it).
@@ -709,7 +720,7 @@ fn namec_walk(
                         last_err = Words::from("permission denied: RFNOLEGACY");
                         continue;
                     }
-                    let mut base = entry.to.dup();
+                    let mut base = entry.to.op_clone();
                     base.path = c.path.clone();
                     // The donor's ewalk loop (9/port/chan.c:1071-1077): every
                     // error in a member moves on to the next; when all members
@@ -767,10 +778,10 @@ fn namec_walk(
         let chain = {
             let node = LockNode::new();
             let guard = pg.lock(&node);
-            guard.chain_snapshot(&c)
+            guard.chain_snapshot(c).map(ChainSnap)
         };
         if let Some(chain) = chain {
-            let Some(head) = chain.first() else {
+            let Some(head) = chain.as_slice().first() else {
                 return Err(prefix_err(path, prev_end, Words::from("namec: empty union chain")));
             };
             if let Err(err) = legacy_gate(&head.to) {
@@ -783,8 +794,8 @@ fn namec_walk(
             // through them all (plan 13-01's deferred item 1; the donor's
             // umh): its members are the chain as it stands at the opening.
             // One member is no union — the redirect alone reads it.
-            if mode == NamecMode::Open && nc.qid.typ & QTDIR != 0 && chain.len() > 1 {
-                let members = chain.into_iter().map(|entry| entry.to).collect();
+            if mode == NamecMode::Open && nc.qid.typ & QTDIR != 0 && chain.as_slice().len() > 1 {
+                let members = chain.into_members();
                 nc.union_dir = Some(Arc::new(BusyCell::new(UnionRead::new(members))));
             }
             let old = core::mem::replace(c, nc);
@@ -863,7 +874,7 @@ impl UnionProbe for ChainProbe<'_> {
                 answers.push(ProbeAnswer { layer, result: Err(UnionError::NoMatch) });
                 continue;
             }
-            let mut base = entry.to.dup();
+            let mut base = entry.to.op_clone();
             base.path = self.path.to_vec();
             let soft = entry.mflag & MNT_MESH_SOFT != 0;
             let walked = if soft && deadline_ms > 0 {
@@ -906,7 +917,7 @@ fn walk_union_layer(
         return Err(Words::from("namec: cached union layer is gone"));
     };
     legacy_gate(&member.to).map_err(|_| Words::from("permission denied: RFNOLEGACY"))?;
-    let mut base = member.to.dup();
+    let mut base = member.to.op_clone();
     base.path = c.path.clone();
     if member.mflag & MNT_MESH_SOFT != 0 && deadline_ms > 0 {
         dev_walk_with_deadline(&base, name, deadline_ms)
@@ -1007,24 +1018,22 @@ pub fn walk_one_union(
     if nomount {
         return dev_walk(c, name);
     }
-    let snapshot = {
+    let (chain, union_cache) = {
         let node = LockNode::new();
         let guard = pg.lock(&node);
-        guard.union_snapshot(&c)
+        match guard.union_snapshot(c) {
+            Some((entries, cache)) => (Some(ChainSnap(entries)), Some(cache)),
+            None => (guard.chain_snapshot(c).map(ChainSnap), None),
+        }
     };
-    if let Some((chain, cache)) = snapshot {
-        return union_walk(c, name, &chain, &cache);
+    if let (Some(chain), Some(cache)) = (&chain, &union_cache) {
+        return union_walk(c, name, chain.as_slice(), cache);
     }
-    let chain = {
-        let node = LockNode::new();
-        let guard = pg.lock(&node);
-        guard.chain_snapshot(&c)
-    };
     let Some(chain) = chain else {
         return dev_walk(c, name);
     };
     let mut last_err = Words::from("namec: empty union chain");
-    for entry in &chain {
+    for entry in chain.as_slice() {
         if legacy_gate(&entry.to).is_err() {
             last_err = Words::from("permission denied: RFNOLEGACY");
             continue;
@@ -1034,7 +1043,7 @@ pub fn walk_one_union(
         // path so deeper mount points match on it).  Failed member
         // bases drop unclunked exactly like the walker's — the entry
         // dup Arc-shares the mount table's fid (never the last ref).
-        let mut base = entry.to.dup();
+        let mut base = entry.to.op_clone();
         base.path = c.path.clone();
         match dev_walk(&base, name) {
             Ok(nc) => return Ok(nc),
@@ -1236,13 +1245,13 @@ pub fn create_chan_union(
     let chain = {
         let node = LockNode::new();
         let guard = pg.lock(&node);
-        guard.chain_snapshot(&c)
+        guard.chain_snapshot(c).map(ChainSnap)
     };
     let Some(chain) = chain else {
         return create_chan(c, name, mode, perm);
     };
-    for entry in &chain {
-        let mut base = entry.to.dup();
+    for entry in chain.as_slice() {
+        let mut base = entry.to.op_clone();
         base.path = c.path.clone();
         match base.dev {
             // The create_chan dispatch set — the devices whose create
