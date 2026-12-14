@@ -172,9 +172,9 @@ impl<B: BlockBackend> Blk<B> {
         if readable.len() < REQUEST_HEADER_LEN {
             return Ok(VIRTIO_BLK_S_IOERR);
         }
-        let request_type = u32::from_le_bytes(readable[0..4].try_into().unwrap());
-        let reserved = u32::from_le_bytes(readable[4..8].try_into().unwrap());
-        let sector = u64::from_le_bytes(readable[8..16].try_into().unwrap());
+        let request_type = u32::from_le_bytes([readable[0], readable[1], readable[2], readable[3]]);
+        let reserved = u32::from_le_bytes([readable[4], readable[5], readable[6], readable[7]]);
+        let sector = u64::from_le_bytes(readable[8..16].try_into().unwrap_or_default());
         if reserved != 0 {
             return Ok(VIRTIO_BLK_S_UNSUPP);
         }

@@ -104,9 +104,9 @@ impl<F: VenusForwarder> Gpu<F> {
         if request.len() < HEADER_LEN {
             return (VIRTIO_GPU_RESP_ERR_UNSPEC, Vec::new());
         }
-        let command = u32::from_le_bytes(request[0..4].try_into().unwrap());
-        let fence = u64::from_le_bytes(request[8..16].try_into().unwrap());
-        let ctx_id = u32::from_le_bytes(request[16..20].try_into().unwrap());
+        let command = u32::from_le_bytes([request[0], request[1], request[2], request[3]]);
+        let fence = u64::from_le_bytes(request[8..16].try_into().unwrap_or_default());
+        let ctx_id = u32::from_le_bytes([request[16], request[17], request[18], request[19]]);
         match command {
             VIRTIO_GPU_CMD_SUBMIT_3D => {
                 let result = self.forwarder.submit(ctx_id, &request[HEADER_LEN..]);

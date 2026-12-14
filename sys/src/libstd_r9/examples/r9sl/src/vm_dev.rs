@@ -486,7 +486,12 @@ impl VcpuRegs {
                 let mut words = [0u64; X86_WORDS];
                 for (i, word) in words.iter_mut().enumerate() {
                     let at = 4 + i * 8;
-                    *word = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+                    *word = u64::from_le_bytes(
+                        bytes
+                            .get(at..at + 8)
+                            .and_then(|s| s.try_into().ok())
+                            .ok_or(VmError::MalformedRegs)?,
+                    );
                 }
                 X86Regs::from_words(&words).map(VcpuRegs::X86).ok_or(VmError::MalformedRegs)
             }
@@ -497,12 +502,32 @@ impl VcpuRegs {
                 let mut x = [0u64; 31];
                 for (i, word) in x.iter_mut().enumerate() {
                     let at = 4 + i * 8;
-                    *word = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+                    *word = u64::from_le_bytes(
+                        bytes
+                            .get(at..at + 8)
+                            .and_then(|s| s.try_into().ok())
+                            .ok_or(VmError::MalformedRegs)?,
+                    );
                 }
                 let at = 4 + 31 * 8;
-                let sp = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-                let pc = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
-                let pstate = u64::from_le_bytes(bytes[at + 16..at + 24].try_into().unwrap());
+                let sp = u64::from_le_bytes(
+                    bytes
+                        .get(at..at + 8)
+                        .and_then(|s| s.try_into().ok())
+                        .ok_or(VmError::MalformedRegs)?,
+                );
+                let pc = u64::from_le_bytes(
+                    bytes
+                        .get(at + 8..at + 16)
+                        .and_then(|s| s.try_into().ok())
+                        .ok_or(VmError::MalformedRegs)?,
+                );
+                let pstate = u64::from_le_bytes(
+                    bytes
+                        .get(at + 16..at + 24)
+                        .and_then(|s| s.try_into().ok())
+                        .ok_or(VmError::MalformedRegs)?,
+                );
                 Ok(VcpuRegs::Arm64(Arm64Regs { x, sp, pc, pstate }))
             }
             _ => Err(VmError::MalformedRegs),
