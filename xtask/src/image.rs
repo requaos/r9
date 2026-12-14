@@ -4444,19 +4444,20 @@ tokens = ["@GUESTV4@", "@MASKV4@", "@GWV4@", "@ETHER@"]
     }
 
     /// RETIRE-04: a manifest with no Harvey source resolves no Harvey tree;
-    /// the fixture-migrated amd64 images are the proof.
+    /// the fixture-migrated amd64 images are the proof, the chain among them
+    /// (Phase 12 moved its last text fixtures into xtask/fixtures/root/).
     #[test]
     fn the_migrated_amd64_manifests_carry_no_harvey_sources() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("manifests/amd64");
         for name in [
-            "auth", "churn", "cpu", "largemem", "marker", "mempressure", "net", "services",
-            "smpstress", "substrate", "suite",
+            "auth", "chain", "churn", "cpu", "largemem", "marker", "mempressure", "net",
+            "services", "smpstress", "substrate", "suite",
         ] {
             let text = fs::read_to_string(root.join(format!("{name}.toml"))).unwrap();
             let manifest = parse_manifest(&text).unwrap();
             assert!(!uses_harvey_tree(&manifest), "{name}.toml still resolves a Harvey tree");
         }
-        for name in ["chain", "libraries", "tier"] {
+        for name in ["libraries", "tier"] {
             let text = fs::read_to_string(root.join(format!("{name}.toml"))).unwrap();
             let manifest = parse_manifest(&text).unwrap();
             assert!(uses_harvey_tree(&manifest), "{name}.toml must still resolve a Harvey tree");

@@ -9,8 +9,31 @@ use std::process::{Command, Stdio};
 
 use crate::args::short_flags;
 
+/// Whether the process still has descriptor `fd` open.
+///
+/// The dup device resolves `Nctl` when it is *read*, so a closed fd errors
+/// there whatever access mode the fd itself was opened with — the donor's
+/// `dirfstat` test, which `#d/N` cannot stand in for (its open insists the
+/// access mode matches, so a write-only fd reads as closed).  Opening the
+/// ctl file itself takes the lowest free slot, so an open that lands *on*
+/// `fd` has answered the question already: the fd was closed.
 fn fd_open(fd: i32) -> bool {
-    File::open(format!("/fd/{fd}")).is_ok() || File::open(format!("#d/{fd}")).is_ok()
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    for path in [format!("/fd/{fd}ctl"), format!("#d/{fd}ctl")] {
+        if let Ok(mut file) = File::open(&path) {
+            if file.as_raw_fd() as i32 == fd {
+                return false;
+            }
+            let mut byte = [0u8; 1];
+            match file.read(&mut byte) {
+                Ok(read) if read > 0 => return true,
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -24,7 +47,9 @@ pub fn cexecprobe(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     if args.len() == 1 && args[0] == "-c" {
         return cexec_create_parent(out);
     }
-    if args.len() == 5 && args[0] == "-C" {
+    // The create arm's self-call is `-C <ocexec> <existing> <plain>`: the
+    // probe word before it is folded by `parse`, so three fds, four words.
+    if args.len() == 4 && args[0] == "-C" {
         return cexec_create_child(&args[1], &args[2], &args[3], out);
     }
     if args.len() == 2 {

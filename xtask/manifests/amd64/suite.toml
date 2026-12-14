@@ -20,6 +20,12 @@
 # chain --compare-reference`.  /amd64/bin/ps is a per-file entry: it is the
 # D-27 swap target every chain-family image stages.
 #
+# Phase 12 (RETIRE-02) retires the Harvey C userland and the fixtures: every
+# binary is an r9 Rust build (source = "rust", its `replaces` naming the
+# artifact it stands in for) and the text, rc and config members come from
+# xtask/fixtures/root/ (source = "workspace").  The chain stages no Harvey
+# member at all, so assembling it resolves no Harvey tree (RETIRE-04).
+#
 # /amd64/bin/rhello is the image's first r9-built member (2026-11-29, Phase
 # 9's D-07): a `rust` entry with no `replaces`, staged from the std build.
 # /amd64/bin/segtest (plan 09-05, STD-K03) is its second: a RAW program —

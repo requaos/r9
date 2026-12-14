@@ -74,7 +74,7 @@ pub fn main(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                 let Ok(object) = Object::parse(&member.data) else {
                     continue;
                 };
-                let symbols = select(&object, all, globals, undefined);
+                let symbols = select(&object.symbols(), all, globals, undefined);
                 print_symbols(
                     out,
                     &format!("{}[{}]", basename(file), member.name),
@@ -85,24 +85,36 @@ pub fn main(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             }
             continue;
         }
-        let object = match Object::parse(&bytes) {
-            Ok(o) => o,
-            Err(e) => {
-                let _ = writeln!(err, "nm: {file}: {e}");
-                status = 1;
-                continue;
+        let symbols = if crate::obj::obj7::is_object(&bytes) {
+            // A compiler object: the `.7` record stream, not an Exec image.
+            match crate::obj::obj7::symbols(&bytes) {
+                Ok(symbols) => symbols,
+                Err(e) => {
+                    let _ = writeln!(err, "nm: {file}: {e}");
+                    status = 1;
+                    continue;
+                }
             }
+        } else {
+            let object = match Object::parse(&bytes) {
+                Ok(o) => o,
+                Err(e) => {
+                    let _ = writeln!(err, "nm: {file}: {e}");
+                    status = 1;
+                    continue;
+                }
+            };
+            object.symbols()
         };
-        let symbols = select(&object, all, globals, undefined);
+        let symbols = select(&symbols, all, globals, undefined);
         print_symbols(out, basename(file), &symbols, numeric, multiple);
     }
     status
 }
 
-fn select(object: &Object, all: bool, globals: bool, undefined: bool) -> Vec<Symbol> {
-    object
-        .symbols()
-        .into_iter()
+fn select(symbols: &[Symbol], all: bool, globals: bool, undefined: bool) -> Vec<Symbol> {
+    symbols
+        .iter()
         .filter(|s| {
             if undefined {
                 return s.kind == 'U';
@@ -115,6 +127,7 @@ fn select(object: &Object, all: bool, globals: bool, undefined: bool) -> Vec<Sym
             }
             true
         })
+        .cloned()
         .collect()
 }
 

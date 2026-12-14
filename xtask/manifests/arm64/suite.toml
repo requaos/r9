@@ -15,9 +15,12 @@
 # payload and the committed skeleton) at Harvey pin
 # c697666ba315f137ca2fd11768f835d04bd9f018.  Derived from
 # harvey-reference-arm64's bootfs.members (one fresh run of the pinned
-# mkimage.sh) by `cargo xtask image --emit-manifest`; every file maps to
-# a tree file with the same sha256, including the tier-1 sentinel
-# (build/aarch64/tier1-sentinel.txt carries mkimage's own printf bytes).
+# mkimage.sh) by `cargo xtask image --emit-manifest`.  Phase 12
+# (RETIRE-02) retires the Harvey C userland: every binary below but the
+# carried bootstrap 7a/7c/7l is an r9 Rust build (source = "rust", its
+# `replaces` naming the artifact it stands in for), and the text, rc and
+# config fixtures come from xtask/fixtures/root/ (source = "workspace").
+# The Harvey pin still names the reference bake the comparison reads.
 #
 # `cargo xtask image --arch aarch64 --image bootfs --compare-reference`
 # must pass before a profile points at it (HARN-06's prohibition).
@@ -34,8 +37,8 @@ path = "/adm/timezone"
 
 [[file]]
 path = "/adm/timezone/local"
-source = "harvey"
-from = "adm/timezone/local"
+source = "workspace"
+from = "xtask/fixtures/root/adm/timezone/local"
 mode = "0644"
 
 [[dir]]
@@ -46,8 +49,9 @@ path = "/arm64/bin"
 
 [[file]]
 path = "/arm64/bin/aan"
-source = "harvey"
-from = "arm64/bin/aan"
+source = "rust"
+from = "target/std/aarch64/nettools.elf"
+replaces = "arm64/bin/aan"
 mode = "0755"
 
 [[dir]]
@@ -73,8 +77,9 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/brkprobe"
-source = "harvey"
-from = "build/aarch64/out/brkprobe"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/brkprobe"
 mode = "0755"
 
 # Plan 11-02 (CLI-04): Harvey's cat replaced by the Rust one — the status
@@ -88,8 +93,9 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/cexecprobe"
-source = "harvey"
-from = "build/aarch64/out/cexecprobe"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/cexecprobe"
 mode = "0755"
 
 # Plan 11-05 (D-07, CLI-02): clitest — the live bind checks in a private
@@ -102,26 +108,30 @@ from = "target/std/aarch64/clitest.elf"
 
 [[file]]
 path = "/arm64/bin/cp"
-source = "harvey"
-from = "arm64/bin/cp"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/cp"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/cpuprobe"
-source = "harvey"
-from = "build/aarch64/out/cpuprobe"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/cpuprobe"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/date"
-source = "harvey"
-from = "arm64/bin/date"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/date"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/dd"
-source = "harvey"
-from = "arm64/bin/dd"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/dd"
 mode = "0755"
 
 # Plan 11-03 (CLI-05): Harvey's echo replaced by the Rust one — the core
@@ -135,20 +145,23 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/forkstress"
-source = "harvey"
-from = "build/aarch64/out/forkstress"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/forkstress"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/fpprobe"
-source = "harvey"
-from = "build/aarch64/out/fpprobe"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/fpprobe"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/grep"
-source = "harvey"
-from = "arm64/bin/grep"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/grep"
 mode = "0755"
 
 [[file]]
@@ -180,98 +193,114 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hbasename"
-source = "harvey"
-from = "arm64/bin/basename"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/basename"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hbc"
-source = "harvey"
-from = "arm64/bin/bc"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/bc"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hcal"
-source = "harvey"
-from = "arm64/bin/cal"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/cal"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hcat"
-source = "harvey"
-from = "arm64/bin/cat"
+source = "rust"
+from = "target/std/aarch64/cat.elf"
+replaces = "arm64/bin/cat"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hchmod"
-source = "harvey"
-from = "arm64/bin/chmod"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/chmod"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hcmp"
-source = "harvey"
-from = "arm64/bin/cmp"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/cmp"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hcomm"
-source = "harvey"
-from = "arm64/bin/comm"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/comm"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hcp"
-source = "harvey"
-from = "arm64/bin/cp"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/cp"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hcpp"
-source = "harvey"
-from = "arm64/bin/cpp"
+source = "rust"
+from = "target/std/aarch64/devtools.elf"
+replaces = "arm64/bin/cpp"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hdate"
-source = "harvey"
-from = "arm64/bin/date"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/date"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hdc"
-source = "harvey"
-from = "arm64/bin/dc"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/dc"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hdd"
-source = "harvey"
-from = "arm64/bin/dd"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/dd"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hdisktest"
-source = "harvey"
-from = "build/aarch64/out/hdisktest"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/hdisktest"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hdu"
-source = "harvey"
-from = "arm64/bin/du"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/du"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hecho"
-source = "harvey"
-from = "arm64/bin/echo"
+source = "rust"
+from = "target/std/aarch64/echo.elf"
+replaces = "arm64/bin/echo"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hed"
-source = "harvey"
-from = "arm64/bin/ed"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/ed"
 mode = "0755"
 
 # Plan 06-02 (USER-05): r9's Rust factotum replaces Harvey's C binary.
@@ -284,14 +313,16 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hfmt"
-source = "harvey"
-from = "arm64/bin/fmt"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/fmt"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hgrep"
-source = "harvey"
-from = "arm64/bin/grep"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/grep"
 mode = "0755"
 
 # Phase 12 (RETIRE-02): Harvey's ipconfig replaced by nettools;
@@ -305,92 +336,107 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hjoin"
-source = "harvey"
-from = "arm64/bin/join"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/join"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hlex"
-source = "harvey"
-from = "arm64/bin/lex"
+source = "rust"
+from = "target/std/aarch64/devtools.elf"
+replaces = "arm64/bin/lex"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hlook"
-source = "harvey"
-from = "arm64/bin/look"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/look"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hls"
-source = "harvey"
-from = "arm64/bin/ls"
+source = "rust"
+from = "target/std/aarch64/ls.elf"
+replaces = "arm64/bin/ls"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hmd5sum"
-source = "harvey"
-from = "arm64/bin/md5sum"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/md5sum"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hmk"
-source = "harvey"
-from = "arm64/bin/mk"
+source = "rust"
+from = "target/std/aarch64/devtools.elf"
+replaces = "arm64/bin/mk"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hmkdir"
-source = "harvey"
-from = "arm64/bin/mkdir"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/mkdir"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hmv"
-source = "harvey"
-from = "arm64/bin/mv"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/mv"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hnm"
-source = "harvey"
-from = "arm64/bin/nm"
+source = "rust"
+from = "target/std/aarch64/devtools.elf"
+replaces = "arm64/bin/nm"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hpr"
-source = "harvey"
-from = "arm64/bin/pr"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/pr"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hps"
-source = "harvey"
-from = "arm64/bin/ps"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/ps"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hrc"
-source = "harvey"
-from = "arm64/bin/rc"
+source = "rust"
+from = "target/std/aarch64/rc.elf"
+replaces = "arm64/bin/rc"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hread"
-source = "harvey"
-from = "arm64/bin/read"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/read"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hrm"
-source = "harvey"
-from = "arm64/bin/rm"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/rm"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hsed"
-source = "harvey"
-from = "arm64/bin/sed"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/sed"
 mode = "0755"
 
 # Phase 12 (RETIRE-02): Harvey's seq/sort replaced by coreutils under
@@ -404,14 +450,16 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hsha1sum"
-source = "harvey"
-from = "arm64/bin/sha1sum"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/sha1sum"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hsleep"
-source = "harvey"
-from = "arm64/bin/sleep"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/sleep"
 mode = "0755"
 
 [[file]]
@@ -423,98 +471,114 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hsplit"
-source = "harvey"
-from = "arm64/bin/split"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/split"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hstrings"
-source = "harvey"
-from = "arm64/bin/strings"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/strings"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hsum"
-source = "harvey"
-from = "arm64/bin/sum"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/sum"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/htail"
-source = "harvey"
-from = "arm64/bin/tail"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/tail"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/htar"
-source = "harvey"
-from = "arm64/bin/tar"
+source = "rust"
+from = "target/std/aarch64/archivetools.elf"
+replaces = "arm64/bin/tar"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/htdraw"
-source = "harvey"
-from = "build/aarch64/out/htdraw"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/htdraw"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/htee"
-source = "harvey"
-from = "arm64/bin/tee"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/tee"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/htest"
-source = "harvey"
-from = "arm64/bin/test"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/test"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/htime"
-source = "harvey"
-from = "arm64/bin/time"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/time"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/htouch"
-source = "harvey"
-from = "arm64/bin/touch"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/touch"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/htr"
-source = "harvey"
-from = "arm64/bin/tr"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/tr"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/huniq"
-source = "harvey"
-from = "arm64/bin/uniq"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/uniq"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hunits"
-source = "harvey"
-from = "arm64/bin/units"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/units"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hwc"
-source = "harvey"
-from = "arm64/bin/wc"
+source = "rust"
+from = "target/std/aarch64/wc.elf"
+replaces = "arm64/bin/wc"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hxd"
-source = "harvey"
-from = "arm64/bin/xd"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/xd"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hyacc"
-source = "harvey"
-from = "arm64/bin/yacc"
+source = "rust"
+from = "target/std/aarch64/devtools.elf"
+replaces = "arm64/bin/yacc"
 mode = "0755"
 
 [[dir]]
@@ -530,14 +594,16 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/ip/ping"
-source = "harvey"
-from = "arm64/bin/ip/ping"
+source = "rust"
+from = "target/std/aarch64/nettools.elf"
+replaces = "arm64/bin/ip/ping"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/ip/udpecho"
-source = "harvey"
-from = "arm64/bin/ip/udpecho"
+source = "rust"
+from = "target/std/aarch64/nettools.elf"
+replaces = "arm64/bin/ip/udpecho"
 mode = "0755"
 
 # Plan 11-04 (CLI-06): Harvey's ls replaced by the Rust one — the first
@@ -560,20 +626,23 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/mkdir"
-source = "harvey"
-from = "arm64/bin/mkdir"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/mkdir"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/mv"
-source = "harvey"
-from = "arm64/bin/mv"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/mv"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/netblast"
-source = "harvey"
-from = "build/aarch64/out/netblast"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/netblast"
 mode = "0755"
 
 # Phase 12 (RETIRE-02): Harvey's ps replaced by coreutils.
@@ -605,56 +674,65 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/rcloseprobe"
-source = "harvey"
-from = "build/aarch64/out/rcloseprobe"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/rcloseprobe"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/rfdprobe"
-source = "harvey"
-from = "build/aarch64/out/rfdprobe"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/rfdprobe"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/rm"
-source = "harvey"
-from = "arm64/bin/rm"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/rm"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/sed"
-source = "harvey"
-from = "arm64/bin/sed"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/sed"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/sslprobe"
-source = "harvey"
-from = "build/aarch64/out/sslprobe"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/sslprobe"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/stacksmoke"
-source = "harvey"
-from = "build/aarch64/out/stacksmoke"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/stacksmoke"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/tcpblast"
-source = "harvey"
-from = "build/aarch64/out/tcpblast"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/tcpblast"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/tcpecho"
-source = "harvey"
-from = "build/aarch64/out/tcpecho"
+source = "rust"
+from = "target/std/aarch64/gateprobes.elf"
+replaces = "build/aarch64/out/tcpecho"
 mode = "0755"
 
 [[file]]
 path = "/arm64/bin/test"
-source = "harvey"
-from = "arm64/bin/test"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/test"
 mode = "0755"
 
 # Phase 12 (RETIRE-02): Harvey's init replaced by the Rust one.
@@ -701,74 +779,74 @@ path = "/lib"
 
 [[file]]
 path = "/lib/namespace"
-source = "harvey"
-from = "build/aarch64/root-tree/lib/namespace"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/root-tree/lib/namespace"
 mode = "0644"
 
 [[file]]
 path = "/lib/net-sweep.rc"
-source = "harvey"
-from = "build/aarch64/root-tree/lib/net-sweep.rc"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/root-tree/lib/net-sweep.rc"
 mode = "0644"
 
 [[file]]
 path = "/lib/netaddr.rc"
-source = "harvey"
-from = "build/aarch64/netaddr.rc"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/netaddr.rc"
 mode = "0644"
 
 [[file]]
 path = "/lib/netip-aan-drop.rc"
-source = "harvey"
-from = "build/aarch64/root-tree/lib/netip-aan-drop.rc"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/root-tree/lib/netip-aan-drop.rc"
 mode = "0644"
 
 [[file]]
 path = "/lib/netip-aan.rc"
-source = "harvey"
-from = "build/aarch64/root-tree/lib/netip-aan.rc"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/root-tree/lib/netip-aan.rc"
 mode = "0644"
 
 [[file]]
 path = "/lib/netip-dhcp.rc"
-source = "harvey"
-from = "build/aarch64/root-tree/lib/netip-dhcp.rc"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/root-tree/lib/netip-dhcp.rc"
 mode = "0644"
 
 [[file]]
 path = "/lib/netip-loopback.rc"
-source = "harvey"
-from = "build/aarch64/root-tree/lib/netip-loopback.rc"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/root-tree/lib/netip-loopback.rc"
 mode = "0644"
 
 [[file]]
 path = "/lib/netip-soak.rc"
-source = "harvey"
-from = "build/aarch64/root-tree/lib/netip-soak.rc"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/root-tree/lib/netip-soak.rc"
 mode = "0644"
 
 [[file]]
 path = "/lib/netip-static.rc"
-source = "harvey"
-from = "build/aarch64/root-tree/lib/netip-static.rc"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/root-tree/lib/netip-static.rc"
 mode = "0644"
 
 [[file]]
 path = "/lib/netip-tcp.rc"
-source = "harvey"
-from = "build/aarch64/root-tree/lib/netip-tcp.rc"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/root-tree/lib/netip-tcp.rc"
 mode = "0644"
 
 [[file]]
 path = "/lib/netip-v6.rc"
-source = "harvey"
-from = "build/aarch64/root-tree/lib/netip-v6.rc"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/root-tree/lib/netip-v6.rc"
 mode = "0644"
 
 [[file]]
 path = "/lib/shebangecho"
-source = "harvey"
-from = "build/aarch64/root-tree/lib/shebangecho"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/root-tree/lib/shebangecho"
 mode = "0755"
 
 [[dir]]
@@ -776,8 +854,8 @@ path = "/lib/test"
 
 [[file]]
 path = "/lib/test/arp.req"
-source = "harvey"
-from = "build/aarch64/root-tree/lib/test/arp.req"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/root-tree/lib/test/arp.req"
 mode = "0644"
 
 [[dir]]
@@ -785,56 +863,56 @@ path = "/lib/tier1"
 
 [[file]]
 path = "/lib/tier1-sweep.rc"
-source = "harvey"
-from = "build/aarch64/tier1-sweep.rc"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/tier1-sweep.rc"
 mode = "0644"
 
 [[file]]
 path = "/lib/tier1/hello.c"
-source = "harvey"
-from = "build/aarch64/hello.c"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/hello.c"
 mode = "0644"
 
 [[file]]
 path = "/lib/tier1/nm-input.7"
-source = "harvey"
-from = "build/aarch64/nm-input.7"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/nm-input.7"
 mode = "0644"
 
 [[file]]
 path = "/lib/tier1/sentinel.txt"
-source = "harvey"
-from = "build/aarch64/tier1-sentinel.txt"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/tier1-sentinel.txt"
 mode = "0644"
 
 [[file]]
 path = "/lib/tier1/tiny.l"
-source = "harvey"
-from = "build/aarch64/tiny.l"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/tiny.l"
 mode = "0644"
 
 [[file]]
 path = "/lib/tier1/tiny.mk"
-source = "harvey"
-from = "build/aarch64/tiny.mk"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/tiny.mk"
 mode = "0644"
 
 [[file]]
 path = "/lib/tier1/tiny.s"
-source = "harvey"
-from = "build/aarch64/tiny.s"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/tiny.s"
 mode = "0644"
 
 [[file]]
 path = "/lib/tier1/tiny.y"
-source = "harvey"
-from = "build/aarch64/tiny.y"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/tiny.y"
 mode = "0644"
 
 [[file]]
 path = "/lib/writeprobe.rc"
-source = "harvey"
-from = "build/aarch64/root-tree/lib/writeprobe.rc"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/root-tree/lib/writeprobe.rc"
 mode = "0644"
 
 [[dir]]
@@ -860,14 +938,14 @@ path = "/rc/bin"
 
 [[file]]
 path = "/rc/bin/cpurc"
-source = "harvey"
-from = "build/aarch64/root-tree/rc/bin/cpurc"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/root-tree/rc/bin/cpurc"
 mode = "0755"
 
 [[file]]
 path = "/rc/bin/termrc"
-source = "harvey"
-from = "build/aarch64/root-tree/rc/bin/termrc"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/root-tree/rc/bin/termrc"
 mode = "0644"
 
 [[dir]]
@@ -875,8 +953,8 @@ path = "/rc/lib"
 
 [[file]]
 path = "/rc/lib/rcmain"
-source = "harvey"
-from = "rc/lib/rcmain"
+source = "workspace"
+from = "xtask/fixtures/root/rc/lib/rcmain"
 mode = "0644"
 
 [[dir]]
@@ -899,8 +977,8 @@ path = "/usr/glenda/lib"
 
 [[file]]
 path = "/usr/glenda/lib/profile"
-source = "harvey"
-from = "build/aarch64/root-tree/usr/glenda/lib/profile"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/root-tree/usr/glenda/lib/profile"
 mode = "0644"
 
 # ---- r9-built members (plan 09-14, STD-01/STD-07) ----

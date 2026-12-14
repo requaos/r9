@@ -144,6 +144,16 @@ mod tests {
         );
     }
 
+    /// The create arm's self-call names the probe before `-C`, and the fold
+    /// leaves `-C` and the three fds: the shape `cexecprobe` dispatches on.
+    #[test]
+    fn the_cexec_create_self_call_keeps_its_three_fds() {
+        assert_eq!(
+            parse(&argv(&["/bin/cexecprobe", "cexecprobe", "-C", "5", "6", "7"])),
+            Invocation::Run { probe: "cexecprobe".into(), args: argv(&["-C", "5", "6", "7"]) }
+        );
+    }
+
     #[test]
     fn the_h_prefixed_staging_names_answer() {
         assert_eq!(

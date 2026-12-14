@@ -35,6 +35,15 @@ pub const TOOLS: &[&str] = &[
     "tapfs",
 ];
 
+/// The tool `name` runs: itself, or an image's `h<tool>` name (the aarch64
+/// boot images stage `tar` as `htar`).
+pub fn canonical(name: &str) -> Option<&str> {
+    if TOOLS.contains(&name) {
+        return Some(name);
+    }
+    name.strip_prefix('h').filter(|tool| TOOLS.contains(tool))
+}
+
 /// Run one tool; the exit status.
 pub fn run(
     tool: &str,

@@ -9,8 +9,8 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let invoked = args.first().map(|name| basename(name)).unwrap_or("archivetools").to_string();
-    let (tool, operands): (String, &[String]) = if archivetools::TOOLS.contains(&invoked.as_str()) {
-        (invoked, &args[1..])
+    let (tool, operands): (String, &[String]) = if let Some(tool) = archivetools::canonical(&invoked) {
+        (tool.to_string(), &args[1..])
     } else {
         match args.get(1).map(String::as_str) {
             Some("-l") | Some("--list") => {
@@ -19,11 +19,13 @@ fn main() -> ExitCode {
                 }
                 return ExitCode::SUCCESS;
             }
-            Some(tool) if archivetools::TOOLS.contains(&tool) => (tool.to_string(), &args[2..]),
-            Some(other) => {
-                eprintln!("archivetools: unknown tool {other}");
-                return ExitCode::from(2);
-            }
+            Some(tool) => match archivetools::canonical(tool) {
+                Some(tool) => (tool.to_string(), &args[2..]),
+                None => {
+                    eprintln!("archivetools: unknown tool {tool}");
+                    return ExitCode::from(2);
+                }
+            },
             None => {
                 eprintln!("usage: archivetools <tool> [argument ...]");
                 eprintln!("tools: {}", archivetools::TOOLS.join(" "));
@@ -51,5 +53,16 @@ mod tests {
     fn the_program_name_is_the_tool_name() {
         assert_eq!(basename("/bin/gzip"), "gzip");
         assert_eq!(basename("vacfs"), "vacfs");
+    }
+
+    #[test]
+    fn the_images_h_prefixed_names_are_aliases() {
+        assert_eq!(archivetools::canonical("tar"), Some("tar"));
+        assert_eq!(archivetools::canonical("htar"), Some("tar"));
+        assert_eq!(archivetools::canonical("hvacfs"), Some("vacfs"));
+        assert_eq!(archivetools::canonical("hmk"), None);
+        for tool in archivetools::TOOLS {
+            assert_eq!(archivetools::canonical(&format!("h{tool}")), Some(*tool));
+        }
     }
 }

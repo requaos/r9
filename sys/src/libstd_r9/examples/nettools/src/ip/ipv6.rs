@@ -197,8 +197,7 @@ pub fn slaac_commands(ra: &RouterAdvertisement, mac: Mac) -> Vec<String> {
 
 /// A full IPv6 packet carrying an ICMPv6 echo request, as ping -6 writes
 /// it to an `icmpv6` conversation in headers mode.
-pub fn echo_request6(id: u16, seq: u16, payload: &[u8], dst: Ip) -> Vec<u8> {
-    let src = Ip::V6([0; 16]);
+pub fn echo_request6(id: u16, seq: u16, payload: &[u8], src: Ip, dst: Ip) -> Vec<u8> {
     let mut icmp = vec![128, 0, 0, 0];
     icmp.extend_from_slice(&id.to_be_bytes());
     icmp.extend_from_slice(&seq.to_be_bytes());
