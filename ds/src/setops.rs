@@ -33,14 +33,14 @@ static SIMD_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the SIMD kernels are enabled on this boot.
 pub(crate) fn simd_enabled() -> bool {
-    SIMD_ENABLED.load(Ordering::Relaxed)
+    SIMD_ENABLED.load(Ordering::Acquire)
 }
 
 /// Enable or disable the SIMD kernels.  Called once at boot by the arch
 /// crate (through `port::setops`), after registering the `fpu::with_simd`
 /// bracket and checking the CPU feature.
 pub fn enable_simd(enabled: bool) {
-    SIMD_ENABLED.store(enabled, Ordering::Relaxed);
+    SIMD_ENABLED.store(enabled, Ordering::Release);
 }
 
 /// Register the kernel-SIMD bracket the SIMD kernels run inside.  A kernel
@@ -517,5 +517,33 @@ mod tests {
             array_intersect(&a, &b, &mut out);
             assert_eq!(out, expected, "array_intersect differs from the nested-loop reference (seed {seed:#018x})");
         }
+    }
+
+    #[test]
+    fn enable_simd_publishes_registered_guard_with_release_acquire() {
+        use core::sync::atomic::AtomicUsize;
+
+        static GUARD_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn passthrough_guard(f: &mut dyn FnMut()) {
+            GUARD_CALLS.fetch_add(1, Ordering::SeqCst);
+            f();
+        }
+
+        if !host_simd_available() {
+            return;
+        }
+        register_simd_guard(passthrough_guard);
+        let before = GUARD_CALLS.load(Ordering::SeqCst);
+        enable_simd(true);
+        let handle = std::thread::spawn(|| {
+            let a = [0xAA55_AA55_AA55_AA55u64; BITMAP_WORDS];
+            let b = [0x0F0F_0F0F_0F0F_0F0Fu64; BITMAP_WORDS];
+            let mut out = [0u64; BITMAP_WORDS];
+            bitmap_and(&a, &b, &mut out)
+        });
+        let card = handle.join().unwrap();
+        enable_simd(false);
+        assert!(GUARD_CALLS.load(Ordering::SeqCst) > before, "SIMD path ran without registered guard");
+        assert_eq!(card, (0xAA55_AA55_AA55_AA55u64 & 0x0F0F_0F0F_0F0F_0F0Fu64).count_ones() * BITMAP_WORDS as u32);
     }
 }

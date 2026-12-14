@@ -27,7 +27,7 @@
 //! Every byte of this module is safe Rust: the state is atomics and the
 //! ticket travels as three `AtomicU64` words, never a transmuted struct.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
 /// A sealed/plaintext page.
 pub const PAGE_SIZE: usize = 4096;
@@ -36,6 +36,9 @@ const STATE_EMPTY: u8 = 0;
 const STATE_SEALED: u8 = 1;
 const STATE_DECRYPTING: u8 = 2;
 const STATE_RESIDENT: u8 = 3;
+
+const STATE_MASK: u64 = 0b11;
+const SEQ_STEP: u64 = 1 << 2;
 
 const NO_DRAIN: u32 = u32::MAX;
 
@@ -59,10 +62,31 @@ pub struct SealedPageTicket {
 }
 
 impl SealedPageTicket {
+    /// Checked RFC 9200 §6.2 start block (`1 + 64 * pkt_page_idx`), ensuring
+    /// all 64 ChaCha20 blocks of the 4 KiB page fit within `u32` without wrap.
+    #[inline]
+    pub const fn checked_chacha_block_counter(&self) -> Option<u32> {
+        let Some(offset) = self.pkt_page_idx.checked_mul(64) else {
+            return None;
+        };
+        let Some(counter) = offset.checked_add(1) else {
+            return None;
+        };
+        if counter.checked_add(64).is_none() {
+            return None;
+        }
+        Some(counter)
+    }
+
     /// RFC 9200 §6.2: page `i` starts at ChaCha20 block `1 + 64 * i`.
+    /// Saturates to `u32::MAX` (rejected by ChaCha20 as `CounterExhausted`)
+    /// if `pkt_page_idx` would overflow a 64-block 4 KiB page counter.
     #[inline]
     pub const fn chacha_block_counter(&self) -> u32 {
-        1 + 64 * self.pkt_page_idx
+        match self.checked_chacha_block_counter() {
+            Some(counter) => counter,
+            None => u32::MAX,
+        }
     }
 }
 
@@ -181,36 +205,98 @@ mod spin_cell {
 }
 
 struct AtomicPageSlot {
-    state: AtomicU8,
+    state: AtomicU64,
     ticket: spin_cell::TicketCell,
 }
 
 impl AtomicPageSlot {
     const fn new() -> Self {
-        Self { state: AtomicU8::new(STATE_EMPTY), ticket: spin_cell::TicketCell::new() }
+        Self { state: AtomicU64::new(STATE_EMPTY as u64), ticket: spin_cell::TicketCell::new() }
     }
 
-    fn observe(&self) -> u8 {
-        self.state.load(Ordering::Acquire)
+    #[inline]
+    const fn next_state(prev_word: u64, next_tag: u8) -> u64 {
+        (prev_word & !STATE_MASK).wrapping_add(SEQ_STEP) | (next_tag as u64)
     }
 
-    /// Claim a non-`DECRYPTING` slot for a new staging or a materialization.
-    fn claim(&self) -> bool {
-        let mut observed = self.observe();
+    /// Snapshot `(state_tag, ticket)` consistently without tearing across a
+    /// concurrent restaging or resident-PFN publication.
+    fn snapshot(&self) -> (u8, Option<SealedPageTicket>) {
         loop {
-            if observed == STATE_DECRYPTING {
-                return false;
+            let s1 = self.state.load(Ordering::Acquire);
+            let tag = (s1 & STATE_MASK) as u8;
+            if tag == STATE_EMPTY || tag == STATE_DECRYPTING {
+                return (tag, None);
             }
+            let ticket = self.ticket.load_ticket();
+            fence(Ordering::Acquire);
+            let s2 = self.state.load(Ordering::Acquire);
+            if s1 == s2 {
+                return (tag, Some(ticket));
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Claim a non-`DECRYPTING` slot (and optionally skip `EMPTY` slots).
+    fn claim_non_decrypting(&self, skip_empty: bool) -> Option<u64> {
+        let mut observed = self.state.load(Ordering::Acquire);
+        loop {
+            let tag = (observed & STATE_MASK) as u8;
+            if tag == STATE_DECRYPTING || (skip_empty && tag == STATE_EMPTY) {
+                return None;
+            }
+            let next = Self::next_state(observed, STATE_DECRYPTING);
             match self.state.compare_exchange_weak(
                 observed,
-                STATE_DECRYPTING,
+                next,
+                Ordering::AcqRel,
                 Ordering::Acquire,
-                Ordering::Relaxed,
             ) {
-                Ok(_) => return true,
+                Ok(_) => {
+                    fence(Ordering::Release);
+                    return Some(next);
+                }
                 Err(now) => observed = now,
             }
         }
+    }
+
+    /// Claim a `SEALED` slot exclusively as `DECRYPTING`.
+    fn claim_sealed(&self) -> Result<u64, u8> {
+        let mut observed = self.state.load(Ordering::Acquire);
+        loop {
+            let tag = (observed & STATE_MASK) as u8;
+            if tag != STATE_SEALED {
+                return Err(tag);
+            }
+            let next = Self::next_state(observed, STATE_DECRYPTING);
+            match self.state.compare_exchange_weak(
+                observed,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    fence(Ordering::Release);
+                    return Ok(next);
+                }
+                Err(now) => observed = now,
+            }
+        }
+    }
+
+    #[inline]
+    fn finish_claim(&self, decrypt_word: u64, next_tag: u8) {
+        self.state.store(Self::next_state(decrypt_word, next_tag), Ordering::Release);
+    }
+}
+
+struct InFlightGuard<'a>(&'a AtomicUsize);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -244,6 +330,15 @@ impl<const PAGES: usize> AeadBackingTable<PAGES> {
         }
     }
 
+    fn enter_in_flight(&self) -> Result<InFlightGuard<'_>, PagerFaultError> {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        let guard = InFlightGuard(&self.in_flight);
+        if self.draining.load(Ordering::SeqCst) {
+            return Err(PagerFaultError::ContendedRetry);
+        }
+        Ok(guard)
+    }
+
     /// Stage verified ciphertext for `vpage_idx` without decrypting it.
     ///
     /// A newer round's frame replaces a sealed or resident one (the caller
@@ -253,11 +348,14 @@ impl<const PAGES: usize> AeadBackingTable<PAGES> {
         let Some(slot) = self.slots.get(vpage_idx) else {
             return false;
         };
-        if !slot.claim() {
+        let Ok(_in_flight) = self.enter_in_flight() else {
             return false;
-        }
+        };
+        let Some(decrypt_word) = slot.claim_non_decrypting(false) else {
+            return false;
+        };
         slot.ticket.store_ticket(&ticket);
-        slot.state.store(STATE_SEALED, Ordering::Release);
+        slot.finish_claim(decrypt_word, STATE_SEALED);
         true
     }
 
@@ -294,45 +392,39 @@ impl<const PAGES: usize> AeadBackingTable<PAGES> {
         let slot = self.slots.get(vpage_idx).ok_or(PagerFaultError::UnmappedSlot)?;
         let hot_line = (fault_va & (PAGE_SIZE - 1)) >> 6;
 
-        match slot.observe() {
-            STATE_EMPTY => return Err(PagerFaultError::UnmappedSlot),
-            STATE_RESIDENT => {
-                return Ok(FaultResolution::AlreadyResident {
-                    plain_pfn: slot.ticket.load_ticket().cipher_pfn,
-                });
+        match slot.snapshot() {
+            (STATE_EMPTY, _) => return Err(PagerFaultError::UnmappedSlot),
+            (STATE_RESIDENT, Some(t)) => {
+                return Ok(FaultResolution::AlreadyResident { plain_pfn: t.cipher_pfn });
             }
-            STATE_DECRYPTING => return Err(PagerFaultError::ContendedRetry),
+            (STATE_DECRYPTING, _) => return Err(PagerFaultError::ContendedRetry),
             _ => {}
         }
-        if self.draining.load(Ordering::Acquire) {
-            return Err(PagerFaultError::ContendedRetry);
-        }
-        if slot
-            .state
-            .compare_exchange(STATE_SEALED, STATE_DECRYPTING, Ordering::Acquire, Ordering::Acquire)
-            .is_err()
-        {
-            return match slot.observe() {
-                STATE_RESIDENT => Ok(FaultResolution::AlreadyResident {
-                    plain_pfn: slot.ticket.load_ticket().cipher_pfn,
-                }),
-                _ => Err(PagerFaultError::ContendedRetry),
-            };
-        }
+        let _in_flight = self.enter_in_flight()?;
+        let decrypt_word = match slot.claim_sealed() {
+            Ok(word) => word,
+            Err(_) => {
+                return match slot.snapshot() {
+                    (STATE_RESIDENT, Some(t)) => {
+                        Ok(FaultResolution::AlreadyResident { plain_pfn: t.cipher_pfn })
+                    }
+                    (STATE_EMPTY, _) => Err(PagerFaultError::UnmappedSlot),
+                    _ => Err(PagerFaultError::ContendedRetry),
+                };
+            }
+        };
 
-        self.in_flight.fetch_add(1, Ordering::AcqRel);
         let ticket = slot.ticket.load_ticket();
         let target = dst_pfn.unwrap_or(ticket.cipher_pfn);
         let resolved = materializer.materialize_page(&ticket, target, hot_line.min(63));
-        self.in_flight.fetch_sub(1, Ordering::AcqRel);
         match resolved {
             Ok(()) => {
                 slot.ticket.store_resident_pfn(target);
-                slot.state.store(STATE_RESIDENT, Ordering::Release);
+                slot.finish_claim(decrypt_word, STATE_RESIDENT);
                 Ok(FaultResolution::Materialized { plain_pfn: target })
             }
             Err(e) => {
-                slot.state.store(STATE_SEALED, Ordering::Release);
+                slot.finish_claim(decrypt_word, STATE_SEALED);
                 Err(e)
             }
         }
@@ -342,19 +434,25 @@ impl<const PAGES: usize> AeadBackingTable<PAGES> {
     /// while resident.
     pub fn slot_pfn(&self, vpage_idx: usize) -> Option<u32> {
         let slot = self.slots.get(vpage_idx)?;
-        (slot.observe() != STATE_EMPTY).then(|| slot.ticket.load_ticket().cipher_pfn)
+        slot.snapshot().1.map(|t| t.cipher_pfn)
     }
 
     /// The plaintext frame of a resident page, if it is resident.
     pub fn resident_pfn(&self, vpage_idx: usize) -> Option<u32> {
         let slot = self.slots.get(vpage_idx)?;
-        (slot.observe() == STATE_RESIDENT).then(|| slot.ticket.load_ticket().cipher_pfn)
+        match slot.snapshot() {
+            (STATE_RESIDENT, Some(t)) => Some(t.cipher_pfn),
+            _ => None,
+        }
     }
 
     /// The ticket of a sealed page, if it is still sealed.
     pub fn sealed_ticket(&self, vpage_idx: usize) -> Option<SealedPageTicket> {
         let slot = self.slots.get(vpage_idx)?;
-        (slot.observe() == STATE_SEALED).then(|| slot.ticket.load_ticket())
+        match slot.snapshot() {
+            (STATE_SEALED, Some(t)) => Some(t),
+            _ => None,
+        }
     }
 
     /// How many slots matching `(mount_id, generation)` are still sealed.
@@ -362,11 +460,10 @@ impl<const PAGES: usize> AeadBackingTable<PAGES> {
         self.slots
             .iter()
             .filter(|slot| {
-                if slot.observe() != STATE_SEALED {
-                    return false;
-                }
-                let ticket = slot.ticket.load_ticket();
-                ticket.mount_id == mount_id && ticket.key_gen == generation
+                matches!(
+                    slot.snapshot(),
+                    (STATE_SEALED, Some(t)) if t.mount_id == mount_id && t.key_gen == generation
+                )
             })
             .count()
     }
@@ -385,17 +482,17 @@ impl<const PAGES: usize> AeadBackingTable<PAGES> {
         retiring_gen: u32,
         materializer: &M,
     ) -> Result<usize, PagerFaultError> {
-        if self.draining.swap(true, Ordering::AcqRel) {
+        if self.draining.swap(true, Ordering::SeqCst) {
             return Err(PagerFaultError::ContendedRetry);
         }
         self.drain_gen.store(retiring_gen, Ordering::Release);
         let mut spins = 0usize;
-        while self.in_flight.load(Ordering::Acquire) != 0 {
+        while self.in_flight.load(Ordering::SeqCst) != 0 {
             core::hint::spin_loop();
             spins += 1;
             if spins > 1_000_000 {
                 self.drain_gen.store(NO_DRAIN, Ordering::Release);
-                self.draining.store(false, Ordering::Release);
+                self.draining.store(false, Ordering::SeqCst);
                 return Err(PagerFaultError::ContendedRetry);
             }
         }
@@ -403,23 +500,16 @@ impl<const PAGES: usize> AeadBackingTable<PAGES> {
         let mut drained = 0usize;
         let mut result = Ok(());
         for slot in &self.slots {
-            if slot.observe() != STATE_SEALED {
-                continue;
+            match slot.snapshot() {
+                (STATE_SEALED, Some(t)) if t.mount_id == mount_id && t.key_gen == retiring_gen => {}
+                _ => continue,
             }
+            let Ok(decrypt_word) = slot.claim_sealed() else {
+                continue;
+            };
             let ticket = slot.ticket.load_ticket();
             if ticket.mount_id != mount_id || ticket.key_gen != retiring_gen {
-                continue;
-            }
-            if slot
-                .state
-                .compare_exchange(
-                    STATE_SEALED,
-                    STATE_DECRYPTING,
-                    Ordering::Acquire,
-                    Ordering::Relaxed,
-                )
-                .is_err()
-            {
+                slot.finish_claim(decrypt_word, STATE_SEALED);
                 continue;
             }
             // Decrypt in place: the ciphertext frame becomes the resident
@@ -427,41 +517,42 @@ impl<const PAGES: usize> AeadBackingTable<PAGES> {
             match materializer.materialize_page(&ticket, ticket.cipher_pfn, 0) {
                 Ok(()) => {
                     slot.ticket.store_resident_pfn(ticket.cipher_pfn);
-                    slot.state.store(STATE_RESIDENT, Ordering::Release);
+                    slot.finish_claim(decrypt_word, STATE_RESIDENT);
                     drained += 1;
                 }
                 Err(e) => {
-                    slot.state.store(STATE_SEALED, Ordering::Release);
+                    slot.finish_claim(decrypt_word, STATE_SEALED);
                     result = Err(e);
                     break;
                 }
             }
         }
         self.drain_gen.store(NO_DRAIN, Ordering::Release);
-        self.draining.store(false, Ordering::Release);
+        self.draining.store(false, Ordering::SeqCst);
         result.map(|()| drained)
     }
 
     /// Drop every staged slot, handing each frame to `release` for scrubbing
     /// and freeing.  The connection teardown / migration rollback path.
     pub fn abort_and_drain_all(&self, mut release: impl FnMut(u32)) -> usize {
-        self.draining.store(true, Ordering::Release);
-        while self.in_flight.load(Ordering::Acquire) != 0 {
+        while self.draining.swap(true, Ordering::SeqCst) {
+            core::hint::spin_loop();
+        }
+        while self.in_flight.load(Ordering::SeqCst) != 0 {
             core::hint::spin_loop();
         }
         let mut drained = 0usize;
         for slot in &self.slots {
-            if slot.observe() == STATE_EMPTY {
+            let Some(decrypt_word) = slot.claim_non_decrypting(true) else {
                 continue;
-            }
-            if !slot.claim() {
-                continue;
-            }
-            release(slot.ticket.load_ticket().cipher_pfn);
-            slot.state.store(STATE_EMPTY, Ordering::Release);
+            };
+            let pfn = slot.ticket.load_ticket().cipher_pfn;
+            slot.ticket.store_ticket(&SealedPageTicket::default());
+            slot.finish_claim(decrypt_word, STATE_EMPTY);
+            release(pfn);
             drained += 1;
         }
-        self.draining.store(false, Ordering::Release);
+        self.draining.store(false, Ordering::SeqCst);
         drained
     }
 
@@ -546,5 +637,143 @@ mod tests {
         assert_eq!(table.abort_and_drain_all(|pfn| released.push(pfn)), 4);
         released.sort_unstable();
         assert_eq!(released, [20, 21, 22, 23]);
+    }
+
+    #[test]
+    fn chacha_block_counter_overflow_and_exhaustion_refused() {
+        let mut last_valid = ticket(0x03FF_FFFE);
+        assert_eq!(last_valid.chacha_block_counter(), 0xFFFF_FF81);
+
+        // 1 + 64 * 0x03FF_FFFF = 0xFFFF_FFC1; + 64 blocks overflows u32.
+        last_valid.pkt_page_idx = 0x03FF_FFFF;
+        assert_eq!(last_valid.chacha_block_counter(), u32::MAX);
+
+        // 64 * 0x0400_0000 overflows u32 directly.
+        let overflow = ticket(0x0400_0000);
+        assert_eq!(overflow.chacha_block_counter(), u32::MAX);
+    }
+
+    #[test]
+    fn concurrent_restage_never_exposes_ciphertext_pfn_as_resident() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let table = Arc::new(AeadBackingTable::<1>::new());
+        let barrier = Arc::new(Barrier::new(2));
+
+        let t_writer = Arc::clone(&table);
+        let b_writer = Arc::clone(&barrier);
+        let writer = thread::spawn(move || {
+            let count = Count(AtomicUsize::new(0));
+            let mut cipher = ticket(0);
+            cipher.cipher_pfn = 9_000;
+            b_writer.wait();
+            for _ in 0..20_000 {
+                while !t_writer.stage_verified_ciphertext(0, cipher) {
+                    core::hint::spin_loop();
+                }
+                let _ = t_writer.resolve_page_fault(0, 0, 77, &count);
+            }
+        });
+
+        let t_reader = Arc::clone(&table);
+        let b_reader = Arc::clone(&barrier);
+        let reader = thread::spawn(move || {
+            let count = Count(AtomicUsize::new(0));
+            b_reader.wait();
+            for _ in 0..20_000 {
+                if let Some(pfn) = t_reader.resident_pfn(0) {
+                    assert!(
+                        pfn == 77 || pfn == 88,
+                        "resident_pfn exposed non-plaintext frame {pfn}"
+                    );
+                }
+                if let Ok(
+                    FaultResolution::AlreadyResident { plain_pfn }
+                    | FaultResolution::Materialized { plain_pfn },
+                ) = t_reader.resolve_page_fault(0, 0, 88, &count)
+                {
+                    assert!(
+                        plain_pfn == 77 || plain_pfn == 88,
+                        "resolve_page_fault exposed non-plaintext frame {plain_pfn}"
+                    );
+                }
+            }
+        });
+
+        writer.join().unwrap();
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn drain_waits_for_failing_fault_and_leaves_zero_retiring_sealed_slots() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+
+        struct SyncedFail(Arc<AtomicBool>, Arc<AtomicBool>);
+        impl SealedFrameMaterializer for SyncedFail {
+            fn materialize_page(
+                &self,
+                _t: &SealedPageTicket,
+                _dst: u32,
+                _hot: usize,
+            ) -> Result<(), PagerFaultError> {
+                self.0.store(true, Ordering::SeqCst);
+                while !self.1.load(Ordering::SeqCst) {
+                    core::hint::spin_loop();
+                }
+                Err(PagerFaultError::FrameAllocFailed)
+            }
+        }
+
+        for _ in 0..2_000 {
+            let table = Arc::new(AeadBackingTable::<1>::new());
+            assert!(table.stage_verified_ciphertext(0, ticket(0)));
+            let entered = Arc::new(AtomicBool::new(false));
+            let release_fault = Arc::new(AtomicBool::new(false));
+
+            let tf = Arc::clone(&table);
+            let ef = Arc::clone(&entered);
+            let rf = Arc::clone(&release_fault);
+            let faulter = thread::spawn(move || {
+                let mat = SyncedFail(ef, rf);
+                let _ = tf.resolve_page_fault(0, 0, 77, &mat);
+            });
+
+            while !entered.load(Ordering::SeqCst) {
+                core::hint::spin_loop();
+            }
+
+            let td = Arc::clone(&table);
+            let drainer = thread::spawn(move || {
+                let count = Count(AtomicUsize::new(0));
+                loop {
+                    match td.materialize_retiring_generation(1, 0, &count) {
+                        Ok(_) => break,
+                        Err(PagerFaultError::ContendedRetry) => core::hint::spin_loop(),
+                        Err(e) => panic!("unexpected drain error: {e:?}"),
+                    }
+                }
+            });
+
+            while !table.is_draining() {
+                core::hint::spin_loop();
+            }
+            release_fault.store(true, Ordering::SeqCst);
+
+            drainer.join().unwrap();
+            assert_eq!(
+                table.sealed_count(1, 0),
+                0,
+                "retiring generation slot remained SEALED after drain completed"
+            );
+            faulter.join().unwrap();
+            assert_eq!(
+                table.sealed_count(1, 0),
+                0,
+                "faulter restored SEALED after drain completed"
+            );
+        }
     }
 }
