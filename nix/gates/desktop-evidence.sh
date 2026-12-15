@@ -66,6 +66,9 @@ case "${R9_EVIDENCE_SERIAL_EOL:-cr}" in
 	lf) EOL=$'\n' ;;
 	*) err "R9_EVIDENCE_SERIAL_EOL: want cr|lf" ;;
 esac
+# r9-rebuild's dev profile keeps debuginfo (37 MB ELF), over paqfs's 4 MiB per-file
+# limit; strip it for this image until the crate sets `debug = 0` like rio.
+export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
 export R9_CPU_HOST_PORT="${R9_CPU_HOST_PORT:-1664}"
 export R9_R9CPU_HOST_PORT="${R9_R9CPU_HOST_PORT:-17119}"
 
@@ -348,6 +351,7 @@ boot() {
 	PUMP_PID=$!
 	local image="$R9_ROOT/target/images/aarch64/desktop-evidence.paq"
 	if [ -f "$image" ]; then meta image_sha256 "$(sha256 "$image")"; fi
+	meta cargo_profile_dev_debug "$CARGO_PROFILE_DEV_DEBUG"
 	meta qemu_shape "$(sed -n 's/^== shape: *//p' "$RUN/boot.log" | head -1)"
 
 	log "boot $res: waiting ${LOGIN_DELAY}s for fbcons, then logging in"
