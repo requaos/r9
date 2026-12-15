@@ -74,10 +74,11 @@ impl From<DevError> for GcError {
 /// The data super-block `local` of `arena`, or `None` past the device.
 pub fn block_of(geometry: &Geometry, arena: ArenaId, local: u32) -> Option<u64> {
     let shift = geometry.arena_shift as u32;
-    if (local as u64) >= (1u64 << shift) {
+    let capacity = 1u64.checked_shl(shift)?;
+    if (local as u64) >= capacity {
         return None;
     }
-    let block = arena.checked_shl(shift)?.checked_add(u64::from(local))?;
+    let block = arena.checked_mul(capacity)?.checked_add(u64::from(local))?;
     (block < geometry.block_count).then_some(block)
 }
 
@@ -242,8 +243,8 @@ pub fn presence<D: BlockDevice, S: TphtStore<WORDS>>(
 ) -> Result<ArenaPresence, GcError> {
     let geometry = store.geometry();
     let shift = geometry.arena_shift as u32;
-    let capacity = 1u64 << shift;
-    let first = arena.checked_shl(shift).ok_or(VentiError::Corrupt("arena"))?;
+    let capacity = 1u64.checked_shl(shift).ok_or(VentiError::Corrupt("arena"))?;
+    let first = arena.checked_mul(capacity).ok_or(VentiError::Corrupt("arena"))?;
     if first >= geometry.block_count {
         return Ok(ArenaPresence { arena, live: RoaringBitmap::new(), blocks: 0 });
     }
@@ -300,7 +301,9 @@ pub fn runs_of(blocks: &RoaringBitmap) -> Vec<Run> {
     let mut runs: Vec<Run> = Vec::new();
     for value in blocks.iter() {
         match runs.last_mut() {
-            Some(run) if run.first.checked_add(run.len) == Some(value) => run.len += 1,
+            Some(run) if run.len < u32::MAX && run.first.checked_add(run.len) == Some(value) => {
+                run.len += 1
+            }
             _ => runs.push(Run { first: value, len: 1 }),
         }
     }

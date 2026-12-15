@@ -28,8 +28,8 @@ use crate::compress::{
 };
 use crate::format::{self, Geometry, Header};
 use crate::gc::{
-    ArenaId, GcError, PurgePlan, Referenced, SweepMode, SweepReport, block_of, plan_purge,
-    presence, runs_of,
+    ArenaId, ArenaPresence, GcError, PurgePlan, Referenced, SweepMode, SweepReport, block_of,
+    plan_purge, presence, runs_of,
 };
 use crate::index::{IndexError, IndexPlan, Insert, VentiTphtIndex, WORDS};
 use crate::plan::SizingPlan;
@@ -312,9 +312,19 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         self.dev.flush()?;
 
         if opened {
-            self.write_header()?;
+            let mut next = self.header;
+            next.next_block = block + 1;
+            self.write_header_value(&next)?;
+            self.header = next;
         }
-        self.open_super = Some(OpenSuper { block, used: offset + len as u32, slots: slot + 1 });
+        let next_used = offset + len as u32;
+        let next_slots = slot + 1;
+        self.open_super = if (next_used as usize) < BLOCK_SIZE && next_slots < TAGS_PER_SLAB as u32
+        {
+            Some(OpenSuper { block, used: next_used, slots: next_slots })
+        } else {
+            None
+        };
 
         match self.index.insert(&score, tag_at) {
             Ok(Insert::Inserted) => {
@@ -348,6 +358,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
     /// tag slab a format pass never touched cannot replay as garbage.
     fn reserve(&mut self, len: usize) -> Result<(u64, u32, u32, bool), VentiError> {
         if let Some(open) = self.open_super
+            && (open.used as usize) < BLOCK_SIZE
             && open.used as usize + len <= BLOCK_SIZE
             && open.slots < TAGS_PER_SLAB as u32
         {
@@ -361,7 +372,6 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         let zeros = [0u8; TAG_SLAB_SIZE];
         self.dev.write_at(slab_at, &zeros)?;
         self.dev.flush()?;
-        self.header.next_block = block + 1;
         Ok((block, 0, 0, true))
     }
 
@@ -512,12 +522,13 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
     /// Remove `score`: clear its tag and drop its index entry.  The payload's
     /// bytes remain until GC purges them (13-06).
     pub fn remove(&mut self, score: &Score) -> Result<bool, VentiError> {
-        let Some(entry_offset) = self.index.remove(score) else {
+        let Some(entry_offset) = self.index.lookup(score) else {
             return Ok(false);
         };
         let zeros = [0u8; TAG_ENTRY_SIZE];
         self.dev.write_at(entry_offset, &zeros)?;
         self.dev.flush()?;
+        self.index.remove(score);
         Ok(true)
     }
 
@@ -568,9 +579,19 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         self.dev.write_at(tag_at, &tag_bytes)?;
         self.dev.flush()?;
         if opened {
-            self.write_header()?;
+            let mut next = self.header;
+            next.next_block = block + 1;
+            self.write_header_value(&next)?;
+            self.header = next;
         }
-        self.open_super = Some(OpenSuper { block, used: offset + len as u32, slots: slot + 1 });
+        let next_used = offset + len as u32;
+        let next_slots = slot + 1;
+        self.open_super = if (next_used as usize) < BLOCK_SIZE && next_slots < TAGS_PER_SLAB as u32
+        {
+            Some(OpenSuper { block, used: next_used, slots: next_slots })
+        } else {
+            None
+        };
 
         let old = self.index.remove(score).ok_or(VentiError::NotFound)?;
         if let Err(error) = self.index.insert(score, tag_at) {
@@ -595,17 +616,20 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         &mut self,
         policy: &ConsolidationPolicy,
         mode: SweepMode,
+        presences: &[ArenaPresence],
+        referenced: &Referenced,
         report: &mut SweepReport,
     ) -> Result<BTreeMap<ArenaId, RoaringBitmap>, GcError> {
         let no_codec = self.compressor.algo() == CompressionAlgo::None;
         let mut freed: BTreeMap<ArenaId, RoaringBitmap> = BTreeMap::new();
-        for arena in 0..self.touched_arenas() {
-            let measured = presence(&*self, arena)?;
+        for measured in presences {
+            let arena = measured.arena;
             if measured.blocks == 0 {
                 continue;
             }
             let occupancy = (measured.live.len() * 100 / measured.blocks) as u8;
-            let live: Vec<u32> = measured.live.iter().collect();
+            let live: Vec<u32> =
+                measured.live.iter().filter(|&local| referenced.contains(arena, local)).collect();
             let Some(plan) = policy.plan(arena, occupancy, &live) else {
                 continue;
             };
@@ -628,7 +652,9 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
                         .entry_of(&score)
                         .ok_or(VentiError::Corrupt("consolidated score"))?
                         .block;
-                    old_blocks.insert(self.geometry.local_block(old));
+                    if self.geometry.arena_of(old) == arena {
+                        old_blocks.insert(self.geometry.local_block(old));
+                    }
                     self.reencode(&score, plan.target)?;
                     report.reencoded_blocks += 1;
                 }
@@ -663,10 +689,6 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         F: FnOnce(&VentiStore<D, S>, &[Score]) -> Result<Referenced, GcError>,
     {
         let mut report = SweepReport::default();
-        let freed = match policy {
-            Some(policy) => self.consolidate(&policy, mode, &mut report)?,
-            None => BTreeMap::new(),
-        };
         let mut presences = Vec::new();
         for arena in 0..self.touched_arenas() {
             let measured = presence(&*self, arena)?;
@@ -676,6 +698,12 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         }
         let referenced = mark(&*self, roots)?;
         report.referenced_blocks = referenced.blocks();
+        let freed = match policy {
+            Some(policy) => {
+                self.consolidate(&policy, mode, &presences, &referenced, &mut report)?
+            }
+            None => BTreeMap::new(),
+        };
         let mut plans = Vec::with_capacity(presences.len());
         for measured in &presences {
             let mut plan = plan_purge(measured, &referenced);
@@ -744,6 +772,9 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
             }
             self.dev.write_at(at, &slab)?;
             self.dev.flush()?;
+            if self.open_super.is_some_and(|open| open.block == block) {
+                self.open_super = None;
+            }
         }
         let mut calls = 0u64;
         let mut bytes = 0u64;
@@ -770,14 +801,20 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
 
     /// Store Fossil's filesystem root in the header.
     pub fn set_user_root(&mut self, root: &Score) -> Result<(), VentiError> {
-        self.header.user_root = Some(*root);
-        self.write_header()
+        let mut next = self.header;
+        next.user_root = Some(*root);
+        self.write_header_value(&next)?;
+        self.header = next;
+        Ok(())
     }
 
     /// Store the snapshot table's root in the header.
     pub fn set_aux_root(&mut self, root: &Score) -> Result<(), VentiError> {
-        self.header.aux_root = Some(*root);
-        self.write_header()
+        let mut next = self.header;
+        next.aux_root = Some(*root);
+        self.write_header_value(&next)?;
+        self.header = next;
+        Ok(())
     }
 
     /// Fossil's filesystem root, if one was stored.
@@ -816,9 +853,9 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         self.dev
     }
 
-    fn write_header(&mut self) -> Result<(), VentiError> {
+    fn write_header_value(&mut self, header: &Header) -> Result<(), VentiError> {
         let mut bytes = [0u8; format::HEADER_SIZE];
-        self.header.encode(&mut bytes);
+        header.encode(&mut bytes);
         self.dev.write_at(0, &bytes)?;
         self.dev.flush()?;
         Ok(())
