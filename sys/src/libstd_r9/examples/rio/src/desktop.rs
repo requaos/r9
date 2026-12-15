@@ -481,6 +481,8 @@ pub struct WindowedDesktop {
     pub scroll_file: SharedScroll,
     last_pulse: Option<LogicalSample>,
     capture_lost: bool,
+    /// A sink that closed its mouse mid-gesture and is still owed a final zero.
+    lost_sink: Option<WinId>,
 }
 
 impl WindowedDesktop {
@@ -510,6 +512,7 @@ impl WindowedDesktop {
             snarf: Arc::new(Mutex::new(Vec::new())),
             last_pulse: None,
             capture_lost: false,
+            lost_sink: None,
         };
         let initial = desktop.initial_window_rect();
         let id = desktop.alloc_term_window(Some(initial));
@@ -640,6 +643,15 @@ impl WindowedDesktop {
         std::mem::take(&mut self.capture_lost)
     }
 
+    /// Route the cancel's final zero to a sink that closed its mouse mid-gesture.
+    fn recapture_lost_sink(&mut self) {
+        if let Some(id) = self.lost_sink.take()
+            && self.terms.contains_key(&id)
+        {
+            self.capture = Some(id);
+        }
+    }
+
     /// Record a window's `/dev/mouse` open state; closing the captured sink loses capture.
     pub fn set_mouse_open(&mut self, id: WinId, open: bool) {
         if let Some(term) = self.terms.get_mut(&id) {
@@ -648,11 +660,13 @@ impl WindowedDesktop {
         if !open && self.capture == Some(id) {
             self.capture = None;
             self.capture_lost = true;
+            self.lost_sink = Some(id);
         }
     }
 
     /// Forget every gesture: capture, editing, menus and grabs.
     pub fn cancel_pointer(&mut self) {
+        self.lost_sink = None;
         self.capture = None;
         self.shell_capture = None;
         self.last_pulse = None;
@@ -1477,11 +1491,18 @@ pub struct Feedback {
 /// Physical samples → [`PointerMapper`] → logical samples → [`WindowedDesktop`].
 pub struct PointerInput {
     mapper: PointerMapper,
+    /// The missing-modifier warning was already reported by this process.
+    warned: bool,
 }
 
 impl PointerInput {
     pub fn new(spec: &r9_desktop_config::InputSpec) -> Self {
-        Self { mapper: PointerMapper::new(spec) }
+        Self { mapper: PointerMapper::new(spec), warned: false }
+    }
+
+    /// Rebuild the mapper for a new input spec, keeping the once-per-process warning state.
+    pub fn rebuild(&mut self, spec: &r9_desktop_config::InputSpec) {
+        self.mapper = PointerMapper::new(spec);
     }
 
     pub fn next_deadline(&self) -> Option<u64> {
@@ -1518,7 +1539,9 @@ impl PointerInput {
             at: now,
         });
         self.deliver(desk, out, ev.msec, &mut fb);
-        fb.modifier_warning = self.mapper.take_modifier_warning();
+        let warning = self.mapper.take_modifier_warning();
+        fb.modifier_warning = warning && !self.warned;
+        self.warned |= warning;
         fb
     }
 
@@ -1537,6 +1560,7 @@ impl PointerInput {
     }
 
     fn cancel_into(&mut self, desk: &mut WindowedDesktop, reason: CancelReason, msec: u32, fb: &mut Feedback) {
+        desk.recapture_lost_sink();
         let out = self.mapper.cancel(reason);
         self.deliver(desk, out, msec, fb);
         desk.cancel_pointer();
@@ -1567,7 +1591,7 @@ pub fn apply_activation<S: AssetSource>(
         renderer.invalidate_assets();
     }
     let diagnostics = prepared.diagnostic.iter().map(|d| format!("rio: {d}")).collect();
-    *input = PointerInput::new(&prepared.style.resolved.input);
+    input.rebuild(&prepared.style.resolved.input);
     renderer.set_font(prepared.font);
     desk.set_style(prepared.style);
     diagnostics

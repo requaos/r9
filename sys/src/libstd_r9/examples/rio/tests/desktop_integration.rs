@@ -334,11 +334,33 @@ fn reset_sample_cancels_capture_with_a_final_zero() {
     assert!(input.feed(&mut desk, &sample(100, 100, 0), 25).actions.iter().all(|a| forwarded(a) != Some((gui, 1))));
     assert!(input.is_neutral());
 
-    // Closing the captured client's mouse also cancels.
+    // Closing the captured client's mouse also cancels, and its final zero still reaches it.
     input.feed(&mut desk, &sample(100, 100, 1), 30);
+    assert_eq!(desk.capture, Some(gui));
     desk.set_mouse_open(gui, false);
-    assert!(desk.take_capture_lost());
     assert_eq!(desk.capture, None);
+    let fb = input.tick(&mut desk, 31);
+    assert_eq!(fb.actions.iter().filter_map(forwarded).collect::<Vec<_>>(), [(gui, 0)]);
+    assert!(!desk.take_capture_lost());
+}
+
+#[test]
+fn modifier_warning_prints_once_across_reloads() {
+    let mut resolved = ResolvedDesktop::default();
+    resolved.input.bindings = vec![MouseBinding::parse("ctrl+right=button2").unwrap()];
+    let (mut desk, _) = WindowedDesktop::with_style(SCREEN, prepare_style(&resolved, &StdFontSource).style);
+    let mut renderer = renderer_for(&desk);
+    let mut input = PointerInput::new(&desk.style.resolved.input);
+    let bare = |b| PointerSample { event: mouse(5, 5, b), modifiers: None, reset: None, seq: None };
+    let mut warnings = 0;
+    for round in 0..3u64 {
+        for (n, b) in [4, 0].into_iter().enumerate() {
+            warnings += usize::from(input.feed(&mut desk, &bare(b), round * 100 + n as u64).modifier_warning);
+        }
+        desk.menu = None;
+        apply_activation(&mut desk, &mut renderer, &mut input, prepare_style(&resolved, &StdFontSource), false);
+    }
+    assert_eq!(warnings, 1);
 }
 
 fn console(desk: &WindowedDesktop, id: WinId) -> (ConsoleLayout, usize) {
