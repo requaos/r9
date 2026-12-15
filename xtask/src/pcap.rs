@@ -224,8 +224,6 @@ pub struct Icmpv4Frame {
     pub dst: [u8; 4],
     /// The ICMP type byte (8 = echo request, 0 = echo reply).
     pub icmp_type: u8,
-    /// Captured frame length in bytes.
-    pub frame_len: usize,
 }
 
 /// Parse every ICMPv4 frame in the capture (other records are counted by
@@ -258,7 +256,6 @@ fn classify_icmpv4(frame: &[u8]) -> Option<Icmpv4Frame> {
         src: ip[12..16].try_into().expect("len checked"),
         dst: ip[16..20].try_into().expect("len checked"),
         icmp_type: frame[14 + ihl],
-        frame_len: frame.len(),
     })
 }
 
@@ -371,8 +368,6 @@ pub struct BootpFrame {
     pub msg_type: u8,
     /// The yiaddr field (the offered/acknowledged lease address).
     pub yiaddr: [u8; 4],
-    /// Captured frame length in bytes.
-    pub frame_len: usize,
 }
 
 /// The BOOTP magic cookie (99 130 83 99) at offset 236 of the UDP payload.
@@ -428,7 +423,6 @@ fn classify_bootp(frame: &[u8]) -> Option<BootpFrame> {
         dport,
         msg_type,
         yiaddr: payload[16..20].try_into().expect("payload >= 240"),
-        frame_len: frame.len(),
     })
 }
 
@@ -564,9 +558,8 @@ pub fn assert_dhcp_dora(
 /// One classified ICMPv6 frame with the fields the v6 gate asserts on.
 #[derive(Debug)]
 pub struct Icmpv6Frame {
-    /// Ethernet source/destination MAC.
+    /// Ethernet source MAC (the frame's sender).
     pub src_mac: [u8; 6],
-    pub dst_mac: [u8; 6],
     /// IPv6 source/destination (16 bytes).
     pub src: [u8; 16],
     pub dst: [u8; 16],
@@ -575,8 +568,6 @@ pub struct Icmpv6Frame {
     pub icmp_type: u8,
     /// The NS/NA's 16-byte target address (None for other types).
     pub target: Option<[u8; 16]>,
-    /// Captured frame length in bytes.
-    pub frame_len: usize,
 }
 
 /// Classify one Ethernet frame as ICMPv6 (ethertype 0x86dd, next-header
@@ -600,12 +591,10 @@ fn classify_icmpv6(frame: &[u8]) -> Option<Icmpv6Frame> {
     };
     Some(Icmpv6Frame {
         src_mac: frame[6..12].try_into().expect("len >= 55"),
-        dst_mac: frame[0..6].try_into().expect("len >= 55"),
         src: ip[8..24].try_into().expect("len checked"),
         dst: ip[24..40].try_into().expect("len checked"),
         icmp_type: icmp[0],
         target,
-        frame_len: frame.len(),
     })
 }
 
@@ -719,9 +708,6 @@ pub fn assert_nd_exchange(
 /// regardless of the capture's byte order.
 #[derive(Debug)]
 pub struct Tcpv4Frame {
-    /// Ethernet source/destination MAC.
-    pub src_mac: [u8; 6],
-    pub dst_mac: [u8; 6],
     /// IP source / destination.
     pub src: [u8; 4],
     pub dst: [u8; 4],
@@ -733,8 +719,6 @@ pub struct Tcpv4Frame {
     /// The segment's payload length in bytes (IP total length minus the
     /// IP and TCP header lengths — header-only ACKs count 0).
     pub payload_len: usize,
-    /// Captured frame length in bytes.
-    pub frame_len: usize,
 }
 
 /// Classify one Ethernet frame as TCP/IPv4 (ethertype 0x0800, IP proto
@@ -758,15 +742,12 @@ fn classify_tcpv4(frame: &[u8]) -> Option<Tcpv4Frame> {
     }
     let payload_len = total_len.saturating_sub(ihl + tcp_hl);
     Some(Tcpv4Frame {
-        src_mac: frame[6..12].try_into().expect("len >= 54"),
-        dst_mac: frame[0..6].try_into().expect("len >= 54"),
         src: ip[12..16].try_into().expect("len checked"),
         dst: ip[16..20].try_into().expect("len checked"),
         sport: u16::from_be_bytes([tcp[0], tcp[1]]),
         dport: u16::from_be_bytes([tcp[2], tcp[3]]),
         rst: tcp[13] & 0x04 != 0,
         payload_len,
-        frame_len: frame.len(),
     })
 }
 
