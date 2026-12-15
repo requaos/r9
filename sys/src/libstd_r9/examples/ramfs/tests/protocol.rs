@@ -408,3 +408,74 @@ fn a_walk_past_a_missing_name_is_an_error_and_a_partial_walk_answers_its_qids() 
     assert_eq!(client.walk(1, 3, &[b"a", b"missing"]).unwrap().len(), 1);
     assert_eq!(Type::Twalk.number(), 110);
 }
+
+#[test]
+fn unopened_reads_bad_open_modes_dir_create_modes_and_oversized_wstat_are_refused() {
+    let mut client = setup();
+    client.attach(1, b"glenda");
+    client.create(1, b"secret", 0o600 | DMEXCL, OWRITE).unwrap();
+    client.write(1, 0, b"top-secret").unwrap();
+    client.clunk(1);
+
+    // Unopened walked fid cannot bypass permission or DMEXCL checks via Tread.
+    client.attach(2, b"wanda");
+    client.walk(2, 3, &[b"secret"]).unwrap();
+    assert!(client.read(3, 0, 16).is_err(), "unopened fid must not read 0600 file");
+    client.clunk(3);
+
+    // Invalid open mode 0xff must not succeed and leave omode == -1.
+    client.attach(4, b"glenda");
+    client.walk(4, 5, &[b"secret"]).unwrap();
+    assert!(client.open(5, 0xff).is_err(), "mode 0xff must be refused");
+    client.clunk(5);
+
+    // Creating a directory with write/ORCLOSE mode must be refused, and
+    // opening an execute-only directory for reading must check read perm.
+    client.walk(4, 6, &[]).unwrap();
+    assert_eq!(
+        client.create(6, b"bad_dir", DMDIR | 0o777, OREAD | ORCLOSE).unwrap_err(),
+        "permission denied"
+    );
+    assert_eq!(
+        client.create(6, b"bad_dir2", DMDIR | 0o777, OWRITE).unwrap_err(),
+        "permission denied"
+    );
+    client.create(6, b"search_only", DMDIR | 0o711, OREAD).unwrap();
+    client.clunk(6);
+    client.walk(2, 7, &[b"search_only"]).unwrap();
+    assert_eq!(client.open(7, OREAD).unwrap_err(), "permission denied");
+    client.clunk(7);
+
+    // wstat cannot set length on a directory or grow a file past MAX_FILE.
+    let nulldir_with_len = |length: i64| {
+        Stat {
+            r#type: 0xffff,
+            dev: u32::MAX,
+            qid: Qid::new(0xff, u32::MAX, u64::MAX),
+            mode: u32::MAX,
+            atime: u32::MAX,
+            mtime: u32::MAX,
+            length,
+            ..Stat::default()
+        }
+        .to_vec()
+        .unwrap()
+    };
+    client.walk(4, 8, &[b"search_only"]).unwrap();
+    let tag = client.tag();
+    match client.call(Msg::Twstat { tag, fid: 8, stat: nulldir_with_len(16) }) {
+        Msg::Rerror { ename, .. } => assert_eq!(ename, b"permission denied"),
+        other => panic!("directory length wstat answered {other:?}"),
+    }
+    client.clunk(8);
+
+    client.walk(4, 9, &[b"secret"]).unwrap();
+    for bad_len in [(ramfs::fs::MAX_FILE + 1) as i64, i64::MAX] {
+        let tag = client.tag();
+        match client.call(Msg::Twstat { tag, fid: 9, stat: nulldir_with_len(bad_len) }) {
+            Msg::Rerror { ename, .. } => assert_eq!(ename, b"write too big"),
+            other => panic!("oversized wstat {bad_len} answered {other:?}"),
+        }
+    }
+    client.clunk(9);
+}
