@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use crate::virtio::{
     CommonCfg, EvdevKeymap, InputEvent, InputPump, InputQueue, InputQueues, InputRole, InputSource,
-    MAX_WHEEL_DETENTS, MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT, MouseSample, RingMem, TabletState,
-    input_role,
+    MAX_WHEEL_CARRY, MAX_WHEEL_DETENTS, MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT, MouseSample,
+    RingMem, TabletState, input_role,
 };
 
 #[derive(Clone)]
@@ -121,6 +121,7 @@ fn hires(value: i32) -> InputEvent {
 fn run_tablet(tablet: &mut TabletState, events: &[InputEvent]) -> Vec<(i32, i32, i32)> {
     let mut out = Vec::new();
     let mut emit = |x, y, b| out.push((x, y, b));
+    tablet.begin_round(&mut emit);
     for &event in events {
         tablet.apply(event, 1024, 768, &mut emit);
     }
@@ -206,17 +207,85 @@ fn wheel_hi_res_carries_residue_and_suppresses_coarse_ticks() {
     assert_eq!(run_tablet(&mut tablet, &[hires(-90), SYN]), [(0, 0, 16), (0, 0, 0)]);
 }
 
+fn drain_rounds(p: &mut InputPump, tab: &mut Fake) -> Vec<Vec<i32>> {
+    let mut rounds = Vec::new();
+    for _ in 0..1000 {
+        let mut out = Vec::new();
+        p.round(None::<&mut Fake>, Some(&mut *tab), &mut |s| out.push(s.buttons)).expect("round");
+        if out.is_empty() && tab.0.is_empty() {
+            return rounds;
+        }
+        rounds.push(out);
+    }
+    panic!("wheel carry never drained");
+}
+
+fn pulses(rounds: &[Vec<i32>]) -> Vec<i32> {
+    rounds.iter().flatten().copied().filter(|&b| b & 24 != 0).collect()
+}
+
 #[test]
-fn wheel_extremes_are_bounded_without_overflow() {
+fn wheel_excess_detents_carry_across_bounded_rounds() {
+    for frame in [[wheel(40), SYN], [hires(40 * 120), SYN]] {
+        let mut p = InputPump::new();
+        let rounds = drain_rounds(&mut p, &mut Fake(VecDeque::from(frame)));
+        let sizes: Vec<usize> = rounds.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [32, 32, 16]);
+        assert_eq!(pulses(&rounds), [8; 40]);
+        assert!(rounds.iter().flatten().skip(1).step_by(2).all(|&b| b == 0));
+    }
+}
+
+#[test]
+fn wheel_carry_precedes_a_newer_opposite_frame_and_buttons() {
+    let mut p = InputPump::new();
+    let mut tab = Fake(VecDeque::from([wheel(20), SYN, key(0x110, 1), wheel(-3), SYN]));
+    let rounds = drain_rounds(&mut p, &mut tab);
+    assert_eq!(rounds.iter().map(|r| r.iter().filter(|&&b| b & 24 != 0).count()).max(), Some(16));
+    let all: Vec<i32> = rounds.concat();
+    let mut want: Vec<i32> = (0..20).flat_map(|_| [8, 0]).collect();
+    want.push(1);
+    want.extend((0..3).flat_map(|_| [17, 1]));
+    assert_eq!(all, want);
+}
+
+#[test]
+fn wheel_carry_clears_on_dropped_frame_and_reset() {
     let mut tablet = TabletState::default();
-    let down = run_tablet(&mut tablet, &[wheel(i32::MIN), SYN]);
-    assert_eq!(down.len() as i64, 2 * MAX_WHEEL_DETENTS);
-    assert!(down.iter().step_by(2).all(|&(_, _, b)| b == 16));
-    let up = run_tablet(&mut tablet, &[wheel(i32::MAX), wheel(i32::MAX), SYN]);
-    assert_eq!(up.len() as i64, 2 * MAX_WHEEL_DETENTS);
-    assert!(run_tablet(&mut tablet, &[SYN]).is_empty());
-    let hi = run_tablet(&mut tablet, &[hires(i32::MIN), SYN]);
-    assert_eq!(hi.len() as i64, 2 * MAX_WHEEL_DETENTS);
+    assert_eq!(run_tablet(&mut tablet, &[wheel(40), SYN]).len() as i64, 2 * MAX_WHEEL_DETENTS);
+    assert!(tablet.wheel_pending());
+    let dropped = run_tablet(&mut tablet, &[InputEvent { typ: 0, code: 3, value: 0 }]);
+    assert_eq!(dropped.len() as i64, 2 * MAX_WHEEL_DETENTS);
+    assert!(!tablet.wheel_pending());
+    assert!(run_tablet(&mut tablet, &[]).is_empty());
+    run_tablet(&mut tablet, &[wheel(-40), SYN]);
+    tablet.reset();
+    assert!(!tablet.wheel_pending());
+    assert!(run_tablet(&mut tablet, &[]).is_empty());
+}
+
+#[test]
+fn wheel_extremes_saturate_the_carry_without_overflow() {
+    for frame in [
+        vec![wheel(i32::MIN), SYN],
+        vec![wheel(i32::MIN), wheel(i32::MIN), SYN],
+        vec![hires(i32::MIN), SYN],
+    ] {
+        let mut p = InputPump::new();
+        let mut tab = Fake(VecDeque::from(frame));
+        tab.0.push_back(key(0x110, 1));
+        let rounds = drain_rounds(&mut p, &mut tab);
+        assert!(rounds.iter().all(|r| r.len() as i64 <= 2 * MAX_WHEEL_DETENTS + 1));
+        let down = pulses(&rounds);
+        assert_eq!(down.len() as i64, MAX_WHEEL_CARRY);
+        assert!(down.iter().all(|&b| b == 16));
+        assert_eq!(rounds.concat().last(), Some(&1));
+    }
+    let mut p = InputPump::new();
+    let mut tab = Fake(VecDeque::from([wheel(i32::MAX), wheel(i32::MAX), SYN]));
+    let up = pulses(&drain_rounds(&mut p, &mut tab));
+    assert_eq!(up.len() as i64, MAX_WHEEL_CARRY);
+    assert!(up.iter().all(|&b| b == 8));
 }
 
 #[test]
