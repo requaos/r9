@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod config;
 pub mod console_layout;
 pub mod desktop;
 pub mod effects;
