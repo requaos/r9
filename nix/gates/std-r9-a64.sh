@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# nix/gates/std-r9-a64.sh — the aarch64 std gate (plan 09-14, STD-01,
-# STD-04 and STD-07): programs written with ordinary Rust `std` run on
-# r9, under two CPUs.
+# Run r9 standard library examples on aarch64.
 #
 # The bootfs image (xtask/manifests/arm64/bootfs.toml) is the arm64
 # tree's chain; its r9-built members are the std's examples, built first

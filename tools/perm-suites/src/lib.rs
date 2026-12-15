@@ -1,4 +1,4 @@
-//! Host integration harness for the Phase 13 permission suites.
+//! Host integration harness for the permission suites.
 
 #![forbid(unsafe_code)]
 

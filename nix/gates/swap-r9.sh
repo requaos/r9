@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
-# nix/gates/swap-r9.sh — the aarch64 4 KiB zram swap gate (Phase 17,
-# plan 17-02, MEM-20..23, D-01..D-13).
+# Exercise 4 KiB zram swap on aarch64.
 #
 # Boots virt at `-smp 2` with `palloc_max_frames=4096 zram=8M` and drives
 # `/bin/swapstress` + `#c/swap` through gates/aarch64/swap-r9.expect.
-# Last, after every swap reading, the driver runs plan 09-18's leg
-# (STD-K06): /bin/elftest states the ELF64 image the kernel made of it, a
-# fault's pc is named through the symbols with the built xtask, and 25
-# patched copies of its own file are each refused by the kernel's words.
+# After collecting swap counters, check ELF permissions, fault symbolization and rejection
+# of malformed executables.
 #
 # usage: nix run .#boot-r9-swap   (from the r9 repo root)
 

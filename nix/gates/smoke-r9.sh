@@ -1,32 +1,6 @@
 #!/usr/bin/env bash
-# nix/gates/smoke-r9.sh — the packaged aarch64 smoke as an r9 flake app
-# (plan 01-21, D-07/D-09/D-16/D-19, HARN-08).
-#
-# Moved from Harvey bd7a698's nix/smoke-r9.sh and rewired onto r9's own
-# supply.  Runs the same composed pipeline as nix/gates/boot-r9.sh but
-# launches qemu under gates/aarch64/smoke-r9.expect, which drives the
-# full command sweep against the serial wire and exits 0/1 for CI.
-# boot-r9's own behavior is untouched.
-#
-# The pipeline, each step loud on failure:
-#
-#   1. the image — `cargo xtask image --arch aarch64 --image bootfs`
-#      from the r9 checkout replaces Harvey's in-checkout userland build
-#      and bake.  The image engine stages from the read-only flake tree
-#      and writes target/images/aarch64/bootfs.paq.  Nothing is written
-#      into the Harvey tree (HARN-02).
-#   2. DTB patch: a throwaway copy of the package's selected DTB
-#      (virt-gicv3.dtb by default) gets /chosen linux,initrd-start/-end as
-#      two 32-bit BE cells, high word first (dtc has no 8-byte property
-#      type).  Mirrors r9's xtask/src/config.rs prepare_initrd_dtb.  The
-#      copy lives under R9_GATE_OUT.
-#   3. smoke — gates/aarch64/smoke-r9.expect spawns qemu with serial on
-#      stdio (-nographic, the build/build.bash-proven shape; A6) and the
-#      step-0b-selected shape (gicv3 everywhere; hvf on darwin-aarch64,
-#      TCG elsewhere) and asserts: banner → boot prints → stacksmoke →
-#      the %  prompt → echo r9shell7 → ls /bin subset → ps → cat
-#      /lib/namespace → DEL safety → exit → restart.  Markers are the
-#      ONLY proof — the supervisor's exit status is never trusted.
+# Boot the packaged arm64 kernel and the checkout's bootfs with a patched DTB. The Expect
+# driver checks the serial boot markers, interactive commands and shell restart.
 #
 # Env contract:
 #   R9_ROOT        the r9 checkout root (default $PWD); the app is run
@@ -65,10 +39,6 @@
 # '[q]emu…' pattern cannot self-match the harness shell's or pkill's own
 # argv.
 #
-# Wrapper provides (the flake app's runtimeInputs): PLAN9 with $PLAN9/bin
-# LAST on PATH; the Rust toolchain (cargo xtask image); qemu, dtc
-# (fdtput), git and expect.  Standalone use needs the same tools on PATH.
-#
 # usage: nix run .#boot-r9-smoke   (from the r9 repo root)
 
 set -e
@@ -80,7 +50,7 @@ R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/smoke-r9}"
 
 err() { echo "error: $*" >&2; exit 1; }
 
-# --- step 0: the tree, checkout and kernel package contract -----------
+# Check the checkout and kernel package.
 
 [ -f "$R9_ROOT/Cargo.toml" ] \
 	|| err "R9_ROOT=$R9_ROOT is not an r9 checkout (missing Cargo.toml) — run the app from the r9 repo root"
@@ -146,7 +116,7 @@ echo "== kernel:      $R9_KERNEL"
 echo "== dtb:         $R9_DTB_SRC"
 echo "== shape:       $R9_MACHINE accel=$R9_ACCEL cpu=$R9_CPU"
 
-# --- step 1: the bootfs image (r9's assembler replaces Harvey's bake) --
+# Assemble bootfs.
 
 mkdir -p "$R9_GATE_OUT"
 echo "== step 1/3: assembling image bootfs (cargo xtask image --arch aarch64 --image bootfs)"
@@ -156,7 +126,7 @@ R9_INITRD="$R9_ROOT/target/images/aarch64/bootfs.paq"
 [ -s "$R9_INITRD" ] || err "$R9_INITRD missing/empty after assembly (the bootfs manifest bakes it)"
 echo "== image ok: $R9_INITRD"
 
-# --- step 2: DTB patch (the Phase-4 fdtput recipe; see the header) ----
+# Patch a private copy of the DTB.
 
 TMPD=$(mktemp -d "$R9_GATE_OUT/run.XXXXXX")
 # The per-run unique tag — exported so smoke-r9.expect adds it to
@@ -199,11 +169,7 @@ LO=$(printf '0x%x' $((END & 0xffffffff)))
 fdtput -t x "$DTB" /chosen linux,initrd-end "$HI" "$LO" \
 	|| err "fdtput linux,initrd-end patch failed"
 
-# opt-in boot string (20-13, ARM-10): with R9_BOOTARGS set and
-# non-empty, one more fdtput writes it as a string property on /chosen
-# of the throwaway copy (property name R9_BOOTARGS_PROP, default
-# bootargs) for the kernel's DTB bootconf reader.  Unset or empty:
-# nothing runs and the copy is byte-identical to the two-patch default.
+# Only patch boot arguments when the caller supplies them.
 if [ -n "${R9_BOOTARGS:-}" ]; then
 	R9_BOOTARGS_PROP="${R9_BOOTARGS_PROP:-bootargs}"
 	echo "   bootargs: /chosen/$R9_BOOTARGS_PROP = '$R9_BOOTARGS'"
@@ -240,11 +206,8 @@ if [ "$RC" -ne 0 ]; then
 	err "smoke FAILED (the driver named the stage on stderr; capture: $R9_SMOKE_LOG)"
 fi
 
-# SMP-13 (05-21): the default smoke leg carries no aeadloop=1 token, so the
-# in-kernel 9P2000.aead loopback server must stay dormant — the positive
-# marker may appear only when the caller explicitly opted in through
-# R9_BOOTARGS.  Assert the negative on the capture (the positive arm lives
-# in the smp-stress gate).
+# Default boots must leave the AEAD loopback server dormant. The SMP stress gate checks
+# the opt-in path.
 case "${R9_BOOTARGS:-}" in
 	*aeadloop=1*) : ;; # caller opted in — the marker is expected, not asserted here
 	*)

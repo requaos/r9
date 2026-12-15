@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# nix/gates/mesh-two-vm-a64.sh — the unprivileged two-guest mesh gate on
-# aarch64 (DIST-15 Part B, plan 06-08).
+# Unprivileged two-guest mesh check on aarch64.
 #
 # Two QEMU virt guests on slirp (no root, no host bridge): Node A carries
 # hostfwd host 19564 -> guest 564; Node B dials 10.0.2.2:19564, mounts

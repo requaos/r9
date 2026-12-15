@@ -1,5 +1,4 @@
-//! Upstream's own tests of the std — `library/std/tests` of the pinned
-//! nightly — built for r9 (plan 09-13, STD-07).
+//! Build the pinned nightly's `library/std/tests` for r9.
 //!
 //! The owner's decision: r9's own suite is a member of the chain image,
 //! and these go into a gate image of their own
@@ -208,11 +207,8 @@ pub fn image_manifest(chain: &str, arch_dir: &str) -> String {
     image_manifest_for(chain, arch_dir, "chain", "amd64")
 }
 
-/// The chain text fixtures RETIRE-04 moved into `xtask/fixtures/root/`.
-/// `chain.toml`'s own migration is a follow-up owned by another branch, so
-/// the suite generator resolves these entries through the fixture root
-/// while the chain still says `harvey`; once the chain is migrated the
-/// substitutions are no-ops.
+/// Map legacy chain paths to workspace fixtures. Already workspace-relative entries need
+/// no substitution.
 const WORKSPACE_FIXTURES: [&str; 17] = [
     "build/x86_64/root-tree/README.md",
     "adm/timezone/local",
@@ -381,12 +377,7 @@ impl Pin {
     }
 }
 
-/// The pins for an architecture's directory (`x86_64`, `aarch64`).  The
-/// same binaries and the same std; the one count aarch64 changes is
-/// measured (plan 09-14, the host that executed it): upstream's
-/// `run-time-detect` is the x86 feature-detection test — its file is
-/// `#![cfg(any(target_arch = "x86", target_arch = "x86_64"))]` — so it
-/// runs no test there, where x86_64 runs one.
+/// `run-time-detect` is gated to x86 targets, so its binary runs zero tests on aarch64.
 pub fn pins_for(arch_dir: &str) -> Vec<(&'static str, Pin)> {
     let mut pins = PINS.to_vec();
     if arch_dir == "aarch64"
@@ -416,17 +407,9 @@ pub fn pin(name: &str) -> Option<&'static Pin> {
 /// suite, and the two statuses of 101 to the targets whose tests fail for
 /// the tests' own lists (`RESULTS.md`).
 ///
-/// Each budget is measured: the larger of the plan's floor (600 s) and
-/// eight times the binary's time under TCG on two E-cores alone.  The
-/// plan had them set from the `ci-repro` rig — the same two cores beside
-/// one busy loop, where the std gate's one red at CI was reproduced — and
-/// there they cannot come from: a binary that forks a process a test
-/// takes tens of times its idle time on the rig (`stdsuite` 1220 s
-/// against 55 s, `sync` 1529 s against 72 s), so the rule would give its
-/// two largest hours a binary, more than a job waits; the whole image is
-/// fifty-eight minutes there, and red at its first budget.  What the
-/// driver can say of that day it does: the budget spent, and how many
-/// processes exited meanwhile (many: a slow runner; none: a standstill).
+/// Budgets allow at least 600 seconds per binary, using eight times the unloaded
+/// TCG runtime for longer tests. On timeout, process exits help distinguish a
+/// slow runner from a stalled guest.
 pub const PINS: &[(&str, Pin)] = &[
     ("stdsuite", Pin::tests(600, 0, 149, 0, 15, 0)),
     ("ambiguous-hash_map", Pin::tests(600, 0, 0, 0, 0, 0)),
@@ -648,14 +631,8 @@ pub fn runs(capture: &str) -> Vec<Option<Run>> {
     TARGETS.iter().map(|target| run_named(&lines, target.name)).collect()
 }
 
-/// libtest's last `test result:` line — the whole line, or the one the
-/// debug kernel's page-in line tore mid-write (`11-12`): the fault can
-/// land after the verdict word (`test result: ok`, then `. 149 passed; …`),
-/// at the head (`test result: fault: …`, then `ok. …`), or after the
-/// counts (`… 0 filtered outfault: …`).  A tear puts the kernel's own
-/// lines between the fragments (`fault: rodata page-in …`, a scheduler
-/// switch), so the continuation is the first line past those.  `lines`
-/// begins with the torn line; `None` where none holds a result line.
+/// A page-in or scheduler message can interrupt libtest's result line before the verdict,
+/// after it or after the counts. Skip those messages to recover the continuation.
 fn torn_result(lines: &[&str]) -> Option<(bool, Counts)> {
     let line = lines.first()?.trim();
     let Some((head, _)) = line.split_once("fault: ") else {
@@ -1104,11 +1081,8 @@ mod tests {
         }
     }
 
-    /// The pins are the gate's binaries — the suite, then every target in
-    /// the table's order, each once — with a budget the plan's floor
-    /// allows; the only statuses of 101 are the two targets whose tests
-    /// fail for the tests' own lists; and a program without the harness
-    /// is held by its ending alone.
+    /// Check target order, minimum timeouts and expected failures. Programs
+    /// without a libtest harness report only their exit status.
     #[test]
     fn the_pins_are_the_gate_s_binaries() {
         assert_eq!(PINS[0].0, SUITE.0);
@@ -1249,11 +1223,8 @@ mod tests {
         assert_eq!(Counts::parse("running 10 tests"), None);
     }
 
-    /// The debug kernel's page-in line tears a `test result:` line three
-    /// ways — after the verdict word, at the head, and after the counts —
-    /// and each is read to the counts libtest printed (`11-12`'s torn
-    /// targets and the stdsuite's 149); a real FAILED line still reads,
-    /// and a line without `test result:` is no result line.
+    /// Recover counts across interrupted result lines without hiding FAILED verdicts or
+    /// inventing a missing result.
     #[test]
     fn a_torn_result_line_is_read() {
         let capture = concat!(

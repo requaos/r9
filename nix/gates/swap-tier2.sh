@@ -1,14 +1,10 @@
 #!/usr/bin/env bash
-# nix/gates/swap-tier2.sh — the aarch64 authenticated Tier-2 swap gate
-# (Phase 17, MEM-21/MEM-25).
+# Exercise authenticated tier-2 swap on aarch64.
 #
 # Boots virt at `-smp 2` with `palloc_max_frames=4096 zram=8M`, attaches a
 # 128 MiB raw virtio-blk disk, and drives `/bin/swapstress tier2` through
 # gates/aarch64/swap-tier2.expect.
-# Last, after every swap reading, the driver runs plan 09-18's leg
-# (STD-K06): /bin/elftest states the ELF64 image the kernel made of it, a
-# fault's pc is named through the symbols with the built xtask, and 25
-# patched copies of its own file are each refused by the kernel's words.
+# Check spill and fault counters, data integrity, discard and clean detach.
 #
 # usage: nix run .#boot-r9-swap-tier2   (from the r9 repo root)
 

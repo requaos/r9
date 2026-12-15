@@ -1,21 +1,6 @@
-//! `cargo xtask miri`: run Miri over `ds/src/tpht/` and `ds/src/slab.rs`
-//! with the second toolchain derivation (Phase 3 CONTEXT D-13; RESEARCH C3,
-//! F6, F7; slab added in Phase 5 plan 05-05 for CORR-03).
-//!
-//! Miri is deliberately **not** part of `cargo xtask test`: the ordinary
-//! test run stays fast, and the concurrent TPHT and slab code gets its own
-//! step with many seeds.  The toolchain comes from `R9_MIRI_TOOLCHAIN`,
-//! which the devshell exports from the `toolchainMiri` derivation in
-//! `flake.nix`.  `rust-toolchain.toml` is never edited: adding `miri` there
-//! moves the pinned toolchain store path embedded in every kernel
-//! (RESEARCH C3, Pitfall 2).
-//!
-//! The step must never use the devshell `cargo` (`cargo()` or `$CARGO`):
-//! that toolchain has no Miri.  It runs `<toolchain>/bin/cargo` explicitly
-//! with that `bin` directory first on `PATH`.
-//!
-//! The resolver takes an injected environment lookup, so the named unset
-//! error and the command shape are unit-testable without Miri installed.
+//! Run seeded TPHT and slab tests separately from the fast host suite. Use Cargo from
+//! `R9_MIRI_TOOLCHAIN` with its bin directory first on PATH. Adding Miri to the main
+//! toolchain would change the store path embedded in kernel builds.
 
 use std::path::{Path, PathBuf};
 
@@ -24,9 +9,7 @@ use crate::Result;
 /// The environment variable the devshell exports.
 pub const TOOLCHAIN_VAR: &str = "R9_MIRI_TOOLCHAIN";
 
-/// The `ds/` modules Miri covers, in run order: the TPHT (D-13) and the
-/// CORR-03 slab (Phase 5 D-11; its Boehm seqlock slot is Miri-proven like
-/// the TPHT's).
+/// The `ds` test filters in run order.
 pub const MIRI_MODULES: [&str; 2] = ["tpht", "slab"];
 
 /// The exact command the step runs.

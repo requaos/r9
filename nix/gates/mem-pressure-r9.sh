@@ -1,31 +1,7 @@
 #!/usr/bin/env bash
-# nix/gates/mem-pressure-r9.sh — the packaged aarch64 small-memory pressure
-# gate as an r9 flake app (phase 05, MEM-10/MEM-15/MEM-16/MEM-17, D-17).
-#
-# The composed pipeline of nix/gates/smoke-r9.sh, changed in the DTB patch
-# step so the guest boots with a REAL but SMALL managed frame pool below the
-# evictor's low-water mark:
-#
-#   * the throwaway DTB's /chosen/bootargs carries `palloc_max_frames=2048`
-#     (R9_PALLOC_MAX_FRAMES) — an 8 MiB bounded PAGE_ALLOC pool (the cap
-#     parse in port::palloc::parse_max_frames_bootarg);
-#   * the throwaway DTB's /memory@40000000 reg is patched to 256 MiB
-#     (R9_MEM, default 256M) so the initrd loaded at 0x48000000 (a 128 MiB
-#     offset) always lies squarely inside guest RAM [0x40000000, 0x50000000);
-#   * the guest runs with `-smp 2` so the burst's hseq reader and hsort
-#     allocator contend for the small pool on separate CPUs.
-#
-# gates/aarch64/mem-pressure.expect asserts `palloc: managed_frames=2048`,
-# drives a BOUNDED `hseq 1 44000 | hsort` burst (R9_PRESSURE_LINES) and a
-# byte-identical re-fault from Harvey's rc shell,
-# reads `cat '#c/swap'`'s memory counters (served by port/src/devcons.rs from
-# port::palloc::evictor_stats()), and requires dropped_text > 0,
-# dropped_data > 0, evict_calls > 0, reclaimed > 0, free_failures == 0 and
-# MEM_PRESSURE_OK.  pinned_skipped is reported but not asserted: no
-# userland path in this image can pin a cached page (the 05-21 structural
-# finding); the host integration test
-# port/src/pagecache.rs::pinned_cached_page_is_skipped_until_unpinned proves
-# the pin path instead.
+# Cap managed frames in the DTB while keeping enough guest RAM for the arm64 initrd at
+# 0x48000000. The hseq/hsort burst forces eviction; the driver checks refaulted bytes and
+# reclaim counters. Cached-page pinning is covered by host tests.
 #
 # Env contract:
 #   R9_ROOT        the r9 checkout root (default $PWD).
@@ -48,7 +24,7 @@
 # Hygiene: capture rm -f'd BEFORE launch; group-kill on every exit path; the
 # EXIT trap sweeps survivors via a bracket-fixed pkill keyed on R9_RUN_TAG.
 #
-# usage: nix run .#mem-pressure-r9   (from the r9 repo root)
+# usage: nix run .#boot-r9-mem-pressure
 
 set -e
 
@@ -57,7 +33,7 @@ R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/mem-pressure-r9}"
 
 err() { echo "error: $*" >&2; exit 1; }
 
-# --- step 0: the tree, checkout and kernel package contract -----------
+# Check the checkout and kernel package.
 
 [ -f "$R9_ROOT/Cargo.toml" ] \
 	|| err "R9_ROOT=$R9_ROOT is not an r9 checkout (missing Cargo.toml) — run the app from the r9 repo root"

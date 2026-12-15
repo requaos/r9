@@ -1,81 +1,13 @@
 #!/usr/bin/env bash
-# nix/gates/boot-r9-x64.sh — THE one command on x86_64: compose r9's
-# pinned kernel — r9's packages.kernel-x64 store path (the
-# q35churnshell-config kernel ELF) — with an image assembled by r9's
-# own engine, and boot to the interactive rc prompt on the qemu q35
-# machine off the composed GRUB ISO.
-#
-# Moved from Harvey bd7a698's nix/boot-r9-x64.sh and rewired onto r9's
-# own supply (plan 01-31, D-07/D-16/D-19, HARN-08; the 01-18/01-23/
-# 01-24 pattern):
-#
-#   1. the image — `cargo xtask image --arch x86-64 --image
-#      <chain|cpu>` from the r9 checkout replaces Harvey's in-checkout
-#      stage-build + subset-build + mkimage trio.  The image engine
-#      stages from the read-only flake tree, runs the per-bake p9sk1
-#      authdomain where the manifest carries one, and writes
-#      target/images/x86_64/<image>.paq (+ <image>.creds at 0600 for
-#      cpu).  Nothing is written into the Harvey tree (HARN-02); the
-#      R9_SKIP_BUILD iteration hatch is deleted (the assembler's own
-#      staleness check is the only cache).
-#   2. compose + launch — r9's exported iso-builder script
-#      (R9_ISO_BUILDER: ONE reproducibility implementation, D-05 — the
-#      pinned-date xorriso pipeline, strip-all staging, the templated
-#      module2 emission) builds the ISO from the kernel + the selected
-#      image, then:
-#        qemu-system-x86_64 -M q35 -accel kvm -cpu host -smp "${R9_SMP:-2}" -m 1024M
-#          -cdrom <composed ISO>
-#          <the emitter's netdev+device argv for NET_MODE — the
-#           R9_NETDEV_EMITTER's output, D-05: no netdev literal here>
-#          -nographic
-#      NO DTB patch, NO qemu loader-device flag anywhere — the aarch64
-#      delivery is deliberately not carried: GRUB delivers bootfs as an
-#      mb2 tag-3 module off the same ISO (14-05 D-03).  qemu runs in the
-#      FOREGROUND with stdio inherited — the user's terminal IS the
-#      console (ctrl-a x to quit).
-#
-# Accel discipline (Phase 13, carried): the accelerator comes ONLY from
-# R9_ACCEL (kvm default) — never a silent downgrade.  A kvm request on
-# a KVM-less host FAILS LOUDLY naming R9_ACCEL=tcg as the explicit
-# fallback; TCG selects -cpu qemu64 (the hosted-runner shape).
-#
-# Net discipline (Phase 16, D-01): the net mode comes ONLY from
-# --net=<mode> over R9_NET over the slirp default — never a silent
-# downgrade.  An unknown mode is a usage error listing slirp|tap|vmnet;
-# a cross-venue request (--net=vmnet on linux, --net=tap on darwin) is
-# rejected at parse naming the venue's valid modes; the tap leg refuses
-# to launch unless the net-doctor's tap checks pass first (D-03 — the
-# doctor's per-issue remediations print inline in the failure, never
-# auto-applied).  R9_NET_DOCTOR names the moved r9-net-doctor
-# (`netDoctorPkg`, plan 01-24) instead of Harvey's copy; the tap
-# preconditions themselves are unchanged.
-#
-# System discipline (Phase 19, 19-09 — INT-05/the OQ-4 settlement,
-# carried): --system=cpu|terminal selects WHAT the ONE command boots,
-# the same single-accepted-form discipline as --net (duplicate = error;
-# the = form only; an unknown mode is a usage error naming exactly
-# terminal and cpu — never a silent downgrade, never a fall-through to
-# a default venue).  terminal (the DEFAULT, and the behavior with no
-# flag at all) keeps the chain path byte-untouched: image chain, the
-# no-append ISO compose — every existing gate rides it unchanged.
-# cpu is the FULL system: the §15 image (r9's xtask/manifests/amd64/
-# cpu.toml — chain + the auth suite + cmd/cpu + aux/listen + the real
-# cpurc + tcp17010 + the font payload + the bake-time p9sk1 domain)
-# with the bootconf append (init=/amd64/init -c through the 19-01
-# iso-builder seam), so one command brings up net + auth + the cpu
-# listener together (cpurc's fail-loud ladder: pairing -> ether ->
-# keyfs -> authsrv -> factotum -> aux/listen).  Harvey's mkimage baked
-# EVERY contract and picked one at its image-selection seam; the r9
-# assembler is one invocation per image, so this script assembles ONLY
-# the image its system mode selects (the marker image is never
-# selected and therefore never assembled).  The frozen aarch64
-# boot-r9 app is NOT touched: the full-system mode lands here, on
-# boot-r9-x64, only.
+# Compose the packaged x86_64 kernel with one image. Terminal mode boots chain.paq; CPU
+# mode boots cpu.paq with `init=/amd64/init -c` so cpurc starts networking, authentication
+# and the CPU listener.
+# The --system and --net flags override R9_SYSTEM and R9_NET. Defaults are terminal and
+# slirp. Tap requires a successful net-doctor preflight. Select TCG explicitly on hosts
+# without KVM.
 #
 # Env contract (the flake app apps.x86_64-linux.boot-r9-x64 exports the
 # package paths; a standalone run needs the same values):
-#                       the image engine stages from it and nothing is
-#                       written to it.
 #   R9_ROOT             the r9 checkout root (default $PWD); the app is
 #                       run from the repo root.
 #   R9_KERNEL_X64_PKG   REQUIRED — the r9 kernel-x64 package's store
@@ -89,10 +21,7 @@
 #                       its output for the selected mode (D-05: the
 #                       D-04 hostfwd remap and the NixOS tap helper path
 #                       are pinned TOML data, never script text).
-#   R9_NET_DOCTOR       REQUIRED for --net=tap — the r9-net-doctor app
-#                       path (16-03/D-14, read-only); the tap leg runs
-#                       it FIRST and aborts on any FAIL with the
-#                       per-issue remediation blocks inline (D-03).
+#   R9_NET_DOCTOR       Required for tap; checks host setup without modifying it.
 #   R9_AUTHDOMAIN_GEN   REQUIRED when the selected image's manifest
 #                       carries an authdomain entry (cpu); ignored
 #                       otherwise.
@@ -104,23 +33,14 @@
 #                       qemu64 under tcg).
 #   R9_SMP              the -smp CPU count (default 2; SMP-01/SMP-09,
 #                       D-24).  =1 keeps the retained single-CPU smoke leg.
-#   R9_MEM              the guest's RAM (default 1024M).  The smoke and
-#                       net-smoke drivers take it too, for a large-memory
-#                       leg.
-#   R9_MEM_PATH         drivers only: a sparse file backing the guest's
-#                       RAM, for a host that refuses a large anonymous
-#                       mapping.
+#   R9_MEM              Guest RAM (default 1024M).
 #   R9_NET              default net mode when no --net flag:
 #                       slirp|tap|vmnet (default slirp).  The flag wins
 #                       over the env; venue-validated at parse.
 #   R9_SYSTEM           default system mode when no --system flag:
 #                       terminal|cpu (default terminal).  The flag wins
 #                       over the env; cpu is the full-system venue.
-#   KERNDATE            bake-time timestamp override; the wall clock
-#                       otherwise (the tree is a store path with no
-#                       .git).
-#
-# Hygiene: every output lands under R9_GATE_OUT or the run scratch dir;
+#   KERNDATE            Timestamp override; defaults to the current epoch time.
 #
 # Wrapper provides (the flake app's runtimeInputs):
 # bootR9X64RuntimeInputs — the Rust toolchain (`cargo xtask image`),
@@ -135,7 +55,7 @@ R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/boot-r9-x64}"
 
 err() { echo "error: $*" >&2; exit 1; }
 
-# --- step 0: the tree, checkout and kernel-package contract ------------
+# Check the checkout and kernel package.
 
 [ -f "$R9_ROOT/Cargo.toml" ] \
 	|| err "R9_ROOT=$R9_ROOT is not an r9 checkout (missing Cargo.toml) — run the app from the r9 repo root"
@@ -224,12 +144,6 @@ esac
 
 # --- step 0d: system mode selection (--system flag > R9_SYSTEM > terminal)
 
-# 19-09 (INT-05, the OQ-4 settlement): cpu boots the FULL system off
-# the §15 image with the bootconf append; terminal — the default, and
-# the no-flag behavior — keeps the chain path byte-untouched.  The
-# --net discipline verbatim: the = form only, duplicates already
-# rejected at parse, unknown modes are usage errors NAMING THE VALID
-# SET — no silent downgrade, no fall-through to a default venue.
 if [ -n "$SYSTEM_FLAG" ]; then
 	SYSTEM_MODE="${SYSTEM_FLAG#--system=}"
 else
@@ -248,10 +162,7 @@ esac
 [ -f "$R9_NETDEV_EMITTER" ] && [ -x "$R9_NETDEV_EMITTER" ] \
 	|| err "R9_NETDEV_EMITTER $R9_NETDEV_EMITTER: not an executable file (want <pkg>/bin/r9-netdev-args)"
 
-# the tap leg gates on the doctor FIRST (D-03): read-only checks, the
-# per-issue remediation blocks printed inline on failure — never
-# auto-fixed, never a fall-through to qemu.  The preconditions are
-# Harvey's unchanged; the binary is the moved r9-net-doctor.
+# Run read-only tap checks before assembly; report failures and stop.
 if [ "$NET_MODE" = tap ]; then
 	[ -n "${R9_NET_DOCTOR:-}" ] || err "R9_NET_DOCTOR unset — run via the flake app (nix run .#boot-r9-x64), which exports the r9-net-doctor path (the tap leg's D-03 gate)"
 	[ -f "$R9_NET_DOCTOR" ] && [ -x "$R9_NET_DOCTOR" ] \
@@ -290,7 +201,7 @@ export KERNDATE="${KERNDATE:-$(date +%s)}"
 
 mkdir -p "$R9_GATE_OUT"
 
-# --- step 1: the image (r9's assembler replaces Harvey's build+bake) ---
+# Assemble only the selected image.
 
 if [ "$SYSTEM_MODE" = cpu ]; then
 	IMAGE=cpu
@@ -321,11 +232,7 @@ cleanup() {
 trap cleanup EXIT
 
 if [ "$SYSTEM_MODE" = cpu ]; then
-	# the bootconf append (19-01's seam): GRUB's -append carries
-	# init=/amd64/init -c, the kernel's bootconf parse seeds it into
-	# the ROOT env group, boot(8)'s execinit honors it, init -c runs
-	# the real cpurc — the service=cpu identity arrives through the
-	# BOOT PROTOCOL, never file content
+	# GRUB delivers the init override as the Multiboot2 command line.
 	echo "== step 2/3: composing the ISO (r9's iso-builder: kernel + cpu.paq as /boot/bootfs.paq + the bootconf append init=/amd64/init -c)"
 	"$R9_ISO_BUILDER" "$R9_KERNEL" "$TMPD" --append="init=/amd64/init -c" "$BOOT_PAQ" bootfs.paq \
 		|| err "iso-builder failed (the kernel/builder contract is r9's; R9_KERNEL_X64_PKG/R9_ISO_BUILDER name this run's inputs)"
@@ -339,12 +246,7 @@ ISO="$TMPD/boot.iso"
 
 # --- step 3: launch qemu (foreground; stdio is the console) ------------
 
-# D-10 carried: the standard boot speaks Ethernet — the always-on NIC
-# rides every composed boot (the aarch64 argv re-keyed to -cdrom; the
-# nic-bind post-pass of the smoke gate asserts the driver's bind line).
-# 16-04 (D-05): the netdev+device tokens are the emitter's output for
-# NET_MODE, word-split unquoted — the emitter prints space-separated
-# tokens containing no spaces; NO netdev literal lives in this script.
+# Split the emitter's space-delimited tokens into QEMU arguments.
 # shellcheck disable=SC2086  # the word-split IS the argv
 set -- qemu-system-x86_64 \
 	-M q35 -cpu "$R9_CPU" -smp "${R9_SMP:-2}" -m "${R9_MEM:-1024M}" -accel "$R9_ACCEL" \
@@ -359,13 +261,7 @@ echo "== step 3/3: launching qemu — system=$SYSTEM_MODE, interactive on stdio 
 echo "== qemu argv: $*"
 
 set +e
-# The per-app capture (01-34): the terminal boot is the one full-tier app
-# whose output had nowhere to land — the witness full runner copied an
-# empty target/gates/boot-r9-x64/ and equivalence counted 0/1 for three
-# markers that DID print.  Tee qemu's stdio into the app's own log:
-# stdin stays the terminal (ctrl-a x still quits), stdout reaches the
-# terminal AND the capture, and qemu's exit status still decides the app
-# (PIPESTATUS[0], never tee's).
+# Tee the interactive session to the gate log. Propagate QEMU's status, not tee's.
 BOOT_LOG="$R9_GATE_OUT/boot-r9.log"
 : >"$BOOT_LOG"
 printf '== boot-r9 capture: %s\n' "$BOOT_LOG" | tee -a "$BOOT_LOG"

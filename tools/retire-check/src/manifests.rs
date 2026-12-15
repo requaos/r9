@@ -470,9 +470,8 @@ fn looks_like_binary_location(path: &str, from: &str) -> bool {
 }
 
 fn classify(source: &str, path: &str, from: &str) -> BinaryClass {
-    // Phase 16 vendored the six carried compilers into `sys/bootstrap/`:
-    // a workspace entry there is the same carried bootstrap supply, not an
-    // r9-native replacement.
+    // The vendored compilers under `sys/bootstrap/` remain carried bootstrap artifacts
+    // even when their manifest source is `workspace`.
     if is_workspace_bootstrap(source, from) {
         return BinaryClass::CarriedBootstrap;
     }

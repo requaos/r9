@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# nix/gates/venti-scale-x64.sh — the x86_64 Venti/Fossil scale gate
-# (Phase 13, plan 13-09; STOR-09, STOR-11, STOR-12).
+# Manual x86_64 Venti/Fossil scale gate.
 #
 # Creates a 300 TiB raw sparse image, composes the chain ISO, boots q35
 # once with the image at virtio-blk slot 3, drives /bin/ventitest through
@@ -10,22 +9,9 @@
 # kills QEMU, and removes the image on pass.  A failure keeps the image,
 # the ISO and the capture under target/gates/venti-scale-x64/.
 #
-# MANUAL ONLY (the owner's D-35, 2026-12-12): the owner has no hardware
-# that backs a 300 TiB image, and CI must stay fast and cheap — no CI job
-# runs this gate and not even the 1 TiB read-back runs there.  It remains
-# for a capable venue, named by the owner.
-#
-# The image is created with `truncate -s 300T` (coreutils from the app's
-# runtime inputs).  It is NOT shrunk for a filesystem that cannot back it:
-# ext4 caps a file at 16 TiB, and STOR-09's 300 TiB store is the point of
-# the gate.  On such a filesystem the gate stops here with a named venue
-# error; R9_VENTI_IMG can name a pre-made 300 TiB raw image instead.  The
-# owner's Mac (APFS) and a 300 TiB-capable Linux filesystem back it.
-#
-# Timeouts (from 13-08's measured host leg, D-31; the arithmetic is in the
-# driver's header): mount 120 s, scale 5,000 s (320.835 s x 10 TCG x 1.5,
-# rounded), names 300 s, dirs 600 s (22.469 s x 10 x 1.5, rounded).  The
-# full 1 TiB read-back is never weakened; any other read line fails.
+# The host filesystem must support a 300 TiB sparse file. Use R9_VENTI_IMG for an existing
+# image of that size. A smaller disk or shorter read-back would not exercise the intended
+# scale.
 #
 # Host-side selftest (never set by the app or CI): with
 # R9_VENTI_CHECK_CAPTURE=FILE, only the capture's pins run, over FILE.

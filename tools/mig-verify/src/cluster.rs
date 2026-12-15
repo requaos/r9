@@ -1,4 +1,4 @@
-//! The unified two-node cluster harness for the Phase M.8 verification matrix.
+//! Two-node cluster harness for the migration verification matrix.
 //!
 //! `cpu01` (`NodeId_A`) and `cpu02` (`NodeId_B`) are simulated compute nodes.
 //! Both reach one shared `fossil01` (the `MemoryReclaimStore` the real

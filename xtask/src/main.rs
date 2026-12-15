@@ -19,18 +19,8 @@ use std::{
 };
 use target_lexicon::Triple;
 
-// The config/uregcheck modules and the Arch/Profile/DynError/Result/
-// env_or root types moved to the lib target (16-01, D-05) — this bin
-// and the emitter bin (src/bin/r9-netdev-args.rs) are both consumers
-// of the xtask lib.
-//
-// D-06 gate machinery: consumed by the Net profile's finish() pcap
-// assertion (07-05) and exercised by its in-file unit suite.
 mod pcap;
 
-// 01-18 (D-11/D-12/D-14): the golden-invariant gate controller.  It
-// lives in its own module (the PATTERNS guidance: only the clap block,
-// the dispatch arm and the step constructor touch this file).
 mod gate;
 
 struct RustupState {
@@ -559,9 +549,7 @@ impl BuildStep {
         Self { arch, config, profile, verbose }
     }
 
-    /// The gate's fixed-shape constructor (01-18): the quick gate always
-    /// builds the q35cpu kernel in the debug profile, so it names the
-    /// config directly instead of reading a `--config` arg.
+    /// The quick gate builds the debug q35cpu kernel.
     pub(crate) fn for_gate(arch: Arch, config_name: &str, verbose: bool) -> Self {
         Self {
             arch,
@@ -813,10 +801,7 @@ impl QemuStep {
                     // virt_resolved).
                     apply_to_qemu_step_with_overrides(&mut cmd, &config, &overrides, self.arch);
 
-                    // D-09/D-10: the idle virtio-net NIC + fresh per-run
-                    // pcap capture ride every aarch64 virt boot (the same
-                    // emission BootTestStep carries, with the interactive
-                    // step's own pcap name).
+                    // Keep interactive captures separate from boot-test evidence.
                     apply_virt_netdev(
                         &mut cmd,
                         &config,
@@ -825,9 +810,7 @@ impl QemuStep {
 
                     cmd.arg("-nographic");
 
-                    // On virt the PL011 is serial0 and must carry stdio
-                    // (research P7): a single -serial mon:stdio. The raspi
-                    // null + second-serial pair is wrong here.
+                    // Virt's PL011 is serial0, unlike the second serial port on raspi.
                     cmd.arg("-serial");
                     cmd.arg("mon:stdio");
 
@@ -887,8 +870,7 @@ impl QemuStep {
                     cmd.arg("-machine").arg("virt");
                 }
                 cmd.arg("-cpu").arg("rv64");
-                // FIXME: This is not needed as of now, and will only work once the
-                // FIXME: disk.bin is also taken care of. Doesn't exist by default.
+                // The default build does not produce disk.bin.
                 if false {
                     cmd.arg("-drive").arg("file=disk.bin,format=raw,id=hd0");
                     cmd.arg("-device").arg("virtio-blk-device,drive=hd0");
@@ -931,10 +913,7 @@ impl QemuStep {
 
                 let mut cmd = Command::new(qemu_system);
                 apply_to_qemu_step_with_overrides(&mut cmd, &self.config, &overrides, self.arch);
-                // D-01a: the idle NIC + per-run pcap ride every q35
-                // invocation from the [qemu] netdev table (data; the
-                // aarch64 apply_virt_netdev stays the frozen-at-pin
-                // legacy consumer).
+                // The q35 profile controls whether to capture network traffic.
                 apply_netdev(
                     &mut cmd,
                     &self.config,
@@ -985,13 +964,8 @@ struct BootTestStep {
     verbose: bool,
 }
 
-/// The NETIP-08 soak's host echo endpoint (08-08, Task 2): a
-/// std::net::TcpListener bound to 127.0.0.1:<the seam's blastport>
-/// (loopback-only bind — T-08-14's mitigation: the guest reaches it via
-/// slirp's gateway forwarding, so NO external interface ever sees it).
-/// Spawned BEFORE qemu starts (the guest never dials a closed port) and
-/// joined after the run; a startup line names the bound port so the
-/// harness log carries it.  std-only (no new crates — T-08-SC).
+/// The soak guest reaches this loopback-only echo server through slirp's gateway. Bind
+/// before starting QEMU and join the thread at teardown.
 struct HostEcho {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -1080,42 +1054,19 @@ const BOOT_TEST_TIMEOUT_SECS: u64 = 300;
 /// wall-clock allowance, not a timing assertion.
 const BOOT_FIRST_MARKER_TIMEOUT_SECS: u64 = 20;
 
-/// The same budgets under TCG (13-03): SeaBIOS+GRUB run tens of times
-/// slower there, and GRUB's BIOS-disk load of the debug kernel ELF (18 MB
-/// class) is the dominant cost — measured at 13+ MINUTES on this host
-/// (KVM boots the same ISO in seconds).  The multipliers scale both
-/// budgets when the EFFECTIVE accel resolves to tcg (flag > TOML, same
-/// chain as the qemu emission); the env overrides still beat the scaled
-/// defaults.  Still order-never-timings: these are wall-clock
-/// allowances for firmware+loader, not assertions on the guest.
+/// TCG needs extra time for firmware and GRUB disk reads. Scale the default deadlines,
+/// leaving explicit overrides alone.
 const TCG_FIRST_MARKER_MULT: u64 = 45;
 const TCG_OVERALL_MULT: u64 = 6;
 
-/// The q35 machine-info fact line prefix (13-02, X64-01's kernel half):
-/// the main9-x64 payload prints one `q35: memory ...` line per mb2
-/// memory-map range it parsed.  The gate asserts >= 1 such line strictly
-/// after the banner's byte offset — the ordered-presence shape the
-/// virtlowecam profile uses for its ecam marker.  Presence, never
-/// timings; the negative panic scan above stays on.
+/// Require a memory fact after the banner to prove the q35 payload parsed the boot data.
 const BOOT_Q35_MEMORY_MARKER: &str = "q35: memory";
 
-/// The q35 discovery markers (13-04, X64-03): after the memory facts,
-/// print_machine_info walks the ACPI tables and pci.rs programs the MCH
-/// PCIEXBAR from the checksummed MCFG before the recursive bridge walk.
-/// The gate asserts the MCFG parse line, the pciexbar old->new audit
-/// line, and the virtio-net device-found line, strictly after the facts
-/// stage — presence, never timings; the negative panic scan stays on.
-/// The exact expected BASES are keyed off the config NAME (Task 3's
-/// moved-window proof), exactly like the aarch64 ecam markers.
+/// The ACPI window, PCIEXBAR audit and device scan must follow the memory facts.
 const Q35_MCFG_MARKER: &str = "q35: mcfg";
 const Q35_PCIEXBAR_MARKER: &str = "pciexbar: ";
 
-/// The q35net bind + trigger markers (13-05, X64-04): the negotiation
-/// audit pair and the devether `#l0:` bind line (the driver half), then
-/// the kernel-side netgate's stage markers and the terminal — asserted
-/// IN ORDER past the discovery stage's anchor; the pcap assertion at
-/// finish() proves the frames host-side.  `netgate: FAIL` (the kernel's
-/// fail-closed reconcile) fails the stage loop fast from any stage.
+/// Require virtio negotiation and the #l0 bind before the kernel's network triggers.
 const Q35_BIND_FEATURES_MARKER: &str = "virtio-net: features offered";
 const Q35_BIND_L0_MARKER: &str = "#l0: virtio:";
 const Q35_NETGATE_PINGPONG_MARKER: &str = "netgate: ping-pong done";
@@ -1123,16 +1074,8 @@ const Q35_NETGATE_TXBULK_MARKER: &str = "netgate: tx-bulk done";
 const Q35_NET_DONE_MARKER: &str = "X64-NET-DONE";
 const Q35_NETGATE_FAIL_MARKER: &str = "netgate: FAIL";
 
-/// The q35churn churn-gate markers (17-02, FLUSH-02's D-06 tier (a)):
-/// the kernel driver's per-sample heap lines (tag start/one/base/end),
-/// the slope line (every number the finish()-time post-pass re-derives
-/// the verdict from — parsed from the kernel's own markers, never a
-/// second hardcoded constant), the fail-closed FAIL (fast-fails the
-/// stage loop from any stage, the netgate precedent), the terminal
-/// DONE carrying the iteration + generation counts the post-pass
-/// counts the staged binaries' own ring-3 prints against, and those
-/// prints themselves (churnmark's per-exec ready line, churnsem's
-/// per-generation contender line).
+/// Recompute heap growth from the driver's samples and check process and generation
+/// counts against DONE. A FAIL line aborts any stage.
 const Q35_CHURN_HEAP_MARKER: &str = "churngate: heap ";
 const Q35_CHURN_SLOPE_MARKER: &str = "churngate: slope ";
 const Q35_CHURN_DONE_MARKER: &str = "churngate: DONE iterations=";
@@ -1140,67 +1083,27 @@ const Q35_CHURN_FAIL_MARKER: &str = "churngate: FAIL";
 const Q35_CHURN_MARK_MARKER: &str = "churnmark: ready";
 const Q35_CHURN_SEMGEN_MARKER: &str = "churngate: semgen";
 
-/// The q35auth substrate markers (18-01, AUTH-02/D-05+D-07): the
-/// once-per-boot armed-source line (main's registration print — D-05's
-/// CPUID-gated source selection, the 13-03 dual-mode precedent applied
-/// to entropy; KVM -cpu host arms the RDRAND family, TCG's qemu64 the
-/// two-sample TSC fold), the staged driver's OWN distinctness evidence
-/// from ring 3 (randread as the substrate image's /amd64/init: two
-/// 64-byte /dev/random reads, full-length and pairwise distinct — the
-/// whole statistical battery D-07 declined), and the terminal DONE /
-/// fail-fast FAIL family (the churngate: FAIL precedent).  The
-/// finish()-time venue assert matches the armed label against the
-/// RESOLVED accel (flag > R9_ACCEL > TOML, the emission's own chain):
-/// an rdrand label on a TCG leg, a jitter label on KVM, or a missing
-/// line fails the run — a silent downgrade to the deterministic-seed
-/// era can never pass unnoticed (T-18-02).
+/// q35auth checks the selected entropy source as well as the guest's random reads. The
+/// expected source depends on the effective accelerator.
 const RANDOM_SOURCE_RDRAND_MARKER: &str = "random: source=rdrand";
 const RANDOM_SOURCE_JITTER_MARKER: &str = "random: source=jitter";
 const RANDOM_READS_MARKER: &str = "random: READS-OK";
 const SUBSTRATE_DONE_MARKER: &str = "substrate: DONE";
 const SUBSTRATE_FAIL_MARKER: &str = "substrate: FAIL";
 
-/// The q35auth devcap markers (18-02, AUTH-03/D-06+D-07): the staged
-/// driver's `#¤` legs over a PRECOMPUTED fixture pair (from=glenda,
-/// to=norbert — the cap string and its HMAC-SHA1 fixed at
-/// implementation time, cross-pinned host-side by
-/// devcap_tests::devcap_boot_fixture_hash_matches_the_module).
-/// POST-OK: the hostowner posts the 20 hash bytes to #¤/caphash.
-/// USE-OK: the capuse present consumes and #c/user reads `norbert` —
-/// the first r9 kernel uid mutation, read back live from ring 3.
-/// ONESHOT-REJECT: the SAME cap presented again errors the donor's
-/// formatted `invalid capability` (remcap consumed it — the one-shot
-/// rule).  HOSTOWNER-GATE: the mutated user is no longer eve; the
-/// caphash open Eperms (the eve gate holds AFTER the mutation).  All
-/// four are the driver's OWN prints (the D-09 discipline); a cap-leg
-/// failure prints the SUBSTRATE_FAIL family (the shared fail-fast).
+/// The substrate probe posts and consumes a capability, checks that reuse fails, then
+/// checks access to caphash after the user change.
 const CAP_POST_MARKER: &str = "cap: POST-OK";
 const CAP_USE_MARKER: &str = "cap: USE-OK";
 const CAP_ONESHOT_MARKER: &str = "cap: ONESHOT-REJECT";
 const CAP_HOSTOWNER_MARKER: &str = "cap: HOSTOWNER-GATE";
 
-/// The hostowner-write REFUSAL marker (18-06, AUTH-03/CR-01): after the
-/// HOSTOWNER-GATE leg the mutated (non-eve) user writes its own name to
-/// #c/hostowner — the eve-base rewrite the old ungated write arm
-/// accepted (the CR-01 bypass: re-gain eve, reopen #¤/caphash).  The
-/// donor hostownerwrite's iseve gate now REFUSES the write (Eperm
-/// class); the refusal is the marker, a successful write is the
-/// substrate fail-fast family (the bypass itself).
+/// After the user change, writing the new name to #c/hostowner must fail too; otherwise
+/// the user could regain access to caphash.
 const CAP_HOSTOWNER_REFUSED_MARKER: &str = "cap: HOSTOWNER-REFUSED";
 
-/// The q35exec staged-exec markers (14-05, XEXEC-02's leg-1 gate):
-/// after the Phase-13 discovery stages, the kernel's module/paqfs notes
-/// (the mb2 tag-3 module found + the paqfs root mounted through
-/// port::devroot::mount_initrd), the exec-entry note (the handoff
-/// print, before the first ring-3 instruction), then the MARKER
-/// BINARY'S OWN WRITE-syscall output — the notify handler's got-note
-/// line and the interrupted marker, both produced from ring 3 through
-/// the real EL/SYSCALL path (D-09: the gate's proof is the binary's
-/// own prints, never a kernel print on its behalf) — and the all-exited
-/// park marker.  The binary is smokesleep staged at /amd64/init: it
-/// exercises the ABI's note-delivery convention (notify handler
-/// receiving its Ureg* through the bp path, alarm/sleep interplay,
-/// noted(NCONT)) — D-08's staged leg 1.
+/// q35exec must reach ring 3 through the staged module and paqfs before the guest can
+/// report note delivery.
 const Q35_MODULE_MARKER: &str = "q35: module";
 const Q35_PAQFS_MARKER: &str = "q35: paqfs";
 const Q35_EXEC_ENTRY_MARKER: &str = "exec: entering ring 3 pc=0x";
@@ -1208,45 +1111,19 @@ const Q35_SMOKESLEEP_GOT_MARKER: &str = "smokesleep: got note";
 // BOOT_SMOKESLEEP_MARKER ("smokesleep: interrupted") carries over as
 // the marker's terminal print; BOOT_ALL_EXITED_MARKER as the park.
 
-/// The q35shell boot-chain markers (14-06, XEXEC-03's leg-2 gate):
-/// after the q35exec stages (module/paqfs notes + the exec-entry note —
-/// the same anchors), pid 1 is the real Harvey boot(8) at /boot/boot,
-/// and the chain's OWN prints from ring 3 are the evidence: boot(8)'s
-/// paqfs-server handoff then its 9P version handshake ("paqfs...",
-/// "version..."), init's rc handoff ("init: starting /bin/rc"), then
-/// the interactive rc prompt ("% " — the same literal the aarch64 Net
-/// gate asserts; rc/lib/rcmain sets it, staged verbatim by the bake).
-/// Presence and order, never timings; the negative panic scan stays on
-/// with the real-chain fauth exemption (syscall 10 — the Net-profile
-/// precedent: boot's nsinit fauth and settime's mount path print it on
-/// every real-chain boot).
+/// The shell gate follows boot(8)'s paqfs handoff and 9P negotiation through init's rc
+/// handoff to the interactive prompt.
 const Q35_BOOT_VERSION_MARKER: &str = "version...";
 const Q35_CHAIN_INIT_MARKER: &str = "init: starting /bin/rc";
 // BOOT_PAQFS_MARKER ("paqfs...") and NET_PROMPT_MARKER ("% ") carry
 // over from the aarch64 Net gate — the same literals on the same wire.
 
-/// The q35cpu bootconf-tracer markers (19-01, CPU-02; re-keyed 19-08
-/// for 19-07's REAL §15 cpurc): the kernel's cmdline-merge print
-/// (`devenv: bootconf` — main's exec prologue naming the cmdline-sourced
-/// env pairs) and the cpurc ladder's own verdict markers —
-/// `cpurc: PAIR-OK` (the D-02 pairing leg, the first rung) and
-/// `cpurc: DONE` (the full ladder green: pairing -> ether -> keyfs ->
-/// authsrv listen -> factotum -> tcp17010 listen).  The 19-03 fixture
-/// legs (SHEBANG-OK/REMOVE-OK/cpurc: RAN) are RETIRED with the fixture
-/// body: their proof is load-bearing at the tcp17010 service point on
-/// the composed drawterm gate (every per-connection exec of the service
-/// file rides the same kernel #! pre-pass).  The 19-01 negative space
-/// (`init: starting /bin/rc` absent) is retired too: the real cpurc
-/// RUNS TO COMPLETION and exits, so init's post-cpustart terminal
-/// handoff printing `init: starting /bin/rc` (exactly once, after
-/// DONE) is the EXPECTED shape now — the failure-loop symptom it used
-/// to catch cannot be distinguished from it at line level, and the
-/// DONE marker already proves cpustart consumed the bootconf pair.
+/// q35cpu needs both the kernel's bootconf merge and cpurc's pairing and completion
+/// markers. A later rc prompt is normal after cpurc exits.
 const Q35_BOOTCONF_MARKER: &str = "devenv: bootconf";
 const Q35_CPURC_MARKER: &str = "cpurc: DONE";
 const Q35_CPURC_LADDER_MARKER: &str = "cpurc: PAIR-OK";
-/// The ladder's failure vocabulary (each leg prints `cpurc: FAIL <leg>`
-/// and skips every later rung): prohibited whole-capture.
+/// Reject any failure marker in the CPU capture, including failures outside cpurc.
 const Q35_CPU_FAIL_WORD: &str = "FAIL";
 
 /// Panic-profile markers: a config with dev = ["panic"] boots
@@ -1312,16 +1189,7 @@ const BOOT_STACKSMOKE_MARKER: &str = "stacksmoke: depth 64 ok";
 /// shape, presence-only).
 const BOOT_SMOKESLEEP_MARKER: &str = "smokesleep: interrupted";
 
-/// The virtchurn churn-gate markers (20-09, D-08's arm64 churn gate):
-/// the aarch64 mirror of the q35churn set.  The kernel driver
-/// (aarch64/src/platform/virt/churngate.rs) and the staged churnmark/
-/// churnsem binaries print the x86_64 vocabulary verbatim, so the
-/// strings equal the Q35_CHURN_* ones; the separate names keep each
-/// profile's assertion set self-describing.  The per-sample heap lines
-/// (tag start/one/base/end), the slope line the finish()-time post-pass
-/// re-derives from, the fail-closed FAIL (fast-fails the stage loop),
-/// the terminal DONE with the iteration + generation counts, and the
-/// staged binaries' own EL0 prints the post-pass counts against them.
+/// The aarch64 churn driver uses the same sample and completion format as q35churn.
 const VIRT_CHURN_HEAP_MARKER: &str = "churngate: heap ";
 const VIRT_CHURN_SLOPE_MARKER: &str = "churngate: slope ";
 const VIRT_CHURN_DONE_MARKER: &str = "churngate: DONE iterations=";
@@ -1329,93 +1197,54 @@ const VIRT_CHURN_FAIL_MARKER: &str = "churngate: FAIL";
 const VIRT_CHURN_MARK_MARKER: &str = "churnmark: ready";
 const VIRT_CHURN_SEMGEN_MARKER: &str = "churngate: semgen";
 
-/// PCI discovery contract (07-02, NETDRV-01): on every aarch64 virt boot
-/// the kernel prints the DTB-decoded ECAM window, the found virtio-net
-/// device, and the decoded INTx route.  finish() asserts presence, with
-/// the expected ECAM base keyed off the config NAME — virtlowecam boots
-/// the moved-window machine (`highmem-ecam=off`), so its DTB decodes to a
-/// DIFFERENT base; that divergence is the perturbation proof.  The hex
-/// constants live here, in test expectations — never in kernel code.
+/// The virt PCI gate distinguishes the standard and low ECAM windows and checks the NIC's
+/// interrupt route.
 const PCI_NET_DEVICE_MARKER: &str = "pci: virtio-net 1af4:1041";
 const PCI_NET_ROUTE_MARKER: &str = "pci: inta -> spi 4 intid 36";
 const PCI_ECAM_BASE_STANDARD: &str = "pci: ecam base 0x4010000000";
 const PCI_ECAM_BASE_LOWECAM: &str = "pci: ecam base 0x3f000000";
 
-/// The q35 discovery contract (13-04, X64-03): every q35 boot prints the
-/// MCFG-parsed window, the pciexbar old->new audit line, the found
-/// device, and the derived route.  The expected BASES are keyed off the
-/// config NAME — q35lowmcfg boots the moved-MCFG machine
-/// (`-global q35-pcihost.MCFG=0xe0000000`), where the kernel must
-/// follow the table: the MCFG parse print shows the moved base and the
-/// audit line shows SeaBIOS's hardcoded old value (0xb0000001) moving
-/// to it.  A single constant serving both configs would prove nothing —
-/// the virtlowecam ecm pattern, re-keyed.  The device and route markers
-/// are shared: discovery must not degrade under the move.
+/// The q35 gate checks that PCIEXBAR follows the ACPI window even when the machine moves
+/// it.
 const Q35_MCFG_BASE_DEFAULT: &str = "q35: mcfg 0xb0000000";
 const Q35_MCFG_BASE_MOVED: &str = "q35: mcfg 0xe0000000";
 const Q35_PCIEXBAR_NEW_DEFAULT: &str = "-> 0xb0000001";
 const Q35_PCIEXBAR_NEW_MOVED: &str = "-> 0xe0000001";
 const Q35_NET_ROUTE_MARKER: &str = "pci: inta -> gsi 22";
 
-/// Net profile (virtnet, 07-05): the config boots the composed boot
-/// chain (dev = ["exec", "bootchain", "ether"], the assembled bootfs.paq
-/// via the `image:` initrd channel) to the rc `% `
-/// prompt; the harness then types the one-line sweep invocation and the
-/// sweep's markers come back over the socket serial.  The boot-chain
-/// staging matches the packaged smoke's (r9's gates/aarch64/smoke-r9.expect; in
-/// Harvey's build/aarch64/ until the pin bump of 2026-11-23):
-/// banner -> paqfs -> stacksmoke -> the literal "% ".  The sweep's
-/// markers are printed by /lib/net-sweep.rc (07-04): a FAIL line names
-/// its stage and aborts the run immediately (never a 300s hang);
-/// NET-DONE gates completion.
+/// virtnet boots the arm64 bootfs to an rc prompt before running `/lib/net-sweep.rc`.
 const BOOT_PAQFS_MARKER: &str = "paqfs...";
 const NET_PROMPT_MARKER: &str = "% ";
 const NET_SWEEP_DONE_MARKER: &str = "netsweep: NET-DONE";
 const NET_SWEEP_FAIL_MARKER: &str = "netsweep: FAIL";
 
-/// NetIP profile (virtip, 08-04): the config boots the REAL Harvey boot
-/// chain (dev = ["exec", "bootchain", "ether", "ip"] — the devip `#I`
-/// device is live) to the rc `% ` prompt; the harness then types the
-/// loopback sweep invocation and the sweep's `netip:` markers come back
-/// over the socket serial.  The devip kernel markers assert the wiring:
-/// the `#I0` attach print and the medium-bound print.  The sweep's
-/// markers are printed by /lib/netip-loopback.rc: a FAIL line names its
-/// stage and aborts the run immediately (never a budget hang); the
-/// ping/udp legs' ok lines and NETIP-DONE gate completion.
+/// virtip adds devip to the boot chain. The selected sweep determines which medium must
+/// bind and which packets the host verifies.
 const DEVIP_ATTACH_MARKER: &str = "#I0: devip attached";
 const DEVIP_MEDIUM_MARKER: &str = "devip: medium loopback bound";
 const NETIP_SWEEP_DONE_MARKER: &str = "netip: NETIP-DONE";
 const NETIP_SWEEP_FAIL_MARKER: &str = "netip: FAIL";
 const NETIP_PING_OK_MARKER: &str = "netip: ping ok";
 const NETIP_UDP_OK_MARKER: &str = "netip: udp echo ok";
-/// The 08-05 tcp mode's leg markers (the tcp/7 echo + the P-M
-/// stats-honesty assertion), printed by /lib/netip-tcp.rc.
+/// TCP echo and counter checks from `/lib/netip-tcp.rc`.
 const NETIP_TCP_OK_MARKER: &str = "netip: tcp echo ok";
 const NETIP_TCP_STATS_OK_MARKER: &str = "netip: tcp stats ok";
 /// The D-13 netlog-activity marker: the ctl acceptance print for the
 /// fixture's `set tcp udp icmp` write (clean gate traffic legitimately
 /// produces no netlog packet lines — the marker proves the path live).
 const NETIP_NETLOG_MARKER: &str = "netlog: flags set";
-/// The 08-06 static mode's markers: the ether medium's bind (the device
-/// is #l0's published NIC), the fixture's leg markers, and the D-10 venue
-/// label (slirp-green is never L2-truth — the label rides the gate log).
+/// Static addressing needs the #l0 bind and ARP view. Slirp cannot prove physical link
+/// behavior.
 const DEVIP_MEDIUM_ETHER_MARKER: &str = "devip: medium ether bound #l0";
 const NETIP_STATIC_OK_MARKER: &str = "netip: static ok";
 const NETIP_ARP_OK_MARKER: &str = "netip: arp view ok";
 const NETIP_NOT_L2_MARKER: &str = "netip: NOT-L2-TRUTH slirp venue";
-/// The 08-07 dhcp mode's marker (NETIP-05), printed by
-/// /lib/netip-dhcp.rc after the real ipconfig's DORA configures the guest.
+/// The DHCP fixture reports success after ipconfig configures the lease.
 const NETIP_DHCP_OK_MARKER: &str = "netip: dhcp ok";
-/// The 08-07 v6 mode's marker (NETIP-06), printed by /lib/netip-v6.rc
-/// after the unmodified ipconfig's static v6 configuration + ping -6 leg.
+/// The IPv6 fixture reports success after static configuration.
 const NETIP_V6_OK_MARKER: &str = "netip: v6 ok";
-/// The 08-08 aan mode's markers (NETIP-07, D-14), printed by
-/// /lib/netip-aan.rc: the two round-trip markers (the remote rc's
-/// responses echoed to the console — BOTH are asserted because the
-/// resume-after-drop is the whole point), the ok marker after the
-/// scripted drop + resume completes, and the forbidden client exit
-/// string (aan's "connection refused" → threadexitsall — the listener
-/// surviving the drop is the gate's design).
+/// Require round trips on both sides of the forced drop. A dead server invalidates the
+/// resume check.
 const NETIP_AAN_RT1_MARKER: &str = "netip: aan roundtrip 1";
 const NETIP_AAN_RT2_MARKER: &str = "netip: aan roundtrip 2";
 const NETIP_AAN_OK_MARKER: &str = "netip: aan ok";
@@ -1424,36 +1253,16 @@ const NETIP_AAN_OK_MARKER: &str = "netip: aan ok";
 /// a silent no-op drop can't masquerade as a resume.
 const NETIP_AAN_DROP_MARKER: &str = "netip: aan drop ok";
 const NETIP_AAN_DIED_LINE: &str = "server died";
-/// The 08-08 soak mode's markers (NETIP-08 machinery, D-15), printed by
-/// /lib/netip-soak.rc: the tcpblast payload's own completion line plus
-/// the fixture's ok marker and the D-10/D-15 venue label.
+/// Require both tcpblast completion and the soak script's verdict.
 const NETIP_SOAK_OK_MARKER: &str = "netip: soak ok";
 const TCPBLAST_DONE_MARKER: &str = "tcpblast: done";
-/// The probe-pinned slirp ND verdict (08-07's Task-2 probe — the gate
-/// asserts the NA reply iff the probe observed slirp answering NS for
-/// its v6 gateway address; the SUMMARY records the probe).  Finalized
-/// from the recorded probe, never assumed.
+/// Slirp answers neighbor solicitations for its IPv6 gateway, so require the
+/// advertisement in the capture.
 const NETIP_V6_SLIRP_NA: bool = true;
 
-/// Always-on negative scan: any panic/Unhandled-interrupt line in
-/// the capture fails the run — every profile EXCEPT the deliberate-panic
-/// one (whose expected flow prints exactly that dump).  Case-insensitive,
-/// matching `grep -ciE 'panic|Unhandled interrupt'`.  The
-/// notes-era failures join: `note-timeout` (a note was never
-/// delivered) and `unimplemented` (a syscall outside the implemented set
-/// was called — a traced-set miss surfaces here; trace
-/// and implement the gap, never silence it).  The stray-IRQ line's
-/// lowercase shape joins as a hit pattern (Pitfall N10): once 07-06 arms
-/// the NIC's IRQ source, any `unhandled IRQ <n>` line is a bind-ordering
-/// bug, not a cosmetic — none of the pre-net profiles emit it today.
-///
-/// Profile-aware: every profile that rides the REAL Harvey boot chain
-/// (net, netip, q35shell, q35churnshell, q35cpu) boots through boot(8)'s
-/// auth handshake, which calls fauth — syscall 10 is loud-None by design
-/// (D-02), printing `syscall 10 unimplemented` on every real-chain boot.
-/// For those profiles exactly that ONE line is exempt; any OTHER
-/// unimplemented-syscall line (a traced-set miss) still fails the run,
-/// and every other pattern applies unchanged.
+/// Scan case-insensitively for panics, stray interrupts, note timeouts and unimplemented
+/// calls. Boot-chain profiles allow lines containing the fauth diagnostic (`syscall 10
+/// unimplemented`); the deliberate panic profile skips the scan.
 fn negative_scan_hit_for(capture: &[u8], exempt_boot_fauth: bool) -> Option<&'static str> {
     let lower: Vec<u8> = capture.iter().map(|b| b.to_ascii_lowercase()).collect();
     if contains_marker(&lower, b"panic") {
@@ -1508,21 +1317,8 @@ fn net_sweep_mode() -> Result<String> {
     }
 }
 
-/// The netip sweep's mode: R9_NETIP_SWEEP selects the leg set —
-/// `loopback` (the 08-04 ping + udp echo legs), `tcp` (the 08-05 tcp/7
-/// echo + stats-honesty legs), `static` (the 08-06 NETIP-04 static
-/// ipconfig gate on the ether leg, on slirp — labeled not-L2-truth),
-/// `dhcp` (the 08-07 NETIP-05 gate: the REAL ipconfig dhcpclient's DORA
-/// over /net/udp broadcast fidelity, same venue label), `v6` (the
-/// 08-07 NETIP-06 gate: the devip ip6 surface — icmpv6 full-packet bridge
-/// + ipifc add6/ra6/try — static v6 config via unmodified ipconfig, the
-/// NS/NA exchange + the guest's ICMPv6 echo leg pcap-proven), or `aan`
-/// (the 08-08 NETIP-07 gate: the aan drop-and-resume over tcp loopback —
-/// D-14, NIC-free), or `soak` (the 08-08 NETIP-08 machinery gate: the
-/// tcpblast bidirectional soak against the host echo endpoint on slirp,
-/// pcap + guest-counter reconciled, labeled not-L2-truth).
-/// A typo'd value is a harness bug, not a gate failure — validated before
-/// qemu spawns, never after a wasted boot.
+/// Select the virtip guest script and its matching serial and packet checks. Reject
+/// unknown modes before boot.
 fn netip_sweep_mode() -> Result<String> {
     let mode = env::var("R9_NETIP_SWEEP").unwrap_or_else(|_| "loopback".to_string());
     match mode.as_str() {
@@ -1568,12 +1364,8 @@ fn marker_position(capture: &[u8], marker: &[u8]) -> Option<usize> {
     capture.windows(marker.len()).position(|w| w == marker)
 }
 
-/// The byte offset just past the LAST line starting with `marker`
-/// (including its terminator) — a POSITIONAL anchor.  The X64 discovery
-/// stage (13-04) anchors here, not at capture length: the kernel prints
-/// the whole facts+discovery block in one serial burst, so a
-/// satisfaction-time anchor would skip past the discovery lines that
-/// arrived in the same socket read.
+/// Return the offset after the last matching line. A single socket read can include both
+/// the memory facts and the next stage's PCI markers.
 fn last_marker_line_end(capture: &[u8], marker: &str) -> Option<usize> {
     let mut off = 0usize;
     let mut found = None;
@@ -1630,52 +1422,27 @@ enum BootStage {
     /// >= 1 sched-switch preemption line before awaiting all-exited.
     MultiMarkers,
     AllExited,
-    /// The net profile: after the banner, wait for the real Harvey boot
-    /// chain's markers (paqfs + stacksmoke), then the rc prompt.
+    /// Wait for paqfs and stacksmoke before looking for the rc prompt.
     NetBoot,
     NetPrompt,
     /// The sweep line has been typed; await the sweep's markers (fast-fail
     /// on a `netsweep: FAIL` line, complete on `netsweep: NET-DONE`).
     NetSweep,
-    /// The x86_64 facts stage (13-02): banner observed, now await >= 1
-    /// `q35: memory` fact line strictly after the banner's byte offset —
-    /// the mb2 parse's on-serial evidence.
+    /// Require a q35 memory fact after the banner.
     Q35Facts,
-    /// The x86_64 discovery stage (13-04): facts observed, now await the
-    /// ACPI MCFG parse line, the pciexbar audit line, and the virtio-net
-    /// device-found line, all strictly after the facts stage's anchor —
-    /// X64-03's on-serial evidence.
+    /// Require MCFG, PCIEXBAR and NIC discovery after the memory facts.
     Q35PciDiscovery,
-    /// The q35net bind stage (13-05): discovery observed, now await the
-    /// virtio-net negotiation audit pair and the devether `#l0:` bind
-    /// line — X64-04's driver-half evidence, strictly after the
-    /// discovery stage's anchor.
+    /// Require the virtio feature audit and #l0 bind after discovery.
     X64Bind,
-    /// The q35net trigger stages (13-05): the kernel-side netgate's
-    /// `ping-pong done` then `tx-bulk done` then the terminal
-    /// X64-NET-DONE marker, in order (a `netgate: FAIL` line fails fast
-    /// from any of them).
+    /// Check the kernel network triggers in order before accepting completion.
     X64PingPong,
     X64TxBulk,
     X64NetDone,
-    /// The q35churn terminal stage (17-02): the module/paqfs notes
-    /// observed, now await the churn driver's terminal
-    /// `churngate: DONE iterations=<n> semgens=<k>` marker (a
-    /// `churngate: FAIL` line fails fast from any stage; the heap
-    /// sample lines and the staged binaries' prints ride unordered
-    /// between — the finish()-time post-pass owns them).
+    /// Wait for q35churn's complete DONE line so the post-pass can read its counts.
     Q35ChurnDone,
-    /// The virtchurn terminal stage (20-09, the aarch64 mirror of
-    /// Q35ChurnDone): the banner observed, now await the aarch64 churn
-    /// driver's terminal `churngate: DONE iterations=<n> semgens=<k>`
-    /// marker (a `churngate: FAIL` line fails fast from any stage; the
-    /// heap samples and the staged binaries' prints ride unordered
-    /// between — the finish()-time post-pass owns them).
+    /// The aarch64 churn driver runs in kernel context, without a user entry marker.
     VirtChurnDone,
-    /// The q35exec module stage (14-05): discovery observed, now await
-    /// the kernel's module-found and paqfs-mount notes (the mb2 tag-3
-    /// delivery + the devroot mount), strictly after the discovery
-    /// stage's anchor.
+    /// Check module discovery and the paqfs mount before user entry.
     Q35ModulePaqfs,
     /// The q35exec entry stage: paqfs mounted, now await the exec-entry
     /// note — the handoff print naming the seeded pc/sp, before the
@@ -1686,34 +1453,18 @@ enum BootStage {
     /// interrupted marker (WRITE syscalls through the real EL/SYSCALL
     /// path, D-09's point).
     Q35MarkerPrints,
-    /// The q35auth substrate stage (18-01): the exec-entry note
-    /// observed, now await the staged driver's OWN prints from ring 3
-    /// — the /dev/random distinctness evidence then the terminal DONE
-    /// (any failure prints `substrate: FAIL`, which fails fast from
-    /// any stage; the finish()-time venue assert owns the
-    /// armed-source line pair).
+    /// Wait for the substrate probe's random-read and completion markers after user
+    /// entry.
     Q35SubstratePrints,
-    /// The q35shell chain-boot stage (14-06): the exec-entry note
-    /// observed, now await boot(8)'s OWN prints from ring 3 — the
-    /// paqfs-server handoff and the 9P version handshake — strictly
-    /// after the entry stage's anchor.
+    /// Check boot(8)'s paqfs handoff and 9P handshake after user entry.
     Q35ChainBoot,
     /// The q35shell init stage: boot(8)'s prints observed, now await
     /// init's rc-handoff line.
     Q35ChainInit,
-    /// The q35shell prompt stage: init observed, now await the
-    /// interactive rc prompt — the gate's terminal marker (the chain
-    /// stays running; the interactive expect sweep is 14-07's
-    /// Harvey-side gate).
+    /// Stop at the interactive rc prompt. The composed gates drive the shell.
     Q35ChainPrompt,
-    /// The q35cpu cpurc stage (19-01, extended 19-03): boot(8)'s
-    /// prints observed, now await the cpurc SCRIPT's markers from ring
-    /// 3 — `cpurc: RAN` (the init -c path's evidence, itself a #! exec
-    /// since 19-03) plus the two legs' OK markers (SHEBANG-OK,
-    /// REMOVE-OK; the bootconf seed line printed far earlier,
-    /// whole-capture-asserted at finish; an `init: starting /bin/rc`
-    /// line here is the failure-loop symptom, and any FAIL word is a
-    /// failed leg — both fail the gate).
+    /// Wait for cpurc completion and reject failures even if the shell prompt arrives in
+    /// the same read.
     Q35CpuRc,
 }
 
@@ -1829,74 +1580,25 @@ enum BootProfile {
     Exec,
     Multi,
     Notes,
-    /// The virtnet net gate: the real Harvey boot chain to the rc prompt,
-    /// the typed sweep invocation, and the finish()-time pcap assertion.
+    /// virtnet: run the rc sweep and reconcile serial counters with the packet capture.
     Net,
-    /// The virtip netip gate (08-04): the real Harvey boot chain with the
-    /// devip `#I` device live, the typed loopback sweep, and the
-    /// finish()-time marker assertions (devip attach/bound markers, the
-    /// sweep's ping/udp ok lines, NETIP-DONE).  No pcap assertion —
-    /// loopback traffic never touches the wire (that is the point).
+    /// virtip: run the selected devip sweep and check its mode-specific evidence.
     Netip,
-    /// The x86_64 channel gate (13-01 opened it; 13-02 grew it to the
-    /// kernel half; 13-03 completed it to the timer half): SeaBIOS ->
-    /// GRUB2 -> mb2 kernel, banner marker, >= 1 `q35: memory` mb2-fact
-    /// line strictly after the banner, >= 3 tick lines strictly after
-    /// the facts, then the typed echo probe reappearing — X64-01's full
-    /// Phase-3-style platform-gate shape, order-anchored at every stage.
+    /// q35: check discovery, timer interrupts and serial echo.
     X64,
-    /// The q35net net gate (13-05, X64-04 + X64-02's load proof): the
-    /// X64 discovery stages, then the bind markers (negotiation audit,
-    /// `#l0:`), the kernel-side netgate's ping-pong/tx-bulk stage
-    /// markers, and the terminal X64-NET-DONE — with the finish()-time
-    /// pcap assertion over this run's filter-dump capture (>= N
-    /// requests parsed-from-the-marker, >= 1 gateway reply, 60-byte
-    /// frames sourced from the guest MAC).
+    /// q35net: check NIC binding, kernel triggers and the host packet capture.
     X64Net,
-    /// The q35exec staged-exec gate (14-05, XEXEC-02's leg 1): the X64
-    /// discovery stages, then the kernel's module/paqfs notes, the
-    /// exec-entry note, the marker binary's OWN WRITE-syscall prints
-    /// from ring 3 (D-09), and the all-exited park.
+    /// q35exec: check staged execution and note delivery in ring 3.
     X64Exec,
-    /// The q35shell boot-chain gate (14-06, XEXEC-03's r9-side leg): the
-    /// X64 discovery + bind stages, the module/paqfs notes, the
-    /// exec-entry note, then the real Harvey boot(8)→init→rc chain's
-    /// own prints through to the interactive `% ` prompt.
+    /// q35shell and q35churnshell: follow boot(8) through init to the rc prompt.
     X64Shell,
-    /// The q35churn churn gate (17-02, FLUSH-02's D-06 tier (a)): the
-    /// X64 discovery stages, the module/paqfs notes, then the
-    /// kernel-context churn driver's terminal `churngate: DONE` — with
-    /// the finish()-time post-pass asserting the heap bound from the
-    /// kernel's own markers (the four tagged heap samples, the slope
-    /// line, the DONE counts vs the staged binaries' own prints, and
-    /// zero `churngate: FAIL` — the fast-fail arm already aborts on
-    /// the first).
+    /// q35churn: check fork/exec activity, contention and the heap growth bound.
     X64Churn,
-    /// The virtchurn churn gate (20-09, D-08's arm64 churn gate): the
-    /// banner, then the aarch64 kernel-context churn driver's terminal
-    /// `churngate: DONE` — with the finish()-time post-pass (the
-    /// q35churn one, shared) asserting the heap bound from the kernel's
-    /// own markers, the DONE counts vs the staged binaries' own prints,
-    /// and zero `churngate: FAIL`.
+    /// virtchurn: apply the same heap and activity checks on aarch64.
     VirtChurn,
-    /// The q35cpu bootconf-tracer gate (19-01 CPU-02, extended 19-03):
-    /// the X64 discovery + module/paqfs stages, boot(8)'s chain prints,
-    /// then the cpurc SCRIPT's own `cpurc: RAN` + the two 19-03 ring-3
-    /// legs' OK markers from ring 3 — with the finish()-time post-pass
-    /// asserting the kernel's bootconf-merge line (`devenv: bootconf`),
-    /// ZERO `init: starting /bin/rc` lines (the failure-loop symptom),
-    /// both leg markers present, and ZERO `FAIL` words (the gate greps
-    /// both directions).
+    /// q35cpu: verify bootconf propagation and cpurc completion.
     X64Cpu,
-    /// The q35auth substrate gate (18-01, AUTH-02/D-05+D-07): the X64
-    /// discovery stages, the module/paqfs notes, the exec-entry note,
-    /// then the staged driver's OWN prints from ring 3 (`random:
-    /// READS-OK` + `substrate: DONE`) — with the finish()-time venue
-    /// assert matching the armed-source line pair (`random:
-    /// source=rdrand` / `random: source=jitter`) against the RESOLVED
-    /// accel leg and re-asserting the markers whole-capture plus zero
-    /// `substrate: FAIL` (the fast-fail arm already aborts on the
-    /// first).
+    /// q35auth: check entropy selection, random reads and capability enforcement.
     X64Substrate,
 }
 
@@ -1958,13 +1660,8 @@ impl BootTestStep {
             return Err("boot-test currently supports aarch64 and x86_64 only".into());
         }
 
-        // The cross-repo ureg.h drift gate runs before qemu
-        // spawns — a drifted (or absent) Harvey checkout fails every
-        // boot-test profile on BOTH arches (aarch64 pins
-        // arm64/include/ureg.h, x86_64 pins amd64/include/ureg.h —
-        // an ABI mismatch is a build failure, not a runtime mystery).
-        // Bare `cargo xtask build` instead tolerates a missing
-        // checkout — the const asserts still guard there.
+        // Check the selected architecture's pinned sys/bootstrap Ureg layout before
+        // spawning QEMU.
         uregcheck::check_for_boot_test(self.arch)?;
 
         // The virtnet profile's sweep mode is validated BEFORE qemu
@@ -1973,7 +1670,6 @@ impl BootTestStep {
         if self.config_name == "virtnet" {
             net_sweep_mode()?;
         }
-        // Same discipline for the virtip profile (R9_NETIP_SWEEP, 08-04).
         if self.config_name == "virtip" {
             let mode = netip_sweep_mode()?;
             // The slirp-leg modes' pcap assertions derive their addresses
@@ -1987,9 +1683,8 @@ impl BootTestStep {
                 pcap::netaddr_slirp_v6().map_err(|e| format!("netip v6 gate: {e}"))?;
             }
             if mode == "soak" {
-                // 08-08 (NETIP-08 machinery): the soak needs the v4 seam
-                // (the dial target) + the blastport (the host endpoint's
-                // bind) + the round count — all validated pre-spawn.
+                // Check both the guest's dial address and the host listener port before
+                // boot.
                 pcap::netaddr_slirp().map_err(|e| format!("netip soak gate: {e}"))?;
                 pcap::netaddr_blastport().map_err(|e| format!("netip soak gate: {e}"))?;
                 soak_rounds()?;
@@ -2060,9 +1755,7 @@ impl BootTestStep {
         // invariant independent of qemu internals).
         let _ = std::fs::remove_file(&pcap_abs);
 
-        // 08-08 (NETIP-08 machinery): the soak mode's host echo endpoint
-        // spawns BEFORE qemu — the guest never dials a closed port; it
-        // joins after the run (one teardown site covers pass/fail/timeout).
+        // Bind first so even a fast guest can connect.
         let host_echo = if self.config_name == "virtip" && netip_sweep_mode()? == "soak" {
             let port = pcap::netaddr_blastport().map_err(|e| format!("netip soak gate: {e}"))?;
             Some(HostEcho::spawn(port)?)
@@ -2075,13 +1768,8 @@ impl BootTestStep {
         // via the same apply path QemuStep uses.
         let mut cmd = Command::new(self.arch.qemu_system());
         apply_to_qemu_step_with_overrides(&mut cmd, &config, &overrides, self.arch);
-        // D-09/D-10: every aarch64 virt boot carries the idle virtio-net NIC
-        // + a fresh per-run pcap capture of its netdev (the gate evidence
-        // channel; no kernel code probes the device this plan).
+        // Each helper checks its platform. Virt always captures; q35 uses its mode table.
         apply_virt_netdev(&mut cmd, &config, &pcap_rel);
-        // D-01a: the q35 leg's idle NIC + pcap ride the same emission
-        // point, from the [qemu] netdev table (data — the generalized
-        // q35 emitter; a no-op for every aarch64 config).
         apply_netdev(&mut cmd, &config, &pcap_rel);
         cmd.arg("-display");
         cmd.arg("none");
@@ -2118,10 +1806,7 @@ impl BootTestStep {
             .spawn()
             .map_err(|e| format!("{}: {}", cmd.get_program().to_string_lossy(), e))?;
 
-        // The accel-aware budget axis (13-03): TCG's firmware+loader are
-        // tens of times slower than KVM's — the resolved accel (the same
-        // chain the qemu emission uses: flag > TOML) scales the gate's
-        // wall-clock allowances.  A missing accel key leaves the defaults.
+        // Use the same accelerator selection for timeouts and QEMU.
         let effective_accel = overrides
             .accel
             .clone()
@@ -2131,10 +1816,8 @@ impl BootTestStep {
 
         let result = self.assert_markers(&mut child, &sock_abs, &log_abs, tcg_budgets);
 
-        // Always reap the guest (by process group) and drop the
-        // socket file.  One teardown site covers the pass, fail, and
-        // timeout paths: assert_markers always returns here.  The soak
-        // mode's host echo endpoint stops+joins here too (08-08).
+        // Reap the process group and release the socket and echo server on every exit
+        // path.
         kill_process_group(&mut child);
         let _ = std::fs::remove_file(&sock_abs);
         if let Some(echo) = host_echo {
@@ -2144,10 +1827,8 @@ impl BootTestStep {
         result
     }
 
-    /// Connect, capture, and assert the ordered markers.  Writes every
-    /// captured byte to the evidence log at target/boot-test-<config>.log.
-    /// `tcg_budgets` scales the wall-clock allowances for TCG's slower
-    /// firmware+loader (13-03; the env overrides still win).
+    /// Log the serial stream and check marker order. Explicit timeouts take precedence
+    /// over accelerator-specific defaults.
     fn assert_markers(
         &self,
         child: &mut process::Child,
@@ -2160,21 +1841,12 @@ impl BootTestStep {
             .and_then(|v| v.parse().ok())
             .unwrap_or({
                 let mut base = BOOT_TEST_TIMEOUT_SECS;
-                // 17-02 (the churn profile's own budget, the 16-08
-                // soak_stage_timeout precedent): the #44 repro shape is
-                // ~1400 fork+exec iterations + contention generations,
-                // and the measured KVM pace is ~0.28 s per exec cycle —
-                // consistent with 16-08's measured KVM syscall pacing
-                // (~2.5 rounds/s for the tcpblast baseline) — so the
-                // whole gate runs ~400 s of wall clock.  The carried
-                // 300 s default would kill it mid-loop; 900 s carries
-                // the loop + the drain with headroom.  Env still wins.
+                // The churn loop can take about 400 seconds under KVM. Allow time for the
+                // final drain too.
                 if self.config_name == "q35churn" {
                     base = 900;
                 }
-                // 20-09: the aarch64 virtchurn gate runs the same loop
-                // shape; it carries the q35churn base (TCG scales it by
-                // TCG_OVERALL_MULT below, like every virt profile).
+                // Use the same base budget for the aarch64 loop, before TCG scaling.
                 if self.arch == Arch::Aarch64 && self.config_name == "virtchurn" {
                     base = 900;
                 }
@@ -2224,14 +1896,9 @@ impl BootTestStep {
         // The X64 facts stage's ordered-presence anchor: the byte offset
         // just past the banner, set when the banner is observed.
         let mut facts_after = 0usize;
-        // The X64 discovery stage's ordered-presence anchor (13-04): the
-        // byte offset at the facts stage's satisfaction, so a discovery
-        // line that rode the wire earlier never counts.
+        // Ignore PCI markers preceding the memory facts.
         let mut pci_after = 0usize;
-        // The X64 ticks stage's ordered-presence anchor (13-03): the
-        // byte offset just past the discovery stage's satisfaction, so a
-        // tick line that rode the wire earlier never counts.  0 on the
-        // aarch64 profiles (the whole capture counts, as before).
+        // Count ticks after q35 discovery, or over the full capture on aarch64.
         let mut ticks_after = 0usize;
 
         // Assertion profile selection: a [config] dev list containing
@@ -2269,97 +1936,36 @@ impl BootTestStep {
         // smokenote pair.
         let multi_profile = self.config_name == "virtmulti";
         let notes_profile = self.config_name == "virtnotes";
-        // The NET profile ("virtnet", the NETDRV-03/04 gate) is also
-        // selected by config name — and its dev list CONTAINS "exec", so
-        // the Banner-stage dispatch must check it FIRST (before the
-        // exec-profile arm) or the exec flow would mis-select.
-        // The NETIP profile ("virtip", 08-04's NETIP-03 loopback gate)
-        // is the same shape — selected by name, checked first.
+        // Dispatch named profiles before generic exec: several include `exec` but expect
+        // different guest markers.
         let net_profile = self.config_name == "virtnet";
         let netip_profile = self.config_name == "virtip";
-        // The Q35NET profile ("q35net", 13-05's X64-04 gate) is the same
-        // shape — selected by config name; its dev list carries "ether"
-        // but no exec (the kernel-side trigger prohibition), so the
-        // Banner-stage dispatch must route it at the X64 facts stages
-        // and the Q35PciDiscovery satisfaction branches into the bind +
-        // netgate stages below.
+        // q35net runs kernel triggers after binding the NIC.
         let q35net_profile = self.arch == Arch::X86_64 && self.config_name == "q35net";
-        // The Q35CHURN profile ("q35churn", 17-02's D-06 tier (a)) is
-        // the same name-selected shape: its dev list is ["exec",
-        // "churn"] — exec is IN the list, so any exec-profile dispatch
-        // must check this FIRST (the virtnet ordering rule), and the
-        // discovery satisfaction branches into the module stage below
-        // (no bind stage — the profile is net-free by design).
+        // q35churn stages a module but skips NIC binding.
         let q35churn_profile = self.arch == Arch::X86_64 && self.config_name == "q35churn";
-        // The VIRTCHURN profile ("virtchurn", 20-09's D-08 arm64 churn
-        // gate) is the q35churn shape on aarch64: dev = ["exec",
-        // "ether", "churn"] — exec is IN the list, so the Banner-stage
-        // dispatch checks it FIRST (the virtnet ordering rule) and routes
-        // straight to the churn driver's terminal marker (no exec-entry
-        // note: the driver is a kernel-context proc, never EL0).
+        // virtchurn runs in kernel context, so it has no EL0 entry marker.
         let virtchurn_profile = self.arch == Arch::Aarch64 && self.config_name == "virtchurn";
-        // The Q35AUTH profile ("q35auth", 18-01's AUTH-02/D-07
-        // substrate gate) is the same name-selected shape: its dev
-        // list is ["exec"] (like q35exec's), so the module-stage and
-        // entry-stage routing below names it explicitly — the staged
-        // driver's prints, not smokesleep's, are the marker set.
+        // q35auth stages the substrate probe instead of the q35exec marker image.
         let q35auth_profile = self.arch == Arch::X86_64 && self.config_name == "q35auth";
-        // The Q35EXEC profile ("q35exec", 14-05's XEXEC-02 leg-1 gate)
-        // is the same name-selected shape: its dev list is ["exec"] and
-        // its [dist] module key stages bootfs.paq into the ISO, so the
-        // discovery satisfaction branches into the module/paqfs →
-        // exec-entry → marker-prints stages below.
         let q35exec_profile = self.arch == Arch::X86_64 && self.config_name == "q35exec";
-        // The Q35SHELL profile ("q35shell", 14-06's XEXEC-03 leg-2
-        // gate) — the boot-chain profile: dev = ["exec", "bootchain",
-        // "ether", "ip"], so the discovery satisfaction routes through
-        // the bind stage (dev_ether is on — the Phase-13 netgate
-        // placement virtshell carries) and then the module stages chain
-        // into boot(8)/init/rc below.  Its [dist] module key stages the
-        // CHAIN bake (bootfs-chain.paq — the marker bake stays
-        // bootfs.paq for q35exec).
         let q35shell_profile = self.arch == Arch::X86_64 && self.config_name == "q35shell";
-        // The Q35CHURNSHELL profile ("q35churnshell", the composed venue's
-        // kernel: config_q35shell VERBATIM plus dev_churn) rides the SAME
-        // real Harvey boot chain as q35shell — dev_churn+dev_bootchain keeps
-        // the normal chain (the churn driver never runs), so every chain
-        // stage and the designed boot-chain fauth exemption apply here too
-        // (01-33; stop B failed it at the tick stage on syscall 10).
+        // With bootchain enabled, q35churnshell follows the normal shell stages despite
+        // enabling churn.
         let q35churnshell_profile =
             self.arch == Arch::X86_64 && self.config_name == "q35churnshell";
-        // The Q35CPU profile ("q35cpu", 19-01's CPU-02 tracer) — the
-        // bootconf seam's gate: dev = ["exec", "bootchain"] (the chain
-        // without ether/ip — the tracer needs no net; the NIC stays
-        // present-unbound per the discovery contract), the [dist]
-        // module stages the §15 cpu bake (bootfs-cpu.paq), and the
-        // [dist] append key rides the grub.cfg @R9-APPEND@ token with
-        // `init=/amd64/init -c` — the cmdline the kernel merges into
-        // the ROOT env seed, boot(8)'s execinit consumes, and init -c's
-        // cpustart answers by running /rc/bin/cpurc.  The control leg
-        // is q35shell itself (no append, the terminal path untouched).
+        // q35cpu enables ether and IP for cpurc. The `init=/amd64/init -c` append selects
+        // CPU startup instead of the shell gate's terminal path.
         let q35cpu_profile = self.arch == Arch::X86_64 && self.config_name == "q35cpu";
-        // The X64 bind stage's ordered-presence anchor (13-05): the byte
-        // offset at the discovery stage's satisfaction — a bind line
-        // that rode the wire earlier never counts.
+        // Only count bind markers after discovery.
         let mut bind_after = 0usize;
 
         while Instant::now() < deadline {
-            // Always-on negative scan: a panic/Unhandled-interrupt line
-            // fails any profile except the deliberate-panic one.  The
-            // net profile exempts exactly the D-02 designed fauth line (the
-            // real Harvey chain prints `syscall 10 unimplemented` twice a
-            // boot); every other pattern — and any other unimplemented
-            // syscall — still fails the run.  The netip profile rides the
-            // same real boot chain — the same single-line exemption, and
-            // so does the q35cpu tracer (the same boot(8) fauth path).
+            // Only profiles that run boot(8) get the fauth exception.
             if !panic_profile && let Some(hit) = negative_scan_hit_for(&capture, net_profile || netip_profile || q35shell_profile || q35cpu_profile || q35churnshell_profile) {
                 return Err(self.fail(stage, &capture, &format!("negative scan hit {hit:?}")));
             }
-            // The q35net fail-fast (13-05): the kernel netgate's own
-            // reconciliation is fail-closed — a `netgate: FAIL` line
-            // means a stage mismatch the missing terminal marker would
-            // otherwise only surface as a slow budget expiry.  Fail the
-            // gate the moment the kernel names its stage.
+            // Abort on a kernel verdict even before the terminal stage.
             if q35net_profile && contains_marker(&capture, Q35_NETGATE_FAIL_MARKER.as_bytes()) {
                 let tail = String::from_utf8_lossy(&capture[capture.len().saturating_sub(200)..]);
                 return Err(self.fail(
@@ -2368,13 +1974,6 @@ impl BootTestStep {
                     &format!("kernel netgate failed ({Q35_NETGATE_FAIL_MARKER}): {tail}"),
                 ));
             }
-            // The q35churn fail-fast (17-02): the churn driver's own
-            // verdict is fail-closed — a `churngate: FAIL` line (slope
-            // over ceiling, a wedge watchdog, a spawn failure) means
-            // the missing terminal marker would otherwise only surface
-            // as a slow budget expiry.  Fail the gate the moment the
-            // kernel names its stage; the staged churnsem binary's own
-            // rfork/wait failures print the same family.
             if q35churn_profile && contains_marker(&capture, Q35_CHURN_FAIL_MARKER.as_bytes()) {
                 let tail = String::from_utf8_lossy(&capture[capture.len().saturating_sub(200)..]);
                 return Err(self.fail(
@@ -2383,8 +1982,6 @@ impl BootTestStep {
                     &format!("kernel churngate failed ({Q35_CHURN_FAIL_MARKER}): {tail}"),
                 ));
             }
-            // The virtchurn fail-fast (20-09): the aarch64 driver's
-            // verdict is fail-closed the same way.
             if virtchurn_profile && contains_marker(&capture, VIRT_CHURN_FAIL_MARKER.as_bytes()) {
                 let tail = String::from_utf8_lossy(&capture[capture.len().saturating_sub(200)..]);
                 return Err(self.fail(
@@ -2393,12 +1990,6 @@ impl BootTestStep {
                     &format!("kernel churngate failed ({VIRT_CHURN_FAIL_MARKER}): {tail}"),
                 ));
             }
-            // The q35auth fail-fast (18-01): the staged driver's own
-            // verdict is fail-closed — a `substrate: FAIL` line (open
-            // failure, short read, identical consecutive reads) means
-            // the missing terminal DONE would otherwise only surface
-            // as a slow budget expiry.  Fail the gate the moment the
-            // driver names its failure.
             if q35auth_profile && contains_marker(&capture, SUBSTRATE_FAIL_MARKER.as_bytes()) {
                 let tail = String::from_utf8_lossy(&capture[capture.len().saturating_sub(200)..]);
                 return Err(self.fail(
@@ -2425,15 +2016,8 @@ impl BootTestStep {
                 BootStage::Banner => {
                     if contains_marker(&capture, BOOT_BANNER_MARKER.as_bytes()) {
                         if self.arch == Arch::X86_64 {
-                            // The X64-01 channel gate (13-01) grew its
-                            // kernel half in 13-02: the banner alone no
-                            // longer satisfies the gate — the main9-x64
-                            // payload must print the mb2 facts on the same
-                            // wire.  Advance to the facts stage with the
-                            // anchor set just past the banner, so the
-                            // memory lines are asserted strictly after it
-                            // (a fact line that rode the wire pre-banner
-                            // can never satisfy the stage).
+                            // The banner alone does not prove the kernel parsed its boot
+                            // information.
                             facts_after = marker_position(&capture, BOOT_BANNER_MARKER.as_bytes())
                                 .map(|p| p + BOOT_BANNER_MARKER.len())
                                 .unwrap_or(capture.len());
@@ -2455,13 +2039,8 @@ impl BootTestStep {
                 }
                 BootStage::Q35Facts => {
                     if count_marker_lines(&capture[facts_after..], BOOT_Q35_MEMORY_MARKER) >= 1 {
-                        // 13-04: the gate grew to the discovery half —
-                        // X64-03's evidence.  The anchor is POSITIONAL
-                        // (just past the last memory fact line): the
-                        // kernel prints the whole facts+discovery block
-                        // in one burst, so anchoring at capture length
-                        // would skip past the discovery lines that
-                        // arrived in the same socket read.
+                        // Start just past the last memory line: the same read may already
+                        // contain PCI discovery.
                         pci_after = last_marker_line_end(
                             &capture[facts_after..],
                             BOOT_Q35_MEMORY_MARKER,
@@ -2477,15 +2056,8 @@ impl BootTestStep {
                         && contains_marker(&capture[pci_after..], PCI_NET_DEVICE_MARKER.as_bytes())
                     {
                         if q35net_profile {
-                            // 13-05: the net gate continues into the bind
-                            // half — the negotiation audit + `#l0:` lines.
-                            // The anchor is POSITIONAL (just past the last
-                            // device-found line), mirroring the facts
-                            // stage above: the bind prints ride the same
-                            // serial burst as the discovery prints, so a
-                            // capture-length anchor would skip past the
-                            // bind lines that arrived in the same socket
-                            // read — X64Bind would never satisfy.
+                            // Anchor at discovery so a bind in the same read still
+                            // counts.
                             bind_after = last_marker_line_end(
                                 &capture[pci_after..],
                                 PCI_NET_DEVICE_MARKER,
@@ -2494,12 +2066,8 @@ impl BootTestStep {
                             .unwrap_or(capture.len());
                             stage = BootStage::X64Bind;
                         } else if q35shell_profile || q35churnshell_profile {
-                            // 14-06: the chain profile carries ether (the
-                            // virtshell membership) — assert the bind half
-                            // first (the /net substrate 14-09 consumes),
-                            // the same positional-anchor discipline.  01-33:
-                            // q35churnshell is the same chain (dev_churn
-                            // never routes to the driver under dev_bootchain).
+                            // Both shell profiles require the NIC bind before booting the
+                            // chain.
                             bind_after = last_marker_line_end(
                                 &capture[pci_after..],
                                 PCI_NET_DEVICE_MARKER,
@@ -2508,10 +2076,6 @@ impl BootTestStep {
                             .unwrap_or(capture.len());
                             stage = BootStage::X64Bind;
                         } else if q35exec_profile {
-                            // 14-05: the staged-exec gate continues into
-                            // the module half — the kernel's module-found
-                            // and paqfs-mount notes ride the same serial
-                            // burst shape (the anchor discipline above).
                             bind_after = last_marker_line_end(
                                 &capture[pci_after..],
                                 PCI_NET_DEVICE_MARKER,
@@ -2520,13 +2084,6 @@ impl BootTestStep {
                             .unwrap_or(capture.len());
                             stage = BootStage::Q35ModulePaqfs;
                         } else if q35churn_profile {
-                            // 17-02: the churn gate continues into the
-                            // same module half (the churn profile's
-                            // bootstrap runs exec_bootstrap's own
-                            // prologue — identical module/paqfs notes),
-                            // then awaits the churn driver's terminal
-                            // marker (no exec-entry note: the driver is
-                            // a kernel-context proc, never ring 3).
                             bind_after = last_marker_line_end(
                                 &capture[pci_after..],
                                 PCI_NET_DEVICE_MARKER,
@@ -2535,12 +2092,6 @@ impl BootTestStep {
                             .unwrap_or(capture.len());
                             stage = BootStage::Q35ModulePaqfs;
                         } else if q35auth_profile {
-                            // 18-01: the substrate gate continues into
-                            // the same module half (dev = ["exec"] —
-                            // exec_bootstrap's own prologue runs, the
-                            // module/paqfs notes included), then the
-                            // exec-entry note, then the staged
-                            // driver's own prints from ring 3.
                             bind_after = last_marker_line_end(
                                 &capture[pci_after..],
                                 PCI_NET_DEVICE_MARKER,
@@ -2549,12 +2100,8 @@ impl BootTestStep {
                             .unwrap_or(capture.len());
                             stage = BootStage::Q35ModulePaqfs;
                         } else if q35cpu_profile {
-                            // 19-01: the cpu tracer continues into the
-                            // same module half (19-08: ether+ip joined
-                            // q35cpu's dev set — the §15 ladder's
-                            // ipconfig leg needs the bound NIC), then
-                            // the exec-entry note and boot(8)'s chain
-                            // prints, ending at the cpurc marker below.
+                            // The CPU gate checks networking through cpurc rather than a
+                            // separate bind stage.
                             bind_after = last_marker_line_end(
                                 &capture[pci_after..],
                                 PCI_NET_DEVICE_MARKER,
@@ -2563,9 +2110,7 @@ impl BootTestStep {
                             .unwrap_or(capture.len());
                             stage = BootStage::Q35ModulePaqfs;
                         } else {
-                            // 13-03: the gate's timer half — the tick
-                            // count is anchored strictly past the
-                            // discovery stage.
+                            // Ignore ticks captured before discovery completed.
                             ticks_after = capture.len();
                             stage = BootStage::Ticks;
                         }
@@ -2575,11 +2120,8 @@ impl BootTestStep {
                     if contains_marker(&capture[bind_after..], Q35_BIND_FEATURES_MARKER.as_bytes())
                         && contains_marker(&capture[bind_after..], Q35_BIND_L0_MARKER.as_bytes())
                     {
-                        // The trigger stages follow sti; anchor each past
-                        // the previous stage's satisfaction.  The chain
-                        // profile (14-06) continues into the module half
-                        // instead — its exec bootstrap never runs the
-                        // kernel-side netgate.
+                        // Shell profiles continue into exec instead of running the kernel
+                        // network triggers.
                         bind_after = capture.len();
                         stage = if q35shell_profile || q35churnshell_profile {
                             BootStage::Q35ModulePaqfs
@@ -2613,11 +2155,7 @@ impl BootTestStep {
                         // print follows in the same burst shape.
                         bind_after = capture.len();
                         stage = if q35churn_profile {
-                            // 17-02: the churn venue's next marker is
-                            // the driver's terminal DONE — the heap
-                            // samples, the exec'd binaries' prints, and
-                            // the exit lines ride unordered between
-                            // (the finish() post-pass owns them).
+                            // The churn driver reports counts on its terminal line.
                             BootStage::Q35ChurnDone
                         } else {
                             BootStage::Q35ExecEntry
@@ -2625,13 +2163,8 @@ impl BootTestStep {
                     }
                 }
                 BootStage::Q35ChurnDone => {
-                    // Wait for the COMPLETE line, not the prefix: the
-                    // marker can satisfy mid-flush (serial chunks) and
-                    // the post-pass parses both fields off this very
-                    // line — finishing on "…iterations=1400 semge"
-                    // truncated the run (17-02's live catch).  The
-                    // line helper is CRLF-trimmed; a partial line
-                    // lacks semgens= and the loop waits on.
+                    // A serial read may split DONE before its counts. Wait for the full
+                    // line before parsing the verdict.
                     if let Some(line) =
                         line_containing(&capture[bind_after..], Q35_CHURN_DONE_MARKER.as_bytes())
                     {
@@ -2654,15 +2187,8 @@ impl BootTestStep {
                 }
                 BootStage::Q35ExecEntry => {
                     if contains_marker(&capture[bind_after..], Q35_EXEC_ENTRY_MARKER.as_bytes()) {
-                        // Anchor past the entry note: the binary's own
-                        // prints follow (its WRITE syscalls, never a
-                        // kernel print on its behalf).  The chain profile
-                        // (14-06) awaits boot(8)'s prints instead of the
-                        // marker's — pid 1 IS the real boot(8).  The
-                        // substrate profile (18-01) awaits the randread
-                        // driver's own prints — pid 1 IS the driver.  The
-                        // cpu tracer (19-01) rides the chain profile's
-                        // arm — its pid 1 is the same real boot(8).
+                        // Only count guest output after the kernel reports entry to ring
+                        // 3.
                         bind_after = capture.len();
                         stage = if q35shell_profile || q35churnshell_profile || q35cpu_profile {
                             BootStage::Q35ChainBoot
@@ -2693,23 +2219,12 @@ impl BootTestStep {
                     }
                 }
                 BootStage::Q35ChainBoot => {
-                    // 14-06: boot(8)'s OWN prints from ring 3 — the
-                    // paqfs-server exec handoff and the 9P version
-                    // handshake (embed's connectembed + connectroot),
-                    // both past the exec-entry anchor (the kernel's own
-                    // "q35: paqfs root mounted" note can never satisfy
-                    // the "paqfs..." literal).
+                    // The paqfs handoff and version negotiation come from boot(8) itself.
                     if contains_marker(&capture[bind_after..], BOOT_PAQFS_MARKER.as_bytes())
                         && contains_marker(&capture[bind_after..], Q35_BOOT_VERSION_MARKER.as_bytes())
                     {
                         bind_after = capture.len();
-                        // 19-01: the cpu path's cpustart runs BEFORE
-                        // any terminal handoff — await the cpurc ladder
-                        // marker instead of init's rc handoff (19-08:
-                        // the REAL cpurc exits after DONE and init then
-                        // hands off to the terminal rc — that later
-                        // `init: starting /bin/rc` line is expected; the
-                        // stage terminates at DONE before it).
+                        // CPU startup runs cpurc before the terminal handoff.
                         stage = if q35cpu_profile {
                             BootStage::Q35CpuRc
                         } else {
@@ -2727,24 +2242,16 @@ impl BootTestStep {
                     }
                 }
                 BootStage::Q35ChainPrompt => {
-                    // The interactive rc prompt — rcmain's '% ' (staged
-                    // verbatim; the same literal the aarch64 Net gate
-                    // asserts).  The chain stays running: finishing here
-                    // is the gate's terminal state (the interactive
-                    // expect sweep is 14-07's Harvey-side gate).
+                    // The prompt is the shell gate's terminal marker; the guest stays
+                    // interactive.
                     if contains_marker(&capture[bind_after..], NET_PROMPT_MARKER.as_bytes()) {
                         return self.finish(log_abs, &capture, BootProfile::X64Shell);
                     }
                 }
                 BootStage::Q35CpuRc => {
-                    // 19-08 re-key: the REAL §15 cpurc (19-07) runs a
-                    // six-rung fail-loud ladder to `cpurc: DONE`.  The
-                    // 19-01 failure-loop prohibition is retired here —
-                    // the real cpurc EXITS and init's terminal handoff
-                    // (`init: starting /bin/rc`, once, after DONE) can
-                    // win the poll race against this stage seeing DONE;
-                    // the ladder's own `cpurc: FAIL <leg>` vocabulary
-                    // fast-fails instead.
+                    // cpurc exits on completion. The next rc handoff can share a read
+                    // with DONE, so reject explicit failures instead of treating the
+                    // handoff as a failure.
                     if count_marker_lines(&capture, Q35_CPU_FAIL_WORD) > 0 {
                         return Err(self.fail(
                             stage,
@@ -2771,9 +2278,6 @@ impl BootTestStep {
                 }
                 BootStage::Echo => {
                     if contains_marker(&capture[probe_at..], BOOT_ECHO_PROBE) {
-                        // The X64 arm (13-03) rides the same Ticks->Echo
-                        // stages behind its facts stage — its finish
-                        // message names the full q35 marker chain.
                         let profile = if self.arch == Arch::X86_64 {
                             BootProfile::X64
                         } else {
@@ -2882,9 +2386,7 @@ impl BootTestStep {
                     }
                 }
                 BootStage::NetBoot => {
-                    // The real Harvey boot chain's markers, presence-only
-                    // (the packaged smoke's staging: paqfs, then
-                    // stacksmoke's demand-paged stack proof).
+                    // Require both the paqfs handoff and the stack-growth probe.
                     if contains_marker(&capture, BOOT_PAQFS_MARKER.as_bytes())
                         && contains_marker(&capture, BOOT_STACKSMOKE_MARKER.as_bytes())
                     {
@@ -2900,15 +2402,8 @@ impl BootTestStep {
                         // key on sweep-prefixed lines, which the typed
                         // line can never contain, so echo can't false-match.
                         if netip_profile {
-                            // The netip sweep fixture by mode (08-04:
-                            // netip-loopback.rc; 08-05: netip-tcp.rc;
-                            // 08-06: netip-static.rc — the NETIP-04 gate;
-                            // 08-07: netip-dhcp.rc + netip-v6.rc — the
-                            // NETIP-05/06 gates; 08-08: netip-aan.rc —
-                            // the NETIP-07 drop-and-resume gate, and
-                            // netip-soak.rc — the NETIP-08 machinery gate,
-                            // carrying the R9_NETIP_SOAK_ROUNDS count as
-                            // the fixture's $1).
+                            // Use the same validated mode to drive the guest and select
+                            // the final assertions.
                             let mode = netip_sweep_mode()?;
                             let fixture = match mode.as_str() {
                                 "tcp" => "rc /lib/netip-tcp.rc\r".to_string(),
@@ -3049,15 +2544,8 @@ impl BootTestStep {
                 );
             }
             BootProfile::X64Net => {
-                // The finish()-time pcap assertion (13-05, X64-04): this
-                // run's filter-dump capture carries the kernel trigger's
-                // frames — >= N requests (N parsed from the kernel's own
-                // ping-pong marker), >= 1 gateway reply, 60-byte frames
-                // sourced from the guest MAC.  The exact RX==N/TX==N
-                // reconcile already ran kernel-side (fail-closed); this
-                // is the host-side wire proof (the 07 discipline: the
-                // stale-pcap removal pre-spawn makes this capture THIS
-                // run's).
+                // Verify the kernel's network activity against this run's filter-dump
+                // capture.
                 let pcap_rel = format!("target/boot-test-{}.pcap", self.config_name);
                 let pcap_abs = workspace().join(&pcap_rel);
                 let pcap_bytes = std::fs::read(&pcap_abs).map_err(|e| {
@@ -3094,9 +2582,6 @@ impl BootTestStep {
                 );
             }
             BootProfile::VirtChurn => {
-                // 20-09: the same post-pass over the aarch64 driver's
-                // markers (the vocabulary is x86_64's verbatim; the
-                // ceiling is parsed from the kernel's own slope line).
                 let v = churn_post_pass(capture, &VIRT_CHURN_MARKERS)?;
                 let ChurnVerdict { iterations, want_marks, semgens, steady, measured, ceiling } = v;
                 println!(
@@ -3109,14 +2594,8 @@ impl BootTestStep {
                 );
             }
             BootProfile::X64Substrate => {
-                // The finish()-time venue assert (18-01, D-07/T-18-02):
-                // exactly ONE of the two armed-source labels, matching
-                // the RESOLVED accel venue (flag > R9_ACCEL > TOML —
-                // the same chain the qemu emission and the budget
-                // scaling use).  A missing line means the hooks never
-                // armed (the deterministic-seed era); a wrong label
-                // means the CPUID gate misclassified the venue; both
-                // labels means a double print.  None may pass.
+                // Require the expected entropy label and reject the other one, even if
+                // both appear.
                 let effective_accel = self
                     .accel
                     .clone()
@@ -3147,13 +2626,8 @@ impl BootTestStep {
                         ),
                     ));
                 }
-                // The driver's evidence, whole-capture: READS-OK + DONE
-                // (the stage loop anchored them past the exec entry), the
-                // five cap markers (18-02: post/consume/one-shot/hostowner
-                // over the fixture pair; 18-06: the CR-01 hostowner-write
-                // refusal), and zero FAIL lines
-                // anywhere (the fast-fail already aborted on the first;
-                // belt-and-braces).
+                // Check all five capability markers as well as the random reads and
+                // terminal verdict.
                 for marker in [
                     RANDOM_READS_MARKER,
                     SUBSTRATE_DONE_MARKER,
@@ -3208,17 +2682,8 @@ impl BootTestStep {
                 );
             }
             BootProfile::X64Shell => {
-                // XEXEC-03's r9-side leg (14-06): the ordered stage
-                // chain (banner -> facts -> discovery -> bind -> module/
-                // paqfs -> exec entry -> boot(8)'s paqfs/version prints
-                // -> init's rc handoff -> the `% ` prompt) is asserted
-                // stage-wise; the finish-time whole-capture scans are
-                // the negative space — the D-09 prohibition shape
-                // re-keyed for the chain: every chain marker line
-                // (paqfs.../version.../init: starting/% ) is produced
-                // by a ring-3 Harvey binary through the real syscall
-                // path, never by the kernel on the chain's behalf (the
-                // kernel's own notes stop at the exec-entry line).
+                // The stage loop already checked the chain through the interactive
+                // prompt.
                 println!(
                     "boot-test: PASS -- SeaBIOS -> GRUB2 -> mb2 kernel + chain-module boot: \
                      banner, memory facts, discovery, the NIC bind, the module-tag/paqfs mount \
@@ -3230,25 +2695,8 @@ impl BootTestStep {
                 );
             }
             BootProfile::X64Cpu => {
-                // 19-08 re-key (19-07's REAL §15 cpurc): the ordered
-                // stage chain (banner -> facts -> discovery -> module/
-                // paqfs -> exec entry -> boot(8)'s prints -> the cpurc
-                // ladder) is asserted stage-wise, terminating at
-                // `cpurc: DONE`.  The finish-time scans keep the seam's
-                // own evidence — the bootconf-merge line (the kernel's
-                // `devenv: bootconf` print proves the append reached
-                // the ROOT env seed) and the ladder's pairing rung
-                // (`cpurc: PAIR-OK` — the bake-artifact leg, the first
-                // rung DONE implies but named for the evidence).  The
-                // 19-01 failure-loop prohibition (`init: starting
-                // /bin/rc` == 0) is RETIRED: the real cpurc exits after
-                // DONE and init's terminal handoff prints that line
-                // exactly once — the expected shape; the DONE marker
-                // already proves execinit consumed the bootconf pair.
-                // The 19-03 fixture legs (SHEBANG-OK/REMOVE-OK) are
-                // retired with the fixture body (their #! proof is
-                // load-bearing at the tcp17010 service point on the
-                // composed gate).
+                // Check the bootconf merge and image pairing independently of cpurc
+                // completion. Reject any FAIL line in the capture.
                 if !contains_marker(capture, Q35_BOOTCONF_MARKER.as_bytes()) {
                     return Err(self.fail_pretty(
                         capture,
@@ -3309,15 +2757,7 @@ impl BootTestStep {
                 );
             }
             BootProfile::Net => {
-                // The D-06 assertion half: parse this run's pcap (the
-                // filter-dump capture the 07-01 netdev stanza wrote) and
-                // run the sweep mode's assertion over the frames + the
-                // serial capture.  Until 07-07 lands devether, finish() is
-                // never reached on this profile — the sweep's fast-fail
-                // fires first (no #l device, `netsweep: FAIL bind`) — so
-                // these call sites are exercised by pcap.rs's
-                // synthetic-fixture unit suite, and the live run is the
-                // red-path proof of boot -> typed line -> marker -> fail.
+                // Reconcile the guest sweep with this run's packet capture.
                 let pcap_rel = format!("target/boot-test-{}.pcap", self.config_name);
                 let pcap_abs = workspace().join(&pcap_rel);
                 let pcap_bytes = std::fs::read(&pcap_abs).map_err(|e| {
@@ -3340,13 +2780,7 @@ impl BootTestStep {
                 );
             }
             BootProfile::Netip => {
-                // The NETIP-03 gates: the devip wiring markers (#I0 attach
-                // + medium-bound), the sweep's leg markers, and NETIP-DONE.
-                // NO pcap assertion — loopback traffic never touches the
-                // wire (that is the point of the NIC-free leg).
-                // Presence-only, never order.  The leg set is mode-keyed:
-                // `loopback` = ping + udp echo (08-04); `tcp` = the tcp/7
-                // echo + the stats-honesty legs (08-05).
+                // Require the medium and script markers for the selected devip sweep.
                 let mode = netip_sweep_mode()?;
                 let mut markers: Vec<&str> = vec![DEVIP_ATTACH_MARKER];
                 match mode.as_str() {
@@ -3357,40 +2791,25 @@ impl BootTestStep {
                         markers.push(NETIP_TCP_STATS_OK_MARKER);
                     }
                     "static" => {
-                        // 08-06 (NETIP-04): the ether medium's bind
-                        // marker, the fixture's two leg markers, and the
-                        // D-10 venue label (the log itself carries
-                        // not-L2-truth — slirp evidence is never L2
-                        // proof; the tap verdict is Phase 9's).
+                        // Slirp verifies the IP exchange, not a physical layer-2 link.
                         markers.push(DEVIP_MEDIUM_ETHER_MARKER);
                         markers.push(NETIP_STATIC_OK_MARKER);
                         markers.push(NETIP_ARP_OK_MARKER);
                         markers.push(NETIP_NOT_L2_MARKER);
                     }
                     "dhcp" => {
-                        // 08-07 (NETIP-05): the ether medium's bind
-                        // marker, the fixture's ok marker, the D-10 venue
-                        // label — the pcap DORA assertion rides below.
                         markers.push(DEVIP_MEDIUM_ETHER_MARKER);
                         markers.push(NETIP_DHCP_OK_MARKER);
                         markers.push(NETIP_NOT_L2_MARKER);
                     }
                     "v6" => {
-                        // 08-07 (NETIP-06): the ether medium's bind
-                        // marker, the fixture's ok marker, the D-10 venue
-                        // label — the pcap ND assertion rides below.
                         markers.push(DEVIP_MEDIUM_ETHER_MARKER);
                         markers.push(NETIP_V6_OK_MARKER);
                         markers.push(NETIP_NOT_L2_MARKER);
                     }
                     "aan" => {
-                        // 08-08 (NETIP-07, D-14): the loopback medium's
-                        // bind marker + BOTH round-trip markers (the
-                        // resume-after-drop is the whole point) + the
-                        // server-side drop's console confirmation + the
-                        // ok marker.  NO pcap assertion — loopback
-                        // traffic never touches the wire (the NIC-free
-                        // leg's point).
+                        // Both round trips matter: the second proves the session resumed
+                        // after the drop.
                         markers.push(DEVIP_MEDIUM_MARKER);
                         markers.push(NETIP_AAN_RT1_MARKER);
                         markers.push(NETIP_AAN_DROP_MARKER);
@@ -3398,11 +2817,6 @@ impl BootTestStep {
                         markers.push(NETIP_AAN_OK_MARKER);
                     }
                     "soak" => {
-                        // 08-08 (NETIP-08 machinery): the ether medium's
-                        // bind marker + the tcpblast payload's completion
-                        // line + the fixture's ok marker + the D-10/D-15
-                        // venue label — the pcap bidirectional assertion
-                        // + the guest-counter reconciliation ride below.
                         markers.push(DEVIP_MEDIUM_ETHER_MARKER);
                         markers.push(TCPBLAST_DONE_MARKER);
                         markers.push(NETIP_SOAK_OK_MARKER);
@@ -3422,11 +2836,7 @@ impl BootTestStep {
                         );
                     }
                 }
-                // The aan mode's forbidden line (08-08, NETIP-07): the
-                // client's "connection refused" → threadexitsall exit —
-                // the listener must survive the scripted drop (the gate's
-                // design per RESEARCH §aan's caveat); its presence fails
-                // the gate even if every marker landed.
+                // Reject a dead server even if the other markers appeared.
                 if mode == "aan" && contains_marker(capture, NETIP_AAN_DIED_LINE.as_bytes()) {
                     return Err(self.fail_pretty(
                         capture,
@@ -3434,11 +2844,8 @@ impl BootTestStep {
                          did not survive the scripted drop",
                     ));
                 }
-                // The static mode's wire-level proof (08-06): this run's
-                // pcap (the filter-dump capture the netdev stanza wrote)
-                // carries the gratuitous ARP from the address add and the
-                // ICMP echo exchange with the gateway.  The seam's
-                // addresses derive from netaddr.rc (no 10.0.2.x literal).
+                // Check gratuitous ARP and the ICMP exchange against the configured
+                // addresses.
                 if mode == "static" {
                     let pcap_rel = format!("target/boot-test-{}.pcap", self.config_name);
                     let pcap_abs = workspace().join(&pcap_rel);
@@ -3460,12 +2867,8 @@ impl BootTestStep {
                     );
                     return Ok(());
                 }
-                // The dhcp mode's wire-level proof (08-07, NETIP-05): this
-                // run's pcap carries the REAL ipconfig's DORA exchange —
-                // the broadcast Discover/Request (src 0.0.0.0:68, the OQ-1
-                // fidelity shape) and the server's Offer/AK from the seam
-                // gateway, with the lease (yiaddr) tied to the seam's
-                // guest address.
+                // Verify the DHCP exchange on the wire as well as the guest's success
+                // marker.
                 if mode == "dhcp" {
                     let pcap_rel = format!("target/boot-test-{}.pcap", self.config_name);
                     let pcap_abs = workspace().join(&pcap_rel);
@@ -3484,11 +2887,8 @@ impl BootTestStep {
                     );
                     return Ok(());
                 }
-                // The v6 mode's wire-level proof (08-07, NETIP-06): this
-                // run's pcap carries the guest's NS for the gateway + the
-                // guest's egress ICMPv6 echo requests (the guest-side
-                // datapath), with the NA per the probe-pinned slirp verdict
-                // (NETIP_V6_SLIRP_NA — the 08-07 SUMMARY records the probe).
+                // Check neighbor discovery and the guest's echo request against the IPv6
+                // fixture.
                 if mode == "v6" {
                     let pcap_rel = format!("target/boot-test-{}.pcap", self.config_name);
                     let pcap_abs = workspace().join(&pcap_rel);
@@ -3512,15 +2912,8 @@ impl BootTestStep {
                     );
                     return Ok(());
                 }
-                // The soak mode's wire-level proof (08-08, NETIP-08
-                // machinery): this run's pcap carries the tcpblast flow
-                // to the host echo endpoint via the slirp gateway's
-                // forwarding — BIDIRECTIONAL (both directions above the
-                // byte threshold, zero RSTs — the machinery proof, NOT
-                // the L2-truth verdict: the venue label rides the serial
-                // log; the tap verdict is Phase 9's joint gate per D-15).
-                // The guest's /net/tcp/stats counters reconcile: both
-                // directions non-zero in the guest's own book.
+                // Verify traffic in both directions with no TCP resets on the host echo
+                // flow.
                 if mode == "soak" {
                     let pcap_rel = format!("target/boot-test-{}.pcap", self.config_name);
                     let pcap_abs = workspace().join(&pcap_rel);
@@ -3546,11 +2939,7 @@ impl BootTestStep {
                     let (out_b, in_b) =
                         pcap::assert_tcp_bidirectional(&tcp_frames, guest, gw, port, min_bytes)
                             .map_err(|e| self.fail_pretty(capture, &e))?;
-                    // The guest-counter reconciliation: the fixture cat'd
-                    // /net/tcp/stats; the bridge-maintained InSegs/OutSegs
-                    // must both be non-zero (a zeros-forever stats file
-                    // would make the pcap's flow unaccounted — the 08-05
-                    // stats-honesty discipline, P-M).
+                    // The guest must account for traffic in both directions.
                     let insegs = pcap::stat_value(capture, "InSegs")
                         .map_err(|e| self.fail_pretty(capture, &e))?;
                     let outsegs = pcap::stat_value(capture, "OutSegs")
@@ -3721,11 +3110,6 @@ impl TestStep {
                 "crypto".to_string(),
                 "--package".to_string(),
                 "ds".to_string(),
-                // The store engine (STOR-01 to STOR-08) lives in `venti/`
-                // and is host-tested like crypto and ds; a new crate is not
-                // tested until its leg names it, so it rides here.  `fossil`,
-                // the filesystem over it (STOR-11, STOR-12), rides beside it
-                // (plan 13-03).
                 "--package".to_string(),
                 "venti".to_string(),
                 "--package".to_string(),
@@ -3736,10 +3120,7 @@ impl TestStep {
             None,
         ));
 
-        // `--lib --tests` does not run doctests: the `KeyCapability`
-        // typestate's `compile_fail` proof (CRYP-04, 03-RESEARCH.md
-        // Pitfall 8) lives in crypto's documentation, so it gets its own
-        // leg.
+        // Run the KeyCapability compile-fail doctest separately from `--lib --tests`.
         all_cmd_args.push((
             vec![
                 "test".to_string(),
@@ -3750,15 +3131,8 @@ impl TestStep {
             None,
         ));
 
-        // The scalar-backend leg (03-RESEARCH.md F3, T-03-02): the default
-        // host build links sha2's hardware SHA path and chacha20's NEON (or
-        // AVX2) backend, while the kernels run the scalar code selected by
-        // lib/*-unknown-none-elf.json.  The same vectors must pin the code
-        // the kernels execute, so this leg forces sha256::soft and chacha20's
-        // soft backend with the crates' own --cfg names.  The flags ride in
-        // THIS leg's argument vector and never in .cargo/config.toml: a
-        // global build.rustflags entry would reach the kernel builds, whose
-        // flags xtask sets through the same key.
+        // Exercise the kernels' scalar SHA and ChaCha paths even on hosts with hardware
+        // acceleration. Keep these flags local to this test leg.
         all_cmd_args.push((
             vec![
                 "test".to_string(),
@@ -3773,10 +3147,7 @@ impl TestStep {
             None,
         ));
 
-        // DEBT-01: the xtask crate's own unit tests (the gate map, the lint
-        // contract, the rfork header check and the test-9p spec assertions)
-        // run as a leg too, so `cargo xtask test` — and CI's tests job —
-        // fails when they go red.
+        // Include the harness's own tests in the CI run.
         all_cmd_args.push((
             vec![
                 "test".to_string(),
@@ -3790,12 +3161,8 @@ impl TestStep {
 
         let arch = std::env::consts::ARCH;
         let mut target = rustup_state.std_supported_target(arch).map(|t| t.to_string());
-        // The arch crate's host tests (HOST-TEST-ROUTE A, Harvey
-        // 20-12/20-17): the nix devshell has no rustup, so the rustup
-        // probe above finds nothing and the leg used to be skipped
-        // silently.  On an aarch64 or x86_64 host the host triple itself
-        // carries std (the nix toolchain ships it), so fall back to it
-        // (D-24).  The riscv64 leg keeps its rustup-only selection.
+        // The Nix devshell ships host std without rustup. Use its host triple for aarch64
+        // and x86_64 when the rustup probe finds nothing.
         if target.is_none() && uses_host_triple_fallback(arch) {
             target = host_triple();
         }
@@ -3841,17 +3208,10 @@ impl TestStep {
             }
         }
 
-        // DEBT-01: the 9P2000.aead wire pins (test-9p's per-file legs and
-        // their scalar-backend twins) run as part of `cargo xtask test`, so
-        // the CI tests job covers them on every push.  A failing or
-        // zero-test leg returns a named error (T-04-52, T-04-39).
+        // The 9P wire tests run per file with both default and scalar backends.
         xtask::test9p::run(&workspace(), Path::new(&cargo()))?;
 
-        // The `test-user` leg (2026-12-06, the backport plan's Initiative
-        // 3): the pure cores of the Rust userland crates, on the host, so
-        // every push runs them before any ELF is built for r9.  A
-        // missing core, a failing or zero-test leg, or a slow one returns
-        // a named error (T-04-51, T-04-52, T-04-39).
+        // Run the userland cores on the host and fail on missing or empty test suites.
         xtask::testuser::run(&workspace(), Path::new(&cargo()))?;
         Ok(())
     }
@@ -3998,21 +3358,9 @@ impl CheckStep {
                 "--tests".to_string(),
                 "--benches".to_string(),
             ],
-            // Phase 3 (D-21, 03-RESEARCH.md C1 and F5): the two r9
-            // kernel-spec cross legs are the proof that the pinned crates
-            // build `no_std` with no FP or SIMD code.  `lib/*-unknown-none-elf.json`
-            // disables SSE/MMX and NEON/FP (soft-float) and
-            // `-Z build-std=core,alloc` builds core and alloc for the same
-            // spec, exactly as the kernel builds do.  The built-in
-            // `x86_64-unknown-none` and `aarch64-unknown-none` legs are kept
-            // to meet D-21's wording; the built-in `aarch64-unknown-none`
-            // target has NEON on and proves nothing about an FP-free build
-            // (a probe linked for it carries 590 FP/SIMD instructions).  The
-            // aarch64 spec leg carries the two soft cfgs through this leg's
-            // own --config, which drops sha2 from the future-incompatibility
-            // list (03-RESEARCH.md F3).  Cross legs use `--lib` only:
-            // `--tests` would pull the `roaring` dev-dependency and `std`
-            // into a bare-metal target.
+            // The custom target specs exercise the kernels' no-FP/no-SIMD builds; the
+            // built-in aarch64 target permits NEON. Cross-check libraries only, since the
+            // tests require host std.
             vec![
                 "check".to_string(),
                 "--package".to_string(),
@@ -4134,18 +3482,10 @@ impl CleanStep {
     }
 }
 
-/// `cargo xtask image`: assemble one image from its per-file manifest
-/// (D-15/D-16) through the checked engine — two-way drift, Rust
-/// provenance, path validation — and optionally compare its member list to
-/// the reference bake (D-29), emit a manifest from that reference list, or
-/// check the `[[library]]` table against the tier-0 list (HARN-03).
-///
-/// Manifests live at `xtask/manifests/<amd64|arm64>/<image>.toml`; outputs
-/// at `target/images/<x86_64|aarch64>/<image>.{stage,paq,members}`.  A
-/// manifest that carries Harvey sources resolves the tree through the
-/// per-architecture resolver; one that carries none reads only the
-/// workspace (RETIRE-04).  The archive builder is the built-in
-/// `tools/r9-mkpaqfs` (`--mkpaqfs` or the legacy environment override wins).
+/// Assemble a checked image from `xtask/manifests/<objtype>/<image>.toml` under
+/// `target/images/<arch>/`. Tree-relative inputs resolve under `sys/bootstrap`;
+/// workspace-only images skip that lookup. Use `--mkpaqfs` to override the built-in Rust
+/// writer.
 struct ImageStep {
     arch: Arch,
     image_name: String,
@@ -4181,9 +3521,7 @@ impl ImageStep {
             return self.emit(path);
         }
         if self.libraries {
-            // The library table is an audit check, not an image assembly:
-            // `--libraries` alone reads the `libraries` manifest (the
-            // plan's `cargo xtask image --arch <a> --libraries` form).
+            // `--libraries` alone selects the audit-only manifest.
             let image_name = if self.image_name.is_empty() {
                 "libraries"
             } else {
@@ -4278,15 +3616,8 @@ impl ImageStep {
     }
 }
 
-/// `cargo xtask initrd`: assemble
-/// `target/bootfs.paq` from the per-file manifest
-/// `xtask/manifests/arm64/smoke.toml` (D-15/D-16) through the checked
-/// engine: every member is staged from the resolved Harvey tree into
-/// `target/images/aarch64/`, drift-checked in both directions, baked with
-/// the built-in `tools/r9-mkpaqfs`, and the image's sha256 is printed for
-/// the evidence log.  The image, the staging tree and the member list are
-/// target/ build artifacts — never committed, and nothing is ever written
-/// into the Harvey tree (HARN-02).
+/// `cargo xtask initrd` assembles the arm64 smoke manifest and copies its checked archive
+/// to `target/bootfs.paq`.
 struct InitrdStep {
     mkpaqfs: Option<PathBuf>,
     verbose: bool,
@@ -4325,9 +3656,7 @@ fn objtype(arch: Arch) -> Result<&'static str> {
     }
 }
 
-/// The Harvey tree's build-directory name of an arch
-/// (`build/x86_64/...` / `build/aarch64/...` — the tree's own names, which
-/// differ from the Plan 9 objtype used for manifests).
+/// Bootstrap build directory names differ from the Plan 9 objtypes used by manifests.
 fn build_dir_name(arch: Arch) -> &'static str {
     match arch {
         Arch::Aarch64 => "aarch64",
@@ -4404,17 +3733,8 @@ fn assemble_named_image_with(
         )
         .into());
     }
-    // A manifest with no tree-relative sources resolves no supply at all
-    // (RETIRE-04): its files, directories and generated inputs live in the
-    // workspace.  The manifest's r9-built members are built first (Phase 9,
-    // STD-K05): a
-    // `rust` entry whose artifact is under target/std/ names an example
-    // program, and the assembler builds it here, so every gate that
-    // assembles the image stages a fresh artifact.  An entry with `test`
-    // names a libtest target of a package under the std's own instead
-    // (plan 09-13).
-    // Upstream's own tests (plan 09-13: `test = "upstream"`) are built
-    // first and together, over the one copy of the overlay.
+    // Build the manifest's Rust programs before checking provenance. Group upstream tests
+    // first so they share one overlay copy.
     let upstream: Vec<String> = image::std_programs(&manifest)
         .into_iter()
         .filter(|program| {
@@ -4486,9 +3806,7 @@ fn image_stale(arch: Arch, image_name: &str, paq: &Path) -> Result<bool> {
     }))
 }
 
-/// Resolve an image named by the `image:` scheme, assembling it when the
-/// `.paq` is missing or stale (D-16: profiles stop reading Harvey-baked
-/// images).  The printed line is the observable on-demand path.
+/// Resolve `image:<name>` on demand, rebuilding a missing or stale archive.
 fn ensure_named_image(arch: Arch, image_name: &str, verbose: bool) -> Result<PathBuf> {
     let paq = image_paq_path(arch, image_name);
     if image_stale(arch, image_name, &paq)? {
@@ -4510,9 +3828,8 @@ fn ensure_named_image(arch: Arch, image_name: &str, verbose: bool) -> Result<Pat
     Ok(paq)
 }
 
-/// The reference bake's member list for `arch`'s named image: plans 01-15
-/// and 01-17 export `R9_HARVEY_REFERENCE_AMD64` / `_ARM64`; unset is a
-/// named error, never a skipped comparison.
+/// Reference operations require `R9_HARVEY_REFERENCE_AMD64` or
+/// `R9_HARVEY_REFERENCE_ARM64` to name the directory containing the member list.
 fn reference_member_list(arch: Arch, image_name: &str) -> Result<Vec<image::Member>> {
     let var = match arch {
         Arch::Aarch64 => "R9_HARVEY_REFERENCE_ARM64",
@@ -4545,29 +3862,17 @@ fn reference_member_list(arch: Arch, image_name: &str) -> Result<Vec<image::Memb
     image::parse_reference_members(&text)
 }
 
-/// Assemble target/bootfs.paq from the per-file smoke manifest through the
-/// checked engine (D-16): the smoke image gets the two-way drift and Rust
-/// provenance checks too.  The staged init binds #p at /proc itself in the
-/// namespace era (the real chain's connectembed shape), so the manifest
-/// carries the empty `/proc` dir.  A missing manifest source or a
-/// manifest/image disagreement is a loud build error, never a silent boot;
-/// the archive builder is the built-in `tools/r9-mkpaqfs` unless
-/// `--mkpaqfs` overrides it.
+/// The smoke manifest supplies an empty `/proc` for init to bind over.
 fn assemble_initrd(verbose: bool, mkpaqfs: Option<&Path>) -> Result<()> {
     let ws = workspace();
     let assembled = assemble_named_image_with(Arch::Aarch64, "smoke", verbose, mkpaqfs)?;
     let paq = ws.join(BOOTFS_PAQ);
     std::fs::copy(&assembled.paq, &paq)?;
-    // Evidence: print the image's sha256 (an archive builder embeds a time
-    // field unless pinned, so the digest is per-bake — the phase log records
-    // each evidence run's value).
     println!("initrd: {} sha256 {}", paq.display(), assembled.sha256);
     Ok(())
 }
 
-/// One churn gate's marker vocabulary (17-02's q35churn set and its
-/// 20-09 aarch64 mirror, virtchurn) — the shared post-pass reads the
-/// capture through it.
+/// Architecture-specific markers for the shared churn checks.
 struct ChurnMarkers {
     heap: &'static str,
     slope: &'static str,
@@ -4606,16 +3911,9 @@ struct ChurnVerdict {
     ceiling: u64,
 }
 
-/// The finish()-time churn heap-bound post-pass (17-02, T-17-04: the
-/// bound has teeth; shared with the aarch64 virtchurn gate in 20-09):
-/// every number is PARSED from the kernel's own markers — the DONE
-/// line's iteration/generation counts, the tagged heap samples, the
-/// slope line's steady/measured/ceiling — never a second hardcoded
-/// constant.  The kernel already compared measured vs ceiling
-/// fail-closed (DONE withheld on FAIL, and the fast-fail arm aborts on
-/// the first FAIL line); this re-derives the verdict from the RAW
-/// samples, so a kernel-side comparison bug cannot certify a leak as
-/// bounded.
+/// Independently recompute heap growth from the tagged samples and compare it with the
+/// reported slope and ceiling. Use DONE's counts to check the guest activity that
+/// produced those samples.
 fn churn_post_pass(capture: &[u8], m: &ChurnMarkers) -> Result<ChurnVerdict> {
     let field = |line: &str, key: &str| -> Option<u64> {
         line.split_whitespace()
@@ -4711,11 +4009,8 @@ fn churn_post_pass(capture: &[u8], m: &ChurnMarkers) -> Result<ChurnVerdict> {
     Ok(ChurnVerdict { iterations, want_marks, semgens, steady, measured, ceiling })
 }
 
-/// Build-if-missing/stale hook: see [`image_stale`].
-/// config carries an initrd image under target/ (the assembled bootfs.paq)
-/// reassemble it when absent or older than the staged inputs.  Configs with
-/// no initrd, or with a target/-external image (the committed probe fixture —
-/// pinned bytes), pass through untouched.
+/// Refresh missing or stale named images and the arm64 smoke initrd. Leave
+/// external fixtures at their configured paths.
 fn ensure_initrd_image(config: &Configuration, arch: Arch, verbose: bool) -> Result<()> {
     let Some(qemu) = &config.qemu else { return Ok(()) };
     let Some(initrd) = &qemu.initrd else { return Ok(()) };
@@ -4724,19 +4019,13 @@ fn ensure_initrd_image(config: &Configuration, arch: Arch, verbose: bool) -> Res
             return Err("qemu initrd: bare `image:` prefix names no image (want image:<name>)"
                 .into());
         }
-        // D-16: the named image is assembled on demand into
-        // target/images/<arch>/ when missing or stale.  The same engine
-        // ImageStep runs, so the smoke image and every later image carry
-        // the drift and provenance checks.
         ensure_named_image(arch, name, verbose)?;
         return Ok(());
     }
     if !initrd.file.starts_with("target/") {
         return Ok(());
     }
-    // The target/-resident image is the aarch64 smoke bake (the only
-    // manifest this plan carries); an x86_64 profile naming one would
-    // silently receive the wrong architecture's userland.
+    // Literal target/ paths use the arm64 smoke manifest regardless of profile name.
     if arch != Arch::Aarch64 {
         return Err(format!(
             "initrd image {} lives under target/ and is assembled from the aarch64 smoke \
@@ -4876,17 +4165,8 @@ fn check_mb2_header(bytes: &[u8]) -> std::result::Result<usize, String> {
     }
 }
 
-/// Build the x86_64 boot ISO for the D-02 channel: stage the freshly built
-/// kernel ELF + the emitted grub.cfg under target/iso-<config>/, then run
-/// grub-mkrescue (BIOS-only; no EFI image, so no mtools).  The post-build
-/// mb2 header check runs FIRST — the channel refuses to build an ISO
-/// around a kernel GRUB would silently reject (T-13-01).  A config with a
-/// [dist] module key (14-05, D-03) stages the boot module at
-/// /boot/bootfs.paq and emits the grub.cfg module2 placeholder line IN;
-/// module-less configs stage no module and emit the line OUT — their
-/// staged loader config stays byte-identical to Phase 13's.  Returns the
-/// ISO path relative to the workspace (the qemu steps run with cwd =
-/// workspace).
+/// Stage the kernel and optional boot module with the generated GRUB config, then build
+/// the ISO. Check the Multiboot2 header before handing the kernel to GRUB.
 fn build_x86_64_iso(
     kernel_rel: &str,
     config_name: &str,
@@ -4907,14 +4187,8 @@ fn build_x86_64_iso(
     }
     std::fs::create_dir_all(stage.join("boot/grub"))?;
 
-    // The staged kernel is a STRIPPED copy of the built ELF (13-03):
-    // GRUB loads only the PT_LOAD segments, so debug info is pure load
-    // weight through the BIOS-disk channel — under TCG an 18 MB debug
-    // image took 20+ MINUTES to load (measured; KVM loads it in
-    // seconds).  `objcopy --strip-debug` keeps every loadable segment
-    // and the mb2 header byte-identical; the header check below runs
-    // against the EXACT stripped bytes GRUB will scan, so the ISO
-    // refuse-to-boot guarantee (13-01) is unchanged.
+    // Strip only the staged copy to reduce GRUB disk reads under TCG. Keep the original
+    // ELF for debugging.
     let staged_kernel = stage.join("boot/kernel");
     let mut strip = Command::new("objcopy");
     strip.arg("--strip-debug").arg(&kernel_abs).arg(&staged_kernel);
@@ -4954,13 +4228,7 @@ fn build_x86_64_iso(
     };
     let template = std::fs::read_to_string(workspace().join("x86_64/lib/grub.cfg"))
         .map_err(|e| format!("read grub.cfg template: {e}"))?;
-    // 19-01 (CPU-02): the append seam — the config's [dist] append key
-    // substitutes for the template's @R9-APPEND@ token on the
-    // multiboot2 line.  Compose-time validation: a configured append
-    // that carries no content, exceeds the kernel's 256-byte cmdline
-    // cap (mb2::MAX_CMDLINE — the boot would reject it loudly at first
-    // boot), or carries control characters (it is one loader line and
-    // one NUL-terminated tag string) is refused HERE, never staged.
+    // Pass the profile's boot arguments through the template's multiboot2 line.
     let append = validate_append(config.dist.as_ref().and_then(|d| d.append.as_deref()))?;
     if let Some(a) = append {
         println!("iso: kernel cmdline append {a:?} (mb2 tag 1, the bootconf carrier)");
@@ -4992,11 +4260,8 @@ fn build_x86_64_iso(
 /// reaches an ISO the boot would then refuse at first boot.
 pub const MAX_CMDLINE_APPEND: usize = 256;
 
-/// Compose-time append validation (19-01, CPU-02): a CONFIGURED append
-/// must carry real content, fit the kernel's cmdline cap, and be
-/// printable (one loader line, one NUL-terminated tag string).  An
-/// absent key passes through untouched (the no-append emission stays
-/// byte-identical to the pre-token config).
+/// A configured append must be a nonblank line of printable ASCII within the kernel's
+/// command-line limit. Omit the key for no arguments.
 fn validate_append(append: Option<&str>) -> std::result::Result<Option<&str>, String> {
     let Some(a) = append else {
         return Ok(None);
@@ -5023,21 +4288,8 @@ fn validate_append(append: Option<&str>) -> std::result::Result<Option<&str>, St
     Ok(Some(a))
 }
 
-/// Emit the staged loader config from the committed template (14-05,
-/// D-03; 19-01 adds the append token): `# @R9-MODULE-DOC@` and
-/// `# @R9-APPEND-DOC@` lines are template documentation dropped by
-/// every emitter; a line carrying the `# @R9-MODULE@ ` marker is the
-/// module2 placeholder — emitted IN (the marker stripped, the line's
-/// indentation and payload kept) when a boot module is staged, dropped
-/// OUT for kernel-only ISOs.  The `@R9-APPEND@` token on the
-/// multiboot2 line substitutes ` <append>` when one is configured and
-/// strips to nothing when none is — the kernel-only AND module-bearing
-/// no-append emissions stay byte-identical to Phase 13's committed
-/// grub.cfg, the property the wired boot-iso FOD hash rides on (the
-/// unit test pins it against the exact 13-line config).  A configured
-/// append against a tokenless template is a LOUD error — the bootconf
-/// would be silently dropped (the seam drifted).  14-07's flake
-/// iso-builder shares the convention.
+/// Emit the module line only when a module is staged. Replace the append token with a
+/// space and the command line, or nothing, preserving the no-append layout.
 fn emit_grub_cfg(template: &str, module_staged: bool, append: Option<&str>) -> std::result::Result<String, String> {
     const MARKER: &str = "# @R9-MODULE@ ";
     const APPEND_TOKEN: &str = "@R9-APPEND@";
@@ -5051,16 +4303,8 @@ fn emit_grub_cfg(template: &str, module_staged: bool, append: Option<&str>) -> s
     let subst = append.map(|a| format!(" {a}")).unwrap_or_default();
     let mut out = String::new();
     for line in template.lines() {
-        // Doc lines drop WHOLE, before the marker scan: the committed
-        // template's documentation EMBEDS the marker literal in
-        // backticks (`# @R9-MODULE@ `), and a marker-first order
-        // mangled that comment through the module branch — the
-        // module-bearing emission carried a half-stripped doc line
-        // (latent since 14-05, caught by 19-01's module-bearing
-        // byte-stability pin).  The placeholder line itself never
-        // starts with a doc marker (`@R9-MODULE@ ` vs
-        // `@R9-MODULE-DOC@` differ right after MODULE), so the order
-        // is safe.
+        // Drop documentation first: it quotes the literal module marker and would
+        // otherwise emit a partial line.
         if DOC_MARKERS.iter().any(|m| line.trim_start().starts_with(m)) {
             continue;
         }
@@ -5175,8 +4419,7 @@ impl Test9pStep {
     }
 }
 
-/// `cargo xtask test-user`: the pure cores of the Rust userland crates,
-/// tested on the host (the backport plan's Initiative 3).
+/// `cargo xtask test-user`: run userland and r9term library tests on the host.
 struct TestUserStep;
 
 impl TestUserStep {
@@ -5189,9 +4432,7 @@ impl TestUserStep {
     }
 }
 
-/// `cargo xtask std-upstream-manifest`: the suite image's manifest, the
-/// chain's entries and upstream's own tests under `/t` (plan 09-13,
-/// STD-07).  Written, and held by a test to what this makes of the chain's.
+/// Build the suite manifest from the boot chain and upstream test binaries under `/t`.
 struct StdUpstreamManifestStep;
 
 impl StdUpstreamManifestStep {
@@ -5212,7 +4453,7 @@ impl StdUpstreamManifestStep {
             xtask::std_upstream::TARGETS.len(),
             xtask::std_upstream::IMAGE_DIR
         );
-        // aarch64 (plan 09-14): the tree's chain is `bootfs`.
+        // The arm64 boot chain is in `bootfs`.
         let arm64 = ws.join("xtask/manifests/arm64");
         let bootfs = std::fs::read_to_string(arm64.join("bootfs.toml"))?;
         let suite = xtask::std_upstream::image_manifest_for(
@@ -5232,10 +4473,8 @@ impl StdUpstreamManifestStep {
     }
 }
 
-/// `cargo xtask suite-args`: what the suite gate runs (plan 09-13,
-/// STD-07) — a line per binary: its name, its program, its arguments, its
-/// budget (seconds), the status pinned for it and its pinned counts.  The
-/// gate's script hands the lines to its driver.
+/// Emit each suite binary's command, time budget and expected status and counts for the
+/// guest driver.
 struct SuiteArgsStep {
     arch: Arch,
 }
@@ -5251,9 +4490,7 @@ impl SuiteArgsStep {
     }
 }
 
-/// `cargo xtask suite-check <capture>`: the suite gate's verdict, read
-/// off the driver's capture against the pins (plan 09-13, STD-07) — a
-/// binary a line, and an error where one is not at its pin.
+/// Check the driver's suite capture against the pinned results.
 struct SuiteCheckStep {
     capture: String,
     arch: Arch,
@@ -5279,9 +4516,7 @@ impl SuiteCheckStep {
     }
 }
 
-/// `cargo xtask std-upstream-report <capture>`: what each of upstream's
-/// own tests came to in a guest, into `RESULTS.md` between its markers
-/// (plan 09-13, STD-07).
+/// Render the guest's upstream test results as a Markdown report.
 struct StdUpstreamReportStep {
     capture: String,
 }
@@ -5318,8 +4553,7 @@ impl StdUpstreamReportStep {
     }
 }
 
-/// `cargo xtask std`: a program with std for r9, end to end (Phase 9, STD-01)
-/// — or, with `--test`, a libtest target (plan 09-13).
+/// Build a guest program with r9 std, or a libtest target with `--test`.
 struct StdStep {
     arch: Arch,
     program: String,
@@ -5353,8 +4587,7 @@ impl StdStep {
     }
 }
 
-/// `cargo xtask symbolize <elf> <pc>…`: the names of the addresses a
-/// fault printed (plan 09-18).
+/// Resolve fault addresses against a guest ELF.
 struct SymbolizeStep {
     elf: PathBuf,
     pcs: Vec<String>,
@@ -5506,14 +4739,7 @@ mod tests {
         );
     }
 
-    /// 14-05 (D-03): the kernel-only emission of the COMMITTED grub.cfg
-    /// template is byte-identical to Phase 13's staged loader config —
-    /// the property the wired boot-iso FOD hash rides on.  Reads the
-    /// real committed file (never a synthetic copy): any template edit
-    /// that leaks a `# @R9-MODULE*`/`# @R9-APPEND*` line or a stray
-    /// @R9-APPEND@ token into a kernel-only ISO fails HERE, before any
-    /// boot.  19-01: both no-append shapes (kernel-only AND
-    /// module-bearing) pin the empty-append byte-stability.
+    /// Pin the no-append output of the committed GRUB template with and without a module.
     #[test]
     fn grub_cfg_kernel_only_emission_is_phase13_identical() {
         let template = std::fs::read_to_string(
@@ -5521,7 +4747,6 @@ mod tests {
         )
         .expect("committed grub.cfg template readable");
         let emitted = emit_grub_cfg(&template, false, None).expect("emission");
-        // Phase 13's exact staged config (13 lines + trailing newline).
         let phase13 = concat!(
             "# x86_64/lib/grub.cfg — the D-02 boot chain's loader config (13-01).\n",
             "# Staged by xtask's ISO build at <iso>/boot/grub/grub.cfg next to the\n",
@@ -5538,10 +4763,6 @@ mod tests {
             "}\n",
         );
         assert_eq!(emitted, phase13);
-        // The module-bearing no-append emission over the SAME committed
-        // template: identical to the kernel-only one except the module2
-        // line IN — the current staged-config shape, byte-stable under
-        // the append seam (19-01's pin).
         let module_emitted =
             emit_grub_cfg(&template, true, None).expect("module emission");
         let phase13_module = phase13.replace(
@@ -5551,11 +4772,7 @@ mod tests {
         assert_eq!(module_emitted, phase13_module);
     }
 
-    /// 19-01 (CPU-02): the append seam — a configured append substitutes
-    /// ` <cmdline>` for the @R9-APPEND@ token on the multiboot2 line
-    /// (module-bearing and kernel-only alike), and a configured append
-    /// against a tokenless template is a LOUD error (the bootconf would
-    /// be silently dropped).
+    /// A configured append adds one separating space on the multiboot2 line.
     #[test]
     fn grub_cfg_append_substitutes_on_the_multiboot_line() {
         let template = std::fs::read_to_string(
@@ -5594,10 +4811,7 @@ mod tests {
         assert_eq!(emit_grub_cfg(tokenless, false, None).unwrap(), tokenless);
     }
 
-    /// 19-01: compose-time append validation — the kernel rejects
-    /// overlong bootconfs loudly at first boot; the emitter refuses
-    /// EARLIER.  Whitespace-only and control-character appends never
-    /// reach an ISO (one loader line, one NUL-terminated tag string).
+    /// Reject invalid command lines at compose time, before boot.
     #[test]
     fn append_validation_is_loud_at_compose_time() {
         assert_eq!(validate_append(None), Ok(None));
@@ -5613,9 +4827,7 @@ mod tests {
         assert!(validate_append(Some("a=1\tb=2")).is_err());
     }
 
-    /// 14-05 (D-03): the module-bearing emission carries the module2
-    /// line IN — the placeholder's indentation and payload kept, the
-    /// marker stripped — and every template documentation line dropped.
+    /// Keep the module line's indentation and payload when removing the marker.
     #[test]
     fn grub_cfg_module_emission_carries_the_module2_line() {
         let template = concat!(
@@ -5663,9 +4875,7 @@ mod tests {
         assert_eq!(negative_scan_hit_for(b"", false), None);
     }
 
-    /// The scan's Pitfall-N10 arm: the stray-IRQ line's lowercase shape is
-    /// a hit (once 07-06 arms the NIC's IRQ source, a stray interrupt is a
-    /// bind-ordering bug, not a cosmetic).
+    /// The stray IRQ diagnostic must fail the scan regardless of case.
     #[test]
     fn negative_scan_hits_stray_irq_line() {
         assert_eq!(negative_scan_hit_for(b"unhandled IRQ 36\r\n", false), Some("unhandled IRQ"));
@@ -5679,8 +4889,7 @@ mod tests {
     #[test]
     fn negative_scan_exempts_boot_fauth_only() {
         assert_eq!(negative_scan_hit_for(b"syscall 10 unimplemented\r\n", true), None);
-        // 01-33: the kernel's line now names its caller; the exemption is
-        // a prefix match, so the pid/process suffix must not defeat it.
+        // The fauth diagnostic may include a caller suffix.
         assert_eq!(
             negative_scan_hit_for(b"syscall 10 unimplemented (pid 2 boot)\r\n", true),
             None
@@ -5714,10 +4923,7 @@ mod tests {
         assert_eq!(count_marker_lines(b"tick 0\n", BOOT_TICK_MARKER), 1);
     }
 
-    /// The X64 facts stage's ordered-presence anchor (13-02): the q35
-    /// memory lines count only STRICTLY PAST the banner's byte offset —
-    /// a fact line that rode the wire before the banner can never
-    /// satisfy the stage.
+    /// A memory line before the banner cannot satisfy the facts stage.
     #[test]
     fn q35_memory_facts_count_only_after_the_banner() {
         let wire = b"q35: memory 0x0..0x9fc00 (0x9fc00) available\r\n\
@@ -5738,11 +4944,7 @@ mod tests {
         assert!(marker_position(b"no marker here", BOOT_Q35_MEMORY_MARKER.as_bytes()).is_none());
     }
 
-    /// The X64 gate's discovery stage (13-04) demands the MCFG parse,
-    /// the pciexbar audit, and the device-found markers only past the
-    /// facts stage's anchor: lines that rode the wire before the facts
-    /// were observed never satisfy the stage, and any missing marker
-    /// keeps it red (X64-03's presence contract).
+    /// Discovery markers must follow the memory facts.
     #[test]
     fn x64_discovery_markers_count_only_past_the_facts() {
         let wire = b"r9 from the Internet\r\n\
@@ -5774,11 +4976,7 @@ mod tests {
         assert!(!contains_marker(rejected, PCI_NET_DEVICE_MARKER.as_bytes()));
     }
 
-    /// The discovery stage's anchor is POSITIONAL (13-04): one burst
-    /// carries banner+facts+discovery together, so the anchor must sit
-    /// just past the LAST memory line — not at the capture length the
-    /// stage transition observed (which already includes the burst's
-    /// discovery lines and would deadlock the stage).
+    /// One read may contain the banner, memory facts and discovery together.
     #[test]
     fn discovery_anchor_is_the_last_memory_line_not_capture_length() {
         // One burst: the whole machine-info block arrives together.
@@ -5805,10 +5003,7 @@ mod tests {
         assert!(last_marker_line_end(b"banner\r\n", BOOT_Q35_MEMORY_MARKER).is_none());
     }
 
-    /// The X64 gate's tick stage (13-03) counts `tick` lines only past
-    /// the facts stage's anchor: a tick line that rode the wire before
-    /// the facts were observed never satisfies the stage, and the aarch64
-    /// profiles' whole-capture count (anchor 0) is unchanged.
+    /// An earlier tick cannot satisfy a later stage's count.
     #[test]
     fn x64_tick_lines_count_only_past_the_facts() {
         let wire = b"r9 from the Internet\r\n\
@@ -5818,9 +5013,6 @@ mod tests {
                      tick 0\r\n\
                      tick 1\r\n\
                      tick 2\r\n";
-        // The facts anchor sits just past the banner; the ticks anchor
-        // sits just past the last fact line (the stage sets it to the
-        // capture length at satisfaction time).
         let facts_after = marker_position(wire, b"r9 from the Internet")
             .map(|p| p + "r9 from the Internet".len())
             .unwrap_or(wire.len());
@@ -5908,9 +5100,7 @@ mod tests {
         c.into_bytes()
     }
 
-    // 20-09: the shared churn post-pass over the virtchurn vocabulary —
-    // a capture whose re-derived slope matches the kernel's and sits
-    // under the ceiling passes, reporting the parsed numbers.
+    // Exercise the shared churn checks with the aarch64 marker set.
     #[test]
     fn virtchurn_post_pass_accepts_a_bounded_slope() {
         let cap = churn_capture(10_000, 15_000, 1000, 1772);

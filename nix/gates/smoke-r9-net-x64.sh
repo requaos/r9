@@ -1,53 +1,7 @@
 #!/usr/bin/env bash
-# nix/gates/smoke-r9-net-x64.sh — the composed NET smoke gate as an r9
-# flake app (plan 01-24, D-07/D-09/D-16/D-19, HARN-08; moved from
-# Harvey bd7a698's nix/smoke-r9-net-x64.sh and rewired onto r9's own
-# supply, the 01-18/01-23 pattern).
-#
-# The SAME composed pipeline as the x86_64 tier-1 gate (kernel contract
-# → r9's image assembler → r9's iso-builder) but the assembled image is
-# the NET payload (r9's xtask/manifests/amd64/net.toml: the chain tree
-# + the ip-container binaries + the 6c C helpers + the /lib fixtures)
-# and the launch runs under gates/x86_64/smoke-r9-net.expect, which
-# drives the user-visible net flows through the packaged kernel's devip
-# #I tree in ONE boot — ipconfig static + dhcp (both NOT-L2-TRUTH
-# labeled), the duplicate-binding rejection, loopback ping + udp echo,
-# the no-address rejection, the tcp/7 echo leg — and exits 0/1 for CI.
-# smoke-r9-x64's own behavior is untouched.
-#
-# VENUE + NETDEV (16-06, HNET-01/D-02/D-05): the gate's venue stays
-# FIXED slirp — hermetic, unprivileged, CI-able (the tap/soak legs are
-# the soak app's, primary-host-only by construction).  The qemu
-# netdev+device argv flows from the SAME pinned TOML data the boot app
-# consumes — the emitter's output captured once below and exported as
-# R9_NETDEV_ARGV for the expect driver to split, ONE emission path
-# everywhere — with the D-04 hostfwd pair included; the driver's
-# hostfwd-* stages observe both loopback listeners on the HOST while
-# the guest runs (qemu binds them eagerly at netdev init).
-#
-# Rewired onto r9's own supply:
-#
-#   1. the image — `cargo xtask image --arch x86-64 --image net` from
-#      the r9 checkout replaces Harvey's in-checkout stage-build +
-#      subset-build + mkimage trio.  The image engine stages from the
-#      committed fixture root and writes target/images/x86_64/net.paq.
-#      Nothing is written outside the checkout (HARN-02); R9_SKIP_BUILD
-#      is deleted (the assembler's own staleness check is the only
-#      cache).
-#   2. compose — r9's exported iso-builder (R9_ISO_BUILDER: ONE
-#      reproducibility implementation) builds the ISO from the pinned
-#      kernel-x64 + the net bake as /boot/bootfs.paq.
-#   3. the gate — gates/x86_64/smoke-r9-net.expect spawns qemu with the
-#      composed ISO on -cdrom (q35, -nographic, the emitter's slirp
-#      argv) and asserts: chain boot (banner → paqfs → version → the %
-#      prompt) → the seam source → the static leg (ok/arp/venue-label/
-#      NETIP-DONE) → the duplicate-binding rejection (the devip error
-#      + the marker) → the ether unbind → the dhcp leg → the second
-#      unbind → the loopback leg (random/ping/udp-echo/NETIP-DONE) →
-#      the no-address rejection → the inline tcp/7 echo leg → the
-#      NET-SMOKE completion marker → the whole-capture post-passes
-#      (pid-warning-absent + nic-bind).  Markers are the ONLY proof —
-#      the supervisor's exit status is never trusted.
+# Boot the amd64 net image and check devip configuration, rejected bindings and loopback
+# traffic in one guest. Slirp exercises the IP stack; use the tap soak for layer-2
+# evidence.
 #
 # Env contract (the flake app apps.x86_64-linux.boot-r9-net-smoke-x64
 # exports the package paths; a standalone run needs the same values):
@@ -77,25 +31,13 @@
 #                       palloc_high_first=1 (every frame the kernel hands
 #                       out from the top of the machine, M12).
 #   R9_QEMU             default qemu-system-x86_64.
-#   R9_ACCEL            kvm (default) | tcg — no auto, no silent
-#                       downgrade (the Phase-13 discipline).
+#   R9_ACCEL            kvm (default) or explicit tcg.
 #   R9_CPU              override the cpu model (default: host under kvm,
 #                       qemu64 under tcg).
 #   KERNDATE            bake-time timestamp override; the wall clock
 #                       otherwise.
 #
-# Hygiene: the capture is rm -f'd BEFORE launch (a pre-seeded stale log
-# cannot pass — it starts empty and only this run's boot writes it);
-# the expect driver kills qemu's process group on every exit path;
-# THIS script's EXIT trap sweeps any survivor via a bracket-fixed pkill
-# keyed on this run's unique R9_RUN_TAG (exported below; the driver
-# adds it to qemu's argv as -name) — never a kernel-name class, so a
-# foreign r9 qemu (a dev's interactive boot-r9-x64, a parallel CI job)
-# is never matched.  The '[q]emu…' pattern cannot self-match the
-# harness shell's or pkill's own argv.  The tag's r9x64net- prefix
-# differs from the sibling x64 gates' tags so the gates' survivor
-# sweeps can never cross-kill.  Every output lives under R9_GATE_OUT;
-# nothing is written outside the checkout (T-01-78).
+# Delete stale captures before boot. Cleanup targets this run's tagged QEMU process.
 #
 # Wrapper provides (the flake app's runtimeInputs): the Rust toolchain
 # (cargo xtask image), qemu, expect, procps (the survivor sweep),
@@ -138,13 +80,7 @@ fi
 [ -f "$R9_NETDEV_EMITTER" ] && [ -x "$R9_NETDEV_EMITTER" ] \
 	|| err "R9_NETDEV_EMITTER $R9_NETDEV_EMITTER: not an executable file (want <pkg>/bin/r9-netdev-args)"
 
-# --- step 0c: the netdev argv — the emitter's slirp tokens (16-06) -----
-#
-# The venue stays FIXED slirp (D-02 — the header's VENUE + NETDEV
-# note); the argv flows from the same pinned TOML data the boot app
-# consumes, the D-04 hostfwd pair included.  Resolved ONCE here, before
-# any assembly spend, so an emitter failure is a named contract error —
-# and exported as R9_NETDEV_ARGV for the expect driver to split.
+# Get slirp arguments from the shared network emitter.
 
 NETDEV_ARGV=$("$R9_NETDEV_EMITTER" --mode slirp) \
 	|| err "the netdev emitter failed for mode slirp (its diagnostics are above; the argv comes only from the pinned r9 TOML — D-05)"
@@ -176,7 +112,7 @@ echo "   netdev emitter: $R9_NETDEV_EMITTER"
 echo "   netdev argv (slirp): $NETDEV_ARGV"
 echo "   shape:         q35 accel=$R9_ACCEL cpu=$R9_CPU"
 
-# --- step 1: the net image (r9's assembler replaces Harvey's bake) -----
+# Assemble the net image.
 
 mkdir -p "$R9_GATE_OUT"
 echo "== step 1/3: assembling image net (cargo xtask image --arch x86-64 --image net)"

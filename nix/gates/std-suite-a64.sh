@@ -1,20 +1,7 @@
 #!/usr/bin/env bash
-# nix/gates/std-suite-a64.sh — the aarch64 suite gate (plan 09-14,
-# STD-01/STD-04/STD-07): the std's own test suite passes on r9 under two
-# CPUs, and upstream's own tests of the std come to what is pinned for
-# each.
-#
-# The suite image (xtask/manifests/arm64/suite.toml) is bootfs's entries
-# and upstream's own tests of the std under /t; assembling it builds the
-# image's rust members (the examples, the std's suite and upstream's
-# targets) first (cargo xtask image).  `cargo xtask suite-args --arch
-# aarch64` says what the gate runs — /arm64/bin/stdsuite, then each of
-# upstream's — with each one's budget, and
-# gates/aarch64/std-suite.expect runs each in the guest, its output kept
-# in a file and read back between two markers, each within its budget.
-# The verdict is `cargo xtask suite-check --arch aarch64`: every binary
-# began and ended, rc's `$status` is the pinned one and libtest's counts
-# are the pinned ones.
+# Run the r9 std suite and upstream tests on arm64. `xtask suite-args` supplies the
+# programs and budgets. `xtask suite-check` checks the capture against
+# architecture-specific exit statuses and libtest counts.
 #
 # Env contract:
 #   R9_ROOT             the r9 checkout root (default $PWD).

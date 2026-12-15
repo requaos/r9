@@ -1,5 +1,3 @@
-/// Test
-///
 use crate::{Arch, DynError, Profile};
 
 use serde::{Deserialize, Serialize};
@@ -24,10 +22,11 @@ pub struct Build {
     pub target: String,
 }
 
-/// Config section
-/// currently available configuration sections are dev, ip, link, nodev, nouart
-/// the section name is becomes the prefix for the configuration option
-/// example usage for section "dev"
+/// `[config]` passes features to Cargo and derives cfg names from list keys:
+/// `dev = ["cap"]` emits `--cfg dev_cap`. Declare new cfg names in the workspace
+/// check-cfg list before using them in Rust.
+///
+/// Example with a flag and a named value:
 /// ```toml
 ///  dev = [
 ///     'arch',
@@ -35,10 +34,8 @@ pub struct Build {
 ///     'foo="baz"'
 ///  ]
 /// ```
-///  this will create the following configuration options
-///  dev_arch, dev_cap and dev_foo="baz"
 ///
-/// usage example:
+/// Corresponding cfg attributes:
 ///  ```rust
 /// #[cfg(dev_arch)]
 /// pub mod devarch;
@@ -56,13 +53,7 @@ pub struct Config {
     pub nodev: Option<Vec<String>>,
     pub nouart: Option<Vec<String>>,
 
-    /// platform/board possible values: empty, raspi3b, vfive2, nezha, virt etc.
-    ///
-    /// example usage
-    /// ´´´rust
-    /// #[cfg(platform = "virt")]
-    /// pub mod virt;
-    /// ```
+    /// Board selector emitted as a cfg value, e.g. `platform = "virt"`.
     pub platform: Option<String>,
 
     /// Filepath of DTB file relative to crate
@@ -103,31 +94,15 @@ pub struct Qemu {
     /// patched copy of the DTB (see prepare_initrd_dtb).
     pub initrd: Option<Initrd>,
 
-    /// The host-net mode tables as data (13-01 D-01a, re-shaped 16-01
-    /// D-05): a default selector plus one optional sub-table per mode
-    /// (slirp/tap/vmnet), emitted by the ONE shared builder
-    /// netdev_args through the apply_netdev front-end (the q35
-    /// generalization of the frozen-at-pin aarch64 apply_virt_netdev
-    /// emission — that consumer is NOT migrated).  Emit-only-when-set:
-    /// an absent table changes no existing argv shape.
+    /// Optional network mode tables and their default selector.
     pub netdev: Option<Netdev>,
 
-    /// Verbatim extra argv tokens appended after the structured keys —
-    /// the data path for machine-specific perturbations (13-04's
-    /// `-global q35-pcihost.MCFG=0xe0000000` moved-window profile).
-    /// Emit-only-when-set.
+    /// Extra QEMU arguments follow the structured options in the given order.
     pub extra: Option<Vec<String>>,
 }
 
-/// The [qemu.netdev] mode tables (13-01 D-01a, re-shaped 16-01 D-05):
-/// a `default` selector plus one OPTIONAL sub-table per host-net mode.
-/// Every mode's argv comes from ONE builder — netdev_args below —
-/// consumed by the in-process apply_netdev front-end AND the exported
-/// r9-netdev-args bin (Harvey's flake input; two front-ends, one
-/// emission).  The sub-table KEY is the selector name
-/// (slirp/tap/vmnet); each table's `mode` field is the qemu backend
-/// string it emits ("user", "tap", "vmnet-socket") — the two are
-/// distinct, never conflated.
+/// Both the q35 boot steps and `r9-netdev-args` select a backend from these tables. Only
+/// configured modes are available.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Netdev {
     /// default selector used when a caller passes no explicit mode
@@ -137,31 +112,23 @@ pub struct Netdev {
     /// the slirp/user table — the committed default venue
     pub slirp: Option<SlirpNetdev>,
 
-    /// the linux tap/bridge table (HNET-03; the helper path is
-    /// explicit data per 16-RESEARCH Pitfall 1 — the compiled-in
-    /// default helper is the nosuid store libexec on nixpkgs qemu)
+    /// Linux bridge settings. Name the helper explicitly because the Nix store
+    /// copy lacks the privileges needed to attach to the bridge.
     pub tap: Option<TapNetdev>,
 
-    /// the darwin socket_vmnet table (HNET-04 — documented-manual;
-    /// its data still lands in the ONE config so the emitter prints
-    /// the exact argv the darwin docs cite)
+    /// Darwin socket_vmnet backend.
     pub vmnet: Option<VmnetNetdev>,
 }
 
-/// [qemu.netdev.slirp] — the qemu "user" backend as data.  The hostfwd
-/// rules bind loopback host addresses ONLY (16-01 D-04): the host
-/// entry point for auth is 127.0.0.1:5670 -> guest 567, because a
-/// literal host:567 bind needs privilege on default Linux
-/// (ip_unprivileged_port_start 1024) and the hermetic default must
-/// stay zero-privilege; the 1:1 sysctl variant is docs-only.
+/// Slirp uses loopback host forwards. Mapping host 5670 to guest 567 avoids requiring
+/// privileged host ports on Linux.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlirpNetdev {
     /// qemu backend string ("user" — the slirp selector's backend;
     /// the selector KEY is "slirp", this is the wire name)
     pub mode: String,
 
-    /// PCI device model bound to the netdev (virtio-net-pci-non-transitional
-    /// — the modern-only, non-transitional transport, Phase 7 D-03)
+    /// The modern virtio-net PCI device model.
     pub device: String,
 
     /// hostfwd rules, appended to the -netdev token in order —
@@ -211,8 +178,7 @@ pub struct VmnetNetdev {
     /// PCI device model bound to the netdev
     pub device: String,
 
-    /// the socket_vmnet UNIX socket path (16-RESEARCH darwin facts;
-    /// /var/run/socket_vmnet is the conventional default)
+    /// Unix socket path for socket_vmnet, typically `/var/run/socket_vmnet`.
     #[serde(rename = "socket-path")]
     pub socket_path: String,
 
@@ -221,9 +187,7 @@ pub struct VmnetNetdev {
     pub pcap: bool,
 }
 
-/// The [qemu] initrd table: the image file plus the guest physical address
-/// the generic loader places it at (initrd PA is TOML data, per the Phase-3
-/// config-as-data convention).
+/// The initrd source and the guest physical address used by QEMU's generic loader.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Initrd {
     /// Filepath of initrd image relative to crate
@@ -297,27 +261,12 @@ pub struct Dist {
     /// Boot image format: "flat-gzip" (default when absent) or "elf".
     pub format: Option<String>,
 
-    /// Boot module staged into the x86_64 ISO at /boot/bootfs.paq with
-    /// the grub.cfg `module2` placeholder line emitted IN (14-05, D-03
-    /// — GRUB delivers bootfs as an mb2 tag-3 module; the kernel finds
-    /// it through the tag walker, never a fixed address).  `image:<name>`
-    /// names an r9-assembled image.  Absent key = kernel-only ISO: no
-    /// module staged, no module2 line emitted (the staged loader config
-    /// stays byte-identical to Phase 13's, so the wired boot-iso FOD hash
-    /// holds).
+    /// Stage `/boot/bootfs.paq` as a Multiboot2 module. `image:<name>` requests an
+    /// assembled archive. Omit the key for a kernel-only ISO.
     pub module: Option<String>,
 
-    /// The kernel cmdline append (19-01, CPU-02): substituted for the
-    /// template's `@R9-APPEND@` token on the multiboot2 line — GRUB
-    /// delivers it as the mb2 tag-1 string, which the kernel parses
-    /// into the ROOT env seed's bootconf pairs (the donor plan9.ini
-    /// shape — the `service=cpu` delivery seam, image-scoped per ISO;
-    /// 19-09's --system flag later rides it).  Absent/empty = the token
-    /// strips and the emission stays byte-identical to the no-append
-    /// shape; a configured value is validated at compose time (content,
-    /// the kernel's 256-byte cmdline cap, printable bytes only) — a
-    /// bootconf the boot would silently ignore or loudly reject never
-    /// reaches an ISO.
+    /// GRUB passes this string to the kernel as the Multiboot2 command line. Omit the key
+    /// for no append; an explicit blank value fails ISO composition.
     pub append: Option<String>,
 }
 
@@ -356,9 +305,7 @@ fn apply_build(cmd: &mut Command, rustflags: &mut Vec<String>, config: &Configur
     if let Some(config) = &config.build {
         let target = &config.target;
         cmd.arg("--target").arg(target);
-        // curve25519-dalek's build script would select the SIMD backend on
-        // x86_64 by default; the kernel targets must stay on the serial
-        // integer backend (no FP/SIMD in the crypto path, plan 06-04).
+        // Force the integer curve25519-dalek backend to avoid SIMD in kernel code.
         cmd.env("CARGO_CFG_CURVE25519_DALEK_BACKEND", "serial");
 
         if let Some(flags) = &config.buildflags {
@@ -379,7 +326,6 @@ fn apply_build(cmd: &mut Command, rustflags: &mut Vec<String>, config: &Configur
 
 fn apply_platform_config(cmd: &mut Command, rustflags: &mut Vec<String>, config: &Configuration) {
     if let Some(config) = &config.config {
-        // if the target will use features make them available
         if let Some(features) = &config.features {
             let mut joined = features.join(",");
             if !features.is_empty() && joined.is_empty() {
@@ -394,50 +340,40 @@ fn apply_platform_config(cmd: &mut Command, rustflags: &mut Vec<String>, config:
         }
 
         if let Some(devices) = &config.dev {
-            // get all [config] 'dev' settings
             for dev in devices {
                 rustflags.push("--cfg".into());
 
-                // prefix the setting
                 rustflags.push(format!("dev_{dev}"));
             }
         }
 
         if let Some(ips) = &config.ip {
-            // get all [config] 'ip' settings
             for ip in ips {
                 rustflags.push("--cfg".into());
 
-                // prefix the setting
                 rustflags.push(format!("ip_{ip}"));
             }
         }
         if let Some(links) = &config.link {
-            // get all [config] 'link' settings
             for link in links {
                 rustflags.push("--cfg".into());
 
-                // prefix the setting
                 rustflags.push(format!("link_{link}"));
             }
         }
 
         if let Some(nodevs) = &config.nodev {
-            // get all [config] 'nodev' settings
             for nodev in nodevs {
                 rustflags.push("--cfg".into());
 
-                // prefix the setting
                 rustflags.push(format!("nodev_{nodev}"));
             }
         }
 
         if let Some(nouarts) = &config.nouart {
-            // get all [config] 'nodev' settings
             for nouart in nouarts {
                 rustflags.push("--cfg".into());
 
-                // prefix the setting
                 rustflags.push(format!("nouart_{nouart}"));
             }
         }
@@ -563,14 +499,8 @@ fn apply_qemu_config(
     }
 }
 
-/// The ONE netdev argv builder (16-01, D-05): every -netdev /
-/// -device / filter-dump token for every mode, keyed on the selector
-/// name.  The fatal front-end: an unknown mode (or a mode whose
-/// sub-table this config lacks) prints the error and exits 1 — the
-/// eprintln/exit idiom (Initrd::loader_device_arg) — never a
-/// silently empty argv.  Both consumers (the in-process apply_netdev
-/// and the exported r9-netdev-args bin) route through this one
-/// implementation; nothing re-assembles netdev argv by hand.
+/// Build the selected QEMU network arguments or exit on an invalid or missing mode. The
+/// standalone emitter calls the checked builder directly to add its own usage message.
 pub fn netdev_args(config: &Configuration, mode: &str, pcap_path: Option<&str>) -> Vec<String> {
     match netdev_args_checked(config, mode, pcap_path) {
         Ok(args) => args,
@@ -646,19 +576,8 @@ pub fn netdev_args_checked(
     Ok(args)
 }
 
-/// The q35 netdev emission front-end (13-01 D-01a; a thin wrapper
-/// since 16-01 D-05): resolve the effective mode — these in-process
-/// call sites boot the TOML default (no explicit selector exists at
-/// either qemu step) — and push the ONE builder's argv onto the
-/// Command.  Gated on the config's platform == "q35": a non-q35
-/// config gains nothing.  Both x86_64 call sites (the interactive
-/// QemuStep arm AND BootTestStep) share this one emission, each
-/// passing its own per-step pcap path (target/qemu-<config>.pcap /
-/// target/boot-test-<config>.pcap — a gate never asserts against a
-/// previous run's capture).  The aarch64 `apply_virt_netdev` stays
-/// byte-untouched as the frozen-at-pin legacy consumer (OQ-2: no
-/// migration).  The device sits idle and unbound until a driver binds
-/// it — the 07-01 D-10 idle-NIC staging shape.
+/// Both q35 boot paths use the configured default mode and a separate capture path per
+/// step.
 pub fn apply_netdev(cmd: &mut Command, config: &Configuration, pcap_path: &str) {
     let q35 = config.config.as_ref().and_then(|c| c.platform.as_deref()) == Some("q35");
     if !q35 {
@@ -843,25 +762,9 @@ pub fn apply_to_qemu_step_with_overrides(
     apply_qemu_config(cmd, config, overrides, arch);
 }
 
-/// D-09/D-10: the aarch64-virt netdev stanza.  Every aarch64 virt qemu
-/// invocation (the interactive QemuStep AND BootTestStep — one shared
-/// emission) carries an idle, unbound virtio-net PCI device plus a per-run
-/// pcap capture of its netdev: the NIC is present from the first boot of
-/// every profile (D-10 always-on) while no kernel code probes it yet, and
-/// an untouched virtio device never asserts an interrupt, so existing
-/// profiles run byte-identically — the staging proof that the later driver
-/// layers (07-02+) land perturbation-free.  The pcap path is per-step and
-/// per-config (target/boot-test-<config>.pcap / target/qemu-<config>.pcap)
-/// so a gate never asserts against a previous run's capture.  Phase 9 lifts
-/// this flag shape into platform TOML (HNET-02); hardcoded here per D-09's
-/// no-speculative-machinery rule.
-///
-/// Gated on the resolved config's platform == "virt": the riscv64 leg's
-/// `-netdev type=user,id=net0` + virtio-net-device MMIO stanza is a
-/// separate emission site (NOT a device-model precedent), and raspi/x86_64
-/// configs gain nothing.  Both call sites are aarch64-only by construction
-/// (the QemuStep Aarch64 arm / BootTestStep's arch check), so the composed
-/// gate is arch == aarch64 AND platform == "virt".
+/// Both aarch64 virt boot paths attach a modern virtio-net PCI device and capture its
+/// traffic. Unlike q35, virt uses fixed slirp arguments. Each step supplies its own pcap
+/// path.
 pub fn apply_virt_netdev(cmd: &mut Command, config: &Configuration, pcap_path: &str) {
     let virt = config.config.as_ref().and_then(|c| c.platform.as_deref()) == Some("virt");
     if !virt {
@@ -957,10 +860,8 @@ mod tests {
         );
     }
 
-    /// D-16: `image:<name>` resolves to the assembled image under
-    /// target/images/<arch>/ — per the config's arch, workspace-relative,
-    /// and with no Harvey tree consulted (the scheme is a pure path
-    /// transform).  A bare `image:` prefix is a named error.
+    /// `image:<name>` resolves under the configured architecture's image directory
+    /// without reading any source files.
     #[test]
     fn initrd_image_scheme_resolves_under_target_images() {
         let initrd = Initrd { file: "image:smoke".to_string(), addr: 0x48000000 };
@@ -995,11 +896,7 @@ mod tests {
         assert_eq!(args, vec!["-M", "raspi3b", "-dtb", "aarch64/lib/bcm2710-rpi-3-b.dtb"]);
     }
 
-    /// D-09/D-10: the aarch64-virt netdev stanza — an idle, unbound
-    /// virtio-net-pci-non-transitional plus a per-run filter-dump pcap —
-    /// appends to virt configs only.  A non-virt platform (raspi shown; the
-    /// riscv64 leg emits its own MMIO stanza elsewhere) gains nothing, so
-    /// every non-virt argv shape stays byte-untouched.
+    /// Only virt configurations receive the PCI NIC and filter-dump arguments.
     #[test]
     fn virt_netdev_stanza_is_virt_only() {
         let virt: Configuration = toml::from_str(
@@ -1029,16 +926,8 @@ mod tests {
         assert_eq!(cmd.get_args().count(), 0);
     }
 
-    /// 13-01 (D-01a) / 16-01 (D-05): the [qemu.netdev] mode tables
-    /// emit the slirp default stanza from data on q35 — the sub-table
-    /// shape (default selector + [qemu.netdev.slirp]) carrying the
-    /// D-04 hostfwd set verbatim, loopback-bound host addresses only
-    /// (host 17010 -> guest 17010, host 5670 -> guest 567).  The
-    /// per-step pcap paths ride the caller's argument:
-    /// target/boot-test-q35shell.pcap (BootTestStep) /
-    /// target/qemu-q35shell.pcap (QemuStep).  pcap = false drops only
-    /// the filter-dump object; a non-q35 platform (virt shown) gains
-    /// nothing — its emission stays apply_virt_netdev's.
+    /// Check the default slirp arguments and forwarding rules emitted from q35
+    /// configuration.
     #[test]
     fn q35_netdev_stanza_emits_from_data() {
         let q35: Configuration = toml::from_str(
@@ -1089,10 +978,7 @@ mod tests {
         assert_eq!(cmd.get_args().count(), 0);
     }
 
-    /// A [qemu.netdev.slirp] table missing any required key is a
-    /// config error, not a silently partial stanza — serde names the
-    /// missing sub-table key before any qemu argv exists (16-01,
-    /// re-keyed from the flat-stanza trio guard).
+    /// A missing required slirp field must fail during deserialization.
     #[test]
     fn q35_netdev_table_requires_all_three_keys() {
         let bad = toml::from_str::<Configuration>(
@@ -1107,9 +993,7 @@ mod tests {
         );
     }
 
-    /// A [qemu.netdev] table without a default selector is a config
-    /// error — the in-process front-ends resolve their effective mode
-    /// from it (16-01, D-05).
+    /// The in-process boot paths require a default selector.
     #[test]
     fn netdev_table_requires_default_key() {
         let bad = toml::from_str::<Configuration>(
@@ -1124,10 +1008,7 @@ mod tests {
         );
     }
 
-    /// 16-01 (D-05) pcap gating, caller-side: the slirp table's
-    /// pcap = true alone emits NO filter-dump — the capture object
-    /// exists only when the builder is also handed a path.  The
-    /// default-path argv stays the four netdev/device tokens.
+    /// Capture requires both a request in the table and a path from the caller.
     #[test]
     fn netdev_args_without_pcap_path_emits_no_filter_dump() {
         let q35: Configuration = toml::from_str(
@@ -1149,11 +1030,7 @@ mod tests {
         );
     }
 
-    /// 16-01 (D-05), the two-front-ends rule pinned in-process:
-    /// apply_netdev (the qemu steps' front-end, resolving the TOML
-    /// default mode) and the shared builder emit byte-identical argv
-    /// for the same config and pcap path — the exported bin rides the
-    /// same builder, so its stdout is this same sequence.
+    /// The in-process front end and standalone builder must agree on the default mode.
     #[test]
     fn netdev_args_matches_apply_netdev_default_path() {
         let q35: Configuration = toml::from_str(
@@ -1172,11 +1049,7 @@ mod tests {
         assert_eq!(via_apply, via_builder);
     }
 
-    /// 16-01 Task 2 (D-05, HNET-03): the tap table emits the
-    /// bridge-attach stanza with br and helper VERBATIM — the explicit
-    /// helper is the NixOS-correct shape (the compiled-in default is
-    /// the nosuid store libexec, 16-RESEARCH Pitfall 1).  filter-dump
-    /// rides only when the caller supplies a pcap path.
+    /// Preserve the configured bridge and helper in the tap arguments.
     #[test]
     fn netdev_args_tap_emits_br_and_helper_verbatim() {
         let q35: Configuration = toml::from_str(
@@ -1205,11 +1078,7 @@ mod tests {
         assert_eq!(bare.len(), 4);
     }
 
-    /// 16-01 Task 2 (D-05, HNET-04): the vmnet table emits the
-    /// darwin socket_vmnet stanza from data — documented-manual this
-    /// era, but its argv is still emitted by the ONE builder so the
-    /// darwin docs cite exactly what this prints.  pcap = false keeps
-    /// the object off even when a path is supplied.
+    /// Check the Darwin socket_vmnet arguments without starting a VM.
     #[test]
     fn netdev_args_vmnet_emits_socket_path() {
         let q35: Configuration = toml::from_str(
@@ -1234,9 +1103,7 @@ mod tests {
         );
     }
 
-    /// 16-01 Task 2: an unknown mode is a LOUD error listing the valid
-    /// selectors — never a silently empty argv; a valid selector whose
-    /// sub-table this config lacks names the gap.
+    /// Unknown selectors must report the available modes.
     #[test]
     fn netdev_args_unknown_mode_is_a_loud_error() {
         let q35: Configuration = toml::from_str(
@@ -1259,11 +1126,7 @@ mod tests {
         );
     }
 
-    /// 16-01 Task 2: a tap table missing br or helper fails
-    /// deserialization — BOTH keys are required (the helper MUST be
-    /// explicit per Pitfall 1; a helper-less tap stanza would fall
-    /// back to the nosuid store default and fail obscurely inside
-    /// qemu).
+    /// A tap table requires both a bridge and a helper.
     #[test]
     fn netdev_tap_table_requires_br_and_helper() {
         let bad = toml::from_str::<Configuration>(
@@ -1277,9 +1140,7 @@ mod tests {
         );
     }
 
-    /// 13-01: the [qemu] extra list emits its tokens verbatim, in order,
-    /// after the structured keys — the data path 13-04's
-    /// `-global q35-pcihost.MCFG=0xe0000000` moved-window profile rides.
+    /// Keep extra arguments in order after the structured options.
     #[test]
     fn q35_extra_args_emit_verbatim_after_structured_keys() {
         let args = qemu_argv(
@@ -1312,9 +1173,7 @@ mod tests {
         );
     }
 
-    /// The emit-only-when-set regression guard: a [qemu] section without
-    /// the netdev table and the extra list emits NEITHER — every
-    /// pre-13-01 argv shape stays byte-identical.
+    /// Missing optional tables must add no arguments.
     #[test]
     fn minimal_qemu_section_emits_neither_netdev_nor_extra() {
         let args =

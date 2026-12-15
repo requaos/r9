@@ -1,59 +1,9 @@
-//! `cargo xtask test-9p`: run the 9P2000.aead wire pins on the host
-//! (WIRE-13, D-23).
-//!
-//! The step runs the `session` pins in the `crypto` crate and every file
-//! listed in `PORT_TESTS` under `port/tests/`, one leg per file with a
-//! scalar-backend twin each.  The guide's verification matrix names one
-//! command that runs the wire pins; this is it, and since DEBT-01 it is
-//! also the closing leg of `cargo xtask test` — the ordinary run's
-//! per-package legs cover the same files but not the per-file zero-test
-//! guard or the port scalar-backend twins, so both run.
-//!
-//! Each listed file pins one part of the dialect:
-//!
-//! - `crypto/src/session.rs`, `crypto/tests/session.rs` — WIRE-05, the
-//!   per-connection per-direction session keys.
-//! - `port/tests/aead_wire.rs` — WIRE-01, the header byte layout, and
-//!   WIRE-06, the opcode registry.
-//! - `port/tests/aead_tlv.rs` — WIRE-02, `ExtMask` and the TLV records.
-//! - `port/tests/aead_transport.rs` — WIRE-03, WIRE-05 and WIRE-11, the
-//!   sealed transport, the handshake and the anti-splicing pins.
-//! - `port/tests/aead_fid.rs` — WIRE-07 to WIRE-10, the handles, the
-//!   `FidTable`, the `FidShard` sweep and the qid.
-//! - `port/tests/aead_negotiate.rs` — WIRE-12 and WIRE-05, the `devmnt`
-//!   version selection and one whole sealed session.
-//! - `port/tests/aead_semantics.rs` — DIST-01/DIST-02/DIST-05, compound,
-//!   stream and reclaim semantics.
-//! - `port/tests/aead_lease.rs` — DIST-03/DIST-04, the lease record,
-//!   per-client fencing and the volatility cache.
-//! - `port/tests/union_test.rs` — DIST-06, the union route cache and soft
-//!   mounts.
-//! - `port/tests/mnt_ring_test.rs` — DIST-08/DIST-12, healthy replicas and
-//!   the shared ring.
-//! - `port/tests/aead_pager_test.rs` — DIST-16, the sealed-frame CAS and the
-//!   retiring-generation `BulkPage` drain.
-//!
-//! Refusing when a listed test file is absent is the point of listing the
-//! files here rather than globbing: a renamed or deleted file must fail the
-//! step loudly instead of shrinking it into a silent pass (T-04-51).  For
-//! the same reason a failing leg returns immediately, so no leg's status is
-//! dropped or masked by a later one (T-04-52), and a leg whose result lines
-//! report no passed tests is an error, so a filter that matches nothing
-//! cannot pass (T-04-39).
-//!
-//! Each listed `port/tests` file is **its own leg**, on both backends, so a
-//! file that lost every test fails by name (WR-08).  A `test result:` line
-//! carries no file name, so a leg that ran several files at once could not
-//! tie a zero count to the file it came from; one leg per file is what makes
-//! the zero-test guard precise.
-//!
-//! Every default leg has a **scalar-backend twin**: the host build links
-//! sha2's hardware SHA path and chacha20's NEON (or AVX2) backend, while the
-//! kernels run the scalar code, so the same wire pins must run on both.  The
-//! twin carries the crates' own soft-backend `--config` flags in its argument
-//! vector, never in `.cargo/config.toml` (lint rule R5).  Seven legs and
-//! their seven twins make fourteen commands, and since DEBT-01 the step is
-//! the closing leg of `cargo xtask test`.
+//! `cargo xtask test-9p` runs the listed crypto modules, crypto integration tests and
+//! port wire tests on the host. `cargo xtask test` includes this check. Each target runs
+//! with default and scalar backends so the kernel paths get the same coverage as
+//! host-accelerated code.
+//! Use explicit lists and separate commands: a missing test file or a filter matching no
+//! tests must fail by name rather than disappear in a package-wide total.
 
 use std::path::{Path, PathBuf};
 
@@ -134,9 +84,7 @@ pub fn command_specs(cargo: &Path) -> Vec<CommandSpec> {
         ]);
     }
 
-    // Legs 3 to 7: one leg per `port/tests` wire pin file.  A result line
-    // carries no file name, so only a leg per file can tie a zero count to
-    // the file that lost its tests (T-04-39, WR-08).
+    // One invocation per file lets us attribute an empty result to the correct target.
     for name in PORT_TESTS {
         bases.push(vec![
             "test".to_string(),
@@ -160,11 +108,7 @@ pub fn command_specs(cargo: &Path) -> Vec<CommandSpec> {
     specs
 }
 
-/// Refuse before anything runs when a listed test file is missing.
-///
-/// A listed-but-absent file would otherwise shrink the step into a silent
-/// pass, so this names the first missing path and returns before any leg
-/// runs (T-04-51).
+/// Check that every listed source and integration test exists before running Cargo.
 pub fn preflight(workspace: &Path) -> Result<()> {
     let mut listed: Vec<PathBuf> = Vec::new();
     for name in CRYPTO_TESTS {
@@ -183,9 +127,7 @@ pub fn preflight(workspace: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Run every leg through `runner`, stopping at the first spawn error,
-/// non-zero status or zero-test leg so no leg's status is dropped or masked
-/// by a later one (T-04-52, T-04-39).
+/// Stop at the first spawn error, failed command or empty result.
 pub fn run_specs(
     specs: &[CommandSpec],
     runner: &mut dyn FnMut(&CommandSpec) -> Result<LegOutcome>,
@@ -205,14 +147,8 @@ pub fn run_specs(
     Ok(())
 }
 
-/// Reject a leg whose result lines report no passed tests, which would be a
-/// silent pass (T-04-39).
-///
-/// A leg runs exactly one test binary, but cargo may print more than one
-/// `test result: ok.` line for it.  The leg is `Ok` only when there is at
-/// least one such line and **every** one reports a passed count above zero:
-/// one zero-passed line means a listed file lost every test, and it must not
-/// hide behind a sibling's positive line (WR-08).
+/// Require a positive pass count on every result line. A later successful line cannot
+/// compensate for a missing or empty test run.
 pub fn check_leg_output(spec: &CommandSpec, stdout: &str) -> Result<()> {
     let mut result_lines = 0usize;
     let mut positive_lines = 0usize;
@@ -309,8 +245,8 @@ mod tests {
         let specs = command_specs(cargo);
         assert_eq!(specs.len(), 34, "seventeen legs, each with a scalar twin: {specs:?}");
 
-        // Order: `crypto --lib session`, its twin, `crypto --test session`,
-        // its twin, then one leg per `PORT_TESTS` entry, each with its twin.
+        // Crypto library filters precede integration tests; each scalar run
+        // immediately follows its default counterpart.
         assert_eq!(specs[0].args, ["test", "--package", "crypto", "--lib", "session"]);
         assert_eq!(specs[2].args, ["test", "--package", "crypto", "--lib", "noise_ik"]);
         assert_eq!(specs[4].args, ["test", "--package", "crypto", "--lib", "cert"]);

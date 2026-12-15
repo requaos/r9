@@ -1,11 +1,8 @@
 //! RETIRE-01 — every kernel device registered in r9's devtab is safe Rust.
 //!
-//! The devtab is `port/src/namec.rs`'s `registry_attach` match.  For every
-//! arm this auditor resolves the device module, proves it is declared in
-//! `port/src/lib.rs` (or carries the attribute itself), and scans the module
-//! for `unsafe` outside the four documented floor modules.  The three device
-//! cores whose `#` arms are not wired yet (`#A`, `#V`, `#P`) are included so
-//! the checklist covers them the day `namec` grows the arm.
+//! Resolve device modules from `registry_attach` in `port/src/namec.rs`.
+//! Check for `forbid(unsafe_code)` on the declaration or in the module and
+//! scan for unsafe sites outside the documented floor modules.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -21,8 +18,8 @@ const TITLE: &str = "Every device in the devtab is safe Rust";
 /// these, but the exclusion is stated here so the rule is one constant.
 const FLOOR_MODULES: [&str; 4] = ["globalalloc", "mcslock", "devip_waker", "framestore"];
 
-/// Device cores that exist in `port/src/` before their `namec` arms land.
-/// Once an arm lands, the registry wins and this hint is ignored.
+/// Audit these modules even if their registry arms are absent. Registered
+/// modules take precedence and are counted only once.
 const UNREGISTERED_CORES: [(char, &str); 3] =
     [('A', "devaudio"), ('V', "devvm"), ('P', "devvirtioport")];
 

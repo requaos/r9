@@ -1,9 +1,7 @@
 # nix/r9-mkpaqfs.nix — r9's pure-Rust paqfs writer as a host binary.
 #
 # tools/r9-mkpaqfs is the built-in default of `cargo xtask image`; this
-# derivation installs the same release binary as `bin/mkpaqfs`, so the
-# devshell's R9_MKPAQFS and the gate wrappers use the Rust writer rather
-# than Harvey's C mkpaqfs or a plan9port host build.
+# derivation packages the same writer for use outside xtask.
 {
   pkgs,
   toolchain,

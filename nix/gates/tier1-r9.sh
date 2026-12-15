@@ -1,34 +1,5 @@
 #!/usr/bin/env bash
-# nix/gates/tier1-r9.sh — the r9-side aarch64 tier-1 gate as an r9 flake
-# app (plan 01-21, D-07/D-09/D-16/D-19, HARN-08).  Moved from Harvey
-# bd7a698's nix/tier1-r9.sh and rewired onto r9's own supply.  Runs the
-# same composed pipeline as nix/gates/smoke-r9.sh but launches qemu under
-# gates/aarch64/tier1-r9.expect, which types ONE sweep line at the %
-# prompt (r9's devcons serves reads) and asserts the marker set against
-# the serial wire.  The smoke's own behavior is untouched.
-#
-# The pipeline, each step loud on failure:
-#
-#   1. the image — `cargo xtask image --arch aarch64 --image bootfs`
-#      from the r9 checkout replaces Harvey's in-checkout userland build
-#      and bake.  The image engine stages from the read-only flake tree
-#      and writes target/images/aarch64/bootfs.paq; the tier-1 payload
-#      (/arm64/bin/h* binaries, /lib/tier1-sweep.rc, /lib/tier1/* fixed
-#      inputs) rides the same manifest.  Nothing is written into the
-#      Harvey tree (HARN-02).
-#   2. DTB patch: a throwaway copy of the package's selected DTB
-#      (virt-gicv3.dtb by default) gets /chosen linux,initrd-start/-end as
-#      two 32-bit BE cells, high word first (dtc has no 8-byte property
-#      type).  Mirrors r9's xtask/src/config.rs prepare_initrd_dtb.  The
-#      copy lives under R9_GATE_OUT.
-#   3. the gate — gates/aarch64/tier1-r9.expect spawns qemu with serial
-#      on stdio (-nographic) and asserts: staged boot → one typed line
-#      `rc /lib/tier1-sweep.rc r9` → staged marker waits (float canary
-#      T1-OK float-d01 on BOTH kernels, D-01) → T1-DONE → the whole-file
-#      post-pass (every expected T1-OK, the T1-SKIP set EQUAL to the
-#      known write-flow/build-chain list, zero T1-FAIL, zero panic).
-#      Markers are the ONLY proof — the supervisor's exit status is
-#      never trusted.
+# Boot arm64 bootfs and verify the tier-1 command sweep against its serial markers.
 #
 # Env contract:
 #   R9_ROOT        the r9 checkout root (default $PWD); the app is run
@@ -58,11 +29,6 @@
 # '[q]emu…' pattern cannot self-match the harness shell's or pkill's own
 # argv.
 #
-# Wrapper provides (the flake app's runtimeInputs): PLAN9 with $PLAN9/bin
-# LAST on PATH; the Rust toolchain (cargo xtask image); qemu, dtc
-# (fdtput), git, expect and the text tools the marker computation needs.
-# Standalone use needs the same tools on PATH.
-#
 # usage: nix run .#boot-r9-tier1   (from the r9 repo root)
 
 set -e
@@ -72,7 +38,7 @@ R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/tier1-r9}"
 
 err() { echo "error: $*" >&2; exit 1; }
 
-# --- step 0: the tree, checkout and kernel package contract -----------
+# Check the checkout and kernel package.
 
 [ -f "$R9_ROOT/Cargo.toml" ] \
 	|| err "R9_ROOT=$R9_ROOT is not an r9 checkout (missing Cargo.toml) — run the app from the r9 repo root"
@@ -138,7 +104,7 @@ echo "== kernel:      $R9_KERNEL"
 echo "== dtb:         $R9_DTB_SRC"
 echo "== shape:       $R9_MACHINE accel=$R9_ACCEL cpu=$R9_CPU"
 
-# --- step 1: the bootfs image (r9's assembler replaces Harvey's bake) --
+# Assemble bootfs.
 
 mkdir -p "$R9_GATE_OUT"
 echo "== step 1/4: assembling image bootfs (cargo xtask image --arch aarch64 --image bootfs)"
@@ -148,33 +114,8 @@ R9_INITRD="$R9_ROOT/target/images/aarch64/bootfs.paq"
 [ -s "$R9_INITRD" ] || err "$R9_INITRD missing/empty after assembly (the bootfs manifest bakes it)"
 echo "== image ok: $R9_INITRD"
 
-# --- step 2: the expected marker sets (computed, never a second
-#     hardcoded list — subset-exec.sh's 06-06 rule).  The OK set: tier
-#     entries map to marker names (basename; dir:target → target) minus
-#     the never-swept members (the boot chain rides the 05-03 trace;
-#     7c/7l/cc ride the canary markers) minus stacksmoke (its T1-OK is
-#     the donor termrc's line; the r9 boot's own stacksmoke stage covers
-#     it here) minus every SKIP-named member (the donor-guarded legs
-#     emit T1-SKIP on r9) — plus the fixed markers float-d01 (D-01),
-#     libtest-tdraw, forkstress, writeprobe, cexecprobe, cexeccreate,
-#     rcloseprobe, brkprobe and fpprobe.
-#     These are fixed because no tiers/tier1-cmds.txt entry names them:
-#     float-d01 is a canary check, libtest-tdraw a libtest binary,
-#     forkstress (20-03, the WINDOWS #49 pin) a build/aarch64 fixture
-#     baked only into the r9 image, writeprobe (20-08, the pin for the
-#     aarch64 rfork fd-group split, devmnt write and DMDIR/union create
-#     ports) the r9-only write-flow probe over a ramfs mount, cexecprobe
-#     (20-10, the pin for the aarch64 close-on-exec sweep), cexeccreate
-#     (20-11, `cexecprobe -c', the pin for r9 437b752's create(OCEXEC)
-#     on both create arms), rcloseprobe (20-11, the pin for r9
-#     5629cf0's ORCLOSE remove-on-close on /srv and /env), brkprobe
-#     (20-07/20-10, the lone-member RFMEM brk pin, D-09) and fpprobe
-#     (the pin for r9 2edfdf8's per-proc user FP/SIMD state) r9-only
-#     build/aarch64 fixtures.  Listing them here makes a missing T1-OK
-#     forkstress, writeprobe, cexecprobe, cexeccreate, rcloseprobe,
-#     brkprobe or fpprobe red the post-pass.  The SKIP set is extracted
-#     VERBATIM from tier1-sweep.rc's r9-venue SKIP lines (the file is the
-#     source of truth). ---
+# Derive expected names from the tier list and skips from the rc sweep. Exclude the boot
+# chain and separate canaries, then add the r9-only probes absent from the command list.
 T1_SKIP=$("$GREP" -oE '(^|[[:space:]])echo T1-SKIP [A-Za-z0-9.-]+' "$R9_ROOT/xtask/fixtures/root/build/aarch64/tier1-sweep.rc" \
 	| awk '{print $NF}' | sort -u | tr '\n' ' ')
 T1_OK_ALL=$(
@@ -203,7 +144,7 @@ R9_EXPECT_SKIP="$T1_SKIP"
 export R9_EXPECT_OK R9_EXPECT_SKIP
 echo "== expected on r9: $(echo "$R9_EXPECT_OK" | wc -w | tr -d ' ') T1-OK markers + $(echo "$R9_EXPECT_SKIP" | wc -w | tr -d ' ') T1-SKIP markers (computed)"
 
-# --- step 3: DTB patch (the Phase-4 fdtput recipe; see the header) ----
+# Patch a private copy of the DTB.
 
 TMPD=$(mktemp -d "$R9_GATE_OUT/run.XXXXXX")
 # The per-run unique tag — exported so tier1-r9.expect adds it to

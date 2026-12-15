@@ -1,29 +1,7 @@
-//! The cross-repo trap-frame drift gate, dual-arch (D-02b).  Parses
-//! the frozen `sys/bootstrap/arm64/include/ureg.h` AND
-//! `sys/bootstrap/amd64/include/ureg.h` and asserts the Ureg field
-//! names/order/count match the pinned tables r9's TrapFrame and x86_64
-//! Ureg are built against (aarch64/ABI.md and amd64/ABI.md kernel-side
-//! enforcement appendices).  The in-crate const asserts
-//! (aarch64/src/trap.rs, x86_64/src/dat.rs) are always on; this gate
-//! fails every boot-test profile on drift — an ABI mismatch is a
-//! build failure, not a runtime mystery.
-//!
-//! Phase 16 retired the external-tree resolver: the headers are the
-//! committed carried supply, so each arm reads its own arch directory
-//! with no environment variable in play.
-//!
-//! Plain text parsing — no crate.  The headers are frozen,
-//! hand-maintained files, so the parser is deliberately narrow, per
-//! arch:
-//!   - aarch64: `u64int <name>;` declarations inside
-//!     `typedef struct Ureg { ... }`, the r30/link union ONE slot
-//!     (named by its first member).
-//!   - amd64: `u64int`/`u16int` declarations inside the bare
-//!     `struct Ureg { ... }` (no typedef wrapper), with the u16int
-//!     ds/es/fs/gs quartet pinned EXPLICITLY as four fields of ONE
-//!     qword (slots 15-18, bytes 120-126 of the 184-byte frame) —
-//!     never skipped or wildcarded (Pitfall 9: a relaxed parser
-//!     certifies nothing).
+//! Compare each pinned `sys/bootstrap/<objtype>/include/ureg.h` with the kernel's
+//! expected Ureg fields. The arm64 r30/link union occupies one slot; amd64 ds/es/fs/gs
+//! are four u16 fields in one qword. Check the names and order separately from the
+//! kernel's compile-time layout assertions.
 
 use std::fs;
 
@@ -99,7 +77,6 @@ pub fn run_check() -> Result<CheckStatus> {
         }
     }
 
-    // Arm 2: amd64 (the Phase 14 XEXEC-01 frozen header).
     let mut amd64 = CheckStatus::SkippedNoHeader;
     match bootstrap::dir(Arch::X86_64) {
         Err(e) => {
@@ -136,11 +113,8 @@ pub fn run_check() -> Result<CheckStatus> {
     }
 }
 
-/// The boot-test precondition: drift fails the run, and so does a
-/// missing header — the cross-repo gate is the point of the harness.
-/// Each arch requires ITS OWN frozen header: aarch64 profiles pin
-/// sys/bootstrap/arm64/include/ureg.h, x86_64 profiles pin
-/// sys/bootstrap/amd64/include/ureg.h.
+/// Boot tests require the matching `sys/bootstrap` header. Both absence and
+/// layout drift fail the run before QEMU starts.
 pub fn check_for_boot_test(arch: Arch) -> Result<()> {
     let dir = bootstrap::dir(arch)?;
     let (header, arm) = match arch {

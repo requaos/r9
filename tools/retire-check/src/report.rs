@@ -191,7 +191,7 @@ impl Report {
         }
     }
 
-    /// The human Phase 16 burn-down report.
+    /// Human-readable retirement report.
     pub fn human(&self) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "Phase 16 Harvey Retirement — burn-down");

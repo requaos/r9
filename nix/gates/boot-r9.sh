@@ -1,36 +1,7 @@
 #!/usr/bin/env bash
-# nix/gates/boot-r9.sh — the plain aarch64 boot as an r9 flake app
-# (plan 01-21, D-07/D-09/D-16/D-19, HARN-08).
-#
-# Moved from Harvey bd7a698's nix/boot-r9.sh and rewired onto r9's own
-# supply:
-#
-#   1. the image — `cargo xtask image --arch aarch64 --image bootfs`
-#      from the r9 checkout replaces Harvey's in-checkout userland build
-#      and bake.  The image engine stages from the read-only flake tree
-#      and writes target/images/aarch64/bootfs.paq.  Nothing is written
-#      into the Harvey tree (HARN-02), and no namespace transport is
-#      involved.
-#   2. DTB patch: a throwaway copy of the package's selected DTB
-#      (virt-gicv3.dtb by default) gets /chosen linux,initrd-start/-end as
-#      two 32-bit BE cells, high word first (dtc has no 8-byte property
-#      type).  Mirrors r9's xtask/src/config.rs prepare_initrd_dtb.  The
-#      copy lives under R9_GATE_OUT.
-#   3. launch — qemu argv from the selection below (the r9 kernel
-#      dispatches its GIC driver on the DTB's compatible string, so one
-#      kernel-virt.elf serves both machine shapes):
-#        qemu-system-aarch64 -M virt,gic-version=3 -cpu $R9_CPU
-#          -smp "${R9_SMP:-2}" -m 1024M -accel $R9_ACCEL -kernel <r9 ELF>
-#          -dtb <patched copy>
-#          -device loader,file=<bootfs.paq>,addr=0x48000000
-#          -netdev user,id=n0 -device virtio-net-pci-non-transitional,netdev=n0
-#          -nographic
-#      Default: gicv3 everywhere; -accel hvf -cpu host on darwin-aarch64
-#      (hvf rejects gicv2), TCG + cortex-a72 elsewhere.  qemu runs in the
-#      FOREGROUND with stdio inherited — the user's terminal IS the
-#      console (ctrl-a x to quit).  A foreground child rather than exec so
-#      the EXIT trap reclaims the patched-DTB run directory (same console
-#      semantics: qemu is the group's foreground process).
+# Boot the packaged aarch64 kernel with the checkout's bootfs image. QEMU's generic loader
+# places the archive in RAM; a private DTB copy supplies its bounds. Keep QEMU in the
+# foreground so the EXIT trap can remove that copy.
 #
 # Env contract:
 #   R9_ROOT        the r9 checkout root (default $PWD); the app is run
@@ -59,10 +30,6 @@
 #                  to (default bootargs); only read when R9_BOOTARGS is
 #                  non-empty.
 #
-# Wrapper provides (the flake app's runtimeInputs): PLAN9 with $PLAN9/bin
-# LAST on PATH; the Rust toolchain (cargo xtask image); qemu, dtc
-# (fdtput), git and expect.  Standalone use needs the same tools on PATH.
-#
 # usage: nix run .#boot-r9   (from the r9 repo root)
 
 set -e
@@ -72,7 +39,7 @@ R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/boot-r9}"
 
 err() { echo "error: $*" >&2; exit 1; }
 
-# --- step 0: the tree, checkout and kernel package contract -----------
+# Check the checkout and kernel package.
 
 [ -f "$R9_ROOT/Cargo.toml" ] \
 	|| err "R9_ROOT=$R9_ROOT is not an r9 checkout (missing Cargo.toml) — run the app from the r9 repo root"
@@ -132,7 +99,7 @@ echo "== kernel:      $R9_KERNEL"
 echo "== dtb:         $R9_DTB_SRC"
 echo "== shape:       $R9_MACHINE accel=$R9_ACCEL cpu=$R9_CPU"
 
-# --- step 1: the bootfs image (r9's assembler replaces Harvey's bake) --
+# Assemble bootfs.
 
 mkdir -p "$R9_GATE_OUT"
 TMPD=$(mktemp -d "$R9_GATE_OUT/run.XXXXXX")
@@ -149,9 +116,7 @@ R9_INITRD="$R9_ROOT/target/images/aarch64/bootfs.paq"
 [ -s "$R9_INITRD" ] || err "$R9_INITRD missing/empty after assembly (the bootfs manifest bakes it)"
 echo "== image ok: $R9_INITRD"
 
-# --- step 2: DTB patch + qemu launch ---------------------------------
-# (the Phase-4 fdtput recipe — two 32-bit BE cells, high word first —
-# and the step-0b-selected virt argv; see the header)
+# The DTB encodes each initrd address as two big-endian cells, high word first.
 
 DTB="$TMPD/virt-patched.dtb"
 # cp duplicates the store file's READ-ONLY mode (r--r--r--) — make the
@@ -171,11 +136,7 @@ LO=$(printf '0x%x' $((END & 0xffffffff)))
 fdtput -t x "$DTB" /chosen linux,initrd-end "$HI" "$LO" \
 	|| err "fdtput linux,initrd-end patch failed"
 
-# opt-in boot string (20-13, ARM-10): with R9_BOOTARGS set and
-# non-empty, one more fdtput writes it as a string property on /chosen
-# of the throwaway copy (property name R9_BOOTARGS_PROP, default
-# bootargs) for the kernel's DTB bootconf reader.  Unset or empty:
-# nothing runs and the copy is byte-identical to the two-patch default.
+# Only patch the selected /chosen property for a nonempty override.
 if [ -n "${R9_BOOTARGS:-}" ]; then
 	R9_BOOTARGS_PROP="${R9_BOOTARGS_PROP:-bootargs}"
 	echo "   bootargs: /chosen/$R9_BOOTARGS_PROP = '$R9_BOOTARGS'"
@@ -183,9 +144,7 @@ if [ -n "${R9_BOOTARGS:-}" ]; then
 		|| err "fdtput /chosen $R9_BOOTARGS_PROP patch failed"
 fi
 
-# D-10: the standard boot speaks Ethernet — the always-on NIC rides every
-# composed boot (the flag shape Phase 9's HNET-02 single-sources into
-# platform TOML; no filter-dump object here — capture stays a gate feature).
+# Attach the same modern PCI NIC as the virt gates, without their packet capture.
 set -- qemu-system-aarch64 \
 	-M "$R9_MACHINE" -cpu "$R9_CPU" -smp "${R9_SMP:-2}" -m 1024M -accel "$R9_ACCEL" \
 	-kernel "$R9_KERNEL" \

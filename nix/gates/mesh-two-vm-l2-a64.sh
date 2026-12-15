@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# nix/gates/mesh-two-vm-l2-a64.sh — the certified mesh gate over a real
-# layer-2 link (DIST-15 Part B, plan 06-08).
+# Exercise the arm64 mesh over a layer-2 link.
 #
 # Venues:
 #   R9_MESH_VENUE=vmnet   socket_vmnet_client on the owner's bridge

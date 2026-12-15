@@ -1,4 +1,4 @@
-//! Phase 16 Harvey retirement checklist scanner.
+//! Harvey retirement checklist scanner.
 //!
 //! One deterministic, machine-verifiable scoreboard for `RETIRE-01` through
 //! `RETIRE-05`.  Each auditor is read-only over the repository root; no

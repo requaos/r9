@@ -1,43 +1,6 @@
 #!/usr/bin/env bash
-# nix/gates/services-r9-x64.sh — the r9-x64 SERVICES gate as an r9 flake
-# app (plan 01-23, D-07/D-09/D-16/D-19, HARN-08; moved from Harvey
-# bd7a698's nix/services-r9-x64.sh).
-#
-# The SAME composed pipeline as nix/gates/tier1-r9-x64.sh (kernel
-# contract → r9's image assembler → r9's iso-builder) but the image is
-# the SERVICES image (xtask/manifests/amd64/services.toml: the chain
-# tree + the tier-1 h* helpers + the tier-2 services set computed from
-# tiers/tier2-services.txt + the net members + the sweep's /boot-side
-# members + services-sweep.rc at /lib with the services-termrc
-# override), and the launch runs under gates/x86_64/services-r9.expect,
-# which asserts the sweep's SVC marker contract against the serial
-# wire and exits 0/1 for CI.
-#
-# Rewired onto r9's own supply (the 01-18/01-21 pattern):
-#
-#   1. the image — `cargo xtask image --arch x86-64 --image services`
-#      from the r9 checkout replaces Harvey's in-checkout stage-build +
-#      subset-build + mkimage pair.  The image engine stages from the
-#      committed fixture root (including the 4303-file font tree) and
-#      writes target/images/x86_64/services.paq.  Nothing is written
-#      outside the checkout (HARN-02).
-#   2. the expected marker sets are COMPUTED here (step 2) from the
-#      committed tier data + the committed sweep script in the
-#      fixture root — never a second hardcoded list (the donor gate's
-#      compute_svc_expected discipline).
-#   3. compose — r9's exported iso-builder (R9_ISO_BUILDER) builds the
-#      ISO from the pinned kernel-x64 + the services bake as
-#      /boot/bootfs.paq.
-#   4. the gate — gates/x86_64/services-r9.expect spawns qemu with the
-#      composed ISO on -cdrom (q35, -nographic) and asserts: banner →
-#      paqfs → version → the services sweep from the boot flow (the
-#      services image's termrc runs it — no typed line) with the net
-#      bring-up preceding the daemons → every subject's verdict →
-#      SVC-DONE → the % prompt → the whole-capture post-pass (every
-#      computed subject earned SVC-OK or its declared conditional
-#      SVC-SKIP, the converse on every emitted SVC-SKIP, zero
-#      SVC-FAIL, zero panic).  Markers are the ONLY proof — the
-#      supervisor's exit status is never trusted.
+# Assemble the amd64 services image and drive its rc sweep over the serial console. Derive
+# the expected service markers from the checked-in fixtures.
 #
 # Env contract (the flake app apps.x86_64-linux.boot-r9-services-x64
 # exports the package paths; a standalone run needs the same values):

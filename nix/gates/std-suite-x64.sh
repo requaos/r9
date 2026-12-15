@@ -1,29 +1,7 @@
 #!/usr/bin/env bash
-# nix/gates/std-suite-x64.sh — the suite gate (plan 09-13, STD-07): the
-# std's test suite passes on r9 under two CPUs, and upstream's own tests
-# of the std come to what is pinned for each.
-#
-# The suite image (xtask/manifests/amd64/suite.toml) is the chain's
-# entries and upstream's own tests of the std under /t; assembling it
-# builds the chain's rust members and upstream's targets first (cargo
-# xtask image: build-std over the overlay for both).  `cargo xtask
-# suite-args` says what the gate runs — /amd64/bin/stdsuite, the std's
-# own suite, then each of upstream's — with each one's budget, and
-# gates/x86_64/std-suite.expect runs each in the guest, its output kept
-# in a file and read back between two markers, each within its budget (the
-# plan's: at least eight times its time under TCG on two E-cores alone,
-# never under 600 s); a budget spent says how many processes exited
-# meanwhile — many, a slow runner's day; none, a hang.
-#
-# The verdict is the capture's, read by `cargo xtask suite-check`: every
-# binary began and ended, rc's `$status` is the pinned one and libtest's
-# counts are the pinned ones — a test that went missing, or one that began
-# to fail, is the gate's red.  The pins live in xtask::std_upstream.
-#
-# The leg asks the host for a boot and nothing more.  CI runs it under
-# explicit TCG: the whole image is eight minutes on two E-cores alone, and
-# fifty-eight beside a busy loop — where its first two binaries take twice
-# the floor: a day that is red by name, at its first budget.
+# Run the r9 std suite and upstream tests on x86_64. `xtask suite-args` supplies the
+# programs and budgets. `xtask suite-check` requires matching start and end markers, exit
+# statuses and libtest counts for every program.
 #
 # Env contract:
 #   R9_ROOT             the r9 checkout root (default $PWD).

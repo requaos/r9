@@ -35,6 +35,7 @@ impl CompoundRequest {
         }
         let tag = u16::from_le_bytes([buf[5], buf[6]]);
         let count = u16::from_le_bytes([buf[7], buf[8]]) as usize;
+        // Each nested frame needs at least size, type and tag before we reserve slots.
         let max_possible_ops = (buf.len() - 9) / 7;
         if count > max_possible_ops {
             return Err("compound op count exceeds buffer capacity");

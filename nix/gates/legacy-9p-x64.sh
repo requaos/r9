@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# nix/gates/legacy-9p-x64.sh — the legacy 9P interop gate as an r9 flake
-# app (plan 06-07, DIST-07, D-04).
+# Check legacy 9P interoperability on x86_64.
 #
 # The services image (it boots exportfs on TCP 564 from cpurc) is
 # composed into a q35 ISO and launched under gates/x86_64/legacy-9p.expect
@@ -92,16 +91,8 @@ R9_LEGACY_LOG="${R9_LEGACY_LOG:-$R9_GATE_OUT/legacy-9p.log}"
 R9_QEMU="${R9_QEMU:-qemu-system-x86_64}"
 rm -f "$R9_LEGACY_LOG"
 
-# The legacy leg of the D-04 hostfwd pair: host R9_LEGACY_PORT -> guest 564
-# (the legacy 9P port), bound on the loopback side alone as the sibling
-# gates' pair is (xtask's emitter: tcp:127.0.0.1:17010-:17010); the driver
-# dials the same variable.  The host side is NOT 564, the plan's number:
-# this host's net.ipv4.ip_unprivileged_port_start is 1024, so a bind of 564
-# by the unprivileged user is refused (EACCES) where 1024 binds, and this
-# gate's first x86_64 runs (2026-12-12) died at spawn three times in a row
-# — "Could not set up host forwarding rule 'tcp::564-:564'".  The NIC is
-# the non-transitional card: the kernel is modern-only and rejects
-# 1af4:1000 at discovery.
+# Forward an unprivileged loopback port to guest port 564. Use the modern PCI NIC because
+# the kernel rejects transitional network devices.
 R9_LEGACY_PORT="${R9_LEGACY_PORT:-29564}"
 R9_NETDEV_ARGV="-netdev user,id=legacy0,hostfwd=tcp:127.0.0.1:${R9_LEGACY_PORT}-:564 -device virtio-net-pci-non-transitional,netdev=legacy0"
 export R9_ISO R9_LEGACY_LOG R9_QEMU R9_MACHINE=q35 R9_CPU R9_ACCEL R9_NETDEV_ARGV R9_LEGACY_PORT

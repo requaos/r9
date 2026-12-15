@@ -46,7 +46,7 @@ pub const LAB_DOMAIN: &str = "lab.r9";
 /// The second domain in the federation suite.
 pub const PARTNER_DOMAIN: &str = "partner.r9";
 
-/// Native persona UIDs from the mesh permissions plan.
+/// Native persona UIDs for the mesh permission tests.
 pub const GLENDA_UID: u32 = 1000;
 pub const LARRY_UID: u32 = 1001;
 pub const CURLY_UID: u32 = 1002;
@@ -124,7 +124,7 @@ impl DomainAuthority {
         }
     }
 
-    /// The `lab.r9` authority and the plan's native personas.
+    /// The `lab.r9` authority and its native personas.
     pub fn lab() -> Self {
         let mut authority = Self::new(LAB_DOMAIN, 1, derive_seed(b"domain ca", LAB_DOMAIN, 0));
         authority.issue("larry", LARRY_UID, 0x05, 101, CertFlags::NODE | CertFlags::USER);

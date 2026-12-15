@@ -1,24 +1,6 @@
-//! pcap — a minimal classic-libpcap + ARP classifier for boot-test gate
-//! evidence (D-06).  qemu's `-object filter-dump` writes classic pcap: a
-//! 24-byte global header (magic 0xa1b2c3d4 in the writer's byte order —
-//! the bytes `d4 c3 b2 a1` on the little-endian gate hosts — version 2.4,
-//! snaplen, linktype 1 = Ethernet), then 16-byte record headers
-//! {ts_sec, ts_usec, caplen, len} plus frame bytes.  The parser reads gate
-//! evidence, so every read is bounds-checked: truncation or a bad magic is
-//! a loud Err, never a panic and never a partial frame (T-07-01).
-//!
-//! Zero new crate dependencies — std-only byte slices, the
-//! contains_marker/count_marker_lines discipline (main.rs).
-//!
-//! The net-gate assertion suite (07-05, D-06/D-08): `assert_arp_pingpong`
-//! (arp mode: N requests <-> N replies, stats/ifstats reconciliation) and
-//! `assert_blast` (TX-bulk: pcap count == `netblast: sent` == stats out,
-//! zero RX).  The serial-side extraction helpers — the guest-MAC bind
-//! line, the stats `in:`/`out:` counters, the per-queue ifstats
-//! `vq<q>: avail=<a> used=<u> lastused=<l> nintr=<x> nnote=<m>` lines —
-//! live in this module (named here per the plan's placement rule), so the
-//! whole assertion half is one self-contained unit over the pcap frames
-//! and the serial capture.
+//! Check QEMU filter-dump captures against guest serial evidence. Classic pcap starts
+//! with a 24-byte global header followed by 16-byte record headers and captured Ethernet
+//! bytes. Reject truncation instead of accepting a partial frame.
 
 /// One classified ARP frame (ethertype 0x0806) with the fields the net
 /// gates assert on.  Multi-byte wire fields are big-endian (network order)
@@ -72,19 +54,8 @@ pub fn reply_count(frames: &[ArpFrame]) -> usize {
     frames.iter().filter(|f| f.oper == 2).count()
 }
 
-// ---- The net-gate assertion machinery (07-05 task 2, D-06/D-08) -------
-//
-// The sweep's evidence arrives as the serial capture: the driver's
-// `#l0: virtio: ...` bind line (the guest-MAC source — the assertions
-// never read a hardcoded MAC), the netif.c stats block (`in: <n>` /
-// `out: <n>` counters), the per-queue ifstats lines
-// (`vq<q>: avail=<a> used=<u> lastused=<l> nintr=<x> nnote=<m>`), and the
-// sweep's own markers.  Byte-slice scanning in the count_marker_lines
-// style: split on \n, trim one trailing \r (kernel prints are CRLF-cooked,
-// the sweep's cat output is byte-exact \n), key on line prefixes.  Every
-// failure names the mismatched field with got/want values — a gate
-// failure is a debugging session's head start, never a bare mismatch
-// (T-07-07: absence or malformation is a loud Err, never a silent pass).
+// The bind line supplies the guest MAC. Kernel messages use CRLF while guest stats can
+// use LF, so strip the optional carriage return before matching fields.
 
 /// slirp's fixed addressing (RESEARCH Q9, the libslirp defaults): the
 /// guest's DHCP address and the gateway the ping-pong ARPs target.
@@ -92,18 +63,11 @@ const SLIRP_GUEST_IP: [u8; 4] = [10, 0, 2, 15];
 const SLIRP_GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
 /// The blast mode's unreachable target (no slirp responder — pure TX).
 const BLAST_TARGET_IP: [u8; 4] = [10, 0, 2, 99];
-/// devether's write path enforces ETHERMINTU: every frame on the wire is
-/// exactly 60 bytes.
+/// Minimum Ethernet frame length without the FCS. Guest ARP requests are padded to this
+/// size; replies can carry additional padding.
 const ETHERMINTU: usize = 60;
 
-// ---- The D-11 addressing seam reader (08-06) ---------------------------
-//
-// The netip static gate's assertions derive their addresses from the
-// committed aarch64 netaddr.rc (the rc KEY=VALUE seam file the fixture
-// sources in-guest; xtask/fixtures/root is the Phase 16 retirement
-// home) — NO 10.0.2.x literal in the 08-06 assertions (the phase's
-// transparency prohibition: the sweep, the baked fragments, and these
-// assertions all derive from the seam).
+// Read the same arm64 netaddr.rc fixture the guest uses for devip addressing.
 
 /// A dotted-quad parse ("10.0.2.15" → [10,0,2,15]).
 fn parse_ipv4_dotted(s: &str) -> Option<[u8; 4]> {
@@ -149,9 +113,7 @@ pub fn netaddr_slirp() -> Result<([u8; 4], [u8; 4]), String> {
     Ok((get("slirp_guestv4")?, get("slirp_gwv4")?))
 }
 
-/// A v6 address parse for the seam's `slirp_guestv6=` / `slirp_gwv6=`
-/// values (08-07): 8 colon-separated hex groups with `::` zero-run
-/// compression (the seam's own notation — the guest's eipfmt shape).
+/// Parse an IPv6 fixture address, expanding `::` into zero groups.
 fn parse_ipv6(s: &str) -> Option<[u8; 16]> {
     let s = s.trim();
     // Split on "::" once (the zero-run marker); each side is
@@ -186,9 +148,7 @@ fn parse_ipv6(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-/// The slirp leg's (guest, gateway) v6 addresses from the seam's
-/// `slirp_guestv6=` / `slirp_gwv6=` lines (08-07's NETIP-06 gate — same
-/// loud-error discipline as netaddr_slirp).
+/// Read the guest and gateway IPv6 addresses from netaddr.rc.
 pub fn netaddr_slirp_v6() -> Result<([u8; 16], [u8; 16]), String> {
     let path = netaddr_path();
     let text = std::fs::read_to_string(&path)
@@ -210,7 +170,7 @@ pub fn netaddr_slirp_v6() -> Result<([u8; 16], [u8; 16]), String> {
     Ok((get("slirp_guestv6")?, get("slirp_gwv6")?))
 }
 
-// ---- The ICMPv4 classifier (08-06 — the netip static gate's ping leg) --
+// ICMPv4 echo traffic for the static IP sweep.
 
 /// One classified ICMPv4 frame (ethertype 0x0800, IP proto 1) with the
 /// fields the netip static gate asserts on.  Wire fields are big-endian
@@ -339,16 +299,8 @@ pub fn assert_icmp_exchange(
     Ok(reqs)
 }
 
-// ---- The BOOTP/DHCP classifier (08-07 — the NETIP-05 DHCP gate) -------
-//
-// The gate's wire proof: the REAL ipconfig dhcpclient's DORA exchange over
-// /net/udp broadcast fidelity (D-09).  A BOOTP frame is IPv4/UDP between
-// ports 68 (client) and 67 (server) with the 236-byte BOOTP fixed part,
-// the magic cookie (99 130 83 99) at 236..240, and RFC 2132 options after
-// — option 53 (one byte) names the message type (1 Discover, 2 Offer,
-// 3 Request, 5 AK).  ipconfig emits ODtype FIRST after the cookie
-// (main.c:1104) but the assertion scans the options area boundedly — a
-// layout change is a read, never a panic (T-07-01's discipline).
+// Decode the BOOTP fields and DHCP options needed to verify the four-message lease
+// exchange.
 
 /// One classified BOOTP/DHCP frame with the fields the DHCP gate asserts
 /// on.  Wire fields are big-endian regardless of the capture's byte order.
@@ -546,14 +498,7 @@ pub fn assert_dhcp_dora(
     lease.ok_or_else(|| "net gate (dhcp): no AK — no lease".to_string())
 }
 
-// ---- The ICMPv6/ND classifier (08-07 — the NETIP-06 IPv6 gate) --------
-//
-// The gate's wire proof (D-06): the guest's Neighbor-Discovery exchange
-// with the gateway (the NS for the gateway's v6 address + the NA reply)
-// plus the guest's egress ICMPv6 echo frames.  ethertype 0x86dd, the
-// fixed 40-byte IPv6 header, next-header 58 (ICMPv6); the NS/NA carry
-// the 16-byte target at payload offset 8 (type 135/136).  Same
-// loud-Err/bounds-checked discipline as the v4 classifiers (T-07-01).
+// IPv6 neighbor discovery and echo traffic.
 
 /// One classified ICMPv6 frame with the fields the v6 gate asserts on.
 #[derive(Debug)]
@@ -620,13 +565,8 @@ fn v6_str(a: &[u8; 16]) -> String {
     parts.join(":")
 }
 
-/// assert_nd_exchange (NETIP-06's wire proof): this run's capture carries
-/// the guest's NS for the gateway (type 135, target == gw6, L2 src the
-/// guest MAC) AND the guest's egress ICMPv6 echo requests to the gateway
-/// (type 128, guest6 → gw6 — the guest-side datapath proven either way);
-/// the NA reply (type 136, target == gw6) is asserted when `expect_na`
-/// (the probe-pinned slirp verdict — recorded in the 08-07 SUMMARY).
-/// Returns (ns_count, na_count, echo_req_count).
+/// Count gateway solicitations, advertisements and guest echo requests. Require the
+/// gateway's advertisement only when `expect_na` is set.
 pub fn assert_nd_exchange(
     frames: &[Icmpv6Frame],
     guest6: [u8; 16],
@@ -693,15 +633,8 @@ pub fn assert_nd_exchange(
     Ok((ns, na, echo_req))
 }
 
-// ---- The TCP-over-IPv4 classifier (08-08 — the NETIP-08 soak gate) ----
-//
-// The soak's wire proof: the tcpblast flow between the guest and the
-// slirp gateway's forwarded host echo endpoint is BIDIRECTIONAL — both
-// directions carry data segments above a byte threshold and NO frame on
-// the flow carries RST.  (The venue label — NOT L2 truth — rides the
-// serial log, not this assertion: the assertion proves the bidirectional
-// machinery, never that the leg is tap-faithful; the tap verdict is
-// Phase 9's joint gate per D-15.)
+// The slirp soak requires data in both directions and no resets on the tcpblast flow. It
+// does not establish tap behavior.
 
 /// One classified TCP/IPv4 frame (ethertype 0x0800, IP proto 6) with the
 /// fields the soak gate asserts on.  Wire fields are big-endian
@@ -823,10 +756,7 @@ pub fn assert_tcp_bidirectional(
     Ok((out_bytes, in_bytes))
 }
 
-/// The seam's `blastport=` value (netaddr.rc — the 08-08 soak's host
-/// echo endpoint port), parsed with the netaddr_slirp discipline (an
-/// unreadable file or absent/malformed key is a loud pre-spawn harness
-/// error naming the file/key).
+/// Read the host echo listener's `blastport` from netaddr.rc.
 pub fn netaddr_blastport() -> Result<u16, String> {
     let path = netaddr_path();
     let text = std::fs::read_to_string(&path)
@@ -874,9 +804,8 @@ fn parse_hex_byte(s: &[u8]) -> Option<u8> {
     Some((hi * 16 + lo) as u8)
 }
 
-/// The guest MAC, parsed from the driver's `#l0: virtio: ...` bind line
-/// (devether.c's print shape; RESEARCH Q11).  The MAC is the line's final
-/// 17 bytes (`xx:xx:xx:xx:xx:xx`), whatever the prefix's mbps text says.
+/// The guest MAC occupies the final 17 bytes of the virtio bind line,
+/// independent of the reported link speed.
 fn guest_mac(capture: &[u8]) -> Result<[u8; 6], String> {
     for line in capture_lines(capture) {
         if line.starts_with(b"#l") && line.windows(9).any(|w| w == b": virtio:") {
@@ -911,10 +840,8 @@ fn guest_mac(capture: &[u8]) -> Result<[u8; 6], String> {
         .to_string())
 }
 
-/// One stats counter (`in:` / `out:`) from the sweep's stats cat — the
-/// netif.c line shape `<key>: <n>` at line start.
-/// pub(crate): the 08-08 soak gate's /net/tcp/stats reconciliation reads
-/// InSegs/OutSegs through the same line shape.
+/// Read a named counter from the guest's stats output, also used for the soak's TCP
+/// reconciliation.
 pub(crate) fn stat_value(capture: &[u8], key: &str) -> Result<u64, String> {
     let prefix = format!("{key}: ");
     for line in capture_lines(capture) {
@@ -946,8 +873,7 @@ fn netblast_sent(capture: &[u8]) -> Result<u64, String> {
         .to_string())
 }
 
-/// One parsed ifstats queue line.  avail/nnote are shape-validated as
-/// key=value pairs but carry no plan invariant, so they are not stored.
+/// Only retain the queue fields used for counter reconciliation.
 struct IfStats {
     queue: u64,
     used: u64,
@@ -1121,12 +1047,7 @@ pub fn assert_arp_pingpong(
                 mac_str(&mac)
             ));
         }
-        // The reply's PADDING is slirp's, not our contract — the plan's
-        // gate truth pins replies to oper=2 + the address fields, never a
-        // length.  Live captures show slirp's replies at 64 bytes (its
-        // encap pads past ETHERMINTU); only a RUNT reply (< 60) is a real
-        // defect.  (Requests stay pinned at exactly 60 — our own write
-        // path's ETHERMINTU enforcement is the thing under test there.)
+        // Slirp can pad replies to 64 bytes. Only guest requests must be exactly 60.
         if f.frame_len < ETHERMINTU {
             return Err(format!(
                 "net gate: ARP reply #{i}: len got {} — runt (want >= {ETHERMINTU})",
@@ -1260,17 +1181,8 @@ fn pingpong_n(capture: &[u8]) -> Result<usize, String> {
         .to_string())
 }
 
-/// The x86_64 netgate gate assertion (13-05, X64-04): the kernel-side
-/// trigger's frames are host-observable in THIS run's capture — >= N
-/// ARP requests (oper=1, exactly 60 bytes = ETHERMINTU, src_mac = the
-/// guest MAC parsed from the `#l0: virtio:` bind line, spa 10.0.2.15,
-/// tpa the gateway 10.0.2.2 — the slirp watch-out carried verbatim) and
-/// >= 1 reply (the gateway answers its own addresses).  The exact
-/// RX==N/TX==N/ifstats reconciliation is the kernel netgate's own
-/// fail-closed check (its `netgate: FAIL` lines fail the serial stages
-/// fast, and a missing X64-NET-DONE never finishes); this is the
-/// host-side wire proof over the filter-dump capture.  Returns
-/// (requests, replies) for the PASS line.
+/// Check requests from the bound MAC and at least one gateway reply in the host capture.
+/// The kernel checks exact queue counts separately.
 pub fn assert_x64_netgate(frames: &[ArpFrame], capture: &[u8]) -> Result<(usize, usize), String> {
     let mac = guest_mac(capture)?;
     let n = pingpong_n(capture)?;
@@ -1572,9 +1484,7 @@ mod tests {
         assert_eq!(frame_count(&buf).expect("a valid capture counts"), 3);
     }
 
-    /// The plan text's magic spelling made flesh: a big-endian capture
-    /// (the a1 b2 c3 d4 byte order) is equally valid classic pcap — the
-    /// magic's byte sequence, not the host, names the file's byte order.
+    /// The pcap magic determines byte order independently of the host.
     #[test]
     fn big_endian_magic_accepted() {
         let frame = arp_request();
@@ -1593,15 +1503,10 @@ mod tests {
         assert_eq!(frames[0].tpa, GATEWAY_IP);
     }
 
-    // ---- 07-05 task 2: the net-gate assertion suite (D-06/D-08) -------
-    // Fixtures below build the SERIAL capture the sweep produces (bind
-    // line, stats block, ifstats lines, markers) and the pcap frame sets
-    // each mode asserts over.  The guest MAC appears ONLY in fixtures
-    // (the bind line's tail bytes) — the assertion path parses it out,
-    // never reads a constant.
+    // Build serial fixtures alongside the captured frames to exercise counter
+    // reconciliation.
 
-    /// The guest-MAC bind line the driver prints at attach (RESEARCH
-    /// Q11's target shape) — kernel-printed, so CRLF-cooked on the wire.
+    /// Kernel output uses CRLF on the serial wire.
     const BIND_LINE: &str = "#l0: virtio: 1000Mbps: 52:54:00:12:34:56\r\n";
 
     /// A blast-mode TX frame: netblast's static 60-byte ARP request with
@@ -1622,8 +1527,7 @@ mod tests {
         )
     }
 
-    /// One ifstats per-queue line (the 07-07 driver hook's shape):
-    /// `vq<q>: avail=<a> used=<u> lastused=<l> nintr=<x> nnote=<m>`.
+    /// Format one per-queue ifstats line.
     fn ifstats_line(q: u32, used: u64, lastused: u64, nintr: u64) -> String {
         format!("vq{q}: avail={used} used={used} lastused={lastused} nintr={nintr} nnote=0\n")
     }
@@ -1748,8 +1652,7 @@ mod tests {
         assert!(e.contains("#l0: virtio:"), "names the bind line: {e}");
     }
 
-    /// Negative: stats counters absent from the capture fail loudly
-    /// (T-07-07: absence or mismatch, never a silent pass).
+    /// Missing counters must fail the assertion.
     #[test]
     fn arp_missing_stats_fails() {
         let buf = pingpong_pcap(1);
@@ -1864,9 +1767,7 @@ mod tests {
         assert_eq!(frame_count(&buf).expect("counts"), 0);
     }
 
-    /// Reply padding is slirp's, not ours (07-07 live-capture finding):
-    /// a 64-byte reply passes (slirp's real shape); a 59-byte RUNT reply
-    /// fails.  Requests stay pinned at exactly 60 either way.
+    /// Slirp can pad replies beyond the guest's minimum frame length.
     #[test]
     fn arp_reply_padding_is_slirps_business() {
         // A one-round capture with nintr=1 (the [1, frames] bound at 1).
@@ -1901,7 +1802,7 @@ mod tests {
         assert!(e.contains("runt"), "names the runt: {e}");
     }
 
-    // ---- 08-06: the netip static gate's assertions (NETIP-04) ---------
+    // Static addressing and ICMPv4.
 
     /// A gratuitous ARP request (the devip sendgarp shape): oper 1,
     /// sha = the guest MAC, spa == tpa == the guest address.
@@ -1996,7 +1897,7 @@ mod tests {
         assert!(e.contains("src_mac"), "names src_mac: {e}");
     }
 
-    // ---- 08-07 Task 1: the DHCP DORA assertion suite (NETIP-05) -------
+    // DHCP lease exchange.
     //
     // Synthetic BOOTP frames: the 14-byte eth header + minimal IPv4 + UDP
     // + the 236-byte BOOTP fixed part + the cookie + option 53 (the type).
@@ -2175,7 +2076,7 @@ mod tests {
         assert!(e.contains("Discover"), "names the missing Discover: {e}");
     }
 
-    // ---- 08-07 Task 2: the IPv6 ND assertion suite (NETIP-06) ---------
+    // IPv6 neighbor discovery.
     //
     // Synthetic ethertype-0x86dd frames: the 14-byte eth header + the
     // 40-byte IPv6 header + the ICMPv6 message.  The seam's v6 addresses
@@ -2325,7 +2226,7 @@ mod tests {
         assert_eq!(parse_ipv6("fec0::2::15"), None);
     }
 
-    // ---- 08-08: the NETIP-08 soak gate's assertions ------------------
+    // TCP soak.
 
     /// A TCP/IPv4 frame on the blast flow: the variable fields are the
     /// direction (src/dst mac+ip), the ports, the RST bit, and the
@@ -2450,7 +2351,7 @@ mod tests {
         assert!(frames.is_empty(), "the runt frame is skipped");
     }
 
-    // ---- 13-05 task 3: the x86_64 netgate assertion (X64-04) -----------
+    // x86_64 kernel network trigger.
 
     /// The kernel trigger's serial capture shape: the driver's bind
     /// line + the `ping-pong done N/N` marker the floor parses from.
