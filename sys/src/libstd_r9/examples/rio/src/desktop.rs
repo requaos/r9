@@ -1544,7 +1544,7 @@ fn mouse_loop(tx: &mpsc::Sender<InputEvent>) -> io::Result<()> {
     }
 }
 
-fn raster_for(rect: Rectangle) -> Image {
+pub fn raster_for(rect: Rectangle) -> Image {
     Image::filled(rect.dx().max(1) as u32, rect.dy().max(1) as u32, COL_DESKTOP)
 }
 
@@ -1587,7 +1587,7 @@ fn upload_rect<T: DrawTransport + 'static>(
     display.screen.load_pixels(clipped, &wire, 4)
 }
 
-fn render_desktop(raster: &mut Image, desktop: &WindowedDesktop) {
+pub fn render_desktop(raster: &mut Image, desktop: &WindowedDesktop) {
     raster.clear(COL_DESKTOP);
 
     // Paint back to front so each window covers the ones below it.
