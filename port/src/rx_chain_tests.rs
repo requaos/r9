@@ -1,30 +1,13 @@
-//! The RX chain slice-arithmetic pins: homed at the CRATE root beside
-//! allocator_tests.rs/virtio_tests.rs/devether_tests.rs (the crate-root
-//! placement precedent — lib.rs's registration block; the Vec-backed
-//! arena needs alloc/std while port::virtio keeps its
-//! #[forbid(unsafe_code)]).
-//!
-//! These pins cover the Ring↔pci.rs seam that no prior gate touched:
-//! the Ring host tests never simulated a device WRITING into the RX
-//! chain, and the devether tests drive rx_ingress directly, bypassing
-//! the arch side's slice construction — the reason every prior gate
-//! asserted counters yet never delivery.  The drive is chain-faithful
-//! per virtio §5.1.6.3.2: the device writes the 12-byte virtio_net_hdr
+//! RX slice construction between the ring and the PCI driver. Per
+//! VirtIO §5.1.6.3.2 the device writes the 12-byte virtio_net_hdr
 //! into the FIRST descriptor (the shared per-queue header page) and the
 //! frame into the SECOND descriptor (the payload page) AT OFFSET 0 —
 //! the descriptor boundary is a hard I/O-vector boundary (qemu's
 //! iov_from_buf fills desc-1's exactly 12 bytes before touching desc-2).
 //!
-//! DESIGN NOTE — this module deliberately does NOT drive
-//! netif::rx_ingress/pop_frame: netif::publish is once-per-process (the
-//! is_none assert) and devether_tests' conv_close pin already consumes
-//! that single publish in this test binary, so a second full-path drive
-//! panics the suite.  The slice→rx_ingress→pop_frame leg is
-//! host-covered by the devether_tests synthetic drive, and the composed
-//! end-to-end confirmation is the guest UAT re-run.  What is pinned
-//! here is the seam that was uncovered: the REAL Ring plus the REAL
-//! arch-side slice arithmetic (virtio_net_frame_len /
-//! virtio_net_frame_offset) against a simulated device write.
+//! These tests exercise `Ring`, `virtio_net_frame_len` and
+//! `virtio_net_frame_offset` against simulated DMA writes. `devether_tests`
+//! covers delivery from `rx_ingress` through `pop_frame`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -57,12 +40,9 @@ const PAY_PA: u64 = 0x2000_0000;
 const PAYLOAD_CAP: u32 = 4096;
 const RX_CAP: u32 = VIRTIO_NET_HDR_LEN as u32 + PAYLOAD_CAP;
 
-/// slirp's ARP reply, byte-exact from the evidence capture
-/// (.planning/phases/07-r9-pci-ecam-virtio-net-devether/evidence/07-07-virtnet-arp.pcap,
-/// packet 2, incl_len 64): dst 52:54:00:12:34:56 (the guest MAC), src
+/// Captured 64-byte slirp ARP reply: dst 52:54:00:12:34:56 (guest), src
 /// 52:55:0a:00:02:02, etype 08 06 (2054), ARP reply oper 0002, spa
-/// 10.0.2.2, tha the guest MAC, tpa 10.0.2.15, zero padding — the same
-/// vector the round-2 diagnosis's scratch Arm A/Arm B proved against.
+/// 10.0.2.2, tha the guest MAC, tpa 10.0.2.15, zero padding.
 const PCAP_REPLY: [u8; 64] = [
     0x52, 0x54, 0x00, 0x12, 0x34, 0x56, 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02, 0x08, 0x06, 0x00, 0x01,
     0x08, 0x00, 0x06, 0x04, 0x00, 0x02, 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02, 0x0a, 0x00, 0x02, 0x02,

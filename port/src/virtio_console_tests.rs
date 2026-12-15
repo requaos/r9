@@ -1,4 +1,4 @@
-//! The VirtIO-Console transport's host pins (Phase M.1): `ConsoleQueue`'s
+//! VirtIO-Console transport tests: `ConsoleQueue`'s
 //! §2.7.13/§2.7.14 barrier placement over a Vec-backed `RingMem`, the
 //! multiport negotiation (and the single-port fallback), and the full
 //! `VirtioConsoleBackend` ↔ `devvirtioport` handshake — `DEVICE_READY`,

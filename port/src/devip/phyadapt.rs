@@ -1,31 +1,18 @@
 //! devip/phyadapt.rs — the smoltcp `Device` adapters (contract §12.1/§12.9).
 //!
-//! This plan lands the LOOPBACK adapter and the host-test capture device:
-//!
 //! - `LoopbackDev` — a bounded whole-packet loopback: `Medium::Ip` (no
 //!   ethernet header on the loopback path), MTU 16384 (devip's loopback
 //!   maxtu — contract §10, donor `loopbackmedium.c:11-13`), transmit pushes
-//!   onto a bounded queue, receive pops.  NEVER smoltcp's `phy::Loopback`:
-//!   its TxToken allocates per packet into an UNBOUNDED queue with no drop
-//!   accounting (RESEARCH anti-pattern; the wrong posture for the kernel).
-//!   Ours is bounded (`LOOPBACK_Q_CAP` packets ≈ the donor's 1 MiB Qmsg
-//!   queue at maxtu) and a full queue drops + counts loudly.  Allocation
-//!   happens ONLY in syscall context — the loopback is synchronous by
-//!   construction (a TX write loops the packet in the same file-op context;
-//!   no IRQ ever touches this device), so the per-packet Vec stays out of
-//!   every IRQ path.
+//!   onto a bounded queue, receive pops. A full queue drops and counts
+//!   packets. Allocation happens during a drive, never in IRQ context.
 //! - `ScriptedDev` (cfg(test) only) — the scripted-RX / TX-capture device
 //!   the host pins drive (the devether_tests stub discipline): tests push
 //!   scripted inbound packets and assert on the captured TX bytes.
-//! - `EtherDev` (08-06) — the ether adapter: `Medium::Ethernet` over
-//!   Phase 7's devether (the ethermedium binding; netif conversations
+//! - `EtherDev` — `Medium::Ethernet` over devether (netif conversations
 //!   0x800/0x806/0x86dd merged in arrival order, TX through the registered
 //!   tx_post, the /net/arp snoop on both directions).  `ScriptedEtherDev`
 //!   (cfg(test)) is its host-pin mirror (whole-frame scripting with
 //!   explicit arrival stamps; TX captured; the snoop live).
-//!
-//! The ether adapter's own section sits below the scripted loopback
-//! device (the construction/merge/staging/snoop design notes are on it).
 
 #![forbid(unsafe_code)]
 
@@ -45,9 +32,7 @@ pub const LOOPBACK_MTU: usize = 16384;
 pub const LOOPBACK_Q_CAP: usize = 64;
 
 /// The fixed loopback Device: a bounded VecDeque of whole packets.
-/// transmit pushes, receive pops (the seam's synchronous drive replaces
-/// the donor's loopback kproc reader — loopback stays synchronous even now
-/// that kernel processes exist in `port::kproc`, D-05/D-16).
+/// Transmit enqueues and receive dequeues in the same synchronous drive.
 pub struct LoopbackDev {
     queue: VecDeque<Vec<u8>>,
     /// Packets dropped on a full queue (the donor's qpass-failure arm —
@@ -67,7 +52,7 @@ impl LoopbackDev {
         !self.queue.is_empty()
     }
 
-    /// The drop counter (observability; the netlog wiring is 08-05's).
+    /// Packets dropped when the loopback queue is full.
     pub fn dropped(&self) -> u64 {
         self.dropped
     }
@@ -127,8 +112,7 @@ impl Device for LoopbackDev {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ip;
         caps.max_transmission_unit = LOOPBACK_MTU;
-        // checksum stays default (software) — the hardware computes nothing
-        // (Phase 7's zero-offload mask; Pitfall 6 closed by construction).
+        // Checksums use the software default.
         caps
     }
 }
@@ -221,41 +205,28 @@ impl Device for ScriptedDev {
 }
 
 // ---------------------------------------------------------------------------
-// The ether adapter (08-06): `EtherDev` — smoltcp's `Medium::Ethernet`
-// Device over Phase 7's devether (the ethermedium binding, contract §10/
-// §12.9).
+// `EtherDev`: smoltcp's `Medium::Ethernet` over devether.
 //
 // CONSTRUCTION (`bind ether <path>`): opens the three netif
 // conversations 0x800/0x806/0x86dd against the single published
 // virtio-net device via the netif conv machinery (conv_alloc +
 // conv_connect per type — NO file walk kernel-side; the donor's
 // ethermedium.c chandial triple `path!0x800/0x806/0x86dd` mapped to
-// direct calls, RESEARCH Pattern 3).  The negotiated MAC and the
+// direct calls). The negotiated MAC and the
 // driver's tx_post come from devether's published EtherDriverOps.
 //
 // RECEIVE: merges the three conv queues in ARRIVAL order (the global
 // ingress seq stamps, netif.rs) — smoltcp pulls one frame per
 // poll_ingress_single.  TRANSMIT: posts whole frames through the
-// registered EtherDriverOps tx_post (the 07-03 barrier-first ring
-// machinery is unchanged).  A ring-FULL post can never fail smoltcp's
-// consume (TxToken::consume is infallible), so the frame STAGES one deep
-// and retries at the top of the next drive (the gate's traffic never
-// fills the 256-slot ring; the retire-adjacent retry rides the next
-// drive's timer/file-op/RX-wake leg).
+// registered `tx_post`. Since `TxToken::consume` is infallible, a full
+// ring stages one frame for retry at the beginning of the next drive.
 //
-// THE /net/arp SNOOP lives here (RESEARCH Pattern 4): BOTH receive() and
-// transmit() feed arp.rs's snoop_frame (smoltcp's wire codecs parse the
-// frames — never hand-rolled offsets); the TX side is the feedback leg
-// (our own solicitations record WAIT) — the Phase-7 netif TX
-// self-delivery gap is moot for smoltcp, but the snoop wants TX frames,
-// so it lives at the ADAPTER level.
+// Both directions feed `arp::snoop_frame`. Snoop TX here so outgoing
+// solicitations record WAIT even though netif does not loop TX into RX.
 //
 // capabilities(): Medium::Ethernet (which switches ON smoltcp's internal
 // ARP/NDISC) + MTU 1514 — INCLUDES the 14-byte Ethernet header, excludes
-// FCS (the convention trap; matches devether's ETHERMAXTU/mtu=1514
-// exactly, NEVER 1500) + software checksums (Phase 7's zero-offload mask
-// means the hardware computes nothing — Pitfall 6 closed by
-// construction).
+// FCS. The zero-offload mask leaves checksums to software.
 // ---------------------------------------------------------------------------
 
 /// The ether MTU (devether's ETHERMAXTU): 1514 — INCLUDES the 14-byte
@@ -387,18 +358,13 @@ impl EtherDev {
                 buf.truncate(n as usize);
                 Some(buf)
             }
-            // Empty: raced away (the head peek and the pop are separate
-            // cell entries — impossible under the IRQ-masked-syscall
-            // invariant, tolerated); Closed: the conv died under the
-            // adapter (a bind-teardown defect — tolerated as an empty
-            // read, the binding never closes the convs this era).
+            // Peek and pop take separate guards. Treat an empty or closed
+            // conversation at pop time as no available frame.
             _ => None,
         }
     }
 
-    /// Post one frame through the driver (the consume/flush shared
-    /// tail): snoop TX-side FIRST (the view records our own emissions —
-    /// RESEARCH Pattern 3), then post; a full ring stages.
+    /// Snoop outgoing frames before posting. A full ring stages the frame.
     fn emit(&mut self, frame: Vec<u8>) {
         super::arp::snoop_frame(&frame, true);
         match (self.tx_post)(&frame) {
@@ -420,19 +386,9 @@ impl EtherDev {
 }
 
 impl Drop for EtherDev {
-    /// The unbind path: ipifc's unbind drops the ether seam core, which
-    /// owns this adapter — closing the three netif conversations here
-    /// releases the ether types so a LATER re-bind can allocate them
-    /// again.  Without this close the convs leaked open and the re-bind
-    /// failed `devether: ether-type already in use` (the "the binding
-    /// never closes the convs this era" note in pop_merged — first
-    /// exercised live by Harvey's 08-09 composed net smoke's
-    /// static→dhcp unbind+rebind).  conv_close's last-close reset (typ
-    /// cleared, queue drained, blocked readers wake to EOF) is netif's
-    /// own discipline.  Runs OUTSIDE the stack cell — the caller
-    /// (ipifc's unbind) takes the core out of the cell and drops it
-    /// after the guard drops; the seam never holds STACK across netif's
-    /// locks (the bind path's discipline, mirrored).
+    /// Unbind drops the adapter after releasing `STACK`. Closing the three
+    /// conversations frees their EtherTypes for rebind, drains their queues
+    /// and wakes blocked readers to EOF.
     fn drop(&mut self) {
         for &id in &self.convs {
             crate::netif::conv_close(id);
@@ -496,7 +452,7 @@ impl Device for EtherDev {
     }
 }
 
-/// The scripted ETHER device (the 08-06 pins): Medium::Ethernet frames
+/// Scripted Ethernet device: Medium::Ethernet frames
 /// pushed/popped as WHOLE frames (the 14-byte header included), TX
 /// captured, the arp snoop live (the pins assert the view's feed).  The
 /// per-lane queues carry explicit seq stamps so the merge-order pin
@@ -615,8 +571,7 @@ impl Device for ScriptedEtherDev {
 
 /// The seam's concrete device sum (smoltcp's `Device` is not
 /// dyn-compatible — GATs — so the mediums unify as an enum, dispatching
-/// token types).  `EtherDev` joined in 08-06 with the ethermedium
-/// binding; `ScriptedEtherDev` is its host-pin mirror.
+/// token types). `ScriptedEtherDev` mirrors `EtherDev` in host tests.
 pub enum StackDev {
     Loopback(LoopbackDev),
     Ether(EtherDev),

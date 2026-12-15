@@ -1,5 +1,5 @@
 //! A process image's loadable segments: the one shape every consumer asks
-//! about a page (plan 09-18) — what backs it, where its file bytes are,
+//! about a page — what backs it, where its file bytes are,
 //! where they end, and what the process may do there.  An a.out header
 //! fills the table with two segments and an ELF64's program headers with
 //! as many as it loads.  Nothing here names a page table or a `SegKind`:
@@ -1039,9 +1039,7 @@ mod tests {
 
     /// The heap follows the whole image, whichever segment reaches
     /// highest: a read-only one above the writable one leaves no room
-    /// between the two for a break to stop at.  (Until plan 09-18's ELF
-    /// reader the heap began at the writable segment's end and a break
-    /// had to stop at the next segment's start.)
+    /// between the two for a break to stop at.
     #[test]
     fn the_heap_follows_the_whole_image() {
         let image = Image::new(
@@ -1132,10 +1130,7 @@ mod tests {
             image.private_page_ranges(&VirtRange::with_end(0x3000, 0x3000 + 2 * K + 8)).collect();
         assert_eq!(ranges, vec![VirtRange::with_end(0x3000, 0x6000)]);
 
-        // A writable load above the heap — no builder places one, and the
-        // walk is whole all the same.  RED before the heap joined the
-        // order: it was walked "past the last of them", and its pages below
-        // that load were skipped.
+        // The walk must include heap pages even with a writable load above them.
         let image = Image::new(
             &[text(0x2000, 0x800, 0), data(0x4000, 0x100, 0x1000), data(0x8000, 0x800, 0x2000)],
             0x2000,

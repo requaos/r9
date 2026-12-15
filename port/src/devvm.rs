@@ -1,5 +1,5 @@
-//! devvm — the synthetic `#V` (`/dev/vm`) hypervisor device core (VM.1).
-//! The tree is `/dev/vm/{clone, <id>/{ctl,mem,regs,wait,irq}}`; `clone`
+//! devvm — the synthetic `#V` (`/dev/vm`) hypervisor device core.
+//! The tree is `/dev/vm/{clone, <id>/{ctl,mem,regs,wait,irq,dirty,snap}}`; `clone`
 //! allocates an isolated VM container, and every control verb, register
 //! record and VM-exit record is built and validated here.
 //!
@@ -10,10 +10,9 @@
 //!
 //! The hardware side is a safe [`VmHypervisor`] seam.  The host tests
 //! drive the whole state machine through [`MockHypervisor`], so this
-//! module carries no dependency on an arch crate; VMX/SVM/EL2 backends
-//! plug in behind the same trait later.
+//! module carries no dependency on an arch crate.
 //!
-//! The qid path is the roadmap's formula,
+//! The qid path is
 //! `((vm_id & 0x00FF_FFFF) << 8) | (node_type & 0xFF)`, and the kernel
 //! owns the VM and slot id spaces (`clone` and `memmap` assign them).
 
@@ -59,7 +58,7 @@ pub const NODE_SNAP: u8 = 0x09;
 
 const QID_ID_MASK: u32 = 0x00FF_FFFF;
 
-/// The roadmap's qid path packing.
+/// Pack the 24-bit VM id above the node byte.
 pub const fn qid_path(vm_id: u32, node_type: u8) -> u64 {
     (((vm_id & QID_ID_MASK) as u64) << 8) | ((node_type as u64) & 0xFF)
 }
@@ -1299,7 +1298,7 @@ impl<H: VmHypervisor> VmDevice<H> {
     }
 
     /// Walk one component.  Numeric names at the root open an existing
-    /// VM directory; a VM directory carries ctl/mem/regs/wait/irq.
+    /// VM directory; each VM exposes ctl/mem/regs/wait/irq/dirty/snap.
     pub fn walk(&self, c: &Chan, name: &[u8]) -> Result<Chan> {
         if c.qid.typ != QTDIR {
             return Err("devvm: not a directory");

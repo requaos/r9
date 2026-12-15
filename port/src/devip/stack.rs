@@ -1,26 +1,13 @@
-//! devip/stack.rs — THE SEAM (D-05; contract §12.1/§12.2): single ownership
-//! of the smoltcp `Interface` + `SocketSet` + Device-adapter state, driven
-//! by EVENTS ONLY — no periodic polling anywhere (the phase prohibition:
-//! a hidden timer poller is a seam rewrite, never a fallback).
+//! Event-driven ownership of smoltcp interfaces, socket sets and devices.
 //!
-//! LOCKING (the load-bearing invariants — netif.rs's documentation
-//! discipline):
+//! Locking:
 //!
 //! - `STACK` is a `Lock<StackState>` ranked [`LockRank::DevNetStack`] (14)
-//!   owning the stack core (SMP-03, D-22, D-26): two CPUs may contend for
-//!   a drive, so the single-CPU `BusyCell` fail-fast is gone in favor of
-//!   the ranked MCS queue.  The lock is NEVER held across `block()` (the
-//!   conv block loops register their waiter, drop every lock, then park),
-//!   so a blocked holder can never wedge a spinning contender.
+//!   serializing drives across CPUs. Never hold it across `block()`
+//!   (register the waiter, drop all locks, then park).
 //! - `NET_WAITERS` and `PENDING_WAKES` are [`IrqSpinLock`]s ranked
-//!   [`LockRank::NetIrq`] (90): both are touched from the IRQ-side legs
-//!   (the tick sweep and the RX retire), so the lock itself masks IRQs on
-//!   entry — the single-CPU "syscalls run IRQ-masked, so the cell is
-//!   uncontended" invariant is replaced by a per-lock discipline that
-//!   holds on two CPUs (D-22).
-//! - `Interface::poll` NEVER runs in IRQ context — r9's no-alloc-in-IRQ and
-//!   mcslock-LEAF rules hold (RESEARCH Pattern 1's three verified reasons).
-//!   The RX-IRQ leg WAKES a devip waiter; the woken SYSCALL context drives.
+//!   [`LockRank::NetIrq`] (90). IRQ handlers can drain `NET_WAITERS`;
+//!   polling records pid wakes in `PENDING_WAKES` under `STACK`.
 //! - Wake ALWAYS after guard drop: the waker bridge fires mid-poll with the
 //!   STACK lock held (14 < 90, so recording into PENDING_WAKES under STACK
 //!   is a legal rank nesting; PENDING_CONVS is lock-free), and the arch
@@ -33,23 +20,14 @@
 //!   only atomics and the fixed-capacity waiter set; socket/frame storage
 //!   is allocated at conv/bind time in syscall context.
 //!
-//! THE THREE DRIVE LEGS (D-05's locked surface):
+//! Drive triggers:
 //!
-//! 1. RX-IRQ wake — the ether adapter's RX-pending interest wakes the
-//!    registered devip waiter(s); the WOKEN context runs `drive_stack()`
-//!    before re-testing its own file-op condition.  On loopback there is no
-//!    IRQ: the TX-write loops the packet synchronously and leg 3's poll in
-//!    the same file-op context subsumes it (this replaces the donor's
-//!    loopback kproc reader).
-//! 2. One-shot deadline armed from `poll_at()` — after each drive the next
-//!    soft deadline is recorded in `NET_DEADLINE` (TICK UNITS: 1 tick = 1 ms
-//!    — the aarch64 generic-timer tick, TICKS_PER_SEC=1000).  The existing
-//!    1 ms tick sweep calls `tick_check(now)` (wired in 08-04 beside
-//!    `proc::tick_timeouts`): a passed deadline wakes the devip waiters
-//!    (they drive from their woken syscall context); with NO registered
-//!    waiters it sets `STACK_DEBT` (the idle-stack-debt corner — TCP timers
-//!    are soft state, QoS never correctness) and the next devip-dispatched
-//!    op drains it via `drain_debt_if_set()`.
+//! 1. RX retirement wakes registered waiters. Loopback instead feeds TX
+//!    directly into RX in the same drive.
+//! 2. Each drive arms the earliest `poll_at()` deadline in milliseconds.
+//!    `tick_check` wakes waiters when it expires. If RX or a deadline finds
+//!    no waiters, it sets `STACK_DEBT` and wakes the `devip-poll` kproc.
+//!    The poller also handles link changes. IRQ handlers never poll.
 //! 3. Local file-op activity — every devip file op that mutates socket
 //!    state ends with `drive_stack()` in the same syscall context.
 //!
@@ -87,8 +65,7 @@ use super::phyadapt::{EtherDev, LoopbackDev, StackDev};
 
 // ---------------------------------------------------------------------------
 // The two-core shape (contract §12.4 — one smoltcp Interface per bound
-// ipifc): the loopback core (`core`, 08-04's field — the host pins' home)
-// and the ether core (`ether`, 08-06).  A conv's core is picked at socket
+// ipifc): loopback (`core`) and Ethernet (`ether`). A conv's core is picked at socket
 // creation by the address-class demux and recorded on the conv (CoreSel).
 // ---------------------------------------------------------------------------
 
@@ -199,8 +176,7 @@ fn instant_to_ticks(at: Instant) -> u64 {
 
 pub(crate) struct WaitSet {
     pids: [u64; MAX_WAITERS],
-    /// Registrations dropped because the set was full (WR-05's loud
-    /// arm: counted + reported, never silent).
+    /// Registrations dropped because the set was full.
     dropped: u64,
 }
 
@@ -215,10 +191,7 @@ impl WaitSet {
         if let Some(slot) = self.pids.iter_mut().find(|p| **p == 0) {
             *slot = pid;
         } else {
-            // WR-05: the set is full — count + report, never a silent
-            // drop and never a panic.  The caller still blocks and would
-            // rely on a wake this set can no longer deliver, so the drop
-            // must be VISIBLE (a lost wakeup silently wedges a proc).
+            // Report overflow: a caller waiting without a slot may miss its wake.
             self.dropped += 1;
             crate::println!(
                 "devip: waiter set full — registration for pid {pid} dropped (total dropped {})",
@@ -254,9 +227,7 @@ impl WaitSet {
     pub(crate) fn clear(&mut self) {
         self.pids.fill(0);
     }
-    /// Remove one pid (CR-07/17-07: the block-loop EXIT path's arm — the
-    /// deregister counterpart register never had).  A pid not present is
-    /// a no-op (a wake already drained it and the loop never re-blocked).
+    /// Remove a pid on loop exit. A wake may already have drained it.
     pub(crate) fn remove(&mut self, pid: u64) {
         if pid == 0 {
             return;
@@ -265,8 +236,7 @@ impl WaitSet {
             *slot = 0;
         }
     }
-    /// The full-arm drop count (WR-05's loud observable; 0 whenever
-    /// capacity held).
+    /// Number of registrations dropped at capacity.
     #[cfg(test)]
     pub(crate) fn dropped(&self) -> u64 {
         self.dropped
@@ -298,18 +268,13 @@ pub(crate) fn drain_and_wake(set: &IrqSpinLock<WaitSet>) -> bool {
     woke_any
 }
 
-/// Pids blocked in devip file ops — the timer leg's wake set (the tick
-/// sweep wakes them so a SYSCALL context drives the stack; poll never runs
-/// in IRQ context).  SMP-03 (D-22, D-26): an IrqSpinLock at NetIrq (90),
-/// so a 2-CPU IRQ/syscall overlap serializes through the lock instead of
-/// tripping the old single-CPU BusyCell.
+/// RX and timer interrupts wake blocked file operations through this set.
+/// The woken contexts drive the stack outside the IRQ handler.
 static NET_WAITERS: IrqSpinLock<WaitSet> =
     IrqSpinLock::new("net_waiters", LockRank::NetIrq, WaitSet::new());
 
-/// Pids whose per-socket wakers fired mid-poll.  The bridge records here
-/// (never the wake hook directly); `drive_stack` drains after the STACK
-/// guard drops.  SMP-03: IrqSpinLock at NetIrq (90) — recorded mid-poll
-/// with STACK (14) held, a legal 14 < 90 nesting (D-26).
+/// PID-only wakes recorded mid-poll under STACK (14 → 90). Drain after
+/// dropping STACK so the wake hook can take PROC_TABLE.
 static PENDING_WAKES: IrqSpinLock<WaitSet> =
     IrqSpinLock::new("pending_wakes", LockRank::NetIrq, WaitSet::new());
 
@@ -335,8 +300,7 @@ const _: () = assert!(super::conv::NCONV <= 64);
 /// mid-poll with the STACK lock held — recording only, never the hook).
 /// A pid-only slot's wake is the pid's; a conv's slot names the conv, and
 /// the wake is the conv's — EVERY waiter of it: the slot holds the last
-/// waiter to block, and a pid-only wake left the others asleep (two
-/// readers on one conversation, the first never returned — 2026-12-05).
+/// waiter to block, so waking only that pid could strand another reader.
 pub(crate) fn note_wake(pid: u64, conv: u64) {
     if conv == NO_CONV {
         let node = LockNode::new();
@@ -374,15 +338,8 @@ pub fn register_net_waiter(pid: u64) {
     NET_WAITERS.lock(&node).register(pid);
 }
 
-/// Remove a pid from the devip waiter set — the block-loop EXIT path's
-/// arm (CR-07/17-07: register_net_waiter had eleven call sites and NO
-/// deregister counterpart, so stale registrations survived loop exits —
-/// the drain-all wake set then carried pids of procs blocked in OTHER
-/// subsystems (spurious kicks on every RX/tick wake) and of exited
-/// procs.  The sem machinery's own register/deregister pairing —
-/// CR-03's fix precedent — brought to devip).  Syscall context only
-/// (the loops' exit paths); the lock discipline of register applies
-/// unchanged.
+/// Remove a pid on block-loop exit so RX and timer wakes do not follow
+/// it into another subsystem. Called in syscall context.
 pub fn deregister_net_waiter(pid: u64) {
     let node = LockNode::new();
     NET_WAITERS.lock(&node).remove(pid);
@@ -420,8 +377,7 @@ impl Drop for NetWaiterScope {
 }
 
 // ---------------------------------------------------------------------------
-// The one-shot deadline + the stack-debt flag (D-05 leg 2 + the idle
-// corner).
+// One-shot deadline and deferred stack work.
 // ---------------------------------------------------------------------------
 
 /// The disarmed sentinel for `NET_DEADLINE` (a deadline of "never").
@@ -429,8 +385,7 @@ pub const DEADLINE_DISARMED: u64 = u64::MAX;
 
 /// The armed one-shot deadline, in TICK units (1 tick = 1 ms).  Armed from
 /// `poll_at()` at the end of every drive; disarmed when smoltcp has no
-/// pending timers.  The aarch64 1 ms tick sweep reads it (08-04 wires the
-/// call into `timer.rs::tick()`).
+/// pending timers. The 1 ms tick sweep reads it.
 pub static NET_DEADLINE: AtomicU64 = AtomicU64::new(DEADLINE_DISARMED);
 
 /// The currently armed deadline (None = disarmed).
@@ -451,9 +406,7 @@ static POLLER_PID: AtomicU64 = AtomicU64::new(0);
 static POLLER_ENABLED: AtomicBool = AtomicBool::new(false);
 static POLLER_WAKE: AtomicBool = AtomicBool::new(false);
 
-/// The stack-debt flag: set when the deadline fires with NO registered
-/// waiters (the idle corner — nothing is blocked, so nothing would drive
-/// the retransmit).  The next devip-dispatched op drains it.
+/// RX or timer work left for the poller or the next devip operation.
 pub static STACK_DEBT: AtomicBool = AtomicBool::new(false);
 
 /// Mark a link-state change.  IRQ-safe: atomics only, then the poller
@@ -530,11 +483,8 @@ fn devip_poller() -> ! {
     }
 }
 
-/// The timer leg's tick-sweep entry (08-04 wires it into the 1 ms tick):
-/// when the armed deadline has passed, wake the devip waiters — the WOKEN
-/// contexts drive the stack (poll NEVER runs in IRQ context).  With no
-/// registered waiters, set the stack-debt flag instead.  Re-arms happen at
-/// the end of the woken/draining drive.
+/// Check the deadline on each tick. Wake waiters or defer to the poller;
+/// only the next drive re-arms the deadline.
 pub fn tick_check(now_ticks: u64) {
     let Some(deadline) = net_deadline() else { return };
     if now_ticks < deadline {
@@ -546,18 +496,12 @@ pub fn tick_check(now_ticks: u64) {
     }
 }
 
-/// D-05 leg 1's IRQ-side entry (08-06): the virtio-net RX retire's wake,
-/// called from pci.rs's virtio_net_irq right after the rx_ingress demux
-/// (cfg(dev_ip)-gated there).  Snapshots (drains) the devip waiter set and
-/// wakes it AFTER the guard drop — the woken SYSCALL contexts run
-/// drive_stack() (poll NEVER runs in IRQ context — the no-alloc-in-IRQ and
-/// mcslock-LEAF invariants).  A WAKE, never a poll.  With no registered
-/// waiters, sets the stack-debt flag (the unsolicited-frame corner — the
-/// next devip-dispatched op drains it via drain_debt_if_set).
+/// Wake devip waiters after RX demux. With no waiters, record stack debt
+/// and signal the poller. Neither path polls in IRQ context.
 ///
 /// IRQ-context discipline (the tick_check sibling shape): NET_WAITERS is
 /// an IrqSpinLock (NetIrq 90) — the lock's own IRQ mask/restore serializes
-/// the IRQ against any syscall holder on either CPU (D-22); no other port
+/// the IRQ against any syscall holder on either CPU; no other port
 /// lock is taken; the wake hook (PROC_TABLE) runs after the guard drops.
 pub fn note_rx_pending() {
     if !drain_and_wake(&NET_WAITERS) {
@@ -566,10 +510,7 @@ pub fn note_rx_pending() {
     }
 }
 
-/// Drain the stack-debt flag: if a deadline fired while nobody was
-/// blocked, drive the stack now (the next devip-dispatched op's first
-/// move — the call site lands with the syscall arms in 08-04).  Returns
-/// whether a debt was drained.
+/// Drive any deferred RX or timer work and report whether work was pending.
 pub fn drain_debt_if_set() -> bool {
     if STACK_DEBT.swap(false, Ordering::AcqRel) {
         drive_stack();
@@ -638,26 +579,18 @@ fn add_link_local(iface: &mut Interface, mac: [u8; 6]) {
 }
 
 impl StackCore {
-    /// Construct the loopback core (the `bind loopback` medium — 08-04's
-    /// ipifc path installs it into the seam).
+    /// Construct the core for `bind loopback`.
     pub fn new_loopback(dev: LoopbackDev) -> StackCore {
         Self::new(StackDev::Loopback(dev))
     }
 
-    /// Construct the ether core (the `bind ether` medium — 08-06): Config
-    /// from the negotiated MAC (devether's published addr — the Interface's
-    /// hardware_addr), slaac=false (REQUIREMENTS Out-of-Scope; contract
-    /// §12), random_seed from devcons's D-17 DRBG (the kernel-internal
-    /// draw — seeding it if this is the first read).
+    /// Construct the live Ethernet interface with the negotiated MAC and SLAAC enabled.
     pub fn new_ether(dev: EtherDev) -> StackCore {
         let mac = dev.mac();
         let mut cfg = Config::new(HardwareAddress::Ethernet(smoltcp::wire::EthernetAddress(mac)));
-        // "strongly recommended… different on each boot" (docs.rs Config)
-        // — the D-17 DRBG's draw (a real CSPRNG seed, vs the loopback
-        // era's tick mix).
+        // Use a fresh interface seed on each bind.
         cfg.random_seed = crate::devcons::random_u64();
-        // RA6/SLAAC acceptance (06-12): the link-local EUI-64 address is
-        // installed below; a router advertisement may add a global prefix.
+        // Install an EUI-64 link-local address; router advertisements can supply a global prefix.
         cfg.slaac = true;
         let mut dev = dev;
         let mut iface = Interface::new(cfg, &mut dev, instant_now());
@@ -671,8 +604,7 @@ impl StackCore {
         Self::new(StackDev::Scripted(dev))
     }
 
-    /// The scripted ETHER core (the 08-06 ether pins' device —
-    /// Medium::Ethernet, the snoop live, TX captured).
+    /// Scripted Ethernet captures TX and keeps ARP snooping active, with SLAAC disabled.
     #[cfg(test)]
     pub(crate) fn new_scripted_ether(dev: super::phyadapt::ScriptedEtherDev) -> StackCore {
         let mac = dev.mac;
@@ -701,20 +633,15 @@ impl StackCore {
 /// The seam's owned state: one core per bound medium (contract §12.4).
 /// Both are `None` at boot; `bind loopback` / `bind ether` install them.
 pub struct StackState {
-    /// The loopback core (08-04's single `core` field — the host pins'
-    /// `g.core` home; the name stays for the pin surface).
+    /// Loopback core.
     pub core: Option<StackCore>,
-    /// The ether core (08-06).
+    /// Ethernet core.
     pub ether: Option<StackCore>,
 }
 
 impl StackState {
-    /// The address-class demux (contract §12.4/OQ-5): the loopback class
-    /// (127/8, ::1) rides the loopback core; EVERYTHING ELSE rides the
-    /// ether core WHEN BOUND — else the loopback core serves it (the
-    /// single-core fallback: the 08-04/08-05 loopback gates never bind
-    /// ether, so their wildcard announces and any-address connects stay
-    /// on the loopback core — byte-identical behavior there).
+    /// Route 127/8 and ::1 to loopback. Other destinations use Ethernet
+    /// when bound and fall back to loopback otherwise.
     pub(crate) fn demux(&self, addr: &[u8; 16]) -> CoreSel {
         if is_loopback_class(addr) {
             CoreSel::Loopback
@@ -742,41 +669,26 @@ impl StackState {
     }
 }
 
-/// THE single-ownership stack core lock.  SMP-03 (D-22, D-26): a ranked
-/// `Lock` at DevNetStack (14) — beneath the conv TABLES (DevMid 12)'s
-/// documented TABLES → STACK nesting and below every lock that may nest
-/// under it; never held across `block()` (matching netif.rs's leaf
-/// discipline), so two-CPU contention serializes on the MCS queue instead
-/// of tripping the old single-CPU BusyCell's fail-fast.  See the module
-/// header for the locking invariants.
+/// `conv::TABLES` is unranked, so callers must enforce TABLES → STACK.
+/// `STACK` (DevNetStack, 14) may nest NetIrq (90). Drop it before blocking.
 pub(crate) static STACK: Lock<StackState> =
     Lock::new_ranked("devip_stack", LockRank::DevNetStack, StackState { core: None, ether: None });
 
-/// The explicit per-drive ingress bound (P-D — never an unbounded full
-/// `poll()`; docs.rs's own DoS warning).  The adapter queues are bounded by
-/// construction (LOOPBACK_Q_CAP / the virtio ring), and the cap keeps the
-/// syscall-latency envelope gate-visible.
+/// Ingress budget per round of a drive. Loopback TX can trigger another round.
 pub const RX_DRIVE_CAP: usize = 64;
 
-/// The flag-guarded drive counter print (D-13 — devcons-style static
-/// flag): when set, each drive_stack completion prints `devip: drive ok
-/// <n>`.  Default off; the debug surface for the seam's event flow.
+/// Print the drive count after each completed drive when enabled.
 pub static DRIVE_PRINT: AtomicBool = AtomicBool::new(false);
 static DRIVE_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Set the drive-print flag (debug wiring — the gates never set it).
+/// Enable or disable drive tracing.
 pub fn set_drive_print(on: bool) {
     DRIVE_PRINT.store(on, Ordering::Relaxed);
 }
 
-/// Drive the stack: bounded ingress, egress, maintenance on EACH bound
-/// core (08-06's ether core joined the loopback core), then re-arm the
-/// one-shot deadline from the EARLIEST of the cores' `poll_at()` — and
-/// AFTER the cell drops, wake every pid whose socket waker fired mid-poll.
-///
-/// Called from exactly the three D-05 legs: the RX-woken context, the
-/// deadline-woken context (or the debt drain), and every mutating devip
-/// file op.  Never from IRQ context.
+/// Drive each bound core, re-arm the earliest `poll_at()` deadline,
+/// then release `STACK` before delivering recorded wakes. Runs in file-op
+/// or poller context, never in an IRQ.
 pub fn drive_stack() {
     let now = instant_now();
     {
@@ -787,10 +699,7 @@ pub fn drive_stack() {
         // array of &mut to both fields would double-borrow `guard`).
         let StackState { core: lb, ether: eth } = &mut *guard;
         for core in [lb, eth].into_iter().flatten() {
-            // The ether adapter's staged-TX retry FIRST (a ring-full
-            // consume staged one frame; it retries before new work — the
-            // gate's traffic never fills the 256-slot ring, so the retry
-            // lands on the next drive's timer/file-op/RX-wake leg).
+            // Retry staged Ethernet TX before accepting more work.
             core.dev.flush_tx();
             // THE LOOPBACK-FEEDBACK LOOP (and the ether queues' drain): a
             // TX on the loopback Device loops the packet INTO the device's
@@ -801,8 +710,7 @@ pub fn drive_stack() {
             // the same way — ether TX never loops back, so no feedback
             // cycle exists there).  Without the loop a write's drive would
             // leave the looped packet un-ingested until the NEXT drive —
-            // with all procs blocked, that drive never comes (the wedge
-            // the 08-04 tracer exists to catch).
+            // with all procs blocked, that drive might never come.
             loop {
                 // Bounded ingress (P-D): at most RX_DRIVE_CAP packets
                 // per round.
@@ -911,9 +819,7 @@ pub(crate) fn install_test_stack(core: StackCore) {
     }
 }
 
-/// Install the ETHER core for a pin (08-6 — the two-core pins: the demux
-/// table + the scripted ether device's drives).  The loopback core from
-/// install_test_stack stays.
+/// Install a scripted Ethernet core alongside the test loopback core.
 #[cfg(test)]
 pub(crate) fn install_test_ether(core: StackCore) {
     let node = LockNode::new();
@@ -928,11 +834,8 @@ pub fn ether_bound() -> bool {
     STACK.lock(&node).ether.is_some()
 }
 
-/// Enter the stack lock (pin surgery on the core under the real ownership
-/// discipline — the pins drive the seam's actual lock, never a side copy).
-/// The lock is a static; the guard borrows a per-call LEAKED LockNode (the
-/// pins' pre-existing `'static` guard shape survives the BusyCell → Lock
-/// conversion — the smp.rs test_hooks leak precedent).
+/// Host tests leak one lock node per call so the guard can borrow it
+/// for the full `'static` lifetime of the stack lock.
 #[cfg(test)]
 pub(crate) fn enter_stack() -> crate::mcslock::LockGuard<'static, StackState> {
     STACK.lock(alloc::boxed::Box::leak(alloc::boxed::Box::new(LockNode::new())))
@@ -966,9 +869,7 @@ pub struct AcceptPool {
     members: Vec<SocketHandle>,
     port: u16,
     depth: usize,
-    /// The core the pool's sockets live in (the announcing conv's demux
-    /// — 08-06's two-core seam: a pool is valid only in its own core's
-    /// SocketSet).
+    /// A pool's handles are valid only in the announcing core's `SocketSet`.
     sel: CoreSel,
 }
 
@@ -1029,9 +930,7 @@ impl AcceptPool {
         Ok(())
     }
 
-    /// Remove fully-Closed members from the pool and the SocketSet (the
-    /// T-08-09 hygiene: an RSTed half-open never occupies a pool slot
-    /// forever).
+    /// Reclaim closed members so reset half-open connections cannot exhaust the pool.
     fn prune_closed(&mut self, core: &mut StackCore) {
         let mut i = 0;
         while i < self.members.len() {
@@ -1066,20 +965,10 @@ impl AcceptPool {
     /// §12.3) and hop limit 255 (contract §12.8 — devip's MAXTTL; smoltcp's
     /// 64 default must never leak).
     ///
-    /// 19-02 (D-08, CR-03): the DONOR's TCP shape — no Nagle, no delayed
-    /// ACK — mirrored from `tcp_socket` (18-07) exactly.  A pool member is
-    /// the accepted connection's socket FOR LIFE (take_connected hands
-    /// the handle to the listen-file conv; nothing re-defaults at accept
-    /// time), so the member's options are the announced connection's
-    /// options: under the stock defaults a >POOL_SOCK_BUF bulk write into
-    /// the announced connection (exportfs into tcp17010, a secstore PUT)
-    /// parks forever in tcp_write_data's send arm — the peer's delayed
-    /// pure ACK only egresses in a post-deadline drive, and a fully
-    /// parked venue runs none.  Nothing else changes (buffers, hop limit,
-    /// listen order stay).  Pinned by `tcp_pool_members_carry_the_donor_tcp_shape`,
-    /// `tcp_accepted_connection_keeps_the_donor_shape_for_life`, and the
-    /// WR-04 bulk-drain leg
-    /// `tcp_announced_connection_bulk_write_round_trips`.
+    /// Match `tcp_socket`: disable Nagle and delayed ACKs. `take_connected`
+    /// hands the same socket to the accepted conversation, so these options
+    /// also govern bulk writes after accept. A deferred ACK can otherwise
+    /// leave a writer waiting for a drive after the ACK deadline.
     fn spawn_listener(core: &mut StackCore, port: u16) -> Result<SocketHandle> {
         let mut s = tcp::Socket::new(
             tcp::SocketBuffer::new(alloc::vec![0; POOL_SOCK_BUF]),

@@ -1,5 +1,5 @@
-//! devether — the ethernet device `#l` (NETDRV-03): `/net/ether0` per
-//! netif.h over the 07-06 virtio-net driver.  Semantics ported from
+//! devether — the ethernet device `#l`: `/net/ether0` per
+//! netif.h over the virtio-net driver.  Semantics ported from
 //! 9/pc's `devether.c` + 9k's `netif.c` (the donors); the Netif/Netfile
 //! model, the IRQ↔syscall handoff, and the EtherHooks live in
 //! `netif.rs` (this file is the DEVICE surface: attach/walk/open/stat/
@@ -27,54 +27,30 @@
 //!
 //! The data-file write path is netif-faithful (devether.c:253-299):
 //! writes only on the data qid; n > 1514 → "write too big" (Etoobig);
-//! n < 60 → "write too small" (Etoosmall — ETHERMINTU; the 07-04
-//! fixture's 60 bytes is exactly this bound); the kernel overwrites the
-//! frame's source MAC with the NIC's negotiated address; the two-
-//! descriptor TX chain (the zeroed 12-byte header page + the payload)
-//! posts through the 07-03 machinery.  When the ring has no free chain
-//! the write BLOCKS on the wake hook until the IRQ retire frees one —
-//! a stalled retire wedges the writer → the gate's timeout, never a
-//! silent drop (D-08's wedge-hunt mechanism).
+//! n < 60 → "write too small" (Etoosmall). The kernel overwrites the
+//! source MAC with the NIC's negotiated address. The two-descriptor TX
+//! chain carries a zeroed 12-byte header followed by the payload.
 //!
-//! THE CRITICAL-SECTION NOTE (the plan's "DAIF-masked window"): the
-//! kernel's Phase-4 invariant (PSTATE.I=0 ⟺ EL0 or the sched idle wfi)
-//! means syscall context — where the TX post runs — is ALWAYS
-//! IRQ-masked on this kernel, so an RX IRQ can never interleave with
-//! the post's pool-alloc + avail-index window.  The guarantee the plan
-//! asks for is realized by the invariant itself; no new asm/DAIF
-//! sequence is needed (and none could exist here — this module is
-//! unsafe-forbidden by attribute).
+//! The driver's `VIRTIO_NET` IRQ spinlock serializes TX allocation and
+//! avail-index publication with IRQ retirement across CPUs. A full ring
+//! blocks the writer until retirement frees a chain.
 //!
 //! The data-file read blocks per netif's qread semantics (Qmsg — one
 //! WHOLE frame per read, the 14-byte-header Ethernet frame, the 12-byte
 //! virtio header already stripped by the IRQ retire) via the devpipe-
-//! shaped EtherHooks { current, block, wake }.  RESEARCH OQ-1's
-//! disposition: NO Phase-7 gate ever blocks on a data read — the ARP
-//! gate's RX proof is the stats counter + the host pcap — so this read
-//! path is complete-and-correct but gate-unexercised (smoke-level
-//! only).  That omission is recorded here per the plan's loud rule.
+//! shaped EtherHooks { current, block, wake }. TX does not loop frames
+//! back into ingress.
 //!
-//! TX loopback/broadcast feedback into the input path (the donor's
-//! etheroq → etheriq call) is NOT implemented this phase (nothing in
-//! the ARP gate needs it) — Phase 8's arp/ethermedium EXPECTS it; the
-//! omission is deliberate (07-07 must_haves, netif.rs's header).
-//!
-//! ctl depth (the CONTEXT's discretion, locked): `connect N` functional
-//! (the ether-type filter; the sweep's `echo connect 2054` pins ARP);
-//! `promiscuous` accepted as a no-op toward the hardware (qemu's RX
-//! filter without CTRL_VQ delivers our MAC + broadcast regardless);
-//! `nonblocking` LOUD-UNIMPLEMENTED (there is no output queue this era
-//! — writes are synchronous posts, so the verb would be a lie);
-//! addmulti/remmulti/scanbs/bridge/headersonly loud-unimplemented;
-//! unknown verbs error loudly ("devether: bad ctl" — the repo posture).
+//! `connect N` selects the EtherType. `promiscuous` changes software
+//! filtering only; `addmulti` and `remmulti` update the interface's
+//! multicast MAC table. The driver does not negotiate CTRL_VQ.
 //!
 //! The `ifstats` file routes to the driver hook and prints the
 //! per-queue accounting line in ethervirtio.c:439-468's shape —
 //! `vq<q>: avail=<a> used=<u> lastused=<l> nintr=<x> nnote=<m>`
 //! (comma-free for trivial host-side parsing; the devfeat/drvfeat
 //! header lines of the donor are the legacy I/O-port register reads,
-//! meaningless on the modern path — omitted, the vq lines are THE
-//! NETDRV-04 reconciliation surface).
+//! meaningless on the modern path and omitted).
 
 extern crate alloc;
 
@@ -85,11 +61,7 @@ use crate::mcslock::{Lock, LockNode};
 use crate::netif::{self, NFILE, NUMSIZE};
 use crate::Result;
 
-// Re-exported so the boot registers the hooks through the device module
-// like its siblings (port::devpipe::set_hooks et al.), and so the IRQ
-// handler's port-side entries name the DEVICE (the plan's key-link:
-// trap.rs → devether.rs — the IRQ retire's demux/wake entries live in
-// netif.rs with the model and ride through here).
+// Boot and IRQ handlers reach netif's demux and wake hooks through the device.
 pub use crate::netif::{EtherHooks, rx_ingress, set_hooks, tx_retired};
 
 /// The config-change IRQ's port entry: update the link state, flush the
@@ -109,14 +81,11 @@ const QTDIR: u8 = 0x80;
 const QTFILE: u8 = 0x00;
 
 // ---------------------------------------------------------------------------
-// The driver seam: the arch-side bind (pci.rs, 07-06) publishes the
+// The driver seam: the arch-side bind (pci.rs) publishes the
 // negotiated device here; attach errors Enodev-shaped until it does.
 // ---------------------------------------------------------------------------
 
-/// The arch-side driver operations (registered once by the 07-06 bind).
-/// Every op runs in SYSCALL context (IRQ-masked per the kernel
-/// invariant — see the module header's critical-section note), touching
-/// the arch's publish-once device state.
+/// The arch-side driver operations registered once at PCI bind.
 #[derive(Clone, Copy)]
 pub struct EtherDriverOps {
     /// The negotiated MAC (the addr file, the stats `addr:` line, and
@@ -135,7 +104,7 @@ pub struct EtherDriverOps {
 
 static DRIVER: Lock<Option<EtherDriverOps>> = Lock::new("devetherdrv", None);
 
-/// The 07-06 bind's publication call: the device is live (DRIVER_OK,
+/// Publish once the device is live (DRIVER_OK,
 /// rings posted, IRQ armed) — create the Netif and accept attaches.
 /// Boot context, once; a second publication is a boot bug.
 pub fn publish_driver(ops: EtherDriverOps) {
@@ -170,10 +139,7 @@ pub(crate) fn publish_driver_if_absent(ops: EtherDriverOps) -> bool {
     true
 }
 
-/// The published driver ops for the kernel-internal ether consumer (the
-/// devip ether adapter, 08-06; the x86_64 netgate kernel-side ARP
-/// trigger, 13-05 — the OQ-1 resolution: the ONE widened seam, pub(crate)
-/// -> pub, no new port surface): the negotiated MAC + tx_post.  Errors
+/// Driver operations for kernel Ethernet clients. Returns
 /// "devether: no ether0" until the bind publishes.
 pub fn driver_ops() -> Result<EtherDriverOps> {
     driver()
@@ -522,12 +488,6 @@ fn read_str(c: &mut Chan, buf: &mut [u8], offset: u64, content: &[u8]) -> u64 {
 /// (10 digits < NUMSIZE-1=11), so the pad arithmetic can never
 /// underflow — do NOT add a saturating clamp; a guard would mask a
 /// future width regression.
-/// Class sweep (the G-07-2 diagnosis's conclusion): this is the port's
-/// ONLY NUMSIZE-digits arithmetic site; the NCTLQID caller passes
-/// conversation ids 0..7 (cannot underflow; the donor's NETID macro
-/// truncates to ulong first, netif.h:26), and netif.rs contains zero
-/// NUMSIZE arithmetic.
-/// pub(crate): the crate-root devether_tests pin module calls it.
 pub(crate) fn readnum_content(val: i64) -> Vec<u8> {
     // Decimal digits of the donor's 32-bit ulong view (the int→ulong
     // truncation — not a clamp, not an underflow guard).
@@ -584,17 +544,9 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
     }
 }
 
-/// The data-file read (netif.c's `qread(f->iq, a, n)`): a blocking,
-/// whole-frame read (Qmsg — one frame per read; a partial-frame read is
-/// a defect, never a behavior).  The register → drop → block() shape
-/// (devpipe's invariant, restated in netif.rs's header).  The check and
-/// the registration are ONE INGRESS acquisition
-/// (`netif::pop_frame_or_register`, since 2026-11-30): IRQ masking keeps
-/// the interrupts off THIS cpu only — until then the check dropped
-/// INGRESS and the registration took it again, and on a second cpu an
-/// ingress could land between them, queue its frame and find nobody to
-/// wake (SMP-03, D-22; Phase 5's deferred-items, the first entry).  A
-/// frame that arrives once the reader is registered wakes it.
+/// Blocking Qmsg read: consume one frame, discarding excess bytes if the
+/// buffer is short. Check and register under one INGRESS guard: local IRQ
+/// masking cannot exclude an arrival on another CPU. Drop before parking.
 fn read_data(c: &mut Chan, buf: &mut [u8]) -> Result<u64> {
     let id = netif::netid(c.qid.path) as usize;
     // The pid is the registration's, so the hooks are wanted before the
@@ -673,14 +625,12 @@ pub fn write(c: &mut Chan, buf: &[u8], _offset: u64) -> Result<u64> {
 /// post.  The 12-byte virtio header is the TX chain's zeroed header
 /// page (num_buffers=0, §5.1.6.2.1) — prepended by the chain shape, not
 /// by a copy.  A full ring BLOCKS on the wake hook until the IRQ
-/// retire frees a slot (D-08's wedge-hunt: a stalled retire wedges the
-/// writer and the gate's deadline catches it — never a silent drop).
+/// retire frees a slot.
 fn write_data(_c: &mut Chan, buf: &[u8]) -> Result<u64> {
     let n = buf.len();
     // The bounds gate (devether.c:283-286): n > mtu → Etoobig, n <
     // minmtu → Etoosmall — read from the model (the donor's
-    // ether->mtu/minmtu: 1514/60, ETHERMINTU is the 07-04 fixture's
-    // exact size).
+    // ether->mtu/minmtu: 1514/60).
     let (minmtu, mtu) = netif::mtu_bounds()?;
     if n > mtu as usize {
         return Err("devether: write too big");
@@ -704,8 +654,8 @@ fn write_data(_c: &mut Chan, buf: &[u8]) -> Result<u64> {
         }
         if !registered {
             // The TX ring has no free chain.  Register as a waiter (the
-            // registration clears the wake flag first — SMP-03's
-            // seam), then re-test the ring ONCE before the first park:
+            // registration clears the wake flag first), then re-test
+            // the ring ONCE before the first park:
             // the check cannot share INGRESS's acquisition with the
             // registration (tx_post takes the driver's lock, INGRESS's
             // own rank), and a retire on the other cpu may have freed
@@ -725,12 +675,8 @@ fn write_data(_c: &mut Chan, buf: &[u8]) -> Result<u64> {
     }
 }
 
-/// The ctl-file write (netif.c:293-362 + devether.c:262-281): the
-/// verb set is the plan's locked depth — `connect N` functional (the
-/// ether-type filter, range-checked to the ether-type width or -1 —
-/// T-07-15), `promiscuous` accepted as a no-op toward the hardware,
-/// `nonblocking`/`addmulti`/`remmulti`/`scanbs`/`bridge`/`headersonly`
-/// loud-unimplemented, unknown verbs a loud bad-ctl error.
+/// `connect` accepts an EtherType or -1. `addmulti` and `remmulti` take
+/// a MAC address. Synchronous writes rule out `nonblocking`.
 fn write_ctl(c: &mut Chan, buf: &[u8]) -> Result<u64> {
     let id = netif::netid(c.qid.path) as usize;
     let n = buf.len();
@@ -769,8 +715,7 @@ fn write_ctl(c: &mut Chan, buf: &[u8]) -> Result<u64> {
     }
 }
 
-/// A bounded decimal integer, optionally negative (the connect verb's
-/// argument; the donor's atoi with a range check — T-07-15).
+/// Six MAC octets as twelve hex digits without separators.
 fn parse_mac(arg: &[u8]) -> Option<[u8; 6]> {
     if arg.len() != 12 {
         return None;

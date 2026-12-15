@@ -26,19 +26,11 @@
 //! - The `Chan::dup` ref-bump (dat.rs's DEV_IP arm → `conv_ref`):
 //!   rfork/dup'd fds must not double-decrement the conv at close.
 //!
-//! LOCKING: `TABLES` is an mcslock taken in SYSCALL context only, a LEAF
-//! with ONE documented nesting — TABLES → STACK (a conv op may enter the
-//! seam's lock while holding the table; the seam NEVER takes TABLES:
-//! drive_stack/waker bridge touch only seam statics).  Neither lock is
-//! ever held across `block()`: the read path's register → drop → block
-//! shape is the devpipe invariant, extended for two CPUs (SMP-03, D-22):
-//! [`WaitPids::register`] runs `crate::smp::prepare_block()` BEFORE the
-//! pid becomes wake-targetable, clearing the current proc's
-//! `wake_pending`; any concurrent wake from the other CPU landing after
-//! the insertion sets the flag, and the arch `block()` (plans 05-10/05-12)
-//! consumes it and returns immediately instead of parking.  The old
-//! single-CPU arm ("the waker can only run after block() swtch'es") died
-//! with the second CPU.
+//! `TABLES` is unranked. Acquire `TABLES` before `STACK` and release
+//! `STACK` before draining pending conversation wakes. Never hold either
+//! lock across `block()`. `WaitPids::register` calls `prepare_block` before
+//! publishing a pid; a subsequent wake on another CPU sets `wake_pending`
+//! so `block()` returns without parking.
 
 #![forbid(unsafe_code)]
 
@@ -62,14 +54,10 @@ pub(crate) enum ConvState {
     Connected,
 }
 
-/// devip's MAXTTL (contract §4/§12.8 — `ip.h:44` is 255, NOT the
-/// research's "64" parenthetical; smoltcp's hop-limit default 64 must
-/// never leak: sockets get 255 at creation).
+/// Use Plan 9's MAXTTL (`ip.h:44`), overriding smoltcp's default of 64.
 pub(crate) const MAX_TTL: u32 = 255;
 
-/// The per-proto conv-table size (fixed static tables — the donor
-/// malloc's convs on demand up to Nchans=1024; 16 per proto is the
-/// era's generous bound: the gates hold ≤ a handful open at once).
+/// Fixed capacity per protocol, also bounded by the 64-bit pending-wake bitmap.
 /// Clone exhaustion past the cap is Enodev (contract §3).
 pub(crate) const NCONV: usize = 64;
 
@@ -128,25 +116,18 @@ impl Proto {
     }
 }
 
-/// A per-conv blocked-reader pid set (fixed capacity: one waiter per
-/// proc, sized by the shared `MAX_WAITERS` const to the live proc table
-/// on both arches — 512 by default, 2,048 under `dev_churn`,
-/// compile-time asserted against `MAX_PROCS`; the stale "MAX_PROCS=16
-/// slots can never fill" comment this once carried was false the moment
-/// the table grew, WR-05/17-03.  pid 0 marks an empty slot; NO
-/// allocation — the wake drain moves pids through a caller's
-/// [`WAKE_BATCH`] stack chunk).  The CONV — not
-/// the waker — owns the waiter set (contract §12.2, P-C).
+/// Each conversation owns a fixed waiter set with one slot per possible
+/// process. PID zero marks an empty slot. Drain through a caller-provided
+/// `WAKE_BATCH` buffer without allocating.
 ///
-/// SMP-03 (D-22): [`WaitPids::register`] is the devip-wide lost-wakeup
+/// [`WaitPids::register`] is the devip-wide lost-wakeup
 /// seam — EVERY blocked-reader registration in devip.rs, proto.rs and
 /// netlog.rs funnels through it under its caller's table/queue lock, so
 /// the 2-CPU `prepare_block`/`wake_pending` invariant lives in exactly
 /// one place (see `register`).
 pub(crate) struct WaitPids {
     pids: [u64; MAX_WAITERS],
-    /// Registrations dropped because the set was full (WR-05's loud
-    /// arm: counted + reported, never silent).
+    /// Registrations dropped because the set was full.
     dropped: u64,
 }
 
@@ -156,14 +137,11 @@ impl WaitPids {
         WaitPids { pids: [0; MAX_WAITERS], dropped: 0 }
     }
 
-    /// Register `pid` as blocked on this set.  Every caller holds its
-    /// table/queue lock and blocks immediately after dropping it (the
-    /// register → drop → block shape), so the SMP-03 lost-wakeup arm
-    /// lives HERE: `crate::smp::prepare_block()` clears the current
+    /// Register under the table or queue lock. `prepare_block` clears the current
     /// proc's `wake_pending` BEFORE the pid becomes wake-targetable —
     /// any wake from the other CPU landing after the insertion (or after
     /// an earlier registration this call re-affirms) sets the flag, and
-    /// the arch `block()` (plans 05-10/05-12) consumes it instead of
+    /// the arch `block()` consumes it instead of
     /// parking.  The clear runs even when the insert is a no-op (the
     /// loop re-registers before EVERY block, and a wake can have landed
     /// since the predicate re-test).
@@ -175,10 +153,7 @@ impl WaitPids {
         if let Some(slot) = self.pids.iter_mut().find(|p| **p == 0) {
             *slot = pid;
         } else {
-            // WR-05: the set is full — count + report, never a silent
-            // drop and never a panic.  The caller still blocks and would
-            // rely on a wake this set can no longer deliver, so the drop
-            // must be VISIBLE (a lost wakeup silently wedges a proc).
+            // Report overflow: a caller waiting without a slot may miss its wake.
             self.dropped += 1;
             crate::println!(
                 "devip: conv waiter set full — registration for pid {pid} dropped (total dropped {})",
@@ -225,8 +200,7 @@ impl WaitPids {
         self.take_from(&mut cursor, out)
     }
 
-    /// The full-arm drop count (WR-05's loud observable; 0 whenever
-    /// capacity held).
+    /// Number of registrations dropped at capacity.
     #[cfg(test)]
     pub(crate) fn dropped(&self) -> u64 {
         self.dropped
@@ -258,33 +232,22 @@ pub(crate) struct Conv {
     /// udp: don't break the conv on ICMP errors (the advise gate).
     pub(crate) ignoreadvice: bool,
     /// 0 = off; 7 = udp's 52-byte Udphdr prefix mode; 6 = icmpv6's
-    /// 40-byte prefix mode.  Written by udp's `headers` ctl (08-04
-    /// Task 2) / icmpv6's (08-06); read by their data paths then.
+    /// 40-byte prefix mode. Selected by the protocol's `headers` verb.
     pub(crate) headers: u8,
     pub(crate) maxfragsize: u32,
     /// The conv's smoltcp socket (the seam's SocketSet), once connected
     /// or announced.
     pub(crate) sock: Option<SocketHandle>,
-    /// Which bound core the conv's socket lives in (the two-core seam,
-    /// 08-6): recorded at socket creation from the address-class demux
-    /// (stack.rs's CoreSel); the pool's sockets carry theirs in the
-    /// pool record.  Default Loopback (the 08-04 era's only core).
+    /// Core selected at socket creation. The accept pool records its own selection.
     pub(crate) sel: super::stack::CoreSel,
     /// The per-conv error queue (Qmsg — one message per read).  UDP
     /// ICMP advice hangups land here (§6); read blocks when empty.
     pub(crate) errq: VecDeque<Vec<u8>>,
-    /// The incoming-call queue (Fsnewcall-spawned conv ids) for an
-    /// announced conv — udp (08-04 Task 2) and tcp (08-05) fill it;
-    /// the listen-file open pops it.
+    /// Incoming conversations queued for a listen-file open.
     pub(crate) incall: VecDeque<usize>,
-    /// Blocked readers/writers of THIS conv (the closeconv wake set;
-    /// a wedged reader's pid here never touches another conv — the
-    /// NETIP-02 isolation shape).
+    /// Waiters woken on close belong to this conversation alone.
     pub(crate) waiters: WaitPids,
-    /// Multicast memberships recorded by addmulti (the donor's
-    /// c->multi list): (mcast addr, ifc addr) pairs.  The loopback era
-    /// has no multicast delivery machinery — the record is the honest
-    /// file-level state (delivery arrives with the ether leg, 08-06).
+    /// Multicast memberships as (group, interface address) pairs for close-time cleanup.
     pub(crate) mcast: Vec<([u8; 16], [u8; 16])>,
     /// Ever allocated (the donor's permanent-slot shape: a cloned conv
     /// keeps its slot — and its listing entry — after close; conv_alloc
@@ -317,9 +280,7 @@ pub(crate) struct Conv {
     /// decremented at conv close).
     pub(crate) estab: bool,
     /// tcp's `checksum <n>` record (tcpsetchecksum: n==0 → nochecksum).
-    /// smoltcp always computes checksums — OQ-4's accepted-and-recorded
-    /// verb: the field is the honest file-level record; the wire is
-    /// unaffected (contract §5.1).
+    /// smoltcp computes checksums regardless of the recorded value.
     pub(crate) nochecksum: bool,
 }
 
@@ -421,11 +382,7 @@ impl ConvTables {
     }
 }
 
-/// THE conv tables.  Syscall-context mcslock, LEAF with the single
-/// TABLES → STACK nesting (see the module header).  Lock it with the
-/// in-tree two-line idiom (`let node = LockNode::new(); let mut t =
-/// TABLES.lock(&node);`) — the guard borrows the node, so no helper
-/// fn can return it.
+/// Unranked conversation tables. Acquire before `STACK` when both are needed.
 pub(crate) static TABLES: Lock<ConvTables> = Lock::new("devipconv", ConvTables::new());
 
 /// The clone-open allocation (Fsprotoclone): first slot with
@@ -433,7 +390,7 @@ pub(crate) static TABLES: Lock<ConvTables> = Lock::new("devipconv", ConvTables::
 /// force-HANGS-UP stale convs: localclose's qhangup+wake, slot ownership
 /// unchanged — the owner errors out and closes, freeing the slot at ITS
 /// close) and the scan RETRIES; exhaustion → Enodev ("no free devices").
-/// An in-use slot is NEVER handed out (CR-06).  Returns the conv id;
+/// An in-use slot is never handed out. Returns the conv id;
 /// the caller (devip::open) rewrites the chan's qid to QID(p, id, Qctl).
 pub(crate) fn conv_alloc(p: Proto) -> Result<usize> {
     let mut gc_wakes: Vec<u64> = Vec::new();
@@ -496,8 +453,8 @@ pub(crate) fn conv_allocated(p: Proto) -> [bool; NCONV] {
 /// exhaustion (the donor drops the datagram on a full incall — the
 /// caller counts/logs it).  The caller holds the table lock (the udp
 /// RX drain's TABLES → STACK nesting discipline: spawn+dispatch happen
-/// under TABLES; the wake runs after it drops).  The donor's
-/// Maxincall=128 cap never binds before this era's 16-slot table does.
+/// under TABLES; the wake runs after it drops). The 64-slot protocol
+/// table fills before the donor's Maxincall=128 limit.
 pub(crate) fn fs_new_call(
     t: &mut ConvTables,
     p: Proto,
@@ -561,9 +518,7 @@ pub(crate) fn fs_new_call_tcp(
         free?
     };
     {
-        // The spawned conv inherits the announcer's core selection (the
-        // two-core seam, 08-6 — its socket lives in the SAME core's
-        // SocketSet as the pool member it materialized from).
+        // The accepted socket stays in the announcer's `SocketSet`.
         let sel = t.table(Proto::Tcp)[announcer].sel;
         let c = &mut t.table_mut(Proto::Tcp)[id];
         c.reset();
@@ -790,8 +745,8 @@ fn lport_in_use(table: &[Conv; NCONV], lport: u16) -> bool {
 /// Pick a local port (setlport, devip.c:778-825): restricted convs
 /// cycle 600..1024; unrestricted pick a RANDOM port in [32768, 65536)
 /// ([man-vs-src]: the man's "starting at 5000" is not the source).
-/// Retries are bounded like the donor's 64 probes; the table's 16 slots
-/// can never exhaust the range.
+/// Restricted selection scans the range; unrestricted selection tries
+/// at most 64 random candidates, which may repeat.
 pub(crate) fn setlport(t: &mut ConvTables, p: Proto, id: usize) -> Result<()> {
     let table_idx = p.index() as usize;
     if t.table(p)[id].restricted {
@@ -841,9 +796,7 @@ pub(crate) fn setluniqueport(t: &mut ConvTables, p: Proto, id: usize, lport: u16
     Ok(())
 }
 
-/// The local-port PRNG (the donor's nrand): xorshift64* seeded from the
-/// seam's tick clock — crypto strength is irrelevant (port pick only),
-/// and D-17's real CSPRNG lands in 08-06 for the gate that needs it.
+/// Local-port selection uses xorshift64* seeded from the tick clock.
 fn prng_next() -> u64 {
     use core::sync::atomic::{AtomicU64, Ordering};
     static STATE: AtomicU64 = AtomicU64::new(0);

@@ -1,9 +1,5 @@
-//! devsd — the storage device `#S` (plan 13-01, STOR-14): a semantics port
-//! of Harvey's `sys/src/9/port/devsd.c` over a block driver the arch side
-//! publishes (virtio-blk, the transport's second consumer — the block
-//! section of `virtio.rs`).  The donor is kernel C: it was read whole and
-//! is not run here; the lines cited below are its, and the oracle that
-//! runs is the disk image the persistence gate compares byte for byte.
+//! devsd — the storage device `#S` over the arch-published virtio-blk
+//! driver. Source references below are to Harvey's `sys/src/9/port/devsd.c`.
 //!
 //! The tree is the donor's flat one (devsd.c:472-608): `#S/` holds
 //! `sdctl` and one directory per unit, `sdF<n>/` with `ctl`, `data` and
@@ -35,11 +31,8 @@
 //! virtio-blk takes no CDBs; `sdctl` reads empty and refuses every write
 //! (the donor's controller has no top-level control either — a nil
 //! wtopctl is "bad process or channel control request"); permission bits
-//! are reported as the donor's and enforced only where the device can:
-//! the ctl files open for writing to the host owner alone (the donor's
-//! 0644 owned by eve through devpermcheck), and every r9 process is the
-//! host owner this era.  A partition name is at most 64 bytes, where the
-//! donor's is as long as the write.
+//! are reported as the donor's. Opening either ctl file for writing
+//! requires `iseve()`. Partition names are limited to 64 bytes.
 //!
 //! I/O — one transfer at a time per unit.  The transfer takes the unit's
 //! ownership (a per-unit owner and waiter list under `XFER`, a sleep lock:
@@ -103,7 +96,7 @@ fn hooks() -> Result<SdHooks> {
     if let Some(h) = *HOOKS.lock(&node) {
         return Ok(h);
     }
-    // The unified kproc registry (plan 17-02, MEM-20, D-16) stands in when
+    // The unified kproc registry stands in when
     // no devsd hook was installed, as devpipe's does.
     crate::kproc::hooks()
         .map(|k| SdHooks {
@@ -120,9 +113,8 @@ fn hooks() -> Result<SdHooks> {
 // attach errors "no block device" until it does.
 // ---------------------------------------------------------------------------
 
-/// A request's data, as the driver takes it at `post`: what the device
-/// reads from the slot page (OUT), how many bytes it writes there (IN), or
-/// nothing (FLUSH).
+/// Request data: OUT bytes, IN byte count, DISCARD sector count or
+/// no data for FLUSH.
 #[derive(Clone, Copy)]
 pub enum SdData<'a> {
     None,
@@ -132,20 +124,17 @@ pub enum SdData<'a> {
     Discard { sectors: u32 },
 }
 
-/// The arch-side driver operations (registered once by the bind).  Every
-/// op runs in SYSCALL context; the completion of a posted request arrives
-/// through [`completed`], from the IRQ handler.
+/// Arch driver operations registered at bind. A posted request can
+/// complete through the IRQ handler or the polling path.
 #[derive(Clone, Copy)]
 pub struct SdDriverOps {
     /// How many units the bind found.
     pub units: usize,
     /// A unit's capacity in 512-byte sectors.
     pub capacity: fn(unit: usize) -> u64,
-    /// Start one request on a unit: at most [`virtio::BLK_MAX_SECTORS`]
-    /// whole sectors at a sector-aligned lba.  OUT copies its bytes into
-    /// the slot page here; IN's length says what the device will write
-    /// there.  Returns once the request is on the queue — its result
-    /// comes through [`completed`].
+    /// IN and OUT transfer at most `BLK_MAX_SECTORS` whole sectors through
+    /// the slot page. DISCARD carries a range; FLUSH skips the data descriptor.
+    /// Posting returns before the caller waits for completion.
     pub post: fn(unit: usize, req: BlkReq, data: SdData<'_>) -> Result<()>,
     /// Copy a COMPLETED IN request's data out of the unit's slot page:
     /// `data.len()` is the request's byte count.  The caller has seen the
@@ -347,8 +336,7 @@ fn addpart(unit: &mut Unit, name: &[u8], start: u64, end: u64) -> Result<()> {
 
 /// sddelpart (devsd.c:136-158): the FIRST slot whose name matches, valid
 /// or not, goes invalid and its version moves — an open file of it then
-/// answers Echange.  (The donor's owner-or-eve check passes for every r9
-/// process, the host owner this era.)
+/// answers Echange. Permission to write ctl is checked at open.
 fn delpart(unit: &mut Unit, name: &[u8]) -> Result<()> {
     let Some(pp) = unit.parts.iter_mut().find(|pp| pp.name() == name) else {
         return Err(EBADCTL);
@@ -393,12 +381,8 @@ fn unit_waiter_lists() -> [Vec<u64>; MAX_UNITS] {
     core::array::from_fn(|_| Vec::with_capacity(crate::MAX_WAITERS))
 }
 
-/// The publication's last act: each unit's waiter list takes its capacity.
-/// The lists are built by the caller, OFF the lock: under `XFER` nothing
-/// allocates and nothing frees — a buffer's last owner being dropped under
-/// the lock asks the heap for its lock as an allocation does, and the
-/// heap's rank is below this lock's (the kernel's D-26 check panics on it;
-/// the first boot that bound a disk did).  Pinned beside the device.
+/// Build the waiter lists outside XFER. Both allocation and dropping the
+/// last owner of a buffer take the heap lock, ranked below XFER.
 fn install_waiter_lists(waiters: [Vec<u64>; MAX_UNITS]) {
     let node = LockNode::new();
     // What the lists replace leaves the lock in hand, and is dropped below it.
@@ -453,11 +437,9 @@ impl UnitXfer {
     }
 }
 
-/// The transfer state, under `LockRank::BlkIrq`: the IRQ handler's
-/// `completed` and the syscall side's wait share it, so the check for a
-/// completion and the registration for it are one acquisition — the
-/// SMP-03 lost-wakeup seam's requirement.  Nothing under this lock
-/// allocates or frees, calls a hook or reaches the driver.
+/// `completed` and the waiter share `BlkIrq`. Check completion and register
+/// under one guard to avoid a lost wake. Never allocate, free, call a hook
+/// or enter the driver while holding it.
 static XFER: IrqSpinLock<[UnitXfer; MAX_UNITS]> =
     IrqSpinLock::new("devsd_xfer", LockRank::BlkIrq, [const { UnitXfer::new() }; MAX_UNITS]);
 
@@ -700,7 +682,8 @@ pub(crate) struct Transfer {
     pub len: usize,
 }
 
-/// The donor's bounds, step for step.  `None` is its "nothing to do"
+/// Round the byte range out to whole sectors for the driver. `read_chunks`
+/// and `write_chunks` bounce partial chunks. `None` is the "nothing to do"
 /// arm (devsd.c:788-795): the first sector is at or past the partition's
 /// end, or no sector is touched — a read then returns 0 and a write is
 /// "i/o error".
@@ -919,9 +902,8 @@ impl SwapBlockDev for DevsdSwapDev {
     }
 }
 
-/// Open a raw `#S` partition as the Tier-2 block device.  Anything that is
-/// not an `ORDWR` partition file of `#S` is refused with the plan's channel
-/// error; `#M` is named separately because the dedicated ring is Tier-2B.
+/// Swap requires a trusted `#S` partition opened `ORDWR`. Mesh channels
+/// receive a separate error because they use a dedicated ring.
 pub fn open_swap_device(c: &Chan) -> Result<Arc<dyn SwapBlockDev>> {
     if c.untrusted_wire {
         return Err(crate::swap::SWAP_BAD_CHANNEL_MSG);

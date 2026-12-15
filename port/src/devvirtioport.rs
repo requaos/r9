@@ -1,7 +1,8 @@
-//! devvirtioport — the synthetic `#P` VirtIO 1.2 multiport console core
-//! (Phase M.1).  The tree is `/dev/virtio-ports/{ctl, <name>, cc}`: the host
+//! devvirtioport — the synthetic `#P` VirtIO 1.2 multiport console core.
+//! The tree is `/dev/virtio-ports/{ctl, <name>, cc}`: the host
 //! announces ports on the control virtqueue, and each announced port becomes
-//! a bidirectional byte-stream file.
+//! a bidirectional byte-stream file. `Chan::dup` calls `ref_open` for open
+//! channels so only the last close sends `PORT_OPEN(0)`.
 //!
 //! The hardware side is a safe [`VirtioPortBackend`] seam: the real driver
 //! posts control messages on `vq 2`, sends guest control acks on `vq 3` and
@@ -9,7 +10,7 @@
 //! drives the whole state machine from host tests.  This module therefore
 //! carries no dependency on the PCI/MMIO transport.
 //!
-//! The qid path is the roadmap's formula: the root directory is
+//! The root directory's qid path is
 //! [`QID_PORTS_DIR`], `ctl` is [`QID_PORTS_CTL`], a named port is
 //! `QID_PORT_BASE + id` and the `cc` convenience alias is
 //! `QID_CC_ALIAS_BIT | id`.
@@ -30,8 +31,7 @@ use crate::Result;
 use crate::dat::{Chan, OMASK, ORDWR, OREAD, OWRITE, QTDIR, QTFILE, Qid};
 use crate::mcslock::{Lock, LockNode};
 
-/// The device-table index this core will take when namec's `#P` arm is
-/// wired by the follow-up.
+/// Device-table index for `#P`.
 pub const DEV_VIRTIO_PORT: usize = 17;
 
 /// VirtIO device ID 3 (`virtio_console`).

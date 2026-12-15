@@ -1,4 +1,4 @@
-//! netif — the Netif/Netfile model under devether `#l` (NETDRV-03):
+//! netif — the Netif/Netfile model under devether `#l`:
 //! the qid scheme, the conversation table, the counter set, the
 //! per-conversation inbound frame queues, and the IRQ↔syscall handoff
 //! machinery.  Semantics ported from 9k's `sys/src/9k/port/netif.h` +
@@ -6,29 +6,13 @@
 //! MODEL half — the `#l` device's file surface (attach/walk/open/stat/
 //! read/write/close) lives in `devether.rs`.
 //!
-//! Deltas from the donors (documented per the devpipe header discipline):
+//! Differences from the donors:
 //!
-//! - Single-user ownership collapse (the plan's locked shape): the
-//!   donor's `netown` per-user permission check collapses to
-//!   first-opener-owns — every proc runs as glenda this era, so the
-//!   check can never fail; the stat output keeps the donor's byte shape
-//!   (0666/glenda before the first open, 0660/glenda after).
-//! - No multicast table (the donor's Netaddr hash): `addmulti`/
-//!   `remmulti` are loud-unimplemented in devether, so `activemulti`
-//!   is always false and non-broadcast multicasts are never delivered
-//!   (qemu's RX filter without CTRL_VQ delivers only our MAC + broadcast
-//!   anyway — the filter question is moot on the gates).
-//! - No netif kproc and no `etheroq` → `etheriq` TX loopback/broadcast
-//!   feedback this phase (kernel processes exist since Phase 17 D-05/D-16 in
-//!   `port::kproc`, but nothing in the ARP gate needs a netif reader kproc) —
-//!   Phase 8's arp/ethermedium binding EXPECTS TX loopback feedback and must
-//!   add it then; the omission is deliberate and loud (07-07 must_haves).
-//! - The blocking data read (netif's `qread(f->iq, …)`, Qmsg mode) is
-//!   complete and correct here, but NO Phase-7 gate ever blocks on it
-//!   (RESEARCH OQ-1's disposition: the sweep writes, never reads; the
-//!   ARP gate's RX proof is the stats counter + the host pcap).  It is
-//!   exercised only by smoke-level use; the gates' omission of it is
-//!   recorded here per the plan's loud-omission rule.
+//! - First open changes the conversation's reported permissions from 0666 to 0660.
+//! - `addmulti`/`remmulti` maintain a fixed table of interface-wide MAC
+//!   subscriptions. Non-broadcast multicast requires a subscription or
+//!   at least one promiscuous conversation before EtherType demux.
+//! - Transmitted frames do not feed back into the receive queues.
 //!
 //! Qid scheme (netif.h:5-28, VERBATIM): the low 5 bits are the tag
 //! (Ncloneqid=1, Naddrqid, N2ndqid, N3rdqid, Ndataqid, Nctlqid,
@@ -50,21 +34,11 @@
 //!   INGRESS → NETIF never happens, and the IRQ side never touches
 //!   NETIF, so the nesting cannot deadlock.
 //! - `INGRESS` is an [`IrqSpinLock`] ranked [`LockRank::NetIrq`] (90)
-//!   (SMP-03, D-22, D-26): the IRQ retire (the only producer) and the
-//!   data-file read (the only consumer) both lock it, and the lock's own
-//!   IRQ mask/restore closes the same-CPU IRQ re-entry window — so the
-//!   discipline holds when a second CPU runs an IRQ handler concurrently
-//!   with a syscall (the old single-CPU `BusyCell`'s "provably
-//!   uncontended in TIME" invariant is gone with two CPUs; the ranked
-//!   spin replaces the fail-fast None).  INGRESS is never held across
-//!   block()/sched() either (the read path enters, checks, registers a
-//!   waiter, DROPS, then blocks — devpipe's register-under-lock →
-//!   drop-lock → block() shape, with the `prepare_block`/`wake_pending`
-//!   2-CPU lost-wakeup invariant of devip/conv.rs's WaitPids::register).
-//!   Since 2026-11-30 the read's check and registration are ONE
-//!   acquisition ([`pop_frame_or_register`]) — until then they were two,
-//!   and the sibling CPU's ingress could land between them.  The write
-//!   cannot hold INGRESS across its check (the driver's `tx_post` takes
+//!   shared by IRQ retirement, data-file reads and the devip adapter.
+//!   Its IRQ mask prevents local re-entry; the lock excludes other CPUs.
+//!   [`pop_frame_or_register`] checks and registers under one guard,
+//!   clearing the wake flag before registration. Drop it before blocking.
+//!   A writer cannot hold INGRESS across its check (`tx_post` takes
 //!   the driver's lock, INGRESS's own rank), so it registers, re-tests
 //!   the ring once, then blocks (`devether::write_data`).
 //!   The IRQ-side wake call happens AFTER the guard drops (INGRESS is
@@ -72,9 +46,6 @@
 //! - No allocation happens in IRQ context: each conversation's frame
 //!   store is preallocated at clone-open (syscall context) — the
 //!   allocator's lock is a syscall-context lock too.
-//!
-//! Two CPUs schedule this era (SMP-03): the cross-CPU sharing above is
-//! the model.
 
 extern crate alloc;
 
@@ -235,7 +206,7 @@ pub fn link_generation() -> u64 {
 pub(crate) const ETHERMINTU: usize = 60;
 pub(crate) const ETHERMAXTU: usize = 1514;
 
-/// The per-conversation inbound queue bound (RESEARCH OQ-3): a fixed
+/// The per-conversation inbound queue bound: a fixed
 /// 64 KiB frame store per open conversation.  Whole frames only (Qmsg);
 /// a full store drops the inbound frame and counts a soverflow (the
 /// donor's qpass-failure arm).
@@ -245,9 +216,8 @@ const FRAME_SLOTS: usize = CONV_STORE_CAP / ETHERMAXTU; // 43
 /// One conversation's preallocated frame store: `slots × ETHERMAXTU`
 /// bytes of slot storage plus the free stack and the (slot, len) FIFO.
 /// The FIFO is the donor's `Queue*` in Qmsg mode: one WHOLE frame per
-/// pop (a partial-frame read is a defect, never a behavior — the plan's
-/// NETDRV-03 prohibition).  Each queued frame carries the GLOBAL ingress
-/// sequence stamp (08-06): the devip ether adapter's arrival-order merge
+/// pop. Each queued frame carries a global ingress sequence stamp:
+/// the devip ether adapter's arrival-order merge
 /// across its three conversations (0x800/0x806/0x86dd) compares head
 /// stamps — per-conv FIFO order alone loses cross-conv arrival order.
 ///
@@ -344,19 +314,11 @@ impl ConvSlot {
 /// activemulti).  Fixed capacity: the IRQ ingress never allocates.
 pub(crate) const MAX_MULTI: usize = 16;
 
-/// The handoff state the IRQ retire touches (plus the counters — the
-/// stats file reads them here, live).  All plain data under the
-/// IrqSpinLock: no atomics needed because the lock IS the
-/// synchronization — on two CPUs included (D-22).
+/// IRQ retirement state and live stats, serialized by INGRESS.
 struct IngressState {
     convs: [ConvSlot; NFILE],
-    /// Pids blocked on a data read (any conversation) — a GLOBAL wake
-    /// set: any ingress frame wakes them all; a spuriously-woken reader
-    /// re-checks its queue and re-blocks (devpipe's re-check loop
-    /// shape).  At most one waiter per proc; the gates never block a
-    /// reader (OQ-1).  FIXED capacity (one slot per possible proc): the
-    /// IRQ-side drain must never allocate or free (the allocator's lock
-    /// is a syscall-context lock).
+    /// Global waiter set: a delivered frame wakes all readers. Each checks
+    /// its own queue again. One slot per process avoids allocation in the IRQ.
     rx_waiters: WaitSet,
     /// Pids blocked on a TX-full write (woken by the retire).
     tx_waiters: WaitSet,
@@ -379,7 +341,7 @@ struct IngressState {
     /// The subscribed multicast MACs (`addmulti`/`remmulti`).
     multi: [[u8; 6]; MAX_MULTI],
     multi_len: usize,
-    /// The global ingress sequence counter (08-06): every inbound frame
+    /// The global ingress sequence counter: every inbound frame
     /// takes the next stamp BEFORE the demux loop, so the stamp order IS
     /// the arrival order across conversations (the devip ether adapter's
     /// three-queue merge compares head stamps).
@@ -394,8 +356,7 @@ struct IngressState {
 /// stack chunks so even a 2,048-slot set stays light on the kernel stack.
 pub(crate) struct WaitSet {
     pids: [u64; MAX_WAITERS],
-    /// Registrations dropped because the set was full (WR-05's loud
-    /// arm: counted + reported, never silent — the soverflows shape).
+    /// Registrations dropped because the set was full.
     dropped: u64,
 }
 
@@ -403,15 +364,8 @@ impl WaitSet {
     pub(crate) const fn new() -> WaitSet {
         WaitSet { pids: [0; MAX_WAITERS], dropped: 0 }
     }
-    /// Register `pid`, and first clear its wake flag
-    /// (`crate::smp::prepare_block()`): SMP-03's lost-wakeup seam, the
-    /// shape of devip/conv.rs's `WaitPids::register`.  Every caller holds
-    /// INGRESS and blocks right after dropping it, and the arch hook
-    /// takes no lock, so it runs under INGRESS; a wake from the other CPU
-    /// landing any time after the insertion sets the flag, and the arch
-    /// `block()` consumes it instead of parking.  The clear runs even
-    /// when the insert is a no-op (a loop registers again before every
-    /// block, and a wake can have landed since).
+    /// Clear the current wake flag under INGRESS even for a repeat registration.
+    /// Any subsequent wake sets the flag so `block()` returns without parking.
     pub(crate) fn register(&mut self, pid: u64) {
         crate::smp::prepare_block();
         if pid == 0 || self.pids.contains(&pid) {
@@ -420,11 +374,7 @@ impl WaitSet {
         if let Some(slot) = self.pids.iter_mut().find(|p| **p == 0) {
             *slot = pid;
         } else {
-            // WR-05: the set is full — count + report, never a silent
-            // drop and never a panic.  The caller still blocks and
-            // would rely on a wake this set can no longer deliver, so
-            // the drop must be VISIBLE (a lost wakeup silently wedges a
-            // proc — the exact failure this module's header forbids).
+            // Report overflow: a caller waiting without a slot may miss its wake.
             self.dropped += 1;
             crate::println!(
                 "devether: waiter set full — registration for pid {pid} dropped (total dropped {})",
@@ -457,8 +407,7 @@ impl WaitSet {
         let mut cursor = 0;
         self.take_from(&mut cursor, out)
     }
-    /// The full-arm drop count (WR-05's loud observable — the pins
-    /// read it; 0 whenever capacity held).
+    /// Number of registrations dropped at capacity.
     #[cfg(test)]
     pub(crate) fn dropped(&self) -> u64 {
         self.dropped
@@ -493,11 +442,8 @@ fn wake_remaining(
     }
 }
 
-/// The IRQ↔syscall handoff state (SMP-03, D-22, D-26): an IrqSpinLock at
-/// NetIrq (90) — the IRQ retire and the syscall-side readers/writers
-/// serialize through the ranked lock on both CPUs, and the lock's IRQ
-/// mask closes the same-CPU IRQ re-entry window the single-CPU BusyCell
-/// relied on the global invariant for.
+/// NetIrq (90) serializes IRQ retirement with readers and writers across
+/// CPUs. Its local IRQ mask prevents re-entry on the same CPU.
 static INGRESS: IrqSpinLock<IngressState> = IrqSpinLock::new(
     "netif_ingress",
     LockRank::NetIrq,
@@ -750,11 +696,8 @@ pub(crate) fn conv_connect(id: usize, typ: i32) -> Result<()> {
     Ok(())
 }
 
-/// `promiscuous` (netifwrite's arm): accepted as a no-op toward the
-/// hardware (qemu's RX filter without CTRL_VQ delivers our MAC +
-/// broadcast regardless — the plan's locked disposition); the per-
-/// conversation flag + count still move so the demux and the stats
-/// file's `prom:` field stay netif-faithful.
+/// `promiscuous` updates software demux and the `prom:` count. There is
+/// no hardware control queue to change the NIC filter.
 pub(crate) fn conv_promiscuous(id: usize) -> Result<()> {
     let node = LockNode::new();
     let mut ng = NETIF.lock(&node);
@@ -826,9 +769,8 @@ pub(crate) fn multicast_has(mac: [u8; 6]) -> bool {
 
 /// RX ingress (devether.c's etheriq): count EVERY inbound frame, demux
 /// to every conversation whose filter matches (typ == ethertype or -1)
-/// and whose delivery gate passes (to-me || multicast || promiscuous —
-/// the donor's `tome || multi || f->prom` with this era's always-empty
-/// activemulti), queue-full → soverflows++.  Then wake blocked readers.
+/// and whose delivery gate passes (to-me, admitted multicast including
+/// broadcast, or promiscuous). Count full queues and wake blocked readers.
 ///
 /// Called from the virtio-net IRQ handler with the 12-byte header
 /// already stripped (the raw 14-byte-header Ethernet frame).
@@ -888,17 +830,11 @@ pub fn rx_ingress(frame: &[u8]) {
     let mut cursor = 0;
     let nwake = ig.rx_waiters.take_from(&mut cursor, &mut pids);
     drop(ig);
-    // The wake AFTER the guard drops (INGRESS is never held across the
-    // hook's PROC_TABLE take).  A missing hook registration with live
-    // waiters is a boot-order bug (hooks register before the first exec);
-    // the reader wedges loudly at a gate timeout if so.
+    // Drop INGRESS before the wake hook takes PROC_TABLE.
     wake_remaining(pids, nwake, cursor, |ig| &mut ig.rx_waiters);
 }
 
-/// The TX retire's wake: a write blocked on a full ring (D-08's
-/// wedge-hunt mechanism — a stalled retire wedges the WRITER, so the
-/// gate's timeout catches it) readies here.  Called by the IRQ handler
-/// when its TX drain retired ≥1 entry.
+/// Wake blocked writers after the IRQ handler retires at least one TX entry.
 pub fn tx_retired() {
     wake_remaining([0u64; WAKE_BATCH], 0, 0, |ig| &mut ig.tx_waiters);
 }
@@ -913,7 +849,7 @@ pub(crate) fn tx_posted() {
 
 /// Register the calling pid as blocked on a TX-full write (the write
 /// path's full-ring arm).  [`WaitSet::register`] clears the pid's wake
-/// flag before it becomes wake-targetable (SMP-03, D-22); because the
+/// flag before it becomes wake-targetable. Because the
 /// ring's check cannot run under INGRESS, the caller then re-tests the
 /// ring once before its first block — a retire on the other CPU may have
 /// freed it between the full observation and this registration, draining
@@ -953,20 +889,13 @@ fn pop_locked(ig: &mut IngressState, id: usize, buf: &mut [u8]) -> Pop {
     if slot.open { Pop::Empty } else { Pop::Closed }
 }
 
-/// The data-file read's one critical section (SMP-03, D-22): a whole
+/// The data-file read's one critical section: a whole
 /// frame popped into `buf`, `Closed`, or `Empty` — the queue is empty
 /// AND `pid` stands registered as the conversation's reader, its wake
 /// flag cleared first ([`WaitSet::register`]).
 ///
-/// The check and the registration are ONE acquisition of INGRESS.  Until
-/// 2026-11-30 they were two (`pop_frame`, then `register_rx_waiter`), and
-/// on two CPUs the sibling's ingress could land between them: it queued
-/// the frame, drained a waiter set that did not yet hold the reader, and
-/// woke nobody — the reader registered and parked with the frame queued
-/// (Phase 5's deferred-items, the first entry; a close between the two
-/// lost the EOF wake the same way).  Now an ingress, or a close, either
-/// finds the frame still queued — the caller takes it — or the reader
-/// registered, and wakes it.
+/// Keep INGRESS across the check and registration so neither ingress nor
+/// close on another CPU can drain the waiter set between the two.
 pub(crate) fn pop_frame_or_register(id: usize, buf: &mut [u8], pid: u64) -> Pop {
     let node = LockNode::new();
     let mut ig = INGRESS.lock(&node);
@@ -979,8 +908,7 @@ pub(crate) fn pop_frame_or_register(id: usize, buf: &mut [u8], pid: u64) -> Pop 
 
 /// The head frame's global ingress stamp on conversation `id` (None when
 /// empty) — the devip ether adapter's arrival-order merge peeks WITHOUT
-/// popping (08-06).  Syscall context (the adapter's receive runs inside
-/// the seam's drive).
+/// popping during a stack drive.
 pub(crate) fn head_seq(id: usize) -> Option<u64> {
     let node = LockNode::new();
     let ig = INGRESS.lock(&node);
@@ -994,7 +922,7 @@ pub(crate) fn head_seq(id: usize) -> Option<u64> {
 /// check: the host tests' form (the close pin registers a reader while
 /// frames stand queued, which [`pop_frame_or_register`] would take).
 /// The kernel's read path goes through that one acquisition instead;
-/// [`WaitSet::register`] clears the pid's wake flag first (SMP-03, D-22).
+/// [`WaitSet::register`] clears the pid's wake flag first.
 #[cfg(test)]
 pub(crate) fn register_rx_waiter(pid: u64) {
     let node = LockNode::new();

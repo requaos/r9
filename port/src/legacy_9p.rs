@@ -1,5 +1,4 @@
-//! legacy_9p — the cleartext 9P translation gateway (DIST-07, D-04, D-10,
-//! RFC §§9.2 and 10).
+//! Cleartext 9P translation gateway (RFC §§9.2 and 10).
 //!
 //! A peer that offers `9P2000`, `9P2000.u`, `9P2000.e` or `9P2000.L` is
 //! served the same base operation set as the sealed responder, but every
@@ -344,8 +343,7 @@ pub fn mark_untrusted(c: &mut Chan) {
 
 fn encode_body(message: &Msg) -> core::result::Result<Vec<u8>, &'static str> {
     if let Msg::Rread { data } = message {
-        // Cleartext 9P2000 Rread carries `count[4] data[count]` with no D-09
-        // 4096-byte page padding.
+        // Cleartext `Rread` carries `count[4] data[count]` without 4096-byte page padding.
         let count = u32::try_from(data.len()).map_err(|_| "legacy: encode failed")?;
         let mut out = Vec::with_capacity(4 + data.len());
         out.extend_from_slice(&count.to_le_bytes());
