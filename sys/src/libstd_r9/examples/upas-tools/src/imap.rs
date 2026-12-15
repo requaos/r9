@@ -584,9 +584,25 @@ impl ImapServer {
 
     fn search(&self, args: &str, by_uid: bool, replies: &mut Vec<String>) -> ImapStatus {
         let criteria = parse_search(args);
+        let allowed_indices = if criteria.uids.is_empty() {
+            None
+        } else {
+            let mut sets = criteria
+                .uids
+                .iter()
+                .map(|set| self.resolve_set(set, true).into_iter().collect::<BTreeSet<_>>());
+            let mut acc = sets.next().unwrap_or_default();
+            for next in sets {
+                acc.retain(|index| next.contains(index));
+            }
+            Some(acc)
+        };
         let mut found = Vec::new();
         for (index, message) in self.selected_messages().iter().enumerate() {
-            if search_matches(message, &criteria, by_uid) {
+            if allowed_indices.as_ref().is_some_and(|set| !set.contains(&index)) {
+                continue;
+            }
+            if search_matches(message, &criteria) {
                 found.push(if by_uid { message.uid.to_string() } else { (index + 1).to_string() });
             }
         }
@@ -768,8 +784,7 @@ struct SearchCriteria {
     draft: Option<bool>,
     headers: Vec<(String, String)>,
     body: Vec<String>,
-    // Parsed but not applied by `search_matches`; UID SEARCH only changes result numbering.
-    uids: Option<String>,
+    uids: Vec<String>,
 }
 
 fn parse_search(args: &str) -> SearchCriteria {
@@ -805,7 +820,7 @@ fn parse_search(args: &str) -> SearchCriteria {
             }
             "UID" => {
                 if let Some(value) = words.next() {
-                    criteria.uids = Some(value.to_owned());
+                    criteria.uids.push(value.to_owned());
                 }
             }
             _ => {}
@@ -814,7 +829,7 @@ fn parse_search(args: &str) -> SearchCriteria {
     criteria
 }
 
-fn search_matches(message: &ImapMessage, criteria: &SearchCriteria, _by_uid: bool) -> bool {
+fn search_matches(message: &ImapMessage, criteria: &SearchCriteria) -> bool {
     if let Some(seen) = criteria.seen
         && message.flags.contains(&Flag::Seen) != seen
     {
@@ -1018,6 +1033,16 @@ mod tests {
         assert_eq_search(&from, "2");
         let subject = server.command("A5 UID SEARCH SUBJECT hello");
         assert_eq_search(&subject, "7");
+        let uid_seq = server.command("A5B SEARCH UID 9");
+        assert_eq_search(&uid_seq, "2");
+        let uid_range = server.command("A5C UID SEARCH UID 8:*");
+        assert_eq_search(&uid_range, "9");
+        let uid_and_flag = server.command("A5D UID SEARCH UID 7,9 UNSEEN");
+        assert_eq_search(&uid_and_flag, "7");
+        let uid_intersect = server.command("A5E UID SEARCH UID 7:9 UID 9");
+        assert_eq_search(&uid_intersect, "9");
+        let uid_miss = server.command("A5F UID SEARCH UID 99");
+        assert_eq!(uid_miss[0], "* SEARCH");
         server.command("A6 STORE 1 +FLAGS (\\Deleted)");
         let expunge = server.command("A7 EXPUNGE");
         assert!(expunge.iter().any(|line| line.contains("* 1 EXPUNGE")));
