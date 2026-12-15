@@ -6,6 +6,17 @@ fn fixture_corpus_is_complete() {
 }
 
 #[test]
+fn nix_and_rust_registries_match_exactly() {
+    nixcfg_parity::check_registry_parity().expect("registry parity");
+}
+
+#[test]
+fn wrong_type_and_unknown_key_inputs_fail_natively() {
+    let checked = nixcfg_parity::run_isolated_gate().expect("isolated type/unknown-key gate");
+    assert_eq!(checked, 2 * nixcfg_parity::ISOLATED_FIXTURES.len());
+}
+
+#[test]
 fn nix_and_rust_evaluators_are_bit_exact() {
     let report = nixcfg_parity::run_parity_gate().expect("nixcfg parity gate");
     println!("{report:?}");
