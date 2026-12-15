@@ -361,12 +361,12 @@ fn windev_scroll_defaults_to_one_line() {
 // Pre-existing desktop.rs bug: the console scrolls, then the wheel is also
 // forwarded to the GUI client.  E1 fixes desktop.rs by routing through ScrollPolicy.
 #[test]
-#[ignore = "E1: desktop.rs must route the wheel through rio::scroll"]
 fn desktop_gui_window_wheel_is_not_also_a_console_scroll() {
     let (mut desk, id) = WindowedDesktop::new(Rectangle::from_coords(0, 0, 1024, 768));
     let text: String = (0..400).map(|n| format!("line {n}\n")).collect();
     desk.apply_shell_output(id, &text);
     desk.terms.get_mut(&id).unwrap().gui_active = true;
+    desk.terms.get_mut(&id).unwrap().mouse_open = true;
     let rect = desk.wm.window(id).unwrap().rect;
     let mid = Point::new((rect.min.x + rect.max.x) / 2, (rect.min.y + rect.max.y) / 2);
     let (action, _) =
