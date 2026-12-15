@@ -165,7 +165,16 @@ impl R9Window {
     }
 
     pub fn handle_mouse(&self, packet: r9_draw::input::MouseEvent) -> Vec<PlatformEvent> {
-        self.input.borrow_mut().push_mouse(packet)
+        let mut input = self.input.borrow_mut();
+        if packet.buttons & 0x18 != 0 {
+            input.set_scroll_lines(r9_draw::scroll::current_scroll_lines());
+        }
+        input.push_mouse(packet)
+    }
+
+    /// Client viewport height in text rows, for `page` wheel steps.
+    pub fn set_viewport_rows(&self, rows: u64) {
+        self.input.borrow_mut().set_viewport_rows(rows);
     }
 
     pub fn handle_key(&self, event: r9_draw::input::KeyEvent) -> PlatformEvent {
