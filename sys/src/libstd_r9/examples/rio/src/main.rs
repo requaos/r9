@@ -3,23 +3,31 @@
 #![forbid(unsafe_code)]
 
 fn main() {
+    use rio::config::{CfgRoot, Invocation, StdFs, USAGE, env_override, parse_args, select};
+
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|arg| arg == "--version") {
-        println!("rio phase-12 native-desktop");
-        return;
-    }
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("usage: rio [--stdio] [--version]");
-        return;
-    }
-    let result = match args.as_slice() {
-        [] => rio::desktop::serve_native(),
-        [flag] if flag == "--stdio" => rio::serve_stdio(),
-        [flag, srv_path] if flag == "--win-shell" => exec_window_shell(srv_path),
-        _ => {
-            eprintln!("usage: rio [--stdio] [--version]");
+    let invocation = match parse_args(&args) {
+        Ok(invocation) => invocation,
+        Err(_) => {
+            eprintln!("{USAGE}");
             std::process::exit(2);
         }
+    };
+    let selection = |config: Option<&str>| {
+        select(config, env_override().as_deref(), &StdFs, &CfgRoot::default())
+    };
+    let result = match invocation {
+        Invocation::Version => {
+            println!("rio phase-12 native-desktop");
+            return;
+        }
+        Invocation::Help => {
+            println!("{USAGE}");
+            return;
+        }
+        Invocation::Desktop { config } => rio::desktop::serve_native(selection(config.as_deref())),
+        Invocation::Stdio => rio::serve_stdio(&rio::load_resolved(selection(None))),
+        Invocation::WinShell(srv_path) => exec_window_shell(&srv_path),
     };
     if let Err(err) = result {
         eprintln!("rio: {err}");
