@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""Host helper for nix/gates/desktop-evidence.sh (stdlib only; run with python3 -I).
+
+  qmp.py screendump QMP FILE            PNG screendump (falls back to PPM)
+  qmp.py hmp QMP 'info status'          one human-monitor command, output on stdout
+  qmp.py quit QMP
+  qmp.py input QMP W H STEP...          inject input; STEP is one of
+        kd:K ku:K kt:K   key down/up/tap (QEMU qcode, e.g. ctrl alt shift meta_l ret)
+        text:S           type S (US layout; `_` is a space, `~n` a newline)
+        bd:B bu:B        button down/up (left middle right)
+        mv:X,Y           absolute tablet move in guest pixels
+        wh:up wh:down    one wheel detent (press + release)
+        sl:MS            sleep
+        A+B+...          send A, B, ... in one input-send-event (one host instant)
+  qmp.py traces QMP W H CX CY OUT.json  run the §5 trace table around (CX, CY)
+  qmp.py serial-pump SOCK LOG FIFO      copy serial output to LOG, FIFO bytes to serial
+  qmp.py decode-mouse BLOCK TRACES.json OUT   decode a dumped /dev/mouse log per trace
+"""
+
+import json
+import os
+import re
+import select
+import socket
+import sys
+import time
+
+ABS_MAX = 0x7FFF
+
+
+class Qmp:
+    def __init__(self, path):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(30)
+        self.sock.connect(path)
+        self.file = self.sock.makefile("rwb")
+        self._read()
+        self.call("qmp_capabilities")
+
+    def _read(self):
+        while True:
+            line = self.file.readline()
+            if not line:
+                raise SystemExit("qmp: connection closed")
+            msg = json.loads(line)
+            if "event" not in msg:
+                return msg
+
+    def call(self, command, **arguments):
+        payload = {"execute": command}
+        if arguments:
+            payload["arguments"] = arguments
+        self.file.write(json.dumps(payload).encode() + b"\n")
+        self.file.flush()
+        msg = self._read()
+        if "error" in msg:
+            raise RuntimeError(f"{command}: {msg['error'].get('desc', msg['error'])}")
+        return msg.get("return")
+
+
+def key_event(qcode, down):
+    return {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": qcode}}}
+
+
+def btn_event(button, down):
+    return {"type": "btn", "data": {"down": down, "button": button}}
+
+
+def abs_events(x, y, width, height):
+    sx = round(x * ABS_MAX / max(width - 1, 1))
+    sy = round(y * ABS_MAX / max(height - 1, 1))
+    return [{"type": "abs", "data": {"axis": "x", "value": sx}},
+            {"type": "abs", "data": {"axis": "y", "value": sy}}]
+
+
+SHIFTED = dict(zip('~!@#$%^&*()_+{}|:"<>?', "`1234567890-=[]\\;',./"))
+PLAIN = {" ": "spc", "\n": "ret", "\t": "tab", "-": "minus", "=": "equal", "[": "bracket_left",
+         "]": "bracket_right", "\\": "backslash", ";": "semicolon", "'": "apostrophe",
+         "`": "grave_accent", ",": "comma", ".": "dot", "/": "slash"}
+
+
+def char_keys(ch):
+    if ch.isascii() and ch.isalpha():
+        return (["shift"] if ch.isupper() else []) + [ch.lower()]
+    if ch.isdigit():
+        return [ch]
+    if ch in PLAIN:
+        return [PLAIN[ch]]
+    if ch in SHIFTED:
+        base = SHIFTED[ch]
+        return ["shift", base if base.isdigit() else PLAIN[base]]
+    raise SystemExit(f"qmp: cannot type {ch!r}")
+
+
+def tap_events(keys):
+    return [[key_event(k, True) for k in keys], [key_event(k, False) for k in reversed(keys)]]
+
+
+def step_events(step, width, height):
+    """One STEP token -> a list of event batches (each batch is one input-send-event)."""
+    kind, _, arg = step.partition(":")
+    if kind == "kd":
+        return [[key_event(arg, True)]]
+    if kind == "ku":
+        return [[key_event(arg, False)]]
+    if kind == "kt":
+        return tap_events([arg])
+    if kind == "text":
+        text = arg.replace("~n", "\n").replace("_", " ")
+        return [batch for ch in text for batch in tap_events(char_keys(ch))]
+    if kind == "bd":
+        return [[btn_event(arg, True)]]
+    if kind == "bu":
+        return [[btn_event(arg, False)]]
+    if kind == "mv":
+        x, y = (int(v) for v in arg.split(","))
+        return [abs_events(x, y, width, height)]
+    if kind == "wh":
+        wheel = {"up": "wheel-up", "down": "wheel-down"}[arg]
+        return [[btn_event(wheel, True)], [btn_event(wheel, False)]]
+    raise SystemExit(f"qmp: bad step {step!r}")
+
+
+def run_steps(qmp, width, height, steps):
+    for step in steps:
+        if step.startswith("sl:"):
+            time.sleep(int(step[3:]) / 1000)
+            continue
+        if "+" in step and not step.startswith("text:"):
+            batch = [e for part in step.split("+") for b in step_events(part, width, height) for e in b]
+            qmp.call("input-send-event", events=batch)
+            continue
+        for batch in step_events(step, width, height):
+            qmp.call("input-send-event", events=batch)
+            time.sleep(0.012)
+
+
+# Design §5 traces under the staged example bindings (ctrl+right=button2, alt+left=button3,
+# shift+right=cut, meta+left=paste, left+right=middle, ctrl+alt+middle=button1; invert=true).
+# `expect` is the logical mask transition sequence; it is a reference, not a verdict.
+TRACES = [
+    ("ctrl-right-ctrlup-move", "kd:ctrl bd:right sl:60 ku:ctrl sl:60 MOVE bu:right", "2,0", "2,2(move),0"),
+    ("ctrl-right-rightup-first", "kd:ctrl bd:right sl:60 bu:right ku:ctrl", "2,0", "2,0"),
+    ("right-then-ctrl", "bd:right sl:120 kd:ctrl sl:60 bu:right ku:ctrl", "4,0", "right then Ctrl stays B3"),
+    ("left-right-quick", "bd:left+bd:right sl:80 bu:right bu:left", "2,0", "quick left+right"),
+    ("right-left-quick", "bd:right+bd:left sl:80 bu:left bu:right", "2,0", "quick right+left"),
+    ("left-delayed-right", "bd:left sl:200 bd:right sl:80 bu:right sl:60 bu:left", "1,5,1,0", "delayed left then right"),
+    ("shift-right-cut", "kd:shift bd:right sl:80 bu:right ku:shift", "1,3,1,0", "cut"),
+    ("meta-left-paste", "kd:meta_l bd:left sl:80 bu:left ku:meta_l", "1,5,1,0", "paste"),
+    ("left-held-ctrl-right", "bd:left sl:150 kd:ctrl bd:right sl:80 bu:right ku:ctrl sl:60 bu:left", "1,3,1,0",
+     "left held then Ctrl+right"),
+    ("alt-left-b3", "kd:alt bd:left sl:80 bu:left ku:alt", "4,0", "alt+left=button3"),
+    ("ctrl-alt-middle-b1", "kd:ctrl kd:alt bd:middle sl:80 bu:middle ku:alt ku:ctrl", "1,0", "ctrl+alt+middle=button1"),
+    ("physical-middle", "bd:middle sl:80 bu:middle", "2,0", "hardware middle"),
+    ("wheel-up", "wh:up", "16,0", "one detent, invert=true"),
+    ("wheel-down", "wh:down", "8,0", "one detent, invert=true"),
+    ("wheel-left-held", "bd:left sl:80 wh:up sl:60 bu:left", "1,17,1,0", "wheel while B1 held, invert=true"),
+]
+
+
+def run_traces(qmp, width, height, cx, cy, out):
+    table = []
+    for index, (name, steps, expect, note) in enumerate(TRACES):
+        marker = (cx - 60 + index * 3, cy - 40)
+        run_steps(qmp, width, height, [f"mv:{marker[0]},{marker[1]}", "sl:150", f"mv:{cx},{cy}", "sl:150"])
+        expanded = [f"mv:{cx + 12},{cy + 9}" if s == "MOVE" else s for s in steps.split()]
+        run_steps(qmp, width, height, expanded)
+        time.sleep(0.4)
+        table.append({"name": name, "marker": marker, "steps": steps, "expect": expect, "note": note})
+    run_steps(qmp, width, height, [f"mv:{cx - 60 + len(TRACES) * 3},{cy - 40}", "sl:150"])
+    with open(out, "w") as handle:
+        json.dump(table, handle, indent=1)
+
+
+RECORD = re.compile(rb"([mr])\s*(-?\d+)\s+(-?\d+)\s+(-?\d+)\s+(-?\d+)")
+
+
+def decode_mouse(block_path, traces_path, out_path):
+    data = open(block_path, "rb").read()
+    match = re.search(rb"R9EV-MOUSE-BEGIN(.*?)R9EV-MOUSE-END", data, re.S)
+    body = re.sub(rb"[\r\n]", b"", match.group(1)) if match else b""
+    records = [(k.decode(), int(x), int(y), int(b), int(t)) for k, x, y, b, t in RECORD.findall(body)]
+    traces = json.load(open(traces_path))
+    lines = [f"records={len(records)} source={'present' if match else 'missing'}"]
+    starts = []
+    for trace in traces:
+        mx, my = trace["marker"]
+        at = next((i for i, r in enumerate(records)
+                   if r[0] == "m" and abs(r[1] - mx) <= 1 and abs(r[2] - my) <= 1 and r[3] == 0
+                   and all(i > s for s in starts)), None)
+        starts.append(at if at is not None else -1)
+    for index, trace in enumerate(traces):
+        begin = starts[index]
+        if begin < 0:
+            lines.append(f"{trace['name']}: expect={trace['expect']} observed=MARKER-NOT-FOUND")
+            continue
+        end = next((s for s in starts[index + 1:] if s > begin), len(records))
+        masks, moved = [], False
+        for kind, x, y, buttons, _ in records[begin + 1:end]:
+            if kind != "m":
+                masks.append("r")
+                continue
+            if abs(x - trace["marker"][0]) <= 1 and abs(y - trace["marker"][1]) <= 1:
+                continue
+            if masks and masks[-1] == str(buttons):
+                moved = moved or buttons != 0
+                continue
+            masks.append(str(buttons))
+        while masks and masks[0] == "0":
+            masks.pop(0)
+        observed = ",".join(masks) or "(none)"
+        same = "same" if observed == trace["expect"] else "differs"
+        lines.append(f"{trace['name']}: expect={trace['expect']} observed={observed} "
+                     f"held_motion={'yes' if moved else 'no'} ({same}; reference only)")
+    with open(out_path, "w") as handle:
+        handle.write("\n".join(lines) + "\n")
+        for record in records:
+            handle.write("%s %d %d %d %d\n" % record)
+
+
+def serial_pump(sock_path, log_path, fifo_path):
+    deadline = time.time() + 600
+    while True:
+        try:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.connect(sock_path)
+            break
+        except OSError:
+            sock.close()
+            if time.time() > deadline:
+                raise SystemExit("serial-pump: serial socket never appeared")
+            time.sleep(0.2)
+    fifo = os.open(fifo_path, os.O_RDWR | os.O_NONBLOCK)
+    with open(log_path, "ab", buffering=0) as log:
+        while True:
+            ready, _, _ = select.select([sock, fifo], [], [], 1.0)
+            if sock in ready:
+                data = sock.recv(65536)
+                if not data:
+                    return
+                log.write(data)
+            if fifo in ready:
+                data = os.read(fifo, 65536)
+                for byte in data:
+                    sock.sendall(bytes([byte]))
+                    time.sleep(0.004)
+
+
+def main(argv):
+    if len(argv) < 3:
+        raise SystemExit(__doc__)
+    command, target = argv[1], argv[2]
+    if command == "serial-pump":
+        serial_pump(target, argv[3], argv[4])
+        return
+    if command == "decode-mouse":
+        decode_mouse(target, argv[3], argv[4])
+        return
+    qmp = Qmp(target)
+    if command == "screendump":
+        try:
+            qmp.call("screendump", filename=argv[3], format="png")
+        except RuntimeError:
+            qmp.call("screendump", filename=argv[3] + ".ppm")
+            print("ppm")
+    elif command == "hmp":
+        print(qmp.call("human-monitor-command", **{"command-line": argv[3]}), end="")
+    elif command == "quit":
+        qmp.call("quit")
+    elif command == "input":
+        run_steps(qmp, int(argv[3]), int(argv[4]), argv[5:])
+    elif command == "traces":
+        run_traces(qmp, int(argv[3]), int(argv[4]), int(argv[5]), int(argv[6]), argv[7])
+    else:
+        raise SystemExit(f"qmp: unknown command {command!r}")
+
+
+if __name__ == "__main__":
+    main(sys.argv)

@@ -1,0 +1,97 @@
+# Members the evidence image adds to desktop.toml (gen.py appends this file).
+
+[[dir]]
+path = "/cfg"
+
+[[dir]]
+path = "/lib/font"
+
+[[dir]]
+path = "/lib/font/r9test"
+
+[[dir]]
+path = "/lib/r9ev"
+
+[[dir]]
+path = "/lib/r9ev/cfg"
+
+[[dir]]
+path = "/lib/r9ev/config"
+
+[[dir]]
+path = "/lib/wall"
+
+# The single r9-rebuild, run in-guest against the writable /cfg/r9 tree.
+[[file]]
+path = "/arm64/bin/r9-rebuild"
+source = "rust"
+from = "target/std/aarch64/r9-rebuild.elf"
+mode = "0755"
+
+[[file]]
+path = "/rc/bin/r9ev"
+source = "workspace"
+from = "xtask/fixtures/desktop/evidence/r9ev"
+mode = "0755"
+
+[[file]]
+path = "/lib/r9ev/config/classic.nix"
+source = "workspace"
+from = "xtask/fixtures/desktop/evidence/config/classic.nix"
+mode = "0644"
+
+[[file]]
+path = "/lib/r9ev/config/example.nix"
+source = "workspace"
+from = "xtask/fixtures/desktop/evidence/config/example.nix"
+mode = "0644"
+
+[[file]]
+path = "/lib/r9ev/config/plan9font.nix"
+source = "workspace"
+from = "xtask/fixtures/desktop/evidence/config/plan9font.nix"
+mode = "0644"
+
+[[file]]
+path = "/lib/r9ev/config/volatile.nix"
+source = "workspace"
+from = "xtask/fixtures/desktop/evidence/config/volatile.nix"
+mode = "0644"
+
+[[file]]
+path = "/lib/r9ev/cfg/example-dark.cfg"
+source = "workspace"
+from = "xtask/fixtures/desktop/evidence/cfg/example-dark.cfg"
+mode = "0644"
+
+# Original generated test wallpapers (gen.py); immutable so rollback is reproducible.
+[[file]]
+path = "/lib/wall/test-shore.png"
+source = "workspace"
+from = "xtask/fixtures/desktop/evidence/wall/test-shore.png"
+mode = "0644"
+
+[[file]]
+path = "/lib/wall/test-alpha.png"
+source = "workspace"
+from = "xtask/fixtures/desktop/evidence/wall/test-alpha.png"
+mode = "0644"
+
+[[file]]
+path = "/lib/wall/test-check.tga"
+source = "workspace"
+from = "xtask/fixtures/desktop/evidence/wall/test-check.tga"
+mode = "0644"
+
+# Original generated fixed-pitch k1 face for the shell.font source = "plan9" case.
+[[file]]
+path = "/lib/font/r9test/r9test.font"
+source = "workspace"
+from = "xtask/fixtures/desktop/evidence/font/r9test.font"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/r9test/r9test.0020"
+source = "workspace"
+from = "xtask/fixtures/desktop/evidence/font/r9test.0020"
+mode = "0644"

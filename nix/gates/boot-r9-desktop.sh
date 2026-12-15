@@ -35,6 +35,8 @@
 #                  override its components).  CLI: --resolution WxH,
 #                  --xres W, --yres H.  Forwarded to QEMU and gpu_res=.
 #   R9_SERIAL_STDIO=1 keeps -serial mon:stdio for an interactive GUI run.
+#   R9_DESKTOP_IMAGE  image manifest name (default desktop; the opt-in
+#                  nix/gates/desktop-evidence.sh selects desktop-evidence).
 #
 # Connect recipe — guest serial console first, then the macOS host:
 #
@@ -71,6 +73,7 @@ set -euo pipefail
 R9_ROOT="${R9_ROOT:-$PWD}"
 R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/boot-r9-desktop}"
 R9_QEMU="${R9_QEMU:-qemu-system-aarch64}"
+R9_DESKTOP_IMAGE="${R9_DESKTOP_IMAGE:-desktop}"
 
 err() { echo "error: $*" >&2; exit 1; }
 
@@ -169,8 +172,8 @@ done
 
 [ -f "$R9_ROOT/Cargo.toml" ] \
 	|| err "R9_ROOT=$R9_ROOT is not an r9 checkout (missing Cargo.toml) — run the app from the r9 repo root"
-[ -f "$R9_ROOT/xtask/manifests/arm64/desktop.toml" ] \
-	|| err "$R9_ROOT/xtask/manifests/arm64/desktop.toml is missing — the desktop image manifest is part of this checkout"
+[ -f "$R9_ROOT/xtask/manifests/arm64/$R9_DESKTOP_IMAGE.toml" ] \
+	|| err "$R9_ROOT/xtask/manifests/arm64/$R9_DESKTOP_IMAGE.toml is missing — the desktop image manifest is part of this checkout"
 
 [ -n "${R9_KERNEL_PKG:-}" ] || err "R9_KERNEL_PKG unset — run via the flake app (nix run .#boot-r9-desktop), which exports the desktop kernel store path"
 [ -d "$R9_KERNEL_PKG" ] || err "R9_KERNEL_PKG $R9_KERNEL_PKG: not a directory (unrealised store path?)"
@@ -223,10 +226,10 @@ echo "== audio:       -audiodev $R9_AUDIODEV,id=snd0 -device virtio-sound-pci"
 # --- step 1: the desktop image ----------------------------------------
 
 mkdir -p "$R9_GATE_OUT"
-echo "== step 1/3: assembling image desktop (cargo xtask image --arch aarch64 --image desktop)"
-( cd "$R9_ROOT" && cargo xtask image --arch aarch64 --image desktop ) \
-	|| err "desktop image assembly failed (the engine's diagnostics are above)"
-R9_INITRD="$R9_ROOT/target/images/aarch64/desktop.paq"
+echo "== step 1/3: assembling image $R9_DESKTOP_IMAGE (cargo xtask image --arch aarch64 --image $R9_DESKTOP_IMAGE)"
+( cd "$R9_ROOT" && cargo xtask image --arch aarch64 --image "$R9_DESKTOP_IMAGE" ) \
+	|| err "$R9_DESKTOP_IMAGE image assembly failed (the engine's diagnostics are above)"
+R9_INITRD="$R9_ROOT/target/images/aarch64/$R9_DESKTOP_IMAGE.paq"
 [ -s "$R9_INITRD" ] || err "$R9_INITRD missing/empty after assembly (the desktop manifest bakes it)"
 echo "== image ok: $R9_INITRD"
 

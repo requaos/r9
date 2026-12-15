@@ -1,0 +1,147 @@
+#!/bin/rc
+# r9ev: guest half of the opt-in desktop evidence venue (nix/gates/desktop-evidence.sh).
+# usage: r9ev <tag> <command> [args]; output is framed on the kernel console as
+#   R9EV-BEGIN <tag> <command...> / body / R9EV-END <tag> status=<status>
+# so the host can cut it out of the serial log. Only the evidence image stages it.
+rfork e
+cons='#c/cons'
+ev=/tmp/r9ev
+cfg=/cfg/r9
+lib=/lib/r9ev
+arch=aarch64
+
+fn cu { coreutils $* }
+fn fail { echo r9ev: $*; cu test -n '' }
+
+fn ev_gens {
+	r9-rebuild generations --root /
+	echo -n 'current='
+	cat $cfg/current || echo missing
+	echo '--- current svc/desktop.cfg'
+	cat $cfg/generations/`{cat $cfg/current}^/svc/desktop.cfg
+}
+
+fn ev_provision {
+	cu mkdir -p $ev
+	if(! cu test -d $cfg/generations){
+		ramfs -m /cfg
+		cu mkdir -p $cfg/assets/font
+		cu cp $lib/config/classic.nix $lib/config/example.nix $lib/config/plan9font.nix $lib/config/volatile.nix $cfg
+		cu cp /lib/wall/test-shore.png $cfg/assets/test-volatile.png
+		cu cp /lib/font/r9test/r9test.font /lib/font/r9test/r9test.0020 $cfg/assets/font
+		r9-rebuild install --yes --config $cfg/classic.nix --arch $arch --root /
+	}
+	ev_gens
+}
+
+fn ev_probe {
+	if(cu test -e /dev/draw/mousex) echo extended_input=present /dev/draw/mousex
+	if not echo extended_input=absent /dev/draw/mousex
+	n=0
+	for(d in '#i'/[0-9]*){
+		if(cu test -e $d/damage){
+			echo damage=present $d/damage
+			n=1
+		}
+	}
+	if(~ $n 0) echo damage=absent '#i/<id>/damage'
+	echo '--- ls #i'
+	ls '#i'
+	echo '--- ls #G'
+	ls '#G' >[2=1] || echo gpu_device=absent
+	echo '--- ls /dev/draw'
+	ls /dev/draw
+}
+
+# self= names this script's own transient rc so the host can drop it from PID sets.
+fn ev_ps {
+	echo self'='$pid
+	cu ps
+}
+
+fn ev_build {
+	r9-rebuild build --config $cfg/$1.nix --arch $arch --root /
+	ev_gens
+}
+
+fn ev_switch {
+	r9-rebuild switch --config $cfg/$1.nix --arch $arch --root /
+	ev_gens
+}
+
+fn ev_rollback {
+	if(~ $#* 0) r9-rebuild rollback --root /
+	if not r9-rebuild rollback --root / --to $1
+	ev_gens
+}
+
+# Hand-stage the contract fixture as a new generation without r9-rebuild; the
+# host labels this "raw-staged" and never counts it as rebuild evidence.
+fn ev_stageraw {
+	g=gen-9000
+	cu mkdir -p $cfg/generations/$g/svc
+	cu cp $lib/cfg/example-dark.cfg $cfg/generations/$g/svc/desktop.cfg
+	echo $g >$cfg/current
+	ev_gens
+}
+
+# Stage the example again, append an unknown key to its desktop.cfg, then make
+# it current: rio must keep the last good snapshot.
+fn ev_corrupt {
+	line=`{r9-rebuild build --config $cfg/example.nix --arch $arch --root /}
+	echo $line
+	g=$line(2)
+	if(~ $g gen-*){
+		echo 'bogus.unknown=1' >>$cfg/generations/$g/svc/desktop.cfg
+		cat $cfg/generations/$g/svc/desktop.cfg
+		r9-rebuild rollback --root / --to $g
+		ev_gens
+	}
+	if not fail build did not stage a generation
+}
+
+fn ev_rmasset {
+	cu rm -f $cfg/assets/test-volatile.png $cfg/assets/font/r9test.font $cfg/assets/font/r9test.0020
+	ls -l $cfg/assets $cfg/assets/font
+}
+
+fn ev_cat { cat $cfg/generations/$1/svc/desktop.cfg }
+
+# Runs in its own rio window: one open of that window's /dev/mouse, read until
+# killed. cat's fixed buffer means chunk sizes are whatever rio returns.
+fn ev_reader {
+	cu mkdir -p $ev
+	echo reader=cat-16k irregular_chunks=not-exercised
+	cat /dev/mouse >$ev/mouse.raw
+}
+
+fn ev_dumpreader {
+	ls -l $ev/mouse.raw
+	echo R9EV-MOUSE-BEGIN
+	cat $ev/mouse.raw
+	echo
+	echo R9EV-MOUSE-END
+}
+
+fn ev_snarf { cat /dev/snarf >[2=1] || echo snarf=unavailable }
+
+fn ev_clock { catclock }
+
+if(~ $#* 0 1){
+	echo 'usage: r9ev <tag> <command> [args]' >[1=2]
+	exit usage
+}
+tag=$1
+cmd=$2
+shift 2
+if(! ~ $cmd provision probe ps gens build switch rollback stageraw corrupt rmasset cat reader dumpreader snarf clock){
+	echo r9ev: unknown command $cmd >[1=2]
+	exit usage
+}
+cu mkdir -p $ev
+echo R9EV-BEGIN $tag $cmd $* >$cons
+ev_^$cmd $* >$ev/out.$tag >[2=1]
+st=$status
+if(~ $"st '') st=ok
+cat $ev/out.$tag >$cons
+echo R9EV-END $tag 'status='$"st >$cons
