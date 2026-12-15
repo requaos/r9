@@ -6,12 +6,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod console_layout;
 pub mod desktop;
 pub mod effects;
 pub mod geometry;
 pub mod gpui_compositor;
 pub mod mousequeue;
 pub mod pointer;
+pub mod shellfont;
 pub mod theme;
 pub mod vdesk;
 pub mod wallpaper;
