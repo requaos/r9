@@ -34,9 +34,6 @@
 use crate::cpu;
 use crate::platform::q35::timer;
 
-#[cfg(not(test))]
-use port::println;
-
 /// The ping-pong count (the plan's pin: a few hundred — CI-scale N per
 /// the flagged assumption; the pcap assertion derives its floor from
 /// the kernel's own `ping-pong done N/N` marker, never a second

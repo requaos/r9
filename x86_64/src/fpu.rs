@@ -99,8 +99,10 @@ const _: () = assert!(core::mem::align_of::<FpState>() == 64);
 const FCW: usize = 0;
 const MXCSR: usize = 24;
 /// The XSAVE header's xstate_bv (bytes 512..520).
+#[cfg(any(test, dev_exec))]
 const XSTATE_BV: usize = 512;
 /// The YMM_Hi128 extended region (bytes 576..832).
+#[cfg(any(test, dev_exec))]
 const YMM_HI128: usize = 576;
 
 impl FpState {
@@ -133,6 +135,7 @@ impl FpState {
 
     /// Set the image's MXCSR (bits above 15 must stay clear: FXRSTOR
     /// faults on reserved MXCSR bits).
+    #[cfg(any(test, dev_exec))]
     pub fn set_mxcsr(&mut self, v: u32) {
         self.area[MXCSR..MXCSR + 4].copy_from_slice(&v.to_le_bytes());
     }
@@ -144,6 +147,7 @@ impl FpState {
     /// exception pending), as are the reserved bytes, MXCSR_MASK and
     /// the XSAVE header (xstate_bv is the hardware's xstate_inuse note,
     /// not user state).
+    #[cfg(any(test, dev_exec))]
     pub fn same_user_state(&self, other: &FpState) -> bool {
         let (a, b) = (&self.area, &other.area);
         a[0..5] == b[0..5]
@@ -729,6 +733,7 @@ pub fn with_simd<R>(f: impl FnOnce(&KernelSimd) -> R) -> R {
 /// `data` (its length a multiple of 16), on XMM0/XMM1 (SSE2).  Not on any
 /// hot path yet — the host tests and the boot self-test are its only
 /// callers.
+#[cfg(any(test, dev_exec))]
 pub fn xor_fold16(_simd: &KernelSimd, data: &[u8]) -> u128 {
     assert!(
         data.len().is_multiple_of(16),
@@ -768,6 +773,7 @@ pub fn xor_fold16(_simd: &KernelSimd, data: &[u8]) -> u128 {
 }
 
 /// [`xor_fold16`]'s scalar reference (each block read little-endian).
+#[cfg(any(test, dev_exec))]
 pub fn xor_fold16_scalar(data: &[u8]) -> u128 {
     data.chunks_exact(16).fold(0, |acc, b| acc ^ u128::from_le_bytes(b.try_into().unwrap()))
 }
@@ -783,6 +789,7 @@ pub fn xor_fold16_scalar(data: &[u8]) -> u128 {
 /// extended region) instead of taking every component to init (MEM-18:
 /// with xstate_bv = 0 the seed would be lost; FXRSTOR64 ignores the
 /// header, so the FXSAVE path is unchanged).
+#[cfg(any(test, dev_exec))]
 fn image(seed: u64) -> FpState {
     let mut st = FpState::DEFAULT;
     let fcw: u16 = 0x007f | (((seed as u16) & 3) << 8) | ((((seed as u16) >> 2) & 3) << 10);
@@ -821,6 +828,7 @@ fn image(seed: u64) -> FpState {
 /// (the section really clobbered them), and the fold must match the
 /// scalar reference.  Runs before any process exists; leaves the
 /// registers unowned in the default state.
+#[cfg(dev_exec)]
 pub fn selftest() -> Result<u128, &'static str> {
     static SLOT: core::cell::SyncUnsafeCell<FpState> =
         core::cell::SyncUnsafeCell::new(FpState::DEFAULT);

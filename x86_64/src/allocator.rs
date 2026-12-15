@@ -42,6 +42,7 @@ mod global {
     /// under the heap lock into fixed stack arrays and the Vec copies
     /// happen after it is released, so the census never allocates under
     /// the lock (SMP-03).
+    #[cfg(all(dev_churn, not(dev_bootchain)))]
     pub(crate) fn heap_census() -> (alloc::vec::Vec<(usize, usize)>, alloc::vec::Vec<(usize, usize)>) {
         GLOBAL_ALLOCATOR.split_census()
     }
@@ -120,4 +121,6 @@ mod global {
 // `use global::…` is E0432 under cfg(test) and broke the canonical
 // `cargo test -p x86_64 --bins` battery (15-regression catch).
 #[cfg(not(test))]
-pub(crate) use global::{heap_census, heap_grows_from_the_page_allocator, heap_selftest, heap_stats};
+pub(crate) use global::{heap_grows_from_the_page_allocator, heap_selftest, heap_stats};
+#[cfg(all(not(test), dev_churn, not(dev_bootchain)))]
+pub(crate) use global::heap_census;

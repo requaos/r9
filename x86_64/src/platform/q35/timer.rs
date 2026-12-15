@@ -53,6 +53,7 @@ const TICKS_PER_SEC: u64 = 1000;
 pub(crate) const TICK_MS: u64 = 1000 / TICKS_PER_SEC;
 /// Print divider: one console line per second of ticks (the aarch64
 /// pacing).
+#[cfg(not(dev_exec))]
 const PRINT_EVERY: u64 = TICKS_PER_SEC;
 
 /// The CPUID-gated timer mode.
@@ -121,6 +122,7 @@ pub enum Rearm {
 /// this same core on CPU 0 (SMP-01: the global TICKS bumps on the BSP
 /// only; a secondary's tick re-arms its own LAPIC timer without
 /// touching the timebase).
+#[cfg(test)]
 pub fn tick_plan(state: &TimerState, now: u64, ticks: &AtomicU64) -> (Rearm, u64) {
     let rearm = tick_rearm(state, now);
     let prev = ticks.fetch_add(1, Ordering::Relaxed);

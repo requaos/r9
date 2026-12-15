@@ -131,7 +131,7 @@ fn slope_ok(measured: u64, ceiling: u64) -> Result<(), String> {
 /// The ceiling derivation (documented at CEILING_BYTES_PER_EXEC):
 /// max(3 x steady, 1024) + 512.  Pinned as a pure fn so the committed
 /// const can be audited against the derivation in one place.
-#[cfg(any(test, dev_churn))]
+#[cfg(test)]
 fn derive_ceiling(steady: u64) -> u64 {
     steady.saturating_mul(3).max(1024) + 512
 }

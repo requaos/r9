@@ -31,19 +31,6 @@ pub const EFER_SCE: u64 = 1;
 /// explicitly so the return-path SWAPGS lands the user on base 0.
 pub const MSR_KERNEL_GS_BASE: u32 = 0xc0000102;
 
-/// Retrieves a copy of the `RFLAGS` registers.
-pub(crate) fn flags() -> Flags {
-    const MB1: u64 = 0b10;
-    // SAFETY: pushfq/popq are unprivileged and keep the stack balanced;
-    // the out(reg) operand fully initializes raw; no memory is touched
-    // and no other register is clobbered.
-    unsafe {
-        let raw: u64;
-        asm!("pushfq; popq {};", out(reg) raw, options(att_syntax));
-        Flags::new(raw | MB1)
-    }
-}
-
 /// The IA32_FMASK value: the RFLAGS bits SYSCALL clears on the way into
 /// the kernel — IF, TF, DF, NT and AC, the set Linux masks.  The user's
 /// own RFLAGS are untouched by this: SYSCALL saves them in R11 before
@@ -78,6 +65,7 @@ pub(crate) fn fmask() -> u64 {
 /// Executes the `STI` instruction that enables interrupt
 /// delivery on the current CPU, by setting the "Interrupt
 /// Enable" bit (`IF`) in the `RFLAGS` register
+#[cfg(not(dev_exec))]
 pub(crate) fn sti() {
     // SAFETY: sti is a CPL 0 instruction and the kernel runs at CPL 0;
     // it takes no operands, touches no memory, and clobbers nothing.
