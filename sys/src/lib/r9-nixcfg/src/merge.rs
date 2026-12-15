@@ -162,6 +162,7 @@ impl ModuleFixpoint {
                 Priority::NORMAL,
                 root_span,
                 path,
+                0,
                 budget,
                 &mut collected,
             )?;
@@ -179,25 +180,36 @@ impl ModuleFixpoint {
         Ok(collected)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn descend_and_unwrap(
         &mut self,
         value: NixValue,
         priority: Priority,
         span: SourceSpan,
-        remaining: &[String],
+        path: &[String],
+        depth: usize,
         budget: &mut EvalBudget,
         out: &mut Vec<WeightedDef>,
     ) -> Result<(), NixCfgError> {
+        let remaining = &path[depth..];
         let value = force_value(value, self, budget, 0)?;
         match value {
             NixValue::Combinator(Combinator::Override {
                 priority: new_priority,
                 body,
                 span: new_span,
-            }) => self.descend_and_unwrap(*body, new_priority, new_span, remaining, budget, out),
+            }) => self.descend_and_unwrap(*body, new_priority, new_span, path, depth, budget, out),
             NixValue::Combinator(Combinator::Merge { items, .. }) => {
                 for item in items {
-                    self.descend_and_unwrap(item, priority, span.clone(), remaining, budget, out)?;
+                    self.descend_and_unwrap(
+                        item,
+                        priority,
+                        span.clone(),
+                        path,
+                        depth,
+                        budget,
+                        out,
+                    )?;
                 }
                 Ok(())
             }
@@ -205,9 +217,10 @@ impl ModuleFixpoint {
                 let condition = force_value(*cond, self, budget, 0)?;
                 match condition {
                     NixValue::Bool(true) => {
-                        self.descend_and_unwrap(*body, priority, if_span, remaining, budget, out)
+                        self.descend_and_unwrap(*body, priority, if_span, path, depth, budget, out)
                     }
-                    NixValue::Bool(false) => Ok(()),
+                    // Nix pushes mkIf down before checking options, so a false body is still key-checked.
+                    NixValue::Bool(false) => self.check_closed_keys(*body, &path[..depth], budget),
                     other => Err(NixCfgError::TypeMismatch {
                         attr_path: "lib.mkIf".to_owned(),
                         expected: "bool",
@@ -227,7 +240,8 @@ impl ModuleFixpoint {
                         annotated.value,
                         priority,
                         annotated.span,
-                        &remaining[1..],
+                        path,
+                        depth + 1,
                         budget,
                         out,
                     )?;
@@ -238,7 +252,8 @@ impl ModuleFixpoint {
                 let mut target = prefix;
                 target.extend_from_slice(remaining);
                 let resolved = self.resolve_config_path(&target, &span, budget)?;
-                self.descend_and_unwrap(resolved, priority, span, &[], budget, out)
+                let depth = target.len();
+                self.descend_and_unwrap(resolved, priority, span, &target, depth, budget, out)
             }
             leaf => {
                 if remaining.is_empty() {
@@ -495,6 +510,39 @@ impl ModuleFixpoint {
         }
     }
 
+    fn check_closed_keys(
+        &mut self,
+        value: NixValue,
+        at: &[String],
+        budget: &mut EvalBudget,
+    ) -> Result<(), NixCfgError> {
+        if !schema::may_contain_closed_group(at) {
+            return Ok(());
+        }
+        match force_value(value, self, budget, 0)? {
+            NixValue::Combinator(Combinator::Override { body, .. })
+            | NixValue::Combinator(Combinator::If { body, .. }) => {
+                self.check_closed_keys(*body, at, budget)
+            }
+            NixValue::Combinator(Combinator::Merge { items, .. }) => {
+                for item in items {
+                    self.check_closed_keys(item, at, budget)?;
+                }
+                Ok(())
+            }
+            NixValue::Attrs(map) => {
+                reject_unknown_closed_key(at, &map)?;
+                for (key, annotated) in map {
+                    let mut child = at.to_vec();
+                    child.push(key);
+                    self.check_closed_keys(annotated.value, &child, budget)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn discover_child_keys(
         &mut self,
         prefix: &[String],
@@ -506,19 +554,7 @@ impl ModuleFixpoint {
             let value = self.resolve_def_value(definition, budget)?;
             match value {
                 NixValue::Attrs(map) => {
-                    if schema::is_closed_group(prefix) {
-                        let declared = schema::child_names(prefix);
-                        if let Some((key, annotated)) =
-                            map.iter().find(|(key, _)| !declared.contains(&key.as_str()))
-                        {
-                            let mut path = prefix.to_vec();
-                            path.push(key.clone());
-                            return Err(NixCfgError::UnknownOption {
-                                attr_path: path.join("."),
-                                span: Some(annotated.span.clone()),
-                            });
-                        }
-                    }
+                    reject_unknown_closed_key(prefix, &map)?;
                     for key in map.keys() {
                         if !(prefix.is_empty() && key == "imports") {
                             keys.insert(key.clone());
@@ -664,6 +700,27 @@ impl FixpointInterface for ModuleFixpoint {
                 }
             }
         }
+    }
+}
+
+fn reject_unknown_closed_key(
+    prefix: &[String],
+    map: &BTreeMap<String, AnnotatedValue>,
+) -> Result<(), NixCfgError> {
+    if !schema::is_closed_group(prefix) {
+        return Ok(());
+    }
+    let declared = schema::child_names(prefix);
+    match map.iter().find(|(key, _)| !declared.contains(&key.as_str())) {
+        Some((key, annotated)) => {
+            let mut path = prefix.to_vec();
+            path.push(key.clone());
+            Err(NixCfgError::UnknownOption {
+                attr_path: path.join("."),
+                span: Some(annotated.span.clone()),
+            })
+        }
+        None => Ok(()),
     }
 }
 

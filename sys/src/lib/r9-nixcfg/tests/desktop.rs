@@ -497,7 +497,12 @@ fn known_keys_under_conditions_keep_their_meaning() {
         r#"services.desktop = { enable = true; theme = lib.mkIf config.services.desktop.enable { preset = "dark"; borderWidth = 9; }; };"#,
     );
     assert_ne!(disabled, enabled);
-    assert_eq!(enabled, raw(r#"services.desktop = { enable = true; theme = { preset = "dark"; borderWidth = 9; }; };"#));
+    assert_eq!(
+        enabled,
+        raw(
+            r#"services.desktop = { enable = true; theme = { preset = "dark"; borderWidth = 9; }; };"#
+        )
+    );
     assert_eq!(disabled, raw("services.desktop.enable = false;"));
 }
 
