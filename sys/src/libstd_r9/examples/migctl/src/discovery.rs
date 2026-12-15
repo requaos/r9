@@ -227,7 +227,7 @@ pub fn load_peers(
 /// Read the serial bitmap body of `/n/dom/<dom>/revoked.roar`.
 ///
 /// The file is `[SignedCrlHeader 144][serials Roaring][uids Roaring]`; a bare
-/// serials Roaring is accepted too, which keeps fixtures simple.
+/// serial bitmap is also accepted. This reader does not verify the header signature.
 pub fn read_revoked_serials(path: &Path) -> Result<BTreeSet<u32>, String> {
     let raw = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if raw.is_empty() {

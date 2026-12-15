@@ -8,9 +8,8 @@
 //!
 //! A large buffer — a layout of LARGE bytes or more — is whole pages of
 //! another piece, the arena: one segment of the `shared` class with
-//! `SG_CEXEC`, `segattach(2)`'d once, at a process's first allocation
-//! (plan 09-17: STD-06's "large buffers via `segattach(2)`").  What the
-//! segment gives that the break does not:
+//! `SG_CEXEC`, attached via `segattach(2)` at the first allocation.
+//! The segment has three advantages over the break:
 //!
 //! * pages on demand, and given back.  The `brk` maps every page of a
 //!   growth as it is asked for; a page of the arena is taken at its first
@@ -27,7 +26,7 @@
 //!   in the child at its exec, and the new image attaches its own at its
 //!   own first allocation;
 //! * a dense 2 MiB window of a shared segment is given a block — one leaf
-//!   — at its 64th fault (Phase 17's D-14); the break's pages stay at 4 KiB.
+//!   — at its 64th fault; the break's pages stay at 4 KiB.
 //!
 //! What it costs, and what it cannot do:
 //!
@@ -35,8 +34,8 @@
 //!   exec, so that child allocates nothing and frees nothing in between
 //!   (`pal::r9::rt::fork_child` states the discipline) — an allocation
 //!   there would carve the pages the parent may be carving;
-//! * a child forked to stay in this image (`std::os::r9::fork`, plan
-//!   09-19) takes leave of the arena at its fork — `left_the_parent`,
+//! * a child forked to stay in this image (`std::os::r9::fork`)
+//!   takes leave of the arena at its fork — `left_the_parent`,
 //!   called there before any of its code runs — and attaches a segment
 //!   of its own at its first large allocation: the copy's bookkeeping
 //!   would have described its parent's pages.  A large buffer of the
@@ -47,7 +46,7 @@
 //!   the segment's end; one that finds the table of spans full (SPANS of
 //!   them); a layout aligned above the page.
 //!
-//! A floor module (Phase 9's D-08): the two allocator traits are `unsafe`,
+//! A floor module: the two allocator traits are `unsafe`,
 //! and the break and the segment's pages are managed under live memory —
 //! the kernel's `globalalloc` in the userland's shape.  Every `unsafe`
 //! below is under its `SAFETY:` comment, as the kernel's rule has it
@@ -166,24 +165,21 @@ impl Drop for Lock {
 }
 
 // ---------------------------------------------------------------------------
-// The arena: large buffers in one shared segment (plan 09-17).
+// Large buffers share one arena segment.
 // ---------------------------------------------------------------------------
 
 /// A layout of this many bytes or more is a large buffer, the arena's.
 ///
 /// The kernel's window: a 2 MiB window of a shared segment that faults 64
-/// times takes a block (Phase 17's D-14), so a buffer from here up fills
+/// times takes a block, so a buffer from here up fills
 /// whole windows where it is written through.
 const LARGE: usize = 2 * 1024 * 1024;
 
 /// The page, the kernel's (`PAGE_SIZE_4K`).
 const PAGE: usize = 0x1000;
 
-/// The arena's length, as asked of the kernel and as it comes: a whole
-/// gibibyte less one page.  `segattach(2)`'s length is a full 64-bit
-/// `usize` since the five-argument ABI, and the kernel rounds a length
-/// up to a page, so this asks for exactly what it gets.  Nothing is
-/// mapped for it until a page is touched.
+/// Reserve 4 GiB less one page. The length is page-aligned, so `segattach(2)`
+/// need not round it up. Pages are mapped on first touch.
 const ARENA_LEN: usize = 0xffff_f000;
 
 /// The spans the arena is cut into, at most: a buffer that finds the table
@@ -418,7 +414,7 @@ fn init_arena() {
     a.tried = true;
     let base = raw::segattach(raw::SG_CEXEC, b"shared\0", 0, ARENA_LEN);
     if base <= 0 {
-        // The heap serves everything, as it did before the arena.
+        // A failed attach leaves the heap as the fallback for all sizes.
         return;
     }
     let base = base as usize;
@@ -428,8 +424,7 @@ fn init_arena() {
     ARENA_BASE.store(base, Release);
 }
 
-/// A forked child's own arena, away from its parent's (plan 09-19:
-/// `std::os::r9::fork`).  Called in the child alone, at its fork, before
+/// `std::os::r9::fork` resets the arena in the child alone, before
 /// any of its code runs.  A `shared` segment is one page map for every
 /// process that forks with it attached, and the child's copy of this
 /// module's bookkeeping — the range, the table of spans — would describe

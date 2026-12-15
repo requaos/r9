@@ -4,8 +4,8 @@
 //!
 //! A word is a list of byte words, never a string.  The store expansion
 //! reads is [`Env`], the read-only view; the one writable store is
-//! [`Vars`], which the interpreter holds (11-10) and `env.rs` implements
-//! over raw `/env` files (11-11).  Expansion never reads anything else —
+//! [`Vars`], which the interpreter holds and `env.rs` implements
+//! over raw `/env` files.  Expansion never reads anything else —
 //! no process environment, no globals.
 //!
 //! The donor's substeps, cited where they matter:
@@ -33,7 +33,7 @@
 //!   nil, so every rune is appended).
 //!
 //! Errors carry the donor's `Xerror1` message through [`io::Error`]; an
-//! interpreter sets `$status` from it (11-10).
+//! interpreter sets `$status` from it.
 
 use std::io;
 
@@ -41,8 +41,7 @@ use crate::ast::{Ast, SubscriptRange, WordExpr, deglob};
 
 /// The read-only view expansion sees (`vlook`, `count`; `var.c`).
 ///
-/// Implemented by the interpreter's store (11-10) and by `env.rs` over
-/// the raw `/env` files (11-11); the host pins use a map.
+/// The shell reads raw `/env` files; host tests use a map.
 pub trait Env {
     /// The variable's words; an absent variable is an empty list.
     fn get(&self, name: &[u8]) -> Vec<Vec<u8>>;
@@ -59,8 +58,7 @@ pub trait Env {
 
 /// The one writable store: variables and functions (`var.c`'s `var`).
 ///
-/// The interpreter holds a `Vars` (11-10); `env.rs` implements both
-/// traits over `/env` (11-11).  Expansion itself only needs [`Env`].
+/// The interpreter needs write access; expansion only needs [`Env`].
 pub trait Vars: Env {
     /// Set a variable's words (`Xassign`, `exec.c:642-672`).
     fn set(&mut self, name: &[u8], words: Vec<Vec<u8>>);
@@ -445,7 +443,7 @@ mod tests {
         words.iter().map(|word| word.to_vec()).collect()
     }
 
-    /// The words of a one-line simple command, through 11-08's parser.
+    /// Parse a one-line simple command into words.
     fn parsed(script: &[u8]) -> Vec<WordExpr> {
         let mut lines = crate::parse::parse_bytes(script).expect("parses");
         assert_eq!(lines.len(), 1, "one line");

@@ -1,4 +1,4 @@
-//! The wait message (plan 09-11, STD-05): what `await(2)` writes, read
+//! The wait message: what `await(2)` writes, read
 //! back.
 //!
 //! The kernel writes `{pid} 0 0 0 {msg}`, NUL-terminated
@@ -7,7 +7,7 @@
 //! (`quote_status`): `''`, `'two words'`, `'it''s'`; any other message
 //! stands as it is.
 //!
-//! And what a message means to a Rust process (Phase 9's D-06): empty is
+//! What a message means to a Rust process: empty is
 //! the code 0, a decimal is its number — the runtime's `exit` writes a
 //! code so — and anything else is a message that is no code: a note the
 //! process died of, or a program's own words.
@@ -16,10 +16,8 @@
 //! `process_waitmsg` — the way `waiters.rs` is — with `std`'s `crate::vec`
 //! answered by one module of that test.
 
-// The module is a file of `process/r9.rs`'s in std, of `std::os::r9`'s in
-// std too (plan 09-19: `os::r9::wait` reads the same records, the file
-// included by path), and of the test crate's root on the host: `super` is
-// where its caller is in each.
+// The process backend, `os::r9::wait` and host tests include this parser
+// by path. In each case `super` is the caller's module.
 #![forbid(unsafe_code)]
 
 use crate::vec::Vec;
@@ -62,7 +60,7 @@ pub(super) fn unquote(quoted: &[u8]) -> Option<Vec<u8>> {
     Some(msg)
 }
 
-/// The code a message spells, where it spells one (D-06): empty is the
+/// The code a message spells, where it spells one: empty is the
 /// code 0, a decimal is its number, `-` before it for a negative one, and
 /// nothing else — inside an `i32`.
 pub(super) fn code(msg: &[u8]) -> Option<i32> {

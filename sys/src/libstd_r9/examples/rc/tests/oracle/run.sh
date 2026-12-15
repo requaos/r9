@@ -1,6 +1,5 @@
 #!/bin/sh
-# The plan9port oracle for rc's tables — 11-07 (the lexer, D-10),
-# 11-08 (the grammar) and 11-09 (expansion and globbing).
+# The plan9port oracle for rc's lexer, grammar, expansion and globbing tables.
 #
 # For every row of every *.tsv beside this script whose stdout column is
 # not "-", this runs
@@ -15,7 +14,7 @@
 # $status would have to be hand-derived from the donor.  No table does:
 # an exit column is the Unix code observed here.
 #
-# The columns are the same four in both tables:
+# Each table has four columns:
 #   script   the input, with \n \t \\ and \0ddd escapes (printf %b)
 #   witness  the host test's expected reading (tokens, or parses ok/err);
 #            this script does not read it

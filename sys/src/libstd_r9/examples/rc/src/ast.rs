@@ -5,8 +5,8 @@
 //! interpreter are here as data: [`WordExpr`] is the donor's word subtree
 //! (`WORD`, `$`, `$#`, `$"`, `SUB`, `^`, `` ` ``, `PAREN`), and [`Ast`] is
 //! the command tree (`SIMPLE`, `ARGLIST`, `BRACE`, `PCMD`, `IF`, …).
-//! Nothing here holds a process, a descriptor or a closure: 11-09's
-//! `expand` and 11-10's interpreter walk it, and [`print`] renders it.
+//! `expand` and the interpreter walk the same tree that [`print`] renders.
+//! The tree holds no processes, descriptors or closures.
 //!
 //! Three shapes differ from `rc.h`'s tree, deliberately:
 //!

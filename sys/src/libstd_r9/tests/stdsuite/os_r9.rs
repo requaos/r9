@@ -1,4 +1,4 @@
-//! `std::os::fd` (plan 09-19) and r9's own `std::os::r9`: the descriptor,
+//! `std::os::fd` and `std::os::r9`: the descriptor,
 //! the name space, the fork and the wait — what the kernel promises
 //! userland beyond Plan 9's files, through the std's surface.  A fact of
 //! the kernel the std keeps as it has it is pinned here with its reason.
@@ -356,9 +356,7 @@ fn bind_at_a_name_that_is_not_there_is_not_found() {
     assert_eq!(r9::unmount(Some(&was), &now).unwrap_err().kind(), std::io::ErrorKind::NotFound);
 }
 
-/// A union directory lists each of its members, bound before or after,
-/// and a lookup falls through the chain (plan 13-01's fix: until it, the
-/// listing showed the head alone).
+/// Union lookup and listing must both reach members beyond the head.
 #[test]
 fn a_union_directory_lists_each_member_and_lookups_fall_through() {
     let scratch = support::scratch("union");

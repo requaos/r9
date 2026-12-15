@@ -1,5 +1,4 @@
-//! `std::sync`: upstream's futex-shaped locks over the kernel's rendezvous
-//! (plan 09-09).  What a program asks of each, under contention.
+//! `std::sync` under contention: futex-based locks over kernel rendezvous.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
@@ -57,12 +56,8 @@ fn telling<T: Send + 'static>(
     (told, handle)
 }
 
-/// The side that parks first offers the channel its packet, and the side
-/// that comes later reaches into it.  Upstream keeps the packet on the
-/// parked side's stack, and on r9 a thread maps its own stack and its
-/// spawner's, not another thread's — so until plan 09-13 moved the packet
-/// into the heap (the overlay's edits to `sync/mpmc/zero.rs`) this receive
-/// was a fault: the sender is parked in its send when it comes.
+/// The receiver needs the parked sender's packet but may not map its
+/// stack. The overlay's `sync/mpmc/zero.rs` uses the shared heap instead.
 #[test]
 fn a_zero_channel_hands_over_from_a_sender_parked_in_its_send() {
     let (tx, rx) = mpsc::sync_channel::<u32>(0);
@@ -313,11 +308,8 @@ fn a_barrier_holds_two_until_both_arrive() {
     );
 }
 
-/// What the kernel keeps as it has it, pinned (plan 09-13's record): a
-/// timed park is a `sleep(2)` its waker ends with a note, and a sleep is
-/// counted in ticks from the one running — so the park may end as much as
-/// a tick EARLY (measured: 20 ms asked, 11.2 ms).  The bound here is the
-/// kernel's own (`thread`'s sleep pin says the arithmetic).
+/// A timed park uses `sleep(2)`, which counts the current partial tick
+/// as a whole tick. Allow up to one tick of early return.
 #[test]
 fn limit_a_timed_park_ends_no_earlier_than_one_tick_before_what_was_asked() {
     let asked = Duration::from_millis(20);

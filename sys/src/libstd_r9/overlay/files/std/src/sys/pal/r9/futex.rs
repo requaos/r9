@@ -1,4 +1,4 @@
-//! The futex over the kernel's rendezvous (plan 09-09, STD-04): the parking
+//! The futex over the kernel's rendezvous: the parking
 //! under `std`'s locks, condition variables, `Once`, the channels and the
 //! thread parker — upstream's futex-shaped locks, compiled as they are
 //! over this module.
@@ -32,7 +32,7 @@
 //! made before the lock and given back under it, which frees and never
 //! grows.
 //!
-//! No clock is read (plan 09-10): a timeout is one `sleep(2)` of its
+//! No clock is read: a timeout is one `sleep(2)` of its
 //! length, so it is as long as the kernel's tick rounds it.
 
 #![forbid(unsafe_code)]

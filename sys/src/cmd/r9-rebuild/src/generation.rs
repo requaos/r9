@@ -2,8 +2,7 @@
 
 //! Deterministic generation and service-manifest compilation.
 //!
-//! Nothing here executes a binary, checks that a binary exists, or writes a
-//! generation directory.  The compiler produces immutable in-memory bundles.
+//! Compilation produces immutable in-memory bundles without consulting the host filesystem.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -546,9 +545,7 @@ pub fn compile_units(
     })
 }
 
-/// Rejects empty or duplicate unit IDs.  `compile_units` checks this again
-/// after its deterministic sort so the invariant is explicit at the bundle
-/// boundary.
+/// A compiled bundle must have unique, nonempty unit IDs.
 pub fn validate_unit_ids(units: &[UnitSpec]) -> Result<(), GenerationError> {
     let mut ids = BTreeSet::new();
     for unit in units {
@@ -1088,8 +1085,8 @@ fn gen_number(gen_id: &str) -> Option<u32> {
     gen_id.strip_prefix("gen-")?.parse().ok()
 }
 
-/// Synthesizes the host-model `plan9.ini` stanza set.  The bootloader does
-/// not consume this yet; this function is a deterministic projection only.
+/// Project `plan9.ini` in memory, newest generation first. Always include
+/// the default generation even if it falls outside the retention limit.
 pub fn synthesize_plan9_ini(
     store: &dyn GenerationStore,
     default_gen: &str,

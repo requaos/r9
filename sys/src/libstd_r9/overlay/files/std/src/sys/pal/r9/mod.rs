@@ -2,8 +2,7 @@
 //! in `rt`, and the pieces of `std::sys::pal` every other backend module
 //! reaches.
 //!
-//! The unsafe policy is the kernel's (Phase 9's D-08), and it is held
-//! where the compiler can hold it.  rustc's own lints are enforced by
+//! The overlay follows the kernel's unsafe policy. Rustc's lints are enforced by
 //! `std_build`, which lifts cargo's lint cap for the crate `std`: a file
 //! that may hold no `unsafe` says `#![forbid(unsafe_code)]`, and std's own
 //! crate attributes (`#![deny(fuzzy_provenance_casts)]` among them) reach
@@ -17,8 +16,7 @@
 //! be under `std`'s own locks.
 
 pub mod futex;
-// The family's threads (plan 09-13): plain memory, and so tested on the
-// host too (`xtask`'s `family_threads`, as `waiters` is).
+// The family table has no syscall dependencies, so xtask tests it on the host.
 mod family;
 pub mod os;
 pub mod r9err;
@@ -93,9 +91,8 @@ pub fn unsupported_err() -> io::Error {
 /// Abort the process.  There is no trap to raise on r9: the message says
 /// what happened, on the kernel's own terms.  The family's threads end
 /// with it, as they do with an exit — unless the caller is one of them,
-/// which aborts alone (plan 09-13: a thread's panic is answered by its
-/// joiner, `Err`).  A thread the kernel's note cannot end is left, and
-/// the program's descriptors are closed, as at an exit.
+/// which aborts alone (its joiner gets `Err`). If a thread cannot be
+/// interrupted, close the program's descriptors as at exit.
 pub fn abort_internal() -> ! {
     if os::end_unless_thread() {
         os::release();

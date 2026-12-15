@@ -1,4 +1,4 @@
-//! `std::fs`: Plan 9 files (plan 09-07) — a create, an open, `pread` and
+//! `std::fs`: Plan 9 files — a create, an open, `pread` and
 //! `pwrite`, the stat(5) record decoded — over the gate's `ramfs` on
 //! `/tmp`, a mount.  What every device of the kernel refuses (`wstat`) is
 //! pinned here with the reason, and so is what a mount does to a file
@@ -58,13 +58,9 @@ fn a_directory_lists_its_entries_and_is_removed_once_empty() {
     assert!(!dir.exists());
 }
 
-/// A fact of the kernel, pinned as it has it (plan 09-13's record): a file
-/// server's error comes back through a mount as the kernel's fixed words,
-/// `devmnt: server error`, and the server's own go to the console — so
-/// the kind is none the std can read (`directory not empty` would be
-/// `DirectoryNotEmpty`).  The donor's mount gives the program the server's
-/// words (`devmnt.c`: `error(r->reply.ename)`).  `/tmp` is a mount here;
-/// one directory made and refused is one line on the console too.
+/// `/tmp` is mounted. The server's `directory not empty` goes to the
+/// console; the generic `devmnt: server error` reaching `std` cannot be
+/// classified as `DirectoryNotEmpty`.
 #[test]
 fn limit_through_a_mount_a_file_server_s_error_is_not_its_own_words() {
     let scratch = support::scratch("mounted");
@@ -191,11 +187,8 @@ fn copy_carries_a_file_s_bytes_and_says_how_many() {
     assert_eq!(fs::read(&to).unwrap(), bytes);
 }
 
-/// A chain of directories to a path longer than 2048 characters is made,
-/// walked and opened — the owner's scale target (the kernel's longest
-/// name is 16 KiB) — and every descriptor a `create_dir` opened is
-/// closed: until plan 09-13's suite, one leaked a directory, and this
-/// chain filled the table (`create: no free fd`).
+/// This path exceeds 2048 characters but fits the kernel's 16 KiB limit.
+/// Its depth also exhausts the fd table if `create_dir` leaks descriptors.
 #[test]
 fn a_path_past_2048_characters_is_made_walked_and_opened() {
     let scratch = support::scratch("long");
@@ -228,9 +221,7 @@ fn read_to_string_refuses_what_is_not_utf8() {
     assert!(err.kind() == std::io::ErrorKind::InvalidData, "{err}");
 }
 
-/// Not taken by the kernel, pinned (plan 09-07's finding, plan 09-13's
-/// record): a rename is `wstat(2)`, and every device of the kernel refuses
-/// it today — the file stays where it was, and the kind is `Unsupported`.
+/// A refused `wstat(2)` rename must leave the original file in place.
 #[test]
 fn not_taken_by_the_kernel_rename_is_refused_as_wstat() {
     let scratch = support::scratch("rename");

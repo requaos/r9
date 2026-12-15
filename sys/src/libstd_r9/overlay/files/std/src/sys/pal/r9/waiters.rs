@@ -1,4 +1,4 @@
-//! The futex's waiters (plan 09-09, STD-04): per address, the threads
+//! The futex's waiters: per address, the threads
 //! parked in `futex_wait` and not yet woken — the queue `futex_wake`
 //! picks from, in the order they came.
 //!
@@ -11,9 +11,8 @@
 //! lost, and in a guest a lost waiter is only a hang.
 //!
 //! The queue is a chain of boxes, so a node owns what comes after it.
-//! Taking one out puts its tail back on the link BEFORE the node returns
-//! to its waiter, who frees it: until 2026-12-04 it did not, and the
-//! first waiter woken on a futex freed every waiter queued behind it.
+//! Relink the tail before returning a node to its waiter. Otherwise
+//! dropping that node also frees every waiter queued behind it.
 
 #![forbid(unsafe_code)]
 

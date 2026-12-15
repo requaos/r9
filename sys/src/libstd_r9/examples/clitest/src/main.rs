@@ -1,6 +1,4 @@
-//! `clitest` — the live checks no expect stage can make on its own (Phase
-//! 11's D-07): the name-space tools at work where the shell's own name
-//! space is not theirs.
+//! `clitest` exercises the name-space tools in a private copy of the shell's namespace.
 //!
 //! The smoke gate's shell shares its name space with every child, so a
 //! `bind` typed at the console would change the boot's tree.  This
@@ -36,7 +34,7 @@
 //! `/mnt` and `/mnt/hello` reads the server's bytes; `unmount` by the
 //! service's name leaves the tree and the same posting mounts again;
 //! without `-n` the kernel's own auth-descriptor refusal is the one line
-//! (the `fauth` this era does not have); `-k` is accepted with its value
+//! (r9 has no `fauth`); `-k` is accepted with its value
 //! in no output; `-q` silences an open failure; `-a -b` is the usage;
 //! and `-C` mounts.  Every mount child is forked before its server
 //! thread starts, and the thread is joined before the next fork: no fork

@@ -1,10 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Host-only computational core of `r9-rebuild`.
-//!
-//! The crate implements the pure vault, generation, and supervisor logic that
-//! can be exercised deterministically on a build host.  It deliberately has
-//! no live entropy, disk, factotum, process, or network backends.
+//! Host model of `r9-rebuild` vaults, generations and supervisor decisions.
+//! Live activation and device access belong to the guest implementation.
 
 pub mod generation;
 pub mod nvram;
@@ -19,8 +16,7 @@ usage:
   r9-rebuild compile --config <path> --generation <N> [--arch <x86_64|aarch64>]
 ";
 
-/// The host architecture used when `--arch` is omitted.  This is compile-time
-/// selection only; it does not inspect `/dev`, `/proc`, or any live system.
+/// Without `--arch`, use the compile-time target rather than probing the host.
 pub fn default_arch() -> &'static str {
     if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" }
 }

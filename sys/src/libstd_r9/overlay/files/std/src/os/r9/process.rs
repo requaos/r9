@@ -1,5 +1,4 @@
-//! `std::process`'s r9 addition: `exec(2)` in the calling process (plan
-//! 11-01), the donor's `exec` where a unix program has
+//! `exec(2)` in the calling process, the r9 counterpart to
 //! `std::os::unix::process::CommandExt::exec`.
 //!
 //! A `Command` built here is not spawned: `exec` replaces this process's

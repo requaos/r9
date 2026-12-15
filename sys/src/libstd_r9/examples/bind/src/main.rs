@@ -1,10 +1,5 @@
-//! `bind` — Plan 9's name-space bind in Rust for r9: the thin shell over
-//! its core (`lib.rs`, which holds the pins the host runs).  Here only
-//! the process's own is read: the arguments as bytes (`args_os`, which a
-//! name that is not UTF-8 cannot panic on), the name space's bind and the
-//! existence check the core's three-way wording needs, and the error
-//! stream.  The donor's status is its word, so the shell flushes and
-//! hands it to `std::os::r9::exit` (Phase 11's D-03 seam).
+//! `bind` preserves non-UTF-8 names with `args_os` and passes the Plan 9
+//! status message to `std::os::r9::exit` after flushing diagnostics.
 //!
 //! The shell is the only place the kernel is called: the core's [`Sys`]
 //! answers with `std::os::r9::bind` and `std::fs::metadata` (the donor's

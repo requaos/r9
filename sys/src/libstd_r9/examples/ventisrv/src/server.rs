@@ -3,7 +3,7 @@
 //! A connection opens with `Thello`; every later request is answered in
 //! order until `Tgoodbye` or end of file.  Writes are deduplicated by the
 //! store's own score check (`VentiStore::put`), and a read re-hashes the
-//! plaintext before it is returned (`VentiStore::get`, T-13-04), so the
+//! plaintext before it is returned (`VentiStore::get`), so the
 //! server adds no second cache: the block it names is the block it sends.
 //! `Tsync` is answered `Rsync`; the store flushes the device after every
 //! payload and tag, so a completed write is already durable.

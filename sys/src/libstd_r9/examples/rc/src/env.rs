@@ -1,8 +1,8 @@
 //! The raw `/env` store: `plan9.c`'s `Vinit` and `addenv`, the one
-//! writable store the interpreter holds (`11-09`'s [`Vars`]).
+//! writable store the interpreter holds ([`Vars`]).
 //!
 //! The std's own environment is deliberately not used: `sys/env/r9.rs`
-//! turns an embedded NUL into a space (`Pitfall 3`), which would flatten
+//! turns an embedded NUL into a space, which would flatten
 //! `path=(. /bin)` into one word.  Every entry here is a file under
 //! `/env`, read and written through [`Sys`]'s `env_*` methods, with the
 //! donor's byte shapes: a variable is its words each followed by a NUL;

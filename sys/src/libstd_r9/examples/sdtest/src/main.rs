@@ -1,9 +1,7 @@
-//! `sdtest` — plan 13-01's leg (STOR-14): a program over `#S`, the storage
-//! device, on disk images the HOST wrote first and compares again once
-//! this process is through and QEMU is killed outright.  A raw
-//! (`#![no_std]`) program that builds for x86_64 and aarch64: its own
-//! `_start`, and its syscalls through the overlay's floor on x86_64 or
-//! through stubs of its own on aarch64.
+//! `sdtest` exercises `#S` on host-prepared disk images. The host compares
+//! them after killing QEMU without a clean shutdown. This `no_std` program
+//! supplies `_start` and uses the overlay's raw syscalls on x86_64 or its
+//! own stubs on aarch64.
 //!
 //! The host writes a byte pattern over the first mebibyte of the first
 //! disk ([`pattern`], which the gate's host side computes too); the
@@ -939,7 +937,7 @@ fn first_boot(rep: &mut Report, units: [&[u8]; 2], data: [usize; 2]) {
     leg_ctl(rep, u0, ctl_r, SECTORS as u64, false);
     let _ = raw::close(ctl_r);
     let n = raw::open(path(&mut buf, &[units[0], b"p"]), OREAD);
-    // Plan 13-01, deferred item 4: namec carries the failing path prefix
+    // namec carries the failing path prefix
     // (namelenerror) and the device's own words ("devsd: file does not exist").
     refused(rep, n, format_args!("{u0}/p after delpart: an open"), "file does not exist");
 

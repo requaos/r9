@@ -8,14 +8,11 @@
 //! quoted (`psubst`, `here.c:96-141`), and writes the body to the file.
 //! The donor creates it `0666` — `Creat` is `create(file, 1, 0666)` and
 //! Plan 9 has no umask (`plan9.c:587-590`, `here.c:61`).  The file is
-//! unlinked when the redirection runs (`Xdelhere`; 11-10 calls
-//! [`Here::remove`]).
+//! unlinked when the redirection runs (`Xdelhere`; [`Here::remove`]).
 //!
 //! The core never opens a real file: [`HereFiles`] is the injected file
-//! system.  The host pins are a mock; the r9 shell (11-10) implements it
-//! with `std::fs`.  The live `<<` venue is the suite gate's ramfs on
-//! `/tmp` (11-12), because the smoke images' `/tmp` is a read-only paqfs
-//! (`Pitfall 8`).
+//! system. Host tests use a mock; the r9 shell uses `std::fs`. Live `<<`
+//! tests need a writable `/tmp`, supplied by the suite gate's ramfs.
 //!
 //! Two donor details are kept rather than tidied: a body line is subject
 //! to the donor's small `$` substitution (`$name`, `$n`, `$$`), not to

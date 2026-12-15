@@ -1,5 +1,4 @@
-//! A process's note handler: `notify(2)` and `noted(2)` as one seam (plan
-//! 11-01).
+//! Process note handling through `notify(2)` and `noted(2)`.
 //!
 //! Plan 9's notes are the system's signals: the kernel posts a text to a
 //! process, and the process's one handler answers it — the code the note

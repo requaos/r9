@@ -1,6 +1,5 @@
-//! `std::thread`: a thread is a process the std forks (plan 09-08), and
-//! its join asks the kernel (plan 09-13).  What a program asks of a thread
-//! on any platform, and what r9 answers where it answers its own way.
+//! `std::thread` on r9: threads are forked processes and joins can wait
+//! for process exit through the kernel.
 
 use std::fs;
 use std::io;
@@ -53,10 +52,8 @@ fn a_spawn_hands_its_value_over_at_the_join() {
     assert_eq!(thread::spawn(|| 6 * 7).join().unwrap(), 42);
 }
 
-/// A thread that panics dies alone — the profile aborts it, and on r9 a
-/// thread is a process — and its join ANSWERS: an `Err` carrying the
-/// backend's word, where until plan 09-13 the joiner waited for good.
-/// This test's own process going on past the join is the other half.
+/// A panic aborts only the thread's process. The joiner must survive and
+/// receive `Err` even though the thread skipped its normal completion step.
 #[test]
 fn a_join_is_err_for_a_thread_that_panics_and_the_program_goes_on() {
     let handle = thread::spawn(|| panic!("the suite's thread, panicking on purpose"));
@@ -118,8 +115,7 @@ fn a_detached_thread_runs_to_its_end_after_its_handle_is_dropped() {
     }
 }
 
-/// A scoped thread borrows the frame that lent it — the spawner's stack is
-/// the thread's (plan 09-16).
+/// `RFSTACK` lets a scoped thread write directly to the spawner's frame.
 #[test]
 fn a_scoped_thread_writes_the_frame_that_lent_it() {
     let cell = AtomicU32::new(0);
@@ -139,8 +135,7 @@ fn scope_child_a_thread_that_panics() {
     });
 }
 
-/// What is not built, pinned (plan 09-13's record): a `thread::scope` does
-/// not return when one of its threads ended without its last step — the
+/// A `thread::scope` cannot return if a thread skips its last step: the
 /// scope counts a packet only that step closes.  A scope that returns is
 /// done in milliseconds; the child is still running two seconds in.  It
 /// cannot be ended (the pin after this one says why), so it is given no
@@ -178,13 +173,9 @@ fn child_parks() {
     }
 }
 
-/// A fact of the kernel, pinned as it has it (plan 09-13's record): a
-/// note does not pull a process out of `rendezvous(2)` — the wake is
-/// looked at, the entry is still there, and the process sleeps on; no
-/// note is looked for.  An untimed park is a rendezvous (the std's
-/// futex floor, plan 09-09), so `Child::kill` does not end a child that
-/// is parked: a mutex, a channel's `recv`, a condvar wait.  The donor's
-/// `postnote` pulls the process out and readies it (`port/proc.c`).
+/// Untimed parks use `rendezvous(2)`. A note can wake the process but
+/// does not remove its rendezvous entry, so it sleeps again instead of
+/// acting on `Child::kill`.
 #[test]
 fn limit_a_kill_note_does_not_end_a_process_parked_in_rendezvous() {
     let mut child = support::again("thread::child_parks")
@@ -203,15 +194,9 @@ fn limit_a_kill_note_does_not_end_a_process_parked_in_rendezvous() {
     }
 }
 
-/// The family's threads share one descriptor table (plan 09-08), and a
-/// descriptor is the thread's that opened it.  Two threads make pipes and
-/// drop them while this one opens `#c/pid` again and again: every
-/// descriptor this one holds names the file, by its mode.  Until plan
-/// 09-13's kernel fixes a pipe's end took the slot of a file a thread had
-/// just opened — the pipe's two slots were found under one lock and
-/// filled under another — or, `fstat` holding its chan out of its slot
-/// for the op's duration, a pipe took that slot and the pipe-making
-/// thread's next close closed this thread's file (`fstat: bad fd`).
+/// Pipe creation and `fstat` race on the family's shared fd table. Pipe
+/// slots must be reserved atomically, and `fstat` must not expose its
+/// descriptor as free while it inspects the channel.
 #[test]
 fn a_descriptor_is_its_own_thread_s_while_other_threads_make_pipes() {
     const FILE: &str = "#c/pid";
@@ -257,13 +242,9 @@ fn available_parallelism_is_the_kernel_s_processor_count_two_here() {
     assert_eq!(thread::available_parallelism().unwrap().get(), 2);
 }
 
-/// What the kernel keeps as it has it, pinned (plan 09-13's record): a
-/// sleep is counted in timer ticks from the tick that is running
-/// (`sys_sleep`: `ticks() + ms_to_ticks(ms)`), so it ends at a tick
-/// boundary — as much as one tick EARLY (measured: 40 ms asked, 32.0 ms
-/// slept; a 20 ms park, 11.2 ms).  The donor's `tsleep` arms a relative
-/// timer in nanoseconds from now (`portclock.c`'s `tadd`), and std says a
-/// sleep "will never sleep less".  The bound here is the kernel's own.
+/// `sys_sleep` uses `ticks() + ms_to_ticks(ms)`, counting the current
+/// partial tick. This permits up to one tick less than the requested
+/// duration, unlike the standard library's minimum-duration guarantee.
 #[test]
 fn limit_a_sleep_ends_no_earlier_than_one_tick_before_what_was_asked() {
     let asked = Duration::from_millis(40);
@@ -326,10 +307,8 @@ fn is_finished_turns_true_at_the_thread_s_last_step() {
     handle.join().unwrap();
 }
 
-/// What is not built, pinned (plan 09-13's record): `is_finished` stays
-/// false for a thread that died without its last step — the packet's
-/// other reference went with the thread.  The join still answers; this is
-/// the one answer the join does not give.
+/// An abrupt exit leaves the packet's other reference outstanding, so
+/// `is_finished` stays false even though the kernel can complete `join`.
 #[test]
 fn limit_is_finished_stays_false_for_a_thread_that_died_without_its_last_step() {
     let (pid, handle) = sleeper(Duration::from_secs(8));

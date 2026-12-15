@@ -1,4 +1,4 @@
-//! The 11-11 pins' process: a recorder that forks nothing, opens what a
+//! The test process: a recorder that forks nothing, opens what a
 //! test asks for, and keeps `/env` as a map.  The modules under test are
 //! the real ones — `builtins::dispatch`, `env::updenv`, `trap::dotrap` —
 //! so a pin reads the shell's own composition.

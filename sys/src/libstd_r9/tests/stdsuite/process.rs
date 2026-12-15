@@ -1,5 +1,5 @@
-//! `std::process`: a child is a fork and an exec (plan 09-11), its status
-//! is the exit message, and its exit ends its threads (plan 09-13).  The
+//! `std::process`: a child is a fork and an exec, its status
+//! is the exit message, and its exit ends its threads.  The
 //! fixtures here are this program again, each run by the test named in its
 //! `ignore` through libtest's own way (`support::again`).
 
@@ -236,9 +236,7 @@ fn a_spawn_of_a_program_that_is_not_there_is_refused() {
     println!("a program that is not there: {err}");
 }
 
-/// What is not built, pinned (plan 09-13's record): `Command` does not
-/// search a path for a bare name — there is no `PATH` convention built —
-/// and takes its program as written, here a name in the test's directory.
+/// `Command` resolves a bare name in the working directory without a `PATH` search.
 #[test]
 fn not_built_a_bare_program_name_is_not_searched_for_in_a_path() {
     let scratch = support::scratch("bare");
@@ -272,16 +270,9 @@ fn kill_ends_a_child_with_the_note_as_its_message() {
     assert!(status.to_string().contains("kill"), "{status}");
 }
 
-/// A program that leaves a child running ends all the same, and a parent
-/// reading its output to the end reads it whole: the exit ends the child
-/// waiter too.  The thread `Command::spawn` awaits its child in (`await(2)`
-/// answers only the process that forked) is one of the program's threads,
-/// and the exit's `kill` has to reach it where it waits.  Until plan
-/// 09-13's kernel fix `await(2)` took no note (the donor's `sleep`: a
-/// pending note keeps a caller from sleeping, and a sleeper a note woke
-/// answers `Eintr`), so the waiter outlived the exit holding the family's
-/// one descriptor table — the two pipes of the program's output among
-/// what it held — and this wait never returned.
+/// `await(2)` answers only the process that forked. Exit must interrupt
+/// the spawn thread waiting for the grandchild, or its shared output
+/// descriptors will keep the parent waiting for EOF.
 #[test]
 fn a_program_that_leaves_a_grandchild_running_ends_and_its_output_is_whole() {
     let child = support::again("process::child_leaves_a_grandchild_running")
@@ -299,9 +290,8 @@ fn a_program_that_leaves_a_grandchild_running_ends_and_its_output_is_whole() {
     );
 }
 
-/// A child's exit ends its threads (plan 09-13): a child with a thread
-/// asleep for eight seconds ends inside `ANSWER` with its code — where a
-/// thread that outlived the exit held the pipes `output()` reads.
+/// The sleeping thread must release the pipes `output()` reads at exit,
+/// well before its eight-second sleep expires.
 #[test]
 fn a_child_s_exit_ends_its_threads_the_pipes_close_at_once() {
     let start = Instant::now();
@@ -329,11 +319,8 @@ fn a_child_s_abort_ends_its_threads_too() {
     );
 }
 
-/// A child that leaves a thread PARKED — one the exit's `kill` cannot end,
-/// and the kernel's to answer for (`thread`'s pin) — still answers
-/// `output()` with its output whole (plan 09-13): the exit closes the
-/// program's descriptors itself.  Until it did, the thread held the pipes
-/// the parent reads, and this wait never returned.
+/// Exit must close the shared descriptors even if `kill` cannot wake a
+/// parked thread, or `output()` will never see EOF.
 #[test]
 fn a_child_that_leaves_a_thread_parked_answers_output_whole_at_its_exit() {
     let output = support::again("process::child_leaves_a_thread_parked")
@@ -358,16 +345,9 @@ fn a_child_that_leaves_a_thread_parked_answers_output_whole_at_its_abort() {
     assert!(output.stdout.is_empty(), "the child left words: {:?}", output.stdout);
 }
 
-/// A child that leaves a thread's THREAD — one the exit never named, since
-/// the kill took its spawner on its fork's return — answers `output()`
-/// with its output whole (plan 09-13): the exit asks the table whether a
-/// slot is still taken, and releases the descriptors then.  Until it asked
-/// so, a thread only taken for held the pipes the parent reads and this
-/// wait never returned: what upstream's `sync` did under the harness
-/// (`mpmc::` and `mpsc_sync::oneshot_multi_thread_recv_close_stress`).
-/// Whether the kill lands on a spawner's fork return is a race of
-/// microseconds — on the exit before the fix the second child of a loop
-/// hung, and the first did not — so the child is run eight times.
+/// A spawner can die between fork and recording the new thread's pid.
+/// Even an unnamed slot must trigger descriptor release so the parent
+/// sees EOF. Repeat the race because the interval is only microseconds.
 #[test]
 fn a_child_that_leaves_a_thread_its_thread_spawned_answers_output_whole_at_its_exit() {
     for _ in 0..8 {
@@ -390,7 +370,7 @@ fn current_exe_is_the_name_the_exec_spelled_and_it_is_a_file() {
     assert!(exe.is_absolute() && exe.is_file(), "{}", exe.display());
 }
 
-// --- the seams (plan 11-01): exit with a message, exec, a descriptor kept ---
+// Exit messages, exec and descriptor inheritance.
 
 /// `os::r9::exit(&[u8])` is the donor's `exits`: the message is the
 /// process's status, and a parent's `wait` reads the same bytes back.

@@ -1,4 +1,4 @@
-//! The allocator (plan 09-17): dlmalloc over the break for what is
+//! The allocator: dlmalloc over the break for what is
 //! small, and a layout of two mebibytes or more whole pages of one
 //! `shared` segment, taken at its first touch and given back at its free.
 

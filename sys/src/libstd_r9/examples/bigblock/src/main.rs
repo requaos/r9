@@ -1,27 +1,23 @@
-//! `bigblock` — the Phase 17 plan 17-03 2 MiB block-class gate workload
-//! (MEM-24, D-06, D-14), a raw (`#![no_std]`) program that builds for both
-//! x86_64 and aarch64.
+//! `bigblock` tests 2 MiB blocks on x86_64 and aarch64 without `std`.
 //!
-//! Default mode (`/bin/bigblock`) proves the full sequence of Tasks 4, 5, and 6
-//! through `#c/swap`'s `blocks` counters:
-//! 1. Reads `#c/swap` and requires the `blocks free= ...` line (RED on 17-02; the
-//!    line was `#c/sysstat`'s until that file took Plan 9's shape, 2026-12-04).
+//! Default mode (`/bin/bigblock`) checks the `#c/swap` counters:
+//! 1. Requires the `blocks free= ...` line.
 //! 2. A process's tables die with it: 48 children that fork and exit at
 //!    once (after 16 that warm what they share) leave no frame behind —
 //!    `#c/swap`'s used user pages, before and after.
-//! 3. Adaptive promotion (D-14): 63 faults in window 0 promote nothing; the 64th
+//! 3. Adaptive promotion: 63 faults in window 0 promote nothing; the 64th
 //!    fault promotes (`promotions` +1) and preserves all 63 written pages; a
 //!    forked child reads the promoted window (single 2 MiB leaf) and writes a
 //!    marker back.
-//! 4. Whole-block swap (D-06): fills additional aligned 2 MiB windows past
+//! 4. Whole-block swap: fills additional aligned 2 MiB windows past
 //!    available RAM so whole 2 MiB blocks page out (`block_out > 0`), then
 //!    verifies every written page across all windows byte-for-byte, forcing
 //!    whole-block page-in (`block_in > 0`).
-//! 5. Demotion (Task 6): whole-window `segfree` on window 1 does NOT increment
+//! 5. Demotion: whole-window `segfree` on window 1 does not increment
 //!    `demotions`; a one-page `segfree` on page 0 of window 0 increments
 //!    `demotions` by 1, leaves pages 1..64 intact with their exact markers, and
 //!    returns zero on a fresh read of page 0.
-//! 6. The emptied table (MEM-24, on the release paths): one `memory` page
+//! 6. Table release: one `memory` page
 //!    alone in a 2 MiB window of its own costs its page and a table page;
 //!    its `segdetach` returns both — read as `#c/swap`'s used user pages.
 //!
@@ -522,7 +518,6 @@ pub extern "C" fn main(argc: usize, argv: *const *const u8) -> ! {
         }
     }
 
-    // Step 0: require `#c/swap`'s `blocks` line (RED on Plan 17-02 kernel).
     let Some(c0) = read_blocks_counters() else {
         let _ = writeln!(out, "bigblock: FAIL: no blocks line in #c/swap");
         out.flush();
@@ -536,15 +531,8 @@ pub extern "C" fn main(argc: usize, argv: *const *const u8) -> ! {
         managed_frames, c0.free, c0.reserve, c0.promotions
     );
 
-    // Step 2: a process's intermediate page tables die with it.  A child
-    // that forks and exits at once takes an address space of its own (its
-    // image, its stack: several tables), and every frame of it is back once
-    // its exit's deferred reap has run, the tables included.  (Until
-    // 2026-12-03 aarch64 never returned those: six pages with every
-    // process that exited.)  It runs here, at the quiet start, where no
-    // pager and no cache pressure moves the reading; the first children
-    // warm what they share (the image's pages, in the cache), the rest are
-    // measured.
+    // Warm the shared image cache before measuring, while the pager is idle.
+    // Deferred reap must return every child frame, including intermediate tables.
     const CHILDREN: usize = 64;
     const WARM: usize = 16;
     const LEAK_TOLERATED: usize = 8;
@@ -610,7 +598,7 @@ pub extern "C" fn main(argc: usize, argv: *const *const u8) -> ! {
     }
     let w0 = ((raw_base as usize) + BLOCK - 1) & !(BLOCK - 1);
 
-    // Step 1 (Task 4): 63 faults in window 0 promote nothing; 64th promotes!
+    // Window 0 must promote on the 64th fault, not before.
     for p in 0..63usize {
         unsafe { write_compressible_page(w0 + p * PAGE, 0, p) };
     }
@@ -679,7 +667,7 @@ pub extern "C" fn main(argc: usize, argv: *const *const u8) -> ! {
         c64.free
     );
 
-    // Step 2 (Task 5): touch 64 pages per window across 1..windows so each
+    // Touch 64 pages per window across 1..windows so each
     // window crosses the first promotion threshold without flooding 4 KiB
     // frames and fragmenting all 2 MiB windows in a 16 MiB guest.  Stop once
     // at least `managed_blocks` windows are filled and `block_out` has moved;
@@ -714,16 +702,8 @@ pub extern "C" fn main(argc: usize, argv: *const *const u8) -> ! {
         }
     }
 
-    // The pager pages a whole block out two passes after a deficit appears
-    // — the accessed bit is cleared on one pass and read on the next — and
-    // the deficit of these touches comes late: 409 frames free against a
-    // target of 614 at the last window, in three of eight runs of the
-    // aarch64 gate under TCG beside another guest, where the counters were
-    // read before the pager's second pass and nothing had gone out as a
-    // block.  (Until 2026-12-03 the page tables of the 48 children above
-    // never came back, and their frames made the pressure a window early.)
-    // The pressure is this program's own: the reading waits for the
-    // pager's, within a bound, as Step 3's attempts are bounded.
+    // Pressure may start in the last window. Give the pager two passes:
+    // one to clear the accessed bit and one to select a block for eviction.
     let deadline = nsec() + 3_000_000_000;
     while read_blocks_counters().is_none_or(|c| c.block_out <= c0.block_out) {
         if nsec() > deadline {
@@ -763,14 +743,9 @@ pub extern "C" fn main(argc: usize, argv: *const *const u8) -> ! {
         cs.promotions - c0.promotions,
     );
 
-    // Step 3 (Task 6): a whole-window segfree on w1 does NOT demote; a
-    // 1-page segfree on w0 DOES demote it in place.  The pager runs under
-    // this guest's pressure and may page window 0 out between two of these
-    // calls (once in 120 runs of the gate it took the window between the
-    // touch and the partial segfree, which then met no block and demoted
-    // nothing): so w0 is made a resident block again before each attempt —
-    // pages 0..64 rewritten, 64 first touches where they were gone — and
-    // an attempt whose segfree met no block is repeated.
+    // Whole-window segfree must not demote; a partial free must. The pager
+    // can evict w0 between the touch and the partial free, so restore its
+    // resident block before each attempt and retry if no block was found.
     let mut demoted = false;
     for _ in 0..8 {
         for p in 0..=64usize {
@@ -828,17 +803,9 @@ pub extern "C" fn main(argc: usize, argv: *const *const u8) -> ! {
     }
     let _ = writeln!(out, "bigblock: demote ok (demotions=1)");
 
-    // Step 5 (MEM-24): one `memory` page alone in a 2 MiB window of its
-    // own costs its page and a table page (and the window's upper tables,
-    // which stay); its segdetach returns the page AND the table.  Only
-    // this moves the used count between the readings — unless the pager
-    // does: it runs under this guest's pressure, and under a loaded host
-    // it freed frames between two readings in five runs of about a hundred
-    // and sixty under three guests beside (`one page took 0 frames, not 2
-    // to 4 (3488 2980)`: a block's; `segdetach returned 1 frames`), each
-    // a pass at the step's own moment.  So an attempt whose counts are off
-    // is made again, up to eight times, as Step 3's attempts are; the
-    // readings of each are kept.
+    // Detaching the only page in a 2 MiB window should return its frame
+    // and the leaf table, leaving upper tables in place. Retry because
+    // unrelated pager activity can change the global counts between reads.
     const TABLE_VA: usize = 0x6000_0000;
     let mut table_ok = false;
     let (mut touch, mut back) = (0usize, 0usize);

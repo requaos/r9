@@ -4,7 +4,7 @@
 //!
 //! The core (`lib.rs`, `interp.rs`) owns the language — the parser, the
 //! words, the redirection stack and the process shapes as [`Child`]
-//! descriptions — and 11-11's modules own the builtins, the raw `/env`
+//! descriptions — along with the builtins, the raw `/env`
 //! store, the traps and the startup.  This file owns the process, and it
 //! is small on purpose:
 //!
@@ -12,17 +12,16 @@
 //!   `ManuallyDrop`, so a descriptor the shell holds stays open as it
 //!   should (the shell's table is the kernel's);
 //! - a child through `std::os::r9::fork`, never `Command::spawn`
-//!   (Pitfall 2: the std's spawn closes descriptors 3..32 and forks with
+//!   (the std's spawn closes descriptors 3..32 and forks with
 //!   `RFNOTEG`, both of which a shell cannot have);
 //! - an exec through `CommandExt::exec`, which never sweeps or re-groups;
 //! - a wait through `std::os::r9::wait` — every child is this program's
-//!   fork, so `await(2)` answers it and no `Child` waiter is in the way
-//!   (Pitfall 17);
+//!   fork, so no `Child` waiter competes for `await(2)`;
 //! - the variables of `/env` as raw files (`env.rs`), never `std::env`'s
-//!   variables (Pitfall 3: the std's environment turns a NUL list into
+//!   variables (the std's environment turns a NUL list into
 //!   one space-joined word); and
 //! - the command stream one byte at a time through `read(2)`, never a
-//!   buffered reader (Pitfall 4: a buffer reads past the command the
+//!   buffered reader (a buffer reads past the command the
 //!   parser has not seen, and a later open of `#d/0` begins where the
 //!   kernel stands).
 //!
@@ -35,8 +34,7 @@
 //! the kernel's dup, not a lookalike.
 //!
 //! `fd2path(2)` is no public seam either; `Isatty` falls back to
-//! `std::io::IsTerminal` through `Sys::is_terminal` (11-11's recorded
-//! choice; no new std overlay seam).
+//! `std::io::IsTerminal` through `Sys::is_terminal`.
 
 #[cfg(not(target_os = "r9"))]
 fn main() {

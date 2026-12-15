@@ -768,6 +768,7 @@ struct SearchCriteria {
     draft: Option<bool>,
     headers: Vec<(String, String)>,
     body: Vec<String>,
+    // Parsed but not applied by `search_matches`; UID SEARCH only changes result numbering.
     uids: Option<String>,
 }
 

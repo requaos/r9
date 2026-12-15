@@ -1,8 +1,6 @@
-//! `segtest` — the segattach family's leg (plan 09-05, STD-K03), a RAW
-//! program: no `std`, its own `_start`, and its syscalls from the
-//! overlay's floor (`raw.rs`, included by path).  A std thread's stacks
-//! will be attached segments with a read-only guard page at the foot, so
-//! the leg is what a thread will do:
+//! `segtest` exercises `segattach` without `std`, using its own `_start`
+//! and the overlay's `raw.rs`. It models a thread stack as an attached
+//! segment with a read-only guard page at the foot:
 //!
 //! - a stack — a `memory` segment the kernel places (`va` 0) — with a
 //!   one-page `SG_RONLY` segment attached at its foot: the guard reads,
@@ -27,8 +25,7 @@
 //!   segtest: refusals: bad arg in system call | segments overlap | bad arg in system call
 //!   segtest: detached
 //!
-//! The floor is x86_64's alone until plan 09-14 (the entry below is the
-//! overlay's `rt.rs` without the runtime).
+//! The x86_64 entry below mirrors the overlay's `rt.rs` without the runtime.
 
 #![no_std]
 #![no_main]
@@ -113,14 +110,12 @@ fn errstr(buf: &mut [u8; raw::ERRMAX]) -> &str {
     unsafe { core::str::from_utf8_unchecked(&buf[..n]) }
 }
 
-/// The C `main` `_start` calls: the program's whole run.
 #[unsafe(no_mangle)]
 extern "C" fn main(_argc: i32, _argv: *const *const u8) {
     let mut out = Out::new();
 
-    // A thread's stack, as the kernel will be asked for it: the kernel
-    // places the writable stack (va 0: the first hole below the process's
-    // own), and the guard is asked for by address, the page below it.
+    // Let the kernel place the writable stack, then request the page
+    // immediately below it as a read-only guard.
     let got = raw::segattach(0, b"memory\0", 0, 4 * PAGE);
     if got == -1 {
         let mut why = [0u8; raw::ERRMAX];

@@ -1,5 +1,5 @@
 //! r9's own interface to Plan 9: the name space, a service posted, the
-//! fork, and `std::fs`'s Plan 9 additions (plan 09-19).
+//! fork, and `std::fs`'s Plan 9 additions.
 //!
 //! `std` has no portable shape for what a Plan 9 program does first — it
 //! binds a device, posts a service, mounts a file server, forks a server
@@ -18,7 +18,7 @@
 //!     conversation by it — and the call speaks to the server (a version
 //!     if the conversation has none, then an attach), so it answers when
 //!     the server does, in the server's words.  An authentication
-//!     descriptor is refused this era.
+//!     descriptor is unsupported.
 //!   * [`rfork_self`] is `rfork(2)` on the caller alone.  [`Rfork`] has
 //!     no `RFPROC`, so no process is forked and the call returns once:
 //!     the caller's descriptor table, name space, environment group,
@@ -47,15 +47,10 @@
 //!     handler — `notify(2)` and `noted(2)` — consulted after the std's
 //!     own wake note and asked to go on or take the note's default.
 //!
-//! The same policy as the rest of the overlay (Phase 9's D-08, D-22): no
-//! body here holds an unsafe operation.  This file declares `fork`'s
-//! `unsafe fn` signature — what the caller vouches for is all it is — so
-//! it cannot say `#![forbid(unsafe_code)]`, which rejects a declaration
-//! as well: `std/src/os/r9` is one of the overlay's signature directories.
-//! It says `#![deny(unsafe_op_in_unsafe_fn)]`, by which rustc fails the
-//! build on an operation in `fork`'s body, and no other `unsafe` construct
-//! stands under the directory, by `xtask`'s `overlay_lints`.  The work of
-//! the fork is the floor's (`sys::rt`).
+//! `fork` needs an `unsafe fn` signature for its caller obligations;
+//! `forbid(unsafe_code)` would reject the declaration. The actual unsafe
+//! operations belong in `sys::rt`. `deny(unsafe_op_in_unsafe_fn)` and
+//! xtask's `overlay_lints` enforce that boundary.
 //!
 //! The example `srvtest` is every call's use: it is the std gate's leg.
 
@@ -75,8 +70,7 @@ pub mod process;
 
 use fs::OpenOptionsExt;
 
-// The wait message's parser, the process backend's own file (plan 09-11),
-// read here by path: `await(2)`'s record is the same for both.
+// Both `wait` and the process backend parse the same `await(2)` record.
 #[path = "../../sys/process/r9/waitmsg.rs"]
 mod waitmsg;
 
@@ -274,13 +268,9 @@ pub fn bind(name: &Path, old: &Path, flags: MountFlags) -> io::Result<()> {
     })
 }
 
-/// `unmount(2)`: what `name` bound or mounted at `old` goes; a `name` of
-/// `None` takes everything at `old`.
-///
-/// The kernel matches a binding by the channel the name resolves to, so a
-/// bound device or file leaves by its name.  What is mounted is the
-/// kernel's own channel to a file server — kept by the conversation the
-/// descriptor names, not by a name — and leaves by `None`.
+/// `unmount(2)` removes one binding or mount at `old`, or the whole mount
+/// point for `None`. Name a binding by its source path and a posted 9P
+/// service by the path that opens its server connection (e.g. `/srv/ramfs`).
 #[stable(feature = "r9_ext", since = "1.95.0")]
 pub fn unmount(name: Option<&Path>, old: &Path) -> io::Result<()> {
     named(old, &|old| match name {
@@ -292,12 +282,10 @@ pub fn unmount(name: Option<&Path>, old: &Path) -> io::Result<()> {
 /// `mount(2)`: the 9P conversation at `fd` mounted at `old` under
 /// `flags`, the file server's `aname` attached.
 ///
-/// The descriptor stays open, and the kernel keeps the conversation by
-/// it.  `afd` names an authentication descriptor: the kernel refuses one
-/// this era (Phase 6), in its words.  The call is the file server's to
-/// answer — a version negotiated if the conversation has none, then an
-/// attach — so it blocks until the server replies, and it fails in the
-/// server's words.  What is mounted leaves by [`unmount`] with no name.
+/// The descriptor stays open. The kernel rejects an authentication fd
+/// (`afd`), negotiates a version if needed and waits for the server's
+/// attach reply. Use [`unmount`] with the posted service path to remove
+/// this mount, or `None` to remove the entire mount point.
 ///
 /// `aname` travels as bytes: a file server's attach name is the server's
 /// own word, and an rc or a mount argument that is not UTF-8 reaches the

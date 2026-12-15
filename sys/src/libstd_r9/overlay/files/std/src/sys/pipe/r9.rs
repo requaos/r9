@@ -1,4 +1,4 @@
-//! `std::sys::pipe` for r9: a pipe is two descriptors (plan 09-11, STD-05),
+//! `std::sys::pipe` for r9: a pipe is two descriptors,
 //! made by `pipe(2)` and closed when their ends are dropped.
 //!
 //! r9's pipe is Plan 9's (`port/src/devpipe.rs`, 9k's devpipe): one object
@@ -106,7 +106,7 @@ impl Drop for Pipe {
     }
 }
 
-// The descriptor as `std::os::fd` has it (plan 09-19), as `sys::fs`'s File
+// The descriptor as `std::os::fd` has it, as `sys::fs`'s File
 // has it: a number the end keeps and closes, adopted and lent by the floor.
 impl AsFd for Pipe {
     #[inline]

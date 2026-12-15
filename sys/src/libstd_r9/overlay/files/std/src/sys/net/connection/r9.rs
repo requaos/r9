@@ -1,5 +1,4 @@
-//! `std::sys::net` for r9: TCP and UDP over the kernel's conversations
-//! (plan 09-12, STD-03).
+//! `std::sys::net` for r9: TCP and UDP over the kernel's conversations.
 //!
 //! # Where the kernel's network is
 //!
@@ -118,7 +117,7 @@ impl Tree {
     }
 }
 
-/// The most a name of the tree is: `#I0/udp/15/listen` and its NUL.
+/// Space for a two-digit conversation number and the trailing NUL, e.g. `#I0/tcp/63/listen`.
 const NAME_MAX: usize = 24;
 
 /// A name of the tree, NUL-terminated as `raw::open` takes it.
@@ -127,8 +126,8 @@ struct Name {
     len: usize,
 }
 
-/// `<tree>/<protocol>/[<conv>/]<file>`, NUL-terminated.  A conversation
-/// number is below 16 (`devip/conv.rs`: `NCONV`).
+/// `<tree>/<protocol>/[<conv>/]<file>`, NUL-terminated. `devip` numbers
+/// conversations from 0 to 63 (`NCONV` in `devip/conv.rs`).
 fn name(tree: Tree, protocol: Protocol, conv: Option<usize>, file: &[u8]) -> Name {
     fn put(out: &mut Name, bytes: &[u8]) {
         out.bytes[out.len..out.len + bytes.len()].copy_from_slice(bytes);
@@ -978,7 +977,7 @@ impl Drop for UdpSocket {
     }
 }
 
-// A socket's descriptor as `std::os::fd` has it (plan 09-19): the
+// A socket's descriptor as `std::os::fd` has it: the
 // conversation's data file for a stream and a UDP socket, its ctl for a
 // listener — borrowed and raw, and no more.  A conversation keeps more than
 // its descriptor (the number, the tree, the addresses), so the conversions

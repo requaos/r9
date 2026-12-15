@@ -1,6 +1,4 @@
-//! r9's syscall wire form, raw — the overlay's floor for the kernel, on
-//! both architectures the std builds for (x86_64 since plan 09-01,
-//! aarch64 since plan 09-14).
+//! Raw r9 syscall ABI for x86_64 and aarch64.
 //!
 //! The contracts r9's kernel freezes (x86_64/src/syscall.rs and
 //! aarch64/src/syscall.rs; Harvey amd64/ABI.md and arm64/ABI.md, "Wire
@@ -23,21 +21,19 @@
 //! is the call without `RFPROC`, and returns once); `exec`, which
 //! takes an array of pointers the kernel reads in this process's memory;
 //! and `segdetach` and `segfree`, which take mappings and their contents
-//! away (Phase 9's D-08: the floor modules are `raw`, `rt` and the
-//! allocator's).
+//! away.
 //!
 //! The kernel masks int-width arguments to 32 bits itself; a count wider
 //! than that would be truncated, so the wrappers refuse it.
 //!
-//! Two things in here name no syscall: the clocks (plan 09-10) — the
+//! Two things in here name no syscall: the clocks — the
 //! processor's counter and the rate the kernel writes in the Tos — which
 //! are the floor's because they are what the kernel hands the process,
 //! read at addresses and instructions only a floor should name.
 //!
-//! A floor built ahead of the plans that call it: a wrapper std does not
-//! call yet is dead code to rustc here (and called by a raw program that
-//! includes this file by path), so the module allows it; every `unsafe`
-//! is under its `SAFETY:` comment, as `xtask`'s `overlay_lints` checks.
+//! Some wrappers are used only by `no_std` programs that include this
+//! file by path, so they appear unused in `std`. The `overlay_lints` check
+//! in xtask verifies `SAFETY:` comments in this file.
 
 #![allow(dead_code)]
 
@@ -58,20 +54,15 @@ mod nr {
     pub const AWAIT: usize = 47;
     pub const PREAD: usize = 50;
     pub const PWRITE: usize = 51;
-    // The file system's (plan 09-07, STD-02): the name space, descriptors
-    // and the stat(5) record.
     pub const CHDIR: usize = 3;
     pub const DUP: usize = 5;
     pub const CREATE: usize = 22;
     pub const FD2PATH: usize = 23;
     pub const REMOVE: usize = 25;
-    // The thread backend's (plan 09-08, STD-04): a sleep, and the
-    // rendezvous — a join's own until plan 09-13 (a join waits on `#p`'s
-    // `waitstop` since), the sync backend's parking since plan 09-09.
+    // Untimed parks use rendezvous; joins use `waitstop` on `#p`.
     pub const SLEEP: usize = 17;
     pub const RENDEZVOUS: usize = 34;
-    // The sync backend's (plan 09-09, STD-04): a timed park is woken by a
-    // note, and a note is answered through these two.
+    // A timed park wakes on a note.
     pub const NOTIFY: usize = 28;
     pub const NOTED: usize = 29;
     pub const SEEK: usize = 39;
@@ -79,13 +70,9 @@ mod nr {
     pub const FSTAT: usize = 43;
     pub const WSTAT: usize = 44;
     pub const FWSTAT: usize = 45;
-    // The processes', the pipes' and the environment's (plan 09-11,
-    // STD-05): the image replaced, and a pipe's two descriptors.
     pub const EXEC: usize = 7;
     pub const PIPE: usize = 21;
-    // The name space's (plan 09-19, STD-02): a bind, an unmount and a
-    // mount — the mount's five arguments in the kernel's order (fd, afd,
-    // the point, the flag, the attach name).
+    // Mount argument order: fd, afd, mount point, flags, attach name.
     pub const BIND: usize = 2;
     pub const UNMOUNT: usize = 35;
     pub const MOUNT: usize = 46;
@@ -146,11 +133,11 @@ pub const RFPROC: usize = 1 << 4;
 pub const RFMEM: usize = 1 << 5;
 /// `rfork(2)`: the child posts no wait record to the parent.
 pub const RFNOWAIT: usize = 1 << 6;
-/// `rfork(2)`, r9's own (plan 06-07, D-10): the process refuses every
+/// r9 `rfork(2)` flag: the process refuses every
 /// channel backed by the cleartext legacy gateway — walk, open, bind and
 /// mount answer `permission denied`.
 pub const RFNOLEGACY: usize = 1 << 18;
-/// `rfork(2)`, r9's own (plan 09-16): with `RFPROC | RFMEM` the child is a
+/// r9 `rfork(2)` flag: with `RFPROC | RFMEM` the child is a
 /// thread of the parent's address space — the parent's stack pages are
 /// the child's (x86_64's Tos page excepted, and the attached segment the
 /// parent runs on shared from then on), and the child starts on the stack
@@ -182,7 +169,7 @@ pub const RFCFDG: usize = 1 << 12;
 pub const NCONT: usize = 0;
 /// `noted(2)`: the note's default action — the process ends with it.
 pub const NDFLT: usize = 1;
-/// The note a timed park's waker posts to the waiter (plan 09-09): the one
+/// The note a timed park's waker posts to the waiter: the one
 /// `note_handler` answers `NCONT`.
 pub const WAKE_NOTE: &[u8] = b"r9std: wake";
 
@@ -547,7 +534,7 @@ pub unsafe fn rfork(flag: usize) -> isize {
     unsafe { sys1(nr::RFORK, flag) }
 }
 
-/// `rfork(2)` for a thread (r9's `RFSTACK`, plan 09-16): the trap with the
+/// `rfork(2)` for a thread (r9's `RFSTACK`): the trap with the
 /// flag and the stack pointer the child starts on — on the stack after the
 /// return address, where the kernel reads its arguments — and, in two
 /// registers the kernel hands the child as they stood at the call, the
@@ -651,7 +638,7 @@ pub fn await_child(buf: &mut [u8]) -> isize {
     unsafe { sys2(nr::AWAIT, buf.as_mut_ptr() as usize, n) }
 }
 
-// Processes, pipes and the environment (plan 09-11, STD-05).
+// Processes, pipes and the environment.
 
 /// `exec(2)`: this process becomes `path`, run with `argv` — a NULL-terminated
 /// array of pointers, each to a NUL-terminated string: a real argv, as the
@@ -701,9 +688,7 @@ pub fn rendezvous(tag: usize, value: usize) -> usize {
     unsafe { sys2(nr::RENDEZVOUS, tag, value) as usize }
 }
 
-// Notes: the sync backend's timed park is woken by a note (plan 09-09),
-// and a program installs its own handler through the same seam (plan
-// 11-01, `os::r9::note::on_note`).
+// Timed parks and `os::r9::note::on_note` share the note handler.
 
 /// The program's note handler, as a fn pointer (0: none): the one
 /// `set_note_handler` stores, read by `note_taken`.  A fn pointer has no
@@ -825,9 +810,8 @@ extern "C" fn note_taken(note: *const u8) -> ! {
     unreachable!("noted(NCONT) resumes the interrupted code and does not return")
 }
 
-// The clocks (plan 09-10, STD-06; aarch64's the plan 09-14): the
-// processor's counter for `Instant`, at the rate the kernel publishes in
-// the Tos — x86_64's TSC, aarch64's CNTVCT_EL0.
+// `Instant` uses the TSC on x86_64 and CNTVCT_EL0 on aarch64, at the
+// frequency the kernel publishes in the Tos.
 
 /// The top of the user stack, the kernel's own (`USTACKTOP`,
 /// `x86_64/src/exec.rs`): exclusive, so the stack's top page is the one
@@ -835,11 +819,8 @@ extern "C" fn note_taken(note: *const u8) -> ! {
 #[cfg(target_arch = "x86_64")]
 const USTACKTOP: usize = 0x0000_7fff_ffff_f000;
 
-/// aarch64's `USTACKTOP` (`aarch64/src/exec.rs`).  Its Tos page is the
-/// top page and the seed page is just below it (plan 09-14: the stack
-/// grows down from the seed block, so the Tos must lie above it — until
-/// the plan the Tos page was the one below the seed, inside the stack's
-/// growth window).
+/// aarch64's `USTACKTOP` (`aarch64/src/exec.rs`). The Tos page sits above
+/// the seed page, outside the stack's downward growth path.
 #[cfg(target_arch = "aarch64")]
 const USTACKTOP: usize = 0x0000_8000_0000_0000;
 
@@ -862,7 +843,7 @@ pub fn rdtsc() -> u64 {
 
 /// aarch64's counter: CNTVCT_EL0, the virtual count at `CNTFRQ_EL0`'s
 /// rate.  EL0 may read it because the kernel clears CNTKCTL_EL1's traps
-/// at bring-up (`platform/virt/timer.rs`, plan 09-14); the read touches
+/// at bring-up (`platform/virt/timer.rs`); the read touches
 /// no memory and changes nothing.
 #[cfg(target_arch = "aarch64")]
 pub fn rdtsc() -> u64 {
@@ -1052,7 +1033,7 @@ pub fn fwstat(fd: usize, stat: &[u8]) -> isize {
     unsafe { sys3(nr::FWSTAT, fd, stat.as_ptr() as usize, size(stat)) }
 }
 
-// The name space's (plan 09-19, STD-02).
+// Namespace operations.
 
 /// `bind(2)`: `src` — a file, a directory or a device — bound over `old`
 /// under `flag`; 0, or -1 with `errstr` set.  The kernel validates the
@@ -1064,11 +1045,9 @@ pub fn bind(src: &[u8], old: &[u8], flag: usize) -> isize {
     unsafe { sys3(nr::BIND, name(src).as_ptr() as usize, name(old).as_ptr() as usize, flag) }
 }
 
-/// `unmount(2)`: what `src` mounted or bound at `old` goes; a `src` of
-/// `None` takes everything at the mount point.  0, or -1 with `errstr`
-/// set.  The kernel opens the source to match it by the channel it
-/// resolves to — so a 9P mount, kept by its file server's conversation,
-/// is taken by `None` alone (`Pgrp::unmount`).
+/// `unmount(2)` matches `src` by channel identity or, for a posted 9P
+/// service, by the session its path opens. `None` removes the whole mount
+/// point at `old`. Returns 0, or -1 with `errstr` set.
 pub fn unmount(src: Option<&[u8]>, old: &[u8]) -> isize {
     let src = src.map_or(0, |src| name(src).as_ptr() as usize);
     // SAFETY: UNMOUNT takes two arguments: the mounted source — a name in

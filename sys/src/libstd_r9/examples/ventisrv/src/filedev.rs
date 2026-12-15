@@ -5,7 +5,7 @@
 //! `&self`; `std::fs::File`'s `Read`/`Write`/`Seek` for `&File` keep the
 //! handle uncopied.  The server is single-conversation, so two transfers
 //! never interleave.  `flush` is `sync_all`; a file has no DISCARD, so
-//! `trim` answers [`DevError::Unsupported`] and GC reports it (13-06).
+//! `trim` answers [`DevError::Unsupported`] and GC reports it.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};

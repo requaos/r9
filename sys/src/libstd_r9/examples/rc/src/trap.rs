@@ -1,11 +1,11 @@
 //! `trap.c` and `notifyf`: the note handler and `dotrap`.
 //!
-//! The split is Harvey's and it is a safety rule (T-11-34): the handler
+//! The split is a safety rule: the handler
 //! runs on the interrupted stack, so it records — a fixed byte buffer, a
 //! sequence, per-signal counters, all atomics — and answers `Continue`
 //! for every note; the interpreter calls [`dotrap`] after each statement
 //! to act.  The donor's handler answers `NDFLT` for an unknown note and
-//! prints there; this one cannot (11-01's contract), so `dotrap` prints
+//! prints there; this one cannot perform I/O, so `dotrap` prints
 //! the donor's `rc: note: NOTE` and exits with the note as the status one
 //! loop later.  That is the recorded deviation: the answer, not the
 //! status.

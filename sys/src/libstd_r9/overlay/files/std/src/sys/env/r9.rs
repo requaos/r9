@@ -1,5 +1,4 @@
-//! `std::sys::env` for r9: the environment is `/env`, one file a variable
-//! (plan 09-11, STD-05).
+//! `std::sys::env` for r9: one file per variable in `/env`.
 //!
 //! Plan 9 keeps a variable as a file in the environment device (`#e`,
 //! bound at `/env` by the boot): its name is the file's, its value the

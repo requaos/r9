@@ -1,7 +1,6 @@
 //! Sealed target-page staging: overwrite coalescing and retiring-key drains.
 //!
-//! This is the userspace mirror of `ds/src/aead_pager.rs`'s `AeadStageTable`
-//! (Phase 6 `06-14`) with the same contract:
+//! This userspace stager shares the contract of `ds::aead_pager::AeadStageTable`:
 //!
 //! * installing a newer round's page for a `vpage` returns the superseded
 //!   frame and scrubs it *without decrypting* the old ciphertext;
@@ -496,7 +495,7 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------------
-// The live `ds::aead_pager` adapter (plan 06-14)
+// The live `ds::aead_pager` adapter
 // ---------------------------------------------------------------------------
 
 /// The number of sealed pages one migrated target can stage at once.

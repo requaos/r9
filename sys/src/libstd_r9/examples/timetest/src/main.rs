@@ -1,6 +1,4 @@
-//! `timetest` — `std::time` on the TSC and `#c/bintime` (plan 09-10,
-//! STD-06), the std gate's time leg: the std's two clocks, and the
-//! kernel's three writes to the file that is one of them.
+//! `timetest` checks both `std::time` clocks and the three `#c/bintime` commands.
 //!
 //! Every check is a step in one sequence and names itself:
 //! `timetest: ok <name>`.  The first failure ends the program —
@@ -23,8 +21,7 @@
 //!   * what a clock makes work: a channel's `recv_timeout` ends by its
 //!     deadline and is answered by a value before it, and
 //!     `park_timeout` returns;
-//!   * `#c/bintime`'s writes — the kernel's half of the plan (the owner's
-//!     D-12 and D-15; cons(3)), the hostowner's: opened for reading and
+//!   * the hostowner's `#c/bintime` writes (cons(3)): opened for reading and
 //!     writing, a set moves the clock, a trim brings it back evenly over
 //!     its period, the clock's rate is the file's to change and to put
 //!     back; what is no command is refused with the donor's words.  The

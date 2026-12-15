@@ -1,11 +1,5 @@
-//! `cat` — Plan 9's catenate in Rust for r9: the thin shell over its core
-//! (`lib.rs`, which copies and holds the pins the host runs).  Here only
-//! the process's own is read: the arguments as bytes (never `args()`,
-//! which a name that is not UTF-8 would panic on), the standard input, the
-//! files and the two output streams, handed to `cat::run`; the files come
-//! through the one [`cat::Files`], since the core opens nothing of its
-//! own.  The donor's status is its message, so the shell flushes and hands
-//! it to `std::os::r9::exit` (Phase 11's D-03 seam).
+//! `cat` supplies real streams and [`cat::Files`] to `cat::run`. `args_os`
+//! preserves non-UTF-8 paths; `std::os::r9::exit` preserves the status message.
 
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};

@@ -1,6 +1,6 @@
 //! `plan9.c`'s `Builtin[]` and `simple.c`'s builtins: `cd`, `whatis`,
 //! `eval`, `exec`, `exit`, `shift`, `wait`, `.`, `finit`, `flag` and
-//! `rfork`, installed as 11-10's [`BuiltinHook`](crate::interp::BuiltinHook).
+//! `rfork`, installed as a [`BuiltinHook`](crate::interp::BuiltinHook).
 //!
 //! The donor splits the eleven across two files: `simple.c` has the ones
 //! that act on the interpreter's own state (`exec`, `wait`), `plan9.c`

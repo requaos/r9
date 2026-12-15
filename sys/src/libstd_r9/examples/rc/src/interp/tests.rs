@@ -442,7 +442,7 @@ fn words_of(script: &str) -> Vec<Vec<u8>> {
     }
 }
 
-// ----- the statement engine (11-10, task 1) -----
+// Statement execution
 
 #[test]
 fn a_sequence_runs_in_order() {
@@ -795,7 +795,7 @@ fn the_exit_status_is_the_last_one() {
     assert_eq!(status.as_deref(), Some(&b"no match"[..]));
 }
 
-// ----- the process shapes (11-10, task 2) -----
+// Process creation
 
 #[test]
 fn redirections_apply_in_source_order() {

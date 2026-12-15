@@ -4,7 +4,7 @@
 
 use std::fmt::Write as _;
 
-/// The root qid path.
+/// The qid path of `/mnt/cpu/clone`.
 pub const QCLONE: u64 = 1;
 /// The status qid path.
 pub const QSTATUS: u64 = 2;

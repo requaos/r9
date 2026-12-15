@@ -343,7 +343,8 @@ pub fn cmd_snoopy(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Writ
     0
 }
 
-/// A pcap file's frames, or one raw packet when the magic is absent.
+/// Read frame lengths in the byte order indicated by the pcap magic.
+/// Treat input without a recognized global header as one raw packet.
 pub fn pcap_frames(bytes: &[u8]) -> Vec<Vec<u8>> {
     if bytes.len() >= 24 && (&bytes[..4] == b"\xd4\xc3\xb2\xa1" || &bytes[..4] == b"\xa1\xb2\xc3\xd4") {
         let is_be = &bytes[..4] == b"\xa1\xb2\xc3\xd4";

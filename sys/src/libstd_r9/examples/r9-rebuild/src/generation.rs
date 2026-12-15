@@ -558,9 +558,7 @@ pub fn compile_units(
     })
 }
 
-/// Rejects empty or duplicate unit IDs.  `compile_units` checks this again
-/// after its deterministic sort so the invariant is explicit at the bundle
-/// boundary.
+/// A compiled bundle must have unique, nonempty unit IDs.
 pub fn validate_unit_ids(units: &[UnitSpec]) -> Result<(), GenerationError> {
     let mut ids = BTreeSet::new();
     for unit in units {
@@ -1172,8 +1170,8 @@ impl BootEntry {
     }
 }
 
-/// Synthesizes the `9fat/plan9.ini` rollback menu: newest `max_generations`
-/// entries, the default first, each with its own boot stanza.
+/// Build the `9fat/plan9.ini` rollback menu newest first. Keep the requested
+/// default even outside the limit, or default to the newest entry if absent.
 pub fn synthesize_plan9_ini(
     entries: &[BootEntry],
     default_gen: u32,

@@ -1,5 +1,4 @@
-//! `nettest` — `std::net` over the kernel's `/net` conversations (plan
-//! 09-12, STD-03), the std gate's network leg.
+//! `nettest` exercises `std::net` over the kernel's `/net` conversations.
 //!
 //! Every check is a step in one sequence and names itself:
 //! `nettest: ok <name>`.  The first failure ends the program —
