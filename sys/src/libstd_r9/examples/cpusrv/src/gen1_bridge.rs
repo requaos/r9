@@ -75,6 +75,7 @@ pub struct Gen1Cutover {
 impl Drop for Gen1Cutover {
     fn drop(&mut self) {
         self.s_role_flip.fill(0);
+        core::hint::black_box(&self.s_role_flip);
     }
 }
 
@@ -234,7 +235,11 @@ pub fn repack_r9term_reply_for_local_pipe(
             decrypted_body[2],
             decrypted_body[3],
         ]) as usize;
-        &decrypted_body[..(4 + count).min(decrypted_body.len())]
+        let end = 4usize
+            .checked_add(count)
+            .filter(|&end| end <= decrypted_body.len())
+            .ok_or(BridgeError::Protocol("Rread count exceeds body"))?;
+        &decrypted_body[..end]
     } else {
         decrypted_body
     };
@@ -433,8 +438,10 @@ impl<P: TermPipeBridge> Gen1TermBridge<P> {
             )?
         };
         self.pipe.write_plain_frame(&reply)?;
-        self.tx_frames += 1;
-        self.rx_frames += 1;
+        tx.fill(0);
+        core::hint::black_box(&tx);
+        self.tx_frames = self.tx_frames.saturating_add(1);
+        self.rx_frames = self.rx_frames.saturating_add(1);
         if self.mux.needs_rekey() {
             self.fail("kill");
             return Err(BridgeError::RekeyRequired);
@@ -460,6 +467,16 @@ impl<P: TermPipeBridge> Gen1TermBridge<P> {
         self.mux.zeroize_all();
         self.closed = true;
         post_child_proc_note(self.child_pid, note);
+    }
+}
+
+impl<P: TermPipeBridge> Drop for Gen1TermBridge<P> {
+    fn drop(&mut self) {
+        self.mux.zeroize_all();
+        self.expected_term_cap.fill(0);
+        self.cap.cap_token.fill(0);
+        core::hint::black_box(&self.expected_term_cap);
+        core::hint::black_box(&self.cap.cap_token);
     }
 }
 
@@ -543,6 +560,14 @@ mod tests {
         let frame = repack_r9term_reply_for_local_pipe(117, 9, true, &body).unwrap();
         assert_eq!(u32::from_le_bytes(frame[0..4].try_into().unwrap()) as usize, 7 + 4 + 8);
         assert_eq!(frame[7..11], 8u32.to_le_bytes());
+
+        // Malformed Rread with count larger than decrypted body must fail closed.
+        let mut bad = vec![0u8; 12];
+        bad[0..4].copy_from_slice(&100u32.to_le_bytes());
+        assert_eq!(
+            repack_r9term_reply_for_local_pipe(117, 9, true, &bad),
+            Err(BridgeError::Protocol("Rread count exceeds body"))
+        );
     }
 
     #[test]

@@ -2,9 +2,14 @@
 
 #![forbid(unsafe_code)]
 
-use r9_9p::{DMDIR, Fid, Handler, ORDWR, Qid, Result, Stat};
+use std::fs::File;
+use std::io::Read as _;
 
-use crate::cpu_vfs::{CpuSession, CpuVfs, QCLONE, QSESSION, QSTATUS};
+use r9_9p::{DMDIR, Fid, Handler, OWRITE, Qid, Result, Stat};
+
+use crate::cpu_vfs::{CpuSession, CpuVfs, QCLONE, QSTATUS};
+
+const QSESSION_DIR: u64 = 0x1_0000_0000;
 
 /// A node in `/mnt/cpu`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -49,17 +54,12 @@ impl CpuNode {
 pub struct CpuHandler {
     vfs: CpuVfs,
     replies: std::collections::HashMap<u64, String>,
-    nonce_counter: u64,
 }
 
 impl CpuHandler {
     /// A namespace at `epoch`.
     pub fn new(epoch: u16) -> Self {
-        Self {
-            vfs: CpuVfs::new(epoch),
-            replies: std::collections::HashMap::new(),
-            nonce_counter: 1,
-        }
+        Self { vfs: CpuVfs::new(epoch), replies: std::collections::HashMap::new() }
     }
 
     /// The state machine behind the handler.
@@ -72,11 +72,19 @@ impl CpuHandler {
             CpuNode::Root => 1,
             CpuNode::Clone => QCLONE,
             CpuNode::Status => QSTATUS,
-            CpuNode::SessionDir(sid) => QSESSION + sid * 3,
+            CpuNode::SessionDir(sid) => QSESSION_DIR.wrapping_add(*sid),
             CpuNode::SessionCtl(sid) => CpuVfs::session_path(*sid, false),
             CpuNode::SessionNote(sid) => CpuVfs::session_path(*sid, true),
         };
         if node.is_dir() { Qid::new(Qid::QTDIR, 1, path) } else { Qid::new(Qid::QTFILE, 1, path) }
+    }
+
+    fn check_session_owner(&self, sid: u64, fid: &Fid<CpuNode>) -> Result<()> {
+        let session = self.vfs.session(sid).ok_or_else(|| "no such session".to_string())?;
+        if fid.uid != session.uname.as_bytes() {
+            return Err("permission denied".into());
+        }
+        Ok(())
     }
 
     fn stat_node(&self, node: &CpuNode) -> Result<Stat> {
@@ -150,7 +158,10 @@ impl Handler for CpuHandler {
         "cpusrv"
     }
 
-    fn attach(&mut self, fid: &mut Fid<CpuNode>, _uname: &[u8], _aname: &[u8]) -> Result<Qid> {
+    fn attach(&mut self, fid: &mut Fid<CpuNode>, uname: &[u8], _aname: &[u8]) -> Result<Qid> {
+        if fid.uid.is_empty() {
+            fid.uid = uname.to_vec();
+        }
         fid.aux = Some(CpuNode::Root);
         Ok(self.qid(&CpuNode::Root))
     }
@@ -165,9 +176,7 @@ impl Handler for CpuHandler {
         let name = std::str::from_utf8(name).map_err(|_| "non-UTF8 name".to_string())?;
         let to = if name == ".." {
             match from {
-                CpuNode::SessionDir(_) | CpuNode::SessionCtl(_) | CpuNode::SessionNote(_) => {
-                    CpuNode::Root
-                }
+                CpuNode::SessionCtl(sid) | CpuNode::SessionNote(sid) => CpuNode::SessionDir(sid),
                 _ => CpuNode::Root,
             }
         } else {
@@ -189,15 +198,29 @@ impl Handler for CpuHandler {
             let uname = std::str::from_utf8(&fid.uid).unwrap_or("unknown");
             let uid = uname.parse::<u32>().unwrap_or(0);
             let mut nonce = [0u8; 16];
-            nonce[..8].copy_from_slice(&self.nonce_counter.to_le_bytes());
-            self.nonce_counter += 1;
+            let mut file = File::open("/dev/random").map_err(|_| "random unavailable".to_string())?;
+            file.read_exact(&mut nonce).map_err(|_| "random unavailable".to_string())?;
             let sid = self.vfs.open_clone(uid, uname, [0u8; 16], now_unix(), nonce);
             fid.aux = Some(CpuNode::SessionCtl(sid));
             let qid = self.qid(&CpuNode::SessionCtl(sid));
             return Ok((qid, 0));
         }
-        if mode & 3 != 0 && mode & 3 != ORDWR && matches!(node, CpuNode::Status) {
-            return Err("permission denied".into());
+        match node {
+            CpuNode::Status => {
+                if mode & 3 != 0 {
+                    return Err("permission denied".into());
+                }
+            }
+            CpuNode::SessionCtl(sid) => {
+                self.check_session_owner(sid, fid)?;
+            }
+            CpuNode::SessionNote(sid) => {
+                self.check_session_owner(sid, fid)?;
+                if mode & 3 != OWRITE {
+                    return Err("permission denied".into());
+                }
+            }
+            _ => {}
         }
         Ok((self.qid(&node), 0))
     }
@@ -210,6 +233,7 @@ impl Handler for CpuHandler {
                 copy_out(text.as_bytes(), offset, buf)
             }
             CpuNode::SessionCtl(sid) => {
+                self.check_session_owner(sid, fid)?;
                 let text = self.replies.get(&sid).cloned().unwrap_or_default();
                 copy_out(text.as_bytes(), offset, buf)
             }
@@ -225,11 +249,13 @@ impl Handler for CpuHandler {
         let text = std::str::from_utf8(data).map_err(|_| "non-UTF8 ctl".to_string())?;
         match node {
             CpuNode::SessionCtl(sid) => {
+                self.check_session_owner(sid, fid)?;
                 let reply = self.vfs.write_ctl(sid, text)?;
                 self.replies.insert(sid, reply);
                 Ok(data.len() as u32)
             }
             CpuNode::SessionNote(sid) => {
+                self.check_session_owner(sid, fid)?;
                 self.vfs.write_note(sid, text)?;
                 Ok(data.len() as u32)
             }
@@ -245,6 +271,7 @@ impl Handler for CpuHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use r9_9p::ORDWR;
 
     #[test]
     fn clone_allocates_a_session_and_ctl_answers() {
@@ -263,14 +290,38 @@ mod tests {
         let mut root = Fid::new(2);
         handler.attach(&mut root, b"glenda", b"").unwrap();
         handler.walk1(&mut root, b"status").unwrap();
+        assert!(handler.open(&mut root, ORDWR).is_err(), "status must be read-only");
+        assert!(handler.open(&mut root, 0).is_ok());
         let n = handler.read(&mut root, 0, &mut buf).unwrap();
         let status = std::str::from_utf8(&buf[..n]).unwrap();
         assert!(status.starts_with("1 "));
 
         let mut sid = Fid::new(3);
         handler.attach(&mut sid, b"glenda", b"").unwrap();
-        handler.walk1(&mut sid, b"1").unwrap();
-        handler.walk1(&mut sid, b"note").unwrap();
+        let dir_qid = handler.walk1(&mut sid, b"1").unwrap();
+        let note_qid = handler.walk1(&mut sid, b"note").unwrap();
+        assert_ne!(dir_qid.path, note_qid.path, "session dir QID must not collide with note");
+        assert!(handler.open(&mut sid, 0).is_err(), "note must be write-only");
+        assert!(handler.open(&mut sid, OWRITE).is_ok());
         assert_eq!(handler.write(&mut sid, 0, b"interrupt").unwrap(), 9);
+
+        // Another user must not read glenda's ctl or signal glenda's note.
+        let mut mallory = Fid::new(4);
+        handler.attach(&mut mallory, b"mallory", b"").unwrap();
+        handler.walk1(&mut mallory, b"1").unwrap();
+        handler.walk1(&mut mallory, b"ctl").unwrap();
+        assert!(handler.open(&mut mallory, 0).is_err());
+        assert!(handler.read(&mut mallory, 0, &mut buf).is_err());
+
+        let mut mallory_note = Fid::new(5);
+        handler.attach(&mut mallory_note, b"mallory", b"").unwrap();
+        handler.walk1(&mut mallory_note, b"1").unwrap();
+        handler.walk1(&mut mallory_note, b"note").unwrap();
+        assert!(handler.open(&mut mallory_note, OWRITE).is_err());
+        assert!(handler.write(&mut mallory_note, 0, b"kill").is_err());
+
+        // Nonce must not be a predictable counter starting at 1.
+        let nonce1 = handler.vfs().session(1).unwrap().term_cap_nonce;
+        assert_ne!(nonce1, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     }
 }
