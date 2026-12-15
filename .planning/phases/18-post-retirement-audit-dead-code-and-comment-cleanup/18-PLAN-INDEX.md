@@ -8,7 +8,7 @@
 | :--- | :--- | :--- | :--- |
 | `18-01` | Wave 1 | Baseline mechanical checks (`clippy`, `miri`, `retire-check`, `audit_licenses`), live smoke & static scout (`W1-A..C`) | Complete |
 | `18-02a` | Wave 2A | Bug & correctness audit — Kernel core (`W2-T1A..C`, `W2-T2A..C`, 45 commits) | Complete & merged (`4dc59c5f`..`e2940a80`) |
-| `18-02b` | Wave 2B | Bug & correctness audit — Daemons, storage, shell, CLI, GUI & host tools (`W2-T3A..B`, `W2-T4A..C`) | In progress (22 commits + 1 uncommitted `factotum` patch in worktrees) |
+| `18-02b` | Wave 2B | Bug & correctness audit — Daemons, storage, shell, CLI, GUI & host tools (`W2-T3A..B`, `W2-T4A..C`, 41 + 4 integration commits) | Complete & merged (Coordinator Gate PASS) |
 | `18-03` | Wave 3 | Prune dead code & retired scaffolding (`W3-A..D`) | Not started |
 | `18-04` | Wave 4 | Strictly comment-only audit (`W4-A..F`) | Not started |
 | `18-05` | Wave 5 | Truth-source doc & knowledge-graph sync (`UNSAFE-AUDIT.md`, `HowItWorks.md`, `README.md`, `WINDOWS.md`, `graphify`) (`W5-A..B`) | Not started |

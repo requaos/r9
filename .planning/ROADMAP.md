@@ -478,7 +478,7 @@ Plans:
 **Plans**: `.planning/phases/18-post-retirement-audit-dead-code-and-comment-cleanup/18-PLAN-INDEX.md` & `18-STATE.md` (imported from Antigravity session `1286316f-b45c-4d42-bab3-85626dfacac9` on 2026-12-14):
 - [x] `18-01` (Wave 1) — Baseline mechanical checks, Miri (1,280 runs), live smoke (58/58), and static hitlist scout (`W1-A..C`)
 - [x] `18-02a` (Wave 2A) — Kernel core bug audit (`W2-T1A..C`, `W2-T2A..C`; 45 commits merged on `main` `4dc59c5f`..`e2940a80`)
-- [ ] `18-02b` (Wave 2B) — Daemons, storage, shell, CLI, GUI & host tools bug audit (`W2-T3A..B`, `W2-T4A..C`; in progress — 22 commits + 1 uncommitted `factotum` patch in worktrees awaiting completion and Tier 3 → Tier 4 merge)
+- [x] `18-02b` (Wave 2B) — Daemons, storage, shell, CLI, GUI & host tools bug audit (`W2-T3A..B`, `W2-T4A..C`; 41 commits + 4 integration fixes merged on `main`; Coordinator Gate + live `boot-r9-smoke` PASS)
 - [ ] `18-03` (Wave 3) — Prune dead code & retired scaffolding (`W3-A..D`)
 - [ ] `18-04` (Wave 4) — Strictly comment-only audit (`W4-A..F`)
 - [ ] `18-05` (Wave 5) — Truth-source doc & `graphify` sync (`W5-A..B`)
@@ -539,6 +539,6 @@ Phases execute in numeric order: 1 → 2 → 3 → … → 16 (decimal insertion
 | 14. Guide Phase 7 - Graphics (#G Venus and draw(3) Host Blit) | v3.4 | 0/TBD | Not started | - |
 | 15. Guide Phase 8 - Self-Hosting Toolchain | v4.0 | 0/TBD | Not started | - |
 | 16. Final - Harvey Retirement | v4.0 | 1/1 | Complete (`16-01` cutover landed; `retire-check --strict` 5/5 PASS) | 2026-12-14 |
-| 18. Post-Retirement Codebase Audit, Dead-Code Pruning and Comment Cleanup | v4.0 | 2/6 | In progress (`18-01` Wave 1 & `18-02a` Wave 2A merged at `e2940a80`; paused mid-`18-02b` Wave 2B with 22 commits + 1 uncommitted `factotum` patch in worktrees; see `.planning/phases/18-post-retirement-audit-dead-code-and-comment-cleanup/18-STATE.md`) | - |
+| 18. Post-Retirement Codebase Audit, Dead-Code Pruning and Comment Cleanup | v4.0 | 3/6 | In progress (`18-01` Wave 1, `18-02a` Wave 2A, and `18-02b` Wave 2B complete & merged on `main` with full Coordinator Gate + live `boot-r9-smoke` PASS; next: `18-03` Wave 3 dead-code pruning) | - |
 | Track M. Mobile Terminal (`r9term` Android) & Mesh Enrollment | Parallel | 7/TBD | Merged to `main` 2026-12-11 (`track-m/mesh-enrollment`): `cert::verify_chain`, `domctl invite`, `enrollsrv`, `r9term-{proto,draw,vfs,android-ffi}` host cores, `cpusrv` bootstrap/clone core; Android UI, sealed mux, `#|` bridge and wgpu/r9-draw presenters remain | - |
 | Track R. Sovereign RBAC / Stacked ACLs & `roads` Federation | Parallel | 0/TBD | In progress (`r9-rbac`, `domctl rbac`, `r9-roads` provider/CRL verifier and `roadssrv` wire/PENDING_POP/pairwise/CRL/single-operator core landed 2026-12-11; FROST, 9P VFS and `exportfs` integration next; Fossil enforcement wires into Phase 13) | - |

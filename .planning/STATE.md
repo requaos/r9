@@ -4,18 +4,18 @@ milestone: v4.0
 milestone_name: Self-Hosting and Harvey Retirement
 current_phase: 18
 current_phase_name: Post-Retirement Codebase Audit, Dead-Code Pruning and Comment Cleanup
-status: paused
-stopped_at: Phase 18 paused mid-Wave 2B (`18-02b`) — Wave 1 (`18-01`) and Wave 2A (`18-02a`, 45 kernel commits through `e2940a80`) are complete and merged on `main`; 22 commits + 1 uncommitted `factotum` patch sit across 5 Antigravity subagent worktrees (`W2-T3A`/`W2-T3B` have remaining crates to audit before Tier 3 → Tier 4 merge); Waves 3–5 (`18-03`..`18-05`) not started. Full checkpoint in `.planning/phases/18-post-retirement-audit-dead-code-and-comment-cleanup/18-STATE.md`
-last_updated: "2026-12-14T20:38:00.000Z"
+status: executing
+stopped_at: Phase 18 Wave 2B (`18-02b`) complete & merged on `main` — all 11 Wave 2 bug-audit slices (`W2-T1A..C`, `W2-T2A..C`, `W2-T3A..B`, `W2-T4A..C`) are merged and verified green (Coordinator Gate: check, clippy, test, audit_licenses 499/499, retire-check 5/5, perm-suites 14/14, r9term 92/92, r9-waybridge 48/48, live boot-r9-smoke 58/58). Next: Wave 3 (`18-03`) dead-code & retired-scaffolding pruning (`W3-A..D`).
+last_updated: "2026-12-14T21:15:00.000Z"
 last_activity: 2026-12-14
-last_activity_desc: Imported Antigravity parallel audit plan into Phase 18 (`.planning/phases/18-post-retirement-audit-dead-code-and-comment-cleanup/{18-PLAN-INDEX.md,18-STATE.md,scratch/}`) after Wave 2A merged (`e2940a80`) and Wave 2B paused mid-flight.
-state_head: e2940a80
+last_activity_desc: Completed and merged Phase 18 Wave 2B (`W2-T3A`, `W2-T3B`, `W2-T4A`, `W2-T4B`, `W2-T4C`), resolved 4 cross-crate integration findings, verified full Coordinator Gate + live `boot-r9-smoke`, and pruned the 5 Antigravity worktrees.
+state_head: eb280a09
 progress:
   total_phases: 3
   completed_phases: 1
   total_plans: 6
-  completed_plans: 2
-  percent: 33
+  completed_plans: 3
+  percent: 50
 ---
 
 # Project State

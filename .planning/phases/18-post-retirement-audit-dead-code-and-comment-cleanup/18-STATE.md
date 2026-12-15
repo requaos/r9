@@ -3,10 +3,10 @@
 - **Phase Directory:** `.planning/phases/18-post-retirement-audit-dead-code-and-comment-cleanup/`
 - **Plan Index:** [`18-PLAN-INDEX.md`](./18-PLAN-INDEX.md)
 - **Source Antigravity Session:** `1286316f-b45c-4d42-bab3-85626dfacac9`
-- **`main` HEAD at Handoff:** `e2940a80` (clean tracked working tree)
-- **Baseline Commit When Audit Started:** `ad074146`
-- **Curated Scratch Artifacts Copied Here:** `.planning/phases/18-post-retirement-audit-dead-code-and-comment-cleanup/scratch/`
-  *(Full raw regex hitlists remain at `/Users/neilskinner/.gemini/antigravity/brain/1286316f-b45c-4d42-bab3-85626dfacac9/scratch/hitlist_*.md` and `w2_*_hits.md` if needed.)*
+- **Wave 2B (`18-02b`) Status:** **COMPLETE & MERGED** — all 5 branches merged in Tier 3 → Tier 4 order (`W2-T3A` 10 commits, `W2-T3B` 8 commits, `W2-T4A` 10 commits, `W2-T4B` 6 commits, `W2-T4C` 7 commits) plus 4 coordinator integration fixes (`r9-rbac` `allowed_groups64_ceiling` / `PRIN_FLAG_HAS_DROP_ROLES`, `perm-suites` 4 KiB page pad, `factotumtest` `AuthInfo::cap.clone()`). All 5 Antigravity worktrees pruned.
+- **Wave 2B Coordinator Gate (PASS):** `cargo xtask check`, `cargo xtask clippy`, `cargo xtask test`, `audit_licenses.py` (499/499, 0 copyleft), `tools/retire-check --strict` (5/5 PASS), `tools/perm-suites` (14/14), `tools/r9term` (92/92), `tools/r9-waybridge` (48/48), and live `nix run .#boot-r9-smoke` (58/58 PASS).
+- **Collected False-Comment Logs for Wave 4:** `scratch/false_comments_{t1a,t1b,t1c,t2a,t2b,t2c,t3a,t3b,t4a,t4b,t4c}.md` (all 11 Wave 2 slices!).
+- **Next Move:** Launch **Wave 3 (`18-03`)** — 4 parallel dead-code & retired-scaffolding pruning slices (`W3-A..D`) using `scratch/w3_{a,b,c,d}_deadcode.md`.
 
 ---
 
@@ -16,7 +16,7 @@
 | :--- | :--- | :--- |
 | **Wave 1** (`W1-A`, `W1-B`, `W1-C`) | **COMPLETE** | Baseline green (`w1a_baseline.md`, `w1b_gates.md`); static hitlists generated. |
 | **Wave 2A** (`W2-T1A..C`, `W2-T2A..C`) | **COMPLETE & MERGED** | All 6 kernel subagents merged on `main` (`4dc59c5f`..`e2940a80`, 45 commits). |
-| **Wave 2B** (`W2-T3A..B`, `W2-T4A..C`) | **CUT SHORT MID-WAVE** | **22 commits + 1 uncommitted `factotum` patch** exist across 5 Antigravity git worktrees (none merged to `main` yet). `W2-T3A` and `W2-T3B` have unaudited crates remaining. |
+| **Wave 2B** (`W2-T3A..B`, `W2-T4A..C`) | **COMPLETE & MERGED** | All 5 branches merged in Tier 3 → Tier 4 order (41 commits + 4 integration fixes); Coordinator Gate 100% PASS; worktrees pruned. |
 | **Wave 3** (`W3-A..D`) | **NOT STARTED** | Dead-code hitlists already prepared in `scratch/w3_{a,b,c,d}_deadcode.md`. |
 | **Wave 4** (`W4-A..F`) | **NOT STARTED** | 8 `scratch/false_comments_*.md` files already collected from Wave 2A/2B. |
 | **Wave 5** (`W5-A`, `W5-B`) | **NOT STARTED** | Waits on Wave 4 merge + full `cargo xtask clippy && cargo xtask test`. |
