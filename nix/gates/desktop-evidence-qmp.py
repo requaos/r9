@@ -14,7 +14,7 @@
         A+B+...          send A, B, ... in one input-send-event (one host instant)
   qmp.py traces QMP W H CX CY OUT.json  run the §5 trace table around (CX, CY)
   qmp.py serial-pump SOCK LOG FIFO      copy serial output to LOG, FIFO bytes to serial
-  qmp.py decode-mouse BLOCK TRACES.json OUT   decode a dumped /dev/mouse log per trace
+  qmp.py decode-mouse BLOCK TRACES.json OUT   decode a dumped mousetrace log per trace
 """
 
 import json
@@ -172,16 +172,21 @@ def run_traces(qmp, width, height, cx, cy, out):
         json.dump(table, handle, indent=1)
 
 
-RECORD = re.compile(rb"([mr])\s*(-?\d+)\s+(-?\d+)\s+(-?\d+)\s+(-?\d+)")
+# One mousetrace line per record: `m|r x y buttons msec [mods seq]`; `!`/`#` lines are its notes.
+RECORD = re.compile(rb"^([mr]) (-?\d+) (-?\d+) (-?\d+) (-?\d+)\b", re.M)
+NOTE = re.compile(rb"^([!#] .*?)\r?$", re.M)
 
 
 def decode_mouse(block_path, traces_path, out_path):
     data = open(block_path, "rb").read()
     match = re.search(rb"R9EV-MOUSE-BEGIN(.*?)R9EV-MOUSE-END", data, re.S)
-    body = re.sub(rb"[\r\n]", b"", match.group(1)) if match else b""
+    body = match.group(1).replace(b"\r", b"") if match else b""
     records = [(k.decode(), int(x), int(y), int(b), int(t)) for k, x, y, b, t in RECORD.findall(body)]
+    notes = [n.decode(errors="replace") for n in NOTE.findall(body)]
+    anomalies = sum(1 for n in notes if n.startswith("!"))
     traces = json.load(open(traces_path))
-    lines = [f"records={len(records)} source={'present' if match else 'missing'}"]
+    lines = [f"records={len(records)} anomalies={anomalies} source={'present' if match else 'missing'}"]
+    lines += notes
     starts = []
     for trace in traces:
         mx, my = trace["marker"]

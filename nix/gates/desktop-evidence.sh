@@ -439,7 +439,8 @@ full_script() {
 	meta initial_window "$ix $iy $((ix + iw)) $((iy + ih))"
 	meta reader_window "$rx0 $ry0 $rx1 $ry1"
 
-	# Child /dev/mouse reader in its own window.
+	# Child /dev/mouse reader in its own window (r9ev reader runs mousetrace).
+	meta reader "mousetrace chunks=1,7,48,49,50,97,13"
 	new_window "$rx0" "$ry0" "$rx1" "$ry1"
 	ev_bg reader
 	sleep 2
