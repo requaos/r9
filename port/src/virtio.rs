@@ -2101,8 +2101,10 @@ const SYN_DROPPED: u16 = 3;
 const REL_WHEEL: u16 = 8;
 const REL_WHEEL_HI_RES: u16 = 11;
 const WHEEL_UNITS: i64 = 120;
-/// Detents emitted per SYN frame; any excess is discarded, not replayed.
+/// Detents emitted per pump round; the excess carries to later rounds.
 pub const MAX_WHEEL_DETENTS: i64 = 16;
+/// Saturation bound on carried detents, so draining stays within 16 rounds.
+pub const MAX_WHEEL_CARRY: i64 = 16 * MAX_WHEEL_DETENTS;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TabletState {
@@ -2111,6 +2113,8 @@ pub struct TabletState {
     pub buttons: i32,
     moved: bool,
     wheel: i64,
+    carry: i64,
+    spent: i64,
     frame_coarse: i64,
     frame_hires: i64,
     frame_has_hires: bool,
@@ -2124,6 +2128,8 @@ impl TabletState {
             buttons: 0,
             moved: false,
             wheel: 0,
+            carry: 0,
+            spent: 0,
             frame_coarse: 0,
             frame_hires: 0,
             frame_has_hires: false,
@@ -2180,6 +2186,22 @@ impl TabletState {
         emit(self.x, self.y, self.buttons);
     }
 
+    /// Refill the per-round detent budget and emit carried detents first.
+    pub fn begin_round(&mut self, emit: &mut impl FnMut(i32, i32, i32)) {
+        self.spent = 0;
+        self.emit_carry(emit);
+    }
+
+    /// Carried detents remain; newer events must wait to keep their order.
+    pub fn wheel_pending(&self) -> bool {
+        self.carry != 0
+    }
+
+    pub fn reset(&mut self) {
+        self.drop_frame();
+        self.wheel = 0;
+    }
+
     pub fn flush_motion(&mut self, emit: &mut impl FnMut(i32, i32, i32)) {
         if core::mem::take(&mut self.moved) {
             emit(self.x, self.y, self.buttons);
@@ -2190,6 +2212,7 @@ impl TabletState {
         self.frame_coarse = 0;
         self.frame_hires = 0;
         self.frame_has_hires = false;
+        self.carry = 0;
     }
 
     // Hi-res units win over coarse ticks in the same frame; residue carries.
@@ -2199,17 +2222,24 @@ impl TabletState {
         } else {
             self.frame_coarse.saturating_mul(WHEEL_UNITS)
         };
-        self.drop_frame();
-        let limit = MAX_WHEEL_DETENTS * WHEEL_UNITS;
-        self.wheel = self.wheel.saturating_add(units).clamp(-limit, limit);
+        (self.frame_coarse, self.frame_hires, self.frame_has_hires) = (0, 0, false);
+        self.wheel = self.wheel.saturating_add(units);
         let detents = self.wheel / WHEEL_UNITS;
         self.wheel -= detents * WHEEL_UNITS;
-        let pulse = if detents > 0 { 8 } else { 16 };
-        for _ in 0..detents.unsigned_abs() {
+        self.carry = self.carry.saturating_add(detents).clamp(-MAX_WHEEL_CARRY, MAX_WHEEL_CARRY);
+        self.emit_carry(emit);
+    }
+
+    fn emit_carry(&mut self, emit: &mut impl FnMut(i32, i32, i32)) {
+        let count = self.carry.abs().min(MAX_WHEEL_DETENTS - self.spent);
+        let pulse = if self.carry > 0 { 8 } else { 16 };
+        for _ in 0..count {
             emit(self.x, self.y, self.buttons | pulse);
             emit(self.x, self.y, self.buttons);
             self.moved = false;
         }
+        self.spent += count;
+        self.carry -= count * self.carry.signum();
     }
 }
 
@@ -2332,11 +2362,16 @@ impl InputPump {
             let mods = self.keymap.mods();
             let (width, height) = (self.width, self.height);
             let mut out = |x, y, buttons| emit(MouseSample { x, y, buttons, mods });
+            self.tablet.begin_round(&mut out);
             for _ in 0..PUMP_ROUND_EVENTS {
+                if self.tablet.wheel_pending() {
+                    break;
+                }
                 match source.next_event() {
                     Ok(Some(event)) => self.tablet.apply(event, width, height, &mut out),
                     Ok(None) => break,
                     Err(error) => {
+                        self.tablet.reset();
                         result = result.and(Err(error));
                         break;
                     }
