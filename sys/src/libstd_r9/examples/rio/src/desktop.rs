@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use guitools::pixel::{Image, Rgba as Px};
 use r9_desktop_config::{LaunchMeta, Modifiers, ResolvedDesktop, Rgba, ScrollStep};
 use r9_draw::color::{Color, RGBA32};
+use r9_draw::damage::{CompositeSupport, DamageReader};
 use r9_draw::display::{Display, DrawTransport, FsDrawTransport};
 use r9_draw::fontfile::{FontAssetSource, StdFontSource};
 use r9_draw::geom::{Point, Rectangle, ZP};
@@ -29,12 +30,12 @@ use r9_draw::input::{
 };
 
 use crate::config::{
-    CfgRoot, ConfigWatcher, OfferOutcome, PointerProbe, PointerReading, Prepared, ReloadRequest,
+    CfgRoot, ConfigWatcher, PointerProbe, PointerReading, Prepared, ReloadRequest,
     ReloadStep, Selection, Snapshot, StdFs,
 };
 use crate::console_layout::{ConsoleLayout, WrappedText};
 use crate::effects::{
-    Backdrop, BodyLayer, BodySource, Canvas, Compositor, DisplayList, WindowLayers, px,
+    Backdrop, BodyLayer, BodySource, Canvas, Compositor, Layer, px, scale_alpha, window_extent,
 };
 use crate::geometry::{WindowGeometry, WindowHit};
 use crate::pointer::{CancelReason, LogicalSample, PhysicalSample, PointerMapper, Wheel};
@@ -185,6 +186,8 @@ fn byte_offset(text: &str, char_index: usize) -> usize {
 pub struct Transcript {
     lines: VecDeque<String>,
     partial: String,
+    /// Lines ever completed; with `partial` it identifies the visible content.
+    pushed: u64,
 }
 
 impl Transcript {
@@ -195,6 +198,7 @@ impl Transcript {
             match ch {
                 '\n' => {
                     self.lines.push_back(std::mem::take(&mut self.partial));
+                    self.pushed += 1;
                     while self.lines.len() > MAX_TRANSCRIPT_LINES {
                         self.lines.pop_front();
                         dropped += 1;
@@ -1245,7 +1249,7 @@ fn frame_strips(r: Rectangle, t: i32) -> Vec<Rectangle> {
     subtract(r, r.inset(t))
 }
 
-/// Each GUI window's publication rect minus every window, sweep and menu above it.
+/// Each GUI window's publication rect minus every window (with its shadow), sweep and menu above it.
 pub fn gui_pieces(desk: &WindowedDesktop) -> Vec<(WinId, Rectangle)> {
     let mut covers: Vec<Rectangle> = Vec::new();
     if let Some(menu) = &desk.menu {
@@ -1266,7 +1270,7 @@ pub fn gui_pieces(desk: &WindowedDesktop) -> Vec<(WinId, Rectangle)> {
             }
             out.extend(pieces.into_iter().rev().map(|p| (id, p)));
         }
-        covers.push(win.rect);
+        covers.push(window_extent(win.rect, desk.style.resolved.shadow.as_ref()));
     }
     out.reverse();
     out
@@ -1314,10 +1318,16 @@ fn body_painter<'a>(
     focused: bool,
     term: Option<&'a TermWindow>,
     font: &'a RefCell<ShellFont>,
+    hole: Option<Rectangle>,
 ) -> Painter<'a> {
     let theme = &style.theme;
     Box::new(move |cv| {
-        cv.fill(g.inner(), px(theme.window_background(focused)));
+        let bg = px(theme.window_background(focused));
+        match hole {
+            // A live GUI image fills the hole; paint only the rest of the body.
+            Some(hole) => subtract(g.inner(), hole).into_iter().for_each(|r| cv.fill(r, bg)),
+            None => cv.fill(g.inner(), bg),
+        }
         let Some(term) = term.filter(|t| !t.gui_active) else { return };
         let sb = g.scroll();
         cv.fill(sb, px(theme.scroll_bg));
@@ -1542,45 +1552,579 @@ impl<S: AssetSource> SceneRenderer<S> {
         if frame.width != w || frame.height != h {
             *frame = Image::new(w, h);
         }
+        let visible = desk.wm.visible_windows();
+        let all = Rectangle::from_coords(0, 0, w as i32, h as i32);
+        self.paint_range(frame, desk, all, Slice { windows: &visible, backdrop: true, overlays: true, holes: &[] });
+        FramePlan { gui: gui_pieces(desk) }
+    }
+
+    /// Paint one Z-ordered slice of the scene into `frame`, clipped to `clip`.
+    fn paint_range(&mut self, frame: &mut Image, desk: &WindowedDesktop, clip: Rectangle, slice: Slice<'_>) {
         let style = &desk.style;
         let theme = &style.theme;
+        let (w, h) = (frame.width, frame.height);
         let Self { compositor, wallpaper, font, wall, wall_rescales, .. } = self;
-        let backdrop = wallpaper_backdrop(wallpaper, wall, wall_rescales, style, w, h);
-        let mut bodies: Vec<(WindowGeometry, bool, Painter<'_>)> = desk
+        let mut bodies: Vec<(WindowGeometry, bool, Painter<'_>)> = slice
+            .windows
+            .iter()
+            .filter_map(|&id| {
+                let win = desk.wm.window(id)?;
+                let g = desk.geometry(id)?;
+                let hole = slice.holes.iter().find(|(h, _)| *h == id).map(|(_, r)| *r);
+                Some((g, win.current, body_painter(style, g, win.current, desk.terms.get(&id), font, hole)))
+            })
+            .collect();
+        if slice.backdrop {
+            let backdrop = wallpaper_backdrop(wallpaper, wall, wall_rescales, style, w, h);
+            compositor.paint_layer(frame, clip, Layer::Backdrop(backdrop));
+        }
+        for (g, focused, paint) in &mut bodies {
+            if let Some(spec) = style.resolved.shadow.clone() {
+                compositor.paint_layer(frame, clip, Layer::Shadow { window: g.outer(), spec });
+            }
+            let color = px(theme.border(*focused));
+            compositor.paint_layer(frame, clip, Layer::Border { outer: g.outer(), inner: g.inner(), color });
+            let body = BodyLayer {
+                rect: g.inner(),
+                opacity: style.opacity(*focused),
+                source: BodySource::Paint(paint.as_mut()),
+            };
+            compositor.paint_layer(frame, clip, Layer::Body(body));
+        }
+        if !slice.overlays {
+            return;
+        }
+        if let Some(rect) = desk.sweep_frame() {
+            compositor.paint_layer(frame, clip, Layer::Frame { rect, thickness: 2, color: px(theme.sweep) });
+        }
+        if let Some(menu) = &desk.menu {
+            let mut paint = menu_painter(theme, menu);
+            compositor.paint_layer(frame, clip, Layer::Overlay { rect: menu.rect(), paint: paint.as_mut() });
+        }
+    }
+}
+
+/// Consecutive windows (bottom first) plus what surrounds them in one paint pass.
+#[derive(Clone, Copy)]
+struct Slice<'a> {
+    windows: &'a [WinId],
+    backdrop: bool,
+    /// Sweep and menu, which sit above every window.
+    overlays: bool,
+    /// Live GUI publications the body leaves unpainted.
+    holes: &'a [(WinId, Rectangle)],
+}
+
+/// One presentation step, in the order a [`Surface`] receives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SurfaceOp {
+    /// Replace (or with `blend`, source-over) a retained-frame rect with software pixels.
+    Upload { rect: Rectangle, blend: bool },
+    /// Source-over a window's named GUI image at `opacity` percent.
+    Gui { win: WinId, rect: Rectangle, opacity: u8 },
+    /// Copy a retained-frame rect to the screen.
+    Show(Rectangle),
+    /// Draw the pointer on the screen only.
+    Pointer(Point),
+}
+
+/// Where frames are assembled: a retained frame plus the visible screen.
+pub trait Surface {
+    /// The window's named GUI image exists and can be composited.
+    fn has_gui(&self, win: WinId) -> bool;
+    fn upload(&mut self, src: &Image, rect: Rectangle, blend: bool) -> io::Result<()>;
+    fn gui(&mut self, win: WinId, rect: Rectangle, opacity: u8) -> io::Result<()>;
+    fn show(&mut self, rect: Rectangle) -> io::Result<()>;
+    fn pointer(&mut self, at: Point, image: &Image) -> io::Result<()>;
+    fn flush(&mut self) -> io::Result<()>;
+}
+
+fn bounds(img: &Image) -> Rectangle {
+    Rectangle::from_coords(0, 0, img.width as i32, img.height as i32)
+}
+
+fn area(r: Rectangle) -> u64 {
+    u64::from(r.dx().max(0) as u32) * u64::from(r.dy().max(0) as u32)
+}
+
+/// Software reference surface with in-memory GUI images; it logs every operation.
+pub struct SoftSurface {
+    pub screen: Image,
+    pub retained: Image,
+    gui: BTreeMap<WinId, (Rectangle, Image)>,
+    pub log: Vec<SurfaceOp>,
+}
+
+impl SoftSurface {
+    pub fn new(screen: Rectangle) -> Self {
+        let (w, h) = screen_size(screen);
+        Self { screen: Image::new(w, h), retained: Image::new(w, h), gui: BTreeMap::new(), log: Vec::new() }
+    }
+
+    /// Stand in for a client's published image covering `rect`.
+    pub fn set_gui(&mut self, win: WinId, rect: Rectangle, image: Image) {
+        self.gui.insert(win, (rect, image));
+    }
+
+    pub fn gui_image(&self, win: WinId) -> Option<&Image> {
+        self.gui.get(&win).map(|(_, img)| img)
+    }
+}
+
+fn over_rect(dst: &mut Image, rect: Rectangle, src: impl Fn(i32, i32) -> Option<Px>) {
+    let Some(r) = rect.intersect(bounds(dst)) else { return };
+    let w = dst.width as usize;
+    for y in r.min.y..r.max.y {
+        for x in r.min.x..r.max.x {
+            if let Some(c) = src(x, y) {
+                let p = &mut dst.pixels[y as usize * w + x as usize];
+                *p = p.over(c);
+            }
+        }
+    }
+}
+
+impl Surface for SoftSurface {
+    fn has_gui(&self, win: WinId) -> bool {
+        self.gui.contains_key(&win)
+    }
+
+    fn upload(&mut self, src: &Image, rect: Rectangle, blend: bool) -> io::Result<()> {
+        self.log.push(SurfaceOp::Upload { rect, blend });
+        let sw = src.width as usize;
+        let pick = |x: i32, y: i32| src.pixels[y as usize * sw + x as usize];
+        if blend {
+            over_rect(&mut self.retained, rect.intersect(bounds(src)).unwrap_or(rect), |x, y| Some(pick(x, y)));
+        } else if let Some(r) = rect.intersect(bounds(src)).and_then(|r| r.intersect(bounds(&self.retained))) {
+            let w = self.retained.width as usize;
+            for y in r.min.y..r.max.y {
+                for x in r.min.x..r.max.x {
+                    self.retained.pixels[y as usize * w + x as usize] = pick(x, y);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn gui(&mut self, win: WinId, rect: Rectangle, opacity: u8) -> io::Result<()> {
+        self.log.push(SurfaceOp::Gui { win, rect, opacity });
+        let Some((at, img)) = self.gui.get(&win) else { return Ok(()) };
+        let Some(r) = rect.intersect(*at) else { return Ok(()) };
+        let iw = img.width as usize;
+        over_rect(&mut self.retained, r, |x, y| {
+            let (u, v) = ((x - at.min.x) as usize, (y - at.min.y) as usize);
+            let mut c = *img.pixels.get(v * iw + u)?;
+            c.a = scale_alpha(c.a, opacity);
+            Some(c)
+        });
+        Ok(())
+    }
+
+    fn show(&mut self, rect: Rectangle) -> io::Result<()> {
+        self.log.push(SurfaceOp::Show(rect));
+        if let Some(r) = rect.intersect(bounds(&self.retained)) {
+            let w = self.retained.width as usize;
+            for y in r.min.y as usize..r.max.y as usize {
+                let row = y * w + r.min.x as usize..y * w + r.max.x as usize;
+                self.screen.pixels[row.clone()].copy_from_slice(&self.retained.pixels[row]);
+            }
+        }
+        Ok(())
+    }
+
+    fn pointer(&mut self, at: Point, image: &Image) -> io::Result<()> {
+        self.log.push(SurfaceOp::Pointer(at));
+        let rect = Rectangle::from_coords(at.x, at.y, at.x + image.width as i32, at.y + image.height as i32);
+        let iw = image.width as usize;
+        over_rect(&mut self.screen, rect, |x, y| Some(image.pixels[(y - at.y) as usize * iw + (x - at.x) as usize]));
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// How named GUI images reach the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuiMode {
+    /// B2: the kernel only mirrors client writes, so rio composites with opacity.
+    Composite,
+    /// Old kernels scan client images out themselves; rio draws them opaque.
+    Legacy,
+}
+
+/// The B2 damage poll interval: one frame.
+pub const FRAME_MS: u64 = 16;
+
+/// The `/dev/draw/<cid>/damage` stream, read at most once per frame.
+pub struct DamagePoller {
+    reader: DamageReader,
+    next: u64,
+    polls: u64,
+}
+
+pub enum Composite {
+    Enabled(DamagePoller),
+    Unsupported,
+}
+
+/// Opt into compositor-managed presentation; call after connecting and before any publish.
+pub fn start_composite<T: DrawTransport + 'static>(display: &Display<T>) -> (Composite, Option<String>) {
+    let why = match display.enable_composite() {
+        Ok(CompositeSupport::Enabled(reader)) => {
+            return (Composite::Enabled(DamagePoller { reader, next: 0, polls: 0 }), None);
+        }
+        Ok(CompositeSupport::Unsupported(why)) => why,
+        Err(err) => err.to_string(),
+    };
+    let note = format!("rio: degraded GUI effects ({why}): named windows keep legacy presentation");
+    (Composite::Unsupported, Some(note))
+}
+
+impl Composite {
+    pub fn mode(&self) -> GuiMode {
+        match self {
+            Composite::Enabled(_) => GuiMode::Composite,
+            Composite::Unsupported => GuiMode::Legacy,
+        }
+    }
+
+    /// When the loop must wake for damage; only while a GUI client exists.
+    pub fn deadline(&self, gui_active: bool) -> Option<u64> {
+        match self {
+            Composite::Enabled(p) if gui_active => Some(p.next),
+            _ => None,
+        }
+    }
+
+    /// Damage in screen coordinates, read at most once per [`FRAME_MS`] and only with GUI clients.
+    pub fn poll(&mut self, now: u64, gui_active: bool) -> Vec<Rectangle> {
+        let Composite::Enabled(p) = self else { return Vec::new() };
+        if !gui_active || now < p.next {
+            return Vec::new();
+        }
+        p.next = now.saturating_add(FRAME_MS);
+        p.polls += 1;
+        p.reader.poll().unwrap_or_default()
+    }
+
+    pub fn polls(&self) -> u64 {
+        match self {
+            Composite::Enabled(p) => p.polls,
+            Composite::Unsupported => 0,
+        }
+    }
+}
+
+/// What a visible window looked like when last presented.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WinSnap {
+    id: WinId,
+    rect: Rectangle,
+    focused: bool,
+    live_gui: bool,
+    content: u64,
+    selection: Option<crate::shell_edit::Selection>,
+}
+
+/// Everything that decides the pixels of a frame, except the pointer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SceneSnapshot {
+    screen: Rectangle,
+    style: DesktopStyle,
+    backdrop: u64,
+    windows: Vec<WinSnap>,
+    menu: Option<ContextMenu>,
+    sweep: Option<Rectangle>,
+}
+
+fn content_stamp(term: &TermWindow) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    (term.transcript.pushed, &term.transcript.partial, term.editor.text(), term.editor.cursor()).hash(&mut h);
+    (term.scrollback, term.gui_active).hash(&mut h);
+    h.finish()
+}
+
+impl SceneSnapshot {
+    fn of(desk: &WindowedDesktop, backdrop: u64, live: &dyn Fn(WinId) -> bool) -> Self {
+        let focused = desk.wm.focused();
+        let windows = desk
             .wm
             .visible_windows()
             .into_iter()
             .filter_map(|id| {
-                let win = desk.wm.window(id)?;
-                let g = desk.geometry(id)?;
-                Some((g, win.current, body_painter(style, g, win.current, desk.terms.get(&id), font)))
+                let rect = desk.wm.window(id)?.rect;
+                let term = desk.terms.get(&id);
+                Some(WinSnap {
+                    id,
+                    rect,
+                    focused: focused == Some(id),
+                    live_gui: term.is_some_and(|t| t.gui_active) && live(id),
+                    content: term.map_or(0, content_stamp),
+                    selection: term.and_then(|t| t.shell.selection(t)),
+                })
             })
             .collect();
-        let mut menu = desk.menu.as_ref().map(|m| (m.rect(), menu_painter(theme, m)));
-        let mut list = DisplayList::new(backdrop);
-        for (g, focused, paint) in &mut bodies {
-            list.window(WindowLayers {
-                outer: g.outer(),
-                inner: g.inner(),
-                border: px(theme.border(*focused)),
-                title: None,
-                shadow: style.resolved.shadow.clone(),
-                body: BodyLayer {
-                    rect: g.inner(),
-                    opacity: style.opacity(*focused),
-                    source: BodySource::Paint(paint.as_mut()),
-                },
-            });
+        SceneSnapshot {
+            screen: desk.wm.screen(),
+            style: desk.style.clone(),
+            backdrop,
+            windows,
+            menu: desk.menu.clone(),
+            sweep: desk.sweep_frame(),
         }
-        if let Some(sweep) = desk.sweep_frame() {
-            list.sweep(sweep, 2, px(theme.sweep));
-        }
-        if let Some((rect, paint)) = &mut menu {
-            list.menu(*rect, paint.as_mut());
-        }
-        compositor.render(frame, list);
-        FramePlan { gui: gui_pieces(desk) }
     }
+
+    /// Damage from `self` to `new`; `None` means everything.
+    fn damage(&self, new: &SceneSnapshot) -> Option<Vec<Rectangle>> {
+        if self.screen != new.screen || self.style != new.style || self.backdrop != new.backdrop {
+            return None;
+        }
+        let shadow = new.style.resolved.shadow.as_ref();
+        let ext = |r: Rectangle| window_extent(r, shadow);
+        let mut out = Vec::new();
+        for o in &self.windows {
+            match new.windows.iter().find(|n| n.id == o.id) {
+                None => out.push(ext(o.rect)),
+                Some(n) if (o.rect, o.focused, o.live_gui) != (n.rect, n.focused, n.live_gui) => {
+                    out.extend(crate::effects::damage(new.screen, Some((o.rect, shadow)), Some((n.rect, shadow))));
+                }
+                Some(n) if (o.content, o.selection) != (n.content, n.selection) => out.push(n.rect),
+                Some(_) => {}
+            }
+        }
+        out.extend(new.windows.iter().filter(|n| !self.windows.iter().any(|o| o.id == n.id)).map(|n| ext(n.rect)));
+        // A restack changes pixels only where the swapped pair overlaps.
+        let order = |s: &SceneSnapshot, id: WinId| s.windows.iter().position(|w| w.id == id);
+        for (i, a) in new.windows.iter().enumerate() {
+            for b in &new.windows[i + 1..] {
+                if let (Some(oa), Some(ob)) = (order(self, a.id), order(self, b.id))
+                    && oa > ob
+                    && let Some(r) = ext(a.rect).intersect(ext(b.rect))
+                {
+                    out.push(r);
+                }
+            }
+        }
+        if self.menu != new.menu {
+            out.extend(self.menu.iter().chain(&new.menu).map(ContextMenu::rect));
+        }
+        if self.sweep != new.sweep {
+            out.extend(self.sweep.iter().chain(&new.sweep).copied());
+        }
+        Some(out)
+    }
+}
+
+/// Clip to the screen, merge overlaps and cap the count by falling back to the union.
+fn merge_damage(rects: Vec<Rectangle>, screen: Rectangle) -> Vec<Rectangle> {
+    let mut out: Vec<Rectangle> = Vec::new();
+    for r in rects.into_iter().filter_map(|r| r.intersect(screen)) {
+        let mut r = r;
+        while let Some(i) = out.iter().position(|o| o.intersect(r).is_some()) {
+            r = r.union(out.swap_remove(i));
+        }
+        out.push(r);
+    }
+    if out.len() > 8 {
+        let all = out.iter().copied().reduce(|a, b| a.union(b));
+        out = all.into_iter().collect();
+    }
+    out
+}
+
+/// Damage-driven presentation: software slices and named GUI images in Z order
+/// onto a retained frame, shown per damaged rect, with the pointer drawn last.
+pub struct Presenter {
+    mode: GuiMode,
+    base: Image,
+    layer: Image,
+    damage: Vec<Rectangle>,
+    full: bool,
+    snapshot: Option<SceneSnapshot>,
+    cursor: Option<Point>,
+    counters: PerfCounters,
+}
+
+impl Presenter {
+    pub fn new(mode: GuiMode) -> Self {
+        Self {
+            mode,
+            base: Image::new(1, 1),
+            layer: Image::new(1, 1),
+            damage: Vec::new(),
+            full: true,
+            snapshot: None,
+            cursor: None,
+            counters: PerfCounters::default(),
+        }
+    }
+
+    pub fn mode(&self) -> GuiMode {
+        self.mode
+    }
+
+    /// Repaint `rect` next frame (B2 damage or any change the scene snapshot cannot see).
+    pub fn invalidate(&mut self, rect: Rectangle) {
+        self.damage.push(rect);
+    }
+
+    pub fn invalidate_all(&mut self) {
+        self.full = true;
+    }
+
+    /// Renderer and presenter counters together.
+    pub fn perf<S: AssetSource>(&self, renderer: &SceneRenderer<S>) -> PerfCounters {
+        let c = &self.counters;
+        PerfCounters {
+            frames: c.frames,
+            full_uploads: c.full_uploads,
+            partial_uploads: c.partial_uploads,
+            upload_pixels: c.upload_pixels,
+            gui_draws: c.gui_draws,
+            cursor_moves: c.cursor_moves,
+            ..renderer.perf()
+        }
+    }
+
+    /// Bring the screen up to date with `desk` and the pointer at `at`.
+    pub fn present<S: AssetSource>(
+        &mut self,
+        surface: &mut dyn Surface,
+        renderer: &mut SceneRenderer<S>,
+        desk: &WindowedDesktop,
+        at: Point,
+    ) -> io::Result<()> {
+        let screen = desk.wm.screen();
+        let snap = SceneSnapshot::of(desk, renderer.backdrop_serial(), &|id| surface.has_gui(id));
+        let (w, h) = screen_size(screen);
+        if self.base.width != w || self.base.height != h {
+            self.base = Image::new(w, h);
+            self.layer = Image::filled(w, h, Px::TRANSPARENT);
+            self.full = true;
+        }
+        let changed = match &self.snapshot {
+            Some(old) if !self.full => old.damage(&snap),
+            _ => None,
+        };
+        let rects = match changed {
+            Some(mut found) => {
+                found.append(&mut self.damage);
+                merge_damage(found, screen)
+            }
+            None => vec![screen],
+        };
+        self.damage.clear();
+        self.full = false;
+        let moved = self.cursor != Some(at);
+        if rects.is_empty() && !moved {
+            self.snapshot = Some(snap);
+            return Ok(());
+        }
+        if !rects.is_empty() {
+            self.counters.frames += 1;
+        }
+        for &r in &rects {
+            self.paint(surface, renderer, desk, &snap, r)?;
+            surface.show(r)?;
+        }
+        if moved {
+            if let Some(old) = self.cursor {
+                let old = cursor_rect(old, screen);
+                if !old.is_empty() && !rects.iter().any(|r| r.intersect(old) == Some(old)) {
+                    surface.show(old)?;
+                }
+            }
+            if rects.is_empty() {
+                self.counters.cursor_moves += 1;
+            }
+        }
+        surface.pointer(at, renderer.pointer(&desk.style.theme))?;
+        self.cursor = Some(at);
+        self.snapshot = Some(snap);
+        surface.flush()
+    }
+
+    fn upload(&mut self, surface: &mut dyn Surface, which: bool, rect: Rectangle, blend: bool) -> io::Result<()> {
+        let full = rect == bounds(&self.base);
+        if full {
+            self.counters.full_uploads += 1;
+        } else {
+            self.counters.partial_uploads += 1;
+        }
+        self.counters.upload_pixels += area(rect);
+        surface.upload(if which { &self.layer } else { &self.base }, rect, blend)
+    }
+
+    /// Render `r`: the slice below the first live GUI window, then each GUI image
+    /// followed by the transparent slice up to the next one, overlays on top.
+    fn paint<S: AssetSource>(
+        &mut self,
+        surface: &mut dyn Surface,
+        renderer: &mut SceneRenderer<S>,
+        desk: &WindowedDesktop,
+        snap: &SceneSnapshot,
+        r: Rectangle,
+    ) -> io::Result<()> {
+        let ids: Vec<WinId> = snap.windows.iter().map(|w| w.id).collect();
+        let holes: Vec<(WinId, Rectangle)> = snap
+            .windows
+            .iter()
+            .filter(|w| w.live_gui)
+            .filter_map(|w| Some((w.id, desk.geometry(w.id)?.publish()?)))
+            .collect();
+        let cut = |id: WinId| ids.iter().position(|&w| w == id).map_or(ids.len(), |i| i + 1);
+        let first = holes.first().map_or(ids.len(), |&(id, _)| cut(id));
+        let slice = Slice { windows: &ids[..first], backdrop: true, overlays: holes.is_empty(), holes: &holes };
+        renderer.paint_range(&mut self.base, desk, r, slice);
+        self.upload(surface, false, r, false)?;
+        for (k, &(id, publish)) in holes.iter().enumerate() {
+            let focused = snap.windows.iter().any(|w| w.id == id && w.focused);
+            let opacity = match self.mode {
+                GuiMode::Composite => desk.style.opacity(focused),
+                GuiMode::Legacy => 100,
+            };
+            if let Some(g) = publish.intersect(r).filter(|_| opacity > 0) {
+                self.counters.gui_draws += 1;
+                surface.gui(id, g, opacity)?;
+            }
+            let end = holes.get(k + 1).map_or(ids.len(), |&(next, _)| cut(next));
+            let slice =
+                Slice { windows: &ids[cut(id)..end], backdrop: false, overlays: k + 1 == holes.len(), holes: &holes };
+            clear_rect(&mut self.layer, r);
+            renderer.paint_range(&mut self.layer, desk, r, slice);
+            if let Some(used) = opaque_bounds(&self.layer, r) {
+                self.upload(surface, true, used, true)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn clear_rect(img: &mut Image, r: Rectangle) {
+    let Some(r) = r.intersect(bounds(img)) else { return };
+    let w = img.width as usize;
+    for y in r.min.y as usize..r.max.y as usize {
+        img.pixels[y * w + r.min.x as usize..y * w + r.max.x as usize].fill(Px::TRANSPARENT);
+    }
+}
+
+/// The bounding box of non-transparent pixels of `img` within `r`.
+fn opaque_bounds(img: &Image, r: Rectangle) -> Option<Rectangle> {
+    let r = r.intersect(bounds(img))?;
+    let w = img.width as usize;
+    let mut found: Option<Rectangle> = None;
+    for y in r.min.y..r.max.y {
+        let row = &img.pixels[y as usize * w + r.min.x as usize..y as usize * w + r.max.x as usize];
+        let (Some(a), Some(b)) = (row.iter().position(|p| p.a != 0), row.iter().rposition(|p| p.a != 0)) else {
+            continue;
+        };
+        let line = Rectangle::from_coords(r.min.x + a as i32, y, r.min.x + b as i32 + 1, y + 1);
+        found = Some(found.map_or(line, |f| f.union(line)));
+    }
+    found
 }
 
 /// What one batch of pointer input did to the desktop.
@@ -1812,8 +2356,15 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
     let mut input = PointerInput::new(&desktop.style.resolved.input);
     let (tx, rx) = mpsc::channel();
     let probe_tx = spawn_probe_worker(&tx)?;
+    let mut display = display;
+    // Opt into B2 before the first named image is published.
+    let (mut composite, note) = start_composite(&display);
+    log_all(note);
+    let mut device = DeviceSurface::new(&mut display, screen)?;
     let mut native = Native { display, windows: BTreeMap::new(), tx: tx.clone(), probe_tx, watcher };
-    let mut presenter = Presenter::new(&mut native.display, &mut renderer, &desktop.style.theme)?;
+    let mut presenter = Presenter::new(composite.mode());
+    let stats = std::env::var_os("R9_RIO_STATS").is_some_and(|v| v == "1");
+    let mut last_perf = PerfCounters::default();
 
     let initial_rect = desktop.wm.window(initial_win).map(|w| w.rect).unwrap_or(screen);
     native.start_window_session(initial_win, initial_rect, &mut desktop);
@@ -1821,7 +2372,7 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
     native.run(&mut desktop, launch_actions);
     native.sync_live_windows(&desktop);
     let mut pointer_at = desktop.mouse.xy;
-    presenter.full(&mut native, &mut renderer, &desktop, pointer_at)?;
+    native.present(&mut device, &mut presenter, &mut renderer, &desktop, pointer_at)?;
 
     let keyboard_tx = tx.clone();
     std::thread::Builder::new().name("rio-keyboard".into()).spawn(move || {
@@ -1837,8 +2388,13 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
     })?;
     drop(tx);
 
+    // Scene changes are found by the presenter's snapshot diff; the loop only feeds state.
     loop {
-        let deadline = [input.next_deadline(), native.watcher.next_deadline()].into_iter().flatten().min();
+        let gui_active = desktop.terms.values().any(|t| t.gui_active);
+        let deadline = [input.next_deadline(), native.watcher.next_deadline(), composite.deadline(gui_active)]
+            .into_iter()
+            .flatten()
+            .min();
         let first = match deadline {
             Some(at) => {
                 let wait = Duration::from_millis(at.saturating_sub(elapsed_ms(clock)));
@@ -1861,17 +2417,14 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
             }
         }
 
-        let mut scene_dirty = false;
-        let mut cursor_moved = false;
         for event in batch {
             match event {
                 InputEvent::Rune(rune) => {
-                    let (action, dirty) = desktop.handle_rune(rune);
-                    scene_dirty |= dirty | native.run(&mut desktop, vec![action]);
+                    let (action, _) = desktop.handle_rune(rune);
+                    native.run(&mut desktop, vec![action]);
                 }
                 InputEvent::Pointer { sample, at } => {
                     // The drawn pointer follows the device even while a chord is pending.
-                    let before = pointer_at;
                     if !sample.event.resized {
                         pointer_at = sample.event.xy;
                     }
@@ -1882,16 +2435,13 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
                     if let Some(rect) = fb.resized {
                         native.display.resize_screen(rect);
                         desktop.resize_screen(rect);
-                        presenter.last_cursor = None;
+                        device.resize(&mut native.display, rect)?;
+                        presenter.invalidate_all();
                     }
-                    cursor_moved |= pointer_at != before;
-                    scene_dirty |= fb.dirty | native.run(&mut desktop, fb.actions);
+                    native.run(&mut desktop, fb.actions);
                 }
                 InputEvent::ShellOutput { win_id, text } => {
-                    let updated = desktop.apply_shell_output(win_id, &text);
-                    if updated && !desktop.terms.get(&win_id).is_some_and(|t| t.gui_active) {
-                        scene_dirty = true;
-                    }
+                    desktop.apply_shell_output(win_id, &text);
                 }
                 InputEvent::ShellExited { win_id } => {
                     if let Some(mut live) = native.windows.remove(&win_id) {
@@ -1902,12 +2452,10 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
                         }
                         let _ = live.child.wait();
                     }
-                    scene_dirty |= desktop.remove_window(win_id);
+                    desktop.remove_window(win_id);
                 }
                 InputEvent::Config(prepared) => {
-                    if let OfferOutcome::Rejected(_) = native.watcher.offer(*prepared) {
-                        scene_dirty = true;
-                    }
+                    native.watcher.offer(*prepared);
                 }
                 InputEvent::ConfigPointer(reading) => {
                     if let Some(request) = native.watcher.observe(reading) {
@@ -1916,7 +2464,7 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
                 }
                 #[cfg(target_os = "r9")]
                 InputEvent::WinNotice(notice) => {
-                    scene_dirty |= (|| -> bool {
+                    let _ = (|| -> bool {
                         use crate::wctl::{WctlVerb, parse_wctl};
                         match notice {
                             WinDevNotice::GuiChanged { win_id, active } => {
@@ -1980,7 +2528,6 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
                                 dirty
                             }
                         }
-    
                     })();
                 }
                 InputEvent::Failed(error) => return Err(io::Error::other(error)),
@@ -1989,10 +2536,10 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
 
         let now = elapsed_ms(clock);
         let fb = input.tick(&mut desktop, now);
-        scene_dirty |= fb.dirty | native.run(&mut desktop, fb.actions);
+        native.run(&mut desktop, fb.actions);
         if desktop.take_capture_lost() {
             let fb = input.cancel(&mut desktop, CancelReason::CaptureDestroyed);
-            scene_dirty |= fb.dirty | native.run(&mut desktop, fb.actions);
+            native.run(&mut desktop, fb.actions);
         }
         if let Some(probe) = native.watcher.poll_probe(now) {
             let _ = native.probe_tx.send(probe);
@@ -2009,22 +2556,39 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
             for live in native.windows.values() {
                 live.shared.set_scroll_source(desktop.scroll_file.clone());
             }
-            scene_dirty = true;
         }
         log_all(native.watcher.take_diagnostics());
 
-        native.sync_live_windows(&desktop);
-        if scene_dirty || presenter.last_cursor.is_none() {
-            presenter.full(&mut native, &mut renderer, &desktop, pointer_at)?;
-        } else if cursor_moved {
-            presenter.cursor(&mut native, &mut renderer, &desktop, pointer_at)?;
+        for rect in composite.poll(now, desktop.terms.values().any(|t| t.gui_active)) {
+            presenter.invalidate(rect);
         }
+        native.sync_live_windows(&desktop);
+        native.present(&mut device, &mut presenter, &mut renderer, &desktop, pointer_at)?;
         log_all(renderer.take_diagnostics());
+        if stats {
+            let perf = PerfCounters { damage_polls: composite.polls(), ..presenter.perf(&renderer) };
+            if perf.frames != last_perf.frames || perf.cursor_moves != last_perf.cursor_moves {
+                eprintln!("rio: stats {:?}", perf.since(&last_perf));
+            }
+            last_perf = perf;
+        }
     }
     Err(io::Error::new(io::ErrorKind::UnexpectedEof, "both input streams closed"))
 }
 
 impl Native {
+    fn present<S: AssetSource>(
+        &mut self,
+        device: &mut DeviceSurface,
+        presenter: &mut Presenter,
+        renderer: &mut SceneRenderer<S>,
+        desktop: &WindowedDesktop,
+        at: Point,
+    ) -> io::Result<()> {
+        let mut target = DrawTarget { dev: device, display: &mut self.display, windows: &self.windows };
+        presenter.present(&mut target, renderer, desktop, at)
+    }
+
     fn sync_live_windows(&mut self, desktop: &WindowedDesktop) {
         let focused = desktop.wm.focused();
         for (&id, live) in self.windows.iter_mut() {
@@ -2199,151 +2763,108 @@ impl Native {
     }
 }
 
-/// Screen presentation: the retained software frame, GUI slices and the pointer.
-struct Presenter {
-    base: Image,
-    pieces: Vec<(WinId, Rectangle)>,
-    cursor_img: r9_draw::Image,
-    cursor_mask: r9_draw::Image,
-    cursor_roles: (Rgba, Rgba),
-    last_cursor: Option<Point>,
+/// Server-side images backing the [`Surface`] on `/dev/draw`.
+struct DeviceSurface {
+    retained: r9_draw::Image,
+    layer: r9_draw::Image,
+    cursor: Option<(Image, r9_draw::Image, r9_draw::Image)>,
+    masks: BTreeMap<u8, r9_draw::Image>,
 }
 
-impl Presenter {
-    fn new<S: AssetSource>(
-        display: &mut Display<FsDrawTransport>,
-        renderer: &mut SceneRenderer<S>,
-        theme: &Theme,
-    ) -> io::Result<Self> {
-        let (cursor_img, cursor_mask) = alloc_cursor_images(display, renderer.pointer(theme))?;
+impl DeviceSurface {
+    fn new(display: &mut Display<FsDrawTransport>, screen: Rectangle) -> io::Result<Self> {
         Ok(Self {
-            base: Image::new(1, 1),
-            pieces: Vec::new(),
-            cursor_img,
-            cursor_mask,
-            cursor_roles: (theme.pointer_fill, theme.pointer_outline),
-            last_cursor: None,
+            retained: display.alloc_image(screen, RGBA32, false, Color::BLACK)?,
+            layer: display.alloc_image(screen, RGBA32, false, Color::TRANSPARENT)?,
+            cursor: None,
+            masks: BTreeMap::new(),
         })
     }
 
-    fn full<S: AssetSource>(
-        &mut self,
-        native: &mut Native,
-        renderer: &mut SceneRenderer<S>,
-        desktop: &WindowedDesktop,
-        at: Point,
-    ) -> io::Result<()> {
-        let plan = renderer.render(&mut self.base, desktop);
-        self.pieces = plan
-            .gui
-            .into_iter()
-            .filter(|(id, _)| native.windows.get(id).is_some_and(|l| l.draw_img.is_some()))
-            .collect();
-        let display = &mut native.display;
-        let screen = display.screen_rect();
-        if self.pieces.is_empty() {
-            upload_with_pointer(display, &mut self.base, renderer, &desktop.style.theme, screen, at)?;
-        } else {
-            upload_rect(display, &self.base, screen)?;
-            self.draw_pieces(display, &native.windows, screen)?;
-            self.device_pointer(display, renderer, &desktop.style.theme, at)?;
-        }
-        self.last_cursor = Some(at);
-        display.flush()
-    }
-
-    /// Restore the retained final slice under the old pointer, then draw it at the new point.
-    fn cursor<S: AssetSource>(
-        &mut self,
-        native: &mut Native,
-        renderer: &mut SceneRenderer<S>,
-        desktop: &WindowedDesktop,
-        at: Point,
-    ) -> io::Result<()> {
-        let display = &mut native.display;
-        let screen = display.screen_rect();
-        if let Some(old) = self.last_cursor {
-            let old_r = cursor_rect(old, screen);
-            if !old_r.is_empty() {
-                upload_rect(display, &self.base, old_r)?;
-                self.draw_pieces(display, &native.windows, old_r)?;
-            }
-        }
-        if self.pieces.is_empty() {
-            upload_with_pointer(display, &mut self.base, renderer, &desktop.style.theme, cursor_rect(at, screen), at)?;
-        } else {
-            self.device_pointer(display, renderer, &desktop.style.theme, at)?;
-        }
-        self.last_cursor = Some(at);
-        display.flush()
-    }
-
-    fn draw_pieces(
-        &self,
-        display: &mut Display<FsDrawTransport>,
-        windows: &BTreeMap<WinId, LiveWindow>,
-        clip: Rectangle,
-    ) -> io::Result<()> {
-        for &(id, piece) in &self.pieces {
-            let Some(img) = windows.get(&id).and_then(|l| l.draw_img.as_ref()) else { continue };
-            if let Some(r) = piece.intersect(clip).and_then(|r| r.intersect(img.rect())) {
-                display.draw_screen(r, img, None, r.min)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn device_pointer<S: AssetSource>(
-        &mut self,
-        display: &mut Display<FsDrawTransport>,
-        renderer: &mut SceneRenderer<S>,
-        theme: &Theme,
-        at: Point,
-    ) -> io::Result<()> {
-        let roles = (theme.pointer_fill, theme.pointer_outline);
-        if roles != self.cursor_roles {
-            (self.cursor_img, self.cursor_mask) = alloc_cursor_images(display, renderer.pointer(theme))?;
-            self.cursor_roles = roles;
-        }
-        let r = cursor_rect(at, display.screen_rect());
-        if !r.is_empty() {
-            display.draw_screen(r, &self.cursor_img, Some(&self.cursor_mask), ZP)?;
-        }
+    fn resize(&mut self, display: &mut Display<FsDrawTransport>, screen: Rectangle) -> io::Result<()> {
+        self.retained = display.alloc_image(screen, RGBA32, false, Color::BLACK)?;
+        self.layer = display.alloc_image(screen, RGBA32, false, Color::TRANSPARENT)?;
         Ok(())
     }
 }
 
-/// Upload `rect` of the frame with the software pointer composited in, leaving `base` unchanged.
-fn upload_with_pointer<S: AssetSource>(
-    display: &mut Display<FsDrawTransport>,
-    base: &mut Image,
-    renderer: &mut SceneRenderer<S>,
-    theme: &Theme,
-    rect: Rectangle,
-    at: Point,
-) -> io::Result<()> {
-    let screen = display.screen_rect();
-    let Some(cur) = cursor_rect(at, screen).intersect(rect) else {
-        return upload_rect(display, base, rect);
-    };
-    let width = base.width as usize;
-    let saved: Vec<Px> = (cur.min.y..cur.max.y)
-        .flat_map(|y| {
-            let i = y as usize * width + cur.min.x as usize;
-            base.pixels[i..i + cur.dx() as usize].to_vec()
-        })
-        .collect();
-    let pointer = renderer.pointer(theme).clone();
-    renderer.compositor.canvas(base, cur).blit(&pointer, at);
-    let result = upload_rect(display, base, rect);
-    for (row, y) in (cur.min.y..cur.max.y).enumerate() {
-        let i = y as usize * width + cur.min.x as usize;
-        let n = cur.dx() as usize;
-        base.pixels[i..i + n].copy_from_slice(&saved[row * n..row * n + n]);
-    }
-    result
+/// The device [`Surface`] for one frame.
+struct DrawTarget<'a> {
+    dev: &'a mut DeviceSurface,
+    display: &'a mut Display<FsDrawTransport>,
+    windows: &'a BTreeMap<WinId, LiveWindow>,
 }
 
+/// `rect` of `image` in devdraw's RGBA32 `[r, g, b, a]` wire order, clipped to the image.
+fn wire_rgba(image: &Image, rect: Rectangle) -> Option<(Rectangle, Vec<u8>)> {
+    let r = rect.intersect(bounds(image))?;
+    let iw = image.width as usize;
+    let mut wire = Vec::with_capacity(area(r) as usize * 4);
+    for y in r.min.y as usize..r.max.y as usize {
+        for p in &image.pixels[y * iw + r.min.x as usize..y * iw + r.max.x as usize] {
+            wire.extend_from_slice(&[p.r, p.g, p.b, p.a]);
+        }
+    }
+    Some((r, wire))
+}
+
+impl Surface for DrawTarget<'_> {
+    fn has_gui(&self, win: WinId) -> bool {
+        self.windows.get(&win).is_some_and(|l| l.draw_img.is_some())
+    }
+
+    fn upload(&mut self, src: &Image, rect: Rectangle, blend: bool) -> io::Result<()> {
+        let Some((r, wire)) = wire_rgba(src, rect) else { return Ok(()) };
+        let DeviceSurface { retained, layer, .. } = &mut *self.dev;
+        if blend {
+            // Straight-alpha layer, then SoverD onto the retained frame.
+            layer.load_pixels(r, &wire, 4)?;
+            retained.draw(r, layer, None, r.min)
+        } else {
+            retained.load_pixels(r, &wire, 4)
+        }
+    }
+
+    fn gui(&mut self, win: WinId, rect: Rectangle, opacity: u8) -> io::Result<()> {
+        let Some(img) = self.windows.get(&win).and_then(|l| l.draw_img.as_ref()) else { return Ok(()) };
+        let Some(r) = rect.intersect(img.rect()) else { return Ok(()) };
+        let DeviceSurface { retained, masks, .. } = &mut *self.dev;
+        if opacity >= 100 {
+            return retained.draw(r, img, None, r.min);
+        }
+        // Replicated 1×1 alpha mask: SoverD at the body opacity.
+        let mask = match masks.entry(opacity) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                let a = u32::from(scale_alpha(255, opacity));
+                let unit = Rectangle::from_coords(0, 0, 1, 1);
+                e.insert(self.display.alloc_image(unit, RGBA32, true, Color(a * 0x0101_0101))?)
+            }
+        };
+        retained.draw(r, img, Some(mask), r.min)
+    }
+
+    fn show(&mut self, rect: Rectangle) -> io::Result<()> {
+        self.display.draw_screen(rect, &self.dev.retained, None, rect.min)
+    }
+
+    fn pointer(&mut self, at: Point, image: &Image) -> io::Result<()> {
+        if self.dev.cursor.as_ref().is_none_or(|(cached, ..)| cached.pixels != image.pixels) {
+            let (img, mask) = alloc_cursor_images(self.display, image)?;
+            self.dev.cursor = Some((image.clone(), img, mask));
+        }
+        let Some((_, img, mask)) = &self.dev.cursor else { return Ok(()) };
+        let r = cursor_rect(at, self.display.screen_rect());
+        if r.is_empty() {
+            return Ok(());
+        }
+        self.display.draw_screen(r, img, Some(mask), ZP)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.display.flush()
+    }
+}
 fn alloc_cursor_images(
     display: &mut Display<FsDrawTransport>,
     pointer: &Image,
@@ -2425,33 +2946,6 @@ fn cursor_rect(pt: Point, screen: Rectangle) -> Rectangle {
     let x1 = (pt.x + CURSOR_W).clamp(screen.min.x, screen.max.x);
     let y1 = (pt.y + CURSOR_H).clamp(screen.min.y, screen.max.y);
     Rectangle::from_coords(x0, y0, x1, y1)
-}
-
-/// Upload `rect` in devdraw's RGBA32 `[r, g, b, a]` wire order.
-fn upload_rect<T: DrawTransport + 'static>(
-    display: &mut Display<T>,
-    image: &Image,
-    rect: Rectangle,
-) -> io::Result<()> {
-    let screen = display.screen_rect();
-    let x0 = rect.min.x.clamp(screen.min.x, screen.max.x);
-    let y0 = rect.min.y.clamp(screen.min.y, screen.max.y);
-    let x1 = rect.max.x.clamp(screen.min.x, screen.max.x).min(image.width as i32);
-    let y1 = rect.max.y.clamp(screen.min.y, screen.max.y).min(image.height as i32);
-    if x0 >= x1 || y0 >= y1 {
-        return Ok(());
-    }
-    let clipped = Rectangle::from_coords(x0, y0, x1, y1);
-    let w = (x1 - x0) as usize;
-    let h = (y1 - y0) as usize;
-    let iw = image.width as usize;
-    let mut wire = Vec::with_capacity(w * h * 4);
-    for y in (y0 as usize)..(y1 as usize) {
-        for px in &image.pixels[y * iw + x0 as usize..y * iw + x1 as usize] {
-            wire.extend_from_slice(&[px.r, px.g, px.b, px.a]);
-        }
-    }
-    display.screen.load_pixels(clipped, &wire, 4)
 }
 
 #[cfg(test)]
