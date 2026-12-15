@@ -13,7 +13,7 @@ use r9_cmdlib::quote;
 use crate::attr::AttrList;
 use crate::des::{self, DES_KEY_LEN};
 use crate::env::Env;
-use crate::keyring::{FindKeyResult, Key, KeyQuery};
+use crate::keyring::{FindKeyResult, Key, KeyQuery, zeroize_bytes};
 use crate::proto::{E_ASPROTO, E_BADKEY, ProtoKind, ProtoState, is_client};
 use crate::rpc::{CoreCtx, FsState, Phase, RpcOutcome};
 use crate::wire::{
@@ -57,6 +57,13 @@ impl Default for P9Sk1State {
             tbuf: [0u8; TICKETLEN + AUTHENTLEN],
             speakfor: false,
         }
+    }
+}
+
+impl Drop for P9Sk1State {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.cchal);
+        zeroize_bytes(&mut self.tbuf);
     }
 }
 

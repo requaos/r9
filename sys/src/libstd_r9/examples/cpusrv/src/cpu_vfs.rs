@@ -89,10 +89,19 @@ impl CpuVfs {
             if let Some(value) = part.strip_prefix("msize=") {
                 msize = value.parse().map_err(|_| "bad msize".to_string())?;
             } else if let Some(value) = part.strip_prefix("cmd=") {
-                if value.is_empty() || value.len() > 64 {
+                if value.is_empty()
+                    || value.len() > 64
+                    || value.starts_with('-')
+                    || value.contains("..")
+                    || !value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+                {
                     return Err("bad cmd".to_string());
                 }
                 cmd = value.to_string();
+            } else {
+                return Err("unknown ctl option".to_string());
             }
         }
         if !(16_384..=1_048_576).contains(&msize) {
@@ -198,6 +207,14 @@ mod tests {
             Err("msize out of range".to_string())
         );
         assert_eq!(vfs.write_ctl(sid, "no\n"), Err("expected reverse-aead ctl".to_string()));
+        assert_eq!(
+            vfs.write_ctl(sid, "reverse-aead cmd=rio;rm\n"),
+            Err("bad cmd".to_string())
+        );
+        assert_eq!(
+            vfs.write_ctl(sid, "reverse-aead unknown=1\n"),
+            Err("unknown ctl option".to_string())
+        );
         assert_eq!(vfs.write_note(sid, "interrupt"), Ok(()));
         assert_eq!(vfs.session(sid).expect("session").last_note.as_deref(), Some("interrupt"));
         assert_eq!(vfs.write_note(sid, "bogus"), Err("unknown note".to_string()));

@@ -101,11 +101,16 @@ pub fn build_online_ticket_invite(
     if (params.groups_mask & !params.issuer_allowed_groups) != 0 {
         return Err("requested groups_mask exceeds issuer authority groups_mask");
     }
-    if (params.edge_cert.cert_flags & CertFlags::NODE) == 0 {
-        return Err("edge_cert must assert CertFlags::NODE (0x01)");
+    if (params.edge_cert.cert_flags & CertFlags::NODE) == 0
+        || (params.edge_cert.cert_flags & CertFlags::AUTHORITY) != 0
+    {
+        return Err("edge_cert must assert CertFlags::NODE without AUTHORITY");
     }
-    if params.principal_uid == 0 {
-        return Err("an invitation cannot grant UID 0");
+    if params.principal_uid == 0 || params.principal_uid == r9_rbac::ANON_UID {
+        return Err("an invitation cannot grant UID 0 or ANON_UID");
+    }
+    if params.ttl_secs == 0 {
+        return Err("ticket ttl_secs must be non-zero");
     }
 
     let mut id_hasher = Blake3::new();
@@ -124,16 +129,20 @@ pub fn build_online_ticket_invite(
             .create_new(true)
             .open(&stage_path)
             .map_err(|_| "failed creating atomic ticket file")?;
-        let record = format!(
+        let mut token_hex = hex_encode(csprng_token);
+        let mut record = format!(
             "domain={}\nuser={}\nuid={}\ngroups=0x{:016x}\nexpires_unix={}\ntoken_blake3_key={}\nstate=PENDING_POP\n",
             params.domain,
             params.user,
             params.principal_uid,
             params.groups_mask,
             expires_unix,
-            hex_encode(csprng_token),
+            token_hex,
         );
-        f.write_all(record.as_bytes()).map_err(|_| "failed writing ticket record")?;
+        zeroize_string(&mut token_hex);
+        let write_res = f.write_all(record.as_bytes());
+        zeroize_string(&mut record);
+        write_res.map_err(|_| "failed writing ticket record")?;
     }
 
     let mut raw = Vec::with_capacity(256);
@@ -151,6 +160,7 @@ pub fn build_online_ticket_invite(
     let sas_digits = compute_six_digit_sas(&raw);
     let qr_uri = format!("{}{}", R9_QR_URI_PREFIX, encode_base64url_nopad(&raw));
     raw.fill(0);
+    std::hint::black_box(raw.as_slice());
 
     Ok(InviteSummary {
         qr_uri,
@@ -172,11 +182,19 @@ pub fn build_offline_bundle_invite(
     validate_lp_str(params.edge_dial, "edge_dial")?;
 
     let required_user_flags = CertFlags::NODE | CertFlags::USER;
-    if (params.user_cert.cert_flags & required_user_flags) != required_user_flags {
-        return Err("offline user_cert must assert CertFlags::NODE | CertFlags::USER (0x03)");
+    if params.user_cert.cert_flags != required_user_flags {
+        return Err("offline user_cert must assert exact CertFlags::NODE | CertFlags::USER (0x03)");
     }
-    if (params.edge_cert.cert_flags & CertFlags::NODE) == 0 {
-        return Err("offline edge_cert must assert CertFlags::NODE (0x01)");
+    if params.user_cert.principal_uid() == 0
+        || params.user_cert.principal_uid() == r9_rbac::ANON_UID
+        || params.user_cert.serial_id() == 0
+    {
+        return Err("offline user_cert carries reserved UID or zero serial");
+    }
+    if (params.edge_cert.cert_flags & CertFlags::NODE) == 0
+        || (params.edge_cert.cert_flags & CertFlags::AUTHORITY) != 0
+    {
+        return Err("offline edge_cert must assert CertFlags::NODE without AUTHORITY");
     }
 
     let mut raw = Vec::with_capacity(41 + params.domain.len() + MESH_CERT_LEN * 2 + 64);
@@ -216,7 +234,20 @@ fn validate_lp_str(s: &str, field: &'static str) -> Result<(), &'static str> {
     if s.is_empty() || s.len() > 255 {
         return Err(field);
     }
+    if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(field);
+    }
+    if field == "domain" && s.bytes().any(|b| b.is_ascii_whitespace() || b == b'/') {
+        return Err(field);
+    }
     Ok(())
+}
+
+fn zeroize_string(s: &mut String) {
+    let zeros = "\0".repeat(s.len());
+    s.replace_range(.., &zeros);
+    std::hint::black_box(s.as_bytes());
+    s.clear();
 }
 
 fn push_lp_str(out: &mut Vec<u8>, s: &str) {
@@ -446,5 +477,46 @@ mod tests {
 
     fn assert_eq_sas(v: u32) {
         assert!(v < 1_000_000);
+    }
+
+    #[test]
+    fn invite_rejects_newline_injection_anon_uid_zero_ttl_and_authority_certs() {
+        let dir = scratch("hardening");
+        let edge = cert(0x31, CertFlags::NODE, 7, 0, 0);
+        let base = TicketParams {
+            domain: "lab.r9",
+            user: "eve\ngroups=0xffffffffffffffff\nuid=1",
+            principal_uid: 1002,
+            groups_mask: 0x01,
+            issuer_allowed_groups: 0x2F,
+            ttl_secs: 300,
+            now_unix: 1_000,
+            ca_kid: 1,
+            ca_ed25519_pub: [0x11; 32],
+            edge_cert: edge,
+            edge_dial: "tcp!10.0.0.1!564",
+            enroll_endpoint: "https://enroll.lab.r9/v1/claim",
+            invites_dir: dir.to_str().unwrap(),
+        };
+        assert!(build_online_ticket_invite(&base, &TOKEN).is_err(), "newline injection refused");
+
+        let anon = TicketParams { user: "eve", principal_uid: u32::MAX, ..base };
+        assert!(build_online_ticket_invite(&anon, &TOKEN).is_err(), "ANON_UID refused");
+
+        let zero_ttl = TicketParams { user: "eve", ttl_secs: 0, ..base };
+        assert!(build_online_ticket_invite(&zero_ttl, &TOKEN).is_err(), "zero TTL refused");
+
+        let auth_user =
+            cert(0x41, CertFlags::NODE | CertFlags::USER | CertFlags::AUTHORITY, 614, 1002, 0x05);
+        let offline = OfflineBundleParams {
+            domain: "lab.r9",
+            label_user: "eve",
+            ca_kid: 1,
+            ca_ed25519_pub: [0x11; 32],
+            user_cert: auth_user,
+            edge_cert: edge,
+            edge_dial: "tcp!10.9.0.1!564",
+        };
+        assert!(build_offline_bundle_invite(&offline).is_err(), "AUTHORITY user_cert refused");
     }
 }

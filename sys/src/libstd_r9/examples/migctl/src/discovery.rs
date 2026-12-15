@@ -67,10 +67,15 @@ impl SelectorPolicy {
     }
 
     fn eligible(&self, peer: &Peer) -> bool {
+        let crl_ok = if self.revoked_serials.is_empty() {
+            true
+        } else {
+            peer.cert_serial.is_some_and(|serial| !self.revoked_serials.contains(&serial))
+        };
         peer.arch == self.local_arch
             && peer.health.is_healthy()
             && !peer.revoked
-            && peer.cert_serial.is_none_or(|serial| !self.revoked_serials.contains(&serial))
+            && crl_ok
             && peer.ram_free_mb >= self.min_ram_free_mb
             && peer.groups_mask & self.required_groups == self.required_groups
     }
@@ -124,7 +129,12 @@ pub fn parse_descriptor(node_hex: &str, text: &str) -> Result<Peer, String> {
             "arch" => arch = Some(normalize_arch(value)),
             "ram_free_mb" | "ramfree" => ram_free_mb = parse_number(value)?,
             "req_group" | "groups" | "groups_mask" => groups_mask = parse_number(value)?,
-            "serial" | "cert_serial" => cert_serial = Some(parse_number(value)? as u32),
+            "serial" | "cert_serial" => {
+                let raw = parse_number(value)?;
+                let serial = u32::try_from(raw)
+                    .map_err(|_| format!("beacon {node_hex}: cert_serial out of range: {value}"))?;
+                cert_serial = Some(serial);
+            }
             "venus" => venus = value == "1" || value.eq_ignore_ascii_case("true"),
             "vm" => vm = value == "1" || value.eq_ignore_ascii_case("true"),
             _ => {}
@@ -179,8 +189,8 @@ pub fn load_peers(
     revoked_path: Option<&Path>,
 ) -> Result<Vec<Peer>, String> {
     let revoked = match revoked_path {
-        Some(path) if path.exists() => read_revoked_serials(path)?,
-        _ => BTreeSet::new(),
+        Some(path) => read_revoked_serials(path)?,
+        None => BTreeSet::new(),
     };
     let mut peers = Vec::new();
     let entries =
@@ -239,7 +249,7 @@ pub fn read_revoked_serials(path: &Path) -> Result<BTreeSet<u32>, String> {
 }
 
 fn parse_number(text: &str) -> Result<u64, String> {
-    match text.strip_prefix("0x") {
+    match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
         Some(hex) => u64::from_str_radix(hex, 16).map_err(|_| format!("bad number {text}")),
         None => text.parse().map_err(|_| format!("bad number {text}")),
     }
@@ -318,18 +328,30 @@ pub fn scan_proc(proc_root: &Path) -> Result<Vec<ProcessEntry>, String> {
             // A process whose ctl cannot be read is not provably migratable.
             continue;
         };
-        let mut sec_flags = 0u32;
+        let mut sec_flags = None;
         let mut arch = None;
+        let mut malformed_sec_flags = false;
         for line in text.lines() {
-            if let Some(value) = line.strip_prefix("sec_flags=")
-                && let Ok(flags) = parse_number(value)
-            {
-                sec_flags = flags as u32;
+            if let Some(value) = line.strip_prefix("sec_flags=") {
+                match parse_number(value.trim()).ok().and_then(|v| u32::try_from(v).ok()) {
+                    Some(flags) => sec_flags = Some(flags),
+                    None => {
+                        malformed_sec_flags = true;
+                        break;
+                    }
+                }
             }
             if let Some(value) = line.strip_prefix("arch=") {
                 arch = Some(normalize_arch(value));
             }
         }
+        if malformed_sec_flags {
+            continue;
+        }
+        let Some(sec_flags) = sec_flags else {
+            // A process without an explicit sec_flags line is not provably migratable.
+            continue;
+        };
         out.push(ProcessEntry { pid, sec_flags, arch });
     }
     out.sort_by_key(|proc| proc.pid);

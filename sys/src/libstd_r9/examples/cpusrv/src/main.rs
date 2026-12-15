@@ -52,6 +52,11 @@ impl StdFactotum {
 
 impl FactotumRpc for StdFactotum {
     fn start_server(&mut self, domain: &str) -> Result<(), String> {
+        if domain.is_empty()
+            || domain.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'\'' || b == b'"')
+        {
+            return Err("invalid auth domain".to_string());
+        }
         let path = &self.path;
         let mut file = OpenOptions::new()
             .read(true)
@@ -80,14 +85,20 @@ impl FactotumRpc for StdFactotum {
         if !reply.starts_with(b"write ") {
             return Err("initiator MeshCert verification failed in factotum".to_string());
         }
-        Ok(reply[6..].try_into().expect("fixed length"))
+        reply[6..].try_into().map_err(|_| "malformed Msg2 length".to_string())
     }
 
     fn read_done(&mut self) -> Result<([u8; 32], AuthenticatedClientIdentity), String> {
         let mut file = self.file.take().ok_or("factotum not started")?;
         let mut raw = [0u8; FACTOTUM_SERVER_DONE_LEN];
-        file.read_exact(&mut raw).map_err(|_| "factotum done read failed".to_string())?;
+        if file.read_exact(&mut raw).is_err() {
+            raw.fill(0);
+            core::hint::black_box(&raw);
+            return Err("factotum done read failed".to_string());
+        }
         if !raw.starts_with(b"done ") {
+            raw.fill(0);
+            core::hint::black_box(&raw);
             return Err("malformed factotum done grant".to_string());
         }
         let mut session_secret = [0u8; 32];
@@ -96,12 +107,16 @@ impl FactotumRpc for StdFactotum {
         cap_token.copy_from_slice(&raw[37..69]);
         let mut peer_node_id = [0u8; 16];
         peer_node_id.copy_from_slice(&raw[69..85]);
-        let principal_uid = u32::from_le_bytes(raw[85..89].try_into().expect("4"));
-        let leaf_serial = u32::from_le_bytes(raw[89..93].try_into().expect("4"));
-        let delegated_parent_serial = u32::from_le_bytes(raw[93..97].try_into().expect("4"));
-        let delegated_parent_uid = u32::from_le_bytes(raw[97..101].try_into().expect("4"));
-        let groups_mask = u64::from_le_bytes(raw[101..109].try_into().expect("8"));
-        let server_epoch = u16::from_le_bytes(raw[109..111].try_into().expect("2"));
+        let principal_uid = u32::from_le_bytes([raw[85], raw[86], raw[87], raw[88]]);
+        let leaf_serial = u32::from_le_bytes([raw[89], raw[90], raw[91], raw[92]]);
+        let delegated_parent_serial = u32::from_le_bytes([raw[93], raw[94], raw[95], raw[96]]);
+        let delegated_parent_uid = u32::from_le_bytes([raw[97], raw[98], raw[99], raw[100]]);
+        let groups_mask = u64::from_le_bytes([
+            raw[101], raw[102], raw[103], raw[104], raw[105], raw[106], raw[107], raw[108],
+        ]);
+        let server_epoch = u16::from_le_bytes([raw[109], raw[110]]);
+        raw.fill(0);
+        core::hint::black_box(&raw);
         Ok((
             session_secret,
             AuthenticatedClientIdentity {

@@ -21,9 +21,11 @@ use crypto::noise_ik::{
     MSG1_LEN, MSG2_LEN, ResponderHandshake, X25519,
 };
 
+use r9_cmdlib::quote;
+
 use crate::attr::AttrList;
 use crate::env::Env;
-use crate::keyring::{FindKeyResult, Key, KeyQuery};
+use crate::keyring::{FindKeyResult, Key, KeyQuery, zeroize_bytes};
 use crate::proto::{ProtoKind, ProtoState, is_client};
 use crate::rpc::{CoreCtx, FsState, Phase, RpcOutcome};
 
@@ -48,6 +50,14 @@ impl NoiseState {
     }
 }
 
+impl Drop for NoiseState {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.msg1);
+        zeroize_bytes(&mut self.msg2);
+        zeroize_bytes(&mut self.done);
+    }
+}
+
 impl core::fmt::Debug for NoiseState {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("NoiseState")
@@ -63,7 +73,7 @@ pub(crate) fn find_key<E: Env>(
     dom: &str,
     extra: &str,
 ) -> Option<Key> {
-    let mut mut_line = format!("proto={} dom={}", proto.name(), dom);
+    let mut mut_line = format!("proto={} dom={}", proto.name(), quote(dom));
     if !extra.is_empty() {
         mut_line.push(' ');
         mut_line.push_str(extra);
@@ -79,7 +89,7 @@ pub(crate) fn find_key<E: Env>(
             attr1: &empty,
             noconf: false,
             skip: 0,
-            usedisabled: true,
+            usedisabled: false,
         },
     ) {
         FindKeyResult::Found(key) => Some(key),
@@ -134,24 +144,35 @@ pub fn init<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>) -> RpcOutcome {
     let Some(id) = find_key(ctx, ProtoKind::MeshId, &dom, role_name) else {
         return fss.fail(ctx, &format!("noise_ik: no mesh_id key for dom {dom} ({role_name})"));
     };
-    let Some(local_static) = hex32(id.privattr.find_val("!priv")) else {
+    let Some(mut local_static) = hex32(id.privattr.find_val("!priv")) else {
         return fss.fail(ctx, "noise_ik: mesh_id has no valid !priv");
     };
     let epoch = u16_attr(&id, "epoch");
-    let ephemeral = random32(ctx.env);
+    let mut ephemeral = random32(ctx.env);
 
     if client {
-        let Some(peer) = find_key(ctx, ProtoKind::MeshPeer, &dom, &format!("node={node}")) else {
+        let node_query = format!("node={}", quote(&node));
+        let Some(peer) = find_key(ctx, ProtoKind::MeshPeer, &dom, &node_query) else {
+            zeroize_bytes(&mut local_static);
+            zeroize_bytes(&mut ephemeral);
             return fss.fail(ctx, &format!("noise_ik: no mesh_peer key for node {node}"));
         };
         let Some(rs) = hex32(peer.attr.find_val("rs")) else {
+            zeroize_bytes(&mut local_static);
+            zeroize_bytes(&mut ephemeral);
             return fss.fail(ctx, "noise_ik: mesh_peer has no valid rs");
         };
-        let psk = peer.privattr.find_val("!psk").and_then(|v| hex32(Some(v))).unwrap_or([0u8; 32]);
+        let mut psk =
+            peer.privattr.find_val("!psk").and_then(|v| hex32(Some(v))).unwrap_or([0u8; 32]);
         let cert = match id.attr.find_val("cert") {
             Some(hex) => match unhex(hex).and_then(|b| MeshCert::from_bytes(&b).ok()) {
                 Some(cert) => cert,
-                None => return fss.fail(ctx, "noise_ik: mesh_id cert is malformed"),
+                None => {
+                    zeroize_bytes(&mut local_static);
+                    zeroize_bytes(&mut ephemeral);
+                    zeroize_bytes(&mut psk);
+                    return fss.fail(ctx, "noise_ik: mesh_id cert is malformed");
+                }
             },
             None => MeshCert::empty(),
         };
@@ -165,6 +186,9 @@ pub fn init<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>) -> RpcOutcome {
         };
         let mut initiator =
             InitiatorHandshake::new(&X25519, PROLOGUE, local_static, ephemeral, rs, psk);
+        zeroize_bytes(&mut local_static);
+        zeroize_bytes(&mut ephemeral);
+        zeroize_bytes(&mut psk);
         let mut msg1 = [0u8; MSG1_LEN];
         if initiator.write_msg1(&X25519, &payload, &mut msg1).is_err() {
             return fss.fail(ctx, "noise_ik: Message 1 could not be written");
@@ -182,10 +206,13 @@ pub fn init<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>) -> RpcOutcome {
         return RpcOutcome::Ok;
     }
 
-    let psk = find_key(ctx, ProtoKind::MeshPeer, &dom, "")
+    let mut psk = find_key(ctx, ProtoKind::MeshPeer, &dom, "")
         .and_then(|k| k.privattr.find_val("!psk").and_then(|v| hex32(Some(v))))
         .unwrap_or([0u8; 32]);
     let responder = ResponderHandshake::new(&X25519, PROLOGUE, local_static, ephemeral, psk);
+    zeroize_bytes(&mut local_static);
+    zeroize_bytes(&mut ephemeral);
+    zeroize_bytes(&mut psk);
     fss.ps = Some(ProtoState::NoiseIk(NoiseState {
         client: false,
         step: 0,
@@ -206,26 +233,40 @@ pub fn read<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, out: &mut [u8])
     };
     match (state.client, state.step) {
         (true, 0) => {
-            let mut msg = Vec::with_capacity(6 + state.msg1.len());
+            let need = 6 + state.msg1.len();
+            if out.len() < need {
+                return RpcOutcome::Toosmall(need);
+            }
+            let mut msg = Vec::with_capacity(need);
             msg.extend_from_slice(b"write ");
             msg.extend_from_slice(&state.msg1);
             state.step = 1;
             copy_out(fss, out, &msg)
         }
         (false, 1) => {
-            let mut msg = Vec::with_capacity(6 + state.msg2.len());
+            let need = 6 + state.msg2.len();
+            if out.len() < need {
+                return RpcOutcome::Toosmall(need);
+            }
+            let mut msg = Vec::with_capacity(need);
             msg.extend_from_slice(b"write ");
             msg.extend_from_slice(&state.msg2);
             state.step = 2;
             copy_out(fss, out, &msg)
         }
         (_, 2) if !state.done.is_empty() => {
-            let mut msg = Vec::with_capacity(5 + DONE_LEN);
+            let need = 5 + state.done.len();
+            if out.len() < need {
+                return RpcOutcome::Toosmall(need);
+            }
+            let mut msg = Vec::with_capacity(need);
             msg.extend_from_slice(b"done ");
             msg.extend_from_slice(&state.done);
             state.step = 3;
             fss.phase = Phase::Established;
-            copy_out(fss, out, &msg)
+            let res = copy_out(fss, out, &msg);
+            zeroize_bytes(&mut msg);
+            res
         }
         _ => fss.phase_error("read"),
     }
@@ -243,7 +284,9 @@ pub fn write<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, data: &[u8]) -
         let Some(initiator) = state.initiator.take() else {
             return fss.fail(ctx, "noise_ik: no initiator state");
         };
-        let msg2: [u8; MSG2_LEN] = data.try_into().expect("the length was checked");
+        let Ok(msg2): Result<[u8; MSG2_LEN], _> = data.try_into() else {
+            return fss.phase_error("write");
+        };
         let outcome = match initiator.read_msg2(&X25519, &msg2) {
             Ok(outcome) => outcome,
             Err(e) => return fss.fail(ctx, &format!("noise_ik: Message 2 refused: {e:?}")),
@@ -260,7 +303,9 @@ pub fn write<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, data: &[u8]) -
     let Some(mut responder) = state.responder.take() else {
         return fss.fail(ctx, "noise_ik: no responder state");
     };
-    let msg1: [u8; MSG1_LEN] = data.try_into().expect("the length was checked");
+    let Ok(msg1): Result<[u8; MSG1_LEN], _> = data.try_into() else {
+        return fss.phase_error("write");
+    };
     let (peer_static, auth) = match responder.read_msg1(&X25519, &msg1) {
         Ok(pair) => pair,
         Err(e) => return fss.fail(ctx, &format!("noise_ik: Message 1 refused: {e:?}")),
@@ -275,30 +320,35 @@ pub fn write<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, data: &[u8]) -
         return fss.fail(ctx, "noise_ik: mesh_ca has no valid pub");
     };
     let epoch = u16_attr(&ca, "epoch");
-    if auth.has_cert() {
-        let crl = load_crl(ctx, &dom, &ca_pub);
-        if let Err(e) = auth.cert.verify(
-            &DalekEd25519,
-            &crl,
-            &hash_auth_domain(&dom),
-            &ca_pub,
-            CertFlags::NODE,
-            epoch,
-            Some(&peer_static),
-        ) {
-            return fss.fail(ctx, &format!("noise_ik: peer certificate refused: {e:?}"));
-        }
+    if !auth.has_cert() {
+        return fss.fail(ctx, "noise_ik: peer presented no certificate");
+    }
+    let crl = match load_crl(ctx, &dom, &ca_pub) {
+        Ok(crl) => crl,
+        Err(e) => return fss.fail(ctx, &format!("noise_ik: {e}")),
+    };
+    if let Err(e) = auth.cert.verify(
+        &DalekEd25519,
+        &crl,
+        &hash_auth_domain(&dom),
+        &ca_pub,
+        CertFlags::NODE,
+        epoch,
+        Some(&peer_static),
+    ) {
+        return fss.fail(ctx, &format!("noise_ik: peer certificate refused: {e:?}"));
     }
     let principal = auth.cert.principal_uid();
     let serial = auth.cert.serial_id();
     let groups = auth.cert.groups_mask();
-    let token = cap_token(principal, serial, epoch);
+    let mut token = cap_token(ctx.env, principal, serial, epoch);
     let grant = CapGrant {
         cap_token: token,
         principal_uid_le: principal.to_le_bytes(),
         cert_serial_le: serial.to_le_bytes(),
         groups_mask_le: groups.to_le_bytes(),
     };
+    zeroize_bytes(&mut token);
     let mut msg2 = [0u8; MSG2_LEN];
     let outcome = match responder.write_msg2(&X25519, &grant, &mut msg2) {
         Ok(outcome) => outcome,
@@ -327,59 +377,75 @@ fn done_bytes(outcome: &HandshakeOutcome) -> Vec<u8> {
     done
 }
 
-fn cap_token(principal: u32, serial: u32, epoch: u16) -> [u8; 32] {
+fn cap_token<E: Env>(env: &mut E, principal: u32, serial: u32, epoch: u16) -> [u8; 32] {
+    let mut key = random32(env);
     let mut message = [0u8; 10];
     message[..4].copy_from_slice(&principal.to_le_bytes());
     message[4..8].copy_from_slice(&serial.to_le_bytes());
     message[8..10].copy_from_slice(&epoch.to_le_bytes());
-    crypto::mac::blake3_keyed(&[0x42; 32], &message)
+    let token = crypto::mac::blake3_keyed(&key, &message);
+    zeroize_bytes(&mut key);
+    token
 }
 
-pub(crate) fn load_crl<E: Env>(ctx: &mut CoreCtx<'_, E>, dom: &str, ca_pub: &[u8; 32]) -> RoaringCrl {
+pub(crate) fn load_crl<E: Env>(
+    ctx: &mut CoreCtx<'_, E>,
+    dom: &str,
+    ca_pub: &[u8; 32],
+) -> Result<RoaringCrl, String> {
     let Some(key) = find_key(ctx, ProtoKind::MeshCrl, dom, "") else {
-        return RoaringCrl::default();
+        return Ok(RoaringCrl::default());
     };
     if let Some(path) = key.attr.find_val("path") {
-        let Ok(raw) = ctx.env.read_file(path) else {
-            return RoaringCrl::default();
-        };
+        let raw = ctx.env.read_file(path).map_err(|e| format!("CRL read failed ({path}): {e}"))?;
         let domain = hash_auth_domain(dom);
-        let Ok((header, serials, uids)) = SignedCrlHeader::decode_and_verify(
+        let (header, serials, uids) = SignedCrlHeader::decode_and_verify(
             &DalekEd25519,
             &raw,
             &domain,
             0,
             |_| Some(*ca_pub),
-        ) else {
-            return RoaringCrl::default();
-        };
-        return RoaringCrl {
-            serials: RoaringSet::from_bytes(serials).unwrap_or_default(),
-            uids: RoaringSet::from_bytes(uids).unwrap_or_default(),
+        )
+        .map_err(|e| format!("CRL header verification failed ({path}): {e:?}"))?;
+        let serials = RoaringSet::from_bytes(serials)
+            .map_err(|e| format!("CRL serial bitmap malformed ({path}): {e:?}"))?;
+        let uids = RoaringSet::from_bytes(uids)
+            .map_err(|e| format!("CRL uid bitmap malformed ({path}): {e:?}"))?;
+        return Ok(RoaringCrl {
+            serials,
+            uids,
             min_valid_epoch: header.min_valid_epoch(),
-        };
+        });
     }
-    let serials = key
-        .attr
-        .find_val("serials")
-        .map(|s| {
-            s.split(',')
-                .filter_map(|v| v.trim().parse::<u32>().ok())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let uids = key
-        .attr
-        .find_val("uids")
-        .map(|s| {
-            s.split(',')
-                .filter_map(|v| v.trim().parse::<u32>().ok())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    RoaringCrl {
+    let parse_csv_u32 = |raw: Option<&str>, field: &str| -> Result<Vec<u32>, String> {
+        let Some(s) = raw else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for part in s.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let val = trimmed
+                .parse::<u32>()
+                .map_err(|_| format!("invalid u32 in mesh_crl {field}={s}"))?;
+            out.push(val);
+        }
+        Ok(out)
+    };
+    let serials = parse_csv_u32(key.attr.find_val("serials"), "serials")?;
+    let uids = parse_csv_u32(key.attr.find_val("uids"), "uids")?;
+    let min_valid_epoch = match key.attr.find_val("floor") {
+        Some(v) => v
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| format!("invalid u16 floor in mesh_crl floor={v}"))?,
+        None => 0,
+    };
+    Ok(RoaringCrl {
         serials: RoaringSet::from_values(serials),
         uids: RoaringSet::from_values(uids),
-        min_valid_epoch: u16_attr(&key, "floor"),
-    }
+        min_valid_epoch,
+    })
 }

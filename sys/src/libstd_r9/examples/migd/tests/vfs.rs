@@ -312,3 +312,92 @@ fn unknown_sessions_and_bad_commands_are_refused() {
     assert!(fs.write(&mut new, 0, b"begin arch=riscv64 pid=1\n").is_err(), "unknown arch refused");
     assert!(fs.write(&mut new, 0, b"wat\n").is_err(), "unknown command refused");
 }
+
+#[test]
+fn commit_without_reclaim_ram_overflow_snap_oom_and_unopened_new_are_rejected() {
+    let target = SimTarget::new(MigArch::X86_64, 4096);
+    let mut fs = MigFs::new(target);
+
+    // Unopened sessions/new must not execute root ctl commands like drain.
+    let mut unopened = attach(&mut fs);
+    walk(&mut fs, &mut unopened, &[b"sessions", b"new"]);
+    assert!(fs.write(&mut unopened, 0, b"drain\n").is_err());
+
+    // Huge ram_pages must not overflow ram_pages * PAGE_SIZE and wrap to 0 MiB.
+    let mut new = open(&mut fs, &[b"sessions", b"new"], OWRITE);
+    let _ = read_all(&mut fs, &mut new);
+    let overflow_pages = 1u64 << 52;
+    assert!(
+        fs.write(
+            &mut new,
+            0,
+            format!("begin arch=x86_64 pid=9 ram_pages={overflow_pages} key={}\n", key_hex())
+                .as_bytes()
+        )
+        .is_err(),
+        "ram_pages overflow must be rejected"
+    );
+
+    // Valid begin for session 1.
+    write_all(
+        &mut fs,
+        &mut new,
+        format!("begin arch=x86_64 pid=9 sec_flags=0 mm_epoch=1 key={}\n", key_hex()).as_bytes(),
+    );
+
+    // Malicious ns_blob_bytes = u32::MAX in a 40-byte header must fail closed without OOM.
+    let mut snap = open(&mut fs, &[b"sessions", b"1", b"snap"], OWRITE);
+    let oom_header = ProcSnapHeader {
+        arch: MigArch::X86_64,
+        proc_sec_flags: 0,
+        pid: 9,
+        thread_count: 1,
+        fd_count: 0,
+        ns_mount_count: 0,
+        ureg_blob_bytes: 0,
+        ns_blob_bytes: 0xFFFF_FFF8,
+    };
+    let mut oom_bytes = [0u8; ProcSnapHeader::LEN];
+    oom_header.encode(&mut oom_bytes).unwrap();
+    assert!(fs.write(&mut snap, 0, &oom_bytes).is_err(), "oversized ns_blob_bytes must fail");
+
+    // Truncated fd_count > 0 must fail closed rather than fabricating synthetic fds.
+    let trunc_header = ProcSnapHeader {
+        arch: MigArch::X86_64,
+        proc_sec_flags: 0,
+        pid: 9,
+        thread_count: 1,
+        fd_count: 1,
+        ns_mount_count: 0,
+        ureg_blob_bytes: 0,
+        ns_blob_bytes: 0,
+    };
+    let mut trunc_bytes = [0u8; ProcSnapHeader::LEN];
+    trunc_header.encode(&mut trunc_bytes).unwrap();
+    assert!(fs.write(&mut snap, 0, &trunc_bytes).is_err(), "truncated fd table must fail");
+
+    // Snapshot with a stateful FD: skipping reclaim and jumping directly to commit MUST fail!
+    let handle = StatefulHandle { slot_idx: 4, r#gen: 2, shard_id: 0, flags: 0, epoch: 1 };
+    let record = SnapFdRecord {
+        fd: 7,
+        open_mode: OWRITE,
+        mount_slot: 0,
+        offset: 0,
+        payload: SnapFdPayload::Stateful {
+            handle,
+            lease_generation: 3,
+            volatility: VolatilityClass::Leased,
+            chan_untrusted_wire: false,
+        },
+    };
+    let mut snap_bytes = vec![0u8; ProcSnapHeader::LEN + SnapFdRecord::LEN];
+    trunc_header.encode(&mut snap_bytes[..ProcSnapHeader::LEN]).unwrap();
+    record.encode(&mut snap_bytes[ProcSnapHeader::LEN..]).unwrap();
+    write_all(&mut fs, &mut snap, &snap_bytes);
+
+    let mut ctl = open(&mut fs, &[b"sessions", b"1", b"ctl"], OWRITE);
+    assert!(
+        fs.write(&mut ctl, 0, b"commit\n").is_err(),
+        "commit without Treclaim(LIVE_SWAP) on stateful FD must fail closed"
+    );
+}

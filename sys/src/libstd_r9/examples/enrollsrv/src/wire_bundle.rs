@@ -118,6 +118,9 @@ impl EnrollBundle {
         if buf.len() < 6 || buf[0..5] != ENROLL_BUNDLE_MAGIC {
             return Err(CertError::Truncated);
         }
+        if (buf[5] & !BUNDLE_FLAG_HAS_SUBCA) != 0 {
+            return Err(CertError::UnsupportedVersion(buf[5]));
+        }
         let has_subca = (buf[5] & BUNDLE_FLAG_HAS_SUBCA) != 0;
         let expected = if has_subca { ENROLL_BUNDLE_LEN_WITH_SUBCA } else { ENROLL_BUNDLE_LEN };
         if buf.len() != expected {
@@ -183,7 +186,10 @@ impl PopProofRecord {
 
     /// Decode exactly 56 bytes.
     pub fn from_bytes(buf: &[u8]) -> Result<Self, &'static str> {
-        if buf.len() != POP_RECORD_LEN || buf[0..4] != POP_RECORD_MAGIC {
+        if buf.len() != POP_RECORD_LEN
+            || buf[0..4] != POP_RECORD_MAGIC
+            || buf[52..56] != [0u8; 4]
+        {
             return Err("invalid PopProofRecord framing");
         }
         let serial_id = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
@@ -322,6 +328,25 @@ mod tests {
         assert_eq!(back, record);
         assert!(back.verify_mac(&key));
         assert!(!back.verify_mac(&[0x56; 32]));
+
+        let mut trailing_junk = bytes;
+        trailing_junk[55] = 1;
+        assert!(PopProofRecord::from_bytes(&trailing_junk).is_err());
+
+        let bundle = EnrollBundle {
+            has_subca: false,
+            ca_kid: 1,
+            current_epoch: 1,
+            pop_ttl_secs: 120,
+            ca_ed25519_pub: [0x11; 32],
+            user_cert: cert(0x41, CertFlags::NODE | CertFlags::USER, 1001, 1001),
+            subca_cert: MeshCert::empty(),
+            subca_ed25519_pub: [0u8; 32],
+            edge_cert: cert(0x42, CertFlags::NODE, 7, 0),
+        };
+        let mut bad_flags = bundle.to_bytes();
+        bad_flags[5] = 0x80;
+        assert!(EnrollBundle::from_bytes(&bad_flags).is_err());
     }
 
     fn decode_bundle(bytes: &[u8]) -> EnrollBundle {

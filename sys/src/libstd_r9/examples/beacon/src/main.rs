@@ -8,7 +8,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -66,10 +66,23 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
         None => ("gpu".to_string(), "compute".to_string()),
     };
     let req_group = arg(raw, "-g").map(parse_number).transpose()?.unwrap_or(0);
-    let port = arg(raw, "-p").map(parse_number).transpose()?.unwrap_or(564) as u16;
-    let cert_serial = arg(raw, "-s").map(parse_number).transpose()?.unwrap_or(0) as u32;
+    let port_raw = arg(raw, "-p").map(parse_number).transpose()?.unwrap_or(564);
+    let port = u16::try_from(port_raw).map_err(|_| format!("-p {port_raw}: port out of range"))?;
+    let serial_raw = arg(raw, "-s").map(parse_number).transpose()?.unwrap_or(0);
+    let cert_serial =
+        u32::try_from(serial_raw).map_err(|_| format!("-s {serial_raw}: serial out of range"))?;
     let dom = arg(raw, "-d").unwrap_or("mesh").to_string();
-    let hop_limit = arg(raw, "-h").map(parse_number).transpose()?.unwrap_or(u64::from(DEFAULT_HOP_LIMIT)) as u8;
+    if dom.is_empty()
+        || dom.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'\'' || b == b'"')
+    {
+        return Err(format!("-d {dom:?}: invalid domain"));
+    }
+    let hop_raw = arg(raw, "-h")
+        .map(parse_number)
+        .transpose()?
+        .unwrap_or(u64::from(DEFAULT_HOP_LIMIT));
+    let hop_limit =
+        u8::try_from(hop_raw).map_err(|_| format!("-h {hop_raw}: hop_limit out of range"))?;
     Ok(Args { class, instance, req_group, port, cert_serial, dom, hop_limit })
 }
 
@@ -151,15 +164,10 @@ fn run() -> Result<(), String> {
 }
 
 fn read_ctl(path: &str) -> String {
-    let Ok(mut file) = File::open(path) else {
-        eprintln!("beacon: {path}: open failed");
-        return String::new();
-    };
-    let mut buf = [0u8; 4096];
-    match file.read(&mut buf) {
-        Ok(n) => {
-            println!("beacon: {path} {n} bytes");
-            String::from_utf8_lossy(&buf[..n]).into_owned()
+    match fs::read_to_string(path) {
+        Ok(text) => {
+            println!("beacon: {path} {} bytes", text.len());
+            text
         }
         Err(e) => {
             eprintln!("beacon: {path}: {e}");
@@ -186,7 +194,7 @@ fn current_local(previous: Option<IpAddr>) -> LocalAddr {
     let ip = parse_selftab(&selftab)
         .or(previous)
         .or_else(|| ips_from_ipifc().into_iter().next())
-        .unwrap_or_else(|| "127.0.0.1".parse().expect("a literal"));
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
     LocalAddr::new(ip, linkgen)
 }
 

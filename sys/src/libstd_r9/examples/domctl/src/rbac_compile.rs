@@ -172,15 +172,7 @@ pub fn parse_perm_name(name: &str) -> Result<PermMask, CompileError> {
 }
 
 pub fn normalize_scope_path(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "/" {
-        return "/".to_owned();
-    }
-    if trimmed.starts_with("svc://") {
-        return trimmed.trim_end_matches('/').to_owned();
-    }
-    let clean = trimmed.trim_end_matches('/');
-    if clean.starts_with('/') { clean.to_owned() } else { format!("/{clean}") }
+    r9_rbac::normalize_scope_path(raw)
 }
 
 /// `Keyed_BLAKE3(domain_hash || "r9 rbac scope v1", "r9 scope tpht" || path)`.
@@ -679,59 +671,57 @@ pub fn compile_parsed_config(
         })
         .collect();
 
-    let stateless_epochs = compute_next_stateless_epochs(
-        &ordered_paths,
-        &scope_topo,
-        &scope_role_rules,
-        &principals,
-        prev_snapshot,
-    );
-
-    let scopes: Vec<ScopeRecord> = ordered_paths
+    let new_anon_ceiling =
+        if cfg.anonymous_enable { cfg.anon_perm_ceiling } else { PermMask::EMPTY };
+    let provisional_scopes: Vec<ScopeRecord> = ordered_paths
         .iter()
         .enumerate()
-        .map(|(index, canon_path)| {
-            let scope_id = index as u16;
-            ScopeRecord {
-                scope_id,
-                parent_scope_id: scope_topo[index].1.unwrap_or(0),
-                canon_path: canon_path.clone(),
-                path_hash64: compute_scope_path_hash64(&domain_hash, canon_path),
-                scope_mode: scope_modes[index],
-                stateless_epoch: stateless_epochs[index],
-                flags: 0,
-            }
+        .map(|(index, canon_path)| ScopeRecord {
+            scope_id: index as u16,
+            parent_scope_id: scope_topo[index].1.unwrap_or(0),
+            canon_path: canon_path.clone(),
+            path_hash64: compute_scope_path_hash64(&domain_hash, canon_path),
+            scope_mode: scope_modes[index],
+            stateless_epoch: 1,
+            flags: 0,
         })
         .collect();
-
-    Ok(CompiledPolicyIr {
+    let candidate_ir = CompiledPolicyIr {
         domain_name: domain_name.to_owned(),
         domain_hash,
-        anon_perm_ceiling: if cfg.anonymous_enable {
-            cfg.anon_perm_ceiling
-        } else {
-            PermMask::EMPTY
-        },
-        role_names,
-        providers,
-        claim_maps,
-        scopes,
-        scope_role_rules,
-        principals,
-    })
+        anon_perm_ceiling: new_anon_ceiling,
+        role_names: role_names.clone(),
+        providers: providers.clone(),
+        claim_maps: claim_maps.clone(),
+        scopes: provisional_scopes,
+        scope_role_rules: scope_role_rules.clone(),
+        principals: principals.clone(),
+    };
+    let stateless_epochs =
+        compute_next_stateless_epochs(&ordered_paths, &scope_topo, &candidate_ir, prev_snapshot);
+
+    let mut ir = candidate_ir;
+    for (index, scope) in ir.scopes.iter_mut().enumerate() {
+        scope.stateless_epoch = stateless_epochs[index];
+    }
+    Ok(ir)
 }
 
 fn compute_next_stateless_epochs(
     ordered_paths: &[String],
     scope_topo: &[(u16, Option<u16>)],
-    new_rules: &[CompiledScopeRoleRuleIr],
-    new_principals: &[CompiledPrincipalIr],
+    candidate_ir: &CompiledPolicyIr,
     previous: Option<&DecodedPolicySnapshot>,
 ) -> Vec<u16> {
     let count = ordered_paths.len();
     let Some(previous) = previous else {
         return vec![1u16; count];
     };
+
+    let old_policy = previous.to_decoded_policy();
+    let new_policy = crate::rbac_wire::DecodedPolicySnapshot::from_ir(candidate_ir).to_decoded_policy();
+    let old_idx = r9_rbac::PolicyScopeIndex::new(&old_policy);
+    let new_idx = r9_rbac::PolicyScopeIndex::new(&new_policy);
 
     let previous_scope_by_path: BTreeMap<&str, (u16, u16)> = previous
         .scopes
@@ -742,7 +732,8 @@ fn compute_next_stateless_epochs(
     let mut epochs = vec![1u16; count];
     let mut read_narrowed = vec![false; count];
 
-    let new_rule_map: BTreeMap<(u16, u16), PermMask> = new_rules
+    let new_rule_map: BTreeMap<(u16, u16), PermMask> = candidate_ir
+        .scope_role_rules
         .iter()
         .map(|rule| ((rule.scope_id, rule.role_id), rule.allow.difference(rule.guard_deny)))
         .collect();
@@ -750,10 +741,6 @@ fn compute_next_stateless_epochs(
         .scope_role_rules
         .iter()
         .map(|rule| ((rule.scope_id, rule.role_id), rule.allow.difference(rule.guard_deny)))
-        .collect();
-    let new_principal_map: BTreeMap<(u16, u32), &CompiledPrincipalIr> = new_principals
-        .iter()
-        .map(|principal| ((principal.provider_slot, principal.principal_uid), principal))
         .collect();
 
     for (index, path) in ordered_paths.iter().enumerate() {
@@ -764,26 +751,52 @@ fn compute_next_stateless_epochs(
         };
         epochs[index] = old_epoch.max(1);
 
+        // 1. Check recorded principals (including cross-role guardrailDeny, ceiling, provider.enabled).
         for old_principal in &previous.principals {
             let old_had_read =
                 previous.eval_principal_perm(old_principal, old_scope_id).contains(PermMask::READ);
             if !old_had_read {
                 continue;
             }
-            let still_has_read = match new_principal_map
-                .get(&(old_principal.provider_slot, old_principal.principal_uid))
-            {
-                Some(new_principal) => {
-                    eval_ir_principal_read(new_principal, new_scope_id, &new_rule_map)
-                }
-                None => false,
-            };
+            let still_has_read = new_policy
+                .resolve_principal(old_principal.provider_slot, old_principal.principal_uid, 0)
+                .is_some_and(|ctx| ctx.evaluate_scope(&new_idx, new_scope_id).contains(PermMask::READ));
             if !still_has_read {
                 read_narrowed[index] = true;
                 break;
             }
         }
 
+        // 2. Check anonymous Tier-0 READ narrowing (disable or permCeiling/ACL change).
+        if !read_narrowed[index]
+            && old_policy.resolve_anonymous().evaluate_scope(&old_idx, old_scope_id).contains(PermMask::READ)
+            && !new_policy.resolve_anonymous().evaluate_scope(&new_idx, new_scope_id).contains(PermMask::READ)
+        {
+            read_narrowed[index] = true;
+        }
+
+        // 3. Check transient provider default/claim READ narrowing (e.g. provider-disable or ceiling drop).
+        if !read_narrowed[index] {
+            'prov: for old_prov in &previous.providers {
+                for claims in [0u64, u64::MAX] {
+                    let probe_uid = u32::MAX - 1;
+                    let old_had = old_policy
+                        .resolve_principal(old_prov.provider_slot, probe_uid, claims)
+                        .is_some_and(|c| c.evaluate_scope(&old_idx, old_scope_id).contains(PermMask::READ));
+                    if old_had {
+                        let new_has = new_policy
+                            .resolve_principal(old_prov.provider_slot, probe_uid, claims)
+                            .is_some_and(|c| c.evaluate_scope(&new_idx, new_scope_id).contains(PermMask::READ));
+                        if !new_has {
+                            read_narrowed[index] = true;
+                            break 'prov;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Check raw per-role rule READ narrowing even when no principal currently holds the role.
         if !read_narrowed[index] {
             for (&(old_scope, role_id), &old_net) in &previous_rule_map {
                 if old_scope == old_scope_id && old_net.contains(PermMask::READ) {
@@ -811,26 +824,6 @@ fn compute_next_stateless_epochs(
         }
     }
     epochs
-}
-
-fn eval_ir_principal_read(
-    principal: &CompiledPrincipalIr,
-    scope_id: u16,
-    rule_map: &BTreeMap<(u16, u16), PermMask>,
-) -> bool {
-    let mut net = PermMask::EMPTY;
-    for &role_id in &principal.active_roles {
-        if let Some(&mask) = rule_map.get(&(scope_id, role_id)) {
-            net = net.union(mask);
-        }
-    }
-    for override_spec in &principal.overrides {
-        if override_spec.scope_id == scope_id {
-            net = net.union(override_spec.allow).difference(override_spec.deny);
-            break;
-        }
-    }
-    net.contains(PermMask::READ)
 }
 
 // --- Nix AST extraction (`mesh.rbac.*`) ---
@@ -1415,5 +1408,67 @@ mod tests {
         "#;
         let error = compile_nix_to_ir("acme.r9", cyclic, None).unwrap_err();
         assert!(matches!(error, CompileError::CyclicRoleHierarchy(_)));
+    }
+
+    #[test]
+    fn normalizes_dotdot_paths_and_bumps_stateless_epoch_on_guardrail_provider_and_anon_revocation()
+    {
+        assert_eq!(normalize_scope_path("/n//fossil/pub/../jv-tapeout/"), "/n/fossil/jv-tapeout");
+
+        let v1 = r#"
+        { mesh.rbac = {
+            roles = {
+              reader = { acls."/pub" = { grant = [ "walk" "read" ]; }; };
+              hold = { acls."/pub" = { guardrailDeny = [ "read" ]; }; };
+            };
+            anonymous = {
+              enable = true;
+              permCeiling = [ "walk" "read" ];
+              acls."/anon" = { grant = [ "walk" "read" ]; };
+            };
+            roadsProviders."partner.r9" = {
+              slot = 1;
+              enabled = true;
+              allowedPermCeiling = [ "walk" "read" ];
+              defaultRoles = [ "reader" ];
+            };
+            memberships = {
+              reader = [ "local:1001" ];
+            };
+        }; }
+        "#;
+        let ir1 = compile_nix_to_ir("acme.r9", v1, None).unwrap();
+        let snap1 = crate::rbac_wire::DecodedPolicySnapshot::from_ir(&ir1);
+
+        // v2: add guardrail role `hold` to local:1001, disable partner.r9, and disable anonymous.
+        let v2 = r#"
+        { mesh.rbac = {
+            roles = {
+              reader = { acls."/pub" = { grant = [ "walk" "read" ]; }; };
+              hold = { acls."/pub" = { guardrailDeny = [ "read" ]; }; };
+            };
+            anonymous = {
+              enable = false;
+              permCeiling = [ "walk" "read" ];
+              acls."/anon" = { grant = [ "walk" "read" ]; };
+            };
+            roadsProviders."partner.r9" = {
+              slot = 1;
+              enabled = false;
+              allowedPermCeiling = [ "walk" "read" ];
+              defaultRoles = [ "reader" ];
+            };
+            memberships = {
+              reader = [ "local:1001" ];
+              hold = [ "local:1001" ];
+            };
+        }; }
+        "#;
+        let ir2 = compile_nix_to_ir("acme.r9", v2, Some(&snap1)).unwrap();
+        let pub_epoch = ir2.scopes.iter().find(|s| s.canon_path == "/pub").unwrap().stateless_epoch;
+        let anon_epoch =
+            ir2.scopes.iter().find(|s| s.canon_path == "/anon").unwrap().stateless_epoch;
+        assert_eq!(pub_epoch, 2, "cross-role guardrailDeny + provider disable must bump epoch");
+        assert_eq!(anon_epoch, 2, "disabling anonymous tier-0 read must bump epoch");
     }
 }

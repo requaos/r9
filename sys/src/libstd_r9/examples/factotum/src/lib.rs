@@ -958,4 +958,216 @@ mod noise_ik_tests {
             "the signed CRL file revokes the client certificate: {text}"
         );
     }
+
+    #[test]
+    fn factotum_mesh_crl_fails_closed_on_missing_or_corrupt_file_and_disabled_keys_are_refused() {
+        let mut ctx = Ctx::new();
+        add_mesh_keys(&mut ctx);
+
+        // Missing CRL file configured via `path=` must fail closed, never admit!
+        ctx.ctl(&format!("key proto=mesh_crl dom={DOM} path=/n/dom/example.dom/missing.roar"));
+        let missing_reply = noise_server_refusal(&mut ctx);
+        assert!(
+            missing_reply.starts_with("error "),
+            "missing CRL file must fail closed: {missing_reply}"
+        );
+
+        // Corrupt/tampered CRL file must also fail closed!
+        ctx.env.files.insert(
+            "/n/dom/example.dom/missing.roar".to_string(),
+            b"R9CRcorrupted-crl-payload".to_vec(),
+        );
+        let corrupt_reply = noise_server_refusal(&mut ctx);
+        assert!(
+            corrupt_reply.starts_with("error "),
+            "corrupt CRL file must fail closed: {corrupt_reply}"
+        );
+
+        // Disabled mesh_id key must not be selected by find_key!
+        let mut disabled_ctx = Ctx::new();
+        disabled_ctx.ctl(&format!(
+            "key proto=mesh_id role=server dom={DOM} disabled=by.admin !priv={}",
+            hex(&SERVER_SEED)
+        ));
+        let mut server = FsState::new("glenda".to_string());
+        let start = disabled_ctx.rpc(
+            &mut server,
+            format!("start proto=noise_ik role=server dom={DOM}").as_bytes(),
+        );
+        assert!(
+            start.starts_with(b"error "),
+            "disabled mesh_id must be refused: {}",
+            String::from_utf8_lossy(&start)
+        );
+    }
+
+    #[test]
+    fn factotum_mesh_beacon_binds_cert_serial_and_node_id() {
+        use crate::proto::mesh_beacon::{BEACON_LEN, BEACON_TBS_LEN};
+        let mut ctx = Ctx::new();
+        let sign_seed = [0x51u8; 32];
+        let sign_pub = DalekEd25519.pubkey_from_seed(&sign_seed);
+        ctx.ctl(&format!(
+            "key proto=mesh_ca dom={DOM} kid=1 epoch=1 pub={}",
+            authority_pub_hex()
+        ));
+        ctx.ctl(&format!(
+            "key proto=mesh_id dom={DOM} !priv={} !sign={}",
+            hex(&CLIENT_SEED),
+            hex(&sign_seed)
+        ));
+        ctx.ctl(&format!(
+            "key proto=mesh_peer dom={DOM} node={} sign={} cert={}",
+            node_hex(CLIENT_SEED),
+            hex(&sign_pub),
+            cert_hex(CLIENT_SEED, 9, 1001)
+        ));
+
+        // First: even with an EMPTY CRL, forging cert_serial = 999 (!= cert.serial_id() == 9)
+        // must be rejected as "bad" (previously returned "ok done ok"!).
+        let mut tbs = [0u8; BEACON_TBS_LEN];
+        tbs[0..6].copy_from_slice(b"R9MSH1");
+        tbs[6..8].copy_from_slice(&1u16.to_le_bytes());
+        tbs[8..10].copy_from_slice(&1u16.to_le_bytes());
+        tbs[10..18].copy_from_slice(&7u64.to_le_bytes());
+        tbs[18..34].copy_from_slice(&node_id_from_pubkey(&X25519.pubkey_from_secret(&CLIENT_SEED)));
+        tbs[34..50].copy_from_slice(&hash_auth_domain(DOM));
+        tbs[90..94].copy_from_slice(&999u32.to_le_bytes());
+        tbs[94] = 4;
+
+        let mut signer = FsState::new("glenda".to_string());
+        assert_eq!(
+            ctx.rpc(&mut signer, format!("start proto=mesh_beacon_sign dom={DOM}").as_bytes()),
+            b"ok"
+        );
+        let mut write = b"write ".to_vec();
+        write.extend_from_slice(&tbs);
+        assert_eq!(ctx.rpc(&mut signer, &write), b"ok");
+        let sig = strip(&ctx.rpc(&mut signer, b"read"), b"ok done ").to_vec();
+
+        let mut frame = [0u8; BEACON_LEN];
+        frame[..BEACON_TBS_LEN].copy_from_slice(&tbs);
+        frame[BEACON_TBS_LEN..].copy_from_slice(&sig);
+
+        let mut verifier = FsState::new("glenda".to_string());
+        assert_eq!(
+            ctx.rpc(
+                &mut verifier,
+                format!("start proto=mesh_beacon_verify dom={DOM} node={}", node_hex(CLIENT_SEED))
+                    .as_bytes()
+            ),
+            b"ok"
+        );
+        let mut wire = b"write ".to_vec();
+        wire.extend_from_slice(&frame);
+        assert_eq!(ctx.rpc(&mut verifier, &wire), b"ok");
+        assert_eq!(
+            ctx.rpc(&mut verifier, b"read"),
+            b"ok done bad",
+            "mismatched cert_serial vs bound cert must be rejected"
+        );
+
+        // Principal UID revocation on bound cert must return "revoked" even if serial is not revoked.
+        tbs[90..94].copy_from_slice(&9u32.to_le_bytes());
+        let mut signer2 = FsState::new("glenda".to_string());
+        assert_eq!(
+            ctx.rpc(&mut signer2, format!("start proto=mesh_beacon_sign dom={DOM}").as_bytes()),
+            b"ok"
+        );
+        let mut write2 = b"write ".to_vec();
+        write2.extend_from_slice(&tbs);
+        assert_eq!(ctx.rpc(&mut signer2, &write2), b"ok");
+        let sig2 = strip(&ctx.rpc(&mut signer2, b"read"), b"ok done ").to_vec();
+        frame[..BEACON_TBS_LEN].copy_from_slice(&tbs);
+        frame[BEACON_TBS_LEN..].copy_from_slice(&sig2);
+
+        ctx.ctl(&format!("key proto=mesh_crl dom={DOM} uids=1001 floor=0"));
+        let mut uid_verifier = FsState::new("glenda".to_string());
+        assert_eq!(
+            ctx.rpc(
+                &mut uid_verifier,
+                format!("start proto=mesh_beacon_verify dom={DOM} node={}", node_hex(CLIENT_SEED))
+                    .as_bytes()
+            ),
+            b"ok"
+        );
+        let mut wire2 = b"write ".to_vec();
+        wire2.extend_from_slice(&frame);
+        assert_eq!(ctx.rpc(&mut uid_verifier, &wire2), b"ok");
+        assert_eq!(
+            ctx.rpc(&mut uid_verifier, b"read"),
+            b"ok done revoked",
+            "revoked principal UID on bound cert must return revoked"
+        );
+    }
+
+    #[test]
+    fn factotum_noise_ik_rejects_certless_peer_and_randomizes_cap_token() {
+        // Cert-less client must be refused by noise_ik server (cannot bypass cert verification).
+        let mut ctx = Ctx::new();
+        ctx.ctl(&format!(
+            "key proto=mesh_ca dom={DOM} kid=1 epoch=1 pub={}",
+            authority_pub_hex()
+        ));
+        ctx.ctl(&format!(
+            "key proto=mesh_id role=client dom={DOM} !priv={}",
+            hex(&CLIENT_SEED)
+        ));
+        ctx.ctl(&format!(
+            "key proto=mesh_id role=server dom={DOM} !priv={}",
+            hex(&SERVER_SEED)
+        ));
+        ctx.ctl(&format!(
+            "key proto=mesh_peer dom={DOM} node={} rs={} !psk={}",
+            node_hex(SERVER_SEED),
+            hex(&X25519.pubkey_from_secret(&SERVER_SEED)),
+            hex(&PSK)
+        ));
+        ctx.ctl(&format!("key proto=mesh_peer dom={DOM} !psk={}", hex(&PSK)));
+        let reply = noise_server_refusal(&mut ctx);
+        assert!(
+            reply.contains("no certificate"),
+            "server must refuse certless peer: {reply}"
+        );
+
+        // Two handshakes must produce distinct, unpredictable cap_tokens (not static 0x42 key).
+        let mut ctx2 = Ctx::new();
+        add_mesh_keys(&mut ctx2);
+        let (done1, _) = run_handshake(&mut ctx2);
+        let (done2, _) = run_handshake(&mut ctx2);
+        assert_ne!(
+            &done1[40..72],
+            &done2[40..72],
+            "cap_token must not be a static predictable MAC"
+        );
+
+        // Toosmall on read must not advance noise_ik state machine.
+        let mut client = FsState::new("glenda".to_string());
+        assert_eq!(
+            ctx2.rpc(
+                &mut client,
+                format!(
+                    "start proto=noise_ik role=client dom={DOM} node={}",
+                    node_hex(SERVER_SEED)
+                )
+                .as_bytes()
+            ),
+            b"ok"
+        );
+        let mut tiny = [0u8; 64];
+        let n = ctx2.with(|c| {
+            rpc_write(&mut client, b"read").expect("rpc write");
+            rpc_read(&mut client, c, &mut tiny).expect("rpc read")
+        });
+        assert!(
+            tiny[..n].starts_with(b"toosmall "),
+            "short read must return toosmall: {:?}",
+            String::from_utf8_lossy(&tiny[..n])
+        );
+        let msg1 = ctx2.rpc(&mut client, b"read");
+        assert!(
+            msg1.starts_with(b"ok write "),
+            "retry with large buffer must still yield Msg1"
+        );
+    }
 }

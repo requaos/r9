@@ -23,6 +23,29 @@ pub struct Key {
     pub successes: u64,
 }
 
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
+    buf.fill(0);
+    core::hint::black_box(&*buf);
+}
+
+pub(crate) fn zeroize_string(s: &mut String) {
+    let zeros = "\0".repeat(s.len());
+    s.replace_range(.., &zeros);
+    core::hint::black_box(s.as_bytes());
+    s.clear();
+}
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        for attr in &mut self.privattr.0 {
+            zeroize_string(&mut attr.val);
+        }
+        if let Some(ref mut des_key) = self.des_key {
+            zeroize_bytes(des_key);
+        }
+    }
+}
+
 impl Key {
     /// Format one `/mnt/factotum/ctl` read line (`fs.c:473`):
     /// `"key %A %N\n"` — private attributes appear as `name?` only, never their values.

@@ -130,6 +130,19 @@ pub struct MockAeadPager {
     bytes_sealed: u64,
 }
 
+impl Drop for MockAeadPager {
+    fn drop(&mut self) {
+        for frame in self.frames.iter_mut().flatten() {
+            frame.fill(0);
+            core::hint::black_box(&*frame);
+        }
+        for key in self.keys.values_mut() {
+            key.fill(0);
+            core::hint::black_box(&*key);
+        }
+    }
+}
+
 impl Default for MockAeadPager {
     fn default() -> Self {
         Self::new()
@@ -199,6 +212,7 @@ impl MockAeadPager {
             return false;
         };
         frame.fill(0);
+        core::hint::black_box(&frame);
         self.free.push(id);
         self.scrub_count += 1;
         true
@@ -237,18 +251,24 @@ impl SealedPageStager for MockAeadPager {
         if self.retired.contains(&seal.key_generation) {
             return Err(StageError::RetiredGeneration(seal.key_generation));
         }
-        let key = *self
+        let mut key = *self
             .keys
             .get(&seal.key_generation)
             .ok_or(StageError::UnknownGeneration(seal.key_generation))?;
         let mut frame = *seal.plaintext;
-        chacha20_xor(
+        let cipher_res = chacha20_xor(
             &key,
             &page_nonce(seal.session_id, seal.seq_nonce),
             ticket_counter(seal.pkt_page_idx),
             &mut frame,
-        )
-        .map_err(|_| StageError::Crypto)?;
+        );
+        key.fill(0);
+        core::hint::black_box(&key);
+        if cipher_res.is_err() {
+            frame.fill(0);
+            core::hint::black_box(&frame);
+            return Err(StageError::Crypto);
+        }
         let ticket = SealedPageTicket {
             phys_frame: self.alloc_frame(frame),
             session_id: seal.session_id,
@@ -530,12 +550,13 @@ impl DsFrameStore {
     }
 
     fn scrub_and_free(&mut self, id: PhysFrameId) {
-        if let Some(slot) = self.frames.get_mut(id.0 as usize) {
-            if let Some(mut frame) = slot.take() {
-                frame.fill(0);
-                self.free.push(id);
-                self.scrub_count += 1;
-            }
+        if let Some(slot) = self.frames.get_mut(id.0 as usize)
+            && let Some(mut frame) = slot.take()
+        {
+            frame.fill(0);
+            core::hint::black_box(&frame);
+            self.free.push(id);
+            self.scrub_count += 1;
         }
     }
 
@@ -548,6 +569,7 @@ impl DsFrameStore {
 struct DsMaterializer<'a> {
     store: &'a RefCell<DsFrameStore>,
     keys: &'a BTreeMap<u32, [u8; 32]>,
+    session_id: u32,
     decrypt_count: &'a RefCell<u64>,
 }
 
@@ -558,7 +580,7 @@ impl SealedFrameMaterializer for DsMaterializer<'_> {
         dst_pfn: u32,
         _hot_cache_line: usize,
     ) -> Result<(), ds::aead_pager::PagerFaultError> {
-        let key = *self
+        let mut key = *self
             .keys
             .get(&ticket.key_gen)
             .ok_or(ds::aead_pager::PagerFaultError::SessionClosedOrGenerationScrubbed)?;
@@ -568,14 +590,22 @@ impl SealedFrameMaterializer for DsMaterializer<'_> {
             .get(PhysFrameId(u64::from(ticket.cipher_pfn)))
             .ok_or(ds::aead_pager::PagerFaultError::FrameAllocFailed)?;
         let counter = 1 + 64 * ticket.pkt_page_idx;
-        chacha20_xor(
+        let res = chacha20_xor(
             &key,
-            &page_nonce(ticket.mount_id as u32, ticket.packet_seq),
+            &page_nonce(self.session_id, ticket.packet_seq),
             counter,
             &mut frame,
-        )
-        .map_err(|_| ds::aead_pager::PagerFaultError::FrameAllocFailed)?;
+        );
+        key.fill(0);
+        core::hint::black_box(&key);
+        if res.is_err() {
+            frame.fill(0);
+            core::hint::black_box(&frame);
+            return Err(ds::aead_pager::PagerFaultError::FrameAllocFailed);
+        }
         self.store.borrow_mut().put(PhysFrameId(u64::from(dst_pfn)), frame);
+        frame.fill(0);
+        core::hint::black_box(&frame);
         *self.decrypt_count.borrow_mut() += 1;
         Ok(())
     }
@@ -593,10 +623,24 @@ pub struct DsAeadPager {
     retired: BTreeSet<u32>,
     next_slot: usize,
     mount_id: u16,
+    session_id: u32,
     decrypt_count: RefCell<u64>,
     staged_count: u64,
     overwritten_count: u64,
     bytes_sealed: u64,
+}
+
+impl Drop for DsAeadPager {
+    fn drop(&mut self) {
+        for frame in self.store.get_mut().frames.iter_mut().flatten() {
+            frame.fill(0);
+            core::hint::black_box(&*frame);
+        }
+        for key in self.keys.values_mut() {
+            key.fill(0);
+            core::hint::black_box(&*key);
+        }
+    }
 }
 
 impl Default for DsAeadPager {
@@ -615,6 +659,7 @@ impl DsAeadPager {
             retired: BTreeSet::new(),
             next_slot: 0,
             mount_id: 0,
+            session_id: 0,
             decrypt_count: RefCell::new(0),
             staged_count: 0,
             overwritten_count: 0,
@@ -688,6 +733,7 @@ impl DsAeadPager {
         DsMaterializer {
             store: &self.store,
             keys,
+            session_id: self.session_id,
             decrypt_count: &self.decrypt_count,
         }
     }
@@ -701,19 +747,26 @@ impl SealedPageStager for DsAeadPager {
         if self.retired.contains(&seal.key_generation) {
             return Err(StageError::RetiredGeneration(seal.key_generation));
         }
-        let key = *self
+        let mut key = *self
             .keys
             .get(&seal.key_generation)
             .ok_or(StageError::UnknownGeneration(seal.key_generation))?;
         let mut frame = *seal.plaintext;
-        chacha20_xor(
+        let cipher_res = chacha20_xor(
             &key,
             &page_nonce(seal.session_id, seal.seq_nonce),
             ticket_counter(seal.pkt_page_idx),
             &mut frame,
-        )
-        .map_err(|_| StageError::Crypto)?;
+        );
+        key.fill(0);
+        core::hint::black_box(&key);
+        if cipher_res.is_err() {
+            frame.fill(0);
+            core::hint::black_box(&frame);
+            return Err(StageError::Crypto);
+        }
         let phys = self.store.borrow_mut().alloc(frame);
+        self.session_id = seal.session_id;
         self.mount_id = (seal.session_id & 0xFFFF) as u16;
         let ticket = DsTicket {
             mount_id: self.mount_id,
@@ -740,6 +793,7 @@ impl SealedPageStager for DsAeadPager {
             return Err(StageError::RetiredGeneration(ticket.key_generation));
         }
         self.store.borrow_mut().ensure(ticket.phys_frame);
+        self.session_id = ticket.session_id;
         self.mount_id = (ticket.session_id & 0xFFFF) as u16;
         let ds = DsTicket {
             mount_id: self.mount_id,
@@ -959,5 +1013,23 @@ mod ds_parity {
             Err(StageError::RetiredGeneration(0))
         ));
         assert_eq!(ds.fault_decrypt(9).unwrap(), Some(page(0x33)));
+    }
+
+    #[test]
+    fn ds_adapter_preserves_full_u32_session_id_in_nonce() {
+        let mut ds = DsAeadPager::new();
+        ds.install_key(0, [5u8; 32]).unwrap();
+        let data = page(0x7c);
+        ds.stage_page(PageSeal {
+            vpage: 1,
+            plaintext: &data,
+            session_id: 0x0001_0007,
+            key_generation: 0,
+            seq_nonce: 42,
+            pkt_page_idx: 0,
+            round: 1,
+        })
+        .unwrap();
+        assert_eq!(ds.fault_decrypt(1).unwrap(), Some(data));
     }
 }

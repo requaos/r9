@@ -190,6 +190,9 @@ impl Validator {
     }
 }
 
+/// Maximum entries kept in one 60 s relay cache window.
+const MAX_RELAY_CACHE_ENTRIES: usize = 16_384;
+
 /// The 60 s `(node_id, nonce)` relay cache.
 pub struct RelayCache {
     ttl_ms: u64,
@@ -205,6 +208,9 @@ impl RelayCache {
     pub fn admit(&mut self, node_id: [u8; 16], nonce: u64, now_ms: u64) -> bool {
         self.prune(now_ms);
         if self.seen.contains_key(&(node_id, nonce)) {
+            return false;
+        }
+        if self.seen.len() >= MAX_RELAY_CACHE_ENTRIES {
             return false;
         }
         self.seen.insert((node_id, nonce), now_ms);
@@ -322,6 +328,13 @@ pub struct Peer {
     pub auth_generation: u32,
     pub cap_grant: [u8; 32],
     pub next_probe_ms: u64,
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.cap_grant.fill(0);
+        core::hint::black_box(&self.cap_grant);
+    }
 }
 
 /// What the shell does next.
@@ -444,8 +457,23 @@ impl Discovery {
         };
         let key = PeerKey { node_id: beacon.node_id, class, instance };
         if let Some(peer) = self.peers.get_mut(&key) {
+            if !acl_allows(self.policy.local_groups, beacon.req_group) {
+                return actions;
+            }
             let endpoint_changed = peer.endpoint != endpoint;
             peer.last_seen_ms = now_ms;
+            peer.cert_serial = beacon.cert_serial;
+            if !peer.channel_open {
+                peer.endpoint = endpoint;
+                actions.push(Action::Dial {
+                    key,
+                    srv_name: peer.srv_name.clone(),
+                    project_path: peer.project_path.clone(),
+                    endpoint,
+                    cert_serial: beacon.cert_serial,
+                });
+                return actions;
+            }
             if endpoint_changed {
                 peer.endpoint = endpoint;
                 peer.auth_generation = peer.auth_generation.wrapping_add(1);
@@ -553,8 +581,8 @@ impl Discovery {
         }
         for key in dead {
             if let Some(peer) = self.peers.remove(&key) {
-                actions.push(Action::PruneSrv { srv_name: peer.srv_name });
-                actions.push(Action::PruneProject { path: peer.project_path });
+                actions.push(Action::PruneSrv { srv_name: peer.srv_name.clone() });
+                actions.push(Action::PruneProject { path: peer.project_path.clone() });
                 actions.push(Action::SetHealth { replica: peer.replica, up: false });
                 actions.push(Action::CloseChannel { node_id: peer.key.node_id });
                 actions.push(Action::ZeroizeGrants { node_id: peer.key.node_id });
@@ -574,7 +602,7 @@ impl Discovery {
     /// Reload a mid-session `revoked.roar` and prune at once.
     pub fn reload_crl_bytes(&mut self, raw: &[u8], now_ms: u64) -> Result<Vec<Action>, String> {
         let serials = if raw.len() >= 144 && &raw[0..4] == b"R9CR" {
-            let len = u32::from_le_bytes(raw[40..44].try_into().expect("4")) as usize;
+            let len = u32::from_le_bytes([raw[40], raw[41], raw[42], raw[43]]) as usize;
             let end = 144usize
                 .checked_add(len)
                 .filter(|end| *end <= raw.len())
@@ -600,8 +628,8 @@ impl Discovery {
         let mut actions = Vec::new();
         for key in revoked {
             if let Some(peer) = self.peers.remove(&key) {
-                actions.push(Action::PruneSrv { srv_name: peer.srv_name });
-                actions.push(Action::PruneProject { path: peer.project_path });
+                actions.push(Action::PruneSrv { srv_name: peer.srv_name.clone() });
+                actions.push(Action::PruneProject { path: peer.project_path.clone() });
                 actions.push(Action::SetHealth { replica: peer.replica, up: false });
                 actions.push(Action::CloseChannel { node_id: peer.key.node_id });
                 actions.push(Action::ZeroizeGrants { node_id: peer.key.node_id });
@@ -701,7 +729,7 @@ pub fn parse_linkgen(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::Ipv4Addr;
 
     use beacon::{net_addr, BEACON_SIGN_DOMAIN, DEFAULT_HOP_LIMIT};
     use crypto::cert::{DalekEd25519, Ed25519Signer};
@@ -1156,5 +1184,52 @@ fe80::5254:ff:fe09:2                          1 6u
         assert_eq!(rpc_auth_reply(b"phase read"), Auth::Bad);
         assert!(rpc_reply_ok(b"ok"));
         assert!(!rpc_reply_ok(b"ok done ok"));
+    }
+
+    #[test]
+    fn unauthenticated_peer_is_not_promoted_healthy_by_second_beacon_and_cert_serial_rotates() {
+        let (frame1, key) = signed_frame(
+            NODE_A,
+            1,
+            IpAddr::V4(Ipv4Addr::new(169, 254, 9, 1)),
+            564,
+            0x0004,
+            101,
+            1,
+        );
+        let mut d = Discovery::new(policy());
+        let mut auth = verifier(key);
+        let a1 = d.on_datagram(&frame1, 0, &mut auth);
+        assert!(a1.iter().any(|a| matches!(a, Action::Dial { .. })));
+
+        // Dial has NOT completed (`confirm_authenticated` not called).
+        // A second beacon must NOT mark the peer Healthy, Project it, or SetHealth(up: true)!
+        let (frame2, _) = signed_frame(
+            NODE_A,
+            2,
+            IpAddr::V4(Ipv4Addr::new(169, 254, 9, 2)),
+            564,
+            0x0004,
+            102,
+            2,
+        );
+        let a2 = d.on_datagram(&frame2, 1_000, &mut auth);
+        assert!(a2.iter().any(|a| matches!(a, Action::Dial { .. })));
+        assert!(!a2.iter().any(|a| matches!(a, Action::SetHealth { up: true, .. })));
+        assert!(!a2.iter().any(|a| matches!(a, Action::Project { .. })));
+        assert!(!a2.iter().any(|a| matches!(a, Action::Rebind { .. })));
+        let peer_key = PeerKey {
+            node_id: NODE_A,
+            class: "gpu".to_string(),
+            instance: "compute".to_string(),
+        };
+        assert_eq!(d.peer(&peer_key).unwrap().health, Health::Unhealthy);
+        assert_eq!(d.peer(&peer_key).unwrap().cert_serial, 102);
+
+        // Once authenticated, revoking the rotated serial (102) must prune the peer.
+        d.confirm_authenticated(&peer_key, 1_100, [0x33; 32]);
+        let pruned = d.apply_crl(&RoaringSet::from_values([102u32]), 1_200);
+        assert!(pruned.iter().any(|a| matches!(a, Action::PruneSrv { .. })));
+        assert!(d.peer(&peer_key).is_none());
     }
 }

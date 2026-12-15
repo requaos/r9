@@ -53,6 +53,9 @@ pub struct Phase1Outcome {
 impl Drop for Phase1Outcome {
     fn drop(&mut self) {
         self.session_secret.fill(0);
+        self.identity.cap_token.fill(0);
+        core::hint::black_box(&self.session_secret);
+        core::hint::black_box(&self.identity.cap_token);
     }
 }
 
@@ -99,7 +102,7 @@ pub fn run_responder_phase1<RW: Read + Write, F: FactotumRpc>(
     if fid != afid || offset != 0 || data.len() != MSG1_LEN {
         return Err("malformed Msg1 Twrite".into());
     }
-    let msg1: [u8; MSG1_LEN] = data.try_into().expect("checked length");
+    let msg1: [u8; MSG1_LEN] = data.try_into().map_err(|_| "malformed Msg1 Twrite")?;
     let msg2 = match factotum.write_msg1(&msg1) {
         Ok(msg2) => msg2,
         Err(_) => {
@@ -114,28 +117,36 @@ pub fn run_responder_phase1<RW: Read + Write, F: FactotumRpc>(
     send(conn, &mut transcript, Msg::Rwrite { tag, count: MSG1_LEN as u32 })?;
 
     let reply = exchange(conn, &mut transcript)?;
-    let Msg::Tread { tag, fid, count, .. } = reply else {
+    let Msg::Tread { tag, fid, offset, count } = reply else {
         return Err("expected plain Tread(Msg2)".into());
     };
-    if fid != afid || count < MSG2_LEN as u32 {
+    if fid != afid || offset != 0 || count < MSG2_LEN as u32 {
         return Err("malformed Msg2 Tread".into());
     }
     send(conn, &mut transcript, Msg::Rread { tag, data: msg2.to_vec() })?;
 
-    let (session_secret, identity) = factotum.read_done()?;
+    let (mut session_secret, mut identity) = factotum.read_done()?;
     if required_cpu_group_mask != 0
         && (identity.groups_mask & required_cpu_group_mask) != required_cpu_group_mask
     {
+        session_secret.fill(0);
+        identity.cap_token.fill(0);
+        core::hint::black_box(&session_secret);
+        core::hint::black_box(&identity.cap_token);
         return Err("Eperm: caller MeshCert lacks the cpu_access group".into());
     }
+    let uname = match String::from_utf8(uname) {
+        Ok(u) => u,
+        Err(_) => {
+            session_secret.fill(0);
+            identity.cap_token.fill(0);
+            core::hint::black_box(&session_secret);
+            core::hint::black_box(&identity.cap_token);
+            return Err("non-UTF8 uname".into());
+        }
+    };
 
-    Ok(Phase1Outcome {
-        h0: transcript.finalize(),
-        session_secret,
-        negotiated_msize,
-        uname: String::from_utf8(uname).map_err(|_| "non-UTF8 uname")?,
-        identity,
-    })
+    Ok(Phase1Outcome { h0: transcript.finalize(), session_secret, negotiated_msize, uname, identity })
 }
 
 fn exchange<RW: Read + Write>(conn: &mut RW, transcript: &mut Blake3) -> Result<Msg, String> {

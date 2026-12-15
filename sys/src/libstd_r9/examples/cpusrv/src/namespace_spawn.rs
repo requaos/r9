@@ -36,10 +36,23 @@ pub struct SessionScript {
     pub text: String,
 }
 
+fn is_safe_remote_cmd(cmd: &str) -> bool {
+    !cmd.is_empty()
+        && cmd.len() <= 64
+        && !cmd.starts_with('-')
+        && !cmd.contains("..")
+        && cmd
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+}
+
 /// Build the child script that binds the phone's devices and starts the command.
 pub fn session_script(sid: u64, remote_cmd: &str) -> Result<SessionScript, &'static str> {
     if remote_cmd.is_empty() || remote_cmd.len() > 64 {
         return Err("remote command must be 1..=64 bytes");
+    }
+    if !is_safe_remote_cmd(remote_cmd) {
+        return Err("remote command contains disallowed characters");
     }
     for arg in ["/mnt/term/dev", "/dev", "/mnt/term/android", "/n/android", "/bin/rc"] {
         if arg.len() > EXEC_ARG_LIMIT {
@@ -90,6 +103,14 @@ mod tests {
         assert_eq!(session_script(1, ""), Err("remote command must be 1..=64 bytes"));
         assert_eq!(session_script(1, &"x".repeat(65)), Err("remote command must be 1..=64 bytes"));
         assert!(session_script(1, "acme").is_ok());
+        assert!(session_script(1, "/amd64/bin/rio").is_ok());
+        for bad in ["rio;id", "rio|sh", "rio&", "rio\nid", "rio $(id)", "../bin/sh", "-flag"] {
+            assert_eq!(
+                session_script(1, bad),
+                Err("remote command contains disallowed characters"),
+                "must reject {bad:?}"
+            );
+        }
     }
 
     #[test]

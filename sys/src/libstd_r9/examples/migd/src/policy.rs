@@ -77,7 +77,7 @@ pub fn coalesce_dirty_runs(sorted_vpages: &[u64]) -> Vec<DirtyPageRun> {
         let mut count = 1usize;
         while i + count < sorted_vpages.len()
             && count < BULK_BATCH_MAX_PAGES
-            && sorted_vpages[i + count] == start + count as u64
+            && start.checked_add(count as u64) == Some(sorted_vpages[i + count])
         {
             count += 1;
         }
@@ -131,6 +131,10 @@ mod tests {
                 DirtyPageRun { start_vpage: 7, page_count: 1 },
                 DirtyPageRun { start_vpage: 9, page_count: 1 },
             ]
+        );
+        assert_eq!(
+            coalesce_dirty_runs(&[u64::MAX - 1, u64::MAX]),
+            vec![DirtyPageRun { start_vpage: u64::MAX - 1, page_count: 2 }]
         );
     }
 }

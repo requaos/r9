@@ -19,8 +19,10 @@ use crypto::cert::{
     CertFlags, CrlChecker, DalekEd25519, Ed25519Signer, Ed25519Verifier, MeshCert, RoaringCrl,
     hash_auth_domain,
 };
+use r9_cmdlib::quote;
+
 use crate::env::Env;
-use crate::keyring::{FindKeyResult, Key, KeyQuery};
+use crate::keyring::{Key, zeroize_bytes};
 use crate::proto::{ProtoKind, ProtoState};
 use crate::rpc::{CoreCtx, FsState, Phase, RpcOutcome};
 
@@ -59,6 +61,14 @@ impl core::fmt::Debug for BeaconState {
     }
 }
 
+impl Drop for BeaconState {
+    fn drop(&mut self) {
+        if let Self::Sign { seed, .. } = self {
+            zeroize_bytes(seed);
+        }
+    }
+}
+
 pub fn phase_name(_phase: u8) -> Option<&'static str> {
     Some("mesh_beacon")
 }
@@ -68,7 +78,7 @@ fn key_attr(key: &Key, name: &str) -> Option<[u8; 32]> {
 }
 
 fn find_peer<E: Env>(ctx: &CoreCtx<'_, E>, dom: &str, node: &str) -> Option<Key> {
-    let extra = if node.is_empty() { String::new() } else { format!("node={node}") };
+    let extra = if node.is_empty() { String::new() } else { format!("node={}", quote(node)) };
     find_key(ctx, ProtoKind::MeshPeer, dom, &extra)
 }
 
@@ -105,15 +115,28 @@ pub fn init<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>) -> RpcOutcome {
         None => None,
     };
     let (crl, ca_pub, epoch) = if let Some(ca) = find_key(ctx, ProtoKind::MeshCa, &dom, "") {
-        let ca_pub = hex32(ca.attr.find_val("pub"));
+        let Some(ca_pub) = hex32(ca.attr.find_val("pub")) else {
+            return fss.fail(ctx, "mesh_beacon_verify: mesh_ca has no valid pub");
+        };
         let epoch = ca
             .attr
             .find_val("epoch")
             .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(0);
-        (load_crl(ctx, &dom, &ca_pub.unwrap_or([0u8; 32])), ca_pub, epoch)
+        let crl = match load_crl(ctx, &dom, &ca_pub) {
+            Ok(crl) => crl,
+            Err(e) => return fss.fail(ctx, &format!("mesh_beacon_verify: {e}")),
+        };
+        (crl, Some(ca_pub), epoch)
     } else {
-        (RoaringCrl::default(), None, 0)
+        if cert.is_some() {
+            return fss.fail(ctx, "mesh_beacon_verify: peer cert requires mesh_ca");
+        }
+        let crl = match load_crl(ctx, &dom, &[0u8; 32]) {
+            Ok(crl) => crl,
+            Err(e) => return fss.fail(ctx, &format!("mesh_beacon_verify: {e}")),
+        };
+        (crl, None, 0)
     };
     fss.ps = Some(ProtoState::MeshBeaconVerify(BeaconState::Verify {
         pubkey,
@@ -134,20 +157,30 @@ pub fn read<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, out: &mut [u8])
     };
     match ps {
         ProtoState::MeshBeaconSign(BeaconState::Sign { signature, .. }) => {
-            let Some(sig) = signature.take() else {
+            let Some(sig) = signature.as_ref() else {
                 return fss.phase_error("read");
             };
-            let mut msg = Vec::with_capacity(5 + sig.len());
+            let need = 5 + sig.len();
+            if out.len() < need {
+                return RpcOutcome::Toosmall(need);
+            }
+            let sig = signature.take().expect("checked Some above");
+            let mut msg = Vec::with_capacity(need);
             msg.extend_from_slice(b"done ");
             msg.extend_from_slice(&sig);
             fss.phase = Phase::Established;
             copy_out(out, &msg)
         }
         ProtoState::MeshBeaconVerify(BeaconState::Verify { result, .. }) => {
-            let Some(text) = result.take() else {
+            let Some(text) = result.as_ref() else {
                 return fss.phase_error("read");
             };
-            let mut msg = Vec::with_capacity(5 + text.len());
+            let need = 5 + text.len();
+            if out.len() < need {
+                return RpcOutcome::Toosmall(need);
+            }
+            let text = result.take().expect("checked Some above");
+            let mut msg = Vec::with_capacity(need);
             msg.extend_from_slice(b"done ");
             msg.extend_from_slice(text.as_bytes());
             fss.phase = Phase::Established;
@@ -218,8 +251,20 @@ fn verify_frame(
     if crl.is_serial_revoked(serial) {
         return "revoked";
     }
-    if let (Some(cert), Some(ca_pub)) = (cert, ca_pub)
-        && cert
+    if let Some(cert) = cert {
+        let Some(ca_pub) = ca_pub else {
+            return "bad";
+        };
+        if frame[18..34] != cert.node_id[..] || serial != cert.serial_id() {
+            return "bad";
+        }
+        if crl.is_serial_revoked(cert.serial_id())
+            || (cert.principal_uid() != 0 && crl.is_principal_revoked(cert.principal_uid()))
+            || cert.valid_from_epoch() < crl.min_valid_epoch()
+        {
+            return "revoked";
+        }
+        if cert
             .verify(
                 &DalekEd25519,
                 crl,
@@ -230,8 +275,9 @@ fn verify_frame(
                 None,
             )
             .is_err()
-    {
-        return "bad";
+        {
+            return "bad";
+        }
     }
     let mut sig = [0u8; 64];
     sig.copy_from_slice(&frame[BEACON_TBS_LEN..BEACON_LEN]);

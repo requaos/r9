@@ -24,14 +24,15 @@ pub fn revoke_serials(
     path: &Path,
     new_serials: &[u32],
 ) -> Result<u64, String> {
+    let _ = current_epoch;
     let domain_hash = hash_auth_domain(domain);
     let authority_pub = DalekEd25519.pubkey_from_seed(ca_seed);
 
     let (old_seq, old_floor, mut serials, uids) = if path.exists() {
         let raw = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let (header, serials_raw, uids_raw) =
-            SignedCrlHeader::decode_and_verify(&DalekEd25519, &raw, &domain_hash, 0, |_| {
-                Some(authority_pub)
+            SignedCrlHeader::decode_and_verify(&DalekEd25519, &raw, &domain_hash, 0, |k| {
+                (k == kid).then_some(authority_pub)
             })
             .map_err(|e| format!("{}: {e:?}", path.display()))?;
         let serials = RoaringSet::from_bytes(serials_raw)
@@ -40,7 +41,7 @@ pub fn revoke_serials(
             RoaringSet::from_bytes(uids_raw).map_err(|e| format!("{}: {e:?}", path.display()))?;
         (header.crl_seq(), header.min_valid_epoch(), serials.values().to_vec(), uids)
     } else {
-        (0, current_epoch, Vec::new(), RoaringSet::new())
+        (0, 0, Vec::new(), RoaringSet::new())
     };
 
     serials.extend_from_slice(new_serials);
@@ -49,13 +50,13 @@ pub fn revoke_serials(
 
     let serials_bytes = RoaringSet::from_values(serials.iter().copied()).to_bytes();
     let uids_bytes = uids.to_bytes();
-    let seq = old_seq.saturating_add(1);
+    let seq = old_seq.checked_add(1).ok_or_else(|| "CRL sequence number exhausted".to_string())?;
     let header = SignedCrlHeader::sign(
         &DalekEd25519,
         ca_seed,
         kid,
         seq,
-        old_floor.max(current_epoch),
+        old_floor,
         &domain_hash,
         &serials_bytes,
         &uids_bytes,
@@ -107,5 +108,25 @@ mod tests {
         let set = RoaringSet::from_bytes(serials).unwrap();
         assert_eq!(set.values(), &[7, 9]);
         assert!(set.contains(7));
+        assert_eq!(header.min_valid_epoch(), 0);
+    }
+
+    #[test]
+    fn revoke_serials_preserves_epoch_floor_and_does_not_mass_revoke_prior_epochs() {
+        let dir = scratch("floor");
+        let path = dir.join("revoked.roar");
+        let seed = [0x11; 32];
+        let pubkey = DalekEd25519.pubkey_from_seed(&seed);
+        assert_eq!(revoke_serials(&seed, "lab.r9", 1, 5, &path, &[42]).expect("first"), 1);
+        let raw = fs::read(&path).unwrap();
+        let (header, _, _) = SignedCrlHeader::decode_and_verify(
+            &DalekEd25519,
+            &raw,
+            &hash_auth_domain("lab.r9"),
+            0,
+            |k| (k == 1).then_some(pubkey),
+        )
+        .expect("verify");
+        assert_eq!(header.min_valid_epoch(), 0, "reaping at epoch 5 must not set floor=5");
     }
 }

@@ -4,6 +4,7 @@
 
 use r9_9p::{DMDIR, Fid, Handler, ORDWR, OWRITE, Qid, Result, Stat};
 
+use crate::pop_tracker::PopOutcome;
 use crate::service::EnrollmentService;
 use crate::wire_bundle::{CLAIM_REQ_LEN, POP_RECORD_LEN};
 
@@ -122,8 +123,10 @@ impl Handler for EnrollHandler {
             (Node::Root, b"..") | (Node::Claim, b"..") | (Node::Pop, b"..") => Node::Root,
             _ => return Err("file does not exist".into()),
         };
-        fid.aux = Some(Aux { node: to, bundle: None });
-        Ok(self.qid(fid.aux.as_ref().expect("just set")))
+        let aux = Aux { node: to, bundle: None };
+        let qid = self.qid(&aux);
+        fid.aux = Some(aux);
+        Ok(qid)
     }
 
     fn open(&mut self, fid: &mut Fid<Aux>, mode: u8) -> Result<(Qid, u32)> {
@@ -159,9 +162,6 @@ impl Handler for EnrollHandler {
                 for node in [Node::Claim, Node::Pop] {
                     let stat = self.stat_for(&Aux { node, bundle: None });
                     let size = stat.encoded_size().ok_or("stat too large")?;
-                    if size > buf.len() - out.len() {
-                        break;
-                    }
                     let start = out.len();
                     out.resize(start + size, 0);
                     stat.encode_into(&mut out[start..]).ok_or("stat too large")?;
@@ -204,9 +204,16 @@ impl Handler for EnrollHandler {
                     return Err(format!("pop record must be exactly {POP_RECORD_LEN} bytes"));
                 }
                 let now = now_unix();
-                self.service.pop(data, now)?;
+                let outcome = self.service.pop(data, now)?;
                 let _ = self.service.reap_and_revoke(now);
-                Ok(data.len() as u32)
+                match outcome {
+                    PopOutcome::Activated { .. } | PopOutcome::AlreadyActive { .. } => {
+                        Ok(data.len() as u32)
+                    }
+                    PopOutcome::MacInvalid => Err("pop MAC verification failed".into()),
+                    PopOutcome::IdentityMismatch { .. } => Err("pop identity mismatch".into()),
+                    PopOutcome::UnknownSerial { .. } => Err("pop serial unknown or expired".into()),
+                }
             }
             Node::Root => Err("is a directory".into()),
         }
@@ -355,6 +362,13 @@ mod tests {
         handler.attach(&mut pop, b"glenda", b"").expect("attach");
         handler.walk1(&mut pop, b"pop").expect("walk pop");
         handler.open(&mut pop, OWRITE).expect("open pop");
+        let mut forged = record;
+        forged.gateway_pop_mac[0] ^= 0xff;
+        assert!(
+            handler.write(&mut pop, 0, &forged.to_bytes()).is_err(),
+            "forged POP MAC must return an error on 9P write"
+        );
+        assert!(!handler.service().is_active(bundle.user_cert.serial_id()));
         handler.write(&mut pop, 0, &record.to_bytes()).expect("write pop");
         assert!(handler.service().is_active(bundle.user_cert.serial_id()));
     }

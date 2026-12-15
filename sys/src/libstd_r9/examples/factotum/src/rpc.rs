@@ -7,7 +7,7 @@ use r9_cmdlib::quote;
 use crate::attr::{AttrKind, AttrList};
 use crate::cap;
 use crate::env::Env;
-use crate::keyring::{FindKeyResult, KeyQuery, KeyRing};
+use crate::keyring::{FindKeyResult, KeyQuery, KeyRing, zeroize_bytes};
 use crate::proto::{
     ALL_PROTOS, E_TOOLARGE, ProtoKind, ProtoState, proto_init, proto_read, proto_write,
     with_proto_prefix,
@@ -455,12 +455,14 @@ pub fn rpc_read<E: Env>(
             let suid_str = String::from_utf8_lossy(&ai.suid).into_owned();
             let mut rand20 = [0u8; 20];
             ctx.env.fill_random(&mut rand20);
-            let (cap_str, hash) = cap::mkcap_with_random(&fss.sysuser, &suid_str, &rand20);
+            let (cap_str, mut hash) = cap::mkcap_with_random(&fss.sysuser, &suid_str, &rand20);
+            zeroize_bytes(&mut rand20);
             if ctx.env.register_caphash(&hash) {
                 ai.cap = cap_str.into_bytes();
             } else {
                 ai.cap.clear();
             }
+            zeroize_bytes(&mut hash);
             let Some(n) = ai.encode_into(&mut out[3..]) else {
                 return ret_string(fss, out, "error read too small");
             };

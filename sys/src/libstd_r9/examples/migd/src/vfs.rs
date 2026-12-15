@@ -97,6 +97,13 @@ pub struct MigFs<T: MigTarget> {
     queued: Vec<String>,
 }
 
+impl<T: MigTarget> Drop for MigFs<T> {
+    fn drop(&mut self) {
+        self.handoff_key.fill(0);
+        core::hint::black_box(&self.handoff_key);
+    }
+}
+
 impl<T: MigTarget> MigFs<T> {
     pub fn new(target: T) -> Self {
         Self {
@@ -285,15 +292,21 @@ impl<T: MigTarget> MigFs<T> {
                     &BeginRequest { arch, pid, sec_flags, mm_epoch, ram_pages },
                 )?;
                 if let Some(key) = attrs.get("key") {
-                    let key = parse_key(key)?;
-                    self.target.install_key(sid, 0, key)?;
+                    let mut key = parse_key(key)?;
+                    let installed = self.target.install_key(sid, 0, key);
+                    key.fill(0);
+                    core::hint::black_box(&key);
+                    installed?;
                 }
                 format!("sid {sid}\n")
             }
             "key" => {
                 let generation = parse_u32(attrs.get("gen"), 0)?;
-                let key = parse_key(attrs.get("key").copied().unwrap_or(""))?;
-                self.target.install_key(sid, generation, key)?;
+                let mut key = parse_key(attrs.get("key").copied().unwrap_or(""))?;
+                let installed = self.target.install_key(sid, generation, key);
+                key.fill(0);
+                core::hint::black_box(&key);
+                installed?;
                 let meta = self.meta(sid);
                 meta.key_generation = generation;
                 format!("key {generation}\n")
@@ -373,20 +386,24 @@ impl<T: MigTarget> MigFs<T> {
 
     fn stage_mem(&mut self, sid: u32, offset: i64, data: &[u8]) -> Result<u32> {
         self.require_session(sid)?;
-        if offset < 0 || !(offset as usize).is_multiple_of(PAGE_SIZE) {
+        if offset < 0 || !(offset as u64).is_multiple_of(PAGE_SIZE as u64) {
             return Err("mem: offset must be page aligned".to_string());
         }
         if data.is_empty() || !data.len().is_multiple_of(PAGE_SIZE) {
             return Err("mem: write whole 4 KiB pages".to_string());
         }
-        let (key_generation, mut seq) = {
+        let (key_generation, mut seq, round) = {
             let meta = self.meta(sid);
-            (meta.key_generation, meta.next_seq)
+            let round = u16::try_from(meta.round).map_err(|_| "mem: round overflow".to_string())?;
+            (meta.key_generation, meta.next_seq, round)
         };
+        let base_vpage = (offset as u64) / (PAGE_SIZE as u64);
         for (i, chunk) in data.chunks_exact(PAGE_SIZE).enumerate() {
+            let vpage = base_vpage
+                .checked_add(i as u64)
+                .ok_or_else(|| "mem: vpage overflow".to_string())?;
             let mut page = [0u8; PAGE_SIZE];
             page.copy_from_slice(chunk);
-            let vpage = offset as u64 / PAGE_SIZE as u64 + i as u64;
             let seal = PageSeal {
                 vpage,
                 plaintext: &page,
@@ -394,9 +411,12 @@ impl<T: MigTarget> MigFs<T> {
                 key_generation,
                 seq_nonce: seq,
                 pkt_page_idx: (i % 64) as u16,
-                round: self.meta(sid).round as u16,
+                round,
             };
-            self.target.stage_page(sid, seal)?;
+            let res = self.target.stage_page(sid, seal);
+            page.fill(0);
+            core::hint::black_box(&page);
+            res?;
             seq = seq.wrapping_add(1);
         }
         self.meta(sid).next_seq = seq;
@@ -409,15 +429,21 @@ impl<T: MigTarget> MigFs<T> {
             return Err("snap: shorter than ProcSnapHeader".to_string());
         }
         let header = ProcSnapHeader::decode(data).map_err(|e| format!("snap: {e:?}"))?;
+        let (fds, ns_start) = self.decode_fds(&header, data)?;
+        let ns_len = header.ns_blob_bytes as usize;
+        let ns_end =
+            ns_start.checked_add(ns_len).ok_or_else(|| "snap: ns_blob length overflow".to_string())?;
+        if ns_end > data.len() {
+            return Err("snap: ns_blob exceeds payload length".to_string());
+        }
         let threads = (0..header.thread_count)
             .map(|i| ThreadUreg { tid: i as u32, ureg: Vec::new(), fpu: Vec::new() })
             .collect();
-        let fds = self.decode_fds(&header, data)?;
         let snapshot = ProcSnapshot {
             header,
             threads,
             fds,
-            ns_blob: vec![0u8; header.ns_blob_bytes as usize],
+            ns_blob: data[ns_start..ns_end].to_vec(),
             gpu: None,
             vm: None,
         };
@@ -426,22 +452,33 @@ impl<T: MigTarget> MigFs<T> {
         Ok(data.len() as u32)
     }
 
-    fn decode_fds(&self, header: &ProcSnapHeader, data: &[u8]) -> Result<Vec<SnapFdRecord>> {
+    fn decode_fds(
+        &self,
+        header: &ProcSnapHeader,
+        data: &[u8],
+    ) -> Result<(Vec<SnapFdRecord>, usize)> {
         let count = header.fd_count as usize;
-        let start = ProcSnapHeader::LEN + header.ureg_blob_bytes as usize;
-        if count > 0 && data.len() >= start + count * SnapFdRecord::LEN {
-            let mut fds = Vec::with_capacity(count);
-            for i in 0..count {
-                let at = start + i * SnapFdRecord::LEN;
-                fds.push(
-                    SnapFdRecord::decode(&data[at..])
-                        .map_err(|e| format!("snap: fd record {i}: {e:?}"))?,
-                );
-            }
-            Ok(fds)
-        } else {
-            Ok((0..header.fd_count).map(|i| crate::sim::local_fd(i as u32)).collect())
+        let start = ProcSnapHeader::LEN
+            .checked_add(header.ureg_blob_bytes as usize)
+            .ok_or_else(|| "snap: ureg_blob length overflow".to_string())?;
+        let fds_bytes = count
+            .checked_mul(SnapFdRecord::LEN)
+            .ok_or_else(|| "snap: fd table size overflow".to_string())?;
+        let end = start
+            .checked_add(fds_bytes)
+            .ok_or_else(|| "snap: fd table offset overflow".to_string())?;
+        if end > data.len() {
+            return Err("snap: truncated fd/ureg payload".to_string());
         }
+        let mut fds = Vec::with_capacity(count);
+        for i in 0..count {
+            let at = start + i * SnapFdRecord::LEN;
+            fds.push(
+                SnapFdRecord::decode(&data[at..])
+                    .map_err(|e| format!("snap: fd record {i}: {e:?}"))?,
+            );
+        }
+        Ok((fds, end))
     }
 }
 
@@ -558,7 +595,8 @@ impl<T: MigTarget> Handler for MigFs<T> {
             return Err("bad offset".to_string());
         }
         match Self::node_of(fid) {
-            Node::Ctl | Node::NewSession => self.root_ctl_write(data),
+            Node::Ctl => self.root_ctl_write(data),
+            Node::NewSession => Err("open sessions/new to allocate".to_string()),
             Node::NewSessionOpened(sid) | Node::SessionCtl(sid) => {
                 self.session_ctl_write(sid, data)
             }

@@ -64,12 +64,21 @@ pub struct ReverseCutover {
     pub term_cap_nonce: [u8; 16],
 }
 
+struct ZeroizedIdentity(AuthenticatedClientIdentity);
+
+impl Drop for ZeroizedIdentity {
+    fn drop(&mut self) {
+        self.0.cap_token.fill(0);
+        core::hint::black_box(&self.0.cap_token);
+    }
+}
+
 /// The Phase 2 responder over one connected stream.
 pub struct SealedCpuSession {
     mux: SealedAeadMux,
     h0: [u8; 32],
     session_secret: Zeroizing<[u8; 32]>,
-    identity: AuthenticatedClientIdentity,
+    identity: ZeroizedIdentity,
     uname: String,
     vfs: CpuVfs,
     root_handle: [u8; 8],
@@ -96,7 +105,7 @@ impl SealedCpuSession {
             mux,
             h0: outcome.h0,
             session_secret: Zeroizing::new(outcome.session_secret),
-            identity: outcome.identity,
+            identity: ZeroizedIdentity(outcome.identity),
             uname: outcome.uname.clone(),
             vfs: CpuVfs::new(epoch),
             root_handle,
@@ -105,7 +114,7 @@ impl SealedCpuSession {
 
     /// The identity factotum authenticated.
     pub fn identity(&self) -> &AuthenticatedClientIdentity {
-        &self.identity
+        &self.identity.0
     }
 
     /// The generation-0 mux, for diagnostics.
@@ -139,7 +148,7 @@ impl SealedCpuSession {
         let Some(presented_cap) = presented_cap else {
             return Err(SessionError::Eperm);
         };
-        if !ct_eq(&presented_cap, &self.identity.cap_token) {
+        if !ct_eq(&presented_cap, &self.identity.0.cap_token) {
             return Err(SessionError::Eperm);
         }
         let _ = fid;
@@ -168,9 +177,9 @@ impl SealedCpuSession {
 
         let nonce = random_16()?;
         let sid = self.vfs.open_clone(
-            self.identity.principal_uid,
+            self.identity.0.principal_uid,
             &self.uname,
-            self.identity.peer_node_id,
+            self.identity.0.peer_node_id,
             now_unix,
             nonce,
         );
@@ -186,15 +195,20 @@ impl SealedCpuSession {
         let term_msize = session.msize;
         let remote_cmd = session.cmd.clone();
         let term_cap_nonce = session.term_cap_nonce;
-        let epoch = self.identity.server_epoch;
+        let epoch = self.identity.0.server_epoch;
 
+        let next_handle_id = cpu_session_id.checked_add(1).ok_or(SessionError::SessionId)?;
+        let write_count_u32 = u32::try_from(compound.write_count)
+            .map_err(|_| SessionError::Protocol("write count overflow"))?;
+        let ack_len_u32 =
+            u32::try_from(ack.len()).map_err(|_| SessionError::Protocol("ack too large"))?;
         let mut reply = Vec::with_capacity(2 + 24 + 18 + 5 + 5 + ack.len());
         reply.extend_from_slice(&4u16.to_le_bytes());
         reply.push(111);
         reply.extend_from_slice(&1u16.to_le_bytes());
         reply.extend_from_slice(&qid_bytes(0x1000_0000 | u64::from(cpu_session_id)));
         let mut clone_handle = [0u8; 8];
-        clone_handle[0..4].copy_from_slice(&(cpu_session_id + 1).to_le_bytes());
+        clone_handle[0..4].copy_from_slice(&next_handle_id.to_le_bytes());
         clone_handle[4] = 1;
         clone_handle[5] = 1;
         clone_handle[6..8].copy_from_slice(&epoch.to_le_bytes());
@@ -203,14 +217,16 @@ impl SealedCpuSession {
         reply.extend_from_slice(&qid_bytes(0x1000_0000 | u64::from(cpu_session_id)));
         reply.extend_from_slice(&term_msize.saturating_sub(28).to_le_bytes());
         reply.push(119);
-        reply.extend_from_slice(&(compound.write_count as u32).to_le_bytes());
+        reply.extend_from_slice(&write_count_u32.to_le_bytes());
         reply.push(117);
-        reply.extend_from_slice(&(ack.len() as u32).to_le_bytes());
+        reply.extend_from_slice(&ack_len_u32.to_le_bytes());
         reply.extend_from_slice(ack.as_bytes());
         let n = self.mux.seal(lane, 131, tag, self.root_handle, 0, &[], &reply, &mut buf)?;
         write_lane_frame(conn, lane, &buf[..n])?;
+        buf.fill(0);
+        core::hint::black_box(&buf);
 
-        let cap = ActiveCapEntry::from(&self.identity);
+        let cap = ActiveCapEntry::from(&self.identity.0);
         if verify_active_cap_entry(crl, &cap).is_none() {
             self.mux.zeroize_all();
             return Err(SessionError::Revoked);
@@ -240,12 +256,16 @@ fn parse_attach(body: &[u8]) -> Result<(u32, &str), SessionError> {
     if body.len() < 12 {
         return Err(SessionError::Protocol("short Tattach"));
     }
-    let fid = u32::from_le_bytes(body[0..4].try_into().expect("4"));
+    let fid = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
     let mut pos = 8usize;
     let (uname, tail) = read_string(body, pos)?;
     let _ = uname;
     pos += tail;
-    let (aname, _) = read_string(body, pos)?;
+    let (aname, aname_tail) = read_string(body, pos)?;
+    pos += aname_tail;
+    if pos != body.len() {
+        return Err(SessionError::Protocol("trailing Tattach bytes"));
+    }
     Ok((fid, aname))
 }
 
@@ -327,6 +347,9 @@ fn parse_clone_compound(body: &[u8]) -> Result<CloneRequest, SessionError> {
         return Err(SessionError::Protocol("read offset"));
     }
     let read_count = take_u32(body, &mut pos)? as usize;
+    if pos != body.len() {
+        return Err(SessionError::Protocol("trailing compound bytes"));
+    }
     if !ctl.starts_with("reverse-aead") {
         return Err(SessionError::Protocol("expected reverse-aead ctl"));
     }
@@ -361,7 +384,8 @@ fn take_u64(body: &[u8], pos: &mut usize) -> Result<u64, SessionError> {
     let end = pos.checked_add(8).ok_or(SessionError::Protocol("short compound"))?;
     let slice = body.get(*pos..end).ok_or(SessionError::Protocol("short compound"))?;
     *pos = end;
-    Ok(u64::from_le_bytes(slice.try_into().expect("8")))
+    let bytes: [u8; 8] = slice.try_into().map_err(|_| SessionError::Protocol("short compound"))?;
+    Ok(u64::from_le_bytes(bytes))
 }
 
 fn qid_bytes(path: u64) -> [u8; 13] {

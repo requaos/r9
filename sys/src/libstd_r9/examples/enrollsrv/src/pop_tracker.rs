@@ -64,6 +64,13 @@ pub struct PopTracker {
     active: HashMap<u32, ActiveMember>,
 }
 
+impl Drop for PopTracker {
+    fn drop(&mut self) {
+        self.notify_key.fill(0);
+        core::hint::black_box(&self.notify_key);
+    }
+}
+
 impl PopTracker {
     /// A tracker authenticating records under `notify_key`.
     pub fn new(notify_key: [u8; 32]) -> Self {
@@ -99,10 +106,15 @@ impl PopTracker {
         let Some(pending) = self.pending.get(&record.serial_id) else {
             return PopOutcome::UnknownSerial { serial_id: record.serial_id };
         };
+        if now_unix > pending.pop_deadline_unix {
+            return PopOutcome::UnknownSerial { serial_id: record.serial_id };
+        }
         if pending.principal_uid != record.principal_uid || pending.node_id != record.node_id {
             return PopOutcome::IdentityMismatch { serial_id: record.serial_id };
         }
-        let member = self.pending.remove(&record.serial_id).expect("checked above");
+        let Some(member) = self.pending.remove(&record.serial_id) else {
+            return PopOutcome::UnknownSerial { serial_id: record.serial_id };
+        };
         self.active.insert(
             record.serial_id,
             ActiveMember {
@@ -116,8 +128,7 @@ impl PopTracker {
         PopOutcome::Activated { serial_id: record.serial_id, principal_uid: record.principal_uid }
     }
 
-    /// Drop pending entries past their deadline and return their serials.
-    pub fn reap_expired(&mut self, now_unix: u64) -> Vec<u32> {
+    pub(crate) fn expired_serials(&self, now_unix: u64) -> Vec<u32> {
         let mut expired: Vec<u32> = self
             .pending
             .values()
@@ -125,9 +136,19 @@ impl PopTracker {
             .map(|p| p.serial_id)
             .collect();
         expired.sort_unstable();
-        for serial in &expired {
+        expired
+    }
+
+    pub(crate) fn remove_pending(&mut self, serials: &[u32]) {
+        for serial in serials {
             self.pending.remove(serial);
         }
+    }
+
+    /// Drop pending entries past their deadline and return their serials.
+    pub fn reap_expired(&mut self, now_unix: u64) -> Vec<u32> {
+        let expired = self.expired_serials(now_unix);
+        self.remove_pending(&expired);
         expired
     }
 
@@ -246,5 +267,20 @@ mod tests {
         assert_eq!(tracker.reap_expired(221), vec![1001]);
         assert!(!tracker.is_pending(1001));
         assert!(tracker.is_pending(1002));
+    }
+
+    #[test]
+    fn late_pop_after_deadline_is_refused_and_still_reaped() {
+        let key = [0x55; 32];
+        let mut tracker = PopTracker::new(key);
+        let leaf = cert(1001, 42, 0x41);
+        tracker.register_pending(leaf, 100, 120);
+        let rec = record(&key, &leaf);
+        assert_eq!(
+            tracker.handle_record(&rec, 221),
+            PopOutcome::UnknownSerial { serial_id: 1001 }
+        );
+        assert!(!tracker.is_active(1001));
+        assert_eq!(tracker.reap_expired(221), vec![1001]);
     }
 }
