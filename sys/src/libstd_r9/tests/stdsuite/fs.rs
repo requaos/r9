@@ -174,6 +174,10 @@ fn open_options_refuse_what_the_kernel_refuses() {
     assert_eq!(kind, std::io::ErrorKind::NotFound);
     let kind = refused(OpenOptions::new().open(scratch.join("f")));
     assert_eq!(kind, std::io::ErrorKind::InvalidInput);
+    let absent = scratch.join("truncate-without-create");
+    let kind = refused(OpenOptions::new().write(true).truncate(true).open(&absent));
+    assert_eq!(kind, std::io::ErrorKind::NotFound);
+    assert!(!absent.exists(), "truncate without create created the file");
 }
 
 /// `copy` carries a file's bytes and says how many.
