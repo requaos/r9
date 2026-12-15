@@ -1,13 +1,8 @@
-//! slab — the generic lock-free seqlock slab (CORR-03; Phase 5 CONTEXT D-09
-//! to D-12).
+//! Seqlock slab with shared readers and externally serialized writers.
 //!
 //! A slab is a flat array of 64-byte seqlock slots plus allocation metadata.
-//! It backs the sharded generational `FidTable` of `port/src/fid.rs`
-//! (plan 05-06); the compendium section 4 slab listing is amended by D-07,
-//! D-08, D-11 and D-12.  This module is `#[forbid(unsafe_code)]` (D-09):
-//! every field a reader can touch is an atomic, so the concurrent
-//! reader/writer protocol below is zero data-race by construction and Miri
-//! can prove it.
+//! It backs the sharded generational `FidTable` of `port/src/fid.rs`.
+//! Readers access only atomic fields, including on discarded attempts.
 //!
 //! **Slot layout (D-11).**  Each [`AtomicSlabSlot`] is exactly one cache
 //! line — `#[repr(C, align(64))]`, 64 bytes at the default `WORDS = 7`: one
@@ -23,7 +18,7 @@
 //! **Boehm fence-paired seqlock (D-11).**  The publication protocol is the
 //! Boehm ordering (Boehm, "Can Seqlocks Get Along With Programming Language
 //! Memory Models?", MSPC 2012), the same ordering `ds/src/tpht/flattened.rs`
-//! documents and Miri verifies:
+//! documents:
 //!
 //! - writer: store `state | WRITING` (`Relaxed`); `fence(Release)`; store
 //!   the payload words (`Relaxed`; a clunk stores zeros, scrubbing the
@@ -61,8 +56,7 @@ use crate::roaring::RoaringBitmap;
 
 /// State bit 0: a writer holds the slot (D-11).
 const WRITING: u64 = 1 << 0;
-/// State bit 1: the slot holds a live entry (D-11; replaces the Phase 4
-/// `FID_LIVE` entry flag).
+/// State bit 1: the slot holds a live entry.
 const OCCUPIED: u64 = 1 << 1;
 /// State bits 2..=17: the 16-bit generation.
 const GEN_SHIFT: u32 = 2;
@@ -82,8 +76,7 @@ fn decode_gen(state: u64) -> u16 {
     ((state & GEN_MASK) >> GEN_SHIFT) as u16
 }
 
-/// A test seam for counting slot reads (CORR-03's restatement of the
-/// Phase 4 WIRE-08 probe pin): production uses [`NoSlabProbe`]'s zero-sized
+/// Count slot reads in tests. Production uses [`NoSlabProbe`]'s zero-sized
 /// no-ops; a test probe counts `resolve` attempts so an uncontended resolve
 /// can be shown to touch exactly one cache line and zero metadata.
 pub trait SlabProbe {

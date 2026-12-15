@@ -182,11 +182,7 @@ impl<const NUM_BITMAPS: usize, const BITMAP_SIZE_BYTES: usize>
         if !bitmap.is_set(8 * byte_idx + bit_idx) {
             return Err(PageAllocError::NotAllocated);
         }
-        // Clear the same bit is_set just checked.  Clearing `bit_idx` alone
-        // hit byte 0 of the bitmap instead: no page was ever really freed,
-        // and the first 8 pages of each bitmap (on aarch64 virt the initrd
-        // at 0x48000000) were marked free and handed out (WINDOWS #49's
-        // pin, r9 Harvey phase 20-03).
+        // Include the byte offset: `bit_idx` alone selects a page in byte 0.
         bitmap.set(8 * byte_idx + bit_idx, false);
 
         self.next_pa_to_scan = pa; // Next allocation will reuse this

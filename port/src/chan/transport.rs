@@ -14,29 +14,20 @@
 //! altered version string or msize gives the two ends different keys.
 //!
 //! The session secret is injected behind [`SessionExchange`]: the transport is
-//! handed 32 bytes and never learns where they came from (D-16).  The real
-//! authenticated exchange is later phases' work; no live connection between
-//! two real machines comes out of this phase.
+//! handed 32 bytes. Authentication policy belongs to the exchange provider.
 //!
 //! # The receive order (D-07, D-26)
 //!
-//! A received packet is bounded by `Size` alone (`Session::frame_len`), the
-//! packet MAC is verified over `[0, size - MAC_LEN)` (`Session::receive` uses
-//! `Unverified::new` and then `Session::open`), and only after the MAC
-//! verifies is any other header field read, the TLV area parsed and the body
-//! decrypted.  Any rejection at any step goes through one private `fail()`:
-//! both directions' keys are zeroized, both counters are zeroed, the session
-//! is closed, and every later `seal` and `open` returns `Err(Closed)`.  Because
-//! `fail` takes `&mut self`, the closed state is one change no other caller
-//! can observe half-made (WIRE-03/concurrency).
+//! [`Session::open_lane`] checks the bounded header and probes the replay
+//! window without advancing it. The Header MAC must verify before TLV
+//! parsing. If `HAS_PAYLOAD` is set, the Payload MAC must verify before
+//! inline decryption or sequence commit. BulkPage can defer decryption.
 //!
 //! # The per-lane sequence checks (DIST-13, RFC §4.4)
 //!
-//! Control is `ReliableOrdered`: a repeat, a skip or an earlier value is a
-//! protocol error and closes the connection through the one `fail()` path.
-//! Metadata and BulkPage use the 64-packet `DatagramSlidingWindow` for a
-//! datagram mesh, where a duplicate or an ancient frame is dropped without
-//! tearing the session down.
+//! `ReliableOrdered` requires the next sequence; `DatagramSlidingWindow`
+//! accepts unseen packets in a 64-packet window. `open_lane` treats a
+//! replay failure as fatal. `open_lane_lossy` drops the datagram instead.
 //!
 //! # In-band re-keying (WIRE-04, D-18 to D-21)
 //!
@@ -46,8 +37,8 @@
 //! acknowledgement deadline the caller's `now` drives.  A sender that would
 //! reach `SEQ_HARD_LIMIT` with no new keys closes instead of wrapping.  A
 //! connection owner must call `poll(now)` periodically so a withheld
-//! acknowledgement closes the session; nothing in the kernel drives a session
-//! this phase (D-22).
+//! acknowledgement closes the session. [`crate::devmnt::poll_sessions`]
+//! passes monotonic milliseconds to registered pollers.
 
 use alloc::vec::Vec;
 
@@ -73,8 +64,7 @@ const REKEY_AFID: u32 = AFID_REKEY;
 
 /// The reserved tag every in-band exchange message carries (P9).
 ///
-/// `devmnt` issues tags 1 to `0xFFFE` and never `NOTAG`, so a sealed message
-/// with this tag is exchange or control traffic and never an ordinary request.
+/// Ordinary requests cannot use `NOTAG`.
 /// The same constant rebuilds the frame both ends absorb into the re-key
 /// transcript, so the two transcripts agree byte for byte.
 const REKEY_EXCHANGE_TAG: u16 = crate::devmnt::NOTAG;
@@ -418,9 +408,9 @@ pub const REKEY_ACK_TIMEOUT_MS: u64 = 5_000;
 pub struct TransportConfig {
     /// The negotiated maximum message unit (msize).
     pub msize: u32,
-    /// Send this many packets before starting an in-band re-key (plan 04-08).
+    /// Send this many packets before starting an in-band re-key.
     pub rekey_after_packets: u64,
-    /// How long to wait for a re-key acknowledgement (plan 04-08).
+    /// How long to wait for a re-key acknowledgement, in milliseconds.
     pub rekey_ack_timeout_ms: u64,
     /// Whether Metadata and BulkPage use the 64-packet datagram window
     /// (RFC §4.4).  Control stays ReliableOrdered in either mode.
@@ -448,10 +438,8 @@ pub enum ExchangeStep {
 
 /// The seam that hands the transport its 32-byte session secret (D-16).
 ///
-/// The transport never learns where the secret came from.  Tests implement
-/// this with a fixed value; the real authenticated exchange is later phases'
-/// work.  No implementation that returns a fixed or derivable secret may live
-/// under `port/src` (WIRE-05 prohibition).
+/// The provider authenticates the peer and supplies key material. The
+/// transport binds it to the transcript; fixed secrets are test fixtures.
 pub trait SessionExchange {
     /// Consume the peer's opaque exchange bytes, append this end's reply to
     /// `out`, and report whether the exchange finished.
@@ -633,7 +621,7 @@ impl SendHalf {
         Ok(packet)
     }
 
-    /// Whether the send counter has reached `threshold` (plan 04-08).
+    /// Whether the send counter has reached `threshold`.
     fn seq_reached(&self, threshold: u64) -> bool {
         let node = LockNode::new();
         self.state.lock(&node).seq.iter().any(|seq| *seq >= threshold)
@@ -989,7 +977,7 @@ impl Session {
         &self.send
     }
 
-    /// Seal one Control-lane message (the Phase 4 entry point).
+    /// Seal one Control-lane message.
     pub fn seal(
         &mut self,
         typ: u8,
@@ -1034,8 +1022,7 @@ impl Session {
         }
     }
 
-    /// Open one Control-lane packet: Header MAC first, then the sequence,
-    /// TLVs, Payload MAC and body (RFC §4.4).
+    /// Open a Control-lane packet with inline decryption.
     pub fn open<'a>(
         &mut self,
         packet: Unverified<'a>,
@@ -1048,8 +1035,8 @@ impl Session {
     ///
     /// Stage 1 bounds `Size`, decodes the header, checks the lane's replay
     /// window without mutating it and verifies the 16-byte Header MAC over
-    /// `header || TLVs`.  Stage 2 verifies the 32-byte Payload MAC, commits
-    /// the sequence and decrypts in place when asked.
+    /// `header || TLVs`. Stage 2 verifies the 32-byte Payload MAC if present,
+    /// decrypts in place when asked, then commits the sequence.
     pub fn open_lane<'a>(
         &mut self,
         lane: MeshLane,
@@ -1150,8 +1137,8 @@ impl Session {
         Verified::new_verified(header, buf).map_err(|_| Closed)
     }
 
-    /// Stage 1 of the ingress: bound, header MAC, header rules, replay check
-    /// and TLV parse, all before any payload buffer is allocated (RFC §4.4).
+    /// Bound the prefix, check header rules and probe replay state, then
+    /// verify the Header MAC before parsing TLVs or allocating payload space.
     pub fn verify_header_stage<'a>(
         &mut self,
         lane: MeshLane,
@@ -1359,7 +1346,7 @@ impl Session {
     }
 
     /// Decrypt one 4 KiB DMA page of a BulkPage frame at ChaCha20 counter
-    /// `1 + 64 * page_idx` (RFC §9.1; DIST-16's lazy path in 06-14).
+    /// `1 + 64 * page_idx` (RFC §9.1).
     pub fn decrypt_single_dma_page(
         &self,
         lane: MeshLane,
@@ -1777,8 +1764,7 @@ impl Session {
         Ok(())
     }
 
-    /// The receive side of a marker: switch keys, zeroize the old ones and (in
-    /// Task 2) answer with an acknowledgement.
+    /// Handle the peer's cutover marker and acknowledge the key change.
     fn handle_marker(
         &mut self,
         generation: u32,
@@ -2258,8 +2244,7 @@ fn crypt_body(keys: &LaneKeys, seq: u64, typ: u8, body: &mut [u8]) -> crate::Res
 }
 
 // ---------------------------------------------------------------------------
-// The plan 04-02 tracer functions, kept as thin wrappers so the tracer tests
-// compile and pass unchanged (the session engine above is their successor).
+// Single-packet tracer helpers.
 // ---------------------------------------------------------------------------
 
 /// Seal one Control-lane packet: header, Header MAC, encrypted body,

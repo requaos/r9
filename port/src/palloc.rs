@@ -1,25 +1,19 @@
 //! palloc — the portable, non-cryptographic page-frame pools (MEM-07,
 //! D-14, D-17, D-21).
 //!
-//! The allocator keeps four Roaring bitmaps over physical frame numbers:
+//! Frame state includes three Roaring pools indexed by physical frame number:
 //!
 //! - `dirty` — a frame that is free but not yet zeroed,
 //! - `clean` — a zeroed frame ready to hand out,
-//! - `active` — a frame handed out and not yet freed,
-//! - a pin — a frame some kernel path holds across a sleep (MEM-10).  Not
-//!   a pool bitmap: a count per frame, taken with no lock (`PinCounts`).
+//! - `active` — a frame handed out and not yet freed.
 //!
 //! The evictable set is the exact set algebra
 //! `Evictable = Dirty \ (Pinned ∪ Active)` (D-14, D-21): a pinned or active
 //! frame can never be selected for reclaim.  Nested pins work through the
-//! count.  A pin, an unpin and `is_pinned` take no lock (until 2026-12-03
-//! each took `PAGE_ALLOC`), so `is_pinned` is legal wherever it is called,
-//! under `PAGE_CACHE` (Rank 20) as the pager calls it.  The counts live one
-//! table per 256 MiB chunk, made when the chunk's first frame is pinned:
-//! neither the dense `u32` per frame the allocator had until 2026-11-27 —
-//! 100 MiB of it on a 100 GiB machine, all of it at 32 GiB, from the
-//! then-fixed heap (.planning/SCALE-AUDIT.md, M5) — nor the map with an
-//! entry per pinned frame that replaced it, a heap node and a lock a pin.
+//! atomic count per frame. The first pin in a 256 MiB chunk allocates a
+//! table outside `PAGE_ALLOC` and publishes it under that lock. Later pins,
+//! unpins and `is_pinned` need no lock; the pager can check pins while
+//! holding `PAGE_CACHE` (20).
 //!
 //! The High-Water Pager zeroes dirty frames in batches *outside* the
 //! `PAGE_ALLOC` lock and holds about 15% of managed memory clean — up to
@@ -563,33 +557,23 @@ fn low_water(total: usize) -> usize {
 const PIN_CHUNK_SHIFT: u32 = 16;
 const PIN_CHUNK_FRAMES: usize = 1 << PIN_CHUNK_SHIFT;
 
-/// The pin count of each frame, with no lock over it.
-///
-/// A pin is taken for every syscall's argument block and for every page of
-/// a user buffer, and looked at for every page the pager scans.  Until
-/// 2026-12-03 each of those took `PAGE_ALLOC` (Rank 70), found the frame
-/// in a map and set or cleared its bit in a fourth pool bitmap: the one
-/// lock on a syscall's hot path, twice over for a buffer.
+/// Per-frame pin counts for syscall buffers and pager scans.
 ///
 /// The counts are atomics: a pin is one `fetch_update`, an unpin another,
 /// `is_pinned` a load.  They live in a table of 65,536 `AtomicU16` per
 /// 256 MiB chunk of the managed span, made when the chunk's first frame
 /// is pinned and never freed.  A machine pays 128 KiB for each chunk that
-/// has ever held a pinned frame and 8 bytes for each of the rest, so
-/// nothing here scales with the machine until it pins there — not the
-/// dense `u32` per frame of the whole address span that SCALE-AUDIT's M5
-/// removed, and not a heap node per pin either.
+/// has ever held a pinned frame, plus one pointer per chunk in the index.
 ///
-/// The tables and the managed map are published through [`OnceStatic`]:
-/// written by `init_ranges` under `PAGE_ALLOC` (once at boot; again when
-/// a test re-seeds) and read with one atomic load by the lock-free paths.
+/// `init_ranges` publishes the chunk index and managed ranges through
+/// [`OnceStatic`]. Individual count tables are published on demand.
 /// A count is `u16`: a 65,536th holder of one frame is refused by name.
 struct PinCounts {
     /// One cell per chunk of the span.
     index: OnceStatic<PinIndex>,
     /// The managed frames as stretches: the lock-free paths' bound.
     managed: OnceStatic<ManagedStretches>,
-    /// How many frames hold a pin — what the `pinned` pool's length was.
+    /// Number of frames with at least one pin.
     total: AtomicUsize,
 }
 
@@ -900,10 +884,6 @@ impl PageAlloc {
         // The managed frames as runs: each stretch of the available range
         // between two used ones goes in whole, so a chunk of the machine
         // costs a few bytes of the kernel heap, never a bitmap container.
-        // Until 2026-11-29 this inserted the frames one at a time, and every
-        // 256 MiB of RAM cost 16 KiB of the fixed heap (twice the 8 KiB a
-        // full chunk's container takes, for this set and the dirty pool's
-        // clone) on every boot, for as long as the kernel ran.
         let mut managed = RoaringBitmap::new();
         let mut stretches: Vec<(u32, u32)> = Vec::new();
         let mut at = first;
@@ -1125,8 +1105,8 @@ impl PageAlloc {
         state.dirty.difference(&pinned.union(&state.active))
     }
 
-    /// One more holder of `pfn`.  Takes no lock: the count is an atomic in
-    /// its chunk's table, which the first pin in the chunk made.  A frame
+    /// Add a holder of `pfn`. Only the first pin path may take `PAGE_ALLOC`
+    /// to publish the chunk's table. A frame
     /// past the managed bound is refused by name, as on every path, and
     /// so is a 65,536th holder of one frame.
     pub fn pin_frame(&self, pfn: u32) -> Result<(), PageAllocError> {
@@ -1174,10 +1154,8 @@ impl PageAlloc {
     }
 
     /// One holder fewer of `pfn`; the frame is unpinned on the `1 -> 0`
-    /// count.  Takes no lock.  Until 2026-12-03 the last holder also asked
-    /// whether the frame's window forms a block: it never could, a pinned
-    /// frame being never in `clean` (`free_frame` refuses one, and the
-    /// zeroing batches pass one by).
+    /// count. No block coalescing is needed: `free_frame` refuses pinned
+    /// frames and zeroing batches skip them.
     pub fn unpin_frame(&self, pfn: u32) -> Result<(), PageAllocError> {
         if !self.pins.manages(pfn) {
             return Err(PageAllocError::OutOfBounds);
@@ -1403,8 +1381,6 @@ impl PageAlloc {
             // taken straight off the pool.  A frame that is pinned or
             // active — no free frame is, but the pools are not disjoint by
             // type — is set aside and put back before the lock goes.
-            // Until 2026-12-03 this was a difference of two bitmaps the
-            // size of the machine's active frames, for every batch.
             let mut aside = Vec::new();
             while batch.len() < max_frames {
                 let next = if high_first { state.dirty.pop_last() } else { pop_first(&mut state.dirty) };
@@ -1537,11 +1513,8 @@ impl PageAlloc {
             // The frames come straight off `dirty`, lowest (or highest) first;
             // one that is pinned or active — no free frame is, but the pools
             // are not disjoint by type — is set aside and put back before the
-            // lock goes.  Until 2026-12-03 this took the difference of `dirty`
-            // and `pinned ∪ active`, two bitmaps the size of the machine's
-            // active frames, to find sixteen: about 100 µs at 75,000 active
-            // (the KVM host, a debug build), once every sixteen allocations
-            // for as long as `clean` stays empty.
+            // lock goes. This avoids materializing a machine-wide bitmap
+            // difference for each small refill.
             let dirty_batch: Vec<u32> = {
                 let node = LockNode::new();
                 let mut state = self.enter(&node);
@@ -1647,7 +1620,7 @@ impl PageAlloc {
     }
 
     /// Allocate one zeroed frame without invoking eviction on exhaustion
-    /// (plan 17-02: used by `SwapIndex` and `Lz4ZramPool` arenas so page-out
+    /// (used by `SwapIndex` and `Lz4ZramPool` arenas so page-out
     /// never recurses into eviction).
     pub fn alloc_clean_no_evict<Z>(&self, zero_frame: Z) -> Result<PhysAddr, PageAllocError>
     where
@@ -1796,12 +1769,7 @@ mod tests {
         assert_eq!(alloc.unpin_frame(30), Err(PageAllocError::NotAllocated));
     }
 
-    /// A pin, an unpin and `is_pinned` take no lock (2026-12-03, the
-    /// owner's performance reading).  Every syscall's argument block and
-    /// every page of a user buffer goes through the first two, and the
-    /// pager's scan through the third; until this each took `PAGE_ALLOC`.
-    /// The first pin in a chunk is the one exception: it takes the lock
-    /// once, to make the chunk's table, and never again.
+    /// Only first publication of the count table needs `PAGE_ALLOC`.
     #[test]
     fn a_pin_an_unpin_and_is_pinned_take_no_lock() {
         let alloc = allocator(64);
@@ -2003,8 +1971,7 @@ mod tests {
     /// whatever order the used ranges come in and however they overlap, sit
     /// next to each other, cross a chunk boundary or run past the end; a
     /// cap keeps the lowest of them.  The seeding builds each free stretch
-    /// as one run (2026-11-29: it inserted a frame at a time, and each
-    /// 256 MiB of the machine cost 16 KiB of the kernel heap).
+    /// as one run.
     #[test]
     fn init_ranges_keeps_the_free_stretches_and_a_cap_the_lowest() {
         let frames = (3 << 16) + 1000;
@@ -2203,7 +2170,7 @@ mod tests {
         assert_eq!(low_water(1), LOW_WATER_MIN);
     }
 
-    /// Task 3 (MEM-07 concurrency): two threads allocate/evict and churn
+    /// Two threads allocate/evict and churn
     /// nested pins; zero duplicate frames, zero pinned frames handed to the
     /// evictor, zero rank violations, and `pinned_skipped > 0`.
     #[test]
@@ -2316,7 +2283,7 @@ mod tests {
         assert!(evictor_stats().pinned_skipped > 0, "the evictor saw pinned frames");
     }
 
-    /// Plan 17-03 Task 2 pin 1 & 4: a window with one dirty frame is no block
+    /// A window with one dirty frame is no block
     /// until the refill zeroes it; once all 512 frames are clean with empty
     /// residency, the window becomes a block and its 512 frames leave the 4 KiB
     /// pools.
@@ -2342,7 +2309,7 @@ mod tests {
         assert_eq!((clean, dirty, active), (0, 0, 0), "block frames leave the 4 KiB pools");
     }
 
-    /// Plan 17-03 Task 2 pin 2: `alloc_block` hands out an aligned, zeroed run
+    /// `alloc_block` hands out an aligned, zeroed run
     /// (zeroing outside `PAGE_ALLOC` only when dirty), `free_block` returns it
     /// to the block class and rejects double-free/misaligned/pinned blocks, and
     /// `demote_block` turns a live block into 512 active 4 KiB frames whose
@@ -2419,7 +2386,7 @@ mod tests {
         assert_eq!(alloc.free_blocks(), 2, "window reforms as a block");
     }
 
-    /// Plan 17-03 Task 2 pin 3: a 4 KiB allocation never carves a block while
+    /// A 4 KiB allocation never carves a block while
     /// any frame is free in `clean` or `dirty`, and carves one (512 clean
     /// frames: 1 active + 511 clean) when neither pool has a free frame.
     #[test]
@@ -2446,7 +2413,7 @@ mod tests {
         assert_eq!((clean, dirty, active), (511, 0, 5), "511 clean frames left after carving");
     }
 
-    /// Plan 17-03 Task 2 pin 5 & 6: managed count, low-water, High-Water
+    /// Managed count, low-water, High-Water
     /// target, `free_frames_approx`, and `deficit_to_target` count a block as
     /// 512 frames; `palloc_high_first` reverses block hand-out order; and
     /// `block_reserve=<n>` parses cleanly.

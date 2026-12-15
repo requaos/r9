@@ -1,11 +1,8 @@
-//! wire — the canonical 28-byte header, the framing bounds and (from plan
-//! 04-04 Task 2) the opcode registry and the `Unverified`/`Verified` packet
-//! types (WIRE-01, WIRE-03, WIRE-06; D-06, D-07, D-28).
+//! The 28-byte header, framing bounds, opcode registry and packet types.
 //!
 //! Every multi-byte field is little-endian and sits at the offset the parent
-//! module pins (D-06).  `Size` is the only field that may be read before the
-//! packet MAC verifies, and only to bound the packet (D-07); plan 04-04 Task
-//! 2 makes that ordering a type discipline.
+//! module pins. `Size` bounds the frame. Decoding a header for structural
+//! or replay checks does not authenticate it; the transport verifies MACs.
 //!
 //! # Why a field-by-field codec (Pitfall 1, D-04)
 //!
@@ -23,8 +20,8 @@ use super::{
 
 /// The fixed 28-byte envelope header (D-06).
 ///
-/// `size` is the whole packet length including the 32-byte MAC; `typ` is a
-/// registry opcode (`opcode_name`, Task 2); `pad` must be zero; `fid_handle`
+/// `size` includes the Header MAC and any Payload MAC. `typ` is a
+/// registry opcode ([`opcode_name`]); `fid_handle`
 /// is the message's primary handle (or all zero with a capability TLV);
 /// `seq` is the per-direction sequence number; `ext_mask` is the `ExtMask`
 /// bitmask and `ext_len` the length of the `ExtTLVs` area that follows the
@@ -37,7 +34,7 @@ pub struct Header {
     pub typ: u8,
     /// The 9P tag, little-endian.
     pub tag: u16,
-    /// The authenticated `FrameFlags` byte (RFC §4.3; Phase 4's `Pad`).
+    /// The authenticated `FrameFlags` byte (RFC §4.3).
     pub flags: u8,
     /// The 8-byte handle field.
     pub fid_handle: [u8; 8],
@@ -62,8 +59,7 @@ impl Header {
         out[OFF_EXTLEN..OFF_EXTLEN + 2].copy_from_slice(&self.ext_len.to_le_bytes());
     }
 
-    /// Read every field from its pinned offset.  This checks nothing: the
-    /// caller runs `check_header` after the MAC verifies.
+    /// Read fields at fixed offsets without validating or authenticating them.
     pub fn decode(bytes: &[u8; HEADER_LEN]) -> Header {
         Header {
             size: u32::from_le_bytes(
@@ -113,8 +109,8 @@ pub fn frame_size(prefix: &[u8; 4], msize: u32) -> crate::Result<usize> {
 
 /// The checked whole-packet length the encoder writes into `Size`.
 ///
-/// Every length on the wire counts bytes: the header, the TLV area, the body
-/// and the 32-byte MAC.  The arithmetic is checked, and the result must fit
+/// Count header, TLVs and Header MAC, plus the body and 32-byte Payload MAC
+/// only for a nonempty body. The arithmetic is checked, and the result must fit
 /// the `u32` `Size` field and the negotiated msize — no length is narrowed
 /// with a silent cast.
 pub fn packet_len(tlv_len: usize, body_len: usize, msize: u32) -> crate::Result<u32> {
@@ -304,16 +300,14 @@ impl<'a> Unverified<'a> {
     /// Take the bounded bytes so `chan::transport` can verify the MAC and
     /// decrypt in place (crate-private).
     ///
-    /// Only `Session::open` calls this, and only after `new` has bounded the
-    /// packet; the public surface still exposes nothing but `len`, so no
-    /// decode can run on unauthenticated bytes outside this crate.
+    /// The public API exposes only the bounded length.
     pub(crate) fn take(self) -> &'a mut [u8] {
         self.packet
     }
 }
 
-/// A packet whose MAC has verified: its header, TLV area and plaintext body
-/// are readable (WIRE-03, T-04-12).
+/// An authenticated packet. The body remains ciphertext when the caller
+/// defers decryption.
 pub struct Verified<'a> {
     header: Header,
     tlvs: &'a [u8],
@@ -325,8 +319,8 @@ impl<'a> Verified<'a> {
     /// the packet MAC verifies.
     ///
     /// The header's `ext_len` splits the cleartext TLV area from the
-    /// decrypted body; both slices are bounds-checked, never indexed on a
-    /// value that came off the wire.
+    /// body, skipping the Header MAC. Both slices are bounds-checked against a
+    /// packet whose length the transport already validated.
     pub(crate) fn new_verified(header: Header, packet: &'a [u8]) -> crate::Result<Verified<'a>> {
         let size = header.size as usize;
         if size < HEADER_LEN + HEADER_MAC_LEN {
@@ -363,18 +357,14 @@ impl<'a> Verified<'a> {
         self.tlvs
     }
 
-    /// The decrypted message body.
+    /// The authenticated body, still sealed if inline decryption was disabled.
     pub fn body(&self) -> &'a [u8] {
         self.body
     }
 }
 
-/// Check every header field that is only meaningful after the MAC verifies
-/// (RESEARCH Pattern 2 step 4; D-12).
-///
-/// `packet_len` is the whole packet length, so the TLV area must end before
-/// the MAC.  Any failure here is a protocol error: both ends agreed the exact
-/// dialect string, so there is nothing to skip gracefully.
+/// Check structural rules, including room for the TLVs and required MACs.
+/// This check neither verifies the MACs nor parses extension values.
 pub fn check_header(header: &Header, packet_len: usize) -> crate::Result<()> {
     FrameFlags::validate(header.flags)?;
     if opcode_name(header.typ).is_none() {
@@ -429,7 +419,7 @@ pub fn check_header(header: &Header, packet_len: usize) -> crate::Result<()> {
     }
     // D-12: the capability bit is the discriminator between the two handle
     // kinds, and a stateful handle is never all zero because its generation
-    // is never zero (Phase 5 D-10).
+    // is never zero.
     if header.ext_mask & EXT_STATELESS_CAP != 0 && header.fid_handle != [0u8; 8] {
         return Err("chan: capability bit with a nonzero header handle");
     }

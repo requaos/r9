@@ -1,23 +1,17 @@
-//! Compressed swap store in RAM with a block-device seam (`MEM-21`, D-02,
-//! D-11, D-12, D-20; plan 17-02 task 6): the swap plan's `Lz4ZramPool` and
-//! `TieredSwapStore` with the plan's listed defects mended.
+//! Compressed swap in RAM with an optional authenticated block tier.
 //!
-//! - Tier 0 (`TIER_INLINE_FILL`): a page of one repeated 32-bit word costs
-//!   nothing — its handle is its content.
+//! - Tier 0 inline fill (`TIER_INLINE_FILL`, tag 3): a repeated 32-bit word fits
+//!   in the handle without allocating backing storage.
 //! - Tier 1 (`TIER_ZRAM_ARENA`): an LZ4-compressed unit plus a 4-byte CRC32C
 //!   of the *uncompressed* page, in size-classed arenas of sixteen 4 KiB
 //!   frames taken anywhere in RAM.  `ZRAM_MAX_COMPRESSED_BYTES` is 3,580 so a
 //!   unit never exceeds a 3,584-byte slot with its checksum.
-//! - Tier 2 (`TIER_BLOCK_SWAP`): the legacy raw block seam and the
-//!   authenticated device of `swap_blk`.  A device is read out of the lock
-//!   and called outside it; `attach_block_device` / `attach_authenticated_swap`
-//!   are the ways in, and `#c/swap`'s fd write answers "swap: no block
-//!   device" while none is attached.
+//! - Tier 2 (`TIER_BLOCK_SWAP`): `attach_authenticated_swap` installs a
+//!   `swap_blk` device. Only tests can attach a raw block device.
 //!
-//! Locks are the kernel's (`IrqSpinLock` at `LockRank::SwapStore`, D-19).  No
-//! lock of this module is held across a device call or a page's compression;
-//! the per-CPU scratch pool is taken by try-lock in order so a preempted
-//! compressor's buffer is never waited on.
+//! Release the `SwapStore` locks before device calls or compression. Scratch
+//! checkout pops a buffer under the shared pool lock; on exhaustion it drops
+//! the lock, polls for TLB shootdowns and retries without allocating.
 //!
 //! Safe Rust only (mounted under `#[forbid(unsafe_code)]` in `port/src/lib.rs`).
 
@@ -74,7 +68,7 @@ pub enum PagerError {
 /// (the pipe's `PipeHooks` idiom): registered once by each architecture.
 #[derive(Clone, Copy)]
 pub struct ZramFrameOps {
-    /// The calling CPU's index (the scratch pool is taken by it).
+    /// The calling CPU's index.
     pub current_core_id: fn() -> usize,
     /// Copy the frame at `pfn` into `dst`.
     pub read_phys_page: fn(src_pfn: usize, dst: &mut [u8; LZ4_PAGE_SIZE]),
@@ -106,9 +100,7 @@ pub struct BlockSwapDevice {
     pub discard_superblock: fn(ctx: usize, superblock_idx: u32),
 }
 
-/// Pre-pinned compression scratch for one CPU: the 8 KiB hash table and two
-/// 4 KiB staging buffers (16 KiB).  Taken before any pressure; one a CPU and
-/// one more, each under its own try-lock.
+/// One pooled compression workspace: an 8 KiB dictionary and two 4 KiB pages.
 pub struct Lz4CoreScratch {
     pub dict: [u16; LZ4_HASH_ENTRIES],
     pub src_stage: [u8; LZ4_PAGE_SIZE],
@@ -235,8 +227,8 @@ pub fn select_class(bytes: usize) -> Option<usize> {
 // ---------------------------------------------------------------------------
 
 /// RAII checkout guard for one pre-allocated [`Lz4CoreScratch`] buffer.
-/// No lock is held while the guard is alive, so compression, CRC, and class
-/// allocation never nest two `LockRank::SwapStore` locks.
+/// The guard owns the buffer without holding the pool lock. Drop it outside
+/// the equal-ranked class locks: returning it reacquires the pool lock.
 struct ScratchGuard<'a> {
     pool: &'a IrqSpinLock<Vec<Box<Lz4CoreScratch>>>,
     buf: Option<Box<Lz4CoreScratch>>,
@@ -357,8 +349,7 @@ pub struct Lz4ZramPool {
 
 impl Lz4ZramPool {
     /// Build a new zram pool sized to `max_ram_bytes` with pre-allocated scratch
-    /// buffers (`(num_cores * 2).max(4)`) so page-out performs zero heap
-    /// allocation under memory pressure.
+    /// buffers (`(num_cores * 2).max(4)`) so checkout needs no heap allocation.
     pub fn new(ops: ZramFrameOps, num_cores: usize, max_ram_bytes: usize) -> Self {
         let scratch_count = (num_cores.max(1) * 2).max(4);
         let mut scratch = Vec::with_capacity(scratch_count);

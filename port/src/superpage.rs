@@ -1,10 +1,8 @@
 //! superpage — the exact 64-byte `SuperpageResidency` (MEM-08).
 //!
-//! One 2 MiB superpage is eight 4 KiB sub-pages and each `u64` covers 64
-//! sub-pages, so `[AtomicU64; 8]` holds 512 residency bits in exactly one
-//! 64-byte cache line.  Demotion resets the whole word array atomically per
-//! word with `Release` stores; observers use `Acquire` loads, so a demoted
-//! superpage is never observed half-populated.
+//! A 2 MiB superpage contains 512 4 KiB sub-pages. Eight atomic words hold
+//! their residency bits in 64 bytes. Acquire loads and release stores order
+//! each word independently; a concurrent scan can see a partial reset.
 //!
 //! Bit `i` lives in word `i / 64`, bit `i % 64`; indices `0`, `63`, `64`
 //! and `511` cross word boundaries without shifting overflow, and an index
@@ -81,9 +79,7 @@ impl SuperpageResidency {
         self.bits.iter().map(|word| word.load(Ordering::Acquire).count_ones() as usize).sum()
     }
 
-    /// Demotion: atomically clear every residency bit.  Each word is stored
-    /// with `Release`, so a reader that observes the zero word also sees the
-    /// demotion ordering.
+    /// Demotion clears residency one word at a time.
     pub fn reset(&self) {
         for word in &self.bits {
             word.store(0, Ordering::Release);

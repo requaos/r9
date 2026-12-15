@@ -1,5 +1,5 @@
 //! reclaim_batch — the revoke-free, two-phase `Treclaim(LIVE_SWAP)` batch
-//! engine (ADR-008 Rev 2, Phase M.4).
+//! engine (ADR-008 Rev 2).
 //!
 //! Phase 1 validates the whole batch — header, keyed BLAKE3 `handoff_proof`,
 //! the `revoked.roar` CRL, and every FID's ownership and lease precondition —

@@ -6,7 +6,7 @@
 //! every plain frame whole is absorbed into the bootstrap transcript, and the
 //! afid exchange's final `Tread` finishes the `Noise_IKpsk2` exchange through
 //! a [`FactotumRpcChan`] and produces an [`ExportSession`].  A plain
-//! `"9P2000"` offer is delegated to the legacy gateway (`06-07`).
+//! `"9P2000"` offer is delegated to the legacy gateway.
 //!
 //! [`ExportSession`] opens sealed packets, dispatches the base 9P operations
 //! to an [`ExportVfs`], and seals the replies.  An attached `R9RBAC01` policy
@@ -47,7 +47,7 @@ use crate::reclaim_batch::{
     process_live_swap_batch,
 };
 
-/// A non-console boot-stage marker (plan 06-08's live Twrite hunt): the
+/// A non-console boot-stage marker: the
 /// live kernel cannot print once the console path is suspect, so each
 /// bootstrap step publishes a number that `#m/status` serves.
 pub(crate) static BOOT_STAGE: core::sync::atomic::AtomicU8 =
@@ -166,8 +166,7 @@ fn resolve_principal_ctx(policy: &DecodedPolicy, uid: u32) -> Option<ResolvedPri
         .and_then(|provider| policy.resolve_principal(provider.provider_slot, uid, 0))
 }
 
-/// The compound interpreter's bounded op count (plan 06-09: iterative, never
-/// recursive, on a 32 KiB kernel stack).
+/// Bound compound operations and interpret them iteratively on the kernel stack.
 pub const MAX_COMPOUND_OPS: usize = 16;
 
 /// A plain (single-fid) `Treclaim`: `handle[8] epoch[2] token[32]`.
@@ -194,7 +193,7 @@ pub(crate) fn stage(n: u8) {
 pub enum DialectDecision {
     /// The peer speaks `9P2000.aead`; the reply carries this msize.
     NativeAead { negotiated_msize: u32 },
-    /// A plain `9P2000` peer: hand it to the legacy gateway (plan 06-07).
+    /// A plain `9P2000` peer: hand it to the legacy gateway.
     DelegateLegacyGateway,
 }
 
@@ -2041,8 +2040,7 @@ fn plain_aead_rversion(tag: u16, msize: u32, epoch: u16) -> core::result::Result
 pub type SessionSecret = Key;
 
 /// An inbound connection source: the kernel listener's accepted TCP pairs,
-/// or an in-memory test queue.  The TCP adapter (`#M` ctl `listen`) is wired
-/// by the two-VM harness in 06-08; this trait is the seam it fills.
+/// or an in-memory test queue.
 pub trait ConnectionListener {
     /// Accept one connection: the read and write halves of its byte stream.
     fn accept(&mut self) -> Option<(alloc::boxed::Box<dyn crate::devmnt::MntIo>, alloc::boxed::Box<dyn crate::devmnt::MntIo>)>;

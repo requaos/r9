@@ -4,32 +4,21 @@
 //! # The header (D-06)
 //!
 //! 28 bytes, in the RFC section 4.1 order and all multi-byte fields little
-//! endian: `Size(4) Type(1) Tag(2) Pad(1) FidHandle(8) SeqNonce(8)
-//! ExtMask(2) ExtTLVs Length(2)`.  The field list is the decision; the figure
-//! "24" it was first written with was an arithmetic slip.  The offsets below
-//! pin every field, and [`HEADER_LEN`] pins the total.  [`wire`] holds the
-//! canonical codec for the same layout.
+//! endian: `Size(4) Type(1) Tag(2) FrameFlags(1) FidHandle(8) SeqNonce(8)
+//! ExtMask(2) ExtTLVs Length(2)`. [`wire`] uses the offsets below.
 //!
 //! # What the MACs cover (DIST-13, RFC §4.2)
 //!
-//! The 16-byte Header MAC covers the header and the TLV area; the 32-byte
-//! Payload MAC covers everything before it, including the Header MAC.  The
+//! The 16-byte Header MAC covers the header and the TLV area. When
+//! `HAS_PAYLOAD` is set, the trailing 32-byte Payload MAC covers everything
+//! before it, including the Header MAC and ciphertext. The
 //! receiver verifies the Header MAC before parsing TLVs or allocating any
 //! payload buffer, and the `FrameFlags` byte and `ExtTLVs Length` are
 //! authenticated by it.
 //!
-//! # Module split (plan 04-04)
-//!
-//! [`wire`] carries the header codec, the framing bounds and the opcode
-//! registry; [`transport`] carries sealing and opening; [`tlv`] and [`msg`]
-//! are doc-only here and are filled in by later plans 04-06 and 04-05.  The
-//! constants stay at this module root so every submodule shares one pin.
-//!
-//! # What is not here yet
-//!
-//! This is still a thin real path: one sealed packet, one open.  TLVs,
-//! message bodies, the transport state machine and re-keying are later plans
-//! in this phase (D-22); `port/src/fid.rs` is plan 04-09's.
+//! [`transport`] handles handshake, framing, replay checks and re-keying.
+//! [`tlv`] and [`msg`] encode extensions and message bodies respectively;
+//! [`crate::fid`] interprets the handle and stateless capability.
 
 pub mod msg;
 pub mod tlv;
@@ -49,7 +38,7 @@ pub const PAYLOAD_MAC_LEN: usize = 32;
 /// The Header MAC length in bytes: the 16-byte truncation of keyed BLAKE3
 /// under `"r9 hdr mac"` (RFC §4.2).
 pub const HEADER_MAC_LEN: usize = 16;
-/// The Payload MAC length, kept under its Phase 4 name for the tracer pins.
+/// Payload MAC length used by the packet tracer.
 pub const MAC_LEN: usize = PAYLOAD_MAC_LEN;
 
 /// The RFC's structural ceiling on a negotiated msize (16 MiB).
@@ -94,10 +83,9 @@ pub const OFF_SIZE: usize = 0;
 pub const OFF_TYPE: usize = 4;
 /// `Tag` offset: the 9P tag, little-endian (D-06).
 pub const OFF_TAG: usize = 5;
-/// `FrameFlags` offset (byte 7; the Phase 4 `Pad` byte, now authenticated
-/// flags: RFC §4.3).
+/// Authenticated `FrameFlags` offset (RFC §4.3).
 pub const OFF_FLAGS: usize = 7;
-/// The Phase 4 name for the same byte; kept so older pins still compile.
+/// Alias for the flags byte; it is not padding.
 pub const OFF_PAD: usize = OFF_FLAGS;
 /// `FidHandle` offset: the 8-byte handle (D-06).
 pub const OFF_FIDHANDLE: usize = 8;

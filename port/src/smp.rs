@@ -8,7 +8,7 @@
 //! Everything architecture-specific the portable SMP core needs is one
 //! [`SmpArch`] vtable of plain function pointers, registered once during
 //! single-CPU early boot by the arch crate (`TPIDR_EL1` per-CPU access on
-//! aarch64 in plan 05-09, `%gs:0` `Mach` on x86_64 in plan 05-11) through
+//! aarch64, `%gs:0` `Mach` on x86_64) through
 //! [`register_arch`].  Before registration every hook is a safe single-CPU
 //! default: cpu 0, one online cpu, no-op IRQ mask/restore, no-op IPIs, no
 //! TLB flush, a frozen tick counter, no-op [`prepare_block`].  Host tests
@@ -19,8 +19,8 @@
 //!
 //! # The lock-rank table (SMP-12, D-26)
 //!
-//! Every lock in the kernel carries a rank from the single documented
-//! [`LockRank`] table; a cpu takes locks only in strictly increasing rank
+//! `IrqSpinLock` and `Lock::new_ranked` use [`LockRank`]; `Lock::new`
+//! is unranked. A CPU takes ranked locks only in strictly increasing rank
 //! order.  In `#[cfg(debug_assertions)]` builds (dev, test and the gate
 //! profiles) [`rank_before_acquire`] panics naming BOTH the held and the
 //! requested lock when the order is violated, and the per-CPU progress
@@ -537,31 +537,33 @@ pub fn prepare_block() {
 ///
 /// | Rank | Lock | Guards |
 /// |------|------|--------|
-/// | 10 | `DevTop` | device/subsystem tops (devmnt, devssl, devpipe, devsrv, devenv, devcap, devdup, devproc, fdgrp, pgrp, envgroup, rendez) |
-/// | 12 | `DevMid` | the documented parent->child mid layer (devip TABLES) |
-/// | 14 | `DevNetStack` | the devip STACK beneath its TABLES |
+/// | 10 | `DevTop` | AEAD loopback server and q35 PCI configuration ports |
+/// | 12 | `DevMid` | lease table and union route cache |
+/// | 14 | `DevNetStack` | devip `STACK` (smoltcp core and device adapter) |
 /// | 20 | `PageCache` | the TPHT image page cache / rmap (MEM-16) |
-/// | 25 | `KernelVm` | the kernel root table's slot-511 recursive-dance serialization (05-22) |
+/// | 25 | `KernelVm` | aarch64 recursive mappings through kernel root slot 511 |
 /// | 30 | `VmShared` | shared vm state (SHARED_PAGES, RFMEM_FAMILIES, SEM_WAITERS) |
 /// | 40 | `FidShard` | a FidTable shard's AllocMeta |
 /// | 50 | `ProcTable` | the process table and per-proc state |
+/// | 55 | `SwapStore` | compressed size classes, scratch pool and block tier |
+/// | 56 | `SwapIndex` | cold swap index, address spaces and alias counts |
+/// | 57 | `PageOut` | pager state and epoch-quarantined frames |
 /// | 60 | `RunQueue` | one per-cpu run queue; steals try-lock, never nest |
 /// | 70 | `PageAlloc` | the Roaring frame pools |
 /// | 80 | `HeapAlloc` | the global heap — above every lock that may allocate while held |
 /// | 90 | `NetIrq` | IRQ-path net state (INGRESS, NET_WAITERS, PENDING_WAKES) |
 /// | 91 | `BlkIrq` | IRQ-path block state (devsd's `XFER`: a unit's owner, waiters, completion) |
-/// | 92 | `InputIrq` | VirtIO-input queues polled from the timer and console readers |
+/// | 92 | `InputIrq` | VirtIO input queues and GPU events |
 /// | 93 | `MouseIrq` | the bounded `#i/mouse` record stream and its timer peek |
 /// | 100 | `Console` | the console/UART leaf lock — never acquires anything |
 ///
-/// HeapAlloc at 80 — above PageAlloc and below only NetIrq/BlkIrq/Console,
-/// which never allocate — is what lets a Roaring container upgrade allocate from
-/// the heap while PAGE_ALLOC (70) is held.  The heap does reach back into
-/// the page allocator, for an extent (`globalalloc.rs`: since 2026-11-29
-/// the heap grows, where the architecture publishes an extent supplier),
-/// but only with its own lock RELEASED and never from inside the page
-/// allocator's critical section — so no 70 <-> 80 cycle can exist
-/// (05-RESEARCH §3.2).
+/// devip's conversation `TABLES` uses unranked `Lock::new`. Callers must
+/// enforce `TABLES` → `STACK` themselves and release both before blocking.
+///
+/// Roaring upgrades may take `HeapAlloc` (80) under `PageAlloc` (70).
+/// Extent growth releases the heap lock before calling the frame supplier
+/// and skips that call when this CPU holds `PageAlloc`. Ranks above 80 must
+/// not allocate.
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LockRank {
@@ -573,18 +575,13 @@ pub enum LockRank {
     VmShared = 30,
     FidShard = 40,
     ProcTable = 50,
-    /// D-19 (plan 17-02): compressed swap store (classes, scratch pool, block tier).
     SwapStore = 55,
-    /// D-19 (plan 17-02): cold swap index, address-space table, and alias counts.
     SwapIndex = 56,
-    /// D-19 (plan 17-02): pager state and epoch-quarantined frame list.
     PageOut = 57,
     RunQueue = 60,
     PageAlloc = 70,
     HeapAlloc = 80,
     NetIrq = 90,
-    /// Plan 13-01 (STOR-14): the block device's IRQ-path transfer state —
-    /// above NetIrq so neither handler nests the other's locks.
     BlkIrq = 91,
     InputIrq = 92,
     MouseIrq = 93,
@@ -1068,8 +1065,7 @@ pub fn poll_shootdown_if_pending() {
 }
 
 /// The IPI handler entry: the arch IRQ path calls this on the shootdown
-/// vector (GIC SGI 1 on aarch64, LAPIC vector 0xF0 on x86_64; plans
-/// 05-09/05-11 wire it).
+/// vector.
 pub fn service_shootdown_ipi() {
     poll_shootdown_if_pending();
 }
@@ -1120,7 +1116,7 @@ pub fn request_shootdown(target_va: Option<usize>) -> u64 {
     seq
 }
 
-/// Start a zero-IPI generational TLB epoch (MEM-23, D-08, plan 17-02):
+/// Start a zero-IPI generational TLB epoch:
 /// flushes the calling CPU's TLB, advances the global generation under
 /// `SHOOTDOWN_CLAIM`, records that every other CPU needs a full flush up to
 /// this sequence, pre-acks the caller, and returns immediately without
@@ -1590,7 +1586,7 @@ mod tests {
         assert!(result.is_err(), "a second registration must panic");
     }
 
-    // -- MEM-23 (D-08, plan 17-02 task 3): zero-IPI generational TLB epoch --
+    // Zero-IPI generational TLB epoch.
 
     #[test]
     fn epoch_sends_no_ipi_and_holds_until_every_cpu_acks() {
@@ -1768,10 +1764,7 @@ mod tests {
         // The flush to judge is the one that carried cpu 37's ack to the
         // epoch, not its last: the tests run in parallel on shared
         // generations, and after the epoch's flush a poll flushes whatever
-        // another test has asked for since — a single page.  (Until
-        // 2026-12-04 this read the last flush, and in a full parallel run
-        // that was another test's page, twice in a while: `Some(20480)`
-        // for `None`.)
+        // another test has asked for since — a single page.
         test_hooks::set_cpu_id(36);
         test_hooks::set_online_mask((1 << 36) | (1 << 37));
         test_hooks::set_ack(37, 0);

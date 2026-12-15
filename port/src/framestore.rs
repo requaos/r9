@@ -27,9 +27,7 @@
 //!
 //! *Frames come back.*  A store that cannot be completed gives back every
 //! frame it took, the directory's own included, and so does its `Drop`.
-//! The one `unsafe` block in this module is [`frame_ref`]: the reference
-//! to a `T` at an offset in a frame the store holds.  Everything else
-//! reaches a frame's words through it and the trait's accessors.
+//! All production frame dereferences go through [`frame_ref`].
 
 use core::marker::PhantomData;
 use core::sync::atomic::Ordering;
@@ -61,11 +59,11 @@ pub struct NoFrame;
 /// until the frame is given back, and holds no lock of its own, so an
 /// implementation must hold to all of this:
 ///
-/// - `take` returns the address of one frame that is zeroed, that nobody
-///   else reads or writes, and that stays so until `give` is called with
-///   that address — and `give` is called once for every frame taken;
+/// - `take` returns a nonzero frame address (zero marks absent directory
+///   entries). The zeroed frame belongs exclusively to the store until
+///   it calls `give` once, after the last reference has expired;
 /// - `at` returns, for every frame taken and not yet given back, the same
-///   pointer to the first of `PAGE_SIZE_4K` bytes that are mapped, readable
+///   page-aligned pointer to `PAGE_SIZE_4K` bytes that are mapped, readable
 ///   and writable on every CPU that can reach the store, for as long as
 ///   the frame is held.
 pub unsafe trait Frames {
@@ -86,13 +84,10 @@ fn frame_ref<'a, F: Frames, T>(pa: u64, offset: usize) -> &'a T {
         core::any::type_name::<T>()
     );
     let frame = F::at(pa);
-    // SAFETY: by the contract of `Frames`, `pa` names a frame the store
-    // took and still holds, and `F::at` is a pointer to `PAGE_SIZE_4K`
-    // mapped bytes that nobody else reads or writes; `offset` places `T`
-    // wholly inside them, aligned.  The frame was zeroed when taken and
-    // every type it holds here is made of atomics and plain integers, for
-    // which all-zero is a valid value; from then on every field another
-    // CPU can reach is an atomic, reached through the same pointer.
+    // SAFETY: `Frames` supplies a stable page-aligned mapping. Directory
+    // and region layouts place whole, aligned, zero-valid objects in it;
+    // concurrent updates use atomics. Callers must bound the inferred `'a`
+    // by the store's ownership of this frame, before `F::give`.
     unsafe { &*(frame.add(offset) as *const T) }
 }
 
@@ -408,9 +403,8 @@ pub(crate) mod test_frames {
     /// pointer.
     pub(crate) struct HeapFrames;
 
-    // SAFETY: `take` hands out a zeroed allocation that nobody else
-    // reaches until `give` rebuilds the box and drops it; `at` is that
-    // allocation's address, valid and exclusively held meanwhile.
+    // SAFETY: `take` allocates and zeroes a page-aligned page. `at` recovers
+    // its address until `give` deallocates it with the same layout.
     unsafe impl Frames for HeapFrames {
         fn take() -> Result<u64, NoFrame> {
             if OUT.with(core::cell::Cell::get) >= BUDGET.with(core::cell::Cell::get) {

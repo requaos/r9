@@ -147,9 +147,7 @@ const MAX_QUICK_SIZE: usize = 1 << MAX_QUICK_SHIFT;
 const NUM_QLISTS: usize = 14 - ALLOC_UNIT_SHIFT + 1;
 const NUM_HASH_BUCKETS: usize = 31; // Prime.
 
-// The header side table grows with the heap (2026-11-29; until then it
-// was one fixed table of 4096 main and 1024 reserve slots inside this
-// struct, exhausted for good at that many freed blocks).  It is made of
+// The header side table grows with the heap. It is made of
 // chunks of CHUNK_SLOTS slots, each carved from the heap's own tail the
 // first time a slot in it is taken.  The main region (every chunk but
 // the last RESERVE_CHUNKS) serves every taker; the RESERVE region serves
@@ -159,8 +157,7 @@ const NUM_HASH_BUCKETS: usize = 31; // Prime.
 // one, and nothing free -> the loud named panic (never a wrap, never a
 // corruption).
 pub const CHUNK_SLOTS: usize = 256;
-/// The most chunks: the slot index is a u32, so 1,048,576 slots can be
-/// addressed; the live #P/cc gate needs more than the old 65,536.
+/// At 256 slots per chunk the table holds up to 262,144 slots.
 pub const MAX_CHUNKS: usize = 1024;
 const RESERVE_CHUNKS: usize = 4;
 const RESERVE_FROM: usize = MAX_CHUNKS - RESERVE_CHUNKS;
@@ -172,8 +169,7 @@ const HEADER_TOTAL: usize = MAX_CHUNKS * CHUNK_SLOTS;
 // extent below them.  The first extent is the tail QuickFit is built
 // on (the kernel's static arena); [`QuickFit::add_extent`] adds the
 // rest, each a run of frames the owner takes from the page allocator
-// when the tail is spent (2026-11-29: until then the heap was the one
-// fixed arena, and exhaustion was a panic).
+// when the tail runs low.
 const EXTENT_SHIFT: u32 = 26;
 /// The address space one extent gets: 64 MiB.
 pub const EXTENT_SPACE: usize = 1 << EXTENT_SHIFT;
@@ -743,15 +739,8 @@ pub mod global {
     pub use crate::globalalloc::{GlobalHeap, GlobalQuickAlloc};
 }
 
-// Diagnostic surface (15-03, the services-venue oom hunt): read-only
-// arena stats off the live QuickFit.  tail.cursor is the bump
-// high-water mark (bytes carved from the arena's front, irreversibly
-// for blocks still allocated AND for the never-reused prefix holes);
-// arena.len() is the fixed GLOBAL_HEAP_SIZE.  The difference is NOT
-// "free" in a bump sense (freed blocks recycle through the quick/misc
-// lists, and the cursor only ever grows) — the pair still localizes a
-// leak: a cursor that climbs with every proc while live allocations
-// stay flat names a permanent-burn bug's slope.
+// The bump cursor does not account for reusable blocks on free lists.
+// Compare it with the live and pooled census to distinguish fragmentation.
 
 /// The fixed capacity of one side of a [`CensusSnapshot`] (live or
 /// pooled): distinct (size, count) classes recorded under the heap lock
@@ -830,17 +819,14 @@ impl QuickFit {
         }
     }
 
-    /// The bump cursor (bytes carved from the arena front so far) and
-    /// the arena size.  The cursor read is a single atomic load
-    /// (Relaxed); the caller's diagnostic context holds the heap's
-    /// IrqSpinLock (05-07, HeapAlloc 80).
+    /// Bytes left behind in earlier extents plus the current bump cursor,
+    /// and the total capacity of all extents.
     pub fn arena_stats(&self) -> (usize, usize) {
         let total = self.extents[..self.nextent].iter().map(|extent| extent.len).sum();
         (self.left_behind + self.tail.cursor.load(AtomicOrdering::Relaxed), total)
     }
 
-    /// A read-only census of blocks by size class (17-02, the churn
-    /// leak hunt), split LIVE vs POOLED: a slot's header is "used" both
+    /// A census by size class, split LIVE vs POOLED: a header is used both
     /// while the block is allocated AND while it sits on a quick/misc
     /// FREE list (free() parks freed blocks there via their header), so
     /// used-ness alone cannot name a leak.  LIVE = used and on NO free
@@ -849,9 +835,8 @@ impl QuickFit {
     /// capacity.  Returns (live census, pooled census), each (size,
     /// count) ascending — a cursor that climbs while LIVE stays flat
     /// names fragmentation, not a leak; a LIVE class that climbs names
-    /// the leaking allocation.  Runs under the heap's IrqSpinLock
-    /// (05-07, HeapAlloc 80 — the globalalloc caller holds it across the
-    /// snapshot), so the header walk sees no concurrent alloc/free.
+    /// the leaking allocation. GlobalQuickAlloc takes only the fixed-size
+    /// snapshot under HeapAlloc (80) and builds the vectors after unlock.
     pub fn split_census(
         &mut self,
     ) -> (alloc::vec::Vec<(usize, usize)>, alloc::vec::Vec<(usize, usize)>) {

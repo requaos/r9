@@ -10,23 +10,8 @@ const CTLD: u8 = ctrl(b'D');
 const CTLU: u8 = ctrl(b'U');
 
 // ---------------------------------------------------------------------------
-// The registry-facing device surface — attach/walk/open/
-// read/write/stat as free functions, the established port idiom
-// (devroot.rs's header explains why the dat.rs Dev trait is not
-// implemented).  The file set is what the boot chain touches: cons
-// (opencons's three opens), null, user (init's readenv("#c/user")),
-// hostowner (glenda's guarded write), time (settime's OWRITE target),
-// consctl (raw switching), pid (libc getpid's read, so init's #p/N/ctl
-// pri write names the real pid), bintime (the binary time the std's
-// SystemTime reads — plan 09-04), sysname (init's readenv("#c/sysname") —
-// plan 13-01's deferred item 3), and the cons READ path — the bounded
-// input queue, the cooked line discipline, and the DEL→interrupt note
-// post.
-//
-// Qid encoding (collision-free): root = 0 (QTDIR), cons = 1 (QTFILE — the
-// fd 0/1/2 preopen convention, proc.rs), null = 2, user = 3, hostowner = 4,
-// time = 5, consctl = 6, pid = 7, random = 8, urandom = 9, sysstat = 10,
-// bintime = 11, swap = 12, sysname = 13.
+// `FILES` supplies the root walk and directory listing. The preopened
+// console descriptors use qid 1; `mnt/ctl` delegates to the mesh device.
 // ---------------------------------------------------------------------------
 
 /// Plan 9 Qid type bytes (sys/include/libc.h).
@@ -36,7 +21,7 @@ const QTFILE: u8 = 0x00;
 /// Qid path values for the devcons files.
 pub(crate) const QID_ROOT: u64 = 0;
 /// The synthetic `/dev/mnt` directory: one `ctl` entry delegating to the
-/// mesh device (the 06-13 discovery-facing surface).
+/// mesh device.
 pub(crate) const QID_MNT: u64 = 14;
 pub(crate) const QID_CONS: u64 = 1;
 pub(crate) const QID_NULL: u64 = 2;
@@ -58,47 +43,24 @@ pub(crate) const QID_CONSCTL: u64 = 6;
 /// getpid() reads it (`open("#c/pid")` + atol), which is what lets
 /// init's `#p/%d/ctl` "pri 10" write name the REAL pid instead of 0.
 pub(crate) const QID_PID: u64 = 7;
-/// The random file (D-17) — a read serves fresh bytes from the
-/// DTB-seeded ChaCha20 DRBG (the random device section at the bottom of
-/// this file).  Read-only (0444): no write-to-stir surface this era.
+/// Read-only ChaCha20 stream, seeded via the architecture hooks.
 pub(crate) const QID_RANDOM: u64 = 8;
-/// The urandom file (D-17) — identical behavior to random this era
-/// (both are non-blocking reads from the same DRBG; Phase 11 hardens
-/// and splits the semantics).  Read-only (0444).
+/// `urandom` reads from the same generator as `random`.
 pub(crate) const QID_URANDOM: u64 = 9;
 /// The sysstat file (Plan 9 cons(3)): one line of ten NUMSIZE fields per
-/// online processor; a write resets the counts.  The evictor counters it
-/// once held are `#c/swap`'s since 2026-12-04.
+/// online processor; a write resets the counts. See `#c/swap` for eviction.
 pub(crate) const QID_SYSSTAT: u64 = 10;
-/// The bintime file (plan 09-04, STD-K02; the donor devcons.c's Qbintime
-/// and cons(3)): a read returns 24 bytes, three 8-byte numbers in the
-/// processor's NATIVE byte order (the owner's decision of 2026-11-30;
-/// little-endian on x86_64 and on aarch64 as r9 runs it, and what the
-/// donor's code writes) — nanoseconds since the epoch, the fast clock's
-/// ticks, and that clock's frequency in Hz — taken together from the
-/// arch-side clock hook.  Unlike
-/// the other files, a read does not move the chan's offset (cons(3): "reads
-/// and writes do not affect the offset"), so no seek back to zero is ever
-/// needed.  The donor's three writes — set the time, trim it over a
-/// period, set the clock's rate — are the file's since plan 09-10 (the
-/// owner's D-12 and D-15): `bintime_write`, through the clock's other
-/// hook (`tod`).
+/// `bintime` returns three native-endian u64s from one clock sample:
+/// epoch nanoseconds, fast ticks and frequency in Hz. Neither reads nor
+/// writes change the offset (cons(3)).
 pub(crate) const QID_BINTIME: u64 = 11;
 /// One `#c/bintime` record: three 8-byte numbers.
 const BINTIME_LEN: u64 = 24;
-/// The swap control and status file (Phase 17, plan 17-02, MEM-22, D-03;
-/// donor `devcons.c:622`, mode 0664): reads return the donor's seven-line
-/// memory/swap summary plus r9's zram and pager counters; writes accept
-/// `"start"` (idempotent pager kick) or, for the hostowner (`iseve()`) only,
-/// a decimal fd which answers `"swap: no block device"` until Phase 13's
-/// storage driver lands.
+/// Swap status and pager counters. `start` kicks the pager; only the
+/// hostowner may detach or supply a decimal fd to the `attach_fd` hook.
+/// An fd write without registered hooks returns `NO_BLOCK_DEVICE_MSG`.
 pub(crate) const QID_SWAP: u64 = 12;
-/// The system's name file (plan 13-01's deferred item 3; the donor
-/// devcons.c:623, mode 0664): a read returns the stored name — 0 bytes
-/// while none is stored — and a write stores one, a trailing newline
-/// dropped.  init reads it into its `systemname` (cmd/init.c:61, for its
-/// password prompt); until 2026-12-08 the file was missing and init
-/// printed `can't open #c/sysname` on every boot.
+/// System name, empty until written. A write strips one trailing newline.
 pub(crate) const QID_SYSNAME: u64 = 13;
 
 /// attach: the devcons root chan (one console tree this era — the attach
@@ -131,8 +93,7 @@ const NSEC_PER_SEC: u64 = 1_000_000_000;
 static SYSNAME: Lock<alloc::vec::Vec<u8>> = Lock::new("sysname", alloc::vec::Vec::new());
 
 /// The per-file static metadata (name, qid, mode) — the walk table and the
-/// directory listing share it.  lengths are computed at read/stat time
-/// (hostowner's and time's vary).
+/// directory listing share it. Dynamic lengths are computed at read/stat time.
 const FILES: [(&[u8], u64, u32); 14] = [
     (b"cons", QID_CONS, 0o666),
     (b"null", QID_NULL, 0o666),
@@ -214,7 +175,7 @@ fn block_snapshot() -> crate::palloc::BlockStats {
 }
 
 // ---------------------------------------------------------------------------
-// The binary time (plan 09-04, STD-K02): `#c/bintime` reports the wall
+// `#c/bintime` reports the wall
 // clock in the donor's shape — nanoseconds since the epoch, the fast
 // clock's ticks, and the fast clock's frequency, as cons(3) numbers them.
 // port cannot see an architecture's RTC anchor or counter, so the
@@ -247,7 +208,7 @@ pub fn set_clock_hook(hook: ClockHook) {
     *guard = Some(hook);
 }
 
-/// The arch-side clock's other half (plan 09-10): apply one of
+/// The arch-side clock's other half: apply one of
 /// `#c/bintime`'s three writes to the clock — `Err` with the kernel's
 /// words when it cannot.  Registered once at boot beside the reading
 /// hook; a write with none registered errors loudly.
@@ -264,13 +225,7 @@ pub fn set_clock_adjust_hook(hook: ClockAdjustHook) {
     *guard = Some(hook);
 }
 
-/// The record of one reading, in the processor's native byte order — the
-/// owner's decision of 2026-11-30: the byte order is the processor's, and
-/// both of r9's are little-endian (x86_64 has no other; aarch64 runs
-/// little-endian at both exception levels because the kernel never sets
-/// SCTLR_EL1's EE or E0E).  The donor's code agrees (`vlong2le`); its
-/// manual page alone says big-endian.  A program on the same processor
-/// reads the numbers as its own integers.
+/// Native byte order is little-endian on both supported targets.
 fn bintime_bytes(clock: BinTime) -> [u8; 24] {
     let mut bytes = [0u8; 24];
     bytes[0..8].copy_from_slice(&clock.nsec.to_ne_bytes());
@@ -315,7 +270,7 @@ pub(crate) const EBINTIMEPERM: &str = "devcons: bintime is the hostowner's to wr
 /// gate): the same hostowner-only write rule.
 pub(crate) const ETIMEPERM: &str = "devcons: time is the hostowner's to write";
 
-/// A write to `#c/bintime` (plan 09-10; the donor's `writebintime`): one
+/// A write to `#c/bintime`: one
 /// of the three commands of cons(3), in the processor's native byte
 /// order — `'n'` and eight bytes set the time, `'d'` and twelve trim it
 /// over a period, `'f'` and eight set the clock's rate — handed to the
@@ -429,7 +384,7 @@ fn time_write(buf: &[u8]) -> crate::Result<u64> {
 }
 
 // ---------------------------------------------------------------------------
-// The per-proc user (18-02, AUTH-03): the /dev/user serve + devcap's
+// The per-process user: /dev/user and devcap's
 // eve gate + capuse's user mutation all consult the CURRENT process's
 // user through these injected hooks (the devsrv ResolveHook idiom —
 // port cannot see the arch proc table).  Registered once at boot
@@ -470,9 +425,7 @@ pub fn current_user() -> crate::Result<alloc::vec::Vec<u8>> {
     Ok((user_hooks()?.current)())
 }
 
-/// Mutate the current proc's user (devcap's capuse success path; the
-/// donor's `kstrdup(&up->user, to)` + `up->basepri = PriNormal` — the
-/// priority half has no r9 equivalent yet, deliberately not invented).
+/// Change the current user's name after `capuse` or a `none` write to `#c/user`.
 pub fn set_current_user(user: alloc::vec::Vec<u8>) -> crate::Result<()> {
     (user_hooks()?.set)(user);
     Ok(())
@@ -567,9 +520,7 @@ fn sysstat_cpus(out: &mut alloc::vec::Vec<u8>) {
 
 /// The `#c/sysstat` content: Plan 9's, and nothing else — one line per
 /// processor — so that a line count is the processor count, as Plan 9's
-/// own `cpurc` takes it (`NPROC = `{wc -l </dev/sysstat}`).  Until
-/// 2026-12-04 the file held four named lines of r9's own and named no
-/// processor; they are `#c/swap`'s now (`memory_counters`).
+/// own `cpurc` takes it (`wc -l </dev/sysstat`).
 fn sysstat_content() -> alloc::vec::Vec<u8> {
     let mut out = alloc::vec::Vec::new();
     sysstat_cpus(&mut out);
@@ -642,8 +593,7 @@ fn sysstat_len() -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// `#c/swap` (Phase 17, plan 17-02, MEM-22, D-03): the donor's swap status and
-// control file (`devcons.c:622`, `:913-928`, `:1094-1111`).
+// `#c/swap` status and control.
 // ---------------------------------------------------------------------------
 
 /// Point-in-time memory, zram, and pager snapshot rendered by `#c/swap`.
@@ -699,8 +649,7 @@ fn swap_hooks() -> Option<SwapHooks> {
 
 /// Render the `#c/swap` status text: donor's seven lines first, then r9's
 /// compressed pool and pager lines (MEM-22, D-03), then r9's memory
-/// counters (`memory_counters`), which `#c/sysstat` held until it took
-/// Plan 9's shape (2026-12-04).
+/// counters (`memory_counters`).
 fn swap_content() -> alloc::vec::Vec<u8> {
     let snap = swap_hooks().map(|h| (h.snapshot)()).unwrap_or_default();
     let mut out = alloc::format!(
@@ -786,13 +735,9 @@ pub fn walk(c: &crate::dat::Chan, name: &[u8]) -> crate::Result<crate::dat::Chan
     Ok(nc)
 }
 
-/// Open a walked devcons chan.  The root dir opens OREAD only; pid,
-/// random and urandom are read-only (0444); user (0666, the donor's
-/// userwrite surface), bintime and sysname (0664) open to read for anyone
-/// and to write for the hostowner alone (the donor's devpermcheck: a
-/// non-owner holds a 0664 file's other bits, read alone); time and
-/// hostowner likewise; cons, null and sysstat (0666, the donor's: a write
-/// resets its counts) open for read or write.
+/// Directories, pid, random and urandom require OREAD. Non-read opens of
+/// time, bintime and sysname require eve. The hostowner file checks eve
+/// at write time.
 pub fn open(c: &crate::dat::Chan, mode: u32) -> crate::Result<crate::dat::Chan> {
     if c.qid.typ == QTDIR && mode != crate::dat::OREAD {
         return Err("devcons: directory opens OREAD only");
@@ -845,9 +790,7 @@ fn sysname_len() -> u64 {
     SYSNAME.lock(&node).len() as u64
 }
 
-/// The "user" file's content: the CURRENT proc's user bytes (18-02's
-/// per-proc user via the injected hooks; seeded `glenda`, fork-copied,
-/// mutated by devcap's capuse).  NO trailing newline (the donor's Quser
+/// The current process's user, without a trailing newline (the donor's Quser
 /// read is `readstr(up->user)` — the bare name): init's
 /// readenv("#c/user") feeds newns's `$user` → `/usr/$user` verbatim, so
 /// a newline would poison the home path.  Byte-identical to the
@@ -945,9 +888,8 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
     let off = if offset == u64::MAX { c.offset } else { offset };
     let n = match c.qid.path {
         QID_ROOT => {
-            // The directory listing: the four files' stat records
-            // concatenated, rebuilt per call (static content; hostowner's
-            // length field may shift after a write — acceptable).
+            // Concatenate one stat(5) record per FILES entry. Recompute
+            // dynamic lengths each time, as for a direct stat.
             let mut listing = alloc::vec::Vec::new();
             for (name, qid, mode) in FILES {
                 let start = listing.len();
@@ -1056,15 +998,9 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
             buf[..n].copy_from_slice(&avail[..n]);
             n as u64
         }
-        // /dev/random + /dev/urandom (D-17): fresh bytes from the
-        // ChaCha20 DRBG on every read — streaming devices, the offset
-        // ignored (the cons/devpipe streaming precedent).  Both files
-        // behave identically this era (the module comment at the bottom
-        // records the minimality + the Phase-11 supersession).
+        // Both random streams ignore the offset.
         QID_RANDOM | QID_URANDOM => return Ok(random_read(buf)),
-        // The binary time (plan 09-04): returned before the offset
-        // advance below, as cons(3) has it — a read does not affect the
-        // offset.
+        // Return before the offset advance, as required by cons(3).
         QID_BINTIME => return bintime_read(buf),
         QID_SWAP => {
             let content = swap_content();
@@ -1094,24 +1030,13 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
     Ok(n)
 }
 
-/// Write to a devcons chan: cons writes byte-exact through the Console MCS
-/// lock; null discards; user is
-/// read-only; hostowner accepts an EVE-ONLY, length-bounded store (the
-/// donor hostownerwrite's gate and 128-byte bound, 18-06/CR-01: a
-/// non-eve writer Eperms, an empty or >=128-byte write Ebadargs, and
-/// only then the replace-store — WITHOUT the donor's rename-user side
-/// effects; no in-tree writer exists, and an eve writing a foreign
-/// name makes the base foreign — fail-closed); consctl flips the input
-/// mode; the root dir
-/// refuses; bintime takes one of cons(3)'s three commands (the
-/// hostowner's) and moves no offset.
+/// Dispatch a `#c` write. `user` accepts exactly `none` and changes the
+/// calling process. Only eve can replace `hostowner` (1–127 bytes); that
+/// write does not rename processes.
 pub fn write(c: &mut crate::dat::Chan, buf: &[u8]) -> crate::Result<u64> {
     match c.qid.path {
         QID_CONS => Ok(crate::console::write_bytes(buf) as u64),
         QID_NULL => Ok(buf.len() as u64),
-        // userwrite (auth.c:109): exactly "none" makes the caller none;
-        // anything else is Eperm.  The donor also resets basepri; r9 has
-        // no scheduler priority field this era.
         QID_USER => {
             if buf != b"none" {
                 return Err("devcons: user write takes only 'none'");
@@ -1127,18 +1052,10 @@ pub fn write(c: &mut crate::dat::Chan, buf: &[u8]) -> crate::Result<u64> {
             crate::smp::reset_cpu_counts();
             Ok(buf.len() as u64)
         }
-        // The binary time (plan 09-10): the donor's three writes, the
-        // hostowner's.
         QID_BINTIME => bintime_write(buf),
         QID_RANDOM | QID_URANDOM => Err("devcons: random/urandom are read-only"),
         QID_HOSTOWNER => {
-            // The donor hostownerwrite gate + bound (sysauth.c:148-165,
-            // 18-06/CR-01): iseve FIRST — a non-eve writer Eperms BEFORE
-            // the store is touched (iseve reads HOSTOWNER under its own
-            // lock; taking the store lock first would self-deadlock),
-            // then the donor's `n <= 0 || n >= 128` Ebadarg bound.  The
-            // eve path keeps the replace-store; the donor's rename-user
-            // side effects are NOT ported (no in-tree writer exists).
+            // `iseve` takes HOSTOWNER itself; check before locking the store.
             if !iseve()? {
                 return Err("devcons: hostowner write requires the hostowner");
             }
@@ -1301,9 +1218,7 @@ pub fn write(c: &mut crate::dat::Chan, buf: &[u8]) -> crate::Result<u64> {
 // `crate::smp::prepare_block()` runs under the INPUT lock BEFORE the pid
 // enters `waiters`, clearing the current proc's `wake_pending`; a tick or
 // DEL wake from the other CPU landing any time after the insertion sets
-// the flag, and the arch `block()` (plans 05-10/05-12) consumes it and
-// returns immediately instead of parking.  (The old invariant — "the tick
-// can only fire after block() swtch'es" — died with the second CPU.)
+// the flag, and the arch `block()` consumes it instead of parking.
 //
 // DoS bound: the input queue is bounded at 4 KiB; on overrun the
 // OLDEST bytes are dropped with a one-line console warning — the IRQ
@@ -1636,40 +1551,10 @@ fn cons_read(buf: &mut [u8]) -> crate::Result<u64> {
 }
 
 // ---------------------------------------------------------------------------
-// /dev/random + /dev/urandom — the D-17 minimal DTB-seeded CSPRNG.
-//
-// D-17 (08-CONTEXT, 2026-11-05): the MINIMAL random device lands in Phase 8
-// because ipconfig's init() calls srand(truerand()) UNCONDITIONALLY and
-// libc's truerand() sysfatals without /dev/random (research OQ-2 / Pitfall
-// P-I); r9 had no random file.  Scope is deliberately minimal: the two
-// read-only (0444) files only — no devcap, no auth adjacency, no
-// virtio-rng, no write-to-stir surface.  **Phase 11 (AUTH-02) HARDENS and
-// EXPANDS this implementation** (a real entropy pool, reseed discipline, a
-// write surface, hardware RNG sources); the construction below is
-// superseded there.
-//
-// The CSPRNG: a ChaCha20-based DRBG in pure safe Rust (no new crate, no
-// unsafe — this module keeps its forbid attribute).  Counter-mode
-// keystream: a 32-byte key + an 8-byte counter (DJB's original layout:
-// state = constants ‖ key ‖ counter64 ‖ nonce64=0), 20 rounds with the
-// feed-forward add.  The DRBG is seeded LAZILY at the first read from the
-// DTB's /chosen/rng-seed property (qemu supplies real entropy there when
-// loading the blob — the committed virt-gicv2.dts header comment documents
-// the injection), read via port::fdt from the arch hook, mixed with
-// CNTFRQ+CNTPCT+tick jitter at seed time AND on every read.  The counter
-// increments per 64-byte block and the key is jitter-mixed per read, so no
-// two reads ever produce the same bytes; the read path never errors (a
-// truerand() caller must never fall back to a weaker path — T-08-11).
-//
-// `urandom` is the non-blocking read from the pool; `random` is IDENTICAL
-// this era (the pool never blocks) — the split is Phase 11's.
-//
-// Entropy hooks: the arch registers { rng_seed, jitter } once at boot
-// (main.rs, platform = "virt" this era — the only dev_exec platform).  A
-// read before registration (or on a platform with no registration) seeds
-// from the block constants alone — deterministic bytes; the file still
-// never errors, and the entropy guarantee is documented to require the
-// registered hooks (every gate platform has them).
+// `random` and `urandom` share a ChaCha20 generator with a 64-bit counter
+// and zero nonce. Register entropy hooks before the first draw: without
+// them initialization is deterministic. Later reads mix available jitter
+// but do not repeat the initial seed callback.
 // ---------------------------------------------------------------------------
 
 /// The ChaCha20 state constants — "expand 32-byte k" (RFC 8439 §2.3).
@@ -1807,20 +1692,14 @@ fn drbg_seed(drbg: &mut Drbg, hooks: &RandomHooks) {
     drbg.seeded = true;
 }
 
-/// A kernel-internal seed draw: 8 bytes from the DRBG (smoltcp's
-/// Config.random_seed at the ether-core bind — 08-06).  Seeds the DRBG
-/// lazily on the first call (the once-marker prints then, wherever the
-/// first draw happens to come from).
+/// Draw a kernel seed from the same generator as the two device files.
 pub fn random_u64() -> u64 {
     let mut b = [0u8; 8];
     random_read(&mut b);
     u64::from_le_bytes(b)
 }
 
-/// Serve a /dev/random (== /dev/urandom this era) read: seed lazily at
-/// the first call, mix fresh jitter on every call, then emit counter-mode
-/// keystream blocks (the counter increments per block — never the same
-/// bytes twice).  Never errors.
+/// Initialize once, mix available jitter and advance the counter per block.
 fn random_read(buf: &mut [u8]) -> u64 {
     let hooks = {
         let node = LockNode::new();
@@ -1840,9 +1719,7 @@ fn random_read(buf: &mut [u8]) -> u64 {
                 }
             }
             None => {
-                // No hooks registered (a non-gate platform): seed from
-                // the constants alone — deterministic bytes, documented
-                // in the module header; the file still never errors.
+                // No hooks: keep the initial key and start at block one.
                 drbg.counter = 1;
                 drbg.seeded = true;
             }
@@ -1869,7 +1746,7 @@ fn random_read(buf: &mut [u8]) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// The per-proc user host pins (18-02): the stub-hook statics live HERE
+// The per-process user tests keep the stub-hook statics here
 // (devcons owns the user hooks), registered ONCE per process — the
 // devip_tests Once idiom — so every later pin home (devcap_tests) shares
 // the ONE registration.  Group-dependent pins serialize on the seam
@@ -2184,13 +2061,8 @@ pub(crate) mod tests {
     /// lock-free evictor counters among them — honouring offsets and EOF;
     /// `#c/sysstat` no longer carries them.
     ///
-    /// The file is generated afresh at every read, and this reads it three
-    /// times (whole, its length, at an offset).  The three are of one
-    /// content only because the stub hooks are installed HERE — not left
-    /// to a sibling's `Once`, which fired between two of the reads in 19
-    /// of 80 runs of the binary on 2026-12-05, an all-zero snapshot being
-    /// 43 bytes the shorter — and because every host test that moves a
-    /// counter the file prints holds `stats_test_guard()` for its length.
+    /// Install hooks before the first read and hold `stats_test_guard()`
+    /// across all three: the file is regenerated even for offset reads.
     #[test]
     fn swap_reports_the_memory_counters() {
         install_swap_hooks_once();
@@ -2313,7 +2185,7 @@ pub(crate) mod tests {
         assert!(super::iseve().expect("iseve"), "glenda is eve under the default base");
         set_stub_user(b"norbert");
         assert!(!super::iseve().expect("iseve"), "norbert is not eve");
-        // The hostowner write re-seeds the base.  Since 18-06 the WRITE
+        // The hostowner write re-seeds the base. The WRITE
         // ARM itself is gated (iseve + the donor bound — see the
         // hostowner_write_* pins below); this pin seeds the store
         // directly because it tests the COMPARISON, not the write arm.
@@ -2332,7 +2204,7 @@ pub(crate) mod tests {
         set_stub_user(b"glenda");
     }
 
-    /// The CR-01 gate pin (18-06): a NON-EVE writer is refused before
+    /// A non-eve writer is refused before
     /// the store is touched — the donor hostownerwrite's iseve->Eperm
     /// arm.  The exploit this kills: a capuse-mutated process writing
     /// its own name to #c/hostowner to re-gain eve and reopen
@@ -2363,7 +2235,7 @@ pub(crate) mod tests {
         set_stub_user(b"glenda");
     }
 
-    /// The CR-01 bound pin (18-06): the donor hostownerwrite's Ebadarg
+    /// The donor hostownerwrite's Ebadarg
     /// arm — for an EVE writer an empty write and a 128-byte write each
     /// refuse, and the boundary at 127 stores (the donor's
     /// `n <= 0 || n >= sizeof buf` over `char buf[128]`).
@@ -2399,7 +2271,7 @@ pub(crate) mod tests {
         set_stub_user(b"glenda");
     }
 
-    /// The CR-01 eve-path pin (18-06): the gate never breaks the
+    /// The gate preserves the
     /// boot-default arm — an eve writer's write stores (replace
     /// semantics) and returns the byte count.  Documented divergence
     /// from the donor: hostownerwrite also RENAMES the writer
@@ -2459,7 +2331,7 @@ pub(crate) mod tests {
     }
 
     // -------------------------------------------------------------------
-    // #c/bintime (plan 09-04, STD-K02)
+    // #c/bintime
     // -------------------------------------------------------------------
 
     /// The stub clock's reading — immutable: the whole test binary shares
@@ -2709,7 +2581,7 @@ pub(crate) mod tests {
     }
 
     // -------------------------------------------------------------------
-    // #c/swap (Phase 17, plan 17-02, MEM-22, D-03)
+    // #c/swap
     // -------------------------------------------------------------------
 
     static SWAP_KICKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -2858,7 +2730,7 @@ pub(crate) mod tests {
     }
 
     // -------------------------------------------------------------------
-    // #c/sysname (plan 13-01's deferred item 3)
+    // #c/sysname
     // -------------------------------------------------------------------
 
     /// The tests that touch the kernel's one system name, one at a time.
@@ -2936,8 +2808,7 @@ pub(crate) mod tests {
     /// The donor's `#c/sysname` (devcons.c:623, mode 0664): unset it reads
     /// 0 bytes; a write stores the name, one trailing newline dropped and
     /// an embedded NUL ending it; a read is readstr's shape; the file is
-    /// listed with its length.  Until 2026-12-08 `#c` had no such file, and
-    /// init printed `can't open #c/sysname` on every boot.
+    /// listed with its length.
     #[test]
     fn sysname_reads_empty_until_a_write_stores_the_name() {
         let _lock = SYSNAME_TESTS.lock().unwrap_or_else(|p| p.into_inner());

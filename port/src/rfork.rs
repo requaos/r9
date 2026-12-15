@@ -1,15 +1,8 @@
 //! rfork(2) flag bits: the one definition both arch crates import.
 //!
-//! Bits 0-6 and 10-14 are Harvey's frozen values (Harvey
-//! `sys/include/libc.h:613-624`).  Bit 18 is reserved by r9 for
-//! `RFNOLEGACY`, bit 19 is r9's `RFSTACK`, and bits 20-21 are free.
-//! The cryptographic flags that
-//! held bits 18-20 (`RFCKEY`, `RFROBASE`, `RFRANDMEM`) were retired
-//! with software cryptographic memory by the 2026-11-25 v3.0 rescope
-//! (CORR-04, D-02).  `RFNOMNT` is defined by Harvey but is not
-//! implemented by r9; it and `RFNOLEGACY` are in neither arch's
-//! `RFORK_SUPPORTED` mask, so rfork rejects them with
-//! "rfork: unsupported flags".
+//! Bits 0–6 and 10–14 follow the Plan 9 ABI. Both architectures exclude
+//! `RFNOMNT` from `RFORK_SUPPORTED` and support r9's `RFNOLEGACY` (18)
+//! and `RFSTACK` (19).
 //!
 //! This file is also compiled into xtask (`#[path]`) to generate
 //! `sys/include/rfork.h`, so it must use nothing outside `core` and no
@@ -35,9 +28,9 @@ rfork_flags! {
     RFCENVG = 1 << 11;
     RFCFDG = 1 << 12;
     RFREND = 1 << 13;
-    /// Defined by Harvey, not implemented by r9.
+    /// Defined by the ABI but rejected by rfork.
     RFNOMNT = 1 << 14;
-    /// Reserved (Phase 6).  Bits 20-21 are free.
+    /// Restrict access to legacy mounts; inherited across fork.
     RFNOLEGACY = 1 << 18;
     /// r9 only: the child is a thread of the parent's address space.
     /// With `RFPROC | RFMEM` the fork shares the parent's stack pages
@@ -52,5 +45,5 @@ rfork_flags! {
     RFSTACK = 1 << 19;
 }
 
-/// Index into `ALL` of the first flag Harvey does not define.
+/// Index into `ALL` of the first r9-specific flag.
 pub const FIRST_R9_ONLY: usize = 12;

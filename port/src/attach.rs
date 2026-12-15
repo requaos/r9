@@ -1,11 +1,6 @@
-//! Attached segments' arithmetic (plan 09-05, STD-K03; the donor's
-//! `segattach(2)` and `segment.c`): the classes and the two attributes,
-//! the rounding, the overlap test, the hole search for `va == 0`, exec's
-//! division of the list, and the span `segfree` releases.  Pure — no page
-//! table, no lock — so the host tests pin every rule; `proc.rs` keeps the
-//! list in `Segments`, the syscall and the fault path call in here.
-//! Nothing in it is the architecture's — x86_64 and aarch64 call the same
-//! module — so it lives in `port` (the owner's decision of 2026-11-30).
+//! Shared segment arithmetic for both architectures: rounding, overlap,
+//! placement for `va == 0`, exec inheritance and `segfree` ranges. The
+//! architecture owns page tables; this module also tracks ring references.
 
 use alloc::vec::Vec;
 
@@ -60,7 +55,7 @@ impl Class {
     }
 }
 
-/// Which shared segment an attached segment is a handle on (plan 09-05b):
+/// Shared segment identity:
 /// the slot the segment object lives in, and the generation the slot had
 /// when the segment was attached.  A slot is reused and its generation
 /// rises each time, so a handle whose generation is not its slot's names a

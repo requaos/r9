@@ -3,8 +3,7 @@
 
 //! Kernel pager bridge (`port/src/pager_bridge.rs`, DIST-16).
 //!
-//! The bridge joins three halves of the zero-copy `MeshLane::BulkPage`
-//! demand pager:
+//! `MeshLane::BulkPage` demand paging has three paths:
 //!
 //! - **Ingress.** [`stage_verified_bulk`] runs after the transport's Stage 1
 //!   header MAC and Stage 2 payload MAC both verified.  It decrypts only the

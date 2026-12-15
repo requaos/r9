@@ -352,9 +352,8 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
 /// key opens in any access mode after an existence check (the donor's
 /// Enonexist arm — a walked chan whose key vanished errors here); OTRUNC
 /// empties the value first (the setenv flow — create-on-existing rides
-/// namec's Acreate → OTRUNC open fallback).  r9 has no eve
-/// privilege split this era: every group is writable (the donor's
-/// envwriteable `iseve() || c->aux == nil` — aux is always nil here).
+/// namec's Acreate → OTRUNC open fallback). Access is to the operating
+/// process's environment group; this path requires no hostowner check.
 pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
     let access = mode & crate::dat::OMASK;
     if c.qid.typ == QTDIR {

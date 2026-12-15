@@ -8,7 +8,7 @@
 //!
 //! | bytes | field |
 //! |-------|-------|
-//! | 1 | `type`: the `ExtMask` bit index, 0 to 5 |
+//! | 1 | `type`: the `ExtMask` bit index, 0 to 15 |
 //! | 1 | `reserved`: zero |
 //! | 2 | `len`: the value length in bytes, unpadded, little-endian |
 //! | `len` | the value |
@@ -32,19 +32,17 @@
 //!   `dat::Qid`'s type byte.
 //! - `EXT_STREAM_PRIO`: 4 bytes, `tier << 30 | credit` ([`stream_prio_parts`]).
 //! - `EXT_OBINARY`: 0 bytes; the record's presence is the marker.
-//! - `EXT_STATELESS_CAP`: 36 bytes (DIST-13, RFC §5.2).
+//! - `EXT_STATELESS_CAP`: 20-byte capability body and 16-byte tag (RFC §5.2).
 //!
 //! # The rules (P1)
 //!
 //! Records appear in ascending `type` order, each type at most once, and the
 //! set of record types equals the set bits of `ExtMask` exactly.  `len` is the
-//! fixed value length for its type (8, 32, 10, 4, 0, 24).  `reserved` and every
+//! fixed value length for known types (8, 32, 10, 4, 0, 36). `reserved` and every
 //! padding byte are zero, and the area is consumed exactly.
 //!
-//! Any bit outside `EXT_KNOWN`, or any rule broken, is a protocol error found
-//! after the MAC verifies.  There is no skip path for an unknown extension bit
-//! and no tolerance for a malformed record: both ends agreed the exact dialect
-//! string, so the caller (the transport, plan 04-07) closes the connection.
+//! Unknown mandatory bits (0–7) fail the parse. Unknown advisory records
+//! (8–15) still undergo framing checks before their values are skipped.
 
 use alloc::vec::Vec;
 
@@ -83,8 +81,7 @@ pub struct QidVolatility {
 
 /// The extension values a packet carries, borrowed from the parsed TLV area.
 ///
-/// The 32-byte and 24-byte values are references into `area`, so a parse owns
-/// no `Vec` and copies nothing (WIRE-02, zero-copy).
+/// Both the 32-byte token and the 36-byte capability borrow the input area.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Exts<'a> {
     /// `EXT_DEADLINE`: an 8-byte nanosecond deadline.
@@ -174,8 +171,7 @@ const fn fixed_value_len(bit: u16) -> Option<usize> {
 /// Parse the `ExtTLVs` area named by `mask` (WIRE-02, P1).
 ///
 /// The parser borrows `area`: the capability values are references into it, so
-/// nothing is allocated.  Every malformed area is a distinct error naming the
-/// rule broken; the caller closes the connection on any of them.
+/// nothing is allocated. The transport applies its lane's error policy.
 pub fn parse(mask: u16, area: &[u8]) -> crate::Result<Exts<'_>> {
     if mask & EXT_MANDATORY_MASK & !EXT_KNOWN != 0 {
         return Err("chan: tlv unknown mandatory extension bit");

@@ -8,25 +8,12 @@
 //! what the shard and its overflow ask of either: build an empty one of a
 //! given size, then hand out shared references to the atomics inside.
 //!
-//! Every field is an atomic and an empty store is all zero, so nothing needs
-//! a mutable reference after construction.  Each accessor checks its index:
-//! the shard's own arithmetic keeps every index in range (the slot index is
-//! masked by the shard, the block index by the block count), so the checks
-//! never fire, and with them the read this module once did unchecked —
-//! `deref_tiny`'s arena slot, the one `unsafe` site `ds` carried outside
-//! its reserved SIMD module — is an ordinary indexed read through whatever
-//! store is in use.  The `unsafe` left under `tpht` is the growing table's
-//! (`super::growing`): the atomic pointer to the table it owns.
+//! Accessors return shared references to atomics. `deref_tiny` masks the
+//! slot index before using the store's bounds-checked accessor.
 //!
-//! No store is the default: every shard names the one it is built on.  The
-//! heap-backed [`BoxedStore`] is where every shard's words lived until
-//! 2026-11-28; a use that wants the heap names it (the page cache's shard
-//! for now, and the tests and benches).  A consumer whose tables must not
-//! come from a fixed heap — the per-process mapping log, whose size grows
-//! with what a process maps — supplies its own implementation over frames;
-//! [`home_layout`] and [`bank_layout`] are the sizes such an implementation
-//! lays out, and [`OverflowNode`] is the type its memory must be able to
-//! hold.
+//! Each shard chooses its store. Tests can use [`BoxedStore`]; the kernel
+//! page cache and mapping logs use page frames. [`home_layout`] and
+//! [`bank_layout`] describe the space a store needs.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;

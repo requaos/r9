@@ -111,27 +111,16 @@ impl<const N: usize> FdGroup<N> {
         self.get(fd).map(|c| c.dup())
     }
 
-    /// The transient op-reference pair for the syscalls that operate on
-    /// an open fd (pread/pwrite, fstat/fwstat/seek — the donor's
-    /// fdtochan incref + fgrp-unlock): the slot KEEPS its chan the whole
-    /// time and the op rides a clone with NO open-count effects
-    /// (Chan::op_clone — not an open).  The take/store pattern emptied
-    /// the slot for the op's duration, so a shared-group sibling's
-    /// concurrent op on the SAME fd saw a closed fd ("pwrite: bad fd")
-    /// — the libthread shape (aan's blocked reader + writer procs ride
-    /// one netfd) is exactly that interleave — and, the table a family's
-    /// threads' one (plan 09-08), a sibling's pipe took the empty slot
-    /// (plan 09-13: fstat, fwstat and seek still checked their chan out).
+    /// Leave the slot occupied while an operation runs outside the group
+    /// lock. The clone shares fid and ORCLOSE references without counting
+    /// as a new device open, so siblings can still use the same fd.
     pub fn op_ref(&self, fd: u64) -> Option<Chan> {
         self.get(fd).map(|c| c.op_clone())
     }
 
-    /// The op-ref's return half: merge the (possibly advanced) streaming
-    /// offset back into the slot when it's still occupied; a slot
-    /// emptied mid-op (a close raced us — its close-dispatch already
-    /// ran) just releases the clone.  The release runs devmnt's
-    /// clunk_if_last (the donor's decref-fires-the-check shape) via
-    /// Chan::drop_op_ref.
+    /// Write back the offset if the slot is occupied, then release the
+    /// operation reference. The release can trigger Tclunk or local removal
+    /// under the caller's fd-group lock if the descriptor closed mid-op.
     pub fn op_done(&mut self, fd: u64, c: Chan) {
         if let Some(slot) = self.fds.get_mut(fd as usize).and_then(|s| s.as_mut()) {
             slot.offset = c.offset;

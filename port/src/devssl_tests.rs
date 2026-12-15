@@ -1,4 +1,4 @@
-//! The devssl host pins (19-04, DESK-04): the donor-verbatim semantics
+//! Host tests for the pushssl semantics
 //! of `#D` (sys/src/9k/port/devssl.c) proven deterministically on the
 //! host — the Pitfall-11 pin the plan names: the exact mksecret-shaped
 //! inputs through rc4_256+sha1 in BOTH secret orderings, over a REAL
@@ -66,8 +66,7 @@ fn ready() -> std::sync::MutexGuard<'static, ()> {
     g
 }
 
-/// A fresh pipe pair's two OPEN end chans (sys_pipe's construction,
-/// called directly — the registry arms are 19-04 Task 3's wiring).
+/// A fresh pipe pair with both ends open, as in sys_pipe.
 fn pipe_pair() -> (Chan, Chan) {
     let dir = devpipe::attach();
     let w0 = devpipe::walk(&dir, b"data").expect("walk data");
@@ -307,12 +306,8 @@ fn swapped_server_arm_secrets_round_trip_both_directions() {
     );
 }
 
-/// Task 3's registry-level proof (the plan's acceptance criterion): the
-/// guest's name-resolution surface — namec's '#D' arm, the per-device
-/// walk dispatch, and the open funnel — resolves #D/ssl/clone
-/// end-to-end, the exact path a guest process's open() rides (no boot
-/// profile declares a dev key for #D this era; this pin is the
-/// substrate evidence, the live encrypted proof is 19-08's -G gate).
+/// Resolve `#D/ssl/clone` through the registry, walk and open dispatch
+/// used by a guest process.
 #[test]
 fn registry_level_name_resolution_of_the_d_walk() {
     let _g = ready();

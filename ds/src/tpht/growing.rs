@@ -28,25 +28,18 @@
 //! where they were, and a key lives in the old table exactly while its old
 //! home block is at or past the watermark.
 //!
-//! **A block never holds more than two blocks' worth.**  A block's move
-//! puts every entry at home in the two blocks it maps onto, so the move
-//! counts on the old block holding at most two home blocks' worth of
-//! entries.  Rather than assume it of the keys — a block that collected a
-//! long chain while it waited to be moved would need the new table's banks,
-//! and those are sized by measurement — [`GrowingTpht::insert`] asks for
-//! such a block's move, or the table's doubling, when its home is full and
-//! its chain is as long as a block, instead of adding to the chain.
+//! **Spill pressure.** Placement requests a move or growth when a block
+//! already holds two home blocks' worth of entries. This is a pressure
+//! threshold, not a hard bound: concurrent placements can pass the check
+//! together, and a skewed split can still need overflow banks.
 //!
-//! **Reads are lock-free, and so is an insert that finds room; steps are the
-//! consumer's to serialise.**  [`GrowingTpht::lookup`],
+//! **The consumer serializes structural steps.** [`GrowingTpht::lookup`],
 //! [`GrowingTpht::remove`], [`GrowingTpht::for_each`] and
 //! [`GrowingTpht::insert_in_place`] take `&self` and take no lock of their
 //! own beyond a home block's seqlock.  The methods that change the structure
 //! — [`GrowingTpht::install_first`], [`GrowingTpht::replace_with`],
 //! [`GrowingTpht::move_to`] and [`GrowingTpht::step`], of which
-//! [`GrowingTpht::finish`] is a run — take `&self` as well (since
-//! 2026-12-01, plan 09-05b): a consumer whose inserts come from every CPU
-//! reaches them without an exclusive reference.  [`GrowingTpht::insert`]
+//! [`GrowingTpht::finish`] is a run — also take `&self`. [`GrowingTpht::insert`]
 //! keeps `&mut self` for the consumer that writes through one owner, and is
 //! the same placement behind that signature.
 //!
@@ -73,14 +66,12 @@
 //!   whole in that time, so `replace_with` takes the new table only while
 //!   it is still the double of the current one; one built for a table that
 //!   was replaced meanwhile comes back unused, and the consumer builds
-//!   again from the table that is there.  Moving a block buffers its entries, at
-//!   most one home block's worth, on the heap.
+//!   again from the table that is there. A move copies entries directly
+//!   under the old block's writer lock, then removes them in a second pass.
 //! - *A replaced table is handed back, never dropped here.*  The step that
 //!   empties it returns a [`Retired`], for the consumer to drop once no
-//!   reader can be in it — the one moment a reference into it stops being
-//!   good.  Claiming the box back inside the step, as `take` did until
-//!   2026-12-01, is undefined behaviour while a reader holds a reference
-//!   into it: Miri's finding on the first shape of plan 09-05b.
+//!   reader can be in it. Reconstructing the box during the step would
+//!   invalidate outstanding shared references even before deallocation.
 //! - *Two steps never overlap.*  The generation tells a reader that a step
 //!   ran, not that two did; the consumer's lock is what keeps them apart.
 //!
@@ -134,7 +125,7 @@ pub struct Growth {
     /// Inserts between two block moves while a table is being replaced.
     pub inserts_per_step: usize,
     /// The most home blocks the table may have (a power of two, at least
-    /// [`Self::start_blocks`]; plan 17-01).  `None`: it doubles for as long
+    /// [`Self::start_blocks`]). `None`: it doubles for as long
     /// as it is asked to.  `Some(cap)`: below the cap a full block grows
     /// the table as before; at the cap it cannot double, and an insert
     /// that finds its block full answers [`Insert::Evict`] — the consumer
@@ -157,13 +148,9 @@ impl Growth {
         max_blocks: None,
     };
 
-    /// The page cache's sizing: 64 blocks to start, home-only at every size
-    /// (a cache's every entry sits in a home slot with a clock, to be
-    /// swept: plan 17-01, MEM-19), so it doubles where random placement
-    /// fills its first block, about 77% of the home slots, where the banked
-    /// table doubled at 85%; one old block moved every four inserts during
-    /// a replacement.  No cap here: the machine's is set when its frames
-    /// are counted, as a [`Growth`] of this one with `max_blocks`.
+    /// The page cache starts with 64 home-only blocks so every entry has
+    /// a clock. A full block triggers growth until the machine-specific
+    /// cap is reached. Move one old block every four inserts.
     pub const CACHE: Growth = Growth {
         start_blocks: 64,
         banked_from: usize::MAX,
@@ -238,7 +225,7 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> Table<WORDS, S> {
     }
 
     /// The value under `key`, and the entry's clock touched when it sits in
-    /// a home slot (plan 17-01): what a cache's hit goes through.
+    /// a home slot.
     fn get_touched(&self, key: u64) -> Option<[u64; WORDS]> {
         let found = self.shard.lookup(key, |candidate| candidate[0] == key)?;
         if let Some(ptr) = found.home {
@@ -275,7 +262,7 @@ pub enum Insert {
     Replace { block: usize, in_new: bool },
     /// The table is at its cap and cannot grow: the entry's home block,
     /// `block`, is full, and the consumer sweeps it — takes an entry out —
-    /// and calls this again (plan 17-01).
+    /// and calls this again.
     Evict { block: usize },
 }
 
@@ -292,7 +279,7 @@ pub enum Placed<const WORDS: usize> {
     /// consumer runs the steps under its own lock and places again.  With
     /// `block` 0: no table is built yet.
     Full { block: usize, in_new: bool },
-    /// The table is at its cap: as [`Insert::Evict`] (plan 17-01).
+    /// The table is at its cap: as [`Insert::Evict`].
     Evict { block: usize },
 }
 
@@ -337,13 +324,12 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> Retired<WORDS, S> {
 }
 
 impl<const WORDS: usize, S: TphtStore<WORDS>> Drop for Retired<WORDS, S> {
-    /// The one release of the table's box.  Whoever drops a retired table
-    /// has waited for the readers: this is the moment a reference into it
-    /// stops being good.
+    /// Published tables require reader quiescence before drop.
     fn drop(&mut self) {
-        // SAFETY: the pointer is a box `Slot::set` put in a slot or `fresh`
-        // made, and the swap in `Slot::take` or the leak in `fresh` left it
-        // to this release, exactly once.
+        // SAFETY: `fresh` or `Slot::set` leaked one Box. `Slot::take`
+        // unlinks a published pointer without moving it. This token alone
+        // reclaims the box; the consumer must first drain readers of a
+        // published table. A fresh, unpublished table has no readers.
         drop(unsafe { Box::from_raw(self.pointer.as_ptr()) });
     }
 }
@@ -367,13 +353,10 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> Slot<WORDS, S> {
 
     /// The table in the slot, if any.
     fn get(&self) -> Option<&Table<WORDS, S>> {
-        // SAFETY: the pointer is null, or is a box this slot owns, put
-        // there by `set`.  A published table never moves and is freed only
-        // by the consumer once no reader can be in it (the module
-        // documentation), so a reference from here names the same table
-        // for as long as a lock-free read or placement may hold it —
-        // across a step, a `take` that hands the box on, or a `set` that
-        // puts another table in the slot.
+        // SAFETY: Acquire pairs with `set_box`'s Release publication of
+        // a fully initialized table. `take` transfers only the pointer.
+        // The consumer must keep the retired allocation alive until all
+        // readers of this slot finish; a sequence retry alone cannot do so.
         unsafe { self.pointer.load(Ordering::Acquire).as_ref() }
     }
 
@@ -381,7 +364,6 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> Slot<WORDS, S> {
     /// that box until a retired table drops it.  Only from a step, like
     /// `take`.
     fn set(&self, table: Table<WORDS, S>) {
-        // (`Box::into_raw` is safe: it only passes ownership to the pointer.)
         self.set_box(NonNull::from(Box::leak(Box::new(table))));
     }
 
@@ -394,10 +376,7 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> Slot<WORDS, S> {
 
     /// Take the table's box out, if any, as a pointer: the table is not
     /// moved and the box not claimed, so every reference into it stays good
-    /// until the consumer drops what the step hands back.  Until 2026-12-01
-    /// the table was moved out and the box freed here, inside the step — a
-    /// lock-free reader that had taken a reference a moment before named
-    /// freed memory until it was done.
+    /// until the consumer drops what the step hands back.
     fn take(&self) -> Option<NonNull<Table<WORDS, S>>> {
         NonNull::new(self.pointer.swap(null_mut(), Ordering::AcqRel))
     }
@@ -505,7 +484,7 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
     }
 
     /// The value under `key`, the entry's clock touched when it is in the
-    /// current table's home slot (plan 17-01): the hit a cache counts
+    /// current table's home slot: the hit a cache counts
     /// before a sweep of the block.  An entry still in the old table of a
     /// replacement is found and not touched: its block moves, and it is
     /// touched where it lands.
@@ -521,7 +500,7 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
     }
 
     /// Sweep home block `block` of the current table
-    /// ([`FlattenedTphtShard::sweep_home`]; plan 17-01): the consumer's
+    /// ([`FlattenedTphtShard::sweep_home`]): the consumer's
     /// work, under its own lock, where no step can run under it.  A block
     /// of the old table of a replacement is not reached: its entries move,
     /// and are swept where they land.  `block` past the table is empty.
@@ -531,15 +510,14 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
 
     /// The words of home slot `slot_id` of the current table — the
     /// bounds-checked read a sweep's candidate is read by
-    /// (`(block << 4) | ptr - 1`, plan 17-01).  `None` past the arena.
+    /// (`(block << 4) | (ptr - 1)`). `None` past the arena.
     pub fn read_slot(&self, slot_id: u32) -> Option<[u64; WORDS]> {
         self.stable(|me| me.current.get()?.shard.read_slot(slot_id))
     }
 
     /// Visit every entry in home block `block` (both home slots and spilled
     /// chain) while the caller holds the consumer's structural lock so no step
-    /// can move or retire tables concurrently (plan 17-02 anonymous clock
-    /// selection).  Out-of-range `block` is a no-op.
+    /// can move or retire tables concurrently. Out-of-range `block` is a no-op.
     pub fn walk_block_held(&self, block: usize, mut f: impl FnMut(u64, [u64; WORDS])) {
         if let Some(old) = self.old.get()
             && block >= self.watermark.load(Ordering::Relaxed)
@@ -753,14 +731,8 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
             _ => unreachable!("a table is built above"),
         };
         let home = home_block(key, table.blocks());
-        // A block never holds more than a doubled table can take over at
-        // home, two blocks' worth: that is what makes `move_one`'s premise
-        // hold for every distribution of keys, not only for spread ones.
-        // The entry that would be past it asks for its block to be moved (or
-        // the table doubled) instead of a place at the end of the chain.
-        // Through a shared reference the check and the insert are two
-        // steps: CPUs that pass it together put an entry or two past two
-        // blocks' worth, and the doubled table's banks take them.
+        // Limit long chains before moving. Concurrent inserts can pass this
+        // check together, so a banked table may exceed the threshold.
         if table.shard.block_holds_two_blocks_worth(home) {
             return Ok(Placed::Full { block: home, in_new });
         }
@@ -1046,12 +1018,9 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
     /// first, then leave the old table.  The replaced table comes back when
     /// the last block has moved.
     ///
-    /// Every entry goes in at home, so none can fail.  The old block holds
-    /// at most two blocks' worth of entries ([`Self::insert`] asks for a
-    /// full block's move rather than a longer chain), and the two new blocks
-    /// it maps onto are empty until it moves: a key of the old block lives in
-    /// the old table exactly while its block is at or past the watermark, so
-    /// no entry of the new table is one of its keys yet.
+    /// The watermark routes new placements to the old block until it moves.
+    /// A home-only block fits even if all its keys choose the same new home.
+    /// A banked block relies on overflow capacity for an uneven split.
     ///
     /// The first pass holds the block as a writer does
     /// ([`FlattenedTphtShard::for_each_in_block_held`]); the second takes
@@ -1089,8 +1058,8 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
             old.shard.for_each_spilled_in_block(block, &mut gone);
             old.blocks()
         };
-        // No reference into either table is live past the block above: the
-        // last block's move takes the old table out of its slot.
+        // This step's borrows have ended. Other readers may still hold the
+        // old table, so return a retirement token rather than freeing it.
         let moved = self.watermark.fetch_add(1, Ordering::Relaxed) + 1;
         if moved == old_blocks {
             self.old.take().map(|pointer| Retired::published(pointer, old_blocks))
@@ -2075,8 +2044,7 @@ mod tests {
         }
     }
 
-    /// The consumer's protocol with inserts from every CPU (plan 09-05b's
-    /// page map), as the mapping log runs it: a step due after a placement
+    /// The mapping log's protocol for concurrent inserts: a step due after a placement
     /// and a placement that asks for room both run under the consumer's
     /// lock through the shared reference, a next table is built outside it,
     /// and the tables a step hands back are freed once no reader can be in
@@ -2203,7 +2171,7 @@ mod tests {
         drop(handed);
     }
 
-    // ---- The cap and the clock (plan 17-01, MEM-19) -----------------------
+    // The cap and the clock.
 
     /// A growth with a cap of one block, home-only: nothing spills, and
     /// nothing doubles.

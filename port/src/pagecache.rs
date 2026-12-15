@@ -10,13 +10,12 @@
 //!
 //! Only *re-readable* pages are cacheable and droppable (D-14, D-15):
 //!
-//! - `SharedText` — user text and the image's other read-only pages
-//!   (plan 09-18), mapped read-only,
+//! - `SharedText` — user text and the image's other read-only pages,
 //! - `UntouchedData` — initialised-data pages no process has written.
 //!
 //! Dirty anonymous memory (bss, stack, heap, written data) is never
 //! inserted, and the moment an untouched page is written it leaves:
-//! [`PageCache::mark_data_dirty`] takes it out of the queue, the hash and
+//! [`PageCache::mark_data_dirty`] takes it out of the untouched index, hash and
 //! the reverse map.  So what the cache holds is exactly what it may drop,
 //! and "still in the cache" is one answer for every reader of it: the
 //! evictor, a fork asking whether a parent's data page is still untouched,
@@ -26,8 +25,7 @@
 //! lookups included, strictly below `PROC_TABLE` (50) and `PAGE_ALLOC`
 //! (70).
 //!
-//! **A victim is chosen by the clock (plan 17-01, MEM-19; until 2026-12-01
-//! a FIFO queue the evictor walked).**  A lookup touches its entry; the
+//! **Clock eviction.** A lookup touches its current-table entry; the
 //! table's home blocks carry sixteen 4-bit counters each
 //! (`ds::tpht::flattened`), and a sweep of a block names its coldest
 //! entries and ages the rest.  [`PageCache::reclaim`] sweeps from a hand:
@@ -35,9 +33,7 @@
 //! whose coldest entry was touched within its last eight sweeps is left
 //! alone and not aged; then the mapped pages of those blocks, through the
 //! arch evictor; then anything.  A page nobody maps costs no arch work and
-//! no flush.  The clock's second chance is what the queue lacked: under
-//! sustained pressure the FIFO picked one hot page every round (the
-//! measured `text page-in va=0x18000` thrash: >370k refaults of one page).
+//! no flush.
 //!
 //! **The reverse map is the evictor's map from a frame to its mappings.**
 //! No arch walks process logs to find them.  That is sound only under three
@@ -53,8 +49,8 @@
 //!   entry again ([`PageCache::remove_rmap`]).
 //! - *A frame leaves the cache only when the arch has evicted it, or the
 //!   page has been written.*  [`PageCache::evict_one`] chooses a victim,
-//!   calls the arch evictor, and removes the frame from the hash, the
-//!   queue and the reverse map only on `Dropped`.  Anything else — a
+//!   calls the arch evictor, and hands back a frame only on `Dropped`.
+//!   A `Skipped` result — a
 //!   mapping still being installed, a process between taking its records
 //!   and dropping its entries on exit — leaves the frame cached exactly
 //!   as it was, so "still in the cache" stays the ownership test exit
@@ -72,26 +68,13 @@
 //!
 //! **The table grows, and lives in frames.**  It is a [`GrowingTpht`] over
 //! [`FrameStore`] (the structure and the frames of the per-process mapping
-//! log): 64 home blocks to start, home-only at every size (plan 17-01: a
-//! cache's every entry sits in a home slot with a clock — a spilled entry
-//! has none), doubling where random placement fills its first block.
-//! Until 2026-11-28 it was a fixed 1,024 home blocks on the kernel heap —
-//! about 19,000 pages however much RAM the machine had (SCALE-AUDIT M10),
-//! and nothing that grows with the machine may come from that heap
-//! (SCALE-01).  Now the cache is as large as what it caches: boot takes
-//! nothing for it, and the first table is built by the first insert.
+//! log). The first insert builds 64 home blocks. The cache stays home-only
+//! at every size because spilled entries would have no clock.
 //!
-//! **The cap (plan 17-01).**  [`PageCache::set_max_blocks`], called once
-//! at boot when the machine's frames are counted, bounds the table at a
-//! power-of-two block count — one block per twelve managed frames is the
-//! rule, the home slots at the load where the table doubles holding every
-//! frame the machine has.  Below the cap a full block grows the table as
-//! before.  At the cap it cannot double: an insert that finds its block
-//! full sweeps it and takes the coldest entry nobody maps and no path
-//! pins, and the frame goes back to `PageAlloc` through the
-//! [`ReclaimHooks`] the architecture registers with [`set_reclaim_hooks`]; with no such entry in the
-//! block the page is not cached ([`PageCacheError::Full`], as it was when
-//! no frame could be had for a table), and the reclaim above makes room.
+//! **The cap.** [`PageCache::set_max_blocks`] bounds growth at boot.
+//! At the cap, a full block triggers a local sweep. Only unmapped, unpinned
+//! candidates qualify. [`ReclaimHooks`] returns the victim to `PageAlloc`
+//! after unlock; absent hooks or no eligible candidate mean `PageCacheError::Full`.
 //!
 //! *Growing under the lock.*  Every operation holds `PAGE_CACHE`, so the
 //! table has no lock-free reader and needs no reader ticket.  What a step
@@ -102,10 +85,7 @@
 //! four inserts, inside the lock; a replaced table's frames go back after
 //! it.  In the time that build takes the table may be replaced whole by
 //! another CPU, so the next table goes in only while it is still the
-//! double of the one it finds, and is built again from that one otherwise
-//! (until 2026-11-29 it went in whatever it found).  `PageCacheError::Full`
-//! now means only that no frame could be had for the table a page needs:
-//! the cache then stays as it is.
+//! double of the one it finds. Otherwise the builder retries.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -242,8 +222,7 @@ pub fn rmap_entries_live(rmaps: &[RmapEntry], is_live: impl FnMut(&RmapEntry) ->
 pub enum PageCacheError {
     /// The key is already cached.
     Exists,
-    /// No frame could be had for the table the page needs: the cache stays
-    /// as it is, and the page is not cached.
+    /// Table allocation failed or the capped block could not make room.
     Full,
     /// The physical address is not page-aligned or does not fit the packed
     /// value word.
@@ -282,7 +261,7 @@ enum Placed {
     In,
     Room { block: usize, in_new: bool },
     /// The table is at its cap and the entry's home block, `block`, is
-    /// full: [`PageCache::evict_for_room`] sweeps it (plan 17-01).
+    /// full: [`PageCache::evict_for_room`] sweeps it.
     Full { block: usize },
 }
 
@@ -293,8 +272,7 @@ struct CacheState<F: Frames> {
     /// `key -> [(proc_slot, page_va)]` for shared frames.
     rmap: BTreeMap<u64, Vec<RmapEntry>>,
     /// `pa -> key` of the untouched-data pages: the one kind a write takes
-    /// out of the cache by its frame ([`PageCache::mark_data_dirty`]), which
-    /// the queue used to find by a walk.
+    /// out of the cache by its frame ([`PageCache::mark_data_dirty`]).
     untouched: BTreeMap<u64, PageKey>,
     /// Next packed metadata generation (wraps inside `GENERATION_BITS`).
     generation: u64,
@@ -311,7 +289,7 @@ struct CacheState<F: Frames> {
     cap_set: bool,
 }
 
-/// A reclaim's rounds (plan 17-01): the pages nobody maps from blocks that
+/// Reclaim rounds: the pages nobody maps from blocks that
 /// are not young, then the mapped pages of those blocks, then anything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Round {
@@ -383,7 +361,7 @@ impl<F: Frames> PageCache<F> {
         value
     }
 
-    /// Look up a cached image page, touching its clock (plan 17-01): the
+    /// Look up a cached image page, touching its clock: the
     /// hit a sweep counts.  A cold or evicted page is `None`.
     pub fn lookup(&self, key: PageKey) -> Option<CachedPage> {
         self.under(|state, _| {
@@ -549,13 +527,7 @@ impl<F: Frames> PageCache<F> {
     /// the structure is anyone's.  A replacement another CPU began makes
     /// the table unneeded, and its blocks are the ones to move.  A
     /// replacement another CPU finished makes the table wrong: no longer
-    /// the double of the one it finds.  Until 2026-11-29 it was installed
-    /// all the same, as the "double" of a table its own size, and the
-    /// blocks then moved into it had nowhere to go (`a doubled table has
-    /// room for the block it takes over`, the panic four inserting threads
-    /// met once in some forty runs).  So it is installed only if the table
-    /// it was doubled from is still the one there, and built again from
-    /// the one that is.
+    /// the double of the one it finds. Retry from the current size in that case.
     fn make_room(&self, block: usize, in_new: bool) -> Result<(), PageCacheError> {
         /// What the second critical section found.
         enum Found {
@@ -603,19 +575,11 @@ impl<F: Frames> PageCache<F> {
     }
 
     /// Mark a cached data frame as written: the page LEAVES the cache —
-    /// its hash entry, its reverse-map entries and its place in the index
-    /// (plan 17-01: the `pa -> key` index of untouched data pages, where
-    /// the queue's walk found it until 2026-12-01).
+    /// its hash entry, reverse-map entries and `pa -> key` index entry.
     ///
     /// A written page is nobody's to drop: its bytes are no longer the
     /// image's, so it is not re-readable; no fork may copy it as an
     /// untouched page; and its frame is its owner's to free at exit.
-    /// Until 2026-11-28 only the queue entry went.  The hash entry that
-    /// stayed still answered "cached" to the fork's test of the parent's
-    /// page — the child's copy of a WRITTEN page was mapped read-only and
-    /// queued as droppable, and under pressure was dropped and re-read
-    /// from the image — and to exit's, which left the frame for an evictor
-    /// that no longer had it.
     ///
     /// Returns whether a page left: false for a frame the cache does not
     /// hold as untouched data (never cached, already written, or text).
@@ -710,7 +674,7 @@ impl<F: Frames> PageCache<F> {
         })
     }
 
-    /// Reclaim one droppable frame by the clock (plan 17-01): the next
+    /// Reclaim one droppable frame by the clock: the next
     /// victim of [`Self::reclaim`], or `None` when a sweep of every block in
     /// every round found nothing it may take.
     ///
@@ -725,7 +689,7 @@ impl<F: Frames> PageCache<F> {
         self.evict_next(&is_pinned, &mut evict)
     }
 
-    /// Reclaim up to `want` droppable frames by the clock (plan 17-01),
+    /// Reclaim up to `want` droppable frames by the clock,
     /// each in a critical section of its own, as [`Self::evict_one`] was
     /// called once a frame.  Fewer come back when nothing more may be
     /// taken; the caller's flush is in each (`None`: unmapped, no flush).
@@ -759,12 +723,9 @@ impl<F: Frames> PageCache<F> {
     /// 2. the mapped pages of those blocks, through the arch evictor;
     /// 3. anything, young blocks too.
     ///
-    /// A sweep of a block names up to three of its coldest entries.  A pin
-    /// is checked outside the sweep's section (it takes `PAGE_ALLOC`, Rank
-    /// 70, under this lock — ascending); an entry nobody maps is taken
-    /// without the arch evictor; a mapped one is offered, and a frame the
-    /// arch keeps, or a page a write dirtied under the evictor, leaves the
-    /// round as it left the queue: kept in place, or out of the cache.
+    /// A sweep names up to three cold candidates. Check atomic pins after
+    /// releasing the block seqlock, still under `PAGE_CACHE` (20). Only
+    /// mapped candidates need the arch evictor.
     fn evict_next(
         &self,
         is_pinned: &impl Fn(PhysAddr) -> bool,
@@ -808,13 +769,8 @@ impl<F: Frames> PageCache<F> {
         })
     }
 
-    /// Make room in the full block an insert at the cap landed in (plan
-    /// 17-01): sweep it and take the coldest entry nobody maps and no path
-    /// pins; its frame goes back to `PageAlloc` once the lock is gone,
-    /// through the [`ReclaimHooks`].  `Err(Full)` when the block holds no
-    /// such entry or the hooks are not registered: the page is not cached,
-    /// as when no frame could be had for a table, and the reclaim makes
-    /// room.
+    /// Sweep the full block at the cap. Return the first eligible cold
+    /// candidate's frame after unlock; the sweep need not inspect every slot.
     fn evict_for_room(&self, block: usize) -> Result<(), PageCacheError> {
         let freed = self.under(|state, _| {
             let ReclaimHooks { is_pinned, .. } = reclaim_hooks()?;
@@ -846,7 +802,7 @@ impl<F: Frames> PageCache<F> {
         }
     }
 
-    /// Bound the table at `max_blocks` home blocks (plan 17-01): a power of
+    /// Bound the table at `max_blocks` home blocks: a power of
     /// two at least the growth's start.  Called once at boot, before the
     /// first insert — a table already built is refused — and never after.
     pub fn set_max_blocks(&self, max_blocks: usize) -> Result<(), PageCacheError> {
@@ -900,7 +856,7 @@ impl<F: Frames> PageCache<F> {
             held
         })
     }
-    /// The entries in the cache (host tests): what the queue's length was.
+    /// Number of cached entries.
     #[cfg(test)]
     pub(crate) fn cached(&self) -> usize {
         self.under(|state, _| state.table.len())
@@ -926,7 +882,7 @@ impl<F: Frames> Default for PageCache<F> {
 }
 
 /// What the cache needs of the architecture to reclaim on its own, with no
-/// caller to hand a victim to (plan 17-01): whether a frame is pinned, and
+/// caller to hand a victim to: whether a frame is pinned, and
 /// a frame's return to `PageAlloc`.  Registered once at boot by
 /// [`crate::palloc::set_reclaim_hooks`]; the reclaim a caller drives
 /// ([`PageCache::reclaim`]) takes its pin test from that caller, as ever.
@@ -938,17 +894,15 @@ pub struct ReclaimHooks {
     pub free_frame: fn(PhysAddr),
 }
 
-/// The table's cap for a machine of `managed_frames` frames (plan 17-01):
-/// one home block per twelve frames, rounded down to a power of two and
-/// never below the growth's start — the home slots at the load where the
-/// table doubles holding every frame the machine has.
+/// One home block per twelve managed frames, rounded down to a power of
+/// two and clamped to at least the initial table size.
 pub fn cache_cap_for(managed_frames: usize) -> usize {
     (1usize << (managed_frames / 12).max(1).ilog2()).max(Growth::CACHE.start_blocks)
 }
 
 static RECLAIM_HOOKS: Lock<Option<ReclaimHooks>> = Lock::new("palloc_hooks", None);
 
-/// Register the hooks the cache reclaims on its own with (plan 17-01).
+/// Register the hooks used to reclaim space at the cap.
 /// Called once during boot, before the first insert at a cap.
 pub fn set_reclaim_hooks(hooks: ReclaimHooks) {
     let node = LockNode::new();
@@ -964,9 +918,7 @@ fn reclaim_hooks() -> Option<ReclaimHooks> {
 fn decode(word: u64) -> Option<(PhysAddr, PageKind)> {
     let meta = word >> PA_BITS;
     // The kind is the entry's low bit (`insert_entry_locked`); the
-    // generation sits above it.  Until 2026-12-03 this read `meta >> 1`,
-    // the generation's own low bit: every odd insert read back as the
-    // other kind.
+    // generation sits above it.
     let kind = PageKind::from_bit(meta);
     Some((PhysAddr::new(word & PA_MASK), kind))
 }
@@ -1144,7 +1096,8 @@ enum Tried {
 
 /// Offer one mapped entry to the arch evictor and settle the cache by its
 /// answer.  The entries leave the reverse map for the call, so nothing is
-/// cloned under the lock; they go back unless the frame is reclaimed.
+/// cloned under the lock. Only `Skipped` restores them: `DirtyRestored`
+/// leaves the frame mapped but removes it from the cache.
 fn try_evict<F: Frames>(
     state: &mut CacheState<F>,
     key: PageKey,
@@ -1206,8 +1159,7 @@ mod tests {
     /// The evictor counters are process-wide, and other tests assert on
     /// them: every test that may change them, this helper's callers
     /// included, holds `stats_test_guard()` for its length, or it changes
-    /// them under a test that is reading them (seen once in 108 runs of the
-    /// binary on 2026-11-29).
+    /// them under a test that is reading them.
     fn take_victim(cache: &Cache, is_pinned: impl Fn(PhysAddr) -> bool) -> Option<EvictionCandidate> {
         cache.evict_one(is_pinned, |_| EvictOutcome::Dropped(None)).map(|(candidate, _)| candidate)
     }
@@ -1274,7 +1226,7 @@ mod tests {
         let _stats = crate::palloc::stats_test_guard();
         reset_evictor_stats();
         let cache = cache();
-        // One block (plan 17-01: a sweep is one block's), so the pinned
+        // Use one block so the pinned
         // page is a candidate of the sweep that takes the other.
         let (pinned, free) = keys_of_one_block();
         cache.insert_text(pinned, pa(30)).unwrap();
@@ -1293,12 +1245,8 @@ mod tests {
     /// makes — is skipped by the evictor and counted in `pinned_skipped`,
     /// then becomes the victim once unpinned.
     ///
-    /// This is the honest replacement for the mem-pressure gate's old
-    /// `pinned_skipped > 0` assertion: no userland path in the current image
-    /// can pin a CACHED page (writable buffers are promoted off the
-    /// droppable queue; the only read-only user slice is an uncached
-    /// stack/.bss page), so the pin contract is proven here at the
-    /// cache/allocator seam instead of asserted on an unreachable live path.
+    /// Pin the cached frame directly so the test does not depend on which
+    /// user buffers the syscall path happens to touch.
     #[test]
     fn pinned_cached_page_is_skipped_until_unpinned() {
         use crate::mem::PhysRange;
@@ -1374,7 +1322,7 @@ mod tests {
         assert_eq!(cache.remove_proc_rmaps(42), 0);
     }
 
-    /// The exit sweep's question (plan 09-02): a slot's entries are
+    /// The exit sweep's question: a slot's entries are
     /// counted until exit removes them, and not after.
     #[test]
     fn rmap_count_for_sees_a_slots_entries_until_exit_removes_them() {
@@ -1415,7 +1363,7 @@ mod tests {
         assert_eq!(cache.insert_text(PageKey::new(1, 1), PhysAddr::new(1)), Err(PageCacheError::BadValue));
     }
 
-    /// Task 3 (MEM-16 concurrency): concurrent insert/lookup/rmap beside
+    /// Concurrent insert/lookup/rmap beside
     /// victim selection; every evicted key is gone from the hash, no stale
     /// lookup survives eviction, and the rank order (PAGE_CACHE 20) holds.
     #[test]
@@ -1504,12 +1452,8 @@ mod tests {
     }
 
     /// A page reads back as the kind it was cached as, at every generation
-    /// the insert took.  Until 2026-12-03 `decode` read the kind from the
-    /// generation's low bit instead of the kind bit: every odd insert read
-    /// back as the other kind — a text page two processes mapped was then
-    /// skipped by the evictor (`UntouchedData` with two owners), and a
-    /// private data page flushed every CPU (`SharedText` flushes all).  The
-    /// tests above passed by parity: each cache's first insert is even.
+    /// the insert took. Exercise both parities: the generation's low bit
+    /// is adjacent to the kind bit.
     #[test]
     fn a_page_reads_back_as_its_own_kind_at_every_generation() {
         let _stats = crate::palloc::stats_test_guard();
@@ -1536,8 +1480,7 @@ mod tests {
 
     /// The miss path in one critical section: the first frame to arrive is
     /// the cached one, a caller that arrives after it joins THAT frame, and
-    /// each keeps its own entry.  Until 2026-11-28 the joiner on aarch64
-    /// recorded no entry at all.
+    /// each keeps its own entry.
     #[test]
     fn insert_or_claim_joins_the_frame_another_cpu_inserted() {
         let _stats = crate::palloc::stats_test_guard();
@@ -1655,11 +1598,7 @@ mod tests {
 
     /// The next table is built outside the lock, and in that time another
     /// CPU may finish a whole replacement.  A table doubled from the one
-    /// that was current then is not the double of the one it finds.  Until
-    /// 2026-11-29 it was installed all the same, as the "double" of a table
-    /// its own size: the blocks then moved into it had nowhere to go, which
-    /// is the panic `a doubled table has room for the block it takes over`
-    /// that four inserting threads met once in some forty runs.
+    /// that was current then is not the double of the one it finds.
     #[test]
     fn a_table_doubled_from_one_replaced_in_the_gap_is_built_again() {
         let before = outstanding();
@@ -1731,7 +1670,7 @@ mod tests {
     }
 
     /// A frame the arch evictor keeps stays cached exactly as it was — in
-    /// the hash, in the queue, with its entries — and a kept page does not
+    /// the hash with its reverse mappings — and a kept page does not
     /// stop the pages behind it (MEM-15/D-14: a mapping still being
     /// installed, or a process between taking its records and dropping its
     /// entries).
@@ -1813,8 +1752,7 @@ mod tests {
         assert!(!rmap_entries_live(&entries, |entry| entry.proc_slot == 1));
         assert!(!rmap_entries_live(&entries, |_| false));
     }
-    /// The table's doublings on the page-in path, measured on demand (the
-    /// record of 2026-11-28, SCALE-AUDIT M10): each phase's cost, the
+    /// Measure table growth on the page-in path: each phase's cost, the
     /// slowest insert in it (the next table being built), a dependent chain
     /// of lookups, and the eviction of everything, for sequential and for
     /// scattered keys.  Run it pinned to one core:
@@ -1917,7 +1855,7 @@ mod tests {
         report("scattered keys (64 images)", &scattered);
     }
 
-    // ---- The clock (plan 17-01, MEM-19) ---------------------------------------
+    // Clock eviction.
 
     /// Two keys of one image whose home is one block in a fresh cache (64
     /// blocks): what the clock's pins need, for a sweep is one block's.
@@ -1933,8 +1871,7 @@ mod tests {
     }
 
     /// A page touched since its block was last swept is never the victim
-    /// while an older page shares the block: the second chance the queue
-    /// lacked (RED on the queue: the oldest page went, touched or not).
+    /// while a colder page shares the block.
     #[test]
     fn a_hot_page_is_never_the_victim_while_a_cold_one_shares_its_block() {
         let _stats = crate::palloc::stats_test_guard();

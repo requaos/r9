@@ -1,10 +1,9 @@
 //! fid — the `9P2000.aead` hybrid file-handle layouts and the sharded
 //! generational slab `FidTable`: the 8-byte `StatefulHandle`, the 36-byte
 //! `StatelessCap`, the 56-byte `FidEntry`, the `FidHandle` discriminator, the
-//! volatility class and the qid codec (WIRE-07, WIRE-10, as amended by Phase 5
-//! decisions D-07 to D-13; CORR-03).
+//! volatility class and the qid codec.
 //!
-//! # The layouts (WIRE-07, amended by Phase 5 D-07 and D-10)
+//! # Wire and slab layouts
 //!
 //! - [`StatefulHandle`], [`STATEFUL_HANDLE_LEN`] = 8 bytes, **server-assigned**:
 //!   `slot_idx(2) gen(2) shard_id(1) flags(1) epoch(2)`, all multi-byte fields
@@ -35,11 +34,11 @@
 //! [`VolatilityClass`] has exactly three values — 0x20, 0x40 and 0x80 — and it
 //! is carried in [`FidEntry::volatility`] and in the `EXT_QID_VOLATILITY`
 //! record, never in a `dat::Qid` type byte.  Those three numbers are Plan 9's
-//! `QTEXCL`, `QTAPPEND` and `QTDIR` (Harvey `sys/include/libc.h:591-593`), so
+//! `QTEXCL`, `QTAPPEND` and `QTDIR`, so
 //! writing a class into the type byte would turn a volatile file into a
 //! directory or the reverse (T-04-30).  A test pins the collision.
 //!
-//! # The table on the seqlock slab (CORR-03; Phase 5 D-07 to D-12)
+//! # The table on the seqlock slab
 //!
 //! [`FidShard`] pairs one [`SlabSlots<7, P>`](ds::slab::SlabSlots) — a flat,
 //! power-of-two, never-reallocating array of 64-byte Boehm seqlock slots —
@@ -48,18 +47,12 @@
 //! [`FidTable::update`], [`FidTable::clunk`], [`FidTable::mark_reclaimed`],
 //! [`FidTable::sweep_unreclaimed`]) serialises through that one lock, so two
 //! writers never race on a slot's `WRITING` bit.  [`FidTable::resolve`]
-//! touches only the slot array: one cache-line read, zero locks, and a
-//! consistent snapshot — the seqlock retries while a write is in flight, so
-//! the torn-read caveat of the old TPHT arena read is gone (D-11).  The slot's
-//! `OCCUPIED` bit replaces the Phase 4 entry-level `FID_LIVE` flag, and clunk
-//! scrubs the payload words.
+//! reads a single cache-line slot without taking the shard lock (rank 40).
+//! A concurrent write forces a retry. The slot state carries `OCCUPIED`;
+//! clunk scrubs the payload and advances the generation.
 //!
-//! Handles are **server-assigned only** (D-07): the table has no lookup by the
-//! client's fid number, no duplicate-fid check, no all-shard probe and no
-//! table-wide insert lock — the `6fd201c` serialised-insert workaround is
-//! reverted, because a slab slot can never fail to allocate for
-//! hash-clustering reasons; a full shard falls over to the next round-robin
-//! (D-12).
+//! Handles are server-assigned. The table neither indexes by client fid nor
+//! checks for duplicate client fids; allocation locks one shard at a time.
 //!
 //! # Sizing tiers and shard routing (D-12)
 //!
@@ -70,22 +63,16 @@
 //! (4,096..=16,384 slots x 16..=32 shards).
 //! [`FidTable::shard_count_for_cpus`] is `(num_cpus * 2).next_power_of_two()
 //! .clamp(4, 256)`.  [`FidTable::alloc`] routes to the calling CPU's shard
-//! (`crate::smp::current_cpu_id() & shard_mask` — the portable SMP hook of
-//! plan 05-07, wired in plan 05-08 per D-12; CPU 0 until an arch registers)
+//! (`crate::smp::current_cpu_id() & shard_mask`, CPU 0 before registration)
 //! and falls over round-robin.
 //!
 //! # The capability is a bearer token within the domain (WIRE-07, D-13, P8)
 //!
 //! A [`StatelessCap`] is a **bearer token** within the domain: it is not bound
 //! to a client or a connection, by design, so any replica holding the domain
-//! secret verifies it in O(1) with no session memory.  With an 8-byte tag a
-//! forgery succeeds with probability 2^-64 per attempt, and an attempt needs an
-//! authenticated connection.  A caller treats a failed capability as
-//! connection-fatal (the transport does), so guesses are not free.  The domain
-//! secret is a constructor parameter; this module holds no default secret, no
-//! `static` and no constant key material, and provisioning the secret to nodes
-//! is Phase 6 (D-13).  Bumping the table's epoch revokes every handle and
-//! capability issued before it.
+//! secret can check its 16-byte keyed BLAKE3 tag over the 20-byte body
+//! without a shard lookup. The constructor supplies the secret. Handles and
+//! capabilities must match the table's current epoch.
 //!
 //! # Client id 0 is reserved
 //!
@@ -99,12 +86,8 @@
 //! entry words are compared at all.  Fid number 0 stays usable by every
 //! client.
 //!
-//! # `client_id` has no authenticated source yet
-//!
-//! [`FidTable::alloc`] takes the `client_id` the caller's connection assigned.
-//! Ids start at 1; 0 is reserved (`# Client id 0 is reserved`).  This phase
-//! has no authentication, so the test server assigns one per connection;
-//! Phase 6 defines the real source.
+//! The connection owner supplies the nonzero `client_id`. The table checks
+//! ownership; it does not authenticate a peer from a client-supplied fid.
 
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
@@ -123,8 +106,7 @@ pub const STATEFUL_HANDLE_LEN: usize = 8;
 pub const STATELESS_CAP_LEN: usize = 36;
 
 /// The stateful half of a [`FidHandle`]: an 8-byte, **server-assigned**
-/// generational index into one shard's slab (WIRE-07, amended by Phase 5 D-07
-/// and D-10).
+/// generational index into one shard's slab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatefulHandle {
     /// The slot's index within its shard (`0..slots_per_shard`).
@@ -272,13 +254,11 @@ impl FidHandle {
 }
 
 /// One 56-byte FID table entry: the seven payload words of a 64-byte slab
-/// slot (WIRE-07, amended by Phase 5 D-07 and D-11).
+/// slot.
 ///
 /// Field order is the byte order of the packed word form: word 0 is `fid_key`
-/// then `client_id`, the identity pair the resolve compares.  `fid_key` is a
-/// record of the client's fid number only (D-07) — no path looks an entry up
-/// by it.  There is no live flag: the slot's `OCCUPIED` bit replaces the
-/// Phase 4 `FID_LIVE` (D-11).  `volatility` is the class byte (D-27);
+/// then `client_id`. Resolve compares the owner, not the recorded `fid_key`.
+/// The slab tracks liveness in `OCCUPIED`. `volatility` is the class byte;
 /// `_reserved` pads the image to the slot's seven words.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -464,7 +444,7 @@ pub fn gpu_qid_path(ctx_id: u32, node_type: u8) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// The table on the seqlock slab (CORR-03; Phase 5 D-07 to D-12)
+// The table on the seqlock slab
 // ---------------------------------------------------------------------------
 
 /// The number of 64-bit payload words a [`FidEntry`] occupies in one slab slot
@@ -476,8 +456,7 @@ const FID_ENTRY_WORDS: usize = 7;
 const MAX_SHARDS: usize = 256;
 
 /// The CPU whose shard an allocation starts at: the calling CPU's id from
-/// the portable SMP hook (D-12, plan 05-08) — CPU 0 until an arch registers
-/// its `SmpArch` (plans 05-09/05-11), so single-CPU behavior is unchanged.
+/// the portable SMP hook, or CPU 0 until an arch registers `SmpArch`.
 fn current_cpu_hint() -> usize {
     crate::smp::current_cpu_id()
 }
@@ -896,8 +875,7 @@ impl<P: SlabProbe + Clone> FidTable<P> {
             authority_id: 0,
             mac_tag: [0u8; 16],
         };
-        // The tag computation and the key bytes stay in `crypto/`: `port` never
-        // sees either (T-04-03, P8).
+        // Only the body is signed; the tag itself is outside those 20 bytes.
         cap.mac_tag = crypto::session::cap_tag(&self.domain_secret, &cap.body());
         cap
     }

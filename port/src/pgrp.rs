@@ -12,12 +12,8 @@
 //! devno, qid, 1)` over the MOUNTH(qid) hash): (dev, devno, qid.path).
 //! A file reached THROUGH a union member is a DIFFERENT chan (its own
 //! devno for a mounted tree, the server's qid) and never re-crosses a
-//! mount bound over the underlying file at the same path.  Path-string
-//! keying — the pre-19-10 shape — hijacked exactly that: rio's winshell
-//! child resolved /dev/cons through the wsys union head, and the final
-//! redirect re-consulted "/dev/cons" BY PATH, finding the cpu profile's
-//! REPL bind of the terminal cons — the window's rc ran on the session
-//! cons (the dual-cons-reader defect, live-probed 2026-11-16).
+//! mount bound over the underlying file at the same path. This keeps a
+//! window's `/dev/cons` distinct from the terminal's `/dev/cons`.
 //! `Chan::devno` is the instance discriminator (devmnt stamps each 9P
 //! session — the donor's mntalloc.id++).
 //!
@@ -47,8 +43,7 @@ pub type UnionCache = Arc<dyn UnionResolver>;
 pub type UnionFactory = fn(&[(u8, bool)]) -> Option<UnionCache>;
 static UNION_FACTORY: Lock<Option<UnionFactory>> = Lock::new("union-factory", None);
 
-/// Register the arch's union-table factory once (no factory = the sequential
-/// walk, the pre-06-11 behavior).
+/// Register the union-table factory. Without one, walks are sequential.
 pub fn set_union_hooks(factory: UnionFactory) {
     let node = LockNode::new();
     *UNION_FACTORY.lock(&node) = Some(factory);
@@ -76,8 +71,8 @@ struct MountPoint {
     union: Option<UnionCache>,
 }
 
-/// The per-process namespace group (the donor's Pgrp mount half — the env
-/// half arrives with devenv in a later plan).
+/// The per-process mount namespace. `devenv::EnvGroup` is shared or
+/// copied independently by rfork.
 pub struct Pgrp {
     mounts: Vec<MountPoint>,
     next_mountid: u64,
@@ -92,7 +87,7 @@ fn same_point(a: &Chan, b: &Chan) -> bool {
 /// Whether a chain entry is the one a name stands for — the donor's
 /// cunmount, `eqchan(f->to, mounted, 1) || (f->to->mchan && eqchan(f->to->
 /// mchan, mounted, 1))`: the mounted chan's own identity, or the 9P
-/// session the name's chan speaks over (plan 13-01's deferred item 5: a
+/// session the name's chan speaks over (a
 /// service's posted file IS the conversation its mount was made over).
 fn names_entry(
     entry: &Chan,
@@ -139,17 +134,9 @@ impl Pgrp {
         Pgrp { mounts: Vec::new(), next_mountid: 1 }
     }
 
-    /// The donor closepgrp's mount half (the 19-10 cont-6 fix): take
-    /// every mount-table chan OUT for close-dispatch.  The donor's
-    /// closepgrp -> Mhead/Mount free -> cclose(m->to) chain ran at
-    /// pgrp death; without it the mount ROOT fid (the ATTACH fid of
-    /// every mounted tree — rio's wsys attach carries a window ref in
-    /// xfidattach's `if(!newlymade) incref(w)`) never Tclunks: the
-    /// ref leaks, the window's shell-exit clunk chain lands one short,
-    /// and the window never deletes.  The CALLER close-chans the
-    /// returned values outside the group lock (the leaf-lock rule) —
-    /// closing can park (a Tclunk round trip), which the group lock
-    /// must never span.
+    /// Drain mount chans at group teardown. The caller must close them
+    /// outside the group lock: Tclunk can block, and a root fid can hold
+    /// a server-side resource such as a rio window reference.
     pub fn take_mount_chans(&mut self) -> alloc::vec::Vec<Chan> {
         let mut out = alloc::vec::Vec::new();
         for m in self.mounts.drain(..) {

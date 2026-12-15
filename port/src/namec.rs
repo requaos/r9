@@ -14,8 +14,7 @@
 //! "subsequent mounts attach to the original directory") or chdir
 //! (Atodir).
 //!
-//! MOUNT CONSULTS ARE IDENTITY-KEYED (the donor findmount/eqchanddq
-//! shape, 19-10 Leg-1): a consult matches the CURRENT chan's identity
+//! A mount consult matches the current chan's identity
 //! (dev, devno, qid.path) against the mount table — never its path
 //! string.  A final component resolved THROUGH a union member is a
 //! different chan than the underlying file at the same path, so an
@@ -25,8 +24,7 @@
 //!
 //! Errors are `errstr::Words`.  A refused WALK reports the device's own words
 //! behind the path to the failing element, rc-quoted, as the donor's
-//! `namec` writes them (`namelenerror`, 9/port/chan.c — plan 13-01's
-//! deferred item 4): `'#c/nope' devcons: name not found`, and through a
+//! `namec` writes them: `'#c/nope' devcons: name not found`, and through a
 //! mount the 9P server's own `Rerror` words.  A union tries every member
 //! and reports the last one's words; a walk into a non-directory stops
 //! at `'<the path so far>' not a directory`.  What fails before any
@@ -94,12 +92,7 @@ fn legacy_gate(c: &Chan) -> core::result::Result<(), Words> {
 /// The longest path or name one system call takes from user memory, in
 /// bytes without the NUL.  Plan 9 has no path limit: a path is resolved an
 /// element at a time and never held whole, so this bounds only the one
-/// string a call copies in.  Until 2026-11-28 every such argument was
-/// bounded by `ERRMAX` (128, the error-string size), so a path longer than
-/// 127 characters failed with "string too long".  The owner's systems
-/// expect paths beyond 2048 characters (.planning/SCALE-AUDIT.md); 16 KiB
-/// is eight times that, and it is the kernel heap's largest quick-fit size
-/// class, so a copied path costs no header there.
+/// string a call copies in. 16 KiB is the largest quick-fit size class.
 pub const PATHMAX: usize = 16 * 1024;
 
 /// What the caller intends — the donor namec's amode decides whether the
@@ -149,44 +142,19 @@ fn registry_attach(rune: char, spec: &[u8]) -> Result<Chan> {
         // spec is the stack number — only 0/empty attaches this era,
         // anything else errors "bad specification").
         'I' => crate::devip::attach(spec),
-        // '#¤' — devcap (the capability device, 18-02/AUTH-03; the
-        // rune is U+00A4, two UTF-8 bytes, decoded above).  cfg-gated
-        // on the dev key: a config declares `cap` in its [config] dev
-        // list to serve the device (config_q35auth.toml); the module
-        // compiles everywhere, the ATTACH is the gate — without the
-        // key, '#¤' errors "unknown # device" (the donor's Enodev
-        // shape for a config that omits the device).
+        // U+00A4 occupies two UTF-8 bytes. Only attach is config-gated.
         #[cfg(dev_cap)]
         '¤' => Ok(crate::devcap::attach()),
-        // '#D' — devssl (the ssl device pushssl hard-codes, 19-04/
-        // DESK-04).  Unconditional this era: the donor carries devssl
-        // in every standard k10 CONF, the module is self-contained
-        // (rc4_256/sha1 lives in port), and no boot profile declares
-        // a dev key for it — 19-04's CONTEXT discretion resolved that
-        // no separate boot profile joins (host pins are the substrate
-        // evidence; the live encrypted proof is 19-08's -G gate).
+        // pushssl hard-codes `#D`; it is available in every configuration.
         'D' => Ok(crate::devssl::attach()),
-        // '#S' — devsd (the storage device, plan 13-01/STOR-14; the donor
-        // devsd.c's `sdF<n>/data` over virtio-blk).  cfg-gated on the dev
-        // key like '#¤': a config declares `sd` in its [config] dev list
-        // to serve the device; the module compiles everywhere, and
-        // without the key '#S' errors "unknown # device".
         #[cfg(dev_sd)]
         'S' => crate::devsd::attach(spec),
         // '#m' — the live two-VM mesh export/dial control (DIST-15
         // Part B): a ctl file starts the kernel listener or dials +
         // mounts into the caller's namespace.
         'm' => crate::mesh::attach(spec),
-        // '#G' — devgpu (Phase 14, GFX-02/GFX-03): the VirtIO-GPU Venus
-        // tree over the backend the arch bind published.  cfg-gated on the
-        // dev key like '#S': a profile declares `gpu` to serve it; without
-        // the key '#G' errors "unknown # device".
         #[cfg(dev_gpu)]
         'G' => crate::devgpu::attach(),
-        // '#P' — devvirtioport (Phase M.1): the VirtIO multiport console
-        // tree over the backend the arch bind published.  cfg-gated on the
-        // dev key like '#G': a profile declares `vport` to serve it;
-        // without the key '#P' errors "unknown # device".
         #[cfg(dev_vport)]
         'P' => crate::devvirtioport::attach(),
         // '#A' — devaudio: the VirtIO-Sound tree over the backend the arch
@@ -196,7 +164,6 @@ fn registry_attach(rune: char, spec: &[u8]) -> Result<Chan> {
         // '#V' — devvm: the hypervisor tree over the arch's VmHypervisor
         // backend.  Without a bound backend the attach errors.
         'V' => crate::devvm::attach(),
-        // '#i' — devdraw (Phase 14, GFX-01/GFX-04): the native draw device.
         // Software memdraw everywhere; the `'v'` flush reaches the live 2D
         // scanout when the GPU bind published one.
         'i' => crate::devdraw::attach(),
@@ -292,10 +259,8 @@ fn is_timeout_err(err: &Words) -> bool {
         || bytes.windows(16).any(|w| w == b"deadline expired")
 }
 
-/// The per-device read dispatch — PREAD(50) over an op-referenced fd, in
-/// port since plan 13-01's deferred item 1 (both architectures' sys_pread
-/// call it, and the union read below calls it for each member; until then
-/// each arch carried this match).  Each device reads what its qid names:
+/// Both architectures' PREAD(50) and each union member use this dispatch.
+/// Each device reads what its qid names:
 /// devcons its files (cons through the cooked/raw input path, a
 /// directory its stat-wire listing), devroot the paqfs image at the
 /// chan's entry, devproc the listings and the per-pid files, devenv the
@@ -389,9 +354,7 @@ pub fn pwrite(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
 /// A directory's union, as an open descriptor reads it — the donor's
 /// union-read state on the chan (9/port/sysfile.c:323 `unionread`):
 /// `umh` the mount head, `uri` the member's index, `umc` that member's
-/// opened chan.  Plan 13-01's deferred item 1: until 2026-12-08 a
-/// directory something was bound onto listed its head alone, while a
-/// lookup fell through the whole chain.
+/// opened chan. A directory read advances through the entire chain.
 pub struct UnionRead {
     /// The members in chain order, unopened: copies of the mount table's
     /// chans as the chain stood at the opening.  A mount's member is read
@@ -760,17 +723,9 @@ fn namec_walk(
 
     // The final component's mount crossing (chan.c's namec tail):
     // open/stat-style resolution lands on the union head; bind targets and
-    // chdir stay before the mount point.  The consult is IDENTITY-KEYED
-    // (findmount's eqchanddq — the CURRENT chan's dev/devno/qid.path, never
-    // its path string): a component resolved through a union member is not
-    // the underlying file, so a bind over the same PATH never hijacks it
-    // (19-10 Leg-1's dual-cons defect — the rio child's /dev/cons under the
-    // wsys head against the profile's REPL bind at /dev/cons).  A DEV_MNT
-    // head is fid-CLONED (never bare-dup'd) — the redirect's open/close
-    // lifecycle must not touch the mount table's server-side fid (a bare
-    // dup let an open+close Tclunk the table's fid, and every later walk
-    // from it Rerror'd).  The
-    // consult snapshots under a per-consult lock, then drops it.
+    // chdir stay before the mount point. Snapshot under the group lock,
+    // then clone a mounted head's server-side fid outside it: the redirected
+    // open and close must not consume the mount table's fid.
     if !nomount
         && mode != NamecMode::MountTarget
         && mode != NamecMode::ToDir
@@ -791,8 +746,7 @@ fn namec_walk(
                 redirect_clone(&head.to).map_err(|e| prefix_err(path, prev_end, Words::from(e)))?;
             nc.path = c.path.clone();
             // A directory opened at a union of two or more members reads
-            // through them all (plan 13-01's deferred item 1; the donor's
-            // umh): its members are the chain as it stands at the opening.
+            // through the chain as it stands at open time.
             // One member is no union — the redirect alone reads it.
             if mode == NamecMode::Open && nc.qid.typ & QTDIR != 0 && chain.as_slice().len() > 1 {
                 let members = chain.into_members();
@@ -989,25 +943,9 @@ fn union_walk(
     }
 }
 
-/// walk_one's union-aware twin (#45, 17-05): sys_create's
-/// final-component probe consults the union chain the same way the
-/// multi-component walker does — snapshot the chain under the per-consult
-/// pgrp lock (chain_snapshot), drop the lock, then walk each member in
-/// chain order (first-accepting member wins; the LOCKING contract at
-/// namec's header applies unchanged).  Without the consult a create
-/// through a union-mounted directory missed non-head members entirely:
-/// the probe walked only the head device, so a name living in a later
-/// member reported "does not exist" and the create fell through to
-/// create_chan, which errored "namec: device has no create" on the head
-/// device (rc's `>` is create-first — the original #45 repro shape).
-///
-/// `nomount` carries namec's `#`-arm bit (the donor's `walk(...,
-/// nomount)`): a #-rooted parent NEVER consults — the donor's discipline
-/// for device-attach roots.  (The 17-05 empty-path collision this bit
-/// guarded — a registry attach's empty path keying to the boot root's
-/// mount point — is STRUCTURALLY GONE under identity keying: a devenv
-/// root chan's identity differs from the boot root dir chan's by dev,
-/// so no consult can collide regardless; the bit stays donor-faithful.)
+/// Probe sys_create's final component across the union before creating:
+/// an existing file may be in a later member. Snapshot under the pgrp lock
+/// and walk after unlocking. `nomount` bypasses mounts for `#` paths.
 pub fn walk_one_union(
     c: &Chan,
     name: &[u8],
@@ -1101,9 +1039,8 @@ pub fn open_chan(c: &Chan, mode: u32) -> Result<Chan> {
     // (the donor opens the walked chan itself; a device's open here
     // mints a fresh one).
     opened.union_dir = c.union_dir.clone();
-    // The donor chan.c Aopen arm: OCEXEC and ORCLOSE are fd state,
-    // recorded on the chan AFTER the device open (the bits never reach
-    // a local device — `access` masked them above).
+    // Record fd state on the returned chan even when the device took only
+    // the access bits. Mounted opens also send ORCLOSE to the server.
     mark_fd_state(&mut opened, mode);
     Ok(opened)
 }
@@ -1139,23 +1076,13 @@ pub fn remove_chan(c: &Chan) -> Result<()> {
     }
 }
 
-/// The donor's CRCLOSE arm of the local devices' close (devsrv.c
-/// srvclose, devenv.c envclose): when this chan holds the LAST
-/// reference to an ORCLOSE open, remove the file it names through
-/// remove_chan.  Errors are dropped (cclose cannot fail — envclose's
-/// comment).  Only devsrv and devenv: those are the donor devices whose
-/// close honours CRCLOSE (capclose does not).  devmnt is not here
-/// either: ORCLOSE rode its Topen/Tcreate mode byte, and the server
-/// removes the file at the Tclunk.
+/// Best-effort local ORCLOSE for `#s` and `#e` only. The strong count is a
+/// snapshot shared by descriptor copies and transient operations. Mounted
+/// opens carry ORCLOSE in Topen/Tcreate; the server acts on Tclunk.
 ///
-/// LOCK RISK (open, owner-noted 2026-11-20): Chan::drop_op_ref also
-/// calls this, and fdgrp's op_done runs drop_op_ref UNDER the fd-group
-/// lock.  So when a close races an in-flight op on an ORCLOSE fd, the
-/// remove (and devsrv's close of the posted chan — a pipe end takes the
-/// pipe lock) runs with the fd-group leaf lock held.  devmnt's
-/// clunk_if_last already runs there.  Every other path (sys_close,
-/// dup eviction, the exec sweep, the exit drains) calls close_chan
-/// outside the group lock.
+/// Lock ordering: `FdGroup::op_done` calls `Chan::drop_op_ref` with the
+/// group locked. If close raced the operation, this path can remove a
+/// service and close its posted chan, acquiring further device locks.
 pub(crate) fn remove_if_last_rclose(c: &Chan) {
     let Some(r) = &c.rclose else { return };
     if alloc::sync::Arc::strong_count(r) != 1 {
@@ -1199,14 +1126,12 @@ pub fn stat_chan(c: &Chan, sb: &mut [u8]) -> Result<u64> {
 /// device half): per-device create by dev index, returning the new chan
 /// OPEN (copen marked here — the open funnel's twin).  Devices without a
 /// create op error loudly (never a silent no-op); devenv (env keys),
-/// devsrv (service names), and devmnt (Tcreate — 15-03's keyfs DMDIR
-/// creates) are this era's creators.
+/// devsrv (service names), and devmnt (Tcreate) support creation.
 pub fn create_chan(c: &Chan, name: &[u8], mode: u32, perm: u32) -> Result<Chan> {
     let mut created = match c.dev {
         DEV_ENV => crate::devenv::create(c, name, mode, perm)?,
         DEV_SRV => crate::devsrv::create(c, name, mode, perm)?,
-        // 15-03: writes AND creates flow through mounts — the SERVER
-        // owns the policy (paqfs refuses; keyfs serves its users tree).
+        // The mounted server decides whether to allow creation.
         DEV_MNT => crate::devmnt::create(c, name, mode, perm)?,
         _ => return Err("namec: device has no create"),
     };
@@ -1214,23 +1139,9 @@ pub fn create_chan(c: &Chan, name: &[u8], mode: u32, perm: u32) -> Result<Chan> 
     Ok(created)
 }
 
-/// create_chan's union-aware twin (#45, 17-05): when the parent sits on
-/// a mount point, the create follows the union chain in order to the
-/// first member whose device ACCEPTS a create (devenv/devsrv/devmnt —
-/// the create_chan dispatch set).  Only the structural "device has no
-/// create" arm falls through to the next member; a member whose create
-/// op runs and FAILS propagates its error (the 15-03
-/// server-owns-the-policy stance: a refusing mounted server — paqfs on
-/// a read-only image — must error, never silently land the file in a
-/// shadowed member).  The donor's createdir gates members on MCREATE;
-/// r9 deliberately does not (15-03: creates flow through mounts with
-/// the server deciding — no current bind passes MCREATE, and gating
-/// here would refuse every boot-chain create through a mount).
-///
-/// `nomount` is namec's `#`-arm bit (see walk_one_union): a #-rooted
-/// parent never consults (the donor's discipline for device-attach
-/// roots; the pre-19-10 empty-path-key collision it guarded against is
-/// structurally gone under identity keying — see walk_one_union's note).
+/// Try union members in order, skipping only devices without a create op.
+/// A server refusal must propagate rather than create a shadowed file.
+/// Selection does not require MCREATE. `nomount` bypasses the chain.
 pub fn create_chan_union(
     c: &Chan,
     name: &[u8],

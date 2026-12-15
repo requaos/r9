@@ -3,7 +3,7 @@
 //!
 //! Everything raw-pointer lives here and ONLY here:
 //! - `Block::new_from_raw_parts` — the arena-edge raw→Block constructor
-//!   (aarch64/allocator.rs's static init calls it over the 4 MiB heap).
+//!   used for the static heap and additional extents.
 //! - `QuickFit::realloc` — the `unsafe fn` trait-edge surface (its
 //!   caller contract), with the byte copy homed here too.
 //! - `unsafe impl Sync for QuickFit` — the SyncUnsafeCell static's proof.
@@ -44,29 +44,19 @@ impl Block {
     /// to `core::slice::from_raw_parts`.
     ///
     /// # Safety
-    /// The caller must ensure that the pointer and length given
-    /// are appropriate for the construction of a new block.
+    /// `ptr` must be non-null. Before using the block as an arena, ensure
+    /// its `len` bytes are writable and exclusive to the allocator and
+    /// its clients for the lifetime of all derived allocations.
     pub const unsafe fn new_from_raw_parts(ptr: *mut u8, len: usize) -> Block {
-        // SAFETY: the caller contract (above) — ptr is non-null and names
-        // len bytes of the owned region (every call site is an arena or a
-        // host test buffer).
+        // SAFETY: the caller guarantees non-nullness; no memory is accessed here.
         let ptr = unsafe { NonNull::new_unchecked(ptr) };
         Block::from_nonnull(ptr, len)
     }
 }
 
-// SAFETY: QuickFit's internals are the index model's plain data — the lists,
-// the watermarks, the chunk count — and, since the heap grows (2026-11-29),
-// two kinds of memory it owns and reaches only through `&mut self`: each
-// extent's base as a `NonNull<u8>` (turned into the pointer malloc returns,
-// never dereferenced by QuickFit itself) and the side table's chunks as
-// `&'static mut [Slot; N]` (indexed only through the table's own `Index`,
-// under `&mut self`).  Nothing is read or written through `&self` except
-// plain data, and the only sharing path is GlobalQuickAlloc's IrqSpinLock,
-// which serializes every access across all cpus with IRQs masked (SMP-03).
-// (The impl lives here so port::allocator stays forbid(unsafe_code)-clean;
-// the SyncUnsafeCell<QuickFit> statics in the arch allocator.rs modules
-// need it.)
+// SAFETY: shared QuickFit access does not dereference the extent base
+// pointers or mutate the side table. GlobalQuickAlloc serializes mutable
+// access to the static allocator under its IRQ-masking heap lock.
 unsafe impl Sync for QuickFit {}
 
 /// Copy `n` live bytes from `src` to `dst` — the realloc byte move, homed
@@ -84,32 +74,14 @@ pub(crate) unsafe fn copy_live_bytes(src: *mut u8, dst: *mut u8, n: usize) {
 impl QuickFit {
     /// Attempts to reallocate the given block to a new size.
     ///
-    /// This has a small optimization for the most common case,
-    /// where a block is being realloc'd to grow as data is
-    /// accumulated: it's subtle, but if the original block was
-    /// allocated from one of the quick lists, and the new size
-    /// can be accommodated by the existing allocation, simply
-    /// return the existing block pointer.  Otherwise, allocate
-    /// a new block, copy, and free the old block.
-    ///
-    /// Note that the case of a reduction in size might result
-    /// in a new allocation.  This is because we rely on the
-    /// accuracy of the `Layout` to find the correct quicklist
-    /// to store the block onto on free.  If we reduced below
-    /// the size of the current block, we would lose the layout
-    /// information and potentially leak memory.  But this is
-    /// very uncommon.
-    ///
-    /// We make no effort to optimize the case of a `realloc` in
-    /// a `misc` block, as a) it is relatively uncommon to do so
-    /// and b) there may not be a buffer tag for such a block
-    /// yet (one isn't allocated until the block is freed), and
-    /// the implementation would need to be more complex as a
-    /// result.
+    /// Reuse the pointer if the adjusted new layout matches `layout`.
+    /// Otherwise even shrinking can require a fresh block: free uses the
+    /// layout to choose its list. Failure leaves the original block live.
     ///
     /// # Safety
-    /// Must be called with a valid block pointer, layout, and
-    /// size.
+    /// A non-null `block` must be a live, exclusively owned allocation
+    /// from this heap with the supplied layout. A null pointer requests
+    /// `malloc(layout)` instead, ignoring `new_size`.
     pub unsafe fn realloc(&mut self, block: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         if block.is_null() {
             return self.malloc(layout);
@@ -125,8 +97,7 @@ impl QuickFit {
         if !np.is_null() {
             // SAFETY: copy_live_bytes' contract — block names
             // layout.size() live bytes and np names new_size live bytes
-            // (np was just allocated; the copy precedes the free — the
-            // 05 copy-then-free order).
+            // (np is fresh and the copy precedes the free).
             unsafe {
                 copy_live_bytes(block, np, usize::min(layout.size(), new_size));
             }
@@ -156,8 +127,7 @@ unsafe impl alloc::alloc::Allocator for BumpAlloc {
     }
 
     unsafe fn deallocate(&self, _ptr: NonNull<u8>, _layout: Layout) {
-        // SAFETY: unreachable by the documented contract (bump allocators
-        // never free); the panic is the implementation.
+        // This allocator has no individual free operation.
         unimplemented!();
     }
 }
@@ -170,19 +140,8 @@ mod global {
     use alloc::alloc::{GlobalAlloc, Layout};
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    // 32 MiB (15-03's services-venue raise, measured): the 4 MiB
-    // era-sized for the 36 KB leg-1 image + a handful of procs; the
-    // services venue measured 0x3ff000/0x400000 exhausted mid-sweep
-    // (exec staging peaks of the 100-400 KB h* binaries + resident
-    // daemons + ~70 procs' residue — evidence/15-03's oom print).  The
-    // arena is .bss (NOBITS — no file weight, no runtime cost until
-    // carved); the per-proc exit-residue LEAK audit stays Phase 17's
-    // (the plan's RFMEM-OOM-leaks boundary), the raise only removes the
-    // artificial capacity ceiling.
-    // The live `#P/cc` gate opens the console port once per NDJSON request
-    // (r9-cc's responder reopens after each stream); give that venue 64 MiB
-    // so the M.8 two-VM gate never hits the 32 MiB ceiling mid-check.  The
-    // array remains .bss, below the 0x48000000 initrd window.
+    // The first extent lives in .bss. `#P/cc` reopens the console port
+    // per request, so dev_vport reserves twice the usual 32 MiB.
     const GLOBAL_HEAP_SIZE: usize = if cfg!(dev_vport) {
         64 * 1024 * 1024
     } else {
@@ -228,9 +187,8 @@ mod global {
     /// single-CPU `AtomicPtr::swap` trick it replaces panicked on a
     /// concurrent second-CPU allocation.  The `IrqSpinLock` at
     /// `LockRank::HeapAlloc` (80) serializes malloc/free/realloc/stats/
-    /// census across all cpus with IRQs masked; 80 sits above every lock
-    /// that may allocate while held and below only the never-allocating
-    /// NetIrq/Console ranks.  The static GlobalHeap is the first extent;
+    /// census across all CPUs with local IRQs masked. Locks above rank 80
+    /// must not allocate. The static GlobalHeap is the first extent;
     /// the heap grows by asking the extent supplier for more (`grow`,
     /// below) with this lock RELEASED and never from inside the page
     /// allocator's critical section — so no PageAlloc <-> HeapAlloc cycle
@@ -376,11 +334,9 @@ mod global {
         }
     }
 
-    // SAFETY: every trait method runs under with_allocator's exclusive,
-    // IRQ-masked borrow (the IrqSpinLock discipline, SMP-03);
-    // malloc/free/realloc's own contracts are their docs.  The trait's
-    // caller contract (valid layouts, owned blocks) is the Rust
-    // allocation protocol.
+    // SAFETY: `with_allocator` serializes QuickFit mutations. Growth calls
+    // the supplier outside the lock; the fallback copy uses only the
+    // caller's live allocation and its fresh, unpublished replacement.
     unsafe impl GlobalAlloc for GlobalQuickAlloc {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             let (p, low) = self.with_allocator(|quick| {

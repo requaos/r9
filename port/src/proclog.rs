@@ -17,7 +17,7 @@
 //! Nothing that grows with what a proc maps comes from the kernel heap.  A
 //! small proc's table is 16 home blocks with no overflow banks — two
 //! frames.  From 256 blocks on a table has the banks and doubles at 85% of
-//! its home capacity.  Measured on the host (2026-11-28, a record is one
+//! its home capacity. Measured on the host (a record is one
 //! 4 KiB page): a proc mapping 65,536 pages scattered over the user half
 //! holds 3.2 MiB of table where a radix tree held 458 MiB; a proc mapping
 //! 1 GiB contiguous holds 12.8 MiB where the tree held 2 MiB.  The one
@@ -28,7 +28,7 @@
 //! proc's own CPU; a syscall on any CPU that records pages in another
 //! process's log (`brk`, for an RFMEM sibling); the evictor on any CPU,
 //! which reads a record by address and removes it, under the process
-//! table's lock; and — for a shared segment's page map (plan 09-05b) —
+//! table's lock; and — for a shared segment's page map —
 //! every holder's CPU, placing a page's first appearance.  The rule the log
 //! keeps:
 //!
@@ -40,7 +40,7 @@
 //! - *An insert that finds room is lock-free; every structural step runs
 //!   under the lock.*  [`ProcLog::get_or_insert`] places a record on its
 //!   home block from any CPU, a reader ticket out — the way a shared
-//!   segment's page map takes a page's first appearance (plan 09-05b).  When
+//!   segment's page map takes a page's first appearance. When
 //!   the table must change, the steps run under the lock, as they do for
 //!   [`ProcLog::insert`], whose placement is under the lock as it always
 //!   was.  The next table is built before the lock is taken, since no frame
@@ -367,7 +367,7 @@ impl<R: Record, F: Frames, L: LogLock> ProcLog<R, F, L> {
 
     /// Number of home blocks in the current table (0 before the first insert).
     /// Safe to read under the consumer's structural lock (`L`, e.g. `PROC_TABLE`)
-    /// without re-acquiring it (plan 17-02 clock hand).
+    /// without re-acquiring it.
     pub fn block_count(&self) -> usize {
         let _reader = Reader::enter(&self.readers);
         self.table.blocks()
@@ -375,7 +375,7 @@ impl<R: Record, F: Frames, L: LogLock> ProcLog<R, F, L> {
 
     /// Visit every record in home block `block` while the caller ALREADY holds
     /// the consumer's structural lock `L` (`PROC_TABLE`), so no structural step
-    /// can race and `L::held` is NOT re-entered (plan 17-02 Pass A selection).
+    /// can race and `L::held` is not re-entered during Pass A selection.
     pub fn for_each_in_block_held(&self, block: usize, mut f: impl FnMut(R)) {
         let _reader = Reader::enter(&self.readers);
         self.table.walk_block_held(block, |key, value| f(R::from_words(key, value[1])));
@@ -953,7 +953,7 @@ mod tests {
         assert_eq!(outstanding(), before);
     }
 
-    /// Plan 09-05b: a page's record is placed once, and whoever comes
+    /// A page's record is placed once, and whoever comes
     /// second gets the record that is there — never a replacement.
     #[test]
     fn get_or_insert_places_a_page_once_and_answers_the_record_there() {

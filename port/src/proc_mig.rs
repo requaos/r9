@@ -1,13 +1,12 @@
-//! proc_mig — the portable `#p` migration core (ADR-008 Rev 2, Phase M.3).
+//! Portable `#p` migration core (ADR-008 Rev 2).
 //!
 //! [`ProcMigHooks`] is the one safe seam between this module and an
 //! architecture: the arch side arms PTE dirty tracking, parks the `RFMEM`
 //! thread group at a clean kernel boundary, runs the synchronous per-`Mm`
 //! SMP TLB shootdown, and lends the frozen register/stack image.  Nothing
-//! here touches a page table, an IPI or a raw `Ureg`, so the module carries
-//! the crate-wide `forbid(unsafe_code)` and stays architecture-independent.
+//! here touches a page table, an IPI or a raw `Ureg`.
 //!
-//! The streams are the Phase M.2 canonical records, byte for byte:
+//! Stream layout in `migration_wire` record order:
 //!
 //! * `/proc/<pid>/dirty` — [`DirtyMapHeader`] (`R9DIRTY1`),
 //!   [`DirtySegmentDesc`]`[segment_count]`, then 8-byte-padded
@@ -16,9 +15,9 @@
 //!   [`ProcSnapThread`] records, [`SnapFdRecord`]`[fd_count]`, then
 //!   [`NsMountEntry`] records.
 //!
-//! Both encoders fail closed on `PROC_SEC_PRIVATE | PROC_SEC_NOSWAP`
-//! (factotum's mandatory pair) before a byte is built; the snapshot encoder
-//! additionally refuses a process that is not frozen.
+//! Either `PROC_SEC_PRIVATE` or `PROC_SEC_NOSWAP` rejects both streams
+//! before encoding. A snapshot also requires a frozen process and unique
+//! thread slots, fd numbers and mount slots.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -249,8 +248,8 @@ pub struct ProcSnapData {
 /// The architecture-side migration seam.  Same dependency inversion as
 /// `devproc::ProcHooks`: `port/` holds no page-table or IPI knowledge.
 ///
-/// Every method MUST refuse a process whose `PROC_SEC_PRIVATE |
-/// PROC_SEC_NOSWAP` bits are set before touching page tables, and the
+/// Every method must refuse a process with either `PROC_SEC_PRIVATE` or
+/// `PROC_SEC_NOSWAP` before touching page tables, and the
 /// dirty harvest MUST NOT return until every CPU in the address space's
 /// `active_cpus_mask` acknowledged the synchronous TLB shootdown.
 pub trait ProcMigHooks: Sync {

@@ -1,13 +1,6 @@
-//! devssl — the `#D` secure-sockets-layer device (DESK-04, 19-04).  A
-//! semantics-level Rust port of 9k's `sys/src/9k/port/devssl.c` (1520
-//! lines, the donor of record).  Donor line cites below name the
-//! semantics being ported; this is not a literal translation (the
-//! project's D-06: port the donor, never the phrase).
+//! devssl — the `#D` device for the Plan 9 pushssl protocol.
 //!
-//! WHY this device: `pushssl` (libc/9sys/pushssl.c) HARD-CODES `#D` —
-//! the cpu session's encrypted arm (cpu.c p9auth client-side,
-//! srvp9auth server-side, D-15's encrypted default) speaks exactly
-//! this protocol: open `#D/ssl/clone`, read the decimal conv id, open
+//! `pushssl` opens `#D/ssl/clone`, reads the decimal conv id, opens
 //! `#D/ssl/N/data`, then ctl writes `fd N` / `secretin %s` /
 //! `secretout %s` / `alg %s` — IN THAT ORDER (the donor enforces
 //! fd-before-alg at devssl.c:1153).
@@ -16,48 +9,17 @@
 //! of mksecret-shaped 20-char uppercase-hex ASCII; the wire is the
 //! donor's "SSL format" framing (2-byte |0x80 header counting
 //! digest+payload, the digest prepended INSIDE the encrypted body,
-//! sha1 over secret‖message‖msgid) — ported as-is because drawterm's
-//! vendored kern/devssl.c runs the identical framing and a cleaner
-//! port breaks interop SILENTLY (auth succeeds, then every read
-//! garbles — 19-RESEARCH Pitfall 11; the framing is pinned by
-//! round-trip host pins, not restyled).
+//! sha1 over secret‖message‖msgid). The clear header and encrypted
+//! digest placement must match drawterm's framing.
 //!
-//! Scoping (the pushssl subset, recorded per the plan): the NOSPOOKS
-//! table reduced to `rc4_256` + `sha1` (what `cpu`'s ealgs default
-//! `rc4_256 sha1` exercises — rc4_40/rc4_128/DES and md4/md5 are out
-//! of measure); encalgs reads "rc4_256", hashalgs reads "sha1".
-//! rc4_256/sha1 is the era shape, PROTOCOL-blocked from stronger
-//! crypto per DESK-04's requirement text (T-19-08: accepted,
-//! documented; the hardening milestone owns the upgrade).
+//! `encalgs` advertises `rc4_256`; `hashalgs` advertises `sha1`.
 //!
-//! Structure (the devcap small-device skeleton): a `Lock`-held
-//! conv table (donor `dstate[Maxdstate]`, Maxdstate=512 — capacity
-//! only; drawterm's own 128 does not constrain the kernel side) +
-//! free-function attach/walk/open/read/write/stat/close.  The
-//! per-conv state rides `Arc<Conv>`: a brief-op `Lock<Dstate>` for
-//! the table/ctl-visible fields, plus TWO direction cells (donor
-//! `s->in.q` / `s->out.q`, 19-08's lock split — the donor-faithful
-//! direction separation that keeps a parked ssl READ from blocking
-//! ssl WRITES on the same conv: the -G session's 9P reader parks
-//! indefinitely in the in-direction while rc's prompt Twrites ride
-//! the out-direction).  The directions are `BusyCell`s, not MCS
-//! locks, because their guards SPAN the blocking wire IO (the
-//! donor holds in.q across ensure()): an MCS lock held across a
-//! park would spin-deadlock an IRQ-masked contender on ANY cpu
-//! (SMP-03: the holder parks mid-RPC while the contender spins,
-//! never to run) — a BusyCell contender
-//! parks ~1 tick and retries via devmnt's contention hook instead.
-//! The ctl path claims BOTH directions (the donor's in.ctlq+out.q),
-//! so algorithm changes are excluded while either direction runs.
-//! The underlying fd chan (`fd N` -> donor buftochan's fdtochan
-//! incref) arrives through the arch-registered fd-resolver hook —
-//! the devsrv set_resolve_hook idiom; the x86_64 boot wires
-//! `proc::current_fd_resolve` (ref_clone = Chan::dup, the open-ref
-//! shape whose conv-free close_chan balances).  The conv keeps TWO
-//! dups of it — one per direction — so the parked reader and an
-//! active writer hold SEPARATE chan handles (concurrent &mut on one
-//! Chan is impossible; the pipe/TCP state itself lives behind the
-//! device's own Arc locks).
+//! Each `Arc<Conv>` has a short-lived `Lock<Dstate>` plus a `BusyCell`
+//! and a separate Chan handle per direction. Only the direction guard
+//! spans blocking I/O: a parked reader must not stop a writer. Contenders
+//! use `devmnt::contention_park` before retrying. Control and secret writes
+//! claim input then output before locking shared state, so a direction can
+//! snapshot its algorithm parameters under the lock and use them after unlock.
 //!
 //! Qid scheme (donor devssl.c:86-101, verbatim): the enum
 //! Qtopdir=1..Qhashalgs=10, `QID(c,y) = (c<<5)|y`, `TYPE(x) =
@@ -557,14 +519,8 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
     }
 }
 
-/// dat.rs Chan::dup's bump (19-08): every value copy of an OPEN ssl
-/// data/ctl chan is a new open reference (devpipe's ref_open_end rule
-/// extended to #D).  Without it the io dup a 9P session holds
-/// (devmnt::fversion's ChanIo) does not keep the conversation alive —
-/// cpu -R's remoteside closes the ssl fd after mounting /mnt/term, the
-/// conv's refc hits zero, and the hung-up conversation kills every
-/// later rpc of the mounted session (the measured post-mount walk
-/// failures: /mnt/term/dev/cpunote + /mnt/term/dev/cons).
+/// Duplicating an open ctl, data or secret chan retains the conversation.
+/// A mounted 9P session's I/O handles can outlive the original ssl fd.
 pub(crate) fn ref_open(qid_path: u64) {
     if !matches!(typ_of(qid_path), QCTL | QDATA | QSECRETIN | QSECRETOUT) {
         return;
@@ -643,8 +599,7 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
             let arc = conv_arc(conv)?;
             // The donor's in-direction (qlock(&s->in.q)): ownership
             // spans the blocking ensure() reads — a concurrent WRITE
-            // on the same conv proceeds on ITS direction (19-08's
-            // deadlock fix; the BusyCell never spins a contender).
+            // on the same conversation can still claim the output direction.
             let mut dir = claim_in(&arc)?;
             let p = {
                 let node = LockNode::new();
@@ -782,7 +737,7 @@ fn sslbread(dir: &mut InDir, p: &AlgParams) -> Result<()> {
 /// encrypted body (the header stays clear — drawterm's vendored arm
 /// runs the identical bytes).  Runs under OUT-direction ownership
 /// with the claim-time snapshot `p` — a parked ssl read on the same
-/// conv never blocks this (19-08's direction split).
+/// conv does not hold the output direction.
 fn sslput_record(dir: &mut OutDir, p: &AlgParams, chunk: &[u8]) -> Result<()> {
     let diglen = p.diglen as usize;
     let l2 = chunk.len() as u32 + p.diglen as u32;
@@ -903,7 +858,7 @@ fn ctl_write(d: &mut Dstate, indir: &mut InDir, outdir: &mut OutDir, buf: &[u8])
         // device's own files refused (donor's "cannot ssl encrypt
         // devssl files" — the recursion guard).  The conv keeps TWO
         // dups — one per direction — so a parked read and an active
-        // write hold separate Chan handles (19-08's split); any
+        // write hold separate Chan handles; any
         // previous pair is released first (the donor's incref/decref
         // balance, which the single-store replace used to skip).
         let Some(p) = p else { return Err("bad arg in system call") };

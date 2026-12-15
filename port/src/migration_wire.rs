@@ -1,6 +1,6 @@
 //! migration_wire — the canonical, zero-`unsafe` codecs for the
 //! `EXT_OBINARY` migration payloads and the `Treclaim`/`Rreclaim` live-swap
-//! batch bodies (ADR-008 Rev 2, Phase M.2).
+//! batch bodies (ADR-008 Rev 2).
 //!
 //! Every record is a fixed little-endian byte layout written and read field by
 //! field with `to_le_bytes`/`from_le_bytes`; no wire byte is a memory image of
@@ -35,8 +35,7 @@ pub const R9_RRECLAIM_MAGIC: [u8; 8] = *b"R9RRCLM1";
 
 pub const MIG_WIRE_VERSION: u16 = 1;
 
-/// Symmetric architecture identifiers (riscv64 is excluded during the parity
-/// freeze).
+/// Architecture identifiers defined by this wire version.
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum MigArch {

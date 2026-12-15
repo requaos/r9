@@ -1,6 +1,6 @@
 //! msg — the base 9P2000 message body codecs (WIRE-06, D-28, P4).
 //!
-//! The base bodies are the 9P2000 bodies unchanged (`Harvey` `convS2M`), so
+//! The base bodies use the 9P2000 `convS2M` layout, so
 //! the `fid[4]` in a body is the client-scoped fid number; the server-issued
 //! handle travels in the envelope header (P4).  Every multi-byte field is
 //! little-endian.  Strings are a 16-bit little-endian byte length followed by
@@ -10,8 +10,8 @@
 //! every error is a static `"chan: ..."` string and no wire length is trusted
 //! (T-04-14).
 //!
-//! The new pairs 130 to 139 are encode and decode only: their semantics are
-//! Phase 6 and nothing here may imply they work.  The three data messages
+//! This module handles body layout, leaving dispatch to the endpoints.
+//! The three data messages
 //! (`Twrite`, `Rread`, `Rstream`) carry the D-09 two-part body: a parameter
 //! block, then file data padded with zeros to a whole number of
 //! [`PAGE_LEN`](super::PAGE_LEN)-byte pages, with the true length in the
@@ -47,9 +47,7 @@ pub const STREAM_FIN: u16 = 0x10;
 
 /// One 9P message body, in the `fcall.h` field order.
 ///
-/// `Qid` is `crate::dat::Qid`; equality is implemented by hand because that
-/// type predates this module and does not derive `PartialEq` (`dat.rs` is
-/// read-only to this plan).
+/// Qids use [`crate::dat::Qid`].
 #[derive(Clone, Debug)]
 pub enum Msg {
     // ---- base 9P2000 set, 100 to 127 (D-28) ------------------------------
@@ -149,8 +147,7 @@ pub enum Msg {
 
     // ---- new pairs 130 to 139 (WIRE-06; RFC section 6.2, P3) -------------
     //
-    // These are encode and decode only: their semantics are Phase 6 and
-    // nothing here may imply they work.  The leading `size[4] type tag[2]` is
+    // The leading `size[4] type tag[2]` is
     // the envelope's; a `fid_handle[8]` field stays in the body as written.
     Tcompound {
         num_ops: u16,
@@ -502,8 +499,7 @@ pub struct DataLayout {
 /// non-data opcode (D-09, P5).
 ///
 /// The transport uses this to place the keystream (parameters from block
-/// counter 0, page `i` from `1 + 64 * i`); Phase 5 uses it to split control
-/// bytes from whole pages.
+/// counter 0, page `i` from `1 + 64 * i`).
 pub fn data_layout(typ: u8, body: &[u8]) -> Option<DataLayout> {
     let params_len = match typ {
         wire::TWRITE => 16,

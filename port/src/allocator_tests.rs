@@ -201,7 +201,7 @@ fn the_side_table_grows_in_chunks_carved_from_the_tail() {
     for i in 0..5000u32 {
         let p = qf.malloc(layout);
         assert!(!p.is_null(), "block {i}");
-        // SAFETY: p is a non-null 64-byte block, so a u32 write at its base is in bounds.
+        // SAFETY: the live 64-byte allocation is 64-byte aligned, sufficient for u32.
         unsafe { p.cast::<u32>().write(i) };
         ptrs.push(p);
     }
@@ -220,7 +220,7 @@ fn the_side_table_grows_in_chunks_carved_from_the_tail() {
     }
     let mut seen = [false; 5000];
     for p in &back {
-        // SAFETY: p is a non-null 64-byte block, so a u32 read at its base is in bounds.
+        // SAFETY: these aligned blocks retain the initialized u32 tags across pooling.
         let i = unsafe { p.cast::<u32>().read() };
         assert!(i < 5000 && !seen[i as usize], "each pooled block once, its contents kept");
         seen[i as usize] = true;
@@ -295,7 +295,8 @@ fn an_added_extent_serves_what_the_first_cannot_and_frees_find_it() {
     assert!(!qf.add_extent(unsafe { Block::new_from_raw_parts(second.as_mut_ptr(), crate::allocator::EXTENT_SPACE + 8) }));
     let mut more = alloc::vec![0u8; 64 * 1024];
     for _ in 0..crate::allocator::MAX_EXTENTS - 2 {
-        // SAFETY: more's Vec owns its pointer for more.len() bytes through the loop.
+        // SAFETY: this capacity test records the same non-null base repeatedly
+        // but never allocates from or dereferences the overlapping extents.
         assert!(qf.add_extent(unsafe { Block::new_from_raw_parts(more.as_mut_ptr(), more.len()) }));
     }
     assert!(!qf.can_grow());
@@ -378,7 +379,7 @@ fn realloc_growth_stress_preserves_contents() {
     }
 }
 
-/// 17-02 (the churn gate's measured finding): sustained fork+exec-style
+/// Sustained fork+exec-style
 /// allocation ladders — a Vec<Record>'s doubling rungs plus per-page
 /// read temps, all freed by iteration end — must reach a steady pool,
 /// not strand one rung per class per iteration.  The kernel gate

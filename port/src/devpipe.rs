@@ -22,7 +22,7 @@
 //! `wake_pending` with Release) BEFORE inserting its pid into the waiter
 //! list, then drops the lock and calls `block()` — any concurrent
 //! `wake(pid)` from the other CPU that runs after the insertion sets
-//! `wake_pending`, and the arch `block()` (plans 05-10/05-12) consumes
+//! `wake_pending`, and the arch `block()` consumes
 //! that flag and returns immediately instead of parking.  Register-under-
 //! lock alone could lose a wake the moment a second CPU scheduled (the
 //! waker no longer waits for our block() swtch); prepare_block closes
@@ -35,10 +35,8 @@
 //! Chan::dup of an open pipe chan bumps (dat.rs documents the rule),
 //! namec::close_chan decrements.
 //!
-//! Overflow: a write the 4 KiB queue has no room for BLOCKS until a
-//! reader drains (19-08) and then lands whole; a write larger than the
-//! queue itself lands in pieces as room appears (`write`, 2026-11-28).
-//! Nothing is ever dropped or refused for its size.
+//! Writes fill available space in the 4 KiB queue and park only when it
+//! is full. Even a smaller write can span multiple lock acquisitions.
 //!
 //! The dat.rs `Dev` trait is NOT implemented here (its skeleton is
 //! non-constructible — see devroot.rs's header); attach/walk/open/read/
@@ -89,13 +87,7 @@ pub struct PipeQueue {
     closed: bool,
     /// Pids blocked reading this queue (woken by write/close).
     waiters: Vec<u64>,
-    /// Pids blocked WRITING this queue (the queue is full — 19-08's
-    /// blocking-write fix; woken by reads that drain and by the close
-    /// paths).  The donor's qwrite BLOCKS on a full queue; the
-    /// error-on-full shape killed the root paqfs under the tag-mux
-    /// (concurrent client rpcs let server replies pile up while their
-    /// owners park between polls — measured: `paqfs: mount write' ->
-    /// the whole root died).
+    /// Writers waiting for space, woken by a draining read or close.
     wwaiters: Vec<u64>,
 }
 
@@ -120,7 +112,7 @@ pub struct Pipe {
     q: [PipeQueue; 2],
     qref: [usize; 2],
     id: u64,
-    /// The 9P session negotiated on each END's wire (19-08: the donor's
+    /// The 9P session negotiated on each end's wire (the donor's
     /// srvopen hands out the SAME chan object, so the session its mount
     /// negotiated (c->mux) survives on the registry chan and every later
     /// open+mount REUSES it.  r9's devsrv::open returns a value dup, so
@@ -134,7 +126,7 @@ pub struct Pipe {
     /// re-mount (the first /srv-open-based double mount the tree ever
     /// ran).
     ///
-    /// HELD WEAKLY (plan 13-01's deferred item 6): the slot finds a
+    /// Held weakly: the slot finds a
     /// session, it never keeps one.  The session holds two dups of this
     /// pipe's end, so a strong slot was a circle — the pipe, the session,
     /// the end's dups, the pipe — that no unmount or close ever broke,
@@ -175,7 +167,7 @@ fn hooks() -> Result<PipeHooks> {
     if let Some(h) = *HOOKS.lock(&node) {
         return Ok(h);
     }
-    // Plan 17-02 (MEM-20, D-16): pipes take their block/wake hooks from the
+    // Pipes take their block/wake hooks from the
     // unified kproc registry when no standalone devpipe hook was installed.
     crate::kproc::hooks()
         .map(|k| PipeHooks {
@@ -245,7 +237,7 @@ pub(crate) fn ref_open_end(pipe: &Arc<Lock<Pipe>>, qid_path: u64) {
     pipe.lock(&node).qref[side] += 1;
 }
 
-/// The end-tag consult (19-08): the session a previous mount negotiated
+/// The session a previous mount negotiated
 /// on THIS pipe end's wire, if it still lives — devmnt::fversion's reuse
 /// probe, and cunmount's way of naming a mount by its service's file
 /// (devmnt::session_of).  A session nothing holds any more is not one.
@@ -262,7 +254,7 @@ pub(crate) fn shared_mnt_session(
     pipe.lock(&node).mnt_session[side].as_ref().and_then(alloc::sync::Weak::upgrade)
 }
 
-/// The end-tag store (19-08): remember the session so every later dup
+/// Remember the session so every later dup
 /// of this end (a fresh devsrv::open) reuses it instead of negotiating
 /// a colliding second session over the same wire.
 pub(crate) fn set_shared_mnt_session(
@@ -408,8 +400,7 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
                 for (i, b) in q.buf.drain(..n).enumerate() {
                     buf[i] = b;
                 }
-                // The drain made room: wake parked writers (19-08's
-                // blocking write — the donor's writer wakeup).
+                // The drain made room for parked writers.
                 let wwriters = core::mem::take(&mut q.wwaiters);
                 drop(g);
                 if !wwriters.is_empty() {
@@ -450,21 +441,9 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
 }
 
 /// Write to a pipe end (donor pipewrite: end i writes q[1-i]).
-/// BLOCKS while the queue lacks room (the donor's qwrite; 19-08: the
-/// old error-on-full killed the root paqfs under the tag-mux's
-/// concurrent rpcs).  A write no larger than the queue lands whole: it
-/// either fits at once or parks until a reader has drained room for
-/// all of it.  A write LARGER than the queue lands in pieces, each as
-/// big as the room a reader leaves, and the call returns once the last
-/// piece is in — until 2026-11-28 such a write parked for good: the
-/// whole-fit test could never pass for it, the reader waited for bytes
-/// that never landed, and the pair was dead (`hsort` flushes 8 KiB
-/// stdio blocks into a 4 KiB pipe, so `hseq | hsort | cat` stopped for
-/// good past 4 KiB of output; measured on x86_64).  Errors when the
-/// read side is fully closed; a write cut short after pieces landed
-/// reports what landed, never an error that hides it.  Wakes blocked
-/// readers after the bytes land; the read path wakes parked writers as
-/// it drains.
+/// Enqueue as much as fits, unlock and wake readers after each piece.
+/// A full queue parks the writer. If the peer closes or a note interrupts
+/// the wait after progress, report the number of bytes already queued.
 pub fn write(c: &mut Chan, buf: &[u8], _offset: u64) -> Result<u64> {
     if c.qid.typ == QTDIR {
         return Err("devpipe: write of a directory");
@@ -560,7 +539,7 @@ pub fn close(c: &Chan) {
             // qhangup(q[1-side]): the peer's readers drain then EOF;
             // its parked WRITERS (full-queue parks) must also wake —
             // the draining EOF frees room and the close paths below
-            // settle their fate (19-08's blocking write).
+            // settle their fate.
             let peer = &mut g.q[1 - side];
             peer.hungup = true;
             wake.append(&mut peer.waiters);
