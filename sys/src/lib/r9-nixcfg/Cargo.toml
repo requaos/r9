@@ -12,6 +12,7 @@ license = "MIT OR Apache-2.0"
 [workspace]
 
 [dependencies]
+r9-desktop-config = { path = "../r9-desktop-config" }
 rnix = { version = "0.11", default-features = false }
 rowan = { version = "0.15", default-features = false }
 # `pure` keeps BLAKE3 on its portable Rust intrinsics path: no C or assembly

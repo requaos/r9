@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+pub use r9_desktop_config;
+
 pub mod emit;
 pub mod error;
 pub mod eval;

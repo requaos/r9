@@ -351,6 +351,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "r9-desktop-config"
+version = "0.1.0"
+
+[[package]]
 name = "r9-draw"
 version = "0.1.0"
 
@@ -368,6 +372,7 @@ name = "r9-nixcfg"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "r9-desktop-config",
  "rnix",
  "rowan",
 ]

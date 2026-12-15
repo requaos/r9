@@ -696,6 +696,7 @@ pub struct DesktopRole {
     pub local_workspaces: u32,
     pub auto_launch: Vec<String>,
     pub export_remote_rio: bool,
+    pub settings: r9_desktop_config::DesktopSettings,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -939,6 +940,7 @@ impl NodeSpec {
                 "exportRemoteRio",
             )?
             .unwrap_or(false),
+            settings: r9_desktop_config::DesktopSettings::default(),
         };
 
         let gpu_map = get_submap(&services, "gpu")?;
