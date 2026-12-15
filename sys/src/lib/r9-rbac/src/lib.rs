@@ -43,6 +43,50 @@ pub const ANON_UID: u32 = 0xFFFF_FFFF;
 /// The reserved synthetic role carrying Tier-0 anonymous scope grants.
 pub const ANON_ROLE_ID: u16 = 0xFFFF;
 
+/// Normalizes a filesystem or `svc://` scope path to canonical form.
+pub fn normalize_scope_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("svc://") {
+        let (host, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in tail.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    let _ = stack.pop();
+                }
+                other => stack.push(other),
+            }
+        }
+        let mut out = String::from("svc://");
+        out.push_str(host);
+        for seg in stack {
+            out.push('/');
+            out.push_str(seg);
+        }
+        return out;
+    }
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in trimmed.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                let _ = stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        return String::from("/");
+    }
+    let mut out = String::new();
+    for seg in stack {
+        out.push('/');
+        out.push_str(seg);
+    }
+    out
+}
+
 /// Derives the local UID for a federated `roads` principal.
 ///
 /// Native-domain UIDs stay below `0x8000_0000`; a non-zero provider slot is
@@ -54,7 +98,7 @@ pub fn derive_federated_local_uid(
     roads_uid: u32,
 ) -> u32 {
     if provider_slot == 0 {
-        return roads_uid & 0x7FFF_FFFE;
+        return roads_uid & 0x7FFF_FFFF;
     }
     let mut key = [0u8; 32];
     key[0..16].copy_from_slice(domain_hash);
@@ -314,7 +358,29 @@ impl DecodedPolicy {
     }
 
     pub fn scope_by_path(&self, path: &str) -> Option<&ScopeRecord> {
-        self.scopes.iter().find(|s| s.canon_path == path)
+        let norm = normalize_scope_path(path);
+        if norm.starts_with("svc://") {
+            return self
+                .scopes
+                .iter()
+                .filter(|s| {
+                    s.canon_path.starts_with("svc://")
+                        && (s.canon_path == norm
+                            || (norm.starts_with(&s.canon_path)
+                                && norm.as_bytes().get(s.canon_path.len()) == Some(&b'/')))
+                })
+                .max_by_key(|s| s.canon_path.len());
+        }
+        self.scopes
+            .iter()
+            .filter(|s| {
+                !s.canon_path.starts_with("svc://")
+                    && (s.canon_path == "/"
+                        || s.canon_path == norm
+                        || (norm.starts_with(&s.canon_path)
+                            && norm.as_bytes().get(s.canon_path.len()) == Some(&b'/')))
+            })
+            .max_by_key(|s| s.canon_path.len())
     }
 
     pub fn principal(&self, slot: u16, uid: u32) -> Option<&PrincipalRecord> {
@@ -345,30 +411,56 @@ impl DecodedPolicy {
         }
         let provider = self.provider(provider_slot)?;
         let principal = self.principal(provider_slot, principal_uid);
+        let mapped_local_uid = principal.map_or_else(
+            || derive_federated_local_uid(&self.header.domain_hash, provider_slot, principal_uid),
+            |p| p.mapped_local_uid,
+        );
+        if !provider.enabled {
+            return Some(ResolvedPrincipalCtx::new(
+                self.header.policy_seq,
+                provider_slot,
+                principal_uid,
+                mapped_local_uid,
+                0,
+                PermMask::EMPTY,
+                Vec::new(),
+                Vec::new(),
+            ));
+        }
+
+        let has_pinned_roles = principal.is_some_and(|p| {
+            p.flags & (PRIN_FLAG_HAS_EXPLICIT_ROLES | PRIN_FLAG_HAS_DROP_ROLES) != 0
+        });
+        let has_dropped_roles = principal.is_some_and(|p| p.flags & PRIN_FLAG_HAS_DROP_ROLES != 0);
+        let effective_claims = claim_bits & provider.allowed_groups64_ceiling;
 
         let mut roles: BTreeSet<u16> = BTreeSet::new();
-        roles.extend(provider.default_roles.iter().copied());
-        for claim in &self.claim_maps {
-            if claim.provider_slot == provider_slot
-                && claim.required_mask != 0
-                && (claim_bits & claim.required_mask) == claim.required_mask
-            {
-                roles.insert(claim.role_id);
+        if !has_pinned_roles {
+            roles.extend(provider.default_roles.iter().copied());
+        }
+        if !has_dropped_roles {
+            for claim in &self.claim_maps {
+                if claim.provider_slot == provider_slot
+                    && claim.required_mask != 0
+                    && (effective_claims & claim.required_mask) == claim.required_mask
+                {
+                    roles.insert(claim.role_id);
+                }
             }
         }
         if let Some(p) = principal {
             roles.extend(p.active_roles.iter().copied());
         }
 
-        let ceiling =
-            if provider.enabled { provider.allowed_perm_ceiling } else { PermMask::EMPTY };
+        let ceiling = provider.allowed_perm_ceiling;
         let overrides = principal.map_or_else(Vec::new, |p| p.overrides.clone());
-        let projected_groups64 = principal.map_or(0, |p| p.projected_groups64);
+        let projected_groups64 =
+            principal.map_or(0, |p| p.projected_groups64 & provider.allowed_groups64_ceiling);
         Some(ResolvedPrincipalCtx::new(
             self.header.policy_seq,
             provider_slot,
             principal_uid,
-            principal.map_or(principal_uid, |p| p.mapped_local_uid),
+            mapped_local_uid,
             projected_groups64,
             ceiling,
             roles.into_iter().collect(),
@@ -411,12 +503,15 @@ impl DecodedPolicy {
             }
         }
         let mut net = allow.difference(guard);
+        let mut ov_allow = PermMask::EMPTY;
+        let mut ov_deny = PermMask::EMPTY;
         for ov in overrides {
             if ov.scope_id == scope_id {
-                net = net.union(ov.allow).difference(ov.deny);
-                break;
+                ov_allow = ov_allow.union(ov.allow);
+                ov_deny = ov_deny.union(ov.deny);
             }
         }
+        net = net.union(ov_allow).difference(ov_deny);
         net.intersect(ceiling)
     }
 
@@ -515,12 +610,15 @@ impl ResolvedPrincipalCtx {
             }
         }
         let mut net = allow.difference(guard);
+        let mut ov_allow = PermMask::EMPTY;
+        let mut ov_deny = PermMask::EMPTY;
         for ov in &self.overrides {
             if ov.scope_id == scope_id {
-                net = net.union(ov.allow).difference(ov.deny);
-                break;
+                ov_allow = ov_allow.union(ov.allow);
+                ov_deny = ov_deny.union(ov.deny);
             }
         }
+        net = net.union(ov_allow).difference(ov_deny);
         net.intersect(self.perm_ceiling)
     }
 }
@@ -544,11 +642,24 @@ impl<'a> PolicyScopeIndex<'a> {
 
 impl ScopeIndex for PolicyScopeIndex<'_> {
     fn advance_scope(&self, parent_scope_id: u16, segment: &[u8]) -> Option<u16> {
+        if segment.contains(&b'/') {
+            let mut cur = parent_scope_id;
+            for part in segment.split(|&b| b == b'/') {
+                cur = self.advance_scope(cur, part).unwrap_or(cur);
+            }
+            return Some(cur);
+        }
+        if segment.is_empty() || segment == b"." {
+            return Some(parent_scope_id);
+        }
+        if segment == b".." {
+            return self.policy.scopes.get(parent_scope_id as usize).map(|s| s.parent_scope_id);
+        }
         self.policy.scopes.iter().find_map(|scope| {
             if scope.scope_id == 0 || scope.parent_scope_id != parent_scope_id {
                 return None;
             }
-            let leaf = scope.canon_path.rsplit('/').next().unwrap_or("");
+            let leaf = scope.canon_path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
             (leaf.as_bytes() == segment).then_some(scope.scope_id)
         })
     }
@@ -666,23 +777,27 @@ pub fn lease_clients_to_revoke(
     holders: &[LeaseHolder],
 ) -> Vec<u64> {
     let mut out = BTreeSet::new();
+    let old_idx = PolicyScopeIndex::new(old);
+    let new_idx = PolicyScopeIndex::new(new);
     for holder in holders {
-        let Some(old_ctx) = old.resolve_principal(holder.provider_slot, holder.principal_uid, 0)
-        else {
-            continue;
-        };
-        let old_perm = old_ctx.evaluate_scope(&PolicyScopeIndex::new(old), scope_id);
-        if !old_perm.contains(holder.mode.needed_perms()) {
-            continue;
-        }
-        let Some(new_ctx) = new.resolve_principal(holder.provider_slot, holder.principal_uid, 0)
-        else {
-            out.insert(holder.client_id);
-            continue;
-        };
-        let new_perm = new_ctx.evaluate_scope(&PolicyScopeIndex::new(new), scope_id);
-        if !new_perm.contains(holder.mode.needed_perms()) {
-            out.insert(holder.client_id);
+        let needed = holder.mode.needed_perms();
+        let probes: &[u64] = if holder.provider_slot == 0 { &[0] } else { &[0, u64::MAX] };
+        for &claims in probes {
+            let Some(old_ctx) =
+                old.resolve_principal(holder.provider_slot, holder.principal_uid, claims)
+            else {
+                continue;
+            };
+            if !old_ctx.evaluate_scope(&old_idx, scope_id).contains(needed) {
+                continue;
+            }
+            let still_ok = new
+                .resolve_principal(holder.provider_slot, holder.principal_uid, claims)
+                .is_some_and(|new_ctx| new_ctx.evaluate_scope(&new_idx, scope_id).contains(needed));
+            if !still_ok {
+                out.insert(holder.client_id);
+                break;
+            }
         }
     }
     out.into_iter().collect()
@@ -801,6 +916,9 @@ pub fn encode_signed_policy<S: crypto::cert::Ed25519Signer>(
 
     let mut scopes: Vec<&ScopeRecord> = tables.scopes.iter().collect();
     scopes.sort_by_key(|s| s.scope_id);
+    if scopes.windows(2).any(|w| w[0].scope_id == w[1].scope_id) {
+        return Err(SerializeError::DuplicateSectionKey);
+    }
     let mut sec_scopes = Vec::with_capacity(scopes.len() * SCOPE_REC_LEN);
     for scope in scopes {
         if scope.path_hash64 == 0 && scope.canon_path.is_empty() {
@@ -865,7 +983,12 @@ pub fn encode_signed_policy<S: crypto::cert::Ed25519Signer>(
         for &role in &principal.active_roles {
             arena.extend_from_slice(&role.to_le_bytes());
         }
-        for ov in &principal.overrides {
+        let mut sorted_overrides: Vec<UserScopeOverride> = principal.overrides.clone();
+        sorted_overrides.sort_by_key(|ov| ov.scope_id);
+        if sorted_overrides.windows(2).any(|w| w[0].scope_id == w[1].scope_id) {
+            return Err(SerializeError::DuplicateSectionKey);
+        }
+        for ov in &sorted_overrides {
             if ov.allow.has_reserved_bits() || ov.deny.has_reserved_bits() {
                 return Err(SerializeError::ReservedBitsSet);
             }
@@ -1071,13 +1194,15 @@ pub fn decode_and_verify<V: Ed25519Verifier>(
     }
 
     let mut scopes = Vec::with_capacity(scope_count as usize);
+    let mut seen_scope_paths: BTreeSet<String> = BTreeSet::new();
     for (index, chunk) in raw[s2_off..s3_off].chunks_exact(SCOPE_REC_LEN).enumerate() {
         let scope_id = le16(&chunk[10..12]);
         if scope_id as usize != index {
             return Err(RbacError::InvalidRecord);
         }
         let parent_scope_id = le16(&chunk[8..10]);
-        if parent_scope_id as usize > index {
+        if (index == 0 && parent_scope_id != 0) || (index > 0 && parent_scope_id as usize >= index)
+        {
             return Err(RbacError::InvalidRecord);
         }
         let scope_mode = ScopeMode::from_u8(chunk[12]).ok_or(RbacError::ReservedBitsSet)?;
@@ -1087,6 +1212,12 @@ pub fn decode_and_verify<V: Ed25519Verifier>(
         let path_slice = arena.get(path_off..path_end).ok_or(RbacError::SectionOutOfBounds)?;
         let canon_path =
             core::str::from_utf8(path_slice).map_err(|_| RbacError::InvalidRecord)?.to_owned();
+        if canon_path.is_empty()
+            || canon_path != normalize_scope_path(&canon_path)
+            || !seen_scope_paths.insert(canon_path.clone())
+        {
+            return Err(RbacError::InvalidRecord);
+        }
         scopes.push(ScopeRecord {
             scope_id,
             parent_scope_id,
@@ -1139,13 +1270,18 @@ pub fn decode_and_verify<V: Ed25519Verifier>(
         let ov_slice = arena.get(roles_end..ov_end).ok_or(RbacError::SectionOutOfBounds)?;
         let active_roles = role_slice.chunks_exact(2).map(le16).collect::<Vec<_>>();
         let mut overrides = Vec::with_capacity(overrides_len);
+        let mut seen_ov_scopes: BTreeSet<u16> = BTreeSet::new();
         for ob in ov_slice.chunks_exact(USER_OVERRIDE_REC_LEN) {
+            let scope_id = le16(&ob[0..2]);
+            if !seen_ov_scopes.insert(scope_id) {
+                return Err(RbacError::InvalidRecord);
+            }
             let allow = PermMask(le16(&ob[2..4]));
             let deny = PermMask(le16(&ob[4..6]));
             if allow.has_reserved_bits() || deny.has_reserved_bits() {
                 return Err(RbacError::ReservedBitsSet);
             }
-            overrides.push(UserScopeOverride { scope_id: le16(&ob[0..2]), allow, deny });
+            overrides.push(UserScopeOverride { scope_id, allow, deny });
         }
         principals.push(PrincipalRecord {
             provider_slot: le16(&chunk[0..2]),
@@ -1447,5 +1583,226 @@ mod tests {
         assert_eq!(resolve_child_scope_on_walk(&idx, 1, b"frozen-gds"), 2);
         assert!(stateless_cap_epoch_current(&policy, 2, 4));
         assert!(!stateless_cap_epoch_current(&policy, 2, 3));
+    }
+
+    #[test]
+    fn walk_dotdot_and_attach_normalization_cannot_bypass_scopes() {
+        let mut tables = empty_tables();
+        tables.scopes.push(ScopeRecord {
+            scope_id: 1,
+            parent_scope_id: 0,
+            canon_path: "/pub".to_owned(),
+            path_hash64: 2,
+            scope_mode: ScopeMode::ExplicitAcl,
+            stateless_epoch: 1,
+            flags: 0,
+        });
+        tables.scopes.push(ScopeRecord {
+            scope_id: 2,
+            parent_scope_id: 0,
+            canon_path: "/secret".to_owned(),
+            path_hash64: 3,
+            scope_mode: ScopeMode::ExplicitAcl,
+            stateless_epoch: 1,
+            flags: 0,
+        });
+        tables.scope_role_rules = alloc::vec![
+            ScopeRuleEntry {
+                scope_id: 0,
+                role_id: 0,
+                allow: PermMask::WALK,
+                guard_deny: PermMask::EMPTY,
+            },
+            ScopeRuleEntry {
+                scope_id: 1,
+                role_id: 0,
+                allow: PermMask::WALK.union(PermMask::READ),
+                guard_deny: PermMask::EMPTY,
+            },
+            ScopeRuleEntry {
+                scope_id: 2,
+                role_id: 0,
+                allow: PermMask::EMPTY,
+                guard_deny: PermMask::WALK.union(PermMask::READ),
+            },
+        ];
+        let policy = sign_and_decode(&tables);
+        let idx = PolicyScopeIndex::new(&policy);
+
+        let pub_scope = resolve_child_scope_on_walk(&idx, 0, b"pub");
+        assert_eq!(pub_scope, 1);
+        let back_to_root = resolve_child_scope_on_walk(&idx, pub_scope, b"..");
+        assert_eq!(back_to_root, 0, "walking '..' from /pub must step back to /");
+        let into_secret = resolve_child_scope_on_walk(&idx, back_to_root, b"secret");
+        assert_eq!(into_secret, 2, "walking /pub/../secret must land in /secret scope");
+        assert_eq!(resolve_child_scope_on_walk(&idx, 1, b"."), 1);
+        assert_eq!(resolve_child_scope_on_walk(&idx, 0, b"pub/../secret"), 2);
+
+        assert_eq!(policy.scope_by_path("/secret/").map(|s| s.scope_id), Some(2));
+        assert_eq!(policy.scope_by_path("//secret").map(|s| s.scope_id), Some(2));
+        assert_eq!(policy.scope_by_path("/pub/../secret").map(|s| s.scope_id), Some(2));
+        assert_eq!(policy.scope_by_path("/secret/subdir/file").map(|s| s.scope_id), Some(2));
+    }
+
+    #[test]
+    fn native_odd_uids_do_not_collide_and_transient_federated_uids_stay_partitioned() {
+        let domain = crypto::cert::hash_auth_domain("acme.r9");
+        assert_eq!(derive_federated_local_uid(&domain, 0, 1), 1);
+        assert_eq!(derive_federated_local_uid(&domain, 0, 1001), 1001);
+        assert_eq!(derive_federated_local_uid(&domain, 0, 1003), 1003);
+        assert_ne!(
+            derive_federated_local_uid(&domain, 0, 1001),
+            derive_federated_local_uid(&domain, 0, 1000)
+        );
+
+        let mut tables = empty_tables();
+        tables.providers.push(ProviderRecord {
+            provider_slot: 1,
+            enabled: true,
+            crl_fail_closed: true,
+            provider_domain_hash: crypto::cert::hash_auth_domain("partner.r9"),
+            allowed_groups64_ceiling: 0x01,
+            allowed_perm_ceiling: PermMask::WALK.union(PermMask::READ),
+            default_roles: alloc::vec![0],
+            max_crl_staleness_sec: 300,
+        });
+        let policy = sign_and_decode(&tables);
+        let transient = policy.resolve_principal(1, 1001, 0).expect("transient federated");
+        assert_ne!(transient.mapped_local_uid & FEDERATED_UID_HIGH_BIT, 0);
+        assert_ne!(transient.mapped_local_uid, ANON_UID);
+        assert_ne!(transient.mapped_local_uid, 1001);
+    }
+
+    #[test]
+    fn dropped_default_roles_claim_ceiling_disabled_provider_and_claim_leases_enforce() {
+        let mut tables = empty_tables();
+        tables.providers.push(ProviderRecord {
+            provider_slot: 1,
+            enabled: true,
+            crl_fail_closed: true,
+            provider_domain_hash: crypto::cert::hash_auth_domain("partner.r9"),
+            allowed_groups64_ceiling: 0x01,
+            allowed_perm_ceiling: PermMask::ALL_V1,
+            default_roles: alloc::vec![0],
+            max_crl_staleness_sec: 300,
+        });
+        tables.claim_maps = alloc::vec![
+            ClaimMapRecord {
+                provider_slot: 1,
+                claim_bit_index: 0,
+                required_mask: 0x01,
+                role_id: 2,
+            },
+            ClaimMapRecord {
+                provider_slot: 1,
+                claim_bit_index: 1,
+                required_mask: 0x02,
+                role_id: 1,
+            },
+        ];
+        tables.scope_role_rules = alloc::vec![
+            ScopeRuleEntry {
+                scope_id: 0,
+                role_id: 0,
+                allow: PermMask::WALK.union(PermMask::READ),
+                guard_deny: PermMask::EMPTY,
+            },
+            ScopeRuleEntry {
+                scope_id: 0,
+                role_id: 1,
+                allow: PermMask::WRITE,
+                guard_deny: PermMask::EMPTY,
+            },
+            ScopeRuleEntry {
+                scope_id: 0,
+                role_id: 2,
+                allow: PermMask::READ.union(PermMask::LEASE_READ),
+                guard_deny: PermMask::EMPTY,
+            },
+        ];
+        tables.principals = alloc::vec![PrincipalRecord {
+            provider_slot: 1,
+            flags: PRIN_FLAG_HAS_DROP_ROLES,
+            principal_uid: 2001,
+            mapped_local_uid: FEDERATED_UID_HIGH_BIT | 2001,
+            projected_groups64: 0x0F,
+            active_roles: Vec::new(),
+            overrides: Vec::new(),
+        }];
+        let policy = sign_and_decode(&tables);
+        let idx = PolicyScopeIndex::new(&policy);
+
+        // Dropped default role 0 must not be re-added, and claim 0x02 is above ceiling.
+        let dropped = policy.resolve_principal(1, 2001, 0x03).unwrap();
+        assert_eq!(dropped.evaluate_scope(&idx, 0), PermMask::EMPTY);
+
+        // Unregistered principal gets default role 0 + allowed claim 0x01 (role 2), NOT out-of-ceiling 0x02 (role 1).
+        let guest = policy.resolve_principal(1, 3001, 0x03).unwrap();
+        let guest_perm = guest.evaluate_scope(&idx, 0);
+        assert!(guest_perm.contains(PermMask::READ.union(PermMask::LEASE_READ)));
+        assert!(!guest_perm.contains(PermMask::WRITE));
+
+        // Disabling provider 1 strips roles, projected_groups64, and evicts claim-mapped lease holders.
+        let mut disabled_tables = tables.clone();
+        disabled_tables.providers[1].enabled = false;
+        let disabled = sign_and_decode(&disabled_tables);
+        let defed = disabled.resolve_principal(1, 2001, 0x03).unwrap();
+        assert_eq!(defed.projected_groups64, 0);
+        assert!(defed.active_roles().is_empty());
+
+        let holder = LeaseHolder {
+            client_id: 77,
+            provider_slot: 1,
+            principal_uid: 3001,
+            mode: LeaseMode::SharedRead,
+        };
+        assert_eq!(lease_clients_to_revoke(&policy, &disabled, 0, &[holder]), alloc::vec![77]);
+    }
+
+    #[test]
+    fn decode_and_verify_rejects_self_parent_scope_and_unnormalized_paths() {
+        let seed = [0x42u8; 32];
+        let pubkey = DalekEd25519.pubkey_from_seed(&seed);
+        let params = SigningParams {
+            issuer_kid: 1,
+            flags: 0,
+            policy_seq: 7,
+            issued_epoch: 3,
+            min_valid_epoch: 1,
+        };
+
+        let mut cyc = empty_tables();
+        cyc.scopes.push(ScopeRecord {
+            scope_id: 1,
+            parent_scope_id: 1,
+            canon_path: "/cycle".to_owned(),
+            path_hash64: 99,
+            scope_mode: ScopeMode::ExplicitAcl,
+            stateless_epoch: 1,
+            flags: 0,
+        });
+        if let Ok(bytes) = encode_signed_policy(&DalekEd25519, &seed, &cyc, &params) {
+            assert!(
+                decode_and_verify(&DalekEd25519, &bytes, &cyc.domain_hash, 7, |_| Some(pubkey))
+                    .is_err()
+            );
+        }
+
+        let mut unnorm = empty_tables();
+        unnorm.scopes.push(ScopeRecord {
+            scope_id: 1,
+            parent_scope_id: 0,
+            canon_path: "/trailing/".to_owned(),
+            path_hash64: 100,
+            scope_mode: ScopeMode::ExplicitAcl,
+            stateless_epoch: 1,
+            flags: 0,
+        });
+        if let Ok(bytes) = encode_signed_policy(&DalekEd25519, &seed, &unnorm, &params) {
+            assert!(
+                decode_and_verify(&DalekEd25519, &bytes, &unnorm.domain_hash, 7, |_| Some(pubkey))
+                    .is_err()
+            );
+        }
     }
 }
