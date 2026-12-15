@@ -45,7 +45,7 @@ use crate::scroll::{
 use crate::shell_edit::{EDIT_MENU, EditItem, ShellAction, ShellEditor, ShellText};
 use crate::shellfont::{CellMetrics, FontDiagnostic, ShellFont};
 use crate::theme::{CLASSIC_BORDER_WIDTH, Theme};
-use crate::wallpaper::{self, AssetSource, FsAssets, WallpaperCache};
+use crate::wallpaper::{self, AssetSource, FsAssets, PreparedWallpaper, WallpaperCache};
 use crate::windev::{WinDevNotice, WinDevShared, serve_window_dev};
 use crate::window::{MIN_WIN_H, MIN_WIN_W, WinId, WindowManager};
 
@@ -354,11 +354,33 @@ pub struct PreparedStyle {
     pub style: DesktopStyle,
     pub font: ShellFont,
     pub diagnostic: Option<FontDiagnostic>,
+    /// The decoded (and, for a known screen, fitted) wallpaper; `None` when none was prepared.
+    pub wallpaper: Option<PreparedWallpaper>,
 }
 
+/// Style and font only; the wallpaper is left to [`prepare_style_with`].
 pub fn prepare_style(resolved: &ResolvedDesktop, fonts: &dyn FontAssetSource) -> PreparedStyle {
     let (font, diagnostic) = ShellFont::from_spec(&resolved.font, fonts);
-    PreparedStyle { style: DesktopStyle::new(resolved.clone(), font.metrics()), font, diagnostic }
+    PreparedStyle {
+        style: DesktopStyle::new(resolved.clone(), font.metrics()),
+        font,
+        diagnostic,
+        wallpaper: None,
+    }
+}
+
+/// Everything a configuration needs, including the wallpaper read, decode and fit for `screen`.
+pub fn prepare_style_with(
+    resolved: &ResolvedDesktop,
+    fonts: &dyn FontAssetSource,
+    assets: &dyn AssetSource,
+    screen: Option<(u32, u32)>,
+) -> PreparedStyle {
+    let mut prepared = prepare_style(resolved, fonts);
+    let fallback = prepared.style.theme.desktop;
+    prepared.wallpaper =
+        resolved.wallpaper.as_ref().map(|spec| wallpaper::prepare(assets, spec, fallback, screen));
+    prepared
 }
 
 /// Startup-only launch metadata, applied once and never on reload.
@@ -1358,38 +1380,90 @@ fn menu_painter<'a>(theme: &'a Theme, menu: &'a ContextMenu) -> Painter<'a> {
     })
 }
 
-/// The cached opaque backdrop: solid desktop colour or the fitted wallpaper raster.
+/// Identifies one fitted wallpaper raster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WallKey {
+    source: u64,
+    width: u32,
+    height: u32,
+    fit: r9_desktop_config::Fit,
+    fallback: Rgba,
+}
+
+/// The opaque backdrop from installed sources only: never reads or decodes, at most refits.
 fn wallpaper_backdrop<'a, S: AssetSource>(
-    cache: &mut WallpaperCache<S>,
-    slot: &'a mut Option<(u64, Image)>,
+    cache: &WallpaperCache<S>,
+    slot: &'a mut Option<(WallKey, Image)>,
+    rescales: &mut u64,
     style: &DesktopStyle,
     w: u32,
     h: u32,
 ) -> Backdrop<'a> {
-    let spec = style.resolved.wallpaper.as_ref();
-    let desktop = style.theme.desktop;
-    if let wallpaper::Backdrop::Solid(c) = cache.backdrop(spec, desktop, w, h) {
-        return Backdrop::Solid(px(c));
-    }
-    let revision = cache.stats().rescales;
-    if slot.as_ref().is_none_or(|(r, img)| *r != revision || img.width != w || img.height != h)
-        && let wallpaper::Backdrop::Pixels(bytes) = cache.backdrop(spec, desktop, w, h)
-    {
-        let pixels = bytes.chunks_exact(4).map(|p| Px::rgba(p[0], p[1], p[2], p[3])).collect();
-        *slot = Some((revision, Image { width: w, height: h, pixels }));
+    let d = style.theme.desktop;
+    let fallback = Rgba::rgb(d.r, d.g, d.b);
+    let Some(spec) = style.resolved.wallpaper.as_ref() else { return Backdrop::Solid(px(fallback)) };
+    let Some((source, Some(image))) = cache.cached_source(&spec.path) else {
+        return Backdrop::Solid(px(fallback));
+    };
+    let key = WallKey { source, width: w, height: h, fit: spec.fit.resolved(), fallback };
+    if slot.as_ref().is_none_or(|(k, _)| *k != key) {
+        *slot = Some((key, wallpaper::fitted(image, key.fit, fallback, w, h)));
+        *rescales += 1;
     }
     match slot {
         Some((_, img)) => Backdrop::Raster(img),
-        None => Backdrop::Solid(px(desktop)),
+        None => Backdrop::Solid(px(fallback)),
+    }
+}
+
+/// Work counters for the performance gate; sample before and after a run of frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PerfCounters {
+    pub frames: u64,
+    pub wallpaper_decodes: u64,
+    /// Fits done on the event loop (prepared fits are not counted).
+    pub wallpaper_rescales: u64,
+    pub shadow_builds: u64,
+    pub scratch_allocs: u64,
+    pub blends: u64,
+    pub full_uploads: u64,
+    pub partial_uploads: u64,
+    pub upload_pixels: u64,
+    pub gui_draws: u64,
+    pub cursor_moves: u64,
+    pub damage_polls: u64,
+}
+
+impl PerfCounters {
+    /// Field-wise `self - earlier`.
+    pub fn since(&self, earlier: &PerfCounters) -> PerfCounters {
+        PerfCounters {
+            frames: self.frames - earlier.frames,
+            wallpaper_decodes: self.wallpaper_decodes - earlier.wallpaper_decodes,
+            wallpaper_rescales: self.wallpaper_rescales - earlier.wallpaper_rescales,
+            shadow_builds: self.shadow_builds - earlier.shadow_builds,
+            scratch_allocs: self.scratch_allocs - earlier.scratch_allocs,
+            blends: self.blends - earlier.blends,
+            full_uploads: self.full_uploads - earlier.full_uploads,
+            partial_uploads: self.partial_uploads - earlier.partial_uploads,
+            upload_pixels: self.upload_pixels - earlier.upload_pixels,
+            gui_draws: self.gui_draws - earlier.gui_draws,
+            cursor_moves: self.cursor_moves - earlier.cursor_moves,
+            damage_polls: self.damage_polls - earlier.damage_polls,
+        }
     }
 }
 
 /// Software scene renderer: backdrop, windows, sweep and menu through one display list.
 pub struct SceneRenderer<S = FsAssets> {
     pub compositor: Compositor,
+    /// Decoded sources are installed from prepared configurations; rendering never reads.
     pub wallpaper: WallpaperCache<S>,
     font: RefCell<ShellFont>,
-    wall: Option<(u64, Image)>,
+    wall: Option<(WallKey, Image)>,
+    wall_rescales: u64,
+    /// Bumped whenever the backdrop may change without a style change.
+    backdrop_serial: u64,
     pointer: Image,
     pointer_roles: (Rgba, Rgba),
 }
@@ -1401,6 +1475,8 @@ impl<S: AssetSource> SceneRenderer<S> {
             wallpaper: WallpaperCache::new(assets),
             font: RefCell::new(font),
             wall: None,
+            wall_rescales: 0,
+            backdrop_serial: 0,
             pointer: pointer_image(theme),
             pointer_roles: (theme.pointer_fill, theme.pointer_outline),
         }
@@ -1410,10 +1486,39 @@ impl<S: AssetSource> SceneRenderer<S> {
         self.font = RefCell::new(font);
     }
 
-    /// Reread and redecode assets on the next frame (explicit reload).
+    /// Forget decoded assets (explicit reload); the prepared replacement is installed next.
     pub fn invalidate_assets(&mut self) {
         self.wallpaper.invalidate();
         self.wall = None;
+        self.backdrop_serial += 1;
+    }
+
+    /// Adopt a wallpaper decoded and fitted off the event loop.
+    pub fn install_wallpaper(&mut self, prepared: PreparedWallpaper) {
+        let PreparedWallpaper { source, fitted } = prepared;
+        let id = self.wallpaper.install(source);
+        self.wall = id.zip(fitted).map(|(source, f)| {
+            let key = WallKey { source, width: f.width, height: f.height, fit: f.fit, fallback: f.fallback };
+            (key, f.image)
+        });
+        self.backdrop_serial += 1;
+    }
+
+    pub fn backdrop_serial(&self) -> u64 {
+        self.backdrop_serial
+    }
+
+    /// Renderer-side counters; the presenter adds upload and frame counts.
+    pub fn perf(&self) -> PerfCounters {
+        let k = &self.compositor.counters;
+        PerfCounters {
+            wallpaper_decodes: self.wallpaper.stats().decodes,
+            wallpaper_rescales: self.wall_rescales,
+            shadow_builds: k.shadow_builds,
+            scratch_allocs: k.scratch_allocs,
+            blends: k.blends,
+            ..PerfCounters::default()
+        }
     }
 
     pub fn take_diagnostics(&mut self) -> Vec<String> {
@@ -1439,8 +1544,8 @@ impl<S: AssetSource> SceneRenderer<S> {
         }
         let style = &desk.style;
         let theme = &style.theme;
-        let Self { compositor, wallpaper, font, wall, .. } = self;
-        let backdrop = wallpaper_backdrop(wallpaper, wall, style, w, h);
+        let Self { compositor, wallpaper, font, wall, wall_rescales, .. } = self;
+        let backdrop = wallpaper_backdrop(wallpaper, wall, wall_rescales, style, w, h);
         let mut bodies: Vec<(WindowGeometry, bool, Painter<'_>)> = desk
             .wm
             .visible_windows()
@@ -1587,6 +1692,9 @@ pub fn apply_activation<S: AssetSource>(
     if retry_assets {
         renderer.invalidate_assets();
     }
+    if let Some(wallpaper) = prepared.wallpaper {
+        renderer.install_wallpaper(wallpaper);
+    }
     let diagnostics = prepared.diagnostic.iter().map(|d| format!("rio: {d}")).collect();
     input.rebuild(&prepared.style.resolved.input);
     renderer.set_font(prepared.font);
@@ -1638,15 +1746,21 @@ fn log_all(lines: impl IntoIterator<Item = String>) {
     }
 }
 
-fn prepare_snapshot(snapshot: &Snapshot) -> PreparedStyle {
-    prepare_style(&snapshot.resolved, &StdFontSource)
+fn prepare_snapshot(snapshot: &Snapshot, screen: Option<(u32, u32)>) -> PreparedStyle {
+    prepare_style_with(&snapshot.resolved, &StdFontSource, &FsAssets, screen)
 }
 
-/// Load and prepare a configuration off the event loop.
-fn spawn_prepare(request: ReloadRequest, tx: &mpsc::Sender<InputEvent>) {
+fn screen_size(r: Rectangle) -> (u32, u32) {
+    (r.dx().max(1) as u32, r.dy().max(1) as u32)
+}
+
+/// Load, decode and fit a configuration and its assets off the event loop.
+fn spawn_prepare(request: ReloadRequest, tx: &mpsc::Sender<InputEvent>, screen: Rectangle) {
     let tx = tx.clone();
+    let screen = Some(screen_size(screen));
     let _ = std::thread::Builder::new().name("rio-config".into()).spawn(move || {
-        let _ = tx.send(InputEvent::Config(Box::new(request.prepare(&StdFs, prepare_snapshot))));
+        let prepared = request.prepare(&StdFs, |s| prepare_snapshot(s, screen));
+        let _ = tx.send(InputEvent::Config(Box::new(prepared)));
     });
 }
 
@@ -1675,17 +1789,26 @@ struct Native {
 
 pub fn serve_native(selection: Selection) -> io::Result<()> {
     let clock = Instant::now();
-    let (mut watcher, prepared) =
-        ConfigWatcher::start(&StdFs, CfgRoot::default(), selection, elapsed_ms(clock), prepare_snapshot);
+    let display = Display::<FsDrawTransport>::connect_root()?;
+    let screen = display.screen_rect();
+    // Startup may decode before the loop exists.
+    let (mut watcher, prepared) = ConfigWatcher::start(
+        &StdFs,
+        CfgRoot::default(),
+        selection,
+        elapsed_ms(clock),
+        |s: &Snapshot| prepare_snapshot(s, Some(screen_size(screen))),
+    );
     log_all(watcher.take_diagnostics());
     let launch = launch_plan(watcher.active().launch.as_ref());
 
-    let display = Display::<FsDrawTransport>::connect_root()?;
-    let screen = display.screen_rect();
-    let PreparedStyle { style, font, diagnostic } = prepared;
+    let PreparedStyle { style, font, diagnostic, wallpaper } = prepared;
     log_all(diagnostic.map(|d| format!("rio: {d}")));
     let (mut desktop, initial_win) = WindowedDesktop::with_style(screen, style);
     let mut renderer = SceneRenderer::new(FsAssets, font, &desktop.style.theme);
+    if let Some(wallpaper) = wallpaper {
+        renderer.install_wallpaper(wallpaper);
+    }
     let mut input = PointerInput::new(&desktop.style.resolved.input);
     let (tx, rx) = mpsc::channel();
     let probe_tx = spawn_probe_worker(&tx)?;
@@ -1788,7 +1911,7 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
                 }
                 InputEvent::ConfigPointer(reading) => {
                     if let Some(request) = native.watcher.observe(reading) {
-                        spawn_prepare(request, &native.tx);
+                        spawn_prepare(request, &native.tx, native.display.screen_rect());
                     }
                 }
                 #[cfg(target_os = "r9")]
@@ -1972,7 +2095,9 @@ impl Native {
             }
             DesktopAction::Reload => {
                 match self.watcher.reload() {
-                    ReloadStep::Load(request) => spawn_prepare(request, &self.tx),
+                    ReloadStep::Load(request) => {
+                        spawn_prepare(request, &self.tx, self.display.screen_rect())
+                    }
                     ReloadStep::Probe(probe) => {
                         let _ = self.probe_tx.send(probe);
                     }
