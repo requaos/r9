@@ -4148,7 +4148,7 @@ mod tests {
         let pa = parent.map_user_page(bss_va, SegKind::Bss).expect("bss page");
         // SAFETY: `pa` is a freshly allocated mock frame; writing 8 bytes is in bounds.
         unsafe { (phys_ptr_mut(pa) as *mut u64).write(0xCAFE_BABE_1234_5678) };
-        let (reclaimed, _) = reclaim_own_anon_pages(&parent, 0);
+        let (reclaimed, _) = reclaim_own_anon_pages(&eng, &mut parent, usize::MAX, 1);
         assert_eq!(reclaimed, 1);
         assert!(parent.mapping_log.get(bss_va).is_none());
 

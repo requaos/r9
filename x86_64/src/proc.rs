@@ -7819,10 +7819,12 @@ mod attach_tests {
         let (mut parent, base, _bare) = proc_with_segment(Class::Memory, 0, 1);
         let child = new_user_proc("neverrun").expect("the child");
         let sp = (base + P - 0x100) as usize;
+        let prev_stack_shared = parent.stack_shared;
+        let prev_at_shared = Some(parent.segments.as_ref().unwrap().attached[0].shared);
         parent.stack_shared = true;
         rfstack_prepare(&mut parent, sp).expect("the preparation");
         assert!(parent.segments.as_ref().unwrap().attached[0].shared, "of the shared class");
-        rfstack_undo(&mut parent, sp);
+        rfstack_undo(&mut parent, sp, prev_stack_shared, prev_at_shared);
         assert!(!parent.stack_shared, "the pager's again");
         assert!(!parent.segments.as_ref().unwrap().attached[0].shared, "private again");
         unwind_unrun_child(child, "test: the copy failed");

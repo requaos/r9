@@ -2732,7 +2732,7 @@ mod tests {
         // sdtest's W4: 3 MiB asked, devsd's one-call bound moves 2 MiB.
         assert_eq!(seekable_limit(DEV_SD, 3 * MIB), Some(2 * MIB));
         assert_eq!(seekable_limit(DEV_ROOT, 3 * MIB), Some(3 * MIB));
-        assert_eq!(seekable_limit(DEV_IP, 3 * MIB), None);
+        assert_eq!(seekable_limit(port::dat::DEV_IP, 3 * MIB), None);
 
         // A short window is a short count; EOF after a full one keeps it.
         let mut first = true;
@@ -4049,7 +4049,8 @@ mod tests {
         // fail immediately instead of succeeding into a leaked reader reference.
         assert_eq!(call(&mut mock, CLOSE, fd0, 0, 0, 0), 0);
         mock.buf[96] = b'z';
-        assert_eq!(call(&mut mock, PWRITE, fd1, mock.base() + 96, 1, u64::MAX), u64::MAX);
+        let pwrite_va = mock.base() + 96;
+        assert_eq!(call(&mut mock, PWRITE, fd1, pwrite_va, 1, u64::MAX), u64::MAX);
         assert_eq!(call(&mut mock, CLOSE, fd1, 0, 0, 0), 0);
     }
 }

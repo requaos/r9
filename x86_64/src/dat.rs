@@ -56,10 +56,10 @@ pub struct Ureg {
     // ureg.h declares them u16, packed into ONE qword at
     // offset 120 — ds@120, es@122, fs@124, gs@126 — with
     // no padding before `type` (120+8 == 128).
-    ds: u16,
-    es: u16,
-    fs: u16,
-    gs: u16,
+    pub(crate) ds: u16,
+    pub(crate) es: u16,
+    pub(crate) fs: u16,
+    pub(crate) gs: u16,
 
     // ureg.h names this field `type`; it carries the trap
     // vector (the stub-encoded return address on the IDT
