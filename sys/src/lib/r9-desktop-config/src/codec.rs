@@ -35,6 +35,15 @@ pub enum CodecError {
     BadValue { line: usize, key: String },
     /// Decoded values failed `settings::validate`.
     Invalid(crate::DesktopError),
+    /// `legacy: true` on encode with non-default settings.
+    LegacyCustomized,
+}
+
+impl core::fmt::Display for CodecError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let _ = f;
+        todo!("A1")
+    }
 }
 
 /// Deterministic bytes; same input → same output on every host.

@@ -19,6 +19,6 @@ pub use resolve::{
     resolve, FontSpec, InputSpec, Palette, ResolvedDesktop, ShadowSpec, WallpaperSpec,
 };
 pub use settings::{
-    validate, Background, ColorValue, DesktopSettings, DropShadow, Effects, Fit, FontSource, FontWeight, MouseInput,
+    validate, validate_guest_path, Background, ColorValue, DesktopSettings, DropShadow, Effects, Fit, FontSource, FontWeight, MouseInput,
     Preset, RawDesktopSettings, RawScrollStep, Scroll, ScrollStep, Shell, ShellFont, Theme,
 };

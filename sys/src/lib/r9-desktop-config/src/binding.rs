@@ -74,3 +74,42 @@ pub fn parse_list(raw: &[String]) -> Result<Vec<MouseBinding>, crate::DesktopErr
     let _ = raw;
     todo!("A1")
 }
+
+impl Trigger {
+    /// The finite trigger set shared with Nix, in `Ord` order.
+    pub const ALL: [Trigger; MAX_BINDINGS] = {
+        let mut out = [Trigger { modifiers: Modifiers(0), buttons: Buttons(1) }; MAX_BINDINGS];
+        let mut i = 0;
+        while i < MAX_BINDINGS {
+            out[i] = Trigger { modifiers: Modifiers((i / 7) as u8), buttons: Buttons((i % 7 + 1) as u8) };
+            i += 1;
+        }
+        out
+    };
+}
+
+impl core::fmt::Display for Trigger {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let _ = f;
+        todo!("A1")
+    }
+}
+
+impl core::fmt::Display for BindingSyntaxError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let _ = f;
+        todo!("A1")
+    }
+}
+
+impl Buttons {
+    pub fn target_string(self) -> String {
+        todo!("A1")
+    }
+}
+
+impl MouseBinding {
+    pub fn canonical(&self) -> String {
+        todo!("A1")
+    }
+}

@@ -279,3 +279,15 @@ pub fn validate(raw: &RawDesktopSettings) -> Result<DesktopSettings, DesktopErro
     let _ = raw;
     todo!("A1")
 }
+
+impl ColorValue {
+    pub fn parse(s: &str) -> Result<Self, crate::color::ColorError> {
+        let _ = s;
+        todo!("A1")
+    }
+}
+
+pub fn validate_guest_path(p: &str) -> bool {
+    let _ = p;
+    todo!("A1")
+}
