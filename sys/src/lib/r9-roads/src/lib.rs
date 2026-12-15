@@ -136,7 +136,7 @@ impl FederatedIdentity {
     /// Resolves this identity through the local RBAC policy, including its
     /// provider ceiling and claim-to-role map.
     pub fn resolve_ctx(&self, policy: &DecodedPolicy) -> Option<ResolvedPrincipalCtx> {
-        policy.resolve_principal(self.provider_slot, self.roads_uid, self.claims_mask)
+        policy.resolve_principal(self.provider_slot, self.roads_uid, self.effective_claims_mask)
     }
 
     /// Evaluates one local scope through the RBAC policy.
@@ -223,11 +223,17 @@ pub fn classify(
     let Some(cert) = cert else {
         return Tier::Anonymous;
     };
-    if cert.is_empty() || cert.version == 0 {
+    if cert.is_empty() {
         return Tier::Anonymous;
+    }
+    if cert.version != MESH_CERT_VERSION {
+        return Tier::Untrusted;
     }
     if &cert.domain_hash == local_domain_hash {
         return Tier::DomainNative;
+    }
+    if cert.cert_flags & CertFlags::AUTHORITY != 0 {
+        return Tier::Untrusted;
     }
     if registry.by_hash(&cert.domain_hash).is_some_and(|p| p.enabled) {
         Tier::RoadsVerified
@@ -329,7 +335,7 @@ pub fn verify_federated_cert<V: Ed25519Verifier>(
     let (serial, uid, claims, node_id) =
         verify_common(verifier, cert, provider, current_epoch, upstream_crl, local_deny)?;
     let required = CertFlags::NODE | CertFlags::USER;
-    if cert.cert_flags & required != required {
+    if cert.cert_flags != required {
         return Err(FederationError::MissingUserRole);
     }
     if uid == 0 || uid == ANON_UID {
@@ -393,6 +399,9 @@ fn verify_common<V: Ed25519Verifier>(
     if cert.domain_hash != provider.roads_hash {
         return Err(FederationError::WrongDomain);
     }
+    if cert.issuer_key_id() != provider.ca_kid {
+        return Err(FederationError::SignatureInvalid);
+    }
     if current_epoch < cert.valid_from_epoch() {
         return Err(FederationError::NotYetValid {
             current: current_epoch,
@@ -405,7 +414,9 @@ fn verify_common<V: Ed25519Verifier>(
             expires: cert.expires_epoch(),
         });
     }
-    if cert.node_id != crypto::noise_ik::node_id_from_pubkey(&cert.static_x25519_pub) {
+    if cert.static_x25519_pub == [0u8; 32]
+        || cert.node_id != crypto::noise_ik::node_id_from_pubkey(&cert.static_x25519_pub)
+    {
         return Err(FederationError::NodeIdMismatch);
     }
     if !verifier.verify_strict(
@@ -418,6 +429,9 @@ fn verify_common<V: Ed25519Verifier>(
     }
 
     let serial = cert.serial_id();
+    if serial == 0 {
+        return Err(FederationError::RevokedSerial(0));
+    }
     let uid = cert.principal_uid();
     if let Some(crl) = upstream_crl {
         if crl.contains(serial) {
@@ -495,6 +509,9 @@ pub fn verify_crl_mirror<V: Ed25519Verifier>(
     now_sec: u64,
     fetched_at_sec: u64,
 ) -> Result<CrlMirror, FederationError> {
+    if !provider.enabled {
+        return Err(FederationError::ProviderDisabled);
+    }
     let (header, serials_raw, uids_raw) = SignedCrlHeader::decode_and_verify(
         verifier,
         raw,
@@ -532,6 +549,12 @@ pub fn check_active_cap_token(
 ) -> Result<(), FederationError> {
     if !provider.enabled {
         return Err(FederationError::ProviderDisabled);
+    }
+    if serial == 0 {
+        return Err(FederationError::RevokedSerial(0));
+    }
+    if uid == ANON_UID {
+        return Err(FederationError::InvalidPrincipalUid);
     }
     if let Some(crl) = upstream_crl {
         if crl.contains(serial) {
@@ -668,6 +691,68 @@ mod tests {
         assert!(matches!(
             verify_crl_mirror(&DalekEd25519, &provider, &raw, 1, 500, 100),
             Err(FederationError::CrlStale { age_sec: 400, limit_sec: 300 })
+        ));
+    }
+
+    #[test]
+    fn enforces_kid_serial_flags_version_classification_and_disabled_crl() {
+        let reg = registry();
+        let local_hash = crypto::cert::hash_auth_domain("acme.r9");
+
+        // Non-empty cert with version 0 or version 2 must classify as Untrusted, never Anonymous/DomainNative.
+        let mut bad_v0 = MeshCert::empty();
+        bad_v0.cert_flags = CertFlags::NODE;
+        bad_v0.domain_hash = local_hash;
+        assert_eq!(classify(Some(&bad_v0), &local_hash, &reg), Tier::Untrusted);
+
+        let mut bad_v2 = user_cert(&[0x11u8; 32], 1001, 0);
+        bad_v2.version = 2;
+        bad_v2.domain_hash = local_hash;
+        assert_eq!(classify(Some(&bad_v2), &local_hash, &reg), Tier::Untrusted);
+
+        // Wrong issuer_key_id signed with the same key must fail closed.
+        let mut wrong_kid = user_cert(&[0x11u8; 32], 1001, 0);
+        wrong_kid.issuer_key_id_le = 99u16.to_le_bytes();
+        wrong_kid.sign_in_place(&DalekEd25519, &[0x42u8; 32]);
+        assert!(verify_federated_cert(&DalekEd25519, &wrong_kid, &reg, 10, None, None).is_err());
+
+        // Reserved cert_flags bits on a federated user cert must fail closed.
+        let mut reserved_flags = user_cert(&[0x11u8; 32], 1001, 0);
+        reserved_flags.cert_flags |= 0x80;
+        reserved_flags.sign_in_place(&DalekEd25519, &[0x42u8; 32]);
+        assert!(
+            verify_federated_cert(&DalekEd25519, &reserved_flags, &reg, 10, None, None).is_err()
+        );
+
+        // Zero serial_id must fail closed on both cert verification and active cap token check.
+        let mut zero_serial = user_cert(&[0x11u8; 32], 1001, 0);
+        zero_serial.serial_id_le = 0u32.to_le_bytes();
+        zero_serial.sign_in_place(&DalekEd25519, &[0x42u8; 32]);
+        assert!(verify_federated_cert(&DalekEd25519, &zero_serial, &reg, 10, None, None).is_err());
+        assert!(check_active_cap_token(&provider(), 0, 1001, None, None).is_err());
+        assert!(check_active_cap_token(&provider(), 77, ANON_UID, None, None).is_err());
+
+        // Disabled provider must also reject verify_crl_mirror.
+        let mut disabled = provider();
+        disabled.enabled = false;
+        let serials = RoaringSet::new().to_bytes();
+        let uids = RoaringSet::new().to_bytes();
+        let header = SignedCrlHeader::sign(
+            &DalekEd25519,
+            &[0x42u8; 32],
+            1,
+            1,
+            1,
+            &disabled.roads_hash,
+            &serials,
+            &uids,
+        );
+        let mut raw = header.to_bytes().to_vec();
+        raw.extend_from_slice(&serials);
+        raw.extend_from_slice(&uids);
+        assert!(matches!(
+            verify_crl_mirror(&DalekEd25519, &disabled, &raw, 1, 100, 100),
+            Err(FederationError::ProviderDisabled)
         ));
     }
 }
