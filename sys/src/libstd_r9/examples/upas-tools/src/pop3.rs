@@ -264,13 +264,14 @@ impl Pop3Server {
         let mut body_lines = 0;
         let mut out = vec![String::from("+OK")];
         for line in text.lines() {
+            let stuffed = if line.starts_with('.') { format!(".{line}") } else { line.to_owned() };
             if !header_done {
-                out.push(line.to_owned());
+                out.push(stuffed);
                 if line.is_empty() {
                     header_done = true;
                 }
             } else if body_lines < lines {
-                out.push(line.to_owned());
+                out.push(stuffed);
                 body_lines += 1;
             }
         }
@@ -342,6 +343,9 @@ impl<S: Read + Write> Pop3Client<S> {
 
     /// Send a command and answer the single status line.
     pub fn command(&mut self, line: &str) -> Result<String, Pop3Error> {
+        if line.contains(['\r', '\n']) {
+            return Err(Pop3Error::Protocol(String::from("newline in command")));
+        }
         let stream = self.stream.get_mut();
         stream.write_all(line.as_bytes())?;
         stream.write_all(b"\r\n")?;
@@ -624,6 +628,35 @@ mod tests {
         serve(Cursor::new(script), &mut out, &mut store, "glenda", "glenda", "secret").unwrap();
         assert_eq_subject(&store.messages("glenda").unwrap()[0], "two");
         assert!(String::from_utf8_lossy(&out).contains("deleted"));
+    }
+
+    #[test]
+    fn client_rejects_command_injection_and_top_dot_stuffs() {
+        use std::io::Cursor;
+        struct Dummy(Cursor<Vec<u8>>);
+        impl Read for Dummy {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        impl Write for Dummy {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut client = Pop3Client::new(Dummy(Cursor::new(b"+OK\r\n".to_vec())));
+        assert!(client.user("glenda\r\nDELE 1").is_err());
+
+        let mut srv = server();
+        login(&mut srv);
+        let top = srv.command("TOP 1 5");
+        assert!(
+            top.iter().any(|l| l == "..leading dot"),
+            "TOP must dot-stuff leading dot lines: {top:?}"
+        );
     }
 
     fn assert_eq_subject(message: &crate::mbox::StoredMessage, want: &str) {

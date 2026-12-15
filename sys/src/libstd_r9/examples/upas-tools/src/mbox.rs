@@ -360,6 +360,8 @@ impl MailStore for FileMailStore {
 
 fn valid_mailbox(name: &str) -> bool {
     !name.is_empty()
+        && name != "."
+        && name != ".."
         && name.len() <= 128
         && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-+".contains(&byte))
 }
@@ -422,6 +424,8 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq_subject(&messages[0], "second");
         assert!(store.mbox_path("../escape").is_err());
+        assert!(store.mbox_path("..").is_err());
+        assert!(store.mbox_path(".").is_err());
         assert_eq!(store.mailboxes().unwrap(), vec![String::from("glenda")]);
     }
 

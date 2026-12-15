@@ -426,11 +426,15 @@ impl Session {
             return self.reply(501, "bad reverse path");
         };
         for param in params {
-            if let Some(size) = param.strip_prefix("SIZE=").or_else(|| param.strip_prefix("size="))
-                && let Ok(size) = size.parse::<usize>()
-                && size > self.config.max_message_size
-            {
-                return self.reply(552, "message exceeds fixed maximum message size");
+            if param.len() >= 5 && param[..5].eq_ignore_ascii_case("SIZE=") {
+                let raw = &param[5..];
+                if !raw.bytes().all(|b| b.is_ascii_digit()) || raw.is_empty() {
+                    return self.reply(501, "bad SIZE parameter");
+                }
+                match raw.parse::<usize>() {
+                    Ok(size) if size <= self.config.max_message_size => {}
+                    _ => return self.reply(552, "message exceeds fixed maximum message size"),
+                }
             }
         }
         if let Some(domain) =
@@ -507,7 +511,7 @@ impl Session {
             return Action::Deliver(Box::new(envelope));
         }
         let line = line.strip_prefix('.').unwrap_or(line);
-        let projected = self.data.len() + line.len() + 2;
+        let projected = self.data.len().saturating_add(line.len()).saturating_add(2);
         if projected > self.config.max_message_size {
             self.too_big = true;
             self.data.clear();
@@ -548,7 +552,7 @@ fn split_path(args: &str) -> (Option<String>, Vec<String>) {
             None => (args.to_owned(), ""),
         }
     };
-    if path.contains(['<', '>', ' ']) {
+    if path.contains(['<', '>', ' ', '\r', '\n']) {
         return (None, Vec::new());
     }
     let params = rest.split_whitespace().map(str::to_owned).collect();
