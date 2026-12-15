@@ -22,13 +22,24 @@ fn append(root: &Path, line: &str) -> Result<(), String> {
     file.write_all(line.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+fn validate_target(target: &str) -> Result<(), String> {
+    if target.is_empty()
+        || target.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(format!("invalid migration target {target:?}"));
+    }
+    Ok(())
+}
+
 pub fn request_migrate(root: &Path, pid: u32, target: &str) -> Result<String, String> {
+    validate_target(target)?;
     let line = format_migrate(pid, target);
     append(root, &line)?;
     Ok(line)
 }
 
 pub fn request_drain(root: &Path, target: &str, pids: &[u32]) -> Result<String, String> {
+    validate_target(target)?;
     let mut out = format_drain(target);
     append(root, &out)?;
     for pid in pids {

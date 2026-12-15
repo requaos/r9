@@ -104,19 +104,25 @@ fn load(options: &Options) -> Result<Vec<migctl::Peer>, String> {
         .unwrap_or_else(|| default_discovery_root(&options.dom));
     let status_dir =
         options.status_dir.clone().map(PathBuf::from).unwrap_or_else(default_status_dir);
-    let revoked = options
-        .revoked
-        .clone()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_revoked_path(&options.dom));
-    migctl::load_peers(&discovery, &status_dir, Some(&revoked))
+    let revoked = match &options.revoked {
+        Some(path) => Some(PathBuf::from(path)),
+        None => {
+            let def = default_revoked_path(&options.dom);
+            def.exists().then_some(def)
+        }
+    };
+    migctl::load_peers(&discovery, &status_dir, revoked.as_deref())
 }
 
 fn policy(options: &Options) -> Result<SelectorPolicy, String> {
-    let revoked = options
-        .revoked
-        .clone()
-        .map(PathBuf::from)
+    let revoked_path = match &options.revoked {
+        Some(path) => Some(PathBuf::from(path)),
+        None => {
+            let def = default_revoked_path(&options.dom);
+            def.exists().then_some(def)
+        }
+    };
+    let revoked = revoked_path
         .map(|path| migctl::read_revoked_serials(&path))
         .transpose()?
         .unwrap_or_default();

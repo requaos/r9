@@ -247,3 +247,49 @@ fn cli_parses_migrate_move_drain_status() {
     assert!(parse(&args(&["wat"])).is_err());
     assert!(parse(&args(&["drain", "--bogus"])).is_err());
 }
+
+#[test]
+fn fail_closed_crl_sec_flags_serial_overflow_and_ctl_injection() {
+    // Missing explicit CRL file must fail closed in load_peers.
+    let root = tempdir("failclosed");
+    let discovery = root.join("disc");
+    let status = root.join("srv");
+    fs::create_dir_all(&discovery).unwrap();
+    fs::create_dir_all(&status).unwrap();
+    assert!(
+        load_peers(&discovery, &status, Some(&root.join("missing.roar"))).is_err(),
+        "missing explicit CRL must fail closed"
+    );
+
+    // Oversized cert_serial (> u32::MAX) must fail rather than truncating via `as u32`.
+    assert!(parse_descriptor("aa", "arch=x86_64,serial=4294967297").is_err());
+
+    // When a CRL is active, a peer missing cert_serial must not bypass CRL checks.
+    let mut no_serial = peer("aa", "x86_64", 4096, 0xF, Health::Healthy, 1, 0);
+    no_serial.cert_serial = None;
+    let mut policy = SelectorPolicy::new("x86_64");
+    policy.revoked_serials.insert(9);
+    assert!(select_target(&[no_serial], &policy).is_none());
+
+    // scan_proc must fail closed on missing or malformed sec_flags (never default to 0).
+    let proc_root = root.join("proc");
+    for (pid, ctl) in [
+        ("10", "sec_flags=0x0\narch=x86_64\n"),
+        ("11", "arch=x86_64\n"),
+        ("12", "sec_flags=notanumber\narch=x86_64\n"),
+        ("13", "sec_flags=0x100000000\narch=x86_64\n"),
+    ] {
+        let dir = proc_root.join(pid);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("ctl"), ctl).unwrap();
+    }
+    let scanned = scan_proc(&proc_root).unwrap();
+    assert_eq!(scanned.iter().map(|p| p.pid).collect::<Vec<_>>(), vec![10]);
+
+    // request_migrate and request_drain must reject newline/whitespace injection in target.
+    assert!(migctl::request_migrate(&root, 42, "aa\ndrain target=bb").is_err());
+    assert!(migctl::request_drain(&root, "aa bb", &[10]).is_err());
+    assert!(migctl::request_migrate(&root, 42, "").is_err());
+
+    fs::remove_dir_all(&root).ok();
+}
