@@ -1,95 +1,346 @@
-# UNSAFE-AUDIT.md — r9 unsafe-surface classification (261103-p64)
+# r9 unsafe-surface inventory
 
-The maximal unsafe-elimination contract's canonical inventory: every unsafe
-block/fn/impl/extern in the tree, classified `eliminated | encapsulated |
-floor`, with the floor justification and the 05-review-fix overlap flag.
+## Current source — `34ec05da` (Phase 18)
 
-**Baseline (r9 HEAD d8496d3, plan-measured):** ~221 unsafe blocks / 15 unsafe
-fn / 6 unsafe impl / 6 unsafe extern tree-wide; 18 mutable statics; 25 asm!
-sites; exactly 1 SAFETY comment.  aarch64+port carried ≈ 260 unsafe-bearing
-lines (per-file: syscall.rs 34, proc.rs 34, port/allocator.rs 30, vminit.rs 29,
-vm.rs 18, main.rs 14, util.rs 13, devmnt.rs 13, kmem.rs 11, fdt.rs 11,
-trap.rs 10, pl011.rs 9, mcslock.rs 7, fault.rs 6, exec.rs 6, gic.rs 4,
-io.rs 3, the rest ≤ 2).
+Count one site per explicit `unsafe` **block**, **function** definition or
+declaration (including methods), **impl** or **extern block**. An `unsafe
+extern "C" fn` is one function; an unqualified declaration inside a foreign
+block is not another site. Count nested blocks separately. Also list unsafe
+**traits**, **attributes** and function **pointer types** separately so every
+`unsafe` keyword is accounted for without calling a signature an operation.
 
-**Counting rule (the honesty contract):** a *site* is one `unsafe {…}` block,
-`unsafe fn`, `unsafe impl`, or `unsafe extern` token.  SAFETY comments sit
-one-per-site on every block/impl the lint can see; the lint
-(`clippy::undocumented_unsafe_blocks = "deny"`, workspace lints, opted into by
-the five gated crates — aarch64, x86_64, port, crypto, ds) enforces this
-mechanically — never the honor system.  Sites the lint cannot see are
-documented per-file below (test-only blocks, unsafe fns, extern blocks, and
-code behind cfgs no gate config compiles).
+This is the union of tracked Rust source, including tests, host seams, build
+scripts, standalone programs and mutually exclusive cfg arms. It counts a file
+once even if mounted several times. It does not expand macros, evaluate cfgs,
+scan generated output, count assembly instructions or inspect dependencies
+outside the checkout. Neither the number of `SAFETY:` comments nor the number
+of sites Clippy sees in any one build is a substitute for this inventory.
 
-**Scope line (explicit, not silent):** elimination covers the aarch64, x86_64,
-port, crypto and ds crates — the five gated crates, each opted into the
-workspace lints via `[lints] workspace = true` in its own manifest (x86_64
-joined at Phase 5's CORR-05, 2026-11-26, once its last undocumented unsafe
-block carried a concrete SAFETY comment).  `crypto/` and `ds/` are host-tested and
-cross-checked only: no kernel crate depends on them in Phase 3, so neither is
-linked into a kernel yet (CONTEXT D-21).  **Phase 4 update (2026-11-24):** that
-Phase 3 statement is kept as history; `port` now depends on `crypto/` and
-`ds/` (CONTEXT D-22), so both crates' unsafe code is linked into the kernel
-images.  riscv64 is NEVER compiled
-by the gates: it is classified by per-file count only, gets NO elimination
-and NO lint opt-in (the Phase 7 sync is its audit horizon).
+**1,190 files · 125 paths with sites · 1,332 sites · 1,468 keywords**
+including the three additional categories. The seven workspace lint opt-ins
+account for **875 sites**
+(767 blocks, 77 functions, 19 impls, 12 extern blocks). `riscv64` is counted
+separately from those kernel gates; the standalone code is counted even when
+it targets another OS. The two planning probes and four vendored Rust files
+contribute zero. `sys` below means the remainder after the four named subtrees.
 
-**The uniform policy (CORR-05, D-02, D-03):** `crypto/` is crate-level
-`#![forbid(unsafe_code)]` over r9's own code (the pinned crates it wraps are
-the third-party record below).  `ds/` is per-module forbidden: exactly two
-places may hold `unsafe` — `ds/src/tpht/` and one reserved Roaring SIMD
-module (no code until MEM-17); a third needs owner approval (Phase 3 D-09).
-`port/` is per-module forbidden with the three named floor modules
-`globalalloc`, `mcslock` and `devip_waker`; no fourth without owner approval
-(IG-D07 amended, D-02) — **and the fourth, `framestore`, by the owner's decision of
-2026-11-28**: the frame-backed TPHT store, one block (`frame_ref`, the reference to a
-`T` at an offset in a frame the store holds), granted with the plan that moves that
-block out of `x86_64/src/maplog.rs` so that one store serves both architectures and
-the page cache's table; any fifth still needs the owner's approval.  The workspace lint
-`clippy::undocumented_unsafe_blocks
-= deny` applies in all five opted-in crates, so every unsafe block in
-`ds/src/tpht/`, `aarch64/src` and `x86_64/src` (and everywhere else in those
-crates) must carry a concrete `// SAFETY:` comment — enforced mechanically on
-every config a clippy leg compiles, and static-scanned tree-wide below.
+| Source | Blocks | Functions | Impls | Extern blocks | Traits | Attrs | Fn types | Sites (first four) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| .planning | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| aarch64 | 356 | 12 | 2 | 8 | 0 | 11 | 0 | 378 |
+| crypto | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| ds | 15 | 9 | 0 | 0 | 0 | 0 | 0 | 24 |
+| fossil | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| port | 79 | 23 | 15 | 0 | 1 | 0 | 0 | 117 |
+| riscv64 | 22 | 0 | 0 | 0 | 0 | 3 | 0 | 22 |
+| sys | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| sys/src/lib/r9-venus | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
+| sys/src/libstd_r9/examples | 205 | 64 | 0 | 2 | 0 | 50 | 2 | 271 |
+| sys/src/libstd_r9/overlay | 85 | 45 | 6 | 1 | 0 | 17 | 3 | 137 |
+| sys/src/libstd_r9/tests | 12 | 0 | 0 | 0 | 0 | 0 | 0 | 12 |
+| tools | 9 | 2 | 1 | 1 | 0 | 26 | 0 | 13 |
+| vendor | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| venti | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| x86_64 | 317 | 33 | 2 | 4 | 0 | 22 | 1 | 356 |
+| xtask | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| total | 1102 | 188 | 26 | 16 | 1 | 129 | 6 | 1332 |
 
-## Reconciliation (mechanical)
+### Test split within the seven lint opt-ins
 
-| Set | Sites |
-|-----|-------|
-| aarch64 unsafe blocks+impls (lint-visible, non-test production) | 191 |
-| x86_64 unsafe blocks+impls (lint-visible, non-test production) | 156 |
-| port unsafe blocks+impls, non-test, production (lint-visible) | 32 |
-| crypto unsafe blocks+impls (lint-visible) | 0 |
-| ds unsafe blocks+impls, non-test, production (lint-visible) | 1 |
-| **SAFETY annotations (comment immediately preceding a site)** | **397** |
-| aarch64 test-only blocks (cfg(test) modules — not lint-gated, never shipped) | 6 |
-| x86_64 test-only blocks (cfg(test) modules — not lint-gated, never shipped) | 8 |
-| port test-only blocks (cfg(test) crate-root test module — the pin/stress arena scaffolding; not lint-gated, never shipped) | 11 |
-| unsafe fns (documented by `# Safety` / fn-level docs, not lint-checked) — aarch64 9, x86_64 30, port 11 | 50 |
-| unsafe extern blocks (not lint-checked; items doc'd individually) — aarch64 7, x86_64 2 | 9 |
+Count `tests/`, `port/src/allocator_tests.rs` (mounted under `cfg(test)`),
+and sites inside items marked `#[test]` or `#[cfg(test)]` as tests. Include
+`cfg(any(test, dev_exec))` in the remainder. This is a source partition, not
+a claim that all remaining sites ship. In particular both SIMD backends and
+the scalar fallback are present in `ds/src/setops_simd.rs`. The guest probes
+under `examples` are programs in their own right, outside this split.
 
-Re-measured 2026-11-26 (CORR-05) by a comment-stripping static scan over every
-tracked `.rs` file: production lint-visible sites 186 + 158 + 22 + 1 + 0 = 367,
-and zero of them lacks a SAFETY comment — the scan found no undocumented
-production site in any opted-in crate, and the gate configs prove the lint side
-mechanically (`cargo xtask clippy --arch aarch64 --config virtshell` and
-`--arch x86-64 --config q35cpu` both exit 0 under the workspace
-`undocumented_unsafe_blocks = deny`).  The annotation total (384) exceeds the
-production-site total because cfg(test) modules and a few doubly-commented
-sites carry SAFETY comments too.  Code behind cfgs no gate config compiles (the
-dev_ether arms of both `pci.rs` drivers, the churn/cap/net gate files) inherits
-the same deny lint the moment a config builds it.
+| Crate | Test B/F/I/E | Remaining B/F/I/E |
+|---|---:|---:|
+| aarch64 | 29/0/0/0 | 327/12/2/8 |
+| x86_64 | 53/2/0/0 | 264/31/2/4 |
+| port | 49/12/5/0 | 30/11/10/0 |
+| ds | 3/0/0/0 | 12/9/0/0 |
+| crypto, fossil, venti (each) | 0/0/0/0 | 0/0/0/0 |
+| **Total** | **134/14/5/0** | **633/63/14/12** |
 
-The aarch64 row replaces the stale 129, measured at Phase 3 against the
-pre-Phase-4 tree and already flagged here as suspect.  The growth is real code
-that post-dates that measurement: `platform/virt/pci.rs`,
-`platform/virt/gic/gicv3.rs`, `fpu.rs`, `textcopy.rs`, `churngate.rs` and the
-proc.rs rfork/brk machinery.  The 7 undocumented aarch64 blocks the Phase 3
-research found (`platform/virt/rtc.rs:75`, `proc.rs:439`, `470`, `1823`,
-`2753`, `textcopy.rs:158`, `172`) were documented in 05-03; virtshell clippy is
-green.  The x86_64 row is new (CORR-05): the crate was classified by count only
-until this phase, and the legacy table's entries for files deleted with the
-old x86_64 generation are gone.
+### Policy and review boundaries
+
+`[lints] workspace = true` imports `clippy::undocumented_unsafe_blocks =
+"deny"` in those seven crates. It checks blocks and impls in the targets
+actually linted. It does not prove pointer lifetimes, cross-CPU transfer,
+device ownership or the validity of an `unsafe fn` contract. `xtask` and
+`riscv64` are workspace members without that opt-in. `crypto`, `fossil` and
+`venti` forbid unsafe code at their library roots; this says nothing about
+upstream dependencies. `port` depends on both `crypto` and `ds`.
+
+- **Architecture floor.** The two active ports own trap entry, context and
+  SIMD state, page tables, frame aliases, executable cache maintenance,
+  platform registers and DMA. An alias must remain mapped and owned for the
+  whole access. In particular `maplog` supplies `Frames` implementations,
+  `proc_mig` handles live leaves and snapshots, and `aead_fault` commits
+  pages under the architecture's SIMD guard. `unsafe extern` declarations
+  also bind assembly entries and linker symbols. `riscv64` is inventory-only.
+- **Portable kernel.** The four approved `port` floors are `globalalloc`
+  (arena pointers, copies and allocation traits), `mcslock` (queue links,
+  guard borrows, publication and ownership transfer), `devip_waker`
+  (`devip/waker.rs`, static slots and the raw waker vtable), and `framestore`
+  (`Frames` at line 69; `frame_ref` at 91 requires a live, aligned, initialized
+  slot of the requested type). The heap-backed `Frames` implementation is a
+  test double. `OnceStatic` acquires a static pointer, but cross-CPU sharing
+  still requires a `Sync` payload. `Lock<T>` and `IrqSpinLock<T>` implement
+  `Send` and `Sync` without a `T: Send` bound: callers must establish that
+  transferring the payload between owners is valid. `BusyCell` has the bound.
+- **Data structures.** `ds` permits `tpht` and `setops_simd`. A growing table's
+  `Slot::get` borrows from the published pointer; `Retired::drop` reconstructs
+  the box. Readers must have quiesced before reclamation, even if a seqlock
+  would detect a concurrent change. SIMD dispatch needs the appropriate CPU
+  features and a registered save/restore bracket in kernel use. Adding a
+  portable floor in either crate requires owner approval.
+- **Standard library.** `xtask/src/overlay_lints.rs` separately checks the
+  overlay. Under `overlay/files/std/src`, operations belong only in
+  `sys/alloc/r9.rs`, `sys/pal/r9/{mod,raw,rt}.rs` and
+  `sys/thread_local/key/r9.rs` (allocator, synchronization, syscall ABI,
+  runtime/threads and TLS). `os/fd` and `os/r9` may declare unsafe functions
+  without performing unsafe operations. The 45 functions include the trait
+  declaration at `os/fd/raw.rs:104`. Tests and examples have their own rows.
+- **Venus.** `sys/src/lib/r9-venus/src/mapped.rs:81,87` project shared and
+  mutable slices. `MappedBlob::map` checks size, non-null base and address
+  overflow. `GpuTransport::segattach` (and `FsOps::segattach_fd` behind it)
+  must supply one live, initialized, stable, exclusively writable range through
+  detach. `&mut self` excludes only borrows through this wrapper. `attach`
+  retains the blob until after the detach attempt; `attach_ref` retains the
+  context but neither owns the blob nor ties the mapping's lifetime to its
+  borrow. These safe traits leave validity and alias exclusion to the transport.
+- **Other standalone code.** Guest programs include raw ABI and memory probes,
+  `rc` and `factotum`; the std suite also exercises unsafe interfaces. The
+  tool sites are in `r9term-android-ffi`: JNI, descriptor ownership, Android
+  native window references and surface creation. The NDK declaration at
+  `surface_vk.rs:323` is an extern block, not a function.
+
+## Reproduce from the repository root
+
+Use Python 3 with `tree-sitter==0.25.2` and `tree-sitter-rust==0.24.0` on
+a clean checkout. The grammar needs two byte-width-preserving workarounds:
+mask `unsafe` on foreign **blocks** (then check the original prefix), and
+disambiguate borrows of identifiers named `raw` from raw pointer syntax.
+The assertions reject parse errors and unclassified macro tokens. The macro
+cases here are blocks in assertions and an attribute inside `cfg_attr`.
+
+```python
+from collections import Counter, defaultdict
+from pathlib import Path
+import re, subprocess
+from tree_sitter import Language, Parser, Query, QueryCursor
+import tree_sitter_rust
+
+lang = Language(tree_sitter_rust.language())
+parser = Parser(lang)
+query = QueryCursor(Query(lang, '"unsafe" @u (identifier) @id (foreign_mod_item) @ext'))
+kinds = dict(unsafe_block='B', function_item='F', function_signature_item='F',
+             impl_item='I', trait_item='T', attribute='A', function_type='P')
+
+def test_site(path, node):
+    if '/tests/' in path or path == 'port/src/allocator_tests.rs':
+        return True
+    while node:
+        prev = node.prev_named_sibling
+        while prev and prev.type in ('attribute_item', 'line_comment', 'block_comment'):
+            if prev.text in (b'#[test]', b'#[cfg(test)]'):
+                return True
+            prev = prev.prev_named_sibling
+        node = node.parent
+    return False
+
+files = subprocess.check_output(['git', 'ls-files', '-z', '*.rs']).decode().split('\0')[:-1]
+totals = defaultdict(Counter)
+tests = defaultdict(Counter)
+for path in files:
+    src = Path(path).read_bytes()
+    data = re.sub(rb'\bunsafe(?=\s+extern "C" \{)', b'      ', src)
+    data = re.sub(rb'&raw\b(?!\s+(?:mut|const)\b)', b'&r_w', data)
+    root = parser.parse(data).root_node
+    assert not root.has_error, path
+    hits = query.captures(root)
+    sites = defaultdict(list)
+    nodes = hits.get('u', []) + [x for x in hits.get('id', []) if x.text == b'unsafe']
+    for n in nodes + hits.get('ext', []):
+        parent = n.parent
+        if parent.type == 'function_modifiers':
+            parent = parent.parent
+        if n.type == 'foreign_mod_item':
+            assert src[n.start_byte-7:n.start_byte] == b'unsafe ', path
+            kind = 'E'
+        elif parent.type == 'token_tree':
+            token = n.next_sibling.text[:1]
+            assert token in (b'{', b'('), (path, n.start_point)
+            kind = 'B' if token == b'{' else 'A'
+        else:
+            kind = kinds[parent.type]
+        sites[kind].append(n.start_point.row + 1)
+        if kind in 'BFIE' and test_site(path, n):
+            tests[path.split('/')[0]][kind] += 1
+    group = next((s for s in ['sys/src/libstd_r9/overlay', 'sys/src/libstd_r9/examples',
+                              'sys/src/libstd_r9/tests', 'sys/src/lib/r9-venus']
+                  if path.startswith(s + '/')), path.split('/')[0])
+    counts = Counter({k: len(v) for k, v in sites.items()})
+    totals[group].update(counts)
+    if counts:
+        print(path, *(k + ':' + ','.join(map(str, sorted(sites[k])))
+                      for k in 'BFIETAP' if sites[k]))
+print(len(files), 'files')
+totals['total'] = sum(totals.values(), Counter())
+for group, counts in totals.items():
+    print(group, *(counts[k] for k in 'BFIETAP'), sum(counts[k] for k in 'BFIE'))
+for crate in ('aarch64', 'x86_64', 'port', 'ds', 'crypto', 'fossil', 'venti'):
+    print(crate, 'test', *(tests[crate][k] for k in 'BFIE'),
+          'remaining', *((totals[crate] - tests[crate])[k] for k in 'BFIE'))
+```
+
+## Current locations
+
+One-based lines of the keyword, grouped by kind; repeated numbers are distinct
+sites. Paths with no sites are omitted. `B` block · `F` function · `I` impl ·
+`E` extern block · `T` trait · `A` attribute · `P` function pointer type.
+
+```text
+aarch64/src/aead_fault.rs B:34,41,56,74,104,124,133,140,146,153,169,179,194,238,243,269 F:25,96
+aarch64/src/allocator.rs B:19,52
+aarch64/src/cache.rs B:18,27,33
+aarch64/src/exec.rs B:609,931,955,971,994,1030,1046,1056,1084
+aarch64/src/fault.rs B:239,454,673
+aarch64/src/fpu.rs B:212,232,246,252,346,391,404,433,470,520,538 F:206,226
+aarch64/src/io.rs B:26,37,49,60,73,83,93,103,113
+aarch64/src/kmem.rs B:40,47,54,61,68,75,82,89,96,103 E:5
+aarch64/src/main.rs B:127,129,188,308,695,812,831,863 E:118 A:137,678
+aarch64/src/maplog.rs B:90,121,127,135,362 I:153,227
+aarch64/src/pagealloc.rs B:41,310,404,450,457
+aarch64/src/platform/raspi3b/devcons.rs B:46
+aarch64/src/platform/raspi3b/mailbox.rs B:153,167
+aarch64/src/platform/virt/churngate.rs B:264,296
+aarch64/src/platform/virt/devcons.rs B:27,94
+aarch64/src/platform/virt/gic/gicv2.rs B:157
+aarch64/src/platform/virt/gic/gicv3.rs B:323,327,437,446,453,458,464,471,478,485
+aarch64/src/platform/virt/gic/mod.rs B:45,56,67,76,89,102
+aarch64/src/platform/virt/pci.rs B:491,504,510,521,532,552,784,877,1012,1204,1246,1407,1645,1665,1722,1737,1948,1956,2003,2014,2023,2055,2085,2211,2225,2509,2728,2988,3307
+aarch64/src/platform/virt/pl011.rs B:54,82,114,189,232
+aarch64/src/platform/virt/rtc.rs B:52
+aarch64/src/pre_mmu/util.rs B:45,58,86,105,123,172,183 F:168,181 A:35,92,101,114
+aarch64/src/pre_mmu/vminit.rs B:58,65,72,79,86,93,100,107,114,121,128,135,180,204,249,301,339,449,571,589,599,628,640,645 E:21 A:162
+aarch64/src/proc.rs B:599,825,846,863,898,935,967,1863,1907,1981,2066,2128,2171,2459,2595,2603,2671,2727,2815,2846,2916,2969,3037,3042,3050,3250,3293,4218,4273,4286,4327,4471,4493,4722,4735,4883,5776,5806,5844,6327,6401,6434,6467,6549 E:2663
+aarch64/src/proc_mig.rs B:87,541
+aarch64/src/registers.rs B:336,359,372
+aarch64/src/sharedseg.rs B:346,367,382,389,405,512,974,1230,1236,1358,1367,1446,1522,1683,1705,1710,1788,1943,2027,2068,2221,2224
+aarch64/src/smp.rs B:209,214,225,234,249,273,289,403,451,519,534,572,588 E:279,436 A:167,257
+aarch64/src/swap_arch.rs B:52,69,130,140,205,224,495,513,532,539,558,699,757,1512,1686,1752,1782,1812,1920,3043,3062
+aarch64/src/swtch.rs E:56
+aarch64/src/syscall.rs B:1279
+aarch64/src/textcopy.rs B:40,103,111,138,147,152,160,164,209,216,217,218,225 F:38,100
+aarch64/src/trap.rs B:41,63,82,95,108,121,132,212,239,398,662,674,738,805 F:658 E:17 A:393,657
+aarch64/src/usermem.rs B:176,189,218,224,236,261,295
+aarch64/src/vm.rs B:82,137,462,497,726,738,742,820,826,829,859,865,868,873,926,937,1130,1136,1139,1145,1181,1204,1221,1241,1270,1347,1355,1369,1390,1406,1422,1467,1488,1505,1537,1557,1621,1657,1689,1840 F:1365,1416,1462
+aarch64/src/vmdebug.rs B:91,139
+aarch64/src/vmm.rs B:50,61,72
+ds/src/setops_simd.rs B:61,85,107,129,157,193,231,279,323,368,464,483,502 F:148,187,223,269,316,361,409,422,435
+ds/src/tpht/growing.rs B:333,360
+port/src/allocator_tests.rs B:22,28,33,63,134,168,197,205,224,245,260,268,286,293,295,300,304,316,321,334,347,351,355,394,456,469,475,478,484,498,508
+port/src/devip/waker.rs B:81,131 F:92,98,108,117
+port/src/framestore.rs B:91,414,420,428 I:408 T:69
+port/src/globalalloc.rs B:36,52,71,101,181,294,360,379 F:50,69,85,129,341,352,355 I:60,119,340
+port/src/mcslock.rs B:62,116,177,242,255,275,296,328,336,351,419,433,453,469,509,517,532,587,594 I:204,207,387,390,555,558,607
+port/tests/aead_tlv.rs B:46,51,58,64 F:43,49,54,61 I:42
+port/tests/devproc_test.rs B:55,60,67,73 F:52,58,63,70 I:51
+port/tests/devsd_heap_rank.rs B:119,128,136,144 F:116,124,132,141 I:115
+port/tests/two_tier_swap.rs B:164,169,176 I:160
+riscv64/src/allocator.rs B:17
+riscv64/src/main.rs B:32 A:23
+riscv64/src/platform/nezha/devcons.rs B:26
+riscv64/src/platform/virt/devcons.rs B:26
+riscv64/src/runtime.rs B:33 A:11,28
+riscv64/src/sbi.rs B:25,77
+riscv64/src/smp.rs B:89,118,168,193,219,225,280,285,308,355,376
+riscv64/src/uart16550.rs B:27,43,62,72
+sys/src/lib/r9-venus/src/mapped.rs B:81,87
+sys/src/libstd_r9/examples/bigblock/src/main.rs B:143,151,157,161,165,169,176,182,186,190,194,209,396,405,421,457,462,477,483,508,511,514,541,603,616,628,636,644,648,658,682,696,717,752,755,770,788,798,820,823,852 F:43,75,86,98,118,164,181,185,200,389,400 A:42,74,85,97,117,199,504
+sys/src/libstd_r9/examples/clitest/src/main.rs B:145
+sys/src/libstd_r9/examples/elftest/src/main.rs B:152,162,170,175,181,187,198,210,221,227,232,238,244,399,416,472,482,496,507,525,530,565,576,586,595,602,615,940,944,1002 F:76,94,113,133,196,208,219,471,480,493,505 E:262 A:75,93,112,132,1099 P:508,522
+sys/src/libstd_r9/examples/factotum/src/main.rs B:411
+sys/src/libstd_r9/examples/gateprobes/src/arch_probe.rs B:129,165,293,306
+sys/src/libstd_r9/examples/perfbench/src/main.rs B:230,239,248,256,261,267,273,278,285,293,299,305,311,404,411,418,506,563,567,574,579,593,597,601,609,615,621,641,650 F:59,72,86,101,123,151,156,167,179,199,266,272,292,298 A:58,71,85,100,122,150,155,166,178,198,475
+sys/src/libstd_r9/examples/proctest/src/main.rs B:318,697,712
+sys/src/libstd_r9/examples/rc/src/main.rs B:76,81,89,127,205
+sys/src/libstd_r9/examples/ringtest/src/main.rs B:142,156,185,223 A:114
+sys/src/libstd_r9/examples/sdtest/src/main.rs B:141,151,159,164,170,176,182,341,347,423 F:65,83,102,122 A:64,82,101,121,957
+sys/src/libstd_r9/examples/segshare/src/main.rs B:108,117,125,134,170,178,191,217,235 F:115,123,131 A:143
+sys/src/libstd_r9/examples/segtest/src/main.rs B:110,138,152,155,174,177,193,196,202,214,224,226 A:113
+sys/src/libstd_r9/examples/semrace/src/main.rs B:172,181,190,198,205,212,218,330,384,406,418,487 F:58,71,85,100,120,125,136,148,197 A:57,70,84,99,119,124,135,147,401
+sys/src/libstd_r9/examples/srvtest/src/main.rs B:211,268,367,374
+sys/src/libstd_r9/examples/swapstress/src/main.rs B:120,128,134,138,142,146,150,157,163,167,171,263,291,296,300,384,395,414,429,505,547,604,605,623,670 F:52,63,75,95,141,145,162 E:182 A:51,62,74,94,455
+sys/src/libstd_r9/examples/synctest/src/main.rs B:445,456,501,649,654,660,669,678,691,717,727,736,786,815,831 F:594,610,631,875,893 A:593,609,630,874,892
+sys/src/libstd_r9/overlay/files/std/src/os/fd/owned.rs F:87,172
+sys/src/libstd_r9/overlay/files/std/src/os/fd/raw.rs F:104,160,179,317,342
+sys/src/libstd_r9/overlay/files/std/src/os/r9/mod.rs F:400
+sys/src/libstd_r9/overlay/files/std/src/sys/alloc/r9.rs B:100,402,445,449,487,553,561,568,600,617,625,639,665,675 F:587,606,631,646 I:117,394,583 E:66
+sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/mod.rs B:185 F:50,59,71,79 I:158
+sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/raw.rs B:478,490,499,505,519,534,638,658,668,677,688,718,730,739,801,841,853,874,899,911,925,934,943,952,960,974,983,990,1000,1008,1015,1026,1033,1045,1056,1069,1088 F:200,219,239,260,282,306,337,354,371,389,408,430,516,530,556,605,655,755,779,908,921 A:199,218,238,259,281,305,336,353,370,388,407,429,555,604,754,778 P:559,608
+sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/rt.rs B:140,245,254,256,271,281,283,286,296,312,323,337,366,400,432,436,496,528,558,585,607,616,627 F:136,167,307,429 I:121,125 A:76
+sys/src/libstd_r9/overlay/files/std/src/sys/thread_local/key/r9.rs B:70,77,87,109,119,166,172,175,178,206 F:105,116,126,190 P:30
+sys/src/libstd_r9/tests/stdsuite/alloc.rs B:107,117
+sys/src/libstd_r9/tests/stdsuite/env.rs B:15,24,42
+sys/src/libstd_r9/tests/stdsuite/os_r9.rs B:429,466
+sys/src/libstd_r9/tests/stdsuite/process.rs B:382,399,421,455,482
+tools/r9term/crates/r9term-android-ffi/src/android_host.rs B:246
+tools/r9term/crates/r9term-android-ffi/src/jni_bridge.rs B:130,393 A:91,110,143,154,166,185,203,217,234,253,270,341,354,364,376,412,434,446,476,488,502,518,531,548,568,583
+tools/r9term/crates/r9term-android-ffi/src/saf_fd.rs B:18,32,40 F:12
+tools/r9term/crates/r9term-android-ffi/src/surface_vk.rs B:351,364,412 F:345 I:335 E:323
+x86_64/src/aead_fault.rs B:23,38,42,61,80,104,108,123,138,166,169,185,194,208,253,263 F:33,99,157
+x86_64/src/allocator.rs B:23,59
+x86_64/src/cache.rs B:41,52
+x86_64/src/cpu.rs B:72,83,101,120,152,177,206,256,272,290,312,356,369,417,440,462 F:96,112,145,171,269,286,457
+x86_64/src/dat.rs B:179,196,512,520,536,576,593 F:505
+x86_64/src/directmap.rs B:623,637,704,713
+x86_64/src/exec.rs B:623,954,1740,1743,1849
+x86_64/src/fault.rs B:493
+x86_64/src/fpu.rs B:335,349,365,392,409,426,435,529,566,613,686,706,718,747,848,866,981 F:329,385
+x86_64/src/kstack.rs B:120,171,209,216
+x86_64/src/main.rs B:142,156,187,487,516,556,618,631,645,657,798,814,1113,1148 F:508 E:136 A:81,98,101,145,613
+x86_64/src/maplog.rs I:45,65
+x86_64/src/pagealloc.rs B:33,546
+x86_64/src/pio.rs B:6,18,30,47 F:1,13,25,42
+x86_64/src/platform/q35/acpi.rs B:727
+x86_64/src/platform/q35/churngate.rs B:254,286
+x86_64/src/platform/q35/devcons.rs B:39,57
+x86_64/src/platform/q35/dmar.rs B:65
+x86_64/src/platform/q35/ioapic.rs B:159,166,172,235,278,292
+x86_64/src/platform/q35/lapic.rs B:185,195,206,216,253,308,326,375,380,417,441,491,498
+x86_64/src/platform/q35/mod.rs B:43,99
+x86_64/src/platform/q35/netgate.rs B:251,270
+x86_64/src/platform/q35/pci.rs B:396,430,467,474,481,490,974,1112,1118,1124,1130,1136,1146,1153,1230,1235,1240,1245,1250,1255,1270,1491,1715,1764,1926,2104,2183,2247,2262,2503,2511,2558,2569,2578,2607,2729,2749,2774,2794,3040,3367
+x86_64/src/platform/q35/rtc.rs B:187
+x86_64/src/platform/q35/timer.rs B:144,175,209,230,239,445
+x86_64/src/proc.rs B:743,776,808,839,852,879,885,894,1041,1142,1151,1178,1217,1290,1308,1350,1368,1385,1397,1405,1413,1592,1645,1660,1683,1950,1963,1980,2008,2018,2026,2067,2097,2120,2142,3103,3137,3140,3155,3517,3525,3672,3780,3819,3902,3961,4046,4249,5198,5521,5982,6008,6452,6546,6620,6757,6926,6956,7000,7331,7361,7642,7661,7668,7672,7697,7724,7734,7738,7848,7880,8015 F:3871,3884 E:1585,1609 A:3870
+x86_64/src/proc_mig.rs B:85,534
+x86_64/src/seg.rs B:254,396,427 F:250,390,423
+x86_64/src/sharedseg.rs B:346,354,362,380,487,1256,1387,1727,2098,2170,2174,2241,2275,2278,2382,2393,2524,2593
+x86_64/src/smp.rs B:146,184,190,201,312,330,352,372,410,422 E:115
+x86_64/src/swap_arch.rs B:57,74,345,353,415,431,744,749,926,986,3112,3328,3365,3399,3406,4150,4167
+x86_64/src/swtch.rs F:56,92 A:54,55
+x86_64/src/syscall.rs B:199,208,1298,2863,3752
+x86_64/src/trap.rs B:67,141,635,658,703,713,750,768 F:59,153,182,227,255,421,508,579 A:150,151,180,181,225,226,253,254,419,420,506,507,577,578 P:52
+x86_64/src/uart16550.rs B:48,61,82,94
+x86_64/src/usermem.rs B:199,212,245,251,263,286,328
+```
+
+## Historical audit notes
+
+The following change records describe their respective revisions only. Their
+counts, line numbers, policy snapshots and build results are **superseded** by
+the inventory above. They preserve the reasoning behind the wrappers, prior
+eliminations and the third-party dependency review. References within these
+notes to earlier reconciliation or per-file tables refer to the historical
+version (`git show 34ec05da:UNSAFE-AUDIT.md`).
+
+<details>
+<summary>Revision-specific notes through the native desktop cutover</summary>
 
 **Phase 3 delta (crypto/ and ds/ join, 2026-11-24):** two workspace crates join
 the contract (CONTEXT D-09, D-10, D-11, D-12).  `ds/` is per-module forbidden
@@ -1996,92 +2247,6 @@ uartpl011 (tree-wide: no driver touches io.rs directly anymore).  The
 | port/devip/waker.rs (mounted as `devip_waker`) — the 08-02 smoltcp waker bridge: the RawWaker vtable (clone/wake/wake_by_ref/drop fns + the shared wake path's slot deref block) + `Waker::from_raw` in `waker_for` | fn ×4, block ×2 | constructing a `core::task::Waker` is irreducibly unsafe (no safe constructor exists).  **Invariant: the wakee-pid slot is armed (written) before registration, read at wake, and never outlives the conv** (`&'static WakeSlot` makes it mechanical — slots live in conv-table/test statics).  The vtable wake records into the seam's pending-wake set only — never the wake hook directly (wake-after-drop, stack.rs's header).  Host pins (a)/(b) in `port/src/devip_tests.rs` exercise the wake path. |
 | port/fdt.rs — NONE (wave 2) | — | `from_usize` removed; `header_totalsize` + `new` are fully safe (the raw-pointer two-pass lives at the aarch64/riscv64 boot callers) |
 
-## Per-file inventories (measured 2026-11-26, CORR-05)
-
-Every tracked `.rs` file with a production `unsafe` token, counted by the
-comment-stripping static scan (blocks / unsafe fns / unsafe extern blocks;
-cfg(test) module contents are excluded and totalled separately).  Both arch
-crates are lint-opted-in, so every listed block carries a `// SAFETY:` comment
-— clippy `undocumented_unsafe_blocks = deny` is green on the virtshell and
-q35cpu gate configs, and the scan finds zero undocumented production sites in
-cfg-gated code as well.
-
-### aarch64/src — 196 blocks, 9 unsafe fns, 7 extern blocks (test-only: 6 blocks)
-
-| File | Blocks | fns | ext | Surface |
-|---|---|---|---|---|
-| `allocator.rs` | 1 | 0 | 0 | the global allocator's arena static init (05-07: the unlocked diagnostic reads are gone; heap_stats/heap_census delegate through the IrqSpinLock-guarded GlobalQuickAlloc) |
-| `exec.rs` | 6 | 0 | 0 | KZERO-alias image-page writes and seed-stack/argv construction |
-| `fault.rs` | 2 | 0 | 0 | the demand pager's user-page fills through the live TTBR0 |
-| `fpu.rs` | 10 | 2 | 0 | FP/SIMD (q0-q31/FPCR/FPSR) save/restore, per-CPU `CpuFp` in the PerCpu slot (TPIDR_EL1, 05-10), `with_simd` (+1 test-only block) |
-| `io.rs` | 9 | 0 | 0 | the MMIO-volatility primitives every driver rides |
-| `kmem.rs` | 9 | 0 | 1 | kernel.ld boundary symbols (addresses only, never contents) |
-| `main.rs` | 7 | 0 | 1 | link-syms, DTB two-pass, the idle wfi, the boot-time TTBR0 switch + first EL0 entry (05-22: the secondary_main wfi park is gone — the real bring-up tail is safe calls only; Task 2 adds the secondary's CPACR_EL1.FPEN write + its trailing `isb` block) |
-| `pagealloc.rs` | 2 | 0 | 0 | `VirtPage4KGuard` deref pair |
-| `platform/raspi3b/devcons.rs` | 1 | 0 | 0 | write-once UART cell at platform init |
-| `platform/raspi3b/mailbox.rs` | 2 | 0 | 0 | the mailbox's mapped request page |
-| `platform/virt/churngate.rs` | 2 | 0 | 0 | gate marker cells (single-writer boot / single-reader) |
-| `platform/virt/devcons.rs` | 2 | 0 | 0 | write-once UART cell at platform init |
-| `platform/virt/gic/gicv2.rs` | 1 | 0 | 0 | the GICD_SGIR SGI write's dsb ishst barrier (05-09) |
-| `platform/virt/gic/gicv3.rs` | 10 | 0 | 0 | redistributor wake, ICC system registers, SGI emission + the ICC_SGI1R_EL1 write (05-09) |
-| `platform/virt/gic/mod.rs` | 6 | 0 | 0 | GIC write-once cell, lock-free IRQ ack/eoi reads + the send_sgi and init_secondary_cpu dispatches (05-09) |
-| `platform/virt/pci.rs` | 7 | 0 | 0 | DTB/ECAM discovery and virtio-net bind: publish-once cells (PCI_DISCOVERY, VIRTIO_NET_INTID) + MMIO; VIRTIO_NET's cell derefs are gone (05-10: IrqSpinLock at NetIrq 90, never held across the port wake/ingress callbacks) |
-| `platform/virt/pl011.rs` | 5 | 0 | 0 | PL011_RANGE publish-once (05-10: CONS_RX is IrqSpinLock at Console 100 — the ring's four raw derefs are gone) |
-| `platform/virt/rtc.rs` | 1 | 0 | 0 | PL031 MMIO read on the mapped rw_device page |
-| `pre_mmu/util.rs` | 7 | 2 | 0 | pre-driver early console: fixed-PA MMIO, identity-mapped pre-MMU |
-| `pre_mmu/vminit.rs` | 23 | 0 | 1 | pre-MMU boot: identity-map page-table construction, isb/tlbi, DTB parse |
-| `proc.rs` | 29 | 0 | 1 | the process machinery floor: link-syms, KZERO+PA table/page writes, switch/resume ABI, ProcGuard + the per-CPU sched_context seed (05-10: the CURFRAME/CURKSTACK accessor trio moved to safe PerCpu atomic stores; PROC_TABLE/SHARED_PAGES/RFMEM_FAMILIES/SEM_WAITERS are ranked IrqSpinLocks; `wake_pending` + `wake_locked`/`block()` close Pitfall 4; `RunQueues` drives `pick_next`; 05-22 Task 2: the deferred moribund reap's two PerCpu-slot blocks; 05-23: `release_left_proc`'s current-proc pid read — the kstack-ownership release) |
-| `smp.rs` | 10 | 0 | 1 | per-CPU PerCpu (TPIDR_EL1), PSCI CPU_ON (hvc/smc), DTB /cpus+/psci, DAIF save/restore, TLB flush, SmpArch registration (05-09) |
-| `swtch.rs` | 0 | 0 | 1 | the context-switch ABI (swtch.S); one host-test twin fn |
-| `textcopy.rs` | 8 | 2 | 0 | rfork text-copy emit/call and the I-cache selftest (RO text under KZERO aliases) (+5 test-only blocks) |
-| `trap.rs` | 10 | 0 | 1 | the trap-vector interface: VBAR install, DAIFClr/DAIFSet (05-23 adds `mask_irq`, the sched loop's entry discipline), trap.S entry ABI, wfi parks, the `current_sp` primitive (05-22's secondary sched-stack seed read) |
-| `usermem.rs` | 7 | 0 | 0 | THE single user-memory materialization point (UserSlice/UserSliceMut/UserPtr/UserString) |
-| `vm.rs` | 16 | 3 | 0 | page-table machinery: TTBR/TLB/barrier asm, entry writes, recursive-mapping resolution |
-| `vmdebug.rs` | 2 | 0 | 0 | read-only recursive-mapping walk (print path) |
-
-### x86_64/src — 186 blocks, 32 unsafe fns, 4 extern blocks (test-only: 11 blocks, 2 fns)
-
-| File | Blocks | fns | ext | Surface |
-|---|---|---|---|---|
-| `allocator.rs` | 1 | 0 | 0 | the global-allocator arena's one-time static construction (05-07: `static mut` HEAP/ALLOC became SyncUnsafeCell, and the unlocked diagnostic reads moved under the IrqSpinLock guard) |
-| `cpu.rs` | 16 | 8 | 0 | CPL-0 instruction primitives: `ltr`/`lgdt`/`lidt`, `_rdmsr`/`wrmsr`, `wrgsbase`, `write_cr4`/`xsetbv` (the fns); flags/sti/cli/cpuid/rdtsc/rdrand/rdseed/cr4 blocks (05-15: `cr4`/`write_cr4`/`xsetbv` + `CR4_OSXSAVE` — the MEM-18 OSXSAVE/XCR0 arm's primitives) |
-| `dat.rs` | 7 | 1 | 0 | Ureg↔saved-frame copies, the Mach's CpuFp cell write, `Mach::init`'s GDT/IDT/TSS load, `mach_ptr`'s `%gs:0` read + `this_mach`'s deref (05-11); 05-12: the Mach gains `park_context` (the per-CPU one-way boot park slot — safe field, count unchanged); 05-24: the Mach gains the kstack-ownership triple (`cur_kstack`/`sched_from`/`moribund_reap` — safe fields) and `Mach::init` writes the Option explicitly (+1, the `fpu` pattern) |
-| `directmap.rs` | 2 | 0 | 0 | the direct map's boot-time build (`init`, cfg(not(test))): zeroing a fresh table page through the alias, and the proof that writes and reads back the first and last frame of every mapped span through the map itself |
-| `exec.rs` | 4 | 0 | 0 | KZERO-alias writes into just-mapped image pages, and the seed's writes into the eager stack pages (`write_stack_bytes`, one block for every page span) (+2 test-only blocks) |
-| `fpu.rs` | 16 | 2 | 0 | format-dispatched FXSAVE64/XSAVE64/XSAVEOPT64 + FXRSTOR64/XRSTOR64 save/restore asm (`save_raw`/`restore_raw`, 05-15 MEM-18: the CPUID-gated AVX/XSAVE switch — 832-byte align-64 `FpState`, `arm_xsave`'s CR4.OSXSAVE + XCR0 = 0x7 arm, `init_bsp`'s back-out arm, `KernelSimd::drop`'s gated `vzeroupper`), per-CPU `CpuFp` in the Mach slot (`%gs:0`, 05-12 — the hardcoded `KMACH` deref is gone), `with_simd` (+1 test-only block) |
-| `kstack.rs` | 1 | 0 | 0 | the kernel-stack arena's boot-time zeroing (one `write_bytes` through the KZERO alias) (+2 test-only blocks: the host seam's 16 KiB alloc/dealloc stand-in) |
-| `main.rs` | 14 | 1 | 1 | boot descriptor arming, the mb2 stash slice, `arm_syscall_entry`'s MSR program, `halt`'s cli/hlt, the BSP's Mach identity + LAPIC online publish (05-12); `ap_main`'s full AP bring-up (05-12, replacing the 05-11 stub in place: the Mach reborrow, the GS-base MSR writes, the GDT/IDT/TSS init, the SYSCALL MSR call); extern: the l.S link-syms.  (The row read 9 at CORR-05 — measured 10 at the 05-11 base; the +1 is a stale-row correction, not new code.) |
-| `pio.rs` | 6 | 6 | 0 | the port-I/O primitives (`inb`/`inw`/`inl`/`outb`/`outw`/`outl`, CPL 0) |
-| `platform/q35/acpi.rs` | 1 | 0 | 0 | bounds-checked volatile byte reads of firmware tables |
-| `platform/q35/churngate.rs` | 2 | 0 | 0 | the churn gate's one-shot stash cells (single writer at boot / single reader) |
-| `platform/q35/devcons.rs` | 2 | 0 | 0 | COM1 port I/O + the write-once console cell at platform init |
-| `platform/q35/ioapic.rs` | 5 | 0 | 0 | IOAPIC select/data MMIO window (bounds-checked base) |
-| `platform/q35/lapic.rs` | 13 | 0 | 0 | identity-mapped LAPIC MMIO and x2APIC register MSRs; the ICR IPI write (xAPIC ICR pair + delivery-status poll; x2APIC `mfence; lfence; wrmsr(0x830)`, SDM §10.12.9); `current_apic_id`'s hardware-derived ID read; `init_ap`'s AP-side enable + deadline arm |
-| `platform/q35/mod.rs` | 2 | 0 | 0 | the publish-once ACPI cell (write at print_machine_info, lock-free reads) |
-| `platform/q35/netgate.rs` | 2 | 0 | 0 | the net gate driver's `hlt` park loops |
-| `platform/q35/pci.rs` | 25 | 0 | 0 | MCFG/ECAM MMIO walks, the 0xCF8/0xCFC config mechanism (05-12: serialized across CPUs under `PCI_CFG_PORTS` at `LockRank::DevTop` 10, T-05-22), publish-once discovery/bind cells, virtio-net IRQ path (05-12: `VIRTIO_NET` is an `IrqSpinLock` at `LockRank::NetIrq` 90 — the three raw cell derefs are gone; the handler runs in locked phases with the port callbacks after each guard drop) |
-| `platform/q35/timer.rs` | 6 | 0 | 0 | TSC-deadline/CPUID check, publish-once timer state cells (05-11: +1 for `state()`'s cell read — the AP LAPIC-timer arming input) |
-| `proc.rs` | 30 | 1 | 2 | the process machinery floor: `first_entry` ABI, pml4 map/unmap through the KZERO alias, brk/rfork unwind, link-syms (+3 test-only blocks, 1 fn).  05-12 (SMP-02/03): the CURFRAME accessor pair and `scheduler_stack_top`'s hardcoded `KMACH` deref are gone (the live-frame record and the stack top read the calling CPU's `Mach` via `%gs:0`); `PROC_TABLE` is an `IrqSpinLock` at `LockRank::ProcTable` (50), `SHARED_PAGES`/`RFMEM_FAMILIES`/`SEM_WAITERS` at `VmShared` (30); `Proc::wake_pending` + `wake_locked` + `sched()`'s flag-consume close Pitfall 4; `RUN_QUEUES` (`port::sched::RunQueues`) drives `pick_next`'s `pop_or_steal`; `set_tss_rsp0` writes the calling CPU's own `Mach.tss`; `boot_pml4_pa` declares the `bootpml4` link-sym beside `kernel_half_entries`' (the AP trampoline's CR3 input); 05-24: `release_left_proc`'s current-proc pid read, `defer_root_kstack_reap`'s slot write and `reap_moribund`'s slot take — the kstack-ownership release + deferred moribund reap (the aarch64 339036f port) |
-| `seg.rs` | 3 | 3 | 0 | GDT/IDT/TSS `load` (the fns) on architecturally valid tables |
-| `smp.rs` | 11 | 0 | 1 | the SIPI trampoline copy into PA 0x8000, the AP Mach `alloc_zeroed` + mailbox volatile writes, the IRQ save/restore asm pair, `invlpg`/CR3-reload flush, the Mach-registry reads (05-11); 05-12: `num_online_cpus` reads the plain `ONLINE_CPUS` atomic (its per-slot Mach deref is gone), and the AP self-publishes its slot (`publish_ap_mach`, safe code); 05-24: `cur_kstack_of`'s cross-CPU Mach deref (debug-only — the pick_next tripwire's witness read); extern: the trampoline link-syms |
-| `swtch.rs` | 0 | 1 | 0 | `swtch` context-switch ABI (+1 host-test twin fn) |
-| `syscall.rs` | 1 | 0 | 0 | the `trap_return` tail call on the seeded frame (+3 test-only blocks) |
-| `trap.rs` | 6 | 9 | 0 | the trap-vector interface: `intr_stubs` emitter, `as_thunk`, `intrspecial` (canonical bit-63 GS test, 05-11)/`intrregular`/`intrcommon`, `syscallentry`/`syscallreturn`, `trap_return`; IPI dispatch for LAPIC 0xF0/0xF1 (05-11); 05-12: `dispatch_irq` threads the ring-3-origin `user_interrupted` gate into `proc::preempt` (SMP-03, the 05-22 double-run-tear gate — count-neutral); 05-24: `mask_irq` (a safe `cpu::cli()` wrapper — the sched loop's entry discipline) and `dispatch_irq` defers `preempt` until after the LAPIC EOI (safe reordering — count-neutral) |
-| `uart16550.rs` | 2 | 0 | 0 | COM1 port I/O (putb/getb).  05-12 (SMP-03): the dev_exec `cons_rx` ring is an `IrqSpinLock` at `LockRank::Console` (100) — its three raw `SyncUnsafeCell` derefs are gone — and the not(dev_exec) `rx_echo` sweep serializes under `SERIAL` (same rank) against per-CPU ticks |
-| `usermem.rs` | 7 | 0 | 0 | the single validated user-memory entry point (UserSlice/UserSliceMut) |
-
-### Out of scope (never compiled by the gates — classified by count only)
-
-| Crate | File | unsafe tokens |
-|---|---|---|
-| riscv64 | allocator.rs 1, main.rs 1, nezha/devcons.rs 1, virt/devcons.rs 1, runtime.rs 1, sbi.rs 2, uart16550.rs 4 | **11** (+ 1 `static mut` declaration in nezha/devcons.rs, an additional non-token site) |
-
-Rationale: the gates never compile riscv64; elimination work there would be
-unverifiable — recorded, not touched.  x86_64 left this table at CORR-05
-(2026-11-26): it is lint-opted-in and inventoried above.  The legacy row's two
-entries named files deleted with the old x86_64 generation and are dropped.
-riscv64's audit horizon is the Phase 7 sync.
-
 ## asm! consolidation note (wave 3 — landed)
 
 asm! exists ONLY in the named floor modules (aarch64): trap.rs (the vector
@@ -2268,3 +2433,5 @@ needed by large preserved framebuffer resizes adds two blocks:
 that contiguous, mapped run.  Mapping failure returns every frame before the
 block is published.  Counts: aarch64 lint-visible blocks 198 → 200 (+2
 `// SAFETY:` annotations); x86_64 and the portable crates are unchanged.
+
+</details>
