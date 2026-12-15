@@ -1,6 +1,9 @@
 //! Format dispatch, the Plan 9 `image(6)` container, and the raw video
 //! formats `yuv` and `v210`.
 
+use std::fmt;
+use std::io::Cursor;
+
 use crate::pixel::{Image, Rgba};
 use crate::{bmp, gif, ico, jpeg, png, ppm, tga};
 
@@ -72,7 +75,95 @@ impl Format {
 }
 
 fn looks_like_plan9(data: &[u8]) -> bool {
-    decode_plan9(data).is_ok()
+    plan9_header(data).is_ok_and(|(_, width, height, bpp)| {
+        (width as u64 * height as u64)
+            .checked_mul(bpp as u64)
+            .is_some_and(|needed| needed <= (data.len() - 60) as u64)
+    })
+}
+
+/// Limits enforced before any pixel buffer is allocated or data decompressed.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct DecodeBounds {
+    pub max_input: usize,
+    pub max_axis: u32,
+    pub max_pixels: u64,
+}
+
+impl DecodeBounds {
+    pub const WALLPAPER: DecodeBounds =
+        DecodeBounds { max_input: 16 << 20, max_axis: 8192, max_pixels: 16 << 20 };
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DecodeError {
+    OverBudget,
+    Unsupported,
+    Corrupt(String),
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DecodeError::OverBudget => f.write_str("over decode budget"),
+            DecodeError::Unsupported => f.write_str("unsupported format"),
+            DecodeError::Corrupt(why) => write!(f, "corrupt image: {why}"),
+        }
+    }
+}
+
+fn bounded_error(err: image::ImageError) -> DecodeError {
+    match err {
+        image::ImageError::Limits(_) => DecodeError::OverBudget,
+        image::ImageError::Unsupported(_) => DecodeError::Unsupported,
+        other => DecodeError::Corrupt(other.to_string()),
+    }
+}
+
+/// Decode PNG, JPEG, BMP, GIF (first frame), PNM or TGA within `bounds`,
+/// probing the header under dimension and allocation limits first.
+pub fn decode_bounded(
+    data: &[u8],
+    format: Format,
+    bounds: DecodeBounds,
+) -> Result<Image, DecodeError> {
+    let format = match format {
+        Format::Png => image::ImageFormat::Png,
+        Format::Jpeg => image::ImageFormat::Jpeg,
+        Format::Bmp => image::ImageFormat::Bmp,
+        Format::Gif => image::ImageFormat::Gif,
+        Format::Ppm => image::ImageFormat::Pnm,
+        Format::Tga => image::ImageFormat::Tga,
+        Format::Ico | Format::Plan9 => return Err(DecodeError::Unsupported),
+    };
+    if data.len() > bounds.max_input {
+        return Err(DecodeError::OverBudget);
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(bounds.max_axis);
+    limits.max_image_height = Some(bounds.max_axis);
+    // Worst case: 16-bit RGBA native output plus its 8-bit conversion.
+    limits.max_alloc = Some(bounds.max_pixels.saturating_mul(12));
+    let reader = |limits: image::Limits| {
+        let mut reader = image::ImageReader::with_format(Cursor::new(data), format);
+        reader.limits(limits);
+        reader
+    };
+    let (width, height) = reader(limits.clone()).into_dimensions().map_err(bounded_error)?;
+    if width == 0 || height == 0 {
+        return Err(DecodeError::Corrupt("empty image".into()));
+    }
+    if width > bounds.max_axis
+        || height > bounds.max_axis
+        || width as u64 * height as u64 > bounds.max_pixels
+    {
+        return Err(DecodeError::OverBudget);
+    }
+    let decoded = reader(limits).decode().map_err(bounded_error)?;
+    if (decoded.width(), decoded.height()) != (width, height) {
+        return Err(DecodeError::Corrupt("dimensions changed while decoding".into()));
+    }
+    Ok(Image::from_rgba_image(decoded.into_rgba8()))
 }
 
 pub fn decode(data: &[u8], format: Option<Format>) -> Result<Image, String> {
@@ -127,7 +218,8 @@ pub fn encode_plan9(image: &Image) -> Vec<u8> {
     out
 }
 
-pub fn decode_plan9(data: &[u8]) -> Result<Image, String> {
+/// Channel string, width, height and bytes per pixel, without allocating pixels.
+fn plan9_header(data: &[u8]) -> Result<(String, u32, u32, usize), String> {
     if data.starts_with(b"compressed\n") {
         return Err("compressed Plan 9 images are not supported".into());
     }
@@ -138,12 +230,12 @@ pub fn decode_plan9(data: &[u8]) -> Result<Image, String> {
         String::from_utf8_lossy(&data[index * 12..index * 12 + 11]).trim().to_string()
     };
     let chan = field(0);
-    let min_x: i32 = field(1).parse().unwrap_or(0);
-    let min_y: i32 = field(2).parse().unwrap_or(0);
-    let max_x: i32 = field(3).parse().map_err(|_| "bad Plan 9 image width")?;
-    let max_y: i32 = field(4).parse().map_err(|_| "bad Plan 9 image height")?;
-    let width = (max_x - min_x).max(0) as u32;
-    let height = (max_y - min_y).max(0) as u32;
+    let min_x = i64::from(field(1).parse::<i32>().unwrap_or(0));
+    let min_y = i64::from(field(2).parse::<i32>().unwrap_or(0));
+    let max_x = i64::from(field(3).parse::<i32>().map_err(|_| "bad Plan 9 image width")?);
+    let max_y = i64::from(field(4).parse::<i32>().map_err(|_| "bad Plan 9 image height")?);
+    let width = u32::try_from((max_x - min_x).max(0)).map_err(|_| "Plan 9 image too wide")?;
+    let height = u32::try_from((max_y - min_y).max(0)).map_err(|_| "Plan 9 image too tall")?;
     if width == 0 || height == 0 {
         return Err("empty Plan 9 image".into());
     }
@@ -153,8 +245,16 @@ pub fn decode_plan9(data: &[u8]) -> Result<Image, String> {
         "k8" => 1,
         other => return Err(format!("unsupported Plan 9 channel string {other}")),
     };
+    Ok((chan, width, height, bytes_per_pixel))
+}
+
+pub fn decode_plan9(data: &[u8]) -> Result<Image, String> {
+    let (chan, width, height, bytes_per_pixel) = plan9_header(data)?;
     let body = &data[60..];
-    let needed = bytes_per_pixel * width as usize * height as usize;
+    let needed = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(bytes_per_pixel))
+        .ok_or("Plan 9 image too large")?;
     if body.len() < needed {
         return Err("truncated Plan 9 image pixels".into());
     }
@@ -365,8 +465,8 @@ pub fn palette(image: &Image) -> Vec<Rgba> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Format, decode, decode_plan9, decode_v210, decode_yuv420, encode, encode_plan9,
-        encode_v210, encode_yuv420, palette,
+        DecodeBounds, DecodeError, Format, decode, decode_bounded, decode_plan9, decode_v210,
+        decode_yuv420, encode, encode_plan9, encode_v210, encode_yuv420, palette,
     };
     use crate::pixel::{Image, Rgba};
 
@@ -436,5 +536,54 @@ mod tests {
         let decoded = decode_v210(&encoded, 12, 4).unwrap();
         assert_eq!((decoded.width, decoded.height), (12, 4));
         assert!(palette(&image).len() > 2);
+    }
+
+    #[test]
+    fn bounded_decode_checks_input_axes_and_pixels_before_decoding() {
+        let bounds = DecodeBounds { max_input: 4096, max_axis: 16, max_pixels: 64 };
+        let image = gradient(8, 8);
+        for format in [Format::Ppm, Format::Bmp, Format::Tga, Format::Gif, Format::Png] {
+            let bytes = encode(&image, format);
+            assert_eq!(decode_bounded(&bytes, format, bounds).unwrap(), image, "{format:?}");
+        }
+        let jpeg = encode(&image, Format::Jpeg);
+        assert_eq!(decode_bounded(&jpeg, Format::Jpeg, bounds).unwrap().width, 8);
+        let tight = DecodeBounds { max_input: 4096, max_axis: 16, max_pixels: 63 };
+        for format in
+            [Format::Ppm, Format::Bmp, Format::Tga, Format::Gif, Format::Png, Format::Jpeg]
+        {
+            let bytes = encode(&image, format);
+            assert_eq!(
+                decode_bounded(&bytes, format, tight),
+                Err(DecodeError::OverBudget),
+                "{format:?}"
+            );
+            let narrow = DecodeBounds { max_axis: 7, ..bounds };
+            assert_eq!(decode_bounded(&bytes, format, narrow), Err(DecodeError::OverBudget));
+            let short = DecodeBounds { max_input: bytes.len() - 1, ..bounds };
+            assert_eq!(decode_bounded(&bytes, format, short), Err(DecodeError::OverBudget));
+        }
+        assert!(matches!(
+            decode_bounded(b"P6\n2 2\n255\n\0", Format::Ppm, bounds),
+            Err(DecodeError::Corrupt(_))
+        ));
+        assert_eq!(
+            decode_bounded(b"P6\n100000 100000\n255\n", Format::Ppm, bounds),
+            Err(DecodeError::OverBudget)
+        );
+        assert_eq!(
+            decode_bounded(&encode(&image, Format::Ico), Format::Ico, bounds),
+            Err(DecodeError::Unsupported)
+        );
+    }
+
+    #[test]
+    fn plan9_probe_survives_hostile_headers() {
+        let mut header = Vec::new();
+        for field in ["r8g8b8", "-2147483648", "-2147483648", "2147483647", "2147483647"] {
+            header.extend_from_slice(&super::fixed_field(field));
+        }
+        assert!(decode_plan9(&header).is_err());
+        assert_eq!(Format::sniff(&header), None);
     }
 }
