@@ -6,11 +6,24 @@
 //! the desktop are emitted as one [`Scene`].  Externally bound `#G`
 //! surfaces keep their `gpu_res_id` in [`GpuSurface`] for the host-blit
 //! path; the compositor never copies guest pixels.
+//!
+//! A configured [`GpuiStyle`] maps theme roles and border width onto quads.
+//! Shadows, wallpaper textures and body opacity are emitted only when the
+//! presenter's [`PresenterCapabilities`] say it renders them faithfully;
+//! otherwise the frame degrades to opaque fills and records a
+//! [`GpuiDiagnostic`] so the caller can route effects to the native renderer.
+//! External `#G` surfaces are always opaque: the host blit never blends.
 
+use r9_desktop_config::{ResolvedDesktop, Rgba, ShadowSpec};
 use r9_draw::{Color, Rectangle};
-use r9_gpui::scene::{Quad, Scene, ScenePrimitive};
+use r9_gpui::atlas::AtlasTile;
+use r9_gpui::presenter::PresenterCapabilities;
+use r9_gpui::scene::{PolychromeSprite, Quad, Scene, ScenePrimitive, Shadow};
 use r9_gpui::{PresentedFrame, PresenterError, ScenePresenter};
 
+use crate::effects::{scale_alpha, shadow_extent};
+use crate::geometry::WindowGeometry;
+use crate::theme::{Theme, to_draw_color};
 use crate::vdesk::VdeskManager;
 use crate::window::{
     BODY_COLOR, DESKTOP_COLOR, FOCUS_BORDER, IDLE_BORDER, TITLE_COLOR, WinId, WindowManager,
@@ -52,6 +65,71 @@ pub struct GpuiFrame {
     pub gpu_surfaces: Vec<GpuSurface>,
     /// Per-pass counters.
     pub stats: CompositorStats,
+    /// Requested effects the backend could not render, once each.
+    pub diagnostics: Vec<GpuiDiagnostic>,
+    /// Whether scene quads may carry translucent alpha.
+    pub alpha_capable: bool,
+}
+
+/// A configured effect the frame left out or kept opaque.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum GpuiDiagnostic {
+    /// Drop shadow requested; the backend lacks faithful shadows.
+    ShadowUnsupported,
+    /// Body opacity below 100%; the backend cannot blend.
+    OpacityUnsupported,
+    /// Wallpaper requested; no polychrome backend or no cached texture.
+    WallpaperUnsupported,
+    /// Translucency requested for this `#G` window; its blit stays opaque.
+    ExternalSurfaceOpaque(WinId),
+}
+
+/// The shared desktop style as the GPUI path consumes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuiStyle {
+    pub theme: Theme,
+    pub shadow: Option<ShadowSpec>,
+    pub opacity_focused: u8,
+    pub opacity_unfocused: u8,
+    /// A wallpaper image is configured.
+    pub wallpaper: bool,
+}
+
+impl GpuiStyle {
+    /// Opaque, shadowless, no wallpaper.
+    pub fn new(theme: Theme) -> Self {
+        Self { theme, shadow: None, opacity_focused: 100, opacity_unfocused: 100, wallpaper: false }
+    }
+
+    pub fn from_resolved(resolved: &ResolvedDesktop) -> Self {
+        Self {
+            theme: Theme::from_resolved(resolved),
+            shadow: resolved.shadow.clone(),
+            opacity_focused: resolved.opacity_focused,
+            opacity_unfocused: resolved.opacity_unfocused,
+            wallpaper: resolved.wallpaper.is_some(),
+        }
+    }
+
+    pub fn with_shadow(mut self, shadow: Option<ShadowSpec>) -> Self {
+        self.shadow = shadow;
+        self
+    }
+
+    pub fn with_opacity(mut self, focused: u8, unfocused: u8) -> Self {
+        self.opacity_focused = focused.min(100);
+        self.opacity_unfocused = unfocused.min(100);
+        self
+    }
+
+    pub fn with_wallpaper(mut self, wallpaper: bool) -> Self {
+        self.wallpaper = wallpaper;
+        self
+    }
+
+    fn opacity(&self, focused: bool) -> u8 {
+        if focused { self.opacity_focused } else { self.opacity_unfocused }
+    }
 }
 
 /// One desktop tab parsed from `/dev/wsys/vdesk`.
@@ -67,16 +145,101 @@ pub struct VdbarSlot {
     pub windows: usize,
 }
 
+struct VdbarColors {
+    bg: Color,
+    active: Color,
+    tab: Color,
+    text: Color,
+    badge: Color,
+}
+
+const LEGACY_VDBAR: VdbarColors = VdbarColors {
+    bg: Color(VDBAR_BG),
+    active: Color(VDBAR_ACTIVE),
+    tab: Color(VDBAR_TAB),
+    text: Color(0xFFFF_FFFF),
+    badge: Color(0x0B12_20FF),
+};
+
+struct FrameBuilder {
+    scene: Scene,
+    stats: CompositorStats,
+    gpu_surfaces: Vec<GpuSurface>,
+    diagnostics: Vec<GpuiDiagnostic>,
+}
+
+impl FrameBuilder {
+    fn quad(&mut self, quad: Quad) {
+        self.scene.push(ScenePrimitive::Quad(quad));
+    }
+
+    fn diagnose(&mut self, diagnostic: GpuiDiagnostic) {
+        if !self.diagnostics.contains(&diagnostic) {
+            self.diagnostics.push(diagnostic);
+        }
+    }
+}
+
+/// Role colours as quads may carry them on this backend.
+#[derive(Copy, Clone)]
+struct Painter {
+    alpha: bool,
+}
+
+impl Painter {
+    fn opaque(self, c: Rgba) -> Color {
+        to_draw_color(Rgba { a: 0xFF, ..c })
+    }
+
+    fn color(self, c: Rgba) -> Color {
+        if self.alpha { to_draw_color(c) } else { self.opaque(c) }
+    }
+
+    fn body(self, c: Rgba, opacity: u8) -> Color {
+        if self.alpha {
+            to_draw_color(Rgba { a: scale_alpha(c.a, opacity), ..c })
+        } else {
+            self.opaque(c)
+        }
+    }
+}
+
 /// A `rio` compositor over `r9-gpui` scenes.
 #[derive(Clone, Debug)]
 pub struct GpuiCompositor {
     screen: Rectangle,
+    style: Option<GpuiStyle>,
+    caps: PresenterCapabilities,
+    wallpaper_tile: Option<AtlasTile>,
 }
 
 impl GpuiCompositor {
-    /// Compose for a screen.
+    /// Compose for a screen with the legacy unconfigured colours.
     pub fn new(screen: Rectangle) -> Self {
-        Self { screen: screen.canonical() }
+        Self {
+            screen: screen.canonical(),
+            style: None,
+            caps: PresenterCapabilities::NONE,
+            wallpaper_tile: None,
+        }
+    }
+
+    /// Compose with a configured style for a backend declaring `caps`.
+    pub fn with_style(screen: Rectangle, style: GpuiStyle, caps: PresenterCapabilities) -> Self {
+        Self { style: Some(style), caps, ..Self::new(screen) }
+    }
+
+    pub fn style(&self) -> Option<&GpuiStyle> {
+        self.style.as_ref()
+    }
+
+    pub fn capabilities(&self) -> PresenterCapabilities {
+        self.caps
+    }
+
+    /// The decoded wallpaper already uploaded to the presenter's polychrome atlas.
+    pub fn set_wallpaper_tile(&mut self, tile: Option<AtlasTile>) {
+        self.wallpaper_tile = tile;
     }
 
     /// The screen rectangle.
@@ -115,26 +278,67 @@ impl GpuiCompositor {
 
     /// Build one scene and its external-surface descriptors.
     pub fn build_frame(&self, wm: &WindowManager) -> GpuiFrame {
-        let mut scene = Scene::new(self.screen);
-        scene.push(ScenePrimitive::Quad(Quad::new(self.screen, Color(DESKTOP_COLOR))));
-        let mut stats = CompositorStats::default();
-        let mut gpu_surfaces = Vec::new();
+        self.build_with(wm, self.caps)
+    }
 
+    fn build_with(&self, wm: &WindowManager, caps: PresenterCapabilities) -> GpuiFrame {
+        let mut out = FrameBuilder {
+            scene: Scene::new(self.screen),
+            stats: CompositorStats::default(),
+            gpu_surfaces: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        match &self.style {
+            None => {
+                out.quad(Quad::new(self.screen, Color(DESKTOP_COLOR)));
+                self.push_legacy_windows(&mut out, wm);
+                self.push_vdbar(&mut out.scene, &wm.vdesk, &LEGACY_VDBAR);
+            }
+            Some(style) => {
+                let paint = Painter { alpha: caps.alpha };
+                let t = &style.theme;
+                out.quad(Quad::new(self.screen, paint.opaque(t.desktop)));
+                if style.wallpaper {
+                    match self.wallpaper_tile.filter(|_| caps.polychrome) {
+                        Some(tile) => {
+                            out.scene.push(ScenePrimitive::PolychromeSprite(
+                                PolychromeSprite::new(self.screen, tile),
+                            ));
+                        }
+                        None => out.diagnose(GpuiDiagnostic::WallpaperUnsupported),
+                    }
+                }
+                self.push_styled_windows(&mut out, wm, style, caps, paint);
+                let vdbar = VdbarColors {
+                    bg: paint.color(t.vdbar_bg),
+                    active: paint.color(t.vdbar_active),
+                    tab: paint.color(t.vdbar_tab),
+                    text: paint.color(t.vdbar_text),
+                    badge: paint.color(t.vdbar_badge),
+                };
+                self.push_vdbar(&mut out.scene, &wm.vdesk, &vdbar);
+            }
+        }
+        GpuiFrame {
+            scene: out.scene,
+            gpu_surfaces: out.gpu_surfaces,
+            stats: out.stats,
+            diagnostics: out.diagnostics,
+            alpha_capable: caps.alpha,
+        }
+    }
+
+    fn push_legacy_windows(&self, out: &mut FrameBuilder, wm: &WindowManager) {
         for id in wm.visible_windows() {
             let Some(window) = wm.window(id) else { continue };
             let border = if window.current { FOCUS_BORDER } else { IDLE_BORDER };
             let width = if window.current { 4.0 } else { 2.0 };
-            scene.push(ScenePrimitive::Quad(
-                Quad::new(window.rect, Color(border)).with_border(Color(border), [width; 4]),
-            ));
-            scene.push(ScenePrimitive::Quad(Quad::new(window.titlebar_rect(), Color(TITLE_COLOR))));
+            out.quad(Quad::new(window.rect, Color(border)).with_border(Color(border), [width; 4]));
+            out.quad(Quad::new(window.titlebar_rect(), Color(TITLE_COLOR)));
             if window.has_gpu() {
-                stats.gpu_surfaces += 1;
-                scene.push(ScenePrimitive::Quad(Quad::new(
-                    window.content_rect(),
-                    Color(GPU_SURFACE_BG),
-                )));
-                gpu_surfaces.push(GpuSurface {
+                out.stats.gpu_surfaces += 1;
+                out.quad(Quad::new(window.content_rect(), Color(GPU_SURFACE_BG)));
+                out.gpu_surfaces.push(GpuSurface {
                     window_id: id,
                     gpu_res_id: window.gpu_res_id.unwrap_or(0),
                     dest: window.content_rect(),
@@ -142,10 +346,7 @@ impl GpuiCompositor {
                     height: window.gpu_height,
                 });
             } else {
-                scene.push(ScenePrimitive::Quad(Quad::new(
-                    window.content_rect(),
-                    Color(BODY_COLOR),
-                )));
+                out.quad(Quad::new(window.content_rect(), Color(BODY_COLOR)));
             }
             let label_rect = Rectangle::from_coords(
                 window.titlebar_rect().min.x + 8,
@@ -153,18 +354,86 @@ impl GpuiCompositor {
                 window.titlebar_rect().max.x - 8,
                 window.titlebar_rect().min.y + 12,
             );
-            scene.push(ScenePrimitive::Quad(Quad::new(
+            out.quad(Quad::new(
                 label_rect,
                 if window.current { Color(0x0F76_6EFF) } else { Color(0x6474_8BFF) },
-            )));
+            ));
             if window.dirty {
-                stats.damaged += 1;
+                out.stats.damaged += 1;
             }
-            stats.windows += 1;
+            out.stats.windows += 1;
         }
+    }
 
-        self.push_vdbar(&mut scene, &wm.vdesk);
-        GpuiFrame { scene, gpu_surfaces, stats }
+    fn push_styled_windows(
+        &self,
+        out: &mut FrameBuilder,
+        wm: &WindowManager,
+        style: &GpuiStyle,
+        caps: PresenterCapabilities,
+        paint: Painter,
+    ) {
+        let t = &style.theme;
+        if style.shadow.is_some() && !caps.shadows {
+            out.diagnose(GpuiDiagnostic::ShadowUnsupported);
+        }
+        if style.opacity_focused.min(style.opacity_unfocused) < 100 && !caps.alpha {
+            out.diagnose(GpuiDiagnostic::OpacityUnsupported);
+        }
+        for id in wm.visible_windows() {
+            let Some(window) = wm.window(id) else { continue };
+            let focused = window.current;
+            let geom = WindowGeometry::new(window.rect, t.border_width, true);
+            if let Some(spec) = style.shadow.as_ref().filter(|_| caps.shadows)
+                && let Some(shadow) = gpui_shadow(window.rect, spec)
+            {
+                out.scene.push(ScenePrimitive::Shadow(shadow));
+            }
+            if geom.has_border() {
+                for strip in geom.border_strips().into_iter().filter(|r| !r.is_empty()) {
+                    out.quad(Quad::new(strip, paint.color(t.border(focused))));
+                }
+            }
+            let title = geom.titlebar().filter(|r| !r.is_empty());
+            if let Some(title) = title {
+                out.quad(Quad::new(title, paint.color(t.title_bg)));
+            }
+            let content = geom.content();
+            let opacity = style.opacity(focused);
+            if window.has_gpu() {
+                out.stats.gpu_surfaces += 1;
+                if opacity < 100 {
+                    out.diagnose(GpuiDiagnostic::ExternalSurfaceOpaque(id));
+                }
+                if !content.is_empty() {
+                    out.quad(Quad::new(content, paint.opaque(t.gpu_placeholder)));
+                }
+                out.gpu_surfaces.push(GpuSurface {
+                    window_id: id,
+                    gpu_res_id: window.gpu_res_id.unwrap_or(0),
+                    dest: content,
+                    width: window.gpu_width,
+                    height: window.gpu_height,
+                });
+            } else if !content.is_empty() {
+                out.quad(Quad::new(content, paint.body(t.window_background(focused), opacity)));
+            }
+            if let Some(title) = title {
+                let label = Rectangle::from_coords(
+                    title.min.x + 8,
+                    title.min.y + 8,
+                    title.max.x - 8,
+                    title.min.y + 12,
+                );
+                if label.min.x < label.max.x && label.max.y <= title.max.y {
+                    out.quad(Quad::new(label, paint.color(t.title_label(focused))));
+                }
+            }
+            if window.dirty {
+                out.stats.damaged += 1;
+            }
+            out.stats.windows += 1;
+        }
     }
 
     /// Just the scene, for callers that do not need the pass-through table.
@@ -177,12 +446,12 @@ impl GpuiCompositor {
         self.build_frame(wm).gpu_surfaces
     }
 
-    fn push_vdbar(&self, scene: &mut Scene, vdesk: &VdeskManager) {
+    fn push_vdbar(&self, scene: &mut Scene, vdesk: &VdeskManager, colors: &VdbarColors) {
         let bar = self.vdbar_rect();
         if bar.is_empty() {
             return;
         }
-        scene.push(ScenePrimitive::Quad(Quad::new(bar, Color(VDBAR_BG))));
+        scene.push(ScenePrimitive::Quad(Quad::new(bar, colors.bg)));
         let slots = Self::vdbar_slots(vdesk);
         if slots.is_empty() {
             return;
@@ -200,7 +469,7 @@ impl GpuiCompositor {
                 break;
             }
             scene.push(ScenePrimitive::Quad(
-                Quad::new(tab, Color(if slot.active { VDBAR_ACTIVE } else { VDBAR_TAB }))
+                Quad::new(tab, if slot.active { colors.active } else { colors.tab })
                     .with_radius([4.0; 4]),
             ));
             let label_width = (slot.label.chars().count() * 6)
@@ -213,7 +482,7 @@ impl GpuiCompositor {
                     tab.min.x + 8 + label_width,
                     tab.min.y + 12,
                 ),
-                Color(0xFFFF_FFFF),
+                colors.text,
             )));
             if slot.windows > 0 {
                 let badge = Rectangle::from_coords(
@@ -222,23 +491,39 @@ impl GpuiCompositor {
                     tab.max.x - 6,
                     tab.min.y + 16,
                 );
-                scene.push(ScenePrimitive::Quad(Quad::new(badge, Color(0x0B12_20FF))));
+                scene.push(ScenePrimitive::Quad(Quad::new(badge, colors.badge)));
             }
         }
     }
 
-    /// Render a frame and clear the windows' damage bits on success.
+    /// Render a frame, gated by the presenter's capabilities, and clear the
+    /// windows' damage bits on success.
     pub fn compose(
         &self,
         wm: &mut WindowManager,
         presenter: &mut dyn ScenePresenter,
     ) -> Result<(PresentedFrame, GpuiFrame), PresenterError> {
         presenter.resize(self.screen.dx().max(1) as u32, self.screen.dy().max(1) as u32)?;
-        let frame = self.build_frame(wm);
+        let frame = self.build_with(wm, self.caps.intersect(presenter.capabilities()));
         let presented = presenter.render(&frame.scene)?;
         for window in wm.windows_mut() {
             window.dirty = false;
         }
         Ok((presented, frame))
     }
+}
+
+/// The spread, offset shadow shape, clipped to its blur extent.
+fn gpui_shadow(window: Rectangle, spec: &ShadowSpec) -> Option<Shadow> {
+    let clip = shadow_extent(window, spec)?;
+    let spread = i32::try_from(spec.spread).ok()?;
+    let bounds = Rectangle::from_coords(
+        window.min.x.checked_sub(spread)?.checked_add(spec.offset_x)?,
+        window.min.y.checked_sub(spread)?.checked_add(spec.offset_y)?,
+        window.max.x.checked_add(spread)?.checked_add(spec.offset_x)?,
+        window.max.y.checked_add(spread)?.checked_add(spec.offset_y)?,
+    );
+    let mut shadow = Shadow::new(bounds, to_draw_color(spec.color), spec.radius as f32);
+    shadow.clip = clip;
+    Some(shadow)
 }

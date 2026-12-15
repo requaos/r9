@@ -51,7 +51,13 @@ fn c(rgba: Rgba) -> Color {
 }
 
 fn shadow_spec() -> ShadowSpec {
-    ShadowSpec { offset_x: 6, offset_y: -4, radius: 10, spread: 2, color: Rgba { a: 0x80, ..Rgba::rgb(0, 0, 0) } }
+    ShadowSpec {
+        offset_x: 6,
+        offset_y: -4,
+        radius: 10,
+        spread: 2,
+        color: Rgba { a: 0x80, ..Rgba::rgb(0, 0, 0) },
+    }
 }
 
 #[test]
@@ -76,7 +82,12 @@ fn dark_and_light_themes_color_every_role() {
             let title = g.titlebar().unwrap();
             assert_eq!(quad_at(&frame, title).unwrap().background, c(t.title_bg));
             assert_eq!(quad_at(&frame, g.content()).unwrap().background, c(t.window_background(f)));
-            let label = Rectangle::from_coords(title.min.x + 8, title.min.y + 8, title.max.x - 8, title.min.y + 12);
+            let label = Rectangle::from_coords(
+                title.min.x + 8,
+                title.min.y + 8,
+                title.max.x - 8,
+                title.min.y + 12,
+            );
             assert_eq!(quad_at(&frame, label).unwrap().background, c(t.title_label(f)));
         }
 
@@ -101,12 +112,13 @@ fn border_widths_zero_three_and_sixteen() {
         let g = WindowGeometry::new(win.rect, width, true);
         let border_quads: Vec<&Quad> = quads(&frame)
             .into_iter()
-            .filter(|q| q.background == c(t.focus_border) && win.rect.contains_rect(q.bounds))
+            .filter(|q| win.rect.contains_rect(q.bounds) && !g.inner().contains_rect(q.bounds))
             .collect();
         if width == 0 {
             assert!(border_quads.is_empty(), "width 0 paints no border");
         } else {
             assert_eq!(border_quads.len(), 4);
+            assert!(border_quads.iter().all(|q| q.background == c(t.focus_border)));
             let top = g.border_strips()[0];
             assert_eq!(top.dy(), width as i32);
             assert!(border_quads.iter().any(|q| q.bounds == top));
@@ -167,13 +179,20 @@ fn unsupported_backend_drops_effects_and_diagnoses() {
         CAPS_NONE,
     );
     let frame = comp.build_frame(&wm);
-    assert!(!frame.scene.primitives().iter().any(|p| matches!(
-        p,
-        ScenePrimitive::Shadow(_) | ScenePrimitive::PolychromeSprite(_)
-    )));
+    assert!(
+        !frame
+            .scene
+            .primitives()
+            .iter()
+            .any(|p| matches!(p, ScenePrimitive::Shadow(_) | ScenePrimitive::PolychromeSprite(_)))
+    );
     assert!(!frame.alpha_capable);
     assert!(quads(&frame).iter().all(|q| q.background.0 & 0xFF == 0xFF));
-    for d in [GpuiDiagnostic::ShadowUnsupported, GpuiDiagnostic::OpacityUnsupported, GpuiDiagnostic::WallpaperUnsupported] {
+    for d in [
+        GpuiDiagnostic::ShadowUnsupported,
+        GpuiDiagnostic::OpacityUnsupported,
+        GpuiDiagnostic::WallpaperUnsupported,
+    ] {
         assert!(frame.diagnostics.contains(&d), "{d:?} in {:?}", frame.diagnostics);
     }
     assert_eq!(frame.diagnostics.len(), 3, "one diagnostic per limitation");
@@ -198,7 +217,8 @@ fn compose_intersects_with_the_presenter_capabilities() {
         CAPS_ALL,
     );
     assert_eq!(comp.capabilities(), CAPS_ALL);
-    let mut presenter = SoftwareScenePresenter::new(Rc::new(Sink) as Rc<dyn SoftwareSurface>, 1280, 800);
+    let mut presenter =
+        SoftwareScenePresenter::new(Rc::new(Sink) as Rc<dyn SoftwareSurface>, 1280, 800);
     let (_, frame) = comp.compose(&mut wm, &mut presenter).unwrap();
     assert!(!frame.scene.primitives().iter().any(|p| matches!(p, ScenePrimitive::Shadow(_))));
     assert!(!frame.alpha_capable);
@@ -212,7 +232,8 @@ fn opacity_scales_body_alpha_only_when_alpha_capable() {
     let t = theme(Preset::Dark, 4);
     let focused = wm.focused().unwrap();
     let caps = PresenterCapabilities { alpha: true, ..CAPS_NONE };
-    let frame = GpuiCompositor::with_style(wm.screen(), style(t).with_opacity(80, 40), caps).build_frame(&wm);
+    let frame = GpuiCompositor::with_style(wm.screen(), style(t).with_opacity(80, 40), caps)
+        .build_frame(&wm);
     assert!(frame.alpha_capable);
     for id in wm.visible_windows() {
         let f = id == focused;
@@ -225,7 +246,8 @@ fn opacity_scales_body_alpha_only_when_alpha_capable() {
     }
     assert!(frame.diagnostics.is_empty());
 
-    let opaque = GpuiCompositor::with_style(wm.screen(), style(t).with_opacity(80, 40), CAPS_NONE).build_frame(&wm);
+    let opaque = GpuiCompositor::with_style(wm.screen(), style(t).with_opacity(80, 40), CAPS_NONE)
+        .build_frame(&wm);
     let g = WindowGeometry::new(wm.window(focused).unwrap().rect, 4, true);
     assert_eq!(quad_at(&opaque, g.content()).unwrap().background, c(t.window_bg));
 }
@@ -236,11 +258,15 @@ fn translucent_external_surfaces_stay_opaque_zero_copy_and_are_diagnosed() {
     wm.window_mut(2).unwrap().bind_gpu(0xDEAD_BEEF, 640, 480);
     let t = theme(Preset::Dark, 3);
     let caps = PresenterCapabilities { alpha: true, ..CAPS_NONE };
-    let frame = GpuiCompositor::with_style(wm.screen(), style(t).with_opacity(70, 70), caps).build_frame(&wm);
+    let frame = GpuiCompositor::with_style(wm.screen(), style(t).with_opacity(70, 70), caps)
+        .build_frame(&wm);
     assert_eq!(frame.gpu_surfaces.len(), 1);
     let g = WindowGeometry::new(wm.window(2).unwrap().rect, 3, true);
     let surface = frame.gpu_surfaces[0];
-    assert_eq!((surface.window_id, surface.gpu_res_id, surface.dest), (2, 0xDEAD_BEEF, g.content()));
+    assert_eq!(
+        (surface.window_id, surface.gpu_res_id, surface.dest),
+        (2, 0xDEAD_BEEF, g.content())
+    );
     assert_eq!(quad_at(&frame, g.content()).unwrap().background, c(t.gpu_placeholder));
     assert!(frame.diagnostics.contains(&GpuiDiagnostic::ExternalSurfaceOpaque(2)));
     assert!(!frame.diagnostics.contains(&GpuiDiagnostic::ExternalSurfaceOpaque(1)));
@@ -253,7 +279,8 @@ fn translucent_external_surfaces_stay_opaque_zero_copy_and_are_diagnosed() {
 fn wallpaper_texture_is_used_only_with_polychrome_support() {
     let wm = manager();
     let t = theme(Preset::Light, 4);
-    let tile = AtlasTile { kind: AtlasKind::Polychrome, rect: AtlasRect::new(0, 0, 1280, 800), image: 7 };
+    let tile =
+        AtlasTile { kind: AtlasKind::Polychrome, rect: AtlasRect::new(0, 0, 1280, 800), image: 7 };
     let caps = PresenterCapabilities { polychrome: true, ..CAPS_NONE };
     let mut comp = GpuiCompositor::with_style(wm.screen(), style(t).with_wallpaper(true), caps);
 
@@ -264,15 +291,25 @@ fn wallpaper_texture_is_used_only_with_polychrome_support() {
     comp.set_wallpaper_tile(Some(tile));
     let frame = comp.build_frame(&wm);
     let prims = frame.scene.primitives();
-    assert!(matches!(&prims[0], ScenePrimitive::Quad(q) if q.bounds == wm.screen() && q.background == c(t.desktop)));
-    assert!(matches!(&prims[1], ScenePrimitive::PolychromeSprite(s) if s.bounds == wm.screen() && s.clip == wm.screen() && s.tile == tile && s.opacity == 1.0));
+    assert!(
+        matches!(&prims[0], ScenePrimitive::Quad(q) if q.bounds == wm.screen() && q.background == c(t.desktop))
+    );
+    assert!(
+        matches!(&prims[1], ScenePrimitive::PolychromeSprite(s) if s.bounds == wm.screen() && s.clip == wm.screen() && s.tile == tile && s.opacity == 1.0)
+    );
     assert!(frame.diagnostics.is_empty());
 
     let plain = GpuiCompositor::with_style(wm.screen(), style(t).with_wallpaper(true), CAPS_NONE);
     let mut plain = plain;
     plain.set_wallpaper_tile(Some(tile));
     let fallback = plain.build_frame(&wm);
-    assert!(!fallback.scene.primitives().iter().any(|p| matches!(p, ScenePrimitive::PolychromeSprite(_))));
+    assert!(
+        !fallback
+            .scene
+            .primitives()
+            .iter()
+            .any(|p| matches!(p, ScenePrimitive::PolychromeSprite(_)))
+    );
     assert_eq!(fallback.diagnostics, vec![GpuiDiagnostic::WallpaperUnsupported]);
 }
 
@@ -282,6 +319,9 @@ fn style_from_resolved_carries_every_effect() {
     let s = GpuiStyle::from_resolved(&resolved);
     assert_eq!(s.theme, Theme::from_resolved(&resolved));
     assert_eq!(s.shadow, resolved.shadow);
-    assert_eq!((s.opacity_focused, s.opacity_unfocused), (resolved.opacity_focused, resolved.opacity_unfocused));
+    assert_eq!(
+        (s.opacity_focused, s.opacity_unfocused),
+        (resolved.opacity_focused, resolved.opacity_unfocused)
+    );
     assert_eq!(s.wallpaper, resolved.wallpaper.is_some());
 }
