@@ -1101,6 +1101,7 @@ pub fn serve_native() -> io::Result<()> {
                             scene_dirty = true;
                         }
                     }
+                    WinDevNotice::MouseChanged { .. } => {}
                     WinDevNotice::ConsWrite { win_id, text } => {
                         if desktop.apply_shell_output(win_id, &text)
                             && !desktop.terms.get(&win_id).is_some_and(|t| t.gui_active)

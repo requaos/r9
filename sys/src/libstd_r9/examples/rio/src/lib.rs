@@ -9,6 +9,7 @@
 pub mod desktop;
 pub mod effects;
 pub mod gpui_compositor;
+pub mod mousequeue;
 pub mod pointer;
 pub mod vdesk;
 pub mod wallpaper;
