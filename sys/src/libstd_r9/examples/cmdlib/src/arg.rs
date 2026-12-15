@@ -9,6 +9,7 @@
 //! (`-n30`) or the next argument (`-n 30`), whatever it looks like.
 //!
 //! ```no_run
+//! # use r9_cmdlib::ArgParser;
 //! # fn main() -> Result<(), r9_cmdlib::MissingValue> {
 //! let args: Vec<String> = std::env::args().skip(1).collect();
 //! let mut options = ArgParser::new(&args);
