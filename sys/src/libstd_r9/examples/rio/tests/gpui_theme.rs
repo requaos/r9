@@ -4,11 +4,13 @@
 use std::rc::Rc;
 
 use r9_desktop_config::{Palette, Preset, Rgba, ShadowSpec};
-use r9_draw::{Color, Rectangle};
+use r9_draw::{Color, Point, Rectangle};
 use r9_gpui::atlas::{AtlasKind, AtlasRect, AtlasTile};
 use r9_gpui::presenter::PresenterCapabilities;
-use r9_gpui::scene::{Quad, ScenePrimitive};
-use r9_gpui::{SoftwareScenePresenter, SoftwareSurface};
+use r9_gpui::scene::{Quad, Scene, ScenePrimitive, Shadow};
+use r9_gpui::{
+    PresentedFrame, PresenterError, ScenePresenter, SoftwareScenePresenter, SoftwareSurface,
+};
 use rio::effects::{scale_alpha, shadow_extent};
 use rio::geometry::WindowGeometry;
 use rio::gpui_compositor::{GpuiCompositor, GpuiDiagnostic, GpuiFrame, GpuiStyle};
@@ -324,4 +326,110 @@ fn style_from_resolved_carries_every_effect() {
         (resolved.opacity_focused, resolved.opacity_unfocused)
     );
     assert_eq!(s.wallpaper, resolved.wallpaper.is_some());
+}
+
+/// Records the composed scene for a backend declaring shadows and alpha.
+#[derive(Default)]
+struct RecordingPresenter {
+    scene: Option<Scene>,
+}
+
+impl ScenePresenter for RecordingPresenter {
+    fn resize(&mut self, _: u32, _: u32) -> Result<(), PresenterError> {
+        Ok(())
+    }
+    fn render(&mut self, scene: &Scene) -> Result<PresentedFrame, PresenterError> {
+        self.scene = Some(scene.clone());
+        Ok(PresentedFrame {
+            gpu_res_id: None,
+            width: 1280,
+            height: 800,
+            fence: None,
+            software: false,
+            primitives: scene.primitives().len(),
+            draw_calls: 0,
+            atlas_uploads: 0,
+        })
+    }
+    fn uses_gpu(&self) -> bool {
+        false
+    }
+    fn capabilities(&self) -> PresenterCapabilities {
+        PresenterCapabilities { shadows: true, alpha: true, polychrome: false }
+    }
+}
+
+fn shadow_bounds(rect: Rectangle) -> Rectangle {
+    Rectangle::from_coords(rect.min.x + 4, rect.min.y - 6, rect.max.x + 8, rect.max.y - 2)
+}
+
+fn shadows_of(prims: &[ScenePrimitive], bounds: Rectangle) -> Vec<(usize, &Shadow)> {
+    prims
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| match p {
+            ScenePrimitive::Shadow(s) if s.bounds == bounds => Some((i, s)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn translucent_bodies_do_not_show_their_own_shadow() {
+    let mut wm = manager();
+    let spec = shadow_spec();
+    let comp = GpuiCompositor::with_style(
+        wm.screen(),
+        style(theme(Preset::Dark, 3)).with_shadow(Some(spec.clone())).with_opacity(70, 50),
+        CAPS_ALL,
+    );
+    let mut presenter = RecordingPresenter::default();
+    let (_, frame) = comp.compose(&mut wm, &mut presenter).unwrap();
+    assert!(frame.alpha_capable && frame.diagnostics.is_empty(), "{:?}", frame.diagnostics);
+    let scene = presenter.scene.unwrap();
+    let prims = scene.primitives();
+    for id in wm.visible_windows() {
+        let rect = wm.window(id).unwrap().rect;
+        let extent = shadow_extent(rect, &spec).unwrap();
+        let parts = shadows_of(prims, shadow_bounds(rect));
+        assert!(parts.len() > 1, "translucent window {id} splits its shadow");
+        let body = WindowGeometry::new(rect, 3, true).content();
+        let body_at = prims
+            .iter()
+            .position(|p| matches!(p, ScenePrimitive::Quad(q) if q.bounds == body))
+            .unwrap();
+        assert!(parts.iter().all(|(i, _)| *i < body_at), "shadow precedes the body");
+        // Every extent pixel is shadowed exactly once outside the footprint and never inside.
+        for y in extent.min.y..extent.max.y {
+            for x in extent.min.x..extent.max.x {
+                let p = Point::new(x, y);
+                let hits = parts.iter().filter(|(_, s)| s.clip.contains(p)).count();
+                assert_eq!(hits, usize::from(!rect.contains(p)), "window {id} pixel ({x},{y})");
+            }
+        }
+        for (_, s) in &parts {
+            assert!(extent.contains_rect(s.clip));
+            assert_eq!((s.blur_radius, s.color), (10.0, c(spec.color)));
+        }
+    }
+}
+
+#[test]
+fn opaque_bodies_keep_a_single_shadow_on_an_alpha_backend() {
+    let mut wm = manager();
+    let spec = shadow_spec();
+    let comp = GpuiCompositor::with_style(
+        wm.screen(),
+        style(theme(Preset::Dark, 3)).with_shadow(Some(spec.clone())),
+        CAPS_ALL,
+    );
+    let mut presenter = RecordingPresenter::default();
+    comp.compose(&mut wm, &mut presenter).unwrap();
+    let scene = presenter.scene.unwrap();
+    for id in wm.visible_windows() {
+        let rect = wm.window(id).unwrap().rect;
+        let parts = shadows_of(scene.primitives(), shadow_bounds(rect));
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].1.clip, shadow_extent(rect, &spec).unwrap());
+    }
 }
