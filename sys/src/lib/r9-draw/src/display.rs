@@ -8,6 +8,7 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 
 use crate::color::{Channel, Color};
+use crate::damage::{CompositeSupport, DamageReader, DevDrawFiles, DrawFiles};
 use crate::font::Font;
 use crate::geom::{Point, Rectangle, ZP};
 use crate::image::Image;
@@ -98,6 +99,7 @@ pub struct DisplayInner {
     screen_rect: Rectangle,
     screen_channel: Channel,
     client_id: Option<u32>,
+    files: Box<dyn DrawFiles>,
 }
 
 impl DisplayInner {
@@ -114,6 +116,7 @@ impl DisplayInner {
             screen_rect,
             screen_channel,
             client_id: None,
+            files: Box::new(DevDrawFiles),
         }
     }
 
@@ -196,7 +199,40 @@ impl<T: DrawTransport + 'static> Display<T> {
     pub fn from_ctl(transport: T, ctl: DrawCtl) -> Self {
         let mut display = Self::new(transport, ctl.rect, ctl.channel);
         display.screen.clipr = ctl.clipr;
+        display.inner.borrow_mut().client_id = Some(ctl.client_id);
         display
+    }
+
+    /// The `/dev/draw/<cid>` client id, known for any connection built from a ctl record.
+    pub fn client_id(&self) -> Option<u32> {
+        self.inner.borrow().client_id
+    }
+
+    /// Replace the per-client file access (host tests inject a fake).
+    pub fn set_draw_files(&mut self, files: impl DrawFiles + 'static) {
+        self.inner.borrow_mut().files = Box::new(files);
+    }
+
+    /// Write one message to this client's `ctl` (opened ORDWR).
+    pub fn ctl_write(&self, msg: &str) -> io::Result<()> {
+        let mut inner = self.inner.borrow_mut();
+        let cid = inner.client_id.ok_or_else(no_client_id)?;
+        inner.files.write_ctl(cid, msg.as_bytes())
+    }
+
+    /// Probe and enable compositor-managed presentation; call before the first
+    /// [`Self::publish_named`].  Opens `damage` first, then writes `composite on`.
+    pub fn enable_composite(&self) -> io::Result<CompositeSupport> {
+        let mut inner = self.inner.borrow_mut();
+        let cid = inner.client_id.ok_or_else(no_client_id)?;
+        let damage = match inner.files.open_damage(cid) {
+            Ok(damage) => damage,
+            Err(e) => return Ok(CompositeSupport::Unsupported(format!("damage: {e}"))),
+        };
+        if let Err(e) = inner.files.write_ctl(cid, wire::COMPOSITE_ON.as_bytes()) {
+            return Ok(CompositeSupport::Unsupported(format!("composite on: {e}")));
+        }
+        Ok(CompositeSupport::Enabled(DamageReader::new(damage)))
     }
 
     /// The screen rectangle.
@@ -370,6 +406,10 @@ impl Display<FsDrawTransport> {
     pub fn init(_label: &str) -> io::Result<Self> {
         Self::connect()
     }
+}
+
+fn no_client_id() -> io::Error {
+    io::Error::new(io::ErrorKind::NotConnected, "draw connection has no client id")
 }
 
 fn parse_window_file() -> Option<Rectangle> {

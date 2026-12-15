@@ -84,6 +84,8 @@ pub enum WireError {
     InvalidPixelLength { expected: usize, actual: usize },
     /// A value cannot be represented in the fixed-width control format.
     ValueOutOfRange,
+    /// A damage stream is not a whole number of 16-byte records.
+    InvalidDamageLength(usize),
 }
 
 impl fmt::Display for WireError {
@@ -102,6 +104,9 @@ impl fmt::Display for WireError {
                 write!(f, "pixel payload length {actual}, expected {expected}")
             }
             Self::ValueOutOfRange => write!(f, "value does not fit the control field"),
+            Self::InvalidDamageLength(len) => {
+                write!(f, "damage length {len} is not a multiple of {DAMAGE_RECORD_LEN}")
+            }
         }
     }
 }
@@ -483,6 +488,34 @@ fn push_point(out: &mut Vec<u8>, p: Point) {
 fn push_rect(out: &mut Vec<u8>, r: Rectangle) {
     push_point(out, r.min);
     push_point(out, r.max);
+}
+
+/// The ctl verb that makes a draw client a composite owner.
+pub const COMPOSITE_ON: &str = "composite on\n";
+/// One `<cid>/damage` record: little-endian i32 min.x, min.y, max.x, max.y.
+pub const DAMAGE_RECORD_LEN: usize = 16;
+
+/// Encode one damage record exactly as the kernel's `rect_bytes` does.
+pub fn encode_damage_rect(r: Rectangle) -> [u8; DAMAGE_RECORD_LEN] {
+    let mut out = [0u8; DAMAGE_RECORD_LEN];
+    for (slot, v) in out.chunks_exact_mut(4).zip([r.min.x, r.min.y, r.max.x, r.max.y]) {
+        slot.copy_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// Decode whole damage records; a trailing partial record is refused.
+pub fn decode_damage(buf: &[u8]) -> Result<Vec<Rectangle>, WireError> {
+    if !buf.len().is_multiple_of(DAMAGE_RECORD_LEN) {
+        return Err(WireError::InvalidDamageLength(buf.len()));
+    }
+    Ok(buf
+        .chunks_exact(DAMAGE_RECORD_LEN)
+        .map(|rec| {
+            let v = |i: usize| i32::from_le_bytes([rec[i], rec[i + 1], rec[i + 2], rec[i + 3]]);
+            Rectangle::from_coords(v(0), v(4), v(8), v(12))
+        })
+        .collect())
 }
 
 #[cfg(test)]

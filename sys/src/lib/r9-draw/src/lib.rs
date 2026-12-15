@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod color;
+pub mod damage;
 pub mod display;
 pub mod font;
 pub mod fontfile;
