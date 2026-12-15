@@ -10,10 +10,12 @@
 pub mod color;
 pub mod display;
 pub mod font;
+pub mod fontfile;
 pub mod frame;
 pub mod geom;
 pub mod image;
 pub mod input;
+pub mod subfont;
 pub mod wire;
 
 pub use color::{CMAP8, Channel, Color, GREY8, RGB24, RGBA32, XRGB32};

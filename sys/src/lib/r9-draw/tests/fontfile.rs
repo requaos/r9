@@ -76,8 +76,7 @@ fn subfont_bytes(
     ascent: i64,
     chars: &[Fc],
 ) -> Vec<u8> {
-    let mut out =
-        image_header(chan, (rect.0 as i64, rect.1 as i64, rect.2 as i64, rect.3 as i64));
+    let mut out = image_header(chan, (rect.0 as i64, rect.1 as i64, rect.2 as i64, rect.3 as i64));
     out.extend(pack_rows(depth, rect.0, rect.2, rows));
     out.extend(subfont_tail(chars.len() as i64 - 1, height, ascent, chars));
     out
@@ -102,7 +101,11 @@ fn tiny_k1() -> Vec<u8> {
 }
 
 fn grey_rows() -> Vec<Vec<u8>> {
-    vec![vec![0, 128, 255, 10, 20, 30], vec![64, 0, 64, 40, 50, 60], vec![255, 255, 255, 70, 80, 90]]
+    vec![
+        vec![0, 128, 255, 10, 20, 30],
+        vec![64, 0, 64, 40, 50, 60],
+        vec![255, 255, 255, 70, 80, 90],
+    ]
 }
 
 fn grey_k8() -> Vec<u8> {
@@ -256,19 +259,28 @@ fn k8_mask_pixel_goldens() {
 
 #[test]
 fn k2_and_k4_scale_to_full_coverage_with_offset_origin() {
-    let k2 = subfont_bytes("k2", 2, (0, 0, 3, 1), &[vec![0, 1, 3]], 1, 1, &[
-        fc(0, 0, 1, 0, 3),
-        fc(3, 0, 0, 0, 0),
-    ]);
+    let k2 = subfont_bytes(
+        "k2",
+        2,
+        (0, 0, 3, 1),
+        &[vec![0, 1, 3]],
+        1,
+        1,
+        &[fc(0, 0, 1, 0, 3), fc(3, 0, 0, 0, 0)],
+    );
     let sub = SubfontFile::parse("k2", k2, DEFAULT_MAX_MASK_BYTES).unwrap();
     assert_eq!(sub.depth(), MaskDepth::K2);
     assert_eq!(sub.mask(0).unwrap().coverage, vec![0, 85, 255]);
 
-    let k4 = subfont_bytes("k4", 4, (1, 0, 4, 2), &[vec![15, 8, 0], vec![1, 2, 3]], 2, 2, &[
-        fc(1, 0, 2, 0, 3),
-        fc(2, 1, 2, 0, 3),
-        fc(4, 0, 0, 0, 0),
-    ]);
+    let k4 = subfont_bytes(
+        "k4",
+        4,
+        (1, 0, 4, 2),
+        &[vec![15, 8, 0], vec![1, 2, 3]],
+        2,
+        2,
+        &[fc(1, 0, 2, 0, 3), fc(2, 1, 2, 0, 3), fc(4, 0, 0, 0, 0)],
+    );
     let sub = SubfontFile::parse("k4", k4, DEFAULT_MAX_MASK_BYTES).unwrap();
     assert_eq!(sub.depth(), MaskDepth::K4);
     assert_eq!(sub.len(), 2);
@@ -301,7 +313,10 @@ fn std_source_reads_bounded_files() {
     assert_eq!(face.glyph('B').unwrap().metrics.width, 4);
     assert_eq!(StdFontSource.read_bounded(&path, 3).unwrap().len(), 4);
     let small = FontLoadOptions { max_asset_bytes: 40, ..FontLoadOptions::default() };
-    assert!(matches!(FontFace::load(&path, &StdFontSource, small), Err(FontError::AssetBudget { .. })));
+    assert!(matches!(
+        FontFace::load(&path, &StdFontSource, small),
+        Err(FontError::AssetBudget { .. })
+    ));
     let missing = dir.join("missing.font").to_string_lossy().into_owned();
     assert!(matches!(
         FontFace::load(&missing, &StdFontSource, FontLoadOptions::default()),
@@ -447,7 +462,10 @@ fn malformed_font_files_are_rejected() {
         face_err("5 4\n0x41 0x44 tiny.k1\n0x30 0x30 grey.k8\n0x43 0x50 grey.k8\n"),
         FontError::RangeOverlap { line: 4 }
     );
-    assert!(matches!(parse_font_file(&[0xFF, 0xFE, b'\n'], 256), Err(FontError::FontSyntax { .. })));
+    assert!(matches!(
+        parse_font_file(&[0xFF, 0xFE, b'\n'], 256),
+        Err(FontError::FontSyntax { .. })
+    ));
     let mut many = String::from("5 4\n");
     for i in 0..257 {
         many.push_str(&format!("{i} {i} tiny.k1\n"));
@@ -471,7 +489,10 @@ fn compressed_and_variable_pitch_faces_are_typed_errors() {
         .with("/f/x.font", b"5 4\n0x41 0x44 c.k1\n".to_vec())
         .with("/f/c.k1", compressed);
     let err = FontFace::load("/f/x.font", &source, FontLoadOptions::default()).unwrap_err();
-    assert_eq!(err, FontError::Subfont { path: "/f/c.k1".into(), error: Box::new(FontError::Compressed) });
+    assert_eq!(
+        err,
+        FontError::Subfont { path: "/f/c.k1".into(), error: Box::new(FontError::Compressed) }
+    );
 
     let mut chars = TINY_CHARS;
     chars[1].width = 6;
