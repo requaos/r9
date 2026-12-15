@@ -8,7 +8,7 @@ Baseline: `BASELINE.md` (603c25e1). Pre-existing failures: guitools `tests/wire.
 ## Owner holds
 | Hold | Status | Doc |
 |---|---|---|
-| B1 kernel input (`#i/mousex`, wheel) | interface APPROVED 2026-12-15 with recs (tick pump yes, legacy msec counter, EV_BITS probe yes); DIFF APPROVED + integrated 4040e885; follow-ups: wheel carry (approved, diff pending review), x86_64 byte check (in progress) | B1-PROPOSAL.md, B1-kernel.diff |
+| B1 kernel input (`#i/mousex`, wheel) | interface APPROVED 2026-12-15 with recs (tick pump yes, legacy msec counter, EV_BITS probe yes); DIFF APPROVED + integrated 4040e885; follow-ups: wheel carry DIFF APPROVED + integrated, x86_64 byte check (in progress) | B1-PROPOSAL.md, B1-kernel.diff |
 | B2 kernel named-image presentation | interface APPROVED 2026-12-15 with recs (cut links on unpublish for all, poll, GPU-bound Z-order out of scope); DIFF APPROVED + integrated c5f27257 | B2-PROPOSAL.md, B2-kernel.diff |
 
 ## Work packages
