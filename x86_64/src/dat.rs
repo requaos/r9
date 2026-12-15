@@ -292,9 +292,9 @@ pub enum Trap {
     XM,
     VE,
     CP,
-    #[allow(unused)]
+    #[allow(dead_code)] // the trap number rides the Debug print
     Reserved(u8),
-    #[allow(unused)] // XXX: remove soon.
+    #[allow(dead_code)] // the trap number rides the Debug print
     Intr(u8),
 }
 

@@ -171,7 +171,6 @@ static STATE: SyncUnsafeCell<Option<TimerState>> = SyncUnsafeCell::new(None);
 /// — an AP never re-runs the PIT/TSC calibration; it reuses the BSP's
 /// measured state verbatim.  None before init (an AP then arms untimed
 /// and the BSP's init already printed the failure loudly).
-#[allow(dead_code)] // consumed by lapic::init_ap (05-12's ap_main)
 pub(crate) fn state() -> Option<TimerState> {
     // SAFETY: STATE's write-once discipline — published at init inside
     // the arming window (IF=0), read lock-free here; TimerState is Copy,

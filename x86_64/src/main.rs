@@ -34,7 +34,6 @@ mod uart16550;
 // the machinery without calling it).
 #[allow(dead_code)]
 mod exec;
-#[allow(dead_code)]
 mod aead_fault;
 mod fpu;
 #[allow(dead_code)]
@@ -46,11 +45,9 @@ mod proc_mig;
 // and the SmpArch registration.  main() registers the hooks at the top
 // (register_port_smp) and starts the APs after the publish-once boot
 // init (start_aps_and_self_check); ap_main (below) is the AP entry.
-#[allow(dead_code)]
 mod smp;
 #[allow(dead_code)]
 mod usermem;
-#[allow(dead_code)]
 mod swtch;
 #[allow(dead_code)]
 mod swap_arch;
