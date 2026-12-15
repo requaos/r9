@@ -1,24 +1,7 @@
-//! hmacsha1 — hand-rolled SHA-1 (RFC 3174) + HMAC (RFC 2104) in pure
-//! safe Rust.  The 18-02 AUTH-03 substrate: devcap's `#¤` capability
-//! format hashes with `hmac_sha1(data = "from@to", key = the cap's
-//! base64 random part)` — the DONOR's userspace contract
-//! (sys/src/cmd/auth/as.c mkcap:143 and factotum util.c's twin), not a
-//! crypto choice: SHA-1 here is what the donor cap format specifies,
-//! exactly as ChaCha20 is what the DRBG specifies (the no-new-crate
-//! kernel discipline — devcons.rs's hand-rolled ChaCha20 is the style
-//! and precedent; devcap.c links libsec's hmac_sha1 for the same
-//! format on the donor kernel side).
-//!
-//! The exported call shape mirrors the donor's
-//! `hmac_sha1(from, strlen(from), key, strlen(key), hash, nil)` with a
-//! nil HMAC state: one shot, fixed 20-byte digest.
-//!
-//! Scope note (deliberate): this is a keyed-hash construction for
-//! capability-token matching, not a collision-resistant signature
-//! surface — the donor's threat model and ours (T-18-05) rest on the
-//! known-answer vectors pinned below (RFC 2202 cases 1-2 + the FIPS
-//! `abc` vector) and the devcap one-shot/FIFO semantics, never on
-//! SHA-1's collision resistance.
+//! SHA-1 (RFC 3174) and HMAC (RFC 2104) for Plan 9 compatibility.
+//! `#¤` matches 20-byte HMAC-SHA1 digests: the message is `from@to`
+//! and the key is the base64 text after the final `@`, not decoded bytes.
+//! `#D` uses the unkeyed SHA-1 primitive for its record digest.
 
 extern crate alloc;
 

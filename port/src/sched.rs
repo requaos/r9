@@ -20,7 +20,7 @@
 //! the arch sched loop then sleeps (wfi/hlt) until the reschedule IPI.
 //! [`RunQueues::enqueue`] consults the mask after pushing and returns
 //! `Some(idle_cpu)` — preferring the target cpu itself when it is idle —
-//! so the arch caller (plans 05-09/05-11) sends the reschedule IPI
+//! so the arch caller sends the reschedule IPI
 //! (GIC SGI 0 / LAPIC vector 0xF1).  A successful pop clears the
 //! popping cpu's bit.
 //!

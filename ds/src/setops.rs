@@ -6,7 +6,6 @@
 //! return the result cardinality), so the SIMD replacement needs no caller
 //! change.
 //!
-//! Phase 3 CONTEXT D-20 reserved the seam; Phase 5 MEM-17 (D-19) fills it.
 //! The AVX2/NEON kernels live in the one reserved audited unsafe module
 //! `crate::setops_simd` (mounted at the crate root because a `forbid`
 //! reaches submodules).  `bitmap_and`, `bitmap_or` and `bitmap_andnot`

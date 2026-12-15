@@ -19,8 +19,8 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use crate::smp::LockRank;
 
-/// Represents a node in the lock structure.  Note, is cacheline
-/// aligned.
+/// Use a distinct, stationary node per acquisition, alive until unlock
+/// completes. A second enqueue would overwrite the first queue's links.
 #[repr(align(64))]
 pub struct LockNode {
     next: AtomicPtr<LockNode>,
@@ -56,10 +56,9 @@ impl MCSLock {
         let p = node as *const _ as *mut _;
         let predecessor = self.queue.swap(p, Ordering::AcqRel);
         if !predecessor.is_null() {
-            // SAFETY: predecessor names a live LockNode whose owner is
-            // mid-lock on THIS queue (the MCS protocol: the queue swap
-            // published our node; the predecessor waits on its own locked
-            // flag until we link it).  The link outlives the handshake.
+            // SAFETY: the swap acquired the preceding node and replaced
+            // the tail. Its owner can no longer CAS that node out on unlock;
+            // it must wait for our release store to `next` before leaving.
             let predecessor = unsafe { &*predecessor };
             node.locked.store(true, Ordering::Release);
             predecessor.next.store(p, Ordering::Release);
@@ -132,8 +131,8 @@ impl MCSLock {
 // one unsafe site the mechanism needs.
 // ---------------------------------------------------------------------------
 
-/// A publish-once cell for a `&'static T` registered once during
-/// single-CPU early boot (see the module note above).
+/// Lock-free publication of static references. `publish` requires an empty
+/// cell; `republish` permits replacement. Cross-CPU readers require `T: Sync`.
 pub struct OnceStatic<T> {
     ptr: AtomicPtr<T>,
 }
@@ -172,10 +171,9 @@ impl<T> OnceStatic<T> {
         if p.is_null() {
             return None;
         }
-        // SAFETY: p was published from a &'static T (publish above) and is
-        // never replaced (publish panics on a second call), so it names a
-        // live T for the rest of the program's lifetime; this load's
-        // Acquire pairs with publish's AcqRel.
+        // SAFETY: Acquire observes `publish`'s AcqRel CAS or `republish`'s
+        // Release store. Both publish a `&'static T`, so even a superseded
+        // pointer stays valid for readers that already loaded it.
         Some(unsafe { &*p })
     }
 }
@@ -192,10 +190,7 @@ pub struct Lock<T: ?Sized> {
     /// watchdog hooks; release builds carry neither — D-26).
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     name: &'static str,
-    /// The documented lock rank (SMP-12, D-26): None for `Lock::new`'s
-    /// unranked legacy callers (equal-rank nesting panics make any real
-    /// default rank wrong for them; the SMP-03 plans rank each caller),
-    /// Some for `new_ranked`.
+    /// Only `new_ranked` opts into rank checks and the wait watchdog.
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     rank: Option<LockRank>,
     /// The cpu currently holding the lock (the watchdog's "held by cpu
@@ -204,12 +199,11 @@ pub struct Lock<T: ?Sized> {
     owner_cpu: AtomicU32,
     data: UnsafeCell<T>,
 }
-// SAFETY: the MCS protocol (lock/unlock above) serializes all access to
-// the protected data — a Lock can cross threads because the queue
-// discipline is the synchronization (the named floor module).
+// SAFETY: moving a lock also transfers its payload. Users must ensure that
+// transfer is valid for T; the impl has no `T: Send` bound.
 unsafe impl<T: ?Sized> Send for Lock<T> {}
-// SAFETY: as above — &Lock sharing is safe because data access only ever
-// happens under the queue's mutual exclusion.
+// SAFETY: MCS handoff serializes payload borrows. Successive owners may
+// run on different CPUs, so the same payload transfer requirement applies.
 unsafe impl<T: ?Sized> Sync for Lock<T> {}
 
 impl<T> Lock<T> {
@@ -224,10 +218,8 @@ impl<T> Lock<T> {
         }
     }
 
-    /// A lock with a documented rank (SMP-12, D-26): debug/gate builds
-    /// assert strictly increasing acquisition order and feed the per-cpu
-    /// watchdog; `Lock::new` stays the unranked form for callers not yet
-    /// ranked by the SMP-03 migration.
+    /// Debug builds check strictly increasing nested ranks and record waits
+    /// in the per-CPU watchdog. `Lock::new` skips both checks.
     pub const fn new_ranked(name: &'static str, rank: LockRank, data: T) -> Lock<T> {
         Lock {
             lock: UnsafeCell::new(MCSLock::new(name)),
@@ -245,24 +237,16 @@ impl<T> Lock<T> {
             crate::smp::rank_before_acquire(rank, self.name);
             crate::smp::watchdog_begin_wait(self.name, self.owner_cpu.load(Ordering::Relaxed));
         }
-        // SAFETY: UnsafeCell::get on the lock is the protocol entry.  A
-        // shared reference is all the protocol needs: its state is one
-        // atomic word, and everything else it touches is a node's atomics.
-        // A shared reference is also what several CPUs may hold at once;
-        // the `&mut` that stood here was a race of references (Miri,
-        // 2026-11-29).  The data is the guard's alone because the lock was
-        // just acquired.
+        // SAFETY: contenders share the queue and mutate only its atomic
+        // tail and node fields. Exclusivity applies to the payload alone.
         let node = unsafe { &*self.lock.get() }.lock(node);
         #[cfg(debug_assertions)]
         if self.rank.is_some() {
             crate::smp::watchdog_end_wait();
             self.owner_cpu.store(crate::smp::current_cpu_id() as u32, Ordering::Relaxed);
         }
-        // The guard keeps the data as a pointer, not as a reference: a
-        // reference stored in the guard would still be live in the guard's
-        // Drop, after the Drop released the lock, and the next holder's
-        // reference to the same data would then conflict with it (Miri,
-        // Stacked Borrows, 2026-11-29).  Each deref makes the reference.
+        // Borrow only on dereference. A stored `&mut T` could outlive the
+        // unlock in Drop and overlap the next holder's borrow.
         LockGuard {
             lock: &self.lock,
             node,
@@ -398,10 +382,8 @@ pub struct IrqSpinLock<T: ?Sized> {
     data: UnsafeCell<T>,
 }
 
-// SAFETY: the MCS protocol serializes all access to the protected data,
-// and the IRQ mask/restore pairing closes the same-cpu IRQ re-entry
-// window — an IrqSpinLock can cross threads because the queue discipline
-// plus the IRQ mask is the synchronization (the named floor module).
+// SAFETY: as with `Lock`, users must ensure the payload can transfer
+// between CPUs; masking local IRQs does not establish `T: Send`.
 unsafe impl<T: ?Sized> Send for IrqSpinLock<T> {}
 // SAFETY: as above — &IrqSpinLock sharing is safe because data access
 // only ever happens under the queue's mutual exclusion with IRQs masked.
@@ -555,12 +537,9 @@ impl<T: ?Sized> Drop for IrqLockGuard<'_, T> {
 // ---------------------------------------------------------------------------
 // BusyCell: the try-enter exclusivity cell.
 //
-// The devmnt session core's discipline: exactly one outstanding RPC
-// owns the state; a concurrent attempt is a LOUD error, never a wedge.  An
-// MCS Lock is WRONG here — a lock held across the blocking 9P receive would
-// spin-deadlock an IRQ-masked contender (the holder is sched-blocked on the
-// pipe; the spinner never yields the CPU).  BusyCell is the non-spinning
-// sibling: `enter()` claims the cell or fails immediately.
+// devmnt serializes each I/O direction independently. A read can block on
+// a pipe, so a contender must be able to yield instead of spinning on an
+// MCS lock held by a sleeping reader.
 // ---------------------------------------------------------------------------
 
 /// A cell with try-enter exclusivity (see the module note above): at most
@@ -584,9 +563,7 @@ impl<T> BusyCell<T> {
     }
 
     /// Try to take exclusive ownership: Some(guard) when the cell is free,
-    /// None when another context holds it (the caller's discipline decides —
-    /// devmnt errors loudly).  The guard's Drop releases the cell on ANY
-    /// exit path.
+    /// None on contention. Dropping the guard releases the cell.
     pub fn enter(&self) -> Option<BusyGuard<'_, T>> {
         if self.busy.swap(true, Ordering::AcqRel) {
             return None;
@@ -624,15 +601,9 @@ impl<T> Drop for BusyGuard<'_, T> {
     }
 }
 
-// SAFETY: the io halves are !Send trait objects (the MntIo trait
-// can't carry the bound — the unmodified host tests' FakeServer
-// shares its fid table by Rc), so the proof lands here: only a
-// BusyCell<MntIoBox> guard ever touches a half, and the guard is the
-// cell's single owner (enter()'s swap excludes every other contender
-// for its lifetime — the read half doubly so, the donor's
-// one-reader-at-a-time token).  The BusyCell Send/Sync impls above
-// extend the discipline to the session.  (Homed with the primitive
-// because devmnt.rs is #[forbid(unsafe_code)].)
+// SAFETY: each session half has its own BusyCell, so only one guard can
+// use that half at a time. `MntIo` lacks a Send bound: cross-CPU backends
+// must also permit transfer and synchronize any state shared by both halves.
 unsafe impl Send for crate::devmnt::MntIoBox {}
 
 #[cfg(test)]

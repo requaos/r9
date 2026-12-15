@@ -1,6 +1,6 @@
 //! roaring — the hand-written Roaring bitmap (array, bitmap and run
 //! containers) with its differential tests against a `BTreeSet` model and
-//! the crates.io `roaring` test oracle (Phase 3 CONTEXT D-19).
+//! the crates.io `roaring` test oracle.
 //!
 //! A bitmap is a sorted vector of chunks keyed by the high 16 bits of the
 //! value; each chunk holds exactly one container over the low 16 bits:
@@ -24,11 +24,8 @@
 //! at or below [`ARRAY_MAX`], else bitmap) and an empty result container is
 //! dropped with its chunk.
 //!
-//! The four hot loops live in the private [`crate::setops`] module and the
-//! containers call only those functions, so a Phase 5 SIMD module can replace
-//! the bodies with no caller change (D-20).  No SIMD code lands here in this
-//! phase; the SIMD module is mounted at the crate root because a forbid
-//! reaches submodules.
+//! [`crate::setops`] dispatches bitmap operations to scalar or SIMD kernels
+//! and implements array intersection.
 
 use alloc::boxed::Box;
 use alloc::vec;
@@ -232,9 +229,7 @@ impl RoaringBitmap {
     /// Inserts every value of the half-open `range`, building each chunk's
     /// container whole: a chunk the range covers entirely and that holds
     /// nothing yet takes ONE run pair, so a machine's frames cost a few
-    /// bytes of memory per chunk, never an 8 KiB bitmap container
-    /// (2026-11-29: the frame allocator seeded its pools a frame at a time,
-    /// and each 256 MiB of RAM cost 16 KiB of the kernel heap).  A chunk
+    /// bytes of memory per chunk, never an 8 KiB bitmap container. A chunk
     /// the range only partly covers, or that already holds values, takes
     /// the values one by one and is then rewritten in its smallest form.
     pub fn insert_run(&mut self, range: Range<u32>) {
@@ -1073,7 +1068,7 @@ mod tests {
         }
     }
 
-    /// The five value distributions of Task 1.
+    /// The five value distributions used by the differential tests.
     fn value_for(rng: &mut SplitMix64, which: usize) -> u32 {
         match which {
             0 => rng.next_u64() as u32,

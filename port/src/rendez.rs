@@ -3,8 +3,7 @@
 //! fdgrp/pgrp/env_group field shape).  The group's only contents are the
 //! SLEEPER table: procs parked in rendezvous(34) waiting for a tag peer.
 //!
-//! Semantics per 9k sysrendezvous (sysproc.c:853) — measured into the
-//! dispatch set by the 06-07 tier-1 trace (hfactotum's libthread start):
+//! Rendezvous semantics (`sysrendezvous`, sysproc.c:853):
 //!
 //!   - rendezvous(tag, value): if a sleeper already waits on `tag`, the
 //!     caller hands it ITS value (the sleeper wakes and returns it) and

@@ -19,12 +19,10 @@
 //!
 //! This writer assigns tiny pointers `1..=16` — the block's own window — so
 //! `spilled_mask` stays zero; it is maintained anyway so the field means what
-//! the layout says.  Neighbourhood displacement through `17..=255` is not
-//! a Phase 3 requirement: `deref_tiny` resolves the full pointer range from
+//! the layout says. `deref_tiny` resolves the full pointer range from
 //! one arena slot read with no header probe (DS-03).
 //!
-//! **The clock (plan 17-01, MEM-19).**  The header's reserved word,
-//! [`TphtBucketHeader::clock_nibbles`], is sixteen 4-bit counters, one a
+//! **The clock.** The header's `clock_nibbles` packs sixteen counters, one per
 //! home slot: the block's clock.  An entry enters at
 //! [`CLOCK_INSERTED`], a hit through [`FlattenedTphtShard::touch`] takes
 //! its slot to [`CLOCK_TOUCHED`], a removal zeroes it, and
@@ -34,9 +32,7 @@
 //! the second chance is the fifteen sweeps a touched entry lives through.
 //! A table that never sweeps (every mapping log) pays one atomic
 //! read-modify-write an insert and a removal, on a line each already
-//! writes.  Clock-nibble eviction was not a Phase 3 requirement: from
-//! DS-01 to 2026-12-01 the word was "initialised to zero and otherwise
-//! unused".
+//! writes.
 //!
 //! **Home block and spill.**  A key's home block is the low `index_bits` of
 //! the mixed Feistel half.  A block with banks places up to `SPILL_THRESHOLD`
@@ -55,22 +51,18 @@
 //! names — the heap ([`BoxedStore`](super::store::BoxedStore)) or frames;
 //! there is no default.  A store holds one 64-byte header per home block and
 //! `16 * blocks` value slots for the home blocks, chain heads and banks for
-//! the overflow.  `deref_tiny` used to be this module's one `unsafe` site,
-//! the unchecked arena read, sound because the slot is masked by `slot_mask`
-//! (D-13; plan 03-10 audited it).  Since 2026-11-28 it is the store's
-//! checked slot read, which the same masking keeps in range; the `unsafe`
-//! left under `tpht` is the growing table's.
+//! the overflow. `deref_tiny` masks the slot by `slot_mask` before the
+//! store's checked slot read.
 //!
 //! **Removal clears the slot.**  `remove` zeroes the removed entry's arena
 //! words inside the block's seqlock section, before the occupied bit is
 //! cleared, so `deref_tiny` of a removed pair returns all-zero words until the
-//! slot is reused (Phase 4 plan 04-09; RESEARCH Pitfall 2, T-04-29).  Two
-//! methods name a slot by id for the failover sweep (WIRE-09): `slot_id` is the
+//! slot is reused. For sweeps, `slot_id` is the
 //! dense index `(block << 4) | (ptr - 1)`, and `read_slot` is the sweep's
 //! **bounds-checked** read path — it is not the single-read fast path, which is
 //! `deref_tiny`.
 //!
-//! The table stores no full key.  `quotients[i]` holds a 16-bit fingerprint of
+//! Home headers store no full key. `quotients[i]` holds a 16-bit fingerprint of
 //! the remainder, and `same` is the caller's full-key verification of a
 //! fingerprint match (RESEARCH Open Question 3).
 
@@ -115,21 +107,19 @@ impl IndexChoice {
     }
 }
 
-/// The counter a home slot is given when an entry is inserted (plan
-/// 17-01): mid-life, neither the coldest of a block at once nor immune.
+/// Initial age counter for a newly occupied home slot.
 pub const CLOCK_INSERTED: u8 = 7;
 
-/// The counter a touched slot is taken to (plan 17-01): fifteen sweeps of
-/// its block before it is as cold as an entry nobody touched for eight.
+/// A hit restores the counter to its four-bit maximum.
 pub const CLOCK_TOUCHED: u8 = 15;
 
-/// How many of a block's coldest entries one sweep names (plan 17-01):
+/// How many of a block's coldest entries one sweep names:
 /// the consumer checks each outside the block for a pin or a mapping
 /// still being installed, and the next is tried when one is refused.
 pub const SWEEP_CANDIDATES: usize = 3;
 
 /// One entry a sweep named: its home tiny pointer and its counter as it
-/// was before the sweep aged the block (plan 17-01).
+/// was before the sweep aged the block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cold {
     /// The entry's tiny pointer, `1..=16`: its words are
@@ -139,7 +129,7 @@ pub struct Cold {
     pub counter: u8,
 }
 
-/// What one sweep of a home block found (plan 17-01).
+/// What one sweep of a home block found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sweep {
     /// The block holds no entry.
@@ -185,7 +175,7 @@ pub struct TphtBucketHeader {
     quotients: [AtomicU16; HOME_SLOTS],
     /// Each entry's tiny pointer (`1..=255`, 0 = empty).
     tiny_ptrs: [AtomicU8; HOME_SLOTS],
-    /// Sixteen 4-bit clock counters, one a home slot (plan 17-01).
+    /// Sixteen 4-bit clock counters, one per home slot.
     clock_nibbles: AtomicU64,
 }
 
@@ -256,7 +246,7 @@ pub struct FlattenedTphtShard<const WORDS: usize, P: Probe, S: TphtStore<WORDS>>
 /// the hit-rate pin size their banks explicitly with `measure::banks_for`; a
 /// caller that expects more spill uses [`FlattenedTphtShard::with_banks`].
 ///
-/// **Production bank sizing (DEBT-04, measured 2026-11-26).**  At
+/// **Measured bank sizing.** At
 /// `default_banks` a shard holds >90% home-hit with zero `BanksFull` across
 /// all five `Distribution::ALL` fixtures at 1,024 / 4,096 / 16,384 blocks
 /// through 95% occupancy (weakest run 0.9185); at the 90% production target
@@ -272,10 +262,8 @@ fn default_banks(num_blocks: usize) -> usize {
     num_blocks.div_ceil(64).max(2)
 }
 
-/// The bank count that holds >90% home-hit and zero `BanksFull` at
-/// `max_occ_pct` occupancy of `num_blocks` home blocks, for a default-bank
-/// TPHT consumer such as `palloc.hash` (MEM-16) or the Phase 6 union dcache
-/// (DEBT-04, D-18, D-29).
+/// Estimate overflow capacity for a banked table at `max_occ_pct` occupancy.
+/// The page cache is home-only and does not use this sizing rule.
 ///
 /// **The rule: twice the measured worst-case spill volume.**  At occupancy
 /// `p` a shard holds `num_blocks * 16 * p / 100` entries; the spill — the
@@ -283,11 +271,9 @@ fn default_banks(num_blocks: usize) -> usize {
 /// measured fixture at the 90% production target (weakest home-hit 0.9382).
 /// Sizing two-choice 255-node banks at twice that spill —
 /// `entries / (BANK_NODES * 5)` — runs the banks at or below half average
-/// fill, which the 2026-11-26 measurement shows `BanksFull`-free with the
+/// fill, measured `BanksFull`-free with the
 /// documented home-hit rates on every fixture at 1,024 / 4,096 / 16,384
-/// blocks (see `default_banks`).  The fixtures are assumed representative
-/// of `palloc.hash` `(image_id, page_idx)` keys; the MEM-16 page-cache
-/// workload verifies that live in plan 05-21 (05-05 flagged assumption).
+/// blocks (see `default_banks`). These are measurements, not worst-case bounds.
 pub fn banks_for_occupancy(num_blocks: usize, max_occ_pct: u8) -> usize {
     assert!(max_occ_pct <= 100, "an occupancy is a percentage in 0..=100");
     let entries = num_blocks * HOME_SLOTS * max_occ_pct as usize / 100;
@@ -304,8 +290,7 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> FlattenedTphtShard<WORDS, NoProbe,
     /// Build a shard with `num_banks` overflow banks.  `num_banks == 0` is
     /// valid and builds a home-only shard: it holds no overflow and applies no
     /// spill threshold, taking entries until all 16 header slots of a block are
-    /// used and then returning [`TphtError::HomeFull`] (the behaviour plan
-    /// 03-06 built, kept under a constructor that names it).  A shard with
+    /// used and then returning [`TphtError::HomeFull`]. A shard with
     /// banks never returns `HomeFull`.
     pub fn with_banks(num_blocks: usize, num_banks: usize) -> Result<Self, TphtError> {
         Self::with_banks_and_probe(num_blocks, num_banks, NoProbe)
@@ -522,9 +507,7 @@ impl<const WORDS: usize, P: Probe, S: TphtStore<WORDS>> FlattenedTphtShard<WORDS
     ///
     /// A removed entry's arena slot is zeroed under the block's seqlock,
     /// before the occupied bit is cleared, so `deref_tiny` of the removed pair
-    /// returns all-zero words until the slot is reused — a clunked
-    /// `StatefulHandle` can no longer resolve to its old `FidEntry`
-    /// (RESEARCH Pitfall 2, T-04-29).
+    /// returns all-zero words after removal and until the slot is reused.
     pub fn remove(&self, key: u64, same: impl Fn(&[u64; WORDS]) -> bool) -> bool {
         let (block, remainder) = self.split_key(key);
         let fingerprint = feistel::fingerprint(remainder);
@@ -546,12 +529,8 @@ impl<const WORDS: usize, P: Probe, S: TphtStore<WORDS>> FlattenedTphtShard<WORDS
             if !same(&candidate) {
                 continue;
             }
-            // Zero the arena words before the occupied bit is cleared.  A
-            // clunked `StatefulHandle` still names this pair, and `deref_tiny`
-            // reads the arena without looking at the header, so leaving the
-            // words behind would let the handle keep resolving to its old
-            // entry (RESEARCH Pitfall 2, T-04-29).  Safe `Release` stores,
-            // inside this block's seqlock section.
+            // `deref_tiny` bypasses the header, so clear the arena words
+            // before publishing the slot as empty.
             self.write_value(self.slot_index(block, ptr), &[0u64; WORDS]);
             header.tiny_ptrs[slot].store(0, Ordering::Release);
             header.quotients[slot].store(0, Ordering::Release);
@@ -615,7 +594,7 @@ impl<const WORDS: usize, P: Probe, S: TphtStore<WORDS>> FlattenedTphtShard<WORDS
         updated
     }
 
-    /// Note a hit on a home entry (plan 17-01): the slot's counter goes to
+    /// Note a hit on a home entry: the slot's counter goes to
     /// [`CLOCK_TOUCHED`].  One load of the clock word, and one
     /// read-modify-write only while the counter is below that — a hot
     /// entry stops writing its line after its first touch a cycle.
@@ -635,7 +614,7 @@ impl<const WORDS: usize, P: Probe, S: TphtStore<WORDS>> FlattenedTphtShard<WORDS
         }
     }
 
-    /// Sweep home block `block` (plan 17-01): one writer section on the
+    /// Sweep home block `block`: one writer section on the
     /// block's header.  The lowest counter among the occupied slots is
     /// taken; with `min_before` set to a floor `t` and that lowest at or
     /// above it, the sweep answers [`Sweep::Young`] and writes nothing — a
@@ -718,8 +697,7 @@ impl<const WORDS: usize, P: Probe, S: TphtStore<WORDS>> FlattenedTphtShard<WORDS
     /// [`feistel::split`] in register arithmetic and no header field is
     /// loaded; the seqlock is never taken.
     ///
-    /// The caller holds a `(key, tiny_ptr)` pair for a live entry (for
-    /// example a `StatefulHandle` in Phase 4) and is responsible for not using
+    /// The caller holds a `(key, tiny_ptr)` pair for a live entry and must not use
     /// the pair after the entry is removed.  [`Self::remove`] zeroes the
     /// removed entry's arena words under the block's seqlock, so a pair whose
     /// entry was removed **and whose slot has not been reused** resolves to all
@@ -728,12 +706,9 @@ impl<const WORDS: usize, P: Probe, S: TphtStore<WORDS>> FlattenedTphtShard<WORDS
     /// behaviour: every arena word is an atomic, so the read is always a valid
     /// atomic load.
     ///
-    /// This is a single word-atomic read, not a consistent snapshot of a
-    /// whole entry: an eight-word load racing an insert into the same slot can
-    /// mix two entries (RESEARCH Pitfall 4).  That is tolerable because the
-    /// server hands a handle out only after `insert` returns, the race needs a
-    /// client to reuse a stale handle for the same fid number, and `fid_key`
-    /// and `client_id` share word 0 so the identity check is one atomic word.
+    /// Each word is atomic, but a multiword read racing slot reuse may mix
+    /// occupants. Exclude concurrent mutation or use [`Self::lookup`] for
+    /// a seqlock-validated snapshot.
     pub fn deref_tiny(&self, key: u64, ptr: TinyPtr) -> [u64; WORDS] {
         let (block, _remainder) = self.split_key(key);
         self.probe.arena_read();
@@ -768,9 +743,7 @@ impl<const WORDS: usize, P: Probe, S: TphtStore<WORDS>> FlattenedTphtShard<WORDS
     /// Read a whole arena slot by its [`Self::slot_id`], or `None` when the id
     /// is outside `0..16 * num_blocks`.
     ///
-    /// This is the failover sweep's read path (WIRE-09): bounds-checked and
-    /// safe on every id, so an id rebuilt from a corrupt or stale bitmap can
-    /// never index past the arena.  It is **not** the single-read fast path.
+    /// Bounds checking does not establish liveness or prevent slot reuse.
     pub fn read_slot(&self, slot_id: u32) -> Option<[u64; WORDS]> {
         let slot = slot_id as usize;
         if slot >= HOME_SLOTS * self.home.blocks() {
@@ -928,8 +901,7 @@ impl<const WORDS: usize, P: Probe, S: TphtStore<WORDS>> FlattenedTphtShard<WORDS
     /// unlock is a release, its lock an acquire).  Read as
     /// [`Self::for_each_home_in_block`] reads, a snapshot under no lock, a
     /// lock-free insert could land between the two passes and be taken out
-    /// uncopied, and its own check miss the step: Miri's finding on the
-    /// first shape of plan 09-05b.
+    /// uncopied, and its own check miss the step.
     pub fn for_each_in_block_held(&self, block: usize, mut f: impl FnMut(u64, [u64; WORDS])) {
         let header = self.home.header(block);
         let generation = Self::lock(header);
@@ -1018,9 +990,7 @@ mod tests {
     use crate::tpht::measure::{Distribution, GRID_BLOCKS, GRID_SEEDS};
     use crate::tpht::miri_scaled;
 
-    /// The occupancy the hit-rate pin asserts (D-15).  Plan 03-08 Task 2 Step D
-    /// sets this to the rule's chosen occupancy from the measurement; the bar
-    /// itself is never raised.
+    /// Occupancy selected by the spill-threshold measurement.
     const HIT_RATE_OCCUPANCY: f64 = 1.00;
 
     /// The DEBT-04 generator: home-hit and `BanksFull` onset at production
@@ -1279,9 +1249,7 @@ mod tests {
         }
         let ops = miri_scaled(2_000, 100);
         for (case, &blocks) in cases.iter().enumerate() {
-            // Re-pinned from plan 03-06 on a home-only shard (plan 03-08
-            // Task 1): `insert` reports where the entry went and `lookup`
-            // returns `Found`; a home-only shard always answers "at home".
+            // A home-only shard must return a tiny pointer for every hit.
             let shard =
                 Shard::with_banks(blocks, 0).expect("a power-of-two block count");
             let lookup = |key: u64| {
@@ -1390,9 +1358,6 @@ mod tests {
             feistel::fingerprint(remainder_b),
             "the pair must share a 16-bit fingerprint in one block"
         );
-        // Re-pinned from plan 03-06 on a home-only shard (plan 03-08 Task 1):
-        // the constructor and the `insert`/`lookup` unwrapping change; what
-        // the test asserts does not.
         let shard = Shard::with_banks(1, 0).expect("one block");
         let ptr_a = shard
             .insert(a, [a, !a], |v| v[0] == a)
@@ -1420,9 +1385,6 @@ mod tests {
 
     #[test]
     fn stress_readers_never_see_torn_entry() {
-        // Re-pinned from plan 03-06 on a home-only shard (plan 03-08 Task 1);
-        // the value returned by `insert` is now `Option<TinyPtr>` and `lookup`
-        // returns `Found`, but nothing the test asserts is loosened.
         let shard = Arc::new(Shard::with_banks(1, 0).expect("one block"));
         let keys: [u64; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
         // Key 0 stays present for the whole run, so every reader has a
@@ -1816,9 +1778,6 @@ mod tests {
     fn deref_tiny_is_one_arena_read_and_no_header_read() {
         // One block is the smallest shard with a home slot, and the probe
         // counts are independent of the shard size, so both sides use it.
-        // Re-pinned from plan 03-13 on a home-only shard (plan 03-08 Task 1):
-        // the constructor, the `insert` unwrapping and the `lookup` result
-        // shape change; the probe counts asserted here do not.
         let blocks = miri_scaled(1, 1);
         let probe = CountingProbe::new();
         let shard =
@@ -1880,10 +1839,6 @@ mod tests {
                             "a refused insert must leave the first value (step {step}, key {key})"
                         );
                     } else {
-                        // Re-pinned from plan 03-13 (plan 03-08 Task 1): the
-                        // pointer `insert` returned is now `Option`, and on a
-                        // home-only shard it is always `Some`, so this test
-                        // still dereferences every live key.
                         let ptr = result
                             .expect("32 keys over at least 16 blocks leave a home slot each")
                             .expect("a home-only shard places every entry at home");
@@ -2078,8 +2033,7 @@ mod tests {
     fn tpht_remove_clears_the_arena_slot() {
         // Removing an entry clears its header fields; without also zeroing the
         // arena slot, `deref_tiny` — which never reads the header — would keep
-        // answering the old words, and a clunked `StatefulHandle` would still
-        // resolve (RESEARCH Pitfall 2, T-04-29).
+        // answering the old words.
         let blocks = miri_scaled(16, 4);
         let shard =
             Shard::with_banks(blocks, 0).expect("a power-of-two block count");
@@ -2213,7 +2167,7 @@ mod tests {
         );
     }
 
-    // ---- The clock (plan 17-01, MEM-19): touch, sweep, age ----------------
+    // Clock: touch, sweep, age.
     //
     // A home-only shard of one block: every key's home is block 0, and every
     // entry sits in a home slot with a counter of the reserved word.

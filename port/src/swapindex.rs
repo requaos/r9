@@ -1,5 +1,4 @@
-//! Cold anonymous swap index, address-space identities, and alias counts
-//! (`MEM-21`, D-07, D-19, plan 17-02 task 5).
+//! Cold anonymous swap index, address-space identities, and alias counts.
 //!
 //! Keeps swapped-page metadata completely off the hot resident path:
 //! - [`SpaceId`] / [`SpaceTable`]: identifies an address space (shared across
@@ -8,15 +7,13 @@
 //! - [`AnonKey`]: 64-bit key packing either a shared segment page
 //!   (`1 | gen:15 | slot:16 | vpn:32`) or a private address-space page
 //!   (`0 | slot:12 | gen:16 | vpn:35`).
-//! - [`SwapHandle`] / [`SwapEntry`]: 64-bit value tagging Tier 1 zram, Tier 2
-//!   block swap, Tier 3 inline fill (top two bits never `0b00`), or
-//!   `Resident(PhysAddr)` (`0b00`, used while `RFMEM` sharers map a restored
-//!   frame).
+//! - [`SwapEntry`]: top bits `01`, `10`, `11` tag zram, block and inline
+//!   fill handles. For `00`, bit 51 distinguishes a handle-table frame
+//!   from a restored resident frame. Both use a 48-bit physical address.
 //! - [`SwapIndex`]: a [`GrowingTpht`] over [`FrameStore`] (starts at 16 home
 //!   blocks = 2 frames; lock-free `get` and `remove` via reader tickets;
 //!   structural steps serialized at `LockRank::SwapIndex` with tables built and
-//!   retired outside the lock).  Differs from the prose plans' fixed
-//!   `ChainedTphtOverflow` so a multi-GiB pool never hits a fixed bank ceiling.
+//!   reclaimed outside the lock after readers drain).
 //! - [`SwapAliases`]: `IrqSpinLock<BTreeMap<SwapHandle, usize>>` at
 //!   `LockRank::SwapIndex`, holding only handles shared by two or more owners
 //!   (non-`RFMEM` fork copy-on-fault of swapped pages).
@@ -180,7 +177,7 @@ impl Default for SpaceTable {
 // ---------------------------------------------------------------------------
 
 /// 64-bit cold-index key naming either a shared segment page or a private
-/// address-space page (plan 17-02 section C).
+/// address-space page.
 ///
 /// Bit layout:
 /// - Shared (`bit 63 == 1`): `1 | gen:15 | slot:16 | vpn:32`
@@ -266,7 +263,7 @@ impl SwapHandle {
 /// One-word value stored in [`SwapIndex`] alongside [`AnonKey`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwapEntry {
-    /// Page resides in swap tier 1, 2, or 3 (`word >> 62 != 0`).
+    /// Nonzero handle tag: zram (1), block (2) or inline fill (3).
     Swapped(SwapHandle),
     /// Page was restored to a physical frame and awaits mapping into remaining
     /// `RFMEM` siblings (`word >> 62 == 0`, bit 51 == 0).
@@ -338,7 +335,7 @@ impl Drop for Reader<'_> {
 }
 
 /// Cold swap index mapping [`AnonKey`] -> [`SwapEntry`] on a frame-backed
-/// [`GrowingTpht`] (plan 17-02 section C, task 5).
+/// [`GrowingTpht`].
 ///
 /// - Starts empty (0 frames); first insert allocates a 16-block (2-frame)
 ///   table outside any lock.
@@ -566,7 +563,7 @@ impl<F: Frames> Default for SwapIndex<F> {
 // ---------------------------------------------------------------------------
 
 /// Reference counts for [`SwapHandle`]s shared by two or more owners (non-`RFMEM`
-/// fork of swapped pages; plan 17-02 section C & G).
+/// fork of swapped pages).
 ///
 /// Unaliased handles (count 1) occupy no entry here.
 pub struct SwapAliases {

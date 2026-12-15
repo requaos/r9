@@ -1,11 +1,5 @@
-//! Kernel process primitive and unified block/wake registry (`MEM-20`, D-05,
-//! D-16, plan 17-02 task 2).
-//!
-//! Reverses the pre-Phase-17 rule ("r9 has no kprocs by design"): any kernel
-//! worker (first consumer: the swap pager in `port/src/pageout.rs`) creates a
-//! kernel-only process through [`kproc_create`], and every blocking/waking
-//! kernel path (`devpipe`, the pager, future kernel workers) rides this one
-//! arch-registered hook registry.
+//! Kernel process creation and block/wake hooks. The pager starts through
+//! [`kproc_create`]; pipes can use the same registry for blocking and waking.
 //!
 //! The arch crate registers [`KprocHooks`] once during boot before any user
 //! process or kernel worker starts.  Safe Rust only (mounted under

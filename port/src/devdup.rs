@@ -6,7 +6,7 @@
 //!
 //! The tree: the `#d` root dir plus one file per OPEN fd of the CALLING
 //! process (`#d/0`, `#d/1`, … — the donor's dupgen) and each fd's ctl
-//! file (`#d/Nctl`).  The ctl half (19-10, the desktop leg): the read
+//! file (`#d/Nctl`). Reading the ctl file
 //! serves the donor procfdprint fd line —
 //! `"%3d %.2s %C %4ud (%.16llux %*lud %.2ux) %5ld %8lld %s\n"`
 //! (devproc.c:553) — whose 8th whitespace token is the chan's IOUNIT;

@@ -10,13 +10,7 @@
 //! and the std's `cvt` — a zeroed buffer — take them away: a read
 //! consumes.
 //!
-//! Until plan 13-01's deferred item 2 (2026-12-08) r9 copied out alone:
-//! `werrstr` set nothing, and a read error outlived its reading (found at
-//! dd's short-write line, which begins `werrstr("")` so that a short write
-//! does not print the dregs of an earlier error).
-//!
-//! The words a refused name is reported in are built here too (plan 13-01's
-//! deferred item 4): [`Words`] carries an error string, static or formatted,
+//! [`Words`] carries an error string, static or formatted,
 //! and [`namelenerror`] is the donor's path-prefixed report.
 
 /// Plan 9's ERRMAX (`sys/include/libc.h`): the error string's bound, the
@@ -122,8 +116,7 @@ impl core::fmt::Debug for Words {
 // ---------------------------------------------------------------------------
 // namelenerror — Plan 9's path-prefixed error formatter (9/port/chan.c:1250)
 // and its UTF/fmt helpers (libc/port/rune.c, utfnlen.c, utflen.c,
-// libc/fmt/fmtquote.c, dofmt.c).  Pinned byte-for-byte against Harvey's C as
-// compiled via a host oracle.
+// libc/fmt/fmtquote.c, dofmt.c). Tests compare against the C reference.
 // ---------------------------------------------------------------------------
 
 const UTFMAX: usize = 4;
@@ -579,7 +572,7 @@ mod tests {
         assert_eq!(text(&e), "still here");
     }
 
-    /// Golden pins of `namelenerror` against Harvey's C (9/port/chan.c:1250
+    /// Golden cases for `namelenerror` against the C reference (9/port/chan.c:1250
     /// + libc/fmt/fmtquote.c + libc/port/rune.c, verified over 108,597 inputs
     /// with 0 differences): short path, partial prefix, single-quote doubling,
     /// slash-aligned `...` elision, no-slash `ERRMAX/4` chop past UTF-8

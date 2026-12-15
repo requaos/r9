@@ -1,5 +1,5 @@
 //! devroot — the root file tree over the initrd paqfs image.
-//! The one mechanism exec sources binaries through: attach → root Chan, walk
+//! To read a binary from the image: attach → root Chan, walk
 //! a single name component, open OREAD/OEXEC, read via the paqfs reader's
 //! byte-granular read_at, stat minimal (name/qid/length from the PaqDir).
 //! Directories read as the stat(5)-wire listing of their children
@@ -13,18 +13,9 @@
 //! entry is REJECTED at mount_initrd with a named error (one view must
 //! never shadow the other silently).  See the RAWIMG_NAME block.
 //!
-//! Like the paqfs reader it wraps, the device is stateless-per-call over the
-//! memory-resident image: no statics, no locks, no mutation — safe to call
-//! from process/boot context this era (the trap-context fault handler reads
-//! the image directly through its own Paqfs, never through here).
-//!
-//! The dat.rs `Dev` trait is NOT implemented here: its skeleton is
-//! undispatched and partially non-constructible as written (`Walkqid` has an
-//! unsized `_qids: [Qid]` field, and `attach` is a static that could not see
-//! a mounted image).  This module implements the device OPERATIONS
-//! (attach/walk/open/read/stat) as inherent methods; trait conformance
-//! lands when the devtab dispatch era grows the skeleton into a
-//! constructible shape.
+//! `mount_initrd` and `root` lock `ROOT_IMG` to publish or copy the static
+//! slice. `DevRoot` operations read that immutable slice without holding
+//! the publication lock.
 
 use alloc::vec::Vec;
 
@@ -264,12 +255,8 @@ impl DevRoot {
         Ok(())
     }
 
-    /// One stat(5) wire record for a PaqDir (stat + the directory listing
-    /// share the shape): the 41-byte fixed part + FOUR length-prefixed
-    /// strings — name/uid/gid/muid (libc's statcheck walks four and
-    /// rejects a record that ends early, convM2D.c); muid = uid per the
-    /// donor's devdir (db->muid = user).  Returns the byte count (the
-    /// convD2M/sysstat contract).
+    /// Direct stat and directory reads use the same little-endian record.
+    /// The fourth counted string (muid) repeats uid on this read-only tree.
     fn write_entry(sb: &mut [u8], dev: usize, qid: Qid, dir: &PaqDir) -> Result<u64> {
         let fixed = 41;
         let need = fixed

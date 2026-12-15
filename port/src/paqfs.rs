@@ -1,8 +1,7 @@
 //! no_std paqfs reader over a memory-resident image.
 //!
-//! Format truth: Harvey `sys/src/cmd/paqfs/{paqfs.h,mkpaqfs.c,paqfs.c}.
-//! All on-disk integers are
-//! big-endian.  Reference reader semantics: paqfs.c `blockRead` (:942-987),
+//! All on-disk integers are big-endian, unlike stat(5) wire fields.
+//! Reference reader semantics: paqfs.c `blockRead` (:942-987),
 //! `paqWalk` (:730-779), `checkDirSize`/`getDir` (:1112-1194).
 //!
 //! The reader is stateless-per-call over the image slice: no statics, no
@@ -78,7 +77,7 @@ fn be32(b: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_be_bytes(b.get(off..off + 4)?.try_into().ok()?))
 }
 
-/// Harvey libflate `adler32(0, buf, n)` — the seed-0 variant (s1 = s2 = 0),
+/// libflate `adler32(0, buf, n)` — the seed-0 variant (s1 = s2 = 0),
 /// NOT the RFC 1950 seed (s1 = 1): mkpaqfs writes and paqfs checks this
 /// variant.  `Adler32::from_checksum(0)` seeds a=0,b=0 to reproduce it
 /// exactly (fixture DeflateEnc block headers pin this byte-for-byte).
@@ -132,10 +131,8 @@ fn parse_dir_entry(block: &[u8], p: usize) -> Result<Option<(PaqDir, usize)>> {
 }
 
 impl<'img> Paqfs<'img> {
-    /// Parse the 44-byte header (small form only — a big-form image is a
-    /// producer mistake this phase never makes) and the 28-byte trailer.
-    /// The trailer sha1 is NOT verified (paqfs -v semantics; host fixture
-    /// verification covers integrity).
+    /// Parse the small-form 44-byte header and 28-byte trailer. This checks
+    /// magic and layout, not the trailer's SHA-1 digest.
     pub fn open_image(img: &'img [u8]) -> Result<Self> {
         if img.len() < HEADER_SIZE + TRAILER_SIZE {
             return Err("paqfs: image smaller than header+trailer");

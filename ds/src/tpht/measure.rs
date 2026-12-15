@@ -1,8 +1,6 @@
-//! measure — the D-15 spill-threshold measurement (test only; plan 03-08).
+//! Spill-threshold measurement (test only).
 //!
-//! The method and the selection rule are fixed in
-//! `.planning/phases/03-guide-phase-1-crypto-and-ds-foundations/evidence/SPILL-THRESHOLD.md`
-//! before any run.  This module is the single implementation of the shared
+//! This module is the single implementation of the shared
 //! arithmetic (`entries_at`, `exceeds_bar`, `banks_for`), the five key
 //! distributions, the seeded generator and the counting model; the ignored
 //! `measure_spill_threshold_table` is the generator run on demand and the pin

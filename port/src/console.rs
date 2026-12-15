@@ -3,15 +3,10 @@
 //! `print!` and `println!` are for THREAD context.  One lock
 //! ([`PRINTLOCK`]) is held across the whole formatted call: the default
 //! `fmt::Write` calls `write_str` once a piece (each literal and each
-//! formatted argument), and with the lock taken a piece two CPUs' lines
-//! interleave mid-line — first seen when the x86_64 `-smp 2` boot began
-//! running processes on both CPUs (`process 2 exited: "fault: text
-//! page-in va=` — two lines in one), and every gate marker is a line.
+//! formatted argument). Locking per piece would interleave lines across CPUs.
 //!
 //! `iprint!` and `iprintln!` are for INTERRUPT, exception-dump and PANIC
-//! context — Plan 9's `iprint`, in the shape the donor `r9os/r9` keeps
-//! it (backported 2026-12-06: `docs/upstream_backport_plan.md`,
-//! Initiative 1 as the tree has it).  They mask interrupts, never touch
+//! context. They mask interrupts, never touch
 //! [`PRINTLOCK`], and try [`IPRINTLOCK`] — once without a clock, for at
 //! most [`IPRINT_WAIT_US`] with one — then print anyway.  So a CPU
 //! wedged inside a `print!` (holding `PRINTLOCK` for good) cannot

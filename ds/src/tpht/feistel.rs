@@ -14,9 +14,7 @@
 //! of DS-01 would be unreachable for structured keys.  This module takes the
 //! index from the low bits of the mixed half `L'` instead and keeps every
 //! remaining bit in the remainder.  The permutation stays bijective either
-//! way.  This choice is outside the IG-D09 lock; plan 03-08 produces the
-//! evidence for both variants and plan 03-09 records it with the other
-//! planning-level corrections.
+//! way.
 //!
 //! `f(R)` is completed as MurmurHash3's 32-bit finalizer (Claude's
 //! discretion; RESEARCH Open Question 2) and pinned by a known-answer test
@@ -96,7 +94,7 @@ pub fn fingerprint(remainder: u64) -> u16 {
 
 /// The compendium's wording, for contrast only: take the home block index
 /// from the low bits of `P` and the remainder from the upper bits.  It exists
-/// so the tests (and plan 03-08's evidence) can show why keys that differ
+/// so the tests can show why keys that differ
 /// only in their upper half collapse into one block with that reading.
 #[cfg(test)]
 pub(crate) fn split_unmixed(key: u64, index_bits: u32) -> (usize, u64) {

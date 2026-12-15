@@ -2,18 +2,12 @@
 //! `ChainedTphtOverflow`, Feistel quotienting and `deref_tiny` (DS-01 to
 //! DS-04).
 //!
-//! This is the one `ds/` module that may hold `unsafe` (Phase 3 CONTEXT
-//! D-09); plan 03-10 audits every site.  The compendium's appendix listings
-//! 9.3 and 9.4 are non-normative sketches and are not copied here: not their
-//! memory orderings (which Miri rejects) and not a plain, non-atomic header
-//! field read by a concurrent reader (CONTEXT D-03; 03-RESEARCH F7).  Every
-//! field a reader can touch is an atomic, and the seqlock uses the Boehm
-//! ordering (D-13).
+//! Concurrent bucket fields are atomic even when a reader will retry a
+//! changed sequence. The seqlock protects consistency, not table lifetime:
+//! [`growing`] relies on callers to delay reclamation until readers leave.
 //!
-//! `feistel` is a safe submodule and carries its own
-//! `#![forbid(unsafe_code)]`; `flattened` holds the 64-byte bucket header and
-//! the shard that spills into the dereference banks; `chained` holds the
-//! banks (plan 03-07); `deref_tiny` landed in plan 03-13.
+//! [`flattened`] holds the 64-byte home headers; [`chained`] holds the
+//! overflow banks. Both access their storage through [`store::TphtStore`].
 //!
 //! Every test under this module takes its sizes through [`miri_scaled`] so
 //! the same test body runs at full size natively and at a small size under
@@ -34,21 +28,17 @@ pub const HOME_SLOTS: usize = 16;
 /// How many of a block's 16 home slots fill before further keys of that block
 /// spill into the dereference banks (`ChainedTphtOverflow`).
 ///
-/// **Measured value (D-15, plan 03-08 Task 2).**  `16` was chosen by the rule
-/// committed before the measurement ran:
-/// `.planning/phases/03-guide-phase-1-crypto-and-ds-foundations/evidence/SPILL-THRESHOLD.md`
-/// holds the grid and the fifteen chosen-cell counts.  The rule: a pair
+/// The spill-threshold measurement selects a pair:
 /// (`T`, occupancy) qualifies when over 0.90 of present-key lookups resolve in
 /// the home block for every distribution and seed; the choice is the highest
 /// qualifying occupancy and the smallest qualifying `T` there.  At the chosen
 /// occupancy of 1.00, `T = 16` is the only qualifying threshold, with the
 /// weakest run at 236,035 / 262,144 = 0.900402.
 ///
-/// The threshold is **not** part of the IG-D09 lock (D-17); a change is a new
-/// measurement.  It lies in `1..=HOME_SLOTS`.
+/// Remeasure when changing the threshold within `1..=HOME_SLOTS`.
 pub const SPILL_THRESHOLD: usize = 16;
 
-/// A test seam for counting memory accesses (DS-03, plan 03-13): production
+/// A test seam for counting memory accesses: production
 /// uses [`NoProbe`]'s zero-sized no-ops; a test probe counts header and arena
 /// reads so `deref_tiny` can be shown to perform exactly one arena read.
 pub trait Probe {
@@ -77,7 +67,7 @@ pub enum TphtError {
     /// banks never returns this; a spilling insert whose candidate banks are
     /// full returns [`TphtError::BanksFull`] instead.
     HomeFull,
-    /// The dereference banks have no free node (plan 03-07).
+    /// The dereference banks have no free node.
     BanksFull,
     /// A table's storage could not be had: the store ran out of what it is
     /// built from (a frame-backed store out of frames).  The heap-backed

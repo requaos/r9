@@ -1,8 +1,7 @@
-//! setops_simd — the ONE reserved audited Roaring SIMD module in `ds/`
-//! (Phase 3 CONTEXT D-09; Phase 5 MEM-17, D-19).
+//! Roaring SIMD kernels and kernel FP-state guard dispatch.
 //!
 //! The module holds the AVX2 (`x86_64`) and NEON (`aarch64`) versions of
-//! the four bitmap-container hot loops behind [`crate::setops`].  It is
+//! the AND, OR and AND-NOT loops behind [`crate::setops`].  It is
 //! mounted at the crate root in `ds/src/lib.rs` because a
 //! `#[forbid(unsafe_code)]` on `setops`/`roaring` reaches their submodules:
 //! the reserved module cannot live under either.
@@ -20,8 +19,8 @@
 //!   kernel-SIMD bracket ([`register_simd_guard`]), which the arch boot
 //!   passes as `fpu::with_simd` — so user FP/SIMD state is parked, IRQs
 //!   are masked, and the `vzeroupper` the x86_64 kernel issues on exit
-//!   clears the upper halves before the user state is restored (D-06,
-//!   D-19, T-05-30).  Host tests register no bracket and the kernels run
+//!   clears the upper halves before user state is restored. Host tests
+//!   register no bracket and the kernels run
 //!   directly on the test CPU.
 //!
 //! `#[target_feature(enable = "avx2"/"neon")]` is deliberately NOT used:
@@ -153,9 +152,8 @@ pub(crate) unsafe fn bitmap_and_simd(
 ) -> u32 {
     // SAFETY: the fn contract — the asm reads exactly 8192 bytes from each
     // of a and b and writes exactly 8192 bytes to out (256 x 32-byte
-    // iterations; the pointers advance only within those buffers).
-    // `vzeroupper` clears the upper halves before returning.  clobber_abi
-    // names the vector and caller-saved GPR clobbers.
+    // iterations). `inout` covers the pointers and count; explicit outputs
+    // name ymm0 and ymm1. `vzeroupper` also clears the upper vector halves.
     unsafe {
         core::arch::asm!(
             "3:",
@@ -229,7 +227,7 @@ pub(crate) unsafe fn bitmap_andnot_simd(
 ) -> u32 {
     // SAFETY: as bitmap_and_simd.  AT&T reverses the Intel operands:
     // `vpandn %ymm0, %ymm1, %ymm0` computes NOT(ymm1=b) AND ymm0=a, i.e.
-    // a & !b (the plan's operand-order warning).
+    // a & !b.
     unsafe {
         core::arch::asm!(
             "3:",
@@ -275,10 +273,9 @@ pub(crate) unsafe fn bitmap_and_simd(
 ) -> u32 {
     let card: u32;
     // SAFETY: the fn contract — 512 iterations x 16 bytes read from each of
-    // a and b and written to out (8192 bytes each; the post-index increments
-    // stay inside the buffers).  cnt/uaddlp reduce 16 per-byte popcounts to
-    // four u32 lane sums; addv folds them.  clobber_abi names v0-v7 (all we
-    // use) and the caller-saved GPRs.
+    // a and b and written to out (8192 bytes each). `inout` covers the
+    // pointers and count; outputs name v0–v3 and the scalar result. Each
+    // u32 lane accumulates at most 512 × 32 set bits before `addv`.
     unsafe {
         core::arch::asm!(
             ".arch_extension simd",

@@ -13,10 +13,9 @@
 //! clone is exactly the donor's fdtochan incref), and the dir listing
 //! shows the registered names.  Opening a posted file returns the posted
 //! chan's clone (the donor's srvopen: `cclose(c); incref(sp->chan)`),
-//! so the opener reads/writes the real object (the pipe end).  The
-//! donor's ownership/removal/wstat surface and its CCEXEC/CRCLOSE/QTAUTH
-//! posted-fd guards are later-era (no measured caller; r9 carries no
-//! such flags).
+//! so the opener reads/writes the real object. Open checks permissions
+//! and posted access mode. Posting rejects close-on-exec, remove-on-close
+//! and authentication chans. Explicit and close-time removal share policy.
 //!
 //! The fd resolution is dependency-injected (the devproc.rs
 //! set_post_hook idiom — port cannot see the arch's proc table): the
@@ -124,9 +123,8 @@ fn perm_allows(owner: &[u8], perm: u32, mode: u32) -> bool {
     t & perm == t
 }
 
-/// The donor's srvremove rules: #s/boot is immortal; an eve-owned system
-/// service needs eve; a personal service needs its owner or eve.  A host
-/// with no user hooks keeps the single-user default.
+/// `boot` cannot be removed. With user hooks, hostowner services require
+/// eve; other services require owner or eve unless all other bits are set.
 fn removal_allowed(name: &[u8], owner: &[u8], perm: u32) -> bool {
     if name == b"boot" {
         return false;
@@ -405,10 +403,8 @@ pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
     write_stat_record(sb, &e.name, e.qid_path, QTFILE, e.perm, 0, &e.owner)
 }
 
-/// One stat(5) wire record (the devcons/devproc/devenv shape; uid/gid/muid
-/// glenda).  Returns the byte count (the convD2M contract).
-/// FOUR strings — libc's statcheck walks four and rejects a record that
-/// ends early (convM2D.c).
+/// stat(5) ends with four counted strings: name, owner, `glenda` (gid)
+/// and owner (muid). The returned count includes the size prefix.
 fn write_stat_record(
     sb: &mut [u8],
     name: &[u8],

@@ -1,5 +1,4 @@
-//! Portable page-out, page-in, kernel pager, and epoch quarantine engine
-//! (Phase 17, plan 17-02, MEM-21/MEM-23, D-01/D-05/D-07/D-08/D-09/D-10/D-12/D-13).
+//! Portable page-out, page-in, kernel pager, and epoch quarantine engine.
 //!
 //! Safe Rust only (mounted under `#[forbid(unsafe_code)]` in `port/src/lib.rs`).
 //!
@@ -15,8 +14,7 @@
 //! - No frame allocation happens while holding `PageOut(57)`, `SwapIndex(56)`,
 //!   or `SwapStore(55)` locks; `SwapIndex` and `Lz4ZramPool` use non-evicting
 //!   frame allocation so page-out never recurses into eviction.
-//! - Quarantine uses a pre-allocated ring buffer (zero heap allocation on the
-//!   page-out path).
+//! - Quarantine uses a preallocated ring; enqueueing a frame cannot grow it.
 //! - No device or 9P RPC is ever imported or called here (trap-context rule).
 
 use alloc::collections::BTreeMap;
@@ -299,8 +297,7 @@ pub enum PageInLookup {
     /// Another CPU/thread is already paging this exact `(owner, vpn)` in —
     /// yield briefly and retry.
     Busy,
-    /// Resident frame left by an RFMEM sibling that already paged it back in
-    /// (Task 8); caller attaches `pa` and finishes.
+    /// An RFMEM sibling already restored this frame; attach `pa` and finish.
     Resident(u64),
     /// Swapped out under `handle`; caller allocates a frame, calls
     /// `load_swapped_page`, maps it, and finishes.
@@ -1379,7 +1376,7 @@ impl<F: Frames> PageOutEngine<F> {
     }
 
     /// Transition an RFMEM swapped entry to `SwapEntry::Resident(pa)` after
-    /// loading `pa` from `old_handle` (Task 8), freeing `old_handle` once
+    /// loading `pa` from `old_handle`, freeing `old_handle` once
     /// unaliased.  `paging_in` stays held until either
     /// [`Self::finish_rfmem_all_mapped`] or [`Self::abort_page_in`] is called.
     pub fn publish_rfmem_resident(
@@ -1421,7 +1418,7 @@ impl<F: Frames> PageOutEngine<F> {
         }
     }
 
-    // -- Fork aliasing (Task 8) ----------------------------------------------
+    // Fork aliasing.
 
     /// Duplicate swapped pages of `src` into a fresh non-RFMEM child space
     /// `dst` by aliasing each `SwapHandle` in [`SwapAliases`] (zero frames
@@ -1661,10 +1658,9 @@ pub fn wait_for_pager_briefly(mut try_alloc: impl FnMut() -> Option<PhysAddr>) -
 /// 2. Clean page-cache frames (unmapped without flush, mapped via epoch + quarantine).
 /// 3. Anonymous pages (Pass A -> zero-IPI epoch -> Pass B).
 ///
-/// Sleeps 1 ms between active passes (the tick it rides is a millisecond on
-/// both architectures since 2026-12-10) and
-/// parks via `kproc::block_here` when memory is above target and quarantine is
-/// empty.  Never returns; never issues a 9P RPC.
+/// Normally sleeps 1 ms between passes. A waiting fault can trigger an
+/// immediate retry after progress. Parks when there is no deficit,
+/// quarantined frame or waiting fault. Never returns or issues a 9P RPC.
 pub fn pager_entry() -> ! {
     loop {
         let Some(hooks) = pager_hooks() else {
@@ -2058,7 +2054,7 @@ mod tests {
         assert!(set.contains(low_vpn));
     }
 
-    /// Task 7 pin 1: private page (including 35-bit stack VA) and shared segment
+    /// A private page (including a 35-bit stack VPN) and a shared segment
     /// page both page out through Pass A -> Pass B and return byte-for-byte.
     #[test]
     fn private_and_shared_pages_page_out_and_return_byte_for_byte() {
@@ -2182,7 +2178,7 @@ mod tests {
         assert_eq!(engine.pager_stats().pages_in, 2);
     }
 
-    /// Task 7 pin 2: a fault on an evicting page cancels Pass A, restores the
+    /// A fault on an evicting page cancels Pass A, restores the
     /// leaf, and Pass B skips (even if compression raced before commit).
     #[test]
     fn fault_on_evicting_page_cancels_and_pass_b_skips() {
@@ -2243,7 +2239,7 @@ mod tests {
         assert_eq!(HW.lock().unwrap().live_arenas, 0);
     }
 
-    /// Task 7 pin 3: an incompressible page stays resident, clears evicting,
+    /// An incompressible page stays resident, clears evicting,
     /// restores its leaf, and increments `incompressible` (not `swap_full`).
     #[test]
     fn incompressible_page_stays_resident_and_restores_leaf() {
@@ -2291,7 +2287,7 @@ mod tests {
         assert_eq!(HW.lock().unwrap().live_arenas, 0);
     }
 
-    /// Task 7 pin 4: exit, `segfree`, and shared-segment release drain their
+    /// Exit, `segfree`, and shared-segment release drain their
     /// swapped sets to an empty index and zero zram arenas.
     #[test]
     fn exit_and_segfree_drain_to_empty_index_and_zero_arenas() {
@@ -2342,7 +2338,7 @@ mod tests {
         assert_eq!(HW.lock().unwrap().live_arenas, 0);
     }
 
-    /// Task 7 pin 5 + D-12: corrupt swap unit returns `PagerError::Corrupt`,
+    /// A corrupt swap unit returns `PagerError::Corrupt`,
     /// increments `corrupt_pages`, and leaves destination frame untouched.
     #[test]
     fn corrupt_swap_unit_is_rejected_and_counted() {
@@ -2385,7 +2381,7 @@ mod tests {
         assert_eq!(HW.lock().unwrap().live_arenas, 0);
     }
 
-    /// Task 8 pins:
+    /// Fork aliasing invariants:
     /// 1. Non-RFMEM fork aliases swapped pages; child reads parent's swapped
     ///    page into a private frame while parent's copy survives; alias
     ///    outlives one owner's exit and frees only when the last leaves.
@@ -2525,7 +2521,7 @@ mod tests {
         assert_eq!(engine.pager_stats().quarantine_drained, 2);
     }
 
-    /// Plan 17-03 Task 5 pins (portable engine):
+    /// Whole-block swap invariants:
     /// 1. Whole 2 MiB block pages out to ONE `SwapEntry::HandleTable` index
     ///    entry and ONE 4 KiB handle-table frame;
     /// 2. Page-in restores all 512 sub-pages byte-for-byte into a fresh

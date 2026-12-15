@@ -1,4 +1,4 @@
-//! Safe 4 KiB LZ4 raw block codec (`MEM-21`, plan 17-02 task 4).
+//! Safe 4 KiB LZ4 raw block codec.
 //!
 //! Operates strictly on 4,096-byte pages (`LZ4_PAGE_SIZE`). Because every
 //! input offset fits in `u16` (`0..4096`), the hash table is `[u16; 4096]`

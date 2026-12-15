@@ -1,20 +1,12 @@
-//! devcap — the `#¤` capability device (AUTH-03, 18-02).  A
-//! semantics-level Rust port of 9k's `sys/src/9k/port/devcap.c` (287
-//! lines, the donor of record; the legacy twin `sys/src/9/port/devcap.c`
-//! differs only in capstat's signature).  Donor line cites below name
-//! the semantics being ported; this is not a literal translation (the
-//! project's D-06: port the donor, never the phrase).
+//! devcap — the `#¤` single-use capability device.
 //!
-//! The donor's contract: a process that can present
-//! `<from>@<to>@<base64-random>` — knowing the random part of a cap the
-//! HOSTOWNER posted to `caphash` — may change its user to `to`
-//! (devcap.c's header comment: "if a process knows cap->cap, it can
-//! change user to capabilty->user").  Phase 19's cpu server rides
-//! auth_chuid on exactly these semantics.
+//! `capuse` consumes a matching hash posted by the hostowner before
+//! checking the optional `from` user. A mismatch consumes the capability
+//! without changing the current user.
 //!
 //! Structure (the devsrv small-device skeleton): REGISTRY_RUNE +
 //! `Lock<CapState>` module state + free-function attach/walk/open/read/
-//! write/stat/remove dispatched via namec's legs and the x86_64 syscall
+//! write/stat/remove dispatched via namec's legs and the architecture syscall
 //! read/write arms.  The per-proc user and the eve gate live in devcons
 //! (UserHooks + HOSTOWNER) — devcap consumes them through the injected
 //! hooks, never an arch proc table.
@@ -237,8 +229,7 @@ fn remcap(hash: &[u8; HASHLEN]) -> bool {
 /// capability error), from/to split at the FIRST '@' of the remainder
 /// (a single-user cap has to = from), the from@to form must match the
 /// CURRENT user ("capability must match user"), and success sets the
-/// current proc's user to `to` — the donor's `kstrdup(&up->user, to)`,
-/// the first r9 kernel uid mutation.  The donor's consume-then-match
+/// current proc's user to `to`. The donor's consume-then-match
 /// ORDER is kept: a cap whose from does not match burns on the failed
 /// present (donor remcap runs before the user check).
 pub fn write(c: &mut Chan, buf: &[u8]) -> core::result::Result<u64, CapErr> {
@@ -350,12 +341,8 @@ pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
     write_stat_record(sb, name, *qid, QTFILE, *mode, 0)
 }
 
-/// remove (donor capremove:63-70): the hostowner removing caphash
-/// PERMANENTLY shrinks the served dirtab (`ncapdir = nelem-1` — the
-/// entry list itself is untouched); anything else errors Eperm.
-/// NOTE: the REMOVE syscall is loud-unimplemented in r9's table this
-/// era (syscall.rs's named list) — this op is the ported half, host-
-/// pinned now, wired when sys_remove lands.
+/// REMOVE(25) reaches this through `namec::remove_chan`. Only the hostowner
+/// can hide `caphash`; shortening the directory leaves posted hashes intact.
 pub fn remove(c: &Chan) -> Result<()> {
     if crate::devcons::iseve()? && c.qid.path == QHASH {
         let node = LockNode::new();

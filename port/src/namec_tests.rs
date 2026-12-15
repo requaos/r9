@@ -1,22 +1,5 @@
-//! Host-side pins for the 17-05 namec union consult (#45): sys_create's
-//! final-component probe (walk_one_union) and the create dispatch
-//! (create_chan_union) consult the union chain per the per-consult
-//! chain_snapshot shape, so a create through a union-mounted directory
-//! reaches the first-accepting member instead of missing (the original
-//! #45 repro: rc's `>` is create-first, and `> file` in a union-mounted
-//! dir died with "namec: device has no create" on the head device).
-//!
-//! Venue record (A5): the HOST venue — the devroot_rawimg/devenv
-//! precedent extended to the union consult (the synthetic paqfs image
-//! and the stub env-group hook), per the namespace_test.rs fixture
-//! family.  The boot-gate rc `>` venue was the fallback and was not
-//! needed.
-//!
-//! Fixtures are the namespace_test.rs shapes (same spec: Harvey
-//! sys/src/cmd/paqfs/{paqfs.h,mkpaqfs.c}), duplicated per the
-//! established test-file convention.  The group-dependent tests
-//! serialize on a SEAM lock (the devip_tests discipline): devenv's
-//! current-group hook is process-global.
+//! Host tests for union lookup, creation and device dispatch. Tests using
+//! the process-global devenv group hook serialize on the fixture lock.
 
 use std::sync::{Arc, Mutex, Once};
 
@@ -50,7 +33,7 @@ const ENC_NO: u8 = 0;
 
 const DMDIR: u32 = 0x8000_0000;
 
-/// Harvey libflate adler32(0, buf, n): the seed-0 variant (see
+/// libflate adler32(0, buf, n): the seed-0 variant (see
 /// namespace_test.rs / paqfs_test.rs).
 fn adler32_seed0(buf: &[u8]) -> u32 {
     let mut s1: u32 = 0;
@@ -253,17 +236,8 @@ fn bind_locked(
     pg.lock(&node).bind(s, &t, flag).map_err(crate::errstr::Words::from)
 }
 
-/// The tier1-date regression pin (17-05 follow-up, re-keyed 19-10): a
-/// #-rooted parent NEVER consults — the donor's nomount discipline for
-/// device-attach roots.  The pre-19-10 rationale (a registry attach's
-/// EMPTY path keying to the boot root's mount-table key under
-/// PATH-string keying — the tier1 timezone silence) is STRUCTURALLY
-/// GONE under identity keying: the devenv root chan and the boot root
-/// dir chan differ by dev, so no consult can collide regardless of the
-/// bit.  Both truths are pinned: the nomount arm still short-circuits,
-/// and the old collision counterfactual now creates cleanly (the
-/// identity consult finds no point at the devenv root and falls to the
-/// direct dispatch).
+/// `#` paths bypass mounts. Even with consultation enabled, devenv and
+/// the boot root have distinct device identities despite empty paths.
 #[test]
 fn create_chan_union_nomount_never_consults_the_root_key() {
     let _seam = seam_guard();
@@ -418,8 +392,7 @@ fn walk_one_union_finds_nonhead_member() {
         .expect("the probe must consult the union chain (the #45 fix)");
     assert_eq!(nc.dev, DEV_PROC, "the name lives only in the MAFTER member");
 
-    // The head-only twin stays head-only (the aarch64 caller's shape —
-    // and the documented #45 blindness this plan closed on x86_64).
+    // The single-device walk does not consult the MAFTER member.
     assert!(namec::walk_one(&parent, b"123").is_err(), "the head-only twin must not consult");
 }
 
@@ -474,10 +447,9 @@ fn create_chan_union_reaches_accepting_member() {
 }
 
 // ---------------------------------------------------------------------------
-// 19-10 Leg-1: the final-redirect hijack (the live-probed dual-cons defect)
+// Final redirects must preserve the window's console identity.
 // ---------------------------------------------------------------------------
 
-/// The live-probed defect shape (evidence 19-10-leg1-livecons-probe.log):
 /// rio's winshell child mounts wsys at /mnt/wsys, `bind -b /mnt/wsys /dev`
 /// (union HEAD), then opens /dev/cons — and the cpu profile's
 /// `bind /mnt/term/dev/cons /dev/cons` REPL bind owns the FINAL path.
@@ -548,9 +520,7 @@ fn repl_bind_final_cross_still_fires_without_union_head() {
 
 /// The refusal arm: a member whose create op runs and FAILS propagates
 /// its error — the consult must NOT fall through to later members on a
-/// server-level refusal (the 15-03 server-owns-the-policy stance; a
-/// fall-through would land the file in a shadowed member, the
-/// wrong-union-member tamper class).  A duplicate key make devenv's
+/// server-level refusal. A duplicate key makes devenv's
 /// create error "devenv: name exists"; the only other chain member is
 /// the underlying devroot dir (no create) — a fall-through-on-refusal
 /// implementation would surface "namec: device has no create" instead.
@@ -579,7 +549,7 @@ fn create_chan_union_refusal_propagates_not_falls_through() {
 }
 
 // ---------------------------------------------------------------------------
-// 19-10 Leg-1 cont 4: OCEXEC recording (the donor chan.c Aopen arm)
+// OCEXEC recording on open.
 // ---------------------------------------------------------------------------
 
 /// OCEXEC is fd state recorded on the chan at the open funnel — never
@@ -679,7 +649,7 @@ fn orclose_env_key_goes_at_the_last_close() {
 }
 
 // ---------------------------------------------------------------------------
-// The Phase 14 namec arms: `#i` (unconditional) and `#G` (dev_gpu) attach,
+// `#i` (unconditional) and `#G` (dev_gpu) attach,
 // walk, open, read and close through the ONE dispatch the syscalls use.
 // ---------------------------------------------------------------------------
 

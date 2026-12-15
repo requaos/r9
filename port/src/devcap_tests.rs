@@ -1,4 +1,4 @@
-//! The devcap host pins (18-02, AUTH-03): the donor-verbatim semantics
+//! Host tests for the single-use capability semantics
 //! of `#¤` (sys/src/9k/port/devcap.c) proven deterministically on the
 //! host — no kernel context, the stub-hook discipline.  Homed at the
 //! crate root beside namec_tests.rs (the registration block in lib.rs):
@@ -237,9 +237,7 @@ fn devcap_eve_remove_hides_caphash_permanently() {
     assert!(devcap::remove(&chan_for(b"capuse")).is_err(), "removing capuse is Eperm");
 }
 
-// (i) The boot-marker fixture: randread.c's embedded pair, pinned
-// against THIS module (python-computed 2026-11-14; the Rust module must
-// agree forever — a divergence means the boot leg is broken).
+// The boot-marker fixture uses an independently computed capability pair.
 #[test]
 fn devcap_boot_fixture_hash_matches_the_module() {
     let _g = ready();

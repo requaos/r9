@@ -1,5 +1,5 @@
 //! ELF64: what a static executable's program headers state, as the image
-//! table takes it (plan 09-18).
+//! table takes it.
 //!
 //! The reader is the kernel's whole knowledge of the format: the 64-byte
 //! header, the program header table, and the loadable segments they name.

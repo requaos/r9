@@ -9,7 +9,7 @@
 //! write resolves the addressed pid and no other target (no
 //! broadcast, no group semantics).  libc's `postnote(PNPROC, pid, msg)`
 //! works unmodified (there is no postnote syscall — the note arrives by
-//! a device write); delivery rides the return-to-EL0 boundary.
+//! a device write); delivery occurs on return to user mode.
 //!
 //! The ps(1) contract: ps does
 //! `chdir("/proc")`, `open(".")`, and dirreadall — a DIRECTORY read of
@@ -29,10 +29,7 @@
 //!     (the %q quoting is a no-measured-caller era limit).  A pid that
 //!     never exec'd reads EMPTY (ps prints just the name — ps.c:135's
 //!     Noargs arm), never garbage.
-//!   * ctl accepts `pri N` writes (init.c:52's `#p/N/ctl` write of
-//!     "pri 10") — parsed and RECORDED (accepting + storing is the
-//!     honest degradation: no scheduler priority exists
-//!     this era).  An unknown ctl verb errors LOUDLY.
+//!   * ctl records `pri N` and `fixedpri N` through the architecture hooks.
 //!
 //! The proc-table bookkeeping lives in the arch crate, so the data
 //! crosses via injected hooks — the same dependency inversion as the
@@ -42,15 +39,7 @@
 //! to a callback for the call's duration (the arch side holds its table
 //! meanwhile), and the status and args files are served part by part
 //! into the caller's buffer — a stat counts the parts, a read copies
-//! them — so a `ps` line allocates nothing on the heap (until
-//! 2026-12-06 each stat and read cloned the name and the arguments and
-//! built the line).
-//!
-//! Like devroot, the dat.rs `Dev` trait is NOT implemented here (its
-//! skeleton is non-constructible as written — see devroot.rs's header);
-//! the device operations (attach/walk/open/read/write/
-//! stat) are free functions, and trait conformance lands with the
-//! devtab dispatch era.
+//! them without allocating a complete line.
 //!
 //! Qid encoding: the
 //! root is path 0; a pid's directory is `pid*8`; its files are
@@ -102,9 +91,7 @@ fn is_eve() -> bool {
 /// The pid-dir listing's file table (name, slot, mode) — alphabetical,
 /// the donor devproc.c dirtab's ordering style.  ctl and note take the
 /// donor's default `p->procmode` (0640, proc.c); status is 0444.  args is
-/// the donor's 0660 at Harvey, but r9 has no setargs surface, so it stays
-/// read-only 0444 rather than advertising a write it refuses (recorded in
-/// 10-PARITY-INVENTORY.md).  dirty/snap are the Phase M.3 read-only binary
+/// read-only (0444) because there is no setargs operation. dirty/snap are binary
 /// files and are listed only when `ProcMigHooks` is registered.
 const PID_FILES: [(&[u8], u64, u32); 6] = [
     (b"args", SLOT_ARGS, 0o444),
@@ -174,8 +161,7 @@ pub struct ProcHooks {
     pub set_private: fn(u64) -> Result<()>,
     /// `waitstop` on the addressed pid (the donor's `procstopwait`): the
     /// call returns when that process has exited, and answers an error to
-    /// a second waiter.  It blocks — in the writing process's own syscall
-    /// (plan 09-13).
+    /// a second waiter. It blocks in the writing process's syscall.
     pub waitstop: fn(u64) -> Result<()>,
 }
 
@@ -500,7 +486,7 @@ fn serve_at(content: &[u8], buf: &mut [u8], off: u64) -> u64 {
 /// wire entry per LIVE pid (named by the decimal pid — ps's dirreadall
 /// of `open(".")`); a pid dir serves its PID_FILES listing; status
 /// serves the ≥12-field line; args serves the exec-recorded argv; dirty
-/// and snap serve the Phase M.3 binary migration streams (a fresh harvest
+/// and snap serve the binary migration streams (a fresh harvest
 /// per read — the connection-latched snapshot belongs to the EXT_OBINARY
 /// open path).  note is write-only and ctl is write-only — reads of either
 /// error loudly.  `offset` u64::MAX uses + advances the chan's streaming
@@ -574,8 +560,8 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
 ///     hooks (accepting + storing is the honest degradation — no
 ///     scheduler priority exists this era), `private` and `noswap` the
 ///     same way; `waitstop` blocks the writer until the addressed
-///     process has exited (plan 09-13); `dirtylog on|off`, `freeze` and
-///     `thaw` forward to the migration hooks (Phase M.3); an unknown
+///     process has exited; `dirtylog on|off`, `freeze` and
+///     `thaw` forward to the migration hooks; an unknown
 ///     verb errors loudly.
 ///
 /// Returns the byte count taken.
@@ -604,22 +590,11 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
             Ok(buf.len() as u64)
         }
         SLOT_CTL => {
-            // The "pri N" control (init.c:52's write of "pri 10"
-            // to #p/<getpid>/ctl).  Parse + RECORD via the arch hooks —
-            // accepting and storing is the honest degradation (no
-            // scheduler priority exists this era).  An unknown verb (or
-            // a malformed write) errors LOUDLY (the donor procctl's
-            // Ebadarg shape).
             let text = core::str::from_utf8(buf).map_err(|_| "devproc: ctl write is not utf8")?;
             let mut it = text.split_whitespace();
             let (verb, arg, extra) = (it.next(), it.next(), it.next());
             match verb {
-                // The "pri N" control (init.c:52's write of "pri 10" to
-                // #p/<getpid>/ctl): parse + RECORD via the arch hooks —
-                // accepting and storing is the honest degradation (no
-                // scheduler priority exists this era).  The donor's gate:
-                // a priority above PriNormal is the hostowner's
-                // (procctlreq's CMpri/CMfixedpri arm).
+                // Only the hostowner may raise priority above PriNormal.
                 Some("pri") | Some("fixedpri") => {
                     if extra.is_some() {
                         return Err("devproc: malformed ctl write");
@@ -636,13 +611,7 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
                     (hooks.set_pri)(pid, v)?;
                     Ok(buf.len() as u64)
                 }
-                // "private" (donor CMprivate: p->privatemem = 1 —
-                // factotum's private() writes it so other procs cannot
-                // read its key pages through /proc): recorded via the
-                // same arch hook shape; the /proc mem-read exclusions
-                // ride the donor's proc.c:407 arms when /proc mem files
-                // land.  Accepting the verb keeps factotum's startup
-                // warnings silent without lying about enforcement.
+                // Private processes are excluded from migration.
                 Some("private") => {
                     if arg.is_some() || extra.is_some() {
                         return Err("devproc: malformed ctl write");
@@ -651,8 +620,7 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
                     (hooks.set_private)(pid)?;
                     Ok(buf.len() as u64)
                 }
-                // "noswap" (donor CMnoswap): RETIRED upstream — a no-op
-                // success, never an error.
+                // Compatibility no-op; this verb does not set PROC_SEC_NOSWAP.
                 Some("noswap") => {
                     if arg.is_some() || extra.is_some() {
                         return Err("devproc: malformed ctl write");
@@ -663,7 +631,7 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
                 // write returns when the addressed process has stopped or
                 // exited.  r9 has no stop, so it returns when the process
                 // has exited, however it exited — a thread's join is made
-                // of it (plan 09-13).  One waiter at a time, the donor's
+                // of it. One waiter at a time, the donor's
                 // `p->pdbg`; the wait itself is the arch side's, and a
                 // process that is already gone is found so at once.
                 Some("waitstop") => {
@@ -674,7 +642,7 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
                     (hooks.waitstop)(pid)?;
                     Ok(buf.len() as u64)
                 }
-                // The Phase M.3 migration verbs: arm/disarm dirty tracking
+                // Migration verbs arm/disarm dirty tracking
                 // and park/wake the whole RFMEM thread group.  No arch
                 // backend means the clean "not supported" refusal.
                 Some("dirtylog") => {

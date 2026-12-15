@@ -42,46 +42,39 @@ pub const DEV_ETHER: usize = 8;
 /// path encodes proto/conv/file (devip.rs's QID(p,c,y) scheme — its
 /// OWN packing, never netif's).
 pub const DEV_IP: usize = 9;
-/// devcap — the capability device `#¤` (18-02, AUTH-03; the registry
-/// rune '¤', the donor devcap.c).  Attached only under the dev_cap
+/// devcap — the capability device `#¤`. Attached only under the dev_cap
 /// config key (namec's registry arm); the qid paths are the donor's
 /// Qdir/Qhash/Quse enum values.
 pub const DEV_CAP: usize = 10;
 
-/// devssl — the secure-sockets-layer device `#D` (19-04, DESK-04; the
-/// registry rune 'D', the donor devssl.c — pushssl hard-codes #D).
+/// devssl — the `#D` device hard-coded by pushssl.
 /// The qid paths carry the donor's QID(c,y)=(c<<5)|y layout.
 pub const DEV_SSL: usize = 11;
-/// devsd — the storage device `#S` (plan 13-01, STOR-14; the registry
-/// rune 'S', the donor devsd.c — `sdF<n>/data`).  Attached only under the
+/// devsd — the storage device `#S` (`sdF<n>/data`). Attached only under the
 /// dev_sd config key (namec's registry arm); the qid path packs the
 /// donor's four fields: type, partition index, unit, controller letter.
 pub const DEV_SD: usize = 12;
 /// `#m` — the live two-VM mesh export/dial control (DIST-15 Part B).
 pub const DEV_MESH: usize = 13;
-/// devgpu — the VirtIO-GPU Venus device `#G` (Phase 14, GFX-02/GFX-03;
-/// the registry rune 'G').  Attached only under the dev_gpu config key.
+/// VirtIO-GPU Venus device `#G`, attached only under `dev_gpu`.
 pub const DEV_GPU: usize = 14;
-/// devdraw — the native draw device `#i` (Phase 14, GFX-01/GFX-04; the
-/// registry rune 'i').  Software drawing everywhere; a live 2D scanout
+/// Native draw device `#i`. Software drawing everywhere; a live 2D scanout
 /// when the GPU bind published one.
 pub const DEV_DRAW: usize = 15;
 /// devaudio — the VirtIO-Sound `#A` device (the registry rune 'A').
 /// `/dev/audio`, `/dev/audioctl` and `/dev/audiostat` over the modern
 /// `virtio-sound-pci` device the arch bind published.
 pub const DEV_AUDIO: usize = 16;
-/// devvirtioport — the VirtIO multiport console `#P` (Phase M.1; the
-/// registry rune 'P').  `/dev/virtio-ports/{ctl, cc, <name>}` over the
+/// VirtIO multiport console `#P`: `/dev/virtio-ports/{ctl, cc, <name>}` over the
 /// `virtio-serial-pci` device the arch bind published.
 pub const DEV_VIRTIO_PORT: usize = 17;
 /// devvm — the hypervisor `#V` device (the registry rune 'V').  The
 /// `/dev/vm` tree over the arch's safe `VmHypervisor` backend.
 pub const DEV_VM: usize = 18;
 
-/// Plan 9 open-mode values (frozen: Harvey sys/include/libc.h).  The low
+/// Plan 9 open-mode values (`sys/include/libc.h`). The low
 /// two bits are an access-MODE field (not a bit set); the upper bits are
-/// flags.  These replace the retired `Mode` bitflags skeleton, whose
-/// values were wrong for this encoding.
+/// flags.
 pub const OREAD: u32 = 0;
 pub const OWRITE: u32 = 1;
 pub const ORDWR: u32 = 2;
@@ -93,13 +86,11 @@ pub const OEXCL: u32 = 4096;
 /// Mask for the access-mode field (the low two bits).
 pub const OMASK: u32 = 3;
 
-/// Plan 9 Qid type bytes (frozen: sys/include/libc.h) — shared by the
-/// syscall layer's dir checks (chdir).  (The devices keep
-/// their local copies; consolidating them is cleanup, not this plan.)
+/// Plan 9 Qid type bytes used by the syscall layer's directory checks.
 pub const QTDIR: u8 = 0x80;
 pub const QTFILE: u8 = 0x00;
 
-/// Mount/bind flag bits (frozen: Harvey sys/include/libc.h:558-564).  The
+/// Mount/bind flag bits (`sys/include/libc.h`). The
 /// low two bits are the ORDER field (MREPL replaces; MBEFORE/MAFTER union
 /// before/after); MCREATE permits creation in a mounted directory; MMASK
 /// bounds the valid set (sysfile.c bindmount's (flag&~MMASK) check).
@@ -144,15 +135,14 @@ pub struct Chan {
     /// Channel offset — the streaming read/write position (pread/pwrite
     /// with offset -1 use and advance this).
     pub offset: u64,
-    /// Device-table index of the serving device (DEV_ROOT / DEV_CONS).
+    /// Device-table index of the serving device.
     pub dev: usize,
     /// The donor's `c->devno` (chan.c): the DEVICE-INSTANCE discriminator
     /// mount-table identity needs.  0 for every single-instance device;
     /// devmnt stamps each 9P session with its own id (the donor's
     /// devmnt.c `c->devno = mntalloc.id++`) so two mounted trees whose
     /// servers hand out colliding qids never blur into one identity —
-    /// eqchanddq's (dc, devno, qid.path) triple, the mount-consult key
-    /// (19-10 Leg-1: the path-keyed consult hijacked rio's window cons).
+    /// eqchanddq's (dc, devno, qid.path) triple, the mount-consult key.
     pub devno: u32,
     /// Walked-path bookkeeping (device-maintained; for diagnostics/walks).
     pub path: Vec<u8>,
@@ -169,28 +159,12 @@ pub struct Chan {
     /// open funnel; namec::create_chan sets it for creates).  Read by
     /// dup's pipe-reference rule and namec::close_chan's dispatch.
     pub(crate) copen: bool,
-    /// The donor's CCEXEC (portdat.h 0x0008, "close on exec"): this fd
-    /// leaves the table at EXEC.  Recorded by namec::open_chan and
-    /// sys_create when the open mode carries OCEXEC (the donor chan.c
-    /// Aopen/Acreate arms — the bit never reaches the device), and
-    /// swept by exec_replace's close_cexec_fds (the donor sysexec
-    /// `fdclose(i, CCEXEC)` loop).  The live consumer is libthread's
-    /// procexec: its exec-status pipe write end is opened
-    /// OWRITE|OCEXEC, and the parent's status read only sees EOF when
-    /// the exec'ed child's copy closes at exec — without the sweep the
-    /// read parks forever and every procexec caller wedges (rio's
-    /// new() recvul park: the post-sweep mouse death, 19-10 Leg-1
-    /// cont 4).
+    /// OCEXEC removes this descriptor at exec. Closing the child's status
+    /// pipe then delivers EOF to the parent waiting in procexec.
     pub cexec: bool,
-    /// The donor's CRCLOSE (portdat.h, "remove on close"): the file
-    /// this open names is removed when the LAST reference to the open
-    /// goes (the donor's srvclose/envclose arms).  Recorded by
-    /// namec::mark_fd_state when the open or create mode carries
-    /// ORCLOSE.  The Arc is the open's reference count — the donor's
-    /// one refcounted Chan, which r9 copies by value: dup and op_clone
-    /// share it, and namec::close_chan / drop_op_ref remove only when
-    /// the closing chan holds the last one, so an rfork'd or dup'd copy
-    /// that closes first removes nothing.
+    /// One token per ORCLOSE open or create, shared by dup and op_clone.
+    /// Local `#s` and `#e` removal is attempted only by a closer observing
+    /// one remaining reference. Mounted files rely on server-side clunk.
     pub(crate) rclose: Option<Arc<()>>,
     /// The devmnt 9P session — set by
     /// devmnt::fversion on the PIPE chan (the donor's `c->mux`; sys_mount
@@ -203,23 +177,13 @@ pub struct Chan {
     /// the Arc (the fid's reference count is real, shared across every
     /// dup/open of the same walked chan), and the close dispatch
     /// (devmnt::clunk_if_last) Tclunks only when the LAST ref leaves
-    /// (Arc::strong_count == 1) — the double-Tclunk divergence retired.
+    /// (Arc::strong_count == 1).
     pub(crate) mnt_fid: Option<Arc<u32>>,
-    /// The chan's iounit — the Ropen/Rcreate reply's iounit, clamped to
-    /// the session's per-rpc data cap (the donor devmnt.c mntopencreate:
-    /// `c->iounit = r->reply.iounit; if(c->iounit == 0 || c->iounit >
-    /// mnt->msize-IOHDRSZ) c->iounit = mnt->msize-IOHDRSZ`).  Set ONLY by
-    /// devmnt's open/create legs; 0 for every device-local chan (the
-    /// donor leaves it 0 there too — the clamp is the mount's business).
-    /// Read by devdup's `#d/Nctl` fd line (libc iounit(2)'s parse
-    /// source), so a mounted /dev/draw reports its real rpc cap and
-    /// libdraw sizes its message buffer to whole-message writes — the
-    /// 19-10 desktop leg's load-bearing ABI (an iounit of 0 made libdraw
-    /// fall back to 8000, over the era's 4072 transport cap, and the
-    /// mid-message split killed rio at `can't open display`).
+    /// Transfer unit reported by `#d/Nctl`. Mounted opens and creates clamp
+    /// the reply to the session's per-RPC cap; pipe opens report 64 KiB
+    /// independently of the queue capacity. Other chans default to zero.
     pub iounit: u32,
-    /// The union a DIRECTORY was opened at (plan 13-01's deferred item 1;
-    /// the donor's `c->umh`, `c->uri` and `c->umc`, 9/port/sysfile.c:323):
+    /// The union at directory open (`c->umh`, `c->uri` and `c->umc`):
     /// the mount point's members in chain order, the one being read and
     /// that member's opened chan, behind a try-enter cell — a member's
     /// read can block (a mount's RPC), which the cell is held across by
@@ -319,8 +283,7 @@ impl Chan {
         if self.copen && self.dev == DEV_IP {
             crate::devip::ref_open(self.qid.path);
         }
-        // THE DEVSSL EXCEPTION (19-08, the same rule, #D's
-        // conversations): an OPEN ctl/data chan's value copy bumps the
+        // An open #D ctl/data chan's value copy bumps the
         // conv's refc — a 9P session's io dup (devmnt::fversion over a
         // pushssl fd) must keep the conversation alive past the caller's
         // close, or every post-mount rpc of the mounted session dies
@@ -328,7 +291,7 @@ impl Chan {
         if self.copen && self.dev == DEV_SSL {
             crate::devssl::ref_open(self.qid.path);
         }
-        // THE DEVGPU/DEVDRAW EXCEPTION (Phase 14): an OPEN context/client
+        // An open GPU context or draw client
         // file's copy bumps its open count — an rfork/dup'd fd's close
         // must not free the context or client while another copy lives.
         if self.copen && self.dev == DEV_GPU {
@@ -404,33 +367,22 @@ impl Chan {
         }
     }
 
-    /// Release an op-ref (the donor's decref side of fdtochan): only
-    /// devmnt's fid lifecycle observes ref drops — clunk_if_last fires
-    /// the Tclunk when THIS op-ref is the last ref (the
-    /// close-raced-mid-op corner: the slot chan's close already ran and
-    /// saw the op-ref's extra Arc).  devpipe/devether/devip counts were
-    /// never bumped by op_clone, so their close-dispatch never fires
-    /// here.
+    /// A concurrent close can leave the operation holding the last fid or
+    /// ORCLOSE token. Check both without decrementing device open counts:
+    /// `op_clone` never incremented those counts.
     pub fn drop_op_ref(self) {
         if self.dev == DEV_MNT {
             crate::devmnt::clunk_if_last(&self);
         }
-        // The same corner for ORCLOSE: the slot's close saw this op-ref's
-        // extra share of the rclose Arc, so the remove lands here.  OPEN
-        // LOCK RISK: fdgrp's op_done calls this under the fd-group lock,
-        // so this remove runs with that leaf lock held (see
-        // namec::remove_if_last_rclose).
+        // `FdGroup::op_done` can reach removal under the fd-group lock.
         crate::namec::remove_if_last_rclose(&self);
     }
 }
 
-/// Little-endian field writer for the stat(5) wire buffer (stat(5) is LE).
-/// Lifted from devroot.rs so every device serves the same
-/// wire shape (sys_stat/sys_fstat's dispatch consumes the byte count from
-/// the size prefix).  The caller sizes `buf` (fixed part + the FOUR
-/// length-prefixed strings — name/uid/gid/muid; libc's statcheck walks
-/// four, convM2D.c); `finish` writes the size prefix last and
-/// returns the total byte count (convD2M's contract).
+/// Little-endian stat(5) record: 41 fixed bytes including `size`, then
+/// name, uid, gid and muid, each with a u16 byte count even when empty.
+/// Callers must reserve 49 bytes plus the string data and ensure the
+/// record excluding its two-byte size prefix fits in u16.
 pub(crate) struct StatWriter<'a> {
     pub buf: &'a mut [u8],
     pub p: usize,

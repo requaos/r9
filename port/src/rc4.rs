@@ -1,33 +1,6 @@
-//! rc4 — the rc4_256 key class + the SSL-format framing arithmetic (DESK-04,
-//! 19-04).  A donor-verbatim port of libsec's `sys/src/libsec/port/rc4.c`
-//! (the donor of record for the bytes: `setupRC4state` + the `rc4` stream
-//! op — no re-derivation, no modernization) plus the two framing
-//! primitives 9k's `sys/src/9k/port/devssl.c` computes inline (the
-//! max/maxpad record-bound arithmetic at devssl.c:1189-1195) and the
-//! `dec64` secret codec from `sys/src/libc/port/u64.c` the ctl plane
-//! decodes secrets with (devssl.c:1196-1210).  Donor line cites below
-//! name the semantics being ported; this is not a literal translation
-//! (the project's D-06: port the donor, never the phrase).
-//!
-//! WHY hand-rolled from the donor and nothing else: interop.  devssl's
-//! peer is drawterm's vendored `kern/devssl.c`, and both arms of the
-//! cpu session (`sys/src/cmd/cpu.c` p9auth/srvp9auth) derive the same
-//! `mksecret`-shaped inputs — rc4 bytes must be byte-exact with the
-//! donor's algorithm on BOTH ends or auth succeeds and then every read
-//! garbles silently (19-RESEARCH Pitfall 11).  No external crate
-//! (T-19-SC); the SHA1 half is NOT here — `hmacsha1.rs`'s existing
-//! block is the one SHA-1 this tree carries (its `sha1()` one-shot
-//! composes the donor's streaming secret‖message‖msgid hash exactly).
-//!
-//! Scoping (recorded per the plan): the NOSPOOKS subset pushssl's
-//! default `rc4_256 sha1` exercises is ALL this module carries — the
-//! rc4_256 key class (initRC4key: setupRC4state over the full secret
-//! length, no masking), never rc4_40/rc4_128/DES (out of measure);
-//! dec64 only (enc64 is out — nothing in the kernel arm encodes).
-//! rc4_256/sha1 is the accepted era shape: known-weak by modern
-//! standards and PROTOCOL-blocked from stronger crypto per DESK-04's
-//! requirement text (T-19-08 disposition: accept, documented; the
-//! hardening milestone owns the upgrade).
+//! Plan 9 pushssl compatibility: `rc4_256`, record bounds and `dec64`.
+//! The peer uses the entire decoded secret for RC4 setup, without masking
+//! or truncating it. `devssl` handles the SHA-1 digest and record framing.
 
 extern crate alloc;
 
@@ -207,7 +180,7 @@ pub fn dec64(out: &mut [u8], input: &[u8]) -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// Host pins (the 19-04 Task-1 classes): every expected byte/number below
+// Every expected byte/number below
 // was computed OUTSIDE this implementation (python's hashlib/base64 over
 // the donor algorithms, cross-checked against the donor's own dec64
 // emulation) and embedded as literals — a port bug cannot self-confirm.
