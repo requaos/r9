@@ -139,6 +139,10 @@ impl<O: FsOps> GpuTransport for FsGpuTransport<O> {
                 return Err(VenusError::ReadFailed(e));
             }
         };
+        if n > buf.len() {
+            self.ops.close(handle);
+            return Err(VenusError::MalformedContextId);
+        }
         let ctx_id = parse_ascii_u32(&buf[..n]).ok_or_else(|| {
             self.ops.close(handle);
             VenusError::MalformedContextId

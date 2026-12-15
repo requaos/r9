@@ -59,6 +59,7 @@ impl<T: GpuTransport> GpuBlob<T> {
         let slot = ctx.alloc_blob_slot_id();
         let (gpu_res_id, size) = ctx.alloc_blob_reply(slot, aligned, usage)?;
         if size < aligned {
+            let _ = ctx.free_blob_reply(gpu_res_id);
             return Err(VenusError::BlobAllocFailed);
         }
         Ok(Self {

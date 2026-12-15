@@ -175,6 +175,9 @@ impl<T: GpuTransport> GpuContext<T> {
         let mut buf = [0u8; 64];
         let mut transport = self.transport.borrow_mut();
         let n = transport.read(self.fence, &mut buf)?;
+        if n > buf.len() {
+            return Err(VenusError::FenceTimeout);
+        }
         let text = core::str::from_utf8(&buf[..n]).map_err(|_| VenusError::FenceTimeout)?;
         let mut words = text.split_ascii_whitespace();
         let completed =
@@ -292,10 +295,11 @@ impl<T: GpuTransport> GpuContext<T> {
 
     /// Tag an immutable Venti-backed weight blob by its 32-byte BLAKE3 score.
     pub fn tag_venti_score(&self, res_id: GpuResId, score: &[u8; 32]) -> Result<(), VenusError> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut text = format!("tagventi {res_id} ");
-        for byte in score {
-            text.push(char::from_digit((byte >> 4) as u32, 16).unwrap());
-            text.push(char::from_digit((byte & 0xF) as u32, 16).unwrap());
+        for &byte in score {
+            text.push(HEX[(byte >> 4) as usize] as char);
+            text.push(HEX[(byte & 0xF) as usize] as char);
         }
         text.push('\n');
         self.write_ctl(text.as_bytes())
@@ -344,16 +348,30 @@ impl<T: GpuTransport> GpuContext<T> {
             }
         }
         let mut reply = [0u8; 64];
-        let mut transport = self.transport.borrow_mut();
-        let n = transport.read(self.blob, &mut reply).map_err(|_| VenusError::BlobAllocFailed)?;
+        let n = {
+            let mut transport = self.transport.borrow_mut();
+            transport.read(self.blob, &mut reply).map_err(|_| VenusError::BlobAllocFailed)?
+        };
+        if n > reply.len() {
+            return Err(VenusError::BlobAllocFailed);
+        }
         let text = core::str::from_utf8(&reply[..n]).map_err(|_| VenusError::BlobAllocFailed)?;
         let mut words = text.split_ascii_whitespace();
         let resource =
             words.next().and_then(|w| w.parse::<u32>().ok()).ok_or(VenusError::BlobAllocFailed)?;
+        if resource == 0 {
+            return Err(VenusError::BlobAllocFailed);
+        }
         let size = words
             .next()
             .and_then(|w| w.parse::<usize>().ok())
             .ok_or(VenusError::BlobAllocFailed)?;
+        if let Some(reply_slot) = words.next()
+            && reply_slot.parse::<u32>().ok() != Some(slot)
+        {
+            let _ = self.free_blob_reply(resource);
+            return Err(VenusError::BlobAllocFailed);
+        }
         Ok((resource, size))
     }
 

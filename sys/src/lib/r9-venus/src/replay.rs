@@ -180,8 +180,17 @@ impl VenusReplayHeader {
         if self.head_seq > self.tail_seq {
             return Err(MigWireError::CountExceedsCeiling { count: 1, max: 0 });
         }
-        if self.record_count != 0 && self.head_seq == 0 {
-            return Err(MigWireError::CountExceedsCeiling { count: 0, max: 1 });
+        if self.record_count != 0 {
+            if self.head_seq == 0 {
+                return Err(MigWireError::CountExceedsCeiling { count: 0, max: 1 });
+            }
+            let span = self.tail_seq - self.head_seq;
+            if span < u64::from(self.record_count - 1) {
+                return Err(MigWireError::CountExceedsCeiling {
+                    count: self.record_count,
+                    max: u32::try_from(span.saturating_add(1)).unwrap_or(u32::MAX),
+                });
+            }
         }
         Ok(())
     }
@@ -291,6 +300,9 @@ impl BlobBinding {
     pub fn decode(buf: &[u8]) -> Result<Self, MigWireError> {
         if buf.len() < BLOB_BINDING_LEN {
             return Err(MigWireError::BufferTooSmall { needed: BLOB_BINDING_LEN, got: buf.len() });
+        }
+        if buf.len() > BLOB_BINDING_LEN {
+            return Err(MigWireError::TrailingBytes(buf.len() - BLOB_BINDING_LEN));
         }
         if buf[0..4] != BLOB_BINDING_MAGIC {
             return Err(MigWireError::BadMagic);
@@ -472,7 +484,9 @@ impl VenusShadowLog {
     ) -> Result<(), MigWireError> {
         let padded =
             align_up_8(venus_wire_pkt.len()).ok_or(MigWireError::UnalignedLength(u32::MAX))?;
-        let rec_bytes = VenusReplayRecordHdr::LEN + padded;
+        let rec_bytes = VenusReplayRecordHdr::LEN.checked_add(padded).ok_or(
+            MigWireError::CountExceedsCeiling { count: u32::MAX, max: MAX_VENUS_REPLAY_BYTES },
+        )?;
         let replaced_bytes = self
             .entries
             .iter()
@@ -482,9 +496,12 @@ impl VenusShadowLog {
             self.live_payload_bytes.saturating_sub(replaced_bytes).checked_add(rec_bytes).ok_or(
                 MigWireError::CountExceedsCeiling { count: u32::MAX, max: MAX_VENUS_REPLAY_BYTES },
             )?;
-        if VenusReplayHeader::LEN + projected > MAX_VENUS_REPLAY_BYTES as usize {
+        let total = VenusReplayHeader::LEN.checked_add(projected).ok_or(
+            MigWireError::CountExceedsCeiling { count: u32::MAX, max: MAX_VENUS_REPLAY_BYTES },
+        )?;
+        if total > MAX_VENUS_REPLAY_BYTES as usize {
             return Err(MigWireError::CountExceedsCeiling {
-                count: projected as u32,
+                count: u32::try_from(projected).unwrap_or(u32::MAX),
                 max: MAX_VENUS_REPLAY_BYTES,
             });
         }
@@ -574,27 +591,32 @@ impl VenusShadowLog {
         let mut log = Self::new();
         let mut cursor = VenusReplayHeader::LEN;
         for index in 0..hdr.record_count as usize {
-            if cursor + VenusReplayRecordHdr::LEN > expected {
-                return Err(MigWireError::BufferTooSmall {
-                    needed: cursor + VenusReplayRecordHdr::LEN,
-                    got: expected,
-                });
+            let hdr_end = cursor
+                .checked_add(VenusReplayRecordHdr::LEN)
+                .ok_or(MigWireError::BufferTooSmall { needed: usize::MAX, got: expected })?;
+            if hdr_end > expected {
+                return Err(MigWireError::BufferTooSmall { needed: hdr_end, got: expected });
             }
-            let rec =
-                VenusReplayRecordHdr::decode(&bytes[cursor..cursor + VenusReplayRecordHdr::LEN])?;
-            cursor += VenusReplayRecordHdr::LEN;
+            let rec = VenusReplayRecordHdr::decode(&bytes[cursor..hdr_end])?;
+            cursor = hdr_end;
             let raw_len = rec.venus_pkt_len as usize;
-            let padded_len = align_up_8(raw_len).unwrap_or(usize::MAX);
-            if cursor + padded_len > expected {
-                return Err(MigWireError::BufferTooSmall {
-                    needed: cursor + padded_len,
-                    got: expected,
-                });
+            let padded_len =
+                align_up_8(raw_len).ok_or(MigWireError::UnalignedLength(rec.venus_pkt_len))?;
+            let rec_end = cursor
+                .checked_add(padded_len)
+                .ok_or(MigWireError::BufferTooSmall { needed: usize::MAX, got: expected })?;
+            if rec_end > expected {
+                return Err(MigWireError::BufferTooSmall { needed: rec_end, got: expected });
             }
-            check_all_zero(&bytes[cursor + raw_len..cursor + padded_len])?;
+            check_all_zero(&bytes[cursor + raw_len..rec_end])?;
             let payload = Vec::from(&bytes[cursor..cursor + raw_len]);
-            cursor += padded_len;
-            let seq = hdr.head_seq + index as u64;
+            cursor = rec_end;
+            let seq = hdr.head_seq.checked_add(index as u64).ok_or(
+                MigWireError::CountExceedsCeiling {
+                    count: hdr.record_count,
+                    max: u32::MAX,
+                },
+            )?;
             log.live_payload_bytes += VenusReplayRecordHdr::LEN + padded_len;
             log.entries.push(LiveCreationEntry {
                 seq,
@@ -711,9 +733,11 @@ impl VenusShadowLog {
                     if binding.has_venti_score() {
                         resolver.rehydrate(&binding.venti_score, binding.byte_size, new_res_id)?;
                         stats.venti_weights += 1;
-                        stats.weight_bytes_skipped += binding.byte_size;
+                        stats.weight_bytes_skipped =
+                            stats.weight_bytes_skipped.saturating_add(binding.byte_size);
                     } else {
-                        stats.mutable_blob_bytes += binding.byte_size;
+                        stats.mutable_blob_bytes =
+                            stats.mutable_blob_bytes.saturating_add(binding.byte_size);
                     }
                     if binding.wsys_surface_id != 0 {
                         ctx.bind_wsys_surface(new_res_id, binding.wsys_surface_id)?;

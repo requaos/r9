@@ -173,23 +173,20 @@ impl VenusCmdBuf {
         Ok(&self.buf)
     }
 
-    fn begin(&mut self, cmd_type: u32) -> Result<(), VenusError> {
+    fn begin_with_payload(&mut self, cmd_type: u32, payload_bytes: usize) -> Result<(), VenusError> {
         if !is_known_command(cmd_type) {
             return Err(VenusError::InvalidHeader);
         }
-        if self.buf.len() + VN_CMD_HEADER_LEN > MAX_CMD_BUF {
+        let total = VN_CMD_HEADER_LEN
+            .checked_add(payload_bytes)
+            .and_then(|n| self.buf.len().checked_add(n))
+            .ok_or(VenusError::OutOfBounds)?;
+        if total > MAX_CMD_BUF {
             return Err(VenusError::OutOfBounds);
         }
         self.put_u32(cmd_type);
         self.put_u32(0);
         self.commands += 1;
-        Ok(())
-    }
-
-    fn ensure(&self, extra: usize) -> Result<(), VenusError> {
-        if self.buf.len() + extra > MAX_CMD_BUF {
-            return Err(VenusError::OutOfBounds);
-        }
         Ok(())
     }
 
@@ -219,10 +216,15 @@ impl VenusCmdBuf {
         module_id: u64,
         spirv: &[u32],
     ) -> Result<(), VenusError> {
-        self.ensure(8 + 4 + spirv.len() * 4)?;
-        self.begin(VN_CMD_CREATE_SHADER_MODULE)?;
+        let payload = spirv
+            .len()
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(8 + 4))
+            .ok_or(VenusError::OutOfBounds)?;
+        let word_count = u32::try_from(spirv.len()).map_err(|_| VenusError::OutOfBounds)?;
+        self.begin_with_payload(VN_CMD_CREATE_SHADER_MODULE, payload)?;
         self.put_u64(module_id);
-        self.put_u32(spirv.len() as u32);
+        self.put_u32(word_count);
         for word in spirv {
             self.put_u32(*word);
         }
@@ -231,7 +233,7 @@ impl VenusCmdBuf {
 
     /// `DESTROY_SHADER_MODULE`: `module_id:u64`.
     pub fn destroy_shader_module(&mut self, module_id: u64) -> Result<(), VenusError> {
-        self.begin(VN_CMD_DESTROY_SHADER_MODULE)?;
+        self.begin_with_payload(VN_CMD_DESTROY_SHADER_MODULE, 8)?;
         self.put_u64(module_id);
         Ok(())
     }
@@ -242,7 +244,7 @@ impl VenusCmdBuf {
         pipeline_id: u64,
         stage_count: u32,
     ) -> Result<(), VenusError> {
-        self.begin(VN_CMD_CREATE_GRAPHICS_PIPELINES)?;
+        self.begin_with_payload(VN_CMD_CREATE_GRAPHICS_PIPELINES, 12)?;
         self.put_u64(pipeline_id);
         self.put_u32(stage_count);
         Ok(())
@@ -257,7 +259,7 @@ impl VenusCmdBuf {
         offset: u64,
         size: u64,
     ) -> Result<(), VenusError> {
-        self.begin(VN_CMD_BIND_IMAGE_MEMORY_BLOB_R9)?;
+        self.begin_with_payload(VN_CMD_BIND_IMAGE_MEMORY_BLOB_R9, 32)?;
         self.put_u64(obj_id);
         self.put_u32(gpu_res_id);
         self.put_u32(0);
@@ -267,13 +269,13 @@ impl VenusCmdBuf {
     }
 
     pub fn begin_command_buffer(&mut self, command_buffer: u64) -> Result<(), VenusError> {
-        self.begin(VN_CMD_BEGIN_COMMAND_BUFFER)?;
+        self.begin_with_payload(VN_CMD_BEGIN_COMMAND_BUFFER, 8)?;
         self.put_u64(command_buffer);
         Ok(())
     }
 
     pub fn end_command_buffer(&mut self, command_buffer: u64) -> Result<(), VenusError> {
-        self.begin(VN_CMD_END_COMMAND_BUFFER)?;
+        self.begin_with_payload(VN_CMD_END_COMMAND_BUFFER, 8)?;
         self.put_u64(command_buffer);
         Ok(())
     }
@@ -283,7 +285,7 @@ impl VenusCmdBuf {
         command_buffer: u64,
         pipeline: u64,
     ) -> Result<(), VenusError> {
-        self.begin(VN_CMD_CMD_BIND_PIPELINE)?;
+        self.begin_with_payload(VN_CMD_CMD_BIND_PIPELINE, 16)?;
         self.put_u64(command_buffer);
         self.put_u64(pipeline);
         Ok(())
@@ -297,7 +299,7 @@ impl VenusCmdBuf {
         width: f32,
         height: f32,
     ) -> Result<(), VenusError> {
-        self.begin(VN_CMD_CMD_SET_VIEWPORT)?;
+        self.begin_with_payload(VN_CMD_CMD_SET_VIEWPORT, 24)?;
         self.put_u64(command_buffer);
         self.put_f32(x);
         self.put_f32(y);
@@ -311,7 +313,7 @@ impl VenusCmdBuf {
         command_buffer: u64,
         rect: VkRect2D,
     ) -> Result<(), VenusError> {
-        self.begin(VN_CMD_CMD_SET_SCISSOR)?;
+        self.begin_with_payload(VN_CMD_CMD_SET_SCISSOR, 24)?;
         self.put_u64(command_buffer);
         self.put_i32(rect.x);
         self.put_i32(rect.y);
@@ -327,7 +329,7 @@ impl VenusCmdBuf {
         first_set: u32,
         set_count: u32,
     ) -> Result<(), VenusError> {
-        self.begin(VN_CMD_CMD_BIND_DESCRIPTOR_SETS)?;
+        self.begin_with_payload(VN_CMD_CMD_BIND_DESCRIPTOR_SETS, 24)?;
         self.put_u64(command_buffer);
         self.put_u64(layout);
         self.put_u32(first_set);
@@ -343,7 +345,7 @@ impl VenusCmdBuf {
         first_vertex: u32,
         first_instance: u32,
     ) -> Result<(), VenusError> {
-        self.begin(VN_CMD_CMD_DRAW)?;
+        self.begin_with_payload(VN_CMD_CMD_DRAW, 24)?;
         self.put_u64(command_buffer);
         self.put_u32(vertex_count);
         self.put_u32(instance_count);
@@ -359,7 +361,7 @@ impl VenusCmdBuf {
         image: u64,
         extent: VkExtent2D,
     ) -> Result<(), VenusError> {
-        self.begin(VN_CMD_CMD_COPY_BUFFER_TO_IMAGE)?;
+        self.begin_with_payload(VN_CMD_CMD_COPY_BUFFER_TO_IMAGE, 32)?;
         self.put_u64(command_buffer);
         self.put_u64(buffer);
         self.put_u64(image);
@@ -379,12 +381,14 @@ impl VenusCmdBuf {
         if !data.len().is_multiple_of(4) {
             return Err(VenusError::OutOfBounds);
         }
-        self.begin(VN_CMD_CMD_PUSH_CONSTANTS)?;
+        let data_len = u32::try_from(data.len()).map_err(|_| VenusError::OutOfBounds)?;
+        let payload = 28usize.checked_add(data.len()).ok_or(VenusError::OutOfBounds)?;
+        self.begin_with_payload(VN_CMD_CMD_PUSH_CONSTANTS, payload)?;
         self.put_u64(command_buffer);
         self.put_u64(layout);
         self.put_u32(stage_flags);
         self.put_u32(offset);
-        self.put_u32(data.len() as u32);
+        self.put_u32(data_len);
         self.put_bytes(data);
         Ok(())
     }
@@ -395,7 +399,7 @@ impl VenusCmdBuf {
         src_stage: u32,
         dst_stage: u32,
     ) -> Result<(), VenusError> {
-        self.begin(VN_CMD_CMD_PIPELINE_BARRIER)?;
+        self.begin_with_payload(VN_CMD_CMD_PIPELINE_BARRIER, 16)?;
         self.put_u64(command_buffer);
         self.put_u32(src_stage);
         self.put_u32(dst_stage);
@@ -408,7 +412,7 @@ impl VenusCmdBuf {
         extent: VkExtent2D,
         color_resource: GpuResId,
     ) -> Result<(), VenusError> {
-        self.begin(VN_CMD_CMD_BEGIN_RENDERING)?;
+        self.begin_with_payload(VN_CMD_CMD_BEGIN_RENDERING, 20)?;
         self.put_u64(command_buffer);
         self.put_u32(extent.width);
         self.put_u32(extent.height);
@@ -417,13 +421,13 @@ impl VenusCmdBuf {
     }
 
     pub fn cmd_end_rendering(&mut self, command_buffer: u64) -> Result<(), VenusError> {
-        self.begin(VN_CMD_CMD_END_RENDERING)?;
+        self.begin_with_payload(VN_CMD_CMD_END_RENDERING, 8)?;
         self.put_u64(command_buffer);
         Ok(())
     }
 
     pub fn queue_submit(&mut self, queue: u64, fence: u64) -> Result<(), VenusError> {
-        self.begin(VN_CMD_QUEUE_SUBMIT)?;
+        self.begin_with_payload(VN_CMD_QUEUE_SUBMIT, 16)?;
         self.put_u64(queue);
         self.put_u64(fence);
         Ok(())
