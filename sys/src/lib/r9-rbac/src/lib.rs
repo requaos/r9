@@ -428,16 +428,11 @@ impl DecodedPolicy {
             ));
         }
 
-        let has_pinned_roles = principal.is_some_and(|p| {
-            p.flags & (PRIN_FLAG_HAS_EXPLICIT_ROLES | PRIN_FLAG_HAS_DROP_ROLES) != 0
-        });
         let has_dropped_roles = principal.is_some_and(|p| p.flags & PRIN_FLAG_HAS_DROP_ROLES != 0);
 
         let mut roles: BTreeSet<u16> = BTreeSet::new();
-        if !has_pinned_roles {
-            roles.extend(provider.default_roles.iter().copied());
-        }
         if !has_dropped_roles {
+            roles.extend(provider.default_roles.iter().copied());
             for claim in &self.claim_maps {
                 if claim.provider_slot == provider_slot
                     && claim.required_mask != 0
