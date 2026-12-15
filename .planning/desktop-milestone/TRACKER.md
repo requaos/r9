@@ -47,7 +47,21 @@ Baseline: `BASELINE.md` (603c25e1). Pre-existing failures: guitools `tests/wire.
 - Pre-existing input bugs (R5): wheel double delivery (desktop.rs:622/902), native Window.mouse unbounded growth (window.rs:405), GPUI sticky modifiers from runes (keymap.rs:101, event.rs:319), no capture, wsys short-read duplication (window.rs:215).
 
 ## Gate evidence
-See BASELINE.md for pre-milestone. Milestone results: (pending)
+See BASELINE.md for pre-milestone. Milestone results at 2026-12-15 (branch HEAD after E1 phase 2):
+| Gate | Result |
+|---|---|
+| nix flake check --no-build | PASS |
+| cargo xtask check / clippy | PASS / PASS |
+| cargo xtask test (c94cdd47, B1+B2+wheel) | PASS 3245/0 |
+| cargo xtask test-user | PASS (r9-rebuild 17 lib tests, was 3) |
+| audit_licenses.py / retire-check --strict | PASS / PASS |
+| crate tests: desktop-config 42, nixcfg 139, parity 6, rebuild 70, r9-draw 95, rio 294, r9-gpui 30, inst 31, acme 38, mousetrace 8, r9term 95 | PASS (0 failures) |
+| guitools 80/1 | PRE-EXISTING FAILURE (wire.rs::a_vt_frame_reaches_the_draw_transport, baseline) |
+| clippy all affected crates | PASS (rio: only pre-existing `cfg r9` warning) |
+| aarch64 std cross-builds rio, r9-rebuild, mousetrace, acme | PASS |
+| boot-r9-smoke (B1 only, by B1 agent) | PASS; re-run on integrated HEAD pending |
+| boot-r9-desktop / desktop evidence | NOT RUN (pending, serialized after x86 TCG) |
+| x86_64 byte check / outputHash / TCG | in progress; owner linux boot-iso check pending |
 
 ## Review notes for E4
 - guitools `Rgba::over` truncates (C3 reused). generation.rs `read_current` parses pointer loosely (rio C5 is strict). B2 deviation: unpublish cuts links only when no other alias publishes same image.
