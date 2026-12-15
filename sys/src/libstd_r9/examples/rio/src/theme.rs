@@ -41,38 +41,6 @@ pub struct Theme {
     pub border_width: u32,
 }
 
-/// `plan9-classic` in `ColorRole::ALL` order: the native `COL_*` values.
-const CLASSIC: [u32; ColorRole::COUNT] = [
-    0x777777, // desktop
-    0xFFFFFF, // windowBg
-    0xFFFFFF, // windowBgUnfocused
-    0x000000, // windowFg
-    0x000000, // cursor
-    0x55AAAA, // focusBorder
-    0x9EEEEE, // idleBorder
-    0xCCCCCC, // scrollBg
-    0x777777, // scrollThumb
-    0x888888, // scrollRule
-    0xEAFFEA, // menuBg
-    0x448844, // menuBorder
-    0x448844, // menuHover
-    0x000000, // menuText
-    0xFFFFFF, // menuHoverText
-    0xDC3030, // sweep
-    0x9EEEEE, // selectionBg
-    0x000000, // selectionFg
-    0xFFFFFF, // pointerFill
-    0x000000, // pointerOutline
-    0xD6D6D6, // titleBg
-    0x0F766E, // titleFocused
-    0x64748B, // titleIdle
-    0x2A2A2A, // gpuPlaceholder
-    0x1F2938, // vdbarBg
-    0x2E7D32, // vdbarActive
-    0x3B4A5F, // vdbarTab
-    0xFFFFFF, // vdbarText
-    0x0B1220, // vdbarBadge
-];
 
 /// The classic native border width (`window::BORDER_PX`).
 pub const CLASSIC_BORDER_WIDTH: u32 = 4;
@@ -120,7 +88,7 @@ impl Theme {
 
     /// The `plan9-classic` palette, independent of `Palette::preset`.
     pub fn classic_palette() -> Palette {
-        Palette(CLASSIC.map(Rgba::from_rgb24))
+        Palette::preset(r9_desktop_config::Preset::Plan9Classic)
     }
 
     /// Pixel-for-pixel today's native desktop.
