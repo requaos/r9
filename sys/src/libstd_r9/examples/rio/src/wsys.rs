@@ -4,10 +4,12 @@
 use std::sync::{Arc, Mutex};
 
 use r9_9p::{DMDIR, Fid, Handler, Qid, Result as P9Result, Stat};
+use r9_desktop_config::ResolvedDesktop;
 use r9_draw::color::{Channel, Color, RGB24};
 use r9_draw::display::{Display, DrawTransport};
 use r9_draw::geom::Rectangle;
 
+use crate::theme::{Theme, to_draw_color};
 use crate::vdesk::VdeskEffect;
 use crate::window::{
     BODY_COLOR, DESKTOP_COLOR, FOCUS_BORDER, IDLE_BORDER, TITLE_COLOR, WinId, Window, WindowManager,
@@ -159,6 +161,15 @@ impl WsysFs {
         Self { wm, last_effects: Vec::new() }
     }
 
+    /// [`WsysFs::new`] laid out under a resolved style.
+    pub fn with_style(width: i32, height: i32, resolved: &ResolvedDesktop) -> Self {
+        let screen = Rectangle::from_coords(0, 0, width.max(320), height.max(240));
+        let mut wm = WindowManager::new(screen);
+        wm.apply_style(resolved);
+        wm.alloc_window("rc", "");
+        Self { wm, last_effects: Vec::new() }
+    }
+
     /// A filesystem over a prepared manager.
     pub fn with_manager(wm: WindowManager) -> Self {
         Self { wm, last_effects: Vec::new() }
@@ -280,7 +291,9 @@ impl WsysFs {
                         FileView::Bytes(format!("{id}\n").into_bytes())
                     }
                     WsysFile::Snarf => FileView::Bytes(self.wm.snarf().to_vec()),
-                    WsysFile::Scroll => FileView::Bytes(crate::window::scroll_file_text(self.wm.scroll_step()).into_bytes()),
+                    WsysFile::Scroll => FileView::Bytes(
+                        crate::window::scroll_file_text(self.wm.scroll_step()).into_bytes(),
+                    ),
                 })
             }
             _ => Err(String::from("is a directory")),
@@ -685,12 +698,28 @@ pub struct CompositorStats {
 /// A `rio` compositor over a mockable draw transport.
 pub struct Compositor<T: DrawTransport + 'static> {
     display: Display<T>,
+    theme: Option<Theme>,
 }
 
 impl<T: DrawTransport + 'static> Compositor<T> {
-    /// A compositor over `screen`.
+    /// An unconfigured compositor over `screen`, drawing the legacy colours.
     pub fn new(transport: T, screen: Rectangle) -> Self {
-        Self { display: Display::new(transport, screen, RGB24) }
+        Self { display: Display::new(transport, screen, RGB24), theme: None }
+    }
+
+    /// A compositor painting `theme`'s roles; geometry comes from the manager.
+    pub fn with_theme(transport: T, screen: Rectangle, theme: Theme) -> Self {
+        Self { display: Display::new(transport, screen, RGB24), theme: Some(theme) }
+    }
+
+    /// The configured theme, if any.
+    pub fn theme(&self) -> Option<&Theme> {
+        self.theme.as_ref()
+    }
+
+    /// Swap in a theme for the next pass.
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = Some(theme);
     }
 
     /// Draw the desktop and every visible window, then flush.
@@ -698,22 +727,18 @@ impl<T: DrawTransport + 'static> Compositor<T> {
         let mut stats = CompositorStats::default();
         let screen = wm.screen();
         self.display.resize_screen(screen);
-        self.display.fill_screen(screen, Color(DESKTOP_COLOR))?;
+        let desktop = self.theme.map_or(Color(DESKTOP_COLOR), |t| to_draw_color(t.desktop));
+        self.display.fill_screen(screen, desktop)?;
 
         let visible = wm.visible_windows();
         for id in visible {
             let Some(window) = wm.window(id) else { continue };
-            let rect = window.rect;
-            let border = if window.current { FOCUS_BORDER } else { IDLE_BORDER };
-            let title = window.titlebar_rect();
-            let content = window.content_rect();
-            self.display.fill_screen(rect, Color(border))?;
-            self.display.fill_screen(title, Color(TITLE_COLOR))?;
             if window.has_gpu() {
                 stats.gpu_surfaces += 1;
-                self.display.fill_screen(content, Color(0x2A2A_2AFF))?;
-            } else {
-                self.display.fill_screen(content, Color(BODY_COLOR))?;
+            }
+            match &self.theme {
+                None => self.draw_legacy(window)?,
+                Some(theme) => self.draw_themed(window, theme)?,
             }
             if window.dirty {
                 stats.damaged += 1;
@@ -725,6 +750,32 @@ impl<T: DrawTransport + 'static> Compositor<T> {
             window.dirty = false;
         }
         Ok(stats)
+    }
+
+    fn draw_legacy(&self, window: &Window) -> std::io::Result<()> {
+        let border = if window.current { FOCUS_BORDER } else { IDLE_BORDER };
+        self.display.fill_screen(window.rect, Color(border))?;
+        self.display.fill_screen(window.titlebar_rect(), Color(TITLE_COLOR))?;
+        let body = if window.has_gpu() { 0x2A2A_2AFF } else { BODY_COLOR };
+        self.display.fill_screen(window.content_rect(), Color(body))
+    }
+
+    fn draw_themed(&self, window: &Window, t: &Theme) -> std::io::Result<()> {
+        let g = window.geometry();
+        let fill = |r: Rectangle, c| {
+            if r.is_empty() { Ok(()) } else { self.display.fill_screen(r, to_draw_color(c)) }
+        };
+        if g.has_border() {
+            for strip in g.border_strips() {
+                fill(strip, t.border(window.current))?;
+            }
+        }
+        if let Some(title) = g.titlebar() {
+            fill(title, t.title_bg)?;
+        }
+        let body =
+            if window.has_gpu() { t.gpu_placeholder } else { t.window_background(window.current) };
+        fill(g.content(), body)
     }
 
     /// The display, for callers that want to draw more.

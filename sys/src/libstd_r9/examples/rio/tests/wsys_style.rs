@@ -5,12 +5,12 @@ use r9_desktop_config::{Palette, Preset, ResolvedDesktop, Rgba, ScrollStep};
 use r9_draw::color::Color;
 use r9_draw::geom::Rectangle;
 use r9_draw::input::parse_mouse_packet;
+use rio::WsysFs;
 use rio::geometry::WindowGeometry;
 use rio::gpui_compositor::GpuiCompositor;
 use rio::theme::{Theme, to_draw_color};
 use rio::window::{MIN_WIN_H, MIN_WIN_W, TITLEBAR_PX, WinId, WindowManager};
 use rio::wsys::{CaptureTransport, Compositor};
-use rio::WsysFs;
 
 fn manager() -> WindowManager {
     let mut wm = WindowManager::new(Rectangle::from_coords(0, 0, 1280, 800));
@@ -22,14 +22,13 @@ fn manager() -> WindowManager {
 }
 
 fn resolved(preset: Preset, border_width: u32) -> ResolvedDesktop {
-    let mut r = ResolvedDesktop::default();
-    r.palette = Palette::preset(preset);
-    r.border_width = border_width;
-    r
+    ResolvedDesktop { palette: Palette::preset(preset), border_width, ..Default::default() }
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+    bytes
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
 
 fn rect_at(b: &[u8]) -> Rectangle {
@@ -86,9 +85,11 @@ fn unconfigured_compositor_output_is_byte_for_byte_unchanged() {
 #[test]
 fn classic_style_keeps_geometry_and_unconfigured_output() {
     let mut wm = manager();
-    let before: Vec<_> = wm.windows().values().map(|w| (w.rect, w.titlebar_rect(), w.content_rect())).collect();
+    let before: Vec<_> =
+        wm.windows().values().map(|w| (w.rect, w.titlebar_rect(), w.content_rect())).collect();
     assert!(wm.apply_style(&ResolvedDesktop::default()).is_empty());
-    let after: Vec<_> = wm.windows().values().map(|w| (w.rect, w.titlebar_rect(), w.content_rect())).collect();
+    let after: Vec<_> =
+        wm.windows().values().map(|w| (w.rect, w.titlebar_rect(), w.content_rect())).collect();
     assert_eq!(before, after);
     let bytes = compose(None, &mut wm);
     assert_eq!((bytes.len(), fnv(&bytes)), (677, 0xb344_7bf6_14c8_a847));
@@ -133,7 +134,11 @@ fn a_zero_border_paints_no_border_strips() {
     wm.apply_style(&style);
     let t = Theme::from_resolved(&style);
     let drawn = fills(&compose(Some(t), &mut wm));
-    assert!(drawn.iter().all(|f| f.1 != to_draw_color(t.focus_border) && f.1 != to_draw_color(t.idle_border)));
+    assert!(
+        drawn
+            .iter()
+            .all(|f| f.1 != to_draw_color(t.focus_border) && f.1 != to_draw_color(t.idle_border))
+    );
     assert_eq!(drawn.len(), 1 + 2 * wm.visible_windows().len());
 }
 
@@ -148,12 +153,22 @@ fn border_width_drives_titlebar_content_and_the_published_gpu_rect() {
             let r = w.rect;
             assert_eq!(
                 w.titlebar_rect(),
-                Rectangle::from_coords(r.min.x + b, r.min.y + b, r.max.x - b, r.min.y + b + TITLEBAR_PX),
+                Rectangle::from_coords(
+                    r.min.x + b,
+                    r.min.y + b,
+                    r.max.x - b,
+                    r.min.y + b + TITLEBAR_PX
+                ),
                 "bw {bw}"
             );
             assert_eq!(
                 w.content_rect(),
-                Rectangle::from_coords(r.min.x + b, r.min.y + b + TITLEBAR_PX, r.max.x - b, r.max.y - b),
+                Rectangle::from_coords(
+                    r.min.x + b,
+                    r.min.y + b + TITLEBAR_PX,
+                    r.max.x - b,
+                    r.max.y - b
+                ),
                 "bw {bw}"
             );
             assert_eq!(w.geometry(), WindowGeometry::new(r, bw, true));
@@ -200,13 +215,16 @@ fn apply_style_preserves_focus_z_order_ids_and_open_mice() {
     wm.focus_and_raise(1);
     wm.lower(3);
     wm.window_mut(1).unwrap().open_mouse();
-    let (focus, z, ids) = (wm.focused(), wm.z_order().to_vec(), wm.windows().keys().copied().collect::<Vec<_>>());
-    let before: Vec<_> = wm.windows().values().map(|w| (w.rect, w.label.clone(), w.gpu_res_id)).collect();
+    let (focus, z, ids) =
+        (wm.focused(), wm.z_order().to_vec(), wm.windows().keys().copied().collect::<Vec<_>>());
+    let before: Vec<_> =
+        wm.windows().values().map(|w| (w.rect, w.label.clone(), w.gpu_res_id)).collect();
     wm.apply_style(&resolved(Preset::Dark, 16));
     assert_eq!(wm.focused(), focus);
     assert_eq!(wm.z_order(), z.as_slice());
     assert_eq!(wm.windows().keys().copied().collect::<Vec<_>>(), ids);
-    let after: Vec<_> = wm.windows().values().map(|w| (w.rect, w.label.clone(), w.gpu_res_id)).collect();
+    let after: Vec<_> =
+        wm.windows().values().map(|w| (w.rect, w.label.clone(), w.gpu_res_id)).collect();
     assert_eq!(before, after);
     assert!(wm.window(1).unwrap().current);
     assert_eq!(wm.window(1).unwrap().mouse_opens, 1);
