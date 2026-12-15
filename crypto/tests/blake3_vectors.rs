@@ -1,4 +1,4 @@
-//! Host-side pins for BLAKE3 against the official vector file (CRYP-03).
+//! BLAKE3 known-answer tests against the official vectors.
 //!
 //! Upstream: the BLAKE3 repository, `github.com/BLAKE3-team/BLAKE3`, file
 //! `test_vectors/test_vectors.json` at tag `1.8.7` (the same file at tag
@@ -7,12 +7,8 @@
 //! 31,922 bytes.  Licence of that repository:
 //! `CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception`.
 //!
-//! The file is committed byte for byte and embedded at compile time
-//! (`include_str!`), so the pins cannot be edited without changing this
-//! test's fixture.  The file has a fixed shape — a top-level `key`, a
-//! `context_string` and 35 `cases`, each with `input_len`, `hash`,
-//! `keyed_hash` and `derive_key` — so a small fixed-shape extractor is
-//! enough and no JSON crate enters the tree (03-RESEARCH.md F4).
+//! The extractor relies on the embedded fixture's fixed shape to avoid
+//! a JSON dependency.
 //!
 //! Every case's input is the repeating sequence `0, 1, ..., 250, 0, 1, ...`
 //! (byte `i` is `i % 251`); each output field is 131 bytes of extended

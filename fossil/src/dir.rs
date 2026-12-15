@@ -1,4 +1,4 @@
-//! dir — the on-disk directory format (D-15, STOR-11, STOR-12).
+//! On-disk directory records and compaction.
 //!
 //! A directory is a file of records: a 16-byte `R9DIR1` header carrying the
 //! file's own byte length, then an append-only log of `rec_len`-prefixed
@@ -7,13 +7,12 @@
 //! `u64` size and a `u64` mtime, padded to eight bytes.  A name is opaque
 //! bytes to [`MAX_NAME`] = 16,384 and compares byte for byte.
 //!
-//! Lookup is newest-wins: a rename appends the new record and then tombstones
-//! the old one in place (the record keeps its `rec_len`, sets `kind` and
-//! `name_len` to zero and clears the rest), and a remove tombstones the one
-//! record.  Compaction rewrites the newest live record per name, in file
-//! order, once garbage passes half the file.  Every length and kind is
-//! bounds-checked before a slice; a malformed record is counted and skipped,
-//! never a panic (T-13-06).
+//! The newest record wins. Tombstones preserve `rec_len` and clear the
+//! rest in place. When dead bytes exceed half the file, compaction keeps
+//! the newest live record per name in file order.
+//!
+//! A scan can skip malformed records only when their lengths are trustworthy.
+//! [`Dir::from_bytes`] rejects a directory if the scan reports any bad record.
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -82,8 +81,8 @@ pub struct Parsed {
     pub first_bad: Option<usize>,
 }
 
-/// Parse a directory's bytes into its live records; malformed records are
-/// counted and skipped, and a zero `rec_len` ends the log.
+/// Collect live records and report malformed ones. A zero `rec_len` ends
+/// the log; an invalid record length stops the scan.
 pub fn parse(bytes: &[u8]) -> Parsed {
     let mut parsed = Parsed::default();
     scan(bytes, &mut parsed.skipped, &mut parsed.first_bad, &mut |record| {
@@ -349,9 +348,8 @@ struct Record<'a> {
 }
 
 /// Walk the log from the header, yielding every record including tombstones.
-/// A malformed record is counted, its offset recorded, and the scan stops or
-/// skips the record when its `rec_len` is trustworthy; a zero `rec_len` ends
-/// the log.  No index is ever allowed past `bytes`.
+/// Keep the first bad offset for diagnostics. An invalid `rec_len` leaves
+/// no reliable boundary at which to resume scanning.
 fn scan<'a>(
     bytes: &'a [u8],
     skipped: &mut usize,

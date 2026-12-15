@@ -1,17 +1,11 @@
-//! store — `VentiStore`: the append-only arena and the put/get/remove path
-//! with deduplication (STOR-07, D-12, D-13).
+//! Deduplicated storage over append-only data super-blocks.
 //!
-//! A put scores the plaintext, returns the existing entry when the score is
-//! already indexed, otherwise writes the payload into the open super-block
-//! (opening and zeroing a new slab when it is full), flushes, writes the
-//! 64-byte tag, flushes, and rewrites the header when `next_block` moved.
-//! A tag never names bytes the device was not told about; crash consistency
-//! beyond that ordering is not claimed (D-13).
+//! A new put flushes the payload before writing its tag, then flushes the
+//! tag before advancing `next_block` in the header. This orders writes
+//! without making the operation atomic.
 //!
-//! `get` re-hashes the plaintext and refuses a payload that does not match
-//! its score (T-13-04); every size a corrupt tag names is bounded before an
-//! allocation (T-13-03).  `remove` clears the tag and drops the index entry;
-//! the payload bytes stay until GC (T-13-02, 13-06).
+//! `get` checks the plaintext against its score. `remove` clears the tag
+//! and index entry without erasing payload bytes.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -39,12 +33,11 @@ use crate::tag::{
     TAGS_PER_SLAB, TagEntry, TagError, TagTable, tag_addr,
 };
 
-/// What a store is opened with.  `budget_bytes` and the optional plan are
-/// required to size the index, the cache and GC's presence (D-27): a plan
-/// that was built for another store is refused rather than re-planned.
+/// An explicit sizing plan takes precedence over the budget and must match
+/// the device size, block count and arena shift.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenOptions {
-    /// The memory budget in bytes; the plan's budget when `sizing` is set.
+    /// Memory budget in bytes when `sizing` is absent.
     pub budget_bytes: u64,
     /// The plan to open with; built from the store and `budget_bytes` when
     /// absent.
@@ -58,7 +51,7 @@ pub struct OpenReport {
     pub store_blocks: u64,
     /// The index plan, including the rule that set each size.
     pub index: IndexPlan,
-    /// Every structure's size and the rule that set it (STOR-10).
+    /// Index, cache and per-arena presence sizing.
     pub sizing: SizingPlan,
     /// Super-blocks whose tag slabs were replayed.
     pub replay_blocks: u64,
@@ -91,7 +84,7 @@ pub struct PutOutcome {
     pub entry_offset: u64,
     /// Whether identical plaintext was already stored.
     pub already_present: bool,
-    /// Why the payload was stored uncompressed, when it was (D-22).
+    /// Reason for a plaintext fallback, if any.
     pub stored_raw: Option<StoredRaw>,
 }
 
@@ -100,7 +93,7 @@ pub struct PutOutcome {
 pub enum StoredRaw {
     /// No codec is installed; `COMPRESS_NONE` is the store's only encoding.
     NoCodec,
-    /// The codec's output was not smaller than the plaintext (D-22).
+    /// The codec's output was not smaller than the plaintext.
     NotSmaller,
     /// The codec refused; the plaintext was stored and tagged `COMPRESS_NONE`.
     Codec(CompressError),
@@ -116,13 +109,12 @@ struct OpenSuper {
     slots: u32,
 }
 
-/// A stored block's tag and the super-block it lives in: GC's view of an
-/// entry (13-06).
+/// A stored block's tag and the super-block containing its payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
     /// The tag's address: its entry offset in the index.
     pub entry_offset: u64,
-    /// The data super-block the tag lives in.
+    /// Data super-block number corresponding to the tag slab.
     pub block: u64,
     /// The tag's record.
     pub tag: TagEntry,
@@ -190,9 +182,8 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
 
     /// Replay the tag slabs below `next_block` into the index.
     ///
-    /// A tag that does not decode, and a fold collision between two stored
-    /// blocks, refuse the open as `Corrupt`: a store with two names for one
-    /// entry must not be used.  `IndexFull` is named, never a silent skip.
+    /// Invalid tags, index exhaustion and hint collisions fail the open as
+    /// `Corrupt` rather than exposing an incomplete index.
     fn replay(&mut self) -> Result<(), VentiError> {
         let mut slab = [0u8; TAG_SLAB_SIZE];
         for block in 0..self.header.next_block {
@@ -256,10 +247,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
             return Ok(PutOutcome { score, entry_offset, already_present: true, stored_raw: None });
         }
 
-        // D-22: the score is computed before compression and the codec's
-        // `NotSmaller` is an ordinary answer, not a failure.  A real codec
-        // error is not fatal either: the plaintext is stored and the reason
-        // is named in the outcome.
+        // Even codec errors fall back to plaintext; report the reason to the caller.
         let compressor_algo = self.compressor.algo();
         let mut stored_raw = None;
         let (algo, len) = if compressor_algo == CompressionAlgo::None {
@@ -333,13 +321,12 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
             Ok(Insert::AlreadyPresent(entry_offset)) => {
                 Ok(PutOutcome { score, entry_offset, already_present: true, stored_raw })
             }
-            // The block is written but unindexed; the tag stays, and a later
-            // replay finds it (stated: this put reports the error).
+            // The tag is already durable; replay must retry indexing it.
             Err(error) => Err(VentiError::Index(error)),
         }
     }
 
-    /// Replace the store's compressor: the tests' recorder, and 13-05's codec.
+    /// Install the codec for subsequent reads and writes.
     pub fn set_compressor(&mut self, compressor: Box<dyn Compressor>) {
         self.compressor = compressor;
     }
@@ -389,9 +376,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         let mut stored = vec![0u8; tag.compressed_size as usize];
         self.dev.read_at(payload_at, &mut stored)?;
 
-        // `TagEntry::decode` already bounded `original_size <= 64 KiB` and
-        // `offset + compressed_size <= 64 KiB`; the decompression buffer is
-        // sized from the former, never from the stored size (T-13-13).
+        // Tag decoding bounds both lengths; only the original size bounds expansion.
         let mut plaintext = vec![0u8; tag.original_size as usize];
         let algo = CompressionAlgo::from_u8(tag.compression_algo)
             .ok_or(VentiError::Corrupt("compression algorithm"))?;
@@ -419,15 +404,13 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         Ok(plaintext)
     }
 
-    /// The tag that names `score`, decoded and validated, without reading
-    /// the payload.  The tests' window on the algorithm and the sizes; GC
-    /// and consolidation read tags the same way.
+    /// Validate the tag for `score` without reading the payload.
     pub fn tag_of(&self, score: &Score) -> Result<TagEntry, VentiError> {
         self.find_tag(score).map(|(_, tag)| tag)
     }
 
-    /// The entry that names `score`, with the super-block it lives in, or
-    /// `None` when the index does not hold it (13-06).
+    /// Return the entry and payload location, or `None` for a missing index
+    /// entry, unreadable tag or score mismatch.
     pub fn entry_of(&self, score: &Score) -> Option<Entry> {
         let entry_offset = self.index.lookup(score)?;
         let (block, _slot) = self.geometry.block_slot_of_tag_addr(entry_offset)?;
@@ -453,9 +436,8 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         Ok(count)
     }
 
-    /// Read `count` consecutive tag slabs starting at `first_block` into
-    /// `buf`, which must be exactly `count * 1,024` bytes.  Presence pulls
-    /// 64 KiB at a time this way (13-06).
+    /// Read consecutive slabs into exactly `count * 1,024` bytes.
+    /// A zero count succeeds without checking the buffer.
     pub fn read_tag_slabs(
         &self,
         first_block: u64,
@@ -479,8 +461,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         Ok(())
     }
 
-    /// Every live tag in `block`, decoded; a tag that does not decode is
-    /// `Corrupt`/`Tag`, never a silent skip (13-06).
+    /// Decode all nonempty slots in `block`, failing on a malformed tag.
     pub fn tags_in_block(&self, block: u64) -> Result<Vec<TagEntry>, VentiError> {
         let at = self.geometry.tag_addr(block, 0).ok_or(VentiError::Corrupt("tag region"))?;
         let mut slab = [0u8; TAG_SLAB_SIZE];
@@ -519,8 +500,8 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         Ok((entry_offset, tag))
     }
 
-    /// Remove `score`: clear its tag and drop its index entry.  The payload's
-    /// bytes remain until GC purges them (13-06).
+    /// Flush the cleared tag before dropping the index entry. Payload bytes
+    /// are neither overwritten nor trimmed by this operation.
     pub fn remove(&mut self, score: &Score) -> Result<bool, VentiError> {
         let Some(entry_offset) = self.index.lookup(score) else {
             return Ok(false);
@@ -532,15 +513,11 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         Ok(true)
     }
 
-    /// Re-encode the block whose score is `score` at `level`: read the
-    /// plaintext (validating the payload), compress it, write a new
-    /// super-block, point the index at the new tag and clear the old one.
+    /// Rewrite a block at `level` without changing its plaintext score.
     ///
-    /// The score is BLAKE3 over the plaintext and is not recomputed from the
-    /// compressed bytes, so it does not move and no tree that names it is
-    /// touched (D-26).  Under no codec the re-encode is a tag-preserving
-    /// no-op.  The old tag is cleared only after the new one and the header
-    /// are durable, so a crash leaves a readable entry either way.
+    /// Without a codec the existing entry is returned unchanged. Otherwise
+    /// the old tag is cleared only after flushing the replacement and any
+    /// header update, then switching the index to the new tag.
     pub fn reencode(&mut self, score: &Score, level: CompressLevel) -> Result<Entry, GcError> {
         let existing = self.entry_of(score).ok_or(VentiError::NotFound)?;
         let algo_of = self.compressor.algo();
@@ -609,9 +586,8 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
     /// blocks the re-encode emptied (per arena) so the sweep's purge trims
     /// their ranges in the same pass.
     ///
-    /// The plan is recorded in the report even under no codec (where the
-    /// re-encode moves a tag and zero bytes) and under `PlanOnly` (which
-    /// writes nothing), so a dry run names what it would rewrite (D-26).
+    /// `PlanOnly` and stores without a codec count planned blocks but
+    /// skip rewrites entirely.
     fn consolidate(
         &mut self,
         policy: &ConsolidationPolicy,
@@ -674,10 +650,8 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
     /// started, mark the surviving roots through `mark`, and in `Apply` purge
     /// `presence \ referenced` and trim each contiguous run.
     ///
-    /// An incomplete mark (`MarkIncomplete`) returns before a single tag is
-    /// cleared; `PlanOnly` returns the same plans with no write at all.  The
-    /// mark is the caller's because only Fossil knows its block types and its
-    /// directory format (D-25).
+    /// An incomplete mark stops the sweep before any writes. `PlanOnly`
+    /// excludes blocks that would be freed by actual consolidation.
     pub fn sweep<F>(
         &mut self,
         roots: &[Score],
@@ -743,7 +717,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
     /// Clear one arena's purge: every tag in every purged block, its score out
     /// of the index, then one TRIM per contiguous run.  Every purged tag is
     /// decoded before the first clear, so a corrupt tag leaves the arena
-    /// untouched (T-13-16).
+    /// untouched.
     fn apply_plan(&mut self, plan: &PurgePlan) -> Result<(u64, u64, u64), GcError> {
         let geometry = self.geometry;
         let mut blocks = Vec::with_capacity(plan.blocks.len() as usize);

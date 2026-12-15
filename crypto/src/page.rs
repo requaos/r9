@@ -1,18 +1,8 @@
-//! page — ChaCha20 in the RFC 8439 layout (CRYP-02, D-06).
+//! ChaCha20 in the RFC 8439 layout.
 //!
-//! Layout (RFC 8439 §2.3): a 256-bit key, a 32-bit little-endian block
-//! counter and a 96-bit nonce.  The caller supplies both the nonce and the
-//! counter; this module never chooses, defaults or generates either, and no
-//! function takes fewer parameters (T-03-10).  The caller must never reuse a
-//! `(key, nonce, counter)` triple for two different messages: doing so XORs
-//! the same keystream twice and reveals the plaintext.
-//!
-//! How the 8-byte wire sequence nonce is extended to the 12-byte ChaCha20
-//! nonce is Phase 4's rule, not this module's (D-06).
-//!
-//! The pins are the RFC 8439 vectors: the block function (§2.3.2) and the
-//! 114-byte encryption example (§2.4.2), in `crypto/tests/rfc8439.rs`.
-//! Their results are recorded in `evidence/PINS-03-03.md`.
+//! Callers supply the 96-bit nonce and 32-bit block counter. Reusing a
+//! keystream for two messages exposes their plaintext XOR. For transport
+//! nonce construction see [`crate::session::DirectionKeys::nonce`].
 //!
 //! # Limit per key and nonce
 //!
@@ -68,24 +58,17 @@ pub fn chacha20_xor(
     counter: u32,
     buf: &mut [u8],
 ) -> crate::Result<()> {
-    // A zero-length buffer touches no block, so it is Ok for every counter
-    // value, u32::MAX included (RFC 8439 §2.4: no plaintext, no keystream).
     if buf.is_empty() {
         return Ok(());
     }
 
-    // The last usable block index is u32::MAX - 1: the pinned crate's own
-    // rule (`remaining_blocks = u32::MAX - block_pos`) is restated here so
-    // the limit cannot move silently with a crate update, and it is enforced
-    // before any byte of `buf` is written (T-03-09).
+    // Enforce the counter limit before the cipher can modify any bytes.
     let blocks = (buf.len() as u64).div_ceil(CHACHA20_BLOCK_LEN as u64);
     if blocks > CHACHA20_MAX_BLOCKS - u64::from(counter) {
         return Err(crate::Error::CounterOverflow);
     }
 
-    // A thin wrapper (03-RESEARCH.md Pattern 1): the upstream cipher state
-    // never appears in this signature (D-18).  The counter is the block
-    // index; `try_seek` positions the cipher by byte.
+    // `counter` counts blocks; `try_seek` counts bytes.
     let mut cipher = chacha20::ChaCha20::new(key.into(), nonce.into());
     cipher
         .try_seek(u64::from(counter) * CHACHA20_BLOCK_LEN as u64)

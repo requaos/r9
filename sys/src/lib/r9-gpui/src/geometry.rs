@@ -1,8 +1,4 @@
-//! The safe host-side geometry used by the platform traits.
-//!
-//! These mirror GPUI's `Pixels`, `Point<T>`, `Size<T>` and `Bounds<T>`
-//! closely enough that Phase GPUI.1 can translate without a conversion
-//! layer, while staying pure `std` Rust.
+//! GPUI-style logical pixels, points, sizes and bounds for the platform traits.
 
 use std::ops::{Add, Sub};
 

@@ -1,9 +1,4 @@
-//! score — the BLAKE3 score over the uncompressed block (D-09, STOR-01).
-//!
-//! The score is `crypto::mac::blake3_hash(plaintext)`, computed before any
-//! compression: the tag's `compression_algo` is metadata and never moves the
-//! score.  BLAKE3's tree mode is the one the crate already implements; the
-//! pinned feature set runs the portable backend, so host and guest agree.
+//! Compression-independent block addresses and index hints.
 
 use crypto::mac::blake3_hash;
 
@@ -16,13 +11,13 @@ pub fn score_of(plaintext: &[u8]) -> Score {
 }
 
 /// The head fold: score bytes 0..8 little-endian.  It chooses the head block;
-/// it is a hint, never the key (D-11).
+/// it is a hint, never the key.
 pub fn head_fold(score: &Score) -> u64 {
     u64::from_le_bytes(score[0..8].try_into().expect("the first word is eight bytes"))
 }
 
 /// The chain fold: score bytes 8..16 little-endian.  It is the chained
-/// overflow's key inside the head block (D-11).
+/// overflow's key inside the head block.
 pub fn chain_fold(score: &Score) -> u64 {
     u64::from_le_bytes(score[8..16].try_into().expect("the second word is eight bytes"))
 }

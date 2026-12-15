@@ -1,9 +1,7 @@
-//! cache — the byte-bounded block cache (D-16, STOR-10 seed).
+//! FIFO block cache keyed by Venti score.
 //!
-//! A `Score`-keyed map with a FIFO order ring.  `put` evicts until the new
-//! block fits, so the cache's bytes never pass its capacity; `get` returns a
-//! clone and a miss always falls through to the store.  Capacity zero
-//! disables it, and a block larger than the whole cache is not stored.
+//! Capacity counts payload bytes, excluding map and queue overhead. Zero
+//! disables caching. Oversized blocks bypass the cache without evicting entries.
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
@@ -55,7 +53,7 @@ impl BlockCache {
         self.blocks.get(score).map(|(_, bytes)| bytes.clone())
     }
 
-    /// The cached `(BlockType, bytes)` for `score`, when typed.
+    /// A hit from `put` can lack the block type required by tree traversal.
     pub(crate) fn get_typed(&mut self, score: &Score) -> Option<(Option<BlockType>, Vec<u8>)> {
         self.blocks.get(score).cloned()
     }

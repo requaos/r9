@@ -1,20 +1,14 @@
 #![cfg_attr(not(any(test)), no_std)]
 #![forbid(unsafe_code)]
 
-//! crypto — r9's cryptographic substrate: HMAC-SHA256 and HKDF-SHA256,
-//! ChaCha20 in the RFC 8439 layout, keyed BLAKE3 and the key hierarchy
-//! (CRYP-01 to CRYP-04).
+//! Cryptographic primitives, mesh certificates, Noise handshakes and
+//! transport keys for r9.
 //!
-//! Scope note (D-18): callers never name the upstream crates.  Every public
-//! function takes and returns r9's own byte arrays, slices and error type, so
-//! the pinned crates stay an implementation detail behind this API.  The
-//! known-answer pins in `crypto/tests/` import `crypto` only, never an
-//! upstream crate, and prove the wrapper rather than the crate beneath it.
+//! The public API hides backend types so known-answer tests exercise the
+//! same wrappers as callers.
 //!
-//! The crate-level `#![forbid(unsafe_code)]` (D-10) covers r9's own code in
-//! this crate.  It does not and cannot cover the pinned upstream crates this
-//! crate wraps: their `unsafe` is recorded in `UNSAFE-AUDIT.md` by version
-//! and feature set, not enumerated site by site.
+//! `#![forbid(unsafe_code)]` covers this crate. See `UNSAFE-AUDIT.md` for
+//! the separate dependency audit.
 
 extern crate alloc;
 
@@ -29,9 +23,8 @@ pub mod session;
 
 /// Errors returned by crypto's fallible operations.
 ///
-/// Length and counter-overflow failures are reported rather than panicking
-/// (03-RESEARCH.md Pattern 1): a kernel caller must not be able to abort the
-/// system by asking for an impossible output length or stream position.
+/// Kernel callers can reject impossible lengths and stream positions
+/// without panicking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     /// An HKDF expand asked for more than 255 × hash-length bytes

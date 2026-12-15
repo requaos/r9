@@ -222,9 +222,8 @@ pub fn encode_ctl(ctl: &DrawCtl) -> Result<[u8; CTL_LEN], WireError> {
 
 /// Encode `'b'` (51 bytes) for the r9 draw server.
 ///
-/// The server's final four bytes are read as both the fill color and the low
-/// half of `clipr.max`; `color` therefore lands at offset 47 exactly as the
-/// interpreter expects.
+/// The server reads bytes 47..51 as both `clipr.max.y` and the fill color.
+/// This packet sends `color` there; use `'c'` to set an independent clip.
 pub fn encode_alloc(
     id: u32,
     screen_id: u32,
@@ -239,9 +238,7 @@ pub fn encode_alloc(
     out.extend_from_slice(&id.to_le_bytes());
     out.extend_from_slice(&screen_id.to_le_bytes());
     out.push(0); // refresh
-    // The landed server reads the channel at 14, repl at 18, the rectangle
-    // at 19 and the fill color at 47.  Bytes 10..14 stay zero so the packet
-    // is byte-identical to the server's own allocation fixture.
+    // Pad to the server's channel offset at byte 14.
     out.extend_from_slice(&[0; 4]);
     out.extend_from_slice(&channel.0.to_le_bytes());
     out.push(u8::from(replicated));

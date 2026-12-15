@@ -1,7 +1,5 @@
-//! STOR-05: Fossil's commits and GFS snapshots — a commit names the live
-//! root, a snapshot reads the tree as of its commit while the live tree
-//! moves on, the table survives reopen through `aux_root`, and a corrupt
-//! row is refused by index.
+//! Snapshot isolation, retention, table persistence through `aux_root`
+//! and corruption reporting by row index.
 
 use std::cell::RefCell;
 use std::rc::Rc;

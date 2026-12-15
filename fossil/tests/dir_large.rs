@@ -1,7 +1,5 @@
-//! STOR-12: one directory of 10,000 entries — created, listed, looked up
-//! entry by entry, rewritten, renamed, removed and pruned to its header,
-//! with no entry lost or duplicated and the directory spanning more than one
-//! 64 KiB block and more than one pointer-block entry.
+//! Exercise a 10,000-entry directory across block boundaries and compact
+//! it back to its header without losing or duplicating entries.
 
 use std::collections::BTreeSet;
 use std::time::Instant;

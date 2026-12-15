@@ -1,4 +1,4 @@
-//! The `R9VENUS1` shadow creation ring (ADR-008 Rev 2, Phase M.6).
+//! The `R9VENUS1` shadow creation ring (ADR-008 Rev 2).
 //!
 //! Steady-state Vulkan work is transient draw/dispatch traffic; only
 //! long-lived object creation must exist on the destination host Venus
@@ -244,9 +244,7 @@ impl VenusReplayRecordHdr {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Blob binding records
-// ---------------------------------------------------------------------------
 
 pub const BLOB_BINDING_MAGIC: [u8; 4] = *b"R9BB";
 pub const BLOB_BINDING_LEN: usize = 64;
@@ -354,9 +352,7 @@ impl BlobBinding {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Destination resource remapping
-// ---------------------------------------------------------------------------
 
 /// The userland mirror of `#G`'s `GpuResRemapTable`: deterministic
 /// `old_res_id -> new_res_id` translation plus the `rio` surface rebinding
@@ -417,9 +413,7 @@ impl GpuResRemapTable {
     }
 }
 
-// ---------------------------------------------------------------------------
 // The self-pruning shadow creation log
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
 struct LiveCreationEntry {
@@ -636,9 +630,7 @@ impl VenusShadowLog {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Replay onto a fresh destination context
-// ---------------------------------------------------------------------------
 
 /// Everything a destination must report when replaying an `R9VENUS1` ring.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

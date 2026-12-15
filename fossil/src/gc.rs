@@ -1,23 +1,16 @@
-//! gc — Fossil's mark over the surviving roots (STOR-06, D-25).
+//! Mark the Venti super-blocks reachable from Fossil's surviving roots.
 //!
-//! The mark is the caller's half of a sweep.  Every surviving root is a
-//! directory file's root (the live root and the retained snapshots' roots)
-//! except the snapshot table, which the header names as a `Meta` block; the
-//! walk marks the directory's own tree, parses its live records, and recurses
-//! into each child with the kind its record carries.  A file tree is a
-//! `Pointer` chain over `Data` leaves, so `Pointer` blocks are followed and
-//! `Data`/`Meta` blocks are leaves.
+//! The live root and retained snapshot roots name directory files. The
+//! snapshot table is a `Meta` leaf, so callers must also supply each
+//! retained root separately.
 //!
-//! `dir` never tags a directory root `BlockType::Dir`: a directory is a file
-//! of records, stored with `tree::write` like any file (13-03, D-14/D-15).
-//! The kind therefore comes from the caller — the roots are directories and a
-//! record's `kind` names its child — not from the tag.  `BlockType::Dir`
-//! stays reserved for a future format.
+//! Directories use the same `Pointer` and `Data` blocks as regular files.
+//! The walk uses each directory record's `kind` to decide which children
+//! need parsing. It tracks parsed directories by score and pointer depth
+//! by global super-block number, separately from the arena-local marks.
 //!
-//! A root or child that cannot be read, a pointer block that is not 64 KiB,
-//! and a directory that does not parse are all `MarkIncomplete`: a GC that
-//! cannot see everything purges nothing (D-25).  The visited set is
-//! [`Referenced`] itself, so a block shared by two roots is visited once.
+//! Missing entries, invalid pointers and unreadable directories return
+//! `MarkIncomplete` before Venti purges any blocks.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -57,8 +50,7 @@ pub fn mark<D: BlockDevice, S: TphtStore<WORDS>>(
 struct Mark<'a, D: BlockDevice, S: TphtStore<WORDS>> {
     store: &'a VentiStore<D, S>,
     referenced: Referenced,
-    /// The directory roots already parsed: a corrupt record that names its
-    /// own root cannot make the walk recurse for ever.
+    /// Break cycles when a corrupt directory points back to an ancestor.
     dirs: BTreeSet<Score>,
     /// Deepest pointer level validated for each global block so shared
     /// subtrees are bounded by `tree::MAX_DEPTH` without exponential re-walks.

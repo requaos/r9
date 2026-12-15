@@ -74,7 +74,8 @@ impl MouseEvent {
         }
     }
 
-    /// Encode this event as the 49-byte `/dev/mouse` record.
+    /// Encode a 49-byte `/dev/mouse` record. Each 12-byte field leaves
+    /// 11 characters before its trailing space, exactly enough for `i32::MIN`.
     pub fn encode_49b(&self) -> [u8; MOUSE_PACKET_LEN] {
         encode_mouse_packet(self).expect("i32/u32 fields always fit 11 characters")
     }

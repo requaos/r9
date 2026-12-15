@@ -1,11 +1,4 @@
-//! Host-side pins for ChaCha20 (CRYP-02, RFC 8439).
-//!
-//! The expected values are copied from the RFC text at rfc-editor.org —
-//! section 2.3.2 (the block function, counter 1) and section 2.4.2 (the
-//! 114-byte "sunscreen" encryption, initial counter 1) — and never
-//! re-derived from the implementation under test (03-RESEARCH.md Pitfall 10).
-//! This file imports only `crypto`'s own API, never an upstream crate, so the
-//! pins prove the wrapper (D-18).
+//! ChaCha20 block and encryption vectors from RFC 8439 §§2.3.2 and 2.4.2.
 
 use crypto::page::*;
 use crypto::Error;

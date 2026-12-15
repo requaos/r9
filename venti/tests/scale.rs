@@ -1,6 +1,5 @@
-//! STOR-09's host half (D-29): a 300 TiB sparse file formats, writes and
-//! reads blocks past 4 GiB, reopens with a block count past `u32::MAX`, and
-//! leaves only a few allocated bytes behind.
+//! Sparse 300 TiB image: test offsets beyond 4 GiB and a block count
+//! beyond `u32::MAX` without allocating the full image.
 
 #![cfg(unix)]
 
@@ -31,9 +30,7 @@ fn temp_path() -> PathBuf {
 fn a_300_tib_sparse_file_formats_round_trips_and_reopens() {
     let started = Instant::now();
     let path = temp_path();
-    // ext4 caps a file at 16 TiB, so a CI runner cannot back this image;
-    // the live leg is the owner's/manual venue, not CI (D-35).  Skip with a
-    // named line rather than failing the suite on a filesystem limit.
+    // Sparse files still obey the host filesystem's maximum logical file size.
     let mut dev = match FileDevice::new_sparse(&path, STORE_BYTES) {
         Ok(dev) => dev,
         Err(err) => {

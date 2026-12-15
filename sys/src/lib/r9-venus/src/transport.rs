@@ -1,10 +1,7 @@
 //! The `#G` transport boundary.
 //!
-//! [`GpuTransport`] is the seam the context/blob code uses; host tests
-//! drive an in-memory implementation.  [`FsGpuTransport`] is the real
-//! file-backed form over `/dev/gpu/{clone,<ctx>/{ctl,cmd,blob,fence}}`,
-//! parameterized by [`FsOps`] so the Plan 9 syscall floor (and the
-//! five-argument `segattach_fd`) stays a single audited boundary.
+//! [`FsGpuTransport`] implements [`GpuTransport`] over `/dev/gpu` using
+//! [`FsOps`] for file operations and blob mappings.
 
 #![forbid(unsafe_code)]
 
@@ -52,7 +49,8 @@ pub trait GpuTransport {
     fn read(&mut self, handle: Handle, buf: &mut [u8]) -> Result<usize, VenusError>;
     fn write(&mut self, handle: Handle, buf: &[u8]) -> Result<usize, VenusError>;
     fn close(&mut self, handle: Handle);
-    /// The five-argument `segattach_fd(attr, class, va, len, fd)`.
+    /// Map a staging blob. [`crate::MappedBlob`] requires a single initialized,
+    /// writable range of `len` bytes, valid and exclusive until `segdetach`.
     fn segattach(
         &mut self,
         attr: u32,
@@ -64,12 +62,13 @@ pub trait GpuTransport {
     fn segdetach(&mut self, addr: usize) -> Result<(), VenusError>;
 }
 
-/// The Plan 9 syscall floor `FsGpuTransport` rides.
+/// Plan 9 system calls used by [`FsGpuTransport`].
 pub trait FsOps {
     fn open(&mut self, path: &[u8], mode: u32) -> Result<Handle, i32>;
     fn read(&mut self, fd: Handle, buf: &mut [u8]) -> Result<usize, i32>;
     fn write(&mut self, fd: Handle, buf: &[u8]) -> Result<usize, i32>;
     fn close(&mut self, fd: Handle);
+    /// The returned address must satisfy [`GpuTransport::segattach`]'s mapping contract.
     fn segattach_fd(
         &mut self,
         attr: u32,

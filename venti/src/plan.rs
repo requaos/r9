@@ -1,18 +1,12 @@
-//! plan — one budgeted sizing plan for every structure whose size depends
-//! on the store or the machine (STOR-10, D-27, D-28).
+//! Budget the score index, Fossil cache and per-arena GC presence bitmap.
 //!
-//! The store's block count sets the index's want, the arena width sets GC's
-//! per-arena presence, and the caller's explicit budget is divided: the
-//! index takes half (never less than its own 16 MiB head floor plus a
-//! 64-bank pool), the cache takes an eighth (never less than 1 MiB), and
-//! 1 MiB is kept back.  The cache yields first; the index and the presence
-//! are never reduced, so a budget below the floor is
-//! [`PlanError::NoMemory`], never a silent clamp.  The mount report prints
-//! every size and what set it.
+//! The index gets half the budget or its 32 MiB minimum, whichever is
+//! larger. The cache targets an eighth and can shrink to 1 MiB to fit
+//! the index, presence estimate and 1 MiB reserve. A budget below these
+//! floors returns [`PlanError::NoMemory`].
 //!
-//! The kernel-heap half of STOR-10 is not claimed: this is a userland
-//! library and every structure comes from the plan's budget.  The mount
-//! lines read in a kernel boot belong to the plan that mounts the engine.
+//! The presence estimate covers one arena. It is not a peak memory bound
+//! for a sweep, which retains maps for all touched arenas.
 
 use alloc::format;
 use alloc::string::String;
@@ -27,7 +21,7 @@ pub const INDEX_SHARE: u64 = 2;
 pub const CACHE_SHARE: u64 = 8;
 /// The cache's smallest capacity: 1 MiB.
 pub const CACHE_FLOOR: u64 = 1024 * 1024;
-/// GC's smallest presence allocation: 1 MiB.
+/// Minimum budget for one arena's presence bitmap.
 pub const PRESENCE_FLOOR: u64 = 1024 * 1024;
 /// The budget kept back from every structure: 1 MiB.
 pub const RESERVE_BYTES: u64 = 1024 * 1024;
@@ -55,8 +49,7 @@ pub enum PlanError {
     },
 }
 
-/// One stated size for every structure that grows with the store or the
-/// machine, and the figures that set them.
+/// Memory allocations and estimates for a specific store geometry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SizingPlan {
     /// The device's size in bytes.
@@ -78,9 +71,7 @@ pub struct SizingPlan {
 }
 
 impl SizingPlan {
-    /// Plan every structure for a `store_bytes`-byte store of `arena_shift`-
-    /// wide arenas and a `budget_bytes` memory budget.  Deterministic: the
-    /// same three numbers give the same plan.
+    /// Size the index, cache and presence bitmap for `2^arena_shift` blocks per arena.
     pub fn for_store(
         store_bytes: u64,
         arena_shift: u8,
@@ -201,8 +192,7 @@ impl SizingPlan {
     }
 }
 
-/// The store's data super-block count: the geometry's one formula, exposed
-/// so a test can hold the plan's figure to it.
+/// Data super-block count after accounting for the header and tag region.
 pub fn store_blocks(store_bytes: u64, arena_shift: u8) -> Result<u64, VentiError> {
     Ok(Geometry::new(store_bytes, arena_shift)?.block_count)
 }

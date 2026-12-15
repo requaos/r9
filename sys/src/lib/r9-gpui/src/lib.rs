@@ -1,15 +1,12 @@
 //! Plan r9 `gpui::Platform` foundation.
 //!
-//! The crate is a safe (zero `unsafe`) integration layer over [`r9_draw`]
-//! (`/dev/draw`, 49-byte `/dev/mouse`, raw UTF-8 `/dev/cons`, `/dev/snarf`)
-//! and [`r9_venus`] (`#G` blobs, Venus command buffers and fences).
+//! [`r9_draw`] provides drawing and input; [`r9_venus`] provides `#G`
+//! blobs, command buffers and fences.
 //!
-//! The central invariant is the render seam: [`R9Platform`] accepts an
-//! optional [`GpuWindowFactory`].  With one, each [`R9Window`] stages its
-//! scene into a host-mappable `GpuBlob` and publishes the target resource
-//! through `/dev/wsys/<id>/wctl`; without one, or when the first Venus
-//! submission fails, the same scene is drawn through `r9_draw::Display`.
-//! Applications therefore never branch on `#G` availability.
+//! [`R9Window`] uses software rendering when no [`GpuWindowFactory`] is
+//! available or GPU presenter creation fails. A GPU resize or render error
+//! also switches the window to software, retrying a failed render with the
+//! same scene. Errors publishing a rendered frame to `wctl` propagate.
 
 #![forbid(unsafe_code)]
 

@@ -1,12 +1,9 @@
-//! rbac — stacked-role and subtree-ACL enforcement for the fossil path
-//! layer (`R9-RBAC-01`).
+//! Stacked-role and subtree ACL checks for Fossil path operations.
 //!
-//! The enforcer holds one verified `R9RBAC01` policy. A path resolves to
-//! its longest canonical scope prefix; every ancestor scope must grant
-//! `WALK`, and the target scope must grant the operation's 16-bit mask.
-//! Role inheritance, guardrail denies, per-user overrides and provider
-//! ceilings are folded by the `r9-rbac` evaluator, so this layer performs
-//! bitwise mask work only.
+//! Each path prefix resolves to its longest matching policy scope. Every
+//! scope along the path, including the target, must grant `WALK`. The
+//! target must also grant the requested mask after `r9-rbac` applies role
+//! inheritance, guardrail denies, user overrides and provider ceilings.
 //!
 //! Policy swap is one `Arc` replacement. An [`OpenHandle`] remembers the
 //! generation and requested mask it was opened under; the next operation
@@ -74,12 +71,12 @@ impl RbacEnforcer {
         &self.active
     }
 
-    /// The signed, strictly monotonic policy sequence.
+    /// Signed policy sequence. Reloads may reuse the current sequence.
     pub fn policy_seq(&self) -> u64 {
         self.active.header.policy_seq
     }
 
-    /// The local swap generation: changes even for a same-sequence reload.
+    /// Local generation, incremented even on same-sequence reloads until saturation.
     pub fn generation(&self) -> u64 {
         self.generation
     }

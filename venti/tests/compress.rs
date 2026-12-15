@@ -1,6 +1,4 @@
-//! STOR-01, STOR-04: the codec seam — a 64 KiB block and a 4 KiB page
-//! round-trip, incompressible data falls back to `COMPRESS_NONE`, the score
-//! is identical across compression states, and a tag that lies is refused.
+//! Codec round trips, plaintext fallback, score stability and tag validation.
 
 mod support;
 

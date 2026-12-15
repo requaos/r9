@@ -1,11 +1,7 @@
-//! `r9-rbac` — the sovereign RBAC policy evaluator and `R9RBAC01` wire
-//! format (R9-RBAC-01).
+//! RBAC policy evaluation and the `R9RBAC01` wire format.
 //!
-//! The crate is `#![no_std]` + `alloc` and `#![forbid(unsafe_code)]`: the
-//! same code links into `port/src/exportfs.rs`, `fossil`, `cpusrv` and the
-//! host `domctl` compiler.  The wire decoder is bounds-checked and
-//! little-endian throughout; the evaluator performs only bitwise mask work
-//! on pre-folded tables, with no DAG recursion on the I/O path.
+//! `domctl`, `exportfs` and Fossil share the little-endian policy codec.
+//! Precomputed role tables avoid recursive inheritance walks on the I/O path.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -1726,18 +1722,18 @@ mod tests {
         let policy = sign_and_decode(&tables);
         let idx = PolicyScopeIndex::new(&policy);
 
-        // Dropped default role 0 must not be re-added, and projected_groups64 is clamped to ceiling.
+        // Explicit role drops take precedence over provider defaults.
         let dropped = policy.resolve_principal(1, 2001, 0x03).unwrap();
         assert_eq!(dropped.evaluate_scope(&idx, 0), PermMask::EMPTY);
         assert_eq!(dropped.projected_groups64, 0x01);
 
-        // Unregistered principal gets default role 0 + claim-mapped roles, bounded by allowed_perm_ceiling (no WRITE).
+        // The provider ceiling also applies to guests with claim-mapped roles.
         let guest = policy.resolve_principal(1, 3001, 0x03).unwrap();
         let guest_perm = guest.evaluate_scope(&idx, 0);
         assert!(guest_perm.contains(PermMask::READ.union(PermMask::LEASE_READ)));
         assert!(!guest_perm.contains(PermMask::WRITE));
 
-        // Disabling provider 1 strips roles, projected_groups64, and evicts claim-mapped lease holders.
+        // Disabling a provider also revokes leases granted through claims.
         let mut disabled_tables = tables.clone();
         disabled_tables.providers[1].enabled = false;
         let disabled = sign_and_decode(&disabled_tables);

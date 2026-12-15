@@ -1,4 +1,4 @@
-//! STOR-08's file half: a file is a Merkle tree over Venti's 64 KiB blocks.
+//! File trees over Venti's 64 KiB blocks.
 //! Holes read zeros, a write past 4 GiB touches only its path, the depth
 //! grows by one root level at 2,049 blocks, and the cache is byte-bounded.
 

@@ -1,12 +1,5 @@
-//! Host-side pins for `crypto::session` through the public API (WIRE-03,
-//! WIRE-05; D-01, D-08, D-14, D-17).
-//!
-//! Everything here imports `crypto` only: the key bytes themselves are
-//! unreadable outside the crate, so the raw-byte pins live in
-//! `crypto/src/session.rs`'s in-crate `tests` module.  These tests pin the
-//! observable behaviour the transport depends on: per-direction separation,
-//! generation separation, the transcript order and the keyed-BLAKE3 shape of
-//! the packet MAC, the capability tag and the re-key confirm.
+//! Public session API: direction and generation separation, transcript
+//! order, packet and capability tags, and re-key confirmation.
 
 use crypto::Error;
 use crypto::key::Key;

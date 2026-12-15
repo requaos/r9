@@ -699,7 +699,7 @@ mod tests {
         let reg = registry();
         let local_hash = crypto::cert::hash_auth_domain("acme.r9");
 
-        // Non-empty cert with version 0 or version 2 must classify as Untrusted, never Anonymous/DomainNative.
+        // A local domain hash cannot make an unsupported version trustworthy.
         let mut bad_v0 = MeshCert::empty();
         bad_v0.cert_flags = CertFlags::NODE;
         bad_v0.domain_hash = local_hash;
@@ -710,13 +710,12 @@ mod tests {
         bad_v2.domain_hash = local_hash;
         assert_eq!(classify(Some(&bad_v2), &local_hash, &reg), Tier::Untrusted);
 
-        // Wrong issuer_key_id signed with the same key must fail closed.
+        // Re-sign each mutation so the signature itself remains valid.
         let mut wrong_kid = user_cert(&[0x11u8; 32], 1001, 0);
         wrong_kid.issuer_key_id_le = 99u16.to_le_bytes();
         wrong_kid.sign_in_place(&DalekEd25519, &[0x42u8; 32]);
         assert!(verify_federated_cert(&DalekEd25519, &wrong_kid, &reg, 10, None, None).is_err());
 
-        // Reserved cert_flags bits on a federated user cert must fail closed.
         let mut reserved_flags = user_cert(&[0x11u8; 32], 1001, 0);
         reserved_flags.cert_flags |= 0x80;
         reserved_flags.sign_in_place(&DalekEd25519, &[0x42u8; 32]);
@@ -724,7 +723,6 @@ mod tests {
             verify_federated_cert(&DalekEd25519, &reserved_flags, &reg, 10, None, None).is_err()
         );
 
-        // Zero serial_id must fail closed on both cert verification and active cap token check.
         let mut zero_serial = user_cert(&[0x11u8; 32], 1001, 0);
         zero_serial.serial_id_le = 0u32.to_le_bytes();
         zero_serial.sign_in_place(&DalekEd25519, &[0x42u8; 32]);
@@ -732,7 +730,6 @@ mod tests {
         assert!(check_active_cap_token(&provider(), 0, 1001, None, None).is_err());
         assert!(check_active_cap_token(&provider(), 77, ANON_UID, None, None).is_err());
 
-        // Disabled provider must also reject verify_crl_mirror.
         let mut disabled = provider();
         disabled.enabled = false;
         let serials = RoaringSet::new().to_bytes();

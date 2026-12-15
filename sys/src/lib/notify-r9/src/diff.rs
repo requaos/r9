@@ -82,10 +82,9 @@ impl Snapshot {
 
 /// Compare two snapshots into create/modify/remove/rename events.
 ///
-/// Directory `Qid.vers` moves on every child change; those moves are
-/// deliberately silent so one file write cannot produce a storm of parent
-/// "modify" events.  File renames are matched by `Qid.path`, which is the
-/// only stable identity across a move.
+/// Ignore directory version changes to avoid redundant parent events.
+/// Pair removed and created files by nonzero `Qid.path` so a rename can
+/// be recognized even if the version changed.
 pub fn diff_snapshots(previous: &Snapshot, current: &Snapshot) -> Vec<Event> {
     let mut events = Vec::new();
     let mut created: BTreeSet<PathBuf> = BTreeSet::new();
@@ -116,7 +115,6 @@ pub fn diff_snapshots(previous: &Snapshot, current: &Snapshot) -> Vec<Event> {
         }
     }
 
-    // Match a removed file to a created file with the same non-zero qid.
     let mut removed_by_qid: BTreeMap<u64, PathBuf> = BTreeMap::new();
     for path in &removed {
         if let Some(stat) = previous.entries().get(path)

@@ -1,4 +1,4 @@
-//! tree — a file as a Merkle tree of 64 KiB Venti blocks (D-14, STOR-08).
+//! Sparse files as Merkle trees of 64 KiB Venti blocks.
 //!
 //! A data leaf is one 64 KiB `BlockType::Data` block; a pointer node is one
 //! 64 KiB `BlockType::Pointer` block holding [`SCORES_PER_BLOCK`] 32-byte
@@ -7,9 +7,8 @@
 //! block count — one new root pointer block whose first entry is the old root
 //! — so a write past 4 GiB touches only the blocks on its path.
 //!
-//! Every offset and length is checked; a pointer block that is not exactly
-//! 64 KiB and a block index past the depth are `Corrupt`/`BadOffset`, never a
-//! panic (T-13-07).
+//! Traversal rejects a pointer block of the wrong size as `Corrupt` and
+//! an index beyond the tree's reach as `BadOffset`.
 
 use alloc::vec;
 use alloc::vec::Vec;

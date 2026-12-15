@@ -1,6 +1,4 @@
-//! STOR-06: Fossil's mark over the surviving roots — blocks shared by two
-//! roots visited once, pointer children followed, data leaves, and a missing
-//! root or child refused as `MarkIncomplete` before anything is purged.
+//! Mark shared blocks across roots and stop before purge on an incomplete walk.
 
 use std::cell::RefCell;
 use std::rc::Rc;

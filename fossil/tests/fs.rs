@@ -1,6 +1,4 @@
-//! STOR-11: the path layer over the directory format — nested paths, names
-//! to 16,384 bytes, a 2,100-byte path, rename/remove ordering, a non-empty
-//! directory refused, and compaction that keeps the newest live entry.
+//! Path and name limits, rename and remove ordering, and directory compaction.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -192,8 +190,7 @@ fn a_2100_byte_path_and_a_non_utf8_name_work() {
         FossilError::NotFound
     );
 
-    // Two names that a lossy UTF-8 conversion would conflate ("a") must stay
-    // distinct: byte equality, never a string comparison.
+    // Lossy UTF-8 would replace both leading bytes with the same rune.
     let first = vec![0xFF, b'a'];
     let second = vec![0xFE, b'a'];
     fs.create(&first).expect("the first invalid byte name creates");

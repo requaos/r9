@@ -1,18 +1,16 @@
 //! noise_ik — the `Noise_IKpsk2_25519_ChaChaBLAKE3_BLAKE3` handshake
-//! (DIST-14, `docs/factotum-mesh-bringup.md` §4 and
+//! (`docs/factotum-mesh-bringup.md` §4 and
 //! `docs/meshcerts_roaringbitmap_crl_integration.md` §2).
 //!
 //! Message 1 is 296 bytes (`e_c[32]`, sealed `s_c[64]`, sealed
 //! `ClientAuthPayload[200]`); Message 2 is 112 bytes (`e_s[32]`, sealed
 //! `CapGrant[80]`).  The symmetric state follows the Noise chaining rules:
 //! `ck`/`k` are HKDF-expanded from each DH mix, a PSK mix also hashes a
-//! derived `temp_h`, and AEAD tags are Keyed BLAKE3 under
-//! `"r9 noise aead"` over `H(h || ciphertext)`.  Every secret is
-//! `Zeroizing`; the ephemeral scalars are scrubbed on the outcome.
+//! derived `temp_h`. ChaCha20 block zero supplies the BLAKE3 key for
+//! `"r9 noise aead" || H(h || ciphertext)`; encryption starts at block one.
 //!
-//! The curve backend is behind [`Dh25519`]; callers never name
-//! `x25519-dalek` (Phase 3 D-18).  All-zero X25519 outputs are refused as
-//! low-order points, as RFC 7748 §6.1 requires.
+//! The [`Dh25519`] backend rejects all-zero X25519 outputs to exclude
+//! low-order points (RFC 7748 §6.1).
 
 use zeroize::{Zeroize, Zeroizing};
 
@@ -564,7 +562,7 @@ fn expand(prk: &[u8; 32], info: &[u8], out: &mut [u8; 32]) {
         .expect("a 32-byte HKDF-SHA256 expand is within the RFC 5869 limit");
 }
 
-/// Constant-time byte equality with no early exit.
+/// Compare equal-length inputs without exiting on the first mismatch.
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;

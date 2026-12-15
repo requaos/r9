@@ -1,6 +1,4 @@
-//! STOR-03, STOR-07, STOR-08: the store over `BlockDevice` — the 4 KiB
-//! header, the 64 KiB data super-blocks with one 1 KiB tag slab each, dedup,
-//! reopen and replay, corruption refused, and the write order.
+//! `BlockDevice` layout, deduplication, replay, corruption and write ordering.
 
 mod support;
 

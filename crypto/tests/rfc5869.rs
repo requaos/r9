@@ -1,10 +1,4 @@
-//! Host-side pins for HKDF-SHA256 (CRYP-01, RFC 5869).
-//!
-//! Every expected value is copied from the RFC text at rfc-editor.org —
-//! appendix A.1 to A.3, test cases 1 to 3 — and never re-derived from the
-//! implementation under test (03-RESEARCH.md Pitfall 10).  This file imports
-//! only `crypto`'s own API, never an upstream crate, so the pins prove the
-//! wrapper (D-18).
+//! HKDF-SHA256 known-answer vectors from RFC 5869 §§A.1–A.3.
 
 use crypto::kdf::*;
 use crypto::Error;

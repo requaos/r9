@@ -1,4 +1,4 @@
-//! Host-side pins for the key hierarchy (CRYP-04, D-22).
+//! Key derivation and read-only capability tests.
 //!
 //! `crypto::key::k_file` is the RFC §3.2 `HKDF-Expand(K_user, Qid.path ||
 //! Qid.vers, 32)` with the fixed 8-byte then 4-byte little-endian encoding,
@@ -35,8 +35,6 @@ const KAT_VERS: u32 = 0x0a0b_0c0d;
 /// The known answer for `k_user()`, `KAT_PATH`, `KAT_VERS`, computed
 /// independently of this crate (Python `hmac` + `hashlib`, HKDF-Expand per
 /// RFC 5869 §2.3 with `info` = path little-endian then vers little-endian).
-/// The command and its output are recorded in `evidence/PINS-03-04.md`
-/// (`KAT k_file`).
 const KAT_EXPECTED: &str = "ce90009aebce083580333aeaf1420104c25b12b6a1151dfe8fd5b2420cf10afe";
 
 #[test]
@@ -51,8 +49,7 @@ fn k_file_known_answer() {
 #[test]
 fn k_file_binds_path_and_vers() {
     let user = k_user();
-    // The plan's adjacency cases: (0x100, 0), (0, 1) and (1, 0) are three
-    // different keys.
+    // Distinguish adjacent path bytes from the version field.
     let a = k_file(&user, 0x100, 0);
     let b = k_file(&user, 0, 1);
     let c = k_file(&user, 1, 0);
@@ -124,9 +121,7 @@ fn derive_labelled_concatenation_is_pinned() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// KeyCapability: the read-write / read-only typestate (CRYP-04, D-22)
-// ---------------------------------------------------------------------------
+// Capability tests
 
 use crypto::Error;
 use crypto::key::KeyCapability;
@@ -195,9 +190,7 @@ fn mac_key_is_separate_from_cipher_key() {
     let sealing = KeyCapability::new(k_dec.clone(), k_mac);
     let tag = sealing.seal(b"page 9");
 
-    // A capability whose MAC key is the first one's *cipher* key must not
-    // verify the tag: draining k_dec into k_mac would be a key reuse
-    // (T-03-18).
+    // Catch accidental use of the cipher key to compute the MAC.
     let other = KeyCapability::new(Key::from_bytes([0x77; 32]), k_dec);
     assert_eq!(
         other.verify(b"page 9", &tag),

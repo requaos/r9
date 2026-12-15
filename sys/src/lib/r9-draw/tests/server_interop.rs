@@ -1,4 +1,4 @@
-//! Apply r9-draw's packets to the landed `devdraw_srv` interpreter.
+//! Exercise r9-draw packets against the `devdraw_srv` interpreter.
 
 use r9_draw::color::{Color, GREY8, RGBA32};
 use r9_draw::geom::{Point, Rectangle, ZP};

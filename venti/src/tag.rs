@@ -1,16 +1,8 @@
-//! tag — the 64-byte tag record, its explicit codec and the tag slab (D-10,
-//! STOR-03, STOR-08).
+//! Little-endian 64-byte block tags and their 1 KiB slabs.
 //!
-//! One tag per stored block names the score, the byte offset of the payload
-//! inside its 64 KiB super-block, the stored and original sizes, the block
-//! type and the compression algorithm.  The record is exactly 64 bytes: the
-//! guide's 12-byte nonce is dropped because encryption at rest is not this
-//! layer (D-10).  The 80-byte reversible alternative is recorded in
-//! `13-CONTEXT.md`, not built.
-//!
-//! The codec is explicit little-endian reads and writes, never a pointer
-//! cast: the crate holds the forbid attribute, and every decoded field is
-//! bounds-checked before a caller can allocate from it (T-13-01, T-13-03).
+//! Each tag locates a payload within one 64 KiB super-block. The decoder
+//! bounds both stored and original lengths before callers allocate buffers.
+//! Tags contain no nonce; this layer does not encrypt data at rest.
 
 /// The data super-block size: 64 KiB, sixteen 4 KiB pages.
 pub const BLOCK_SIZE: usize = 65_536;
@@ -18,7 +10,7 @@ pub const BLOCK_SIZE: usize = 65_536;
 pub const PAGE_SIZE: usize = 4_096;
 /// How many 4 KiB pages one data super-block holds.
 pub const SUPERBLOCK_PAGES: usize = BLOCK_SIZE / PAGE_SIZE;
-/// The tag record's size in bytes (D-10).
+/// Tag record size in bytes.
 pub const TAG_ENTRY_SIZE: usize = 64;
 /// How many tags one 1 KiB slab holds.
 pub const TAGS_PER_SLAB: usize = 16;
@@ -27,7 +19,7 @@ pub const TAG_SLAB_SIZE: usize = TAGS_PER_SLAB * TAG_ENTRY_SIZE;
 
 /// No compression: the payload is the plaintext.
 pub const COMPRESS_NONE: u8 = 0;
-/// Zstandard, reserved for plan 13-05 (the codec decision).
+/// Zstandard frame.
 pub const COMPRESS_ZSTD: u8 = 1;
 /// LZ4, reserved.
 pub const COMPRESS_LZ4: u8 = 2;
@@ -66,9 +58,9 @@ impl BlockType {
 pub enum CompressionAlgo {
     /// The payload is the plaintext.
     None = 0,
-    /// Zstandard; carried now, built in plan 13-05.
+    /// Zstandard frame, decoded by [`crate::compress::ZstdCodec`].
     Zstd = 1,
-    /// LZ4; carried now, reserved.
+    /// Reserved for LZ4.
     Lz4 = 2,
 }
 
@@ -84,7 +76,7 @@ impl CompressionAlgo {
     }
 }
 
-/// One block's tag: exactly 64 bytes (D-10).
+/// One block's 64-byte tag.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TagEntry {
@@ -122,7 +114,7 @@ impl TagEntry {
     ///
     /// Every field a caller could allocate from is bounded here, before any
     /// allocation: `offset + compressed_size <= 65,536` and
-    /// `original_size <= 65,536` (T-13-03).  The reserved bytes are not
+    /// `original_size <= 65,536`. The reserved bytes are not
     /// required to be zero on decode, so a later field can use them.
     pub fn decode(bytes: &[u8; TAG_ENTRY_SIZE]) -> Result<TagEntry, TagError> {
         let mut blake3_tag = [0u8; 32];
