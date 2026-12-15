@@ -915,7 +915,7 @@ fn segattach_at(attr: usize, class: &[u8], va: usize, len: usize, fd: usize) -> 
     // SAFETY: SEGATTACH takes five arguments; the class is in this
     // process's memory, NUL-terminated as checked, and `fd` is -1 for
     // the anonymous classes or the caller's descriptor.
-    unsafe { sys5(nr::SEGATTACH, attr, class.as_ptr() as usize, va, len, fd) }
+    unsafe { sys5(nr::SEGATTACH, attr, name(class).as_ptr() as usize, va, len, fd) }
 }
 
 /// `segdetach(2)`: the attached segment containing `addr` goes.

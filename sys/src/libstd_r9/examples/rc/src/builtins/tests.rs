@@ -426,3 +426,58 @@ fn the_builtin_prefix_bypasses_a_function() {
     assert_eq!(out.log().chdirs, vec![b"/tmp".to_vec()]);
     assert_eq!(out.argv(), vec![vec![b"echo".to_vec(), Vec::new()]]);
 }
+
+#[test]
+fn builtins_and_diagnostics_route_through_active_redirections() {
+    let out = run_with("whatis x >/tmp/out", Flags::default(), |_, store| {
+        store.set(b"x", vec![b"1".to_vec()]);
+    });
+    assert!(out.stdout().is_empty(), "raw fd 1 was bypassed: {:?}", out.stdout());
+    assert_eq!(out.log().writes, vec![(Fd(3), b"x=1\n".to_vec())]);
+
+    let out = run("whatis nope >out >[2=1]");
+    assert!(out.stderr().is_empty());
+    assert_eq!(out.log().writes, vec![(Fd(3), b"nope: not found\n".to_vec())]);
+
+    let out = run("whatis nope >[2=1] >out");
+    assert!(out.stderr().is_empty());
+    assert_eq!(out.stdout(), b"nope: not found\n".to_vec());
+
+    let out = run("cd /nope >[2=]; whatis >[2=]");
+    assert!(out.log().writes.is_empty(), "closed fd 2 drops writes: {:?}", out.log().writes);
+}
+
+#[test]
+fn nested_dot_scripts_preserve_outer_heredoc_handles_and_distinct_files() {
+    let (_, log, store) = crate::harness::session(
+        Flags::default(),
+        |log, _| {
+            log.files.insert(
+                b"/tmp/outer".to_vec(),
+                b". /tmp/inner\n. /tmp/plain\ncat <<EOF\nouter\nEOF\n".to_vec(),
+            );
+            log.files.insert(b"/tmp/inner".to_vec(), b"cat <<END\ninner\nEND\n".to_vec());
+            log.files.insert(b"/tmp/plain".to_vec(), b"x=1\n".to_vec());
+        },
+        |interp| {
+            let lines = interp.parse_with_heres(b". /tmp/outer\n").expect("parses");
+            interp.run_lines(&lines);
+        },
+    );
+    let log = log.borrow();
+    assert_eq!(
+        store.get(b"status").into_iter().next().unwrap_or_default(),
+        Vec::<u8>::new(),
+        "stderr: {:?}",
+        String::from_utf8_lossy(&log.stderr())
+    );
+    assert_eq!(
+        log.creates,
+        vec![
+            (b"/tmp/here03e8.0000".to_vec(), 0o666),
+            (b"/tmp/here03e8.0001".to_vec(), 0o666),
+        ],
+        "nested parse_with_heres allocates distinct serials"
+    );
+    assert_eq!(log.forks.len(), 2, "both cat commands ran with their own heredoc");
+}

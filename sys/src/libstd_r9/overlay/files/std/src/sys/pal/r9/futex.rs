@@ -68,47 +68,53 @@ static NEXT_TAG: AtomicUsize = AtomicUsize::new(1);
 /// The waiters of every futex, under the one lock.
 static TABLE: Locked<Table> = Locked::new(Table::new());
 
-/// Queue a waiter for `addr` and answer its tag.  The node is made here,
-/// outside the lock; so is an entry the chain lacks, linked only if it
-/// lacks it still — and an entry seen there a moment ago that has gone
-/// since sends the waiter round again.
-fn queue(addr: usize, park: Park) -> usize {
+/// Queue a waiter for `futex` if it still holds `expected`, checked under
+/// `TABLE`'s lock so a concurrent `futex_wake` cannot miss the waiter on
+/// weakly ordered architectures.
+fn queue_if_eq(futex: &Atomic<u32>, expected: u32, park: Park) -> Option<usize> {
+    enum Outcome {
+        Queued,
+        Changed(Box<Waiter>, Option<Box<Entry>>),
+        Retry(Box<Waiter>),
+    }
+
+    let addr = from_ref(futex).addr();
+    if futex.load(Relaxed) != expected {
+        return None;
+    }
     let tag = NEXT_TAG.fetch_add(1, Relaxed);
     let mut waiter = Waiter::new(tag, park);
     loop {
-        if !TABLE.lock(|table| table.has(addr)) {
-            let spare = Entry::new(addr);
-            drop(TABLE.lock(|table| table.queue(addr, waiter, Some(spare))));
-            return tag;
-        }
-        match TABLE.lock(|table| table.queue(addr, waiter, None)) {
-            Ok(()) => return tag,
-            Err(back) => waiter = back,
+        let spare = if TABLE.lock(|table| table.has(addr)) {
+            None
+        } else {
+            Some(Entry::new(addr))
+        };
+        match TABLE.lock(|table| {
+            if futex.load(Relaxed) != expected {
+                return Outcome::Changed(waiter, spare);
+            }
+            match table.queue(addr, waiter, spare) {
+                Ok(()) => Outcome::Queued,
+                Err(back) => Outcome::Retry(back),
+            }
+        }) {
+            Outcome::Queued => return Some(tag),
+            Outcome::Changed(waiter, spare) => {
+                drop((waiter, spare));
+                return None;
+            }
+            Outcome::Retry(back) => waiter = back,
         }
     }
 }
 
-/// May the waiter `tag` leave without its park?  When nobody picked it:
-/// its node goes, and it may.  A picked waiter has a waker on its tag or
-/// its note on the way, and keeps its appointment.
-fn leave(addr: usize, tag: usize) -> bool {
-    TABLE.lock(|table| match table.state(addr, tag) {
-        Some((false, _)) => {
-            drop(table.take(addr, tag));
-            true
-        }
-        _ => false,
-    })
-}
-
-/// Queue a waiter, take the look that must follow the queueing, and park
-/// in rendezvous unless the futex changed under a waker nobody is.
+/// Queue a waiter if `futex == expected` and park in rendezvous.
 fn wait_rendezvous(futex: &Atomic<u32>, expected: u32) -> bool {
     let addr = from_ref(futex).addr();
-    let tag = queue(addr, Park::Rendezvous);
-    if futex.load(Relaxed) != expected && leave(addr, tag) {
+    let Some(tag) = queue_if_eq(futex, expected, Park::Rendezvous) else {
         return true;
-    }
+    };
     let _ = raw::rendezvous(tag, WAITING);
     drop(TABLE.lock(|table| table.take(addr, tag)));
     true
@@ -182,10 +188,10 @@ fn wait_note(futex: &Atomic<u32>, expected: u32, timeout: Duration) -> bool {
     let addr = from_ref(futex).addr();
     // The handler goes in before the node a waker reads the pid from.
     let _ = raw::notify();
-    let tag = queue(addr, Park::Note { pid: os::getpid(), posted: false });
-    if futex.load(Relaxed) != expected && leave(addr, tag) {
+    let Some(tag) = queue_if_eq(futex, expected, Park::Note { pid: os::getpid(), posted: false })
+    else {
         return true;
-    }
+    };
     // `sleep(2)` takes an int of milliseconds; a longer wait is the
     // longest it takes.
     let ms = timeout.as_millis().min(i32::MAX as u128) as u32;

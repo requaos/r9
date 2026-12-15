@@ -492,6 +492,9 @@ fn step<H: Handler>(
                 Ok((qid, iounit)) => {
                     fid.omode = mode as i8;
                     fid.qid = qid;
+                    if qid.is_dir() {
+                        fid.diroffset = 0;
+                    }
                     Msg::Rcreate { tag, qid, iounit }
                 }
                 Err(words) => refusal(&words),
@@ -524,7 +527,7 @@ fn step<H: Handler>(
                 Ok(n) if n <= room => {
                     let is_dir = fid.qid.is_dir();
                     if is_dir {
-                        fid.diroffset += n as i64;
+                        fid.diroffset = offset.saturating_add(n as i64);
                     }
                     buf.truncate(n);
                     Msg::Rread { tag, data: buf }
@@ -1784,6 +1787,32 @@ mod tests {
     /// in tests/donor.txt — this Sample server, a line each: the profile,
     /// the fids handed over, the client's bytes, the answers, and how the
     /// conversation ends here, which is an error wherever the donor died.
+    #[test]
+    fn rewinding_a_directory_resets_diroffset_to_the_new_read() {
+        let requests = vec![
+            attach(0, 1),
+            Msg::Topen { tag: 2, fid: 0, mode: OREAD },
+            Msg::Tread { tag: 3, fid: 0, offset: 0, count: 10 },
+            Msg::Tread { tag: 4, fid: 0, offset: 10, count: 10 },
+            // Rewind to 0: diroffset must become 10, not 30.
+            Msg::Tread { tag: 5, fid: 0, offset: 0, count: 10 },
+            Msg::Tread { tag: 6, fid: 0, offset: 30, count: 10 },
+            Msg::Tread { tag: 7, fid: 0, offset: 10, count: 10 },
+        ];
+        assert_eq!(
+            answers(&requests),
+            vec![
+                Msg::Rattach { tag: 1, qid: root() },
+                Msg::Ropen { tag: 2, qid: root(), iounit: 7 },
+                Msg::Rread { tag: 3, data: bytes(0..10) },
+                Msg::Rread { tag: 4, data: bytes(10..20) },
+                Msg::Rread { tag: 5, data: bytes(0..10) },
+                error(6, "bad offset"),
+                Msg::Rread { tag: 7, data: bytes(10..20) },
+            ]
+        );
+    }
+
     #[test]
     fn the_donors_answers_to_the_scripted_conversations() {
         let mut lines = 0;

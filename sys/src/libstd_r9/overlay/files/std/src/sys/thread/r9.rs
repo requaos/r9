@@ -129,11 +129,11 @@ pub fn yield_now() {
 }
 
 pub fn sleep(dur: Duration) {
-    // The kernel's sleep takes an int of milliseconds: a longer wait is
-    // pieces of it.
-    let mut ms = dur.as_millis();
+    // The kernel's sleep takes a signed 32-bit int of milliseconds (<= 0 yields);
+    // cap each piece at i32::MAX and round sub-millisecond remainders up.
+    let mut ms = dur.as_millis() + u128::from(dur.subsec_nanos() % 1_000_000 != 0);
     while ms > 0 {
-        let piece = ms.min(u32::MAX as u128) as u32;
+        let piece = ms.min(i32::MAX as u128) as u32;
         rt::sleep_ms(piece);
         ms -= piece as u128;
     }

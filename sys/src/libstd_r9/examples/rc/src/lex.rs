@@ -636,14 +636,24 @@ impl<S: Source, H: Hooks> Lexer<S, H> {
             }
             _ => unreachable!("the caller passes |, < or >"),
         }
+        let orig_rtype = rtype;
         if self.nextis('[')? {
             let mut c = self.advance()?;
             if !c.is_some_and(|c| c.is_ascii_digit()) {
                 return Err(LexError::Redirection { pipe });
             }
+            let mut overflow = false;
             fd0 = 0;
             loop {
-                fd0 = fd0.wrapping_mul(10).wrapping_add(c.unwrap() as u32 - u32::from('0'));
+                let digit = c.unwrap() as u32 - u32::from('0');
+                match fd0
+                    .checked_mul(10)
+                    .and_then(|n| n.checked_add(digit))
+                    .filter(|&n| n <= i32::MAX as u32)
+                {
+                    Some(next) => fd0 = next,
+                    None => overflow = true,
+                }
                 c = self.advance()?;
                 if !c.is_some_and(|c| c.is_ascii_digit()) {
                     break;
@@ -659,7 +669,15 @@ impl<S: Source, H: Hooks> Lexer<S, H> {
                     fd1 = fd0;
                     fd0 = 0;
                     loop {
-                        fd0 = fd0.wrapping_mul(10).wrapping_add(c.unwrap() as u32 - u32::from('0'));
+                        let digit = c.unwrap() as u32 - u32::from('0');
+                        match fd0
+                            .checked_mul(10)
+                            .and_then(|n| n.checked_add(digit))
+                            .filter(|&n| n <= i32::MAX as u32)
+                        {
+                            Some(next) => fd0 = next,
+                            None => overflow = true,
+                        }
                         c = self.advance()?;
                         if !c.is_some_and(|c| c.is_ascii_digit()) {
                             break;
@@ -672,7 +690,10 @@ impl<S: Source, H: Hooks> Lexer<S, H> {
                     rtype = Rtype::Close;
                 }
             }
-            if c != Some(']') || (dup && matches!(rtype, Rtype::Here | Rtype::Append)) {
+            if c != Some(']')
+                || overflow
+                || (dup && matches!(orig_rtype, Rtype::Here | Rtype::Append))
+            {
                 return Err(LexError::Redirection { pipe });
             }
         }
@@ -1405,5 +1426,34 @@ mod tests {
             rows += 1;
         }
         assert!(rows >= 30, "the table is not empty ({rows} rows)");
+    }
+
+    #[test]
+    fn append_and_here_reject_dup_or_close_decorations_and_overflowing_fds_fail() {
+        for bad in [
+            &b">>[2=1]"[..],
+            b">>[2=]",
+            b"<<[2=1]",
+            b"<<[2=]",
+            b">[4294967295]",
+            b">[4294967296]",
+            b">[2147483648]",
+            b">[1=4294967295]",
+        ] {
+            let got = lex(bad);
+            assert!(
+                matches!(got, Err(LexError::Redirection { pipe: false })),
+                "expected redirection error for {:?}, got {got:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        for bad_pipe in [&b"|[2147483648]"[..], b"|[1=4294967295]"] {
+            let got = lex(bad_pipe);
+            assert!(
+                matches!(got, Err(LexError::Redirection { pipe: true })),
+                "expected pipe error for {:?}, got {got:?}",
+                String::from_utf8_lossy(bad_pipe)
+            );
+        }
     }
 }

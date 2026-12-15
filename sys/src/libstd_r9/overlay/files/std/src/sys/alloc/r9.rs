@@ -95,7 +95,7 @@ fn init_break() {
 /// back as `(address, length)`; dlmalloc is told the length it got.
 fn grow(size: usize) -> (*mut u8, usize) {
     let base = BREAK.load(Acquire);
-    match base.checked_add(size).map(|b| (b + 0xfff) & !0xfff) {
+    match base.checked_add(size).and_then(|b| b.checked_add(0xfff)).map(|b| b & !0xfff) {
         // SAFETY: the allocator holds the lock, so `base` is the break;
         // the new one is above it and page-aligned, as `brk` requires.
         Some(top) if unsafe { raw::brk(top) } == 0 => {
@@ -663,11 +663,12 @@ unsafe impl GlobalAlloc for System {
             if let Some((start, _)) = taken {
                 let new = at(start);
                 let _lock = lock();
-                // SAFETY: `new` is the buffer just taken, `bytes` long, and
-                // `ptr` the caller's live block on the heap of
-                // `layout.size()` bytes.
+                // SAFETY: `new` is the buffer just taken, `bytes >= new_size`
+                // long, and `ptr` the caller's live block on the heap of
+                // `layout.size()` bytes; `min(layout.size(), new_size)` fits
+                // in both.
                 unsafe {
-                    ptr::copy_nonoverlapping(ptr, new, layout.size());
+                    ptr::copy_nonoverlapping(ptr, new, layout.size().min(new_size));
                     DLMALLOC.free(ptr, layout.size(), layout.align());
                 }
                 return new;

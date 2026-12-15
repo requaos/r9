@@ -110,6 +110,7 @@ pub struct Here<'a, F: HereFiles> {
     files: F,
     pid: u32,
     serial: u32,
+    handle_base: usize,
     documents: Vec<Document>,
     collected: usize,
 }
@@ -118,7 +119,24 @@ impl<'a, F: HereFiles> Here<'a, F> {
     /// A sink naming files for `pid` and reading substitutions from
     /// `env`.
     pub fn new(pid: u32, env: &'a dyn Env, files: F) -> Self {
-        Self { env, files, pid, serial: 0, documents: Vec::new(), collected: 0 }
+        Self::with_base(pid, 0, 0, env, files)
+    }
+
+    /// A sink continuing from `serial` and `handle_base`, so nested
+    /// parses do not reuse an outer script's file names or handles.
+    pub fn with_base(
+        pid: u32,
+        serial: u32,
+        handle_base: usize,
+        env: &'a dyn Env,
+        files: F,
+    ) -> Self {
+        Self { env, files, pid, serial, handle_base, documents: Vec::new(), collected: 0 }
+    }
+
+    /// The next serial after the reservations made so far.
+    pub fn next_serial(&self) -> u32 {
+        self.serial
     }
 
     /// The injected file system, for a test or the shell that owns it.
@@ -128,7 +146,10 @@ impl<'a, F: HereFiles> Here<'a, F> {
 
     /// The file a handle names, once reserved.
     pub fn name(&self, handle: usize) -> Option<&[u8]> {
-        self.documents.get(handle).map(|document| document.name.as_slice())
+        handle
+            .checked_sub(self.handle_base)
+            .and_then(|index| self.documents.get(index))
+            .map(|document| document.name.as_slice())
     }
 
     /// The files reserved so far, by handle: what the interpreter opens
@@ -184,7 +205,7 @@ impl<F: HereFiles> HereSink for Here<'_, F> {
         let name =
             format!("/tmp/here{:04x}.{:04x}", self.pid & 0xffff, serial & 0xffff).into_bytes();
         self.documents.push(Document { tag, quoted, name });
-        self.documents.len() - 1
+        self.handle_base + self.documents.len() - 1
     }
 
     /// `readhere` (`here.c:50-93`): fill every reservation made since the

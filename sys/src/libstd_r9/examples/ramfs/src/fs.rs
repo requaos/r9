@@ -25,11 +25,14 @@ const EEXCL: &str = "exclusive use file already open";
 const ENAME: &str = "illegal name";
 const ENOTEMPTY: &str = "directory not empty";
 
-/// What a fid carries: its node and whether it holds one of the node's
-/// open counts.
+/// What a fid carries: its node, whether it has been opened, and whether it
+/// holds one of the node's open counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Aux {
     pub node: u32,
+    /// Opened by `Topen` or `Tcreate`; guards against `lib9p`'s `omode == -1`
+    /// (`(-1 & 3) == OEXEC`) letting an unopened fid into `read`.
+    pub open: bool,
     /// Counted in the node's `open`; directories opened for reading are
     /// not, as the donor does not count them.
     pub counted: bool,
@@ -240,7 +243,7 @@ impl RamFs {
             muid,
             data: Vec::new(),
             children: Vec::new(),
-            open: 1,
+            open: if mode & DMDIR != 0 { 0 } else { 1 },
         }));
         self.node_mut(parent)?.children.push(id);
         self.node_mut(parent)?.mtime = time;
@@ -248,7 +251,7 @@ impl RamFs {
     }
 
     fn write_node(&mut self, id: u32, offset: i64, data: &[u8]) -> Result<u32> {
-        let offset = offset.max(0) as u64;
+        let offset = u64::try_from(offset).map_err(|_| "bad offset".to_string())?;
         let append = self.node(id)?.mode & r9_9p::DMAPPEND != 0;
         let node = self.node_mut(id)?;
         if node.mode & DMDIR != 0 {
@@ -327,12 +330,18 @@ impl RamFs {
         if id == 0 && stat.name.first().is_some_and(|&b| b != 0) {
             return Err(EPERM.to_string());
         }
-        // Length: write permission on the file.
+        // Length: write permission on the file, bounded to MAX_FILE; refused on directories.
         if stat.length != -1 {
+            let node = self.node(id)?;
+            if node.mode & DMDIR != 0 {
+                return Err(EPERM.to_string());
+            }
             if stat.length < 0 {
                 return Err("bad length".into());
             }
-            let node = self.node(id)?;
+            if (stat.length as u64) > MAX_FILE {
+                return Err("write too big".into());
+            }
             if stat.length != node.data.len() as i64 && !perm(&fid.uid, node, 2) {
                 return Err(EPERM.to_string());
             }
@@ -425,7 +434,7 @@ impl Handler for RamFs {
                 root.muid.clone_from(&user);
             }
         }
-        fid.aux = Some(Aux { node: 0, counted: false, rclose: false });
+        fid.aux = Some(Aux { node: 0, open: false, counted: false, rclose: false });
         if self.debug {
             eprintln!("ramfs: attach uid {}", String::from_utf8_lossy(&user));
         }
@@ -458,8 +467,11 @@ impl Handler for RamFs {
     }
 
     fn open(&mut self, fid: &mut Fid<Aux>, mode: u8) -> Result<(Qid, u32)> {
-        if fid.is_open() {
+        if fid.is_open() || fid.aux.is_some_and(|aux| aux.open) {
             return Err(EISOPEN.to_string());
+        }
+        if mode & !(3 | OTRUNC | r9_9p::OCEXEC | ORCLOSE) != 0 {
+            return Err(EPERM.to_string());
         }
         let id = Self::id_of(fid)?;
         let (is_dir, excl, append, node_qid) = {
@@ -475,8 +487,11 @@ impl Handler for RamFs {
             return Err(EEXCL.to_string());
         }
         if is_dir {
-            if mode != OREAD {
+            if mode != OREAD || !perm(&fid.uid, self.node(id)?, 4) {
                 return Err(EPERM.to_string());
+            }
+            if let Some(aux) = fid.aux.as_mut() {
+                aux.open = true;
             }
             return Ok((node_qid, 0));
         }
@@ -511,6 +526,7 @@ impl Handler for RamFs {
         self.node_mut(id)?.open += 1;
         let qid = self.node(id)?.qid;
         if let Some(aux) = fid.aux.as_mut() {
+            aux.open = true;
             aux.counted = true;
             aux.rclose = rclose;
         }
@@ -527,23 +543,28 @@ impl Handler for RamFs {
         perm_bits: u32,
         mode: u8,
     ) -> Result<(Qid, u32)> {
+        if fid.is_open() || fid.aux.is_some_and(|aux| aux.open) {
+            return Err(EISOPEN.to_string());
+        }
+        if mode & !(3 | OTRUNC | r9_9p::OCEXEC | ORCLOSE) != 0 {
+            return Err(EPERM.to_string());
+        }
+        let is_dir = perm_bits & DMDIR != 0;
+        if is_dir && mode != OREAD {
+            return Err(EPERM.to_string());
+        }
         let parent = Self::id_of(fid)?;
         let id = self.create_node(parent, name, perm_bits, &fid.uid)?;
-        // The create opens the new file, as the donor's does.
-        {
+        if !is_dir {
             let node = self.node_mut(id)?;
             node.open = node.open.max(1);
-        }
-        if mode & ORCLOSE != 0 {
-            // The parent's write permission was checked by create_node.
-            if let Some(aux) = fid.aux.as_mut() {
-                aux.rclose = true;
-            }
         }
         let qid = self.node(id)?.qid;
         if let Some(aux) = fid.aux.as_mut() {
             aux.node = id;
-            aux.counted = true;
+            aux.open = true;
+            aux.counted = !is_dir;
+            aux.rclose = !is_dir && (mode & ORCLOSE != 0);
         }
         if self.debug {
             eprintln!("ramfs: create {}", String::from_utf8_lossy(name));
@@ -552,11 +573,17 @@ impl Handler for RamFs {
     }
 
     fn read(&mut self, fid: &mut Fid<Aux>, offset: i64, buf: &mut [u8]) -> Result<usize> {
+        if !fid.aux.is_some_and(|aux| aux.open) {
+            return Err("file not open".into());
+        }
         let id = Self::id_of(fid)?;
         self.read_node(id, offset, buf)
     }
 
     fn write(&mut self, fid: &mut Fid<Aux>, offset: i64, data: &[u8]) -> Result<u32> {
+        if !fid.aux.is_some_and(|aux| aux.open) {
+            return Err("file not open".into());
+        }
         let id = Self::id_of(fid)?;
         self.write_node(id, offset, data)
     }
@@ -615,7 +642,7 @@ mod tests {
     fn at(node: u32, user: &[u8]) -> Fid<Aux> {
         let mut fid = Fid::new(node + 100);
         fid.uid = user.to_vec();
-        fid.aux = Some(Aux { node, counted: false, rclose: false });
+        fid.aux = Some(Aux { node, open: false, counted: false, rclose: false });
         fid
     }
 
@@ -632,7 +659,7 @@ mod tests {
     #[test]
     fn a_new_tree_is_a_root_directory_of_its_attacher() {
         let (mut fs, fid) = attached(b"glenda");
-        assert_eq!(fid.aux, Some(Aux { node: 0, counted: false, rclose: false }));
+        assert_eq!(fid.aux, Some(Aux { node: 0, open: false, counted: false, rclose: false }));
         let stat = fs.stat(&fid).unwrap();
         assert_eq!(stat.name, b".");
         assert_eq!(stat.mode, DMDIR | 0o775);
@@ -656,6 +683,7 @@ mod tests {
         assert_eq!(fs.stat(&file).unwrap().length, 11);
         assert_eq!(fs.read(&mut file, 11, &mut buf).unwrap(), 0);
         assert_eq!(fs.read(&mut file, 100, &mut buf).unwrap(), 0);
+        assert_eq!(fs.write(&mut file, -1, b"x").unwrap_err(), "bad offset");
     }
 
     #[test]
@@ -682,8 +710,9 @@ mod tests {
         let (mut fs, _root) = attached(b"glenda");
         let mut file = make_child(&mut fs, 0, b"f", 0o666, OWRITE);
         fs.write(&mut file, 0, b"bytes").unwrap();
-        file.omode = -1;
         let before = fs.stat(&file).unwrap().qid.vers;
+        fs.clunked(file);
+        let mut file = at(1, b"glenda");
         fs.open(&mut file, OWRITE | OTRUNC).unwrap();
         assert_eq!(fs.stat(&file).unwrap().length, 0);
         assert_ne!(fs.stat(&file).unwrap().qid.vers, before);

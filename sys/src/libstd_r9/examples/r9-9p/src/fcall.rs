@@ -304,7 +304,10 @@ impl<'a> Target<'a> {
     pub(crate) fn room(&mut self, n: usize) -> bool {
         let Self::Write { out, p } = self else {
             if let Self::Count(size) = self {
-                *size += n;
+                let Some(end) = size.checked_add(n) else {
+                    return false;
+                };
+                *size = end;
             }
             return true;
         };
@@ -475,9 +478,10 @@ impl Msg {
     pub fn decode(buf: &[u8]) -> Option<(Msg, usize)> {
         let mut c = Cursor { buf, p: 0 };
         let size = c.u32()? as usize;
-        if size < HEADER_LEN {
+        if size < HEADER_LEN || size > buf.len() {
             return None;
         }
+        c.buf = &buf[..size];
         let number = c.u8()?;
         let tag = c.u16()?;
         let msg = match Type::from_u8(number)? {

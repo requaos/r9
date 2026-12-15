@@ -636,6 +636,8 @@ impl File {
         named(path, &|name| {
             let fd = if opts.create_new {
                 cvt(raw::create(name, mode | raw::OEXCL, opts.perm as usize))?
+            } else if opts.truncate && !opts.create {
+                cvt(raw::open(name, mode | raw::OTRUNC))?
             } else if opts.truncate {
                 // The kernel's create: a name that is there is opened emptied, one that is not is made.
                 cvt(raw::create(name, mode, opts.perm as usize))?

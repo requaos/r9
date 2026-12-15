@@ -19,7 +19,7 @@ use crate::io;
 use crate::mem::ManuallyDrop;
 use crate::os::fd::{BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use crate::ptr::{self, null_mut};
-use crate::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+use crate::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use crate::sync::atomic::{AtomicU32, AtomicUsize};
 use crate::thread::ThreadInit;
 use crate::vec::Vec;
@@ -322,7 +322,7 @@ pub(crate) fn spawn(
     // not write `pid` — it reads it once, at its last step, where it may
     // still find `0`, a thread that out-ran its own fork's return; its
     // leave is then its joiner's, or its handle's.
-    unsafe { (*packet).pid.store(pid, Relaxed) };
+    unsafe { (*packet).pid.store(pid, Release) };
     Ok(JoinPacket(packet))
 }
 
@@ -365,11 +365,15 @@ impl JoinPacket {
         // last that read it, and `pid` is read first.
         unsafe {
             key::destroy_tls();
-            let pid = (*this.0).pid.load(Relaxed);
-            match (*this.0).state.swap(DONE, AcqRel) {
-                DETACHED => Packet::free(this.0),
-                _ => {}
-            }
+            let pid = (*this.0).pid.load(Acquire);
+            let pid = match (*this.0).state.swap(DONE, AcqRel) {
+                DETACHED => {
+                    let pid = (*this.0).pid.load(Acquire);
+                    Packet::free(this.0);
+                    pid
+                }
+                _ => pid,
+            };
             // Out of the family: no exit will end this thread now.
             family::leave(pid);
             raw::exits(b"");

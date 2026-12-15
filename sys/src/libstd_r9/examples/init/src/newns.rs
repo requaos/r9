@@ -101,7 +101,7 @@ fn load_file<O: NamespaceOps>(ops: &mut O, path: &str, depth: usize) -> Result<(
 }
 
 /// A line into raw arguments: space, tab and carriage return separate,
-/// single quotes group and are kept for [`expand`] and [`unquote`].
+/// single quotes group and are kept for [`expand`].
 fn split_args(line: &str) -> Result<Vec<String>, String> {
     let mut arguments = Vec::new();
     let mut current = String::new();
@@ -142,32 +142,44 @@ fn split_args(line: &str) -> Result<Vec<String>, String> {
     Ok(arguments)
 }
 
-/// `$name` outside single quotes, as the donor's `expandarg`: the name
-/// runs to one of `/ . ! ' $` and an unknown name is empty.  The whole
-/// argument is at most [`MAX_ARG`] bytes.
+/// `$name` outside single quotes and Plan 9 unquoting in one pass, as the
+/// donor's `expandarg` + `unquote`: the name runs to one of `/ . ! ' $`, an
+/// unknown name is empty, expanded bytes stand literally, and a doubled quote
+/// inside single quotes emits one quote.  The whole argument is at most
+/// [`MAX_ARG`] bytes.
 fn expand<O: NamespaceOps>(ops: &mut O, argument: &str) -> Result<String, String> {
     let mut out = String::new();
     let mut rest = argument;
     let mut in_quote = false;
-    loop {
+    while !rest.is_empty() {
+        if in_quote {
+            let Some(index) = rest.find('\'') else {
+                out.push_str(rest);
+                break;
+            };
+            out.push_str(&rest[..index]);
+            let after = &rest[index + 1..];
+            if let Some(after_second) = after.strip_prefix('\'') {
+                out.push('\'');
+                rest = after_second;
+            } else {
+                in_quote = false;
+                rest = after;
+            }
+            continue;
+        }
         let Some((index, character)) = rest.char_indices().find(|&(_, c)| c == '\'' || c == '$')
         else {
             out.push_str(rest);
             break;
         };
-        if character == '\'' {
-            out.push_str(&rest[..=index]);
-            rest = &rest[index + 1..];
-            in_quote = !in_quote;
-            continue;
-        }
-        if in_quote {
-            out.push_str(&rest[..=index]);
-            rest = &rest[index + 1..];
-            continue;
-        }
         out.push_str(&rest[..index]);
         let after = &rest[index + 1..];
+        if character == '\'' {
+            in_quote = true;
+            rest = after;
+            continue;
+        }
         let end = after
             .find(['/', '.', '!', '\'', '$'])
             .unwrap_or(after.len());
@@ -184,22 +196,7 @@ fn expand<O: NamespaceOps>(ops: &mut O, argument: &str) -> Result<String, String
     if out.len() >= MAX_ARG {
         return Err(format!("argument longer than {MAX_ARG} bytes"));
     }
-    Ok(unquote(&out))
-}
-
-/// The donor's `unquote`: quotes go; a doubled quote is one quote.
-fn unquote(text: &str) -> String {
-    let mut out = String::new();
-    let mut characters = text.chars().peekable();
-    while let Some(character) = characters.next() {
-        if character != '\'' {
-            out.push(character);
-        } else if characters.peek() == Some(&'\'') {
-            out.push('\'');
-            characters.next();
-        }
-    }
-    out
+    Ok(out)
 }
 
 /// One parsed line: its command, its flags, its operands.
@@ -567,5 +564,27 @@ mod tests {
         let long = "x".repeat(MAX_ARG);
         assert!(expand(&mut mock, &long).is_err());
         assert!(expand(&mut mock, &"x".repeat(MAX_ARG - 1)).is_ok());
+    }
+
+    #[test]
+    fn empty_and_escaped_quotes_and_quoted_env_values_preserve_plan9_rules() {
+        let mut mock = Mock::with(&[(
+            "/lib/namespace",
+            "mount /srv/x /n/x ''\n\
+             bind '''' ''/t\n\
+             cd /usr/$user\n",
+        )]);
+        mock.env.insert("user".into(), "o'neil".into());
+        add(&mut mock, "/lib/namespace").unwrap();
+        assert_eq!(
+            mock.log,
+            vec![
+                "mount repl /srv/x /n/x ",
+                "bind repl ' /t",
+                "cd /usr/o'neil",
+            ]
+        );
+        let quoted_near_limit = format!("'{}'", "x".repeat(MAX_ARG - 1));
+        assert_eq!(expand(&mut mock, &quoted_near_limit).unwrap().len(), MAX_ARG - 1);
     }
 }
