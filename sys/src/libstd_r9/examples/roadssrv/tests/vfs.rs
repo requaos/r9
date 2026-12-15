@@ -653,3 +653,102 @@ fn directory_stats_describe_the_road_tree() {
     let (root_stat, _) = Stat::decode(&root).unwrap();
     assert!(root_stat.mode & 0x8000_0000 != 0, "root is a directory");
 }
+
+#[test]
+fn frost_propose_requires_operator_rejects_dup_serial_and_lists_hex_req_id() {
+    let (mut vfs, _, _) = threshold_vfs();
+
+    // 1. Anonymous caller cannot propose a FROST ceremony.
+    let replies = converse(
+        &mut vfs,
+        &[
+            version(0),
+            attach(1, 0, b"none"),
+            walk(2, 0, 1, &[b"frost", b"propose"]),
+            open(3, 1, OWRITE),
+            write(4, 1, &propose_payload(9101, 6101)),
+        ],
+    );
+    assert!(
+        replies.iter().any(|r| matches!(r, Msg::Rerror { tag: 4, .. })),
+        "anonymous frost/propose must fail closed: {replies:?}"
+    );
+    assert!(vfs.proposal_ids().is_empty());
+
+    // 2. Bound operator can propose; second proposal reusing same serial is refused.
+    let replies = converse(
+        &mut vfs,
+        &[
+            version(0),
+            attach(1, 0, b"roads:9001"),
+            walk(2, 0, 1, &[b"frost", b"propose"]),
+            open(3, 1, OWRITE),
+            write(4, 1, &propose_payload(9101, 6101)),
+            write(5, 1, &propose_payload(9101, 6102)),
+        ],
+    );
+    assert!(matches!(replies[4], Msg::Rwrite { tag: 4, .. }));
+    assert!(
+        replies.iter().any(|r| matches!(r, Msg::Rerror { tag: 5, .. })),
+        "duplicate pending serial proposal must be refused"
+    );
+
+    // 3. Listing frost/pending reports the walk-able hex req_id.
+    let req_hex = hex(&vfs.proposal_ids()[0]);
+    let replies = converse(
+        &mut vfs,
+        &[
+            version(0),
+            attach(1, 0, b"roads:9001"),
+            walk(2, 0, 1, &[b"frost", b"pending"]),
+            open(3, 1, OREAD),
+            read(4, 1, 4096),
+        ],
+    );
+    let listing = reply_data(&replies, 4);
+    let (entry, _) = Stat::decode(&listing).expect("pending stat");
+    assert_eq!(String::from_utf8(entry.name).unwrap(), req_hex);
+}
+
+#[test]
+fn claim_rejects_zero_x25519_without_burning_ticket_and_open_rejects_oexec_otrunc() {
+    let (mut vfs, _) = single_vfs(600_000);
+
+    // Build a validly MAC'd claim with all-zero X25519 pubkey.
+    let mut zero_claim = [0u8; 80];
+    zero_claim[0..16].copy_from_slice(&TICKET);
+    zero_claim[48..64].copy_from_slice(&[0x12u8; 16]);
+    let mac = blake3_keyed(&TICKET_SECRET, &zero_claim[0..64]);
+    zero_claim[64..80].copy_from_slice(&mac[0..16]);
+
+    let replies = converse(
+        &mut vfs,
+        &[
+            version(0),
+            attach(1, 0, b"roads:500"),
+            walk(2, 0, 1, &[b"claim"]),
+            open(3, 1, ORDWR),
+            write(4, 1, &zero_claim),
+            walk(5, 0, 2, &[b"crl"]),
+            open(6, 2, OREAD | r9_9p::OTRUNC),
+            open(7, 2, r9_9p::OEXEC),
+        ],
+    );
+    assert!(
+        replies.iter().any(|r| matches!(r, Msg::Rerror { tag: 4, .. })),
+        "all-zero X25519 key in claim must be refused"
+    );
+    assert_eq!(
+        vfs.registry().ticket_count(),
+        1,
+        "rejected zero-key claim must not burn the invite ticket"
+    );
+    assert!(
+        replies.iter().any(|r| matches!(r, Msg::Rerror { tag: 6, .. })),
+        "opening read-only crl with OTRUNC must be refused"
+    );
+    assert!(
+        replies.iter().any(|r| matches!(r, Msg::Rerror { tag: 7, .. })),
+        "opening crl with OEXEC must be refused"
+    );
+}

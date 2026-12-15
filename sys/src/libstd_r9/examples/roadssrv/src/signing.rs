@@ -295,10 +295,13 @@ impl ThresholdSigner {
         let mut operators_by_uid = BTreeMap::new();
         let mut ids = BTreeSet::new();
         for (uid, binding) in operators {
-            if uid == 0 || uid == r9_rbac::ANON_UID || !ids.insert(binding.operator_id) {
+            if uid == 0
+                || uid == r9_rbac::ANON_UID
+                || !ids.insert(binding.operator_id)
+                || operators_by_uid.insert(uid, binding).is_some()
+            {
                 return Err(SigningError::Frost(FrostError::DuplicateIdentifier));
             }
-            operators_by_uid.insert(uid, binding);
         }
         let expected = public.participant_ids();
         if ids != expected {
@@ -394,7 +397,13 @@ impl ThresholdSigner {
             consumed: false,
         };
         self.ceremonies.insert(req_id, ceremony);
-        Ok(self.status(req_id).expect("just inserted"))
+        Ok(CeremonyStatus {
+            phase: FrostPhase::AwaitingCommitments,
+            commitments: 0,
+            shares: 0,
+            threshold: self.public.threshold(),
+            culprit: None,
+        })
     }
 
     pub fn status(&self, req_id: [u8; 16]) -> Option<CeremonyStatus> {

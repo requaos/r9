@@ -527,3 +527,40 @@ fn ceremony_status_counts_the_two_rounds() {
 fn pop_window_constant_is_positive() {
     assert_eq!(DEFAULT_POP_WINDOW_MS, 15 * 60 * 1_000);
 }
+
+#[test]
+fn threshold_signer_refuses_duplicate_uid_and_frost_rejects_torsion_and_zero_id() {
+    use curve25519_dalek::edwards::CompressedEdwardsY;
+    use curve25519_dalek::traits::Identity;
+
+    // 1. Duplicate operator UID mapping to distinct operator IDs must be rejected.
+    let (_, public) = dealer(2, 2);
+    let dup_uid =
+        vec![(9001, OperatorBinding::new(1, "a.r9")), (9001, OperatorBinding::new(2, "b.r9"))];
+    assert!(matches!(
+        ThresholdSigner::new(1, DOMAIN, public.clone(), dup_uid),
+        Err(SigningError::Frost(FrostError::DuplicateIdentifier))
+    ));
+
+    // 2. Torsion-contaminated verifying share must be rejected by PublicKeyPackage::new.
+    // Standard 8-torsion point on Ed25519: compressed y=0 with sign bit 0 (order 4) or 0x00..00 (order 4).
+    let low_order = CompressedEdwardsY([0u8; 32]).decompress().expect("order-4 torsion point");
+    assert!(!low_order.is_torsion_free());
+    let mut bad_shares = public.verifying_shares.clone();
+    *bad_shares.get_mut(&1).unwrap() += low_order;
+    assert!(
+        PublicKeyPackage::new(2, 2, public.verifying_key, bad_shares).is_err(),
+        "torsion-contaminated verifying share must be refused"
+    );
+
+    // 3. SigningPackage::new must reject identifier 0 and identity commitments.
+    let bad_commit = roadssrv::NonceCommitment {
+        identifier: 0,
+        hiding: curve25519_dalek::edwards::EdwardsPoint::identity(),
+        binding: curve25519_dalek::edwards::EdwardsPoint::identity(),
+    };
+    assert!(
+        SigningPackage::new(vec![bad_commit], b"msg").is_err(),
+        "identifier 0 / identity commitment must be refused"
+    );
+}

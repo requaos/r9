@@ -69,22 +69,30 @@ impl SessionIdentity {
         };
         if let Some(rest) = text.strip_prefix("roads-master:") {
             let mut parts = rest.split(':');
-            let uid = parts.next().and_then(|part| part.parse().ok());
-            let serial = parts.next().and_then(|part| part.parse().ok());
-            if let (Some(uid), Some(serial)) = (uid, serial) {
+            let uid = parts.next().and_then(|part| part.parse::<u32>().ok());
+            let serial = parts.next().and_then(|part| part.parse::<u32>().ok());
+            if let (Some(uid), Some(serial)) = (uid, serial)
+                && parts.next().is_none()
+                && uid != 0
+                && uid != r9_rbac::ANON_UID
+                && serial != 0
+            {
                 return Self { uid, serial: Some(serial) };
             }
             return Self::default();
         }
         if let Some(rest) = text.strip_prefix("roads:") {
-            if let Ok(uid) = rest.parse() {
+            if let Ok(uid) = rest.parse::<u32>()
+                && uid != 0
+                && uid != r9_rbac::ANON_UID
+            {
                 return Self { uid, serial: None };
             }
             return Self::default();
         }
-        match text.parse() {
-            Ok(uid) => Self { uid, serial: None },
-            Err(_) => Self::default(),
+        match text.parse::<u32>() {
+            Ok(uid) if uid != 0 && uid != r9_rbac::ANON_UID => Self { uid, serial: None },
+            _ => Self::default(),
         }
     }
 }
@@ -350,7 +358,7 @@ impl RoadsVfs {
             }
             Node::FrostPending => (b"pending".to_vec(), DMDIR | 0o555, 0),
             Node::FrostPropose => (b"propose".to_vec(), 0o222, PROPOSE_LEN as i64),
-            Node::PendingReq(_) => (b"request".to_vec(), DMDIR | 0o555, 0),
+            Node::PendingReq(req_id) => (hex(req_id).into_bytes(), DMDIR | 0o555, 0),
             Node::PendingFile { file, .. } => {
                 let (name, mode, length) = match file {
                     PendingFile::Manifest => (b"manifest".to_vec(), 0o444, 0),
@@ -623,12 +631,20 @@ impl RoadsVfs {
         }
     }
 
-    fn propose(&mut self, data: &[u8], now_ms: u64) -> Result<[u8; 16]> {
+    fn propose(
+        &mut self,
+        data: &[u8],
+        session: SessionIdentity,
+        now_ms: u64,
+    ) -> Result<[u8; 16]> {
         if data.len() != PROPOSE_LEN {
             return Err(format!("proposal must be exactly {PROPOSE_LEN} bytes"));
         }
-        if self.authority.threshold().is_none() {
+        let Some(signer) = self.authority.threshold() else {
             return Err("frost proposals require threshold mode".into());
+        };
+        if signer.operator(session.uid).is_none() {
+            return Err(format!("principal {} is not a bound partner operator", session.uid));
         }
         let kind = match data[0] {
             1 => ProposalKind::UserCert,
@@ -639,11 +655,16 @@ impl RoadsVfs {
         if serial == 0 {
             return Err("proposal serial must be non-zero".into());
         }
-        if self.registry.record(serial).is_some() || self.crl.is_serial_revoked(serial) {
-            return Err(format!("serial {serial} is already issued or revoked"));
+        if self.registry.record(serial).is_some()
+            || self.crl.is_serial_revoked(serial)
+            || self.proposals.values().any(|p| p.unsigned.serial_id == serial)
+        {
+            return Err(format!("serial {serial} is already issued, pending, or revoked"));
         }
         let uid = u32::from_le_bytes([data[5], data[6], data[7], data[8]]);
-        let claims = u64::from_le_bytes(data[9..17].try_into().expect("eight bytes"));
+        let claims = u64::from_le_bytes([
+            data[9], data[10], data[11], data[12], data[13], data[14], data[15], data[16],
+        ]);
         let mut domain_hash = [0u8; 16];
         domain_hash.copy_from_slice(&data[17..33]);
         let mut pubkey = [0u8; 32];
@@ -723,6 +744,9 @@ impl RoadsVfs {
             .map_err(pop_to_string)?;
         let mut pairwise_pub = [0u8; 32];
         pairwise_pub.copy_from_slice(&data[4..36]);
+        if pairwise_pub == [0u8; 32] {
+            return Err("pairwise X25519 public key must be non-zero".into());
+        }
         let serial = self.registry.alloc_serial().map_err(pop_to_string)?;
         let unsigned = UnsignedRoadsCert::new_user(
             self.authority.ca_kid(),
@@ -756,9 +780,12 @@ impl RoadsVfs {
             return Err("threshold authority requires a co-signed proposal".into());
         }
         let claim = ClaimRequest::from_bytes(data).map_err(|error| error.to_string())?;
-        let ticket = self.registry.claim_authenticated(&claim, now_ms).map_err(pop_to_string)?;
         let mut applicant_pub = [0u8; 32];
         applicant_pub.copy_from_slice(&claim.claim_body[0..32]);
+        if applicant_pub == [0u8; 32] {
+            return Err("applicant X25519 public key must be non-zero".into());
+        }
+        let ticket = self.registry.claim_authenticated(&claim, now_ms).map_err(pop_to_string)?;
         let serial = self.registry.alloc_serial().map_err(pop_to_string)?;
         let unsigned = UnsignedRoadsCert::new_user(
             self.authority.ca_kid(),
@@ -965,6 +992,9 @@ impl Handler for RoadsVfs {
 
     fn open(&mut self, fid: &mut Fid<Aux>, mode: u8) -> Result<(Qid, u32)> {
         let node = fid.aux.as_ref().ok_or("unknown fid")?.node()?.clone();
+        if mode & r9_9p::OTRUNC != 0 || (mode & 3) == r9_9p::OEXEC {
+            return Err("permission denied".into());
+        }
         let wants_read = mode & 3 != OWRITE;
         let wants_write = mode & 3 == OWRITE || mode & 3 == ORDWR;
         let allowed = match &node {
@@ -1047,7 +1077,7 @@ impl Handler for RoadsVfs {
                 }
             }
             Node::FrostPropose => {
-                self.propose(data, now)?;
+                self.propose(data, session, now)?;
             }
             Node::PendingFile { req_id, file } => {
                 self.submit_pending_file(req_id, file, data, session, now)?;
