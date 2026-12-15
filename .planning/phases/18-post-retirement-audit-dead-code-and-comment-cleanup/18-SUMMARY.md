@@ -31,5 +31,5 @@
 ## Open Follow-Ups (Tracked in `.planning/WINDOWS.md`)
 
 - **#27** (`x86_64/src/kstack.rs:204`): host `Layout` alignment with `KSTACK_PAGES = 12` (48 KiB) vs. 32 KiB test expectation (requires `x86_64` host test verification).
-- **#28** (`sys/src/libstd_r9/examples/upas-tools/src/imap.rs:808`): `UID SEARCH` parses the UID set but `search_matches` ignores it.
-- **#29** (`sys/src/libstd_r9/examples/discover/src/lib.rs:1100`): reword CRL test comment to reflect `R9CR` parsing/pruning rather than signature verification.
+- **#28** (`sys/src/libstd_r9/examples/upas-tools/src/imap.rs:808`): **FIXED** in `8c748a77`.
+- **#29** (`sys/src/libstd_r9/examples/discover/src/lib.rs:1100`): **FIXED** in `38c8720b`.

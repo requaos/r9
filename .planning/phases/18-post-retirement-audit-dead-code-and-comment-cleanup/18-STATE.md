@@ -67,5 +67,5 @@
 
 Three non-blocking items surfaced during Wave 4 static review are tracked as open in `.planning/WINDOWS.md` (not altered during the comment-only pass):
 - **#27** (`x86_64/src/kstack.rs:204`): `KSTACK_PAGES = 12` (48 KiB) non-power-of-two host `Layout` alignment vs. 32 KiB expectation at line 246 (x86_64 host tests not run on Darwin arm64).
-- **#28** (`sys/src/libstd_r9/examples/upas-tools/src/imap.rs:808`): `SEARCH` parses UID set, but `search_matches` ignores it.
-- **#29** (`sys/src/libstd_r9/examples/discover/src/lib.rs:1100`): Reword CRL test comment (`test_mesh_roaring_crl` checks `R9CR` parsing and pruning, not signature verification).
+- **#28** (`sys/src/libstd_r9/examples/upas-tools/src/imap.rs:808`): **FIXED** in `8c748a77` (`ImapServer::search` resolves and intersects UID sequence sets via `resolve_set(set, true)`).
+- **#29** (`sys/src/libstd_r9/examples/discover/src/lib.rs:1100`): **FIXED** in `38c8720b` (reworded to `"the R9CR CRL payload reloads"`).

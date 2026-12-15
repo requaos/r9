@@ -1,10 +1,10 @@
 ---
 schema_version: 1
-open_count: 6
+open_count: 4
 waived_count: 3
-fixed_count: 20
+fixed_count: 22
 total_count: 29
-last_updated: 2026-12-15T13:17:44.000Z
+last_updated: 2026-12-15T13:35:00.000Z
 ---
 
 # Broken Windows Ledger
@@ -15,7 +15,7 @@ last_updated: 2026-12-15T13:17:44.000Z
 
 ## Phase 18 review — 2026-12-15
 
-Six items remain open. Wave 4 found **#27** (x86_64 host stack layout), **#28** (IMAP UID filtering) and **#29** (CRL test wording). Earlier plan deviations are **#2** ([test commit order](milestones/v3.0-phases/01-stage-p0-cross-build-harness/01-18-SUMMARY.md)), **#4** ([driver edits](milestones/v3.0-phases/01-stage-p0-cross-build-harness/01-21-SUMMARY.md)) and **#10** ([Miri on `PATH`](milestones/v3.0-phases/03-guide-phase-1-crypto-and-ds-foundations/03-02-SUMMARY.md)).
+Four items remain open. Wave 4 found **#27** (x86_64 host stack layout), **#28** (IMAP UID filtering — fixed in `8c748a77`) and **#29** (CRL test wording — fixed in `38c8720b`). Earlier plan deviations are **#2** ([test commit order](milestones/v3.0-phases/01-stage-p0-cross-build-harness/01-18-SUMMARY.md)), **#4** ([driver edits](milestones/v3.0-phases/01-stage-p0-cross-build-harness/01-21-SUMMARY.md)) and **#10** ([Miri on `PATH`](milestones/v3.0-phases/03-guide-phase-1-crypto-and-ds-foundations/03-02-SUMMARY.md)).
 
 The closures below use the original runs and fixes. `resolved_at` records when the ledger was reconciled. Phase 18 Wave 4 ran on Darwin arm64: `check`, `clippy`, `test` (3,187 passes across runs, 6 ignored) and the ARM64 QEMU smoke passed at `34ec05da`. It did not run the x86_64 host tests.
 
@@ -54,8 +54,8 @@ The closures below use the original runs and fixes. `resolved_at` records when t
 | 25 | 08 | deviation | nix/gates/stress-r9-net-x64.sh |  | [re-homed legacy WINDOWS #66] x86_64 silent triple fault under 8-way concurrent bulk transfer (~8%/run at r9 8f3ff11, 2026-11-13; instrument: boot-r9-stress-x64); owner ruled 2026-11-22 to fix on an x86_64 KVM host venue (Phase 8 SMP-06). | waived | Neil Skinner ratified the waiver on 2026-11-13. 08-X8664-REVIEW.md: KVM passed 25/25, 50/50 and 25/25 at 1, 2 and 4 CPUs. At 8 CPUs a distinct stall interrupted the series; 2f83e22b capped scheduler prints. Closure pending. | 2026-11-11T20:04:55.434Z | 2026-11-13T14:42:08Z |
 | 26 | 08 | todo | aarch64/src/proc.rs | 3133 | [re-homed legacy WINDOWS #70] aarch64 sched_loop resumes a Ready non-blocked proc via bare Resume::Return(frame) => trap_return(frame) with no note delivery boundary; a note posted while off-CPU waits for the next tick, syscall, or demand fault (deferred to Phase 8 SMP-06). | fixed | 6b9c3dfb (merged as 52874a4f) delivers notes on EL0 resume via ReturnWithNotes. 57b095bb records virtnotes, smoke and SMP stress passing twice and synctest passing on HVF and TCG. | 2026-11-22T08:30:00.000Z | 2026-12-12T12:36:27.852Z |
 | 27 | 18 | unmet-truth | x86_64/src/kstack.rs | 204 | proc.rs:171 sets KSTACK_PAGES=12 (48 KiB). The host Layout uses this non-power-of-two size as alignment; line 246 still expects 32 KiB. Static review only; no x86_64 host tests run here. | open |  | 2026-12-15T13:17:44.000Z |  |
-| 28 | 18 | unmet-truth | sys/src/libstd_r9/examples/upas-tools/src/imap.rs | 808 | SEARCH parses the UID set, but search_matches at line 817 ignores it. UID SEARCH only changes result numbering. | open |  | 2026-12-15T13:17:44.000Z |  |
-| 29 | 18 | todo | sys/src/libstd_r9/examples/discover/src/lib.rs | 1100 | Reword “the signed CRL reloads”: test_mesh_roaring_crl checks R9CR parsing and peer pruning, not signature verification. | open |  | 2026-12-15T13:17:44.000Z |  |
+| 28 | 18 | unmet-truth | sys/src/libstd_r9/examples/upas-tools/src/imap.rs | 808 | SEARCH parses the UID set, but search_matches at line 817 ignores it. UID SEARCH only changes result numbering. | fixed | 8c748a77: ImapServer::search resolves and intersects UID sequence sets via resolve_set(set, true) with regression assertions in search_uid_and_expunge (upas-tools 90/90 PASS). | 2026-12-15T13:17:44.000Z | 2026-12-15T13:35:00.000Z |
+| 29 | 18 | todo | sys/src/libstd_r9/examples/discover/src/lib.rs | 1100 | Reword “the signed CRL reloads”: test_mesh_roaring_crl checks R9CR parsing and peer pruning, not signature verification. | fixed | 38c8720b: reworded expect message to “the R9CR CRL payload reloads” (discover 16/16 PASS). | 2026-12-15T13:17:44.000Z | 2026-12-15T13:35:00.000Z |
 
 ````json
 [
@@ -417,10 +417,10 @@ The closures below use the original runs and fixes. `resolved_at` records when t
     "file": "sys/src/libstd_r9/examples/upas-tools/src/imap.rs",
     "line": 808,
     "description": "SEARCH parses the UID set, but search_matches at line 817 ignores it. UID SEARCH only changes result numbering.",
-    "status": "open",
-    "reason": "",
+    "status": "fixed",
+    "reason": "8c748a77: ImapServer::search resolves and intersects UID sequence sets via resolve_set(set, true) with regression assertions in search_uid_and_expunge (upas-tools 90/90 PASS).",
     "recorded_at": "2026-12-15T13:17:44.000Z",
-    "resolved_at": null,
+    "resolved_at": "2026-12-15T13:35:00.000Z",
     "milestone": "v4.0"
   },
   {
@@ -430,10 +430,10 @@ The closures below use the original runs and fixes. `resolved_at` records when t
     "file": "sys/src/libstd_r9/examples/discover/src/lib.rs",
     "line": 1100,
     "description": "Reword “the signed CRL reloads”: test_mesh_roaring_crl checks R9CR parsing and peer pruning, not signature verification.",
-    "status": "open",
-    "reason": "",
+    "status": "fixed",
+    "reason": "38c8720b: reworded expect message to “the R9CR CRL payload reloads” (discover 16/16 PASS).",
     "recorded_at": "2026-12-15T13:17:44.000Z",
-    "resolved_at": null,
+    "resolved_at": "2026-12-15T13:35:00.000Z",
     "milestone": "v4.0"
   }
 ]
