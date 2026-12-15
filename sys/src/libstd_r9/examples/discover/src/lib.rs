@@ -1097,7 +1097,7 @@ mod tests {
         raw.extend_from_slice(&RoaringSet::new().to_bytes());
 
         let (mut d2, _, key2) = discovery_with_peer(0);
-        let actions = d2.reload_crl_bytes(&raw, 6).expect("the signed CRL reloads");
+        let actions = d2.reload_crl_bytes(&raw, 6).expect("the R9CR CRL payload reloads");
         assert!(actions.iter().any(|a| matches!(a, Action::PruneSrv { .. })));
         assert!(d2.peer(&key2).is_none());
         assert!(serials.contains(101), "membership is the O(1) Roaring query");
