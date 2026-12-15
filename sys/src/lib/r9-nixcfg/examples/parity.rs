@@ -15,12 +15,21 @@ const VALID_FIXTURES: &[&str] = &[
     "valid-1b-standalone.nix",
     "valid-2-join-gpu.nix",
     "valid-dmz-enroll.nix",
+    "valid-desktop-disabled-custom.nix",
+    "valid-desktop-bounds-max.nix",
+    "valid-desktop-long-paths.nix",
+    "valid-desktop-merge.nix",
 ];
 
 const INVALID_FIXTURES: &[(&str, &str)] = &[
     ("invalid-dmz-leak.nix", "E_DMZ_PRIVILEGE_LEAK"),
     ("invalid-inline-psk.nix", "E_INLINE_SECRET_FORBIDDEN"),
     ("invalid-venti-missing.nix", "E_FOSSIL_MISSING_LOCAL_VENTI"),
+    ("invalid-desktop-first-all.nix", "E_DESKTOP_PATH"),
+    ("invalid-desktop-binding-conflict.nix", "E_DESKTOP_BINDING_CONFLICT"),
+    ("invalid-desktop-scroll-zero.nix", "E_DESKTOP_SCROLL"),
+    ("invalid-desktop-disabled.nix", "E_DESKTOP_COLOR"),
+    ("invalid-desktop-binding-113.nix", "E_DESKTOP_BINDING_CONFLICT"),
 ];
 
 const ARCHES: &[&str] = &["x86_64", "aarch64"];

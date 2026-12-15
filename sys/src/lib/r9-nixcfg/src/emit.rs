@@ -9,7 +9,7 @@ use rowan::ast::AstNode;
 
 use crate::error::{NixCfgError, SourceSpan};
 use crate::parser::compute_line_starts;
-use crate::schema::{AuthorityMode, NodeSpec};
+use crate::schema::{AuthorityMode, DesktopRole, NodeSpec, desktop_customization_leaves};
 use crate::value::NixValue;
 
 /// Formats a concrete `NixValue` as deterministic Nix syntax.
@@ -172,11 +172,15 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
     }
 
     let services = &spec.services;
+    let desktop_custom = desktop_custom_leaves(&services.desktop);
+    let desktop_legacy_custom = desktop_legacy_custom(&services.desktop);
+    let emit_desktop =
+        services.desktop.enable || desktop_legacy_custom || !desktop_custom.is_empty();
     let any_service = services.venti.enable
         || services.fossil.enable
         || services.cpu.enable
         || services.gpu.enable
-        || services.desktop.enable
+        || emit_desktop
         || services.r9sl.enable
         || services.dmz.web_enable
         || services.dmz.enroll_enable
@@ -260,12 +264,20 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
             }
             out.push_str(" };\n");
         }
-        if services.desktop.enable {
-            out.push_str("    desktop = {\n      enable = true;\n");
-            out.push_str(&format!(
-                "      vdbar = {{ enable = {}; localWorkspaces = {}; }};\n",
-                services.desktop.vdbar_enable, services.desktop.local_workspaces
-            ));
+        if emit_desktop {
+            out.push_str("    desktop = {\n");
+            if services.desktop.enable {
+                out.push_str("      enable = true;\n");
+            }
+            if services.desktop.enable
+                || !services.desktop.vdbar_enable
+                || services.desktop.local_workspaces != 4
+            {
+                out.push_str(&format!(
+                    "      vdbar = {{ enable = {}; localWorkspaces = {}; }};\n",
+                    services.desktop.vdbar_enable, services.desktop.local_workspaces
+                ));
+            }
             if services.desktop.auto_launch != vec!["acme".to_owned()] {
                 out.push_str(&format!(
                     "      autoLaunch = {};\n",
@@ -274,6 +286,9 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
             }
             if services.desktop.export_remote_rio {
                 out.push_str("      exportRemoteRio = true;\n");
+            }
+            for (path, value) in &desktop_custom {
+                out.push_str(&format!("      {path} = {};\n", format_nix_value(value, 3)));
             }
             out.push_str("    };\n");
         }
@@ -587,6 +602,26 @@ fn leading_whitespace(line: &str) -> String {
 fn line_indent(source: &str, offset: usize) -> usize {
     let start = line_start(source, offset);
     leading_whitespace(&source[start..offset]).chars().count() / 2
+}
+
+fn desktop_legacy_custom(desktop: &DesktopRole) -> bool {
+    !desktop.vdbar_enable
+        || desktop.local_workspaces != 4
+        || desktop.auto_launch != ["acme"]
+        || desktop.export_remote_rio
+}
+
+/// Customization leaves that differ from the declared defaults.
+fn desktop_custom_leaves(desktop: &DesktopRole) -> Vec<(String, NixValue)> {
+    let defaults = desktop_customization_leaves(&Default::default());
+    desktop_customization_leaves(&desktop.settings.to_raw())
+        .into_iter()
+        .zip(defaults)
+        .filter(|((_, value), (_, default))| {
+            format_nix_value(value, 0) != format_nix_value(default, 0)
+        })
+        .map(|(leaf, _)| leaf)
+        .collect()
 }
 
 fn default_groups() -> BTreeMap<String, u8> {

@@ -160,6 +160,10 @@ mod tests {
             "gates/nixcfg/fixtures/valid-1b-standalone.nix",
             "gates/nixcfg/fixtures/valid-2-join-gpu.nix",
             "gates/nixcfg/fixtures/valid-dmz-enroll.nix",
+            "gates/nixcfg/fixtures/valid-desktop-disabled-custom.nix",
+            "gates/nixcfg/fixtures/valid-desktop-bounds-max.nix",
+            "gates/nixcfg/fixtures/valid-desktop-long-paths.nix",
+            "gates/nixcfg/fixtures/valid-desktop-merge.nix",
         ] {
             let path = root.join(fixture);
             for arch in ["x86_64", "aarch64"] {
@@ -177,6 +181,14 @@ mod tests {
             ("gates/nixcfg/fixtures/invalid-dmz-leak.nix", "E_DMZ_PRIVILEGE_LEAK"),
             ("gates/nixcfg/fixtures/invalid-inline-psk.nix", "E_INLINE_SECRET_FORBIDDEN"),
             ("gates/nixcfg/fixtures/invalid-venti-missing.nix", "E_FOSSIL_MISSING_LOCAL_VENTI"),
+            ("gates/nixcfg/fixtures/invalid-desktop-first-all.nix", "E_DESKTOP_PATH"),
+            (
+                "gates/nixcfg/fixtures/invalid-desktop-binding-conflict.nix",
+                "E_DESKTOP_BINDING_CONFLICT",
+            ),
+            ("gates/nixcfg/fixtures/invalid-desktop-scroll-zero.nix", "E_DESKTOP_SCROLL"),
+            ("gates/nixcfg/fixtures/invalid-desktop-disabled.nix", "E_DESKTOP_COLOR"),
+            ("gates/nixcfg/fixtures/invalid-desktop-binding-113.nix", "E_DESKTOP_BINDING_CONFLICT"),
         ] {
             let path = root.join(fixture);
             for arch in ["x86_64", "aarch64"] {

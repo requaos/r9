@@ -506,6 +506,19 @@ impl ModuleFixpoint {
             let value = self.resolve_def_value(definition, budget)?;
             match value {
                 NixValue::Attrs(map) => {
+                    if schema::is_closed_group(prefix) {
+                        let declared = schema::child_names(prefix);
+                        if let Some((key, annotated)) =
+                            map.iter().find(|(key, _)| !declared.contains(&key.as_str()))
+                        {
+                            let mut path = prefix.to_vec();
+                            path.push(key.clone());
+                            return Err(NixCfgError::UnknownOption {
+                                attr_path: path.join("."),
+                                span: Some(annotated.span.clone()),
+                            });
+                        }
+                    }
                     for key in map.keys() {
                         if !(prefix.is_empty() && key == "imports") {
                             keys.insert(key.clone());
@@ -685,6 +698,7 @@ fn expected_for_leaf(leaf_type: LeafType) -> &'static str {
         LeafType::Enum(_) => "enum string",
         LeafType::ListOfStr => "list of strings",
         LeafType::ListOfInt => "list of integers",
+        LeafType::IntOrStr => "int or string",
         LeafType::Attrs | LeafType::AttrsOfStr | LeafType::AttrsOfInt | LeafType::AttrsOfAttrs => {
             "attrset"
         }
