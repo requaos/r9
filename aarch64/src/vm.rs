@@ -399,8 +399,8 @@ fn recursive_table_addr(pgtype: RootPageTableType, va: usize, level: Level) -> u
 }
 
 #[derive(Debug)]
-#[allow(dead_code)]
 pub enum PageTableError {
+    #[allow(dead_code)] // the allocator's cause, carried for the Debug report
     AllocationFailed(PageAllocError),
     EntryIsNotTable,
     PhysRangeIsZero,
@@ -1413,8 +1413,9 @@ fn ttbr1_el1() -> PhysAddr {
 }
 
 // TODO this should just call invalidate_all_tlb_entries afterwards?
-#[allow(unused_variables)]
 pub unsafe fn switch(page_table: &RootPageTable, pgtype: RootPageTableType) {
+    #[cfg(test)]
+    let _ = (page_table, pgtype);
     #[cfg(not(test))]
     // SAFETY: the caller contract (page_table names a fully-built root
     // table whose recursive self-entry was written at construction — the
@@ -1477,7 +1478,6 @@ pub unsafe fn switch(page_table: &RootPageTable, pgtype: RootPageTableType) {
     }
 }
 
-#[allow(unused_variables)]
 pub unsafe fn invalidate_all_tlb_entries() {
     #[cfg(not(test))]
     // SAFETY: dsb ishst + tlbi vmalle1is + dsb ish + isb is the architected
@@ -1520,8 +1520,9 @@ pub fn ctr_el0() -> u64 {
 /// never hardcode 64 (the architectural-discovery rule).
 /// Homed here (the TLB/barrier/cache
 /// floor) — fault.rs's page-in calls it.
-#[allow(unused_variables)]
 pub fn flush_icache_user_range(start: usize, end: usize) {
+    #[cfg(test)]
+    let _ = (start, end);
     #[cfg(not(test))]
     // SAFETY: the maintenance sequence on the USER VA range the
     // caller just wrote (mapped r/w); dc cvau / ic ivau / dsb / isb are
@@ -1552,8 +1553,9 @@ pub fn flush_icache_user_range(start: usize, end: usize) {
 /// start+len) by VA (any mapping of the range — rfork's copy uses the
 /// KZERO alias of the destination page), line size from CTR_EL0.DminLine,
 /// then `dsb ish` so the cleans complete before any I-cache maintenance.
-#[allow(unused_variables)]
 pub fn clean_dcache_to_pou(start: usize, len: usize) {
+    #[cfg(test)]
+    let _ = (start, len);
     #[cfg(not(test))]
     // SAFETY: dc cvau + dsb are pure cache maintenance on a range the
     // caller has mapped (no memory operands beyond the named range).

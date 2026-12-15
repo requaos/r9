@@ -24,13 +24,6 @@ impl RegBlock {
         RegBlock { range }
     }
 
-    /// The underlying mapped range (the publish-once cells store blocks;
-    /// some init paths still report the range for diagnostics).
-    #[allow(dead_code)]
-    pub fn range(&self) -> &VirtRange {
-        &self.range
-    }
-
     /// Read the 32-bit register at `offset` (volatile — the hardware owns
     /// the value; the read may have side effects, e.g. PL011 DR pops the
     /// RX FIFO).  Panics if the offset is outside the mapped block.
@@ -46,7 +39,7 @@ impl RegBlock {
 
     /// Read-modify-write: set the bits in `val` at `offset` (volatile).
     /// Panics if the offset is outside the mapped block.
-    #[allow(dead_code)]
+    #[cfg(any(test, not(platform = "virt")))]
     pub fn write_or(&self, offset: usize, val: u32) {
         io::write_or_reg(&self.range, offset, val)
     }

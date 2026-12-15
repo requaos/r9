@@ -1,7 +1,7 @@
 use port::Result;
 use port::console::Uart;
 use port::fdt::DeviceTree;
-use port::mem::{PhysRange, VirtRange};
+use port::mem::PhysRange;
 
 use crate::deviceutil::map_device_register;
 use crate::io::delay;
@@ -24,25 +24,7 @@ pub struct MiniUart {
     pub miniuart_virtrange: RegBlock,
 }
 
-#[allow(dead_code)]
 impl MiniUart {
-    /// Create MiniUart assuming the required register have already been mapped.
-    /// This is intended for use only at early startup, *before* the full VM code has been set up,
-    /// and should be replaced by a MiniUart with specifically mapped ranges *after* the VM has
-    /// been set up.
-    pub fn new_assuming_mapped_mmio(dt: &DeviceTree, mmio_virt_offset: usize) -> Result<MiniUart> {
-        let gpio_virtrange = Self::find_gpio_physrange(dt)
-            .map(|pr| RegBlock::new(VirtRange::from_physrange(&pr, mmio_virt_offset)))?;
-
-        let aux_virtrange = Self::find_aux_physrange(dt)
-            .map(|pr| RegBlock::new(VirtRange::from_physrange(&pr, mmio_virt_offset)))?;
-
-        let miniuart_virtrange = Self::find_miniuart_physrange(dt)
-            .map(|pr| RegBlock::new(VirtRange::from_physrange(&pr, mmio_virt_offset)))?;
-
-        Ok(MiniUart { gpio_virtrange, aux_virtrange, miniuart_virtrange })
-    }
-
     pub fn new_with_map_ranges(dt: &DeviceTree) -> Result<MiniUart> {
         let gpio_physrange = Self::find_gpio_physrange(dt)?;
         let gpio_virtrange = match map_device_register("gpio", gpio_physrange, vm::PageSize::Page4K)

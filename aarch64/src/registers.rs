@@ -178,11 +178,11 @@ bitstruct! {
     }
 }
 
-#[allow(dead_code)]
 impl EsrEl1IssInstructionAbort {
     /// Decode the instruction-abort ISS.  Accepts both SameEl (the
     /// historical kernel-debug use) and LowerEl (the fault handler:
     /// the first user instruction fetch arrives as EC 0x20).
+    #[cfg(test)]
     pub fn from_esr_el1(r: EsrEl1) -> Option<EsrEl1IssInstructionAbort> {
         r.exception_class_enum()
             .ok()
@@ -257,11 +257,11 @@ bitstruct! {
     }
 }
 
-#[allow(dead_code)] // the constructor family is exercised by cfg(test) tests; fault.rs constructs directly after its EC match
 impl EsrEl1IssDataAbort {
     /// Decode the data-abort ISS for a lower-EL (user) data abort — the
     /// fault handler owns EC 0x24; same-EL (kernel) data aborts stay on the
     /// panic path.
+    #[cfg(test)]
     pub fn from_esr_el1(r: EsrEl1) -> Option<EsrEl1IssDataAbort> {
         r.exception_class_enum()
             .ok()
