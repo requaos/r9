@@ -29,7 +29,8 @@ use r9_draw::input::{
 };
 
 use crate::config::{
-    CfgRoot, ConfigWatcher, OfferOutcome, Prepared, ReloadRequest, Selection, Snapshot, StdFs,
+    CfgRoot, ConfigWatcher, OfferOutcome, PointerProbe, PointerReading, Prepared, ReloadRequest,
+    ReloadStep, Selection, Snapshot, StdFs,
 };
 use crate::console_layout::{ConsoleLayout, WrappedText};
 use crate::effects::{
@@ -1625,6 +1626,7 @@ enum InputEvent {
     ShellOutput { win_id: WinId, text: String },
     ShellExited { win_id: WinId },
     Config(Box<Prepared<PreparedStyle>>),
+    ConfigPointer(PointerReading),
     #[cfg(target_os = "r9")]
     WinNotice(WinDevNotice),
     Failed(String),
@@ -1652,11 +1654,26 @@ fn spawn_prepare(request: ReloadRequest, tx: &mpsc::Sender<InputEvent>) {
     });
 }
 
+/// Reads `current` for the event loop, one probe at a time.
+fn spawn_probe_worker(tx: &mpsc::Sender<InputEvent>) -> io::Result<mpsc::Sender<PointerProbe>> {
+    let (probe_tx, probe_rx) = mpsc::channel::<PointerProbe>();
+    let tx = tx.clone();
+    std::thread::Builder::new().name("rio-config-probe".into()).spawn(move || {
+        for probe in probe_rx {
+            if tx.send(InputEvent::ConfigPointer(probe.read(&StdFs))).is_err() {
+                return;
+            }
+        }
+    })?;
+    Ok(probe_tx)
+}
+
 /// The device side of the native desktop.
 struct Native {
     display: Display<FsDrawTransport>,
     windows: BTreeMap<WinId, LiveWindow>,
     tx: mpsc::Sender<InputEvent>,
+    probe_tx: mpsc::Sender<PointerProbe>,
     watcher: ConfigWatcher<PreparedStyle>,
 }
 
@@ -1675,7 +1692,8 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
     let mut renderer = SceneRenderer::new(FsAssets, font, &desktop.style.theme);
     let mut input = PointerInput::new(&desktop.style.resolved.input);
     let (tx, rx) = mpsc::channel();
-    let mut native = Native { display, windows: BTreeMap::new(), tx: tx.clone(), watcher };
+    let probe_tx = spawn_probe_worker(&tx)?;
+    let mut native = Native { display, windows: BTreeMap::new(), tx: tx.clone(), probe_tx, watcher };
     let mut presenter = Presenter::new(&mut native.display, &mut renderer, &desktop.style.theme)?;
 
     let initial_rect = desktop.wm.window(initial_win).map(|w| w.rect).unwrap_or(screen);
@@ -1772,6 +1790,11 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
                         scene_dirty = true;
                     }
                 }
+                InputEvent::ConfigPointer(reading) => {
+                    if let Some(request) = native.watcher.observe(reading) {
+                        spawn_prepare(request, &native.tx);
+                    }
+                }
                 #[cfg(target_os = "r9")]
                 InputEvent::WinNotice(notice) => {
                     scene_dirty |= (|| -> bool {
@@ -1852,8 +1875,8 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
             let fb = input.cancel(&mut desktop, CancelReason::CaptureDestroyed);
             scene_dirty |= fb.dirty | native.run(&mut desktop, fb.actions);
         }
-        if let Some(request) = native.watcher.poll(&StdFs, now) {
-            spawn_prepare(request, &native.tx);
+        if let Some(probe) = native.watcher.poll_probe(now) {
+            let _ = native.probe_tx.send(probe);
         }
         if let Some(activation) = native.watcher.try_activate(input.is_neutral(), desktop.modal_active()) {
             let notes = apply_activation(
@@ -1952,8 +1975,12 @@ impl Native {
                 false
             }
             DesktopAction::Reload => {
-                let request = self.watcher.request_reload(&StdFs);
-                spawn_prepare(request, &self.tx);
+                match self.watcher.reload() {
+                    ReloadStep::Load(request) => spawn_prepare(request, &self.tx),
+                    ReloadStep::Probe(probe) => {
+                        let _ = self.probe_tx.send(probe);
+                    }
+                }
                 false
             }
         }
