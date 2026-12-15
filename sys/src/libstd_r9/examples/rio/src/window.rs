@@ -6,13 +6,16 @@ use std::collections::{BTreeMap, VecDeque};
 use r9_draw::geom::{Point, Rectangle};
 use r9_draw::input::MouseEvent;
 
+use r9_desktop_config::ResolvedDesktop;
+
+use crate::geometry::WindowGeometry;
 use crate::mousequeue::{MouseQueue, PushOutcome, ReaderId};
 use crate::vdesk::VdeskManager;
 
 /// A window identifier: the name of its `/dev/wsys` directory.
 pub type WinId = u32;
 
-/// The border drawn around a window.
+/// The classic border width; a resolved style may change it per manager.
 pub const BORDER_PX: i32 = 4;
 /// The title bar's height.
 pub const TITLEBAR_PX: i32 = 22;
@@ -146,10 +149,11 @@ pub struct Window {
     pub focusable: bool,
     /// Set when the compositor must redraw it.
     pub dirty: bool,
+    border_width: u32,
 }
 
 impl Window {
-    fn new(id: WinId, label: String, rect: Rectangle, vdesk_id: u32) -> Self {
+    fn new(id: WinId, label: String, rect: Rectangle, vdesk_id: u32, border_width: u32) -> Self {
         Self {
             id,
             label,
@@ -169,43 +173,29 @@ impl Window {
             sticky: false,
             focusable: true,
             dirty: true,
+            border_width,
         }
+    }
+
+    /// The border width the manager laid this window out with.
+    pub fn border_width(&self) -> u32 {
+        self.border_width
+    }
+
+    /// The window's geometry under its manager's border width.
+    pub fn geometry(&self) -> WindowGeometry {
+        WindowGeometry::new(self.rect, self.border_width, true)
     }
 
     /// The title bar rectangle.
     pub fn titlebar_rect(&self) -> Rectangle {
-        let x0 = self.rect.min.x.saturating_add(BORDER_PX);
-        let y0 = self.rect.min.y.saturating_add(BORDER_PX);
-        let x1 = self.rect.max.x.saturating_sub(BORDER_PX);
-        let y1 = y0.saturating_add(TITLEBAR_PX).min(self.rect.max.y.saturating_sub(BORDER_PX));
-        if x0 >= x1 || y0 >= y1 {
-            Rectangle::from_coords(
-                x0.min(self.rect.max.x),
-                y0.min(self.rect.max.y),
-                x0.min(self.rect.max.x),
-                y0.min(self.rect.max.y),
-            )
-        } else {
-            Rectangle::from_coords(x0, y0, x1, y1)
-        }
+        let g = self.geometry();
+        g.titlebar().unwrap_or(g.inner())
     }
 
-    /// The client content rectangle.
+    /// The client content rectangle, published as the window's image.
     pub fn content_rect(&self) -> Rectangle {
-        let x0 = self.rect.min.x.saturating_add(BORDER_PX);
-        let y0 = self.rect.min.y.saturating_add(BORDER_PX).saturating_add(TITLEBAR_PX);
-        let x1 = self.rect.max.x.saturating_sub(BORDER_PX);
-        let y1 = self.rect.max.y.saturating_sub(BORDER_PX);
-        if x0 >= x1 || y0 >= y1 {
-            Rectangle::from_coords(
-                x0.min(self.rect.max.x),
-                y0.min(self.rect.max.y),
-                x0.min(self.rect.max.x),
-                y0.min(self.rect.max.y),
-            )
-        } else {
-            Rectangle::from_coords(x0, y0, x1, y1)
-        }
+        self.geometry().content()
     }
 
     /// Whether the window is an external `#G` surface.
@@ -258,6 +248,7 @@ pub struct WindowManager {
     snarf_version: u64,
     mouse_delivery: MouseDelivery,
     scroll_step: ScrollStep,
+    border_width: u32,
     pub vdesk: VdeskManager,
 }
 
@@ -274,6 +265,7 @@ impl WindowManager {
             snarf_version: 1,
             mouse_delivery: MouseDelivery::Wsys,
             scroll_step: ScrollStep::Lines(1),
+            border_width: BORDER_PX as u32,
             vdesk: VdeskManager::new(screen.dx().max(1) as u32, screen.dy().max(1) as u32),
         }
     }
@@ -303,6 +295,58 @@ impl WindowManager {
     /// Set the wheel step every window's `scroll` file reports.
     pub fn set_scroll_step(&mut self, step: ScrollStep) {
         self.scroll_step = step;
+    }
+
+    /// The border width every window is laid out with.
+    pub fn border_width(&self) -> u32 {
+        self.border_width
+    }
+
+    /// The smallest outer size a window may take under the border width.
+    pub fn min_size(&self) -> (i32, i32) {
+        WindowGeometry::new(Rectangle::default(), self.border_width, true).min_size()
+    }
+
+    /// Re-lay every window out under `border_width`, keeping focus, Z-order
+    /// and ids; returns the windows whose client rect changed, each of which
+    /// gets one resize record in the wsys model.
+    pub fn set_border_width(&mut self, border_width: u32) -> Vec<WinId> {
+        self.border_width = border_width;
+        let ids: Vec<WinId> = self.windows.keys().copied().collect();
+        let mut changed = Vec::new();
+        for id in ids {
+            let Some((rect, content)) = self.windows.get(&id).map(|w| (w.rect, w.content_rect()))
+            else {
+                continue;
+            };
+            let rect = self.clamp_outer(rect);
+            let wsys = self.mouse_delivery == MouseDelivery::Wsys;
+            let Some(window) = self.windows.get_mut(&id) else { continue };
+            window.border_width = border_width;
+            window.rect = rect;
+            if window.content_rect() == content {
+                continue;
+            }
+            window.dirty = true;
+            changed.push(id);
+            if wsys {
+                let event = MouseEvent {
+                    xy: window.content_rect().min,
+                    resized: true,
+                    ..MouseEvent::default()
+                };
+                window.push_mouse(&event);
+            }
+        }
+        changed
+    }
+
+    /// Apply a resolved style once: border width, scroll step and damage.
+    pub fn apply_style(&mut self, resolved: &ResolvedDesktop) -> Vec<WinId> {
+        self.scroll_step = resolved.input.lines_per_step;
+        let changed = self.set_border_width(resolved.border_width);
+        self.damage_all();
+        changed
     }
 
     /// The screen rectangle.
@@ -372,7 +416,8 @@ impl WindowManager {
         let fallback = self.cascade_rect(id);
         let rect = self.clamp_outer(crate::wctl::parse_rect_flags(spec).unwrap_or(fallback));
         let vdesk_id = self.vdesk.attach_new_window(id);
-        self.windows.insert(id, Window::new(id, label.to_owned(), rect, vdesk_id));
+        self.windows
+            .insert(id, Window::new(id, label.to_owned(), rect, vdesk_id, self.border_width));
         self.focus_and_raise(id);
         id
     }
@@ -473,10 +518,11 @@ impl WindowManager {
     pub fn clamp_outer(&self, rect: Rectangle) -> Rectangle {
         let rect = rect.canonical();
         let work = self.vdesk.work_area();
-        let max_w = (work.w as i32).max(MIN_WIN_W);
-        let max_h = (work.h as i32).max(MIN_WIN_H);
-        let w = rect.dx().max(MIN_WIN_W).min(max_w);
-        let h = rect.dy().max(MIN_WIN_H).min(max_h);
+        let (min_w, min_h) = self.min_size();
+        let max_w = (work.w as i32).max(min_w);
+        let max_h = (work.h as i32).max(min_h);
+        let w = rect.dx().max(min_w).min(max_w);
+        let h = rect.dy().max(min_h).min(max_h);
         let left = work.x;
         let top = work.y;
         let right = (left + work.w as i32 - w).max(left);
@@ -609,14 +655,13 @@ mod tests {
 
     #[test]
     fn tiny_and_zero_windows_keep_content_rect_inside_outer_rect() {
-        let win = Window::new(1, String::new(), Rectangle::from_coords(0, 0, 10, 10), 0);
+        let win = Window::new(1, String::new(), Rectangle::from_coords(0, 0, 10, 10), 0, 4);
         let cr = win.content_rect();
         assert!(cr.min.x >= win.rect.min.x);
         assert!(cr.max.x <= win.rect.max.x);
         assert!(cr.min.y >= win.rect.min.y);
         assert!(cr.max.y <= win.rect.max.y);
-        assert_eq!(cr.dx(), 0);
-        assert_eq!(cr.dy(), 0);
+        assert!(cr.is_empty());
 
         let tb = win.titlebar_rect();
         assert!(tb.min.x >= win.rect.min.x);
@@ -624,11 +669,10 @@ mod tests {
         assert!(tb.min.y >= win.rect.min.y);
         assert!(tb.max.y <= win.rect.max.y);
 
-        let win_zero = Window::new(2, String::new(), Rectangle::from_coords(0, 0, 0, 0), 0);
+        let win_zero = Window::new(2, String::new(), Rectangle::from_coords(0, 0, 0, 0), 0, 4);
         let cr_zero = win_zero.content_rect();
         assert_eq!(cr_zero.dx(), 0);
         assert_eq!(cr_zero.dy(), 0);
         assert!(cr_zero.max.y <= win_zero.rect.max.y);
     }
 }
-
