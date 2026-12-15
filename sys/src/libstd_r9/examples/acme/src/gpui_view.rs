@@ -6,11 +6,12 @@
 //! document/event model: `2` executes, `3` plumbs/looks, `1+2` cuts and
 //! `1+3` pastes.
 
+use r9_draw::input::{MouseEvent, SCROLL_DOWN, SCROLL_UP};
 use r9_draw::{Color, Point, Rectangle};
 use r9_gpui::scene::{Quad, Scene, ScenePrimitive};
 use r9_gpui::{
-    Chord, ChordEvent, PresentedFrame, PresenterError, ScenePresenter, ScrollDelta,
-    ScrollWheelEvent,
+    Chord, ChordEvent, PlatformEvent, PresentedFrame, PresenterError, R9Window, ScenePresenter,
+    ScrollDelta, ScrollWheelEvent,
 };
 
 use crate::addr::RuneRange;
@@ -49,6 +50,13 @@ pub enum AcmeChordOutcome {
     Cut { win: WinId, range: RuneRange, text: String },
     /// `1+3` replaced the selection with `/dev/snarf`.
     Pasted { win: WinId, range: RuneRange, text: String },
+}
+
+/// What one `/dev/mouse` record did to the acme model.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AcmeInputOutcome {
+    Chord(AcmeChordOutcome),
+    Scrolled { win: WinId, line: usize },
 }
 
 /// The acme scene builder and chord router.
@@ -263,6 +271,38 @@ impl AcmeGpuiView {
                 AcmeChordOutcome::Pasted { win, range: new_sel, text }
             }
         }
+    }
+
+    /// Feed one record through `window` and route its chords and wheel steps.
+    pub fn handle_mouse(
+        &self,
+        fs: &mut AcmeFs,
+        window: &R9Window,
+        packet: MouseEvent,
+    ) -> Vec<AcmeInputOutcome> {
+        if packet.buttons & (SCROLL_UP | SCROLL_DOWN) != 0 {
+            // `page` steps by the hovered pane's rows, not the whole window's.
+            let at = window.local_position(packet.xy);
+            let point = Point::new(at.x.0.round() as i32, at.y.0.round() as i32);
+            if let Some(win) = fs.layout.pane_at(point) {
+                window.set_viewport_rows(fs.layout.visible_lines(win) as u64);
+            }
+        }
+        let mut out = Vec::new();
+        for event in window.handle_mouse(packet) {
+            match event {
+                PlatformEvent::Chord(chord) => {
+                    out.push(AcmeInputOutcome::Chord(self.route_chord(fs, &chord)));
+                }
+                PlatformEvent::ScrollWheel(wheel) => {
+                    if let Some((win, line)) = self.route_scroll(fs, &wheel) {
+                        out.push(AcmeInputOutcome::Scrolled { win, line });
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     /// Apply one already-scaled wheel step to the hovered pane without

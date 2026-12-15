@@ -281,13 +281,18 @@ impl EventLoop {
         &self.tracker
     }
 
+    /// A device point in window-local pixels, as events report it.
+    pub fn local_position(&self, xy: r9_draw::Point) -> Point<Pixels> {
+        let scale = self.scale_factor;
+        Point::new(
+            px((xy.x - self.origin.x) as f32 / scale),
+            px((xy.y - self.origin.y) as f32 / scale),
+        )
+    }
+
     /// Translate one 49-byte `/dev/mouse` record.
     pub fn push_mouse(&mut self, packet: MouseEvent) -> Vec<PlatformEvent> {
-        let scale = self.scale_factor;
-        let position = Point::new(
-            px((packet.xy.x - self.origin.x) as f32 / scale),
-            px((packet.xy.y - self.origin.y) as f32 / scale),
-        );
+        let position = self.local_position(packet.xy);
         let mut events = Vec::with_capacity(6);
         let modifiers = self.pointer_modifiers;
 

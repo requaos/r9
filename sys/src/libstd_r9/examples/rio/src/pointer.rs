@@ -120,6 +120,11 @@ impl PointerMapper {
         Self::from_bindings(&spec.bindings, spec.chord_window_ms, spec.chord_slop_px)
     }
 
+    /// A fresh mapper for `spec` that keeps the once-only modifier warning spent.
+    pub fn rebuild(&self, spec: &InputSpec) -> Self {
+        Self { warned: self.warned, ..Self::new(spec) }
+    }
+
     pub fn from_bindings(bindings: &[MouseBinding], window_ms: u32, slop_px: u32) -> Self {
         let rules = bindings
             .iter()
@@ -276,6 +281,10 @@ impl PointerMapper {
             }
         }
 
+        if wheel != 0 {
+            // A pulse is incompatible with a pending chord: commit so it carries the held mask.
+            self.commit(&mut out);
+        }
         self.flush_motion(&mut out);
         for (bit, dir) in [(WHEEL_UP, Wheel::Up), (WHEEL_DOWN, Wheel::Down)] {
             if wheel & bit != 0 {

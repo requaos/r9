@@ -186,6 +186,7 @@ fn apply_style_emits_one_resize_per_changed_client_rect() {
     let mut wm = manager();
     let ids: Vec<WinId> = wm.windows().keys().copied().collect();
     assert!(ids.iter().all(|&id| queued(&wm, id) == 0));
+    ids.iter().for_each(|&id| wm.window_mut(id).unwrap().open_mouse());
 
     let changed = wm.apply_style(&resolved(Preset::Dark, 8));
     assert_eq!(changed, ids);
