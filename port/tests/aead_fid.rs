@@ -464,7 +464,7 @@ fn aead_fid_resolve_is_one_slot_read_and_zero_locks() {
 
 #[test]
 fn aead_fid_resolve_rejects_wrong_client_epoch_and_shard() {
-    let mut table = FidTable::with_probe(2, 8, domain_key(0x22), 7, CountingSlabProbe::new())
+    let table = FidTable::with_probe(2, 8, domain_key(0x22), 7, CountingSlabProbe::new())
         .expect("two 8-slot shards form a table");
     let handle = table.alloc(1, entry_for(9)).expect("a fresh table has room for one fid");
     assert!(
@@ -1059,7 +1059,7 @@ fn aead_fid_stateless_every_flipped_byte_rejects() {
 #[test]
 fn aead_fid_stateless_wrong_epoch_rejects() {
     let issuer = FidTable::new(1, 8, domain_key(0x55), 5).expect("a one-shard table forms");
-    let mut other = FidTable::new(1, 8, domain_key(0x55), 5).expect("a table with the same key forms");
+    let other = FidTable::new(1, 8, domain_key(0x55), 5).expect("a table with the same key forms");
     let cap = issuer.issue_cap(&fixed_qid(), 0x01);
     assert!(other.verify_cap(&cap).is_ok(), "the same epoch verifies the capability");
     other.set_epoch(6);

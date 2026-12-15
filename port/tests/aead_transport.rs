@@ -21,7 +21,7 @@ use common::aead_link::{
 use std::sync::{Arc, Mutex};
 
 use crypto::key::Key;
-use crypto::session::{self, Direction, DirectionKeys, SessionKeys, Transcript};
+use crypto::session::{self, Direction, DirectionKeys, Transcript};
 use port::chan::msg::{self, Msg};
 use port::chan::tlv::Exts;
 use port::chan::transport::{

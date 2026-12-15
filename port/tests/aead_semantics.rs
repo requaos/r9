@@ -8,7 +8,7 @@ use port::chan::tlv::Exts;
 use crypto::lane::MeshLane;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use port::chan::transport::{Handshake, Role, Session, TransportConfig};
+use port::chan::transport::{Role, Session, TransportConfig};
 use port::chan::wire::{self, Unverified};
 use port::chan::{FID_CURRENT, NOTAG};
 use port::devmnt::{ClientBootstrapDriver, FactotumRpcChan, MntAuthError};
@@ -493,8 +493,6 @@ fn stream_param_block_is_the_pinned_20_bytes() {
 #[test]
 fn lane_scheduler_is_o1_priority_with_bulk_starvation_bound() {
     use crypto::lane::MeshLane;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use port::chan::transport::LaneScheduler;
 
     let mut s = LaneScheduler::new();
@@ -544,7 +542,7 @@ fn fid_entry(fid_key: u32, qid_path: u64, qid_type: u8) -> port::fid::FidEntry {
 
 #[test]
 fn reclaim_restores_survivors_and_sweeps_unreclaimed() {
-    let mut table = port::fid::FidTable::synthetic(Key::from_bytes([9u8; 32]), 1);
+    let table = port::fid::FidTable::synthetic(Key::from_bytes([9u8; 32]), 1);
     let h1 = table.alloc(1, fid_entry(1, 10, 0)).expect("h1");
     let h2 = table.alloc(1, fid_entry(2, 11, 0)).expect("h2");
     table.set_epoch(2);

@@ -151,20 +151,6 @@ fn block_count() -> u64 {
     BLOCK_COUNT.load(Ordering::Relaxed)
 }
 
-/// Bounded spin-wait for a host-side condition (the threaded tcp pins):
-/// the condition must become true within ~5 s of yields or the pin FAILS
-/// loudly — a wedge is a test failure, never a hung suite.
-fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
-    let start = std::time::Instant::now();
-    while !cond() {
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(5),
-            "pin: wedged waiting for {what}"
-        );
-        std::thread::yield_now();
-    }
-}
-
 /// Register the stub hooks + clock exactly once per process.
 fn ensure_hooks() {
     HOOKS_ONCE.call_once(|| {

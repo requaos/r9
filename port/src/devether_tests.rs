@@ -537,7 +537,7 @@ fn an_ingress_wakes_every_registered_reader_however_many_chunks() {
         ifstats: stub_ifstats,
     });
     let frame = arp_frame();
-    let mut data = data_chan();
+    let data = data_chan();
     let total = (3 * crate::WAKE_BATCH + 5) as u64;
 
     reset();

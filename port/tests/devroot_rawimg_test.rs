@@ -16,7 +16,7 @@
 //! (same spec: Harvey sys/src/cmd/paqfs/{paqfs.h,mkpaqfs.c}), duplicated
 //! per the established test-file convention.
 
-use port::dat::{Chan, OEXEC, OREAD, OWRITE};
+use port::dat::{OEXEC, OREAD, OWRITE};
 use port::devroot;
 
 // ---------------------------------------------------------------------------
