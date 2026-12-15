@@ -126,7 +126,8 @@ fn classic_reproduces_desktop_inner_scroll_and_text_rects() {
             assert_eq!(g.scroll(), old_scroll(outer), "{outer:?}");
             assert_eq!(g.text(), old_text(outer), "{outer:?}");
             assert_eq!(g.titlebar(), None);
-            assert_eq!(g.publish(), Some(window_inner_rect(outer)));
+            let inner = window_inner_rect(outer);
+            assert_eq!(g.publish(), Some(inner).filter(|i| !i.is_empty()));
         }
     }
 }

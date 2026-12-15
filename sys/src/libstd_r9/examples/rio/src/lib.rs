@@ -8,9 +8,11 @@
 
 pub mod desktop;
 pub mod effects;
+pub mod geometry;
 pub mod gpui_compositor;
 pub mod mousequeue;
 pub mod pointer;
+pub mod theme;
 pub mod vdesk;
 pub mod wallpaper;
 pub mod wctl;
