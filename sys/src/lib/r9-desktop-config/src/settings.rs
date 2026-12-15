@@ -2,7 +2,7 @@
 
 use crate::binding::MouseBinding;
 use crate::color::{ColorRole, Rgba};
-use crate::error::DesktopError;
+use crate::error::{DesktopError, ErrorCode};
 use std::collections::BTreeMap;
 
 /// `input.scroll.linesPerStep` before validation (`types.either int str`).
@@ -270,12 +270,254 @@ impl Default for DesktopSettings {
 impl DesktopSettings {
     /// Back to raw option values (lossless; used by the emitter/codec tests).
     pub fn to_raw(&self) -> RawDesktopSettings {
-        todo!("A1")
+        let (bg, theme, shadow, font) =
+            (&self.background, &self.theme, &self.effects.drop_shadow, &self.shell.font);
+        RawDesktopSettings {
+            background_image: bg.image.clone(),
+            background_fit: bg.fit.as_str().into(),
+            background_color: bg.color.as_ref().map(|c| c.raw.clone()),
+            theme_preset: theme.preset.as_str().into(),
+            theme_colors: theme.colors.iter().map(|(role, c)| (*role, c.raw.clone())).collect(),
+            theme_border_width: theme.border_width.into(),
+            shadow_enable: shadow.enable,
+            shadow_offset_x: shadow.offset_x.into(),
+            shadow_offset_y: shadow.offset_y.into(),
+            shadow_radius: shadow.radius.into(),
+            shadow_spread: shadow.spread.into(),
+            shadow_color: shadow.color.raw.clone(),
+            shadow_opacity: shadow.opacity.into(),
+            opacity_focused: self.effects.opacity_focused.into(),
+            opacity_unfocused: self.effects.opacity_unfocused.into(),
+            font_source: font.source.as_str().into(),
+            font_family: font.family.clone(),
+            font_path: font.path.clone(),
+            font_scale: font.scale.into(),
+            font_size: font.size.into(),
+            font_line_spacing: font.line_spacing.into(),
+            font_padding: font.padding.into(),
+            font_weight: font.weight.as_str().into(),
+            font_antialias: font.antialias,
+            mouse_bindings: self.mouse.bindings.iter().map(|b| b.raw.clone()).collect(),
+            chord_window_ms: self.mouse.chord_window_ms.into(),
+            chord_slop_px: self.mouse.chord_slop_px.into(),
+            scroll_lines_per_step: match self.scroll.lines_per_step {
+                // An out-of-range value maps to 0 so re-validation rejects it.
+                ScrollStep::Lines(n) => RawScrollStep::Int(i64::try_from(n).unwrap_or(0)),
+                ScrollStep::Page => RawScrollStep::Str("page".into()),
+            },
+            scroll_invert: self.scroll.invert,
+            scroll_follows_pointer: self.scroll.follows_pointer,
+        }
+    }
+}
+
+impl FontSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            FontSource::Builtin => "builtin",
+            FontSource::Plan9 => "plan9",
+        }
+    }
+}
+
+impl FontWeight {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            FontWeight::Normal => "normal",
+            FontWeight::Bold => "bold",
+        }
+    }
+}
+
+impl ColorValue {
+    /// Validates a colour and keeps its original spelling.
+    pub fn parse(s: &str) -> Result<Self, crate::color::ColorError> {
+        Ok(ColorValue { raw: s.to_string(), rgba: Rgba::parse(s)? })
+    }
+}
+
+/// Absolute guest path: 2…1024 bytes, no control bytes, no empty, `.` or
+/// `..` components.
+pub fn validate_guest_path(p: &str) -> bool {
+    let Some(rest) = p.strip_prefix('/') else { return false };
+    (2..=1024).contains(&p.len())
+        && !p.bytes().any(|b| b < 0x20 || b == 0x7F)
+        && rest.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+}
+
+fn fail(code: ErrorCode, path: &str, detail: String) -> DesktopError {
+    DesktopError { code, path: path.to_string(), detail }
+}
+
+fn ranged(v: i64, lo: i64, hi: i64, code: ErrorCode, path: &str) -> Result<i64, DesktopError> {
+    if (lo..=hi).contains(&v) {
+        Ok(v)
+    } else {
+        Err(fail(code, path, format!("{v} is outside {lo}..={hi}")))
+    }
+}
+
+fn unsigned(v: i64, hi: i64, code: ErrorCode, path: &str) -> Result<u32, DesktopError> {
+    Ok(ranged(v, 0, hi, code, path)? as u32)
+}
+
+fn color(s: &str, path: &str) -> Result<ColorValue, DesktopError> {
+    ColorValue::parse(s)
+        .map_err(|_| fail(ErrorCode::Color, path, format!("{s:?} is not #RRGGBB or #RRGGBBAA")))
+}
+
+fn guest_path(p: &str, path: &str) -> Result<(), DesktopError> {
+    if validate_guest_path(p) {
+        Ok(())
+    } else {
+        Err(fail(ErrorCode::Path, path, format!("{p:?} is not a normalized absolute guest path")))
     }
 }
 
 /// First-failure validation in the order documented in `CONTRACT.md`.
 pub fn validate(raw: &RawDesktopSettings) -> Result<DesktopSettings, DesktopError> {
-    let _ = raw;
-    todo!("A1")
+    use ErrorCode as E;
+    if let Some(p) = &raw.background_image {
+        guest_path(p, "background.image")?;
+    }
+    let fit = Fit::parse(&raw.background_fit).ok_or_else(|| {
+        fail(E::Fit, "background.fit", format!("unknown fit {:?}", raw.background_fit))
+    })?;
+    let bg_color =
+        raw.background_color.as_deref().map(|c| color(c, "background.color")).transpose()?;
+    let preset = Preset::parse(&raw.theme_preset).ok_or_else(|| {
+        fail(E::Preset, "theme.preset", format!("unknown preset {:?}", raw.theme_preset))
+    })?;
+    let mut colors = BTreeMap::new();
+    for (role, value) in &raw.theme_colors {
+        colors.insert(*role, color(value, &format!("theme.colors.{}", role.key()))?);
+    }
+    let border_width = unsigned(raw.theme_border_width, 16, E::Border, "theme.borderWidth")?;
+    let offset_x =
+        ranged(raw.shadow_offset_x, -128, 128, E::Shadow, "effects.dropShadow.offsetX")? as i32;
+    let offset_y =
+        ranged(raw.shadow_offset_y, -128, 128, E::Shadow, "effects.dropShadow.offsetY")? as i32;
+    let radius = unsigned(raw.shadow_radius, 64, E::Shadow, "effects.dropShadow.radius")?;
+    let spread = unsigned(raw.shadow_spread, 32, E::Shadow, "effects.dropShadow.spread")?;
+    let shadow_color = color(&raw.shadow_color, "effects.dropShadow.color")?;
+    let shadow_opacity =
+        unsigned(raw.shadow_opacity, 100, E::Opacity, "effects.dropShadow.opacity")? as u8;
+    let focused =
+        unsigned(raw.opacity_focused, 100, E::Opacity, "effects.windowOpacity.focused")? as u8;
+    let unfocused =
+        unsigned(raw.opacity_unfocused, 100, E::Opacity, "effects.windowOpacity.unfocused")? as u8;
+
+    let source = match raw.font_source.as_str() {
+        "builtin" => FontSource::Builtin,
+        "plan9" => FontSource::Plan9,
+        other => {
+            return Err(fail(
+                E::FontSource,
+                "shell.font.source",
+                format!("unknown font source {other:?}"),
+            ));
+        }
+    };
+    if raw.font_family != "mono" {
+        return Err(fail(
+            E::FontSource,
+            "shell.font.family",
+            format!("unknown family {:?}", raw.font_family),
+        ));
+    }
+    if let Some(p) = &raw.font_path {
+        guest_path(p, "shell.font.path")?;
+    }
+    match (source, &raw.font_path) {
+        (FontSource::Builtin, Some(_)) => {
+            return Err(fail(
+                E::FontSource,
+                "shell.font.path",
+                "builtin font requires a null path".into(),
+            ));
+        }
+        (FontSource::Plan9, None) => {
+            return Err(fail(
+                E::FontSource,
+                "shell.font.path",
+                "plan9 font requires a path".into(),
+            ));
+        }
+        (FontSource::Plan9, Some(p)) if !p.ends_with(".font") => {
+            return Err(fail(E::Path, "shell.font.path", format!("{p:?} does not end with .font")));
+        }
+        _ => {}
+    }
+    let scale = ranged(raw.font_scale, 1, 6, E::FontMetrics, "shell.font.scale")? as u32;
+    if raw.font_size != 0 {
+        ranged(raw.font_size, 6, 96, E::FontMetrics, "shell.font.size")?;
+    }
+    let size = raw.font_size as u32;
+    let line_spacing =
+        unsigned(raw.font_line_spacing, 32, E::FontMetrics, "shell.font.lineSpacing")?;
+    let padding = unsigned(raw.font_padding, 32, E::FontMetrics, "shell.font.padding")?;
+    let weight = match raw.font_weight.as_str() {
+        "normal" => FontWeight::Normal,
+        "bold" => FontWeight::Bold,
+        other => {
+            return Err(fail(
+                E::FontWeight,
+                "shell.font.weight",
+                format!("unknown weight {other:?}"),
+            ));
+        }
+    };
+
+    let bindings = crate::binding::parse_list(&raw.mouse_bindings)?;
+    let chord_window_ms =
+        unsigned(raw.chord_window_ms, 250, E::ChordTiming, "input.mouse.chordWindowMs")?;
+    let chord_slop_px = unsigned(raw.chord_slop_px, 32, E::ChordTiming, "input.mouse.chordSlopPx")?;
+    let lines_per_step = match &raw.scroll_lines_per_step {
+        RawScrollStep::Int(n) if *n >= 1 => ScrollStep::Lines(*n as u64),
+        RawScrollStep::Str(s) if s == "page" => ScrollStep::Page,
+        other => {
+            return Err(fail(
+                E::Scroll,
+                "input.scroll.linesPerStep",
+                format!("{other:?} is not a positive integer or \"page\""),
+            ));
+        }
+    };
+
+    Ok(DesktopSettings {
+        background: Background { image: raw.background_image.clone(), fit, color: bg_color },
+        theme: Theme { preset, colors, border_width },
+        effects: Effects {
+            drop_shadow: DropShadow {
+                enable: raw.shadow_enable,
+                offset_x,
+                offset_y,
+                radius,
+                spread,
+                color: shadow_color,
+                opacity: shadow_opacity,
+            },
+            opacity_focused: focused,
+            opacity_unfocused: unfocused,
+        },
+        shell: Shell {
+            font: ShellFont {
+                source,
+                family: raw.font_family.clone(),
+                path: raw.font_path.clone(),
+                scale,
+                size,
+                line_spacing,
+                padding,
+                weight,
+                antialias: raw.font_antialias,
+            },
+        },
+        mouse: MouseInput { bindings, chord_window_ms, chord_slop_px },
+        scroll: Scroll {
+            lines_per_step,
+            invert: raw.scroll_invert,
+            follows_pointer: raw.scroll_follows_pointer,
+        },
+    })
 }

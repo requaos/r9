@@ -30,7 +30,8 @@ impl Rgba {
         if !(hex.len() == 6 || hex.len() == 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(ColorError::Syntax);
         }
-        let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| ColorError::Syntax);
+        let byte =
+            |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| ColorError::Syntax);
         Ok(Self {
             r: byte(0)?,
             g: byte(2)?,

@@ -11,14 +11,19 @@ pub mod error;
 pub mod resolve;
 pub mod settings;
 
-pub use binding::{parse_list, BindingSyntaxError, Buttons, Modifiers, MouseBinding, Trigger, MAX_BINDINGS};
-pub use codec::{decode, encode, CodecError, DesktopFile, LaunchMeta, MAX_FILE_BYTES, WIRE_VERSION};
+pub use binding::{
+    BindingSyntaxError, Buttons, MAX_BINDINGS, Modifiers, MouseBinding, Trigger, parse_list,
+};
+pub use codec::{
+    CodecError, DesktopFile, LaunchMeta, MAX_FILE_BYTES, WIRE_VERSION, decode, encode,
+};
 pub use color::{ColorError, ColorRole, Rgba};
 pub use error::{DesktopError, ErrorCode};
 pub use resolve::{
-    resolve, FontSpec, InputSpec, Palette, ResolvedDesktop, ShadowSpec, WallpaperSpec,
+    FontSpec, InputSpec, Palette, ResolvedDesktop, ShadowSpec, WallpaperSpec, resolve,
 };
 pub use settings::{
-    validate, Background, ColorValue, DesktopSettings, DropShadow, Effects, Fit, FontSource, FontWeight, MouseInput,
-    Preset, RawDesktopSettings, RawScrollStep, Scroll, ScrollStep, Shell, ShellFont, Theme,
+    Background, ColorValue, DesktopSettings, DropShadow, Effects, Fit, FontSource, FontWeight,
+    MouseInput, Preset, RawDesktopSettings, RawScrollStep, Scroll, ScrollStep, Shell, ShellFont,
+    Theme, validate, validate_guest_path,
 };

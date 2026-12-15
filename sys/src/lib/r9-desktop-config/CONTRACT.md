@@ -19,16 +19,70 @@ bytes and binding masks are produced only by `resolve`.
 
 ## Validation order (first failure wins, identical to Nix assertion order)
 
-Table order of design §2: background.image, background.fit, background.color,
-theme.preset, theme.colors.<role> in `ColorRole::ALL` order, theme.borderWidth,
-effects.dropShadow.{offsetX,offsetY,radius,spread}, effects.dropShadow.color,
-effects.dropShadow.opacity, effects.windowOpacity.{focused,unfocused},
-shell.font.source, shell.font.path (incl. builtin⇒null / plan9⇒`.font`),
-shell.font.{scale,size,lineSpacing,padding}, shell.font.weight,
-input.mouse.bindings (per index: syntax; then duplicates/conflicts; then count ≤112),
-input.mouse.{chordWindowMs,chordSlopPx}, input.scroll.linesPerStep.
-`DesktopError::code()` returns the bare `E_DESKTOP_*` string; `path()` the dotted
-option path relative to `services.desktop` with `[i]` for list indices.
+Checks run exactly in this order; the first failing row is the only error
+reported. Ranges are inclusive and checked on the signed value before any
+unsigned conversion. `<path>` is the `DesktopError.path` string.
+
+| # | `<path>` | Check | Code (`E_DESKTOP_*`) |
+|---|---|---|---|
+| 1 | `background.image` | if non-null: guest path (below) | `PATH` |
+| 2 | `background.fit` | ∈ {cover, fill, contain, fit, stretch, center, tile} | `FIT` |
+| 3 | `background.color` | if non-null: colour (below) | `COLOR` |
+| 4 | `theme.preset` | ∈ {plan9-classic, dark, light} | `PRESET` |
+| 5 | `theme.colors.<role>` | each non-null role in `ColorRole::ALL` order: colour | `COLOR` |
+| 6 | `theme.borderWidth` | 0…16 | `BORDER` |
+| 7 | `effects.dropShadow.offsetX`, then `.offsetY` | −128…128 | `SHADOW` |
+| 8 | `effects.dropShadow.radius`, then `.spread` | 0…64, 0…32 | `SHADOW` |
+| 9 | `effects.dropShadow.color` | colour | `COLOR` |
+| 10 | `effects.dropShadow.opacity` | 0…100 | `OPACITY` |
+| 11 | `effects.windowOpacity.focused`, then `.unfocused` | 0…100 | `OPACITY` |
+| 12 | `shell.font.source` | ∈ {builtin, plan9} | `FONT_SOURCE` |
+| 13 | `shell.font.family` | == `mono` | `FONT_SOURCE` |
+| 14 | `shell.font.path` | if non-null: guest path | `PATH` |
+| 15 | `shell.font.path` | source builtin ⇒ path null | `FONT_SOURCE` |
+| 16 | `shell.font.path` | source plan9 ⇒ path non-null | `FONT_SOURCE` |
+| 17 | `shell.font.path` | source plan9 ⇒ path ends with `.font` | `PATH` |
+| 18 | `shell.font.scale`, `.size`, `.lineSpacing`, `.padding` | 1…6; 0 or 6…96; 0…32; 0…32 | `FONT_METRICS` |
+| 19 | `shell.font.weight` | ∈ {normal, bold} | `FONT_WEIGHT` |
+| 20 | `input.mouse.bindings[i]` | each index in list order: binding grammar | `BINDING` |
+| 21 | `input.mouse.bindings[j]` | smallest `j` whose trigger equals an earlier entry's (identical strings and alias spellings of one target count) | `BINDING_CONFLICT` |
+| 22 | `input.mouse.bindings` | length ≤ 112 (unreachable after row 21; kept for parity) | `BINDING` |
+| 23 | `input.mouse.chordWindowMs`, then `.chordSlopPx` | 0…250, 0…32 | `CHORD_TIMING` |
+| 24 | `input.scroll.linesPerStep` | `Int` ≥ 1 (any positive i64), or `Str` exactly `page` | `SCROLL` |
+
+* **Colour:** `#` + exactly 6 or 8 ASCII hex digits, either case, alpha last,
+  implicit `FF` (`ColorValue::parse`). The raw spelling is kept.
+* **Guest path** (`validate_guest_path`): starts with `/`; 2…1024 UTF-8 bytes;
+  no byte < 0x20 or 0x7F; no empty component (no `//`, no trailing `/`); no
+  `.` or `..` component (`.b`, `..b`, `b.` are fine). No host coercion.
+* **Binding grammar** (`MouseBinding::parse`): split on the first `=`; missing
+  ⇒ `MissingEquals`. Empty trigger ⇒ `NoButton`. Trigger tokens split on `+`
+  from `ctrl alt shift meta left middle right` in that order; target either a
+  whole alias (`middle`/`exec`=2, `plumb`=4, `cut`/`snarf`=1+2, `paste`=1+3)
+  or tokens from `button1 button2 button3` in that order. Per token, left to
+  right: wheel token (`wheel`, `wheelup`, `wheeldown`, `wheelleft`,
+  `wheelright`, `scroll`, `scrollup`, `scrolldown`, `button4`, `button5`) ⇒
+  `WheelToken`; unknown (incl. empty, uppercase, whitespace, alias mixed with
+  tokens) ⇒ `UnknownToken`; repeated ⇒ `RepeatedToken`; out of order ⇒
+  `NonCanonicalOrder`. Then a trigger with no button ⇒ `NoButton`; empty
+  target ⇒ `EmptyTarget`. The trigger side is fully checked before the target.
+  `Trigger::ALL` is the 112-element finite set (16 modifier subsets × 7 button
+  subsets); `Trigger`'s `Display` and `Buttons::target_string` give canonical text.
+
+`DesktopError::code()` returns the bare `E_DESKTOP_*` string; the `path` field is
+the dotted camelCase option path relative to `services.desktop` with `[i]` for
+list indices.
+
+## Resolution (`resolve`)
+
+Palette: preset table → each non-null `theme.colors` role → `background.color`
+(desktop role only). A translucent desktop is flattened with
+`Rgba::over_opaque` over the **preset's** desktop colour. Null
+`windowBgUnfocused`/`cursor` copy the resolved `windowBg`/`windowFg` (so an
+override of the parent propagates). Other roles keep their alpha. Shadow:
+`None` unless enabled and `(color.a × opacity + 50) / 100 > 0`, which becomes the
+colour alpha. Fit aliases collapse (`fill`→`cover`, `fit`→`contain`). Bindings
+stay in list order.
 
 ## Wire (`svc/desktop.cfg`, v1)
 
@@ -41,8 +95,44 @@ background.fit=cover       (then every non-null scalar, keys sorted bytewise)
 ...
 input.mouse.bindings=ctrl+right=button2   (repeated, list order, after the sorted scalars)
 ```
-UTF-8, LF only, split on first `=`, strings percent-escape `%`, CR, LF and all
-bytes < 0x20 and 0x7F as uppercase `%HH`. 64 KiB limit on encode and decode.
-Headerless legacy file: only `vdbar`, `workspaces`, `autolaunch`; customization
-= defaults (classic). Unknown key/version, duplicate scalar, missing scalar,
-bad escape, invalid UTF-8, CR → `CodecError`.
+Encoding (byte-exact; fixtures in `fixtures/`):
+
+* `version=1`, `vdbar=true|false`, `workspaces=<u32>`, one `autolaunch=` per
+  entry, then every non-null scalar leaf sorted bytewise by key, then one
+  `input.mouse.bindings=` per entry in list order. Every line ends in LF.
+* Keys are dotted camelCase paths relative to `services.desktop`: `background.{color,fit,image}`,
+  `effects.dropShadow.{color,enable,offsetX,offsetY,opacity,radius,spread}`,
+  `effects.windowOpacity.{focused,unfocused}`, `input.mouse.{chordSlopPx,chordWindowMs}`,
+  `input.scroll.{followsPointer,invert,linesPerStep}`,
+  `shell.font.{antialias,family,lineSpacing,padding,path,scale,size,source,weight}`,
+  `theme.borderWidth`, `theme.colors.<role>`, `theme.preset`. Null leaves
+  (`background.image`, `background.color`, `shell.font.path`, unset colours)
+  are omitted; an empty list emits no lines.
+* Booleans `true`/`false`; integers base-10 with optional `-`, no `+`, no
+  leading zeros, no `-0`; `linesPerStep` is the integer or the literal `page`.
+* String values (including `autolaunch`, bindings and colours) keep the raw
+  spelling and escape `%`, every byte < 0x20 and 0x7F as uppercase `%HH`.
+  Nothing else is escaped (`#`, `=`, non-ASCII are data).
+* Settings are re-validated on encode (`Invalid`); output > 65536 bytes is
+  `TooLarge` (exactly 65536 is accepted).
+* `legacy: true` encodes the exact pre-v1 form `vdbar=…\nworkspaces=…\n` plus
+  raw `autolaunch=…\n` lines, and requires default settings
+  (`LegacyCustomized`) and no control bytes in launch names (`BadValue`).
+
+Decoding:
+
+1. > 65536 bytes ⇒ `TooLarge`; not UTF-8 ⇒ `InvalidUtf8`; any CR ⇒
+   `CarriageReturn`. A missing final LF is tolerated.
+2. First line `version=<v>`: `v` must be exactly `1` (`UnsupportedVersion`).
+   Otherwise the file is headerless legacy.
+3. Each line splits on the first `=` (`MissingEquals`, including empty lines).
+   Line order is not enforced except that list entries keep their order.
+4. v1: unknown key (including a bad `theme.colors.<role>`) ⇒ `UnknownKey`;
+   repeated `version`/`vdbar`/`workspaces`/scalar ⇒ `DuplicateKey`; malformed
+   bool/int/u32 or an unescaped control byte ⇒ `BadValue`; `%` not followed by
+   two uppercase hex digits encoding a byte that must be escaped ⇒ `BadEscape`.
+5. Missing `vdbar`, then `workspaces`, then the first missing non-null scalar
+   in sorted key order ⇒ `MissingKey`.
+6. The resulting `RawDesktopSettings` must pass `validate` (`Invalid`).
+7. Legacy: only `vdbar`, `workspaces`, `autolaunch` (values raw, not
+   unescaped; control bytes ⇒ `BadValue`); settings = defaults; `legacy = true`.
