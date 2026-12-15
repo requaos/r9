@@ -170,7 +170,7 @@ impl SnapshotTable {
             let level = bytes[at + 10];
             let name_len =
                 u16::from_le_bytes(bytes[at + 11..at + 13].try_into().expect("two bytes")) as usize;
-            if name_len > rec_len - SNAP_FIXED_SIZE {
+            if name_len > MAX_NAME || name_len != rec_len - SNAP_FIXED_SIZE {
                 return Err(FossilError::CorruptSnapshot(index));
             }
             let name_at = at + 13;

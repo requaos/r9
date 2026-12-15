@@ -477,3 +477,20 @@ fn a_commit_requests_level_three_and_the_tag_says_no_compression() {
     assert_eq!(tag.compression_algo, COMPRESS_NONE, "the codec stored the bytes raw");
     assert_eq!(tag.original_size, expected.len() as u64);
 }
+
+#[test]
+fn decode_refuses_snapshot_name_longer_than_max_name() {
+    let oversize_name_len = fossil::dir::MAX_NAME + 1;
+    let rec_len = (45 + oversize_name_len) as u16;
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&fossil::snapshot::SNAP_MAGIC);
+    raw.push(fossil::snapshot::SNAP_VERSION);
+    raw.extend_from_slice(&1u64.to_le_bytes());
+    raw.extend_from_slice(&rec_len.to_le_bytes());
+    raw.extend_from_slice(&100u64.to_le_bytes());
+    raw.push(3);
+    raw.extend_from_slice(&(oversize_name_len as u16).to_le_bytes());
+    raw.resize(raw.len() + oversize_name_len, b'a');
+    raw.extend_from_slice(&[0x11u8; 32]);
+    assert_eq!(SnapshotTable::decode(&raw), Err(FossilError::CorruptSnapshot(0)));
+}

@@ -9,12 +9,13 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
 use venti::score::Score;
+use venti::tag::BlockType;
 
 /// The byte-bounded block cache.
 pub struct BlockCache {
     capacity: usize,
     used: usize,
-    blocks: BTreeMap<Score, Vec<u8>>,
+    blocks: BTreeMap<Score, (Option<BlockType>, Vec<u8>)>,
     order: VecDeque<Score>,
 }
 
@@ -51,15 +52,32 @@ impl BlockCache {
 
     /// The cached bytes for `score`, or `None` on a miss.
     pub fn get(&mut self, score: &Score) -> Option<Vec<u8>> {
+        self.blocks.get(score).map(|(_, bytes)| bytes.clone())
+    }
+
+    /// The cached `(BlockType, bytes)` for `score`, when typed.
+    pub(crate) fn get_typed(&mut self, score: &Score) -> Option<(Option<BlockType>, Vec<u8>)> {
         self.blocks.get(score).cloned()
     }
 
     /// Cache `bytes` under `score`, evicting the oldest blocks until it fits.
     pub fn put(&mut self, score: Score, bytes: Vec<u8>) {
+        self.put_entry(score, None, bytes);
+    }
+
+    /// Cache `bytes` with its verified `BlockType`.
+    pub(crate) fn put_typed(&mut self, score: Score, kind: BlockType, bytes: Vec<u8>) {
+        self.put_entry(score, Some(kind), bytes);
+    }
+
+    fn put_entry(&mut self, score: Score, kind: Option<BlockType>, bytes: Vec<u8>) {
         if self.capacity == 0 || bytes.len() > self.capacity {
             return;
         }
-        if self.blocks.contains_key(&score) {
+        if let Some(existing) = self.blocks.get_mut(&score) {
+            if existing.0.is_none() && kind.is_some() {
+                existing.0 = kind;
+            }
             return;
         }
         while self.used + bytes.len() > self.capacity {
@@ -69,13 +87,13 @@ impl BlockCache {
         }
         self.used += bytes.len();
         self.order.push_back(score);
-        self.blocks.insert(score, bytes);
+        self.blocks.insert(score, (kind, bytes));
     }
 
     /// Evict the oldest block; `false` when the cache is empty.
     fn evict_oldest(&mut self) -> bool {
         while let Some(oldest) = self.order.pop_front() {
-            if let Some(bytes) = self.blocks.remove(&oldest) {
+            if let Some((_, bytes)) = self.blocks.remove(&oldest) {
                 self.used -= bytes.len();
                 return true;
             }

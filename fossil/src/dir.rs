@@ -136,6 +136,7 @@ pub fn encode_entry(entry: &DirEntry, out: &mut Vec<u8>) -> Result<()> {
 }
 
 /// An in-memory directory: the bytes and the newest record offset per name.
+#[derive(Clone)]
 pub struct Dir {
     bytes: Vec<u8>,
     live: BTreeMap<Vec<u8>, usize>,

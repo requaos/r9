@@ -108,7 +108,7 @@ pub fn path_of(block: u64, depth: u8) -> Option<[u16; MAX_DEPTH]> {
     }
     let mut path = [0u16; MAX_DEPTH];
     if depth == 0 {
-        return if block < SCORES_PER_BLOCK as u64 { Some(path) } else { None };
+        return (block == 0).then_some(path);
     }
     let reach = (SCORES_PER_BLOCK as u64).checked_pow(depth as u32)?;
     if block >= reach {
@@ -194,7 +194,7 @@ pub fn write<D: BlockDevice, S: TphtStore<WORDS>>(
     for block_index in first..=last {
         let block_start = block_index * BLOCK_SIZE as u64;
         let copy_start = offset.max(block_start);
-        let copy_end = end.min(block_start + BLOCK_SIZE as u64);
+        let copy_end = end.min(block_start.saturating_add(BLOCK_SIZE as u64));
         let within = (copy_start - block_start) as usize;
         let from = (copy_start - offset) as usize;
         let to = (copy_end - offset) as usize;
@@ -255,7 +255,10 @@ fn read_block<D: BlockDevice, S: TphtStore<WORDS>>(
         if score == ZERO_SCORE {
             return Ok(vec![0u8; BLOCK_SIZE]);
         }
-        let block = get_block(store, cache, &score)?;
+        let (kind, block) = get_typed_block(store, cache, &score)?;
+        if kind != BlockType::Pointer {
+            return Err(FossilError::Corrupt("expected pointer block"));
+        }
         if block.len() != BLOCK_SIZE {
             return Err(FossilError::Corrupt("a pointer block is not 64 KiB"));
         }
@@ -265,7 +268,10 @@ fn read_block<D: BlockDevice, S: TphtStore<WORDS>>(
     if score == ZERO_SCORE {
         return Ok(vec![0u8; BLOCK_SIZE]);
     }
-    let data = get_block(store, cache, &score)?;
+    let (leaf_kind, data) = get_typed_block(store, cache, &score)?;
+    if leaf_kind != BlockType::Data {
+        return Err(FossilError::Corrupt("expected data block"));
+    }
     if data.len() > BLOCK_SIZE {
         return Err(FossilError::Corrupt("a data block is larger than 64 KiB"));
     }
@@ -274,28 +280,32 @@ fn read_block<D: BlockDevice, S: TphtStore<WORDS>>(
     Ok(block)
 }
 
-/// Read a block through the cache, for a caller that discovers a file's root
-/// before it knows the file's size.
+/// Read a block and its `BlockType` through the cache, for a caller that
+/// discovers a file's root before it knows the file's size.
 pub(crate) fn block<D: BlockDevice, S: TphtStore<WORDS>>(
     store: &VentiStore<D, S>,
     cache: &mut BlockCache,
     score: &Score,
-) -> Result<Vec<u8>> {
-    get_block(store, cache, score)
+) -> Result<(BlockType, Vec<u8>)> {
+    get_typed_block(store, cache, score)
 }
 
-/// Read a block through the cache, falling through to the store on a miss.
-fn get_block<D: BlockDevice, S: TphtStore<WORDS>>(
+/// Read a block and its `BlockType` through the cache, falling through to the
+/// store on a miss.
+fn get_typed_block<D: BlockDevice, S: TphtStore<WORDS>>(
     store: &VentiStore<D, S>,
     cache: &mut BlockCache,
     score: &Score,
-) -> Result<Vec<u8>> {
-    if let Some(bytes) = cache.get(score) {
-        return Ok(bytes);
+) -> Result<(BlockType, Vec<u8>)> {
+    if let Some((Some(kind), bytes)) = cache.get_typed(score) {
+        return Ok((kind, bytes));
     }
+    let tag_entry = store.entry_of(score).ok_or(venti::VentiError::NotFound)?;
+    let kind = BlockType::from_u8(tag_entry.tag.block_type)
+        .ok_or(FossilError::Corrupt("unknown block type"))?;
     let bytes = store.get(score)?;
-    cache.put(*score, bytes.clone());
-    Ok(bytes)
+    cache.put_typed(*score, kind, bytes.clone());
+    Ok((kind, bytes))
 }
 
 /// Set one leaf's score and rewrite the pointer path bottom-up.
@@ -316,6 +326,10 @@ fn set_leaf<D: BlockDevice, S: TphtStore<WORDS>>(
         let bytes = if score == ZERO_SCORE {
             vec![0u8; BLOCK_SIZE]
         } else {
+            let tag_entry = store.entry_of(&score).ok_or(venti::VentiError::NotFound)?;
+            if tag_entry.tag.block_type != BlockType::Pointer as u8 {
+                return Err(FossilError::Corrupt("expected pointer block"));
+            }
             let block = store.get(&score)?;
             if block.len() != BLOCK_SIZE {
                 return Err(FossilError::Corrupt("a pointer block is not 64 KiB"));
