@@ -3,6 +3,9 @@
 
 //! `ds/` — data-structure foundations for r9: succinct TPHT, Roaring bitmaps
 //! and `ClientSet`.
+//!
+//! Funnel Hashing is not built here. Any future implementation is limited to
+//! write-once ephemeral scratchpads, never the page cache, `FidTable` or a Venti index.
 extern crate alloc;
 
 // Unsafe code is confined to growing TPHT table pointers and SIMD kernels.
