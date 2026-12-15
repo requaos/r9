@@ -244,17 +244,6 @@ impl Entry {
             .with_valid(true)
     }
 
-    pub fn rw_user_text() -> Self {
-        Entry(0)
-            .with_access_permission(AccessPermission::AllRw)
-            .with_shareable(Shareable::Inner)
-            .with_accessed(true)
-            .with_uxn(false)
-            .with_pxn(true)
-            .with_mair_index(Mair::Normal)
-            .with_valid(true)
-    }
-
     pub fn rw_user_data() -> Self {
         Entry(0)
             .with_access_permission(AccessPermission::AllRw)
@@ -535,6 +524,7 @@ impl VaMapping {
 pub type RootPageTable = Table;
 
 impl RootPageTable {
+    #[cfg(test)]
     pub const fn empty() -> RootPageTable {
         RootPageTable { entries: [Entry::empty(); 512] }
     }
@@ -1074,6 +1064,7 @@ impl RootPageTable {
 
     /// Allocate one Level 3 table frame and demote the 2 MiB block at `va` in
     /// place.  On allocation failure leaves the Level 2 block untouched.
+    #[cfg(test)]
     pub fn demote_2m<A: PageAllocator, B: VmTrait>(
         &mut self,
         page_allocator: &mut A,

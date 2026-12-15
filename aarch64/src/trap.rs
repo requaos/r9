@@ -54,6 +54,7 @@ pub fn init() {
 /// this immediately after init() on raspi — the point where the combined
 /// trap::init always unmasked — while virt defers it until its GIC, timer and
 /// UART RX handlers are armed.
+#[cfg(not(all(platform = "virt", dev_exec)))]
 pub fn unmask_irq() {
     #[cfg(not(test))]
     // SAFETY: clearing DAIF.I is a PSTATE write — the caller contract
@@ -348,14 +349,9 @@ impl TrapFrame {
 
     /// The interrupted context's stack pointer (SP_EL0 on EL0 traps) — the
     /// exec entry-evidence print mirrors pc().
+    #[cfg(all(dev_exec, any(not(dev_churn), dev_bootchain)))]
     pub fn sp(&self) -> u64 {
         self.sp
-    }
-
-    /// The saved program status (SPSR_EL1) — the origin EL lives in the low
-    /// nibble (0 = EL0t), which the kernel-context-fault panic prints.
-    pub fn psr(&self) -> u64 {
-        self.psr
     }
 }
 

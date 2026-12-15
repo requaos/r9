@@ -34,6 +34,7 @@ const TICKS_PER_SEC: u64 = 1000;
 /// Print divider for the not(dev_exec) profile: one console line per
 /// second of ticks (the readable 1 Hz print-per-
 /// tick pacing is unchanged by the faster slice).
+#[cfg(not(dev_exec))]
 const PRINT_EVERY: u64 = TICKS_PER_SEC;
 
 static TICKS: AtomicU64 = AtomicU64::new(0);

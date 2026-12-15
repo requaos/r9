@@ -418,6 +418,7 @@ pub fn with_simd<R>(f: impl FnOnce(&KernelSimd) -> R) -> R {
 /// The example kernel SIMD routine: the XOR of every 16-byte block of
 /// `data` (its length a multiple of 16), on v0/v1.  Not on any hot path
 /// yet — the host tests and the boot self-test are its only callers.
+#[cfg(any(test, dev_exec))]
 pub fn xor_fold16(_simd: &KernelSimd, data: &[u8]) -> u128 {
     assert!(
         data.len().is_multiple_of(16),
@@ -455,6 +456,7 @@ pub fn xor_fold16(_simd: &KernelSimd, data: &[u8]) -> u128 {
 }
 
 /// [`xor_fold16`]'s scalar reference (each block read little-endian).
+#[cfg(any(test, dev_exec))]
 pub fn xor_fold16_scalar(data: &[u8]) -> u128 {
     data.chunks_exact(16).fold(0, |acc, b| acc ^ u128::from_le_bytes(b.try_into().unwrap()))
 }
@@ -489,6 +491,7 @@ fn restore_then_save(src: &FpState, dst: &mut FpState) {
 /// section must have been zero (the section really clobbered them), and
 /// the fold must match the scalar reference.  Runs before any process
 /// exists; leaves the registers unowned and zeroed.
+#[cfg(dev_exec)]
 pub fn selftest() -> Result<u128, &'static str> {
     static SLOT: core::cell::SyncUnsafeCell<FpState> =
         core::cell::SyncUnsafeCell::new(FpState::ZERO);

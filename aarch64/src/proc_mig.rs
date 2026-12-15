@@ -442,7 +442,7 @@ impl ProcMigHooks for Hooks {
     fn capture_proc_snap(&self, pid: u64) -> Result<ProcSnapData> {
         let (threads, sec_flags, frozen, fd_group, pgrp) = {
             let node = LockNode::new();
-            let mut table = PROC_TABLE.lock(&node);
+            let table = PROC_TABLE.lock(&node);
             let (sec_flags, family) = match table.procs.iter().flatten().find(|p| p.pid == pid) {
                 Some(proc) => {
                     if proc.state == ProcState::Moribund {

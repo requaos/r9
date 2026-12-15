@@ -38,7 +38,6 @@ mod fault;
 // production caller yet — the dev_exec boot self-test is its only one
 // — so non-exec configs compile it unused.
 #[allow(dead_code)]
-#[allow(dead_code)]
 mod aead_fault;
 mod fpu;
 #[allow(dead_code)]

@@ -43,15 +43,6 @@ pub fn init(dt: &DeviceTree) {
     port::console::set_mirror(port::devdraw::console_write);
 }
 
-/// devcons device write: the syscall PWRITE path for devcons
-/// chans (fd 1/2, opened "cons").  Byte-verbatim through the Console MCS
-/// lock + PL011 polled TX — shares the kernel print path's lock safely
-/// because the timer tick never prints under dev_exec (timer.rs
-/// gates it), so no IRQ-context code contends while this runs.
-pub fn cons_write(buf: &[u8]) -> u64 {
-    port::console::write_bytes(buf) as u64
-}
-
 /// devcons device read: drain the PL011 RX ring into `buf`,
 /// returning the byte count — 0 on empty (no blocking console-read this
 /// phase).  Under cfg(not(dev_exec)) no RX ring exists (bytes echo
@@ -68,11 +59,6 @@ pub fn cons_read(buf: &mut [u8]) -> usize {
     {
         serial
     }
-}
-
-#[cfg(not(dev_exec))]
-pub fn cons_read(_buf: &mut [u8]) -> u64 {
-    0
 }
 
 // ---------------------------------------------------------------------------
@@ -99,6 +85,7 @@ pub fn set_dtb_va(va: usize) {
 /// returning the count (0 when absent — the jitter mixing then carries
 /// the whole seed, the plan's documented fallback).  The DTB is immutable
 /// post-boot, so a re-parse at first read sees the same bytes main9 saw.
+#[cfg(dev_exec)]
 pub fn rng_seed_read(buf: &mut [u8]) -> usize {
     let va = DTB_VA.load(Ordering::Relaxed);
     if va == 0 {
@@ -139,6 +126,7 @@ pub fn rng_seed_read(buf: &mut [u8]) -> usize {
 /// TCG / 24 MHz HVF, a host-supplied boot constant); CNTPCT is the term
 /// that actually varies between back-to-back reads within one tick; the
 /// tick count folds in wall time.
+#[cfg(dev_exec)]
 pub fn random_jitter() -> u64 {
     use aarch64_cpu::registers::{CNTFRQ_EL0, CNTPCT_EL0, Readable};
     CNTFRQ_EL0.get() ^ CNTPCT_EL0.get() ^ super::timer::ticks()

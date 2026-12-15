@@ -10,7 +10,7 @@ use crate::vm;
 use port::Result;
 use port::console::Uart;
 use port::fdt::DeviceTree;
-use port::mem::{PhysRange, VirtRange};
+use port::mem::PhysRange;
 
 #[cfg(not(test))]
 use port::println;

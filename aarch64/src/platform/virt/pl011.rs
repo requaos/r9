@@ -16,11 +16,6 @@ use port::smp::LockRank;
 #[cfg(not(test))]
 use port::println;
 
-/// PL011's INTID on virt: the DTB carries interrupts = <0x00 0x01 0x04>
-/// (type SPI, num 1, level-high) -> INTID 32+1.  Being an SPI it needs the
-/// ITARGETSR cpu0 write, which gic::enable applies (research P6).
-pub const UART_INTID: u32 = 33;
-
 /// Handler-side access to the mapped PL011 registers (the
 /// typed RegBlock — register access by offset, never ad-hoc pointers).
 /// Published once when the console uart is created (before

@@ -281,21 +281,25 @@ pub(crate) fn attach() -> Result<SharedId, &'static str> {
 
 /// The segment a handle names, for as long as the caller holds the handle.
 /// Create a fresh shared segment for a file-backed ring node.
+#[cfg(dev_exec)]
 pub(crate) fn create() -> Result<SharedId, &'static str> {
     attach()
 }
 
 /// A fresh guest-RAM segment for `#V`'s `<id>/mem` (the `"vm"` segattach
 /// class): demand-zero pages the hypervisor maps into the guest.
+#[cfg(dev_vm)]
 pub(crate) fn vm_attach() -> Result<SharedId, &'static str> {
     attach()
 }
 
 /// Whether `id` still names a live shared segment.
+#[cfg(dev_exec)]
 pub(crate) fn alive(id: SharedId) -> bool {
     segment(id).is_some()
 }
 
+#[cfg(any(test, dev_exec))]
 fn install_ring_page_in_map(
     segment: &SharedSegment,
     page: usize,
@@ -337,6 +341,7 @@ fn settle_with_rollback<T>(
 
 /// Pin `id` and invoke `f` on the kernel's alias of the 4-byte ring word at
 /// `index`, allocating and zeroing its backing page on first use.
+#[cfg(dev_exec)]
 fn with_ring_word<R>(id: SharedId, index: usize, f: impl FnOnce(*mut u32) -> R) -> Option<R> {
     let offset = index.checked_mul(4)?;
     let page = offset & !(PAGE_SIZE_4K - 1);
@@ -385,12 +390,14 @@ fn with_ring_word<R>(id: SharedId, index: usize, f: impl FnOnce(*mut u32) -> R) 
 }
 
 /// Read one ring word from the kernel's alias.
+#[cfg(dev_exec)]
 pub(crate) fn ring_read(id: SharedId, index: usize) -> Option<u32> {
     // SAFETY: `with_ring_word` pins the segment and backing frame across the read.
     with_ring_word(id, index, |ptr| unsafe { ptr.read_volatile() })
 }
 
 /// Write one ring word through the kernel's alias.
+#[cfg(dev_exec)]
 pub(crate) fn ring_write(id: SharedId, index: usize, value: u32) {
     // SAFETY: `with_ring_word` pins the segment and backing frame across the write.
     let _ = with_ring_word(id, index, |ptr| unsafe { ptr.write_volatile(value) });

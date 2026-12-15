@@ -100,6 +100,7 @@ fn reading_at(cntpct: u64, cntfrq: u64) -> Option<(u64, u64)> {
 /// Epoch nanoseconds for NSEC(53): the PL031's epoch-seconds read
 /// anchored once against the generic timer's monotonic count, then the
 /// state's reading at each call.
+#[cfg(dev_exec)]
 pub fn nsec_epoch() -> Option<u64> {
     reading_at(CNTPCT_EL0.get(), CNTFRQ_EL0.get()).map(|(nsec, _)| nsec)
 }
