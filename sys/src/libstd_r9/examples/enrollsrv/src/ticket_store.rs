@@ -74,7 +74,8 @@ impl TicketStore {
         req: &ClaimRequest,
         now_unix: u64,
     ) -> Result<StagedTicket, &'static str> {
-        let content = fs::read_to_string(lock_path).map_err(|_| "failed reading locked ticket")?;
+        let mut content =
+            fs::read_to_string(lock_path).map_err(|_| "failed reading locked ticket")?;
 
         let mut domain = None;
         let mut user = None;
@@ -83,6 +84,7 @@ impl TicketStore {
         let mut expires_unix = None;
         let mut raw_token = [0u8; 32];
         let mut has_token = false;
+        let mut parse_err = None;
 
         for line in content.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
@@ -92,44 +94,66 @@ impl TicketStore {
                 "uid" => uid = v.trim().parse::<u32>().ok(),
                 "groups" => groups = parse_u64(v.trim()),
                 "expires_unix" => expires_unix = v.trim().parse::<u64>().ok(),
-                "token_blake3_key" => {
-                    raw_token = decode_hex_32(v.trim())?;
-                    has_token = true;
-                }
+                "token_blake3_key" => match decode_hex_32(v.trim()) {
+                    Ok(tok) => {
+                        raw_token = tok;
+                        has_token = true;
+                    }
+                    Err(e) => {
+                        parse_err = Some(e);
+                        break;
+                    }
+                },
                 _ => {}
             }
         }
 
-        if !has_token {
-            return Err("corrupt ticket: missing token key");
-        }
-        let token = raw_token;
+        let zeros = "\0".repeat(content.len());
+        content.replace_range(.., &zeros);
+        core::hint::black_box(content.as_bytes());
+        content.clear();
 
-        let mut id_hasher = Blake3::new();
-        id_hasher.update(b"r9 invite id");
-        id_hasher.update(&token);
-        let derived = id_hasher.finalize();
-        if !ct_eq(&derived[..16], &req.ticket_id) {
-            return Err("ticket_id binding mismatch");
-        }
+        let res = (|| {
+            if let Some(e) = parse_err {
+                return Err(e);
+            }
+            if !has_token {
+                return Err("corrupt ticket: missing token key");
+            }
 
-        let exp = expires_unix.ok_or("corrupt ticket: missing expires_unix")?;
-        if now_unix > exp {
-            return Err("enrollment ticket expired");
-        }
+            let mut id_hasher = Blake3::new();
+            id_hasher.update(b"r9 invite id");
+            id_hasher.update(&raw_token);
+            let derived = id_hasher.finalize();
+            if !ct_eq(&derived[..16], &req.ticket_id) {
+                return Err("ticket_id binding mismatch");
+            }
 
-        let expected_mac = blake3_keyed(&token, &req.static_x25519_pub);
-        if !ct_eq(&expected_mac, &req.claim_mac) {
-            return Err("claim MAC verification failed");
-        }
+            let exp = expires_unix.ok_or("corrupt ticket: missing expires_unix")?;
+            if now_unix > exp {
+                return Err("enrollment ticket expired");
+            }
 
-        Ok(StagedTicket {
-            domain: domain.ok_or("missing domain")?,
-            user: user.ok_or("missing user")?,
-            principal_uid: uid.ok_or("missing uid")?,
-            groups_mask: groups.ok_or("missing groups")?,
-            expires_unix: exp,
-        })
+            let mut expected_mac = blake3_keyed(&raw_token, &req.static_x25519_pub);
+            let mac_ok = ct_eq(&expected_mac, &req.claim_mac);
+            expected_mac.fill(0);
+            core::hint::black_box(&expected_mac);
+            if !mac_ok {
+                return Err("claim MAC verification failed");
+            }
+
+            Ok(StagedTicket {
+                domain: domain.ok_or("missing domain")?,
+                user: user.ok_or("missing user")?,
+                principal_uid: uid.ok_or("missing uid")?,
+                groups_mask: groups.ok_or("missing groups")?,
+                expires_unix: exp,
+            })
+        })();
+
+        raw_token.fill(0);
+        core::hint::black_box(&raw_token);
+        res
     }
 }
 

@@ -7,11 +7,11 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crypto::cert::{
-    CertFlags, DalekEd25519, Ed25519Signer, MESH_CERT_VERSION, MeshCert, authority_binding_id,
-    hash_auth_domain,
+    CertFlags, DalekEd25519, Ed25519Signer, MESH_CERT_VERSION, MeshCert, NoRevocations,
+    authority_binding_id, hash_auth_domain,
 };
 use crypto::noise_ik::node_id_from_pubkey;
 
@@ -41,7 +41,7 @@ pub struct EnrollmentSigner {
     /// The leaf lifetime in epochs.
     pub cert_lifetime_epochs: u16,
     signing_seed: [u8; 32],
-    next_serial: AtomicU32,
+    next_serial: AtomicU64,
     serial_ceiling: u32,
     serial_ledger_path: PathBuf,
 }
@@ -49,6 +49,7 @@ pub struct EnrollmentSigner {
 impl Drop for EnrollmentSigner {
     fn drop(&mut self) {
         self.signing_seed.fill(0);
+        core::hint::black_box(&self.signing_seed);
     }
 }
 
@@ -74,6 +75,9 @@ impl EnrollmentSigner {
         if (edge_cert.cert_flags & CertFlags::NODE) == 0 {
             return Err("edge_cert must assert CertFlags::NODE (0x01)");
         }
+        if edge_cert.domain_hash != domain_hash {
+            return Err("edge_cert domain_hash mismatch");
+        }
         if serial_start == 0 || serial_start > serial_ceiling {
             return Err("invalid delegated serial partition");
         }
@@ -86,9 +90,26 @@ impl EnrollmentSigner {
                 if sub.domain_hash != domain_hash {
                     return Err("subca_cert domain_hash mismatch");
                 }
+                if sub.serial_id() != u32::from(issuer_kid) {
+                    return Err("subca_cert serial does not match issuer_kid");
+                }
                 let sign_pub = DalekEd25519.pubkey_from_seed(&signing_seed);
                 if authority_binding_id(&sub.static_x25519_pub, &sign_pub) != sub.node_id {
                     return Err("subca_cert does not bind this signing key");
+                }
+                if sub
+                    .verify(
+                        &DalekEd25519,
+                        &NoRevocations,
+                        &domain_hash,
+                        &root_ca_pub,
+                        CertFlags::AUTHORITY,
+                        current_epoch,
+                        None,
+                    )
+                    .is_err()
+                {
+                    return Err("subca_cert failed root verification");
                 }
                 sub.groups_mask()
             }
@@ -96,8 +117,16 @@ impl EnrollmentSigner {
         };
 
         let ledger_path = serial_ledger_path.into();
-        let start = read_watermark(&ledger_path).unwrap_or(serial_start);
-        if start > serial_ceiling {
+        let start = if ledger_path.exists() {
+            let wm = read_watermark(&ledger_path).ok_or("corrupt serial ledger watermark")?;
+            if wm < u64::from(serial_start) {
+                return Err("serial ledger watermark below delegated partition");
+            }
+            wm
+        } else {
+            u64::from(serial_start)
+        };
+        if start > u64::from(serial_ceiling) {
             return Err("delegated certificate serial partition exhausted");
         }
 
@@ -113,7 +142,7 @@ impl EnrollmentSigner {
             current_epoch,
             cert_lifetime_epochs,
             signing_seed,
-            next_serial: AtomicU32::new(start),
+            next_serial: AtomicU64::new(start),
             serial_ceiling,
             serial_ledger_path: ledger_path,
         })
@@ -139,7 +168,13 @@ impl EnrollmentSigner {
         }
 
         let serial = self.allocate_serial()?;
-        let expires_epoch = self.current_epoch.saturating_add(self.cert_lifetime_epochs);
+        let mut expires_epoch = self.current_epoch.saturating_add(self.cert_lifetime_epochs);
+        if let Some(sub) = self.subca_cert {
+            if self.current_epoch > sub.expires_epoch() {
+                return Err("subca_cert expired");
+            }
+            expires_epoch = expires_epoch.min(sub.expires_epoch());
+        }
         let static_x25519_pub = *peer_x25519_pub;
         let mut cert = MeshCert::empty();
         cert.version = MESH_CERT_VERSION;
@@ -183,13 +218,23 @@ impl EnrollmentSigner {
     }
 
     fn allocate_serial(&self) -> Result<u32, &'static str> {
-        let serial = self.next_serial.fetch_add(1, Ordering::SeqCst);
-        if serial == 0 || serial > self.serial_ceiling {
-            return Err("delegated certificate serial partition exhausted");
-        }
-        fs::write(&self.serial_ledger_path, (serial + 1).to_string())
+        let ceiling = u64::from(self.serial_ceiling);
+        let serial = self
+            .next_serial
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                if cur == 0 || cur > ceiling {
+                    None
+                } else {
+                    Some(cur + 1)
+                }
+            })
+            .map_err(|_| "delegated certificate serial partition exhausted")?;
+        let next = serial + 1;
+        let tmp = self.serial_ledger_path.with_extension("tmp");
+        fs::write(&tmp, next.to_string()).map_err(|_| "failed persisting serial watermark")?;
+        fs::rename(&tmp, &self.serial_ledger_path)
             .map_err(|_| "failed persisting serial watermark")?;
-        Ok(serial)
+        Ok(serial as u32)
     }
 
     /// Merge `serials` into the authority's `revoked.roar` and re-sign it.
@@ -205,7 +250,7 @@ impl EnrollmentSigner {
     }
 }
 
-fn read_watermark(path: &Path) -> Option<u32> {
+fn read_watermark(path: &Path) -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
@@ -387,6 +432,74 @@ mod tests {
         assert_eq!(
             second.mint_member_cert(&ticket(), &peer),
             Err("delegated certificate serial partition exhausted")
+        );
+    }
+
+    #[test]
+    fn corrupt_ledger_fails_closed_and_u32_max_ceiling_does_not_wrap() {
+        let dir = scratch("corrupt");
+        let seed = [0x11; 32];
+        let root_pub = DalekEd25519.pubkey_from_seed(&seed);
+        let ledger = dir.join("serial");
+        fs::write(&ledger, "not-a-number\n").unwrap();
+        assert!(
+            EnrollmentSigner::new(
+                "lab.r9",
+                1,
+                root_pub,
+                1,
+                seed,
+                None,
+                edge_cert(),
+                1,
+                100,
+                5,
+                10,
+                &ledger,
+            )
+            .is_err(),
+            "corrupt serial ledger must fail closed"
+        );
+
+        let max_ledger = dir.join("max-serial");
+        let signer = EnrollmentSigner::new(
+            "lab.r9",
+            1,
+            root_pub,
+            1,
+            seed,
+            None,
+            edge_cert(),
+            1,
+            100,
+            u32::MAX,
+            u32::MAX,
+            &max_ledger,
+        )
+        .expect("u32::MAX partition");
+        let peer = X25519.pubkey_from_secret(&[0x42; 32]);
+        assert_eq!(signer.mint_member_cert(&ticket(), &peer).unwrap().serial_id(), u32::MAX);
+        assert_eq!(
+            signer.mint_member_cert(&ticket(), &peer),
+            Err("delegated certificate serial partition exhausted")
+        );
+        // Restarting after u32::MAX must remain exhausted rather than wrapping to 0 or serial_start.
+        assert!(
+            EnrollmentSigner::new(
+                "lab.r9",
+                1,
+                root_pub,
+                1,
+                seed,
+                None,
+                edge_cert(),
+                1,
+                100,
+                u32::MAX,
+                u32::MAX,
+                &max_ledger,
+            )
+            .is_err()
         );
     }
 }

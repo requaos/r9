@@ -100,7 +100,7 @@ fn serve(args: &[String]) -> Result<(), String> {
     let addr = arg(args, "addr").unwrap_or("0.0.0.0:5640");
     let domain = arg(args, "dom").ok_or("missing dom=")?;
     let ca_priv = arg(args, "ca_priv").ok_or("missing ca_priv=")?;
-    let seed = read_seed(ca_priv)?;
+    let mut seed = read_seed(ca_priv)?;
     let ca_kid = arg_u16(args, "ca_kid", 1)?;
     let issuer_kid = arg_u16(args, "issuer_kid", ca_kid)?;
     let ca_pub = match arg(args, "ca_pub") {
@@ -121,7 +121,8 @@ fn serve(args: &[String]) -> Result<(), String> {
     let lifetime = arg_u16(args, "lifetime", 100)?;
     let serial_start = arg_u32(args, "serial_start", 100_000)?;
     let serial_ceiling = arg_u32(args, "serial_ceiling", 199_999)?;
-    let pop_notify_key = read_hex32(arg(args, "pop_notify_key").ok_or("missing pop_notify_key=")?)?;
+    let mut pop_notify_key =
+        read_hex32(arg(args, "pop_notify_key").ok_or("missing pop_notify_key=")?)?;
     let pop_ttl = arg_u16(args, "pop_ttl", 120)?;
     let crl_path = arg(args, "crl_path").map(std::path::PathBuf::from);
 
@@ -138,7 +139,10 @@ fn serve(args: &[String]) -> Result<(), String> {
         serial_start,
         serial_ceiling,
         serial_ledger,
-    )?;
+    );
+    seed.fill(0);
+    core::hint::black_box(&seed);
+    let signer = signer?;
     let service = EnrollmentService::new(
         TicketStore::new(invites_dir),
         signer,
@@ -146,6 +150,8 @@ fn serve(args: &[String]) -> Result<(), String> {
         pop_ttl,
         crl_path,
     );
+    pop_notify_key.fill(0);
+    core::hint::black_box(&pop_notify_key);
     let mut handler = EnrollHandler::new(service);
 
     let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;

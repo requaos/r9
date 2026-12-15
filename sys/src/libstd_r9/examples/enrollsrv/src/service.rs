@@ -75,13 +75,14 @@ impl EnrollmentService {
 
     /// Reap expired pending members and sign their serials into the CRL.
     pub fn reap_and_revoke(&mut self, now_unix: u64) -> Result<Vec<u32>, String> {
-        let expired = self.tracker.reap_expired(now_unix);
+        let expired = self.tracker.expired_serials(now_unix);
         if expired.is_empty() {
             return Ok(expired);
         }
         if let Some(path) = &self.crl_path {
             self.signer.revoke_serials(path, &expired)?;
         }
+        self.tracker.remove_pending(&expired);
         Ok(expired)
     }
 
