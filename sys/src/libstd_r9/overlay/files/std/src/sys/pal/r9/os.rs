@@ -252,22 +252,14 @@ pub(super) fn wait_for_exit(pid: u32) -> io::Result<()> {
     let name = proc_name(pid, b"/ctl", &mut name);
     loop {
         let fd = cvt(raw::open(name, raw::OWRITE))?;
-        let written = raw::pwrite(fd, b"waitstop", raw::STREAM);
-        // The kernel's words are read before the close can change them.
-        let interrupted = written == -1 && error_holds(b"interrupted");
+        // Read errstr once before close so ERRSTR(41)'s swap preserves the error.
+        let written = cvt(raw::pwrite(fd, b"waitstop", raw::STREAM));
         let _ = raw::close(fd);
-        if !interrupted {
-            return cvt(written).map(drop);
+        match written {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            other => return other.map(drop),
         }
     }
-}
-
-/// Whether the last error holds `part`: the kernel's `errstr`, to its NUL.
-fn error_holds(part: &[u8]) -> bool {
-    let mut text = [0u8; raw::ERRMAX];
-    raw::errstr(&mut text);
-    let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
-    text[..end].windows(part.len()).any(|w| w == part)
 }
 
 /// "/proc/", the pid's digits, `file` and the NUL — the name as every

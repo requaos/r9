@@ -287,7 +287,7 @@ impl Command {
         let mut status = status;
         while status < 3 {
             let higher = cvt(raw::dup(status, -1))?;
-            kept.fds.push(status);
+            kept.fds.push(higher);
             status = higher;
         }
 
@@ -352,22 +352,20 @@ impl Command {
         }
         for path in &side.removes {
             // A variable that is not there is gone already, as in the child.
-            if raw::remove(path) == -1 && !last_error(b"exist") {
-                return last_error_io();
+            if let Err(err) = cvt(raw::remove(path))
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                return err;
             }
         }
         for (path, value) in &side.sets {
-            let fd = raw::create(path, raw::OWRITE, 0o664);
-            if fd == -1 {
-                return last_error_io();
-            }
-            let fd = fd as usize;
-            let error = match write_all(fd, value) {
-                Ok(()) => None,
-                Err(()) => Some(last_error_io()),
+            let fd = match cvt(raw::create(path, raw::OWRITE, 0o664)) {
+                Ok(fd) => fd,
+                Err(err) => return err,
             };
+            let written = env::write_all(fd, value);
             let _ = raw::close(fd);
-            if let Some(err) = error {
+            if let Err(err) = written {
                 return err;
             }
         }
@@ -442,14 +440,14 @@ fn to_child_stdio(
             let fd =
                 cvt(raw::open(b"/dev/null\0", if readable { raw::OREAD } else { raw::OWRITE }))?;
             kept.fds.push(fd);
-            Ok((Some(fd), None))
+            Ok((Some(source(fd, kept)?), None))
         }
         Stdio::MakePipe => {
             let (reader, writer) = pipe::pipe()?;
             let (child, ours) = if readable { (reader, writer) } else { (writer, reader) };
             let fd = child.descriptor();
             kept.pipes.push(child);
-            Ok((Some(fd), Some(ours)))
+            Ok((Some(source(fd, kept)?), Some(ours)))
         }
         Stdio::File(file) => Ok((Some(source(file.descriptor(), kept)?), None)),
         Stdio::Parent(fd) => Ok((Some(source(*fd, kept)?), None)),
@@ -460,13 +458,12 @@ fn to_child_stdio(
 /// The descriptor the child dup's a given one from: itself at 3 or above,
 /// a copy otherwise — at 0, 1 or 2 another stream's dup would take it
 /// away.
-fn source(fd: usize, kept: &mut Kept) -> io::Result<usize> {
-    if fd >= 3 {
-        return Ok(fd);
+fn source(mut fd: usize, kept: &mut Kept) -> io::Result<usize> {
+    while fd < 3 {
+        fd = cvt(raw::dup(fd, -1))?;
+        kept.fds.push(fd);
     }
-    let copy = cvt(raw::dup(fd, -1))?;
-    kept.fds.push(copy);
-    Ok(copy)
+    Ok(fd)
 }
 
 /// What stands open for the child until the fork is done: the parent's
@@ -530,8 +527,12 @@ impl ChildSide {
         for path in &self.removes {
             // A variable that is not there is gone already: the namec
             // walk's "does not exist", the device's "nonexistent entry".
-            if raw::remove(path) == -1 && !last_error(b"exist") {
-                self.fail(ENVIRONMENT);
+            if raw::remove(path) == -1 {
+                let mut text = [0u8; raw::ERRMAX];
+                let end = read_errstr(&mut text);
+                if !contains(&text[..end], b"exist") {
+                    self.fail_with(ENVIRONMENT, &text[..end]);
+                }
             }
         }
         for (path, value) in &self.sets {
@@ -540,9 +541,10 @@ impl ChildSide {
                 self.fail(ENVIRONMENT);
             }
             let fd = fd as usize;
-            if write_all(fd, value).is_err() {
+            let mut text = [0u8; raw::ERRMAX];
+            if let Err(end) = write_all(fd, value, &mut text) {
                 let _ = raw::close(fd);
-                self.fail(ENVIRONMENT);
+                self.fail_with(ENVIRONMENT, &text[..end]);
             }
             let _ = raw::close(fd);
         }
@@ -557,10 +559,14 @@ impl ChildSide {
     /// then the child is over.
     fn fail(&self, step: u8) -> ! {
         let mut text = [0u8; raw::ERRMAX];
-        raw::errstr(&mut text);
-        let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
+        let end = read_errstr(&mut text);
+        self.fail_with(step, &text[..end])
+    }
+
+    fn fail_with(&self, step: u8, text: &[u8]) -> ! {
         let mut report = [0u8; 1 + raw::ERRMAX];
         report[0] = step;
+        let end = text.len().min(raw::ERRMAX);
         report[1..=end].copy_from_slice(&text[..end]);
         let _ = raw::pwrite(self.status, &report[..=end], raw::STREAM);
         let _ = raw::close(self.status);
@@ -574,24 +580,36 @@ fn last_error_io() -> io::Error {
     cvt(-1).unwrap_err()
 }
 
-/// Whether the last error holds `part`: the child's one question of an
-/// error, asked without a heap.
-fn last_error(part: &[u8]) -> bool {
-    let mut text = [0u8; raw::ERRMAX];
-    raw::errstr(&mut text);
-    let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
-    text[..end].windows(part.len()).any(|w| w == part)
+/// Read the kernel's error string once into `text` (ERRSTR(41) swaps it
+/// with empty bytes) and return its length before the NUL.
+fn read_errstr(text: &mut [u8; raw::ERRMAX]) -> usize {
+    *text = [0u8; raw::ERRMAX];
+    raw::errstr(text);
+    text.iter().position(|&b| b == 0).unwrap_or(text.len())
 }
 
-/// The whole of `bytes` through the descriptor, in the child's form: no
-/// error text, only whether it went.  A note that ends a write has it
-/// tried again: nothing in the child is a note's business.
-fn write_all(fd: usize, mut bytes: &[u8]) -> Result<(), ()> {
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The whole of `bytes` through the descriptor, in the child's form: on
+/// failure the error message is written into `err` and its length returned.
+fn write_all(fd: usize, mut bytes: &[u8], err: &mut [u8; raw::ERRMAX]) -> Result<(), usize> {
     while !bytes.is_empty() {
         match raw::pwrite(fd, bytes, raw::STREAM) {
             n if n > 0 => bytes = &bytes[n as usize..],
-            _ if last_error(b"interrupted") => continue,
-            _ => return Err(()),
+            0 => {
+                let msg = b"the file took nothing of a write";
+                err[..msg.len()].copy_from_slice(msg);
+                return Err(msg.len());
+            }
+            _ => {
+                let end = read_errstr(err);
+                if contains(&err[..end], b"interrupted") {
+                    continue;
+                }
+                return Err(end);
+            }
         }
     }
     Ok(())
@@ -783,10 +801,10 @@ impl Process {
         let path = &path[..6 + digits + 6];
         let fd = cvt(raw::open(path, raw::OWRITE))?;
         let written = env::write_all(fd, b"kill");
-        // The kernel's words are read before the close can change them.
-        let gone = written.as_ref().is_err() && last_error(b"no such process");
         let closed = cvt(raw::close(fd));
-        if gone {
+        if written.as_ref().is_err_and(|err| {
+            err.raw_os_error().is_some_and(|code| r9err::message(code).contains("no such process"))
+        }) {
             // The child went while its note was on its way.  The kernel
             // answers `no such process` for a child that is dying (its
             // exit record not read yet) and for one whose record was
