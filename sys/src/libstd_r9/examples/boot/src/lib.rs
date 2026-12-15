@@ -142,6 +142,13 @@ pub fn env_value(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).trim_end_matches(['\n', '\r']).to_string()
 }
 
+/// Parse the leading seconds field of a `#c/time` record.
+fn parse_time(bytes: &[u8]) -> Result<i64, String> {
+    let text = env_value(bytes);
+    let first = text.split_whitespace().next().ok_or_else(|| "empty #c/time".to_string())?;
+    first.parse::<i64>().map_err(|error| error.to_string())
+}
+
 fn read_env<O: BootOps>(ops: &mut O, path: &str) -> String {
     ops.read_env(path).map(|bytes| env_value(&bytes)).unwrap_or_default()
 }
@@ -171,11 +178,9 @@ pub fn boot<O: BootOps>(ops: &mut O, options: &Options) -> Result<Plan, String> 
 
     // settime(1, -1, nil): the root's mtime when `#c/time` has none.
     let mut time_set = false;
-    let current = ops.read_time().and_then(|seconds| {
-        seconds.to_string().parse::<i64>().map_err(|error| error.to_string())
-    });
-    if current.unwrap_or(0) <= 0
+    if ops.read_time().unwrap_or(0) <= 0
         && let Ok(seconds) = ops.root_mtime("/tmp")
+        && seconds > 0
     {
         match ops.set_time(seconds) {
             Ok(()) => time_set = true,
@@ -248,7 +253,6 @@ impl BootOps for SystemBoot {
     fn mount_bootfs(&mut self, archive: &str) -> Result<(), String> {
         #[cfg(target_os = "r9")]
         {
-            use std::fs::File;
             use std::os::fd::{AsFd, OwnedFd};
             use std::os::r9::{MountFlags, mount, post_service};
             use std::path::Path;
@@ -318,7 +322,7 @@ impl BootOps for SystemBoot {
 
     fn read_time(&mut self) -> Result<i64, String> {
         let bytes = std::fs::read("#c/time").map_err(|error| error.to_string())?;
-        env_value(&bytes).trim().parse().map_err(|error: std::num::ParseIntError| error.to_string())
+        parse_time(&bytes)
     }
 
     fn root_mtime(&mut self, path: &str) -> Result<i64, String> {
@@ -561,5 +565,21 @@ mod tests {
     fn env_values_stop_at_nul() {
         assert_eq!(env_value(b"amd64\0x"), "amd64");
         assert_eq!(env_value(b"terminal\n"), "terminal");
+    }
+
+    #[test]
+    fn parse_time_reads_first_field_of_four_field_cons_time() {
+        let record = b" 1700000100     1700000100123456789                 12345              62500000 ";
+        assert_eq!(parse_time(record), Ok(1_700_000_100));
+        assert_eq!(parse_time(b"          0                   0                     0              62500000 "), Ok(0));
+        assert!(parse_time(b"   \n").is_err());
+    }
+
+    #[test]
+    fn non_positive_root_mtime_is_not_written_to_time() {
+        let mut mock = Mock { mtime: 0, ..Mock::new() };
+        let plan = boot(&mut mock, &Options::default()).unwrap();
+        assert!(!plan.time_set);
+        assert!(!mock.log.iter().any(|line| line.starts_with("settime")));
     }
 }
