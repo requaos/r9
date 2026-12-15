@@ -166,6 +166,9 @@ pub fn tick() {
         // — a byte that misses its RX/RT interrupt is collected here
         // within one tick, never lost until the next byte arrives.
         crate::platform::pl011::cons_rx_poll();
+        // Sample input at ingestion so modifiers pair with the right click.
+        #[cfg(dev_gpu)]
+        crate::platform::pci::pump_virtio_input();
         #[cfg(dev_gpu)]
         let input_pending = crate::platform::pci::virtio_input_pending();
         #[cfg(not(dev_gpu))]

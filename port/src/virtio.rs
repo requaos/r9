@@ -1919,30 +1919,54 @@ impl<M: RingMem> InputQueues<M> {
     }
 }
 
+pub const MOD_CTRL: u8 = 1 << 0;
+pub const MOD_ALT: u8 = 1 << 1;
+pub const MOD_SHIFT: u8 = 1 << 2;
+pub const MOD_META: u8 = 1 << 3;
+
+// Down-mask bit per physical modifier: L/R Ctrl, Alt, Shift, Meta.
+const MODIFIER_KEYS: [u16; 8] = [29, 97, 56, 100, 42, 54, 125, 126];
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EvdevKeymap {
-    shift: bool,
-    ctrl: bool,
-    alt: bool,
+    down: u8,
 }
 
 impl EvdevKeymap {
     pub const fn new() -> Self {
-        Self { shift: false, ctrl: false, alt: false }
+        Self { down: 0 }
+    }
+
+    pub fn reset(&mut self) {
+        self.down = 0;
+    }
+
+    /// The modifier snapshot: bit 0 Ctrl, 1 Alt, 2 Shift, 3 Meta.
+    pub fn mods(&self) -> u8 {
+        (0..4).fold(0, |mods, pair| {
+            if self.down & (0b11 << (2 * pair)) != 0 { mods | (1 << pair) } else { mods }
+        })
     }
 
     pub fn map(&mut self, event: InputEvent) -> Option<char> {
+        if event.typ == 0 && event.code == SYN_DROPPED {
+            self.reset();
+        }
         if event.typ != 1 {
             return None;
         }
         let down = event.value != 0;
-        match event.code {
-            42 | 54 => self.shift = down,
-            29 | 97 => self.ctrl = down,
-            56 | 100 => self.alt = down,
-            _ => {}
+        if let Some(bit) = MODIFIER_KEYS.iter().position(|&code| code == event.code) {
+            match event.value {
+                0 => self.down &= !(1 << bit),
+                1 => self.down |= 1 << bit,
+                _ => {}
+            }
         }
-        if !down || self.alt {
+        let mods = self.mods();
+        let shift = mods & MOD_SHIFT != 0;
+        let ctrl = mods & MOD_CTRL != 0;
+        if !down || mods & MOD_ALT != 0 {
             return None;
         }
         let ordinary = match event.code {
@@ -1956,22 +1980,22 @@ impl EvdevKeymap {
                 const PLAIN: &[u8; 10] = b"1234567890";
                 const SHIFTED: &[u8; 10] = b"!@#$%^&*()";
                 let at = usize::from(event.code - 2);
-                (if self.shift { SHIFTED[at] } else { PLAIN[at] }) as char
+                (if shift { SHIFTED[at] } else { PLAIN[at] }) as char
             }
             16..=25 => {
                 const PLAIN: &[u8; 10] = b"qwertyuiop";
                 let ch = PLAIN[usize::from(event.code - 16)] as char;
-                if self.shift { ch.to_ascii_uppercase() } else { ch }
+                if shift { ch.to_ascii_uppercase() } else { ch }
             }
             30..=38 => {
                 const PLAIN: &[u8; 9] = b"asdfghjkl";
                 let ch = PLAIN[usize::from(event.code - 30)] as char;
-                if self.shift { ch.to_ascii_uppercase() } else { ch }
+                if shift { ch.to_ascii_uppercase() } else { ch }
             }
             46 => {
-                if self.ctrl {
+                if ctrl {
                     '\x03'
-                } else if self.shift {
+                } else if shift {
                     'C'
                 } else {
                     'c'
@@ -1980,80 +2004,80 @@ impl EvdevKeymap {
             44..=50 => {
                 const PLAIN: &[u8; 7] = b"zxcvbnm";
                 let ch = PLAIN[usize::from(event.code - 44)] as char;
-                if self.shift { ch.to_ascii_uppercase() } else { ch }
+                if shift { ch.to_ascii_uppercase() } else { ch }
             }
             12 => {
-                if self.shift {
+                if shift {
                     '_'
                 } else {
                     '-'
                 }
             }
             13 => {
-                if self.shift {
+                if shift {
                     '+'
                 } else {
                     '='
                 }
             }
             26 => {
-                if self.shift {
+                if shift {
                     '{'
                 } else {
                     '['
                 }
             }
             27 => {
-                if self.shift {
+                if shift {
                     '}'
                 } else {
                     ']'
                 }
             }
             39 => {
-                if self.shift {
+                if shift {
                     ':'
                 } else {
                     ';'
                 }
             }
             40 => {
-                if self.shift {
+                if shift {
                     '"'
                 } else {
                     '\''
                 }
             }
             41 => {
-                if self.shift {
+                if shift {
                     '~'
                 } else {
                     '`'
                 }
             }
             43 => {
-                if self.shift {
+                if shift {
                     '|'
                 } else {
                     '\\'
                 }
             }
             51 => {
-                if self.shift {
+                if shift {
                     '<'
                 } else {
                     ','
                 }
             }
             52 => {
-                if self.shift {
+                if shift {
                     '>'
                 } else {
                     '.'
                 }
             }
             53 => {
-                if self.shift {
+                if shift {
                     '?'
                 } else {
                     '/'
@@ -2061,40 +2085,296 @@ impl EvdevKeymap {
             }
             _ => return None,
         };
-        if self.ctrl && ordinary.is_ascii_alphabetic() {
+        if ctrl && ordinary.is_ascii_alphabetic() {
             return Some(((ordinary as u8) & 0x1f) as char);
         }
         Some(ordinary)
     }
 }
 
+const EV_SYN: u16 = 0;
+const EV_KEY: u16 = 1;
+const EV_REL: u16 = 2;
+const EV_ABS: u16 = 3;
+const SYN_REPORT: u16 = 0;
+const SYN_DROPPED: u16 = 3;
+const REL_WHEEL: u16 = 8;
+const REL_WHEEL_HI_RES: u16 = 11;
+const WHEEL_UNITS: i64 = 120;
+/// Detents emitted per SYN frame; any excess is discarded, not replayed.
+pub const MAX_WHEEL_DETENTS: i64 = 16;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TabletState {
     pub x: i32,
     pub y: i32,
     pub buttons: i32,
+    moved: bool,
+    wheel: i64,
+    frame_coarse: i64,
+    frame_hires: i64,
+    frame_has_hires: bool,
 }
 
 impl TabletState {
     pub const fn new() -> Self {
-        Self { x: 0, y: 0, buttons: 0 }
+        Self {
+            x: 0,
+            y: 0,
+            buttons: 0,
+            moved: false,
+            wheel: 0,
+            frame_coarse: 0,
+            frame_hires: 0,
+            frame_has_hires: false,
+        }
     }
 
-    pub fn apply(&mut self, event: InputEvent, width: u32, height: u32) -> bool {
+    /// Apply one event; button changes and wheel detents (at `SYN_REPORT`)
+    /// emit `(x, y, buttons)` at once, motion waits for `flush_motion`.
+    pub fn apply(
+        &mut self,
+        event: InputEvent,
+        width: u32,
+        height: u32,
+        emit: &mut impl FnMut(i32, i32, i32),
+    ) {
         let scale = |value: i32, extent: u32| {
             let value = value.clamp(0, 32767) as i64;
             ((value * i64::from(extent.saturating_sub(1)) + 16383) / 32767) as i32
         };
-        match (event.typ, event.code) {
-            (3, 0) => self.x = scale(event.value, width),
-            (3, 1) => self.y = scale(event.value, height),
-            (1, 0x110) => self.buttons = (self.buttons & !1) | i32::from(event.value != 0),
-            (1, 0x111) => self.buttons = (self.buttons & !4) | if event.value != 0 { 4 } else { 0 },
-            (1, 0x112) => self.buttons = (self.buttons & !2) | if event.value != 0 { 2 } else { 0 },
-            _ => return false,
+        let bit = match (event.typ, event.code) {
+            (EV_ABS, 0) => {
+                self.x = scale(event.value, width);
+                self.moved = true;
+                return;
+            }
+            (EV_ABS, 1) => {
+                self.y = scale(event.value, height);
+                self.moved = true;
+                return;
+            }
+            (EV_REL, REL_WHEEL) => {
+                self.frame_coarse = self.frame_coarse.saturating_add(i64::from(event.value));
+                return;
+            }
+            (EV_REL, REL_WHEEL_HI_RES) => {
+                self.frame_hires = self.frame_hires.saturating_add(i64::from(event.value));
+                self.frame_has_hires = true;
+                return;
+            }
+            (EV_SYN, SYN_REPORT) => return self.end_frame(emit),
+            (EV_SYN, SYN_DROPPED) => return self.drop_frame(),
+            (EV_KEY, 0x110) => 1,
+            (EV_KEY, 0x111) => 4,
+            (EV_KEY, 0x112) => 2,
+            _ => return,
+        };
+        let buttons = if event.value != 0 { self.buttons | bit } else { self.buttons & !bit };
+        if buttons == self.buttons {
+            self.moved = true;
+            return;
         }
-        true
+        self.buttons = buttons;
+        self.moved = false;
+        emit(self.x, self.y, self.buttons);
     }
+
+    pub fn flush_motion(&mut self, emit: &mut impl FnMut(i32, i32, i32)) {
+        if core::mem::take(&mut self.moved) {
+            emit(self.x, self.y, self.buttons);
+        }
+    }
+
+    fn drop_frame(&mut self) {
+        self.frame_coarse = 0;
+        self.frame_hires = 0;
+        self.frame_has_hires = false;
+    }
+
+    // Hi-res units win over coarse ticks in the same frame; residue carries.
+    fn end_frame(&mut self, emit: &mut impl FnMut(i32, i32, i32)) {
+        let units = if self.frame_has_hires {
+            self.frame_hires
+        } else {
+            self.frame_coarse.saturating_mul(WHEEL_UNITS)
+        };
+        self.drop_frame();
+        let limit = MAX_WHEEL_DETENTS * WHEEL_UNITS;
+        self.wheel = self.wheel.saturating_add(units).clamp(-limit, limit);
+        let detents = self.wheel / WHEEL_UNITS;
+        self.wheel -= detents * WHEEL_UNITS;
+        let pulse = if detents > 0 { 8 } else { 16 };
+        for _ in 0..detents.unsigned_abs() {
+            emit(self.x, self.y, self.buttons | pulse);
+            emit(self.x, self.y, self.buttons);
+            self.moved = false;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MouseSample {
+    pub x: i32,
+    pub y: i32,
+    pub buttons: i32,
+    pub mods: u8,
+}
+
+pub trait InputSource {
+    fn next_event(&mut self) -> Result<Option<InputEvent>>;
+}
+
+impl<M: RingMem> InputSource for InputQueues<M> {
+    fn next_event(&mut self) -> Result<Option<InputEvent>> {
+        self.poll()
+    }
+}
+
+/// Events taken from each queue per pump round.
+pub const PUMP_ROUND_EVENTS: usize = 64;
+const RUNE_FIFO: usize = 256;
+
+/// The serialized keyboard+tablet pump: per round the keyboard drains
+/// first, so every tablet sample carries the modifiers known at that point.
+pub struct InputPump {
+    pub keymap: EvdevKeymap,
+    pub tablet: TabletState,
+    runes: [char; RUNE_FIFO],
+    head: usize,
+    len: usize,
+    pub dropped_runes: u64,
+    width: u32,
+    height: u32,
+}
+
+impl Default for InputPump {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InputPump {
+    pub const fn new() -> Self {
+        Self {
+            keymap: EvdevKeymap::new(),
+            tablet: TabletState::new(),
+            runes: ['\0'; RUNE_FIFO],
+            head: 0,
+            len: 0,
+            dropped_runes: 0,
+            width: 1024,
+            height: 768,
+        }
+    }
+
+    pub fn set_screen(&mut self, width: u32, height: u32) {
+        (self.width, self.height) = (width, height);
+    }
+
+    pub fn runes_pending(&self) -> bool {
+        self.len != 0
+    }
+
+    fn push_rune(&mut self, ch: char) {
+        if self.len == RUNE_FIFO {
+            self.head = (self.head + 1) % RUNE_FIFO;
+            self.len -= 1;
+            self.dropped_runes += 1;
+        }
+        self.runes[(self.head + self.len) % RUNE_FIFO] = ch;
+        self.len += 1;
+    }
+
+    /// Pop whole UTF-8 runes into `out`; returns the bytes written.
+    pub fn pop_utf8(&mut self, out: &mut [u8]) -> usize {
+        let mut used = 0;
+        while self.len != 0 {
+            let mut encoded = [0u8; 4];
+            let bytes = self.runes[self.head].encode_utf8(&mut encoded).as_bytes();
+            if used + bytes.len() > out.len() {
+                break;
+            }
+            out[used..used + bytes.len()].copy_from_slice(bytes);
+            used += bytes.len();
+            self.head = (self.head + 1) % RUNE_FIFO;
+            self.len -= 1;
+        }
+        used
+    }
+
+    /// One bounded round: keyboard first, then the tablet.  No allocation.
+    pub fn round(
+        &mut self,
+        keyboard: Option<&mut impl InputSource>,
+        tablet: Option<&mut impl InputSource>,
+        emit: &mut impl FnMut(MouseSample),
+    ) -> Result<()> {
+        let mut result = Ok(());
+        if let Some(keyboard) = keyboard {
+            for _ in 0..PUMP_ROUND_EVENTS {
+                match keyboard.next_event() {
+                    Ok(Some(event)) => {
+                        if let Some(ch) = self.keymap.map(event) {
+                            self.push_rune(ch);
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        self.keymap.reset();
+                        result = Err(error);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(source) = tablet {
+            let mods = self.keymap.mods();
+            let (width, height) = (self.width, self.height);
+            let mut out = |x, y, buttons| emit(MouseSample { x, y, buttons, mods });
+            for _ in 0..PUMP_ROUND_EVENTS {
+                match source.next_event() {
+                    Ok(Some(event)) => self.tablet.apply(event, width, height, &mut out),
+                    Ok(None) => break,
+                    Err(error) => {
+                        result = result.and(Err(error));
+                        break;
+                    }
+                }
+            }
+            self.tablet.flush_motion(&mut out);
+        }
+        result
+    }
+}
+
+pub const VIRTIO_INPUT_CFG_EV_BITS: u8 = 0x11;
+const KEY_A: usize = 30;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputRole {
+    Keyboard,
+    Pointer,
+    Unknown,
+}
+
+/// Classify a virtio-input device from its config-space `EV_BITS`.
+pub fn input_role(cfg: &impl CommonCfg) -> InputRole {
+    let select = |ev: u16| {
+        cfg.write8(0, VIRTIO_INPUT_CFG_EV_BITS);
+        cfg.write8(1, ev as u8);
+        usize::from(cfg.read8(2))
+    };
+    let role = if select(EV_ABS) != 0 || select(EV_REL) != 0 {
+        InputRole::Pointer
+    } else if KEY_A / 8 < select(EV_KEY) && cfg.read8(8 + KEY_A / 8) & (1 << (KEY_A % 8)) != 0 {
+        InputRole::Keyboard
+    } else {
+        InputRole::Unknown
+    };
+    cfg.write8(0, 0);
+    cfg.write8(1, 0);
+    role
 }
 
 // ---------------------------------------------------------------------------
