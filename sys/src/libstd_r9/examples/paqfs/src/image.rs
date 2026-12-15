@@ -20,8 +20,11 @@ pub const VERSION: u16 = 1;
 const HEADER_SIZE: usize = 44;
 const TRAILER_SIZE: usize = 28;
 const BLOCK_HEADER_SIZE: usize = 12;
-const MIN_DIR_SIZE: usize = 28;
+/// Maximum entries read from one directory's pointer block, bounding memory on
+/// corrupt images with repeated pointer slots.
+const MAX_DIR_ENTRIES: usize = 65_536;
 
+const MIN_DIR_SIZE: usize = 28;
 /// The small form's magics: a `u16` where the `u32` would be.
 const BIG_HEADER_MAGIC: u16 = 0x25a9;
 const BIG_BLOCK_MAGIC: u16 = 0x91a8;
@@ -154,7 +157,8 @@ impl Archive {
     /// Parse and validate a file-backed image: blocks are read at their
     /// offsets, so the archive is never resident whole.
     pub fn open_file(file: File) -> Result<Archive, String> {
-        let len = file.metadata().map_err(|e| format!("paqfs: stat: {e}"))?.len() as usize;
+        let len = usize::try_from(file.metadata().map_err(|e| format!("paqfs: stat: {e}"))?.len())
+            .map_err(|_| "paqfs: image too large".to_string())?;
         Archive::from_image(Image::File { file: RefCell::new(file), len })
     }
 
@@ -317,6 +321,9 @@ impl Archive {
             let block = self.read_block(offset, BlockType::DirBlock)?;
             let mut at = 0usize;
             while let Some((entry, next)) = parse_entry(&block, at)? {
+                if entries.len() >= MAX_DIR_ENTRIES {
+                    return Err("paqfs: directory too large".into());
+                }
                 entries.push(entry);
                 at = next;
             }
@@ -359,18 +366,31 @@ impl Archive {
 }
 
 /// One `PaqDir` at `at`: its size counts itself and its three strings.
-/// `Ok(None)` ends a block's scan — a zero size, a size past the block,
-/// or a string prefix that does not fit.
+/// `Ok(None)` ends a block's scan at clean zero padding; a non-zero malformed
+/// record is a corruption error.
 fn parse_entry(block: &[u8], at: usize) -> Result<Option<(Entry, usize)>, String> {
-    let Some(size) = be16(block, at).map(usize::from) else {
+    if at >= block.len() {
         return Ok(None);
-    };
+    }
+    if at + 1 == block.len() {
+        return if block[at] == 0 {
+            Ok(None)
+        } else {
+            Err("paqfs: corrupt directory entry".into())
+        };
+    }
+    let size = be16(block, at)
+        .map(usize::from)
+        .ok_or("paqfs: corrupt directory entry")?;
+    if size == 0 {
+        return Ok(None);
+    }
     if size < MIN_DIR_SIZE {
-        return Ok(None);
+        return Err("paqfs: corrupt directory entry".into());
     }
     let end = at.checked_add(size).ok_or("paqfs: directory entry overflow")?;
     if end > block.len() {
-        return Ok(None);
+        return Err("paqfs: corrupt directory entry".into());
     }
     let qid = be32(block, at + 2).ok_or("paqfs: directory entry truncated")?;
     let mode = be32(block, at + 6).ok_or("paqfs: directory entry truncated")?;
@@ -380,19 +400,22 @@ fn parse_entry(block: &[u8], at: usize) -> Result<Option<(Entry, usize)>, String
     let mut strings = Vec::with_capacity(3);
     let mut p = at + 22;
     for _ in 0..3 {
-        let Some(count) = be16(block, p).map(usize::from) else {
-            return Ok(None);
-        };
+        let count = be16(block, p)
+            .map(usize::from)
+            .ok_or("paqfs: corrupt directory entry")?;
         if count < 2 || p + count > end {
-            return Ok(None);
+            return Err("paqfs: corrupt directory entry".into());
         }
         strings.push(block[p + 2..p + count].to_vec());
         p += count;
     }
+    if p != end {
+        return Err("paqfs: corrupt directory entry".into());
+    }
     let mut strings = strings.into_iter();
     let (Some(name), Some(uid), Some(gid)) = (strings.next(), strings.next(), strings.next())
     else {
-        return Ok(None);
+        return Err("paqfs: corrupt directory entry".into());
     };
     Ok(Some((Entry { qid, mode, mtime, length, offset, name, uid, gid }, end)))
 }
@@ -467,5 +490,21 @@ mod tests {
             archive.read_block(u32::MAX, BlockType::DirBlock).unwrap_err(),
             "paqfs: block offset outside the image"
         );
+    }
+
+    #[test]
+    fn malformed_nonzero_dir_entries_error_instead_of_silently_truncating() {
+        let mut block = vec![0u8; 512];
+        // Non-zero size smaller than MIN_DIR_SIZE (28) is corruption, not clean padding.
+        block[..2].copy_from_slice(&10u16.to_be_bytes());
+        assert!(parse_entry(&block, 0).is_err());
+
+        // Valid size header (30 bytes), but strings only consume 28 bytes (p != end).
+        let mut mismatch = vec![0u8; 512];
+        mismatch[..2].copy_from_slice(&30u16.to_be_bytes());
+        mismatch[22..24].copy_from_slice(&2u16.to_be_bytes());
+        mismatch[24..26].copy_from_slice(&2u16.to_be_bytes());
+        mismatch[26..28].copy_from_slice(&2u16.to_be_bytes());
+        assert!(parse_entry(&mismatch, 0).is_err());
     }
 }

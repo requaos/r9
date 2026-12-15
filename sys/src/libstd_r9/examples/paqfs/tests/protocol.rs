@@ -367,3 +367,26 @@ fn the_trailer_sha1_is_checked_and_a_corrupt_block_is_refused() {
     let archive = Archive::open(corrupt).unwrap();
     assert_eq!(archive.root_entry().unwrap_err(), "paqfs: adler32 mismatch");
 }
+
+#[test]
+fn unopened_reads_and_bad_open_modes_are_refused() {
+    let (mut client, _) = Client::start(512, false);
+    client.version();
+    let tag = client.tag();
+    match client.call(Msg::Tattach {
+        tag,
+        fid: 1,
+        afid: r9_9p::NOFID,
+        uname: b"wanda".to_vec(),
+        aname: Vec::new(),
+    }) {
+        Msg::Rattach { .. } => {}
+        other => panic!("attach answered {other:?}"),
+    }
+    // `empty` is mode 0600 owned by glenda: wanda can walk to it, cannot open
+    // it, and must not bypass open via an unopened Tread.
+    client.walk(1, 2, &[b"empty"]).unwrap();
+    assert_eq!(client.open(2, OREAD).unwrap_err(), "permission denied");
+    assert!(client.read(2, 0, 16).is_err(), "unopened fid must not read 0600 file");
+    assert!(client.open(2, 0xff).is_err(), "mode 0xff must be refused");
+}
