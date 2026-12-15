@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use r9_waybridge::rio_bridge::{MockRioHost, RioEvent, Waybridge};
-use r9_waybridge::wl_wire::{self, Arg, ArgType, Interface, RawMessage, WireError, shm_format};
+use r9_waybridge::wl_wire::{self, Arg, Interface, RawMessage, shm_format};
 
 pub const DISPLAY: u32 = 1;
 pub const REGISTRY: u32 = 2;
@@ -102,17 +102,6 @@ impl Harness {
     pub fn send(&mut self, object: u32, interface: Interface, opcode: u16, args: &[Arg]) {
         let frame = wl_wire::encode_request(object, interface, opcode, args).unwrap();
         self.bridge.handle_frame(&frame).unwrap();
-    }
-
-    pub fn try_send(
-        &mut self,
-        object: u32,
-        interface: Interface,
-        opcode: u16,
-        args: &[Arg],
-    ) -> Result<(), String> {
-        let frame = wl_wire::encode_request(object, interface, opcode, args).unwrap();
-        self.bridge.handle_frame(&frame).map_err(|err| err.to_string())
     }
 
     pub fn set_title(&mut self, title: &str) {
@@ -261,12 +250,4 @@ pub fn parse_array_u32(arg: &Arg) -> Vec<u32> {
         .chunks_exact(4)
         .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
         .collect()
-}
-
-pub fn arg_types(signature: &[ArgType]) -> usize {
-    signature.len()
-}
-
-pub fn wire_error(frame: &[u8]) -> WireError {
-    wl_wire::parse_frame(frame).unwrap_err()
 }

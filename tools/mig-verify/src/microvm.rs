@@ -28,11 +28,11 @@ use port::migration_wire::{
 use r9sl::mem::GuestMemory;
 use r9sl::mig::{MigrationReport, R9slMigrator};
 use r9sl::mmio::{
-    DEVICE_FEATURES, DEVICE_FEATURES_SEL, DRIVER_FEATURES, DRIVER_FEATURES_SEL, INTERRUPT_ACK,
-    INTERRUPT_STATUS, MmioBus, MmioQueueState, QUEUE_DESC_HIGH, QUEUE_DESC_LOW, QUEUE_DEVICE_HIGH,
-    QUEUE_DEVICE_LOW, QUEUE_DRIVER_HIGH, QUEUE_DRIVER_LOW, QUEUE_NOTIFY, QUEUE_NUM, QUEUE_NUM_MAX,
-    QUEUE_READY, QUEUE_SEL, STATUS, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK,
-    STATUS_FAILED, STATUS_FEATURES_OK,
+    DEVICE_FEATURES, DEVICE_FEATURES_SEL, DRIVER_FEATURES, DRIVER_FEATURES_SEL, MmioBus,
+    MmioQueueState, QUEUE_DESC_HIGH, QUEUE_DESC_LOW, QUEUE_DEVICE_HIGH, QUEUE_DEVICE_LOW,
+    QUEUE_DRIVER_HIGH, QUEUE_DRIVER_LOW, QUEUE_NOTIFY, QUEUE_NUM, QUEUE_NUM_MAX, QUEUE_READY,
+    QUEUE_SEL, STATUS, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FAILED,
+    STATUS_FEATURES_OK,
 };
 use r9sl::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
 use r9sl::virtio::{Blk, Console, MemBlock, VecConsole};
@@ -483,26 +483,6 @@ impl MicroVmNode {
 
     fn notify(&mut self, base: u64, queue: u16) {
         self.write_reg(base + QUEUE_NOTIFY, u32::from(queue));
-    }
-
-    #[allow(dead_code)]
-    fn used(&self, layout: &QueueLayout) -> (u16, u32, u32) {
-        let idx = self.vmm.memory().read_u16(layout.device + 2).unwrap();
-        let slot = idx.wrapping_sub(1) % layout.size;
-        let at = layout.device + 4 + u64::from(slot) * 8;
-        let id = self.vmm.memory().read_u32(at).unwrap();
-        let len = self.vmm.memory().read_u32(at + 4).unwrap();
-        (idx, id, len)
-    }
-
-    #[allow(dead_code)]
-    fn ack_interrupt(&mut self, base: u64, bits: u32) {
-        self.write_reg(base + INTERRUPT_ACK, bits);
-    }
-
-    #[allow(dead_code)]
-    fn interrupt_status(&mut self, base: u64) -> u32 {
-        self.read_reg(base + INTERRUPT_STATUS)
     }
 }
 
