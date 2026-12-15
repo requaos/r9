@@ -11,6 +11,7 @@ pub mod effects;
 pub mod gpui_compositor;
 pub mod mousequeue;
 pub mod pointer;
+pub mod scroll;
 pub mod vdesk;
 pub mod wallpaper;
 pub mod wctl;

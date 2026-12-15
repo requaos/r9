@@ -2,7 +2,7 @@
 //! each `rio` window's private namespace (`rfork(RFNAMEG)`).
 //!
 //! Exposes `winname`, `winid`, `window`, `wctl`, `mouse`, `cons`, `consctl`,
-//! `label`, and `snarf`.  Blocking `Tread`s on `mouse` and `cons` run off the
+//! `label`, `snarf` and the read-only `scroll` wheel step.  Blocking `Tread`s on `mouse` and `cons` run off the
 //! dispatch loop so concurrent readers (e.g. a GUI app reading `/dev/mouse` on
 //! one thread and `/dev/cons` on another) never head-of-line block each other.
 
@@ -19,6 +19,7 @@ use r9_draw::geom::Rectangle;
 use r9_draw::input::MouseEvent;
 
 use crate::mousequeue::{MouseQueue, PushOutcome};
+use crate::scroll::SharedScroll;
 use crate::window::WinId;
 
 /// Asynchronous notices sent from a window's 9P `/dev` server back to `rio`.
@@ -48,10 +49,11 @@ enum DevNode {
     ConsCtl,
     Label,
     Snarf,
+    Scroll,
 }
 
 impl DevNode {
-    const CHILDREN: [DevNode; 9] = [
+    const CHILDREN: [DevNode; 10] = [
         DevNode::WinName,
         DevNode::WinId,
         DevNode::Window,
@@ -61,6 +63,7 @@ impl DevNode {
         DevNode::ConsCtl,
         DevNode::Label,
         DevNode::Snarf,
+        DevNode::Scroll,
     ];
 
     fn from_name(name: &str) -> Option<Self> {
@@ -74,6 +77,7 @@ impl DevNode {
             "consctl" => Some(Self::ConsCtl),
             "label" => Some(Self::Label),
             "snarf" => Some(Self::Snarf),
+            "scroll" => Some(Self::Scroll),
             _ => None,
         }
     }
@@ -90,6 +94,7 @@ impl DevNode {
             Self::ConsCtl => "consctl",
             Self::Label => "label",
             Self::Snarf => "snarf",
+            Self::Scroll => "scroll",
         }
     }
 
@@ -109,6 +114,7 @@ impl DevNode {
             Self::ConsCtl => 8,
             Self::Label => 9,
             Self::Snarf => 10,
+            Self::Scroll => 11,
         };
         (u64::from(win_id) << 16) | code
     }
@@ -120,7 +126,7 @@ impl DevNode {
     fn mode(self) -> u32 {
         match self {
             Self::Root => DMDIR | 0o555,
-            Self::WinName | Self::WinId | Self::Window | Self::Mouse => 0o444,
+            Self::WinName | Self::WinId | Self::Window | Self::Mouse | Self::Scroll => 0o444,
             Self::Wctl | Self::Cons | Self::ConsCtl | Self::Label | Self::Snarf => 0o666,
         }
     }
@@ -134,6 +140,7 @@ struct WinDevInner {
     focused: bool,
     hidden: bool,
     mouse: MouseQueue,
+    scroll: SharedScroll,
     mouse_opens: usize,
     cons_queue: VecDeque<u8>,
     cons_raw: bool,
@@ -181,6 +188,7 @@ impl WinDevShared {
                 focused: true,
                 hidden: false,
                 mouse: MouseQueue::new(),
+                scroll: SharedScroll::default(),
                 mouse_opens: 0,
                 cons_queue: VecDeque::new(),
                 cons_raw: false,
@@ -206,6 +214,15 @@ impl WinDevShared {
 
     pub fn winname(&self) -> String {
         self.lock().winname.clone()
+    }
+
+    /// Serve `scroll` from `source`, typically one value shared by every window.
+    pub fn set_scroll_source(&self, source: SharedScroll) {
+        self.lock().scroll = source;
+    }
+
+    pub fn scroll_source(&self) -> SharedScroll {
+        self.lock().scroll.clone()
     }
 
     /// True while `/dev/mouse` is open or `/dev/consctl` is raw.
@@ -393,6 +410,7 @@ impl WinDevShared {
             .into_bytes(),
             DevNode::ConsCtl => if g.cons_raw { b"raw\n".to_vec() } else { b"cooked\n".to_vec() },
             DevNode::Label => format!("{}\n", g.label).into_bytes(),
+            DevNode::Scroll => g.scroll.render().into_bytes(),
             DevNode::Snarf => {
                 drop(g);
                 self.snarf.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -622,6 +640,7 @@ where
                         | DevNode::WinId
                         | DevNode::Window
                         | DevNode::Mouse
+                        | DevNode::Scroll
                 );
                 if read_only && access != 0 {
                     send(&writer, &Msg::Rerror { tag, ename: b"permission denied".to_vec() })?;
