@@ -72,7 +72,9 @@ fn snarfed(actions: &[ShellAction]) -> Option<&str> {
 }
 
 fn has_menu(actions: &[ShellAction]) -> bool {
-    actions.iter().any(|a| matches!(a, ShellAction::OpenEditMenu(_) | ShellAction::OpenWindowMenu(_)))
+    actions
+        .iter()
+        .any(|a| matches!(a, ShellAction::OpenEditMenu(_) | ShellAction::OpenWindowMenu(_)))
 }
 
 fn select(ed: &mut ShellEditor, t: &Term, from: TextPos, to: TextPos) {
@@ -128,7 +130,12 @@ fn selection_spans_history_prompt_and_editor() {
 fn cut_on_history_only_copies_without_editing() {
     let t = Term::new(&["hello world"], "% ", "ls");
     let mut ed = ShellEditor::default();
-    let out = run(&mut ed, &t, &[(1, p(0, 0)), (1, p(0, 5)), (3, p(0, 5)), (1, p(0, 5)), (0, p(0, 5))], "");
+    let out = run(
+        &mut ed,
+        &t,
+        &[(1, p(0, 0)), (1, p(0, 5)), (3, p(0, 5)), (1, p(0, 5)), (0, p(0, 5))],
+        "",
+    );
     assert_eq!(out, vec![ShellAction::SetSnarf("hello".into())]);
     assert_eq!(ed.selected_text(&t).as_deref(), Some("hello"));
 }
@@ -145,7 +152,12 @@ fn cut_in_prompt_is_copy_only() {
 fn cut_spanning_removes_only_the_editor_part() {
     let mut t = Term::new(&["one"], "% ", "echo hi");
     let mut ed = ShellEditor::default();
-    let out = run(&mut ed, &t, &[(1, p(0, 1)), (1, p(1, 6)), (3, p(1, 6)), (1, p(1, 6)), (0, p(1, 6))], "");
+    let out = run(
+        &mut ed,
+        &t,
+        &[(1, p(0, 1)), (1, p(1, 6)), (3, p(1, 6)), (1, p(1, 6)), (0, p(1, 6))],
+        "",
+    );
     assert_eq!(
         out,
         vec![
@@ -175,14 +187,21 @@ fn cut_inside_editor_removes_selection() {
 fn cut_with_empty_selection_does_nothing() {
     let t = Term::new(&["x"], "% ", "ls");
     let mut ed = ShellEditor::default();
-    assert!(run(&mut ed, &t, &[(1, p(1, 3)), (3, p(1, 3)), (1, p(1, 3)), (0, p(1, 3))], "").is_empty());
+    assert!(
+        run(&mut ed, &t, &[(1, p(1, 3)), (3, p(1, 3)), (1, p(1, 3)), (0, p(1, 3))], "").is_empty()
+    );
 }
 
 #[test]
 fn paste_replaces_editor_selection() {
     let mut t = Term::new(&[], "% ", "echo old tail");
     let mut ed = ShellEditor::default();
-    let out = run(&mut ed, &t, &[(1, p(0, 7)), (1, p(0, 10)), (5, p(0, 10)), (1, p(0, 10)), (0, p(0, 10))], "new");
+    let out = run(
+        &mut ed,
+        &t,
+        &[(1, p(0, 7)), (1, p(0, 10)), (5, p(0, 10)), (1, p(0, 10)), (0, p(0, 10))],
+        "new",
+    );
     assert_eq!(out, vec![ShellAction::EditLine { text: "echo new tail".into(), cursor: 8 }]);
     t.apply(&out);
     assert_eq!(ed.selected_text(&t).as_deref(), Some("new"));
@@ -217,7 +236,15 @@ fn paste_spanning_replaces_editor_part_only() {
 fn paste_with_empty_snarf_is_a_no_op() {
     let t = Term::new(&[], "% ", "abc");
     let mut ed = ShellEditor::default();
-    assert!(run(&mut ed, &t, &[(1, p(0, 2)), (1, p(0, 4)), (5, p(0, 4)), (1, p(0, 4)), (0, p(0, 4))], "").is_empty());
+    assert!(
+        run(
+            &mut ed,
+            &t,
+            &[(1, p(0, 2)), (1, p(0, 4)), (5, p(0, 4)), (1, p(0, 4)), (0, p(0, 4))],
+            ""
+        )
+        .is_empty()
+    );
 }
 
 #[test]
@@ -246,14 +273,32 @@ fn chord_edges_fire_once_and_suppress_menus() {
     let out = run(
         &mut ed,
         &t,
-        &[(1, p(0, 0)), (1, p(0, 5)), (3, p(0, 5)), (3, p(0, 2)), (3, p(0, 1)), (1, p(0, 0)), (0, p(0, 0))],
+        &[
+            (1, p(0, 0)),
+            (1, p(0, 5)),
+            (3, p(0, 5)),
+            (3, p(0, 2)),
+            (3, p(0, 1)),
+            (1, p(0, 0)),
+            (0, p(0, 0)),
+        ],
         "",
     );
     assert_eq!(out, vec![ShellAction::SetSnarf("hello".into())]);
     assert_eq!(ed.selected_text(&t).as_deref(), Some("hello"));
-    let out = run(&mut ed, &t, &[(1, p(0, 0)), (1, p(0, 5)), (3, p(0, 5)), (2, p(0, 5)), (0, p(0, 5))], "");
+    let out = run(
+        &mut ed,
+        &t,
+        &[(1, p(0, 0)), (1, p(0, 5)), (3, p(0, 5)), (2, p(0, 5)), (0, p(0, 5))],
+        "",
+    );
     assert_eq!(out, vec![ShellAction::SetSnarf("hello".into())]);
-    let out = run(&mut ed, &t, &[(1, p(0, 0)), (1, p(0, 5)), (5, p(0, 5)), (4, p(0, 5)), (0, p(0, 5))], "");
+    let out = run(
+        &mut ed,
+        &t,
+        &[(1, p(0, 0)), (1, p(0, 5)), (5, p(0, 5)), (4, p(0, 5)), (0, p(0, 5))],
+        "",
+    );
     assert!(!has_menu(&out));
 }
 
@@ -261,7 +306,20 @@ fn chord_edges_fire_once_and_suppress_menus() {
 fn rechord_after_release_fires_again() {
     let t = Term::new(&["hello"], "% ", "");
     let mut ed = ShellEditor::default();
-    let out = run(&mut ed, &t, &[(1, p(0, 0)), (1, p(0, 5)), (3, p(0, 5)), (1, p(0, 5)), (3, p(0, 5)), (1, p(0, 5)), (0, p(0, 5))], "");
+    let out = run(
+        &mut ed,
+        &t,
+        &[
+            (1, p(0, 0)),
+            (1, p(0, 5)),
+            (3, p(0, 5)),
+            (1, p(0, 5)),
+            (3, p(0, 5)),
+            (1, p(0, 5)),
+            (0, p(0, 5)),
+        ],
+        "",
+    );
     assert_eq!(snarfed(&out), Some("hello"));
     assert_eq!(out.len(), 2);
 }
@@ -270,14 +328,22 @@ fn rechord_after_release_fires_again() {
 fn cut_then_paste_traces() {
     let mut t = Term::new(&[], "% ", "abc");
     let mut ed = ShellEditor::default();
-    let cut = run(&mut ed, &t, &[(1, p(0, 2)), (1, p(0, 3)), (3, p(0, 3)), (1, p(0, 3)), (0, p(0, 3))], "");
+    let cut = run(
+        &mut ed,
+        &t,
+        &[(1, p(0, 2)), (1, p(0, 3)), (3, p(0, 3)), (1, p(0, 3)), (0, p(0, 3))],
+        "",
+    );
     let snarf = snarfed(&cut).unwrap().to_string();
     assert_eq!(snarf, "a");
     t.apply(&cut);
     assert_eq!((t.input.as_str(), t.cursor), ("bc", 0));
     let paste = run(&mut ed, &t, &[(1, p(0, 4)), (5, p(0, 4)), (1, p(0, 4)), (0, p(0, 4))], &snarf);
     assert_eq!(paste, vec![ShellAction::EditLine { text: "bca".into(), cursor: 3 }]);
-    assert_eq!(run(&mut ed, &t, &[(2, p(0, 0))], ""), vec![ShellAction::OpenEditMenu(Point::new(7, 9))]);
+    assert_eq!(
+        run(&mut ed, &t, &[(2, p(0, 0))], ""),
+        vec![ShellAction::OpenEditMenu(Point::new(7, 9))]
+    );
 }
 
 #[test]
@@ -305,7 +371,10 @@ fn menu_items_act_on_selection_and_snarf() {
         vec![ShellAction::SetSnarf("hello".into()), ShellAction::Submit("echo hello".into())]
     );
     assert!(ed.selection(&t).is_none());
-    assert_eq!(ed.menu(&t, EditItem::Send, "date\n"), vec![ShellAction::Submit("echo date".into())]);
+    assert_eq!(
+        ed.menu(&t, EditItem::Send, "date\n"),
+        vec![ShellAction::Submit("echo date".into())]
+    );
     assert!(ed.menu(&t, EditItem::Snarf, "").is_empty());
 }
 
@@ -316,13 +385,26 @@ fn multibyte_text_stays_on_char_boundaries() {
     select(&mut ed, &t, p(0, 7), p(0, 13));
     assert_eq!(ed.selected_text(&t).as_deref(), Some("wörld"));
     let prompt = "» ".len();
-    let out = run(&mut ed, &t, &[(1, p(1, prompt + 3)), (1, p(1, prompt + 10)), (3, p(1, prompt + 10)), (0, p(1, 0))], "");
+    let out = run(
+        &mut ed,
+        &t,
+        &[(1, p(1, prompt + 3)), (1, p(1, prompt + 10)), (3, p(1, prompt + 10)), (0, p(1, 0))],
+        "",
+    );
     assert_eq!(
         out,
-        vec![ShellAction::SetSnarf("本語".into()), ShellAction::EditLine { text: "日テキスト".into(), cursor: 1 }]
+        vec![
+            ShellAction::SetSnarf("本語".into()),
+            ShellAction::EditLine { text: "日テキスト".into(), cursor: 1 }
+        ]
     );
     t.apply(&out);
-    let out = run(&mut ed, &t, &[(1, p(1, prompt + 3)), (1, p(1, prompt + 4)), (0, p(1, prompt + 4))], "");
+    let out = run(
+        &mut ed,
+        &t,
+        &[(1, p(1, prompt + 3)), (1, p(1, prompt + 4)), (0, p(1, prompt + 4))],
+        "",
+    );
     assert!(out.is_empty());
     assert_eq!(ed.selected_text(&t).as_deref(), Some(""));
     let out = ed.menu(&t, EditItem::Paste, "ü");

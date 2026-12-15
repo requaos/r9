@@ -13,6 +13,7 @@ pub mod geometry;
 pub mod gpui_compositor;
 pub mod mousequeue;
 pub mod pointer;
+pub mod shell_edit;
 pub mod shellfont;
 pub mod theme;
 pub mod vdesk;
