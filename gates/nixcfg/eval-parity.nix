@@ -14,6 +14,13 @@ in
     aarch64 = fixtures.matrixFor "aarch64";
   };
 
+  isolated = {
+    x86_64 = fixtures.isolatedFor "x86_64";
+    aarch64 = fixtures.isolatedFor "aarch64";
+  };
+
+  inherit (fixtures) registry;
+
   fleet = {
     x86_64 = builtins.mapAttrs (_: spec: builtins.toJSON spec) (fixtures.fleetFor "x86_64").specs;
     aarch64 = builtins.mapAttrs (_: spec: builtins.toJSON spec) (fixtures.fleetFor "aarch64").specs;
