@@ -1,6 +1,5 @@
 //! The time of day: the wall clock's state, its reading without a lock,
-//! and the donor's three adjustments (plan 09-10, STD-06; the owner's
-//! D-12 and D-15 — the donor's `port/tod.c`).
+//! and the three adjustments from `port/tod.c`.
 //!
 //! The clock is a fast counter read through two numbers — where the epoch
 //! stood when the counter stood at zero (the anchor), and how fast the
@@ -83,8 +82,7 @@ pub enum Adjust {
 
 /// A write to `#c/bintime`: the one command it carries, and how many
 /// bytes that command took (what stands after it is not the file's).
-/// The record is in the processor's native byte order, as the read's is
-/// (the owner's D-11).
+/// Reads and writes both use native byte order.
 pub fn parse(buf: &[u8]) -> crate::Result<(Adjust, usize)> {
     let Some((&letter, rest)) = buf.split_first() else {
         return Err(EBADTIMECTL);

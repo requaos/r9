@@ -1,11 +1,5 @@
-//! The virtio transport's test module: homed at the CRATE root beside
-//! allocator_tests.rs (the crate-root placement precedent — the mock
-//! arenas need alloc/std, while port::virtio itself carries
-//! #[forbid(unsafe_code)]).  The mock RingMem is a Vec-backed arena whose
-//! every volatile read/write and fence lands in a shared op log, so the
-//! barrier-placement tests assert operation ORDER, not just outcomes
-//! (D-04's host half: ordering and negotiation are where this domain's
-//! bugs live — Pitfalls N5/N6).
+//! The mock `RingMem` logs volatile reads, writes and fences together
+//! so the barrier tests can assert operation order across memory regions.
 
 use core::sync::atomic::Ordering;
 use std::cell::{Cell, RefCell};
@@ -319,8 +313,7 @@ fn device_complete(rig: &Rig, id: u32, len: u32) {
     rig.used.device_write_u16(2, dev_pos.wrapping_add(1));
 }
 
-/// Drain one entry, asserting an entry is pending (the RED phase fails on
-/// this assertion, not on an unwrap panic).
+/// Drain one entry, asserting an entry is pending.
 fn drain_one(rig: &mut Rig) -> crate::Result<UsedBuf> {
     let used = rig.ring.next_used();
     assert!(used.is_some(), "an entry is pending");
@@ -359,7 +352,7 @@ fn caps_parse_missing_list_errors_loudly() {
     assert!(Caps::parse(&SliceCfg(b)).is_err());
 }
 
-/// WR-04 (17-04): PCI capability pointers are dword-aligned by spec, but
+/// PCI capability pointers are dword-aligned by spec, but
 /// the module's V5 posture treats the device as untrusted — a malformed
 /// device returning a misaligned list pointer makes the walk's read_u32s
 /// (offset/length/multiplier) unaligned volatile reads on the real ECAM
@@ -384,10 +377,9 @@ fn caps_parse_rejects_misaligned_capability_pointers() {
     }
 }
 
-/// WR-04's companion (17-04): the notify arm bounds-checks the config
-/// space (p + CAP_NOTIFY_LEN) but never the cap's OWN declared cap_len —
-/// a notify cap declaring cap_len == 16 has its notify_off_multiplier
-/// read out of the NEXT cap's bytes.  The fixture bumps the notify cap_len
+/// The multiplier must fit within the declared capability as well as
+/// config space. With cap_len == 16 it would overlap the next capability.
+/// The fixture bumps the notify cap_len
 /// to 20 at 0x62; leaving it at the put() default 16 is exactly the lying
 /// shape (0x60 + 20 still fits the 256-byte config space).
 #[test]
@@ -401,7 +393,7 @@ fn caps_parse_rejects_short_notify_capabilities() {
 }
 
 // ---------------------------------------------------------------------------
-// Negotiation tests (§3.1.1, the D-03 mask)
+// Negotiation tests (§3.1.1, the net mask)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -409,7 +401,7 @@ fn negotiate_accepts_exactly_mac_status_and_version1() {
     let log = Rc::new(RefCell::new(Vec::new()));
     let cfg = MockCommonCfg::new(&log); // offers every feature bit in both windows
     let mask = virtio::negotiate(&cfg).expect("VERSION_1 offered → negotiate succeeds");
-    // The D-03 zero-offload mask, exactly: MAC(5) | STATUS(16) | VERSION_1(32)
+    // The zero-offload mask, exactly: MAC(5) | STATUS(16) | VERSION_1(32)
     // (VERSION_1 is window-1 bit 0).  MRG_RXBUF(15), CSUM(0), EVENT_IDX(29)
     // were all offered (all-ones windows) and NOT accepted.
     assert_eq!(mask.lo, (1u32 << 5) | (1u32 << 16), "low window: MAC|STATUS only");
@@ -656,11 +648,8 @@ fn used_drain_rejects_out_of_range_and_odd_ids() {
     assert!(drain_one(&mut r).is_err(), "an odd id would alias the wrong slot");
 }
 
-/// WR-06 (17-03): a lying device double-completing the same used id
-/// passes the range/evenness/len checks on the second completion — slot
-/// LIVENESS is the missing V5 check.  Without it the second retire
-/// returns Ok and the caller pushes one buffer page into the free stack
-/// twice (two live RX chains DMA into the same page).
+/// A duplicate completion passes the range, parity and length checks.
+/// Reject an unposted slot to prevent two live RX chains sharing a page.
 #[test]
 fn used_drain_rejects_unposted_slot_ids() {
     // The clean first completion: post slot 0, the device retires it.

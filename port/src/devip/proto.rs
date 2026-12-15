@@ -1,34 +1,16 @@
-//! devip/proto.rs — the per-protocol modules (the donor's `Proto`
-//! vtable mapped to free functions per proto; contract §4's generic ctl
-//! verbs + the per-proto chapters).  This file carries **icmp** (08-04's
-//! NETIP-03 ping leg), **udp** (08-04's udp echo leg), and **tcp**
-//! (08-05: the accept pool + the blocking connect bridge + close/hangup/
-//! hangupxmit + the status/stats files); icmpv6 lands in 08-06.
+//! Protocol control and data paths for ICMP, ICMPv6, UDP and TCP.
 //!
-//! THE CTL DISPATCH (devip.c:1115-1176 verbatim shape): a 64-byte-bounded
-//! tokenizer (T-08-06 — the donor's cmdbuf discipline per the plan's
-//! threat register; parsecmd's field split on " \t\r\n"), the generic
+//! Control writes use a 64-byte command buffer and whitespace-delimited
+//! fields (devip.c:1115-1176). Dispatch the generic
 //! verbs first, then the proto's own ctl, then the exact error strings
 //! ("short control request" on an empty write, "unknown control request"
 //! on an unrecognized verb).
 //!
-//! THE BLOCK SHAPE (the 2026-12-05 lost-wake fix): every blocking loop
-//! here probes, drives, re-probes, then registers its waker and blocks.
-//! smoltcp's wakers are one-shot and edge-fired by the producer alone
-//! (`WakerRegistration::wake` takes the waker; socket/tcp.rs fires it on
-//! received data and on a state change, socket/udp.rs and socket/icmp.rs
-//! on a received packet and on each packet their device takes) — nothing
-//! re-fires one for what a socket already holds.  So a delivery another
-//! CPU's drive lands BETWEEN a loop's re-probe and its registration wakes
-//! nobody, and with no timer pending the tick's sweep never comes: the
-//! reader sleeps on what is there (observed in a held guest — a TCP read
-//! parked with the peer's FIN received and the buffer empty).  The rule
-//! is the classic order, register and THEN look, both under the waker's
-//! own STACK lock: what lands after that critical section fires the
-//! waker just registered, and the arch's wake_pending makes the block
-//! return at once.  The look is each loop's own predicate — the one its
-//! top acts on — so a true answer is answered and never asked again
-//! (`ready` means the loop runs instead of sleeping).  Two exceptions,
+//! Blocking loops register and then recheck readiness under `STACK`.
+//! smoltcp wakers are one-shot and edge-triggered: data or FIN received
+//! before registration will not trigger another wake. After registration,
+//! the arch wake flag covers the interval between unlock and block.
+//! Re-arm on each retry, including after spurious wakes. Two exceptions,
 //! both because the library has no predicate to ask: a packet socket's
 //! `can_send` counts slots and knows nothing of the payload ring's room
 //! (its send waker fires only when the device takes a packet), so the
@@ -40,9 +22,7 @@
 //! drain will move.  The listen open in devip.rs drives after its arming
 //! and pops the pool again.
 //!
-//! THE PANIC-BOUNDARY RULE (contract §11): every smoltcp call site
-//! validates FIRST and maps failure onto a devip error string — a kernel
-//! panic from a ctl write or a packet is a gate red (V5).  Concretely:
+//! Validate before calling smoltcp and translate failures to devip errors:
 //! hop_limit 0 is never passed to smoltcp (it panics); socket-buffer
 //! pressure maps to the blocking write shape, never a panic.
 //!
@@ -51,8 +31,7 @@
 //! icmp.c:186) and zeroes the checksum (smoltcp recomputes at emit); the
 //! read delivers the packet WITH its 20-byte IPv4 header area
 //! (ICMP_IPSIZE, icmp.c's full-block qpass + ping.c's
-//! `geticmp(buf)=buf+20` — the phase research's "raw Icmphdr" reading is
-//! corrected here against the source: BOTH directions carry the prefix).
+//! `geticmp(buf)=buf+20`); both directions carry this prefix.
 //! smoltcp mapping: `icmp::Endpoint::Ident(lport)` accepts EchoRequest
 //! AND EchoReply with the matching ident — ping receives its own
 //! looped-back request and filters by type (recorded in §7).
@@ -123,12 +102,10 @@ const ICMP_NAMES: [Option<&[u8]>; 19] = [
 // ---------------------------------------------------------------------------
 
 /// A ctl-file write (parsecmd's tokenize on " \t\r\n" after the 64-byte
-/// cmdbuf bound — T-08-06).  Returns the byte count on success (the
-/// donor returns n).
+/// cmdbuf bound). Returns the original byte count on success.
 pub(crate) fn ctl_write(p: Proto, id: usize, buf: &[u8]) -> Result<u64> {
     let n = buf.len();
-    // The donor's 64-byte cmdbuf bound (devether's netifwrite shape —
-    // the plan's threat-register mitigation for the untrusted parse).
+    // Reserve one byte of the donor's 64-byte command buffer for the terminator.
     let text = &buf[..n.min(63)];
     let mut fields: Vec<&[u8]> = Vec::new();
     for w in text.split(|&b| b == b' ' || b == b'\t' || b == b'\r' || b == b'\n') {
@@ -183,7 +160,7 @@ pub(crate) fn ctl_write(p: Proto, id: usize, buf: &[u8]) -> Result<u64> {
             // tosctlmsg (devip.c:1061-1067): no arg → 0.  smoltcp has no
             // per-packet tos knob on the socket emit path — the value is
             // recorded on the conv (the file-visible truth); the wire
-            // tos stays 0 (a recorded mapping corner; no gate reads it).
+            // tos stays 0.
             let v = match args.first() {
                 None => 0,
                 Some(a) => atoi(a),
@@ -210,7 +187,7 @@ pub(crate) fn ctl_write(p: Proto, id: usize, buf: &[u8]) -> Result<u64> {
         }
         _ => {
             // The proto fallthrough; a reject is a note-worthy parse
-            // event (D-07) — netlog under the proto's flag.
+            // event — netlog under the proto's flag.
             let r = proto_ctl(p, id, verb, args);
             if r.is_err() {
                 let flag = match p {
@@ -233,7 +210,7 @@ pub(crate) fn ctl_write(p: Proto, id: usize, buf: &[u8]) -> Result<u64> {
             r?;
         }
     }
-    // D-05 leg 3: every mutating ctl write ends with a drive (the
+    // Every mutating ctl write ends with a drive (the
     // loopback's synchronous TX loop lands replies in the same file-op
     // context).
     stack::drive_stack();
@@ -261,8 +238,7 @@ fn proto_ctl(p: Proto, id: usize, verb: &[u8], args: &[&[u8]]) -> Result<()> {
 /// `connect <ip>!<port>[!r] [<local>]` (connectctlmsg + Fsstdconnect,
 /// devip.c:951-977 + 908-942).  For icmp the proto connect is
 /// synchronous (no handshake — the donor's sleep returns immediately
-/// via Fsconnected); the P-K blocking bridge (block on the waker until
-/// Established/Closed/deadline) is tcp's shape in 08-05.
+/// via Fsconnected). TCP waits for handshake completion, failure or timeout.
 fn ctl_connect(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
     if p == Proto::Ipifc {
         return Err("connect not supported");
@@ -281,9 +257,7 @@ fn ctl_connect(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
         // setraddrport (devip.c:885-903): addr!port[!r].
         let (raddr, rport, restricted, bracketed) = parse_raddrport(args[0])?;
         if bracketed {
-            // Plan 09-06: the kernel's dial text is unbracketed; the
-            // bracketed form parses too, and the kernel says which it used
-            // (the bracketed one alone — the common form prints nothing).
+            // Log only the bracketed variant of the dial text.
             crate::println!(
                 "devip: {} connect [{}]: the bracketed dial text",
                 alloc::string::String::from_utf8_lossy(p.name()),
@@ -323,17 +297,9 @@ fn ctl_connect(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
             return Err(e);
         }
     }
-    // The proto connect (icmp: create + bind the socket, Connected now).
-    // A failure BEFORE the handshake — a remote no interface can reach,
-    // a port taken, no bound medium — is a connect that never was: the
-    // conv goes back to Idle, as before the verb.  (The donor's
-    // connectctlmsg leaves it Connecting, so a retry is "connection in
-    // use" and nothing on the conv says why; plan 09-06, the owner's word:
-    // the bug is not inherited.  A connect the tcp bridge itself sees
-    // fail — refused, timed out — is the other shape, the donor's
-    // Fsconnected(c, reason): Connected with the reason hung on it, and
-    // stays so; `tcp_connect_fail` has already written it when the
-    // bridge's error comes back, so the state is not Connecting then.)
+    // Before the handshake, restore Idle so the same conv can retry.
+    // A refused or timed-out TCP handshake instead leaves the conv
+    // Connected with the error recorded by `tcp_connect_fail`.
     if let Err(reason) = connect_proto(p, id) {
         let node = LockNode::new();
         let mut t = conv::TABLES.lock(&node);
@@ -361,9 +327,7 @@ fn ctl_connect(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
 /// `announce <X>` (announcectlmsg + Fsstdannounce, devip.c:1004-1030):
 /// X is `[addr!]port` — a decimal port, `*` (the wildcard announce), or
 /// the `addr!port` form libc's announce() actually writes (`announce
-/// *!7` for tcpecho).  Fsstdannounce routes through setladdrport's
-/// ANNOUNCING form — the hand-rolled atoi-only parse this replaced could
-/// not express `*!7` (Rule 1: the tcp/7 gate's literal-port announce).
+/// *!7` for tcpecho). Use the announcing form of `setladdrport`.
 fn ctl_announce(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
     if p == Proto::Ipifc {
         return Err("announce not supported");
@@ -449,11 +413,8 @@ fn ctl_addmulti_records(p: Proto, id: usize, args: &[&[u8]]) -> Result<Vec<([u8;
             (c.raddr, ia)
         }
         _ => {
-            // 3+ fields: the donor's f[1] = interface, f[2] = group.
-            // The pre-audit r9 shape accepted the reverse (f[1] = group,
-            // f[2] = interface) and a committed pin pins it; when exactly
-            // one field is multicast, accept that as the group.  The
-            // donor order governs otherwise (both/neither multicast).
+            // Accept either order when exactly one address is multicast.
+            // Otherwise parse interface first, then group, as in devip.c.
             let a = parse_ip(args[0]).ok_or("bad ip address syntax")?;
             let b = parse_ip(args[1]).ok_or("bad ip address syntax")?;
             let (ia, ma) = if !is_multicast(&a) && is_multicast(&b) {
@@ -531,13 +492,9 @@ fn leave_group(group: [u8; 16]) {
     }
 }
 
-/// `remmulti <ip>` (devip.c:1165-1172): the operand is the INTERFACE
-/// address and the group is c->raddr, which must be multicast.  A
-/// membership the conv does not hold is a quiet no-op (the donor's
-/// ipifcremmulti "we don't have it open" arm).  The pre-audit r9 shape
-/// (a membership recorded by the reversed addmulti form, with no
-/// multicast raddr) is still removable by its interface address — the
-/// committed pin; the donor-shaped conv always takes the raddr path.
+/// `remmulti <ip>` names the interface. With a multicast remote, remove
+/// just that group if present. Otherwise remove all recorded memberships
+/// on the interface, returning an error if none exist.
 fn ctl_remmulti(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
     if args.is_empty() {
         return Err("remmulti needs interface address");
@@ -638,8 +595,7 @@ fn set_laddrport(
     }
 }
 
-/// The address between brackets, or the text as it is: the bracketed dial
-/// text (plan 09-06, `[v6]!port`) beside the kernel's unbracketed one.
+/// Accept both `[v6]!port` and unbracketed address text.
 fn unbracket(s: &[u8]) -> &[u8] {
     match (s.first(), s.last()) {
         (Some(b'['), Some(b']')) if s.len() > 2 => &s[1..s.len() - 1],
@@ -649,8 +605,7 @@ fn unbracket(s: &[u8]) -> &[u8] {
 
 /// setraddrport (devip.c:885-903): `addr!port[!r]` — no '!' →
 /// "malformed address"; bad address → Ebadip.  The bracketed form
-/// `[addr]!port[!r]` parses too (plan 09-06: D-05 left it to this plan);
-/// the last answer says which form came.
+/// `[addr]!port[!r]` is also valid; the final flag records bracket use.
 fn parse_raddrport(s: &[u8]) -> Result<([u8; 16], u16, bool, bool)> {
     let (text, rest, bracketed) = if s.first() == Some(&b'[') {
         let close = s.iter().position(|&b| b == b']').ok_or("bad ip address syntax")?;
@@ -673,7 +628,7 @@ fn parse_raddrport(s: &[u8]) -> Result<([u8; 16], u16, bool, bool)> {
 }
 
 /// The smoltcp form of a devip address: a v4-mapped one is v4, anything
-/// else v6 (plan 09-06 — TCP and UDP over IPv6).
+/// else v6.
 pub(crate) fn ip_of(a: &[u8; 16]) -> IpAddress {
     match v4_of(a) {
         Some(v4) => IpAddress::Ipv4(Ipv4Address::from(v4)),
@@ -710,10 +665,7 @@ fn is_multicast(a: &[u8; 16]) -> bool {
 // icmp: socket creation (connect/announce), data read/write, status, stats.
 // ---------------------------------------------------------------------------
 
-/// The icmp socket buffer sizing: the donor's icmp conv rq is a 64 KiB
-/// Qmsg queue (icmpcreate, icmp.c:110-114); 8 packets × 16 KiB (the
-/// loopback maxtu) matches it.  Allocated AT connect/announce (only
-/// active convs cost — the era's arena discipline).
+/// ICMP packet buffers have eight metadata slots sharing 64 KiB of payload.
 const ICMP_RX_META: usize = 8;
 const ICMP_BUF: usize = 64 * 1024;
 
@@ -792,9 +744,6 @@ fn connect_proto(p: Proto, id: usize) -> Result<()> {
                 let c = &t.table(p)[id];
                 (c.laddr, c.lport, c.raddr, c.rport, c.ttl)
             };
-            // Both families (plan 09-06): a v6 destination connects over
-            // the same socket — until it, the v4 arm alone (the donor's
-            // V4 arm) and "bad ip address syntax" for a v6 one.
             // The address-class demux (contract §12.4): the conv's core
             // is picked from the REMOTE address class and recorded.
             let sel = demux_addr(&raddr);
@@ -803,10 +752,8 @@ fn connect_proto(p: Proto, id: usize) -> Result<()> {
                 let node = LockNode::new();
                 let mut g = stack::STACK.lock(&node);
                 let core = g.core_mut(sel).ok_or("devip: no bound medium")?;
-                // IpListenEndpoint.addr = None → smoltcp's source pick
-                // (get_source_address); the conv's recorded laddr when set
-                // (the guest gate's 127.0.0.1 or ::1).  NEVER an
-                // unspecified Some (smoltcp errors Unaddressable on it).
+                // Pass None for source selection. An explicit unspecified
+                // address would cause smoltcp to return Unaddressable.
                 let local = IpListenEndpoint { addr: local_of(&laddr), port: lport };
                 let remote = IpEndpoint { addr: ip_of(&raddr), port: rport };
                 s.connect(core.iface.context(), remote, local).map_err(|e| match e {
@@ -842,22 +789,12 @@ fn connect_proto(p: Proto, id: usize) -> Result<()> {
     }
 }
 
-/// A connection takes its four-tuple over from the lingering sockets that
-/// still hold it.  A closed conversation's tcp socket lingers in the core
-/// for the close handshake's end (`conv_close`), and smoltcp hands a
-/// segment to the FIRST socket whose four-tuple matches — so a connection
-/// made on that tuple again had its SYN, and the peer's answer, swallowed
-/// by the old socket for the rest of the old one's ten seconds, and the
-/// connect answered at its fourth retransmission: fifteen seconds a port
-/// (read in a held guest, 2026-12-05).  The port picker cannot see them:
-/// `lport_in_use` reads conversations, and a lingering socket has none
-/// (the donor's picker reads a TimeWait conversation, which stays
-/// allocated until it ages out).  A lingering socket belongs to no
-/// conversation, so it is removed outright — an abort would send an RST
-/// into the new connection's own socket.  Either side's socket may be the
-/// one lingering: one connection's two endpoints are the new one's,
-/// whichever way round (the guest's stall was the peer's — the server,
-/// which closed first — and the first form of this looked one way round).
+/// Remove lingering sockets that match either direction of a reused
+/// four-tuple. `lport_in_use` checks conversations, so it cannot see
+/// sockets retained for the close handshake after `conv_close`. smoltcp
+/// delivers to the first matching socket, which could swallow the new
+/// SYN or its reply. Remove without aborting to avoid injecting an RST
+/// into the new connection.
 /// The local address is compared only when the conv recorded one (smoltcp
 /// picks the source otherwise).  Returns how many left.  Caller holds the
 /// STACK lock of the core the new socket's `sel` names.
@@ -891,8 +828,7 @@ fn tcp_evict_lingering(
 
 /// The demux entry (contract §12.4's address-class demux): 127/8 and
 /// ::1 → the loopback core; everything else → the ether core when bound,
-/// else the loopback core (the single-core fallback — the 08-04/08-05
-/// loopback gates' wildcard announces stay put).  The conv records the
+/// else the loopback core. The conv records the
 /// pick; every later conv op reads it back (a conv's socket handle is
 /// valid only in its OWN core's SocketSet).
 fn demux_addr(addr: &[u8; 16]) -> stack::CoreSel {
@@ -959,10 +895,7 @@ fn apply_hop_limit(core: &mut stack::StackCore, p: Proto, h: smoltcp::iface::Soc
 /// ICMP_HDRSIZE` → freeblist, return) — the write itself succeeds.  We
 /// replicate that (counted via HlenErrs, never silent).
 pub(crate) fn icmp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
-    // CR-07/17-07: the scoped NET_WAITERS membership — registers here,
-    // deregisters on EVERY exit path (Drop), so the drain-all wake set
-    // holds exactly the pids inside devip blocking paths (the stale-
-    // registration herd closed; the sem register/deregister pairing).
+    // Drop unregisters this waiter on every exit path.
     let _net_waiter = stack::NetWaiterScope::enter()?;
     let n = buf.len();
     if n < 20 + 8 {
@@ -983,7 +916,7 @@ pub(crate) fn icmp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
         return Ok(n as u64);
     };
     let Some(dst) = v4_of(&raddr).map(Ipv4Address::from) else {
-        // v6 destinations ride icmpv6, not this file (08-06).
+        // IPv6 destinations use icmpv6.
         LEN_ERRS.fetch_add(1, Ordering::Relaxed);
         return Ok(n as u64);
     };
@@ -1063,8 +996,7 @@ pub(crate) fn icmp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
     if (ty as usize) < 19 {
         TYPE_OUT[ty as usize].fetch_add(1, Ordering::Relaxed);
     }
-    // D-05 leg 3: the mutating write ends with a drive — the loopback
-    // loops the packet synchronously and the reply lands now.
+    // Drive synchronous loopback before returning.
     stack::drive_stack();
     Ok(n as u64)
 }
@@ -1077,10 +1009,6 @@ pub(crate) fn icmp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
 /// register → drop → block shape; a wake is always followed by a
 /// `can_recv` re-check (spurious-wake discipline, P-C).
 pub(crate) fn icmp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
-    // CR-07/17-07: the scoped NET_WAITERS membership — registers here,
-    // deregisters on EVERY exit path (Drop), so the drain-all wake set
-    // holds exactly the pids inside devip blocking paths (the stale-
-    // registration herd closed; the sem register/deregister pairing).
     let _net_waiter = stack::NetWaiterScope::enter()?;
     let mut hooks: Option<stack::DevipHooks> = None;
     loop {
@@ -1110,9 +1038,7 @@ pub(crate) fn icmp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
                 }
             }
         }
-        // Flush pending loopback work before blocking (the read-side of
-        // D-05 leg 3 — a read IS local activity; the drive is idle-cheap
-        // when nothing is pending).
+        // Flush pending loopback work before blocking.
         stack::drive_stack();
         let mut ready = false;
         {
@@ -1353,10 +1279,7 @@ pub(crate) fn dec(mut v: u64) -> Vec<u8> {
 // client's unique local port never touches the announced socket.
 // ---------------------------------------------------------------------------
 
-/// The udp socket buffer sizing: the donor's udp conv rq is a 64 KiB
-/// Qmsg queue (udpcreate, udp.c); 8 datagrams × 16 KiB (the loopback
-/// maxtu) matches it.  Allocated AT connect/announce (only active convs
-/// cost — the era's arena discipline).
+/// UDP packet buffers have eight metadata slots sharing 64 KiB of payload.
 const UDP_RX_META: usize = 8;
 const UDP_BUF: usize = 64 * 1024;
 
@@ -1381,7 +1304,7 @@ fn udp_socket(laddr: [u8; 16], lport: u16, ttl: u32) -> Result<udp::Socket<'stat
         PacketBuffer::new(alloc::vec![PacketMetadata::EMPTY; UDP_RX_META], alloc::vec![0; UDP_BUF]),
         PacketBuffer::new(alloc::vec![PacketMetadata::EMPTY; UDP_RX_META], alloc::vec![0; UDP_BUF]),
     );
-    // Either family (plan 09-06): a v4-mapped local binds v4, a v6 one v6.
+    // A v4-mapped local binds v4, a v6 one v6.
     s.bind(IpListenEndpoint { addr: local_of(&laddr), port: lport })
         .map_err(|_| "connection in use")?;
     if ttl > 0 && ttl <= 255 {
@@ -1460,16 +1383,9 @@ fn udp_try_recv(id: usize, buf: &mut [u8]) -> Result<Option<u64>> {
 
 /// The udp data read (the donor's `qread(c->rq)`): probe → drive →
 /// re-probe → register/arm → block, re-checking on every wake
-/// (spurious-wake discipline, P-C).  The pre-block DRIVE is the D-05
-/// leg-3 read side (icmp_read_data's shape): a write's egress only LOOPS
-/// the packet into the device; this drive's ingress moves it into the
-/// destination socket and fires its waker — without it a loopback
-/// exchange deadlocks with both ends blocked.
+/// (spurious wakes are allowed). Drive before parking so pending
+/// loopback traffic reaches the destination socket and fires its waker.
 pub(crate) fn udp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
-    // CR-07/17-07: the scoped NET_WAITERS membership — registers here,
-    // deregisters on EVERY exit path (Drop), so the drain-all wake set
-    // holds exactly the pids inside devip blocking paths (the stale-
-    // registration herd closed; the sem register/deregister pairing).
     let _net_waiter = stack::NetWaiterScope::enter()?;
     let mut hooks: Option<stack::DevipHooks> = None;
     loop {
@@ -1548,10 +1464,8 @@ pub(crate) fn udp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
 /// lport[2]; v4 mapped into v6 form per the v4prefix model; ports
 /// big-endian).  Qmsg truncation: a short buffer discards the excess.
 /// laddr is the conv's recorded local when set, else the packet's
-/// receiving address (the donor reads the packet's dst); ifcaddr is the
-/// receiving interface's local — the same address on this era's
-/// one-address interfaces (a recorded corner for the multi-address
-/// ether era).
+/// receiving address. `ifcaddr` always uses the packet metadata's
+/// local address, falling back to `IP_NOADDR` when absent.
 fn synthesize_udphdr(
     pkt: &[u8],
     meta: &udp::UdpMetadata,
@@ -1565,8 +1479,7 @@ fn synthesize_udphdr(
         return 0;
     }
     let mut hdr = [0u8; 52];
-    // raddr/rport: the sender — either family (plan 09-06: v4-mapped, or
-    // v6 as it is).
+    // Sender address: v4-mapped or native v6.
     hdr[0..16].copy_from_slice(&ip16(&meta.endpoint.addr));
     // laddr: the packet's receiving address when the conv's is
     // unspecified (announce cleared it); the conv's recorded local
@@ -1574,8 +1487,6 @@ fn synthesize_udphdr(
     let receiving = meta.local_address.as_ref().map(ip16).unwrap_or(IP_NOADDR);
     let local = if laddr == IP_NOADDR { receiving } else { laddr };
     hdr[16..32].copy_from_slice(&local);
-    // ifcaddr: the receiving interface's local (this era's one-address
-    // interfaces make it the receiving address).
     hdr[32..48].copy_from_slice(&receiving);
     hdr[48..50].copy_from_slice(&meta.endpoint.port.to_be_bytes());
     hdr[50..52].copy_from_slice(&lport.to_be_bytes());
@@ -1596,14 +1507,9 @@ fn synthesize_udphdr(
 /// with a quad but no socket): the write rides the ANNOUNCER's socket
 /// with the conv's quad as per-write metadata (the donor sends on such
 /// convs; a dead/recycled announcer errors "udp: no socket on spawned
-/// conv").  The OQ-1 bridge rule (§12.6): the send's local_address comes
-/// from the conv's recorded laddr (never the naive silent-drop shape); an
-/// unspecified laddr resolves via the interface for the destination.
+/// conv"). Use a local address of the destination's family; DHCP
+/// preconfiguration permits an explicit unspecified source.
 pub(crate) fn udp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
-    // CR-07/17-07: the scoped NET_WAITERS membership — registers here,
-    // deregisters on EVERY exit path (Drop), so the drain-all wake set
-    // holds exactly the pids inside devip blocking paths (the stale-
-    // registration herd closed; the sem register/deregister pairing).
     let _net_waiter = stack::NetWaiterScope::enter()?;
     let n = buf.len();
     // (The conv's lport never appears here: the socket's bind pinned the
@@ -1619,14 +1525,9 @@ pub(crate) fn udp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
         }
         (c.sock, c.raddr, c.rport, c.laddr, c.lport, c.headers == 7, c.sel, c.announcer)
     };
-    // A SPAWNED conv (Fsnewcall — Connected with a full quad but no
-    // socket of its own) writes through its ANNOUNCER's socket with the
-    // per-write metadata quad below: the donor SENDS on such convs (the
-    // classic listen/accept server's reply path) — a silent Ok(n) drop
-    // was the review's WR-01 (success with data loss is the worst
-    // failure shape).  The announcer must still BE its announcer
-    // (Announced, same lport): a closed/recycled slot is the loud error,
-    // never a wrong-port send on an unrelated socket.
+    // A spawned conversation has a remote quad but no socket. Reply
+    // through its announcer only while the slot is still Announced on
+    // the same port, so a recycled slot cannot send on an unrelated port.
     let (h, sel) = match sock {
         Some(h) => (h, sel),
         None => match announcer {
@@ -1678,27 +1579,16 @@ pub(crate) fn udp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
     if payload.len() > UDP_BUF {
         return Err("read or write too large");
     }
-    // Both families (plan 09-06): a v6 destination goes out as v6 — until
-    // it, "bad ip address syntax" (the donor's udpwrite4/udpwrite6 split).
     // The local address: the conv's recorded one when it is of the
     // destination's family, else the one find_localip picks for the remote.
     let dst = ip_of(&daddr16);
     let local = local_of(&laddr16)
         .filter(|l| l.version() == dst.version())
         .or_else(|| local_of(&super::ipifc::find_local_ip(&daddr16)));
-    // The OQ-1 bridge rule (contract §12.6's recorded PASS-path verdict):
-    // a conv whose recorded laddr is the unspecified address IN THE
-    // absorbed `add 0.0.0.0 0.0.0.0` DHCP-in-progress state (the
-    // addselfcache null-address side effect — the self-table's accept-all
-    // flag) MUST pass local_address Some(0.0.0.0) on every send.  A None
-    // there is SILENTLY DROPPED at dispatch (get_source_address → None on
-    // an address-less interface; net_trace only, no error) — exactly the
-    // naive shape the 08-02 pin (h) proved dead.  Keyed on the accept-all
-    // marker, NOT just the unspecified laddr: an unspecified-laddr conv on
-    // an ADDRESSED interface must ride smoltcp's source selection (the
-    // iface's real address), never 0.0.0.0.  The unspecified local is of
-    // the destination's family (the accept-all state is DHCP's, v4; a v6
-    // destination under it gets ::, the same rule).
+    // With no configured address, smoltcp drops a send whose local_address
+    // is None. The DHCP accept-all marker permits an explicit unspecified
+    // source (0.0.0.0 or ::) only when the conversation has no local address
+    // and address selection found none.
     let local = match local {
         Some(a) => Some(a),
         None if laddr16 == IP_NOADDR && super::selftab_acceptall() => {
@@ -1769,8 +1659,7 @@ pub(crate) fn udp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
         }
     }
     UDP_OUT.fetch_add(1, Ordering::Relaxed);
-    // D-05 leg 3: the mutating write ends with a drive — the loopback
-    // loops the datagram synchronously.
+    // Drive synchronous loopback before returning.
     stack::drive_stack();
     Ok(n as u64)
 }
@@ -1784,7 +1673,7 @@ pub(crate) fn udp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
 /// read and the listen open's re-check loop.  Locking: TABLES → STACK
 /// (the documented nesting); the wakes run AFTER the table guard drops
 /// (netif's wake-after-drop discipline).  Never drives the stack (the
-/// caller's file op drives per D-05 leg 3).
+/// caller drives from the file operation).
 pub(crate) fn udp_rx_drain() {
     let mut wakes: Vec<usize> = Vec::new();
     {
@@ -1822,9 +1711,7 @@ pub(crate) fn udp_rx_drain() {
                 };
                 let Some((pkt, meta)) = next else { break };
                 UDP_IN.fetch_add(1, Ordering::Relaxed);
-                // The sender's quad: v4-mapped into the devip 16-byte form,
-                // or v6 as it is (plan 09-06 — until it a v6 sender was
-                // dropped here).
+                // Preserve the sender's IPv6 octets or map IPv4 into the same 16-byte field.
                 let raddr = ip16(&meta.endpoint.addr);
                 let rport = meta.endpoint.port;
                 let local16 = meta.local_address.as_ref().map(ip16).filter(|l| l != &IP_NOADDR).unwrap_or(laddr);
@@ -1847,22 +1734,16 @@ pub(crate) fn udp_rx_drain() {
                         let Some(nid) = conv::fs_new_call(
                             &mut t, Proto::Udp, id, raddr, rport, local16, lport,
                         ) else {
-                            // Table full: the donor drops the datagram on
-                            // a full incall (its netlog note is 08-05's).
+                            // Drop the datagram when the incoming-call table is full.
                             break;
                         };
                         wakes.push(id); // the announcer's listenr wakes
                         nid
                     }
                 };
-                // The per-conv queue is BOUNDED (WR-02 — the donor's
-                // per-conv rq is a 64 KiB Qmsg queue): an announced port
-                // whose spawned conv is never read must not grow kernel
-                // heap without limit (network-driven kernel memory
-                // exhaustion).  Cap at the socket buffer's own parity
-                // (UDP_RX_META datagrams / UDP_BUF bytes); past the cap,
-                // drop + count (the boundary-drop discipline — and no
-                // wake: nothing new was queued).
+                // Match the socket's datagram and byte limits. An unread
+                // conversation must not grow the heap without bound. Count
+                // drops without waking readers when nothing was queued.
                 {
                     let c = &mut t.table_mut(Proto::Udp)[nid];
                     let qbytes: usize = c.dataq.iter().map(|m| m.len()).sum();
@@ -1884,9 +1765,8 @@ pub(crate) fn udp_rx_drain() {
 /// udpadvise (udp.c:530-580): an ICMP error associated with the conv
 /// qhangups it with the message — the err file carries it, and data
 /// reads/writes fail while the hangup stands (sticky until close) —
-/// unless ignoreadvice.  The conv-level wiring lands here; the smoltcp
-/// icmp-error ingress (Endpoint::Udp) stays unwired per contract §12.7
-/// (listed-but-ungated this phase).
+/// unless ignoreadvice. The smoltcp ICMP error ingress (`Endpoint::Udp`)
+/// does not invoke this helper.
 #[allow(dead_code)] // exercised by the host pin today; the icmp-ingress caller is §12.7's recorded corner
 pub(crate) fn udp_advise(id: usize, msg: &[u8]) {
     {
@@ -1946,20 +1826,13 @@ pub(crate) fn udp_stats() -> Vec<u8> {
 // packet and the prefix interpretation reads src/dst out of it.
 //
 // THE RECORDED CORNERS (the bridge's honest deltas):
-// - The wire src is smoltcp's RFC 6724 source selection — smoltcp's icmp
-//   socket has no per-send source override (unlike udp's UdpMetadata), so
-//   the headers-mode user laddr is parsed but NOT honored on the wire
-//   (the donor's ipmove(p->src, laddr) cannot ride the socket).  The one
-//   shape this bites is the pre-autoconf RS's src=:: — smoltcp sources
-//   the configured link-local/global instead (RFC 4861 §4.1's
-//   link-local-present arm); slaac stays OFF so no r9 RS carries ::.
-// - smoltcp's NDISC owns NS/NA/RS/RA internally: they NEVER surface to
-//   the icmpv6 socket (accepts_v6 matches EchoRequest/EchoReply by ident
-//   only) — ipconfig's recvra path (dialicmp + RA reads) sees nothing on
-//   r9 (the donor surfaces RAs to a conv connected to port 134).  The
-//   guest's ND exchange still runs (smoltcp's neighbor machinery — the
-//   pcap-visible NS/NA), and the snoop feeds /net/arp; only the
-//   file-surface visibility of RA/RS diverges (recorded 08-07).
+// - smoltcp selects the source (RFC 6724). Unlike UDP, the ICMP socket
+//   has no per-send source override: a headers-mode laddr of :: cannot
+//   force an unspecified source for router solicitation.
+// - The live Ethernet interface enables SLAAC. smoltcp handles neighbor
+//   discovery and router advertisements internally; the ident-bound
+//   ICMPv6 socket receives echo traffic, not RA/RS messages. The adapter
+//   snoops neighbor traffic for `/net/arp`.
 // - ttl on the synthesized read header carries the conv's CONFIGURED ttl
 //   (smoltcp exposes no received hop limit — the v4 corner's twin; ping
 //   prints it cosmetically).
@@ -2038,10 +1911,6 @@ fn icmp6_ctl(id: usize, verb: &[u8], args: &[&[u8]]) -> Result<()> {
 /// write DROPS silently with a counter bump (the donor's freeblist arms
 /// — pullupblock/IPICMPSZ).
 pub(crate) fn icmp6_write_data(id: usize, buf: &[u8]) -> Result<u64> {
-    // CR-07/17-07: the scoped NET_WAITERS membership — registers here,
-    // deregisters on EVERY exit path (Drop), so the drain-all wake set
-    // holds exactly the pids inside devip blocking paths (the stale-
-    // registration herd closed; the sem register/deregister pairing).
     let _net_waiter = stack::NetWaiterScope::enter()?;
     let n = buf.len();
     let (sock, raddr, lport, headers6, sel) = {
@@ -2057,7 +1926,7 @@ pub(crate) fn icmp6_write_data(id: usize, buf: &[u8]) -> Result<u64> {
         return Ok(n as u64);
     };
     // Split the buffer into (the endpoint, the bare ICMPv6 message).
-    // T-08-14: the parse is BOUNDS-only and never trusted for slicing —
+    // The parse is bounds-only and never trusted for slicing —
     // the message boundary is the fixed 40 in both modes.  (No version
     // validation: the donor OVERWRITES vcf/src/dst/ident and recomputes
     // the checksum, so its consumers write zeroed header areas — ping.c
@@ -2178,7 +2047,7 @@ pub(crate) fn icmp6_write_data(id: usize, buf: &[u8]) -> Result<u64> {
     if ty < 138 {
         TYPE6_OUT[ty].fetch_add(1, Ordering::Relaxed);
     }
-    // D-05 leg 3: the mutating write ends with a drive.
+    // Drive pending output before returning.
     stack::drive_stack();
     Ok(n as u64)
 }
@@ -2188,10 +2057,6 @@ pub(crate) fn icmp6_write_data(id: usize, buf: &[u8]) -> Result<u64> {
 /// (the SYNTHESIZED 40-byte IP6 header + the message).  Blocks per the
 /// seam's probe → drive → register/drop/block shape.
 pub(crate) fn icmp6_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
-    // CR-07/17-07: the scoped NET_WAITERS membership — registers here,
-    // deregisters on EVERY exit path (Drop), so the drain-all wake set
-    // holds exactly the pids inside devip blocking paths (the stale-
-    // registration herd closed; the sem register/deregister pairing).
     let _net_waiter = stack::NetWaiterScope::enter()?;
     let mut hooks: Option<stack::DevipHooks> = None;
     loop {
@@ -2221,7 +2086,7 @@ pub(crate) fn icmp6_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
                 }
             }
         }
-        // Flush pending work before blocking (D-05 leg 3's read side).
+        // Flush pending work before blocking.
         stack::drive_stack();
         let mut ready = false;
         {
@@ -2349,21 +2214,14 @@ pub(crate) fn icmp6_stats() -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// tcp (contract §5): the accept pool (P-A/§12.3) + the blocking connect
-// bridge (P-K), close/hangup/hangupxmit (P-L), keepalive, the OQ-4
-// accepted-and-recorded verbs, the status/stats files (P-M), and the gc.
-// smoltcp owns the state machine (D-01); this module is the devip
-// semantics around it — exactly where the phase's bugs live, so the
-// behavior pins in devip_tests.rs landed BEFORE this module (TDD RED).
+// TCP: smoltcp owns the state machine. The devip bridge handles the
+// accept pool, blocking connect, close and hangup, control, status and GC.
 //
 // THE STATS HONESTY RULE (P-M): the bridge increments a counter at every
 // packet transition it OBSERVES (connect initiation → ActiveOpens; accept
 // pop → PassiveOpens; send/recv completions → OutSegs/InSegs; abort() →
 // OutRsts).  smoltcp exposes NO packet counters and no retransmit/reseq/
-// recovery internals, so those tags print 0 — real where observable, zero
-// where not, never fabricated (the contract's field-mapping rule).  A
-// stats file that reads all zeros forever is a contract violation (D-08);
-// the gate asserts non-zero counters after the echo exchange.
+// recovery internals, so those tags print 0.
 // ---------------------------------------------------------------------------
 
 /// The 28 stats tags (tcp.c:348-375's statnames[] — the SOURCE's list;
@@ -2433,10 +2291,7 @@ pub(crate) fn tcp_note_passive_open(t: &mut conv::ConvTables, nid: usize, establ
     }
 }
 
-/// The donor's `tcpporthogdefense` GLOBAL toggle (random-sequence
-/// keepalives shut hijacked connections) — no smoltcp mechanism; OQ-4's
-/// accepted-and-recorded verb: the static is the honest record (contract
-/// §5.1).  Never read: nothing steers on it this era.
+/// `tcpporthogdefense` records a global toggle. smoltcp has no corresponding behavior.
 static TCP_PORT_HOG_DEFENSE: AtomicU64 = AtomicU64::new(0);
 
 /// The bridge's connect deadline (P-K's Etimedout arm): the donor's SYN
@@ -2469,26 +2324,10 @@ pub(crate) fn tcp_state_name(s: tcp::State) -> &'static [u8] {
 /// Create a tcp socket (2048/2048 buffers per contract §12.3, hop limit
 /// = conv.ttl — §12.8's no-leak rule).
 ///
-/// 18-07 (AUTH-08's kernel half): the DONOR's TCP shape — no Nagle, no
-/// delayed ACK.  smoltcp's stock defaults (`nagle: true`,
-/// `ack_delay: Some(10ms)`) hold every sub-MSS follow-up write until the
-/// peer's delayed pure ACK egresses — which only happens in a drive at/
-/// after the `poll_at` deadline — and with every devip proc parked no
-/// drive ever runs (all `drive_stack` callers are devip file ops), so
-/// SConn's count-then-payload pattern (secstore/SConn.c SC_write) parked
-/// both procs forever (the 18-05 isolation matrix + the 18-07 repro:
-/// qout 2 → 33 across the payload write, still 33 at t+3s).  Plan 9's
-/// stack sends immediately and ACKs immediately (its loopbackmedium is
-/// synchronous by design), so both timer-mediated holds are OFF: every
-/// write egresses in its own terminal drive, every ACK rides the next
-/// drive — delivery never depends on the deadline leg.  Pinned by
-/// `tcp_two_write_client_pattern_round_trips` (the 10ms delayed ACK
-/// also gated tx-buffer drain: a >2048-byte bulk write would block in
-/// the send arm on the same never-driven timer — Phase 19's cpu path
-/// rides this seam).  19-02 (D-08/CR-03) mirrors the same two calls at
-/// the accept-pool site (`stack::spawn_listener`) — announced
-/// connections are pool members for life, so the donor shape holds on
-/// both ends of every connection.
+/// Disable Nagle and delayed ACKs on both connecting and listening
+/// sockets (`AcceptPool::spawn_listener`). The two writes in SConn's
+/// count-then-payload exchange must progress without waiting for a timer
+/// drive. Prompt ACKs also let bulk writes drain a full send buffer.
 fn tcp_socket(ttl: u32) -> tcp::Socket<'static> {
     let mut s = tcp::Socket::new(
         tcp::SocketBuffer::new(alloc::vec![0; stack::POOL_SOCK_BUF]),
@@ -2506,9 +2345,8 @@ fn tcp_socket(ttl: u32) -> tcp::Socket<'static> {
 /// The handshake is over: the connection WAS established, whatever it has
 /// done since.  The connect's wait ends on every one of these states — a
 /// peer that writes and closes before the connect looks again leaves the
-/// socket CloseWait, which is no longer `Established` (plan 09-12's
-/// stress: the connect slept on it to its deadline).  The four others are
-/// no connection (`Closed`, `Listen`) or a handshake still in flight.
+/// socket in CloseWait. `Closed` and `Listen` have no connection;
+/// `SynSent` and `SynReceived` are still handshaking.
 pub(crate) fn tcp_handshake_over(state: tcp::State) -> bool {
     !matches!(
         state,
@@ -2531,10 +2369,6 @@ pub(crate) fn tcp_handshake_over(state: tcp::State) -> bool {
 /// after the drive is load-bearing (a wake fired mid-drive readies a
 /// RUNNING proc — a no-op; without the re-probe the block wedges).
 fn tcp_connect_wait(id: usize) -> Result<()> {
-    // CR-07/17-07: the scoped NET_WAITERS membership — registers here,
-    // deregisters on EVERY exit path (Drop), so the drain-all wake set
-    // holds exactly the pids inside devip blocking paths (the stale-
-    // registration herd closed; the sem register/deregister pairing).
     let _net_waiter = stack::NetWaiterScope::enter()?;
     let deadline = stack::instant_now() + Duration::from_millis(TCP_CONNECT_TIMEOUT_MS as u64);
     let mut hooks: Option<stack::DevipHooks> = None;
@@ -2599,10 +2433,9 @@ fn tcp_connect_wait(id: usize) -> Result<()> {
         if stack::instant_now() >= deadline {
             return Err(tcp_connect_fail(id, "connection timed out"));
         }
-        // Register, drop, block (devpipe's wakeup-loss-free shape — SMP-03:
-        // prepare_block arms the flag before registration, and the waker's
-        // wake_locked publishes wake_pending + Ready under PROC_TABLE, which
-        // block() consumes under the same lock).
+        // Clear the wake flag before registration. A racing wake publishes
+        // `wake_pending` and Ready under PROC_TABLE; `block()` checks under
+        // the same lock before parking.
         if hooks.is_none() {
             hooks = Some(stack::hooks()?);
         }
@@ -2710,13 +2543,8 @@ fn tcp_ctl(id: usize, verb: &[u8], args: &[&[u8]]) -> Result<()> {
             Ok(())
         }
         b"checksum" => {
-            // tcpsetchecksum: `nochecksum = !atoi(f[1])` — n==0 emits zero
-            // checksums.  smoltcp has NO such mechanism (checksums are
-            // always computed) — OQ-4's resolution (contract §5.1, D-08):
-            // accepted-and-recorded with a netlog note, never
-            // loud-unimplemented.  (The donor dereferences f[1]
-            // unconditionally; a bare `checksum` maps to n=1 here —
-            // checksums stay on.)
+            // Record and log the request; smoltcp always computes checksums.
+            // A bare `checksum` defaults to enabled.
             let n = args.first().map(|a| atoi(a)).unwrap_or(1);
             {
                 let node = LockNode::new();
@@ -2731,8 +2559,7 @@ fn tcp_ctl(id: usize, verb: &[u8], args: &[&[u8]]) -> Result<()> {
         }
         b"tcpporthogdefense" => {
             // tcpporthogdefensectl: a GLOBAL toggle, `on`|`off` only.
-            // No smoltcp mechanism — OQ-4's accepted-and-recorded shape
-            // with a netlog note.
+            // Record and log the request without changing smoltcp.
             let Some(v) = args.first() else {
                 return Err("unknown value for tcpporthogdefense");
             };
@@ -2871,10 +2698,6 @@ pub(crate) fn tcp_read_data_deadline(id: usize, buf: &mut [u8], timeout_ms: u64)
     } else {
         Some(stack::now_ticks().saturating_add(timeout_ms))
     };
-    // CR-07/17-07: the scoped NET_WAITERS membership — registers here,
-    // deregisters on EVERY exit path (Drop), so the drain-all wake set
-    // holds exactly the pids inside devip blocking paths (the stale-
-    // registration herd closed; the sem register/deregister pairing).
     let _net_waiter = stack::NetWaiterScope::enter()?;
     let mut hooks: Option<stack::DevipHooks> = None;
     loop {
@@ -2950,8 +2773,7 @@ pub(crate) fn tcp_read_data_deadline(id: usize, buf: &mut [u8], timeout_ms: u64)
             R::Eof => return Ok(0),
             R::Block => {}
         }
-        // Flush pending loopback work before blocking (the D-05 leg-3
-        // read side), then re-probe via the loop.
+        // Flush pending loopback work, then re-probe before blocking.
         stack::drive_stack();
         let mut ready = false;
         {
@@ -3042,10 +2864,6 @@ pub(crate) fn tcp_read_data_deadline(id: usize, buf: &mut [u8], timeout_ms: u64)
 /// (our close/peer's full close) error Ehungup (the donor's
 /// qwrite-on-closed-queue arm).
 pub(crate) fn tcp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
-    // CR-07/17-07: the scoped NET_WAITERS membership — registers here,
-    // deregisters on EVERY exit path (Drop), so the drain-all wake set
-    // holds exactly the pids inside devip blocking paths (the stale-
-    // registration herd closed; the sem register/deregister pairing).
     let _net_waiter = stack::NetWaiterScope::enter()?;
     let n = buf.len();
     let mut hooks: Option<stack::DevipHooks> = None;
@@ -3167,8 +2985,7 @@ pub(crate) fn tcp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
             }
         }
     }
-    // D-05 leg 3: the mutating write ends with a drive — the loopback
-    // loops the segment synchronously.
+    // Drive synchronous loopback before returning.
     stack::drive_stack();
     Ok(n as u64)
 }
@@ -3248,10 +3065,10 @@ pub(crate) fn tcp_stats() -> Vec<u8> {
 /// in-use slot: that aliased the victim's open fds onto the cloner's
 /// fresh conversation (the victim's next read/write would operate on the
 /// new owner's socket, and its eventual conv_close would close-reset the
-/// live conversation) — the review's CR-06.
+/// live conversation).
 pub(crate) fn tcp_gc(t: &mut conv::ConvTables) -> (bool, Vec<u64>) {
     // Find the stale convs (TABLES → STACK, the documented nesting).  The
-    // scan covers BOTH cores (the two-core seam, 08-06): a conv's socket
+    // scan covers both cores: a conv's socket
     // lives in its recorded core's SocketSet.
     let mut stale: Vec<usize> = Vec::new();
     {

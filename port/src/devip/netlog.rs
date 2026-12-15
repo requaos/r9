@@ -1,6 +1,4 @@
-//! devip/netlog.rs — `/net/log` + the netlog flag word + the flag-guarded
-//! debug-print plumbing (D-07; contract §2's `log` chapter; the donor's
-//! `sys/src/9k/ip/netlog.c` — read-only reference, never copied).
+//! `/net/log` and flag-guarded debug output (`netlog.c`, contract §2).
 //!
 //! THE SHAPE: the donor's Netlog is a 16 KiB ring whose read BLOCKS until
 //! netlog output exists (bad-packet and error messages; the content is
@@ -17,14 +15,9 @@
 //! ctl verbs are `set <flags…>` / `clear <flags…>` / `only <addr>`;
 //! too few arguments → Ebadnetctl ("too few arguments for netlog control
 //! message").  `only` restricts PER-PACKET debug output to one address
-//! (the ether leg's frame logs); the note-worthy-event lines (the OQ-4
+//! (the ether leg's frame logs); event lines (the
 //! accepted-and-recorded verbs, absorbed 0.0.0.0 adds, parse rejects)
 //! carry no packet address and emit whenever their flag is set.
-//!
-//! 08-05 Task 1 lands the module + the OQ-4 note sites; Task 2 adds the
-//! `netlog: flags set <mask>` ctl-acceptance serial marker (D-13), the
-//! remaining note feeds (absorbed 0.0.0.0 adds, parse rejects), the
-//! flag-guarded debug-print macro, and the host pins.
 
 #![forbid(unsafe_code)]
 
@@ -90,8 +83,7 @@ pub(crate) fn flag_on(flag: u32) -> bool {
     FLAGS.load(Ordering::Relaxed) & flag != 0
 }
 
-/// The flag-guarded debug print (D-07 — the devcons convention: a static
-/// flag word gates serial prints).  Per-flag use:
+/// The flag word gates serial prints. Per-flag use:
 /// `netlog_dbg!(LOG_TCP, "devip: tcp ...")` prints only when the flag is
 /// set.  NEVER on a per-packet path at line rate — connection lifecycle
 /// events and error shapes only.
@@ -114,7 +106,7 @@ const LOG_Q_CAP: usize = 64;
 
 struct Netlog {
     /// The `only <addr>` restriction (zero address clears it).  Applies
-    /// to per-packet logs (08-06's ether era); event notes bypass it.
+    /// to per-packet logs; event notes bypass it.
     only: Option<[u8; 16]>,
     /// The line queue (one formatted line per entry).
     q: VecDeque<Vec<u8>>,
@@ -182,10 +174,7 @@ fn wake_waiters_from(mut pids: [u64; WAKE_BATCH], mut nwake: usize, mut cursor: 
 /// The /net/log write (netlogctl): `set <flags…>` / `clear <flags…>` /
 /// `only <addr>`; too few arguments → Ebadnetctl.  Unknown flag names are
 /// silently ignored (the donor's cmdtab-match shape: an unmatched flag
-/// contributes nothing).  A ctl ACCEPTANCE prints the D-13 marker
-/// (`netlog: flags set <mask>`) — the gates' netlog-activity evidence
-/// (clean gate traffic legitimately produces no netlog packet lines, so
-/// the marker proves the ctl path live).
+/// contributes nothing). Accepted ctl writes print `netlog: flags set <mask>`.
 pub(crate) fn ctl(buf: &[u8]) -> Result<u64> {
     let n = buf.len();
     let text = &buf[..n.min(63)];

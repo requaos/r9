@@ -1,29 +1,12 @@
-//! port::virtio — the from-scratch, unsafe-free virtio 1.x modern transport
-//! (D-01/D-02): the PCI capability model (§4.1.4), the §3.1.1
-//! feature-negotiation state machine with the D-03 zero-offload accept
-//! mask, and the split-virtqueue ring index model with explicit,
-//! test-verified barrier placement (§2.7.13/§2.7.14 — D-04's host half).
-//! virtio-net is the FIRST consumer (the modern, non-transitional PCI
-//! device 0x1041 — the transitional 0x1000 is rejected at PCI discovery,
-//! before this module's negotiation ever runs); nothing in the transport
-//! is net-specific beyond the 12-byte header model, so virtio-blk/rng plug
-//! into the same machinery later.
+//! Modern VirtIO PCI transport for net, block, GPU, input, console and sound.
+//! PCI capability discovery (§4.1.4) precedes feature negotiation (§3.1.1).
+//! For example, virtio-net uses PCI device 0x1041; discovery rejects the
+//! transitional 0x1000 before negotiation.
 //!
-//! virtio-blk is the second consumer (plan 13-01, STOR-14): the one
-//! negotiation machine takes its accept mask as a parameter
-//! ([`negotiate_with`]; the net's [`negotiate`] passes the D-03 mask), and
-//! the block section at the end of this file holds the §5.2 feature bits,
-//! the device-config readers and [`BlkQueue`], a one-request queue over
-//! the same [`RingMem`] seam.  The net [`Ring`] does not move.
+//! [`negotiate_with`] takes a device-specific accept mask. [`negotiate`]
+//! supplies the net mask, which disables offloads.
 //!
-//! Everything is pure safe Rust over indices plus two narrow volatile
-//! seams: [`CommonCfg`] (the common/device config registers) and
-//! [`RingMem`] (descriptor/avail/used ring memory + the notify register).
-//! The arch side implements both over the io.rs volatile floor in 07-06;
-//! the crate-root `virtio_tests` module drives the state machines over
-//! Vec-backed mocks that record operation ORDER, so the barrier placement
-//! is proven by test, not prose (ordering and negotiation are where this
-//! domain's bugs live — Pitfalls N5/N6).
+//! Host mocks log volatile operations and fences to check their order.
 //!
 //! Ring barrier discipline (the normative contract):
 //! - post: descriptor writes → avail-entry write → `fence(Ordering::Release)`
@@ -32,10 +15,9 @@
 //! - retire: used-idx read → `fence(Ordering::Acquire)` →
 //!   descriptor-content reads.
 //! `fence(Release)` lowers to `dmb ish` and `fence(Acquire)` to `dmb ishld`
-//! on the pinned aarch64 toolchain (RESEARCH-verified codegen) — fences are
-//! safe core intrinsics, so the module keeps zero unsafe and zero asm!.
+//! on the pinned aarch64 toolchain.
 //!
-//! ## The seam 07-06 implements (boot-time contract)
+//! ## Boot-time contract
 //!
 //! The arch side supplies three volatile implementations over the io.rs
 //! floor:
@@ -44,19 +26,16 @@
 //!   idiom) — the same seam shape serves the device-config region and the
 //!   ISR-byte reader (an 8-bit read at the ISR cap's (bar, offset);
 //!   read-to-ack per §4.1.4.5 — the read deasserts the level line);
-//! - [`RingMem`] over each queue's descriptor/avail/used areas and the
-//!   notify register — pagealloc pages mapped NORMAL at KZERO+PA (never
-//!   device mappings); the default `fence` method stands (core's fences —
-//!   `dmb ish` / `dmb ishld` on aarch64).
+//! - [`RingMem`] over each queue's descriptor/avail/used areas in normal
+//!   DMA memory and over the separate MMIO notify register.
 //!
-//! Boot call order (§4.1.4.3.2 / §3.1.1 — pinned by the host tests):
-//! `Caps::parse` → `negotiate` → per queue (rx 0, tx 1): allocate + map
-//! the ring pages → `Ring::new` over the VA side → `queue_size` (accepted
-//! as-offered, never downsized) → `set_queue_addresses` with the physical
+//! Net boot call order (§4.1.4.3.2 / §3.1.1):
+//! `Caps::parse` → `negotiate` → per queue (rx 0, tx 1): `queue_size` →
+//! allocate and map ring pages → `Ring::new` over the virtual addresses →
+//! `set_queue_addresses` with the physical
 //! addresses → `queue_notify_off` → `enable_queue` LAST → `set_driver_ok`
 //! → `rx_replenish` pre-posts the RX buffers (the first notify write —
-//! never before DRIVER_OK).  The negotiated `FeatureMask` print at bind is
-//! the D-03 audit line.
+//! never before DRIVER_OK).
 
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
@@ -147,7 +126,7 @@ impl Caps {
         let mut walked = 0usize;
         while p != 0 {
             if p & 3 != 0 {
-                // WR-04 (17-04): capability pointers are dword-aligned by
+                // Capability pointers are dword-aligned by
                 // spec, but the device is untrusted (V5) — a misaligned
                 // pointer would make every read below an unaligned
                 // volatile u32 on the real ECAM seam (UB; a Device-memory
@@ -177,7 +156,7 @@ impl Caps {
                     CFG_TYPE_COMMON => common = Some(triple),
                     CFG_TYPE_NOTIFY => {
                         if cap_len < CAP_NOTIFY_LEN {
-                            // WR-04's companion (17-04): the cap struct
+                            // The cap struct
                             // must OWN its multiplier field — a short
                             // cap_len reads it out of the NEXT cap's
                             // bytes.
@@ -234,11 +213,9 @@ pub const STATUS_DRIVER_OK: u8 = 4;
 pub const STATUS_FEATURES_OK: u8 = 8;
 pub const STATUS_FAILED: u8 = 128;
 
-// Feature bits (§6 + §5.1.3).  The D-03 zero-offload accept mask is
+// Feature bits (§6 + §5.1.3).  The zero-offload accept mask is
 // MAC | STATUS | VERSION_1 and NOTHING else — MRG_RXBUF(15), CSUM(0),
-// EVENT_IDX(29), CTRL_VQ(17) and friends are never accepted, not even
-// transiently to make something work (Pitfall N6); the negotiated mask
-// printed at bind is the audit line.
+// EVENT_IDX(29) and CTRL_VQ(17) are never accepted.
 pub const VIRTIO_NET_F_MAC: u32 = 5;
 pub const VIRTIO_NET_F_STATUS: u32 = 16;
 pub const VIRTIO_F_VERSION_1: u32 = 32;
@@ -285,24 +262,19 @@ impl FeatureMask {
     }
 }
 
-/// The net consumer's negotiation: the §3.1.1 machine
-/// ([`negotiate_with`]) with the locked D-03 mask — exactly MAC|STATUS low
-/// and VERSION_1 high, and NOTHING else.  The bytes this writes are the
-/// ones it wrote before the mask became a parameter; virtio_tests pins
-/// them.
+/// Negotiate net features: MAC|STATUS low and VERSION_1 high.
 pub fn negotiate(cfg: &impl CommonCfg) -> Result<FeatureMask> {
     negotiate_with(cfg, FeatureMask { lo: ACCEPT_LO, hi: ACCEPT_HI })
 }
 
 /// The §3.1.1 init sequence through FEATURES_OK with the caller's accept
-/// mask (plan 13-01: the one machine for every consumer — the net's D-03
-/// mask and virtio-blk's FLUSH|CONFIG_WCE|RO both ride it): reset (write
+/// mask: reset (write
 /// 0, wait for the read-back 0), ACKNOWLEDGE, DRIVER, the two-window
 /// feature read, the accepted-subset write (offered ∩ want in the low
 /// window, VERSION_1 alone in the high one), FEATURES_OK with the re-read
 /// check.  Queue setup and DRIVER_OK are the caller's later steps
 /// (queue_enable LAST; DRIVER_OK before any notify).  A device without
-/// VERSION_1 is rejected loudly and left FAILED (D-03's branch).
+/// VERSION_1 is rejected and left FAILED.
 pub fn negotiate_with(cfg: &impl CommonCfg, want: FeatureMask) -> Result<FeatureMask> {
     // Step 1: reset — write 0, then wait for the read-back 0 (§4.1.4.3.2:
     // the driver MUST NOT stop reading until the status reads 0).
@@ -324,7 +296,7 @@ pub fn negotiate_with(cfg: &impl CommonCfg, want: FeatureMask) -> Result<Feature
     let offered_hi = cfg.read32(CFG_DEVICE_FEATURE);
     if offered_hi & ACCEPT_HI == 0 {
         // §6: "A driver MAY fail to operate further if VIRTIO_F_VERSION_1
-        // is not offered" — D-03 takes that branch, loudly.
+        // is not offered".
         cfg.write8(CFG_DEVICE_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FAILED);
         return Err("virtio: VIRTIO_F_VERSION_1 not offered — legacy/transitional rejected");
     }
@@ -343,8 +315,7 @@ pub fn negotiate_with(cfg: &impl CommonCfg, want: FeatureMask) -> Result<Feature
 }
 
 /// Read a queue's size (0 = unavailable).  qemu's virtio-net queues are
-/// 256; accepted as-offered, never downsized (the plan's flagged
-/// assumption — a size beyond MAX_QSIZE fails Ring::new loudly).
+/// 256; `Ring::new` rejects offers above `MAX_QSIZE` rather than downsizing.
 pub fn queue_size(cfg: &impl CommonCfg, queue: u16) -> u16 {
     cfg.write16(CFG_QUEUE_SELECT, queue);
     cfg.read16(CFG_QUEUE_SIZE)
@@ -420,8 +391,7 @@ const USED_ELEM_STRIDE: usize = 8;
 const USED_F_NO_NOTIFY: u16 = 1;
 
 /// The queue-size ceiling the index model supports.  qemu's virtio-net
-/// queues are 256 (accepted as-offered, never downsized — the plan's
-/// EDGE-PROBE flagged assumption); a larger offer fails loudly at
+/// queues are 256 (accepted as offered); a larger offer fails at
 /// construction rather than truncating the side tables.
 pub const MAX_QSIZE: u16 = 256;
 const MAX_SLOTS: usize = (MAX_QSIZE / 2) as usize;
@@ -440,9 +410,8 @@ pub trait RingMem {
 
     /// The §2.7.13/§2.7.14 barrier at the ring's ordering points.  The
     /// default lowers to core's fence — Release → `dmb ish`, Acquire →
-    /// `dmb ishld` on the pinned aarch64 toolchain (RESEARCH-verified
-    /// codegen).  The host-test mock overrides to record the fence's
-    /// position in the op log.
+    /// `dmb ishld` on the pinned aarch64 toolchain. Host mocks record the
+    /// fence position in the operation log.
     fn fence(&self, order: Ordering) {
         core::sync::atomic::fence(order);
     }
@@ -496,8 +465,7 @@ impl DescPool {
         Some(self.free[self.len as usize])
     }
 
-    /// Recycle an index.  No teardown path exists this era — the free half
-    /// is exercised by the host tests and by future queue-reset work.
+    /// Recycle an index. Live net queues keep their descriptor pairs.
     #[allow(dead_code)]
     pub(crate) fn free(&mut self, idx: u16) {
         self.free[self.len as usize] = idx;
@@ -639,7 +607,7 @@ impl<M: RingMem> Ring<M> {
     }
 
     /// The DEVICE's used position (the ring's used.idx, read volatile) —
-    /// the ifstats line's `used=` field (07-07's driver hook).  Reading it
+    /// the ifstats line's `used=` field.  Reading it
     /// carries no ordering obligation on its own (telemetry only); the
     /// drain path's acquire fence is what content-trust requires.
     pub fn used_idx(&self) -> u16 {
@@ -791,7 +759,7 @@ impl<M: RingMem> Ring<M> {
         }
         // Slot recovery (ethervirtio.c): the used id is the chain head.
         let slot = ((id & u32::from(self.qmask())) >> 1) as usize;
-        // WR-06 (17-03) slot liveness: a duplicated used id (a lying
+        // Slot liveness: a duplicated used id (a lying
         // device double-completing a chain head) reaches here with the
         // slot already recovered — retiring it again would push one
         // buffer page into the caller's free stack twice, aliasing two
@@ -811,7 +779,7 @@ impl<M: RingMem> Ring<M> {
 
 /// The header is 12 bytes whenever VIRTIO_F_VERSION_1 is negotiated —
 /// regardless of MRG_RXBUF (§5.1.6.1 + qemu's virtio_net_set_mrg_rx_bufs;
-/// the 10-byte form is legacy-only and D-03 forbids the legacy path).
+/// the 10-byte form is legacy-only).
 pub const VIRTIO_NET_HDR_LEN: usize = 12;
 
 /// The modeled header (§5.1.6.1); little-endian on the wire.
@@ -830,7 +798,7 @@ pub struct VirtioNetHdr {
 const _: () = assert!(core::mem::size_of::<VirtioNetHdr>() == VIRTIO_NET_HDR_LEN);
 
 impl VirtioNetHdr {
-    /// The TX header under the D-03 zero-offload mask: flags, gso_type and
+    /// The TX header under the zero-offload mask: flags, gso_type and
     /// num_buffers zeroed (§5.1.6.2.1 — no CSUM, no GSO, no merging).
     pub fn tx() -> VirtioNetHdr {
         VirtioNetHdr::default()
@@ -852,16 +820,14 @@ impl VirtioNetHdr {
 }
 
 // ---------------------------------------------------------------------------
-// virtio_net — the transport's first consumer (D-02; the arch-side bind
-// lands with it in 07-06): queue indices, ISR semantics, the RX
+// virtio-net — queue indices, ISR semantics, the RX
 // frame-length rule, and the IRQ-accounting counters.  Pure data and
 // small safe helpers — the arch side owns the volatile implementations
 // and the publish-once device state.
 // ---------------------------------------------------------------------------
 
 /// §5.1.2 queue indices: queue 0 is receiveq1, queue 1 transmitq1.
-/// (Queue 2 would be the control queue — CTRL_VQ is never negotiated
-/// under D-03, so it does not exist.)
+/// There is no control queue because CTRL_VQ is never negotiated.
 pub const VIRTIO_NET_QUEUE_RX: u16 = 0;
 pub const VIRTIO_NET_QUEUE_TX: u16 = 1;
 
@@ -899,8 +865,7 @@ pub const fn virtio_net_frame_offset() -> usize {
     0
 }
 
-/// Per-queue IRQ accounting (ethervirtio.c's nintr/nnote — NETDRV-04's
-/// reconciliation surface; 07-07's ifstats file reads these).
+/// Per-queue IRQ accounting for `ifstats` (ethervirtio.c's nintr/nnote).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct VirtioNetCounters {
     /// Interrupts that observed work, per queue (ethervirtio.c's nintr:
@@ -929,19 +894,15 @@ pub struct Posted {
 }
 
 // ---------------------------------------------------------------------------
-// virtio-blk — the transport's second consumer (plan 13-01, STOR-14): the
-// §5.2 feature bits, the device-config readers and the one-request queue.
+// virtio-blk — §5.2 feature bits, config readers and one-request queue.
 // Pure index logic over the RingMem seam, as the net Ring is.  The header
 // of record is Linux's uapi linux/virtio_blk.h (nixpkgs linux-headers
 // 6.0), which restates the virtio 1.x §5.2 numbers; the lines cited here
 // are its.
 // ---------------------------------------------------------------------------
 
-/// Feature bits (virtio_blk.h:34-49, §5.2.3).  The driver accepts FLUSH,
-/// CONFIG_WCE and RO when the device offers them, and nothing else beyond
-/// VERSION_1: not BLK_SIZE (a sector stays 512 bytes, the unit `capacity`
-/// is counted in), not TOPOLOGY, not DISCARD (Phase 13's engine decides
-/// those), not MQ (one queue).
+/// Feature bits (virtio_blk.h:34-49, §5.2.3). The driver uses one queue
+/// and counts capacity in 512-byte sectors regardless of block size.
 pub const VIRTIO_BLK_F_SIZE_MAX: u32 = 1;
 pub const VIRTIO_BLK_F_SEG_MAX: u32 = 2;
 pub const VIRTIO_BLK_F_RO: u32 = 5;
@@ -1046,8 +1007,7 @@ pub fn blk_set_writeback(cfg: &impl CommonCfg, writeback: u8) {
     cfg.write8(BLK_CFG_WCE, writeback);
 }
 
-/// One request: its type ([`VIRTIO_BLK_T_IN`], [`VIRTIO_BLK_T_OUT`] or
-/// [`VIRTIO_BLK_T_FLUSH`]) and the first sector it names.
+/// Request type (IN, OUT, FLUSH or DISCARD) and header sector field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlkReq {
     pub typ: u32,
@@ -1147,7 +1107,8 @@ impl<M: RingMem> BlkQueue<M> {
     /// direction and length, then the §2.7.13 publication sequence —
     /// descriptor writes → avail-entry → fence(Release) → avail-idx store
     /// → fence(Release) → used-flags read → notify.  `data_len` is 0 for a
-    /// FLUSH and otherwise 1..=8 whole sectors ([`BLK_MAX_SECTORS`]); the
+    /// FLUSH, 16 for a single DISCARD range, or 1..=8 whole sectors
+    /// ([`BLK_MAX_SECTORS`]) for IN and OUT; the
     /// device is untrusted, but so is a caller — a bad length is a loud
     /// error before anything is published.  Returns whether the notify
     /// write happened.
@@ -1264,7 +1225,7 @@ impl<M: RingMem> BlkQueue<M> {
 }
 
 // ---------------------------------------------------------------------------
-// virtio-gpu — the transport's third consumer (Phase 14, GFX-02/GFX-03):
+// virtio-gpu:
 // the §5.7 feature bits, the one synchronous controlq (`GpuQueue`), and
 // the backend that adapts it to `port::devgpu::GpuBackend`.  Pure index
 // logic over the RingMem seam, as the net Ring and BlkQueue are; the
@@ -2136,7 +2097,7 @@ impl TabletState {
 }
 
 // ---------------------------------------------------------------------------
-// virtio-console — the transport's fourth consumer (Phase M.1): the §5.3
+// virtio-console — the §5.3
 // multiport feature bits, the control queues (`vq 2`/`vq 3`) and the
 // per-port data queues (`vq 0`/`vq 1`, `vq 4`/`vq 5`, ...), and the backend
 // that adapts them to `port::devvirtioport::VirtioPortBackend`.  Pure index
@@ -2682,7 +2643,7 @@ impl<M: RingMem> crate::devvirtioport::VirtioPortBackend for VirtioConsoleBacken
 }
 
 // ---------------------------------------------------------------------------
-// virtio-sound — the transport's fifth consumer: the VirtIO 1.2 sound
+// virtio-sound — the VirtIO 1.2 sound
 // device (device id 25, PCI 1af4:1059), the control/event/TX/RX queues and
 // the backend that adapts them to `port::devaudio::AudioDmaBackend`.  The
 // wire structures are Linux's uapi `linux/virtio_snd.h` (virtio 1.2 §5.14);

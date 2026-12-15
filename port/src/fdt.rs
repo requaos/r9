@@ -67,14 +67,8 @@ impl<'a> DeviceTree<'a> {
         self.header.totalsize as usize
     }
 
-    /// Given a pointer to the dtb as a usize, return a DeviceTree struct.
-    /// from_usize is REMOVED (fdt is now unsafe-free — the
-    /// #[forbid(unsafe_code)] regression lock); the two-pass raw-pointer
-    /// dance lives at the boot callers (aarch64 main9/vminit, riscv64's
-    /// main) as header_totalsize + new over caller-formed slices.
-    /// Pass 1 of that two-pass construction: parse just the header prefix
-    /// to learn the DTB's totalsize.  `prefix` must hold at least
-    /// FDT_HEADER_SIZE bytes.
+    /// Read the DTB size from at least `FDT_HEADER_SIZE` bytes before
+    /// the boot caller forms the full slice for `new`.
     pub fn header_totalsize(prefix: &[u8]) -> Result<usize> {
         let h = FdtHeader::new(prefix, true)?;
         Ok(h.totalsize as usize)
@@ -905,7 +899,7 @@ pub struct PciIrqMap {
 /// Decode `bytes` as packed interrupt-map tuples of the given cell-count
 /// layout (stride = child-addr + child-intr + 1 phandle + parent-addr +
 /// parent-intr cells).  A zero stride or a tail shorter than one tuple
-/// terminates iteration — never a panic, never a partial tuple (T-07-03).
+/// terminates iteration without a panic or a partial tuple.
 fn decode_interrupt_map(
     bytes: &[u8],
     child_addr_cells: usize,
@@ -981,11 +975,8 @@ mod tests {
         // Tuple 0: dev 0 INTA -> GIC SPI 3, level-high.
         assert_eq!(entries[0].child_hi, 0x0000);
         assert_eq!(entries[0].pin, 1);
-        // The GIC phandle is dump-dependent: the `-smp 2` regeneration moves
-        // it from 0x8002 to 0x8003 because the extra cpu node is allocated
-        // first (SMP-09). Resolve the parent from the intc node instead of
-        // pinning a literal, so a future DTB regeneration cannot red this
-        // assertion without a real routing change.
+        // Resolve the GIC phandle from the intc node: CPU count affects
+        // phandle allocation without changing the route.
         let intc = dt
             .find_compatible("arm,cortex-a15-gic")
             .next()
@@ -1067,7 +1058,7 @@ mod tests {
     #[test]
     fn decode_terminates_on_a_partial_tail() {
         // 2.5 tuples at the committed DTB's stride (10 cells): the half
-        // tuple terminates iteration without panic (T-07-03).
+        // tuple terminates iteration without panic.
         let mut bytes = Vec::new();
         let push = |bytes: &mut Vec<u8>, cells: [u32; 10]| {
             for c in cells {

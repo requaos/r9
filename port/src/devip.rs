@@ -1,21 +1,10 @@
-//! devip — the IP protocol device `#I` (NETIP-02): the devip-exact `/net`
-//! file tree over smoltcp 0.14 sockets (D-01) on the event-driven seam
-//! (D-05).  Semantics donors: `sys/src/9k/ip/devip.c` + `sys/man/3/ip`
-//! (read-only references — the C is never copied); the D-03/D-08 contract
-//! doc `docs/devip-contract.md` is the design authority — every divergence
-//! from the donor is enumerated and recorded there.
+//! devip — the IP protocol device `#I`: `/net` over event-driven smoltcp
+//! sockets. See `docs/devip-contract.md` for Plan 9 compatibility.
 //!
-//! This file is the DEVICE surface: attach/walk/open/stat/read/write/close
-//! as free functions (the devether.rs idiom — the dat.rs Dev trait is
-//! non-constructible), dispatched by chan.dev via namec.rs's legs +
-//! syscall.rs's pread/pwrite arms.  The model halves live in the
-//! submodules: `conv` (the conversation tables), `proto` (icmp/udp/tcp —
-//! the ctl verbs + data paths), `ipifc` (the interface/address model),
-//! `medium` (the medium registry), `stack` (THE SEAM), `netlog` (/net/log
-//! + the D-07 flag word), `phyadapt` (the Device adapters), and
-//! `crate::devip_waker` (the RawWaker bridge — the phase's ONE named
-//! unsafe site, mounted at the crate root because this file's forbid
-//! propagates to submodules).
+//! `conv` owns the conversation tables, `proto` handles ICMP, ICMPv6, UDP
+//! and TCP, and `ipifc` manages addresses and bindings. `stack` drives the
+//! devices in `phyadapt`. The `RawWaker` bridge lives at crate root as
+//! `crate::devip_waker` because this module forbids unsafe code.
 //!
 //! THE TREE (contract §1-§3): three levels — the top directory (files
 //! arp/iproute/ipselftab/ndb/log + proto dirs), one directory per protocol
@@ -25,30 +14,16 @@
 //! field widths (Logtype=5, Logconv=12, Logproto=8) — devip's OWN scheme,
 //! never netif's NETQID.
 //!
-//! The top-level files this era: arp/iproute read their devip-owned
+//! At the top level, arp/iproute read their devip-owned
 //! tables and take the contract's write verbs; ipselftab reads the live
 //! self-table (the ipifc `add` path populates it); ndb is the real
 //! 1024-byte buffer (append-at-offset, vers bump, OWRITE|OTRUNC zeroes,
-//! Eio past end); log EXISTS with its 0666 mode and the blocking read over
-//! netlog.rs's bounded line queue (08-05 — the feed is live: the OQ-4
-//! accepted-and-recorded verbs note into it under the `tcp` flag).
-//! tcp joined the live protos in 08-05 (the accept pool + the blocking
-//! connect bridge); icmpv6's proto dir EXISTS (0555) with clone opens
-//! erroring Enodev until 08-06; the D-08 dropped protocols
-//! (gre/esp/rudp/igmp/ipmux) are simply ABSENT.
+//! Eio past end); log (0666) blocks on the bounded netlog line queue.
+//! The protocol directories are tcp, udp, ipifc, icmp and icmpv6.
 //!
-//! DELTAS FROM THE DONOR (the devether header discipline):
-//!
-//! - Single-user ownership collapse: the donor's iseve/owner perm checks
-//!   collapse (every proc runs as glenda); the stat surface keeps the
-//!   byte shape (conv files 0660, clone 0666/network→glenda).
-//! - r9 implements ONE stack this era (contract §1): attach spec 0 (or
-//!   empty) attaches; any other spec errors "bad specification".  The qid
-//!   packing keeps the donor's field widths so a multi-stack era changes
-//!   only the stack-slot count.
-//! - The stack-debt drain (contract §12.1's idle corner): the syscall
-//!   arms' first move is `stack::drain_debt_if_set()` (wired in
-//!   syscall.rs's DEV_IP pread/pwrite arms).
+//! The device exposes stack zero. Stat reports the conversation owner as
+//! `glenda` while in use and `network` after close. File operations and
+//! the Ethernet poller can drain deferred work outside IRQ context.
 
 extern crate alloc;
 
@@ -70,8 +45,7 @@ pub mod proto;
 pub mod route;
 pub mod stack;
 
-// The RX-IRQ wake's one-line re-export (08-06): the virtio-net IRQ
-// retire's call site reads `port::devip::note_rx_pending()`.
+// The virtio-net interrupt handler signals pending RX through this entry.
 pub use stack::note_rx_pending;
 
 use conv::Proto;
@@ -174,8 +148,8 @@ pub(crate) enum SelKind {
 
 /// One self-table entry (the donor's Ipself): the address + its flags
 /// (Runi / Rbcast / Rmulti per ipifcadd's family) + the link count (one
-/// per lifc/membership implying it — WR-05's shared v4 broadcast/network
-/// entries; the last remove drops the entry).
+/// per lifc or membership). Shared broadcast and network entries survive
+/// until the last link is removed.
 struct SelfEntry {
     addr: [u8; 16],
     kind: SelKind,
@@ -192,9 +166,6 @@ struct FsState {
     /// ipforme's accept-all flag (set by adding the null address —
     /// addselfcache's side effect; the DHCP leg's preconfig state).
     acceptall: bool,
-    // The arp VIEW table lives in arp.rs (08-6 — the snoop-fed table,
-    // NCACHE=256 LRU, the offset%90 read gate, flush/add/del); the route
-    // table lives in route.rs; the netlog flags/queue live in netlog.rs.
 }
 
 static FS: Lock<FsState> = Lock::new(
@@ -243,8 +214,7 @@ pub(crate) fn selftab_acceptall() -> bool {
     { let node = LockNode::new(); FS.lock(&node).acceptall }
 }
 
-// The route table's mutators moved to route.rs (08-05): route::add /
-// route::remove / route::lookup / route::content / route::ctl.
+// See `route` for route mutation, lookup and control.
 
 // ---------------------------------------------------------------------------
 // The IP address vocabulary (16-byte IPv6 form; v4 mapped under the
@@ -578,10 +548,7 @@ pub(crate) fn format_ip(a: &[u8; 16]) -> Vec<u8> {
     }
     let mut out = Vec::new();
     let mut first = true;
-    // After a "::" compression the NEXT group takes NO separator (the
-    // "::" carries both) — then ":" separation resumes.  (08-07's fix:
-    // the previous shape printed "fec0:::2" — a latent bug the v4-only
-    // gates never exercised.)
+    // `::` supplies both separators. Do not add another before the next group.
     let mut after_compression = false;
     let mut i = 0;
     while i < 8 {
@@ -623,12 +590,12 @@ pub(crate) fn format_mask(m: &[u8; 16]) -> Vec<u8> {
 // attach + walk + open + close
 // ---------------------------------------------------------------------------
 
-/// The first-attach marker (D-13; printed once).
+/// First-attach marker, printed once.
 static ATTACH_PRINTED: AtomicBool = AtomicBool::new(false);
 
 /// attach(spec): the stack-number parse (devip.c's ipattach): empty =
 /// stack 0; a decimal number otherwise (atoi shape — leading digits);
-/// r9 implements ONE stack this era (contract §1), so any nonzero spec
+/// r9 implements one stack (contract §1), so any nonzero stack number
 /// errors "bad specification" (the donor's `devno >= Nfs` arm with
 /// r9's Nfs = 1).
 pub fn attach(spec: &[u8]) -> Result<Chan> {
@@ -721,9 +688,7 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
 }
 
 /// Open a walked chan (ipopen): dirs OREAD-only; clone allocates a conv
-/// and rewrites the qid to its ctl (tcp/icmpv6 clones error Enodev until
-/// their protos land — the honest clone-exhaustion error); ctl/data/err
-/// re-open the conv (the owner-collapse bump); listen requires the
+/// and rewrites the qid to its ctl. ctl/data/err re-open that conv; listen requires the
 /// Announced state and parks until an incoming call; the info files are
 /// OREAD-only.  ndb's OWRITE|OTRUNC open zeroes the buffer first
 /// (contract §2; the donor's hostowner gate collapses single-user).
@@ -744,10 +709,6 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
     match qtype(path) {
         QCLONE => {
             let p = Proto::from_index(qproto(path)).ok_or("no free devices")?;
-            // The five protos' clones allocate (tcp/udp/ipifc/icmp +
-            // icmpv6 — the icmpv6 proto landed in 08-07; clone
-            // exhaustion is the honest devip error, contract §3).
-            // udp joined icmp/ipifc in 08-04 Task 2; tcp in 08-05.
             if !matches!(p, Proto::Icmp | Proto::Ipifc | Proto::Udp | Proto::Tcp | Proto::Icmp6) {
                 return Err("no free devices");
             }
@@ -795,10 +756,7 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
 /// udp's incoming calls queue in `incall` (the Fsnewcall drain); tcp's
 /// live in the ACCEPT POOL (§12.3 — the pool IS the incall queue).
 fn listen_open(c: &Chan, p: Proto, id: usize, mode: u32) -> Result<Chan> {
-    // CR-07/17-07: the scoped NET_WAITERS membership — registers here,
-    // deregisters on EVERY exit path (Drop), so the drain-all wake set
-    // holds exactly the pids inside devip blocking paths (the stale-
-    // registration herd closed; the sem register/deregister pairing).
+    // Drop unregisters the waiter on every exit, including errors.
     let _net_waiter = stack::NetWaiterScope::enter()?;
     {
         let node = LockNode::new();
@@ -847,7 +805,7 @@ fn listen_open(c: &Chan, p: Proto, id: usize, mode: u32) -> Result<Chan> {
                 return Err("listen hungup");
             }
             // Register, drop, block (devpipe's wakeup-loss-free shape);
-            // Fsnewcall (udp 08-04) wakes via wake_conv; tcp's pool
+            // Fsnewcall (UDP) wakes via wake_conv; TCP pool
             // members wake via the waker bridge below.
             if hooks.is_none() {
                 hooks = Some(stack::hooks()?);
@@ -876,20 +834,9 @@ fn listen_open(c: &Chan, p: Proto, id: usize, mode: u32) -> Result<Chan> {
                 }
             }
         }
-        // D-05 leg 1's other half (19-08, the -G interop gate's finding):
-        // the RX-IRQ wake (note_rx_pending) readies the parked listener,
-        // but its re-probe above pops a pool member ONLY if smoltcp has
-        // already PROCESSED the SYN — and nothing else drives ingress on
-        // an otherwise-idle venue (every prior gate's traffic was guest-
-        // initiated, its polls ingressing replies in the same syscall
-        // context; an unsolicited incoming connection is fresh surface —
-        // measured live: the handshake's SYN sat in the ether queue,
-        // pktin stayed 0, and drawterm's session black-holed).  The icmp
-        // park shape (proto.rs's arm → drive → block): drive AFTER the
-        // arming so the pending SYN is processed in THIS context — the
-        // member's state change fires the recv waker just armed, the
-        // drive's wake drain readies this pid, and the block below
-        // returns immediately to a pop that succeeds.
+        // An RX interrupt wakes the listener but does not process the SYN.
+        // Drive after arming so handshake progress wakes this pid even when
+        // no other file operation is driving ingress.
         stack::drive_stack();
         // And the pop again AFTER the arming (proto.rs's THE BLOCK SHAPE):
         // a handshake another CPU's drive completed between the pop at
@@ -923,8 +870,7 @@ fn tcp_listen_pop(c: &Chan, id: usize, mode: u32) -> Result<Option<Chan>> {
     let Some(h) = popped else { return Ok(None) };
     // The member's bound quad + handshake progress (read-only stack visit).
     let (raddr, rport, laddr, lport, established) = {
-        // The pool's own core (the announcing conv's sel — the two-core
-        // seam, 08-06).
+        // Pool handles belong to the announcing conversation's core.
         let sel = {
             let node = LockNode::new();
             let t = conv::TABLES.lock(&node);
@@ -942,8 +888,6 @@ fn tcp_listen_pop(c: &Chan, id: usize, mode: u32) -> Result<Option<Chan>> {
         // caller that closed at once leaves CloseWait — still a
         // connection that was established; the connect's wait's rule).
         let established = proto::tcp_handshake_over(s.state());
-        // Either family (plan 09-06): until it a v6 incoming call was
-        // "bad ip address syntax".
         let ip16 = crate::devip::proto::ip16;
         (ip16(&re.addr), re.port, ip16(&le.addr), le.port, established)
     };
@@ -1328,8 +1272,7 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
         }
         QERR => err_read(c, buf, path),
         QSNOOP => {
-            // ipifc snoop is ungated this era (RESEARCH A4): the queue
-            // is never fed; the read blocks like the donor's qread.
+            // Snoop uses the blocking error-queue read; there is no packet feed.
             err_read(c, buf, path)
         }
         QSTATS => {
@@ -1351,10 +1294,7 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
 /// read; blocks when empty (the donor's qread(c->eq)); EOF when the
 /// conv was closed mid-read (the qclosed arm — closeconv wakes us).
 fn err_read(_c: &mut Chan, buf: &mut [u8], path: u64) -> Result<u64> {
-    // CR-07/17-07: the scoped NET_WAITERS membership — registers here,
-    // deregisters on EVERY exit path (Drop), so the drain-all wake set
-    // holds exactly the pids inside devip blocking paths (the stale-
-    // registration herd closed; the sem register/deregister pairing).
+    // Drop unregisters the waiter on every exit, including errors.
     let _net_waiter = stack::NetWaiterScope::enter()?;
     let p = Proto::from_index(qproto(path)).ok_or("devip: read of unknown file")?;
     let id = qconv(path) as usize;
@@ -1389,11 +1329,7 @@ fn err_read(_c: &mut Chan, buf: &mut [u8], path: u64) -> Result<u64> {
     }
 }
 
-// The netlog machinery lives in netlog.rs (08-05): the blocking /net/log
-// read over the bounded line queue, the set/clear/only ctl with the
-// DONOR's flag-bit vocabulary (ip.h:485-500), and the flag-gated emit
-// the proto modules note into (the OQ-4 verbs first).  The log file
-// EXISTS with its 0666 mode and the blocking semantic live.
+// `netlog` owns the blocking line queue and the set/clear/only verbs.
 
 // ---------------------------------------------------------------------------
 // write
@@ -1430,13 +1366,10 @@ pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
 
 // ---------------------------------------------------------------------------
 // The top-level files' content + verbs.  The arp surface lives in arp.rs
-// (08-6): the snoop-fed view table with the 90-byte lines + the offset%90
-// gate + flush/add/del (NCACHE=256, LRU, no timeout).
+// (90-byte lines, offset divisible by 90, flush/add/del, 256-entry LRU).
 // ---------------------------------------------------------------------------
 
-// The iproute read/write (contract §2): the route forest lives in
-// route.rs (08-05 — longest-match lookup, the five verbs, the smoltcp
-// default-route mirror).
+// `route` handles longest-match lookup, control and the smoltcp default-route mirror.
 
 /// The ipselftab read (contract §2; ipifc.c:1028-1052):
 /// `"%-44.44I %2.2d %4.4s\n"` per local address (addr, ifc use-count,
@@ -1536,10 +1469,7 @@ fn ipifc_stats() -> Vec<u8> {
     out
 }
 
-/// The ipifc counters: Forwarding 0 (no routing this era), DefaultTTL
-/// 255 (§12.8), the rest bridge-observed (0 until the ether leg's
-/// packet paths land — the loopback counters live in the Ifc record's
-/// status line).
+/// Only DefaultTTL is nonzero here. Per-interface counters live in status.
 fn ipstat_count(name: &[u8]) -> u64 {
     match name {
         b"Forwarding" => 0,
@@ -1573,7 +1503,7 @@ pub(crate) static TCP_RX_SLOTS: [crate::devip_waker::WakeSlot; conv::NCONV] =
 pub(crate) static TCP_TX_SLOTS: [crate::devip_waker::WakeSlot; conv::NCONV] =
     [const { crate::devip_waker::WakeSlot::new() }; conv::NCONV];
 
-/// The icmpv6 data paths' wake-slot arrays (same invariant; 08-07).
+/// The ICMPv6 data paths' wake-slot arrays.
 pub(crate) static ICMP6_RX_SLOTS: [crate::devip_waker::WakeSlot; conv::NCONV] =
     [const { crate::devip_waker::WakeSlot::new() }; conv::NCONV];
 pub(crate) static ICMP6_TX_SLOTS: [crate::devip_waker::WakeSlot; conv::NCONV] =

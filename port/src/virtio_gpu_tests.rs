@@ -1,4 +1,4 @@
-//! The VirtIO-GPU transport's host pins (Phase 14, GFX-02/GFX-03):
+//! VirtIO-GPU transport tests:
 //! `GpuQueue`'s chain and §2.7.13/§2.7.14 barrier placement over a
 //! Vec-backed `RingMem`, and `VirtioGpuBackend`'s synchronous controlq
 //! round trips (negotiation, capset, display info, context/ctl, 2D

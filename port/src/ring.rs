@@ -1,5 +1,4 @@
-//! ring — the `#M` shared submission/completion ring (`DIST-08`, D-12;
-//! `06-11-RING-DESIGN.md`).
+//! Shared submission/completion ring for `#m/<conn>/ring`.
 //!
 //! The live node maps a `SharedSegment`; this module is the same protocol
 //! over the safe atomic header and descriptor words, so the host pins
@@ -17,7 +16,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::mcslock::Lock;
 
-/// The header magic (`"R9RING01"` little-endian).
+/// Header magic, stored low 32-bit word first.
 pub const RING_MAGIC: u64 = 0x5253_4e49_4f52_3931;
 /// The protocol version.
 pub const RING_VERSION: u32 = 1;

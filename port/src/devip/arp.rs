@@ -348,8 +348,7 @@ fn parse_mac(s: &[u8]) -> Option<[u8; 6]> {
 }
 
 // ---------------------------------------------------------------------------
-// Host-pin accessors (devip_tests.rs — 08-06's ether pins; the table is a
-// process-global static the pins serialize against).
+// Host tests serialize access to the global ARP table.
 // ---------------------------------------------------------------------------
 
 /// Flush every neighbor-view entry (link change / address removal).

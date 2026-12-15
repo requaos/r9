@@ -40,8 +40,7 @@ pub const NODE_AUDIO: u8 = 0x01;
 pub const NODE_AUDIOCTL: u8 = 0x02;
 pub const NODE_AUDIOSTAT: u8 = 0x03;
 
-/// The one-controller qid path packing (node byte only; a future
-/// multi-controller instance number rides in the high 24 bits).
+/// Qid bits 0..7 select the node and 8..31 the controller. This tree uses instance zero.
 pub const fn qid_path(instance: u32, node_type: u8) -> u64 {
     (((instance & 0x00FF_FFFF) as u64) << 8) | ((node_type as u64) & 0xFF)
 }

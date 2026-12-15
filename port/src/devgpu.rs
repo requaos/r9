@@ -1,6 +1,6 @@
-//! devgpu — the synthetic `#G` VirtIO-GPU Venus device core (Phase 14,
-//! GFX-02/GFX-03).  The tree is `/dev/gpu/{clone, <ctx>/{ctl,cmd,blob,
-//! fence}}`; `clone` allocates a Venus context and every control-queue
+//! devgpu — the synthetic `#G` VirtIO-GPU Venus device core.
+//! `/dev/gpu` serves `clone` and `<ctx>/{ctl,cmd,blob,fence,state.bin}`.
+//! `clone` allocates a Venus context and every control-queue
 //! packet is built, bounds-checked and stamped here.  Userland never
 //! supplies a VirtIO header, a context id or a resource id: it writes
 //! opaque Venus command bytes to `<ctx>/cmd` (the kernel wraps them in a
@@ -14,7 +14,7 @@
 //! scanout when the host offers no Venus feature bits.  [`publish_live`]
 //! installs it as `#G` and hooks `#i`'s flush.
 //!
-//! The qid path is the roadmap's formula,
+//! The qid path is
 //! `((ctx_id & 0x00FF_FFFF) << 8) | (node_type & 0xFF)`, and the kernel
 //! owns the context and resource id spaces (`clone` and blob allocation
 //! assign them monotonically).
@@ -53,10 +53,10 @@ pub const NODE_CTL: u8 = 0x03;
 pub const NODE_CMD: u8 = 0x04;
 pub const NODE_BLOB: u8 = 0x05;
 pub const NODE_FENCE: u8 = 0x06;
-/// Phase M.6's synthetic `R9GPUST1` migration snapshot.
+/// The synthetic `R9GPUST1` migration snapshot.
 pub const NODE_STATE_BIN: u8 = 0x07;
 
-/// The roadmap's qid path packing.
+/// Pack the 24-bit context id above the node byte.
 pub const fn qid_path(ctx_id: u32, node_type: u8) -> u64 {
     (((ctx_id & 0x00FF_FFFF) as u64) << 8) | ((node_type as u64) & 0xFF)
 }
@@ -72,7 +72,7 @@ pub const fn qid_node(path: u64) -> u8 {
 }
 
 // ---------------------------------------------------------------------------
-// VirtIO-GPU feature negotiation and capsets (GFX-02)
+// VirtIO-GPU feature negotiation and capsets
 // ---------------------------------------------------------------------------
 
 /// `VIRTIO_GPU_F_VIRGL`.
@@ -450,8 +450,7 @@ pub fn encode_submit_3d(ctx_id: u32, fence_id: u64, cmds: &[u8]) -> Result<Vec<u
     Ok(buf)
 }
 
-/// `SUBMIT_3D` carrying the `VIRTIO_GPU_FLAG_FENCE` barrier bit (Phase M.6
-/// freeze drains the controlq with one of these).
+/// `SUBMIT_3D` with `VIRTIO_GPU_FLAG_FENCE` drains the controlq on freeze.
 pub fn encode_submit_3d_fence(ctx_id: u32, fence_id: u64, cmds: &[u8]) -> Result<Vec<u8>> {
     if cmds.is_empty() || cmds.len() > MAX_SUBMIT_BYTES {
         return Err("devgpu: bad submission length");
@@ -803,11 +802,11 @@ pub trait GpuBackend {
     /// Whether a submitted fence has retired.
     fn fence_completed(&mut self, ctx_id: u32, fence_id: u64) -> Result<bool>;
     /// Whether [`host_blit`](Self::host_blit) keeps the copy in host
-    /// VRAM (the GFX-04 device half).
+    /// VRAM.
     fn supports_host_blit(&self) -> bool {
         false
     }
-    /// A host-to-host VRAM copy (the GFX-04 bridge's device half).
+    /// A host-to-host VRAM copy.
     fn host_blit(
         &mut self,
         _ctx_id: u32,
@@ -961,7 +960,7 @@ impl BlobInfo {
 }
 
 // ---------------------------------------------------------------------------
-// Phase M.6 migration state, `state.bin` and the resource remapper
+// Migration state, `state.bin` and the resource remapper
 // ---------------------------------------------------------------------------
 
 /// How many controlq barrier polls a freeze performs before giving up.
@@ -1360,7 +1359,7 @@ impl<B: GpuBackend> GpuDevice<B> {
     }
 
     /// Walk one component.  Numeric names at the root open an existing
-    /// context directory; a context directory carries ctl/cmd/blob/fence.
+    /// context directory; each context exposes ctl/cmd/blob/fence/state.bin.
     pub fn walk(&self, c: &Chan, name: &[u8]) -> Result<Chan> {
         if c.qid.typ != QTDIR {
             return Err("devgpu: not a directory");
@@ -2494,7 +2493,7 @@ fn scanout_hook(
     live_device(|device| device.backend_mut().scanout_flush_rect(fb, dirty))
 }
 
-/// devdraw's GFX-04 hook: a host blit through the live backend.
+/// devdraw's hook for a host blit through the live backend.
 struct LiveHostBlit;
 
 impl crate::devdraw::HostBlit for LiveHostBlit {

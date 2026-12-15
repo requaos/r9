@@ -1,5 +1,5 @@
 //! mesh_route — the authenticated UDP mesh-overlay endpoint table
-//! (`MeshRouteHeader`, RFC §4.1; plan 06-13 pre-start gate).
+//! (`MeshRouteHeader`, RFC §4.1).
 //!
 //! One [`MeshPeer`] owns an established [`Session`] and its current
 //! `(address, port)` endpoint.  Incoming datagrams carry the 40-byte

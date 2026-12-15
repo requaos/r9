@@ -74,11 +74,8 @@ pub(crate) struct Route {
 
 struct RouteTable {
     routes: Vec<Route>,
-    /// The current route tag (the `tag` verb's record; the donor binds it
-    /// per-fd via IPaux — r9's Chan has no aux slot this era, so the tag
-    /// is per-stack: behaviorally identical for every phase consumer —
-    /// ipconfig's route adds never tag).  routewrite's default is
-    /// "none" (newipaux's attach tag).
+    /// Route tag defaults to "none". Unlike the donor's per-fd IPaux,
+    /// the tag is shared by the stack.
     tag: [u8; 4],
 }
 
@@ -147,9 +144,7 @@ fn mirror_default_add(nexthop: &[u8; 16]) -> Result<()> {
     }
     let node = LockNode::new();
     let mut g = stack::STACK.lock(&node);
-    // The default route serves the real network — the ETHER core when
-    // bound (08-06), else the loopback core (the loopback-era gates never
-    // add one; the fallback keeps the mirror well-defined).
+    // Prefer Ethernet for the default route, falling back to loopback.
     let core = if g.ether.is_some() { g.ether.as_mut() } else { g.core.as_mut() };
     let Some(core) = core else {
         return Ok(()); // no bound medium yet — the record stands; replay_default_routes lands it at bind
@@ -278,18 +273,10 @@ pub(crate) fn remove_ref(target: [u8; 16], mask: [u8; 16]) {
     }
 }
 
-/// Replay the recorded default routes into a freshly bound core (WR-06 —
-/// mirror_default_add's "the record stands; the mirror lands at bind"
-/// promise): an `add 0.0.0.0 0.0.0.0 <gw>` written BEFORE the bind (a
-/// legal ordering — ipconfig records the learned gateway whenever DHCP
-/// answers) stood as a devip-side record only; the bind now delivers it
-/// to smoltcp.  The target is the mirror's own rule (the ether core when
-/// bound, else the loopback core), and smoltcp's add-default replaces on
-/// re-add, so the replay is idempotent.  Called from ipifc's bind with
-/// the IFC guard held (the established IFC → ROUTES → STACK nesting).
-/// A replay failure (Routes storage full) never fails the bind — the
-/// record stands and the add-time mirror path stays the loud one — but
-/// the miss is note-worthy (D-07).
+/// Replay defaults recorded before bind. Copy the next hops under ROUTES
+/// and release it before acquiring STACK. Re-adding a default replaces
+/// the existing route. A full smoltcp table leaves the devip record in
+/// place and emits a netlog note without failing the bind.
 pub(crate) fn replay_default_routes() {
     let nexthops: Vec<[u8; 16]> = {
         let node = LockNode::new();

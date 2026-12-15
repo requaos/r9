@@ -1,7 +1,6 @@
 //! devip/medium.rs — the medium registry (contract §10; the donor's
 //! `media[]` + `ipfindmedium`).  Registered: **loopback**, **null**, and
-//! **ether** (08-06 — the locked loopback+null-FIRST sequencing completed
-//! in 08-04; the ether medium consumes Phase 7's devether).
+//! **ether** (backed by devether).
 //!
 //! - `bind loopback` — creates the loopback ipifc over the seam's
 //!   `LoopbackDev` (the fixed-pool `Medium::Ip` Device, MTU 16384 —
@@ -56,8 +55,7 @@ pub(crate) fn find(name: &[u8]) -> Result<MediumKind> {
 /// The ether path spellings the era admits (the single published
 /// virtio-net device): `#l0` (the device's own path) and `/net/ether0`
 /// (its /net alias — ipconfig's default dev).  Anything else errors
-/// "unknown interface type" (08-06's plan: with exactly one ether
-/// existing, a path that doesn't name it is the unknown-interface arm).
+/// "unknown interface type"; only one Ethernet interface is published.
 fn ether_path_ok(path: &[u8]) -> bool {
     matches!(path, b"#l0" | b"/net/ether0" | b"ether0")
 }
@@ -76,7 +74,6 @@ pub(crate) fn bind_medium(kind: MediumKind, conv_id: usize, path: Option<&[u8]>)
                 }
                 g.core = Some(stack::StackCore::new_loopback(super::phyadapt::LoopbackDev::new()));
             }
-            // D-13's serial marker (the gate asserts it).
             crate::println!("devip: medium loopback bound");
             let mut name = Vec::new();
             name.extend_from_slice(b"loopback");
@@ -114,9 +111,7 @@ pub(crate) fn bind_medium(kind: MediumKind, conv_id: usize, path: Option<&[u8]>)
                 let mut g = stack::STACK.lock(&node);
                 g.ether = Some(stack::StackCore::new_ether(dev));
             }
-            // D-13's serial marker (the gate asserts it): the bound
-            // device is #l0's single published NIC ("/net/ether0" is its
-            // /net alias).
+            // `#l0` and `/net/ether0` name the same NIC.
             crate::println!("devip: medium ether bound #l0");
             Ok(Vec::from(&b"ether0"[..]))
         }

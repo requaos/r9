@@ -1,10 +1,10 @@
-//! aead_loop — the boot-switch-gated in-kernel `9P2000.aead` loopback server
-//! (SMP-13, D-28).
+//! Boot-gated `9P2000.aead` loopback server and sealed client adapters
+//! shared with the mesh dialer.
 //!
 //! When (and only when) the kernel command line carries the exact token
 //! `aeadloop=1`, this module builds:
 //!
-//! * a real [`FidTable`] at the synthetic tier (`4 shards x 256 slots`, D-12),
+//! * a synthetic [`FidTable`] (4 shards × 256 slots),
 //! * a real [`Session`](crate::chan::transport::Session) server end finished
 //!   with an injected gate-only test secret, and
 //! * a duplex in-kernel link ([`LoopLink`]) carrying whole 9P messages between
@@ -16,10 +16,8 @@
 //! registry arm.  A default boot allocates nothing, starts no server, and the
 //! `#M` attach returns the donor `Enodev` shape (`namec: unknown # device`).
 //!
-//! Safety: `#[forbid(unsafe_code)]`.  The host fixture's `Rc<RefCell<...>>` is
-//! replaced with `alloc::sync::Arc` plus the crate's own `Lock`
-//! (`LockRank::DevTop` for the server core); every shared structure is plain
-//! safe Rust.
+//! The loopback server core is shared through `Arc` and a lock at
+//! `LockRank::DevTop`.
 //!
 //! Wire shape: the client's [`Mnt`](crate::devmnt::Mnt) speaks plain `9P2000`
 //! to a sealed [`MntIo`] adapter ([`SealedWriteIo`] / [`SealedReadIo`]) that
@@ -72,19 +70,19 @@ const FILE_NAMES: [&[u8]; DATA_FILES] = [
     b"data0", b"data1", b"data2", b"data3", b"data4", b"data5", b"data6", b"data7",
 ];
 
-/// The client's opaque exchange bytes for the handshake transcript (D-16).
+/// The client's opaque exchange bytes for the handshake transcript.
 const CLIENT_EXCHANGE: &[u8] = b"kernel aeadloop client exchange";
-/// The server's opaque exchange bytes for the handshake transcript (D-16).
+/// The server's opaque exchange bytes for the handshake transcript.
 const SERVER_EXCHANGE: &[u8] = b"kernel aeadloop server exchange";
 
-/// The auth fid the handshake exchange rides (D-16).
+/// The auth fid carrying the handshake exchange.
 const AFID: u32 = 7;
 
-/// The gate-only server's owning client id (0 is reserved, D-08).
+/// Loopback client id (zero is reserved).
 const CLIENT_ID: u32 = 1;
 
 /// Whether the kernel command line carries the exact whitespace-delimited
-/// token `aeadloop=1` (SMP-13, D-28).
+/// token `aeadloop=1`.
 pub fn parse_boot_switch(cmdline: &str) -> bool {
     cmdline.split_whitespace().any(|tok| tok == "aeadloop=1")
 }
@@ -533,8 +531,7 @@ impl LoopServer {
                 msize: answer,
                 version: chan::VERSION_AEAD.to_vec(),
             })?;
-            // D-05's epoch[2] tail: the restarted table names its epoch so
-            // the client can reclaim its old handles (06-11).
+            // Append `epoch[2]` so a reconnecting client can reclaim its handles.
             body.extend_from_slice(&self.table.epoch().to_le_bytes());
             let reply = plain_frame(wire::RVERSION, tag, &body);
             self.absorb(&reply);
@@ -2514,7 +2511,7 @@ mod tests {
         }
 
         // The table keeps the owning-client check: a handle issued to client 1
-        // never resolves for client 2 (D-08).
+        // never resolves for client 2.
         let handle = table
             .alloc(1, entry(1, ROOT_PATH, QTDIR))
             .expect("alloc for client 1");

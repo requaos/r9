@@ -1,31 +1,6 @@
-//! The devip seam host pins: homed at the CRATE root beside
-//! allocator_tests.rs/virtio_tests.rs/devether_tests.rs/rx_chain_tests.rs
-//! (the crate-root placement precedent — lib.rs's registration block; the
-//! scripted-device drives and the stub wake log need alloc/std while
-//! port::devip keeps its unsafe-free forbid attribute and the waker bridge
-//! keeps its lone documented exception).
-//!
-//! The seam under pin is D-05's event-driven machinery: `drive_stack`, the
-//! waker bridge (one-shot, re-register after EVERY wake, spurious-allowed),
-//! the `poll_at`-armed one-shot deadline (`NET_DEADLINE`, tick units), the
-//! accept-pool demux over smoltcp's no-backlog listen, and the stack-debt
-//! drain.  smoltcp compiles for the host (probe-proven), so the entire
-//! devip↔smoltcp mapping is pinned here BEFORE any guest boot gate depends
-//! on it (the CONTEXT watch-out: the seam has no polling cadence to save it
-//! from a missed waker).
-//!
-//! THE PIN MAP (RESEARCH §Pattern 1's pin list):
-//!
-//! - (a) `waker_bridge_fires_on_rx_close_and_buffer_space`
-//! - (b) `register_wake_reregister_never_loses_a_wake`
-//! - (c) `deadline_arms_from_poll_at_across_retransmit`
-//! - (d) `accept_pool_demuxes_two_syns_to_two_members`
-//! - (g) `stack_debt_drains_on_next_op`
-//! - (h) `dhcp_shaped_exchange_sources_0_0_0_0_on_the_wire` — OQ-1, the
-//!   phase's FIRST pin: the verdict (PASS-path vs SHIM-path) is recorded in
-//!   docs/devip-contract.md §12.6.
-//!
-//! Test-harness discipline (devether_tests/rx_chain_tests precedents):
+//! Host tests for devip and smoltcp. Scripted devices capture wire bytes;
+//! the wake log and clock exercise one-shot wakers, `poll_at` deadlines,
+//! accept-pool demux and stack debt without relying on periodic polling.
 //!
 //! - STUB HOOKS over test-module statics, registered ONCE per process via a
 //!   std::sync::Once (the seam's set_hooks/set_clock assert-once, and every
@@ -36,8 +11,7 @@
 //!   is multi-threaded; the seam's statics are process-global) and each
 //!   installs a FRESH scripted stack (`install_test_stack` resets the
 //!   deadline/debt/wake sets).
-//! - Wire packets are crafted/parsed with smoltcp's own `wire` codecs (the
-//!   RESEARCH's allowed reuse — the wire layer is public and documented).
+//! - Wire packets use smoltcp's `wire` codecs.
 //!   Sequence numbers are NEVER hardcoded: the pins parse the seam's own
 //!   captured SYN to learn the local ISN.
 
@@ -88,9 +62,7 @@ const STUB_PID_TX: u64 = 43;
 
 /// The wake hook's record: every pid the seam woke, in wake order.
 static WAKE_LOG: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-/// The block hook's invocation count (08-05: the threaded tcp pins prove
-/// the blocking paths PARKED — the connect/listen waits record their
-/// blocks here before the scripted peer answers).
+/// Count parks so scripted TCP replies can be checked against actual blocking.
 static BLOCK_COUNT: AtomicU64 = AtomicU64::new(0);
 /// The advanceable stub clock (1 tick = 1 ms).
 static TEST_TICKS: AtomicU64 = AtomicU64::new(0);
@@ -108,8 +80,7 @@ fn stub_current() -> u64 {
 }
 
 fn stub_block() {
-    // Record the park (the blocking-path pins assert it).  The 08-05 tcp
-    // pins run the scripted peer's answer from INSIDE the park: the
+    // The scripted TCP peer answers from inside the park. The
     // one-shot ON_BLOCK action fires first (the SYN-ACK/RST/hangup the
     // path is waiting for), then the standing BLOCK_RELAY loops new
     // captures back as RX (the full-exchange pin's handshake + data legs
@@ -176,11 +147,7 @@ fn fresh_scripted_stack() -> std::sync::MutexGuard<'static, ()> {
     take_wake_log();
     RELAYED.store(0, Ordering::Relaxed);
     BLOCK_RELAY.store(false, Ordering::Relaxed);
-    // The one-shot ON_BLOCK action is seam state too: a pin whose park
-    // bound never fired (its flow completed without parking) leaves the
-    // action armed, and the NEXT pin whose real path blocks inherits the
-    // stale panic — a scheduling-dependent false failure (found live when
-    // 19-02's pins changed the lock-queue order).  Every pin starts clean.
+    // Clear unused one-shot actions so a later test cannot inherit them.
     *ON_BLOCK.lock().unwrap_or_else(|e| e.into_inner()) = None;
     stack::install_test_stack(StackCore::new_scripted(ScriptedDev::new()));
     guard
@@ -452,7 +419,7 @@ fn establish_tcp(local_port: u16, remote_port: u16) -> (SocketHandle, i32, i32) 
 }
 
 // ---------------------------------------------------------------------------
-// Smoke: the seam constructs, installs, and drives clean (08-02 Task 1).
+// Stack installation and drive.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -481,9 +448,7 @@ fn seam_installs_and_drives_clean() {
 }
 
 // ---------------------------------------------------------------------------
-// Pin (h) — OQ-1 FIRST: ipconfig's exact DHCP-shaped exchange against a
-// host-side smoltcp instance with NO configured interface address.
-// The verdict lands in docs/devip-contract.md §12.6.
+// DHCP exchange with no configured interface address (contract §12.6).
 // ---------------------------------------------------------------------------
 
 /// ipconfig's DHCP exchange shape (main.c:923-963): announce udp!*!68 →
@@ -669,13 +634,8 @@ fn waker_bridge_fires_on_rx_close_and_buffer_space() {
 }
 
 // ---------------------------------------------------------------------------
-// Pin (a2) — a socket's wake reaches EVERY waiter of its conv.  The conv —
-// not the waker — owns the waiter set (the bridge's contract), but the
-// slot named ONE pid: the last waiter to block.  With two readers on one
-// conversation the second arming displaced the first, the wake reached the
-// second alone, and the first slept on through data and the peer's close
-// (observed 2026-12-05: two readers on one stream, the first never
-// returned, two boots of two).
+// Wake every waiter on the conversation, including readers displaced
+// from the socket's single waker slot by a later registration.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -783,16 +743,9 @@ fn register_wake_reregister_never_loses_a_wake() {
 }
 
 // ---------------------------------------------------------------------------
-// Pins (17-07, CR-07) — the multi-waiter interleaving contracts for the
-// NET_WAITERS deregistration fix: the drain-all wake set must hold
-// EXACTLY the pids currently inside a devip blocking path.  The
-// register sites had no deregister counterpart (register_net_waiter x11,
-// deregister: zero — the sem machinery's own register/deregister pairing
-// is the fix precedent), so stale registrations survived loop exits and
-// every RX/tick wake could spuriously kick pids blocked in OTHER
-// subsystems (and exited pids) — the audit's N1, the strongest candidate
-// the 17-CR07-ROOTCAUSE record names.  These pins drive the two
-// IRQ-context wake entries (note_rx_pending + tick_check) directly
+// NET_WAITERS membership ends on loop exit. Otherwise RX and tick wakes
+// can reach processes that have exited or blocked elsewhere. Exercise
+// both IRQ entry points (`note_rx_pending` and `tick_check`) directly
 // through the stub-wake-log harness: no socket is needed — the waiter
 // set is the unit under pin.
 // ---------------------------------------------------------------------------
@@ -915,9 +868,7 @@ fn deadline_arms_from_poll_at_across_retransmit() {
     let _serial = fresh_scripted_stack();
     set_guest_addr();
 
-    // A connect that is never answered: the SYN's retransmit timer is the
-    // pending deadline (smoltcp's RTO floor: initial == min == 1000 ms —
-    // research-verified against socket/tcp.rs).
+    // The unanswered SYN arms the initial retransmit deadline (1000 ms).
     let handle = add_tcp_socket();
     {
         let mut g = stack::enter_stack();
@@ -1037,9 +988,7 @@ fn stack_debt_drains_on_next_op() {
 }
 
 // ---------------------------------------------------------------------------
-// 08-04 Task 2 — the udp module pins (NETIP-03's second leg + the
-// NETIP-02 conv-isolation truth).  The udp proto lands behind these;
-// the pin shapes ride the same harness (scripted stack, stub hooks).
+// UDP and conversation isolation on the scripted stack.
 // ---------------------------------------------------------------------------
 
 /// Drop-guard: every pin conv-closes what it allocated (a stale conv's
@@ -1231,13 +1180,9 @@ fn udp_fsnewcall_spawns_on_new_remote_quad() {
     crate::devip::close(&nc);
 }
 
-/// The spawned-conv write (WR-01): a listen/accept udp server's reply on
-/// the accepted conv's data file rides the ANNOUNCER's socket with the
-/// conv's quad as per-write metadata (the donor sends on such convs —
-/// the headers-mode write's shape).  Pre-fix the write returned Ok(n)
-/// while DROPPING the datagram (success with data loss — the worst
-/// failure shape).  A dead/recycled announcer errors loudly, never a
-/// wrong-port send on an unrelated socket.
+/// A UDP reply on an accepted conversation uses the announcer's socket
+/// with the accepted quad as metadata. A closed or recycled announcer
+/// must return an error rather than sending from an unrelated port.
 #[test]
 fn udp_spawned_conv_writes_ride_the_announcers_socket() {
     let _serial = fresh_scripted_stack();
@@ -1288,12 +1233,8 @@ fn udp_spawned_conv_writes_ride_the_announcers_socket() {
     crate::devip::close(&nc);
 }
 
-/// The spawned conv's dataq is BOUNDED (WR-02 — the donor's per-conv rq
-/// is a 64 KiB Qmsg queue; pre-fix the VecDeque grew one Vec per datagram
-/// with no cap: a fast sender to an unread spawned conv grew kernel heap
-/// without limit — network-driven kernel memory exhaustion).  The cap is
-/// the socket buffer's own parity (UDP_RX_META datagrams / UDP_BUF
-/// bytes); past it, the datagram drops and counts.
+/// Bound each spawned queue by both `UDP_RX_META` datagrams and `UDP_BUF`
+/// bytes. Count excess datagrams as drops even if the reader never runs.
 #[test]
 fn udp_spawned_conv_dataq_is_capped() {
     let _serial = fresh_scripted_stack();
@@ -1349,7 +1290,7 @@ fn udp_spawned_conv_dataq_is_capped() {
     assert_eq!(udp_conv_snapshot(nid2).8, 1, "pin (cap): the byte cap dropped the second 48 KiB datagram");
 }
 
-/// The NETIP-02 isolation pin, part 1: concurrent clone opens allocate
+/// Concurrent clone opens allocate
 /// INDEPENDENT conversations (distinct conv ids, per-proto tables), and
 /// a ctl write on one conversation never appears in another's state.
 #[test]
@@ -1376,7 +1317,7 @@ fn udp_conv_isolation_distinct_ids_and_ctl_isolation() {
     assert_eq!(udp_conv_ttl_tos(b), (255, 5), "pin (isolation): B never sees A's write");
 }
 
-/// The NETIP-02 isolation pin, part 2: a wedged reader on conv A
+/// A wedged reader on conv A
 /// (registered, never woken) leaves sibling conv B's data path fully
 /// operational — and the wedge's pid is never woken by B's activity.
 #[test]
@@ -1454,7 +1395,7 @@ fn udp_advise_hangup_lands_in_errq_unless_ignoreadvice() {
 }
 
 // ---------------------------------------------------------------------------
-// Pins: CR-02 — permanent send failures error instead of wedging the
+// Permanent send failures must return an error rather than wedging the
 // writer.  smoltcp 0.14 collapses two PERMANENT failures into the same
 // SendError surface as transient TX pressure: an oversized payload
 // (PacketBuffer::enqueue's capacity arm returns Full FOREVER) and an
@@ -1462,8 +1403,7 @@ fn udp_advise_hangup_lands_in_errq_unless_ignoreadvice() {
 // the writer with no wake source (a quiet connection enqueues nothing,
 // no send-waker ever fires, poll_at disarms).  The pins assert the
 // immediate error (the donor's Etoobig string / the unaddressable
-// endpoint error) and that the write NEVER parked.  (RED note: pre-fix
-// these pins do not fail — they WEDGE, which is the defect.)
+// endpoint error) and that the write never parked.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1551,44 +1491,11 @@ fn icmp6_write_oversized_errors_instead_of_wedging() {
 }
 
 // ---------------------------------------------------------------------------
-// 08-05 Task 1 — the tcp module pins (NETIP-03's third leg; the contract
-// doc's TCP chapter made executable).  Pinned here BEFORE the guest gate:
-//
-// - `tcp_state_rename_table_is_devip_exact` — the 11-state 1:1 rename
-//   (smoltcp tcp::State ↔ devip tcpstates[]), every arm.
-// - `tcp_connect_blocks_until_established_then_connected` — the P-K bridge:
-//   the ctl connect PARKS (the block hook recorded it) until the scripted
-//   SYN-ACK — injected from INSIDE the park — drives the socket to
-//   Established → Connected.
-// - `tcp_connect_rst_mid_syn_maps_econrefused` — a scripted RST to the SYN
-//   closes the socket mid-SYN → the write fails "connection refused" and
-//   the conv takes the donor's Fsconnected failure shape.
-// - `tcp_connect_deadline_expiry_maps_etimedout` — the bridge's own
-//   deadline (smoltcp retransmits forever) → "connection timed out".
-// - `tcp_announce_builds_contract_depth_pool_and_listen_pops_oldest` — the
-//   P-A accept pool: announce builds 128 listeners (contract §12.3), two
-//   scripted SYNs occupy two members, the listen-file open pops the oldest
-//   connected member as the NEW conv, the pool refills, a non-announced
-//   conv errors "not announced".
-// - `tcp_listen_hangup_during_parked_wait_errors` — a hangup ctl on the
-//   announced conv wakes the parked listen open with "listen hungup".
-// - `tcp_close_hangup_hangupxmit_wire_shapes` — P-L: close → FIN,
-//   hangup → RST, hangupxmit → FIN sequenced AFTER the queued TX data.
-// - `tcp_full_exchange_moves_the_stats_counters` — P-M: a full scripted
-//   echo exchange moves ActiveOpens/PassiveOpens/InSegs/OutSegs; the stats
-//   file is the 28-tag contract format; the status line is §5.2's shape.
-// - `tcp_checksum_and_porthog_are_accepted_and_recorded` — OQ-4: the
-//   checksum/tcpporthogdefense verbs succeed, record, and netlog-note;
-//   keepalive requires Established (the donor's typo'd string verbatim).
-//
-// THE SINGLE-THREADED SHAPE: the blocking file paths run on the test
-// thread; the scripted peer's answer is injected from INSIDE the park via
-// the block hook (ON_BLOCK — a one-shot; BLOCK_RELAY — the standing
-// scripted-device loopback relay).  The host's std::thread shape was tried
-// and REJECTED: two host threads genuinely race the seam's BusyCell (the
-// guest's single-CPU IRQ-masked invariant makes it uncontended there; the
-// fail-fast panic fired here).  The on-block injection exercises the SAME
-// blocking paths with the park recorded by BLOCK_COUNT.
+// TCP control and data paths. Inject peer replies from the block hook
+// using ON_BLOCK for a single reply or BLOCK_RELAY for a standing relay.
+// BLOCK_COUNT records actual parks. Check the 11-state mapping, 128-member
+// listen pool, 28-tag stats, timeout and reset handling. Close queues a
+// FIN, hangup sends RST, and hangupxmit sequences FIN after queued data.
 // ---------------------------------------------------------------------------
 
 use crate::devip::conv::{ConvState, Proto};
@@ -1800,13 +1707,8 @@ fn tcp_connect_deadline_expiry_maps_etimedout() {
 }
 
 // ---------------------------------------------------------------------------
-// Pin: a connect whose peer closes before it returns (plan 09-12's stress:
-// the server writes and closes at once).  The handshake was over, and the
-// connect's look asked for `Established` alone — a socket the peer had
-// already closed (CloseWait, the bytes unread) was "progress", and the
-// connect slept to its deadline.  Held guest: the client in
-// tcp_connect_wait, its socket CloseWait with 777 bytes, the called side
-// FinWait2 and its next listener announced on another port.
+// A peer can write and close before connect returns. CloseWait with
+// unread bytes is a completed handshake, not a reason to wait for timeout.
 // ---------------------------------------------------------------------------
 
 /// Connect conv `id` to `remote_port` on the scripted peer, whose answer
@@ -2079,7 +1981,7 @@ fn tcp_close_hangup_hangupxmit_wire_shapes() {
 }
 
 // ---------------------------------------------------------------------------
-// Pin: the LAST-close FIN delivery (CR-01 — conv_close's lingering socket).
+// Last-close FIN delivery and socket linger.
 // smoltcp's close() only TRANSITIONS the state machine (FIN queued
 // internally): removing the socket from the set in the same breath destroys
 // the FIN before any poll can emit it (the peer never sees EOF) and drops
@@ -2345,7 +2247,7 @@ fn tcp_connect_takes_the_four_tuple_over_from_the_peer_side_too() {
 }
 
 // ---------------------------------------------------------------------------
-// Pin: CR-06 — the tcp gc under clone pressure force-HANGS-UP stale convs
+// TCP GC under clone pressure hangs up stale conversations
 // (the donor's tcpgc → localclose: qhangup + wake, slot ownership
 // unchanged) and the cloner gets Enodev; an in-use slot is NEVER reset and
 // handed out (that aliased the victim's open fds onto the cloner's fresh
@@ -2357,7 +2259,7 @@ fn tcp_connect_takes_the_four_tuple_over_from_the_peer_side_too() {
 fn tcp_gc_hangs_up_stale_convs_but_never_steals_an_in_use_slot() {
     let _serial = fresh_scripted_stack();
     set_guest_addr();
-    // Fill the 16-slot table: each conv connected to the scripted peer,
+    // Fill all NCONV slots: each conv connected to the scripted peer,
     // then hangup-aborted — the socket fully Closed with inuse = 1 (the
     // common "read EOF, fd not yet closed" shape).
     let mut guards = Vec::new();
@@ -2480,23 +2382,10 @@ fn tcp_full_exchange_moves_the_stats_counters() {
 }
 
 // ---------------------------------------------------------------------------
-// Pin (18-07, AUTH-08's kernel half): the SConn two-write client pattern
-// over the REAL loopback core.  The donor wire shape (secstore/SConn.c
-// SC_write): a 2-byte count write IMMEDIATELY followed by the payload
-// write; the peer's tcp_read_data must return BOTH writes IN ORDER with
-// no clock advance — the writes' own terminal drives are the only
-// delivery mechanism the pattern may depend on (the guest's 18-05/18-07
-// stall: the second write sat in the tx queue behind smoltcp's stock
-// Nagle + 10 ms delayed-ACK defaults while every devip proc was parked).
-//
-// The loopback core is the guest's own medium (the scripted device is
-// the OTHER venue); the connect/listen/handshake legs complete in their
-// own drives exactly as they do in the guest.  The park bound: the
-// harness's single-threaded discipline (the threaded shape races the
-// seam's BusyCell — the rejected shape above), so a PARKED peer read
-// fires the ON_BLOCK one-shot and FAILS the pin with the stall's own
-// diagnosis — the park IS the guest stall made loud.
-// ---------------------------------------------------------------------------
+// SConn's SC_write sends a 2-byte count immediately followed by the
+// payload. The real loopback core must deliver both writes in order
+// without a clock advance. A park would mean the second write or the
+// ACK it needs is still waiting for a timer drive.
 #[test]
 fn tcp_two_write_client_pattern_round_trips() {
     use crate::devip::phyadapt::LoopbackDev;
@@ -2525,8 +2414,7 @@ fn tcp_two_write_client_pattern_round_trips() {
     );
 
     // The donor's count frame (SSL-style: 0x80 | len>>8, len) and a
-    // 31-byte payload — the exact mode-2 shape from the 18-05/18-07
-    // isolation matrix.
+    // 31-byte payload.
     let count = [0x80u8, 31u8];
     let payload = [0xa5u8; 31];
 
@@ -2545,8 +2433,7 @@ fn tcp_two_write_client_pattern_round_trips() {
     proto::tcp_write_data(cid, &count).expect("pin (two_write): the count write");
     proto::tcp_write_data(cid, &payload).expect("pin (two_write): the payload write");
 
-    // The peer reads BOTH writes IN ORDER through the REAL tcp_read_data
-    // path (T-18-17: reorder or truncation fails the content asserts).
+    // Check both writes in order through `tcp_read_data`.
     let mut got_count = [0u8; 2];
     let n1 = proto::tcp_read_data(nid, &mut got_count).expect("pin (two_write): the count read") as usize;
     assert_eq!(n1, 2, "pin (two_write): the count read returns 2");
@@ -2559,16 +2446,9 @@ fn tcp_two_write_client_pattern_round_trips() {
 }
 
 // ---------------------------------------------------------------------------
-// Pins (19-02, D-08/CR-03 — the AcceptPool half of the 18-07 fix): every
-// socket accepted from the announce path is a pool member FOR LIFE
-// (take_connected hands the member's handle to the listen-file conv — the
-// connection never gets a fresh socket), so the member must carry the
-// DONOR's TCP shape at spawn time or the accepted connection keeps
-// smoltcp's stock Nagle + 10 ms delayed-ACK for its whole life.  WR-04's
-// legs: the pool-member options pin, the accepted-conv identity pin, and
-// the >POOL_SOCK_BUF bulk-write drain over a REAL announced-accepted pair
-// (18-07's two-write pin pinned only the client/connect side at 2+31 B —
-// CR-03's blind spot).
+// `take_connected` hands the pool member's socket to the accepted
+// conversation. Check its options at spawn and after accept, then
+// exercise a write larger than POOL_SOCK_BUF through that connection.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -2580,7 +2460,7 @@ fn tcp_pool_members_carry_the_donor_tcp_shape() {
 
     // Walk the REAL conv's pool members (the TABLES → STACK nesting
     // discipline) and pin each socket's shape at spawn: the donor's TCP
-    // (tcp_socket, the 18-07 fix) mirrored member-for-member — Nagle OFF,
+    // (`tcp_socket`) mirrored member-for-member — Nagle OFF,
     // ACK delay None, hop limit 255 (§12.8 stays).
     let handles = {
         let node = crate::mcslock::LockNode::new();
@@ -2689,22 +2569,12 @@ fn tcp_announced_connection_bulk_write_round_trips() {
         "pin (wr04): the accepted conv is Established"
     );
 
-    // THE PAYLOAD: >POOL_SOCK_BUF — the exportfs-into-tcp17010 class (a
-    // secstore PUT of any real file; 18-07's ack_delay record named this
-    // exact arm).  The CLIENT writes it INTO the announced connection:
-    // the ACK that drains the writer's tx buffer comes from the ACCEPTED
-    // POOL MEMBER (the server end), so the member's own ack_delay gates
-    // the drain — exactly the stock-defaults hole CR-03 names.
+    // Exceed POOL_SOCK_BUF so the client needs an ACK from the accepted
+    // pool member before the write can complete.
     let _gnid = ConvGuard(Proto::Tcp, nid); // closed even on the park-bound panic below
     let payload = [0x5au8; stack::POOL_SOCK_BUF + 952]; // 3000 bytes: 2048 + the overflow tail
 
-    // The park bound (armed AFTER the handshake legs — the two_write
-    // discipline): the single-threaded harness makes a park LOUD.  With
-    // stock pool defaults the writer's 2048-byte tx buffer fills, the
-    // POOL MEMBER's pure ACK waits out its 10 ms delay (no drive will
-    // ever run it — every devip proc is parked), and the writer parks in
-    // tcp_write_data's send arm — the guest stall made loud, CR-03's
-    // mechanism.
+    // A delayed ACK would park the writer in this single-threaded harness.
     set_on_block(|| {
         panic!(
             "pin (wr04): a devip path PARKED mid bulk write — the >2048-byte write into \
@@ -2734,14 +2604,8 @@ fn tcp_announced_connection_bulk_write_round_trips() {
 }
 
 // ---------------------------------------------------------------------------
-// Pin (19-02, D-10 — the park-timer wake): a REAL parked devip waiter
-// (blocked inside a socket path, registered in NET_WAITERS by the real
-// blocking machinery) wakes through tick_check ALONE — the timer sweep is
-// the only wake source, no drive_stack runs from any syscall context.
-// This is the mechanical chain the x86_64 q35 tick() call joins this
-// phase (the aarch64 virt venue has carried it since 08-04): without the
-// tick-side call, a fully-parked venue's retransmit/keepalive/connect-
-// timeout deadlines never fire and the waiter parks forever.
+// A parked waiter must wake through `tick_check` alone, without another
+// file operation driving retransmit, keepalive or connect deadlines.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -2770,9 +2634,7 @@ fn parked_socket_waiter_wakes_at_the_poll_at_deadline_via_tick_check() {
         );
     });
 
-    // The WOKEN context drives the stack itself (the D-05 discipline) and
-    // the connect maps its deadline verdict — the full mechanical chain
-    // the q35 tick now calls under dev_ip.
+    // The woken context drives the stack and reports the connect timeout.
     let err = proto::ctl_write(Proto::Tcp, id, b"connect 10.0.0.2!1234")
         .err()
         .expect("pin (park-timer): the connect ends");
@@ -2781,7 +2643,7 @@ fn parked_socket_waiter_wakes_at_the_poll_at_deadline_via_tick_check() {
 }
 
 // ---------------------------------------------------------------------------
-// Pin: OQ-4 — checksum/tcpporthogdefense are accepted-and-recorded with a
+// `checksum` and `tcpporthogdefense` are accepted and recorded with a
 // netlog note (no smoltcp mechanism; contract §5.1), keepalive requires
 // Established, and the tcp ctl fallthrough errors the contract's strings.
 // ---------------------------------------------------------------------------
@@ -2833,7 +2695,7 @@ fn tcp_checksum_and_porthog_are_accepted_and_recorded() {
 }
 
 // ---------------------------------------------------------------------------
-// 08-05 Task 2 — the observability + remaining-surface pins: the iproute
+// Observability and control: iproute
 // longest-match + verbs + smoltcp mirror, the ndb offset/OTRUNC/Eio/vers
 // semantics, the netlog set→emit→blocked-reader-wakes cycle, and the
 // generic ctl verbs' contract error strings on tcp.
@@ -2954,12 +2816,8 @@ fn iproute_longest_match_verbs_and_smoltcp_mirror() {
     assert_eq!(route_ctl(b"add 10.0.0.0 255.0.0.0").err().expect("pin (route): the error"), "bad arg in system call");
 }
 
-/// The default route lands at BIND (WR-06): `add 0.0.0.0 0.0.0.0 <gw>`
-/// written BEFORE any medium is bound is a legal ordering — the record
-/// stood devip-side and the mirror's comment claimed "the mirror lands
-/// at bind", but nothing replayed it: the guest had a default route on
-/// file and NO gateway on the wire.  The bind now replays the recorded
-/// defaults into the fresh core.
+/// `add 0.0.0.0 0.0.0.0 <gw>` may precede bind. Binding must replay
+/// the recorded default into the fresh smoltcp core.
 #[test]
 fn iproute_default_recorded_before_bind_lands_at_bind() {
     // A bare seam: NO core at all (the pre-bind record skips the mirror).
@@ -3041,7 +2899,7 @@ fn ndb_offset_otrunc_eio_and_vers_bumps() {
     assert_eq!(n, 0, "pin (ndb): OWRITE|OTRUNC zeroed the buffer");
 }
 
-/// The netlog cycle (D-07 + contract §2's `log`): set arms the flag, the
+/// The netlog cycle (contract §2): set arms the flag, the
 /// gated emit lands the line, and the reader — BLOCKED on the empty queue
 /// first — wakes and pops it.
 #[test]
@@ -3078,7 +2936,7 @@ fn netlog_set_emit_wakes_blocked_reader() {
 }
 
 // ---------------------------------------------------------------------------
-// The ETHER leg's pins (08-06): the EtherDev arrival-order merge across
+// Ethernet tests: the EtherDev arrival-order merge across
 // the three netif conv queues (0x800/0x806/0x86dd), the /net/arp snoop
 // feeding OK/WAIT entries BOTH directions, the gratuitous-ARP emission on
 // add, and the address-class demux (contract §12.4).  The scripted ether
@@ -3351,8 +3209,7 @@ fn gratuitous_arp_emission_content_on_add() {
 
 /// Pin 4: the address-class demux (contract §12.4): 127/8 and ::1 → the
 /// loopback core; everything else → the ether core WHEN BOUND, else the
-/// loopback core (the single-core fallback keeps the 08-04/08-05 gates'
-/// shape).
+/// loopback core.
 #[test]
 fn address_class_demux_loopback_vs_ether() {
     let _serial = fresh_scripted_stack();
@@ -3370,7 +3227,7 @@ fn address_class_demux_loopback_vs_ether() {
         a
     };
     {
-        // Loopback-only (the 08-04/08-05 era): everything demuxes to the
+        // Loopback only: everything demuxes to the
         // loopback core (the fallback — no ether bound).
         let g = stack::enter_stack();
         assert_eq!(g.demux(&lo), stack::CoreSel::Loopback, "pin (demux): 127/8 → loopback");
@@ -3392,7 +3249,7 @@ fn address_class_demux_loopback_vs_ether() {
     }
 }
 
-/// Pin 5 (the 08-06 must_haves' backstop truth): ipifc add/remove at the
+/// ipifc add/remove at the
 /// boundary values follows the contract doc's behavior with the exact
 /// error strings — the 0.0.0.0/0 unnumbered DHCP preconfig ABSORBS (never
 /// a smoltcp panic, P-F), a duplicate add is a no-op, an invalid mask
@@ -3446,7 +3303,7 @@ fn ipifc_add_remove_boundary_values_follow_the_contract() {
     conv::conv_close(conv::Proto::Ipifc, id);
 }
 
-/// The P-F absorption's v4 extensions (CR-04): `add 224.0.0.1` (v4
+/// IPv4 absorption: `add 224.0.0.1` (v4
 /// multicast) and `add 255.255.255.255` (the limited broadcast) must
 /// absorb record-only — smoltcp's check_ip_addrs PANICS on any address
 /// that is neither unicast nor unspecified (224/4 fails the unicast arm;
@@ -3491,7 +3348,7 @@ fn ipifc_add_v4_multicast_and_broadcast_absorb_without_panic() {
     conv::conv_close(conv::Proto::Ipifc, id);
 }
 
-/// The unbind orphan sweep (CR-05): convs hold sockets/pools in the seam
+/// Unbind orphan sweep: conversations hold sockets and pools in the stack
 /// core independent of the BINDING conv's lifetime.  Dropping the core
 /// under them leaves stale SocketHandles; a later re-bind's fresh
 /// SocketSet reuses indices from zero, turning the orphaned conv's next
@@ -3554,13 +3411,8 @@ fn ipifc_unbind_orphans_convs_on_the_dying_core() {
     conv::conv_close(conv::Proto::Ipifc, ifc);
 }
 
-/// The re-bind rejection (WR-04): one conv must not own TWO ifcs — the
-/// comment claimed the donor's `ifc->medium != nil` check but the code
-/// only checked the TARGET medium's slot, so `bind loopback` then `bind
-/// ether` on one conv owned both and for_conv's iteration order silently
-/// resolved every later op (add/unbind/status) to the loopback ifc.
-/// The cross-medium re-bind errors "interface already bound" BEFORE the
-/// medium's bind action runs.
+/// Reject a second binding before running the target medium's bind
+/// action, even when that medium's own slot is free.
 #[test]
 fn ipifc_bind_rejects_a_conv_already_bound_to_another_medium() {
     // A bare seam (the bind installs the core itself).
@@ -3581,25 +3433,23 @@ fn ipifc_bind_rejects_a_conv_already_bound_to_another_medium() {
     // The same-medium arm (pre-existing): the target slot is occupied.
     let e = ipifc::ctl(id, b"bind", &[b"loopback"]).expect_err("pin (rebind): same-medium re-bind errors");
     assert_eq!(e, "interface already bound", "pin (rebind): the slot arm");
-    // The CROSS-medium arm (WR-04): errors before the ether medium's
+    // The cross-medium case errors before the ether medium's
     // bind action (which needs the host-absent netif machinery) runs.
     let e = ipifc::ctl(id, b"bind", &[b"ether", b"#l0"])
         .expect_err("pin (rebind): the cross-medium re-bind errors");
     assert_eq!(e, "interface already bound", "pin (rebind): the donor's ifc->medium != nil check");
 
-    // After unbind the conv may bind again (the gate's bind → close →
-    // add lifecycle survives).
+    // After unbind the conversation may bind again.
     ipifc::ctl(id, b"unbind", &[]).expect("pin (rebind): unbind");
     ipifc::ctl(id, b"bind", &[b"loopback"]).expect("pin (rebind): bind after unbind");
     ipifc::ctl(id, b"unbind", &[]).expect("pin (rebind): teardown unbind");
     conv::conv_close(conv::Proto::Ipifc, id);
 }
 
-/// The self-table share count (WR-05): two v4 lifcs on the same subnet
+/// Two IPv4 logical interfaces on the same subnet
 /// share the net/bcast/defmask/255.255.255.255 self-cache entries (the
 /// adds collapse duplicates), so removing ONE address must keep the
-/// entries the other lifc still implies — pre-fix the unconditional
-/// deletes stripped the surviving address's broadcast self-recognition.
+/// entries the other logical interface still implies.
 #[test]
 fn ipifc_remove_keeps_shared_selftab_entries_for_surviving_lifcs() {
     // A bare seam (the bind installs the core itself).
@@ -3658,19 +3508,11 @@ fn ipifc_remove_keeps_shared_selftab_entries_for_surviving_lifcs() {
 }
 
 // ---------------------------------------------------------------------------
-// 08-07 Task 1 — the NETIP-05 DHCP pins: the P-F absorption's file-level
-// shape (zero smoltcp addresses, the netlog note — D-07 observability) and
-// the broadcast TX shape THROUGH the devip file surface (the 08-02 OQ-1
-// pin (h)'s raw-seam verdict extended to the conv/ctl/data path the real
-// ipconfig drives).
+// DHCP preconfiguration and broadcast transmission through devip's file API.
 // ---------------------------------------------------------------------------
 
-/// The absorption pin (contract §12.6 / P-F, the plan's Task-1 pin 2a):
-/// an `add 0.0.0.0 0.0.0.0` ctl write on a bound ifc SUCCEEDS, leaves ZERO
-/// configured addresses on the iface (smoltcp's update_ip_addrs is never
-/// called with it — it would PANIC on the non-unicast address), and the
-/// absorption is note-worthy in netlog (D-07: deliberate but
-/// wire-invisible events are observable).
+/// `add 0.0.0.0 0.0.0.0` succeeds and leaves a netlog note without
+/// passing a non-unicast address to smoltcp's `update_ip_addrs`.
 #[test]
 fn ipifc_dhcp_preconfig_absorbs_with_zero_iface_addresses_and_a_netlog_note() {
     // A bare seam (the bind installs the core itself) — the boundary
@@ -3723,12 +3565,11 @@ fn ipifc_dhcp_preconfig_absorbs_with_zero_iface_addresses_and_a_netlog_note() {
     netlog::ctl(b"clear ip").expect("pin (absorb): clear ip");
 }
 
-/// The broadcast-TX pin (the plan's Task-1 pin 2b): a Bootp-sized
+/// A Bootp-sized
 /// datagram written to a port-68 headers-mode conv in the absorbed
 /// DHCP-in-progress state leaves the adapter with **src 0.0.0.0** +
-/// **dst 255.255.255.255:67** (udp 68 → 67, payload intact) — the OQ-1
-/// PASS-path verdict (contract §12.6) driven through the devip file
-/// surface the real ipconfig exercises (`announce *!68` → `headers` →
+/// **dst 255.255.255.255:67** (udp 68 → 67, payload intact). Exercise
+/// the ipconfig sequence (`announce *!68` → `headers` →
 /// the full-size Bootp write, main.c:1082-1170).  The Offer's return
 /// leg (broadcast dst to port 68, still no configured address) reads
 /// back the 52-byte Udphdr prefix + the payload.
@@ -3824,7 +3665,7 @@ fn dhcp_broadcast_tx_shape_through_the_devip_file_surface() {
 }
 
 // ---------------------------------------------------------------------------
-// 08-07 Task 2 — the NETIP-06 IPv6 pins: the icmpv6 full-packet bridge
+// IPv6: the icmpv6 full-packet bridge
 // (P-E), the 40-byte ICMP_USEAD6 headers prefix (write-side), and the
 // ipifc v6 verbs (add6/ra6/try + the tentative DAD lifecycle).
 // ---------------------------------------------------------------------------
@@ -4204,7 +4045,7 @@ fn ipifc_v6_verbs_add6_ra6_try() {
 
 
 // ---------------------------------------------------------------------------
-// WR-05 capacity pins (17-03), devip half: the stack's NET_WAITERS /
+// Capacity: the stack's NET_WAITERS /
 // PENDING_WAKES WaitSet and the conv's per-conv WaitPids must hold
 // EVERY possible waiter — one per proc, `MAX_WAITERS` slots (512, or
 // 2,048 under the churn profile) — and the
@@ -4429,7 +4270,7 @@ fn stack_drain_and_wake_wakes_every_waiter_in_chunks() {
 }
 
 // ---------------------------------------------------------------------------
-// Plan 09-06 (STD-K04): TCP and UDP over IPv6 — the v6 twins of the pins
+// TCP and UDP over IPv6 — the v6 twins of the pins
 // above, on the same scripted stack with a v6 address beside the v4 one.
 // The devip 16-byte form of a real v6 address is its own octets.
 // ---------------------------------------------------------------------------
@@ -4554,7 +4395,7 @@ fn parse_udp6(frame: &[u8]) -> (Ipv6Address, Ipv6Address, u16, u16, Vec<u8>) {
 
 /// A UDP datagram from a v6 sender, read by an announced headers-mode
 /// conv: the 52-byte prefix carries both addresses as v6 octets and the
-/// sender's port.  Until plan 09-06 the drain dropped the datagram.
+/// sender's port.
 #[test]
 fn udp_v6_headers_mode_synthesizes_the_prefix_with_v6_addresses() {
     let _serial = fresh_scripted_stack();
@@ -4579,7 +4420,7 @@ fn udp_v6_headers_mode_synthesizes_the_prefix_with_v6_addresses() {
 
 /// A v6 datagram to an announced (non-headers) conv spawns a conv of the
 /// sender's v6 quad, and the reply on it leaves as a v6 datagram to the
-/// sender (the write's v6 arm — "bad ip address syntax" until 09-06).
+/// sender.
 #[test]
 fn udp_v6_datagram_spawns_a_v6_quad_and_the_reply_leaves_as_v6() {
     let _serial = fresh_scripted_stack();
@@ -4637,8 +4478,7 @@ fn udp_v6_connect_with_brackets_records_the_quad_and_writes_v6() {
     assert_eq!(snap.5, 9, "pin (v6c): rport");
     // The scripted stack's address is set on the interface directly, not
     // through the self table, so findlocalip records IPnoaddr and smoltcp
-    // picks the source — the wire below names it.  (The guest, where
-    // `add` records the address, names it in the conv: the gate's leg.)
+    // picks the source. On a guest, `add` records it on the conversation.
     assert_eq!(snap.2, crate::devip::IP_NOADDR, "pin (v6c): laddr, IPnoaddr on the scripted stack");
     let base = tx_count();
     crate::devip::proto::udp_write_data(id, b"out").expect("pin (v6c): the write goes out");
@@ -4650,7 +4490,7 @@ fn udp_v6_connect_with_brackets_records_the_quad_and_writes_v6() {
 
 /// A TCP connect to a v6 remote: the SYN leaves as v6, the scripted
 /// v6 SYN-ACK answered from inside the park, the conv Established with
-/// the v6 quad — "bad ip address syntax" until 09-06.
+/// the v6 quad.
 #[test]
 fn tcp_v6_connect_blocks_until_established_with_the_v6_quad() {
     let _serial = fresh_scripted_stack();
@@ -4676,8 +4516,7 @@ fn tcp_v6_connect_blocks_until_established_with_the_v6_quad() {
 }
 
 /// An incoming v6 call: the accept pool takes the v6 SYN, answers v6,
-/// and the listen open pops it as a new conv carrying the v6 quad —
-/// "bad ip address syntax" at the pop until 09-06.
+/// and the listen open pops it as a new conv carrying the v6 quad.
 #[test]
 fn tcp_v6_incoming_call_pops_from_the_pool_with_the_v6_quad() {
     let _serial = fresh_scripted_stack();
@@ -4706,12 +4545,8 @@ fn tcp_v6_incoming_call_pops_from_the_pool_with_the_v6_quad() {
     crate::devip::close(&nc);
 }
 
-/// findlocalip's loopback class is taken in the remote's family (plan
-/// 09-06): with 127.0.0.1 and ::1 both on the loopback, in either order,
-/// a v6 loopback remote gets ::1 and a v4 one 127.0.0.1.  Until the fix
-/// the first loopback-class local of either family served — a v6 connect
-/// bound 127.0.0.1 whenever that had been added first (the gate fixture's
-/// order), its SYN never left, and the connect timed out.
+/// Loopback selection follows the remote family regardless of whether
+/// 127.0.0.1 or ::1 was configured first.
 #[test]
 fn find_local_ip_takes_the_loopback_class_in_the_remote_s_family() {
     use crate::devip::{conv, ipifc};
@@ -4730,7 +4565,7 @@ fn find_local_ip_takes_the_loopback_class_in_the_remote_s_family() {
     }
     let lo6 = crate::devip::parse_ip(b"::1").expect("::1 parses");
     let lo4 = crate::devip::parse_ip(b"127.0.0.1").expect("127.0.0.1 parses");
-    // The gate fixture's order: v4 first.
+    // IPv4 first.
     ipifc::ctl(ifc, b"add", &[b"127.0.0.1", b"255.0.0.0"]).expect("pin (lo6): the v4 add");
     ipifc::ctl(ifc, b"add", &[b"::1", b"/128"]).expect("pin (lo6): the v6 add");
     assert_eq!(ipifc::find_local_ip(&lo6), lo6, "pin (lo6): a v6 loopback remote gets ::1");
@@ -4754,11 +4589,8 @@ fn find_local_ip_takes_the_loopback_class_in_the_remote_s_family() {
 
 /// A connect the protocol refuses before any handshake — here a tcp
 /// remote port 0 (smoltcp's Unaddressable) — is a connect that never was:
-/// the conv goes back to Idle, and the same conv connects again.  Until
-/// plan 09-06 it stayed Connecting (the donor's connectctlmsg), and the
-/// retry was "connection in use".  A connect the tcp bridge sees fail
-/// keeps the donor's other shape (Connected, the reason hung on it — the
-/// rst pin).
+/// the conv goes back to Idle and can retry. Handshake failure instead
+/// leaves the conversation Connected with a recorded reason.
 #[test]
 fn a_connect_that_fails_before_the_handshake_leaves_the_conv_idle() {
     let _serial = fresh_scripted_stack();

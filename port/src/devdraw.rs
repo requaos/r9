@@ -1,6 +1,6 @@
-//! devdraw — the safe kernel-side `#i` (`/dev/draw`) core (Phase 14,
-//! GFX-01/GFX-04).  The tree is `/dev/draw/{new, <id>/{ctl,data,
-//! colormap,refresh}}`; `new` allocates an isolated client with its own
+//! devdraw — the kernel-side `#i` (`/dev/draw`) core. The root serves
+//! `new`, `mouse` and `<id>/{ctl,data,colormap,refresh}`. Rio serves
+//! `/dev/winname` for named images. `new` allocates a client with its own
 //! `Framebuffer2D`, and `data` carries the Plan 9 binary opcode stream
 //! (`b c d f n N o O v y Y`, plus the 45-byte `D` draw form).
 //!
@@ -293,7 +293,7 @@ fn draw_err<T>(r: DrawResult<T>) -> Result<T> {
     r.map_err(DrawError::message)
 }
 
-/// The host-blit command the GFX-04 bridge sends to the backend.
+/// The host-blit command sent to the backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlitCmd {
     pub src_res: u32,
@@ -1421,7 +1421,7 @@ impl DrawDevice {
             return Ok(());
         };
 
-        // GFX-04: two bound images and a hook stay in host VRAM.  No CPU
+        // Two bound images and a hook stay in host VRAM.  No CPU
         // pixel is read or written on this path.
         if let (Some(src_res), Some(dst_res), Some(hook)) =
             (src.gpu_res_id, dst.gpu_res_id, self.host_blit.as_mut())
@@ -2155,7 +2155,7 @@ pub fn live_screen_size() -> (u32, u32) {
     guard.as_ref().map_or((1024, 768), |device| (device.width, device.height))
 }
 
-/// Install the GFX-04 host-blit hook.
+/// Install the host-blit hook.
 pub fn install_host_blit(hook: Box<dyn HostBlit>) {
     let node = LockNode::new();
     let mut guard = DRAW.lock(&node);

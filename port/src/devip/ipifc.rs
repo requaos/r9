@@ -1,10 +1,6 @@
-//! devip/ipifc.rs — the interface protocol (contract §9; donor
-//! `ipifc.c`).  The LOOPBACK leg landed in 08-04; the ETHER leg landed in
-//! 08-06: `bind ether <path>` creates the ether ipifc over the seam's
-//! `EtherDev` (the two-core seam — stack.rs), `add` on the ether ifc
-//! updates the ether core's address set and emits the gratuitous ARP
-//! (the donor's areg=sendgarp).  `bind pkt`/`bind netdev` are ABSENT per
-//! D-08 (they hit "unknown interface type" like any unknown medium).
+//! Interface protocol (`ipifc.c`, contract §9). `bind ether <path>`
+//! creates an `EtherDev`; adding a unicast IPv4 address updates the
+//! Ethernet core and emits gratuitous ARP. `pkt` and `netdev` are unknown media.
 //!
 //! THE ADDRESS MODEL: the devip-visible tables (the self-table behind
 //! /net/ipselftab, the route table behind /net/iproute) are devip-owned
@@ -20,7 +16,7 @@
 //!
 //! BIND PERSISTENCE: the loopback AND ether mediums' `unbindonclose` are
 //! 0 in the donor (their Medium structs leave it unset), so the binding
-//! SURVIVES a ctl-fd close — the gate's `bind`/`add` writes ride
+//! SURVIVES a ctl-fd close — `bind` and `add` can use
 //! separate open/close cycles and must find the interface still bound.
 //! `close_conv` honors exactly that flag discipline.
 
@@ -40,9 +36,7 @@ use super::medium;
 use super::stack;
 use super::{IP_NOADDR, SelKind, atoi, atol, format_ip, format_mask, is_v4, mask_ip, parse_ip, parse_ipmask, v4_of, v4prefix_of};
 
-/// smoltcp's compile-time interface address cap (the crate's default
-/// IFACE_MAX_ADDR_COUNT = 8 — research-verified).  Overflow maps to a
-/// devip error (P-F), never an smoltcp panic.
+/// Address count limit used to reject overflow before updating smoltcp.
 const IFACE_MAX_ADDR_COUNT: usize = 8;
 
 /// A logical interface address (the donor's Iplifc): local/mask/remote
@@ -53,14 +47,13 @@ pub(crate) struct Lifc {
     pub(crate) remote: [u8; 16],
     pub(crate) validlt: u64,
     pub(crate) preflt: u64,
-    /// `try` adds a tentative v6 address for DAD (08-06's consumer).
+    /// `try` adds a tentative IPv6 address for DAD.
     pub(crate) tentative: bool,
     /// The absorbed non-unicast marker (contract §12.6): the address is
     /// recorded here and in the self-table but NEVER passed to smoltcp's
     /// update_ip_addrs (it panics on non-unicast).
     pub(crate) absorbed: bool,
-    /// The add6 verb's RFC 2461 §6.2.1 parameters (08-07 — recorded;
-    /// the router-side consumers land with a router era).
+    /// Recorded RFC 2461 §6.2.1 parameters from `add6`.
     pub(crate) onlink: bool,
     pub(crate) autoflag: bool,
     /// The address's origin timestamp (the donor's origint = NOW/1000 —
@@ -74,10 +67,8 @@ pub(crate) struct Lifc {
     pub(crate) links: Vec<[u8; 16]>,
 }
 
-/// The one bound interface PER MEDIUM this era (contract §12.4's
-/// one-Interface-per-bound-ipifc — 08-06's ether leg joined the
-/// loopback): the record is the devip-side view (the conv that owns the
-/// binding, the medium name, the lifc list, the RA parameters).
+/// One bound interface per medium, with its owning conversation,
+/// logical addresses and router advertisement parameters.
 pub(crate) struct Ifc {
     /// The binding ipifc conv id.
     conv: usize,
@@ -88,7 +79,7 @@ pub(crate) struct Ifc {
     maxtu: u32,
     lifcs: Vec<Lifc>,
     // The RA parameters (ipifcbind defaults, ipifc.c:143-153).
-    // recvra/sendra record the ra6 verb's flags (08-07).
+    // `recvra` and `sendra` record the `ra6` flags.
     recvra6: bool,
     sendra6: bool,
     mflag: bool,
@@ -144,7 +135,7 @@ pub(crate) fn ether_bound() -> bool {
     IFC.lock(&node).ether.is_some()
 }
 
-/// The host pins' ether-ifc installation (08-07's v6-verb pins): the
+/// The host tests' Ethernet interface installation: the
 /// record mirrors bind()'s ether arm, but pairs with the pin's SCRIPTED
 /// ether core (stack::install_test_ether) — the live netif machinery is
 /// absent on the host.  The pin owns teardown via test_unbind_ether.
@@ -211,13 +202,8 @@ pub(crate) fn bind(id: usize, args: &[&[u8]]) -> Result<()> {
     if guard.slot_mut(kind).is_some() {
         return Err("interface already bound");
     }
-    // The conv must be unbound too (a re-bind of a bound conv errors the
-    // same way — the donor's `ifc->medium != nil` check).  The slots are
-    // per-medium, so the TARGET slot's check above is not enough: a conv
-    // bound to ANOTHER medium is caught here, by the conv's ownership
-    // record.  (One conv owning both ifcs — `bind loopback` then `bind
-    // ether` — silently resolved every later for_conv op to the first
-    // slot: WR-04.)
+    // A free medium slot does not imply a free conversation: binding one
+    // conversation to both media would make `for_conv` ambiguous.
     if guard.for_conv(id).is_some() {
         return Err("interface already bound");
     }
@@ -252,9 +238,7 @@ pub(crate) fn bind(id: usize, args: &[&[u8]]) -> Result<()> {
         errin: 0,
         errout: 0,
     });
-    // WR-06: the route forest may hold default routes recorded BEFORE
-    // the bind (a legal ordering — the record-only arm of
-    // mirror_default_add); the mirror lands NOW, into the fresh core.
+    // Replay default routes recorded before this core existed.
     super::route::replay_default_routes();
     if kind == medium::MediumKind::Ether {
         stack::ensure_poller();
@@ -267,7 +251,7 @@ pub(crate) fn bind(id: usize, args: &[&[u8]]) -> Result<()> {
 /// interface record.  The ether slot's drop closes the adapter's netif
 /// conversations (EtherDev's Drop) so a re-bind re-allocates cleanly.
 ///
-/// THE ORPHAN SWEEP (CR-05): convs of EVERY proto may hold sockets/pools
+/// Conversations of every protocol may hold sockets/pools
 /// in the dying core's SocketSet (a conv's lifetime is its open fds —
 /// nothing ties it to the binding conv).  Dropping the core under them
 /// leaves stale handles: after a later RE-bind the fresh SocketSet
@@ -354,7 +338,7 @@ pub(crate) fn unbind(id: usize) -> Result<()> {
 /// The proto close hook (conv.rs's closeconv calls here): unbind ONLY
 /// when the medium's unbindonclose flag is set — loopback's AND ether's
 /// are 0 (the donors' Medium structs leave it unset), so the binding
-/// PERSISTS across ctl close (the gate's bind → close → add flow
+/// PERSISTS across ctl close (the bind → close → add flow
 /// depends on it — ipconfig's open/close-per-write shape).
 pub(crate) fn close_conv(_t: &mut conv::ConvTables, _id: usize) {
     // unbindonclose == 0 for both mediums → no action (the donor's
@@ -365,7 +349,7 @@ pub(crate) fn close_conv(_t: &mut conv::ConvTables, _id: usize) {
 /// smoltcp (P-F), then the lifc + self-table + route + smoltcp updates.
 /// Defaults: class mask for mask, `local AND mask` for remote.
 /// A duplicate add of the same address is a no-op (the donor's
-/// already-a-local-address arm, ipifc.c:423-437).  The ether arm (08-6)
+/// already-a-local-address arm, ipifc.c:423-437). The IPv4 Ethernet path
 /// ends with the donor's areg=sendgarp: a gratuitous ARP announcing the
 /// new address (smoltcp never sends one — phyadapt's EtherDev emits it).
 pub(crate) fn add(id: usize, args: &[&[u8]], tentative: bool) -> Result<()> {
@@ -433,7 +417,7 @@ pub(crate) fn add(id: usize, args: &[&[u8]], tentative: bool) -> Result<()> {
     let bcast4 = v4_of(&ip) == Some([255, 255, 255, 255]);
     let absorb = unspecified || mcast6 || mcast4 || bcast4;
     if absorb {
-        // A note-worthy event (D-07): the absorption is deliberate but
+        // Log the absorption: it is deliberate but
         // invisible on the wire — it shows up in netlog under `ip`.
         let what = if unspecified {
             "the unspecified address (the DHCP-in-progress marker)"
@@ -471,7 +455,7 @@ pub(crate) fn add(id: usize, args: &[&[u8]], tentative: bool) -> Result<()> {
     };
     if !lifc.absorbed && !lifc.tentative {
         // smoltcp learns the unicast, DAD-confirmed address — on the
-        // ifc's OWN core (the two-core seam, 08-06); v6 joined in 08-07.
+        // ifc's own core for either address family.
         let node = LockNode::new();
         let mut g = stack::STACK.lock(&node);
         let core = g.core_mut(sel).ok_or("devip: no bound medium")?;
@@ -595,7 +579,7 @@ pub(crate) fn remove(id: usize, args: &[&[u8]]) -> Result<()> {
     remove_address(&lifc);
     // smoltcp's address list drops the address too (only when it was
     // PUSHED — an absorbed or tentative lifc never reached smoltcp) —
-    // on the ifc's OWN core (the two-core seam, 08-06); v6 joined 08-07.
+    // on the ifc's own core for either address family.
     if !lifc.absorbed && !lifc.tentative {
         let node = LockNode::new();
         let mut g = stack::STACK.lock(&node);
@@ -627,7 +611,7 @@ pub(crate) fn remove(id: usize, args: &[&[u8]]) -> Result<()> {
 }
 
 /// The ipifc ctl dispatch (ipifcctl, ipifc.c:758-795): unknown verb →
-/// "unsupported ctl" (incl. `bind pkt`/`bind netdev` — ABSENT per D-8).
+/// "unsupported ctl".
 pub(crate) fn ctl(id: usize, verb: &[u8], args: &[&[u8]]) -> Result<()> {
     match verb {
         b"bind" => bind(id, args),
@@ -826,10 +810,9 @@ fn add6_record(
 /// minraint linkmtu reachtime rxmitra ttl routerlt (the contract §9.1
 /// list).  Ebadarg on an odd field count / unknown keyword; the
 /// maxraint<minraint consistency check RESTORES the old values before
-/// erroring (the donor's shape).  smoltcp-side only what maps — the
-/// parameters are the ifc's file-visible RA record this era (slaac is
-/// OFF; the router-advertisement RX path never surfaces per proto.rs's
-/// icmpv6 module header).
+/// erroring. These parameters are reflected in interface status;
+/// `recvra` does not toggle smoltcp SLAAC. `StackCore::new_ether`
+/// enables it independently on the live Ethernet interface.
 fn ra6(id: usize, args: &[&[u8]]) -> Result<()> {
     if args.len() % 2 != 0 {
         return Err("bad arg in system call");
@@ -873,12 +856,8 @@ fn ra6(id: usize, args: &[&[u8]]) -> Result<()> {
 /// remote.  Address-class demux (contract §12.4): 127/8 → the loopback
 /// iface's v4 address and ::1 → its v6 one; a v4 remote → the first
 /// configured v4 address; a real-v6 remote → the first configured v6
-/// address (08-07's icmpv6 leg — the connect path's recorded laddr).
-/// IPnoaddr when nothing is bound/configured.  The loopback class is
-/// taken in the REMOTE's family (plan 09-06): until it the first
-/// loopback-class local of either family served, and a v6 connect bound
-/// 127.0.0.1 whenever that address had been added first — its SYN never
-/// left, and the connect timed out.
+/// address. Loopback selection must match the remote family even when
+/// both 127.0.0.1 and ::1 are configured. Unconfigured interfaces yield IPnoaddr.
 pub(crate) fn find_local_ip(raddr: &[u8; 16]) -> [u8; 16] {
     let node = LockNode::new();
     let guard = IFC.lock(&node);

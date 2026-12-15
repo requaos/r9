@@ -1,7 +1,6 @@
 //! lease — distributed `QTLEASED` coherence: a 64-byte lease record in the
 //! geometric TPHT spine, per-client revoke acknowledgement and fencing, and
-//! the client-side volatility cache (DIST-03, DIST-04; RFC §§6.3.3, 7.1,
-//! 11.4).
+//! the client-side volatility cache (RFC §§6.3.3, 7.1, 11.4).
 //!
 //! One [`LeaseRecord`] is exactly eight TPHT value words.  Up to four readers
 //! stay inline (the same shape as [`ds::clientset::ClientSet`]); the fifth

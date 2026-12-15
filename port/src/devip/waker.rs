@@ -1,8 +1,5 @@
-//! devip/waker.rs — the smoltcp socket-waker → r9 wake bridge (D-05;
-//! contract §12.2).  smoltcp's sockets wake a `core::task::Waker`; r9 wakes
-//! PIDs through the arch block/wake hooks.  This module is the translation
-//! point — and the phase's ONE new unsafe site (constructing a `Waker` is
-//! irreducibly unsafe: `Waker::from_raw` + the RawWaker vtable).
+//! Bridge smoltcp's `core::task::Waker` to the arch PID wake hooks
+//! using `Waker::from_raw` and a static `RawWaker` vtable.
 //!
 //! MODULE MOUNT: this file is NOT a submodule of `devip` — it is mounted at
 //! the crate root as `crate::devip_waker` via `#[path = "devip/waker.rs"]`
@@ -19,12 +16,9 @@
 //!   `WakeSlot` with its pid AND THE CONV, registers a fresh waker, and
 //!   RE-ARMS + RE-REGISTERS after EVERY wake, re-checking
 //!   `can_recv`/`can_send` on each wake (spurious-wake discipline).
-//! - A wake reaches EVERY waiter of the conv, never the one pid last
-//!   armed: the slot names the last waiter to block, and with two readers
-//!   on one conversation the second arming displaced the first — the wake
-//!   reached the second alone and the first slept on through data and the
-//!   peer's close (2026-12-05).  `stack::note_wake` records the conv;
-//!   `conv::wake_conv` drains the conv's waiter set after the guard drops.
+//! - A slot names only the last waiter to block. `stack::note_wake`
+//!   records the conversation so `conv::wake_conv` can wake every waiter
+//!   after the guard drops, including earlier readers.
 //! - `will_wake` (same vtable + same slot pointer) makes a re-registration
 //!   for the same slot a cheap no-clone.
 //! - Wake AFTER guard drop: the vtable's wake NEVER calls the arch wake
@@ -122,9 +116,7 @@ unsafe fn rw_wake_by_ref(data: *const ()) {
 /// allocated or freed through the waker.
 unsafe fn rw_drop(_data: *const ()) {}
 
-// RawWakerVTable::new is a SAFE const fn on this toolchain (nightly-2026-01-30)
-// — the unsafe contract lives in the four vtable fns above and in
-// Waker::from_raw below, each carrying its SAFETY comment.
+// `RawWakerVTable::new` is safe; the contract applies to its callbacks and `Waker::from_raw`.
 static RW_VTABLE: RawWakerVTable =
     RawWakerVTable::new(rw_clone, rw_wake, rw_wake_by_ref, rw_drop);
 

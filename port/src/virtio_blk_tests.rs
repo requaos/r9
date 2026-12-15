@@ -1,12 +1,5 @@
-//! The virtio-blk transport's pins (plan 13-01, STOR-14): homed at the
-//! CRATE root beside virtio_tests/rx_chain_tests — the Vec-backed arenas
-//! and the op log need alloc/std while port::virtio keeps its
-//! #[forbid(unsafe_code)].
-//!
-//! What is pinned: the one negotiation machine with a caller's mask (the
-//! net's bytes unchanged; virtio-blk's FLUSH|CONFIG_WCE|RO when offered and
-//! nothing else); the device configuration, read byte by byte under its
-//! feature bits; and `BlkQueue` — the three-descriptor chain's bytes per
+//! Tests for device-specific negotiation, byte-wise configuration reads
+//! gated by feature bits, and `BlkQueue` — descriptor chain bytes per
 //! request type, the §2.7.13 publication order, and the used ring's
 //! validation.  The numbers are Linux's uapi virtio_blk.h (nixpkgs
 //! linux-headers 6.0), restated here as literals so the pins cannot drift
@@ -330,7 +323,7 @@ const VERSION_1_HI: u32 = 1 << (F_VERSION_1 - 32);
 #[test]
 fn the_net_negotiate_is_the_machine_with_the_d03_mask() {
     // A device offering everything: the wrapper and the machine with the
-    // D-03 mask write the same bytes — the net's path did not move.
+    // net mask must write the same bytes.
     let wrapper = MockCfg::new([u32::MAX; 2]);
     let got = virtio::negotiate(&wrapper).unwrap();
     let machine = MockCfg::new([u32::MAX; 2]);

@@ -1,27 +1,19 @@
-//! mesh — the live two-VM `9P2000.aead` listener and dialer (`DIST-15`
-//! Part B, `docs/factotum-mesh-bringup.md` §15.B–C).
+//! mesh — the `9P2000.aead` listener and dialer.
 //!
-//! `#m/ctl` is the seam a shell uses to start the two halves:
+//! `#m/ctl` accepts these shared-secret forms:
 //!
 //! ```text
 //! export <port> <secret-hex>          # a kernel kproc accepts on #I/tcp
 //! mount <ipv4> <port> <secret-hex> <at>   # dial, seal, attach, bind in the caller
 //! ```
 //!
-//! The listener opens `#I/tcp/<n>/listen` in a kproc, wraps the accepted
-//! data conv as the two [`MntIo`] halves, and serves the real
-//! [`ServerBootstrapDriver`]/[`ExportSession`] over [`RootVfs`] (the boot
-//! paqfs root).  The dialer runs in the calling process's syscall context:
-//! it connects, finishes the `Noise_IKpsk2` handshake through
-//! [`crate::aead_loop::finish_mount`], attaches, and binds the mounted root
-//! into the caller's namespace.
+//! A listener kproc accepts `#I/tcp` connections and serves the boot root
+//! through `ExportSession`. The dialer runs in the caller's namespace,
+//! negotiates the sealed session, attaches the root and binds it at the target.
 //!
-//! The secret is the gate's D-16 test seam: the same 32 bytes are supplied
-//! to both ends through `#m/ctl`, so this plan proves the transport and the
-//! mount before the factotum-certified variant (the `proto=noise_ik` keys
-//! and the CRL) is wired to the same seam.
-//!
-//! `#[forbid(unsafe_code)]`.
+//! Both endpoints support a 32-byte test secret or a `proto=noise_ik`
+//! exchange via factotum's RPC file. The dialer uses `finish_mount` for
+//! the shared-secret form and `finish_mount_noise` for factotum.
 
 #![forbid(unsafe_code)]
 
@@ -48,7 +40,7 @@ use crate::namec::NamecMode;
 use crate::pgrp::Pgrp;
 use crate::Result;
 
-/// The gate's fixed D-16 seam secret (both ends use the same 32 bytes).
+/// Default shared secret for the fixed test exchange.
 const SEAM_SECRET: [u8; 32] = [0x5a; 32];
 
 /// The mesh TCP keepalive interval (the silent-drop liveness bound).
@@ -57,7 +49,7 @@ const MESH_KEEPALIVE_MS: u64 = 5_000;
 /// than parking it forever.
 const MESH_READ_TIMEOUT_MS: u64 = 30_000;
 
-/// How a mesh endpoint obtains its session secret: the D-16 fixed seam,
+/// How a mesh endpoint obtains its session secret: a fixed test secret
 /// or a live `proto=noise_ik` exchange through factotum's RPC file.
 #[derive(Clone)]
 enum AuthMode {
@@ -463,7 +455,7 @@ static STATUS: Lock<Status> = Lock::new(
     Status { state: "idle", accepts: 0, mounts: 0, last: alloc::string::String::new() },
 );
 
-/// The healthy replica set (`DIST-12`): a live Roaring bitmap, bumped on
+/// The healthy replica set: a live Roaring bitmap, bumped on
 /// every transition so a reader can tell a stale view.
 static HEALTHY: Lock<RoaringBitmap> = Lock::new("mesh-healthy", RoaringBitmap::new());
 static HEALTHY_GEN: core::sync::atomic::AtomicU64 =
@@ -740,7 +732,7 @@ static NEXT_MOUNT_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::Atomic
 
 /// The exporter session kept per authenticated peer node across Noise
 /// reconnects: a roaming client's `rebind` reclaims its fids on the same
-/// state instead of a fresh, fid-less session (plan 06-13).
+/// state instead of a fresh, fid-less session.
 static PEER_SESSIONS: Lock<BTreeMap<[u8; 16], Arc<Lock<ExportSession>>>> =
     Lock::new("mesh-peers", BTreeMap::new());
 
@@ -1075,7 +1067,7 @@ fn open_ns(path: &[u8], mode: u32) -> Result<Chan> {
     net_open(path, mode)
 }
 
-/// The gate's D-16 seam: a fixed exchange and the ctl-supplied secret.
+/// Fixed test exchange using the configured shared secret.
 struct SeamFactotum {
     secret: Key,
     exchange: Vec<u8>,
@@ -1349,7 +1341,7 @@ impl ExportVfs for RootVfs {
 // The client: dial, seal, attach, bind into the caller's namespace
 // ---------------------------------------------------------------------------
 
-/// Dial `ip!port`, seal with `secret`, attach, and bind at `at` in the
+/// Dial `ip!port`, authenticate, seal, attach and bind at `at` in the
 /// calling process's name space (the `mount` ctl verb).
 fn mount(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
     for _ in 0..3 {

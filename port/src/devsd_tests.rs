@@ -1,6 +1,4 @@
-//! devsd's pins (plan 13-01, STOR-14) — homed at the crate root beside
-//! devcap_tests/devether_tests: the RAM-disk mock driver and the stub hooks
-//! need std while port::devsd keeps its #[forbid(unsafe_code)].
+//! Storage device tests using a RAM-disk driver and stub hooks.
 //!
 //! The donor is kernel C and is not run here.  Every pin below is
 //! transcribed from a line of Harvey's devsd.c (cited) or is arithmetic a

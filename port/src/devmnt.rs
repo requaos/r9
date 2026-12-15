@@ -1,77 +1,34 @@
-//! devmnt — the kernel 9P client `#M`.  Semantics ported from 9k's
-//! devmnt.c (mntversion/mntattach/mntwalk/mntopen/mntread/mntstat/
-//! mntclunk over the pipe fd, sized to the paqfs message set) with the
-//! wire codec from fcall.h + convS2M.c / convM2S.c.
+//! devmnt — the kernel 9P client. `Mnt` multiplexes RPCs over a pair of
+//! `MntIo` halves. The base codec follows fcall.h and convS2M.c / convM2S.c.
 //!
-//! A mounted tree is a SESSION: sys_fversion negotiates the msize over
-//! the fd's chan (Tversion/Rversion — "9P2000", offer 8192, accept the
-//! server's lower answer) and parks the resulting `Arc<Mnt>` ON the chan
-//! (dat.rs's `mnt` slot — the donor's `c->mux`); sys_mount attaches the
-//! tree (Tattach, afid = NOFID — the no-auth path, nsinit's
-//! fall-through) and inserts the mount-table entry at the resolved
-//! target.  Chans in the mounted tree carry the session Arc plus their
-//! server-side fid; namec's DEV_MNT legs dispatch walk/open/read/stat to
-//! Twalk/Topen/Tread/Tstat RPCs, and namec::close_chan's DEV_MNT leg
-//! sends Tclunk when an OPENED mnt chan leaves an fd slot.
+//! `fversion` negotiates a plain `9P2000` session and stores its `Arc<Mnt>`
+//! on the connection chan. Sealed mounts use `negotiate_dialect` and wrap
+//! the negotiated session in adapters that expose the same base messages.
+//! `Tattach` uses `NOFID` for the auth fid. Each mounted chan carries the
+//! session and a reference to its server-side fid.
 //!
-//! EVERY R-message off the pipe is untrusted input from a userspace
-//! server (the mntchk discipline, ported): the receive path bounds-checks
-//! the message size against the negotiated msize BEFORE reading the body,
-//! tag-matches the reply against the outstanding T-message, requires the
-//! reply type to be request+1 (Rerror maps to a loud errstr with the
-//! server's ename on the serial log), and parses every field through a
-//! checked cursor that must consume the message EXACTLY (the donor
-//! convM2S's `l != n` check).  Protocol failures are "devmnt: …" errstrs,
-//! never panics, never partial reads, never trusted bytes.  Host tests
-//! prove rejection of oversized and mis-tagged replies
-//! (port/tests/devmnt_test.rs).
+//! Treat replies as untrusted: bound the size by the negotiated `msize`
+//! before reading the body. The RPC owner checks the tag and reply type
+//! (`request + 1` or `Rerror`) and parses fields through a checked cursor.
 //!
-//! Concurrency (19-08's rework — the donor's mountio/mountmux model,
-//! previously the era's documented single-outstanding limit): MANY
-//! rpcs may be outstanding per session, multiplexed by TAG.  Everyone
-//! SENDS (whole messages; the transport serializes at message
-//! granularity); exactly ONE context READS the wire at a time — the
-//! io_r BusyCell is the donor's `m->rip` reader token, and its guard
-//! spans WHOLE-MESSAGE framing only, never a release between a
-//! message's header and its body (the mid-frame window is the boot
-//! race the first rework attempt died of).  The reader demuxes by
-//! tag: its own reply ends its loop; a queued rpc's reply is ROUTED
-//! to its slot (owners poll — the injected park hook bounds the
-//! retry, no wakeup machinery to lose); a reply matching NOTHING
-//! outstanding is a loud protocol error.  A reader parked on an
-//! indefinite rpc (cpunote, console stdin over /mnt/term) keeps
-//! serving everyone else's replies — the donor's designated-reader
-//! shape, which is what un-deadlocks session exit.  BusyCells (not
-//! MCS locks) guard everything whose ownership spans a blocking read:
-//! an MCS lock held across a park would spin-deadlock an IRQ-masked
-//! contender on ANY cpu (SMP-03: the holder parks mid-RPC while the
-//! contender spins, never to run).
+//! Concurrent RPCs share a writer token and a separate reader token.
+//! The writer serializes frames across lanes. One reader holds `io_r`
+//! across blocking reads, including the gap between header and body, and
+//! routes replies by tag until its own arrives. Other owners check their
+//! slots and park before retrying. A late reply to an interrupted RPC is
+//! logged and dropped; callback tags go to a separate queue. A blocking
+//! read must never hold an MCS lock: a spinning contender could prevent
+//! the reader from running.
 //!
-//! Transport bound (the pipe's atomic-write ceiling): devpipe writes
-//! whole messages or fail ("pipe full"), and the queue cap is 4096, so
-//! per-RPC read counts clamp to `TRANSPORT_MSG_MAX - IOHDRSZ` (4072) even
-//! though the negotiated msize is 8192 — the donor's iounit clamp, with
-//! the era's transport as the binding constraint.  The virtio-9p era
-//! lifts this.
+//! Data per RPC is capped at `min(msize, PIPE_Q_CAP) - IOHDRSZ` (4072
+//! bytes with the default 8192-byte offer). This cap also applies to
+//! non-pipe transports. Pipe writes can block and transfer in pieces.
 //!
-//! The dat.rs `Dev` trait is NOT implemented here (its skeleton is
-//! non-constructible — see devroot.rs's header); the session methods and
-//! the Chan-wrapping device ops are free functions/methods, dispatched by
-//! chan.dev via namec.rs's legs (DEV_MNT).
-//!
-//! Fid lifecycle: fids are allocated at
-//! walk/attach from a per-session counter (never reused — paqfs's Fid is
-//! ~50 bytes and the boot chain walks dozens, not millions) and carried
-//! on the chan as `Option<Arc<u32>>`: dup CLONES the Arc, open SHARES the
-//! walked fid's Arc (the donor's open-doesn't-realloc shape), and the
-//! close dispatch (`clunk_if_last`) Tclunks only when the LAST ref
-//! leaves — exactly-once by construction, against any server.  namec's
-//! walk sweeps the DEV_MNT chans IT mints (walk-step results + redirect
-//! clones once walked past) on every exit, Ok and Err alike, so walk
-//! intermediates never leak server-side.  One deliberate
-//! bound remains: mount-TABLE entries stay table-lifetime-pinned — an
-//! unmount/MREPL-replaced entry's fid is never Tclunk'd (deferred;
-//! bounded by the mount count, ~one fid per mount per boot).
+//! Fids increase monotonically within a session. Open and dup share the
+//! walked fid's `Arc`; `clunk_if_last` attempts `Tclunk` on the last
+//! reference, including for unopened walk intermediates. Mount redirects
+//! use a zero-name `Twalk` to keep the table's fid independent. Evicted
+//! mount channels can be closed after the namespace lock is released.
 
 extern crate alloc;
 
@@ -136,10 +93,8 @@ const RRECLAIM: u8 = 137;
 /// The version tag (fcall.h NOTAG) and the no-auth fid (NOFID).
 pub const NOTAG: u16 = 0xFFFF;
 pub const NOFID: u32 = 0xFFFF_FFFF;
-/// The top of the client tag space.  The December-2026 wire partitions
-/// the tags — client `0x0001..=CLIENT_TAG_MAX`, server callbacks
-/// `0x8000..=0xFFFE`, `NOTAG = 0xFFFF`
-/// (.planning/phases/06-…/06-03-SUMMARY.md; 06-06's callback demux).
+/// Client tags run from `0x0001` through `CLIENT_TAG_MAX`. Server callbacks
+/// use `0x8000..=0xFFFE`; `NOTAG` is `0xFFFF`.
 /// A client tag at `0x8000` would be queued by `Mnt::route` as a
 /// callback and its RPC would wait forever, so the allocator wraps here.
 pub const CLIENT_TAG_MAX: u16 = 0x7FFF;
@@ -151,12 +106,10 @@ const MAXWELEM: usize = 16;
 /// The version string (fcall.h VERSION9P).
 pub const VERSION9P: &[u8] = b"9P2000";
 
-/// The msize devmnt offers when the caller passes 0 (the plan's pick —
-/// paqfs's default mesgsize is 8216, so 8192 negotiates through cleanly).
+/// Default `msize` offer when the caller passes zero.
 pub const DEFAULT_MSIZE: u32 = 8192;
 
-/// The transport's whole-message ceiling: devpipe's queue cap (a pipe
-/// write is whole-message-or-fail, so no 9P message may exceed it).
+/// Message budget used to cap RPC data, based on the pipe queue capacity.
 pub const TRANSPORT_MSG_MAX: u32 = devpipe::PIPE_Q_CAP as u32;
 
 /// The donor's msize sanity bounds (devmnt.c mntversion's
@@ -335,16 +288,11 @@ impl<'a> RepCur<'a> {
 // in host tests)
 // ---------------------------------------------------------------------------
 
-/// The 9P byte transport: one whole message per write; reads return up to
-/// the buffer's length and BLOCK until at least one byte is available
-/// (the kernel transport's devpipe read schedules the server proc).
-/// A Send supertrait attempt breaks the unmodified host tests
-/// (FakeServer's Rc fid table), so
-/// the session's shareability proof is the BusyCell discipline and the
-/// `unsafe impl Send for MntCore` lives beside the primitive (mcslock.rs).
+/// Submit one 9P frame per write; reads may split the header or body.
+/// `MntIo` has no `Send` bound. See the `MntIoBox` safety contract in
+/// `mcslock.rs` for the per-half `BusyCell` exclusion requirement.
 pub trait MntIo {
-    /// Write one whole message, atomically (devpipe's contract: the full
-    /// buffer lands or the write fails — never a partial message).
+    /// Attempt one complete message. The caller treats a short count as an error.
     fn write_msg(&mut self, buf: &[u8]) -> Result<u64>;
     /// Read available bytes (blocks on empty); 0 = EOF (the peer hung up).
     fn read_some(&mut self, buf: &mut [u8]) -> Result<u64>;
@@ -365,12 +313,8 @@ pub trait MntIo {
     fn close_chan(&mut self) {}
 }
 
-/// The kernel transport: a 9P-capable chan — a pipe end (the /srv and
-/// boot mounts) or a DEVSSL data chan (19-08: cpu -R's remoteside
-/// fversions/mounts the client's exportfs over the encrypted session).
-/// Reads/writes ride the device's streaming ops directly (offsets don't
-/// apply); anything else is a loud contract violation
-/// (sys_fversion/sys_mount validate the fd before constructing this).
+/// Kernel transport over a pipe end, DEVSSL data chan or DEV_IP stream.
+/// Only DEV_IP provides a deadline-aware read here.
 pub struct ChanIo {
     pub chan: Chan,
 }
@@ -443,12 +387,8 @@ impl MntSlot {
     }
 }
 
-/// The fid/tag allocator state (donor mntchan/alloctag): fids from 1
-/// up (never NOFID, never reused this era); tags from 1 through
-/// CLIENT_TAG_MAX and back to 1 (never 0, never NOTAG — devmnt.c's
-/// mntreset exclusions; never the server-callback space
-/// `0x8000..=0xFFFE` — the December-2026 tag partition, 06-03/06-06).
-/// Leaf-locked — far briefer than the old whole-rpc busy flag.
+/// Fids start at 1 and stop before NOFID. Client tags wrap to 1 after
+/// CLIENT_TAG_MAX, avoiding zero, NOTAG and server callbacks.
 struct MntAlloc {
     next_fid: u32,
     next_tag: u16,
@@ -678,7 +618,7 @@ pub struct Mnt {
     /// `c->devno = mntalloc.id++`): every chan this session mints carries
     /// it, making the mount-consult identity (dev, devno, qid.path —
     /// eqchanddq) unique per mounted tree even when two servers hand out
-    /// colliding qids (19-10 Leg-1's identity keying).
+    /// colliding qids.
     id: u32,
     /// Per-stream sender state, keyed by (fid, stream id).
     streams: Lock<BTreeMap<(u32, u32), StreamSend>>,
@@ -767,8 +707,7 @@ impl Drop for Mnt {
 
 /// The arch-side contention-wait hook (the devpipe set_hooks idiom —
 /// port can't see PROC_TABLE): on RPC ownership contention the caller
-/// parks ~1 tick and retries (06-07's measured first concurrent caller —
-/// the tier-1 sweep's pipelines — needed the wait, not the loud error).
+/// parks for about one tick and retries.
 /// Registered at boot before the first exec; absent on no-userspace
 /// profiles, where the loud error stays the (unreachable) fallback.
 static CONTENTION_WAIT: Lock<Option<fn()>> = Lock::new("devmnt-ctw", None);
@@ -816,7 +755,7 @@ pub fn set_contention_hook_for_test(f: fn()) {
     *guard = Some(f);
 }
 
-/// Which 9P dialect a negotiation asks the server to speak (WIRE-12, D-23).
+/// Which 9P dialect the client requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dialect {
     /// Plain `9P2000`: the session is an ordinary [`Mnt`].
@@ -825,7 +764,7 @@ pub enum Dialect {
     Aead,
 }
 
-/// What a dialect negotiation produced (WIRE-12, D-23).
+/// Result of dialect negotiation.
 pub enum Negotiated {
     /// A plain `9P2000` session, unchanged from [`Mnt::negotiate`].
     Plain(Mnt),
@@ -856,19 +795,15 @@ impl Mnt {
         tag
     }
 
-    /// Send one whole T-message (the donor mountio's write half —
-    /// everyone sends).  The write cell serializes concurrent senders
-    /// at message granularity (the transport is whole-message atomic
-    /// anyway; this keeps ssl/TCP writes from interleaving record
-    /// bodies).
+    /// Serialize complete frames through the write token so concurrent
+    /// senders cannot interleave bytes on a streaming transport.
     fn send(&self, msg: &[u8]) -> Result<()> {
         self.send_lane(lane_of(msg[4]), msg)
     }
 
     /// Queue one whole T-message on `lane` and let the O(1) scheduler pick
-    /// the drain order.  Every caller that holds the write token drains all
-    /// queued lanes, so a Control message queued behind a BulkPage frame
-    /// still reaches the wire first.
+    /// the drain order. Control can precede a queued BulkPage frame;
+    /// an in-progress frame is never preempted.
     fn send_lane(&self, lane: MeshLane, msg: &[u8]) -> Result<()> {
         let entry = Arc::new(TxEntry::new(msg.to_vec()));
         {
@@ -903,9 +838,8 @@ impl Mnt {
     }
 
     /// Drain every marked lane in scheduler order (the write token is held).
-    /// Each entry's result is delivered directly to its owning caller so an
-    /// error on a later queued frame never poisons an earlier frame that
-    /// already crossed the wire.
+    /// Stop on the first write failure. Each caller receives its own
+    /// result, so an error cannot invalidate a frame already sent.
     fn flush_lanes(&self, io: &mut MntIoBox) {
         loop {
             let entry = {
@@ -977,21 +911,10 @@ impl Mnt {
         Ok(msg)
     }
 
-    /// Route a framed reply by tag (the donor mountmux): a queued
-    /// rpc's reply lands in its slot and the registry entry leaves
-    /// the queue at route time.  False when NOTHING outstanding owns
-    /// the tag: the donor prints "unexpected reply tag" and DROPS —
-    /// the donor's arm covers the interrupted-rpc race (a caller
-    /// erroring out from under a sent request; the donor pairs it
-    /// with Tflush, which does not exist this era).  This port first
-    /// made the foreign tag a loud protocol error — right while
-    /// nothing could strand a sent request, WRONG once 19-10 cont-6's
-    /// exit-time mount drain (the closepgrp port) made interruptible
-    /// clunks real: a teardown kill note lands mid-Tclunk, the clunk
-    /// errors "interrupted", and its LATE reply then drained a
-    /// healthy waiter's rpc (the -G gate's measured session-exit
-    /// regression).  Donor-faithful again: the reply is logged and
-    /// dropped; the reader keeps serving the live waiters.
+    /// Queue callbacks separately and deliver ordinary replies to the slot
+    /// owning the tag. Return false for an unowned tag. An interrupted
+    /// `Tclunk` can leave a late reply on the wire; dropping it lets the
+    /// reader keep serving live waiters.
     fn route(&self, msg: Vec<u8>, tag: u16) -> bool {
         if (0x8000..=0xFFFE).contains(&tag) {
             let node = LockNode::new();
@@ -1049,11 +972,7 @@ impl Mnt {
             let msg = Self::frame_one(io, self.msize, deadline)?;
             let rtag = u16::from_le_bytes(msg[5..7].try_into().unwrap());
             if !self.route(msg, rtag) {
-                // The donor mountmux's drop arm (route's doc): a reply
-                // whose owner is gone — an interrupted exit-time
-                // clunk's late answer (cont-6's measured -G regression:
-                // the reply drained a HEALTHY waiter's rpc) — is logged
-                // and dropped, never fatal to the reader.
+                // A late reply must not fail an unrelated RPC.
                 println!("devmnt: unexpected reply tag {rtag} (dropped)");
             }
         }
@@ -1085,8 +1004,7 @@ impl Mnt {
     }
 
     /// Reply validation returning `Words` — used by `walk` so a 9P server's
-    /// own `Rerror` ename reaches the caller through `namec` (plan 13-01's
-    /// deferred item 4), while keeping the serial diagnostic line.
+    /// own `Rerror` ename reaches `namec` as well as the serial log.
     fn check_reply_words(
         reply: &[u8],
         expect_type: u8,
@@ -1437,13 +1355,9 @@ impl Mnt {
         self.callbacks.lock(&node).len()
     }
 
-    /// Build a session over already-negotiated `9P2000.aead` io halves (the
-    /// in-kernel loopback's client, plan 05-20 / SMP-13 / D-28).  The dialect
-    /// negotiation and the plain handshake have already run on the raw halves;
-    /// this wraps the finished client session and hands `Mnt` the plaintext
-    /// `9P2000` view.  The caller's `MntIo` adapter seals each frame with the
-    /// negotiated `Session`, so the kernel's client engine drives the sealed
-    /// loopback exactly as it drives any plain mount.
+    /// Build a session over negotiated `9P2000.aead` I/O halves. The
+    /// adapters seal each frame so the client engine sees plain `9P2000`
+    /// for both loopback and mesh mounts.
     ///
     /// This is the minimal dialect hook the loopback needs; it is not a plain
     /// default-boot path (nothing else in the kernel calls it).
@@ -1509,21 +1423,16 @@ impl Mnt {
         Ok(reopened)
     }
 
-    /// The dialect selection point (WIRE-12, D-23).
-    ///
-    /// This is where a booted kernel would choose the dialect, and nothing in
-    /// the kernel passes [`Dialect::Aead`] in this phase: `fversion` still
-    /// calls [`Mnt::negotiate`], which is this function with
-    /// [`Dialect::Plain`].  `Rversion` travels in cleartext, so a plain answer
-    /// to an aead offer fails closed: there is no silent downgrade (the legacy
-    /// fallback is Phase 6's gateway).
+    /// `Mnt::negotiate` requests plain 9P. Sealed clients request
+    /// `Dialect::Aead`; a plain response to that offer fails closed because
+    /// the version exchange itself is cleartext.
     ///
     /// A [`Dialect::Aead`] offer that the server answers with
     /// `"9P2000.aead"` hands the two io halves, the negotiated msize and the
     /// exact `Tversion` and `Rversion` bytes to the sealed engine through
     /// [`crate::chan::transport::Handoff`]; the transcript starts from the
-    /// same cleartext prefix both ends saw (D-17).  The msize rules are the
-    /// same three the plain path has always enforced.
+    /// same cleartext prefix both ends saw. Both dialects enforce the same
+    /// `msize` bounds.
     pub fn negotiate_dialect(
         io_r: Box<dyn MntIo>,
         io_w: Box<dyn MntIo>,
@@ -1558,8 +1467,7 @@ impl Mnt {
             let mut cur = RepCur::new(&rversion[7..]);
             let msize = cur.u32()?;
             let version = cur.string()?;
-            // D-05's optional `epoch[2]` tail: a live server names its
-            // epoch; an old reply omits it and is epoch 0.
+            // Optional `epoch[2]` tail. A missing epoch denotes zero.
             if cur.remaining() == 2 {
                 let _epoch = cur.u16()?;
             }
@@ -1603,9 +1511,7 @@ impl Mnt {
         self.version.clone()
     }
 
-    /// Tattach (donor mntattach): a fresh fid attached to the tree root
-    /// with afid = NOFID (no auth this era; nsinit's fall-through
-    /// is the designed path).  Returns (fid, the root qid).
+    /// Tattach uses a fresh fid and `afid = NOFID`. Returns the fid and root qid.
     pub fn attach(&self, uname: &[u8], aname: &[u8]) -> Result<(u32, Qid)> {
         let fid = self.alloc_fid()?;
         let tag = self.alloc_tag();
@@ -1626,7 +1532,7 @@ impl Mnt {
     /// single-name shape — namec walks one component per call).  Returns
     /// (newfid, the walked qid); a zero-qid Rwalk or the server's Rerror
     /// is the loud not-found (`"file does not exist"`), and an `Rerror`
-    /// returns the server's own ename (plan 13-01's deferred item 4).
+    /// returns the server's own ename.
     pub fn walk(&self, fid: u32, name: &[u8]) -> core::result::Result<(u32, Qid), Words> {
         self.walk_with_deadline(fid, name, 0)
     }
@@ -1665,15 +1571,9 @@ impl Mnt {
         Ok((newfid, qid))
     }
 
-    /// A fid CLONE (the mount-table aliasing fix):
-    /// Twalk with ZERO names (the 9P fid-clone idiom — donor mntwalk's
-    /// nwname==0 arm) clones the fid's position onto a fresh fid.  The
-    /// mount table's entry chans are SHARED with namec's redirects; a
-    /// bare dup shares the server-side fid, so an open+close of the
-    /// redirect (ls /bin's listing) Tclunked the TABLE's fid and every
-    /// later walk from it Rerror'd (paqfs: a clunked fid's busy==0 →
-    /// Enotexist).  The redirects now clone the fid, so the open/clunk
-    /// lifecycle rides the clone and the table's fid stays pristine.
+    /// Zero-name `Twalk` clones a position onto a fresh fid. A bare `dup`
+    /// would share the mount table's fid, so opening or clunking a redirect
+    /// could invalidate subsequent walks from the table entry.
     pub fn clone_fid(&self, fid: u32) -> Result<u32> {
         let newfid = self.alloc_fid()?;
         let tag = self.alloc_tag();
@@ -1709,14 +1609,8 @@ impl Mnt {
         let qid = cur.qid()?;
         let iounit = cur.u32()?;
         cur.done()?;
-        // The donor's clamp (mntopencreate): 0 or oversized → the
-        // session's per-message data cap.  The donor's cap is
-        // msize-IOHDRSZ; THIS era's transport (devpipe's whole-message
-        // 4096 bound) caps per-rpc DATA at rpc_data_cap below that, and
-        // the iounit is the caller's max-single-write contract — it must
-        // never exceed what one rpc can carry (19-10: libdraw sizes its
-        // draw buffer by iounit; a cap above the transport split draw
-        // writes mid-message).
+        // `iounit` is the max single write. Libdraw sizes complete draw messages
+        // from it, so zero and oversized values must resolve to the RPC data cap.
         let cap = rpc_data_cap(self.msize) as u32;
         let iounit = if iounit == 0 || iounit > cap { cap } else { iounit };
         if let Some(volatility) = &self.volatility {
@@ -1985,10 +1879,8 @@ impl Mnt {
         parse_stream_reply(&reply, stream_id)
     }
 
-    /// One Tcreate RPC (donor mntcreate): the perm is the FULL 32-bit
-    /// word (DMDIR and friends ride the high bits — keyfs's DMDIR
-    /// creates are the measured caller, 15-03); the mode byte is the
-    /// low 8 (OTRUNC/ORCLOSE ride the wire per fcall.h).
+    /// `Tcreate` carries the full 32-bit permission word (including DMDIR)
+    /// and an 8-bit mode (including OTRUNC and ORCLOSE).
     pub fn create(&self, fid: u32, name: &[u8], perm: u32, mode: u8) -> Result<(Qid, u32)> {
         let tag = self.alloc_tag();
         let mut body = Vec::new();
@@ -2002,14 +1894,7 @@ impl Mnt {
         let qid = cur.qid()?;
         let iounit = cur.u32()?;
         cur.done()?;
-        // The donor's clamp (mntopencreate): 0 or oversized → the
-        // session's per-message data cap.  The donor's cap is
-        // msize-IOHDRSZ; THIS era's transport (devpipe's whole-message
-        // 4096 bound) caps per-rpc DATA at rpc_data_cap below that, and
-        // the iounit is the caller's max-single-write contract — it must
-        // never exceed what one rpc can carry (19-10: libdraw sizes its
-        // draw buffer by iounit; a cap above the transport split draw
-        // writes mid-message).
+        // Apply the same single-RPC `iounit` limit as `Topen`.
         let cap = rpc_data_cap(self.msize) as u32;
         let iounit = if iounit == 0 || iounit > cap { cap } else { iounit };
         Ok((qid, iounit))
@@ -2089,19 +1974,13 @@ impl Mnt {
 // The Chan-wrapping device ops (namec.rs's DEV_MNT legs + the syscalls)
 // ---------------------------------------------------------------------------
 
-/// The era's per-RPC read bound: min(msize, the transport's whole-message
-/// ceiling) minus the header margin.
+/// Per-RPC data budget after reserving header space.
 fn rpc_data_cap(msize: u32) -> usize {
     (msize.min(TRANSPORT_MSG_MAX) - IOHDRSZ) as usize
 }
 
-/// The 9P session a chan carries to its server — cunmount's `f->to->mchan`
-/// (plan 13-01's deferred item 5): the mount fd's own, or, for a dup of
-/// the end a service was posted at — which never carried one, since the
-/// registry's chan was cloned before the mount negotiated — the session
-/// negotiated on that pipe end's wire.  sys_unmount hands it to the mount
-/// table's unmount, which names a mount by it; None for a chan that is no
-/// conversation.
+/// Identify a mount for unmount by its session. A service chan dup may
+/// predate negotiation, so also check the session shared by the pipe end.
 pub fn session_of(c: &Chan) -> Option<Arc<Mnt>> {
     if let Some(mnt) = c.mnt_session() {
         return Some(mnt);
@@ -2120,26 +1999,16 @@ pub fn session_of(c: &Chan) -> Option<Arc<Mnt>> {
 /// the caller's version buffer (EMPTY = no write-back, the donor's
 /// returnlen==0); returns the version string's length.
 pub fn fversion(chan: &mut Chan, offer: u32, out: &mut [u8]) -> Result<u64> {
-    // 19-08: the shared-wire rule.  The donor's srvopen returns the
-    // registry's chan OBJECT, so the session the first mount negotiated
-    // survives on it and every later mount reuses it; r9's devsrv::open
-    // hands out a value dup, so the session is hosted on the pipe
-    // instead (Pipe::mnt_session, keyed by end).  Without this probe
-    // every fresh open+mount of an /srv file negotiates a SECOND session
-    // whose fid numbering restarts at 1 while the server (one lib9p Srv
-    // per connection) still holds the first session's fids — the
-    // `duplicate fid' Rerror (measured at cpu -R's auth_chuid factotum
-    // re-mount).
+    // `devsrv::open` returns a value dup. Reuse the pipe end's session
+    // across opens so a second mount cannot restart fid allocation at 1
+    // on a wire where the server still holds the first mount's fids.
     if chan.mnt.is_none() && chan.dev == DEV_PIPE && let Some(pipe) = &chan.pipe {
         if let Some(mnt) = crate::devpipe::shared_mnt_session(pipe, chan.qid.path) {
             chan.mnt = Some(mnt);
         }
     }
     if let Some(mnt) = &chan.mnt {
-        // The donor's c->mux replay: an established session answers from
-        // the stored negotiation (and refuses a version CHANGE — the
-        // donor's "incompatible 9P versions" — which the era's sole
-        // version makes unreachable).
+        // Reuse the negotiated version without sending another Tversion.
         let version = mnt.version();
         if !out.is_empty() {
             if out.len() < version.len() {
@@ -2149,11 +2018,8 @@ pub fn fversion(chan: &mut Chan, offer: u32, out: &mut [u8]) -> Result<u64> {
         }
         return Ok(version.len() as u64);
     }
-    // 19-08: the connection chan may be a PIPE end (the /srv and boot
-    // mounts) or a DEVSSL data chan (cpu -R's remoteside fversions the
-    // CLIENT's exportfs over the encrypted session — pushssl's returned
-    // fd).  The session io wraps either; only the shared-session probe
-    // above is pipe-specific.
+    // All three stream devices support `ChanIo`; only pipes share the
+    // session by endpoint.
     if chan.dev != DEV_PIPE && chan.dev != DEV_SSL && chan.dev != DEV_IP {
         return Err("fversion: fd is not a 9P-capable connection");
     }
@@ -2221,7 +2087,7 @@ pub trait FactotumRpcChan {
     }
 }
 
-/// Handle one peer re-key marker on a sealed mount (DIST-16).
+/// Handle one peer re-key marker on a sealed mount.
 ///
 /// The peer's marker retires this end's receive direction.  Before the
 /// transport scrubs that generation's RX keys, the drain materializes every
@@ -2295,10 +2161,10 @@ impl SessionExchange for FactotumExchange<'_> {
     }
 }
 
-/// The client half of the `9P2000.aead` bootstrap (DIST-15).
+/// The client half of the `9P2000.aead` bootstrap.
 ///
 /// The exact `Rversion` bytes are absorbed into the plain transcript, with
-/// the optional trailing `epoch[2]` read as 0 when absent (D-05).  The
+/// the optional trailing `epoch[2]` read as 0 when absent. The
 /// caller then absorbs the afid exchange and calls [`Self::finish`].
 pub struct ClientBootstrapDriver {
     handshake: Handshake,
@@ -2345,7 +2211,7 @@ impl ClientBootstrapDriver {
     }
 }
 
-/// The kernel tick's non-allocating `Session::poll(now)` hook (DIST-15).
+/// The kernel tick's non-allocating `Session::poll(now)` hook.
 ///
 /// The registered functions are plain `fn(u64)` pointers, so the tick path
 /// allocates nothing and holds no lock across I/O.
@@ -2461,12 +2327,8 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
     nc.mnt_fid = c.mnt_fid.clone();
     nc.devno = mnt.id;
     nc.path = c.path.clone();
-    // The donor's c->iounit = reply.iounit (clamped) — mnt.open already
-    // clamped (0 or over-cap → the cap), so the opened chan carries the
-    // per-rpc data cap devdup's #d/Nctl line reports (19-10: libdraw's
-    // iounit(2) sizes its draw-message buffer; an iounit of 0 fell back
-    // to 8000, over this era's 4072 transport cap, and the mid-message
-    // write split killed cpu-session rio at `can't open display`).
+    // Expose the clamped `iounit` through `#d/Nctl` so libdraw can size
+    // its buffer without splitting a draw message across RPCs.
     nc.iounit = iounit;
     Ok(nc)
 }
@@ -2505,11 +2367,8 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
 
 /// The DEV_MNT write leg (sys_pwrite): chunked Twrites (donor mntrdwr —
 /// the read leg's mirror); u64::MAX offset uses + advances the chan's
-/// streaming offset (the pwrite convention).  The mounted tree stopped
-/// being read-only the day the services venues needed ctl writes through
-/// srv-mounted daemons (15-03: cs/dns query writes, factotum's ctl
-/// round-trip) — the SERVER still enforces its own permissions (paqfs
-/// keeps refusing writes; Erdonly is paqfs's answer, not devmnt's).
+/// streaming offset (the pwrite convention). The server enforces write
+/// permissions, including read-only filesystems such as paqfs.
 pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
     let Some(mnt) = &c.mnt else { return Err("devmnt: write of a non-mount chan") };
     let Some(fid) = &c.mnt_fid else {
@@ -2522,10 +2381,7 @@ pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
     // for a ZERO-LENGTH write (request.count = 0) — the server OBSERVES
     // the empty write and some devices carry semantics on exactly that
     // event (drawterm's devmouse Qcursor: n < 72 is the ARROW RESET —
-    // libdraw setcursor(nil) writes 0 bytes; a skip-when-empty loop
-    // swallowed it and the cursor stuck at the last contextual shape:
-    // the 19-10 Leg-1 cont-5 owner report, no zero-length Qcursor ever
-    // observed host-side across every retained trace).
+    // libdraw `setcursor(nil)` writes 0 bytes).
     loop {
         let take = (buf.len() - done).min(cap);
         let wrote = mnt.write(**fid, off, &buf[done..done + take])? as usize;
@@ -2565,10 +2421,7 @@ pub fn create(c: &Chan, name: &[u8], mode: u32, perm: u32) -> Result<Chan> {
         Err(msg) => {
             // The clone never became a file — clunk it best-effort so a
             // create the server refuses does not leak the fid
-            // server-side.  Load-bearing since 17-05: namec's
-            // create_chan_union tries union members in chain order, so
-            // a refusing member is on the normal resolution path, not a
-            // rare error tail.
+            // server-side. `create_chan_union` routinely tries several members.
             if let Err(cmsg) = mnt.clunk(newfid) {
                 println!("devmnt: clunk of failed-create fid {newfid} failed: {cmsg}");
             }
@@ -3102,7 +2955,7 @@ mod push_tests {
         assert_eq!(mnt.callback_len(), 0);
     }
 
-    /// The client tag partition (06-03's December-2026 wire): client tags
+    /// Client tags
     /// live in `0x0001..=0x7FFF`, server callbacks in `0x8000..=0xFFFE`
     /// and NOTAG is `0xFFFF`.  The allocator must wrap at `0x7FFF` to 1;
     /// a client tag at `0x8000` is queued by `route` as a callback, never
