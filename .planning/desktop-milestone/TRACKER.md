@@ -12,22 +12,33 @@ Baseline: `BASELINE.md` (603c25e1). Pre-existing failures: guitools `tests/wire.
 | B2 kernel named-image presentation | interface APPROVED 2026-12-15 with recs (cut links on unpublish for all, poll, GPU-bound Z-order out of scope); diff review still required | B2-PROPOSAL.md |
 
 ## Work packages
-| WP | Files | Deps | Status | Ref |
-|---|---|---|---|---|
-| contract freeze | lib/r9-desktop-config skeleton | — | done | 9e25f7f3 |
-| A8 doc correction | docs plan | — | done | fbe8a8c5 |
-| A1 contract impl | lib/r9-desktop-config/ | freeze | running (worktree) | |
-| A2+A3 schema/merge/emit/wizard | r9-nixcfg src, inst wizard | A1 | queued | |
-| A4+A5 host Nix + parity | nix module, gates/nixcfg, tools/nixcfg-parity | contract order | running (worktree) | |
-| A6 generation | r9-rebuild generation.rs + tests | A1, A2 | queued | |
-| A7 activation | r9-rebuild lib.rs, supervisor.rs + tests | A6 iface (unit hash) | queued | |
-| B0 input transport | r9-draw input.rs | — | running | |
-| C2 wallpaper | rio wallpaper.rs, guitools codec | — | running | |
-| C3 effects | rio effects.rs | — | running | |
-| D1 font loader | r9-draw font*.rs | — | running | |
-| D3 remapper | rio pointer.rs | — | running | |
-| D4 mouse FIFO | rio windev.rs, mousequeue.rs | — | running | |
-| C1 theme/geometry, C5 loader, D2, D5, D6, E1, E2, C4, E3 | | various | queued | |
+| WP | Status | Ref |
+|---|---|---|
+| contract freeze / A1 contract | merged | 9e25f7f3, e3e0c926 |
+| A8 doc correction | merged | fbe8a8c5 |
+| DesktopRole.settings scaffolding + deps | merged | 27e623b0 |
+| A2+A3 r9-nixcfg schema/emit/wizard | running (has A4/A5 branch for parity) | |
+| A4+A5 host Nix + parity | done, HELD until A2+A3 (parity needs both) | worktree-agent-af65c944 |
+| A6 generation desktop.cfg | merged | e610b42a |
+| A7 session-safe activation | merged | d7ee81fc |
+| B0 mousex userspace transport | merged | 6b4fb973 |
+| B1 kernel input | running | |
+| B2 kernel presentation | done, HELD: rebase on B1 then owner diff review | worktree-agent-ab86c03a (3b29f7e7) |
+| C1 theme/geometry | merged (classic now from contract preset) | e274c70b |
+| C2 wallpaper | merged | 8665d06b |
+| C3 effects | merged | d4b90234 |
+| C4 GPUI adapter | running | |
+| C5 config loader | merged | 718311ab |
+| D1 font loader | merged | cfce7ed5 |
+| D2 shell font + ConsoleLayout | merged | ae0aad50 |
+| D3 pointer remapper | merged | c42350a8 |
+| D4 mouse FIFO | merged | 3897a9ed |
+| D5 scroll policy + GPUI | running | |
+| D6 shell selection/editing | running | |
+| E1 desktop integration ph1 (+C5 wiring) | running | |
+| E2 window/wsys ph1 | merged (ScrollStep → contract type) | 65e72506 |
+| E3 live harness prep | running | |
+| E4 independent review | queued after E1 | |
 
 ## Discovery facts to honour
 - test-user runs r9-rebuild `--lib` only → put key regression tests in src/ cfg(test) as well.
@@ -37,3 +48,6 @@ Baseline: `BASELINE.md` (603c25e1). Pre-existing failures: guitools `tests/wire.
 
 ## Gate evidence
 See BASELINE.md for pre-milestone. Milestone results: (pending)
+
+## Review notes for E4
+- guitools `Rgba::over` truncates (C3 reused). generation.rs `read_current` parses pointer loosely (rio C5 is strict). B2 deviation: unpublish cuts links only when no other alias publishes same image.
