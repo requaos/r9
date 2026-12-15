@@ -1,19 +1,7 @@
-//! `cargo xtask symbolize <elf> <pc>…` (plan 09-18): the names of the
-//! addresses a fault printed, read from an r9 program's own ELF.
-//!
-//! A shipped r9 program keeps its symbol table and carries no DWARF — the
-//! owner's decision of 2026-12-06, and what the examples' profiles say
-//! (`debug = 0`, `strip = "none"`).  So this reads `.symtab` and its string
-//! table by hand: two fixed records and a linked pair of section headers
-//! are all the format asks, and the kernel's own reader
-//! (`port/src/elf.rs`) reads none of it — a process image needs no
-//! symbols.  The names are demangled with `rustc-demangle`, the crate the
-//! pinned toolchain's own `std` pins.
-//!
-//! What a symbol states: the bytes from its address to its address plus its
-//! size.  An address inside no symbol's is named by nothing, and the report
-//! says so — never the nearest symbol guessed at.  Symbols, not DWARF: a
-//! function inlined into another is the other's name.
+//! Resolve fault addresses from an r9 ELF's `.symtab` and linked string table. The guest
+//! build retains symbols without DWARF, so inlined code resolves to the enclosing
+//! function. Report an address outside any symbol as unknown rather than guessing the
+//! nearest name.
 
 use std::{fs, io::Write, path::Path};
 

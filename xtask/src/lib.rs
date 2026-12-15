@@ -1,16 +1,5 @@
-//! The xtask library target (16-01, D-05): the ONE shared netdev
-//! arg-emission implementation consumed by BOTH front-ends — the
-//! xtask bin's in-process qemu boots (config::apply_netdev) and the
-//! exported r9-netdev-args bin.  Every -netdev/-device/filter-dump token
-//! for every mode comes from config::netdev_args; nothing re-assembles
-//! netdev argv by hand (the phase's standing prohibition).
-//!
-//! The crate split is the least-churn shape (16-RESEARCH Pattern 1,
-//! A5): config + uregcheck and the root types they close over (Arch,
-//! Profile, DynError/Result, env_or) move here verbatim from the old
-//! single-bin root; src/main.rs and the emitter bin are consumers of
-//! this lib.  The carried supply the image engine and ureg-check read is
-//! `sys/bootstrap/`, resolved by `bootstrap` with no environment variable.
+//! Shared build, image and gate support. Both the q35 boot steps and `r9-netdev-args` use
+//! `config::netdev_args_checked` to turn a network mode into QEMU arguments.
 
 pub mod config;
 pub mod bootstrap;
@@ -110,11 +99,7 @@ pub fn env_or(var: &str, default: &str) -> String {
 // read; this re-export is the public seam.)
 pub use config::{netdev_args, netdev_args_checked};
 
-/// The committed q35shell config embedded at build time — the
-/// r9-netdev-args bin's default --config source (16-01 Task 3): ONE
-/// committed TOML is the single source, build-time embedded, never a
-/// copied data blob.  The q35shell lineage is the config the Harvey
-/// flake boots (kernel-x64's own build config).
+/// Embed the q35shell network tables so the standalone emitter needs no checkout.
 pub const DEFAULT_NETDEV_CONFIG: &str = include_str!("../../x86_64/lib/config_q35shell.toml");
 
 #[cfg(test)]
@@ -122,8 +107,7 @@ mod tests {
     use super::DEFAULT_NETDEV_CONFIG;
     use crate::config::Configuration;
 
-    /// The bin's embedded default parses and its netdev default
-    /// selector is slirp — the no-`--config` contract (16-01 Task 3).
+    /// The embedded configuration defaults to slirp.
     #[test]
     fn netdev_embedded_default_config_is_slirp() {
         let config: Configuration =
@@ -136,16 +120,7 @@ mod tests {
         assert_eq!(netdev.default, "slirp");
     }
 
-    /// Every committed q35 TOML that carries a netdev stanza parses and
-    /// carries the FULL D-05 mode-table set — default slirp + the three
-    /// sub-tables.  (q35churn is the one deliberate exception: its
-    /// carried stanza is slirp-only by design — the net-free churn
-    /// gate.)  This is the data-layer machine check of the must-haves
-    /// truth: a broken or half-migrated stanza surfaces here at test
-    /// time, never at boot time.  18-01 joins q35auth; 17-02's
-    /// q35churnshell joins the family it already carried; 19-01 joins
-    /// q35cpu (the cpu tracer's carried stanza — the discovery
-    /// contract's present-unbound NIC, pcap off).
+    /// Check the three modes and default selector for the listed q35 profiles.
     #[test]
     fn netdev_all_q35_tomls_carry_the_mode_tables() {
         let configs = [

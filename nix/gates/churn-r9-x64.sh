@@ -1,37 +1,6 @@
 #!/usr/bin/env bash
-# nix/gates/churn-r9-x64.sh — the composed churn gate as an r9 flake app
-# (plan 01-23, D-07/D-09/D-16/D-19, HARN-08; moved from Harvey
-# bd7a698's nix/churn-r9-x64.sh).
-#
-# The same composed pipeline as nix/gates/smoke-r9-x64.sh re-keyed
-# onto the CHURN venue — NET-FREE by design (no doctor preflight, no
-# netdev emitter, no host peer: the churn load touches no net device).
-# The pipeline, each step loud on failure:
-#
-#   0. the contract: R9_KERNEL_X64_PKG + R9_ISO_BUILDER (the 14-07
-#      contract) + r9's assembler supply + accel selection (no silent
-#      downgrade, the Phase-13 discipline).  The kernel package is the
-#      q35churnshell build: the composed venue's kernel carries the
-#      per-exit churngate heap marker through the same dev_churn cfg
-#      gate as the r9-side tier (the bounded-memory mechanism this
-#      gate's window post-pass consumes).
-#   1. the image — `cargo xtask image --arch x86-64 --image churn` from
-#      the r9 checkout replaces Harvey's in-checkout stage-build +
-#      subset-build + mkimage pair.  The image engine stages from the
-#      committed fixture root and writes target/images/x86_64/churn.paq.
-#      Nothing is written outside the checkout (HARN-02).
-#   2. compose — r9's exported iso-builder (R9_ISO_BUILDER: ONE
-#      reproducibility implementation) builds the ISO from the pinned
-#      kernel-x64 + the churn bake as /boot/bootfs.paq.
-#   3. the gate — gates/x86_64/churn-r9.expect spawns qemu with the
-#      composed ISO on -cdrom (q35, net-free), drives `rc
-#      /lib/churn-cats.rc' (the /bin/cat x 1400 fork+exec churn at the
-#      #44 repro shape), asserts every fixture marker, the exact-count
-#      contract (one CATS-DONE 1400), zero churn: FAIL, and the
-#      bounded-memory window (the per-exit heap markers between BEFORE
-#      and AFTER, the delta over the window's exit count against the
-#      committed bound), and fails wedge-stalls LOUD with the capture
-#      tail.
+# Run the amd64 churn image without a network peer. The q35churnshell kernel emits
+# per-exit heap samples for the driver's growth check.
 #
 # Env contract (the flake app apps.x86_64-linux.boot-r9-churn-x64
 # exports the package paths; a standalone run needs the same values):

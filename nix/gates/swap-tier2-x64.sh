@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# nix/gates/swap-tier2-x64.sh — the x86_64 authenticated Tier-2 swap gate
-# (Phase 17, MEM-21/MEM-25).
+# Exercise authenticated tier-2 swap on x86_64.
 #
 # Boots q35 at `-smp 2` with `palloc_max_frames=4096 zram=8M`, attaches a
 # 128 MiB raw virtio-blk disk, and drives `/bin/swapstress tier2` through

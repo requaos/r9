@@ -1,18 +1,7 @@
 #!/usr/bin/env bash
-# nix/gates/sd-r9.sh — the aarch64 virtio-blk persistence gate (Phase 13,
-# plan 13-01, STOR-14): the x86_64 gate's (nix/gates/sd-r9-x64.sh) shape
-# on qemu's virt machine, over the real Harvey aarch64 boot chain.
-#
-# Boots the virt machine at `-smp 2` TWICE over one pair of 64 MiB disk
-# images — the first disk the transitional virtio-blk-pci (1af4:1001),
-# the second the modern-only (1af4:1042) — with QEMU killed outright
-# after each boot, and drives the boot chain's own rc shell through
-# gates/aarch64/sd-r9.expect.  (The r9 std is not built for aarch64
-# before plan 09-14, so the guest's legs are Plan 9's own tools — bind,
-# ls, cat, echo, dd, md5sum — and the host's model and its byte-for-byte
-# comparison are the x86_64 gate's.)  After each boot the driver builds
-# its own model of each disk and compares: a write the guest saw complete
-# is on the disk, and a boot that writes nothing changes nothing.
+# Boot arm64 virt twice with the same transitional and modern virtio-blk disks. Compare
+# each disk with the host model after killing QEMU: completed writes must persist and a
+# read-only boot must leave the bytes intact.
 #
 # The run directory (the two images, their models and the patched dtb) is
 # kept when the gate fails and removed when it passes; the two captures

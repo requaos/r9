@@ -1,5 +1,4 @@
-//! Phase M.8 end-to-end host integration and verification suite for
-//! ADR-008 Rev 2 live migration.
+//! Host integration tests for ADR-008 Rev 2 live migration.
 //!
 //! The library is the deterministic Tier-0 harness that the four integration
 //! suites in `tests/` drive:

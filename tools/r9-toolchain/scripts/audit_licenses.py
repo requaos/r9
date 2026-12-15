@@ -936,8 +936,8 @@ def audit(markdown: str, packages: list[Package], lockfiles: list[Path], manifes
                 assert primary is not None
                 if "```text" not in section:
                     findings.append(f"{package.key}: Apache entry does not reproduce a licence text")
-                # 13-05's structured-zstd record is preserved verbatim; its LICENSE
-                # text is there but its sha256 is not part of the original entry.
+                # Preserve the original structured-zstd record: it includes LICENSE text
+                # but no digest.
                 if package.key != "structured-zstd@0.4.4" and primary.sha256 not in section:
                     findings.append(
                         f"{package.key}: Apache entry does not record {primary.name}'s sha256"

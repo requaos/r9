@@ -1,4 +1,4 @@
-//! Tier-0 negative and failure-injection guarantees for Phase M.8.
+//! Tier-0 migration failure and rollback checks.
 //!
 //! * `factotum` (`PROC_SEC_PRIVATE | PROC_SEC_NOSWAP`) is refused fail-closed
 //!   at preflight, at the `port::proc_mig` encoders and by `migctl drain`.

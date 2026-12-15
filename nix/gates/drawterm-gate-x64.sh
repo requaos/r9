@@ -1,36 +1,7 @@
 #!/usr/bin/env bash
-# nix/gates/drawterm-gate-x64.sh — the drawterm gate as an r9 flake app
-# (plan 01-18, D-07/D-09/D-16, HARN-01/HARN-02/HARN-08).
-#
-# Moved from Harvey bd7a698's nix/drawterm-gate-x64.sh and rewired onto
-# r9's own supply:
-#
-#   1. the image — `cargo xtask image --arch x86-64 --image cpu` from the
-#      r9 checkout replaces Harvey's in-checkout userland build and bake.
-#      The image engine stages from the committed fixture root, runs
-#      the per-bake p9sk1 authdomain, and writes
-#      target/images/x86_64/cpu.paq plus the 0600
-#      target/images/x86_64/cpu.creds.  Nothing is written outside the
-#      checkout (HARN-02).
-#   2. the creds — cpu.creds is parsed LOUDLY (user= then password=,
-#      CR/LF stripped, non-empty or an error NAMING THE PATH) before any
-#      compose or spawn.  The password is written to a 0600 file under
-#      R9_GATE_OUT and only that path is exported (R9_DEMO_PWFILE,
-#      T-01-58); the value is never argv, never an exported variable, and
-#      the EXIT trap removes the file.
-#   3. compose — r9's iso-builder with the cpu append
-#      (`init=/amd64/init -c`) over the kernel package and cpu.paq as
-#      /boot/bootfs.paq.
-#   4. the gate — gates/x86_64/drawterm-gate.expect under GATE_MODE
-#      (session is this app's default and keeps the Harvey-hosted
-#      assertions; rio/control-noG/force-no-rio are the quick gate's
-#      legs, driven by `cargo xtask gate`).
-#
-# Venue (D-13/D-14): the REQUIRED green witness is LOCAL KVM, green
-# twice; the Mac can only statically check.  The accel discipline is the
-# auth driver's verbatim (flag > env > default; NO silent downgrade — a
-# KVM-less venue fails loudly unless TCG was selected explicitly via
-# R9_ACCEL=tcg).  R9_CPU defaults to host under kvm, qemu64 under tcg.
+# Boot the CPU image with slirp and run the selected drawterm session check. Pass the
+# driver a private password file path rather than the password on argv or in the
+# environment.
 #
 # Env contract (the flake app apps.x86_64-linux.drawterm-gate-x64 exports
 # the package paths; a standalone run needs the same values):
@@ -43,7 +14,7 @@
 #                       ONLY from its output).
 #   R9_AUTHDOMAIN_GEN   REQUIRED — the host p9sk1 domain generator (the
 #                       image's per-bake authdomain).
-#   DRAWTERM_BIN        REQUIRED — Harvey's drawterm package binary.
+#   DRAWTERM_BIN        Required drawterm executable from nixpkgs.
 #   R9_GATE_OUT         output dir (default target/gates/drawterm-gate-x64).
 #   R9_ACCEL            kvm (default) | tcg — no auto, no silent downgrade.
 #   R9_CPU              override the cpu model.
@@ -53,11 +24,7 @@
 #   KERNDATE            bake-time timestamp override; the wall clock
 #                       otherwise.
 #
-# Hygiene: every output lands under R9_GATE_OUT or the run scratch dir;
-# the driver kills and reaps qemu/drawterm/Xvfb by recorded pid on every
-# exit path and sweeps this run's identity; the argv0 tag is an extra key,
-# never the only one.  The r9x64dtgate- prefix is this gate's OWN (the
-# sibling-gate no-cross-kill rule).
+# Keep cleanup scoped to the driver's recorded processes and this run's tags.
 #
 # usage: nix run .#drawterm-gate-x64   (from the r9 repo root)
 
@@ -172,7 +139,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# --- step 1: the cpu image (r9's assembler replaces Harvey's bake) -----
+# Assemble the CPU image.
 
 echo "== step 1/4: assembling image cpu (cargo xtask image --arch x86-64 --image cpu)"
 ( cd "$R9_ROOT" && cargo xtask image --arch x86-64 --image cpu ) \

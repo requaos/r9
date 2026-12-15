@@ -1,64 +1,8 @@
 #!/usr/bin/env bash
-# nix/gates/stress-r9-net-x64.sh — the CR-07 reduced-stress gate as an
-# r9 flake app (plan 01-24, D-07/D-09/D-16/D-19, HARN-08; moved from
-# Harvey bd7a698's nix/stress-r9-net-x64.sh and rewired onto r9's own
-# supply, the 01-18/01-23 pattern): soak-r9-net-x64.sh's composed
-# pipeline re-keyed onto the 16-08 deferred record's REDUCED stress
-# shape (rounds=1/burstn=8, burst depth 512 — the #66 class fired
-# 1-in-5 on the full soak, ~2 burst rounds in; the reduced run puts the
-# exposure window at the top of every run) with the #66 toolkit's
-# capture: qemu runs with `-d int,guest_errors -D <per-run-file>'
-# (pure HOST-side logging — no guest-visible byte changes; a
-# debugcon-instrumented kernel is disqualified as evidence, and this
-# gate never boots one).
-#
-# VENUE (the 17-07 venue rule): tap is the preferred venue — #66's
-# own, doctor-gated FIRST (any FAIL aborts here with the remediation
-# blocks inline, BEFORE any assembly or boot).  --net=slirp is the
-# explicitly-labeled RACE-STRESS fallback (the fixture prints the
-# RACE-STRESS label on the wire; the driver asserts it; never an
-# L2-truth claim — unlike the soak gate, whose verdict leg refuses
-# slirp outright, the STRESS verdict is race evidence, venue-honest
-# about what it is NOT).
-#
-# The pipeline, each step loud on failure:
-#
-#   0a. net-mode parse (--net=tap default | --net=slirp; the tap
-#       venue is linux-only, vmnet never — the boot script's venue
-#       table).
-#   0b. the flake contract: R9_KERNEL_X64_PKG + R9_ISO_BUILDER +
-#       R9_NETDEV_EMITTER/R9_NET_DOCTOR + HOST_ECHO_X64 + accel
-#       selection (no silent downgrade, the Phase-13 discipline).
-#   0c. DOCTOR PREFLIGHT (tap mode only): "$R9_NET_DOCTOR" --mode
-#       tap; any FAIL aborts with the remediation inline (the
-#       operator remediates or reruns with --net=slirp — the labeled
-#       fallback — never a silent downgrade).
-#   0d. the seam parse (tap_gwv4/blastport; the slirp peer binds the
-#       host loopback — slirp's 10.0.2.2 maps there by construction).
-#       HARVEY_NETADDR_SEAM names the seam file in r9's fixture root
-#       (D-19).
-#   0e. the emitter argv: tap carries a pcap capture in the evidence
-#       dir; slirp is capture-free (the RACE-STRESS label makes no
-#       L2 claim, so there is no pcap evidence to retain).
-#   0f. the host echo peer (a background CHILD of this script, died
-#       by the EXIT trap): tap binds the seam's bridge address,
-#       slirp binds 127.0.0.1 (the guest's 10.0.2.2 dial lands
-#       there).
-#   1. the net image — `cargo xtask image --arch x86-64 --image net`
-#      from the r9 checkout replaces Harvey's in-checkout build +
-#      bake; netstress.rc rides the tree's root-tree skeleton.  The
-#      engine writes target/images/x86_64/net.paq.  R9_SKIP_BUILD is
-#      deleted (the assembler's staleness check is the only cache).
-#   2. compose — r9's exported iso-builder: the pinned kernel-x64 +
-#      the net bake as /boot/bootfs.paq.
-#   3. the gate — gates/x86_64/stress-r9.expect spawns qemu with the
-#      wrapper's -d int,guest_errors -D tokens (R9_QEMU, split by the
-#      driver), drives `rc /lib/netstress.rc <venue> 1 8 512', the
-#      venue label, the burst barrier, the tcpblast: done COUNT
-#      (exactly 9), zero FAIL, and the #66 RESET signature as a
-#      FAST-FAIL arm (boot-chain reappearance post-prompt names the
-#      triple-fault class immediately; the -D file holds the
-#      exception cascade).
+# Run the reduced network stress case with QEMU exception logging. Tap is the default and
+# requires preflight. The explicit slirp fallback tests race behavior only. The guest
+# drives one baseline round and eight concurrent bursts; a new boot banner after the
+# prompt indicates a reset.
 #
 # Env contract:
 #   R9_ROOT            the r9 checkout root (default $PWD).
@@ -81,20 +25,9 @@
 #                      downgrade.
 #   R9_CPU             override the cpu model (default: host under kvm,
 #                      qemu64 under tcg).
-#   KERNDATE           bake-time timestamp override; the wall clock
-#                      otherwise (the tree is a store path with no
-#                      .git).
+#   KERNDATE           Timestamp override; defaults to the current epoch time.
 #
-# Hygiene: the capture + the -D cascade file are rm -f'd fresh before
-# launch; the expect driver kills qemu's process group on every exit
-# path; THIS script's EXIT trap sweeps any qemu survivor via a
-# bracket-fixed pkill keyed on this run's unique R9_RUN_TAG AND kills
-# the peer child.  The tag's r9x64stress- prefix differs from the
-# sibling gates' tags so the sweeps never cross-kill.  The evidence
-# scratch (pcap on tap + the peer's log + the qemu -D cascade) is
-# RETAINED past the run — it is this run's capture evidence.  Every
-# output lives under R9_GATE_OUT or the run scratch dir; nothing is
-# written under the fixture root (T-01-78).
+# Start each run with fresh serial and QEMU debug logs.
 #
 # Wrapper provides (the flake app's runtimeInputs): the Rust toolchain
 # (cargo xtask image), qemu, expect, procps (the survivor sweep) and
@@ -307,7 +240,7 @@ echo "== host echo peer up: pid $PEER_PID at $PEER_ADDR:$BLASTPORT (dies with th
 
 export KERNDATE="${KERNDATE:-$(date +%s)}"
 
-# --- step 1: the net image (r9's assembler replaces Harvey's bake) ------
+# Assemble the net image.
 
 echo "== step 1/3: assembling image net (cargo xtask image --arch x86-64 --image net)"
 ( cd "$R9_ROOT" && cargo xtask image --arch x86-64 --image net ) \
@@ -328,22 +261,13 @@ R9_ISO="$TMPD/boot.iso"
 
 R9_STRESS_LOG="${R9_STRESS_LOG:-$R9_GATE_OUT/stress-r9.log}"
 
-# THE #66 CAPTURE (the 16-08 toolkit): -d int,guest_errors with the
-# cascade in a per-run -D file — pure host-side logging; the guest
-# sees nothing (the observer-effect lesson honored: no guest-visible
-# instrumentation anywhere on this path).  The driver splits R9_QEMU
-# into tokens (its own contract).  R9_QEMU_APPEND is the diagnosis
-# hatch (17-07 Task 1's root-cause loop): extra HOST-side -d flags
-# (e.g. cpu_reset for the reset event's own record) appended to the
-# committed set — same doctrine, escalated capture, still zero
-# guest-visible change.
+# Capture exceptions on the host to avoid changing guest timing with kernel
+# instrumentation. R9_QEMU_APPEND can add diagnostic flags.
 export R9_QEMU="qemu-system-x86_64 -d int,guest_errors -D $QEMU_DBG${R9_QEMU_APPEND:+ $R9_QEMU_APPEND}"
 export R9_STRESS_VENUE="$NET_MODE"
 export R9_ISO R9_STRESS_LOG
-# R9_MACHINE default q35; the diagnosis hatch (17-07 Task 1): an
-# explicit R9_MACHINE override rides through (e.g. `q35,kernel-irqchip=off'
-# — userspace-APIC delivery makes exception injection visible to -d int
-# while keeping KVM pacing; still zero guest-visible kernel change).
+# Override the machine options to inspect interrupt delivery, for example with
+# q35,kernel-irqchip=off.
 export R9_MACHINE="${R9_MACHINE:-q35}" R9_CPU R9_ACCEL
 
 # fresh capture + fresh cascade per run BEFORE launch (stale files

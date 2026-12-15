@@ -1,18 +1,7 @@
 #!/usr/bin/env bash
-# nix/gates/boot-r9-desktop.sh — the interactive aarch64 GPU/audio desktop
-# boot (release kernel + the Harvey-free arm64 desktop image).
-#
-#   1. the image — `cargo xtask image --arch aarch64 --image desktop` bakes
-#      target/images/aarch64/desktop.paq from the pure-Rust manifest: the
-#      boot chain, the shell/net/factotum tools, rio/acme/guitools and the
-#      18-game suite.  No Harvey tree is read.
-#   2. DTB patch — a throwaway copy of the package's virt-gicv3.dtb gets
-#      /chosen linux,initrd-start/-end as two 32-bit BE cells, high word
-#      first (mirrors r9's xtask/src/config.rs prepare_initrd_dtb).
-#   3. launch — the release kernel under HVF (TCG fallback) with a 2D
-#      virtio-gpu-pci on the Cocoa display and a VirtIO-Sound card on
-#      CoreAudio.  GUI runs put the serial VC and graphical console in
-#      Cocoa; headless/debug runs keep serial stdio.
+# Boot the arm64 desktop image with the release GPU/audio kernel. Patch a copy of the
+# GICv3 DTB with the initrd bounds, resolution and login options. Graphical runs attach
+# the keyboard and tablet; headless runs keep the serial console on stdio.
 #
 # Env contract:
 #   R9_KERNEL_PKG  REQUIRED — the r9 kernel-virt-desktop-release store path

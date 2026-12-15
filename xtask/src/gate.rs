@@ -1,36 +1,10 @@
-//! `cargo xtask gate` — the golden-invariant gate (plan 01-18, D-11/D-12/
-//! D-13/D-14, HARN-01/HARN-02).
-//!
-//! The quick tier (the per-commit gate, D-12) is x86-64 only and does this
-//! in order:
-//!
-//! 1. resolve the read-only amd64 Harvey tree and record its identity (a
-//!    store path, or a content digest for a non-store override);
-//! 2. assemble `image:cpu` through the checked image engine (its two-way
-//!    drift checks run; nothing is written into the tree);
-//! 3. build the kernel with `--config q35cpu` through `BuildStep`, and
-//!    compose the ISO with the module and append the profile names (the
-//!    same `build_x86_64_iso` path the q35 qemu steps use);
-//! 4. run `expect gates/x86_64/drawterm-gate.expect` twice — `GATE_MODE=rio`
-//!    then `GATE_MODE=control-noG` — or once with `force-no-rio` for the
-//!    failing direction.  The env contract is the moved driver's: the
-//!    composed ISO, the q35cpu netdev argv from the ONE shared builder,
-//!    `DRAWTERM_BIN` from PATH, the creds user, and a 0600 password file
-//!    (T-01-58 — the value never rides argv or the environment);
-//! 5. prove the tree is unmodified (`nix store verify --no-trust` for a
-//!    store path, a recomputed digest otherwise), failing with
-//!    `GATE-FAIL harvey-tree-modified`;
-//! 6. print `GATE PASS quick x86_64 run=<id>`.
-//!
-//! The full tier (D-14, phase boundaries and pin bumps) checks every moved
-//! gate app exists (`nix eval .#apps.<system>.<name>.program`), runs each
-//! with `nix run .#<name>`, records PASS/FAIL in
-//! `target/gate/<run-id>/full.tsv`, and fails if any app failed.
-//!
-//! Venue discipline (D-13): the quick gate refuses a non-Linux host or a
-//! missing grub-mkrescue with `GATE-VENUE` naming the Linux devshell, and a
-//! KVM run without a writable `/dev/kvm` with `GATE-VENUE kvm-unavailable`.
-//! No path returns TCG unless TCG was asked for.
+//! `cargo xtask gate` runs the quick x86_64 drawterm check or the full flake app suite.
+//! The quick gate assembles the CPU image, builds q35cpu and compares the rio and control
+//! sessions. It verifies `sys/bootstrap` against its initial digest or Nix store
+//! identity. The driver receives a private password file path, never the value in argv or
+//! the environment.
+//! The full gate records app results under `target/gate/<run-id>/`. KVM requires writable
+//! `/dev/kvm`; TCG must be selected explicitly.
 
 use std::{
     env, fs,
@@ -47,9 +21,7 @@ use crate::{
 };
 use xtask::config::netdev_args;
 
-/// The driven apps of the full tier (D-14), per architecture.  The names
-/// are the flake app attr names the moved gates carry (Harvey's app
-/// spellings, kept so CI and the docs read the same commands).
+/// Flake app names for the full x86_64 gate.
 pub const FULL_APPS_X86_64: &[&str] = &[
     "drawterm-gate-x64",
     "boot-r9-x64",
@@ -59,9 +31,6 @@ pub const FULL_APPS_X86_64: &[&str] = &[
     "boot-r9-services-x64",
     "boot-r9-churn-x64",
     "boot-r9-auth-x64",
-    // 05-21 (SMP-08/SMP-09/MEM-15): the two-CPU stress and small-memory
-    // pressure gates, wired into the full tier so `cargo xtask gate --full`
-    // and CI invoke them uniformly on x86_64.
     "boot-r9-smp-stress-x64",
     "boot-r9-mem-pressure-x64",
 ];
@@ -71,23 +40,12 @@ pub const FULL_APPS_AARCH64: &[&str] = &[
     "boot-r9-net-smoke",
     "boot-r9-tier1",
     "boot-r9-cpu",
-    // 05-21 (SMP-08/SMP-09/MEM-15): the two-CPU stress and small-memory
-    // pressure gates, wired into the full tier so `cargo xtask gate --full`
-    // and CI invoke them uniformly on aarch64.
     "boot-r9-smp-stress",
     "boot-r9-mem-pressure",
 ];
 
-/// Each moved gate app's ACTUAL `R9_GATE_OUT` directory (the default its
-/// `nix/gates/<dir>.sh` names), per architecture.  The flake app attr
-/// name and the output directory are NOT the same for six of the eight
-/// x86_64 apps: `boot-r9-smoke-x64` writes `smoke-r9-x64`, and so on.
-/// Stop C's full runner copied the attr name and produced six empty
-/// captures and six `-1` equivalence rows (01-34).
-/// `full_tier_output_dirs_match_the_scripts` pins every entry to its
-/// script's `R9_GATE_OUT` default AND to run-witness.sh's
-/// `FULL_APP_OUT_DIRS` copy, so a future rename cannot silently recreate
-/// the empty captures.
+/// Map flake attributes to the scripts' `R9_GATE_OUT` defaults. Using the attribute as a
+/// directory can silently yield an empty capture.
 pub const FULL_APP_OUT_DIRS_X86_64: &[(&str, &str)] = &[
     ("drawterm-gate-x64", "drawterm-gate-x64"),
     ("boot-r9-x64", "boot-r9-x64"),
@@ -449,7 +407,7 @@ impl GateStep {
         let iso = workspace().join(&iso_rel);
         println!("gate: iso {} ", iso.display());
 
-        // 4. the creds: 0600 file path only (T-01-58).
+        // Pass only the path of the mode-0600 file to the driver.
         let creds_path = workspace().join("target/images/x86_64/cpu.creds");
         let (user, password) = read_creds(&creds_path)?;
         let pwfile = gate_dir.join("dt-password");
@@ -581,10 +539,7 @@ impl GateStep {
         Ok((false, driver_marker(&output)))
     }
 
-    /// 06-08 (DIST-15 Part B): the certified two-guest venues.  `vmnet`
-    /// is the owner's socket_vmnet bridge (Mac only); `stream` is QEMU's
-    /// point-to-point Unix-socket L2 link (no daemon/root, the CI leg).
-    /// Neither belongs to the Linux full tier.
+    /// The stream link uses a point-to-point Unix socket; socket_vmnet requires macOS.
     fn run_mesh(
         self,
         venue: &str,
@@ -958,12 +913,8 @@ mod tests {
         assert!(full_apps(Arch::Riscv64).is_empty());
     }
 
-    /// 01-34: the short-name map is the fix for stop C's six empty
-    /// captures.  Pin it three ways so a rename cannot silently recreate
-    /// them: every full-tier app has exactly one entry, every entry's
-    /// directory is the `R9_GATE_OUT` default its gate script names, and
-    /// run-witness.sh's `FULL_APP_OUT_DIRS` copy is byte-for-byte the
-    /// same list (the shell cannot import the Rust const).
+    /// Keep the full app list, each script's output directory and the witness map in
+    /// sync.
     #[test]
     fn full_tier_output_dirs_match_the_scripts_and_witness_map() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1081,14 +1032,7 @@ mod tests {
         );
     }
 
-    /// The moved driver's fast-fail block registers against the qemu
-    /// spawn id AFTER the qemu `spawn` (01-33).  Stop B's failure was
-    /// `can't read "spawn_id": no such variable`: the block sat before
-    /// the spawn, so every gate/gate-neg/probe/flipback leg died with a
-    /// Tcl error before its real assertion.  The guard is static by
-    /// construction — the committed driver IS the literal the gate runs,
-    /// and `include_str!` keeps the check tied to it (no fixture copy to
-    /// drift).
+    /// Expect cannot attach its failure handler to `spawn_id` until QEMU has spawned.
     #[test]
     fn driver_fast_fail_registers_after_the_qemu_spawn() {
         const DRIVER: &str = include_str!("../../gates/x86_64/drawterm-gate.expect");
@@ -1110,17 +1054,8 @@ mod tests {
         );
     }
 
-    /// The driver's match buffer is set as the DEFAULT (`match_max -d`),
-    /// before its spawns.  Without `-d` a size set before a spawn reaches
-    /// no spawn (expect 5.45) and each keeps the 2000 default — a window
-    /// of 6001 chars whose oldest third is dropped once it is two thirds
-    /// full.  The fast-fail `expect_before` makes the drawterm-side
-    /// `expect`s read qemu's stream too, and under TCG on a starved
-    /// runner the kernel's `sched: switch` lines slid rc's serial prompt
-    /// out of that window: `GATE-FAIL no-session` with the prompt in the
-    /// stage's own capture (CI's quick gate, 2026-12-06; red here with
-    /// the gate pinned to one core, two runs of three).  Static, like the
-    /// guard above: the committed driver is the literal the gate runs.
+    /// Set the default before spawning. Otherwise scheduler output can push the rc prompt
+    /// out of Expect's small match window under TCG.
     #[test]
     fn driver_sets_its_match_buffer_as_the_default() {
         const DRIVER: &str = include_str!("../../gates/x86_64/drawterm-gate.expect");
@@ -1223,16 +1158,8 @@ mod tests {
         );
     }
 
-    /// Every driver sets its match buffer where it reaches a spawn.  A
-    /// bare `match_max` set before the first spawn reaches none (expect
-    /// 5.45.4: the spawn starts at the 2000 default — measured
-    /// 2026-11-28, and again 2026-12-06: `spawn cat` reporting 2000,
-    /// 65536 with `-d`, 65536 set after it), so a line before the first
-    /// spawn sets the default (`-d`) and a bare one follows a spawn.
-    /// Fifteen drivers stood on the wrong side of that rule until
-    /// 2026-12-06 — the buffer each named never reached a spawn, and none
-    /// had gone red on it: every `expect` met its pattern inside the
-    /// default window.  Static, like the guard above.
+    /// Before the first spawn, only `match_max -d` affects future children. A bare
+    /// `match_max` needs an existing spawn.
     #[test]
     fn every_driver_sets_its_match_buffer_where_it_reaches_a_spawn() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../gates");

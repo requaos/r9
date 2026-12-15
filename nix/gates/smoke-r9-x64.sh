@@ -1,41 +1,7 @@
 #!/usr/bin/env bash
-# nix/gates/smoke-r9-x64.sh — the COMPOSED smoke gate as an r9 flake app
-# (plan 01-23, D-07/D-09/D-16/D-19, HARN-08; moved from Harvey bd7a698's
-# nix/smoke-r9-x64.sh).
-#
-# The SAME composed pipeline as the x86_64 boot gate (kernel contract →
-# r9's image assembler → r9's iso-builder) but launched under
-# gates/x86_64/smoke-r9.expect, which drives the full command sweep
-# against the serial wire AND the full-system cpu chain in ONE composed
-# gate, and exits 0/1 for CI.
-#
-# Rewired onto r9's own supply (the 01-18/01-21 pattern):
-#
-#   1. the images — `cargo xtask image --arch x86-64 --image chain` and
-#      `--image cpu` from the r9 checkout replace Harvey's in-checkout
-#      stage-build + subset-build + mkimage pair.  The image engine
-#      stages from the read-only amd64 tree, runs the per-bake p9sk1
-#      authdomain for the cpu image, and writes
-#      target/images/x86_64/{chain,cpu}.paq plus cpu.creds.  Nothing is
-#      written into the Harvey tree (HARN-02).
-#   2. compose the CHAIN ISO — r9's exported iso-builder (R9_ISO_BUILDER)
-#      builds the ISO from the pinned kernel-x64 + the chain bake as
-#      /boot/bootfs.paq.
-#   3. compose the CPU ISO — the same iso-builder WITH the bootconf
-#      append (19-01's seam: --append=init=/amd64/init -c) over cpu.paq
-#      as /boot/bootfs.paq.
-#   4. smoke — gates/x86_64/smoke-r9.expect spawns qemu TWICE (one gate,
-#      two legs): the chain leg (the composed chain ISO on -cdrom, q35,
-#      -nographic) asserts banner → paqfs/version → the %  prompt →
-#      echo round-trip → empty-line safety → ls /bin subset → ps →
-#      cat /lib/namespace → DEL safety → exit → init restart → the
-#      whole-capture post-passes; then the CPU-CHAIN leg (the cpu ISO
-#      under the emitter's slirp argv, the D-04 hostfwd pair included)
-#      asserts the §15 boot with the bootconf append, the host-side
-#      hostfwd observation (17010 + 5670), the cpurc ladder in order
-#      through LISTEN-17010 and DONE, zero FAIL, and the
-#      desktop-absent-at-boot proof.  Markers are the ONLY proof — the
-#      supervisor's exit status is never trusted.
+# Exercise terminal and CPU startup with the same packaged kernel. Assemble separate chain
+# and cpu images; only the CPU ISO carries the `init=/amd64/init -c` append. The driver
+# checks each boot's serial markers.
 #
 # Env contract (the flake app apps.x86_64-linux.boot-r9-smoke-x64
 # exports the package paths; a standalone run needs the same values):
@@ -58,12 +24,10 @@
 #                       cpu-chain leg's capture).
 #   R9_SMOKE_DRIVER     default $R9_ROOT/gates/x86_64/smoke-r9.expect.
 #   R9_QEMU             default qemu-system-x86_64.
-#   R9_ACCEL            kvm (default) | tcg — no auto, no silent
-#                       downgrade (the Phase-13 discipline).
+#   R9_ACCEL            kvm (default) or explicit tcg.
 #   R9_CPU              override the cpu model (default: host under kvm,
 #                       qemu64 under tcg).
-#   KERNDATE            bake-time timestamp override; the wall clock
-#                       otherwise (the tree is a store path with no .git).
+#   KERNDATE            Timestamp override; defaults to the current epoch time.
 #
 # Hygiene: BOTH captures are rm -f'd BEFORE launch (a pre-seeded stale
 # log cannot pass — each starts empty and only this run's boot writes
@@ -90,7 +54,7 @@ R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/smoke-r9-x64}"
 
 err() { echo "error: $*" >&2; exit 1; }
 
-# --- step 0: the tree, checkout and driver contract --------------------
+# Check the checkout and driver.
 
 [ -f "$R9_ROOT/Cargo.toml" ] \
 	|| err "R9_ROOT=$R9_ROOT is not an r9 checkout (missing Cargo.toml) — run the app from the r9 repo root"
@@ -122,15 +86,7 @@ fi
 [ -f "$R9_AUTHDOMAIN_GEN" ] && [ -x "$R9_AUTHDOMAIN_GEN" ] \
 	|| err "R9_AUTHDOMAIN_GEN $R9_AUTHDOMAIN_GEN: not an executable file (want <pkg>/bin/authdomain-gen)"
 
-# --- step 0c: the netdev argv — the emitter's slirp tokens ------------
-# The cpu-chain leg's qemu rides the emitter's slirp argv so the D-04
-# hostfwd pair (host 17010 -> guest 17010, host 5670 -> guest 567) is
-# pinned r9 TOML data, never script text (16-06's mechanism, carried):
-# captured ONCE here, before any build spend, so an emitter failure is
-# a named contract error — and exported as R9_NETDEV_ARGV for the
-# expect driver to split.  The CHAIN leg's own spawn keeps its
-# hostfwd-free netdev shape (untouched — its nic-bind stage wants the
-# NIC, not the pair).
+# Get the slirp forwarding rules from the same emitter as the interactive boot.
 
 NETDEV_ARGV=$("$R9_NETDEV_EMITTER" --mode slirp) \
 	|| err "the netdev emitter failed for mode slirp (its diagnostics are above; the argv comes only from the pinned r9 TOML — D-05)"

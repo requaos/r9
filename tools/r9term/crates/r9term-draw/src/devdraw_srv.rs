@@ -242,7 +242,7 @@ impl DevDrawServer {
         Self { images: HashMap::new(), next_id: 1, dirty: Vec::new(), porter_duff: 11 }
     }
 
-    /// Interpet one wire packet.
+    /// Interpret one wire packet.
     pub fn apply(&mut self, packet: &[u8]) -> Result<(), DrawError> {
         let Some(&op) = packet.first() else { return Err(DrawError::Truncated) };
         match op {
@@ -335,6 +335,7 @@ impl DevDrawServer {
         let clipr = rect_at(packet, 35)?;
         let color = u32::from_le_bytes(packet[47..51].try_into().expect("4"));
         let (format, order) = PixelFormat::from_wire_chan(chan);
+        // The side limits keep DrawImage::new's i32 area in range; the byte cap uses storage bpp.
         if rect.is_empty() || rect.dx() > 16_384 || rect.dy() > 16_384 {
             return Err(DrawError::BadRect);
         }

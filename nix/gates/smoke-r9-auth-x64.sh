@@ -1,60 +1,7 @@
 #!/usr/bin/env bash
-# nix/gates/smoke-r9-auth-x64.sh — the composed AUTH gate as an r9
-# flake app (plan 01-31, D-07/D-16/D-19, HARN-08; moved from Harvey
-# bd7a698's nix/smoke-r9-auth-x64.sh and rewired onto r9's own supply,
-# the 01-18/01-23/01-24 pattern).
-#
-# The SAME composed pipeline as the x86_64 net smoke gate (kernel
-# contract → r9's image assembler → r9's iso-builder) but the assembled
-# image is the AUTH payload (r9's xtask/manifests/amd64/auth.toml: the
-# chain tree + the auth suite + the bake-time p9sk1 domain from
-# authdomain-gen, with the D-02 pairing assert over the staged copies)
-# and the launch runs under gates/x86_64/smoke-r9-auth.expect, which
-# boots the image to the auth bring-up sweep (auth-termrc →
-# `rc /lib/auth-sweep.rc r9', no typed legs) and asserts: the D-02 boot
-# pairing banner with the DEMO label, keyfs's NON-interactive start
-# (`N keys read', the nvram= env path), the sweep's AUTH-OK verdicts +
-# AUTH-DONE, the never-appears post-pass for the exact getpass string,
-# and zero AUTH-FAIL — and exits 0/1 for CI.  smoke-r9-net-x64's
-# behavior is untouched (app-per-gate, one-image-per-gate — 14-06).
-#
-# Rewired onto r9's own supply:
-#
-#   1. the image — `cargo xtask image --arch x86-64 --image auth` from
-#      the r9 checkout replaces Harvey's in-checkout stage-build +
-#      subset-build + mkimage trio.  The image engine stages from the
-#      committed fixture root, runs the per-bake p9sk1 authdomain, and
-#      writes target/images/x86_64/auth.paq plus the 0600
-#      target/images/x86_64/auth.creds.  Nothing is written outside the
-#      checkout (HARN-02); the R9_SKIP_BUILD iteration hatch is
-#      deleted (the assembler's own staleness check is the only cache).
-#      Harvey's script booted only the auth contract, so only
-#      `--image auth` is assembled — `--image substrate` is NOT
-#      assembled (no boot here consumes it).
-#   2. the creds — auth.creds is parsed LOUDLY (user= then password=,
-#      CR/LF stripped, non-empty or an error NAMING THE PATH) before
-#      any compose or spawn.  Harvey's step 2b exported the password
-#      VALUE as R9_DEMO_PW (T-01-77); here the password is written to a
-#      0600 file under R9_GATE_OUT and only that PATH is exported as
-#      R9_DEMO_PWFILE (the name plan 01-18 uses).  The value is never
-#      argv, never an exported variable, and the EXIT trap removes the
-#      file.  This script never prints the password.
-#   3. compose — r9's exported iso-builder (R9_ISO_BUILDER: ONE
-#      reproducibility implementation) builds the ISO from the pinned
-#      kernel-x64 + auth.paq as /boot/bootfs.paq.
-#   4. the gate — gates/x86_64/smoke-r9-auth.expect spawns qemu with
-#      the composed ISO on -cdrom (q35, -nographic, the emitter's
-#      slirp argv).  Markers are the ONLY proof — the supervisor's exit
-#      status is never trusted.
-#
-# VENUE + NETDEV (16-06's mechanism, carried): the venue stays FIXED
-# slirp — hermetic, unprivileged, CI-able — and the qemu netdev+device
-# argv flows from the SAME pinned TOML data the boot app consumes
-# (R9_NETDEV_EMITTER captured once below, exported as R9_NETDEV_ARGV
-# for the expect driver to split) with the D-04 hostfwd pair included:
-# host 5670 -> guest 567 (the authsrv listener's Phase-19 drawterm
-# entry — the gate observes the host-side listener while the guest
-# boots, 16-D-04 landing on a real listener day one, D-09).
+# Boot the amd64 auth image with a freshly generated domain. The driver checks the pairing
+# banner and noninteractive authentication sweep over serial. Pass the demo password by
+# private file path and remove that temporary file at exit.
 #
 # Env contract (the flake app apps.x86_64-linux.boot-r9-auth-x64
 # exports the package paths; a standalone run needs the same values):
@@ -71,25 +18,13 @@
 #   R9_AUTH_LOG         default $R9_GATE_OUT/smoke-r9-auth.log.
 #   R9_AUTH_DRIVER      default $R9_ROOT/gates/x86_64/smoke-r9-auth.expect.
 #   R9_QEMU             default qemu-system-x86_64.
-#   R9_ACCEL            kvm (default) | tcg — no auto, no silent
-#                       downgrade (the Phase-13 discipline).
+#   R9_ACCEL            kvm (default) or explicit tcg.
 #   R9_CPU              override the cpu model (default: host under kvm,
 #                       qemu64 under tcg).
 #   KERNDATE            bake-time timestamp override; the wall clock
 #                       otherwise.
 #
-# Hygiene: the capture is rm -f'd BEFORE launch (a pre-seeded stale log
-# cannot pass — it starts empty and only this run's boot writes it);
-# the expect driver kills qemu's process group on every exit path;
-# THIS script's EXIT trap sweeps any survivor via a bracket-fixed pkill
-# keyed on this run's unique R9_RUN_TAG (exported below; the driver
-# adds it to qemu's argv as -name), removes the 0600 password file, and
-# removes the compose scratch — never a kernel-name class, so a foreign
-# r9 qemu (a dev's interactive boot-r9-x64, a parallel CI job, a
-# SIBLING gate) is never matched.  The r9x64auth- prefix differs from
-# the sibling x64 gates' prefixes so the gates' survivor sweeps can
-# never cross-kill.  Every output lives under R9_GATE_OUT; nothing is
-# written outside the checkout (T-01-78).
+# Clear the previous capture and limit cleanup to this run's processes and files.
 #
 # Wrapper provides (the flake app's runtimeInputs):
 # bootR9X64RuntimeInputs — the Rust toolchain (`cargo xtask image`),
@@ -151,7 +86,7 @@ case "$R9_ACCEL" in
 	*) err "R9_ACCEL=$R9_ACCEL: want kvm|tcg" ;;
 esac
 
-# --- step 0c: the netdev argv — the emitter's slirp tokens (16-06) -------
+# Get slirp arguments from the shared network emitter.
 
 # The venue stays FIXED slirp (D-02); the argv flows from the same
 # pinned TOML data the boot app consumes, the D-04 hostfwd pair
@@ -205,7 +140,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# --- step 1: the auth image (r9's assembler replaces Harvey's bake) ----
+# Assemble the auth image.
 
 echo "== step 1/4: assembling image auth (cargo xtask image --arch x86-64 --image auth)"
 ( cd "$R9_ROOT" && cargo xtask image --arch x86-64 --image auth ) \

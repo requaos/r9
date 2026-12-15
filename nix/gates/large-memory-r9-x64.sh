@@ -23,10 +23,7 @@
 # The image is `largemem` (xtask/manifests/amd64/largemem.toml): the
 # mem-pressure image plus awk(1).
 #
-# The guest's backing is chosen per size from what the host has
-# (2026-11-29; until then every size was backed by a sparse file, and CI's
-# 8G leg with the load failed twice on a GitHub runner, 17 and 24 minutes
-# into the leg — an outcome the host's limits decide):
+# Choose the backing for each size from available host memory and disk space:
 #   * plain memory, when the host's available memory holds the whole guest
 #     (2 GiB left for the host): no file, nothing written to disk;
 #   * a sparse file, when it does not but holds what the leg touches — the

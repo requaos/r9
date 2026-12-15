@@ -1,49 +1,10 @@
 #!/usr/bin/env bash
-# nix/gates/net-doctor.sh — THE read-only host-state doctor for the
-# x86_64 net modes (16/HNET-05/D-14; moved from Harvey bd7a698's
-# nix/net-doctor.sh by plan 01-24, D-07/D-09/HARN-08 — the body is
-# byte-identical to that copy): diagnose + print, NEVER fix.  ONE
-# implementation consumed two ways (D-03): this script is wrapped as
-# the net-doctor flake app, and the moved tap-leg gates invoke the same
-# wrapped app via R9_NET_DOCTOR so both front-ends print byte-identical
-# check results.
-#
-# Output vocabulary: one line per check —
-#   net-doctor: PASS|FAIL|WARN|INFO <check-name>: <detail>
-# every FAIL prints an indented remediation block chosen by NixOS
-# presence (/run/current-system — the immutable NixOS marker, not an
-# env var, T-16-07): the declarative snippet first (D-10), the generic
-# imperative commands otherwise.  WARN-class findings NEVER gate the
-# exit code: the root-gated masquerade read degrades to a LOUD WARN
-# carrying the exact sudo command, never a silent pass (OQ-3 adopted,
-# Pitfall 8).  Exit semantics are deterministic for CI: exit 0 iff
-# zero FAILs (the final line then reads "net-doctor: DOCTOR-OK"),
-# else exit 1.
-#
-# READ-ONLY RULE (D-14's hard rule): no code path below mutates any
-# host state — probes and printed remediation ONLY.  Every ip/nft/
-# sysctl/chmod/echo line in a remediation block is TEXT for the human
-# to apply; the doctor never execs it.  Probe output prints on detail
-# lines only, never interpolated into the commands a human copies
-# (T-16-05).
-#
-# The committed check list (D-14) — a host-state class NOT in this
-# list is invisible to the doctor by design; extending it is a new
-# decision, not a silent patch:
-#   slirp: qemu-present, hostfwd-17010-free, hostfwd-5670-free
-#   tap:   bridge-exists, bridge-up, bridge-addr, ip-forward,
-#          masquerade, helper-wrapper, bridge-conf-allow, blastport-free
-#   vmnet: socket-vmnet-info (the darwin manual leg; INFO n/a on linux)
-#
+# Read-only network preflight for the x86_64 boot and tap gates. Print remedies without
+# running them. FAIL affects the verdict; WARN and INFO do not. Use declarative remedies
+# on NixOS and imperative examples elsewhere.
 # Env contract:
 #   HARVEY          optional — the fixture root (default $PWD/xtask/fixtures/root).
-#                   Only TAP mode reads the netaddr seam under it
-#                   (tap_gwv4/blastport — the seam is the single
-#                   address source host-side too, 16-02's keys);
-#                   slirp/vmnet NEVER read the tap_ keys, so a slirp
-#                   preflight is independent of 16-02's landing order.
-#   R9_NET_DOCTOR   not consumed here — 16-04's boot app exports it
-#                   naming this wrapped app (D-03).
+# Only tap checks read tap_gwv4 and blastport from the fixture's netaddr.rc.
 #
 # usage: net-doctor.sh [--mode slirp|tap|vmnet|all]   (default: all)
 
@@ -51,12 +12,7 @@ set -e
 
 err() { echo "error: $*" >&2; exit 1; }
 
-# --- host data: named constants + seam-populated values ----------------
-#
-# BRIDGE is a host OBJECT name, not a venue address — it matches the
-# r9 TOML tap stanza's br=.  The tap subnet/ports come from the
-# netaddr seam (16-02), parsed lazily below; NO address literal lives
-# in this script.
+# The bridge name is a host setting; tap addresses come from the fixture.
 BRIDGE=br0
 # the NixOS setuid helper wrapper: the ONLY working helper path on
 # NixOS — both qemu builds compile their default into the read-only
@@ -254,10 +210,7 @@ check_port_free() {
 }
 
 seam_init() {
-	# the tap checks are meaningless without the seam (16-02's tap_
-	# keys are the doctor's address source) — err loudly, never
-	# silently skip.  Only TAP mode calls this: slirp/vmnet preflights
-	# stay independent of the seam (and of 16-02's landing order).
+	# Load the address fixture only for tap checks.
 	HARVEY="${HARVEY:-$PWD/xtask/fixtures/root}"
 	SEAM_PATH="$HARVEY/build/x86_64/root-tree/lib/netaddr.rc"
 	[ -f "$SEAM_PATH" ] || err "tap mode needs the netaddr seam: $SEAM_PATH missing — run from the r9 repo root or set HARVEY (the tap checks key on its tap_gwv4/blastport)"

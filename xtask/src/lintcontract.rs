@@ -1,36 +1,17 @@
-//! The static lint contract for `crypto/` and `ds/`, checked by `cargo
-//! xtask test` before any cargo leg compiles (Phase 3 CONTEXT D-09, D-10,
-//! D-11, D-16, D-19, D-21; LINT-01, DS-07).
+//! Static source and manifest checks run by `cargo xtask test`.
 //!
 //! The rules are plain text scans of the source tree — no crate, no
 //! compiler, no `syn`:
 //!
-//! - R1 (D-16, DS-07): no file or module declaration under `ds/src` names
-//!   Funnel Hashing, and `ds/src/lib.rs` carries the crate-documentation
-//!   restriction note (`Funnel Hashing`, `scratchpad`).
-//! - R2 (D-10): `crypto/src` holds no `unsafe` token (line comments
-//!   stripped first) and `crypto/src/lib.rs` carries
-//!   `#![forbid(unsafe_code)]`.
-//! - R3 (D-09, D-19): the same token rule for every `.rs` file under `ds/src`
-//!   that is not under `ds/src/tpht/` and is not the one reserved Roaring
-//!   SIMD module `ds/src/setops_simd.rs`; every other module declared in
-//!   `ds/src/lib.rs` carries `#[forbid(unsafe_code)]`, and the `tpht` and
-//!   `setops_simd` lines carry none.
-//! - R4 (D-22, D-25): only `port` may depend on `crypto` or `ds`, in any
-//!   dependency table; the three arch crates (`aarch64`, `x86_64`, `riscv64`)
-//!   may not name either key and reach them through `port`.
-//! - R5 (RESEARCH C3, F3): `rust-toolchain.toml` lists no `miri`
-//!   component, and `.cargo/config.toml` names neither soft-backend cfg.
-//! - R6 (D-11, D-19; Phase 5 CORR-05): `crypto/`, `ds/` and both compiled
-//!   arch crates (`aarch64`, `x86_64`) opt into the workspace lints; `roaring`
-//!   lives only under `ds`'s `[dev-dependencies]` and never in `crypto`.
-//! - R7 (the owner's decision of 2026-11-28): `BoxedStore`, the TPHT's
-//!   heap-backed store, is named outside test code in no kernel crate
-//!   (`port`, `aarch64`, `x86_64`, `riscv64`) and nowhere under `ds/src`
-//!   but its own module, `ds/src/tpht/store.rs`.  A kernel's heap is a
-//!   fixed arena: a table that grows with what a machine caches or a
-//!   process maps takes its words from the frame allocator, and no store
-//!   is ever taken by default.
+//! - R1: keep Funnel Hashing out of `ds` and retain its restriction notice.
+//! - R2: `crypto` forbids unsafe code throughout the crate.
+//! - R3: only `ds/src/tpht/` and the reserved `setops_simd.rs` may use unsafe code in `ds`.
+//! - R4: architecture crates must reach `crypto` and `ds` through `port`.
+//! - R5: keep Miri and soft backend flags out of the shared build configuration.
+//! - R6: require workspace lints for `crypto`, `ds` and the gated architectures; keep
+//!   `roaring` a `ds` dev-dependency.
+//! - R7: kernel tables grow from frames, not the fixed heap. Reserve `BoxedStore` for
+//!   its implementation and tests.
 //!
 //! One failure lists every problem with its file and line, prefixed
 //! `lint-contract:`.  The tests build any forbidden token they write into
@@ -394,7 +375,7 @@ fn check_kernel_dependencies(workspace: &Path, problems: &mut Vec<String>) {
     }
 }
 
-/// R5 (RESEARCH C3, F3): the pinned toolchain lists no `miri` component and
+/// R5: the pinned toolchain lists no `miri` component and
 /// `.cargo/config.toml` names neither soft-backend cfg.
 fn check_toolchain_and_cargo_config(workspace: &Path, problems: &mut Vec<String>) {
     let toolchain = "rust-toolchain.toml";
@@ -448,9 +429,8 @@ fn has_lints_opt_in(text: &str) -> bool {
     false
 }
 
-/// R6 (D-11, D-19; Phase 5 CORR-05): `crypto/`, `ds/` and both compiled arch
-/// crates (`aarch64`, `x86_64`) opt into the workspace lints; `roaring`
-/// lives only under `ds`'s `[dev-dependencies]` and never in `crypto`.
+/// R6: require workspace lints for the gated architecture crates, `crypto` and `ds`. Only
+/// `ds` may use `roaring`, as a dev-dependency.
 fn check_lints_and_roaring(workspace: &Path, problems: &mut Vec<String>) {
     for display in [
         "crypto/Cargo.toml",
@@ -522,14 +502,8 @@ fn line_is_test_only(cfg_test_above: bool, in_test_module: bool) -> bool {
     cfg_test_above || in_test_module
 }
 
-/// R7 (the owner's decision of 2026-11-28): `BoxedStore`, the TPHT's
-/// heap-backed store, is named outside test code in no kernel crate and
-/// nowhere under `ds/src` but its own module.  Test code is the file's
-/// shape: an item with `#[cfg(test)]` on the line above, or anything from
-/// the line that opens a `#[cfg(test)] mod` to the end of the file.
-/// `ds/src/tpht/measure.rs` is allowed throughout:
-/// `ds/src/tpht/mod.rs` declares it under `#[cfg(test)]`, and the rule
-/// checks that it still does.
+/// R7: prevent kernel code from selecting the heap-backed TPHT store. Growing tables must
+/// use frames rather than the fixed kernel heap.
 fn check_boxed_store(workspace: &Path, problems: &mut Vec<String>) {
     const RULE: &str = "the heap-backed store belongs to test code and to its own module, never to a \
                         kernel table or to production code under ds/ (the owner's decision, \
@@ -872,8 +846,7 @@ mod tests {
             }
         }
 
-        // The dev-dependency table is a dependency table too, for an arch
-        // crate just as for `port` under Phase 3's rule (D-22 keeps it so).
+        // Architecture dev-dependencies follow the same rule.
         let dir = fixture("kernel-dep-dev");
         write(
             &dir,
@@ -907,8 +880,7 @@ mod tests {
 
     #[test]
     fn lintcontract_accepts_port_depending_on_crypto_and_ds() {
-        // `port` gains the edge in Phase 4 (D-22, D-25), in every dependency
-        // table: plain, dev and the `[dependencies.<key>]` table form.
+        // `port` may use either crate in each supported dependency table form.
         for dep in ["crypto", "ds"] {
             let dir = fixture(&format!("port-dep-{dep}"));
             write(

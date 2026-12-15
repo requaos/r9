@@ -1,4 +1,4 @@
-//! `retire-check` — the Phase 16 Harvey retirement burn-down scoreboard.
+//! `retire-check` reports the status of the Harvey retirement checks.
 //!
 //! Report mode (the default) always exits 0.  `--strict` gates all five
 //! requirements; `--check retire-0N` gates one or more named requirements.

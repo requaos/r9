@@ -1,21 +1,7 @@
-//! The r9 std overlay (Phase 9, STD-01; the decision: Phase 9's D-01).
-//!
-//! r9's `std` is upstream `std` with a small overlay: thirty-three
-//! exact-string edits to `std`'s files — each a `cfg_select!` arm or one
-//! dependency line selecting an r9 backend, and the last five (plan 09-13)
-//! a join's answer, a path's being absolute and a rendezvous channel's
-//! packet — and the r9 files placed
-//! path-for-path over a copy of the toolchain's `library/` tree
-//! (`sys/src/libstd_r9/overlay/files/`).  cargo's `-Zbuild-std` takes its
-//! sources from one place, the sysroot's `lib/rustlib/src/rust/library`, or
-//! from `__CARGO_TESTS_ONLY_SRC_ROOT`; the overlay is applied to a copy and
-//! that variable names it (`xtask::std_build`).
-//!
-//! Every edit is an exact-string replacement with its anchor counted: a
-//! toolchain that moved under us fails by name, here, instead of
-//! silently dropping an arm and compiling a std without it.  The test
-//! `the_edits_apply_to_the_toolchains_own_sources` runs the edits against
-//! the devshell's own sources, so `cargo xtask test` catches the drift.
+//! Apply the r9 backend files and exact source edits to a private copy of the toolchain's
+//! `library/` tree. `std_build` points Cargo at this copy via
+//! `__CARGO_TESTS_ONLY_SRC_ROOT`. Count each anchor so upstream drift fails the build
+//! rather than silently omitting an edit.
 
 use std::{
     fmt,
@@ -32,23 +18,7 @@ pub struct Edit {
     pub replacement: &'static str,
 }
 
-/// The edits: the nine of plan 09-01, as `09-RESEARCH.md` §1 records them,
-/// the three of plan 09-07 (`std::fs`, and `std::io`'s two dispatches —
-/// two of them in one file, around distinct anchors), and the two of plan
-/// 09-08 (`std::thread`, and the thread-locals' guard — the key arm above
-/// gained its `destroy_tls` with them), the five of plan 09-09 (`std::sync`'s
-/// futex-shaped primitives), the one of plan 09-10 (`std::time`), and the
-/// four of plan 09-11 (`std::process`, `std::io`'s pipes — and `std::env`'s
-/// arm with the module its iterator lives in), and the two of plan 09-12
-/// (`std::net`'s conversations, and the host's name), and the two of plan
-/// 09-19 (`std::os::fd`, upstream's module declared for r9, and
-/// `std::os::r9`, r9's own module declared beside upstream's `os::xous`),
-/// and the five of plan 09-13 (`thread::lifecycle`'s join: a thread that
-/// ended without its last step is answered from the kernel;
-/// `Path::is_absolute`, false on r9 until the std's own suite asked it;
-/// and `sync::mpmc::zero`'s three, a rendezvous channel's packet in the
-/// heap the family shares, where upstream keeps it on the parked side's
-/// stack — one the thread that comes later does not map on r9).
+/// Backend selection and r9-specific changes to upstream std.
 pub const EDITS: &[Edit] = &[
     // dlmalloc is a dependency of std for r9 (the allocator backend uses it).
     Edit {
@@ -92,8 +62,7 @@ pub const EDITS: &[Edit] = &[
         anchor: "        _ => {}\n    }\n}",
         replacement: "        target_os = \"r9\" => {\n            mod racy;\n            mod r9;\n            pub(super) use racy::LazyKey;\n            pub(crate) use r9::{destroy_tls, reset};\n            pub(super) use r9::{Key, get, set};\n            use r9::{create, destroy};\n        }\n        _ => {}\n    }\n}",
     },
-    // The thread-locals' guard (plan 09-08, STD-04): `std` is the only
-    // runtime, so a thread's entry runs the destructors itself.
+    // The thread entry runs TLS destructors because r9 has no separate runtime.
     Edit {
         file: "src/sys/thread_local/mod.rs",
         anchor: "        any(\n            target_os = \"hermit\",\n            target_os = \"xous\",\n        ) => {",
@@ -105,7 +74,7 @@ pub const EDITS: &[Edit] = &[
         anchor: "    _ => {\n        mod unsupported;\n        pub use unsupported::*;\n    }\n}",
         replacement: "    target_os = \"r9\" => {\n        mod r9;\n        pub use r9::*;\n    }\n    _ => {\n        mod unsupported;\n        pub use unsupported::*;\n    }\n}",
     },
-    // The file system (plan 09-07, STD-02).
+    // File system.
     Edit {
         file: "src/sys/fs/mod.rs",
         anchor: "    target_os = \"vexos\" => {\n        mod vexos;\n        use vexos as imp;\n    }\n    _ => {\n        mod unsupported;\n        use unsupported as imp;\n    }\n}",
@@ -125,7 +94,7 @@ pub const EDITS: &[Edit] = &[
         anchor: "        target_os = \"motor\" => {\n            mod motor;\n            pub use motor::*;\n        }\n        _ => {\n            mod unsupported;\n            pub use unsupported::*;\n        }\n    }\n}\n\nmod kernel_copy;",
         replacement: "        target_os = \"motor\" => {\n            mod motor;\n            pub use motor::*;\n        }\n        target_os = \"r9\" => {\n            mod r9;\n            pub use r9::*;\n        }\n        _ => {\n            mod unsupported;\n            pub use unsupported::*;\n        }\n    }\n}\n\nmod kernel_copy;",
     },
-    // Threads (plan 09-08, STD-04).
+    // Threads.
     Edit {
         file: "src/sys/thread/mod.rs",
         anchor: "        pub use unsupported::{current_os_id, set_name};\n    }\n    _ => {\n        mod unsupported;\n        pub use unsupported::{Thread, available_parallelism, current_os_id, set_name, sleep, yield_now, DEFAULT_MIN_STACK_SIZE};\n    }\n}",
@@ -137,9 +106,7 @@ pub const EDITS: &[Edit] = &[
         anchor: "    _ => {\n        mod unsupported;\n        pub use unsupported::*;\n    }\n}",
         replacement: "    target_os = \"r9\" => {\n        mod r9;\n        pub use r9::*;\n    }\n    _ => {\n        mod unsupported;\n        pub use unsupported::*;\n    }\n}",
     },
-    // The sync primitives (plan 09-09, STD-04): upstream's futex-shaped
-    // Mutex, Condvar, RwLock, Once and Parker, over `pal/r9/futex.rs` —
-    // the parking on the kernel's rendezvous.
+    // Reuse upstream futex primitives over r9's kernel rendezvous support.
     Edit {
         file: "src/sys/sync/mutex/mod.rs",
         anchor: "        target_os = \"hermit\",\n    ) => {\n        mod futex;\n        pub use futex::Mutex;",
@@ -195,8 +162,7 @@ pub const EDITS: &[Edit] = &[
         anchor: "cfg_select! {\n    target_family = \"unix\" => {\n        mod unix;\n        pub use unix::*;\n    }\n",
         replacement: "cfg_select! {\n    target_os = \"r9\" => {\n        mod r9;\n        pub use r9::*;\n    }\n    target_family = \"unix\" => {\n        mod unix;\n        pub use unix::*;\n    }\n",
     },
-    // The network (plan 09-12, STD-03): TCP and UDP over the kernel's
-    // conversations.
+    // TCP and UDP use kernel conversations.
     Edit {
         file: "src/sys/net/connection/mod.rs",
         anchor: "    target_os = \"uefi\" => {\n        mod uefi;\n        pub use uefi::*;\n    }\n",
@@ -208,58 +174,34 @@ pub const EDITS: &[Edit] = &[
         anchor: "    all(target_os = \"windows\", not(target_vendor = \"win7\")) => {\n        mod windows;\n        pub use windows::hostname;\n    }\n",
         replacement: "    all(target_os = \"windows\", not(target_vendor = \"win7\")) => {\n        mod windows;\n        pub use windows::hostname;\n    }\n    target_os = \"r9\" => {\n        mod r9;\n        pub use r9::hostname;\n    }\n",
     },
-    // `std::os::fd` (plan 09-19): upstream declares the module for the
-    // targets that have its `libc`; r9 declares it too, and its two halves
-    // are the overlay's own files over r9's floors (overlay/files/std/src/os/fd).
+    // The overlay supplies `std::os::fd` without a host libc.
     Edit {
         file: "src/os/mod.rs",
         anchor: "#[cfg(any(\n    unix,\n    target_os = \"hermit\",\n    target_os = \"trusty\",\n    target_os = \"wasi\",\n    target_os = \"motor\",\n    doc\n))]\npub mod fd;\n",
         replacement: "#[cfg(any(\n    unix,\n    target_os = \"hermit\",\n    target_os = \"trusty\",\n    target_os = \"wasi\",\n    target_os = \"motor\",\n    target_os = \"r9\",\n    doc\n))]\npub mod fd;\n",
     },
-    // `std::os::r9` (plan 09-19): r9's own platform module, as upstream's
-    // `os::xous` is xous's — declared for r9 alone, its file the overlay's
-    // (overlay/files/std/src/os/r9): the name space, a service posted, the
-    // two flags of an open, and the fork.
+    // Expose the overlay's `std::os::r9` only for r9 targets.
     Edit {
         file: "src/os/mod.rs",
         anchor: "#[cfg(target_os = \"xous\")]\npub mod xous;\n",
         replacement: "#[cfg(target_os = \"xous\")]\npub mod xous;\n\n#[cfg(target_os = \"r9\")]\npub mod r9;\n",
     },
-    // The join (plan 09-13, STD-07): a thread of r9 may end without its
-    // last step — a panic aborts it, a fault or a note kills it — and the
-    // packet is never written.  The backend answers that from the kernel
-    // (`waitstop`), the payload is the backend's, and the packet is not
-    // read past that answer.  r9's arm alone: every other backend's join
-    // is infallible, as this line was.
+    // A fault or abort can end a thread before it writes its result packet. Propagate the
+    // native join error before reading the packet.
     Edit {
         file: "src/thread/lifecycle.rs",
         anchor: "    pub(super) fn join(mut self) -> Result<T> {\n        self.native.join();\n",
         replacement: "    pub(super) fn join(mut self) -> Result<T> {\n        #[cfg(target_os = \"r9\")]\n        // A thread of r9 may end without its last step: the backend answers\n        // that from the kernel, and the packet was never written.\n        if let Err(payload) = self.native.join() {\n            return Err(payload);\n        }\n        #[cfg(not(target_os = \"r9\"))]\n        self.native.join();\n",
     },
-    // A path is absolute by its root alone (plan 09-13, the std's own
-    // suite): upstream's `sys/path/unix.rs` keeps a list of the targets
-    // that take it without the unix family — hermit, wasi, motor — and
-    // r9, which comes to it through the path module's last arm, was not
-    // on it.  So every r9 path answered `is_absolute()` false, held to a
-    // window's rule: a root and a prefix.
+    // On r9 a root alone makes a path absolute, even though the target is outside the
+    // Unix family.
     Edit {
         file: "src/sys/path/unix.rs",
         anchor: "    if cfg!(any(unix, target_os = \"hermit\", target_os = \"wasi\", target_os = \"motor\")) {\n",
         replacement: "    if cfg!(any(unix, target_os = \"hermit\", target_os = \"wasi\", target_os = \"motor\", target_os = \"r9\")) {\n",
     },
-    // A channel of capacity zero (plan 09-13, STD-07): upstream's
-    // rendezvous channel (`sync::mpmc::zero`) passes each message in a
-    // packet the side that parks first offers — on its own stack — and
-    // the side that comes later writes the message into it or reads it
-    // out.  A thread of r9 maps its own stack and its spawner's
-    // (`sys/pal/r9/rt.rs`, `RFSTACK`), not another thread's: the spawner's
-    // receive from a sender already parked, or its send to a receiver
-    // already parked, was a fault (`unresolvable address`), and between
-    // two sibling threads the one that came later faulted and the parked
-    // one, woken into a hand-over that never came, span for good.  The
-    // three put the packet in the heap, which the family shares; the
-    // field keeps its one meaning — the parked side frees the packet once
-    // the other is done with it.
+    // A rendezvous peer may not map the parked thread's stack. Allocate the packet on the
+    // shared heap and let the parked side free it after the handoff.
     Edit {
         file: "src/sync/mpmc/zero.rs",
         anchor: "    /// Creates an empty packet on the stack.\n    fn empty_on_stack() -> Packet<T> {\n        Packet { on_stack: true, ready: AtomicBool::new(false), msg: UnsafeCell::new(None) }\n    }\n\n    /// Creates a packet on the stack, containing a message.\n    fn message_on_stack(msg: T) -> Packet<T> {\n        Packet { on_stack: true, ready: AtomicBool::new(false), msg: UnsafeCell::new(Some(msg)) }\n    }\n",
@@ -277,22 +219,9 @@ pub const EDITS: &[Edit] = &[
     },
 ];
 
-/// The edits of upstream's own tests (plan 09-13, STD-07), applied to the
-/// same copy as the std's when the upstream targets are built
-/// (`std_upstream`).  They are as few as the tree's rules and the target
-/// make them, each recorded, and nothing of a test's meaning is changed:
-///
-/// * `rand` and `rand_xorshift` are crates of the registry, and the tree
-///   builds none (TESTING.md): the three files that draw a random number
-///   draw one from a xorshift that `tests/common/mod.rs` now holds —
-///   seeded as upstream's seed is, by the caller's location through the
-///   hash map's random keys — with the asks the tests make of it;
-/// * `lazy_lock_deref_mut_panic` catches its first panic to poison the
-///   lock and expects the second: under a profile that aborts the first
-///   ends the test's process, so it takes the ignore its two neighbours
-///   carry (`not(panic = "unwind")`), and it is counted, never failed.
-///
-/// Every anchor is counted as `EDITS`' are.
+/// Adapt upstream tests in the same library copy. Use a local xorshift instead of
+/// registry RNG dependencies and ignore the lock-poisoning test when panic aborts before
+/// it can catch the first panic.
 pub const TEST_EDITS: &[Edit] = &[
     Edit {
         file: "tests/common/mod.rs",
@@ -464,8 +393,7 @@ pub fn apply(src: &Path, dst: &Path, overlay_files: &Path) -> Result<(), Box<dyn
     remove_tree(dst)?;
     copy_tree(src, dst)?;
     apply_edits(dst)?;
-    // Upstream's own tests, the same copy (plan 09-13): `std_upstream`
-    // builds its targets from it.
+    // Build upstream tests against the same copy.
     apply_test_edits(dst)?;
     place_files(dst, overlay_files)?;
     Ok(())
@@ -533,9 +461,6 @@ mod tests {
 
     #[test]
     fn the_edits_are_the_plans() {
-        // Plan 09-01's nine, plan 09-07's three, plan 09-08's two, plan
-        // 09-09's five, plan 09-10's one, plan 09-11's four, plan 09-12's
-        // two, plan 09-19's two, and plan 09-13's five.
         assert_eq!(EDITS.len(), 33);
         assert!(EDITS.iter().all(|e| e.replacement.contains("r9")));
         // No anchor is inside another edit's anchor of the same file, and
@@ -620,10 +545,7 @@ mod tests {
         remove_tree(&dir).unwrap();
     }
 
-    /// The rendezvous channel's packet is the heap's (plan 09-13): the
-    /// three edits of `zero.rs` on the toolchain's own file — both
-    /// constructors hand out a `Box`, both registrations offer the packet's
-    /// own address, and the parked side still frees it (`on_stack`).
+    /// Check all three rendezvous packet edits against the toolchain sources.
     #[test]
     fn the_zero_channel_s_packet_is_the_heap_s() {
         let Ok(output) = std::process::Command::new("rustc").arg("--print").arg("sysroot").output()
@@ -706,9 +628,7 @@ mod tests {
         remove_tree(&dir).unwrap();
     }
 
-    /// The list is the plan's: six, in four files, all under `tests/`, and
-    /// none brings a crate in.  A second pass over an edited tree changes
-    /// nothing.
+    /// Test edits must stay under `tests/` and be safe to apply twice.
     #[test]
     fn the_test_edits_are_the_plans() {
         assert_eq!(TEST_EDITS.len(), 6);

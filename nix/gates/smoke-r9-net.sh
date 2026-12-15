@@ -1,61 +1,8 @@
 #!/usr/bin/env bash
-# nix/gates/smoke-r9-net.sh — the packaged aarch64 composed NET smoke as
-# an r9 flake app (plan 01-30, D-07/D-09/D-16/D-19, HARN-08).
-#
-# Moved from Harvey bd7a698's nix/smoke-r9-net.sh and rewired onto r9's
-# own supply.  Runs the same composed pipeline as nix/gates/smoke-r9.sh
-# but launches qemu under gates/aarch64/smoke-r9-net.expect, which drives
-# the user-visible NET flows through the packaged kernel's devip #I tree —
-# ping 127.0.0.1, udp echo, tcp/7 echo, ipconfig static, ipconfig dhcp
-# (the baked root-tree fixtures, composed into ONE boot) — and exits 0/1
-# for CI.  smoke-r9's own behavior is untouched.
-#
-# The pipeline, each step loud on failure:
-#
-#   1. the image — `cargo xtask image --arch aarch64 --image bootfs`
-#      from the r9 checkout replaces Harvey's in-checkout userland build
-#      and bake.  The image engine stages from the read-only flake tree
-#      and writes target/images/aarch64/bootfs.paq.  Nothing is written
-#      into the Harvey tree (HARN-02); no namespace transport (lima) is
-#      involved.
-#   2. DTB patch: a throwaway copy of the package's selected DTB
-#      (virt-gicv3.dtb by default) gets /chosen linux,initrd-start/-end as
-#      two 32-bit BE cells, high word first (dtc has no 8-byte property
-#      type).  Mirrors r9's xtask/src/config.rs prepare_initrd_dtb.  The
-#      copy lives under R9_GATE_OUT.
-#   3. smoke — gates/aarch64/smoke-r9-net.expect spawns qemu with serial
-#      on stdio (-nographic, the build/build.bash-proven shape; A6) and
-#      the step-0b-selected shape (gicv3 everywhere; hvf on darwin-aarch64,
-#      TCG elsewhere) and drives the five D-13 flow stages off the baked
-#      fixtures, each presence-asserted (never interleaving order): the
-#      fixtures' own ok markers, the two NOT-L2-TRUTH venue labels (D-10 —
-#      slirp evidence is never L2 truth; the tap-leg verdict is Phase 9's),
-#      and the typed-echo completion marker `NET-SMOKE: ALL STAGES PASS`.
-#      Markers are the ONLY proof — the supervisor's exit status is never
-#      trusted.
-#
-# STAGE ORDER (load-bearing, measured in 08-09): the ETHER legs run
-# FIRST, while the only blocked devip waiter is the leg's own ping
-# reader.  The RX-IRQ wake path with MULTIPLE registered devip waiters is
-# a measured r9 defect (08-09, recorded in the phase's deferred-items +
-# WINDOWS): with the loopback servers (udpecho/tcpecho) blocked in reads,
-# the static leg's gateway ping wedged the guest fully idle.  The ether
-# medium is UNBOUND AGAIN before the loopback legs (the two-core seam
-# demuxes a wildcard announce to the ether core WHEN BOUND).  The driver
-# owns both unbinds and documents the orphan-free argument; the script
-# only supplies the shape.  Keep the driver's order untouched.
-#
-# THE VENUE LABEL (D-10/D-15, Pitfall 9): this smoke runs on qemu
-# -netdev user (slirp) — hermetic, unprivileged, CI-able, and explicitly
-# NOT L2 truth.  The static + dhcp fixtures print `netip: NOT-L2-TRUTH
-# slirp venue' into the capture and the smoke ASSERTS those labels, so
-# the evidence can never be re-read as tap-venue proof; the tap-leg
-# verdict is Phase 9's joint acceptance gate.
-#
-# TYPED-INPUT DISCIPLINE (measured in 08-09): the console's input path
-# drops bytes under a host-side burst — the PL011-side RX ring is 256
-# bytes (devcons.rs) — so the driver types only short lines (≤ ~120
-# chars) and paces continuation lines.  The script types nothing.
+# Run the arm64 devip sweeps in one boot. The driver runs static addressing and DHCP
+# before starting loopback servers, then unbinds Ethernet so wildcard listeners use
+# loopback. It paces console input to avoid dropped bytes. The Ethernet markers describe
+# slirp traffic, not a tap link.
 #
 # Env contract:
 #   R9_ROOT        the r9 checkout root (default $PWD); the app is run
@@ -88,10 +35,6 @@
 # differs from smoke-r9.sh's r9smoke- so the two smokes' survivor sweeps
 # can never cross-kill.
 #
-# Wrapper provides (the flake app's runtimeInputs): PLAN9 with $PLAN9/bin
-# LAST on PATH; the Rust toolchain (cargo xtask image); qemu, dtc
-# (fdtput), git and expect.  Standalone use needs the same tools on PATH.
-#
 # usage: nix run .#boot-r9-net-smoke   (from the r9 repo root)
 
 set -e
@@ -101,7 +44,7 @@ R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/smoke-r9-net}"
 
 err() { echo "error: $*" >&2; exit 1; }
 
-# --- step 0: the tree, checkout and kernel package contract -----------
+# Check the checkout and kernel package.
 
 [ -f "$R9_ROOT/Cargo.toml" ] \
 	|| err "R9_ROOT=$R9_ROOT is not an r9 checkout (missing Cargo.toml) — run the app from the r9 repo root"
@@ -162,7 +105,7 @@ echo "== kernel:      $R9_KERNEL"
 echo "== dtb:         $R9_DTB_SRC"
 echo "== shape:       $R9_MACHINE accel=$R9_ACCEL cpu=$R9_CPU"
 
-# --- step 1: the bootfs image (r9's assembler replaces Harvey's bake) --
+# Assemble bootfs.
 
 mkdir -p "$R9_GATE_OUT"
 echo "== step 1/3: assembling image bootfs (cargo xtask image --arch aarch64 --image bootfs)"
@@ -172,7 +115,7 @@ R9_INITRD="$R9_ROOT/target/images/aarch64/bootfs.paq"
 [ -s "$R9_INITRD" ] || err "$R9_INITRD missing/empty after assembly (the bootfs manifest bakes it)"
 echo "== image ok: $R9_INITRD"
 
-# --- step 2: DTB patch (the Phase-4 fdtput recipe; see the header) ----
+# Patch a private copy of the DTB.
 
 TMPD=$(mktemp -d "$R9_GATE_OUT/run.XXXXXX")
 # The per-run unique tag — exported so smoke-r9-net.expect adds it to

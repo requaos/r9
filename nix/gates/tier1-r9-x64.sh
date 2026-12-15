@@ -1,38 +1,6 @@
 #!/usr/bin/env bash
-# nix/gates/tier1-r9-x64.sh — the r9-x64 tier-1 gate as an r9 flake app
-# (plan 01-23, D-07/D-09/D-16/D-19, HARN-08; moved from Harvey
-# bd7a698's nix/tier1-r9-x64.sh).
-#
-# The SAME composed pipeline as nix/gates/smoke-r9-x64.sh (kernel
-# contract → r9's image assembler → r9's iso-builder) but the image is
-# the TIER image (xtask/manifests/amd64/tier.toml — the chain tree +
-# the h* sweep set + /lib/tier1-sweep.rc + the fixed inputs) and the
-# launch runs under gates/x86_64/tier1-r9.expect, which asserts the
-# sweep's marker set against the serial wire and exits 0/1 for CI.
-#
-# Rewired onto r9's own supply (the 01-18/01-21 pattern):
-#
-#   1. the image — `cargo xtask image --arch x86-64 --image tier` from
-#      the r9 checkout replaces Harvey's in-checkout stage-build +
-#      subset-build + mkimage pair.  The image engine stages from the
-#      read-only amd64 tree and writes target/images/x86_64/tier.paq.
-#      Nothing is written into the Harvey tree (HARN-02).
-#   2. the expected marker sets are COMPUTED here (step 2) from the
-#      committed tier data + the committed sweep script in the
-#      read-only tree — never a second hardcoded list (the aarch64
-#      gate's rule, carried).
-#   3. compose — r9's exported iso-builder (R9_ISO_BUILDER) builds the
-#      ISO from the pinned kernel-x64 + the tier bake as
-#      /boot/bootfs.paq.
-#   4. the gate — gates/x86_64/tier1-r9.expect spawns qemu with the
-#      composed ISO on -cdrom (q35, -nographic) and asserts: banner →
-#      paqfs → version → the sweep from the boot flow (the tier
-#      image's termrc runs it — no typed line) with the float canary
-#      T1-OK float-d01 (D-01: user SSE proven on BOTH kernels) →
-#      T1-DONE → the % prompt → the whole-capture post-pass (every
-#      expected T1-OK, the T1-SKIP set EQUAL to the sweep's own
-#      declared list, zero T1-FAIL, zero panic).  Markers are the ONLY
-#      proof — the supervisor's exit status is never trusted.
+# Boot the amd64 tier image and check the serial sweep against the command list and rc
+# fixtures.
 #
 # Env contract (the flake app apps.x86_64-linux.boot-r9-tier1-x64
 # exports the package paths; a standalone run needs the same values):
@@ -46,12 +14,10 @@
 #                      capture).
 #   R9_TIER1_DRIVER    default $R9_ROOT/gates/x86_64/tier1-r9.expect.
 #   R9_QEMU            default qemu-system-x86_64.
-#   R9_ACCEL           kvm (default) | tcg — no auto, no silent
-#                      downgrade (the Phase-13 discipline).
+#   R9_ACCEL           kvm (default) or explicit tcg.
 #   R9_CPU             override the cpu model (default: host under kvm,
 #                      qemu64 under tcg).
-#   KERNDATE           bake-time timestamp override; the wall clock
-#                      otherwise (the tree is a store path with no .git).
+#   KERNDATE           Timestamp override; defaults to the current epoch time.
 #
 # Hygiene: the capture is rm -f'd BEFORE launch (a pre-seeded stale log
 # cannot pass — it starts empty and only this run's boot writes it);
@@ -76,7 +42,7 @@ R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/tier1-r9-x64}"
 
 err() { echo "error: $*" >&2; exit 1; }
 
-# --- step 0: the tree, checkout and driver contract --------------------
+# Check the checkout and driver.
 
 [ -f "$R9_ROOT/Cargo.toml" ] \
 	|| err "R9_ROOT=$R9_ROOT is not an r9 checkout (missing Cargo.toml) — run the app from the r9 repo root"
@@ -140,17 +106,8 @@ TIER_PAQ="$R9_ROOT/target/images/x86_64/tier.paq"
 [ -s "$TIER_PAQ" ] || err "$TIER_PAQ missing/empty after assembly (the tier manifest bakes it)"
 echo "== image ok: $TIER_PAQ"
 
-# --- step 2: the expected marker sets (computed, never a second
-#     hardcoded list — the aarch64 gate's rule, carried).  The OK set:
-#     tier entries map to marker names (basename; dir:target -> target)
-#     minus the driver-only members minus every SKIP-named member (the
-#     donor-guarded legs emit T1-SKIP on r9) plus the mandatory float
-#     canary.  The SKIP set is extracted VERBATIM from the committed
-#     tier1-sweep.rc's SKIP lines (the file is the source of truth). ---
-# NOTE: `|| true` — the app wrapper runs `set -o pipefail`, and grep
-# exits 1 on ZERO matches: the 15-03 SKIP-flip emptied the sweep's SKIP
-# block (ipconfig + factotum run live), and the bare pipeline killed
-# the driver silently between the bake and the expectations print.
+# Derive skips from the sweep and expected successes from the tier list. An empty skip
+# list is valid: tolerate grep's no-match status under pipefail.
 T1_SKIP=$({ "$GREP" -oE '(^|[[:space:]])echo T1-SKIP [A-Za-z0-9.-]+' "$R9_ROOT/xtask/fixtures/root/build/x86_64/tier1-sweep.rc" || true; } \
 	| awk '{print $NF}' | sort -u | tr '\n' ' ')
 T1_OK_ALL=$(

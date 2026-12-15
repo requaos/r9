@@ -1,69 +1,8 @@
 #!/usr/bin/env bash
-# nix/gates/soak-r9-net-x64.sh — the NETIP-08 tap-leg soak gate as an
-# r9 flake app (plan 01-24, D-07/D-09/D-16/D-19, HARN-08; moved from
-# Harvey bd7a698's nix/soak-r9-net-x64.sh and rewired onto r9's own
-# supply, the 01-18/01-23 pattern).
-#
-# The net-smoke pipeline re-keyed onto the tap venue — the L2-truth leg
-# (evidence NETIP-08 exists for).  The pipeline, each step loud on
-# failure:
-#
-#   0a. net-mode parse — the --net=<mode> over R9_NET over the slirp
-#       default contract, IDENTICAL to nix/boot-r9-x64.sh step 0c (=
-#       form only, flag > env > default, venue-validated) — then THE
-#       SLIRP REFUSAL (D-11's venue-honesty control, mechanical): mode
-#       slirp — including the hermetic DEFAULT — errs immediately with
-#       `slirp evidence not accepted', before ANY assembly or boot.
-#       This gate's verdict leg is tap or nothing: slirp forgives L2
-#       bugs by design, and its captures carry the asserted
-#       NOT-L2-TRUTH labels by contract.
-#   0b. the flake contract: R9_KERNEL_X64_PKG + R9_ISO_BUILDER (the
-#       14-07 contract) + R9_NETDEV_EMITTER/R9_NET_DOCTOR (16-04's)
-#       + HOST_ECHO_X64 (this plan's peer) + accel selection (no
-#       silent downgrade, the Phase-13 discipline).
-#   0c. DOCTOR PREFLIGHT — "$R9_NET_DOCTOR" --mode tap FIRST: the
-#       16-03 ONE implementation (read-only diagnose+print), any FAIL
-#       aborts here with its per-issue remediation blocks inline —
-#       BEFORE any assembly, boot, or listener (T-16-14: a stale ACL
-#       never reaches a tap boot).
-#   0d. the seam parse: TAP_GWV4/BLASTPORT from the netaddr seam
-#       EXACTLY the way the doctor's seam_init reads it (grep-eval of
-#       the tap_gwv4/blastport keys — one seam, host-side too; the
-#       peer binds the seam's bridge address, the guest dials it).
-#       HARVEY_NETADDR_SEAM names the seam file in r9's fixture root
-#       (D-19) — never a path in Harvey's build source.
-#   0e. the emitter argv: NETDEV_ARGV via "$R9_NETDEV_EMITTER" --mode
-#       tap --pcap <evidence-dir>/netsoak.pcap — the pinned r9 TOML's
-#       tap stanza + a filter-dump capture (retained with this run's
-#       evidence); exported as R9_NETDEV_ARGV for the expect driver to
-#       split (no netdev literal anywhere in this script — D-05).
-#   0f. the host echo peer: "$HOST_ECHO_X64" $TAP_GWV4 $BLASTPORT as
-#       a background CHILD of this script — waited for its
-#       `hostecho: listening' marker before any assembly spends work,
-#       torn down by the EXIT trap (dies with the gate; the r9 xtask
-#       HostEcho lifecycle precedent, D-12; no daemon, no systemd).
-#       The doctor's blastport-free check ran first (0c).
-#   1. the net image — `cargo xtask image --arch x86-64 --image net`
-#      from the r9 checkout replaces Harvey's in-checkout userland
-#      build + bake.  The image engine stages from the read-only tree
-#      and writes target/images/x86_64/net.paq (the chain tree + the
-#      ip-container binaries + the C helpers + the /lib fixtures incl.
-#      16-02's netip-tap.rc — asserted present by the engine's
-#      manifest).  R9_SKIP_BUILD is deleted: the assembler's own
-#      staleness check is the only cache.
-#   2. compose — r9's exported iso-builder (R9_ISO_BUILDER: ONE
-#      reproducibility implementation) builds the ISO from the pinned
-#      kernel-x64 + the net bake as /boot/bootfs.paq.
-#   3. the gate — gates/x86_64/netsoak-r9.expect spawns qemu with the
-#      composed ISO on -cdrom (q35) and the SPLIT emitter tap argv,
-#      drives `rc /lib/netip-tap.rc 2048 8' (the tiered soak: baseline
-#      2048 rounds, burst 8 x 512 — the gate's committed data, D-11),
-#      asserts every fixture marker, counts `tcpblast: done'
-#      occurrences (exactly 9) and zero `netip: FAIL', and fails
-#      wedge-stalls LOUD with the capture tail.  Green-twice, the
-#      kernel-fix loop, and the evidence/r9-SHA close-out are 16-08's
-#      (the plan split: THAT plan builds and proves the machinery);
-#      plan 01-27 owns this move's KVM witness.
+# Run the x86_64 network soak on tap. Select --net=tap explicitly or set R9_NET=tap: the
+# slirp default cannot establish layer-2 behavior. Run the host preflight before starting
+# the peer or building the image. The guest drives a baseline and parallel bursts against
+# the host echo peer.
 #
 # Env contract:
 #   R9_ROOT            the r9 checkout root (default $PWD).
@@ -72,9 +11,7 @@
 #   R9_ISO_BUILDER     REQUIRED — r9's exported iso-builder BINARY.
 #   R9_NETDEV_EMITTER  REQUIRED — r9's netdev-args emitter bin (the tap
 #                      argv + the pcap object come from its output).
-#   R9_NET_DOCTOR      REQUIRED — the r9 net-doctor app path (16-03/
-#                      D-14; the tap preflight, ONE implementation
-#                      consumed two ways).
+#   R9_NET_DOCTOR      Required read-only tap preflight executable.
 #   HOST_ECHO_X64      REQUIRED — the committed host echo peer binary
 #                      (the flake's hostEchoX64Pkg build of
 #                      nix/gates/host-echo.c; D-12).
@@ -93,21 +30,10 @@
 #                      downgrade.
 #   R9_CPU             override the cpu model (default: host under kvm,
 #                      qemu64 under tcg).
-#   KERNDATE           bake-time timestamp override; the wall clock
-#                      otherwise (the tree is a store path with no
-#                      .git).
+#   KERNDATE           Timestamp override; defaults to the current epoch time.
 #
-# Hygiene: the capture is rm -f'd BEFORE launch; the expect driver
-# kills qemu's process group on every exit path; THIS script's EXIT
-# trap sweeps any qemu survivor via a bracket-fixed pkill keyed on
-# this run's unique R9_RUN_TAG (exported below; the driver adds it to
-# qemu's argv as -name) AND kills the host echo peer child — the peer
-# dies with the gate on every exit path.  The tag's r9x64soak- prefix
-# differs from the sibling gates' tags so the survivor sweeps can
-# never cross-kill.  The evidence scratch dir (pcap + the peer's own
-# log) is RETAINED past the run — it is this run's capture evidence.
-# Every output lives under R9_GATE_OUT or the run scratch dir; nothing
-# is written under the fixture root (T-01-78).
+# Retain the packet capture and peer log for this run; remove temporary boot files on
+# exit.
 #
 # Wrapper provides (the flake app's runtimeInputs): the Rust toolchain
 # (cargo xtask image), qemu, expect, procps (the survivor sweep) and
@@ -227,9 +153,7 @@ echo "   shape:         q35 accel=$R9_ACCEL cpu=$R9_CPU net=$NET_MODE (slirp ref
 
 mkdir -p "$R9_GATE_OUT"
 TMPD=$(mktemp -d "$R9_GATE_OUT/run.XXXXXX")
-# the RETAINED evidence scratch: the pcap capture + the peer's own log
-# (this run's evidence; 16-08's evidence/r9-SHA close-out and plan
-# 01-27's witness read it)
+# Keep the packet capture and peer log together for this run.
 EVIDD=$(mktemp -d "$R9_GATE_OUT/evidence.XXXXXX")
 # The per-run unique tag — the driver adds it to qemu's argv (-name)
 # and this run's survivor sweep keys on it.  The r9x64soak- prefix
@@ -314,7 +238,7 @@ echo "== host echo peer up: pid $PEER_PID at $TAP_GWV4:$BLASTPORT (dies with thi
 
 export KERNDATE="${KERNDATE:-$(date +%s)}"
 
-# --- step 1: the net image (r9's assembler replaces Harvey's bake) ------
+# Assemble the net image.
 
 echo "== step 1/3: assembling image net (cargo xtask image --arch x86-64 --image net)"
 ( cd "$R9_ROOT" && cargo xtask image --arch x86-64 --image net ) \

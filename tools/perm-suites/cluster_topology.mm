@@ -1,4 +1,4 @@
-# cluster_topology.mm — Plan r9 Phase 13 permission suites.
+# Minimega topology for the r9 permission suites.
 #
 # 12 guest nodes: da01, fossil01, venti01..03, cpu01..06, term01.
 # VLAN 10: storage fabric (Fossil <-> Venti).

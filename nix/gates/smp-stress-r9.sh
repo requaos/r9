@@ -1,31 +1,6 @@
 #!/usr/bin/env bash
-# nix/gates/smp-stress-r9.sh — the packaged aarch64 two-CPU stress gate as an
-# r9 flake app (phase 05, SMP-08/SMP-09/MEM-17, D-24/D-27/D-28).
-#
-# The composed pipeline of nix/gates/smoke-r9.sh, changed in exactly two
-# places: the DEFAULT bootargs carry the exact `aeadloop=1` token (so the
-# in-kernel 9P2000.aead loopback server starts and publishes #M — D-28),
-# and the driver is gates/aarch64/smp-stress.expect, which drives concurrent
-# opens/reads/clunks over '#M/data0'..'#M/data7' plus exec churn across both
-# CPUs under timer interrupts (D-27).
-#
-# The pipeline, each step loud on failure:
-#
-#   1. the image — `cargo xtask image --arch aarch64 --image bootfs` from the
-#      r9 checkout writes target/images/aarch64/bootfs.paq (nothing is written
-#      into the Harvey tree, HARN-02).
-#   2. DTB patch: a throwaway copy of the package's selected DTB
-#      (virt-gicv3.dtb by default) gets /chosen linux,initrd-start/-end as two
-#      32-bit BE cells, then the boot string `aeadloop=1` is written with
-#      `fdtput -t s "$DTB" /chosen bootargs "$R9_BOOTARGS"` (the exact
-#      nix/gates/smoke-r9.sh:215-220 mechanism).  The kernel's DTB bootconf
-#      reader turns it into the command line aead_loop::parse_boot_switch
-#      requires.
-#   3. smp-stress — gates/aarch64/smp-stress.expect spawns qemu with `-smp 2`
-#      and `-dtb $env(R9_DTB)` (never a QEMU `-append`) and asserts the SMP,
-#      SIMD and aeadloop markers, drives the #M read/clunk + exec-churn load
-#      from Harvey's rc shell, and proves SMP_STRESS_OK with zero
-#      watchdog/panic/rank faults.
+# Stress concurrent #M reads and exec activity on two arm64 CPUs. Pass `aeadloop=1`
+# through the DTB to enable the kernel loopback server.
 #
 # Env contract:
 #   R9_ROOT        the r9 checkout root (default $PWD).
@@ -44,7 +19,7 @@
 # qemu's process group on every exit path; this script's EXIT trap sweeps any
 # survivor via a bracket-fixed pkill keyed on this run's unique R9_RUN_TAG.
 #
-# usage: nix run .#smp-stress-r9   (from the r9 repo root)
+# usage: nix run .#boot-r9-smp-stress
 
 set -e
 
@@ -53,7 +28,7 @@ R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/smp-stress-r9}"
 
 err() { echo "error: $*" >&2; exit 1; }
 
-# --- step 0: the tree, checkout and kernel package contract -----------
+# Check the checkout and kernel package.
 
 [ -f "$R9_ROOT/Cargo.toml" ] \
 	|| err "R9_ROOT=$R9_ROOT is not an r9 checkout (missing Cargo.toml) — run the app from the r9 repo root"
@@ -111,7 +86,7 @@ echo "== kernel:      $R9_KERNEL"
 echo "== dtb:         $R9_DTB_SRC"
 echo "== shape:       $R9_MACHINE accel=$R9_ACCEL cpu=$R9_CPU"
 
-# --- step 1: the bootfs image (r9's assembler replaces Harvey's bake) --
+# Assemble bootfs.
 
 mkdir -p "$R9_GATE_OUT"
 echo "== step 1/3: assembling image bootfs (cargo xtask image --arch aarch64 --image bootfs)"
@@ -121,7 +96,7 @@ R9_INITRD="$R9_ROOT/target/images/aarch64/bootfs.paq"
 [ -s "$R9_INITRD" ] || err "$R9_INITRD missing/empty after assembly (the bootfs manifest bakes it)"
 echo "== image ok: $R9_INITRD"
 
-# --- step 2: DTB patch (the Phase-4 fdtput recipe; see the header) ----
+# Patch a private copy of the DTB.
 
 TMPD=$(mktemp -d "$R9_GATE_OUT/run.XXXXXX")
 R9_RUN_TAG="r9smpstress-$$-$(date +%s)"

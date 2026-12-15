@@ -1,29 +1,6 @@
-//! The `test-user` leg of `cargo xtask test`: the host unit tests of every
-//! Rust userland crate's pure core, run before any ELF is built for
-//! r9.
-//!
-//! A Rust program for r9 is a workspace of its own under
-//! `sys/src/libstd_r9/examples/` — a std crate is never a member of the
-//! kernel's workspace, whose build and clippy sweeps compile every member
-//! with the kernel's target spec.  Its core is `src/lib.rs`: ordinary std
-//! over the readers and writers it is handed, its unit tests beside it.
-//! Its `src/main.rs` is the thin shell that gives the core the process's
-//! own.  This leg runs each core's unit tests with the host's std, one
-//! command a crate (`cargo test --lib --manifest-path …`): a boot of the
-//! guest is minutes, these are milliseconds — the backport plan's
-//! Initiative 3 (2026-12-06), the template of the userland ports.  And it
-//! builds each shell for the host (`cargo build --bin …`): the shell is
-//! not under the unit tests, and one that does not compile was first
-//! found by an image build, minutes in (`wc`'s, twice wrong while its 14
-//! pins were green).
-//!
-//! The cores are listed here, not globbed: a crate that lost its core, or
-//! its tests, fails the leg by name instead of shrinking it into a silent
-//! pass (T-04-51); a failing crate stops the leg, so no crate's status is
-//! dropped or masked by a later one (T-04-52); and a crate whose result
-//! line reports no passed tests is an error (T-04-39).  A core's tests are
-//! also kept fast: more than [`CORE_SECONDS_LIMIT`] by the harness's own
-//! clock is an error, where the plan's target is fifty milliseconds.
+//! `test-user` runs the listed userland and r9term library tests with host std and builds
+//! the portable shells. Explicit lists make a missing crate or empty suite a failure. The
+//! time limit applies to test execution, not compilation.
 
 use std::path::{Path, PathBuf};
 
@@ -35,33 +12,16 @@ pub const EXAMPLES: &str = "sys/src/libstd_r9/examples";
 /// The `tools/r9term/` workspace's crate directory.
 pub const TRACK_M_ROOT: &str = "tools/r9term/crates";
 
-/// The first leaf of Phase 11's swap order (plan 11-02): its shell hands
-/// the donor's message status to `std::os::r9::exit`, so it is r9-only
-/// and `USER_SHELLS` does not build it for the host.
 pub const CAT: &str = "cat";
 
-/// The second leaf (plan 11-03): like `cat`, its shell exits through
-/// `std::os::r9::exit`, so `USER_SHELLS` does not build it for the host.
 pub const ECHO: &str = "echo";
 
-/// The third leaf (plan 11-04): like `cat` and `echo`, its shell reads
-/// r9's stat(5) records and exits through `std::os::r9::exit`, so
-/// `USER_SHELLS` does not build it for the host.
 pub const LS: &str = "ls";
 
-/// The fourth leaf (plan 11-05): its shell answers the core's name-space
-/// trait with `std::os::r9::bind`, and exits through
-/// `std::os::r9::exit`, so `USER_SHELLS` does not build it for the host.
 pub const BIND: &str = "bind";
 
-/// The fifth leaf (plan 11-06): its shell answers the core's mount trait
-/// with `std::os::r9::mount` and exits through `std::os::r9::exit`, so
-/// `USER_SHELLS` does not build it for the host.
 pub const MOUNT: &str = "mount";
 
-/// The sixth leaf and the last (plan 11-12): the shell — an r9-only shell
-/// over `std::os::r9` (fork, exec, notes, `/env`), so `USER_SHELLS` does
-/// not build it for the host.
 pub const RC: &str = "rc";
 
 /// The crates whose pure core the leg tests, one command each.
@@ -187,12 +147,8 @@ pub fn command_specs(cargo: &Path, workspace: &Path) -> Vec<CommandSpec> {
     specs
 }
 
-/// Refuse before anything runs when a listed core is missing.
-///
-/// A listed-but-absent crate would otherwise shrink the leg into a silent
-/// pass, so this names the first missing path and returns before any leg
-/// runs (T-04-51).  A core needs its manifest and its `src/lib.rs`; a
-/// shell, its `src/main.rs`.
+/// Check all manifests, library roots and portable shell entry points before running the
+/// first leg.
 pub fn preflight(workspace: &Path) -> Result<()> {
     let roots = [(EXAMPLES, USER_CORES), (TRACK_M_ROOT, TRACK_M_CORES)];
     for (root, cores) in roots {
@@ -229,10 +185,7 @@ fn result_line(line: &str) -> Option<(u64, Option<f64>)> {
     Some((passed, seconds))
 }
 
-/// Check one leg's output: it ran tests, every one of its result lines
-/// reports tests passed and none is over [`CORE_SECONDS_LIMIT`].  A leg
-/// that ran no tests is a silent pass (T-04-39); a slow one is the
-/// property this leg exists to keep.
+/// Require passing tests within the harness time limit.
 pub fn check_leg_output(spec: &CommandSpec, stdout: &str) -> Result<LegReport> {
     let leg = format!("test-user: leg {} {}", spec.program.display(), spec.args.join(" "));
     let mut report = LegReport { passed: 0, seconds: 0.0 };
@@ -265,11 +218,7 @@ pub fn check_leg_output(spec: &CommandSpec, stdout: &str) -> Result<LegReport> {
     Ok(report)
 }
 
-/// Run every leg through `runner`, stopping at the first spawn error,
-/// non-zero status, zero-test leg or slow leg, so no leg's status is
-/// dropped or masked by a later one (T-04-52, T-04-39).  Each leg's
-/// verdict is said on the way: a core's tests and their time, or its
-/// shell built.
+/// Stop at the first failed command, missing result or time limit violation.
 pub fn run_specs(
     specs: &[CommandSpec],
     runner: &mut dyn FnMut(&CommandSpec) -> Result<LegOutcome>,

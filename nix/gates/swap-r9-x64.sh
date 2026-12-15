@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# nix/gates/swap-r9-x64.sh — the x86_64 4 KiB zram swap gate (Phase 17,
-# plan 17-02, MEM-20..23, D-01..D-13).
+# Exercise 4 KiB zram swap on x86_64.
 #
 # Boots q35 at `-smp 2` with `palloc_max_frames=4096 zram=8M` and drives
 # `/bin/swapstress` + `#c/swap` through gates/x86_64/swap-r9.expect.

@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# nix/gates/mesh-discovery-x64.sh — the two-guest discovery, lifecycle and
-# roaming gate (plan 06-13, DIST-09/10/11) on x86_64.
+# Two-guest discovery, lifecycle and roaming checks on x86_64.
 #
 # Two QEMU guests on an L2 `-netdev stream` link: A exports a sealed 9P
 # tree through factotum and runs `beacon`; B mounts A through the kernel's

@@ -1,85 +1,26 @@
-//! The manifest-driven stage-and-bake engine, hardened (D-15, D-16, D-29, HARN-05).
-//!
-//! One generic engine plus declarative per-image manifests (research F1
-//! mitigation): a manifest lists every member of one image, each entry
-//! naming its source and image path, and the engine stages exactly those
-//! entries into a `target/` staging tree, verifies that manifest and image
-//! agree in BOTH directions, bakes the `.paq` with the archive builder
-//! (the built-in `tools/r9-mkpaqfs` by default), and writes the member list
-//! the D-29 comparison reads.
-//!
-//! The tree is READ-ONLY here: sources are copied out of it, never opened
-//! for writing (HARN-02's prohibition), and the staging tree, the baked
-//! image and the member list all live under `target/`.
+//! Stage each manifest under `target/`, verify the member list in both directions and
+//! bake the archive with the selected writer. Source trees are read-only. The legacy
+//! `harvey` source tag selects the local bootstrap tree; `workspace` paths resolve from
+//! the repository root.
 //!
 //! Manifest shape (schema 1):
 //!
 //! ```toml
 //! schema = 1
-//! arch = "arm64"          # or "amd64"
-//! image = "smoke"
-//!
+//! arch = "amd64"
+//! image = "example"
 //! [[file]]
-//! path = "/init"          # absolute path inside the image
-//! source = "harvey"       # harvey | rust | generated | workspace | tree
-//! from = "build/aarch64/smoke-out/init"   # tree-relative source
-//! mode = "0775"           # octal string
-//!
-//! [[file]]
-//! path = "/amd64/bin/ps"
+//! path = "/amd64/bin/rhello"
 //! source = "rust"
-//! from = "probe/ps.aout"  # workspace-relative r9 artifact
-//! replaces = "amd64/bin/ps"               # the Harvey artifact it stands in for
-//! mode = "0775"                           # optional, defaults to 0755
-//!
-//! [[file]]
-//! path = "/amd64/bin/rhello"              # a NEW member (Phase 9's D-07, 2026-11-29):
-//! source = "rust"                         # no `replaces` when no Harvey member
-//! from = "target/std/x86_64/rhello.elf"   # occupies the path; the artifact is then
-//!                                         # an std build's (cargo xtask std)
-//!
-//! [[file]]
-//! path = "/amd64/bin/stdsuite"            # a TEST target (plan 09-13, STD-07): `test` names
-//! source = "rust"                         # the package's directory under sys/src/libstd_r9
-//! from = "target/std/x86_64/stdsuite.elf" # whose `--test` target the program is
-//! test = "tests"
-//!
-//! [[file]]
-//! path = "/lib/THIRD_PARTY_LICENSES.md"    # ONE repository file (13-08's licence):
-//! source = "workspace"                     # `from` is workspace-relative, no `..`/absolute,
-//! from = "THIRD_PARTY_LICENSES.md"         # the staged copy must resolve in the workspace
-//! mode = "0644"                            # optional, defaults to 0644
-//!
-//! [[file]]
-//! path = "/etc/generated"
-//! source = "generated"
-//! generator = "UNRESOLVED"                # rejected until plan 01-16 registers generators
-//!
-//! [[tree]]
-//! path = "/lib/ndb"                        # image directory
-//! from = "amd64/lib/ndb"                   # tree-relative source directory
-//! members = "smoke-tree.members"           # beside the manifest: `f <rel> <size> <sha256> <mode>`
-//! source = "workspace"                     # optional: harvey (default) | workspace
-//!
-//! [[library]]
-//! name = "libc"                            # tier-0 library audit row (HARN-03)
-//! from = "amd64/lib/libc.a"
-//! in_image = false                         # never staged; libraries are not image members
-//!
+//! from = "target/std/x86_64/rhello.elf"
 //! [[dir]]
 //! path = "/proc"
 //! ```
 //!
-//! HARN-05's enforcement is structural, not documentation: a staged file no
-//! entry produces is `IMAGE-DRIFT unlisted`; a declared entry that is not
-//! staged is `IMAGE-DRIFT missing`; a `[[tree]]` member whose bytes disagree
-//! with its members record is `IMAGE-DRIFT changed`; a `rust` source under a
-//! Harvey tree root, byte-identical to the artifact it replaces, or a new
-//! member (no `replaces`) whose artifact is not an std build's under
-//! `target/std/` or whose path another entry or a Harvey file occupies, is
-//! `IMAGE-PROVENANCE`; a source escaping its allowed root is `IMAGE-PATH`;
-//! and a generated entry naming no registered generator (including the
-//! reserved `UNRESOLVED` the manifest emitter writes) is `IMAGE-GENERATOR`.
+//! `IMAGE-DRIFT` reports missing, unlisted or changed members. Rust artifacts also
+//! undergo provenance checks. Sources must stay inside their allowed roots, and generated
+//! entries must name a registered generator. The manifest emitter's `UNRESOLVED`
+//! placeholder deliberately fails validation.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -144,11 +85,8 @@ pub struct FileEntry {
     /// build stands in for (HARN-05's provenance comparison).
     #[serde(default)]
     pub replaces: Option<String>,
-    /// For `source = "rust"`: the entry is a TEST target of a package under
-    /// `sys/src/libstd_r9/` — this is the package's directory, and the
-    /// target's name is the program's (`from`'s file name).  The std's test
-    /// suite (plan 09-13): r9's own (`tests`), the upstream files'
-    /// (`upstream`).  Without it the entry is an example program's.
+    /// Optional libtest package under `sys/src/libstd_r9/`. Without `test`, the Rust
+    /// program is an example.
     #[serde(default)]
     pub test: Option<String>,
     /// For `source = "generated"`: the registered generator name.
@@ -207,29 +145,24 @@ pub struct LibraryEntry {
     pub name: String,
     /// Tree-relative `.a` path.
     pub from: String,
-    /// Provenance marker carried by the table rows (plan 01-14's row
-    /// shape: every library is a Harvey tree archive today).  Optional so
-    /// a hand-written row without it still parses; when present it must
-    /// be `harvey`.
+    /// Optional archive provenance. When present, it must be `harvey`.
     #[serde(default)]
     pub source: Option<Source>,
-    /// Always `false` in this phase: libraries are not image members.
+    /// Always false in schema 1: library rows are audit-only.
     pub in_image: bool,
 }
 
-/// The supported provenance kinds (D-15's Harvey/Rust marking; `generated`
-/// and `tree` are the later plans' declarative slots; `workspace` stages one
-/// repository file, 13-08's licence).
+/// Manifest source kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Source {
-    /// A file in the resolved Harvey tree.
+    /// A tree-relative file from the bootstrap supply.
     Harvey,
     /// An r9 Rust build artifact (workspace-relative `from`, HARN-05).
     Rust,
-    /// A generated file (plan 01-16 registers the generators).
+    /// A file produced by a registered generator.
     Generated,
-    /// One repository file, workspace-relative `from` (13-08's licence).
+    /// A single workspace-relative repository file.
     Workspace,
     /// Not a file source: a `[[tree]]` table expands a directory.
     Tree,
@@ -330,8 +263,7 @@ pub fn parse_manifest(text: &str) -> Result<Manifest> {
     Ok(manifest)
 }
 
-/// The validation half of [`parse_manifest`] (also useful for a manifest
-/// built in code by a later plan).
+/// Validate a parsed or programmatically constructed manifest.
 pub fn validate(manifest: &Manifest) -> Result<()> {
     validate_image_name(&manifest.image)?;
     if manifest.schema != 1 {
@@ -459,10 +391,8 @@ fn validate_file_entry(file: &FileEntry, image: &str) -> Result<()> {
         Source::Rust => {
             let from = require_field(file, image, "from")?;
             validate_relative(from, image, &format!("entry {} `from`", file.path))?;
-            // `replaces` names the Harvey artifact the entry stands in for.
-            // Without it the entry is a new member (Phase 9's D-07), and
-            // `check_provenance` then requires an std build's artifact at a
-            // path nothing else occupies.
+            // Without `replaces`, provenance checks require a new std artifact at an
+            // unoccupied path.
             if let Some(replaces) = file.replaces.as_deref() {
                 validate_relative(replaces, image, &format!("entry {} `replaces`", file.path))?;
             }
@@ -773,8 +703,7 @@ fn validate_relative(from: &str, image: &str, what: &str) -> Result<()> {
     Ok(())
 }
 
-/// A directory source is one of the file-carrying roots: the Harvey tree or
-/// r9's workspace.  `rust`, `generated` and `tree` are not directory kinds.
+/// Directory entries can read from the bootstrap tree or the workspace.
 fn validate_dir_source(source: Option<Source>, image: &str, what: &str) -> Result<()> {
     match source.unwrap_or(Source::Harvey) {
         Source::Harvey | Source::Workspace => Ok(()),
@@ -786,11 +715,8 @@ fn validate_dir_source(source: Option<Source>, image: &str, what: &str) -> Resul
     }
 }
 
-/// Whether assembling `manifest` reads the resolved Harvey tree at all.
-///
-/// A manifest whose every file and directory is `rust`, `workspace` or a
-/// generator that reads the workspace carries no Harvey dependency: xtask
-/// must not resolve the per-architecture tree variables for it (RETIRE-04).
+/// Tree-relative files, directories, ndb templates and library audit rows require the
+/// bootstrap tree. Workspace-only images can skip resolving it.
 pub fn uses_harvey_tree(manifest: &Manifest) -> bool {
     let harvey = |source: Option<Source>| source.unwrap_or(Source::Harvey) == Source::Harvey;
     manifest.file.iter().any(|file| match file.source {
@@ -1256,10 +1182,7 @@ fn stage_full_with(
     Ok(())
 }
 
-/// The 01-08 entry point (harvey-only manifests): the tree is also the
-/// manifest directory and the workspace.  Kept so no caller breaks; the
-/// rust/generated/tree kinds stage through [`stage_full`] or
-/// [`assemble_checked`].
+/// Stage with a single root for tree sources, the workspace and the manifest directory.
 pub fn stage(manifest: &Manifest, tree: &Path, stage_dir: &Path) -> Result<()> {
     stage_full(manifest, tree, tree, tree, stage_dir)
 }
@@ -1543,15 +1466,9 @@ fn check_drift(
     }
 }
 
-/// HARN-05's Rust provenance rule: a `rust` entry's artifact must resolve
-/// inside the workspace, never under a Harvey tree root (after symlink
-/// resolution), and its bytes must differ from the Harvey artifact it
-/// replaces.  A `replaces` file absent from the tree is itself `IMAGE-PATH`.
-///
-/// A `rust` entry with no `replaces` is a new member (Phase 9's D-07,
-/// HARN-05 amended 2026-11-29): its artifact must be an std build's, under
-/// `target/std/`, and nothing else may occupy its path — another entry, or
-/// a file of the Harvey tree (to stand in for that, `replaces` names it).
+/// Rust artifacts must resolve inside the workspace but outside the supplied tree roots.
+/// Replacements must differ from the original bytes; new members must come from
+/// `target/std/` and use an unoccupied path.
 #[cfg(test)]
 fn check_provenance(
     manifest: &Manifest,
@@ -1562,10 +1479,8 @@ fn check_provenance(
     check_provenance_optional(manifest, Some(tree), harvey_roots, workspace)
 }
 
-/// [`check_provenance`] for a manifest that resolves no Harvey tree: the
-/// workspace containment rule still holds, while `replaces` is history
-/// (there is no Harvey artifact left to compare) and a new member cannot
-/// collide with a tree nothing resolved.
+/// Without a tree, `replaces` records provenance only. Workspace containment and
+/// new-member checks still apply.
 fn check_provenance_optional(
     manifest: &Manifest,
     tree: Option<&Path>,
@@ -1656,8 +1571,7 @@ fn check_provenance_optional(
     Ok(())
 }
 
-/// The new-member half of the Rust provenance rule (Phase 9's D-07): an
-/// std build's artifact, at a path nothing else occupies.
+/// Require a new std artifact at an unoccupied image path.
 fn check_new_member(
     manifest: &Manifest,
     file: &FileEntry,
@@ -2201,9 +2115,8 @@ pub fn assemble_checked(
     )
 }
 
-/// [`assemble_checked`] with the Harvey tree optional (RETIRE-04): a
-/// manifest with no Harvey sources passes `None`, and nothing resolves or
-/// reads a Harvey-tree variable.
+/// Assemble with an optional bootstrap tree. Pass `None` when all inputs are
+/// workspace-local or generated from workspace files.
 pub fn assemble_checked_optional(
     manifest_path: &Path,
     tree: Option<&Path>,
@@ -2333,8 +2246,7 @@ pub fn write_members(list: &[Member], path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Bake `stage_dir` into the `.paq` at `out` with the archive builder
-/// (`tools/r9-mkpaqfs` unless a `--mkpaqfs`/environment override named one).
+/// Bake `stage_dir` into `out` with the resolved archive builder.
 pub fn bake(mkpaqfs: &Path, stage_dir: &Path, out: &Path) -> Result<()> {
     let mut cmd = Command::new(mkpaqfs);
     cmd.arg("-o").arg(out).arg(stage_dir);
@@ -2347,14 +2259,8 @@ pub fn bake(mkpaqfs: &Path, stage_dir: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The example programs a manifest's `rust` entries name — their artifacts
-/// under `target/std/` — for `xtask::std_build` to build before the bake
-/// (Phase 9, STD-K05): a new member's, and a stand-in's (`replaces`, as
-/// `wc`'s port stands in for Harvey's), since the provenance check reads
-/// the artifact's bytes.  The artifact is the ELF the build links,
-/// `<program>.elf` (plan 09-18).  An artifact from somewhere else
-/// (`probe/…`) is not the assembler's to build.  A test target's entry
-/// (`test`, plan 09-13) names its program the same way.
+/// List unique programs to build before staging, including libtest targets. Only Rust
+/// paths under `target/std/` ending in `.elf` participate.
 pub fn std_programs(manifest: &Manifest) -> Vec<String> {
     let mut programs: Vec<String> = Vec::new();
     for file in &manifest.file {
@@ -2371,9 +2277,7 @@ pub fn std_programs(manifest: &Manifest) -> Vec<String> {
     programs
 }
 
-/// The package a manifest's `rust` entry names a test target of — its
-/// `test` (plan 09-13) — for the program `program`; `None` when the entry is
-/// an example program's.
+/// Return the program's libtest package, or `None` for an example or absent entry.
 pub fn std_test_package(manifest: &Manifest, program: &str) -> Option<String> {
     manifest
         .file
@@ -2406,7 +2310,7 @@ pub fn input_paths(
     input_paths_optional(manifest, manifest_dir, Some(tree), workspace)
 }
 
-/// [`input_paths`] with the Harvey tree optional (RETIRE-04).
+/// Collect inputs for the staleness check with an optional bootstrap tree.
 pub fn input_paths_optional(
     manifest: &Manifest,
     manifest_dir: &Path,
@@ -2576,9 +2480,8 @@ pub fn compare_members(assembled: &Assembled, reference: &[Member]) -> Result<()
                         member.path, member.mode, want.mode
                     ));
                 } else if !member.is_dir && r9_member {
-                    // A `rust` member replacing a Harvey binary (HARN-05 /
-                    // plan 06-01) keeps path, kind and mode while its size
-                    // and sha256 differ by nature; reported, not a difference.
+                    // Replacements must retain the path, kind and mode but may differ in
+                    // size and hash.
                     replaced_here.push(format!("  r9-replaced: {}", member.line()));
                 } else if !member.is_dir {
                     if member.size != want.size {
@@ -3009,7 +2912,7 @@ mode = \"0775\"
         assert_eq!(manifest.file[0].source, Source::Rust);
         assert_eq!(manifest.file[0].replaces.as_deref(), Some("amd64/bin/ps"));
 
-        // A new member (Phase 9's D-07): no `replaces` parses.
+        // New members omit `replaces`.
         let text = rust_manifest().replace("replaces = \"amd64/bin/ps\"\n", "");
         let manifest = parse_manifest(&text).unwrap();
         assert_eq!(manifest.file[0].replaces, None);
@@ -3019,8 +2922,7 @@ mode = \"0775\"
         assert!(err.contains("requires `from`"), "{err}");
     }
 
-    /// A `rust` entry's `test` names the package whose test target the
-    /// program is (plan 09-13): one name, and no other source carries it.
+    /// Only Rust entries may name a test package, using a single directory name.
     #[test]
     fn a_rust_entry_names_its_test_package_and_no_other_source_does() {
         let suite = rust_manifest()
@@ -3049,7 +2951,7 @@ mode = \"0775\"
         }
     }
 
-    /// A `workspace` entry: one repository file (13-08's licence).
+    /// A single workspace file.
     fn workspace_manifest() -> String {
         "\
 schema = 1
@@ -3507,9 +3409,8 @@ members = \"t.members\"
         assert!(err.contains("identical to the Harvey artifact"), "{err}");
     }
 
-    /// A new member (Phase 9's D-07): an std build's artifact at a path
-    /// nothing else occupies passes; one outside target/std/, or one whose
-    /// path another entry or a Harvey file occupies, is `IMAGE-PROVENANCE`.
+    /// A new member must come from `target/std/` and cannot shadow another entry or tree
+    /// file.
     #[test]
     fn a_new_rust_member_must_be_an_std_builds_artifact_at_an_unoccupied_path() {
         let new_member = "\
@@ -3599,16 +3500,12 @@ source = \"rust\"
 from = \"target/std/x86_64/stale.aout\"
 ";
         let manifest = parse_manifest(text).unwrap();
-        // The artifact under target/std/ is the ELF cargo xtask std links
-        // (plan 09-18); the a.out name it had until then is nobody's.
+        // Only the ELF path identifies a program to build.
         assert_eq!(std_programs(&manifest), vec!["rhello".to_string(), "wc".to_string()]);
     }
 
-    /// Every manifest under the tree's `xtask/manifests/` parses with the
-    /// engine's own parser.  Until this test a manifest nothing parsed at
-    /// test time was first read by the gate that assembles it, minutes in:
-    /// on 2026-12-06 plan 09-18's toolchain step left a stray backslash in
-    /// eighteen entries, and the std gate was the first to say so.
+    /// Parse every committed manifest, including images not assembled by the default
+    /// gates.
     #[test]
     fn every_committed_manifest_parses() {
         fn manifests(dir: &Path, found: &mut Vec<PathBuf>) {
@@ -3657,10 +3554,7 @@ from = \"target/std/x86_64/stale.aout\"
         assert!(err.contains("added: amd64/bin/rhello"), "{err}");
     }
 
-    /// A `source = "rust"` entry that replaces an existing Harvey path
-    /// (plan 06-01: `/amd64/bin/hfactotum` with `replaces = ...`) differs
-    /// in size and sha256 by nature and is reported as `r9-replaced:` rather
-    /// than failing D-29 — while kind and mode mismatches still fail.
+    /// A Rust replacement may change size and hash while retaining kind and mode.
     #[test]
     fn compare_members_allows_r9_replaced_members_matching_kind_and_mode() {
         let member = |path: &str, size: u64, sha: &str| Member {
@@ -4443,9 +4337,8 @@ tokens = ["@GUESTV4@", "@MASKV4@", "@GWV4@", "@ETHER@"]
         assert!(err.contains("seam"), "{err}");
     }
 
-    /// RETIRE-04: a manifest with no tree-relative source resolves no
-    /// supply; every staged amd64 image is now the proof (Phase 12 moved
-    /// the text fixtures and Phase 16 the six carried compilers).
+    /// The listed amd64 images need no tree-relative sources. The library audit still
+    /// does.
     #[test]
     fn the_migrated_amd64_manifests_carry_no_harvey_sources() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("manifests/amd64");

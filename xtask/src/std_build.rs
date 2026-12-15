@@ -1,37 +1,10 @@
-//! Building a program with `std` for r9 end to end (Phase 9, STD-01;
-//! `cargo xtask std`): the overlay applied to a copy of the toolchain's
-//! `library/`, `std` and the program built by `cargo -Zbuild-std` against
-//! that copy — and the ELF64 it links, left where the image manifest stages
-//! it: the kernel loads it by its program headers (plan 09-18, STD-K06).
-//!
-//! What the first slice measured, each step resting on it
-//! (`09-RESEARCH.md` §1): the target JSON is strict about its width fields
-//! and takes an unknown `os`; `compiler-builtins-mem` supplies the `mem*`
-//! symbols a target without a libc needs; the user linker script must reach
-//! the final crate only (in `RUSTFLAGS` it fails the host's build scripts);
-//! the entry is what the ELF header names — `_start`, which calls the C
-//! `main` rustc generates.
-//!
-//! The linker script (`ld/<arch>-r9-user.ld`) gives the kernel's table what
-//! it asks (`port/src/image.rs`): the text executable from the image's base,
-//! the rodata read-only and the data with the bss writable, each on pages
-//! of its own, and `_end` at the bss's end, the page after which the heap
-//! begins.  A shipped program keeps its symbols and carries no DWARF — the
-//! examples' profiles say so (`debug = 0`, `strip = "none"`) — and
-//! `cargo xtask symbolize` reads them at a fault.
-//!
-//! A RAW program — one whose root says `#![no_std]` (plan 09-05's `segtest`) —
-//! links no std, so it brings its own `_start` (the overlay's `rt.rs` is std's)
-//! and names its syscalls through the overlay's `raw.rs`, included by path; it
-//! is built against `core` alone, by the same three steps and to the same
-//! ELF.
-//!
-//! A TEST TARGET (plan 09-13, STD-07) is built by the same three steps with
-//! the test crate beside the std and `--test` naming the target
-//! (`build_test`): r9's own suite (`sys/src/libstd_r9/tests`) and the
-//! upstream files' (`std_upstream`).  The executable is libtest's harness,
-//! and cargo files it under a name of its own, so the build reads its path
-//! from cargo's JSON.
+//! `cargo xtask std` applies the overlay to a copy of the toolchain library and uses
+//! `-Zbuild-std` to produce the ELF named by the image manifest. Pass the guest linker
+//! script only to the final crate: global flags would also affect host build scripts.
+//! The script separates executable text, read-only data and writable data on page
+//! boundaries. `_end` marks the end of BSS. Raw programs supply their own `_start` and
+//! build against core. Test targets use libtest; Cargo's JSON identifies the hashed
+//! executable path.
 
 use std::{
     ffi::OsString,
@@ -102,18 +75,8 @@ pub const WRAPPER_ENV: &str = "R9_XTASK_RUSTC_WRAPPER";
 /// The one crate whose lints this build reads.
 pub const LINTED_CRATE: &str = "std";
 
-/// cargo hands rustc `--cap-lints allow` for every crate that is not a
-/// workspace member — the ones `-Zbuild-std` rebuilds among them — and
-/// under that cap no lint fires from any source.  The overlay is compiled
-/// inside `std`, so its `#![forbid(unsafe_code)]` and std's own
-/// `#![deny(fuzzy_provenance_casts)]` were declarations from plan 09-01
-/// until plan 09-07's verification built a deliberate `unsafe` block under
-/// the first (`09-07-LINTCAP.log`).  So `build` puts this binary between
-/// cargo and rustc, and the wrapper takes the cap off one crate's command
-/// — the one the overlay is in; every other command is passed on as cargo
-/// wrote it.
-///
-/// `args` are rustc's, as cargo hands them after rustc's own path.
+/// Remove Cargo's lint cap only for `std`. The overlay compiles inside that dependency,
+/// so the default `--cap-lints allow` would silence its unsafe-code lints.
 pub fn uncapped(args: &[OsString]) -> Option<Vec<OsString>> {
     let name = args.windows(2).position(|pair| pair[0] == "--crate-name")? + 1;
     if args[name].to_str() != Some(LINTED_CRATE) {
@@ -210,21 +173,12 @@ pub fn build(
     stage(workspace, arch, program, &elf)
 }
 
-/// A test target's package: `sys/src/libstd_r9/<package>`, a directory with
-/// a Cargo.toml whose `[[test]]` targets the builder builds (plan 09-13).
+/// Directory containing the package's `[[test]]` targets.
 pub fn test_package_dir(workspace: &Path, package: &str) -> PathBuf {
     libstd(workspace).join(package)
 }
 
-/// Build the test target `target` of the package `package` for `arch`
-/// (plan 09-13, STD-07): a libtest binary — r9's own suite (`tests`), or
-/// one of the upstream files' (`upstream`).  The same three steps as a
-/// program's (`build`), with the test crate built beside the std and the
-/// target selected by `--test`: the executable is then libtest's harness
-/// over the target's tests.  It has no name of its own — cargo files it as
-/// `deps/<target>-<hash>` — so the build reads where it is from cargo's own
-/// account of what it built.  The answer is the ELF64 it leaves, where the
-/// manifests' `rust` entries with a `test` key name it.
+/// Build a guest libtest executable and stage its ELF at the path named by the manifest.
 pub fn build_test(
     workspace: &Path,
     arch: Arch,
@@ -234,9 +188,7 @@ pub fn build_test(
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     // 1. The overlay over a fresh copy of the toolchain's library/.
     let overlay = apply_overlay(workspace, arch)?;
-    // Upstream's own tests (plan 09-13, `std_upstream`) have a package
-    // written for them, every target's path into that copy; r9's own suite
-    // is a directory under the std's.
+    // Upstream targets share a generated package rooted in the patched library copy.
     let dir = if package == std_upstream::PACKAGE {
         std_upstream::write_package(workspace, &overlay.join("std"))?
     } else {
@@ -323,13 +275,8 @@ fn build_test_target(
     stage(workspace, arch, target, &elf)
 }
 
-/// Build upstream's own test targets `targets` for `arch` (plan 09-13,
-/// STD-07: `std_upstream::TARGETS`' names): the image's entries name them
-/// one by one.  The overlay is copied and edited once for all of them, and
-/// the package is written once; then a cargo for each, as `build_test` has
-/// it — cargo takes extra rustc arguments for one target alone (as `build`
-/// notes of `cargo rustc`), and the std the first cargo builds is fresh for
-/// the rest.  The ELFs are where the manifests name them.
+/// Prepare the overlay and upstream package once. Each target needs its own `cargo rustc`
+/// invocation for the final linker arguments, but can reuse the same std build.
 pub fn build_upstream_tests(
     workspace: &Path,
     arch: Arch,
@@ -690,10 +637,7 @@ mod tests {
         );
     }
 
-    /// One `compiler-artifact` line as cargo wrote it for the suite's test
-    /// target at its first build with the harness flag (cargo
-    /// 1.95.0-nightly, 2026-01-30): the tree's directory standing for `/w`,
-    /// the hash cargo's own.
+    /// Sample Cargo artifact record with `/w` standing in for the workspace.
     const ARTIFACT: &str = concat!(
         "{\"reason\":\"compiler-artifact\",",
         "\"package_id\":\"path+file:///w/sys/src/libstd_r9/tests#stdsuite@0.1.0\",",

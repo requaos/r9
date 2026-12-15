@@ -1,38 +1,8 @@
-//! The unsafe policy of the r9 std overlay (Phase 9's D-08), held where
-//! the compiler's own lints cannot reach it.
-//!
-//! The overlay (`sys/src/libstd_r9/overlay/files/std/src/…`) is compiled
-//! inside `std` by `-Zbuild-std`.  Its rustc lints are enforced since plan
-//! 09-07's repair: `std_build` lifts cargo's lint cap for the crate `std`,
-//! so a file's `#![forbid(unsafe_code)]` fails the build when it is broken
-//! (until then cargo's `--cap-lints allow` silenced everything —
-//! `09-07-LINTCAP.log`).  The kernel's other lock is clippy's
-//! `undocumented_unsafe_blocks`, every `unsafe` under a `SAFETY:`
-//! comment; that is not a rustc lint, and no clippy run reads a crate
-//! cargo rebuilds.  This module holds the overlay to the same two rules by
-//! reading its files, in `cargo xtask test`:
-//!
-//!   * a file that holds an unsafe OPERATION is one of the named floors
-//!     (`FLOORS`): a block, an `unsafe impl`, an `unsafe trait` or an
-//!     extern block is the floor's alone;
-//!   * every other file says `#![forbid(unsafe_code)]`, by which rustc fails
-//!     the build on any `unsafe` in it — except under a directory that must
-//!     DECLARE an `unsafe fn` (an upstream trait's method, a public
-//!     signature).  `#![forbid(unsafe_code)]` rejects the declaration itself
-//!     ("declaration of an unsafe method"), and what a module's file says
-//!     reaches every submodule of it, so such files are kept under a named
-//!     signature directory (`SIGNATURES`; Phase 9's D-22, plan 09-19).
-//!     Every file under one says `#![deny(unsafe_op_in_unsafe_fn)]`, by
-//!     which rustc fails the build on an operation in a signature's body,
-//!     and this lint fails on any other `unsafe` construct there.  A
-//!     signature is no floor — no operation is under the directory — and a
-//!     directory joins the list as a reviewed act, as a floor is added;
-//!   * every `unsafe` block, function, impl, trait or extern block has a
-//!     `// SAFETY:` comment above it — or, a function, an impl or a trait,
-//!     a `# Safety` section in its documentation: clippy's rule.
-//!
-//! The root is the overlay's whole `std/src` (since plan 09-19, when
-//! `std/src/os/` joined `std/src/sys/`): every `.rs` file under it is read.
+//! Check all Rust files in the r9 `std/src` overlay. `std_build` uncaps rustc lints for
+//! `std`, but Clippy does not inspect the overlay inside `-Zbuild-std`. This scan
+//! requires safety documentation and restricts unsafe operations to `FLOORS`.
+//! `SIGNATURES` permits required unsafe declarations without granting permission for
+//! unsafe operations; other files must forbid unsafe code.
 
 use std::{
     ffi::OsStr,
@@ -51,11 +21,8 @@ pub const FLOORS: &[&str] = &[
     "sys/thread_local/key/r9.rs",
 ];
 
-/// The overlay's signature directories, relative to its `std/src`: the
-/// directories under which a file may declare an `unsafe fn` and hold no
-/// operation (the module's header).  A directory joins this list as a
-/// reviewed act, as a floor is added: `os/fd` with `std::os::fd`, and
-/// `os/r9` with the fork of `std::os::r9` (plan 09-19, its third step).
+/// Reviewed directories that may declare unsafe functions but may not perform unsafe
+/// operations.
 pub const SIGNATURES: &[&str] = &["os/fd", "os/r9"];
 
 /// The kind of `unsafe` a construct is, as a finding names it.

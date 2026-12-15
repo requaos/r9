@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# nix/gates/sd-r9-x64.sh — the x86_64 virtio-blk persistence gate (Phase
-# 13, plan 13-01, STOR-14).
+# Check virtio-blk persistence across x86_64 boots.
 #
 # Boots q35 at `-smp 2` TWICE over one ISO and one pair of 64 MiB disk
 # images — the first disk the transitional virtio-blk-pci (1af4:1001),

@@ -1,36 +1,7 @@
 #!/usr/bin/env bash
-# nix/gates/mem-pressure-r9-x64.sh — the packaged x86_64 small-memory pressure
-# gate as an r9 flake app (phase 05, MEM-10/MEM-15/MEM-16/MEM-17, D-17).
-#
-# nix/gates/smoke-r9-x64.sh's chain-leg pipeline, changed so the guest boots
-# with a REAL but SMALL managed frame pool below the evictor low-water mark:
-#
-#   * the composed ISO's GRUB bootconf append carries
-#     `palloc_max_frames=2048` (R9_PALLOC_MAX_FRAMES) — an 8 MiB bounded
-#     PAGE_ALLOC pool read from the Multiboot2 cmdline;
-#   * the guest runs with `-m $R9_MEM` (default 256M) and `-smp 2`, safely
-#     above the static footprint (MOD_STASH_SIZE 64 MiB +
-#     GLOBAL_HEAP_SIZE 32 MiB `.bss`) so the .bss/initrd still fit while the
-#     managed pool stays tiny;
-#   * the image is `mempressure` (xtask/manifests/amd64/mempressure.toml):
-#     the chain image plus seq(1) and sort(1), and the load is the
-#     aarch64 gate's bounded burst, `hseq 1 N | hsort > /dev/null`
-#     (R9_PRESSURE_LINES): hsort's line table needs more frames than the
-#     pool has free, so the live evictor runs, and the total stays inside
-#     what it can reclaim.  The exec-churn loop and background
-#     pinned-reader pipeline this gate used before never exhausted the pool
-#     (measured 2026-11-28: evict_calls=0).
-#
-# gates/x86_64/mem-pressure.expect asserts `palloc: managed_frames=2048`,
-# drives the bounded burst and a byte-identical re-fault from Harvey's rc
-# shell, reads `cat '#c/swap'`'s memory counters (served by
-# port/src/devcons.rs from port::palloc::evictor_stats()), and requires
-# dropped_text > 0, dropped_data > 0, evict_calls > 0, reclaimed > 0,
-# free_failures == 0 and MEM_PRESSURE_OK.  pinned_skipped is reported but
-# not asserted: no userland path in this image can pin a CACHED page (the
-# 05-21 structural finding); the host integration test
-# port/src/pagecache.rs::pinned_cached_page_is_skipped_until_unpinned proves
-# the pin path instead.
+# Cap managed frames through the Multiboot2 command line while leaving room for the kernel
+# and initrd. The hseq/hsort burst forces eviction; the driver checks refaulted bytes and
+# reclaim counters. Cached-page pinning is covered by host tests.
 #
 # Env contract:
 #   R9_ROOT             the r9 checkout root (default $PWD).
@@ -50,7 +21,7 @@
 # Hygiene: capture rm -f'd BEFORE launch; group-kill on every exit path; the
 # EXIT trap sweeps survivors via a bracket-fixed pkill keyed on R9_RUN_TAG.
 #
-# usage: nix run .#mem-pressure-r9-x64   (from the r9 repo root)
+# usage: nix run .#boot-r9-mem-pressure-x64
 
 set -euo pipefail
 

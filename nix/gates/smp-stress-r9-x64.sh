@@ -1,29 +1,7 @@
 #!/usr/bin/env bash
-# nix/gates/smp-stress-r9-x64.sh — the packaged x86_64 two-CPU stress gate as
-# an r9 flake app (phase 05, SMP-08/SMP-09/MEM-17, D-24/D-27/D-28).
-#
-# nix/gates/smoke-r9-x64.sh's chain-leg pipeline, changed in exactly two
-# places: the composed ISO is built with the bootconf append
-# `--append="aeadloop=1"` (the real x86_64 GRUB Multiboot2 cmdline delivery —
-# the exact nix/gates/smoke-r9-x64.sh:223 mechanism; NEVER a QEMU `-append`
-# with `-cdrom`), so the in-kernel 9P2000.aead loopback server starts and
-# publishes #M (D-28); and the driver is gates/x86_64/smp-stress.expect,
-# which drives concurrent opens/reads/clunks over '#M/data0'..'#M/data7' plus
-# exec churn across both CPUs under timer interrupts (D-27).
-#
-# The pipeline, each step loud on failure:
-#
-#   1. the image — `cargo xtask image --arch x86-64 --image smpstress`
-#      writes target/images/x86_64/smpstress.paq (the chain image plus
-#      wc(1); nothing is written outside the checkout, HARN-02).
-#   2. compose the ISO — r9's exported iso-builder (R9_ISO_BUILDER) builds
-#      the ISO from the pinned kernel-x64 + the smp-stress bake as
-#      /boot/bootfs.paq, with `--append="aeadloop=1"` on the GRUB bootconf.
-#   3. smp-stress — gates/x86_64/smp-stress.expect spawns qemu with `-M q35`,
-#      `-smp 2` and the composed ISO on `-cdrom` (no QEMU `-append`) and
-#      asserts the SMP, SIMD and aeadloop markers, drives the #M read/clunk
-#      + exec-churn load from Harvey's rc shell, and proves SMP_STRESS_OK
-#      with zero watchdog/panic/rank faults.
+# Stress concurrent #M reads and exec activity on two x86_64 CPUs. Deliver `aeadloop=1`
+# through GRUB's Multiboot2 command line; QEMU's `-append` does not apply to a CD-ROM
+# boot.
 #
 # Env contract:
 #   R9_ROOT             the r9 checkout root (default $PWD).
@@ -41,7 +19,7 @@
 # spawn's process group on every exit path; this script's EXIT trap sweeps any
 # survivor via a bracket-fixed pkill keyed on R9_RUN_TAG.
 #
-# usage: nix run .#smp-stress-r9-x64   (from the r9 repo root)
+# usage: nix run .#boot-r9-smp-stress-x64
 
 set -euo pipefail
 

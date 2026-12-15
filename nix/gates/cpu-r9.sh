@@ -1,37 +1,6 @@
 #!/usr/bin/env bash
-# nix/gates/cpu-r9.sh — the arm64 cpu fixture gate as an r9 flake app
-# (plan 01-30, D-07/D-09/D-16/D-19, HARN-08; moved from Harvey bd7a698's
-# nix/cpu-r9.sh, 20-16/ARM-11).  ONE arm64 boot exercises every cpu-port
-# arm live:
-#
-#   - the boot string (/chosen/bootargs = init=/arm64/init -c, 20-13)
-#     reaches the kernel's env seed (`devenv: bootconf ...`), so boot
-#     execs init -c and init's cpustart runs /rc/bin/cpurc;
-#   - cpurc itself, and /lib/shebangecho, run through the kernel's #!
-#     exec pre-pass (20-14);
-#   - wstat, fwstat and remove validate the stat buffer and refuse by
-#     name (cpuprobe stat, 20-14);
-#   - devcap accepts a caphash write, refuses a bogus capuse with its
-#     own message and removes caphash (cpuprobe cap + rm, 20-15);
-#   - devssl carries a round trip and a mount (sslprobe -m, 20-15).
-#
-# The terminal CONTROL leg is boot-r9-smoke: the same image, the
-# kernel-virt (virtshell) kernel and no boot string, so init -t runs
-# termrc and cpurc never runs.
-#
-# The pipeline is nix/gates/smoke-r9.sh's (image -> DTB patch -> expect),
-# with three differences:
-#   1. R9_BOOTARGS defaults to `init=/arm64/init -c' (a caller's value
-#      wins) and is written to /chosen/$R9_BOOTARGS_PROP (default
-#      bootargs, the carrier 20-13 confirmed) of the DTB copy;
-#   2. the capture is $R9_GATE_OUT/cpu-r9.log (env R9_CPU_LOG);
-#   3. the driver is gates/aarch64/cpu-r9.expect.
-#
-# The image — `cargo xtask image --arch aarch64 --image bootfs` from the
-# r9 checkout — replaces Harvey's in-checkout userland build and bake:
-# the engine stages from the read-only flake tree and writes
-# target/images/aarch64/bootfs.paq.  Nothing is written into the Harvey
-# tree (HARN-02) and no namespace transport (lima) is involved.
+# Boot the arm64 CPU fixture with `init=/arm64/init -c` in the DTB. The driver checks
+# bootconf delivery and cpurc's script, file, capability and SSL probes in the same guest.
 #
 # Env contract:
 #   R9_ROOT        the r9 checkout root (default $PWD); the app is run
@@ -53,10 +22,6 @@
 # driver kills qemu's process group on every exit path, and the EXIT
 # trap sweeps any survivor keyed on this run's unique R9_RUN_TAG.
 #
-# Wrapper provides (the flake app's runtimeInputs): PLAN9 with $PLAN9/bin
-# LAST on PATH; the Rust toolchain (cargo xtask image); qemu, dtc
-# (fdtput), git and expect.  Standalone use needs the same tools on PATH.
-#
 # usage: nix run .#boot-r9-cpu   (from the r9 repo root)
 
 set -e
@@ -66,7 +31,7 @@ R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/cpu-r9}"
 
 err() { echo "error: $*" >&2; exit 1; }
 
-# --- step 0: the tree, checkout and kernel package contract -----------
+# Check the checkout and kernel package.
 
 [ -f "$R9_ROOT/Cargo.toml" ] \
 	|| err "R9_ROOT=$R9_ROOT is not an r9 checkout (missing Cargo.toml) — run the app from the r9 repo root"
@@ -127,7 +92,7 @@ echo "== kernel:      $R9_KERNEL"
 echo "== dtb:         $R9_DTB_SRC"
 echo "== shape:       $R9_MACHINE accel=$R9_ACCEL cpu=$R9_CPU"
 
-# --- step 1: the bootfs image (r9's assembler replaces Harvey's bake) --
+# Assemble bootfs.
 
 mkdir -p "$R9_GATE_OUT"
 echo "== step 1/3: assembling image bootfs (cargo xtask image --arch aarch64 --image bootfs)"
@@ -137,7 +102,7 @@ R9_INITRD="$R9_ROOT/target/images/aarch64/bootfs.paq"
 [ -s "$R9_INITRD" ] || err "$R9_INITRD missing/empty after assembly (the bootfs manifest bakes it)"
 echo "== image ok: $R9_INITRD"
 
-# --- step 2: DTB patch (the Phase-4 fdtput recipe; see the header) ----
+# Patch a private copy of the DTB.
 
 TMPD=$(mktemp -d "$R9_GATE_OUT/run.XXXXXX")
 # The per-run unique tag — exported so cpu-r9.expect adds it to
@@ -180,9 +145,7 @@ LO=$(printf '0x%x' $((END & 0xffffffff)))
 fdtput -t x "$DTB" /chosen linux,initrd-end "$HI" "$LO" \
 	|| err "fdtput linux,initrd-end patch failed"
 
-# the cpu boot string (20-13's carrier): init=/arm64/init -c unless the
-# caller set R9_BOOTARGS; written as a string property on /chosen of
-# the throwaway copy for the kernel's DTB bootconf reader.
+# Use CPU startup unless the caller overrides the boot string.
 R9_BOOTARGS="${R9_BOOTARGS:-init=/arm64/init -c}"
 R9_BOOTARGS_PROP="${R9_BOOTARGS_PROP:-bootargs}"
 echo "   bootargs: /chosen/$R9_BOOTARGS_PROP = '$R9_BOOTARGS'"

@@ -1,26 +1,12 @@
-//! r9-netdev-args — the exported netdev emitter front-end (16-01
-//! Task 3, D-05): prints the qemu netdev argv tokens for a mode, one
-//! space-separated line on stdout (tokens contain no spaces; Harvey
-//! consumes via word splitting at the 16-04 pin advance).  Every
-//! token comes from the ONE shared builder —
-//! xtask::config::netdev_args_checked — never assembled here; this
-//! front-end only parses --mode/--pcap/--config and prints.
-//!
-//! Default config: the committed config_q35shell.toml embedded at
-//! build time (xtask::DEFAULT_NETDEV_CONFIG) — ONE committed TOML is
-//! the single source, build-time embedded, no copied data.
-//! `--config <path>` overrides with an explicit file.  The mode name
-//! is validated against the fixed set before any argv exists — no
-//! shell passthrough (T-16-01).
+//! Print the shared q35 network builder's arguments as one space-separated line for the
+//! gate scripts. Use the embedded q35shell config unless `--config` supplies a file.
 
 use std::process::exit;
 
 use xtask::DEFAULT_NETDEV_CONFIG;
 use xtask::config::{Configuration, netdev_args_checked};
 
-/// The committed usage contract — the pipe-separated mode list is
-/// part of the interface (Harvey-side consumers and the phase verify
-/// grep it verbatim).
+/// The pipe-separated mode list is part of the CLI contract.
 const USAGE: &str = "usage: r9-netdev-args --mode slirp|tap|vmnet [--pcap <path>] [--config <path>]";
 
 /// Print the usage line plus the specific grievance to stderr and
@@ -69,9 +55,7 @@ fn main() {
         Some(m) => m,
         None => usage_exit("--mode is required"),
     };
-    // The fixed selector set, validated before any argv exists
-    // (T-16-01: the only runtime input is the mode name, and it never
-    // reaches qemu unvalidated).
+    // Reject unknown selectors before generating arguments.
     match mode.as_str() {
         "slirp" | "tap" | "vmnet" => {}
         _ => usage_exit(&format!("unknown mode `{mode}`")),

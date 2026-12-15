@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# nix/gates/mesh-two-vm-x64.sh — the unprivileged two-guest mesh gate on
-# x86_64 (DIST-15 Part B, plan 06-08).
+# Unprivileged two-guest mesh check on x86_64.
 #
 # Two q35 guests on slirp: Node A carries hostfwd host 19564 -> guest 564;
 # Node B dials 10.0.2.2:19564, mounts /mnt and executes
