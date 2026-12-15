@@ -474,13 +474,6 @@ impl<'a> StatWriter<'a> {
     }
 }
 
-#[allow(dead_code)]
-pub struct Device {
-    _dc: u32,
-    _name: &'static str,
-    _attached: bool,
-}
-
 pub trait Dev {
     fn reset();
     fn init();

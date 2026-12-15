@@ -142,12 +142,6 @@ impl PhysRange {
         Self(start..PhysAddr(start.0 + len as u64))
     }
 
-    #[allow(dead_code)]
-    pub fn offset_addr(&self, offset: u64) -> Option<PhysAddr> {
-        let addr = self.0.start + offset;
-        if self.0.contains(&addr) { Some(addr) } else { None }
-    }
-
     pub fn start(&self) -> PhysAddr {
         self.0.start
     }

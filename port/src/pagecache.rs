@@ -917,14 +917,6 @@ impl<F: Frames> PageCache<F> {
     pub(crate) fn blocks(&self) -> usize {
         self.under(|state, _| state.table.blocks())
     }
-
-    /// The home block of `key` in the current table (host tests): keys of
-    /// one block are what the clock's pins need.
-    #[cfg(test)]
-    pub(crate) fn home_block_of(&self, key: PageKey) -> usize {
-        let blocks = self.blocks();
-        ds::tpht::feistel::split(key.packed(), blocks.trailing_zeros()).0
-    }
 }
 
 impl<F: Frames> Default for PageCache<F> {

@@ -417,12 +417,6 @@ impl EtherDev {
         let frame = craft_gratuitous_arp(self.mac, ip);
         self.emit(frame);
     }
-
-    /// The drop counter (observability).
-    #[allow(dead_code)]
-    pub(crate) fn dropped(&self) -> u64 {
-        self.dropped
-    }
 }
 
 impl Drop for EtherDev {

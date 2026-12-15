@@ -28,8 +28,6 @@
 //! base body's `fid`).  The server end opens the sealed packets, dispatches
 //! through the real `FidTable`, and answers sealed.
 
-#![allow(dead_code)]
-
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::{Arc, Weak};
@@ -1604,13 +1602,9 @@ pub(crate) struct SealedReadIo {
 }
 
 impl SealedReadIo {
-    /// Pull exactly one sealed reply off the wire, open it, and enqueue the
-    /// reconstructed plaintext 9P frame (recording a new-fid reply's handle).
-    fn pull_one(&mut self) -> Result<()> {
-        self.pull_one_deadline(0)
-    }
-
-    /// `pull_one` under a per-RPC deadline (`0` = the transport's own).
+    /// Pull exactly one sealed reply off the wire under a per-RPC deadline
+    /// (`0` = the transport's own), open it, and enqueue the reconstructed
+    /// plaintext 9P frame (recording a new-fid reply's handle).
     fn pull_one_deadline(&mut self, timeout_ms: u64) -> Result<()> {
         let mut prefix = [0u8; 4];
         let len = {
@@ -1725,7 +1719,12 @@ impl MntIo for SealedReadIo {
 /// A live in-kernel loopback mount (only ever built behind `aeadloop=1`).
 pub struct Loopback {
     root: Chan,
+    /// The loopback's real server `FidTable` (read by the host pins' reclaim
+    /// window only, never by a production path).
+    #[cfg_attr(not(test), allow(dead_code))]
     table: Arc<FidTable>,
+    /// The synthetic server's read counter (the host cache pin only).
+    #[cfg_attr(not(test), allow(dead_code))]
     reads: Arc<core::sync::atomic::AtomicU64>,
 }
 
@@ -1740,18 +1739,16 @@ impl Loopback {
         crate::devmnt::clone_chan(&self.root)
     }
 
-    pub(crate) fn table(&self) -> &Arc<FidTable> {
-        &self.table
-    }
-
     /// How many `LoopVfs::read` calls the synthetic server served (the
     /// zero-network-packet cache pin).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn data_reads(&self) -> u64 {
         self.reads.load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// Arm the post-restart reclaim grace window on the loopback's real
     /// `FidTable`; `devmnt::poll_sessions` sweeps at the deadline.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn arm_reclaim(&self, now_ms: u64, grace_ms: u64) -> crate::fid::ReclaimWindow {
         crate::fid::open_reclaim_window(&self.table, now_ms, grace_ms)
     }

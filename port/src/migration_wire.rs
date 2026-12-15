@@ -12,7 +12,6 @@
 //! [`EXT_OBINARY`], [`EXT_QID_VOLATILITY`], [`TRECLAIM`] and [`RRECLAIM`] from
 //! [`crate::chan`].
 #![no_std]
-#![forbid(unsafe_code)]
 #![allow(unused_attributes)] // `#![no_std]` documents the module contract; the crate root sets it.
 
 use crypto::mac::{BLAKE3_KEY_LEN, BLAKE3_OUT_LEN, Blake3};

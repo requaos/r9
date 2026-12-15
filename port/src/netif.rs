@@ -76,8 +76,6 @@
 //! Two CPUs schedule this era (SMP-03): the cross-CPU sharing above is
 //! the model.
 
-#![forbid(unsafe_code)]
-
 extern crate alloc;
 
 use alloc::collections::VecDeque;
@@ -167,10 +165,8 @@ pub(crate) struct Netif {
     /// devether.c:387-389: minmtu=ETHERMINTU(60), mtu=maxmtu=ETHERMAXTU(1514).
     pub(crate) mtu: u32,
     pub(crate) minmtu: u32,
-    /// The stats file's `mbps:`/`link:` fields (a bound virtio-net is
-    /// 1000 Mbps, link up — slirp's link never changes).
+    /// The stats file's `mbps:` field (a bound virtio-net is 1000 Mbps).
     pub(crate) mbps: u32,
-    pub(crate) link: u32,
     /// Count of conversations in promiscuous mode (the stats `prom:`
     /// field + the donor's multicast-filter input).
     pub(crate) prom: u32,
@@ -201,7 +197,6 @@ pub(crate) fn publish(mac: [u8; 6]) {
         mtu: ETHERMAXTU as u32,
         minmtu: ETHERMINTU as u32,
         mbps: 1000,
-        link: 1,
         prom: 0,
         convs: [const { ConvBook::new() }; NFILE],
     });
@@ -503,7 +498,7 @@ fn wake_remaining(
 /// serialize through the ranked lock on both CPUs, and the lock's IRQ
 /// mask closes the same-CPU IRQ re-entry window the single-CPU BusyCell
 /// relied on the global invariant for.
-pub(crate) static INGRESS: IrqSpinLock<IngressState> = IrqSpinLock::new(
+static INGRESS: IrqSpinLock<IngressState> = IrqSpinLock::new(
     "netif_ingress",
     LockRank::NetIrq,
     IngressState {

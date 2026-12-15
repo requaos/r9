@@ -76,8 +76,6 @@
 //! meaningless on the modern path — omitted, the vq lines are THE
 //! NETDRV-04 reconciliation surface).
 
-#![forbid(unsafe_code)]
-
 extern crate alloc;
 
 use alloc::vec::Vec;

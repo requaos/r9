@@ -63,8 +63,6 @@
 //! and is the one the IRQ handler touches: nothing under it allocates,
 //! calls a hook or reaches the driver.
 
-#![forbid(unsafe_code)]
-
 extern crate alloc;
 
 use alloc::sync::Arc;

@@ -361,7 +361,7 @@ fn putb(uart: &dyn Uart, b: u8) {
 
 #[cfg(test)]
 pub(crate) mod test_hooks {
-    use super::{IPRINTLOCK, PRINTLOCK};
+    use super::IPRINTLOCK;
     use core::cell::Cell;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -392,11 +392,6 @@ pub(crate) mod test_hooks {
     /// A lock node that outlives the function, for a guard a test holds.
     fn node() -> &'static LockNode {
         Box::leak(Box::new(LockNode::new()))
-    }
-
-    /// Hold the thread-context print lock, as a wedged printer would.
-    pub fn hold_printlock() -> LockGuard<'static, ()> {
-        PRINTLOCK.lock(node())
     }
 
     /// Hold the interrupt path's lock, as a wedged CPU mid-report would.

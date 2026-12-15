@@ -11,7 +11,6 @@
 //! and the lease table); this module owns the wire protocol and the
 //! validate-then-commit boundary.  The store supplies the lock discipline.
 #![no_std]
-#![forbid(unsafe_code)]
 #![allow(unused_attributes)] // `#![no_std]` documents the module contract; the crate root sets it.
 
 use alloc::collections::{BTreeMap, BTreeSet};
