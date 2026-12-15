@@ -384,22 +384,35 @@ impl GpuiCompositor {
             let Some(window) = wm.window(id) else { continue };
             let focused = window.current;
             let geom = WindowGeometry::new(window.rect, t.border_width, true);
+            let title = geom.titlebar().filter(|r| !r.is_empty());
+            let content = geom.content();
+            let opacity = style.opacity(focused);
+            let border = paint.color(t.border(focused));
+            let title_bg = paint.color(t.title_bg);
+            let body = paint.body(t.window_background(focused), opacity);
+            let see_through = |c: Color| c.0 & 0xFF != 0xFF;
+            let translucent = (geom.has_border() && see_through(border))
+                || (title.is_some() && see_through(title_bg))
+                || (!window.has_gpu() && !content.is_empty() && see_through(body));
             if let Some(spec) = style.shadow.as_ref().filter(|_| caps.shadows)
                 && let Some(shadow) = gpui_shadow(window.rect, spec)
             {
-                out.scene.push(ScenePrimitive::Shadow(shadow));
+                if translucent {
+                    for part in knock_out(shadow, window.rect) {
+                        out.scene.push(ScenePrimitive::Shadow(part));
+                    }
+                } else {
+                    out.scene.push(ScenePrimitive::Shadow(shadow));
+                }
             }
             if geom.has_border() {
                 for strip in geom.border_strips().into_iter().filter(|r| !r.is_empty()) {
-                    out.quad(Quad::new(strip, paint.color(t.border(focused))));
+                    out.quad(Quad::new(strip, border));
                 }
             }
-            let title = geom.titlebar().filter(|r| !r.is_empty());
             if let Some(title) = title {
-                out.quad(Quad::new(title, paint.color(t.title_bg)));
+                out.quad(Quad::new(title, title_bg));
             }
-            let content = geom.content();
-            let opacity = style.opacity(focused);
             if window.has_gpu() {
                 out.stats.gpu_surfaces += 1;
                 if opacity < 100 {
@@ -416,7 +429,7 @@ impl GpuiCompositor {
                     height: window.gpu_height,
                 });
             } else if !content.is_empty() {
-                out.quad(Quad::new(content, paint.body(t.window_background(focused), opacity)));
+                out.quad(Quad::new(content, body));
             }
             if let Some(title) = title {
                 let label = Rectangle::from_coords(
@@ -526,4 +539,22 @@ fn gpui_shadow(window: Rectangle, spec: &ShadowSpec) -> Option<Shadow> {
     let mut shadow = Shadow::new(bounds, to_draw_color(spec.color), spec.radius as f32);
     shadow.clip = clip;
     Some(shadow)
+}
+
+/// The shadow clipped to the up-to-four bands of its clip outside `footprint`.
+fn knock_out(shadow: Shadow, footprint: Rectangle) -> Vec<Shadow> {
+    let c = shadow.clip;
+    let (top, bottom) =
+        (footprint.min.y.clamp(c.min.y, c.max.y), footprint.max.y.clamp(c.min.y, c.max.y));
+    let bands = [
+        Rectangle::from_coords(c.min.x, c.min.y, c.max.x, top),
+        Rectangle::from_coords(c.min.x, bottom, c.max.x, c.max.y),
+        Rectangle::from_coords(c.min.x, top, footprint.min.x.min(c.max.x), bottom),
+        Rectangle::from_coords(footprint.max.x.max(c.min.x), top, c.max.x, bottom),
+    ];
+    bands
+        .into_iter()
+        .filter(|band| band.min.x < band.max.x && band.min.y < band.max.y)
+        .map(|clip| Shadow { clip, ..shadow.clone() })
+        .collect()
 }
