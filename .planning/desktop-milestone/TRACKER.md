@@ -67,3 +67,10 @@ See BASELINE.md for pre-milestone. Milestone results at 2026-12-15 (branch HEAD 
 
 ## Review notes for E4
 - guitools `Rgba::over` truncates (C3 reused). generation.rs `read_current` parses pointer loosely (rio C5 is strict). B2 deviation: unpublish cuts links only when no other alias publishes same image.
+
+## Owner decisions (later)
+- 2026-12-15: x64 composed image exceeds the 64 MiB boot-module stash (x86_64/src/main.rs:86 MOD_STASH_SIZE / l.S:81 MODSTASHMAX, sized 2026-11-10 before ELF64 + Rust userland debuginfo). Owner chose option 1 now (strip/drop userland debuginfo in the x64 image; no kernel change) and option 3 as a SEPARATE follow-up (runtime-sized stash: copy the module to free physical memory by real length instead of a fixed 64 MiB .bss array).
+- 2026-12-15: x86_64 kernel byte change rule: CORR-02 landed → green CI is the check (STATE.md Standing Owner Rules); arm64 kernel byte change needs quick pass (tier-1 HVF+TCG; smoke, net-smoke, cpu once on HVF).
+
+## Follow-ups (outside this milestone)
+- x86_64 runtime-sized boot-module stash (option 3 above).
