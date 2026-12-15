@@ -1,8 +1,10 @@
 use port::Result;
 use port::mem::{PhysRange, VirtRange};
 
+#[cfg(any(test, not(platform = "virt")))]
+use crate::pagealloc;
+use crate::vm;
 use crate::vm::{PhysPageAllocator, VmTraitImpl};
-use crate::{pagealloc, vm};
 
 /// Map a device register to device memory
 /// TODO Maybe make this a macro and wrap the error reporting?
@@ -35,6 +37,7 @@ pub fn map_device_register(
 
 /// Map a buffer to device memory
 /// TODO Maybe make this a macro and wrap the error reporting?
+#[cfg(any(test, not(platform = "virt")))]
 pub fn alloc_device_page(
     id: &'static str,
     page_size: vm::PageSize,

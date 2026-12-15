@@ -292,9 +292,9 @@ pub enum Trap {
     XM,
     VE,
     CP,
-    #[allow(unused)]
+    #[allow(dead_code)] // the trap number rides the Debug print
     Reserved(u8),
-    #[allow(unused)] // XXX: remove soon.
+    #[allow(dead_code)] // the trap number rides the Debug print
     Intr(u8),
 }
 
@@ -671,19 +671,11 @@ bitstruct! {
 }
 
 impl Flags {
-    // empty/bits feed cpu::fmask (the Phase-14 syscall FMASK value); the
-    // family rides the pre-existing dead spl/syscall chains until
-    // 13-03/14 re-arm them.
-    #[allow(dead_code)]
+    // empty/bits feed cpu::fmask (the Phase-14 syscall FMASK value).
     pub fn empty() -> Self {
         Self(0)
     }
 
-    pub fn new(raw: u64) -> Self {
-        Self(raw).with_mb1(true)
-    }
-
-    #[allow(dead_code)]
     pub fn bits(self) -> u64 {
         self.0
     }
@@ -692,12 +684,6 @@ impl Flags {
 #[derive(FromZeros)]
 #[repr(C, align(4096))]
 pub struct PTable([u64; 512]);
-
-impl PTable {
-    pub fn array_mut(&mut self) -> &mut [u64; 512] {
-        &mut self.0
-    }
-}
 
 /// The smallest basic page type.
 #[derive(FromZeros)]

@@ -35,10 +35,8 @@ use core::sync::atomic::{AtomicI32, Ordering};
 
 use port::attach::{AttachError, Class, attach};
 use port::dat::{
-    Chan, DEV_CAP, DEV_CONS, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_IP, DEV_MESH, DEV_MNT, DEV_PIPE,
-    DEV_PROC, DEV_ROOT, DEV_SD, DEV_SRV, DEV_SSL, OEXEC, OTRUNC,
+    Chan, DEV_CAP, DEV_MNT, DEV_PIPE, DEV_ROOT, DEV_SD, DEV_SSL, OEXEC, OTRUNC,
 };
-use port::fdgrp::FdGroup;
 use port::mcslock::LockNode;
 use port::namec::{self, NamecMode, PATHMAX};
 use port::pgrp::{MAFTER, MBEFORE, MMASK, MORDER};
@@ -49,7 +47,7 @@ use port::rfork::{
 };
 
 use crate::exec;
-use crate::proc::{self, ByteBacking, ERRMAX, Proc, ProcState, MAX_FDS, SegKind};
+use crate::proc::{self, ByteBacking, ERRMAX, Proc, ProcState, SegKind};
 use crate::trap;
 use crate::trap::TrapFrame;
 use crate::usermem::{UserSlice, UserSliceMut, UserString};
@@ -2313,6 +2311,7 @@ fn errstr_swap(proc: &mut Proc, buf: &mut [u8]) -> u64 {
 /// correct ordering).
 /// Why a timed sleeper woke, judged once `block` returned (the x86_64
 /// `sleep_wake`, plan 09-13).
+#[cfg(dev_exec)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SleepWake {
     /// The deadline has passed: the sleep succeeded.
@@ -2328,6 +2327,7 @@ enum SleepWake {
 /// `deadline` and whether a note is queued.  A note at or after the
 /// deadline does not fail the sleep: expiry returns 0, and the note is
 /// still delivered at the syscall's return.
+#[cfg(dev_exec)]
 fn sleep_wake(now: u64, deadline: u64, note_pending: bool) -> SleepWake {
     if now >= deadline {
         SleepWake::Expired

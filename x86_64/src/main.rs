@@ -34,8 +34,6 @@ mod uart16550;
 // the machinery without calling it).
 #[allow(dead_code)]
 mod exec;
-#[allow(dead_code)]
-#[allow(dead_code)]
 mod aead_fault;
 mod fpu;
 #[allow(dead_code)]
@@ -47,11 +45,9 @@ mod proc_mig;
 // and the SmpArch registration.  main() registers the hooks at the top
 // (register_port_smp) and starts the APs after the publish-once boot
 // init (start_aps_and_self_check); ap_main (below) is the AP entry.
-#[allow(dead_code)]
 mod smp;
 #[allow(dead_code)]
 mod usermem;
-#[allow(dead_code)]
 mod swtch;
 #[allow(dead_code)]
 mod swap_arch;
@@ -769,7 +765,7 @@ pub extern "C" fn ap_main(mach_va: usize, cpu_id: usize) -> ! {
 /// purpose-built static marker binary, D-09).
 #[cfg(all(dev_exec, dev_bootchain))]
 const BOOT_ENTRY: &[u8] = b"/boot/boot";
-#[cfg(all(dev_exec, not(dev_bootchain)))]
+#[cfg(all(dev_exec, not(dev_bootchain), not(dev_churn)))]
 const BOOT_ENTRY: &[u8] = b"/amd64/init";
 
 /// devcons's echo hook (the aarch64 cons_echo re-key): cooked-mode
@@ -1149,7 +1145,7 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
 /// prologue, walks+opens BOOT_ENTRY, builds the first proc, execs,
 /// switches to the proc's CR3, and hands off to ring 3 through
 /// trap_return.  Never returns.
-#[cfg(dev_exec)]
+#[cfg(all(dev_exec, any(not(dev_churn), dev_bootchain)))]
 fn exec_bootstrap(facts: &mb2::Facts) -> ! {
     let pro = exec_prologue(facts);
     let root = port::devroot::root().expect("devroot: the prologue just mounted the root");

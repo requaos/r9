@@ -31,19 +31,6 @@ pub const EFER_SCE: u64 = 1;
 /// explicitly so the return-path SWAPGS lands the user on base 0.
 pub const MSR_KERNEL_GS_BASE: u32 = 0xc0000102;
 
-/// Retrieves a copy of the `RFLAGS` registers.
-pub(crate) fn flags() -> Flags {
-    const MB1: u64 = 0b10;
-    // SAFETY: pushfq/popq are unprivileged and keep the stack balanced;
-    // the out(reg) operand fully initializes raw; no memory is touched
-    // and no other register is clobbered.
-    unsafe {
-        let raw: u64;
-        asm!("pushfq; popq {};", out(reg) raw, options(att_syntax));
-        Flags::new(raw | MB1)
-    }
-}
-
 /// The IA32_FMASK value: the RFLAGS bits SYSCALL clears on the way into
 /// the kernel — IF, TF, DF, NT and AC, the set Linux masks.  The user's
 /// own RFLAGS are untouched by this: SYSCALL saves them in R11 before
@@ -78,6 +65,7 @@ pub(crate) fn fmask() -> u64 {
 /// Executes the `STI` instruction that enables interrupt
 /// delivery on the current CPU, by setting the "Interrupt
 /// Enable" bit (`IF`) in the `RFLAGS` register
+#[cfg(not(dev_exec))]
 pub(crate) fn sti() {
     // SAFETY: sti is a CPL 0 instruction and the kernel runs at CPL 0;
     // it takes no operands, touches no memory, and clobbers nothing.
@@ -347,7 +335,7 @@ pub fn has_x2apic(cpuid1_ecx: u32) -> bool {
 /// Pure decision helper: does leaf-1 ECX bit 20 (`CPUID_EXT_SSE4_2`)
 /// advertise the SSE4.2 `crc32` instructions (D-12, plan 17-02 task 6)?
 /// Host-testable without a CPU.
-#[cfg_attr(not(dev_exec), allow(dead_code))]
+#[cfg(any(test, dev_exec))]
 pub fn has_sse4_2(cpuid1_ecx: u32) -> bool {
     cpuid1_ecx & (1 << 20) != 0
 }
@@ -355,7 +343,7 @@ pub fn has_sse4_2(cpuid1_ecx: u32) -> bool {
 /// Hardware Castagnoli CRC32C using SSE4.2 `crc32q` / `crc32b` (D-12, plan
 /// 17-02 task 6).  Registered with `port::swap::set_crc32c_hook` at boot only
 /// when `has_sse4_2(cpuid(1, 0).2)` is true.
-#[cfg_attr(not(dev_exec), allow(dead_code))]
+#[cfg(any(test, dev_exec))]
 pub fn crc32c_hw(data: &[u8]) -> u32 {
     let mut crc: u64 = 0xFFFF_FFFF;
     let mut chunks = data.chunks_exact(8);
@@ -477,28 +465,6 @@ pub(crate) unsafe fn wrmsr(msr: u32, value: u64) {
             in("eax") value.get_bits(0..32),
             in("edx") value.get_bits(32..64),
             options(att_syntax));
-    }
-}
-
-/// Writes the GS Base register.
-///
-/// Unused since the old-generation vsvm init retired (l.S's warp64 does
-/// the boot-time wrgsbase in asm); user-process %gs swaps (Phase 14)
-/// re-arm it.
-///
-/// # Safety
-/// The caller must ensure that the given value makes sense as
-/// a %gs segment base value.  Note that we assume we can use
-/// the `WRGSBASE` instruction.
-#[allow(dead_code)]
-pub(crate) unsafe fn wrgsbase(value: u64) {
-    // SAFETY: the caller's contract above — value makes sense as a %gs
-    // segment base and WRGSBASE is assumed available; the instruction
-    // is CPL 0-only, takes its operand in a register, and touches no
-    // memory.  (Unused since the old vsvm init retired; kept for the
-    // Phase 14 user %gs swap.)
-    unsafe {
-        asm!("wrgsbase {}", in(reg) value, options(att_syntax));
     }
 }
 

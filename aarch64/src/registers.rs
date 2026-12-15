@@ -7,32 +7,47 @@ use bitstruct::bitstruct;
 use core::fmt;
 use num_enum::TryFromPrimitive;
 
-// GPIO registers
+// GPIO registers — the raspi3b/raspi4b console path (virt's PL011 uses
+// the shared UART0_* offsets below).
+#[cfg(any(test, not(platform = "virt")))]
 pub const GPFSEL1: usize = 0x04; // GPIO function select register 1
+#[cfg(any(test, not(platform = "virt")))]
 pub const GPPUD: usize = 0x94; // GPIO pin pull up/down enable
+#[cfg(any(test, not(platform = "virt")))]
 pub const GPPUDCLK0: usize = 0x98; // GPIO pin pull up/down enable clock 0
 
 // UART 0 (PL011) registers
 pub const UART0_DR: usize = 0x00; // Data register
 pub const UART0_FR: usize = 0x18; // Flag register
+#[cfg(any(test, not(platform = "virt")))]
 pub const UART0_IBRD: usize = 0x24; // Integer baud rate divisor
+#[cfg(any(test, not(platform = "virt")))]
 pub const UART0_FBRD: usize = 0x28; // Fractional baud rate divisor
 pub const UART0_LCRH: usize = 0x2c; // Line control register
 pub const UART0_CR: usize = 0x30; // Control register
 pub const UART0_IMSC: usize = 0x38; // Interrupt mask set clear register
 pub const UART0_ICR: usize = 0x44; // Interrupt clear register
 
-// AUX registers, offset from aux_reg
+// AUX registers, offset from aux_reg (the raspi Mini UART, SPI path)
+#[cfg(any(test, not(platform = "virt")))]
 pub const AUX_ENABLE: usize = 0x04; // AUX enable register (Mini Uart, SPIs)
 
 // UART1 registers, offset from miniuart_reg
+#[cfg(any(test, not(platform = "virt")))]
 pub const AUX_MU_IO: usize = 0x00; // AUX IO data register
+#[cfg(any(test, not(platform = "virt")))]
 pub const AUX_MU_IER: usize = 0x04; // Mini Uart interrupt enable register
+#[cfg(any(test, not(platform = "virt")))]
 pub const AUX_MU_IIR: usize = 0x08; // Mini Uart interrupt identify register
+#[cfg(any(test, not(platform = "virt")))]
 pub const AUX_MU_LCR: usize = 0x0c; // Mini Uart line control register
+#[cfg(any(test, not(platform = "virt")))]
 pub const AUX_MU_MCR: usize = 0x10; // Mini Uart line control register
+#[cfg(any(test, not(platform = "virt")))]
 pub const AUX_MU_LSR: usize = 0x14; // Mini Uart line status register
+#[cfg(any(test, not(platform = "virt")))]
 pub const AUX_MU_CNTL: usize = 0x20; // Mini Uart control register
+#[cfg(any(test, not(platform = "virt")))]
 pub const AUX_MU_BAUD: usize = 0x28; // Mini Uart baudrate register
 
 bitstruct! {
@@ -163,11 +178,11 @@ bitstruct! {
     }
 }
 
-#[allow(dead_code)]
 impl EsrEl1IssInstructionAbort {
     /// Decode the instruction-abort ISS.  Accepts both SameEl (the
     /// historical kernel-debug use) and LowerEl (the fault handler:
     /// the first user instruction fetch arrives as EC 0x20).
+    #[cfg(test)]
     pub fn from_esr_el1(r: EsrEl1) -> Option<EsrEl1IssInstructionAbort> {
         r.exception_class_enum()
             .ok()
@@ -242,11 +257,11 @@ bitstruct! {
     }
 }
 
-#[allow(dead_code)] // the constructor family is exercised by cfg(test) tests; fault.rs constructs directly after its EC match
 impl EsrEl1IssDataAbort {
     /// Decode the data-abort ISS for a lower-EL (user) data abort — the
     /// fault handler owns EC 0x24; same-EL (kernel) data aborts stay on the
     /// panic path.
+    #[cfg(test)]
     pub fn from_esr_el1(r: EsrEl1) -> Option<EsrEl1IssDataAbort> {
         r.exception_class_enum()
             .ok()
@@ -306,13 +321,14 @@ pub enum DataFaultStatusCode {
 
 /// Pure decision helper: does `ID_AA64ISAR0_EL1[19:16]` advertise ARMv8 CRC32
 /// instructions (`crc32cx` / `crc32cb`; D-12, plan 17-02 task 6)?
+#[cfg(any(test, dev_exec))]
 pub fn has_crc32_from_isar0(isar0: u64) -> bool {
     ((isar0 >> 16) & 0xF) >= 1
 }
 
 /// Read `ID_AA64ISAR0_EL1` to test whether ARMv8 CRC32 instructions are
 /// implemented on this core.
-#[cfg(not(test))]
+#[cfg(all(not(test), dev_exec))]
 pub fn has_crc32() -> bool {
     let isar0: u64;
     // SAFETY: ID_AA64ISAR0_EL1 is an EL1-readable read-only feature register
@@ -330,6 +346,7 @@ pub fn has_crc32() -> bool {
 /// Hardware Castagnoli CRC32C using ARMv8 `crc32cx` / `crc32cb` (D-12, plan
 /// 17-02 task 6).  Registered with `port::swap::set_crc32c_hook` at boot only
 /// when [`has_crc32`] is true.
+#[cfg(any(test, dev_exec))]
 pub fn crc32c_hw(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     let mut chunks = data.chunks_exact(8);

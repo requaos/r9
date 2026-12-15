@@ -27,8 +27,7 @@ use core::sync::atomic::{AtomicI32, Ordering};
 
 use port::attach::{AttachError, Class, attach};
 use port::dat::{
-    Chan, DEV_CAP, DEV_CONS, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_IP, DEV_MESH, DEV_MNT, DEV_PIPE,
-    DEV_PROC, DEV_ROOT, DEV_SD, DEV_SRV, DEV_SSL, OEXEC, OTRUNC,
+    Chan, DEV_CAP, DEV_MNT, DEV_ROOT, DEV_SD, OEXEC, OTRUNC,
 };
 use port::mcslock::LockNode;
 use port::namec::{self, NamecMode, PATHMAX};

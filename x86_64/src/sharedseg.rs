@@ -291,23 +291,27 @@ pub(crate) fn attach() -> Result<SharedId, &'static str> {
 
 /// The segment a handle names, for as long as the caller holds the handle.
 /// Create a fresh shared segment for a file-backed ring node.
+#[cfg(dev_exec)]
 pub(crate) fn create() -> Result<SharedId, &'static str> {
     attach()
 }
 
 /// A fresh guest-RAM segment for `#V`'s `<id>/mem` (the `"vm"` segattach
 /// class): demand-zero pages the hypervisor maps into the guest.
+#[cfg(dev_vm)]
 pub(crate) fn vm_attach() -> Result<SharedId, &'static str> {
     attach()
 }
 
 /// Whether `id` still names a live shared segment.
+#[cfg(dev_exec)]
 pub(crate) fn alive(id: SharedId) -> bool {
     segment(id).is_some()
 }
 
 /// The kernel's word view of one ring page: allocate and zero it on first
 /// use, place it in the segment's page map, and return a writable alias.
+#[cfg(dev_exec)]
 fn ring_word_ptr(id: SharedId, index: usize) -> Option<*mut u32> {
     let offset = index.checked_mul(4)?;
     let page = offset & !(PAGE_SIZE_4K - 1);
@@ -352,6 +356,7 @@ fn ring_word_ptr(id: SharedId, index: usize) -> Option<*mut u32> {
 }
 
 /// Read one ring word from the kernel's alias.
+#[cfg(dev_exec)]
 pub(crate) fn ring_read(id: SharedId, index: usize) -> Option<u32> {
     let ptr = ring_word_ptr(id, index)?;
     // SAFETY: `ptr` is a live 4-byte word of the ring's segment.
@@ -359,6 +364,7 @@ pub(crate) fn ring_read(id: SharedId, index: usize) -> Option<u32> {
 }
 
 /// Write one ring word through the kernel's alias.
+#[cfg(dev_exec)]
 pub(crate) fn ring_write(id: SharedId, index: usize, value: u32) {
     if let Some(ptr) = ring_word_ptr(id, index) {
         // SAFETY: `ptr` is a live 4-byte word of the ring's segment.

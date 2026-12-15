@@ -15,6 +15,10 @@ pub mod devcons;
 pub mod gic;
 pub mod pci;
 pub mod pl011;
+// The PL031 clock: consumed only by the dev_exec clock hooks (the lazy
+// NSEC mapping, #c/bintime, the boot self-test); its pure halves are
+// host-testable.
+#[cfg(any(test, dev_exec))]
 pub mod rtc;
 pub mod timer;
 

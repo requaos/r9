@@ -6,7 +6,7 @@ use crate::vm;
 use port::Result;
 use port::fdt::DeviceTree;
 use port::mcslock::{Lock, LockNode};
-use port::mem::{PhysAddr, PhysRange, VirtRange};
+use port::mem::{PhysRange, VirtRange};
 
 #[cfg(not(test))]
 use port::println;
@@ -178,8 +178,6 @@ enum TagId {
     GetBoardRevision = 0x0001_0002,
     GetBoardMacAddress = 0x0001_0003,
     GetBoardSerial = 0x0001_0004,
-    GetArmMemory = 0x0001_0005,
-    GetVcMemory = 0x0001_0006,
     SetClockRate = 0x0003_8002,
 }
 
@@ -198,7 +196,6 @@ struct SetClockRateResponse {
     rate_hz: u32,
 }
 
-#[allow(dead_code)]
 pub fn set_clock_rate(clock_id: u32, rate_hz: u32, skip_setting_turbo: u32) {
     let tags = Tag::<SetClockRateRequest> {
         tag_id0: TagId::SetClockRate,
@@ -213,56 +210,6 @@ pub fn set_clock_rate(clock_id: u32, rate_hz: u32, skip_setting_turbo: u32) {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct EmptyRequest {}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct MemoryResponse {
-    base_addr: u32,
-    size: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
-pub struct MemoryInfo {
-    pub start: u32,
-    pub size: u32,
-    pub end: u32,
-}
-
-#[allow(dead_code)]
-pub fn get_arm_memory() -> PhysRange {
-    let tags = Tag::<EmptyRequest> {
-        tag_id0: TagId::GetArmMemory,
-        tag_buffer_size0: 12,
-        tag_code0: 0,
-        body: EmptyRequest {},
-        end_tag: 0,
-    };
-    let res: MemoryResponse = request(0, &tags);
-    let start = res.base_addr;
-    let size = res.size;
-    let end = start + size;
-
-    PhysRange::new(PhysAddr::new(start as u64), PhysAddr::new(end as u64))
-}
-
-#[allow(dead_code)]
-pub fn get_vc_memory() -> PhysRange {
-    let tags = Tag::<EmptyRequest> {
-        tag_id0: TagId::GetVcMemory,
-        tag_buffer_size0: 12,
-        tag_code0: 0,
-        body: EmptyRequest {},
-        end_tag: 0,
-    };
-    let res: MemoryResponse = request(0, &tags);
-    let start = res.base_addr;
-    let size = res.size;
-    let end = start + size;
-
-    PhysRange::new(PhysAddr::new(start as u64), PhysAddr::new(end as u64))
-}
 
 pub fn get_firmware_revision() -> u32 {
     let tags = Tag::<EmptyRequest> {

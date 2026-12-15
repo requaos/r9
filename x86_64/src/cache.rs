@@ -5,12 +5,16 @@
 //! frame is reusable.  `qemu64` under TCG does not advertise CLFLUSHOPT,
 //! so the fallback is the gate path.
 
+#[cfg(dev_exec)]
 use core::arch::asm;
+#[cfg(dev_exec)]
 use core::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(dev_exec)]
 static HAVE_CLFLUSHOPT: AtomicBool = AtomicBool::new(false);
 
 /// Record the CPU's CLFLUSHOPT support once, at boot.
+#[cfg(dev_exec)]
 pub fn probe() {
     let max_leaf = crate::cpu::cpuid(0, 0).0;
     if max_leaf >= 7 {
@@ -20,6 +24,7 @@ pub fn probe() {
 }
 
 /// Clean and invalidate the cache lines covering `[addr, addr + len)`.
+#[cfg(dev_exec)]
 pub fn clean_invalidate_range(addr: usize, len: usize) {
     if len == 0 {
         return;

@@ -12,12 +12,13 @@ pub mod ioapic;
 pub mod lapic;
 pub mod mb2;
 // netgate's pure halves (the fixture frame, the reconcile shapes) are
-// host-testable; run() itself is dev_ether-only.
-#[cfg(any(test, dev_ether))]
+// host-testable; run() itself is dev_ether-only, on the non-exec profile.
+#[cfg(any(test, all(dev_ether, not(dev_exec))))]
 pub mod netgate;
 // churngate's pure halves (the slope logic, the marker shapes) are
-// host-testable; the driver itself is dev_churn-only.
-#[cfg(any(test, dev_churn))]
+// host-testable; the driver itself runs only on the non-bootchain churn
+// profile (the boot-chain churn surface is the per-exit heap marker).
+#[cfg(any(test, all(dev_churn, not(dev_bootchain))))]
 pub mod churngate;
 pub mod pci;
 /// The mc146818 real-time clock: the epoch for `nsec()` and `#c/bintime`

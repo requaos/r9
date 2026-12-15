@@ -100,6 +100,7 @@ fn reading_at(cntpct: u64, cntfrq: u64) -> Option<(u64, u64)> {
 /// Epoch nanoseconds for NSEC(53): the PL031's epoch-seconds read
 /// anchored once against the generic timer's monotonic count, then the
 /// state's reading at each call.
+#[cfg(dev_exec)]
 pub fn nsec_epoch() -> Option<u64> {
     reading_at(CNTPCT_EL0.get(), CNTFRQ_EL0.get()).map(|(nsec, _)| nsec)
 }
@@ -108,7 +109,7 @@ pub fn nsec_epoch() -> Option<u64> {
 /// generic timer's count, and its rate — the first two from ONE counter
 /// read, so they describe the same instant (the donor: "ticks and nsec
 /// are synchronized").
-#[allow(dead_code)] // registered as devcons's clock hook by exec_prologue (dev_exec)
+#[cfg(dev_exec)]
 pub fn bintime() -> Option<port::devcons::BinTime> {
     let cntpct = CNTPCT_EL0.get();
     let (nsec, hz) = reading_at(cntpct, CNTFRQ_EL0.get())?;
@@ -117,14 +118,14 @@ pub fn bintime() -> Option<port::devcons::BinTime> {
 
 /// `#c/bintime`'s writes reach the clock here (plan 09-10): the count
 /// now, and the command, to `tod`.
-#[allow(dead_code)] // registered as devcons's clock adjust hook by exec_prologue (dev_exec)
+#[cfg(dev_exec)]
 pub fn adjust(adjust: Adjust) -> Result<(), &'static str> {
     TOD.adjust(CNTPCT_EL0.get(), adjust)
 }
 
 /// Spin until the generic timer's count has passed `ms` milliseconds — a
 /// boot-time wait that leaves the IRQ mask as it found it.
-#[allow(dead_code)] // read by main's clock self-test (dev_exec)
+#[cfg(dev_exec)]
 pub fn wait_millis(ms: u64) {
     let cntfrq = CNTFRQ_EL0.get();
     let until = CNTPCT_EL0.get().saturating_add(cntfrq.saturating_mul(ms) / 1000);

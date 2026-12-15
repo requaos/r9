@@ -692,12 +692,6 @@ pub unsafe extern "C" fn syscallreturn() {
 extern "C" fn syscall(number: u64, frame: &mut Ureg) {
     crate::syscall::entry(number, frame)
 }
-
-pub enum IntrStatus {
-    Disabled = 0,
-    Enabled = 1,
-}
-
 /// trap_return — resume (into ring 3) from a planted or preempted Ureg
 /// (the aarch64 `trap_return_exec` role; intrcommon's restore tail as a
 /// free function).  Entered from the scheduler's Resume::Return arm with
@@ -803,31 +797,6 @@ pub fn park_forever() -> ! {
     loop {
         // SAFETY: cli;hlt parks; no memory operands.
         unsafe { core::arch::asm!("cli", "hlt", options(nostack)) };
-    }
-}
-
-#[inline(always)]
-fn intrstatus() -> IntrStatus {
-    let flags = cpu::flags();
-    if flags.intr() { IntrStatus::Enabled } else { IntrStatus::Disabled }
-}
-
-pub fn spllo() -> IntrStatus {
-    let prev_level = intrstatus();
-    cpu::sti();
-    prev_level
-}
-
-pub fn splhi() -> IntrStatus {
-    let prev_level = intrstatus();
-    cpu::cli();
-    prev_level
-}
-
-pub fn splx(x: IntrStatus) -> IntrStatus {
-    match x {
-        IntrStatus::Disabled => splhi(),
-        IntrStatus::Enabled => spllo(),
     }
 }
 

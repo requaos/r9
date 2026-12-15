@@ -44,7 +44,7 @@ use port::virtio::{BlkQueue, BlkReq, FeatureMask};
 
 use super::acpi::{Acpi, McfgEntry};
 
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
+#[cfg(any(dev_ether, dev_sd))]
 use port::iprintln;
 #[cfg(not(test))]
 use port::println;
@@ -1474,7 +1474,7 @@ pub fn bind_virtio_net() {
 /// zero-length reject is what closes the offset == bar_size hole.  The
 /// sum is u64-widened: no 32-bit wrap can admit an out-of-bounds cap.
 /// Pure: host-testable beside the bind path (17-04).
-#[cfg(any(test, dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
+#[cfg(any(test, dev_ether))]
 fn check_cap_extents(caps: &port::virtio::Caps, bar_size: u64) -> port::Result<()> {
     let device = cap_extents_hold(caps, bar_size)?;
     if device.length < 8 {
@@ -3526,7 +3526,6 @@ fn bind_sound_inner() -> port::Result<()> {
     let (rx, _) = bring_up_sound_pcm(&common, &caps, virtio::VIRTIO_SND_QUEUE_RX, virtio::Dir::Rx)?;
     virtio::set_driver_ok(&common);
 
-    let notify = VolatileMem { base: (bar_pa + u64::from(caps.notify.offset)) as usize };
     let mut queues = port::virtio::SoundQueues::new(
         control,
         events,

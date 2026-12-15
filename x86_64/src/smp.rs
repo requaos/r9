@@ -125,15 +125,13 @@ unsafe extern "C" {
 /// the bytes are read-only constants.
 #[cfg(not(test))]
 fn install_trampoline() {
-    // SAFETY: ap_trampoline_start/end are the link symbols bracketing
+    // ap_trampoline_start/end are the link symbols bracketing
     // ap_trampoline.S's emitted bytes — only their addresses are read
     // here (the link-sym class).
-    let (start, end) = unsafe {
-        (
-            &raw const ap_trampoline_start as usize,
-            &raw const ap_trampoline_end as usize,
-        )
-    };
+    let (start, end) = (
+        &raw const ap_trampoline_start as usize,
+        &raw const ap_trampoline_end as usize,
+    );
     let len = end - start;
     // The ap_trampoline.S .if assert is the compile-time half; this is
     // the runtime half — the code must never overlap the 0x8F00 mailbox.

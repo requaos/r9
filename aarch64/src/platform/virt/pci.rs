@@ -30,13 +30,13 @@ use crate::param::KZERO;
 use crate::vm::{Entry, RootPageTableType, VaMapping};
 #[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 use core::cell::SyncUnsafeCell;
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 use port::mcslock::{IrqSpinLock, LockNode};
 #[cfg(dev_gpu)]
 use port::mcslock::Lock;
 #[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 use port::mem::{PAGE_SIZE_4K, VirtRange};
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 use port::smp::LockRank;
 #[cfg(dev_sd)]
 use port::virtio::BlkQueue;
@@ -47,7 +47,7 @@ use port::virtio::Ring;
 #[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 use port::virtio::{self, CommonCfg, PciCfg, RingMem};
 
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(dev_ether, dev_sd))]
 use port::iprintln;
 #[cfg(not(test))]
 use port::println;
@@ -79,6 +79,7 @@ const VIRTIO_SOUND_TRANSITIONAL: u32 = 0x1005;
 const VIRTIO_SOUND_MODERN: u32 = 0x1059;
 const VIRTIO_INPUT_TRANSITIONAL: u32 = 0x1012;
 const VIRTIO_INPUT_MODERN: u32 = 0x1052;
+#[cfg(dev_gpu)]
 const MAX_INPUT_DEVICES: usize = 2;
 /// INTA, the pin the standard boot's NIC raises.
 const INTA: u8 = 1;
@@ -187,7 +188,7 @@ pub struct VirtioBlkDiscovery {
 }
 
 /// The disks this kernel binds — `#S`'s unit slots, in the walk's order.
-#[cfg(any(test, dev_sd, dev_gpu, dev_vport, dev_audio, dev_gpu))]
+#[cfg(any(test, dev_sd))]
 pub const MAX_BLK_DEVICES: usize = port::devsd::MAX_UNITS;
 
 /// One bus's ECAM span: (bus<<20) | (dev<<15) | (fn<<12) | reg.
@@ -195,23 +196,22 @@ const BUS_SPAN: u64 = 1 << 20;
 
 /// What DTB-driven discovery learned about the virtio-net NIC — the
 /// facts the driver bind consumes.
+#[cfg(dev_ether)]
 #[derive(Debug, Clone, Copy)]
 pub struct VirtioNetDiscovery {
-    /// ECAM window base/size, translated from the pci node's `reg`.
-    pub ecam_base: u64,
-    pub ecam_size: u64,
     /// Coordinates of the found device (the walk probes fn 0 only —
     /// qemu virt's devices are all single-function).
-    pub bus: u32,
     pub dev: u32,
-    pub fun: u32,
-    /// PCI revision ID byte (config offset 0x08) — >= 1 is modern.
-    pub rev: u8,
-    /// The decoded interrupt route: GIC SPI number and its flags cell
-    /// (0x04 = level-high on the committed DTBs).
+    /// The decoded interrupt route: GIC SPI number.
     pub spi: u32,
-    pub flags: u32,
 }
+
+/// The discovery return type: the record under dev_ether, nothing in a
+/// profile that declares no NIC bind.
+#[cfg(dev_ether)]
+type NetDiscovery = VirtioNetDiscovery;
+#[cfg(not(dev_ether))]
+type NetDiscovery = ();
 
 /// The INTA route of the function at slot `dev`: its GIC SPI number and
 /// the flags cell, with the line every gate's capture carries.  `None`
@@ -237,7 +237,7 @@ fn decode_inta(dt: &DeviceTree, node: port::fdt::Node, dev: u32) -> Option<(u32,
 /// loud named line and returns None (a NIC-less boot stays legal — the
 /// gates are what assert presence).  The disks are recorded for the
 /// storage bind under cfg(dev_sd), whether or not a NIC was found.
-pub fn discover_and_print(dt: &DeviceTree) -> Option<VirtioNetDiscovery> {
+pub fn discover_and_print(dt: &DeviceTree) -> Option<NetDiscovery> {
     let node = dt
         .find_device_type("pci")
         .next()
@@ -535,33 +535,30 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<VirtioNetDiscovery> {
         }
     }
 
-    let Some((dev, rev)) = found else {
+    let Some((dev, _rev)) = found else {
         println!("pci: no virtio-net device found");
         return None;
     };
-    let (spi, flags) = decode_inta(dt, node, dev)?;
-
-    let discovery = VirtioNetDiscovery {
-        ecam_base: base,
-        ecam_size: size,
-        bus: 0,
-        dev,
-        fun: 0,
-        rev,
-        spi,
-        flags,
-    };
-    // Under dev_ether the bind path consumes this same probe (same ECAM
-    // mapping, same facts — no second bus walk) via the publish-once cell.
-    // SAFETY: publish-once — discovery runs once from print_machine_info
-    // (boot context, long before trap::unmask_irq), and the bind path
-    // reads it later in the same boot context; the cell is never written
-    // again (the pl011 discipline).
     #[cfg(dev_ether)]
-    unsafe {
-        *PCI_DISCOVERY.get() = Some((discovery, ecam))
-    };
-    Some(discovery)
+    {
+        let (spi, _flags) = decode_inta(dt, node, dev)?;
+        let discovery = VirtioNetDiscovery { dev, spi };
+        // Under dev_ether the bind path consumes this same probe (same ECAM
+        // mapping, same facts — no second bus walk) via the publish-once cell.
+        // SAFETY: publish-once — discovery runs once from print_machine_info
+        // (boot context, long before trap::unmask_irq), and the bind path
+        // reads it later in the same boot context; the cell is never written
+        // again (the pl011 discipline).
+        unsafe {
+            *PCI_DISCOVERY.get() = Some((discovery, ecam))
+        };
+        Some(discovery)
+    }
+    #[cfg(not(dev_ether))]
+    {
+        let _ = (dev, node);
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -626,7 +623,7 @@ const PCI_OFF_COMMAND: usize = 0x04;
 /// BARn's config-space dword (BAR0 at 0x10, four bytes apart).
 #[cfg(dev_gpu)]
 const PCI_OFF_BAR0: usize = 0x10;
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
+#[cfg(any(dev_ether, dev_sd, dev_vport, dev_audio))]
 const PCI_OFF_BAR4: usize = 0x20;
 /// PCI_COMMAND bits: Memory Space (1) and Bus Master (2) — both explicit:
 /// qemu's modern virtio path never auto-enables bus-master (the legacy
@@ -982,7 +979,7 @@ pub fn bind_virtio_net(dt: &DeviceTree) {
 /// bind path enforces `bar == 4` for all four caps itself (x86_64 takes
 /// the BAR from the caps, so that check has no counterpart there).
 /// Pure: host-testable beside the bind path.
-#[cfg(any(test, dev_ether, dev_gpu, dev_vport))]
+#[cfg(any(test, dev_ether))]
 fn check_cap_extents(caps: &port::virtio::Caps, bar_size: u64) -> port::Result<()> {
     let device = cap_extents_hold(caps, bar_size)?;
     if device.length < 8 {
@@ -1575,7 +1572,7 @@ pub fn virtio_net_irq() {
 /// refused: nothing could promise that its writes persist, and `#S` is
 /// where this kernel keeps what must survive a kill.  Pure: pinned beside
 /// the bind.
-#[cfg(any(test, dev_sd, dev_gpu, dev_vport, dev_audio, dev_gpu))]
+#[cfg(any(test, dev_sd))]
 fn blk_cache_policy(negotiated: &port::virtio::FeatureMask) -> port::Result<bool> {
     if negotiated.has(port::virtio::VIRTIO_BLK_F_CONFIG_WCE) {
         Ok(false)
@@ -1592,7 +1589,7 @@ fn blk_cache_policy(negotiated: &port::virtio::FeatureMask) -> port::Result<bool
 /// the device configuration held to `need` bytes: virtio_blk.h's capacity
 /// is a le64 (8), and the write-back byte the bind clears sits at offset
 /// 32 (33 with CONFIG_WCE).  Pure: pinned beside the NIC's.
-#[cfg(any(test, dev_sd, dev_gpu, dev_vport, dev_audio, dev_gpu))]
+#[cfg(any(test, dev_sd))]
 fn check_blk_cap_extents(caps: &port::virtio::Caps, bar_size: u64, need: u32) -> port::Result<()> {
     let device = cap_extents_hold(caps, bar_size)?;
     if device.length < need {
@@ -1615,7 +1612,7 @@ fn notify_reachable(notify_off: usize, notify_len: u32) -> bool {
 /// How far apart the disks' BAR4s sit in the DTB's 64-bit MMIO window,
 /// and how far the first sits past the NIC's own (the window's base): one
 /// 64 KiB step a disk, the first free one.
-#[cfg(any(test, dev_sd, dev_gpu, dev_vport, dev_audio, dev_gpu))]
+#[cfg(any(test, dev_sd))]
 const BLK_BAR_STRIDE: u64 = 64 << 10;
 
 /// The BAR4 the bind gives disk `n` of the walk: the window's base plus
@@ -1624,7 +1621,7 @@ const BLK_BAR_STRIDE: u64 = 64 << 10;
 /// aligned to, a BAR that runs past the window's end, or a step past a
 /// u64.  The disk is then not bound, loudly.  Pure: pinned beside the
 /// bind.
-#[cfg(any(test, dev_sd, dev_gpu, dev_vport, dev_audio, dev_gpu))]
+#[cfg(any(test, dev_sd))]
 fn blk_bar_at(win_base: u64, win_size: u64, n: u64, bar_size: u64) -> Option<u64> {
     if bar_size == 0 || bar_size > BLK_BAR_STRIDE {
         return None;
@@ -1637,7 +1634,7 @@ fn blk_bar_at(win_base: u64, win_size: u64, n: u64, bar_size: u64) -> Option<u64
 /// Which unit's disk raises `intid`: the bind published each bound
 /// disk's INTID (0 = no disk at that unit).  Pure: pinned beside the
 /// handler.
-#[cfg(any(test, dev_sd, dev_gpu, dev_vport, dev_audio, dev_gpu))]
+#[cfg(any(test, dev_sd))]
 fn blk_unit_for_intid(intids: &[u32; MAX_BLK_DEVICES], intid: u32) -> Option<usize> {
     intids.iter().position(|&mine| mine != 0 && mine == intid)
 }
@@ -2329,7 +2326,7 @@ const GPU_EVENT_LOCK_RANK: port::smp::LockRank = port::smp::LockRank::InputIrq;
 static GPU_EVENT_REGS: IrqSpinLock<Option<Regs>> =
     IrqSpinLock::new("virtio_gpu_events", GPU_EVENT_LOCK_RANK, None);
 
-#[cfg(dev_gpu)]
+#[cfg(all(dev_gpu, dev_exec))]
 fn gpu_display_event_pending() -> bool {
     let node = LockNode::new();
     let guard = GPU_EVENT_REGS.lock(&node);
@@ -2768,7 +2765,7 @@ struct VirtioInputState {
 #[cfg(dev_gpu)]
 static VIRTIO_INPUT: IrqSpinLock<[Option<VirtioInputState>; MAX_INPUT_DEVICES]> =
     IrqSpinLock::new("virtio_input", LockRank::InputIrq, [None, None]);
-#[cfg(dev_gpu)]
+#[cfg(all(dev_gpu, dev_exec))]
 static INPUT_KEYMAP: Lock<port::virtio::EvdevKeymap> =
     Lock::new("input_keymap", port::virtio::EvdevKeymap::new());
 #[cfg(dev_gpu)]
@@ -2905,7 +2902,7 @@ fn bind_input_inner(
     Ok(())
 }
 
-#[cfg(dev_gpu)]
+#[cfg(all(dev_gpu, dev_exec))]
 pub fn virtio_input_read_cons(out: &mut [u8]) -> usize {
     let keymap_node = LockNode::new();
     let mut keymap = INPUT_KEYMAP.lock(&keymap_node);
@@ -2960,7 +2957,7 @@ pub fn poll_virtio_tablet() {
     }
 }
 
-#[cfg(dev_gpu)]
+#[cfg(all(dev_gpu, dev_exec))]
 pub fn virtio_input_pending() -> bool {
     let input_pending = {
         let node = LockNode::new();

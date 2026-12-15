@@ -36,7 +36,9 @@ use core::cell::Cell;
 #[cfg(test)]
 use std::boxed::Box;
 
+#[cfg(platform = "virt")]
 use port::fdt::DeviceTree;
+#[cfg(platform = "virt")]
 use port::println;
 use port::smp::{self, SmpArch};
 
@@ -172,6 +174,7 @@ static CPU_MPIDR: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(u64::MAX) }; M
 /// Return the recorded `MPIDR_EL1` for `cpu_id`, falling back to QEMU virt's
 /// 16-PE-per-cluster topology (`Aff1 = cpu / 16, Aff0 = cpu % 16`) if queried
 /// before DTB/bring-up publication.
+#[cfg(platform = "virt")]
 pub fn cpu_mpidr(cpu_id: usize) -> Option<u64> {
     if cpu_id >= MAX_CPUS {
         return None;
@@ -296,12 +299,16 @@ pub fn publish_boot_state() {
 // ---------------------------------------------------------------------------
 
 /// PSCI 0.2 CPU_ON function ID (DEN0022D §5.1.5, SMC64 form).
+#[cfg(platform = "virt")]
 const PSCI_0_2_FN64_CPU_ON: u64 = 0xC400_0003;
 /// PSCI return codes (signed 64-bit in x0).
+#[cfg(platform = "virt")]
 const PSCI_RET_SUCCESS: i64 = 0;
+#[cfg(platform = "virt")]
 const PSCI_RET_INVALID_PARAMETERS: i64 = -2;
 
 /// The PSCI conduit (DTB `/psci` `method` property).
+#[cfg(platform = "virt")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PsciMethod {
     /// `hvc #0` — QEMU virt EL1 default.
@@ -313,6 +320,7 @@ pub enum PsciMethod {
 /// Discovered SMP topology from the DTB (T-05-15: every field is
 /// bounds-checked against MAX_CPUS and the method against the two known
 /// strings).
+#[cfg(platform = "virt")]
 pub struct DtbTopology {
     /// MPIDR values of the `/cpus` `cpu@*` nodes (index = cpu id; None =
     /// absent slot).
@@ -330,6 +338,7 @@ pub struct DtbTopology {
 /// values, capped strictly at MAX_CPUS (T-05-15); extras are reported and
 /// dropped.  A missing `/psci` or `/cpus` leaves the defaults (hvc, CPU 0
 /// only) — the single-CPU boot shape.
+#[cfg(platform = "virt")]
 pub fn discover(dt: &DeviceTree) -> DtbTopology {
     let mut topo = DtbTopology { mpidrs: [None; MAX_CPUS], count: 0, method: PsciMethod::Hvc };
 
@@ -377,6 +386,7 @@ pub fn discover(dt: &DeviceTree) -> DtbTopology {
 /// Returns `Ok(true)` when the CPU was started, `Ok(false)` when the
 /// target CPU is absent (`PSCI_RET_INVALID_PARAMETERS` — a 2-CPU static
 /// DTB under `-smp 1`), `Err` on any other negative code.
+#[cfg(platform = "virt")]
 pub fn psci_cpu_on(
     method: PsciMethod,
     target_mpidr: u64,
@@ -422,6 +432,7 @@ pub fn psci_cpu_on(
     }
 }
 
+#[cfg(platform = "virt")]
 unsafe extern "C" {
     /// The secondary CPU entry point (l.S's `secondary_start`, plan
     /// 05-09 Task 2).  Only its address is read — the link-sym class
@@ -432,6 +443,7 @@ unsafe extern "C" {
 
 /// The physical entry address PSCI `CPU_ON` takes (secondary_start's VA
 /// minus KZERO — the .boottext section is identity-mapped).
+#[cfg(platform = "virt")]
 pub fn secondary_start_pa() -> u64 {
     // SAFETY: secondary_start is a link symbol — only its address is read
     // (never its contents).  The address is in the identity-mapped
@@ -448,6 +460,7 @@ pub fn secondary_start_pa() -> u64 {
 /// CPUs that actually started (dense `1..=started` on QEMU virt), so the
 /// absent-CPU case costs no wait and skips the boot-time shootdown
 /// self-check cleanly.
+#[cfg(platform = "virt")]
 pub fn start_secondaries(dt: &DeviceTree) -> usize {
     let topo = discover(dt);
     if let Some(bsp_mpidr) = topo.mpidrs[0] {
@@ -476,10 +489,12 @@ pub fn start_secondaries(dt: &DeviceTree) -> usize {
 
 /// SGI 0 — the reschedule IPI (SMP-07).  `port::sched`'s `enqueue` reports
 /// an idle cpu to kick; `send_resched_ipi` delivers it.
+#[cfg(platform = "virt")]
 pub const SGI_RESCHED: u8 = 0;
 /// SGI 1 — the TLB shootdown IPI (SMP-07).  `port::smp`'s
 /// `request_shootdown` sends it; the IRQ handler services it via
 /// `service_shootdown_ipi`.
+#[cfg(platform = "virt")]
 pub const SGI_SHOOTDOWN: u8 = 1;
 
 fn current_cpu_id() -> usize {

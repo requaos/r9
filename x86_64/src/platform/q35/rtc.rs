@@ -22,7 +22,9 @@
 
 #[cfg(not(test))]
 use port::println;
-use port::tod::{Adjust, Tod};
+#[cfg(dev_exec)]
+use port::tod::Adjust;
+use port::tod::Tod;
 
 use crate::cpu;
 use crate::pio;
@@ -268,7 +270,7 @@ pub fn nsec_epoch() -> Option<u64> {
 /// TSC's count, and the TSC's rate — the first two from ONE counter read,
 /// so they describe the same instant (the donor: "ticks and nsec are
 /// synchronized").  None without a clock.
-#[allow(dead_code)] // registered as devcons's clock hook by exec_prologue (dev_exec)
+#[cfg(dev_exec)]
 pub fn bintime() -> Option<port::devcons::BinTime> {
     let ticks = cpu::rdtsc();
     let Some((nsec, hz)) = TOD.get(ticks) else {
@@ -279,7 +281,7 @@ pub fn bintime() -> Option<port::devcons::BinTime> {
 
 /// `#c/bintime`'s writes reach the clock here (plan 09-10): the TSC now,
 /// and the command, to `tod`.
-#[allow(dead_code)] // registered as devcons's clock adjust hook by exec_prologue (dev_exec)
+#[cfg(dev_exec)]
 pub fn adjust(adjust: Adjust) -> Result<(), &'static str> {
     TOD.adjust(cpu::rdtsc(), adjust)
 }
