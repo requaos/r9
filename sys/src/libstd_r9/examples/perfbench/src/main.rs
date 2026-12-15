@@ -219,7 +219,6 @@ mod wire {
 }
 
 /// What the program says to the kernel, with slices for buffers.
-#[allow(dead_code)]
 mod raw {
     use super::{nr, wire};
 

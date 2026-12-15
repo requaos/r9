@@ -39,7 +39,6 @@ use core::{fmt, ptr};
 mod raw;
 
 #[cfg(target_arch = "aarch64")]
-#[allow(dead_code)]
 mod raw {
     mod nr {
         pub const CLOSE: usize = 4;
