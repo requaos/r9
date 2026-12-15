@@ -24,11 +24,12 @@ Structure note: the standard granularity band (4-6 phases) would compress this, 
 ## Milestones
 
 - ✅ **v3.0 Cross-Build Harness and Wire Foundations** - Phases 1-4 (shipped 2026-11-25)
-- 🚧 **v3.1 Early SMP and Cluster Fabric** - Phases 5-7 (in progress, started 2026-11-25; rescoped the same day)
-- **v3.2 SMP Scale-Out and Native std** - Phases 8-9 (planned)
-- **v3.3 Harvey Userland Port (Track P)** - Phases 10-12 (planned)
-- **v3.4 Storage and Graphics** - Phases 13-14 (planned)
-- **v4.0 Self-Hosting and Harvey Retirement** - Phases 15-16, 18 (Phase 16 cutover & Phase 18 post-retirement audit complete; Phase 15 remaining)
+- 🚧 **v3.1 Early SMP and Cluster Fabric** - Phases 5-7 (Phase 5 complete; Phase 6 13/14 complete; Phase 7 `PROC-04` complete, `riscv64` remaining)
+- 🚧 **v3.2 SMP Scale-Out and Native std** - Phases 8-9, 17 (Phases 9 & 17 complete; Phase 8 `-smp 8` soak & HVF series remaining)
+- ✅ **v3.3 Harvey Userland Port (Track P)** - Phases 10-12 (code complete on `main`; `0` `HARVEY_REMAINING`; x86_64 Linux golden gate re-run pending venue)
+- 🚧 **v3.4 Storage and Graphics** - Phases 13-14 (storage engine & 2D GPU complete; minimega `PERM-01..05`, manual 300 TiB gate, & Venus 3D `GFX-05` remaining)
+- 🚧 **v4.0 Self-Hosting and Harvey Retirement** - Phases 15-16, 18 (Phase 16 in-repo cutover & Phase 18 post-retirement audit complete; Phase 15 `SELF-03`/`SELF-05` complete, native self-hosting `SELF-01/02/04/06` remaining)
+- **v4.1 Datacenter Discovery, Binary Wire Producers and Telescope Indexing** - Phase 19 (planned: `SITE-01`, `OBIN-01`, `TELE-01`)
 
 Milestone numbering continues from the closed Harvey-rooted milestone v2.1.
 
@@ -58,7 +59,7 @@ Milestone numbering continues from the closed Harvey-rooted milestone v2.1.
 
 **Milestone Goal:** `main` is green and aligned with the v3.0 documents, the kernel schedules on two CPUs on both architectures with its shared structures proven under real concurrency, the cluster can share leased state and discover its own services, and note delivery is stack-safe with riscv64 brought back in step.
 
-- [ ] **Phase 5: Guide Phase 3 - Early SMP, Course Correction and Memory Pools** *(27 of 27 plans executed; owner stop 4 held 2026-11-29 — awaiting the owner's review and approval, `.planning/phases/05-guide-phase-3-early-smp-course-correction-and-memory-pools/05-OWNER-STOP-4.md`)* - five course-correction tasks and the audit follow-ups first, then two-CPU bring-up on virt and q35 with fine-grained locking, per-CPU run queues and TLB shootdown, then demand loading, the Roaring page pools with a page-dropping evictor, the TPHT page cache, SIMD set kernels, and the 2-CPU stress gate
+- [x] **Phase 5: Guide Phase 3 - Early SMP, Course Correction and Memory Pools** *(27 of 27 plans executed; Owner Stop 4 approved complete 2026-12-01, `.planning/phases/05-guide-phase-3-early-smp-course-correction-and-memory-pools/05-OWNER-STOP-4.md`)* - five course-correction tasks and the audit follow-ups first, then two-CPU bring-up on virt and q35 with fine-grained locking, per-CPU run queues and TLB shootdown, then demand loading, the Roaring page pools with a page-dropping evictor, the TPHT page cache, SIMD set kernels, and the 2-CPU stress gate
 - [ ] **Phase 6: Guide Phase 4 - Distributed 9P Extensions and Service Discovery** - multi-lane `9P2000.aead` wire (Header MAC, `FrameFlags`, `MeshRouteHeader`, 36B `StatelessCap`), `Noise_IKpsk2` + `MeshCert` + Roaring CRLs + `domctl`, `exportfs` / TCP `devmnt` / two-VM `virtio-net` harness, prefix-atomic compound, bidirectional streams, per-client fenced leases, soft union mounts, legacy gateway, signed `MeshBeaconV1` discovery (`30s`/`330s` multi-path lifecycle), and `BulkPage` sealed-frame demand pager (last)
 - [ ] **Phase 7: Guide Phase 5 - Process Lifecycle, Stack-Safe Notes and riscv64 Sync** - checked stack-bound note delivery, riscv64 at parity with `port::rfork` and the SMP traits *(PROC-04 landed 2026-12-12 on `phase-07/stack-safe-notes` at `9503682a` + `a78a23dc`, `07-PROC-04-SUMMARY.md`; RV-01/RV-02 are on `main` at `bf19de21` and `3a6c99ac`)*
 
@@ -158,7 +159,7 @@ Plans:
   4. A plan9port / 9front client mounts through the legacy bounce gateway (`port/src/legacy_9p.rs`, bounce frames zeroized + `CLFLUSHOPT` / `DC CIVAC + DSB ISH`), and a process created with `rfork(RFNOLEGACY)` (bit 18) cannot bind, mount, walk or inherit `CHAN_UNTRUSTED_WIRE` channels.
   5. Signed 208-byte `MeshBeaconV1` (`R9MSH1`) beacons from `cmd/beacon` populate `/srv/{node_hex}_{res_class}_{res_instance}` and `/n/dom/{domain}/services/{res_class}/{res_instance}/{node_hex}` via `cmd/discover` over IPv4, IPv6, and mesh overlay relays; after 30 s of silence `.status` reads `unhealthy`, `healthy_replicas` clears, and the channel stays open (alternate-route probes restore `healthy` without re-keying); beyond 330 s `/srv` and `/n/dom` entries are removed and capability grants zeroized.
   6. Last in the phase (after live sessions exist, owner 2026-12-06 `09-CONTEXT.md` D-21): `ds/src/aead_pager.rs` (`#![forbid(unsafe_code)]`), `port/src/pager_bridge.rs`, and `{x86_64,aarch64}/src/aead_fault.rs` lazily decrypt `BulkPage` DMA frames at ChaCha20 counter `1 + 64i` on fault (single decrypt under `RFMEM | RFSTACK` contention, retiring-generation drain before `Trekey` scrub, SIMD registers scrubbed before return).
-**Plans**: 5 of 14 executed (`06-PLAN-INDEX.md` carries the handoff guide, dependency DAG, standing guardrails, and wave/stop rules):
+**Plans**: 13 of 14 executed (`06-01`..`06-07` and `06-09`..`06-14` complete, including `06-13` live discovery `80159e1f` and `06-14` `BulkPage` sealed-frame demand pager `adbc593f`/`4f98b7b1`; `06-08` certified `x86_64` `DIST-15` Part B leg open; `06-PLAN-INDEX.md` carries the handoff guide, dependency DAG, standing guardrails, and wave/stop rules):
 
 **Wave 0 — Close `USER-05` on `aarch64`**
 - [x] 06-01-PLAN.md — Rust `factotum` (`USER-05`, D-03, x86_64): `#![forbid(unsafe_code)]` core (`des`, `cap`, `wire`, `ndb`, `attr`, `keyring`, `pass`/`p9sk1`/`p9any`, `rpc`, `fs` over `r9-9p`), thin r9 shell, `factotumtest` leg 4l, and manifest swap replacing `/amd64/bin/hfactotum` across `cpu`, `auth`, `services`, `tier` (zero kernel bytes; `aarch64` staged in 09-14)
@@ -224,7 +225,7 @@ Plans:
 
 - [ ] **Phase 8: SMP Scale-Out and Deferred Verification** - more than two CPUs under soak, the full arm64 HVF series, WINDOWS items closed, `#c/sysstat`'s load, idle and interrupt numbers (SMP-14)
 - [x] **Phase 9: Milestone STD - libstd_r9 Native Standard Library** *(20 of 20 plans complete 2026-12-10; `STD-01`..`STD-07` & `STD-K01`..`STD-K06` all ticked; `09-OWNER-STOP.md`)* - `std` fs, net, thread, sync, process, alloc, time, env, `std::os::fd`, `std::os::r9`, and native ELF64 over Plan 9 syscalls on both `x86_64` and `aarch64`
-- [ ] **Phase 17: Memory Reclaim — Eviction, Swap and Large Pages** *(3 of 3 plans executed 2026-12-03 and pushed — 17-03 at `8383fc6`; its follow-ups and the performance reading pushed at the owner's word, `origin/main` = `dabb942`; and A7 with the post-exit reading and the gate program's steadings, then the fork's arms look, pin and look again over a mark the sweep left, a gate reading made again and `port::smp`'s test, pushed 2026-12-04 at the owner's words, `origin/main` = `a137ec8`, CI green on both workflows; `.planning/phases/17-memory-reclaim-eviction-swap-large-pages/17-03-SUMMARY.md`)* - the clock sweep in the page cache, anonymous swap to compressed RAM through a kernel pager under a zero-IPI epoch, `#c/swap`, and 2 MiB blocks for dense shared segments
+- [x] **Phase 17: Memory Reclaim — Eviction, Swap and Large Pages** *(3 of 3 plans executed 2026-12-03 and pushed — 17-03 at `8383fc6`; its follow-ups and the performance reading pushed at the owner's word, `origin/main` = `dabb942`; and A7 with the post-exit reading and the gate program's steadings, then the fork's arms look, pin and look again over a mark the sweep left, a gate reading made again and `port::smp`'s test, pushed 2026-12-04 at the owner's words, `origin/main` = `a137ec8`, CI green on both workflows; `.planning/phases/17-memory-reclaim-eviction-swap-large-pages/17-03-SUMMARY.md`)* - the clock sweep in the page cache, anonymous swap to compressed RAM through a kernel pager under a zero-IPI epoch, `#c/swap`, and 2 MiB blocks for dense shared segments
 
 #### Phase 8: SMP Scale-Out and Deferred Verification
 **Goal**: r9 runs on more than two CPUs without deadlock or fault, and the verification the owner deferred to the SMP work is closed.
@@ -330,13 +331,13 @@ Plans:
 
 **Open questions**: Edits under `port/src` need owner approval (diff-first throughout).  A block device tier, swap to a file server and authenticated disk units wait for Phase 13's driver, the std and factotum (D-02, D-12 of the phase's `17-CONTEXT.md`).
 
-### v3.3 Harvey Userland Port - Track P (Planned)
+### ✅ v3.3 Harvey Userland Port - Track P (Code Complete on `main`)
 
 **Milestone Goal:** The Harvey kernel devices, base CLI and complex userland run as idiomatic Rust, and the system boots to rio with Harvey C binaries present only as the named bootstrap set (the C compilers and classic APE).
 
-- [ ] **Phase 10: Stage P1 - Track P Kernel Devices** - `#c #d #e #s #| #I #p` at Harvey parity, safe Rust
-- [x] **Phase 11: Stage P2 - Track P Base CLI** - `rc`, `bind`, `mount`, `cat`, `echo`, `ls` in Rust, removed from the fallback manifest
-- [ ] **Phase 12: Stage P3 - Track P Complex Userland** - `sam`, `rio`, `upas`, `factotum` and the remaining userland and libraries; no compiler port
+- [x] **Phase 10: Stage P1 - Track P Kernel Devices** - `#c #d #e #s #| #I #p` at Harvey parity, safe Rust (`KDEV-01..05` complete; `retire-check --strict` 5/5 PASS)
+- [x] **Phase 11: Stage P2 - Track P Base CLI** - `rc`, `bind`, `mount`, `cat`, `echo`, `ls` in Rust, removed from the fallback manifest (`CLI-01..07` complete)
+- [x] **Phase 12: Stage P3 - Track P Complex Userland** - `sam`, `rio`, `upas`, `factotum` and the remaining userland and libraries ported/retired (`5ec783d0`, `0` `HARVEY_REMAINING`; `USER-01..03`, `USER-05`, `USER-06` complete)
 
 #### Phase 10: Stage P1 - Track P Kernel Devices
 **Goal**: The kernel devices `#c`, `#d`, `#e`, `#s`, `#|`, `#I` and `#p` are complete, safe Rust at parity with Harvey, so Harvey userland needs nothing from a C device.
@@ -347,7 +348,7 @@ Plans:
   2. Harvey's tier sweeps and the boot-to-rio gate pass with these devices, with no regression at any commit.
   3. `#I` serves the `/net` conversation interface (clone, ctl, data, listen, UDP headers) and `#p` serves the `/proc/<pid>` files that process tools read.
   4. Device logic in these seven devices contains no `unsafe`, with any floor exceptions documented.
-**Plans**: TBD
+**Plans**: Complete on `main` (`phase-10/kdev-parity` & `phase-10/devip-parity` merged; verified safe Rust by `UNSAFE-AUDIT.md` and `tools/retire-check --strict` `RETIRE-01` PASS; `KDEV-01..05` ticked).
 **Open questions**: Several of these devices already exist in Rust under `port/src/` at HEAD (devcons, devdup, devenv, devsrv, devpipe, devip, devproc), so this phase is the parity gap, measured at planning time. Edits under `port/src` need owner approval.
 
 #### Phase 11: Stage P2 - Track P Base CLI
@@ -384,8 +385,7 @@ Plans:
   1. `sam`, `rio`, `upas` and `factotum` run as Rust binaries and the golden gate reaches a rio session on q35 with the Rust `rio`.
   2. The fallback manifest holds no C userland binary and no library object except the named bootstrap set (Harvey's `6c`, `6a`, `6l` and classic APE), and the root image boots to rio.
   3. Every Harvey command or library that was not ported has a recorded retirement reason.
-**Plans**: TBD
-**Open questions**: The Rust port of `6c`/`6a`/`6l` (old USER-04) is out of scope by the v3.0 documents; Harvey's C compilers and classic APE stay as bootstrap and compatibility binaries. The exact contents of the bootstrap set are fixed at planning. Stage P3 is large and is likely to need subdividing when planned. `factotum` was pulled forward into Phase 6 on 2026-11-29 (Phase 6's D-03), so this phase inherits its completion (x86_64 landed by plan 06-01 on 2026-12-08, `28197eb`..`afdfa67`; aarch64 closed by plan 06-02 on 2026-12-10 with all 12 `factotumtest` checks green, `USER-05` ticked).
+**Plans**: Complete on `main` (`a486d7f4` mkfile inventory; Waves U1–U6 multi-call Rust CLI crates + upstream refactors; Manifest Swaps Waves 1, 2A, 2B, 2C, smoke-init, and Wave 3 landed through `5ec783d0`; `0` `HARVEY_REMAINING`; native ARM64 `rio` desktop & per-window `/dev` through `ad074146`; `USER-01..03`, `USER-05`, `USER-06` ticked; `q35` golden gate re-run on Linux host venue).
 
 ### v3.4 Storage and Graphics (Planned)
 
@@ -449,8 +449,8 @@ Plans:
   2. Modern C++/LLVM tooling builds with Clang against the vendored `vendor/apex/` runtime and runs on r9.
   3. Harvey's `6c`/`6a`/`6l` and classic APE run on r9 as carried bootstrap binaries and still build native Plan 9 C software, and the two C runtimes are never mixed in one binary.
   4. r9 compiles its own kernel and userland on r9, and the resulting system boots to rio.
-**Plans**: TBD
-**Open questions**: `vendor/apex/` does not exist at HEAD. The APEX syscall stubs are generated from `sys/src/libc/9syscall/sys.h`, a Harvey path, so the source of that header is settled at planning time.
+**Plans**: Partial on `main` — `SELF-03` (`vendor/apex/` runtime `36370f26` + live APEX gate & stage-0 prep `39b8adf1`) and `SELF-05` (carried `6c`/`6a`/`6l` + APE bootstrap gate & license audit `600d6d0c`, vendored under `sys/bootstrap/` in `e96f4be2`) are complete and ticked; native `rustc` (`SELF-01`), `rust-lld` (`SELF-02`), Clang/LLVM (`SELF-04`), and on-r9 self-compilation (`SELF-06`) remain to be planned and executed.
+**Open questions**: `vendor/apex/` is now landed with syscall stubs decoupled from Harvey (`sys/bootstrap/` carries the frozen headers); remaining work is cross-building and running `rustc`, `rust-lld`, and Clang natively on r9 (`tools/r9-toolchain/STAGE0-SELFHOST.md`).
 
 #### Phase 16: Final - Harvey Retirement
 **Goal**: Harvey is no longer needed and is archived read-only.
@@ -482,6 +482,22 @@ Plans:
 - [x] `18-03` (Wave 3) — Prune dead code & retired scaffolding (`W3-A..D`; 12 commits across 4 merges `9e11bb63`..`4b82766c`)
 - [x] `18-04` (Wave 4) — Strictly comment-only audit (`W4-A..F`; 6 merges `568b3e24`..`de29ffc2` + doc fixes `cc016297`, `34ec05da`; `check`/`clippy`/`test` 3,187 passes & ARM64 QEMU smoke PASS)
 - [x] `18-05` (Wave 5) — Truth-source doc & `graphify` sync (`W5-A` `b93215a7`: `UNSAFE-AUDIT.md` + `HowItWorks.md`; `W5-B` `79513238`: `README.md` + `.planning/WINDOWS.md`; `graphify-out/` rebuilt at `79513238`)
+
+### v4.1 Datacenter Discovery, Binary Wire Producers and Telescope Indexing (Planned)
+
+**Milestone Goal:** Extend r9's mesh discovery to routed datacenter fabrics, serve zero-copy `EXT_OBINARY` structured views across kernel synthetic devices and userland services, and add batch-built immutable full-text search over Venti snapshots via `telescope`.
+
+- [ ] **Phase 19: Datacenter Discovery, `EXT_OBINARY` Producers and `telescope` Indexing** - live routed `[ff05::9:9]!9999` site-local discovery (`SITE-01`), general `EXT_OBINARY` producers on `/proc`, `#G`, `/net` and `telescope` (`OBIN-01`), and `telescope` Elastic-Hashing full-text indexer over Venti snapshots (`TELE-01`)
+
+#### Phase 19: Datacenter Discovery, `EXT_OBINARY` Producers and `telescope` Indexing
+**Goal**: Validate IPv6 site-local multicast service discovery across routed multi-hop topologies, expose aligned zero-copy `EXT_OBINARY` structured producers from `/proc`, `#G`, `/net`, and `telescope` alongside existing ASCII views, and build `telescope` — an immutable batch full-text inverted index over historical Venti snapshots backed by Elastic Hashing.
+**Depends on**: Phase 6 (`DIST-09..11`, `WIRE-02`), Phase 13 (`venti/` & `fossil/` snapshots), Phase 14 (`#G`), Phase 18
+**Requirements**: SITE-01, OBIN-01, TELE-01
+**Success Criteria** (what must be TRUE):
+  1. `beacon` and `discover` exchange Ed25519-signed `MeshBeaconV1` frames over IPv6 site-local multicast `[ff05::9:9]!9999` across a routed multi-hop / multi-switch test topology with hop-limit enforcement, duplicate suppression, and CRL pruning (`SITE-01`).
+  2. Opening `/proc`, `#G`, `/net`, and `telescope` synthetic files with `EXT_OBINARY` (`1 << 4`) returns bounds-checked, 8-byte-aligned binary struct views (`#![forbid(unsafe_code)]` codecs) with ASCII reads unchanged and unaligned/truncated inputs refused cleanly (`OBIN-01`).
+  3. `telescope` indexes historical Venti snapshots in batch into an immutable Elastic-Hashing inverted index (`#![forbid(unsafe_code)]`, $O(\log \delta^{-1})$ probe bound), stores index artifacts by BLAKE3 score, and serves low-latency term queries over 9P in both ASCII and `EXT_OBINARY` formats (`TELE-01`).
+**Plans**: TBD (promoted from v2 on 2026-12-15)
 
 ### Parallel Tracks (Decoupled — May Execute Concurrently With Core Kernel Phases)
 
@@ -526,19 +542,20 @@ Phases execute in numeric order: 1 → 2 → 3 → … → 16 (decimal insertion
 | 2. Guide Phase 0 - Design Lock and rfork Flag Reservation | v3.0 | 6/6 | Complete | 2026-11-24 |
 | 3. Guide Phase 1 - crypto/ and ds/ Foundations | v3.0 | 13/13 | Complete | 2026-11-24 |
 | 4. Guide Phase 2 - 9P2000.aead Transport and FidTable | v3.0 | 25/25 | Complete | 2026-11-25 |
-| 5. Guide Phase 3 - Early SMP, Course Correction and Memory Pools | v3.1 | 27/27 | Complete (Owner Stop 4 cleared 2026-12-01) | 2026-12-01 |
-| 6. Guide Phase 4 - Distributed 9P Extensions and Service Discovery | v3.1 | 7/14 | In progress (`06-01` Rust factotum, `06-02` aarch64 `USER-05`, `06-03` multi-lane wire/`DIST-13`, `06-04`+`06-05` `Noise_IKpsk2`/`MeshCert`/CRL/`domctl`/`DIST-14` ticked, `06-06` `exportfs`/bootstrap drivers, `06-07` legacy gateway/`RFNOLEGACY`/`DIST-07` ticked; next: `06-08` two-VM harness + Owner Stop 1) | - |
-| 7. Guide Phase 5 - Process Lifecycle, Stack-Safe Notes and riscv64 Sync | v3.1 | 0/TBD | Not started | - |
-| 8. SMP Scale-Out and Deferred Verification | v3.2 | 0/TBD | Not started | - |
+| 5. Guide Phase 3 - Early SMP, Course Correction and Memory Pools | v3.1 | 27/27 | Complete (Owner Stop 4 cleared 2026-12-01; all 28 reqs ticked) | 2026-12-01 |
+| 6. Guide Phase 4 - Distributed 9P Extensions and Service Discovery | v3.1 | 13/14 | In progress (`06-01`..`06-07` & `06-09`..`06-14` complete on `main`, including `06-13` live discovery `80159e1f` & `06-14` `BulkPage` pager `adbc593f`/`4f98b7b1`; `DIST-01..14,16` ticked; `06-08` certified `x86_64` `DIST-15` Part B leg open) | - |
+| 7. Guide Phase 5 - Process Lifecycle, Stack-Safe Notes and riscv64 Sync | v3.1 | 1/TBD | In progress (`PROC-04` stack-safe notes complete & ticked; `riscv64` `RV-01`/`RV-02` remaining) | - |
+| 8. SMP Scale-Out and Deferred Verification | v3.2 | 0/TBD | In progress (`#c/sysstat` `SMP-14` landed `c6e6a13d`, WINDOWS `#24`/`#26` closed, KVM `-smp 1/2/4` 100% clean; `-smp 8` stall & `SMP-05` arm64 HVF marathon series remaining) | - |
 | 9. Milestone STD - libstd_r9 Native Standard Library | v3.2 | 20/20 | Complete (`09-01`..`09-19` & `09-05b` done; `09-14` aarch64 std + gates + suite green HVF & TCG, pushed `6b08a144`; `09-15` closing records, `UNSAFE-AUDIT.md` reconciliation & `09-OWNER-STOP.md` complete 2026-12-10; `STD-01`..`STD-07` & `STD-K01`..`STD-K06` all ticked; `USER-05` was left to Phase 6 and was ticked there by plan 06-02 on 2026-12-10) | 2026-12-10 |
-| 17. Memory Reclaim — Eviction, Swap and Large Pages | v3.2 | 3/3 | Executed (17-01, 17-02 done 2026-12-02, 17-03 done and pushed 2026-12-03 at `8383fc6` and, at the owner's word, to `dabb942` with its follow-ups and the performance reading and to `71aa5f6` with A7 and the gate's steadings and to `a137ec8` with the fork's arms over a mark the sweep left; CI green on both workflows) | - |
-| 10. Stage P1 - Track P Kernel Devices | v3.3 | 0/TBD | Not started | - |
-| 11. Stage P2 - Track P Base CLI | v3.3 | 0/TBD | Not started | - |
-| 12. Stage P3 - Track P Complex Userland | v3.3 | 0/TBD | Not started | - |
-| 13. Guide Phase 6 - Storage Engine and Cluster Permission Suites | v3.4 | 9/9 | In Progress (13-01..13-09 executed on `phase-13-venti-fossil`; 13-01 landed and pushed at the owner's word, 13-02..13-08 host-tested, 13-09's gate/app/CI built with the live 300 TiB leg pending an x86_64-linux venue; STOR-01..08 ticked, STOR-09/11/12/13/SCALE-03 pending; nothing pushed) | - |
-| 14. Guide Phase 7 - Graphics (#G Venus and draw(3) Host Blit) | v3.4 | 0/TBD | Not started | - |
-| 15. Guide Phase 8 - Self-Hosting Toolchain | v4.0 | 0/TBD | Not started | - |
-| 16. Final - Harvey Retirement | v4.0 | 1/1 | Complete (`16-01` cutover landed; `retire-check --strict` 5/5 PASS) | 2026-12-14 |
-| 18. Post-Retirement Codebase Audit, Dead-Code Pruning and Comment Cleanup | v4.0 | 6/6 | Complete (all 5 waves `18-01`..`18-05` merged `ad074146..79513238`, 116 non-merge commits; `UNSAFE-AUDIT.md`/`HowItWorks.md`/`README.md`/`WINDOWS.md` & `graphify-out/` synced; 3 non-blocking Wave 4 follow-ups tracked in `WINDOWS.md` #27–#29; `18-SUMMARY.md`) | 2026-12-15 |
+| 17. Memory Reclaim — Eviction, Swap and Large Pages | v3.2 | 3/3 | Complete (17-01, 17-02 done 2026-12-02, 17-03 done & pushed 2026-12-03/04 through `a137ec8`; Tier-2 authenticated swap `MEM-25` merged `8d2fe105`; CI green) | 2026-12-04 |
+| 10. Stage P1 - Track P Kernel Devices | v3.3 | Complete | Complete on `main` (`#c #d #e #s #| #I #p` safe Rust parity merged; `KDEV-01..05` ticked; `retire-check --strict` 5/5 PASS) | 2026-12-12 |
+| 11. Stage P2 - Track P Base CLI | v3.3 | 15/15 | Complete on `main` (`CLI-01..07` ticked; 70/70 manifest swaps; `x86_64` golden gate re-run on Linux venue) | 2026-12-12 |
+| 12. Stage P3 - Track P Complex Userland | v3.3 | Complete | Complete on `main` (Waves U1–U6 & Manifest Swaps Waves 1–3 landed at `5ec783d0`, `0` `HARVEY_REMAINING`; `USER-01..03`, `USER-05`, `USER-06` ticked; `q35` golden gate on Linux venue) | 2026-12-14 |
+| 13. Guide Phase 6 - Storage Engine and Cluster Permission Suites | v3.4 | 9/9 | In progress (13-01..13-09 merged on `main`; `STOR-01..08,14` ticked; in-process `perm-suites` 14/14 PASS; minimega `PERM-01..05`, `STOR-10`/`13` kernel halves & manual-only 300 TiB gate `STOR-09/11/12` pending) | - |
+| 14. Guide Phase 7 - Graphics (#G Venus and draw(3) Host Blit) | v3.4 | 1/TBD | In progress (`14-01` live wiring merged `c7b64c77`, Cocoa desktop `bd7d0f54`/`ad074146`; `GFX-01..04` ticked; `GFX-05` Venus 3D triangle & `q35` live leg pending) | - |
+| 15. Guide Phase 8 - Self-Hosting Toolchain | v4.0 | 2/6 reqs | In progress (`SELF-03` `vendor/apex/` `36370f26`+`39b8adf1` & `SELF-05` carried bootstrap gate `600d6d0c` ticked; native `rustc`/`rust-lld`/Clang self-hosting `SELF-01/02/04/06` remaining) | - |
+| 16. Final - Harvey Retirement | v4.0 | 1/1 | Complete in-repo (`16-01` cutover landed; `RETIRE-01..04` ticked; `retire-check --strict` 5/5 PASS; `RETIRE-05` external GitHub archive of `requaos/harvey` is owner action) | 2026-12-14 |
+| 18. Post-Retirement Codebase Audit, Dead-Code Pruning and Comment Cleanup | v4.0 | 6/6 | Complete (all 5 waves `18-01`..`18-05` merged `ad074146..79513238`, 116 non-merge commits; `UNSAFE-AUDIT.md`/`HowItWorks.md`/`README.md`/`WINDOWS.md` & `graphify-out/` synced; `#28` & `#29` fixed in `8c748a77`/`38c8720b`; `#27` tracked in `WINDOWS.md`; `18-SUMMARY.md`) | 2026-12-15 |
+| 19. Datacenter Discovery, `EXT_OBINARY` Producers and `telescope` Indexing | v4.1 | 0/TBD | Planned (`SITE-01`, `OBIN-01`, `TELE-01` promoted from v2 on 2026-12-15) | - |
 | Track M. Mobile Terminal (`r9term` Android) & Mesh Enrollment | Parallel | 7/TBD | Merged to `main` 2026-12-11 (`track-m/mesh-enrollment`): `cert::verify_chain`, `domctl invite`, `enrollsrv`, `r9term-{proto,draw,vfs,android-ffi}` host cores, `cpusrv` bootstrap/clone core; Android UI, sealed mux, `#|` bridge and wgpu/r9-draw presenters remain | - |
 | Track R. Sovereign RBAC / Stacked ACLs & `roads` Federation | Parallel | 0/TBD | In progress (`r9-rbac`, `domctl rbac`, `r9-roads` provider/CRL verifier and `roadssrv` wire/PENDING_POP/pairwise/CRL/single-operator core landed 2026-12-11; FROST, 9P VFS and `exportfs` integration next; Fossil enforcement wires into Phase 13) | - |

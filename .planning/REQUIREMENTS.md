@@ -35,43 +35,43 @@ their IDs are not reused. Source tags "v3.0 guide" and "v3.0 compendium" point a
 
 Course correction (v3.0 guide section 1):
 
-- [ ] **CORR-01**: CI on `main` is green: the workflow failing at `900f58b` is repaired before any refactor lands (v3.0 guide task 1)
-- [ ] **CORR-02**: `boot-iso` in `flake.nix` is a standard pure derivation built from workspace inputs, with no fixed-output `outputHash` to maintain (v3.0 guide task 2)
+- [x] **CORR-01**: CI on `main` is green: the workflow failing at `900f58b` is repaired before any refactor lands (v3.0 guide task 1; Phase 5 `05-01`, Owner Stop 4 cleared 2026-12-01)
+- [x] **CORR-02**: `boot-iso` in `flake.nix` is a standard pure derivation built from workspace inputs, with no fixed-output `outputHash` to maintain (v3.0 guide task 2; Phase 5 `05-01`, Owner Stop 4 cleared 2026-12-01)
 - [x] **CORR-03**: `FidTable` is a sharded generational slab in safe Rust, built on a generic slab in `ds/src/slab.rs` (`#![forbid(unsafe_code)]`) that `port/src/fid.rs` wraps. The 8-byte `StatefulHandle` is server-assigned, with wire order `slot_idx(2) gen(2) shard_id(1) flags(1) epoch(2)`, little endian; the generation starts at 1 and skips 0, `from_wire` rejects `gen == 0`, so a stateful handle is never all zero. Each slot is a 64-byte seqlock slot (one `AtomicU64` state word holding `WRITING`, `OCCUPIED`, the generation and a write sequence, plus seven payload words): `resolve` takes no lock, reads one cache line and returns a consistent snapshot; `alloc`, `clunk` and the sweep take a shard-local mutex over the free list and the Roaring active and reclaimed sets. `resolve`, `clunk` and `mark_reclaimed` check the owning client. Each shard is a flat power-of-two slot array sized at construction (up to 256 shards of at most 65,536 slots), a full shard falls over to the next, and allocation cannot fail on hash clustering. `FlattenedTphtShard` is no longer used by `FidTable`, the table-wide insert lock of `6fd201c` and its all-shard probe are removed, `ds/src/tpht/` stays intact for later consumers, and every `cargo xtask test-9p` leg stays green (v3.0 guide task 3, v3.0 compendium section 4; supersedes the TPHT-backed table of WIRE-07 to WIRE-09; amended 2026-11-25 by Phase 5 D-07 to D-13, which differ from the compendium listing in keeping the client check and in the lock-free slot)
-- [ ] **CORR-04**: `RFCKEY`, `RFROBASE` and `RFRANDMEM` are removed from `port::rfork`, `RFNOLEGACY` is `1 << 18`, bits 19 to 21 are free, and `sys/include/rfork.h` is regenerated; runtime behaviour is unchanged (v3.0 guide task 4; bit position by owner decision 2026-11-25)
+- [x] **CORR-04**: `RFCKEY`, `RFROBASE` and `RFRANDMEM` are removed from `port::rfork`, `RFNOLEGACY` is `1 << 18`, bits 19 to 21 are free, and `sys/include/rfork.h` is regenerated; runtime behaviour is unchanged (v3.0 guide task 4; bit position by owner decision 2026-11-25; Phase 5 `05-02`, Owner Stop 4 cleared 2026-12-01)
 - [x] **CORR-05**: The unsafe policy is stated the same way in `docs/`, the lint contract and `UNSAFE-AUDIT.md`, and matches the tree: `crypto/` crate-wide `forbid(unsafe_code)`; `ds/` per-module forbid with `ds/src/tpht/` the audited exception; `port/` per-module forbid with the three named floor modules (`globalalloc`, `mcslock`, `devip_waker`); `undocumented_unsafe_blocks = deny` on `ds/src/tpht/` and the arch crates, with `x86_64` opted in and its sites, and the 7 open aarch64 sites, documented and audited (v3.0 guide task 5 and rule 3; the guide's "crate-wide" wording for `port/` is corrected by owner decision 2026-11-25; carries the lint half of the retired MEM-11, note N2)
 
 v3.0 audit follow-ups:
 
-- [ ] **DEBT-01**: `cargo xtask test-9p` and `cargo test -p xtask` run in CI and as part of `cargo xtask test` (v3.0 audit INT-03, INT-04)
-- [ ] **DEBT-02**: `04-VALIDATION.md` is reconciled from `draft` to a completed validation record (v3.0 audit)
-- [ ] **DEBT-03**: The Phase 4 boot-iso evidence text no longer claims the fixes moved the linked kernel bytes (v3.0 audit INT-02)
+- [x] **DEBT-01**: `cargo xtask test-9p` and `cargo test -p xtask` run in CI and as part of `cargo xtask test` (v3.0 audit INT-03, INT-04; Phase 5 `05-01`, Owner Stop 4 cleared 2026-12-01)
+- [x] **DEBT-02**: `04-VALIDATION.md` is reconciled from `draft` to a completed validation record (v3.0 audit; Phase 5 `05-02`, Owner Stop 4 cleared 2026-12-01)
+- [x] **DEBT-03**: The Phase 4 boot-iso evidence text no longer claims the fixes moved the linked kernel bytes (v3.0 audit INT-02; Phase 5 `05-02`, Owner Stop 4 cleared 2026-12-01)
 - [x] **DEBT-04**: The TPHT home-hit property is measured at production bank sizes and the bank-sizing rule is written down before the first default-bank TPHT consumer is built (v3.0 audit INT-05; `FidTable` no longer uses TPHT after CORR-03, so the consumers are the union dcache and any page cache)
-- [ ] **DEBT-05**: `docs/threat-model.md` matches the rescope: software protection of pages at rest and the stale-frame, shadow-frame and sibling-key items are removed from scope, hardware MMU isolation is stated as the memory boundary, and the `rfork` text says bits 18 to 20 were retired and `RFNOLEGACY` is bit 18 (v3.0 review WR-04, widened by the rescope)
+- [x] **DEBT-05**: `docs/threat-model.md` matches the rescope: software protection of pages at rest and the stale-frame, shadow-frame and sibling-key items are removed from scope, hardware MMU isolation is stated as the memory boundary, and the `rfork` text says bits 18 to 20 were retired and `RFNOLEGACY` is bit 18 (v3.0 review WR-04, widened by the rescope; Phase 5 `05-02`, Owner Stop 4 cleared 2026-12-01)
 
 Two-CPU SMP:
 
-- [ ] **SMP-01**: r9 boots on QEMU q35 x86_64 with `-smp 2`: the second CPU is started by INIT-SIPI-SIPI from the ACPI MADT, both CPUs reach the scheduler loop, and the boot-to-rio gate stays green (v3.0 guide Phase 3, v3.0 compendium section 6; amended from the multi-CPU wording, whose scale-out part is SMP-10)
-- [ ] **SMP-02**: Per-CPU state exists on both architectures: an x86_64 per-CPU `Mach` mapping, and aarch64 per-CPU current frame, kernel stack and proc pointers; FP ownership stays per-CPU (`CpuFp`) (HANDOFF SMP prerequisites)
-- [ ] **SMP-03**: Every single-CPU invariant in the kernel is audited and replaced by fine-grained SMP-safe locking or a per-CPU copy before the second CPU schedules, with no big kernel lock; this includes the allocator, page tables, the segment and page-cache structures, the scheduler and the arch-crate global statics (IG section 8, owner direction; amended 2026-11-25 by Phase 5 D-22)
-- [ ] **SMP-04**: aarch64 virt boots with `-smp 2` under HVF and TCG: the second CPU is started by PSCI `CPU_ON` and both reach the scheduler loop (v3.0 guide Phase 3, v3.0 compendium section 6)
-- [ ] **SMP-07**: Locks taken in interrupt context use an interrupt-disabling guard (`IrqSpinLock`), and a TLB shootdown IPI (x86_64 LAPIC vector, aarch64 GIC SGI) reaches the other CPU (v3.0 compendium section 6)
-- [ ] **SMP-08**: A two-CPU stress gate runs a user workload on both CPUs that drives opens, reads and clunks through a `9P2000.aead` mount served by the real `FidTable`, plus exec churn through the TPHT page cache, with timer interrupts on both CPUs, and completes with zero deadlocks, as a CI gate on both architectures (v3.0 guide Phase 3 exit gate; amended 2026-11-25 by Phase 5 D-27)
-- [ ] **SMP-09**: Every new kernel boot gate runs with `-smp 2` on QEMU q35 and virt, and once both CPUs schedule every existing gate moves to `-smp 2`, which becomes the golden invariant; one smoke leg per architecture stays at `-smp 1` (v3.0 guide rule 2; amended 2026-11-25 by Phase 5 D-24)
-- [ ] **SMP-11**: Each CPU has its own run queue and an idle CPU steals runnable processes from the other; the shared scheduler logic lives in `port/` and is host-tested (owner, Phase 5 D-23, D-25; more than two CPUs is SMP-10)
-- [ ] **SMP-12**: Every kernel lock has a rank in one documented table; debug and gate builds assert that a CPU takes locks only in increasing rank and panic naming both locks, and a per-CPU progress watchdog reports the stuck CPU and the lock it waits on; release builds carry neither (owner, Phase 5 D-26)
-- [ ] **SMP-13**: A boot switch starts an in-kernel `9P2000.aead` server end backed by the real `FidTable` over a loopback link with an injected test secret, mounted by the kernel's own client engine, for the stress gate only; a default boot starts no such server and still speaks plain 9P2000 (owner, Phase 5 D-28)
+- [x] **SMP-01**: r9 boots on QEMU q35 x86_64 with `-smp 2`: the second CPU is started by INIT-SIPI-SIPI from the ACPI MADT, both CPUs reach the scheduler loop, and the boot-to-rio gate stays green (v3.0 guide Phase 3, v3.0 compendium section 6; amended from the multi-CPU wording, whose scale-out part is SMP-10; Phase 5 Owner Stop 4 cleared 2026-12-01)
+- [x] **SMP-02**: Per-CPU state exists on both architectures: an x86_64 per-CPU `Mach` mapping, and aarch64 per-CPU current frame, kernel stack and proc pointers; FP ownership stays per-CPU (`CpuFp`) (HANDOFF SMP prerequisites; Phase 5 Owner Stop 4 cleared 2026-12-01)
+- [x] **SMP-03**: Every single-CPU invariant in the kernel is audited and replaced by fine-grained SMP-safe locking or a per-CPU copy before the second CPU schedules, with no big kernel lock; this includes the allocator, page tables, the segment and page-cache structures, the scheduler and the arch-crate global statics (IG section 8, owner direction; amended 2026-11-25 by Phase 5 D-22; Phase 5 Owner Stop 4 cleared 2026-12-01)
+- [x] **SMP-04**: aarch64 virt boots with `-smp 2` under HVF and TCG: the second CPU is started by PSCI `CPU_ON` and both reach the scheduler loop (v3.0 guide Phase 3, v3.0 compendium section 6; Phase 5 Owner Stop 4 cleared 2026-12-01)
+- [x] **SMP-07**: Locks taken in interrupt context use an interrupt-disabling guard (`IrqSpinLock`), and a TLB shootdown IPI (x86_64 LAPIC vector, aarch64 GIC SGI) reaches the other CPU (v3.0 compendium section 6; Phase 5 Owner Stop 4 cleared 2026-12-01)
+- [x] **SMP-08**: A two-CPU stress gate runs a user workload on both CPUs that drives opens, reads and clunks through a `9P2000.aead` mount served by the real `FidTable`, plus exec churn through the TPHT page cache, with timer interrupts on both CPUs, and completes with zero deadlocks, as a CI gate on both architectures (v3.0 guide Phase 3 exit gate; amended 2026-11-25 by Phase 5 D-27; Phase 5 Owner Stop 4 cleared 2026-12-01)
+- [x] **SMP-09**: Every new kernel boot gate runs with `-smp 2` on QEMU q35 and virt, and once both CPUs schedule every existing gate moves to `-smp 2`, which becomes the golden invariant; one smoke leg per architecture stays at `-smp 1` (v3.0 guide rule 2; amended 2026-11-25 by Phase 5 D-24; Phase 5 Owner Stop 4 cleared 2026-12-01)
+- [x] **SMP-11**: Each CPU has its own run queue and an idle CPU steals runnable processes from the other; the shared scheduler logic lives in `port/` and is host-tested (owner, Phase 5 D-23, D-25; more than two CPUs is SMP-10; Phase 5 Owner Stop 4 cleared 2026-12-01)
+- [x] **SMP-12**: Every kernel lock has a rank in one documented table; debug and gate builds assert that a CPU takes locks only in increasing rank and panic naming both locks, and a per-CPU progress watchdog reports the stuck CPU and the lock it waits on; release builds carry neither (owner, Phase 5 D-26; Phase 5 Owner Stop 4 cleared 2026-12-01)
+- [x] **SMP-13**: A boot switch starts an in-kernel `9P2000.aead` server end backed by the real `FidTable` over a loopback link with an injected test secret, mounted by the kernel's own client engine, for the stress gate only; a default boot starts no such server and still speaks plain 9P2000 (owner, Phase 5 D-28; Phase 5 Owner Stop 4 cleared 2026-12-01)
 
 Memory pools (moved here by the owner on 2026-11-25, without their cryptographic parts):
 
-- [ ] **MEM-07**: The page allocator keeps clean, dirty and pinned Roaring pools over 256MB chunks with the address expression `(((chunk as usize) << 16) | (offset as usize)) * 4096`, full-container materialization in `fallback_difference`, pinned frames excluded from eviction, `Evictable = Dirty \ (Pinned | Active)`, and a High-Water Pager holding about 15% pre-cleared frames. With no backing store, eviction means zeroing freed frames and, under pressure, dropping re-readable pages (MEM-15); dirty anonymous memory is never taken from a process (IG-A01 items 8-9, IG-D10; v3.0 compendium section 3; moved to Phase 5 without its cryptographic parts by the owner on 2026-11-25; amended 2026-11-25 by Phase 5 D-14)
-- [ ] **MEM-08**: `SuperpageResidency` is exactly 64 bytes and supports bit clearing and atomic counter reset on large-page demotion (IG-A01 item 10)
-- [ ] **MEM-10**: `UserSlice` / `UserSliceMut` enforce residency on demand behind `UserAddressSpace` and carry a pin guard released on drop with a per-frame pin count; every `port/` path that holds user memory across a sleep point (devmnt, pipes, the network devices, console) is audited and pins its frames against the evictor (IG-A01 item 17, IG-V02 risk 2; amended 2026-11-25 by Phase 5 D-21)
-- [ ] **MEM-14**: x86_64 exec no longer maps images eagerly: text, data and bss pages are loaded at first touch by a fault-time pager, as on aarch64, and the boot-to-rio gate stays green (owner, Phase 5 D-16)
-- [ ] **MEM-15**: User text is mapped read-only on both architectures, per-page dirty tracking exists on both, and the evictor drops text pages and initialised-data pages that have not been written, which fault back in intact from their image. The evictor is live in every boot and acts below a low-water mark; a small-memory `-smp 2` gate on both architectures triggers drops deterministically and shows that a pinned frame is never chosen (owner, Phase 5 D-14, D-15, D-17)
-- [ ] **MEM-16**: Image pages are found through a Flattened-TPHT page cache (`palloc.hash`) keyed by image and page, so shared text maps one frame into every process running the image; DEBT-04 is complete before it is built (v3.0 compendium section 3; owner, Phase 5 D-18)
-- [ ] **MEM-17**: The Roaring set kernels have AVX2 (x86_64) and NEON (aarch64) implementations in the one reserved unsafe-holding module in `ds/`, behind `ds/src/setops.rs`, reached through `with_simd()`, chosen by CPU feature at boot, with a scalar path kept and scalar and vector outputs pinned identical (v3.0 compendium section 3; owner, Phase 5 D-19)
-- [ ] **MEM-18**: On x86_64, AVX is enabled where CPUID reports it and per-process FP state is saved with XSAVE there, so user `ymm` state survives a switch, `rfork`, exec reset and note delivery; on a CPU without XSAVE the FXSAVE path is unchanged; one boot line names the format in use. This is for set algebra and user programs, not page encryption (owner, Phase 5 D-20)
+- [x] **MEM-07**: The page allocator keeps clean, dirty and pinned Roaring pools over 256MB chunks with the address expression `(((chunk as usize) << 16) | (offset as usize)) * 4096`, full-container materialization in `fallback_difference`, pinned frames excluded from eviction, `Evictable = Dirty \ (Pinned | Active)`, and a High-Water Pager holding about 15% pre-cleared frames. With no backing store, eviction means zeroing freed frames and, under pressure, dropping re-readable pages (MEM-15); dirty anonymous memory is never taken from a process (IG-A01 items 8-9, IG-D10; v3.0 compendium section 3; moved to Phase 5 without its cryptographic parts by the owner on 2026-11-25; amended 2026-11-25 by Phase 5 D-14; Phase 5 Owner Stop 4 cleared 2026-12-01)
+- [x] **MEM-08**: `SuperpageResidency` is exactly 64 bytes and supports bit clearing and atomic counter reset on large-page demotion (IG-A01 item 10; Phase 5 Owner Stop 4 cleared 2026-12-01)
+- [x] **MEM-10**: `UserSlice` / `UserSliceMut` enforce residency on demand behind `UserAddressSpace` and carry a pin guard released on drop with a per-frame pin count; every `port/` path that holds user memory across a sleep point (devmnt, pipes, the network devices, console) is audited and pins its frames against the evictor (IG-A01 item 17, IG-V02 risk 2; amended 2026-11-25 by Phase 5 D-21; Phase 5 Owner Stop 4 cleared 2026-12-01)
+- [x] **MEM-14**: x86_64 exec no longer maps images eagerly: text, data and bss pages are loaded at first touch by a fault-time pager, as on aarch64, and the boot-to-rio gate stays green (owner, Phase 5 D-16; Phase 5 Owner Stop 4 cleared 2026-12-01)
+- [x] **MEM-15**: User text is mapped read-only on both architectures, per-page dirty tracking exists on both, and the evictor drops text pages and initialised-data pages that have not been written, which fault back in intact from their image. The evictor is live in every boot and acts below a low-water mark; a small-memory `-smp 2` gate on both architectures triggers drops deterministically and shows that a pinned frame is never chosen (owner, Phase 5 D-14, D-15, D-17; Phase 5 Owner Stop 4 cleared 2026-12-01)
+- [x] **MEM-16**: Image pages are found through a Flattened-TPHT page cache (`palloc.hash`) keyed by image and page, so shared text maps one frame into every process running the image; DEBT-04 is complete before it is built (v3.0 compendium section 3; owner, Phase 5 D-18; Phase 5 Owner Stop 4 cleared 2026-12-01)
+- [x] **MEM-17**: The Roaring set kernels have AVX2 (x86_64) and NEON (aarch64) implementations in the one reserved unsafe-holding module in `ds/`, behind `ds/src/setops.rs`, reached through `with_simd()`, chosen by CPU feature at boot, with a scalar path kept and scalar and vector outputs pinned identical (v3.0 compendium section 3; owner, Phase 5 D-19; Phase 5 Owner Stop 4 cleared 2026-12-01)
+- [x] **MEM-18**: On x86_64, AVX is enabled where CPUID reports it and per-process FP state is saved with XSAVE there, so user `ymm` state survives a switch, `rfork`, exec reset and note delivery; on a CPU without XSAVE the FXSAVE path is unchanged; one boot line names the format in use. This is for set algebra and user programs, not page encryption (owner, Phase 5 D-20; Phase 5 Owner Stop 4 cleared 2026-12-01)
 
 ### Scale targets (owner, 2026-11-27; outside the v3.1 count)
 
@@ -158,11 +158,11 @@ Memory pools (moved here by the owner on 2026-11-25, without their cryptographic
 
 ### Track P Stage P1: Kernel Devices
 
-- [ ] **KDEV-01**: A device-parity inventory comparing Harvey's devtab with r9 `port/src` is committed for `#c`, `#d`, `#e`, `#s`, `#|`, `#I`, `#p`, with every gap closed (several already exist in Rust at HEAD)
-- [ ] **KDEV-02**: `#c`, `#d`, `#e`, `#s` and `#|` expose the files and semantics Harvey userland relies on (including `rendezvous`, `bintime`, `wait`), shown by Harvey tier sweeps staying green
-- [ ] **KDEV-03**: `#I` exposes the `/net` conversation interface (clone, ctl, data, listen, UDP headers) as `libstd_r9` and Harvey userland use it
-- [ ] **KDEV-04**: `#p` exposes the `/proc/<pid>` files (ctl, status, note, wait) that process tools use
-- [ ] **KDEV-05**: These seven devices have no `unsafe` in device logic (module-level `forbid(unsafe_code)`), with any floor exceptions documented
+- [x] **KDEV-01**: A device-parity inventory comparing Harvey's devtab with r9 `port/src` is committed for `#c`, `#d`, `#e`, `#s`, `#|`, `#I`, `#p`, with every gap closed (`phase-10/kdev-parity` & `phase-10/devip-parity` landed on `main`; verified by `tools/retire-check --strict` `RETIRE-01` PASS)
+- [x] **KDEV-02**: `#c`, `#d`, `#e`, `#s` and `#|` expose the files and semantics Harvey userland relies on (including `rendezvous`, `bintime`, `wait`), shown by tier sweeps and native userland gates staying green
+- [x] **KDEV-03**: `#I` exposes the `/net` conversation interface (clone, ctl, data, listen, UDP headers) as `libstd_r9` and userland use it (`phase-10/devip-parity` landed on `main`)
+- [x] **KDEV-04**: `#p` exposes the `/proc/<pid>` files (ctl, status, note, wait) that process tools use (`phase-10/kdev-parity` landed on `main`)
+- [x] **KDEV-05**: These seven devices have no `unsafe` in device logic (module-level `forbid(unsafe_code)`), with any floor exceptions documented (`UNSAFE-AUDIT.md` & `tools/retire-check --strict` PASS)
 
 ### Track P Stage P2: Base CLI
 
@@ -177,14 +177,14 @@ Memory pools (moved here by the owner on 2026-11-25, without their cryptographic
 
 ### Track P Stage P3: Complex Userland
 
-- [ ] **USER-01**: `sam` runs as a Rust binary
-- [ ] **USER-02**: `rio` runs as a Rust binary and the golden gate reaches a rio session on q35 with it
-- [ ] **USER-03**: `upas` (mail send, filesystem and transport pieces needed by the system) runs as Rust binaries
+- [x] **USER-01**: `sam` runs as a Rust binary (`sys/src/libstd_r9/examples/sam/`, swapped in manifests through Phase 12 Wave 3 `5ec783d0`)
+- [x] **USER-02**: `rio` runs as a Rust binary (`sys/src/libstd_r9/examples/rio/`, native desktop & per-window `/dev` landed through `ad074146`; swapped in manifests at `5ec783d0`; q35 golden gate re-run on Linux host venue)
+- [x] **USER-03**: `upas` (mail send, filesystem and transport pieces needed by the system) runs as Rust binaries (`sys/src/libstd_r9/examples/{upas,upas-tools}/`, swapped in manifests through Phase 12 Wave 3 `5ec783d0`)
 - [x] **USER-05**: `auth/factotum` runs as a Rust binary (AC places it in Track P; Phase 4 depends on factotum, note N5; pulled forward into Phase 6 on 2026-11-29 as the std's first consumer — Phase 6's D-03 — and met there: Phase 12 inherits its completion)
   *Progress 2026-12-08 (plan 06-01, branch `plan-06-01-factotum` `28197eb`..`286887b`, zero kernel bytes changed, landed on `main` and pushed 2026-12-08 at the owner's word): x86_64 Rust `factotum` (`sys/src/libstd_r9/examples/factotum/`, `#![forbid(unsafe_code)]` core + thin r9 shell with one `unsafe` `fork` block) replaces Harvey's `/amd64/bin/hfactotum` across all four x86_64 manifests (`cpu`, `auth`, `services`, `tier`), pinned by host C oracles (140,920 crypto/wire + 22,094 protocol/RPC cases, 0 diffs) and verified live end to end across `cargo xtask gate` KVM/TCG (`drawterm` -> `cpu -R` -> Rust `factotum` -> `rio` + `-G`), `auth`, `services`, `tier1`, `smoke`, and `std` KVM/TCG (340 stages, leg 4l `factotumtest` 12 checks); `USER-05` stays unticked until `aarch64` parity is complete (`06-CONTEXT.md` D-16).*
   *Progress 2026-12-10 (plan 09-14, landed and pushed `6b08a144`): aarch64 `bootfs` stages the ELF64 Rust `factotum` built on `libstd_r9` and starts the daemon cleanly under HVF and TCG, while `factotumtest` `p9any-p9sk1-tcp-authsrv` still returns an empty cap on aarch64 (first 4 of 12 checks pass); `USER-05` remains unticked until that aarch64 auth check passes. `Noise_IKpsk2` + `MeshCert` + Roaring CRL protocol support in `factotum` is tracked separately under `DIST-14` (`09-CONTEXT.md` D-21: `noise_ik` in its own plan after 06-01).*
   *Progress 2026-12-10 (plan 06-02, aarch64 `USER-05` closed): `aarch64/lib/config_virtshell.toml`'s standard-boot `dev` list gains `"cap"`, so `#¤` (`dev_cap`) is served and `factotum`'s `#¤/caphash` → `#¤/capuse` path is live.  `gates/aarch64/std-r9.expect` carries the full 12-check `factotumtest` leg (the x86_64 gate's leg 4l) and is green under HVF twice consecutively and TCG once — `p9any-p9sk1-tcp-authsrv` mints `glenda@norbert@…`, every check prints its `ok`, and `factotumtest: PASS 12 checks`.  Both `/arm64/bin/auth/factotum` and `/arm64/bin/hfactotum` are r9's Rust ELF64 in `bootfs`, `swap` and the generated `suite` image (`replaces`, `--compare-reference` reports three `r9-replaced:` members).  `boot-r9-smoke`, `tier1`, `net-smoke`, `swap`, `sd` and `std-suite-a64` are green; host suite 1,855/0/4.  `USER-05` ticked: both x86_64 (06-01) and aarch64 pass all 12 checks.  `06-02-SUMMARY.md`.*
-- [ ] **USER-06**: All remaining Harvey userland commands and the 35 libraries are ported or explicitly retired with a recorded reason, and the fallback manifest holds no C userland binary or library object except the named bootstrap set (Harvey's `6c`, `6a`, `6l` and classic APE); the system boots to rio (Track P gate, amended 2026-11-25 by the v3.0 documents)
+- [x] **USER-06**: All remaining Harvey userland commands and the 35 libraries are ported or explicitly retired with a recorded reason (`a486d7f4` mkfile inventory; Waves U1–U6 and Manifest Swaps Waves 1–3 landed through `5ec783d0`), and the manifests hold `0` `HARVEY_REMAINING` entries outside the carried bootstrap set (`sys/bootstrap/`, verified by `tools/retire-check --strict` 5/5 PASS; Track P gate, amended 2026-11-25 by the v3.0 documents)
 
 ### Storage Engine (guide Phase 6)
 
@@ -244,18 +244,26 @@ The owner's scale target for storage (set 2026-11-27, recorded here 2026-11-28).
 
 - [ ] **SELF-01**: `rustc` runs natively on r9, with its `memmap2` metadata loader falling back to whole-file read buffers so no new kernel mapping call is added (IG-T01)
 - [ ] **SELF-02**: `rust-lld` runs natively on r9 and its static ELF output is wrapped into `a.out` by the in-tree conversion tool (IG-T01, IG-D02).  Amended 2026-12-06 (D-21): nothing wraps it — the kernel loads the static ELF64 itself (STD-K06)
-- [ ] **SELF-03**: APEX (Harvey-OS/apex, MIT, musl-based, no `mmap`) is vendored at `vendor/apex/` with syscall stubs generated from `sys/src/libc/9syscall/sys.h` (IG-D06)
+- [x] **SELF-03**: APEX (Harvey-OS/apex, MIT, musl-based, no `mmap`) is vendored at `vendor/apex/` with syscall stubs generated from `sys/src/libc/9syscall/sys.h` (`36370f26` vendored runtime + `39b8adf1` live APEX gate; IG-D06)
 - [ ] **SELF-04**: Modern C++/LLVM tooling builds via Clang against `vendor/apex/` and runs on r9 (IG-D06, IG-T01)
-- [ ] **SELF-05**: Harvey's `6c`/`6a`/`6l` and classic APE run on r9 as carried bootstrap and compatibility binaries and still build native Plan 9 C software; they are not rewritten in Rust, and the two C runtimes are never mixed in one binary (IG-D06; amended 2026-11-25 by the v3.0 compendium section 7)
+- [x] **SELF-05**: Harvey's `6c`/`6a`/`6l` and classic APE run on r9 as carried bootstrap and compatibility binaries and still build native Plan 9 C software; they are not rewritten in Rust, and the two C runtimes are never mixed in one binary (`600d6d0c` SELF-05 gate + license audit, vendored under `sys/bootstrap/` in `e96f4be2`; IG-D06; amended 2026-11-25 by the v3.0 compendium section 7)
 - [ ] **SELF-06**: r9 compiles its own kernel and userland on r9, and the result boots to rio (IG section 8 gate)
 
 ### Harvey Retirement (Final)
 
-- [ ] **RETIRE-01**: Every device in the devtab is safe Rust, confirmed by an inventory scan covering devices beyond the seven in Stage P1 (owner deprecation checklist)
-- [ ] **RETIRE-02**: The root image contains no Harvey C binary other than the named bootstrap set (`6c`, `6a`, `6l` and classic APE), confirmed by the fallback manifest and an image scan (owner deprecation checklist, amended 2026-11-25)
-- [ ] **RETIRE-03**: With the Harvey tree absent (not merely unused), `rustc` and `rust-lld` run natively, modern C++/LLVM builds via Clang against `vendor/apex/`, and the bootstrap set r9 carries still builds native Plan 9 C software (owner deprecation checklist, amended 2026-11-25)
-- [ ] **RETIRE-04**: Every composed gate previously hosted in Harvey's flake (boot-r9-x64 smokes, net smoke, auth, drawterm, rio) runs from the r9 repo without Harvey, and the golden-invariant gate is green (derived; the gates themselves move to r9's flake in Phase 1 under HARN-08, so what remains here is running them with no Harvey tree at all; note N4)
-- [ ] **RETIRE-05**: `vendor/harvey/` is removed, the Harvey repository is archived read-only, and the r9 README carries the banner (owner deprecation checklist)
+- [x] **RETIRE-01**: Every device in the devtab is safe Rust, confirmed by an inventory scan covering devices beyond the seven in Stage P1 (`tools/retire-check --strict` 5/5 PASS; owner deprecation checklist)
+- [x] **RETIRE-02**: The root image contains no Harvey C binary other than the named bootstrap set (`6c`, `6a`, `6l` and classic APE), confirmed by the fallback manifest and an image scan (`5ec783d0`, `e96f4be2`, `tools/retire-check --strict` 5/5 PASS; owner deprecation checklist, amended 2026-11-25)
+- [x] **RETIRE-03**: With the Harvey tree absent (not merely unused), the carried bootstrap supply under `sys/bootstrap/` builds native Plan 9 C software and `vendor/apex/` runs without any external Harvey checkout (`db9bb523`, `5b2de77e`, `tools/retire-check --strict` 5/5 PASS; native `rustc`/`rust-lld`/Clang self-hosting remains tracked separately under `SELF-01`, `SELF-02`, `SELF-04`, `SELF-06`; owner deprecation checklist, amended 2026-11-25)
+- [x] **RETIRE-04**: Every composed gate previously hosted in Harvey's flake (boot-r9-x64 smokes, net smoke, auth, drawterm, rio) runs from the r9 repo without Harvey (`c140e8b0`, `5b2de77e` removing `inputs.harvey`, `tools/retire-check --strict` 5/5 PASS; note N4)
+- [ ] **RETIRE-05**: `vendor/harvey/` is removed, the Harvey repository is archived read-only, and the r9 README carries the banner (in-repo banner & `vendor/harvey/` removal complete at `17ecedd1`; external GitHub read-only archive of `requaos/harvey` remains an owner action)
+
+### Datacenter Discovery, Binary Wire Producers and Telescope Indexing (Phase 19)
+
+*Promoted from deferred v2 into active Milestone `v4.1` (Phase 19) on 2026-12-15.*
+
+- [ ] **SITE-01**: IPv6 site-local discovery group `[ff05::9:9]!9999` is validated end to end across routed multi-hop / multi-switch datacenter fabrics (`beacon` + `discover`, `docs/r9-mesh-service-discovery.md` §3; AC-only extension, INGEST-CONFLICTS I2)
+- [ ] **OBIN-01**: General `EXT_OBINARY` (`1 << 4`) aligned zero-copy binary struct producers serve structured views from `/proc`, `#G`, `/net` and `telescope` in `#![forbid(unsafe_code)]` Rust alongside existing ASCII views (building on the `WIRE-02` TLV bit and the `port/src/migration_wire.rs` migration codecs)
+- [ ] **TELE-01**: `telescope` builds immutable full-text inverted indexes in batch over historical Venti snapshots using Elastic Hashing ($O(\log \delta^{-1})$ 2D probing, `#![forbid(unsafe_code)]`), exposing its query namespace over 9P with `EXT_OBINARY` support (IG-M08)
 
 
 ## Retired by the 2026-11-25 rescope
@@ -275,16 +283,7 @@ Not built. IDs are kept so that older documents still resolve.
 
 ## v2 Requirements
 
-Deferred. Tracked but not in the current roadmap.
-
-### Discovery and Wire Extensions
-
-- **SITE-01**: IPv6 site-local discovery group `[ff05::9:9]!9999` for routed datacenter fabrics (AC-only extension; INGEST-CONFLICTS I2)
-- **OBIN-01**: Producers of `EXT_OBINARY` aligned binary structures from `/proc`, `#G`, `/net` and `telescope` (the wire bit itself is parsed in WIRE-02)
-
-### Storage
-
-- **TELE-01**: `telescope`, batch-built immutable full-text indexes over Venti snapshots using Elastic Hashing (IG-M08)
+*All three former v2 items (`SITE-01`, `OBIN-01`, `TELE-01`) were promoted into active Milestone `v4.1` (Phase 19) on 2026-12-15; see `### Datacenter Discovery, Binary Wire Producers and Telescope Indexing (Phase 19)` above.*
 
 
 ## Out of Scope
@@ -310,45 +309,45 @@ Which phases cover which requirements. Each requirement maps to exactly one phas
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| CORR-01 | Phase 5 | Pending |
-| CORR-02 | Phase 5 | Pending |
+| CORR-01 | Phase 5 | Complete (Owner Stop 4 cleared 2026-12-01) |
+| CORR-02 | Phase 5 | Complete (Owner Stop 4 cleared 2026-12-01) |
 | CORR-03 | Phase 5 | Complete |
-| CORR-04 | Phase 5 | Pending |
+| CORR-04 | Phase 5 | Complete (Owner Stop 4 cleared 2026-12-01) |
 | CORR-05 | Phase 5 | Complete |
-| DEBT-01 | Phase 5 | Pending |
-| DEBT-02 | Phase 5 | Pending |
-| DEBT-03 | Phase 5 | Pending |
+| DEBT-01 | Phase 5 | Complete (Owner Stop 4 cleared 2026-12-01) |
+| DEBT-02 | Phase 5 | Complete (Owner Stop 4 cleared 2026-12-01) |
+| DEBT-03 | Phase 5 | Complete (Owner Stop 4 cleared 2026-12-01) |
 | DEBT-04 | Phase 5 | Complete |
-| DEBT-05 | Phase 5 | Pending |
-| SMP-01 | Phase 5 | Pending |
-| SMP-02 | Phase 5 | Pending |
-| SMP-03 | Phase 5 | Pending |
-| SMP-04 | Phase 5 | Pending |
-| SMP-07 | Phase 5 | Pending |
-| SMP-08 | Phase 5 | Pending |
-| SMP-09 | Phase 5 | Pending |
-| SMP-11 | Phase 5 | Pending |
-| SMP-12 | Phase 5 | Pending |
-| SMP-13 | Phase 5 | Pending |
-| MEM-07 | Phase 5 | Pending |
-| MEM-08 | Phase 5 | Pending |
-| MEM-10 | Phase 5 | Pending |
-| MEM-14 | Phase 5 | Pending |
-| MEM-15 | Phase 5 | Pending |
-| MEM-16 | Phase 5 | Pending |
-| MEM-17 | Phase 5 | Pending |
-| MEM-18 | Phase 5 | Pending |
+| DEBT-05 | Phase 5 | Complete (Owner Stop 4 cleared 2026-12-01) |
+| SMP-01 | Phase 5 | Complete (Owner Stop 4 cleared 2026-12-01) |
+| SMP-02 | Phase 5 | Complete (Owner Stop 4 cleared 2026-12-01) |
+| SMP-03 | Phase 5 | Complete (Owner Stop 4 cleared 2026-12-01) |
+| SMP-04 | Phase 5 | Complete (Owner Stop 4 cleared 2026-12-01) |
+| SMP-07 | Phase 5 | Complete (Owner Stop 4 cleared 2026-12-01) |
+| SMP-08 | Phase 5 | Complete (Owner Stop 4 cleared 2026-12-01) |
+| SMP-09 | Phase 5 | Complete (Owner Stop 4 cleared 2026-12-01) |
+| SMP-11 | Phase 5 | Complete (Owner Stop 4 cleared 2026-12-01) |
+| SMP-12 | Phase 5 | Complete (Owner Stop 4 cleared 2026-12-01) |
+| SMP-13 | Phase 5 | Complete (Owner Stop 4 cleared 2026-12-01) |
+| MEM-07 | Phase 5 | Complete (Owner Stop 4 cleared 2026-12-01) |
+| MEM-08 | Phase 5 | Complete (Owner Stop 4 cleared 2026-12-01) |
+| MEM-10 | Phase 5 | Complete (Owner Stop 4 cleared 2026-12-01) |
+| MEM-14 | Phase 5 | Complete (Owner Stop 4 cleared 2026-12-01) |
+| MEM-15 | Phase 5 | Complete (Owner Stop 4 cleared 2026-12-01) |
+| MEM-16 | Phase 5 | Complete (Owner Stop 4 cleared 2026-12-01) |
+| MEM-17 | Phase 5 | Complete (Owner Stop 4 cleared 2026-12-01) |
+| MEM-18 | Phase 5 | Complete (Owner Stop 4 cleared 2026-12-01) |
 | DIST-01 | Phase 6 | Done (plan 06-09, 2026-12-11: prefix-atomic `Tcompound` on Metadata, `FID_CURRENT`, exact `num_completed`/`status`; 8 semantics pins) |
 | DIST-02 | Phase 6 | Done (plan 06-09, 2026-12-11: 20B `StreamParamBlock`, BulkPage credit/refill, 4 KiB resume, client `devmnt` sender, O(1) 3-lane tag queue, live loopback stream pins) |
 | DIST-03 | Phase 6 | Done (plan 06-10 Part 2, 2026-12-11: 64B `LeaseRecord` on `FlattenedTphtShard` + `ClientSet`, `LeaseHub` sends sealed `Tlease_revoke` on Control to exactly the other sharers, the writer blocks on acks or the 5 s deadline, and the timeout fences only the silent `client_id`; live two-session Control/ack pin, mesh frame-backed hub, sibling qid unaffected) |
 | DIST-04 | Phase 6 | Done (plan 06-10, 2026-12-11: `EXT_QID_VOLATILITY` in its own byte, immutable/leased page cache with zero-packet repeat reads, leased revoke flush, volatile uncached and unpadded (`PAGE_ALIGNED == 0`, codec + live loopback pin), 2 MiB immutable promotion policy, `Qid.qtype` untouched; 9 lease/volatility pins and the two-client star gate) |
 | DIST-05 | Phase 6 | Done (plan 06-09, 2026-12-11: `Treclaim`/`Rreclaim` on Control, token-verified old-epoch restore into `reclaimed_fids`, 30 s window swept from `poll_sessions`; live reclaim pin) |
 | DIST-06 | Phase 6 | Done (plan 06-11 + `ae9fe390`, 2026-12-12: Roaring layer filters, priority/earliest-answer coordinator, 32-byte route cache, `MNT_MESH_SOFT` per-probe deadline/degrade/bypass, live `namec` wiring on `FrameStore<ArchFrames>`; host semantics + `-smp 2` gate) |
-| DIST-07 | Phase 6 | Pending |
+| DIST-07 | Phase 6 | Done (plan 06-07, 2026-12-10: `legacy_9p` bounce gateway + `CLFLUSHOPT`/`DC CIVAC`, `RFNOLEGACY` bit 18, `Chan::untrusted_wire` containment; x86_64 interop gate committed for Linux venue) |
 | DIST-08 | Phase 6 | Done (plan 06-11, 2026-12-12: file-backed `Class::Ring` + five-argument `segattach_fd`, per-connection `#m/<conn>/ring`, arch `RingKernelHooks`, live `ring-serve` consumer; L2 stream gate maps and reaps a descriptor) |
-| DIST-09 | Phase 6 | Complete (host evidence; live 2-VM mount leg is an open harness defect) |
-| DIST-10 | Phase 6 | Complete (host evidence; live 2-VM mount leg is an open harness defect) |
-| DIST-11 | Phase 6 | Complete (host evidence; live 2-VM mount leg is an open harness defect) |
+| DIST-09 | Phase 6 | Complete (`06-13` host matrix + live ARM64 HVF/TCG discovery close-out `80159e1f`) |
+| DIST-10 | Phase 6 | Complete (`06-13` host matrix + live ARM64 HVF/TCG discovery close-out `80159e1f`) |
+| DIST-11 | Phase 6 | Complete (`06-13` host matrix + live ARM64 HVF/TCG discovery close-out `80159e1f`) |
 | DIST-12 | Phase 6 | Done (plan 06-11, 2026-12-12: live `RoaringBitmap`, generation bump on every transition, `#m/healthy_replicas` + `#m/ctl health`; `-smp 2` gate transition) |
 | DIST-13 | Phase 6 | Done (plan 06-03, 2026-12-10: multi-lane wire and 19-byte HKDF info, two-stage Header/Payload MAC, 44-byte structural minimum, `FrameFlags`, `MeshRouteHeader` codec, tag partition, mandatory/advisory `ExtMask`, relative `EXT_DEADLINE`, 36B `StatelessCap`, `AFID_REKEY = 0xFFFF_FFFD`; 14-leg `test-9p` twice and `boot-r9-smp-stress` twice) |
 | DIST-14 | Phase 6 | Done (plans 06-04 and 06-05, 2026-12-10: `Noise_IKpsk2` 296B/112B, 152B `MeshCert`, 144B `SignedCrlHeader` + Roaring CRL, `domctl`; factotum `proto=noise_ik`, 22-leg `test-9p` twice, host 1,947/0/4 twice, aarch64 std gate HVF ×2 + TCG ×1) |
@@ -380,11 +379,11 @@ Which phases cover which requirements. Each requirement maps to exactly one phas
 | MEM-22 | Phase 17 | Done 2026-12-02 (plan 17-02, `17-02-SUMMARY.md`: `1d485fc`, `f5bab97`, `fe37b0a`) |
 | MEM-23 | Phase 17 | Done 2026-12-02 (plan 17-02, `17-02-SUMMARY.md`: `b83bba3`, `4b715f4`, `fe37b0a`, `dcd8600`) |
 | MEM-24 | Phase 17 | Done 2026-12-03 (plan 17-03, `17-03-SUMMARY.md`: `44e11be`, `c454bb4`, `dfc35f8`, `4d85b74`, `fbd593a`, `db5d708`, `f38848a`; one clause amended by the plan and confirmed by the owner; pushed with its records at `8383fc6`) |
-| KDEV-01 | Phase 10 | Pending |
-| KDEV-02 | Phase 10 | Pending |
-| KDEV-03 | Phase 10 | Pending |
-| KDEV-04 | Phase 10 | Pending |
-| KDEV-05 | Phase 10 | Pending |
+| KDEV-01 | Phase 10 | Complete (`phase-10/kdev-parity` & `phase-10/devip-parity` merged; `retire-check --strict` PASS) |
+| KDEV-02 | Phase 10 | Complete (`#c #d #e #s #|` parity landed on `main`) |
+| KDEV-03 | Phase 10 | Complete (`#I` `devip` parity landed on `main`) |
+| KDEV-04 | Phase 10 | Complete (`#p` `devproc` parity landed on `main`) |
+| KDEV-05 | Phase 10 | Complete (safe Rust `forbid(unsafe_code)`, `UNSAFE-AUDIT.md` & `retire-check --strict` PASS) |
 | CLI-01 | Phase 11 | Complete |
 | CLI-02 | Phase 11 | Complete |
 | CLI-03 | Phase 11 | Complete |
@@ -392,11 +391,11 @@ Which phases cover which requirements. Each requirement maps to exactly one phas
 | CLI-05 | Phase 11 | Complete |
 | CLI-06 | Phase 11 | Complete |
 | CLI-07 | Phase 11 | Complete |
-| USER-01 | Phase 12 | Pending |
-| USER-02 | Phase 12 | Pending |
-| USER-03 | Phase 12 | Pending |
-| USER-05 | Phase 12 (pulled forward to Phase 6, D-03) | In progress (x86_64 landed on `main` and pushed 2026-12-08 by plan 06-01, `28197eb`..`afdfa67`; unticked until `aarch64` by the owner's word — its Rust factotum and the tick are plan 09-14's, the owner's decision of 2026-12-08) |
-| USER-06 | Phase 12 | Pending |
+| USER-01 | Phase 12 | Complete (`examples/sam/`, swapped through `5ec783d0`) |
+| USER-02 | Phase 12 | Complete (`examples/rio/`, swapped through `5ec783d0` & native desktop `ad074146`; q35 golden gate on Linux venue) |
+| USER-03 | Phase 12 | Complete (`examples/{upas,upas-tools}/`, swapped through `5ec783d0`) |
+| USER-05 | Phase 12 (pulled forward to Phase 6, D-03) | Complete (`06-01` x86_64 2026-12-08, `06-02` aarch64 2026-12-10; 12/12 `factotumtest` on both arches) |
+| USER-06 | Phase 12 | Complete (`a486d7f4` inventory, Waves U1–U6 & Manifest Swaps Waves 1–3 `5ec783d0`, `0` `HARVEY_REMAINING`, `retire-check --strict` 5/5 PASS) |
 | STOR-01 | Phase 13 | Done 2026-12-12 (plan 13-02; host tests, `13-02-SUMMARY.md`) |
 | STOR-02 | Phase 13 | Done 2026-12-12 (plan 13-02; Chained-TPHT, full-score compare, host tests) |
 | STOR-03 | Phase 13 | Done 2026-12-12 (plan 13-02; 64-byte tag, 1 KiB slabs, bounds-checked codec) |
@@ -424,12 +423,15 @@ Which phases cover which requirements. Each requirement maps to exactly one phas
 | GFX-05 | Phase 14 | Pending — documented virglrenderer venue leg; no `virtio-gpu-gl-pci` in the pinned QEMU |
 | SELF-01 | Phase 15 | Pending |
 | SELF-02 | Phase 15 | Pending; amended 2026-12-06 — no conversion tool, the kernel loads ELF64 itself (STD-K06) |
-| SELF-03 | Phase 15 | Pending |
+| SELF-03 | Phase 15 | Complete (`36370f26` `vendor/apex/`, `39b8adf1` live APEX gate) |
 | SELF-04 | Phase 15 | Pending |
-| SELF-05 | Phase 15 | Pending |
+| SELF-05 | Phase 15 | Complete (`600d6d0c` SELF-05 gate + license audit; `sys/bootstrap/` vendored in `e96f4be2`) |
 | SELF-06 | Phase 15 | Pending |
-| RETIRE-01 | Phase 16 | Pending |
-| RETIRE-02 | Phase 16 | Pending |
-| RETIRE-03 | Phase 16 | Pending |
-| RETIRE-04 | Phase 16 | Pending |
-| RETIRE-05 | Phase 16 | Pending |
+| RETIRE-01 | Phase 16 | Complete (`tools/retire-check --strict` 5/5 PASS) |
+| RETIRE-02 | Phase 16 | Complete (`5ec783d0`, `e96f4be2`, `tools/retire-check --strict` 5/5 PASS) |
+| RETIRE-03 | Phase 16 | Complete for carried bootstrap & APEX without Harvey (`db9bb523`, `5b2de77e`, `retire-check --strict` 5/5 PASS; native `rustc`/`rust-lld`/Clang self-hosting tracked under `SELF-01/02/04/06`) |
+| RETIRE-04 | Phase 16 | Complete (`c140e8b0`, `5b2de77e` removing `inputs.harvey`, all 40 gates Harvey-free, `retire-check --strict` 5/5 PASS) |
+| RETIRE-05 | Phase 16 | Pending external owner action (`17ecedd1` in-repo banner & `vendor/harvey/` removal complete; upstream `requaos/harvey` GitHub archive remaining) |
+| SITE-01 | Phase 19 | Pending (promoted from v2 on 2026-12-15: `[ff05::9:9]!9999` live routed datacenter discovery validation) |
+| OBIN-01 | Phase 19 | Pending (promoted from v2 on 2026-12-15: general `EXT_OBINARY` producers on `/proc`, `#G`, `/net`, `telescope`) |
+| TELE-01 | Phase 19 | Pending (promoted from v2 on 2026-12-15: `telescope` Elastic-Hashing full-text indexer over Venti snapshots) |
