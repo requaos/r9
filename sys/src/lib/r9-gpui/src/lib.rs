@@ -31,7 +31,8 @@ pub use atlas::{AtlasError, AtlasKind, AtlasRect, AtlasTile, AtlasUpload, GlyphA
 pub use display::{DisplayId, PlatformDisplay, R9Display};
 pub use event::{
     Chord, ChordEvent, ChordTracker, ClickDetector, EventLoop, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PlatformEvent, ScrollDelta, ScrollWheelEvent, TouchPhase,
+    MouseMoveEvent, MouseUpEvent, PlatformEvent, ScrollDelta, ScrollLines, ScrollWheelEvent,
+    TouchPhase,
 };
 pub use geometry::{Bounds, Pixels, Point, Size, px};
 pub use gpu::{VenusScenePresenter, VenusWindowFactory};

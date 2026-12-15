@@ -3,10 +3,11 @@ mod support;
 use std::io::Cursor;
 
 use r9_draw::input::{
-    BUTTON_1, BUTTON_2, BUTTON_3, Keyboardctl, MouseEvent, Mousectl, SCROLL_DOWN, SCROLL_UP,
+    BUTTON_1, BUTTON_2, BUTTON_3, KeyEvent, Keyboardctl, MouseEvent, Mousectl, SCROLL_DOWN,
+    SCROLL_UP,
 };
 use r9_gpui::keymap::Modifiers;
-use r9_gpui::{Chord, ChordTracker, EventLoop, PlatformEvent, ScrollDelta};
+use r9_gpui::{Chord, ChordTracker, EventLoop, MouseButton, PlatformEvent, ScrollDelta};
 
 fn packet(x: i32, y: i32, buttons: i32, msec: u32) -> MouseEvent {
     MouseEvent { xy: r9_draw::Point::new(x, y), buttons, msec, resized: false }
@@ -138,4 +139,49 @@ fn click_count_tracks_double_click_distance_and_time() {
         }
     }
     assert_eq!(counts, vec![1, 2, 1]);
+}
+
+#[test]
+fn wheel_packet_still_delivers_its_button_transitions() {
+    let mut el = EventLoop::new();
+    let events = el.push_mouse(packet(4, 4, BUTTON_1 | SCROLL_UP, 10));
+    assert!(events.iter().any(|e| matches!(e, PlatformEvent::ScrollWheel(_))));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, PlatformEvent::MouseDown(d) if d.button == MouseButton::Left)),
+        "B1 edge in the wheel packet was dropped: {events:?}"
+    );
+    let events = el.push_mouse(packet(4, 4, SCROLL_DOWN, 11));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, PlatformEvent::MouseUp(u) if u.button == MouseButton::Left)),
+        "B1 release in the wheel packet was dropped: {events:?}"
+    );
+}
+
+#[test]
+fn key_runes_never_leak_modifiers_into_mouse_events() {
+    let mut el = EventLoop::new();
+    let key = el.push_key(KeyEvent::down('\x01'));
+    let PlatformEvent::KeyDown(down) = key else { panic!("{key:?}") };
+    assert!(down.keystroke.modifiers.control, "keyboard keeps its rune semantics");
+    el.push_key(KeyEvent::down('A'));
+
+    let mut events = el.push_mouse(packet(7, 7, 0, 1));
+    events.extend(el.push_mouse(packet(7, 7, BUTTON_1, 2)));
+    events.extend(el.push_mouse(packet(7, 7, BUTTON_1 | SCROLL_UP, 3)));
+    events.extend(el.push_mouse(packet(7, 7, 0, 4)));
+    for e in &events {
+        let mods = match e {
+            PlatformEvent::MouseMove(m) => m.modifiers,
+            PlatformEvent::MouseDown(m) => m.modifiers,
+            PlatformEvent::MouseUp(m) => m.modifiers,
+            PlatformEvent::ScrollWheel(m) => m.modifiers,
+            _ => continue,
+        };
+        assert_eq!(mods, Modifiers::default(), "sticky modifier in {e:?}");
+    }
+    assert_eq!(el.modifiers(), Modifiers::default());
 }

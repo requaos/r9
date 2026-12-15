@@ -8,7 +8,10 @@
 
 use r9_draw::{Color, Point, Rectangle};
 use r9_gpui::scene::{Quad, Scene, ScenePrimitive};
-use r9_gpui::{Chord, ChordEvent, PresentedFrame, PresenterError, ScenePresenter};
+use r9_gpui::{
+    Chord, ChordEvent, PresentedFrame, PresenterError, ScenePresenter, ScrollDelta,
+    ScrollWheelEvent,
+};
 
 use crate::addr::RuneRange;
 use crate::fs::{AcmeFs, Document};
@@ -260,6 +263,28 @@ impl AcmeGpuiView {
                 AcmeChordOutcome::Pasted { win, range: new_sel, text }
             }
         }
+    }
+
+    /// Apply one already-scaled wheel step to the hovered pane without
+    /// focusing it; returns the pane and its new first line.
+    pub fn route_scroll(
+        &self,
+        fs: &mut AcmeFs,
+        event: &ScrollWheelEvent,
+    ) -> Option<(WinId, usize)> {
+        let point =
+            Point::new(event.position.x.0.round() as i32, event.position.y.0.round() as i32);
+        let win = fs.layout.pane_at(point)?;
+        let lines = match event.delta {
+            ScrollDelta::Lines { y, .. } => y,
+            ScrollDelta::Pixels { y, .. } => y / LINE_HEIGHT as f32,
+        };
+        let step = lines.abs().round() as usize;
+        let current = fs.layout.pane(win)?.scroll_line;
+        let target =
+            if lines > 0.0 { current.saturating_sub(step) } else { current.saturating_add(step) };
+        fs.layout.scroll_to(win, target);
+        Some((win, fs.layout.pane(win)?.scroll_line))
     }
 
     fn target_text(&self, fs: &AcmeFs, win: WinId, point: Point) -> Option<String> {
