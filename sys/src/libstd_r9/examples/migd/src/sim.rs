@@ -437,7 +437,7 @@ impl Default for SimSession {
             target_pid: 0,
             abort_reason: None,
             bytes_staged: 0,
-            reclaim_status: RECLAIM_STATUS_COMMITTED,
+            reclaim_status: port::migration_wire::RECLAIM_STATUS_ABORTED_VALIDATION,
             committed_entries: 0,
             last_proof: None,
             scrubbed_on_abort: 0,
@@ -509,7 +509,7 @@ impl MigTarget for SimTarget {
         if req.arch != self.arch {
             return Err(MigError::ArchMismatch { source: req.arch, target: self.arch });
         }
-        let need_mb = (req.ram_pages * PAGE_SIZE as u64).div_ceil(1024 * 1024);
+        let need_mb = req.ram_pages.saturating_mul(PAGE_SIZE as u64).div_ceil(1024 * 1024);
         if self.free_ram_mb < need_mb {
             return Err(MigError::InsufficientTargetRam { need_mb, have_mb: self.free_ram_mb });
         }
@@ -582,6 +582,9 @@ impl MigTarget for SimTarget {
             .ok_or_else(|| MigError::Target(format!("no target session {sid}")))?;
         session.snapshot = Some(snapshot.clone());
         session.state = SessionState::Cutover;
+        session.reclaim_status = port::migration_wire::RECLAIM_STATUS_ABORTED_VALIDATION;
+        session.committed_entries = 0;
+        session.last_proof = None;
         Ok(())
     }
 
@@ -593,6 +596,9 @@ impl MigTarget for SimTarget {
         key: &[u8; 32],
     ) -> Result<RreclaimBatchHdr, MigError> {
         batch.validate()?;
+        if usize::from(batch.entry_count) != entries.len() {
+            return Err(MigError::Target("Treclaim entry_count mismatch".into()));
+        }
         if batch.dst_node_id != self.node_id {
             return Err(MigError::Target("Treclaim addressed to another node".into()));
         }
@@ -630,12 +636,16 @@ impl MigTarget for SimTarget {
             }
         };
         session.reclaim_status = status;
-        session.committed_entries =
-            if status == RECLAIM_STATUS_COMMITTED { entries.len() as u16 } else { 0 };
+        let batch_committed = if status == RECLAIM_STATUS_COMMITTED { entries.len() as u16 } else { 0 };
+        if status == RECLAIM_STATUS_COMMITTED {
+            session.committed_entries = session.committed_entries.saturating_add(batch_committed);
+        } else {
+            session.committed_entries = 0;
+        }
         session.last_proof = Some(batch.handoff_proof);
         let reply = RreclaimBatchHdr {
             status,
-            committed_count: session.committed_entries,
+            committed_count: batch_committed,
             first_failed_idx: 0,
             server_epoch: 1,
             batch_nonce: batch.batch_nonce,
@@ -654,11 +664,16 @@ impl MigTarget for SimTarget {
             .snapshot
             .as_ref()
             .ok_or_else(|| MigError::Target("commit without a snapshot".into()))?;
-        let needs_reclaim = snapshot
+        let stateful_count = snapshot
             .fds
             .iter()
-            .any(|record| matches!(record.payload, SnapFdPayload::Stateful { .. }));
-        if needs_reclaim && session.reclaim_status != RECLAIM_STATUS_COMMITTED {
+            .filter(|record| matches!(record.payload, SnapFdPayload::Stateful { .. }))
+            .count();
+        if stateful_count > 0
+            && (session.last_proof.is_none()
+                || session.reclaim_status != RECLAIM_STATUS_COMMITTED
+                || usize::from(session.committed_entries) < stateful_count)
+        {
             return Err(MigError::Target("commit without a committed Treclaim(LIVE_SWAP)".into()));
         }
         if session.state != SessionState::Cutover {

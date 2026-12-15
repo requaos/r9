@@ -355,7 +355,11 @@ fn run_body<S: MigSource, T: MigTarget>(
 ) -> Result<MigrationOutcome, MigError> {
     // Phase 2: iterative pre-copy.
     source.enable_dirty_log()?;
-    target.install_key(sid, 0, source.lane_key(0)?)?;
+    let mut key0 = source.lane_key(0)?;
+    let res = target.install_key(sid, 0, key0);
+    key0.fill(0);
+    core::hint::black_box(&key0);
+    res?;
     let mut generation = 0u32;
     let mut packet_seq = 0u64;
     let mut packets_since_rekey = 0u32;
@@ -505,8 +509,11 @@ fn stage_round<S: MigSource, T: MigTarget>(
             let seq_nonce = *packet_seq;
             *packet_seq = packet_seq.wrapping_add(1);
             for i in 0..count {
-                let vpage = run.start_vpage + (offset + i) as u64;
-                let page = source.read_page(vpage)?;
+                let vpage = run
+                    .start_vpage
+                    .checked_add((offset + i) as u64)
+                    .ok_or_else(|| MigError::Source("dirty vpage overflow".into()))?;
+                let mut page = source.read_page(vpage)?;
                 let seal = PageSeal {
                     vpage,
                     plaintext: &page,
@@ -516,7 +523,10 @@ fn stage_round<S: MigSource, T: MigTarget>(
                     pkt_page_idx: i as u16,
                     round,
                 };
-                target.stage_page(sid, seal)?;
+                let staged = target.stage_page(sid, seal);
+                page.fill(0);
+                core::hint::black_box(&page);
+                staged?;
             }
             *packets_since_rekey = packets_since_rekey.saturating_add(1);
             if cfg.rekey_after_packets > 0 && *packets_since_rekey >= cfg.rekey_after_packets {
@@ -529,7 +539,11 @@ fn stage_round<S: MigSource, T: MigTarget>(
                         generation.wrapping_add(1)
                     )));
                 }
-                target.install_key(sid, next, source.lane_key(next)?)?;
+                let mut next_key = source.lane_key(next)?;
+                let installed = target.install_key(sid, next, next_key);
+                next_key.fill(0);
+                core::hint::black_box(&next_key);
+                installed?;
                 *generation = next;
                 *packets_since_rekey = 0;
                 body.rekeys = body.rekeys.saturating_add(1);
@@ -566,7 +580,11 @@ fn filter_dirty<S: MigSource>(
             if !source.venti_score_valid(segment)? {
                 return Err(MigError::VentiScoreMismatch { base_page: segment.base_page });
             }
-            venti_ranges.push((segment.base_page, segment.base_page + segment.page_count));
+            let end = segment
+                .base_page
+                .checked_add(segment.page_count)
+                .ok_or_else(|| MigError::Source("segment range overflow".into()))?;
+            venti_ranges.push((segment.base_page, end));
         }
     }
     let mut pages = Vec::with_capacity(harvest.dirty_vpages.len());
