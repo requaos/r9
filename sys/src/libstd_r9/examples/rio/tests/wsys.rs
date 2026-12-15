@@ -335,6 +335,8 @@ fn console_consctl_and_mouse_are_streams() {
     let mut fs = WsysFs::new(800, 600);
     let event =
         MouseEvent { xy: r9_draw::geom::Point::new(12, 34), buttons: 1, msec: 99, resized: false };
+    // Another opener holds `mouse`, so the record queues for the later reader.
+    fs.wm.window_mut(1).unwrap().open_mouse();
     fs.wm.mouse_event(1, &event);
     let replies = talk(
         &mut fs,

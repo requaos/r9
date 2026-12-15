@@ -442,6 +442,13 @@ source = "rust"
 from = "target/std/aarch64/r9-rebuild.elf"
 mode = "0755"
 
+# The child-window mouse reader: irregular read sizes, one decoded line per record.
+[[file]]
+path = "/arm64/bin/mousetrace"
+source = "rust"
+from = "target/std/aarch64/mousetrace.elf"
+mode = "0755"
+
 [[file]]
 path = "/rc/bin/r9ev"
 source = "workspace"

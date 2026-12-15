@@ -90,9 +90,28 @@ pub struct DecodeBounds {
     pub max_pixels: u64,
 }
 
+/// Widest native layout the bounded decoders emit: 16-bit RGBA.
+const NATIVE_BYTES_PER_PIXEL: u64 = 8;
+/// Decoder working memory beyond its native output buffer.
+const DECODER_SCRATCH: u64 = 16 << 20;
+
 impl DecodeBounds {
+    /// Peak 224 MiB: see [`DecodeBounds::peak_bytes`].
     pub const WALLPAPER: DecodeBounds =
         DecodeBounds { max_input: 16 << 20, max_axis: 8192, max_pixels: 16 << 20 };
+
+    /// The decoder's `max_alloc`: its widest native output plus fixed scratch.
+    pub const fn decoder_alloc(&self) -> u64 {
+        self.max_pixels.saturating_mul(NATIVE_BYTES_PER_PIXEL).saturating_add(DECODER_SCRATCH)
+    }
+
+    /// Upper bound on bytes live in [`decode_bounded`]: the input, the decoder
+    /// allocation, and the RGBA result built while the native buffer is held.
+    pub const fn peak_bytes(&self) -> u64 {
+        (self.max_input as u64)
+            .saturating_add(self.decoder_alloc())
+            .saturating_add(self.max_pixels.saturating_mul(4))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -142,8 +161,7 @@ pub fn decode_bounded(
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(bounds.max_axis);
     limits.max_image_height = Some(bounds.max_axis);
-    // Worst case: 16-bit RGBA native output plus its 8-bit conversion.
-    limits.max_alloc = Some(bounds.max_pixels.saturating_mul(12));
+    limits.max_alloc = Some(bounds.decoder_alloc());
     let reader = |limits: image::Limits| {
         let mut reader = image::ImageReader::with_format(Cursor::new(data), format);
         reader.limits(limits);
@@ -163,7 +181,24 @@ pub fn decode_bounded(
     if (decoded.width(), decoded.height()) != (width, height) {
         return Err(DecodeError::Corrupt("dimensions changed while decoding".into()));
     }
-    Ok(Image::from_rgba_image(decoded.into_rgba8()))
+    Ok(into_image(decoded))
+}
+
+/// Convert straight into the result so no intermediate RGBA8 copy is live.
+fn into_image(decoded: image::DynamicImage) -> Image {
+    use image::GenericImageView;
+    if let image::DynamicImage::ImageRgba8(buffer) = decoded {
+        return Image::from_rgba_image(buffer);
+    }
+    let (width, height) = decoded.dimensions();
+    let mut pixels = Vec::with_capacity(width as usize * height as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let [r, g, b, a] = decoded.get_pixel(x, y).0;
+            pixels.push(Rgba::rgba(r, g, b, a));
+        }
+    }
+    Image { width, height, pixels }
 }
 
 pub fn decode(data: &[u8], format: Option<Format>) -> Result<Image, String> {
@@ -575,6 +610,33 @@ mod tests {
             decode_bounded(&encode(&image, Format::Ico), Format::Ico, bounds),
             Err(DecodeError::Unsupported)
         );
+    }
+
+    #[test]
+    fn wallpaper_peak_memory_is_bounded_for_the_largest_image() {
+        let bounds = DecodeBounds::WALLPAPER;
+        let (width, height) = (8192u64, 2048u64);
+        assert_eq!(width * height, bounds.max_pixels);
+        let native16 = width * height * 8;
+        let result = width * height * 4;
+        assert!(bounds.decoder_alloc() >= native16, "16-bit RGBA must fit the decoder");
+        assert_eq!(bounds.peak_bytes(), (16 << 20) + native16 + (16 << 20) + result);
+        assert_eq!(bounds.peak_bytes(), 224 << 20);
+        assert!(bounds.peak_bytes() <= 256 << 20);
+    }
+
+    #[test]
+    fn sixteen_bit_png_converts_like_rgba8() {
+        let mut wide = image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::new(8, 8);
+        for (x, y, p) in wide.enumerate_pixels_mut() {
+            *p = image::Rgba([(x * 8000) as u16, (y * 9000) as u16, 0x8080, 0xFFFF - x as u16]);
+        }
+        let dynamic = image::DynamicImage::ImageRgba16(wide);
+        let mut png = std::io::Cursor::new(Vec::new());
+        dynamic.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let want = Image::from_rgba_image(dynamic.into_rgba8());
+        let bounds = DecodeBounds { max_input: 4096, max_axis: 8, max_pixels: 64 };
+        assert_eq!(decode_bounded(png.get_ref(), Format::Png, bounds).unwrap(), want);
     }
 
     #[test]

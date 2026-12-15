@@ -545,3 +545,38 @@ fn multi_button_triggers_collect_sequential_downs() {
         }
     }
 }
+
+#[test]
+fn wheel_during_pending_chord_commits_press_first() {
+    let mut m = mapper(&[bind(0, 5, 2)]);
+    prime(&mut m);
+    assert!(m.feed(s(0, 0, L, 0, 10)).is_empty());
+    let out = m.feed(s(0, 0, L | 8, 0, 20));
+    assert_eq!(masks(&out), vec![1, 1, 1]);
+    assert_eq!(out.iter().map(LogicalSample::wire_buttons).collect::<Vec<_>>(), vec![1, 9, 1]);
+    assert_eq!(m.next_deadline(), None);
+    assert!(m.tick(100).is_empty());
+    assert_eq!(masks(&m.feed(s(0, 0, 0, 0, 110))), vec![0]);
+}
+
+#[test]
+fn modifier_warning_survives_rebuild() {
+    let spec = r9_desktop_config::InputSpec {
+        bindings: example(),
+        chord_window_ms: WINDOW,
+        chord_slop_px: SLOP,
+        lines_per_step: r9_desktop_config::ScrollStep::Lines(3),
+        invert: false,
+        follows_pointer: true,
+    };
+    let none = PhysicalSample { x: 0, y: 0, buttons: 0, modifiers: None, at: 0 };
+    let mut m = PointerMapper::new(&spec);
+    let _ = m.feed(none);
+    assert!(m.take_modifier_warning());
+    let mut rebuilt = m.rebuild(&spec);
+    let _ = rebuilt.feed(none);
+    assert!(!rebuilt.take_modifier_warning());
+    let mut fresh = PointerMapper::new(&spec);
+    let _ = fresh.feed(none);
+    assert!(fresh.take_modifier_warning());
+}
