@@ -110,6 +110,7 @@ At that checkpoint on **Darwin arm64**, `cargo xtask check`, `cargo xtask clippy
 | Devices and userland (Phases 10–12) | Phase 12 completed the [image manifest](xtask/manifests/) swaps at `5ec783d0`. The boot chain, `rc`, base commands and desktop programs are built from [Rust sources](sys/src/libstd_r9/examples/). |
 | Storage and graphics (Phases 13–14) | Fossil and Venti servers, permission suites, VirtIO GPU, drawing and input. The native ARM64 `rio` desktop gained per-window devices at `ad074146`. The 2D desktop is separate from the [Venus graphics library](sys/src/lib/r9-venus/). |
 | Toolchain and retirement (Phases 15–16) | [APEX](vendor/apex/) and [stage-0 tooling](tools/r9-toolchain/STAGE0-SELFHOST.md) support cross-building. **r9 is not self-hosting yet.** Phase 16 removed the external Harvey flake input and build dependency; the [retirement checks](tools/retire-check/README.md) cover the remaining bootstrap boundary. |
+| Desktop customization | The [operator guide](docs/r9-desktop-customization.md) covers `services.desktop` themes, wallpaper, effects, shell font, mouse bindings, scrolling and live reload. |
 | Related work | [Desktop and Android terminal](tools/r9term/), [two-VM migration harness](gates/mig/README.md) using `#P/cc`, [network audio](docs/r9-network-audio.md) and [virtualization](docs/r9-virtual-machines-and-linux-subsystem.md). |
 
 ## Developer reference

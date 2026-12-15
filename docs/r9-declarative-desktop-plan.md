@@ -1,6 +1,6 @@
 # Declarative desktop and `rio` customization
 
-**Status:** proposed milestone · design only · A → C → D, with B independently reviewed alongside A/C. **Release target:** the native arm64 desktop, with both Nix evaluators and host-side consumers tested on both architecture profiles.
+**Status:** implemented on `feat/declarative-desktop` (A, B1, B2, C, D integrated; B1/B2 diffs owner-approved). Independent review and live/performance gate evidence are still open; see [implementation status](#9-implementation-status) and the [operator guide](r9-desktop-customization.md). **Release target:** the native arm64 desktop, with both Nix evaluators and host-side consumers tested on both architecture profiles.
 
 **Decision:** compile one versioned desktop file, resolve one immutable style/input snapshot in `rio`, and translate physical input exactly once, before window routing. Keep classic native pixels, immediate three-button input and one line per detent as defaults. Two kernel decisions are independent: **B1** supplies modifiers and wheel detents; **B2** gives the compositor control over named GUI images. Neither adds a syscall.
 
@@ -205,3 +205,20 @@ Each row is a reviewable increment. Record a failing fixture/trace against the p
 | **Two-button timing** | Opt-in 55 ms simultaneous window; held left then right keeps normal paste. | A larger interval aids slower gestures but delays initial selection/menu response. Test with the owner's trackpad before freezing. |
 
 Integer percentages, one-line native default and builtin plus Plan 9 bitmap faces are proposed defaults, not blockers. Reopen only if fractional opacity, a new default wheel feel, or a licensed scalable-font deliverable is a release requirement.
+
+## 9. Implementation status
+
+The design above is unchanged. This table records how it landed (first-parent merges on `feat/declarative-desktop`, from `9fe5bde4`). Operator-facing behaviour is described in [`r9-desktop-customization.md`](r9-desktop-customization.md).
+
+| Area | Landed | Notes |
+|---|---|---|
+| A1 contract | `9e25f7f3`, `ec54e1da` | `lib/r9-desktop-config`, frozen v1 (`CONTRACT.md`). |
+| A2–A5 schema, emitter, host module, parity | `a3c90e0b`, `5d37cd3d` | Unknown keys under `services.desktop` and false `mkIf` bodies rejected on both sides. |
+| A6 / A7 generation and session-safe activation | `375f871a`, `c045ff48` | `svc/desktop.cfg`; `switch --apply` never touches `rio`; "session reload pending" / "next login" notes. |
+| B0 / B1 input | `c1c9e477`, `4040e885`, `c94cdd47` | `/dev/draw/mousex`, wheel pulses, wheel carry; owner-approved diffs. |
+| B2 presentation | `c5f27257`, `6e673a9b` | `composite on`, `#i/<id>/damage`; poll model. Deviation: unpublish cuts links only when no other alias publishes the image. |
+| C1–C5 theme, wallpaper, effects, GPUI, config | `d01da8d3`, `a2a6f13f`, `d0cb6d12`, `8e25834a`, `ac1bbb1b`, `d9ca3af2` | GPUI presenters report no shadow/alpha capability; effects render via the native compositor. |
+| D1–D6 fonts, pointer, FIFO, scroll, shell editing | `fa5ede26`, `3a4e9534`, `78d779e1`, `c0a80b13`, `499d4906`, `0445b6ec`, `490e60d5` | |
+| E1–E3 integration, wsys, evidence venue | `f1ece22d`, `73b8691c`, `a8d6d249`, `e628bdf7`, `f66d8576`, `77977c1a` | Z-ordered damage-driven presentation; `R9_RIO_STATS=1` counters; opt-in `nix/gates/desktop-evidence.sh`. |
+
+Open: E4 independent review; live evidence run and performance-gate numbers (§7) not yet recorded in `.planning/desktop-milestone/TRACKER.md`; known limitations listed in the operator guide §12.
