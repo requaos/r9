@@ -19,3 +19,5 @@ zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 [profile.dev]
 panic = "abort"
 opt-level = 1
+debug = 0
+strip = "none"
