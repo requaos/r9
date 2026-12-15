@@ -2,7 +2,7 @@
 
 use std::io::{Read, Write};
 
-pub fn run(args: &[String], err: &mut dyn Write) -> i32 {
+pub fn run(args: &[String], stdin: &mut dyn Read, err: &mut dyn Write) -> i32 {
     let mut prefix = "bs.".to_string();
     let mut size = 512 * 1024 * 1024u64;
     let mut names = Vec::new();
@@ -40,7 +40,7 @@ pub fn run(args: &[String], err: &mut dyn Write) -> i32 {
     }
     let data: Vec<u8> = if names.is_empty() {
         let mut data = Vec::new();
-        match std::io::stdin().read_to_end(&mut data) {
+        match stdin.read_to_end(&mut data) {
             Ok(_) => data,
             Err(error) => {
                 let _ = writeln!(err, "bsplit: {error}");
@@ -83,6 +83,7 @@ mod tests {
         assert_eq!(
             run(
                 &["-s".into(), "3".into(), "-p".into(), prefix, input.to_str().unwrap().into()],
+                &mut std::io::empty(),
                 &mut Vec::new()
             ),
             0

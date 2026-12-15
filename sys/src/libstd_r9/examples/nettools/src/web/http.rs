@@ -268,11 +268,13 @@ fn decode_chunked(buf: &[u8]) -> Result<(Vec<u8>, usize), String> {
             }
             return Ok((out, (p + 2).min(buf.len())));
         }
-        if buf.len() < p + size + 2 {
+        let body_end = p.checked_add(size).ok_or("chunk size overflow")?;
+        let next_chunk = body_end.checked_add(2).ok_or("chunk size overflow")?;
+        if buf.len() < next_chunk {
             return Err("short chunk body".into());
         }
-        out.extend_from_slice(&buf[p..p + size]);
-        p += size + 2;
+        out.extend_from_slice(&buf[p..body_end]);
+        p = next_chunk;
     }
 }
 
@@ -866,5 +868,11 @@ mod tests {
         jar.set_from_header(&url, "session=abc; Path=/a; Secure");
         assert_eq!(jar.header_for(&url), "session=abc");
         assert_eq!(CookieJar::from_text(&jar.to_text()), jar);
+    }
+
+    #[test]
+    fn chunked_decode_overflow_size_no_panic() {
+        let chunked_overflow = format!("{:x}\r\nhello\r\n", usize::MAX - 1);
+        assert!(decode_chunked(chunked_overflow.as_bytes()).is_err());
     }
 }

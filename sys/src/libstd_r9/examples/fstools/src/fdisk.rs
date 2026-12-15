@@ -104,11 +104,16 @@ impl Gpt {
         let entries_lba = u64::from_le_bytes(header[72..80].try_into().unwrap());
         let count = u32::from_le_bytes(header[80..84].try_into().unwrap()) as usize;
         let entry_size = u32::from_le_bytes(header[84..88].try_into().unwrap()) as usize;
-        if count > 1024 || entry_size < 128 {
+        if count > 1024 || entry_size < 128 || entry_size > 4096 {
             return Err("fdisk: implausible GPT entry table".into());
         }
-        let start = entries_lba as usize * 512;
-        let table = image.get(start..start + count * entry_size).ok_or("fdisk: truncated GPT")?;
+        let total_size = count.checked_mul(entry_size).ok_or("fdisk: GPT entry table overflow")?;
+        let start = usize::try_from(entries_lba)
+            .ok()
+            .and_then(|lba| lba.checked_mul(512))
+            .ok_or("fdisk: GPT entries LBA overflow")?;
+        let end = start.checked_add(total_size).ok_or("fdisk: GPT entry table overflow")?;
+        let table = image.get(start..end).ok_or("fdisk: truncated GPT")?;
         let mut parts = Vec::new();
         for i in 0..count {
             let entry = &table[i * entry_size..(i + 1) * entry_size];

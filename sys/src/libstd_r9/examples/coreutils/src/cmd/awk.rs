@@ -1204,6 +1204,8 @@ impl Interpreter<'_> {
                 };
                 let pieces = if pattern == " " {
                     text.split_whitespace().map(str::to_string).collect::<Vec<_>>()
+                } else if pattern.is_empty() {
+                    text.chars().map(|c| c.to_string()).collect()
                 } else if pattern.chars().count() == 1 {
                     text.split(pattern.chars().next().expect("one")).map(str::to_string).collect()
                 } else {
@@ -1214,7 +1216,16 @@ impl Interpreter<'_> {
                         match regex.find(rest) {
                             Some((start, end)) => {
                                 pieces.push(rest[..start].to_string());
-                                rest = &rest[end..];
+                                if start == end {
+                                    if let Some(ch) = rest.chars().next() {
+                                        let next_idx = ch.len_utf8();
+                                        rest = &rest[next_idx..];
+                                    } else {
+                                        break;
+                                    }
+                                } else {
+                                    rest = &rest[end..];
+                                }
                             }
                             None => {
                                 pieces.push(rest.to_string());
@@ -1899,6 +1910,10 @@ mod tests {
         assert_eq!(
             awk("BEGIN { n = split(\"a:b:c\", parts, \":\"); print n, parts[2] }", ""),
             "3 b\n"
+        );
+        assert_eq!(
+            awk("BEGIN { n = split(\"abc\", parts, \"\"); print n, parts[1], parts[2], parts[3] }", ""),
+            "3 a b c\n"
         );
         assert_eq!(awk("{ gsub(/o/, \"0\"); print }", "foo boo\n"), "f00 b00\n");
         assert_eq!(awk("{ sub(/o/, \"0\"); print }", "foo\n"), "f0o\n");

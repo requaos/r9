@@ -54,7 +54,7 @@ pub fn canonical(name: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{IMAGE_ALIASES, TOOLS, canonical};
+    use super::*;
 
     #[test]
     fn the_images_h_prefixed_names_are_aliases() {
@@ -67,5 +67,55 @@ mod tests {
             assert!(!TOOLS.contains(alias), "{alias} is a tool of its own");
         }
         assert!(!TOOLS.contains(&"exportfs"));
+    }
+
+    #[test]
+    fn ext2_inode_zero_no_panic() {
+        let mut fs_data = vec![0u8; 1024 * 1024];
+        // Valid ext2 superblock
+        fs_data[1024 + 56..1024 + 58].copy_from_slice(&0xef53u16.to_le_bytes()); // magic
+        fs_data[1024 + 4..1024 + 8].copy_from_slice(&1024u32.to_le_bytes()); // blocks
+        fs_data[1024 + 24..1024 + 28].copy_from_slice(&0u32.to_le_bytes()); // block size (0 => 1024)
+        fs_data[1024 + 32..1024 + 36].copy_from_slice(&1024u32.to_le_bytes()); // blocks per group
+        fs_data[1024 + 40..1024 + 44].copy_from_slice(&1024u32.to_le_bytes()); // inodes per group
+        // Block group descriptor at block 2 (offset 2048)
+        fs_data[2048..2048 + 4].copy_from_slice(&3u32.to_le_bytes()); // block bitmap
+        fs_data[2048 + 4..2048 + 8].copy_from_slice(&4u32.to_le_bytes()); // inode bitmap
+        fs_data[2048 + 8..2048 + 12].copy_from_slice(&5u32.to_le_bytes()); // inode table
+        let fs = ext2::Ext2Fs::open(fs_data).unwrap();
+        assert!(fs.inode(0).is_err());
+    }
+
+    #[test]
+    fn iso9660_short_nm_record_no_panic() {
+        let mut rec = vec![0u8; 60];
+        rec[0] = 60; // record length
+        rec[25] = 0; // regular file
+        rec[32] = 1; // name len
+        rec[33] = b'a'; // raw name
+        // Rock Ridge NM entry with len = 4 (at bytes 34..38)
+        rec[34] = b'N';
+        rec[35] = b'M';
+        rec[36] = 4; // len = 4, but NM needs at least 5 bytes
+        rec[37] = 0; // flags
+        let _ = iso9660::parse_record_test(&rec);
+    }
+
+    #[test]
+    fn fdisk_gpt_overflow_no_panic() {
+        let mut img = vec![0u8; 512 * 4];
+        img[512..520].copy_from_slice(b"EFI PART");
+        img[512 + 12..512 + 16].copy_from_slice(&92u32.to_le_bytes()); // header size
+        // extreme entries LBA
+        img[512 + 72..512 + 80].copy_from_slice(&u64::MAX.to_le_bytes());
+        img[512 + 80..512 + 84].copy_from_slice(&1000u32.to_le_bytes());
+        img[512 + 84..512 + 88].copy_from_slice(&512u32.to_le_bytes());
+        let mut zeroed = img[512..512 + 92].to_vec();
+        zeroed[16..20].fill(0);
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&zeroed);
+        let want = hasher.finalize();
+        img[512 + 16..512 + 20].copy_from_slice(&want.to_le_bytes());
+        assert!(fdisk::Gpt::read(&img).is_err());
     }
 }

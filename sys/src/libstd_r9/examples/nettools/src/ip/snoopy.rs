@@ -346,16 +346,22 @@ pub fn cmd_snoopy(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Writ
 /// A pcap file's frames, or one raw packet when the magic is absent.
 pub fn pcap_frames(bytes: &[u8]) -> Vec<Vec<u8>> {
     if bytes.len() >= 24 && (&bytes[..4] == b"\xd4\xc3\xb2\xa1" || &bytes[..4] == b"\xa1\xb2\xc3\xd4") {
+        let is_be = &bytes[..4] == b"\xa1\xb2\xc3\xd4";
         let mut out = Vec::new();
         let mut p = 24;
         while p + 16 <= bytes.len() {
-            let incl = u32::from_le_bytes(bytes[p + 8..p + 12].try_into().unwrap()) as usize;
+            let incl = if is_be {
+                u32::from_be_bytes(bytes[p + 8..p + 12].try_into().unwrap()) as usize
+            } else {
+                u32::from_le_bytes(bytes[p + 8..p + 12].try_into().unwrap()) as usize
+            };
             p += 16;
-            if p + incl > bytes.len() {
-                break;
-            }
-            out.push(bytes[p..p + incl].to_vec());
-            p += incl;
+            let end = match p.checked_add(incl) {
+                Some(end) if end <= bytes.len() => end,
+                _ => break,
+            };
+            out.push(bytes[p..end].to_vec());
+            p = end;
         }
         return out;
     }
@@ -433,5 +439,16 @@ mod tests {
         let echo = crate::ip::icmp::echo_request(1, 2, b"x", Ip::V4([0; 4]), Ip::V4([10, 0, 0, 2]), 64);
         let d = dissect(&echo);
         assert!(d.layers.iter().any(|l| matches!(l, Layer::Icmp { typ: 8, .. })));
+    }
+
+    #[test]
+    fn pcap_big_endian_reading() {
+        let mut pcap = vec![0u8; 24 + 16 + 4];
+        pcap[0..4].copy_from_slice(b"\xa1\xb2\xc3\xd4"); // Big endian magic
+        pcap[24 + 8..24 + 12].copy_from_slice(&4u32.to_be_bytes());
+        pcap[40..44].copy_from_slice(b"test");
+        let frames = pcap_frames(&pcap);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0], b"test");
     }
 }

@@ -370,6 +370,13 @@ fn unpack_dir(source: &dyn BlockSource, score: &Score, destination: &Path) -> Re
     let block = source.get(score)?;
     let dir = DirBlock::decode(&block)?;
     for child in dir.children {
+        if child.name.is_empty()
+            || child.name.starts_with('/')
+            || child.name.starts_with('\\')
+            || child.name.split('/').any(|part| part == ".." || part.is_empty())
+        {
+            return Err(format!("vac: refusing unsafe path {}", child.name));
+        }
         let path = destination.join(&child.name);
         match child.kind {
             NodeKind::Dir => {

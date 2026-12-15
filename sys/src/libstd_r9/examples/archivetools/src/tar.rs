@@ -156,8 +156,10 @@ pub fn entries(data: &[u8]) -> Result<Vec<Entry>, String> {
         };
         let link = string_of(&header[157..257]);
         let data_at = at + BLOCK;
-        let body = data.get(data_at..data_at + size).ok_or("tar: truncated member")?;
-        let next = data_at + size.div_ceil(BLOCK) * BLOCK;
+        let data_end = data_at.checked_add(size).ok_or("tar: size overflow")?;
+        let body = data.get(data_at..data_end).ok_or("tar: truncated member")?;
+        let pad = (BLOCK - (size % BLOCK)) % BLOCK;
+        let next = data_end.checked_add(pad).ok_or("tar: size overflow")?;
         at = next;
         match kind {
             b'x' => {
@@ -206,6 +208,16 @@ pub fn entries(data: &[u8]) -> Result<Vec<Entry>, String> {
     Ok(out)
 }
 
+#[cfg(test)]
+pub fn parse_pax_test(
+    body: &[u8],
+    path: &mut Option<String>,
+    link: &mut Option<String>,
+    mtime: &mut Option<u64>,
+) -> Result<(), String> {
+    parse_pax(body, path, link, mtime)
+}
+
 fn parse_pax(
     body: &[u8],
     path: &mut Option<String>,
@@ -218,7 +230,7 @@ fn parse_pax(
         let length: usize =
             std::str::from_utf8(&body[at..at + space]).map_err(|_| "tar: bad pax length")?
                 .parse().map_err(|_| "tar: bad pax length")?;
-        if length == 0 || at + length > body.len() {
+        if length <= space || at.checked_add(length).map_or(true, |end| end > body.len()) {
             return Err("tar: bad pax length".into());
         }
         let record = &body[at + space + 1..at + length];

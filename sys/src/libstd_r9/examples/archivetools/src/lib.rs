@@ -360,6 +360,7 @@ fn collect(path: &Path, name: &str, out: &mut Vec<tar::Entry>) -> Result<(), Str
 fn extract_entry(entry: &tar::Entry, keep: bool, preserve: bool) -> Result<(), String> {
     let path = safe_path(&entry.path)?;
     let path = Path::new(&path);
+    check_no_symlinks_in_path(path)?;
     match entry.kind {
         tar::Kind::Dir => {
             std::fs::create_dir_all(path)
@@ -373,10 +374,16 @@ fn extract_entry(entry: &tar::Entry, keep: bool, preserve: bool) -> Result<(), S
                 std::fs::create_dir_all(parent)
                     .map_err(|error| format!("tar: {}: {error}", parent.display()))?;
             }
+            if let Ok(meta) = std::fs::symlink_metadata(path) {
+                if meta.file_type().is_symlink() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
             std::fs::write(path, &entry.data)
                 .map_err(|error| format!("tar: {}: {error}", path.display()))?;
         }
         tar::Kind::Symlink => {
+            safe_link(path, &entry.link)?;
             #[cfg(unix)]
             {
                 if let Some(parent) = path.parent() {
@@ -388,7 +395,10 @@ fn extract_entry(entry: &tar::Entry, keep: bool, preserve: bool) -> Result<(), S
                     .map_err(|error| format!("tar: {}: {error}", path.display()))?;
             }
         }
-        tar::Kind::Hardlink => return Ok(()),
+        tar::Kind::Hardlink => {
+            safe_link(path, &entry.link)?;
+            return Ok(());
+        }
     }
     if preserve {
         set_mode(path, entry.mode);
@@ -397,10 +407,64 @@ fn extract_entry(entry: &tar::Entry, keep: bool, preserve: bool) -> Result<(), S
 }
 
 fn safe_path(name: &str) -> Result<String, String> {
-    if name.starts_with('/') || name.split('/').any(|part| part == "..") {
+    let trimmed = name.strip_prefix("./").unwrap_or(name);
+    let check = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    if check.is_empty()
+        || check.starts_with('/')
+        || check.starts_with('\\')
+        || check.split('/').any(|part| part == ".." || part.is_empty())
+    {
         return Err(format!("tar: refusing unsafe path {name}"));
     }
-    Ok(name.to_string())
+    Ok(trimmed.to_string())
+}
+
+fn safe_link(path: &Path, link: &str) -> Result<(), String> {
+    if link.is_empty() || link.starts_with('/') || link.starts_with('\\') {
+        return Err(format!("tar: refusing unsafe symlink target {link}"));
+    }
+    let mut depth: isize = 0;
+    if let Some(parent) = path.parent() {
+        for comp in parent.components() {
+            match comp {
+                std::path::Component::Normal(_) => depth += 1,
+                std::path::Component::ParentDir => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    for part in link.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            depth -= 1;
+            if depth < 0 {
+                return Err(format!("tar: refusing escaping symlink target {link}"));
+            }
+        } else {
+            depth += 1;
+        }
+    }
+    Ok(())
+}
+
+fn check_no_symlinks_in_path(path: &Path) -> Result<(), String> {
+    let mut current = std::path::PathBuf::new();
+    if let Some(parent) = path.parent() {
+        for component in parent.components() {
+            current.push(component);
+            if let Ok(meta) = std::fs::symlink_metadata(&current) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "tar: refusing to write through symlink {}",
+                        current.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn set_mode(path: &Path, mode: u32) {
@@ -587,3 +651,58 @@ fn serve_stdio<H: r9_9p::Handler>(
     let mut conn = Conn { input: stdin, output: stdout };
     r9_9p::serve(&mut conn, handler).map_err(|error| format!("9P: {error}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_safe_path_rejects_unsafe() {
+        assert!(safe_path("/etc/passwd").is_err());
+        assert!(safe_path("../foo").is_err());
+        assert!(safe_path("foo/../../bar").is_err());
+        assert!(safe_path("").is_err());
+        assert!(safe_path("foo//bar").is_err());
+        assert_eq!(safe_path("foo/bar").unwrap(), "foo/bar");
+        assert_eq!(safe_path("./foo/bar").unwrap(), "foo/bar");
+    }
+
+    #[test]
+    fn test_safe_symlink_rejects_escapes() {
+        let entry_abs = tar::Entry {
+            path: "evil_sym".into(),
+            kind: tar::Kind::Symlink,
+            link: "/etc/passwd".into(),
+            ..tar::Entry::default()
+        };
+        assert!(extract_entry(&entry_abs, false, false).is_err());
+
+        let entry_rel = tar::Entry {
+            path: "sub/evil_sym".into(),
+            kind: tar::Kind::Symlink,
+            link: "../../outside".into(),
+            ..tar::Entry::default()
+        };
+        assert!(extract_entry(&entry_rel, false, false).is_err());
+
+        // Safe relative symlink that stays inside
+        let entry_ok = tar::Entry {
+            path: "sub/dir/safe_sym".into(),
+            kind: tar::Kind::Symlink,
+            link: "../sibling".into(),
+            ..tar::Entry::default()
+        };
+        assert!(safe_link(Path::new(&entry_ok.path), &entry_ok.link).is_ok());
+    }
+
+    #[test]
+    fn test_pax_malformed_length_no_panic() {
+        // PAX record where specified length <= space position
+        let mut pax_path = None;
+        let mut pax_link = None;
+        let mut pax_mtime = None;
+        let malformed = b"1 \n";
+        assert!(tar::parse_pax_test(malformed, &mut pax_path, &mut pax_link, &mut pax_mtime).is_err());
+    }
+}
+

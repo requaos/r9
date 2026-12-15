@@ -18,7 +18,8 @@ impl wc::Files for TheFiles {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> =
+        std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     let mut stderr = std::io::stderr().lock();
     match wc::run(&args, io::stdin().lock(), &mut TheFiles, io::stdout().lock(), &mut stderr) {
         Ok(code) => code,

@@ -94,7 +94,7 @@ pub fn format(total_blocks: usize) -> Result<Vec<u8>, String> {
         set_bit(&mut image[inode_bitmap as usize * BLOCK..], ino as usize, true);
     }
     set_bit(&mut image[inode_bitmap as usize * BLOCK..], ROOT_INO as usize, true);
-    let root = inode_offset(inode_table as usize, ROOT_INO);
+    let root = inode_offset(inode_table as usize, ROOT_INO).expect("valid root inode");
     write_inode(&mut image, root, &Inode {
         mode: 0o040755,
         size: BLOCK as u32,
@@ -122,8 +122,14 @@ fn get_bit(bitmap: &[u8], bit: usize) -> bool {
     bitmap[bit / 8] & (1 << (bit % 8)) != 0
 }
 
-fn inode_offset(table_block: usize, ino: u32) -> usize {
-    table_block * BLOCK + (ino as usize - 1) * INODE_SIZE
+fn inode_offset(table_block: usize, ino: u32) -> Result<usize, String> {
+    if ino == 0 {
+        return Err("ext2: inode 0 is invalid".into());
+    }
+    let ino_idx = ino as usize - 1;
+    let table_off = table_block.checked_mul(BLOCK).ok_or("ext2: table block overflow")?;
+    let ino_off = ino_idx.checked_mul(INODE_SIZE).ok_or("ext2: inode index overflow")?;
+    table_off.checked_add(ino_off).ok_or_else(|| "ext2: inode offset overflow".into())
 }
 
 #[derive(Clone, Debug, Default)]
@@ -137,7 +143,7 @@ pub struct Inode {
 }
 
 fn read_inode(image: &[u8], table_block: usize, ino: u32) -> Result<Inode, String> {
-    let at = inode_offset(table_block, ino);
+    let at = inode_offset(table_block, ino)?;
     let raw = image.get(at..at + INODE_SIZE).ok_or("ext2: inode outside the image")?;
     let mut block = [0u32; 15];
     for (i, slot) in block.iter_mut().enumerate() {
@@ -246,8 +252,9 @@ impl Ext2Fs {
     }
 
     fn put_inode(&mut self, ino: u32, inode: &Inode) {
-        let at = inode_offset(self.inode_table, ino);
-        write_inode(&mut self.data, at, inode);
+        if let Ok(at) = inode_offset(self.inode_table, ino) {
+            write_inode(&mut self.data, at, inode);
+        }
     }
 
     fn alloc_inode(&mut self) -> Result<u32, String> {
@@ -325,7 +332,9 @@ impl Ext2Fs {
             if block == 0 {
                 continue;
             }
-            let bytes = &self.data[block as usize * BLOCK..(block as usize + 1) * BLOCK];
+            let start = (block as usize).checked_mul(BLOCK).ok_or("ext2: block offset overflow")?;
+            let end = start.checked_add(BLOCK).ok_or("ext2: block offset overflow")?;
+            let bytes = self.data.get(start..end).ok_or("ext2: block outside image")?;
             let mut at = 0usize;
             while at + 8 <= bytes.len() {
                 let child = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
@@ -449,16 +458,21 @@ impl Ext2Fs {
                 if indirect == 0 {
                     0
                 } else {
-                    let at = indirect as usize * BLOCK + (index - 12) * 4;
-                    u32::from_le_bytes(self.data[at..at + 4].try_into().unwrap())
+                    let at = (indirect as usize)
+                        .checked_mul(BLOCK)
+                        .and_then(|b| b.checked_add((index - 12) * 4))
+                        .ok_or("ext2: indirect block offset overflow")?;
+                    let slice = self.data.get(at..at + 4).ok_or("ext2: indirect block outside image")?;
+                    u32::from_le_bytes(slice.try_into().unwrap())
                 }
             };
             if block == 0 {
                 out.resize((index + 1) * BLOCK, 0);
             } else {
-                out.extend_from_slice(
-                    &self.data[block as usize * BLOCK..(block as usize + 1) * BLOCK],
-                );
+                let start = (block as usize).checked_mul(BLOCK).ok_or("ext2: block offset overflow")?;
+                let end = start.checked_add(BLOCK).ok_or("ext2: block offset overflow")?;
+                let bytes = self.data.get(start..end).ok_or("ext2: block outside image")?;
+                out.extend_from_slice(bytes);
             }
         }
         out.truncate(inode.size as usize);
