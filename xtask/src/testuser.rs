@@ -43,6 +43,7 @@ pub const USER_CORES: &[&str] = &[
     "enrollsrv",
     "cpusrv",
     "roadssrv",
+    "r9-rebuild",
 ];
 
 /// Track M's Rust crates, each in the `tools/r9term/` workspace.
@@ -53,8 +54,17 @@ pub const TRACK_M_CORES: &[&str] =
 /// libraries (`cmdlib`, `r9-9p`, the `r9term-*` crates) have none, and
 /// r9-only shells (`factotum`, `cat`, which use `std::os::r9`) build for
 /// r9 via `cargo xtask std`.
-pub const USER_SHELLS: &[&str] =
-    &["rhello", "wc", "domctl", "beacon", "discover", "enrollsrv", "cpusrv", "roadssrv"];
+pub const USER_SHELLS: &[&str] = &[
+    "rhello",
+    "wc",
+    "domctl",
+    "beacon",
+    "discover",
+    "enrollsrv",
+    "cpusrv",
+    "roadssrv",
+    "r9-rebuild",
+];
 
 /// What one core's unit tests may take by the test harness's own clock,
 /// in seconds (compilation is not in it).
@@ -387,12 +397,23 @@ mod tests {
                 "discover",
                 "enrollsrv",
                 "cpusrv",
-                "roadssrv"
+                "roadssrv",
+                "r9-rebuild"
             ][..]
         );
         assert_eq!(
             USER_SHELLS,
-            &["rhello", "wc", "domctl", "beacon", "discover", "enrollsrv", "cpusrv", "roadssrv"][..]
+            &[
+                "rhello",
+                "wc",
+                "domctl",
+                "beacon",
+                "discover",
+                "enrollsrv",
+                "cpusrv",
+                "roadssrv",
+                "r9-rebuild"
+            ][..]
         );
         assert_eq!(
             TRACK_M_CORES,

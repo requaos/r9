@@ -258,3 +258,27 @@ fn generation_root_normalises_an_empty_prefix_to_the_live_root() {
     assert_eq!(gens.current_path(), Path::new("/cfg/r9/current"));
     assert_eq!(gens.generations_dir(), Path::new("/cfg/r9/generations"));
 }
+
+#[test]
+fn argv_length_boundary_accepts_96_and_rejects_97() {
+    use r9_rebuild::generation::{UnitKind, UnitSpec};
+    use r9_rebuild::supervisor::validate_argv_bound;
+
+    let ok_unit = UnitSpec {
+        id: "ok".to_owned(),
+        kind: UnitKind::Daemon,
+        unit_hash: "0".repeat(32),
+        bin: "/bin/ok".to_owned(),
+        args: vec!["x".repeat(MAX_SAFE_ARGV_LEN)],
+    };
+    validate_argv_bound(&ok_unit).expect("96-byte arg is accepted");
+
+    let bad_unit = UnitSpec {
+        id: "too-long".to_owned(),
+        kind: UnitKind::Daemon,
+        unit_hash: "0".repeat(32),
+        bin: "/bin/bad".to_owned(),
+        args: vec!["x".repeat(MAX_SAFE_ARGV_LEN + 1)],
+    };
+    assert!(validate_argv_bound(&bad_unit).is_err(), "97-byte arg must be rejected");
+}

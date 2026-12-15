@@ -352,3 +352,49 @@ pub fn run_cli(raw: &[String]) -> Result<Vec<String>, String> {
 fn vault_kind(operator: bool) -> VaultKind {
     if operator { VaultKind::OperatorAuthorityKeys } else { VaultKind::PrimaryNodeKeys }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::generation::{MAX_SAFE_ARGV_LEN, UnitKind, UnitSpec};
+    use crate::supervisor::{compute_reconcile_plan, validate_argv_bound};
+
+    #[test]
+    fn cli_help_and_unknown_command_smoke() {
+        let help = parse_cli(&["--help".to_owned()]).expect("--help parses");
+        assert!(matches!(help, CliCommand::Help));
+        assert!(parse_cli(&["bogus-subcommand".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn vault_kind_selects_primary_or_operator_region() {
+        assert_eq!(vault_kind(false), VaultKind::PrimaryNodeKeys);
+        assert_eq!(vault_kind(true), VaultKind::OperatorAuthorityKeys);
+        assert_eq!(VaultKind::PrimaryNodeKeys.relative_offset(), 0);
+        assert_eq!(VaultKind::OperatorAuthorityKeys.relative_offset(), 0x0010_0000);
+    }
+
+    #[test]
+    fn reconcile_and_argv_bound_enforce_invariants() {
+        let unit = UnitSpec {
+            id: "discover".to_owned(),
+            kind: UnitKind::Daemon,
+            unit_hash: "a".repeat(32),
+            bin: "/bin/discover".to_owned(),
+            args: vec!["-c".to_owned(), "/cfg/discover.cfg".to_owned()],
+        };
+        validate_argv_bound(&unit).expect("within bound");
+        let plan = compute_reconcile_plan(&[], &[unit]).expect("plan");
+        assert_eq!(plan.started.len(), 1);
+        assert!(plan.stopped.is_empty());
+
+        let oversized = UnitSpec {
+            id: "bad".to_owned(),
+            kind: UnitKind::Daemon,
+            unit_hash: "b".repeat(32),
+            bin: "/bin/bad".to_owned(),
+            args: vec!["z".repeat(MAX_SAFE_ARGV_LEN + 1)],
+        };
+        assert!(validate_argv_bound(&oversized).is_err());
+    }
+}
