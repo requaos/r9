@@ -52,9 +52,13 @@ pub fn dispatch<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, words: &[Vec<u8>
     })
 }
 
-fn write<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, fd: Fd, mut bytes: &[u8]) {
+fn write<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, fd: Fd, bytes: &[u8]) {
+    interp.write_fd(fd, bytes);
+}
+
+fn write_raw<S: Sys>(sys: &mut S, fd: Fd, mut bytes: &[u8]) {
     while !bytes.is_empty() {
-        match interp.sys().write(fd, bytes) {
+        match sys.write(fd, bytes) {
             Ok(0) => break,
             Ok(count) => bytes = &bytes[count..],
             Err(_) => break,
@@ -120,7 +124,7 @@ fn dochdir<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, dir: &[u8]) -> bool {
     }
     if interp.flags().i {
         if let Ok(fd) = interp.sys().open(b"/dev/wdir", OpenMode::Write) {
-            write(interp, fd, dir);
+            write_raw(interp.sys(), fd, dir);
             let _ = interp.sys().close(fd);
         }
     }

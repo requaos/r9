@@ -235,6 +235,8 @@ pub struct State<V: Vars> {
     recorded: Vec<(u32, Vec<u8>)>,
     /// The here files, by the parser's handle (`here.c`).
     heres: Vec<Vec<u8>>,
+    /// The next `/tmp/hereXXXX.YYYY` serial across nested parses (`ser` in `here.c`).
+    here_serial: u32,
     /// Here files pushed with a redirection, and the frame depth that
     /// owns them: the unlink happens when that frame is popped.
     pending_heres: Vec<(usize, Vec<u8>)>,
@@ -257,6 +259,7 @@ impl<V: Vars> State<V> {
             waitpids: Vec::new(),
             recorded: Vec::new(),
             heres: Vec::new(),
+            here_serial: 0,
             pending_heres: Vec::new(),
             exited: false,
         }
@@ -264,7 +267,13 @@ impl<V: Vars> State<V> {
 
     /// The here files the parser collected, by handle (`here.rs`).
     pub fn set_heres(&mut self, names: Vec<Vec<u8>>) {
+        self.here_serial = names.len() as u32;
         self.heres = names;
+    }
+
+    fn append_heres(&mut self, names: Vec<Vec<u8>>, next_serial: u32) {
+        self.heres.extend(names);
+        self.here_serial = next_serial;
     }
 }
 
@@ -359,6 +368,27 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
         true_status(&self.status())
     }
 
+    /// `mapfd` (`exec.c:476-491`): map a shell descriptor through the
+    /// active redirection stack (`None` when closed by `[fd=]`).
+    pub fn map_fd(&self, mut fd: Fd) -> Option<Fd> {
+        for frame in self.state.frames.iter().rev() {
+            match frame {
+                Redir::Close(target) if *target == fd => return None,
+                Redir::Open { from, to } if *to == fd => return Some(*from),
+                Redir::Dup { from, to } if *to == fd => fd = *from,
+                _ => {}
+            }
+        }
+        Some(fd)
+    }
+
+    /// Write `bytes` to `fd` mapped through the active redirection stack.
+    pub fn write_fd(&mut self, fd: Fd, bytes: &[u8]) {
+        if let Some(mapped) = self.map_fd(fd) {
+            write_all(self.sys, mapped, bytes);
+        }
+    }
+
     /// Run every line (`Xrdcmds`'s loop), then exit with `$status` — the
     /// donor's bootstrap ends in `exit`.
     pub fn run(&mut self, lines: &[Vec<Ast>]) -> ! {
@@ -374,7 +404,7 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
                 let mut out = b"status=".to_vec();
                 out.extend_from_slice(&join_words(&self.state.vars.get(b"status")));
                 out.push(b'\n');
-                write_all(self.sys, STDERR, &out);
+                self.write_fd(STDERR, &out);
             }
             let flow = self.execute_sequence(line, false);
             if flow == Flow::Stop && !self.state.iflag {
@@ -402,7 +432,7 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
         loop {
             let parsed = parser.line();
             let echoed = std::mem::take(&mut *echo.borrow_mut());
-            write_all(self.sys, STDERR, &echoed);
+            self.write_fd(STDERR, &echoed);
             match parsed {
                 Ok(Some(line)) => {
                     let flow = self.execute_sequence(&line, false);
@@ -413,7 +443,7 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
                 Ok(None) => return Flow::Ok,
                 Err(error) => {
                     let text = error.text(None, self.state.iflag);
-                    write_all(self.sys, STDERR, &text);
+                    self.write_fd(STDERR, &text);
                     self.set_status(error.message().as_bytes());
                 }
             }
@@ -429,15 +459,25 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
     /// parsed.
     pub fn parse_with_heres(&mut self, text: &[u8]) -> Result<Vec<Vec<Ast>>, ParseError> {
         let pid = self.state.mypid;
+        let serial = self.state.here_serial;
+        let handle_base = self.state.heres.len();
         let verbose = self.state.flags.v;
         let verbose_all = self.state.flags.big_v;
-        let sink = Here::new(pid, &self.state.vars, SysHeres::new(&mut *self.sys));
+        let sink = Here::with_base(
+            pid,
+            serial,
+            handle_base,
+            &self.state.vars,
+            SysHeres::new(&mut *self.sys),
+        );
         let mut parser = Parser::with_all(crate::lex::Bytes::new(text), (), sink);
         parser.lexer_mut().set_verbose(verbose);
         parser.lexer_mut().set_verbose_all(verbose_all);
         let parsed = parser.parse_all();
-        let names = parser.into_heres().names();
-        self.state.set_heres(names);
+        let heres = parser.into_heres();
+        let next_serial = heres.next_serial();
+        let names = heres.names();
+        self.state.append_heres(names, next_serial);
         parsed
     }
 
@@ -616,7 +656,7 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
         if self.state.flags.r && !matches!(cmd, Ast::Empty) {
             let mut line = crate::ast::print(cmd);
             line.push(b'\n');
-            write_all(self.sys, STDERR, &line);
+            self.write_fd(STDERR, &line);
         }
         match cmd {
             Ast::Empty => Flow::Ok,
@@ -679,7 +719,7 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
         if self.state.flags.x {
             let mut line = join_words(&argv);
             line.push(b'\n');
-            write_all(self.sys, STDERR, &line);
+            self.write_fd(STDERR, &line);
         }
         let flow = self.dispatch(&mut argv, exit_next);
         self.pop_frames(depth);
@@ -703,7 +743,7 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
         let mut start = 0;
         if argv[0] == b"builtin" {
             if argv.len() == 1 {
-                write_all(self.sys, STDERR, b"builtin: empty argument list\n");
+                self.write_fd(STDERR, b"builtin: empty argument list\n");
                 self.set_status(b"empty arg list");
                 return Flow::Ok;
             }
@@ -1285,7 +1325,7 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
         let mut line = b"rc: ".to_vec();
         line.extend_from_slice(message);
         line.push(b'\n');
-        write_all(self.sys, STDERR, &line);
+        self.write_fd(STDERR, &line);
         self.set_status(b"error");
     }
 
@@ -1297,7 +1337,7 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
         line.extend_from_slice(b": ");
         line.extend_from_slice(&reason);
         line.push(b'\n');
-        write_all(self.sys, STDERR, &line);
+        self.write_fd(STDERR, &line);
         self.set_status(b"error");
     }
 
@@ -1310,7 +1350,7 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
         line.extend_from_slice(b": ");
         line.extend_from_slice(&reason);
         line.push(b'\n');
-        write_all(self.sys, STDERR, &line);
+        self.write_fd(STDERR, &line);
         self.set_status(b"error");
     }
 
