@@ -109,7 +109,11 @@ impl UnsignedRoadsCert {
         roads_domain_hash: [u8; 16],
         static_x25519_pub: [u8; 32],
     ) -> Result<Self, RoadsWireError> {
-        if (!is_pairwise_anonymous_uid && roads_uid == 0) || serial_id == 0 {
+        if (!is_pairwise_anonymous_uid && (roads_uid == 0 || roads_uid == r9_rbac::ANON_UID))
+            || serial_id == 0
+            || valid_from_epoch > expires_epoch
+            || static_x25519_pub == [0u8; 32]
+        {
             return Err(RoadsWireError::InvalidPrincipalUidForRole);
         }
         let node_id = crypto::noise_ik::node_id_from_pubkey(&static_x25519_pub);
@@ -136,7 +140,10 @@ impl UnsignedRoadsCert {
         roads_domain_hash: [u8; 16],
         gateway_x25519_pub: [u8; 32],
     ) -> Result<Self, RoadsWireError> {
-        if serial_id == 0 {
+        if serial_id == 0
+            || valid_from_epoch > expires_epoch
+            || gateway_x25519_pub == [0u8; 32]
+        {
             return Err(RoadsWireError::InvalidPrincipalUidForRole);
         }
         let node_id = crypto::noise_ik::node_id_from_pubkey(&gateway_x25519_pub);
@@ -366,7 +373,10 @@ impl SignedServiceRecord {
         if raw.len() != SERVICE_REC_LEN {
             return Err(RoadsWireError::InvalidLength);
         }
-        if &raw[0..8] != SERVICE_REC_MAGIC || u16::from_le_bytes([raw[8], raw[9]]) != 1 {
+        if &raw[0..8] != SERVICE_REC_MAGIC
+            || u16::from_le_bytes([raw[8], raw[9]]) != 1
+            || raw[28..32].iter().any(|&b| b != 0)
+        {
             return Err(RoadsWireError::BadMagicOrVersion);
         }
         let mut tbs = [0u8; 192];

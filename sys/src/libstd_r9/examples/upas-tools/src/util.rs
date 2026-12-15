@@ -93,7 +93,8 @@ pub fn format_ctime(unix: i64) -> String {
 
 /// A `From ` separator line for a sender and a time.
 pub fn from_line(sender: &str, unix: i64) -> String {
-    format!("From {} {}", sender, format_ctime(unix))
+    let clean: String = sender.chars().filter(|&c| c != '\r' && c != '\n').collect();
+    format!("From {} {}", clean, format_ctime(unix))
 }
 
 /// Quote a value for a shell-like word: bare when safe, single quotes

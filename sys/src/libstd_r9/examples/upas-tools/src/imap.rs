@@ -6,6 +6,8 @@ use std::io::{self, BufRead, Write};
 use crate::mbox::{Flag, MailStore, StoredMessage};
 use crate::util::{MONTH_NAMES, civil_time};
 
+const MAX_APPEND_LITERAL: usize = 16 * 1024 * 1024;
+
 /// One message as IMAP presents it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImapMessage {
@@ -227,12 +229,18 @@ impl ImapServer {
             }
             (ImapState::Selected, "CHECK") => ImapStatus::Ok(String::from("CHECK completed")),
             (ImapState::Selected, "CLOSE") => {
-                self.expunge();
+                if !self.read_only {
+                    self.expunge();
+                }
                 self.selected = None;
+                self.read_only = false;
                 self.state = ImapState::Authenticated;
                 ImapStatus::Ok(String::from("CLOSE completed"))
             }
             (ImapState::Selected, "EXPUNGE") => {
+                if self.read_only {
+                    return ImapStatus::No(String::from("mailbox is read-only"));
+                }
                 self.expunge_with_replies(replies);
                 ImapStatus::Ok(String::from("EXPUNGE completed"))
             }
@@ -356,9 +364,15 @@ impl ImapServer {
         if fields.len() < 2 {
             return ImapStatus::Bad(String::from("RENAME needs two mailboxes"));
         }
+        if self.mailboxes.contains_key(&fields[1]) {
+            return ImapStatus::No(String::from("target mailbox already exists"));
+        }
         let Some(messages) = self.mailboxes.remove(&fields[0]) else {
             return ImapStatus::No(String::from("no such mailbox"));
         };
+        if fields[0].eq_ignore_ascii_case("INBOX") {
+            self.mailboxes.insert(String::from("INBOX"), Vec::new());
+        }
         self.mailboxes.insert(fields[1].clone(), messages);
         ImapStatus::Ok(String::from("RENAME completed"))
     }
@@ -375,6 +389,9 @@ impl ImapServer {
         }) else {
             return ImapStatus::Bad(String::from("APPEND needs a literal length"));
         };
+        if length > MAX_APPEND_LITERAL {
+            return ImapStatus::No(String::from("APPEND literal exceeds maximum size"));
+        }
         let flags = fields
             .iter()
             .find(|field| field.starts_with('('))
@@ -409,13 +426,11 @@ impl ImapServer {
         let Some(messages) = self.mailboxes.get_mut(&name) else {
             return;
         };
-        let mut removed = 0;
         let mut index = 0;
         while index < messages.len() {
             if messages[index].flags.contains(&Flag::Deleted) {
                 messages.remove(index);
-                replies.push(format!("* {} EXPUNGE", index + 1 - removed));
-                removed += 1;
+                replies.push(format!("* {} EXPUNGE", index + 1));
             } else {
                 index += 1;
             }
@@ -433,6 +448,7 @@ impl ImapServer {
             return ImapStatus::Ok(String::from("FETCH completed"));
         }
         let selected = self.selected.clone().unwrap_or_default();
+        let read_only = self.read_only;
         for index in indices {
             let Some(message) =
                 self.mailboxes.get_mut(&selected).and_then(|messages| messages.get_mut(index))
@@ -456,7 +472,7 @@ impl ImapServer {
                         String::from_utf8_lossy(&message.raw)
                     )),
                     "BODY[]" | "BODY.PEEK[]" => {
-                        if !item.contains("PEEK") {
+                        if !read_only && !item.contains("PEEK") {
                             message.flags.insert(Flag::Seen);
                         }
                         parts.push(format!(
@@ -466,7 +482,7 @@ impl ImapServer {
                         ));
                     }
                     "BODY[HEADER]" | "BODY.PEEK[HEADER]" | "RFC822.HEADER" => {
-                        if !item.contains("PEEK") {
+                        if !read_only && !item.contains("PEEK") {
                             message.flags.insert(Flag::Seen);
                         }
                         let header = message.parsed().header_bytes;
@@ -477,7 +493,7 @@ impl ImapServer {
                         ));
                     }
                     "BODY[TEXT]" | "BODY.PEEK[TEXT]" | "RFC822.TEXT" => {
-                        if !item.contains("PEEK") {
+                        if !read_only && !item.contains("PEEK") {
                             message.flags.insert(Flag::Seen);
                         }
                         let body = message.parsed().body;
@@ -488,7 +504,9 @@ impl ImapServer {
                         ));
                     }
                     "RFC822" => {
-                        message.flags.insert(Flag::Seen);
+                        if !read_only {
+                            message.flags.insert(Flag::Seen);
+                        }
                         parts.push(format!(
                             "RFC822 {{{}}}\r\n{}",
                             message.raw.len(),
@@ -524,6 +542,9 @@ impl ImapServer {
     }
 
     fn store(&mut self, args: &str, by_uid: bool, replies: &mut Vec<String>) -> ImapStatus {
+        if self.read_only {
+            return ImapStatus::No(String::from("mailbox is read-only"));
+        }
         let fields = split_args(args);
         if fields.len() < 3 {
             return ImapStatus::Bad(String::from("STORE needs a set, an item and flags"));
@@ -1041,5 +1062,38 @@ mod tests {
         assert_eq!(empty[0], "A5 OK FETCH completed");
         let all = server.command("A6 SEARCH ALL");
         assert_eq_search(&all, "1 2");
+    }
+
+    #[test]
+    fn expunge_multiple_deleted_messages_and_examine_readonly_and_append_cap() {
+        let inbox: Vec<ImapMessage> = (1..=3u64)
+            .map(|uid| ImapMessage {
+                raw: format!("Subject: m{uid}\r\n\r\nbody\r\n").into_bytes(),
+                uid,
+                flags: BTreeSet::from([Flag::Deleted]),
+                internal_date: 1_136_214_245,
+            })
+            .collect();
+        let mut boxes = BTreeMap::new();
+        boxes.insert(String::from("INBOX"), inbox);
+        let mut server = ImapServer::new("glenda", "secret", boxes);
+        login(&mut server);
+
+        // 1. EXAMINE is read-only: STORE and EXPUNGE must be refused.
+        assert!(server.command("A2 EXAMINE INBOX").last().unwrap().contains("READ-ONLY"));
+        assert!(server.command("A3 STORE 1 +FLAGS (\\Seen)")[0].contains("NO"));
+        assert!(server.command("A4 EXPUNGE")[0].contains("NO"));
+        assert_eq!(server.mailbox("INBOX").unwrap().len(), 3);
+
+        // 2. SELECT + EXPUNGE of 3 deleted messages must not underflow and must emit * 1 EXPUNGE x3.
+        assert!(server.command("A5 SELECT INBOX").last().unwrap().contains("READ-WRITE"));
+        let expunge = server.command("A6 EXPUNGE");
+        assert_eq!(expunge.iter().filter(|l| l.as_str() == "* 1 EXPUNGE").count(), 3, "{expunge:?}");
+        assert!(server.mailbox("INBOX").unwrap().is_empty());
+
+        // 3. Oversized APPEND literal must be refused before allocation.
+        let huge = server.command("A7 APPEND INBOX {1073741824}");
+        assert!(huge[0].contains("NO") || huge[0].contains("BAD"), "{huge:?}");
+        assert!(server.pending_literal().is_none());
     }
 }

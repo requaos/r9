@@ -94,6 +94,7 @@ fn depth_follows_the_block_count() {
 fn path_of_addresses_each_level() {
     let empty = tree::path_of(0, 0).expect("block zero is a path at depth zero");
     assert_eq!(empty, [0; MAX_DEPTH], "a depth-zero path carries no index");
+    assert!(tree::path_of(1, 0).is_none(), "depth zero reaches only block zero");
 
     let one = tree::path_of(7, 1).expect("block seven is a path at depth one");
     assert_eq!(one[0], 7, "the root's entry is the block index");
@@ -104,6 +105,20 @@ fn path_of_addresses_each_level() {
     assert_eq!(two[1], 3, "the mid pointer selects the fourth leaf");
     assert!(tree::path_of(SCORES_PER_BLOCK as u64 * SCORES_PER_BLOCK as u64, 2).is_none());
     assert!(tree::path_of(0, MAX_DEPTH as u8 + 1).is_none(), "past the maximum depth is refused");
+}
+
+#[test]
+fn write_in_top_64kib_of_u64_space_does_not_overflow_block_boundary() {
+    let (dev, _counters) = CountingDevice::new(SparseDevice::new(32 * MIB));
+    let mut store = open(dev);
+    let mut cache = BlockCache::new(4 * BLOCK_SIZE);
+    let mut tree = Tree::empty();
+
+    let offset = u64::MAX - 10;
+    tree.write(&mut store, offset, b"edge!").expect("write near u64::MAX succeeds");
+    let mut out = [0u8; 5];
+    assert_eq!(tree.read(&store, &mut cache, offset, &mut out).expect("read near u64::MAX"), 5);
+    assert_eq!(&out, b"edge!");
 }
 
 #[test]

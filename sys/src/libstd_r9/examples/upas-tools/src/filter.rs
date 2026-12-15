@@ -323,6 +323,9 @@ impl MailingList {
 
     /// Save the list under a root.
     pub fn save(&self, root: &Path) -> std::io::Result<PathBuf> {
+        if !valid_list_name(&self.name) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad list name"));
+        }
         fs::create_dir_all(root)?;
         let path = root.join(format!("{}.list", self.name));
         fs::write(&path, self.to_text())?;
@@ -331,9 +334,20 @@ impl MailingList {
 
     /// Load a list from a root.
     pub fn load(root: &Path, name: &str) -> std::io::Result<Self> {
+        if !valid_list_name(name) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad list name"));
+        }
         let path = root.join(format!("{name}.list"));
         Ok(Self::parse(name, &fs::read_to_string(path)?))
     }
+}
+
+fn valid_list_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name.len() <= 128
+        && !name.contains(['/', '\\', '\0'])
 }
 
 /// Apply an `mlmgr` operation to a list directory.
@@ -590,5 +604,7 @@ mod tests {
         assert!(mlowner_script("announce", "/mail/lib").contains("mlowner"));
         let reloaded = MailingList::load(dir.path(), "announce").unwrap();
         assert_eq!(reloaded, list);
+        assert!(MailingList::new("../escape").save(dir.path()).is_err());
+        assert!(MailingList::load(dir.path(), "../escape").is_err());
     }
 }

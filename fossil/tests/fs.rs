@@ -312,3 +312,80 @@ fn a_reopened_filesystem_finds_a_multi_block_root_directory() {
     assert_eq!(reopened.list(b"/", |_| {}).expect("the root lists"), 1_200);
     assert_eq!(reopened.lookup(b"/f1199").expect("the last entry is there").kind, KIND_FILE);
 }
+
+#[test]
+fn corrupt_root_header_claiming_multi_block_size_on_single_data_block_is_corrupt() {
+    let (fs, _log) = new_fs(64 * MIB);
+    let mut store = fs.into_store();
+    let mut bogus = vec![0u8; BLOCK_SIZE];
+    bogus[..6].copy_from_slice(&fossil::dir::DIR_MAGIC);
+    bogus[6] = fossil::dir::DIR_VERSION;
+    // Claim 10 GiB inside a depth-0 single data block; must fail with Corrupt, never OOM/TooLarge.
+    let fake_size: u64 = 10 * 1024 * MIB;
+    bogus[8..16].copy_from_slice(&fake_size.to_le_bytes());
+    let score = store.put(venti::tag::BlockType::Data, &bogus).unwrap().score;
+    store.set_user_root(&score).unwrap();
+
+    match Fs::from_store(store, options()) {
+        Err(FossilError::Corrupt(_)) => {}
+        Err(other) => panic!("expected Corrupt on mismatched root size/depth, got Err({other:?})"),
+        Ok(_) => panic!("expected Corrupt on mismatched root size/depth, got Ok"),
+    }
+}
+
+struct ToggleDev {
+    inner: SparseDevice,
+    fail_writes: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl BlockDevice for ToggleDev {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), DevError> {
+        self.inner.read_at(offset, buf)
+    }
+
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), DevError> {
+        if self.fail_writes.get() {
+            return Err(DevError::Io);
+        }
+        self.inner.write_at(offset, buf)
+    }
+
+    fn flush(&mut self) -> Result<(), DevError> {
+        if self.fail_writes.get() {
+            return Err(DevError::Io);
+        }
+        self.inner.flush()
+    }
+
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+}
+
+#[test]
+fn failed_store_write_rolls_back_in_memory_directory_state() {
+    let fail_writes = std::rc::Rc::new(std::cell::Cell::new(false));
+    let dev = ToggleDev { inner: SparseDevice::new(64 * MIB), fail_writes: fail_writes.clone() };
+    let mut fs: TestFs<_> = Fs::format(dev, options()).expect("formats");
+    fs.create(b"/keep").unwrap();
+    fs.write(b"/keep", 0, b"intact").unwrap();
+
+    fail_writes.set(true);
+    assert!(fs.create(b"/ghost").is_err(), "create fails when device refuses writes");
+    assert!(fs.remove(b"/keep").is_err(), "remove fails when device refuses writes");
+    fail_writes.set(false);
+
+    assert_eq!(
+        fs.lookup(b"/ghost"),
+        Err(FossilError::NotFound),
+        "failed create must not leave a phantom in-memory entry"
+    );
+    let mut buf = [0u8; 6];
+    assert_eq!(fs.read(b"/keep", 0, &mut buf).unwrap(), 6);
+    assert_eq!(&buf, b"intact", "failed remove must not tombstone the live in-memory entry");
+
+    fs.mkdir(b"/dir").unwrap();
+    assert_eq!(fs.truncate_to_zero(b"/dir"), Err(FossilError::IsDir));
+    fs.truncate_to_zero(b"/keep").unwrap();
+    assert_eq!(fs.lookup(b"/keep").unwrap().size, 0);
+}

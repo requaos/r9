@@ -45,12 +45,20 @@ impl<T: GpuTransport> MappedBlob<T> {
         slot: u32,
         len: usize,
     ) -> Result<Self, VenusError> {
+        if len == 0 || len > crate::blob::MAX_BLOB_SIZE || len > isize::MAX as usize {
+            return Err(VenusError::OutOfBounds);
+        }
         let class = format!("gpu-blob-{}-{}", ctx.ctx_id, slot);
         let base = {
             let mut transport = ctx.transport().borrow_mut();
             transport.segattach(0, class.as_bytes(), 0, len, ctx.blob_fd())?
         };
         if base == 0 {
+            return Err(VenusError::SegmentMapFailed);
+        }
+        if base.checked_add(len).is_none() {
+            let mut transport = ctx.transport().borrow_mut();
+            let _ = transport.segdetach(base);
             return Err(VenusError::SegmentMapFailed);
         }
         Ok(Self { ctx, blob, base, len })

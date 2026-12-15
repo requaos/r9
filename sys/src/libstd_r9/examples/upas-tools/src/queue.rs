@@ -167,8 +167,19 @@ impl Queue {
         self.read_entry(id)
     }
 
+    fn entry_dir(&self, id: &str) -> io::Result<PathBuf> {
+        if id.is_empty()
+            || id.starts_with('.')
+            || id == ".."
+            || id.contains(['/', '\\', '\0'])
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad queue id"));
+        }
+        Ok(self.root.join(id))
+    }
+
     fn read_entry(&self, id: &str) -> io::Result<QueueEntry> {
-        let dir = self.root.join(id);
+        let dir = self.entry_dir(id)?;
         let sender = String::from_utf8_lossy(&fs::read(dir.join("sender"))?).into_owned();
         let recipients = lossy_lines(&fs::read(dir.join("recipients"))?);
         let data = fs::read(dir.join("data"))?;
@@ -192,7 +203,7 @@ impl Queue {
 
     /// Remove an entry.
     pub fn remove(&self, id: &str) -> io::Result<()> {
-        let dir = self.root.join(id);
+        let dir = self.entry_dir(id)?;
         fs::remove_dir_all(&dir)
     }
 
@@ -204,7 +215,7 @@ impl Queue {
         next_attempt: i64,
         error: &str,
     ) -> io::Result<()> {
-        let dir = self.root.join(&entry.id);
+        let dir = self.entry_dir(&entry.id)?;
         write_atomic(&dir.join("attempts"), attempts.to_string().as_bytes())?;
         write_atomic(&dir.join("next"), next_attempt.to_string().as_bytes())?;
         write_atomic(&dir.join("error"), error.as_bytes())?;
@@ -372,5 +383,18 @@ mod tests {
         assert_eq!(policy.delay(2), 240);
         assert_eq!(policy.delay(3), 960);
         assert_eq!(policy.delay(9), 3600);
+    }
+
+    #[test]
+    fn queue_refuses_path_traversal_ids() {
+        let dir = TempDir::new("queue-trav").unwrap();
+        let sentinel = dir.join("keep");
+        fs::create_dir_all(&sentinel).unwrap();
+        let spool = dir.join("spool");
+        fs::create_dir_all(&spool).unwrap();
+        let queue = Queue::new(&spool);
+        assert!(queue.entry("../keep").is_err());
+        assert!(queue.remove("../keep").is_err());
+        assert!(sentinel.exists(), "path traversal remove must not delete sibling dirs");
     }
 }

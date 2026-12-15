@@ -129,7 +129,7 @@ impl MessageBuilder {
             .from(parse_address(&self.from))
             .subject(Text::new(sanitize(&self.subject)))
             .date(Date::new(date))
-            .message_id(MessageId::new(trim_angles(&message_id)));
+            .message_id(MessageId::new(sanitize(&trim_angles(&message_id))));
         if !self.to.is_empty() {
             builder = builder.to(address_list(&self.to));
         }
@@ -149,7 +149,9 @@ impl MessageBuilder {
         } else {
             let boundary = self
                 .boundary
-                .clone()
+                .as_deref()
+                .map(|b| sanitize(b).replace('"', ""))
+                .filter(|b| !b.is_empty())
                 .unwrap_or_else(|| format!("r9-{:x}-{}", date, next_sequence()));
             let mut parts = vec![body];
             for attachment in &self.attachments {
@@ -340,6 +342,17 @@ mod tests {
         let message = crate::mail::parse(&raw).unwrap();
         assert!(message.header("Bcc").is_none());
         assert!(crate::mail::from(&raw).unwrap().contains("Bcc: evil@example.com"));
+
+        // Message-ID and custom boundary must also strip CRLF injection.
+        let mut inj = MessageBuilder::new("a@b")
+            .to("c@d")
+            .attach(Attachment::typed("x.txt", "text/plain", b"x".to_vec()));
+        inj.message_id = Some(String::from("id@r9>\r\nBcc: evil@example.com"));
+        inj.boundary = Some(String::from("b\"\r\nX-Injected: yes"));
+        let raw = inj.build();
+        let parsed = crate::mail::parse(&raw).unwrap();
+        assert!(parsed.header("Bcc").is_none(), "CRLF in message_id injected Bcc");
+        assert!(parsed.header("X-Injected").is_none(), "CRLF in boundary injected header");
     }
 
     #[test]

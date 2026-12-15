@@ -300,3 +300,44 @@ fn a_dropped_snapshot_purges_only_its_unique_blocks_and_both_trees_read() {
     assert_eq!(again.purged_blocks, 0, "a second sweep purges nothing");
     assert_eq!(again.reencoded_blocks, 0, "no codec: consolidation moves no byte");
 }
+
+#[test]
+fn corrupt_excess_pointer_depth_and_zero_score_subdir_are_mark_incomplete() {
+    let fs = format_fs();
+    let mut store = fs.into_store();
+
+    // 1. A pointer chain deeper than MAX_DEPTH (e.g. 7 pointer levels) must be refused.
+    let leaf = store.put(BlockType::Data, &[0xABu8; 64]).unwrap().score;
+    let mut cur = leaf;
+    for level in 0..(fossil::tree::MAX_DEPTH + 2) {
+        let mut blk = vec![0u8; BLOCK_SIZE];
+        blk[..32].copy_from_slice(&cur);
+        // Make each pointer block distinct so Venti dedup does not collapse the chain.
+        blk[BLOCK_SIZE - 8..].copy_from_slice(&(level as u64).to_le_bytes());
+        cur = store.put(BlockType::Pointer, &blk).unwrap().score;
+    }
+    // Wrap in a Meta root or directory entry so `mark` walks the over-deep pointer tree.
+    let mut dir = fossil::dir::Dir::new();
+    dir.push(&fossil::dir::DirEntry::file(b"deep".to_vec(), cur, 64, 0)).unwrap();
+    let dir_root = store.put(BlockType::Data, dir.bytes()).unwrap().score;
+    assert!(
+        matches!(mark(&store, &[dir_root]), Err(GcError::MarkIncomplete { .. })),
+        "pointer chain deeper than MAX_DEPTH must be refused as MarkIncomplete"
+    );
+
+    // 2. A directory entry with KIND_DIR and ZERO_SCORE is corrupt and must fail mark.
+    let mut bad_dir = fossil::dir::Dir::new();
+    bad_dir
+        .push(&fossil::dir::DirEntry::dir(
+            b"broken_sub".to_vec(),
+            fossil::tree::ZERO_SCORE,
+            16,
+            0,
+        ))
+        .unwrap();
+    let bad_dir_root = store.put(BlockType::Data, bad_dir.bytes()).unwrap().score;
+    assert!(
+        matches!(mark(&store, &[bad_dir_root]), Err(GcError::MarkIncomplete { .. })),
+        "KIND_DIR with ZERO_SCORE must fail mark as MarkIncomplete"
+    );
+}

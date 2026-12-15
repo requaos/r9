@@ -227,8 +227,18 @@ impl Handler for NewsFs {
     fn walk1(&mut self, fid: &mut Fid<NewsNode>, name: &[u8]) -> P9Result<Qid> {
         let name = String::from_utf8_lossy(name).into_owned();
         let node = self.node(fid)?;
-        if name == ".." {
+        if name == "." {
             return Ok(self.qid(&node));
+        }
+        if name == ".." {
+            let parent = match &node {
+                NewsNode::Root | NewsNode::Group(_) => NewsNode::Root,
+                NewsNode::Article(group, _) | NewsNode::Ctl(group) => {
+                    NewsNode::Group(group.clone())
+                }
+            };
+            fid.aux = Some(parent.clone());
+            return Ok(self.qid(&parent));
         }
         let next = match &node {
             NewsNode::Root => {
@@ -342,6 +352,9 @@ impl<S: Read + Write> NntpClient<S> {
 
     /// Send a command and return its status line.
     pub fn command(&mut self, line: &str) -> Result<String, NntpError> {
+        if line.contains(['\r', '\n']) {
+            return Err(NntpError::Protocol(String::from("newline in command")));
+        }
         let stream = self.stream.get_mut();
         stream.write_all(line.as_bytes())?;
         stream.write_all(b"\r\n")?;
@@ -533,6 +546,11 @@ mod tests {
         assert!(String::from_utf8_lossy(&data).starts_with("comp.os.r9 1 2 2"));
         let bad = Msg::Twalk { tag: 10, fid: 1, newfid: 4, wname: vec![b"99".to_vec()] };
         assert!(matches!(server.handle(bad, &mut fs), Msg::Rerror { .. }));
+        let up = Msg::Twalk { tag: 11, fid: 1, newfid: 5, wname: vec![b"..".to_vec()] };
+        assert!(matches!(server.handle(up, &mut fs), Msg::Rwalk { .. }));
+        let root_stat = server.handle(Msg::Tstat { tag: 12, fid: 5 }, &mut fs);
+        let Msg::Rstat { stat, .. } = root_stat else { panic!("root stat") };
+        assert_eq!(Stat::decode(&stat).unwrap().0.name, b"/");
     }
 
     #[test]

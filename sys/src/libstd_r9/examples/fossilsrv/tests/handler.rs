@@ -757,3 +757,101 @@ fn wstat_and_create_are_refused_in_the_control_namespace() {
     assert!(matches!(replies[5], Msg::Rerror { .. }), "{replies:?}");
     assert!(matches!(replies[6], Msg::Rerror { .. }), "{replies:?}");
 }
+
+#[test]
+fn gc_preserves_active_rbac_enforcer() {
+    let mut handler = prepared(2);
+    let (outcome, replies) = talk(
+        &mut handler,
+        &[
+            version(NOTAG),
+            attach(1, 0, b"1001"),
+            walk(2, 0, 1, &[b"adm", b"ctl"]),
+            open(3, 1, r9_9p::OWRITE),
+            Msg::Twrite { tag: 4, fid: 1, offset: 0, data: b"gc\n".to_vec() },
+            clunk(5, 1),
+            walk(6, 0, 2, &[b"team", b"report"]),
+            open(7, 2, r9_9p::OWRITE),
+        ],
+    );
+    outcome.expect("clean");
+    assert!(matches!(replies[4], Msg::Rwrite { .. }), "{replies:?}");
+    assert_eq!(
+        replies[7],
+        error(7, "permission denied"),
+        "RBAC policy must remain enforced after gc"
+    );
+}
+
+#[test]
+fn create_refuses_shadowing_synthetic_ctl_ancestor_and_wstat_refuses_dir_truncate() {
+    let mut handler = fresh();
+    let (outcome, replies) = talk(
+        &mut handler,
+        &[
+            version(NOTAG),
+            attach(1, 0, b"1001"),
+            create(2, 0, b"adm", 0o644, r9_9p::ORDWR),
+            create(3, 0, b"mydir", r9_9p::DMDIR | 0o755, r9_9p::OREAD),
+            clunk(4, 0),
+            attach(5, 1, b"1001"),
+            walk(6, 1, 2, &[b"mydir"]),
+            unauth_wstat(2, b"", 0),
+            stat(7, 2),
+        ],
+    );
+    outcome.expect("clean");
+    assert!(
+        matches!(replies[2], Msg::Rerror { .. }),
+        "creating /adm must be refused: {:?}",
+        replies[2]
+    );
+    assert!(matches!(replies[3], Msg::Rcreate { .. }), "{:?}", replies[3]);
+    assert!(
+        matches!(replies[7], Msg::Rerror { .. }),
+        "truncating a directory via wstat must be refused: {:?}",
+        replies[7]
+    );
+    let st = stat_of(rstat_bytes(&replies[8]));
+    assert!(st.qid.is_dir(), "directory must remain a directory after refused truncate");
+}
+
+#[test]
+fn failed_attach_does_not_lock_connection_principal_and_federated_cannot_spoof_native() {
+    use fossilsrv::handler::principal_for;
+    use fossil::rbac::RbacCaller;
+
+    assert_eq!(
+        principal_for(b"federated:1001:1"),
+        RbacCaller::anonymous(),
+        "federated prefix with low native UID must fail closed to anonymous"
+    );
+    assert_eq!(
+        principal_for(b"federated:2147483649:notanumber"),
+        RbacCaller::anonymous(),
+        "malformed federated claims must fail closed to anonymous"
+    );
+
+    let mut handler = prepared(2);
+    let (outcome, replies) = talk(
+        &mut handler,
+        &[
+            version(NOTAG),
+            Msg::Tattach {
+                tag: 1,
+                fid: 0,
+                afid: NOFID,
+                uname: b"1002".to_vec(),
+                aname: b"/nonexistent".to_vec(),
+            },
+            attach(2, 1, b"1001"),
+        ],
+    );
+    outcome.expect("clean");
+    assert!(matches!(replies[1], Msg::Rerror { .. }));
+    assert!(
+        matches!(replies[2], Msg::Rattach { .. }),
+        "failed attach must not lock connection principal: {:?}",
+        replies[2]
+    );
+}

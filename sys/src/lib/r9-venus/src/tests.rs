@@ -695,3 +695,91 @@ impl FsOps for MockFs {
         Ok(())
     }
 }
+
+#[test]
+fn cmd_buf_enforces_max_cmd_buf_including_header_and_payload_atomically() {
+    // 1. create_shader_module must include the 8-byte header in its bound check.
+    let mut shader_buf = VenusCmdBuf::new();
+    let words = vec![0u32; (MAX_CMD_BUF - 12) / 4];
+    assert_eq!(
+        shader_buf.create_shader_module(1, &words),
+        Err(VenusError::OutOfBounds),
+        "shader header + payload exceeding MAX_CMD_BUF must fail"
+    );
+    assert!(shader_buf.is_empty());
+    assert_eq!(shader_buf.command_count(), 0);
+
+    // 2. cmd_push_constants must check header + fixed fields + data length before appending.
+    let mut push_buf = VenusCmdBuf::new();
+    let big_data = vec![0u8; MAX_CMD_BUF];
+    assert_eq!(
+        push_buf.cmd_push_constants(1, 2, 0, 0, &big_data),
+        Err(VenusError::OutOfBounds),
+        "oversized push constants must fail before appending"
+    );
+    assert!(push_buf.is_empty());
+    assert_eq!(push_buf.command_count(), 0);
+
+    // 3. Fixed-payload command near MAX_CMD_BUF must fail atomically without exceeding MAX_CMD_BUF.
+    let mut near_full = VenusCmdBuf::new();
+    let fill_words = vec![0u32; (MAX_CMD_BUF - 8 - 12 - 8) / 4];
+    near_full.create_shader_module(1, &fill_words).expect("fits leaving 8 bytes");
+    assert_eq!(near_full.len(), MAX_CMD_BUF - 8);
+    assert_eq!(near_full.cmd_draw(1, 3, 1, 0, 0), Err(VenusError::OutOfBounds));
+    assert_eq!(near_full.len(), MAX_CMD_BUF - 8, "failed cmd_draw must not mutate buffer");
+    assert_eq!(near_full.command_count(), 1, "failed cmd_draw must not bump command_count");
+}
+
+#[test]
+fn shadow_log_decode_rejects_overflowing_seq_and_blob_binding_trailing_bytes() {
+    // Craft a header with record_count=2, head_seq=u64::MAX, tail_seq=u64::MAX.
+    let mut raw = vec![0u8; VenusReplayHeader::LEN + 2 * VenusReplayRecordHdr::LEN];
+    raw[0..8].copy_from_slice(b"R9VENUS1");
+    raw[8..10].copy_from_slice(&1u16.to_le_bytes());
+    raw[16..20].copy_from_slice(&2u32.to_le_bytes());
+    raw[20..24].copy_from_slice(&(2 * VenusReplayRecordHdr::LEN as u32).to_le_bytes());
+    raw[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
+    raw[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+    for i in 0..2 {
+        let off = VenusReplayHeader::LEN + i * VenusReplayRecordHdr::LEN;
+        raw[off..off + 2].copy_from_slice(&(VenusCmdKind::CreateInstance as u16).to_le_bytes());
+        raw[off + 8..off + 16].copy_from_slice(&((i + 1) as u64).to_le_bytes());
+    }
+    assert!(
+        VenusShadowLog::decode(&raw).is_err(),
+        "head_seq=u64::MAX with 2 records must return Err instead of panicking on overflow"
+    );
+
+    let binding = BlobBinding {
+        old_res_id: 1,
+        byte_size: 4096,
+        usage: BlobUsage::HostMappableStaging,
+        wsys_surface_id: 0,
+        slot_id: 1,
+        venti_score: [0u8; 32],
+    };
+    let mut with_trailing = binding.encode().unwrap().to_vec();
+    with_trailing.extend_from_slice(&[0u8; 8]);
+    assert_eq!(BlobBinding::decode(&with_trailing), Err(MigWireError::TrailingBytes(8)));
+}
+
+#[test]
+fn blob_alloc_frees_kernel_resource_when_reply_size_is_short() {
+    let mock = MockTransport::new();
+    let state = mock.shared();
+    let ctx = GpuContext::open(mock).expect("context");
+    let blob_handle = state.borrow().node_handle(1, Node::Blob);
+
+    // Pre-enqueue a short reply (size 4096 for an 8192 request, resource id 99) so alloc fails.
+    state.borrow_mut().blobs.insert(99, (4096, 1));
+    state.borrow_mut().replies.entry(blob_handle).or_default().push_back(b"99 4096 1\n".to_vec());
+
+    assert_eq!(
+        GpuBlob::alloc(&ctx, 8192, BlobUsage::HostMappableStaging).err(),
+        Some(VenusError::BlobAllocFailed)
+    );
+    assert!(
+        !state.borrow().blobs.contains_key(&99),
+        "short-size blob alloc failure must free the allocated resource id"
+    );
+}

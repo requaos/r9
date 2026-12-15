@@ -26,7 +26,7 @@ use fossil::dir::{DirEntry, KIND_DIR};
 use fossil::fs::{Fs, FsOptions};
 use fossil::rbac::{OpenHandle, RbacCaller, RbacEnforcer, canonical_path};
 use r9_9p::{DMDIR, Fid, Handler, ORDWR, OREAD, OWRITE, Qid, Result, Stat};
-use r9_rbac::{ANON_UID, PermMask};
+use r9_rbac::{ANON_UID, FEDERATED_UID_HIGH_BIT, PermMask};
 use venti::blockdev::BlockDevice;
 use venti::compress::CompressLevel;
 use venti::gc::SweepMode;
@@ -402,11 +402,17 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
                 "gc" => {
                     let roots = self.fs_ref()?.surviving_roots().map_err(words)?;
                     let fs = self.fs.take().ok_or("filesystem unavailable")?;
+                    let saved_rbac = fs.rbac().cloned();
                     let mut store = fs.into_store();
                     let report = store.sweep(&roots, SweepMode::Apply, None, fossil::gc::mark);
                     let reopened = Fs::<D, S>::from_store(store, self.options);
                     self.fs = match reopened {
-                        Ok(fs) => Some(fs),
+                        Ok(mut fs) => {
+                            if let Some(enforcer) = saved_rbac {
+                                fs.attach_rbac_enforcer(enforcer);
+                            }
+                            Some(fs)
+                        }
                         Err(error) => {
                             let text = format!("gc reopen failed: {}\n", words(error));
                             self.ctl_output.extend_from_slice(text.as_bytes());
@@ -497,6 +503,11 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
 
     /// Truncate a regular file to zero by replacing it with an empty one.
     fn truncate_to_zero(&mut self, caller: RbacCaller, path: &[u8]) -> Result<()> {
+        let entry = self.fs_mut()?.lookup(fs_path(path)).map_err(words)?;
+        if entry.kind == KIND_DIR {
+            return Err("wstat: cannot truncate a directory".to_string());
+        }
+        self.authorize(caller, path, PermMask::REMOVE.union(PermMask::CREATE))?;
         self.touch();
         self.fs_mut()?.remove_as(caller, fs_path(path)).map_err(words)?;
         self.fs_mut()?.create_as(caller, fs_path(path)).map_err(words)?;
@@ -513,13 +524,11 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
 
     fn attach(&mut self, fid: &mut Fid<FidState>, uname: &[u8], aname: &[u8]) -> Result<Qid> {
         let principal = principal_for(uname);
-        match self.connection {
-            Some(existing) if existing != principal => {
-                self.stats.denied += 1;
-                return Err("connection already attached as another principal".to_string());
-            }
-            Some(_) => {}
-            None => self.connection = Some(principal),
+        if let Some(existing) = self.connection
+            && existing != principal
+        {
+            self.stats.denied += 1;
+            return Err("connection already attached as another principal".to_string());
         }
         let path = if aname.is_empty() { vec![b'/'] } else { canonical_path(aname) };
         if self.is_ctl(&path) {
@@ -538,6 +547,9 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
             let entry = self.fs_mut()?.lookup(fs_path(&path)).map_err(words)?;
             self.qid_of(&path, Some(&entry))
         };
+        if self.connection.is_none() {
+            self.connection = Some(principal);
+        }
         fid.aux = Some(FidState::new(path, principal));
         self.stats.attaches += 1;
         Ok(qid)
@@ -635,10 +647,14 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
             return Err("bad file name".to_string());
         }
         let path = join_path(&base, name);
-        if self.is_ctl(&path) {
+        if self.is_ctl(&path) || self.is_synthetic_dir(&path) {
             return Err("create prohibited in the control namespace".to_string());
         }
         let directory = perm & DMDIR != 0;
+        let requested = requested_perms(mode)?;
+        if directory && (mode & 3) != OREAD {
+            return Err("is a directory".to_string());
+        }
         self.touch();
         let created = {
             let fs = self.fs_mut()?;
@@ -655,7 +671,6 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
                 return Err(words(error));
             }
         };
-        let requested = requested_perms(mode)?;
         let opened = {
             let fs = self.fs_mut()?;
             let need = if directory { PermMask::READ } else { requested };
@@ -678,6 +693,9 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
     }
 
     fn read(&mut self, fid: &mut Fid<FidState>, offset: i64, buf: &mut [u8]) -> Result<usize> {
+        if offset < 0 {
+            return Err("bad offset".to_string());
+        }
         let (path, principal) = {
             let aux = fid.aux.as_ref().ok_or("unknown fid")?;
             (aux.path.clone(), aux.principal)
@@ -705,6 +723,9 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
     }
 
     fn write(&mut self, fid: &mut Fid<FidState>, offset: i64, data: &[u8]) -> Result<u32> {
+        if offset < 0 {
+            return Err("bad offset".to_string());
+        }
         let (path, principal) = {
             let aux = fid.aux.as_ref().ok_or("unknown fid")?;
             (aux.path.clone(), aux.principal)
@@ -806,6 +827,9 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
         }
         let mut current = path;
         if !stat.name.is_empty() {
+            if current == b"/" {
+                return Err("wstat: cannot rename root".to_string());
+            }
             if stat.name == b"." || stat.name == b".." || stat.name.contains(&b'/') {
                 return Err("wstat: bad name".to_string());
             }
@@ -854,8 +878,13 @@ pub fn principal_for(uname: &[u8]) -> RbacCaller {
     if let Some(rest) = text.strip_prefix("federated:") {
         let mut parts = rest.split(':');
         let mapped = parts.next().and_then(parse_u32);
-        let claims = parts.next().and_then(parse_u64).unwrap_or(0);
-        if let Some(uid) = mapped
+        let claims = match parts.next() {
+            None => Some(0),
+            Some(raw) => parse_u64(raw),
+        };
+        if let (Some(uid), Some(claims)) = (mapped, claims)
+            && uid >= FEDERATED_UID_HIGH_BIT
+            && uid != ANON_UID
             && parts.next().is_none()
         {
             return RbacCaller::federated(uid, claims);
@@ -864,8 +893,8 @@ pub fn principal_for(uname: &[u8]) -> RbacCaller {
     }
     let rest = text.strip_prefix("native:").unwrap_or(text);
     match parse_u32(rest) {
-        Some(ANON_UID) | None => RbacCaller::anonymous(),
-        Some(uid) => RbacCaller::native(uid),
+        Some(uid) if uid < FEDERATED_UID_HIGH_BIT && uid != ANON_UID => RbacCaller::native(uid),
+        _ => RbacCaller::anonymous(),
     }
 }
 

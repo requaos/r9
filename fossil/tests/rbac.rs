@@ -490,3 +490,112 @@ fn enforcer_rejects_a_stale_swap_directly() {
     );
     assert_eq!(enforcer.swap(policy(6, 1)).unwrap(), 2);
 }
+
+#[test]
+fn revalidate_rechecks_ancestor_walk_and_newly_narrowed_child_scopes() {
+    let mut fs = new_fs();
+    fs.mkdir(b"/team").unwrap();
+    fs.mkdir(b"/team/sub").unwrap();
+    fs.create(b"/team/sub/doc").unwrap();
+    fs.write(b"/team/sub/doc", 0, b"init").unwrap();
+
+    let eng = RbacCaller::native(1001);
+    // Open a handle BEFORE attaching RBAC (unrestricted handle has scope_id = 0),
+    // then attach policy(1, 1) where `/` is read-only for eng while `/team` is writable,
+    // and `/team/frozen/gds` is read-only.
+    fs.mkdir(b"/team/frozen").unwrap();
+    fs.create(b"/team/frozen/gds").unwrap();
+    let mut pre_rbac_frozen =
+        fs.open_as(eng, b"/team/frozen/gds", PermMask::WRITE).expect("pre-rbac open");
+
+    fs.attach_rbac(policy(1, 1));
+    assert_eq!(
+        fs.write_open_as(&mut pre_rbac_frozen, 0, b"nope"),
+        Err(FossilError::PermissionDenied),
+        "pre-RBAC handle must resolve its real path scope on first policy fence"
+    );
+
+    // Open `/team/sub/doc` for WRITE while `/team/sub` inherits `/team` (scope 1).
+    let mut sub_writer = fs.open_as(eng, b"/team/sub/doc", PermMask::WRITE).expect("open sub/doc");
+    fs.write_open_as(&mut sub_writer, 0, b"ok").expect("write under /team scope");
+
+    // Policy v2 adds a narrower `/team/sub` scope (read-only for role 1) while `/team` stays writable.
+    let mut narrowed = tables(1);
+    let read_stat = PermMask::WALK.union(PermMask::READ).union(PermMask::STAT);
+    narrowed.scopes.push(ScopeRecord {
+        scope_id: 4,
+        parent_scope_id: 1,
+        canon_path: "/team/sub".to_owned(),
+        path_hash64: 0x105,
+        scope_mode: ScopeMode::ExplicitAcl,
+        stateless_epoch: 1,
+        flags: 0,
+    });
+    narrowed.scope_role_rules.push(ScopeRuleEntry {
+        scope_id: 4,
+        role_id: 1,
+        allow: read_stat,
+        guard_deny: PermMask::EMPTY,
+    });
+    let seed = [0x42u8; 32];
+    let pubkey = DalekEd25519.pubkey_from_seed(&seed);
+    let v2_bytes = encode_signed_policy(
+        &DalekEd25519,
+        &seed,
+        &narrowed,
+        &SigningParams {
+            issuer_kid: 1,
+            flags: 0,
+            policy_seq: 2,
+            issued_epoch: 1,
+            min_valid_epoch: 1,
+        },
+    )
+    .unwrap();
+    let v2 = decode_and_verify(&DalekEd25519, &v2_bytes, &narrowed.domain_hash, 2, |kid| {
+        (kid == 1).then_some(pubkey)
+    })
+    .unwrap();
+    fs.install_rbac_policy(v2).unwrap();
+    assert_eq!(
+        fs.write_open_as(&mut sub_writer, 0, b"blocked"),
+        Err(FossilError::PermissionDenied),
+        "open handle must re-resolve into newly introduced child scope"
+    );
+
+    // Open `/team/frozen/gds` for READ, then withdraw WALK on ancestor `/team` in policy v3.
+    fs.write(b"/team/frozen/gds", 0, b"frozen").unwrap();
+    let mut frozen_reader =
+        fs.open_as(eng, b"/team/frozen/gds", PermMask::READ).expect("open frozen for read");
+    assert_eq!(fs.read_open_as(&mut frozen_reader, 0, &mut [0u8; 6]).unwrap(), 6);
+
+    let mut walk_revoked = narrowed;
+    for rule in &mut walk_revoked.scope_role_rules {
+        if rule.scope_id == 1 && rule.role_id == 1 {
+            rule.guard_deny = PermMask::WALK;
+        }
+    }
+    let v3_bytes = encode_signed_policy(
+        &DalekEd25519,
+        &seed,
+        &walk_revoked,
+        &SigningParams {
+            issuer_kid: 1,
+            flags: 0,
+            policy_seq: 3,
+            issued_epoch: 1,
+            min_valid_epoch: 1,
+        },
+    )
+    .unwrap();
+    let v3 = decode_and_verify(&DalekEd25519, &v3_bytes, &walk_revoked.domain_hash, 3, |kid| {
+        (kid == 1).then_some(pubkey)
+    })
+    .unwrap();
+    fs.install_rbac_policy(v3).unwrap();
+    assert_eq!(
+        fs.read_open_as(&mut frozen_reader, 0, &mut [0u8; 6]),
+        Err(FossilError::PermissionDenied),
+        "withdrawing WALK on an ancestor scope must fence descendant open handles"
+    );
+}

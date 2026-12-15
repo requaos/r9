@@ -346,7 +346,8 @@ pub fn ensure_headers(raw: &[u8], sender: &str, now: i64) -> Vec<u8> {
         |name: &str| message.as_ref().is_some_and(|message| message.header(name).is_some());
     let mut prefix = Vec::new();
     if !present("From") {
-        prefix.extend_from_slice(format!("From: {sender}\n").as_bytes());
+        let clean_sender: String = sender.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        prefix.extend_from_slice(format!("From: {clean_sender}\n").as_bytes());
     }
     if !present("Date") {
         prefix.extend_from_slice(

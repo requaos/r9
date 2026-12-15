@@ -135,6 +135,9 @@ impl TagEntry {
         let mut _reserved = [0u8; 6];
         _reserved.copy_from_slice(&bytes[58..64]);
 
+        if offset >= BLOCK_SIZE as u64 {
+            return Err(TagError::BlockBounds);
+        }
         let end = offset.checked_add(compressed_size).ok_or(TagError::BlockBounds)?;
         if end > BLOCK_SIZE as u64 {
             return Err(TagError::BlockBounds);

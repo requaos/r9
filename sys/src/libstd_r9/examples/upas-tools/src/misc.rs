@@ -120,7 +120,18 @@ fn filename_of(message: &Message) -> Option<String> {
     if let Some(disposition) = message.header_value("Content-Disposition") {
         let lower = disposition.to_ascii_lowercase();
         if let Some(at) = lower.find("filename=") {
-            return Some(disposition[at + "filename=".len()..].trim().trim_matches('"').to_owned());
+            let value = disposition[at + "filename=".len()..].trim_start();
+            let parsed = if let Some(rest) = value.strip_prefix('"') {
+                match rest.find('"') {
+                    Some(end) => &rest[..end],
+                    None => rest,
+                }
+            } else {
+                value.split(';').next().unwrap_or(value).trim()
+            };
+            if !parsed.is_empty() {
+                return Some(parsed.to_owned());
+            }
         }
     }
     message.content_type().param("name").map(str::to_owned)
@@ -227,7 +238,11 @@ fn warning_part(name: &str) -> Vec<u8> {
 }
 
 fn sanitised_part(part: &Message, name: &str) -> Vec<u8> {
-    let safe_name = format!("{name}.suspect");
+    let clean_name: String = name
+        .chars()
+        .filter(|&ch| ch != '\r' && ch != '\n' && ch != '"')
+        .collect();
+    let safe_name = format!("{clean_name}.suspect");
     let encoding = part.transfer_encoding();
     let mut out = Vec::new();
     for header in &part.headers {
@@ -322,5 +337,14 @@ Content-Disposition: attachment; filename=\"run.bat\"\r\n\r\npayload\r\n";
         assert_eq!(report.wrapped, vec![String::from("run.bat")]);
         let parsed = Message::parse(&report.message);
         assert_eq!(parsed.parts().len(), 2);
+    }
+
+    #[test]
+    fn vf_catches_filename_with_trailing_disposition_parameters() {
+        let raw = b"From: a@b\r\nSubject: x\r\nContent-Type: application/octet-stream\r\n\
+Content-Disposition: attachment; filename=\"malware.exe\"; size=42\r\n\r\nMZ\r\n";
+        let report = sanitize(raw, false).unwrap();
+        assert_eq!(report.wrapped, vec![String::from("malware.exe")]);
+        assert!(sanitize(raw, true).is_err());
     }
 }

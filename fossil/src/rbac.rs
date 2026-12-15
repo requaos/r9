@@ -222,12 +222,10 @@ impl OpenHandle {
         if self.generation == enforcer.generation() {
             return Ok(());
         }
-        let ctx = enforcer.resolve(self.caller)?;
-        let index = PolicyScopeIndex::new(enforcer.policy());
-        if !ctx.evaluate_scope(&index, self.permit.scope_id).contains(self.permit.open_req_perms) {
-            return Err(FossilError::PermissionDenied);
-        }
-        self.permit.validated_policy_seq = enforcer.policy_seq() as u32;
+        let (scope_id, policy_seq) =
+            enforcer.check_open(self.caller, &self.path, self.permit.open_req_perms)?;
+        self.permit.scope_id = scope_id;
+        self.permit.validated_policy_seq = policy_seq;
         self.generation = enforcer.generation();
         Ok(())
     }

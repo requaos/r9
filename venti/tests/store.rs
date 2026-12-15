@@ -347,3 +347,98 @@ fn the_geometry_tag_address_agrees_with_the_tag_module() {
         Some((1u64 << 22, 3))
     );
 }
+
+#[test]
+fn putting_an_empty_block_after_a_full_64_kib_block_opens_a_new_super_block() {
+    let (mut store, _) = open_mem(16 * MIB);
+    let full = vec![0x42u8; BLOCK_SIZE];
+    let first = store.put(BlockType::Data, &full).expect("64 KiB block stores");
+    let empty = store.put(BlockType::Data, &[]).expect("empty block after full block stores");
+    assert_eq!(store.get(&first.score).unwrap(), full);
+    assert_eq!(store.get(&empty.score).unwrap(), Vec::<u8>::new());
+}
+
+struct FailingDevice {
+    inner: MemDevice,
+    fail_writes: std::cell::Cell<bool>,
+    fail_offset: std::cell::Cell<Option<u64>>,
+}
+
+impl FailingDevice {
+    fn new(inner: MemDevice) -> Self {
+        Self {
+            inner,
+            fail_writes: std::cell::Cell::new(false),
+            fail_offset: std::cell::Cell::new(None),
+        }
+    }
+}
+
+impl BlockDevice for FailingDevice {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), venti::blockdev::DevError> {
+        self.inner.read_at(offset, buf)
+    }
+
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), venti::blockdev::DevError> {
+        if self.fail_writes.get() || self.fail_offset.get() == Some(offset) {
+            return Err(venti::blockdev::DevError::Io);
+        }
+        self.inner.write_at(offset, buf)
+    }
+
+    fn flush(&mut self) -> Result<(), venti::blockdev::DevError> {
+        if self.fail_writes.get() {
+            return Err(venti::blockdev::DevError::Io);
+        }
+        self.inner.flush()
+    }
+
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+}
+
+#[test]
+fn failed_io_rolls_back_next_block_roots_and_remove() {
+    let mut mem = MemDevice::new(16 * MIB);
+    let geom = format::format(&mut mem).expect("formats");
+    let dev = FailingDevice::new(mem);
+    let (store, _) = VentiStore::open_heap(dev, options()).expect("opens");
+
+    // 1. Failed payload write must not advance next_block.
+    let first_payload = geom.payload_addr(0, 0).unwrap();
+    let fail_dev = store.into_device();
+    fail_dev.fail_offset.set(Some(first_payload));
+    let (mut store, _) = VentiStore::open_heap(fail_dev, options()).expect("reopens");
+    assert!(matches!(
+        store.put(BlockType::Data, b"fails on payload"),
+        Err(VentiError::Device(venti::blockdev::DevError::Io))
+    ));
+    assert_eq!(
+        store.header().next_block,
+        0,
+        "next_block must stay 0 when payload write fails"
+    );
+
+    // 2. Failed set_user_root / set_aux_root must not mutate in-memory roots.
+    let dev = store.into_device();
+    dev.fail_offset.set(None);
+    let (mut store, _) = VentiStore::open_heap(dev, options()).expect("reopens");
+    let ok_block = store.put(BlockType::Data, b"persisted").expect("stores");
+
+    let dev = store.into_device();
+    dev.fail_writes.set(true);
+    let (mut store, _) = VentiStore::open_heap(dev, options()).expect("reopens");
+    let bad_root = score_of(b"uncommitted root");
+    assert!(store.set_user_root(&bad_root).is_err());
+    assert_eq!(store.user_root(), None, "failed set_user_root must not mutate memory");
+    assert!(store.set_aux_root(&bad_root).is_err());
+    assert_eq!(store.aux_root(), None, "failed set_aux_root must not mutate memory");
+
+    // 3. Failed remove must keep the entry indexed since the on-disk tag was not cleared.
+    assert!(store.remove(&ok_block.score).is_err());
+    assert_eq!(
+        store.get(&ok_block.score).expect("entry still readable after failed remove"),
+        b"persisted"
+    );
+}

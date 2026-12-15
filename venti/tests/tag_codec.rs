@@ -148,6 +148,15 @@ fn decode_refuses_malformed_records_instead_of_panicking() {
         TagError::BadCompressionAlgo,
         "an unknown compression algorithm is refused"
     );
+
+    let mut offset_at_end = bytes;
+    offset_at_end[32..40].copy_from_slice(&(BLOCK_SIZE as u64).to_le_bytes());
+    offset_at_end[40..48].copy_from_slice(&0u64.to_le_bytes());
+    assert_eq!(
+        TagEntry::decode(&offset_at_end).unwrap_err(),
+        TagError::BlockBounds,
+        "offset == BLOCK_SIZE even with zero compressed_size is refused"
+    );
 }
 
 #[test]

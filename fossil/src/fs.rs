@@ -50,6 +50,7 @@ impl FsOptions {
 }
 
 /// A directory on a path: its bytes, its file root and its logical size.
+#[derive(Clone)]
 struct Loaded {
     dir: Dir,
     score: Score,
@@ -282,6 +283,13 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Fs<D, S> {
         self.write(path, offset, data)
     }
 
+    /// Atomically truncate an existing regular file at `path` to zero bytes
+    /// after checking `WRITE` permission on `path`.
+    pub fn truncate_to_zero_as(&mut self, caller: RbacCaller, path: &[u8]) -> Result<()> {
+        self.authorize(caller, path, PermMask::WRITE)?;
+        self.truncate_to_zero(path)
+    }
+
     /// `create` with a `CREATE` check on the parent scope.
     pub fn create_as(&mut self, caller: RbacCaller, path: &[u8]) -> Result<DirEntry> {
         self.authorize_parent(caller, path, PermMask::CREATE)?;
@@ -383,8 +391,9 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Fs<D, S> {
             return Err(FossilError::Exists);
         }
         let entry = DirEntry::file(parts[parts.len() - 1].to_vec(), ZERO_SCORE, 0, self.mtime);
-        self.parent_push(&mut walk, &entry)?;
-        self.save_chain(&mut walk)?;
+        let mut staged_root = self.root.clone();
+        Self::parent_push(&mut staged_root, &mut walk, &entry)?;
+        self.save_chain(staged_root, &mut walk)?;
         Ok(entry)
     }
 
@@ -401,8 +410,9 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Fs<D, S> {
         let dir = Dir::new();
         let (score, size) = tree::build(&mut self.store, dir.bytes())?;
         let entry = DirEntry::dir(parts[parts.len() - 1].to_vec(), score, size, self.mtime);
-        self.parent_push(&mut walk, &entry)?;
-        self.save_chain(&mut walk)?;
+        let mut staged_root = self.root.clone();
+        Self::parent_push(&mut staged_root, &mut walk, &entry)?;
+        self.save_chain(staged_root, &mut walk)?;
         Ok(entry)
     }
 
@@ -422,8 +432,26 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Fs<D, S> {
         }
         let (score, size) = tree::write(&mut self.store, &entry.score, entry.size, offset, data)?;
         let fresh = DirEntry::file(parts[parts.len() - 1].to_vec(), score, size, self.mtime);
-        self.parent_push(&mut walk, &fresh)?;
-        self.save_chain(&mut walk)
+        let mut staged_root = self.root.clone();
+        Self::parent_push(&mut staged_root, &mut walk, &fresh)?;
+        self.save_chain(staged_root, &mut walk)
+    }
+
+    /// Atomically truncate an existing regular file at `path` to zero bytes.
+    pub fn truncate_to_zero(&mut self, path: &[u8]) -> Result<()> {
+        let parts = components(path)?;
+        if parts.is_empty() {
+            return Err(FossilError::IsDir);
+        }
+        let mut walk = self.walk(&parts)?;
+        let entry = walk.entry.clone().ok_or(FossilError::NotFound)?;
+        if entry.kind != KIND_FILE {
+            return Err(FossilError::IsDir);
+        }
+        let fresh = DirEntry::file(parts[parts.len() - 1].to_vec(), ZERO_SCORE, 0, self.mtime);
+        let mut staged_root = self.root.clone();
+        Self::parent_push(&mut staged_root, &mut walk, &fresh)?;
+        self.save_chain(staged_root, &mut walk)
     }
 
     /// Read at `offset` from an existing file; returns the bytes read.
@@ -499,8 +527,9 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Fs<D, S> {
             size: from_entry.size,
             mtime: self.mtime,
         };
-        self.parent_push(&mut to_walk, &moved)?;
-        self.save_chain(&mut to_walk)?;
+        let mut staged_to_root = self.root.clone();
+        Self::parent_push(&mut staged_to_root, &mut to_walk, &moved)?;
+        self.save_chain(staged_to_root, &mut to_walk)?;
 
         // Reload the source after the target's save: the two may share a
         // directory, and the fresh copy carries the new record.
@@ -508,10 +537,11 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Fs<D, S> {
         if from_walk.entry.is_none() {
             return Err(FossilError::NotFound);
         }
-        if !self.parent_tombstone(&mut from_walk, from_parts[from_parts.len() - 1]) {
+        let mut staged_from_root = self.root.clone();
+        if !Self::parent_tombstone(&mut staged_from_root, &mut from_walk, from_parts[from_parts.len() - 1]) {
             return Err(FossilError::NotFound);
         }
-        self.save_chain(&mut from_walk)
+        self.save_chain(staged_from_root, &mut from_walk)
     }
 
     /// Remove the entry at `path`; a non-empty directory is
@@ -529,10 +559,11 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Fs<D, S> {
                 return Err(FossilError::NotEmpty);
             }
         }
-        if !self.parent_tombstone(&mut walk, parts[parts.len() - 1]) {
+        let mut staged_root = self.root.clone();
+        if !Self::parent_tombstone(&mut staged_root, &mut walk, parts[parts.len() - 1]) {
             return Err(FossilError::NotFound);
         }
-        self.save_chain(&mut walk)
+        self.save_chain(staged_root, &mut walk)
     }
 
     /// Walk `parts` from the root, loading each intermediate directory.
@@ -574,46 +605,44 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Fs<D, S> {
     }
 
     /// Append `entry` to the walk's target parent.
-    fn parent_push(&mut self, walk: &mut Walk, entry: &DirEntry) -> Result<()> {
+    fn parent_push(root: &mut Loaded, walk: &mut Walk, entry: &DirEntry) -> Result<()> {
         match walk.chain.last_mut() {
             Some(parent) => parent.dir.push(entry),
-            None => self.root.dir.push(entry),
+            None => root.dir.push(entry),
         }
     }
 
     /// Tombstone `name` in the walk's target parent.
-    fn parent_tombstone(&mut self, walk: &mut Walk, name: &[u8]) -> bool {
+    fn parent_tombstone(root: &mut Loaded, walk: &mut Walk, name: &[u8]) -> bool {
         match walk.chain.last_mut() {
             Some(parent) => parent.dir.tombstone(name),
-            None => self.root.dir.tombstone(name),
+            None => root.dir.tombstone(name),
         }
     }
 
-    /// Save the target parent and every directory above it, then the root.
-    fn save_chain(&mut self, walk: &mut Walk) -> Result<()> {
-        let Some(last) = walk.chain.len().checked_sub(1) else {
-            self.save_root()?;
-            return Ok(self.store.set_user_root(&self.root.score)?);
-        };
-        save_loaded(&mut self.store, &mut walk.chain[last])?;
-        for index in (0..=last).rev() {
-            let score = walk.chain[index].score;
-            let size = walk.chain[index].size;
-            let entry = DirEntry::dir(walk.names[index].clone(), score, size, self.mtime);
-            if index == 0 {
-                self.root.dir.push(&entry)?;
-                self.save_root()?;
-            } else {
-                walk.chain[index - 1].dir.push(&entry)?;
-                save_loaded(&mut self.store, &mut walk.chain[index - 1])?;
+    /// Save the target parent and every directory above it, then the root,
+    /// committing `staged_root` to `self.root` only after `set_user_root` succeeds.
+    fn save_chain(&mut self, mut staged_root: Loaded, walk: &mut Walk) -> Result<()> {
+        if let Some(last) = walk.chain.len().checked_sub(1) {
+            save_loaded(&mut self.store, &mut walk.chain[last])?;
+            for index in (0..=last).rev() {
+                let score = walk.chain[index].score;
+                let size = walk.chain[index].size;
+                let entry = DirEntry::dir(walk.names[index].clone(), score, size, self.mtime);
+                if index == 0 {
+                    staged_root.dir.push(&entry)?;
+                    save_loaded(&mut self.store, &mut staged_root)?;
+                } else {
+                    walk.chain[index - 1].dir.push(&entry)?;
+                    save_loaded(&mut self.store, &mut walk.chain[index - 1])?;
+                }
             }
+        } else {
+            save_loaded(&mut self.store, &mut staged_root)?;
         }
-        Ok(self.store.set_user_root(&self.root.score)?)
-    }
-
-    /// Save the root directory file.
-    fn save_root(&mut self) -> Result<()> {
-        save_loaded(&mut self.store, &mut self.root)
+        self.store.set_user_root(&staged_root.score)?;
+        self.root = staged_root;
+        Ok(())
     }
 }
 
@@ -728,7 +757,10 @@ fn read_dir<D: BlockDevice, S: TphtStore<WORDS>>(
     score: &Score,
     size: u64,
 ) -> Result<Dir> {
-    if size < DIR_HEADER_SIZE as u64 {
+    if size < DIR_HEADER_SIZE as u64 || *score == ZERO_SCORE {
+        return Err(FossilError::Corrupt("a directory entry's size"));
+    }
+    if discover_root_size(store, cache, score)? != size {
         return Err(FossilError::Corrupt("a directory entry's size"));
     }
     let bytes = read_exact(store, cache, score, size)?;
@@ -768,17 +800,21 @@ fn save_loaded<D: BlockDevice, S: TphtStore<WORDS>>(
     if len == loaded.size && !loaded.dir.header_dirty() && (dirty as u64) >= len {
         return Ok(());
     }
+    let mut cur_score = loaded.score;
+    let mut cur_size = loaded.size;
     if loaded.dir.header_dirty() {
         let size_bytes = len.to_le_bytes();
-        let (score, _) = tree::write(store, &loaded.score, loaded.size, 8, &size_bytes)?;
-        loaded.score = score;
+        let (score, new_size) = tree::write(store, &cur_score, cur_size, 8, &size_bytes)?;
+        cur_score = score;
+        cur_size = new_size;
     }
     let start = dirty.max(DIR_HEADER_SIZE);
     if (start as u64) < len {
         let tail = &loaded.dir.bytes()[start..];
-        let (score, _) = tree::write(store, &loaded.score, loaded.size, start as u64, tail)?;
-        loaded.score = score;
+        let (score, _) = tree::write(store, &cur_score, cur_size, start as u64, tail)?;
+        cur_score = score;
     }
+    loaded.score = cur_score;
     loaded.size = len;
     loaded.dir.mark_saved();
     Ok(())
@@ -810,23 +846,42 @@ fn discover_root_size<D: BlockDevice, S: TphtStore<WORDS>>(
     cache: &mut BlockCache,
     root: &Score,
 ) -> Result<u64> {
+    if *root == ZERO_SCORE {
+        return Err(FossilError::Corrupt("a directory root has no first block"));
+    }
     let mut score = *root;
-    for _ in 0..=tree::MAX_DEPTH {
-        let block = tree::block(store, cache, &score)?;
-        if block.len() >= DIR_HEADER_SIZE && block[..6] == DIR_MAGIC[..] && block[6] == DIR_VERSION
-        {
-            let size = u64::from_le_bytes(block[8..16].try_into().expect("eight bytes"));
-            if size < DIR_HEADER_SIZE as u64 {
-                return Err(FossilError::Corrupt("a directory header's size"));
+    for steps in 0..=tree::MAX_DEPTH {
+        let (kind, block) = tree::block(store, cache, &score)?;
+        match kind {
+            BlockType::Data => {
+                if block.len() < DIR_HEADER_SIZE
+                    || block[..6] != DIR_MAGIC[..]
+                    || block[6] != DIR_VERSION
+                {
+                    return Err(FossilError::Corrupt("directory header"));
+                }
+                let size = u64::from_le_bytes(block[8..16].try_into().expect("eight bytes"));
+                if size < DIR_HEADER_SIZE as u64 {
+                    return Err(FossilError::Corrupt("a directory header's size"));
+                }
+                if tree::depth_for(tree::blocks_for(size)) as usize != steps {
+                    return Err(FossilError::Corrupt("directory size does not match tree depth"));
+                }
+                return Ok(size);
             }
-            return Ok(size);
-        }
-        if block.len() != venti::tag::BLOCK_SIZE {
-            return Err(FossilError::Corrupt("a directory pointer block is not 64 KiB"));
-        }
-        score.copy_from_slice(&block[..32]);
-        if score == ZERO_SCORE {
-            return Err(FossilError::Corrupt("a directory root has no first block"));
+            BlockType::Pointer => {
+                if steps == tree::MAX_DEPTH {
+                    return Err(FossilError::Corrupt("a directory root is deeper than the tree"));
+                }
+                if block.len() != venti::tag::BLOCK_SIZE {
+                    return Err(FossilError::Corrupt("a directory pointer block is not 64 KiB"));
+                }
+                score.copy_from_slice(&block[..32]);
+                if score == ZERO_SCORE {
+                    return Err(FossilError::Corrupt("a directory root has no first block"));
+                }
+            }
+            _ => return Err(FossilError::Corrupt("invalid block type in directory tree")),
         }
     }
     Err(FossilError::Corrupt("a directory root is deeper than the tree"))

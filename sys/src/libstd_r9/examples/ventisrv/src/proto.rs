@@ -378,9 +378,10 @@ pub fn read_message<R: Read>(from: &mut R, max: usize) -> io::Result<Option<Vec<
     Ok(Some(bytes))
 }
 
-/// Write one whole frame.
+/// Write one whole frame and flush the stream.
 pub fn write_message<W: Write>(to: &mut W, bytes: &[u8]) -> io::Result<()> {
-    to.write_all(bytes)
+    to.write_all(bytes)?;
+    to.flush()
 }
 
 #[cfg(test)]
@@ -546,5 +547,28 @@ mod tests {
         let mut stream = Mem::default();
         write_message(&mut stream, &bytes).unwrap();
         assert_eq!(stream.output, bytes);
+    }
+
+    #[test]
+    fn write_message_flushes_buffered_streams() {
+        struct FlushTrack {
+            buf: Vec<u8>,
+            flushes: usize,
+        }
+        impl Write for FlushTrack {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+        let bytes = samples()[0].to_vec().unwrap();
+        let mut sink = FlushTrack { buf: Vec::new(), flushes: 0 };
+        write_message(&mut sink, &bytes).unwrap();
+        assert_eq!(sink.buf, bytes);
+        assert_eq!(sink.flushes, 1, "write_message must flush to avoid stdio/buffered deadlocks");
     }
 }

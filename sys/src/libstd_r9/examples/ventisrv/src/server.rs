@@ -100,11 +100,23 @@ impl<D: BlockDevice> VentiServer<D> {
             };
             if !greeted {
                 if request.kind() != Type::Thello {
+                    self.stats.errors += 1;
                     let reply = rerror(request.tag(), "expected Thello");
                     self.write(stream, &reply)?;
                     break;
                 }
-                greeted = true;
+                match self.handle(&request) {
+                    Some(reply @ Message::Rhello { .. }) => {
+                        greeted = true;
+                        self.write(stream, &reply)?;
+                    }
+                    Some(reply) => {
+                        self.write(stream, &reply)?;
+                        break;
+                    }
+                    None => break,
+                }
+                continue;
             }
             match self.handle(&request) {
                 Some(reply) => self.write(stream, &reply)?,
@@ -125,9 +137,14 @@ impl<D: BlockDevice> VentiServer<D> {
     pub fn handle(&mut self, request: &Message) -> Option<Message> {
         let tag = request.tag();
         Some(match request {
-            Message::Thello { uid, .. } => {
-                self.stats.hellos += 1;
-                Message::Rhello { tag, version: VERSION, uid: *uid }
+            Message::Thello { version, uid, .. } => {
+                if *version != VERSION {
+                    self.stats.errors += 1;
+                    rerror(tag, "unsupported version")
+                } else {
+                    self.stats.hellos += 1;
+                    Message::Rhello { tag, version: VERSION, uid: *uid }
+                }
             }
             Message::Tping { .. } => {
                 self.stats.pings += 1;
@@ -318,6 +335,24 @@ mod tests {
         let (outcome, replies) = talk(&mut server, &[Message::Tping { tag: 7 }]);
         assert!(outcome.is_ok());
         assert_eq!(replies, vec![rerror(7, "expected Thello")]);
+        assert_eq!(server.stats().errors, 1);
+    }
+
+    #[test]
+    fn unsupported_hello_version_is_refused_and_closes_session() {
+        let (mut server, _) = store();
+        let (outcome, replies) = talk(
+            &mut server,
+            &[
+                Message::Thello { tag: 1, version: VERSION + 1, uid: 1 },
+                Message::Tping { tag: 2 },
+            ],
+        );
+        assert!(outcome.is_ok());
+        assert_eq!(replies, vec![rerror(1, "unsupported version")]);
+        assert_eq!(server.stats().hellos, 0);
+        assert_eq!(server.stats().pings, 0);
+        assert_eq!(server.stats().errors, 1);
     }
 
     #[test]

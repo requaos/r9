@@ -524,3 +524,66 @@ fn with_no_compressor_the_plan_is_recorded_and_nothing_moves() {
         assert_eq!(store.entry_of(score).expect("the entry is untouched"), *entry);
     }
 }
+
+#[test]
+fn overflowing_arena_id_never_aliases_arena_zero() {
+    let mut store = open_small();
+    put_block(&mut store, 1);
+    let geometry = *store.geometry();
+    // arena_shift is 8, so (1u64 << 56) << 8 wraps to 0 in checked_shl!
+    let huge_arena = 1u64 << (64 - geometry.arena_shift as u32);
+    assert_eq!(
+        venti::gc::block_of(&geometry, huge_arena, 0),
+        None,
+        "overflowing arena_id must return None instead of aliasing block 0"
+    );
+    assert!(
+        presence(&store, huge_arena).is_err(),
+        "presence on overflowing arena_id must fail instead of scanning arena 0"
+    );
+}
+
+#[test]
+fn mark_abort_with_consolidation_policy_writes_nothing() {
+    let mut dev = MemDevice::new(SMALL_DEVICE);
+    format::format_with_arena_shift(&mut dev, 8).expect("the device formats");
+    let (mut store, _) = VentiStore::open_heap(dev, options()).expect("the store opens");
+    for seed in 1..=3 {
+        put_block(&mut store, seed);
+    }
+    let before = store.into_device().bytes().to_vec();
+    let (mut store, _) = VentiStore::open_heap(MemDevice::from_bytes(&before), options())
+        .expect("the store reopens");
+    store.set_compressor(Box::new(ZstdCodec));
+
+    let missing = [9u8; 32];
+    let err = store
+        .sweep(&[], SweepMode::Apply, Some(ConsolidationPolicy::default()), |_, _| {
+            Err(GcError::MarkIncomplete { score: missing, arena: None })
+        })
+        .expect_err("MarkIncomplete must abort sweep");
+    assert_eq!(err, GcError::MarkIncomplete { score: missing, arena: None });
+    assert_eq!(
+        store.into_device().bytes().to_vec(),
+        before,
+        "MarkIncomplete with consolidation policy must not write a single byte"
+    );
+}
+
+#[test]
+fn sweeping_open_super_block_clears_open_super_before_next_put() {
+    let (mut store, _, _) = open_trim(SMALL_DEVICE);
+    let score = store.put(BlockType::Data, b"small block").expect("stores").score;
+    assert_eq!(store.entry_of(&score).unwrap().block, 0);
+
+    // Sweep everything away, including open super-block 0.
+    let report = store
+        .sweep(&[], SweepMode::Apply, None, |_, _| Ok(Referenced::new()))
+        .expect("sweep runs");
+    assert_eq!(report.purged_blocks, 1);
+
+    // Next put should open a fresh super-block (block 1) instead of appending into trimmed block 0.
+    let next = store.put(BlockType::Data, b"after purge").expect("stores");
+    assert_eq!(store.entry_of(&next.score).unwrap().block, 1);
+    assert_eq!(store.get(&next.score).unwrap(), b"after purge");
+}

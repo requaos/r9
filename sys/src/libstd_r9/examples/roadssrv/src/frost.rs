@@ -115,11 +115,11 @@ impl PublicKeyPackage {
         if verifying_shares.len() != max_participants as usize {
             return Err(FrostError::InvalidThreshold);
         }
-        for &identifier in verifying_shares.keys() {
+        for (&identifier, share) in &verifying_shares {
             if identifier == 0 || identifier > max_participants {
                 return Err(FrostError::InvalidIdentifier);
             }
-            if verifying_shares[&identifier] == EdwardsPoint::identity() {
+            if *share == EdwardsPoint::identity() || !share.is_torsion_free() {
                 return Err(FrostError::InvalidIdentifier);
             }
         }
@@ -229,12 +229,27 @@ impl SigningPackage {
         if message.is_empty() {
             return Err(FrostError::EmptyMessage);
         }
+        if commitments.is_empty() {
+            return Err(FrostError::QuorumNotReached);
+        }
+        if commitments.len() > MAX_PARTICIPANTS as usize {
+            return Err(FrostError::TooManyParticipants);
+        }
+        for commitment in &commitments {
+            if commitment.identifier == 0 {
+                return Err(FrostError::InvalidIdentifier);
+            }
+            if commitment.hiding == EdwardsPoint::identity()
+                || !commitment.hiding.is_torsion_free()
+                || commitment.binding == EdwardsPoint::identity()
+                || !commitment.binding.is_torsion_free()
+            {
+                return Err(FrostError::MalformedCommitment);
+            }
+        }
         commitments.sort_by_key(|commitment| commitment.identifier);
         if commitments.windows(2).any(|pair| pair[0].identifier == pair[1].identifier) {
             return Err(FrostError::DuplicateIdentifier);
-        }
-        if commitments.is_empty() {
-            return Err(FrostError::QuorumNotReached);
         }
         Ok(Self { message: message.to_vec(), commitments })
     }
@@ -276,7 +291,8 @@ impl SigningPackage {
         }
         let msg_len = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
         let msg_end = 12usize.checked_add(msg_len).ok_or(FrostError::MalformedSigningPackage)?;
-        if raw.len() < msg_end + 2 {
+        let count_end = msg_end.checked_add(2).ok_or(FrostError::MalformedSigningPackage)?;
+        if raw.len() < count_end {
             return Err(FrostError::MalformedSigningPackage);
         }
         let message = raw[12..msg_end].to_vec();
@@ -415,6 +431,9 @@ pub fn commit(
     key_package: &KeyPackage,
     randomness: &[u8; 64],
 ) -> Result<(Nonce, NonceCommitment), FrostError> {
+    if key_package.identifier == 0 || key_package.signing_share == Scalar::ZERO {
+        return Err(FrostError::InvalidIdentifier);
+    }
     let mut hiding_input = [0u8; 32];
     hiding_input.copy_from_slice(&randomness[..32]);
     let mut binding_input = [0u8; 32];
@@ -538,6 +557,9 @@ pub fn aggregate(
 
     let binding_factors = binding_factors(&public.verifying_key, package)?;
     let group_commitment = group_commitment(package, &binding_factors);
+    if group_commitment == EdwardsPoint::identity() {
+        return Err(FrostError::InvalidAggregateSignature);
+    }
     let mut z = Scalar::ZERO;
     for share in shares {
         z += share.share;
