@@ -5,7 +5,7 @@ use std::io;
 use r9_draw::display::DrawTransport;
 use r9_draw::{Color, Display, Rectangle};
 
-use crate::presenter::{PresentedFrame, PresenterError, ScenePresenter};
+use crate::presenter::{PresentedFrame, PresenterCapabilities, PresenterError, ScenePresenter};
 use crate::scene::{Scene, ScenePrimitive};
 
 /// The tiny `/dev/draw` surface the CPU presenter needs.
@@ -94,6 +94,11 @@ impl ScenePresenter for SoftwareScenePresenter {
 
     fn uses_gpu(&self) -> bool {
         false
+    }
+
+    // Opaque fills only: shadows become solid rects and colour sprites white.
+    fn capabilities(&self) -> PresenterCapabilities {
+        PresenterCapabilities::NONE
     }
 }
 
