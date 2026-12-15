@@ -9,15 +9,13 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use beacon::{
-    addr_from_net, parse_linkgen, parse_meshscale, parse_selftab, BeaconConfig, BeaconMachine,
+    parse_linkgen, parse_meshscale, parse_selftab, BeaconConfig, BeaconMachine,
     LocalAddr, MeshBeaconV1, Signer, DEFAULT_HOP_LIMIT, IPV4_GROUP,
     IPV6_LINK_LOCAL_GROUP, IPV6_SITE_GROUP, MESH_BEACON_LEN,
 };
-use crypto::cert::MeshCert;
 
 const IFSTATS: [&str; 2] = ["#l0/ifstats", "/net/ether0/ifstats"];
 const SELFTAB: &str = "/net/ipselftab";
@@ -321,19 +319,4 @@ fn mesh_senders() -> Vec<File> {
         }
     }
     out
-}
-
-/// The address of a peer file's endpoint, for the shell's own diagnostics.
-#[allow(dead_code)]
-fn endpoint_text(net: &[u8; 16], family: u8, port: u16) -> String {
-    match addr_from_net(net, family) {
-        Some(ip) => format!("{ip}!{port}"),
-        None => String::new(),
-    }
-}
-
-#[allow(dead_code)]
-fn cert_node(path: &Path) -> Option<[u8; 16]> {
-    let raw = fs::read(path).ok()?;
-    MeshCert::from_bytes(&raw).ok().map(|cert| cert.node_id)
 }

@@ -12,8 +12,6 @@ pub mod snoopy;
 
 use std::io::{BufRead, Write};
 
-use crate::cli::Args;
-
 /// Run one of the IP tools; `None` when the name is not this family's.
 pub fn run(
     tool: &str,
@@ -57,9 +55,4 @@ pub const TOOLS: &[&str] = &[
 /// A helper shared by the tools that want `-l` to list their family.
 pub fn list(args: &[String]) -> bool {
     matches!(args.first().map(String::as_str), Some("-l") | Some("--list"))
-}
-
-#[allow(dead_code)]
-fn _assert_tool_names() {
-    let _ = Args::parse(&[], "");
 }

@@ -12,7 +12,7 @@ pub mod ssh2;
 pub mod telnet;
 pub mod tls;
 
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, Write};
 
 /// Run one of the remote tools; `None` when the name is not this family's.
 pub fn run(
@@ -53,6 +53,3 @@ pub const TOOLS: &[&str] = &[
     "listen", "listen1", "aan", "import", "rx", "rexexec", "telnet", "telnetd", "rlogind", "con",
     "hayes", "xms", "xmr", "at", "drain", "expect", "pass", "tlsclient", "tlssrv", "ssh2",
 ];
-
-#[allow(dead_code)]
-fn _read_bound(_: &mut dyn Read) {}
