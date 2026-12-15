@@ -311,7 +311,7 @@ fn check_p9any_p9sk1_tcp_authsrv() -> R<String> {
     want(cai.cuid == b"norbert" && cai.suid == b"norbert", "client cuid/suid")?;
     want(sai.cuid == b"norbert" && sai.suid == b"norbert", "server cuid/suid")?;
     want(cai.secret.len() == 8 && cai.secret == sai.secret, "matching 8-byte DES secret")?;
-    let cap_str = String::from_utf8(sai.cap).map_err(|e| format!("cap utf8: {e}"))?;
+    let cap_str = String::from_utf8(sai.cap.clone()).map_err(|e| format!("cap utf8: {e}"))?;
     want(cap_str.starts_with("glenda@norbert@"), format!("unexpected cap: {cap_str:?}"))?;
     println!(
         "factotumtest: p9any+p9sk1 over TCP authsrv succeeded; cuid=norbert secret={}B cap_prefix=glenda@norbert@",
