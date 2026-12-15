@@ -3,6 +3,7 @@
 //! `factotum/util.c` (`convAI2M`), and `libauth/auth_proxy.c` (`convM2AI`).
 
 use crate::des::{self, DES_KEY_LEN};
+use crate::keyring::zeroize_bytes;
 
 pub const ANAMELEN: usize = 28;
 pub const AERRLEN: usize = 64;
@@ -114,13 +115,21 @@ impl Ticket {
         chal.copy_from_slice(&buf[1..1 + CHALLEN]);
         let mut tkey = [0u8; DES_KEY_LEN];
         tkey.copy_from_slice(&buf[65..65 + DES_KEY_LEN]);
-        Self {
+        let out = Self {
             num: buf[0],
             chal,
             cuid: read_cstr(&buf[9..9 + ANAMELEN]),
             suid: read_cstr(&buf[37..37 + ANAMELEN]),
             key: tkey,
-        }
+        };
+        zeroize_bytes(&mut buf);
+        out
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.key);
     }
 }
 
@@ -150,10 +159,12 @@ impl Authenticator {
         if let Some(k) = key {
             des::decrypt(k, &mut buf);
         }
+        let num = buf[0];
         let mut chal = [0u8; CHALLEN];
         chal.copy_from_slice(&buf[1..1 + CHALLEN]);
         let id = u32::from_le_bytes([buf[9], buf[10], buf[11], buf[12]]);
-        Self { num: buf[0], chal, id }
+        zeroize_bytes(&mut buf);
+        Self { num, chal, id }
     }
 }
 
@@ -218,6 +229,13 @@ impl AuthInfo {
     }
 }
 
+impl Drop for AuthInfo {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.cap);
+        zeroize_bytes(&mut self.secret);
+    }
+}
+
 /// Plan 9 NVRAM checksum (`libauthsrv/nvcsum.c:6-16`): starts at 9 and adds
 /// every byte modulo 256.
 pub fn nvcsum(bytes: &[u8]) -> u8 {
@@ -264,6 +282,13 @@ impl Nvrsafe {
         }
         let config_end = config_raw.iter().position(|&b| b == 0).unwrap_or(config_raw.len());
         Ok(Self { machkey, authkey, config: config_raw[..config_end].to_vec(), authid, authdom })
+    }
+}
+
+impl Drop for Nvrsafe {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.machkey);
+        zeroize_bytes(&mut self.authkey);
     }
 }
 

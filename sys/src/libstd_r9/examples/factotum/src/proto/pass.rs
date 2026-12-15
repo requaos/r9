@@ -5,7 +5,7 @@ use r9_cmdlib::quote;
 
 use crate::attr::AttrList;
 use crate::env::Env;
-use crate::keyring::{FindKeyResult, Key, KeyQuery};
+use crate::keyring::{FindKeyResult, Key, KeyQuery, zeroize_string};
 use crate::proto::{ProtoKind, ProtoState};
 use crate::rpc::{CoreCtx, FsState, Phase, RpcOutcome};
 
@@ -75,11 +75,14 @@ pub fn read(fss: &mut FsState, out: &mut [u8]) -> RpcOutcome {
         formatted.truncate(end);
     }
     let bytes = formatted.as_bytes();
-    if bytes.len() > out.len() {
-        return RpcOutcome::Toosmall(bytes.len());
+    let len = bytes.len();
+    if len > out.len() {
+        zeroize_string(&mut formatted);
+        return RpcOutcome::Toosmall(len);
     }
-    out[..bytes.len()].copy_from_slice(bytes);
-    RpcOutcome::OkBytes(bytes.len())
+    out[..len].copy_from_slice(bytes);
+    zeroize_string(&mut formatted);
+    RpcOutcome::OkBytes(len)
 }
 
 pub fn write(fss: &mut FsState) -> RpcOutcome {
