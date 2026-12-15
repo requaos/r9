@@ -17,28 +17,30 @@ Baseline: `BASELINE.md` (603c25e1). Pre-existing failures: guitools `tests/wire.
 | contract freeze / A1 contract | merged | 9e25f7f3, e3e0c926 |
 | A8 doc correction | merged | fbe8a8c5 |
 | DesktopRole.settings scaffolding + deps | merged | 27e623b0 |
-| A2+A3 r9-nixcfg schema/emit/wizard | running (has A4/A5 branch for parity) | |
-| A4+A5 host Nix + parity | done, HELD until A2+A3 (parity needs both) | worktree-agent-af65c944 |
+| A2+A3 r9-nixcfg schema/emit/wizard | merged (+ review fix: unknown keys under mkIf, closed services.desktop) | 2a938395, 8fd48109 |
+| A4+A5 host Nix + parity | merged | 94c22465 |
 | A6 generation desktop.cfg | merged | e610b42a |
 | A7 session-safe activation | merged | d7ee81fc |
 | B0 mousex userspace transport | merged | 6b4fb973 |
-| B1 kernel input | running | |
-| B2 kernel presentation | done, HELD: rebase on B1 then owner diff review | worktree-agent-ab86c03a (3b29f7e7) |
+| B1 kernel input | merged (owner-approved) + wheel carry | 186160b9, 508ef5a4 |
+| B2 kernel presentation | merged (owner-approved) | b9c7e4de |
 | C1 theme/geometry | merged (classic now from contract preset) | e274c70b |
 | C2 wallpaper | merged | 8665d06b |
 | C3 effects | merged | d4b90234 |
-| C4 GPUI adapter | running | |
+| C4 GPUI adapter | merged (+ shadow knockout fix) | f284aaa1, b7cb1a03 |
 | C5 config loader | merged | 718311ab |
 | D1 font loader | merged | cfce7ed5 |
 | D2 shell font + ConsoleLayout | merged | ae0aad50 |
 | D3 pointer remapper | merged | c42350a8 |
 | D4 mouse FIFO | merged | 3897a9ed |
-| D5 scroll policy + GPUI | running | |
-| D6 shell selection/editing | running | |
-| E1 desktop integration ph1 (+C5 wiring) | running | |
-| E2 window/wsys ph1 | merged (ScrollStep → contract type) | 65e72506 |
-| E3 live harness prep | running | |
-| E4 independent review | queued after E1 | |
+| D5 scroll policy + GPUI | merged (+ GPUI page/acme wiring fix) | 847a3add, 4c7feac0 |
+| D6 shell selection/editing | merged | b200d6b4 |
+| E1 desktop integration ph1+ph2 | merged | 80f116a0, 704153cc |
+| E2 window/wsys ph1+ph2 | merged | 65e72506, 3fff9e22 |
+| C6 r9-draw composite/damage | merged | a67bacc5 |
+| A8 docs | merged | e4853447 |
+| E3 live harness + mousetrace | merged | 20a41aae, d20f89ea |
+| E4 reviews (config stack; rio/input) | done; all findings fixed | |
 
 ## Discovery facts to honour
 - test-user runs r9-rebuild `--lib` only → put key regression tests in src/ cfg(test) as well.
