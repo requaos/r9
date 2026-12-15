@@ -55,11 +55,29 @@ fn parse_number(text: &str) -> Result<u64, String> {
 }
 
 fn parse_args(raw: &[String]) -> Result<Args, String> {
+    let dom = arg(raw, "-d").unwrap_or("mesh").to_string();
+    if dom.is_empty()
+        || dom == "."
+        || dom == ".."
+        || dom.bytes().any(|b| {
+            b.is_ascii_whitespace() || b.is_ascii_control() || matches!(b, b'/' | b'\'' | b'"')
+        })
+    {
+        return Err(format!("-d {dom:?}: invalid domain"));
+    }
+    let mount_raw = arg(raw, "-m").map(parse_number).transpose()?.unwrap_or(1);
+    let mount_id =
+        u32::try_from(mount_raw).map_err(|_| format!("-m {mount_raw}: mount_id out of range"))?;
+    let port_raw = arg(raw, "-p")
+        .map(parse_number)
+        .transpose()?
+        .unwrap_or(u64::from(DISCOVERY_PORT));
+    let port = u16::try_from(port_raw).map_err(|_| format!("-p {port_raw}: port out of range"))?;
     Ok(Args {
-        dom: arg(raw, "-d").unwrap_or("mesh").to_string(),
-        mount_id: arg(raw, "-m").map(parse_number).transpose()?.unwrap_or(1) as u32,
+        dom,
+        mount_id,
         groups: arg(raw, "-g").map(parse_number).transpose()?.unwrap_or(0),
-        port: arg(raw, "-p").map(parse_number).transpose()?.unwrap_or(u64::from(DISCOVERY_PORT)) as u16,
+        port,
         rpc: arg(raw, "-f").unwrap_or(RPC).to_string(),
     })
 }
@@ -131,13 +149,8 @@ fn run() -> Result<(), String> {
 }
 
 fn read_ctl(path: &str) -> String {
-    let Ok(mut file) = File::open(path) else {
-        eprintln!("discover: {path}: open failed");
-        return String::new();
-    };
-    let mut buf = [0u8; 4096];
-    match file.read(&mut buf) {
-        Ok(n) => String::from_utf8_lossy(&buf[..n]).into_owned(),
+    match fs::read_to_string(path) {
+        Ok(text) => text,
         Err(e) => {
             eprintln!("discover: {path}: {e}");
             String::new()
@@ -216,6 +229,15 @@ struct Shell {
     verifier: FactotumVerifier,
     channels: BTreeMap<PeerKey, File>,
     grants: BTreeMap<PeerKey, [u8; 32]>,
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        for grant in self.grants.values_mut() {
+            grant.fill(0);
+            core::hint::black_box(&*grant);
+        }
+    }
 }
 
 impl Shell {
@@ -332,9 +354,9 @@ impl Shell {
                     relay(&wire);
                 }
                 Action::CloseChannel { node_id } => {
-                    let key = self.channels.keys().find(|k| k.node_id == node_id).cloned();
-                    if let Some(key) = key {
-                        self.channels.remove(&key);
+                    let before = self.channels.len();
+                    self.channels.retain(|k, _| k.node_id != node_id);
+                    if self.channels.len() < before {
                         println!("discover: closed channel node={}", hex16(&node_id));
                     }
                 }
@@ -342,6 +364,7 @@ impl Shell {
                     for (key, grant) in self.grants.iter_mut() {
                         if key.node_id == node_id {
                             grant.fill(0);
+                            core::hint::black_box(&*grant);
                         }
                     }
                     self.grants.retain(|key, _| key.node_id != node_id);
@@ -416,17 +439,21 @@ fn decode_reply(reply: &[u8]) -> Result<Msg, String> {
     }
     if reply.len() >= 11 && reply.get(4) == Some(&RREAD) {
         let tag = u16::from_le_bytes([reply[5], reply[6]]);
-        let count = u32::from_le_bytes(reply[7..11].try_into().expect("four bytes")) as usize;
-        if reply.len() >= 11 + count {
-            return Ok(Msg::Rread { tag, data: reply[11..11 + count].to_vec() });
+        let count = u32::from_le_bytes([reply[7], reply[8], reply[9], reply[10]]) as usize;
+        if let Some(end) = 11usize.checked_add(count)
+            && end <= reply.len()
+        {
+            return Ok(Msg::Rread { tag, data: reply[11..end].to_vec() });
         }
     }
     if reply.len() >= 13 && reply.get(4) == Some(&RVERSION) {
         let tag = u16::from_le_bytes([reply[5], reply[6]]);
-        let msize = u32::from_le_bytes(reply[7..11].try_into().expect("four bytes"));
+        let msize = u32::from_le_bytes([reply[7], reply[8], reply[9], reply[10]]);
         let len = u16::from_le_bytes([reply[11], reply[12]]) as usize;
-        if reply.len() >= 13 + len {
-            return Ok(Msg::Rversion { tag, msize, version: reply[13..13 + len].to_vec() });
+        if let Some(end) = 13usize.checked_add(len)
+            && end <= reply.len()
+        {
+            return Ok(Msg::Rversion { tag, msize, version: reply[13..end].to_vec() });
         }
     }
     Err(format!("9p decode: {} bytes {:02x?}", reply.len(), &reply[..reply.len().min(16)]))
@@ -493,12 +520,17 @@ fn noise_client(rpc_path: &str, dom: &str, node_hex: &str, data: &mut File) -> R
         return Err(format!("noise: Message 2 was refused: {}", String::from_utf8_lossy(&ok)));
     }
     rpc.write_all(b"read").map_err(|e| format!("noise read cmd: {e}"))?;
-    let done = read_reply(&mut rpc, 3 + 5 + 80)?;
+    let mut done = read_reply(&mut rpc, 3 + 5 + 80)?;
     if !done.starts_with(b"ok done ") || done.len() != 3 + 5 + 80 {
-        return Err(format!("noise: done was refused: {}", String::from_utf8_lossy(&done)));
+        let msg = format!("noise: done was refused: {}", String::from_utf8_lossy(&done));
+        done.fill(0);
+        core::hint::black_box(&done);
+        return Err(msg);
     }
     let mut cap = [0u8; 32];
     cap.copy_from_slice(&done[8 + 32..8 + 64]);
+    done.fill(0);
+    core::hint::black_box(&done);
     Ok(cap)
 }
 
@@ -742,5 +774,19 @@ mod tests {
         let Msg::Rread { data, .. } = msg else { panic!("not an Rread") };
         assert_eq!(data.len(), 112);
         assert_eq!(data[111], 111);
+
+        // Oversized count = u32::MAX must return Err, never overflow 11 + count.
+        let mut overflow = Vec::new();
+        overflow.extend_from_slice(&11u32.to_le_bytes());
+        overflow.push(RREAD);
+        overflow.extend_from_slice(&3u16.to_le_bytes());
+        overflow.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_reply(&overflow).is_err());
+
+        // CLI rejects path traversal / whitespace in domain and out-of-range ports.
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(parse_args(&s(&["-d", "../evil"])).is_err());
+        assert!(parse_args(&s(&["-d", "lab role=admin"])).is_err());
+        assert!(parse_args(&s(&["-p", "70000"])).is_err());
     }
 }
