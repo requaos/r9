@@ -1,13 +1,9 @@
-//! fs — the path layer over Venti (STOR-11, STOR-12).
+//! Fossil path operations over Venti.
 //!
-//! `Fs` owns the store, the block cache and the root directory file.  Paths
-//! are bytes and split on `/`; empty components are skipped as Plan 9 does
-//! for `//`.  Every directory write appends a record to the parent and
-//! rewrites the parent's tree, then walks the changed score up to the root,
-//! whose score the store keeps in `user_root`.  A rename appends the new
-//! record to the target before it tombstones the source; a remove tombstones
-//! and refuses a non-empty directory; a directory compacts itself when its
-//! garbage passes half its bytes.
+//! Paths are byte strings split on `/`, ignoring empty components. Changes
+//! propagate through parent directory scores to Venti's `user_root`. Rename
+//! saves the destination before tombstoning the source, so an interruption
+//! between saves leaves both names reachable.
 
 use alloc::vec::Vec;
 
@@ -43,7 +39,6 @@ pub struct FsOptions {
 }
 
 impl FsOptions {
-    /// The options with `budget_bytes` and `cache_bytes`.
     pub const fn new(budget_bytes: u64, cache_bytes: usize) -> FsOptions {
         FsOptions { budget_bytes, cache_bytes }
     }
@@ -106,8 +101,7 @@ impl<D: BlockDevice> Fs<D, BoxedStore<WORDS>> {
         Fs::from_store(store, options)
     }
 
-    /// Open a formatted filesystem with the store, the index and the block
-    /// cache sized by one `plan` (STOR-10); the plan's store size must match.
+    /// Use one sizing plan for the index and cache. It must match the device geometry.
     pub fn open_with(dev: D, plan: SizingPlan) -> Result<Fs<D, BoxedStore<WORDS>>> {
         let cache_bytes = usize::try_from(plan.cache_bytes).map_err(|_| FossilError::TooLarge)?;
         let options = FsOptions::new(plan.budget_bytes, cache_bytes);
@@ -157,7 +151,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Fs<D, S> {
     /// and every retained snapshot's root, deduplicated, live first.
     ///
     /// A corrupt table is refused: a set that silently lost a snapshot's
-    /// root would let GC free blocks a snapshot still names (T-13-11).
+    /// root would let GC free blocks a snapshot still names.
     pub fn surviving_roots(&self) -> Result<Vec<Score>> {
         let mut roots = Vec::new();
         roots.push(self.root.score);
@@ -203,9 +197,8 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Fs<D, S> {
         self.mtime = mtime;
     }
 
-    /// Attach a verified `R9RBAC01` policy; without one the ordinary
-    /// methods and the `_as` entry points are unrestricted, preserving
-    /// every existing caller.
+    /// Attach a verified `R9RBAC01` policy for the principal-aware `_as`
+    /// methods. Ordinary path operations do not consult the policy.
     pub fn attach_rbac(&mut self, policy: CompiledPolicy) {
         self.rbac = Some(RbacEnforcer::new(policy));
     }
@@ -215,7 +208,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Fs<D, S> {
         self.rbac = Some(enforcer);
     }
 
-    /// Detach the policy. Open handles are not consulted again.
+    /// Stop policy revalidation. Open handles still enforce their requested masks.
     pub fn detach_rbac(&mut self) {
         self.rbac = None;
     }

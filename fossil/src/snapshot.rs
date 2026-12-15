@@ -1,4 +1,4 @@
-//! snapshot — the snapshot table (D-18, STOR-05).
+//! Snapshot table encoding and retention.
 //!
 //! A snapshot is one row naming the live root's score at a commit: its name,
 //! its epoch, the compression level the commit asked for and the root.  The
@@ -7,8 +7,7 @@
 //! per commit so a dropped row leaves in the same write.  As `Meta` the table
 //! is a leaf to GC and never mistaken for a directory.
 //!
-//! Every row is bounds-checked before a slice: a malformed `rec_len` or
-//! `name_len` is `CorruptSnapshot(index)`, never a misread (T-13-10).
+//! Invalid record or name lengths report `CorruptSnapshot(index)`.
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -216,7 +215,7 @@ impl Retention {
 }
 
 impl Default for Retention {
-    /// The Plan 9 `fossil` defaults: seven days and four weeks (D-17).
+    /// Keep seven daily and four weekly buckets by default.
     fn default() -> Retention {
         Retention { sons: 7, fathers: 4 }
     }
@@ -233,10 +232,9 @@ pub struct RetentionPlan {
 
 /// Plan retention over `rows` (oldest first) under `retention`.
 ///
-/// The windows end at the newest epoch in the table; a row is kept when it is
-/// the newest in its bucket for either tier.  The last row — the commit that
-/// just happened — is always kept, whatever its epoch.  A pure function: no
-/// clock is read and two calls with the same inputs are equal (D-17).
+/// Windows end at the newest recorded epoch, independent of wall time.
+/// Keep the newest row in each daily or weekly bucket and always retain
+/// the last commit, even if its timestamp went backwards.
 pub fn plan_retention(rows: &[Snapshot], retention: Retention) -> RetentionPlan {
     let mut plan = RetentionPlan::default();
     let Some(newest_epoch) = rows.iter().map(|row| row.epoch).max() else {

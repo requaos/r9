@@ -1,9 +1,7 @@
-//! blockdev — the store's one device edge (D-13).
+//! Byte-addressed storage for Venti.
 //!
-//! Every byte the store reads or writes crosses this trait: `read_at`,
-//! `write_at` and `flush` over `u64` byte offsets and a `u64` size.  The core
-//! never reaches the host's file system; the guest later supplies a `#S`-backed device and
-//! the host tests supply the two alloc-only devices below.
+//! [`BlockDevice`] uses `u64` byte offsets and sizes independently of the
+//! host's address space and filesystem.
 //!
 //! `SparseDevice` reports an arbitrary `u64` size and materialises only the
 //! 4 KiB pages that were written, so the 300 TiB geometry is host-testable
@@ -30,7 +28,7 @@ pub trait BlockDevice {
     /// Ask the device to discard `len` bytes at `offset`; the region need not
     /// read as zeros afterwards (NVMe Dataset Management / TRIM).  A device
     /// without DISCARD answers [`DevError::Unsupported`], which a sweep
-    /// reports rather than treating as a failure (13-06).
+    /// reports rather than treating as a failure.
     fn trim(&mut self, _offset: u64, _len: u64) -> Result<(), DevError> {
         Err(DevError::Unsupported)
     }

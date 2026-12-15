@@ -1,10 +1,4 @@
-//! Host-side pins for HMAC-SHA256 (CRYP-01, RFC 4231).
-//!
-//! The expected values are copied from the RFC text at rfc-editor.org —
-//! section 4.2 to 4.8, test cases 1 to 7 — and never re-derived from the
-//! implementation under test (03-RESEARCH.md Pitfall 10).  This file imports
-//! only `crypto`'s own API, never an upstream crate, so the pin proves the
-//! wrapper (D-18).
+//! HMAC-SHA256 known-answer vectors from RFC 4231 §§4.2–4.8.
 
 use crypto::kdf::*;
 

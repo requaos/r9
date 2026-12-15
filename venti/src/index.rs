@@ -1,23 +1,14 @@
-//! index — the store's score index: a chained TPHT behind a Feistel head
-//! (D-11, STOR-02).
+//! Score index backed by a chained TPHT with Feistel head selection.
 //!
-//! A 32-byte score cannot be a TPHT key (its chain key is one `u64`), and a
-//! 64-bit fold is not unique at the target size: 300 TiB at 64 KiB is
-//! 4,955,731,456 blocks, where the birthday expectation of a 64-bit
-//! collision is already ~0.7.  So the first fold only chooses the head block
-//! and the second fold is the chain key; the value carries all four score
-//! words and the entry offset, and every candidate match compares all 32
-//! score bytes.  A collision on both folds (a 128-bit hint, expected only
-//! past ~2^64 blocks) is [`IndexError::HintCollision`], never a conflation.
+//! A 300 TiB store has roughly five billion super-blocks, enough for a
+//! significant chance of a 64-bit collision. The first score word selects
+//! a head; the second is the `u64` chain key. Each value stores the full
+//! score alongside the tag offset so a match can be checked byte for byte.
+//! Different scores sharing a head and chain key cause [`IndexError::HintCollision`].
 //!
-//! **The sizing is named, not discovered.**  The head floor is 16 MiB of
-//! two-byte chain heads — 8,388,608 heads, where the guide's "16M" counts
-//! one-byte heads — and the entry pool is what the caller's budget leaves.
-//! The arithmetic is in [`plan_index`] and its [`IndexPlan::rule`], so the
-//! mount line can print what set each size.  An in-memory index cannot cover
-//! a 300 TiB store (a 32-byte score per entry is ~200 GB at 5.0 billion
-//! blocks); a full pool is [`IndexError::IndexFull`], a named limit, and a
-//! disk-backed index is a later plan's work (STOR-10's seed).
+//! [`plan_index`] budgets at least 16 MiB for two-byte heads and spends
+//! the remainder on the entry pool. The in-memory index can fill before
+//! the device does; insertion then returns [`IndexError::IndexFull`].
 
 use alloc::format;
 use alloc::string::String;
@@ -85,8 +76,7 @@ pub enum IndexError {
         /// The budget offered.
         budget: u64,
     },
-    /// Two different scores share both 64-bit folds; the second is refused
-    /// rather than conflating two blocks.
+    /// Different scores select the same head and chain key.
     HintCollision,
     /// The head slot count is zero, not a power of two, or above `1 << 32`.
     BadSlots,
@@ -200,7 +190,7 @@ impl<S: TphtStore<WORDS>> VentiTphtIndex<S> {
     /// Index `score` at `entry_offset`.
     ///
     /// A score already present reports [`Insert::AlreadyPresent`] with the
-    /// existing entry offset; a different score sharing both folds is
+    /// existing entry offset; a different score sharing the head and chain key is
     /// [`IndexError::HintCollision`] and the first entry is untouched.
     pub fn insert(&self, score: &Score, entry_offset: u64) -> Result<Insert, IndexError> {
         let block = feistel::split(head_fold(score), self.index_bits).0;
@@ -211,14 +201,10 @@ impl<S: TphtStore<WORDS>> VentiTphtIndex<S> {
         match self.chained.insert(block, key, value) {
             Ok(()) => Ok(Insert::Inserted),
             Err(TphtError::Exists) => match self.chained.lookup(block, key) {
-                // The chain key is the second fold, so equality of all four
-                // words is equality of the whole score: this is the same
-                // block, not a collision.
                 Some(stored) if same_score(&stored, &words) => {
                     Ok(Insert::AlreadyPresent(stored[4]))
                 }
-                // Both folds collided and the full scores differ: refuse,
-                // never overwrite the first block's entry.
+                // Preserve the existing entry if identity cannot be confirmed.
                 Some(_) | None => Err(IndexError::HintCollision),
             },
             Err(other) => Err(map_tpht(other)),
@@ -265,8 +251,7 @@ fn map_tpht(error: TphtError) -> IndexError {
     }
 }
 
-/// The host and userland index over the heap-backed store (D-11).  The name
-/// stays inside this gated module: the core path names only `TphtStore`.
+/// Heap-backed index for host and userland callers.
 #[cfg(feature = "heap")]
 pub mod heap {
     use ds::tpht::store::BoxedStore;
@@ -276,7 +261,7 @@ pub mod heap {
     /// The index over `BoxedStore`: what host tests and userland build.
     pub type HeapIndex = VentiTphtIndex<BoxedStore<WORDS>>;
 
-    /// Build a heap-background index of `slots` heads and `banks` banks.
+    /// Build a heap-backed index of `slots` heads and `banks` banks.
     pub fn heap_index(slots: usize, banks: usize) -> Result<HeapIndex, IndexError> {
         HeapIndex::new(slots, banks)
     }

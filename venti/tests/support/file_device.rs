@@ -1,4 +1,4 @@
-//! A std-only sparse file `BlockDevice` for the host scale test (D-29).
+//! A sparse file `BlockDevice` for the host scale test.
 //!
 //! Test code, not the crate: the engine's core never sees `std::fs`.  The
 //! file is created with `create_new`, truncated to its full size (a sparse

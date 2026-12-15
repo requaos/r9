@@ -1,5 +1,5 @@
 //! Host pins for the Ed25519 `MeshCert` and the signed CRL envelope
-//! (DIST-14, `docs/meshcerts_roaringbitmap_crl_integration.md` §§1–2).
+//! (`docs/meshcerts_roaringbitmap_crl_integration.md` §§1–2).
 
 use crypto::cert::{
     CertError, CertFlags, CrlChecker, DalekEd25519, Ed25519Signer, MESH_CERT_LEN, MESH_CERT_VERSION,

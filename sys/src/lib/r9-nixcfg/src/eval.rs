@@ -25,7 +25,7 @@ use crate::value::{
 };
 
 pub const MAX_EVAL_DEPTH: usize = 128;
-/// The normative plan's `16_384` thunk-evaluation ceiling.
+/// Default step budget shared by expression evaluation and thunk forcing.
 pub const MAX_EVAL_STEPS: usize = 16_384;
 
 #[derive(Clone, Debug)]
@@ -1577,10 +1577,7 @@ fn eval_attr_key(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Scope-aware free-variable collection for dependency-ordered let/rec binding
-// resolution.
-// ---------------------------------------------------------------------------
+// Only free references establish dependencies between let/rec bindings.
 
 fn collect_referenced(
     expr: &Expr,
@@ -1834,9 +1831,7 @@ fn collect_param_defaults_referenced(
     }
 }
 
-// ---------------------------------------------------------------------------
 // Builtin and lib environment
-// ---------------------------------------------------------------------------
 
 fn lib_span() -> SourceSpan {
     SourceSpan::synthetic("<lib>")

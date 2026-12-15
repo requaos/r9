@@ -125,7 +125,7 @@ impl BlockDevice for RecordingDevice {
 }
 
 /// A compressor that records every level it is asked for and stores the
-/// plaintext unchanged, so the store takes D-22's fallback.
+/// plaintext unchanged, triggering the store's uncompressed fallback.
 pub struct RecordingCompressor {
     /// Every requested level, in call order.
     pub levels: Rc<RefCell<Vec<CompressLevel>>>,

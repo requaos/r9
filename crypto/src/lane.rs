@@ -1,5 +1,4 @@
-//! lane — the December 2026 RFC's per-lane key hierarchy and anti-replay
-//! window (DIST-13, RFC §3.3 and §4.4).
+//! Per-lane key hierarchy and anti-replay window (RFC §§3.3, 4.4).
 //!
 //! Every connection derives three independent lanes per direction — Control
 //! (0), Metadata (1) and BulkPage (2) — from one HKDF-Extract of the
@@ -11,14 +10,11 @@
 //! purpose (1B) || lane (1B) || generation_le (4B)
 //! ```
 //!
-//! Purpose 1 is the cipher key, 2 the MAC key and 3 the nonce prefix (its
-//! first four bytes; the remaining 28 are scrubbed).  No two
-//! `(direction, lane, generation, purpose)` tuples share an `info`, so
-//! sequence counters may all start at zero without a nonce collision.
+//! Purpose 1 gives the cipher key, 2 the MAC key and 3 the nonce prefix
+//! (first four bytes). Distinct `info` values separate keys so each lane
+//! can start its sequence counter at zero.
 //!
-//! The key bytes stay inside this crate: [`LaneKeys`] wraps a
-//! [`DirectionKeys`] and exposes MAC and keystream operations, never the
-//! bytes.  `port` holds the opaque value (T-04-03).
+//! [`LaneKeys`] wraps [`DirectionKeys`] without exposing key bytes.
 //!
 //! [`ReplayWindow`] is the 64-packet bitmap the RFC chooses for datagram
 //! lanes: `check` is read-only and runs before the Payload MAC; `commit` runs

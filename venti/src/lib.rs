@@ -1,17 +1,14 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
-//! venti — the content-addressed block store (STOR-01 to STOR-08).
+//! Venti, a content-addressed block store for `no_std` with `alloc`.
 //!
-//! The score is BLAKE3 over the uncompressed plaintext ([`score::score_of`]);
-//! the tag record is 64 bytes with 64-bit fields ([`tag::TagEntry`]); the
-//! on-disk geometry is a 4 KiB header, one 1 KiB tag slab per 64 KiB data
-//! super-block and an arena of super-blocks ([`format::Geometry`]); and the
-//! index's 64-bit fold is only a hint ([`index::VentiTphtIndex`]).
+//! [`score::score_of`] hashes the plaintext so compression cannot change
+//! a block's address. [`index::VentiTphtIndex`] uses 64-bit hints to find
+//! candidates and compares full scores before accepting a match.
 //!
-//! `no_std + alloc`, forbid-held, and the dependencies are `crypto`, `ds`
-//! and the owner's pinned Zstd codec (`structured-zstd`, D-20), which stays
-//! behind the `compress::Compressor` trait.
+//! [`format::Geometry`] assigns one 1 KiB slab of [`tag::TagEntry`] records
+//! to each 64 KiB data super-block.
 
 extern crate alloc;
 

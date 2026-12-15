@@ -347,7 +347,7 @@ impl Display<FsDrawTransport> {
             inner.flush_pending()?;
             inner.transport.flush()?;
         }
-        // Re-read client ctl to atomically learn the attached named image's exact rect/clipr.
+        // Prefer the attached image's clip rectangle over the window bounds.
         let (win_rect, win_clipr, channel) = if let Some(cid) = client_id
             && let Ok(mut ctl_file) = File::open(format!("/dev/draw/{cid}/ctl"))
             && let Ok(win_ctl) = read_ctl(&mut ctl_file)

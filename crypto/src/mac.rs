@@ -1,23 +1,9 @@
-//! mac — keyed BLAKE3, the one message-authentication code in r9 (CRYP-03,
-//! D-05, D-07).
+//! BLAKE3 hashing and message authentication.
 //!
-//! Keyed BLAKE3 is the only MAC in r9: it authenticates wire packets, seals
-//! pages and computes capability tags.  Poly1305 is not implemented, and no
-//! HMAC construction is built over BLAKE3: the "HMAC-BLAKE3" wording in the
-//! RFC (§5 and §5.x, the `StatelessCap` tag) means this keyed mode with the
-//! output truncated (D-07).  HMAC exists in `crypto/` only over SHA-256, as
-//! the PRF under HKDF (`crypto::kdf`).
+//! Packets, pages and capabilities use BLAKE3's native keyed mode. The RFC's
+//! “HMAC-BLAKE3” capability tag is a truncated keyed hash, not HMAC.
 //!
-//! Tree mode needs no separate function: BLAKE3 hashes any input over 1024
-//! bytes as a tree, so `blake3_hash`, `blake3_keyed` and [`Blake3`] cover
-//! the tree mode and the keyed tree mode by construction.  The pins are the
-//! 35 cases of the official `test_vectors.json`, whose inputs run to 102,400
-//! bytes, in `crypto/tests/blake3_vectors.rs`.
-//!
-//! A capability tag may be shorter than the 32-byte output: [`verify_keyed`]
-//! accepts any tag length from 1 to 32 bytes and compares it in constant
-//! time, so the 128-bit `mac_tag` of the RFC's `StatelessCap` (§5.2) verifies
-//! without a second primitive.
+//! Both one-shot and incremental hashing use tree mode above 1024 bytes.
 
 use blake3::Hasher;
 
@@ -29,15 +15,10 @@ pub const BLAKE3_KEY_LEN: usize = 32;
 
 /// The one-shot unkeyed BLAKE3 hash of `msg`, 32-byte output.
 pub fn blake3_hash(msg: &[u8]) -> [u8; BLAKE3_OUT_LEN] {
-    // A thin wrapper (03-RESEARCH.md Pattern 1): the upstream hash type
-    // never appears in this signature (D-18).
     *blake3::hash(msg).as_bytes()
 }
 
 /// The one-shot keyed BLAKE3 hash of `msg` under `key`, 32-byte output.
-///
-/// This is the MAC over wire packets, pages and capability tags (D-05); the
-/// RFC's "HMAC-BLAKE3" is this function with the output truncated (D-07).
 pub fn blake3_keyed(key: &[u8; BLAKE3_KEY_LEN], msg: &[u8]) -> [u8; BLAKE3_OUT_LEN] {
     *blake3::keyed_hash(key, msg).as_bytes()
 }
@@ -73,14 +54,10 @@ impl Blake3 {
 
 /// Verify a keyed BLAKE3 tag over `msg` under `key`.
 ///
-/// `tag` must be between 1 and 32 bytes: a shorter tag is the truncated
-/// output of the same keyed hash (D-07), so the 8-byte capability tag
-/// verifies here.  The comparison is constant-time and has no early exit;
-/// `Err(Error::BadTagLength)` reports a length outside 1..=32 and
-/// `Err(Error::TagMismatch)` a tag that does not match.
+/// Compare the supplied prefix in constant time for a given tag length.
+/// Lengths outside 1..=32 return `BadTagLength`. Callers enforce the protocol
+/// length, such as 16 bytes for [`crate::session::cap_verify`].
 pub fn verify_keyed(key: &[u8; BLAKE3_KEY_LEN], msg: &[u8], tag: &[u8]) -> crate::Result<()> {
-    // A tag the MAC does not produce is a length error, decided before any
-    // bytes are compared (T-03-13).
     if tag.is_empty() || tag.len() > BLAKE3_OUT_LEN {
         return Err(crate::Error::BadTagLength);
     }
@@ -88,9 +65,7 @@ pub fn verify_keyed(key: &[u8; BLAKE3_KEY_LEN], msg: &[u8], tag: &[u8]) -> crate
     let computed = blake3::keyed_hash(key, msg);
 
     if tag.len() == BLAKE3_OUT_LEN {
-        // `blake3::Hash`'s equality is constant-time
-        // (`constant_time_eq_32`), so the full tag needs no hand-written
-        // fold and there is no slice `==` on this path (T-03-13).
+        // `blake3::Hash` equality is constant-time, unlike slice equality.
         let expected = blake3::Hash::from_bytes(
             tag.try_into()
                 .expect("tag length is exactly BLAKE3_OUT_LEN on this path"),
@@ -98,9 +73,7 @@ pub fn verify_keyed(key: &[u8; BLAKE3_KEY_LEN], msg: &[u8], tag: &[u8]) -> crate
         return if computed == expected { Ok(()) } else { Err(crate::Error::TagMismatch) };
     }
 
-    // Truncated tag: fold the XOR of every compared byte into one
-    // accumulator with no early exit, and test the accumulator once at the
-    // end (T-03-13).  `acc` is zero exactly when every byte matched.
+    // Compare the entire prefix without exiting on the first mismatch.
     let mut acc = 0u8;
     for (computed_byte, tag_byte) in computed.as_bytes().iter().zip(tag) {
         acc |= computed_byte ^ tag_byte;

@@ -1,7 +1,4 @@
-//! STOR-10: one `SizingPlan` sizes the index, the cache and GC's presence
-//! from the store and an explicit budget (D-27, D-28).  Two store sizes are
-//! read, the parts re-sum against the budget, a budget below the head floor
-//! is `NoMemory`, and the mount report names each size and its rule.
+//! Sizing across store geometries, minimum budgets and mount reports.
 
 use std::vec::Vec;
 

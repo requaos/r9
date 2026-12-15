@@ -1,15 +1,11 @@
-//! format — the on-disk geometry: a 4 KiB header, 64 KiB of zero padding,
-//! one 1 KiB tag slab per 64 KiB data super-block and the arena (D-12).
+//! Disk layout: a 4 KiB header and 60 KiB of zero padding, followed by
+//! the tag region (one 1 KiB slab per 64 KiB super-block) and the data.
 //!
-//! The header is BLAKE3-checksummed over its whole 4 KiB with the checksum
-//! field zeroed, so a stale or hostile image is refused as `BadHeader`
-//! rather than trusted (T-13-01).  The geometry makes a block's arena and
-//! arena-local index a shift and a mask, not a table: that is the shape GC's
-//! per-arena sets need at 300 TiB.
+//! The BLAKE3 checksum covers the 4 KiB header with its checksum field
+//! zeroed. A shift and mask split a global block number into the arena
+//! and local index used by GC's per-arena sets.
 //!
-//! Two named-root slots hang in the header: Fossil's filesystem root
-//! (13-03) and the snapshot table (13-04).  The engine does not interpret
-//! them, which is why they land now rather than as a format change later.
+//! Venti treats Fossil's filesystem and snapshot table roots as opaque scores.
 
 use crypto::mac::blake3_hash;
 
@@ -183,9 +179,9 @@ pub struct Header {
     pub geometry: Geometry,
     /// The first super-block that has not been opened.
     pub next_block: u64,
-    /// Fossil's filesystem root (13-03).
+    /// Fossil's filesystem root.
     pub user_root: Option<[u8; 32]>,
-    /// The snapshot table's root (13-04).
+    /// The snapshot table's root.
     pub aux_root: Option<[u8; 32]>,
     /// BLAKE3 over the 4 KiB header with this field zeroed.
     pub checksum: [u8; 32],
@@ -300,7 +296,6 @@ pub fn format<D: BlockDevice>(dev: &mut D) -> Result<Geometry, VentiError> {
 /// The tag region is not zeroed here — a 300 TiB image would need 4.9 GB of
 /// slab pages — so every new super-block zeroes its own 1 KiB slab before
 /// its first tag, and replay below `next_block` can never read a stale tag.
-/// A shift other than the default is the tests' small-arena knob (D-24).
 pub fn format_with_arena_shift<D: BlockDevice>(
     dev: &mut D,
     arena_shift: u8,

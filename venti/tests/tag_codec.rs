@@ -1,5 +1,4 @@
-//! STOR-08: the 64-byte tag record and the address arithmetic round-trip
-//! past 32 bits.  The test crate has std; the library does not.
+//! Tag record round trips and address arithmetic beyond 32 bits.
 
 use core::mem::{offset_of, size_of};
 

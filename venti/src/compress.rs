@@ -1,32 +1,24 @@
-//! compress — the compressor seam, the Zstd codec and the consolidation
-//! policy (D-20, D-21, D-22).
+//! Block compression and arena consolidation policy.
 //!
-//! The seam is 13-02's: a tag names the algorithm and the original size, so
-//! the codec is replaceable without a format change.  D-20 pins the codec to
-//! `structured-zstd` 0.4.4 (pure Rust, `no_std`, `kernel-scalar`); it
-//! allocates its own window and entropy state internally, so the one
-//! allocation the seam cannot hide is the codec's, not the store's.  The
-//! store's compression scratch stays one block, and decompression writes
-//! into a buffer sized exactly from the validated `original_size` (T-13-13).
+//! Each tag identifies the codec and the original size. The store provides
+//! one block of compression scratch and sizes the decompression buffer from
+//! the validated `original_size`. Codec-internal allocations are separate.
 //!
-//! D-22 is exact: if the codec's output is not smaller than the plaintext
-//! (`compressed_size >= original_size`), the store writes the plaintext and
-//! tags `COMPRESS_NONE`.  The score is BLAKE3 over the plaintext, computed
-//! before compression, so it cannot move with the codec (D-09).
+//! The store uses `COMPRESS_NONE` unless compression saves space. Scores
+//! cover plaintext, so changing the encoding preserves all references.
 
 use alloc::vec::Vec;
 
 use crate::tag::{BLOCK_SIZE, CompressionAlgo};
 
-/// How hard to compress.  The exact mapping is the codec's; `Nine` is the
-/// floor of the 9-15 consolidation band (D-21).
+/// Compression effort requested from the codec.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompressLevel {
     /// The cheapest level, reserved for callers that ask for it.
     One,
-    /// The ingest level: every `put` asks for it (D-21).
+    /// Default ingest level for `put`.
     Three,
-    /// The consolidation level: the 9-15 band's floor, never in flight.
+    /// Default consolidation level.
     Nine,
 }
 
@@ -44,7 +36,7 @@ impl CompressLevel {
 /// Why a compressor refused a block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompressError {
-    /// The codec's output is not smaller than the plaintext; D-22 stores raw.
+    /// The codec's output is not smaller than the plaintext.
     NotSmaller,
     /// The destination buffer cannot hold the codec's output.
     BufferTooSmall,
@@ -54,17 +46,14 @@ pub enum CompressError {
     Unsupported,
 }
 
-/// One codec: compress into a caller-provided buffer, decompress into an
-/// exactly-sized one.  No scratch allocation beyond the codec's own internal
-/// window: the store never hands the codec memory it then resizes.
+/// A codec that writes into caller-provided buffers.
 pub trait Compressor {
     /// The algorithm this codec writes into a tag.
     fn algo(&self) -> CompressionAlgo;
 
     /// Compress `src` at `level` into `out`; return the stored length.
     ///
-    /// [`CompressError::NotSmaller`] is the ordinary "do not store this"
-    /// answer for incompressible input (D-22), not a failure.
+    /// [`CompressError::NotSmaller`] requests a plaintext fallback.
     fn compress(
         &self,
         src: &[u8],
@@ -122,9 +111,7 @@ impl Compressor for NoCompressor {
     }
 }
 
-/// The pinned Zstd codec: `structured-zstd` 0.4.4, pure Rust, `no_std`,
-/// built with `default-features = false, features = ["kernel-scalar"]`
-/// (D-20).
+/// Pure Rust Zstandard codec backed by `structured-zstd`.
 pub struct ZstdCodec;
 
 impl ZstdCodec {
@@ -144,8 +131,7 @@ impl Compressor for ZstdCodec {
         level: CompressLevel,
         out: &mut [u8],
     ) -> Result<usize, CompressError> {
-        // The dependency allocates the frame; the seam's contract is that
-        // the store's own scratch never grows (recorded in 13-05's summary).
+        // The codec allocates the frame independently of the store's scratch.
         let frame = structured_zstd::encoding::compress_slice_to_vec(src, Self::level_of(level));
         if frame.len() >= src.len() {
             return Err(CompressError::NotSmaller);
@@ -177,13 +163,12 @@ impl Compressor for ZstdCodec {
     }
 }
 
-/// One arena's consolidation policy: re-encode only an arena whose
-/// occupancy is below `below_occupancy_pct`, at `target` (D-21).
+/// Re-encode sparsely occupied arenas at the target level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConsolidationPolicy {
     /// The occupancy strictly below which an arena is consolidated.
     pub below_occupancy_pct: u8,
-    /// The level the re-encode asks for; the 9-15 band's floor by default.
+    /// Compression level for the rewrite.
     pub target: CompressLevel,
 }
 
@@ -193,7 +178,8 @@ impl Default for ConsolidationPolicy {
     }
 }
 
-/// An arena: the index of one 64 KiB data super-block.
+/// Arena index: the global super-block number shifted right by `arena_shift`.
+/// A full arena spans `2^arena_shift` consecutive 64 KiB super-blocks.
 pub type ArenaId = u64;
 
 /// The live blocks of one arena and the level they would be re-encoded at.
@@ -208,8 +194,7 @@ pub struct ConsolidationPlan {
 }
 
 impl ConsolidationPlan {
-    /// Whether a rewrite under `algo` would re-encode bytes: `false` when
-    /// the store carries no codec, so consolidation is a no-op (D-21).
+    /// Without a codec, consolidation only reports the plan.
     pub fn reencodes_under(&self, algo: CompressionAlgo) -> bool {
         algo != CompressionAlgo::None
     }

@@ -8,10 +8,9 @@
 //! ABI.  [`GpuTransport`] is the seam; [`FsGpuTransport`] is the real
 //! file-backed form and host tests drive an in-memory implementation.
 //!
-//! The protocol, command and ring logic is `#![forbid(unsafe_code)]`.
-//! The single audit point is [`mapped`], the safe-slice wrapper over a
-//! kernel-mapped blob, where each projection carries a `// SAFETY:`
-//! comment.
+//! The protocol, command and replay modules forbid unsafe code.
+//! [`MappedBlob`] relies on the transport to keep mapped memory valid
+//! and exclusive while exposing it as Rust slices.
 
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_op_in_unsafe_fn)]

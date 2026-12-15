@@ -1,18 +1,13 @@
-//! gc — mark-and-sweep's sets: the per-arena presence, the mark's referenced
-//! blocks and the purge plan (STOR-06, D-24).
+//! Per-arena presence, reachability and purge plans for mark-and-sweep.
 //!
-//! A 300 TiB store is ~5.0 billion blocks, past `u32`, so neither presence nor
-//! the mark can be one store-wide bitmap: both are one `RoaringBitmap` per
-//! arena over arena-local block numbers, and the purge is the per-arena
-//! difference `presence \ referenced` (D-24).  One arena is in memory at a
-//! time; [`ArenaPresence::blocks`] is the arena's capacity, the occupancy
-//! denominator, while the scan itself stops at the store's `next_block`.
+//! Global block numbers can exceed `u32`, so each arena uses local indices
+//! for `presence \ referenced`. The sweep retains presence maps for all
+//! touched arenas. Occupancy uses the arena's full capacity, even when the
+//! scan stops early at `next_block`.
 //!
-//! The mark is the caller's half: only Fossil knows that a directory is a file
-//! of records and that a `Pointer` block holds scores, so a sweep takes the
-//! mark as a callback and this module never reaches into `fossil`.  A mark
-//! that cannot read a surviving root or child is `GcError::MarkIncomplete`,
-//! and a sweep that receives it has not written a byte (D-25).
+//! The caller supplies the mark callback because only it knows how to
+//! traverse filesystem records. [`GcError::MarkIncomplete`] stops the
+//! sweep before consolidation, tag removal or TRIM.
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -268,8 +263,8 @@ pub fn presence<D: BlockDevice, S: TphtStore<WORDS>>(
     Ok(ArenaPresence { arena, live, blocks })
 }
 
-/// Whether a slab holds a non-zero score.  A tag that does not decode still
-/// keeps its block live: an unreadable tag must never make a purge.
+/// Treat undecodable tags as present. Applying a purge validates the
+/// candidate slabs again before clearing any tag in the arena.
 fn holds_tag(table: &TagTable<'_>) -> Result<bool, GcError> {
     for slot in 0..TAGS_PER_SLAB as u8 {
         match table.entry(slot) {

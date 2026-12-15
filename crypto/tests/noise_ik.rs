@@ -1,5 +1,5 @@
-//! Host pins for `Noise_IKpsk2_25519_ChaChaBLAKE3_BLAKE3` (DIST-14,
-//! `docs/factotum-mesh-bringup.md` §4 and
+//! Host tests for `Noise_IKpsk2_25519_ChaChaBLAKE3_BLAKE3`
+//! (`docs/factotum-mesh-bringup.md` §4 and
 //! `docs/meshcerts_roaringbitmap_crl_integration.md` §2).
 
 use crypto::cert::{

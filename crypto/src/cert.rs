@@ -1,17 +1,10 @@
-//! cert — the 152-byte Ed25519 `MeshCert`, the 144-byte `SignedCrlHeader` and
-//! the CRL lookup traits (DIST-14, `docs/meshcerts_roaringbitmap_crl_integration.md`
-//! §§1–2).
+//! Ed25519 mesh certificates, signed CRL headers and revocation lookups.
 //!
-//! Every structure is fixed-layout with `align == 1`: no ASN.1, no DER and no
-//! variable-length parsing.  Domain names are hashed to 16 bytes, a
-//! certificate carries a dense `u32` serial and a `u32` principal so a Roaring
-//! bitmap revocation set can answer in O(1), and the CRL envelope carries a
-//! strictly monotonic `crl_seq` for anti-rollback.
+//! The 152-byte `MeshCert` carries a 16-byte domain hash and `u32` serial
+//! and principal IDs for revocation lookups. The 144-byte `SignedCrlHeader`
+//! binds the bitmap digest and a monotonic `crl_seq` to prevent rollback.
 //!
-//! Signatures are Ed25519 over `domain_sep || TBS`.  The backend is the pinned
-//! `ed25519-dalek` behind the [`Ed25519Verifier`]/[`Ed25519Signer`] traits, so
-//! callers never name the crate (Phase 3 D-18).  The CRL body's BLAKE3 digest
-//! and the certificate's NodeId are pure `crypto` functions.
+//! [`Ed25519Verifier`] and [`Ed25519Signer`] operate on `domain_sep || TBS`.
 
 use zeroize::Zeroizing;
 
@@ -63,7 +56,7 @@ impl CertFlags {
 /// Strict Ed25519 verification over `domain_sep || msg`.
 pub trait Ed25519Verifier {
     /// Verify `signature` under `pubkey`; the implementation must reject
-    /// non-canonical `S` and small-order `R` (RFC 8032 / ZIP-215).
+    /// non-canonical `S` and small-order `R`.
     fn verify_strict(
         &self,
         pubkey: &[u8; 32],
@@ -73,7 +66,7 @@ pub trait Ed25519Verifier {
     ) -> bool;
 }
 
-/// Ed25519 signing for the offline authority tools (`domctl`, plan 06-05).
+/// Ed25519 signing for offline authority tools such as `domctl`.
 pub trait Ed25519Signer {
     /// The public key for a 32-byte Ed25519 seed.
     fn pubkey_from_seed(&self, seed: &[u8; 32]) -> [u8; 32];
@@ -81,7 +74,7 @@ pub trait Ed25519Signer {
     fn sign(&self, seed: &[u8; 32], domain_sep: &[u8], msg: &[u8]) -> [u8; 64];
 }
 
-/// The O(1) revocation queries a verified CRL answers.
+/// Revocation queries against a verified CRL.
 pub trait CrlChecker {
     /// The CRL's emergency epoch floor: a certificate older than this is
     /// refused.
@@ -900,7 +893,7 @@ impl Ed25519Verifier for DalekEd25519 {
     }
 }
 
-/// Constant-time byte equality with no early exit.
+/// Compare equal-length inputs without exiting on the first mismatch.
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -912,7 +905,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     acc == 0
 }
 
-/// A trivial one-slice BLAKE3 helper kept for the CRL body's documentation.
+/// BLAKE3 over the serialized serial bitmap followed by the UID bitmap.
 pub fn body_digest(serials: &[u8], uids: &[u8]) -> [u8; 32] {
     let mut hasher = Blake3::new();
     hasher.update(serials);
@@ -948,15 +941,11 @@ mod tests {
     }
 }
 
-/// A minimal portable Roaring set: the array-container subset of the
-/// serialization format, enough for the CRL's serial and UID sets.
+/// CRL serials or UIDs stored as sorted `u32` values for binary search.
 ///
-/// The wire form is the standard header (`SERIAL_COOKIE_NO_RUNCONTAINER =
-/// 12346`, container count, `(key, cardinality-1)` descriptors, optional
-/// offsets when there are four or more containers) followed by sorted
-/// `u16` values per container.  Runs and bitmap containers are refused:
-/// `domctl pack-crl` emits arrays, and a CRL that needs a bitmap is a
-/// deliberate future extension.
+/// The wire form uses no-run Roaring containers, with an offset table for
+/// four or more containers. Each high-16-bit key selects a sorted array
+/// or, above 4096 members, an 8192-byte bitmap.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RoaringSet {
     values: alloc::vec::Vec<u32>,
@@ -999,8 +988,7 @@ impl RoaringSet {
         &self.values
     }
 
-    /// Serialize as the standard portable no-run Roaring form (array containers
-    /// up to 4096 entries, 8192-byte bitmap containers above 4096).
+    /// Serialize the set in CRL wire order.
     pub fn to_bytes(&self) -> alloc::vec::Vec<u8> {
         let mut containers: alloc::vec::Vec<(u16, alloc::vec::Vec<u16>)> = alloc::vec::Vec::new();
         for value in &self.values {
@@ -1046,7 +1034,7 @@ impl RoaringSet {
         out
     }
 
-    /// Parse the standard portable no-run Roaring form, validating container
+    /// Parse the no-run Roaring encoding, validating container
     /// key ordering, offset-table entries, array value ordering, and bitmap
     /// cardinality.
     pub fn from_bytes(buf: &[u8]) -> Result<RoaringSet, CertError> {
@@ -1196,7 +1184,7 @@ mod roaring_tests {
 
     #[test]
     fn cert_roaring_dense_chunk_over_4096_round_trips_and_malformed_streams_fail() {
-        // 5000 serials in chunk 0 (> 4096 threshold) + 4 more chunks so offset table (>= 4) is exercised.
+        // Exercise a dense bitmap and the offset table in the same set.
         let mut items: alloc::vec::Vec<u32> = (0..5000u32).collect();
         items.extend([0x1_0005, 0x2_0009, 0x3_0001, 0x4_0002]);
         let dense = RoaringSet::from_values(items);

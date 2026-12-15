@@ -1,5 +1,4 @@
-//! STOR-06: GC's sets — the per-arena presence over arena-local block
-//! numbers, and the purge plan, the tag/index purge and the TRIM runs.
+//! Arena-local presence, purge planning, tag and index removal, and TRIM runs.
 
 use std::cell::RefCell;
 use std::rc::Rc;

@@ -1,4 +1,4 @@
-//! R9-RBAC-01 enforcement in fossil: stacked roles, subtree overrides,
+//! Fossil policy enforcement: stacked roles, subtree overrides,
 //! explicit deny precedence, federated UID isolation, Tier-0 anonymous
 //! scope and live policy reload fencing of open handles.
 

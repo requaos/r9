@@ -1,7 +1,7 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
-//! fossil — the writable filesystem over Venti (STOR-11, STOR-12).
+//! Fossil, a writable filesystem over Venti.
 //!
 //! A file is a Merkle tree of 64 KiB Venti blocks: [`tree`] carries the
 //! data leaves and the pointer nodes of `SCORES_PER_BLOCK` scores, with a
@@ -11,8 +11,8 @@
 //! [`fs`] is the path layer over the [`tree`], the [`dir`] records and the
 //! store's `user_root`; [`cache`] is the byte-bounded block cache.
 //!
-//! `no_std + alloc`, forbid-held, over `venti`, `crypto`, `ds` (D-08) and
-//! the `r9-rbac` policy evaluator.
+//! [`snapshot`] records historical roots, [`gc`] marks reachable blocks,
+//! and [`rbac`] checks permissions for principal-aware path operations.
 
 extern crate alloc;
 

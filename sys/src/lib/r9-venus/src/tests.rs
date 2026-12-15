@@ -698,7 +698,7 @@ impl FsOps for MockFs {
 
 #[test]
 fn cmd_buf_enforces_max_cmd_buf_including_header_and_payload_atomically() {
-    // 1. create_shader_module must include the 8-byte header in its bound check.
+    // The payload alone fits, but its eight-byte header does not.
     let mut shader_buf = VenusCmdBuf::new();
     let words = vec![0u32; (MAX_CMD_BUF - 12) / 4];
     assert_eq!(
@@ -709,7 +709,6 @@ fn cmd_buf_enforces_max_cmd_buf_including_header_and_payload_atomically() {
     assert!(shader_buf.is_empty());
     assert_eq!(shader_buf.command_count(), 0);
 
-    // 2. cmd_push_constants must check header + fixed fields + data length before appending.
     let mut push_buf = VenusCmdBuf::new();
     let big_data = vec![0u8; MAX_CMD_BUF];
     assert_eq!(
@@ -720,7 +719,7 @@ fn cmd_buf_enforces_max_cmd_buf_including_header_and_payload_atomically() {
     assert!(push_buf.is_empty());
     assert_eq!(push_buf.command_count(), 0);
 
-    // 3. Fixed-payload command near MAX_CMD_BUF must fail atomically without exceeding MAX_CMD_BUF.
+    // Leave room for just the header to catch a partial command append.
     let mut near_full = VenusCmdBuf::new();
     let fill_words = vec![0u32; (MAX_CMD_BUF - 8 - 12 - 8) / 4];
     near_full.create_shader_module(1, &fill_words).expect("fits leaving 8 bytes");
@@ -732,7 +731,7 @@ fn cmd_buf_enforces_max_cmd_buf_including_header_and_payload_atomically() {
 
 #[test]
 fn shadow_log_decode_rejects_overflowing_seq_and_blob_binding_trailing_bytes() {
-    // Craft a header with record_count=2, head_seq=u64::MAX, tail_seq=u64::MAX.
+    // The second record would wrap the sequence number.
     let mut raw = vec![0u8; VenusReplayHeader::LEN + 2 * VenusReplayRecordHdr::LEN];
     raw[0..8].copy_from_slice(b"R9VENUS1");
     raw[8..10].copy_from_slice(&1u16.to_le_bytes());
@@ -770,7 +769,7 @@ fn blob_alloc_frees_kernel_resource_when_reply_size_is_short() {
     let ctx = GpuContext::open(mock).expect("context");
     let blob_handle = state.borrow().node_handle(1, Node::Blob);
 
-    // Pre-enqueue a short reply (size 4096 for an 8192 request, resource id 99) so alloc fails.
+    // A short allocation still gives the caller a resource to release.
     state.borrow_mut().blobs.insert(99, (4096, 1));
     state.borrow_mut().replies.entry(blob_handle).or_default().push_back(b"99 4096 1\n".to_vec());
 

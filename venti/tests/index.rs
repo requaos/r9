@@ -1,6 +1,5 @@
-//! STOR-02: the 64-bit fold is a hint.  Two scores that share the head fold
-//! both resolve; two that share both folds are refused, never conflated; and
-//! every candidate match compares all 32 score bytes.
+//! Scores can share a head, but a conflicting chain key must not alias
+//! another score's entry.
 //!
 //! The scores are constructed byte by byte, not hashed, so each collision is
 //! exact and the test cannot pass by luck.

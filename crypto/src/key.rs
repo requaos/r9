@@ -1,42 +1,12 @@
-//! key — the key hierarchy: `K_file`, a labelled expand for transient and
-//! session keys, and the `Key` newtype over zeroizing key material (CRYP-04).
-//!
-//! # Landing site (D-22)
-//!
-//! The implementation guide's §4.1 sketch places the key material types in
-//! `port/src/segcrypt.rs`.  They live here in `crypto/` instead, host-tested,
-//! and Phase 5's `port/src/segcrypt.rs` imports them rather than defining
-//! them; the guide's landing site is recorded as moved (D-22).  No `port/src`
-//! file is edited in this phase.
-//!
-//! # Hierarchy
-//!
-//! `K_file = HKDF-Expand(K_user, Qid.path || Qid.vers, 32)` (RFC §3.2), with
-//! the Qid fields encoded as fixed-width little-endian integers (8 bytes then
-//! 4), matching 9P's wire order.  `derive_labelled` has the RFC's
-//! `HKDF-Expand(S_session, "9P-AEAD-FID" || fid, 32)` shape: label bytes then
-//! context bytes, unframed.  Which session layout is used — per FID versus
-//! per connection and direction — is W4, settled in Phase 4; this module
-//! fixes none of it.
-//!
-//! # Key material
-//!
-//! `Key` holds `Zeroizing<[u8; KEY_LEN]>`, derives `Clone` and nothing that
-//! prints (`Debug` and `Display` are deliberately absent), and exposes no
-//! public accessor that returns its bytes (T-03-14).  Code inside this crate
-//! compares keys through [`Key::ct_eq`].
+//! Zeroizing keys, file and labelled key derivation, and typed capabilities.
+//! For direction- and lane-specific derivations see [`crate::session`] and
+//! [`crate::lane`].
 //!
 //! # The read-only guarantee is type-level, not cryptographic
 //!
-//! Keyed BLAKE3 is a symmetric MAC: the key that verifies a tag is the same
-//! key that computes one.  `KeyCapability<ReadOnly>` therefore holds a
-//! `blake3_verify` key that can, mathematically, compute a tag as well as
-//! check one.  What stops a read-only holder from sealing is the type, not
-//! the cryptography: there is no sealing method on `KeyCapability<ReadOnly>`,
-//! its fields are private and no accessor returns key bytes.  Code that can
-//! read the key bytes could forge a tag; a cryptographic read-only guarantee
-//! would need a different verification value and is a design change
-//! (03-RESEARCH.md C6, assumption A5).
+//! Keyed BLAKE3 is symmetric: anyone with the verification key bytes can
+//! forge a tag. `KeyCapability<ReadOnly>` keeps those bytes private and
+//! exposes verification but no sealing method.
 
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -47,9 +17,8 @@ pub const KEY_LEN: usize = 32;
 
 /// One 256-bit key held in self-zeroizing storage.
 ///
-/// The bytes are private and there is no public accessor: a holder can derive
-/// from the key and compare it, not read it (T-03-14).  `Clone` duplicates the
-/// material; every copy zeroizes on drop.
+/// The public API exposes neither key bytes nor a printable representation.
+/// Each clone owns a separate copy and zeroizes it on drop.
 #[derive(Clone)]
 pub struct Key {
     bytes: Zeroizing<[u8; KEY_LEN]>,
@@ -61,10 +30,7 @@ impl Key {
         Key { bytes: Zeroizing::new(bytes) }
     }
 
-    /// Constant-time equality: `true` exactly when both keys hold the same
-    /// bytes.  The loop folds every comparison into one accumulator with no
-    /// early exit, so the running time does not depend on where two keys
-    /// first differ (T-03-14).
+    /// Compare all key bytes without exiting on the first mismatch.
     pub fn ct_eq(&self, other: &Key) -> bool {
         let mut acc = 0u8;
         for (a, b) in self.bytes.iter().zip(other.bytes.iter()) {
@@ -73,8 +39,6 @@ impl Key {
         acc == 0
     }
 
-    /// The key bytes, for derivation inside `crypto/` only.  Deliberately
-    /// `pub(crate)`: no public function or method returns key bytes.
     pub(crate) fn bytes(&self) -> &[u8; KEY_LEN] {
         &self.bytes
     }
@@ -82,14 +46,9 @@ impl Key {
 
 /// `K_file = HKDF-Expand(K_user, Qid.path || Qid.vers, 32)` (RFC §3.2).
 ///
-/// `info` is exactly 12 bytes: `qid_path` as 8 bytes little-endian, then
-/// `qid_vers` as 4 bytes little-endian.  The fixed widths keep two Qids that
-/// differ in any bit of either field on different keys (T-03-17), and the
-/// little-endian order matches 9P's wire order.  The encoding is pinned by a
-/// known-answer vector in `crypto/tests/keys.rs`.
+/// Fixed-width little-endian fields match 9P wire order and make the
+/// boundary between the eight-byte path and four-byte version unambiguous.
 pub fn k_file(k_user: &Key, qid_path: u64, qid_vers: u32) -> Key {
-    // The fixed-width `info` (T-03-17): 8 bytes little-endian path, then
-    // 4 bytes little-endian vers, exactly 12 bytes with no padding.
     let mut info = [0u8; 12];
     info[..8].copy_from_slice(&qid_path.to_le_bytes());
     info[8..].copy_from_slice(&qid_vers.to_le_bytes());
@@ -100,19 +59,13 @@ pub fn k_file(k_user: &Key, qid_path: u64, qid_vers: u32) -> Key {
     Key { bytes: out }
 }
 
-/// Expand `parent` with `label` then `context` as the HKDF `info` (CRYP-04).
+/// Expand `parent` with `label` then `context` as the HKDF `info`.
 ///
 /// The two slices are concatenated with no framing, which is the RFC's
 /// `"9P-AEAD-FID" || fid` shape: `("ab", "c")` and `("a", "bc")` give the
-/// same key.  Callers therefore use fixed-length labels.  The session `info`
-/// layout (per FID versus per connection and direction) is W4 in Phase 4;
-/// this function fixes none of it.
+/// same key. Use fixed-length labels to avoid ambiguous inputs.
 pub fn derive_labelled(parent: &Key, label: &[u8], context: &[u8]) -> Key {
-    // `expand_multi_info` feeds the HKDF-Expand HMAC the components in
-    // sequence, which is exactly feeding it `label || context` (the RFC's
-    // `info` is one opaque string).  The multi-part form is used because
-    // `crypto/` is `no_std` with no allocator, so there is no buffer to
-    // concatenate the two caller slices into.
+    // Multi-part expansion avoids allocating a concatenation buffer.
     let hkdf = Hkdf::<Sha256>::from_prk(parent.bytes())
         .expect("a 32-byte PRK is exactly the SHA-256 HKDF length (RFC 5869 §2.2)");
 
@@ -122,12 +75,9 @@ pub fn derive_labelled(parent: &Key, label: &[u8], context: &[u8]) -> Key {
     Key { bytes: out }
 }
 
-// ---------------------------------------------------------------------------
-// KeyCapability: a typestate over the two capability states (CRYP-04, D-22)
-// ---------------------------------------------------------------------------
+// Capability states
 
-/// The read-write capability state: a decryption key and a separate MAC key
-/// (T-03-18).
+/// Read-write capabilities hold separate decryption and MAC keys.
 pub struct ReadWrite {
     k_dec: Key,
     k_mac: Key,
@@ -160,9 +110,7 @@ impl KeyCapability<ReadWrite> {
         crate::mac::blake3_keyed(self.state.k_mac.bytes(), msg)
     }
 
-    /// The read-only sibling: the parent's `k_dec` unchanged, and `k_mac` as
-    /// the verification key (IG-P01: a sibling inheriting shared read-only
-    /// base code keeps the parent's `k_dec`).
+    /// Inherit the decryption key and restrict MAC use to verification.
     pub fn read_only(&self) -> KeyCapability<ReadOnly> {
         KeyCapability {
             state: ReadOnly {
@@ -189,13 +137,6 @@ impl KeyCapability<ReadWrite> {
     }
 }
 
-/// The read-only state's methods.  There is deliberately no `seal` here:
-/// the type is the read-only guarantee (see the module documentation), and
-/// the doctest pair below proves both that the rest of the example compiles
-/// and that `seal` does not.
-///
-/// # Verification example
-///
 /// A read-only holder can verify a tag the read-write parent sealed:
 ///
 /// ```

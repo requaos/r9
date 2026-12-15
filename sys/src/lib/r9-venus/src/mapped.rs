@@ -1,10 +1,9 @@
-//! The one audited pointer bridge: a `segattach_fd` mapping held as a
-//! base address plus length and exposed as safe slices.
+//! Slice access to host-mappable staging blobs.
 //!
-//! The kernel returns a page-aligned user VA for exactly `len` bytes and
-//! the mapping is uniquely owned by this value until `Drop` calls
-//! `segdetach`.  Every raw-pointer projection carries a `// SAFETY:`
-//! comment; `clippy::undocumented_unsafe_blocks = "deny"` holds the line.
+//! `map` checks the address range, but only the transport can guarantee
+//! that the backing memory remains valid and exclusive until `segdetach`.
+//! This also applies to `attach_ref`, which retains the context but does
+//! not take ownership of the blob.
 
 use alloc::format;
 use alloc::sync::Arc;
@@ -31,7 +30,7 @@ impl<T: GpuTransport> MappedBlob<T> {
         Self::map(ctx, Some(blob), slot, len)
     }
 
-    /// A borrowed mapping (used by `GpuBlob::write_at`).
+    /// Map without retaining the blob. `GpuBlob::write_at` uses this for a temporary mapping.
     pub fn attach_ref(blob: &GpuBlob<T>) -> Result<Self, VenusError> {
         if blob.usage != BlobUsage::HostMappableStaging {
             return Err(VenusError::SegmentMapFailed);
@@ -77,15 +76,14 @@ impl<T: GpuTransport> MappedBlob<T> {
     }
 
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `base` came from the five-argument segattach for exactly
-        // `len` bytes; the mapping is owned by `self` and is not detached
-        // until `Drop`, so the shared borrow is valid for its lifetime.
+        // SAFETY: `map` checks the non-null range and size. This relies on
+        // the transport keeping those bytes initialized and stable until detach.
         unsafe { core::slice::from_raw_parts(self.base as *const u8, self.len) }
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: the mapping is exclusively owned by `self`; `&mut self`
-        // excludes every other access until the returned borrow ends.
+        // SAFETY: `&mut self` excludes other borrows through this wrapper.
+        // The transport must provide exclusive writable access to the mapped range.
         unsafe { core::slice::from_raw_parts_mut(self.base as *mut u8, self.len) }
     }
 
@@ -104,6 +102,6 @@ impl<T: GpuTransport> Drop for MappedBlob<T> {
         let mut transport = self.ctx.transport().borrow_mut();
         let _ = transport.segdetach(self.base);
         drop(transport);
-        // `self.blob` drops after the detach and frees the resource.
+        // An owned blob drops after the detach attempt.
     }
 }
