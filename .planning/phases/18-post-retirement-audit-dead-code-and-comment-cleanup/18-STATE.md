@@ -1,112 +1,71 @@
-# Phase 18 Resume State — Post-Retirement Codebase Audit & Comment Cleanup (2026-12-14)
+# Phase 18 State — Post-Retirement Codebase Audit, Dead-Code Pruning & Comment Cleanup (CLOSED 2026-12-15)
 
+- **Status:** **COMPLETE & CLOSED** (all 6 plans / 5 waves merged on `main`, `ad074146..79513238`, 116 non-merge commits / 133 total commits; nothing pushed to `origin/main`)
 - **Phase Directory:** `.planning/phases/18-post-retirement-audit-dead-code-and-comment-cleanup/`
 - **Plan Index:** [`18-PLAN-INDEX.md`](./18-PLAN-INDEX.md)
+- **Closing Summary:** [`18-SUMMARY.md`](./18-SUMMARY.md)
 - **Source Antigravity Session:** `1286316f-b45c-4d42-bab3-85626dfacac9`
-- **Wave 2B (`18-02b`) Status:** **COMPLETE & MERGED** — all 5 branches merged in Tier 3 → Tier 4 order (`W2-T3A` 10 commits, `W2-T3B` 8 commits, `W2-T4A` 10 commits, `W2-T4B` 6 commits, `W2-T4C` 7 commits) plus 4 coordinator integration fixes (`r9-rbac` `allowed_groups64_ceiling` / `PRIN_FLAG_HAS_DROP_ROLES`, `perm-suites` 4 KiB page pad, `factotumtest` `AuthInfo::cap.clone()`). All 5 Antigravity worktrees pruned.
-- **Wave 2B Coordinator Gate (PASS):** `cargo xtask check`, `cargo xtask clippy`, `cargo xtask test`, `audit_licenses.py` (499/499, 0 copyleft), `tools/retire-check --strict` (5/5 PASS), `tools/perm-suites` (14/14), `tools/r9term` (92/92), `tools/r9-waybridge` (48/48), and live `nix run .#boot-r9-smoke` (58/58 PASS).
-- **Collected False-Comment Logs for Wave 4:** `scratch/false_comments_{t1a,t1b,t1c,t2a,t2b,t2c,t3a,t3b,t4a,t4b,t4c}.md` (all 11 Wave 2 slices!).
-- **Next Move:** Launch **Wave 3 (`18-03`)** — 4 parallel dead-code & retired-scaffolding pruning slices (`W3-A..D`) using `scratch/w3_{a,b,c,d}_deadcode.md`.
+- **Final Code/Doc Merge Commit:** `79513238` (`merge: land Phase 18 Wave 5 W5-B README and issue ledger sync`)
+- **Knowledge Graph:** `graphify-out/` rebuilt at `79513238` (`63,369` nodes · `136,706` edges · `2,273` communities; gitignored)
+- **Worktrees:** Zero Phase 18 subagent worktrees or branches remain.
 
 ---
 
 ## Wave Status Summary
 
-| Wave | Status | Notes |
+| Plan / Wave | Status | Merge Range / Notes |
 | :--- | :--- | :--- |
-| **Wave 1** (`W1-A`, `W1-B`, `W1-C`) | **COMPLETE** | Baseline green (`w1a_baseline.md`, `w1b_gates.md`); static hitlists generated. |
-| **Wave 2A** (`W2-T1A..C`, `W2-T2A..C`) | **COMPLETE & MERGED** | All 6 kernel subagents merged on `main` (`4dc59c5f`..`e2940a80`, 45 commits). |
-| **Wave 2B** (`W2-T3A..B`, `W2-T4A..C`) | **COMPLETE & MERGED** | All 5 branches merged in Tier 3 → Tier 4 order (41 commits + 4 integration fixes); Coordinator Gate 100% PASS; worktrees pruned. |
-| **Wave 3** (`W3-A..D`) | **NOT STARTED** | Dead-code hitlists already prepared in `scratch/w3_{a,b,c,d}_deadcode.md`. |
-| **Wave 4** (`W4-A..F`) | **NOT STARTED** | 8 `scratch/false_comments_*.md` files already collected from Wave 2A/2B. |
-| **Wave 5** (`W5-A`, `W5-B`) | **NOT STARTED** | Waits on Wave 4 merge + full `cargo xtask clippy && cargo xtask test`. |
+| **`18-01` Wave 1** (`W1-A`, `W1-B`, `W1-C`) | **COMPLETE** | Baseline green (`w1a_baseline.md`, `w1b_gates.md`); Miri 1,280 runs; live `boot-r9-smoke` 58/58; static hitlists generated. |
+| **`18-02a` Wave 2A** (`W2-T1A..C`, `W2-T2A..C`) | **COMPLETE & MERGED** | All 6 kernel subagents merged on `main` (`4dc59c5f`..`e2940a80`, 45 commits). |
+| **`18-02b` Wave 2B** (`W2-T3A..B`, `W2-T4A..C`) | **COMPLETE & MERGED** | All 5 branches merged in Tier 3 → Tier 4 order (41 commits + 4 cross-crate fixes through `028d9031`); full Coordinator Gate + live `boot-r9-smoke` PASS; Antigravity worktrees pruned. |
+| **`18-03` Wave 3** (`W3-A..D`) | **COMPLETE & MERGED** | 12 dead-code/warning pruning commits across 4 merges (`9e11bb63` `W3-A`, `af0af0f0` `W3-B`, `10bca2f1` `W3-C`, `4b82766c` `W3-D`). |
+| **`18-04` Wave 4** (`W4-A..F`) | **COMPLETE & MERGED** | 6 strictly comment-only merges (`568b3e24` `W4-A`, `1f28c981` `W4-B`, `ad5f4dac` `W4-C`, `a84dc35f` `W4-D`, `7b72e00a` `W4-E`, `de29ffc2` `W4-F`) + 2 doc fixes (`cc016297`, `34ec05da`); `check`, `clippy`, `test` (3,187 passes, 6 ignored) and ARM64 QEMU smoke green at `34ec05da`. |
+| **`18-05` Wave 5** (`W5-A`, `W5-B`) | **COMPLETE & MERGED** | `b93215a7` (`W5-A`: `UNSAFE-AUDIT.md` + `HowItWorks.md`), `79513238` (`W5-B`: `README.md` + `.planning/WINDOWS.md`), and `graphify update .` at `79513238`. |
 
 ---
 
-## Completed & Merged on `main` (Wave 2A — `4dc59c5f`..`e2940a80`)
+## Completed & Merged Wave Ledger
 
-- **W2-T1A (`aarch64`):** 10 commits (`4dc59c5f`..`eeef2df0`) — BulkPage perm faults, semrelease/uptr overflow, leaked `Chan` refs, atomic `Pgrp` claim, `sharedseg` ring refcount, L3→2M BBM, attached-page unwind, PSCI clobbers, GIC SGI affinity, `GPU_EVENT_REGS` lock rank. False comments: `scratch/false_comments_t1a.md`.
-- **W2-T1B (`x86_64`):** 5 commits (`bd13100b`..`1e1bdb64`) — user return selectors/SWAPGS, BulkPage/RO livelock, `pml4_map_user` OOM rollback, `rfork`/`exec`/`brk` shootdown & swap bugs, `semrelease`/syscall `Chan` leaks. False comments: `scratch/false_comments_t1b.md`.
-- **W2-T1C (`ds` + `crypto` + `port` unsafe/VM/swap):** 7 commits (`44954f7a`..`25a404de`) — `aead_pager` drain/seqlock & `setops` SIMD ordering, `tpht` seqlock wrap + CAS, `crypto` Noise poison/zeroize/CRL validation, `allocator`/`bitmapalloc`/`framestore` bounds, `pagecache` pins + `pager_bridge` rollback, `swapindex`/`pageout` atomicity & Dekker fixes. False comments: `scratch/false_comments_t1c.md`.
-- **W2-T2A (`port` VFS/IPC/lifecycle):** 8 commits (`aa3655b9`..`3df06edc`) + cross-cut `e2940a80` — `devdup`, `devsrv`, `devproc`, `devssl`, `namec` mount-snapshot refs, `exportfs`, `attach`, `elf`/`paqfs`/`fid`/`proc_mig`, plus `ring`/`virtioport` `Chan::dup` refcounting and `MREPL`/bind cleanup. False comments: `scratch/false_comments_t2a.md`.
-- **W2-T2B (`port` net/9P/mesh):** 7 commits (`d8959718`..`2e4f8d1e`) — `legacy_9p`, `LeaseCache`, Roaring lease membership, `devmnt` lane attribution, plain handshake/sealed reads, `mesh` RootVfs/MappedRing, `devip` `AcceptPool` teardown & announce/connect rollback. False comments: `scratch/false_comments_t2b.md`.
-- **W2-T2C (`port` devices):** 7 commits (`3544484a`..`5aa96269`) — `devdraw`, `image`, `devgpu`, `devaudio`/`devvirtioport`, `devvm`, `devsd`/`tod`, `fdt`/`virtio`. False comments: `scratch/false_comments_t2c.md`.
+### Wave 2A — Kernel Core (`4dc59c5f`..`e2940a80`, 45 commits)
+- **W2-T1A (`aarch64`):** 10 commits (`4dc59c5f`..`eeef2df0`) — BulkPage perm faults, semrelease/uptr overflow, leaked `Chan` refs, atomic `Pgrp` claim, `sharedseg` ring refcount, L3→2M BBM, attached-page unwind, PSCI clobbers, GIC SGI affinity, `GPU_EVENT_REGS` lock rank.
+- **W2-T1B (`x86_64`):** 5 commits (`bd13100b`..`1e1bdb64`) — user return selectors/SWAPGS, BulkPage/RO livelock, `pml4_map_user` OOM rollback, `rfork`/`exec`/`brk` shootdown & swap bugs, `semrelease`/syscall `Chan` leaks.
+- **W2-T1C (`ds` + `crypto` + `port` unsafe/VM/swap):** 7 commits (`44954f7a`..`25a404de`) — `aead_pager` drain/seqlock & `setops` SIMD ordering, `tpht` seqlock wrap + CAS, `crypto` Noise poison/zeroize/CRL validation, `allocator`/`bitmapalloc`/`framestore` bounds, `pagecache` pins + `pager_bridge` rollback, `swapindex`/`pageout` atomicity & Dekker fixes.
+- **W2-T2A (`port` VFS/IPC/lifecycle):** 8 commits (`aa3655b9`..`3df06edc`) + cross-cut `e2940a80` — `devdup`, `devsrv`, `devproc`, `devssl`, `namec` mount-snapshot refs, `exportfs`, `attach`, `elf`/`paqfs`/`fid`/`proc_mig`, plus `ring`/`virtioport` `Chan::dup` refcounting and `MREPL`/bind cleanup.
+- **W2-T2B (`port` net/9P/mesh):** 7 commits (`d8959718`..`2e4f8d1e`) — `legacy_9p`, `LeaseCache`, Roaring lease membership, `devmnt` lane attribution, plain handshake/sealed reads, `mesh` RootVfs/MappedRing, `devip` `AcceptPool` teardown & announce/connect rollback.
+- **W2-T2C (`port` devices):** 7 commits (`3544484a`..`5aa96269`) — `devdraw`, `image`, `devgpu`, `devaudio`/`devvirtioport`, `devvm`, `devsd`/`tod`, `fdt`/`virtio`.
 
----
+### Wave 2B — Daemons, Storage, Libs, Userland & Host Tools (`1af652e9`, 41 + 4 commits)
+- **W2-T3A (10 commits):** `r9-rbac`, `r9-roads`, `domctl`, `factotum`, `enrollsrv`, `cpusrv`, `migd`, `migctl`, `beacon`, `discover`.
+- **W2-T3B (8 commits):** `fossil`, `venti`, `r9-venus`, `fossilsrv`, `ventisrv`, `roadssrv`, `upas`, `upas-tools`.
+- **W2-T4A (10 commits):** `init`, `rc` (×2), `ramfs`, `paqfs`, `r9-9p`, `cmdlib`, `boot`, `libstd_r9/overlay` (×2).
+- **W2-T4B (6 commits):** `archivetools`, `devtools`, `fstools`, `nettools`, `coreutils`, `wc`.
+- **W2-T4C (7 commits):** `r9-waybridge`, `THIRD_PARTY_LICENSES.md`, `r9term`, `r9-draw`, `rio`, `sam`, `r9sl`.
+- **Coordinator Integration Fixes (4 commits):** `0d34e1bd` & `a402ee4c` (`r9-rbac`), `eb280a09` (`perm-suites`), `028d9031` (`factotumtest`).
 
-## Wave 2B Exact Worktree State (Unmerged — Cut Short Here)
+### Wave 3 — Dead-Code & Retired-Scaffolding Pruning (`9e11bb63`..`4b82766c`, 12 commits)
+- **W3-A (`9e11bb63`):** `48546a2b`, `8bde1b9c`, `c8146ebc`, `6c33aa57` — cleared live `aarch64`/`x86_64` `dead_code` & unused-import warnings and pruned retired `spl`/port-IO helpers and stale allowances (40 files).
+- **W3-B (`af0af0f0`):** `d2c0d1c0`, `9aebfc68`, `3905b9c8` — removed dead `ds::slab::SEQ_INC` + duplicated forbid attribute, pruned dead `port` lib items/allows, and cleared `port` test target warnings (36 files).
+- **W3-C (`10bca2f1`):** `cd41afe4`, `52a0caee`, `673b56ba` — removed unused `venti` `ArenaId` import, deleted dead scratch shims/helpers in userland examples, and dropped no-op `#[allow(dead_code)]` attributes (13 files).
+- **W3-D (`4b82766c`):** `fcec1b10`, `af2ce498` — dropped unread `xtask` pcap classifier fields and dead `mig-verify` / `r9-waybridge` helpers (3 files).
 
-All 5 branches are branched off `e2940a80` under `/Users/neilskinner/.gemini/antigravity/worktrees/1286316f-b45c-4d42-bab3-85626dfacac9/`:
+### Wave 4 — Strictly Comment-Only Audit (`568b3e24`..`34ec05da`, 8 commits / 6 merges)
+- **W4-A (`568b3e24`, `85e467a0`):** `aarch64` + `x86_64` paging, stack ownership & IRQ safety comments (72 files, `-4,169 / +1,512`).
+- **W4-B (`1f28c981`, `e0441f8d`):** `port` core & `ds` lock, paging, VFS & wire comments (65 files, `-1,840 / +698`).
+- **W4-C (`ad5f4dac`, `df5cdba6`):** `port` network, mesh & device wire/DMA contracts (38 files, `-1,859 / +728`).
+- **W4-D (`a84dc35f`, `2c68f796`):** `crypto`, `fossil`, `venti` & `sys/src/lib/*` invariants (66 files, `-852 / +378`).
+- **W4-E (`7b72e00a`, `27cf6b3b`):** `sys/src/libstd_r9/*` & `sys/src/cmd/*` contracts & diary trimming (115 files, `-870 / +447`).
+- **W4-F (`de29ffc2`, `55eeb182`):** `xtask`, `tools/*`, `nix/` & root `Cargo.toml` post-retirement refresh (75 files, `-3,717 / +719`).
+- **Doc-lint follow-ups:** `cc016297` (`ds`: restored Funnel Hashing restriction), `34ec05da` (kernel rustdoc list formatting).
 
-### 1. `W2-T3A` — Security Daemons & RBAC (**PARTIAL — Cut Short Mid-`factotum`**)
-- **Branch / Worktree:** `subagent-Security-Daemons---RBAC-Auditor-self-4623c422`
-  Path: `/Users/neilskinner/.gemini/antigravity/worktrees/1286316f-b45c-4d42-bab3-85626dfacac9/subagent-Security-Daemons---RBAC-Auditor-self-4623c422`
-- **Committed (3 commits):**
-  - `253070d9` `fix(r9-rbac): close scope walk/attach normalization bypasses and principal ceiling/UID bugs`
-  - `77de3adf` `fix(r9-roads): enforce cert KID, serial, flags, version classification, and claim ceiling`
-  - `0f490104` `fix(domctl): harden stateless epoch bumps, scope normalization, and invite validation`
-- **Uncommitted in Worktree (also backed up at `scratch/t3a_factotum.patch`):**
-  - `sys/src/libstd_r9/examples/factotum/src/{keyring.rs,lib.rs,wire.rs,proto/{mesh_beacon.rs,noise_ik.rs,p9sk1.rs}}`
-  - `tools/perm-suites/Cargo.lock`
-  - *Action needed:* Run `factotum` + `perm-suites` tests, review/finalize, and commit atomically.
-- **Not Yet Audited in `W2-T3A`:**
-  - `sys/src/libstd_r9/examples/{enrollsrv,cpusrv,migd,migctl,beacon,discover}`
-
-### 2. `W2-T3B` — Storage, Venus & Mail (**PARTIAL — Cut Short After `fossil`**)
-- **Branch / Worktree:** `subagent-Storage--Venus---Mail-Auditor-self-75916c54`
-  Path: `/Users/neilskinner/.gemini/antigravity/worktrees/1286316f-b45c-4d42-bab3-85626dfacac9/subagent-Storage--Venus---Mail-Auditor-self-75916c54`
-- **Committed (1 commit, clean tree):**
-  - `c67df94b` `fix(fossil): enforce open-handle RBAC revalidation, tree bounds, and atomic root rollback`
-- **Not Yet Audited in `W2-T3B`:**
-  - `venti/`
-  - `sys/src/lib/r9-venus`
-  - `sys/src/libstd_r9/examples/{fossilsrv,ventisrv,roadssrv,upas,upas-tools}`
-
-### 3. `W2-T4A` — Shell, Boot & Std Overlay (**5 Commits Ready, Clean Tree**)
-- **Branch / Worktree:** `subagent-Shell--Boot---Std-Overlay-Auditor-self-d9abe21d`
-  Path: `/Users/neilskinner/.gemini/antigravity/worktrees/1286316f-b45c-4d42-bab3-85626dfacac9/subagent-Shell--Boot---Std-Overlay-Auditor-self-d9abe21d`
-- **Committed (5 commits):**
-  - `96217b93` `fix(init): single-pass Plan 9 unquoting and literal env expansion in newns`
-  - `d825acd0` `fix(rc): reject >>[fd=...] / <<[fd=...] and overflowing fd numbers in lexer`
-  - `716b7323` `fix(rc): route builtin/diagnostic writes through mapfd and preserve nested heredoc handles`
-  - `0a20d222` `fix(ramfs): enforce wstat length bounds, dir create mode, and opened-fid checks`
-  - `c55ec0c8` `fix(paqfs): bound corrupt directory graphs, reject malformed entries, and require open fids`
-- *Action needed:* Spot-check whether `boot`, `mount`, `bind`, `r9-9p`, `cmdlib`, and `libstd_r9/overlay` need any remaining fixes; otherwise ready to merge after Tier 3.
-
-### 4. `W2-T4B` — Userland CLI Suites (**COMPLETE — 6 Commits Ready, Clean Tree**)
-- **Branch / Worktree:** `subagent-Userland-CLI-Suites-Auditor-self-f475c11b`
-  Path: `/Users/neilskinner/.gemini/antigravity/worktrees/1286316f-b45c-4d42-bab3-85626dfacac9/subagent-Userland-CLI-Suites-Auditor-self-f475c11b`
-- **Committed (6 commits) + `scratch/false_comments_t4b.md`:**
-  - `e0fe9ada` `fix(archivetools): validate extraction paths and symlink targets, prevent header panics`
-  - `1f9e16cd` `fix(devtools): prevent path traversal during ar archive extraction`
-  - `95350bbf` `fix(fstools): prevent ext2 inode 0 panic, ISO9660 short NM panic, and GPT overflow`
-  - `648e2fa0` `fix(nettools): prevent HTTP chunk size overflow panic and parse big-endian pcap frames`
-  - `22a5465e` `fix(coreutils): prevent BigDec::pow overflow panic, awk empty pattern infinite loop, and pass stdin to bsplit`
-  - `1dd9c0bd` `fix(wc): avoid panicking on non-UTF-8 command line arguments`
-
-### 5. `W2-T4C` — Desktop/GUI & Host Tools (**COMPLETE — 7 Commits Ready, Clean Tree**)
-- **Branch / Worktree:** `subagent-Desktop--GUI---Host-Tools-Auditor-self-6180cb1a`
-  Path: `/Users/neilskinner/.gemini/antigravity/worktrees/1286316f-b45c-4d42-bab3-85626dfacac9/subagent-Desktop--GUI---Host-Tools-Auditor-self-6180cb1a`
-- **Committed (7 commits) + `scratch/false_comments_t4c.md`:**
-  - `e7769a5b` `fix(r9-waybridge): bound socket path to platform sun_path limit with /tmp fallback` *(fixes W1-A Darwin failure)*
-  - `f26fabec` `fix(licenses): sync THIRD_PARTY_LICENSES.md with workspace Cargo.lock inventory` *(fixes W1-A `audit_licenses.py` failure)*
-  - `7fb39318` `fix(r9term): harden compound parsing, devdraw image bounds, and JNI surface checks`
-  - `5e7a9c1d` `fix(r9-draw): guard frame line lookup and charofpt y-coordinate underflow`
-  - `25a6d772` `fix(rio): clamp content and titlebar rects within window on zero/tiny sizes`
-  - `fba15a7e` `fix(sam): prevent panics on non-utf8 gap buffer slices and regex advance`
-  - `8e925622` `fix(r9sl): eliminate unwraps in virtio blk, gpu, and vm_dev register decoding`
+### Wave 5 — Truth-Source Doc & Knowledge-Graph Sync (`b93215a7`, `79513238`)
+- **W5-A (`b93215a7`, `c779e400`):** Reconciled `UNSAFE-AUDIT.md` at `34ec05da` (1,190 tracked Rust files, 125 paths with sites, 1,332 sites, 1,468 `unsafe` keywords; 875 sites across the 7 workspace lint opt-ins) and updated `HowItWorks.md` for native boot & runtime paths.
+- **W5-B (`79513238`, `4b467918`, `6ff9d7bb`):** Synced post-retirement `README.md`, reconciled `.planning/WINDOWS.md` (20 fixed, 3 waived, 6 open), and rebuilt `graphify-out/` at `79513238`.
 
 ---
 
-## Exact Resume Sequence
+## Deferred Follow-Ups Recorded in `.planning/WINDOWS.md`
 
-1. **Finish & Merge Wave 2B (in Tier 3 → Tier 4 order):**
-   - Finish `W2-T3A`: verify & commit the uncommitted `factotum` fix in `subagent-Security-Daemons---RBAC-Auditor-self-4623c422` (or from `scratch/t3a_factotum.patch`), then audit remaining crates (`enrollsrv`, `cpusrv`, `migd`, `migctl`, `beacon`, `discover`).
-   - Finish `W2-T3B`: audit remaining crates (`venti`, `r9-venus`, `fossilsrv`, `ventisrv`, `roadssrv`, `upas`, `upas-tools`) on top of `c67df94b`.
-   - Spot-check `W2-T4A` remaining crates (`boot`, `mount`, `bind`, `r9-9p`, `cmdlib`, `libstd_r9/overlay`).
-   - Merge branches to `main` in strict blast-radius order: `W2-T3A` → `W2-T3B` → `W2-T4A` → `W2-T4B` → `W2-T4C`.
-   - Run **Wave 2B Coordinator Gate:** `cargo xtask check && cargo xtask clippy && cargo xtask test`, `audit_licenses.py`, `tools/retire-check --strict`, standalone `sys/src/lib/*` & `tools/*` tests, and `nix run .#boot-r9-smoke`.
-   - Prune the 5 Antigravity subagent worktrees once merged.
-2. **Execute Wave 3 (`W3-A..D` in parallel):** Prune dead code & retired scaffolding using `scratch/w3_{a,b,c,d}_deadcode.md`, merge, run coordinator gate.
-3. **Execute Wave 4 (`W4-A..F` in parallel):** Strictly comment-only audit using `scratch/false_comments_*.md` (verifying `git diff` touches only comments), merge, run coordinator gate.
-4. **Execute Wave 5 (`W5-A`, `W5-B` in parallel):** Reconcile `UNSAFE-AUDIT.md` + `HowItWorks.md`, sync `README.md` + `.planning/WINDOWS.md`, and run `graphify update .`.
+Three non-blocking items surfaced during Wave 4 static review are tracked as open in `.planning/WINDOWS.md` (not altered during the comment-only pass):
+- **#27** (`x86_64/src/kstack.rs:204`): `KSTACK_PAGES = 12` (48 KiB) non-power-of-two host `Layout` alignment vs. 32 KiB expectation at line 246 (x86_64 host tests not run on Darwin arm64).
+- **#28** (`sys/src/libstd_r9/examples/upas-tools/src/imap.rs:808`): `SEARCH` parses UID set, but `search_matches` ignores it.
+- **#29** (`sys/src/libstd_r9/examples/discover/src/lib.rs:1100`): Reword CRL test comment (`test_mesh_roaring_crl` checks `R9CR` parsing and pruning, not signature verification).

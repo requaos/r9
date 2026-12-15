@@ -9,9 +9,9 @@
 | `18-01` | Wave 1 | Baseline mechanical checks (`clippy`, `miri`, `retire-check`, `audit_licenses`), live smoke & static scout (`W1-A..C`) | Complete |
 | `18-02a` | Wave 2A | Bug & correctness audit — Kernel core (`W2-T1A..C`, `W2-T2A..C`, 45 commits) | Complete & merged (`4dc59c5f`..`e2940a80`) |
 | `18-02b` | Wave 2B | Bug & correctness audit — Daemons, storage, shell, CLI, GUI & host tools (`W2-T3A..B`, `W2-T4A..C`, 41 + 4 integration commits) | Complete & merged (Coordinator Gate PASS) |
-| `18-03` | Wave 3 | Prune dead code & retired scaffolding (`W3-A..D`) | Not started |
-| `18-04` | Wave 4 | Strictly comment-only audit (`W4-A..F`) | Not started |
-| `18-05` | Wave 5 | Truth-source doc & knowledge-graph sync (`UNSAFE-AUDIT.md`, `HowItWorks.md`, `README.md`, `WINDOWS.md`, `graphify`) (`W5-A..B`) | Not started |
+| `18-03` | Wave 3 | Prune dead code & retired scaffolding (`W3-A..D`, 12 commits across 4 merges `9e11bb63`..`4b82766c`) | Complete & merged |
+| `18-04` | Wave 4 | Strictly comment-only audit (`W4-A..F`, 6 merges `568b3e24`..`de29ffc2` + 2 doc fixes `cc016297`, `34ec05da`) | Complete & merged |
+| `18-05` | Wave 5 | Truth-source doc & knowledge-graph sync (`UNSAFE-AUDIT.md`, `HowItWorks.md`, `README.md`, `WINDOWS.md`, `graphify-out/` at `79513238`) (`W5-A..B`) | Complete & merged |
 
 ## 1. Scope & Review Against Baseline (`ad074146`)
 
@@ -58,7 +58,7 @@ flowchart TD
         T2C["W2-T2C: port Hardware & Virtual Devices"]
     end
 
-    subgraph W2B["Wave 2B — Bug Audit: Daemons, Libs & Userland (IN PROGRESS — CUT SHORT)"]
+    subgraph W2B["Wave 2B — Bug Audit: Daemons, Libs & Userland (COMPLETE & MERGED)"]
         T3A["W2-T3A: Auth/Crypto/RBAC/Migration Daemons & Libs"]
         T3B["W2-T3B: fossil + venti + roadssrv + upas + r9-venus"]
         T4A["W2-T4A: rc, Boot Chain, ramfs, paqfs & libstd_r9"]
@@ -66,14 +66,14 @@ flowchart TD
         T4C["W2-T4C: Desktop/GUI (rio, r9-draw) & Host Tools"]
     end
 
-    subgraph W3["Wave 3 — Prune Dead Code & Retired Scaffolding (NOT STARTED)"]
+    subgraph W3["Wave 3 — Prune Dead Code & Retired Scaffolding (COMPLETE & MERGED)"]
         W3A["W3-A: aarch64 + x86_64"]
         W3B["W3-B: port + ds + crypto"]
         W3C["W3-C: fossil + venti + sys/*"]
         W3D["W3-D: xtask + tools/* + nix + Cargo.toml"]
     end
 
-    subgraph W4["Wave 4 — Strictly Comment-Only Audit (NOT STARTED)"]
+    subgraph W4["Wave 4 — Strictly Comment-Only Audit (COMPLETE & MERGED)"]
         W4A["W4-A: aarch64 + x86_64 (SAFETY & HW quirks)"]
         W4B["W4-B: port VFS/VM/Core + ds/tpht"]
         W4C["W4-C: port devip/mesh + Devices"]
@@ -82,7 +82,7 @@ flowchart TD
         W4F["W4-F: xtask + tools/* + Cargo.toml"]
     end
 
-    subgraph W5["Wave 5 — Truth-Source Doc & Graph Sync (NOT STARTED)"]
+    subgraph W5["Wave 5 — Truth-Source Doc & Graph Sync (COMPLETE & MERGED)"]
         W5A["W5-A: UNSAFE-AUDIT.md + HowItWorks.md"]
         W5B["W5-B: README.md + .planning/WINDOWS.md + graphify update"]
     end

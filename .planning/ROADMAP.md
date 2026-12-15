@@ -28,7 +28,7 @@ Structure note: the standard granularity band (4-6 phases) would compress this, 
 - **v3.2 SMP Scale-Out and Native std** - Phases 8-9 (planned)
 - **v3.3 Harvey Userland Port (Track P)** - Phases 10-12 (planned)
 - **v3.4 Storage and Graphics** - Phases 13-14 (planned)
-- **v4.0 Self-Hosting and Harvey Retirement** - Phases 15-16, 18 (Phase 16 cutover complete; Phase 18 post-retirement audit & comment cleanup in progress)
+- **v4.0 Self-Hosting and Harvey Retirement** - Phases 15-16, 18 (Phase 16 cutover & Phase 18 post-retirement audit complete; Phase 15 remaining)
 
 Milestone numbering continues from the closed Harvey-rooted milestone v2.1.
 
@@ -438,7 +438,7 @@ Plans:
 
 - [ ] **Phase 15: Guide Phase 8 - Self-Hosting Toolchain** - rustc, rust-lld, vendored APEX, Clang, r9 builds r9 (no converter since 2026-12-06: the kernel loads ELF64 itself, STD-K06)
 - [x] **Phase 16: Final - Harvey Retirement** - deprecation checklist passes with Harvey absent (`retire-check --strict` 5/5 PASS), then Harvey is archived
-- [ ] **Phase 18: Post-Retirement Codebase Audit, Dead-Code Pruning and Comment Cleanup** - 5-wave parallel correctness audit (`18-01` baseline/Miri/scout, `18-02a` kernel core merged, `18-02b` daemons/storage/userland in progress), dead-code pruning (`18-03`), comment-only audit (`18-04`), and truth-source doc + `graphify` sync (`18-05`)
+- [x] **Phase 18: Post-Retirement Codebase Audit, Dead-Code Pruning and Comment Cleanup** - 5-wave parallel correctness audit (`18-01` baseline/Miri/scout, `18-02a` kernel core, `18-02b` daemons/storage/userland), dead-code pruning (`18-03`), strictly comment-only audit (`18-04`), and truth-source doc + `graphify` sync (`18-05`) — completed 2026-12-15 (`79513238`)
 
 #### Phase 15: Guide Phase 8 - Self-Hosting Toolchain
 **Goal**: r9 builds its own kernel and userland on r9, with Rust, C and C++ toolchains running natively.
@@ -479,9 +479,9 @@ Plans:
 - [x] `18-01` (Wave 1) — Baseline mechanical checks, Miri (1,280 runs), live smoke (58/58), and static hitlist scout (`W1-A..C`)
 - [x] `18-02a` (Wave 2A) — Kernel core bug audit (`W2-T1A..C`, `W2-T2A..C`; 45 commits merged on `main` `4dc59c5f`..`e2940a80`)
 - [x] `18-02b` (Wave 2B) — Daemons, storage, shell, CLI, GUI & host tools bug audit (`W2-T3A..B`, `W2-T4A..C`; 41 commits + 4 integration fixes merged on `main`; Coordinator Gate + live `boot-r9-smoke` PASS)
-- [ ] `18-03` (Wave 3) — Prune dead code & retired scaffolding (`W3-A..D`)
-- [ ] `18-04` (Wave 4) — Strictly comment-only audit (`W4-A..F`)
-- [ ] `18-05` (Wave 5) — Truth-source doc & `graphify` sync (`W5-A..B`)
+- [x] `18-03` (Wave 3) — Prune dead code & retired scaffolding (`W3-A..D`; 12 commits across 4 merges `9e11bb63`..`4b82766c`)
+- [x] `18-04` (Wave 4) — Strictly comment-only audit (`W4-A..F`; 6 merges `568b3e24`..`de29ffc2` + doc fixes `cc016297`, `34ec05da`; `check`/`clippy`/`test` 3,187 passes & ARM64 QEMU smoke PASS)
+- [x] `18-05` (Wave 5) — Truth-source doc & `graphify` sync (`W5-A` `b93215a7`: `UNSAFE-AUDIT.md` + `HowItWorks.md`; `W5-B` `79513238`: `README.md` + `.planning/WINDOWS.md`; `graphify-out/` rebuilt at `79513238`)
 
 ### Parallel Tracks (Decoupled — May Execute Concurrently With Core Kernel Phases)
 
@@ -539,6 +539,6 @@ Phases execute in numeric order: 1 → 2 → 3 → … → 16 (decimal insertion
 | 14. Guide Phase 7 - Graphics (#G Venus and draw(3) Host Blit) | v3.4 | 0/TBD | Not started | - |
 | 15. Guide Phase 8 - Self-Hosting Toolchain | v4.0 | 0/TBD | Not started | - |
 | 16. Final - Harvey Retirement | v4.0 | 1/1 | Complete (`16-01` cutover landed; `retire-check --strict` 5/5 PASS) | 2026-12-14 |
-| 18. Post-Retirement Codebase Audit, Dead-Code Pruning and Comment Cleanup | v4.0 | 3/6 | In progress (`18-01` Wave 1, `18-02a` Wave 2A, and `18-02b` Wave 2B complete & merged on `main` with full Coordinator Gate + live `boot-r9-smoke` PASS; next: `18-03` Wave 3 dead-code pruning) | - |
+| 18. Post-Retirement Codebase Audit, Dead-Code Pruning and Comment Cleanup | v4.0 | 6/6 | Complete (all 5 waves `18-01`..`18-05` merged `ad074146..79513238`, 116 non-merge commits; `UNSAFE-AUDIT.md`/`HowItWorks.md`/`README.md`/`WINDOWS.md` & `graphify-out/` synced; 3 non-blocking Wave 4 follow-ups tracked in `WINDOWS.md` #27–#29; `18-SUMMARY.md`) | 2026-12-15 |
 | Track M. Mobile Terminal (`r9term` Android) & Mesh Enrollment | Parallel | 7/TBD | Merged to `main` 2026-12-11 (`track-m/mesh-enrollment`): `cert::verify_chain`, `domctl invite`, `enrollsrv`, `r9term-{proto,draw,vfs,android-ffi}` host cores, `cpusrv` bootstrap/clone core; Android UI, sealed mux, `#|` bridge and wgpu/r9-draw presenters remain | - |
 | Track R. Sovereign RBAC / Stacked ACLs & `roads` Federation | Parallel | 0/TBD | In progress (`r9-rbac`, `domctl rbac`, `r9-roads` provider/CRL verifier and `roadssrv` wire/PENDING_POP/pairwise/CRL/single-operator core landed 2026-12-11; FROST, 9P VFS and `exportfs` integration next; Fossil enforcement wires into Phase 13) | - |
