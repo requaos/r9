@@ -24,12 +24,16 @@ pub fn default_principal(uname: &[u8]) -> u32 {
         return ANON_UID;
     }
     if let Some(rest) = text.strip_prefix("federated:") {
-        let uid = rest
-            .split(':')
+        let mut parts = rest.split(':');
+        let uid = parts
             .next()
             .and_then(|value| value.parse::<u32>().ok())
             .filter(|uid| *uid >= FEDERATED_UID_HIGH_BIT && *uid != ANON_UID);
-        return uid.unwrap_or(ANON_UID);
+        let claims_ok = match parts.next() {
+            None => true,
+            Some(raw) => raw.parse::<u64>().is_ok() && parts.next().is_none(),
+        };
+        return if claims_ok { uid.unwrap_or(ANON_UID) } else { ANON_UID };
     }
     let rest = text.strip_prefix("native:").or_else(|| text.strip_prefix("uid:")).unwrap_or(text);
     let uid = match rest {
@@ -45,7 +49,7 @@ pub fn default_principal(uname: &[u8]) -> u32 {
             Err(_) => return ANON_UID,
         },
     };
-    if uid == ANON_UID { ANON_UID } else { uid }
+    if uid >= FEDERATED_UID_HIGH_BIT || uid == ANON_UID { ANON_UID } else { uid }
 }
 
 /// A file in a message or MIME-part directory.
@@ -537,7 +541,7 @@ impl MailFs {
         }
     }
 
-    fn ctl(&mut self, data: &[u8]) -> P9Result<()> {
+    fn ctl(&mut self, principal: u32, data: &[u8]) -> P9Result<()> {
         let text = String::from_utf8_lossy(data);
         for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
             let mut words = line.splitn(2, char::is_whitespace);
@@ -545,8 +549,24 @@ impl MailFs {
             let rest = words.next().unwrap_or("").trim();
             match verb {
                 "open" => {
-                    if rest.is_empty() {
+                    if rest.is_empty() || rest.contains('\0') {
                         return Err(String::from("open requires a mailbox path"));
+                    }
+                    if Path::new(rest)
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        return Err(String::from("path traversal refused"));
+                    }
+                    if self.rbac.is_some() {
+                        if !rest.starts_with('/') {
+                            return Err(String::from("permission denied"));
+                        }
+                        self.authorize(principal, rest, PermMask::READ)?;
+                        if let Some(name) = Path::new(rest).file_name().and_then(|n| n.to_str()) {
+                            let target_scope = format!("/mail/fs/{name}");
+                            self.authorize(principal, &target_scope, PermMask::WRITE)?;
+                        }
                     }
                     self.load_mbox(rest).map_err(|err| format!("open {rest}: {err}"))?;
                 }
@@ -601,12 +621,12 @@ fn file_data(message: &Message, file: MailFile, mailbox: &Mailbox, index: usize)
     }
 }
 
-fn slice_at(bytes: &[u8], offset: i64, count: usize) -> Vec<u8> {
-    let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+fn slice_at(bytes: &[u8], offset: i64, count: usize) -> P9Result<Vec<u8>> {
+    let offset = usize::try_from(offset).map_err(|_| String::from("bad offset"))?;
     if offset >= bytes.len() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    bytes[offset..(offset + count).min(bytes.len())].to_vec()
+    Ok(bytes[offset..offset.saturating_add(count).min(bytes.len())].to_vec())
 }
 
 fn parent(node: &MailNode) -> MailNode {
@@ -620,8 +640,8 @@ fn parent(node: &MailNode) -> MailNode {
             }
         }
         MailNode::PartFile { msg, path, .. } => MailNode::Part { msg: *msg, path: path.clone() },
-        MailNode::Msg(_) | MailNode::Ctl | MailNode::Mbox => MailNode::Mbox,
-        MailNode::Root => MailNode::Root,
+        MailNode::Msg(_) | MailNode::Ctl => MailNode::Mbox,
+        MailNode::Mbox | MailNode::Root => MailNode::Root,
     }
 }
 
@@ -723,6 +743,9 @@ impl Handler for MailFs {
                     if number == 0 || number > part.parts().len() {
                         return Err(format!("no message part {number}"));
                     }
+                    if path.len() >= 32 {
+                        return Err(String::from("mime nesting depth exceeded"));
+                    }
                     let mut child = path.clone();
                     child.push(number - 1);
                     MailNode::Part { msg: *msg, path: child }
@@ -742,8 +765,17 @@ impl Handler for MailFs {
             .as_ref()
             .and_then(|aux| aux.node.clone())
             .ok_or_else(|| String::from("unknown fid"))?;
-        let writing = mode & 3 != r9_9p::OREAD;
-        let need = if writing { PermMask::WRITE } else { PermMask::READ };
+        if mode & r9_9p::OTRUNC != 0 || (mode & 3) == r9_9p::OEXEC {
+            return Err(String::from("permission denied"));
+        }
+        let access = mode & 3;
+        let writing = access == r9_9p::OWRITE || access == r9_9p::ORDWR;
+        let need = match access {
+            r9_9p::OREAD => PermMask::READ,
+            r9_9p::OWRITE => PermMask::WRITE,
+            r9_9p::ORDWR => PermMask::READ.union(PermMask::WRITE),
+            _ => return Err(String::from("permission denied")),
+        };
         self.authorize(principal, &self.node_path(&node), need)?;
         if writing && node.is_dir() {
             return Err(String::from("is a directory"));
@@ -775,17 +807,20 @@ impl Handler for MailFs {
                     all.extend_from_slice(&record);
                 }
             }
-            slice_at(&all, offset, buf.len())
+            slice_at(&all, offset, buf.len())?
         } else {
             let data = self.node_data(&node)?;
-            slice_at(&data, offset, buf.len())
+            slice_at(&data, offset, buf.len())?
         };
         let n = data.len().min(buf.len());
         buf[..n].copy_from_slice(&data[..n]);
         Ok(n)
     }
 
-    fn write(&mut self, fid: &mut Fid<Self::Aux>, _offset: i64, data: &[u8]) -> P9Result<u32> {
+    fn write(&mut self, fid: &mut Fid<Self::Aux>, offset: i64, data: &[u8]) -> P9Result<u32> {
+        if offset < 0 {
+            return Err(String::from("bad offset"));
+        }
         let principal = self.principal(fid)?;
         let node = fid
             .aux
@@ -795,7 +830,7 @@ impl Handler for MailFs {
         self.authorize(principal, &self.node_path(&node), PermMask::WRITE)?;
         match node {
             MailNode::Ctl => {
-                self.ctl(data)?;
+                self.ctl(principal, data)?;
                 Ok(data.len() as u32)
             }
             node if node.is_dir() => Err(String::from("is a directory")),

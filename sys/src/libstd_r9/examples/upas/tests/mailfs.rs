@@ -591,3 +591,85 @@ fn rbac_reload_demotes_an_open_body_fid() {
     assert_eq!(fs.reload_policy(mail_policy(3, true, false)).expect("policy reload"), 3);
     assert_eq!(rread(&rpc(&mut server, &mut fs, read(6, 1, 0, 8192))), b"first body\r\n");
 }
+
+#[test]
+fn ctl_open_blocks_path_traversal_and_rbac_enforces_open_and_principals() {
+    assert_eq!(
+        default_principal(b"native:2147488308"),
+        r9_rbac::ANON_UID,
+        "native prefix must not spoof a federated high-bit UID"
+    );
+    assert_eq!(
+        default_principal(b"federated:2147488308:notanumber"),
+        r9_rbac::ANON_UID,
+        "malformed federated claims must fail closed to ANON_UID"
+    );
+
+    // 1. Path traversal in ctl open is refused even without RBAC.
+    let mut fs = MailFs::with_mbox(&simple_mbox());
+    let replies = talk(
+        &mut fs,
+        &[
+            version(0),
+            attach(1, 0),
+            walk(2, 0, 1, &["mbox", "ctl"]),
+            open(3, 1, r9_9p::ORDWR),
+            write(4, 1, "open ../etc/passwd\n"),
+        ],
+    );
+    assert!(matches!(&replies[4], Msg::Rerror { .. }), "traversal must be refused: {:?}", replies[4]);
+
+    // 2. Walking .. from mbox returns to root (lists "mbox", not "ctl").
+    let replies = talk(
+        &mut fs,
+        &[
+            version(0),
+            attach(1, 0),
+            walk(2, 0, 1, &["mbox", ".."]),
+            open(3, 1, r9_9p::OREAD),
+            read(4, 1, 0, 8192),
+        ],
+    );
+    assert_eq!(stat_names(&rread(&replies[4])), vec![String::from("mbox")]);
+
+    // 3. Under RBAC, ORDWR on ctl requires BOTH READ and WRITE (write-only curly must be denied).
+    let mut rbac_fs =
+        MailFs::with_mbox_rbac(&simple_mbox(), mail_policy(1, false, true), default_principal);
+    let replies = talk(
+        &mut rbac_fs,
+        &[
+            version(0),
+            attach_as(1, 0, "curly"),
+            walk(2, 0, 1, &["mbox", "ctl"]),
+            open(3, 1, r9_9p::ORDWR),
+        ],
+    );
+    assert!(
+        matches!(&replies[3], Msg::Rerror { ename, .. } if ename == b"permission denied"),
+        "ORDWR without READ permission must be denied: {:?}",
+        replies[3]
+    );
+
+    // 4. Under RBAC, ctl open cannot load an arbitrary host file outside allowed scopes.
+    let mut rbac_fs =
+        MailFs::with_mbox_rbac(&simple_mbox(), mail_policy(1, true, true), default_principal);
+    let tmp = std::env::temp_dir().join(format!("upas-rbac-escape-{}.mbox", std::process::id()));
+    std::fs::write(&tmp, simple_mbox()).unwrap();
+    let cmd = format!("open {}\n", tmp.display());
+    let replies = talk(
+        &mut rbac_fs,
+        &[
+            version(0),
+            attach_as(1, 0, "curly"),
+            walk(2, 0, 1, &["mbox", "ctl"]),
+            open(3, 1, r9_9p::OWRITE),
+            write(4, 1, &cmd),
+        ],
+    );
+    let _ = std::fs::remove_file(&tmp);
+    assert!(
+        matches!(&replies[4], Msg::Rerror { ename, .. } if ename == b"permission denied"),
+        "ctl open to unauthorized host path must be denied under RBAC: {:?}",
+        replies[4]
+    );
+}

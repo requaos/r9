@@ -6,6 +6,9 @@
 
 use std::collections::BTreeMap;
 
+const MAX_MIME_DEPTH: usize = 32;
+const MAX_GROUP_DEPTH: usize = 16;
+
 /// One unfolded header field.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Header {
@@ -278,13 +281,20 @@ impl Message {
     /// The first `text/plain` body, recursing through multiparts, with its
     /// transfer encoding decoded.
     pub fn text_body(&self) -> Vec<u8> {
+        self.text_body_depth(0)
+    }
+
+    fn text_body_depth(&self, depth: usize) -> Vec<u8> {
         let content_type = self.content_type();
         if content_type.is_multipart() {
+            if depth >= MAX_MIME_DEPTH {
+                return Vec::new();
+            }
             for part in self.parts() {
                 if part.content_type().full_type() == "text/plain" {
-                    return part.text_body();
+                    return part.text_body_depth(depth + 1);
                 }
-                let text = part.text_body();
+                let text = part.text_body_depth(depth + 1);
                 if !text.is_empty() {
                     return text;
                 }
@@ -501,23 +511,24 @@ pub fn split_address_list(value: &str) -> Vec<String> {
 pub fn parse_addresses(value: &str) -> Vec<Address> {
     let mut out = Vec::new();
     for field in split_address_list(value) {
-        push_address(&mut out, &field);
+        push_address(&mut out, &field, 0);
     }
     out
 }
 
-fn push_address(out: &mut Vec<Address>, field: &str) {
+fn push_address(out: &mut Vec<Address>, field: &str, depth: usize) {
     let field = strip_comments(field).trim().to_owned();
     if field.is_empty() {
         return;
     }
     // A group: `name: a@b, c@d;` — parse the members.
-    if let Some(colon) = field.find(':')
+    if depth < MAX_GROUP_DEPTH
+        && let Some(colon) = field.find(':')
         && !field[..colon].contains('@')
         && field.ends_with(';')
     {
         for member in split_address_list(&field[colon + 1..field.len() - 1]) {
-            push_address(out, &member);
+            push_address(out, &member, depth + 1);
         }
         return;
     }
@@ -582,6 +593,9 @@ pub fn parse_date(value: &str) -> Option<DateTime> {
         return None;
     }
     let day: u8 = tokens[0].trim_end_matches(',').parse().ok()?;
+    if !(1..=31).contains(&day) {
+        return None;
+    }
     let month = month_number(tokens[1])?;
     let year_text = tokens[2];
     let mut year: i32 = year_text.parse().ok()?;
@@ -592,6 +606,9 @@ pub fn parse_date(value: &str) -> Option<DateTime> {
     let hour: u8 = time.first()?.parse().ok()?;
     let minute: u8 = time.get(1)?.parse().ok()?;
     let second: u8 = time.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
     let zone = tokens.get(4).copied().unwrap_or("").to_owned();
     Some(DateTime { day, month, year, hour, minute, second, zone })
 }
@@ -696,7 +713,7 @@ fn base64_value(byte: u8) -> Option<u8> {
 
 /// Decode Base64, ignoring ASCII whitespace and accepting missing padding.
 pub fn decode_base64(input: &[u8]) -> Result<Vec<u8>, MimeError> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut out = Vec::with_capacity((input.len() / 4).saturating_mul(3));
     let mut accumulator: u32 = 0;
     let mut bits: u32 = 0;
     let mut padding = false;
@@ -728,7 +745,7 @@ pub fn decode_base64(input: &[u8]) -> Result<Vec<u8>, MimeError> {
 /// Encode bytes as standard Base64 with padding.
 pub fn encode_base64(input: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3).saturating_mul(4));
     for chunk in input.chunks(3) {
         let b0 = u32::from(chunk[0]);
         let b1 = chunk.get(1).map(|&b| u32::from(b)).unwrap_or(0);
@@ -862,10 +879,19 @@ impl Mbox {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         for message in &self.messages {
-            if message.from_line.is_empty() {
+            let clean: String = message
+                .from_line
+                .chars()
+                .filter(|&ch| ch != '\r' && ch != '\n')
+                .collect();
+            if clean.is_empty() {
                 out.extend_from_slice(b"From MAILER-DAEMON\n");
+            } else if clean.starts_with("From ") {
+                out.extend_from_slice(clean.as_bytes());
+                out.push(b'\n');
             } else {
-                out.extend_from_slice(message.from_line.as_bytes());
+                out.extend_from_slice(b"From ");
+                out.extend_from_slice(clean.as_bytes());
                 out.push(b'\n');
             }
             let raw = message.message.raw();
@@ -1054,5 +1080,42 @@ body line one\r\nbody line two\r\n";
             let _ = parse_date(&String::from_utf8_lossy(&bytes));
             let _ = ContentType::parse(&String::from_utf8_lossy(&bytes));
         }
+    }
+
+    #[test]
+    fn date_range_and_mbox_from_line_sanitization_and_depth_bounds() {
+        assert!(parse_date("99 Jan 2026 99:99:99 +0000").is_none());
+        assert!(parse_date("0 Jan 2026 10:00:00 +0000").is_none());
+
+        let mut mbox = Mbox::new();
+        mbox.add("From a@b\r\nBcc: evil@attacker", b"Subject: hi\n\nbody\n");
+        let serialized = String::from_utf8(mbox.to_bytes()).unwrap();
+        let first_line = serialized.lines().next().unwrap();
+        assert!(
+            !serialized.contains("\nBcc: evil@attacker"),
+            "newlines in from_line must not inject headers: {serialized:?}"
+        );
+        assert!(first_line.starts_with("From "));
+
+        // Deeply nested groups and multiparts must terminate within bounded recursion.
+        let deep_group = format!("{}a@b{}", "g:".repeat(200), ";".repeat(200));
+        let _ = parse_addresses(&deep_group);
+
+        let mut body = b"leaf".to_vec();
+        for level in (0..64).rev() {
+            let b = format!("b{level}");
+            let mut next = Vec::new();
+            next.extend_from_slice(
+                format!("Content-Type: multipart/mixed; boundary={b}\r\n\r\n--{b}\r\n").as_bytes(),
+            );
+            next.extend_from_slice(&body);
+            next.extend_from_slice(format!("\r\n--{b}--\r\n").as_bytes());
+            body = next;
+        }
+        let msg = Message::parse(&body);
+        assert!(
+            msg.text_body().is_empty(),
+            "multipart deeper than MAX_MIME_DEPTH must stop recursing"
+        );
     }
 }
