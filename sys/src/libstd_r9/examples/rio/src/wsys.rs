@@ -280,7 +280,7 @@ impl WsysFs {
                         FileView::Bytes(format!("{id}\n").into_bytes())
                     }
                     WsysFile::Snarf => FileView::Bytes(self.wm.snarf().to_vec()),
-                    WsysFile::Scroll => FileView::Bytes(self.wm.scroll_step().text().into_bytes()),
+                    WsysFile::Scroll => FileView::Bytes(crate::window::scroll_file_text(self.wm.scroll_step()).into_bytes()),
                 })
             }
             _ => Err(String::from("is a directory")),

@@ -97,28 +97,13 @@ pub enum MouseDelivery {
     Native,
 }
 
-/// Lines a wheel detent scrolls, as the read-only `scroll` file reports it.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum ScrollStep {
-    /// A fixed number of lines (at least one).
-    Lines(u32),
-    /// One visible page.
-    Page,
-}
+pub use r9_desktop_config::ScrollStep;
 
-impl Default for ScrollStep {
-    fn default() -> Self {
-        Self::Lines(1)
-    }
-}
-
-impl ScrollStep {
-    /// The `scroll` file text: `N\n` or `page\n`.
-    pub fn text(self) -> String {
-        match self {
-            Self::Lines(n) => format!("{}\n", n.max(1)),
-            Self::Page => String::from("page\n"),
-        }
+/// The read-only `scroll` file text: `N\n` or `page\n`.
+pub fn scroll_file_text(step: ScrollStep) -> String {
+    match step {
+        ScrollStep::Lines(n) => format!("{}\n", n.max(1)),
+        ScrollStep::Page => String::from("page\n"),
     }
 }
 
@@ -288,7 +273,7 @@ impl WindowManager {
             snarf: Vec::new(),
             snarf_version: 1,
             mouse_delivery: MouseDelivery::Wsys,
-            scroll_step: ScrollStep::default(),
+            scroll_step: ScrollStep::Lines(1),
             vdesk: VdeskManager::new(screen.dx().max(1) as u32, screen.dy().max(1) as u32),
         }
     }
