@@ -181,13 +181,17 @@ impl MeshBeaconV1 {
             magic: MESH_BEACON_MAGIC,
             version,
             beacon_epoch: u16::from_le_bytes([buf[8], buf[9]]),
-            nonce: u64::from_le_bytes(buf[10..18].try_into().expect("8")),
+            nonce: u64::from_le_bytes([
+                buf[10], buf[11], buf[12], buf[13], buf[14], buf[15], buf[16], buf[17],
+            ]),
             node_id,
             domain_hash,
             res_class,
             res_instance,
-            req_group: u64::from_le_bytes(buf[82..90].try_into().expect("8")),
-            cert_serial: u32::from_le_bytes(buf[90..94].try_into().expect("4")),
+            req_group: u64::from_le_bytes([
+                buf[82], buf[83], buf[84], buf[85], buf[86], buf[87], buf[88], buf[89],
+            ]),
+            cert_serial: u32::from_le_bytes([buf[90], buf[91], buf[92], buf[93]]),
             hop_limit: buf[94],
             reserved,
             net_addr,
@@ -246,10 +250,15 @@ fn padded_text(raw: &[u8; 16]) -> Result<String, WireError> {
     if raw[end..].iter().any(|&b| b != 0) {
         return Err(WireError::Text);
     }
-    if end == 0 || !raw[..end].iter().all(|b| b.is_ascii_graphic() && *b != b'/') {
+    let slice = &raw[..end];
+    if end == 0
+        || slice == b"."
+        || slice == b".."
+        || !slice.iter().all(|b| b.is_ascii_graphic() && *b != b'/')
+    {
         return Err(WireError::Text);
     }
-    String::from_utf8(raw[..end].to_vec()).map_err(|_| WireError::Text)
+    String::from_utf8(slice.to_vec()).map_err(|_| WireError::Text)
 }
 
 /// A local address and the link generation it was observed under.
@@ -370,18 +379,21 @@ impl BeaconMachine {
         if !changed && !due {
             return Ok(None);
         }
+        let mut candidate = self.beacon;
         if changed {
-            self.beacon.beacon_epoch = self.beacon.beacon_epoch.wrapping_add(1).max(1);
+            candidate.beacon_epoch = candidate.beacon_epoch.wrapping_add(1).max(1);
         }
-        self.last = Some(local);
         let (addr, family) = net_addr(local.ip);
-        self.beacon.net_addr = addr;
-        self.beacon.addr_family = family;
-        self.seq = self.seq.wrapping_add(1);
-        self.beacon.nonce = self.seq;
-        let tbs = self.beacon.encode_tbs();
-        self.beacon.signature = signer.sign(&tbs)?;
-        let wire = self.beacon.encode_wire();
+        candidate.net_addr = addr;
+        candidate.addr_family = family;
+        let next_seq = self.seq.wrapping_add(1);
+        candidate.nonce = next_seq;
+        let tbs = candidate.encode_tbs();
+        candidate.signature = signer.sign(&tbs)?;
+        let wire = candidate.encode_wire();
+        self.beacon = candidate;
+        self.seq = next_seq;
+        self.last = Some(local);
         self.next_due_ms = now_ms.saturating_add(self.period_ms);
         Ok(Some(Cycle {
             wire,
@@ -481,7 +493,10 @@ pub fn node_id_from_ctl(dom: &str, text: &str) -> Option<[u8; 16]> {
     let want_dom = format!("dom={dom}");
     for line in text.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
-        if !fields.contains(&"proto=mesh_id") || !fields.contains(&want_dom.as_str()) {
+        if !fields.contains(&"proto=mesh_id")
+            || !fields.contains(&want_dom.as_str())
+            || fields.iter().any(|f| f.starts_with("disabled="))
+        {
             continue;
         }
         if let Some(hex) = fields.iter().find_map(|f| f.strip_prefix("cert="))
@@ -501,7 +516,7 @@ pub fn node_id_from_ctl(dom: &str, text: &str) -> Option<[u8; 16]> {
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(text.len() / 2);
@@ -529,7 +544,12 @@ pub fn addr_from_net(net_addr: &[u8; 16], family: u8) -> Option<IpAddr> {
 
 fn text16(text: &str) -> Result<[u8; 16], String> {
     let bytes = text.as_bytes();
-    if bytes.len() > 16 || !bytes.iter().all(|b| b.is_ascii_graphic() && *b != b'/') {
+    if bytes.is_empty()
+        || bytes.len() > 16
+        || bytes == b"."
+        || bytes == b".."
+        || !bytes.iter().all(|b| b.is_ascii_graphic() && *b != b'/')
+    {
         return Err(format!("{text}: a class/instance is 1..16 printable bytes"));
     }
     let mut out = [0u8; 16];
@@ -781,5 +801,55 @@ fe80::5254:ff:fe09:1                          1 6u
         short.extend_from_slice(&[1u8; 63]);
         assert_eq!(rpc_reply_signature(&short), None);
         assert_eq!(rpc_reply_signature(b"done ok"), None);
+    }
+
+    #[test]
+    fn beacon_rejects_traversal_empty_text_disabled_keys_and_keeps_state_on_sign_error() {
+        // Empty, ".", and ".." class/instance must be rejected in both BeaconConfig and decode_wire.
+        for bad in ["", ".", ".."] {
+            assert!(
+                BeaconConfig::new([1; 16], DOM, bad, "compute", 0, 1, 564, 4).is_err(),
+                "must reject class {bad:?}"
+            );
+            assert!(
+                BeaconConfig::new([1; 16], DOM, "gpu", bad, 0, 1, 564, 4).is_err(),
+                "must reject instance {bad:?}"
+            );
+        }
+        let mut traversal_wire = beacon().encode_wire();
+        traversal_wire[50..66].fill(0);
+        traversal_wire[50..52].copy_from_slice(b"..");
+        assert_eq!(MeshBeaconV1::decode_wire(&traversal_wire), Err(WireError::Text));
+
+        // Disabled mesh_id key must be skipped by node_id_from_ctl.
+        let ctl = format!(
+            "key proto=mesh_id dom={DOM} disabled=by.admin node={}\n\
+             key proto=mesh_id dom={DOM} node={}\n",
+            "11".repeat(16),
+            "22".repeat(16)
+        );
+        assert_eq!(node_id_from_ctl(DOM, &ctl), Some([0x22; 16]));
+
+        // Transient signer error on IP change must NOT swallow endpoint_changed on retry!
+        struct FailSigner;
+        impl Signer for FailSigner {
+            fn sign(&self, _tbs: &[u8; MESH_BEACON_TBS_LEN]) -> Result<[u8; 64], String> {
+                Err("transient rpc error".to_string())
+            }
+        }
+        let mut machine = BeaconMachine::new(config(), 1, 0);
+        let a = LocalAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 9, 1)), 1);
+        let first = machine.poll(0, a, &DalekSigner).unwrap().unwrap();
+        assert_eq!(first.epoch, 1);
+
+        let b = LocalAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 9, 2)), 1);
+        assert!(machine.poll(100, b, &FailSigner).is_err());
+        let retry = machine
+            .poll(150, b, &DalekSigner)
+            .unwrap()
+            .expect("retry after signer failure must immediately emit endpoint change");
+        assert!(retry.endpoint_changed);
+        assert_eq!(retry.epoch, 2);
+        assert_eq!(retry.nonce, 2);
     }
 }
