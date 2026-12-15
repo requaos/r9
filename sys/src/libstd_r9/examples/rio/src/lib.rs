@@ -8,6 +8,7 @@
 
 pub mod desktop;
 pub mod gpui_compositor;
+pub mod mousequeue;
 pub mod vdesk;
 pub mod wctl;
 pub mod windev;
