@@ -13,6 +13,7 @@ description = "Pure-Rust rio window manager and /dev/wsys 9P2000 multiplexer"
 [dependencies]
 guitools = { path = "../guitools" }
 r9-9p = { path = "../r9-9p" }
+r9-desktop-config = { path = "../../../lib/r9-desktop-config" }
 r9-draw = { path = "../../../lib/r9-draw" }
 r9-gpui = { path = "../../../lib/r9-gpui" }
 
