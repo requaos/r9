@@ -135,6 +135,11 @@ let
     "isolated/unknown-font-key.nix"
     "isolated/unknown-input-key.nix"
     "isolated/unknown-scroll-key.nix"
+    "isolated/unknown-desktop-key.nix"
+    "isolated/unknown-shadow-key-false-mkif.nix"
+    "isolated/unknown-theme-key-false-mkif.nix"
+    "isolated/unknown-color-role-false-mkif.nix"
+    "isolated/unknown-theme-key-false-ancestor-mkif.nix"
   ];
 
   fleetNodes = import ./fixtures/fleet-acme;

@@ -459,6 +459,49 @@ fn unknown_keys_in_new_groups_are_structural() {
 }
 
 #[test]
+fn unknown_desktop_keys_are_structural() {
+    for body in [
+        r#"services.desktop.themes.preset = "dark";"#,
+        "services.desktop.vdbar.height = 3;",
+        "services.desktop.plumber.rules = [ ];",
+    ] {
+        let err = structural(body);
+        assert!(err.to_string().contains("does not exist"), "{body}: {err}");
+    }
+}
+
+#[test]
+fn unknown_keys_under_false_conditions_are_structural() {
+    for body in [
+        "services.desktop.effects.dropShadow = lib.mkIf config.services.desktop.enable { blur = 3; };",
+        r##"services.desktop.theme = lib.mkIf false { accent = "#ffffff"; };"##,
+        r##"services.desktop = lib.mkIf false { theme.accent = "#ffffff"; };"##,
+        r##"services.desktop = { enable = false; theme.colors = lib.mkIf false { accent = "#ffffff"; }; };"##,
+        r##"services.desktop = lib.mkDefault (lib.mkIf false { theme.accent = "#ffffff"; });"##,
+        r##"services.desktop = lib.mkIf false (lib.mkForce { theme.accent = "#ffffff"; });"##,
+        r##"services.desktop = lib.mkIf false (lib.mkMerge [ { } { themes.preset = "dark"; } ]);"##,
+        "services = lib.mkIf false { desktop.vdbar.height = 3; };",
+        "services.desktop.input = lib.mkOverride 50 (lib.mkIf false { mouse.accel = 2; });",
+    ] {
+        let err = structural(body);
+        assert!(err.to_string().contains("does not exist"), "{body}: {err}");
+    }
+}
+
+#[test]
+fn known_keys_under_conditions_keep_their_meaning() {
+    let disabled = raw(
+        r#"services.desktop = { enable = false; theme = lib.mkIf false { preset = "dark"; borderWidth = 9; }; };"#,
+    );
+    let enabled = raw(
+        r#"services.desktop = { enable = true; theme = lib.mkIf config.services.desktop.enable { preset = "dark"; borderWidth = 9; }; };"#,
+    );
+    assert_ne!(disabled, enabled);
+    assert_eq!(enabled, raw(r#"services.desktop = { enable = true; theme = { preset = "dark"; borderWidth = 9; }; };"#));
+    assert_eq!(disabled, raw("services.desktop.enable = false;"));
+}
+
+#[test]
 fn wrong_types_are_type_errors() {
     for body in [
         r#"services.desktop.theme.borderWidth = "4";"#,
