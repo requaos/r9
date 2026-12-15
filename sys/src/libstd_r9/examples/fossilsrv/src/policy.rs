@@ -77,7 +77,7 @@ pub fn parse_key_file(path: impl AsRef<Path>) -> Result<[u8; 32], String> {
 /// Parse a key written as 64 hex digits.
 pub fn parse_key(text: &str) -> Result<[u8; 32], String> {
     let text = text.trim();
-    if text.len() != 64 {
+    if !text.is_ascii() || text.len() != 64 {
         return Err(format!("expected 64 hex digits, got {}", text.len()));
     }
     let mut key = [0u8; 32];
@@ -203,5 +203,12 @@ mod tests {
         let (bytes, key) = signed(1);
         assert!(decode_policy(&bytes[..RBAC_HEADER_LEN - 1], key).is_err());
         assert!(decode_policy(&[], key).is_err());
+    }
+
+    #[test]
+    fn non_ascii_64_byte_key_is_refused_without_panicking() {
+        let non_ascii = format!("a{}b", "é".repeat(31));
+        assert_eq!(non_ascii.len(), 64);
+        assert!(parse_key(&non_ascii).is_err());
     }
 }
