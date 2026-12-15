@@ -74,6 +74,11 @@ pub enum NixCfgError {
         code: &'static str,
         message: String,
     },
+    /// A definition for an undeclared option (structural, never coded).
+    UnknownOption {
+        attr_path: String,
+        span: Option<SourceSpan>,
+    },
     /// A bounded-subset evaluation failure that is not one of the more
     /// specific variants (unsupported syntax, arithmetic overflow, a failed
     /// `assert`, an unsupported lib function, ...).
@@ -140,6 +145,10 @@ impl fmt::Display for NixCfgError {
             Self::SchemaInvariant { code, message } => {
                 write!(f, "[{code}] schema validation failed: {message}")
             }
+            Self::UnknownOption { attr_path, span } => match span {
+                Some(s) => write!(f, "{s}: the option '{attr_path}' does not exist"),
+                None => write!(f, "the option '{attr_path}' does not exist"),
+            },
             Self::Eval { span, message } => write!(f, "{span}: evaluation error: {message}"),
             Self::Patch { message, span } => match span {
                 Some(s) => write!(f, "{s}: patch error: {message}"),
