@@ -1492,18 +1492,16 @@ pub struct Feedback {
 /// Physical samples → [`PointerMapper`] → logical samples → [`WindowedDesktop`].
 pub struct PointerInput {
     mapper: PointerMapper,
-    /// The missing-modifier warning was already reported by this process.
-    warned: bool,
 }
 
 impl PointerInput {
     pub fn new(spec: &r9_desktop_config::InputSpec) -> Self {
-        Self { mapper: PointerMapper::new(spec), warned: false }
+        Self { mapper: PointerMapper::new(spec) }
     }
 
     /// Rebuild the mapper for a new input spec, keeping the once-per-process warning state.
     pub fn rebuild(&mut self, spec: &r9_desktop_config::InputSpec) {
-        self.mapper = PointerMapper::new(spec);
+        self.mapper = self.mapper.rebuild(spec);
     }
 
     pub fn next_deadline(&self) -> Option<u64> {
@@ -1540,9 +1538,7 @@ impl PointerInput {
             at: now,
         });
         self.deliver(desk, out, ev.msec, &mut fb);
-        let warning = self.mapper.take_modifier_warning();
-        fb.modifier_warning = warning && !self.warned;
-        self.warned |= warning;
+        fb.modifier_warning = self.mapper.take_modifier_warning();
         fb
     }
 
