@@ -638,3 +638,45 @@ fn thousand_reloads_keep_state_bounded() {
     assert!(w.stats().requests >= 1000);
     assert!(w.stats().activations > 0);
 }
+
+#[test]
+fn polling_and_reload_requests_do_no_io_on_the_event_loop() {
+    use rio::config::ReloadStep;
+    let fs = MemFs::default();
+    fs.generation(1, Some(&cfg("dark", 2)), true);
+    fs.current("gen-0001\n");
+    let mut w = start(&fs, Selection::FollowCurrent);
+    fs.generation(2, Some(&cfg("light", 5)), true);
+    fs.current("gen-0002\n");
+
+    // The loop side takes no filesystem; only the worker reads `current`.
+    assert!(w.poll_probe(999).is_none());
+    let probe = w.poll_probe(1000).expect("due");
+    assert_eq!(w.next_deadline(), None, "no busy wait while a probe is outstanding");
+    assert!(w.poll_probe(5000).is_none(), "one probe at a time");
+    let before = fs.served.get();
+    let reading = probe.read(&fs);
+    assert!(fs.served.get() > before);
+    let request = w.observe(reading).expect("changed pointer");
+    assert_eq!(w.next_deadline(), Some(2000));
+    assert_eq!(w.offer(request.prepare(&fs, |_| ())), OfferOutcome::Staged);
+    w.try_activate(true, false).unwrap();
+    assert_eq!(border(&w), 5);
+
+    // Unchanged pointer: the reading is absorbed without a request.
+    let probe = w.poll_probe(2000).unwrap();
+    assert!(w.observe(probe.read(&fs)).is_none());
+
+    // Explicit reload while following goes through a probe too and always loads.
+    let ReloadStep::Probe(probe) = w.reload() else { panic!("following needs a probe") };
+    let request = w.observe(probe.read(&fs)).expect("explicit always loads");
+    assert!(request.explicit);
+
+    // Pinned reload needs no pointer read at all.
+    let fs2 = MemFs::default();
+    fs2.put("/etc/desk.cfg", &cfg("dark", 1));
+    let mut pinned =
+        start(&fs2, Selection::Pinned { path: "/etc/desk.cfg".into(), origin: PinOrigin::Env });
+    assert!(pinned.poll_probe(10_000).is_none());
+    assert!(matches!(pinned.reload(), ReloadStep::Load(r) if r.explicit));
+}

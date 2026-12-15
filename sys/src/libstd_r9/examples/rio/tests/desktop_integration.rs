@@ -334,11 +334,101 @@ fn reset_sample_cancels_capture_with_a_final_zero() {
     assert!(input.feed(&mut desk, &sample(100, 100, 0), 25).actions.iter().all(|a| forwarded(a) != Some((gui, 1))));
     assert!(input.is_neutral());
 
-    // Closing the captured client's mouse also cancels.
+    // Closing the captured client's mouse also cancels, and its final zero still reaches it.
     input.feed(&mut desk, &sample(100, 100, 1), 30);
+    assert_eq!(desk.capture, Some(gui));
     desk.set_mouse_open(gui, false);
-    assert!(desk.take_capture_lost());
     assert_eq!(desk.capture, None);
+    let fb = input.tick(&mut desk, 31);
+    assert_eq!(fb.actions.iter().filter_map(forwarded).collect::<Vec<_>>(), [(gui, 0)]);
+    assert!(!desk.take_capture_lost());
+}
+
+struct BlockingAssets {
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl rio::wallpaper::AssetSource for BlockingAssets {
+    fn read_bounded(&self, _path: &str, _limit: usize) -> io::Result<Vec<u8>> {
+        let _ = self.entered.send(());
+        let _ = self.release.lock().unwrap().recv();
+        let mut ppm = b"P6 2 2 255\n".to_vec();
+        ppm.extend([200, 10, 20].repeat(4));
+        Ok(ppm)
+    }
+}
+
+struct NoLoopIo;
+
+impl rio::wallpaper::AssetSource for NoLoopIo {
+    fn read_bounded(&self, path: &str, _limit: usize) -> io::Result<Vec<u8>> {
+        panic!("event loop read asset {path}");
+    }
+}
+
+#[test]
+fn blocking_wallpaper_read_never_stalls_pointer_input() {
+    use r9_desktop_config::{Fit, WallpaperSpec};
+    use std::sync::{Mutex, mpsc};
+    let resolved = ResolvedDesktop {
+        wallpaper: Some(WallpaperSpec { path: "/lib/wall.ppm".into(), fit: Fit::Stretch }),
+        ..ResolvedDesktop::default()
+    };
+    let PreparedStyle { style, font, .. } = prepare_style(&resolved, &StdFontSource);
+    let (mut desk, _) = WindowedDesktop::with_style(SCREEN, style);
+    let gui = gui_window(&mut desk, Rectangle::from_coords(40, 40, 240, 200));
+    let mut renderer = SceneRenderer::new(NoLoopIo, font, &desk.style.theme);
+    let mut input = PointerInput::new(&desk.style.resolved.input);
+
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let assets = BlockingAssets { entered: entered_tx, release: Mutex::new(release_rx) };
+    let worker_resolved = resolved.clone();
+    let worker = std::thread::spawn(move || {
+        rio::desktop::prepare_style_with(&worker_resolved, &StdFontSource, &assets, Some((480, 320)))
+    });
+    entered.recv().unwrap();
+
+    // The asset read is blocked; the loop keeps routing samples and painting frames.
+    let desktop_px = px(desk.style.theme.desktop);
+    let mut forwarded_downs = 0;
+    let mut frame = Image::new(1, 1);
+    for n in 0..100u64 {
+        let fb = input.feed(&mut desk, &sample(100, 100, (n % 2) as i32), n * 10);
+        forwarded_downs += fb.actions.iter().filter_map(forwarded).filter(|&(w, b)| w == gui && b == 1).count();
+        renderer.render(&mut frame, &desk);
+        assert_eq!(frame.pixels[0], desktop_px);
+    }
+    assert_eq!(forwarded_downs, 50);
+
+    release.send(()).unwrap();
+    let prepared = worker.join().unwrap();
+    apply_activation(&mut desk, &mut renderer, &mut input, prepared, true);
+    renderer.render(&mut frame, &desk);
+    assert_eq!(frame.pixels[0], Px::rgba(200, 10, 20, 255));
+    let stats = renderer.wallpaper.stats();
+    assert_eq!((stats.reads, stats.decodes), (1, 1));
+    assert_eq!(renderer.perf().wallpaper_rescales, 0, "fitted off the loop for the current screen");
+}
+
+#[test]
+fn modifier_warning_prints_once_across_reloads() {
+    let mut resolved = ResolvedDesktop::default();
+    resolved.input.bindings = vec![MouseBinding::parse("ctrl+right=button2").unwrap()];
+    let (mut desk, _) = WindowedDesktop::with_style(SCREEN, prepare_style(&resolved, &StdFontSource).style);
+    let mut renderer = renderer_for(&desk);
+    let mut input = PointerInput::new(&desk.style.resolved.input);
+    let bare = |b| PointerSample { event: mouse(5, 5, b), modifiers: None, reset: None, seq: None };
+    let mut warnings = 0;
+    for round in 0..3u64 {
+        for (n, b) in [4, 0].into_iter().enumerate() {
+            warnings += usize::from(input.feed(&mut desk, &bare(b), round * 100 + n as u64).modifier_warning);
+        }
+        desk.menu = None;
+        apply_activation(&mut desk, &mut renderer, &mut input, prepare_style(&resolved, &StdFontSource), false);
+    }
+    assert_eq!(warnings, 1);
 }
 
 fn console(desk: &WindowedDesktop, id: WinId) -> (ConsoleLayout, usize) {

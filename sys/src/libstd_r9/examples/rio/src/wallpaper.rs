@@ -122,6 +122,82 @@ pub fn render(
     }
 }
 
+/// `render` as a straight-alpha raster image.
+pub fn fitted(source: &Image, fit: Fit, fallback: Rgba, width: u32, height: u32) -> Image {
+    let mut bytes = Vec::new();
+    render(source, fit, fallback, width, height, &mut bytes);
+    let pixels = bytes.chunks_exact(4).map(|p| guitools::Rgba::rgba(p[0], p[1], p[2], p[3])).collect();
+    Image { width, height, pixels }
+}
+
+/// One wallpaper read and decoded, normally off the event loop.
+#[derive(Clone, Debug)]
+pub struct DecodedSource {
+    pub path: String,
+    pub image: Result<Image, String>,
+    /// The asset was read (it may still have failed to decode).
+    pub read: bool,
+    pub decoded: bool,
+}
+
+/// Bounded read, sniff and decode of `path`.
+pub fn load_source(assets: &dyn AssetSource, path: &str) -> DecodedSource {
+    let mut out =
+        DecodedSource { path: path.to_string(), image: Err(String::new()), read: true, decoded: false };
+    out.image = (|| {
+        let data = assets
+            .read_bounded(path, MAX_INPUT_BYTES)
+            .map_err(|err| format!("unavailable: {err}"))?;
+        if data.len() > MAX_INPUT_BYTES {
+            return Err(DecodeError::OverBudget.to_string());
+        }
+        let format = sniff(&data, path).ok_or_else(|| DecodeError::Unsupported.to_string())?;
+        out.decoded = true;
+        codec::decode_bounded(&data, format, BOUNDS).map_err(|err| err.to_string())
+    })();
+    out
+}
+
+/// A screen-sized fit computed together with its source.
+#[derive(Clone, Debug)]
+pub struct Fitted {
+    pub width: u32,
+    pub height: u32,
+    pub fit: Fit,
+    pub fallback: Rgba,
+    pub image: Image,
+}
+
+/// A decoded source plus, when the screen size is known, its fitted raster.
+#[derive(Clone, Debug)]
+pub struct PreparedWallpaper {
+    pub source: DecodedSource,
+    pub fitted: Option<Fitted>,
+}
+
+/// Read, decode and fit `spec` for `screen`; all the asset work a reload needs.
+pub fn prepare(
+    assets: &dyn AssetSource,
+    spec: &WallpaperSpec,
+    fallback: Rgba,
+    screen: Option<(u32, u32)>,
+) -> PreparedWallpaper {
+    let source = load_source(assets, &spec.path);
+    let fallback = Rgba::rgb(fallback.r, fallback.g, fallback.b);
+    let fit = spec.fit.resolved();
+    let fitted = match (&source.image, screen) {
+        (Ok(image), Some((width, height))) => Some(Fitted {
+            width,
+            height,
+            fit,
+            fallback,
+            image: fitted(image, fit, fallback, width, height),
+        }),
+        _ => None,
+    };
+    PreparedWallpaper { source, fitted }
+}
+
 /// What the desktop should paint beneath everything else.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Backdrop<'a> {
@@ -251,42 +327,38 @@ impl<S: AssetSource> WallpaperCache<S> {
 
     /// The decoded source id for `path` at this revision, or `None` on failure.
     fn load(&mut self, path: &str) -> Option<u64> {
-        let cached =
-            self.source.as_ref().is_some_and(|s| s.path == path && s.revision == self.revision);
-        if !cached {
-            let image = match self.read_and_decode(path) {
-                Ok(image) => Some(image),
-                Err(why) => {
-                    self.stats.failures += 1;
-                    if self.diagnosed.insert(path.to_string()) {
-                        self.diagnostics
-                            .push(format!("rio: wallpaper {path}: {why}; using solid colour"));
-                    }
-                    None
-                }
-            };
-            self.next_id += 1;
-            self.source = Some(Source {
-                path: path.to_string(),
-                revision: self.revision,
-                id: self.next_id,
-                image,
-            });
+        if self.cached_source(path).is_none() {
+            let decoded = load_source(&self.assets, path);
+            self.install(decoded);
         }
         self.source.as_ref().filter(|s| s.image.is_some()).map(|s| s.id)
     }
 
-    fn read_and_decode(&mut self, path: &str) -> Result<Image, String> {
-        self.stats.reads += 1;
-        let data = self
-            .assets
-            .read_bounded(path, MAX_INPUT_BYTES)
-            .map_err(|err| format!("unavailable: {err}"))?;
-        if data.len() > MAX_INPUT_BYTES {
-            return Err(DecodeError::OverBudget.to_string());
-        }
-        let format = sniff(&data, path).ok_or_else(|| DecodeError::Unsupported.to_string())?;
-        self.stats.decodes += 1;
-        codec::decode_bounded(&data, format, BOUNDS).map_err(|err| err.to_string())
+    /// Adopt a source decoded elsewhere as this revision's; returns its id when usable.
+    pub fn install(&mut self, decoded: DecodedSource) -> Option<u64> {
+        let DecodedSource { path, image, read, decoded } = decoded;
+        self.stats.reads += u64::from(read);
+        self.stats.decodes += u64::from(decoded);
+        let image = match image {
+            Ok(image) => Some(image),
+            Err(why) => {
+                self.stats.failures += 1;
+                if self.diagnosed.insert(path.clone()) {
+                    self.diagnostics.push(format!("rio: wallpaper {path}: {why}; using solid colour"));
+                }
+                None
+            }
+        };
+        self.next_id += 1;
+        self.source = Some(Source { path, revision: self.revision, id: self.next_id, image });
+        self.source.as_ref().filter(|s| s.image.is_some()).map(|s| s.id)
+    }
+
+    /// The installed source for `path` at this revision, without any I/O.
+    pub fn cached_source(&self, path: &str) -> Option<(u64, Option<&Image>)> {
+        self.source
+            .as_ref()
+            .filter(|s| s.path == path && s.revision == self.revision)
+            .map(|s| (s.id, s.image.as_ref()))
     }
 }

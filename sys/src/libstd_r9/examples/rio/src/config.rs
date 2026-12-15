@@ -497,6 +497,34 @@ pub struct WatcherStats {
     pub pending: bool,
 }
 
+/// A read of `current` the event loop hands to a worker; it holds no handle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PointerProbe {
+    pub explicit: bool,
+    root: CfgRoot,
+}
+
+impl PointerProbe {
+    /// The only filesystem access of a poll; runs off the event loop.
+    pub fn read(&self, fs: &dyn ConfigFs) -> PointerReading {
+        PointerReading { explicit: self.explicit, state: read_pointer(fs, &self.root) }
+    }
+}
+
+/// A probe's result, fed back to [`ConfigWatcher::observe`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PointerReading {
+    pub explicit: bool,
+    pub state: PointerState,
+}
+
+/// What an explicit reload needs next: a load job, or first a pointer read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReloadStep {
+    Load(ReloadRequest),
+    Probe(PointerProbe),
+}
+
 /// Owns the active snapshot and at most one staged replacement.
 pub struct ConfigWatcher<A = ()> {
     root: CfgRoot,
@@ -506,6 +534,7 @@ pub struct ConfigWatcher<A = ()> {
     latest: u64,
     seen: Option<PointerState>,
     next_poll: u64,
+    probing: bool,
     reported: VecDeque<u64>,
     diagnostics: VecDeque<String>,
     stats: WatcherStats,
@@ -528,6 +557,7 @@ impl<A> ConfigWatcher<A> {
             latest: 0,
             seen: None,
             next_poll: now_ms.saturating_add(POLL_INTERVAL_MS),
+            probing: false,
             reported: VecDeque::new(),
             diagnostics: VecDeque::new(),
             stats: WatcherStats::default(),
@@ -558,25 +588,51 @@ impl<A> ConfigWatcher<A> {
         self.pending.is_some()
     }
 
-    /// Next poll time while following `current`; `None` when pinned.
+    /// Next poll time while following `current`; `None` when pinned or a probe is outstanding.
     pub fn next_deadline(&self) -> Option<u64> {
-        matches!(self.selection, Selection::FollowCurrent).then_some(self.next_poll)
+        (matches!(self.selection, Selection::FollowCurrent) && !self.probing).then_some(self.next_poll)
     }
 
-    /// Reads `current` at most once per interval and requests a load only when it changed.
+    /// Synchronous [`Self::poll_probe`] + [`Self::observe`], for callers that may block.
     pub fn poll(&mut self, fs: &dyn ConfigFs, now_ms: u64) -> Option<ReloadRequest> {
-        if self.selection != Selection::FollowCurrent || now_ms < self.next_poll {
+        let probe = self.poll_probe(now_ms)?;
+        self.observe(probe.read(fs))
+    }
+
+    /// A due periodic read of `current`, at most one outstanding; does no I/O itself.
+    pub fn poll_probe(&mut self, now_ms: u64) -> Option<PointerProbe> {
+        if self.selection != Selection::FollowCurrent || self.probing || now_ms < self.next_poll {
             return None;
         }
         self.next_poll = now_ms.saturating_add(POLL_INTERVAL_MS);
-        let state = read_pointer(fs, &self.root);
-        if self.seen.as_ref() == Some(&state) {
-            return None;
-        }
-        Some(self.request(Target::Pointer(state), false))
+        self.probing = true;
+        Some(PointerProbe { explicit: false, root: self.root.clone() })
     }
 
-    /// The menu `reload` action: reread the selected source and retry assets.
+    /// Requests a load when a periodic reading changed, and always for an explicit one.
+    pub fn observe(&mut self, reading: PointerReading) -> Option<ReloadRequest> {
+        if !reading.explicit {
+            self.probing = false;
+            if self.seen.as_ref() == Some(&reading.state) {
+                return None;
+            }
+        }
+        Some(self.request(Target::Pointer(reading.state), reading.explicit))
+    }
+
+    /// The menu `reload` action without I/O: pinned sources load directly, followed ones probe first.
+    pub fn reload(&mut self) -> ReloadStep {
+        match &self.selection {
+            Selection::Pinned { path, .. } => {
+                ReloadStep::Load(self.request(Target::Pinned(path.clone()), true))
+            }
+            Selection::FollowCurrent => {
+                ReloadStep::Probe(PointerProbe { explicit: true, root: self.root.clone() })
+            }
+        }
+    }
+
+    /// Synchronous [`Self::reload`]: reread the selected source and retry assets.
     pub fn request_reload(&mut self, fs: &dyn ConfigFs) -> ReloadRequest {
         self.issue(fs, true)
     }
