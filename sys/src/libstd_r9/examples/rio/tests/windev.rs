@@ -179,7 +179,7 @@ fn m(x: i32, y: i32, buttons: i32, msec: u32) -> MouseEvent {
 fn irregular_chunked_reads_reassemble_exact_records() {
     let mut c = Client::new();
     c.open_mouse(2);
-    let events: Vec<MouseEvent> = (0..6).map(|i| m(i, i * 2, (i % 2) as i32, i as u32)).collect();
+    let events: Vec<MouseEvent> = (0..6).map(|i| m(i, i * 2, i % 2, i as u32)).collect();
     let mut expect = Vec::new();
     for ev in &events {
         c.shared.push_mouse(ev);
@@ -376,13 +376,45 @@ fn clunk_discards_that_fids_partial_record() {
 }
 
 #[test]
-fn notices_report_gui_mode_transitions() {
+fn notices_track_mouse_opens_separately_from_raw_cons() {
     let mut c = Client::new();
+    let tag = c.tag();
+    c.send(&Msg::Twalk { tag, fid: 1, newfid: 9, wname: vec![b"consctl".to_vec()] });
+    assert!(matches!(c.reply(), Msg::Rwalk { .. }));
+    let tag = c.tag();
+    c.send(&Msg::Topen { tag, fid: 9, mode: 2 });
+    assert!(matches!(c.reply(), Msg::Ropen { .. }));
+    let tag = c.tag();
+    c.send(&Msg::Twrite { tag, fid: 9, offset: 0, data: b"rawon".to_vec() });
+    assert!(matches!(c.reply(), Msg::Rwrite { .. }));
+    let next = || c.notices.recv_timeout(WAIT).unwrap();
+    assert_eq!(next(), WinDevNotice::GuiChanged { win_id: 3, active: true });
+    assert!(!c.shared.is_mouse_open());
+
     c.open_mouse(2);
-    assert_eq!(c.notices.recv_timeout(WAIT).unwrap(), WinDevNotice::GuiChanged { win_id: 3, active: true });
+    c.open_mouse(4);
+    assert!(c.shared.is_mouse_open());
+    assert_eq!(c.notices.recv_timeout(WAIT).unwrap(), WinDevNotice::MouseChanged { win_id: 3, open: true });
     c.clunk(2);
+    assert!(c.shared.is_mouse_open());
+    c.clunk(4);
+    assert!(!c.shared.is_mouse_open());
+    assert!(c.shared.is_gui_active());
+    assert_eq!(c.notices.recv_timeout(WAIT).unwrap(), WinDevNotice::MouseChanged { win_id: 3, open: false });
+    c.clunk(9);
     assert_eq!(
         c.notices.recv_timeout(WAIT).unwrap(),
         WinDevNotice::GuiChanged { win_id: 3, active: false }
     );
+    assert!(c.notices.recv_timeout(QUIET).is_err());
+}
+
+#[test]
+fn version_reset_releases_open_mouse_fids() {
+    let mut c = Client::new();
+    c.open_mouse(2);
+    assert!(c.shared.is_mouse_open());
+    c.send(&Msg::Tversion { tag: 0xffff, msize: 16384, version: VERSION.to_vec() });
+    assert!(matches!(c.reply(), Msg::Rversion { .. }));
+    assert!(!c.shared.is_mouse_open());
 }

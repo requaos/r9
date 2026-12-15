@@ -8,14 +8,17 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read, Write};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 
 use r9_9p::{
     DMDIR, HEADER_LEN, IO_HDR_SZ, Msg, NOFID, Qid, Stat, VERSION, read_message, write_message,
 };
 use r9_draw::geom::Rectangle;
-use r9_draw::input::{MOUSE_PACKET_LEN, MouseEvent};
+use r9_draw::input::MouseEvent;
 
+use crate::mousequeue::{MouseQueue, PushOutcome};
 use crate::window::WinId;
 
 /// Asynchronous notices sent from a window's 9P `/dev` server back to `rio`.
@@ -23,6 +26,8 @@ use crate::window::WinId;
 pub enum WinDevNotice {
     /// A GUI client opened (`true`) or closed (`false`) `/dev/mouse` (or raw `/dev/consctl`).
     GuiChanged { win_id: WinId, active: bool },
+    /// `/dev/mouse` gained its first open (`true`) or lost its last (`false`), independent of raw cons.
+    MouseChanged { win_id: WinId, open: bool },
     /// Text written directly to this window's `/dev/cons`.
     ConsWrite { win_id: WinId, text: String },
     /// A `wctl` verb written to this window's `/dev/wctl`.
@@ -128,15 +133,27 @@ struct WinDevInner {
     label: String,
     focused: bool,
     hidden: bool,
-    mouse_queue: VecDeque<[u8; MOUSE_PACKET_LEN]>,
-    mouse_partial: Option<([u8; MOUSE_PACKET_LEN], usize)>,
+    mouse: MouseQueue,
     mouse_opens: usize,
     cons_queue: VecDeque<u8>,
     cons_raw: bool,
     consctl_opens: usize,
-    active_reads: BTreeSet<(u32, u16)>,
-    flushed_tags: BTreeSet<u16>,
+    next_read: u64,
+    // Outstanding blocking reads by serial; serials never repeat, unlike reused 9P tags.
+    active_reads: BTreeMap<u64, (u32, u16)>,
+    flushed: BTreeSet<u64>,
     closed: bool,
+}
+
+impl WinDevInner {
+    fn gui_active(&self) -> bool {
+        self.mouse_opens > 0 || self.cons_raw
+    }
+
+    fn finish_read(&mut self, serial: u64) {
+        self.active_reads.remove(&serial);
+        self.flushed.remove(&serial);
+    }
 }
 
 /// Shared state between `rio`'s main loop and a window's 9P `/dev` server.
@@ -163,14 +180,14 @@ impl WinDevShared {
                 label,
                 focused: true,
                 hidden: false,
-                mouse_queue: VecDeque::new(),
-                mouse_partial: None,
+                mouse: MouseQueue::new(),
                 mouse_opens: 0,
                 cons_queue: VecDeque::new(),
                 cons_raw: false,
                 consctl_opens: 0,
-                active_reads: BTreeSet::new(),
-                flushed_tags: BTreeSet::new(),
+                next_read: 0,
+                active_reads: BTreeMap::new(),
+                flushed: BTreeSet::new(),
                 closed: false,
             }),
             mouse_cv: Condvar::new(),
@@ -179,49 +196,58 @@ impl WinDevShared {
         }
     }
 
+    fn lock(&self) -> MutexGuard<'_, WinDevInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn win_id(&self) -> WinId {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).win_id
+        self.lock().win_id
     }
 
     pub fn winname(&self) -> String {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).winname.clone()
+        self.lock().winname.clone()
     }
 
+    /// True while `/dev/mouse` is open or `/dev/consctl` is raw.
     pub fn is_gui_active(&self) -> bool {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.mouse_opens > 0 || g.cons_raw
+        self.lock().gui_active()
+    }
+
+    /// True while at least one fid has `/dev/mouse` open.
+    pub fn is_mouse_open(&self) -> bool {
+        self.lock().mouse_opens > 0
     }
 
     pub fn set_window_state(&self, inner_rect: Rectangle, focused: bool, hidden: bool) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.lock();
         let resized = g.inner_rect != inner_rect;
         g.inner_rect = inner_rect;
         g.focused = focused;
         g.hidden = hidden;
-        if resized && g.mouse_opens > 0 {
+        if resized && g.mouse_opens > 0 && !g.closed {
             let ev = MouseEvent { xy: inner_rect.min, resized: true, ..MouseEvent::default() };
-            g.mouse_queue.push_back(ev.encode_49b());
+            g.mouse.push(&ev);
             self.mouse_cv.notify_all();
         }
     }
 
-    pub fn push_mouse(&self, event: &MouseEvent) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.mouse_opens == 0 || g.closed {
-            return;
+    /// Deliver one pointer sample under the shared [`MouseQueue`] policy.
+    pub fn push_mouse(&self, event: &MouseEvent) -> PushOutcome {
+        let mut g = self.lock();
+        if g.closed {
+            return PushOutcome::Suppressed;
         }
-        // Coalesce consecutive plain motion packets if the client is behind.
-        if !event.resized && event.buttons == 0 && g.mouse_queue.len() > 8 {
-            g.mouse_queue.pop_back();
+        if g.mouse_opens == 0 {
+            g.mouse.observe(event);
+            return PushOutcome::Suppressed;
         }
-        if g.mouse_queue.len() < 128 {
-            g.mouse_queue.push_back(event.encode_49b());
-        }
+        let outcome = g.mouse.push(event);
         self.mouse_cv.notify_all();
+        outcome
     }
 
     pub fn push_cons_rune(&self, ch: char) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.lock();
         if g.closed {
             return;
         }
@@ -235,54 +261,65 @@ impl WinDevShared {
     }
 
     pub fn close(&self) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.lock();
         g.closed = true;
         self.mouse_cv.notify_all();
         self.cons_cv.notify_all();
     }
 
-    fn register_read(&self, fid: u32, tag: u16) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.active_reads.insert((fid, tag));
+    fn register_read(&self, fid: u32, tag: u16) -> u64 {
+        let mut g = self.lock();
+        g.next_read += 1;
+        let serial = g.next_read;
+        g.active_reads.insert(serial, (fid, tag));
+        serial
     }
 
-    fn read_mouse_blocking(&self, fid: u32, tag: u16, count: usize) -> Option<Vec<u8>> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.active_reads.insert((fid, tag));
-        let res = loop {
-            if g.flushed_tags.remove(&tag) {
-                break None;
-            }
-            if let Some((rec, at)) = g.mouse_partial.take() {
-                let n = count.min(MOUSE_PACKET_LEN - at);
-                let out = rec[at..at + n].to_vec();
-                if at + n < MOUSE_PACKET_LEN {
-                    g.mouse_partial = Some((rec, at + n));
+    // The writer is held across consume and reply, so a racing Tflush either cancels
+    // before any byte is taken or has its Rflush ordered after this Rread.
+    fn serve_mouse_read<W: Write>(
+        &self,
+        serial: u64,
+        fid: u32,
+        tag: u16,
+        count: usize,
+        writer: &Mutex<W>,
+    ) -> io::Result<()> {
+        let reader = u64::from(fid);
+        loop {
+            {
+                let mut g = self.lock();
+                loop {
+                    if g.flushed.contains(&serial) {
+                        g.finish_read(serial);
+                        return Ok(());
+                    }
+                    if g.closed || g.mouse.has_data_for(reader) {
+                        break;
+                    }
+                    g = self.mouse_cv.wait(g).unwrap_or_else(|e| e.into_inner());
                 }
-                break Some(out);
             }
-            if let Some(rec) = g.mouse_queue.pop_front() {
-                let n = count.min(MOUSE_PACKET_LEN);
-                let out = rec[..n].to_vec();
-                if n < MOUSE_PACKET_LEN {
-                    g.mouse_partial = Some((rec, n));
-                }
-                break Some(out);
+            let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = self.lock();
+            if g.flushed.contains(&serial) {
+                g.finish_read(serial);
+                return Ok(());
             }
-            if g.closed {
-                break Some(Vec::new());
+            let data = g.mouse.read(reader, count);
+            if data.is_empty() && !g.closed {
+                continue;
             }
-            g = self.mouse_cv.wait(g).unwrap_or_else(|e| e.into_inner());
-        };
-        g.active_reads.remove(&(fid, tag));
-        res
+            g.finish_read(serial);
+            drop(g);
+            return write_msg(&mut *w, &Msg::Rread { tag, data });
+        }
     }
 
-    fn read_cons_blocking(&self, fid: u32, tag: u16, count: usize) -> Option<Vec<u8>> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.active_reads.insert((fid, tag));
+    fn read_cons_blocking(&self, serial: u64, count: usize) -> Option<Vec<u8>> {
+        let mut g = self.lock();
         let res = loop {
-            if g.flushed_tags.remove(&tag) {
+            if g.flushed.contains(&serial) {
                 break None;
             }
             if !g.cons_queue.is_empty() {
@@ -295,33 +332,47 @@ impl WinDevShared {
             }
             g = self.cons_cv.wait(g).unwrap_or_else(|e| e.into_inner());
         };
-        g.active_reads.remove(&(fid, tag));
+        g.finish_read(serial);
         res
     }
 
-    fn cancel_tag(&self, tag: u16) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.active_reads.iter().any(|&(_, t)| t == tag) {
-            g.flushed_tags.insert(tag);
+    fn cancel_where(&self, pred: impl Fn(u32, u16) -> bool) {
+        let mut g = self.lock();
+        let hits: Vec<u64> =
+            g.active_reads.iter().filter(|&(_, &(f, t))| pred(f, t)).map(|(&s, _)| s).collect();
+        if !hits.is_empty() {
+            g.flushed.extend(hits);
             self.mouse_cv.notify_all();
             self.cons_cv.notify_all();
         }
+    }
+
+    fn cancel_tag(&self, tag: u16) {
+        self.cancel_where(|_, t| t == tag);
     }
 
     fn cancel_fid(&self, fid: u32) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let tags: Vec<u16> = g.active_reads.iter().filter(|&&(f, _)| f == fid).map(|&(_, t)| t).collect();
-        if !tags.is_empty() {
-            for tag in tags {
-                g.flushed_tags.insert(tag);
-            }
-            self.mouse_cv.notify_all();
-            self.cons_cv.notify_all();
+        self.cancel_where(|f, _| f == fid);
+    }
+
+    fn open_mouse(&self) -> Vec<WinDevNotice> {
+        let mut g = self.lock();
+        let was_gui = g.gui_active();
+        g.mouse_opens += 1;
+        if g.mouse_opens > 1 {
+            return Vec::new();
         }
+        g.mouse.clear();
+        let mut out = Vec::new();
+        if !was_gui {
+            out.push(WinDevNotice::GuiChanged { win_id: g.win_id, active: true });
+        }
+        out.push(WinDevNotice::MouseChanged { win_id: g.win_id, open: true });
+        out
     }
 
     fn snapshot_bytes(&self, node: DevNode) -> Vec<u8> {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.lock();
         match node {
             DevNode::WinName => g.winname.as_bytes().to_vec(),
             DevNode::WinId => format!("{}\n", g.win_id).into_bytes(),
@@ -389,9 +440,47 @@ fn write_msg<W: Write>(to: &mut W, msg: &Msg) -> io::Result<()> {
     to.flush()
 }
 
+type ReadReq = (u64, u16, usize);
+
 struct OpenFid {
     node: DevNode,
     opened: bool,
+    // Per-open mouse reader so one blocked fid never stalls another.
+    mouse_tx: Option<Sender<ReadReq>>,
+}
+
+impl OpenFid {
+    fn new(node: DevNode) -> Self {
+        Self { node, opened: false, mouse_tx: None }
+    }
+}
+
+fn spawn_mouse_worker<W: Write + Send + 'static>(
+    shared: &Arc<WinDevShared>,
+    writer: &Arc<Mutex<W>>,
+    fid: u32,
+) -> io::Result<(Sender<ReadReq>, JoinHandle<()>)> {
+    let (tx, rx) = channel::<ReadReq>();
+    let shared = Arc::clone(shared);
+    let writer = Arc::clone(writer);
+    let win_id = shared.win_id();
+    let handle = std::thread::Builder::new().name(format!("rio-dev-m-{win_id}-{fid}")).spawn(
+        move || {
+            while let Ok((serial, tag, count)) = rx.recv() {
+                if shared.serve_mouse_read(serial, fid, tag, count, &writer).is_err() {
+                    break;
+                }
+            }
+        },
+    )?;
+    Ok((tx, handle))
+}
+
+fn close_fid(shared: &WinDevShared, fid: u32, ofid: OpenFid, notify: &dyn Fn(WinDevNotice)) {
+    shared.cancel_fid(fid);
+    if ofid.opened {
+        release_open(shared, fid, ofid.node, notify);
+    }
 }
 
 /// Serve a window's `/dev` 9P2000 session over separate reader and writer halves
@@ -414,28 +503,14 @@ where
     let mut fids: BTreeMap<u32, OpenFid> = BTreeMap::new();
     let win_id = shared.win_id();
 
-    let (mouse_tx, mouse_rx) = std::sync::mpsc::channel::<(u32, u16, usize)>();
-    let mouse_worker = {
-        let shared_c = Arc::clone(&shared);
-        let writer_c = Arc::clone(&writer);
-        std::thread::Builder::new().name(format!("rio-dev-m-{win_id}")).spawn(move || {
-            while let Ok((fid, tag, max_count)) = mouse_rx.recv() {
-                if let Some(data) = shared_c.read_mouse_blocking(fid, tag, max_count) {
-                    let mut w = writer_c.lock().unwrap_or_else(|e| e.into_inner());
-                    if write_msg(&mut *w, &Msg::Rread { tag, data }).is_err() {
-                        break;
-                    }
-                }
-            }
-        })
-    };
-    let (cons_tx, cons_rx) = std::sync::mpsc::channel::<(u32, u16, usize)>();
+    let mut mouse_workers: Vec<JoinHandle<()>> = Vec::new();
+    let (cons_tx, cons_rx) = channel::<ReadReq>();
     let cons_worker = {
         let shared_c = Arc::clone(&shared);
         let writer_c = Arc::clone(&writer);
         std::thread::Builder::new().name(format!("rio-dev-c-{win_id}")).spawn(move || {
-            while let Ok((fid, tag, max_count)) = cons_rx.recv() {
-                if let Some(data) = shared_c.read_cons_blocking(fid, tag, max_count) {
+            while let Ok((serial, tag, max_count)) = cons_rx.recv() {
+                if let Some(data) = shared_c.read_cons_blocking(serial, max_count) {
                     let mut w = writer_c.lock().unwrap_or_else(|e| e.into_inner());
                     if write_msg(&mut *w, &Msg::Rread { tag, data }).is_err() {
                         break;
@@ -468,7 +543,9 @@ where
                 } else {
                     b"unknown".to_vec()
                 };
-                fids.clear();
+                for (fid, ofid) in std::mem::take(&mut fids) {
+                    close_fid(&shared, fid, ofid, &*notify);
+                }
                 send(&writer, &Msg::Rversion { tag, msize, version: reply_ver })?;
             }
             Msg::Tauth { tag, .. } => {
@@ -483,7 +560,7 @@ where
                     send(&writer, &Msg::Rerror { tag, ename: b"duplicate fid".to_vec() })?;
                     continue;
                 }
-                fids.insert(fid, OpenFid { node: DevNode::Root, opened: false });
+                fids.insert(fid, OpenFid::new(DevNode::Root));
                 send(&writer, &Msg::Rattach { tag, qid: DevNode::Root.qid(win_id) })?;
             }
             Msg::Tflush { tag, oldtag } => {
@@ -491,10 +568,14 @@ where
                 send(&writer, &Msg::Rflush { tag })?;
             }
             Msg::Twalk { tag, fid, newfid, wname } => {
-                let Some(base_node) = fids.get(&fid).map(|f| f.node) else {
+                let Some((base_node, base_open)) = fids.get(&fid).map(|f| (f.node, f.opened)) else {
                     send(&writer, &Msg::Rerror { tag, ename: b"unknown fid".to_vec() })?;
                     continue;
                 };
+                if base_open {
+                    send(&writer, &Msg::Rerror { tag, ename: b"walk of open fid".to_vec() })?;
+                    continue;
+                }
                 if newfid != fid && fids.contains_key(&newfid) {
                     send(&writer, &Msg::Rerror { tag, ename: b"duplicate fid".to_vec() })?;
                     continue;
@@ -524,7 +605,7 @@ where
                     continue;
                 }
                 if !failed {
-                    fids.insert(newfid, OpenFid { node: cur, opened: false });
+                    fids.insert(newfid, OpenFid::new(cur));
                 }
                 send(&writer, &Msg::Rwalk { tag, wqid })?;
             }
@@ -547,34 +628,33 @@ where
                     continue;
                 }
                 if !ofid.opened {
-                    ofid.opened = true;
                     match ofid.node {
                         DevNode::Mouse => {
-                            let became_active = {
-                                let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-                                let was = g.mouse_opens > 0 || g.cons_raw;
-                                g.mouse_opens += 1;
-                                !was
+                            let Ok((tx, handle)) = spawn_mouse_worker(&shared, &writer, fid) else {
+                                send(&writer, &Msg::Rerror { tag, ename: b"no mouse reader".to_vec() })?;
+                                continue;
                             };
-                            if became_active {
-                                notify(WinDevNotice::GuiChanged { win_id, active: true });
+                            ofid.mouse_tx = Some(tx);
+                            mouse_workers.retain(|h| !h.is_finished());
+                            mouse_workers.push(handle);
+                            for n in shared.open_mouse() {
+                                notify(n);
                             }
                         }
-                        DevNode::ConsCtl => {
-                            let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-                            g.consctl_opens += 1;
-                        }
+                        DevNode::ConsCtl => shared.lock().consctl_opens += 1,
                         _ => {}
                     }
+                    ofid.opened = true;
                 }
                 let qid = ofid.node.qid(win_id);
                 send(&writer, &Msg::Ropen { tag, qid, iounit: msize.saturating_sub(io_hdr) })?;
             }
             Msg::Tread { tag, fid, offset, count } => {
-                let Some(node) = fids.get(&fid).map(|f| f.node) else {
+                let Some(ofid) = fids.get(&fid) else {
                     send(&writer, &Msg::Rerror { tag, ename: b"unknown fid".to_vec() })?;
                     continue;
                 };
+                let node = ofid.node;
                 let max_count = (count.min(msize.saturating_sub(io_hdr))) as usize;
                 match node {
                     DevNode::Root => {
@@ -586,12 +666,20 @@ where
                         send(&writer, &Msg::Rread { tag, data })?;
                     }
                     DevNode::Mouse => {
-                        shared.register_read(fid, tag);
-                        let _ = mouse_tx.send((fid, tag, max_count));
+                        let Some(tx) = ofid.mouse_tx.as_ref() else {
+                            send(&writer, &Msg::Rerror { tag, ename: b"fid not open".to_vec() })?;
+                            continue;
+                        };
+                        if max_count == 0 {
+                            send(&writer, &Msg::Rread { tag, data: Vec::new() })?;
+                            continue;
+                        }
+                        let serial = shared.register_read(fid, tag);
+                        let _ = tx.send((serial, tag, max_count));
                     }
                     DevNode::Cons => {
-                        shared.register_read(fid, tag);
-                        let _ = cons_tx.send((fid, tag, max_count));
+                        let serial = shared.register_read(fid, tag);
+                        let _ = cons_tx.send((serial, tag, max_count));
                     }
                     other => {
                         let bytes = shared.snapshot_bytes(other);
@@ -615,8 +703,8 @@ where
                     DevNode::ConsCtl => {
                         let text = String::from_utf8_lossy(&data);
                         let changed = {
-                            let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-                            let was = g.mouse_opens > 0 || g.cons_raw;
+                            let mut g = shared.lock();
+                            let was = g.gui_active();
                             for word in text.split_whitespace() {
                                 if word.starts_with("rawon") {
                                     g.cons_raw = true;
@@ -624,7 +712,7 @@ where
                                     g.cons_raw = false;
                                 }
                             }
-                            let now = g.mouse_opens > 0 || g.cons_raw;
+                            let now = g.gui_active();
                             if was != now { Some(now) } else { None }
                         };
                         if let Some(active) = changed {
@@ -642,8 +730,7 @@ where
                     DevNode::Label => {
                         let label = String::from_utf8_lossy(&data).trim().to_owned();
                         {
-                            let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-                            g.label = label.clone();
+                            shared.lock().label = label.clone();
                         }
                         notify(WinDevNotice::Label { win_id, label });
                         send(&writer, &Msg::Rwrite { tag, count })?;
@@ -658,11 +745,9 @@ where
                 }
             }
             Msg::Tclunk { tag, fid } => {
-                shared.cancel_fid(fid);
-                if let Some(ofid) = fids.remove(&fid)
-                    && ofid.opened
-                {
-                    release_open(&shared, ofid.node, &*notify);
+                match fids.remove(&fid) {
+                    Some(ofid) => close_fid(&shared, fid, ofid, &*notify),
+                    None => shared.cancel_fid(fid),
                 }
                 send(&writer, &Msg::Rclunk { tag })?;
             }
@@ -682,15 +767,12 @@ where
         }
     }
 
-    for (_, ofid) in fids {
-        if ofid.opened {
-            release_open(&shared, ofid.node, &*notify);
-        }
+    for (fid, ofid) in std::mem::take(&mut fids) {
+        close_fid(&shared, fid, ofid, &*notify);
     }
-    drop(mouse_tx);
     drop(cons_tx);
     shared.close();
-    if let Ok(h) = mouse_worker {
+    for h in mouse_workers {
         let _ = h.join();
     }
     if let Ok(h) = cons_worker {
@@ -699,13 +781,23 @@ where
     Ok(())
 }
 
-fn release_open(shared: &WinDevShared, node: DevNode, notify: &dyn Fn(WinDevNotice)) {
-    let win_id = shared.win_id();
-    let changed = {
-        let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let was = g.mouse_opens > 0 || g.cons_raw;
+fn release_open(shared: &WinDevShared, fid: u32, node: DevNode, notify: &dyn Fn(WinDevNotice)) {
+    let mut notices = Vec::new();
+    {
+        let mut g = shared.lock();
+        let win_id = g.win_id;
+        let was = g.gui_active();
+        let mut mouse_closed = false;
         match node {
-            DevNode::Mouse => g.mouse_opens = g.mouse_opens.saturating_sub(1),
+            DevNode::Mouse => {
+                g.mouse.close_reader(u64::from(fid));
+                g.mouse_opens = g.mouse_opens.saturating_sub(1);
+                if g.mouse_opens == 0 {
+                    g.mouse.clear();
+                    mouse_closed = true;
+                }
+                shared.mouse_cv.notify_all();
+            }
             DevNode::ConsCtl => {
                 g.consctl_opens = g.consctl_opens.saturating_sub(1);
                 if g.consctl_opens == 0 {
@@ -714,18 +806,19 @@ fn release_open(shared: &WinDevShared, node: DevNode, notify: &dyn Fn(WinDevNoti
             }
             _ => {}
         }
-        let now = g.mouse_opens > 0 || g.cons_raw;
-        if g.mouse_opens == 0 {
-            g.mouse_queue.clear();
-            g.mouse_partial = None;
-        }
+        let now = g.gui_active();
         if !now {
             g.cons_queue.clear();
         }
-        if was != now { Some(now) } else { None }
-    };
-    if let Some(active) = changed {
-        notify(WinDevNotice::GuiChanged { win_id, active });
+        if was != now {
+            notices.push(WinDevNotice::GuiChanged { win_id, active: now });
+        }
+        if mouse_closed {
+            notices.push(WinDevNotice::MouseChanged { win_id, open: false });
+        }
+    }
+    for n in notices {
+        notify(n);
     }
 }
 
@@ -799,6 +892,7 @@ mod tests {
         ));
         assert!(matches!(rpc(Msg::Topen { tag: 6, fid: 3, mode: 0 }), Msg::Ropen { .. }));
         assert_eq!(nrx.recv().unwrap(), WinDevNotice::GuiChanged { win_id: 7, active: true });
+        assert_eq!(nrx.recv().unwrap(), WinDevNotice::MouseChanged { win_id: 7, open: true });
 
         shared.push_mouse(&MouseEvent { xy: r9_draw::geom::Point::new(50, 60), buttons: 1, msec: 9, resized: false });
         match rpc(Msg::Tread { tag: 7, fid: 3, offset: 0, count: 49 }) {
@@ -810,6 +904,7 @@ mod tests {
         }
         assert!(matches!(rpc(Msg::Tclunk { tag: 8, fid: 3 }), Msg::Rclunk { .. }));
         assert_eq!(nrx.recv().unwrap(), WinDevNotice::GuiChanged { win_id: 7, active: false });
+        assert_eq!(nrx.recv().unwrap(), WinDevNotice::MouseChanged { win_id: 7, open: false });
 
         drop(c_write);
         drop(c_read);
