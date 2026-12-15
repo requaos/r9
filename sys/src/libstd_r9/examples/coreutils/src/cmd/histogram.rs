@@ -71,9 +71,6 @@ fn collect(input: &str, values: &mut Vec<f64>, err: &mut dyn Write) {
     }
 }
 
-#[allow(dead_code)]
-fn scratch_marker() {}
-
 #[cfg(test)]
 use crate::text;
 

@@ -989,7 +989,7 @@ enum InputEvent {
     Mouse(MouseEvent),
     ShellOutput { win_id: WinId, text: String },
     ShellExited { win_id: WinId },
-    #[allow(dead_code)]
+    #[cfg(target_os = "r9")]
     WinNotice(WinDevNotice),
     Failed(String),
 }
@@ -1094,6 +1094,7 @@ pub fn serve_native() -> io::Result<()> {
                         scene_dirty = true;
                     }
                 }
+                #[cfg(target_os = "r9")]
                 InputEvent::WinNotice(notice) => match notice {
                     WinDevNotice::GuiChanged { win_id, active } => {
                         if let Some(term) = desktop.terms.get_mut(&win_id)

@@ -72,13 +72,6 @@ pub fn operand<'a>(args: &'a Args, n: usize, usage: &str) -> Result<&'a str, Str
     args.operands_or_err(n, usage)
 }
 
-impl Args {
-    #[allow(dead_code)]
-    fn operands_only(&self) -> &[String] {
-        &self.operands
-    }
-}
-
 /// A decimal or hexadecimal number, Plan 9 style (`strtoul(s, 0, 0)`).
 pub fn number(s: &str) -> Result<u64, String> {
     let s = s.trim();

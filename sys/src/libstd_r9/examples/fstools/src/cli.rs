@@ -1,8 +1,6 @@
 //! The multi-call command implementations: parsing, host files and the
 //! 9P serve loop.
 
-#![allow(dead_code)]
-
 use std::io::{self, Read, Write};
 use std::path::Path;
 
@@ -593,22 +591,6 @@ fn compactdb_cli(args: &[String], stdout: &mut dyn Write) -> Result<(), String> 
     let path = args.iter().find(|argument| !argument.starts_with('-')).ok_or("usage: compactdb database")?;
     let bytes = crate::replica::compactdb(&read_file(path)?)?;
     stdout.write_all(&bytes).map_err(|error| format!("compactdb: {error}"))
-}
-
-fn output_and_operand(args: &[String], usage: &'static str) -> Result<(Option<String>, String), String> {
-    let mut path = None;
-    let mut operand = None;
-    let mut at = 0;
-    while at < args.len() {
-        if args[at] == "-o" {
-            at += 1;
-            path = Some(args.get(at).ok_or(usage)?.clone());
-        } else if !args[at].starts_with('-') {
-            operand = Some(args[at].clone());
-        }
-        at += 1;
-    }
-    Ok((path, operand.ok_or(usage)?))
 }
 
 fn serve<H: r9_9p::Handler>(
