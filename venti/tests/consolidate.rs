@@ -1,7 +1,7 @@
 //! STOR-04: the consolidation policy — a pure function of occupancy and the
 //! live blocks, selecting level 9-15 only for an arena below 40% occupancy.
 
-use venti::compress::{ArenaId, CompressLevel, Compressor, ConsolidationPolicy, NoCompressor};
+use venti::compress::{CompressLevel, Compressor, ConsolidationPolicy, NoCompressor};
 
 #[test]
 fn the_default_policy_is_forty_percent_and_level_nine() {
