@@ -1,5 +1,5 @@
-//! Boot-reserved kernel stack slots. Every CR3 maps a slot at the same `KZERO
-//! + pa` address. MCS waiters write their predecessor's stack node on another
+//! Every CR3 maps each boot-reserved kernel stack slot at `KZERO + pa`.
+//! MCS waiters write their predecessor's stack node on another
 //! CPU; a private per-process alias could name the wrong node.
 //!
 //! `arm_guards` splits the boot alias and leaves the lowest page of each

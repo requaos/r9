@@ -14,6 +14,7 @@
 //!   notify write;
 //! - retire: used-idx read → `fence(Ordering::Acquire)` →
 //!   descriptor-content reads.
+//!
 //! `fence(Release)` lowers to `dmb ish` and `fence(Acquire)` to `dmb ishld`
 //! on the pinned aarch64 toolchain.
 //!
