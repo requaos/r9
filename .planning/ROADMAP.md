@@ -28,7 +28,7 @@ Structure note: the standard granularity band (4-6 phases) would compress this, 
 - **v3.2 SMP Scale-Out and Native std** - Phases 8-9 (planned)
 - **v3.3 Harvey Userland Port (Track P)** - Phases 10-12 (planned)
 - **v3.4 Storage and Graphics** - Phases 13-14 (planned)
-- **v4.0 Self-Hosting and Harvey Retirement** - Phases 15-16 (planned)
+- **v4.0 Self-Hosting and Harvey Retirement** - Phases 15-16, 18 (Phase 16 cutover complete; Phase 18 post-retirement audit & comment cleanup in progress)
 
 Milestone numbering continues from the closed Harvey-rooted milestone v2.1.
 
@@ -437,7 +437,8 @@ Plans:
 **Milestone Goal:** r9 compiles itself and Harvey is archived.
 
 - [ ] **Phase 15: Guide Phase 8 - Self-Hosting Toolchain** - rustc, rust-lld, vendored APEX, Clang, r9 builds r9 (no converter since 2026-12-06: the kernel loads ELF64 itself, STD-K06)
-- [ ] **Phase 16: Final - Harvey Retirement** - deprecation checklist passes with Harvey absent, then Harvey is archived
+- [x] **Phase 16: Final - Harvey Retirement** - deprecation checklist passes with Harvey absent (`retire-check --strict` 5/5 PASS), then Harvey is archived
+- [ ] **Phase 18: Post-Retirement Codebase Audit, Dead-Code Pruning and Comment Cleanup** - 5-wave parallel correctness audit (`18-01` baseline/Miri/scout, `18-02a` kernel core merged, `18-02b` daemons/storage/userland in progress), dead-code pruning (`18-03`), comment-only audit (`18-04`), and truth-source doc + `graphify` sync (`18-05`)
 
 #### Phase 15: Guide Phase 8 - Self-Hosting Toolchain
 **Goal**: r9 builds its own kernel and userland on r9, with Rust, C and C++ toolchains running natively.
@@ -464,6 +465,23 @@ Plans:
 **Plans**: `16-01` — the final cutover, executed 2026-12-14 on branch `phase-16/retire-04-final-cutover` (nothing pushed): the carried `6a`/`6c`/`6l` and `7a`/`7c`/`7l`, their `u.h`/`ureg.h` headers, `libc.a` and the pinned Plan 9 `sys/include` are vendored under `sys/bootstrap/`; the six manifest entries moved to `source = "workspace"` and `retire-check` classifies them as `CARRIED_BOOTSTRAP`; all 40 `nix/gates/*.sh` scripts are Harvey-free; the xtask env resolver was replaced by `xtask/src/bootstrap.rs`; `inputs.harvey` left `flake.nix` and `flake.lock` (the authdomain generator's sources are vendored under `nix/authdomain-gen/`); and the README carries the retirement banner. `retire-check --strict` is 5/5 PASS.
 **Archive record (RETIRE-05)**: Harvey is retired and archived read-only in this repository. The in-tree record is the README banner plus the empty `vendor/harvey/`; the upstream `requaos/harvey` repository's archive state is external to this checkout and is the owner's action. The last consumed pin is `c697666ba315f137ca2fd11768f835d04bd9f018` (`sha256-VhB2RKggOVWGNjiMHC0s6OMK7q3khwskByCyaTFbKwg=`).
 **Open questions**: The checklist was amended on 2026-11-25: the C compilers and classic APE are not ported, so they remain as carried bootstrap binaries and "zero Harvey C binaries" no longer applies to them; the supply now lives in `sys/bootstrap/`. Note N4 (the composed gates are the main hidden dependency) is closed: every composed gate runs from the r9 repo alone. Archiving the upstream Harvey repository and any push need explicit owner approval.
+
+#### Phase 18: Post-Retirement Codebase Audit, Dead-Code Pruning and Comment Cleanup
+**Goal**: Systematically harden the post-retirement codebase through a blast-radius-ordered bug audit (kernel core → daemons/storage → shell/CLI/GUI/tools), prune dead code and retired scaffolding, tighten inline comments in strictly comment-only commits against the corrected code, and reconcile `UNSAFE-AUDIT.md`, `HowItWorks.md`, `README.md`, `WINDOWS.md`, and `graphify-out/`.
+**Depends on**: Phase 16 (and Phase 17)
+**Success Criteria** (what must be TRUE):
+  1. Mechanical baseline (`cargo xtask check`, `clippy`, `test`, `miri`, `ureg-check`, `rfork-header --check`, `retire-check --strict`, `audit_licenses.py`, and live `boot-r9-smoke`) is green.
+  2. All four bug-audit tiers (`W2-T1A..C`, `W2-T2A..C`, `W2-T3A..B`, `W2-T4A..C`) land as atomic `RED → GREEN` commits with regression tests and pass the coordinator gate.
+  3. Unused `#[allow(dead_code)]` items, retired bring-up shims, and stale stubs are pruned (`W3-A..D`) with zero compiler/test regressions.
+  4. All source comments are audited in strictly comment-only commits (`W4-A..F`, zero AST/code diffs) keeping verified `// SAFETY:`, `LockRank`, and hardware/ABI invariants concise while removing stale phase-diary prose.
+  5. `UNSAFE-AUDIT.md`, `HowItWorks.md`, `README.md`, `.planning/WINDOWS.md`, and `graphify-out/` match the final audited tree (`W5-A..B`).
+**Plans**: `.planning/phases/18-post-retirement-audit-dead-code-and-comment-cleanup/18-PLAN-INDEX.md` & `18-STATE.md` (imported from Antigravity session `1286316f-b45c-4d42-bab3-85626dfacac9` on 2026-12-14):
+- [x] `18-01` (Wave 1) — Baseline mechanical checks, Miri (1,280 runs), live smoke (58/58), and static hitlist scout (`W1-A..C`)
+- [x] `18-02a` (Wave 2A) — Kernel core bug audit (`W2-T1A..C`, `W2-T2A..C`; 45 commits merged on `main` `4dc59c5f`..`e2940a80`)
+- [ ] `18-02b` (Wave 2B) — Daemons, storage, shell, CLI, GUI & host tools bug audit (`W2-T3A..B`, `W2-T4A..C`; in progress — 22 commits + 1 uncommitted `factotum` patch in worktrees awaiting completion and Tier 3 → Tier 4 merge)
+- [ ] `18-03` (Wave 3) — Prune dead code & retired scaffolding (`W3-A..D`)
+- [ ] `18-04` (Wave 4) — Strictly comment-only audit (`W4-A..F`)
+- [ ] `18-05` (Wave 5) — Truth-source doc & `graphify` sync (`W5-A..B`)
 
 ### Parallel Tracks (Decoupled — May Execute Concurrently With Core Kernel Phases)
 
@@ -520,6 +538,7 @@ Phases execute in numeric order: 1 → 2 → 3 → … → 16 (decimal insertion
 | 13. Guide Phase 6 - Storage Engine and Cluster Permission Suites | v3.4 | 9/9 | In Progress (13-01..13-09 executed on `phase-13-venti-fossil`; 13-01 landed and pushed at the owner's word, 13-02..13-08 host-tested, 13-09's gate/app/CI built with the live 300 TiB leg pending an x86_64-linux venue; STOR-01..08 ticked, STOR-09/11/12/13/SCALE-03 pending; nothing pushed) | - |
 | 14. Guide Phase 7 - Graphics (#G Venus and draw(3) Host Blit) | v3.4 | 0/TBD | Not started | - |
 | 15. Guide Phase 8 - Self-Hosting Toolchain | v4.0 | 0/TBD | Not started | - |
-| 16. Final - Harvey Retirement | v4.0 | 0/TBD | Not started | - |
+| 16. Final - Harvey Retirement | v4.0 | 1/1 | Complete (`16-01` cutover landed; `retire-check --strict` 5/5 PASS) | 2026-12-14 |
+| 18. Post-Retirement Codebase Audit, Dead-Code Pruning and Comment Cleanup | v4.0 | 2/6 | In progress (`18-01` Wave 1 & `18-02a` Wave 2A merged at `e2940a80`; paused mid-`18-02b` Wave 2B with 22 commits + 1 uncommitted `factotum` patch in worktrees; see `.planning/phases/18-post-retirement-audit-dead-code-and-comment-cleanup/18-STATE.md`) | - |
 | Track M. Mobile Terminal (`r9term` Android) & Mesh Enrollment | Parallel | 7/TBD | Merged to `main` 2026-12-11 (`track-m/mesh-enrollment`): `cert::verify_chain`, `domctl invite`, `enrollsrv`, `r9term-{proto,draw,vfs,android-ffi}` host cores, `cpusrv` bootstrap/clone core; Android UI, sealed mux, `#|` bridge and wgpu/r9-draw presenters remain | - |
 | Track R. Sovereign RBAC / Stacked ACLs & `roads` Federation | Parallel | 0/TBD | In progress (`r9-rbac`, `domctl rbac`, `r9-roads` provider/CRL verifier and `roadssrv` wire/PENDING_POP/pairwise/CRL/single-operator core landed 2026-12-11; FROST, 9P VFS and `exportfs` integration next; Fossil enforcement wires into Phase 13) | - |

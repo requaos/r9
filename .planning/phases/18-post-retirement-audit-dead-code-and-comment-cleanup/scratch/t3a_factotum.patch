@@ -1,0 +1,623 @@
+diff --git a/sys/src/libstd_r9/examples/factotum/src/keyring.rs b/sys/src/libstd_r9/examples/factotum/src/keyring.rs
+index f344db35..4f31a23c 100644
+--- a/sys/src/libstd_r9/examples/factotum/src/keyring.rs
++++ b/sys/src/libstd_r9/examples/factotum/src/keyring.rs
+@@ -23,6 +23,29 @@ pub struct Key {
+     pub successes: u64,
+ }
+ 
++pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
++    buf.fill(0);
++    core::hint::black_box(&*buf);
++}
++
++pub(crate) fn zeroize_string(s: &mut String) {
++    let zeros = "\0".repeat(s.len());
++    s.replace_range(.., &zeros);
++    core::hint::black_box(s.as_bytes());
++    s.clear();
++}
++
++impl Drop for Key {
++    fn drop(&mut self) {
++        for attr in &mut self.privattr.0 {
++            zeroize_string(&mut attr.val);
++        }
++        if let Some(ref mut des_key) = self.des_key {
++            zeroize_bytes(des_key);
++        }
++    }
++}
++
+ impl Key {
+     /// Format one `/mnt/factotum/ctl` read line (`fs.c:473`):
+     /// `"key %A %N\n"` — private attributes appear as `name?` only, never their values.
+diff --git a/sys/src/libstd_r9/examples/factotum/src/lib.rs b/sys/src/libstd_r9/examples/factotum/src/lib.rs
+index 175ac3c5..f30750a4 100644
+--- a/sys/src/libstd_r9/examples/factotum/src/lib.rs
++++ b/sys/src/libstd_r9/examples/factotum/src/lib.rs
+@@ -958,4 +958,113 @@ mod noise_ik_tests {
+             "the signed CRL file revokes the client certificate: {text}"
+         );
+     }
++
++    #[test]
++    fn factotum_mesh_crl_fails_closed_on_missing_or_corrupt_file_and_disabled_keys_are_refused() {
++        let mut ctx = Ctx::new();
++        add_mesh_keys(&mut ctx);
++
++        // Missing CRL file configured via `path=` must fail closed, never admit!
++        ctx.ctl(&format!("key proto=mesh_crl dom={DOM} path=/n/dom/example.dom/missing.roar"));
++        let missing_reply = noise_server_refusal(&mut ctx);
++        assert!(
++            missing_reply.starts_with("error "),
++            "missing CRL file must fail closed: {missing_reply}"
++        );
++
++        // Corrupt/tampered CRL file must also fail closed!
++        ctx.env.files.insert(
++            "/n/dom/example.dom/missing.roar".to_string(),
++            b"R9CRcorrupted-crl-payload".to_vec(),
++        );
++        let corrupt_reply = noise_server_refusal(&mut ctx);
++        assert!(
++            corrupt_reply.starts_with("error "),
++            "corrupt CRL file must fail closed: {corrupt_reply}"
++        );
++
++        // Disabled mesh_id key must not be selected by find_key!
++        let mut disabled_ctx = Ctx::new();
++        disabled_ctx.ctl(&format!(
++            "key proto=mesh_id role=server dom={DOM} disabled=by.admin !priv={}",
++            hex(&SERVER_SEED)
++        ));
++        let mut server = FsState::new("glenda".to_string());
++        let start = disabled_ctx.rpc(
++            &mut server,
++            format!("start proto=noise_ik role=server dom={DOM}").as_bytes(),
++        );
++        assert!(
++            start.starts_with(b"error "),
++            "disabled mesh_id must be refused: {}",
++            String::from_utf8_lossy(&start)
++        );
++    }
++
++    #[test]
++    fn factotum_mesh_beacon_binds_cert_serial_and_node_id() {
++        use crate::proto::mesh_beacon::{BEACON_LEN, BEACON_TBS_LEN};
++        let mut ctx = Ctx::new();
++        let sign_seed = [0x51u8; 32];
++        let sign_pub = DalekEd25519.pubkey_from_seed(&sign_seed);
++        ctx.ctl(&format!(
++            "key proto=mesh_ca dom={DOM} kid=1 epoch=1 pub={}",
++            authority_pub_hex()
++        ));
++        ctx.ctl(&format!(
++            "key proto=mesh_id dom={DOM} !priv={} !sign={}",
++            hex(&CLIENT_SEED),
++            hex(&sign_seed)
++        ));
++        ctx.ctl(&format!(
++            "key proto=mesh_peer dom={DOM} node={} sign={} cert={}",
++            node_hex(CLIENT_SEED),
++            hex(&sign_pub),
++            cert_hex(CLIENT_SEED, 9, 1001)
++        ));
++
++        // First: even with an EMPTY CRL, forging cert_serial = 999 (!= cert.serial_id() == 9)
++        // must be rejected as "bad" (previously returned "ok done ok"!).
++        let mut tbs = [0u8; BEACON_TBS_LEN];
++        tbs[0..6].copy_from_slice(b"R9MSH1");
++        tbs[6..8].copy_from_slice(&1u16.to_le_bytes());
++        tbs[8..10].copy_from_slice(&1u16.to_le_bytes());
++        tbs[10..18].copy_from_slice(&7u64.to_le_bytes());
++        tbs[18..34].copy_from_slice(&node_id_from_pubkey(&X25519.pubkey_from_secret(&CLIENT_SEED)));
++        tbs[34..50].copy_from_slice(&hash_auth_domain(DOM));
++        tbs[90..94].copy_from_slice(&999u32.to_le_bytes());
++        tbs[94] = 4;
++
++        let mut signer = FsState::new("glenda".to_string());
++        assert_eq!(
++            ctx.rpc(&mut signer, format!("start proto=mesh_beacon_sign dom={DOM}").as_bytes()),
++            b"ok"
++        );
++        let mut write = b"write ".to_vec();
++        write.extend_from_slice(&tbs);
++        assert_eq!(ctx.rpc(&mut signer, &write), b"ok");
++        let sig = strip(&ctx.rpc(&mut signer, b"read"), b"ok done ").to_vec();
++
++        let mut frame = [0u8; BEACON_LEN];
++        frame[..BEACON_TBS_LEN].copy_from_slice(&tbs);
++        frame[BEACON_TBS_LEN..].copy_from_slice(&sig);
++
++        let mut verifier = FsState::new("glenda".to_string());
++        assert_eq!(
++            ctx.rpc(
++                &mut verifier,
++                format!("start proto=mesh_beacon_verify dom={DOM} node={}", node_hex(CLIENT_SEED))
++                    .as_bytes()
++            ),
++            b"ok"
++        );
++        let mut wire = b"write ".to_vec();
++        wire.extend_from_slice(&frame);
++        assert_eq!(ctx.rpc(&mut verifier, &wire), b"ok");
++        assert_eq!(
++            ctx.rpc(&mut verifier, b"read"),
++            b"ok done bad",
++            "mismatched cert_serial vs bound cert must be rejected"
++        );
++    }
+ }
+diff --git a/sys/src/libstd_r9/examples/factotum/src/proto/mesh_beacon.rs b/sys/src/libstd_r9/examples/factotum/src/proto/mesh_beacon.rs
+index 126d0e6c..cffe9a0c 100644
+--- a/sys/src/libstd_r9/examples/factotum/src/proto/mesh_beacon.rs
++++ b/sys/src/libstd_r9/examples/factotum/src/proto/mesh_beacon.rs
+@@ -19,8 +19,10 @@ use crypto::cert::{
+     CertFlags, CrlChecker, DalekEd25519, Ed25519Signer, Ed25519Verifier, MeshCert, RoaringCrl,
+     hash_auth_domain,
+ };
++use r9_cmdlib::quote;
++
+ use crate::env::Env;
+-use crate::keyring::{FindKeyResult, Key, KeyQuery};
++use crate::keyring::{Key, zeroize_bytes};
+ use crate::proto::{ProtoKind, ProtoState};
+ use crate::rpc::{CoreCtx, FsState, Phase, RpcOutcome};
+ 
+@@ -59,6 +61,14 @@ impl core::fmt::Debug for BeaconState {
+     }
+ }
+ 
++impl Drop for BeaconState {
++    fn drop(&mut self) {
++        if let Self::Sign { seed, .. } = self {
++            zeroize_bytes(seed);
++        }
++    }
++}
++
+ pub fn phase_name(_phase: u8) -> Option<&'static str> {
+     Some("mesh_beacon")
+ }
+@@ -68,7 +78,7 @@ fn key_attr(key: &Key, name: &str) -> Option<[u8; 32]> {
+ }
+ 
+ fn find_peer<E: Env>(ctx: &CoreCtx<'_, E>, dom: &str, node: &str) -> Option<Key> {
+-    let extra = if node.is_empty() { String::new() } else { format!("node={node}") };
++    let extra = if node.is_empty() { String::new() } else { format!("node={}", quote(node)) };
+     find_key(ctx, ProtoKind::MeshPeer, dom, &extra)
+ }
+ 
+@@ -105,15 +115,28 @@ pub fn init<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>) -> RpcOutcome {
+         None => None,
+     };
+     let (crl, ca_pub, epoch) = if let Some(ca) = find_key(ctx, ProtoKind::MeshCa, &dom, "") {
+-        let ca_pub = hex32(ca.attr.find_val("pub"));
++        let Some(ca_pub) = hex32(ca.attr.find_val("pub")) else {
++            return fss.fail(ctx, "mesh_beacon_verify: mesh_ca has no valid pub");
++        };
+         let epoch = ca
+             .attr
+             .find_val("epoch")
+             .and_then(|v| v.parse::<u16>().ok())
+             .unwrap_or(0);
+-        (load_crl(ctx, &dom, &ca_pub.unwrap_or([0u8; 32])), ca_pub, epoch)
++        let crl = match load_crl(ctx, &dom, &ca_pub) {
++            Ok(crl) => crl,
++            Err(e) => return fss.fail(ctx, &format!("mesh_beacon_verify: {e}")),
++        };
++        (crl, Some(ca_pub), epoch)
+     } else {
+-        (RoaringCrl::default(), None, 0)
++        if cert.is_some() {
++            return fss.fail(ctx, "mesh_beacon_verify: peer cert requires mesh_ca");
++        }
++        let crl = match load_crl(ctx, &dom, &[0u8; 32]) {
++            Ok(crl) => crl,
++            Err(e) => return fss.fail(ctx, &format!("mesh_beacon_verify: {e}")),
++        };
++        (crl, None, 0)
+     };
+     fss.ps = Some(ProtoState::MeshBeaconVerify(BeaconState::Verify {
+         pubkey,
+@@ -218,8 +241,20 @@ fn verify_frame(
+     if crl.is_serial_revoked(serial) {
+         return "revoked";
+     }
+-    if let (Some(cert), Some(ca_pub)) = (cert, ca_pub)
+-        && cert
++    if let Some(cert) = cert {
++        let Some(ca_pub) = ca_pub else {
++            return "bad";
++        };
++        if frame[18..34] != cert.node_id[..] || serial != cert.serial_id() {
++            return "bad";
++        }
++        if crl.is_serial_revoked(cert.serial_id())
++            || (cert.principal_uid() != 0 && crl.is_uid_revoked(cert.principal_uid()))
++            || cert.valid_from_epoch() < crl.min_valid_epoch()
++        {
++            return "revoked";
++        }
++        if cert
+             .verify(
+                 &DalekEd25519,
+                 crl,
+@@ -230,8 +265,9 @@ fn verify_frame(
+                 None,
+             )
+             .is_err()
+-    {
+-        return "bad";
++        {
++            return "bad";
++        }
+     }
+     let mut sig = [0u8; 64];
+     sig.copy_from_slice(&frame[BEACON_TBS_LEN..BEACON_LEN]);
+diff --git a/sys/src/libstd_r9/examples/factotum/src/proto/noise_ik.rs b/sys/src/libstd_r9/examples/factotum/src/proto/noise_ik.rs
+index f6655f25..cb4adfb0 100644
+--- a/sys/src/libstd_r9/examples/factotum/src/proto/noise_ik.rs
++++ b/sys/src/libstd_r9/examples/factotum/src/proto/noise_ik.rs
+@@ -21,9 +21,11 @@ use crypto::noise_ik::{
+     MSG1_LEN, MSG2_LEN, ResponderHandshake, X25519,
+ };
+ 
++use r9_cmdlib::quote;
++
+ use crate::attr::AttrList;
+ use crate::env::Env;
+-use crate::keyring::{FindKeyResult, Key, KeyQuery};
++use crate::keyring::{FindKeyResult, Key, KeyQuery, zeroize_bytes};
+ use crate::proto::{ProtoKind, ProtoState, is_client};
+ use crate::rpc::{CoreCtx, FsState, Phase, RpcOutcome};
+ 
+@@ -48,6 +50,14 @@ impl NoiseState {
+     }
+ }
+ 
++impl Drop for NoiseState {
++    fn drop(&mut self) {
++        zeroize_bytes(&mut self.msg1);
++        zeroize_bytes(&mut self.msg2);
++        zeroize_bytes(&mut self.done);
++    }
++}
++
+ impl core::fmt::Debug for NoiseState {
+     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+         f.debug_struct("NoiseState")
+@@ -63,7 +73,7 @@ pub(crate) fn find_key<E: Env>(
+     dom: &str,
+     extra: &str,
+ ) -> Option<Key> {
+-    let mut mut_line = format!("proto={} dom={}", proto.name(), dom);
++    let mut mut_line = format!("proto={} dom={}", proto.name(), quote(dom));
+     if !extra.is_empty() {
+         mut_line.push(' ');
+         mut_line.push_str(extra);
+@@ -79,7 +89,7 @@ pub(crate) fn find_key<E: Env>(
+             attr1: &empty,
+             noconf: false,
+             skip: 0,
+-            usedisabled: true,
++            usedisabled: false,
+         },
+     ) {
+         FindKeyResult::Found(key) => Some(key),
+@@ -134,24 +144,35 @@ pub fn init<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>) -> RpcOutcome {
+     let Some(id) = find_key(ctx, ProtoKind::MeshId, &dom, role_name) else {
+         return fss.fail(ctx, &format!("noise_ik: no mesh_id key for dom {dom} ({role_name})"));
+     };
+-    let Some(local_static) = hex32(id.privattr.find_val("!priv")) else {
++    let Some(mut local_static) = hex32(id.privattr.find_val("!priv")) else {
+         return fss.fail(ctx, "noise_ik: mesh_id has no valid !priv");
+     };
+     let epoch = u16_attr(&id, "epoch");
+-    let ephemeral = random32(ctx.env);
++    let mut ephemeral = random32(ctx.env);
+ 
+     if client {
+-        let Some(peer) = find_key(ctx, ProtoKind::MeshPeer, &dom, &format!("node={node}")) else {
++        let node_query = format!("node={}", quote(&node));
++        let Some(peer) = find_key(ctx, ProtoKind::MeshPeer, &dom, &node_query) else {
++            zeroize_bytes(&mut local_static);
++            zeroize_bytes(&mut ephemeral);
+             return fss.fail(ctx, &format!("noise_ik: no mesh_peer key for node {node}"));
+         };
+         let Some(rs) = hex32(peer.attr.find_val("rs")) else {
++            zeroize_bytes(&mut local_static);
++            zeroize_bytes(&mut ephemeral);
+             return fss.fail(ctx, "noise_ik: mesh_peer has no valid rs");
+         };
+-        let psk = peer.privattr.find_val("!psk").and_then(|v| hex32(Some(v))).unwrap_or([0u8; 32]);
++        let mut psk =
++            peer.privattr.find_val("!psk").and_then(|v| hex32(Some(v))).unwrap_or([0u8; 32]);
+         let cert = match id.attr.find_val("cert") {
+             Some(hex) => match unhex(hex).and_then(|b| MeshCert::from_bytes(&b).ok()) {
+                 Some(cert) => cert,
+-                None => return fss.fail(ctx, "noise_ik: mesh_id cert is malformed"),
++                None => {
++                    zeroize_bytes(&mut local_static);
++                    zeroize_bytes(&mut ephemeral);
++                    zeroize_bytes(&mut psk);
++                    return fss.fail(ctx, "noise_ik: mesh_id cert is malformed");
++                }
+             },
+             None => MeshCert::empty(),
+         };
+@@ -165,6 +186,9 @@ pub fn init<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>) -> RpcOutcome {
+         };
+         let mut initiator =
+             InitiatorHandshake::new(&X25519, PROLOGUE, local_static, ephemeral, rs, psk);
++        zeroize_bytes(&mut local_static);
++        zeroize_bytes(&mut ephemeral);
++        zeroize_bytes(&mut psk);
+         let mut msg1 = [0u8; MSG1_LEN];
+         if initiator.write_msg1(&X25519, &payload, &mut msg1).is_err() {
+             return fss.fail(ctx, "noise_ik: Message 1 could not be written");
+@@ -182,10 +206,13 @@ pub fn init<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>) -> RpcOutcome {
+         return RpcOutcome::Ok;
+     }
+ 
+-    let psk = find_key(ctx, ProtoKind::MeshPeer, &dom, "")
++    let mut psk = find_key(ctx, ProtoKind::MeshPeer, &dom, "")
+         .and_then(|k| k.privattr.find_val("!psk").and_then(|v| hex32(Some(v))))
+         .unwrap_or([0u8; 32]);
+     let responder = ResponderHandshake::new(&X25519, PROLOGUE, local_static, ephemeral, psk);
++    zeroize_bytes(&mut local_static);
++    zeroize_bytes(&mut ephemeral);
++    zeroize_bytes(&mut psk);
+     fss.ps = Some(ProtoState::NoiseIk(NoiseState {
+         client: false,
+         step: 0,
+@@ -243,7 +270,9 @@ pub fn write<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, data: &[u8]) -
+         let Some(initiator) = state.initiator.take() else {
+             return fss.fail(ctx, "noise_ik: no initiator state");
+         };
+-        let msg2: [u8; MSG2_LEN] = data.try_into().expect("the length was checked");
++        let Ok(msg2): Result<[u8; MSG2_LEN], _> = data.try_into() else {
++            return fss.phase_error("write");
++        };
+         let outcome = match initiator.read_msg2(&X25519, &msg2) {
+             Ok(outcome) => outcome,
+             Err(e) => return fss.fail(ctx, &format!("noise_ik: Message 2 refused: {e:?}")),
+@@ -260,7 +289,9 @@ pub fn write<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, data: &[u8]) -
+     let Some(mut responder) = state.responder.take() else {
+         return fss.fail(ctx, "noise_ik: no responder state");
+     };
+-    let msg1: [u8; MSG1_LEN] = data.try_into().expect("the length was checked");
++    let Ok(msg1): Result<[u8; MSG1_LEN], _> = data.try_into() else {
++        return fss.phase_error("write");
++    };
+     let (peer_static, auth) = match responder.read_msg1(&X25519, &msg1) {
+         Ok(pair) => pair,
+         Err(e) => return fss.fail(ctx, &format!("noise_ik: Message 1 refused: {e:?}")),
+@@ -276,7 +307,10 @@ pub fn write<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, data: &[u8]) -
+     };
+     let epoch = u16_attr(&ca, "epoch");
+     if auth.has_cert() {
+-        let crl = load_crl(ctx, &dom, &ca_pub);
++        let crl = match load_crl(ctx, &dom, &ca_pub) {
++            Ok(crl) => crl,
++            Err(e) => return fss.fail(ctx, &format!("noise_ik: {e}")),
++        };
+         if let Err(e) = auth.cert.verify(
+             &DalekEd25519,
+             &crl,
+@@ -292,13 +326,14 @@ pub fn write<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, data: &[u8]) -
+     let principal = auth.cert.principal_uid();
+     let serial = auth.cert.serial_id();
+     let groups = auth.cert.groups_mask();
+-    let token = cap_token(principal, serial, epoch);
++    let mut token = cap_token(principal, serial, epoch);
+     let grant = CapGrant {
+         cap_token: token,
+         principal_uid_le: principal.to_le_bytes(),
+         cert_serial_le: serial.to_le_bytes(),
+         groups_mask_le: groups.to_le_bytes(),
+     };
++    zeroize_bytes(&mut token);
+     let mut msg2 = [0u8; MSG2_LEN];
+     let outcome = match responder.write_msg2(&X25519, &grant, &mut msg2) {
+         Ok(outcome) => outcome,
+@@ -335,51 +370,64 @@ fn cap_token(principal: u32, serial: u32, epoch: u16) -> [u8; 32] {
+     crypto::mac::blake3_keyed(&[0x42; 32], &message)
+ }
+ 
+-pub(crate) fn load_crl<E: Env>(ctx: &mut CoreCtx<'_, E>, dom: &str, ca_pub: &[u8; 32]) -> RoaringCrl {
++pub(crate) fn load_crl<E: Env>(
++    ctx: &mut CoreCtx<'_, E>,
++    dom: &str,
++    ca_pub: &[u8; 32],
++) -> Result<RoaringCrl, String> {
+     let Some(key) = find_key(ctx, ProtoKind::MeshCrl, dom, "") else {
+-        return RoaringCrl::default();
++        return Ok(RoaringCrl::default());
+     };
+     if let Some(path) = key.attr.find_val("path") {
+-        let Ok(raw) = ctx.env.read_file(path) else {
+-            return RoaringCrl::default();
+-        };
++        let raw = ctx.env.read_file(path).map_err(|e| format!("CRL read failed ({path}): {e}"))?;
+         let domain = hash_auth_domain(dom);
+-        let Ok((header, serials, uids)) = SignedCrlHeader::decode_and_verify(
++        let (header, serials, uids) = SignedCrlHeader::decode_and_verify(
+             &DalekEd25519,
+             &raw,
+             &domain,
+             0,
+             |_| Some(*ca_pub),
+-        ) else {
+-            return RoaringCrl::default();
+-        };
+-        return RoaringCrl {
+-            serials: RoaringSet::from_bytes(serials).unwrap_or_default(),
+-            uids: RoaringSet::from_bytes(uids).unwrap_or_default(),
++        )
++        .map_err(|e| format!("CRL header verification failed ({path}): {e:?}"))?;
++        let serials = RoaringSet::from_bytes(serials)
++            .map_err(|e| format!("CRL serial bitmap malformed ({path}): {e:?}"))?;
++        let uids = RoaringSet::from_bytes(uids)
++            .map_err(|e| format!("CRL uid bitmap malformed ({path}): {e:?}"))?;
++        return Ok(RoaringCrl {
++            serials,
++            uids,
+             min_valid_epoch: header.min_valid_epoch(),
+-        };
++        });
+     }
+-    let serials = key
+-        .attr
+-        .find_val("serials")
+-        .map(|s| {
+-            s.split(',')
+-                .filter_map(|v| v.trim().parse::<u32>().ok())
+-                .collect::<Vec<_>>()
+-        })
+-        .unwrap_or_default();
+-    let uids = key
+-        .attr
+-        .find_val("uids")
+-        .map(|s| {
+-            s.split(',')
+-                .filter_map(|v| v.trim().parse::<u32>().ok())
+-                .collect::<Vec<_>>()
+-        })
+-        .unwrap_or_default();
+-    RoaringCrl {
++    let parse_csv_u32 = |raw: Option<&str>, field: &str| -> Result<Vec<u32>, String> {
++        let Some(s) = raw else {
++            return Ok(Vec::new());
++        };
++        let mut out = Vec::new();
++        for part in s.split(',') {
++            let trimmed = part.trim();
++            if trimmed.is_empty() {
++                continue;
++            }
++            let val = trimmed
++                .parse::<u32>()
++                .map_err(|_| format!("invalid u32 in mesh_crl {field}={s}"))?;
++            out.push(val);
++        }
++        Ok(out)
++    };
++    let serials = parse_csv_u32(key.attr.find_val("serials"), "serials")?;
++    let uids = parse_csv_u32(key.attr.find_val("uids"), "uids")?;
++    let min_valid_epoch = match key.attr.find_val("floor") {
++        Some(v) => v
++            .trim()
++            .parse::<u16>()
++            .map_err(|_| format!("invalid u16 floor in mesh_crl floor={v}"))?,
++        None => 0,
++    };
++    Ok(RoaringCrl {
+         serials: RoaringSet::from_values(serials),
+         uids: RoaringSet::from_values(uids),
+-        min_valid_epoch: u16_attr(&key, "floor"),
+-    }
++        min_valid_epoch,
++    })
+ }
+diff --git a/sys/src/libstd_r9/examples/factotum/src/proto/p9sk1.rs b/sys/src/libstd_r9/examples/factotum/src/proto/p9sk1.rs
+index 3e6cd936..85869d2f 100644
+--- a/sys/src/libstd_r9/examples/factotum/src/proto/p9sk1.rs
++++ b/sys/src/libstd_r9/examples/factotum/src/proto/p9sk1.rs
+@@ -13,7 +13,7 @@ use r9_cmdlib::quote;
+ use crate::attr::AttrList;
+ use crate::des::{self, DES_KEY_LEN};
+ use crate::env::Env;
+-use crate::keyring::{FindKeyResult, Key, KeyQuery};
++use crate::keyring::{FindKeyResult, Key, KeyQuery, zeroize_bytes};
+ use crate::proto::{E_ASPROTO, E_BADKEY, ProtoKind, ProtoState, is_client};
+ use crate::rpc::{CoreCtx, FsState, Phase, RpcOutcome};
+ use crate::wire::{
+@@ -60,6 +60,13 @@ impl Default for P9Sk1State {
+     }
+ }
+ 
++impl Drop for P9Sk1State {
++    fn drop(&mut self) {
++        zeroize_bytes(&mut self.cchal);
++        zeroize_bytes(&mut self.tbuf);
++    }
++}
++
+ pub fn phase_name(phase: u8) -> Option<&'static str> {
+     match phase {
+         C_HAVE_CHAL => Some("CHaveChal"),
+diff --git a/sys/src/libstd_r9/examples/factotum/src/wire.rs b/sys/src/libstd_r9/examples/factotum/src/wire.rs
+index 7792f9cb..1b00b96f 100644
+--- a/sys/src/libstd_r9/examples/factotum/src/wire.rs
++++ b/sys/src/libstd_r9/examples/factotum/src/wire.rs
+@@ -3,6 +3,7 @@
+ //! `factotum/util.c` (`convAI2M`), and `libauth/auth_proxy.c` (`convM2AI`).
+ 
+ use crate::des::{self, DES_KEY_LEN};
++use crate::keyring::zeroize_bytes;
+ 
+ pub const ANAMELEN: usize = 28;
+ pub const AERRLEN: usize = 64;
+@@ -114,13 +115,21 @@ impl Ticket {
+         chal.copy_from_slice(&buf[1..1 + CHALLEN]);
+         let mut tkey = [0u8; DES_KEY_LEN];
+         tkey.copy_from_slice(&buf[65..65 + DES_KEY_LEN]);
+-        Self {
++        let out = Self {
+             num: buf[0],
+             chal,
+             cuid: read_cstr(&buf[9..9 + ANAMELEN]),
+             suid: read_cstr(&buf[37..37 + ANAMELEN]),
+             key: tkey,
+-        }
++        };
++        zeroize_bytes(&mut buf);
++        out
++    }
++}
++
++impl Drop for Ticket {
++    fn drop(&mut self) {
++        zeroize_bytes(&mut self.key);
+     }
+ }
+ 
+@@ -153,6 +162,7 @@ impl Authenticator {
+         let mut chal = [0u8; CHALLEN];
+         chal.copy_from_slice(&buf[1..1 + CHALLEN]);
+         let id = u32::from_le_bytes([buf[9], buf[10], buf[11], buf[12]]);
++        zeroize_bytes(&mut buf);
+         Self { num: buf[0], chal, id }
+     }
+ }
+@@ -218,6 +228,13 @@ impl AuthInfo {
+     }
+ }
+ 
++impl Drop for AuthInfo {
++    fn drop(&mut self) {
++        zeroize_bytes(&mut self.cap);
++        zeroize_bytes(&mut self.secret);
++    }
++}
++
+ /// Plan 9 NVRAM checksum (`libauthsrv/nvcsum.c:6-16`): starts at 9 and adds
+ /// every byte modulo 256.
+ pub fn nvcsum(bytes: &[u8]) -> u8 {
+@@ -267,6 +284,13 @@ impl Nvrsafe {
+     }
+ }
+ 
++impl Drop for Nvrsafe {
++    fn drop(&mut self) {
++        zeroize_bytes(&mut self.machkey);
++        zeroize_bytes(&mut self.authkey);
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;

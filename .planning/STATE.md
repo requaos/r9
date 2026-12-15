@@ -1,21 +1,21 @@
 ---
 gsd_state_version: "1.0"
-milestone: v3.2
-milestone_name: SMP Scale-Out and Native std
-current_phase: 6
-current_phase_name: Guide Phase 4 - Distributed 9P Extensions and Service Discovery
-status: executing
-stopped_at: Phase 6 closed — Owner Stop 4 cleared 2026-12-13 and plan 06-14 merged to `main` (`DIST-16` ticked; pins 6–7 green, pin 8 mount/exec + in-guest pager self-test green); the exec-over-`BulkPage` wiring is a tracked follow-up; not pushed
-last_updated: "2026-12-13T00:00:00.000Z"
-last_activity: 2026-12-13
-last_activity_desc: Phase 6 plan 06-14 executed — DIST-16 sealed-frame BulkPage demand pager (`ds/src/aead_pager.rs`, `port/src/pager_bridge.rs`, both `forbid(unsafe_code)`; audited `{x86_64,aarch64}/src/aead_fault.rs`), migd `DsAeadPager` parity, §15.C pins 6–7 green, in-guest pager self-test wired into the two-VM gates, Owner Stop 4 written; Phase 6 closes on owner approval.  Before it, Phase 13 plans 13-02..13-09 executed on phase-13-venti-fossil — venti/ and fossil/ built and merged to main; the live 300 TiB gate is manual only by the owner's D-35 (no hardware for a 300 TiB image, and CI must stay fast and cheap: not even a 1 TiB read runs there); STOR-01..08 ticked, STOR-09/11/12 pending the unrun live gate, STOR-10 partial, STOR-13 pending, SCALE-03 pending
-state_head: 440fd2ae
+milestone: v4.0
+milestone_name: Self-Hosting and Harvey Retirement
+current_phase: 18
+current_phase_name: Post-Retirement Codebase Audit, Dead-Code Pruning and Comment Cleanup
+status: paused
+stopped_at: Phase 18 paused mid-Wave 2B (`18-02b`) — Wave 1 (`18-01`) and Wave 2A (`18-02a`, 45 kernel commits through `e2940a80`) are complete and merged on `main`; 22 commits + 1 uncommitted `factotum` patch sit across 5 Antigravity subagent worktrees (`W2-T3A`/`W2-T3B` have remaining crates to audit before Tier 3 → Tier 4 merge); Waves 3–5 (`18-03`..`18-05`) not started. Full checkpoint in `.planning/phases/18-post-retirement-audit-dead-code-and-comment-cleanup/18-STATE.md`
+last_updated: "2026-12-14T20:38:00.000Z"
+last_activity: 2026-12-14
+last_activity_desc: Imported Antigravity parallel audit plan into Phase 18 (`.planning/phases/18-post-retirement-audit-dead-code-and-comment-cleanup/{18-PLAN-INDEX.md,18-STATE.md,scratch/}`) after Wave 2A merged (`e2940a80`) and Wave 2B paused mid-flight.
+state_head: e2940a80
 progress:
   total_phases: 3
   completed_phases: 1
-  total_plans: 23
-  completed_plans: 23
-  percent: 100
+  total_plans: 6
+  completed_plans: 2
+  percent: 33
 ---
 
 # Project State
