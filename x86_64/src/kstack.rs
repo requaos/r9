@@ -108,7 +108,7 @@ mod live {
     /// each slot. Skip the unmapped guard at the base of each slot.
     pub fn init(base: u64) {
         assert!(base != 0, "kstack: arena base is zero");
-        assert!(base.is_multiple_of(SLOT_BYTES), "kstack: arena base {base:#x} is not {SLOT_BYTES:#x}-aligned");
+        assert!(base.is_multiple_of(2 << 20), "kstack: arena base {base:#x} is not 2 MiB-aligned");
         for slot in 0..MAX_PROCS as u64 {
             let start = base + slot * SLOT_BYTES + PAGE_SIZE_4K as u64;
             // SAFETY: the boot reservation names the arena at `base`,
@@ -191,17 +191,19 @@ mod live {
 #[cfg(not(test))]
 pub use live::{alloc, arm, free, info, init, is_guard, top_va};
 
-/// The host-test seam: a SLOT_BYTES-aligned, zeroed host block stands in
+/// The host-test seam: a page-aligned, zeroed host block stands in
 /// for the slot, its address for the PA, and the alias is the identity.
 /// No page tables exist on the host, so nothing is ever a guard there.
 #[cfg(test)]
 mod host {
     use alloc::alloc::{Layout, alloc_zeroed, dealloc};
 
+    use port::mem::PAGE_SIZE_4K;
+
     use super::SLOT_BYTES;
 
     fn layout() -> Layout {
-        Layout::from_size_align(SLOT_BYTES as usize, SLOT_BYTES as usize).unwrap()
+        Layout::from_size_align(SLOT_BYTES as usize, PAGE_SIZE_4K).unwrap()
     }
 
     pub fn alloc() -> Option<u64> {
@@ -233,18 +235,24 @@ pub fn is_guard(_va: usize) -> bool {
 mod tests {
     use alloc::vec::Vec;
 
-    use super::{Bitmap, MAX_PROCS, PAGE_SIZE_4K, SLOT_BYTES, arena_bytes, is_guard_page};
+    use super::{
+        Bitmap, KSTACK_PAGES, MAX_PROCS, PAGE_SIZE_4K, SLOT_BYTES, arena_bytes, is_guard_page,
+    };
 
     #[test]
     fn arena_is_one_slot_per_process_table_entry() {
         assert_eq!(arena_bytes(), MAX_PROCS as u64 * SLOT_BYTES);
     }
 
-    /// Check the slot size and the first-page guard at both arena boundaries.
+    /// Check the slot size and the first-page guard at both arena boundaries,
+    /// including a 2 MiB-aligned base that is not a multiple of SLOT_BYTES.
     #[test]
-    fn a_slot_is_eight_pages_and_its_first_page_is_the_guard() {
-        assert_eq!(SLOT_BYTES, 32 * 1024);
-        let base = 0xffff_ff00_0000_0000u64;
+    fn a_slot_is_kstack_pages_and_its_first_page_is_the_guard() {
+        assert_eq!(SLOT_BYTES, (KSTACK_PAGES * PAGE_SIZE_4K) as u64);
+        assert_eq!(SLOT_BYTES, 48 * 1024);
+        let base = 0xffff_ff00_0020_0000u64;
+        assert!(base.is_multiple_of(2 << 20));
+        assert!(!base.is_multiple_of(SLOT_BYTES));
         let top = base + arena_bytes();
         assert!(is_guard_page(base, base), "the first slot's guard");
         assert!(is_guard_page(base, base + 8), "the pushed frame's second qword");
@@ -256,7 +264,18 @@ mod tests {
         assert!(!is_guard_page(base, base + SLOT_BYTES - 4096));
         assert!(!is_guard_page(base, top));
         assert!(!is_guard_page(base, base - 4096));
-        assert!(!is_guard_page(base, base + 4096 * 9), "the second page of the second slot");
+        assert!(
+            !is_guard_page(base, base + SLOT_BYTES + PAGE_SIZE_4K as u64),
+            "the second page of the second slot"
+        );
+    }
+
+    #[test]
+    fn host_alloc_and_free_succeed_for_non_power_of_two_slot() {
+        let base = super::alloc().expect("host kstack alloc");
+        assert!(base.is_multiple_of(PAGE_SIZE_4K as u64));
+        assert_eq!(super::top_va(base) as u64, base + SLOT_BYTES);
+        super::free(base);
     }
 
     #[test]

@@ -6346,14 +6346,14 @@ mod tests {
         assert!(guard.pid >= before_pid);
         assert!(guard.pml4_pa != 0);
         // The kstack is one contiguous arena slot: KSTACK_PAGES pages
-        // lowest first, slot-aligned, and no private PML4 window any
+        // lowest first, page-aligned, and no private PML4 window any
         // more (the old slot 400 must stay EMPTY — the stack lives in
         // the kernel half every table shares).  Its first page is the
         // guard on metal (kstack.rs); the records name every page.
         assert!(guard.kstack_pas.iter().all(|&pa| pa != 0));
         let base = guard.kstack_pas[0];
-        assert_eq!(guard.kstack_pas.len(), 8, "32 KiB of stack above the guard");
-        assert!(base.is_multiple_of(crate::kstack::SLOT_BYTES as u64), "the slot is slot-aligned");
+        assert_eq!(guard.kstack_pas.len(), KSTACK_PAGES, "48 KiB slot (1 guard + 11 usable pages)");
+        assert!(base.is_multiple_of(PAGE_SIZE_4K as u64), "the slot is page-aligned");
         for (i, &pa) in guard.kstack_pas.iter().enumerate() {
             assert_eq!(pa, base + (i * PAGE_SIZE_4K) as u64, "the slot's pages are contiguous");
         }
