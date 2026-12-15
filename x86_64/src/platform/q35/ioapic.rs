@@ -19,10 +19,8 @@
 // MADT-reported address (the live q35 gate boots through it: a wrong
 // data window reads all-zero IDs and never arms the NIC line).
 //
-// The IOAPIC is MMIO-only regardless of the LAPIC's x2APIC mode (it is
-// a separate device on the other side of the chipset, not part of the
-// LAPIC's register file), map-free over l.S's identity map of the first
-// 4 GiB (the lapic.rs discipline).
+// The IOAPIC uses proc::kaddr's kernel MMIO alias even in x2APIC mode:
+// the LAPIC mode switch affects only the local register file.
 
 use core::cell::SyncUnsafeCell;
 use core::ptr::{read_volatile, write_volatile};
@@ -156,16 +154,15 @@ impl Ioapic {
     }
 
     fn select(&self, sel: u8) {
-        // SAFETY: base was bounds-checked at new() inside the boot
-        // identity map; the volatile write is the MMIO floor.
+        // SAFETY: new checked the IOAPIC span below 4 GiB. kaddr maps
+        // the aligned selector register in the shared kernel MMIO window.
         unsafe { write_volatile(crate::proc::kaddr((self.base + IOREGSEL) as u64) as *mut u32, u32::from(sel)) }
     }
 
     fn read_reg(&self, sel: u8) -> u32 {
         self.select(sel);
-        // SAFETY: the data window is 4 bytes past the select window,
-        // inside the same bounds-checked span; the volatile read is the
-        // MMIO floor.
+        // SAFETY: IOWIN at byte offset 0x10 is an aligned u32 in that
+        // same mapped span. Boot-time programming serializes select/data.
         unsafe { read_volatile(crate::proc::kaddr((self.base + IOWIN) as u64) as *const u32) }
     }
 

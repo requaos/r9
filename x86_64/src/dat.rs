@@ -23,22 +23,9 @@ pub const UREG_BP_OFFSET: usize = core::mem::offset_of!(Ureg, bp);
 pub const UREG_DS_OFFSET: usize = core::mem::offset_of!(Ureg, ds);
 pub const UREG_SP_OFFSET: usize = core::mem::offset_of!(Ureg, sp);
 
-/// The user register and trap frame structure.
-///
-/// This stores both user state during system calls, and
-/// and trap frames for any kind of interrupt, exception,
-/// or fault.
-///
-/// Phase 14 D-01: this layout is byte-verbatim Harvey's
-/// `amd64/include/ureg.h` (published as `amd64/ABI.md`) —
-/// 184 bytes, no translation anywhere, so the same 6.outs
-/// run on both the 9k and r9 kernels.  Drift between this
-/// struct and the header is a build failure (the const
-/// asserts below plus the xtask ureg-check), never a
-/// runtime mystery.
-///
-/// Warning: The format of this structure is (necessarily)
-/// known to assembly language.  Caveat emptor.
+/// The 184-byte amd64 Ureg ABI shared by SYSCALL, IDT entry and note
+/// delivery. Assembly addresses the fields by offset; keep the layout checks
+/// below in sync with those entry paths.
 #[derive(Clone, Debug)]
 #[repr(C)]
 pub struct Ureg {
@@ -94,10 +81,7 @@ pub struct Ureg {
     pub(crate) ss: u64,
 }
 
-// Pinned byte offsets from Harvey's amd64/include/ureg.h, the
-// D-01 frozen source of truth (published as amd64/ABI.md).
-// Always on — any layout drift fails `cargo build`, no Harvey checkout
-// needed (the xtask ureg-check covers the header itself).
+// Compile-time checks for the offsets consumed by assembly and user code.
 const _: () = assert!(core::mem::offset_of!(Ureg, ax) == 0);
 const _: () = assert!(core::mem::offset_of!(Ureg, bp) == 48);
 const _: () = assert!(core::mem::offset_of!(Ureg, r15) == 112);
@@ -360,16 +344,11 @@ impl Label {
 
 /// The machine structure, which describes a CPU.
 ///
-/// The per-CPU identity block comes FIRST (SMP-02): `me` MUST sit at
+/// The per-CPU identity block comes FIRST: `me` MUST sit at
 /// offset 0 — every kernel CPU's IA32_GS_BASE names its own Mach, so
 /// `%gs:0` reads the self-pointer word and mach_ptr()/this_mach()
-/// resolve the calling CPU's Mach.  The CPU identity (cpu_id/apic_id),
-/// the online flag the BSP polls during INIT-SIPI-SIPI bring-up, the
-/// shootdown flag, and the trap/scheduler slots (cur_frame/
-/// current_proc/sched_context/sched_seeded — proc.rs's single-CPU
-/// statics migrate to these in 05-12; 05-24 adds the kstack-ownership
-/// triple: cur_kstack/sched_from/moribund_reap) ride beside it, before
-/// the stacks.
+/// resolve the calling CPU's Mach. CPU identity, startup and shootdown flags,
+/// trap and scheduler state, and the deferred reap record precede the stacks.
 ///
 /// The small stacks, for specific exceptions, come next.  These have
 /// guard pages immediately _after_ their data areas, which serve as
@@ -397,7 +376,7 @@ impl Label {
 /// raw pointers, and integer arrays) plus `init_ap_identity`.
 #[repr(C, align(65536))]
 pub struct Mach {
-    /// %gs:0 — the per-CPU self-reference word (SMP-02).  Every kernel
+    /// %gs:0 — the per-CPU self-reference word.  Every kernel
     /// Mach VA is a canonical kernel-half address (bit 63 set — the
     /// intrspecial sign test's truth); mach_ptr() reads this word
     /// (`mov %gs:0`) to name the calling CPU's Mach.
@@ -416,7 +395,7 @@ pub struct Mach {
     /// and triple-faults the machine (observed under KVM, where the AP
     /// reaches ap_main well inside the SDM's 200 us retry window).
     pub(crate) started: AtomicBool,
-    /// A TLB shootdown request is pending for this CPU (SMP-07).
+    /// A TLB shootdown request is pending for this CPU.
     pub(crate) pending_shootdown: AtomicBool,
     /// The live trap frame record (05-12 migrates proc.rs's CURFRAME
     /// static here).
@@ -561,7 +540,7 @@ impl Mach {
         }
     }
 
-    /// Initialize a freshly zeroed AP Mach's identity words (SMP-01):
+    /// Initialize a freshly zeroed AP Mach's identity words:
     /// the %gs:0 self-pointer and the CPU identity (smp.rs's start_aps
     /// writes them before the mailbox publish, so the AP lands with its
     /// own Mach already named).  `online` stays clear until the AP's own
@@ -573,7 +552,7 @@ impl Mach {
     }
 }
 
-/// The calling CPU's Mach pointer, read through %gs:0 (SMP-02): the
+/// The calling CPU's Mach pointer, read through %gs:0: the
 /// Mach's `me` word (offset 0) is the self-pointer that every kernel
 /// CPU's IA32_GS_BASE resolves through.
 ///
@@ -605,7 +584,7 @@ pub fn mach_ptr() -> *const Mach {
 }
 
 /// The calling CPU's Mach as a shared reference — [`mach_ptr`]'s
-/// contract, borrowed (SMP-02).  Shared reads are sound because the
+/// contract, borrowed.  Shared reads are sound because the
 /// post-bring-up mutable fields are atomics or SyncUnsafeCell with
 /// their own disciplines.
 pub fn this_mach() -> &'static Mach {

@@ -309,7 +309,7 @@ impl Gicv3 {
         icc_eoir1_el1_write(intid);
     }
 
-    /// Send a software-generated interrupt to a target CPU (SMP-07).
+    /// Send a software-generated interrupt to a target CPU.
     /// Encodes `ICC_SGI1R_EL1` from the target CPU's `MPIDR_EL1` affinities
     /// (`Aff3`, `RS`, `Aff2`, `Aff1`, and 16-bit `TargetList`, with `IRM=0`).
     /// The `dsb ishst` orders prior memory writes before the SGI fires.
@@ -327,7 +327,7 @@ impl Gicv3 {
         unsafe { asm!("isb", options(nostack, preserves_flags)) };
     }
 
-    /// Initialise this (secondary) CPU's GIC interface (SMP-04).
+    /// Initialise this (secondary) CPU's GIC interface.
     /// Scans the GICR RD frames (stride 2 * 64 KiB) for the one matching
     /// this CPU's MPIDR_EL1 affinity, wakes it (GICR_WAKER), configures
     /// its SGI frame (IGROUPR0, ISENABLER0 for PPI 30 + SGI 0 + SGI 1),

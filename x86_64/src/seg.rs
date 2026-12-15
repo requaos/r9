@@ -1,10 +1,5 @@
-//! The x86 segment/descriptor layer: the GDT, IDT, and TSS types the
-//! Mach embeds, plus the descriptor-building machinery behind them.
-//! Relocated verbatim from the retired old-generation `vsvm.rs` (13-02)
-//! — only the module surface changed: the old `init()` per-CPU %gs dance
-//! is gone (l.S's warp64 wrgsbase is the keeper), and `Gdt::init` fills
-//! the embedded descriptor table directly (node0 used to fill separate
-//! pages aliased at the Mach's GDT/IDT addresses from l.S-called code).
+//! The GDT, IDT and TSS embedded in each Mach. Boot establishes the kernel GS
+//! base through IA32_GS_BASE before Rust uses per-CPU state.
 
 use crate::cpu;
 use crate::dat::{MachMode, Stack};
@@ -230,8 +225,7 @@ impl GdtData {
 pub struct Gdt(GdtData);
 
 impl Gdt {
-    /// Fill the embedded descriptor table (the Mach's own Gdt — node0's
-    /// separate-page init_in fill is retired with it).
+    /// Fill this Mach's embedded descriptor table.
     pub fn init(&mut self, tss: *mut Tss) {
         self.0.init(tss);
     }

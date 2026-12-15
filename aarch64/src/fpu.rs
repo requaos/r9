@@ -415,9 +415,8 @@ pub fn with_simd<R>(f: impl FnOnce(&KernelSimd) -> R) -> R {
     f(&simd)
 }
 
-/// The example kernel SIMD routine: the XOR of every 16-byte block of
-/// `data` (its length a multiple of 16), on v0/v1.  Not on any hot path
-/// yet — the host tests and the boot self-test are its only callers.
+/// Exercise the SIMD guard by XOR-folding complete 16-byte blocks on v0/v1.
+/// BulkPage stores use `with_simd` directly.
 #[cfg(any(test, dev_exec))]
 pub fn xor_fold16(_simd: &KernelSimd, data: &[u8]) -> u128 {
     assert!(

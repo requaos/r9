@@ -3,7 +3,7 @@
 //! allocation on distinct kernel-half VAs, the LAPIC IPI senders, and
 //! the `SmpArch` registration feeding `port/src/smp.rs`.
 //!
-//! # The SIPI trampoline (SMP-01)
+//! # The SIPI trampoline
 //!
 //! [`start_aps`] copies `ap_trampoline.S`'s position-independent
 //! 16→32→64-bit entry to physical page [`AP_TRAMPOLINE_PA`] (SIPI vector
@@ -16,7 +16,7 @@
 //! 10 ms → `SIPI(0x08)` → poll `mach.online` (SDM Vol 3A §8.4.4's MP
 //! initialization sequence, a single SIPI).
 //!
-//! # Per-CPU Mach allocation (SMP-02)
+//! # Per-CPU Mach allocation
 //!
 //! Each AP's Mach is a zeroed, 64 KiB-aligned heap block (the global
 //! heap arena is a `.bss` static inside the shared kernel half, so the
@@ -25,7 +25,7 @@
 //! `dat::KMACH` (l.S's mapping); every kernel Mach access on any CPU
 //! reads `%gs:0` ([`crate::dat::mach_ptr`]) instead of hardcoding it.
 //!
-//! # IPIs (SMP-07)
+//! # IPIs
 //!
 //! [`TLB_SHOOTDOWN_VECTOR`] (`0xF0`) and [`RESCHED_VECTOR`] (`0xF1`) are
 //! delivered by `lapic::send_ipi` (dual xAPIC/x2APIC); the trap
@@ -48,16 +48,16 @@ use crate::cpu;
 use crate::dat::{self, Mach, Stack};
 use crate::platform::q35::{acpi, lapic};
 
-// The SIPI AP bring-up trampoline (SMP-01) — assembled into .rodata (it
+// The SIPI AP bring-up trampoline — assembled into .rodata (it
 // is copied to PA 0x8000 for execution; the kernel's own copy is never
 // jumped into).  Matching main.rs's l.S include discipline.
 #[cfg(not(test))]
 core::arch::global_asm!(include_str!("ap_trampoline.S"), options(att_syntax));
 
-/// The TLB-shootdown IPI vector (SMP-07) — trap.rs's dispatch services
+/// The TLB-shootdown IPI vector — trap.rs's dispatch services
 /// `port::smp::service_shootdown_ipi()` on it.
 pub const TLB_SHOOTDOWN_VECTOR: u8 = 0xF0;
-/// The reschedule IPI vector (SMP-07) — `port::sched`'s idle-cpu kick.
+/// The reschedule IPI vector — `port::sched`'s idle-cpu kick.
 pub const RESCHED_VECTOR: u8 = 0xF1;
 
 /// The SIPI trampoline's physical page (SIPI vector 0x08).  Well inside
@@ -100,7 +100,7 @@ pub const MAX_CPUS: usize = smp::MAX_CPUS;
 /// → APIC id).
 static AP_MACH_VAS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
-/// The number of CPUs currently online (SMP-01): the BSP registers as
+/// The number of CPUs currently online: the BSP registers as
 /// CPU 0 at [`register_port_smp`]; each AP increments the count at the
 /// end of its bring-up ([`mark_cpu_online`]), after publishing its Mach
 /// slot and its online flag.  The run queues and the shootdown
@@ -108,7 +108,7 @@ static AP_MACH_VAS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CP
 static ONLINE_CPUS: AtomicU64 = AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------
-// The SIPI trampoline install + INIT-SIPI-SIPI startup (SMP-01).
+// The SIPI trampoline install + INIT-SIPI-SIPI startup.
 // ---------------------------------------------------------------------------
 
 #[cfg(not(test))]
@@ -121,7 +121,7 @@ unsafe extern "C" {
     static ap_trampoline_end: u8;
 }
 
-/// Copy the trampoline into its physical page (SMP-01).  Idempotent —
+/// Copy the trampoline into its physical page.  Idempotent —
 /// the bytes are read-only constants.
 #[cfg(not(test))]
 fn install_trampoline() {
@@ -157,7 +157,7 @@ fn busy_wait_tsc(tsc_ticks: u64) {
     }
 }
 
-/// Start one AP (SMP-01): allocate its Mach (zeroed, 64 KiB-aligned,
+/// Start one AP: allocate its Mach (zeroed, 64 KiB-aligned,
 /// shared kernel half), publish the mailbox, and run INIT → 10 ms →
 /// SIPI(0x08) → poll `mach.online` with a ~100 ms timeout — a single
 /// SIPI, no retry (see the comment at the send site).  The delays are
@@ -232,7 +232,7 @@ fn start_one_ap(cpu_id: usize, apic_id: u32, bootpml4_pa: u64) -> Result<(), &'s
     Ok(())
 }
 
-/// Start every non-BSP enabled CPU the MADT declares (SMP-01), up to
+/// Start every non-BSP enabled CPU the MADT declares, up to
 /// MAX_CPUS, returning the number started.  The BSP is identified by
 /// APIC ID (the MADT's table order is NOT a cpu index), never started
 /// twice.  All publish-once boot state must be complete before the call
@@ -303,7 +303,7 @@ pub(crate) fn mark_cpu_online() {
 }
 
 /// Save RFLAGS and mask IRQs (`pushfq; pop; cli`) — IrqSpinLock's entry
-/// half (SMP-07).  The returned value pairs with [`irq_restore`].
+/// half.  The returned value pairs with [`irq_restore`].
 fn irq_save_disable() -> usize {
     let flags: u64;
     // SAFETY: pushfq/popq move RFLAGS through the stack (so NOT
@@ -372,7 +372,7 @@ pub(crate) fn cur_kstack_of(cpu: usize) -> Option<u64> {
     Some(unsafe { &*(va as *const Mach) }.cur_kstack.load(Ordering::Acquire))
 }
 
-/// The reschedule IPI sender (SMP-07): LAPIC vector 0xF1 to the target
+/// The reschedule IPI sender: LAPIC vector 0xF1 to the target
 /// cpu's APIC ID.
 fn send_resched_ipi(cpu: usize) {
     match apic_id_of(cpu) {
@@ -384,7 +384,7 @@ fn send_resched_ipi(cpu: usize) {
     }
 }
 
-/// The TLB-shootdown IPI sender (SMP-07): LAPIC vector 0xF0.
+/// The TLB-shootdown IPI sender: LAPIC vector 0xF0.
 fn send_shootdown_ipi(cpu: usize) {
     match apic_id_of(cpu) {
         Some(id) => lapic::send_ipi(id, TLB_SHOOTDOWN_VECTOR),
@@ -395,7 +395,7 @@ fn send_shootdown_ipi(cpu: usize) {
     }
 }
 
-/// Flush the calling cpu's TLB (SMP-07): `Some(va)` invalidates the one
+/// Flush the calling cpu's TLB: `Some(va)` invalidates the one
 /// page (`invlpg`), `None` reloads CR3 (a full flush of non-global
 /// entries — the boot tables carry no global pages).
 fn local_tlb_flush(va: Option<usize>) {
@@ -452,9 +452,7 @@ fn prepare_block() {
     crate::proc::prepare_block_current();
 }
 
-/// How long [`wait_for_epoch`] spins for the answer before it sleeps: a
-/// debug build takes about 60 ns a turn on the KVM host (measured
-/// 2026-12-03), so this is a little over a millisecond.
+/// Bound busy waiting by iterations rather than assuming a clock rate.
 const EPOCH_SPINS: u32 = 1 << 14;
 
 #[cfg(test)]
@@ -522,20 +520,10 @@ fn note_epoch(turns: u32, slept: bool) {
 #[cfg(not(test))]
 fn note_epoch(_turns: u32, _slept: bool) {}
 
-/// The ask is the shootdown IPI alone: its handler is
-/// `poll_shootdown_if_pending`, which needs no claim, and flushes and
-/// acks the generation `request_epoch` published.  A CPU that can take
-/// the IPI answers in microseconds; one that cannot (interrupts masked,
-/// and not in a spin loop's poll) is waited for exactly as before.
-///
-/// Until 2026-12-03 every waiter slept from its first check, and on q35
-/// (then 100 Hz) that is one tick, 10 ms: a shared segment's promotion
-/// paid it once a window, on the faulting thread's own path (measured:
-/// 9.6 ms of a 9.6 ms promotion, 95 per cent of a shared segment's first
-/// touch).  At 1 kHz a tick is 1 ms.
-///
-/// The caller holds no lock: the spin runs with this CPU's interrupts
-/// masked wherever the caller masks them, as the sleep did.
+/// Ask peers to flush and acknowledge the published generation via IPI. Spin
+/// briefly to avoid charging a full timer tick for prompt acknowledgements.
+/// If a peer has interrupts masked, sleep without holding locks until the
+/// epoch passes.
 pub(crate) fn wait_for_epoch(seq: u64, sleep: impl Fn(u64)) {
     if seq == 0 {
         return;
@@ -565,12 +553,9 @@ pub(crate) fn wait_for_epoch(seq: u64, sleep: impl Fn(u64)) {
 mod epoch_wait_tests {
     use super::*;
 
-    /// This CPU `cpus.0` of `cpus.1` online; the epoch answers at the
-    /// `answered_at`-th look, or never.  Never is a hook of its own: with
-    /// no hook the port answers, and its epoch is every test's — until
-    /// 2026-12-03 the waiter that was to spin unanswered was let out at
-    /// about its ten-thousandth turn whenever seven epochs had been
-    /// requested beside it.
+    /// Mock both the online CPU set and epoch progress. A never-answered epoch
+    /// needs its own hook so parallel tests cannot release this waiter through
+    /// the global counter.
     fn arm(cpus: (usize, usize), answered_at: Option<u32>) {
         EPOCH_CPUS.with(|slot| slot.set(Some(cpus)));
         EPOCH_SEEN.with(|seen| seen.set((0, 0, false)));

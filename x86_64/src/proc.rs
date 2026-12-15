@@ -1,18 +1,8 @@
-//! Process scaffolding on the x86_64 per-process address-space model
-//! (the OQ-2 resolution, PROJECT.md's locked per-process
-//! live-user-memory model): per-process PML4/CR3 with the kernel
-//! higher half SHARED (PML4[511] = the boot KZERO table — all RAM; the
-//! SYSCALL entry's gs-relative Mach access needs PML4[510] too), a
-//! small fixed proc table behind the MCS-lock idiom, the
-//! current-proc pointer, and the scheduler — tick-driven preemptive
-//! round-robin (preempt/reschedule) plus the swtch-based blocking path
-//! (sched/sched_loop) that AWAIT rides.  The kernel stack switch goes
-//! through the TSS rsp0 mechanism (the ONE kernel-stack mechanism both
-//! ring-3 entry paths share; re-pointed as one locked step on every
-//! switch), never through an aarch64-style CURKSTACK side channel.
+//! Each process has a private user half and shares the kernel mappings,
+//! including the direct map, MMIO alias and per-CPU Mach windows. Both ring-3
+//! entry paths use TSS.rsp0, updated during the scheduler switch.
 //!
-//! Locking discipline (SMP-02/SMP-03, D-22 — the aarch64 05-10 shape
-//! re-keyed):
+//! Locking discipline:
 //! - PROC_TABLE is an `IrqSpinLock` at `LockRank::ProcTable` (50), taken
 //!   only briefly in process/boot/trap context — NEVER across the
 //!   fault/page-in paths or a pagealloc call that could recurse, and
@@ -35,14 +25,13 @@
 //!   consumed flag returns WITHOUT sleeping).  Subsystem-owned wait
 //!   conditions clear it via `port::smp::prepare_block()` (->
 //!   `prepare_block_current`) before registration.
-//! - Ready ⟺ enqueued (SMP-11, D-23): every Ready-producing transition
+//! - Ready ⟺ enqueued: every Ready-producing transition
 //!   routes through `enqueue_ready` exactly once (a RUN_QUEUES push +
 //!   the reschedule-IPI report), and `pick_next` pops via
 //!   `RUN_QUEUES.pop_or_steal` (per-CPU FIFO, victim steal via try_lock
 //!   — never two rank-60 queue locks held).  A stale entry (a proc no
 //!   longer Ready) is skipped, never fatal.
-//! - Kernel-stack ownership (05-24, the aarch64 339036f/665c94e port —
-//!   the HVF `-smp 2` fork-sweep corruption's fix re-keyed):
+//! - Kernel-stack ownership:
 //!   `Proc::on_cpu` marks a proc whose kstack (and, mid-syscall, its
 //!   saved context) a CPU owns.  `pick_next` never starts an `on_cpu`
 //!   proc, and the token is cleared only by the owning CPU's sched-loop
@@ -133,16 +122,9 @@ pub(crate) const MMIO_ALIAS_LIMIT: u64 = 1 << 32;
 /// The kernel address of physical address `pa`: a device's register, or
 /// memory a device reads or writes (a ring page, a frame buffer).
 ///
-/// Below the alias's fourth gibibyte, the alias.  Above it, the direct
-/// map's linear address, `DIRECT_BASE + pa` (directmap.rs): every frame
-/// of RAM is there, because boot mapped it, and so is every device
-/// window the kernel mapped since (`directmap::map_device`) — RAM and
-/// device memory never share an address, so a physical address has one
-/// kernel address whatever it is.  Until 2026-11-29 every PA above the
-/// alias panicked here: a BAR firmware placed high, and a ring page or
-/// buffer the frame allocator took from above 4 GiB once the low frames
-/// were used.  A PA in neither map is a loud panic, as silence would be
-/// a wild access.
+/// Use the shared MMIO alias for the first 4 GiB, even under a process CR3.
+/// Higher PAs use DIRECT_BASE + pa only after verifying coverage by the RAM
+/// map or a registered device window.
 #[track_caller]
 pub(crate) fn kaddr(pa: u64) -> usize {
     if pa < MMIO_ALIAS_LIMIT {
@@ -162,36 +144,17 @@ pub(crate) fn kaddr(pa: u64) -> usize {
 /// are told apart.
 pub(crate) const KZERO_MAP_LIMIT: u64 = 1 << 30;
 
-/// The longest process name kept: the last element of the executed
-/// file, which is a path element, so it is bounded like one
-/// (`port::namec::PATHMAX`) — the same bound on both architectures.
-/// Until 2026-11-28 the name was Plan 9's fixed KNAMELEN field, 27
-/// characters, and `ps`, `#p/N/status` and the kernel's own reports cut
-/// a longer file name short.  A name past the bound is cut on a
-/// character boundary, so it still reads as itself.
+/// Keep the executable's final path component up to PATHMAX bytes. Truncate
+/// at a character boundary so the result remains valid UTF-8.
 pub const KNAMELEN: usize = port::namec::PATHMAX;
 /// Plan 9 ERRMAX (sys/include/libc.h) — errstr and note-message buffers
 /// (port's: the swap ERRSTR(41) makes is written against it).
 pub const ERRMAX: usize = port::errstr::ERRMAX;
-/// Proc table size — how many processes may EXIST at once.  A dead
-/// process's slot goes back on the CPU that ran its exit (the sweep,
-/// `reap_moribund`), so a boot forks as many processes as it likes.
-/// Until 2026-11-30 a Moribund husk pinned its slot for the boot's life
-/// (the documented exit-sweep deferral), and the table was a fork
-/// BUDGET instead: 512 covered the 07-07 net sweep's ~20 forks and the
-/// 06-07 tier-1 sweep's measured 201 born-traced pids with headroom,
-/// and a long-lived shell filled any fixed table in the end.
+/// Maximum simultaneous processes. `reap_moribund` returns slots after the
+/// exiting CPU switches to its scheduler stack.
 #[cfg(not(dev_churn))]
 pub const MAX_PROCS: usize = 512;
-/// The churn profile's table (17-02, cfg-gated so every other build
-/// keeps the 512 above): 2,048.  It was a budget for the churn DRIVER's
-/// ~1400 fork+exec iterations plus CR-03's RFMEM contenders (~40
-/// generations x 5 procs) while no slot was ever given back; since the
-/// sweep it is the size of the table every chain-image gate boots with
-/// (the flake's kernel-x64 is built with this profile), and the std
-/// gate's 2,176-fork leg runs past it (gates/x86_64/std-r9.expect).
-/// The static table is 6.1 MiB of .bss (a Proc is 3,136 bytes); the
-/// 1024M guest carries it trivially.
+/// The churn profile reserves a larger process table and stack arena.
 #[cfg(dev_churn)]
 pub const MAX_PROCS: usize = 2048;
 // Every kernel waiter set in `port` is sized to one slot per process;
@@ -201,32 +164,14 @@ const _: () = assert!(port::MAX_WAITERS == MAX_PROCS);
 /// must hold fds through 29 without making that fatal; pipe+dup flows
 /// hold several at once).
 pub const MAX_FDS: usize = 32;
-/// Per-process kernel stack: 48 KiB (12 pages), the lowest of them the
-/// unmapped guard page below the stack (kstack.rs).  The 9k donor's
-/// KSTACK is 16 KiB (mem.h: `#define KSTACK (16*1024)`) and so was this,
-/// but the in-kernel 9P2000.aead loopback (`#M`) is a coroutine server:
-/// a proc's syscall frames stay live while the server end runs on the
-/// same stack, and that path runs deeper than 16 KiB.  With 16 KiB
-/// slots `ls '#M'` ran off the bottom of its slot into the neighbouring
-/// one, and the root file server resumed onto the overflow (measured
-/// 2026-11-28 at two CPUs); the aarch64 port took the same path to the
-/// same answer (e5ae868).  The mesh exporter's sealed bootstrap
-/// (`port::exportfs::ServerBootstrapDriver::on_plain_frame`) joined that
-/// class of in-kernel 9P server paths and took the aarch64 8-page slot
-/// to its guard on the first Tversion; 12 pages carries it (06-13).
-/// One contiguous slot of the boot-reserved
-/// arena (kstack.rs), reached at the KZERO alias that every page table
-/// carries — so every CPU can write every other CPU's stack, which the
-/// MCS locks' stack-resident nodes require.
+/// A 48 KiB slot includes a low guard page and 44 KiB of usable stack. The
+/// in-kernel 9P loopback nests the sealed server path inside a live client
+/// syscall. The shared KZERO mapping also lets remote CPUs reach
+/// stack-resident MCS nodes regardless of the active process CR3.
 pub(crate) const KSTACK_PAGES: usize = 12;
-/// The deferred moribund reap record (05-24, the aarch64 05-22
-/// moribund_reap port): an exiting proc's PML4 PA and the base PA of
-/// its kernel-stack slot, parked on the exiting CPU's
-/// `Mach::moribund_reap` slot from `exit_tail` until that CPU's sched
-/// loop frees them after the moribund hand-off swtch (reap_moribund).
-/// Since 2026-11-30 (plan 09-02) the table slot and the pid ride along:
-/// the same step on the same CPU gives the slot back, and the pid is
-/// what tells that the slot still holds the proc that died in it.
+/// Keep the PML4 and stack slot live across the final `swtch`. The exiting
+/// CPU's scheduler releases them and uses the pid to verify ownership before
+/// returning the process-table slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MoribundReap {
     pub(crate) pml4_pa: u64,
@@ -248,10 +193,10 @@ const PTE_US: u64 = 1 << 2;
 /// clock second-chance selection).
 pub(crate) const PTE_A: u64 = 1 << 5;
 /// Hardware dirty bit: the CPU sets it on the first store to a present,
-/// writable user page (MEM-15, D-15).
+/// writable user page.
 pub(crate) const PTE_D: u64 = 1 << 6;
 /// Page-size bit in a Page Directory entry: maps a 2 MiB superpage directly
-/// without a Page Table (MEM-24).
+/// without a Page Table.
 pub(crate) const PTE_PS: u64 = 1 << 7;
 /// The pager's hold on a leaf it means to clear (plan 17-03, the look-then-use
 /// gap): a software bit of the entry (bit 11 is the software's in every
@@ -295,7 +240,7 @@ static NEXT_NOTEID: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegKind {
     Text,
-    /// File bytes nobody may write or execute (plan 09-18): `.rodata`,
+    /// File bytes nobody may write or execute: `.rodata`,
     /// which an ELF's program headers name and an a.out cannot — there
     /// they ride the text.  Like text in the log, the swap and the
     /// evictor's care; its own leaf, with no execute.
@@ -349,7 +294,7 @@ impl MappingRecord {
 /// loads come from its header — exec.rs records them here).
 #[derive(Clone, Debug)]
 pub struct Segments {
-    /// The image's loadable segments (plan 09-18): what an a.out header
+    /// The image's loadable segments: what an a.out header
     /// or an ELF64's program headers state about every page.
     pub image: port::image::Image,
     /// The heap, `[base, break)`: the one range a break moves.  An
@@ -358,7 +303,7 @@ pub struct Segments {
     pub heap: VirtRange,
     pub stack: VirtRange,
     pub tos: VirtRange,
-    /// The attached segments (plan 09-05: `segattach`), at most
+    /// The attached segments (`segattach`), at most
     /// [`MAX_ATTACHED`]; empty for every process until it attaches one.
     pub attached: Vec<AttachedSeg>,
 }
@@ -373,7 +318,7 @@ pub(crate) mod notes;
 
 impl Segments {
     /// Classify a user VA: what backs its page.  The image answers from
-    /// its table (plan 09-18) — a file page the process may execute, a
+    /// its table — a file page the process may execute, a
     /// read-only one, a writable page holding file bytes, or zeros — with
     /// the heap beside it, byte for byte, since a break may cut it.
     /// The answer is the PAGE's kind: the page holding the
@@ -611,7 +556,7 @@ impl ByteBacking {
 #[derive(Clone)]
 pub struct ByteSource {
     pub backing: ByteBacking,
-    /// A stable identity for the executable image (MEM-16): the paqfs qid
+    /// A stable identity for the executable image: the paqfs qid
     /// mixed with the image base on devroot, a content hash on devmnt.  Two
     /// processes running the same binary share text frames under it.
     pub image_id: u32,
@@ -743,7 +688,7 @@ pub(crate) fn alloc_phys_page() -> Result<u64> {
 }
 
 /// Non-evicting page allocation for `SwapIndex` and `Lz4ZramPool` arenas
-/// (plan 17-02: never recurses into eviction while paging out).
+/// (never recurses into eviction while paging out).
 #[cfg(not(test))]
 pub(crate) fn alloc_phys_page_no_evict() -> Result<u64> {
     let pa = crate::pagealloc::allocate_physpage_no_evict()
@@ -766,7 +711,7 @@ pub(crate) fn free_phys_page(pa: u64) {
     }
 }
 
-/// Allocate one 2 MiB-aligned, zeroed block of 512 frames (MEM-24).
+/// Allocate one 2 MiB-aligned, zeroed block of 512 frames.
 #[cfg(not(test))]
 pub(crate) fn alloc_phys_block() -> Result<u64> {
     let pa = crate::pagealloc::allocate_physblock()
@@ -775,7 +720,7 @@ pub(crate) fn alloc_phys_block() -> Result<u64> {
     Ok(pa)
 }
 
-/// Return a live 2 MiB block to the block class (MEM-24).
+/// Return a live 2 MiB block to the block class.
 #[cfg(not(test))]
 pub(crate) fn free_phys_block(base: u64) {
     if let Err(err) = crate::pagealloc::deallocate_physblock(PhysAddr::new(base)) {
@@ -783,7 +728,7 @@ pub(crate) fn free_phys_block(base: u64) {
     }
 }
 
-/// Convert a live 2 MiB block in place into 512 active 4 KiB frames (MEM-24).
+/// Convert a live 2 MiB block in place into 512 active 4 KiB frames.
 #[cfg(not(test))]
 pub(crate) fn demote_phys_block(base: u64) {
     if let Err(err) = crate::pagealloc::demote_physblock(PhysAddr::new(base)) {
@@ -1469,30 +1414,14 @@ pub(crate) fn pte_test_and_clear_accessed(slot: *mut u64) -> bool {
     old & PTE_A != 0
 }
 
-/// Unmap an eviction candidate's frame wherever the page cache's reverse
-/// map says a process maps it, and drop those records (MEM-15, D-14).
+/// Reclaim holds PageCache (20) while this callback takes ProcTable (50).
+/// Every reverse mapping must match a published log record for this frame. A
+/// missing record can mean installation or teardown is in progress, so skip
+/// the victim rather than guessing the mapping is gone.
 ///
-/// `candidate.rmaps` is the whole truth about who maps the frame; no log is
-/// walked (until 2026-11-28 every process's log was scanned three times per
-/// victim).  An entry is acted on only while the process's log records that
-/// page FOR THIS FRAME.  An entry without such a record is a mapping the
-/// process's own CPU is still installing — the cache records the entry
-/// before the leaf goes in and the record is published last — or a process
-/// between taking its records and dropping its entries on exit: neither is
-/// an absence, so the frame is left alone (`Skipped`) and stays cached.
-///
-/// The caller is `PageCache::evict_one`, which holds `PAGE_CACHE` (Rank 20)
-/// from the choice of the victim to its removal: a concurrent page-in
-/// cannot look the frame up, and the frame leaves the cache only when this
-/// returns `Dropped`.  `PROC_TABLE` (Rank 50) is taken here.
-///
-/// For `PageKind::UntouchedData` the leaf is cleared with
-/// `AtomicU64::swap(0, AcqRel)` and the old entry inspected for `PTE_D`
-/// while `PROC_TABLE` is held: a concurrent store that the CPU recorded as
-/// dirty is RESTORED immediately and the frame is never freed (Pitfall 3 /
-/// T-05-34).  `PageKind::SharedText` pages are read-only, so they can never
-/// be dirty.  The caller shoots the TLB down before the frame returns to
-/// `PAGE_ALLOC`.
+/// Inspect the dirty bit from the atomic leaf clear. A racing hardware store
+/// requires restoring the mapping, not freeing the frame. Shoot down stale
+/// translations before recycling a dropped frame.
 pub(crate) fn evict_user_frame(candidate: &EvictionCandidate) -> EvictOutcome {
     let page = candidate.pa.addr();
     let node = LockNode::new();
@@ -1616,16 +1545,9 @@ impl Proc {
     }
 }
 
-/// Live evictor: drop up to `target` unpinned re-readable pages (MEM-15,
-/// MEM-14, MEM-19, D-14/D-17/D-21).  Runs with `PAGE_ALLOC` released (the
-/// caller is `PageAlloc::alloc_clean`), so the lock order is
-/// `PAGE_CACHE (20) -> PROC_TABLE (50)` (`PageCache::reclaim`: the choice of
-/// each victim and its removal, `evict_user_frame` inside) -> release ->
-/// `request_shootdown` (LAPIC 0xF0) -> `PAGE_ALLOC (70)`.  Pinned frames are
-/// skipped and counted by `PageCache::reclaim` (`pinned_skipped`).  A frame
-/// no process maps any more (its last entry went with an exit) is handed back
-/// without the arch evictor and freed: until 2026-11-28 it was taken out of
-/// the cache and then skipped, which leaked it.
+/// Reclaim unpinned, re-readable pages. The cache can return an unmapped
+/// frame without calling the arch evictor; free that frame too. Mapped
+/// victims require a shootdown before reuse.
 pub(crate) fn evict_re_readable_pages(target: usize) -> usize {
     port::palloc::record_evict_call();
     let Some(cache) = crate::pagealloc::page_cache() else { return 0 };
@@ -1678,7 +1600,7 @@ fn copy_kernel_half(pml4_pa: u64) {
 }
 
 /// The boot PML4's PHYSICAL address (l.S's `bootpml4` link symbol, VA −
-/// KZERO) — the AP trampoline's CR3 (SMP-01): the boot tables
+/// KZERO) — the AP trampoline's CR3: the boot tables
 /// identity-map the first 4 GiB, so the SIPI trampoline keeps executing
 /// at PA == VA through the mode switches.  NEVER the current CR3 at the
 /// call site (a proc's table carries no identity map).
@@ -1699,17 +1621,10 @@ pub(crate) fn boot_pml4_pa() -> u64 {
 /// nothing else.  A proc's table is in CR3 only while that proc is
 /// current — from pick_next's install to this call.
 ///
-/// Until 2026-11-27 a CPU that had nothing to pick kept the last proc's
-/// table in CR3, and the sched loop ran each iteration on the table of
-/// the proc it had just left.  On one CPU that held by luck: nothing
-/// zeroed a freed page before the next pick, and the TLB carried what
-/// the loop touched.  With two it is a triple fault.  The page goes back
-/// to the allocator when the proc exits — through this CPU's reap, or
-/// through a sibling that stole the preempted proc — and is zeroed for
-/// reuse at once; a CPU still translating through it then faults on the
-/// first address its TLB does not hold, and with the kernel half gone
-/// the fault handler faults too (measured: the -smp 2 churn gate reset
-/// the machine 600 cats in, in 14 runs of 25).
+/// A sibling may steal a preempted process and eventually free its PML4.
+/// Leaving that table in CR3 while idle risks losing even the kernel mappings
+/// when the allocator zeroes it, turning the next TLB miss into a triple
+/// fault.
 #[cfg(not(test))]
 fn leave_proc_table() {
     let boot = boot_pml4_pa();
@@ -1736,7 +1651,7 @@ pub(crate) fn read_cr3() -> u64 {
 /// Switch the active address space (the aarch64 vm::switch re-key).
 /// Loading CR3 flushes every non-global TLB entry (r9 uses no PCIDs), so
 /// sampling the shootdown/epoch generation immediately before and acking
-/// immediately after closes any pending zero-IPI epoch (MEM-23, D-08).
+/// immediately after closes any pending zero-IPI epoch.
 #[cfg(not(test))]
 pub(crate) fn switch_cr3(pml4_pa: u64) {
     let seq = port::smp::shootdown_seq_before_flush();
@@ -1779,28 +1694,17 @@ pub(crate) fn set_tss_rsp0(_top: u64) {}
 // touchpoints).
 // ---------------------------------------------------------------------------
 
-/// RFMEM shared-page refcounts — translated to the per-proc mapping_log
-/// model: each proc's PML4 maps the shared PHYS page directly, so the
-/// sharer count lives here keyed by physical address.  A page enters
-/// the table at its first RFMEM share (count = 2: parent + child) and
-/// leaves at the release that drops the count to 0.  Pages never
-/// shared are absent from the table and free unconditionally.
+/// Count shared physical frames across per-process page tables. The first
+/// fork share counts parent and child; a frame born shared starts at its
+/// holder count. Only the last release may free it.
 ///
-/// Locking: `IrqSpinLock` at `LockRank::VmShared` (30) — SMP-03 (D-22):
-/// the refcount table is mutated from syscall context on ANY CPU and
-/// read at exit/exec on ANY CPU; IRQ-safe because a timer tick can
-/// preempt into PROC_TABLE work on the same CPU.
+/// `LockRank::VmShared` (30) precedes `ProcTable` (50). Drop PROC_TABLE
+/// before taking SHARED_PAGES and never nest it with another VmShared lock.
+/// Local IRQ masking does not exclude a peer CPU.
 pub(crate) static SHARED_PAGES: IrqSpinLock<SharedPages> =
     IrqSpinLock::new("rfmem", LockRank::VmShared, SharedPages::new());
 
-/// The PA → sharer-count table behind SHARED_PAGES.  An ordered map
-/// (plan 09-05b, D-17): a share and a release find their frame by key,
-/// whatever the entry count.  Until 2026-12-01 it was a `Vec` with a
-/// linear scan, sized for a handful of RFMEM pages — right while the
-/// entries were a family's Data/Bss pages, and quadratic once a lazily
-/// shared segment holds one entry per page it has touched (measured on
-/// the host: a hundred thousand pages, five hundred thousand shares and
-/// releases, 7.1 s by the scan, 0.04 s by the map).
+/// Index counts by PA to avoid a linear scan per page of a large segment.
 pub(crate) struct SharedPages {
     map: BTreeMap<u64, usize>,
 }
@@ -1873,17 +1777,10 @@ pub(crate) fn release_user_page(pa: u64) -> bool {
     SHARED_PAGES.lock(&node).release(pa)
 }
 
-/// An RFMEM family — the donor's shared-segment GROUP.  rfork under
-/// RFMEM makes the parent and child share their Data/Bss pages; the
-/// family registry records the members so sys_brk_'s family arm keeps
-/// the members' Data/Bss mappings identical by construction.  The
-/// invariant: at any instant, all members of a family map the same PAs
-/// across [bss start, break) and carry the same break.  rfork
-/// establishes it, brk_ maintains it, exec/exit dissolve membership.
-/// Stack/Tos pages are NEVER family-shared (SG_STACK is always a fresh
-/// copy — note delivery writes the proc's own stack).
-/// SMP-03 (D-22): `IrqSpinLock` at `LockRank::VmShared` (30) — the
-/// family registry is mutated/read from syscall context on any CPU.
+/// RFMEM groups share Data/Bss and move their break together. Fork
+/// establishes the group, `rfmem_brk_set` maps growth into each member, and
+/// exec or exit removes a member. RFSTACK separately controls stack sharing;
+/// Tos remains private. The registry uses VmShared (30).
 static RFMEM_FAMILIES: IrqSpinLock<Vec<(u64, u64)>> =
     IrqSpinLock::new("rfmemfam", LockRank::VmShared, Vec::new());
 
@@ -1922,15 +1819,9 @@ fn rfmem_leave(proc: &mut Proc) -> bool {
     true
 }
 
-/// The brk arms in flight through an RFMEM family, on any CPU.  An arm
-/// (`rfmem_family_members`, used by `rfmem_brk_set`) holds the members as
-/// pointers and works on them WITHOUT the process table's lock — a
-/// mapping step may take a frame, and a record goes into a member's log
-/// through the lock itself — so a member must not be left to exit or
-/// exec under an arm: its user half is unlinked first and its root page
-/// goes back at the reap, and the arm would write page-table entries into
-/// a page the allocator has handed out again (plan 09-02's audit,
-/// hazard 2; until 2026-11-30 nothing stopped it).
+/// A family arm temporarily borrows raw pointers to member processes. A
+/// member must leave the registry and wait for active arms before freeing or
+/// replacing its mappings.
 ///
 /// The order that closes it: the arm raises the count BEFORE it reads
 /// the family, and a leaving member leaves the family (so no arm started
@@ -1945,18 +1836,9 @@ fn rfmem_leave(proc: &mut Proc) -> bool {
 /// ([`rfmem_arm_enter`]) waits the joins in flight out.
 static FAMILY_ARMS: AtomicUsize = AtomicUsize::new(0);
 
-/// The joins in flight: the two ways a member's mappings, its break and
-/// its list of segments are read as a whole or made to grow — a fork by
-/// a member (`rfork_clone`) and an attach by one (`sys_segattach`).  An
-/// arm moves all three, so a join and an arm never overlap: whichever
-/// comes second waits for the first.  Until 2026-12-04 neither waited: a
-/// handler runs without the process table's lock, so on two CPUs a
-/// segment attached between an arm's test and its mapping was mapped
-/// over, and a child cloned across an arm carried the new break without
-/// the grown pages (zeros where the family wrote) or the old break with
-/// them (its next break would have mapped the growth again, into every
-/// member, on fresh zero pages).  Found beside plan 09-08's kernel
-/// finding, by reading; neither was seen in a guest.
+/// Fork and attach are joins. Exclude family break updates for their
+/// duration: a child must inherit a consistent break and page map, and an
+/// attachment must not appear between the overlap check and mapping.
 static FAMILY_JOINS: AtomicUsize = AtomicUsize::new(0);
 
 /// An arm's entry, before the family is read: the count goes up under the
@@ -2042,15 +1924,9 @@ fn rfmem_wait_arms() {
 /// born shared — one fresh zeroed page per VA mapped into every
 /// member's table and refcounted at the member count.
 ///
-/// The family's test comes first: the break is refused when the grown
-/// range meets an attached segment of ANY member.  The caller's own test
-/// (`sys_brk_`) sees the caller's list alone, and the std's spawn lets
-/// the spawner's copies of its stack segments go as soon as the fork
-/// returns — the children's copies stay.  Until 2026-12-04 the growth was
-/// mapped into such a sibling in place (plan 09-08's kernel finding: its
-/// record changed kind under it, its page was never freed, and its byte
-/// read back as zero).  Taken under the arm, so no join (a sibling's
-/// attach) can add a segment between this test and the mapping.
+/// Check all members under the family arm: a sibling can retain a stack
+/// attachment after the caller detaches its own copy. A join must not
+/// introduce an overlap between the check and the mappings.
 ///
 /// Failure hygiene: a mid-arm failure (OOM) unmaps everything this call
 /// mapped and releases the published refcounts — the family is left
@@ -2067,16 +1943,8 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
     let limit = round_up_page(new_end);
     if members.len() < 2 {
         if let Some(&m) = members.first() {
-            // 17-02 (the churn gate's contention-leg finding): a family
-            // reduced to its last member still brks — the grown pages
-            // map into it exactly like the private arm.  The previous
-            // shape moved only segs.heap.end, leaving the growth
-            // UNMAPPED: the last RFMEM sibling's exit leaves the
-            // survivor a lone member (rfmem_leave dissolves only the
-            // leaver's entry), and the survivor's next brk — its
-            // malloc pool's first growth, precisely the churn sem
-            // parent's post-reap print — fault-killed it at the pool
-            // header (33/39 generations died at exactly this page).
+            // A lone survivor keeps its family id. Map growth eagerly and release whole
+            // pages on shrink, just like the private arm.
             if limit < start {
                 // SAFETY: `m` is kept alive and in place for `arm`'s life (`FAMILY_ARMS`).
                 unsafe {
@@ -2382,22 +2250,11 @@ pub fn sem_deregister_waiter(pa: u64, pid: u64) {
     }
 }
 
-/// sys_semrelease's wake half: ready up to `delta` waiters registered
-/// on the word's PA (registration order).  Entries are consumed as
-/// they are picked, and a picked waiter is told on either side of its
-/// sleep — the register→check→block ordering is wakeup-loss-free (the
-/// prepare_block/wake_pending contract, SMP-03, as cons_input_wake,
-/// tick_timeouts and rendez_wake keep it): one already Blocked is
-/// readied and enqueued, and one still running (registered, its attempt
-/// made, not yet in sched()) has wake_pending published, which its
-/// sched() consumes under PROC_TABLE.
-///
-/// Until 2026-12-06 this loop looked only for Blocked processes.  A
-/// waiter picked between its failed attempt and its sched() lost its
-/// registration and was told nothing: it slept for good.  A word's last
-/// release meeting such a waiter left the unit beside a sleeping
-/// process that nothing would wake (rio never posting its service: the
-/// quick gate's other red under TCG; `semrace`'s `not-finished`).
+/// Remove up to `delta` waiters by physical word under VmShared (30), then
+/// release it before taking ProcTable (50). Wake blocked processes and set
+/// `wake_pending` for a registered process still between its last failed
+/// attempt and `sched`. Otherwise the last release could be lost. A waiter
+/// that loses the race for the unit registers again.
 pub fn sem_wake(pa: u64, delta: u64) {
     if delta == 0 {
         return;
@@ -2446,9 +2303,8 @@ pub struct Proc {
     /// table; the TSS rsp0 names it while this proc is current (the one
     /// kernel-stack mechanism both ring-3 entry paths share).
     pub kstack_top: usize,
-    /// The stack's four pages, lowest first: one contiguous slot of the
-    /// kernel-stack arena (kstack.rs).  The slot returns to the arena
-    /// at the deferred reap; `kstack_pas[0]` names it.
+    /// Physical pages of the contiguous slot, lowest first. The guard PA at index
+    /// zero identifies the slot returned by deferred reap.
     pub kstack_pas: [u64; KSTACK_PAGES],
     /// The per-process PML4's physical address — the CR3 value (the
     /// aarch64 `root_table` re-key: per-process user half, kernel
@@ -2471,7 +2327,7 @@ pub struct Proc {
     pub segments: Option<Segments>,
     /// paqfs byte source for demand page-in; None until exec.
     pub text_source: Option<ByteSource>,
-    /// Exec generation (MEM-16): bumped on every exec, mixed into the
+    /// Exec generation: bumped on every exec, mixed into the
     /// proc-private untouched-data cache key so a new image never aliases
     /// its predecessor's cached frames.
     pub exec_gen: u32,
@@ -2515,7 +2371,7 @@ pub struct Proc {
     /// rfork(RFNOWAIT) child: EXITS posts no wait record.
     pub nowait: bool,
     /// Who waits for this proc's exit through `#p/<pid>/ctl`'s
-    /// `waitstop` (plan 09-13): the waiter's table slot and pid, kept as a
+    /// `waitstop`: the waiter's table slot and pid, kept as a
     /// parent's are.  `None` for none — and taken by the exit that wakes
     /// it.
     pub exit_waiter: Option<ParentRef>,
@@ -2588,18 +2444,10 @@ pub struct Proc {
     /// sched() window (a wake readying a proc whose CPU has not yet
     /// reached its swtch) is covered by the same token.
     pub on_cpu: AtomicBool,
-    /// How deep the proc is in its own waits for a frame: the slow path
-    /// of `alloc_phys_page_for_fault`, and a user proc's turn in
-    /// `reclaim_anon_inline` (which the slow path's own allocations enter
-    /// again, hence a depth).  While it is non-zero the pager and the clean
-    /// sweep leave its accessed pages alone and clear no accessed bit of
-    /// its leaves ([`Proc::waiting_for_frame`]).  It cannot touch its pages
-    /// meanwhile, so aging them would make its whole working set look
-    /// cold, and a frame taken from it is spent on the very page-in that
-    /// made the wait necessary (the `swapstress oom` livelock of
-    /// 2026-12-03: one frame passing between the probe's text page and
-    /// its untouched segment page forever).  Advisory: the owner counts,
-    /// the readers load, no order needed.
+    /// Depth of this process's waits for a free frame. Reclaim gives its accessed
+    /// pages a second chance so a faulting thread can make progress instead of
+    /// trading its text page for the faulting page. Only the owner updates this
+    /// advisory counter.
     pub frame_wait: AtomicUsize,
     /// sys_sleep's wake deadline in TICKS (0 = not sleeping).
     pub sleep_until: u64,
@@ -2610,9 +2458,7 @@ pub struct Proc {
     /// The recorded scheduling priority (devproc ctl's "pri N" — the
     /// honest degradation: nothing READS it but the status report).
     pub pri: u32,
-    /// The donor's privatemem (CMprivate — factotum's anti-debug write,
-    /// recorded, never yet enforced: the /proc mem files are a later
-    /// era).
+    /// Records a `private` control write; the flag alone enforces no access check.
     pub privatemem: bool,
     /// `rfork(RFNOLEGACY)` (D-10): inherited across rfork, preserved
     /// across exec.  A flagged process may not walk, open, bind or mount
@@ -2636,7 +2482,7 @@ pub struct Proc {
     /// freeze (thaw wakes), 2 already blocked, 3 running (the preemption
     /// release parks it).
     pub frozen: AtomicU8,
-    /// An `rfork(RFSTACK)` (plan 09-16) made this proc's stack-segment
+    /// An `rfork(RFSTACK)` made this proc's stack-segment
     /// pages one frame in two tables — its child's, or its parent's: the
     /// pager never swaps a `Stack` page of this proc while the flag
     /// stands (the copy a swap frees would be one sharer's mapping of
@@ -2782,7 +2628,7 @@ impl Proc {
     /// OREAD, 1/2 OWRITE).  Called at the end of construction.
     fn preopen_cons_fds(&mut self) {
         use port::dat::{DEV_CONS, OREAD, OWRITE};
-        // Qid path 1 = the cons file (one file this era; QTFILE).
+        // Qid path 1 identifies the console file.
         let cons_qid = port::dat::Qid { path: 1, vers: 0, typ: 0 };
         let node = LockNode::new();
         let mut g = self.fd_group.lock(&node);
@@ -2913,24 +2759,9 @@ impl Proc {
         self.errstr = words.to_buf();
     }
 
-    /// Validate a user-VA range against the proc's segment map BEFORE
-    /// the kernel reads or writes it.  The range must be the proc's
-    /// memory whole ([`Segments::covers`], plan 09-18): inside one
-    /// extent — a load of the image, the heap, the stack window, the Tos,
-    /// an attached segment — or running from one into the next where they
-    /// meet byte for byte.  Until plan 09-18 it had to lie inside ONE of
-    /// five ranges, which refused a buffer across the data's end into the
-    /// heap that begins there; an ELF's adjacent loads make that rule
-    /// wrong.  A zero-length range is trivially valid.  `writable` is
-    /// accepted for the signature and the future read-only-text
-    /// enforcement — membership is the enforceable check this era.
-    ///
-    /// Caveat (single-process era, carried): membership is a SEGMENT
-    /// check — an in-segment VA whose page has not been paged in yet
-    /// would take a kernel-mode #PF if the kernel dereferenced it here
-    /// (loud panic, never silent corruption).  The measured binaries'
-    /// syscall buffers are made resident by the usermem constructors
-    /// (ensure_user_resident) or are resident by construction.
+    /// Check overflow and segment coverage only. Adjacent extents may cover one
+    /// buffer; an empty buffer needs no mapping. `_writable` is ignored.
+    /// `usermem` checks write access and faults in pages during the pin walk.
     pub fn validate_user_range(&self, va: u64, len: u64, _writable: bool) -> Result<()> {
         let Some(end) = va.checked_add(len) else {
             return Err("user range overflows");
@@ -2944,12 +2775,8 @@ impl Proc {
         if segs.covers(va as usize, end as usize) { Ok(()) } else { Err("bad user address") }
     }
 
-    /// The page-cache reverse-map slot for this proc: its index in
-    /// `PROC_TABLE`.  The evictor resolves an entry by indexing the table,
-    /// so a slot must name exactly one process: the pid's low 16 bits wrap
-    /// after 65,536 forks (they were the slot until 2026-11-28), while a
-    /// table slot is used again only once the process in it is gone with
-    /// every entry of its own (the exit sweep, plan 09-02).
+    /// Reverse maps use the table slot, not the low 16 bits of the pid. Reuse
+    /// follows removal of the old process's reverse mappings.
     pub fn rmap_slot(&self) -> u16 {
         self.table_slot
     }
@@ -2994,7 +2821,7 @@ impl Proc {
     /// the allocator — a stale translation pointing at a recycled page
     /// would be silent corruption (pml4_unmap_user invalidates).
     ///
-    /// MEM-16: a frame still owned by `palloc.hash` (shared text or a
+    /// A frame still owned by `palloc.hash` (shared text or a
     /// cached untouched data page) is NOT returned to the allocator — the
     /// cache may hand the same frame to another process, and the live
     /// evictor is the only path that frees it.  The proc's reverse-map
@@ -3131,7 +2958,7 @@ impl Proc {
         released
     }
 
-    /// MEM-24: give back the 4 KiB table page that releasing `va` may have
+    /// Give back the 4 KiB table page that releasing `va` may have
     /// emptied — a demoted window's is one — on the release paths alone: a
     /// window whose leaves the pager paged out keeps its table until its
     /// pages come back or go.  The first look takes no lock; the unlink is
@@ -3156,7 +2983,7 @@ impl Proc {
     }
 
     /// Exec's first half for the attached segments a new image leaves in
-    /// place (plan 09-05): their records come off the log and their
+    /// place: their records come off the log and their
     /// leaves out of the table — the FRAMES STAY — so `free_user_mappings`
     /// frees everything else and never sees them.  The records, to map
     /// again once the new image's tables stand (`remap_attached_pages`).
@@ -3318,19 +3145,9 @@ impl Proc {
     }
 }
 
-/// Free this CPU's deferred moribund pages (05-24): runs from the sched
-/// loop's iteration top, after the exiting CPU's hand-off swtch — this
-/// CPU no longer runs on the dead kstack, and CR3 is the boot table
-/// (`leave_proc_table` put it there before the swtch), so the root page
-/// can go back at once.  (Until 2026-11-27 the loop ran on the dead PML4
-/// until the next pick replaced CR3, on the single-CPU assumption that
-/// nothing would recycle and zero the page first; see leave_proc_table.)
-/// The stack slot
-/// returns to the arena here and only here, for the same reason: a
-/// sibling's new proc may take it the moment it is free.  Since
-/// 2026-11-30 (plan 09-02) the table slot goes back in the same step
-/// (`reap`).  No lock is held across the frees; free_phys_page takes
-/// the page allocator's own lock.
+/// Reap on the scheduler stack under the boot CR3. The dead PML4 and stack
+/// can now be recycled. Do not hold PROC_TABLE across the allocator calls;
+/// check the pid before releasing the slot.
 fn reap_moribund() {
     let slot = crate::dat::this_mach().moribund_reap.get();
     // SAFETY: per-CPU slot — taken only on the owning CPU's sched loop
@@ -3353,13 +3170,8 @@ fn reap(entry: MoribundReap) {
     free_dead_slot(entry.slot, entry.pid);
 }
 
-/// The exit sweep's last step (plan 09-02, STD-K01; its first is
-/// `sweep_husk_payloads`, in `exit_tail`): a dead proc's table slot goes
-/// back, and with it the last of what the husk held — its name, its
-/// user, the retained capacity of its note and wait queues.  A slot is
-/// then free for the next rfork or exec (`new_user_proc` takes the
-/// lowest free one), where until 2026-11-30 it stayed taken for the
-/// boot's life and the table was a fork budget.
+/// Return the slot after discarding the old mappings. Check the pid under
+/// PROC_TABLE so a stale reap cannot remove another process.
 ///
 /// It runs where `reap` runs: on the CPU that ran the exit, from its
 /// scheduler stack — after `release_left_proc` consumed that CPU's
@@ -3480,7 +3292,7 @@ pub static PROC_TABLE: IrqSpinLock<ProcTable> = IrqSpinLock::new(
     ProcTable { procs: [const { None }; MAX_PROCS], next_pid: 1 },
 );
 
-/// The per-CPU work-stealing run queues (SMP-11, D-23, D-25):
+/// The per-CPU work-stealing run queues:
 /// `port::sched::RunQueues` holds one IrqSpinLock<VecDeque>-per-CPU at
 /// `LockRank::RunQueue` (60 — taken only while PROC_TABLE (50) is held
 /// or no lock is held, never the reverse nest), local FIFO pop, neighbor
@@ -3490,12 +3302,8 @@ pub static PROC_TABLE: IrqSpinLock<ProcTable> = IrqSpinLock::new(
 /// transition enqueues exactly once (the module header).
 static RUN_QUEUES: port::sched::RunQueues<64> = port::sched::RunQueues::new();
 
-/// Enqueue `pid` onto the calling CPU's run queue (the waker's CPU —
-/// no affinity tracking this era; idle CPUs steal, D-23) and send the
-/// reschedule IPI when an idle CPU was found.  Safe with or without
-/// PROC_TABLE held (RunQueue at 60 nests above ProcTable at 50); on the
-/// single-CPU default hooks (before `smp::register_port_smp`) the IPI
-/// is a no-op and `num_online` is 1.
+/// Queue on the waker's CPU. Idle peers can steal; signal the idle CPU
+/// identified by the enqueue result when SMP hooks are installed.
 pub(crate) fn enqueue_ready(pid: u64) {
     let num = port::smp::num_online_cpus();
     let target = port::smp::current_cpu_id();
@@ -3504,7 +3312,7 @@ pub(crate) fn enqueue_ready(pid: u64) {
     }
 }
 
-/// The calling CPU's runnable count for the tick's load sample (SMP-14):
+/// The calling CPU's runnable count for the tick's load sample:
 /// the pids queued for it (lock-free — the tick path takes no lock) plus
 /// one when a proc is running (the CPU is not in its idle window).
 pub(crate) fn runnable_count() -> u64 {
@@ -3538,7 +3346,7 @@ fn wake_locked(p: &mut Proc) {
     }
 }
 
-/// The arch half of `port::smp::prepare_block()` (SMP-03, D-22): clear
+/// The arch half of `port::smp::prepare_block()`: clear
 /// the current proc's `wake_pending` (Release) BEFORE the caller's pid
 /// becomes wake-targetable (the port-side register-under-subsystem-lock
 /// contract).  No-op when no proc is current (early boot).  Registered
@@ -3733,8 +3541,7 @@ impl DerefMut for ProcGuard {
 //   and resume via swtch from the sched loop; their syscall handler
 //   then returns through the SYSCALL return tail.
 //
-// Time slice: the LAPIC timer tick is the preemption source (1 kHz =
-// 1 ms this era).
+// The 1 kHz LAPIC timer provides a 1 ms slice.
 //
 // Ring-3 frame placement invariant: interrupts fire only at ring 3
 // (kernel context runs IF=0), and the IDT delivery loads rsp0 — so a
@@ -3792,7 +3599,7 @@ fn kstack_id(p: &Proc) -> u64 {
 
 /// The calling CPU's Mach scheduler stack top (the swtch-based sched
 /// loop's context runs here — free while the idle loop owns the entry).
-/// Per CPU (SMP-02): each CPU's loop runs on its own Mach's stack.
+/// Per CPU: each CPU's loop runs on its own Mach's stack.
 #[cfg(not(test))]
 fn scheduler_stack_top() -> usize {
     crate::dat::this_mach().stack.top().addr()
@@ -4079,7 +3886,7 @@ unsafe extern "C" fn first_entry() -> ! {
 }
 
 /// The scheduler context — a PER-CPU kernel-context switch target
-/// running sched_loop on the CPU's own Mach scheduler stack (SMP-02).
+/// running sched_loop on the CPU's own Mach scheduler stack.
 /// Lives in the CPU's `Mach.sched_context` slot (`%gs:0`-indexed);
 /// seeded once per CPU on first use; accessed only from the owning
 /// CPU's IRQ-masked contexts.
@@ -4515,9 +4322,7 @@ pub fn pipe_wake(pids: &[u64]) {
     }
 }
 
-/// devmnt's RPC-contention wait: park the caller ~1 tick and let its
-/// enter() retry — qlock(9)'s block-and-retry at this era's
-/// granularity.  dev_exec-only (the tick wiring is the exec profiles').
+/// Park a contending mount RPC for one tick before retrying.
 #[cfg(dev_exec)]
 pub fn mnt_contention_wait() {
     {
@@ -4549,11 +4354,9 @@ pub fn kproc_sleep_ms(ms: u64) {
     }
 }
 
-/// The exit-time shared empty fd group: exit_tail detaches the dying
-/// proc's group by REPLACING it, and the husk keeps the replacement
-/// until the sweep takes its slot (`reap_moribund`, plan 09-02; until
-/// 2026-11-30 that was for the boot's life) — every husk shares ONE
-/// empty group instead (a dead proc never touches its group again).
+/// Share a single empty fd group among exiting processes until their slots
+/// are reaped. A live process splitting its group needs a private table
+/// instead.
 pub fn empty_fdgroup() -> Arc<Lock<FdGroup<MAX_FDS>>> {
     let node = LockNode::new();
     let mut guard = EMPTY_FDGROUP.lock(&node);
@@ -4581,17 +4384,9 @@ static EMPTY_FDGROUP: Lock<Option<Arc<Lock<FdGroup<MAX_FDS>>>>> = Lock::new("emp
 /// function on purpose (17-02 #44): exit_tail diverges, so a local it
 /// held — the detached Arc above all — would never drop.
 ///
-/// The last reference out CLAIMS the group in one atomic step
-/// (`Arc::into_inner`).  Until plan 09-13 the last sharer was decided by
-/// a count read while the reader still held its own reference: the
-/// std's exit kills its threads and then exits, so a family's sharers
-/// leave their one table within a moment, and two leaving in the same
-/// instant each saw the other — neither drained, the table was dropped
-/// with its chans unclosed, and every pipe end in it kept an open count
-/// (libtest's reader of a test's output, a test that had PASSED, never
-/// saw its end).  Nothing holds a `Weak` of an fd group: a weak one
-/// would keep the claim from ever succeeding.  The claim failing means
-/// another sharer holds the table: it drains.
+/// `Arc::into_inner` lets exactly one simultaneous final owner drain the
+/// table. Testing `strong_count` before dropping could leave both sharers
+/// seeing a peer, so neither closes the pipe ends.
 pub(crate) fn release_fd_group(
     slot: &mut Arc<Lock<FdGroup<MAX_FDS>>>,
     fresh: Arc<Lock<FdGroup<MAX_FDS>>>,
@@ -4639,14 +4434,9 @@ pub(crate) fn split_fd_group_in_place(
     release_fd_group(slot, fresh, close);
 }
 
-/// 17-02 (the #44 fix, WINDOWS row closure): the shared EMPTY pgrp —
-/// the exit sweep's singleton (empty_fdgroup's shape).  A husk keeps
-/// its handles until the sweep takes its slot, and while no slot was
-/// ever reaped (until 2026-11-30) every handle a Moribund husk pinned
-/// was a permanent allocation; the sweep swaps each for a singleton
-/// clone (refcount bump only) and lets the old Arc drop — a last
-/// sharer's group (and its mount table) dies with it, the donor pexit
-/// closepgrp's refcount semantics.
+/// Release the old namespace without allocating another group for a process
+/// that cannot use it. Only exiting processes may share this empty
+/// replacement.
 pub fn empty_pgrp() -> Arc<Lock<Pgrp>> {
     let node = LockNode::new();
     let mut guard = EMPTY_PGRP.lock(&node);
@@ -4683,32 +4473,13 @@ pub fn empty_rendez_group() -> Arc<Lock<RendezGroup>> {
 
 static EMPTY_RENDEZGROUP: Lock<Option<Arc<Lock<RendezGroup>>>> = Lock::new("emptyrgrp", None);
 
-/// 17-02 (the #44 fix): the exit sweep's first step, in `exit_tail`
-/// (its last is `free_dead_slot`, plan 09-02).  While a Moribund husk
-/// pinned its slot for the boot's life — until 2026-11-30 — every heap
-/// payload it retained was a permanent allocation (the churn gate
-/// measured the whole set: one fresh fd group + the pgrp/env/rgrp Arc
-/// shells + the slash/dot chans per exit).  The donor
-/// pexit's closefgrp/closepgrp/closergrp re-keyed: the group handles
-/// swap for shared singletons (the old Arcs drop here — a last sharer's
-/// group dies with it).  The slash/dot chans DROP without the
-/// close-dispatch: r9's exit tail is not 9P-safe (a devmnt clunk is a
-/// BLOCKING RPC, and the mounted venue measured userland pool
-/// corruption when exits talked 9P mid-exit — 17-02's composed-leg
-/// catch), so the chan values (their Vecs, the mnt fid Arcs) release
-/// by plain drop; the server-side fid of a husk's chan clone leaks
-/// until the server dies — a bounded, documented era shape (the last
-/// Arc's drop cannot Tclunk without the RPC; the real fix rides the
-/// exit-path-9P-safety work).
+/// Release group handles before the scheduler reaps the process slot. Close
+/// mount channels for the last namespace holder. Drop slash and dot without
+/// dispatching a blocking clunk during teardown; the server can retain those
+/// fids until it exits.
 pub fn sweep_husk_payloads(proc: &mut Proc) {
-    // 19-10 cont 6: the donor closepgrp's mount half — when THIS proc
-    // holds the LAST reference to its namespace group, the mount
-    // table's chans (every mount's ROOT/attach fid) close-dispatch
-    // before the handle drops.  A plain Arc drop never Tclunks them:
-    // the attach fid leaks server-side (rio's wsys attach carries a
-    // window ref — xfidattach's `if(!newlymade) incref(w)`), the
-    // shell-exit clunk chain lands one short, and `exit` in a window
-    // leaves the window on screen (the owner's live report).
+    // A mount's attach fid can carry a window reference. Dropping the Arc alone
+    // never sends Tclunk; close each Chan after releasing the group lock.
     if Arc::strong_count(&proc.pgrp) == 1 {
         let chans = {
             let node = LockNode::new();
@@ -4797,10 +4568,7 @@ pub fn proc_set_pri(pid: u64, pri: u32) -> Result<()> {
     Ok(())
 }
 
-/// devproc's ctl hook: record the "private" write on the ADDRESSED pid
-/// (the donor CMprivate's p->privatemem = 1).  Accepting + storing is
-/// the honest degradation — the /proc mem-read exclusions are a later
-/// era.  Missing/Moribund -> the loud error.
+/// Record `private` on the addressed pid. Reject missing or moribund targets.
 pub fn proc_set_private(pid: u64) -> Result<()> {
     let node = LockNode::new();
     let mut table = PROC_TABLE.lock(&node);
@@ -4913,7 +4681,7 @@ pub fn current_dot() -> Option<Chan> {
 
 /// devcons's block hook: park the calling proc in its cons read until
 /// the tick's cons_input_wake readies it (input pending).  The
-/// register-then-block order cannot lose a wake (SMP-03): cons_waiting
+/// register-then-block order cannot lose a wake: cons_waiting
 /// is set before sched(), and cons_input_wake's PROC_TABLE critical
 /// section publishes wake_pending + the Ready transition against it —
 /// sched()'s flag consume under the same lock either sees a wake that
@@ -5026,16 +4794,9 @@ pub fn current_fd_list() -> Vec<(u64, u32)> {
     p.fd_group.lock(&node).list_open()
 }
 
-/// EXITS: post the child's wait record to the parent and wake it if it
-/// sits Blocked in AWAIT (Blocked → Ready + run-queue enqueue;
-/// blocked_in_kernel stays set — the parent resumes through the sched
-/// loop's swtch).  The record is kernel memory in the parent's table
-/// slot.  The parent is FOUND here, by the [`ParentRef`] rfork recorded,
-/// in the critical section that posts: one that has exited takes no
-/// record (nothing would ever read it), and a slot in use again is not
-/// this child's parent — its pid says so.  Until 2026-11-30 the record
-/// was posted through a raw pointer to the slot (plan 09-02's audit,
-/// hazard 1).  PROC_TABLE-brief.
+/// Find the parent and post the wait record under PROC_TABLE. A matching slot
+/// with a different pid belongs to a new process and must not receive this
+/// child's status.
 ///
 /// SMP-03 (D-22, Pitfall 4): the record push, the wake_pending publish
 /// (Release) and the Blocked→Ready transition share ONE PROC_TABLE
@@ -5067,7 +4828,7 @@ fn push_wait_record(parent: &mut Proc, pid: u64, msg: &[u8]) {
     wake_locked(parent);
 }
 
-/// What a `waitstop` writer finds, under PROC_TABLE (plan 09-13): the
+/// What a `waitstop` writer finds, under PROC_TABLE: the
 /// process is gone (or going — Moribund), the writer is recorded on it, or
 /// another writer is recorded there still.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5161,7 +4922,7 @@ pub fn proc_wait_stop(pid: u64) -> Result<()> {
     }
 }
 
-/// `waitstop`'s other end (plan 09-13): the process in table slot `slot`
+/// `waitstop`'s other end: the process in table slot `slot`
 /// with `pid` is exiting — the writer recorded on it, if one is, is found
 /// by table slot AND pid (as a parent is) and woken in the wake critical
 /// section; the record is taken under the lock a writer records under, so
@@ -5190,18 +4951,10 @@ pub fn wake_exit_waiter(slot: u16, pid: u64) {
     wake_locked(p);
 }
 
-/// RFORK: clone `parent` — a fresh proc (new kernel stack + PML4 via
-/// new_user_proc), the address space per the donor dupseg shape (an
-/// EAGER page-for-page copy without RFMEM; with RFMEM the Data/Bss
-/// pages SHARE the parent's physical pages, refcounted in
-/// SHARED_PAGES — Stack/Tos/Text stay fresh copies; with r9's RFSTACK
-/// the stack pages share too, and the child starts on `child_sp`
-/// instead of the parent's stack — `rfstack_prepare`), a dup'd fd
-/// table, mirrored segment records + byte source, and a copy of the
-/// parent's live Ureg on the child's kstack with ax = 0 (donor
-/// forkchild; the amd64 wire-result slot).  The child is queued Ready;
-/// its first run resumes through the CURFRAME/trap_return path.
-/// Returns the child pid (the parent's wire result).
+/// Create a child with a private PML4 and kernel stack. `rfork_copy` selects
+/// shared mappings and groups from the flags. Seed AX = 0 in the child's
+/// frame and enqueue it only after setup succeeds. The parent receives the
+/// child's pid.
 pub fn rfork_clone(parent: &mut Proc, frame: &Ureg, flag: u64, child_sp: Option<usize>) -> Result<u64> {
     // A member's fork is a join (`FAMILY_JOINS`): the gate is held from
     // before the parent's mappings and break are read, to after the child
@@ -5259,7 +5012,7 @@ pub fn rfork_clone(parent: &mut Proc, frame: &Ureg, flag: u64, child_sp: Option<
     if !nowait {
         parent.children_live += 1;
     }
-    // SMP-11: the copy succeeded and the child's frame is seeded — enter
+    // The copy succeeded and the child's frame is seeded — enter
     // it into the run queues (Ready ⟺ enqueued; an idle CPU is IPI'd).
     // Before this point the construction-Ready child has a null frame
     // only while no other CPU can pick it (it was never enqueued).
@@ -5272,7 +5025,7 @@ pub fn rfork_clone(parent: &mut Proc, frame: &Ureg, flag: u64, child_sp: Option<
 /// family): the child is marked Moribund, the pages already copied go
 /// back, then the PML4 page and the kernel-stack slot by what the child
 /// recorded — in place, since a never-run child's pages are nobody's
-/// live state — and its table slot with them (plan 09-02).  This child
+/// live state — and its table slot with them.  This child
 /// never reaches a CPU's deferred reap, so its slot is given back here,
 /// on the CPU that built it: the child was never enqueued, and no other
 /// CPU so much as knows its pid.  The guard is consumed; nothing may
@@ -5356,7 +5109,7 @@ fn rfork_share_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
 /// RAII frame pin holding a parent page resident across `alloc_phys_page()`
 /// and `copy_nonoverlapping` inside `rfork_copy_mapping` so neither the
 /// background pager nor self-reclaim can evict/recycle the source frame
-/// underneath the copy (plan 17-02).
+/// underneath the copy.
 struct FramePin(Option<u64>);
 
 impl FramePin {
@@ -5386,14 +5139,9 @@ const FORK_PIN_TRIES: usize = 4;
 /// its own (`usermem::pin_page`): the leaf read back present, mapping the
 /// frame and unmarked.  The leaf is read before the pin as well.
 ///
-/// Until 2026-12-04 the arms pinned the frame and looked at the record
-/// alone.  A pin taken after the pager's look at the counts stood on a page
-/// the pager was about to commit: Pass B removed the record and refused the
-/// frame to the pool for the pin, and nothing freed it after — in the swap
-/// gate under TCG, 28 frames in 68 runs, every printed one the pager's
-/// commit while swapstress's fork was in flight (`proc: deallocate page …:
-/// NotAllocated`).  The bytes were right (a pinned frame is not handed out
-/// again) and the parent's page came back from zram: a frame lost, no more.
+/// The mapping record alone is insufficient: the pager can pass its pin check
+/// before the fork takes a pin. Without confirming the leaf, Pass B could
+/// commit a pinned victim and fail to return its frame.
 ///
 /// A marked or cleared leaf means the pager has the page: the pager is
 /// waited out (every taker holds `PROC_TABLE` from its mark to its clear or
@@ -5432,10 +5180,9 @@ fn pin_source(parent: &Proc, rec: &MappingRecord) -> Result<Option<FramePin>> {
     Err("rfork: the pager kept the page")
 }
 
-/// The copy arm of the fork, for one parent mapping (always for
-/// Text/Stack/Tos; for Data/Bss without RFMEM): the parent's bytes copy
-/// through the two pages' kernel aliases into the child's fresh page, which
-/// maps into the child's table at the same VA with the same segment kind.
+/// Copy one private mapping through the two kernel aliases, preserving its
+/// virtual address and segment kind. RFSTACK and RFMEM select shared mappings
+/// before reaching this path.
 pub(crate) fn rfork_copy_mapping(parent: &Proc, child: &mut Proc, rec: &MappingRecord) -> Result<()> {
     // The source is pinned with its leaf confirmed BEFORE `alloc_phys_page()`
     // (`pin_source`); a record the pager has committed by then is skipped here
@@ -5479,7 +5226,7 @@ pub(crate) fn rfork_copy_mapping(parent: &Proc, child: &mut Proc, rec: &MappingR
     Ok(())
 }
 
-/// r9's RFSTACK (plan 09-16): what a thread needs of a fork — the
+/// r9's RFSTACK: what a thread needs of a fork — the
 /// std's `thread::scope` lends a thread a local of the spawning
 /// thread's frame, and a frame is a stack page.  Under RFMEM alone the
 /// stack pages are copies made at the fork (the donor's rule: SG_STACK
@@ -5488,8 +5235,7 @@ pub(crate) fn rfork_copy_mapping(parent: &Proc, child: &mut Proc, rec: &MappingR
 ///
 /// - every present page of the stack segment is the child's frame (the
 ///   top page, x86_64's Tos page, excepted: a process's own, its
-///   thread-local pointer standing in its last eight bytes — Phase 9's
-///   D-03) — `rfstack_shares_stack`;
+///   thread-local pointer standing in its last eight bytes) — `rfstack_shares_stack`;
 /// - the attached segment the parent is running on (a spawned thread's
 ///   stack) becomes of the shared class in the parent's list, which the
 ///   child's mirrors after the walk: the walk shares its present pages
@@ -5545,10 +5291,8 @@ fn rfstack_shares_stack(rec: &MappingRecord) -> bool {
     rec.kind == SegKind::Stack && rec.va != crate::exec::USTACKTOP - PAGE_SIZE_4K
 }
 
-/// The fallible body of rfork_clone after the child exists: an EAGER
-/// page-for-page copy of every user mapping, a dup'd fd table, mirrored
-/// segment records + byte source, and a copy of the parent's live Ureg
-/// on the child's kstack with ax = 0.
+/// Populate a new child according to the sharing flags and seed its kernel
+/// stack with a copy of the parent's Ureg with AX = 0.
 fn rfork_copy(
     parent: &mut Proc,
     child: &mut Proc,
@@ -5566,24 +5310,17 @@ fn rfork_copy(
         child.stack_shared = true;
         rfstack_prepare(parent, frame.sp as usize)?;
     }
-    // Plan 17-02 (Task 8): settle any in-flight Pass A evictions on the parent
+    // Settle any in-flight Pass A evictions on the parent
     // before walking `mapping_log`, and set up `shared_data_space` on RFMEM
     // before the log walk / RFMEM sweep so swapped Data/Bss pages move cleanly.
     crate::swap_arch::fork_prepare_parent(parent);
     if rfmem {
         crate::swap_arch::fork_rfmem_setup(parent, child)?;
     }
-    // The eager copy, with the donor dupseg shape under RFMEM:
-    // SG_STACK is ALWAYS a fresh copy (note delivery and the libc Tos
-    // machinery write the proc's OWN stack pages); SG_BSS/SG_DATA
-    // SHARE under RFMEM — the same PA mapped in both procs' tables,
-    // refcounted in SHARED_PAGES against the exit/exec frees.
-    // The walk of the parent's log.  It reads the structure under
-    // PROC_TABLE and then runs without the lock, and no step can run under
-    // it (maplog.rs): every record comes once, whatever `brk` on another
-    // CPU does in this log meanwhile.  The guard against a record met
-    // twice stays: a second copy of a page would be recorded over the
-    // first, and the first would never be freed.
+    // RFSTACK shares stack mappings below Tos. RFMEM shares Data/Bss; shared
+    // attachments retain their frames independently. The log traversal drops
+    // PROC_TABLE before the callback, which can allocate. Never overwrite a
+    // child record with a second copy and leak its original frame.
     let mut copied = Ok(());
     parent.mapping_log.for_each(|rec| {
         if copied.is_err() {
@@ -5621,33 +5358,12 @@ fn rfork_copy(
     });
     copied?;
     // No icache maintenance on the copy: x86_64 has coherent
-    // instruction caches — the aarch64 port's per-page CTR_EL0 flush
-    // step is deliberately absent here (the re-key the plan records).
+    // instruction fetch for these private pages.
 
     // The RFMEM sweep: the log walk above shares only PRESENT pages, but
     // under RFMEM every writable page of the image and the heap must end
-    // up shared — a page the parent has not touched yet included, since
-    // the heap covers pages brk_-grown and never touched, and the parent
-    // may still write a data page it has never read.  Every private page
-    // the parent lacks is materialized now, by kind:
-    //
-    // - a Data page (the classifier's word for the whole data segment and
-    //   for the page the segment ends in, which carries the tail of the
-    //   initialised data beside the head of bss) is read from the image for
-    //   the parent, and the child shares it as the log walk shares a
-    //   present Data page;
-    // - a Bss page is born ONE zero page mapped into BOTH tables.
-    //
-    // Until 2026-11-28 the sweep ran from the page the data segment ends in
-    // and zero-filled every page it found absent, that one too, in the
-    // parent as in the child: a program's statically initialised data read
-    // back as zeros after its first shared-memory fork.  Measured: the C
-    // library's heap pool lost its lock hook, so every 9P server the boot
-    // chain forks that way died at pc=0 — what the keyfs, auth and services
-    // gates were stopping on (the owner's defect (4)).  Its trigger was
-    // narrow and easy to miss: a server that posts a service name writes
-    // that page first (its printf mallocs) and survives; one that does not
-    // dies.
+    // up shared. A partial Data page can contain initialized bytes even
+    // when it also covers Bss. Only pure Bss pages start zeroed in both tables.
     if rfmem {
         // The pages the sweep walks are the image's private ones (plan
         // 09-18, `Image::private_page_ranges`): every writable load's, and
@@ -5732,11 +5448,11 @@ fn rfork_copy(
         }
     }
 
-    // Plan 17-02 (Task 8): alias parent's swapped private pages into
+    // Fork: alias parent's swapped private pages into
     // `child.private_space` (copy semantics on first touch, zero frames now).
     crate::swap_arch::fork_alias_swapped(parent, child, rfmem)?;
 
-    // A shared-class attached segment (plan 09-05) is one segment object
+    // A shared-class attached segment is one segment object
     // with one page map (plan 09-05b, `sharedseg.rs`): the child's list
     // carries the handle, the log walk above shared the pages resident in
     // the parent, and a page neither has touched appears at its first
@@ -6053,7 +5769,7 @@ mod tests {
         assert_eq!(s.classify(0x2000_0000_0000), None);
     }
 
-    /// Plan 09-18: classify reads the table.  The image's read-only data
+    /// Classify reads the table.  The image's read-only data
     /// is Rodata; a text page is Text whole, past the text's last byte as
     /// text's always was; a rodata segment that begins inside a page takes
     /// the page with its first byte, the text's tail on it included; the
@@ -6176,7 +5892,7 @@ mod tests {
         next.state = ProcState::Moribund;
     }
 
-    /// `waitstop`'s two ends (plan 09-13): a writer recorded on a process
+    /// `waitstop`'s two ends: a writer recorded on a process
     /// is woken by that process's exit — found by table slot AND pid, as a
     /// parent is — and nobody else is; the record is gone with the exit,
     /// and the process going is answered so.  A second writer is the
@@ -6345,11 +6061,7 @@ mod tests {
         matches!(&table.procs[usize::from(slot)], Some(p) if p.pid == pid)
     }
 
-    /// The exit sweep (plan 09-02, STD-K01): more processes than the table
-    /// holds are born and die through the table's own functions, and the
-    /// table never fills — each dead one's slot is the next one's.  Until
-    /// 2026-11-30 a slot was taken for the boot's life, and the fork that
-    /// found none failed with "proc: table full".
+    /// Fork beyond the table capacity by reusing reaped slots.
     #[test]
     fn slots_are_used_again_past_the_table_size() {
         let frames = frames_outstanding();
@@ -6593,11 +6305,8 @@ mod tests {
         assert_eq!(sem_waiters_for(b), Vec::<u64>::new());
     }
 
-    /// A picked waiter that has not slept yet is told, not skipped: the
-    /// pick consumed its registration, so the flag is all that brings its
-    /// sched() back.  Until 2026-12-06 the wake looked only for Blocked
-    /// processes, and such a waiter slept for good (semrace's
-    /// `not-finished`, and rio never posting its service).
+    /// A release between registration and sleep must set `wake_pending` even for
+    /// a waiter still running.
     #[test]
     fn sem_wake_flags_a_waiter_that_has_not_slept_yet() {
         let pa = 0x9e00_0000;
@@ -6703,13 +6412,8 @@ mod tests {
         ByteSource::new(ByteBacking::Mnt { file: Arc::new(file) })
     }
 
-    /// RFMEM leaves the whole data segment and bss shared after the fork:
-    /// a data page the parent never touched is read from the image and
-    /// shared, its bytes intact; a bss page is born a shared zero page; a
-    /// page the parent has is shared as it is.  Until 2026-11-28 the sweep
-    /// zero-filled the first of those (the page the data segment ends in):
-    /// a program's statically initialised data came back as zeros after
-    /// its first shared-memory fork.
+    /// The RFMEM sweep must preserve initialized bytes in a cold partial data
+    /// page and share it with the child.
     #[test]
     fn rfork_mem_shares_the_data_and_bss_pages_the_parent_never_touched() {
         let base = 0x1000_0000usize;
@@ -6759,7 +6463,7 @@ mod tests {
         child.state = ProcState::Moribund;
     }
 
-    /// An ELF's shape (plan 09-18), for the sweep: a text, two writable
+    /// An ELF's shape, for the sweep: a text, two writable
     /// loads — the lower with a zero tail — and the heap above the whole
     /// image, where that format places it.
     fn two_loads() -> (Segments, ByteSource) {
@@ -6776,9 +6480,7 @@ mod tests {
             usize::MAX,
         )
         .unwrap();
-        // The heap is its own range above both loads (until plan 09-18's
-        // sweep the walk began at one range's start and ran to another's
-        // end, which left the lower load's pages absent).
+        // The heap lies above both loads. Walk the lower writable load too.
         segments.heap = VirtRange::with_end(base + 0x7000, base + 0x9000);
         let mut file = alloc::vec![0u8; 0x1900];
         for i in 0..0x100usize {
@@ -6790,7 +6492,7 @@ mod tests {
         (segments, ByteSource::new(ByteBacking::Mnt { file: Arc::new(file) }))
     }
 
-    /// Plan 09-18: the RFMEM sweep walks the image's private pages, every
+    /// The RFMEM sweep walks the image's private pages, every
     /// writable load's and the heap's, each once (one frame, two sharers).
     /// RED before, by the rule the sweep had — one span from the range
     /// named data to the break: the lower load's pages stayed absent in
@@ -7018,7 +6720,7 @@ mod tests {
     }
 
     // ---------------------------------------------------------------
-    // The evictor on the page cache's reverse map (MEM-15, D-14)
+    // The evictor on the page cache's reverse map
     // ---------------------------------------------------------------
 
     /// A candidate for `frame` with these reverse-map entries.
@@ -7066,9 +6768,7 @@ mod tests {
         at as u16
     }
 
-    /// The reverse map is the whole truth: the mappings it names are
-    /// cleared and their records dropped, and nothing else is touched —
-    /// until 2026-11-28 this scanned every process's log for the frame.
+    /// Inspect only records named by the victim's reverse mappings.
     #[test]
     fn evictor_clears_exactly_the_mappings_the_reverse_map_names() {
         let mut a = new_user_proc("evict-a").expect("construction succeeds");
@@ -7237,12 +6937,8 @@ mod tests {
         a.free_user_mappings();
     }
 
-    /// A leaf the sweep gives back — the dirty abort, or a take called off
-    /// for a holder whose leaf was not there — is the leaf the process had:
-    /// no taker's mark left on it, so a pin confirms on it.  (Until
-    /// 2026-12-04 the aborts put back the entry the clear returned, mark
-    /// and all: no pin stood on that page afterwards, and every one of its
-    /// four tries waited the pager out for a taker that was not there.)
+    /// A dirty abort or a canceled take must restore the leaf without the
+    /// retiring mark. A stale mark would block subsequent pins.
     #[test]
     fn evictor_gives_a_leaf_back_without_the_takers_mark() {
         use crate::usermem::UserAddressSpace as _;
@@ -7287,12 +6983,8 @@ mod tests {
         b.free_user_mappings();
     }
 
-    /// A process blocked waiting for a frame keeps a page it has accessed:
-    /// the sweep leaves it cached exactly as it was, leaf and record
-    /// intact, and takes it again once the process runs.  A page of the
-    /// same waiter that was not accessed is still taken.  (Until
-    /// 2026-12-03 the sweep took such a page while its owner waited for
-    /// a frame: the OOM probe's text page left on every page-in.)
+    /// Give a process waiting for a frame a second chance on accessed pages so it
+    /// can run again after the allocation.
     #[test]
     fn evictor_leaves_a_waiters_accessed_page() {
         let mut a = new_user_proc("evict-wait").expect("construction succeeds");
@@ -7338,7 +7030,7 @@ mod tests {
 
 /// The fd-group release and the bare-rfork split (release_fd_group,
 /// split_fd_group_in_place) with real devpipe pipes; aarch64 carries the
-/// same pins (Harvey 20-07's shared-table leak).  rfdprobe -s shape: a
+/// same checks. In this case a
 /// process whose fd 1 is a backquote pipe's write end forks a plain
 /// rfork(RFPROC) child (the SHARED table — an Arc clone), both exit, and
 /// the reader must then see EOF.  Each sharer's exit is one
@@ -7459,16 +7151,8 @@ mod fdgrp_release_tests {
         assert!(at_eof(&mut reader));
     }
 
-    /// Sharers leaving TOGETHER (plan 09-13: the std's exit kills its
-    /// threads and then exits, so a family's three leave their one table
-    /// within a moment, on two processors): the last reference out
-    /// drains, exactly once — never nobody, never twice.  Until plan
-    /// 09-13 the last sharer was decided by a count read while the
-    /// reader still held its own reference: two leaving in the same
-    /// instant each saw the other, neither drained, the table was dropped
-    /// with its chans, and every pipe end in it kept an open count —
-    /// libtest's reader of a test's output, a test that had passed and
-    /// exited, never saw its end.
+    /// Concurrent final sharers must drain exactly once or a pipe reader can wait
+    /// forever for EOF.
     #[test]
     fn sharers_leaving_together_drain_exactly_once() {
         use std::sync::Barrier;
@@ -7596,7 +7280,7 @@ mod fdgrp_release_tests {
     }
 }
 
-/// Attached segments through the mock-proc seam (plan 09-05): the
+/// Attached segments through the mock-proc seam: the
 /// classification, the guard page's leaf, fork's copy-or-share rule,
 /// exec's division with the pages kept, and release — with every frame
 /// accounted.
@@ -7700,7 +7384,7 @@ mod attach_tests {
         SHARED_PAGES.lock(&node).map.get(&frame).copied()
     }
 
-    /// Plan 09-18: what a `segattach` takes as taken is the table's to
+    /// What a `segattach` takes as taken is the table's to
     /// say — every load of the image, rodata and a second writable load
     /// included, and the heap.  (The three ranges are empty in this
     /// fixture: only the table knows these pages.)  A segment is refused
@@ -7812,7 +7496,7 @@ mod attach_tests {
         );
     }
 
-    /// A record's cache key is its page's in the table (plan 09-18): a
+    /// A record's cache key is its page's in the table: a
     /// text or rodata page that is one whole page of the image is keyed by
     /// that page, for every process alike; a writable page is the proc's
     /// own, salted by pid and exec generation; zeros are nobody's.
@@ -7934,7 +7618,7 @@ mod attach_tests {
     }
 
     /// The std's thread backend rests on two facts of a shared-memory
-    /// fork (plan 09-08, Phase 9's D-03): the child's Tos page is a copy
+    /// fork: the child's Tos page is a copy
     /// of the parent's — a frame of its own, so a thread keeps a thread-
     /// local pointer of its own at the page's top — and so is a `memory`
     /// segment (a thread's stack), while a data page is the parent's
@@ -7992,10 +7676,10 @@ mod attach_tests {
         assert_eq!(sharers(data_pa), Some(1), "the child's exit leaves the data page the parent's");
     }
 
-    /// `rfork(RFSTACK)` (plan 09-16) — what the std's `thread::scope`
+    /// `rfork(RFSTACK)` — what the std's `thread::scope`
     /// needs: a thread reads the spawning thread's frame, not a copy made
     /// at the fork.  The parent's stack pages are the child's frames, the
-    /// Tos page stays the child's own (Phase 9's D-03: its thread-local
+    /// Tos page stays the child's own (its thread-local
     /// pointer), and the child starts on the stack pointer the call
     /// named, not on the stack it now shares.
     #[test]
@@ -8144,14 +7828,8 @@ mod attach_tests {
         unwind_unrun_child(child, "test: the copy failed");
     }
 
-    /// A family's break is refused over a sibling's segment (the kernel
-    /// finding of plan 09-08).  The caller's test sees the caller's list
-    /// alone, and the std's spawn lets the spawner's copies of its stack
-    /// segments go as soon as the fork returns — the child's copies stay.
-    /// Until 2026-12-04 a family break that met only a sibling's segment
-    /// mapped the growth into that sibling in place: its record changed
-    /// kind under it, its page was never freed, and its byte read back as
-    /// zero.
+    /// Reject family growth that would overwrite an attachment retained only by a
+    /// sibling.
     #[test]
     fn a_family_break_is_refused_over_a_siblings_segment() {
         let _alone = gate_tests_alone();
@@ -8377,7 +8055,7 @@ mod attach_tests {
 
     /// A shared segment is shared WHOLE, the pages nobody has touched
     /// included ("remain untouched across a fork", segattach(2); plan
-    /// 09-05): the segment is one object with one page map (plan 09-05b),
+    /// 09-05): the segment is one object with one page map,
     /// so a page nobody has touched appears at the first touch by
     /// whichever holder touches it, as the same frame in both.  The fork
     /// materialises nothing — until 09-05b it did, page by page.
@@ -8511,7 +8189,7 @@ mod attach_tests {
         assert_eq!(frames_outstanding(), out - 3 - 1);
     }
 
-    /// MEM-24: a 4 KiB table that the release of its last page empties goes
+    /// A 4 KiB table that the release of its last page empties goes
     /// back with the page — a demoted window's table is one — on the release
     /// paths alone (a window whose leaves the pager paged out keeps its own
     /// until its pages come back or go).  A table with a page left stays.
@@ -8563,7 +8241,7 @@ mod attach_tests {
         }
     }
 
-    /// Plan 17-02 task 2 (MEM-20): `kproc_create` builds a kernel-only proc
+    /// Plan 17-02 task 2: `kproc_create` builds a kernel-only proc
     /// (`is_kproc = true`, no preopened fds, no segments, user half of PML4
     /// empty, context seeded to `entry`, enqueued on the run queue) and
     /// `pipe_wake` readies a blocked kproc cleanly.
@@ -8889,10 +8567,8 @@ mod attach_tests {
     }
 }
 
-/// The process name's bound (the owner's word of 2026-12-06 — names do not
-/// go back to a fixed field; `docs/upstream_backport_plan.md`, Initiative 2
-/// as the tree has it): as long as a path element, cut on a character
-/// boundary where it is cut at all.
+/// Process names retain long path components and truncate only at UTF-8
+/// boundaries.
 #[cfg(test)]
 mod name_tests {
     use super::{KNAMELEN, ProcState, new_user_proc, reap};
@@ -8909,10 +8585,8 @@ mod name_tests {
         reap(entry);
     }
 
-    /// A name of exactly the bound is kept whole; past the bound the cut
-    /// steps back to a character boundary, so the name still reads as
-    /// itself — until 2026-12-06 the byte cut split the character that
-    /// straddled the bound, and `name_str` answered "?" for the whole name.
+    /// Keep a name exactly at the bound; truncate longer names without splitting
+    /// the final character.
     #[test]
     fn a_name_cut_at_the_bound_ends_on_a_character_boundary() {
         let exact = "b".repeat(KNAMELEN);

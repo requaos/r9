@@ -1,24 +1,7 @@
-// The kernel-side churn driver (17-02, FLUSH-02's D-06 tier (a) +
-// CR-03's in-kernel contention leg): the netgate.rs whole-file
-// precedent re-keyed from frame posts to fork+exec churn — WINDOWS
-// #44's repro shape (~1400 exec iterations of the baked 14-09
-// marker-binary lineage: churnmark, staged beside /amd64/init by
-// Harvey's mkimage) under a heap_stats cursor-slope CEILING derived
-// from a first measured-green baseline.
-//
-// THE SLOPE DOCTRINE (port/src/allocator.rs:574-583): the bump cursor
-// only ever grows (freed blocks recycle through the quick/misc lists),
-// so absolute free bytes prove nothing — the PER-EXEC cursor delta is
-// the leak signal.  The gate samples the cursor before the loop, after
-// ONE exec, after the baseline leg (BASELINE_N execs — the derivation
-// input), and at the end, then asserts the steady-leg slope against
-// CEILING_BYTES_PER_EXEC below.  Moribund husks are not a leak since
-// the exit sweep (plan 09-02, 2026-11-30): a dead child's slot goes
-// back at its CPU's deferred reap (proc.rs's reap_moribund), and its
-// heap payloads are dropped at exit (exit_tail).  Until then the husks
-// pinned PROC_TABLE slots (static bytes, not heap) for the boot's life
-// — a bounded shape the ceiling derivation was written without
-// (OQ-2's resolution).
+// Stress fork and exec with overlapping RFMEM semaphore contenders. The
+// allocator recycles freed blocks without lowering its bump cursor, so
+// measure steady-state cursor growth per exec rather than absolute free
+// bytes. The scheduler reaps process slots after the stack hand-off.
 //
 // THE CEILING (OQ-2): derived from the FIRST measured-green baseline
 // as  max(3 x steady_per_exec, 1024) + 512  — a 3x headroom over the

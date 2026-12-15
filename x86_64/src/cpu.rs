@@ -333,7 +333,7 @@ pub fn has_x2apic(cpuid1_ecx: u32) -> bool {
 }
 
 /// Pure decision helper: does leaf-1 ECX bit 20 (`CPUID_EXT_SSE4_2`)
-/// advertise the SSE4.2 `crc32` instructions (D-12, plan 17-02 task 6)?
+/// advertise the SSE4.2 `crc32` instructions?
 /// Host-testable without a CPU.
 #[cfg(any(test, dev_exec))]
 pub fn has_sse4_2(cpuid1_ecx: u32) -> bool {

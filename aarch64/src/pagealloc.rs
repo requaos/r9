@@ -1,18 +1,7 @@
-/// This module is the arch-side face of the portable Roaring frame
-/// allocator (`port::palloc`, MEM-07/MEM-15/D-14/D-17).
-///
-/// The portable `PageAlloc` owns the clean/dirty/active/pinned pools, the
-/// High-Water Pager (~15% clean), the per-frame pin counts and the
-/// rank-safe `alloc_clean` reclaim-and-retry loop.  This module:
-///
-/// 1. seeds the pools from the DTB memory map (honouring an optional
-///    `palloc_max_frames=<N>` bootarg on `virt`), and
-/// 2. supplies the frame-zeroing callback (through a reusable kernel alias)
-///    and the live evictor callback (`crate::fault::evict_re_readable_pages`).
-///
-/// The live `palloc.hash` image page cache (`port::pagecache`) is a static
-/// whose table is frames, built by the first insert: boot takes nothing for
-/// it.  Its frames come from `crate::maplog::ArchFrames`.
+/// Seed the portable frame allocator from DTB memory. Frame zeroing uses a
+/// reusable kernel alias. Reclaim tries re-readable pages and then anonymous
+/// memory; VM table walks use the non-evicting path to avoid acquiring
+/// PageCache (20) under KernelVm (25).
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 use crate::vm::Entry;
@@ -38,7 +27,7 @@ use port::{
 #[cfg(not(test))]
 use port::println;
 
-/// The portable Roaring frame allocator (MEM-07).  Its internal pool state
+/// The portable Roaring frame allocator.  Its internal pool state
 /// runs under an `IrqSpinLock` at `LockRank::PageAlloc` (70).  Constructed at
 /// boot because the Roaring/`Vec` pools are not `const`.
 static PAGE_ALLOC: AtomicPtr<PageAlloc> = AtomicPtr::new(core::ptr::null_mut());
@@ -58,10 +47,8 @@ static ALLOCATED_FRAMES: AtomicUsize = AtomicUsize::new(0);
 /// One-shot boot marker guard (the marker prints after the console exists).
 static PALLOC_INFO_LOGGED: AtomicBool = AtomicBool::new(false);
 
-/// The live `palloc.hash` image page cache (MEM-16).  A static: its table
-/// is frames, taken as the cache fills and never from the kernel heap
-/// (until 2026-11-28 it was 1,024 home blocks on the heap, about 19,000
-/// pages however much RAM the machine had).
+/// Frame-backed image page cache. Its table grows on demand outside the
+/// kernel heap.
 static PAGE_CACHE: PageCache<ArchFrames> = PageCache::new();
 
 /// The reusable kernel VA used to zero/retarget one frame at a time.
@@ -74,7 +61,7 @@ static ZERO_ALIAS_STATE: AtomicUsize = AtomicUsize::new(0);
 static ZERO_ALIAS_LOCK: Lock<()> = Lock::new("palloc_zero_alias", ());
 
 /// Dedicated boot-mapped reusable kernel VA for zero-allocation 4 KiB swap
-/// frame / zram arena copies (`vm::retarget_kernel_leaf`, plan 17-02).
+/// frame and zram arena copies (`vm::retarget_kernel_leaf`).
 static SWAP_ALIAS_VA: AtomicUsize = AtomicUsize::new(0);
 static SWAP_ALIAS_STATE: AtomicUsize = AtomicUsize::new(0);
 static SWAP_ALIAS_LOCK: Lock<()> = Lock::new("palloc_swap_alias", ());
@@ -112,7 +99,7 @@ pub fn init_page_allocator(
     }
     PAGE_ALLOC.store(alloc::boxed::Box::into_raw(alloc), Ordering::Release);
 
-    // The page cache's reclaim hooks and its cap (plan 17-01, MEM-19): the
+    // The page cache's reclaim hooks and its cap: the
     // hooks it reclaims with on its own — a pin's test and a frame's return
     // — and one home block per twelve managed frames for the table, rounded
     // down to a power of two: the home slots at the load where the table
@@ -135,7 +122,7 @@ pub fn init_page_allocator(
     // `zero_frame` establishes the reusable alias on its first call.
     let _ = page_alloc().refill_clean_pool(zero_frame);
     // Pre-map the swap copy alias while memory is plentiful so zram copies
-    // never allocate kernel page tables under pressure (plan 17-02).
+    // never allocate kernel page tables under pressure.
     if let Ok(anchor) = allocate_physpage_no_evict() {
         let _ = ensure_swap_alias(anchor);
         let _ = deallocate_physpage(anchor);
@@ -179,7 +166,7 @@ fn block_reserve_from_dtb(_dt: &DeviceTree) -> Option<usize> {
 /// Reserve cushion (frames) kept available for non-evicting swap metadata
 /// (`SwapIndex` 64-frame table doubling + `alloc_arena_64k` 16-frame zram
 /// arenas + handle-table frames) so an emergency fault reclaim never starves
-/// its own index/arena allocation (plan 17-02/17-03).
+/// its own index/arena allocation.
 const SWAP_RESERVE_FRAMES: usize = 96;
 
 /// Free 4 KiB frames (`clean + dirty`, excluding uncarved 2 MiB blocks).
@@ -198,12 +185,9 @@ pub fn allocate_physpage() -> Result<PhysAddr, PageAllocError> {
     if crate::vm::holding_kernel_vm() {
         return allocate_physpage_no_evict();
     }
-    // One reading of the pool serves both the reserve check before the
-    // allocation and the pager's wake after it.  Until 2026-12-03 every
-    // allocation took `PAGE_ALLOC` twice for them (three times under
-    // pressure).  A pool exactly at its target is one frame short after
-    // this allocation and no wake says so here; the tick's wake (every
-    // ten ticks, while any deficit stands) covers it.
+    // Sample the pool once for both the reserve check and the pager wake. If
+    // this allocation crosses the target, the periodic check catches the new
+    // deficit.
     let below_target = page_alloc().deficit_to_target() > 0;
     if below_target && free_4k_frames() <= SWAP_RESERVE_FRAMES {
         let _ = crate::swap_arch::evict_for_swap_reserve(32);
@@ -217,9 +201,8 @@ pub fn allocate_physpage() -> Result<PhysAddr, PageAllocError> {
     Ok(pa)
 }
 
-/// Allocate one zeroed physical page WITHOUT invoking eviction (plan 17-02:
-/// used by `SwapIndex` frames and `Lz4ZramPool` arenas so page-out never
-/// recurses into eviction).
+/// Allocate without reclaim. Swap metadata and zram backing allocations must
+/// not recurse into the page-out path that requested them.
 pub fn allocate_physpage_no_evict() -> Result<PhysAddr, PageAllocError> {
     let pa = page_alloc().alloc_clean_no_evict(zero_frame)?;
     ALLOCATED_FRAMES.fetch_add(1, Ordering::Relaxed);
@@ -330,21 +313,21 @@ pub(crate) fn heap_extent(bytes: usize) -> Option<usize> {
     Some(KZERO + first.addr() as usize)
 }
 
-/// Allocate one 2 MiB-aligned, zeroed block of 512 frames (MEM-24).
+/// Allocate one 2 MiB-aligned, zeroed block of 512 frames.
 pub fn allocate_physblock() -> Result<PhysAddr, PageAllocError> {
     let pa = page_alloc().alloc_block(zero_frame)?;
     ALLOCATED_FRAMES.fetch_add(palloc::FRAMES_PER_BLOCK, Ordering::Relaxed);
     Ok(pa)
 }
 
-/// Return a live 2 MiB block to the block class (MEM-24).
+/// Return a live 2 MiB block to the block class.
 pub fn deallocate_physblock(base: PhysAddr) -> Result<(), PageAllocError> {
     page_alloc().free_block(base)?;
     ALLOCATED_FRAMES.fetch_sub(palloc::FRAMES_PER_BLOCK, Ordering::Relaxed);
     Ok(())
 }
 
-/// Demote a live 2 MiB block in place into 512 active 4 KiB frames (MEM-24).
+/// Demote a live 2 MiB block in place into 512 active 4 KiB frames.
 pub fn demote_physblock(base: PhysAddr) -> Result<(), PageAllocError> {
     page_alloc().demote_block(base)
 }
@@ -368,7 +351,7 @@ pub fn block_stats() -> palloc::BlockStats {
     page_alloc().block_stats()
 }
 
-/// Pin the frame at `pa` across a sleep (MEM-10, D-21).
+/// Pin the frame at `pa` across a sleep.
 pub fn pin_frame(pa: u64) -> Result<(), PageAllocError> {
     page_alloc().pin_frame(palloc::phys_to_pfn(PhysAddr::new(pa))?)
 }
@@ -454,19 +437,16 @@ fn ensure_zero_alias(anchor: PhysAddr) -> Option<usize> {
     }
 }
 
-/// A guard handle to a freshly allocated+mapped 4 KiB virtual page
-/// (allocate_virtpage never hands out a `&'static mut`).
-/// Deref/DerefMut reach the page for the guard's lifetime; the mapping is
-/// permanent this era (no unmap path), so the handle's target stays valid.
+/// Unique handle to a mapped 4 KiB page. Borrows are tied to the handle; the
+/// mapping must remain live while the guard exists.
 pub struct VirtPage4KGuard(*mut VirtPage4K);
 
 impl core::ops::Deref for VirtPage4KGuard {
     type Target = VirtPage4K;
 
     fn deref(&self) -> &VirtPage4K {
-        // SAFETY: the pointer names a page allocate_virtpage just mapped
-        // r/w in the named root table; the mapping is never torn down this
-        // era, and the caller treats the guard as the page's unique handle.
+        // SAFETY: allocate_virtpage supplied a live, aligned page. The guard owns
+        // the only handle and ties this borrow to its lifetime.
         unsafe { &*self.0 }
     }
 }

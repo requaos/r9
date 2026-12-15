@@ -80,7 +80,7 @@ pub fn eoi(intid: u32) {
     }
 }
 
-/// Send a software-generated interrupt (SGI) to a target CPU (SMP-07).
+/// Send a software-generated interrupt (SGI) to a target CPU.
 /// SGI 0 = reschedule, SGI 1 = TLB shootdown (`aarch64/src/smp.rs`'s
 /// SGI_RESCHED / SGI_SHOOTDOWN).  No-op before init.
 pub fn send_sgi(target_cpu: usize, sgi_id: u8) {
@@ -93,7 +93,7 @@ pub fn send_sgi(target_cpu: usize, sgi_id: u8) {
     }
 }
 
-/// Initialise the calling (secondary) CPU's GIC interface (SMP-04).
+/// Initialise the calling (secondary) CPU's GIC interface.
 /// GICv2: banked GICC + ISENABLER0/IPRIORITYR0.  GICv3: per-CPU GICR
 /// wake + SGI frame + ICC_*_EL1 system registers.
 pub fn init_secondary_cpu() {

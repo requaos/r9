@@ -1,15 +1,13 @@
-//! Audited dual-path store and SIMD scrub for the `BulkPage` demand pager
-//! (DIST-16, plan 06-14).
+//! Dual-path store and SIMD scrub for the `BulkPage` demand pager.
 //!
-//! The only unsafe in the pager: [`commit_page`] runs inside
-//! [`crate::fpu::with_simd`], writes the faulting 64-byte line with normal
-//! cacheable `stp`, streams the remaining 63 lines with non-temporal `stnp`,
+//! [`commit_page`] runs inside [`crate::fpu::with_simd`], writes the
+//! faulting 64-byte chunk with `stp`, hints non-temporal stores for the
+//! remaining chunks with `stnp`,
 //! performs a `dmb ish`, and zeroes `v0..v5` with `eor` before the guard
 //! restores the user state.  [`sync_icache_user`] runs the ARMv8 sequence
 //! `dc cvau -> dsb ish -> ic ivau -> dsb ish -> isb` for an executable page.
 //!
-//! Every site carries a `// SAFETY:` comment (`undocumented_unsafe_blocks`
-//! is denied workspace-wide).
+//! The store chunk size is independent of the D- and I-cache strides.
 
 use port::mem::PAGE_SIZE_4K;
 
@@ -37,10 +35,9 @@ unsafe fn commit_locked(
             (plain.as_ptr().add(line * 64), dst_kaddr.add(line * 64))
         };
         if line == hot {
-            // SAFETY: `src` points into the caller's 4 KiB `plain` array and
-            // `dst` into the 4 KiB destination frame; each operand addresses
-            // 64 bytes, in bounds of both.  STP needs only the 16-byte
-            // alignment of a q-register pair, which a 64-byte line provides.
+            // SAFETY: the two 32-byte pairs fit this chunk. The frame is
+            // page-aligned; the byte source uses ordinary Normal memory
+            // with unaligned loads enabled. The SIMD guard owns v0..v3.
             unsafe {
                 core::arch::asm!(
                     ".arch_extension simd",
@@ -91,11 +88,11 @@ unsafe fn commit_locked(
     }
 }
 
-/// The safe entry point: a `KernelSimd` section around [`commit_locked`].
+/// Open a `KernelSimd` section around [`commit_locked`].
 ///
 /// # Safety
 /// `dst_kaddr` must name a live, writable, 4 KiB-aligned kernel direct-map
-/// frame that no other CPU writes while the page is installed.
+/// frame disjoint from `plain` and exclusively owned during the copy.
 pub unsafe fn commit_page(
     dst_kaddr: *mut u8,
     plain: &[u8; PAGE_SIZE_4K],
@@ -108,8 +105,8 @@ pub unsafe fn commit_page(
     });
 }
 
-/// Extract `(dline, iline)` byte strides from `CTR_EL0` (`DminLine` at
-/// bits `[19:16]`, `IminLine` at bits `[3:0]`).
+/// `CTR_EL0` encodes log2(words): DminLine [19:16] for DC CVAU and
+/// IminLine [3:0] for IC IVAU. A shared stride can skip the shorter lines.
 fn ctr_cache_line_sizes(ctr: u64) -> (usize, usize) {
     let dline = 4usize << ((ctr >> 16) & 0xf);
     let iline = 4usize << (ctr & 0xf);
@@ -123,7 +120,7 @@ pub fn sync_icache_user(va: usize, len: usize) {
         return;
     }
     let ctr: u64;
-    // SAFETY: a read of the read-only CTR_EL0 system register.
+    // SAFETY: EL1 can read CTR_EL0 without touching memory.
     unsafe {
         core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
     }
@@ -249,7 +246,7 @@ mod tests {
 
     #[test]
     fn ctr_el0_extracts_dminline_from_bits_19_16_and_iminline_from_bits_3_0() {
-        // Asymmetric cache lines (Apple M-series / HVF shape): IminLine = 5
+        // Synthetic asymmetric cache lines: IminLine = 5
         // (128 B = 4 << 5) in bits [3:0], DminLine = 4 (64 B = 4 << 4) in
         // bits [19:16].  Swapping the fields steps DC CVAU by 128 B and skips
         // every odd 64 B data cache line.

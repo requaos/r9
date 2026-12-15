@@ -1,25 +1,10 @@
-//! User demand-fault handler:
-//! instruction/data aborts from EL0 (EC 0x20/0x24) decode their fault class,
-//! classify the faulting VA against the current proc's segment map, and
-//! either page in (text/data from the paqfs byte source, zero pages for
-//! bss/stack/tos) or kill the process loudly.
+//! Handle EL0 instruction and data aborts. Classify the VA, resolve the page
+//! from swap, the image, a pager or zero fill, or terminate the process. A
+//! current-EL abort is a kernel fault, not a nested page-in.
 //!
-//! Trap-context invariants:
-//! - IRQs arrive masked and are NEVER unmasked here.
-//! - The handler touches only pre-mapped kernel memory and the user VA being
-//!   installed.  trap.rs routes only lower-EL aborts here, so a
-//!   kernel-context FAR is a userland wild pointer: the process dies via
-//!   the unresolvable kill.  A handler-SIDE kernel-context touch
-//!   arrives as a current-EL abort (EC 0x21/0x25) and hits trap()'s
-//!   dump-and-halt — the real kernel-side guard.
-//! - No lock is held on entry.  PROC_TABLE is taken only where the mapping
-//!   log's protocol takes it (an insert publishes a record under it) and
-//!   once in `user_fault`, to wait an eviction out.  The Console MCS lock
-//!   (println!) is safe here: nothing else holds it in trap context (the
-//!   tick print is gone before EL0 exists).
-//! - The paqfs reader is stateless-per-call — reentrant here.
-//! - pagealloc's MCS lock is taken only briefly (single page allocations)
-//!   and never while holding another lock.
+//! Entry is IRQ-masked with no locks held. The active TTBR0 belongs to the
+//! current process. Mapping-log publication and eviction synchronization take
+//! PROC_TABLE briefly; never hold it across the page-in.
 
 use port::mcslock::LockNode;
 use port::mem::{PAGE_SIZE_4K, PhysAddr, PhysRange};
@@ -124,27 +109,16 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
     };
     let page_va = va & !(PAGE_SIZE_4K - 1);
 
-    // The classification, once, through a reference: the ranges do not
-    // change under a fault (a list changes only in its own process's
-    // syscalls), and the kind is all this handler needs of the segments.
-    // (Until 2026-12-03 every fault cloned the whole `Segments`.)
+    // Borrow the segment map only for classification; page-in needs mutable
+    // access to the process.
     let Some(segments) = proc.segments.as_ref() else {
         unresolvable(frame, class, far, access);
     };
     let kind = segments.classify(va);
 
-    // A fault on an already-mapped page is a protection/access violation —
-    // except the ONE sanctioned case: MEM-15's write-protect dirty
-    // promotion for an untouched initialised-data page.  A write to text
-    // (or a fetch from data) kills the offending process.
-    //
-    // A record whose leaf is gone is neither.  The evictor on the other CPU
-    // clears the leaf and takes the record next, both under PROC_TABLE, and
-    // its clear is at once everywhere (map_to invalidates; on x86_64 the
-    // page stays reachable until the shootdown after the record is gone).
-    // Until 2026-11-28 a process that touched the page in that gap was
-    // killed as if it had written its text.  Wait the eviction out, then
-    // look again: the record is gone, and the page comes back in below.
+    // A mapping record can outlive its leaf during eviction or promotion. Wait
+    // for the transition and recheck before diagnosing a protection fault. A
+    // write to clean Data may instead require dirty promotion.
     let mut already_mapped = crate::maplog::lookup_mapping(&proc.mapping_log, page_va).is_some();
     if already_mapped && (!leaf_present(page_va) || matches!(class, 4..=7)) {
         if crate::sharedseg::wait_if_promoting(&proc, page_va) {
@@ -166,7 +140,7 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
         }
     }
 
-    // Software-managed ARMv8 Access Flag second-chance fault (plan 17-02):
+    // Software-managed ARMv8 Access Flag second-chance fault:
     // Pass A cleared AF=0 on a cold leaf; re-enable AF=1 and resume.
     if already_mapped && matches!(class, 8..=11) && vm::ensure_user_leaf_accessed(page_va) {
         return;
@@ -204,7 +178,7 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
     }
 
     // The image's pages — text, read-only data, initialised data — come
-    // from its table (plan 09-18): what each reads and what key it is
+    // from its table: what each reads and what key it is
     // cached under are the table's word.
     let resolved = match kind {
         Some(kind @ (SegKind::Text | SegKind::Rodata)) => page_in_from_image(&mut proc, page_va, kind),
@@ -219,9 +193,9 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
         // classification is always in-bounds; faults below the bound
         // classify None and fall through to unresolvable.
         Some(SegKind::Stack) => page_in_zeroed(&mut proc, page_va, SegKind::Stack),
-        // An attached segment's page (plan 09-05): demand-zero, mapped
+        // An attached segment's page: demand-zero, mapped
         // with the leaf its kind names — read-only under SG_RONLY; a
-        // shared segment's page through the segment's map (plan 09-05b).
+        // shared segment's page through the segment's map.
         Some(kind @ (SegKind::Attached | SegKind::AttachedReadOnly)) => {
             page_in_attached(&mut proc, page_va, kind)
         }
@@ -281,14 +255,10 @@ pub(crate) fn leaf_holds(proc: &Proc, page_va: usize, phys: u64) -> bool {
 /// PTE is installed.  Untouched initialised data is mapped read-only and
 /// registered in the cache as droppable until its first write.
 ///
-/// A cached frame is never merely looked up.  The mapping's reverse-map
-/// entry is recorded in the SAME critical section as the lookup
-/// (`PageCache::claim`; `insert_or_claim` once a miss's frame is filled),
-/// so no eviction that begins afterwards can miss the mapping — until
-/// 2026-11-28 the entry was a separate step, and a caller that lost the
-/// insert race to the other CPU mapped the winner's frame with no entry at
-/// all.  The leaf then goes in and the record is published LAST; a mapping
-/// that is not installed after all drops its entry again.
+/// Claim the reverse mapping in the same cache critical section as lookup or
+/// insertion, even when another CPU wins the insert race. Install the leaf
+/// next and publish the log record last. Roll back the reverse mapping if
+/// installation fails.
 ///
 /// Returns an error when the allocator cannot satisfy the fault (the caller
 /// kills the process rather than panicking the kernel).
@@ -463,7 +433,7 @@ fn mark_page_in(kind: SegKind, page_va: usize) {
 }
 
 /// Zero + fill one page through the kernel `KZERO + pa` alias with what
-/// the table says it reads (plan 09-18): `len` bytes of the image at
+/// the table says it reads: `len` bytes of the image at
 /// `file_off`, into the page at `into`, zeros about them.  A segment's
 /// bytes end where the table says: the paqfs entry's length covers the
 /// WHOLE file (syms included), and a page's tail that must stay zero stays
@@ -533,16 +503,10 @@ pub(crate) fn record_mapping_2m(proc: &mut Proc, va_win: usize, pa: PhysAddr, ki
 /// fault and by `ensure_user_resident(..., writable: true)` before a kernel
 /// write through `UserSliceMut`.
 ///
-/// The frame leaves the droppable queue BEFORE its leaf changes, and the
-/// record is read again in between.  `mark_data_dirty` and the whole of an
-/// eviction (`PageCache::evict_one`) each hold `PAGE_CACHE`, so the two
-/// cannot overlap: either this runs first and the evictor never sees the
-/// frame, or the eviction is complete when `mark_data_dirty` returns — the
-/// record gone, the leaf cleared — and there is nothing left to promote:
-/// `Ok`, and the store retries into a fresh fault.  Until 2026-11-28 the
-/// leaf was made writable first, so a promotion that ran between an
-/// evictor's clearing of the leaf and its dropping of the record re-mapped
-/// a frame the evictor then freed.
+/// Mark the frame dirty before granting write access. `mark_data_dirty`
+/// serializes with eviction under PageCache. Recheck the log afterward: if
+/// eviction won, retry the store via a new fault rather than reinstalling a
+/// frame the allocator could already have recycled.
 fn promote_data_page(proc: &mut Proc, page_va: usize) -> Result<(), &'static str> {
     let pa = {
         let record = proc
@@ -587,16 +551,10 @@ pub(crate) fn ensure_stack_resident(
     ensure_user_resident(proc, start, end, true)
 }
 
-/// The cold-syscall-buffer class (a
-/// paqfs server emalloc's a heap buffer and lets the KERNEL's pread make
-/// its first touch): generalize ensure_stack_resident to ANY user range —
-/// an unmapped page is classified and paged in, and `writable == true` also
-/// promotes every clean `SegKind::Data` page to `AllRw` + dirty BEFORE the
-/// caller writes it (Pitfall 2: AllRo denies EL1 writes).  The syscall layer
-/// calls this after validate_user_range and BEFORE any deref of a user
-/// buffer; explicit page-in at a controlled point with no locks held.
-/// Returns an error for a write targeting read-only text, or on allocation
-/// failure (the syscall reports a bad buffer rather than panicking).
+/// Make a validated syscall range resident before touching user memory.
+/// Reject writes to text, rodata and read-only attachments. Promote clean
+/// Data pages before a kernel write: AllRo denies EL1 stores too. The pin
+/// walk rechecks each leaf because reclaim can race this lookup.
 pub(crate) fn ensure_user_resident(
     proc: &mut Proc,
     start: usize,
@@ -608,14 +566,8 @@ pub(crate) fn ensure_user_resident(
     }
     let mut page = start & !(PAGE_SIZE_4K - 1);
     while page < end {
-        // A promotion in flight over a shared segment's page keeps its
-        // leaves until it clears them: wait it out, whatever the leaf says.
-        // Then a present leaf says mapped, resident and not being evicted
-        // in one walk of the table (Pass A clears the leaf when it marks a
-        // page, and a sweep takes the record only after the leaf); until
-        // 2026-12-03 every resident page cost two reads of the log and this
-        // walk besides.  What a sweep takes after this look is the pin
-        // path's to find: it reads the log again when it pins.
+        // Wait out promotion before trusting a present leaf. The subsequent pin
+        // rechecks the mapping in case reclaim starts after this lookup.
         let mut mapped = !crate::sharedseg::wait_if_promoting(proc, page) && leaf_present(page);
         if mapped {
             // The kernel's own access goes through the alias and sets no
@@ -666,7 +618,7 @@ pub(crate) fn ensure_user_resident(
                     page_in_zeroed(proc, page, growth)?;
                 }
             }
-            // An attached segment's page (plan 09-05): paged in with its
+            // An attached segment's page: paged in with its
             // kind's leaf; a kernel write into a read-only one is refused
             // as a write to text is — a `read` whose buffer is a guard
             // page errors, it never maps the guard writable.  A shared
@@ -692,8 +644,8 @@ pub(crate) fn ensure_user_resident(
     Ok(())
 }
 
-/// An attached segment's page (plan 09-05): a private segment's is
-/// demand-zero; a shared one's is the segment's (plan 09-05b, D-16) —
+/// An attached segment's page: a private segment's is
+/// demand-zero; a shared one's is the segment's —
 /// found in its map, or placed there now for every holder to find.
 fn page_in_attached(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<(), &'static str> {
     let shared = proc
@@ -721,7 +673,7 @@ fn page_in_zeroed(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<(), 
     let dst = unsafe { core::slice::from_raw_parts_mut(page_va as *mut u8, PAGE_SIZE_4K) };
     dst.fill(0);
     // A read-only attached page is filled through the writable leaf and
-    // then takes its own (plan 09-05): the fill above needs the first.
+    // then takes its own: the fill above needs the first.
     let entry = kind.entry();
     if entry != Entry::rw_user_data() {
         map_active_user(page_va, entry.with_phys_addr(pa))?;
@@ -764,15 +716,8 @@ pub(crate) fn map_active_user_2m(va_win: usize, entry: Entry) -> Result<Option<P
         .map_err(|_| crate::swap_arch::oom_reason("fault: user 2m map failed"))
 }
 
-/// Icache/dcache maintenance after a text page-in, on the USER VA:
-/// clean D to the Point of
-/// Unification per CTR_EL0.DminLine, DSB ISH, invalidate I to PoU per
-/// IminLine, DSB ISH, ISB.  Geometry is ALWAYS discovered from CTR_EL0 —
-/// never hardcode 64 (the architectural-discovery rule).
-/// aarch64-cpu 11.2 has no CTR_EL0 wrapper, hence the inline asm (the same
-/// pattern as vm.rs's ttbr reads).
-/// The sequence lives in vm.rs (the
-/// TLB/barrier/cache floor) — this wrapper keeps the fault.rs call sites.
+/// Synchronize the newly installed text mapping by user VA. The VM helper
+/// derives separate D- and I-cache strides from CTR_EL0.
 fn flush_icache_user_range(start: usize, end: usize) {
     vm::flush_icache_user_range(start, end);
 }
@@ -826,13 +771,9 @@ pub(crate) fn evict_re_readable_pages(target: usize) -> usize {
     let victims = cache.reclaim(pagealloc::is_pinned, proc::evict_user_frame, target);
     let freed = victims.len();
     for (candidate, _) in victims {
-        // The cleared leaves sit at as many addresses as the frame had
-        // mappings, so every CPU's TLB is flushed before the frame returns
-        // to the allocator.  (Until 2026-11-28 the request named the
-        // frame's PHYSICAL address as the address to flush: an address no
-        // CPU translates, so the cleared pages' entries stayed in the other
-        // CPU's TLB.)  A frame nobody mapped (`rmaps` empty) never reached
-        // `evict_user_frame`: no leaf was cleared, nothing to flush.
+        // A frame can have many virtual aliases. Flush all CPUs before reuse;
+        // invalidating by physical address would miss those translations. Unmapped
+        // victims require no shootdown.
         if !candidate.rmaps.is_empty() {
             port::smp::request_shootdown(None);
         }
@@ -873,17 +814,9 @@ fn unresolvable(frame: &TrapFrame, class: u8, far: u64, access: &str) -> ! {
     kill_current_process();
 }
 
-/// Kill the current process from trap/fault context: route through
-/// the exit tail — free the user mappings, mark Moribund, print the
-/// exit line, post the wait record and wake an AWAITing parent, free the
-/// root-table page and kstack, then hand off to the scheduler (the
-/// all-exited clean halt remains exit_tail's tail).  Exactly the shape
-/// deliver_notes's no-handler kill already uses (trap.rs): one process's
-/// wild pointer now kills ONE process — never the IRQs-masked wfi wedge of
-/// the single-process era, which took every sibling and the scheduler down
-/// with it and left the parent's AWAIT blocked on children_live > 0.
-/// trap()'s other-EL0-origin sync path (the donor faultnote shape) shares
-/// this.
+/// Use the normal exit path so a fault wakes the waiting parent. The
+/// scheduler reaps the root and stack after the switch, not while this
+/// handler is still running on them.
 pub(crate) fn kill_current_process() -> ! {
     let Some(mut proc) = proc::current() else {
         // No current process (pre-userspace trap): nothing to route
@@ -900,7 +833,7 @@ mod tests {
     use super::*;
     use crate::vm::AccessPermission;
 
-    /// Plan 09-18: the read-only leaf a demand page of the image maps with.
+    /// The read-only leaf a demand page of the image maps with.
     /// Text may be executed; the image's read-only data may not, at either
     /// EL, and is read-only at both, as untouched data is until written.
     #[test]

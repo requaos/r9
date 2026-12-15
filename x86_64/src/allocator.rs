@@ -11,7 +11,7 @@ mod global {
     // statics (never `static mut`, matching aarch64).  GlobalQuickAlloc's
     // IrqSpinLock (port::globalalloc, LockRank::HeapAlloc) is the sole
     // synchronized access path; the cells' pointers are published into it
-    // here at static-init time, before any allocation can run (SMP-03).
+    // here at static-init time, before any allocation can run.
     static HEAP: SyncUnsafeCell<GlobalHeap> = SyncUnsafeCell::new(GlobalHeap::new());
     static ALLOC: SyncUnsafeCell<QuickFit> = SyncUnsafeCell::new(QuickFit::new(
         // SAFETY: the Block spans HEAP — a static arena alive for the
@@ -28,10 +28,8 @@ mod global {
     #[global_allocator]
     pub(crate) static GLOBAL_ALLOCATOR: GlobalQuickAlloc = GlobalQuickAlloc::new(ALLOC.get());
 
-    /// Read-only heap-arena stats off the live global allocator (the
-    /// services-venue oom hunt's probe, 15-03): (bump-cursor bytes,
-    /// arena size).  Serialized under the heap's IrqSpinLock and
-    /// allocating nothing (SMP-03).
+    /// Snapshot bump-cursor usage and arena size under HeapAlloc without
+    /// allocating. Recycled blocks do not move the cursor back.
     pub(crate) fn heap_stats() -> (usize, usize) {
         GLOBAL_ALLOCATOR.arena_stats()
     }
@@ -41,20 +39,15 @@ mod global {
     /// lists — the leak-vs-fragmentation fingerprint.  The tally runs
     /// under the heap lock into fixed stack arrays and the Vec copies
     /// happen after it is released, so the census never allocates under
-    /// the lock (SMP-03).
+    /// the lock.
     #[cfg(all(dev_churn, not(dev_bootchain)))]
     pub(crate) fn heap_census() -> (alloc::vec::Vec<(usize, usize)>, alloc::vec::Vec<(usize, usize)>) {
         GLOBAL_ALLOCATOR.split_census()
     }
 
-    /// From here on the heap grows: an allocation the first extent
-    /// cannot satisfy takes a run of frames from the page allocator
-    /// (SCALE-AUDIT M6; until 2026-11-29 the heap was the 32 MiB static
-    /// arena and its exhaustion was a panic).  Boot context, after the
-    /// page allocator is seeded and before the first allocation that
-    /// could need it.  The rank order holds by construction: the shim
-    /// asks for the extent with the heap lock released, and never from
-    /// inside the page allocator's critical section.
+    /// Install the extent supplier after seeding the page allocator. The shim
+    /// must release HeapAlloc (80) before acquiring PageAlloc (70); it cannot
+    /// request growth from inside the page allocator's critical section.
     pub(crate) fn heap_grows_from_the_page_allocator() {
         GlobalQuickAlloc::set_extent_supplier(|bytes| {
             crate::pagealloc::heap_extent(bytes).map(|at| {

@@ -1,35 +1,9 @@
-// The kernel-side ARP trigger for qemu's q35 net gate (13-05 Task 3,
-// X64-04 + X64-02's load proof) — the Phase-7 payload machinery re-keyed,
-// not reinvented: the committed 60-byte ARP request fixture
-// (build/aarch64/root-tree/lib/test/arp.req — ETHERMINTU-padded 42+18,
-// sender 10.0.2.15, target the gateway 10.0.2.2 because slirp's ARP
-// responder answers only its own addresses — the 07 erratum + watch-out
-// carried verbatim), posted through devether's published driver ops
-// (the widened pub driver_ops() seam — the Open-Question-1 resolution:
-// kernel-side ONLY this phase, the smallest seam, no exec/bootchain
-// machinery until Phase 14's XEXEC).
+// Kernel-side q35 network check. The padded ARP request targets the slirp
+// gateway, which replies for its own address. Reconcile ping-pong and bulk
+// TX counts against ifstats; test backpressure beyond ring capacity.
 //
-// Two stages, reconciled against the driver's ifstats tuples (the
-// Phase-7 D-08 shape):
-//  (a) PING-PONG xN — post one frame, wait for its RX retire, repeat.
-//      Exact reconcile: RX used == N and TX used == N exactly, nintr
-//      within [1, N] per queue.
-//  (b) TX-BULK — post in a tight loop until the ring-full backpressure
-//      path (tx_post -> Ok(false)) exercises the bounded wait-for-retire
-//      shape, a bulk total in the thousands.  Bounds with no wedge: TX
-//      deltas exact; the gateway's replies keep riding RX under load
-//      (printed, the X64-02 load observation).
-// Any mismatch prints `netgate: FAIL <stage>` and the terminal marker
-// never lands — the gate reds, never a silent pass (T-13-12: the
-// reconciliation is honest and fail-closed).
-//
-// Concurrency: run() executes from boot context AFTER sti, so the
-// virtio IRQ handler CAN interrupt it.  The aarch64 bind's writer
-// contract (handler vs driver ops mutually exclusive in TIME) is
-// preserved the same way the donor kernel does it: every tx_post call
-// runs with interrupts masked — a cli..sti window around the post (the
-// masked-syscall invariant, x86 edition).  The waits run enabled, so
-// the retire interrupts the wait is FOR can arrive.
+// The driver serializes queue access with VIRTIO_NET across CPUs. Keep local
+// IRQs enabled during waits so the ISR can retire descriptors.
 
 use crate::cpu;
 use crate::platform::q35::timer;
@@ -169,10 +143,8 @@ pub fn run() {
     // ---- stage (a): ping-pong xN --------------------------------------
     let base = (ops.ifstats)();
     for i in 0..PINGPONG_N {
-        // The masked-post window (the writer contract's TIME exclusion):
-        // cli around the post so the IRQ handler can never interleave
-        // with the avail-side publication; sti before the wait so the
-        // reply's interrupt can arrive.
+        // Mask local re-entry during publication. VIRTIO_NET excludes other CPUs.
+        // Re-enable IRQs before waiting for the reply.
         cpu::cli();
         let posted = (ops.tx_post)(&frame);
         cpu::sti();

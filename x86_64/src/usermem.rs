@@ -1,33 +1,10 @@
-//! User-memory access — the SINGLE validated entry point for every kernel
-//! read or write of the calling proc's user address space.
+//! Syscall access to the calling process's user VAs under its live CR3. The
+//! normal constructors check segment coverage, fault in each page with the
+//! requested access, pin the frame and recheck the leaf against reclaim. A
+//! prior user access alone does not guarantee residency.
 //!
-//! Every constructor FUSES the two checks the cold-buffer class made
-//! per-site (and therefore forgettable): the segment-membership proof
-//! (`validate_user_range`) and explicit zero-page-in
-//! (`ensure_user_resident`) so an in-segment but never-touched demand
-//! page can never fault the kernel mid-access.  After this module, a
-//! call site cannot forget residency — the constructor will not hand
-//! out anything dereferenceable without both steps.
-//!
-//! The ONLY raw-pointer/slice materializations of user VAs in the kernel
-//! live in this file, each behind its own SAFETY comment.  The invariant
-//! they share (the aarch64 sibling's TTBR0-live justification, re-keyed
-//! to x86_64): the calling proc's CR3 is loaded — its user half is
-//! visible in kernel context through the per-process PML4 — so its user
-//! VAs are directly dereferenceable by the kernel.  This is PROJECT.md's
-//! locked per-process live-user-memory model: NO Linux-style copy layer.
-//!
-//! Zero-behavior-change migration rule: two sites in
-//! the measured set historically validated WITHOUT forcing residency — the
-//! syscall argument block at SP+8 (always resident by construction: the
-//! stub wrote through it to make the call) and NOTED's saved-ureg window
-//! (forced resident at delivery time by deliver_notes).  Those use the
-//! documented `validated_only` constructors so their exact shape survives.
-//!
-//! The validation predicate is the `UserAddressSpace` trait — the exact
-//! aarch64 `Proc::validate_user_range(va, len, writable)` shape — so this
-//! module compiles ahead of the proc port; 14-04's `Proc` implements it
-//! (its segment-map walk plugs in without interface churn here).
+//! The validation-only helpers do not pin or page in memory. They require a
+//! separate guarantee that the mapping remains accessible.
 
 use alloc::vec::Vec;
 
@@ -39,9 +16,8 @@ use port::mem::PAGE_SIZE_4K;
 /// x86_64 proc implements this for the real `Proc` (segments from exec,
 /// mapping log for residency/pinning).
 pub trait UserAddressSpace {
-    /// Prove `[va, va+len)` lies inside one of the proc's segments (the
-    /// segment-membership proof).  `writable` selects the write-intent
-    /// flag.  Errors are loud named `&'static str`s.
+    /// Check segment coverage, including contiguous extents. The real Proc checks
+    /// write permissions during `ensure_user_resident`.
     fn validate_user_range(&self, va: u64, len: u64, writable: bool) -> Result<(), &'static str>;
 
     /// Force every page in `[start, end)` resident (explicit demand-page-in
@@ -68,14 +44,11 @@ pub trait UserAddressSpace {
     fn wait_out_the_pager(&self);
 }
 
-/// RAII pin of every physical frame backing a user buffer (MEM-10, D-21).
+/// RAII pin of every physical frame backing a user buffer.
 ///
-/// The common syscall buffer (<= 16 KiB, four 4 KiB pages) pins in the
-/// inline `[u64; 4]` array of frame addresses with zero heap allocation;
-/// larger buffers spill to an owned `Vec`.  `Drop` unpins each frame, so a path that sleeps while
-/// holding a `UserSlice`/`UserSliceMut` keeps the concurrent evictor away
-/// from its pages, and nested/overlapping slices work through the per-frame
-/// atomic pin counts.
+/// Up to four frames fit inline; even a short unaligned buffer can span an
+/// extra page. Larger spans spill to a Vec. Per-frame counts allow
+/// overlapping pins, and Drop releases them on error or after a sleep.
 pub struct PinGuard {
     inline: [u64; 4],
     len: u8,
@@ -205,10 +178,8 @@ impl UserSlice {
         Ok(UserSlice { ptr: va as *const u8, len: len as usize, _pin: pin })
     }
 
-    /// Validate-only variant (documented; zero-behavior-change): for ranges
-    /// whose residency is guaranteed by construction — the syscall arg
-    /// block at SP+8 (the stub wrote through it) and NOTED's saved-ureg
-    /// window (forced resident at delivery).  Never use for a cold buffer.
+    /// Only check segment membership. Use `new` for syscall buffers, including
+    /// the argument block and NOTED frame, which can be swapped out.
     pub fn validated_only(
         proc: &impl UserAddressSpace,
         va: u64,
@@ -222,13 +193,9 @@ impl UserSlice {
     /// the owning syscall (the proc's CR3 is live in its syscall
     /// context).
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: the constructor validated [ptr, ptr+len) against the
-        // calling proc's segment map and (except validated_only, whose
-        // residency holds by construction) forced every page resident; the
-        // proc's CR3 is live for the syscall's duration — its user half
-        // walks the per-process PML4 — and its user pages are never
-        // unmapped under a live syscall (unmapping happens only at
-        // EXEC/EXITS of THIS proc, which diverges).
+        // SAFETY: the checked span is read under the calling proc's CR3. `new` holds
+        // pins for the slice lifetime; validation-only uses require independent
+        // residency. The borrow cannot outlive the guard.
         unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
     }
 
@@ -305,9 +272,8 @@ pub struct UserPtr {
 }
 
 impl UserPtr {
-    /// Validate-only constructor for one `u64`-sized read (the argv slot
-    /// walk: the argv block is user stack/data the process itself wrote —
-    /// the same residency-by-construction shape as the arg block).
+    /// Validate one slot without paging or pinning. The caller must keep both
+    /// ends of an unaligned read mapped.
     pub fn validated_only(proc: &impl UserAddressSpace, va: u64) -> Result<UserPtr, &'static str> {
         proc.validate_user_range(va, 8, false)?;
         Ok(UserPtr { ptr: va as *const u8 })
@@ -315,20 +281,14 @@ impl UserPtr {
 
     /// Read the pointed-to `u64`.
     pub fn read_u64(&self) -> u64 {
-        // SAFETY: the constructor validated [ptr, ptr+8) against the
-        // proc's segment map; the argv block's pages are resident by
-        // construction (ring 3 wrote the slots); the proc's CR3 is live —
-        // the user half of its PML4 is visible in kernel context.
+        // SAFETY: validation covers eight bytes. This unpinned helper requires an
+        // independently resident slot in the active address space.
         unsafe { self.ptr.cast::<u64>().read_unaligned() }
     }
 }
 
-/// Bounded NUL-terminated string copy out of user memory (the
-/// `copy_user_str` loop, homed here): each byte's page membership is
-/// validated BEFORE the byte is read, the length is bounded at
-/// `max`, and the returned bytes EXCLUDE the terminator.  Validate-only
-/// per byte — the historical shape (path/arg strings live on pages the
-/// process itself wrote).
+/// Copy up to `max` bytes, validating each address and holding a pin for the
+/// current page. The returned bytes exclude the NUL.
 pub struct UserString;
 
 impl UserString {

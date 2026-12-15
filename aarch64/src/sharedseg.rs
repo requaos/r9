@@ -1,20 +1,7 @@
-//! sharedseg — a shared segment as one object with one page map (plan
-//! 09-05b; the context's D-16 to D-18).  x86_64's `sharedseg.rs` is the
-//! same design; what differs here is the leaves: a page goes into the
-//! ACTIVE user table (`map_active_user`), a new frame is zeroed through
-//! the kernel's alias before the map can name it, and another holder's
-//! leaf is cleared as the evictor clears one (`map_to` an empty entry
-//! under `PROC_TABLE`, a shootdown after).
-//!
-//! A `shared` segment attached by `segattach` is a slot in
-//! [`SHARED_SEGMENTS`] holding its page map: a [`ProcLog`] from a page's
-//! offset in the segment to its frame, frame-backed, as a process's
-//! mapping log is.  Every process that holds the segment — the attacher
-//! and the children of its forks — maps its pages at the same addresses
-//! and finds the same frame at each, whichever holder touched the page
-//! first.  Until this plan the fork materialised every page of a shared
-//! segment; now a fork costs the pages resident in the parent, and a page
-//! appears when it is touched.
+//! A shared attachment has one frame-backed `ProcLog` keyed by segment
+//! offset. Fork shares resident pages; the first holder to touch a hole
+//! installs the frame all holders will see. Zero a new frame through its
+//! kernel alias before publishing a user mapping.
 //!
 //! *The references.*  A shared segment's frame is counted in
 //! [`SHARED_PAGES`](crate::proc::SHARED_PAGES): the segment holds one
@@ -40,9 +27,8 @@
 //! handle back; the last handle's release scans the process table under
 //! `PROC_TABLE`, finds no holder, and drains the map.
 //!
-//! aarch64 has no host page tables, so the leaf paths are the gates' to
-//! prove (the aarch64 leg is plan 09-14's, D-13); what the host tests
-//! cover is the slots, the release and the map's own bookkeeping.
+//! Host tests cover slot and reference accounting. Leaf updates require the
+//! guest's active user translation table.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -587,10 +573,7 @@ pub(crate) fn release(id: SharedId) {
     });
     drop(segment);
     crate::swap_arch::destroy_shared_seg(id);
-    // A segment that never had a page says nothing.  Until 2026-12-03 an
-    // empty segment's release printed `pages 0, frames back 0` on every
-    // `segdetach`, and a line on the console is 160 µs (measured): almost
-    // the whole of that call.
+    // Avoid walking an empty segment's entire virtual range.
     if pages > 0 {
         port::println!("shared segment {}.{generation}: released, pages {pages}, frames back {back}", id.slot);
     }
@@ -728,7 +711,7 @@ pub(crate) fn install_restored_block(
 }
 
 /// Publish a frame restored from swap into `SharedSegment` `id` at `page` and
-/// map it into `proc` at `va` (plan 17-02 page-in).
+/// map it into `proc` at `va` from swap.
 pub(crate) fn install_restored_page(
     proc: &mut Proc,
     va: usize,
@@ -1058,17 +1041,10 @@ pub(crate) fn first_touch_step(
 /// How many times a first touch asks again before each further retry costs
 /// a tick asleep ([`first_touch`]).
 ///
-/// A page fault runs with this cpu's interrupts masked (an EL0 exception is
-/// taken with `PSTATE.I` set), so a retry that waits for ANOTHER cpu can
-/// wait forever: what it waits for may need this cpu's tick.  That was the
-/// x86_64 swap gate's wedge of 2026-12-03, and the shape is this
-/// architecture's: the pager's in-place demotion holds the segment's
-/// `promo_in_flight` pin across its own epoch wait, a first touch of
-/// ANOTHER window of that segment asks again at `settle`'s re-check with no
-/// mark of its own to block on, and the pager — asleep for a tick that only
-/// cpu 0's tick times out, waiting for an epoch cpu 0 must ack — never
-/// moved (cpu 0's heartbeat stood at 200 against cpu 1's 4640, every lock
-/// free).
+/// Faults run IRQ-masked. A demotion can hold the segment's promotion pin
+/// while awaiting an epoch acknowledgement or a timer wake from this CPU.
+/// Bound local retries, then sleep so the scheduler can service the
+/// dependency even when this particular window has no waitable mark.
 ///
 /// A step that resolves on this cpu alone asks again once or twice: a
 /// Pass A the next step cancels, a record the next step finds.  One that
@@ -2211,7 +2187,7 @@ mod tests {
         }
     }
 
-    /// Plan 17-03 Task 4 (aarch64 host pins): `PageRecord` block encoding,
+    /// `PageRecord` block encoding,
     /// adaptive promotion thresholds (64/128/256/384/448), and the `promoting`
     /// mark / waiter wake protocol.
     #[test]
@@ -2251,11 +2227,8 @@ mod tests {
         release(id);
     }
 
-    /// The x86_64 swap gate's wedge of 2026-12-03, as this architecture's
-    /// count keeps it ([`AGAIN_SPINS`]): [`AGAIN_SPINS`] retries spin, every
-    /// later one is asleep — never a spin with the tick masked out — and a
-    /// wait that blocked on a mark starts the count again.  (A first touch
-    /// itself needs this host's page tables; the x86_64 pin drives one.)
+    /// If another window holds the promotion pin, retries must eventually sleep
+    /// instead of spinning indefinitely with IRQs masked.
     #[test]
     fn again_spins_a_few_times_then_sleeps() {
         let mut again = Again::default();
@@ -2271,7 +2244,7 @@ mod tests {
         assert!(again.retry());
     }
 
-    /// Plan 17-03 Task 6 (aarch64 host pins): window-cut predicate distinguishes
+    /// The window-cut predicate distinguishes
     /// partial cuts (demote) from whole-window coverage and disjoint ranges (no
     /// demote).
     #[test]

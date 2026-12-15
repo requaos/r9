@@ -103,18 +103,10 @@ pub fn rx_irq() {
     rx_irq_cons_buffer();
 }
 
-/// The dev_exec INTID 33 handler: drain the RX FIFO into the per-console
-/// read buffer.  The ring is guarded by the CONS_RX IrqSpinLock
-/// (LockRank::Console = 100, the leaf-top rank — SMP-03, D-22): the IRQ
-/// handler (writer), the syscall reader (cons_rx_drain) and the tick's
-/// FIFO poll can now run on different CPUs and serialize here.  No
-/// println!, no Console access on this path (the Console mcslock may be
-/// held by the interrupted context — taking it here would self-deadlock;
-/// CONS_RX itself is a spin lock held only across a bounded FIFO drain).
-///
-/// Overflow drops bytes (counted in OVERRUNS for diagnostics); nothing
-/// types fast enough to fill 256 bytes during the exec gate, and a dropped
-/// byte is loud-in-effect (missing input), never memory corruption.
+/// Drain the RX FIFO under CONS_RX (Console, 100). This serializes the IRQ,
+/// tick poll and syscall reader across CPUs. One slot distinguishes a full
+/// ring from an empty one. Count drops in `overruns` without taking the
+/// console print lock from the handler.
 #[cfg(dev_exec)]
 pub fn rx_irq_cons_buffer() {
     // SAFETY: PL011_RANGE was published at construction (before unmask);
@@ -138,11 +130,8 @@ pub fn rx_irq_cons_buffer() {
     range.write(UART0_ICR, 0x50); // clear RX/RT
 }
 
-/// The console RX ring (dev_exec only).  Head = IRQ writer, tail = syscall
-/// reader; empty when head == tail.  Guarded by the CONS_RX IrqSpinLock at
-/// LockRank::Console (100) — SMP-03 (D-22): the single-writer/single-reader
-/// ring discipline becomes a real lock now that the writer (PL011 RX IRQ)
-/// and the reader (devcons's drain hook) can run on different CPUs.
+/// The IRQ and tick poll advance head; the syscall reader advances tail.
+/// Access both indices under CONS_RX.
 #[cfg(dev_exec)]
 struct ConsRx {
     bytes: [u8; CONS_RX_CAP],
@@ -203,7 +192,7 @@ pub fn cons_rx_fifo_pending() -> Option<bool> {
 }
 
 /// gatedbg: the RX ring's head/tail (for the wedge dump).  Locked read
-/// under CONS_RX (SMP-03).
+/// under CONS_RX.
 #[cfg(dev_exec)]
 pub fn cons_rx_ring_pos() -> (usize, usize) {
     let node = LockNode::new();
@@ -222,7 +211,7 @@ pub fn cons_rx_ring_pos() -> (usize, usize) {
 /// (1 ms) instead of losing the byte until the next one arrives.
 /// Tick context is IRQ-masked; the ring's CONS_RX IrqSpinLock
 /// (LockRank::Console) serializes the poll against the IRQ handler and
-/// the syscall reader on any CPU (SMP-03).
+/// the syscall reader on any CPU.
 #[cfg(dev_exec)]
 pub fn cons_rx_poll() {
     if cons_rx_fifo_pending() == Some(true) {

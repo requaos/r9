@@ -19,18 +19,9 @@ mod sharedseg;
 mod param;
 mod platform;
 mod pre_mmu;
-// SMP bring-up (SMP-02, SMP-04, SMP-07): per-CPU state via TPIDR_EL1,
-// PSCI CPU_ON, GIC SGI IPIs.  The two-CPU boot wiring (05-22) registers
-// the SmpArch hooks in main9 and starts the DTB-declared secondaries
-// from the virt boot tails.
+// TPIDR_EL1 per-CPU state, PSCI startup of DTB secondaries and GIC SGIs.
 mod smp;
-// exec machinery: compiled into every build config.  The runtime call
-// path runs under dev_exec (exec_bootstrap below); the module-level
-// dead-code allowance stays because the non-exec configs compile the
-// machinery without calling it, and some Proc fields (note_queue,
-// notify_handler, wait_record, context) are carried for the scheduler
-// and notes.  fault.rs carries no allowance: trap()'s EC split routes
-// to it today.
+// Non-exec profiles compile the loader without calling exec_bootstrap.
 #[allow(dead_code)]
 mod exec;
 mod fault;
@@ -145,14 +136,14 @@ fn print_stacks() {
 /// assumed to be dtb_va-KZERO.
 #[unsafe(no_mangle)]
 pub extern "C" fn main9(dtb_va: usize) {
-    // SMP-02: set TPIDR_EL1 = &PER_CPU[0] BEFORE trap::init installs
+    // Set TPIDR_EL1 = &PER_CPU[0] BEFORE trap::init installs
     // VBAR_EL1 — any trap that fires after the vectors are armed reads
     // cur_frame through TPIDR_EL1 (offset 0 of PerCpu).  Also publish
     // the BSP's MMU state (MAIR/TCR/TTBR0/TTBR1) for secondary CPUs
     // before any CPU_ON.
     smp::init_bsp();
     smp::publish_boot_state();
-    // SMP-02 (D-25): register the aarch64 SmpArch hooks with port::smp
+    // Register the aarch64 SmpArch hooks with port::smp
     // BEFORE any trap can fire — from this point the IrqSpinLock IRQ
     // mask/restore, the lock-rank assertions and the watchdog run on the
     // real per-CPU hooks (the safe single-CPU defaults until now).
@@ -405,15 +396,14 @@ pub extern "C" fn main9(dtb_va: usize) {
         // PPIs don't -- enable() applies that rule itself).
         platform::gic::enable(30, 0xA0);
         // SGI 0 (resched) + SGI 1 (TLB shootdown) on the BSP's OWN GIC
-        // bank/frame (SMP-07): secondaries enable theirs in
+        // bank/frame: secondaries enable theirs in
         // gic::init_secondary_cpu; the BSP's land here so an IPI aimed at
         // CPU 0 (a wake off CPU 1's run-queue enqueue, a CPU-1-initiated
         // shootdown) is delivered rather than dropped at the interface.
         platform::gic::enable(smp::SGI_RESCHED as u32, 0xA0);
         platform::gic::enable(smp::SGI_SHOOTDOWN as u32, 0xA0);
         platform::timer::init(&dt);
-        // The console's clock (2026-12-06, port::console): from here an
-        // `iprint!` bounds its wait for its lock by the generic counter.
+        // Use the generic counter to bound interrupt-context console lock waits.
         port::console::set_clock(&CONSOLE_CLOCK);
         // PL011 RX: SPI 1 -> INTID 32+1 -- an SPI, so enable() writes its
         // ITARGETSR cpu0 target.  Arm the UART's RXIM|RTIM path first.
@@ -431,14 +421,14 @@ pub extern "C" fn main9(dtb_va: usize) {
         #[cfg(dev_ether)]
         platform::pci::bind_virtio_net(&dt);
 
-        // The disks' bind (plan 13-01, STOR-14, cfg(dev_sd)): the same
+        // The disks' bind (cfg(dev_sd)): the same
         // window, after the NIC's — each disk's BAR, queue and interrupt
         // armed before the unmask below.  A disk that fails is a loud line
         // and no unit; a machine without a disk binds none and says so.
         #[cfg(dev_sd)]
         platform::pci::bind_virtio_blk(&dt);
 
-        // The GPU bind (Phase 14, GFX-01/GFX-02, cfg(dev_gpu)): the same
+        // The GPU bind (cfg(dev_gpu)): the same
         // pre-unmask window; the controlq asks for no interrupt, so no
         // GIC line is armed.
         #[cfg(dev_gpu)]
@@ -462,7 +452,7 @@ pub extern "C" fn main9(dtb_va: usize) {
             Err(msg) => port::println!("audio: boot check FAIL: {msg}"),
         }
 
-        // The VirtIO-console bind (Phase M.1, cfg(dev_vport)): the
+        // The VirtIO-console bind (cfg(dev_vport)): the
         // multiport control queues and per-port data queues; the gate's
         // #P/cc probe follows, still pre-unmask (the queues poll).
         #[cfg(dev_vport)]
@@ -496,18 +486,8 @@ pub extern "C" fn main9(dtb_va: usize) {
             trap::debug_sync_trap();
         }
 
-        // Under dev_exec the boot continues into
-        // the first-process exec orchestration and never returns — EL0 is
-        // entered through trap_return with the seeded forkret-shaped frame
-        // (swtch never enters EL0).  Without dev_exec the virt idle loop
-        // stands: wfi wakes on each tick; trap()'s IRQ branch erets back
-        // here.  It prints nothing (the tick's own line goes through
-        // `iprint!` since 2026-12-06: port::console).
-        //
-        // Under dev_exec the unmask moves to just before the first
-        // EL0 entry (exec_bootstrap) — the exec orchestration is a
-        // non-preemptible boot critical section (nothing in it needs
-        // interrupts), and the tick's domain is EL0 userland.
+        // Non-exec profiles enable IRQs before the idle loop. Exec profiles keep the
+        // bootstrap non-preemptible until the seeded frame returns to EL0.
         //
         // 20-09 (dev_churn without the boot chain, the x86_64 17-02
         // shape): the churn profile's bootstrap replaces the first EL0
@@ -583,7 +563,7 @@ pub extern "C" fn main9(dtb_va: usize) {
             let _ = crate::pagealloc::deallocate_physpage(c1);
             let _ = crate::pagealloc::deallocate_physpage(plain);
         }
-        // MEM-17: register the kernel-SIMD bracket, enable the ARMv8 NEON
+        // Register the kernel-SIMD bracket, enable the ARMv8 NEON
         // path (mandatory on ARMv8), and prove the scalar and NEON set
         // kernels agree word-for-word and cardinality-for-cardinality
         // before any process exists.  A failure halts the boot by name.
@@ -633,7 +613,7 @@ pub extern "C" fn main9(dtb_va: usize) {
     }
 }
 
-/// SMP-04: bounded wait for a started secondary CPU's online flag (the
+/// Bounded wait for a started secondary CPU's online flag (the
 /// secondary's own release-store at the end of its bring-up tail).  The
 /// bound is wall-clock (CNTPCT via timer::raw_counter) because the BSP
 /// spins here with IRQs masked on the dev_exec path, so the 1 kHz TICKS
@@ -697,10 +677,8 @@ pub(crate) fn start_secondaries_and_self_check(dt: &port::fdt::DeviceTree) {
 /// unmask IRQs, and enter the scheduler loop on this CPU's own stack.
 #[unsafe(no_mangle)]
 pub extern "C" fn secondary_main(cpu_id: usize) -> ! {
-    // The per-CPU GIC interface + generic timer are virt platform
-    // machinery; PSCI secondary bring-up is wired for virt this phase
-    // (raspi never starts a secondary, so this tail only ever runs on
-    // virt).
+    // Only virt starts secondary CPUs via PSCI; each needs its GIC interface and
+    // generic timer armed before entering the scheduler.
     #[cfg(platform = "virt")]
     {
         // Mirror init_vm's CPACR_EL1.FPEN fix-up on this CPU: PSCI CPU_ON
@@ -761,24 +739,16 @@ fn cons_echo(bytes: &[u8]) {
     port::console::write_bytes(bytes);
 }
 
-/// The pid-1 entry path.  dev_bootchain configs (e.g. the
-/// virtshell profile) exec the real Harvey boot(8) at /boot/boot — a
-/// two-component devroot walk; every pre-existing profile keeps /init
-/// (the staged regression gates are untouched).
+/// Boot-chain profiles walk `/boot/boot` through devroot; other non-churn
+/// exec profiles start `/init`.
 #[cfg(all(dev_exec, dev_bootchain))]
 const BOOT_ENTRY: &[u8] = b"/boot/boot";
 #[cfg(all(dev_exec, not(dev_bootchain), not(dev_churn)))]
 const BOOT_ENTRY: &[u8] = b"/init";
 
-/// The first-process exec
-/// orchestration, entered after the virt IRQ arming + unmask block (the
-/// GIC → timer → PL011 RX → unmask order is preserved above).  Requires the
-/// initrd discovery to have mapped an image — dev_exec without an
-/// initrd is a config bug and panics with a named message.  Mounts the
-/// image as devroot, sources /init through it (walk → open OEXEC — one
-/// mechanism), builds the first proc, execs, tears down the TTBR0 identity
-/// map (complete-table-before-switch order), then erets into EL0 via
-/// trap_return with the seeded forkret frame.  Never returns.
+/// Mount the initrd as devroot and open BOOT_ENTRY with OEXEC. Build the
+/// complete user table before replacing TTBR0. The seeded frame unmasks IRQs
+/// on return to EL0, after the first process owns its stack.
 #[cfg(all(dev_exec, any(not(dev_churn), dev_bootchain)))]
 fn exec_bootstrap(
     dt: &port::fdt::DeviceTree,
@@ -919,11 +889,7 @@ pub(crate) fn exec_prologue(initrd_img: Option<&'static [u8]>) -> ExecPrologue {
     exec_prologue_with_bootargs(initrd_img, &[])
 }
 
-/// The shared prologue proper: `bootargs` is the DTB boot string (empty
-/// when the launcher wrote none), merged into the ROOT env seed.
-/// One `#c/bintime` record — (nanoseconds since the epoch, ticks, Hz) —
-/// read the way a program reads it: the file walked, opened and read
-/// through the console device's own path (plan 09-04).
+/// Read the epoch, ticks and rate through the public `#c/bintime` path.
 #[cfg(dev_exec)]
 fn bintime_record() -> Option<(u64, u64, u64)> {
     let root = port::devcons::attach();
@@ -937,7 +903,7 @@ fn bintime_record() -> Option<(u64, u64, u64)> {
     })
 }
 
-/// The clock's proof through `#c/bintime`'s own read path (plan 09-04):
+/// The clock's proof through `#c/bintime`'s own read path:
 /// two records two milliseconds apart, said on the console with whether
 /// the nanoseconds and the ticks advanced together — the line the gate
 /// stages.
@@ -985,9 +951,7 @@ pub(crate) fn exec_prologue_with_bootargs(
         core::str::from_utf8(bootargs).unwrap_or(""),
     );
 
-    // The probed cache geometry the
-    // fault handler's icache maintenance derives from (never hardcoded);
-    // the consolidated register read (vm.rs's floor).
+    // Diagnostic only: cache maintenance reads CTR_EL0 on the executing CPU.
     let ctr = vm::ctr_el0();
     println!("ctr_el0: {ctr:#x}");
 
@@ -1010,11 +974,11 @@ pub(crate) fn exec_prologue_with_bootargs(
         waitstop: proc::proc_wait_stop,
     });
     port::devcons::set_pid_hook(proc::current_pid);
-    // Phase M.3: the arch half of `#p`'s dirty/freeze/thaw and snap files.
+    // Register dirty tracking, freeze/thaw and snapshot hooks for `#p`.
     proc_mig::register();
     port::devcons::set_pool_stats_hook(pagealloc::pool_snapshot);
     port::devcons::set_block_stats_hook(pagealloc::block_stats);
-    // devcons's clock hook (plan 09-04): #c/bintime reports the PL031's
+    // devcons's clock hook: #c/bintime reports the PL031's
     // epoch and the generic timer's count from one counter read.
     port::devcons::set_clock_hook(platform::rtc::bintime);
     // ...and its other half (plan 09-10): the hostowner's writes to
@@ -1032,7 +996,7 @@ pub(crate) fn exec_prologue_with_bootargs(
         current: proc::current_user,
         set: proc::set_current_user,
     });
-    // RFNOLEGACY containment (plan 06-07, D-10): namec asks the arch
+    // RFNOLEGACY containment: namec asks the arch
     // whether the calling proc took bit 18; the legacy gateway's bounce
     // frames clean their cache lines through the arch hook.
     port::namec::set_no_legacy_hook(proc::current_no_legacy);
@@ -1096,7 +1060,7 @@ pub(crate) fn exec_prologue_with_bootargs(
     // wakes the queue's waiters.  Registered before the first exec so
     // boot's connectembed (pipe → fork → exec paqfs, which blocks reading
     // its end) can block the very first pipe's readers.
-    // Unified kproc + block/wake hook registry (plan 17-02, MEM-20, D-16):
+    // Unified kproc + block/wake hook registry:
     // kernel workers (pager) and devpipe share this single arch registration.
     port::kproc::set_hooks(port::kproc::KprocHooks {
         current: proc::pipe_current_pid,
@@ -1106,7 +1070,7 @@ pub(crate) fn exec_prologue_with_bootargs(
         sleep_ms: proc::kproc_sleep_ms,
         create: proc::kproc_create,
     });
-    // Hardware CRC32C hook for swap units (D-12, plan 17-02 task 6): enabled
+    // Hardware CRC32C hook for swap units: enabled
     // whenever ID_AA64ISAR0_EL1.CRC32 >= 1; software table otherwise.
     #[cfg(not(test))]
     if registers::has_crc32() {
@@ -1131,7 +1095,7 @@ pub(crate) fn exec_prologue_with_bootargs(
         block: proc::pipe_block_current,
         wake: proc::pipe_wake,
     });
-    // `#S`'s hooks (plan 13-01, STOR-14) — the same pair, and the note
+    // `#S`'s hooks — the same pair, and the note
     // probe: a process waiting for a disk's transfer parks through it, and
     // a pending note still takes it out.
     #[cfg(dev_sd)]
@@ -1172,15 +1136,8 @@ pub(crate) fn exec_prologue_with_bootargs(
     // '#D' arm is unconditional, so every dev_exec config serves #D.
     port::devssl::set_fd_resolve_hook(proc::current_fd_resolve);
 
-    // devcons's read-path hooks — the console's input
-    // engine rides the arch's combined PL011/VirtIO-input drain, the
-    // sched machinery (block), and the note-group post (the DEL
-    // path's foreground-group target).  virt-only this era (the PL011 RX
-    // ring is a virt driver; dev_exec configs are all virt).
-    // The echo hook — cooked-mode input echo rides
-    // the device-write path (write_bytes, the syscall-context
-    // Console-lock precedent); devcons calls it only AFTER the INPUT
-    // lock drops.
+    // Combine PL011 and VirtIO input. Post DEL to the readers' note groups and
+    // echo only after dropping the input lock.
     #[cfg(platform = "virt")]
     port::devcons::set_cons_hooks(port::devcons::ConsHooks {
         current: proc::current_pid,
@@ -1189,12 +1146,8 @@ pub(crate) fn exec_prologue_with_bootargs(
         post_group: proc::post_note_group_of_members,
         echo: cons_echo,
     });
-    // devcons's random-device hooks (D-17, 08-06): the DTB rng-seed read
-    // (lazy — at the first /dev/random read, via port::fdt off the DTB VA
-    // recorded in main9) + the generic-timer jitter sample.  virt-only
-    // this era (the only dev_exec platform; the tick count is the virt
-    // timer module's).  Registered before the first exec so the very
-    // first ipconfig's truerand() resolves.
+    // Register the DTB seed and timer jitter sources before the first
+    // `/dev/random` read.
     #[cfg(platform = "virt")]
     {
         port::devcons::set_random_hooks(port::devcons::RandomHooks {

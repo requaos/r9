@@ -1,5 +1,5 @@
 //! proc_mig — the aarch64 `port::proc_mig::ProcMigHooks` backend
-//! (ADR-008 Rev 2, Phase M.3).
+//! (ADR-008 Rev 2).
 //!
 //! Dirty state is the ARMv8 access permission: a user leaf with
 //! `AP[2] == 0` is writable, one with `AP[2] == 1` (`AllRo`) is

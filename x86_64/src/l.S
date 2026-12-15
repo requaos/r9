@@ -76,14 +76,8 @@
 // beside the command line, the modules and the ELF-symbols tag.
 .set MB2INFOMAX,		32768
 
-// The boot-module stash's size cap (modstash in Rust .bss): headroom
-// over the composed bootfs images this era (the 14-05 leg-1 bake was
-// ~36 KB; the Phase-15 tier payloads grew it into the MBs; the 15-08
-// DESK-03 font payload puts the services bake at ~26.5 MB — the 8 MiB
-// cap clamped it, so the era moves to 64 MiB, matching main.rs's
-// MOD_STASH_SIZE).  The early module copy clamps to this; an oversized
-// module fails loudly kernel-side (the stash-length reconciliation
-// below).
+// Match main.rs MOD_STASH_SIZE. Clamp the early copy; Rust rejects an
+// oversized module when reconciling the stashed length.
 .set MODSTASHMAX,		(64*1024*1024)
 
 // When we get here we are in protected mode with a GDT.  We set
@@ -243,24 +237,10 @@ mb2_header_end:
 	movl	$(bootpml4 - KZERO), %eax
 	movl	%eax, %cr3
 
-	// Enable global pages and the physical address extension.  Turn
-	// off the page size extension; it is always eanbled in PAE mode.
-	// NOTE: FSGSBASE is deliberately NOT enabled here — the wrgsbase
-	// instruction requires CR4.FSGSBASE, which TCG's qemu64 model does
-	// not support, and an ungated CR4.FSGSBASE write wedged early boot
-	// there forever (observed live at 13-03: EIP pinned on the mov-to-
-	// cr4).  warp64 below sets the kernel %gs base through the
-	// architectural IA32_GS_BASE MSR instead, which needs no enable
-	// bit; the FSGSBASE instructions stay retired until something
-	// needs per-instruction GS swaps (Phase 14).
-	// 14-08: arm OSFXSR+OSXMMEXCPT — user SSE #UDs without OSFXSR
-	// (6c's libc memcpy.s movdqu tail and every double the fmt family
-	// prints; surfaced live by the first tier-1 sweep on r9-x86_64 as
-	// T1-FAIL awk/float-d01/seq, vector 6).  The kernel itself stays
-	// SSE-free (14-04's no-soft-float rule); these bits unmask USER use
-	// (and fpu.rs's FXSAVE/FXRSTOR and kernel-SIMD sections), each proc
-	// keeps its own FXSAVE image across switches and exec loads the
-	// default state (fpu.rs) — the donor's fpstate=FPinit equivalent.
+	// Enable PGE and PAE. Leave FSGSBASE off: qemu64 lacks it, so warp64 and
+	// special trap entry use IA32_GS_BASE rather than WRGSBASE/RDGSBASE. OSFXSR
+	// and OSXMMEXCPT enable SSE and its exception path for user code and the
+	// kernel's guarded SIMD sections.
 	movl	%cr4, %eax
 	andl	$~Cr4PSE, %eax
 	orl	$(Cr4PGE|Cr4PAE|Cr4OSFXSR|Cr4OSXMMEXCPT), %eax
@@ -310,14 +290,9 @@ mb2_header_end:
 	movw	%ax, %gs
 
 	// We can now use linked addresses for the stack and code.
-	// Enter the kernel proper: load the Mach stack, point %gs at the
-	// Mach, and jump into `main` in Rust.  The port-based system (13-02)
-	// runs on the hand-crafted boot PML4s — the identity map of the
-	// first 4 GiB stays live so `main` can read firmware data (the
-	// stashed mb2 info) at physical addresses, and node0's full
-	// address-space construction is retired with the old generation.
-	// The port-based vm layer rebuilds the proper kernel map in the
-	// later bring-up plans.
+	// Enter Rust on the Mach stack with kernel GS. Boot CR3 maps low firmware
+	// data by identity; later process roots share the high kernel mappings and
+	// reserve the low half for user space.
 warp64:
 	movabsq	$(KCPUZERO+KMACH), %rdi
 	// The kernel %gs base: IA32_GS_BASE (0xC0000101) via wrmsr — the

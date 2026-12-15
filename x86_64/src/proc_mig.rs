@@ -1,5 +1,5 @@
 //! proc_mig — the x86_64 `port::proc_mig::ProcMigHooks` backend
-//! (ADR-008 Rev 2, Phase M.3).
+//! (ADR-008 Rev 2).
 //!
 //! Dirty tracking is the hardware PTE Dirty bit (`PTE_D`, bit 6): the
 //! CPU sets it on the first store through a present, writable user PTE.

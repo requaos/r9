@@ -1,38 +1,13 @@
-// The DTB bootconf (ARM-10, Harvey 20-13): the host launcher writes a
-// key=value boot string onto /chosen/bootargs of the DTB copy it hands
-// qemu (`R9_BOOTARGS` in Harvey's nix/boot-r9.sh and nix/smoke-r9.sh,
-// one `fdtput -t s`), and the exec prologue merges its pairs into the
-// kernel-seeded ROOT env group after the compiled ones.  This is the
-// aarch64 twin of x86_64's multiboot2 cmdline tag (GRUB `-append`).
-//
-// Carrier: measured in Harvey 20-13 Task 1 (20-EVIDENCE.md "Bootconf
-// delivery").  Under qemu 11.1.2's ELF + `-dtb` boot a bootargs string
-// fdtput wrote arrives intact, terminating NUL included, on hvf and
-// tcg, and qemu adds none when none was written (the launchers never
-// pass `-append`, the only thing qemu writes bootargs for).
-//
-// The pair parser is a DELIBERATE duplicate of
-// x86_64/src/platform/q35/mb2.rs's parse_bootconf_pairs (behavior
-// unchanged, error type local).  Hoisting it into port/src would
-// change the x86_64 kernel bytes (and with them the boot-iso hash and
-// the x64 gates) for no behavioral gain (research Pitfall 3); keep the
-// two copies in step by hand.
-//
-// Gated `any(test, dev_exec)` in mod.rs: the only consumer is the
-// dev_exec exec prologue, and the host tests (HOST-TEST-ROUTE A, the
-// virtshell cfg) reach the pure halves.  The churn-driver profile
-// (dev_exec + dev_churn, no boot chain) seeds the compiled pairs only
-// and never reads the string, so the reader is dead code there too.
+// Read key=value pairs from the DTB's /chosen/bootargs. The exec prologue
+// merges them into the root environment after the compiled defaults. Keep
+// the parsing rules in sync with q35's multiboot2 command line. The
+// standalone churn driver uses only the compiled defaults.
 #![cfg_attr(not(all(dev_exec, any(not(dev_churn), dev_bootchain))), allow(dead_code))]
 
 use port::fdt::DeviceTree;
 
-/// The boot string's hard cap -- a string longer than 256 bytes before
-/// its NUL is rejected LOUDLY, never silently truncated (a cut string
-/// could change a value's meaning; the string is host-controlled
-/// compose-time input, and first boot is the cheapest place to say so).
-/// The DTB itself carries longer strings whole (a 300-byte string was
-/// measured intact), so this constant is the only bound.
+/// Reject oversized input rather than silently changing a value by
+/// truncation. The bound excludes the terminating NUL.
 pub const MAX_CMDLINE: usize = 256;
 
 /// The bootconf pair cap -- defensive headroom over the one- or
@@ -40,8 +15,7 @@ pub const MAX_CMDLINE: usize = 256;
 /// a loud named error like every other malformed-input class here.
 pub const MAX_BOOTCONF_PAIRS: usize = 32;
 
-/// The /chosen property the launcher writes and this reader takes
-/// (owner-confirmed carrier, Harvey 20-13 Task 2: chosen-bootargs).
+/// Property under /chosen containing the launcher-supplied boot string.
 const BOOTARGS_PROP: &str = "bootargs";
 
 /// Malformed boot-string classes, each a loud panic at first boot.
@@ -201,10 +175,7 @@ pub fn parse_bootconf_pairs(cmdline: &[u8]) -> Result<Bootconf<'_>, BootconfErro
     Ok(out)
 }
 
-// The bootconf host pins (Harvey 20-17 Task 1): x86_64's mb2.rs
-// cmdline/bootconf pins ported for the six behaviors 20-13 Task 3 kept.
-// read_bootargs (the DTB walk) is covered live: every boot-r9-cpu run
-// requires its `devenv: bootconf init=/arm64/init -c` line.
+// Exercise the same token and size rules as the multiboot2 parser.
 #[cfg(test)]
 mod bootconf_tests {
     use super::{BootArgs, BootconfError, MAX_BOOTCONF_PAIRS, MAX_CMDLINE, parse_bootconf_pairs};

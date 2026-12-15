@@ -85,10 +85,9 @@ fn recursive_root_page_table_va(pgtype: RootPageTableType) -> usize {
 /// A SHARED reference (read-only printing) — no `&'static mut`.
 fn recursive_root_page_table(pgtype: RootPageTableType) -> &'static RootPageTable {
     let ptr = recursive_root_page_table_va(pgtype) as *const RootPageTable;
-    // SAFETY: the recursive slot-511 self-entry makes this VA resolve to the
-    // live root table (the function's own doc invariant); the walk only
-    // reads, and runs in boot/IRQ-masked context (nothing mutates the
-    // tables mid-print this era).
+    // SAFETY: recursive slot 511 maps the live root. The diagnostic walk
+    // requires a stable table for its duration; masking local IRQs alone would
+    // not exclude another CPU's edits.
     unsafe { &*ptr }
 }
 

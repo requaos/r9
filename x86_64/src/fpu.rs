@@ -158,7 +158,7 @@ impl FpState {
     }
 }
 
-/// The per-boot FP save format (MEM-18, D-20), selected by CPUID on the
+/// The per-boot FP save format, selected by CPUID on the
 /// BSP and applied identically on every AP:
 ///
 /// - [`FpFormat::FxSave`]: the 512-byte legacy FXSAVE64/FXRSTOR64 image —
@@ -569,7 +569,7 @@ fn arm_xsave() {
     }
 }
 
-/// BSP FP bring-up (MEM-18, D-20): select the FP save format from CPUID,
+/// BSP FP bring-up: select the FP save format from CPUID,
 /// arm CR4.OSXSAVE + XCR0 = 0x7 when XSAVE+AVX report (left untouched on
 /// qemu64 — Pitfall 8), publish the format for the APs ([`init_ap`]) and
 /// the save/restore dispatch, and print the ONE deterministic boot line
@@ -625,7 +625,7 @@ pub fn init_bsp() {
     port::println!("fpu: format={fmt} avx2={}", if avx2 { "on" } else { "off" });
 }
 
-/// AP FP bring-up (MEM-18, D-20): apply the BSP's published format to
+/// AP FP bring-up: apply the BSP's published format to
 /// THIS CPU — CR4.OSXSAVE + XCR0 = 0x7 when the format is XSAVE/XSAVEOPT
 /// (the trampoline arms only the l.S parity bits) — then start this
 /// CPU's `CpuFp` bookkeeping clean.
@@ -690,7 +690,7 @@ fn kernel_begin_on(cpu: &'static CpuFp) -> KernelSimd {
 
 impl Drop for KernelSimd {
     fn drop(&mut self) {
-        // MEM-18: on the XSAVE path, AVX instructions the section ran
+        // On the XSAVE path, AVX instructions the section ran
         // (or the restored state itself, when a parked owner had ymm
         // live) leave the upper halves non-init; vzeroupper clears them
         // BEFORE the parked state is restored — after the restore it
@@ -729,10 +729,8 @@ pub fn with_simd<R>(f: impl FnOnce(&KernelSimd) -> R) -> R {
     f(&simd)
 }
 
-/// The example kernel SIMD routine: the XOR of every 16-byte block of
-/// `data` (its length a multiple of 16), on XMM0/XMM1 (SSE2).  Not on any
-/// hot path yet — the host tests and the boot self-test are its only
-/// callers.
+/// Exercise the SIMD guard by XOR-folding complete 16-byte blocks on
+/// XMM0/XMM1. BulkPage stores use `with_simd` directly.
 #[cfg(any(test, dev_exec))]
 pub fn xor_fold16(_simd: &KernelSimd, data: &[u8]) -> u128 {
     assert!(

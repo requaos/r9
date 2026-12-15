@@ -1,25 +1,12 @@
-//! rfork's user-page copy and the I-cache coherence it owes for text.
+//! Instruction coherence for rfork's private text copies. A recycled frame
+//! can retain old instructions for the same (VA, PA) even across a TLB
+//! invalidation. When CTR_EL0.DIC is clear, writes through the KZERO data
+//! alias alone do not make the new code visible.
 //!
-//! rfork_copy (proc.rs) writes every child page into a fresh physical
-//! page through the destination's KZERO DATA alias.  Since frees became
-//! real (8958c9e) that page is often one another process executed
-//! moments ago: the allocator hands a fork child pages the command that
-//! just exited freed.  With CTR_EL0.DIC == 0 the instruction side is not
-//! coherent with those data writes, and on the HVF hosts (Apple
-//! M-series, 4 KiB granule) it keeps the OLD instructions for a
-//! (VA, PA) pair — through unmap, tlbi and remap of the VA — while other
-//! VAs aliasing the page fetch the new bytes.  So when the child's copy
-//! of VA v lands on the page the previous process mapped at the same v,
-//! the child runs the old owner's code: WINDOWS #49's residual (rc's
-//! simple.c page landing on bind's just-executed page at 0x18000 in
-//! Harvey's net-smoke fixture, HVF only — TCG models no caches).
-//!
-//! [`TextCopy`] is the ONE copy path for rfork: every page goes through
-//! [`TextCopy::copy_page`], a text page is cleaned to PoU there, and the
-//! whole I-cache is invalidated once (IC IALLUIS — it also covers any
-//! VA-indexed instruction state that by-VA maintenance through the
-//! kernel alias would miss) at [`TextCopy::finish`] or, on an early
-//! return, at drop.
+//! Clean each copied text page to PoU. Invalidate the inner-shareable
+//! instruction caches once with IC IALLUIS at finish or on early drop. A
+//! by-VA operation on the kernel alias could miss the child's VA, whose table
+//! is not active during the copy.
 //!
 //! [`selftest`] is the regression guard: at every exec-profile boot it
 //! warms a code page at an executable VA, overwrites the page through

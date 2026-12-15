@@ -1,19 +1,7 @@
-//! x86_64/src/platform/q35/dmar.rs — the IOMMU the firmware reports, and
-//! whether it is translating.
-//!
-//! The kernel has no IOMMU driver: every DMA address it programs is a
-//! physical address, 64 bits wide end to end (the NIC's rings and
-//! buffers; port/src/virtio.rs writes each as two 32-bit halves).  That
-//! is right on a machine with no IOMMU, and on one whose firmware left
-//! its IOMMU disabled — a unit translates only once software sets
-//! Translation Enable — and wrong on one whose firmware left translation
-//! on.  Until 2026-11-29 the kernel neither knew nor said which machine
-//! it was on (.planning/SCALE-AUDIT.md, M12).  [`report`] reads what the
-//! DMAR table (acpi.rs) names and each unit's status register, and the
-//! boot line says so.  It changes nothing: what a kernel without an
-//! IOMMU driver should do on a machine whose firmware left translation
-//! on — program identity contexts, or switch translation off — is a
-//! decision for the owner, recorded in the scale audit.
+//! Report firmware IOMMU translation state without changing it. Drivers
+//! submit physical DMA addresses, which assume translation is disabled or
+//! identity-mapped. Read each unit's status through the DMAR table to expose
+//! this assumption at boot.
 
 #[cfg(not(test))]
 use port::println;

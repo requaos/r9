@@ -66,11 +66,11 @@ const VIRTIO_NET_TRANSITIONAL: u32 = 0x1000;
 const VIRTIO_BLK_TRANSITIONAL: u32 = 0x1001;
 const VIRTIO_BLK_MODERN: u32 = 0x1042;
 /// The transitional virtio-gpu device ID (refused: legacy port I/O) and
-/// the modern one this kernel binds (Phase 14, GFX-01/GFX-02).
+/// the modern one this kernel binds.
 const VIRTIO_GPU_TRANSITIONAL: u32 = 0x1010;
 const VIRTIO_GPU_MODERN: u32 = 0x1050;
 /// The transitional virtio-console device ID (refused: legacy port I/O)
-/// and the modern one this kernel binds (Phase M.1).
+/// and the modern one this kernel binds.
 const VIRTIO_CONSOLE_TRANSITIONAL: u32 = 0x1003;
 const VIRTIO_CONSOLE_MODERN: u32 = 0x1043;
 /// The transitional virtio-sound device ID (refused: legacy port I/O) and
@@ -111,7 +111,7 @@ fn is_input_device(device: u32) -> bool {
 }
 
 /// What the walk learned of the virtio-gpu device — the facts the GPU bind
-/// consumes (Phase 14, GFX-01/GFX-02).
+/// consumes.
 #[cfg(dev_gpu)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VirtioGpuDiscovery {
@@ -126,7 +126,7 @@ pub struct VirtioGpuDiscovery {
 }
 
 /// What the walk learned of the virtio-console device — the facts the
-/// console bind consumes (Phase M.1).
+/// console bind consumes.
 #[cfg(dev_vport)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VirtioConsoleDiscovery {
@@ -172,7 +172,7 @@ fn int_trigger(flags: u32) -> &'static str {
 }
 
 /// What the walk learned of one virtio-blk disk — the facts the storage
-/// bind consumes (plan 13-01, STOR-14), each the NIC's counterpart.
+/// bind consumes, each the NIC's counterpart.
 #[cfg(dev_sd)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VirtioBlkDiscovery {
@@ -320,7 +320,7 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<NetDiscovery> {
             found = found.or(Some((dev, rev)));
             continue;
         }
-        // A virtio-gpu device (Phase 14): the modern 1af4:1050 only.
+        // A virtio-gpu device: the modern 1af4:1050 only.
         if device == VIRTIO_GPU_TRANSITIONAL {
             println!(
                 "pci: virtio-gpu {:04x}:{device:04x} at 00:{dev:02x}.0 rejected (transitional, modern-only)",
@@ -353,7 +353,7 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<NetDiscovery> {
             );
             continue;
         }
-        // A virtio-console device (Phase M.1): the modern 1af4:1043 only.
+        // A virtio-console device: the modern 1af4:1043 only.
         if device == VIRTIO_CONSOLE_TRANSITIONAL {
             println!(
                 "pci: virtio-console {:04x}:{device:04x} at 00:{dev:02x}.0 rejected (transitional, modern-only)",
@@ -448,7 +448,7 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<NetDiscovery> {
             );
             continue;
         }
-        // A virtio-blk disk (plan 13-01, STOR-14): found, routed and
+        // A virtio-blk disk: found, routed and
         // printed whatever the profile declares, and recorded for the
         // storage bind under cfg(dev_sd) — in the walk's order, each in
         // the first free slot.
@@ -577,14 +577,14 @@ static PCI_DISCOVERY: SyncUnsafeCell<Option<(VirtioNetDiscovery, VirtRange)>> =
     SyncUnsafeCell::new(None);
 
 /// The disks the walk found, in its order, + the same ECAM mapping — kept
-/// for the storage bind path (plan 13-01), under the NIC cell's
+/// for the storage bind path, under the NIC cell's
 /// publish-once discipline.
 #[cfg(dev_sd)]
 static PCI_BLK_DISCOVERY: SyncUnsafeCell<
     Option<([Option<VirtioBlkDiscovery>; MAX_BLK_DEVICES], VirtRange)>,
 > = SyncUnsafeCell::new(None);
 
-/// The virtio-gpu device the walk found, + the ECAM mapping (Phase 14).
+/// The virtio-gpu device the walk found, + the ECAM mapping.
 #[cfg(dev_gpu)]
 static PCI_GPU_DISCOVERY: SyncUnsafeCell<Option<(VirtioGpuDiscovery, VirtRange)>> =
     SyncUnsafeCell::new(None);
@@ -609,10 +609,8 @@ static PCI_INPUT_DISCOVERY: SyncUnsafeCell<
 #[cfg(dev_ether)]
 static VIRTIO_NET_INTID: SyncUnsafeCell<u32> = SyncUnsafeCell::new(0);
 
-/// The published device state (rings, ISR/notify regions, buffer pages,
-/// counters), guarded by an IrqSpinLock at LockRank::NetIrq (90) — SMP-03
-/// (D-22).  Written once at bind (under the lock); the IRQ handler and
-/// devether's syscall ops serialize through it thereafter.
+/// Publish before enabling the GIC line. Local IRQ masking prevents re-entry;
+/// `LockRank::NetIrq` (90) serializes peer CPUs.
 #[cfg(dev_ether)]
 static VIRTIO_NET: IrqSpinLock<Option<VirtioNetState>> =
     IrqSpinLock::new("virtio_net", LockRank::NetIrq, None);
@@ -650,7 +648,7 @@ const MAX_RX_SLOTS: usize = (virtio::MAX_QSIZE / 2) as usize;
 #[cfg(dev_ether)]
 const MAX_TX_SLOTS: usize = (virtio::MAX_QSIZE / 2) as usize;
 
-/// The RX ingress stack-buffer cap (SMP-03): the IRQ handler copies each
+/// The RX ingress stack-buffer cap: the IRQ handler copies each
 /// retired frame out under the VIRTIO_NET guard and ingresses the copy
 /// after the guard drops (the guard is never held across rx_ingress —
 /// the NetIrq-90 rank pairing, D-26).  2048 covers every legal frame
@@ -680,9 +678,7 @@ impl PciCfg for EcamCfg {
     }
 }
 
-/// The CommonCfg seam over a mapped BAR region — the RegBlock idiom
-/// (typed-offset volatile access through the io.rs widths) kept local so
-/// regblock.rs stays untouched this plan.
+/// CommonCfg accesses the mapped BAR with width-specific volatile operations.
 #[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 struct Regs {
     range: VirtRange,
@@ -741,17 +737,9 @@ impl RingMem for VolatileMem {
     }
 }
 
-/// The bound device's live state (behind VIRTIO_NET's ranked IrqSpinLock).
-/// Written once at bind (under the lock, before gic::enable and the IRQ
-/// unmask paths); thereafter the IRQ handler (retire/replenish/counters)
-/// and devether's syscall-context ops (tx_post/ifstats, 07-07) serialize
-/// through the lock — SMP-03 (D-22): with two CPUs the IRQ handler and a
-/// syscall can genuinely run concurrently, so the publish-once-plus-
-/// masking discipline becomes a real IrqSpinLock at LockRank::NetIrq (90).
-/// The lock is NEVER held across the port-side wake/ingress callbacks
-/// (devether rx_ingress/tx_retired, devip note_rx_pending) — those take
-/// their own NetIrq-90 port locks, and equal-rank nesting is a D-26 rank
-/// violation; the IRQ handler releases the guard before every callback.
+/// The IRQ handler, TX post and stats snapshot share the ring state. Release
+/// VIRTIO_NET before entering netif or devip: their ingress and waiter locks
+/// also rank NetIrq and cannot nest under this guard.
 #[cfg(dev_ether)]
 struct VirtioNetState {
     /// The ISR byte region (the isr cap's BAR4 window).  The handler's
@@ -859,13 +847,8 @@ fn mmio64_window(dt: &DeviceTree, node: port::fdt::Node) -> Option<(u64, u64)> {
     None
 }
 
-/// One zeroed 4 KiB pagealloc page mapped Normal at KZERO+PA — the
-/// main.rs initrd idiom (Entry::rw_kernel_data, NEVER deviceutil's
-/// rw_device: ring/frame memory is Normal cacheable; the DTB's
-/// dma-coherent on the pci node makes that correct on qemu virt).
-/// Returns (physical address, mapped range).  The mapping is permanent
-/// this era (no unmap path), so dropping the returned range handle is
-/// safe — the page stays mapped and driver-owned.
+/// Allocate one zeroed page with a Normal memory alias at KZERO + PA. The
+/// driver retains ownership and keeps the mapping live for device access.
 #[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 fn alloc_ring_page(id: &str) -> port::Result<(u64, VirtRange)> {
     let pa = pagealloc::allocate_physpage().map_err(|_| "virtio: pagealloc exhausted")?;
@@ -997,7 +980,7 @@ fn check_cap_extents(caps: &port::virtio::Caps, bar_size: u64) -> port::Result<(
 /// the device's own bytes: the four capabilities present, none empty and
 /// each inside the bar, the common register block whole.  The device
 /// configuration's extent comes back for the caller's own minimum.  The
-/// NIC's bind and the disks' (plan 13-01) both call it, so each of these
+/// NIC's bind and the disks' both call it, so each of these
 /// bounds is written once.  Pure: host-testable beside the bind path.
 #[cfg(any(test, dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 fn cap_extents_hold(
@@ -1244,21 +1227,11 @@ fn bind_virtio_net_inner(dt: &DeviceTree) -> port::Result<()> {
 #[cfg(dev_ether)]
 const DRAIN_CAP: u32 = virtio::MAX_QSIZE as u32;
 
-// ---------------------------------------------------------------------------
-// devether's driver ops (07-07): the syscall-context half of the file
-// contract.  Registered via port::devether::publish_driver at bind.
-// SYSCALL context only (IRQ-masked per the kernel invariant) — these and
-// the IRQ handler are the state's two writers, mutually exclusive in
-// TIME (see VirtioNetState's comment).
-// ---------------------------------------------------------------------------
+// Local IRQ masking alone cannot exclude a simultaneous retire on a peer
+// CPU. All driver operations use the same VIRTIO_NET guard.
 
-/// devether's TX-post op: copy the frame into the next slot's page and
-/// run the §2.7.13 publication sequence.  Ok(false) = the ring is full
-/// (the caller registers a TX waiter and blocks on the wake hook until
-/// the retire frees a slot — D-08's wedge-hunt: a stalled retire wedges
-/// the writer and the gate's deadline catches it).
-/// SMP-03: the op takes VIRTIO_NET's IrqSpinLock (NetIrq 90), serializing
-/// against the IRQ handler's retire on any CPU.
+/// Publish one TX descriptor (§2.7.13). A full ring returns Ok(false) so the
+/// caller can register a waiter and retry after retirement.
 #[cfg(dev_ether)]
 fn virtnet_tx_post(frame: &[u8]) -> port::Result<bool> {
     let node = LockNode::new();
@@ -1293,7 +1266,7 @@ fn virtnet_tx_post(frame: &[u8]) -> port::Result<bool> {
 /// devether's ifstats op: the per-queue accounting snapshot (avail,
 /// used, lastused, nintr, nnote) for vq0 (RX) and vq1 (TX) —
 /// ethervirtio.c's ifstat fields, the NETDRV-04 reconciliation surface.
-/// SMP-03: the snapshot runs under VIRTIO_NET's IrqSpinLock (NetIrq 90).
+/// The snapshot runs under VIRTIO_NET's IrqSpinLock (NetIrq 90).
 #[cfg(dev_ether)]
 fn virtnet_ifstats() -> [(u16, u16, u16, u32, u32); 2] {
     let node = LockNode::new();
@@ -1331,21 +1304,9 @@ fn virtnet_ifstats() -> [(u16, u16, u16, u32, u32); 2] {
 ///   (§2.7.14's re-check shape); mid-drain completions re-assert the
 ///   line after EOI, so a storm spreads across invocations instead of
 ///   pinning the handler (T-07-13).
-/// - No locks, no console on the hot path except the driver's own ranked
-///   lock: VIRTIO_NET is an IrqSpinLock at LockRank::NetIrq (90) — SMP-03
-///   (D-22).  The guard is NEVER held across the port-side callbacks
-///   (devether rx_ingress/tx_retired, devip note_rx_pending): those take
-///   their own NetIrq-90 port locks, and equal-rank nesting is a D-26
-///   rank-violation panic in debug builds.  The handler therefore runs in
-///   locked PHASES — ISR ack + TX retire, then per-frame RX extraction —
-///   with the wake/ingress calls after each guard drop.  The one-time
-///   prints (first device fault, first config change) are the plan's
-///   explicit carve-out; slirp's link never changes, so neither fires on
-///   the gates.
-/// - A NIC IRQ arriving with no bind (or before it) prints
-///   `unhandled IRQ <n>` — the 07-05 negative scan trips on that line,
-///   so a bind-ordering bug reds the gate loudly rather than passing
-///   silently (Pitfall N10).
+/// - Hold VIRTIO_NET for ISR acknowledgement and TX retirement, then
+/// separately for each RX copy. Drop it before ingress and wake callbacks to
+/// avoid nesting locks of equal rank.
 #[cfg(dev_ether)]
 pub fn virtio_net_irq() {
     let node = LockNode::new();
@@ -1488,14 +1449,8 @@ pub fn virtio_net_irq() {
                     state.counters.nintr[virtio::VIRTIO_NET_QUEUE_RX as usize] += 1;
                 }
             }
-            // D-05 leg 1 (08-06): the devip seam's RX wake — the retired
-            // frames landed in the netif conv queues (rx_ingress above);
-            // the devip waiters wake here and drive the stack from their
-            // WOKEN SYSCALL context (poll NEVER runs in IRQ context — the
-            // no-alloc-in-IRQ and mcslock-LEAF invariants).  A WAKE, never
-            // a poll; the BusyCell handoff only; the wake hook runs after
-            // the seam's guard drops (stack.rs's note_rx_pending).  Called
-            // with NO VIRTIO_NET guard held (the NetIrq-90 rank pairing).
+            // Wake dev_ip waiters after dropping NetIrq. The woken process polls the
+            // stack; IRQ context only signals pending RX.
             #[cfg(dev_ip)]
             port::devip::note_rx_pending();
         }
@@ -1549,19 +1504,9 @@ pub fn virtio_net_irq() {
     port::devether::on_link_change(status & virtio::VIRTIO_NET_S_LINK_UP != 0);
 }
 
-// The capability-extent host pins (Harvey 20-17 Task 1): x86_64's
-// q35/pci.rs cap_extents pins ported.  The bind path around the check
-// (ECAM, BAR sizing, the bar == 4 rule) is MMIO and stays covered by the
-// live net gates' `pci: caps ...` line.
-// ---------------------------------------------------------------------------
-// The virtio-blk disks (plan 13-01, STOR-14) — x86_64's storage bind in
-// this arch's shape.  Each disk's BAR4 is assigned from the DTB's 64-bit
-// MMIO window and mapped as device memory, its capabilities are read over
-// ECAM and held to the BAR, its queue takes five Normal pages, and `#S`
-// publishes the driver ops.  One INTID a disk: the walk decoded each
-// route, the bind arms it, and trap.rs's dispatch finds the unit from it.
-// cfg(dev_sd); the walk, and everything the idle build needs, stay
-// ungated above.
+// Each virtio-blk unit uses the DTB's 64-bit MMIO window for BAR4. Bound
+// capabilities to that BAR and arm the discovered INTID only after
+// publishing the queue and driver operations.
 // ---------------------------------------------------------------------------
 
 /// A disk's cache, decided by what it negotiated.  With CONFIG_WCE the
@@ -1670,13 +1615,8 @@ struct BlkDisk {
     faults: u32,
 }
 
-/// The published per-disk state, an `IrqSpinLock` at `LockRank::BlkIrq`
-/// (91): written once at bind, then the post op (syscall context) and the
-/// handler (any CPU) serialize through it.  It is taken for the ring
-/// accesses alone — never across a page allocation (PageAlloc is below it
-/// in the rank order), and never across the report to `#S`, whose
-/// transfer lock is this lock's own rank (an equal-rank nesting is a D-26
-/// violation).  A slot is None until its disk is bound.
+/// Serialize queue access under BlkIrq (91). Release it before allocating
+/// pages (PageAlloc, 70) or reporting completions to #S (also BlkIrq).
 #[cfg(dev_sd)]
 static VIRTIO_BLK: IrqSpinLock<[Option<BlkDisk>; MAX_BLK_DEVICES]> =
     IrqSpinLock::new("virtio_blk", LockRank::BlkIrq, [const { None }; MAX_BLK_DEVICES]);
@@ -2181,7 +2121,7 @@ pub fn virtio_blk_irq(intid: u32) {
 }
 
 // ---------------------------------------------------------------------------
-// The virtio-gpu bind (Phase 14, GFX-01/GFX-02) — the blk bind's arc
+// The virtio-gpu bind — the blk bind's arc
 // without an interrupt: one synchronous controlq (NO_INTERRUPT; the issue
 // path polls), the modern 1af4:1050 device, the Venus bits when the host
 // offers them, and the 2D scanout resource devdraw's `#i` flushes.
@@ -2968,7 +2908,7 @@ pub fn virtio_input_pending() -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// The virtio-console bind (Phase M.1) — the GPU bind's arc with the
+// The virtio-console bind — the GPU bind's arc with the
 // multiport control queues and the per-port data queues (the gate boots
 // `virtio-serial-pci,disable-legacy=on`, so 1af4:1043).
 // ---------------------------------------------------------------------------

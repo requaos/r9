@@ -1,8 +1,4 @@
-// The qemu q35 platform module (Phase 13): the mb2 firmware-data parser
-// and the ACPI static-table mini-parser (both host-testable, the
-// port/fdt.rs discipline), the console glue, the LAPIC registry, and the
-// MCFG-driven PCI/ECAM discovery; the later bring-up layers (ioapic,
-// the virtio bind) grow here in execution-gated order.
+// q35 firmware discovery, interrupt controllers, timers and PCI devices.
 
 pub mod acpi;
 pub mod devcons;

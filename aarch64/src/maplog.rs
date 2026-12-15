@@ -22,9 +22,8 @@
 //! - the record ([`MappingRecord`]): a page's number, then its frame in
 //!   the low 48 bits of a word with the segment kind above them.
 //!
-//! Until 2026-11-28 a proc's mappings were a heap `Vec` that every fault
-//! scanned ("is this page mapped?"): a process with n pages paid n
-//! comparisons a fault, and 32 bytes of the fixed kernel heap a page.
+//! Indexing by VA avoids a linear scan on every fault. Table growth consumes
+//! page frames rather than the fixed kernel heap.
 
 use port::framestore::{Frames, NoFrame};
 use port::mcslock::LockNode;
@@ -202,7 +201,7 @@ unsafe impl Frames for ArchFrames {
 
 /// Non-evicting frames for `SwapIndex` (`GrowingTpht<2, FrameStore<ArchFramesNoEvict>>`):
 /// allocates both the frame and any intermediate kernel alias page tables without
-/// invoking eviction, so page-out never recurses into eviction (plan 17-02).
+/// invoking eviction, so page-out never recurses into eviction.
 pub struct ArchFramesNoEvict;
 
 #[cfg(not(test))]
@@ -279,7 +278,7 @@ pub(crate) fn kind_code(kind: SegKind) -> u64 {
         SegKind::Tos => 4,
         SegKind::Attached => 5,
         SegKind::AttachedReadOnly => 6,
-        // Plan 09-18: the last code the three bits hold.
+        // The last code the three bits hold.
         SegKind::Rodata => 7,
     }
 }
@@ -394,7 +393,7 @@ mod tests {
         assert_eq!(outstanding(), before, "every frame goes back through the seam");
     }
 
-    /// Plan 17-03 Task 3: a 2 MiB MappingRecord round-trips its size bit and
+    /// A 2 MiB MappingRecord round-trips its size bit and
     /// `lookup_mapping` resolves any interior VA of the 2 MiB window.
     #[test]
     fn mapping_record_2m_round_trips_and_resolves_interior_vas() {

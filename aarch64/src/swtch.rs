@@ -54,10 +54,11 @@ impl fmt::Debug for Context {
 }
 
 unsafe extern "C" {
-    /// Kernel-context switch (swtch.S): save callee-saved + sp + lr into
-    /// `from`, load them from `to`, `ret` to to.x30.  Symmetric — a
-    /// Context saved by a prior swtch resumes after its own call.  Used
-    /// ONLY for kernel-context (blocked mid-syscall) switches;
-    /// EL0 entry/exit rides trap_return, never swtch.
+    /// Save callee-saved registers, SP and LR in `from`; resume `to` via its
+    /// saved LR. Only trap return enters EL0.
+    ///
+    /// # Safety
+    /// Switch with IRQs masked between live, disjoint contexts. The target stack
+    /// must be exclusively owned by this CPU until hand-off.
     pub(crate) fn swtch(from: &mut Context, to: &Context);
 }

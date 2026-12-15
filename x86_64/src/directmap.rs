@@ -1,42 +1,19 @@
-//! x86_64/src/directmap.rs — the kernel's map of the RAM above the
-//! first GiB.
+//! The boot KZERO alias covers the first GiB and starts only 2 GiB below the
+//! top of virtual memory. Map higher RAM at `DIRECT_BASE + pa` in PML4 slots
+//! 256..=509, leaving the Mach and kernel windows intact.
 //!
-//! The boot assembly maps exactly one gibibyte of RAM, at KZERO (l.S's
-//! bootkernpt3: a single 1 GiB page), and the kernel's only way to
-//! touch physical memory was `phys_ptr_mut`, which refused any PA above
-//! that window.  A machine with more RAM was therefore unusable: the
-//! frame allocator pre-zeroes frames it could not reach, and measured
-//! on the KVM host an 8 GiB guest panicked before the console existed
-//! (.planning/SCALE-AUDIT.md, M2).  KZERO cannot simply be widened — it
-//! sits 2 GiB below the top of the 64-bit space.
-//!
-//! This module adds a linear map of the REST of RAM, `DIRECT_BASE + pa`,
-//! into PML4 slots 256..=509, which the boot tables leave free: 127 TiB
-//! of virtual space.  It needs no frame allocation.  Its table pages
-//! come from a reservation in low RAM, which the first GiB's KZERO page
-//! already reaches, and the entries go straight into the boot PML4 — so
-//! the map is live on the BSP at once (that table is in CR3), the APs
-//! inherit it (the trampoline loads that table), and every per-process
-//! PML4 copies the kernel slots from it (proc.rs's `copy_kernel_half`).
-//! Nothing changes the RAM map afterwards: no shootdown, no per-process
-//! pages.
+//! Build the map in the boot PML4 using reserved low pages reachable via
+//! KZERO before the allocator starts. APs load that root; per-process PML4s
+//! copy its kernel slots. The RAM map stays fixed after boot.
 //!
 //! Granularity: an aligned gibibyte is one 1 GiB page; the head and
 //! tail of a RAM span are 2 MiB pages; whatever is left at a span's
 //! edges below 2 MiB is NOT mapped and is reported back, so the frame
 //! allocator never manages a frame the kernel cannot reach.
 //!
-//! Device memory is mapped by the same table (2026-11-29).  l.S maps the
-//! four low gibibytes at a fixed alias, through which every device
-//! register was reached (`proc::kaddr`); a BAR or an ECAM window above
-//! it had no kernel address and `kaddr` panicked.  [`map_device`] maps a
-//! device window at its linear address too, `DIRECT_BASE + pa`, in 4 KiB
-//! pages (a BAR is 4 KiB-aligned and usually far smaller than 2 MiB),
-//! taking the table pages from the frame allocator.  RAM and device
-//! memory never share a physical address, so one linear map serves both
-//! and a physical address has one kernel address whatever it is.  The
-//! window is published when it is mapped; [`covers_device`] is what
-//! `kaddr` checks.
+//! Device registers below 4 GiB use the shared MMIO alias. `map_device` adds
+//! high BAR and ECAM windows to the linear map at 4 KiB granularity and
+//! publishes them for `kaddr` to check via `covers_device`.
 //!
 //! Nothing executes through this map: its leaves are no-execute.
 //!
@@ -114,11 +91,9 @@ static MAPPING: AtomicBool = AtomicBool::new(false);
 /// its last PML4 slot (127 TiB).
 pub const DIRECT_LIMIT: u64 = SLOTS as u64 * 512 * GIB;
 
-/// One past the highest physical address this CPU can form
-/// (`cpu::physical_address_limit`), as [`init`] reads it; the map's own
-/// limit until then.  Measured 2026-11-29: the KVM host's CPU forms 39
-/// bits, so with `-cpu host` a BAR at 512 GiB is no address at all —
-/// its pages faulted with the reserved-bit code.
+/// Bound mappings by both the virtual window and the CPU's physical width.
+/// For example, a 512 GiB BAR on a 39-bit CPU would set a reserved address
+/// bit in the leaf.
 static PHYS_LIMIT: AtomicU64 = AtomicU64::new(DIRECT_LIMIT);
 
 /// What the boot built, for the `directmap:` boot line.
@@ -843,7 +818,7 @@ mod tests {
     }
 
     const K: u64 = 1 << 12;
-    /// One kernel stack slot: eight pages (kstack.rs's SLOT_BYTES).
+    /// Synthetic eight-page slot for testing the generic guard splitter.
     const SLOT32K: u64 = 8 * K;
 
     #[test]

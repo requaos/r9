@@ -1,22 +1,6 @@
-//! The x86_64 entropy gather — devcons's RandomHooks implementations
-//! (D-05, AUTH-02, 18-01).  The aarch64 DTB-seeded design re-keyed for
-//! x86_64: there is no DTB here, and before 18-01 the x86_64 kernel
-//! registered NO hooks (devcons's deterministic-seed era).  The port
-//! seam — RandomHooks, the ChaCha20 DRBG core, the per-read jitter
-//! mix, the `devcons: random seeded` once-marker — is untouched; this
-//! module only supplies the seed bytes and the jitter sample.
-//!
-//! Source selection is the 13-03 CPUID-gated dual-mode precedent
-//! applied to entropy: RDSEED when CPUID leaf 7 advertises it (the
-//! conditioned-source-for-seeding instruction per the Intel DRNG
-//! Software Implementation Guide), RDRAND when only leaf-1 ECX bit 30
-//! is present, and the two-sample TSC fold otherwise (TCG's qemu64
-//! exposes neither bit — its emulated-TSC read variance is the entropy
-//! source there, load-bearing on the CI leg).  Which source armed is
-//! published once per boot by main's registration print
-//! (`random: source=...` — the D-07 gate vocabulary; RDSEED-armed
-//! boots print the rdrand-family label: the two-way distinction is
-//! RDRAND-family vs jitter).
+//! Seed devcons from RDSEED if available, otherwise RDRAND, then a fold of
+//! two TSC samples. CPUID gates both instructions. The boot marker groups
+//! hardware sources together, but the seeding path distinguishes them.
 
 use crate::cpu;
 
@@ -51,11 +35,8 @@ pub(crate) fn classify(max_leaf: u32, cpuid1_ecx: u32, cpuid7_ebx: u32) -> Sourc
     }
 }
 
-/// The host-pin source override RETIRED (18-06/CR-02): the probe pins
-/// script the CPUID seam below instead, so the tested composition is
-/// the REAL probe->classify path (a source override tested nothing
-/// about which register fed which bit — exactly the mis-wiring CR-02
-/// found).
+// Tests script CPUID inputs rather than overriding the selected source so
+// they exercise the feature-register decoding too.
 
 /// The scripted TSC queue (cfg(test) only — module-level so the seam
 /// and the test helper share ONE storage).  Pins push the exact

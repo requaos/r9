@@ -96,12 +96,10 @@ pub fn park_forever() -> ! {
     }
 }
 
-/// The scheduler's idle wait (proc.rs's
-/// sched_loop idle arm): briefly UNMASK IRQs, wfi (the tick fires and
-/// re-arms), re-mask.  The sequence is atomic in intent: nothing else runs
-/// between the unmask and the wfi on this CPU.
+/// Open an IRQ window around WFI and return masked. An interrupt may run
+/// before WFI; the periodic timer supplies another wakeup.
 pub fn idle_wait() {
-    // SMP-14: the idle window's edges, around the halt — its cycles are
+    // The idle window's edges, around the halt — its cycles are
     // this CPU's idle time.
     port::smp::enter_idle();
     // SAFETY: the DAIFClr/wfi/DAIFSet sequence is the sched idle arm's
@@ -111,7 +109,7 @@ pub fn idle_wait() {
     port::smp::exit_idle();
 }
 
-/// Read the calling CPU's current stack pointer (SMP-04).  main.rs's
+/// Read the calling CPU's current stack pointer.  main.rs's
 /// secondary_main seeds the secondary's sched_stack_top from it: the
 /// secondary's own boot-stack slot becomes its scheduler stack, with the
 /// bring-up tail's abandoned frames above the seed point (park_context,
@@ -134,11 +132,8 @@ pub fn debug_sync_trap() {
     unsafe { core::arch::asm!("brk #0") };
 }
 
-/// Register frame at the time the trap was taken.  This struct IS Harvey's
-/// `Ureg` (`arm64/include/ureg.h`) field-for-field — the layout is the
-/// published Harvey↔r9 trap-frame ABI (aarch64/ABI.md's kernel-side
-/// enforcement appendix), pinned by the const asserts below
-/// (always-on) and the xtask `ureg-check` cross-repo gate.
+/// Trap frame shared with trap.S. The field offsets match the arm64 Ureg ABI;
+/// the kernel rounds the stride up for 16-byte stack alignment.
 ///
 /// ESR_EL1/FAR_EL1 are deliberately NOT frame fields: trap() reads them live
 /// at entry and passes them to dispatchers as arguments — a
@@ -188,10 +183,7 @@ pub struct TrapFrame {
     interrupt_type: u64, // Harvey ureg->type: r9 stores the vector index 0-15 (kernel-side informational)
 }
 
-// Pinned byte offsets from aarch64/ABI.md's kernel-side enforcement
-// appendix.
-// Always on — any layout drift fails `cargo build`, no Harvey checkout
-// needed (the xtask ureg-check covers the header itself).
+// Keep the assembly offsets and aligned frame stride checked in every build.
 const _: () = assert!(core::mem::offset_of!(TrapFrame, x0) == 0);
 const _: () = assert!(core::mem::offset_of!(TrapFrame, x28) == 224);
 const _: () = assert!(core::mem::offset_of!(TrapFrame, link_register) == 240);
@@ -201,10 +193,8 @@ const _: () = assert!(core::mem::offset_of!(TrapFrame, psr) == 264);
 const _: () = assert!(core::mem::offset_of!(TrapFrame, interrupt_type) == 272);
 const _: () = assert!(core::mem::size_of::<TrapFrame>() == 288);
 
-/// The frozen `sizeof(Ureg)` (Harvey aarch64/ABI.md, field-for-field with
-/// ureg.h): 35 × u64 = 280 bytes — NOT r9's 288 frame stride (only FIELD
-/// OFFSETS cross the ABI).  The note-delivery path pushes/copies exactly
-/// this many bytes.
+/// Notes copy the 35 u64 fields (280 bytes), not the tail padding in the
+/// kernel's 288-byte frame stride.
 pub(crate) const UREG_SIZE: usize = 280;
 
 impl TrapFrame {
@@ -279,7 +269,7 @@ fn user_return_psr(saved: u64, live: u64) -> u64 {
     ((saved & USER_PSR) | (live & !USER_PSR)) & !EL0T_RETURN_CLEAR
 }
 
-/// Plan 9 note actions (Harvey sys/include/libc.h — frozen values).
+/// Plan 9 note action values.
 pub(crate) const NCONT: u64 = 0;
 pub(crate) const NDFLT: u64 = 1;
 pub(crate) const NSAVE: u64 = 2;
@@ -419,13 +409,9 @@ const IRQ_INVALID_EL1H: u64 = 5;
 #[cfg(platform = "virt")]
 const IRQ_INVALID_EL0_64: u64 = 9;
 
-/// IRQ dispatch (virt): ack via the GIC, dispatch, EOI, and RETURN -- trap.S's
-/// shared trap_return tail erets back to the interrupted context (the wfi
-/// idle loop at EL1, or userland at EL0 under dev_exec — the unified frame
-/// save/restore makes both correct).  The spurious INTID 1023 is acked but
-/// never EOI'd; any other unknown INTID is logged once and still EOI'd so a
-/// stray interrupt can't wedge the kernel.  The INTID 33 (PL011 RX) arm
-/// lands with its handler.
+/// Acknowledge through the GIC, service the device, then EOI before any
+/// context switch. Spurious INTID 1023 never enters service and must not
+/// receive EOI. Retire unknown active lines too.
 #[cfg(platform = "virt")]
 fn dispatch_irq(frame: &TrapFrame) -> bool {
     if frame.interrupt_type != IRQ_INVALID_EL1T
@@ -435,13 +421,9 @@ fn dispatch_irq(frame: &TrapFrame) -> bool {
         return false;
     }
 
-    // Inside the handler (port::console): from here to the EOI a `print!`
-    // would wait on the print lock against a CPU wedged inside one — it
-    // is a panic, and the path here is `iprint!`.  A depth, not a flag:
-    // an EL1h entry leaves the interrupt mask as it found it, so one
-    // handler can be taken inside another.
-    // SMP-14: the interrupt window's outer edge (a nested handler only
-    // raises the depth).  Closed before preempt() may switch away.
+    // Track IRQ depth and use the bounded `iprint!` path: the interrupted
+    // context may own the regular print lock. Close both accounting windows
+    // before preemption can switch stacks.
     port::smp::enter_irq();
     port::console::enter_interrupt();
     let raw = platform::gic::ack();
@@ -507,7 +489,7 @@ fn dispatch_irq(frame: &TrapFrame) -> bool {
     // switch away, and the scheduler's continuation is thread context —
     // its prints take the print lock like any other.
     port::console::leave_interrupt();
-    // SMP-14: close the interrupt window before preempt() (it may not
+    // Close the interrupt window before preempt() (it may not
     // return here; a window left open would count all later time as irq).
     port::smp::exit_irq();
     if resched {
@@ -516,8 +498,7 @@ fn dispatch_irq(frame: &TrapFrame) -> bool {
     true
 }
 
-/// Raspi arms no interrupt handlers this phase, so every IRQ keeps the
-/// historical dump-and-spin behavior below.
+/// Non-virt boards leave IRQs to the unhandled trap path.
 #[cfg(not(platform = "virt"))]
 fn dispatch_irq(_frame: &TrapFrame) -> bool {
     false
@@ -789,10 +770,8 @@ fn trap(frame: &mut TrapFrame) {
             fault::kill_current_process();
         }
         SyncRoute::KernelHalt => {
-            // Every line is an `iprint!` (2026-12-06): this CPU may hold
-            // the print lock itself — a fault inside a `print!` — where a
-            // `print!` would wait for its own holder and the dump never
-            // reach the wire.
+            // Use `iprint!` because the interrupted context may own the normal print
+            // lock.
             iprintln!("{:#?}", frame);
             // ESR/FAR print from the live trap() locals — outside the
             // frame — so the panic profile's x0..x30 row-count gate is
@@ -811,21 +790,10 @@ fn trap(frame: &mut TrapFrame) {
             park_forever()
         }
     }
-    // Note-delivery boundary (synchronous return path): the demand pager
-    // never switches procs, but syscall dispatch CAN — sys_sleep's yield
-    // runs preempt(), and a switch moves this CPU's cur_frame to the NEXT
-    // proc mid-dispatch — so the frame to deliver into is THIS CPU's
-    // cur_frame (the frame the shared trap tail actually restores), not
-    // the entry frame.  Delivering into the entry frame after a switch
-    // would write the CURRENT proc's note context (handler pc/sp, the
-    // saved-ureg copy, the note bytes) over a proc that is no longer
-    // current — and through a UserSliceMut over the WRONG proc's address
-    // space besides.  (The IRQ return path above has always reloaded
-    // cur_frame for exactly this reason.)  A note can be pending at a
-    // fault return when the return to EL0 before the fault skipped the
-    // boundary (the sched loop resumes a preempted or new proc with a
-    // bare trap_return) or, with more than one CPU, when another CPU
-    // posts it during the fault.
+    // Both explicit page-in and syscall dispatch can block. On resume, deliver
+    // notes through the active CPU's current frame, which is the frame the
+    // assembly return tail will restore. A sibling may have posted a note while
+    // the fault was being resolved.
     if route.returns() {
         let cf = proc::current_frame();
         if !cf.is_null() {
