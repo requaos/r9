@@ -10,7 +10,17 @@ use r9_waybridge::wl_wire::{self, Arg, Interface};
 
 fn temp_root() -> PathBuf {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    std::env::temp_dir().join(format!("r9-waybridge-daemon-{}-{nanos}", std::process::id()))
+    let temp = std::env::temp_dir();
+    // macOS sockaddr_un.sun_path is 104 bytes including NUL terminator.
+    // Default Darwin temp_dir (/var/folders/.../T/) combined with long prefixes
+    // and socket subpaths exceeds 103 chars. Use a short prefix and fall back
+    // to /tmp if the base temp directory path is too long.
+    let base = if temp.as_os_str().len() > 40 && std::path::Path::new("/tmp").is_dir() {
+        PathBuf::from("/tmp")
+    } else {
+        temp
+    };
+    base.join(format!("r9wb-{}-{nanos}", std::process::id()))
 }
 
 #[test]

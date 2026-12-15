@@ -26,22 +26,26 @@ impl CompoundRequest {
         if buf.len() < 9 {
             return Err("truncated Tcompound");
         }
-        let size = u32::from_le_bytes(buf[0..4].try_into().expect("4")) as usize;
+        let size = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
         if size != buf.len() {
             return Err("bad Tcompound size");
         }
         if buf[4] != TCOMPOUND {
             return Err("not a Tcompound");
         }
-        let tag = u16::from_le_bytes(buf[5..7].try_into().expect("2"));
-        let count = u16::from_le_bytes(buf[7..9].try_into().expect("2")) as usize;
+        let tag = u16::from_le_bytes([buf[5], buf[6]]);
+        let count = u16::from_le_bytes([buf[7], buf[8]]) as usize;
+        let max_possible_ops = (buf.len() - 9) / 7;
+        if count > max_possible_ops {
+            return Err("compound op count exceeds buffer capacity");
+        }
         let mut ops = Vec::with_capacity(count);
         let mut pos = 9;
         for _ in 0..count {
             if pos + 4 > buf.len() {
                 return Err("truncated compound op size");
             }
-            let op_size = u32::from_le_bytes(buf[pos..pos + 4].try_into().expect("4")) as usize;
+            let op_size = u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
             if op_size < 7 || pos + op_size > buf.len() {
                 return Err("bad compound op size");
             }
@@ -88,23 +92,24 @@ impl CompoundReply {
         if buf.len() < 11 {
             return Err("truncated Rcompound");
         }
-        let size = u32::from_le_bytes(buf[0..4].try_into().expect("4")) as usize;
+        let size = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
         if size != buf.len() {
             return Err("bad Rcompound size");
         }
         if buf[4] != RCOMPOUND {
             return Err("not an Rcompound");
         }
-        let tag = u16::from_le_bytes(buf[5..7].try_into().expect("2"));
-        let completed = u16::from_le_bytes(buf[7..9].try_into().expect("2"));
-        let status = u16::from_le_bytes(buf[9..11].try_into().expect("2"));
-        let mut results = Vec::new();
+        let tag = u16::from_le_bytes([buf[5], buf[6]]);
+        let completed = u16::from_le_bytes([buf[7], buf[8]]);
+        let status = u16::from_le_bytes([buf[9], buf[10]]);
+        let max_possible_results = (buf.len() - 11) / 7;
+        let mut results = Vec::with_capacity(max_possible_results);
         let mut pos = 11;
         while pos < buf.len() {
             if pos + 4 > buf.len() {
                 return Err("truncated compound result size");
             }
-            let n = u32::from_le_bytes(buf[pos..pos + 4].try_into().expect("4")) as usize;
+            let n = u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
             if n < 7 || pos + n > buf.len() {
                 return Err("bad compound result size");
             }
@@ -188,6 +193,13 @@ mod tests {
         let mut bytes = CompoundRequest { tag: 1, ops: vec![op(110, &[])] }.to_bytes();
         bytes.push(0);
         assert_eq!(CompoundRequest::from_bytes(&bytes), Err("bad Tcompound size"));
+
+        // Count claiming 1000 ops in a 9-byte buffer
+        let bogus = [9, 0, 0, 0, TCOMPOUND, 1, 0, 0xE8, 0x03];
+        assert_eq!(
+            CompoundRequest::from_bytes(&bogus),
+            Err("compound op count exceeds buffer capacity")
+        );
     }
 
     #[test]

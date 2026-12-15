@@ -150,24 +150,38 @@ impl Window {
 
     /// The title bar rectangle.
     pub fn titlebar_rect(&self) -> Rectangle {
-        Rectangle::from_coords(
-            self.rect.min.x + BORDER_PX,
-            self.rect.min.y + BORDER_PX,
-            (self.rect.max.x - BORDER_PX).max(self.rect.min.x + BORDER_PX),
-            (self.rect.min.y + BORDER_PX + TITLEBAR_PX).min(self.rect.max.y),
-        )
+        let x0 = self.rect.min.x.saturating_add(BORDER_PX);
+        let y0 = self.rect.min.y.saturating_add(BORDER_PX);
+        let x1 = self.rect.max.x.saturating_sub(BORDER_PX);
+        let y1 = y0.saturating_add(TITLEBAR_PX).min(self.rect.max.y.saturating_sub(BORDER_PX));
+        if x0 >= x1 || y0 >= y1 {
+            Rectangle::from_coords(
+                x0.min(self.rect.max.x),
+                y0.min(self.rect.max.y),
+                x0.min(self.rect.max.x),
+                y0.min(self.rect.max.y),
+            )
+        } else {
+            Rectangle::from_coords(x0, y0, x1, y1)
+        }
     }
 
     /// The client content rectangle.
     pub fn content_rect(&self) -> Rectangle {
-        let x0 = self.rect.min.x + BORDER_PX;
-        let y0 = self.rect.min.y + BORDER_PX + TITLEBAR_PX;
-        Rectangle::from_coords(
-            x0,
-            y0.min(self.rect.max.y),
-            (self.rect.max.x - BORDER_PX).max(x0),
-            (self.rect.max.y - BORDER_PX).max(y0),
-        )
+        let x0 = self.rect.min.x.saturating_add(BORDER_PX);
+        let y0 = self.rect.min.y.saturating_add(BORDER_PX).saturating_add(TITLEBAR_PX);
+        let x1 = self.rect.max.x.saturating_sub(BORDER_PX);
+        let y1 = self.rect.max.y.saturating_sub(BORDER_PX);
+        if x0 >= x1 || y0 >= y1 {
+            Rectangle::from_coords(
+                x0.min(self.rect.max.x),
+                y0.min(self.rect.max.y),
+                x0.min(self.rect.max.x),
+                y0.min(self.rect.max.y),
+            )
+        } else {
+            Rectangle::from_coords(x0, y0, x1, y1)
+        }
     }
 
     /// Whether the window is an external `#G` surface.
@@ -530,3 +544,33 @@ impl WindowManager {
         self.windows.values_mut()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiny_and_zero_windows_keep_content_rect_inside_outer_rect() {
+        let win = Window::new(1, String::new(), Rectangle::from_coords(0, 0, 10, 10), 0);
+        let cr = win.content_rect();
+        assert!(cr.min.x >= win.rect.min.x);
+        assert!(cr.max.x <= win.rect.max.x);
+        assert!(cr.min.y >= win.rect.min.y);
+        assert!(cr.max.y <= win.rect.max.y);
+        assert_eq!(cr.dx(), 0);
+        assert_eq!(cr.dy(), 0);
+
+        let tb = win.titlebar_rect();
+        assert!(tb.min.x >= win.rect.min.x);
+        assert!(tb.max.x <= win.rect.max.x);
+        assert!(tb.min.y >= win.rect.min.y);
+        assert!(tb.max.y <= win.rect.max.y);
+
+        let win_zero = Window::new(2, String::new(), Rectangle::from_coords(0, 0, 0, 0), 0);
+        let cr_zero = win_zero.content_rect();
+        assert_eq!(cr_zero.dx(), 0);
+        assert_eq!(cr_zero.dy(), 0);
+        assert!(cr_zero.max.y <= win_zero.rect.max.y);
+    }
+}
+

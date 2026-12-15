@@ -162,18 +162,65 @@ fn flush_out(bridge: &mut Waybridge<FsRioHost>, stream: &mut UnixStream) -> Resu
     stream.flush().map_err(|err| format!("flush: {err}"))
 }
 
+/// Maximum path length that fits in `sockaddr_un.sun_path` excluding trailing NUL terminator.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+const MAX_SUN_PATH_LEN: usize = 103;
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "openbsd",
+    target_os = "netbsd"
+)))]
+const MAX_SUN_PATH_LEN: usize = 107;
+
 fn socket_path(args: &Args) -> Result<PathBuf, String> {
-    if let Some(path) = &args.socket {
-        return Ok(path.clone());
+    let path = if let Some(path) = &args.socket {
+        path.clone()
+    } else {
+        let display: OsString =
+            env::var_os("WAYLAND_DISPLAY").unwrap_or_else(|| OsString::from("wayland-0"));
+        let display = PathBuf::from(display);
+        if display.is_absolute() {
+            display
+        } else {
+            let runtime = match env::var_os("XDG_RUNTIME_DIR") {
+                Some(dir) => PathBuf::from(dir),
+                None => {
+                    let temp = env::temp_dir();
+                    // On Darwin, temp_dir() is /var/folders/.../T/ (49+ bytes) and sun_path is 104 bytes.
+                    // If temp_dir() + display exceeds the safe sun_path budget, fall back to /tmp.
+                    if temp.join(&display).as_os_str().len() > MAX_SUN_PATH_LEN
+                        && Path::new("/tmp").is_dir()
+                    {
+                        PathBuf::from("/tmp")
+                    } else {
+                        temp
+                    }
+                }
+            };
+            runtime.join(display)
+        }
+    };
+
+    if path.as_os_str().len() > MAX_SUN_PATH_LEN {
+        return Err(format!(
+            "socket path '{}' ({} bytes) exceeds platform sockaddr_un.sun_path limit of {} bytes",
+            path.display(),
+            path.as_os_str().len(),
+            MAX_SUN_PATH_LEN
+        ));
     }
-    let display: OsString =
-        env::var_os("WAYLAND_DISPLAY").unwrap_or_else(|| OsString::from("wayland-0"));
-    let display = PathBuf::from(display);
-    if display.is_absolute() {
-        return Ok(display);
-    }
-    let runtime = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(env::temp_dir);
-    Ok(runtime.join(display))
+    Ok(path)
 }
 
 fn remove_stale_socket(path: &Path) -> Result<(), String> {
@@ -225,3 +272,24 @@ fn print_usage() {
          \x20 -h, --help            show this help"
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socket_path_rejects_oversized_path() {
+        let mut args = Args::default();
+        let long_name = "a".repeat(MAX_SUN_PATH_LEN + 1);
+        args.socket = Some(PathBuf::from(format!("/tmp/{long_name}")));
+        assert!(socket_path(&args).is_err());
+    }
+
+    #[test]
+    fn socket_path_defaults_respect_sun_path_budget() {
+        let args = Args::default();
+        let path = socket_path(&args).expect("default socket path fits in sun_path");
+        assert!(path.as_os_str().len() <= MAX_SUN_PATH_LEN);
+    }
+}
+
