@@ -15,6 +15,7 @@ pub mod frame;
 pub mod geom;
 pub mod image;
 pub mod input;
+pub mod scroll;
 pub mod subfont;
 pub mod wire;
 
