@@ -587,8 +587,6 @@ pub fn inventory(root: &Path) -> io::Result<BTreeMap<String, Vec<String>>> {
     Ok(out)
 }
 
-// The name collision guard is unnecessary in the public API; these aliases
-// keep the cryptographic calls readable above.
 
 #[cfg(test)]
 mod tests {

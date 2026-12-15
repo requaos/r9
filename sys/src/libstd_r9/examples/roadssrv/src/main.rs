@@ -1,8 +1,5 @@
-//! Thin `roadssrv` host/r9 shell.
-//!
-//! The daemon loop and 9P tree are the next slice; this shell exposes the
-//! single-operator authority's public key and CRL signing for tests and
-//! provisioning.
+//! `roadssrv` provisioning CLI: print the single-operator authority's public
+//! key or sign a CRL. The library implements the 9P tree in `vfs`.
 
 #![forbid(unsafe_code)]
 

@@ -1,19 +1,9 @@
-//! Owned and borrowed Plan 9 file descriptors: r9's copy of upstream's
-//! `os/fd/owned.rs` (plan 09-19).
+//! Owned and borrowed Plan 9 file descriptors.
 //!
-//! The types and the traits are upstream's.  What differs is where the
-//! operations are: a close and a dup are the floor's wrappers (`raw`), and
-//! a descriptor adopted by a handle of the r9 backends, or the standard
-//! streams', is the floor's to vouch for (`rt`).  This file declares
-//! `unsafe fn`s — upstream's signatures, whose `# Safety` sections are what
-//! they ask of the caller — and holds no operation: it stands under one of
-//! the overlay's signature directories (Phase 9's D-22, plan 09-19).  It
-//! cannot say `#![forbid(unsafe_code)]`, which rejects a signature's
-//! declaration as well; it says `#![deny(unsafe_op_in_unsafe_fn)]`, by
-//! which rustc fails the build on an operation in a signature's body, and
-//! `xtask`'s `overlay_lints` fails on any other `unsafe` construct there.
-//! A signature's own body builds its value from the fields, as upstream's
-//! does through `borrow_raw` and `from_raw_fd`.
+//! `raw` wraps close and dup; `rt` handles descriptor adoption for the
+//! backends and standard streams. The upstream `unsafe fn` signatures
+//! express caller obligations. Their bodies only construct values from
+//! fields, as required by the overlay's signature-only policy.
 //!
 //! What is not offered, and why: the sockets' conversions from and to
 //! `OwnedFd`.  A socket on r9 is a conversation of the kernel's ip device,

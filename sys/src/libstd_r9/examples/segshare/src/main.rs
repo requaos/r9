@@ -1,12 +1,10 @@
-//! `segshare` — the lazily shared segment's leg (plan 09-05b, STD-K03), a
-//! RAW program as `segtest` is: no `std`, its own `_start`, its syscalls
+//! `segshare` checks lazy sharing without `std`, using its own `_start` and syscalls
 //! from the overlay's floor (`raw.rs`, included by path).
 //!
 //! A `shared` segment twice the gate guest's memory is attached and
 //! forked.  The fork must cost the pages resident in the parent — two —
-//! never the segment's size: until this plan the kernel materialised the
-//! whole segment at the fork, and on a 1 GiB guest a 2 GiB segment could
-//! not be forked at all.  Then, across the two:
+//! never the segment's size. Materializing the whole segment would exhaust
+//! the guest's RAM. Then, across the two:
 //!
 //! - the child's writes, to a page the parent touched and to one neither
 //!   had, are the parent's to read;

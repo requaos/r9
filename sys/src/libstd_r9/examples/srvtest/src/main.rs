@@ -1,7 +1,6 @@
 //! `srvtest` — `std::os::fd` over the kernel's descriptors,
 //! `std::os::r9` over its name space and its fork, and `r9-9p` as a
-//! service the kernel mounts (plan 09-19, STD-02), the std gate's
-//! service leg.
+//! service the kernel mounts.
 //!
 //! Every check is a step in one sequence and names itself:
 //! `srvtest: ok <name>`.  The first failure ends the program —
@@ -61,12 +60,8 @@
 //!     here no more;
 //!   * after `rfork_self(RFNAMEG)` there, a bind the thread makes is not
 //!     in this process's name space;
-//!   * the bind leg the storage gate handed on to this plan (`#S` after
-//!     `/dev`): `/dev/sdctl` opens through the union; and a union's
-//!     listing is every member's — with the environment bound after
-//!     `/dev`, it lists the head's names, then the environment's (the
-//!     donor's unionread, plan 13-01's deferred item 1) — and each bind
-//!     leaves by its name;
+//!   * union lookup (`#S` after `/dev` exposes `/dev/sdctl`), ordered
+//!     listings (`#c` before the environment), and unbinding by name;
 //!   * what `bind` and `unmount` refuse, in the kernel's words;
 //!   * a service posted — the donor's `postfd`: a file of `/srv` at 0600
 //!     that is the descriptor's file to a client, kept by a dup of the
@@ -86,15 +81,11 @@
 //!     metadata, a directory's listing, the file removed — and a name
 //!     that is not there, in the kernel's words;
 //!   * sixty-four KiB each way, sixteen of the kernel's largest messages;
-//!   * `unmount(Some("/srv/srvtest"), "/mnt")` — the mount leaves by the
-//!     file its service was posted at, the donor's `cunmount` (plan
-//!     13-01's deferred item 5) — and the service mounts again over the
-//!     same pipe;
+//!   * `unmount(Some("/srv/srvtest"), "/mnt")` by the posted service path,
+//!     followed by a remount over the same pipe;
 //!   * `unmount(None, "/mnt")`, and `/mnt` the tree's no more;
 //!   * the posting dropped — `/srv` lists it no more — and the kernel's
-//!     end of the pipe gone with the mount: the server's read returns
-//!     (plan 13-01's deferred item 6 — until 2026-12-08 the pipe held the
-//!     session, and the session its end, and the read never returned).
+//!     end of the pipe gone with the mount: the server's read returns.
 //!
 //! No typed line of the gate's contains `=` (rc's own word delimiter;
 //! rhello's head says it at length).  The program's own lines may.
@@ -631,16 +622,9 @@ fn ns_rfork_nameg() -> R {
     want(!here, "the thread's bind reached this process's name space".to_string())
 }
 
-/// The bind leg the storage gate handed on to this plan
-/// (`gates/x86_64/sd-r9.expect`'s note): `#S` bound after `/dev` — a
-/// LOOKUP falls through the union, so `/dev/sdctl` opens — and a union's
-/// LISTING is every member's: with the environment bound after `/dev`,
-/// /dev lists #c's names, then the environment's, and nothing else (the
-/// donor's unionread, plan 13-01's deferred item 1 — until 2026-12-08 the
-/// kernel listed the head alone).  The storage device is the listing's
-/// member on the aarch64 gate, which has disks; this image boots with
-/// none, and devsd refuses to list a device nothing is bound to.  Both
-/// binds leave by their names.
+/// Lookup falls through to `#S`, but devsd refuses to list an unbound
+/// device on a diskless guest. Use `#e` for the listing check: `#c`'s
+/// names must come first, followed by the environment's.
 fn ns_bind_after() -> R {
     let before = File::open("/dev/sdctl").is_err();
     bind(Path::new("#S"), Path::new("/dev"), MountFlags::MAFTER)
@@ -863,7 +847,7 @@ fn ns_close_on_exec() -> R {
 
 /// What `mount` refuses before any file server answers, in the kernel's
 /// words: a descriptor that is no 9P conversation, and an authentication
-/// descriptor — this era has none (D-02).
+/// descriptor, which r9 does not support.
 fn ns_mount_refuses() -> R {
     let null = go(File::open("/dev/null"))?;
     refuses(
@@ -880,7 +864,7 @@ fn ns_mount_refuses() -> R {
 }
 
 // The service: a tree in this process's memory, answered over a pipe by
-// `r9_9p::serve` and mounted by the kernel (plan 09-19).  The tree is the
+// `r9_9p::serve` and mounted by the kernel.  The tree is the
 // handler's: a node is a directory's children by number or a file's bytes,
 // and a fid's `aux` says where the fid is.
 
@@ -1344,13 +1328,8 @@ fn srv_sixty_four() -> R {
 }
 
 /// A mount leaves by the file its service was posted at — the donor's
-/// `cunmount` matches the mount against the name's chan (`f->to->mchan`:
-/// the service's file IS the conversation its mount was made over), and
-/// so does the kernel since plan 13-01's deferred item 5.  Until
-/// 2026-12-08 `Pgrp::unmount` matched the mounted chan's own identity
-/// alone: the name was refused and the mount stood.  The service then
-/// mounts again over the same pipe for the checks that follow — the
-/// session is the pipe's, one fid space for the server.
+/// `Pgrp::unmount` matches the posted path by the 9P session it opens.
+/// Remount over the same pipe: the server has one fid space per session.
 fn srv_unmount_by_name() -> R {
     with_service(|held| {
         let by_name = unmount(Some(Path::new("/srv/srvtest")), Path::new("/mnt"));
@@ -1387,7 +1366,7 @@ fn srv_unmount_by_name() -> R {
     })
 }
 
-/// The mount leaves the way it can: `unmount(None, "/mnt")`.
+/// `None` removes the entire mount point.
 fn srv_unmounted() -> R {
     with_service(|_| {
         go(unmount(None, Path::new("/mnt")))?;
@@ -1407,14 +1386,9 @@ fn srv_unmounted() -> R {
     })
 }
 
-/// The service's end: the posting dropped — /srv lists it no more — and
-/// the kernel's end of the pipe gone with the mount (plan 13-01's
-/// deferred item 6).  The mount unmounted, the mount fd and the posted
-/// file closed, no chan names the 9P session; the session's two dups of
-/// the kernel's end close with it, and the server's read returns.  Until
-/// 2026-12-08 the pipe held the session strongly and the session its two
-/// dups of the pipe's end: a circle nothing broke, and the server slept
-/// on the pipe for good.
+/// After unmount and closure of the mount fd and posting, the session must
+/// release both duplicates of the kernel's pipe end. A strong reference
+/// cycle between pipe and session would leave the server blocked in read.
 fn srv_the_end() -> R {
     let mut mounted = SERVICE
         .with(|kept| kept.borrow_mut().take())

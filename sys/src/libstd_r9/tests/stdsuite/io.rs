@@ -1,4 +1,4 @@
-//! `std::io`: pipes (plan 09-11), the console as the gate gave it, and the
+//! `std::io`: pipes, the gate's console, and the
 //! adapters every platform compiles — over r9's own two.
 
 use std::fs;

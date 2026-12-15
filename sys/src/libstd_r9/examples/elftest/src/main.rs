@@ -1,8 +1,6 @@
-//! `elftest` — plan 09-18's leg (STD-K06): a program looks at the image
-//! the kernel made of it, an ELF64 loaded by its program headers.  A raw
-//! (`#![no_std]`) program that builds for x86_64 and aarch64: its own
-//! `_start`, and its syscalls through the overlay's floor on x86_64 or
-//! through stubs of its own on aarch64.
+//! `elftest` checks its own ELF64 image as loaded from the program headers.
+//! It supplies `_start` and uses the overlay's raw syscalls on x86_64 or
+//! its own stubs on aarch64.
 //!
 //! Run bare, it states its image, one `ok` a check:
 //!

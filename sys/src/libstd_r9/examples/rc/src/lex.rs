@@ -1,8 +1,8 @@
 //! The reader and the lexer — `io.c`'s `rutf` and `lex.c`'s `yylex`,
 //! rule for rule.
 //!
-//! The command stream is read **one byte at a time** through [`Source`]
-//! (Pitfall 4): a `.`, a re-opened `#d/0` or a child sharing the console
+//! The command stream is read **one byte at a time** through [`Source`]:
+//! a `.`, a re-opened `#d/0` or a child sharing the console
 //! would lose bytes a buffer had already taken.  [`Reader`] decodes the
 //! bytes to runes as the donor's `rutf` does, with one byte of pushback
 //! for the ASCII byte that ends a malformed sequence, and [`Lexer`]
@@ -20,7 +20,7 @@ use std::io;
 use crate::token::{Keyword, Rtype, Token};
 
 /// The donor's glob mark (`rc.h:123`): in a word's bytes, `\x01` must
-/// be followed by `*`, `?`, `[` or `\x01` (`deglob` reads it in 11-09).
+/// be followed by `*`, `?`, `[` or `\x01` for `deglob`.
 pub const GLOB: u8 = 0x01;
 
 /// The donor's `Runeself` (`libc.h`): at or above it a rune is not ASCII.
@@ -1102,8 +1102,7 @@ mod tests {
 
     /// At the end of the input an open quote is the word so far — the
     /// donor does not diagnose it (`lex.c:338-348` breaks on EOF); the
-    /// parser's missing newline is what the shell reports.  (The plan
-    /// said "an error"; the donor wins, and the summary records it.)
+    /// parser's missing newline is what the shell reports.
     #[test]
     fn an_unterminated_quote_ends_the_word_at_the_end() {
         assert_eq!(

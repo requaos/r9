@@ -1,5 +1,5 @@
 //! `proto=noise_ik` — the domain-authenticated Noise_IKpsk2 exchange over
-//! factotum's RPC (DIST-14 Part B, `docs/factotum-mesh-bringup.md` §§8–11
+//! factotum's RPC (see `docs/factotum-mesh-bringup.md` §§8–11
 //! and `docs/meshcerts_roaringbitmap_crl_integration.md` §3).
 //!
 //! The client's `read` yields `write <296-byte Msg1>`, its `write` takes

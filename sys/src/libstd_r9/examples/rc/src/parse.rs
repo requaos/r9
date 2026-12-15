@@ -1,4 +1,4 @@
-//! The parser — `syn.y` read as a grammar and written by hand (D-04).
+//! Hand-written parser for the `syn.y` grammar.
 //!
 //! `syn.y`'s precedence, lowest first: `IF WHILE FOR SWITCH ')' NOT`, then
 //! `ANDAND OROR`, then `BANG SUBSHELL`, then `PIPE`, then `'^'`, then the
@@ -160,8 +160,7 @@ impl std::error::Error for ParseError {
 /// handle while the redirection is parsed.  [`fill`](Self::fill) is
 /// `readhere`: after the line's newline it reads each reserved body from
 /// the same source, up to its tag.  The split is the donor's because the
-/// body starts after the line, not at the tag.  11-09 implements this
-/// trait; the parser's tests record the calls.
+/// body starts after the line, not at the tag.
 pub trait HereSink {
     /// Reserve a handle for the tag, quoted or not (`here.c:23-41`).
     fn reserve(&mut self, tag: &WordExpr, quoted: bool) -> usize;

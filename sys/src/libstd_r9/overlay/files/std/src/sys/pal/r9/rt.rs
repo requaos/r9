@@ -1,14 +1,7 @@
-//! The entry point of every r9 user program, the kernel's seed block read
-//! back, and — since plan 09-08 — the raw half of the thread backend: the
-//! fork, the packet a join is made of (its wait the kernel's own since
-//! plan 09-13), and the entry the thread runs on the stack of its own;
-//! and — since plan 09-11 — the raw half of the
-//! process backend: the fork a child is made by and the exec that makes
-//! it its own image; and — since plan 09-19 — the three ways a raw
-//! descriptor number becomes one of `std::os::fd`'s types.  It lives in
-//! `std`, so a program links nothing but `std` and its own code.
+//! Runtime entry and the raw operations behind threads, process creation
+//! and descriptor adoption. Linking `std` supplies the program entry point.
 //!
-//! A floor module (Phase 9's D-08): the entry point is module assembly,
+//! A floor module: the entry point is module assembly,
 //! and the seed block, the Tos page's slot and the packet are reached
 //! through raw pointers.  Every `unsafe` is under its `SAFETY:` comment.
 
@@ -30,11 +23,8 @@ use super::raw;
 use super::{ARGC, ARGV, cvt};
 use crate::sys::thread_local::key;
 
-// The entry point, alone in its section: `.text` is 16-byte aligned, and
-// `_start` is the image's first byte (0x200000, the linker script's
-// `.entry`), as it was the a.out text's first byte (0x200028) until the
-// kernel loaded ELF64 by its header, which names the entry wherever it
-// is (plan 09-18).  The kernel enters with the Tos pointer in AX and the `[argc][argv…]` block at SP;
+// The ELF64 entry names `_start`. On x86_64 the kernel supplies the Tos
+// pointer in AX and the `[argc][argv…]` block at SP.
 // `main` is the C symbol rustc generates for `fn main` (`std::rt::lang_start`
 // is private).  It comes back with `main`'s code: the runtime's start-up
 // does not exit by itself, it hands the code to the C runtime on the
@@ -81,36 +71,17 @@ core::arch::global_asm!(
     ".size _start, . - _start",
 );
 
-/// `_start`'s last call, with what the C `main` returned: `main`'s code,
-/// which the runtime's start-up hands back.  `exit` spells it in the exit
-/// message.  Never returns.
-///
-/// Until 2026-12-06 the entry fell through to `exits(nil)` here, whatever
-/// `main` had returned: a program whose `main` returned — `fn main() ->
-/// ExitCode` — exited with the empty message, which reads as success.  No
-/// program had returned its code before `wc`'s port, the first written as
-/// a core and a shell.
+/// Preserve `main`'s return code in the exit message. `exits(nil)` would
+/// report success even for a nonzero `ExitCode`.
 #[unsafe(no_mangle)]
 extern "C" fn r9_main_returned(code: i32) -> ! {
     os::exit(code)
 }
 
-// Threads (plan 09-08, Phase 9's D-03).  A thread is a process the std
-// forks with RFMEM: the family shares its heap and its statics, so a
-// packet on the heap is one object in the spawning thread and the thread.
-// What is raw in it lives here; `sys::thread::r9` holds the rest and no
-// `unsafe`.
-//
-// The join (plan 09-13).  Until it, a join was a rendezvous on the packet:
-// the thread's last step woke its joiner, so a thread that never reached
-// that step — a panic aborts it, a fault or a note kills it — left its
-// joiner waiting for good.  The kernel answers now.  A join whose thread
-// has not said `DONE` writes `waitstop` to the thread's ctl, and the write
-// returns when the thread's process has exited, however it went
-// (`os::wait_for_exit`); the state is read once more, and a thread that
-// never said `DONE` is an `Err` to its joiner.  The wait is the kernel's
-// and level-triggered, so a thread that died before the join arrives is
-// found all the same.
+// RFMEM gives the thread and its joiner one heap packet. If `DONE` is
+// absent, `os::wait_for_exit` uses the kernel's level-triggered `waitstop`:
+// even a thread killed before join cannot lose the wakeup. Recheck `DONE`
+// after the wait to distinguish normal completion from an abrupt exit.
 
 /// The packet's state, one word the thread and its joiner exchange.
 const RUNNING: usize = 0;
@@ -221,14 +192,14 @@ fn thread_start(packet: JoinPacket) -> ! {
 /// hole below USTOP, the top of the heap's room) with a read-only page
 /// attached below it, the guard; the fork is `rfork(RFPROC|RFMEM|RFNOWAIT|
 /// RFSTACK)` — a new process, the data segment and bss shared, no wait
-/// record to the parent, and (r9's `RFSTACK`, plan 09-16) the spawning
+/// record to the parent, and (r9's `RFSTACK`) the spawning
 /// thread's stack pages the child's too: a `thread::scope`'s thread reads
 /// and writes the frame that lent it what it borrowed, as a thread of one
 /// address space does, where a copy made at the fork left it a copy.  The
-/// Tos page stays the child's own (a thread-local pointer of its own,
-/// Phase 9's D-03), and the fork copies the two segments attached here for
-/// the child, the spawner letting its own copies go at once; the kernel
-/// frees the child's at its exit.  Both carry `SG_CEXEC` (plan 09-11): a
+/// Tos page stays private for the child's thread-local pointer. The fork
+/// copies the new stack and guard for the child. The spawner drops its
+/// copies immediately; the kernel frees the child's at exit. Both carry
+/// `SG_CEXEC`: a
 /// process this family forks to exec — the child of a `Command` —
 /// inherits a copy of every thread's stack with the address space, and
 /// the exec releases them all, as it does not a segment attached without
@@ -243,7 +214,7 @@ pub(crate) fn spawn(
     start: fn(JoinPacket) -> !,
 ) -> io::Result<JoinPacket> {
     let page = os::page_size();
-    // The family's table first (plan 09-13): the exit ends the threads it
+    // The family's table first: the exit ends the threads it
     // names, so one is named before there is a thread to miss.  A table
     // full of the gone — a thread a fault killed whose handle nobody
     // joined — lets them out; one full of the living is the kernel's own
@@ -286,7 +257,7 @@ pub(crate) fn spawn(
         family::release(slot);
         return Err(cvt(-1).unwrap_err());
     }
-    // The fork (plan 09-16): RFSTACK shares this thread's stack pages
+    // RFSTACK shares this thread's stack pages
     // with the child and starts it on the stack attached for it, so the
     // call returns here once, in this process, with the child's pid — the
     // child enters `thread_entry` on its own stack and never comes back.
@@ -465,7 +436,7 @@ unsafe fn c_str(p: *const u8) -> &'static [u8] {
     unsafe { crate::slice::from_raw_parts(p, n) }
 }
 
-// Processes (plan 09-11, STD-05).  What is raw in a spawn lives here, as
+// Processes.  What is raw in a spawn lives here, as
 // the thread's does; `sys::process::r9` holds the rest and no `unsafe`.
 
 /// The flags a child is forked under (`port/src/rfork.rs`): a process of
@@ -570,7 +541,7 @@ pub(crate) fn fork_child(child: impl FnOnce() -> !) -> io::Result<u32> {
 /// its environment group and its note group stay its parent's.
 pub(crate) const FORK: usize = raw::RFPROC | raw::RFFDG | raw::RFREND;
 
-/// The fork of `std::os::r9::fork` (plan 09-19): the parent gets the
+/// `std::os::r9::fork`: the parent gets the
 /// child's pid, and the child — a copy of this process under the flags
 /// `flag` names — runs `child`, which never returns.  Unlike a spawn's,
 /// this child stays in the image, so it takes leave of its parent's arena
@@ -587,7 +558,7 @@ pub(crate) fn fork_under(flag: usize, child: impl FnOnce() -> !) -> io::Result<u
     let pid = unsafe { raw::rfork(flag) };
     if pid == 0 {
         // This child stays in the image, and its copy of the family's
-        // threads names the parent's (plan 09-13): its exit must not end
+        // threads names the parent's: its exit must not end
         // them.
         family::clear();
         crate::sys::alloc::left_the_parent();
@@ -618,7 +589,7 @@ pub(crate) fn arguments() -> Vec<OsString> {
     out
 }
 
-// Descriptors (plan 09-19, `std::os::fd`).  A handle of the r9 backends
+// Descriptors (`std::os::fd`).  A handle of the r9 backends
 // keeps its descriptor as a number (`sys::fs::File`, a pipe's end, a
 // socket's conversation), and these three are where a number becomes one
 // of `std::os::fd`'s types.  Each takes the caller's word for what no

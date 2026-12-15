@@ -1,5 +1,4 @@
-//! `thrtest` — `std::thread` and thread-local storage (plan 09-08,
-//! STD-04), the std gate's thread leg.
+//! `thrtest` checks `std::thread` and thread-local storage.
 //!
 //! Every check is a step in one sequence and names itself:
 //! `thrtest: ok <name>`.  The first failure ends the program —
@@ -25,8 +24,7 @@
 //!     a thread spawns a grandchild, a process of its own;
 //!   * `thread::scope`: a scoped thread reads and writes a local of the
 //!     frame the scope stands in — the spawning thread's stack, which
-//!     the fork shares with the thread (`rfork(RFSTACK)`, plan 09-16;
-//!     until then the thread had a copy made at the fork) — from the
+//!     `rfork(RFSTACK)` shares with the thread — from the
 //!     main thread's frame, from a spawned thread's, and across two
 //!     spawns;
 //!   * sleep and yield; 64 threads one after another; a detached thread;
@@ -37,17 +35,14 @@
 //!     waits for the main thread's line, and descends past its foot.  The
 //!     kernel names its death — the gate matches that line by the pid —
 //!     and the family goes on: the heap answers, the program passes;
-//!   * the join and the exit (plan 09-13): a thread that panicked, one its
+//!   * join and exit: a thread that panicked, one its
 //!     guard page killed, and one a `kill` note ended are each an `Err` to
 //!     the join that waited for them — the thread dies alone, and the
 //!     family goes on; and a program's exit ends its threads: a child with
 //!     a thread asleep, exiting and aborting, is answered inside a bound
 //!     a quarter of the sleep, its pipes' end in the parent's hands.
 //!
-//! Threads print nothing: two threads at the console would meet on the
-//! standard output's lock (the sync primitives park since plan 09-09, so
-//! they would wait for each other, not tangle).  A check's failure inside
-//! a thread comes back through its join.
+//! Workers report failures through `join` to avoid contention on stdout.
 //!
 //! No check is timed but the last five: the three joins name how long they
 //! waited — a thread that slept eight seconds and was killed answers in a
@@ -130,9 +125,7 @@ where
     thread::Builder::new().spawn(f).map_err(|e: io::Error| e.to_string())
 }
 
-/// A join.  A thread that ended without its last step — a panic, a fault,
-/// a note — is an `Err` from it (plan 09-13); until then its joiner waited
-/// for good.
+/// A panic, fault or fatal note must wake the joiner with `Err`.
 fn join<T>(handle: thread::JoinHandle<T>) -> Result<T, String> {
     handle.join().map_err(|_| "the thread ended without its last step".to_string())
 }
@@ -530,13 +523,8 @@ fn guard_death() -> R {
     want(sum == 2047 * 1024, "the heap did not answer after the death")
 }
 
-// --- the join and the exit (plan 09-13, STD-07) -------------------------
-//
-// Until plan 09-13 a join was a rendezvous the thread's last step woke, so
-// a thread that died without it left its joiner waiting for good; and an
-// exit was the main thread's alone, a sleeping thread outliving it with
-// the family's descriptors in hand.  The kernel's `waitstop` ends the one
-// (`#p/<pid>/ctl`), and the exit kills the threads itself.
+// `waitstop` on `#p/<pid>/ctl` observes death even without a final wakeup.
+// Exit must also end sleeping threads that hold the family's descriptors.
 
 /// What a join's `Err` carries, as a program reads it: the two payloads a
 /// panic has on every platform, a `&'static str` or a `String`.

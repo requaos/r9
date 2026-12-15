@@ -310,7 +310,6 @@ impl Parser {
             self.lexer.pos -= 1;
             return Ok(Stmt::Block(self.block()?));
         }
-        // An assignment or guard.
         let expr = self.expression()?;
         if self.lexer.eat_op("->") {
             let rest = self.statement()?;

@@ -122,6 +122,7 @@ fn get_bit(bitmap: &[u8], bit: usize) -> bool {
     bitmap[bit / 8] & (1 << (bit % 8)) != 0
 }
 
+/// Inodes are numbered from one; zero marks an unused directory entry.
 fn inode_offset(table_block: usize, ino: u32) -> Result<usize, String> {
     if ino == 0 {
         return Err("ext2: inode 0 is invalid".into());

@@ -1,6 +1,4 @@
-//! `swapstress` — the Phase 17 plan 17-02 swap gate workload (MEM-20..23,
-//! D-01..D-13), a raw (`#![no_std]`) program that builds for both x86_64 and
-//! aarch64.
+//! `swapstress` tests paging under memory pressure on x86_64 and aarch64 without `std`.
 //!
 //! What it proves in one run against a guest booted with `palloc_max_frames`
 //! and `zram=<size>`:
@@ -12,10 +10,10 @@
 //!    `out > 0`, `incompressible > 0`).
 //! 4. Verifies EVERY 64-bit word of ALL 1.4x pages byte-for-byte across both
 //!    regions (forcing swap-in + CRC32C verification across every swapped page).
-//! 5. Task 8 fork aliasing check: dirties 1.1x compressible pages, forks a
+//! 5. Fork aliasing check: dirties 1.1x compressible pages, forks a
 //!    non-RFMEM child (`rfork(RFPROC)`) that aliases and reads swapped pages
 //!    byte-for-byte, then exits cleanly.
-//! 6. D-13 incompressible OOM probe in a forked child: dirties purely
+//! 6. Incompressible OOM probe in a forked child: dirties purely
 //!    incompressible noise past 1.2x managed RAM until killed with
 //!    `out of memory: nothing to page`, reaps it, and exits cleanly so the
 //!    gate can verify `#c/swap` returns to 0 stored pages and 0 zram arenas.
@@ -462,9 +460,7 @@ extern "C" fn main(argc: usize, argv: *const *const u8) {
     // errstr(2) is a swap (the donor's generrstr, 9/port/sysproc.c:644):
     // the words of a failed call come out and the buffer's own go in —
     // `werrstr(2)` rides it, and an empty buffer takes the kernel's words
-    // away.  Pinned live for plan 13-01's deferred item 2: until
-    // 2026-12-08 the kernel copied out alone, so words put in never read
-    // back.
+    // away.
     {
         let refused = raw::open(b"#c/no-such-file\0", OREAD) < 0;
         let said = if refused { errstr(&mut why) } else { "" };
@@ -503,7 +499,7 @@ extern "C" fn main(argc: usize, argv: *const *const u8) {
     }
     out.flush();
 
-    // Optional `swapstress oom` mode: D-13 incompressible OOM probe run AFTER
+    // Optional `swapstress oom` mode: incompressible OOM probe run after
     // the main gate verifies post-exit 0 stored pages and 0 arenas.
     if argc > 1 && arg_is(argv, 1, b"oom") {
         let oom_pid = unsafe { raw::rfork(RFPROC) };
@@ -608,7 +604,7 @@ extern "C" fn main(argc: usize, argv: *const *const u8) {
     let _ = unsafe { raw::segdetach(shared_base) };
     let _ = unsafe { raw::brk(end_va) };
 
-    // Step B (Task 8): non-RFMEM fork aliasing of swapped private pages.
+    // Check that a non-RFMEM fork keeps swapped private pages separate.
     // Dirty 1.1x managed frames of compressible pages so hundreds live in zram,
     // then fork without RFMEM: child aliases and verifies 64 pages across the
     // range while parent verifies its own copy after child exits.

@@ -1,4 +1,4 @@
-//! `domctl` — the Domain Authority CLI's pure core (DIST-14 Part B,
+//! `domctl` — the Domain Authority CLI's pure core (see
 //! `docs/domctl_domain_authority_cli_libstd_r9.md`).
 //!
 //! Five operations build the mesh PKI offline: `init-ca` writes an Ed25519

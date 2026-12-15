@@ -619,7 +619,6 @@ impl WindowedDesktop {
 
         let mut dirty = false;
 
-        // Scroll wheel scrolls hovered (or focused) window.
         let scroll = event.scroll_direction();
         if scroll != 0 {
             let target = self.wm.hit_test(pt).or_else(|| self.wm.focused());
@@ -633,7 +632,7 @@ impl WindowedDesktop {
             }
         }
 
-        // Active Button-3 rio menu (supports both Plan 9 hold-B3-release and right-click then left-click).
+        // Accept both hold-and-release and right-click followed by left-click.
         if let Some(mut menu) = self.menu.take() {
             let new_hover = menu.hit_index(pt);
             if new_hover != menu.hovered {
@@ -657,7 +656,6 @@ impl WindowedDesktop {
             return (DesktopAction::None, dirty);
         }
 
-        // Ongoing drag / sweep / pick modes.
         match self.drag {
             DragMode::Moving { id, offset, button } => {
                 let held = (curr_b & button) != 0;
@@ -842,7 +840,7 @@ impl WindowedDesktop {
             DragMode::None => {}
         }
 
-        // Right-click inside an active GUI window goes to that GUI app; on desktop/border/rc it opens the rio menu.
+        // Only GUI interiors claim Button 3; borders still belong to rio.
         if b3_down {
             if let Some(id) = self.wm.hit_test(pt)
                 && self.terms.get(&id).is_some_and(|t| t.gui_active)
@@ -857,7 +855,6 @@ impl WindowedDesktop {
             return (DesktopAction::None, true);
         }
 
-        // Left-click on a window: focus/raise, border edge moves, border corner resizes, scrollbar scrolls (or forward to GUI app).
         if b1_down {
             if let Some(id) = self.wm.hit_test(pt) {
                 let was_focused = self.wm.focused() == Some(id);
@@ -1592,7 +1589,7 @@ fn upload_rect<T: DrawTransport + 'static>(
 fn render_desktop(raster: &mut Image, desktop: &WindowedDesktop) {
     raster.clear(COL_DESKTOP);
 
-    // Windows back-to-front: pure Plan 9 4px teal frame + left scrollbar + white interior.
+    // Paint back to front so each window covers the ones below it.
     for id in desktop.wm.visible_windows() {
         let Some(win) = desktop.wm.window(id) else { continue };
         let r = win.rect;
@@ -1622,7 +1619,6 @@ fn render_desktop(raster: &mut Image, desktop: &WindowedDesktop) {
             let scrollback = term.scrollback.min(maximum_scroll);
             let start = lines.len().saturating_sub(layout.rows + scrollback);
 
-            // Plan 9 scrollbar thumb reflecting visible fraction and scroll offset.
             if sb.dy() > 4 {
                 let thumb_h =
                     ((sb.dy() as usize * layout.rows.min(total)) / total).max(8) as i32;
@@ -1657,12 +1653,10 @@ fn render_desktop(raster: &mut Image, desktop: &WindowedDesktop) {
         }
     }
 
-    // Rubber-band sweep outline (Plan 9 red frame).
     if let Some(sweep) = desktop.sweep_outline() {
         raster.frame_rect(sweep.min.x, sweep.min.y, sweep.dx().max(1), sweep.dy().max(1), 2, COL_SWEEP);
     }
 
-    // Classic Plan 9 pale-green Button-3 rio popup menu.
     if let Some(menu) = &desktop.menu {
         let mr = menu.rect();
         raster.fill_rect(mr.min.x, mr.min.y, mr.dx(), mr.dy(), COL_MENU_BG);
@@ -1814,7 +1808,7 @@ mod tests {
         let resized = desktop.wm.window(id).unwrap().rect;
         assert_eq!((resized.dx(), resized.dy()), (moved.dx() + 40, moved.dy() + 25));
 
-        // Typing `exit\n` forwards `exit\n` to rc; shell exit removes the window.
+        // The shell's exit, not the typed command, closes the window.
         desktop.apply_shell_output(id, "term% ");
         for ch in "exit".chars() {
             desktop.handle_rune(ch);

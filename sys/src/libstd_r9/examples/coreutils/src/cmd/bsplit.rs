@@ -1,4 +1,4 @@
-//! `bsplit` — split a binary at a byte limit (`bsplit(1)`).
+//! `bsplit` — split files, or standard input if none are named, at a byte limit.
 
 use std::io::{Read, Write};
 

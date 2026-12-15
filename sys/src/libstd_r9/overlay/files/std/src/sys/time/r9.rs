@@ -1,4 +1,4 @@
-//! r9's two clocks (plan 09-10, STD-06): `Instant` is the processor's
+//! r9's two clocks: `Instant` is the processor's
 //! time-stamp counter at the rate the kernel publishes in the Tos —
 //! `rdtsc`, a multiply and a divide, and no syscall — and `SystemTime` is
 //! `#c/bintime`'s nanoseconds since the epoch, read as the donor's

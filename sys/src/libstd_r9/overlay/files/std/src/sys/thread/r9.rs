@@ -1,4 +1,4 @@
-//! Threads for r9 (plan 09-08, Phase 9's D-03): a thread is a process.
+//! On r9 each thread is a process.
 //!
 //! `std::thread::spawn` makes one by `rfork(RFPROC|RFMEM|RFNOWAIT|RFSTACK)`:
 //!
@@ -10,7 +10,7 @@
 //!   heap;
 //! * RFNOWAIT — no wait record is posted to the parent at exit: the join is
 //!   `rt`'s own, and `await(2)` never sees a thread;
-//! * RFSTACK (r9's own, plan 09-16) — the spawning thread's stack pages are
+//! * RFSTACK (r9-specific) — the spawning thread's stack pages are
 //!   the thread's, and the thread starts on the stack attached for it.  So
 //!   a `thread::scope`'s thread reads and writes a local of the frame that
 //!   lent it, where under RFMEM alone it had a copy made at the fork.
@@ -23,18 +23,12 @@
 //! it —, the fork, the packet a join is made of and the handshake on it.
 //! This module is the protocol's shape around it.
 //!
-//! The join (plan 09-13, STD-07).  A thread's last step says `DONE` on the
-//! packet, and a join whose thread has said it takes no syscall.  For any
-//! other the joiner asks the kernel: `waitstop` written to the thread's
-//! `#p/<pid>/ctl` returns when the thread's process has exited, however it
-//! exited — a thread's panic aborts it (the profile aborts, and a thread is
-//! a process), a fault or a note kills it — and the join is then `Err`, a
-//! panicked thread's answer on every platform.  Until plan 09-13 the join
-//! was a rendezvous the last step woke, and a thread that never reached it
-//! left its joiner waiting for good.
+//! Join needs no syscall if the thread marked its packet `DONE`. Otherwise
+//! the joiner writes `waitstop` to `#p/<pid>/ctl` and rechecks the packet
+//! after exit. A panic, fault or fatal note can prevent the thread's final
+//! step; the kernel still wakes the joiner, which returns `Err`.
 //!
-//! The exit (plan 09-13).  A program's exit ends its threads, as every
-//! platform's does: `std::process::exit` posts the note `kill` to each
+//! `std::process::exit` posts the note `kill` to each
 //! thread of the family and waits, bounded, until they are gone
 //! (`sys::pal::r9::family`, `os::end`).  A thread that outlives it is one
 //! the kernel's note does not reach where it waits: parked in
@@ -42,8 +36,7 @@
 //! closes the program's descriptors itself then (`os::release`): the
 //! thread holds no pipe of the program's, and a parent reading its output
 //! sees the end.  A child waiter is not one: its `await(2)` ends
-//! "interrupted" on a note (the kernel's fix of the same plan, the
-//! donor's `sleep`), and the `kill` is delivered at that return.
+//! "interrupted" on a note, and the `kill` is delivered at that return.
 //!
 //! What this backend does not do:
 //!
@@ -58,9 +51,8 @@
 //! * name a thread to the kernel: the child has the spawning process's
 //!   name, which the kernel's own lines carry.
 //!
-//! The processors: `available_parallelism` reads `#c/sysstat`, which is
-//! Plan 9's (cons(3)) since 2026-12-04 — one line per processor, ten
-//! numbers each, and nothing else — and answers the number of lines.
+//! `available_parallelism` counts the lines of `#c/sysstat`: one line
+//! of ten numbers per processor (cons(3)).
 
 #![forbid(unsafe_code)]
 

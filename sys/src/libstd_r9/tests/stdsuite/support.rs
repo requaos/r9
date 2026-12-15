@@ -117,7 +117,7 @@ pub fn kill(pid: u32) {
     note.write_all(b"kill").expect("the note is posted");
 }
 
-/// `#p/<pid>/ctl`'s `waitstop` (plan 09-13): returns when the process has
+/// `#p/<pid>/ctl`'s `waitstop` returns when the process has
 /// exited, however it exited.  A note that ends the wait early is the
 /// kernel's `interrupted`, as a pipe's is, and the wait is taken again.
 pub fn wait_for_exit(pid: u32) {

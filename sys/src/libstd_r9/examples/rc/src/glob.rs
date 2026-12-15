@@ -16,12 +16,12 @@
 //! (verified against plan9port: `touch .hidden; echo *` prints `.hidden`).
 //! A `GLOB` byte in a pattern is always an operator prefix; a name that
 //! contains `\001` is matched only by the marked mark (`GLOBGLOB`), never
-//! by a bare mark (`T-11-27`).
+//! by a bare mark.
 //!
 //! [`match_pattern`] is the donor's `match` without the file-name rule,
-//! for `~` (11-10); [`glob`] is the walk.  The core never opens a real
+//! for `~`; [`glob`] is the walk.  The core never opens a real
 //! directory: the interpreter implements [`Dirs`] over its process
-//! boundary (11-10) and the host pins use a mock that records every read.
+//! boundary and the host tests use a mock that records every read.
 
 use crate::ast::deglob;
 use crate::lex::GLOB;

@@ -22,12 +22,9 @@
 //! every std; a larger or a negative one wraps (`ExitCode`), where the
 //! process's own `exit` on r9 spells a code of any size.
 //!
-//! `read` and `readline` are two more modes (2026-12-01, 09-01's second
-//! finding): each reads one line of the console — `read` into a stack
-//! buffer through `Read::read`, `readline` through `Read::read_line`, the
-//! `BufRead` path — and prints its length and bytes.  Until that day the
-//! overlay gave the standard input a buffer of no bytes, and every
-//! `BufRead` method saw end of file at once.
+//! `read` uses `Read::read` with a stack buffer; `readline` exercises
+//! `BufRead::read_line`. Comparing their output catches a zero-capacity
+//! stdin buffer, which makes buffered reads report EOF immediately.
 //!
 //! No argument spells `=`: in Plan 9's rc `=` ends a word, and an unquoted
 //! `ab=cd` after a command is a syntax error of the shell's own (the same

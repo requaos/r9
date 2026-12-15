@@ -1,7 +1,6 @@
 //! Plan 9's additions to `std::fs`'s open options, permissions and
 //! metadata: the permission bits a new file takes, `open(2)`'s two flags,
-//! the mode word read back (plan 09-19), and the stat(5) record's fields
-//! with its owners (plan 11-01).
+//! the mode word read back, and stat(5) fields including ownership.
 //!
 //! `std::fs::OpenOptions` asks for an access mode, a create and a
 //! truncate; Plan 9's `open(2)` takes two bits more and `create(2)` a

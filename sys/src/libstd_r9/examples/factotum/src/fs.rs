@@ -589,7 +589,6 @@ mod tests {
                     wname: vec![b"factotum".to_vec(), b"nope".to_vec()],
                 },
                 Msg::Twalk { tag: 22, fid: 1, newfid: 10, wname: vec![b"nope".to_vec()] },
-                // Read proto list.
                 Msg::Twalk {
                     tag: 23,
                     fid: 1,

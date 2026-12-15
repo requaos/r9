@@ -134,10 +134,8 @@ pub fn set_startup_vars<V: Vars>(vars: &mut V, options: &Options, pid: u32) {
     vars.set(b"rcname", vec![options.argv0.clone()]);
 }
 
-/// `Isatty` (`plan9.c:624-638`): `fd2path`'s console name test, or the
-/// shell's `is_terminal` when `fd2path` has no seam (11-10 recorded that
-/// r9's `Sys::fd2path` answers `Unsupported`; the shell implements
-/// `is_terminal` with `std::io::IsTerminal`).
+/// `Isatty` (`plan9.c:624-638`) checks the console name. On r9, where
+/// `Sys::fd2path` returns `Unsupported`, use `std::io::IsTerminal`.
 pub fn isatty<S: Sys>(sys: &mut S, fd: Fd) -> bool {
     match sys.fd2path(fd) {
         Ok(path) => {

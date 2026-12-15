@@ -1,4 +1,4 @@
-//! Key-based thread-local storage for r9 (Phase 9's D-03).
+//! Key-based thread-local storage for r9.
 //!
 //! Every thread finds its table through the pointer in the top of its own
 //! Tos page — the kernel gives every process a private one, and its last
@@ -16,7 +16,7 @@
 //! shape: one list for the family, run at a thread's exit by
 //! [`destroy_tls`], over that thread's table alone.
 //!
-//! A floor module (Phase 9's D-08): the slot and the tables are reached
+//! A floor module: the slot and the tables are reached
 //! through raw pointers.  Every `unsafe` is under its `SAFETY:` comment.
 
 use crate::alloc::System;
@@ -32,7 +32,7 @@ pub type Dtor = unsafe extern "C" fn(*mut u8);
 /// The top of the user stack, the kernel's own — exclusive, so the stack's
 /// top page is the one below it — where the Tos lives: x86_64's
 /// (`x86_64/src/exec.rs`) and aarch64's (`aarch64/src/exec.rs`; its Tos
-/// is the top page since plan 09-14, the seed page below it).
+/// occupies the top page, above the seed page).
 #[cfg(target_arch = "x86_64")]
 const USTACKTOP: usize = 0x0000_7fff_ffff_f000;
 #[cfg(target_arch = "aarch64")]

@@ -10,8 +10,9 @@
 //! /mnt/mig/sessions/<sid>/status
 //! ```
 //!
-//! Opening `sessions/new` is the `clone` idiom: it allocates a frozen target
-//! session and turns the fid into its `ctl` file; a read answers `sid <n>`.
+//! Opening `sessions/new` allocates a frozen target session and returns its
+//! `ctl` qid. Reads and writes use the session's `ctl` handlers, with an
+//! initial reply of `sid <n>`, but `stat` still reports `new` and its qid.
 //! The `mem` file stages 4 KiB pages at `offset = vpage_idx << 12`; `snap`
 //! takes the encoded `R9PSNAP1` payload.
 

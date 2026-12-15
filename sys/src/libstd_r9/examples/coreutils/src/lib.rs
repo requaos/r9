@@ -4,11 +4,6 @@
 //! `coreutils grep …` it is the same.  Every command is a pure core with
 //! its standard streams handed in, so its pins run on the host and the
 //! same code runs on r9.
-//!
-//! The utilities are those outside Phase 11's six (`rc`, `bind`, `mount`,
-//! `cat`, `echo`, `ls`): the everyday core, and Phase 12's namespace,
-//! data, text, editor and calculator tools.  `coreutils2` was the Wave U1
-//! crate; its tools live here now, one name space and one dispatcher.
 
 #![forbid(unsafe_code)]
 #![allow(unexpected_cfgs)]

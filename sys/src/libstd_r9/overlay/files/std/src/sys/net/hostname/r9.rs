@@ -1,11 +1,5 @@
-//! `std::sys::net::hostname` for r9 (plan 09-12, STD-03).
-//!
-//! Plan 9 keeps the host's name in `#c/sysname` (cons(3)).  r9's console
-//! device has no such file — every boot says so at `init` — so the name
-//! is read there when the kernel grows it, and is `r9` until then.
-//!
-//! The public door is upstream's `std::net::hostname`, which is unstable
-//! (`gethostname`): nothing written with ordinary std reaches this yet.
+//! `std::net::hostname` reads `#c/sysname` (cons(3)), which is empty until
+//! the first write. An unreadable or blank name falls back to `r9`.
 
 #![forbid(unsafe_code)]
 

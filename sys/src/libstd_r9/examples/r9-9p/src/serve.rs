@@ -1782,11 +1782,6 @@ mod tests {
         }
     }
 
-    /// The donor's answers to the scripted conversations: lib9p's `srv()`
-    /// as it is compiled, read by the serve oracle of plan 09-19 and kept
-    /// in tests/donor.txt — this Sample server, a line each: the profile,
-    /// the fids handed over, the client's bytes, the answers, and how the
-    /// conversation ends here, which is an error wherever the donor died.
     #[test]
     fn rewinding_a_directory_resets_diroffset_to_the_new_read() {
         let requests = vec![
@@ -1813,6 +1808,9 @@ mod tests {
         );
     }
 
+    /// Each `tests/donor.txt` record captures a lib9p `srv()` conversation:
+    /// profile, clunk count, client bytes, answers and expected outcome.
+    /// A fatal donor error corresponds to a returned error here.
     #[test]
     fn the_donors_answers_to_the_scripted_conversations() {
         let mut lines = 0;

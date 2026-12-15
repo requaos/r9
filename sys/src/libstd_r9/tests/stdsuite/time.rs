@@ -1,4 +1,4 @@
-//! `std::time`: the kernel's two clocks (plan 09-10) — `Instant` the
+//! `std::time`: the kernel's two clocks — `Instant` the
 //! processor's counter scaled by the rate the Tos publishes, `SystemTime`
 //! `#c/bintime`'s nanoseconds since the epoch — and the durations between.
 

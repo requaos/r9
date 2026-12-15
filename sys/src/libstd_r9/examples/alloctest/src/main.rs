@@ -1,14 +1,12 @@
-//! `alloctest` — `std::alloc`'s large buffers on r9 (plan 09-17, STD-06),
-//! the std gate's allocator leg.  A layout of two mebibytes or more is
-//! whole pages of one `shared` segment the std attaches at its first
-//! allocation, and everything else is dlmalloc over the break
+//! `alloctest` checks large `std::alloc` buffers on r9. Layouts of 2 MiB
+//! or more can use whole pages of a `shared` segment attached at the first
+//! allocation. Other layouts fall back to dlmalloc over the break
 //! (`sys/src/libstd_r9/overlay/files/std/src/sys/alloc/r9.rs`).
 //!
 //! Every check is a step in one sequence and names itself:
 //! `alloctest: ok <name>`.  The first failure ends the program —
 //! `alloctest: FAIL <name>: <what>`, exit 1 — and `alloctest: PASS <n>
-//! checks` is the last line.  `/bin/alloctest <name>` runs that one check
-//! (a hunt's, and the RED runs of the plan's record).
+//! checks` is the last line.  `/bin/alloctest <name>` runs one check.
 //!
 //! What is checked — against the kernel's own account of its frames,
 //! `#c/swap`'s `<used>/<total> user` line (cons(3): every frame of the

@@ -599,7 +599,8 @@ impl Discovery {
         self.apply_crl(&serials, now_ms)
     }
 
-    /// Reload a mid-session `revoked.roar` and prune at once.
+    /// Reload the serial bitmap from `revoked.roar` and prune at once.
+    /// This parses the optional `R9CR` header without verifying its signature.
     pub fn reload_crl_bytes(&mut self, raw: &[u8], now_ms: u64) -> Result<Vec<Action>, String> {
         let serials = if raw.len() >= 144 && &raw[0..4] == b"R9CR" {
             let len = u32::from_le_bytes([raw[40], raw[41], raw[42], raw[43]]) as usize;

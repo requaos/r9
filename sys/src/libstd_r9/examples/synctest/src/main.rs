@@ -1,5 +1,4 @@
-//! `synctest` — `std::sync` on rendezvous (plan 09-09, STD-04), the std
-//! gate's sync leg.
+//! `synctest` exercises `std::sync` over rendezvous.
 //!
 //! Every check is a step in one sequence and names itself:
 //! `synctest: ok <name>`.  The first failure ends the program —
@@ -21,23 +20,21 @@
 //!   * a Once eight threads call: the body runs once;
 //!   * a channel: eight threads send, the receiver gets every value; an
 //!     empty open channel answers `Empty`, a closed one `Disconnected`;
-//!     a timed receive — the clock is plan 09-10's — answers `Timeout` on
+//!     a timed receive answers `Timeout` on
 //!     an empty channel, is answered by a value, and answers
 //!     `Disconnected` on a closed one;
 //!   * park and unpark between the main thread and a thread;
-//!   * the note stack boundary (PROC-04): a child whose SP is moved into
+//!   * the note stack boundary: a child whose SP is moved into
 //!     the heap or read-only static data is killed by the kernel when a
 //!     note arrives, with the stack-spoofing refusal, while a note taken
 //!     on its own stack is answered `NCONT` and the child goes on.
 //!
-//! Threads print nothing until this plan's locks are in: the standard
-//! output has a lock of its own, and two threads there would meet on it
-//! before their check.  A failure inside a thread comes back through its
-//! join.
+//! Workers report failures through `join` to avoid synchronizing on the
+//! stdout lock before the check.
 //!
 //! No clock is read here: a timed wait is checked by its answer
 //! (`timed_out`, `Timeout`), never by the time it took — that is
-//! `timetest`'s (plan 09-10).
+//! `timetest`'s job.
 
 use std::io::{Read, Write};
 use std::os::r9;
@@ -318,10 +315,8 @@ fn mpsc_every_value_once() -> R {
     }
 }
 
-/// A channel's timed receive — the clock is plan 09-10's.  An empty open
-/// channel answers `Timeout`, never `Disconnected`; a value sent while a
-/// longer wait is on is received; and a channel that is closed and empty
-/// answers `Disconnected`.  (How long each waited is `timetest`'s.)
+/// An empty open channel times out; a closed empty channel disconnects.
+/// Check the outcome here and leave elapsed time to `timetest`.
 fn mpsc_recv_timeout() -> R {
     let (tx, rx) = mpsc::channel::<u64>();
     match rx.recv_timeout(Duration::from_millis(50)) {
@@ -377,7 +372,7 @@ fn park_unpark() -> R {
     parker.join().map_err(|_| "the parked thread died".to_string())?
 }
 
-// The note stack boundary (PROC-04).  A child that installs the std's
+// The note stack boundary.  A child that installs the std's
 // note handler and moves SP into the heap or read-only static data must be
 // refused by the kernel when a note arrives: no write into the forged
 // frame, a clean kill naming the bad stack.  A note on a real stack is

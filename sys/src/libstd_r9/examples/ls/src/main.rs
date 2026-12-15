@@ -1,11 +1,6 @@
-//! `ls` — Plan 9's list in Rust for r9: the thin shell over its core
-//! (`lib.rs`, which holds the pins the host runs).  Here only the
-//! process's own is read: the arguments as bytes (`args_os`, which a name
-//! that is not UTF-8 cannot panic on), the stat(5) records through
-//! `MetadataExt` (plan 11-01's seam), the directory reads, the system
-//! clock and the two output streams.  The donor's status is its message,
-//! so the shell flushes and hands it to `std::os::r9::exit`; an output
-//! failure is `ls: write error: ERRSTR` and the `errors` status.
+//! `ls` uses `args_os` for non-UTF-8 paths and `MetadataExt` for stat(5)
+//! fields. An output failure reports `ls: write error: ERRSTR` and exits
+//! with the Plan 9 status `errors`.
 
 use std::ffi::OsStr;
 use std::fs::Metadata;

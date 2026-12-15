@@ -1,13 +1,7 @@
-//! The family's threads (plan 09-13, STD-07): the pids of the `std::thread`s
-//! that live in this image, so that the image's exit can end them.
+//! Track the pids of `std::thread`s in this image so exit can end them.
 //!
-//! A thread is a process (`sys::thread`), and until plan 09-13 a program's
-//! exit was its main thread's alone: a thread asleep when `main` returned
-//! went on sleeping — for ever, if nothing was to wake it — and it held
-//! the descriptors the family shares, a pipe's end among them, so a parent
-//! that read its child's output to the end waited for the thread too.
-//! Every other platform's exit ends the process's threads; here they are
-//! the kernel's processes, so the exit ends them itself: `os::exit` posts
+//! Each thread is a process sharing the family's descriptors. A sleeping
+//! thread could keep an output pipe open indefinitely, so `os::exit` posts
 //! the note `kill` to each and waits, bounded, until they are gone.  A
 //! thread the note cannot end — one parked in `rendezvous(2)`, where the
 //! kernel looks for no note — is left; the exit then closes the program's

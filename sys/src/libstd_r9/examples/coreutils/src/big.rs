@@ -235,6 +235,7 @@ impl BigDec {
         Ok(self.sub(&product))
     }
 
+    /// Negative powers use the reciprocal. `i64::MIN` has no positive `i64` counterpart.
     pub fn pow(&self, exponent: i64, scale: usize) -> Result<BigDec, String> {
         if exponent == 0 {
             return Ok(BigDec::from_i64(1, 0));

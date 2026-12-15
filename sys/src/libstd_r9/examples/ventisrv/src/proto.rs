@@ -3,7 +3,7 @@
 //! Every message is `size[4] type[1] tag[2] payload`, the size counting the
 //! whole message.  The types and their numbers are Plan 9's Venti
 //! (`Thello` 2 through `Rsync` 19); the score is the engine's 32-byte
-//! BLAKE3 score (STOR-01), not the donor's 20-byte SHA-1:
+//! BLAKE3 score, not the donor's 20-byte SHA-1:
 //!
 //! ```text
 //! Thello   version[4] uid[4]

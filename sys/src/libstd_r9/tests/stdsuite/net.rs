@@ -1,4 +1,4 @@
-//! `std::net`: the kernel's conversations (plan 09-12) over the loopback
+//! `std::net`: the kernel's conversations over the loopback
 //! the gate addresses.  What has no verb on the kernel is refused as
 //! `Unsupported` — never accepted, never ignored — and is pinned here.
 
@@ -196,10 +196,8 @@ fn a_literal_address_is_its_own_answer() {
     assert_eq!(asked, [SocketAddr::from((Ipv4Addr::LOCALHOST, 80))]);
 }
 
-/// Not built in the kernel, pinned (plan 09-12, plan 09-13's record):
-/// there is no non-blocking mode (no mode and no poll), no timeout, no
-/// peek — each is refused `Unsupported`, with the reason in the message,
-/// never accepted and never ignored.
+/// Unsupported socket options must fail explicitly rather than silently
+/// leaving a blocking socket in place.
 #[test]
 fn not_built_the_options_the_kernel_has_no_verb_for_are_refused_unsupported() {
     let at = echoing(TcpListener::bind("127.0.0.1:0").unwrap());
@@ -213,9 +211,7 @@ fn not_built_the_options_the_kernel_has_no_verb_for_are_refused_unsupported() {
     assert_eq!(stream.read_timeout().unwrap(), None);
 }
 
-/// Not built in the kernel, pinned (plan 09-12, plan 09-13's record): no
-/// name is resolved — the kernel has no resolver — and `(hostname, port)`
-/// is refused `Unsupported`.
+/// The backend accepts numeric addresses but has no hostname resolver.
 #[test]
 fn not_built_no_name_is_resolved_and_a_hostname_is_refused_unsupported() {
     let err = ("localhost", 80u16).to_socket_addrs().expect_err("a hostname was resolved");

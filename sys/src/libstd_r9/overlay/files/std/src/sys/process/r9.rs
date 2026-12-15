@@ -1,5 +1,4 @@
-//! `std::sys::process` for r9: a child is a fork and an exec (plan 09-11,
-//! STD-05).
+//! `std::sys::process` for r9: a child is a fork and an exec.
 //!
 //! # How a child is made
 //!
@@ -46,7 +45,7 @@
 //!
 //! # What a status is
 //!
-//! A Rust process spells its code in its exit message (Phase 9's D-06): the
+//! A Rust process spells its code in its exit message: the
 //! message is the status — empty the code 0, its decimal the code, and
 //! anything else a message that is no code (`waitmsg`).  The status is
 //! `Copy` as `std::process::ExitStatus` is, so a message that is no code
@@ -68,14 +67,9 @@
 //! as its exit message.  Nothing makes a child proof against catching the
 //! note, as nothing does on Plan 9.
 //!
-//! One window was the kernel's, and the kernel closed it (plan 09-11's
-//! kernel half): the exec's close-on-exec sweep is what ends the spawn,
-//! and the exec used to reset its note machinery after that sweep
-//! (`x86_64/src/exec.rs`: `exec_replace` — the donor's `sysexec` clears
-//! the queue too), so a kill posted at once was dropped with the old
-//! image's notes — 23 of 40 measured.  The reset now stands before the
-//! sweep, on both architectures, and `proctest`'s `kill-at-once` check
-//! posts twenty kills at once, each the child's end.
+//! The kernel resets notes before the close-on-exec sweep on both
+//! architectures. Closing the spawn pipe releases the parent, so a later
+//! reset could discard a kill posted as soon as `spawn` returns.
 
 #![forbid(unsafe_code)]
 
@@ -308,7 +302,7 @@ impl Command {
         ))
     }
 
-    /// `exec(2)` in this process (plan 11-01, D-03): the program and its
+    /// `exec(2)` in this process: the program and its
     /// arguments replace this image, and the call returns only on failure,
     /// with the kernel's reason.
     ///
@@ -910,7 +904,7 @@ impl fmt::Debug for Command {
 }
 
 /// How a child ended: the code its exit message spells, or the message
-/// itself where it spells none (Phase 9's D-06, `waitmsg`).
+/// itself where it spells none (see `waitmsg`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExitStatus {
     code: Option<i32>,

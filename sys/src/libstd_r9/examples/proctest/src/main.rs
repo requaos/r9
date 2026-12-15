@@ -1,5 +1,4 @@
-//! `proctest` — `std::process`, `std::env`, pipes and stdio (plan 09-11,
-//! STD-05), the std gate's process leg.
+//! `proctest` checks `std::process`, `std::env`, pipes and stdio.
 //!
 //! Every check is a step in one sequence and names itself:
 //! `proctest: ok <name>`.  The first failure ends the program —
@@ -9,7 +8,7 @@
 //! The program is its own child: run as `proctest --child <mode> …` it
 //! does one mode's work and exits with that mode's code, and the parent
 //! spawns it by the name it was exec'd under.  A Rust process spells its
-//! code in its exit message (D-06): the parent reads 7 back where the
+//! code in its exit message: the parent reads 7 back where the
 //! child said 7.
 //!
 //! What is checked:
@@ -30,8 +29,7 @@
 //!     answered again, and a child that went by itself is nothing to
 //!     kill;
 //!   * a kill posted at once after the spawn is the child's end every
-//!     time (the kernel half of this plan: the exec's note reset before
-//!     its close-on-exec sweep);
+//!     time (exec resets notes before its close-on-exec sweep);
 //!   * a child born with descriptors 0, 1 and 2 alone spawns a child of
 //!     its own: what the grandchild wrote comes up through it, and the
 //!     code two forks down is its own;
@@ -474,12 +472,8 @@ fn try_wait_and_kill() -> R {
     Ok(())
 }
 
-/// A kill posted at once after the spawn ends the child — the kernel
-/// half of plan 09-11: the exec resets its note machinery before its
-/// close-on-exec sweep, so the note is not dropped with the old image's
-/// (after the sweep, 23 of 40 posted at once were).  The child never
-/// gets to sleep its length: twenty kills, each the child's end within
-/// the kill's budget.
+/// Exec must reset notes before closing the spawn pipe. Once the parent
+/// sees EOF it can post a kill, which must survive the image change.
 fn kill_at_once() -> R {
     const ROUNDS: u32 = 20;
     let mut longest = Duration::ZERO;

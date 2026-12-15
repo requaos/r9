@@ -1,5 +1,4 @@
-//! Authentication protocols implemented by `factotum` in plan 06-01:
-//! `p9any`, `p9sk1`, and `pass`.
+//! `factotum` authentication protocols and mesh RPCs.
 
 pub mod mesh_beacon;
 pub mod noise_ik;

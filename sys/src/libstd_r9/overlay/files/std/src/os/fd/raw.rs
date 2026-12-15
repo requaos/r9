@@ -1,15 +1,7 @@
-//! Raw Plan 9 file descriptors: r9's copy of upstream's `os/fd/raw.rs`
-//! (plan 09-19) — the three traits as upstream has them, and r9's impls
-//! beneath them.
+//! Raw Plan 9 file descriptors: upstream's three traits and their r9 implementations.
 //!
-//! This file declares `unsafe fn`s — upstream's signatures, whose `#
-//! Safety` sections are what they ask of the caller — and holds no
-//! operation: it stands under one of the overlay's signature directories
-//! (Phase 9's D-22).  It cannot say `#![forbid(unsafe_code)]`, which
-//! rejects a signature's declaration as well; it says
-//! `#![deny(unsafe_op_in_unsafe_fn)]`, by which rustc fails the build on an
-//! operation in a signature's body, and `xtask`'s `overlay_lints` fails on
-//! any other `unsafe` construct there.
+//! Upstream's `unsafe fn` signatures express caller obligations. The
+//! overlay permits those declarations but no unsafe operations here.
 //! A descriptor is adopted or borrowed in the overlay's other files through
 //! the floor (`sys::rt`); here, where `OwnedFd` is defined, an unsafe
 //! signature's own body builds its value from the fields.

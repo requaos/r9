@@ -230,6 +230,7 @@ fn parse_pax(
         let length: usize =
             std::str::from_utf8(&body[at..at + space]).map_err(|_| "tar: bad pax length")?
                 .parse().map_err(|_| "tar: bad pax length")?;
+        // A PAX record's length includes the decimal length itself and the separating space.
         if length <= space || at.checked_add(length).map_or(true, |end| end > body.len()) {
             return Err("tar: bad pax length".into());
         }

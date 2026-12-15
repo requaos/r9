@@ -1,4 +1,4 @@
-//! `factotum` — Plan 9 authentication agent for r9 (`USER-05`, plan 06-01):
+//! `factotum` — Plan 9 authentication agent for r9:
 //! the thin r9 shell over `factotum`'s `#![forbid(unsafe_code)]` core.
 //!
 //! Parses Plan 9 flags (`-DSdknpu -a authaddr -m mtpt -s service`), opens

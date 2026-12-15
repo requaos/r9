@@ -33,9 +33,8 @@
 //! blank before the first count cut, as the C's `line + 1`), and a
 //! `total` line when there are several.  A file that cannot be opened is
 //! said as the C says it, `<name>: <error>`, and the rest are counted.
-//! Where the C exits with a message (`usage`, `can't open`), the exit is
-//! a Rust program's on r9: the code, spelled in the message (Phase 9's
-//! D-06).
+//! Where the C exits with a message (`usage`, `can't open`), the Rust
+//! program spells its numeric exit code in the message.
 
 use std::fmt;
 use std::io::{self, BufRead, Read, Write};

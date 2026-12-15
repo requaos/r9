@@ -1,5 +1,4 @@
-//! `factotumtest` — leg 4l of the std gate (`USER-05`, plan 06-01): exercises
-//! the Rust `/bin/factotum` live on the r9 kernel.
+//! `factotumtest` exercises `/bin/factotum` on the r9 kernel.
 //!
 //! Twelve checks, each printing `factotumtest: ok <name>` and ending with
 //! `factotumtest: PASS 12 checks`:
@@ -541,7 +540,7 @@ fn run() -> R {
     Ok(())
 }
 
-/// `TEST_MMU_RFNOLEGACY`'s in-guest half (plan 06-07): bit 18 is live,
+/// `TEST_MMU_RFNOLEGACY`'s in-guest half: bit 18 is live,
 /// idempotent, and inherited across a plain rfork.  The refusal half
 /// (an untrusted chan is refused at walk/open/bind) is pinned on the host
 /// where a gateway chan can be built.

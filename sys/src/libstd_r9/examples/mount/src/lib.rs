@@ -25,7 +25,7 @@
 //!   the tool reports the kernel's own auth-descriptor refusal, the one
 //!   recorded in [`AUTH_REFUSAL`] — with the status `mount`, or `-q`'s
 //!   silence.  `-k`'s value is held for that call and never printed,
-//!   logged or otherwise used (CONTEXT D-08's dated note).
+//!   logged or otherwise used.
 //!
 //! The names and the spec are bytes (`OsStr`): a command line that is
 //! not UTF-8 reaches the kernel unchanged and is said back as it came.
@@ -39,8 +39,7 @@ use r9_cmdlib::OsArgParser;
 /// on the error stream before `exits("usage")`.
 pub const USAGE: &str = "usage: mount [-a|-b] [-cnq] [-k keypattern] /srv/service dir [spec]\n";
 
-/// The kernel's own auth-descriptor refusal, which the no-auth-less path
-/// reports in place of a `fauth(2)` r9 does not have (D-08's dated note).
+/// Without `-n`, report the kernel's auth-fd refusal in place of `fauth(2)`.
 pub const AUTH_REFUSAL: &str = "mount: auth fd unsupported this era (D-02)\n";
 
 /// The mount flags of the command line, before the kernel's `MountFlags`:
@@ -136,8 +135,7 @@ pub fn run<S: Sys, E: Write>(args: &[OsString], sys: &mut S, err: &mut E) -> Sta
     let mut flags = Flags::default();
     let mut quiet = false;
     let mut noauth = false;
-    // The donor's `keyspec`: held for the authentication call and never
-    // printed (D-08's dated note).
+    // Never include the key specification in diagnostics.
     let mut keyspec: Option<&[u8]> = None;
     let mut parser = OsArgParser::new(args);
     while let Some(letter) = parser.next_flag() {
@@ -175,7 +173,7 @@ pub fn run<S: Sys, E: Write>(args: &[OsString], sys: &mut S, err: &mut E) -> Sta
         }
     };
     if !noauth {
-        // The donor's `fauth(2)` has no r9 syscall this era: the kernel's
+        // The donor's `fauth(2)` has no r9 syscall: the kernel's
         // own refusal is the recorded answer, and the key stays unused.
         let _ = keyspec;
         sys.close(opened);

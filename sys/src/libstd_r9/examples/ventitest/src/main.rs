@@ -1,10 +1,9 @@
-//! `ventitest` — plan 13-08's live legs (STOR-09, STOR-11, STOR-12): the
-//! Venti/Fossil engine over `#S`, the storage device, on a guest with a disk.
+//! `ventitest` exercises Venti and Fossil over `#S` on a guest with a disk.
 //!
 //! `SdDevice` is the whole device seam: the store's `BlockDevice` over
 //! `#S/sdF0/data` (the devsd tree's data file), seek/read/write, its size
 //! from the file's end, `flush` a no-op because `#S` is write-through
-//! (13-01's D-03) and `trim` `Unsupported` (no DISCARD was negotiated).
+//! and `trim` `Unsupported` (no DISCARD was negotiated).
 //!
 //! The legs, each formatting its own store on the same device:
 //!
@@ -24,8 +23,7 @@
 //! <why>`; a leg ends `ventitest: PASS <leg>` only when every check is
 //! green, and prints its own `ventitest: elapsed <leg> <ms>` before it.
 //! `VENTITEST_DEVICE`, when set, names the device file instead of
-//! `#S/sdF0/data`: the host's runs of the same legs in 13-08's RED log
-//! use it, and the gate never sets it.
+//! `#S/sdF0/data` for host runs.
 
 use std::fmt::Display;
 use std::fs::{File, OpenOptions};
@@ -49,7 +47,7 @@ const KIB: u64 = 1 << 10;
 /// The device the gate presents: the first unit's data file.
 const DEVICE: &str = "#S/sdF0/data";
 
-/// STOR-09's file: a sparse file whose last terabyte carries an extent.
+/// A sparse file whose last terabyte carries an extent.
 const SCALE_SIZE: u64 = TIB + 4 * GIB + MIB;
 
 /// The 8 × 64 KiB written extents: a run each at the file's start, past
@@ -105,7 +103,7 @@ impl BlockDevice for SdDevice {
     }
 
     fn flush(&mut self) -> Result<(), DevError> {
-        // `#S` is write-through when the device offers CONFIG_WCE (D-03),
+        // `#S` is write-through when the device offers CONFIG_WCE,
         // so a completed write is durable without a flush.
         Ok(())
     }

@@ -782,7 +782,6 @@ mod tests {
             Msg::Rattach { .. }
         ));
 
-        // Read /dev/winname.
         assert!(matches!(
             rpc(Msg::Twalk { tag: 2, fid: 1, newfid: 2, wname: vec![b"winname".to_vec()] }),
             Msg::Rwalk { .. }
@@ -793,7 +792,7 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
 
-        // Open /dev/mouse -> GuiChanged(true), push event, read 49 bytes, clunk -> GuiChanged(false).
+        // The lifetime of the open mouse fid controls GUI mode.
         assert!(matches!(
             rpc(Msg::Twalk { tag: 5, fid: 1, newfid: 3, wname: vec![b"mouse".to_vec()] }),
             Msg::Rwalk { .. }

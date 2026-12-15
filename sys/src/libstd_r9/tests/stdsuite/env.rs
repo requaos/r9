@@ -1,4 +1,4 @@
-//! `std::env`: the environment is `/env` (plan 09-11) — a variable is a
+//! `std::env`: the environment is `/env` — a variable is a
 //! file — and the working directory is the process's own.  What r9 does
 //! not build of the module is pinned here, each with its reason.
 
@@ -75,24 +75,19 @@ fn args_begin_with_the_program_as_the_exec_spelled_it() {
     println!("this process's arguments: {args:?}");
 }
 
-/// What is not built, pinned (plan 09-13's record): no home is found —
-/// there is no `home` nor `user` convention built — and `home_dir`
-/// answers `None`.
+/// `home_dir` does not infer a path from `home` or `user`.
 #[test]
 fn not_built_home_dir_is_none() {
     assert_eq!(env::home_dir(), None);
 }
 
-/// What is not built, pinned (plan 09-13's record): there is no path
-/// variable to split, and `split_paths` says so by its panic.
+/// The backend has no search-path separator convention.
 #[test]
 #[should_panic(expected = "unsupported")]
 fn not_built_split_paths_panics_unsupported() {
     let _ = env::split_paths("/bin:/usr/bin");
 }
 
-/// What is not built, pinned (plan 09-13's record): `join_paths` answers
-/// `Err`, its reason in the error's message.
 #[test]
 fn not_built_join_paths_answers_err() {
     let err = env::join_paths(["/bin", "/usr/bin"]).expect_err("join_paths is not built");

@@ -15,7 +15,7 @@
 //!   unless `-n`;
 //! * the line is one byte buffer written with `write_all` and flushed once,
 //!   so `echo -n` survives the exit: r9's stdout is a line buffer and the
-//!   runtime's cleanup is empty (Phase 11's Pitfall 1);
+//!   runtime's cleanup is empty;
 //! * a write or flush failure is returned to the shell, which says
 //!   `echo: write error: ERRSTR` and exits with the status `write error`
 //!   (the donor's `%r` and `exits("write error")`);

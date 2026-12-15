@@ -1,7 +1,4 @@
-//! `std::fs` for r9 (plan 09-07, STD-02): Plan 9 files through the closed
-//! syscall list, directly — `open`, `create`, `pread`, `pwrite`, `seek`,
-//! `stat`, `fstat`, `remove`, `dup`, `fd2path` — with no POSIX layer
-//! between (IG-L01).  What the kernel gives is what this file uses:
+//! `std::fs` for r9 uses Plan 9 file syscalls directly, without a POSIX layer:
 //!
 //!   * a descriptor's I/O is `pread(2)` and `pwrite(2)` at an offset, -1
 //!     meaning the descriptor's own offset, advanced by the call;
@@ -80,8 +77,7 @@ const DIR_READ: usize = 8 * 1024;
 /// directory.  DMAPPEND and DMEXCL — a file that is append-only, or open
 /// by one at a time — are a file server's, kept whole in the permission
 /// word and named by its `Debug`; no `OpenOptions` here can ask for them,
-/// the kernel defining neither as an open's bit or a create's (plan
-/// 09-07's recorded limit).  DMWRITE is what `readonly()` reads.
+/// since neither is an open or create flag. `readonly()` tests DMWRITE.
 const DMDIR: u32 = raw::DMDIR as u32;
 const DMAPPEND: u32 = 0x4000_0000;
 const DMEXCL: u32 = 0x2000_0000;
@@ -524,7 +520,7 @@ pub struct OpenOptions {
     perm: u32,
     /// `open(2)`'s bits beyond the access mode, as
     /// `std::os::r9::fs::OpenOptionsExt` sets them: `OCEXEC` and
-    /// `ORCLOSE` (plan 09-19).
+    /// `ORCLOSE`.
     extra: usize,
 }
 
@@ -814,7 +810,7 @@ impl Drop for File {
     }
 }
 
-// The descriptor as `std::os::fd` has it (plan 09-19).  A `File` keeps its
+// The descriptor as `std::os::fd` has it.  A `File` keeps its
 // descriptor as a number and closes it itself; the floor is what adopts the
 // number into an `OwnedFd` and what lends it as a `BorrowedFd`.
 impl AsFd for File {
@@ -860,10 +856,8 @@ impl DirBuilder {
         DirBuilder {}
     }
 
-    /// The directory is made by a `create(2)`, which opens it: the
-    /// descriptor is the call's alone to close.  Until plan 09-13's suite
-    /// it leaked, one a directory — a chain of them filled the table
-    /// (`create: no free fd`).
+    /// `create(2)` also opens the new directory. Close its descriptor here
+    /// so creating a deep tree cannot exhaust the descriptor table.
     pub fn mkdir(&self, p: &Path) -> io::Result<()> {
         named(p, &|name| {
             cvt(raw::create(name, raw::OREAD | raw::OEXCL, raw::DMDIR | 0o755)).map(|fd| {

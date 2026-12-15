@@ -1,4 +1,4 @@
-//! `authprobe` — the p9sk1 speaks-for client (the 18-05 leg-2 shape).
+//! `authprobe` — the p9sk1 speaks-for client.
 #![forbid(unsafe_code)]
 
 use std::fs::File;

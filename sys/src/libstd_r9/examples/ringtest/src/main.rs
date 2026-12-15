@@ -1,7 +1,5 @@
-//! `ringtest` — the live file-backed ring mapping (`DIST-08`, plan 06-11),
-//! a RAW program as `segshare` is.  It opens `#m/ring`, maps the same
-//! descriptor twice with `segattach_fd`, writes page 0 through one mapping
-//! and reads it through the other, then detaches both and closes the fd.
+//! `ringtest` maps one `#m/ring` descriptor twice with `segattach_fd` and
+//! checks that writes through one mapping are visible through the other.
 //!
 //! The gate requires its line:
 //!
@@ -166,9 +164,8 @@ extern "C" fn main(_argc: i32, _argv: *const *const u8) {
         let _ = raw::segdetach(a);
         let _ = raw::segdetach(b);
     }
-    // The per-connection ring: the kernel consumer polls the same pages.
-    // Mount id 1 is the shell's first mesh mount; a boot without one skips
-    // this leg.
+    // The kernel polls the same pages on the shell's first mesh mount.
+    // Skip this check on boots without a mesh mount.
     let live = if a_mesh_mount_exists() {
         raw::open(b"#m/1/ring\0", raw::ORDWR)
     } else {

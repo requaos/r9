@@ -8,7 +8,7 @@
 //! a [`Child`](crate::sys::Child) description — the host pins fork
 //! nothing and read what a fork would have done.  Functions, loops, `if`,
 //! `switch` and `~` run in this process over the one writable `Vars`
-//! store (11-09's trait; 11-11's `env.rs` implements it over `/env`), so
+//! store (`env.rs` implements it over `/env`), so
 //! a function's assignment and `cd` land in the shell, as `cpurc`'s
 //! `svc_waitpath`/`svc_waitport` rely on.
 //!
@@ -16,8 +16,8 @@
 //!
 //! The donor starts a pipe's right side in a thread of its own
 //! (`Xpipe`, `havefork.c:47-76`) and waits in the parent thread.  A Rust
-//! shell may not fork with a thread alive (D-04, Pitfall 14: a lock a
-//! vanished thread held is held by nobody in the child), so the right
+//! shell may not fork with another thread alive (the child could inherit
+//! a lock whose owner vanished), so the right
 //! side runs here, in the current process, between the fork of the left
 //! side and the wait for it: the same observable result — the right
 //! side's assignments and `cd` land in the shell — and no thread at any
@@ -152,28 +152,24 @@ impl Flags {
     }
 }
 
-/// A function pointer a builtin table installs (11-11): `None` when the
+/// A function pointer a builtin table installs: `None` when the
 /// command is not a builtin; otherwise the flow it produced (the eleven
 /// builtins are one table, `exec` and `wait` included).
 pub type BuiltinHook<S, V> = for<'a, 'b> fn(&'a mut Interp<'b, S, V>, &[Vec<u8>]) -> Option<Flow>;
 
-/// A function pointer the trap module installs (11-11): the donor's
+/// A function pointer the trap module installs: the donor's
 /// `dotrap`, run after each statement; `Stop` unwinds to the interactive
 /// loop (`Xreturn`).
 pub type DotrapHook<S, V> = for<'a, 'b> fn(&'a mut Interp<'b, S, V>) -> Flow;
 
-/// A function pointer `env.rs` installs (11-11): the donor's `Updenv`,
+/// A function pointer `env.rs` installs: the donor's `Updenv`,
 /// run before every exec and at exit.
 pub type UpdenvHook<S, V> = for<'a, 'b> fn(&'a mut S, &'a mut V);
 
-/// What the shell hands the interpreter beyond the process and the store:
-/// the modules 11-11 installs.
+/// Optional shell callbacks for the interpreter.
 pub struct Hooks<S: Sys, V: Vars> {
-    /// The builtin table (11-11).
     pub builtin: Option<BuiltinHook<S, V>>,
-    /// `dotrap` (11-11).
     pub dotrap: Option<DotrapHook<S, V>>,
-    /// `Updenv` (11-11).
     pub updenv: Option<UpdenvHook<S, V>>,
 }
 
@@ -221,7 +217,7 @@ pub struct State<V: Vars> {
     /// `getpid()` at startup; `Xexit` runs `sigexit` only here.
     pub mypid: u32,
     /// `eflagok`: `-e` is suppressed inside `eval` and `.` until they
-    /// set it (11-11).
+    /// set it.
     pub eflag_ok: bool,
     /// The redirection stack, in push order (`runq->redir`).
     frames: Vec<Redir>,
@@ -733,7 +729,7 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
     }
 
     /// The donor's order: a function, then `builtin`, then the table
-    /// (11-11's `exec` and `wait` included), then the exit-next
+    /// (including `exec` and `wait`), then the exit-next
     /// shortcut, then fork and wait.
     fn dispatch(&mut self, argv: &mut Vec<Vec<u8>>, exit_next: bool) -> Flow {
         if let Some(body) = self.state.vars.function(&argv[0]).cloned() {

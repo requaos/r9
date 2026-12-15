@@ -1,6 +1,5 @@
-//! The `std::sys::pal::os` items for r9 — and, since plan 09-13, the exit's
-//! first half: the family's threads end with the program, and where the
-//! kernel's note cannot end one, the program's descriptors go anyway.
+//! `std::sys::pal::os` for r9. Exit ends the family's threads and releases
+//! shared descriptors even when a thread cannot be interrupted.
 
 #![forbid(unsafe_code)]
 
@@ -81,9 +80,9 @@ pub fn home_dir() -> Option<PathBuf> {
 /// `exit(code)`.  A Plan 9 process exits with a message, not a number, so
 /// a Rust process spells its code in the message: 0 is the empty message,
 /// any other code its decimal — what `rc` shows as `$status`, and what a
-/// Rust parent reads back from `await(2)` (Phase 9's D-06).
+/// Rust parent reads back from `await(2)`.
 ///
-/// The family's threads end with it first (plan 09-13): [`end`].  A thread
+/// [`end`] first stops the family's threads. A thread
 /// the kernel's note cannot end is left, and the program's descriptors are
 /// closed anyway: [`release`].
 pub fn exit(code: i32) -> ! {
@@ -112,12 +111,9 @@ pub fn exit(code: i32) -> ! {
     raw::exits(&buf[i..])
 }
 
-/// `exits(2)` with the caller's message as the process's status (plan
-/// 11-01): `exit`'s first half — the family's threads end, the program's
-/// descriptors close — and then the message, with no code spelled into it.
-/// What a tool whose status is its own words (the donor's `exits`) calls;
-/// it flushes no std buffer, and cannot: `cleanup()` is empty and the
-/// streams are line-buffered, so the caller flushes first.
+/// Run exit cleanup, then pass the caller's status directly to `exits(2)`
+/// without encoding a numeric code. The caller must flush line-buffered
+/// streams first: `cleanup()` is empty.
 pub fn exit_with_message(message: &[u8]) -> ! {
     if end() {
         release();
@@ -125,8 +121,7 @@ pub fn exit_with_message(message: &[u8]) -> ! {
     raw::exits(message)
 }
 
-// The exit's first half (plan 09-13, STD-07): the family's threads.  The
-// pids are `family`'s; what is asked of the kernel about one is here.
+// `family` tracks pids; this module handles the kernel calls to end them.
 
 /// How long the exit waits for a killed thread to be gone.  A thread that
 /// takes a `kill` ends at its next return to user space or its next wake —
@@ -134,8 +129,7 @@ pub fn exit_with_message(message: &[u8]) -> ! {
 /// wait the kernel's note does not end: a park, `rendezvous(2)` (the donor's
 /// `postnote` pulls the sleeper out; the kernel looks for no note there).
 /// It is left, and the exit goes on.  A child waiter of a live child is not
-/// one: `await(2)` ends "interrupted" on a note since the plan's kernel
-/// fix, and the `kill` is delivered at that return.
+/// one: a note interrupts `await(2)` and the `kill` is delivered on return.
 const END_LIMIT: Duration = Duration::from_millis(250);
 
 /// The kernel's descriptor table, as `sys::process::r9` closes at an exec
@@ -241,7 +235,7 @@ pub(super) fn thread_live(pid: u32) -> bool {
     n > 0
 }
 
-/// `waitstop` on the process `pid` (proc(3); plan 09-13's kernel half): the
+/// `waitstop` on the process `pid` (proc(3)): the
 /// write returns when that process has exited, however it exited — a
 /// thread's join is made of it.  A note that ends the wait early is no
 /// refusal: the kernel answers `interrupted`, as it does a pipe's read a
@@ -307,8 +301,7 @@ pub fn getpid() -> u32 {
     text.trim().parse().unwrap_or(0)
 }
 
-/// The page size: 4 KiB on r9's kernel today (a thread's stack and its
-/// guard are made of them, plan 09-08).
+/// Base page size for thread stacks and guard pages.
 pub fn page_size() -> usize {
     4096
 }

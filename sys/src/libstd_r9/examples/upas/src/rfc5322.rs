@@ -39,7 +39,7 @@ pub struct Address {
 }
 
 impl Address {
-    /// The address, or the display name when it has no `@`.
+    /// The address without the display name.
     pub fn display(&self) -> &str {
         &self.address
     }

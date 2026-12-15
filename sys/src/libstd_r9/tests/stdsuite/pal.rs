@@ -4,7 +4,7 @@
 //! `#p/<pid>/ctl`'s `waitstop` (proc(3), the donor's `procstopwait`): the
 //! write returns when the process it names has stopped or has exited.  r9
 //! has no stop, so it is "until exit", however the process exited — and a
-//! thread's join is made of it (plan 09-13).  These tests are the verb's
+//! thread's join is made of it.  These tests are the verb's
 //! own; the join's are in `thread`.
 
 use std::fs::OpenOptions;

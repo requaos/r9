@@ -1,4 +1,4 @@
-//! Pure core of r9's Rust `factotum` (Phase 6, plan 06-01, `USER-05`).
+//! Core of r9's `factotum` authentication agent.
 //!
 //! Ordinary portable `std` with no `unsafe` (`#![forbid(unsafe_code)]`) and
 //! no external crates.io dependencies — only the sibling userland crates

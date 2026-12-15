@@ -1,5 +1,4 @@
-//! `fstest` — `std::fs`, `std::io` and paths over Plan 9 files (plan
-//! 09-07, STD-02), the std gate's filesystem leg.
+//! `fstest` checks `std::fs`, `std::io` and paths over Plan 9 files.
 //!
 //! Every check is a step in one sequence and names itself:
 //! `fstest: ok <name>`.  The first failure ends the program —
@@ -32,8 +31,7 @@
 //!   * `std::io`: the standard streams, locked and unlocked, are the
 //!     console (`IsTerminal`) and a file is not; vectored reads and
 //!     writes through `IoSlice`s — one buffer a call, as the trait allows.
-//!   * paths, and two findings of this plan for the kernel, pinned as the
-//!     kernel has them: `..` through a mount point is the file server's
+//!   * paths: `..` through a mount point is the file server's
 //!     (`/tmp/..` is ramfs's root, not `/`), so a `..` is resolved only
 //!     where the resolved name opens the same file; and a name walked from
 //!     a device root loses the device (`#c/pid` is `/pid`).  The working
@@ -354,12 +352,8 @@ fn create_over_dir() -> R {
     )
 }
 
-/// A directory that is not empty stays: the file server refuses.  The
-/// kernel's mount device answers the program with its own words — the
-/// server's reach the console alone (`devmnt: server error: directory not
-/// empty`), so no kind can be read off them here.  A finding of this plan
-/// for the kernel: Plan 9's mount device hands the program the server's
-/// string; when r9's does too, the kind here is `DirectoryNotEmpty`.
+/// Check that a nonempty directory survives the refused removal, regardless
+/// of how the mount device translates the server error.
 fn remove_not_empty() -> R {
     go(fs::create_dir(FULL))?;
     go(fs::write(format!("{FULL}/x"), b"x"))?;
@@ -506,9 +500,7 @@ fn canonicalize() -> R {
 }
 
 /// The kernel keeps no device name in a name it walked from one: `#c/pid`
-/// is `/pid` to `fd2path(2)`, a name that does not walk again.  A finding
-/// of this plan for the kernel, pinned as the kernel has it — so that its
-/// change is seen here first.
+/// is `/pid` to `fd2path(2)`, a name that does not walk again.
 fn device_rooted_name() -> R {
     let path = go(fs::canonicalize("#c/pid"))?;
     println!("fstest: #c/pid canonicalizes to {}", path.display());

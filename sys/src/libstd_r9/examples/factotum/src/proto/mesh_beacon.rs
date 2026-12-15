@@ -1,5 +1,5 @@
 //! `proto=mesh_beacon_sign` / `proto=mesh_beacon_verify` — the signed
-//! `MeshBeaconV1` RPC seam (plan 06-12, DIST-09 prereq).
+//! `MeshBeaconV1` RPCs.
 //!
 //! `mesh_beacon_sign dom=<d>`: the client writes one 144-byte To-Be-Signed
 //! body and reads `done <64-byte Ed25519 signature>` under

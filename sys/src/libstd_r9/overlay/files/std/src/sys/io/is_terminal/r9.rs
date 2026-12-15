@@ -2,7 +2,7 @@
 //! console when `fd2path(2)` names it so.
 //!
 //! std gives the trait to nine types — `fs::File`, the three standard
-//! streams and their locks, and (plan 09-19) `std::os::fd`'s `OwnedFd` and
+//! streams and their locks, and `std::os::fd`'s `OwnedFd` and
 //! `BorrowedFd` — and hands each to this function as it is.  Each of the
 //! nine names its descriptor through `Console`, this backend's own trait,
 //! and the two fd types name theirs as every other type does.
@@ -16,12 +16,8 @@ use crate::sys::AsInner;
 use crate::sys::fs as sys_fs;
 use crate::sys::pal::fd2path;
 
-/// The console's names, as the kernel gives them: `/dev/cons` after the
-/// bind — the standard streams' (measured, plan 09-07) — and `/cons`,
-/// which is what `fd2path(2)` says of a descriptor walked from the device
-/// itself (`#c/cons`: the kernel keeps no device name in such a name, a
-/// finding for the kernel).  `#c/cons` is the name the kernel would give
-/// once it keeps the device.
+/// Accept the bound path, the device path and `/cons`: `fd2path(2)` can
+/// omit the `#c` prefix after a walk from the device root.
 const CONSOLE: [&[u8]; 3] = [b"/dev/cons", b"#c/cons", b"/cons"];
 
 pub fn is_terminal<T: Console + ?Sized>(handle: &T) -> bool {
