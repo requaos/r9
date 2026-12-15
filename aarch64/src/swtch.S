@@ -7,21 +7,15 @@
 // to.x30.  Symmetric: a Context saved here resumes correctly as a later
 // `to`.
 //
-// The retired sequence below was never called on aarch64 and could not
-// round-trip: it pushed x19..x30 in the SAME order it popped them (a
-// descending stack then maps every register to a different slot on
-// resume), stored a mid-sequence sp (not the Context base) into *from,
-// discarded the saved sp on resume, and sourced SPSR_EL1/ELR_EL1 from
-// stack garbage via a trailing eret.  Only kernel-context (blocked
-// mid-syscall) switches ride this path — EL0 entry/exit NEVER does
-// (trap_return's tail is the only EL0 entry).
+// Switch kernel contexts only. Restore each register from its matching slot
+// and resume at the saved LR. Returning to EL0 requires the separate trap
+// frame and eret path in trap.S.
 
 .section .text
 
 .globl swtch
 swtch:
-	// (1) Save into *from (x0): Context field order x19..x28, x29, x30,
-	//     sp, spsr (offsets 0..104).
+	// Save x19..x30 at offsets 0..88 and SP at 96. Leave SPSR untouched.
 	mov	x9, sp
 	stp	x19, x20, [x0, #16 * 0]
 	stp	x21, x22, [x0, #16 * 1]

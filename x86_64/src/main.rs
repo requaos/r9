@@ -22,16 +22,8 @@ mod sharedseg;
 mod trap;
 mod uart16550;
 
-// exec substrate (14-03): usermem is the validated user-access surface
-// (the ONLY path a user VA may cross into kernel code through), exec the
-// amd64 a.out loader (parse/validate, segment math, the Ureg seed).
-// Process machinery (14-04): proc is the per-process CR3/TSS-rsp0
-// substrate (Proc, the round-robin scheduler, rfork/await, notes) and
-// swtch its kernel-context switch.  Compiled into every build config
-// but call-site-free until the syscall wiring (14-04 Task 2/3) and the
-// exec bootstrap (14-05) — the module-level dead-code allowance mirrors
-// aarch64's `mod exec`/`mod proc` precedent (non-exec configs compile
-// the machinery without calling it).
+// Non-exec profiles compile the loader and process machinery without
+// entering user mode.
 #[allow(dead_code)]
 mod exec;
 mod aead_fault;
@@ -89,17 +81,8 @@ pub struct Mb2InfoStash([u8; MB2_STASH_SIZE]);
 #[unsafe(no_mangle)]
 pub static mut mb2info: Mb2InfoStash = Mb2InfoStash([0; MB2_STASH_SIZE]);
 
-/// The boot-module stash's size — l.S's MODSTASHMAX must match this.
-/// Headroom over the composed bootfs images this era (the 14-05 leg-1
-/// bake was ~36 KB; the Phase-15 tier payloads grew it into the MBs;
-/// the 15-08 DESK-03 font payload puts the services bake at ~26.5 MB —
-/// the 8 MiB-era cap clamped that module and panicked the stash-length
-/// reconciliation, so the era moves to 64 MiB, the same 8x step the
-/// kernel heap took when the services venue outgrew its arena).  The
-/// stash is .bss (NOBITS): no file weight, the loader zeroes it, and
-/// the `end` symbol covers it so the page allocator never reuses it —
-/// the cost is 64 MiB of allocatable RAM on every venue (all x64
-/// configs boot -m 1024M or larger).
+/// Keep this size in sync with l.S's MODSTASHMAX. The boot image stash
+/// occupies reserved .bss below `end`: it consumes RAM, not file space.
 const MOD_STASH_SIZE: usize = 64 * 1024 * 1024;
 
 /// The boot-module stash (D-03, the 13-02 stash discipline extended to
@@ -161,14 +144,8 @@ fn kernel_phys_end() -> u64 {
 
 #[cfg_attr(not(test), unsafe(no_mangle))]
 pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
-    // Machine substrate: fill and load the Mach's GDT/IDT/TSS so an
-    // early exception prints via trap() instead of triple-faulting
-    // silently — the fill moved here from node0 (whose l.S-called
-    // init0 built page tables and filled separate pages aliased at the
-    // Mach's descriptor addresses; retired with the old generation).
-    // Interrupts stay masked: the mb2 i386 entry contract guarantees
-    // EFLAGS.IF=0 and l.S never raises it — sti arrives with the timer
-    // in 13-03, after the handlers exist (the Phase-3 ordering rule).
+    // Install the Mach's GDT, IDT and TSS before arming interrupt sources.
+    // Multiboot enters with IF clear; l.S leaves it clear.
     // SAFETY: runs once on the boot CPU at CPL 0 with interrupts masked
     // (the mb2 contract above); `mach` is the exclusively borrowed,
     // l.S-initialized Mach, so Mach::init's unsafe-fn contract (the
@@ -186,7 +163,7 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
         arm_syscall_entry(&mach);
     }
 
-    // SMP-02 (D-25): the BSP's Mach identity (CPU 0) and the x86_64
+    // The BSP's Mach identity (CPU 0) and the x86_64
     // SmpArch hooks registered with port::smp BEFORE any trap can fire
     // with locks held — from this point the IrqSpinLock IRQ
     // mask/restore, the lock-rank assertions and the watchdog run on
@@ -270,28 +247,12 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
     // The demand pager's per-fault trace, only when asked for.
     proc::fault::set_trace(boot_token(facts.cmdline(), b"faulttrace"));
 
-    // MEM-18 (D-20): the BSP's FP save-format selection — CPUID-gated
-    // CR4.OSXSAVE + XCR0 = 0x7 (x87|SSE|AVX; AVX-512 off) where XSAVE+AVX
-    // report, the untouched FXSAVE fallback on qemu64, and the ONE
-    // deterministic boot line (`fpu: format=... avx2=...`).  Runs BEFORE
-    // start_aps (each AP's fpu::init_ap applies the published format)
-    // and BEFORE fpu::selftest (the selftest exercises the live format),
-    // in every config — kernel-only, exec and churn boots alike.
+    // Select the FP save format before self-test and AP startup. Each AP applies
+    // the BSP's XSAVE/XCR0 selection, with FXSAVE as the fallback.
     fpu::init_bsp();
 
-    // devcons's random-device hooks (D-05, AUTH-02, 18-01): the x86_64
-    // entropy gather — CPUID-gated RDSEED/RDRAND with the two-sample
-    // TSC fold fallback.  The aarch64 main.rs registration re-keyed:
-    // there is no DTB on x86_64 and before 18-01 no hooks registered
-    // at all (devcons's deterministic-seed era).  Registered
-    // unconditionally — the functions branch on CPUID internally —
-    // ahead of every consumer (the ether bind's smoltcp seed below and
-    // the first exec both draw through the hooks; the first read's
-    // `devcons: random seeded` once-marker stays the port side's).
-    // The armed source publishes ONCE per boot here, at registration,
-    // in the boot-facts family — D-07's gate vocabulary (RDSEED-armed
-    // boots print the rdrand-family label; the two-way distinction is
-    // RDRAND-family vs jitter).
+    // Register entropy before network seeding and exec. The boot diagnostic
+    // groups both hardware instructions under the rdrand label.
     port::devcons::set_random_hooks(port::devcons::RandomHooks {
         rng_seed: entropy::rng_seed,
         jitter: entropy::jitter,
@@ -305,15 +266,9 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
         }
     }
 
-    // The IRQ-arming window (the Phase-3 ordering hazard applies
-    // verbatim on x86: no interrupt may be deliverable before its
-    // handler exists).  The IDT — stubs, gates, IST stacks — plus the
-    // GDT and TSS loaded at entry, so what remains here is arming the
-    // sources in order and unmasking LAST; the mb2 i386 entry contract
-    // guarantees EFLAGS.IF=0 at entry and nothing above raised it.
-    //
-    // LAPIC first: SVR software-enable + the D-04 LINT mask policy —
-    // every later arming step programs LVT entries through it.
+    // The IDT, GDT and TSS are live and IF remains clear. Enable the local APIC
+    // before programming the timer and unmask only after installing all
+    // handlers.
     platform::q35::lapic::init();
     // SMP-01/02: the BSP's LAPIC identity + online flag — readable now
     // that the LAPIC is live (x2APIC's MSR ID read needs the unit's
@@ -326,10 +281,9 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
     platform::q35::timer::init();
     // The clock: the RTC is read ONCE here — the TSC rate is known, and
     // no userland exists yet — and the epoch anchored to the counter
-    // (plan 09-04: nsec() and #c/bintime answer from it from here on).
+    // (nsec() and #c/bintime answer from it from here on).
     platform::q35::rtc::init();
-    // The console's clock (2026-12-06, port::console): from here an
-    // `iprint!` bounds its wait for its lock by the TSC.
+    // Use the calibrated TSC to bound interrupt-context console lock waits.
     port::console::set_clock(&CONSOLE_CLOCK);
 
     // The IOAPIC: MADT-driven (base + GSI base + the IntSrcOverride
@@ -355,7 +309,7 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
     #[cfg(dev_ether)]
     platform::pci::bind_virtio_net();
 
-    // The disks' bind (plan 13-01, STOR-14, cfg(dev_sd)): the same window
+    // The disks' bind (cfg(dev_sd)): the same window
     // and the same discipline — each disk's whole bring-up runs with IRQs
     // still masked, `#S`'s driver is published before any line can
     // interrupt, and each ioapic::enable lands before sti.  A machine
@@ -363,7 +317,7 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
     #[cfg(dev_sd)]
     platform::pci::bind_virtio_blk();
 
-    // The GPU bind (Phase 14, GFX-01/GFX-02, cfg(dev_gpu)): the same
+    // The GPU bind (cfg(dev_gpu)): the same
     // pre-sti window; the controlq asks for no interrupt, so there is no
     // vector to arm.
     #[cfg(dev_gpu)]
@@ -384,7 +338,7 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
         Err(msg) => println!("audio: boot check FAIL: {msg}"),
     }
 
-    // The VirtIO-console bind (Phase M.1, cfg(dev_vport)): the multiport
+    // The VirtIO-console bind (cfg(dev_vport)): the multiport
     // control queues and per-port data queues; the gate's #P/cc probe
     // follows, still in the pre-sti window (the queues poll).
     #[cfg(dev_vport)]
@@ -405,46 +359,21 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
         Err(msg) => println!("vm: boot check FAIL: {msg}"),
     }
 
-    // Unmask LAST (the Phase-3 hazard, x86 edition): sti happens here,
-    // once, after every handler the armed sources can fire exists in
-    // the dispatch.  Any earlier unmask would hit an empty dispatch
-    // table — a wedge, not a print.  EXCEPT under dev_exec: the exec
-    // bootstrap is a non-preemptible boot critical section (the
-    // aarch64 inflate-heisenbug discipline, 14-RESEARCH Pattern 4) —
-    // IF stays 0 through the whole bootstrap and the seeded frame's If
-    // flag unmasks interrupts AT the ring-3 handoff (the pending tick
-    // then delivers as a clean ring-3-origin IRQ on the proc's kstack,
-    // never an EL1h-style window mid-bootstrap).
+    // Publish all IRQ handlers and device state before starting APs or enabling
+    // interrupts. The idle profile starts APs here and then sets IF. Exec
+    // profiles keep IF clear until the ring-3 handoff.
     //
-    // SMP-01/SMP-07: the arming window's publish-once cells are all live
-    // (ACPI/MADT, LAPIC, IOAPIC, timer, CONS, the virtio bind's
-    // DISCOVERY/VIRTIO_VECTOR on dev_ether) — start the MADT-declared
-    // APs and prove the LAPIC 0xF0 shootdown path BEFORE the unmask, so
-    // an AP never observes a half-armed kernel (D-26's ordering); the
-    // BSP's poll is TSC-paced (no tick dependence).
-    // NOT under dev_exec: the exec bootstrap starts the APs at its own
-    // tail (exec_bootstrap, after pid 1 is claimed — the 05-22
-    // claim-then-start ordering).  A secondary already in sched_loop here
-    // would take the 0xF1 that exec_into's Ready enqueue sends to an
-    // idle cpu, pick pid 1 inside its Ready→Running window and run it on
-    // the same kstack the BSP is about to activate itself (observed live
-    // under KVM as the AP double-faulting right after that IPI), and the
-    // bootstrap tail's start would then INIT-reset an online AP and
-    // count it twice.  The composed gates get their `smp: cpu 1 online`
-    // from that tail call, before any userland runs.
+    // For exec, claim pid 1 before starting APs: a secondary can steal the Ready
+    // entry before the BSP marks it Running, putting both CPUs on the same
+    // kernel stack. Start APs exactly once to avoid sending INIT to an already
+    // online CPU.
     #[cfg(all(not(test), not(dev_exec)))]
     start_aps_and_self_check();
     #[cfg(not(dev_exec))]
     cpu::sti();
 
-    // The kernel-side ARP trigger (13-05 Task 3, X64-04 — the
-    // Open-Question-1 resolution: kernel-side ONLY this phase; the
-    // userspace dd-through-the-file-contract proof is Phase 14's XEXEC
-    // seam): posts the baked 60-byte frame, ping-pong xN + TX-bulk,
-    // reconciles the ifstats counters fail-closed, and prints the
-    // X64-NET-DONE marker the q35net gate asserts.  The seam stays
-    // runnable under its own cfg (13-05's regression shape); the
-    // exec profiles select exec instead.
+    // The non-exec network profile drives ARP and TX backpressure directly
+    // through the bound driver and checks its counters.
     #[cfg(all(dev_ether, not(dev_exec)))]
     platform::q35::netgate::run();
 
@@ -502,7 +431,7 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
         let _ = crate::pagealloc::deallocate_physpage(plain);
     }
 
-    // MEM-17: register the kernel-SIMD bracket, enable AVX2 only when the
+    // Register the kernel-SIMD bracket, enable AVX2 only when the
     // BSP's CPUID decision armed it (qemu64 stays on the scalar path), and
     // prove the scalar and AVX2 set kernels agree before any process exists.
     // A failure halts the boot by name.
@@ -661,7 +590,7 @@ fn start_aps_and_self_check() {
     fence(Ordering::Release);
     let started = smp::start_aps(madt, proc::boot_pml4_pa());
     if started > 0 {
-        // The boot-time TLB shootdown self-check (SMP-07): a full-range
+        // The boot-time TLB shootdown self-check: a full-range
         // shootdown proves CPU 1 takes vector 0xF0 and acks through the
         // port coordinator.
         port::smp::request_shootdown(None);
@@ -693,7 +622,7 @@ pub extern "C" fn ap_main(mach_va: usize, cpu_id: usize) -> ! {
     //    sent its single SIPI by now; it polls `online` below).
     mach.started.store(true, Ordering::Release);
 
-    // 1. The per-CPU GS base FIRST (SMP-02): every kernel Mach access on
+    // 1. The per-CPU GS base FIRST: every kernel Mach access on
     //    this CPU from here on reads `%gs:0` (dat::this_mach()).  FS = 0
     //    and KernelGSbase = 0 mirror the BSP's arm_syscall_entry (the
     //    user GS/FS bases are 0 on r9 — the closed syscall list).
@@ -727,7 +656,7 @@ pub extern "C" fn ap_main(mach_va: usize, cpu_id: usize) -> ! {
     // seg::GdtData).
     unsafe { arm_syscall_entry(mach) };
 
-    // 4. This CPU's FPU bring-up (MEM-18, D-20): apply the BSP's
+    // 4. This CPU's FPU bring-up: apply the BSP's
     //    published format — CR4.OSXSAVE + XCR0 = 0x7 identically to the
     //    BSP when XSAVE is selected (the trampoline armed only
     //    CR4.OSFXSR/OSXMMEXCPT at BSP parity), with this AP's own CPUID
@@ -757,12 +686,8 @@ pub extern "C" fn ap_main(mach_va: usize, cpu_id: usize) -> ! {
     proc::sched_loop();
 }
 
-/// The pid-1 entry path (the aarch64 BOOT_ENTRY selection, re-keyed to
-/// the x86_64 image layout): dev_bootchain configs (14-06's q35shell)
-/// exec the real Harvey boot(8) at /boot/boot — a multi-component
-/// devroot walk; every pre-existing exec profile keeps the staged
-/// marker at /amd64/init (D-08's leg 1: the first exec is a
-/// purpose-built static marker binary, D-09).
+/// Boot-chain profiles walk `/boot/boot` through devroot; other non-churn
+/// exec profiles start `/amd64/init`.
 #[cfg(all(dev_exec, dev_bootchain))]
 const BOOT_ENTRY: &[u8] = b"/boot/boot";
 #[cfg(all(dev_exec, not(dev_bootchain), not(dev_churn)))]
@@ -788,16 +713,8 @@ pub(crate) struct ExecPrologue {
     pub(crate) root_env: alloc::sync::Arc<port::mcslock::Lock<port::devenv::EnvGroup>>,
 }
 
-/// The shared first-exec prologue (14-05's body, split out 17-02 so
-/// the churn driver's bootstrap consumes the IDENTICAL steps and
-/// prints): the mb2 module stash reconciliation, the port-device hook
-/// registrations, the ROOT env seed, and the devroot mount with its
-/// root attach.  Runs entirely in the IF=0 boot window.
-/// The console's clock (`port::console`): what an `iprint!` bounds its
-/// wait for its lock by.  The TSC in microseconds at the rate the timer
-/// was armed with — the counter `#c/bintime` reads; `None` before the
-/// timer is armed and after an init that failed loudly, when the wait
-/// is one try.
+/// Bound interrupt-context console waits using the calibrated TSC. Until
+/// calibration is available, `iprint!` tries the lock only once.
 static CONSOLE_CLOCK: port::console::ConsoleClock = port::console::ConsoleClock(console_now_us);
 
 fn console_now_us() -> Option<u64> {
@@ -808,7 +725,7 @@ fn console_now_us() -> Option<u64> {
 
 /// One `#c/bintime` record — (nanoseconds since the epoch, ticks, Hz) —
 /// read the way a program reads it: the file walked, opened and read
-/// through the console device's own path (plan 09-04).
+/// through the console device's own path.
 #[cfg(dev_exec)]
 fn bintime_record() -> Option<(u64, u64, u64)> {
     let root = port::devcons::attach();
@@ -822,7 +739,7 @@ fn bintime_record() -> Option<(u64, u64, u64)> {
     })
 }
 
-/// The clock's proof through `#c/bintime`'s own read path (plan 09-04):
+/// The clock's proof through `#c/bintime`'s own read path:
 /// two records two milliseconds of TSC apart, said on the console with
 /// whether the nanoseconds and the ticks advanced together — the line the
 /// gate stages.
@@ -914,11 +831,11 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
         waitstop: proc::proc_wait_stop,
     });
     port::devcons::set_pid_hook(proc::current_pid);
-    // Phase M.3: the arch half of `#p`'s dirty/freeze/thaw and snap files.
+    // Register dirty tracking, freeze/thaw and snapshot hooks for `#p`.
     proc_mig::register();
     port::devcons::set_pool_stats_hook(pagealloc::pool_snapshot);
     port::devcons::set_block_stats_hook(pagealloc::block_stats);
-    // devcons's clock hook (plan 09-04): #c/bintime reports the RTC's
+    // devcons's clock hook: #c/bintime reports the RTC's
     // epoch and the TSC from one counter read.
     port::devcons::set_clock_hook(platform::q35::rtc::bintime);
     // ...and its other half (plan 09-10): the hostowner's writes to
@@ -934,7 +851,7 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
         current: proc::current_user,
         set: proc::set_current_user,
     });
-    // RFNOLEGACY containment (plan 06-07, D-10): namec asks the arch
+    // RFNOLEGACY containment: namec asks the arch
     // whether the calling proc took bit 18; the legacy gateway's bounce
     // frames clean their cache lines through the arch hook.
     port::namec::set_no_legacy_hook(proc::current_no_legacy);
@@ -992,7 +909,7 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
     // ever reads it, and even there the value is dead state kept honest.
     #[cfg(dev_cap)]
     port::devcap::set_tick_hook(platform::timer::ticks);
-    // Unified kproc + block/wake hook registry (plan 17-02, MEM-20, D-16):
+    // Unified kproc + block/wake hook registry:
     // kernel workers (pager) and devpipe share this single arch registration.
     port::kproc::set_hooks(port::kproc::KprocHooks {
         current: proc::pipe_current_pid,
@@ -1002,7 +919,7 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
         sleep_ms: proc::kproc_sleep_ms,
         create: proc::kproc_create,
     });
-    // Hardware CRC32C hook for swap units (D-12, plan 17-02 task 6): enabled
+    // Hardware CRC32C hook for swap units: enabled
     // whenever CPUID.1.ECX[20] advertises SSE4.2; software table otherwise.
     if cpu::has_sse4_2(cpu::cpuid(1, 0).2) {
         port::swap::set_crc32c_hook(cpu::crc32c_hw);
@@ -1011,15 +928,14 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
     swap_arch::init(facts.cmdline());
     // devmnt's contention-wait hook (the same injected-hook idiom).
     port::devmnt::set_contention_hook(proc::mnt_contention_wait);
-    // devether/devip hooks under their own cfgs (the q35exec profile
-    // selects neither; q35shell-era profiles will).
+    // Network profiles register the scheduler hooks for each enabled layer.
     #[cfg(dev_ether)]
     port::devether::set_hooks(port::devether::EtherHooks {
         current: proc::pipe_current_pid,
         block: proc::pipe_block_current,
         wake: proc::pipe_wake,
     });
-    // devsd's block/wake hooks (plan 13-01, STOR-14) under its own cfg: a
+    // devsd's block/wake hooks under its own cfg: a
     // process waiting for a disk's transfer parks through the same pair
     // devpipe and devether use, and a pending note still takes it out.
     #[cfg(dev_sd)]
@@ -1050,12 +966,7 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
         list: proc::current_fd_list,
     });
     port::devsrv::set_resolve_hook(proc::current_fd_resolve);
-    // devssl's fd resolver (19-04, DESK-04) — the same idiom: the "fd
-    // N" ctl verb resolves the CALLING proc's fd table through this
-    // hook (donor buftochan's fdtochan; ref_clone = the open-ref
-    // shape whose conv-free close balances).  #D itself is
-    // unconditional in the registry (no dev key — no boot profile
-    // joins it this era); only the fd seam needs the arch side.
+    // Resolve the devssl `fd N` control request in the caller's fd group.
     port::devssl::set_fd_resolve_hook(proc::current_fd_resolve);
     // devcons's read-path hooks — the aarch64 registration re-keyed
     // (main.rs:536 there): the console's input engine rides the 16550

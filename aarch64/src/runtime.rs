@@ -8,14 +8,11 @@ use core::panic::PanicInfo;
 #[cfg(not(test))]
 use port::iprintln;
 
-// TODO
-//  - Add qemu integration test
+// Panic reporting must also work before scheduling starts.
 #[panic_handler]
 pub fn panic(info: &PanicInfo) -> ! {
-    // Through `iprint!` (2026-12-06): the panicking CPU may hold the
-    // print lock itself (a panic inside a `print!`) or another may be
-    // wedged inside one — either way a `print!` here would wait for its
-    // own holder and the report never reach the wire.
+    // Use the bounded interrupt print path: the panicking CPU may already hold
+    // the normal console lock.
     iprintln!("{}\n", info);
 
     #[allow(clippy::empty_loop)]

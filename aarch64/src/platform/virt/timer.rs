@@ -1,11 +1,6 @@
-// ARM generic timer (EL1 physical timer, CNTP) for qemu's virt machine.
-//
-// The sequence was verified live on
-// qemu 11.1.2: CNTFRQ_EL0 is read at RUNTIME (62.5 MHz under TCG, 24 MHz
-// under HVF -- both measured; never hardcoded), CNTP_TVAL_EL0 arms the
-// countdown, CNTP_CTL_EL0 ENABLE=1 with IMASK clear raises the PPI.  CNTP is
-// PPI 14, i.e. INTID 30 (16+14); the DTB timer node carries it as the
-// <0x01 0x0e 0x104> triple (type PPI, num 14, flags level).
+// EL1 physical timer on virt. Derive the countdown from CNTFRQ_EL0 rather
+// than assuming the same counter frequency under TCG and HVF. CNTP is PPI 14
+// (INTID 30); enabling it with IMASK clear raises the interrupt.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -24,24 +19,16 @@ use port::println;
 /// if it ever disagrees; this constant is the documented fallback.
 pub const CNTP_INTID: u32 = 30;
 
-/// Tick rate: 1000 Hz = a 1 ms round-robin time slice.
-/// The userland era runs only a few
-/// ms of wall time under TCG, and kernel trap/syscall context is
-/// IRQ-masked — a slower slice can expire only while masked and fire at
-/// most once per eret-to-EL0; measured runs showed a 10 ms slice never
-/// expiring mid-userland at all (zero preemptions).
+/// The 1 kHz tick gives a 1 ms round-robin slice. Only CPU 0 advances the
+/// global clock; secondaries rearm their own timer for preemption.
 const TICKS_PER_SEC: u64 = 1000;
-/// Print divider for the not(dev_exec) profile: one console line per
-/// second of ticks (the readable 1 Hz print-per-
-/// tick pacing is unchanged by the faster slice).
+/// Non-exec profiles report once per second.
 #[cfg(not(dev_exec))]
 const PRINT_EVERY: u64 = TICKS_PER_SEC;
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
 
-/// The current tick count (sys_sleep/sys_alarm's deadlines).  1 tick
-/// = 1 ms this era (TICKS_PER_SEC = 1000), so millisecond args are tick
-/// counts verbatim.
+/// Sleep and alarm deadlines use this millisecond clock.
 pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }
@@ -85,7 +72,7 @@ pub fn init(dt: &DeviceTree) {
 }
 
 /// Let EL0 read the virtual counter and the frequency register — the
-/// std's `Instant` (plan 09-14): `mrs x, cntvct_el0` and
+/// std's `Instant`: `mrs x, cntvct_el0` and
 /// `mrs x, cntfrq_el0`, scaled together.  Both are trapped at EL0
 /// otherwise (CNTKCTL_EL1 resets to trapping), and the register is
 /// per-CPU, so every CPU runs this in its own bring-up.  The kernel
@@ -94,7 +81,7 @@ fn enable_el0_counter_reads() {
     CNTKCTL_EL1.write(CNTKCTL_EL1::EL0VCTEN::TrappedNone + CNTKCTL_EL1::EL0PCTEN::TrappedNone);
 }
 
-/// Arm a SECONDARY CPU's own generic timer (SMP-04).  The CNTP registers
+/// Arm a SECONDARY CPU's own generic timer.  The CNTP registers
 /// are per-CPU architectural state (each core's EL1 physical timer), so
 /// the secondary's bring-up tail re-runs just the arm + enable: the DTB
 /// re-discovery is the BSP's (one INTID, already warned on), and the
@@ -139,54 +126,21 @@ fn watchdog_threshold_ticks() -> u64 {
     if CNTFRQ_EL0.get() >= 50_000_000 { 30_000 } else { 5_000 }
 }
 
-/// Timer interrupt handler.  TVAL is a countdown register, so every tick
-/// re-arms it or the timer fires exactly once.
+/// Reload TVAL on each CPU. Only CPU 0 advances global time and sweeps shared
+/// deadlines. The trap dispatcher preempts an interrupted EL0 context after
+/// GIC EOI, so an off-CPU process cannot leave the line active.
 ///
-/// SMP-04 (T-05-18): BOTH CPUs' CNTP timers fire this handler (PPI 30 is
-/// per-CPU), but the global TICKS advances on CPU 0 ONLY — two increments
-/// per millisecond would double the 1 kHz timebase every sleep/timeout
-/// deadline rides on.  Every CPU bumps its own watchdog heartbeat
-/// (SMP-12); CPU 0's tick additionally runs the cross-CPU watchdog check
-/// and (under dev_exec) the shared-state sweeps, which stay on the
-/// timebase-owning CPU so the single-CPU cadence is preserved exactly
-/// (they act on PROC_TABLE/devip/cons state under their ranked locks).
-/// preempt() runs on BOTH CPUs — a proc Running at EL0 on CPU 1 is
-/// preempted by CPU 1's own tick.
-///
-/// The tick's line is an `iprint!` (2026-12-06, port::console): it takes
-/// the interrupt path's own tried lock, never the print lock, so it rests
-/// on no "nothing else holds the Console lock" invariant — which the SMP
-/// bring-up's prints after unmask_irq never kept.  It stays gated off
-/// under dev_exec — userland-era syscalls print from trap context, and
-/// the wire stays quiet.
-/// The tick itself keeps re-arming in every config.
-///
-/// The tick is the preemption source: `dispatch_irq` (trap.rs) calls
-/// proc::preempt() itself, AFTER the GIC EOI, when this handler ran for
-/// INTID 30 — preempt() parks the CPU into its sched loop on a switch, so
-/// it must not run with an active interrupt line.  preempt() acts only
-/// when a process is Running at EL0 ON THIS CPU — the `user_interrupted`
-/// flag (the trap frame's psr) gates it: an idle CPU's PerCpu `current`
-/// is stale and can name a proc now Running on a SIBLING, which a
-/// flagless Running check would reschedule off the sibling mid-run
-/// (05-22's double-run tear).  Kernel contexts otherwise run IRQ-masked,
-/// and the idle loop's wfi window re-pops after the eret instead of
-/// preempting.  The `sched: switch` marker (pick_next) is the deliberate
-/// IRQ-context console print: syscalls run IRQ-masked, so no
-/// Console-lock holder can be interrupted by a print on the SAME CPU
-/// (and the Console lock serializes cross-CPU).  It runs past
-/// `dispatch_irq`'s `leave_interrupt` (2026-12-06, port::console): the
-/// scheduler's continuation is thread context to the print tripwire,
-/// and keeps `print!`.
+/// Use bounded interrupt logging because interrupted code can hold the
+/// regular console lock. Exec profiles suppress tick logging.
 pub fn tick() {
     arm();
-    // SMP-12: the per-CPU progress heartbeat — every CPU's tick, every
+    // The per-CPU progress heartbeat — every CPU's tick, every
     // config (a no-op in release builds and before register_port_smp).
     port::smp::watchdog_heartbeat();
-    // MEM-23 (D-08): service any pending zero-IPI TLB epoch on every CPU's
-    // tick so quarantined frames are bounded by at most one tick (1 ms on virt).
+    // Poll on every CPU so pending epochs can progress without a dedicated SGI.
+    // IRQ masking can delay the next tick.
     port::smp::poll_shootdown_if_pending();
-    // SMP-14: the tick's per-CPU accounting — the load decay and the
+    // The tick's per-CPU accounting — the load decay and the
     // window's cycle total; one cycle read and two relaxed stores, no lock.
     port::smp::account_tick(crate::proc::runnable_count());
     let cpu0 = crate::smp::this_cpu().cpu_id == 0;
@@ -198,20 +152,11 @@ pub fn tick() {
     }
     #[cfg(dev_exec)]
     if cpu0 {
-        // The sleep/alarm sweep (the donor's tsleep wakeup +
-        // alarmkproc expiry — init's restart-loop sleep(1000) rides it)
-        // and the cons-read waker — a blocked console reader readies when
-        // the PL011 RX ring holds bytes.  The peek is lock-free
-        // (pl011.rs); both sweeps take PROC_TABLE from trap context
-        // exactly as preempt()/reschedule() do (the proc.rs module-header
-        // discipline: the lock is only ever held in IRQ-masked context).
+        // Only CPU 0 sweeps global deadlines and checks pager pressure.
         crate::proc::tick_timeouts(n + 1);
         port::pageout::on_cpu0_tick(n + 1);
-        // The net-deadline sweep (08-04, D-05's timer leg): the
-        // poll_at-armed one-shot deadline rides the existing 1 ms tick —
-        // on expiry the devip waiters wake and drive the stack from
-        // their WOKEN SYSCALL context (poll NEVER runs in IRQ/tick
-        // context — the no-alloc-in-IRQ and mcslock-LEAF invariants).
+        // The stack's deadlines are in milliseconds. Wake waiters from the IRQ;
+        // polling runs in process context.
         #[cfg(dev_ip)]
         port::devip::stack::tick_check(n + 1);
         // The sealed-session poll hook (DIST-15): non-blocking and

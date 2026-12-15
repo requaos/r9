@@ -52,7 +52,7 @@ pub const TABLE_CAP: usize = 1280;
 /// handful; more is a loud TooManyEntries).
 pub const MAX_INTSRC_OVERRIDES: usize = 16;
 
-/// The most CPUs the MADT walk records (SMP-01): the portable SMP
+/// The most CPUs the MADT walk records: the portable SMP
 /// core's bound (D-23 — never hard-code 2).  Enabled CPUs beyond the
 /// cap are counted in `Madt::dropped_cpus` so the caller prints the
 /// drop loudly (T-05-21: a cap, never a silent truncation).
@@ -134,7 +134,7 @@ pub struct IntSrcOverride {
     pub flags: u16,
 }
 
-/// One enabled processor the MADT declares (SMP-01): a type-0
+/// One enabled processor the MADT declares: a type-0
 /// Processor Local APIC entry or a type-9 Processor Local x2APIC entry
 /// whose flags mark it enabled (bit 0) or online-capable (bit 1).  The
 /// APIC ID space is unified in one field: a type-0 entry's 8-bit LAPIC
@@ -386,7 +386,7 @@ pub fn parse_madt(bytes: &[u8]) -> Result<Madt, ParseError> {
     const MADT_FIRST_ENTRY: usize = MADT_FLAGS + 4;
     const IOAPIC_ENTRY_LEN: usize = 12; // {ty, len, id, rsvd, u32 addr, u32 gsib}
     const INTSRC_ENTRY_LEN: usize = 10; // {ty, len, bus, src, u32 gsi, u16 flags}
-    // SMP-01: type-0 Processor Local APIC — {ty, len, uid, apic id,
+    // Type-0 Processor Local APIC — {ty, len, uid, apic id,
     // u32 flags}; type-9 Processor Local x2APIC — {ty, len, u16 rsvd,
     // u32 x2apic id, u32 flags, u32 uid}.  Longer records are tolerated
     // (walked on their declared length — forward compatibility);
@@ -416,7 +416,7 @@ pub fn parse_madt(bytes: &[u8]) -> Result<Madt, ParseError> {
         }
         match ty {
             0 => {
-                // Processor Local APIC (SMP-01): {uid@+2, apic id@+3,
+                // Processor Local APIC: {uid@+2, apic id@+3,
                 // u32 flags@+4}.  Recorded when enabled (bit 0) or
                 // online-capable (bit 1); flags == 0 is a skipped
                 // disabled CPU, never an error.
@@ -461,7 +461,7 @@ pub fn parse_madt(bytes: &[u8]) -> Result<Madt, ParseError> {
                 madt.nintsrc += 1;
             }
             9 => {
-                // Processor Local x2APIC (SMP-01): {u16 rsvd@+2, u32
+                // Processor Local x2APIC: {u16 rsvd@+2, u32
                 // x2apic id@+4, u32 flags@+8, u32 uid@+12}.  The full
                 // 32-bit ID is kept — the x2APIC ICR destination is
                 // 32 bits wide (unlike the type-0 byte).
@@ -487,7 +487,7 @@ pub fn parse_madt(bytes: &[u8]) -> Result<Madt, ParseError> {
     Ok(madt)
 }
 
-/// Record an enabled/online-capable processor (SMP-01), capped at
+/// Record an enabled/online-capable processor, capped at
 /// MAX_CPUS; an overflow is counted in `dropped_cpus` so the caller
 /// prints the drop loudly (T-05-21: never a silent truncation).
 fn record_cpu(madt: &mut Madt, cpu: MadtCpu) {
@@ -996,7 +996,7 @@ mod tests {
         e
     }
 
-    /// A type-0 LAPIC entry with explicit fields (SMP-01) — {type 0,
+    /// A type-0 LAPIC entry with explicit fields — {type 0,
     /// len 8, uid, apic id, u32 flags}.
     fn lapic_entry_with(uid: u8, apic_id: u8, flags: u32) -> Vec<u8> {
         let mut e = vec![0u8, 8, uid, apic_id];
@@ -1004,7 +1004,7 @@ mod tests {
         e
     }
 
-    /// A type-9 Processor Local x2APIC entry (SMP-01) — {type 9, len,
+    /// A type-9 Processor Local x2APIC entry — {type 9, len,
     /// u16 rsvd, u32 x2apic id, u32 flags, u32 uid}, exactly the
     /// declared 16 bytes.
     fn x2apic_entry_with(x2apic_id: u32, uid: u32, flags: u32) -> Vec<u8> {
@@ -1215,7 +1215,7 @@ mod tests {
         assert_eq!(acpi.nerrors, 0);
     }
 
-    // Test 6 (SMP-01): the MADT records enabled type-0 LAPIC processors
+    // Test 6: the MADT records enabled type-0 LAPIC processors
     // with their exact APIC IDs and skips a disabled (flags == 0) entry —
     // two enabled plus one disabled yields exactly two records, and the
     // IOAPIC walk beside them is unaffected.
@@ -1245,7 +1245,7 @@ mod tests {
         assert_eq!(madt.ioapic, Some(IoApicEntry { id: 8, addr: 0xFEC0_0000, gsib: 0 }));
     }
 
-    // Test 7 (SMP-01): an online-capable CPU (flags bit 1, the ACPI
+    // Test 7: an online-capable CPU (flags bit 1, the ACPI
     // "may be enabled later" mark) is recorded even with bit 0 clear —
     // the enabled-or-online-capable rule.
     #[test]
@@ -1263,7 +1263,7 @@ mod tests {
         assert_eq!(madt.cpus[1].apic_id, 3);
     }
 
-    // Test 8 (SMP-01): type-9 x2APIC entries (elen >= 16) yield the full
+    // Test 8: type-9 x2APIC entries (elen >= 16) yield the full
     // 32-bit x2APIC ID; an undersized or truncated record is a loud
     // BadEntry — never a panic, never a partial Madt.
     #[test]

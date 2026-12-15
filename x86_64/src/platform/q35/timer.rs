@@ -1,13 +1,6 @@
-// The LAPIC timer for qemu's q35 machine — one tick()/ticks() surface
-// over two CPUID-gated modes (the aarch64 platform/virt/timer.rs shape,
-// re-keyed): CPUID.1.ECX[24] set (the KVM -cpu host default) selects
-// TSC-deadline — a one-shot armed by wrmsr(0x6E0) = rdtsc() + delta and
-// re-armed inside tick(); clear (TCG never exposes the bit — RESEARCH
-// Pitfall 2) selects LAPIC periodic — DCR divide + ICR initial count.
-// The frequency is resolved at RUNTIME and printed with its source —
-// never a compiled-in constant: the rate CPUID 0x15/0x16 reports stands
-// only while a PIT measurement over a fixed one-shot window agrees with
-// it.
+// q35 LAPIC timer. CPUID.1.ECX[24] selects TSC-deadline mode, rearmed on
+// each tick. Otherwise use a calibrated periodic LAPIC count. Check the
+// reported TSC rate against a PIT measurement before relying on it.
 
 use core::cell::SyncUnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -22,30 +15,13 @@ use crate::pio;
 use crate::platform::q35::lapic;
 use crate::trap;
 
-/// IA32_TSC_DEADLINE — the TSC-deadline arm MSR, 0x6E0 (SDM Vol 3A
-/// 10.5.4.2; Linux and qemu both name MSR_IA32_TSC_DEADLINE/DEADLINE at
-/// 0x6e0).  NOT 0x832: that is the x2APIC-mode address of the LVT-timer
-/// register ITSELF (0x800+(0x320>>4)), and KVM gates MSR-range
-/// 0x800-0xBFF on the guest APIC actually being in x2APIC mode —
-/// wrmsr(0x832) from xAPIC mode is what injected the #GP(0) that
-/// blocked this gate (the 13-03 dispatch-3 root cause), and from x2APIC
-/// mode it would clobber the LVT entry, not arm a deadline.  Written
-/// ONLY inside the CPUID.1.ECX[24]-gated mode (init's arm and tick's
-/// re-arm); an unconditional write would fault or hang under TCG,
-/// silently making the gates KVM-only (the prohibition, RESEARCH
-/// Pitfall 2).  pub(crate): lapic.rs's `init_ap` arms the AP's deadline
-/// from the BSP's published calibration (SMP-01).
+/// IA32_TSC_DEADLINE is MSR 0x6E0 in either APIC mode. MSR 0x832 is the timer
+/// LVT in x2APIC mode and faults in xAPIC mode. Each CPU arms its own
+/// deadline only when CPUID.1.ECX[24] advertises support.
 pub(crate) const MSR_IA32_TSC_DEADLINE: u32 = 0x6E0;
 
-/// Tick rate: 1000 Hz (the 1 ms slice) — the same unit as aarch64's
-/// tick and the syscall layer's milliseconds, so a sleep counted in
-/// ticks is a sleep counted in milliseconds on both architectures.
-/// Until 2026-12-10 q35 ticked at 100 Hz, and a 5 ms timeout and a
-/// 10 ms sleep were one tick each: upstream's
-/// `mpsc::stress_recv_timeout_two_threads` could not be steady on r9
-/// (plan 09-13's record).  The 10 ms slice had been chosen so TCG's
-/// slower tick paths would still reach the gates' marker counts inside
-/// their budgets; order, never timings, is what those gates assert.
+/// The global timebase is 1 kHz. Only the BSP advances it; AP ticks still
+/// drive local preemption and watchdog heartbeats.
 const TICKS_PER_SEC: u64 = 1000;
 /// The tick interval in milliseconds (the syscall layer's ms→tick
 /// conversion consumes it: q35 ticks at 1 kHz, so ONE tick is 1 ms and
@@ -97,10 +73,7 @@ pub struct TimerState {
     pub tsc_delta: u64,
     /// Periodic: LAPIC ICR count per tick interval.
     pub icr: u32,
-    /// The resolved TSC rate in Hz (printed at init; published since
-    /// 2026-11-30 so a nanosecond clock can scale the counter and the
-    /// Tos the kernel seeds can carry it — plan 09-04).  0 never: init
-    /// resolves the rate before it builds a state, in either mode.
+    /// Calibrated TSC rate for timekeeping, Tos and secondary CPU startup.
     pub tsc_hz: u64,
 }
 
@@ -129,7 +102,7 @@ pub fn tick_plan(state: &TimerState, now: u64, ticks: &AtomicU64) -> (Rearm, u64
     (rearm, prev)
 }
 
-/// The re-arm half of the tick core (SMP-01): EVERY online CPU's LAPIC
+/// The re-arm half of the tick core: EVERY online CPU's LAPIC
 /// timer re-arms itself per tick, but only CPU 0 bumps TICKS (two
 /// increments per slice would double the 1 kHz timebase every
 /// sleep/timeout deadline rides on — the aarch64 05-22 discipline).
@@ -142,21 +115,14 @@ pub fn tick_rearm(state: &TimerState, now: u64) -> Rearm {
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
 
-/// The current tick count (the deadlines consumer — the port-side
-/// sleep/alarm sweep that reads it arrives with the exec era).
+/// Global tick count used for sleep and alarm deadlines.
 #[allow(dead_code)]
 pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }
 
-/// The tick count in milliseconds: what a clock registered with the
-/// `port` side must count in.  The network stack's is
-/// `Instant::from_millis(value)` (devip/stack.rs).  The q35 tick is one
-/// millisecond since 2026-12-10 (it was ten; until 2026-11-29 the tick
-/// count itself was registered there, so every smoltcp timer on x86_64 —
-/// retransmission, keepalive, the connect deadline — ran ten times slow
-/// in wall-clock terms; the gates assert the order of events, never
-/// timings, so nothing saw it).
+/// Use the same millisecond clock for smoltcp and the deadline sweep.
+/// Registering raw ticks would couple protocol timeouts to the tick rate.
 #[allow(dead_code)] // read by the network stack's clock (the ip key)
 pub fn millis() -> u64 {
     TICKS.load(Ordering::Relaxed) * TICK_MS
@@ -167,7 +133,7 @@ pub fn millis() -> u64 {
 /// publish-once discipline.
 static STATE: SyncUnsafeCell<Option<TimerState>> = SyncUnsafeCell::new(None);
 
-/// The published armed state (SMP-01): the AP LAPIC-timer arming input
+/// The published armed state: the AP LAPIC-timer arming input
 /// — an AP never re-runs the PIT/TSC calibration; it reuses the BSP's
 /// measured state verbatim.  None before init (an AP then arms untimed
 /// and the BSP's init already printed the failure loudly).
@@ -229,15 +195,9 @@ pub fn init() {
             lapic::timer_init_count(icr);
             // Unmask LAST: the LVT carried the mask through calibration.
             lapic::timer_lvt(trap::TIMER_VECTOR, lapic::LVT_PERIODIC);
-            // tsc_delta is recorded in BOTH modes (one tick's worth) and
-            // tsc_hz always: start_one_ap derives its SDM 10 ms INIT→SIPI
-            // delay and 100 ms online timeout from the rate, and the TSC
-            // rate is resolved above regardless of how the tick is armed.
-            // Published as 0 here it collapsed both delays on the periodic
-            // venue (TCG's qemu64 has no TSC-deadline timer): the SIPI
-            // went out one cycle after INIT and the online poll gave up
-            // ~0.4 ms later, before the AP had run ap_main (measured live,
-            // TCG, 27-11).
+            // Publish the TSC rate even in periodic mode. AP startup measures the 10 ms
+            // INIT-to-SIPI delay and 100 ms online timeout in TSC cycles, independently
+            // of the LAPIC tick.
             TimerState { mode, tsc_delta: tsc_delta(tsc_hz, TICK_MS).unwrap_or(0), icr, tsc_hz }
         }
     };
@@ -249,7 +209,7 @@ pub fn init() {
     unsafe { *STATE.get() = Some(state) }
 }
 
-/// The TSC rate the timer was armed with, in Hz (plan 09-04: the RTC's
+/// The TSC rate the timer was armed with, in Hz (the RTC's
 /// nanosecond clock scales the counter by it, the Tos the kernel seeds
 /// carries it as `cyclefreq`).  None before init (and after an init that
 /// failed loudly).
@@ -257,29 +217,13 @@ pub fn tsc_hz() -> Option<u64> {
     state().map(|state| state.tsc_hz)
 }
 
-/// The timer interrupt handler (IRQ context, from trap's dispatch —
-/// EVERY online CPU's LAPIC timer lands here, SMP-01).  Re-arm FIRST
-/// (both modes — a one-shot fires exactly once otherwise), then the
-/// per-CPU discipline:
+/// Each CPU services its own timer and watchdog heartbeat. Rearm one-shot
+/// deadlines first; periodic LAPIC timers reload in hardware. Only CPU 0
+/// advances global time and sweeps shared deadlines. The trap dispatcher
+/// preempts an interrupted user context after EOI.
 ///
-/// - The global TICKS bumps on CPU 0 ONLY (`dat::this_mach().cpu_id` —
-///   two increments per slice would double the 1 kHz timebase every
-///   sleep/timeout deadline rides on; the aarch64 05-22 discipline).
-/// - Every CPU bumps its own watchdog heartbeat (SMP-12); CPU 0's tick
-///   additionally runs the cross-CPU watchdog check and the shared-state
-///   sweeps (tick_timeouts, the cons RX poll/wake), which stay on the
-///   timebase-owning CPU so the single-CPU cadence is preserved exactly.
-/// - preempt() is NOT here: trap's dispatch_irq calls it (gated on the
-///   tick having interrupted ring 3 on this CPU — an idle CPU's stale
-///   per-CPU current_proc can name a proc now Running on a sibling, the
-///   05-22 double-run tear class) on BOTH CPUs.
-///
-/// The tick's line is an `iprint!` (2026-12-06, port::console): it takes
-/// the interrupt path's own tried lock, never the print lock, so it rests
-/// on no "post-boot nothing else holds the Console lock" invariant.  It
-/// stays cfg-gated OFF under dev_exec (Pitfall 8, the aarch64
-/// exec-profile precedent): the tick's dev_exec arms are the timeout
-/// sweep and the preemption instead, and the wire stays quiet.
+/// Use bounded interrupt logging because interrupted code can hold the
+/// regular console lock. Exec profiles suppress tick logging.
 pub fn tick() {
     // SAFETY: STATE's write-once discipline — published at init inside
     // the arming window, read lock-free here.
@@ -296,18 +240,17 @@ pub fn tick() {
         }
         Rearm::Periodic(count) => lapic::timer_init_count(count),
     }
-    // SMP-12: the per-CPU progress heartbeat — every CPU's tick, every
+    // The per-CPU progress heartbeat — every CPU's tick, every
     // config (a no-op in release builds and before register_port_smp).
     port::smp::watchdog_heartbeat();
-    // MEM-23 (D-08): service any pending zero-IPI TLB epoch (or missed
-    // shootdown) on every CPU's tick so quarantined frames are bounded by
-    // at most one tick (1 ms on q35).
+    // Poll on every CPU so pending epochs can progress without a dedicated IPI.
+    // IRQ masking can delay the next tick.
     port::smp::poll_shootdown_if_pending();
-    // SMP-14: the tick's per-CPU accounting — the load decay and the
+    // The tick's per-CPU accounting — the load decay and the
     // window's cycle total; one cycle read and two relaxed stores, no lock.
     port::smp::account_tick(crate::proc::runnable_count());
     let cpu0 = crate::dat::this_mach().cpu_id == 0;
-    // The global 1 kHz timebase: CPU 0 only (SMP-01).
+    // The global 1 kHz timebase: CPU 0 only.
     let prev = if cpu0 {
         TICKS.fetch_add(1, Ordering::Relaxed)
     } else {
@@ -325,41 +268,17 @@ pub fn tick() {
     if cpu0 {
         crate::proc::tick_timeouts(prev + 1);
         port::pageout::on_cpu0_tick(prev + 1);
-        // The net-deadline sweep (08-04, D-05's timer leg — D-10 wires it
-        // on x86_64, the aarch64 platform/virt/timer.rs precedent
-        // verbatim): the poll_at-armed one-shot deadline rides the
-        // existing tick (the sweep is deadline-driven, not rate-driven)
-        // — on expiry the devip waiters wake and drive the stack from
-        // their WOKEN SYSCALL context (poll NEVER runs in IRQ/tick
-        // context — the no-alloc-in-IRQ and mcslock-LEAF invariants).
-        // Without this call, retransmit/keepalive/connect-timeout timers
-        // never fire under full park on this venue (the 18-07 record's
-        // adjacent latent defect).  The deadline is armed in the stack's
-        // own clock — MILLISECONDS (its clock is `millis()` since
-        // 2026-11-29) — so the sweep is handed that clock too.  Until
-        // 2026-12-05 it was handed the tick count (ten milliseconds each
-        // here): the 2026-11-29 fix corrected the clock the stack reads
-        // and left this number, so a deadline was seen passed ten times
-        // late — observed in a held guest (TICKS 48,442 against an
-        // unswept 113,600, the guest 484 s up).  aarch64's tick is 1 ms,
-        // so its tick count is that clock already.
+        // Check deadlines against the same millisecond clock used by the network
+        // stack. Expiry wakes waiters even with no packet traffic; they poll the
+        // stack in process context, never in the timer IRQ.
         #[cfg(dev_ip)]
         port::devip::stack::tick_check(millis());
         // The sealed-session poll hook (DIST-15): non-blocking and
         // allocation-free; a session's own deadline closes it.
         port::devmnt::poll_sessions(millis());
     }
-    // The console-RX sweep, cfg-keyed (aarch64's rx_irq echo/buffer
-    // split re-keyed to the tick-polled 16550): the bring-up profile
-    // echoes typed bytes verbatim (the Phase-13 typed-probe gate — no
-    // reader exists, the wire echo is the proof); the exec profile
-    // feeds the RX ring (uart16550::cons_rx) and wakes cons readers —
-    // the cooked echo moves to the devcons input engine (reader
-    // context, the echo hook), never tick context (the Console-lock
-    // race the aarch64 P8 rule forbids).  CPU 0 only (SMP-01): the
-    // 16550's polled producer stays on the timebase-owning CPU; a reader
-    // running on CPU 1 is found through the wake's enqueue + the
-    // scheduler's work stealing.
+    // CPU 0 polls COM1 as a backup for RX interrupts. Exec profiles wake readers
+    // for cooked input and echo; the idle profile echoes directly.
     #[cfg(not(dev_exec))]
     if cpu0 {
         crate::uart16550::rx_echo(crate::uart16550::COM1);
@@ -445,17 +364,10 @@ struct TscRate {
     overruled: Option<u64>,
 }
 
-/// Pick the TSC rate: a CPUID report stands only while the PIT's
-/// measurement agrees with it, and otherwise the measurement is used.
-/// The band above cannot tell a made-up rate from a real one.
-/// qemu64,+avx,+avx2,+xsave,+xsaveopt under TCG reports a 7 MHz base in
-/// leaf 0x16 while its TSC counts the host's 2.5 GHz, and every
-/// TSC-paced delay then collapsed: the AP bring-up's 10 ms wait after
-/// INIT and 100 ms poll for the new CPU came to tens and hundreds of
-/// microseconds, and the boot processor gave up on it a line before it
-/// answered (measured 2026-11-28, the smoke-x64-avx2 CI leg).  A
-/// measurement that fails outright leaves a report as the only source
-/// there is.
+/// A plausible CPUID rate can still be wrong: TCG can report a 7 MHz base
+/// while the TSC runs at host speed. That shortens the INIT and SIPI delays
+/// enough to miss AP startup. Prefer the PIT measurement on disagreement;
+/// retain the CPUID fallback if measurement fails.
 fn choose_tsc_hz(
     reported: Option<(u64, &'static str)>,
     measured: Result<(u64, &'static str), &'static str>,
@@ -648,12 +560,8 @@ mod tests {
         assert_eq!(tsc_delta(u64::MAX, u64::MAX), None);
     }
 
-    /// Test 2b (the rate's provenance — the smoke-x64-avx2 leg's shape,
-    /// measured 2026-11-28): qemu64,+avx,+avx2,+xsave,+xsaveopt under
-    /// TCG reports a 7 MHz base in leaf 0x16 while its TSC counts the
-    /// host's 2.496 GHz.  The report is inside the band, so only the
-    /// PIT's cross-check rejects it; at the wrong rate the AP bring-up's
-    /// 100 ms poll was 700,000 ticks.
+    /// The TCG-reported 7 MHz passes the range check but disagrees with a
+    /// measured 2.496 GHz TSC. Only the PIT cross-check rejects it.
     #[test]
     fn a_cpuid_rate_the_pit_contradicts_is_overruled() {
         let reported = reported_tsc_hz(0, 0, 0, 7);

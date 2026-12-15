@@ -1,47 +1,14 @@
-//! x86_64/src/kstack.rs — the per-process kernel stacks.
+//! Boot-reserved kernel stack slots. Every CR3 maps a slot at the same `KZERO
+//! + pa` address. MCS waiters write their predecessor's stack node on another
+//! CPU; a private per-process alias could name the wrong node.
 //!
-//! Every process's kernel stack is one slot of an arena reserved from
-//! RAM at boot and reached at `KZERO + pa`.  The boot tables map that
-//! alias in every page table, so every CPU can write every other CPU's
-//! stack — which is what the portable MCS locks need: their queue nodes
-//! live on the calling CPU's kernel stack, and an acquire writes the
-//! PREDECESSOR's node (`predecessor.next.store`, port/src/mcslock.rs).
-//! Until 2026-11-27 each proc mapped its own stack at one private VA
-//! window under its own PML4; a cross-CPU hand-off then wrote the
-//! waiter's stack instead of the holder's node, and both CPUs spun
-//! forever (.planning/debug/x86_64-smp2-mcs-kstack.md).
+//! `arm_guards` splits the boot alias and leaves the lowest page of each
+//! `KSTACK_PAGES` slot unmapped. An overflow faults before it can corrupt the
+//! adjacent stack. Returning a slot requires no page-table changes or
+//! shootdown. The exiting CPU must switch to the scheduler stack before
+//! `reap_moribund` can zero the usable pages and release the slot.
 //!
-//! The lowest page of every slot is a GUARD: the kernel alias is split
-//! around the arena at boot (directmap.rs's `arm_guards`) and that page
-//! is left unmapped, so a kernel path that runs off the bottom of its
-//! stack takes a page fault at a named address instead of writing into
-//! the neighbouring slot.  Contiguous slots alone made that silent:
-//! with 16 KiB slots `ls '#M'` ran the in-kernel loopback's crypto off
-//! the bottom of its own slot and overwrote the root file server's
-//! saved context in the next one (2026-11-28).  The stacks are 32 KiB
-//! now (proc.rs's KSTACK_PAGES), and the guard is what keeps the next
-//! over-deep path loud.
-//!
-//! Reserving the arena at boot is what keeps this simple: the slots are
-//! contiguous and SLOT_BYTES-aligned with no page-table work per proc —
-//! nothing to unmap at exit, no TLB shootdown, and a returned slot can
-//! be handed out again at once.  A slot is only returned by the sched
-//! loop's deferred reap, after the exiting CPU has left the stack
-//! (proc.rs's `reap_moribund`), so a sibling's new proc can never be
-//! started on a stack another CPU still runs on.  It comes back zeroed
-//! ([`free`]): since the exit sweep (proc.rs, plan 09-02) a slot IS
-//! handed out again — until 2026-11-30 none ever was — and a new
-//! process's stack starts as if its pages were the allocator's.
-//!
-//! The arena sits below the 1 GiB alias ceiling today.  [`top_va`] is
-//! the ONE place a stack's VA is derived: rebuilding the kernel's map of
-//! RAM for large machines (.planning/SCALE-AUDIT.md, planning item 2)
-//! moves that function and nothing here.
-//!
-//! Host tests reach the same seam with real host memory — a test "PA"
-//! is a SLOT_BYTES-aligned host pointer and the alias is the identity
-//! (proc.rs's mock-proc doctrine) — so new_user_proc is exercised on
-//! the host exactly as on metal.
+//! Host tests use an allocated block with the identity alias.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -137,12 +104,8 @@ mod live {
         Ok(())
     }
 
-    /// Publish the arena at `base` (SLOT_BYTES-aligned, already withheld
-    /// from the frame allocator and armed) and zero its mapped pages, so
-    /// every stack starts from the same state the page allocator's
-    /// zeroed pages used to give.  The guard pages are not touched: they
-    /// are unmapped, and zeroing them is what proves the split kept
-    /// every other page reachable.
+    /// Publish the reserved, armed arena only after clearing the mapped pages of
+    /// each slot. Skip the unmapped guard at the base of each slot.
     pub fn init(base: u64) {
         assert!(base != 0, "kstack: arena base is zero");
         assert!(base.is_multiple_of(SLOT_BYTES), "kstack: arena base {base:#x} is not {SLOT_BYTES:#x}-aligned");
@@ -184,16 +147,9 @@ mod live {
         FREE.alloc().map(|slot| base + slot as u64 * SLOT_BYTES)
     }
 
-    /// Return the slot whose base PA is `base_pa`.  Its mapped pages are
-    /// zeroed first, the way `init` zeroed them once: since the exit
-    /// sweep (plan 09-02, 2026-11-30) a slot is handed out again — until
-    /// then none ever was — and the next process's stack starts from the
-    /// state the first one's did, not from the last one's frames (the
-    /// guard page is unmapped and is not touched).  The zeroing runs
-    /// BEFORE the bit clears: from that moment another CPU may take the
-    /// slot and seed its first frame at its top.  The caller never stands
-    /// on the slot — the deferred reap runs on the Mach scheduler stack,
-    /// and an unwind's on the parent's stack.
+    /// Clear only the mapped pages before releasing the slot bit: another CPU may
+    /// seed a new frame immediately. The caller runs on the scheduler stack or
+    /// the parent's stack during construction unwind.
     pub fn free(base_pa: u64) {
         let base = BASE.load(Ordering::Acquire);
         let in_arena = base != 0
@@ -284,8 +240,7 @@ mod tests {
         assert_eq!(arena_bytes(), MAX_PROCS as u64 * SLOT_BYTES);
     }
 
-    /// A slot is eight pages, and its first is the guard: 32 KiB stacks
-    /// with 28 KiB to run on.
+    /// Check the slot size and the first-page guard at both arena boundaries.
     #[test]
     fn a_slot_is_eight_pages_and_its_first_page_is_the_guard() {
         assert_eq!(SLOT_BYTES, 32 * 1024);

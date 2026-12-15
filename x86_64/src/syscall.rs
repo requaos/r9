@@ -1,23 +1,9 @@
-//! SYSCALL dispatch + the syscall handler set (the aarch64 module's
-//! port).  The wire ABI is frozen (Harvey `amd64/ABI.md`): the syscall
-//! number arrives in BP (`frame.bp` — the 6c RARG), arguments sit at
-//! user `SP+8` in 8-byte slots (SP+0 is the stub's return-address slot;
-//! the stub's spilled arg0 lands exactly at SP+8), and the result is
-//! written to `frame.ax` before the return tail's SYSRETQ carries it
-//! back to user AX.
+//! SYSCALL uses BP for the number and AX for the result. Validate and pin the
+//! return-address slot at user SP along with the argument block at SP+8
+//! before reading the eight-byte slots.
 //!
-//! Invariants (carried from the aarch64 header, re-keyed): the
-//! implemented set is exactly the measured boot-chain set — every other
-//! number is loud-unimplemented (a named unimplemented line + errstr +
-//! -1), never wedged.  EVERY user-VA argument validates against the
-//! calling proc's segment map through the 14-03 usermem surface BEFORE
-//! the kernel reads or writes it, and the STACK RANGE at the captured
-//! SP is validated BEFORE the argument copy from SP+8 (the 9k donor's
-//! order, syscall.c:248-251 — T-14-06).  Locking: the devcons write
-//! path takes the Console MCS lock from syscall context — safe only
-//! because IRQ-context code never contends (the timer tick's println is
-//! cfg(not(dev_exec))-gated, Pitfall 8) and syscall context runs
-//! IRQ-masked.
+//! Local IRQ masking does not serialize syscalls on other CPUs. Release
+//! subsystem spin locks before faulting in user buffers or blocking.
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -39,8 +25,7 @@ use crate::exec;
 use crate::proc::{self, ByteBacking, Proc, ProcState, SegKind, ERRMAX};
 use crate::usermem::{UserSlice, UserSliceMut, UserString};
 
-// The frozen syscall numbers (Harvey sys/src/libc/9syscall/sys.h —
-// the shared table 0..54, identical membership on every arch).
+// Plan 9 syscall numbers shared by both architectures.
 // The amd64 stub quirks (ABI.md's frozen rules): nsec (53) emits NO
 // arg0 spill — dispatch it with no stack read; seek/exits arrive under
 // their _seek/_exits TEXT names with UNCHANGED numbers.
@@ -59,18 +44,13 @@ const CREATE: u64 = 22;
 const FD2PATH: u64 = 23;
 const BRK_: u64 = 24;
 const REMOVE: u64 = 25;
-/// _WSTAT(26) — the donor's retired "old wstat" slot (this tree's 9k
-/// systab maps it to the "old wstat system call - recompile" error);
-/// the 19-03 plan arms all five CPU-03 slots with real semantics, so
-/// it carries the live name-based body (the WSTAT(44) twin).
+/// Compatibility slot: dispatch to the same handler as WSTAT(44).
 const WSTAT_: u64 = 26;
 /// _FWSTAT(27) — the fd-based twin of WSTAT_ (FWSTAT(45)'s body).
 const FWSTAT_: u64 = 27;
 const NOTIFY: u64 = 28;
 const NOTED: u64 = 29;
-/// The segattach family (plan 09-05, STD-K03; the owner's D-04 of
-/// 2026-11-29, PROJECT.md's dated row): the three calls IG-D03's closed
-/// table gains, and no other — 33 (SEGFLUSH) stays loud-None.
+/// SEGFLUSH (33) has no dispatch entry.
 const SEGATTACH: u64 = 30;
 const SEGDETACH: u64 = 31;
 const SEGFREE: u64 = 32;
@@ -83,10 +63,7 @@ const FVERSION: u64 = 40;
 const ERRSTR: u64 = 41;
 const STAT: u64 = 42;
 const FSTAT: u64 = 43;
-/// WSTAT(44)/FWSTAT(45) — the LIVE wstat pair on this ABI: Harvey's
-/// libc stub generator emits `wstat`/`fwstat` (dirwstat/dirfwstat's
-/// callees) against numbers 44/45, with 26/27 the retired old slots
-/// (see WSTAT_ above).
+/// WSTAT and FWSTAT also accept the compatibility numbers 26 and 27.
 const WSTAT: u64 = 44;
 const FWSTAT: u64 = 45;
 const MOUNT: u64 = 46;
@@ -101,9 +78,9 @@ use port::rfork::{
 };
 
 /// The rfork flags this kernel implements.  Any other bit is rejected
-/// with "rfork: unsupported flags".  `RFSTACK` (r9's, plan 09-16) rides
+/// with "rfork: unsupported flags".  `RFSTACK` rides
 /// with `RFPROC | RFMEM` and reads a second argument.  `RFNOLEGACY`
-/// (plan 06-07) is the bit-18 containment flag (D-10).
+/// is the bit-18 containment flag (D-10).
 pub(crate) const RFORK_SUPPORTED: u64 = RFPROC
     | RFMEM
     | RFFDG
@@ -118,7 +95,7 @@ pub(crate) const RFORK_SUPPORTED: u64 = RFPROC
     | RFNOLEGACY
     | RFSTACK;
 
-/// Plan 9 note actions (Harvey sys/include/libc.h — frozen values).
+/// Plan 9 note action values.
 const NCONT: u64 = 0;
 const NDFLT: u64 = 1;
 const NSAVE: u64 = 2;
@@ -133,21 +110,9 @@ const UREG_SIZE: usize = core::mem::size_of::<Ureg>();
 /// calling proc.
 type Handler = fn(&mut Ureg, &mut Proc) -> u64;
 
-/// The dispatch table — Harvey sys.h 0-54 verbatim as Option<fn>
-/// entries.  None -> loud unimplemented at dispatch time.  The
-/// implemented set is the measured boot-chain set (the aarch64
-/// membership carried verbatim — the same shared sys.h table serves
-/// every arch): the fd pair PREAD/PWRITE over the port devices, the
-/// namespace family OPEN/BIND/CHDIR/UNMOUNT/STAT/FSTAT/MOUNT/FVERSION,
-/// the process family EXEC/RFORK/AWAIT/EXITS/NOTIFY/NOTED, the
-/// connectembed family DUP/PIPE/CREATE/FD2PATH, the memory pair
-/// BRK_/SEMACQUIRE/SEMRELEASE, the timer pair ALARM/SLEEP, plus
-/// SEEK/ERRSTR/RENDEZVOUS/NSEC.  19-03 (CPU-03) arms the
-/// REMOVE/WSTAT/FWSTAT five (REMOVE=25, _WSTAT=26, _FWSTAT=27,
-/// WSTAT=44, FWSTAT=45 — exportfs's Xremove/dirwstat/dirfwstat
-/// consumers); OSEEK/FAUTH stay loud-None (the measured evidence
-/// ratified the loud gap, not a silent one).  The kernel's syscall
-/// attack surface is exactly the measured set.
+/// Dispatch by wire number. Unassigned slots and out-of-range numbers return
+/// -1 with errstr. Keep both wstat number pairs routed through the same
+/// argument validation.
 static DISPATCH: [Option<Handler>; 55] = {
     let mut t: [Option<Handler>; 55] = [None; 55];
     t[BIND as usize] = Some(sys_bind);
@@ -286,17 +251,9 @@ pub(crate) fn dispatch_proc(n: u64, frame: &mut Ureg, proc: &mut Proc) -> bool {
 /// the call — resident by construction).  Only then are the slots read
 /// upward from SP+8.
 ///
-/// Width discipline (donor-faithful, carried from the aarch64 port):
-/// every slot is 8 bytes, but int/uint-width arguments are stored by
-/// 6c with a 32-bit store that leaves the slot's upper half as stack
-/// garbage — handlers must likewise mask int-width args to 32 bits
-/// (await's buflen, errstr's n, rfork's flag, the fd args, open's
-/// mode).  Pointer/vlong args occupy the full slot.  **`long` is
-/// 32-bit in Plan 9 C on every arch (6c SZ_LONG=4; only `vlong` is
-/// 64-bit) — pread/pwrite's `long n` is a 32-bit arg on the wire and
-/// must be masked too.**  (Arg0 is always clean: the stub materializes
-/// it from BP, whose upper half the caller's 32-bit op already
-/// zeroed.)
+/// Plan 9 int and long occupy only the low 32 bits of an eight-byte slot; the
+/// upper half may hold stale stack data. This includes pread/pwrite counts.
+/// Pointers and vlong use all eight bytes.
 fn sargs(frame: &mut Ureg, proc: &mut Proc, arity: usize) -> Option<[u64; 5]> {
     let base = frame.sp;
     let block = UserSlice::new(proc, base, 8 + 8 * arity as u64).ok()?;
@@ -341,16 +298,13 @@ pub(crate) fn copy_exec_args(
 ) -> Result<(Vec<u8>, Vec<Vec<u8>>), &'static str> {
     let path = UserString::copy_from(proc, path_va, PATHMAX)?;
     let mut argv: Vec<Vec<u8>> = Vec::new();
-    // The arguments are staged here whole, so the staging is bounded by
-    // the bytes the initial stack will hold: each string with its NUL and
-    // its slot (exec.rs's EXEC_ARGS_BYTES; its fit check is the
-    // authority, with this same message).  Until 2026-11-28 an exec took
-    // at most 32 arguments of 128 bytes.
+    // Bound kernel staging by the same total byte budget as the initial user
+    // stack, including pointer slots and terminators.
     let mut staged = 0usize;
     if argv_va != 0 {
         loop {
             let slot_va = argv_va + 8 * argv.len() as u64;
-            // Force resident + pin the argv slot (plan 17-02, D-01: stack/data
+            // Force resident + pin the argv slot (stack/data
             // pages may have paged out before EXEC).
             let slot = UserSlice::new(proc, slot_va, 8)?;
             let ptr = slot.read_u64(0).ok_or("exec: bad argv slot")?;
@@ -369,8 +323,8 @@ pub(crate) fn copy_exec_args(
 }
 
 /// PWRITE(51): fd, buf, n, offset.  Offset -1 (u64::MAX) is the
-/// streaming channel offset (Harvey libc write() = pwrite(fd, buf, n,
-/// -1LL)); the console ignores offsets, devroot is read-only, devenv
+/// streaming channel offset used by write(fd, buf, n); the console ignores
+/// offsets, devroot is read-only, devenv
 /// honors them, devpipe ignores them.  n is a `long` — 32-bit in
 /// Plan 9 C, so the wire slot's upper half is 6c garbage and must be
 /// masked (the width discipline above).
@@ -537,7 +491,7 @@ fn sys_notify(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     // aarch64 port's, where instructions are 4-byte aligned) refused
     // real handlers.  The donor sysnotify only validates the address;
     // the in-text check below is that validation — a byte of a page the
-    // image's table says executes (plan 09-18).
+    // image's table says executes.
     let in_text = proc.segments.as_ref().is_some_and(|s| s.image.is_exec(handler as usize));
     if !in_text {
         return err(proc, "notify: handler outside text segment");
@@ -834,14 +788,9 @@ fn sys_chdir(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     0
 }
 
-/// UNMOUNT(35): name, old — the donor sysunmount shape (sysfile.c):
-/// `old` (arg 1) is the MOUNT POINT, resolved Amount (no final
-/// redirect); `name` (arg 0) is the MOUNTED SOURCE, resolved
-/// Aopen/OREAD — "if arg[0] is something like /srv/cs or /fd/0, opening
-/// it is the only way to get at the real Chan underneath" — and name ==
-/// nil removes the whole mount point.  (The pre-19-10 shape resolved
-/// the two args with swapped modes — name→Amount, old→Abind — so every
-/// named unmount failed; live-probed 2026-11-16, `unmount '#e' /dev`.)
+/// UNMOUNT(35): resolve the mount point without a final redirect. Open a
+/// named source to obtain the underlying channel from `/srv` or `/fd`; a nil
+/// source removes the whole mount point.
 fn sys_unmount(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 2) else {
         return err(proc, "unmount: bad argument block");
@@ -849,7 +798,7 @@ fn sys_unmount(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let (name_va, old_va) = (args[0], args[1]);
 
     // Copy both user strings BEFORE borrowing the namespace chans: the
-    // copy may demand-page a cold text/data literal (MEM-14), which needs
+    // copy may demand-page a cold text/data literal, which needs
     // `&mut proc`.
     let old = match copy_user_str(proc, old_va, PATHMAX) {
         Ok(s) => s,
@@ -1157,23 +1106,14 @@ fn remove_chan(c: &Chan) -> Result<u64, &'static str> {
     port::namec::remove_chan(c).map(|_| 0)
 }
 
-/// The per-device wstat routing (the donor's dev->wstat dispatch at
-/// wstat()'s c->dev->wstat(c, p, n), sysfile.c:1390).  NO device ports
-/// a wstat arm this era — the 15-06 measured set has rio with no
-/// Wstat and sam using Remove only, and exportfs relays the refusal to
-/// its client — so the routing refuses LOUDLY for every device; a
-/// ported arm joins as a match arm here (devcap::remove's shape).
+/// The device layer has no wstat implementation. Refuse a validated request
+/// rather than reporting a metadata change that never happened.
 fn wstat_chan(_c: &Chan, _stat: &[u8]) -> Result<u64, &'static str> {
     Err("wstat: device does not implement wstat")
 }
 
-/// REMOVE(25): path.  Donor sysremove (sysfile.c:1333-1366): namec
-/// walks the path (NO open — the walk only, the donor's Aremove), the
-/// device's remove arm runs, return 0.  The donor's mount-point guard
-/// (Eismtpt) rides the Chan ismtpt flag r9 does not carry this era —
-/// no measured consumer removes through a mount point (the ported arm
-/// is devcap's registry file), and the loud refusal arm below is the
-/// boundary.
+/// REMOVE(25): walk without opening and dispatch to the device. The channel
+/// carries no separate mount-point flag.
 fn sys_remove(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 1) else {
         return err(proc, "remove: bad argument block");
@@ -1197,12 +1137,8 @@ fn sys_remove(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     }
 }
 
-/// WSTAT(44) and _WSTAT(26): name, edir, nedir — donor syswstat
-/// (sysfile.c:1399-1423): validate the user Stat buffer FIRST
-/// (validaddr + validstat), then namec the name (the donor's Aaccess —
-/// the open-style union redirect), then the device wstat arm.  The
-/// wire result is the device's count (0/positive on success; -1 +
-/// errstr here on every failure shape this era).
+/// WSTAT(44) and _WSTAT(26) validate the stat record before dispatching the
+/// name-based request.
 fn sys_wstat(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 3) else {
         return err(proc, "wstat: bad argument block");
@@ -1280,11 +1216,9 @@ fn wstat_stage_args(
     Ok((name, stat))
 }
 
-/// BRK_(24): addr (malloc's pool growth rides it).  Donor sysbrk_:
-/// set the heap's top (an a.out's bss); libc's sbrk needs 0/-1.  Growth pages
-/// demand-fault as zero pages (the Bss class covers the extended
-/// range); a shrink only lowers the recorded break.  The break never
-/// crosses USTOP.
+/// BRK_(24): map private growth immediately and release whole pages on
+/// shrink. RFMEM moves the break for the family and shares growth frames.
+/// Reject overlap with attachments or the stack window.
 fn sys_brk_(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 1) else {
         return err(proc, "brk: bad argument block");
@@ -1313,7 +1247,7 @@ fn sys_brk_(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     if addr > exec::USTOP {
         return brk_failed(proc, addr, "brk: out of memory");
     }
-    // Plan 09-05: the break cannot grow into an attached segment — the
+    // The break cannot grow into an attached segment — the
     // heap and the segments share the room below USTOP.
     if port::attach::break_meets_segment(&proc.segments.as_ref().unwrap().attached, old_end, addr)
     {
@@ -1377,15 +1311,8 @@ fn sem_word_read(word: &UserSliceMut) -> i32 {
 /// afresh on every iteration (SMP-03: the blocker's wake_pending/arm
 /// pairing is in sys_semacquire's loop and proc::sched()).
 ///
-/// Until 2026-12-06 this was a load, a test and a store — the donor's
-/// three lines without its `cmpswap`.  Two processors in the kernel
-/// together (a releaser back for its word at once, and the process its
-/// release had just woken) read the same unit and both answered 1.
-/// libc's `Lock` then stood at one holder and a spare unit for good:
-/// every later `lock()` passed while another process was inside, and
-/// rio's C pool handed one block to two threads (CI's quick gate under
-/// TCG, `GATE-FAIL rio-not-serving`).  `semrace` counts it: the word
-/// ends a unit rich, and two processes are inside at once.
+/// The test and decrement must be atomic: two contenders can otherwise
+/// consume the same unit and both enter the critical section.
 fn sem_try_acquire(word: &mut UserSliceMut) -> bool {
     let word = sem_word(word);
     loop {
@@ -1879,7 +1806,7 @@ fn sys_fd2path(frame: &mut Ureg, proc: &mut Proc) -> u64 {
 /// follows the donor dupseg shape (the proc.rs port's RFMEM share
 /// machinery).  The non-RFPROC splits re-group the CALLER.
 ///
-/// r9's RFSTACK (plan 09-16) adds a second argument, read only with
+/// r9's RFSTACK adds a second argument, read only with
 /// the flag: the stack pointer the child starts on, in place of the
 /// parent's — the parent's stack pages are the child's, and two
 /// processes cannot run on one stack.  A pointer past the top of user
@@ -2125,26 +2052,12 @@ fn sys_sleep(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         if !proc.note_queue.is_empty() {
             return err(proc, "interrupted");
         }
-        // MILLISECONDS → ticks through the ceiling conversion: q35's
-        // slice is 1 ms (until 2026-12-10 it was 10 ms, and the
-        // inherited aarch64-shaped `ticks() + ms` slept ten times too
-        // long — 01-34's fpprobe finding).  The conversion is the
-        // identity now, and the round-up still holds for a coarser
-        // tick if one ever comes back.
+        // Round positive millisecond requests up to whole timer ticks.
         let deadline = crate::platform::q35::timer::ticks() + ms_to_ticks(ms);
-        // Block until the deadline passes or a note arrives.  Like
-        // every other blocking syscall here (the note-interruptible
-        // contract: a woken caller re-checks and sleeps on again), a
-        // wake is not by itself a reason to return: the kernel wakes a
-        // blocked proc for reasons that are not notes — a child's
-        // exit posts its wait record and wakes the parent whatever the
-        // parent is blocked on (proc.rs's post_wait_record).  Until
-        // 2026-11-27 this blocked ONCE and reported the first wake as
-        // "interrupted": fpprobe's flags-nt sub-leg (two spinner
-        // children, a sleep(1) across their exit) failed on that, at
-        // one CPU and at two.
+        // Recheck after every wake. A stale waiter registration can wake a sleeper
+        // before its deadline without a pending note.
         loop {
-            // SMP-03: clear any stale wake_pending before arming — a
+            // Clear any stale wake_pending before arming — a
             // leftover flag from an unrelated earlier wake would
             // otherwise make sched() return at once; here that costs
             // one more turn of the loop and nothing else.  A wake
@@ -2169,22 +2082,8 @@ fn sys_sleep(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     }
 }
 
-/// ALARM(6): millisecs (an int).  Arm a per-proc alarm whose expiry
-/// posts the "alarm" note; a zero arg clears it.  The return is the
-/// previously-REMAINING ms.
-///
-/// The deadline is TICKS, the argument is MILLISECONDS: q35's timer
-/// slice is `TICK_MS` = 1 ms (1 kHz) since 2026-12-10, so the
-/// conversion is the identity; until then it was 10 ms (100 Hz) and
-/// `now + ms` armed every alarm ten times late.  The aarch64 twin
-/// inherited the same shape harmlessly (its tick was already 1 ms —
-/// tick-identical), which is why the x86_64 port's copy was invisible
-/// until stop C's KVM run: fpprobe's
-/// two ring-3 spin rounds (`note-spin` 200M volatile adds,
-/// `note-regs` 2^31 asm decrements) are sub-second on a KVM host and
-/// finished before the 500 ms late alarm, while the same rounds passed
-/// under the far slower TCG container where 500 ms arrives mid-spin.
-/// `ms_to_ticks` is the ceiling conversion (01-34).
+/// ALARM(6): arm or clear the per-process alarm and return its previous
+/// remaining time in milliseconds. Store the deadline in timer ticks.
 fn sys_alarm(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 1) else {
         return err(proc, "alarm: bad argument block");
@@ -2210,17 +2109,12 @@ fn sys_alarm(frame: &mut Ureg, proc: &mut Proc) -> u64 {
 
 /// Milliseconds → q35 timer ticks.  CEILING, so a sub-tick request still
 /// parks for one tick rather than degenerating into a zero-time yield.
-/// The q35 slice's rate is `timer::TICK_MS`; it is 1 ms since
-/// 2026-12-10 (aarch64's shape), where this conversion is the identity.
+/// At 1 kHz this conversion is the identity.
 const fn ms_to_ticks(ms: u64) -> u64 {
     (ms + crate::platform::q35::timer::TICK_MS - 1) / crate::platform::q35::timer::TICK_MS
 }
 
-// Compile-time pin: every kernel build (`cargo xtask check`/`clippy`/
-// `build`) carries these asserts, so a tick-rate or formula change
-// cannot silently reintroduce the ten-times-late alarm even on a host
-// where the x86_64 host-test leg does not run (the Mac).  The unit test
-// below repeats them on the owner's x86_64 host.
+// Pin the millisecond contract even in cross builds without host tests.
 const _: () = {
     assert!(crate::platform::q35::timer::TICK_MS == 1);
     assert!(ms_to_ticks(0) == 0);
@@ -2254,7 +2148,7 @@ fn quote_status(msg: &str) -> alloc::string::String {
 /// (the status %q-quoted) NUL-terminated into the validated user
 /// buffer and return the record length.  No children ever -> loud -1
 /// errstr.  A note ends the wait: -1 with `interrupted`, the note
-/// delivered at the syscall's return (plan 09-13).
+/// delivered at the syscall's return.
 fn sys_await(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 2) else {
         return err(proc, "await: bad argument block");
@@ -2284,15 +2178,9 @@ fn sys_await(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         if proc.children_live == 0 {
             return err(proc, "await: no children");
         }
-        // A note ends the wait (plan 09-13), once the record and the
-        // children are looked at: the donor's `sleep` — a pending note
-        // keeps a caller from sleeping, and a sleeper a note woke answers
-        // `Eintr` (`sys/src/9k/port/proc.c`: pwait's sleep on
-        // `up->notepending`).  The note itself is delivered at the return
-        // to ring 3.  Until plan 09-13 the wait took none, so nothing ended
-        // a process in `await(2)` while its child lived: the std's exit
-        // kills its threads and goes on, and a `Command`'s child waiter
-        // outlived the exit holding the family's descriptor table.
+        // A queued wait record or the absence of children takes precedence over a
+        // pending note. Otherwise interrupt the wait and deliver the note on return
+        // to user mode.
         if !proc.note_queue.is_empty() {
             return err(proc, "interrupted");
         }
@@ -2302,17 +2190,10 @@ fn sys_await(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     }
 }
 
-/// SEGATTACH(30): attr, class, va, len, fd (segattach(2); plan 09-05,
-/// STD-K03; the five-argument ABI since 2026-12-11).  A new segment of
-/// the `memory` or `shared` class joins the process: `va` rounded down,
-/// `va + len` up, no overlap with any other segment, `va` 0 choosing the
-/// first hole below USTOP from the top down; the two attributes are
-/// `SG_RONLY` and `SG_CEXEC`, any other bit comes to nothing; sixteen
-/// segments at most.  `len` is the whole 64-bit slot, so `#G`'s blobs
-/// and `r9sl`'s guest RAM pass 4 GiB; `fd` is -1 for the anonymous
-/// classes (06-11's ring is the first file-backed class, not wired yet).
-/// Its pages are demand-zero at the first touch (`fault.rs`).  Returns
-/// the segment's base.
+/// SEGATTACH(30): attr, class, va, len, fd. A zero VA selects a free range
+/// below USTOP. Keep the full 64-bit length for GPU blobs and VM memory.
+/// Anonymous classes take fd = -1; ring, GPU and VM mappings use the segment
+/// identified by the descriptor. Return the segment base.
 fn sys_segattach(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 5) else {
         return err(proc, "segattach: bad argument block");
@@ -2384,9 +2265,7 @@ fn sys_segattach(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     // between them, so the test's break is the one the arm left.  A
     // process outside every family takes none.
     let _join = proc.rfmem_family.is_some().then(proc::rfmem_join_enter);
-    // The ranges through a reference: the list is read here and the match
-    // below takes the process mutably.  (Until 2026-12-03 each attach
-    // cloned the whole `Segments`.)
+    // Borrow the ranges for validation before mutating the process below.
     let attempted = proc.segments.as_ref().map(|segments| {
         attach(&segments.image_ranges(), &segments.attached, class, attr, va, len, exec::USTOP)
     });
@@ -2436,7 +2315,7 @@ fn sys_segdetach(frame: &mut Ureg, proc: &mut Proc) -> u64 {
             let segment = crate::sharedseg::remove_attached(proc, at);
             proc.release_pages(segment.base, segment.top);
             // A shared segment's other holders keep it; the last handle's
-            // release frees it (plan 09-05b).
+            // release frees it.
             if let Some(id) = segment.segment {
                 crate::sharedseg::release(id);
             }
@@ -2450,7 +2329,7 @@ fn sys_segdetach(frame: &mut Ureg, proc: &mut Proc) -> u64 {
 /// span `[va, va+len)` inside the segment `va` lies in are released;
 /// the range stays valid and fills with zeros at the next touch.  Every
 /// zero-filled segment serves — an attached one, bss, the stack, the
-/// Tos, and the zero pages of a writable load (plan 09-18) — since their
+/// Tos, and the zero pages of a writable load — since their
 /// pages are all demand-zero; a span meeting a page of an image-backed
 /// kind, or leaving its segment, is refused.
 fn sys_segfree(frame: &mut Ureg, proc: &mut Proc) -> u64 {
@@ -2498,7 +2377,7 @@ fn sys_segfree(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         }
         page += port::mem::PAGE_SIZE_4K;
     }
-    // A shared segment's span is freed for every holder (plan 09-05b).
+    // A shared segment's span is freed for every holder.
     match segments.attached_at(va).and_then(|segment| segment.segment) {
         Some(id) => match crate::sharedseg::free_span(id, base, span.0.start, span.0.end) {
             Ok(_) => 0,
@@ -2514,7 +2393,7 @@ fn sys_segfree(frame: &mut Ureg, proc: &mut Proc) -> u64 {
 /// NSEC(53): NO arguments (the amd64 stub emits no arg0 spill — a
 /// generic SP+8 read would consume the return-address slot, Pitfall
 /// 5).  Return the epoch-nanosecond clock, or the loud no-RTC error —
-/// which a boot whose RTC gave no time still answers (plan 09-04).
+/// which a boot whose RTC gave no time still answers.
 fn sys_nsec(_frame: &mut Ureg, proc: &mut Proc) -> u64 {
     match nsec_now() {
         Some(ns) => ns,
@@ -2643,7 +2522,7 @@ pub(crate) fn exit_tail(proc: &mut Proc, msg: &[u8]) -> ! {
     proc::release_fd_group(&mut proc.fd_group, proc::empty_fdgroup(), port::namec::close_chan);
     proc::rendez_remove(proc);
     // The shared segments this proc held a handle on: released once its
-    // own mappings have gone (plan 09-05b).
+    // own mappings have gone.
     let shared: Vec<_> = proc
         .segments
         .iter()
@@ -2666,14 +2545,8 @@ pub(crate) fn exit_tail(proc: &mut Proc, msg: &[u8]) -> ! {
     proc.state = ProcState::Moribund;
     let pid = proc.pid;
     println!("process {pid} exited: \"{}\"", core::str::from_utf8(msg).unwrap_or("<bad utf8>"));
-    // 17-02 (dev_churn): the per-exit heap marker — the composed churn
-    // venue's memory-side probe.  The kernel-side driver samples the
-    // cursor at its own four points; this line gives the composed gate
-    // (whose venue boots the real Harvey chain, not the driver) the
-    // same vocabulary at per-exit granularity, so its expect driver
-    // bounds the churn window's cursor delta from the kernel's own
-    // emitted numbers.  Sampled AFTER the mapping/Vec frees — the
-    // residue the slope doctrine names is what is left here.
+    // Sample after releasing the process payloads so the churn gate measures
+    // retained heap usage rather than the dying process's live allocations.
     #[cfg(dev_churn)]
     {
         let (used, total) = crate::allocator::heap_stats();
@@ -2685,7 +2558,7 @@ pub(crate) fn exit_tail(proc: &mut Proc, msg: &[u8]) -> ! {
         proc::post_wait_record(proc.parent, pid, msg);
     }
     // And whoever waits for this exit through `#p/<pid>/ctl`'s `waitstop`
-    // (plan 09-13) — a thread's joiner, whatever ended the thread.
+    // — a thread's joiner, whatever ended the thread.
     proc::wake_exit_waiter(proc.table_slot, pid);
     // Last frees — the PML4, the kstack pages, and their tables — are
     // DEFERRED to this CPU's sched loop (defer_root_kstack_reap, 05-24,
@@ -3097,7 +2970,7 @@ mod tests {
     /// addresses (the amd64 fpprobe's handler was refused by the old
     /// word-alignment check, so its notes killed it).  Outside text is
     /// still refused — in a read-only page of the image among the rest
-    /// (plan 09-18: the table says what executes).
+    /// (the table says what executes).
     #[test]
     fn notify_accepts_a_handler_at_an_odd_text_address() {
         let mut mock = MockStack::new("tnotify");
@@ -3243,13 +3116,8 @@ mod tests {
         core::str::from_utf8(&e[..n]).expect("the kernel's own words")
     }
 
-    /// ERRSTR(41) is the donor's swap (`generrstr`, 9/port/sysproc.c:644):
-    /// the kernel's words go out to the buffer, and the buffer's own become
-    /// the errstr.  `werrstr(2)` is this call, and `rerrstr` and the std's
-    /// `cvt` ride it with an empty buffer — which takes the kernel's words
-    /// away, as a read that consumes.  Until 2026-12-08 the kernel copied
-    /// out alone: `werrstr`'s words never arrived, and a read error outlived
-    /// its reading.
+    /// ERRSTR swaps the caller's buffer with the saved message. Supplying an
+    /// empty string consumes the previous error.
     #[test]
     fn errstr_swaps_the_users_words_for_the_kernels() {
         let mut mock = MockStack::new("terrstr");
@@ -3447,11 +3315,7 @@ mod tests {
         }
     }
 
-    /// Test 4 (no collateral arming): other loud-None slots stay None —
-    /// the measured-set discipline is untouched outside the armed sets.
-    /// Plan 09-05 (the owner's D-04 of 2026-11-29, PROJECT.md's dated
-    /// row) moved 30 and 31 out of this list into the named handlers
-    /// below; 33 (SEGFLUSH) joins it.
+    /// Keep unsupported syscall slots unassigned.
     #[test]
     fn other_loud_none_slots_stay_unarmed() {
         // 9 _FSESSION, 10 FAUTH, 33 SEGFLUSH, 36 _WAIT, 48 _MSPRINT?
@@ -3462,11 +3326,8 @@ mod tests {
         }
     }
 
-    /// The segattach family (plan 09-05, STD-K03): 30, 31 and 32 carry
-    /// named handlers by the owner's recorded decision of 2026-11-29
-    /// (D-04: "segattach, segdetach and segfree armed now", IG-D03
-    /// amended, PROJECT.md's dated row) — the three calls the closed
-    /// table gains and no other.
+    /// SEGATTACH, SEGDETACH and SEGFREE have distinct wire slots. SEGFLUSH
+    /// remains unassigned.
     #[test]
     fn segattach_slots_carry_named_handlers() {
         for n in [SEGATTACH, SEGDETACH, SEGFREE] {
@@ -3477,11 +3338,8 @@ mod tests {
         }
     }
 
-    /// The five-argument ABI (2026-12-11): `segattach` takes `fd` — -1
-    /// for the anonymous classes and refused otherwise, so an un-rebuilt
-    /// four-argument caller's stack garbage fails loudly — and both
-    /// `segattach` and `segfree` take `len` as the whole 64-bit slot, so
-    /// a segment at or past 4 GiB attaches and frees symmetrically.
+    /// Pass the fifth argument (fd) and preserve lengths above 4 GiB across
+    /// attach and free.
     #[test]
     fn segattach_takes_five_arguments_and_a_64_bit_len() {
         let mut mock = MockStack::new("tsw");
@@ -3558,7 +3416,7 @@ mod tests {
         assert_eq!(call(&mut mock, SEGFREE, &[(big + 0x10_0000) as u64, 0x2000]), 0);
     }
 
-    /// segfree on a writable load's zero pages (plan 09-18): where a
+    /// segfree on a writable load's zero pages: where a
     /// load's file bytes end is the table's to say (`Image::zero_span`),
     /// and the whole pages after them free as bss's do — the record goes
     /// and the leaf with it.  Refused, with what they touched left alone:
@@ -4081,14 +3939,7 @@ mod tests {
         );
     }
 
-    /// 01-34: the q35 slice is 1 kHz (one tick = 1 ms) since 2026-12-10,
-    /// so the sleep/alarm arguments — MILLISECONDS — are tick counts
-    /// verbatim.  Until then the slice was 100 Hz and the inherited
-    /// aarch64-shaped `now + ms` armed a "50 ms" alarm at 500 ms;
-    /// fpprobe's two ring-3 spin rounds then finished before the alarm on
-    /// a KVM host and reported "handler ran 0 times".  The ceiling keeps
-    /// a sub-tick request from collapsing into a yield if the slice ever
-    /// coarsens again.
+    /// Sleep and alarm both take milliseconds, one tick at the q35 rate.
     #[test]
     fn sleep_and_alarm_convert_milliseconds_to_the_1khz_slice() {
         use crate::platform::q35::timer::TICK_MS;
@@ -4101,13 +3952,8 @@ mod tests {
         assert_eq!(ms_to_ticks(1_000), 1_000);
     }
 
-    /// AWAIT(47) ends on a note, once the record and the children are
-    /// looked at (plan 09-13): the donor's `sleep` — a pending note keeps
-    /// a caller from sleeping, and a sleeper a note woke answers `Eintr`.
-    /// A record that is here with the note is taken first; a caller with
-    /// no child is told so whatever is queued; only then does the note end
-    /// the wait.  Until plan 09-13 the wait took no note, so a process
-    /// awaiting a child that stayed could be ended by nothing.
+    /// An interrupting note ends AWAIT when a child is live but no wait record is
+    /// ready.
     #[test]
     fn await_ends_on_a_note_once_the_record_and_the_children_are_looked_at() {
         let mut mock = MockStack::new("tawait");
@@ -4208,9 +4054,7 @@ mod tests {
     }
 }
 
-// Plan 06-07 made RFNOLEGACY (bit 18) live on purpose; RFNOMNT stays
-// outside the mask.  The three retired crypto flags (CORR-04) no longer
-// exist to test.
+// RFNOLEGACY is supported; RFNOMNT is outside the accepted mask.
 #[cfg(test)]
 mod rfork_mask_tests {
     use super::RFORK_SUPPORTED;

@@ -13,20 +13,11 @@ pub const NMI_TRAPNO: u8 = 2;
 pub const BREAKPOINT_TRAPNO: u8 = 3;
 pub const DOUBLE_FAULT_TRAPNO: u8 = 8;
 
-/// The LAPIC timer's IDT vector — the first vector past the
-/// architectural exception range 0..=31.  The 0x20..=0x3F span is the
-/// spare IRQ span 13-05's IOAPIC lines occupy; every gate already
-/// exists (the stub array and Idt::init cover all 256).
+/// LAPIC timer vector, immediately above architectural exceptions 0..=31.
 pub const TIMER_VECTOR: u8 = 0x20;
 
-// The retired SWAPGS witness-bit discipline (SWAPPED/SWAPPED_CS_OFFSET,
-// CR-01's class): its bit lived in the pushed CS qword's upper bytes,
-// which are only written on the from-user entry arm — a kernel-origin
-// frame inherited stale stack bytes there, and a stale set bit made
-// intrcommon's return swap %gs spuriously (the 14-07 root cause; the
-// discipline is now the donor's: both sides cmpw the saved CS word,
-// which carries only CPU-written selector bits).  Retired with the
-// fix; the history lives in the git log and 14-07's SUMMARY.
+// Both IDT entry paths initialize a per-entry SWAPGS witness. Saved CS alone
+// cannot describe GS during a nested entry or return.
 
 // The SYSCALL entry contract's flat user selectors — the donor's
 // SSEL(si, SsRPL3) re-keyed to r9's GDT order: udata@0x18 → 0x1B
@@ -170,124 +161,19 @@ pub unsafe extern "C" fn intr_stubs() {
         options(att_syntax))
 }
 
-/// Some interrupts require special handling on delivery,
-/// because there is no good way to detect whether `GSBASE` was
-/// swapped with the contenst of `MSR_KERNEL_GS_BASE` by simply
-/// looking at the exception frame on the stack: NMIs, double
-/// faults, and the various debug exceptions fall into this
-/// category.
+/// NMI, #DB, #BP and #DF can interrupt kernel entry or return with kernel CS
+/// but user GSBASE. `intrspecial` reads IA32_GS_BASE instead: each CPU's Mach
+/// lives in the upper canonical half, and user GS bases must stay in the
+/// lower half. RDGSBASE requires CR4.FSGSBASE, which boot does not enable.
 ///
-/// To understand this, consider an NMI and how it may interact
-/// with a non-NMI interrupt handler that is executing in kernel
-/// mode: on receipt of an interrupt, the CPU will look up the
-/// corresponding IDT entry and invoke a gate handler for the
-/// interrupt.  On R9, the handler from the interrupt gate
-/// defined in the IDT is one of the trap stubs created above,
-/// and the trap stub will be invoked with interrupts disabled.
+/// Both entry paths clear the high dword of the saved CS slot at 28(%rsp)
+/// before recording whether this entry swapped. `intrcommon` saves the
+/// interrupted r12, moves the witness to callee-saved r12d and clears the
+/// scratch dword at 19*8+4(%rsp) before exposing Ureg to Rust.
 ///
-/// The trap stub ensures the stack is aligned vis the error
-/// number and then immediately call into `intrcommon`, which
-/// saves registers and then examines the CS segment selector
-/// pushed onto stack by hardware.  If we're already in the
-/// kernel, we just continue executing.  If not, then we
-/// execute a `SWAPGS` instruction, so that `%GSBASE` points to
-/// this CPU's `Mach` and we have access to the (kernel's)
-/// per-CPU data.
-///
-/// While the interrupt gate prohibits delivery of other regular
-/// interrupts, this does not apply to either synchronous
-/// exceptions or to NMIs, which by definition are not maskable.
-/// Since we are in a trap handler, any non-debug synchronous
-/// exception will result in a double fault, and NMIs are
-/// delivered normally.  (An exception is that, when handling
-/// an NMI, delivery of subsequent NMIs is suspended until an
-/// `IRETQ` is executed, but here we're considering the case of
-/// NMI delivery while handling a maskable interrupt).
-///
-/// Thus, there is a race here: when handling a normal interrupt
-/// or synchronous exception, an NMI may be delivered any time
-/// after we have entered the kernel, but before we have
-/// executed `SWAPGS`.  In that case, if we entered via the
-/// normal interrupt handling path, we would see that we were
-/// already in kernel mode and elide the `SWAPGS`, so that when
-/// we entered the rest of the kernel, `%GSBASE` would still be
-/// pointing to whatever it had been set to while running in
-/// user mode, which is clearly wrong.
-///
-/// To address this, when we receive one of these traps, we need
-/// to decide whether to invoke `SWAPGS` by testing something
-/// more reliable than the code segment selector on the stack.
-/// On R9 every kernel `Mach` lives at a canonical kernel-half
-/// virtual address — CPU 0's at `dat::KMACH`, each AP's at its own
-/// distinct kernel-half VA (SMP-02) — so the discriminator is the
-/// ADDRESS CLASS, not one constant: bit 63 of `IA32_GS_BASE` is 1
-/// exactly when it names a kernel `Mach`, and 0 for every canonical
-/// user GS base.  We look at `%GSBASE` itself — through the
-/// IA32_GS_BASE MSR, never `RDGSBASE`: that instruction needs
-/// CR4.FSGSBASE, which the boot CPU never sets (l.S: TCG's
-/// qemu64 cannot), so it raised #UD inside this entry and every
-/// #DB, NMI, #BP and #DF ended in a kernel `trap UD` halt — a
-/// user single-step or int3 included.  Is the sign test safe?
-/// Two cases: if the sign bit is clear (a user GS base), we need
-/// to `SWAPGS`.  If it is set (a kernel Mach base), then one of two
-/// things has happened: either we have already executed `SWAPGS`,
-/// and whatever userspace had set `%GSBASE` to is in
-/// `MSR_KERNEL_GS_BASE`, or we have not executed `SWAPGS` and
-/// userspace had explicitly set `%GSBASE` to a kernel-half address.
-/// In the latter case, `MSR_KERNEL_GS_BASE` will still hold the
-/// address of our `Mach`, and so whether or not we run `SWAPGS` is
-/// moot.
-///
-/// There is also a separate, related, complication we must
-/// handle in the return path.  When returning to userspace, we
-/// want to make sure that we run `SWAPGS` again to restore the
-/// user `%GSBASE` (and stash our `Mach` pointer in
-/// `MSR_KERNEL_GS_BASE`).  But if we simply test the code
-/// segment selector on the stack frame as a proxy for this, we
-/// open ourselves up to the same race as when deciding whether
-/// to invoke `SWAPGS` on entry or not.  Specifically, consider
-/// the case of running in user mode when an ordinary interrupt
-/// is received.  We test against the code segment selector as a
-/// proxy for whether we should `SWAPGS`.  Now suppose that an
-/// NMI is delivered after testing the CS selector, but before
-/// `SWAPGS`: the NMI handler will correctly `SWAPGS` itself,
-/// but when returning from the NMI, we would see that we came
-/// from kernel mode and skip swapping when we go back to the
-/// original interrupt handler.  But that handler had already
-/// observed that we were coming from userspace, and should
-/// will now execute `SWAPGS`, which will undo what the NMI
-/// handler had done: we will now be running in the kernel with
-/// the user `%GSBASE`.
-///
-/// To avoid this, we again need a more robust mechanism to
-/// determine whether we should `SWAPGS` on return: in effect we
-/// need some kind of witness to whether this invocation of the
-/// handler swapped, and our invariant is that, if `%GSBASE` was
-/// swapped on entry, it must be swapped on return.
-///
-/// To handle this, we need some place to stash knowledge that
-/// we ran `SWAPGS`.  Fortunately, the 16-bit code segment
-/// selector is zero-extended and pushed to the trap stack as a
-/// 64-bit word, so we know that there are 48 zero bits at a
-/// known location on the stack.  If we execute `SWAPGS`, we
-/// set one of those bits, and test it on return; if set, we
-/// `SWAPGS` in the return path.
-///
-/// Returning to the example of an NMI received after entry to
-/// a handler due to an interrupt received while in user mode,
-/// and after the comparison against the code segment selectors
-/// but before `SWAPGS`, the NMI handler we will observe that
-/// `%GSBASE` needs to be swapped and will `SWAPGS` and set a
-/// bit in the high part of the CS selector on the stack.  On
-/// return, it will see that the bit is set and `SWAPGS` again,
-/// restoring the user `%GSBASE`.  Now back in the original
-/// interrupt handler, we will `SWAPGS`, again properly setting
-/// `%GSBASE` and setting a bit to restore it on return;
-/// assuming no other intervening NMIs or synchronous exceptions
-/// are delivered, we will observe the bit set in the segment
-/// selector word on the stack, `SWAPGS` to restore the user
-/// `%GSBASE`, clear the bit, and return normally.
-///
+/// Return swaps back exactly when this entry swapped, even across a context
+/// switch. A nested NMI therefore restores the interrupted handler's GS state
+/// before that handler resumes its own SWAPGS sequence.
 /// # Safety
 ///
 /// Invoked directly from trap stubs.
@@ -358,12 +244,8 @@ unsafe extern "C" fn intrregular() {
         options(att_syntax));
 }
 
-/// intrcommon builds up a Ureg structure at the top of the
-/// current proc's kernel stack and invokes the main trap
-/// entry point.
-///
-/// See the icomments on `intrspecial` about return handling for
-/// `SWAPGS` to understand `SWAPPED` etc.
+/// Build the Ureg on the entry stack and preserve the SWAPGS witness across
+/// the Rust trap handler. See `intrspecial` for the nesting rule.
 ///
 /// # Safety
 ///
@@ -612,22 +494,11 @@ pub unsafe extern "C" fn syscallentry() {
         options(att_syntax))
 }
 
-/// syscallreturn — the SYSCALL-path return tail (the donor
-/// l64syscall.s:50-68).  Entered with %rsp at the Ureg base: from the
-/// entry's dispatch call (via its closing jmp), or from any future
-/// first-entry site that plants a frame (the donor's sysrforkret
-/// shape — 14-05's territory).
+/// SYSCALL returns here with RSP pointing to the saved Ureg.
 ///
-/// The dispatch has written its result into the frame's ax slot and
-/// may have rewritten bp (the note-delivery convention passes the
-/// handler's Ureg* through ureg->bp) — both are re-read from the
-/// frame, never assumed live in registers.  The GP registers are
-/// restored from the frame (the entry stored the true user values;
-/// the Rust ABI clobbered the caller-saved set), then the donor's
-/// post-ADDQ choreography: CLI (the dispatch ran spllo), SWAPGS (back
-/// to the user GS base 0), the quartet loads, CX=ip, R11=flags, and
-/// the user sp LAST — the load destroys the frame pointer — then
-/// SYSRETQ (CS/SS derive from STAR).
+/// Reload the result and any note-delivery changes from the frame. Mask
+/// interrupts before restoring user GS. SYSRETQ consumes RCX as IP and R11 as
+/// flags; load the user SP last because it replaces the frame pointer.
 ///
 /// # Safety
 ///
@@ -678,17 +549,8 @@ pub unsafe extern "C" fn syscallreturn() {
         options(att_syntax))
 }
 
-/// The SYSCALL dispatch target — the 14-02 fillable stub's body now
-/// the real module entry (the SHAPE preserved: the asm's CALL target
-/// and argument order unchanged; only the Rust-side body grew, 14-04).
-/// Wire facts (amd64/ABI.md): the number travels in BP/RARG (passed
-/// through as `number` — the same value the entry pushed and frame.bp
-/// holds), arguments sit at the user sp+8 slots, and the result
-/// belongs in the frame's ax slot — this function RETURNS normally;
-/// the return tail reads the frame after.
-///
-/// Unreachable until 14-05's exec bootstrap lands a user image (the
-/// entry is armed-but-idle: SYSCALL only executes from ring 3).
+/// SYSCALL passes BP as `number` and a pointer to the saved Ureg. The return
+/// tail reads the result from the frame's AX slot.
 extern "C" fn syscall(number: u64, frame: &mut Ureg) {
     crate::syscall::entry(number, frame)
 }
@@ -763,7 +625,7 @@ pub unsafe extern "C" fn trap_return(frame: *mut Ureg) -> ! {
 /// one-instruction shadow makes the sti/hlt pair atomic — no interrupt
 /// window opens before the halt parks (the canonical x86 idle idiom).
 pub fn idle_wait() {
-    // SMP-14: the idle window's edges, around the halt — its cycles are
+    // The idle window's edges, around the halt — its cycles are
     // this CPU's idle time.
     port::smp::enter_idle();
     // SAFETY: sti/hlt/cli carry no memory operands (sti/cli DO touch
@@ -789,10 +651,7 @@ pub fn mask_irq() {
     cpu::cli();
 }
 
-/// Park the CPU forever (the clean-halt stop — the aarch64
-/// park_forever role: syscall's all-exited halt, trap()'s dump-and-halt
-/// and the fault paths all converge here).  IF stays masked: only an
-/// NMI can wake it, and nothing this era arms one that returns.
+/// Halt with maskable interrupts disabled. Repeat HLT if an NMI returns.
 pub fn park_forever() -> ! {
     loop {
         // SAFETY: cli;hlt parks; no memory operands.
@@ -801,12 +660,9 @@ pub fn park_forever() -> ! {
 }
 
 extern "C" fn trap(vector: u8, trap_frame: &mut Ureg) -> u32 {
-    // Hardware interrupts (vectors >= 32): dispatch, never the
-    // exception dump — the timer alone fires these until 13-05's
-    // IOAPIC lines arrive.  Under dev_exec the tick's preempt may park
-    // this proc and resume it later, but always back here on its own
-    // kstack: the frame this entry built IS the one the iretq tail
-    // restores.
+    // Hardware vectors include LAPIC timers, IPIs and IOAPIC-routed device
+    // lines. A preempted handler resumes on its own kernel stack with the same
+    // frame for IRETQ.
     if vector >= 32 {
         // SMP-03 (D-22, the 05-22 proven gate): whether this IRQ
         // interrupted RING 3 on this CPU gates preemption — an idle
@@ -830,12 +686,8 @@ extern "C" fn trap(vector: u8, trap_frame: &mut Ureg) -> u32 {
         }
         return 0;
     }
-    // A ring-3-origin synchronous exception under dev_exec: the user
-    // image faulted (this era has no trap-context pager — exec maps
-    // text/data/bss eagerly, so an unhandled user fault is a user bug,
-    // never a kernel one).  The donor faultnote shape: name it, then
-    // kill the process loudly via the exit tail — never the whole-
-    // kernel halt a kernel-origin fault still takes below.
+    // A ring-3 page fault enters the demand pager. Other unhandled user
+    // exceptions take the process exit path; kernel faults halt below.
     #[cfg(dev_exec)]
     {
         if trap_frame.cs & 3 == 3 {
@@ -854,11 +706,7 @@ extern "C" fn trap(vector: u8, trap_frame: &mut Ureg) -> u32 {
                 crate::proc::fault::user_fault(trap_frame, cr2);
                 return 0;
             }
-            // CR2 in the print (the donor faultnote's addr field): a
-            // #PF's faulting address is the first fact a post-mortem
-            // needs — `pc` alone cannot distinguish a NULL deref from
-            // a wild pointer (14-06's chain bring-up needed exactly
-            // this to place boot(8)'s _tos read).
+            // For non-page-fault vectors CR2 may still describe an earlier fault.
             let cr2 = {
                 let v: u64;
                 // SAFETY: a register read with no memory effect.
@@ -876,15 +724,9 @@ extern "C" fn trap(vector: u8, trap_frame: &mut Ureg) -> u32 {
             }
         }
     }
-    // Synchronous exception (0..=31): dump once, then park.  Returning
-    // would re-execute the faulting instruction and loop the dump
-    // forever (observed live at 13-03 bring-up: a 6 MiB serial storm
-    // from one #GP) — the dump-and-park is the aarch64 trap() doctrine,
-    // and the boot-test gate then fails with a small readable capture
-    // instead of a log flood.  Every line is an `iprint!` (2026-12-06):
-    // this CPU may itself hold the print lock — a fault inside a
-    // `print!`, an NMI landing inside a handler — where a `print!` would
-    // wait for its own holder and the dump never reach the wire.
+    // An unhandled kernel exception cannot resume at the faulting instruction.
+    // Report it once with `iprint!` in case the fault interrupted the normal
+    // console lock holder, then halt.
     crate::iprintln!("trap {vector:?}", vector = crate::dat::Trap::from(vector));
     match vector {
         2 => {}
@@ -927,38 +769,20 @@ extern "C" fn trap(vector: u8, trap_frame: &mut Ureg) -> u32 {
     }
 }
 
-/// IRQ dispatch, the aarch64 dispatch_irq shape re-keyed: the entry
-/// stub encoded the vector (the stub array's return-address arithmetic
-/// in intrcommon); the registered handler runs FIRST, THEN the LAPIC
-/// EOI — device work before the acknowledge, never EOI-first (a
-/// level-triggered line still asserted would re-deliver immediately:
-/// the read-to-ack-before-EOI ordering Pitfall 5 pins for the
-/// virtio INTx lines that arrive in 13-05).  Strays print and still
-/// EOI — an EOI-less stray would wedge the LAPIC's in-service state.
-/// The spurious vector skips the EOI per the LAPIC spec (it was never
-/// in service).
+/// Device work precedes EOI: an asserted level-triggered INTx line would
+/// immediately retrigger. Acknowledge stray vectors too, except for the LAPIC
+/// spurious vector, which never entered service.
 ///
-/// `user_interrupted` (the trap frame's cs ring bits) gates every
-/// preempt() call (SMP-03): a tick or resched IPI that interrupted
-/// KERNEL context on this CPU (the sched loop's idle hlt) must not
-/// reschedule — this CPU's `current_proc` is stale there and can name
-/// a proc now Running on a sibling (the 05-22 double-run tear class).
-///
-/// 05-24 (the aarch64 339036f port): preemption is deferred until
-/// AFTER the EOI.  `reschedule()` now PARKS this CPU into its sched
-/// loop (swtch) instead of returning to the interrupted frame, so the
-/// interrupt must already be retired — an active LAPIC in-service line
-/// would gate this CPU's interrupt delivery (the next tick included)
-/// for as long as the preempted proc stays off-CPU.  The LAPIC timer
-/// and both IPIs are edge-triggered, so the Pitfall 5 level-line
-/// caveat does not apply to them; the preemption check is the only
-/// work that moves past the EOI.
+/// Preempt only an interrupted user context, never an idle scheduler. Send
+/// EOI before switching stacks: the interrupted process may not resume for
+/// many ticks, and leaving the vector in service blocks further interrupts of
+/// the same or lower priority.
 fn dispatch_irq(vector: u8, user_interrupted: bool) {
     if vector == crate::platform::q35::lapic::SPURIOUS_VECTOR {
         return;
     }
     port::smp::count(port::smp::CpuEvent::Interrupt);
-    // SMP-14: the interrupt window's outer edge (a nested handler only
+    // The interrupt window's outer edge (a nested handler only
     // raises the depth).  Closed before preempt() may switch away.
     port::smp::enter_irq();
     // Inside the handler (port::console): from here to the EOI a `print!`
@@ -1015,11 +839,11 @@ fn dispatch_irq(vector: u8, user_interrupted: bool) {
     // switch away, and the scheduler's continuation is thread context —
     // its prints take the print lock like any other.
     port::console::leave_interrupt();
-    // SMP-14: close the interrupt window before preempt() (it may not
+    // Close the interrupt window before preempt() (it may not
     // return here; a window left open would count all later time as irq).
     port::smp::exit_irq();
     if resched {
-        // preempt() gates internally on the flag (SMP-03): only a
+        // preempt() gates internally on the flag: only a
         // ring-3 interruption on THIS CPU reschedules.
         crate::proc::preempt(user_interrupted);
     }

@@ -1,8 +1,6 @@
-//! aarch64/src/swap_arch.rs — architecture glue for Phase 17 plan 17-02
-//! (MEM-21/MEM-22/MEM-23: zram frame ops via reusable `SWAP_ALIAS_VA`,
-//! Pass A/B anonymous page-out with software Access Flag second-chance,
-//! fault cancel/page-in/fallback, fork aliasing + RFMEM `Resident(pa)`,
-//! and `#c/swap` hooks).
+//! Anonymous page-out, fault cancellation and page-in, fork and RFMEM swap
+//! ownership, and `#c/swap` hooks. Zram uses `SWAP_ALIAS_VA`; a software
+//! Access Flag supplies second-chance sampling.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -570,14 +568,9 @@ fn restore_proc_leaf_2m(proc: &Proc, va_win: usize, block_pa: u64, kind: SegKind
 
 pub(crate) fn try_cancel_evicting(proc: &Proc, page_va: usize) -> bool {
     let Some(e) = engine() else { return false };
-    // Lock-free fast path: a valid leaf is not being evicted (Pass A clears
-    // it when it marks the page, under `PROC_TABLE`).  Every syscall that
-    // touches a resident user page comes here once per page through
-    // `ensure_user_resident`; until 2026-12-03 each took `PROC_TABLE` and
-    // the engine's state lock to learn that.  A leaf Pass A clears just
-    // after this look makes the access fault again, and that fault — the
-    // leaf absent — takes the lock below.  (The walk reads the live TTBR0:
-    // the calling proc's, which is what every caller runs on.)
+    // Pass A clears the leaf under PROC_TABLE. Check the active TTBR0 first so a
+    // resident page takes neither that lock nor the engine lock. The pin path
+    // rechecks for a concurrent clear.
     if crate::fault::leaf_present(page_va) {
         return false;
     }
@@ -2061,7 +2054,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                             return;
                         }
                         // An `rfork(RFSTACK)` made this proc's stack-segment
-                        // pages one frame in two tables (plan 09-16): the
+                        // pages one frame in two tables: the
                         // copy a swap would free is the other's page.
                         if rec.kind == SegKind::Stack && proc.stack_shared {
                             return;
@@ -2323,7 +2316,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                         return;
                     }
                     // An `rfork(RFSTACK)` made this proc's stack-segment
-                    // pages one frame in two tables (plan 09-16): the
+                    // pages one frame in two tables: the
                     // copy a swap would free is the other's page.
                     if rec.kind == SegKind::Stack && proc.stack_shared {
                         return;
@@ -2372,7 +2365,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
         return 0;
     }
 
-    // One epoch covers the entire Pass A batch (MEM-23, D-08): the other
+    // One epoch covers the entire Pass A batch: the other
     // CPUs are asked to ack now, and the rest is waited for by the tick.
     let seq = port::smp::request_epoch();
     crate::smp::wait_for_epoch(seq, |ms| {
@@ -2889,7 +2882,7 @@ pub(crate) fn fork_rfmem_setup(parent: &mut Proc, child: &mut Proc) -> Result<()
         None => {
             let ds = e.alloc_space()?;
             if let (Some(p_space), Some(segs)) = (parent.private_space, parent.segments.as_ref()) {
-                // Every private page's (plan 09-18): each writable load's,
+                // Every private page's: each writable load's,
                 // and the heap's, wherever it lies.
                 for range in segs.image.private_page_ranges(&segs.heap) {
                     let start_vpn = (range.start() >> 12) as u64;

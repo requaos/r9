@@ -1,34 +1,21 @@
-//! Ring-3 `#PF` demand pager (MEM-14, MEM-15, MEM-16; D-15, D-16, D-18).
-//!
-//! The x86_64 analog of `aarch64/src/fault.rs`, re-keyed to the page-fault
-//! exception (vector 14) and its error code:
+//! Demand paging for ring-3 page faults (vector 14). Error-code bits:
 //!
 //! - bit 0 `P`   — the fault was a protection violation (present page),
 //! - bit 1 `W/R` — the access was a write,
 //! - bit 2 `U/S` — the access came from ring 3,
 //! - bit 4 `I/D` — the access was an instruction fetch.
 //!
-//! `trap.rs` routes ONLY ring-3 vector 14 here.  A kernel-origin fault
-//! (any vector, or ring 0) keeps the dump-and-halt path: a nested page-in
-//! from syscall context could self-deadlock on the page-cache/page-alloc
-//! ranks, so a handler-side bad kernel pointer is a kernel bug, never a
-//! demand-map request.
+//! Kernel faults never trigger recursive page-in: a nested fault could
+//! re-enter the allocator or cache with its locks held. Syscalls explicitly
+//! page in user buffers before accessing them.
 //!
-//! Trap-context invariants (the aarch64 sibling's list, re-keyed):
-//! - IRQs arrive masked and are NEVER unmasked here.
-//! - No locks are held on entry; `PROC_TABLE` is never taken (the calling
-//!   proc's CR3 is live on this CPU, and `current()` is the per-CPU
-//!   `Mach.current_proc` pointer).
-//! - The byte source is stateless-per-call — reentrant here.
-//! - `PAGE_ALLOC` is taken only inside the allocator call and never while
-//!   holding `PAGE_CACHE`.
+//! Entry is IRQ-masked with the caller's CR3 live and no locks held. A
+//! missing leaf with a live record can indicate an eviction; cancel it or
+//! synchronize through PROC_TABLE before retrying.
 //!
-//! Text is SHARED through `palloc.hash` (MEM-16) and mapped strictly
-//! read-only (`PTE_P | PTE_U`, no `PTE_W`, no `PTE_NX`).  Initialised data
-//! is mapped writable with hardware `PTE_D` explicitly clear so the live
-//! evictor can tell an untouched (droppable) page from a written one
-//! (MEM-15).  bss/stack/tos map zeroed pages (D-14: dirty anonymous memory
-//! is never evicted).
+//! Cached text is read-only and executable, rodata read-only and NX. Writable
+//! data starts with PTE_D clear so reclaim can distinguish clean image pages.
+//! Check swap before zero-filling private anonymous pages.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -71,7 +58,7 @@ pub(crate) const PF_INSTRUCTION: u64 = 1 << 4;
 const PTE_P: u64 = 1 << 0;
 const PTE_RW: u64 = 1 << 1;
 const PTE_US: u64 = 1 << 2;
-/// Hardware dirty bit (MEM-15): set by the CPU on the first store.
+/// Hardware dirty bit: set by the CPU on the first store.
 pub(crate) const PTE_D: u64 = 1 << 6;
 const PTE_NX: u64 = 1 << 63;
 /// Physical-address mask inside a leaf entry.
@@ -81,7 +68,7 @@ const PTE_PA_MASK: u64 = 0x000f_ffff_ffff_f000;
 const USER_TEXT_RO: u64 = PTE_P | PTE_US;
 /// User data/bss/stack/tos: present, r/w, user, no-execute.
 const USER_DATA_RW: u64 = PTE_P | PTE_RW | PTE_US | PTE_NX;
-/// The image's read-only data (plan 09-18): present, user, read-only,
+/// The image's read-only data: present, user, read-only,
 /// no-execute.
 const USER_DATA_RO: u64 = PTE_P | PTE_US | PTE_NX;
 
@@ -105,12 +92,10 @@ impl PfError {
     }
 }
 
-/// True when `cr2` names a kernel (top-half) address — the demand pager
-/// must never satisfy such a fault from a ring-3 trap (T-05-35).  The
-/// kernel half begins where the user's 128 TiB end: at the direct map's
-/// base, which is below KZERO — the Mach window and the device alias
-/// live there too (until 2026-11-27 the bound was KZERO, and a ring-3
-/// fault at those addresses reached the segment classifier instead).
+/// Test the upper canonical half, including the direct map and MMIO below
+/// KZERO. Four-level user addresses end at `(1 << 47) - 1`; the gap up to
+/// DIRECT_BASE is noncanonical and does not produce user page faults. This
+/// predicate alone does not validate a user pointer.
 pub(crate) fn is_kernel_address(cr2: u64) -> bool {
     cr2 >= crate::directmap::DIRECT_BASE
 }
@@ -132,10 +117,8 @@ pub fn user_fault(frame: &mut Ureg, cr2: u64) {
     let Some(mut proc) = proc::current() else {
         panic!("user fault with no current process cr2={cr2:#x}");
     };
-    // The classification, once, through a reference: the ranges do not
-    // change under a fault (a list changes only in its own process's
-    // syscalls), and the kind is all this handler needs of the segments.
-    // (Until 2026-12-03 every fault cloned the whole `Segments`.)
+    // Borrow the segment map only for classification; page-in needs mutable
+    // access to the process.
     let Some(segments) = proc.segments.as_ref() else {
         unresolvable(frame, cr2, "segments");
     };
@@ -184,7 +167,7 @@ pub fn user_fault(frame: &mut Ureg, cr2: u64) {
             return;
         }
         // A write to a read-only attached segment's page is the guard
-        // page of a thread stack (plan 09-05): named as what it is, by the
+        // page of a thread stack: named as what it is, by the
         // record's own kind; so is a write to the image's read-only data.
         let record = crate::maplog::lookup_mapping(&proc.mapping_log, page_va);
         let access = match (err.write, record.map(|rec| rec.kind)) {
@@ -204,7 +187,7 @@ pub fn user_fault(frame: &mut Ureg, cr2: u64) {
     }
 
     // The image's pages — text, read-only data, initialised data — come
-    // from its table (plan 09-18): what each reads and what key it is
+    // from its table: what each reads and what key it is
     // cached under are the table's word.
     let resolved = match kind {
         Some(kind @ (SegKind::Text | SegKind::Rodata)) => {
@@ -226,9 +209,9 @@ pub fn user_fault(frame: &mut Ureg, cr2: u64) {
         // The stack range IS the 16 MiB growth bound — a Stack
         // classification is always in-bounds.
         Some(SegKind::Stack) => page_in_zeroed(&mut proc, page_va, SegKind::Stack),
-        // An attached segment's page (plan 09-05): demand-zero, mapped
+        // An attached segment's page: demand-zero, mapped
         // with the leaf its kind names — read-only under SG_RONLY; a
-        // shared segment's page through the segment's map (plan 09-05b).
+        // shared segment's page through the segment's map.
         Some(kind @ (SegKind::Attached | SegKind::AttachedReadOnly)) => {
             page_in_attached(&mut proc, page_va, kind)
         }
@@ -492,7 +475,7 @@ fn page_in_bulkpage(
 }
 
 /// Zero + fill one page through the KZERO alias with what the table says
-/// it reads (plan 09-18): `len` bytes of the image at `file_off`, into the
+/// it reads: `len` bytes of the image at `file_off`, into the
 /// page at `into`, zeros about them.  A segment's bytes end where the
 /// table says — the file holds the symbol table and the next segment's
 /// bytes past them, and a page's tail that must stay zero stays zero.
@@ -524,8 +507,8 @@ pub(crate) fn record_mapping(proc: &mut Proc, page_va: usize, pa: u64, kind: Seg
         .map_err(crate::swap_arch::oom_reason)
 }
 
-/// An attached segment's page (plan 09-05): a private segment's is
-/// demand-zero; a shared one's is the segment's (plan 09-05b, D-16) —
+/// An attached segment's page: a private segment's is
+/// demand-zero; a shared one's is the segment's —
 /// found in its map, or placed there now for every holder to find.
 fn page_in_attached(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<(), &'static str> {
     let shared = proc
@@ -542,7 +525,7 @@ fn page_in_attached(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<()
 /// Page-in a zeroed bss/stack/tos/attached page.  `alloc_phys_page`
 /// already zeroes the frame through the seam; the mapping is the kind's
 /// leaf — writable, no-execute, and read-only for an `SG_RONLY` attached
-/// segment's page (plan 09-05), the same leaf the fork's copy arm and
+/// segment's page, the same leaf the fork's copy arm and
 /// exec's re-map give a record of that kind.
 fn page_in_zeroed(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<(), &'static str> {
     if crate::swap_arch::try_page_in_private(proc, page_va, kind)? {
@@ -603,7 +586,7 @@ fn leaf_present(proc: &Proc, page: usize) -> bool {
 
 /// Force every page in `[start, end)` resident.  A writable range rejects
 /// read-only text (T-05-35) and marks touched Data pages dirty so a kernel
-/// write into an untouched buffer is never dropped (MEM-15).
+/// write into an untouched buffer is never dropped.
 pub(crate) fn ensure_user_resident(
     proc: &mut Proc,
     start: usize,
@@ -615,14 +598,8 @@ pub(crate) fn ensure_user_resident(
     }
     let mut page = start & !(PAGE_SIZE_4K - 1);
     while page < end {
-        // A promotion in flight over a shared segment's page keeps its
-        // leaves until it clears them: wait it out, whatever the leaf says.
-        // Then a present leaf says mapped, resident and not being evicted
-        // in one walk of the table (Pass A clears the leaf when it marks a
-        // page, and a sweep takes the record only after the leaf).  Until
-        // 2026-12-03 every resident page cost two reads of the log and this
-        // walk besides.  What a sweep takes after this look is the pin
-        // path's to find: it reads the log again when it pins.
+        // Wait out promotion before trusting a present leaf. The subsequent pin
+        // rechecks the mapping in case reclaim starts after this lookup.
         let mut mapped = !crate::sharedseg::wait_if_promoting(proc, page) && leaf_present(proc, page);
         if !mapped && crate::maplog::lookup_mapping(&proc.mapping_log, page).is_some() {
             // Absent: Pass A in flight (a promotion has been waited out above).
@@ -669,7 +646,7 @@ pub(crate) fn ensure_user_resident(
                     page_in_zeroed(proc, page, growth)?;
                 }
             }
-            // An attached segment's page (plan 09-05): paged in with its
+            // An attached segment's page: paged in with its
             // kind's leaf; a kernel write into a read-only one is refused
             // as a write to text is — a `read` whose buffer is a guard
             // page errors, it never maps the guard writable.  A shared
@@ -749,9 +726,8 @@ mod tests {
         assert!(!e.present && !e.write && !e.user && !e.instruction);
     }
 
-    /// MEM-14 encoding: a top-half address (from the direct map's base
-    /// up) is a kernel address and must be rejected (T-05-35); every
-    /// user-half address passes.
+    /// Check the kernel threshold, not canonicality. `DIRECT_BASE - 1` lies in
+    /// the noncanonical hole; the final assertion uses the last user page.
     #[test]
     fn kernel_address_rejection() {
         assert!(is_kernel_address(KZERO));
@@ -783,7 +759,7 @@ mod tests {
         assert_eq!(leaf_masks_pa(0x000f_ffff_ffff_f000 | PTE_NX), 0x000f_ffff_ffff_f000);
     }
 
-    /// Plan 09-18: the leaf a demand page of the image maps with.  Text is
+    /// The leaf a demand page of the image maps with.  Text is
     /// read-only and executable; the image's read-only data is read-only
     /// and no-execute; data is writable, no-execute, dirty-clear.  The
     /// record's kind names the same leaf for rodata (the fork's copy arm
@@ -799,7 +775,7 @@ mod tests {
         assert_ne!(leaf_for(SegKind::Data) & PTE_RW, 0);
     }
 
-    /// Plan 09-18: a page is filled with what the table says it reads.  A
+    /// A page is filled with what the table says it reads.  A
     /// text page is the image's from its first byte; a read-only segment
     /// that begins inside its page reads from its own start, and what lies
     /// below its first byte stays zero; the bytes past a segment's end in

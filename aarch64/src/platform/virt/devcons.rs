@@ -1,4 +1,4 @@
-// Racy to start.
+// Publish the virt UART before enabling interrupts or starting secondaries.
 
 use core::cell::SyncUnsafeCell;
 use core::mem::MaybeUninit;
@@ -14,9 +14,7 @@ pub fn init(dt: &DeviceTree) {
     Console::set_uart(|| {
         let uart = Pl011Uart::new(dt);
 
-        // Return a statically initialised Pl011Uart.  If that couldn't be
-        // done for some reason, return Err and hope that things work out
-        // regardless.
+        // Only publish a fully initialized UART.
         match uart {
             Ok(uart) => {
                 static UART: SyncUnsafeCell<MaybeUninit<Pl011Uart>> =
@@ -43,10 +41,8 @@ pub fn init(dt: &DeviceTree) {
     port::console::set_mirror(port::devdraw::console_write);
 }
 
-/// devcons device read: drain the PL011 RX ring into `buf`,
-/// returning the byte count — 0 on empty (no blocking console-read this
-/// phase).  Under cfg(not(dev_exec)) no RX ring exists (bytes echo
-/// instead), and no EL0 reader can exist either — return 0.
+/// Drain PL011 first, then fill any remaining space from VirtIO input on
+/// GPU profiles. Return zero when empty; devcons handles blocking.
 #[cfg(dev_exec)]
 pub fn cons_read(buf: &mut [u8]) -> usize {
     let serial = super::pl011::cons_rx_drain(buf);

@@ -1,16 +1,9 @@
-//! Plan 9 a.out loader + exec image management: parse
-//! and validate the big-endian header, record the segment map, map the
-//! data+bss pages EAGERLY (see install_image), and seed exactly
-//! TWO eager stack-side pages (the zeroed Tos page at the top and the
-//! seed page below it — the stack grows down away from the Tos) + the
-//! forkret-shaped TrapFrame on the proc's kernel stack.
-//! Text/stack/tos fault in on demand: text pages arrive via
-//! fault.rs from the paqfs byte source; stack/tos faults map zero pages.
+//! Load Plan 9 a.out and ELF images. Install writable loads and the initial
+//! heap eagerly, then map the Tos page and the stack seed below it. Read-only
+//! image pages and deeper stack pages fault in on demand.
 //!
-//! exec_into is the first-exec path (main9's exec_bootstrap);
-//! exec_replace is the EXEC syscall's replace-the-running-image path
-//! (parse first, free second, seed third, then rewrite the live trap
-//! frame in place).
+//! `exec_into` seeds a new TrapFrame. `exec_replace` validates the new image
+//! before releasing the old one and rewriting the live frame.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -39,8 +32,7 @@ pub const USTKSIZE: usize = 16 * 1024 * 1024;
 /// Ceiling for text/data/bss VAs.
 pub const USTOP: usize = USTACKTOP - USTKSIZE;
 
-// --- a.out format (Harvey sys/include/a.out.h; verified against
-// a real 7l binary's bytes) ---
+// Plan 9 a.out layout emitted by 7l.
 /// R_MAGIC arm64: _MAGIC(HDR_MAGIC, 28).
 const R_MAGIC_AARCH64: u32 = 0x8C47;
 /// HDR_MAGIC header size: 8×BE u32 + the BE u64 entry at bytes 32..39;
@@ -52,14 +44,10 @@ pub const INITTEXT: usize = 0x10000 + HDR_SIZE;
 /// mapping, so text pages map from 0x10000 and the fault handler's text
 /// file offset is pageVA - 0x10000.
 pub const TEXT_MAP_BASE: usize = 0x10000;
-/// Harvey sizeof(Tos) on aarch64 (sys/include/tos.h: 88 bytes) — the Tos
-/// page is mapped zeroed; r9 never writes Tos fields this phase (Harvey
-/// getpid reads #c/pid, not Tos — cheap insurance only).
+/// Size of the arm64 Tos structure, excluding the alignment gap above it.
 const TOS_SIZE: usize = 88;
-/// `tos->cyclefreq`'s offset in Tos: after the 40-byte `prof` struct
-/// (x86_64/src/exec.rs's constant; plan 09-04's one written field).  The
-/// kernel writes the generic counter's rate here at every exec so the
-/// std's `Instant` can scale CNTVCT_EL0 (plan 09-14).
+/// `cyclefreq` follows the 40-byte `prof` structure. On virt the kernel
+/// publishes the generic counter rate for `Instant` to scale CNTVCT_EL0.
 #[cfg(platform = "virt")]
 const TOS_CYCLEFREQ: usize = 40;
 /// Cap on exec args — the initial stack frame must fit the seed page
@@ -260,7 +248,7 @@ fn read_aout(backing: &ByteBacking) -> Result<AoutHeader> {
     Ok(h)
 }
 
-/// What a binary's header states before anything is mapped (plan 09-18):
+/// What a binary's header states before anything is mapped:
 /// the image's table, and the heap — `[base, break)`, the one range a
 /// break moves.  An a.out's is its bss, with the break standing at its
 /// end; an ELF's is empty, at the page after the image.
@@ -509,14 +497,8 @@ fn aout_loaded(aout: &AoutHeader, file_len: u64) -> Result<Loaded> {
 /// The segment map a loaded image makes: its table, its heap, the stack
 /// window and its Tos, and the attached segments an exec leaves in place.
 fn segments_for(loaded: Loaded, attached: Vec<AttachedSeg>) -> Segments {
-    // The Tos page is the TOP page and the seed page is just below it
-    // (plan 09-14): the stack grows DOWN from the seed block, so the
-    // kernel's Tos page must lie above it.  Until plan 09-14 the Tos was
-    // the page BELOW the seed page, inside the stack's growth window:
-    // a process a few KiB deep into its stack wrote over the Tos's
-    // cyclefreq and the thread-locals' slot (measured: `#c/sysstat`'s
-    // read through `fs::read_to_string` pushed the std's stack across
-    // the page boundary).
+    // Keep Tos above the downward-growing stack so deep frames cannot overwrite
+    // cyclefreq or the thread-local slot.
     let stack = VirtRange::with_end(USTACKTOP - USTKSIZE, USTACKTOP - PAGE_SIZE_4K);
     let tos = VirtRange::with_end(USTACKTOP - PAGE_SIZE_4K, USTACKTOP);
     Segments { image: loaded.image, heap: loaded.heap, stack, tos, attached }
@@ -527,13 +509,8 @@ fn aout_segments(aout: &AoutHeader, file_len: u64, attached: Vec<AttachedSeg>) -
     Ok(segments_for(aout_loaded(aout, file_len)?, attached))
 }
 
-/// Record the segment map + the demand-page byte source + the proc name,
-/// eagerly map the image's private pages, then seed the two eager
-/// stack-side pages.  Shared by first-exec (exec_into) and image
-/// replacement (exec_replace); returns (user_sp, tos_va).  `segments`
-/// carries the attached segments the new image leaves in place — empty
-/// for a first exec, the survivors of exec's division for a replacement
-/// (plan 09-05).
+/// Install private image pages, seed the stack and Tos, and return (user_sp,
+/// tos_va). Only image replacement can supply surviving attachments.
 fn install_image(
     proc: &mut Proc,
     source: ByteSource,
@@ -555,28 +532,16 @@ fn install_image(
     // records; the record replaces the prior image's.
     proc.record_argv(args);
 
-    // MEM-16: a new exec generation, mixed into untouched-data cache keys.
+    // A new exec generation, mixed into untouched-data cache keys.
     proc.exec_gen = proc.exec_gen.wrapping_add(1);
 
-    // Map the
-    // image's private pages EAGERLY — every writable load's, and the
-    // heap's (plan 09-18: the table's to say; until this, the data
-    // range's pages and the bss range's).  7c places string literals and
-    // statics in data, and a real binary (boot(8)) passes them to
-    // syscalls without any prior EL0 touch — early measured binaries
-    // never showed this because libc fmt read their buffers to format
-    // them ("always resident by call time").  validate_user_range is a
-    // membership check and nested demand-paging from syscall context is
-    // forbidden, so an unread literal page aborted at EL1h.  Eager
-    // residency of the private pages is the resolution that keeps BOTH
-    // rules: no nested paging anywhere, and the demand-paged set is
-    // unchanged — text, the image's other read-only pages, the stack and
-    // the Tos stay demand-paged.
+    // Seed writable loads and the initial heap, including data literals passed
+    // directly to syscalls. `usermem` can also fault in and pin a buffer that
+    // has since been evicted.
     proc.text_source = Some(source);
     map_private_eager(proc)?;
 
-    // SEED: the two eager stack-side pages — the zeroed Tos page at the
-    // top and the seed page just below it.
+    // Seed Tos above the argument page so the stack grows away from it.
     seed_user_pages(proc, args)
 }
 
@@ -633,7 +598,7 @@ fn map_private_eager(proc: &mut Proc) -> Result<()> {
                 map_one_user_page(proc, page_va, Entry::rw_user_data(), SegKind::Bss)?;
             }
             EagerPage::Data(read) => {
-                // MEM-15: initialised data starts READ-ONLY (EL0 and EL1); the first
+                // Initialised data starts READ-ONLY (EL0 and EL1); the first
                 // write fault promotes it to AllRw and marks it dirty.  The bytes are
                 // written through the kernel KZERO+PA alias, never a writable user
                 // mapping.
@@ -653,7 +618,7 @@ fn map_private_eager(proc: &mut Proc) -> Result<()> {
                 source
                     .read_at(read.file_off, &mut dst[read.into..read.into + read.len])
                     .map_err(|_| "exec: data page-in read failed")?;
-                // MEM-16: register the untouched page as droppable (evictable under
+                // Register the untouched page as droppable (evictable under
                 // pressure until the first write).  The reverse-map entry goes in
                 // BEFORE the frame: once the frame is cached it is droppable, and
                 // an evictor finding no entry would treat it as unmapped and free
@@ -677,13 +642,8 @@ fn map_private_eager(proc: &mut Proc) -> Result<()> {
     Ok(())
 }
 
-/// First exec (the boot_init path): parse the binary's
-/// header through the paqfs window, record segments + the byte source, seed
-/// the two eager pages + the forkret frame, and leave the proc Ready.
-///
-/// `image` is the mapped paqfs initrd; `bin` is the binary's PaqDir inside
-/// it.  Text, stack and Tos pages fault in on demand; data+bss
-/// are mapped eagerly (the cold-syscall-argument fix).
+/// First exec: record the paqfs byte source for demand paging, install
+/// private and seed pages, and leave the proc Ready with a forkret frame.
 pub fn exec_into(
     proc: &mut Proc,
     image: &'static [u8],
@@ -705,7 +665,7 @@ pub fn exec_into(
     let frame = seed_exec_frame(proc.kstack_top, entry, user_sp as u64, tos_va as u64);
     proc.frame = frame;
     proc.state = ProcState::Ready;
-    // SMP-11: the frame-seeded proc is now schedulable — enter it into
+    // The frame-seeded proc is now schedulable — enter it into
     // the run queues (Ready ⟺ enqueued; an idle CPU is IPI'd).  The
     // bootstrap first proc's entry goes stale when activate_first makes
     // it Running directly (pick_next skips non-Ready entries); every
@@ -834,7 +794,7 @@ pub fn exec_replace(
     // frame whose pc/sp name freed text pages.)
     check_seed_fit(args)?;
 
-    // Exec's division of the attached segments (plan 09-05), BEFORE
+    // Exec's division of the attached segments, BEFORE
     // anything is freed: one with SG_CEXEC, or meeting the new image,
     // is released with everything else; the rest are inherited with
     // their pages — off the log and out of the table here, so that
@@ -868,14 +828,9 @@ pub fn exec_replace(
     // the table.  libthread's procexec depends on it: its exec-status
     // pipe write end is opened OWRITE|OCEXEC, and the parent's status
     // read only sees EOF when the exec'ed child's copy closes here.
-    // Donor sysexec clears the note machinery (9front sysproc.c:
-    // freenotes + notify=nil + noteureg=nil): a stale handler VA would
-    // redirect note delivery into the NEW image, and queued
-    // notes named the old image's context.  It stands right before the
-    // close-on-exec sweep and after everything that can still fail, as
-    // x86_64's exec.rs has it (plan 09-11, which says why at length):
-    // the sweep is how a parent learns an exec took, and a note posted
-    // on that news must outlive this exec.
+    // Clear stale handler addresses and queued notes after validation but before
+    // the close-on-exec sweep. Closing a descriptor can tell a parent that exec
+    // succeeded; notes posted in response must survive.
     proc.notify_handler = None;
     proc.note_queue.clear();
     proc.note_ureg = 0;
@@ -891,7 +846,7 @@ pub fn exec_replace(
     // freeing its page — no stale translation can point at recycled pages.)
     proc.free_user_mappings();
     proc.private_space = crate::swap_arch::alloc_space();
-    // The released attached segments' handles go with them (plan 09-05b);
+    // The released attached segments' handles go with them;
     // the inherited ones keep theirs.
     for segment in &released {
         if let Some(id) = segment.segment {
@@ -951,11 +906,9 @@ fn check_seed_fit(args: &[&[u8]]) -> Result<()> {
     Ok(())
 }
 
-/// Map the two eager exec pages into the proc's (not-yet-active) root table
-/// and write the initial stack frame ([argc][argv0]…[nil] + arg strings) via
-/// the seed page's KZERO-offset physical alias — direct physical writes are
-/// the correct edit path for an inactive table.
-/// Returns (user_sp, tos_va).
+/// Map the stack seed and Tos. Write through their kernel aliases so the same
+/// path works for both the inactive first-exec root and the live root used by
+/// exec replacement. Return (user_sp, tos_va).
 fn seed_user_pages(proc: &mut Proc, args: &[&[u8]]) -> Result<(usize, usize)> {
     if args.len() > MAX_ARGS {
         return Err("exec: too many args");
@@ -965,20 +918,16 @@ fn seed_user_pages(proc: &mut Proc, args: &[&[u8]]) -> Result<(usize, usize)> {
     let tos_page_va = USTACKTOP - PAGE_SIZE_4K;
     let _tos_page_pa = map_one_user_page(proc, tos_page_va, Entry::rw_user_data(), SegKind::Tos)?;
 
-    // Tos sits 16-aligned at the top of the top page, the seed page just
-    // below it (the stack grows down away from both; see segments_for).
-    // Of Tos the kernel writes one field, cyclefreq (plan 09-04): the
-    // generic counter's rate, which the std's `Instant` scales CNTVCT_EL0
-    // by (plan 09-14).  The rest is zeroed (getpid reads #c/pid).
+    // Tos is 16-byte aligned in its own page. Only `cyclefreq` is initialized to
+    // a nonzero value on virt.
     let tos_va = (USTACKTOP - TOS_SIZE) & !0xf;
     // virt is the userland venue (dev_exec); the other boards compile this
     // loader for their host-test leg and have no generic timer module.
     #[cfg(platform = "virt")]
     {
         let cyclefreq = crate::platform::timer::raw_counter_freq();
-        // SAFETY: tos_page_pa's KZERO+PA alias is mapped r/w by
-        // map_one_user_page above, and tos_va + TOS_CYCLEFREQ + 8 lies
-        // inside the Tos page (EFA0+40+8 = EFD0 < F000 on virt's USTACKTOP).
+        // SAFETY: map_one_user_page installed the writable kernel alias. The
+        // eight-byte cyclefreq at offset 40 fits inside the 88-byte Tos.
         unsafe {
             let kbase = physaddr_as_ptr_mut_offset_from_kzero::<u8>(_tos_page_pa) as usize;
             ((kbase + (tos_va + TOS_CYCLEFREQ - tos_page_va)) as *mut u64)
@@ -1030,10 +979,8 @@ fn seed_user_pages(proc: &mut Proc, args: &[&[u8]]) -> Result<(usize, usize)> {
     Ok((cursor, tos_va))
 }
 
-/// Allocate one phys page, map it into the proc's (inactive) root table at
-/// `va` — map_to's temp-recursive dance edits inactive tables — and map the
-/// same page at KZERO+PA in the kernel table for content writes (the
-/// KZERO+PA convention).  Zero the page and append to the mapping log.
+/// Install the user leaf and a writable kernel alias, then zero the frame and
+/// publish the log record.
 fn map_one_user_page(
     proc: &mut Proc,
     va: usize,
@@ -1041,11 +988,9 @@ fn map_one_user_page(
     kind: SegKind,
 ) -> Result<PhysAddr> {
     let pa = pagealloc::allocate_physpage().map_err(|_| "exec: page alloc failed")?;
-    // SAFETY: proc.root_table names the proc's pagealloc'd root table
-    // (construction invariant), written through its KZERO+PA kernel alias.
-    // SMP-03: the proc is under construction on THIS CPU (never enqueued
-    // yet — exec_into publishes it at the tail), so no other CPU can run
-    // or edit it; the map_to writes land in a table no TTBR0 names yet.
+    // SAFETY: the proc owns a live root mapped at KZERO + PA. The process is
+    // either not yet runnable or executing its own replacement here. `map_to`
+    // handles both inactive and current roots.
     unsafe {
         let mut physalloc = PhysPageAllocator {};
         let mut vmt = VmTraitImpl {};
@@ -1080,8 +1025,8 @@ fn map_one_user_page(
             )
             .is_err()
         {
-            // SAFETY: `proc.root_table` is under construction on this CPU; roll
-            // back the unrecorded user leaf before returning `pa` to pagealloc.
+            // SAFETY: the same live root still owns the unrecorded leaf. Clear it before
+            // returning the frame to the allocator.
             unsafe {
                 let _ = (*proc.root_table).map_to(
                     &mut physalloc,
@@ -1103,9 +1048,7 @@ fn map_one_user_page(
         .insert(MappingRecord::at(va, pa.addr() as usize, kind))
         .is_err()
     {
-        // A page without its record is one no exit walk ever frees: the
-        // mapping and the page go back here.  (The proc is under
-        // construction on this CPU, as above.)
+        // Roll back here: the exit walk cannot find an unrecorded page.
         let mut physalloc = PhysPageAllocator {};
         let mut vmt = VmTraitImpl {};
         // SAFETY: proc.root_table names the proc's own root table (the
@@ -1126,10 +1069,8 @@ fn map_one_user_page(
     Ok(pa)
 }
 
-/// Seed the forkret-shaped TrapFrame at the top of the proc's kernel stack
-/// (9front execregs + touser shape).  The
-/// frame IS Harvey's Ureg (the published layout — the const asserts and
-/// xtask ureg-check pin it); kstack_top - 288 keeps it 16-aligned.
+/// Seed the forkret frame. Subtracting the 288-byte TrapFrame stride from the
+/// kernel stack top preserves 16-byte alignment.
 pub fn seed_exec_frame(
     kstack_top: usize,
     entry: u64,
@@ -1146,13 +1087,7 @@ pub fn seed_exec_frame(
     frame_ptr
 }
 
-// The #! pre-pass host pins (Harvey 20-17 Task 1, the aarch64 host-test
-// battery): the x86_64 19-03 shebang_pass pins ported for the pure half.
-// The interpreter re-exec pins (exec_with_shebang_*, the recursion cap
-// and the plain-path short read) build a proc with new_user_proc, which
-// is not host-runnable on aarch64 (pagealloc has no memory on the host,
-// Harvey 20-12); the live `boot-r9-cpu` gate's shebang leg (the baked
-// #! cpurc calling the #! /lib/shebangecho) covers them.
+// Host tests exercise the shebang parser without constructing a process.
 #[cfg(test)]
 mod shebang_tests {
     use super::{MAX_ARGS, R_MAGIC_AARCH64, ShebangExec, shebang_pass};
@@ -1285,7 +1220,7 @@ mod shebang_tests {
     }
 }
 
-/// Plan 09-18: the loadable-segment table an a.out header fills, pinned
+/// The loadable-segment table an a.out header fills, pinned
 /// against the three ranges it stands beside — the consumers still read
 /// those, and each crosses to the table on this.
 #[cfg(test)]
@@ -1459,7 +1394,7 @@ mod table_tests {
         }
     }
 
-    /// Plan 09-18: what exec maps eagerly is the table's to say — every
+    /// What exec maps eagerly is the table's to say — every
     /// private page in address order, with the bytes each reads: a
     /// writable load beginning in a read-only load's last page (the page
     /// reads both loads' bytes, one run of the image), the zero tail
@@ -1511,7 +1446,7 @@ mod table_tests {
         );
     }
 
-    /// Plan 09-18: for an a.out the eager pages are what exec always
+    /// For an a.out the eager pages are what exec always
     /// mapped — the data range's pages to its page-rounded end, each with
     /// the file bytes it holds, then the bss range's to its page-rounded
     /// end — for the shapes the classify pin reads.
@@ -1596,7 +1531,7 @@ mod table_tests {
         file
     }
 
-    /// Plan 09-18: an exec tells an ELF64 by its magic and reads its
+    /// An exec tells an ELF64 by its magic and reads its
     /// program headers into the table — the header's own load, the text,
     /// the rodata and the data each a segment with exactly its flags —
     /// and gives it an empty heap at the page after the image.  What it
@@ -1676,7 +1611,7 @@ mod table_tests {
         );
     }
 
-    /// Plan 09-18: what r9 does not run is refused by name, through the
+    /// What r9 does not run is refused by name, through the
     /// same sniff an exec makes — the kinds of ELF64, the program headers
     /// it cannot honour, and the loads the table cannot map.
     #[test]

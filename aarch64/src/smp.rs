@@ -2,7 +2,7 @@
 //! `TPIDR_EL1`, DTB `/cpus` + `/psci` discovery, PSCI `CPU_ON`, the GIC
 //! SGI IPIs, and the `SmpArch` registration feeding `port/src/smp.rs`.
 //!
-//! # Per-CPU state (SMP-02)
+//! # Per-CPU state
 //!
 //! [`PerCpu`] is the per-CPU kernel state the trap entry, the scheduler
 //! and the FP owner machinery read off `TPIDR_EL1`.  `cur_frame` sits at
@@ -12,7 +12,7 @@
 //! fire or any Rust code calls [`this_cpu`]; the register never changes
 //! afterwards on a given CPU.
 //!
-//! # CPU 1 start (SMP-04)
+//! # CPU 1 start
 //!
 //! [`discover`] walks the DTB's `/cpus` `cpu@*` nodes for MPIDR values
 //! (bounds-checked at [`MAX_CPUS`]) and reads `/psci`'s `method` (`"hvc"`
@@ -22,7 +22,7 @@
 //! CPU under `-smp 1` returns `PSCI_RET_INVALID_PARAMETERS` (`-2`), which
 //! is tolerated cleanly (skipped, never an error).
 //!
-//! # SGI IPIs and TLB shootdown (SMP-07)
+//! # SGI IPIs and TLB shootdown
 //!
 //! SGI 0 ([`SGI_RESCHED`]) is the reschedule IPI; SGI 1
 //! ([`SGI_SHOOTDOWN`]) is the TLB shootdown IPI.  [`register_port_smp`]
@@ -51,7 +51,7 @@ use crate::swtch;
 /// cover every cpu this arch can bring up.
 pub const MAX_CPUS: usize = smp::MAX_CPUS;
 
-/// Per-CPU kernel state, addressed via `TPIDR_EL1` (SMP-02).  Every entry
+/// Per-CPU kernel state, addressed via `TPIDR_EL1`.  Every entry
 /// sits on its own cache line (`align(64)`) so two CPUs' hot fields never
 /// share one.
 #[repr(C, align(64))]
@@ -73,7 +73,7 @@ pub struct PerCpu {
     pub sched_seeded: AtomicBool,
     /// Per-CPU scratch switch target for parking a context that never
     /// resumes (proc.rs's churn-profile boot park; 05-22's secondary
-    /// sched_loop entry) — the BOOT_CTX global's per-CPU home (SMP-02).
+    /// sched_loop entry) — the BOOT_CTX global's per-CPU home.
     pub park_context: SyncUnsafeCell<swtch::Context>,
     /// The stack top this CPU's seeded sched_context runs on (0 = the
     /// legacy interrupt stack top — CPU 0's default; secondaries get
@@ -81,7 +81,7 @@ pub struct PerCpu {
     pub sched_stack_top: AtomicU64,
     /// Per-CPU FP/SIMD bookkeeping (owner + section flags; D-06).
     pub fpu: CpuFp,
-    /// A TLB shootdown request is pending for this CPU (SMP-07).
+    /// A TLB shootdown request is pending for this CPU.
     pub pending_shootdown: AtomicBool,
     /// The pid `pick_next`'s `sched: switch` marker reports as the switch
     /// source.  `release_left_proc` (the sched loop's publish step) stores
@@ -236,7 +236,7 @@ pub fn mark_online(cpu_id: usize) {
     ONLINE_COUNT.fetch_add(1, Ordering::AcqRel);
 }
 
-/// BSP bring-up (SMP-02): set `TPIDR_EL1 = &PER_CPU[0]` and mark CPU 0
+/// BSP bring-up: set `TPIDR_EL1 = &PER_CPU[0]` and mark CPU 0
 /// online.  main9 calls this BEFORE `trap::init` installs VBAR_EL1, so
 /// any trap that fires after the vectors are armed reads a valid
 /// `cur_frame` pointer through TPIDR_EL1.
@@ -257,7 +257,7 @@ pub fn init_bsp() {
 #[unsafe(no_mangle)]
 pub static PER_CPU_STRIDE: u64 = core::mem::size_of::<PerCpu>() as u64;
 
-/// Publish the BSP's boot MMU state for secondary CPUs (SMP-04).
+/// Publish the BSP's boot MMU state for secondary CPUs.
 /// Called from main9 after `init_vm` has set up the page tables and
 /// enabled the MMU, before any secondary CPU starts.  The values are
 /// read from the live registers and written to the `.bootdata` globals
@@ -295,7 +295,7 @@ pub fn publish_boot_state() {
 }
 
 // ---------------------------------------------------------------------------
-// DTB discovery + PSCI CPU_ON (SMP-04).
+// DTB discovery + PSCI CPU_ON.
 // ---------------------------------------------------------------------------
 
 /// PSCI 0.2 CPU_ON function ID (DEN0022D §5.1.5, SMC64 form).
@@ -331,7 +331,7 @@ pub struct DtbTopology {
     pub method: PsciMethod,
 }
 
-/// Parse the DTB's `/cpus` and `/psci` nodes (SMP-04).
+/// Parse the DTB's `/cpus` and `/psci` nodes.
 ///
 /// `/psci` `method` selects the conduit (`"hvc"` default on QEMU virt EL1,
 /// `"smc"` fallback).  `/cpus` `cpu@*` `reg` properties yield the MPIDR
@@ -452,7 +452,7 @@ pub fn secondary_start_pa() -> u64 {
     (va - crate::param::KZERO) as u64
 }
 
-/// Start every secondary CPU the DTB declares (SMP-04), returning the
+/// Start every secondary CPU the DTB declares, returning the
 /// number successfully started.  CPU 0 is skipped (already running).
 /// Absent CPUs (PSCI_RET_INVALID_PARAMETERS) are tolerated: a 2-CPU
 /// static DTB under `-smp 1` yields `Ok(false)` for CPU 1, which is
@@ -484,14 +484,14 @@ pub fn start_secondaries(dt: &DeviceTree) -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// SGI IPIs, IRQ mask/restore and TLB flush (SMP-07) + SmpArch registration.
+// SGI IPIs, IRQ mask/restore and TLB flush + SmpArch registration.
 // ---------------------------------------------------------------------------
 
-/// SGI 0 — the reschedule IPI (SMP-07).  `port::sched`'s `enqueue` reports
+/// SGI 0 — the reschedule IPI.  `port::sched`'s `enqueue` reports
 /// an idle cpu to kick; `send_resched_ipi` delivers it.
 #[cfg(platform = "virt")]
 pub const SGI_RESCHED: u8 = 0;
-/// SGI 1 — the TLB shootdown IPI (SMP-07).  `port::smp`'s
+/// SGI 1 — the TLB shootdown IPI.  `port::smp`'s
 /// `request_shootdown` sends it; the IRQ handler services it via
 /// `service_shootdown_ipi`.
 #[cfg(platform = "virt")]
@@ -556,7 +556,7 @@ fn send_shootdown_ipi(cpu: usize) {
 #[cfg(not(platform = "virt"))]
 fn send_shootdown_ipi(_cpu: usize) {}
 
-/// Flush the calling CPU's TLB (SMP-07).  `None` = full flush
+/// Flush the calling CPU's TLB.  `None` = full flush
 /// (`tlbi vmalle1is`); `Some(va)` = the one page (`tlbi vae1is`).
 /// Inner-shareable (`is` suffix) so the invalidation reaches the other
 /// CPU's TLB — the shootdown IPI's local half.
@@ -598,9 +598,7 @@ fn local_tlb_flush(va: Option<usize>) {
     }
 }
 
-/// The arch timer's tick count (1 tick = 1 ms this era).  The watchdog
-/// reads it; a non-virt platform reports a frozen 0 (no watchdog ticks
-/// until its timer lands).
+/// The watchdog uses the virt millisecond clock. Other boards return zero.
 fn arch_ticks() -> u64 {
     #[cfg(platform = "virt")]
     {
@@ -612,10 +610,8 @@ fn arch_ticks() -> u64 {
     }
 }
 
-/// The arch cycle counter (SMP-14's load, idle and interrupt
-/// accounting): the generic timer's physical count (CNTPCT_EL0).  A
-/// non-virt platform has no timer this era and reports 0 (the shares
-/// then read 0, never a panic).
+/// Load, idle and IRQ accounting sample CNTPCT_EL0 on virt. Other boards
+/// return zero.
 fn arch_cycles() -> u64 {
     #[cfg(platform = "virt")]
     {
@@ -636,9 +632,7 @@ fn prepare_block() {
     crate::proc::prepare_block_current();
 }
 
-/// How long [`wait_for_epoch`] spins for the answer before it sleeps: a
-/// debug build takes about 60 ns a turn on the KVM host (measured
-/// 2026-12-03), so this is a little over a millisecond.
+/// Bound busy waiting by iterations rather than assuming a clock rate.
 const EPOCH_SPINS: u32 = 1 << 14;
 
 #[cfg(test)]
@@ -714,22 +708,10 @@ fn note_epoch(turns: u32, slept: bool) {
 #[cfg(not(test))]
 fn note_epoch(_turns: u32, _slept: bool) {}
 
-/// The ask is the shootdown SGI alone: its handler is
-/// `poll_shootdown_if_pending`, which needs no claim, and acks the
-/// generation `request_epoch` published.  (The flush itself needs no
-/// waiting for here: `local_tlb_flush(None)` is `tlbi vmalle1is`, and
-/// `request_epoch` has already invalidated every CPU's entries.)  A CPU
-/// that can take the SGI answers in microseconds; one that cannot
-/// (interrupts masked, and not in a spin loop's poll) is waited for
-/// exactly as before.
-///
-/// Until 2026-12-03 every waiter slept from its first check, and on virt
-/// (1 kHz) that is one tick, 1 ms: a shared segment's promotion paid it
-/// once a window, on the faulting thread's own path (x86_64, q35's 10 ms
-/// tick: measured 9.6 ms of a 9.6 ms promotion).
-///
-/// The caller holds no lock: the spin runs with this CPU's interrupts
-/// masked wherever the caller masks them, as the sleep did.
+/// `request_epoch` already issued the inner-shareable TLBI. Ask peers to
+/// acknowledge the generation via SGI, polling our own pending requests
+/// during the bounded spin. If a peer has IRQs masked, sleep without holding
+/// locks rather than spin indefinitely.
 pub(crate) fn wait_for_epoch(seq: u64, sleep: impl Fn(u64)) {
     if seq == 0 {
         return;
@@ -820,7 +802,7 @@ mod epoch_wait_tests {
     }
 }
 
-/// Register the aarch64 `SmpArch` hooks with `port::smp` (SMP-02, D-25).
+/// Register the aarch64 `SmpArch` hooks with `port::smp`.
 /// Called once from main9 after [`init_bsp`], before CPU 1 is started.
 pub fn register_port_smp() {
     static ARCH: SmpArch = SmpArch {

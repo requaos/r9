@@ -23,7 +23,7 @@ use port::{
     pagealloc::PageAllocError,
 };
 
-/// Serialize Kernel-pgtype `map_to` across CPUs (SMP-03, D-22): the
+/// Serialize Kernel-pgtype `map_to` across CPUs: the
 /// slot-511 recursive dance is a single shared mutable cell on the ONE
 /// kernel root table — two CPUs mapping into it concurrently (proc
 /// kstack construction runs on any CPU post-SMP; device frames map on
@@ -255,7 +255,7 @@ impl Entry {
             .with_valid(true)
     }
 
-    /// Read-only user text (MEM-15, D-15): executable at EL0, read-only at
+    /// Read-only user text: executable at EL0, read-only at
     /// BOTH EL0 and EL1.  Frames are filled through the kernel `KZERO + pa`
     /// alias before this PTE is installed, so no writable user mapping ever
     /// exists.  Any EL0 write faults as a permission violation.
@@ -270,7 +270,7 @@ impl Entry {
             .with_valid(true)
     }
 
-    /// Read-only initialised user data (MEM-15, D-15): no execute permission
+    /// Read-only initialised user data: no execute permission
     /// and read-only at BOTH EL0 and EL1 until the first write fault promotes
     /// the page through [`Self::rw_user_data`].  Untouched data pages are
     /// therefore evictable (D-14); written pages are marked dirty and never
@@ -1412,40 +1412,21 @@ fn ttbr1_el1() -> PhysAddr {
     PhysAddr::new(0)
 }
 
-// TODO this should just call invalidate_all_tlb_entries afterwards?
+// Switch to a fully built root and invalidate translations without ASIDs.
 pub unsafe fn switch(page_table: &RootPageTable, pgtype: RootPageTableType) {
     #[cfg(test)]
     let _ = (page_table, pgtype);
     #[cfg(not(test))]
-    // SAFETY: the caller contract (page_table names a fully-built root
-    // table whose recursive self-entry was written at construction — the
-    // switch is the TTBR write + the architected TLB/barrier sequence,
-    // no memory accesses beyond the register).
+    // SAFETY: the caller supplies a live root with its recursive entry installed
+    // and keeps it alive while the TTBR names it. The switch runs at EL1.
     unsafe {
         let pt_phys = from_ptr_to_physaddr_offset_from_kzero(page_table).addr();
-        // https://forum.osdev.org/viewtopic.php?t=36412&p=303237
-        //
-        // Invariant: the TTBR write must be context-synchronized (isb)
-        // BEFORE the tlbi.  Until an isb, the new TTBR value is not
-        // guaranteed to be in effect, so table walks in that window —
-        // speculative ones included — can still use the outgoing root
-        // table, and a TLB entry filled after the tlbi has executed
-        // survives the trailing isb.  r9 uses no ASIDs, so the incoming
-        // process then runs on the outgoing process's translations for
-        // every VA the two share: a fork child ran on its parent's
-        // physical pages and rc aborted with `pushword but no argv`
-        // (WINDOWS #49; the r9 Harvey phase 20-02 root cause).  Real
-        // cores under HVF walk speculatively and hit it; qemu TCG never
-        // fills its software TLB speculatively, so TCG never fired.
-        //
-        // The leading dsb ishst makes every prior page-table store
-        // (the incoming process's tables, built by rfork_copy or a
-        // fault handler, possibly in pages just freed by another
-        // process and reallocated) visible to the table walker before
-        // the new TTBR can be used.  Without it a walk may read the
-        // stale contents of a reused table page.  The isb fix alone
-        // left a residual: a fork child faulted on a corrupt rc argv
-        // word under HVF (r9 Harvey phase 20-06, net-smoke run 21).
+        // DSB ISHST publishes page-table stores before the new root is used.
+        // Synchronize the TTBR write with ISB *before* TLBI: otherwise a speculative
+        // walk through the outgoing root can refill a stale translation after
+        // invalidation. Without ASIDs it would match the incoming process at the
+        // same VA. The final DSB and ISB complete the invalidation before execution
+        // resumes.
         match pgtype {
             RootPageTableType::User => {
                 // MEM-23 (D-08): sample the epoch before the hardware reload
@@ -1497,9 +1478,7 @@ pub unsafe fn invalidate_all_tlb_entries() {
     }
 }
 
-/// Read CTR_EL0 (the cache-type register) — the ONE home for this
-/// system-register read (the
-/// register-access floor), previously inline at main.rs + fault.rs.
+/// Read the running CPU's cache geometry for VM maintenance and boot diagnostics.
 pub fn ctr_el0() -> u64 {
     #[cfg(not(test))]
     {
@@ -1513,20 +1492,16 @@ pub fn ctr_el0() -> u64 {
     0
 }
 
-/// Icache/dcache maintenance after a text page-in, on the USER VA:
-/// clean D to the Point of
-/// Unification per CTR_EL0.DminLine, DSB ISH, invalidate I to PoU per
-/// IminLine, DSB ISH, ISB.  Geometry is ALWAYS discovered from CTR_EL0 —
-/// never hardcode 64 (the architectural-discovery rule).
-/// Homed here (the TLB/barrier/cache
-/// floor) — fault.rs's page-in calls it.
+/// Publish text at the user VA. Clean to PoU before invalidating I-cache
+/// lines, complete the invalidations, then discard prefetched instructions.
+/// CTR_EL0 gives independent log2(word) strides: DminLine [19:16] and
+/// IminLine [3:0]. Align each pass to its own line boundary.
 pub fn flush_icache_user_range(start: usize, end: usize) {
     #[cfg(test)]
     let _ = (start, end);
     #[cfg(not(test))]
-    // SAFETY: the maintenance sequence on the USER VA range the
-    // caller just wrote (mapped r/w); dc cvau / ic ivau / dsb / isb are
-    // pure maintenance ops — no memory operands beyond the named range.
+    // SAFETY: the fault path installed the text leaf in the active table.
+    // Both operations use its live VA; neither writes through the RO leaf.
     unsafe {
         let ctr = ctr_el0();
         let dline = 4usize << ((ctr >> 16) & 0xf); // DminLine
@@ -1890,7 +1865,7 @@ mod tests {
         assert_eq!(mapped_virtrange, VirtRange::with_end(KZERO + 4096, KZERO + 8 * 4096));
     }
 
-    /// Plan 17-03 Task 3 pins on mock tables (aarch64):
+    /// Block mappings on mock tables:
     /// 2 MiB user block leaf (RW and RO), interior `leaf_entry_with_size_mut`,
     /// replacing an empty L3 table, in-place demotion into 512 Level 3 page
     /// leaves to the same frames, and reclaiming an emptied L3 table.

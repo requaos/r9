@@ -1,7 +1,5 @@
-//! x86_64/src/swap_arch.rs — architecture glue for Phase 17 plan 17-02
-//! (MEM-21/MEM-22/MEM-23: zram frame ops, Pass A/B anonymous page-out,
-//! fault cancel/page-in/fallback, fork aliasing + RFMEM `Resident(pa)`,
-//! and `#c/swap` hooks).
+//! Anonymous page-out, fault cancellation and page-in, fork and RFMEM swap
+//! ownership, zram frame operations and `#c/swap` hooks.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -96,7 +94,7 @@ impl Drop for TestEngine {
 }
 
 // ---------------------------------------------------------------------------
-// Taking a leaf (plan 17-03: the look-then-use gap)
+// Taking a leaf (closing the look-then-use gap)
 // ---------------------------------------------------------------------------
 
 /// A host test's hand between a taker's first look at the pins and its mark:
@@ -774,13 +772,9 @@ fn try_cancel_evicting_with(
     proc: &Proc,
     page_va: usize,
 ) -> bool {
-    // Lock-free fast path: a present leaf is not being evicted (Pass A
-    // clears it when it marks the page, under `PROC_TABLE`).  Every syscall
-    // that touches a resident user page comes here once per page through
-    // `ensure_user_resident`; until 2026-12-03 each took `PROC_TABLE` and
-    // the engine's state lock to learn that.  A leaf Pass A clears just
-    // after this look makes the access fault again, and that fault — the
-    // leaf absent — takes the lock below.
+    // Pass A clears the leaf under PROC_TABLE. Check the leaf first so a
+    // resident page takes neither that lock nor the engine lock. The pin path
+    // rechecks for a concurrent clear.
     if proc.pml4_pa != 0
         && pml4_leaf_slot_with_size(proc.pml4_pa, page_va)
             .is_some_and(|(slot, _)| pte_load(slot) & PTE_P != 0)
@@ -1979,18 +1973,10 @@ struct BlockEvictCandidate {
     block_pa: u64,
 }
 
-/// Stage 3 of the background pager: Pass A (clock second-chance via `PTE_A`,
-/// clear leaves, set `evicting`) -> ONE `request_epoch()` -> wait `epoch_passed`
-/// (1 ms sleeps) -> Pass B (compress, index, commit, free frames immediately).
-/// The pager's second chance on `proc`'s leaf `slot`: true when the page
-/// is left alone this sweep.  A running owner's accessed page is skipped
-/// and its bit cleared for the next sweep; a process blocked waiting for
-/// a frame (`Proc::frame_wait`) keeps an accessed page AND its bit.  It
-/// cannot touch its pages meanwhile, so clearing would only make its
-/// working set look cold: the frames the pager took from it were spent
-/// on the page-in they made necessary, and the probe that went without
-/// a frame never learned it (2026-12-03).  A 2 MiB block is not covered
-/// ([`second_chance_keeps_block`]).
+/// Give an accessed page a second chance. Preserve PTE_A for a process
+/// waiting on a free frame: it cannot refresh the bit while asleep and might
+/// otherwise lose the page it needs to resume. Large blocks follow a
+/// different rule.
 fn second_chance_keeps(proc: &Proc, slot: *mut u64) -> bool {
     if proc.waiting_for_frame() {
         pte_load(slot) & PTE_A != 0
@@ -1999,16 +1985,10 @@ fn second_chance_keeps(proc: &Proc, slot: *mut u64) -> bool {
     }
 }
 
-/// The pager's second chance on a holder's 2 MiB leaf: any holder's
-/// block is aged the same way, waiting or not.  [`second_chance_keeps`]
-/// is for a page the waiter may run next.  A block's page-out frees 512
-/// frames for the one page-in it answers, so there is nothing to cycle;
-/// and a process that faults on every step of its work is waiting
-/// whenever the pager looks.  Under the page's rule its blocks were never
-/// aged, the pager fed on the program's cold text instead, and no block
-/// ever went out (the aarch64 swap gate's bigblock stage, one run in
-/// 2026-12-03: `expected whole-block swap (block_out=0->0 block_in=0->0)`,
-/// the guest's console a page-in of the program's text a line).
+/// Age a 2 MiB block even when its holder is waiting for a frame. Evicting
+/// one block frees 512 frames, so a single fault cannot immediately consume
+/// the entire gain. Exempting waiting holders could prevent any block from
+/// aging under sustained faults.
 fn second_chance_keeps_block(_proc: &Proc, slot: *mut u64) -> bool {
     pte_test_and_clear_accessed(slot)
 }
@@ -2131,7 +2111,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                             return;
                         }
                         // An `rfork(RFSTACK)` made this proc's stack-segment
-                        // pages one frame in two tables (plan 09-16): the
+                        // pages one frame in two tables: the
                         // copy a swap would free is the other's page.
                         if rec.kind == SegKind::Stack && proc.stack_shared {
                             return;
@@ -2413,7 +2393,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                         return;
                     }
                     // An `rfork(RFSTACK)` made this proc's stack-segment
-                    // pages one frame in two tables (plan 09-16): the
+                    // pages one frame in two tables: the
                     // copy a swap would free is the other's page.
                     if rec.kind == SegKind::Stack && proc.stack_shared {
                         return;
@@ -2469,7 +2449,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
         return 0;
     }
 
-    // One epoch covers the entire Pass A batch (MEM-23, D-08): the other
+    // One epoch covers the entire Pass A batch: the other
     // CPUs are asked to flush now, and the rest is waited for by the tick.
     let seq = port::smp::request_epoch();
     crate::smp::wait_for_epoch(seq, |ms| {
@@ -3024,7 +3004,7 @@ pub(crate) fn fork_rfmem_setup(parent: &mut Proc, child: &mut Proc) -> Result<()
         None => {
             let ds = e.alloc_space()?;
             if let (Some(p_space), Some(segs)) = (parent.private_space, parent.segments.as_ref()) {
-                // Every private page's (plan 09-18): each writable load's,
+                // Every private page's: each writable load's,
                 // and the heap's, wherever it lies.
                 for range in segs.image.private_page_ranges(&segs.heap) {
                     let start_vpn = (range.start() >> 12) as u64;
@@ -3272,13 +3252,7 @@ mod tests {
         retire_holder(p);
     }
 
-    /// A 2 MiB block is not covered by the waiter's rule (2026-12-03).  A
-    /// block's page-out frees 512 frames for the one page-in it answers,
-    /// so there is nothing to cycle; and a process that faults on every
-    /// step is waiting whenever the pager looks — under the rule its
-    /// blocks were never aged, the pager fed on the program's cold text
-    /// instead, and no block ever went out (the aarch64 swap gate's
-    /// bigblock stage: `expected whole-block swap (block_out=0->0 ...)`).
+    /// A waiting holder does not exempt a large block from aging.
     #[test]
     fn a_block_is_aged_though_its_holder_waits() {
         let mut p = new_user_proc("waitkeep-block").expect("proc");
@@ -3319,7 +3293,7 @@ mod tests {
         retire_holder(p);
     }
 
-    /// Plan 17-03 Task 5 arch pins (x86_64):
+    /// Shared-block swap tests:
     /// 1. Pass A cancel restores the cleared 2 MiB PD entry and keeps the block
     ///    resident;
     /// 2. Whole-block page-out frees the 2 MiB block once (`blocks_outstanding`
@@ -3867,19 +3841,9 @@ mod tests {
         assert_eq!(frames_outstanding(), before, "the pager freed the frame");
     }
 
-    /// The fork's copy arm confirms its pin, as a syscall's pin does.  The
-    /// pager had this page in Pass A — evicting, its leaf cleared, its
-    /// record still in the log — when the arm came to it.  Until 2026-12-04
-    /// the arm pinned the frame after the pager's look at the counts and
-    /// copied: Pass B then committed the page and refused the frame to the
-    /// pool for the pin, and nothing freed it after — in the swap gate
-    /// under TCG, 28 frames in 68 runs, inside swapstress's fork (`proc:
-    /// deallocate page …: NotAllocated`, the pager's own print).  Now the
-    /// pager is waited out, the page is made resident again, and no pin is
-    /// taken until its leaf stands: the copy is taken from a leaf that
-    /// stands, under the one pin.  (A pin taken on the cleared leaf and
-    /// given back at once still met the commit's free: nine frames in 69
-    /// runs with the look after the pin alone.)
+    /// Fork must check the leaf before and after pinning. Even a short-lived pin
+    /// acquired after Pass A cleared the leaf can prevent Pass B from returning
+    /// its frame to the pool.
     #[test]
     fn the_fork_copy_arm_confirms_its_pin() {
         let before = frames_outstanding();
@@ -4048,12 +4012,8 @@ mod tests {
         assert_eq!(frames_outstanding(), before);
     }
 
-    /// A pin on any frame of a 2 MiB block holds the whole block: until
-    /// 2026-12-03 the block tier looked at the base frame alone, so a pin on
-    /// a page inside one freed 512 frames under it.  The fault path's
-    /// whole-block page-out leaves the block under such a pin — every
-    /// holder's 2 MiB leaf stands, no block is freed — and takes it once the
-    /// pin is gone.
+    /// A pin anywhere in a 2 MiB block protects every holder's leaf and all 512
+    /// frames. Reclaim can proceed once the pin drops.
     #[test]
     fn a_block_with_a_pinned_frame_inside_is_left_alone() {
         let before = frames_outstanding();

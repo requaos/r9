@@ -143,7 +143,7 @@ impl Gicv2 {
         self.gicc.write(GICC_EOIR, intid);
     }
 
-    /// Send a software-generated interrupt to a target CPU (SMP-07).
+    /// Send a software-generated interrupt to a target CPU.
     /// GICD_SGIR: bits [25:16] carry the CPU target filter (here: the
     /// one-bit target list at [23:16] with TargetListFilter 0b00), bits
     /// [3:0] carry the SGI ID.  The dsb ishst orders prior memory writes
@@ -158,7 +158,7 @@ impl Gicv2 {
         self.gicd.write(GICD_SGIR, val);
     }
 
-    /// Initialise this (secondary) CPU's GIC interface (SMP-04).
+    /// Initialise this (secondary) CPU's GIC interface.
     /// GICv2's banked registers give each CPU its own GICC and its own
     /// ISENABLER0/IPRIORITYR0 bank for intids 0-31: the secondary writes
     /// the same offsets as the BSP but sees its own copies.  PPI 30 is

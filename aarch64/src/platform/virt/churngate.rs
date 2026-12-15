@@ -1,36 +1,8 @@
-// The kernel-side churn driver on aarch64 virt (20-09, D-08's arm64
-// churn gate): the x86_64 17-02 driver (x86_64/src/platform/q35/
-// churngate.rs) ported — fork+exec churn at WINDOWS #44's repro shape
-// (~1400 exec iterations of the staged churnmark binary, baked into
-// the r9 initrd beside /init by `cargo xtask initrd`) under the SAME
-// heap_stats cursor-slope CEILING the x86_64 gate asserts.  The pure
-// halves below (the slope logic, the ceiling derivation, the marker
-// shapes) are the x86_64 file's verbatim; what differs is the
-// bootstrap (the initrd image, not mb2 facts), the binary paths (the
-// r9 initrd is flat: /churnmark, /churnsem), the tick rate (virt's
-// generic timer ticks at 1000 Hz, q35's at 100 Hz — the watchdogs keep
-// their wall-clock budgets) and the scheduler seam (aarch64's
-// pick_next trap_returns a fresh exec'd proc into its seeded frame, so
-// the children need no first-resume seeding).
-//
-// THE SLOPE DOCTRINE (port/src/allocator.rs:574-583): the bump cursor
-// only ever grows (freed blocks recycle through the quick/misc lists),
-// so absolute free bytes prove nothing — the PER-EXEC cursor delta is
-// the leak signal.  The gate samples the cursor before the loop, after
-// ONE exec, after the baseline leg (BASELINE_N execs), and at the end,
-// then asserts the steady-leg slope against CEILING_BYTES_PER_EXEC.
-// Moribund husks are not a leak since the exit sweep (plan 09-03,
-// 2026-11-30): a dead child's slot goes back at its CPU's deferred reap
-// (proc.rs's reap), and its heap payloads are dropped at exit
-// (exit_tail).  Until then the husks pinned PROC_TABLE slots (static
-// bytes, not heap) for the boot's life.
-//
-// THE CEILING: the x86_64 gate's number, unchanged (T-20-23: a ceiling
-// tuned to the aarch64 reading would let a leak report clean).  It was
-// derived from x86_64's first measured-green baseline as
-// max(3 x steady_per_exec, 1024) + 512; the driver asserts against the
-// CONST (fail-closed kernel-side) and prints the slope line the xtask
-// post-pass re-derives from.
+// Stress fork and exec with overlapping RFMEM semaphore contenders. The
+// allocator recycles freed blocks without lowering its bump cursor, so
+// measure steady-state cursor growth per exec rather than absolute free
+// bytes. Use the same fixed ceiling as q35 to avoid normalizing a leak into
+// the baseline. The scheduler reaps process slots after the stack hand-off.
 //
 // THE CONTENTION LEG: every SEM_EVERY-th spawn is a churnsem
 // generation (RFMEM children contending semacquire/semrelease on a

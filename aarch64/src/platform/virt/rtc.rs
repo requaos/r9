@@ -1,29 +1,6 @@
-// PL031 RTC on qemu's virt machine — the epoch source for NSEC(53)
-// (Harvey phase 06-07's measured tier-1 delta: libc time() is
-// nsec()/1e9, so the nanosecond clock must be EPOCH-based, not
-// boot-relative; the sweep's date check keys on a 20xx year).
-//
-// The committed DTBs name the node pl031@9010000 (compatible
-// "arm,pl031", reg <0x00 0x9010000 0x00 0x1000>) — qemu's virt machine
-// model instantiates the PL031 there unconditionally and seeds it from
-// the host clock, so RTCDR (offset 0) reads current Unix-epoch SECONDS
-// on TCG and HVF alike.
-//
-// Composition: a one-second-granular RTC is too coarse for a nanosecond
-// clock, so at first call the RTC read is ANCHORED against the generic
-// timer's monotonic count — anchor_ns = rtcdr*1e9 - mono_ns() — and
-// every read after that is anchor + mono_ns(): sub-second resolution
-// from CNTPCT_EL0 scaled by the runtime CNTFRQ_EL0 (62.5 MHz under TCG,
-// 24 MHz under HVF — both measured by timer.rs; never hardcoded), no
-// cross-clock drift within an era run.  The lazy map + anchor run in
-// IRQ-masked single-CPU syscall context, so the init needs no locking
-// beyond the atomics.  The state is `port::tod`'s (plan 09-10): the
-// anchor moves here, once, and by the hostowner's writes to #c/bintime
-// (a set, a trim over a period, the clock's rate — `adjust`).
-//
-// raspi carries no RTC driver (the boards have none); this module is
-// virt-only exactly like timer.rs — a raspi+dev_exec config would fail
-// to COMPILE (the honest failure: a fake clock is never silently served).
+// PL031 supplies epoch seconds for NSEC on qemu virt. `port::tod` anchors
+// them against CNTPCT_EL0 and interpolates at the runtime CNTFRQ_EL0 rate.
+// Its writer lock serializes initialization and #c/bintime adjustments.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -39,11 +16,9 @@ const PL031_PA: u64 = 0x0901_0000;
 /// under qemu's seeding).
 const RTCDR_OFFSET: usize = 0x00;
 
-/// The mapped PL031 page's VA (0 = unmapped; mapped lazily at first
-/// NSEC call): the lazy init is idempotent — two CPUs racing the first
-/// call map the SAME page to the SAME VA (map_device_register's kernel
-/// map serializes through the KERNEL_VM IrqSpinLock, 05-22) and store
-/// the SAME value, so the race is benign.
+/// Lazily cached PL031 mapping. Concurrent first readers can reserve distinct
+/// kernel VAs for the same register page. Each published mapping must remain
+/// live even if another CPU replaces the cached address.
 static RTC_VA: AtomicU64 = AtomicU64::new(0);
 /// The clock's state (`port::tod`, plan 09-10): the PL031's epoch
 /// anchored once against the generic timer's count at the runtime
@@ -105,7 +80,7 @@ pub fn nsec_epoch() -> Option<u64> {
     reading_at(CNTPCT_EL0.get(), CNTFRQ_EL0.get()).map(|(nsec, _)| nsec)
 }
 
-/// `#c/bintime`'s reading (plan 09-04): nanoseconds since the epoch, the
+/// `#c/bintime`'s reading: nanoseconds since the epoch, the
 /// generic timer's count, and its rate — the first two from ONE counter
 /// read, so they describe the same instant (the donor: "ticks and nsec
 /// are synchronized").
@@ -116,7 +91,7 @@ pub fn bintime() -> Option<port::devcons::BinTime> {
     Some(port::devcons::BinTime { nsec, ticks: cntpct, hz })
 }
 
-/// `#c/bintime`'s writes reach the clock here (plan 09-10): the count
+/// `#c/bintime`'s writes reach the clock here: the count
 /// now, and the command, to `tod`.
 #[cfg(dev_exec)]
 pub fn adjust(adjust: Adjust) -> Result<(), &'static str> {

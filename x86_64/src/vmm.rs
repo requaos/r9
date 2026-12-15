@@ -1,7 +1,7 @@
 //! vmm — the x86_64 hardware-virtualization probe and the safe
 //! `VmHypervisor` scaffolding for `#V` (`/dev/vm`).
 //!
-//! CPUID is the only capability source this era: VMX (Intel) is
+//! CPUID supplies the virtualization capabilities: VMX (Intel) is
 //! CPUID.1:ECX[5], SVM (AMD) is CPUID.80000001:ECX[2].  The audited
 //! [`crate::cpu::cpuid`] wrapper owns the instruction's `unsafe`; this
 //! module adds none.  Guest RAM is one demand-zero `sharedseg` per VM, so

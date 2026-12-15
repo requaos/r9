@@ -1,15 +1,6 @@
-//! sharedseg — a shared segment as one object with one page map (plan
-//! 09-05b; the context's D-16 to D-18).
-//!
-//! A `shared` segment attached by `segattach` is a slot in
-//! [`SHARED_SEGMENTS`] holding its page map: a [`ProcLog`] from a page's
-//! offset in the segment to its frame, frame-backed, as a process's
-//! mapping log is.  Every process that holds the segment — the attacher
-//! and the children of its forks — maps its pages at the same addresses
-//! and finds the same frame at each, whichever holder touched the page
-//! first.  Until this plan the fork materialised every page of a shared
-//! segment; now a fork costs the pages resident in the parent, and a page
-//! appears when it is touched.
+//! A shared attachment has one frame-backed `ProcLog` keyed by segment
+//! offset. Fork shares resident pages; the first holder to touch a hole
+//! installs the frame all holders will see.
 //!
 //! *The references.*  A shared segment's frame is counted in
 //! [`SHARED_PAGES`](crate::proc::SHARED_PAGES): the segment holds one
@@ -63,7 +54,7 @@ use crate::proc::{
     pml4_unmap_user_2m, pte_clear_retiring, pte_load, pte_retire, pte_swap_zero, pte_swap_zero_block, pte_unretire,
 };
 
-/// Bit 51 in `PageRecord`'s payload word marks a 2 MiB block record (MEM-24).
+/// Bit 51 in `PageRecord`'s payload word marks a 2 MiB block record.
 const BLOCK_BIT: u64 = 1 << 51;
 /// Lower 48 bits hold the physical address of the page or 2 MiB block.
 const FRAME_MASK: u64 = (1u64 << 48) - 1;
@@ -557,10 +548,7 @@ pub(crate) fn release(id: SharedId) {
     });
     drop(segment);
     crate::swap_arch::destroy_shared_seg(id);
-    // A segment that never had a page says nothing.  Until 2026-12-03 an
-    // empty segment's release printed `pages 0, frames back 0` on every
-    // `segdetach`, and a line on the console is 160 µs (measured): almost
-    // the whole of that call.
+    // Avoid walking an empty segment's entire virtual range.
     if pages > 0 {
         port::println!("shared segment {}.{generation}: released, pages {pages}, frames back {back}", id.slot);
     }
@@ -629,9 +617,8 @@ pub(crate) fn window_for_va(proc: &Proc, id: SharedId, va: usize) -> Option<(usi
     window_bounds(proc, id, va).and_then(|(_, _, w)| w)
 }
 
-/// Publish a 2 MiB block restored from swap into `SharedSegment` `id` at
-/// `win_off` and map its single 2 MiB leaf into `proc` at `va_win` (D-06,
-/// Plan 17-03 Task 5).
+/// Publish the restored block at `win_off` and map its 2 MiB leaf into the
+/// requesting process at `va_win`.
 pub(crate) fn install_restored_block(
     proc: &mut Proc,
     va_win: usize,
@@ -699,7 +686,7 @@ pub(crate) fn install_restored_block(
 }
 
 /// Publish a frame restored from swap into `SharedSegment` `id` at `page` and
-/// map it into `proc` at `va` (plan 17-02 page-in).
+/// map it into `proc` at `va` from swap.
 pub(crate) fn install_restored_page(
     proc: &mut Proc,
     va: usize,
@@ -937,7 +924,7 @@ pub(crate) fn first_touch_step(
         };
     }
 
-    // 3. Check swap backing (Plan 17-02 / Task 5).
+    // 3. Check swap backing.
     if crate::swap_arch::try_page_in_shared(proc, va, kind, id, page)? {
         return Ok(TouchOutcome::Mapped);
     }
@@ -1031,15 +1018,10 @@ pub(crate) fn first_touch_step(
 /// How many times a first touch asks again before each further retry costs
 /// a tick asleep ([`first_touch`]).
 ///
-/// A page fault runs with this cpu's interrupts masked (the trap entry's
-/// `cli`), so a retry that waits for ANOTHER cpu can wait forever: what it
-/// waits for may need this cpu's tick.  That was the x86_64 swap gate's
-/// wedge of 2026-12-03.  The pager's in-place demotion holds the segment's
-/// `promo_in_flight` pin across its own epoch wait, and a first touch of
-/// ANOTHER window of that segment asks again at `settle`'s re-check with no
-/// mark of its own to block on; the pager, asleep for a tick that only cpu
-/// 0's tick times out and waiting for an epoch cpu 0 must ack, never moved
-/// (cpu 0's heartbeat stood at 200 against cpu 1's 4640, every lock free).
+/// Faults run IRQ-masked. A demotion can hold the segment's promotion pin
+/// while awaiting an epoch acknowledgement or a timer wake from this CPU.
+/// Bound local retries, then sleep so the scheduler can service the
+/// dependency even when this particular window has no waitable mark.
 ///
 /// A step that resolves on this cpu alone asks again once or twice: a
 /// Pass A the next step cancels, a record the next step finds.  One that
@@ -1588,7 +1570,7 @@ pub(crate) fn span_partially_cuts_window(span_start: usize, span_end: usize, win
 }
 
 /// Demote promoted 2 MiB window `win_off` (physical `block_pa`) of `segment`
-/// in place on the same 512 frames (Plan 17-03 Task 6, MEM-24):
+/// in place on the same 512 frames:
 /// - Allocates one PT page per holder BEFORE mutating any leaf, record, or
 ///   refcount: on failure returns `Err("out of memory")` and frees nothing.
 /// - Converts the block in `palloc` via `demote_phys_block` (does NOT call
@@ -1884,7 +1866,7 @@ pub(crate) fn demote_incompressible_block(id: SharedId, win_off: usize, block_pa
     true
 }
 
-/// Exec's segment partition (Plan 17-03 Task 6): runs `partition_for_exec` and
+/// Exec's segment partition: runs `partition_for_exec` and
 /// demotes in place any promoted 2 MiB window of an attached shared segment
 /// that the new image's ranges partially cut.  Non-cutting partitions never
 /// demote.  On table-frame OOM returns `Err("out of memory")` before `exec`
@@ -2046,7 +2028,7 @@ mod tests {
     }
 
     /// A holder's exit: its mappings, its root table, its stack and its
-    /// slot go back — the sweep's last step (plan 09-02).
+    /// slot go back — the sweep's last step.
     fn retire(proc: ProcGuard) {
         let pid = proc.pid;
         let mut proc = proc;
@@ -2236,7 +2218,7 @@ mod tests {
         retire(c);
     }
 
-    /// Plan 17-03 Task 4 pins 1, 3, 5, 6:
+    /// Exercise promotion and failure handling:
     /// - 63 faults promote nothing; the 64th promotes the 2 MiB window;
     /// - every holder's leaf becomes the 2 MiB block and reads back its old bytes;
     /// - the 63 old 4 KiB frames go to the epoch quarantine, not directly to the pools;
@@ -2382,7 +2364,7 @@ mod tests {
         assert_eq!(frames_outstanding(), before_frames);
     }
 
-    /// Plan 17-03 Task 4 pin 2: no block free at the 64th fault falls back to
+    /// No block free at the 64th fault falls back to
     /// 4 KiB and retries at the 128th fault, promoting when a block is free.
     #[test]
     fn no_block_at_64th_retries_and_promotes_at_128th() {
@@ -2419,10 +2401,8 @@ mod tests {
         assert_eq!(frames_outstanding(), before_frames);
     }
 
-    /// The swap gate's wedge of 2026-12-03 ([`AGAIN_SPINS`]): with the
-    /// segment pinned and no mark on the page's own window to block on,
-    /// a first touch asks again [`AGAIN_SPINS`] times and then waits a
-    /// tick at each further retry — never a spin with the tick masked out.
+    /// If another window holds the promotion pin, retries must eventually sleep
+    /// instead of spinning indefinitely with IRQs masked.
     #[test]
     fn a_pinned_segment_is_waited_out_asleep() {
         crate::swap_arch::drain_test_quarantine();
@@ -2477,7 +2457,7 @@ mod tests {
         assert!(again.retry());
     }
 
-    /// Plan 17-03 Task 4 pin 4: a first touch under a promotion answers `Again`
+    /// A first touch under a promotion answers `Again`
     /// and succeeds after; a resident page's fault blocks and is woken when
     /// promotion completes.
     #[test]
@@ -2515,7 +2495,7 @@ mod tests {
         assert_eq!(frames_outstanding(), before_frames);
     }
 
-    /// Plan 17-03 Task 6 pins (x86_64):
+    /// Demotion tests:
     /// 1. A one-page `segfree` in a promoted 2 MiB window demotes it in place
     ///    (on the same frames, without calling `free_block`), increments
     ///    `demotions`, frees only that 1 page, and the other 511 pages stay

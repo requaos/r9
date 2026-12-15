@@ -57,7 +57,7 @@ unsafe impl Frames for ArchFrames {
 }
 
 /// Non-evicting frames for `SwapIndex` (`GrowingTpht<2, FrameStore<ArchFramesNoEvict>>`):
-/// never recurses into eviction while paging out (plan 17-02).
+/// never recurses into eviction while paging out.
 pub struct ArchFramesNoEvict;
 
 // SAFETY: `alloc_phys_page_no_evict` hands out a zeroed owned page with the
@@ -104,7 +104,7 @@ pub(crate) fn kind_code(kind: SegKind) -> u64 {
         SegKind::Tos => 4,
         SegKind::Attached => 5,
         SegKind::AttachedReadOnly => 6,
-        // Plan 09-18: the last code the three bits hold.
+        // The last code the three bits hold.
         SegKind::Rodata => 7,
     }
 }
@@ -209,7 +209,7 @@ mod tests {
         assert_eq!(frames_outstanding(), before, "every frame goes back through the seam");
     }
 
-    /// Plan 17-03 Task 3: a 2 MiB MappingRecord round-trips its size bit and
+    /// A 2 MiB MappingRecord round-trips its size bit and
     /// `lookup_mapping` resolves any interior VA of the 2 MiB window.
     #[test]
     fn mapping_record_2m_round_trips_and_resolves_interior_vas() {

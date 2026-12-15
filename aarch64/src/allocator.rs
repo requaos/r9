@@ -10,7 +10,7 @@ mod global {
     // SyncUnsafeCell statics (never `static mut`).  GlobalQuickAlloc's
     // IrqSpinLock (port::globalalloc, LockRank::HeapAlloc) is the sole
     // synchronized access path; the cells' pointers are published into it
-    // here at static-init time, before any allocation can run (SMP-03).
+    // here at static-init time, before any allocation can run.
     static HEAP: SyncUnsafeCell<GlobalHeap> = SyncUnsafeCell::new(GlobalHeap::new());
     static ALLOC: SyncUnsafeCell<QuickFit> = SyncUnsafeCell::new(QuickFit::new(
         // SAFETY: HEAP is a static 4 MiB-aligned arena owned exclusively by
@@ -24,11 +24,8 @@ mod global {
     #[global_allocator]
     static GLOBAL_ALLOCATOR: GlobalQuickAlloc = GlobalQuickAlloc::new(ALLOC.get());
 
-    /// Read-only heap-arena stats off the live global allocator (the
-    /// x86_64 15-03 probe, ported for the 20-09 churn gate): (bump-cursor
-    /// bytes, arena size).  Serialized under the heap's IrqSpinLock and
-    /// allocating nothing (SMP-03).  Only the churn driver calls it today,
-    /// so the non-churn builds allow it unused.
+    /// Snapshot bump-cursor usage and arena size under HeapAlloc without
+    /// allocating. Recycled blocks do not move the cursor back.
     #[cfg_attr(not(dev_churn), allow(dead_code))]
     pub(crate) fn heap_stats() -> (usize, usize) {
         GLOBAL_ALLOCATOR.arena_stats()
@@ -39,7 +36,7 @@ mod global {
     /// vs parked on the free lists — the leak-vs-fragmentation
     /// fingerprint.  The tally runs under the heap lock into fixed stack
     /// arrays and the Vec copies happen after it is released, so the
-    /// census never allocates under the lock (SMP-03).
+    /// census never allocates under the lock.
     #[cfg_attr(not(dev_churn), allow(dead_code))]
     pub(crate) fn heap_census() -> (alloc::vec::Vec<(usize, usize)>, alloc::vec::Vec<(usize, usize)>)
     {

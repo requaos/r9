@@ -266,7 +266,7 @@ pub fn nsec_epoch() -> Option<u64> {
     TOD.get(cpu::rdtsc()).map(|(nsec, _)| nsec)
 }
 
-/// `#c/bintime`'s reading (plan 09-04): nanoseconds since the epoch, the
+/// `#c/bintime`'s reading: nanoseconds since the epoch, the
 /// TSC's count, and the TSC's rate — the first two from ONE counter read,
 /// so they describe the same instant (the donor: "ticks and nsec are
 /// synchronized").  None without a clock.
@@ -279,7 +279,7 @@ pub fn bintime() -> Option<port::devcons::BinTime> {
     Some(port::devcons::BinTime { nsec, ticks, hz })
 }
 
-/// `#c/bintime`'s writes reach the clock here (plan 09-10): the TSC now,
+/// `#c/bintime`'s writes reach the clock here: the TSC now,
 /// and the command, to `tod`.
 #[cfg(dev_exec)]
 pub fn adjust(adjust: Adjust) -> Result<(), &'static str> {

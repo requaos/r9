@@ -1,26 +1,10 @@
-//! User-memory access — the SINGLE validated entry point for every kernel
-//! read or write of the calling proc's user address space.
+//! Syscall access to the calling process's user VAs under its live TTBR0. The
+//! normal constructors check segment coverage, fault in each page with the
+//! requested access, pin the frame and recheck the leaf against reclaim. A
+//! prior user access alone does not guarantee residency.
 //!
-//! Every constructor FUSES the two checks the cold-buffer class made
-//! per-site (and therefore forgettable): `Proc::validate_user_range` (the
-//! segment-membership proof) and `fault::ensure_user_resident`
-//! (explicit zero-page-in so an in-segment but never-touched demand page
-//! can never abort the kernel at EL1h mid-access).  After this module, a
-//! call site cannot forget residency — the constructor will not hand out
-//! anything dereferenceable without both steps.
-//!
-//! The ONLY raw-pointer/slice materializations of user VAs in the kernel
-//! live in this file, each behind its own SAFETY comment.  The invariant
-//! they share: the calling proc's TTBR0 is live (we are inside its
-//! syscall), so its user VAs are directly dereferenceable by the kernel —
-//! the justification the old `user_slice` comment carried, generalized.
-//!
-//! Zero-behavior-change migration rule: two sites in
-//! the measured set historically validated WITHOUT forcing residency — the
-//! syscall argument block at SP+8 (always resident by construction: the
-//! stub wrote through it to make the call) and NOTED's saved-ureg window
-//! (forced resident at delivery time by deliver_notes).  Those use the
-//! documented `validated_only` constructors so their exact shape survives.
+//! The validation-only helpers do not pin or page in memory. They require a
+//! separate guarantee that the mapping remains accessible.
 
 use alloc::vec::Vec;
 
@@ -30,14 +14,11 @@ use port::mcslock::LockNode;
 use crate::fault;
 use crate::proc::{PROC_TABLE, Proc};
 
-/// RAII pin of every physical frame backing a user buffer (MEM-10, D-21).
+/// RAII pin of every physical frame backing a user buffer.
 ///
-/// The common syscall buffer (<= 16 KiB, four 4 KiB pages) pins in the
-/// inline `[u64; 4]` array of frame addresses with zero heap allocation;
-/// larger buffers spill to an owned `Vec`.  `Drop` unpins each frame, so a path that sleeps while
-/// holding a `UserSlice`/`UserSliceMut` keeps the concurrent evictor away
-/// from its pages, and nested/overlapping slices work through the per-frame
-/// atomic pin counts.
+/// Up to four frames fit inline; even a short unaligned buffer can span an
+/// extra page. Larger spans spill to a Vec. Per-frame counts allow
+/// overlapping pins, and Drop releases them on error or after a sleep.
 pub struct PinGuard {
     inline: [u64; 4],
     len: u8,
@@ -125,7 +106,7 @@ fn pin_page(proc: &mut Proc, page: usize, writable: bool) -> Result<u64, &'stati
         // its 2 MiB window); `.get(page)` alone missed a page in a promoted
         // block, and srvtest's fork-arena leg found it: the child's pipe
         // write from the last byte of a 3 MiB arena refused "bad user
-        // buffer" (plan 09-14).
+        // buffer".
         let rec = crate::maplog::lookup_mapping(&proc.mapping_log, page)
             .ok_or("usermem: page not resident")?;
         let phys = rec.phys as u64 + (page - rec.va) as u64;
@@ -189,12 +170,9 @@ impl UserSlice {
     /// the owning syscall (the proc's TTBR0 is live in its syscall
     /// context).
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: the constructor validated [ptr, ptr+len) against the
-        // calling proc's segment map and (except validated_only, whose
-        // residency holds by construction) forced every page resident; the
-        // proc's TTBR0 is live for the syscall's duration and its user
-        // pages are never unmapped under a live syscall (unmapping happens
-        // only at EXEC/EXITS of THIS proc, which diverges).
+        // SAFETY: the checked span is read under the calling proc's TTBR0. `new`
+        // holds pins for the slice lifetime; validation-only uses require
+        // independent residency. The borrow cannot outlive the guard.
         unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
     }
 
@@ -269,9 +247,8 @@ pub struct UserPtr {
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl UserPtr {
-    /// Validate-only constructor for one `u64`-sized read (the argv slot
-    /// walk: the argv block is user stack/data the process itself wrote —
-    /// the same residency-by-construction shape as the arg block).
+    /// Validate one slot without paging or pinning. The caller must keep both
+    /// ends of an unaligned read mapped.
     pub fn validated_only(proc: &Proc, va: u64) -> Result<UserPtr, &'static str> {
         proc.validate_user_range(va, 8, false)?;
         Ok(UserPtr { ptr: va as *const u8 })
@@ -279,25 +256,20 @@ impl UserPtr {
 
     /// Read the pointed-to `u64`.
     pub fn read_u64(&self) -> u64 {
-        // SAFETY: the constructor validated [ptr, ptr+8) against the
-        // proc's segment map; the argv block's pages are resident by
-        // construction (EL0 wrote the slots); the proc's TTBR0 is live.
+        // SAFETY: validation covers eight bytes. This unpinned helper requires an
+        // independently resident slot in the active address space.
         unsafe { self.ptr.cast::<u64>().read_unaligned() }
     }
 }
 
-/// Bounded NUL-terminated string copy out of user memory (the
-/// `copy_user_str` loop, homed here): each byte's page membership is
-/// validated BEFORE the byte is read, the length is bounded at
-/// `max`, and the returned bytes EXCLUDE the terminator.  Validate-only
-/// per byte — the historical shape (path/arg strings live on pages the
-/// process itself wrote).
+/// Copy up to `max` bytes, validating each address and holding a pin for the
+/// current page. The returned bytes exclude the NUL.
 pub struct UserString;
 
 impl UserString {
     /// Copy the NUL-terminated string at `va` into an owned Vec, excluding
     /// the terminator.  Forces each page resident and pins it across the copy
-    /// so a background pager cannot swap it out mid-read (plan 17-02, D-01).
+    /// so a background pager cannot swap it out mid-read.
     pub fn copy_from(proc: &mut Proc, va: u64, max: usize) -> Result<Vec<u8>, &'static str> {
         let mut out = Vec::new();
         if va == 0 {

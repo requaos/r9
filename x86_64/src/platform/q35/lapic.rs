@@ -1,29 +1,14 @@
-// LAPIC for qemu's q35 machine, CPUID-gated dual-mode (x2APIC primary,
-// classic xAPIC MMIO fallback) — the gic/ registry contract re-keyed
-// (aarch64 platform/virt/gic/mod.rs): init discovers and software-enables
-// the unit, switches it to x2APIC when CPUID.01H:ECX[21] advertises it
-// (KVM's -cpu host passes the host's x2APIC through), and publishes it
-// once; eoi() and the timer-LVT programming surface run lock-free from
-// IRQ/boot context thereafter — a lock taken in IRQ context could
-// deadlock against an interrupted holder.
+// q35 local APIC. The BSP publishes the access mode before starting APs;
+// each AP enables its own unit with the same CPUID.01H:ECX[21] gate.
+// EOI, timer and IPI accesses address the calling CPU's register file.
 //
-// Why x2APIC at all (the 13-03 dispatch-3 root cause): MSR 0x832 is the
-// x2APIC-mode address of the LVT-timer register (0x800+(0x320>>4)), and
-// KVM gates the whole MSR range 0x800-0xBFF on the guest APIC actually
-// being in x2APIC mode — any wrmsr there from xAPIC mode injects #GP(0)
-// on ANY host, independent of apicv/kernel (the two host red herrings
-// chased first).  The kernel now (a) enters x2APIC mode when the CPU
-// advertises it, so the register file rides the MSR map, and (b) arms
-// TSC-deadline at its true address 0x6E0 (timer.rs), which is valid in
-// EITHER mode.  Hardware without bit 21 (TCG's qemu64) keeps the
-// classic MMIO path — the gate's fallback leg still exercises it.
+// The x2APIC timer LVT (MSR 0x832) requires IA32_APIC_BASE.EXTD;
+// writing it in xAPIC mode raises #GP. The deadline itself is MSR 0x6E0
+// in either mode and has a separate capability bit (ECX[24]).
 //
-// The MMIO base address is the architectural 0xFEE0_0000 fixed-function
-// hardware fact of the machine model (an ACPI MADT type-0 entry would
-// name the same value; 13-04's ACPI walk cross-checks it).  MMIO access
-// is map-free: l.S's bootidentitypt3 identity-maps the first 4 GiB
-// PA==VA, so the aarch64 io.rs read_reg/write_reg volatile family re-keys
-// over the identity window with offset bounds checks.
+// xAPIC uses q35 PA 0xFEE0_0000 via proc::kaddr's shared MMIO alias.
+// A timer interrupt can arrive under a process CR3 without the boot
+// identity map, so a physical address is never a register pointer.
 
 use core::cell::SyncUnsafeCell;
 use core::ptr::{read_volatile, write_volatile};
@@ -70,9 +55,7 @@ const SVR_ENABLE: u32 = 1 << 8;
 pub const LVT_MASKED: u32 = 1 << 16;
 /// LVT timer mode bit: periodic (bit 17).
 pub const LVT_PERIODIC: u32 = 1 << 17;
-/// LVT timer mode bit: TSC-deadline (bit 18) — the D-05 mode.  Written
-/// only behind the CPUID.1.ECX[24] gate (an ungated write faults or
-/// hangs under TCG, which never exposes the bit — RESEARCH Pitfall 2).
+/// TSC-deadline mode (bit 18) requires CPUID.1.ECX[24].
 pub const LVT_TSC_DEADLINE: u32 = 1 << 18;
 
 /// DCR divide-by-1 encoding (Linux APIC_TDR_DIV_1 = 0xB; 9k's DivX1).
@@ -93,12 +76,12 @@ const APIC_BASE_ENABLE: u64 = 1 << 11;
 const APIC_BASE_EXTD: u64 = 1 << 10;
 /// The x2APIC register map's base: the register at xAPIC MMIO offset X
 /// lives at MSR 0x800+(X>>4) (SDM Vol 3A 10.12.2).  The ICR is the one
-/// full 64-bit register there (destination in the upper half); this
-/// driver does not emit IPIs yet.
+/// 64-bit write in `send_icr`: destination above the INIT, SIPI or
+/// fixed-vector delivery word (TLB shootdown and reschedule).
 const X2APIC_MSR_BASE: u32 = 0x800;
 
 /// ICR delivery word: delivery mode Fixed (000b << 8) — the resched
-/// and TLB-shootdown IPIs' mode (SMP-07).
+/// and TLB-shootdown IPIs' mode.
 const ICR_DM_FIXED: u32 = 0 << 8;
 /// ICR delivery word: INIT (101b << 8) — the INIT-SIPI-SIPI startup's
 /// first beat (SDM Vol 3A §8.4.4).
@@ -119,7 +102,7 @@ const ICR_DS_PENDING: u32 = 1 << 12;
 /// broken machine, but a silent BSP hang is worse).
 const ICR_DS_POLL_LIMIT: usize = 1_000_000;
 
-/// Pack an x2APIC ICR value for `wrmsr(0x830)` (SMP-01): the 32-bit
+/// Pack an x2APIC ICR value for `wrmsr(0x830)`: the 32-bit
 /// destination APIC ID in the upper half, the delivery word in the
 /// lower (the ICR is the one full 64-bit register in the x2APIC map —
 /// SDM Vol 3A §10.12.2/§10.12.9).  Pure arithmetic, host-pinned.
@@ -133,9 +116,7 @@ const LAPIC_BASE: usize = 0xFEE0_0000;
 /// The register span actually occupied (the first KiB of the 4 KiB
 /// page) — the io.rs offset-bounds discipline re-keyed.
 const LAPIC_SPAN: usize = 0x400;
-/// The boot identity window's coverage: l.S's bootidentitypt3 maps the
-/// first 4 GiB PA==VA, and init() refuses loudly if the base ever fell
-/// outside it.
+/// Physical ceiling shared by the boot identity map and the MMIO alias.
 const BOOT_IDENTITY_LIMIT: usize = 1 << 32;
 
 /// The LAPIC's access mode, CPUID-gated at discovery — the registry's
@@ -199,10 +180,8 @@ impl Lapic {
         match self.mode {
             ApicMode::XApic => {
                 let src = self.offset_addr(offset);
-                // SAFETY: src lies inside the identity-mapped LAPIC
-                // register span (bounds-checked by offset_addr); the
-                // volatile read is the MMIO-volatility floor — reads
-                // may have side effects (the CCR class), never elided.
+                // SAFETY: the aligned register offset is within the LAPIC
+                // span. kaddr maps that PA in every CR3; MMIO is volatile.
                 unsafe { read_volatile(crate::proc::kaddr(src as u64) as *const u32) }
             }
             ApicMode::X2Apic => {
@@ -222,9 +201,8 @@ impl Lapic {
         match self.mode {
             ApicMode::XApic => {
                 let dst = self.offset_addr(offset);
-                // SAFETY: dst lies inside the identity-mapped LAPIC
-                // register span (bounds-checked by offset_addr); the
-                // volatile write is the MMIO-volatility floor.
+                // SAFETY: the aligned register lies in the checked LAPIC
+                // span. kaddr supplies the writable kernel MMIO alias.
                 unsafe { write_volatile(crate::proc::kaddr(dst as u64) as *mut u32, val) }
             }
             ApicMode::X2Apic => {
@@ -240,13 +218,13 @@ impl Lapic {
         }
     }
 
-    /// Send one IPI to `apic_id` carrying the ICR delivery word
-    /// (SMP-01, SMP-07).  xAPIC: ICR_HI (destination at bits 24..32)
-    /// then ICR_LO over MMIO, then poll delivery-status (bit 12) clear.
+    /// xAPIC: write the 8-bit destination to ICR_HI[31:24] before ICR_LO
+    /// triggers delivery, then poll bit 12 clear. Callers must exclude
+    /// another local sender between the two writes.
     /// x2APIC: one 64-bit `wrmsr(0x830)` — preceded by `mfence; lfence`
     /// because that WRMSR is NOT serializing (Intel SDM Vol 3A
     /// §10.12.9): prior stores (a TLB-shootdown descriptor's) must be
-    /// globally visible before the IPI arrives — T-05-19's mitigation.
+    /// globally visible before the IPI arrives.
     fn send_icr(&self, apic_id: u32, delivery: u32) {
         match self.mode {
             ApicMode::XApic => {
@@ -266,8 +244,8 @@ impl Lapic {
             ApicMode::X2Apic => {
                 let icr = icr_x2apic_value(apic_id, delivery);
                 // SAFETY: IA32_X2APIC_ICR (0x830, the x2APIC map's ICR)
-                // is architecturally valid once EXTD is set — the mode
-                // arm proves the switch ran on the calling CPU.  The
+                // requires EXTD on this CPU. BSP init and each AP's
+                // init_ap must select the same mode before sending. The
                 // mfence/lfence pair ahead of the wrmsr is the SDM
                 // §10.12.9 ordering discipline (the write is not
                 // serializing); the asm! block carries no `nomem`, so
@@ -343,9 +321,8 @@ pub fn init() {
             // post-enable EOI).
             lapic.write(EOI_REG, 0);
             let mode = lapic.mode;
-            // SAFETY: the publish-once discipline — this write runs at
-            // boot inside the arming window (IF=0), before any IRQ
-            // reader can run; the cell is never written again.
+            // SAFETY: the BSP writes once with IF clear before AP startup.
+            // IRQ handlers and secondary CPUs only read the published cell.
             unsafe { *LAPIC.get() = Some(lapic) }
             match mode {
                 ApicMode::X2Apic => {
@@ -361,35 +338,33 @@ pub fn init() {
 }
 
 /// Acknowledge the just-handled interrupt: write 0 to the EOI register.
-/// Runs from IRQ context, lock-free.  Called strictly AFTER the device
-/// work (the read-to-ack-before-EOI ordering Pitfall 5 pins for the
-/// level-triggered lines that arrive in 13-05); an unpublished cell
-/// no-ops (the tolerant degradation).
+/// On level-triggered lines the device must deassert the interrupt before
+/// EOI or the IOAPIC can deliver it again immediately. Spurious IRQs skip EOI.
 pub fn eoi() {
     with(|l| l.write(EOI_REG, 0));
 }
 
-/// Send an INIT IPI to `apic_id` (SMP-01) — the first beat of the
+/// Send an INIT IPI to `apic_id` — the first beat of the
 /// INIT-SIPI-SIPI AP startup (SDM Vol 3A §8.4.4): delivery mode INIT,
 /// level assert, physical destination, edge-triggered.
 pub fn send_init(apic_id: u32) {
     with(|l| l.send_icr(apic_id, ICR_DM_INIT | ICR_LEVEL_ASSERT));
 }
 
-/// Send a Startup IPI to `apic_id` (SMP-01): the AP begins executing at
+/// Send a Startup IPI to `apic_id`: the AP begins executing at
 /// `vector << 12` (the SIPI page).  Delivery mode SIPI with the vector
 /// in the low byte — the shape QEMU's and KVM's APIC models deliver.
 pub fn send_sipi(apic_id: u32, vector: u8) {
     with(|l| l.send_icr(apic_id, ICR_DM_SIPI | u32::from(vector)));
 }
 
-/// Send a fixed IPI to `apic_id` on `vector` (SMP-07) — the TLB
+/// Send a fixed IPI to `apic_id` on `vector` — the TLB
 /// shootdown (0xF0) and reschedule (0xF1) IPIs' delivery path.
 pub fn send_ipi(apic_id: u32, vector: u8) {
     with(|l| l.send_icr(apic_id, ICR_DM_FIXED | u32::from(vector)));
 }
 
-/// The calling CPU's APIC ID (SMP-01): the x2APIC ID MSR when the unit
+/// The calling CPU's APIC ID: the x2APIC ID MSR when the unit
 /// is in x2APIC mode (IA32_APIC_BASE.EXTD set), else the MMIO ID
 /// register's top byte.  Hardware-derived (never the published cell),
 /// so it reads correctly on an AP before its `init_ap` and on the BSP
@@ -407,9 +382,7 @@ pub fn current_apic_id() -> u32 {
         match Lapic::new() {
             Ok(l) => l.read(ID_REG) >> 24,
             Err(msg) => {
-                // Unreachable with the architectural constants (the
-                // base is inside the identity window by construction);
-                // loud, never a silently wrong 0.
+                // q35's fixed register span fits below the 4 GiB limit.
                 #[cfg(not(test))]
                 println!("lapic: current_apic_id: {msg}");
                 0
@@ -418,24 +391,14 @@ pub fn current_apic_id() -> u32 {
     }
 }
 
-/// Enable the calling AP's LAPIC (SMP-01), running ON the AP being
-/// brought up (05-12's `ap_main`): the BSP's [`init`] sequence
-/// re-keyed for a secondary — TPR 0, the SVR software-enable with the
-/// spurious vector FIRST (emulator APICs discard LVT writes while the
-/// unit is software-disabled), the CPUID-gated x2APIC switch (the same
-/// leaf-1 bit-21 gate the BSP ran — one mode per platform), the D-04
-/// LINT mask policy, the error LVT, an ESR clear, and a drain EOI —
-/// then the AP's LAPIC timer is armed FROM the BSP's published
-/// calibrated state (never a re-run of the PIT/TSC calibration: the
-/// countdown rate is a platform property the BSP already measured).
-///
-/// The published cell keeps the BSP's record; the AP works through a
-/// local Lapic value whose mode the CPUID gate selects identically.
+/// Enable the AP on its own CPU. As on the BSP, set SVR before programming
+/// LVTs: emulators can discard writes while the unit is disabled. Use the
+/// same CPUID mode selection and reuse the BSP timer calibration. The AP
+/// configures its own register file without rewriting the published cell.
 #[allow(dead_code)] // consumed by 05-12's ap_main
 pub fn init_ap() {
     let Ok(mut lapic) = Lapic::new() else {
-        // Unreachable with the architectural constants (the base is
-        // inside the identity window by construction).
+        // q35's fixed register span fits below the 4 GiB limit.
         #[cfg(not(test))]
         println!("lapic: init_ap: base outside the identity window");
         return;
@@ -465,11 +428,8 @@ pub fn init_ap() {
     lapic.write(ESR, 0);
     lapic.write(EOI_REG, 0);
 
-    // Arm the AP's LAPIC timer from the BSP's published calibration —
-    // the AP never re-runs the PIT/TSC measurement (05-RESEARCH Pattern
-    // 3.5).  A missing state means the BSP's timer init failed loudly
-    // already; the AP then runs untimed (preemptless) rather than
-    // inventing a rate.
+    // APs share the BSP calibration. Without it, leave this AP untimed rather
+    // than guessing a rate.
     match super::timer::state() {
         Some(state) => match state.mode {
             super::timer::TimerMode::TscDeadline => {
@@ -585,7 +545,7 @@ mod tests {
         assert_eq!(Lapic::x2apic_msr(TIMER_DCR), 0x83E);
     }
 
-    /// The x2APIC ICR pack (SMP-01): the destination APIC ID occupies
+    /// The x2APIC ICR pack: the destination APIC ID occupies
     /// the upper 32 bits and the delivery word the lower (the ICR's
     /// 64-bit layout, SDM Vol 3A §10.12.2) — zero-extension both ways
     /// pinned, so an 8-bit-era ID and a full 32-bit ID both land right.

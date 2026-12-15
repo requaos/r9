@@ -1,28 +1,10 @@
-//! aarch64/src/kstack.rs — where a process's kernel stack lives in the
-//! kernel's own address space.
+//! Guarded kernel-stack windows, one per process-table slot.
 //!
-//! Every process's kernel stack is 32 KiB — `KSTACK_PAGES` pages (proc.rs),
-//! the lowest of them the GUARD: an address with no leaf, so a kernel path
-//! that runs off the bottom of its stack takes a named translation fault
-//! instead of writing into a neighbour's.  The pages are the process's own:
-//! eight frames from the page allocator when it is built, back to the
-//! allocator when it is swept, zeroed again before the next hand-out.
-//!
-//! The addresses are the process's TABLE SLOT's.  `MAX_PROCS` windows of
-//! 32 KiB are reserved from the kernel's device-VA allocator once, at boot
-//! (`init`); the process built in slot N has its stack in window N, mapped
-//! when it is built (`map`) and unmapped when it is swept (`unmap`).
-//!
-//! Until 2026-11-30 each stack was mapped wherever the device-VA bump
-//! allocator next pointed (eight steps of `vm::next_free_device_page4k`),
-//! and the mapping was never taken down: "nobody resolves them again".
-//! That held while no slot was ever used again and a dead stack's frames
-//! were never handed out either.  The exit sweep (plan 09-03) changes both:
-//! a slot takes its next process, and the allocator hands a dead stack's
-//! frames to whoever asks.  Left as it was, every process born would have
-//! left eight kernel leaves onto frames that become someone else's, and a
-//! level-2 table page for every 64 processes born, for as long as the
-//! machine runs.  With the windows:
+//! Boot reserves `MAX_PROCS` windows of `SLOT_BYTES` in kernel VA space.
+//! Construction allocates `KSTACK_PAGES` frames but maps only indices 1 and
+//! above. The bottom page faults on overflow instead of allowing a write into
+//! the next stack. Reaping removes those leaves before the slot or its frames
+//! can be reused:
 //!
 //! - every leaf goes valid → invalid → valid and never valid → valid —
 //!   no break-before-make question arises on a reused window;
@@ -93,12 +75,8 @@ pub(crate) fn top_va(slot: u16) -> usize {
     window(slot) + SLOT_BYTES
 }
 
-/// Map a freshly built stack's pages into its slot's window: the guard
-/// (page 0) gets no leaf, the other seven get theirs.  The window must
-/// map nothing before the call (`unmap` ran, or the slot was never used):
-/// every leaf goes invalid → valid.  A failure takes down what this call
-/// mapped and leaves the window mapping nothing; the frames stay the
-/// caller's to give back.
+/// Install the stack in an empty window, skipping guard page zero. On failure
+/// clear the installed prefix; the caller still owns all frames.
 pub(crate) fn map(slot: u16, kstack_pas: &[u64; KSTACK_PAGES]) -> Result<(), &'static str> {
     let at = window(slot);
     for (i, &pa) in kstack_pas.iter().enumerate().skip(1) {
@@ -125,9 +103,8 @@ pub(crate) fn map(slot: u16, kstack_pas: &[u64; KSTACK_PAGES]) -> Result<(), &'s
     Ok(())
 }
 
-/// Take `slot`'s window down: its seven leaves go, each invalidated on
-/// every CPU.  Runs where nothing stands on the stack and nothing holds
-/// another lock (`vm::clear_kernel_leaf` takes the kernel table's own).
+/// Clear every mapped leaf and invalidate it across CPUs. No CPU may still
+/// run on this stack. `clear_kernel_leaf` takes the kernel VM lock.
 pub(crate) fn unmap(slot: u16) {
     let at = window(slot);
     for i in 1..KSTACK_PAGES {

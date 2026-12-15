@@ -40,9 +40,8 @@ interruptstackbase:	.space INTERRUPTSTACKSZ
 	b	\label
 .endm
 
-// One unified frame serves all 16 vectors: the TrapFrame IS Harvey's
-// Ureg (arm64/include/ureg.h) field-for-field — x0..x28, x29, x30, sp, pc,
-// psr, type (aarch64/ABI.md's kernel-side enforcement appendix).
+// All 16 vectors use the arm64 Ureg field offsets. The final eight bytes of
+// the 288-byte kernel frame preserve stack alignment.
 // We save all general purpose registers, and these system registers:
 // - sp  @248: the interrupted context's stack pointer.  EL0-origin traps:
 //   SP_EL0, valid at any point after entry.  EL1h-origin traps: the entry

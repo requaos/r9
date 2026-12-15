@@ -1,5 +1,4 @@
-//! Audited dual-path store and SIMD scrub for the `BulkPage` demand pager
-//! (DIST-16, plan 06-14).
+//! Dual-path store and SIMD scrub for the `BulkPage` demand pager.
 //!
 //! [`commit_page`] runs inside [`crate::fpu::with_simd`].  The faulting
 //! 64-byte line is written with cacheable stores; the remaining 4,032 bytes
@@ -19,8 +18,8 @@ use crate::fpu;
 
 /// Copy `plain` into `dst` with plain stores (the reference path).
 fn commit_scalar(dst_kaddr: *mut u8, plain: &[u8; PAGE_SIZE_4K]) {
-    // SAFETY: the caller guarantees a live 4 KiB destination frame and
-    // `plain` is a 4 KiB array, so every byte written is in bounds.
+    // SAFETY: the caller supplies a writable frame disjoint from `plain`; both
+    // spans cover a complete page.
     unsafe {
         core::ptr::copy_nonoverlapping(plain.as_ptr(), dst_kaddr, PAGE_SIZE_4K);
     }
@@ -38,8 +37,8 @@ unsafe fn commit_sse2(dst_kaddr: *mut u8, plain: &[u8; PAGE_SIZE_4K], hot_line: 
         // 4 KiB arrays (lines 0..63).
         let (src, dst) = unsafe { (plain.as_ptr().add(line * 64), dst_kaddr.add(line * 64)) };
         if line == hot {
-            // SAFETY: the loads and stores each name 16 bytes inside the
-            // caller's 64-byte line; xmm0/xmm1 are declared clobbers.
+            // SAFETY: the four 16-byte operations fit the chunk. MOVDQU permits an
+            // unaligned source and xmm0..xmm3 are declared clobbers.
             unsafe {
                 core::arch::asm!(
                     "movdqu xmm0, [{src}]",
@@ -57,7 +56,8 @@ unsafe fn commit_sse2(dst_kaddr: *mut u8, plain: &[u8; PAGE_SIZE_4K], hot_line: 
                 );
             }
         } else {
-            // SAFETY: as above; MOVNTDQ streams the line non-temporally.
+            // SAFETY: the page-aligned frame plus multiples of 16 satisfies MOVNTDQ
+            // alignment; the four stores stay in this chunk.
             unsafe {
                 core::arch::asm!(
                     "movdqu xmm0, [{src}]",
@@ -118,7 +118,8 @@ unsafe fn commit_avx2(dst_kaddr: *mut u8, plain: &[u8; PAGE_SIZE_4K], hot_line: 
                 );
             }
         } else {
-            // SAFETY: as above; VMOVNTDQ streams the line non-temporally.
+            // SAFETY: the page-aligned frame plus multiples of 32 satisfies VMOVNTDQ
+            // alignment; both stores stay in this chunk.
             unsafe {
                 core::arch::asm!(
                     "vmovdqu ymm0, [{src}]",
@@ -148,11 +149,11 @@ unsafe fn commit_avx2(dst_kaddr: *mut u8, plain: &[u8; PAGE_SIZE_4K], hot_line: 
     }
 }
 
-/// The safe entry point: a `KernelSimd` section around the dual-path store.
+/// Open a `KernelSimd` section around the dual-path store.
 ///
 /// # Safety
 /// `dst_kaddr` must name a live, writable, 4 KiB-aligned kernel direct-map
-/// frame that no other CPU writes while the page is installed.
+/// frame disjoint from `plain` and exclusively owned during the copy.
 pub unsafe fn commit_page(
     dst_kaddr: *mut u8,
     plain: &[u8; PAGE_SIZE_4K],

@@ -110,7 +110,7 @@ static SERIAL: port::mcslock::IrqSpinLock<()> =
 /// bytes entered the kernel.  The drain is bounded (a flooding peer
 /// cannot starve the tick).
 ///
-/// SMP-03 (D-22): the sweep runs under the SERIAL IrqSpinLock
+/// The sweep runs under the SERIAL IrqSpinLock
 /// (`LockRank::Console`, 100) — with per-CPU LAPIC timers (05-12) a
 /// tick can fire on ANY CPU, and two concurrent echo sweeps would race
 /// the LSR poll against the RBR pop (a byte read twice, or a ready byte
@@ -129,39 +129,13 @@ pub fn rx_echo(port: u16) {
     }
 }
 
-// The console RX ring (dev_exec) — the x64 re-key of aarch64's PL011
-// RX ring (pl011.rs): the producer is COM1's RX IRQ (with the tick's
-// polled sweep as backup) and the devcons input engine's drain hook is
-// the reader (syscall context).
+// COM1 RX and the timer's backup poll feed the console reader. CONS_RX
+// (Console, 100) serializes them across CPUs. Drop this lock before
+// reporting overruns. Cooked echo runs in the reader after the input lock is
+// released, never from the IRQ.
 //
-// SMP-03 (D-22): with per-CPU LAPIC timers (05-12) the producer (IRQ or
-// tick sweep) and the reader (a blocked proc's drain) can run on
-// DIFFERENT CPUs, so the ring is guarded by the CONS_RX IrqSpinLock at
-// `LockRank::Console` (100) — the aarch64 05-10 CONS_RX conversion
-// verbatim.  The single-writer/single-reader lock-free discipline is
-// retired.
-//
-// The ring exists so typed bytes survive between the IRQ/tick that
-// collected them and the reader that drains them: rc's blocked #c/cons
-// read is woken by cons_input_wake (proc.rs) and drains in its own
-// syscall context when it re-enters the input engine.  NO echo ever
-// happens from IRQ/tick context (the Console MCS lock may be held by
-// the interrupted syscall context — the aarch64 P8 no-Console-in-IRQ
-// rule): the cooked echo moves to devcons's input engine, which emits
-// through the echo hook (the device-write path) from READER context,
-// after the INPUT lock drops.
-//
-// 14-07: without this the typed bytes were echoed to the wire by the
-// bring-up sweep and DISCARDED — the chain's interactive gate (the
-// composed smoke) is the first consumer of console RX on x86_64, and
-// rc's read errored on the missing hooks instead ("cons read path not
-// initialized", main.rs's registration note).
-//
-// 2026-12: CAP rises 256 -> 4096 (port::devcons::INPUT_CAP) and every
-// drop is counted with AtomicU64s; cons_rx_drain warns loudly after the
-// RING lock drops.  The old silent 256-byte ring corrupted a multi-line
-// TCG feed, which in turn let a local factotum refusal masquerade as a
-// CRL mount refusal in the mesh gates.
+// Match the input queue capacity so a multi-line feed does not silently lose
+// commands while the reader sleeps.
 #[cfg(any(dev_exec, test))]
 mod cons_rx {
     use core::sync::atomic::{AtomicU64, Ordering};
@@ -219,7 +193,7 @@ mod cons_rx {
     }
 
     /// The ring, guarded by an IrqSpinLock at LockRank::Console (100) —
-    /// SMP-03: the IRQ/tick producer and the syscall reader serialize
+    /// The IRQ/tick producer and the syscall reader serialize
     /// here on any CPU.
     #[cfg(dev_exec)]
     static RING: IrqSpinLock<ConsRx> =
@@ -275,7 +249,7 @@ mod cons_rx {
     }
 
     /// The non-empty peek for the cons-wake hook — a LOCKED read under
-    /// RING (SMP-03): brief, IRQ-safe from IRQ/tick context; a wake that
+    /// RING: brief, IRQ-safe from IRQ/tick context; a wake that
     /// misses a mid-poll byte retries at the next tick (1 ms), and a
     /// spurious wake just re-blocks after the reader's drain finds
     /// nothing.
@@ -290,8 +264,7 @@ mod cons_rx {
     mod tests {
         use super::*;
 
-        // The 2026-12 fault class: a 4 KiB feed must wrap the ring at
-        // exactly CAP, not truncate at the old 256-byte bound.
+        // A 4 KiB feed must wrap at the configured ring capacity.
         #[test]
         fn ring_wraps_across_the_4096_byte_boundary() {
             assert_eq!(CAP, 4096, "CAP must match port::devcons::INPUT_CAP");
