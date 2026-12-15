@@ -32,6 +32,8 @@ pub enum WsysFile {
     WinId,
     /// The shared snarf buffer.
     Snarf,
+    /// Read-only wheel step: `N\n` or `page\n`.
+    Scroll,
 }
 
 impl WsysFile {
@@ -45,6 +47,7 @@ impl WsysFile {
             Self::Window => "window",
             Self::WinId => "winid",
             Self::Snarf => "snarf",
+            Self::Scroll => "scroll",
         }
     }
 
@@ -58,6 +61,7 @@ impl WsysFile {
             Self::Window => 0x26,
             Self::WinId => 0x27,
             Self::Snarf => 0x28,
+            Self::Scroll => 0x29,
         }
     }
 
@@ -134,6 +138,8 @@ pub struct WsysAux {
     pub staging: Option<Vec<u8>>,
     /// Whether `Topen` succeeded.
     pub opened: bool,
+    /// The window whose `mouse` this fid opened.
+    pub mouse_win: Option<WinId>,
 }
 
 /// `/dev/wsys`.
@@ -201,6 +207,7 @@ impl WsysFs {
                 WsysNode::WinFile(id, WsysFile::Wctl),
                 WsysNode::WinFile(id, WsysFile::Window),
                 WsysNode::WinFile(id, WsysFile::WinId),
+                WsysNode::WinFile(id, WsysFile::Scroll),
             ],
             _ => Vec::new(),
         }
@@ -273,21 +280,32 @@ impl WsysFs {
                         FileView::Bytes(format!("{id}\n").into_bytes())
                     }
                     WsysFile::Snarf => FileView::Bytes(self.wm.snarf().to_vec()),
+                    WsysFile::Scroll => FileView::Bytes(self.wm.scroll_step().text().into_bytes()),
                 })
             }
             _ => Err(String::from("is a directory")),
         }
     }
 
-    fn read_file(&mut self, node: WsysNode, offset: i64, count: usize) -> P9Result<Vec<u8>> {
+    fn read_file(&mut self, fid: &Fid<WsysAux>, offset: i64, count: usize) -> P9Result<Vec<u8>> {
+        let aux = fid.aux.as_ref().ok_or_else(|| String::from("unknown fid"))?;
+        let node = aux.node.ok_or_else(|| String::from("unknown fid"))?;
+        if let Some(id) = aux.mouse_win {
+            let window =
+                self.wm.window_mut(id).ok_or_else(|| format!("window {id} does not exist"))?;
+            return Ok(window.read_mouse(u64::from(fid.number), count));
+        }
         match self.resolve(node)? {
             FileView::Bytes(bytes) => Ok(slice_at(&bytes, offset, count)),
-            FileView::Stream(kind, id) => Ok(match kind {
-                StreamKind::Cons => self.wm.console_read(id, count),
-                StreamKind::Mouse => {
-                    self.wm.window_mut(id).map(|w| w.read_mouse(count)).unwrap_or_default()
-                }
-            }),
+            FileView::Stream(StreamKind::Cons, id) => Ok(self.wm.console_read(id, count)),
+            FileView::Stream(StreamKind::Mouse, _) => Err(String::from("mouse not open")),
+        }
+    }
+
+    fn release_mouse(&mut self, fid: &Fid<WsysAux>) {
+        let Some(id) = fid.aux.as_ref().and_then(|aux| aux.mouse_win) else { return };
+        if let Some(window) = self.wm.window_mut(id) {
+            window.close_mouse(u64::from(fid.number));
         }
     }
 
@@ -434,13 +452,13 @@ impl Handler for WsysFs {
             }
             WsysNode::WinDir(id)
         };
-        fid.aux = Some(WsysAux { node: Some(node), staging: None, opened: false });
+        fid.aux = Some(WsysAux { node: Some(node), ..WsysAux::default() });
         Ok(self.qid(node))
     }
 
     fn clone(&mut self, from: &Fid<Self::Aux>, to: &mut Fid<Self::Aux>) -> P9Result<()> {
         if let Some(aux) = &from.aux {
-            to.aux = Some(WsysAux { node: aux.node, staging: None, opened: false });
+            to.aux = Some(WsysAux { node: aux.node, ..WsysAux::default() });
         }
         Ok(())
     }
@@ -498,6 +516,7 @@ impl Handler for WsysFs {
                 "wctl" => WsysNode::WinFile(id, WsysFile::Wctl),
                 "window" => WsysNode::WinFile(id, WsysFile::Window),
                 "winid" => WsysNode::WinFile(id, WsysFile::WinId),
+                "scroll" => WsysNode::WinFile(id, WsysFile::Scroll),
                 _ => return Err(format!("file does not exist: {name}")),
             },
             _ => return Err(String::from("not a directory")),
@@ -528,8 +547,19 @@ impl Handler for WsysFs {
                 return Err(String::from("permission denied"));
             }
         }
+        let mouse_win = match node {
+            WsysNode::Alias(WsysFile::Mouse) | WsysNode::WinFile(_, WsysFile::Mouse) => {
+                let (id, _) = self.target(node)?;
+                let window =
+                    self.wm.window_mut(id).ok_or_else(|| format!("window {id} does not exist"))?;
+                window.open_mouse();
+                Some(id)
+            }
+            _ => None,
+        };
         if let Some(aux) = &mut fid.aux {
             aux.opened = true;
+            aux.mouse_win = mouse_win;
             if writing && is_snarf(node) {
                 aux.staging = Some(Vec::new());
             }
@@ -549,7 +579,7 @@ impl Handler for WsysFs {
             }
             slice_at(&all, offset, buf.len())
         } else {
-            self.read_file(node, offset, buf.len())?
+            self.read_file(fid, offset, buf.len())?
         };
         let n = data.len().min(buf.len());
         buf[..n].copy_from_slice(&data[..n]);
@@ -595,6 +625,7 @@ impl Handler for WsysFs {
 
     fn clunked(&mut self, fid: Fid<Self::Aux>) {
         self.commit_staging(&fid);
+        self.release_mouse(&fid);
     }
 }
 

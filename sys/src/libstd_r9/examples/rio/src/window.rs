@@ -4,8 +4,9 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use r9_draw::geom::{Point, Rectangle};
-use r9_draw::input::{MOUSE_PACKET_LEN, MouseEvent};
+use r9_draw::input::MouseEvent;
 
+use crate::mousequeue::{MouseQueue, PushOutcome, ReaderId};
 use crate::vdesk::VdeskManager;
 
 /// A window identifier: the name of its `/dev/wsys` directory.
@@ -86,6 +87,41 @@ impl ConsoleRing {
     }
 }
 
+/// Who reads a window's mouse records.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum MouseDelivery {
+    /// The `/dev/wsys` model: records queue in [`Window::mouse`].
+    #[default]
+    Wsys,
+    /// The native desktop: records go through `WinDevShared::push_mouse`, never [`Window::mouse`].
+    Native,
+}
+
+/// Lines a wheel detent scrolls, as the read-only `scroll` file reports it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ScrollStep {
+    /// A fixed number of lines (at least one).
+    Lines(u32),
+    /// One visible page.
+    Page,
+}
+
+impl Default for ScrollStep {
+    fn default() -> Self {
+        Self::Lines(1)
+    }
+}
+
+impl ScrollStep {
+    /// The `scroll` file text: `N\n` or `page\n`.
+    pub fn text(self) -> String {
+        match self {
+            Self::Lines(n) => format!("{}\n", n.max(1)),
+            Self::Page => String::from("page\n"),
+        }
+    }
+}
+
 /// One managed window.
 #[derive(Clone, Debug)]
 pub struct Window {
@@ -99,12 +135,14 @@ pub struct Window {
     pub hidden: bool,
     /// Whether this window is the keyboard focus.
     pub current: bool,
-    /// Whether wheel events scroll the console instead of the client.
+    /// `wctl scroll` / `noscroll`; parsed and stored but not yet consulted.
     pub scrolling: bool,
     /// Console output.
     pub console: ConsoleRing,
-    /// Queued 49-byte mouse records.
-    pub mouse: VecDeque<[u8; MOUSE_PACKET_LEN]>,
+    /// Queued 49-byte mouse records (wsys model only).
+    pub mouse: MouseQueue,
+    /// Open `mouse` fids; the last close clears the queue.
+    pub mouse_opens: u32,
     /// `consctl rawon` / `rawoff`.
     pub cons_raw: bool,
     /// `consctl holdon` / `holdoff`.
@@ -135,7 +173,8 @@ impl Window {
             current: false,
             scrolling: false,
             console: ConsoleRing::default(),
-            mouse: VecDeque::new(),
+            mouse: MouseQueue::new(),
+            mouse_opens: 0,
             cons_raw: false,
             cons_hold: false,
             gpu_res_id: None,
@@ -198,25 +237,27 @@ impl Window {
     }
 
     /// Queue a mouse event for readers of `mouse`.
-    pub fn push_mouse(&mut self, event: &MouseEvent) {
-        self.mouse.push_back(event.encode_49b());
+    pub fn push_mouse(&mut self, event: &MouseEvent) -> PushOutcome {
+        self.mouse.push(event)
     }
 
-    /// Take up to `count` bytes of queued mouse records.
-    pub fn read_mouse(&mut self, count: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(count.min(self.mouse.len() * MOUSE_PACKET_LEN));
-        while out.len() < count {
-            let Some(packet) = self.mouse.pop_front() else { break };
-            let room = count - out.len();
-            let take = room.min(packet.len());
-            out.extend_from_slice(&packet[..take]);
-            if take < packet.len() {
-                // A short read leaves the rest for the next one.
-                self.mouse.push_front(packet);
-                break;
-            }
+    /// Take at most the rest of one record for `reader`.
+    pub fn read_mouse(&mut self, reader: ReaderId, count: usize) -> Vec<u8> {
+        self.mouse.read(reader, count)
+    }
+
+    /// Note one more open of `mouse`.
+    pub fn open_mouse(&mut self) {
+        self.mouse_opens = self.mouse_opens.saturating_add(1);
+    }
+
+    /// Forget `reader`'s partial record; the last close clears the queue.
+    pub fn close_mouse(&mut self, reader: ReaderId) {
+        self.mouse.close_reader(reader);
+        self.mouse_opens = self.mouse_opens.saturating_sub(1);
+        if self.mouse_opens == 0 {
+            self.mouse.clear();
         }
-        out
     }
 }
 
@@ -230,6 +271,8 @@ pub struct WindowManager {
     focused: Option<WinId>,
     snarf: Vec<u8>,
     snarf_version: u64,
+    mouse_delivery: MouseDelivery,
+    scroll_step: ScrollStep,
     pub vdesk: VdeskManager,
 }
 
@@ -244,8 +287,37 @@ impl WindowManager {
             focused: None,
             snarf: Vec::new(),
             snarf_version: 1,
+            mouse_delivery: MouseDelivery::Wsys,
+            scroll_step: ScrollStep::default(),
             vdesk: VdeskManager::new(screen.dx().max(1) as u32, screen.dy().max(1) as u32),
         }
+    }
+
+    /// A manager for the native desktop, which never queues into [`Window::mouse`].
+    pub fn native(screen: Rectangle) -> Self {
+        let mut wm = Self::new(screen);
+        wm.mouse_delivery = MouseDelivery::Native;
+        wm
+    }
+
+    /// Who reads window mouse records.
+    pub fn mouse_delivery(&self) -> MouseDelivery {
+        self.mouse_delivery
+    }
+
+    /// Choose who reads window mouse records.
+    pub fn set_mouse_delivery(&mut self, delivery: MouseDelivery) {
+        self.mouse_delivery = delivery;
+    }
+
+    /// The wheel step every window's `scroll` file reports.
+    pub fn scroll_step(&self) -> ScrollStep {
+        self.scroll_step
+    }
+
+    /// Set the wheel step every window's `scroll` file reports.
+    pub fn set_scroll_step(&mut self, step: ScrollStep) {
+        self.scroll_step = step;
     }
 
     /// The screen rectangle.
@@ -402,7 +474,7 @@ impl WindowManager {
         let resized = window.rect.dx() != clamped.dx() || window.rect.dy() != clamped.dy();
         window.rect = clamped;
         window.dirty = true;
-        if resized {
+        if resized && self.mouse_delivery == MouseDelivery::Wsys {
             let event = MouseEvent {
                 xy: window.content_rect().min,
                 resized: true,
@@ -519,11 +591,12 @@ impl WindowManager {
         self.windows.get_mut(&id).map(|w| w.console.read(count)).unwrap_or_default()
     }
 
-    /// Queue a mouse event.
-    pub fn mouse_event(&mut self, id: WinId, event: &MouseEvent) {
-        if let Some(window) = self.windows.get_mut(&id) {
-            window.push_mouse(event);
+    /// Queue a mouse event for the wsys model; a no-op in native mode.
+    pub fn mouse_event(&mut self, id: WinId, event: &MouseEvent) -> Option<PushOutcome> {
+        if self.mouse_delivery != MouseDelivery::Wsys {
+            return None;
         }
+        self.windows.get_mut(&id).map(|window| window.push_mouse(event))
     }
 
     /// Mark every window dirty for the next compositor pass.
