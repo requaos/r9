@@ -61,12 +61,27 @@ impl fmt::Display for SupervisorError {
 
 impl std::error::Error for SupervisorError {}
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SessionChange {
+    Added,
+    Changed,
+    Removed,
+}
+
+/// A session-owned unit whose change the logged-in session applies itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionPending {
+    pub id: String,
+    pub change: SessionChange,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReconcilePlan {
     pub kept: Vec<String>,
     pub stopped: Vec<String>,
     pub reloaded: Vec<UnitSpec>,
     pub started: Vec<UnitSpec>,
+    pub session_pending: Vec<SessionPending>,
 }
 
 /// Units whose open FIDs and `/srv` descriptors must survive a config change.
@@ -74,12 +89,19 @@ pub fn is_stateful_unit(id: &str) -> bool {
     id == "venti" || id.starts_with("fossil") || id.starts_with("exportfs")
 }
 
+/// The native desktop belongs to the logged-in session, which follows
+/// `/cfg/r9/current` itself; the supervisor never spawns, stops or restarts it.
+pub fn is_session_owned(id: &str) -> bool {
+    id == "rio"
+}
+
 /// Computes the minimal transition between two unit manifests.
 ///
 /// Unchanged `(id, unit_hash)` pairs are untouched.  A modified stateful
-/// `venti`/`fossil`/`exportfs` unit is reloaded in place, never stopped.  All
-/// other changed units restart.  Beacons stop before daemons, daemons start
-/// before beacons, and each class is ordered by unit ID.
+/// `venti`/`fossil`/`exportfs` unit is reloaded in place, never stopped.  A
+/// session-owned unit that was added, changed or removed is only reported in
+/// `session_pending`.  All other changed units restart.  Beacons stop before
+/// daemons, daemons start before beacons, and each class is ordered by unit ID.
 pub fn compute_reconcile_plan(
     active: &[UnitSpec],
     desired: &[UnitSpec],
@@ -96,9 +118,14 @@ pub fn compute_reconcile_plan(
     let mut stop_beacons = Vec::new();
     let mut stop_daemons = Vec::new();
     let mut reloaded = Vec::new();
+    let mut session_pending = Vec::new();
+    let mut pend =
+        |id: &str, change| session_pending.push(SessionPending { id: id.to_owned(), change });
     for old in active {
         match desired_map.get(old.id.as_str()) {
             Some(new) if new.unit_hash == old.unit_hash => kept.push(old.id.clone()),
+            Some(_) if is_session_owned(&old.id) => pend(&old.id, SessionChange::Changed),
+            None if is_session_owned(&old.id) => pend(&old.id, SessionChange::Removed),
             Some(new) if is_stateful_unit(&old.id) => reloaded.push((*new).clone()),
             _ => match old.kind {
                 UnitKind::Beacon => stop_beacons.push(old.id.clone()),
@@ -110,6 +137,12 @@ pub fn compute_reconcile_plan(
     let mut start_daemons = Vec::new();
     let mut start_beacons = Vec::new();
     for new in desired {
+        if is_session_owned(&new.id) {
+            if !active_map.contains_key(new.id.as_str()) {
+                pend(&new.id, SessionChange::Added);
+            }
+            continue;
+        }
         let unchanged =
             active_map.get(new.id.as_str()).is_some_and(|old| old.unit_hash == new.unit_hash);
         let reloaded_in_place =
@@ -129,11 +162,13 @@ pub fn compute_reconcile_plan(
     start_daemons.sort_by(|left, right| left.id.cmp(&right.id));
     start_beacons.sort_by(|left, right| left.id.cmp(&right.id));
 
+    session_pending.sort_by(|left, right| left.id.cmp(&right.id));
+
     let mut stopped = stop_beacons;
     stopped.extend(stop_daemons);
     let mut started = start_daemons;
     started.extend(start_beacons);
-    Ok(ReconcilePlan { kept, stopped, reloaded, started })
+    Ok(ReconcilePlan { kept, stopped, reloaded, started, session_pending })
 }
 
 fn reject_duplicates(units: &[UnitSpec], side: &'static str) -> Result<(), SupervisorError> {
@@ -279,6 +314,7 @@ pub struct ReconcileReport {
     pub stopped: Vec<String>,
     pub reloaded: Vec<String>,
     pub started: Vec<String>,
+    pub session_pending: Vec<SessionPending>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -303,18 +339,28 @@ pub struct PendingStatus {
     pub remaining_secs: u64,
 }
 
+/// `desired` is the generation last requested; `current` is the one whose
+/// units were acknowledged as applied; `session_pending` is the generation the
+/// logged-in desktop session has yet to acknowledge.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatusReport {
     pub current: Option<String>,
+    pub desired: Option<String>,
     pub previous: Option<String>,
     pub active_units: Vec<String>,
     pub pending: Option<PendingStatus>,
+    pub session_pending: Option<String>,
 }
 
 impl fmt::Display for StatusReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let current = self.current.as_deref().unwrap_or("-");
+        let desired = self.desired.as_deref().unwrap_or("-");
         let previous = self.previous.as_deref().unwrap_or("-");
+        let session = match &self.session_pending {
+            Some(gen_id) => format!("pending({gen_id})"),
+            None => "synced".to_owned(),
+        };
         let state = match &self.pending {
             Some(pending) => format!(
                 "testing(revert_to={},deadline={},remaining={})",
@@ -324,7 +370,8 @@ impl fmt::Display for StatusReport {
         };
         write!(
             f,
-            "gen={current} previous={previous} state={state} units={}",
+            "gen={current} desired={desired} previous={previous} state={state} \
+             session={session} units={}",
             self.active_units.join(",")
         )
     }
@@ -334,13 +381,50 @@ pub struct SupervisorState<B: ProcessLauncher> {
     backend: B,
     active: BTreeMap<String, UnitSpec>,
     current: Option<String>,
+    desired: Option<String>,
     previous: Option<String>,
     pending_test: Option<PendingTest>,
+    session_pending: Option<String>,
 }
 
 impl<B: ProcessLauncher> SupervisorState<B> {
     pub fn new(backend: B) -> Self {
-        Self { backend, active: BTreeMap::new(), current: None, previous: None, pending_test: None }
+        Self {
+            backend,
+            active: BTreeMap::new(),
+            current: None,
+            desired: None,
+            previous: None,
+            pending_test: None,
+            session_pending: None,
+        }
+    }
+
+    /// Adopts `units` of an already-running generation without starting,
+    /// stopping or restarting any process.
+    pub fn seeded(backend: B, gen_id: &str, units: &[UnitSpec]) -> Self {
+        let mut state = Self::new(backend);
+        state.active = units.iter().map(|unit| (unit.id.clone(), unit.clone())).collect();
+        state.current = Some(gen_id.to_owned());
+        state.desired = Some(gen_id.to_owned());
+        state
+    }
+
+    pub fn desired_generation(&self) -> Option<&str> {
+        self.desired.as_deref()
+    }
+
+    pub fn session_pending_generation(&self) -> Option<&str> {
+        self.session_pending.as_deref()
+    }
+
+    /// Records that the logged-in session has reloaded `gen_id`; stale acks are ignored.
+    pub fn acknowledge_session(&mut self, gen_id: &str) -> bool {
+        if self.session_pending.as_deref() != Some(gen_id) {
+            return false;
+        }
+        self.session_pending = None;
+        true
     }
 
     pub fn backend(&self) -> &B {
@@ -379,6 +463,7 @@ impl<B: ProcessLauncher> SupervisorState<B> {
         if self.pending_test.is_some() {
             return Err(SupervisorError::TestPending);
         }
+        self.desired = Some(gen_id.to_owned());
         let report = self.apply(gen_id, desired)?;
         self.previous = self.current.clone();
         self.current = Some(gen_id.to_owned());
@@ -396,6 +481,7 @@ impl<B: ProcessLauncher> SupervisorState<B> {
         }
         let previous = self.current.clone().ok_or(SupervisorError::NoCurrentGeneration)?;
         let previous_units = self.active_specs();
+        self.desired = Some(gen_id.to_owned());
         let report = self.apply(gen_id, desired)?;
         self.previous = Some(previous.clone());
         self.current = Some(gen_id.to_owned());
@@ -419,6 +505,7 @@ impl<B: ProcessLauncher> SupervisorState<B> {
         if self.current.as_deref() == Some(target) {
             return Err(SupervisorError::AlreadyCurrent(target.to_owned()));
         }
+        self.desired = Some(target.to_owned());
         let report = self.apply(target, desired)?;
         self.previous = self.current.clone();
         self.current = Some(target.to_owned());
@@ -430,6 +517,7 @@ impl<B: ProcessLauncher> SupervisorState<B> {
         if let Some(pending) = self.pending_test.clone()
             && now >= pending.deadline
         {
+            self.desired = Some(pending.previous.clone());
             self.apply(&pending.previous, &pending.previous_units)?;
             self.previous = self.current.clone();
             self.current = Some(pending.previous.clone());
@@ -438,7 +526,8 @@ impl<B: ProcessLauncher> SupervisorState<B> {
         }
 
         let mut restarted = Vec::new();
-        let active: Vec<UnitSpec> = self.active.values().cloned().collect();
+        let active: Vec<UnitSpec> =
+            self.active.values().filter(|spec| !is_session_owned(&spec.id)).cloned().collect();
         for spec in active {
             match self.backend.status(&spec.id) {
                 Ok(ProcessStatus::Crashed) => {
@@ -465,7 +554,9 @@ impl<B: ProcessLauncher> SupervisorState<B> {
     pub fn status(&self, now: u64) -> StatusReport {
         StatusReport {
             current: self.current.clone(),
+            desired: self.desired.clone(),
             previous: self.previous.clone(),
+            session_pending: self.session_pending.clone(),
             active_units: self.active.keys().cloned().collect(),
             pending: self.pending_test.as_ref().map(|pending| PendingStatus {
                 target: pending.target.clone(),
@@ -493,12 +584,17 @@ impl<B: ProcessLauncher> SupervisorState<B> {
             });
         }
         self.active = desired.iter().map(|unit| (unit.id.clone(), unit.clone())).collect();
+        // The session follows `current`, so an unacknowledged reload moves to this generation.
+        if !plan.session_pending.is_empty() || self.session_pending.is_some() {
+            self.session_pending = Some(gen_id.to_owned());
+        }
         Ok(ReconcileReport {
             gen_id: gen_id.to_owned(),
             kept: plan.kept,
             stopped: plan.stopped,
             reloaded: plan.reloaded.iter().map(|unit| unit.id.clone()).collect(),
             started: plan.started.iter().map(|unit| unit.id.clone()).collect(),
+            session_pending: plan.session_pending,
         })
     }
 
@@ -528,7 +624,7 @@ impl<B: ProcessLauncher> SupervisorState<B> {
                 errors.push(error.to_string());
             }
         }
-        for unit in old_active.values() {
+        for unit in old_active.values().filter(|unit| !is_session_owned(&unit.id)) {
             let running = self.backend.status(&unit.id).ok() == Some(ProcessStatus::Running);
             if !running && let Err(error) = self.backend.start(unit) {
                 errors.push(error.to_string());
@@ -571,8 +667,19 @@ impl HostProcessLauncher {
     }
 }
 
+fn refuse_session_owned(spec: &UnitSpec) -> Result<(), SupervisorError> {
+    if is_session_owned(&spec.id) {
+        return Err(SupervisorError::StartFailed {
+            id: spec.id.clone(),
+            message: "session-owned unit; the logged-in session follows /cfg/r9/current".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 impl ProcessLauncher for HostProcessLauncher {
     fn start(&mut self, spec: &UnitSpec) -> Result<(), SupervisorError> {
+        refuse_session_owned(spec)?;
         validate_argv_bound(spec)?;
         if self.children.contains_key(&spec.id) {
             return Ok(());
@@ -612,10 +719,11 @@ impl ProcessLauncher for HostProcessLauncher {
         result.map_err(|e| SupervisorError::StopFailed { id: id.to_owned(), message: e.to_string() })
     }
 
-    fn reload(&mut self, _spec: &UnitSpec) -> Result<(), SupervisorError> {
+    fn reload(&mut self, spec: &UnitSpec) -> Result<(), SupervisorError> {
+        refuse_session_owned(spec)?;
         // No portable reload signal without libc: a reload is a clean restart.
-        self.stop(&_spec.id)?;
-        self.start(_spec)
+        self.stop(&spec.id)?;
+        self.start(spec)
     }
 
     fn status(&mut self, id: &str) -> Result<ProcessStatus, SupervisorError> {
@@ -629,5 +737,77 @@ impl ProcessLauncher for HostProcessLauncher {
                 Err(SupervisorError::StatusFailed { id: id.to_owned(), message: e.to_string() })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn daemon(id: &str, hash: &str) -> UnitSpec {
+        UnitSpec {
+            id: id.to_owned(),
+            kind: UnitKind::Daemon,
+            unit_hash: hash.to_owned(),
+            bin: format!("/bin/{id}"),
+            args: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn session_desktop_changes_are_pending_never_process_actions() {
+        let active = [daemon("venti", "v1"), daemon("discover", "d1"), daemon("rio", "r1")];
+        let desired = [daemon("venti", "v1"), daemon("discover", "d1"), daemon("rio", "r2")];
+        let plan = compute_reconcile_plan(&active, &desired).unwrap();
+        assert_eq!(plan.kept, vec!["discover", "venti"]);
+        assert!(plan.stopped.is_empty() && plan.started.is_empty() && plan.reloaded.is_empty());
+        assert_eq!(
+            plan.session_pending,
+            vec![SessionPending { id: "rio".to_owned(), change: SessionChange::Changed }]
+        );
+        let added = compute_reconcile_plan(&active[..2], &desired).unwrap();
+        assert!(added.started.is_empty());
+        assert_eq!(added.session_pending[0].change, SessionChange::Added);
+        let removed = compute_reconcile_plan(&active, &desired[..2]).unwrap();
+        assert!(removed.stopped.is_empty());
+        assert_eq!(removed.session_pending[0].change, SessionChange::Removed);
+    }
+
+    #[test]
+    fn seeded_apply_keeps_unchanged_units_and_tick_never_respawns_rio() {
+        let gen1 = [daemon("venti", "v1"), daemon("discover", "d1"), daemon("rio", "r1")];
+        let mut state = SupervisorState::seeded(MockProcessLauncher::new(), "gen-0001", &gen1);
+        let gen2 = [daemon("venti", "v1"), daemon("discover", "d1"), daemon("rio", "r2")];
+        let report = state.switch("gen-0002", &gen2).unwrap();
+        assert_eq!(report.session_pending.len(), 1);
+        assert!(state.backend().start_order().is_empty());
+        assert!(state.backend().stop_order().is_empty());
+        assert!(state.backend().reload_order().is_empty());
+        assert_eq!(state.session_pending_generation(), Some("gen-0002"));
+
+        state.backend_mut().crash("rio");
+        assert!(state.tick(1).unwrap().restarted.is_empty());
+        assert!(state.backend().start_order().is_empty());
+    }
+
+    #[test]
+    fn desired_and_acknowledged_diverge_on_failure() {
+        let mut state =
+            SupervisorState::seeded(MockProcessLauncher::new(), "gen-0001", &[daemon("rio", "r1")]);
+        state.backend_mut().fail_next_start("discover");
+        let gen2 = [daemon("rio", "r2"), daemon("discover", "d1")];
+        assert!(state.switch("gen-0002", &gen2).is_err());
+        let status = state.status(0);
+        assert_eq!(status.desired.as_deref(), Some("gen-0002"));
+        assert_eq!(status.current.as_deref(), Some("gen-0001"));
+        assert!(status.session_pending.is_none());
+        assert!(!state.backend().start_order().contains(&"rio".to_owned()));
+    }
+
+    #[test]
+    fn host_launcher_never_spawns_or_reloads_rio() {
+        let mut launcher = HostProcessLauncher::new(std::env::temp_dir());
+        assert!(launcher.start(&daemon("rio", "r1")).is_err());
+        assert!(launcher.reload(&daemon("rio", "r1")).is_err());
     }
 }
