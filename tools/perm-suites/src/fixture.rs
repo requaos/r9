@@ -1032,7 +1032,13 @@ impl ClientCache {
             return data;
         }
         self.wire_reads = self.wire_reads.saturating_add(1);
-        self.cache.store(qid, 0, server);
+        if !server.is_empty() {
+            let page_len = 4096usize;
+            let padded_len = server.len().div_ceil(page_len) * page_len;
+            let mut page = vec![0u8; padded_len];
+            page[..server.len()].copy_from_slice(server);
+            self.cache.store(qid, 0, &page);
+        }
         server.to_vec()
     }
 
