@@ -142,6 +142,11 @@ pub const ISOLATED_FIXTURES: &[&str] = &[
     "isolated/unknown-font-key.nix",
     "isolated/unknown-input-key.nix",
     "isolated/unknown-scroll-key.nix",
+    "isolated/unknown-desktop-key.nix",
+    "isolated/unknown-shadow-key-false-mkif.nix",
+    "isolated/unknown-theme-key-false-mkif.nix",
+    "isolated/unknown-color-role-false-mkif.nix",
+    "isolated/unknown-theme-key-false-ancestor-mkif.nix",
 ];
 
 pub const FLEET_NODES: &[&str] = &["cpu01", "da01", "enroll01", "fossil01", "venti01"];

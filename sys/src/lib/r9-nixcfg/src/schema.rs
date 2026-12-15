@@ -437,13 +437,16 @@ pub fn child_names(path: &[String]) -> Vec<&'static str> {
         .unwrap_or_default()
 }
 
-/// True inside `services.desktop.{background,theme,effects,shell,input}`.
+/// True for `services.desktop` and every group beneath it.
 pub fn is_closed_group(path: &[String]) -> bool {
-    path.len() >= 3
-        && path[0] == "services"
-        && path[1] == "desktop"
-        && DESKTOP_CUSTOMIZATION_GROUPS.contains(&path[2].as_str())
-        && is_group(path)
+    path.len() >= 2 && path[0] == "services" && path[1] == "desktop" && is_group(path)
+}
+
+/// True for a group that is, or is an ancestor of, a closed group.
+pub fn may_contain_closed_group(path: &[String]) -> bool {
+    is_group(path)
+        && (is_closed_group(path)
+            || (path.len() < 2 && path.iter().zip(["services", "desktop"]).all(|(a, b)| a == b)))
 }
 
 pub fn node_has_default(node: &OptionNode) -> bool {
