@@ -1,12 +1,14 @@
 use r9_desktop_config::{
-    parse_list, BindingSyntaxError as E, Buttons, ErrorCode, Modifiers, MouseBinding, Trigger, MAX_BINDINGS,
+    BindingSyntaxError as E, Buttons, ErrorCode, MAX_BINDINGS, Modifiers, MouseBinding, Trigger,
+    parse_list,
 };
 
 const MODS: [(&str, u8); 4] = [("ctrl", 1), ("alt", 2), ("shift", 4), ("meta", 8)];
 const BTNS: [(&str, u8); 3] = [("left", 1), ("middle", 2), ("right", 4)];
 
 fn trigger_text(m: u8, b: u8) -> String {
-    let mut parts: Vec<&str> = MODS.iter().filter(|(_, bit)| m & bit != 0).map(|(n, _)| *n).collect();
+    let mut parts: Vec<&str> =
+        MODS.iter().filter(|(_, bit)| m & bit != 0).map(|(n, _)| *n).collect();
     parts.extend(BTNS.iter().filter(|(_, bit)| b & bit != 0).map(|(n, _)| *n));
     parts.join("+")
 }
@@ -14,10 +16,13 @@ fn trigger_text(m: u8, b: u8) -> String {
 fn targets() -> Vec<(String, u8)> {
     let mut out = Vec::new();
     for mask in 1u8..=7 {
-        let names: Vec<String> = (0..3).filter(|i| mask & (1 << i) != 0).map(|i| format!("button{}", i + 1)).collect();
+        let names: Vec<String> =
+            (0..3).filter(|i| mask & (1 << i) != 0).map(|i| format!("button{}", i + 1)).collect();
         out.push((names.join("+"), mask));
     }
-    for (alias, mask) in [("middle", 2), ("exec", 2), ("plumb", 4), ("cut", 3), ("snarf", 3), ("paste", 5)] {
+    for (alias, mask) in
+        [("middle", 2), ("exec", 2), ("plumb", 4), ("cut", 3), ("snarf", 3), ("paste", 5)]
+    {
         out.push((alias.to_string(), mask));
     }
     out
@@ -46,7 +51,10 @@ fn all_triggers_times_all_targets_parse() {
                 let raw = format!("{trig}={target}");
                 let parsed = MouseBinding::parse(&raw).unwrap_or_else(|e| panic!("{raw}: {e:?}"));
                 assert_eq!(parsed.raw, raw);
-                assert_eq!(parsed.trigger, Trigger { modifiers: Modifiers(m), buttons: Buttons(b) });
+                assert_eq!(
+                    parsed.trigger,
+                    Trigger { modifiers: Modifiers(m), buttons: Buttons(b) }
+                );
                 assert_eq!(parsed.target, Buttons(mask));
                 assert_eq!(parsed.trigger.to_string(), trig);
                 let canon = parsed.canonical();
@@ -64,7 +72,10 @@ fn target_formatting_is_numeric_order() {
     assert_eq!(Buttons(1).target_string(), "button1");
     assert_eq!(Buttons(5).target_string(), "button1+button3");
     assert_eq!(Buttons(7).target_string(), "button1+button2+button3");
-    assert_eq!(MouseBinding::parse("shift+right=cut").unwrap().canonical(), "shift+right=button1+button2");
+    assert_eq!(
+        MouseBinding::parse("shift+right=cut").unwrap().canonical(),
+        "shift+right=button1+button2"
+    );
 }
 
 #[test]
@@ -105,7 +116,11 @@ fn malformed_bindings_are_classified() {
         ("wheel=button1", E::WheelToken),
     ];
     for (raw, want) in cases {
-        assert_eq!(MouseBinding::parse(raw).as_ref().map_err(Clone::clone).err(), Some(want.clone()), "{raw:?}");
+        assert_eq!(
+            MouseBinding::parse(raw).as_ref().map_err(Clone::clone).err(),
+            Some(want.clone()),
+            "{raw:?}"
+        );
         assert!(!want.to_string().is_empty());
     }
 }
@@ -131,9 +146,15 @@ fn list_syntax_error_reports_index() {
 #[test]
 fn list_conflicts_at_later_index() {
     let err = parse_list(&list(&["left=button1", "right=button1", "left=button2"])).unwrap_err();
-    assert_eq!((err.code, err.path.as_str()), (ErrorCode::BindingConflict, "input.mouse.bindings[2]"));
+    assert_eq!(
+        (err.code, err.path.as_str()),
+        (ErrorCode::BindingConflict, "input.mouse.bindings[2]")
+    );
     let err = parse_list(&list(&["left=button1", "left=button1"])).unwrap_err();
-    assert_eq!((err.code, err.path.as_str()), (ErrorCode::BindingConflict, "input.mouse.bindings[1]"));
+    assert_eq!(
+        (err.code, err.path.as_str()),
+        (ErrorCode::BindingConflict, "input.mouse.bindings[1]")
+    );
     let err = parse_list(&list(&["shift+right=cut", "shift+right=button1+button2"])).unwrap_err();
     assert_eq!(err.code, ErrorCode::BindingConflict);
 }
@@ -150,5 +171,8 @@ fn full_trigger_set_is_accepted_and_one_more_conflicts() {
     assert_eq!(parse_list(&all).unwrap().len(), 112);
     all.push("left=button2".into());
     let err = parse_list(&all).unwrap_err();
-    assert_eq!((err.code, err.path.as_str()), (ErrorCode::BindingConflict, "input.mouse.bindings[112]"));
+    assert_eq!(
+        (err.code, err.path.as_str()),
+        (ErrorCode::BindingConflict, "input.mouse.bindings[112]")
+    );
 }

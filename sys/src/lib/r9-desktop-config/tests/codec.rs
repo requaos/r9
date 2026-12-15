@@ -1,6 +1,6 @@
 use r9_desktop_config::{
-    decode, encode, validate, CodecError, ColorRole, DesktopFile, DesktopSettings, ErrorCode, LaunchMeta,
-    RawDesktopSettings, RawScrollStep, Trigger, MAX_FILE_BYTES,
+    CodecError, ColorRole, DesktopFile, DesktopSettings, ErrorCode, LaunchMeta, MAX_FILE_BYTES,
+    RawDesktopSettings, RawScrollStep, Trigger, decode, encode, validate,
 };
 
 const CLASSIC: &[u8] = include_bytes!("../fixtures/classic-default.cfg");
@@ -81,7 +81,11 @@ fn every_key_raw() -> RawDesktopSettings {
         font_padding: 32,
         font_weight: "bold".into(),
         font_antialias: true,
-        mouse_bindings: Trigger::ALL.iter().enumerate().map(|(i, t)| format!("{t}=button{}", i % 3 + 1)).collect(),
+        mouse_bindings: Trigger::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, t)| format!("{t}=button{}", i % 3 + 1))
+            .collect(),
         chord_window_ms: 250,
         chord_slop_px: 32,
         scroll_lines_per_step: RawScrollStep::Int(i64::MAX),
@@ -90,7 +94,8 @@ fn every_key_raw() -> RawDesktopSettings {
         ..Default::default()
     };
     for (i, role) in ColorRole::ALL.iter().enumerate() {
-        r.theme_colors.insert(*role, format!("#{:02x}{:02X}{:02x}{:02X}", i, i * 3, i * 5, 255 - i));
+        r.theme_colors
+            .insert(*role, format!("#{:02x}{:02X}{:02x}{:02X}", i, i * 3, i * 5, 255 - i));
     }
     r
 }
@@ -122,7 +127,10 @@ fn legacy_fixture_round_trips() {
     let f = decode(LEGACY).unwrap();
     assert!(f.legacy);
     assert_eq!(f.settings, DesktopSettings::default());
-    assert_eq!(f.launch, LaunchMeta { vdbar: false, workspaces: 2, autolaunch: vec!["acme".into(), "stats".into()] });
+    assert_eq!(
+        f.launch,
+        LaunchMeta { vdbar: false, workspaces: 2, autolaunch: vec!["acme".into(), "stats".into()] }
+    );
     assert_eq!(encode(&f).unwrap(), LEGACY);
 }
 
@@ -141,7 +149,11 @@ fn legacy_matches_old_generator_format() {
 fn every_key_non_default() {
     let settings = validate(&every_key_raw()).unwrap();
     let f = DesktopFile {
-        launch: LaunchMeta { vdbar: false, workspaces: u32::MAX, autolaunch: vec!["acme".into(), "".into(), "a=b".into()] },
+        launch: LaunchMeta {
+            vdbar: false,
+            workspaces: u32::MAX,
+            autolaunch: vec!["acme".into(), "".into(), "a=b".into()],
+        },
         settings,
         legacy: false,
     };
@@ -179,9 +191,19 @@ fn page_and_signed_offsets() {
 
 #[test]
 fn escapes() {
-    let raw = RawDesktopSettings { background_image: Some("/w/100%#=x.png".into()), ..Default::default() };
+    let raw = RawDesktopSettings {
+        background_image: Some("/w/100%#=x.png".into()),
+        ..Default::default()
+    };
     let mut f = file(validate(&raw).unwrap());
-    f.launch.autolaunch = vec!["a%b".into(), "t\tab".into(), "l\nf".into(), "c\rr".into(), "d\x7fe".into(), "\x01#=".into()];
+    f.launch.autolaunch = vec![
+        "a%b".into(),
+        "t\tab".into(),
+        "l\nf".into(),
+        "c\rr".into(),
+        "d\x7fe".into(),
+        "\x01#=".into(),
+    ];
     roundtrip(&f);
     let t = text(&f);
     assert!(t.contains("\nbackground.image=/w/100%25#=x.png\n"));
@@ -219,40 +241,82 @@ fn classic_with(find: &str, replace: &str) -> Vec<u8> {
 fn decode_rejections() {
     let k = |s: &str| s.to_string();
     let cases: Vec<(Vec<u8>, CodecError)> = vec![
-        (classic_with("acme", "ac\u{0}me").iter().map(|b| if *b == 0 { 0xFF } else { *b }).collect(), CodecError::InvalidUtf8),
+        (
+            classic_with("acme", "ac\u{0}me")
+                .iter()
+                .map(|b| if *b == 0 { 0xFF } else { *b })
+                .collect(),
+            CodecError::InvalidUtf8,
+        ),
         (classic_with("vdbar=true\n", "vdbar=true\r\n"), CodecError::CarriageReturn),
         (classic_with("version=1", "version=2"), CodecError::UnsupportedVersion(k("2"))),
         (classic_with("version=1", "version=01"), CodecError::UnsupportedVersion(k("01"))),
         (classic_with("version=1", "version="), CodecError::UnsupportedVersion(k(""))),
-        (classic_with("autolaunch=acme\n", "autolaunch=acme\n\n"), CodecError::MissingEquals { line: 5 }),
+        (
+            classic_with("autolaunch=acme\n", "autolaunch=acme\n\n"),
+            CodecError::MissingEquals { line: 5 },
+        ),
         (classic_with("autolaunch=acme\n", "autolaunch\n"), CodecError::MissingEquals { line: 4 }),
         (classic_with("autolaunch=acme", "autolaunch=a%"), CodecError::BadEscape { line: 4 }),
         (classic_with("autolaunch=acme", "autolaunch=a%2"), CodecError::BadEscape { line: 4 }),
         (classic_with("autolaunch=acme", "autolaunch=a%zz"), CodecError::BadEscape { line: 4 }),
         (classic_with("autolaunch=acme", "autolaunch=a%0a"), CodecError::BadEscape { line: 4 }),
         (classic_with("autolaunch=acme", "autolaunch=a%41"), CodecError::BadEscape { line: 4 }),
-        (classic_with("theme.preset=plan9-classic", "theme.preset=dark%"), CodecError::BadEscape { line: 29 }),
-        (classic_with("autolaunch=acme", "autolaunch=a\tb"), CodecError::BadValue { line: 4, key: k("autolaunch") }),
-        (classic_with("autolaunch=acme\n", "bogus=1\n"), CodecError::UnknownKey { line: 4, key: k("bogus") }),
+        (
+            classic_with("theme.preset=plan9-classic", "theme.preset=dark%"),
+            CodecError::BadEscape { line: 29 },
+        ),
+        (
+            classic_with("autolaunch=acme", "autolaunch=a\tb"),
+            CodecError::BadValue { line: 4, key: k("autolaunch") },
+        ),
+        (
+            classic_with("autolaunch=acme\n", "bogus=1\n"),
+            CodecError::UnknownKey { line: 4, key: k("bogus") },
+        ),
         (
             classic_with("theme.preset", "theme.colors.nope=#000000\ntheme.preset"),
             CodecError::UnknownKey { line: 29, key: k("theme.colors.nope") },
         ),
-        (classic_with("theme.preset", "Theme.preset"), CodecError::UnknownKey { line: 29, key: k("Theme.preset") }),
         (
-            classic_with("theme.preset=plan9-classic", "theme.preset=plan9-classic\ntheme.preset=dark"),
+            classic_with("theme.preset", "Theme.preset"),
+            CodecError::UnknownKey { line: 29, key: k("Theme.preset") },
+        ),
+        (
+            classic_with(
+                "theme.preset=plan9-classic",
+                "theme.preset=plan9-classic\ntheme.preset=dark",
+            ),
             CodecError::DuplicateKey { line: 30, key: k("theme.preset") },
         ),
-        (classic_with("workspaces=4", "workspaces=4\nvdbar=true"), CodecError::DuplicateKey { line: 4, key: k("vdbar") }),
-        (classic_with("autolaunch=acme", "version=1"), CodecError::DuplicateKey { line: 4, key: k("version") }),
+        (
+            classic_with("workspaces=4", "workspaces=4\nvdbar=true"),
+            CodecError::DuplicateKey { line: 4, key: k("vdbar") },
+        ),
+        (
+            classic_with("autolaunch=acme", "version=1"),
+            CodecError::DuplicateKey { line: 4, key: k("version") },
+        ),
         (b"version=1\n".to_vec(), CodecError::MissingKey("vdbar")),
         (classic_with("theme.preset=plan9-classic\n", ""), CodecError::MissingKey("theme.preset")),
         (classic_with("background.fit=cover\n", ""), CodecError::MissingKey("background.fit")),
         (classic_with("workspaces=4\n", ""), CodecError::MissingKey("workspaces")),
-        (classic_with("vdbar=true", "vdbar=yes"), CodecError::BadValue { line: 2, key: k("vdbar") }),
-        (classic_with("workspaces=4", "workspaces=-1"), CodecError::BadValue { line: 3, key: k("workspaces") }),
-        (classic_with("workspaces=4", "workspaces=04"), CodecError::BadValue { line: 3, key: k("workspaces") }),
-        (classic_with("workspaces=4", "workspaces=4294967296"), CodecError::BadValue { line: 3, key: k("workspaces") }),
+        (
+            classic_with("vdbar=true", "vdbar=yes"),
+            CodecError::BadValue { line: 2, key: k("vdbar") },
+        ),
+        (
+            classic_with("workspaces=4", "workspaces=-1"),
+            CodecError::BadValue { line: 3, key: k("workspaces") },
+        ),
+        (
+            classic_with("workspaces=4", "workspaces=04"),
+            CodecError::BadValue { line: 3, key: k("workspaces") },
+        ),
+        (
+            classic_with("workspaces=4", "workspaces=4294967296"),
+            CodecError::BadValue { line: 3, key: k("workspaces") },
+        ),
         (
             classic_with("offsetX=4", "offsetX=+4"),
             CodecError::BadValue { line: 8, key: k("effects.dropShadow.offsetX") },
@@ -277,7 +341,9 @@ fn decode_rejections() {
 
 #[test]
 fn decoded_values_are_validated() {
-    let invalid = |find: &str, replace: &str, code: ErrorCode, path: &str| match decode(&classic_with(find, replace)) {
+    let invalid = |find: &str, replace: &str, code: ErrorCode, path: &str| match decode(
+        &classic_with(find, replace),
+    ) {
         Err(CodecError::Invalid(e)) => assert_eq!((e.code, e.path.as_str()), (code, path)),
         other => panic!("{other:?}"),
     };

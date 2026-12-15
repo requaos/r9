@@ -1,6 +1,6 @@
 use r9_desktop_config::{
-    validate, validate_guest_path, ColorRole, ColorValue, DesktopSettings, ErrorCode, ErrorCode as C, Fit, FontSource,
-    FontWeight, Preset, RawDesktopSettings, RawScrollStep, Rgba, ScrollStep,
+    ColorRole, ColorValue, DesktopSettings, ErrorCode, ErrorCode as C, Fit, FontSource, FontWeight,
+    Preset, RawDesktopSettings, RawScrollStep, Rgba, ScrollStep, validate, validate_guest_path,
 };
 
 type Breaker = (fn(&mut RawDesktopSettings), ErrorCode, &'static str, &'static str);
@@ -32,7 +32,12 @@ fn tail() -> Vec<Breaker> {
         (|r| r.font_source = "ttf".into(), C::FontSource, "shell.font.source", "font"),
         (|r| r.font_family = "sans".into(), C::FontSource, "shell.font.family", "font"),
         (|r| r.font_path = Some("/a/../b.font".into()), C::Path, "shell.font.path", "font"),
-        (|r| r.font_path = Some("/lib/font/x.font".into()), C::FontSource, "shell.font.path", "font"),
+        (
+            |r| r.font_path = Some("/lib/font/x.font".into()),
+            C::FontSource,
+            "shell.font.path",
+            "font",
+        ),
         (
             |r| {
                 r.font_source = "plan9".into();
@@ -56,7 +61,12 @@ fn tail() -> Vec<Breaker> {
         (|r| r.font_line_spacing = 33, C::FontMetrics, "shell.font.lineSpacing", ""),
         (|r| r.font_padding = -1, C::FontMetrics, "shell.font.padding", ""),
         (|r| r.font_weight = "light".into(), C::FontWeight, "shell.font.weight", ""),
-        (|r| r.mouse_bindings = vec!["bogus".into()], C::Binding, "input.mouse.bindings[0]", "bind"),
+        (
+            |r| r.mouse_bindings = vec!["bogus".into()],
+            C::Binding,
+            "input.mouse.bindings[0]",
+            "bind",
+        ),
         (
             |r| r.mouse_bindings = vec!["left=button1".into(), "left=button2".into()],
             C::BindingConflict,
@@ -65,7 +75,12 @@ fn tail() -> Vec<Breaker> {
         ),
         (|r| r.chord_window_ms = 251, C::ChordTiming, "input.mouse.chordWindowMs", ""),
         (|r| r.chord_slop_px = 33, C::ChordTiming, "input.mouse.chordSlopPx", ""),
-        (|r| r.scroll_lines_per_step = RawScrollStep::Int(0), C::Scroll, "input.scroll.linesPerStep", ""),
+        (
+            |r| r.scroll_lines_per_step = RawScrollStep::Int(0),
+            C::Scroll,
+            "input.scroll.linesPerStep",
+            "",
+        ),
     ]
 }
 
@@ -133,7 +148,9 @@ fn every_error_code_with_its_path() {
         let err = validate(&raw).unwrap_err();
         assert_eq!((err.code, err.path.as_str()), (code, path.as_str()), "{err}");
         assert_eq!(err.code(), code.as_str());
-        assert!(err.to_string().starts_with(&format!("[{}] services.desktop.{path}: ", code.as_str())));
+        assert!(
+            err.to_string().starts_with(&format!("[{}] services.desktop.{path}: ", code.as_str()))
+        );
         codes.insert(code.as_str());
     }
     assert_eq!(codes.len(), 14);
@@ -160,10 +177,12 @@ fn first_failure_order_is_pairwise_stable() {
 
 #[test]
 fn font_group_order() {
-    let mut raw = RawDesktopSettings::default();
-    raw.font_source = "ttf".into();
-    raw.font_family = "sans".into();
-    raw.font_path = Some("bad".into());
+    let mut raw = RawDesktopSettings {
+        font_source: "ttf".into(),
+        font_family: "sans".into(),
+        font_path: Some("bad".into()),
+        ..Default::default()
+    };
     assert_eq!(validate(&raw).unwrap_err().path, "shell.font.source");
     raw.font_source = "plan9".into();
     assert_eq!(validate(&raw).unwrap_err().path, "shell.font.family");
@@ -203,13 +222,22 @@ fn range_boundaries() {
         (|r, v| r.chord_slop_px = v, 0, 32),
     ];
     for (i, (set, lo, hi)) in cases.iter().enumerate() {
-        for (v, ok) in [(*lo, true), (*hi, true), (lo - 1, false), (hi + 1, false), (i64::MIN, false), (i64::MAX, false)] {
+        for (v, ok) in [
+            (*lo, true),
+            (*hi, true),
+            (lo - 1, false),
+            (hi + 1, false),
+            (i64::MIN, false),
+            (i64::MAX, false),
+        ] {
             let mut raw = RawDesktopSettings::default();
             set(&mut raw, v);
             assert_eq!(validate(&raw).is_ok(), ok, "case {i} value {v}");
         }
     }
-    for (v, ok) in [(0, true), (1, false), (5, false), (6, true), (96, true), (97, false), (-1, false)] {
+    for (v, ok) in
+        [(0, true), (1, false), (5, false), (6, true), (96, true), (97, false), (-1, false)]
+    {
         let raw = RawDesktopSettings { font_size: v, ..Default::default() };
         assert_eq!(validate(&raw).is_ok(), ok, "size {v}");
     }
@@ -276,8 +304,21 @@ fn colour_parse_edges() {
         assert_eq!(Rgba::parse(s).unwrap(), want);
     }
     for bad in [
-        "", "#", "abcdef", "#12345", "#1234567", "#123456789", "#12345g", "##12345", "#+12345", "# 12345",
-        " #123456", "#123456 ", "#ａbcd", "0x123456", "#-1234567",
+        "",
+        "#",
+        "abcdef",
+        "#12345",
+        "#1234567",
+        "#123456789",
+        "#12345g",
+        "##12345",
+        "#+12345",
+        "# 12345",
+        " #123456",
+        "#123456 ",
+        "#ａbcd",
+        "0x123456",
+        "#-1234567",
     ] {
         assert!(ColorValue::parse(bad).is_err(), "{bad:?}");
         let raw = RawDesktopSettings { background_color: Some(bad.into()), ..Default::default() };
@@ -299,18 +340,28 @@ fn colour_spelling_survives() {
 fn guest_paths() {
     let long_ok = format!("/{}", "a".repeat(1023));
     let long_bad = format!("/{}", "a".repeat(1024));
-    for p in ["/a", "/lib/wall/shore.png", "/a/.b", "/a/..b", "/a/b.", "/é", "/a#b", "/100%/x", &long_ok] {
+    for p in
+        ["/a", "/lib/wall/shore.png", "/a/.b", "/a/..b", "/a/b.", "/é", "/a#b", "/100%/x", &long_ok]
+    {
         assert!(validate_guest_path(p), "{p:?}");
     }
-    for p in ["", "/", "a", "a/b", "//a", "/a/", "/a//b", "/./a", "/a/.", "/a/..", "/../a", "/a\tb", "/a\x7f", "/a\nb", "/a\x00", &long_bad] {
+    for p in [
+        "", "/", "a", "a/b", "//a", "/a/", "/a//b", "/./a", "/a/.", "/a/..", "/../a", "/a\tb",
+        "/a\x7f", "/a\nb", "/a\x00", &long_bad,
+    ] {
         assert!(!validate_guest_path(p), "{p:?}");
-        let raw = RawDesktopSettings { background_image: Some(p.to_string()), ..Default::default() };
+        let raw =
+            RawDesktopSettings { background_image: Some(p.to_string()), ..Default::default() };
         assert_eq!(validate(&raw).unwrap_err().code, C::Path, "{p:?}");
     }
     let mut font = format!("/{}", "f".repeat(1018));
     font.push_str(".font");
     assert_eq!(font.len(), 1024);
-    let raw = RawDesktopSettings { font_source: "plan9".into(), font_path: Some(font), ..Default::default() };
+    let raw = RawDesktopSettings {
+        font_source: "plan9".into(),
+        font_path: Some(font),
+        ..Default::default()
+    };
     assert!(validate(&raw).is_ok());
 }
 

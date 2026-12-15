@@ -1,6 +1,6 @@
 use r9_desktop_config::{
-    resolve, validate, ColorRole, FontSpec, FontWeight, Palette, Preset, RawDesktopSettings, RawScrollStep,
-    ResolvedDesktop, Rgba, ScrollStep, ShadowSpec, WallpaperSpec, Fit,
+    ColorRole, Fit, FontSpec, FontWeight, Palette, Preset, RawDesktopSettings, RawScrollStep,
+    ResolvedDesktop, Rgba, ScrollStep, ShadowSpec, WallpaperSpec, resolve, validate,
 };
 
 // Verbatim rows of the design §2 palette table.
@@ -20,11 +20,16 @@ fn design_table(column: usize) -> Vec<(String, Rgba)> {
     let mut out: Vec<(String, Rgba)> = Vec::new();
     for line in TABLE.lines() {
         let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
-        let keys: Vec<String> = cells[0].split(',').map(|k| k.trim().trim_matches('`').to_string()).collect();
+        let keys: Vec<String> =
+            cells[0].split(',').map(|k| k.trim().trim_matches('`').to_string()).collect();
         let values: Vec<&str> = cells[column + 1].split_whitespace().collect();
         assert_eq!(keys.len(), values.len());
         for (k, v) in keys.into_iter().zip(values) {
-            let rgba = if v == "=" { out.last().unwrap().1 } else { Rgba::parse(&format!("#{v}")).unwrap() };
+            let rgba = if v == "=" {
+                out.last().unwrap().1
+            } else {
+                Rgba::parse(&format!("#{v}")).unwrap()
+            };
             out.push((k, rgba));
         }
     }
@@ -40,7 +45,9 @@ fn resolved_with(f: impl FnOnce(&mut RawDesktopSettings)) -> ResolvedDesktop {
 #[test]
 fn every_role_of_every_preset_matches_design() {
     for (col, (preset, name)) in
-        [(Preset::Plan9Classic, "plan9-classic"), (Preset::Dark, "dark"), (Preset::Light, "light")].into_iter().enumerate()
+        [(Preset::Plan9Classic, "plan9-classic"), (Preset::Dark, "dark"), (Preset::Light, "light")]
+            .into_iter()
+            .enumerate()
     {
         let table = design_table(col);
         assert_eq!(table.len(), ColorRole::COUNT);
@@ -64,7 +71,14 @@ fn default_resolved_is_classic() {
     assert_eq!(d.wallpaper, None);
     assert_eq!(
         d.font,
-        FontSpec::Builtin { scale: 2, size: 0, line_spacing: 2, padding: 6, weight: FontWeight::Normal, antialias: false }
+        FontSpec::Builtin {
+            scale: 2,
+            size: 0,
+            line_spacing: 2,
+            padding: 6,
+            weight: FontWeight::Normal,
+            antialias: false
+        }
     );
     assert!(d.input.bindings.is_empty());
     assert_eq!((d.input.chord_window_ms, d.input.chord_slop_px), (55, 4));
@@ -125,7 +139,8 @@ fn desktop_precedence_and_flattening() {
     })
     .palette;
     assert_eq!(p.get(ColorRole::Desktop), Rgba::from_rgb24(0x181B20));
-    let other_roles_unchanged = p.0.iter().zip(Palette::preset(Preset::Dark).0.iter()).skip(1).all(|(a, b)| a == b);
+    let other_roles_unchanged =
+        p.0.iter().zip(Palette::preset(Preset::Dark).0.iter()).skip(1).all(|(a, b)| a == b);
     assert!(other_roles_unchanged);
 }
 
@@ -154,7 +169,13 @@ fn shadow_alpha_rounding() {
     };
     assert_eq!(
         shadow(true, "#051020CC", 40),
-        Some(ShadowSpec { offset_x: -3, offset_y: 6, radius: 10, spread: 1, color: Rgba { r: 5, g: 0x10, b: 0x20, a: 82 } })
+        Some(ShadowSpec {
+            offset_x: -3,
+            offset_y: 6,
+            radius: 10,
+            spread: 1,
+            color: Rgba { r: 5, g: 0x10, b: 0x20, a: 82 }
+        })
     );
     assert_eq!(shadow(true, "#000000", 35).unwrap().color.a, 89);
     assert_eq!(shadow(true, "#000000", 100).unwrap().color.a, 255);
@@ -180,7 +201,10 @@ fn wallpaper_fit_resolves_to_five_modes() {
             r.background_image = Some("/lib/wall/shore.png".into());
             r.background_fit = raw.into();
         });
-        assert_eq!(d.wallpaper, Some(WallpaperSpec { path: "/lib/wall/shore.png".into(), fit: want }));
+        assert_eq!(
+            d.wallpaper,
+            Some(WallpaperSpec { path: "/lib/wall/shore.png".into(), fit: want })
+        );
     }
     assert_eq!(resolved_with(|r| r.background_fit = "tile".into()).wallpaper, None);
 }
