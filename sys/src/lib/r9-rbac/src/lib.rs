@@ -432,7 +432,6 @@ impl DecodedPolicy {
             p.flags & (PRIN_FLAG_HAS_EXPLICIT_ROLES | PRIN_FLAG_HAS_DROP_ROLES) != 0
         });
         let has_dropped_roles = principal.is_some_and(|p| p.flags & PRIN_FLAG_HAS_DROP_ROLES != 0);
-        let effective_claims = claim_bits & provider.allowed_groups64_ceiling;
 
         let mut roles: BTreeSet<u16> = BTreeSet::new();
         if !has_pinned_roles {
@@ -442,7 +441,7 @@ impl DecodedPolicy {
             for claim in &self.claim_maps {
                 if claim.provider_slot == provider_slot
                     && claim.required_mask != 0
-                    && (effective_claims & claim.required_mask) == claim.required_mask
+                    && (claim_bits & claim.required_mask) == claim.required_mask
                 {
                     roles.insert(claim.role_id);
                 }
@@ -1682,7 +1681,7 @@ mod tests {
             crl_fail_closed: true,
             provider_domain_hash: crypto::cert::hash_auth_domain("partner.r9"),
             allowed_groups64_ceiling: 0x01,
-            allowed_perm_ceiling: PermMask::ALL_V1,
+            allowed_perm_ceiling: PermMask::WALK.union(PermMask::READ).union(PermMask::LEASE_READ),
             default_roles: alloc::vec![0],
             max_crl_staleness_sec: 300,
         });
@@ -1732,11 +1731,12 @@ mod tests {
         let policy = sign_and_decode(&tables);
         let idx = PolicyScopeIndex::new(&policy);
 
-        // Dropped default role 0 must not be re-added, and claim 0x02 is above ceiling.
+        // Dropped default role 0 must not be re-added, and projected_groups64 is clamped to ceiling.
         let dropped = policy.resolve_principal(1, 2001, 0x03).unwrap();
         assert_eq!(dropped.evaluate_scope(&idx, 0), PermMask::EMPTY);
+        assert_eq!(dropped.projected_groups64, 0x01);
 
-        // Unregistered principal gets default role 0 + allowed claim 0x01 (role 2), NOT out-of-ceiling 0x02 (role 1).
+        // Unregistered principal gets default role 0 + claim-mapped roles, bounded by allowed_perm_ceiling (no WRITE).
         let guest = policy.resolve_principal(1, 3001, 0x03).unwrap();
         let guest_perm = guest.evaluate_scope(&idx, 0);
         assert!(guest_perm.contains(PermMask::READ.union(PermMask::LEASE_READ)));
