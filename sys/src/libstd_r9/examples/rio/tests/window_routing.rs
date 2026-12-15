@@ -93,8 +93,20 @@ fn ev(x: i32, buttons: i32) -> MouseEvent {
     MouseEvent { xy: Point::new(x, 7), buttons, msec: x as u32, resized: false }
 }
 
-// Press, release, press: three records that never coalesce.
+const HOLDER: u64 = u64::MAX;
+
+// Another opener keeps `mouse` open so records queue before the conversation reads them.
+fn hold(fs: &mut WsysFs) {
+    fs.wm.window_mut(1).unwrap().open_mouse();
+}
+
+fn release(fs: &mut WsysFs) {
+    fs.wm.window_mut(1).unwrap().close_mouse(HOLDER);
+}
+
+// Press, release, press: three records that never coalesce, queued behind a holder.
 fn queue_three(fs: &mut WsysFs) -> Vec<u8> {
+    hold(fs);
     let events = [ev(10, 1), ev(20, 0), ev(30, 1)];
     let mut want = Vec::new();
     for event in &events {
@@ -159,13 +171,14 @@ fn clunk_forgets_the_partial_and_last_clunk_clears_the_queue() {
     requests.extend([read(1, 10), clunk(1), read(2, 49)]);
     let got = reads(&talk(&mut fs, &requests));
     assert_eq!(got[1], want[49..98], "the clunked fid's partial is not handed to another");
-    assert!(fs.wm.window(1).unwrap().mouse.is_empty(), "the end of the conversation clears");
+    assert_eq!(fs.wm.window(1).unwrap().mouse_opens, 1, "the conversation's fids are clunked");
+    release(&mut fs);
+    assert!(fs.wm.window(1).unwrap().mouse.is_empty(), "the last close clears");
 
     let mut fs = WsysFs::new(800, 600);
     queue_three(&mut fs);
+    release(&mut fs);
     let mut requests = vec![version(), attach()];
-    requests.extend(open_mouse(1));
-    requests.push(clunk(1));
     requests.extend(open_mouse(2));
     requests.push(read(2, 49));
     let got = reads(&talk(&mut fs, &requests));
@@ -176,6 +189,9 @@ fn clunk_forgets_the_partial_and_last_clunk_clears_the_queue() {
 fn the_wsys_model_queues_resize_records() {
     let mut wm = WindowManager::new(Rectangle::from_coords(0, 0, 1280, 800));
     let id = wm.alloc_window("rc", "-r 10 10 400 300");
+    wm.set_geometry(id, Rectangle::from_coords(10, 20, 500, 400));
+    assert!(wm.window(id).unwrap().mouse.is_empty(), "no opener, no resize record");
+    wm.window_mut(id).unwrap().open_mouse();
     wm.set_geometry(id, Rectangle::from_coords(10, 10, 500, 400));
     let window = wm.window_mut(id).unwrap();
     assert_eq!(window.mouse.len(), 1);
@@ -217,4 +233,17 @@ fn the_per_window_scroll_file_reports_lines_per_step() {
         &[version(), attach(), walk(0, 1, &["wsys", "1", "scroll"]), open(1, r9_9p::OWRITE)],
     );
     assert!(matches!(replies.last(), Some(Msg::Rerror { .. })), "scroll is read-only");
+}
+
+#[test]
+fn a_new_opener_never_sees_records_sent_while_closed() {
+    let mut fs = WsysFs::new(800, 600);
+    for event in [ev(10, 1), ev(20, 0), ev(30, 1)] {
+        fs.wm.mouse_event(1, &event);
+    }
+    assert!(fs.wm.window(1).unwrap().mouse.is_empty(), "nothing queues while closed");
+    let mut requests = vec![version(), attach()];
+    requests.extend(open_mouse(1));
+    requests.push(read(1, 49));
+    assert_eq!(reads(&talk(&mut fs, &requests)), vec![Vec::<u8>::new()]);
 }

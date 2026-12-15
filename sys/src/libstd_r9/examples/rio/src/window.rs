@@ -211,8 +211,12 @@ impl Window {
         self.dirty = true;
     }
 
-    /// Queue a mouse event for readers of `mouse`.
+    /// Queue a mouse event for readers of `mouse`; with no opener only track held state.
     pub fn push_mouse(&mut self, event: &MouseEvent) -> PushOutcome {
+        if self.mouse_opens == 0 {
+            self.mouse.observe(event);
+            return PushOutcome::Suppressed;
+        }
         self.mouse.push(event)
     }
 
@@ -221,8 +225,11 @@ impl Window {
         self.mouse.read(reader, count)
     }
 
-    /// Note one more open of `mouse`.
+    /// Note one more open of `mouse`; the first open starts from an empty queue.
     pub fn open_mouse(&mut self) {
+        if self.mouse_opens == 0 {
+            self.mouse.clear();
+        }
         self.mouse_opens = self.mouse_opens.saturating_add(1);
     }
 
