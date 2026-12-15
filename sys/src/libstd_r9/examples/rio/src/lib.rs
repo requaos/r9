@@ -9,6 +9,7 @@
 pub mod desktop;
 pub mod gpui_compositor;
 pub mod vdesk;
+pub mod wallpaper;
 pub mod wctl;
 pub mod windev;
 pub mod window;
