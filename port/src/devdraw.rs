@@ -34,6 +34,7 @@ use crate::smp::LockRank;
 /// The device-table index this core takes in namec's `#i` arm.
 pub use crate::dat::DEV_DRAW;
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 const QTDIR: u8 = 0x80;
 const QTFILE: u8 = 0x00;
@@ -46,6 +47,7 @@ pub const NODE_DATA: u8 = 0x04;
 pub const NODE_COLORMAP: u8 = 0x05;
 pub const NODE_REFRESH: u8 = 0x06;
 pub const NODE_MOUSE: u8 = 0x07;
+pub const NODE_MOUSEX: u8 = 0x08;
 
 /// The qid packing shared with the other synthetic devices.
 pub const fn qid_path(client_id: u32, node_type: u8) -> u64 {
@@ -740,6 +742,8 @@ impl DrawDevice {
                     (qid_path(0, NODE_NEW), QTFILE)
                 } else if name == b"mouse" {
                     (qid_path(0, NODE_MOUSE), QTFILE)
+                } else if name == b"mousex" {
+                    (qid_path(0, NODE_MOUSEX), QTFILE)
                 } else {
                     let Some(id) = parse_dec_u32(name) else {
                         return Err("devdraw: no such file");
@@ -802,7 +806,7 @@ impl DrawDevice {
             nc.mode = mode;
             return Ok(nc);
         }
-        if node == NODE_MOUSE {
+        if node == NODE_MOUSE || node == NODE_MOUSEX {
             if access != OREAD {
                 return Err("devdraw: mouse opens read-only");
             }
@@ -1943,16 +1947,20 @@ fn draw_ctl(client: &DrawClient) -> Vec<u8> {
 // The live device: namec's `#i` arms and the 2D scanout hook.
 // ---------------------------------------------------------------------------
 
-struct MouseStream {
-    records: [[u8; 49]; 256],
+struct MouseStream<const N: usize> {
+    records: [[u8; N]; 256],
     head: usize,
     len: usize,
-    partial: Option<([u8; 49], usize)>,
+    partial: Option<([u8; N], usize)>,
     msec: u32,
 }
 
-impl MouseStream {
-    fn push(&mut self, record: [u8; 49]) {
+impl<const N: usize> MouseStream<N> {
+    const fn new() -> Self {
+        Self { records: [[b' '; N]; 256], head: 0, len: 0, partial: None, msec: 0 }
+    }
+
+    fn push(&mut self, record: [u8; N]) {
         if self.len == self.records.len() {
             self.head = (self.head + 1) % self.records.len();
             self.len -= 1;
@@ -1962,7 +1970,7 @@ impl MouseStream {
         self.len += 1;
     }
 
-    fn pop(&mut self) -> Option<[u8; 49]> {
+    fn pop(&mut self) -> Option<[u8; N]> {
         if self.len == 0 {
             return None;
         }
@@ -1971,13 +1979,124 @@ impl MouseStream {
         self.len -= 1;
         Some(record)
     }
+
+    fn pending(&self) -> bool {
+        self.partial.is_some() || self.len != 0
+    }
+
+    fn read_into(&mut self, buf: &mut [u8]) -> Option<usize> {
+        let (record, mut at) = match self.partial.take() {
+            Some(partial) => partial,
+            None => (self.pop()?, 0),
+        };
+        let n = core::cmp::min(buf.len(), N - at);
+        buf[..n].copy_from_slice(&record[at..at + n]);
+        at += n;
+        if at < N {
+            self.partial = Some((record, at));
+        }
+        Some(n)
+    }
 }
 
-static MOUSE: IrqSpinLock<MouseStream> = IrqSpinLock::new(
-    "devmouse",
-    LockRank::MouseIrq,
-    MouseStream { records: [[b' '; 49]; 256], head: 0, len: 0, partial: None, msec: 0 },
-);
+pub const MOUSEX_RECORD: usize = 54;
+pub const MOUSEX_RESET: u8 = 0x10;
+
+/// `#i/mousex`: one opener; the 49-byte record with real wrapping ms, then
+/// the modifier byte and a little-endian `u32` sequence number.
+struct MouseX {
+    ring: MouseStream<MOUSEX_RECORD>,
+    opens: u32,
+    x: i32,
+    y: i32,
+    mods: u8,
+}
+
+impl MouseX {
+    const fn new() -> Self {
+        Self { ring: MouseStream::new(), opens: 0, x: 0, y: 0, mods: 0 }
+    }
+
+    fn open(&mut self, ms: u32) -> Result<()> {
+        if self.opens != 0 {
+            return Err("devdraw: mousex in use");
+        }
+        self.opens = 1;
+        self.discard();
+        self.push_reset(ms);
+        Ok(())
+    }
+
+    fn dup(&mut self) {
+        if self.opens != 0 {
+            self.opens += 1;
+        }
+    }
+
+    fn close(&mut self) {
+        self.opens = self.opens.saturating_sub(1);
+        if self.opens == 0 {
+            self.discard();
+        }
+    }
+
+    fn discard(&mut self) {
+        self.ring.head = 0;
+        self.ring.len = 0;
+        self.ring.partial = None;
+    }
+
+    fn encode(&mut self, opcode: u8, x: i32, y: i32, buttons: i32, ms: u32, mods: u8) -> [u8; 54] {
+        let mut record = [0u8; MOUSEX_RECORD];
+        record[..49].copy_from_slice(&mouse_record(opcode, x, y, buttons, i64::from(ms)));
+        record[49] = mods;
+        record[50..].copy_from_slice(&self.ring.msec.to_le_bytes());
+        self.ring.msec = self.ring.msec.wrapping_add(1);
+        record
+    }
+
+    fn push_reset(&mut self, ms: u32) {
+        let record = self.encode(b'm', self.x, self.y, 0, ms, self.mods | MOUSEX_RESET);
+        self.ring.push(record);
+    }
+
+    fn record(&mut self, opcode: u8, x: i32, y: i32, buttons: i32, mods: u8, ms: u32) {
+        if opcode == b'm' {
+            (self.x, self.y, self.mods) = (x, y, mods & 0x0F);
+        }
+        if self.opens == 0 {
+            return;
+        }
+        if self.ring.len == self.ring.records.len() {
+            self.overflow(ms);
+        }
+        let record = self.encode(opcode, x, y, buttons, ms, self.mods);
+        self.ring.push(record);
+    }
+
+    // Overflow drops the queued records (a sequence gap) behind one reset,
+    // keeping the newest unread resize.
+    fn overflow(&mut self, ms: u32) {
+        let resize = (0..self.ring.len)
+            .map(|i| self.ring.records[(self.ring.head + i) % self.ring.records.len()])
+            .rfind(|record| record[0] == b'r');
+        self.ring.head = 0;
+        self.ring.len = 0;
+        self.push_reset(ms);
+        if let Some(mut record) = resize {
+            record[50..].copy_from_slice(&self.ring.msec.to_le_bytes());
+            self.ring.msec = self.ring.msec.wrapping_add(1);
+            self.ring.push(record);
+        }
+    }
+}
+
+static MOUSE: IrqSpinLock<MouseStream<49>> =
+    IrqSpinLock::new("devmouse", LockRank::MouseIrq, MouseStream::new());
+static MOUSEX: IrqSpinLock<MouseX> =
+    IrqSpinLock::new("devmousex", LockRank::MouseIrq, MouseX::new());
+// The live screen size, readable from the input pump's IRQ path.
+static SCREEN_SIZE: AtomicU64 = AtomicU64::new((1024 << 32) | 768);
 type MousePollHook = fn();
 static MOUSE_POLL_HOOK: Lock<Option<MousePollHook>> = Lock::new("devmousepoll", None);
 
@@ -1986,11 +2105,11 @@ pub fn set_mouse_poll_hook(hook: MousePollHook) {
     *MOUSE_POLL_HOOK.lock(&node) = Some(hook);
 }
 
-fn mouse_field(out: &mut [u8], value: i32) {
+fn mouse_field(out: &mut [u8], value: i64) {
     out.fill(b' ');
     let negative = value < 0;
     let mut magnitude = value.unsigned_abs();
-    let mut digits = [0u8; 12];
+    let mut digits = [0u8; 20];
     let mut len = 0;
     loop {
         digits[len] = b'0' + (magnitude % 10) as u8;
@@ -2012,34 +2131,48 @@ fn mouse_field(out: &mut [u8], value: i32) {
     }
 }
 
-fn queue_mouse(opcode: u8, x: i32, y: i32, buttons: i32) {
-    let node = LockNode::new();
-    let mut mouse = MOUSE.lock(&node);
-    mouse.msec = mouse.msec.wrapping_add(1);
+fn mouse_record(opcode: u8, x: i32, y: i32, buttons: i32, msec: i64) -> [u8; 49] {
     let mut record = [b' '; 49];
     record[0] = opcode;
-    mouse_field(&mut record[1..13], x);
-    mouse_field(&mut record[13..25], y);
-    mouse_field(&mut record[25..37], buttons);
-    mouse_field(&mut record[37..49], mouse.msec as i32);
-    mouse.push(record);
+    mouse_field(&mut record[1..13], i64::from(x));
+    mouse_field(&mut record[13..25], i64::from(y));
+    mouse_field(&mut record[25..37], i64::from(buttons));
+    mouse_field(&mut record[37..49], msec);
+    record
 }
 
-pub fn push_mouse(x: i32, y: i32, buttons: i32) {
-    queue_mouse(b'm', x, y, buttons);
+fn queue_mouse(opcode: u8, x: i32, y: i32, buttons: i32, mods: u8) {
+    {
+        let node = LockNode::new();
+        let mut mouse = MOUSE.lock(&node);
+        mouse.msec = mouse.msec.wrapping_add(1);
+        let record = mouse_record(opcode, x, y, buttons, i64::from(mouse.msec as i32));
+        mouse.push(record);
+    }
+    let ms = crate::smp::ticks() as u32;
+    let node = LockNode::new();
+    MOUSEX.lock(&node).record(opcode, x, y, buttons, mods, ms);
+}
+
+/// One pointer sample to `#i/mouse` and, while open, `#i/mousex`.
+pub fn push_mouse(x: i32, y: i32, buttons: i32, mods: u8) {
+    queue_mouse(b'm', x, y, buttons, mods);
 }
 
 pub fn mouse_pending() -> bool {
+    let pending = {
+        let node = LockNode::new();
+        MOUSE.lock(&node).pending()
+    };
     let node = LockNode::new();
-    let mouse = MOUSE.lock(&node);
-    mouse.partial.is_some() || mouse.len != 0
+    pending || MOUSEX.lock(&node).ring.pending()
 }
 
 fn push_resize_mouse(width: u32, height: u32) {
-    queue_mouse(b'r', width as i32, height as i32, 0);
+    queue_mouse(b'r', width as i32, height as i32, 0, 0);
 }
 
-fn read_mouse(buf: &mut [u8]) -> u64 {
+fn read_stream(buf: &mut [u8], take: fn(&mut [u8]) -> Option<usize>) -> u64 {
     loop {
         // The timer wakes blocked readers on a display event; the controlq
         // transaction runs here in process context, outside the DRAW lock.
@@ -2051,27 +2184,23 @@ fn read_mouse(buf: &mut [u8]) -> u64 {
             hook();
         }
         crate::smp::prepare_block();
-        let node = LockNode::new();
-        let mut mouse = MOUSE.lock(&node);
-        let (record, mut at) = match mouse.partial.take() {
-            Some(partial) => partial,
-            None => match mouse.pop() {
-                Some(record) => (record, 0),
-                None => {
-                    drop(mouse);
-                    crate::devcons::block_current();
-                    continue;
-                }
-            },
-        };
-        let n = core::cmp::min(buf.len(), 49 - at);
-        buf[..n].copy_from_slice(&record[at..at + n]);
-        at += n;
-        if at < 49 {
-            mouse.partial = Some((record, at));
+        if let Some(n) = take(buf) {
+            return n as u64;
         }
-        return n as u64;
+        crate::devcons::block_current();
     }
+}
+
+fn read_mouse(buf: &mut [u8]) -> u64 {
+    read_stream(buf, |buf| MOUSE.lock(&LockNode::new()).read_into(buf))
+}
+
+fn read_mousex(buf: &mut [u8]) -> u64 {
+    read_stream(buf, |buf| MOUSEX.lock(&LockNode::new()).ring.read_into(buf))
+}
+
+fn note_screen_size(width: u32, height: u32) {
+    SCREEN_SIZE.store((u64::from(width) << 32) | u64::from(height), Ordering::Relaxed);
 }
 
 static EARLY_CONS: Lock<Vec<u8>> = Lock::new("earlycons", Vec::new());
@@ -2137,22 +2266,25 @@ pub fn publish_screen(width: u32, height: u32, res: Option<u32>) {
             *guard = Some(device);
         }
     }
+    if let Some(device) = guard.as_ref() {
+        note_screen_size(device.width, device.height);
+    }
 }
 
 pub fn resize_live_screen(width: u32, height: u32, res: u32) {
     let node = LockNode::new();
     let mut guard = DRAW.lock(&node);
-    guard
-        .get_or_insert_with(|| DrawDevice::with_screen(width, height))
-        .resize_screen(width, height, res);
+    let device = guard.get_or_insert_with(|| DrawDevice::with_screen(width, height));
+    device.resize_screen(width, height, res);
+    note_screen_size(device.width, device.height);
     drop(guard);
     push_resize_mouse(width, height);
 }
 
+/// Lock-free, so the input pump may read it from the timer tick.
 pub fn live_screen_size() -> (u32, u32) {
-    let node = LockNode::new();
-    let guard = DRAW.lock(&node);
-    guard.as_ref().map_or((1024, 768), |device| (device.width, device.height))
+    let size = SCREEN_SIZE.load(Ordering::Relaxed);
+    ((size >> 32) as u32, size as u32)
 }
 
 /// Install the host-blit hook.
@@ -2181,6 +2313,10 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
 /// Open a walked node.
 pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
     let opened = with_device(|device| device.open(c, mode))?;
+    if qid_node(opened.qid.path) == NODE_MOUSEX {
+        let ms = crate::smp::ticks() as u32;
+        MOUSEX.lock(&LockNode::new()).open(ms)?;
+    }
     if qid_node(opened.qid.path) == NODE_NEW {
         let _ = with_device(|device| {
             device.clients.remove(&0);
@@ -2197,6 +2333,9 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
 pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
     if qid_node(c.qid.path) == NODE_MOUSE {
         return Ok(read_mouse(buf));
+    }
+    if qid_node(c.qid.path) == NODE_MOUSEX {
+        return Ok(read_mousex(buf));
     }
     let _ = crate::devgpu::poll_resize();
     with_device(|device| device.read(c, buf, offset))
@@ -2215,6 +2354,9 @@ pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
 
 /// Close one open reference.
 pub fn close(c: &Chan) {
+    if qid_node(c.qid.path) == NODE_MOUSEX {
+        return MOUSEX.lock(&LockNode::new()).close();
+    }
     let _ = with_device(|device| {
         device.close(c);
         Ok(())
@@ -2223,6 +2365,9 @@ pub fn close(c: &Chan) {
 
 /// Bump a client's open count for a dup'd chan.
 pub fn ref_open(path: u64) {
+    if qid_node(path) == NODE_MOUSEX {
+        return MOUSEX.lock(&LockNode::new()).dup();
+    }
     let _ = with_device(|device| {
         device.ref_open(path);
         Ok(())
@@ -2256,6 +2401,7 @@ impl DrawDevice {
             NODE_COLORMAP => b"colormap",
             NODE_REFRESH => b"refresh",
             NODE_MOUSE => b"mouse",
+            NODE_MOUSEX => b"mousex",
             _ => return Err("devdraw: stat of unknown file"),
         };
         let need = 41 + (2 + name.len()) + 3 * (2 + 6);
@@ -2440,6 +2586,136 @@ mod resize_tests {
         assert_eq!(stream.len, 256);
         assert_eq!(stream.head, 1);
         assert_eq!(stream.pop().expect("oldest live record")[0], 1);
+    }
+
+    fn read_all<const N: usize>(ring: &mut MouseStream<N>) -> Vec<[u8; N]> {
+        let mut out = Vec::new();
+        let mut record = [0u8; N];
+        while ring.read_into(&mut record) == Some(N) {
+            out.push(record);
+        }
+        out
+    }
+
+    fn seq(record: &[u8; MOUSEX_RECORD]) -> u32 {
+        u32::from_le_bytes(record[50..54].try_into().expect("4"))
+    }
+
+    #[test]
+    fn legacy_mouse_record_bytes_are_unchanged() {
+        assert_eq!(
+            &mouse_record(b'm', 12, -3, 5, 7),
+            b"m         12          -3           5           7 "
+        );
+        assert_eq!(
+            &mouse_record(b'r', 1024, 768, 0, i64::from(-2i32)),
+            b"r       1024         768           0          -2 "
+        );
+    }
+
+    #[test]
+    fn mousex_record_golden_vector() {
+        let mut x = MouseX::new();
+        x.ring.msec = 0x0102_0304;
+        let record = x.encode(b'm', 640, 480, 9, u32::MAX, MOD_TEST_CTRL_META);
+        let mut want = [0u8; MOUSEX_RECORD];
+        want[..49].copy_from_slice(b"m        640         480           9  4294967295 ");
+        want[49] = 0x09;
+        want[50..].copy_from_slice(&[0x04, 0x03, 0x02, 0x01]);
+        assert_eq!(record, want);
+        assert_eq!(x.ring.msec, 0x0102_0305);
+    }
+
+    const MOD_TEST_CTRL_META: u8 = 0x01 | 0x08;
+
+    #[test]
+    fn mousex_has_one_opener_counted_across_dups() {
+        let mut x = MouseX::new();
+        x.record(b'm', 1, 2, 0, 0x04, 10);
+        assert!(!x.ring.pending());
+        x.open(11).expect("first open");
+        assert_eq!(x.open(12), Err("devdraw: mousex in use"));
+        x.dup();
+        x.close();
+        x.record(b'm', 3, 4, 1, 0x01, 13);
+        assert_eq!(read_all(&mut x.ring).len(), 2);
+        x.close();
+        x.record(b'm', 5, 6, 0, 0, 14);
+        assert!(!x.ring.pending());
+        x.dup();
+        assert_eq!(x.opens, 0);
+        x.open(15).expect("reopen after the last close");
+    }
+
+    #[test]
+    fn mousex_open_discards_stale_records_and_queues_a_reset() {
+        let mut x = MouseX::new();
+        x.open(0).expect("open");
+        x.record(b'm', 7, 8, 4, 0x02, 1);
+        let mut head = [0u8; 10];
+        assert_eq!(x.ring.read_into(&mut head), Some(10));
+        x.close();
+        x.open(2).expect("reopen");
+        let records = read_all(&mut x.ring);
+        assert_eq!(records.len(), 1);
+        assert_eq!(&records[0][..49], &mouse_record(b'm', 7, 8, 0, 2));
+        assert_eq!(records[0][49], 0x02 | MOUSEX_RESET);
+    }
+
+    #[test]
+    fn mousex_short_reads_resume_mid_record() {
+        let mut x = MouseX::new();
+        x.open(0).expect("open");
+        read_all(&mut x.ring);
+        x.record(b'm', 1, 2, 1, 0x01, 3);
+        let mut bytes = Vec::new();
+        for size in [1usize, 48, 4, 100] {
+            let mut chunk = vec![0u8; size];
+            let n = x.ring.read_into(&mut chunk).expect("partial record");
+            bytes.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(bytes.len(), MOUSEX_RECORD);
+        assert_eq!(&bytes[..49], &mouse_record(b'm', 1, 2, 1, 3));
+        assert_eq!(bytes[49], 0x01);
+        assert_eq!(x.ring.read_into(&mut [0u8; 8]), None);
+    }
+
+    #[test]
+    fn mousex_sequence_wraps_and_overflow_resets_with_a_gap() {
+        let mut x = MouseX::new();
+        x.ring.msec = u32::MAX;
+        x.open(0).expect("open");
+        x.record(b'm', 0, 0, 0, 0, 1);
+        let seqs: Vec<u32> = read_all(&mut x.ring).iter().map(seq).collect();
+        assert_eq!(seqs, [u32::MAX, 0]);
+        x.record(b'r', 800, 600, 0, 0, 2);
+        for n in 0..300 {
+            x.record(b'm', n, n, 1, 0x04, 3);
+        }
+        let records = read_all(&mut x.ring);
+        let reset = records.iter().rposition(|r| r[49] & MOUSEX_RESET != 0).expect("reset");
+        assert_eq!(seq(&records[reset]), 1 + 256);
+        assert_eq!(&records[reset][..49], &mouse_record(b'm', 255, 255, 0, 3));
+        assert_eq!(records[reset + 1][0], b'r');
+        assert_eq!(seq(&records[reset + 1]), 258);
+        assert_eq!(seq(records.last().expect("newest")), 1 + 300 + 2);
+        assert!(records.windows(2).skip(reset + 1).all(|w| seq(&w[1]) == seq(&w[0]) + 1));
+    }
+
+    #[test]
+    fn resize_reaches_both_mouse_rings() {
+        MOUSEX.lock(&LockNode::new()).open(0).expect("open");
+        read_mousex_all();
+        push_resize_mouse(800, 600);
+        let legacy = read_all(&mut MOUSE.lock(&LockNode::new()));
+        assert_eq!(&legacy.last().expect("legacy r")[..25], &mouse_record(b'r', 800, 600, 0, 0)[..25]);
+        let ext = read_mousex_all();
+        assert_eq!(&ext[0][..25], &legacy.last().expect("legacy r")[..25]);
+        MOUSEX.lock(&LockNode::new()).close();
+    }
+
+    fn read_mousex_all() -> Vec<[u8; MOUSEX_RECORD]> {
+        read_all(&mut MOUSEX.lock(&LockNode::new()).ring)
     }
 
     #[test]

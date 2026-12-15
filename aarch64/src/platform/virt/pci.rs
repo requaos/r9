@@ -32,8 +32,6 @@ use crate::vm::{Entry, RootPageTableType, VaMapping};
 use core::cell::SyncUnsafeCell;
 #[cfg(any(dev_ether, dev_sd, dev_gpu))]
 use port::mcslock::{IrqSpinLock, LockNode};
-#[cfg(dev_gpu)]
-use port::mcslock::Lock;
 #[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 use port::mem::{PAGE_SIZE_4K, VirtRange};
 #[cfg(any(dev_ether, dev_sd, dev_gpu))]
@@ -47,7 +45,7 @@ use port::virtio::Ring;
 #[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 use port::virtio::{self, CommonCfg, PciCfg, RingMem};
 
-#[cfg(any(dev_ether, dev_sd))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 use port::iprintln;
 #[cfg(not(test))]
 use port::println;
@@ -2693,9 +2691,15 @@ fn bind_gpu_inner(dt: &DeviceTree) -> port::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// VirtIO-input: two polled event queues, keyboard to #c/cons and tablet to
-// #i/mouse.  No statusq is needed for the release desktop's input-only path.
+// VirtIO-input: two polled event queues behind one pump, keyboard runes to
+// #c/cons and tablet samples to #i/mouse and #i/mousex.  Lock order:
+// consin -> virtio_input (92) -> devmouse, then devmousex (93, never nested).
 // ---------------------------------------------------------------------------
+
+#[cfg(dev_gpu)]
+const INPUT_KEYBOARD: usize = 0;
+#[cfg(dev_gpu)]
+const INPUT_TABLET: usize = 1;
 
 #[cfg(dev_gpu)]
 struct VirtioInputState {
@@ -2703,14 +2707,17 @@ struct VirtioInputState {
 }
 
 #[cfg(dev_gpu)]
-static VIRTIO_INPUT: IrqSpinLock<[Option<VirtioInputState>; MAX_INPUT_DEVICES]> =
-    IrqSpinLock::new("virtio_input", LockRank::InputIrq, [None, None]);
-#[cfg(all(dev_gpu, dev_exec))]
-static INPUT_KEYMAP: Lock<port::virtio::EvdevKeymap> =
-    Lock::new("input_keymap", port::virtio::EvdevKeymap::new());
+struct VirtioInput {
+    devices: [Option<VirtioInputState>; MAX_INPUT_DEVICES],
+    pump: port::virtio::InputPump,
+}
+
 #[cfg(dev_gpu)]
-static INPUT_TABLET: Lock<port::virtio::TabletState> =
-    Lock::new("input_tablet", port::virtio::TabletState::new());
+static VIRTIO_INPUT: IrqSpinLock<VirtioInput> = IrqSpinLock::new(
+    "virtio_input",
+    LockRank::InputIrq,
+    VirtioInput { devices: [None, None], pump: port::virtio::InputPump::new() },
+);
 
 #[cfg(dev_gpu)]
 fn input_bar_at(index: usize, win_base: u64, win_size: u64, bar_size: u64) -> Option<u64> {
@@ -2793,6 +2800,17 @@ fn bind_input_inner(
     let notify = VolatileMem { range: at(caps.notify.offset, caps.notify.length) };
     let negotiated = virtio::negotiate_input(&common)?;
     let neg = (u64::from(negotiated.hi) << 32) | u64::from(negotiated.lo);
+    let role = caps.device.map_or(port::virtio::InputRole::Unknown, |device| {
+        port::virtio::input_role(&Regs { range: at(device.offset, device.length) })
+    });
+    let slot = match role {
+        port::virtio::InputRole::Keyboard => INPUT_KEYBOARD,
+        port::virtio::InputRole::Pointer => INPUT_TABLET,
+        port::virtio::InputRole::Unknown => index,
+    };
+    if VIRTIO_INPUT.lock(&LockNode::new()).devices[slot].is_some() {
+        return Err("virtio-input: a device already serves this role");
+    }
     let qsize = virtio::queue_size(&common, virtio::VIRTIO_INPUT_QUEUE_EVENT);
     if qsize == 0 {
         return Err("virtio-input: event queue absent");
@@ -2829,80 +2847,56 @@ fn bind_input_inner(
     let mut queues = port::virtio::InputQueues::new(event, buffers, notify, notify_off)?;
     queues.post_all()?;
     let node = LockNode::new();
-    VIRTIO_INPUT.lock(&node)[index] = Some(VirtioInputState { queues });
+    VIRTIO_INPUT.lock(&node).devices[slot] = Some(VirtioInputState { queues });
     println!(
-        "virtio-input: {} at 00:{:02x}.0 eventq {} entries up features {neg:#x}",
-        if index == 0 { "keyboard" } else { "tablet" },
+        "virtio-input: {} ({role:?}) at 00:{:02x}.0 eventq {} entries up features {neg:#x}",
+        if slot == INPUT_KEYBOARD { "keyboard" } else { "tablet" },
         found.dev,
         qsize
     );
-    if index == 1 {
-        port::devdraw::set_mouse_poll_hook(poll_virtio_tablet);
+    if slot == INPUT_TABLET {
+        port::devdraw::set_mouse_poll_hook(pump_virtio_input);
     }
     Ok(())
 }
 
-#[cfg(all(dev_gpu, dev_exec))]
-pub fn virtio_input_read_cons(out: &mut [u8]) -> usize {
-    let keymap_node = LockNode::new();
-    let mut keymap = INPUT_KEYMAP.lock(&keymap_node);
-    let input_node = LockNode::new();
-    let mut guard = VIRTIO_INPUT.lock(&input_node);
-    let Some(input) = guard[0].as_mut() else { return 0 };
-    let mut used = 0;
-    while used < out.len() {
-        let event = match input.queues.poll() {
-            Ok(Some(event)) => event,
-            Ok(None) => break,
-            Err(error) => {
-                iprintln!("virtio-input: poll failed: {error}");
-                break;
-            }
-        };
-        let Some(ch) = keymap.map(event) else { continue };
-        let mut encoded = [0u8; 4];
-        let bytes = ch.encode_utf8(&mut encoded).as_bytes();
-        if used + bytes.len() > out.len() {
-            break;
-        }
-        out[used..used + bytes.len()].copy_from_slice(bytes);
-        used += bytes.len();
-    }
-    used
+/// One bounded pump round (keyboard first); safe from the CPU0 tick.
+#[cfg(dev_gpu)]
+pub fn pump_virtio_input() {
+    let node = LockNode::new();
+    pump_locked(&mut VIRTIO_INPUT.lock(&node));
 }
 
 #[cfg(dev_gpu)]
-pub fn poll_virtio_tablet() {
+fn pump_locked(input: &mut VirtioInput) {
     let (width, height) = port::devdraw::live_screen_size();
-    let tablet_node = LockNode::new();
-    let mut tablet = INPUT_TABLET.lock(&tablet_node);
-    let input_node = LockNode::new();
-    let mut guard = VIRTIO_INPUT.lock(&input_node);
-    let Some(input) = guard[1].as_mut() else { return };
-    let mut moved = false;
-    let mut last_buttons = tablet.buttons;
-    while let Ok(Some(event)) = input.queues.poll() {
-        if tablet.apply(event, width, height) {
-            if tablet.buttons != last_buttons {
-                port::devdraw::push_mouse(tablet.x, tablet.y, tablet.buttons);
-                last_buttons = tablet.buttons;
-                moved = false;
-            } else {
-                moved = true;
-            }
-        }
+    input.pump.set_screen(width, height);
+    let [keyboard, tablet] = &mut input.devices;
+    let result = input.pump.round(
+        keyboard.as_mut().map(|device| &mut device.queues),
+        tablet.as_mut().map(|device| &mut device.queues),
+        &mut |sample| port::devdraw::push_mouse(sample.x, sample.y, sample.buttons, sample.mods),
+    );
+    if let Err(error) = result {
+        iprintln!("virtio-input: poll failed: {error}");
     }
-    if moved {
-        port::devdraw::push_mouse(tablet.x, tablet.y, tablet.buttons);
-    }
+}
+
+#[cfg(all(dev_gpu, dev_exec))]
+pub fn virtio_input_read_cons(out: &mut [u8]) -> usize {
+    let node = LockNode::new();
+    let mut input = VIRTIO_INPUT.lock(&node);
+    pump_locked(&mut input);
+    input.pump.pop_utf8(out)
 }
 
 #[cfg(all(dev_gpu, dev_exec))]
 pub fn virtio_input_pending() -> bool {
     let input_pending = {
         let node = LockNode::new();
-        let guard = VIRTIO_INPUT.lock(&node);
-        guard.iter().flatten().any(|input| input.queues.pending())
+        let input = VIRTIO_INPUT.lock(&node);
+        input.pump.runes_pending()
+            || input.devices.iter().flatten().any(|device| device.queues.pending())
     };
     input_pending || gpu_display_event_pending()
 }
