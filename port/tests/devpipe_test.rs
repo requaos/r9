@@ -70,7 +70,7 @@ fn pipe_pair_write_read_round_trip() {
 fn pipe_full_write_blocks_until_a_reader_drains() {
     let _script = script_guard();
     ensure_hooks();
-    let (mut e0, mut e1) = pipe_pair();
+    let (mut e0, e1) = pipe_pair();
     let chunk = [0xABu8; 1024];
     for _ in 0..(PIPE_Q_CAP / 1024) {
         devpipe::write(&mut e0, &chunk, u64::MAX).expect("write within capacity");

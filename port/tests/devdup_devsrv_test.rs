@@ -56,7 +56,7 @@ fn fake_pipe_fds() -> (Chan, Chan) {
 /// error loudly.
 #[test]
 fn devdup_walk_validation() {
-    let mut root = devdup::attach();
+    let root = devdup::attach();
     let c = devdup::walk(&root, b"0").expect("walk #d/0");
     assert_eq!(c.qid.path, 1, "the donor's qid encoding: 2*fd+1");
     let c = devdup::walk(&root, b"12").expect("walk #d/12");

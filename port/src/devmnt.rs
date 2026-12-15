@@ -1035,11 +1035,6 @@ impl Mnt {
     /// the whole loop — including across the parks inside frame_one;
     /// that IS the design (the parked reader serves everyone else's
     /// replies — the cpunote/console-stdin shape).
-    #[allow(dead_code)]
-    fn read_loop(&self, io: &mut MntIoBox, mine: &Arc<MntSlot>) -> Result<Vec<u8>> {
-        self.read_loop_with_deadline(io, mine, 0)
-    }
-
     fn read_loop_with_deadline(
         &self,
         io: &mut MntIoBox,

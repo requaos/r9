@@ -14,8 +14,6 @@
 //! The module is `#[forbid(unsafe_code)]`; all state is reached through the
 //! safe `TphtStore` accessors.
 
-#![forbid(unsafe_code)]
-
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;

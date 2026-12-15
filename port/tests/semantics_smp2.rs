@@ -85,7 +85,6 @@ fn two_cpu_semantics_gate() {
             let probes = Arc::clone(&probes);
             scope.spawn(move || {
                 struct Probe {
-                    layer: usize,
                     probes: Arc<AtomicUsize>,
                 }
                 impl UnionProbe for Probe {
@@ -109,7 +108,7 @@ fn two_cpu_semantics_gate() {
                             .collect()
                     }
                 }
-                let mut probe = Probe { layer: 1, probes };
+                let mut probe = Probe { probes };
                 for index in 0..128 {
                     let name = format!("u{thread}-{index}");
                     assert!(

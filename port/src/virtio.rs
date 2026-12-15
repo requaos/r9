@@ -58,8 +58,6 @@
 //! never before DRIVER_OK).  The negotiated `FeatureMask` print at bind is
 //! the D-03 audit line.
 
-#![forbid(unsafe_code)]
-
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 

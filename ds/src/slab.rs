@@ -1,12 +1,10 @@
-#![forbid(unsafe_code)]
-
 //! slab — the generic lock-free seqlock slab (CORR-03; Phase 5 CONTEXT D-09
 //! to D-12).
 //!
 //! A slab is a flat array of 64-byte seqlock slots plus allocation metadata.
 //! It backs the sharded generational `FidTable` of `port/src/fid.rs`
 //! (plan 05-06); the compendium section 4 slab listing is amended by D-07,
-//! D-08, D-11 and D-12.  This module is `#![forbid(unsafe_code)]` (D-09):
+//! D-08, D-11 and D-12.  This module is `#[forbid(unsafe_code)]` (D-09):
 //! every field a reader can touch is an atomic, so the concurrent
 //! reader/writer protocol below is zero data-race by construction and Miri
 //! can prove it.
@@ -72,8 +70,6 @@ const GEN_SHIFT: u32 = 2;
 const GEN_MASK: u64 = 0xFFFF << GEN_SHIFT;
 /// State bits 18..=63: the 46-bit sequence counter.
 const SEQ_SHIFT: u32 = 18;
-/// One sequence step within the state word.
-const SEQ_INC: u64 = 1 << SEQ_SHIFT;
 
 /// The next slot generation: `g + 1`, wrapping `65535 -> 1` so a generation
 /// is never 0 (D-10).

@@ -131,9 +131,9 @@ fn hook_post(pid: u64, msg: &[u8]) -> port::Result<()> {
     Ok(())
 }
 
-/// The last pid a `waitstop` write asked for (plan 09-13): the arch side's
-/// hook blocks until that process exits; the fake records and returns.  A
-/// thread-local `Cell`, so the write it records costs no heap traffic.
+// The last pid a `waitstop` write asked for (plan 09-13): the arch side's
+// hook blocks until that process exits; the fake records and returns.  A
+// thread-local `Cell`, so the write it records costs no heap traffic.
 thread_local! {
     static WAITED_ON: Cell<u64> = const { Cell::new(0) };
 }

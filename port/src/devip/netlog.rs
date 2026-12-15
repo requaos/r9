@@ -47,25 +47,16 @@ use super::{parse_ip, stack};
 
 pub(crate) const LOG_IP: u32 = 1 << 1;
 pub(crate) const LOG_TCP: u32 = 1 << 2;
-#[allow(dead_code)] // the fs flag is vocabulary-complete; nothing logs under it this era
 pub(crate) const LOG_FS: u32 = 1 << 3;
 pub(crate) const LOG_ICMP: u32 = 1 << 5;
 pub(crate) const LOG_UDP: u32 = 1 << 6;
-#[allow(dead_code)] // compress/gre/esp/ppp: the donor's vocabulary, unwired protos this era
 pub(crate) const LOG_COMPRESS: u32 = 1 << 7;
-#[allow(dead_code)]
 pub(crate) const LOG_GRE: u32 = 1 << 9;
-#[allow(dead_code)]
 pub(crate) const LOG_PPP: u32 = 1 << 10;
-#[allow(dead_code)] // tcpwin/tcprxmt are packet-window/rxmt traces — the smoltcp era never emits them
 pub(crate) const LOG_TCP_RXMT: u32 = 1 << 11;
-#[allow(dead_code)]
 pub(crate) const LOG_UDP_MSG: u32 = 1 << 13;
-#[allow(dead_code)]
 pub(crate) const LOG_IP_MSG: u32 = 1 << 14;
-#[allow(dead_code)]
 pub(crate) const LOG_ESP: u32 = 1 << 17;
-#[allow(dead_code)]
 pub(crate) const LOG_TCP_WIN: u32 = 1 << 18;
 
 /// The flag name → bits map (netlog.c's flags[]: the message flags OR
@@ -97,11 +88,6 @@ static FLAGS: AtomicU32 = AtomicU32::new(0);
 /// Is the flag set (the print-guard read)?
 pub(crate) fn flag_on(flag: u32) -> bool {
     FLAGS.load(Ordering::Relaxed) & flag != 0
-}
-
-/// The current mask (the ctl-acceptance marker prints it).
-pub(crate) fn flags() -> u32 {
-    FLAGS.load(Ordering::Relaxed)
 }
 
 /// The flag-guarded debug print (D-07 — the devcons convention: a static
@@ -267,20 +253,6 @@ pub(crate) fn read(buf: &mut [u8]) -> Result<u64> {
         }
         (hooks.unwrap().block)();
     }
-}
-
-/// The drop counter (observability).
-#[allow(dead_code)] // read by the Task-2 pins' assert surface
-pub(crate) fn dropped() -> u64 {
-    let node = LockNode::new();
-    NETLOG.lock(&node).dropped
-}
-
-/// The queue depth (pin assertions).
-#[allow(dead_code)] // the Task-2 netlog pin
-pub(crate) fn queued() -> usize {
-    let node = LockNode::new();
-    NETLOG.lock(&node).q.len()
 }
 
 /// Drain every queued line (the host pins' readback — the production read

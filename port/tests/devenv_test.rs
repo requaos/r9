@@ -248,7 +248,7 @@ fn devenv_device_flow_over_dynamic_groups() {
     assert!(devenv::attach(b"c").is_err(), "no #ec this era — loud error, fail-soft bind");
 
     // Seeded key: walk → open OREAD → read back the seeded value.
-    let mut c = devenv::walk(&root, b"cputype").expect("walk cputype");
+    let c = devenv::walk(&root, b"cputype").expect("walk cputype");
     let mut c = devenv::open(&c, OREAD).expect("open OREAD");
     let mut buf = [0u8; 64];
     let n = devenv::read(&mut c, &mut buf, u64::MAX).expect("read seeded value");

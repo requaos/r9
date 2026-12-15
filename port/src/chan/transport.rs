@@ -688,7 +688,6 @@ impl SendHalf {
     }
 
     /// Set the send counter, for the hidden host counter-limit constructor only.
-    #[allow(dead_code)]
     fn set_seq(&self, seq: u64) {
         let node = LockNode::new();
         self.state.lock(&node).seq = [seq; MeshLane::COUNT];

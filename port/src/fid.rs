@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! fid — the `9P2000.aead` hybrid file-handle layouts and the sharded
 //! generational slab `FidTable`: the 8-byte `StatefulHandle`, the 36-byte
 //! `StatelessCap`, the 56-byte `FidEntry`, the `FidHandle` discriminator, the

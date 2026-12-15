@@ -570,6 +570,7 @@ impl ChanGuard {
     }
 
     /// Take the chan without closing it.
+    #[cfg(test)]
     fn disarm(mut self) -> Chan {
         self.chan.take().expect("a live chan guard")
     }
@@ -870,7 +871,9 @@ fn export(port: u16, auth: AuthMode) -> Result<()> {
 /// One announced TCP conv, kept open across accepts.
 struct MeshListener {
     id: u64,
-    announcer: ChanGuard,
+    /// Held only for its `Drop`: the clone fd IS the conv's ctl chan and
+    /// closing it (on drop) retires the announce.
+    _announcer: ChanGuard,
 }
 
 impl MeshListener {
@@ -888,7 +891,7 @@ impl MeshListener {
         let announce = format!("announce {port}\n");
         crate::devip::write(clone.get_mut(), announce.as_bytes(), u64::MAX)?;
         crate::println!("mesh: announce ok conv={id}; waiting for a call");
-        Ok(MeshListener { id, announcer: clone })
+        Ok(MeshListener { id, _announcer: clone })
     }
 
     fn accept(&self) -> Result<(Box<dyn MntIo + Send>, Box<dyn MntIo + Send>)> {

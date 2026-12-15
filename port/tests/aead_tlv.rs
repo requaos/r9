@@ -139,7 +139,6 @@ const STATELESS_CAP_VALUE: [u8; 36] = [
 /// Build one record from a type index and value, exactly as P1 lays it out.
 /// Used only to compose the multi-record areas; the single records above pin
 /// the literal bytes.
-#[allow(dead_code)] // used by the Task 2 rejection tests added in the next RED step
 fn build_record(type_index: u8, value: &[u8]) -> Vec<u8> {
     let mut out = vec![type_index, 0x00];
     out.extend_from_slice(&(value.len() as u16).to_le_bytes());
@@ -488,7 +487,6 @@ fn aead_tlv_record_ending_at_area_end_is_accepted() {
 
 // Silence the unused-constant lint for the fixed value lengths: the round-trip
 // test above asserts the padded lengths, and these keep the contract named.
-#[allow(dead_code)]
 const _: [usize; 6] = [
     LEN_DEADLINE,
     LEN_CAP_TOKEN,

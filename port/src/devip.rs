@@ -50,8 +50,6 @@
 //!   arms' first move is `stack::drain_debt_if_set()` (wired in
 //!   syscall.rs's DEV_IP pread/pwrite arms).
 
-#![forbid(unsafe_code)]
-
 extern crate alloc;
 
 use alloc::vec::Vec;
@@ -1391,11 +1389,11 @@ fn err_read(_c: &mut Chan, buf: &mut [u8], path: u64) -> Result<u64> {
     }
 }
 
-/// The netlog machinery lives in netlog.rs (08-05): the blocking /net/log
-/// read over the bounded line queue, the set/clear/only ctl with the
-/// DONOR's flag-bit vocabulary (ip.h:485-500), and the flag-gated emit
-/// the proto modules note into (the OQ-4 verbs first).  The log file
-/// EXISTS with its 0666 mode and the blocking semantic live.
+// The netlog machinery lives in netlog.rs (08-05): the blocking /net/log
+// read over the bounded line queue, the set/clear/only ctl with the
+// DONOR's flag-bit vocabulary (ip.h:485-500), and the flag-gated emit
+// the proto modules note into (the OQ-4 verbs first).  The log file
+// EXISTS with its 0666 mode and the blocking semantic live.
 
 // ---------------------------------------------------------------------------
 // write
@@ -1436,9 +1434,9 @@ pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
 // gate + flush/add/del (NCACHE=256, LRU, no timeout).
 // ---------------------------------------------------------------------------
 
-/// The iproute read/write (contract §2): the route forest lives in
-/// route.rs (08-05 — longest-match lookup, the five verbs, the smoltcp
-/// default-route mirror).
+// The iproute read/write (contract §2): the route forest lives in
+// route.rs (08-05 — longest-match lookup, the five verbs, the smoltcp
+// default-route mirror).
 
 /// The ipselftab read (contract §2; ipifc.c:1028-1052):
 /// `"%-44.44I %2.2d %4.4s\n"` per local address (addr, ifc use-count,

@@ -2029,9 +2029,9 @@ fn icmp6_ctl(id: usize, verb: &[u8], args: &[&[u8]]) -> Result<()> {
     }
 }
 
-/// The icmpv6 socket creation rides the shared `Proto::Icmp | Proto::Icmp6`
-/// connect arm (the icmp socket is dual-family — dispatch keys on the
-/// destination's family).
+// The icmpv6 socket creation rides the shared `Proto::Icmp | Proto::Icmp6`
+// connect arm (the icmp socket is dual-family — dispatch keys on the
+// destination's family).
 
 /// The icmpv6 data write (icmpkick6, icmp6.c:236-279).  Returns the
 /// buffer count on success (the donor returns n); a short/unroutable
@@ -2368,8 +2368,6 @@ pub(crate) fn icmp6_stats() -> Vec<u8> {
 
 /// The 28 stats tags (tcp.c:348-375's statnames[] — the SOURCE's list;
 /// the man documents only 11, [man-vs-src] recorded in contract §5.3).
-pub(crate) const TCPSTAT_MAX_CONN: usize = 0;
-pub(crate) const TCPSTAT_MAX_SEGMENT: usize = 1;
 pub(crate) const TCPSTAT_ACTIVE_OPENS: usize = 2;
 pub(crate) const TCPSTAT_PASSIVE_OPENS: usize = 3;
 #[allow(dead_code)] // EstabResets is zero-mapped this era (see TCP_STATS)
@@ -2439,7 +2437,6 @@ pub(crate) fn tcp_note_passive_open(t: &mut conv::ConvTables, nid: usize, establ
 /// keepalives shut hijacked connections) — no smoltcp mechanism; OQ-4's
 /// accepted-and-recorded verb: the static is the honest record (contract
 /// §5.1).  Never read: nothing steers on it this era.
-#[allow(dead_code)]
 static TCP_PORT_HOG_DEFENSE: AtomicU64 = AtomicU64::new(0);
 
 /// The bridge's connect deadline (P-K's Etimedout arm): the donor's SYN
