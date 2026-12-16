@@ -13,6 +13,7 @@ description = "Plan 9 upas mail transport, queue, retrieval and filtering tools"
 [dependencies]
 upas = { path = "../upas" }
 r9-9p = { path = "../r9-9p" }
+r9-cmdlib = { path = "../cmdlib", features = ["live"] }
 mail-builder = { version = "2", default-features = false }
 mail-parser = { version = "0.11", default-features = false }
 regex = { version = "1", default-features = false, features = ["std", "unicode-case"] }

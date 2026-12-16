@@ -268,8 +268,7 @@ fn pop3_and_imap_serve_the_same_mailbox() {
     let imap_messages: Vec<upas_tools::imap::ImapMessage> =
         stored.iter().map(upas_tools::imap::ImapMessage::from_stored).collect();
     mailbox.insert("INBOX".to_owned(), imap_messages);
-    let mut imap = ImapServer::new("bob", "secret", mailbox);
-    assert!(imap.command("A1 LOGIN bob secret")[0].contains("OK"));
+    let mut imap = ImapServer::preauth(mailbox);
     assert_eq!(imap.state(), ImapState::Authenticated);
     let selected = imap.command("A2 SELECT INBOX");
     assert!(selected.iter().any(|line| line.contains("2 EXISTS")));

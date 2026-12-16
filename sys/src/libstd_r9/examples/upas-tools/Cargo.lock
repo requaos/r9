@@ -332,6 +332,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "init"
+version = "0.1.0"
+
+[[package]]
 name = "inout"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -409,6 +413,13 @@ dependencies = [
 [[package]]
 name = "r9-9p"
 version = "0.1.0"
+
+[[package]]
+name = "r9-cmdlib"
+version = "0.1.0"
+dependencies = [
+ "init",
+]
 
 [[package]]
 name = "r9-rbac"
@@ -568,6 +579,7 @@ dependencies = [
  "mail-builder",
  "mail-parser",
  "r9-9p",
+ "r9-cmdlib",
  "regex",
  "upas",
 ]
