@@ -153,6 +153,17 @@ impl KeyRing {
         before - self.keys.len()
     }
 
+    /// Set (or add) the public attribute `name=val` on key `id`.
+    pub fn set_attr(&mut self, id: KeyId, name: &str, val: &str) {
+        let Some(k) = self.keys.iter_mut().find(|k| k.id == id) else {
+            return;
+        };
+        match k.attr.0.iter_mut().find(|a| a.kind == AttrKind::Nameval && a.name == name) {
+            Some(a) => a.val = val.to_string(),
+            None => k.attr.push(AttrKind::Nameval, name, val),
+        }
+    }
+
     /// Record a successful use of `id` (`s->key->successes++`).
     pub fn record_success(&mut self, id: KeyId) {
         if let Some(k) = self.keys.iter_mut().find(|k| k.id == id) {

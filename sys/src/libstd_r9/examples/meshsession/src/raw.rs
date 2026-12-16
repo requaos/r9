@@ -87,7 +87,18 @@ pub struct ServerOutcome {
     pub uname: String,
     pub session_secret: [u8; 32],
     pub identity: AuthenticatedClientIdentity,
+    pub peer: crate::ninep::FactotumPeer,
     pub h0: [u8; 32],
+}
+
+impl ServerOutcome {
+    pub(crate) fn mesh_identity(&self) -> crate::MeshIdentity {
+        crate::MeshIdentity {
+            cap: self.peer.cap.clone(),
+            groups: self.peer.groups.clone(),
+            ..crate::MeshIdentity::from_grant(self.uname.clone(), &self.identity)
+        }
+    }
 }
 
 impl Drop for ServerOutcome {
@@ -97,15 +108,17 @@ impl Drop for ServerOutcome {
     }
 }
 
-/// The server: accepts `aname` alone, and enforces `required_groups` and the
-/// certificate's user ([`crate::derive_user`]) before Message 2 leaves.
+/// The server: accepts `aname` alone, and enforces the CRL's freshness and
+/// the caller's revocation ([`crate::crl`]), `required_groups` and the
+/// user factotum names ([`crate::derive_user`]) before Message 2 leaves.
 pub fn server<S: Read + Write + ?Sized, F: FactotumRpc>(
     stream: &mut S,
     factotum: &mut F,
     dom: &str,
     aname: &str,
     required_groups: u64,
-    owner: Option<(u32, &str)>,
+    interactive: bool,
+    crl: Option<&crate::LiveCrl>,
 ) -> Result<ServerOutcome, String> {
     let mut t = Blake3::new();
     let mut magic = [0u8; 8];
@@ -127,17 +140,29 @@ pub fn server<S: Read + Write + ?Sized, F: FactotumRpc>(
     if asked != aname {
         return Err(refuse(stream, &mut t, format!("no service {asked}")));
     }
+    if let Some(Err(e)) = crl.map(|c| c.admit_new()) {
+        return Err(refuse(stream, &mut t, e));
+    }
     let granted = factotum
-        .start_server(dom)
+        .start_server_need(dom, interactive)
         .and_then(|_| factotum.write_msg1(&msg1))
-        .and_then(|msg2| factotum.read_done().map(|done| (msg2, done)));
-    let (msg2, (mut session_secret, identity)) = match granted {
+        .and_then(|msg2| factotum.read_done().map(|done| (msg2, done)))
+        .and_then(|(msg2, done)| factotum.peer().map(|peer| (msg2, done, peer)));
+    let (msg2, (mut session_secret, identity), peer) = match granted {
         Ok(g) => g,
         Err(e) => return Err(refuse(stream, &mut t, e)),
     };
-    let user = crate::check_groups(identity.groups_mask, required_groups).and_then(|_| {
-        crate::derive_user(identity.principal_uid, identity.cert_flags, &uname, owner)
-    });
+    let user = crate::check_grant(crl, &identity)
+        .and_then(|_| crate::check_groups(identity.groups_mask, required_groups))
+        .and_then(|_| {
+            crate::derive_user(
+                identity.principal_uid,
+                identity.cert_flags,
+                peer.name.as_deref(),
+                &uname,
+                interactive,
+            )
+        });
     let uname = match user {
         Ok(u) => u,
         Err(e) => {
@@ -149,5 +174,5 @@ pub fn server<S: Read + Write + ?Sized, F: FactotumRpc>(
     let mut reply = vec![0u8];
     reply.extend_from_slice(&msg2);
     send(stream, &reply, &mut t)?;
-    Ok(ServerOutcome { uname, session_secret, identity, h0: t.finalize() })
+    Ok(ServerOutcome { uname, session_secret, identity, peer, h0: t.finalize() })
 }

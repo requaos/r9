@@ -8,12 +8,19 @@
 //! is the writer's end of file; a `Tflush` frame with no body is a re-key:
 //! the writer moves to the next key after sending it, the reader after
 //! reading it, so nothing in flight is ever opened under the wrong key.
+//! Every packet carries tag 1: `9P2000.aead` refuses tag 0, and a byte
+//! stream has no requests to tell apart.
 //! A direction re-keys after [`SealedStream::REKEY_AFTER`] packets, or
 //! sooner when the mux says its sequence space is near its end.
+//!
+//! A [`Guard`] (the live CRL check, [`crate::crl`]) runs before every packet
+//! in either direction; once it refuses, that half zeroizes its keys and
+//! stays closed.
 
 #![forbid(unsafe_code)]
 
 use std::io::{self, Read, Write};
+use std::sync::Arc;
 
 use crypto::lane::{Direction, MeshLane};
 use crypto::mac::{Blake3, blake3_keyed};
@@ -58,6 +65,13 @@ impl Chain {
     }
 }
 
+/// A per-packet admission check: `Err` closes the stream.
+pub type Guard = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+fn refused(why: String) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, format!("sealed stream: {why}"))
+}
+
 fn invalid(e: impl std::fmt::Debug) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("sealed stream: {e:?}"))
 }
@@ -72,6 +86,7 @@ pub struct SealedReader<R> {
     at: usize,
     eof: bool,
     failed: bool,
+    guard: Option<Guard>,
 }
 
 /// The writing half.
@@ -83,6 +98,7 @@ pub struct SealedWriter<W> {
     sent: u64,
     rekey_after: u64,
     closed: bool,
+    guard: Option<Guard>,
 }
 
 /// Both halves.
@@ -130,6 +146,7 @@ impl<R: Read, W: Write> SealedStream<R, W> {
                 at: 0,
                 eof: false,
                 failed: false,
+                guard: None,
             },
             writer: SealedWriter {
                 inner: w,
@@ -139,8 +156,16 @@ impl<R: Read, W: Write> SealedStream<R, W> {
                 sent: 0,
                 rekey_after: Self::REKEY_AFTER,
                 closed: false,
+                guard: None,
             },
         }
+    }
+
+    /// Run `guard` before every packet, both ways.
+    pub fn guarded(mut self, guard: Guard) -> Self {
+        self.reader.guard = Some(Arc::clone(&guard));
+        self.writer.guard = Some(guard);
+        self
     }
 
     /// The two halves, for a thread each.
@@ -160,7 +185,17 @@ impl<W: Write> SealedWriter<W> {
         self.chain.generation
     }
 
+    fn admit(&mut self) -> io::Result<()> {
+        if let Some(Err(why)) = self.guard.as_ref().map(|g| g()) {
+            self.closed = true;
+            self.mux.zeroize_all();
+            return Err(refused(why));
+        }
+        Ok(())
+    }
+
     fn packet(&mut self, typ: u8, body: &[u8]) -> io::Result<()> {
+        self.admit()?;
         let n =
             self.mux.seal(LANE, typ, 1, [0u8; 8], 0, &[], body, &mut self.buf).map_err(invalid)?;
         write_lane_frame(&mut self.inner, LANE, &self.buf[..n]).map_err(invalid)
@@ -243,6 +278,9 @@ impl<R: Read> SealedReader<R> {
                 let frame = self.mux.open(lane, &mut self.buf[..n]).map_err(invalid)?;
                 (frame.header.typ, frame.body.to_vec())
             };
+            if let Some(Err(why)) = self.guard.as_ref().map(|g| g()) {
+                return Err(refused(why));
+            }
             match typ {
                 DATA if !body.is_empty() => {
                     self.pending = body;

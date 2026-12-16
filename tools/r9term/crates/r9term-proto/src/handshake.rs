@@ -467,6 +467,26 @@ pub fn complete_sealed_bootstrap<RW: Read + Write>(
     remote_cmd: &str,
     conn: &mut RW,
 ) -> Result<ReverseTermSession, HandshakeError> {
+    let ctl = reverse_ctl(secrets.negotiated_msize, remote_cmd)?;
+    complete_sealed_bootstrap_ctl(secrets, uname, &ctl, conn)
+}
+
+/// The clone's ctl line for `remote_cmd`: `reverse-aead msize=<M> cmd=<C>\n`.
+pub fn reverse_ctl(msize: u32, remote_cmd: &str) -> Result<String, HandshakeError> {
+    if remote_cmd.contains('\0') {
+        return Err(HandshakeError::MalformedPlainFrame);
+    }
+    Ok(format!("reverse-aead msize={msize} cmd={remote_cmd}\n"))
+}
+
+/// [`complete_sealed_bootstrap`] with the clone's ctl line given whole, for a
+/// dialer that also names a working directory or a quoted command.
+pub fn complete_sealed_bootstrap_ctl<RW: Read + Write>(
+    secrets: &BootstrapSecrets,
+    uname: &str,
+    ctl: &str,
+    conn: &mut RW,
+) -> Result<ReverseTermSession, HandshakeError> {
     let msize = secrets.negotiated_msize;
     let mut mux = SealedAeadMux::bootstrap(
         &secrets.session_secret,
@@ -512,7 +532,7 @@ pub fn complete_sealed_bootstrap<RW: Read + Write>(
     };
 
     // Phase 2b: the 1-RTT Tcompound clone sequence.
-    let compound = encode_r9cpu_clone_tcompound(msize, remote_cmd.as_bytes())?;
+    let compound = encode_r9cpu_clone_tcompound(ctl)?;
     let n =
         mux.seal(MeshLane::Control, 130, COMPOUND_TAG, root_handle, 0, &[], &compound, &mut tx)?;
     write_lane_frame(conn, MeshLane::Control, &tx[..n])?;
@@ -675,16 +695,10 @@ fn parse_attach_handle(body: &[u8]) -> Result<[u8; 8], HandshakeError> {
     body[13..21].try_into().map_err(|_| HandshakeError::MalformedPlainFrame)
 }
 
-fn encode_r9cpu_clone_tcompound(msize: u32, remote_cmd: &[u8]) -> Result<Vec<u8>, HandshakeError> {
-    let mut cmd = remote_cmd.to_vec();
-    if cmd.contains(&0) {
+fn encode_r9cpu_clone_tcompound(ctl: &str) -> Result<Vec<u8>, HandshakeError> {
+    if ctl.contains('\0') {
         return Err(HandshakeError::MalformedPlainFrame);
     }
-    let ctl = format!(
-        "reverse-aead msize={msize} cmd={}\n",
-        core::str::from_utf8(&cmd).map_err(|_| HandshakeError::MalformedPlainFrame)?
-    );
-    cmd.clear();
     let mut out = Vec::with_capacity(2 + 20 + 6 + 17 + ctl.len() + 17);
     out.extend_from_slice(&4u16.to_le_bytes());
     out.push(110);
