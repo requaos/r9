@@ -1,7 +1,7 @@
 //! Host tests for the multi-column layout, drag-resize, focus and frame
 //! integration.
 
-use acme::layout::{AcmeLayout, COL_GAP, LINE_HEIGHT, MIN_COL_W, TAG_HEIGHT};
+use acme::layout::{AcmeLayout, BORDER, COL_GAP, LINE_HEIGHT, MIN_COL_W, TAG_HEIGHT};
 use r9_draw::geom::{Point, Rectangle};
 
 fn layout() -> AcmeLayout {
@@ -25,12 +25,17 @@ fn columns_split_proportionally_and_panes_stack() {
     assert!(columns[0].rect.dx() >= MIN_COL_W);
     assert_eq!(columns[1].rect.min.x, columns[0].rect.max.x + COL_GAP);
     assert_eq!(columns[2].rect.max.x, 900);
-    assert_eq!(columns[0].rect.dy(), 600);
+    // Below the row tag and its border.
+    assert_eq!(columns[0].rect.min.y, TAG_HEIGHT + BORDER);
+    assert_eq!(columns[0].rect.max.y, 600);
 
+    // Column tag, border, window tag, a one-pixel rule, body.
     let pane = layout.pane(1).unwrap();
-    assert_eq!(pane.tag_rect.min.y, 0);
+    let col_tag = columns[0].tag_rect;
+    assert_eq!(col_tag.dy(), TAG_HEIGHT);
+    assert_eq!(pane.tag_rect.min.y, col_tag.max.y + BORDER);
     assert_eq!(pane.tag_rect.dy(), TAG_HEIGHT);
-    assert_eq!(pane.body_rect.min.y, TAG_HEIGHT);
+    assert_eq!(pane.body_rect.min.y, pane.tag_rect.max.y + 1);
     assert_eq!(pane.body_rect.max.y, 600);
     assert_eq!(pane.frame.lines()[0].text, "alpha");
 }
@@ -46,9 +51,8 @@ fn panes_in_one_column_split_vertically() {
     let first = layout.pane(1).unwrap();
     let second = layout.pane(2).unwrap();
     assert!(first.body_rect.max.y <= second.tag_rect.min.y);
-    assert_eq!(second.tag_rect.min.y - first.body_rect.max.y, 0);
-    assert!((first.body_rect.dy() - 280).abs() <= 1);
-    assert!((second.body_rect.dy() - 280).abs() <= 1);
+    assert_eq!(second.tag_rect.min.y - first.body_rect.max.y, BORDER);
+    assert!((first.body_rect.dy() - second.body_rect.dy()).abs() <= 1);
 }
 
 #[test]

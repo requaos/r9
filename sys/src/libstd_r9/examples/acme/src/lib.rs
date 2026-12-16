@@ -11,20 +11,25 @@
 pub mod addr;
 pub mod app;
 pub mod exec;
+pub mod font;
 pub mod fs;
 pub mod gpui_view;
 pub mod layout;
+pub mod look;
 pub mod plumb;
 pub mod regex;
 pub mod srv;
+pub mod text;
 
 pub use addr::{RuneRange, TextBuf, eval_address};
+pub use font::AcmeFont;
 pub use fs::{AcmeAux, AcmeFile, AcmeFs, AcmeNode, Document, format_event_line, parse_event_line};
 pub use gpui_view::{AcmeChordOutcome, AcmeGpuiView, AcmeInputOutcome};
 pub use layout::{
     AcmeLayout, ColId, ColumnLayout, LINE_HEIGHT, MIN_COL_W, MIN_PANE_H, PaneLayout, TAG_HEIGHT,
-    WinId,
+    TextId, WinId,
 };
+pub use look::Action;
 pub use plumb::{
     PlumbAction, PlumbMessage, PlumbOutcome, PlumbRule, RuleSet, resolve_path, split_file_line,
 };

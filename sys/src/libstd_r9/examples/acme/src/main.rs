@@ -37,7 +37,7 @@ mod gui {
     use std::thread;
 
     use acme::app::{App, Host, Input, Step, WindowSurface};
-    use acme::{AcmeFs, WinId, exec, srv};
+    use acme::{AcmeFont, AcmeFs, WinId, exec, srv};
     use r9_draw::input::{Keyboardctl, PointerSource};
     use r9_draw::{Display, FsDrawTransport, Rectangle};
     use r9_gpui::{FsWsysBackend, R9Display, R9Window};
@@ -64,11 +64,10 @@ mod gui {
             R9Window::new(self.win_id, display, self.backend.clone(), self.surface.clone(), None)
         }
 
-        fn run(&mut self, win: WinId, command: &str) {
+        fn run(&mut self, win: Option<WinId>, command: &str) {
             let dir = {
                 let fs = self.fs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                fs.docs
-                    .get(&win)
+                win.and_then(|win| fs.docs.get(&win))
                     .and_then(|doc| Path::new(&doc.path).parent().map(Path::to_path_buf))
                     .filter(|dir| !dir.as_os_str().is_empty())
             };
@@ -113,7 +112,21 @@ mod gui {
         let display = Rc::new(RefCell::new(display));
 
         let mut model = AcmeFs::new(Rectangle::from_coords(0, 0, rect.dx(), rect.dy()));
-        let files: Vec<&String> = args.iter().filter(|arg| !arg.starts_with('-')).collect();
+        let mut font_path = None;
+        let mut files: Vec<&String> = Vec::new();
+        let mut words = args.iter();
+        while let Some(arg) = words.next() {
+            match arg.as_str() {
+                "-f" => font_path = words.next().map(String::as_str),
+                flag if flag.starts_with('-') => {}
+                _ => files.push(arg),
+            }
+        }
+        let (font, warning) = AcmeFont::open(font_path);
+        if let Some(warning) = warning {
+            eprintln!("acme: {warning}");
+        }
+        model.layout.set_metrics(font.width(), font.height());
         if files.is_empty() {
             model.new_window();
         }
@@ -131,11 +144,9 @@ mod gui {
             let _ = changed.send(Input::Changed);
         });
         let server_notify = notify.clone();
-        srv::spawn_server(
-            fs.clone(),
-            File::from(OwnedFd::from(server_end)),
-            Box::new(move || server_notify()),
-        )?;
+        let server_rx = File::from(OwnedFd::from(server_end));
+        let server_tx = server_rx.try_clone()?;
+        srv::spawn_server(fs.clone(), server_rx, server_tx, Box::new(move || server_notify()))?;
 
         spawn_reader("mouse", tx.clone(), PointerSource::open, |mouse| {
             mouse.read().map(|sample| Input::Mouse(sample.event))
@@ -155,7 +166,7 @@ mod gui {
             fs: fs.clone(),
             notify,
         };
-        let mut app = App::new(fs, host, rect);
+        let mut app = App::with_font(fs, host, rect, Rc::new(font));
         draw(&app);
         while let Ok(first) = rx.recv() {
             let mut redraw = false;

@@ -52,7 +52,7 @@ impl SoftwareSurface for Fills {
 
 #[derive(Default)]
 struct Log {
-    ran: Vec<(u32, String)>,
+    ran: Vec<(Option<u32>, String)>,
     reattached: usize,
     windows: Vec<Rectangle>,
 }
@@ -77,7 +77,7 @@ impl Host for FakeHost {
         window
     }
 
-    fn run(&mut self, win: u32, command: &str) {
+    fn run(&mut self, win: Option<u32>, command: &str) {
         self.log.borrow_mut().ran.push((win, command.to_string()));
     }
 }
@@ -127,7 +127,7 @@ fn button_two_on_a_command_runs_it_in_the_host() {
     let p = body_point(&app, id);
     let steps = feed(&mut app, mouse(&[at(p, BUTTON_2, 1), at(p, 0, 2)]), 2);
     assert_eq!(steps[0], Step::Redraw);
-    assert_eq!(log.borrow().ran, [(id, String::from("echo"))]);
+    assert_eq!(log.borrow().ran, [(Some(id), String::from("echo"))]);
 }
 
 #[test]
