@@ -23,6 +23,8 @@
 
 #![forbid(unsafe_code)]
 
+mod nulldir;
+
 use crate::ffi::{OsStr, OsString};
 use crate::fmt;
 use crate::fs::TryLockError;
@@ -768,9 +770,8 @@ impl File {
     pub fn set_permissions(&self, perm: FilePermissions) -> io::Result<()> {
         let mut buf = [0u8; STAT_MAX];
         let n = cvt(raw::fstat(self.fd, &mut buf))?;
-        record(&buf[..n])?;
-        buf[MODE..MODE + 4].copy_from_slice(&perm.mode.to_le_bytes());
-        cvt(raw::fwstat(self.fd, &buf[..n])).map(|_| ())
+        let edited = mode_record(&buf[..n], perm)?;
+        cvt(raw::fwstat(self.fd, &edited)).map(|_| ())
     }
 
     pub fn set_times(&self, _times: FileTimes) -> io::Result<()> {
@@ -901,14 +902,13 @@ pub fn readdir(p: &Path) -> io::Result<ReadDir> {
     })
 }
 
-/// The record `stat(2)` gives `name`, with `edit` applied to it in place,
-/// back through `wstat(2)`.
-fn wstat(name: &[u8], edit: impl FnOnce(&mut [u8])) -> io::Result<()> {
-    let mut buf = [0u8; STAT_MAX];
-    let n = cvt(raw::stat(name, &mut buf))?;
-    record(&buf[..n])?;
-    edit(&mut buf[..n]);
-    cvt(raw::wstat(name, &buf[..n])).map(|_| ())
+/// The nulldir record that sets `perm`'s mode word on the file `current`
+/// describes, DMDIR kept as the file has it: no wstat may change it.
+fn mode_record(current: &[u8], perm: FilePermissions) -> io::Result<Vec<u8>> {
+    let fixed = record(current)?.fixed;
+    let was = u32::from_le_bytes(fixed[MODE..MODE + 4].try_into().unwrap());
+    let mode = (perm.mode & !DMDIR) | (was & DMDIR);
+    Ok(nulldir::wstat_record(b"", Some(mode)).expect("an empty name fits a record"))
 }
 
 /// `remove(2)`: a file.
@@ -926,10 +926,11 @@ fn remove(p: &Path) -> io::Result<()> {
     named(p, &|name| cvt(raw::remove(name)).map(|_| ()))
 }
 
-/// A rename is `wstat(2)` with the new name in the record's name slot: the
-/// rest of the record as it was, and the size said again.  r9's kernel
-/// forwards `wstat` to mounted 9P servers; every other device refuses it,
-/// and that refusal is the answer, of kind `Unsupported`.
+/// A rename is `wstat(2)` of a nulldir record with the new name in its
+/// name slot, as the donor's `mv` sends it.  r9's kernel forwards `wstat`
+/// to mounted 9P servers; every other device refuses it, and that refusal
+/// is the answer, of kind `Unsupported`.  A name already taken in the
+/// directory is the server's refusal too: Plan 9 renames onto no file.
 pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
     let Some(last) = new.file_name() else {
         return Err(io::const_error!(
@@ -938,28 +939,18 @@ pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
         ));
     };
     let last = last.as_encoded_bytes();
-    named(old, &|old| {
-        let mut buf = [0u8; STAT_MAX];
-        let n = cvt(raw::stat(old, &mut buf))?;
-        let record = record(&buf[..n])?;
-        let (was, whole) = (record.name, record.whole);
-        let mut edited = Vec::with_capacity(whole - was.len() + last.len());
-        edited.extend_from_slice(&buf[..FIXED]);
-        edited.extend_from_slice(&(last.len() as u16).to_le_bytes());
-        edited.extend_from_slice(last);
-        // uid, gid and muid, as they were.
-        edited.extend_from_slice(&buf[FIXED + 2 + was.len()..whole]);
-        let size = u16::try_from(edited.len() - 2)
-            .map_err(|_| io::const_error!(io::ErrorKind::InvalidInput, "the new name is too long"))?;
-        edited[..2].copy_from_slice(&size.to_le_bytes());
-        cvt(raw::wstat(old, &edited)).map(|_| ())
-    })
+    let edited = nulldir::wstat_record(last, None)
+        .ok_or(io::const_error!(io::ErrorKind::InvalidInput, "the new name is too long"))?;
+    named(old, &|old| cvt(raw::wstat(old, &edited)).map(|_| ()))
 }
 
 /// The mode word of `p`'s record, changed through `wstat(2)`.
 pub fn set_perm(p: &Path, perm: FilePermissions) -> io::Result<()> {
     named(p, &|name| {
-        wstat(name, |record| record[MODE..MODE + 4].copy_from_slice(&perm.mode.to_le_bytes()))
+        let mut buf = [0u8; STAT_MAX];
+        let n = cvt(raw::stat(name, &mut buf))?;
+        let edited = mode_record(&buf[..n], perm)?;
+        cvt(raw::wstat(name, &edited)).map(|_| ())
     })
 }
 

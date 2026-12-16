@@ -10,6 +10,14 @@ use r9_9p::{
 };
 use ramfs::RamFs;
 
+// std's r9 `fs` builds its wstat records with this file (H24).
+mod vec {
+    pub use std::vec::Vec;
+}
+
+#[path = "../../../overlay/files/std/src/sys/fs/r9/nulldir.rs"]
+mod nulldir;
+
 struct Client {
     stream: TcpStream,
     tag: u16,
@@ -478,4 +486,85 @@ fn unopened_reads_bad_open_modes_dir_create_modes_and_oversized_wstat_are_refuse
         }
     }
     client.clunk(9);
+}
+
+impl Client {
+    fn wstat(&mut self, fid: u32, stat: Vec<u8>) -> Result<(), String> {
+        let tag = self.tag();
+        match self.call(Msg::Twstat { tag, fid, stat }) {
+            Msg::Rwstat { .. } => Ok(()),
+            Msg::Rerror { ename, .. } => Err(String::from_utf8_lossy(&ename).into_owned()),
+            other => panic!("wstat answered {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn std_rename_and_set_permissions_records_are_taken_and_a_resent_stat_is_not() {
+    let mut client = setup();
+    client.attach(1, b"glenda");
+    client.create(1, b"old", 0o664, ORDWR).unwrap();
+    client.write(1, 0, b"data").unwrap();
+    let before = client.stat(1).unwrap();
+
+    // The pre-H24 rename: the file's own record, the name changed.
+    let mut resent = before.clone();
+    resent.name = b"new".to_vec();
+    assert_eq!(
+        client.wstat(1, resent.to_vec().unwrap()).unwrap_err(),
+        "wstat -- attempt to change type"
+    );
+    assert_eq!(client.stat(1).unwrap().name, b"old");
+
+    client.wstat(1, nulldir::wstat_record(b"new", None).unwrap()).unwrap();
+    let after = client.stat(1).unwrap();
+    assert_eq!(after.name, b"new");
+    assert_eq!((after.mode, after.length, after.qid), (before.mode, before.length, before.qid));
+    assert_eq!((after.uid, after.gid), (before.uid, before.gid));
+    client.attach(2, b"glenda");
+    assert_eq!(client.walk(2, 3, &[b"old"]).unwrap_err(), "file does not exist");
+    assert_eq!(client.walk(2, 3, &[b"new"]).unwrap().len(), 1);
+
+    client.wstat(1, nulldir::wstat_record(b"", Some(0o600 | DMEXCL)).unwrap()).unwrap();
+    let chmod = client.stat(1).unwrap();
+    assert_eq!((chmod.name.as_slice(), chmod.mode), (&b"new"[..], 0o600 | DMEXCL));
+    assert_eq!(client.read(1, 0, 10).unwrap(), b"data");
+
+    // Renaming onto a name that is there is refused: std callers see EEXIST.
+    client.attach(4, b"glenda");
+    client.create(4, b"taken", 0o664, OREAD).unwrap();
+    assert_eq!(
+        client.wstat(1, nulldir::wstat_record(b"taken", None).unwrap()).unwrap_err(),
+        "file exists"
+    );
+
+    // A directory's mode record keeps DMDIR, as set_perm sends it.
+    client.attach(5, b"glenda");
+    client.create(5, b"d", DMDIR | 0o775, OREAD).unwrap();
+    client.wstat(5, nulldir::wstat_record(b"", Some(DMDIR | 0o700)).unwrap()).unwrap();
+    assert_eq!(client.stat(5).unwrap().mode, DMDIR | 0o700);
+    assert_eq!(
+        client.wstat(5, nulldir::wstat_record(b"", Some(0o700)).unwrap()).unwrap_err(),
+        "wstat -- attempt to change DMDIR bit"
+    );
+}
+
+#[test]
+fn the_std_wstat_record_is_the_donors_nulldir() {
+    let null = Stat {
+        r#type: 0xffff,
+        dev: u32::MAX,
+        qid: Qid::new(0xff, u32::MAX, u64::MAX),
+        mode: u32::MAX,
+        atime: u32::MAX,
+        mtime: u32::MAX,
+        length: -1,
+        name: b"renamed".to_vec(),
+        uid: Vec::new(),
+        gid: Vec::new(),
+        muid: Vec::new(),
+    };
+    assert_eq!(nulldir::wstat_record(b"renamed", None).unwrap(), null.to_vec().unwrap());
+    let chmod = Stat { mode: 0o644, name: Vec::new(), ..null };
+    assert_eq!(nulldir::wstat_record(b"", Some(0o644)).unwrap(), chmod.to_vec().unwrap());
 }
