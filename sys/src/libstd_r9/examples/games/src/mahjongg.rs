@@ -92,7 +92,71 @@ pub fn rectangular_layout(cols: i32, rows: i32, levels: i32) -> Vec<Slot> {
     slots
 }
 
-/// The classic one-layer "turtle" outline, 144 half-cells.
+/// Harvey's default layout file.
+pub const DEFAULT_LAYOUT: &str = "/sys/games/lib/mahjongg/layouts/default.layout";
+
+/// Rows of quarter-tile cells per layer in a layout file (`Ly`).
+const LAYOUT_LY: usize = 16;
+
+/// Harvey's `parse`: a kmahjongg layout, 16 lines per layer, where `1`
+/// marks a tile's top-left quarter; other lines (the header) are skipped.
+pub fn parse_layout(text: &str) -> Vec<Slot> {
+    let mut slots = Vec::new();
+    let (mut y, mut depth) = (0usize, 0i32);
+    for line in text.lines() {
+        if !line.starts_with(['.', '1', '2', '3', '4']) {
+            continue;
+        }
+        for (x, c) in line.chars().enumerate() {
+            if c == '1' {
+                slots.push(Slot { x: x as i32, y: y as i32, layer: depth });
+            }
+        }
+        y = (y + 1) % LAYOUT_LY;
+        if y == 0 {
+            depth += 1;
+        }
+    }
+    slots
+}
+
+/// The classic 144-tile turtle: a 12-wide base of rows 12, 8, 10, 12, 12,
+/// 10, 8, 12 with one tile off the left and two off the right, then 6x6,
+/// 4x4 and 2x2 layers and a single cap.
+pub fn classic_layout() -> Vec<Slot> {
+    let mut slots = Vec::new();
+    for (row, n) in [12, 8, 10, 12, 12, 10, 8, 12].into_iter().enumerate() {
+        let x0 = 2 + (12 - n);
+        for i in 0..n {
+            slots.push(Slot { x: x0 + 2 * i, y: 2 * row as i32, layer: 0 });
+        }
+    }
+    for x in [0, 26, 28] {
+        slots.push(Slot { x, y: 7, layer: 0 });
+    }
+    for (layer, n) in [(1, 6), (2, 4), (3, 2)] {
+        let (x0, y0) = (2 + (12 - n), 7 - (n - 1));
+        for row in 0..n {
+            for col in 0..n {
+                slots.push(Slot { x: x0 + 2 * col, y: y0 + 2 * row, layer });
+            }
+        }
+    }
+    slots.push(Slot { x: 13, y: 7, layer: 4 });
+    slots
+}
+
+/// The layout Harvey starts with: its layout file when present, else
+/// [`classic_layout`].
+pub fn harvey_layout(path: Option<&str>) -> Vec<Slot> {
+    std::fs::read_to_string(path.unwrap_or(DEFAULT_LAYOUT))
+        .ok()
+        .map(|text| parse_layout(&text))
+        .filter(|slots| slots.len() == 144)
+        .unwrap_or_else(classic_layout)
+}
+
+/// A one-layer outline of 168 tiles.
 pub fn turtle_layout() -> Vec<Slot> {
     let mut slots = Vec::new();
     let rows = [
