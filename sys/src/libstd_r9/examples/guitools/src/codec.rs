@@ -4,6 +4,8 @@
 use std::fmt;
 use std::io::Cursor;
 
+use r9_draw::imagefile;
+
 use crate::pixel::{Image, Rgba};
 use crate::{bmp, gif, ico, jpeg, png, ppm, tga};
 
@@ -75,10 +77,9 @@ impl Format {
 }
 
 fn looks_like_plan9(data: &[u8]) -> bool {
-    plan9_header(data).is_ok_and(|(_, width, height, bpp)| {
-        (width as u64 * height as u64)
-            .checked_mul(bpp as u64)
-            .is_some_and(|needed| needed <= (data.len() - 60) as u64)
+    imagefile::read_header(data).is_ok_and(|header| {
+        !header.rect.is_empty()
+            && (header.compressed || header.pixel_len <= data.len() - imagefile::IMAGE_HEADER_LEN)
     })
 }
 
@@ -253,62 +254,65 @@ pub fn encode_plan9(image: &Image) -> Vec<u8> {
     out
 }
 
-/// Channel string, width, height and bytes per pixel, without allocating pixels.
-fn plan9_header(data: &[u8]) -> Result<(String, u32, u32, usize), String> {
-    if data.starts_with(b"compressed\n") {
-        return Err("compressed Plan 9 images are not supported".into());
-    }
-    if data.len() < 60 {
-        return Err("short Plan 9 image header".into());
-    }
-    let field = |index: usize| -> String {
-        String::from_utf8_lossy(&data[index * 12..index * 12 + 11]).trim().to_string()
-    };
-    let chan = field(0);
-    let min_x = i64::from(field(1).parse::<i32>().unwrap_or(0));
-    let min_y = i64::from(field(2).parse::<i32>().unwrap_or(0));
-    let max_x = i64::from(field(3).parse::<i32>().map_err(|_| "bad Plan 9 image width")?);
-    let max_y = i64::from(field(4).parse::<i32>().map_err(|_| "bad Plan 9 image height")?);
-    let width = u32::try_from((max_x - min_x).max(0)).map_err(|_| "Plan 9 image too wide")?;
-    let height = u32::try_from((max_y - min_y).max(0)).map_err(|_| "Plan 9 image too tall")?;
-    if width == 0 || height == 0 {
+/// Largest decoded `image(6)` pixel buffer, refused before allocation.
+const MAX_PLAN9_PIXEL_BYTES: usize = 256 << 20;
+
+/// Plan 9 `image(6)`, raw or compressed.  Channels are packed from the most
+/// significant bit down and stored little-endian, so `r8g8b8a8` is A,B,G,R.
+pub fn decode_plan9(data: &[u8]) -> Result<Image, String> {
+    let header = imagefile::read_header(data).map_err(|err| err.to_string())?;
+    if header.rect.is_empty() {
         return Err("empty Plan 9 image".into());
     }
-    let bytes_per_pixel = match chan.as_str() {
-        "r8g8b8" | "bgr8" => 3,
-        "r8g8b8a8" => 4,
-        "k8" => 1,
-        other => return Err(format!("unsupported Plan 9 channel string {other}")),
-    };
-    Ok((chan, width, height, bytes_per_pixel))
-}
-
-pub fn decode_plan9(data: &[u8]) -> Result<Image, String> {
-    let (chan, width, height, bytes_per_pixel) = plan9_header(data)?;
-    let body = &data[60..];
-    let needed = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|pixels| pixels.checked_mul(bytes_per_pixel))
-        .ok_or("Plan 9 image too large")?;
-    if body.len() < needed {
-        return Err("truncated Plan 9 image pixels".into());
+    let has = |t: u8| header.channels.iter().any(|&(c, _)| c == t);
+    if has(b'm') || !(has(b'k') || (has(b'r') && has(b'g') && has(b'b'))) {
+        return Err(format!("unsupported Plan 9 channel string {}", header.chan));
     }
+    let (rows, _) =
+        header.read_pixels(data, MAX_PLAN9_PIXEL_BYTES).map_err(|err| err.to_string())?;
+    let (width, height) = (header.rect.dx() as u32, header.rect.dy() as u32);
+    let depth = u64::from(header.depth);
+    let min_x = i64::from(header.rect.min.x);
+    let first_bit = (min_x * depth as i64).div_euclid(8) * 8;
     let mut image = Image::new(width, height);
-    for y in 0..height as usize {
-        for x in 0..width as usize {
-            let at = (y * width as usize + x) * bytes_per_pixel;
-            let pixel = match chan.as_str() {
-                "r8g8b8" | "bgr8" => Rgba::new(body[at + 2], body[at + 1], body[at]),
-                "r8g8b8a8" => Rgba::rgba(body[at + 2], body[at + 1], body[at], body[at + 3]),
-                _ => {
-                    let value = body[at];
-                    Rgba::new(value, value, value)
-                }
+    for y in 0..height {
+        let row = &rows[y as usize * header.bytes_per_line..];
+        for x in 0..width {
+            let bit = ((min_x + i64::from(x)) * depth as i64 - first_bit) as usize;
+            let value = if depth >= 8 {
+                row[bit / 8..bit / 8 + depth as usize / 8]
+                    .iter()
+                    .rev()
+                    .fold(0u64, |acc, &byte| (acc << 8) | u64::from(byte))
+            } else {
+                u64::from(row[bit / 8] >> (8 - depth as usize - bit % 8)) & ((1 << depth) - 1)
             };
-            image.set(x as u32, y as u32, pixel);
+            image.set(x, y, plan9_pixel(&header.channels, depth, value));
         }
     }
     Ok(image)
+}
+
+fn plan9_pixel(channels: &[(u8, u32)], depth: u64, value: u64) -> Rgba {
+    let (mut r, mut g, mut b, mut a, mut k) = (0, 0, 0, 255, None);
+    let mut shift = depth;
+    for &(letter, bits) in channels {
+        shift -= u64::from(bits);
+        let max = (1u64 << bits) - 1;
+        let sample = (((value >> shift) & max) * 255 / max) as u8;
+        match letter {
+            b'r' => r = sample,
+            b'g' => g = sample,
+            b'b' => b = sample,
+            b'a' => a = sample,
+            b'k' => k = Some(sample),
+            _ => {}
+        }
+    }
+    match k {
+        Some(grey) => Rgba::rgba(grey, grey, grey, a),
+        None => Rgba::rgba(r, g, b, a),
+    }
 }
 
 /// ITU-R BT.601 YUV 4:2:0.
@@ -637,6 +641,49 @@ mod tests {
         let want = Image::from_rgba_image(dynamic.into_rgba8());
         let bounds = DecodeBounds { max_input: 4096, max_axis: 8, max_pixels: 64 };
         assert_eq!(decode_bounded(png.get_ref(), Format::Png, bounds).unwrap(), want);
+    }
+
+    fn plan9_file(chan: &str, w: i32, h: i32, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for field in [chan, "0", "0", &w.to_string(), &h.to_string()] {
+            out.extend_from_slice(&super::fixed_field(field));
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn plan9_channels_decode_in_plan9_byte_order() {
+        let px =
+            |chan, body: &[u8]| decode_plan9(&plan9_file(chan, 1, 1, body)).unwrap().pixel(0, 0);
+        assert_eq!(px("r8g8b8a8", &[0x40, 0x30, 0x20, 0x10]), Rgba::rgba(0x10, 0x20, 0x30, 0x40));
+        assert_eq!(px("a8r8g8b8", &[0x30, 0x20, 0x10, 0x40]), Rgba::rgba(0x10, 0x20, 0x30, 0x40));
+        assert_eq!(px("x8r8g8b8", &[0x30, 0x20, 0x10, 0x99]), Rgba::new(0x10, 0x20, 0x30));
+        assert_eq!(px("r8g8b8", &[0x30, 0x20, 0x10]), Rgba::new(0x10, 0x20, 0x30));
+        assert_eq!(px("k8", &[0x77]), Rgba::new(0x77, 0x77, 0x77));
+        let k1 = decode_plan9(&plan9_file("k1", 3, 1, &[0b1010_0000])).unwrap();
+        assert_eq!(
+            k1.pixels,
+            [Rgba::new(255, 255, 255), Rgba::new(0, 0, 0), Rgba::new(255, 255, 255)]
+        );
+        assert!(decode_plan9(&plan9_file("bgr8", 1, 1, &[0; 3])).is_err());
+        assert!(decode_plan9(&plan9_file("m8", 1, 1, &[0])).is_err());
+    }
+
+    #[test]
+    fn compressed_plan9_images_decode() {
+        // Two r8g8b8 rows of two pixels: row 0 is a literal, row 1 a 6-byte match at distance 6.
+        let block = [0x85, 0x30, 0x20, 0x10, 0x60, 0x50, 0x40, 0x0C, 0x05];
+        let mut file = b"compressed\n".to_vec();
+        file.extend(plan9_file("r8g8b8", 2, 2, &[]));
+        file.extend_from_slice(&super::fixed_field("2"));
+        file.extend_from_slice(&super::fixed_field(&block.len().to_string()));
+        file.extend_from_slice(&block);
+        assert_eq!(Format::sniff(&file), Some(Format::Plan9));
+        let image = decode(&file, None).unwrap();
+        let (a, b) = (Rgba::new(0x10, 0x20, 0x30), Rgba::new(0x40, 0x50, 0x60));
+        assert_eq!(image.pixels, [a, b, a, b]);
+        assert!(decode_plan9(&file[..file.len() - 1]).is_err());
     }
 
     #[test]

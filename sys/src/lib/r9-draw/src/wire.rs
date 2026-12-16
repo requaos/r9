@@ -29,19 +29,20 @@ pub mod op {
     pub const LOAD_COMPRESSED: u8 = b'Y';
 }
 
-/// The subset of Porter-Duff operators used by r9 draw clients.
+/// The Porter-Duff compositing operators, valued as in Plan 9 `draw.h`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum PorterDuff {
     Clear = 0,
-    SinD = 1,
-    DoutS = 2,
-    SoutD = 3,
-    D = 4,
-    DinS = 5,
-    DSoutS = 7,
-    DSinS = 8,
-    SxorD = 9,
+    DoutS = 1,
+    SoutD = 2,
+    SxorD = 3,
+    DinS = 4,
+    D = 5,
+    DatopS = 6,
+    DoverS = 7,
+    SinD = 8,
+    SatopD = 9,
     S = 10,
     SoverD = 11,
 }
@@ -50,14 +51,15 @@ impl PorterDuff {
     pub const fn from_byte(byte: u8) -> Self {
         match byte {
             0 => Self::Clear,
-            1 => Self::SinD,
-            2 => Self::DoutS,
-            3 => Self::SoutD,
-            4 => Self::D,
-            5 => Self::DinS,
-            7 => Self::DSoutS,
-            8 => Self::DSinS,
-            9 => Self::SxorD,
+            1 => Self::DoutS,
+            2 => Self::SoutD,
+            3 => Self::SxorD,
+            4 => Self::DinS,
+            5 => Self::D,
+            6 => Self::DatopS,
+            7 => Self::DoverS,
+            8 => Self::SinD,
+            9 => Self::SatopD,
             10 => Self::S,
             _ => Self::SoverD,
         }
@@ -609,6 +611,31 @@ mod tests {
         assert_eq!(o[0], b'o');
         assert_eq!(i32::from_le_bytes(o[5..9].try_into().unwrap()), 10);
         assert_eq!(i32::from_le_bytes(o[17..21].try_into().unwrap()), 40);
+    }
+
+    #[test]
+    fn porter_duff_values_match_draw_h() {
+        use PorterDuff::*;
+        let expected = [
+            (Clear, 0),
+            (DoutS, 1),
+            (SoutD, 2),
+            (SxorD, 3),
+            (DinS, 4),
+            (D, 5),
+            (DatopS, 6),
+            (DoverS, 7),
+            (SinD, 8),
+            (SatopD, 9),
+            (S, 10),
+            (SoverD, 11),
+        ];
+        for (op, value) in expected {
+            assert_eq!(op as u8, value, "{op:?}");
+            assert_eq!(PorterDuff::from_byte(value), op);
+            assert_eq!(encode_porter_duff(op), [b'O', value]);
+        }
+        assert_eq!(PorterDuff::from_byte(12), SoverD);
     }
 
     #[test]

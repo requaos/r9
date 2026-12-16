@@ -279,6 +279,63 @@ impl DevDrawServer {
         }
     }
 
+    /// Interpret one `data` write: every message in it, in order; a trailing
+    /// partial message is refused after the whole ones have been applied.
+    pub fn apply_stream(&mut self, mut data: &[u8]) -> Result<(), DrawError> {
+        while !data.is_empty() {
+            let len = self.packet_len(data)?;
+            if data.len() < len {
+                return Err(DrawError::Truncated);
+            }
+            self.apply(&data[..len])?;
+            data = &data[len..];
+        }
+        Ok(())
+    }
+
+    fn packet_len(&self, data: &[u8]) -> Result<usize, DrawError> {
+        Ok(match data[0] {
+            b'b' => 51,
+            b'c' => 22,
+            b'd' => 37,
+            b'D' => 45,
+            b'f' => 5,
+            b'O' => 2,
+            b'o' => 21,
+            b'v' => 1,
+            b'y' => {
+                if data.len() < 21 {
+                    return Err(DrawError::Truncated);
+                }
+                let id = u32::from_le_bytes(data[1..5].try_into().expect("4"));
+                let r = rect_at(data, 5)?;
+                let bpp = self.images.get(&id).ok_or(DrawError::BadImage(id))?.order.wire_bpp();
+                (r.dx() as usize)
+                    .checked_mul(r.dy() as usize)
+                    .and_then(|px| px.checked_mul(bpp))
+                    .and_then(|n| n.checked_add(21))
+                    .ok_or(DrawError::BadRect)?
+            }
+            other => return Err(DrawError::Unsupported(other)),
+        })
+    }
+
+    /// The 144-byte `ctl` record (12 × `%11d `) describing image 0, the screen.
+    pub fn ctl_record(&self, client_id: u32) -> Vec<u8> {
+        let (chan, repl, rect, clipr) = match self.screen_image_id().and_then(|id| self.image(id))
+        {
+            Some(screen) => (screen.format.ctl_name(), screen.repl, screen.rect, screen.clipr),
+            None => (PixelFormat::Rgba8.ctl_name(), false, Rect::default(), Rect::default()),
+        };
+        let mut out = format!("{client_id:>11} {:>11} {chan:>11} {:>11} ", 0, u8::from(repl));
+        for r in [rect, clipr] {
+            for v in [r.min.x, r.min.y, r.max.x, r.max.y] {
+                out.push_str(&format!("{v:>11} "));
+            }
+        }
+        out.into_bytes()
+    }
+
     /// Take the accumulated dirty rectangles.
     pub fn take_dirty(&mut self) -> Vec<Rect> {
         std::mem::take(&mut self.dirty)

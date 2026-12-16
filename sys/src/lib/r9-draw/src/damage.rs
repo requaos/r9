@@ -2,10 +2,11 @@
 //! `<cid>/damage` stream and the `composite on` probe.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::rc::Rc;
 
 use crate::geom::Rectangle;
-use crate::wire::{self, DAMAGE_RECORD_LEN};
+use crate::wire::{self, DAMAGE_RECORD_LEN, DrawCtl};
 
 /// The per-client `/dev/draw/<cid>` files the composite protocol touches.
 pub trait DrawFiles {
@@ -13,11 +14,28 @@ pub trait DrawFiles {
     fn open_damage(&mut self, client_id: u32) -> io::Result<Box<dyn Read>>;
     /// Write one message to `<cid>/ctl`.
     fn write_ctl(&mut self, client_id: u32, bytes: &[u8]) -> io::Result<()>;
+    /// Re-read the 144-byte ctl record (after `'n'`, it describes that image).
+    fn read_ctl(&mut self, client_id: u32) -> io::Result<DrawCtl>;
 }
 
-/// The real `/dev/draw` namespace.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct DevDrawFiles;
+/// The real `/dev/draw` namespace.  Reads use the ctl fd held since
+/// `/dev/draw/new` was opened, as libdraw does; Plan 9 refuses a second open.
+#[derive(Debug, Default)]
+pub struct DevDrawFiles {
+    ctl: Option<Rc<File>>,
+    verbs: Option<File>,
+}
+
+impl DevDrawFiles {
+    /// Hold `ctl`, the descriptor `/dev/draw/new` returned.
+    pub fn with_ctl(ctl: File) -> Self {
+        Self::shared(Rc::new(ctl))
+    }
+
+    pub(crate) fn shared(ctl: Rc<File>) -> Self {
+        Self { ctl: Some(ctl), verbs: None }
+    }
+}
 
 impl DrawFiles for DevDrawFiles {
     fn open_damage(&mut self, client_id: u32) -> io::Result<Box<dyn Read>> {
@@ -25,10 +43,23 @@ impl DrawFiles for DevDrawFiles {
     }
 
     fn write_ctl(&mut self, client_id: u32, bytes: &[u8]) -> io::Result<()> {
-        // The kernel refuses ctl verbs on an OREAD handle.
-        let mut ctl =
-            OpenOptions::new().read(true).write(true).open(format!("/dev/draw/{client_id}/ctl"))?;
-        ctl.write_all(bytes)
+        // r9's text verbs need the `ctl` node (opened once): a write on the `new` fd is draw data.
+        if self.verbs.is_none() {
+            let path = format!("/dev/draw/{client_id}/ctl");
+            self.verbs = Some(OpenOptions::new().read(true).write(true).open(path)?);
+        }
+        self.verbs.as_mut().expect("opened above").write_all(bytes)
+    }
+
+    fn read_ctl(&mut self, _client_id: u32) -> io::Result<DrawCtl> {
+        let mut ctl: &File = self
+            .ctl
+            .as_deref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no draw ctl descriptor"))?;
+        ctl.seek(SeekFrom::Start(0))?;
+        let mut record = [0u8; wire::CTL_LEN];
+        ctl.read_exact(&mut record)?;
+        wire::parse_new_ctl(&record).map_err(io::Error::other)
     }
 }
 

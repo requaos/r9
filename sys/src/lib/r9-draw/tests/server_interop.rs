@@ -77,6 +77,36 @@ fn landed_server_accepts_every_supported_r9_draw_packet() {
     assert!(!server.take_dirty().is_empty());
 }
 
+#[derive(Clone, Default)]
+struct Recording(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+impl r9_draw::display::DrawTransport for Recording {
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.0.borrow_mut().extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+#[test]
+fn opaque_mask_fill_paints_through_the_server_oracle() {
+    let recording = Recording::default();
+    let rect = Rectangle::from_coords(0, 0, 2, 2);
+    let mut display = r9_draw::display::Display::new(recording.clone(), rect, RGBA32);
+    let mut dst = display.alloc_image(rect, RGBA32, false, Color::BLACK).unwrap();
+    dst.fill_rect(rect, Color::RED).unwrap();
+    let dst_id = dst.id();
+    display.flush().unwrap();
+
+    let bytes = recording.0.borrow().clone();
+    let mut server = DevDrawServer::new();
+    server.apply_stream(&bytes).expect("one batched write");
+    assert_eq!(&server.image(dst_id).unwrap().pixels, &[0xFF, 0x00, 0x00, 0xFF].repeat(4));
+
+    let ctl = wire::parse_ctl(&server.ctl_record(4)).expect("ctl record");
+    assert_eq!((ctl.client_id, ctl.image_id, ctl.channel), (4, 0, RGBA32));
+    assert_eq!(ctl.rect, rect);
+}
+
 #[test]
 fn alloc_round_trips_through_the_server_oracle() {
     let mut server = DevDrawServer::new();
