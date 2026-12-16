@@ -12,6 +12,7 @@ description = "Harvey's sam and samterm ported to pure Rust"
 
 [dependencies]
 r9-draw = { path = "../../../lib/r9-draw" }
+r9-plumb = { path = "../r9-plumb" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("r9"))'] }

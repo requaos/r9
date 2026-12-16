@@ -275,9 +275,15 @@ mod live {
                     }
                 }
             });
-            // plumbstart: "edit" read for incoming messages, "send" for outgoing.
-            let plumb = OpenOptions::new().write(true).open("/mnt/plumb/send").ok();
-            if let Ok(mut edit) = File::open("/mnt/plumb/edit") {
+            // plumbstart: "send" for outgoing, "edit" for incoming; no plumber without both.
+            let mut plumb = r9_plumb::open("send", r9_plumb::OWRITE | r9_plumb::OCEXEC).ok();
+            let edit = plumb
+                .as_ref()
+                .and_then(|_| r9_plumb::open("edit", r9_plumb::OREAD | r9_plumb::OCEXEC).ok());
+            if edit.is_none() {
+                plumb = None;
+            }
+            if let Some(mut edit) = edit {
                 spawn("samterm-plumb", &tx, move |tx| {
                     let mut buf = vec![0u8; 16 * 1024];
                     while let Ok(n) = edit.read(&mut buf) {
