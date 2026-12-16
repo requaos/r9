@@ -132,7 +132,7 @@ pub fn paint<T: DrawTransport + 'static>(
     if rect.dx() != image.width as i32 || rect.dy() != image.height as i32 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "image and screen sizes differ"));
     }
-    display.screen.load_pixels(rect, &image.wire_bgra(), 4)?;
+    display.screen.load_rgba(rect, &image.wire_rgba())?;
     display.flush()
 }
 

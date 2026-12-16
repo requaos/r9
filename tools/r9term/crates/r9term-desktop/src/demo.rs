@@ -128,7 +128,8 @@ impl Demo {
         let mut packet = vec![0u8; 51];
         packet[0] = b'b';
         packet[1..5].copy_from_slice(&self.screen_id.to_le_bytes());
-        packet[10..14].copy_from_slice(&0u32.to_le_bytes());
+        // a8b8g8r8 stores R,G,B,A bytes, so the raster loads unchanged.
+        packet[10..14].copy_from_slice(&r9term_draw::devdraw_srv::ABGR32.to_le_bytes());
         packet[23..27].copy_from_slice(&(self.width as i32).to_le_bytes());
         packet[27..31].copy_from_slice(&(self.height as i32).to_le_bytes());
         packet[39..43].copy_from_slice(&(self.width as i32).to_le_bytes());

@@ -393,7 +393,7 @@ fn alloc_packet(id: u32, color: u32) -> Vec<u8> {
     let mut packet = vec![0u8; 51];
     packet[0] = b'b';
     packet[1..5].copy_from_slice(&id.to_le_bytes());
-    packet[10..14].copy_from_slice(&0x4444u32.to_le_bytes());
+    packet[10..14].copy_from_slice(&r9term_draw::devdraw_srv::RGBA32.to_le_bytes());
     for (i, v) in [0i32, 0, 16, 16, 0, 0, 16, 16].iter().enumerate() {
         packet[15 + 4 * i..19 + 4 * i].copy_from_slice(&v.to_le_bytes());
     }
@@ -408,13 +408,14 @@ fn load_packet(id: u32) -> Vec<u8> {
     packet[13..17].copy_from_slice(&16i32.to_le_bytes());
     packet[17..21].copy_from_slice(&16i32.to_le_bytes());
     for pixel in packet[21..].chunks_exact_mut(4) {
-        pixel.copy_from_slice(&[0x30, 0x20, 0x10, 0xFF]);
+        // r8g8b8a8 in Plan 9 memory order: A,B,G,R.
+        pixel.copy_from_slice(&[0xFF, 0x30, 0x20, 0x10]);
     }
     packet
 }
 
 fn draw_packet(dst: u32, src: u32) -> Vec<u8> {
-    let mut packet = vec![0u8; 37];
+    let mut packet = vec![0u8; 45];
     packet[0] = b'd';
     packet[1..5].copy_from_slice(&dst.to_le_bytes());
     packet[5..9].copy_from_slice(&src.to_le_bytes());

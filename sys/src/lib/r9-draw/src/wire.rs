@@ -2,7 +2,8 @@
 //! `/dev/draw/new` + `ctl` parser.
 //!
 //! The layouts for `'b'`, `'c'`, `'d'`, `'D'`, `'f'`, `'o'`, `'O'`, `'v'`
-//! and `'y'` follow Plan 9 `draw(3)` byte for byte.
+//! and `'y'` follow Plan 9 `draw(3)` byte for byte: `'d'` is the 45-byte
+//! two-point draw and `'D'` the 2-byte debug toggle.
 
 use std::fmt;
 
@@ -14,7 +15,7 @@ pub mod op {
     pub const ALLOC: u8 = b'b';
     pub const CLIP: u8 = b'c';
     pub const DRAW: u8 = b'd';
-    pub const DRAW_EXTENDED: u8 = b'D';
+    pub const DEBUG: u8 = b'D';
     pub const ELLIPSE: u8 = b'e';
     pub const ELLIPSE_FILLED: u8 = b'E';
     pub const FREE: u8 = b'f';
@@ -259,41 +260,24 @@ pub fn encode_clip(id: u32, replicated: bool, clipr: Rectangle) -> Vec<u8> {
     out
 }
 
-/// Encode `'d'` (37 bytes): compact draw with one origin.
-pub fn encode_draw(dst: u32, src: u32, mask: u32, r: Rectangle, p0: Point) -> Vec<u8> {
-    let mut out = Vec::with_capacity(37);
-    out.push(op::DRAW);
-    push_draw_header(&mut out, dst, src, mask, r, p0);
-    debug_assert_eq!(out.len(), 37);
-    out
-}
-
-/// Encode `'D'` (45 bytes): extended draw with independent source and mask
-/// origins.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_draw_extended(
-    dst: u32,
-    src: u32,
-    mask: u32,
-    r: Rectangle,
-    p0: Point,
-    p1: Point,
-) -> Vec<u8> {
+/// Encode `'d'` (45 bytes): `dstid[4] srcid[4] maskid[4] R[16] sp[8] mp[8]`.
+/// libdraw `draw()` passes the same point for `sp` and `mp`.
+pub fn encode_draw(dst: u32, src: u32, mask: u32, r: Rectangle, sp: Point, mp: Point) -> Vec<u8> {
     let mut out = Vec::with_capacity(45);
-    out.push(op::DRAW_EXTENDED);
-    push_draw_header(&mut out, dst, src, mask, r, p0);
-    out.extend_from_slice(&p1.x.to_le_bytes());
-    out.extend_from_slice(&p1.y.to_le_bytes());
+    out.push(op::DRAW);
+    out.extend_from_slice(&dst.to_le_bytes());
+    out.extend_from_slice(&src.to_le_bytes());
+    out.extend_from_slice(&mask.to_le_bytes());
+    push_rect(&mut out, r);
+    push_point(&mut out, sp);
+    push_point(&mut out, mp);
     debug_assert_eq!(out.len(), 45);
     out
 }
 
-fn push_draw_header(out: &mut Vec<u8>, dst: u32, src: u32, mask: u32, r: Rectangle, p0: Point) {
-    out.extend_from_slice(&dst.to_le_bytes());
-    out.extend_from_slice(&src.to_le_bytes());
-    out.extend_from_slice(&mask.to_le_bytes());
-    push_rect(out, r);
-    push_point(out, p0);
+/// Encode `'D'` (2 bytes): set the server's debug flag.
+pub const fn encode_debug(on: bool) -> [u8; 2] {
+    [op::DEBUG, on as u8]
 }
 
 /// Encode `'f'` (5 bytes).
@@ -539,6 +523,26 @@ mod tests {
         a
     }
 
+    // Harvey devdraw.c 1579 (`'d'`, fmt "LLLRPP"): m = 1+4+4+4+4*4+2*4+2*4.
+    fn harvey_draw(
+        dst: u32,
+        src: u32,
+        mask: u32,
+        r: [i32; 4],
+        p: [i32; 2],
+        q: [i32; 2],
+    ) -> Vec<u8> {
+        let mut a = vec![0u8; 45];
+        a[0] = b'd';
+        a[1..5].copy_from_slice(&dst.to_le_bytes());
+        a[5..9].copy_from_slice(&src.to_le_bytes());
+        a[9..13].copy_from_slice(&mask.to_le_bytes());
+        for (i, v) in r.iter().chain(p.iter()).chain(q.iter()).enumerate() {
+            a[13 + 4 * i..17 + 4 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        a
+    }
+
     #[test]
     fn alloc_matches_the_plan9_layout() {
         let p = encode_alloc(
@@ -552,9 +556,17 @@ mod tests {
         );
         assert_eq!(
             p,
-            harvey_alloc(10, 3, 0x4444, true, [1, 2, 30, 40], [-100, -200, 300, 400], 0xFF00_00FF)
+            harvey_alloc(
+                10,
+                3,
+                0x0818_2848,
+                true,
+                [1, 2, 30, 40],
+                [-100, -200, 300, 400],
+                0xFF00_00FF
+            )
         );
-        assert_eq!(u32::from_le_bytes(p[10..14].try_into().unwrap()), 0x4444);
+        assert_eq!(u32::from_le_bytes(p[10..14].try_into().unwrap()), 0x0818_2848);
         assert_eq!(p[14], 1);
         assert_eq!(i32::from_le_bytes(p[15..19].try_into().unwrap()), 1);
         assert_eq!(i32::from_le_bytes(p[31..35].try_into().unwrap()), -100);
@@ -582,25 +594,18 @@ mod tests {
         assert_eq!((c[0], c[5]), (b'c', 0));
         assert_eq!(i32::from_le_bytes(c[14..18].try_into().unwrap()), 3);
 
-        let d = encode_draw(0, 10, 11, Rectangle::from_coords(20, 30, 24, 34), Point::new(0, 0));
-        assert_eq!(d.len(), 37);
-        assert_eq!(d[0], b'd');
-        assert_eq!(u32::from_le_bytes(d[1..5].try_into().unwrap()), 0);
-        assert_eq!(u32::from_le_bytes(d[5..9].try_into().unwrap()), 10);
-        assert_eq!(u32::from_le_bytes(d[9..13].try_into().unwrap()), 11);
-        assert_eq!(i32::from_le_bytes(d[13..17].try_into().unwrap()), 20);
-        assert_eq!(i32::from_le_bytes(d[33..37].try_into().unwrap()), 0);
-
-        let de = encode_draw_extended(
-            1,
-            2,
-            3,
-            Rectangle::from_coords(0, 0, 1, 1),
-            Point::new(4, 5),
-            Point::new(6, 7),
+        let d = encode_draw(
+            0,
+            10,
+            11,
+            Rectangle::from_coords(20, 30, 24, 34),
+            Point::new(1, 2),
+            Point::new(3, 4),
         );
-        assert_eq!(de.len(), 45);
-        assert_eq!(i32::from_le_bytes(de[37..41].try_into().unwrap()), 6);
+        assert_eq!(d, harvey_draw(0, 10, 11, [20, 30, 24, 34], [1, 2], [3, 4]));
+        assert_eq!(d.len(), 45);
+        assert_eq!(encode_debug(true), [b'D', 1]);
+        assert_eq!(encode_debug(false), [b'D', 0]);
 
         assert_eq!(encode_free(42), vec![b'f', 42, 0, 0, 0]);
         assert_eq!(encode_porter_duff(PorterDuff::SoverD), [b'O', 11]);

@@ -21,7 +21,10 @@ pub mod scroll;
 pub mod subfont;
 pub mod wire;
 
-pub use color::{CMAP8, Channel, Color, GREY8, RGB24, RGBA32, XRGB32};
+pub use color::{
+    ABGR32, ARGB32, BGR24, CMAP8, Channel, Color, GREY1, GREY2, GREY4, GREY8, RGB15, RGB16, RGB24,
+    RGBA32, XBGR32, XRGB32,
+};
 pub use display::{Display, FsDrawTransport};
 pub use font::{Font, Fontchar, Glyph, Subfont};
 pub use frame::{FrBox, FrBoxKind, Frame, FrameColors};

@@ -34,7 +34,8 @@ fn simulated_client_emits_exact_rio_commands_and_pixel_upload() {
     let alloc = &draw[0].1;
     assert_eq!(alloc.len(), 51);
     assert_eq!(u32::from_le_bytes(alloc[1..5].try_into().unwrap()), 0x4000_0064);
-    assert_eq!(u32::from_le_bytes(alloc[10..14].try_into().unwrap()), 0x0000_4444);
+    // a8r8g8b8: wl_shm ARGB8888 rows (B,G,R,A bytes) load unswizzled.
+    assert_eq!(u32::from_le_bytes(alloc[10..14].try_into().unwrap()), 0x4808_1828);
     assert_eq!(i32::from_le_bytes(alloc[43..47].try_into().unwrap()), 0x3fff_ffff);
 
     let load = &draw[1].1;
@@ -52,7 +53,8 @@ fn simulated_client_emits_exact_rio_commands_and_pixel_upload() {
     assert_eq!(&load[21..], pixels.as_slice());
 
     let blit = &draw[2].1;
-    assert_eq!(blit.len(), 37);
+    assert_eq!(blit.len(), 45, "draw(3) d: dst src mask R sp mp");
+    assert_eq!(&blit[29..45], &[0u8; 16]);
     assert_eq!(
         [
             i32::from_le_bytes(blit[13..17].try_into().unwrap()),

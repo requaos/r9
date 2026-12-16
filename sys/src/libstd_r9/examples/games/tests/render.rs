@@ -50,8 +50,8 @@ fn opcodes(bytes: &[u8]) -> Vec<u8> {
         let len = match op {
             b'b' => 51,
             b'c' => 22,
-            b'd' => 37,
-            b'D' => 45,
+            b'd' => 45,
+            b'D' => 2,
             b'f' => 5,
             b'O' => 2,
             b'o' => 21,
@@ -173,4 +173,16 @@ fn a_mismatched_canvas_is_refused() {
     let mut display = Display::new(recording, Rectangle::from_coords(0, 0, 100, 100), RGBA32);
     let canvas = Canvas::new(50, 50);
     assert!(paint(&mut display, &canvas).is_err());
+}
+
+#[test]
+fn paint_ships_plan9_r8g8b8a8_bytes_so_blue_is_not_red() {
+    let mut canvas = Canvas::new(2, 1);
+    canvas.set(0, 0, Rgba { r: 0, g: 0, b: 255, a: 255 });
+    canvas.set(1, 0, Rgba { r: 30, g: 48, b: 68, a: 255 });
+    let bytes = paint_and_check(&canvas);
+    let y = bytes.iter().position(|&op| op == b'y').expect("y");
+    let load = &bytes[y..y + 21 + 8];
+    // r8g8b8a8 memory order is the little-endian word: A,B,G,R.
+    assert_eq!(&load[21..], &[255, 255, 0, 0, 255, 68, 48, 30]);
 }

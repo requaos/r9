@@ -2230,13 +2230,17 @@ fn encode_free_image(id: u32) -> Vec<u8> {
     out
 }
 
+/// Plan 9 `ARGB32` ("a8r8g8b8"): its little-endian word is wl_shm ARGB8888,
+/// so shm rows load as B,G,R,A without a swizzle.
+const CHAN_ARGB32: u32 = 0x4808_1828;
+
 fn encode_alloc_image(id: u32, width: u32, height: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(51);
     out.push(b'b');
     out.extend_from_slice(&id.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.push(0);
-    out.extend_from_slice(&0x0000_4444u32.to_le_bytes());
+    out.extend_from_slice(&CHAN_ARGB32.to_le_bytes());
     out.push(0);
     push_rect(&mut out, Rect::from_xywh(0, 0, to_i32(width), to_i32(height)));
     out.extend_from_slice(&(-CLIP_BIG).to_le_bytes());
@@ -2272,15 +2276,15 @@ fn encode_load_pixels(
     Ok(out)
 }
 
+/// draw(3) `d`: dst src mask R sp mp (45 bytes); mask 0, both points zero.
 fn encode_draw_image(dst: u32, src: u32, rect: Rect) -> Vec<u8> {
-    let mut out = Vec::with_capacity(37);
+    let mut out = Vec::with_capacity(45);
     out.push(b'd');
     out.extend_from_slice(&dst.to_le_bytes());
     out.extend_from_slice(&src.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     push_rect(&mut out, rect);
-    out.extend_from_slice(&0i32.to_le_bytes());
-    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&[0u8; 16]);
     out
 }
 

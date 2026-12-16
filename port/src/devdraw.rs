@@ -2,7 +2,7 @@
 //! `new`, `mouse` and `<id>/{ctl,data,colormap,refresh}`. Rio serves
 //! `/dev/winname` for named images. `new` allocates a client with its own
 //! `Framebuffer2D`, and `data` carries the Plan 9 binary opcode stream
-//! (`b c d f n N o O v y Y`, plus the 45-byte `D` draw form).
+//! (`b c d D f n N o O v y Y`).
 //!
 //! Every image carries `gpu_res_id: Option<u32>`.  When a `'d'` names two
 //! images that both have a host resource and a [`HostBlit`] hook is
@@ -11,10 +11,10 @@
 //! software `memdraw` compositor in this file.  `bind_gpu_resource`
 //! is the `/dev/wsys/<id>/wctl` / `ctl` binding seam.
 //!
-//! The opcode layouts are the `r9-draw` compact forms the terminal
-//! interpreter and `docs/r9-draw-and-frame.md` pin: 51-byte `'b'` and
-//! 37-byte `'d'`.  The classic 49-byte `'b'` and 45-byte `D` are also
-//! accepted as whole packets.
+//! Layouts follow draw(3): 51-byte `'b'`, 45-byte two-point `'d'` and the
+//! 2-byte `'D'` debug toggle.  The classic 49-byte `'b'` is also accepted.
+//! Channels are Plan 9 descriptors and `y`/`Y` pixels use Plan 9 memory
+//! order (see [`PixelFormat`]); stored pixels are `0xRRGGBBAA` words.
 
 #![forbid(unsafe_code)]
 #![allow(clippy::duplicated_attributes)]
@@ -147,38 +147,247 @@ impl Rect {
     }
 }
 
-/// The pixel format an image was allocated with.
+/// Plan 9 channel types (draw.h `CRed`..`CIgnore`).
+pub const CRED: u32 = 0;
+pub const CGREEN: u32 = 1;
+pub const CBLUE: u32 = 2;
+pub const CGREY: u32 = 3;
+pub const CALPHA: u32 = 4;
+pub const CMAP: u32 = 5;
+pub const CIGNORE: u32 = 6;
+const NCHAN: u32 = 7;
+const CHAN_NAMES: &[u8; 7] = b"rgbkamx";
+
+const fn dc(t: u32, n: u32) -> u32 {
+    ((t & 15) << 4) | (n & 15)
+}
+
+/// Plan 9 channel descriptors, `__DC(type, nbits)` packed as in draw.h.
+pub const CHAN_GREY1: u32 = dc(CGREY, 1);
+pub const CHAN_GREY2: u32 = dc(CGREY, 2);
+pub const CHAN_GREY4: u32 = dc(CGREY, 4);
+pub const CHAN_GREY8: u32 = dc(CGREY, 8);
+pub const CHAN_CMAP8: u32 = dc(CMAP, 8);
+pub const CHAN_RGB15: u32 =
+    dc(CIGNORE, 1) << 24 | dc(CRED, 5) << 16 | dc(CGREEN, 5) << 8 | dc(CBLUE, 5);
+pub const CHAN_RGB16: u32 = dc(CRED, 5) << 16 | dc(CGREEN, 6) << 8 | dc(CBLUE, 5);
+pub const CHAN_RGB24: u32 = dc(CRED, 8) << 16 | dc(CGREEN, 8) << 8 | dc(CBLUE, 8);
+pub const CHAN_BGR24: u32 = dc(CBLUE, 8) << 16 | dc(CGREEN, 8) << 8 | dc(CRED, 8);
+pub const CHAN_RGBA32: u32 =
+    dc(CRED, 8) << 24 | dc(CGREEN, 8) << 16 | dc(CBLUE, 8) << 8 | dc(CALPHA, 8);
+pub const CHAN_ARGB32: u32 =
+    dc(CALPHA, 8) << 24 | dc(CRED, 8) << 16 | dc(CGREEN, 8) << 8 | dc(CBLUE, 8);
+pub const CHAN_XRGB32: u32 =
+    dc(CIGNORE, 8) << 24 | dc(CRED, 8) << 16 | dc(CGREEN, 8) << 8 | dc(CBLUE, 8);
+pub const CHAN_ABGR32: u32 =
+    dc(CALPHA, 8) << 24 | dc(CBLUE, 8) << 16 | dc(CGREEN, 8) << 8 | dc(CRED, 8);
+pub const CHAN_XBGR32: u32 =
+    dc(CIGNORE, 8) << 24 | dc(CBLUE, 8) << 16 | dc(CGREEN, 8) << 8 | dc(CRED, 8);
+
+/// libdraw `chantodepth`: the bits per pixel, or `None` for a malformed descriptor.
+pub fn chan_depth(chan: u32) -> Option<u32> {
+    let mut depth = 0;
+    let mut c = chan;
+    while c != 0 {
+        let (t, n) = ((c >> 4) & 15, c & 15);
+        if t >= NCHAN || n == 0 || n > 8 {
+            return None;
+        }
+        depth += n;
+        c >>= 8;
+    }
+    let ok = depth != 0 && !(depth > 8 && depth % 8 != 0) && !(depth < 8 && 8 % depth != 0);
+    ok.then_some(depth)
+}
+
+/// libdraw `chantostr`: `"r8g8b8a8"` for RGBA32, most significant channel first.
+pub fn chan_to_str(chan: u32) -> Option<String> {
+    chan_depth(chan)?;
+    let mut out = String::new();
+    for shift in [24u32, 16, 8, 0] {
+        let c = (chan >> shift) & 0xFF;
+        if c != 0 {
+            out.push(CHAN_NAMES[((c >> 4) & 15) as usize] as char);
+            out.push((b'0' + (c & 15) as u8) as char);
+        }
+    }
+    Some(out)
+}
+
+/// libdraw `bytesperline`: the bytes one row of `r` occupies at `depth`.
+pub fn bytes_per_line(r: Rect, depth: u32) -> usize {
+    let d = i64::from(depth);
+    let (min, max) = (i64::from(r.min.x), i64::from(r.max.x));
+    let l = if min >= 0 {
+        (max * d + 7) / 8 - (min * d) / 8
+    } else {
+        (-min * d + 7) / 8 + (max * d + 7) / 8
+    };
+    l.max(0) as usize
+}
+
+/// RGB to Plan 9 grey (libmemdraw draw.c `RGB2K`).
+const fn rgb2k(r: u32, g: u32, b: u32) -> u32 {
+    (156763 * r + 307758 * g + 59769 * b) >> 19
+}
+
+/// A validated channel descriptor.  Pixels are packed most significant
+/// channel first into a `depth`-bit word stored little-endian, so
+/// `r8g8b8a8` is the byte sequence A,B,G,R; depths below 8 put the
+/// leftmost pixel in the high bits of each byte.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PixelFormat {
-    Rgba32,
-    Rgb24,
-    Grey8,
+pub struct PixelFormat {
+    chan: u32,
+    depth: u32,
 }
 
 impl PixelFormat {
-    pub const fn bytes_per_pixel(self) -> usize {
-        match self {
-            PixelFormat::Rgba32 => 4,
-            PixelFormat::Rgb24 => 3,
-            PixelFormat::Grey8 => 1,
+    pub const RGBA32: PixelFormat = PixelFormat { chan: CHAN_RGBA32, depth: 32 };
+
+    /// A `chantodepth`-valid descriptor that also names each channel type
+    /// at most once and has all of r, g, b or none.  That refuses only
+    /// degenerate forms, among them the retired r9 shorthands 0x4444
+    /// ("a4a4"), 0x0444 ("r4a4") and 0x0008 ("r8").
+    pub fn from_chan(chan: u32) -> Option<Self> {
+        let depth = chan_depth(chan)?;
+        let mut seen = 0u32;
+        for shift in [24u32, 16, 8, 0] {
+            let c = (chan >> shift) & 0xFF;
+            if c != 0 {
+                let bit = 1 << ((c >> 4) & 15);
+                if seen & bit != 0 {
+                    return None;
+                }
+                seen |= bit;
+            }
         }
+        let rgb = seen & 0b111;
+        (rgb == 0 || rgb == 0b111).then_some(Self { chan, depth })
+    }
+
+    pub const fn chan(self) -> u32 {
+        self.chan
+    }
+
+    pub const fn depth(self) -> u32 {
+        self.depth
+    }
+
+    fn has(self, t: u32) -> bool {
+        [24u32, 16, 8, 0].iter().any(|&s| {
+            let c = (self.chan >> s) & 0xFF;
+            c != 0 && (c >> 4) & 15 == t
+        })
+    }
+
+    /// libmemdraw `imgtorgba`: a packed pixel to `0xRRGGBBAA`.
+    fn decode(self, val: u32, cmap: &[u8]) -> u32 {
+        let (mut r, mut g, mut b, mut a) = (0xAAu32, 0xAAu32, 0xAAu32, 0xFFu32);
+        let mut val = val;
+        let mut c = self.chan;
+        while c != 0 {
+            let mut nb = c & 15;
+            let ov = val & ((1u32 << nb) - 1);
+            let mut v = ov;
+            val >>= nb;
+            while nb < 8 {
+                v |= v << nb;
+                nb *= 2;
+            }
+            v >>= nb - 8;
+            match (c >> 4) & 15 {
+                CRED => r = v,
+                CGREEN => g = v,
+                CBLUE => b = v,
+                CALPHA => a = v,
+                CGREY => (r, g, b) = (v, v, v),
+                CMAP => {
+                    let at = 3 * ov as usize;
+                    if let Some(rgb) = cmap.get(at..at + 3) {
+                        (r, g, b) = (rgb[0].into(), rgb[1].into(), rgb[2].into());
+                    }
+                }
+                _ => {}
+            }
+            c >>= 8;
+        }
+        (r << 24) | (g << 16) | (b << 8) | a
+    }
+
+    /// libmemdraw `rgbatoimg`: `0xRRGGBBAA` to a packed pixel.
+    fn encode(self, rgba: u32, cmap: &[u8]) -> u32 {
+        let (r, g, b, a) = (rgba >> 24, (rgba >> 16) & 0xFF, (rgba >> 8) & 0xFF, rgba & 0xFF);
+        let mut v = 0u32;
+        let mut d = 0u32;
+        let mut c = self.chan;
+        while c != 0 {
+            let nb = c & 15;
+            let comp = match (c >> 4) & 15 {
+                CRED => r,
+                CGREEN => g,
+                CBLUE => b,
+                CALPHA => a,
+                CGREY => rgb2k(r, g, b),
+                CMAP => nearest_cmap(cmap, r, g, b),
+                _ => 0,
+            };
+            v |= (comp >> (8 - nb)) << d;
+            d += nb;
+            c >>= 8;
+        }
+        v
+    }
+
+    /// Round-trip a color through this format, as storage would.
+    fn normalize(self, rgba: u32, cmap: &[u8]) -> u32 {
+        self.decode(self.encode(rgba, cmap), cmap)
+    }
+
+    /// Mask coverage: the alpha channel, else the grey value (draw(2)).
+    fn coverage(self, pixel: u32) -> u8 {
+        if self.has(CALPHA) {
+            (pixel & 0xFF) as u8
+        } else {
+            rgb2k(pixel >> 24, (pixel >> 16) & 0xFF, (pixel >> 8) & 0xFF) as u8
+        }
+    }
+
+    /// The bytes of a `y` payload covering `r`.
+    fn data_len(self, r: Rect) -> Option<usize> {
+        bytes_per_line(r, self.depth).checked_mul(r.height_usize())
+    }
+
+    /// The packed pixel at column `x` of one `y` payload row of `r`.
+    fn read_wire(self, row: &[u8], r: Rect, x: i32) -> u32 {
+        let d = i64::from(self.depth);
+        if d >= 8 {
+            let bpp = (d / 8) as usize;
+            let at = (i64::from(x) - i64::from(r.min.x)) as usize * bpp;
+            let mut word = [0u8; 4];
+            word[..bpp].copy_from_slice(&row[at..at + bpp]);
+            return u32::from_le_bytes(word);
+        }
+        let bit = i64::from(x) * d - (i64::from(r.min.x) * d).div_euclid(8) * 8;
+        let byte = row[(bit / 8) as usize];
+        let shift = 8 - d - bit % 8;
+        (u32::from(byte) >> shift) & ((1u32 << d) - 1)
     }
 }
 
-/// The `r9-draw` channel shorthand and Plan 9's canonical descriptors.
-pub const CHAN_RGBA32: u32 = 0x4444;
-pub const CHAN_RGB24: u32 = 0x0444;
-pub const CHAN_GREY8: u32 = 0x0008;
-pub const CHAN_PLAN9_RGBA32: u32 = 0x0818_2848;
-pub const CHAN_PLAN9_RGB24: u32 = 0x0818_2838;
+fn nearest_cmap(cmap: &[u8], r: u32, g: u32, b: u32) -> u32 {
+    let mut best = (u32::MAX, 0u32);
+    for (i, rgb) in cmap.chunks_exact(3).take(256).enumerate() {
+        let dist = |c: u8, v: u32| (i64::from(c) - i64::from(v)).unsigned_abs() as u32;
+        let e = dist(rgb[0], r).pow(2) + dist(rgb[1], g).pow(2) + dist(rgb[2], b).pow(2);
+        if e < best.0 {
+            best = (e, i as u32);
+        }
+    }
+    best.1
+}
 
 pub fn format_from_chan(chan: u32) -> Option<PixelFormat> {
-    match chan {
-        CHAN_RGBA32 | CHAN_PLAN9_RGBA32 => Some(PixelFormat::Rgba32),
-        CHAN_RGB24 | CHAN_PLAN9_RGB24 => Some(PixelFormat::Rgb24),
-        CHAN_GREY8 => Some(PixelFormat::Grey8),
-        _ => None,
-    }
+    PixelFormat::from_chan(chan)
 }
 
 /// A pure-safe 32-bit RGBA software framebuffer.  Pixels are
@@ -415,7 +624,7 @@ impl DrawClient {
                 repl: false,
                 origin: Point::new(0, 0),
                 chan: CHAN_RGBA32,
-                format: PixelFormat::Rgba32,
+                format: PixelFormat::RGBA32,
                 gpu_res_id: scanout_res,
             },
             images: BTreeMap::new(),
@@ -595,7 +804,7 @@ impl DrawClient {
         } else {
             spec.clipr.intersect(spec.rect).unwrap_or_default()
         };
-        let color = normalize_color(spec.color, format);
+        let color = format.normalize(spec.color, &self.colormap);
         let len = width * height;
         self.images.insert(
             spec.id,
@@ -1139,7 +1348,9 @@ impl DrawDevice {
                 }
                 Ok(())
             }
-            b'd' | b'D' => self.draw_packet(client_id, packet),
+            b'd' => self.draw_packet(client_id, packet),
+            // `D val[1]` toggles server debugging, which this core does not print.
+            b'D' => require_len(packet, 2),
             b'f' => {
                 require_len(packet, 5)?;
                 let id = read_u32(packet, 1)?;
@@ -1372,17 +1583,15 @@ impl DrawDevice {
         {
             return Err(DrawError::BadRect.message());
         }
-        let bpp = meta.format.bytes_per_pixel();
-        let need = r
-            .width_usize()
-            .checked_mul(r.height_usize())
-            .and_then(|px| px.checked_mul(bpp))
+        let need = meta
+            .format
+            .data_len(r)
             .and_then(|bytes| 21usize.checked_add(bytes))
             .ok_or(DrawError::BadRect.message())?;
         if packet.len() != need {
             return Err(DrawError::Truncated.message());
         }
-        self.store_wire_pixels(client_id, id, r, &packet[21..], meta.format, bpp)?;
+        self.store_wire_pixels(client_id, id, r, &packet[21..], meta.format)?;
         Ok(())
     }
 
@@ -1393,10 +1602,9 @@ impl DrawDevice {
         r: Rect,
         wire: &[u8],
         format: PixelFormat,
-        bpp: usize,
     ) -> Result<()> {
         let client = self.client_mut_or(client_id)?;
-        if id == 0 && format == PixelFormat::Rgba32 && r.min.x >= 0 && r.min.y >= 0 {
+        if id == 0 && format == PixelFormat::RGBA32 && r.min.x >= 0 && r.min.y >= 0 {
             let fb = Arc::make_mut(&mut client.fb);
             let fw = fb.width as usize;
             let fh = fb.height as usize;
@@ -1412,20 +1620,21 @@ impl DrawDevice {
                 let dst = &mut fb.pixels[dst_row..dst_row + copy_w];
                 let src = &wire[src_row..src_row + copy_w * 4];
                 for (slot, chunk) in dst.iter_mut().zip(src.chunks_exact(4)) {
-                    *slot = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    *slot = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 }
             }
             client.push_dirty(r);
             return Ok(());
         }
-        let mut off = 0;
-        for y in r.min.y..r.max.y {
+        let bpl = bytes_per_line(r, format.depth());
+        let cmap = core::mem::take(&mut client.colormap);
+        for (row, y) in wire.chunks_exact(bpl.max(1)).zip(r.min.y..r.max.y) {
             for x in r.min.x..r.max.x {
-                let pixel = wire_to_rgba(&wire[off..off + bpp], format);
-                off += bpp;
+                let pixel = format.decode(format.read_wire(row, r, x), &cmap);
                 client.set_pixel(id, x, y, pixel);
             }
         }
+        client.colormap = cmap;
         client.push_dirty(r);
         self.mirror_named_pixels(client_id, id, r);
         Ok(())
@@ -1513,25 +1722,22 @@ impl DrawDevice {
         {
             return Err(DrawError::BadRect.message());
         }
-        let bpp = meta.format.bytes_per_pixel();
-        let bpl = r.width_usize().checked_mul(bpp).ok_or(DrawError::BadRect.message())?;
-        let out_len = bpl.checked_mul(r.height_usize()).ok_or(DrawError::BadRect.message())?;
+        let bpl = bytes_per_line(r, meta.format.depth());
+        let out_len = meta.format.data_len(r).ok_or(DrawError::BadRect.message())?;
         let decoded = decode_compressed(&packet[21..], out_len, bpl)?;
-        self.store_wire_pixels(client_id, id, r, &decoded, meta.format, bpp)?;
+        self.store_wire_pixels(client_id, id, r, &decoded, meta.format)?;
         Ok(())
     }
 
+    /// `d dstid[4] srcid[4] maskid[4] R[16] P[8] P[8]`: draw(3)'s 45-byte draw.
     fn draw_packet(&mut self, client_id: u32, packet: &[u8]) -> Result<()> {
-        let extended = packet[0] == b'D' || packet.len() == 45;
-        let expected = if extended { 45 } else { 37 };
-        require_len(packet, expected)?;
+        require_len(packet, 45)?;
         let dst_id = read_u32(packet, 1)?;
         let src_id = read_u32(packet, 5)?;
         let mask_id = read_u32(packet, 9)?;
         let r = read_rect(packet, 13)?;
         let p0 = Point::new(read_i32(packet, 29)?, read_i32(packet, 33)?);
-        let p1 =
-            if extended { Point::new(read_i32(packet, 37)?, read_i32(packet, 41)?) } else { p0 };
+        let p1 = Point::new(read_i32(packet, 37)?, read_i32(packet, 41)?);
         let Some(dst) = self.clients.get(&client_id).and_then(|c| c.meta(dst_id)) else {
             return Err(DrawError::BadImage(dst_id).message());
         };
@@ -1647,7 +1853,7 @@ impl DrawDevice {
                         index += 1;
                         continue;
                     };
-                    coverage_of(mask_pixel, mask.as_ref().map_or(PixelFormat::Rgba32, |m| m.format))
+                    mask.as_ref().map_or(255, |m| m.format.coverage(mask_pixel))
                 } else {
                     255
                 };
@@ -1771,8 +1977,8 @@ fn packet_len(client: &DrawClient, pending: &[u8]) -> Result<Option<usize>> {
             }
         }
         b'c' => 22,
-        b'd' => 37,
-        b'D' => 45,
+        b'd' => 45,
+        b'D' => 2,
         b'f' => 5,
         b'o' => 21,
         b'O' => 2,
@@ -1806,9 +2012,8 @@ fn packet_len(client: &DrawClient, pending: &[u8]) -> Result<Option<usize>> {
             {
                 return Err(DrawError::BadRect.message());
             }
-            r.width_usize()
-                .checked_mul(r.height_usize())
-                .and_then(|px| px.checked_mul(meta.format.bytes_per_pixel()))
+            meta.format
+                .data_len(r)
                 .and_then(|bytes| 21usize.checked_add(bytes))
                 .ok_or(DrawError::BadRect.message())?
         }
@@ -1829,11 +2034,8 @@ fn packet_len(client: &DrawClient, pending: &[u8]) -> Result<Option<usize>> {
             {
                 return Err(DrawError::BadRect.message());
             }
-            let bpl = r
-                .width_usize()
-                .checked_mul(meta.format.bytes_per_pixel())
-                .ok_or(DrawError::BadRect.message())?;
-            let out_len = bpl.checked_mul(r.height_usize()).ok_or(DrawError::BadRect.message())?;
+            let bpl = bytes_per_line(r, meta.format.depth());
+            let out_len = meta.format.data_len(r).ok_or(DrawError::BadRect.message())?;
             match compressed_consumed(&pending[21..], out_len, bpl) {
                 Some(used) => 21usize.checked_add(used).ok_or(DrawError::BadRect.message())?,
                 None => return Ok(None),
@@ -1851,46 +2053,6 @@ fn push_i32(buf: &mut Vec<u8>, value: i32) {
 // ---------------------------------------------------------------------------
 // Pixel conversion and software memdraw
 // ---------------------------------------------------------------------------
-
-fn normalize_color(color: u32, format: PixelFormat) -> u32 {
-    match format {
-        PixelFormat::Rgba32 => color,
-        PixelFormat::Rgb24 => color | 0xFF,
-        PixelFormat::Grey8 => {
-            let r = (color >> 24) & 0xFF;
-            let g = (color >> 16) & 0xFF;
-            let b = (color >> 8) & 0xFF;
-            let lum = (r * 77 + g * 150 + b * 29) / 256;
-            (lum << 24) | (lum << 16) | (lum << 8) | 0xFF
-        }
-    }
-}
-
-fn wire_to_rgba(bytes: &[u8], format: PixelFormat) -> u32 {
-    match format {
-        PixelFormat::Rgba32 => {
-            (bytes[0] as u32) << 24
-                | (bytes[1] as u32) << 16
-                | (bytes[2] as u32) << 8
-                | bytes[3] as u32
-        }
-        PixelFormat::Rgb24 => {
-            (bytes[0] as u32) << 24 | (bytes[1] as u32) << 16 | (bytes[2] as u32) << 8 | 0xFF
-        }
-        PixelFormat::Grey8 => {
-            let lum = bytes[0] as u32;
-            (lum << 24) | (lum << 16) | (lum << 8) | 0xFF
-        }
-    }
-}
-
-fn coverage_of(pixel: u32, format: PixelFormat) -> u8 {
-    match format {
-        PixelFormat::Rgba32 => (pixel & 0xFF) as u8,
-        PixelFormat::Grey8 => ((pixel >> 24) & 0xFF) as u8,
-        PixelFormat::Rgb24 => 255,
-    }
-}
 
 fn blend(src: u32, dst: u32, coverage: u8) -> u32 {
     let sa = ((src & 0xFF) * coverage as u32 + 127) / 255;
@@ -2048,16 +2210,17 @@ fn ctl_field(record: &mut Vec<u8>, text: impl Into<String>) {
 }
 
 fn draw_ctl(client: &DrawClient) -> Vec<u8> {
-    let (img_id, repl, rect, clipr) = client
+    let screen = &client.screen;
+    let (img_id, chan, repl, rect, clipr) = client
         .last_named_id
         .and_then(|id| client.images.get(&id))
-        .map_or((0, client.screen.repl, client.screen.rect, client.screen.clipr), |img| {
-            (img.id, img.repl, img.rect, img.clipr)
+        .map_or((0, screen.chan, screen.repl, screen.rect, screen.clipr), |img| {
+            (img.id, img.chan, img.repl, img.rect, img.clipr)
         });
     let mut record = Vec::with_capacity(144);
     ctl_field(&mut record, client.id.to_string());
     ctl_field(&mut record, img_id.to_string());
-    ctl_field(&mut record, "4444");
+    ctl_field(&mut record, chan_to_str(chan).unwrap_or_default());
     ctl_field(&mut record, if repl { "1" } else { "0" });
     for value in [
         rect.min.x,
@@ -2590,7 +2753,7 @@ pub fn boot_check() -> Result<()> {
         alloc[47..51].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
         device.write(&mut data, &alloc, 0)?;
         // `d`: image 1 onto the screen (id 0), no mask, 64x64 at (0,0).
-        let mut draw = alloc::vec![0u8; 37];
+        let mut draw = alloc::vec![0u8; 45];
         draw[0] = b'd';
         draw[1..5].copy_from_slice(&0u32.to_le_bytes());
         draw[5..9].copy_from_slice(&1u32.to_le_bytes());
@@ -2868,7 +3031,7 @@ mod resize_tests {
         assert_eq!(device.read(&mut opened, &mut record, u64::MAX).expect("read ctl"), 144);
         assert_eq!(opened.offset, 144);
         assert_eq!(record.chunks_exact(12).count(), 12);
-        assert!(record.chunks_exact(12).any(|field| field == b"       4444 "));
+        assert!(record.chunks_exact(12).any(|field| field == b"   r8g8b8a8 "));
         assert!(record.chunks_exact(12).any(|field| field == b"       1024 "));
         assert!(record.chunks_exact(12).any(|field| field == b"        768 "));
         device.write(&mut opened, b"v", 0).expect("flush through new");
@@ -2993,7 +3156,7 @@ mod composite_tests {
         p.extend_from_slice(&id.to_le_bytes());
         p.extend_from_slice(&rect_bytes(r));
         for _ in 0..(r.dx() * r.dy()) {
-            p.extend_from_slice(&color.to_be_bytes());
+            p.extend_from_slice(&color.to_le_bytes());
         }
         p
     }
@@ -3004,8 +3167,10 @@ mod composite_tests {
         p.extend_from_slice(&src.to_le_bytes());
         p.extend_from_slice(&0u32.to_le_bytes());
         p.extend_from_slice(&rect_bytes(r));
-        p.extend_from_slice(&r.min.x.to_le_bytes());
-        p.extend_from_slice(&r.min.y.to_le_bytes());
+        for _ in 0..2 {
+            p.extend_from_slice(&r.min.x.to_le_bytes());
+            p.extend_from_slice(&r.min.y.to_le_bytes());
+        }
         p
     }
 
@@ -3107,7 +3272,8 @@ mod composite_tests {
         let mut compressed = alloc::vec![b'Y'];
         compressed.extend_from_slice(&5u32.to_le_bytes());
         compressed.extend_from_slice(&rect_bytes(big_y));
-        compressed.extend_from_slice(&[0x83, 0x00, 0xFF, 0x00, 0xFF]);
+        // A,B,G,R: Plan 9 r8g8b8a8 memory order for opaque green.
+        compressed.extend_from_slice(&[0x83, 0xFF, 0x00, 0xFF, 0x00]);
         f.dev.write(&mut f.child_data, &compressed, 0).expect("Y");
         let src = alloc(2, Rect::from_coords(0, 0, 1, 1), true, RED);
         f.dev.write(&mut f.child_data, &src, 0).expect("src");
@@ -3343,5 +3509,196 @@ mod composite_tests {
         let mut buf = [0u8; 32];
         assert_eq!(f.dev.read(&mut damage, &mut buf, 0).expect("read"), 16);
         assert_eq!(hex(&buf[..16]), "0a000000140000001e00000028000000");
+    }
+}
+
+#[cfg(test)]
+mod chan_tests {
+    use super::*;
+
+    const RED: u32 = 0xFF00_00FF;
+    const BLUE: u32 = 0x0000_FFFF;
+
+    fn client(dev: &mut DrawDevice) -> (u32, Chan) {
+        let root = dev.attach();
+        let new = dev.walk(&root, b"new").expect("walk new");
+        let opened = dev.open(&new, ORDWR).expect("open new");
+        (qid_client(opened.qid.path), opened)
+    }
+
+    fn alloc(id: u32, chan: u32, rect: Rect, repl: bool, color: u32) -> Vec<u8> {
+        let mut p = alloc::vec![0u8; 51];
+        p[0] = b'b';
+        p[1..5].copy_from_slice(&id.to_le_bytes());
+        p[10..14].copy_from_slice(&chan.to_le_bytes());
+        p[14] = u8::from(repl);
+        p[15..31].copy_from_slice(&rect_bytes(rect));
+        p[31..47].copy_from_slice(&rect_bytes(rect));
+        p[47..51].copy_from_slice(&color.to_le_bytes());
+        p
+    }
+
+    fn load(id: u32, r: Rect, data: &[u8]) -> Vec<u8> {
+        let mut p = alloc::vec![b'y'];
+        p.extend_from_slice(&id.to_le_bytes());
+        p.extend_from_slice(&rect_bytes(r));
+        p.extend_from_slice(data);
+        p
+    }
+
+    /// Harvey devdraw.c 1579: `d` dstid srcid maskid R[16] sp[8] mp[8].
+    fn draw(dst: u32, src: u32, mask: u32, r: Rect, sp: Point, mp: Point) -> Vec<u8> {
+        let mut p = alloc::vec![b'd'];
+        for v in [dst, src, mask] {
+            p.extend_from_slice(&v.to_le_bytes());
+        }
+        p.extend_from_slice(&rect_bytes(r));
+        for v in [sp.x, sp.y, mp.x, mp.y] {
+            p.extend_from_slice(&v.to_le_bytes());
+        }
+        p
+    }
+
+    #[test]
+    fn channel_codes_match_draw_h() {
+        let table = [
+            (CHAN_GREY1, 0x31, "k1", 1),
+            (CHAN_GREY2, 0x32, "k2", 2),
+            (CHAN_GREY4, 0x34, "k4", 4),
+            (CHAN_GREY8, 0x38, "k8", 8),
+            (CHAN_CMAP8, 0x58, "m8", 8),
+            (CHAN_RGB15, 0x6105_1525, "x1r5g5b5", 16),
+            (CHAN_RGB16, 0x0005_1625, "r5g6b5", 16),
+            (CHAN_RGB24, 0x0008_1828, "r8g8b8", 24),
+            (CHAN_BGR24, 0x0028_1808, "b8g8r8", 24),
+            (CHAN_RGBA32, 0x0818_2848, "r8g8b8a8", 32),
+            (CHAN_ARGB32, 0x4808_1828, "a8r8g8b8", 32),
+            (CHAN_XRGB32, 0x6808_1828, "x8r8g8b8", 32),
+            (CHAN_ABGR32, 0x4828_1808, "a8b8g8r8", 32),
+            (CHAN_XBGR32, 0x6828_1808, "x8b8g8r8", 32),
+        ];
+        for (chan, value, name, depth) in table {
+            assert_eq!(chan, value, "{name}");
+            assert_eq!(chan_to_str(chan).as_deref(), Some(name));
+            assert_eq!(chan_depth(chan), Some(depth), "{name}");
+        }
+        // The retired r9 shorthands, k3 and a bad channel type are refused.
+        for bad in [0, 0x4444, 0x0444, 0x0008, 0x33, 0x78] {
+            assert!(format_from_chan(bad).is_none(), "{bad:#x}");
+        }
+    }
+
+    #[test]
+    fn ctl_reports_the_screen_chan_string() {
+        let mut dev = DrawDevice::with_screen(8, 8);
+        let (_, mut new) = client(&mut dev);
+        let mut record = [0u8; 144];
+        assert_eq!(dev.read(&mut new, &mut record, 0).expect("ctl"), 144);
+        assert_eq!(&record[24..36], b"   r8g8b8a8 ");
+    }
+
+    #[test]
+    fn plan9_memory_order_keeps_red_red_and_blue_blue() {
+        let mut dev = DrawDevice::with_screen(8, 8);
+        let (id, mut new) = client(&mut dev);
+        let one = Rect::from_coords(0, 0, 1, 1);
+        let two = Rect::from_coords(0, 0, 2, 1);
+        let cases: [(u32, &[u8]); 7] = [
+            (CHAN_RGBA32, &[0xFF, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x00, 0x00]),
+            (CHAN_ABGR32, &[0xFF, 0x00, 0x00, 0xFF, 0x00, 0x00, 0xFF, 0xFF]),
+            (CHAN_ARGB32, &[0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0xFF]),
+            (CHAN_XRGB32, &[0x00, 0x00, 0xFF, 0x12, 0xFF, 0x00, 0x00, 0x34]),
+            (CHAN_XBGR32, &[0xFF, 0x00, 0x00, 0x12, 0x00, 0x00, 0xFF, 0x34]),
+            (CHAN_RGB24, &[0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00]),
+            (CHAN_BGR24, &[0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF]),
+        ];
+        for (n, (chan, bytes)) in cases.iter().enumerate() {
+            let img = 10 + n as u32;
+            dev.write(&mut new, &alloc(img, *chan, two, false, 0), 0).expect("alloc");
+            dev.write(&mut new, &load(img, two, bytes), 0).expect("load");
+            let c = dev.client(id).expect("client");
+            assert_eq!(c.pixel(img, 0, 0), Some(RED), "{:?} red", chan_to_str(*chan));
+            assert_eq!(c.pixel(img, 1, 0), Some(BLUE), "{:?} blue", chan_to_str(*chan));
+        }
+        // The screen fast path decodes the same A,B,G,R order.
+        dev.write(&mut new, &load(0, one, &[0xFF, 0x00, 0x00, 0xFF]), 0).expect("screen");
+        assert_eq!(dev.client(id).expect("client").pixel(0, 0, 0), Some(RED));
+    }
+
+    #[test]
+    fn sub_byte_grey_cmap_and_rgb16_decode() {
+        let mut dev = DrawDevice::with_screen(8, 8);
+        let (id, mut new) = client(&mut dev);
+        let r = Rect::from_coords(0, 0, 8, 1);
+        dev.write(&mut new, &alloc(1, CHAN_GREY1, r, false, 0), 0).expect("k1");
+        dev.write(&mut new, &load(1, r, &[0b1010_0000]), 0).expect("load k1");
+        let c = dev.client(id).expect("client");
+        assert_eq!(c.pixel(1, 0, 0), Some(0xFFFF_FFFF));
+        assert_eq!(c.pixel(1, 1, 0), Some(0x0000_00FF));
+        assert_eq!(c.pixel(1, 2, 0), Some(0xFFFF_FFFF));
+        // An unaligned k2 rectangle starts mid-byte: x=3 is bits 1..0 of byte 0.
+        let r2 = Rect::from_coords(3, 0, 5, 1);
+        dev.write(&mut new, &alloc(2, CHAN_GREY2, Rect::from_coords(0, 0, 8, 1), false, 0), 0)
+            .expect("k2");
+        assert_eq!(bytes_per_line(r2, 2), 2);
+        dev.write(&mut new, &load(2, r2, &[0b0000_0011, 0b0100_0000]), 0).expect("load k2");
+        let c = dev.client(id).expect("client");
+        assert_eq!(c.pixel(2, 3, 0), Some(0xFFFF_FFFF));
+        assert_eq!(c.pixel(2, 4, 0), Some(0x5555_55FF));
+        let one = Rect::from_coords(0, 0, 1, 1);
+        dev.write(&mut new, &alloc(3, CHAN_CMAP8, one, false, 0), 0).expect("m8");
+        dev.write(&mut new, &load(3, one, &[0x40]), 0).expect("load m8");
+        assert_eq!(dev.client(id).expect("client").pixel(3, 0, 0), Some(0x4040_40FF));
+        dev.write(&mut new, &alloc(4, CHAN_RGB16, one, false, 0), 0).expect("r5g6b5");
+        dev.write(&mut new, &load(4, one, &0xF800u16.to_le_bytes()), 0).expect("load r5g6b5");
+        assert_eq!(dev.client(id).expect("client").pixel(4, 0, 0), Some(RED));
+    }
+
+    #[test]
+    fn alloc_color_is_stored_through_the_channel() {
+        let mut dev = DrawDevice::with_screen(8, 8);
+        let (id, mut new) = client(&mut dev);
+        let one = Rect::from_coords(0, 0, 1, 1);
+        dev.write(&mut new, &alloc(1, CHAN_XRGB32, one, false, 0x1122_3344), 0).expect("x");
+        dev.write(&mut new, &alloc(2, CHAN_GREY8, one, false, 0xFFFF_FFFF), 0).expect("k8");
+        dev.write(&mut new, &alloc(3, CHAN_GREY1, one, false, 0x0000_00FF), 0).expect("k1");
+        let c = dev.client(id).expect("client");
+        assert_eq!(c.pixel(1, 0, 0), Some(0x1122_33FF));
+        assert_eq!(c.pixel(2, 0, 0), Some(0xFFFF_FFFF));
+        assert_eq!(c.pixel(3, 0, 0), Some(0x0000_00FF));
+    }
+
+    #[test]
+    fn two_point_draw_samples_the_mask_at_mp_and_d_upper_is_two_bytes() {
+        let mut dev = DrawDevice::with_screen(8, 8);
+        let (id, mut new) = client(&mut dev);
+        let row = Rect::from_coords(0, 0, 4, 1);
+        dev.write(&mut new, &alloc(1, CHAN_RGBA32, row, false, BLUE), 0).expect("dst");
+        dev.write(&mut new, &alloc(2, CHAN_RGBA32, row, false, RED), 0).expect("src");
+        dev.write(&mut new, &alloc(3, CHAN_GREY8, row, false, 0), 0).expect("mask");
+        // The mask is opaque only at x=2..4.
+        dev.write(&mut new, &load(3, row, &[0, 0, 0xFF, 0xFF]), 0).expect("mask load");
+        let left = Rect::from_coords(0, 0, 2, 1);
+        let mut stream = draw(1, 2, 3, left, Point::new(0, 0), Point::new(2, 0));
+        assert_eq!(stream.len(), 45);
+        stream.extend_from_slice(&[b'D', 1]);
+        stream.push(b'v');
+        dev.write(&mut new, &stream, 0).expect("d D v");
+        let c = dev.client(id).expect("client");
+        assert_eq!(c.pixel(1, 0, 0), Some(RED), "mask read at mp, not sp");
+        assert_eq!(c.pixel(1, 1, 0), Some(RED));
+        assert_eq!(c.pixel(1, 2, 0), Some(BLUE));
+        assert!(c.pending.is_empty());
+        let short = draw(1, 2, 3, row, Point::new(0, 0), Point::new(0, 0));
+        dev.write(&mut new, &short[..37], 0).expect("buffered");
+        assert_eq!(dev.client(id).expect("client").pending.len(), 37, "37 bytes is a short d");
+    }
+
+    #[test]
+    fn mask_without_alpha_uses_grey_value() {
+        let rgb = PixelFormat::from_chan(CHAN_RGB24).expect("rgb24");
+        assert_eq!(rgb.coverage(0xFFFF_FFFF), 255);
+        assert_eq!(rgb.coverage(0x0000_00FF), 0);
+        assert_eq!(PixelFormat::RGBA32.coverage(0xFFFF_FF80), 0x80);
     }
 }

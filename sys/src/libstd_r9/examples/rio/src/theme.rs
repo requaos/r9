@@ -164,12 +164,12 @@ pub const fn to_draw_color(c: Rgba) -> Color {
     Color(c.to_rrggbbaa())
 }
 
-/// Native `upload_rect` / devdraw RGBA32 wire bytes.
+/// Straight R,G,B,A bytes, the raster `upload_rect` and `Image::load_rgba` take.
 pub const fn upload_rgba(c: Rgba) -> [u8; 4] {
     [c.r, c.g, c.b, c.a]
 }
 
-/// `guitools::canvas::paint` (`Image::wire_bgra`) wire bytes.
+/// B,G,R,A bytes (`guitools::pixel::Image::wire_bgra`, Plan 9 `a8r8g8b8` order).
 pub const fn paint_bgra(c: Rgba) -> [u8; 4] {
     [c.b, c.g, c.r, c.a]
 }

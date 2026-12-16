@@ -664,7 +664,7 @@ fn draw_attaches_walks_opens_reads_and_closes_through_namec() {
     let mut buf = [0u8; 144];
     let n = namec::pread(&mut opened, &mut buf, u64::MAX).expect("read new");
     assert_eq!(n, 144);
-    assert_eq!(&buf[24..36], b"       4444 ");
+    assert_eq!(&buf[24..36], b"   r8g8b8a8 ");
     namec::close_chan(&opened);
 }
 

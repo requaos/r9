@@ -84,7 +84,7 @@ impl Image {
         self.replicated
     }
 
-    /// `draw(dst, r, src, mask, p0)` with the compact 37-byte packet.
+    /// libdraw `draw(dst, r, src, mask, p0)`: source and mask both at `p0`.
     pub fn draw(
         &mut self,
         r: Rectangle,
@@ -92,12 +92,25 @@ impl Image {
         mask: Option<&Image>,
         p0: Point,
     ) -> io::Result<()> {
+        self.gendraw(r, src, p0, mask, p0)
+    }
+
+    /// libdraw `gendraw(dst, r, src, p0, mask, p1)`: independent source and
+    /// mask points in one 45-byte `'d'`.
+    pub fn gendraw(
+        &mut self,
+        r: Rectangle,
+        src: &Image,
+        p0: Point,
+        mask: Option<&Image>,
+        p1: Point,
+    ) -> io::Result<()> {
         if r.is_empty() {
             return Ok(());
         }
         let mut inner = self.inner.borrow_mut();
         let mask_id = inner.mask_or_opaque(mask)?;
-        let packet = wire::encode_draw(self.id, src.id, mask_id, r, p0);
+        let packet = wire::encode_draw(self.id, src.id, mask_id, r, p0, p1);
         inner.queue(&packet)
     }
 
@@ -110,7 +123,7 @@ impl Image {
         let mut inner = self.inner.borrow_mut();
         let tile = inner.color_tile(color)?;
         let mask = inner.opaque_mask()?;
-        let packet = wire::encode_draw(self.id, tile, mask, r, ZP);
+        let packet = wire::encode_draw(self.id, tile, mask, r, ZP, ZP);
         inner.queue(&packet)
     }
 
@@ -132,8 +145,10 @@ impl Image {
         )
     }
 
-    /// Upload raw pixels in the channel's wire order (for `RGBA32` that is
-    /// `[B, G, R, A]`).  Large rectangles are split into `'y'` packets.
+    /// Upload raw pixels already in the channel's Plan 9 memory order (for
+    /// `RGBA32` that is A,B,G,R; see [`crate::color`]).  `bpp` must be the
+    /// channel's whole bytes per pixel.  Large rectangles are split into
+    /// `'y'` packets.
     pub fn load_pixels(&mut self, r: Rectangle, pixels: &[u8], bpp: usize) -> io::Result<()> {
         if r.is_empty() {
             return Ok(());
@@ -187,10 +202,29 @@ impl Image {
         Ok(())
     }
 
-    /// Upload pixels using the image channel's natural wire byte order.
+    /// Upload pixels already in the image channel's memory order.
     pub fn load_pixels_channel(&mut self, r: Rectangle, pixels: &[u8]) -> io::Result<()> {
-        let bpp = self.channel.input_order().wire_bpp();
+        let bpp = self.channel.bytes_per_pixel();
         self.load_pixels(r, pixels, bpp)
+    }
+
+    /// Upload a straight R,G,B,A byte raster covering `r`, packed into this
+    /// image's channel (so red stays red whatever the channel's byte order).
+    pub fn load_rgba(&mut self, r: Rectangle, rgba: &[u8]) -> io::Result<()> {
+        let bpp = self.channel.bytes_per_pixel();
+        if bpp == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("load_rgba needs a whole-byte channel, not {:?}", self.channel.ctl_name()),
+            ));
+        }
+        let packed = self.channel.pack_rgba(r, rgba).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("rgba buffer is {} bytes, expected {}", rgba.len(), area_bytes(r)),
+            )
+        })?;
+        self.load_pixels(r, &packed, bpp)
     }
 
     /// `'c'`: change replication and the clip rectangle.
@@ -221,4 +255,8 @@ impl Drop for Image {
             let _ = inner.queue(&wire::encode_free(self.id));
         }
     }
+}
+
+fn area_bytes(r: Rectangle) -> i64 {
+    i64::from(r.dx().max(0)) * i64::from(r.dy().max(0)) * 4
 }

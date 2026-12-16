@@ -36,7 +36,7 @@ pub fn paint<T: DrawTransport + 'static>(
         ));
     }
     let mut image = display.alloc_image(rect, RGBA32, false, Color::BLACK)?;
-    image.load_pixels(rect, &canvas.wire_bgra(), 4)?;
+    image.load_rgba(rect, &canvas.wire_rgba())?;
     display.draw_screen(rect, &image, None, ZP)?;
     display.flush()
 }

@@ -2861,7 +2861,7 @@ struct DrawTarget<'a> {
     windows: &'a BTreeMap<WinId, LiveWindow>,
 }
 
-/// `rect` of `image` in devdraw's RGBA32 `[r, g, b, a]` wire order, clipped to the image.
+/// `rect` of `image` as straight R,G,B,A bytes for `load_rgba`, clipped to the image.
 fn wire_rgba(image: &Image, rect: Rectangle) -> Option<(Rectangle, Vec<u8>)> {
     let r = rect.intersect(bounds(image))?;
     let iw = image.width as usize;
@@ -2884,10 +2884,10 @@ impl Surface for DrawTarget<'_> {
         let DeviceSurface { retained, layer, .. } = &mut *self.dev;
         if blend {
             // Straight-alpha layer, then SoverD onto the retained frame.
-            layer.load_pixels(r, &wire, 4)?;
+            layer.load_rgba(r, &wire)?;
             retained.draw(r, layer, None, r.min)
         } else {
-            retained.load_pixels(r, &wire, 4)
+            retained.load_rgba(r, &wire)
         }
     }
 
@@ -2941,8 +2941,8 @@ fn alloc_cursor_images(
     let img_wire: Vec<u8> = pointer.pixels.iter().flat_map(|p| [p.r, p.g, p.b, p.a]).collect();
     let mask_wire: Vec<u8> =
         pointer.pixels.iter().flat_map(|p| if p.a == 0 { [0; 4] } else { [255; 4] }).collect();
-    img.load_pixels(rect, &img_wire, 4)?;
-    mask.load_pixels(rect, &mask_wire, 4)?;
+    img.load_rgba(rect, &img_wire)?;
+    mask.load_rgba(rect, &mask_wire)?;
     Ok((img, mask))
 }
 

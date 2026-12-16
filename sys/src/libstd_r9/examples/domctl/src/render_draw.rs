@@ -87,7 +87,7 @@ pub fn layout_for(screen: Rectangle, qr: &QrMatrix) -> QrDrawLayout {
     }
 }
 
-/// Rasterize the matrix and quiet zone as `RGBA32` wire bytes (`[B,G,R,A]`).
+/// Rasterize the matrix and quiet zone as straight R,G,B,A bytes.
 pub fn rasterize(qr: &QrMatrix, layout: &QrDrawLayout) -> Vec<u8> {
     let side = layout.image_rect.dx().max(1) as usize;
     let scale = layout.scale.max(1) as usize;
@@ -139,7 +139,7 @@ pub fn paint_qr_draw<T: DrawTransport + 'static>(
     let mut image = display
         .alloc_image(layout.image_rect, RGBA32, false, COLOR_WHITE)
         .map_err(|_| "failed allocating QR image")?;
-    image.load_pixels(layout.image_rect, &rgba, 4).map_err(|_| "failed uploading QR pixels")?;
+    image.load_rgba(layout.image_rect, &rgba).map_err(|_| "failed uploading QR pixels")?;
     display
         .screen
         .draw(layout.dest_rect, &image, None, ZP)
