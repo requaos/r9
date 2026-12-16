@@ -7,6 +7,7 @@ pub mod image;
 pub mod lintcontract;
 pub mod miri;
 pub mod mkpaqfs;
+pub mod multicall;
 pub mod overlay_lints;
 pub mod rforkh;
 pub mod std_build;
