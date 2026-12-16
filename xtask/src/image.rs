@@ -930,7 +930,7 @@ fn stage_full_with(
                     )
                     .into());
                 }
-                copy_with_mode(
+                copy_stripped_with_mode(
                     &canonical_src,
                     &dest,
                     parse_mode(file.mode.as_deref().unwrap_or("0755"), &manifest.image, &file.path)?,
@@ -1205,6 +1205,61 @@ fn copy_with_mode(src: &Path, dest: &Path, mode: u32) -> Result<()> {
     fs::copy(src, dest)?;
     fs::set_permissions(dest, fs::Permissions::from_mode(mode))?;
     Ok(())
+}
+
+/// Stage a `rust` member without its symbol table: the host ELF under
+/// `target/std/` keeps the symbols `cargo xtask symbolize` reads, and the
+/// image (bounded by the kernel's boot-module stash) carries code only.
+fn copy_stripped_with_mode(src: &Path, dest: &Path, mode: u32) -> Result<()> {
+    let mut magic = [0u8; 4];
+    let is_elf = fs::File::open(src)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic))
+        .is_ok()
+        && magic == *b"\x7fELF";
+    if !is_elf {
+        return copy_with_mode(src, dest, mode);
+    }
+    let objcopy = objcopy();
+    let status = Command::new(&objcopy)
+        .arg("--strip-all")
+        .arg(src)
+        .arg(dest)
+        .status()
+        .map_err(|e| -> crate::DynError {
+            format!("cannot run {} to strip {}: {e}", objcopy.display(), src.display()).into()
+        })?;
+    if !status.success() {
+        return Err(format!("{} --strip-all {} failed: {status}", objcopy.display(), src.display())
+            .into());
+    }
+    fs::set_permissions(dest, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+/// `$OBJCOPY`, else the toolchain's llvm-tools `llvm-objcopy`, else the
+/// one on `PATH`.
+fn objcopy() -> PathBuf {
+    if let Some(path) = std::env::var_os("OBJCOPY").filter(|v| !v.is_empty()) {
+        return PathBuf::from(path);
+    }
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let sysroot = Command::new(rustc)
+        .args(["--print", "sysroot"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()));
+    if let Some(rustlib) = sysroot.map(|root| root.join("lib/rustlib")) {
+        if let Ok(entries) = fs::read_dir(&rustlib) {
+            for entry in entries.flatten() {
+                let candidate = entry.path().join("bin/llvm-objcopy");
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    PathBuf::from("llvm-objcopy")
 }
 
 /// The image path without its leading or trailing `/` (the staging-tree
