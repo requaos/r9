@@ -448,7 +448,7 @@ fn desktop_fixtures() -> Vec<(&'static str, Vec<u8>)> {
          # fbcons and auth/login load these into factotum; secrets live only in vaults.\n\
          key proto=mesh_ca dom={DOM} kid=1 epoch=1 pub={}\n\
          key proto=mesh_users dom={DOM} path=/adm/mesh/users\n\
-         key proto=mesh_crl dom={DOM} path=/adm/mesh/revoked.roar\n",
+         key proto=mesh_crl dom={DOM} path=/n/dom/{DOM}/revoked.roar\n",
         hex(&DalekEd25519.pubkey_from_seed(&ca))
     );
     let users = "1000:glenda::\ng0:staff::glenda\n";
@@ -518,6 +518,10 @@ fn the_committed_desktop_fixtures_are_current_and_glenda_logs_in() {
             "login.keys" => keys = String::from_utf8(bytes).unwrap(),
             "glenda.vault" => {
                 f.0.insert(vault_path("glenda"), bytes);
+            }
+            "revoked.roar" => {
+                // termrc's auth/crlsync installs the image's CRL here.
+                f.0.insert(format!("/n/dom/{DOM}/revoked.roar"), bytes);
             }
             other => {
                 f.0.insert(format!("/adm/mesh/{other}"), bytes);

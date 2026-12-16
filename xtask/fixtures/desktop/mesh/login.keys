@@ -2,4 +2,4 @@
 # fbcons and auth/login load these into factotum; secrets live only in vaults.
 key proto=mesh_ca dom=r9 kid=1 epoch=1 pub=b792d789a0f1b74622c94b7978b528f89e8327fb67e2637a017dbb3ab6043896
 key proto=mesh_users dom=r9 path=/adm/mesh/users
-key proto=mesh_crl dom=r9 path=/adm/mesh/revoked.roar
+key proto=mesh_crl dom=r9 path=/n/dom/r9/revoked.roar

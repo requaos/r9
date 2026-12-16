@@ -12,7 +12,17 @@ if (~ $desktop_autologin 1)
 # this factotum, which checks the cert, the user flag and the signed
 # directory; on success #c/hostowner becomes the user before rio starts.
 factotum -s factotum -m /mnt
-while (! fbcons) {
+# Login step 9: the domain CRL lives at /n/dom/r9/revoked.roar, kept in
+# step by auth/crlsync.  This TEST-ONLY domain has no authority on the
+# network, so the image's signed CRL is the source; a real terminal names
+# its authority's mounted /n/dom export instead.
+ramfs -m /n/dom
+crlsync -1 -k /adm/mesh/login.keys r9=/adm/mesh || echo 'termrc: no domain CRL; mesh dials refused'
+crlsync -k /adm/mesh/login.keys r9=/adm/mesh &
+# fbcons -p: after the login, a supervisor ends this session (hangup to
+# its note group) if the user's certificate is revoked or expires.
+bind '#p' /proc || echo -n
+while (! fbcons -p ) {
 	coreutils sleep 1
 }
 user=`{cat '#c/hostowner'}

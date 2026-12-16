@@ -129,6 +129,13 @@ source = "rust"
 from = "target/std/aarch64/fbcons.elf"
 mode = "0755"
 
+# auth/crlsync: keeps the domain CRL fresh under /n/dom (login step 9).
+[[file]]
+path = "/arm64/bin/crlsync"
+source = "rust"
+from = "target/std/aarch64/crlsync.elf"
+mode = "0755"
+
 # The CPU session daemon a native r9term-desktop dials (bootstrap listener).
 [[file]]
 path = "/arm64/bin/cpusrv"
@@ -401,6 +408,10 @@ path = "/n"
 
 [[dir]]
 path = "/n/tmp"
+
+# /n/dom: ramfs; auth/crlsync installs /n/dom/r9/revoked.roar (login step 9).
+[[dir]]
+path = "/n/dom"
 
 [[dir]]
 path = "/proc"
