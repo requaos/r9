@@ -810,6 +810,9 @@ fn listen_open(c: &Chan, p: Proto, id: usize, mode: u32) -> Result<Chan> {
             if hooks.is_none() {
                 hooks = Some(stack::hooks()?);
             }
+            if (hooks.unwrap().note_pending)() {
+                return Err("interrupted");
+            }
             let pid = (hooks.unwrap().current)();
             cv.waiters.register(pid);
             stack::register_net_waiter(pid);
@@ -1311,6 +1314,9 @@ fn err_read(_c: &mut Chan, buf: &mut [u8], path: u64) -> Result<u64> {
             }
             if hooks.is_none() {
                 hooks = Some(stack::hooks()?);
+            }
+            if (hooks.unwrap().note_pending)() {
+                return Err("interrupted");
             }
             let pid = (hooks.unwrap().current)();
             cv.waiters.register(pid);

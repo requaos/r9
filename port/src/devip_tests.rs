@@ -69,6 +69,8 @@ static TEST_TICKS: AtomicU64 = AtomicU64::new(0);
 /// Serializes the stateful pins (process-global seam statics).
 static SEAM_TEST_LOCK: Mutex<()> = Mutex::new(());
 static HOOKS_ONCE: Once = Once::new();
+/// The note probe's answer (a pin posts a note by setting it).
+static NOTE_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// The wakee slots the pins register from (statics — the waker bridge's
 /// never-outlives-the-conv invariant made mechanical).
@@ -87,6 +89,7 @@ fn stub_block() {
     // complete inside the real blocking paths).  Both run with no seam
     // locks held (the block paths drop everything before blocking).
     BLOCK_COUNT.fetch_add(1, Ordering::Relaxed);
+    assert!(!NOTE_PENDING.load(Ordering::Relaxed), "blocked with a note pending");
     if let Some(act) = ON_BLOCK.lock().unwrap_or_else(|e| e.into_inner()).take() {
         act();
     }
@@ -131,7 +134,7 @@ fn ensure_hooks() {
             block: stub_block,
             block_timeout: stub_block_timeout,
             wake: stub_wake,
-            note_pending: || false,
+            note_pending: || NOTE_PENDING.load(Ordering::Relaxed),
         });
     });
 }
@@ -147,6 +150,7 @@ fn fresh_scripted_stack() -> std::sync::MutexGuard<'static, ()> {
     take_wake_log();
     RELAYED.store(0, Ordering::Relaxed);
     BLOCK_RELAY.store(false, Ordering::Relaxed);
+    NOTE_PENDING.store(false, Ordering::Relaxed);
     // Clear unused one-shot actions so a later test cannot inherit them.
     *ON_BLOCK.lock().unwrap_or_else(|e| e.into_inner()) = None;
     stack::install_test_stack(StackCore::new_scripted(ScriptedDev::new()));
@@ -1315,6 +1319,29 @@ fn udp_conv_isolation_distinct_ids_and_ctl_isolation() {
         .expect("pin (isolation): tos on B");
     assert_eq!(udp_conv_ttl_tos(a), (123, 0), "pin (isolation): A carries its own ctl");
     assert_eq!(udp_conv_ttl_tos(b), (255, 5), "pin (isolation): B never sees A's write");
+}
+
+/// A note interrupts a blocked udp read, as it does icmp and tcp reads.
+/// ipconfig's DHCP reader thread blocks on its headers-mode `*!68` conv. If
+/// the exit's `kill` note does not end that read, the thread outlives the
+/// closes, keeps reading the reset slot, and takes the datagrams meant for
+/// the slot's next owner (net-smoke's v6-udp-echo).
+#[test]
+fn udp_blocked_read_is_interrupted_by_a_note() {
+    let _serial = fresh_scripted_stack();
+    set_guest_addr();
+    let (id, _guard) = alloc_udp_conv();
+    crate::devip::proto::ctl_write(crate::devip::conv::Proto::Udp, id, b"announce *!68")
+        .expect("udp note: announce");
+    crate::devip::proto::ctl_write(crate::devip::conv::Proto::Udp, id, b"headers")
+        .expect("udp note: headers");
+    // The note lands while the reader is parked; stub_block asserts that
+    // the reader never parks again with it pending.
+    *ON_BLOCK.lock().unwrap() = Some(Box::new(|| NOTE_PENDING.store(true, Ordering::Relaxed)));
+    let mut buf = [0u8; 128];
+    let r = crate::devip::proto::udp_read_data(id, &mut buf);
+    NOTE_PENDING.store(false, Ordering::Relaxed);
+    assert_eq!(r, Err("interrupted"), "udp note: the note ends the blocked read");
 }
 
 /// A wedged reader on conv A
