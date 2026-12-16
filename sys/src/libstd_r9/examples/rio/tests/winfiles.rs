@@ -338,3 +338,23 @@ fn the_srv_name_is_harveys_rio_user_pid() {
     assert_eq!(srv_user(|| Err(io::Error::other("no /dev/user"))), "none");
     assert_eq!(srv_user(|| Ok(b"a/b".to_vec())), "none");
 }
+
+// Harvey xfid.c Qwctl: w->screenr (border included), then current/visible.
+#[test]
+fn wctl_reads_the_outer_rectangle_through_wsys() {
+    let windows = WinDevRegistry::new();
+    let acme = window(2);
+    acme.set_screen_rect(Rectangle::from_coords(64, 64, 678, 524));
+    acme.set_window_state(Rectangle::from_coords(68, 68, 674, 520), false, false);
+    windows.insert(window(1));
+    windows.insert(acme);
+    let mut c = Client::new(windows);
+    c.attach(1, 1);
+    assert!(matches!(c.open(2, &["wsys", "2", "wctl"], 0), Msg::Ropen { .. }));
+    let text = String::from_utf8(c.read_all(2)).unwrap();
+    let fields: Vec<&str> = text.split_whitespace().collect();
+    assert_eq!(fields, ["64", "64", "678", "524", "notcurrent", "visible"], "{text:?}");
+    assert!(matches!(c.open(3, &["wctl"], 0), Msg::Ropen { .. }));
+    let own = String::from_utf8(c.read_all(3)).unwrap();
+    assert_eq!(own.split_whitespace().take(4).collect::<Vec<_>>(), ["0", "0", "100", "50"]);
+}

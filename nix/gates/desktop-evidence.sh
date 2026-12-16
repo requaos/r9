@@ -797,7 +797,7 @@ acme_raise() { input "mv:$AC_RAISE_X,$AC_ROW_Y" sl:100 bd:left sl:80 bu:left sl:
 acme_shell() { input "mv:$AC_SHELL_X,$(((SY0 + SY1) / 2))" sl:100 bd:left sl:80 bu:left sl:800; }
 acme_line_y() { echo $((AC_BODY_Y + ($1 - 1) * AC_LH + AC_LH / 2)); }
 acme_count() { awk '$1 == "acme"' "$1" 2>/dev/null | wc -l | tr -d ' '; }
-acme_wctl() { sed -n "s/.* wctl=r $AX0 $AY0 \([0-9]*\) \([0-9]*\).*/\1 \2/p" "$1" | head -1; }
+acme_wctl() { python3 -I "$HELPER" wctl "$1" "$AX0" "$AY0" 2>/dev/null; }
 acme_colors() { python3 -I "$HELPER" colors "$(shot_file "$1")" "$AC_X0" "$AC_Y0" "$2" "$3" 2>/dev/null || echo error; }
 acme_click() { input "mv:$2,$3" sl:150 "bd:$1" sl:80 "bu:$1" sl:"${4:-2500}"; }
 acme_dclick() { input "mv:$1,$2" sl:150 bd:left sl:40 bu:left sl:60 bd:left sl:40 bu:left sl:500; }

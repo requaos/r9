@@ -28,7 +28,8 @@ use r9_draw::display::{Display, DrawTransport, FsDrawTransport};
 use r9_draw::fontfile::{FontAssetSource, StdFontSource};
 use r9_draw::geom::{Point, Rectangle};
 use r9_draw::input::{
-    BUTTON_1, BUTTON_2, BUTTON_3, Keyboardctl, MouseEvent, PointerSample, PointerSource, ResetCause,
+    BUTTON_1, BUTTON_2, BUTTON_3, Keyboardctl, MOUSEX_PATH, MouseEvent, Mousectl, PointerSample,
+    PointerSource, ResetCause,
 };
 
 use crate::config::{
@@ -2488,6 +2489,8 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
     let clock = Instant::now();
     let display = Display::<FsDrawTransport>::connect_root()?;
     let screen = display.screen_rect();
+    // #i/mousex has one opener: take it before any client starts (acme once won it).
+    let mousex = File::open(MOUSEX_PATH);
     // Startup may decode before the loop exists.
     let (mut watcher, prepared) = ConfigWatcher::start(
         &StdFs,
@@ -2538,7 +2541,7 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
     })?;
     let mouse_tx = tx.clone();
     std::thread::Builder::new().name("rio-mouse".into()).spawn(move || {
-        if let Err(error) = mouse_loop(&mouse_tx, clock) {
+        if let Err(error) = mouse_loop(mousex, &mouse_tx, clock) {
             let _ = mouse_tx.send(InputEvent::Failed(format!("mouse input: {error}")));
         }
     })?;
@@ -2762,6 +2765,7 @@ impl Native {
                 live.draw_img = Some(new_img);
                 live.published_rect = publish;
             }
+            live.shared.set_screen_rect(win.rect);
             live.shared.set_window_state(publish, focused == Some(id), win.hidden);
         }
         for (id, live) in self.windows.iter_mut() {
@@ -3165,8 +3169,12 @@ fn keyboard_loop(tx: &mpsc::Sender<InputEvent>) -> io::Result<()> {
 }
 
 /// Stamp each sample with its monotonic arrival time; the legacy `msec` is never used for timing.
-fn mouse_loop(tx: &mpsc::Sender<InputEvent>, clock: Instant) -> io::Result<()> {
-    let mut source = PointerSource::open()?;
+fn mouse_loop(
+    mousex: io::Result<File>,
+    tx: &mpsc::Sender<InputEvent>,
+    clock: Instant,
+) -> io::Result<()> {
+    let mut source = PointerSource::from_open(mousex, Mousectl::open)?;
     loop {
         let sample = source.read()?;
         if tx.send(InputEvent::Pointer { sample, at: elapsed_ms(clock) }).is_err() {

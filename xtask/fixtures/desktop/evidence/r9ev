@@ -183,16 +183,15 @@ fn ev_snarf { cat /dev/snarf || echo 'snarf=unavailable' }
 fn ev_clock { catclock }
 
 # The acme case (R9_EVIDENCE_CASE=acme): every rio window's label and wctl rectangle.
+# One echo per window, so kernel console lines cannot split a record.
 fn ev_wins {
 	for(d in /mnt/wsys/wsys/*){
-		echo -n 'win='$d' label='
-		cat $d/label
-		echo -n ' wctl='
-		cat $d/wctl
+		l=`{cat $d/label}
+		w=`{cat $d/wctl}
+		echo 'win='$d' label='$"l' wctl='$"w
 	}
-	echo -n 'self_winname='
-	cat /dev/winname
-	echo
+	n=`{cat /dev/winname}
+	echo 'self_winname='$"n
 }
 
 # What the commands acme ran (evidence/r9evacme) recorded.

@@ -36,9 +36,9 @@ mod gui {
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
 
-    use acme::app::{App, Host, Input, Step, WindowSurface};
+    use acme::app::{App, Host, Input, Step, WindowSurface, open_window_mouse};
     use acme::{AcmeFont, AcmeFs, WinId, exec, srv};
-    use r9_draw::input::{Keyboardctl, PointerSource};
+    use r9_draw::input::Keyboardctl;
     use r9_draw::{Display, FsDrawTransport, Rectangle};
     use r9_gpui::{FsWsysBackend, R9Display, R9Window};
 
@@ -148,9 +148,12 @@ mod gui {
         let server_tx = server_rx.try_clone()?;
         srv::spawn_server(fs.clone(), server_rx, server_tx, Box::new(move || server_notify()))?;
 
-        spawn_reader("mouse", tx.clone(), PointerSource::open, |mouse| {
-            mouse.read().map(|sample| Input::Mouse(sample.event))
-        })?;
+        spawn_reader(
+            "mouse",
+            tx.clone(),
+            || open_window_mouse(|path| File::open(path)),
+            |mouse| mouse.read().map(Input::Mouse),
+        )?;
         spawn_reader("keyboard", tx, Keyboardctl::open, |keys| keys.read_rune().map(Input::Key))?;
 
         let win_id = std::fs::read_to_string("/dev/winid")
