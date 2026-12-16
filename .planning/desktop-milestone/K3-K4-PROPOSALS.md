@@ -1,6 +1,6 @@
 # Kernel proposals K3 (wstat) and K4 (shared chan offset)
 
-Status: INTERFACES APPROVED by owner 2026-12-16 with recommendations; each implemented diff still needs owner review before integration. Pre-existing gaps found by live desktop evidence; not caused by this milestone. Zero new syscalls. Each would be an isolated diff with owner diff review before integration.
+Status: APPROVED and integrated 2026-12-16 (K3 review/k3-wstat d107fe25, K4 review/k4-shared-offset 24169393); diffs reviewed by owner. Pre-existing gaps found by live desktop evidence; not caused by this milestone. Zero new syscalls. Each would be an isolated diff with owner diff review before integration.
 
 ## K3 — forward wstat to mounted servers (rename works)
 Root cause: `wstat_chan` in aarch64/src/syscall.rs:1106 and x86_64/src/syscall.rs:1111 refuses every request. `Dev::wstat` (port/src/dat.rs:444) is never called; devmnt has no Twstat (msg codec already supports it, port/src/chan/msg.rs:142/700). Effect: guest `r9-rebuild install/build/switch/rollback` fail at the atomic staging rename; `mv`, `cp` fail. Server side already works: r9-9p serve.rs:589 handles Twstat, ramfs fs.rs:329 renames with EEXIST/permission checks.

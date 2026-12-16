@@ -1,0 +1,258 @@
+diff --git a/aarch64/src/proc_mig.rs b/aarch64/src/proc_mig.rs
+index 4177626a..cc02c793 100644
+--- a/aarch64/src/proc_mig.rs
++++ b/aarch64/src/proc_mig.rs
+@@ -495,7 +495,7 @@ impl ProcMigHooks for Hooks {
+                     fd,
+                     open_mode: (mode & 0xff) as u8,
+                     mount_slot: 0,
+-                    offset: chan.offset,
++                    offset: chan.shared_offset(),
+                     payload: SnapFdPayload::LocalSynthetic {
+                         dev_letter: dev_letter(chan.dev),
+                         sub_kind: chan.dev as u8,
+diff --git a/port/src/dat.rs b/port/src/dat.rs
+index 7768c8f5..0e8eaf90 100644
+--- a/port/src/dat.rs
++++ b/port/src/dat.rs
+@@ -3,6 +3,7 @@ extern crate alloc;
+ use alloc::sync::Arc;
+ use alloc::vec::Vec;
+ use core::result::Result;
++use core::sync::atomic::{AtomicU64, Ordering};
+ 
+ use crate::attach::SharedId;
+ use crate::mcslock::Lock;
+@@ -133,8 +134,18 @@ pub struct Chan {
+     /// convention).
+     pub mode: u32,
+     /// Channel offset — the streaming read/write position (pread/pwrite
+-    /// with offset -1 use and advance this).
++    /// with offset -1 use and advance this). For an fd op this is the
++    /// working copy of `shared_off`, loaded by op_clone, stored by op_done.
+     pub offset: u64,
++    /// The one offset of an open file (Plan 9's one chan, one offset):
++    /// dup/fork of an OPEN chan and op_clone share it; Chan::new and the
++    /// dup of an unopened (walked) chan mint a fresh one, so each open has
++    /// its own.
++    pub(crate) shared_off: Arc<AtomicU64>,
++    /// `offset` as last synced with `shared_off`: op_done stores back only
++    /// if the op moved off it (an explicit-offset pread is a no-op), and
++    /// dup publishes a direct advance past it.
++    pub(crate) op_base: u64,
+     /// Device-table index of the serving device.
+     pub dev: usize,
+     /// The donor's `c->devno` (chan.c): the DEVICE-INSTANCE discriminator
+@@ -205,6 +216,8 @@ impl Chan {
+             untrusted_wire: false,
+             mode,
+             offset: 0,
++            shared_off: Arc::new(AtomicU64::new(0)),
++            op_base: 0,
+             dev,
+             devno: 0,
+             path: Vec::new(),
+@@ -244,6 +257,11 @@ impl Chan {
+         self.mnt_fid.as_ref().map(|fid| **fid)
+     }
+ 
++    /// The open file's current offset, as every fd sharing it sees it.
++    pub fn shared_offset(&self) -> u64 {
++        self.shared_off.load(Ordering::Relaxed)
++    }
++
+     /// The devmnt 9P session on this chan (sys_mount's lookup).
+     /// Set only by devmnt::fversion (in-crate); read cross-crate here.
+     pub fn mnt_session(&self) -> Option<Arc<crate::devmnt::Mnt>> {
+@@ -252,9 +270,9 @@ impl Chan {
+ 
+     /// Value-dup for rfork's fd-table copy: a fresh Chan naming the
+     /// same file/device (same dev/qid/mode; the paqfs entry handle is
+-    /// cloned).  Plan 9's shared-Chan semantics (one offset, refcounted)
+-    /// are approximated by a value copy — the streaming offset diverges
+-    /// after the fork, which the measured smoke does not depend on.
++    /// cloned).  An OPEN chan's copy shares its offset (Plan 9's one
++    /// chan, one offset across dup and fork); an unopened chan's copy is
++    /// a walk result headed for its own open and gets a fresh one.
+     ///
+     /// THE PIPE EXCEPTION: an OPEN PIPE END chan's
+     /// value copy is a NEW OPEN REFERENCE to the shared queue (the donor's
+@@ -315,11 +333,22 @@ impl Chan {
+         {
+             crate::attach::retain_ring(id);
+         }
++        let (offset, shared_off) = if self.copen {
++            // A chan advanced directly (outside an fd table) publishes it.
++            if self.offset != self.op_base {
++                self.shared_off.store(self.offset, Ordering::Relaxed);
++            }
++            (self.shared_offset(), self.shared_off.clone())
++        } else {
++            (self.offset, Arc::new(AtomicU64::new(self.offset)))
++        };
+         Chan {
+             qid: self.qid,
+             untrusted_wire: self.untrusted_wire,
+             mode: self.mode,
+-            offset: self.offset,
++            offset,
++            shared_off,
++            op_base: offset,
+             dev: self.dev,
+             devno: self.devno,
+             path: self.path.clone(),
+@@ -351,6 +380,8 @@ impl Chan {
+             untrusted_wire: self.untrusted_wire,
+             mode: self.mode,
+             offset: self.offset,
++            shared_off: self.shared_off.clone(),
++            op_base: self.op_base,
+             dev: self.dev,
+             devno: self.devno,
+             path: self.path.clone(),
+diff --git a/port/src/devdup.rs b/port/src/devdup.rs
+index 8f3655b2..0b148690 100644
+--- a/port/src/devdup.rs
++++ b/port/src/devdup.rs
+@@ -271,7 +271,7 @@ fn fd_line(fd: u64, c: &Chan, out: &mut Vec<u8>) {
+     out.extend_from_slice(b") ");
+     dec(c.iounit as u64, 5, out);
+     out.push(b' ');
+-    dec(c.offset, 8, out);
++    dec(c.shared_offset(), 8, out);
+     out.push(b' ');
+     out.extend_from_slice(&c.path);
+     out.push(b'\n');
+diff --git a/port/src/fdgrp.rs b/port/src/fdgrp.rs
+index 76315fef..03e54861 100644
+--- a/port/src/fdgrp.rs
++++ b/port/src/fdgrp.rs
+@@ -115,15 +115,26 @@ impl<const N: usize> FdGroup<N> {
+     /// lock. The clone shares fid and ORCLOSE references without counting
+     /// as a new device open, so siblings can still use the same fd.
+     pub fn op_ref(&self, fd: u64) -> Option<Chan> {
+-        self.get(fd).map(|c| c.op_clone())
++        self.get(fd).map(|c| {
++            let mut op = c.op_clone();
++            op.offset = op.shared_offset();
++            op.op_base = op.offset;
++            op
++        })
+     }
+ 
+-    /// Write back the offset if the slot is occupied, then release the
+-    /// operation reference. The release can trigger Tclunk or local removal
+-    /// under the caller's fd-group lock if the descriptor closed mid-op.
++    /// Store the offset into the shared cell only if the op moved it (an
++    /// explicit-offset pread must not clobber a sibling's advance), mirror
++    /// it into the slot if occupied, then release the operation reference.
++    /// The release can trigger Tclunk or local removal under the caller's
++    /// fd-group lock if the descriptor closed mid-op.
+     pub fn op_done(&mut self, fd: u64, c: Chan) {
++        if c.offset != c.op_base {
++            c.shared_off.store(c.offset, core::sync::atomic::Ordering::Relaxed);
++        }
+         if let Some(slot) = self.fds.get_mut(fd as usize).and_then(|s| s.as_mut()) {
+-            slot.offset = c.offset;
++            slot.offset = slot.shared_offset();
++            slot.op_base = slot.offset;
+         }
+         c.drop_op_ref();
+     }
+diff --git a/port/tests/fdgroup_test.rs b/port/tests/fdgroup_test.rs
+index 67389b8a..27a74ceb 100644
+--- a/port/tests/fdgroup_test.rs
++++ b/port/tests/fdgroup_test.rs
+@@ -347,3 +347,79 @@ fn fd_group_drain_all_empties_every_slot() {
+     // alloc lands at slot 0).
+     assert_eq!(g.alloc_lowest(cons_chan()), Some(0), "the drained group is reusable");
+ }
++
++/// An open (COPEN) plain chan — the shape a funnel open installs.
++fn open_cons_chan() -> Chan {
++    let mut c = cons_chan();
++    c.mark_open();
++    c
++}
++
++/// Advance `fd`'s offset through an op-reference, as a streaming read does.
++fn advance(g: &mut FdGroup<N>, fd: u64, by: u64) {
++    let mut c = g.op_ref(fd).expect("op reference");
++    c.offset += by;
++    g.op_done(fd, c);
++}
++
++fn offset_of(g: &FdGroup<N>, fd: u64) -> u64 {
++    let c = g.op_ref(fd).expect("op reference");
++    let off = c.offset;
++    c.drop_op_ref();
++    off
++}
++
++/// K4: a forked (RFFDG) table's fd shares the parent's offset — one chan,
++/// one offset — so `{echo aaaa; echo bb} >f` appends rather than overwrites.
++#[test]
++fn fd_group_deep_copy_shares_the_offset() {
++    let mut parent = FdGroup::<N>::new();
++    assert_eq!(parent.alloc_lowest(open_cons_chan()), Some(0));
++    let mut child = parent.deep_copy();
++
++    advance(&mut child, 0, 5);
++    assert_eq!(offset_of(&parent, 0), 5, "the child's advance is the parent's");
++    advance(&mut parent, 0, 3);
++    assert_eq!(offset_of(&child, 0), 8, "and the parent's is the child's");
++}
++
++/// K4: an explicit-offset pread leaves c.offset alone, so its write-back
++/// must not clobber a sibling's advance made while it ran.
++#[test]
++fn fd_group_explicit_offset_op_does_not_clobber_a_sibling() {
++    let mut parent = FdGroup::<N>::new();
++    assert_eq!(parent.alloc_lowest(open_cons_chan()), Some(0));
++    let mut child = parent.deep_copy();
++
++    let pread = parent.op_ref(0).expect("the pread's reference");
++    advance(&mut child, 0, 7);
++    parent.op_done(0, pread);
++    assert_eq!(offset_of(&child, 0), 7, "the pread's write-back kept the sibling's advance");
++    assert_eq!(offset_of(&parent, 0), 7);
++}
++
++/// K4: dup(2) shares the offset; separate opens, and an open made from a
++/// walk-style dup of an unopened chan, each get their own.
++#[test]
++fn fd_group_dup_shares_and_opens_do_not() {
++    let mut g = FdGroup::<N>::new();
++    assert_eq!(g.alloc_lowest(open_cons_chan()), Some(0));
++    let d = g.ref_clone(0).expect("dup");
++    assert_eq!(g.alloc_lowest(d), Some(1));
++    advance(&mut g, 1, 4);
++    assert_eq!(offset_of(&g, 0), 4, "dup'd fds share one offset");
++
++    assert_eq!(g.alloc_lowest(open_cons_chan()), Some(2));
++    assert_eq!(offset_of(&g, 2), 0, "a separate open has its own offset");
++
++    let walked = cons_chan();
++    let mut a = walked.dup();
++    a.mark_open();
++    let mut b = walked.dup();
++    b.mark_open();
++    assert_eq!(g.alloc_lowest(a), Some(3));
++    assert_eq!(g.alloc_lowest(b), Some(4));
++    advance(&mut g, 3, 9);
++    assert_eq!(offset_of(&g, 4), 0, "two opens of one walked chan do not share");
++    assert_eq!(offset_of(&g, 0), 4);
++}
+diff --git a/x86_64/src/proc_mig.rs b/x86_64/src/proc_mig.rs
+index 6cd3fc28..d4aaa130 100644
+--- a/x86_64/src/proc_mig.rs
++++ b/x86_64/src/proc_mig.rs
+@@ -488,7 +488,7 @@ impl ProcMigHooks for Hooks {
+                     fd,
+                     open_mode: (mode & 0xff) as u8,
+                     mount_slot: 0,
+-                    offset: chan.offset,
++                    offset: chan.shared_offset(),
+                     payload: SnapFdPayload::LocalSynthetic {
+                         dev_letter: dev_letter(chan.dev),
+                         sub_kind: chan.dev as u8,
