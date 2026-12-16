@@ -5,7 +5,7 @@ use std::fmt;
 /// The default CPU server host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// The Plan 9 CPU service port.
-pub const DEFAULT_PORT: u16 = 564;
+pub const DEFAULT_PORT: u16 = 17010;
 /// The default local window width.
 pub const DEFAULT_WIDTH: u32 = 1280;
 /// The default local window height.
@@ -218,7 +218,7 @@ mod tests {
         assert_eq!(options.domain, DEFAULT_DOMAIN);
         assert_eq!((options.width, options.height), (DEFAULT_WIDTH, DEFAULT_HEIGHT));
         assert!(!options.demo);
-        assert_eq!(options.endpoint(), "127.0.0.1:564");
+        assert_eq!(options.endpoint(), "127.0.0.1:17010");
     }
 
     #[test]
@@ -283,11 +283,11 @@ mod tests {
     #[test]
     fn endpoints_bracket_ipv6() {
         let mut options = Options { host: "fe80::1".to_string(), ..Options::default() };
-        assert_eq!(options.endpoint(), "[fe80::1]:564");
+        assert_eq!(options.endpoint(), "[fe80::1]:17010");
         options.host = "[fe80::1]".to_string();
-        assert_eq!(options.endpoint(), "[fe80::1]:564");
+        assert_eq!(options.endpoint(), "[fe80::1]:17010");
         options.host = "cpu.lab.r9".to_string();
-        assert_eq!(options.endpoint(), "cpu.lab.r9:564");
+        assert_eq!(options.endpoint(), "cpu.lab.r9:17010");
     }
 
     #[test]

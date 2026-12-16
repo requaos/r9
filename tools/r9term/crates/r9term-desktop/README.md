@@ -26,7 +26,7 @@ Pinned drawterm session to an r9 CPU server:
 
 ```sh
 tools/r9term/target/release/r9term-desktop \
-  -h cpu.lab.r9 -p 564 -u glenda -d lab.r9 \
+  -h cpu.lab.r9 -p 17010 -u glenda -d lab.r9 \
   --psk "$(printf '11%.0s' {1..32})" \
   --server-pub "$(printf '22%.0s' {1..32})"
 ```

@@ -13,6 +13,8 @@
 #![forbid(unsafe_code)]
 
 use std::io::{Read, Write};
+use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,8 +26,8 @@ use crate::notefs::NoteFs;
 use crate::pump::{Reader, Writer, start_client_pump};
 use crate::session_spec::SessionSpec;
 
-/// The port `cpusrv serve` listens on by default.
-pub const CPU_PORT: u16 = 564;
+/// The port `cpusrv serve` listens on by default: Plan 9's `ncpu`, 17010.
+pub const CPU_PORT: u16 = 17010;
 /// The aname the cpu service answers.
 pub const CPU_ANAME: &str = "/mnt/cpu";
 
@@ -37,7 +39,8 @@ pub const USAGE: &str =
 pub struct ClientOpts {
     pub system: Option<String>,
     pub user: Option<String>,
-    /// factotum attributes: `dom=<dom> node=<hex>`.
+    /// factotum attributes: `dom=<dom> [node=<hex>]`; without `node=` the
+    /// server's node is looked up ([`meshsession::peers`]).
     pub keyspec: String,
     pub patternfile: Option<String>,
     pub debug: bool,
@@ -93,7 +96,9 @@ pub fn parse_args(args: &[String]) -> Result<ClientOpts, String> {
                     ));
                 }
                 'R' => {
-                    return Err("cpu: -R: Harvey's cpu server is not served; run cpusrv".to_string());
+                    return Err(
+                        "cpu: -R: Harvey's cpu server is not served; run cpusrv".to_string()
+                    );
                 }
                 'c' => {
                     let mut cmd = String::new();
@@ -165,6 +170,16 @@ pub trait ClientOs {
     ) -> Result<(Reader, Writer, Box<dyn Exported>), String>;
     /// A note caught since the last call.
     fn poll_note(&mut self) -> Option<String>;
+    /// The domain's tree, where the server's node id is found.
+    fn dom_root(&mut self, dom: &str) -> PathBuf {
+        meshsession::peers::dom_root(dom)
+    }
+    /// The server's addresses.
+    fn host_addrs(&mut self, host: &str) -> Vec<IpAddr> {
+        meshsession::peers::host_addrs(host)
+    }
+    /// Refuse a mesh dial while this node's view of the domain CRL is stale.
+    fn crl_fresh(&mut self, dom: &str) -> Result<(), String>;
 }
 
 struct Duplex(Reader, Writer);
@@ -228,9 +243,6 @@ fn dir_word(dir: Option<String>) -> Option<String> {
 pub fn run<O: ClientOs>(o: &ClientOpts, os: &mut O) -> Result<i32, String> {
     let system = o.system.clone().or_else(|| std::env::var("cpu").ok()).ok_or("cpu: set $cpu")?;
     let (host, port) = dial_target(&system)?;
-    let (r, w) = os.dial(&host, port).map_err(|e| format!("cpu: can't dial: {system}: {e}"))?;
-    let mut conn = Duplex(r, w);
-
     let user = o.user.clone().unwrap_or_else(|| os.user());
     let keyspec = if o.keyspec.contains("dom=") {
         o.keyspec.clone()
@@ -246,7 +258,13 @@ pub fn run<O: ClientOs>(o: &ClientOpts, os: &mut O) -> Result<i32, String> {
         .unwrap_or_default()
         .to_string();
     let rest: Vec<&str> = keyspec.split_whitespace().filter(|w| !w.starts_with("dom=")).collect();
-    let rest = rest.join(" ");
+    let root = os.dom_root(&dom);
+    let addrs = os.host_addrs(&host);
+    let rest = meshsession::peers::with_node(&rest.join(" "), &root, &host, &addrs)
+        .map_err(|e| format!("cpu: {e}"))?;
+    os.crl_fresh(&dom).map_err(|e| format!("cpu: {e}"))?;
+    let (r, w) = os.dial(&host, port).map_err(|e| format!("cpu: can't dial: {system}: {e}"))?;
+    let mut conn = Duplex(r, w);
     let mut p = Params::new(&dom, CPU_ANAME);
     p.framing = Framing::Ninep;
     p.uname = &user;
@@ -394,6 +412,11 @@ pub mod live {
                 .map_err(|e| format!("cpu: starting exportfs: {e}"))?;
             let w = mine.try_clone().map_err(|e| e.to_string())?;
             Ok((Box::new(mine), Box::new(w), Box::new(LiveExport(child))))
+        }
+
+        fn crl_fresh(&mut self, dom: &str) -> Result<(), String> {
+            let ctl = meshsession::FACTOTUM_RPC.replace("/rpc", "/ctl");
+            meshsession::LiveCrl::for_domain(dom, &ctl)?.admit_new()
         }
 
         fn poll_note(&mut self) -> Option<String> {

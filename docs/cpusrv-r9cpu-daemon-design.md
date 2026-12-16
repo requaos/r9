@@ -11,6 +11,8 @@
 
 > **Codebase Alignment Note (2026-12-11):** In the code listings below, draft placeholder names map to landed r9 APIs as follows: `ScrubBytes<32>` → `zeroize::Zeroizing<[u8; 32]>`; `AeadPrimitives` → `crypto::cert::{Ed25519Verifier, DalekEd25519, CrlChecker, RoaringCrl, MeshCert, SignedCrlHeader, hash_auth_domain}`, `crypto::noise_ik::{Dh25519, X25519, InitiatorHandshake, ResponderHandshake, ClientAuthPayload, CapGrant, node_id_from_pubkey}`, `crypto::mac::Blake3`, and `crypto::lane::{MeshLane, Direction, LaneKeys, ReplayWindow}`; `MeshSessionMux` → `port::chan::transport::Session`; and `sys/src/libstd_r9/examples/cpusrv/` / `sys/src/libstd_r9/examples/factotum/` → standalone `libstd_r9` workspaces under `sys/src/libstd_r9/examples/{cpusrv,factotum}/` (registered in `xtask/src/testuser.rs::USER_CORES`).
 
+> **Mesh session notes (2026-12-16, owner decisions):** the mesh domain authority is the only authority. `cpusrv serve` listens on **17010** (Plan 9's `ncpu`) and `cpu`/`r9term-desktop` dial it by default; `tcp!host!port` and `host:port` override (examples below that say `:564` predate this). Without `node=` in `cpu -k`, the server's node id is looked up in `/n/dom/<dom>`: `discover`'s verified-beacon projections (`services/<class>/<instance>/<node>`, `endpoint=<ip>!<port>`) matched against the host's addresses, the node needing `peers/<node>.cert` (`meshsession::peers`).
+
 ---
 
 ## 1. Architectural Overview

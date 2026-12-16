@@ -16,6 +16,8 @@
 //!   (cpusrv's `cpu_access`).
 //! * [`MeshSession::sealed`]: a [`SealedStream`] over the conversation,
 //!   `Read` + `Write`, re-keyed per direction.
+//! * [`crl`]: the domain CRL, live, and the one staleness rule.
+//! * [`peers`]: the node id a host name stands for.
 
 #![forbid(unsafe_code)]
 #![allow(unexpected_cfgs)]
@@ -28,6 +30,7 @@ use zeroize::Zeroizing;
 pub mod crl;
 pub mod factotum;
 pub mod ninep;
+pub mod peers;
 pub mod raw;
 pub mod sealed;
 

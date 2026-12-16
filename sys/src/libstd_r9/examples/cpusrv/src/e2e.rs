@@ -268,11 +268,13 @@ struct FakeClient {
     conn: Option<UnixStream>,
     seen: Arc<Mutex<Seen>>,
     written: Arc<Mutex<Vec<u8>>>,
+    /// The domain tree the server's node is looked up in.
+    tree: Option<std::path::PathBuf>,
 }
 
 impl ClientOs for FakeClient {
     fn dial(&mut self, host: &str, port: u16) -> Result<(Reader, Writer), String> {
-        assert_eq!((host, port), ("cpuhost", 564));
+        assert_eq!((host, port), ("cpuhost", 17010), "the cpu port");
         let s = self.conn.take().unwrap();
         Ok((Box::new(s.try_clone().unwrap()), Box::new(s)))
     }
@@ -309,6 +311,17 @@ impl ClientOs for FakeClient {
     }
     fn poll_note(&mut self) -> Option<String> {
         None
+    }
+    fn dom_root(&mut self, dom: &str) -> std::path::PathBuf {
+        assert_eq!(dom, DOM);
+        self.tree.clone().unwrap_or_else(|| "/nonexistent".into())
+    }
+    fn host_addrs(&mut self, host: &str) -> Vec<std::net::IpAddr> {
+        assert_eq!(host, "cpuhost");
+        vec!["10.0.0.2".parse().unwrap()]
+    }
+    fn crl_fresh(&mut self, _dom: &str) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -470,7 +483,7 @@ fn run_owned(
     groups_required: u64,
     owner: Option<u32>,
 ) -> Outcome {
-    run_full(cmd, dir_exists, groups_required, owner, live_crl().0, None)
+    run_full(cmd, dir_exists, groups_required, owner, live_crl().0, None, None)
 }
 
 fn run_full(
@@ -480,6 +493,7 @@ fn run_full(
     owner: Option<u32>,
     crl: Arc<LiveCrl>,
     hold: Option<Hold>,
+    tree: Option<std::path::PathBuf>,
 ) -> Outcome {
     let (client_net, server_net) = UnixStream::pair().unwrap();
     let (note_w, note_r) = UnixStream::pair().unwrap();
@@ -527,10 +541,14 @@ fn run_full(
         conn: Some(client_net),
         seen: Arc::clone(&seen),
         written: Arc::clone(&written),
+        tree: tree.clone(),
     };
     let opts = ClientOpts {
         system: Some("tcp!cpuhost!cpu".into()),
-        keyspec: format!("dom={DOM} node={}", node()),
+        keyspec: match tree {
+            Some(_) => format!("dom={DOM}"),
+            None => format!("dom={DOM} node={}", node()),
+        },
         cmd: cmd.map(str::to_string),
         ..ClientOpts::default()
     };
@@ -538,6 +556,7 @@ fn run_full(
         w.write_all(b"interrupt").unwrap();
     }
     let client = crate::client::run(&opts, &mut fake);
+    drop(fake);
     let _ = server.join().unwrap();
     Outcome { log, seen, written, client }
 }
@@ -624,7 +643,10 @@ fn harvey_flags_parse_and_legacy_methods_are_refused() {
     assert!(parse_args(&a(&["-e", "rc4_256 sha1"])).unwrap_err().contains("refused"));
     assert!(parse_args(&a(&["-R"])).is_err());
     assert!(parse_args(&a(&["stray"])).is_err());
-    assert_eq!(crate::client::dial_target("cpu1"), Ok(("cpu1".into(), 564)));
+    assert_eq!(crate::client::dial_target("cpu1"), Ok(("cpu1".into(), 17010)));
+    assert_eq!(crate::client::dial_target("tcp!cpu1"), Ok(("cpu1".into(), 17010)));
+    assert_eq!(crate::client::dial_target("tcp!cpu1!ncpu"), Ok(("cpu1".into(), 17010)));
+    assert_eq!(crate::client::dial_target("tcp!cpu1!564"), Ok(("cpu1".into(), 564)));
     assert_eq!(crate::client::dial_target("tcp!cpu1!17019"), Ok(("cpu1".into(), 17019)));
     assert_eq!(crate::client::dial_target("10.0.0.2:999"), Ok(("10.0.0.2".into(), 999)));
     assert!(crate::client::dial_target("il!cpu1!1").is_err());
@@ -645,7 +667,7 @@ fn a_stale_crl_refuses_the_session() {
     let old = std::time::SystemTime::now() - Duration::from_secs(3 * 86_400);
     std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
     let stale = Arc::new(LiveCrl::open(&path, DOM, authority()));
-    let out = run_full(Some(" echo hi"), true, 0, Some(1001), stale, None);
+    let out = run_full(Some(" echo hi"), true, 0, Some(1001), stale, None, None);
     let err = out.client.expect_err("refused while the CRL is stale");
     assert!(err.contains("refreshed"), "{err}");
     assert!(out.log.lock().unwrap().spec.is_none(), "no shell");
@@ -658,8 +680,9 @@ fn revoking_the_caller_mid_session_hangs_the_session_up() {
     let (go, go_rx) = std::sync::mpsc::channel::<()>();
     let hold = Hold { ready: ready_tx, go: go_rx };
     let session_crl = Arc::clone(&crl);
-    let runner =
-        thread::spawn(move || run_full(Some(" cat"), true, 0, Some(1001), session_crl, Some(hold)));
+    let runner = thread::spawn(move || {
+        run_full(Some(" cat"), true, 0, Some(1001), session_crl, Some(hold), None)
+    });
     ready.recv_timeout(Duration::from_secs(10)).expect("the session is live");
     publish_crl(&path, 2, &[701]);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -676,4 +699,25 @@ fn revoking_the_caller_mid_session_hangs_the_session_up() {
     assert_eq!(log.notes, [(42, "hangup".to_string())], "the shell's note group is hung up");
     assert_eq!(log.after, Some(false), "no request passes after the hang-up");
     assert_eq!(out.client, Ok(0), "the client's exportfs stops when the channel goes");
+}
+
+#[test]
+fn the_servers_node_is_looked_up_in_the_domain_tree() {
+    let tree = std::env::temp_dir().join(format!("cpusrv-e2e-tree-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tree);
+    std::fs::create_dir_all(tree.join("peers")).unwrap();
+    std::fs::create_dir_all(tree.join("services/cpu/0")).unwrap();
+    std::fs::write(
+        tree.join("services/cpu/0").join(node()),
+        format!("node={}\nendpoint=10.0.0.2!17010\nstatus=healthy\nserial=7\n", node()),
+    )
+    .unwrap();
+    let out =
+        run_full(Some(" echo hi"), true, 0, Some(1001), live_crl().0, None, Some(tree.clone()));
+    let err = out.client.expect_err("an uncertified node is not looked up");
+    assert!(err.contains("-k node="), "{err}");
+
+    std::fs::write(tree.join("peers").join(format!("{}.cert", node())), [0u8; 152]).unwrap();
+    let out = run_full(Some(" echo hi"), true, 0, Some(1001), live_crl().0, None, Some(tree));
+    assert_eq!(out.client, Ok(0), "no node= given; the projection named it");
 }
