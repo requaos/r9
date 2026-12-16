@@ -77,6 +77,8 @@ pub trait SessionOs {
     type Mountable;
     /// The user this process runs as.
     fn current_user(&mut self) -> String;
+    /// Become another user: write factotum's capability to `#¤/capuse`.
+    fn capuse(&mut self, cap: &str) -> Result<(), String>;
     /// `newns(user, "/lib/namespace")`.
     fn newns(&mut self, user: &str) -> Result<(), String>;
     /// A bidirectional pipe: the bridge's reader and writer, and the end to mount.
@@ -106,10 +108,6 @@ pub struct SessionConfig {
     pub max_msize: u32,
     pub required_groups: u64,
     pub epoch: u16,
-    /// The one principal whose sessions run as this process's user (the
-    /// operator's `owner=<uid>`); every other principal is its decimal uid,
-    /// which this process cannot become, so it gets no session.
-    pub owner_uid: Option<u32>,
     /// How often a running session re-reads the domain CRL.
     pub crl_poll: Duration,
 }
@@ -158,7 +156,6 @@ pub fn start_session<O: SessionOs, F: FactotumRpc>(
     now_unix: u64,
 ) -> Result<Running, String> {
     let me = os.current_user();
-    let owner = cfg.owner_uid.map(|uid| (uid, me.as_str()));
     let outcome = run_responder(
         &mut conn,
         factotum,
@@ -167,7 +164,7 @@ pub fn start_session<O: SessionOs, F: FactotumRpc>(
         cfg.max_msize,
         cfg.required_groups,
         cfg.epoch,
-        owner,
+        true,
         Some(&crl),
     )?;
     let user = outcome.uname.clone();
@@ -179,13 +176,19 @@ pub fn start_session<O: SessionOs, F: FactotumRpc>(
         delegated_parent_uid: outcome.identity.delegated_parent_uid,
         ..Default::default()
     };
-    if user != me {
+    // A CPU server's hostowner is the machine: the caller is switched in
+    // with factotum's capability for the directory's name.
+    let cap = outcome.peer.cap.clone();
+    if user != me && cap.is_empty() {
         return Err(format!("{user}: sessions here run as {me}; no capability to become {user}"));
     }
     let cut = SealedCpuSession::new(outcome)
         .run_phase2(&mut conn, &*crl, now_unix)
         .map_err(|e| format!("phase 2: {e:?}"))?;
 
+    if user != me {
+        os.capuse(&cap).map_err(|e| format!("capuse {user}: {e}"))?;
+    }
     if let Err(e) = os.newns(&user) {
         os.warn(&format!("newns {user}: {e}"));
     }
@@ -317,6 +320,10 @@ pub mod live {
 
         fn current_user(&mut self) -> String {
             std::fs::read_to_string("#c/user").map(|s| s.trim().to_string()).unwrap_or_default()
+        }
+
+        fn capuse(&mut self, cap: &str) -> Result<(), String> {
+            LiveIdentity.capuse(cap)
         }
 
         fn newns(&mut self, user: &str) -> Result<(), String> {

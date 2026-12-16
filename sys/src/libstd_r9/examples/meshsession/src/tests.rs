@@ -36,6 +36,9 @@ impl Env for TestEnv {
     fn register_caphash(&mut self, _hash: &[u8; 20]) -> bool {
         false
     }
+    fn read_file(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        std::fs::read(path).map_err(|e| format!("{path}: {e}"))
+    }
     fn get_as_tickets(
         &mut self,
         _d: &str,
@@ -75,6 +78,7 @@ impl Core {
             owner: "glenda",
             askforkeys: false,
             sflag: false,
+            legacy: false,
             debug: &mut self.debug,
             seqnum: &mut self.seq,
             log: &mut self.log,
@@ -92,6 +96,7 @@ impl RpcLine for Core {
             owner: "glenda",
             askforkeys: false,
             sflag: false,
+            legacy: false,
             debug: &mut self.debug,
             seqnum: &mut self.seq,
             log: &mut self.log,
@@ -134,7 +139,31 @@ pub(crate) fn server_node() -> String {
 
 /// The server's factotum, revoking `revoked` serials.
 pub(crate) fn server_core(revoked: Option<u32>) -> Core {
+    server_core_users(revoked, None)
+}
+
+/// The directory these tests sign: uid 1001 is glenda, in group staff.
+pub(crate) const USERS: &str = "1001:glenda::\ng0:staff::glenda\n";
+
+/// The server's factotum with a signed user directory `users`.
+pub(crate) fn server_core_users(revoked: Option<u32>, users: Option<&str>) -> Core {
     let mut c = Core::new(0x1234_5678);
+    if let Some(body) = users {
+        use crypto::userdir::SignedUsersHeader;
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "meshsession-users-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("users");
+        let sig =
+            SignedUsersHeader::sign(&DalekEd25519, &AUTHORITY_SEED, 1, 1, DOM, body.as_bytes());
+        std::fs::write(&path, body).unwrap();
+        std::fs::write(dir.join("users.sig"), sig.to_bytes()).unwrap();
+        c.ctl(&format!("key proto=mesh_users dom={DOM} path={}", path.display()));
+    }
     c.ctl(&format!(
         "key proto=mesh_ca dom={DOM} kid=1 epoch=1 pub={}",
         hex(&DalekEd25519.pubkey_from_seed(&AUTHORITY_SEED))
@@ -180,7 +209,7 @@ fn run(
     aname: &str,
     groups: u64,
 ) -> Sides {
-    run_as(framing, client, client_dom, server, aname, groups, "", None)
+    run_as(framing, client, client_dom, server, aname, groups, "", false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -192,9 +221,9 @@ pub(crate) fn run_as(
     aname: &str,
     groups: u64,
     uname: &str,
-    owner: Option<(u32, &'static str)>,
+    interactive: bool,
 ) -> Sides {
-    run_with_crl(framing, client, client_dom, server, aname, groups, uname, owner, None)
+    run_with_crl(framing, client, client_dom, server, aname, groups, uname, interactive, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -206,7 +235,7 @@ pub(crate) fn run_with_crl(
     aname: &str,
     groups: u64,
     uname: &str,
-    owner: Option<(u32, &'static str)>,
+    interactive: bool,
     crl: Option<std::sync::Arc<LiveCrl>>,
 ) -> Sides {
     let (mut cs, mut ss) = UnixStream::pair().unwrap();
@@ -217,7 +246,7 @@ pub(crate) fn run_with_crl(
         let mut p = Params::new(DOM, "rexexec");
         p.framing = framing;
         p.required_groups = groups;
-        p.owner = owner;
+        p.interactive = interactive;
         let live = crl.as_deref();
         p.crl = live;
         let out = handshake_with(&mut ss, server, Role::Server, &p);
@@ -420,16 +449,10 @@ fn each_direction_rekeys_at_its_boundary() {
 #[test]
 fn the_session_user_is_the_certificates() {
     for framing in [Framing::Raw, Framing::Ninep] {
-        let spoof = run_as(
-            framing,
-            client_core(DOM, 3),
-            DOM,
-            server_core(None),
-            "rexexec",
-            0,
-            "glenda",
-            None,
-        );
+        let run = |server: Core, uname: &str, interactive| {
+            run_as(framing, client_core(DOM, 3), DOM, server, "rexexec", 0, uname, interactive)
+        };
+        let spoof = run(server_core(None), "glenda", false);
         let err = spoof.1.err().expect("a spoofed uname is refused");
         assert!(
             err.contains("uname glenda is not the certificate's user 1001"),
@@ -437,55 +460,43 @@ fn the_session_user_is_the_certificates() {
         );
         assert!(spoof.0.is_err() || framing == Framing::Ninep);
 
-        let named = run_as(
-            framing,
-            client_core(DOM, 3),
-            DOM,
-            server_core(None),
-            "rexexec",
-            0,
-            "1001",
-            None,
-        );
+        let named = run(server_core(None), "1001", false);
         assert_eq!(named.1.expect("the matching name").identity.uname, "1001");
-
-        let unnamed =
-            run_as(framing, client_core(DOM, 3), DOM, server_core(None), "rexexec", 0, "", None);
+        let unnamed = run(server_core(None), "", false);
         assert_eq!(unnamed.1.expect("no name").identity.uname, "1001", "derived, not substituted");
 
-        let owner = Some((1001, "glenda"));
-        let owned = run_as(
-            framing,
-            client_core(DOM, 3),
-            DOM,
-            server_core(None),
-            "rexexec",
-            0,
-            "glenda",
-            owner,
-        );
-        assert_eq!(owned.1.expect("the owner's local name").identity.uname, "glenda");
-        let other = run_as(
-            framing,
-            client_core(DOM, 3),
-            DOM,
-            server_core(None),
-            "rexexec",
-            0,
-            "1001",
-            owner,
-        );
-        assert!(other.1.is_err(), "the owner's uid is named glenda, not 1001");
+        // With the signed directory, factotum names the principal.
+        let listed = run(server_core_users(None, Some(USERS)), "glenda", true);
+        let s = listed.1.expect("a listed user logs in");
+        assert_eq!(s.identity.uname, "glenda", "{framing:?}");
+        assert_eq!(s.identity.groups, "staff");
+        let spoofed = run(server_core_users(None, Some(USERS)), "1001", true);
+        assert!(spoofed.1.is_err(), "the directory's name, not the uid, is the user");
+
+        // Interactive sessions need a directory entry (owner Q1).
+        let unlisted = run(server_core_users(None, Some("1002:bob::\n")), "", true);
+        let err = unlisted.1.err().expect("an unlisted user gets no interactive session");
+        assert!(err.contains("no directory entry"), "{framing:?}: {err}");
+        let nodir = run(server_core(None), "", true);
+        assert!(nodir.1.err().unwrap().contains("no directory entry"), "{framing:?}");
+        let mesh = run(server_core_users(None, Some("1002:bob::\n")), "", false);
+        assert_eq!(mesh.1.expect("non-interactive").identity.uname, "1001", "the decimal uid");
     }
 }
 
 #[test]
 fn a_node_certificate_opens_no_user_session() {
     for framing in [Framing::Raw, Framing::Ninep] {
-        let node = client_core_flags(DOM, 3, CertFlags::NODE);
-        let (_, s, _, _) = run_as(framing, node, DOM, server_core(None), "rexexec", 0, "", None);
-        assert!(s.err().unwrap().contains("node certificate"), "{framing:?}");
+        for interactive in [false, true] {
+            let node = client_core_flags(DOM, 3, CertFlags::NODE);
+            let server = server_core_users(None, Some(USERS));
+            let (_, s, _, _) = run_as(framing, node, DOM, server, "rexexec", 0, "", interactive);
+            assert!(s.err().unwrap().contains("node certificate"), "{framing:?} {interactive}");
+        }
     }
-    assert!(derive_user(0, CertFlags::NODE, "", None).is_err());
-    assert_eq!(derive_user(0, CertFlags::NODE | CertFlags::USER, "", None), Ok("0".into()));
+    assert!(derive_user(1001, CertFlags::NODE, Some("glenda"), "", false).is_err());
+    assert!(derive_user(1001, CertFlags::USER, None, "", false).is_err(), "no authinfo");
+    assert_eq!(derive_user(1001, CertFlags::USER, Some("1001"), "", false), Ok("1001".into()));
+    assert!(derive_user(1001, CertFlags::USER, Some("1001"), "", true).is_err());
+    assert_eq!(derive_user(1001, CertFlags::USER, Some("glenda"), "", true), Ok("glenda".into()));
 }

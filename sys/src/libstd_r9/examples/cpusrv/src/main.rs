@@ -18,10 +18,10 @@ fn usage(program: &str) {
         "usage:
   {program} serve [addr=<host:port>] dom=<name> [factotum_rpc=<path>]
                [max_msize=<u32>] [required_groups=<0x...|dec>] [epoch=<u16>]
-               [owner=<uid>]   (the principal whose sessions run as this user)
                [crl=<path>] [ca=<64hex>] [crl_poll=<secs>]
                (addr defaults to 0.0.0.0:17010, the cpu port; the CRL to
-               /n/dom/<dom>/revoked.roar, its authority to factotum's mesh_ca)
+               /n/dom/<dom>/revoked.roar, its authority to factotum's mesh_ca;
+               a caller needs a row in factotum's mesh_users directory)
   {program} session dom=<name> [the same options]   (the call on fds 0 and 1)
   {}",
         cpusrv::client::USAGE
@@ -57,10 +57,6 @@ fn config(args: &[String]) -> Result<SessionConfig, String> {
         epoch: match arg(args, "epoch") {
             Some(v) => v.parse::<u16>().map_err(|_| "bad epoch".to_string())?,
             None => 1,
-        },
-        owner_uid: match arg(args, "owner") {
-            Some(v) => Some(v.parse::<u32>().map_err(|_| "bad owner uid".to_string())?),
-            None => None,
         },
         crl_poll: match arg(args, "crl_poll") {
             Some(v) => std::time::Duration::from_secs(

@@ -12,6 +12,12 @@
 //! * Two framings: [`Framing::Raw`] for services that are not 9P
 //!   ([`raw`]: hello, status, Message 2), and [`Framing::Ninep`], cpusrv's
 //!   plain `9P2000.aead` `Tversion`/`Tauth`/`Twrite`/`Tread` ([`ninep`]).
+//! * The caller's identity is factotum's: after `done` the server asks
+//!   factotum's `authinfo` (the name — the signed user directory's, or the
+//!   decimal uid — and the `#¤/caphash` capability) and `attr`
+//!   (`peergroups`).  An interactive server starts `need=user`, so factotum
+//!   itself refuses a node certificate and a user missing from the
+//!   directory ([`derive_user`]).
 //! * [`require_groups`]: the caller's grant must carry every bit of a mask
 //!   (cpusrv's `cpu_access`).
 //! * [`MeshSession::sealed`]: a [`SealedStream`] over the conversation,
@@ -75,8 +81,9 @@ pub struct Params<'a> {
     pub required_groups: u64,
     /// The server's epoch, announced in the 9P framing's `Rversion`.
     pub epoch: u16,
-    /// The principal a server maps to a local user name ([`derive_user`]).
-    pub owner: Option<(u32, &'a str)>,
+    /// An interactive session (cpu, rexexec): factotum's `need=user`, and
+    /// the user must have a directory entry ([`derive_user`]).
+    pub interactive: bool,
     /// The domain CRL a server admits new sessions by
     /// ([`LiveCrl::admit_new`]) and checks the caller's grant against.
     pub crl: Option<&'a LiveCrl>,
@@ -94,15 +101,16 @@ impl<'a> Params<'a> {
             max_msize: 65_536,
             required_groups: 0,
             epoch: 1,
-            owner: None,
+            interactive: false,
             crl: None,
         }
     }
 }
 
-/// Who the other end proved to be.  On a server every field comes from the
-/// grant factotum signed, `uname` by [`derive_user`]; on a client
-/// the principal fields are zero and `peer_node_id` is the server's node.
+/// Who the other end proved to be.  On a server every field comes from
+/// factotum: the grant it signed, `uname` and `cap` from its `authinfo`
+/// ([`derive_user`]) and `groups` from its `attr`; on a client the principal
+/// fields are zero and `peer_node_id` is the server's node.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MeshIdentity {
     pub uname: String,
@@ -114,11 +122,18 @@ pub struct MeshIdentity {
     pub server_epoch: u16,
     pub cap_token: [u8; 32],
     pub peer_node_id: [u8; 16],
+    /// factotum's `#¤/capuse` capability to become `uname` (empty when this
+    /// process may not mint one).
+    pub cap: String,
+    /// The directory's names for the caller's groups (`peergroups`).
+    pub groups: String,
 }
 
 impl MeshIdentity {
-    fn from_grant(uname: String, g: &ninep::AuthenticatedClientIdentity) -> Self {
+    pub(crate) fn from_grant(uname: String, g: &ninep::AuthenticatedClientIdentity) -> Self {
         MeshIdentity {
+            cap: String::new(),
+            groups: String::new(),
             uname,
             principal_uid: g.principal_uid,
             leaf_serial: g.leaf_serial,
@@ -170,35 +185,36 @@ impl MeshSession {
     }
 }
 
-/// The session user a verified grant names.
+/// The session user: the name factotum's `authinfo` gave the caller.
 ///
-/// Only the certificate decides: it must carry a user principal
-/// (`CertFlags::USER`; a node's certificate opens no user session), and
-/// until the domain's signed user directory exists the user's name is the
-/// principal's decimal uid, or the local name `owner` gives that one
-/// principal.  A name the client sent is accepted only when it is that
-/// name; it never replaces it.
-///
-/// This is the one identity step: when the signed user directory
-/// (`/n/dom/<dom>/users`) lands it becomes "refuse an interactive session
-/// unless the principal is listed", the listed name standing for the uid.
+/// factotum names a user certificate's principal (`CertFlags::USER`, uid
+/// neither 0 nor the anonymous one) by its row in the domain's signed user
+/// directory, or its decimal uid; a node certificate gets no authinfo
+/// (`name` is `None`) and opens no user session.  An interactive session
+/// (owner decision Q1: cpu, rexexec, console) needs a directory entry, as
+/// `crypto::userdir::interactive_name` has it: factotum's `need=user`
+/// refuses the rest, and a bare decimal uid is refused here as well.  A name
+/// the client sent is accepted only when it is that name; it never
+/// replaces it.
 pub fn derive_user(
     principal_uid: u32,
     cert_flags: u8,
+    name: Option<&str>,
     claimed: &str,
-    owner: Option<(u32, &str)>,
+    interactive: bool,
 ) -> Result<String, String> {
-    if cert_flags & crypto::cert::CertFlags::USER == 0 {
+    let Some(name) = name.filter(|_| cert_flags & crypto::cert::CertFlags::USER != 0) else {
         return Err("Eperm: a node certificate cannot open a user session".into());
-    }
-    let name = match owner {
-        Some((uid, name)) if uid == principal_uid => name.to_string(),
-        _ => principal_uid.to_string(),
     };
+    if interactive && name == principal_uid.to_string() {
+        return Err(format!(
+            "Eperm: uid {principal_uid} has no directory entry; an interactive session needs one"
+        ));
+    }
     if !claimed.is_empty() && claimed != name {
         return Err(format!("Eperm: uname {claimed} is not the certificate's user {name}"));
     }
-    Ok(name)
+    Ok(name.to_string())
 }
 
 /// The per-packet guard that closes a sealed stream once `crl` revokes `id`.
@@ -286,11 +302,18 @@ pub fn handshake_with<S: Read + Write, R: RpcLine>(
         }
         (Role::Server, Framing::Raw) => {
             let mut f = ServerFactotum::new(rpc);
-            let out =
-                raw::server(stream, &mut f, p.dom, p.aname, p.required_groups, p.owner, p.crl)?;
+            let out = raw::server(
+                stream,
+                &mut f,
+                p.dom,
+                p.aname,
+                p.required_groups,
+                p.interactive,
+                p.crl,
+            )?;
             Ok(MeshSession {
                 role,
-                identity: MeshIdentity::from_grant(out.uname.clone(), &out.identity),
+                identity: out.mesh_identity(),
                 msize: p.max_msize,
                 h0: out.h0,
                 secret: Zeroizing::new(out.session_secret),
@@ -306,12 +329,12 @@ pub fn handshake_with<S: Read + Write, R: RpcLine>(
                 p.max_msize,
                 p.required_groups,
                 p.epoch,
-                p.owner,
+                p.interactive,
                 p.crl,
             )?;
             Ok(MeshSession {
                 role,
-                identity: MeshIdentity::from_grant(out.uname.clone(), &out.identity),
+                identity: out.mesh_identity(),
                 msize: out.negotiated_msize,
                 h0: out.h0,
                 secret: Zeroizing::new(out.session_secret),

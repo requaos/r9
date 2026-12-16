@@ -138,8 +138,6 @@ pub struct NoiseIk {
     pub rpc: RpcSource,
     /// The domain CRL: no session starts while it is stale.
     pub crl: Option<Arc<LiveCrl>>,
-    /// The server: the principal that runs as `owner.1` (`owner=<uid>`).
-    pub owner: Option<(u32, String)>,
     /// The client: the name it claims (`rx -l`), or none.
     pub uname: String,
     /// The client: more factotum attributes (`node=` is looked up when absent).
@@ -158,7 +156,6 @@ impl NoiseIk {
                     as Box<dyn RpcLine>)
             }),
             crl,
-            owner: None,
             uname: String::new(),
             keyspec: String::new(),
             dom_root: meshsession::peers::dom_root(dom),
@@ -177,7 +174,7 @@ impl AuthMethod for NoiseIk {
     fn server(&mut self, call: &mut dyn ReadWrite) -> Result<MeshSession, String> {
         let mut p = Params::new(&self.dom, REXEC_ANAME);
         p.required_groups = REXEC_GROUPS;
-        p.owner = self.owner.as_ref().map(|(uid, name)| (*uid, name.as_str()));
+        p.interactive = true;
         p.crl = self.crl.as_deref();
         let rpc = (self.rpc)()?;
         handshake_with(&mut &mut *call, rpc, Role::Server, &p)
@@ -516,12 +513,18 @@ where
     if user == "none" {
         return fail(stderr, "rexexec by none disallowed".into());
     }
-    // No capability to become another user rides the mesh grant yet.
-    if user != me {
+    // The caller is switched in with factotum's capability (auth_chuid).
+    if user != me && session.identity.cap.is_empty() {
         return fail(
             stderr,
             format!("{user}: calls here run as {me}; no capability to become {user}"),
         );
+    }
+    if user != me {
+        if let Err(e) = id.capuse(&session.identity.cap) {
+            return fail(stderr, format!("capuse {user}: {e}"));
+        }
+        id.mount_factotum();
     }
     if let Err(e) = id.newns(&user, None) {
         return fail(stderr, format!("newns {user}: {e}"));
@@ -569,12 +572,12 @@ pub fn server_domain(ctl: &str) -> Option<String> {
     })
 }
 
-/// `rexexec [dom=<d>] [owner=<uid>] [crl=<path>] [netdir]`: run by listen
-/// with the call on fds 0 and 1; it never listens itself.  The domain
-/// defaults to factotum's `mesh_id role=server` key, the CRL to
-/// `/n/dom/<dom>/revoked.roar`.  `owner=` names the one principal whose
-/// calls run as this process's user; every other principal is its decimal
-/// uid, which this process has no capability to become.
+/// `rexexec [dom=<d>] [crl=<path>] [netdir]`: run by listen with the call
+/// on fds 0 and 1; it never listens itself.  The domain defaults to
+/// factotum's `mesh_id role=server` key, the CRL to
+/// `/n/dom/<dom>/revoked.roar`.  The call is interactive: the caller needs
+/// an entry in the domain's signed user directory, and is switched in with
+/// the capability factotum's `authinfo` mints.
 pub fn cmd_rexexec(args: &[String], stderr: &mut dyn Write) -> i32 {
     let a = match Args::parse(args, "") {
         Ok(a) => a,
@@ -603,15 +606,6 @@ pub fn cmd_rexexec(args: &[String], stderr: &mut dyn Write) -> i32 {
         });
     let me = meshsession::local_user();
     let mut method = NoiseIk::live(&dom, crl);
-    if let Some(uid) = opt("owner") {
-        match uid.parse() {
-            Ok(uid) => method.owner = Some((uid, me.clone())),
-            Err(_) => {
-                let _ = writeln!(stderr, "rexexec: bad owner uid {uid}");
-                return 2;
-            }
-        }
-    }
     let hangup: Hangup = Arc::new(|| {
         let pid = CHILD.load(Ordering::SeqCst);
         if pid != 0 {

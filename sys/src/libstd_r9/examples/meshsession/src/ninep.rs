@@ -39,10 +39,29 @@ pub struct AuthenticatedClientIdentity {
     pub cert_flags: u8,
 }
 
+/// What factotum says of the caller once the handshake is done: its
+/// `authinfo` name and capability (none for a node certificate) and its
+/// `attr` `peergroups`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FactotumPeer {
+    pub name: Option<String>,
+    pub cap: String,
+    pub groups: String,
+}
+
 /// The local factotum's responder side.
 pub trait FactotumRpc {
     /// Start `role=server` for `domain`.
     fn start_server(&mut self, domain: &str) -> Result<(), String>;
+    /// Start `role=server`, with `need=user` for an interactive session.
+    fn start_server_need(&mut self, domain: &str, need_user: bool) -> Result<(), String> {
+        if need_user {
+            return Err("this factotum cannot check an interactive user".into());
+        }
+        self.start_server(domain)
+    }
+    /// After `done`: the caller's name, capability and groups.
+    fn peer(&mut self) -> Result<FactotumPeer, String>;
     /// Feed Message 1 and return Message 2.
     fn write_msg1(&mut self, msg1: &[u8; MSG1_LEN]) -> Result<[u8; MSG2_LEN], String>;
     /// Read the session secret and identity.
@@ -56,6 +75,17 @@ pub struct Phase1Outcome {
     pub negotiated_msize: u32,
     pub uname: String,
     pub identity: AuthenticatedClientIdentity,
+    pub peer: FactotumPeer,
+}
+
+impl Phase1Outcome {
+    pub(crate) fn mesh_identity(&self) -> crate::MeshIdentity {
+        crate::MeshIdentity {
+            cap: self.peer.cap.clone(),
+            groups: self.peer.groups.clone(),
+            ..crate::MeshIdentity::from_grant(self.uname.clone(), &self.identity)
+        }
+    }
 }
 
 impl Drop for Phase1Outcome {
@@ -87,7 +117,7 @@ pub fn run_responder_phase1<RW: Read + Write, F: FactotumRpc>(
         max_msize,
         required_cpu_group_mask,
         server_epoch,
-        None,
+        false,
         None,
     )
 }
@@ -95,8 +125,8 @@ pub fn run_responder_phase1<RW: Read + Write, F: FactotumRpc>(
 /// Run the four plain exchanges over `conn`, the `Tauth` naming one of `anames`.
 ///
 /// The outcome's `uname` is the session user [`crate::derive_user`] takes
-/// from the verified grant (`owner` names the one principal this server
-/// maps to a local name); the `Tauth` uname is only checked against it.
+/// from factotum's `authinfo` (`interactive` starts factotum `need=user`);
+/// the `Tauth` uname is only checked against it.
 /// With `crl`, a stale CRL refuses the `Tauth` and a revoked grant the
 /// session ([`crate::crl`]).
 #[allow(clippy::too_many_arguments)]
@@ -108,7 +138,7 @@ pub fn run_responder<RW: Read + Write, F: FactotumRpc>(
     max_msize: u32,
     required_cpu_group_mask: u64,
     server_epoch: u16,
-    owner: Option<(u32, &str)>,
+    interactive: bool,
     crl: Option<&crate::LiveCrl>,
 ) -> Result<Phase1Outcome, String> {
     let mut transcript = Blake3::new();
@@ -139,7 +169,10 @@ pub fn run_responder<RW: Read + Write, F: FactotumRpc>(
         send(conn, &mut transcript, Msg::Rerror { tag, ename: e.clone().into_bytes() })?;
         return Err(e);
     }
-    factotum.start_server(auth_domain)?;
+    if let Err(e) = factotum.start_server_need(auth_domain, interactive) {
+        send(conn, &mut transcript, Msg::Rerror { tag, ename: e.clone().into_bytes() })?;
+        return Err(e);
+    }
     send(conn, &mut transcript, Msg::Rauth { tag, aqid: auth_qid() })?;
 
     let reply = exchange(conn, &mut transcript)?;
@@ -152,13 +185,10 @@ pub fn run_responder<RW: Read + Write, F: FactotumRpc>(
     let msg1: [u8; MSG1_LEN] = data.try_into().map_err(|_| "malformed Msg1 Twrite")?;
     let msg2 = match factotum.write_msg1(&msg1) {
         Ok(msg2) => msg2,
-        Err(_) => {
-            send(
-                conn,
-                &mut transcript,
-                Msg::Rerror { tag, ename: b"Eperm: MeshCert chain invalid or revoked".to_vec() },
-            )?;
-            return Err("factotum refused the initiator certificate".into());
+        Err(e) => {
+            let why = format!("Eperm: {e}");
+            send(conn, &mut transcript, Msg::Rerror { tag, ename: why.clone().into_bytes() })?;
+            return Err(why);
         }
     };
     send(conn, &mut transcript, Msg::Rwrite { tag, count: MSG1_LEN as u32 })?;
@@ -173,6 +203,7 @@ pub fn run_responder<RW: Read + Write, F: FactotumRpc>(
     send(conn, &mut transcript, Msg::Rread { tag, data: msg2.to_vec() })?;
 
     let (mut session_secret, mut identity) = factotum.read_done()?;
+    let peer = factotum.peer()?;
     if let Err(e) = crate::check_grant(crl, &identity) {
         session_secret.fill(0);
         identity.cap_token.fill(0);
@@ -190,9 +221,15 @@ pub fn run_responder<RW: Read + Write, F: FactotumRpc>(
         return Err("Eperm: caller MeshCert lacks the cpu_access group".into());
     }
     let claimed = String::from_utf8(uname).map_err(|_| "non-UTF8 uname".to_string());
-    let uname = match claimed
-        .and_then(|c| crate::derive_user(identity.principal_uid, identity.cert_flags, &c, owner))
-    {
+    let uname = match claimed.and_then(|c| {
+        crate::derive_user(
+            identity.principal_uid,
+            identity.cert_flags,
+            peer.name.as_deref(),
+            &c,
+            interactive,
+        )
+    }) {
         Ok(u) => u,
         Err(e) => {
             session_secret.fill(0);
@@ -209,6 +246,7 @@ pub fn run_responder<RW: Read + Write, F: FactotumRpc>(
         negotiated_msize,
         uname,
         identity,
+        peer,
     })
 }
 
@@ -461,6 +499,11 @@ mod tests {
                 self.session_secret.ok_or("no session secret")?,
                 self.identity.ok_or("no identity")?,
             ))
+        }
+
+        fn peer(&mut self) -> Result<FactotumPeer, String> {
+            let uid = self.identity.ok_or("no identity")?.principal_uid;
+            Ok(FactotumPeer { name: Some(uid.to_string()), ..FactotumPeer::default() })
         }
     }
 

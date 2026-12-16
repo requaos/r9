@@ -46,7 +46,10 @@ impl Env for TestEnv {
         }
     }
     fn register_caphash(&mut self, _: &[u8; 20]) -> bool {
-        false
+        true
+    }
+    fn read_file(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        std::fs::read(path).map_err(|e| format!("{path}: {e}"))
     }
     fn get_as_tickets(
         &mut self,
@@ -74,6 +77,7 @@ macro_rules! ctx {
             owner: "glenda",
             askforkeys: false,
             sflag: false,
+            legacy: false,
             debug: &mut $s.debug,
             seqnum: &mut $s.seq,
             log: &mut $s.log,
@@ -162,19 +166,36 @@ fn live_crl() -> (Arc<LiveCrl>, std::path::PathBuf) {
     (Arc::new(LiveCrl::open(&path, DOM, authority())), path)
 }
 
-fn server_core() -> Core {
-    Core::new(
-        0x1234_5678,
-        &[
-            format!(
-                "key proto=mesh_ca dom={DOM} kid=1 epoch=1 pub={}",
-                hex(&DalekEd25519.pubkey_from_seed(&CA))
-            ),
-            format!("key proto=mesh_id role=server dom={DOM} !priv={}", hex(&SERVER)),
-            format!("key proto=mesh_peer dom={DOM} !psk={}", hex(&PSK)),
-        ],
-    )
+/// The server's factotum, with the signed user directory `users`.
+fn server_core(users: Option<&str>) -> Core {
+    let mut keys = vec![
+        format!(
+            "key proto=mesh_ca dom={DOM} kid=1 epoch=1 pub={}",
+            hex(&DalekEd25519.pubkey_from_seed(&CA))
+        ),
+        format!("key proto=mesh_id role=server dom={DOM} !priv={}", hex(&SERVER)),
+        format!("key proto=mesh_peer dom={DOM} !psk={}", hex(&PSK)),
+    ];
+    if let Some(body) = users {
+        use crypto::userdir::SignedUsersHeader;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cpusrv-e2e-users-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sig = SignedUsersHeader::sign(&DalekEd25519, &CA, 1, 1, DOM, body.as_bytes());
+        std::fs::write(dir.join("users"), body).unwrap();
+        std::fs::write(dir.join("users.sig"), sig.to_bytes()).unwrap();
+        keys.push(format!("key proto=mesh_users dom={DOM} path={}", dir.join("users").display()));
+    }
+    Core::new(0x1234_5678, &keys)
 }
+
+/// uid 1001 is glenda, the session process's own user.
+const GLENDA: Option<&str> = Some("1001:glenda::\n");
 
 fn node() -> String {
     hex(&node_id_from_pubkey(&X25519.pubkey_from_secret(&SERVER)))
@@ -349,6 +370,7 @@ struct SessionLog {
     spec: Option<ShellSpec>,
     cons: Option<Vec<u8>>,
     notes: Vec<(u32, String)>,
+    caps: Vec<String>,
     /// The shell's one request after the test let it go on.
     after: Option<bool>,
 }
@@ -376,6 +398,10 @@ impl SessionOs for FakeSession {
     type Mountable = UnixStream;
     fn current_user(&mut self) -> String {
         "glenda".into()
+    }
+    fn capuse(&mut self, cap: &str) -> Result<(), String> {
+        self.log.lock().unwrap().caps.push(cap.to_string());
+        Ok(())
     }
     fn newns(&mut self, user: &str) -> Result<(), String> {
         self.log.lock().unwrap().newns.push(user.into());
@@ -474,23 +500,23 @@ struct Outcome {
 }
 
 fn run(cmd: Option<&str>, dir_exists: bool, groups_required: u64) -> Outcome {
-    run_owned(cmd, dir_exists, groups_required, Some(1001))
+    run_owned(cmd, dir_exists, groups_required, GLENDA)
 }
 
 fn run_owned(
     cmd: Option<&str>,
     dir_exists: bool,
     groups_required: u64,
-    owner: Option<u32>,
+    users: Option<&'static str>,
 ) -> Outcome {
-    run_full(cmd, dir_exists, groups_required, owner, live_crl().0, None, None)
+    run_full(cmd, dir_exists, groups_required, users, live_crl().0, None, None)
 }
 
 fn run_full(
     cmd: Option<&str>,
     dir_exists: bool,
     groups_required: u64,
-    owner: Option<u32>,
+    users: Option<&'static str>,
     crl: Arc<LiveCrl>,
     hold: Option<Hold>,
     tree: Option<std::path::PathBuf>,
@@ -525,10 +551,9 @@ fn run_full(
             max_msize: 65_536,
             required_groups: groups_required,
             epoch: 1,
-            owner_uid: owner,
             crl_poll: Duration::from_millis(10),
         };
-        let mut f = ServerFactotum::new(server_core());
+        let mut f = ServerFactotum::new(server_core(users));
         let out = start_session(conn, &mut f, &cfg, crl, &mut os, 1_000);
         let status = out.map(|mut running| running.shell.wait());
         let _ = hangup.shutdown(std::net::Shutdown::Both);
@@ -550,6 +575,8 @@ fn run_full(
             None => format!("dom={DOM} node={}", node()),
         },
         cmd: cmd.map(str::to_string),
+        // The terminal's user is the directory's name for uid 1001.
+        user: users.and_then(|u| u.contains(":alice:").then(|| "alice".to_string())),
         ..ClientOpts::default()
     };
     if let Some(mut w) = note_w.take() {
@@ -653,12 +680,27 @@ fn harvey_flags_parse_and_legacy_methods_are_refused() {
 }
 
 #[test]
-fn a_principal_this_server_cannot_become_gets_no_session() {
+fn an_interactive_session_needs_a_directory_entry() {
     let out = run_owned(Some(" echo hi"), true, 0, None);
-    assert!(out.client.is_err(), "uname glenda is not the certificate's user 1001");
+    let err = out.client.expect_err("no directory");
+    assert!(err.contains("no directory entry"), "{err}");
     assert!(out.log.lock().unwrap().spec.is_none());
-    let out = run_owned(Some(" echo hi"), true, 0, Some(77));
-    assert!(out.client.is_err(), "another principal is the owner");
+    let out = run_owned(Some(" echo hi"), true, 0, Some("77:glenda::\n"));
+    assert!(out.client.is_err(), "uid 1001 is not listed");
+    assert!(out.log.lock().unwrap().spec.is_none());
+}
+
+#[test]
+fn the_caller_is_switched_in_with_factotums_capability() {
+    let out = run_owned(Some(" echo hi"), true, 0, Some("1001:alice::\n"));
+    assert_eq!(out.client, Ok(0));
+    let log = out.log.lock().unwrap();
+    assert_eq!(log.caps.len(), 1, "one capuse");
+    assert!(log.caps[0].starts_with("glenda@alice@"), "{:?}", log.caps);
+    assert_eq!(log.newns, ["alice"]);
+    let spec = log.spec.clone().unwrap();
+    assert!(spec.env.contains(&("user".into(), "alice".into())));
+    assert!(spec.env.contains(&("home".into(), "/usr/alice".into())));
 }
 
 #[test]
@@ -667,7 +709,7 @@ fn a_stale_crl_refuses_the_session() {
     let old = std::time::SystemTime::now() - Duration::from_secs(3 * 86_400);
     std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
     let stale = Arc::new(LiveCrl::open(&path, DOM, authority()));
-    let out = run_full(Some(" echo hi"), true, 0, Some(1001), stale, None, None);
+    let out = run_full(Some(" echo hi"), true, 0, GLENDA, stale, None, None);
     let err = out.client.expect_err("refused while the CRL is stale");
     assert!(err.contains("refreshed"), "{err}");
     assert!(out.log.lock().unwrap().spec.is_none(), "no shell");
@@ -681,7 +723,7 @@ fn revoking_the_caller_mid_session_hangs_the_session_up() {
     let hold = Hold { ready: ready_tx, go: go_rx };
     let session_crl = Arc::clone(&crl);
     let runner = thread::spawn(move || {
-        run_full(Some(" cat"), true, 0, Some(1001), session_crl, Some(hold), None)
+        run_full(Some(" cat"), true, 0, GLENDA, session_crl, Some(hold), None)
     });
     ready.recv_timeout(Duration::from_secs(10)).expect("the session is live");
     publish_crl(&path, 2, &[701]);
@@ -712,12 +754,11 @@ fn the_servers_node_is_looked_up_in_the_domain_tree() {
         format!("node={}\nendpoint=10.0.0.2!17010\nstatus=healthy\nserial=7\n", node()),
     )
     .unwrap();
-    let out =
-        run_full(Some(" echo hi"), true, 0, Some(1001), live_crl().0, None, Some(tree.clone()));
+    let out = run_full(Some(" echo hi"), true, 0, GLENDA, live_crl().0, None, Some(tree.clone()));
     let err = out.client.expect_err("an uncertified node is not looked up");
     assert!(err.contains("-k node="), "{err}");
 
     std::fs::write(tree.join("peers").join(format!("{}.cert", node())), [0u8; 152]).unwrap();
-    let out = run_full(Some(" echo hi"), true, 0, Some(1001), live_crl().0, None, Some(tree));
+    let out = run_full(Some(" echo hi"), true, 0, GLENDA, live_crl().0, None, Some(tree));
     assert_eq!(out.client, Ok(0), "no node= given; the projection named it");
 }

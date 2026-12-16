@@ -36,7 +36,10 @@ impl Env for TestEnv {
         }
     }
     fn register_caphash(&mut self, _: &[u8; 20]) -> bool {
-        false
+        true
+    }
+    fn read_file(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        std::fs::read(path).map_err(|e| format!("{path}: {e}"))
     }
     fn get_as_tickets(
         &mut self,
@@ -81,6 +84,7 @@ impl Core {
             owner: "glenda",
             askforkeys: false,
             sflag: false,
+            legacy: false,
             debug: &mut self.debug,
             seqnum: &mut self.seq,
             log: &mut self.log,
@@ -97,6 +101,7 @@ impl RpcLine for Core {
             owner: "glenda",
             askforkeys: false,
             sflag: false,
+            legacy: false,
             debug: &mut self.debug,
             seqnum: &mut self.seq,
             log: &mut self.log,
@@ -119,7 +124,20 @@ fn node() -> String {
     hex(&node_id_from_pubkey(&X25519.pubkey_from_secret(&SERVER)))
 }
 
+/// uid 1001 is glenda, the rexexec process's own user.
+const GLENDA: &str = "1001:glenda::\n";
+
 fn server_core() -> Core {
+    server_core_users(GLENDA)
+}
+
+/// The server's factotum with the signed user directory `users`.
+fn server_core_users(users: &str) -> Core {
+    use crypto::userdir::SignedUsersHeader;
+    let dir = scratch("users");
+    let sig = SignedUsersHeader::sign(&DalekEd25519, &CA, 1, 1, DOM, users.as_bytes());
+    std::fs::write(dir.join("users"), users).unwrap();
+    std::fs::write(dir.join("users.sig"), sig.to_bytes()).unwrap();
     Core::new(
         0x1234_5678,
         &[
@@ -129,6 +147,7 @@ fn server_core() -> Core {
             ),
             format!("key proto=mesh_id role=server dom={DOM} !priv={}", hex(&SERVER)),
             format!("key proto=mesh_peer dom={DOM} !psk={}", hex(&PSK)),
+            format!("key proto=mesh_users dom={DOM} path={}", dir.join("users").display()),
         ],
     )
 }
@@ -220,7 +239,6 @@ fn method(core: Core, crl: Arc<LiveCrl>) -> NoiseIk {
             once.take().map(|c| Box::new(c) as Box<dyn RpcLine>).ok_or_else(|| "used".to_string())
         }),
         crl: Some(crl),
-        owner: None,
         uname: String::new(),
         keyspec: String::new(),
         dom_root: PathBuf::from("/nonexistent"),
@@ -316,8 +334,7 @@ fn rx_runs_a_command_on_rexexec_over_the_mesh() {
     let (crl, _) = crl();
     let (cs, ss) = UnixStream::pair().unwrap();
     let seen = Seen::default();
-    let mut srv = method(server_core(), Arc::clone(&crl));
-    srv.owner = Some((1001, "glenda".into()));
+    let srv = method(server_core(), Arc::clone(&crl));
     let server = serve(srv, ss, Box::new(Upcase(seen.clone())), no_hangup());
 
     let mut cli = method(client_core(CertFlags::NODE | CertFlags::USER, 0x1), crl);
@@ -338,7 +355,7 @@ fn rx_runs_a_command_on_rexexec_over_the_mesh() {
     assert_eq!(String::from_utf8(err).unwrap(), "warn\n", "stderr stays apart");
     assert_eq!(seen.cmd.lock().unwrap().as_deref(), Some("tr a-z A-Z"));
     assert_eq!(served.id.namespaces, [("glenda".to_string(), None)]);
-    assert!(served.id.caps.is_empty(), "no ticket capability is used");
+    assert!(served.id.caps.is_empty(), "already the user: no capability is used");
 }
 
 /// The call the server sees, run to its end; nothing must have run.
@@ -386,25 +403,46 @@ fn rx_against(srv: NoiseIk, client: Core) -> (i32, String, Served) {
 }
 
 #[test]
-fn rexexec_refuses_node_certs_strangers_and_callers_without_the_group() {
+fn rexexec_refuses_node_certs_unlisted_users_and_callers_without_the_group() {
     let (crl, _) = crl();
-    let owned = |c: &Arc<LiveCrl>| {
-        let mut m = method(server_core(), Arc::clone(c));
-        m.owner = Some((1001, "glenda".into()));
-        m
-    };
-    let (status, err, served) = rx_against(owned(&crl), client_core(CertFlags::NODE, 0x1));
+    let srv = |c: &Arc<LiveCrl>| method(server_core(), Arc::clone(c));
+    let (status, err, served) = rx_against(srv(&crl), client_core(CertFlags::NODE, 0x1));
     assert_eq!((status, served.status), (1, 1));
     assert!(err.contains("node certificate"), "{err}");
 
-    let (_, err, _) = rx_against(owned(&crl), client_core(CertFlags::NODE | CertFlags::USER, 0x2));
+    let (_, err, _) = rx_against(srv(&crl), client_core(CertFlags::NODE | CertFlags::USER, 0x2));
     assert!(err.contains("lacks required groups 0x1"), "{err}");
 
-    let stranger = method(server_core(), Arc::clone(&crl));
-    let (status, _, served) =
-        rx_against(stranger, client_core(CertFlags::NODE | CertFlags::USER, 1));
+    let unlisted = method(server_core_users("1002:bob::\n"), Arc::clone(&crl));
+    let (status, err, _) = rx_against(unlisted, client_core(CertFlags::NODE | CertFlags::USER, 1));
     assert_eq!(status, 1);
-    assert!(served.stderr.contains("no capability to become 1001"), "{}", served.stderr);
+    assert!(err.contains("no directory entry"), "{err}");
+}
+
+#[test]
+fn rexexec_switches_the_caller_in_with_factotums_capability() {
+    let (crl, _) = crl();
+    let (cs, ss) = UnixStream::pair().unwrap();
+    let seen = Seen::default();
+    let srv = method(server_core_users("1001:alice::\n"), Arc::clone(&crl));
+    let server = serve(srv, ss, Box::new(Upcase(seen.clone())), no_hangup());
+    let mut cli = method(client_core(CertFlags::NODE | CertFlags::USER, 1), crl);
+    cli.keyspec = format!("node={}", node());
+    cli.uname = "alice".into();
+    let mut out = Vec::new();
+    let status = rx_with(
+        &mut cli,
+        &args(&["-l", "alice", "10.0.0.2", "id"]),
+        dialer(cs),
+        Box::new(std::io::Cursor::new(b"x".to_vec())),
+        &mut out,
+        &mut Vec::new(),
+    );
+    let served = server.join().unwrap();
+    assert_eq!((status, out.as_slice()), (3, &b"X"[..]), "{}", served.stderr);
+    assert_eq!(served.id.caps.len(), 1);
+    assert!(served.id.caps[0].starts_with("glenda@alice@"), "{:?}", served.id.caps);
+    assert_eq!(served.id.namespaces, [("alice".to_string(), None)]);
 }
 
 #[test]
@@ -488,8 +526,7 @@ fn revoking_the_caller_mid_call_hangs_it_up() {
     let wrote = Arc::new(Mutex::new(None));
     let hung = Arc::new(AtomicBool::new(false));
     let h = Arc::clone(&hung);
-    let mut srv = method(server_core(), Arc::clone(&crl));
-    srv.owner = Some((1001, "glenda".into()));
+    let srv = method(server_core(), Arc::clone(&crl));
     let runner = Held { ready: ready_tx, go: go_rx, wrote: Arc::clone(&wrote) };
     let server =
         serve(srv, ss, Box::new(runner), Arc::new(move || h.store(true, Ordering::SeqCst)));

@@ -12,7 +12,7 @@ use std::io::{Read, Write};
 
 use crypto::noise_ik::{MSG1_LEN, MSG2_LEN};
 
-use crate::ninep::{AuthenticatedClientIdentity, FactotumRpc};
+use crate::ninep::{AuthenticatedClientIdentity, FactotumPeer, FactotumRpc};
 
 /// The server `done` after `ok done `: 80 shared bytes and the 26-byte grant.
 pub const SERVER_DONE_LEN: usize = 32 + 32 + 16 + 4 * 4 + 8 + 2 + 1;
@@ -134,14 +134,57 @@ fn check_domain(domain: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The `authinfo` reply's four length-prefixed strings (Plan 9 `convM2AI`).
+fn authinfo_fields(wire: &[u8]) -> Option<[Vec<u8>; 4]> {
+    let mut at = 0;
+    let mut next = || {
+        let n = u16::from_le_bytes([*wire.get(at)?, *wire.get(at + 1)?]) as usize;
+        let field = wire.get(at + 2..at + 2 + n)?.to_vec();
+        at += 2 + n;
+        Some(field)
+    };
+    Some([next()?, next()?, next()?, next()?])
+}
+
 impl<R: RpcLine> FactotumRpc for ServerFactotum<R> {
     fn start_server(&mut self, domain: &str) -> Result<(), String> {
+        self.start_server_need(domain, false)
+    }
+
+    fn start_server_need(&mut self, domain: &str, need_user: bool) -> Result<(), String> {
         check_domain(domain)?;
+        let need = if need_user { " need=user" } else { "" };
         expect_ok(
             &mut self.rpc,
-            format!("start proto=noise_ik role=server dom={domain}").as_bytes(),
+            format!("start proto=noise_ik role=server dom={domain}{need}").as_bytes(),
             "start",
         )
+    }
+
+    fn peer(&mut self) -> Result<FactotumPeer, String> {
+        let mut reply = self.rpc.rpc(b"authinfo")?;
+        let mut peer = FactotumPeer::default();
+        if let Some(wire) = reply.strip_prefix(b"ok ") {
+            let [cuid, _suid, cap, mut secret] =
+                authinfo_fields(wire).ok_or("factotum authinfo: malformed")?;
+            wipe(&mut secret);
+            peer.name = Some(String::from_utf8(cuid).map_err(|_| "factotum authinfo: name")?);
+            peer.cap = String::from_utf8(cap).unwrap_or_default();
+        } else if reply != b"error no authinfo available" {
+            let why = refusal("authinfo", &reply);
+            wipe(&mut reply);
+            return Err(why);
+        }
+        wipe(&mut reply);
+        let attr = self.rpc.rpc(b"attr")?;
+        let attr = String::from_utf8_lossy(&attr);
+        peer.groups = attr
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix("peergroups="))
+            .unwrap_or("")
+            .trim_matches('\'')
+            .to_string();
+        Ok(peer)
     }
 
     fn write_msg1(&mut self, msg1: &[u8; MSG1_LEN]) -> Result<[u8; MSG2_LEN], String> {

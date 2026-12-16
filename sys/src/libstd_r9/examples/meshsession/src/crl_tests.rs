@@ -155,7 +155,7 @@ fn a_stale_crl_refuses_a_new_session_and_a_refreshed_one_accepts() {
             "rexexec",
             0,
             "",
-            None,
+            false,
             Some(Arc::clone(&crl)),
         );
         let err = s.err().expect("refused while stale");
@@ -173,7 +173,7 @@ fn a_stale_crl_refuses_a_new_session_and_a_refreshed_one_accepts() {
             "rexexec",
             0,
             "",
-            None,
+            false,
             Some(Arc::clone(&crl)),
         );
         assert!(s.is_ok() && c.is_ok(), "{framing:?}: refreshed, accepted");
@@ -191,7 +191,7 @@ fn a_serial_the_live_crl_revokes_gets_no_session() {
         "rexexec",
         0,
         "",
-        None,
+        false,
         Some(fx.live()),
     );
     assert!(s.err().unwrap().contains("serial 9 is revoked"));
@@ -211,7 +211,7 @@ fn revoking_the_peer_mid_session_hangs_up_the_sealed_stream() {
             "rexexec",
             0,
             "",
-            None,
+            false,
             Some(Arc::clone(&crl)),
         );
         let s = s.expect("admitted");
