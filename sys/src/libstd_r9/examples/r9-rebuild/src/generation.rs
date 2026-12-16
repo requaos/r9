@@ -1306,6 +1306,7 @@ impl GenerationRoot {
         parse_manifest(&text)
     }
 
+    /// An empty or torn pointer (a crash inside `write_current`) reads as none.
     pub fn read_current(&self) -> Option<u32> {
         let raw = fs::read_to_string(self.current_path()).ok()?;
         gen_number(raw.trim())
@@ -1315,7 +1316,7 @@ impl GenerationRoot {
         if !self.gen_path(gen_num).is_dir() {
             return Err(GenerationError::UnknownGeneration(format!("gen-{gen_num:04}")));
         }
-        atomic_write_file(&self.current_path(), format!("gen-{gen_num:04}\n").as_bytes())
+        rewrite_file(&self.current_path(), format!("gen-{gen_num:04}\n").as_bytes())
     }
 
     pub fn info(&self) -> Vec<GenerationInfo> {
@@ -1401,7 +1402,7 @@ impl GenerationRoot {
             serialize_manifest(&compiled, &evaluated.spec).as_bytes(),
         )?;
 
-        fs::rename(&staging, &final_dir).map_err(|e| {
+        rename_fresh(&staging, &final_dir).map_err(|e| {
             GenerationError::Io(format!(
                 "rename {} -> {}: {e}",
                 staging.display(),
@@ -1427,7 +1428,7 @@ impl GenerationRoot {
             return Err(GenerationError::UnknownGeneration(format!("gen-{default_gen:04}")));
         }
         let ini = synthesize_plan9_ini(&entries, default_gen, max_generations);
-        atomic_write_file(&self.plan9_ini_path(), ini.as_bytes())
+        rewrite_file(&self.plan9_ini_path(), ini.as_bytes())
     }
 
     /// Removes all but the newest `retention` generations, always keeping the
@@ -1478,23 +1479,34 @@ impl GenerationRoot {
     }
 }
 
-/// Write-then-rename over a temporary sibling, synced before the swap.
-pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), GenerationError> {
+/// Rewrites `path` in place: Plan 9 wstat cannot rename onto an existing
+/// name.  A same-or-longer rewrite is one write over the old bytes, so a
+/// reader sees old or new contents; only a shrink truncates first.
+pub fn rewrite_file(path: &Path, bytes: &[u8]) -> Result<(), GenerationError> {
+    let io = |e: std::io::Error| GenerationError::Io(format!("{}: {e}", path.display()));
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)
         .map_err(|e| GenerationError::Io(format!("{}: {e}", parent.display())))?;
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    {
-        let mut file = fs::File::create(&tmp)
-            .map_err(|e| GenerationError::Io(format!("{}: {e}", tmp.display())))?;
-        file.write_all(bytes)
-            .map_err(|e| GenerationError::Io(format!("{}: {e}", tmp.display())))?;
-        file.sync_all()
-            .map_err(|e| GenerationError::Io(format!("{}: {e}", tmp.display())))?;
+    let mut file =
+        fs::OpenOptions::new().write(true).create(true).truncate(false).open(path).map_err(io)?;
+    if file.metadata().map_err(io)?.len() > bytes.len() as u64 {
+        file = fs::OpenOptions::new().write(true).truncate(true).open(path).map_err(io)?;
     }
-    fs::rename(&tmp, path).map_err(|e| {
-        GenerationError::Io(format!("rename {} -> {}: {e}", tmp.display(), path.display()))
-    })
+    file.write_all(bytes).map_err(io)?;
+    file.sync_all().map_err(io)
+}
+
+/// A rename with Plan 9 wstat rules on every host: same directory, and the
+/// new name must not exist.
+pub fn rename_fresh(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    if from.parent() != to.parent() {
+        return Err(Error::new(ErrorKind::InvalidInput, "rename across directories"));
+    }
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(Error::new(ErrorKind::AlreadyExists, "file already exists"));
+    }
+    fs::rename(from, to)
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -1689,5 +1701,123 @@ mod desktop_tests {
         assert_eq!(first.blake3_digest, second.blake3_digest);
         let decoded = decode(first.service_files["desktop.cfg"].as_bytes()).unwrap();
         assert_eq!(decoded, expected_file(&evaluated));
+    }
+}
+
+#[cfg(test)]
+mod plan9_write_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn scratch(tag: &str) -> GenerationRoot {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "r9-rebuild-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("cfg/r9/generations")).unwrap();
+        GenerationRoot::new(dir)
+    }
+
+    fn fake_gen(gens: &GenerationRoot, n: u32) {
+        fs::create_dir_all(gens.gen_path(n)).unwrap();
+    }
+
+    fn cfg_names(gens: &GenerationRoot) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(gens.root().join("cfg/r9"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn rename_fresh_refuses_an_existing_target_like_plan9_wstat() {
+        let gens = scratch("rename");
+        let dir = gens.root().join("cfg/r9");
+        fs::write(dir.join("a"), "a").unwrap();
+        fs::write(dir.join("b"), "b").unwrap();
+        let err = rename_fresh(&dir.join("a"), &dir.join("b")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(dir.join("b")).unwrap(), "b");
+        let err = rename_fresh(&dir.join("a"), &dir.join("generations/a")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        rename_fresh(&dir.join("a"), &dir.join("c")).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("c")).unwrap(), "a");
+        let _ = fs::remove_dir_all(gens.root());
+    }
+
+    #[test]
+    fn write_current_replaces_an_existing_pointer_without_siblings() {
+        let gens = scratch("current");
+        for n in 1..=3 {
+            fake_gen(&gens, n);
+        }
+        for n in [1, 2, 3, 1] {
+            gens.write_current(n).unwrap();
+        }
+        assert_eq!(fs::read(gens.current_path()).unwrap(), b"gen-0001\n");
+        assert_eq!(gens.read_current(), Some(1));
+        assert_eq!(cfg_names(&gens), ["current", "generations"]);
+        let _ = fs::remove_dir_all(gens.root());
+    }
+
+    #[test]
+    fn write_current_truncates_a_longer_hand_written_pointer() {
+        let gens = scratch("shrink");
+        fake_gen(&gens, 2);
+        fs::write(gens.current_path(), "gen-10000\n\n# hand edited\n").unwrap();
+        gens.write_current(2).unwrap();
+        assert_eq!(fs::read(gens.current_path()).unwrap(), b"gen-0002\n");
+        let _ = fs::remove_dir_all(gens.root());
+    }
+
+    #[test]
+    fn torn_or_empty_pointer_reads_as_no_current() {
+        let gens = scratch("torn");
+        for torn in ["", "gen-", "gen-00x", "\n"] {
+            fs::write(gens.current_path(), torn).unwrap();
+            assert_eq!(gens.read_current(), None, "{torn:?}");
+        }
+        let _ = fs::remove_dir_all(gens.root());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_current_rewrites_the_same_file_and_needs_no_directory_write() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let gens = scratch("inplace");
+        fake_gen(&gens, 1);
+        fake_gen(&gens, 2);
+        gens.write_current(1).unwrap();
+        let ino = fs::metadata(gens.current_path()).unwrap().ino();
+        let dir = gens.root().join("cfg/r9");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = dir.join("probe");
+        let enforced = fs::write(&probe, "").is_err();
+        let _ = fs::remove_file(&probe);
+        let result = gens.write_current(2);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        if enforced {
+            result.expect("an in-place rewrite needs no write permission on cfg/r9");
+        }
+        assert_eq!(fs::metadata(gens.current_path()).unwrap().ino(), ino);
+        assert_eq!(gens.read_current(), Some(2));
+        let _ = fs::remove_dir_all(gens.root());
+    }
+
+    #[test]
+    fn boot_menu_rewrite_leaves_no_temporary_sibling() {
+        let gens = scratch("ini");
+        let ini = gens.plan9_ini_path();
+        rewrite_file(&ini, b"[menu]\nmenuitem=gen0001 a long first menu\n").unwrap();
+        rewrite_file(&ini, b"[menu]\nmenuitem=gen0002\n").unwrap();
+        assert_eq!(fs::read(&ini).unwrap(), b"[menu]\nmenuitem=gen0002\n");
+        assert_eq!(fs::read_dir(ini.parent().unwrap()).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(gens.root());
     }
 }
