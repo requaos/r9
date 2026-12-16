@@ -38,13 +38,17 @@ impl Identity for LiveIdentity {
     }
 
     fn newns(&mut self, user: &str, file: Option<&str>) -> Result<(), String> {
-        let file = file.unwrap_or("/lib/namespace");
         #[cfg(target_os = "r9")]
         {
-            init::newns::load(&mut init::newns::LiveNamespace, user, file)
+            let report = init::newns::load(&mut init::newns::LiveNamespace, user, file)?;
+            for line in report.errors {
+                eprintln!("newns: {line}");
+            }
+            Ok(())
         }
         #[cfg(not(target_os = "r9"))]
         {
+            let file = file.unwrap_or("/lib/namespace");
             Err(format!("newns {user} {file}: a new namespace is an r9 target's"))
         }
     }

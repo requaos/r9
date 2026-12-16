@@ -515,8 +515,8 @@ mod target {
             .open("#c/user")
             .and_then(|mut f| f.write_all(b"none"))
             .map_err(|e| format!("can't become none: {e}"))?;
-        let file = namespace.unwrap_or("/lib/namespace");
-        init::newns::load(&mut Lenient(LiveNamespace), "none", file)
+        init::newns::load(&mut Lenient(LiveNamespace), "none", namespace)
+            .map(drop)
             .map_err(|e| format!("can't build namespace: {e}"))
     }
 
