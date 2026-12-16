@@ -41,6 +41,13 @@ source = "workspace"
 from = "xtask/fixtures/desktop/evidence/r9ev"
 mode = "0755"
 
+# The command acme runs in the acme case (R9_EVIDENCE_CASE=acme); /bin unions /rc/bin.
+[[file]]
+path = "/rc/bin/r9evacme"
+source = "workspace"
+from = "xtask/fixtures/desktop/evidence/r9evacme"
+mode = "0755"
+
 [[file]]
 path = "/lib/r9ev/config/classic.nix"
 source = "workspace"

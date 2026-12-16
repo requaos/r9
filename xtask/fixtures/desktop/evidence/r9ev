@@ -182,6 +182,43 @@ fn ev_snarf { cat /dev/snarf || echo 'snarf=unavailable' }
 
 fn ev_clock { catclock }
 
+# The acme case (R9_EVIDENCE_CASE=acme): every rio window's label and wctl rectangle.
+fn ev_wins {
+	for(d in /mnt/wsys/wsys/*){
+		echo -n 'win='$d' label='
+		cat $d/label
+		echo -n ' wctl='
+		cat $d/wctl
+	}
+	echo -n 'self_winname='
+	cat /dev/winname
+	echo
+}
+
+# What the commands acme ran (evidence/r9evacme) recorded.
+fn ev_acmeexec {
+	for(f in $ev/acme-word.txt $ev/acme-sel.txt $ev/acme-long.txt){
+		echo '--- '$f
+		cat $f || echo 'missing='$f
+	}
+}
+
+# The relaunched acme's redirected stdio: nothing on stdout, only text on stderr.
+fn ev_acmestdio {
+	for(f in $ev/acme-stdio.out $ev/acme-stdio.err){
+		s=missing
+		if(cu test -e $f) s=empty
+		if(cu test -s $f) s=nonempty
+		echo 'stdio '$f'='$s
+	}
+	echo R9EV-STDIO-OUT-BEGIN
+	cu xd -c $ev/acme-stdio.out
+	echo R9EV-STDIO-OUT-END
+	echo R9EV-STDIO-ERR-BEGIN
+	cat $ev/acme-stdio.err
+	echo R9EV-STDIO-ERR-END
+}
+
 if(~ $#* 0 1){
 	echo 'usage: r9ev <tag> <command> [args]' >[1=2]
 	exit usage
@@ -189,7 +226,7 @@ if(~ $#* 0 1){
 tag=$1
 cmd=$2
 shift 2
-if(! ~ $cmd provision probe ps gens stage point putasset useconfig rebuild mvcheck offset cat reader dumpreader snarf clock nomousex){
+if(! ~ $cmd provision probe ps gens stage point putasset useconfig rebuild mvcheck offset cat reader dumpreader snarf clock nomousex wins acmeexec acmestdio){
 	echo r9ev: unknown command $cmd >[1=2]
 	exit usage
 }

@@ -21,6 +21,7 @@
   qmp.py compare-traces BASE RUN OUT    per-trace observations of two decoded runs
   qmp.py diff A.png B.png X0 Y0 X1 Y1   count differing pixels outside one rectangle
   qmp.py diff-in A.png B.png X0 Y0 X1 Y1  count differing pixels inside it
+  qmp.py colors A.png X0 Y0 X1 Y1       distinct colours inside a rectangle and the top four
 """
 
 import json
@@ -340,6 +341,19 @@ def png_diff(a_path, b_path, rect, inside=False):
     return f"{count}"
 
 
+def png_colors(path, rect):
+    """`distinct=N top=RRGGBB:count,...` inside rect: a blank window is one colour."""
+    width, height, rows = png_rows(path)
+    x0, y0, x1, y1 = rect
+    counts = {}
+    for y in range(max(y0, 0), min(y1, height)):
+        for x in range(max(x0, 0), min(x1, width)):
+            pixel = rows[y][x * 3:x * 3 + 3]
+            counts[pixel] = counts.get(pixel, 0) + 1
+    top = sorted(counts.items(), key=lambda item: -item[1])[:4]
+    return f"distinct={len(counts)} top=" + ",".join(f"{p.hex()}:{n}" for p, n in top)
+
+
 def serial_pump(sock_path, log_path, fifo_path):
     deadline = time.time() + 600
     while True:
@@ -410,6 +424,9 @@ def main(argv):
         return
     if command in ("diff", "diff-in"):
         print(png_diff(target, argv[3], tuple(int(v) for v in argv[4:8]), command == "diff-in"))
+        return
+    if command == "colors":
+        print(png_colors(target, tuple(int(v) for v in argv[3:7])))
         return
     if command == "decode-mouse":
         decode_mouse(target, argv[3], argv[4], argv[5:] == ["legacy"])
