@@ -2,9 +2,7 @@
 
 use std::io::{self, Read, Write};
 
-use crate::audio::{
-    Jukebox, Playlist, decode_to_pcm, duration_ms, frames, parse_wav, wav_to_mp3,
-};
+use crate::audio::{Jukebox, MP3ENC_UNAVAILABLE, PcmSink, Playlist, decode_stereo};
 use crate::blockgame::{BlockGame, PieceSet};
 use crate::catclock::CatClock;
 use crate::juggle::{Juggler, Siteswap};
@@ -52,8 +50,8 @@ fn dispatch(
         "ana" => ana_cli(args, stdin, stdout),
         "festoon" => festoon_cli(args, stdout),
         "blabs" => blabs_cli(args, stdin, stdout),
-        "mp3dec" => mp3dec_cli(args, stdin, stdout),
-        "mp3enc" => mp3enc_cli(args, stdin, stdout),
+        "mp3dec" => mp3dec_cli(args, stdin, stderr),
+        "mp3enc" => mp3enc_cli(args),
         "jukebox" => jukebox_cli(args, stdout),
         "jukefs" => {
             let playlist = playlist_arg(args)?;
@@ -298,49 +296,66 @@ fn blabs_cli(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> R
     Ok(())
 }
 
-fn mp3dec_cli(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> Result<(), String> {
-    let data = if let Some(path) = args.iter().find(|arg| !arg.starts_with('-')) {
-        std::fs::read(path).map_err(|err| err.to_string())?
-    } else {
-        let mut data = Vec::new();
-        stdin.read_to_end(&mut data).map_err(|err| err.to_string())?;
-        data
+/// Harvey `mp3dec [-o outfile] [file...]`: PCM to `outfile`, else to
+/// `/dev/audio`, as 16-bit little-endian stereo.
+fn mp3dec_cli(args: &[String], stdin: &mut dyn Read, stderr: &mut dyn Write) -> Result<(), String> {
+    let (outfile, files) = match args {
+        [flag, path, rest @ ..] if flag == "-o" => (Some(path.as_str()), rest),
+        [flag, ..] if flag.starts_with('-') && flag != "-" => {
+            return Err("usage: mp3dec [-o outfile] [file...]".into());
+        }
+        rest => (None, rest),
     };
-    if let Some(path) = flag_value(args, "-o") {
-        let mut pcm = Vec::new();
-        decode_to_pcm(&data, &mut pcm).map_err(|err| err.to_string())?;
-        std::fs::write(path, &pcm).map_err(|err| err.to_string())?;
-        let _ = writeln!(stdout, "{} bytes", pcm.len());
-        return Ok(());
+    let (mut out, mut ctl) = match outfile {
+        Some(path) => (std::fs::File::create(path).map_err(|err| format!("create {path}: {err}"))?, None),
+        None => {
+            let audio = std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/audio")
+                .map_err(|err| format!("open /dev/audio: {err}"))?;
+            let ctl = ["/dev/volume", "/dev/audioctl"]
+                .iter()
+                .find_map(|path| std::fs::OpenOptions::new().write(true).open(path).ok());
+            (audio, ctl)
+        }
+    };
+    let mut play = |data: &[u8], name: &str| -> Result<(), String> {
+        let mut sink = PcmWriter(&mut out);
+        decode_stereo(data, &mut sink, |rate| match ctl.as_mut() {
+            Some(ctl) => {
+                let _ = write!(ctl, "speed {rate}");
+            }
+            None => {
+                let _ = writeln!(stderr, "warning: audio sample rate is {rate} Hz");
+            }
+        })
+        .map(|_| ())
+        .map_err(|err| format!("{name}: {err}"))
+    };
+    if files.is_empty() {
+        let mut data = Vec::new();
+        stdin.read_to_end(&mut data).map_err(|err| format!("reading input: {err}"))?;
+        return play(&data, "standard input");
     }
-    let headers = frames(&data);
-    let first = headers.first().map(|(_, header)| *header);
-    let _ = writeln!(
-        stdout,
-        "frames {} duration {} ms rate {} channels {}",
-        headers.len(),
-        duration_ms(&data),
-        first.map_or(0, |header| header.sample_rate),
-        first.map_or(0, |header| header.channels)
-    );
+    for path in files {
+        let data = std::fs::read(path).map_err(|err| format!("open {path}: {err}"))?;
+        play(&data, path)?;
+    }
     Ok(())
 }
 
-fn mp3enc_cli(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> Result<(), String> {
-    let data = if let Some(path) = args.iter().find(|arg| !arg.starts_with('-')) {
-        std::fs::read(path).map_err(|err| err.to_string())?
-    } else {
-        let mut data = Vec::new();
-        stdin.read_to_end(&mut data).map_err(|err| err.to_string())?;
-        data
-    };
-    let info = parse_wav(&data)?;
-    let mp3 = wav_to_mp3(&data)?;
-    if let Some(path) = flag_value(args, "-o").or_else(|| args.iter().filter(|arg| !arg.starts_with('-')).nth(1).map(String::as_str)) {
-        std::fs::write(path, &mp3).map_err(|err| err.to_string())?;
+struct PcmWriter<'a, W: Write>(&'a mut W);
+
+impl<W: Write> PcmSink for PcmWriter<'_, W> {
+    fn write_pcm(&mut self, pcm: &[u8]) -> io::Result<()> {
+        self.0.write_all(pcm)
     }
-    let _ = writeln!(stdout, "{} Hz {} ch -> {} bytes", info.sample_rate, info.channels, mp3.len());
-    Ok(())
+}
+
+/// Harvey's mp3enc is LAME; with no encoder r9 refuses instead of
+/// writing silence in place of the user's audio.
+fn mp3enc_cli(_args: &[String]) -> Result<(), String> {
+    Err(MP3ENC_UNAVAILABLE.into())
 }
 
 fn playlist_arg(args: &[String]) -> Result<Playlist, String> {

@@ -5,8 +5,8 @@
 //! the frames of a stream (skipping ID3v2 tags), and hands each frame to
 //! `nanomp3` for real PCM synthesis.  Frames the decoder cannot use are
 //! still accounted for at their true duration, so a sink observes the
-//! stream's timing even while the decoder resynchronises.  The encoder
-//! writes valid MPEG-1 Layer III frames around silence.
+//! stream's timing even while the decoder resynchronises.  Silent frames
+//! stand in for jukefs placeholder tracks; there is no encoder.
 
 use std::io::{self, Write};
 
@@ -252,6 +252,71 @@ pub fn decode_to_pcm<S: PcmSink>(data: &[u8], sink: &mut S) -> io::Result<Stream
     Ok(info)
 }
 
+/// The rate `/dev/audio` starts at; Harvey's mp3dec announces any other.
+pub const AUDIO_RATE: u32 = 44100;
+
+/// Harvey `mp3dec`'s `output`: every frame as 16-bit little-endian stereo
+/// (mono duplicated into both channels), with `on_rate` told whenever the
+/// stream's sample rate differs from the one in force.
+pub fn decode_stereo<S: PcmSink>(
+    data: &[u8],
+    sink: &mut S,
+    mut on_rate: impl FnMut(u32),
+) -> io::Result<StreamInfo> {
+    let mut info = StreamInfo::default();
+    let mut rate = AUDIO_RATE;
+    let mut rest = &data[skip_id3(data)..];
+    let mut decoder = Decoder::new();
+    let mut pcm = [0i16; MAX_SAMPLES_PER_FRAME];
+    let mut bytes = Vec::with_capacity(MAX_SAMPLES_PER_FRAME * 4);
+    while !rest.is_empty() {
+        let header = Mp3Header::parse(rest);
+        let (consumed, result) = decoder.decode(rest, &mut pcm);
+        if consumed == 0 {
+            break;
+        }
+        rest = &rest[consumed..];
+        let (frame_rate, channels, samples) = match result {
+            Ok(frame) => (frame.sample_rate, frame.channels.num() as usize, frame.samples_produced),
+            Err(_) => {
+                let Some(header) = header else { continue };
+                pcm[..header.samples as usize * 2].fill(0);
+                (header.sample_rate, 2, header.samples as usize)
+            }
+        };
+        if frame_rate != rate {
+            rate = frame_rate;
+            on_rate(rate);
+        }
+        if info.frames == 0 {
+            info.sample_rate = frame_rate;
+            info.channels = 2;
+        }
+        stereo_bytes(&pcm, channels, samples, &mut bytes);
+        sink.write_pcm(&bytes)?;
+        info.frames += 1;
+        info.samples += samples as u64;
+        info.bytes += bytes.len() as u64;
+    }
+    Ok(info)
+}
+
+/// `samples` frames of `channels`-interleaved PCM as little-endian stereo
+/// bytes; mono is "stereoized" into both channels.
+pub fn stereo_bytes(pcm: &[i16], channels: usize, samples: usize, bytes: &mut Vec<u8>) {
+    bytes.clear();
+    for i in 0..samples {
+        let (l, r) = if channels == 1 { (pcm[i], pcm[i]) } else { (pcm[2 * i], pcm[2 * i + 1]) };
+        bytes.extend_from_slice(&l.to_le_bytes());
+        bytes.extend_from_slice(&r.to_le_bytes());
+    }
+}
+
+/// `mp3enc` needs a real MPEG Layer III encoder (Harvey's is LAME); r9 has
+/// none, so it refuses rather than writing silence.
+pub const MP3ENC_UNAVAILABLE: &str =
+    "no MPEG audio encoder: Harvey's mp3enc is a LAME port that r9 does not have";
+
 fn write_samples<S: PcmSink>(sink: &mut S, samples: &[i16], bytes: &mut Vec<u8>) -> io::Result<()> {
     bytes.clear();
     bytes.reserve(samples.len() * 2);
@@ -322,15 +387,6 @@ pub fn parse_wav(data: &[u8]) -> Result<WavInfo, String> {
         return Err("WAVE has no fmt chunk".into());
     }
     Ok(info)
-}
-
-/// Read a WAVE file and write one silent MPEG frame per 26 ms of audio.
-pub fn wav_to_mp3(data: &[u8]) -> Result<Vec<u8>, String> {
-    let info = parse_wav(data)?;
-    let bytes_per_frame = info.channels as u32 * (info.bits as u32 / 8).max(1);
-    let frames = info.data_bytes / bytes_per_frame.max(1);
-    let ms = frames.saturating_mul(1000) / info.sample_rate;
-    Ok(encode_silence(ms.max(1)))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -466,7 +522,7 @@ impl Jukebox {
 mod tests {
     use super::{
         Jukebox, Mp3Header, PcmSink, Playlist, Version, decode_to_pcm, duration_ms, encode_silence,
-        frames, parse_wav, skip_id3, wav_to_mp3,
+        frames, parse_wav, skip_id3,
     };
 
     fn frame_header(byte: u8) -> Vec<u8> {
@@ -579,8 +635,6 @@ mod tests {
         wav.extend_from_slice(&[0, 0, 0, 0]);
         let info = parse_wav(&wav).unwrap();
         assert_eq!((info.sample_rate, info.channels, info.bits), (44100, 2, 16));
-        let mp3 = wav_to_mp3(&wav).unwrap();
-        assert_eq!(frames(&mp3).len(), 1);
         assert!(parse_wav(b"not a wave").is_err());
     }
 
