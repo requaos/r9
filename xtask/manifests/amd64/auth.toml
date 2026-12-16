@@ -18,6 +18,10 @@
 schema = 1
 arch = "amd64"
 image = "auth"
+# The legacy p9sk1 ticket line (MESH-ONLY, 2026-12-16): this image is a
+# legacy image and the only kind that may stage /adm/keys, /adm/nvram and
+# the authdomain generator's output.
+legacy_auth = true
 
 [[file]]
 path = "/README.md"
