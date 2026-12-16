@@ -150,21 +150,26 @@ Pre-existing (not milestone): kernel wstat missing (K3), fork offset sharing (K4
 
 Sequencing: H4, H6, H7, H8 wait on H3+H5 (all port/src/devdraw.rs). H13, H21, H22 wait for QEMU (H14 running). H16/H17 need a native amd64 Linux host or CI (not available here). H20 waits on H1.
 
-## RESUMPTION (final, written 2026-12-16 at session cut-over; branch HEAD f5383ccd + this commit)
-Branch `feat/declarative-desktop`. NOTHING PUSHED (no push approved). No agents running; all agent work is merged or recorded below.
+## RESUMPTION (written 2026-12-16 late session; read this first)
+Owner decisions this session (also in memory notes mesh-only-authority, login-decisions-2026-12-16):
+- MESH-ONLY: mesh domain authority (domctl MeshCerts + Roaring CRL, factotum Noise_IKpsk2) is the only identity authority. No Harvey authsrv/keyfs/p9cr/cram/PAK/drawterm. cpu = cpusrv over Noise on port 17010. exportfs local/in-channel only. telnetd/rlogind removed from images. mp3dec keeps Harvey /dev/audio default.
+- Login: signed user directory /n/dom/<dom>/users is uid->name authority (interactive login needs an entry); Argon2id vault; terminal hostowner = logged-in user, CPU server = machine; epoch = CRL-header value, 1/day; stale CRL: console login ok, mesh refused; enrollment always stores the domain PSK; cpusrv uses factotum AuthInfo/attr (extended done grant dropped); finish hostowner kernel walk before review.
 
-### Integrated (all owner approvals recorded in this file and the proposal docs)
-Milestone WPs A1–A8, B0, B1 (+wheel carry), B2, C1–C6, D1–D6, E1–E3; K3 wstat forwarding; K4 shared fd offsets; draw `b` canonical + step-1 userspace conformance; H3+H5+H9 Plan 9 chans/byte order/45-byte d (f5383ccd); acme as rio client (pipe 9P) + H2 text rendering + event handoff; x64 image symbol strip (1c0334ce); rio live fixes; H10 debug= bootarg; H12 mntgen/paqfs detach; H15 harness acme fix + H14 script; H18 MAX_FDS=100; H19 rio Harvey teardown.
+### Merged
+feat/declarative-desktop = 1ad674d5 (merge of integ/wave2): H20.1-H20.11 userspace, H24/H25/H28 + plan9.old, fstest fix, exportfs (local), legacy-auth fence (factotum -L, dom= separation, legacy_auth manifests), gate re-scope (auth-x64 mesh-based, drawterm retired, cpu-session gate skips until cpusrv client), H16/H17 prep, H22/H14 fixes, telnetd/rlogind dropped, cpusrv user-from-cert fix f33016a9. Owner-approved kernel: H20.7, H26, H26b, H27, H4, H23, H20.5 (labels on MountEntry), H6 (+oracle, rio premultiply), H7, RFNOLEGACY (mount_gate sealed flag), debug=vm page-table dump gate.
+PUSHED (owner-approved): origin ci/x64-venue-h16 = 1ad674d5 (runs x64-venue.yml + gates.yml). Delete after results (needs approval). Nothing else pushed.
 
-### FIRST next steps (in order; one QEMU at a time)
-1. Kernel-byte changes since the last quick pass (H10, H18, H3+H5+H9, all after d4e0c66a) are NOT boot-tested: run arm64 quick pass (`nix run .#boot-r9-smoke`, `boot-r9-tier1` R9_ACCEL=hvf and tcg, `boot-r9-net-smoke` [known pre-existing meshscale timeout, H13], `boot-r9-cpu`), the std-r9 gates (now 29 checks, srvtest fd-many-pipes), and the desktop evidence venue (`export R9_KERNEL_PKG=$(nix build --no-link --print-out-paths .#kernel-virt-desktop-release); R9_EVIDENCE_QEMU_DISPLAY=none nix develop --command bash nix/gates/desktop-evidence.sh`) — check fbcons title bar colour is correct (H9), rio pixels unchanged vs iter3/iter5, no wedgedbg/page-in flood (H10), boot_check 45-byte d works. Record in Gate evidence.
-2. H24 (std rename nulldir) + H25 (r9-rebuild current update) — userspace, no approval — then re-run H14 live (guest build/switch/--apply/rollback, mv EEXIST).
-3. H22 acme live check and H21 run without extended input (QEMU).
-4. H13 net-smoke bisect 9fe5bde4..680a6162 (pre-existing before K3/K4).
-5. H20.x fixes from H1 findings (suggested order H20.4, H20.2+H20.3, H20.7, H20.1, H20.6, H20.8/H28, rest); H20.5/H20.7 kernel parts need owner approval.
-6. Approval-gated kernel work, serialised on port/src/devdraw.rs: H4 (`b` parse cleanup), H6 (draw semantics + host-blit opaque mask), H7 (file formats + ctl via init fd), H8 (missing opcodes); also H23 growable fd table on ds/ (roaring/slab), H27 notepg, H26 virtio-gpu contention.
-7. H16/H17 need a native amd64 Linux host or CI; H11 depends on them.
-8. Close-out: completion report in the design §15 format, marking live items still outstanding; clean merged agent worktrees (`git worktree list`; all `worktree-agent-*` branches above are merged — prune them; keep `review/*` branches until the owner says otherwise).
+### integ/wave3 (worktree .claude/worktrees/integ-wave3; branched 1ad674d5)
+Has: MAEAD kernel+userspace (owner-approved, uses mount_gate sealed=true), debug=proc console quieting (arch + gate scripts; watch churn-r9). Verification was running at write time (scratchpad wave3-verify/summary.txt).
+To add next: RIO-REDRAW kernel diff (owner-APPROVED; `.planning/desktop-milestone/RIO-REDRAW-kernel.diff` on branch fix/rio-redraw, plus its rio test commit 39f5c3b7 + docs 53539279); feat/sam-samterm (stage guard names sam, aux/samterm); then, when finished: feat/mesh-session-followups (meshsession on AuthInfo, CRL per-frame, rexexec/rx NoiseIk, node-id lookup, port 17010, tag-0 check), feat/login-steps-2-4 (steps 2-5), feat/login-step6-enroll, feat/login-step9, feat/plumber. Reconcile factotum across them (login branch's factotum wins); set owner=<uid> in evidence termrc; point cpu-session gate at the real client.
 
-### Owner rules to keep (see .planning/STATE.md and memory)
-port/src diffs shown to owner before integration; arch-only edits need no approval; x86_64 kernel byte change → green CI is the check (CORR-02); arm64 kernel byte change → quick pass; never push without approval; no AI attribution; match Harvey C conventions; build kernel tables on ds/.
+### Awaiting owner approval (port/src diffs)
+- H8a/H8b (primitives, font cache): being rebased onto integ/wave3 (branch h8-rebase) and independently reviewed (H8 review branch, Harvey-C oracle + checklist). Owner decisions pending: geometry copied twice vs shared crate (rec: two copies), limits (rec: accept), x clip restore (rec: accept), H8c starts with image store (rec: agree).
+- Hostowner rename (LOGIN-STEP5-kernel.diff, being completed with arch process walk).
+- H8c design (+ H8c-1 image-store diff) in progress.
+
+### QEMU
+Gate queue running on 1ad674d5 (scratchpad qp3/summary.txt; evidence dirs target/gates/desktop-evidence/iter7*). Previous run (c8340eb2): quick pass PASS; net-smoke DHCP fixed but dd OOM (fixed in H20.9); std fstest rename (fixed); H14 PASS live; H21 PASS; H22 8/18 (fixed on fix/h22-h14-live, merged). After wave3 merges into feat: run quick pass (+churn-r9), net-smoke, std-r9, desktop evidence (expect acme 18/18, rollback 0 px, no black after acme exit), plus sam live checks.
+
+### Follow-ups noted
+virtio-sound/gpu time-based poll deadline; audio smoke should fail on "PCM stream not configured"; devmnt "server error" console noise (port/src); `mounts` Vec onto ds/; srvfs exec exportfs; himport stub; auth-domain generator removal; threat-model §7 still mentions auth server; secstore/imap app passwords (deferred, owner Q7); H8c phases; login steps 10-13.
