@@ -171,7 +171,8 @@ fn failure(verb: &str, reply: &Reply) -> String {
 
 /// `fauth_proxy(fd, rpc, nil, params)`: relay factotum's protocol over a
 /// conversation until it is done.  There is no getkey: a needkey is a
-/// failure, as it is for Harvey's servers without a console.
+/// failure, as it is for Harvey's servers without a console.  Kept for
+/// mesh auth (`proto=noise_ik`); no caller may use it for legacy p9any.
 pub fn fauth_proxy<R: Read + ?Sized, W: Write + ?Sized, A: AuthRpc>(
     rd: &mut R,
     wr: &mut W,
@@ -392,7 +393,9 @@ pub mod mock {
         }
     }
 
-    /// A p9any-shaped server exchange: send `hello`, read `n` bytes, done as `cuid`.
+    /// Legacy: a p9any-shaped server exchange (Plan 9 ticket auth, superseded by
+    /// mesh auth); only `fauth_proxy`'s own tests use it.  Send `hello`, read
+    /// `n` bytes, done as `cuid`.
     pub fn p9any_server(hello: &[u8], expect_from_peer: &[u8], cuid: &str) -> ScriptRpc {
         let ai = AuthInfo { cuid: cuid.into(), suid: "glenda".into(), cap: format!("glenda@{cuid}@key"), secret: vec![7; 8] };
         let mut ok_hello = b"ok ".to_vec();
