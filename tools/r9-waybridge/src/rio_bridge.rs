@@ -2236,7 +2236,6 @@ fn encode_alloc_image(id: u32, width: u32, height: u32) -> Vec<u8> {
     out.extend_from_slice(&id.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.push(0);
-    out.extend_from_slice(&[0; 4]);
     out.extend_from_slice(&0x0000_4444u32.to_le_bytes());
     out.push(0);
     push_rect(&mut out, Rect::from_xywh(0, 0, to_i32(width), to_i32(height)));
@@ -2244,6 +2243,7 @@ fn encode_alloc_image(id: u32, width: u32, height: u32) -> Vec<u8> {
     out.extend_from_slice(&(-CLIP_BIG).to_le_bytes());
     out.extend_from_slice(&CLIP_BIG.to_le_bytes());
     out.extend_from_slice(&CLIP_BIG.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
     out
 }
 
