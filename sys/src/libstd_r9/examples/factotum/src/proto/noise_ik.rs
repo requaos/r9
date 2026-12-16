@@ -387,7 +387,8 @@ pub fn write<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, data: &[u8]) -
         );
     }
     let login = if user {
-        let dir = match load_users(ctx, &dom, &ca, &ca_pub) {
+        let kid = ca.attr.find_val("kid").and_then(|v| v.parse::<u16>().ok());
+        let dir = match load_users(ctx, &dom, kid, &ca_pub) {
             Ok(dir) => dir,
             Err(e) => return fss.fail(ctx, &format!("noise_ik: {e}")),
         };
@@ -457,7 +458,7 @@ pub fn write<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, data: &[u8]) -
 pub(crate) fn load_users<E: Env>(
     ctx: &mut CoreCtx<'_, E>,
     dom: &str,
-    ca: &Key,
+    kid: Option<u16>,
     ca_pub: &[u8; 32],
 ) -> Result<Option<UserDirectory>, String> {
     let Some(key) = find_key(ctx, ProtoKind::MeshUsers, dom, "") else {
@@ -473,7 +474,6 @@ pub(crate) fn load_users<E: Env>(
     };
     let body = ctx.env.read_file(path).map_err(|e| format!("users read failed: {e}"))?;
     let sig = ctx.env.read_file(&sig_path).map_err(|e| format!("users read failed: {e}"))?;
-    let kid = ca.attr.find_val("kid").and_then(|v| v.parse::<u16>().ok());
     let verified = verify_signed(&DalekEd25519, &sig, &body, dom, floor, |k| {
         kid.is_none_or(|kid| kid == k).then_some(*ca_pub)
     })

@@ -29,7 +29,11 @@ mod r9_shell {
     use factotum::cap::SHA1_LEN;
     use factotum::env::Env;
     use factotum::fs::{FactotumConfig, FactotumFs};
-    use factotum::getkey::{Cons, prompt_for_key, unlock_prompt};
+    use factotum::getkey::{Cons, prompt_for_key, readcons, unlock_prompt};
+    use factotum::login::{
+        FileFactotum, LOGIN_KEYS, STALE_CRL_WARNING, console_login, load_public_keys,
+    };
+    use std::process::Command;
     use factotum::ndb;
     use factotum::wire::{AERRLEN, AUTH_ERR, AUTH_OK, NVRSAFE_LEN, Nvrsafe, TICKETLEN, TICKREQLEN};
     use r9_cmdlib::{ArgParser, quote};
@@ -283,6 +287,90 @@ mod r9_shell {
         }
     }
 
+    /// `auth/login user` for a multi-user CPU console (Harvey `login.c`):
+    /// a per-user factotum unlocks the user's vault, the hostowner's
+    /// factotum mints `hostowner@user` through a loopback `noise_ik`, and
+    /// the cap goes to `#¤/capuse`.  The hostowner stays the machine.
+    fn login_shell(rest: &[String]) -> ExitCode {
+        let [user] = rest else {
+            eprintln!("usage: login username");
+            return ExitCode::FAILURE;
+        };
+        let fatal = |e: &dyn std::fmt::Display| {
+            eprintln!("login: {e}");
+            ExitCode::FAILURE
+        };
+        if let Err(e) = rfork_self(Rfork::RFNAMEG | Rfork::RFENVG) {
+            return fatal(&e);
+        }
+        let mut cons = R9Cons::open();
+        let Some(mut pass) = readcons(&mut cons, "Passphrase", None, true) else {
+            return fatal(&"can't read cons");
+        };
+        let srv = format!("factotum.{user}.{}", std::process::id());
+        let started = Command::new("/bin/factotum")
+            .args(["-s", &srv, "-m", "/n"])
+            .status()
+            .map_err(|e| e.to_string())
+            .and_then(|s| if s.success() { Ok(()) } else { Err(format!("factotum: {s}")) });
+        if let Err(e) = started {
+            return fatal(&format!("can't start factotum: {e}"));
+        }
+        // A spawned child gets a copy of the name space (RFNAMEG), so its
+        // own mount is not ours: mount its /srv post here, as Harvey does.
+        let mount_srv = |on: &str| -> Result<(), String> {
+            let fd = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(format!("/srv/{srv}"))
+                .map_err(|e| format!("opening factotum: {e}"))?;
+            mount(fd.as_fd(), None, Path::new(on), MountFlags::MBEFORE, "")
+                .map_err(|e| format!("mount factotum on {on}: {e}"))
+        };
+        if let Err(e) = mount_srv("/n") {
+            return fatal(&e);
+        }
+        let mut user_io = FileFactotum::new("/n");
+        let mut host_io = FileFactotum::new("/mnt");
+        let keys = std::fs::read_to_string(LOGIN_KEYS).map_err(|e| format!("{LOGIN_KEYS}: {e}"));
+        if let Err(e) = keys.and_then(|k| load_public_keys(&mut user_io, &k)) {
+            return fatal(&e);
+        }
+        let result = console_login(&mut user_io, &mut host_io, user, &pass);
+        pass.replace_range(.., &"\0".repeat(pass.len()));
+        let login = match result {
+            Ok(login) => login,
+            Err(e) => return fatal(&e),
+        };
+        if login.ok.crl_stale {
+            eprintln!("login: {STALE_CRL_WARNING}");
+        }
+        let chuid = OpenOptions::new()
+            .write(true)
+            .open("#¤/capuse")
+            .and_then(|mut f| f.write_all(login.cap.as_bytes()));
+        if let Err(e) = chuid {
+            return fatal(&format!("can't change uid: {e}"));
+        }
+        // Remount the user's factotum over the machine's (Harvey's
+        // mountfactotum), so the session's keys are its own.
+        if let Err(e) = mount_srv("/mnt") {
+            return fatal(&e);
+        }
+        let home = format!("/usr/{user}");
+        let mut rc = Command::new("/bin/auxtools");
+        rc.args(["newns", "/bin/rc", "-li"])
+            .env("service", "con")
+            .env("user", user)
+            .env("home", &home)
+            .current_dir(if Path::new(&home).is_dir() { home.as_str() } else { "/" });
+        match rc.status() {
+            Ok(s) if s.success() => ExitCode::SUCCESS,
+            Ok(_) => ExitCode::FAILURE,
+            Err(e) => fatal(&format!("rc: {e}")),
+        }
+    }
+
     fn read_user() -> String {
         match std::fs::read("/dev/user") {
             Ok(bytes) => {
@@ -372,6 +460,9 @@ mod r9_shell {
         let mut raw_args = std::env::args();
         let argv0 = raw_args.next().unwrap_or_else(|| "factotum".to_string());
         let rest: Vec<String> = raw_args.collect();
+        if Path::new(&argv0).file_name().and_then(|n| n.to_str()) == Some("login") {
+            return login_shell(&rest);
+        }
 
         let mut askforkeys = true;
         let mut authaddr: Option<String> = None;
