@@ -83,4 +83,18 @@ fn filters_answer_a_line_at_a_time_over_a_pipe() {
     answers_before_eof(&["bc"], b"1+2\n", "3\n");
     answers_before_eof(&["dc"], b"2 3 + p\n", "5\n");
     answers_before_eof(&["ed"], b"a\nx\n.\np\n", "x\n");
+    answers_before_eof(&["awk", "{ print $2 }"], b"a b\n", "b\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn dd_takes_count_blocks_of_an_endless_device() {
+    let random = std::fs::File::open("/dev/urandom").unwrap();
+    let output =
+        binary().args(["dd", "-if", "/dev/urandom", "-bs", "16", "-count", "1"]).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout.len(), 16);
+    let output = binary().args(["dd", "-bs", "16", "-count", "1"]).stdin(random).output().unwrap();
+    assert_eq!(output.stdout.len(), 16);
+    assert_eq!(output.stderr, b"1+0 records in\n1+0 records out\n");
 }

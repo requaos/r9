@@ -393,6 +393,27 @@ mod tests {
         crate::text::remove_scratch(&dir);
     }
 
+    /// net-smoke's `dd -if /dev/random -bs 16 -count 1`: the old dd read
+    /// the device to its (never) end and ran the guest out of memory.
+    #[test]
+    fn one_block_of_an_endless_device_reads_only_that_block() {
+        struct Counting(usize);
+        impl Read for Counting {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                buf.fill(7);
+                self.0 += buf.len();
+                Ok(buf.len())
+            }
+        }
+        let mut device = Counting(0);
+        let mut out = Vec::new();
+        let code =
+            run(&args(&["-bs", "16", "-count", "1"]), &mut device, &mut out, &mut Vec::new());
+        assert_eq!(code, 0);
+        assert_eq!(out.len(), 16);
+        assert!(device.0 <= 16, "dd read {} bytes", device.0);
+    }
+
     #[test]
     fn count_and_skip_are_blocks() {
         let mut input = std::io::Cursor::new(b"abcdefgh".to_vec());
