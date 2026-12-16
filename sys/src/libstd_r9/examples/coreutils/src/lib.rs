@@ -244,9 +244,13 @@ mod tests {
             let mut out = Vec::new();
             let mut err = Vec::new();
             // A missing operand is a usage refusal, not an unknown tool;
-            // the two tree walkers are given a path that cannot be walked.
-            let operands: Vec<String> =
-                if matches!(*tool, "walk" | "du") { vec!["--".into()] } else { Vec::new() };
+            // the two tree walkers are given a path that cannot be walked,
+            // and file, which reads the real standard input, a missing file.
+            let operands: Vec<String> = match *tool {
+                "walk" | "du" => vec!["--".into()],
+                "file" => vec!["/no/such/file".into()],
+                _ => Vec::new(),
+            };
             let _ = run(tool, &operands, &mut stdin, &mut out, &mut err);
             assert!(
                 !String::from_utf8_lossy(&err).contains("unknown tool"),
