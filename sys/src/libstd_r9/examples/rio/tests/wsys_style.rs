@@ -51,7 +51,7 @@ fn fills(bytes: &[u8]) -> Vec<(Rectangle, Color)> {
             }
             b'd' => {
                 out.push((rect_at(&msg[13..29]), tiles[&u(5)]));
-                37
+                45
             }
             b'f' => 5,
             b'v' => 1,
@@ -76,10 +76,11 @@ fn queued(wm: &WindowManager, id: WinId) -> usize {
 }
 
 #[test]
+// Re-pinned for the 45-byte draw(3) `d` and Plan 9 chan codes (H3/H5).
 fn unconfigured_compositor_output_is_byte_for_byte_unchanged() {
     let mut wm = manager();
     let bytes = compose(None, &mut wm);
-    assert_eq!((bytes.len(), fnv(&bytes)), (728, 0x32c9_45e8_feba_3fcb));
+    assert_eq!((bytes.len(), fnv(&bytes)), (808, 0xa9ec_5972_6aa5_05db));
 }
 
 #[test]
@@ -92,7 +93,7 @@ fn classic_style_keeps_geometry_and_unconfigured_output() {
         wm.windows().values().map(|w| (w.rect, w.titlebar_rect(), w.content_rect())).collect();
     assert_eq!(before, after);
     let bytes = compose(None, &mut wm);
-    assert_eq!((bytes.len(), fnv(&bytes)), (728, 0x32c9_45e8_feba_3fcb));
+    assert_eq!((bytes.len(), fnv(&bytes)), (808, 0xa9ec_5972_6aa5_05db));
 }
 
 #[test]

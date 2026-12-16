@@ -1,5 +1,13 @@
 # `r9-draw` & `r9-frame`: Idiomatic Pure-Rust GUI Primitives for Plan r9
 
+> **Superseded wire details (2026-12, H3/H5):** `'d'` is now the Plan 9 45-byte
+> two-point draw and `'D'` the 2-byte debug toggle; channels are the draw.h
+> codes (`RGBA32` = 0x08182848, `RGB24` = 0x081828, `GREY8` = 0x38), `ctl`
+> reports `chantostr` names such as `r8g8b8a8`, and `y` pixels use Plan 9
+> memory order (r8g8b8a8 is A,B,G,R). The 0x4444/0x0444/0x0008 shorthands
+> and the 37-byte `'d'` below are retired; see `r9_draw::color` and
+> `.planning/desktop-milestone/DRAW-PROTOCOL-AUDIT.md`.
+
 ## Architecture Specification & Concrete Crate Scaffolding for Native Userland Applications
 
 ---

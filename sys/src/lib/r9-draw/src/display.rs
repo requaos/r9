@@ -320,7 +320,7 @@ impl<T: DrawTransport + 'static> Display<T> {
         let mut inner = self.inner.borrow_mut();
         let tile = inner.color_tile(color)?;
         let mask = inner.opaque_mask()?;
-        let packet = wire::encode_draw(self.screen.id, tile, mask, r, ZP);
+        let packet = wire::encode_draw(self.screen.id, tile, mask, r, ZP, ZP);
         inner.queue(&packet)
     }
 
@@ -334,7 +334,7 @@ impl<T: DrawTransport + 'static> Display<T> {
     ) -> io::Result<()> {
         let mut inner = self.inner.borrow_mut();
         let mask_id = inner.mask_or_opaque(mask)?;
-        let packet = wire::encode_draw(self.screen.id, src.id(), mask_id, r, p0);
+        let packet = wire::encode_draw(self.screen.id, src.id(), mask_id, r, p0, p0);
         inner.queue(&packet)
     }
 

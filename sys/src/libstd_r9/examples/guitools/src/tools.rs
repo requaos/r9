@@ -540,7 +540,7 @@ fn run_win_gui(
             return Ok(());
         }
         let img = render(r.dx() as u32, r.dy() as u32, tick);
-        display.screen.load_pixels(r, &img.wire_rgba(), 4).map_err(|e| e.to_string())?;
+        display.screen.load_rgba(r, &img.wire_rgba()).map_err(|e| e.to_string())?;
         display.flush().map_err(|e| e.to_string())
     };
     paint(&mut display, tick)?;

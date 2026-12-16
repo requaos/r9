@@ -649,7 +649,7 @@ mod tests {
         let mut p = vec![0u8; 51];
         p[0] = b'b';
         p[1..5].copy_from_slice(&id.to_le_bytes());
-        p[10..14].copy_from_slice(&0x4444u32.to_le_bytes());
+        p[10..14].copy_from_slice(&r9term_draw::devdraw_srv::RGBA32.to_le_bytes());
         for (i, v) in [0, 0, w, h, 0, 0, w, h].iter().enumerate() {
             p[15 + 4 * i..19 + 4 * i].copy_from_slice(&v.to_le_bytes());
         }
@@ -676,7 +676,8 @@ mod tests {
         y[1..5].copy_from_slice(&6u32.to_le_bytes());
         y[13..17].copy_from_slice(&1i32.to_le_bytes());
         y[17..21].copy_from_slice(&1i32.to_le_bytes());
-        y[21..25].copy_from_slice(&[0x30, 0x20, 0x10, 0xFF]);
+        // r8g8b8a8 in Plan 9 memory order: A,B,G,R.
+        y[21..25].copy_from_slice(&[0xFF, 0x30, 0x20, 0x10]);
         batch.extend(&y);
         batch.push(b'v');
         assert_eq!(server.write(&mut fid, 0, &batch).unwrap() as usize, batch.len());

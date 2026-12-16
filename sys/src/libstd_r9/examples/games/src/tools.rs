@@ -124,7 +124,7 @@ fn run_game_gui(
             return Ok(());
         }
         let canvas = render(r.dx(), r.dy());
-        display.screen.load_pixels(r, &canvas.wire_rgba(), 4).map_err(|e| e.to_string())?;
+        display.screen.load_rgba(r, &canvas.wire_rgba()).map_err(|e| e.to_string())?;
         display.flush().map_err(|e| e.to_string())
     };
     paint(&mut display)?;

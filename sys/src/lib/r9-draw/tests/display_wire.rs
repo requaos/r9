@@ -34,8 +34,8 @@ fn packet_len(buf: &[u8]) -> usize {
     match buf[0] {
         b'b' => 51,
         b'c' => 22,
-        b'd' => 37,
-        b'D' => 45,
+        b'd' => 45,
+        b'D' => 2,
         b'f' => 5,
         b'O' => 2,
         b'o' => 21,
@@ -76,7 +76,7 @@ fn alloc_clip_draw_origin_free_and_flush_are_golden() {
     );
     assert_eq!(alloc.len(), 51);
     assert_eq!(&alloc[..5], &[b'b', 10, 0, 0, 0]);
-    assert_eq!(u32::from_le_bytes(alloc[10..14].try_into().unwrap()), 0x4444);
+    assert_eq!(u32::from_le_bytes(alloc[10..14].try_into().unwrap()), 0x0818_2848);
     assert_eq!(alloc[14], 1);
     assert_eq!(i32::from_le_bytes(alloc[15..19].try_into().unwrap()), 0);
     assert_eq!(i32::from_le_bytes(alloc[31..35].try_into().unwrap()), -0x3FFF_FFFF);
@@ -89,11 +89,14 @@ fn alloc_clip_draw_origin_free_and_flush_are_golden() {
     assert_eq!(clip[5], 0);
     assert_eq!(i32::from_le_bytes(clip[18..22].try_into().unwrap()), 4);
 
-    let draw = wire::encode_draw(0, 10, 0, Rectangle::from_coords(2, 3, 4, 5), Point::new(1, 1));
-    assert_eq!(draw.len(), 37);
+    let r = Rectangle::from_coords(2, 3, 4, 5);
+    let draw = wire::encode_draw(0, 10, 0, r, Point::new(1, 1), Point::new(6, 7));
+    assert_eq!(draw.len(), 45);
     assert_eq!(&draw[..13], &[b'd', 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(i32::from_le_bytes(draw[29..33].try_into().unwrap()), 1);
     assert_eq!(i32::from_le_bytes(draw[33..37].try_into().unwrap()), 1);
+    assert_eq!(i32::from_le_bytes(draw[37..41].try_into().unwrap()), 6);
+    assert_eq!(i32::from_le_bytes(draw[41..45].try_into().unwrap()), 7);
 
     assert_eq!(wire::encode_origin(10, Point::new(5, 6), Point::new(7, 8)).len(), 21);
     assert_eq!(wire::encode_free(10), vec![b'f', 10, 0, 0, 0]);
@@ -142,7 +145,7 @@ fn display_session_emits_b_y_b_d_f_v_in_order() {
 
     let alloc = &bytes[..51];
     assert_eq!(u32::from_le_bytes(alloc[1..5].try_into().unwrap()), 10);
-    assert_eq!(u32::from_le_bytes(alloc[10..14].try_into().unwrap()), 0x4444);
+    assert_eq!(u32::from_le_bytes(alloc[10..14].try_into().unwrap()), 0x0818_2848);
     assert_eq!(i32::from_le_bytes(alloc[23..27].try_into().unwrap()), 2);
     assert_eq!(i32::from_le_bytes(alloc[27..31].try_into().unwrap()), 2);
 
