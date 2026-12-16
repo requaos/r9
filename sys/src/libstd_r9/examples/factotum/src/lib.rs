@@ -362,6 +362,7 @@ mod tests {
                         owner: &owner,
                         askforkeys,
                         sflag,
+                        legacy: true,
                         debug: &mut debug,
                         seqnum: &mut seqnum,
                         log: &mut log,
@@ -417,6 +418,7 @@ mod tests {
                         owner: &owner,
                         askforkeys,
                         sflag,
+                        legacy: true,
                         debug: &mut debug,
                         seqnum: &mut seqnum,
                         log: &mut log,
@@ -449,6 +451,7 @@ mod tests {
                             owner: &owner,
                             askforkeys,
                             sflag,
+                            legacy: true,
                             debug: &mut debug,
                             seqnum: &mut seqnum,
                             log: &mut log,
@@ -481,6 +484,7 @@ mod tests {
                                             owner: &owner,
                                             askforkeys,
                                             sflag,
+                                            legacy: true,
                                             debug: &mut debug,
                                             seqnum: &mut seqnum,
                                             log: &mut log,
@@ -532,7 +536,7 @@ mod tests {
                     let mut nchunks = 0usize;
                     loop {
                         let mut buf = vec![0u8; chunk];
-                        let n = read_proto_list(&mut fss, &mut buf);
+                        let n = read_proto_list(&mut fss, &mut buf, true);
                         if n == 0 {
                             break;
                         }
@@ -644,6 +648,7 @@ mod noise_ik_tests {
                 owner: "glenda",
                 askforkeys: false,
                 sflag: false,
+                legacy: false,
                 debug: &mut self.debug,
                 seqnum: &mut self.seqnum,
                 log: &mut self.log,
@@ -1169,5 +1174,63 @@ mod noise_ik_tests {
             msg1.starts_with(b"ok write "),
             "retry with large buffer must still yield Msg1"
         );
+    }
+
+    #[test]
+    fn a_mesh_domain_is_never_a_ticket_domain() {
+        use crate::attr::AttrList;
+        use crate::des;
+        use crate::proto::{ProtoKind, p9sk1};
+        use crate::rpc::RpcOutcome;
+        use crate::wire::{AUTH_TREQ, Ticketreq};
+
+        let mut ctx = Ctx::new();
+        add_mesh_keys(&mut ctx);
+        let err = ctx
+            .with(|c| ctl_write(c, &format!("key proto=p9sk1 dom={DOM} user=bootes !password=pw"), false))
+            .unwrap_err();
+        assert!(err.contains("is a mesh domain"), "{err}");
+
+        // Defence in depth: a colliding key planted past ctl is still refused.
+        ctx.ring.replace_key(
+            ProtoKind::P9Sk1,
+            AttrList::parse(&format!("proto=p9sk1 dom={DOM} user=bootes")),
+            AttrList::parse("!password=pw"),
+            Some(des::passtokey(b"pw")),
+            false,
+        );
+        let mut srv = FsState::new("glenda".to_string());
+        srv.attr = AttrList::parse("proto=p9sk1 role=server");
+        assert!(matches!(ctx.with(|c| p9sk1::init(&mut srv, c)), RpcOutcome::Failure));
+        assert!(srv.err.contains("is a mesh domain"), "{}", srv.err);
+
+        let mut cli = FsState::new("glenda".to_string());
+        cli.attr = AttrList::parse("proto=p9sk1 role=client");
+        assert!(matches!(ctx.with(|c| p9sk1::init(&mut cli, c)), RpcOutcome::Ok));
+        let mut chal = [0u8; 8];
+        assert!(matches!(p9sk1::read(&mut cli, &mut chal), RpcOutcome::OkBytes(8)));
+        let tr = Ticketreq {
+            r#type: AUTH_TREQ,
+            authid: b"bootes".to_vec(),
+            authdom: DOM.as_bytes().to_vec(),
+            chal: [7u8; 8],
+            hostid: Vec::new(),
+            uid: Vec::new(),
+        };
+        let ret = ctx.with(|c| p9sk1::write(&mut cli, c, &tr.encode()));
+        assert!(matches!(ret, RpcOutcome::Failure));
+        assert!(cli.err.contains("is a mesh domain"), "{}", cli.err);
+    }
+
+    #[test]
+    fn a_ticket_domain_refuses_mesh_keys_until_its_p9sk1_keys_go() {
+        let mut ctx = Ctx::new();
+        ctx.ctl(&format!("key proto=p9sk1 dom={DOM} user=bootes !password=pw"));
+        let mesh_ca = format!("key proto=mesh_ca dom={DOM} kid=1 epoch=1 pub={}", authority_pub_hex());
+        let err = ctx.with(|c| ctl_write(c, &mesh_ca, false)).unwrap_err();
+        assert!(err.contains("carries legacy p9sk1 keys"), "{err}");
+        ctx.ctl(&format!("delkey proto=p9sk1 dom={DOM}"));
+        ctx.ctl(&mesh_ca);
+        ctx.ctl("key proto=p9sk1 dom=DEMO-legacy user=bootes !password=pw");
     }
 }

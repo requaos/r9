@@ -54,11 +54,13 @@ pub struct FactotumConfig {
     pub askforkeys: bool,
     pub sflag: bool,
     pub debug: bool,
+    /// `-L`: run the legacy p9sk1/p9any ticket line (off by default).
+    pub legacy: bool,
 }
 
 impl FactotumConfig {
     pub fn new(owner: impl Into<String>) -> Self {
-        Self { owner: owner.into(), askforkeys: true, sflag: false, debug: false }
+        Self { owner: owner.into(), askforkeys: true, sflag: false, debug: false, legacy: false }
     }
 }
 
@@ -108,6 +110,7 @@ impl<E: Env> FactotumFs<E> {
             owner: &self.config.owner,
             askforkeys: self.config.askforkeys,
             sflag: self.config.sflag,
+            legacy: self.config.legacy,
             debug: &mut self.config.debug,
             seqnum: &mut self.seqnum,
             log: &mut self.log,
@@ -284,7 +287,7 @@ impl<E: Env> Handler for FactotumFs<E> {
             QCTL => {
                 Ok(read_key_list(&self.ring, &self.config.owner, self.config.askforkeys, fss, buf))
             }
-            QPROTOLIST => Ok(read_proto_list(fss, buf)),
+            QPROTOLIST => Ok(read_proto_list(fss, buf, self.config.legacy)),
             QLOG => self.log.read_one(buf),
             QCONFIRM | QNEEDKEY => Ok(0),
             _ => Err("bug in fsread".to_string()),
@@ -370,6 +373,7 @@ mod tests {
         caphashes: Vec<[u8; SHA1_LEN]>,
         as_keys: BTreeMap<(String, String), [u8; DES_KEY_LEN]>,
         as_online: bool,
+        dials: usize,
     }
 
     impl TestEnv {
@@ -379,6 +383,7 @@ mod tests {
                 caphashes: Vec::new(),
                 as_keys: BTreeMap::new(),
                 as_online: true,
+                dials: 0,
             }
         }
 
@@ -409,6 +414,7 @@ mod tests {
             _authdom: &str,
             trbuf: &[u8; TICKREQLEN],
         ) -> Result<[u8; 2 * TICKETLEN], String> {
+            self.dials += 1;
             if !self.as_online {
                 return Err("auth server unreachable".to_string());
             }
@@ -491,6 +497,28 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    fn legacy_config() -> FactotumConfig {
+        let mut config = FactotumConfig::new("glenda");
+        config.legacy = true;
+        config
+    }
+
+    fn rpc_fid(fs: &mut FactotumFs<TestEnv>, id: u32) -> Fid<FsState> {
+        let mut fid = Fid::new(id);
+        fid.uid = b"glenda".to_vec();
+        fid.qid = mkqid(Qid::QTFILE, QRPC);
+        fs.open(&mut fid, ORDWR).unwrap();
+        fid
+    }
+
+    fn rpc_call(fs: &mut FactotumFs<TestEnv>, fid: &mut Fid<FsState>, req: &[u8]) -> Vec<u8> {
+        fs.write(fid, 0, req).unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = fs.read(fid, 0, &mut buf).unwrap();
+        buf.truncate(n);
+        buf
     }
 
     fn run_9p(fs: &mut FactotumFs<TestEnv>, reqs: &[Msg]) -> Vec<Msg> {
@@ -639,7 +667,7 @@ mod tests {
 
         // proto list.
         let Msg::Rread { data: proto_data, .. } = &replies[25] else { panic!("expected Rread") };
-        assert_eq!(proto_data, b"p9any\np9sk1\npass\n");
+        assert_eq!(proto_data, b"pass\n");
     }
 
     #[test]
@@ -647,7 +675,7 @@ mod tests {
         let mut env = TestEnv::new();
         env.add_user("DEMO-harvey", "bootes", "server-secret-pw");
         env.add_user("DEMO-harvey", "norbert", "client-secret-pw");
-        let mut fs = FactotumFs::new(FactotumConfig::new("glenda"), env);
+        let mut fs = FactotumFs::new(legacy_config(), env);
 
         // Load keys via 9P write to /factotum/ctl, read back ctl, verify secret never leaks.
         let ctl_replies = run_9p(
@@ -784,7 +812,7 @@ mod tests {
         let mut env = TestEnv::new();
         env.add_user("D", "bootes", srv_pw);
         env.add_user("D", "norbert", cli_pw);
-        let mut fs = FactotumFs::new(FactotumConfig::new("glenda"), env);
+        let mut fs = FactotumFs::new(legacy_config(), env);
         fs.ctl_write("key proto=p9sk1 dom=D user=bootes role=server !password=server-pw").unwrap();
         fs.ctl_write("key proto=p9sk1 dom=D user=norbert role=client !password=client-pw").unwrap();
 
@@ -859,5 +887,41 @@ mod tests {
         let mut w = b"write ".to_vec();
         w.extend_from_slice(&ok_wire);
         assert_eq!(call(&mut fs, &mut cfid, &w), b"ok");
+    }
+
+    #[test]
+    fn default_factotum_fences_the_ticket_line_and_never_dials_authsrv() {
+        let mut env = TestEnv::new();
+        env.add_user("D", "bootes", "server-pw");
+        env.add_user("D", "norbert", "client-pw");
+        let mut fs = FactotumFs::new(FactotumConfig::new("glenda"), env);
+        // Keys stay loadable (cpurc's ctl read-back), but they are inert.
+        fs.ctl_write("key proto=p9sk1 dom=D user=bootes role=server !password=server-pw").unwrap();
+        fs.ctl_write("key proto=p9sk1 dom=D user=bootes role=client !password=server-pw").unwrap();
+        for (id, start) in [
+            (30, &b"start proto=p9sk1 role=client"[..]),
+            (31, b"start proto=p9sk1 role=server"),
+            (32, b"start proto=p9any role=client"),
+            (33, b"start proto=p9any role=server"),
+        ] {
+            let mut fid = rpc_fid(&mut fs, id);
+            let reply = String::from_utf8(rpc_call(&mut fs, &mut fid, start)).unwrap();
+            assert!(reply.starts_with("error proto p9"), "{reply}");
+            assert!(reply.ends_with("start factotum with -L"), "{reply}");
+        }
+        assert_eq!(fs.env().dials, 0, "no ticket server may be dialled without -L");
+        assert!(fs.env().caphashes.is_empty());
+    }
+
+    #[test]
+    fn legacy_flag_lists_and_runs_the_ticket_line() {
+        let mut fs = FactotumFs::new(legacy_config(), TestEnv::new());
+        let mut fss = FsState::new("glenda".to_string());
+        let mut buf = [0u8; 64];
+        let n = read_proto_list(&mut fss, &mut buf, true);
+        assert_eq!(&buf[..n], b"p9any\np9sk1\npass\n");
+        fs.ctl_write("key proto=p9sk1 dom=D user=bootes role=server !password=pw").unwrap();
+        let mut fid = rpc_fid(&mut fs, 40);
+        assert_eq!(rpc_call(&mut fs, &mut fid, b"start proto=p9sk1 role=server"), b"ok");
     }
 }

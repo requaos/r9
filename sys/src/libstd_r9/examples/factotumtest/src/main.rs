@@ -3,8 +3,9 @@
 //! Twelve checks, each printing `factotumtest: ok <name>` and ending with
 //! `factotumtest: PASS 12 checks`:
 //!   1. `rc-mounted-factotum` — `/bin/factotum -s factotum` started by `rc`
-//!      is already mounted on `/mnt/factotum` with `/srv/factotum` mode `0666`.
-//!   2. `spawn-and-srv-mount` — `/bin/factotum -s factotest -a 127.0.0.1!<p>`
+//!      is already mounted on `/mnt/factotum` with `/srv/factotum` mode `0666`
+//!      and lists only `pass` (the ticket line is fenced behind `-L`).
+//!   2. `spawn-and-srv-mount` — `/bin/factotum -L -s factotest -a 127.0.0.1!<p>`
 //!      posts `/srv/factotest` (mode `0666`) and mounts cleanly.
 //!   3. `ctl-masking-and-delkey` — `ctl` loads keys, masks `!password?`
 //!      without leaking secrets, rejects multiline/`!private=` writes, deletes.
@@ -200,14 +201,14 @@ fn check_rc_mounted() -> R {
         "factotumtest: rc-mounted /mnt/factotum/proto={:?}; /srv/factotum mode={mode:o}",
         proto.replace('\n', ",")
     );
-    want(proto == "p9any\np9sk1\npass\n", format!("unexpected proto: {proto:?}"))?;
+    want(proto == "pass\n", format!("unexpected proto: {proto:?}"))?;
     want(mode == 0o666, format!("expected /srv/factotum mode 666, got {mode:o}"))
 }
 
 fn check_spawn_and_srv_mount(port: u16) -> R {
     let addr = format!("127.0.0.1!{port}");
     let status = Command::new("/bin/factotum")
-        .args(["-s", "factotest", "-m", "/mnt", "-a", &addr])
+        .args(["-L", "-s", "factotest", "-m", "/mnt", "-a", &addr])
         .status()
         .map_err(|e| format!("spawn /bin/factotum: {e}"))?;
     want(status.success(), format!("/bin/factotum exited {status}"))?;

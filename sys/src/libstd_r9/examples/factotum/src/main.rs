@@ -1,8 +1,10 @@
 //! `factotum` — Plan 9 authentication agent for r9:
 //! the thin r9 shell over `factotum`'s `#![forbid(unsafe_code)]` core.
 //!
-//! Parses Plan 9 flags (`-DSdknpu -a authaddr -m mtpt -s service`), opens
-//! `#¤/caphash`, optionally loads `-S` NVRAM and posts `/srv/<service>`
+//! Parses Plan 9 flags (`-DSdknpu -a authaddr -m mtpt -s service`) plus r9's
+//! `-L` (run the legacy p9sk1/p9any ticket line; off by default, since the
+//! mesh domain authority is r9's only identity root), opens
+//! `#¤/caphash`, loads `-S` NVRAM only under `-L` and posts `/srv/<service>`
 //! (`0666 | OCEXEC | ORCLOSE`), forks the daemon child (`std::os::r9::fork`,
 //! the single `unsafe` block in this crate), isolates the child with
 //! `RFNAMEG | RFNOTEG | RFNOLEGACY` and `#p/<pid>/ctl`
@@ -290,7 +292,7 @@ mod r9_shell {
     }
 
     fn usage(argv0: &str) -> ExitCode {
-        eprintln!("usage: {argv0} [-DSdknpu] [-a authaddr] [-m mtpt] [-s service]");
+        eprintln!("usage: {argv0} [-DLSdknpu] [-a authaddr] [-m mtpt] [-s service]");
         eprintln!("or    {argv0} -g 'params'");
         ExitCode::FAILURE
     }
@@ -305,6 +307,7 @@ mod r9_shell {
         let mut debug = false;
         let mut dopriv = true;
         let mut gflag = false;
+        let mut legacy = false;
         let mut mtpt = "/mnt".to_string();
         let mut service: Option<String> = None;
         let mut sflag = false;
@@ -314,6 +317,7 @@ mod r9_shell {
         while let Some(opt) = parser.next_flag() {
             match opt {
                 'D' => {}
+                'L' => legacy = true,
                 'S' => {
                     askforkeys = false;
                     sflag = true;
@@ -352,7 +356,12 @@ mod r9_shell {
 
         let caphash = OpenOptions::new().write(true).open("#¤/caphash").ok();
 
-        let nvram_line = if sflag {
+        // The nvram machine key is the p9sk1 ticket line's: without -L it is
+        // neither read nor allowed to set #c/hostowner.
+        let nvram_line = if sflag && !legacy {
+            eprintln!("factotum warning: -S nvram key is the legacy ticket line; ignored without -L");
+            None
+        } else if sflag {
             match load_nvram_key() {
                 Ok(line) => Some(line),
                 Err(e) => {
@@ -372,6 +381,7 @@ mod r9_shell {
         config.askforkeys = askforkeys;
         config.sflag = sflag;
         config.debug = debug;
+        config.legacy = legacy;
         let mut fs = FactotumFs::new(config, R9Env::new(caphash, authaddr));
         if let Some(line) = nvram_line
             && let Err(e) = fs.ctl_write(&line)

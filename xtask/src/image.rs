@@ -39,6 +39,12 @@ use crate::Result;
 /// `IMAGE-GENERATOR`, so a typo can never stage a file from nothing.
 const GENERATORS: &[&str] = &["authdomain", "ndb-template"];
 
+/// The p9sk1 ticket line's image members: keyfs's key file and the nvram
+/// machine key.  Only a `legacy_auth = true` image may carry them (the mesh
+/// domain authority is r9's only identity root; `/adm/keys/` as a directory
+/// is the mesh tools' key store and stays open).
+const LEGACY_AUTH_PATHS: &[&str] = &["/adm/keys", "/adm/nvram"];
+
 /// One image's declarative manifest.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +55,10 @@ pub struct Manifest {
     pub arch: String,
     /// The image name (used in error text and the member-list record).
     pub image: String,
+    /// The image explicitly opts into the legacy p9sk1 ticket line: the
+    /// `authdomain` generator and the `/adm/keys` / `/adm/nvram` members.
+    #[serde(default)]
+    pub legacy_auth: bool,
     /// The image's files.
     #[serde(default)]
     pub file: Vec<FileEntry>,
@@ -350,6 +360,29 @@ pub fn validate(manifest: &Manifest) -> Result<()> {
                  image path — libraries are an audit table (HARN-03), and image members are \
                  [[file]] entries",
                 manifest.image, library.name
+            )
+            .into());
+        }
+    }
+    validate_legacy_auth(manifest)
+}
+
+/// The ticket line is fenced: an `authdomain` entry or a `/adm/keys` /
+/// `/adm/nvram` member needs `legacy_auth = true` (`IMAGE-LEGACY-AUTH`).
+fn validate_legacy_auth(manifest: &Manifest) -> Result<()> {
+    if manifest.legacy_auth {
+        return Ok(());
+    }
+    for file in &manifest.file {
+        let generated = file.generator.as_deref() == Some("authdomain");
+        if generated || LEGACY_AUTH_PATHS.contains(&file.path.as_str()) {
+            return Err(format!(
+                "IMAGE-LEGACY-AUTH: image manifest for \"{}\": entry {} belongs to the legacy \
+                 p9sk1 ticket line ({}); the mesh domain authority is the only identity root, so \
+                 only a manifest that sets legacy_auth = true may carry it",
+                manifest.image,
+                file.path,
+                if generated { "generator = \"authdomain\"" } else { "keyfs/nvram key material" }
             )
             .into());
         }
@@ -3585,6 +3618,45 @@ from = \"target/std/x86_64/stale.aout\"
         }
     }
 
+    /// The ticket line's members and generator need `legacy_auth = true`;
+    /// the mesh tools' `/adm/keys/` directory does not.
+    #[test]
+    fn legacy_auth_fences_the_ticket_line_members() {
+        let with_member = |path: &str| {
+            workspace_manifest().replace("/lib/THIRD_PARTY_LICENSES.md", path)
+        };
+        for path in LEGACY_AUTH_PATHS {
+            let err = parse_manifest(&with_member(path)).unwrap_err().to_string();
+            assert!(err.contains("IMAGE-LEGACY-AUTH") && err.contains(path), "{err}");
+            let opted = with_member(path).replace("image = \"chain\"", "image = \"chain\"\nlegacy_auth = true");
+            parse_manifest(&opted).unwrap();
+        }
+        parse_manifest(&with_member("/adm/keys/da.sign")).unwrap();
+        let text = generator_manifest(None).replace("legacy_auth = true\n", "");
+        let err = parse_manifest(&text).unwrap_err().to_string();
+        assert!(err.contains("IMAGE-LEGACY-AUTH"), "{err}");
+    }
+
+    /// Only the legacy x86_64 auth and cpu images opt into the ticket line.
+    #[test]
+    fn only_the_legacy_images_opt_into_the_ticket_line() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("manifests");
+        let mut opted = Vec::new();
+        for arch in ["amd64", "arm64"] {
+            for entry in fs::read_dir(root.join(arch)).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|e| e == "toml") {
+                    let manifest = parse_manifest(&fs::read_to_string(&path).unwrap()).unwrap();
+                    if manifest.legacy_auth {
+                        opted.push(format!("{arch}/{}", manifest.image));
+                    }
+                }
+            }
+        }
+        opted.sort();
+        assert_eq!(opted, ["amd64/auth", "amd64/cpu"]);
+    }
+
     /// The reference comparison reports an r9-built member and does not
     /// differ over it; a member nothing declares is still `added`.
     #[test]
@@ -4011,6 +4083,7 @@ esac
             r#"schema = 1
 arch = "amd64"
 image = "cpu"
+legacy_auth = true
 
 [[file]]
 path = "/adm/nvram"
