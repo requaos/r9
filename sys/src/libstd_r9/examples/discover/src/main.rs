@@ -17,8 +17,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use beacon::{hex16, node_id_from_ctl};
 use discover::{
-    parse_linkgen, parse_selftab, Action, Auth, Discovery, Endpoint, PeerKey, Policy, Verifier,
-    DISCOVERY_PORT,
+    parse_linkgen, parse_selftab, status_path, Action, Auth, Discovery, Endpoint, PeerKey, Policy,
+    Verifier, DISCOVERY_PORT,
 };
 use r9_9p::{read_message, write_message, Msg, NOTAG};
 
@@ -298,10 +298,13 @@ impl Shell {
                         ),
                     }
                 }
-                Action::Status { srv_name, text } => {
+                Action::Status { srv_name, path, text } => {
                     let word = text.split_whitespace().next().unwrap_or("unknown");
                     println!("discover: status {srv_name} {word}");
-                    if let Err(e) = fs::write(format!("/srv/{srv_name}.status"), text) {
+                    if let Some(parent) = Path::new(&path).parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    if let Err(e) = fs::write(&path, text) {
                         eprintln!("discover: status {srv_name}: {e}");
                     }
                 }
@@ -315,11 +318,11 @@ impl Shell {
                 }
                 Action::PruneSrv { srv_name } => {
                     let _ = fs::remove_file(format!("#s/{srv_name}"));
-                    let _ = fs::remove_file(format!("/srv/{srv_name}.status"));
                     println!("discover: pruned srv {srv_name}");
                 }
                 Action::PruneProject { path } => {
                     let _ = fs::remove_file(&path);
+                    let _ = fs::remove_file(status_path(&path));
                     println!("discover: pruned {path}");
                 }
                 Action::SetHealth { replica, up } => {
