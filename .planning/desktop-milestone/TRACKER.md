@@ -80,3 +80,8 @@ Evidence: target/gates/desktop-evidence/iter3/ (1024x768, 1920x1080). Harness co
 PASS: classic capture; stage w/o pointer write unchanged; switch to example (same rio/rc PIDs, dark/border/shadow/85% unfocused/wallpaper, both resolutions); rollback (0 px diff); all 15 §5 mouse traces; hover-vs-focus wheel; rc select/cut/B2/B3 menus; corrupt config keeps last good + 1 diagnostic; missing wallpaper → solid, menu Reload; plan9 font + TGA; missing font → builtin; /dev/draw/mousex and #i/<id>/damage present.
 FAIL/OPEN: windows not drawn below row ~255 after focus change with 3 windows; 4th window "pipe: no free fd pair"; acme autolaunch 9P header error; named client no repaint (likely the redraw bug); rc paste lands in undrawn area (NEEDS-OWNER after fix); run without extended input not done; guest r9-rebuild BLOCKED (K3).
 Pre-existing (not milestone): kernel wstat missing (K3), fork offset sharing (K4), fbcons red/blue swap, wedgedbg serial flood.
+
+## Tail-end task (owner request 2026-12-16)
+| WP | Status | Ref |
+|---|---|---|
+| H1 userland vs Harvey C review | QUEUED — run after milestone closure work; checklist of 230 staged programs, 170 with a Harvey/9front counterpart to review (batch by crate, file servers/namespace tools first); findings become separate fix WPs | USERLAND-HARVEY-REVIEW.md |
