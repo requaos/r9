@@ -1076,7 +1076,7 @@ stage srv-arenas-line {srvtest: a large buffer filled before the fork is whole a
 stage srv-arenas {srvtest: ok fork-arenas-apart\r}
 stage srv-fd-kernels-line {srvtest: fd [0-9]+ read `012`, and #d/[0-9]+ read on: `3456789`\r}
 stage srv-fd-kernels {srvtest: ok fd-is-the-kernels\r}
-stage srv-fd-clone-line {srvtest: fd [0-9]+ read `0`, was cloned as [0-9]+, and each then read `12` and `12`: the clone began where the original stood, and their offsets part \(a chan is a value on r9\)\r}
+stage srv-fd-clone-line {srvtest: fd [0-9]+ read `0`, was cloned as [0-9]+, and each then read `12` and `34`: the clone began where the original stood, and the two share one offset\r}
 stage srv-fd-clone {srvtest: ok fd-owned-clone-is-dup\r}
 stage srv-fd-round-trip-line {srvtest: fd [0-9]+ through OwnedFd, a raw number, a borrow and a File again: `0123456789`, its clone [0-9]+\r}
 stage srv-fd-round-trip {srvtest: ok fd-file-owned-round-trip\r}

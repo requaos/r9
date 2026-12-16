@@ -325,10 +325,7 @@ fn fd_is_the_kernels() -> R {
 }
 
 /// `OwnedFd::try_clone` is a dup(2): another number for the same open
-/// file, made where the original stood — and then the two offsets part.
-/// Pinned as the kernel has it, and named: on r9 a channel is a value
-/// (`port/src/dat.rs`, `Chan::dup`), so the copy carries the offset away
-/// with it; Plan 9 would keep the one offset for the two.
+/// file, sharing its one offset as Plan 9 has it (K4).
 fn fd_owned_clone_is_dup() -> R {
     let mut file = go(File::open(FD_FILE))?;
     let n = file.as_raw_fd();
@@ -341,13 +338,13 @@ fn fd_owned_clone_is_dup() -> R {
     let (y, y2) = (take(&mut two, 1)?, take(&mut two, 1)?);
     println!(
         "srvtest: fd {n} read `{first}`, was cloned as {m}, and each then read `{x}{x2}` and `{y}{y2}`: \
-         the clone began where the original stood, and their offsets part (a chan is a value on r9)"
+         the clone began where the original stood, and the two share one offset"
     );
     want(
-        n != m && x == "1" && x2 == "2" && y == "1" && y2 == "2",
+        n != m && x == "1" && x2 == "2" && y == "3" && y2 == "4",
         format!(
             "fds {n} and {m}, reading `{x}{x2}` and `{y}{y2}` after `{first}`: \
-             a clone is another number, made at the original's offset, that then goes its own way"
+             a clone is another number that shares the original's offset"
         ),
     )
 }
