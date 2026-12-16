@@ -46,9 +46,7 @@ fn main() {
     }
 }
 
-/// The serving child's first argument: this image run again, as the
-/// donor's forked child, to serve its standard input.
-const CHILD: &str = "--child";
+use r9_9p::post::CHILD;
 
 fn run(args: &[String]) -> Result<(), String> {
     let (child, args) = match args.split_first() {
@@ -74,24 +72,6 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     drop(fs);
     serve_target(options, args)
-}
-
-/// Waits until the child's posting is there, or the child has gone.
-#[cfg_attr(not(target_os = "r9"), allow(dead_code))]
-fn wait_posted(
-    mut posted: impl FnMut() -> bool,
-    mut exited: impl FnMut() -> bool,
-    mut pause: impl FnMut(),
-) -> Result<(), String> {
-    loop {
-        if posted() {
-            return Ok(());
-        }
-        if exited() {
-            return Err("the server exited before posting".into());
-        }
-        pause();
-    }
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
@@ -208,11 +188,10 @@ impl Write for Stdio {
 /// spawned under `RFNAMEG|RFNOTEG`, so it outlives this process.
 #[cfg(target_os = "r9")]
 fn serve_target(options: Options, args: &[String]) -> Result<(), String> {
-    use std::fs::File;
+    use r9_9p::post::{self_program, spawn_server, wait_for_posting};
     use std::os::fd::{AsFd, OwnedFd};
     use std::os::r9::{MountFlags, mount};
     use std::path::Path;
-    use std::process::{Command, Stdio};
 
     let srv = options.srvname.as_ref().map(|name| Path::new("/srv").join(name));
     if let Some(srv) = &srv {
@@ -222,15 +201,14 @@ fn serve_target(options: Options, args: &[String]) -> Result<(), String> {
     }
     let (server, client) = io::pipe().map_err(|e| format!("pipe: {e}"))?;
     let client = OwnedFd::from(client);
-    let mut command = Command::new(self_program()?);
-    command.arg(CHILD).args(args).stdin(Stdio::from(File::from(OwnedFd::from(server))));
-    if srv.is_some() {
-        let posted = client.try_clone().map_err(|e| format!("dup: {e}"))?;
-        command.stdout(Stdio::from(File::from(posted)));
-    } else {
-        command.stdout(Stdio::null());
-    }
-    let mut child = command.spawn().map_err(|e| format!("starting the server: {e}"))?;
+    let posted = match srv {
+        Some(_) => Some(client.try_clone().map_err(|e| format!("dup: {e}"))?),
+        None => None,
+    };
+    let program = self_program().map_err(|e| format!("current_exe: {e}"))?;
+    let child_args = std::iter::once(CHILD.to_string()).chain(args.iter().cloned());
+    let mut child = spawn_server(&program, child_args, OwnedFd::from(server), posted)
+        .map_err(|e| format!("starting the server: {e}"))?;
     match (&options.mtpt, &srv) {
         // The mount's version and attach wait on the child, which posts first.
         (Some(mtpt), _) => {
@@ -238,11 +216,7 @@ fn serve_target(options: Options, args: &[String]) -> Result<(), String> {
             mount(client.as_fd(), None, Path::new(mtpt), flags, "")
                 .map_err(|e| format!("mount {mtpt}: {e}"))?;
         }
-        (None, Some(srv)) => wait_posted(
-            || srv.exists(),
-            || !matches!(child.try_wait(), Ok(None)),
-            || std::thread::sleep(std::time::Duration::from_millis(10)),
-        )?,
+        (None, Some(srv)) => wait_for_posting(srv, &mut child)?,
         (None, None) => {}
     }
     Ok(())
@@ -265,15 +239,6 @@ fn serve_child(options: Options, mut fs: PaqFs) -> Result<(), String> {
         None => None,
     };
     r9_9p::serve(&mut conn, &mut fs).map_err(|e| format!("session: {e}"))
-}
-
-/// This image's own path: `argv[0]` when it is a path, `/bin/<name>`
-/// when the shell ran it by name.
-#[cfg(target_os = "r9")]
-fn self_program() -> Result<std::path::PathBuf, String> {
-    use std::path::Path;
-    let exe = std::env::current_exe().map_err(|error| format!("current_exe: {error}"))?;
-    if exe.components().count() == 1 { Ok(Path::new("/bin").join(exe)) } else { Ok(exe) }
 }
 
 #[cfg(not(target_os = "r9"))]
@@ -315,20 +280,5 @@ mod tests {
         assert!(parse(&args(&["-z", "a.paq"])).is_err());
         assert!(parse(&args(&["a.paq", "b.paq"])).is_err());
         assert!(parse(&args(&["-m"])).is_err());
-    }
-
-    #[test]
-    fn the_caller_waits_for_the_posting_or_the_child() {
-        let mut polls = 0;
-        let posted = wait_posted(
-            || {
-                polls += 1;
-                polls == 3
-            },
-            || false,
-            || {},
-        );
-        assert!(posted.is_ok());
-        assert!(wait_posted(|| false, || true, || {}).is_err());
     }
 }
