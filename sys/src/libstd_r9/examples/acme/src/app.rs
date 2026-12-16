@@ -98,6 +98,10 @@ impl<H: Host> App<H> {
     fn drain_requests(&mut self) -> Step {
         let (runs, exit) = {
             let mut fs = lock(&self.fs);
+            // The plumber's edit-port messages: Harvey's MPlumb case.
+            while let Some(m) = fs.pending_plumb.pop_front() {
+                fs.plumb_message(&m);
+            }
             (fs.pending_runs.drain(..).collect::<Vec<_>>(), std::mem::take(&mut fs.exit_requested))
         };
         if exit {
