@@ -605,7 +605,8 @@ pub struct DrawClient {
     next_image_id: u32,
     op: u8,
     pending: Vec<u8>,
-    dirty: Vec<Rect>,
+    /// Rects written since the last `v`, with the image each was written to.
+    dirty: Vec<(u32, Rect)>,
     /// Pending `refresh` records, one per image id (Harvey `drawrefresh`).
     refresh: Vec<(u32, Rect)>,
     refresh_waiters: usize,
@@ -754,7 +755,7 @@ impl DrawClient {
     }
 
     pub fn take_dirty(&mut self) -> Vec<Rect> {
-        core::mem::take(&mut self.dirty)
+        core::mem::take(&mut self.dirty).into_iter().map(|(_, r)| r).collect()
     }
 
     /// Bind an image (or the screen, id 0) to a host resource.
@@ -820,10 +821,29 @@ impl DrawClient {
         self.images.get_mut(&id).map(|image| (image.rect, image.pixels.as_mut_slice()))
     }
 
-    fn push_dirty(&mut self, r: Rect) {
+    fn push_dirty(&mut self, id: u32, r: Rect) {
         if !r.is_empty() {
-            self.dirty.push(r);
+            self.dirty.push((id, r));
         }
+    }
+
+    /// Harvey `drawflush`/`dstflush`: what a `v` from this client must scan
+    /// out of `presenter`'s framebuffer, only rects written to a screen: its
+    /// own (0) when it presents itself, else images still mirrored into the
+    /// owner's.  An image whose link was cut is off screen.  `None` when
+    /// nothing visible changed.
+    fn flush_bounds(&mut self, presents_itself: bool) -> Option<Rect> {
+        let dirty = core::mem::take(&mut self.dirty);
+        let links = &self.named_links;
+        let on_screen = |id: u32| if presents_itself { id == 0 } else { links.contains_key(&id) };
+        dirty.into_iter().filter(|&(id, _)| on_screen(id)).map(|(_, r)| r).reduce(|acc, r| {
+            Rect::from_coords(
+                acc.min.x.min(r.min.x),
+                acc.min.y.min(r.min.y),
+                acc.max.x.max(r.max.x),
+                acc.max.y.max(r.max.y),
+            )
+        })
     }
 
     fn alloc_image(&mut self, spec: AllocSpec) -> DrawResult<()> {
@@ -1533,22 +1553,6 @@ impl DrawDevice {
             }
             b'v' => {
                 require_len(packet, 1)?;
-                let mut bounds: Option<Rect> = None;
-                {
-                    let client = self.client_mut_or(client_id)?;
-                    let dirty = core::mem::take(&mut client.dirty);
-                    for &rect in &dirty {
-                        bounds = Some(match bounds {
-                            None => rect,
-                            Some(acc) => Rect::from_coords(
-                                acc.min.x.min(rect.min.x),
-                                acc.min.y.min(rect.min.y),
-                                acc.max.x.max(rect.max.x),
-                                acc.max.y.max(rect.max.y),
-                            ),
-                        });
-                    }
-                }
                 // The outer entry point invokes the GPU hook after releasing DRAW.
                 let flush_owner = self
                     .clients
@@ -1564,10 +1568,12 @@ impl DrawDevice {
                         .get(&client_id)
                         .and_then(|c| c.named_links.values().next())
                         .is_some_and(|&(_, image)| image != 0);
-                self.pending_flush = if managed {
-                    None
-                } else {
-                    self.clients.get(&flush_owner).map(|client| (Arc::clone(&client.fb), bounds))
+                let bounds = self.client_mut_or(client_id)?.flush_bounds(flush_owner == client_id);
+                self.pending_flush = match bounds {
+                    Some(r) if !managed => {
+                        self.clients.get(&flush_owner).map(|c| (Arc::clone(&c.fb), Some(r)))
+                    }
+                    _ => None,
                 };
                 Ok(())
             }
@@ -1649,7 +1655,7 @@ impl DrawDevice {
                     *slot = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 }
             }
-            client.push_dirty(r);
+            client.push_dirty(0, r);
             return Ok(());
         }
         let bpl = bytes_per_line(r, format.depth());
@@ -1661,7 +1667,7 @@ impl DrawDevice {
             }
         }
         client.colormap = cmap;
-        client.push_dirty(r);
+        client.push_dirty(id, r);
         self.mirror_named_pixels(client_id, id, r);
         Ok(())
     }
@@ -1819,7 +1825,7 @@ impl DrawDevice {
             );
             hook.blit(&BlitCmd { src_res, dst_res, src_rect, dst_point: clip.r.min })?;
             let client = self.client_mut_or(client_id)?;
-            client.push_dirty(clip.r);
+            client.push_dirty(dst_id, clip.r);
             if let Some((owner_id, owner_rect)) = self.composite_link(client_id, dst_id)
                 && let Some(damaged) = clip.r.intersect(owner_rect)
                 && let Some(owner) = self.clients.get_mut(&owner_id)
@@ -1843,7 +1849,7 @@ impl DrawDevice {
                 }
             }
         }
-        client.push_dirty(clip.r);
+        client.push_dirty(dst_id, clip.r);
         self.mirror_named_pixels(client_id, dst_id, clip.r);
         Ok(())
     }
@@ -3779,6 +3785,7 @@ mod composite_tests {
         f.dev.write(&mut f.child_data, b"v", 0).expect("child flush");
         assert!(f.dev.pending_flush.is_none());
         assert!(f.dev.client(f.child).expect("child").refresh.is_empty(), "v queues no refresh");
+        f.dev.write(&mut f.owner_data, &draw(0, 1, r), 0).expect("owner shows");
         f.dev.write(&mut f.owner_data, b"v", 0).expect("owner flush");
         assert_eq!(flush_fb(&f.dev), Some(fb_of(&f.dev, f.owner)));
     }
@@ -3899,7 +3906,12 @@ mod composite_tests {
         child_load(&mut f, 5, Rect::from_coords(4, 4, 6, 6));
         f.dev.write(&mut f.child_data, b"v", 0).expect("flush");
         assert!(drain(&mut f.dev, &mut damage).is_empty());
-        assert_eq!(flush_fb(&f.dev), Some(fb_of(&f.dev, f.child)));
+        assert!(f.dev.pending_flush.is_none(), "image 5 is off screen now");
+        child_load(&mut f, 0, Rect::from_coords(4, 4, 6, 6));
+        f.dev.write(&mut f.child_data, b"v", 0).expect("flush");
+        let presented = f.dev.pending_flush.as_ref().map(|(fb, r)| (Arc::as_ptr(fb), *r));
+        let want = (fb_of(&f.dev, f.child), Some(Rect::from_coords(4, 4, 6, 6)));
+        assert_eq!(presented, Some(want), "its own screen still presents");
     }
 
     #[test]
@@ -3911,7 +3923,48 @@ mod composite_tests {
         assert!(f.dev.client(f.owner).is_none());
         child_load(&mut f, 5, Rect::from_coords(0, 0, 2, 2));
         f.dev.write(&mut f.child_data, b"v", 0).expect("flush");
+        assert!(f.dev.pending_flush.is_none(), "the window image went with its owner");
+        child_load(&mut f, 0, Rect::from_coords(0, 0, 2, 2));
+        f.dev.write(&mut f.child_data, b"v", 0).expect("flush");
         assert_eq!(flush_fb(&f.dev), Some(fb_of(&f.dev, f.child)));
+    }
+
+    /// iter6-acme 18-acme-exited.png: rio reallocated acme's window image on
+    /// resize (freeing the old one, as Harvey rio does) and acme's next `v`
+    /// scanned its private, never-drawn framebuffer out over the whole screen.
+    #[test]
+    fn a_child_whose_window_image_was_freed_never_scans_out_its_framebuffer() {
+        for composite in [false, true] {
+            let mut f = fixture(composite);
+            child_load(&mut f, 5, Rect::from_coords(0, 0, 8, 8));
+            f.dev.write(&mut f.owner_data, &free(1), 0).expect("owner frees old window image");
+            f.dev.write(&mut f.child_data, b"v", 0).expect("flush after the cut");
+            assert!(f.dev.pending_flush.is_none(), "composite={composite}: writes before the cut");
+            child_load(&mut f, 5, Rect::from_coords(8, 8, 16, 16));
+            f.dev.write(&mut f.child_data, b"v", 0).expect("flush");
+            assert!(f.dev.pending_flush.is_none(), "composite={composite}: writes after the cut");
+            f.dev.write(&mut f.child_data, b"v", 0).expect("empty flush");
+            assert!(f.dev.pending_flush.is_none(), "composite={composite}: empty flush");
+        }
+    }
+
+    /// Harvey drawflush: a `v` scans out the screen rects drawn since the last
+    /// one, and nothing when none were; off-screen images are never flushed.
+    #[test]
+    fn flush_scans_out_only_screen_rects() {
+        let mut f = fixture(false);
+        f.dev.write(&mut f.owner_data, b"v", 0).expect("empty flush");
+        assert!(f.dev.pending_flush.is_none());
+        f.dev.write(&mut f.owner_data, &alloc(2, WIN, false, RED), 0).expect("off-screen alloc");
+        let load2 = load(2, Rect::from_coords(0, 0, 40, 40), RED);
+        f.dev.write(&mut f.owner_data, &load2, 0).expect("off-screen load");
+        f.dev.write(&mut f.owner_data, b"v", 0).expect("off-screen flush");
+        assert!(f.dev.pending_flush.is_none());
+        let shown = Rect::from_coords(3, 4, 9, 10);
+        f.dev.write(&mut f.owner_data, &draw(0, 2, shown), 0).expect("show");
+        f.dev.write(&mut f.owner_data, b"v", 0).expect("flush");
+        let (fb, r) = f.dev.pending_flush.take().expect("presents");
+        assert_eq!((Arc::as_ptr(&fb), r), (fb_of(&f.dev, f.owner), Some(shown)));
     }
 
     #[test]
