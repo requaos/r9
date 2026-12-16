@@ -10,6 +10,7 @@ pub mod ninep;
 pub mod rlogin;
 pub mod ssh2;
 pub mod telnet;
+pub mod telnetd;
 pub mod tls;
 
 use std::io::{BufRead, Write};
@@ -31,8 +32,8 @@ pub fn run(
         "rx" => exec::cmd_rx(args, &mut source, stdout, stderr),
         "rexexec" => exec::cmd_rexexec(args, stderr),
         "telnet" => telnet::cmd_telnet(args, &mut source, stdout, stderr),
-        "telnetd" => telnet::cmd_telnetd(args, stderr),
-        "rlogind" => rlogin::cmd_rlogind(args, stderr),
+        "telnetd" => telnetd::cmd_telnetd(args, stderr),
+        "rlogind" => telnetd::cmd_rlogind(args, stderr),
         "con" => con::cmd_con(args, &mut source, stdout, stderr),
         "hayes" => con::cmd_hayes(args, stdout, stderr),
         "xms" => con::cmd_xms(args, &mut source, stdout, stderr),

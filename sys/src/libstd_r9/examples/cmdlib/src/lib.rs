@@ -20,6 +20,8 @@
 //!   rc, and over bytes.
 //! * [`cleanname_bytes`] — `xcleanname`: slashes compressed, a trailing
 //!   slash removed, `.` and `..` untouched.
+//! * [`auth`] — libauth's server half (`auth_proxy`, `auth_challenge`,
+//!   `auth_chuid`) over factotum's rpc file.
 //! * [`DMDIR`], [`DMAPPEND`], [`DMEXCL`], [`DMAUTH`] and [`DMTMP`] — the
 //!   stat(5) mode bits.
 
@@ -27,6 +29,7 @@
 #![forbid(unsafe_code)]
 
 mod arg;
+pub mod auth;
 mod clean;
 mod mode;
 mod quote;

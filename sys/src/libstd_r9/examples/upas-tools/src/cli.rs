@@ -109,7 +109,7 @@ fn usage(tool: &str) {
         "aliasmail" => "aliasmail [-n namefiles] [-f] name ...",
         "nedmail" => "nedmail [-f mailroot] [-m mailbox]",
         "pop3" => "pop3 (-s server|-S) [-u user] [-p pass] [-m mailbox] [-r number]",
-        "imap4d" => "imap4d [-f mailroot] [-u user] [-p pass]",
+        "imap4d" => "imap4d [-acpv] [-d site] [-r remotehost] [-s servername]",
         "deliver" => "deliver [-d mailbox] [-c command] [-f sender] [recipient]",
         "filter" => "filter [-h] [-b] [-f sender] recipient mailbox [regexp file] ...",
         "list" => "list add|check patternfile [address|file ...]",
@@ -627,19 +627,37 @@ fn pop3(args: &[String]) -> i32 {
 }
 
 fn imap4d(args: &[String]) -> i32 {
-    let Ok(flags) = parse_flags("imap4d", args, "fupm", "h") else { return 2 };
-    let root = flags.value('f').map(PathBuf::from).unwrap_or_else(mail_root);
-    let user = flags.value('u').unwrap_or("glenda");
-    let password = flags.value('p').unwrap_or("");
-    let mailbox = flags.value('m').unwrap_or(user);
-    let mut store = FileMailStore::new(root);
-    let mut server = match ImapServer::from_store_inbox(user, password, &mut store, mailbox) {
-        Ok(server) => server,
-        Err(error) => {
-            eprintln!("imap4d: {error}");
+    use r9_cmdlib::auth::{FactotumRpc, Identity, live::LiveIdentity};
+    use crate::imap::NoPlaintext;
+    use crate::imap_auth::{FactotumLogin, Mode};
+
+    let Ok(flags) = parse_flags("imap4d", args, "drs", "acpvh") else { return 2 };
+    if flags.toggle('c') && flags.toggle('p') {
+        eprintln!("imap4d: -c and -p are mutually exclusive");
+        return 2;
+    }
+    let load = |user: &str| ImapServer::load_inbox(&mut FileMailStore::new(mail_root()), user).map_err(|e| e.to_string());
+    let mut server = if flags.toggle('a') {
+        let user = std::fs::read_to_string("/dev/user").unwrap_or_default();
+        if let Err(error) = LiveIdentity.newns(&user, None) {
+            eprintln!("imap4d: user login failed: {error}");
             return 1;
         }
+        match load(&user) {
+            Ok(boxes) => ImapServer::preauth(boxes),
+            Err(error) => {
+                eprintln!("imap4d: can't open user's mailbox: {error}");
+                return 1;
+            }
+        }
+    } else if flags.toggle('p') {
+        ImapServer::new(Box::new(FactotumLogin::new(Mode::Cram, FactotumRpc::open, LiveIdentity, load)))
+    } else if flags.toggle('c') {
+        ImapServer::new(Box::new(FactotumLogin::new(Mode::ChallengeResponse, FactotumRpc::open, LiveIdentity, load)))
+    } else {
+        ImapServer::new(Box::new(NoPlaintext))
     };
+    let mut store = FileMailStore::new(mail_root());
     let stdin = io::stdin();
     let reader = BufReader::new(stdin.lock());
     let stdout = io::stdout();

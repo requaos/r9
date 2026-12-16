@@ -582,6 +582,7 @@ dependencies = [
  "httparse",
  "init",
  "r9-9p",
+ "r9-cmdlib",
  "rustls",
  "rustls-pemfile",
  "rustls-rustcrypto",
@@ -741,6 +742,13 @@ dependencies = [
 [[package]]
 name = "r9-9p"
 version = "0.1.0"
+
+[[package]]
+name = "r9-cmdlib"
+version = "0.1.0"
+dependencies = [
+ "init",
+]
 
 [[package]]
 name = "rand_core"

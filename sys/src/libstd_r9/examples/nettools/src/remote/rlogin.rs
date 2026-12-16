@@ -1,10 +1,5 @@
-//! `rlogind` — the BSD rlogin server: the four-field start message, then
+//! The BSD rlogin wire: the four-field start message, then
 //! a stream with `0xff` doubled.
-
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-
-use crate::cli::Args;
 
 pub const ESC: u8 = 0xff;
 
@@ -70,63 +65,6 @@ pub fn decode_data(data: &[u8]) -> Vec<u8> {
         }
     }
     out
-}
-
-/// `rlogind [-a addr] [-1]`: accept a start message and echo data.
-pub fn cmd_rlogind(args: &[String], stderr: &mut dyn Write) -> i32 {
-    let a = match Args::parse(args, "a") {
-        Ok(a) => a,
-        Err(e) => {
-            let _ = writeln!(stderr, "rlogind: {e}");
-            return 2;
-        }
-    };
-    let addr = a.value('a').unwrap_or("0.0.0.0:513");
-    let listener = match TcpListener::bind(addr) {
-        Ok(l) => l,
-        Err(e) => {
-            let _ = writeln!(stderr, "rlogind: bind {addr}: {e}");
-            return 1;
-        }
-    };
-    let one = a.has('1');
-    for conn in listener.incoming() {
-        let Ok(stream) = conn else { continue };
-        serve(stream);
-        if one {
-            return 0;
-        }
-    }
-    0
-}
-
-fn serve(mut stream: TcpStream) {
-    let mut start = Vec::new();
-    let mut b = [0u8; 1];
-    loop {
-        match stream.read(&mut b) {
-            Ok(1) => {
-                start.push(b[0]);
-                if start.len() > 1 && b[0] == 0 {
-                    break;
-                }
-            }
-            _ => return,
-        }
-    }
-    let Some(info) = Start::decode(&start) else {
-        let _ = stream.write_all(b"rlogind: bad start message\r\n");
-        return;
-    };
-    let _ = writeln!(stream, "rlogind: {}@{}\r", info.remote_user, info.terminal);
-    let mut buf = [0u8; 4096];
-    loop {
-        let Ok(n) = stream.read(&mut buf) else { return };
-        if n == 0 {
-            return;
-        }
-        let _ = stream.write_all(&encode_data(&decode_data(&buf[..n])));
-    }
 }
 
 #[cfg(test)]
