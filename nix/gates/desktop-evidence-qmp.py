@@ -403,13 +403,13 @@ def screen_pixel(qmp, width, pixels, x, y):
 
 
 # fbcons paints a (30,48,68) title bar and a (90,220,180) cursor at y=165..166 just
-# after its 12px-per-char prompt ("user: " ends at x=90, "password: " at x=138).
+# after its 12px-per-char prompt ("user: " ends at x=90, "passphrase: " at x=162).
 # The screendump shows fbcons with red and blue swapped, so accept either order.
 def login_state(qmp):
     dump = screen_dump(qmp)
     if screen_pixel(qmp, *dump, 5, 5) not in ((30, 48, 68), (68, 48, 30)):
         return "other"
-    for name, x in (("user", 90), ("password", 138)):
+    for name, x in (("user", 90), ("passphrase", 162)):
         if screen_pixel(qmp, *dump, x + 5, 165) in ((90, 220, 180), (180, 220, 90)):
             return name
     return "fbcons"

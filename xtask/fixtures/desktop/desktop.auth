@@ -1,3 +1,0 @@
-# Release-local first-boot credential for the graphical console only.
-# Change glenda:glenda before exposing this machine to an untrusted network.
-glenda:glenda
