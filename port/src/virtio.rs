@@ -1604,6 +1604,9 @@ pub struct VirtioGpuBackend<M: RingMem, D: GpuDma> {
     /// The fence watermark per context (the synchronous controlq retires
     /// every fence at the response, so the watermark is the max seen).
     completed: alloc::collections::BTreeMap<u32, u64>,
+    /// The header of a request whose reply missed the poll budget: the
+    /// device still owns its chain until the late used entry is drained.
+    in_flight: Option<Vec<u8>>,
 }
 
 impl<M: RingMem, D: GpuDma> VirtioGpuBackend<M, D> {
@@ -1627,6 +1630,7 @@ impl<M: RingMem, D: GpuDma> VirtioGpuBackend<M, D> {
             height,
             scanout_res: None,
             completed: alloc::collections::BTreeMap::new(),
+            in_flight: None,
         }
     }
 
@@ -1634,14 +1638,39 @@ impl<M: RingMem, D: GpuDma> VirtioGpuBackend<M, D> {
     /// types included).  The submission is synchronous: the used ring is
     /// polled until the response page is ours again.
     fn transact(&mut self, packet: &[u8]) -> Result<Vec<u8>> {
+        if let Some(request) = self.in_flight.take() {
+            match self.wait_reply() {
+                // The late reply's only effect worth keeping is its fence.
+                Some(Ok(reply)) => {
+                    let _ = self.reply_hdr(&request, &reply);
+                }
+                Some(Err(_)) => {}
+                None => {
+                    self.in_flight = Some(request);
+                    return Err("virtio-gpu: an earlier controlq request is still in flight");
+                }
+            }
+        }
         self.queue.post(packet, GPU_RESPONSE_CAP, &self.notify, self.notify_off)?;
+        match self.wait_reply() {
+            Some(reply) => reply,
+            None => {
+                let hdr_len = packet.len().min(crate::devgpu::CTRL_HDR_LEN);
+                self.in_flight = Some(packet[..hdr_len].to_vec());
+                Err("virtio-gpu: controlq response did not arrive")
+            }
+        }
+    }
+
+    /// Poll the used ring for the outstanding reply, `GPU_POLL_SPINS` times.
+    fn wait_reply(&mut self) -> Option<Result<Vec<u8>>> {
         for _ in 0..GPU_POLL_SPINS {
             if let Some(reply) = self.queue.reap() {
-                return reply;
+                return Some(reply);
             }
             core::hint::spin_loop();
         }
-        Err("virtio-gpu: controlq response did not arrive")
+        None
     }
 
     /// The reply's header, validated, with the command's own fence
