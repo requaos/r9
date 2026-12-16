@@ -99,18 +99,12 @@ fn opaque_mask_fill_paints_through_the_server_oracle() {
 
     let bytes = recording.0.borrow().clone();
     let mut server = DevDrawServer::new();
-    let mut pos = 0;
-    while pos < bytes.len() {
-        let len = match bytes[pos] {
-            b'b' => 51,
-            b'd' => 37,
-            b'v' => 1,
-            other => panic!("unexpected opcode {other:#x}"),
-        };
-        server.apply(&bytes[pos..pos + len]).expect("packet");
-        pos += len;
-    }
+    server.apply_stream(&bytes).expect("one batched write");
     assert_eq!(&server.image(dst_id).unwrap().pixels, &[0xFF, 0x00, 0x00, 0xFF].repeat(4));
+
+    let ctl = wire::parse_ctl(&server.ctl_record(4)).expect("ctl record");
+    assert_eq!((ctl.client_id, ctl.image_id, ctl.channel), (4, 0, RGBA32));
+    assert_eq!(ctl.rect, rect);
 }
 
 #[test]

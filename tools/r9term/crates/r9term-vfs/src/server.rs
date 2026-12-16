@@ -13,6 +13,9 @@ use r9term_draw::devdraw_srv::DevDrawServer;
 use crate::devs::PlatformHost;
 use crate::devs::input::InputHub;
 
+/// The single `/dev/draw` client this tree serves.
+const DRAW_CLIENT_ID: u32 = 1;
+
 /// A node in the synthetic tree.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Node {
@@ -414,6 +417,7 @@ impl<H: PlatformHost> Handler for Term9pServer<H> {
                 let offset = usize::try_from(offset).map_err(|_| "bad offset".to_string())?;
                 file.read_at(buf, offset as u64).map_err(|e| e.to_string())
             }
+            Node::DrawNew => copy_out(&self.draw.ctl_record(DRAW_CLIENT_ID), offset, buf),
             _ => Err("permission denied".into()),
         }
     }
@@ -460,7 +464,7 @@ impl<H: PlatformHost> Handler for Term9pServer<H> {
                 Ok(data.len() as u32)
             }
             Node::DrawNew => {
-                self.draw.apply(data).map_err(|error| format!("draw: {error:?}"))?;
+                self.draw.apply_stream(data).map_err(|error| format!("draw: {error:?}"))?;
                 Ok(data.len() as u32)
             }
             _ => Err("permission denied".into()),
@@ -639,6 +643,72 @@ mod tests {
         let stat = server.stat_node(&Node::SafFile("Documents/note.txt".to_string())).unwrap();
         assert_eq!(stat.length, 5);
         server.open(&mut file, 0).unwrap();
+    }
+
+    fn alloc_packet(id: u32, w: i32, h: i32, color: u32) -> Vec<u8> {
+        let mut p = vec![0u8; 51];
+        p[0] = b'b';
+        p[1..5].copy_from_slice(&id.to_le_bytes());
+        p[10..14].copy_from_slice(&0x4444u32.to_le_bytes());
+        for (i, v) in [0, 0, w, h, 0, 0, w, h].iter().enumerate() {
+            p[15 + 4 * i..19 + 4 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        p[47..51].copy_from_slice(&color.to_le_bytes());
+        p
+    }
+
+    fn open_draw_new(server: &mut Term9pServer<FakeHost>) -> Fid<Node> {
+        let mut fid = Fid::new(1);
+        server.attach(&mut fid, b"glenda", b"").unwrap();
+        walk(server, &mut fid, &["dev", "draw", "new"]);
+        server.open(&mut fid, ORDWR).unwrap();
+        fid
+    }
+
+    #[test]
+    fn one_draw_write_applies_every_whole_packet() {
+        let mut server = Term9pServer::new(FakeHost);
+        let mut fid = open_draw_new(&mut server);
+        let mut batch = alloc_packet(5, 4, 4, 0xFF00_00FF);
+        batch.extend(alloc_packet(6, 1, 1, 0x00FF_00FF));
+        let mut y = vec![0u8; 21 + 4];
+        y[0] = b'y';
+        y[1..5].copy_from_slice(&6u32.to_le_bytes());
+        y[13..17].copy_from_slice(&1i32.to_le_bytes());
+        y[17..21].copy_from_slice(&1i32.to_le_bytes());
+        y[21..25].copy_from_slice(&[0x30, 0x20, 0x10, 0xFF]);
+        batch.extend(&y);
+        batch.push(b'v');
+        assert_eq!(server.write(&mut fid, 0, &batch).unwrap() as usize, batch.len());
+        assert!(server.draw().image(5).is_some());
+        assert_eq!(&server.draw().image(6).unwrap().pixels, &[0x10, 0x20, 0x30, 0xFF]);
+
+        let mut partial = alloc_packet(7, 1, 1, 0);
+        partial.extend(&alloc_packet(8, 1, 1, 0)[..20]);
+        assert!(server.write(&mut fid, 0, &partial).is_err());
+        assert!(server.draw().image(7).is_some());
+        assert!(server.draw().image(8).is_none());
+    }
+
+    #[test]
+    fn draw_new_reads_the_plan9_ctl_record() {
+        let mut server = Term9pServer::new(FakeHost);
+        let mut fid = open_draw_new(&mut server);
+        server.write(&mut fid, 0, &alloc_packet(3, 640, 480, 0)).unwrap();
+        let mut buf = [0u8; 256];
+        let n = server.read(&mut fid, 0, &mut buf).unwrap();
+        assert_eq!(n, 144);
+        let fields: Vec<&str> = buf[..n]
+            .chunks_exact(12)
+            .map(|f| {
+                assert_eq!(f[11], b' ');
+                std::str::from_utf8(&f[..11]).unwrap().trim_start()
+            })
+            .collect();
+        assert_eq!(
+            fields,
+            ["1", "0", "r8g8b8a8", "0", "0", "0", "640", "480", "0", "0", "640", "480"]
+        );
     }
 
     #[test]
