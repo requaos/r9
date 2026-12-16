@@ -18,6 +18,7 @@
   qmp.py serial-pump SOCK LOG FIFO      copy serial output to LOG, FIFO bytes to serial
   qmp.py decode-mouse BLOCK TRACES.json OUT   decode a dumped mousetrace log per trace
   qmp.py diff A.png B.png X0 Y0 X1 Y1   count differing pixels outside one rectangle
+  qmp.py diff-in A.png B.png X0 Y0 X1 Y1  count differing pixels inside it
 """
 
 import json
@@ -268,17 +269,17 @@ def png_rows(path):
     return width, height, rows
 
 
-def png_diff(a_path, b_path, exclude):
-    """Pixels that differ between two screendumps outside the exclude rectangle."""
+def png_diff(a_path, b_path, rect, inside=False):
+    """Pixels that differ between two screendumps outside (or only inside) rect."""
     wa, ha, ra = png_rows(a_path)
     wb, hb, rb = png_rows(b_path)
     if (wa, ha) != (wb, hb):
         return f"size-differs {wa}x{ha} {wb}x{hb}"
-    x0, y0, x1, y1 = exclude
+    x0, y0, x1, y1 = rect
     count = 0
     for y in range(ha):
         for x in range(wa):
-            if x0 <= x < x1 and y0 <= y < y1:
+            if (x0 <= x < x1 and y0 <= y < y1) != inside:
                 continue
             if ra[y][x * 3:x * 3 + 3] != rb[y][x * 3:x * 3 + 3]:
                 count += 1
@@ -353,8 +354,8 @@ def main(argv):
     if command == "serial-pump":
         serial_pump(target, argv[3], argv[4])
         return
-    if command == "diff":
-        print(png_diff(target, argv[3], tuple(int(v) for v in argv[4:8])))
+    if command in ("diff", "diff-in"):
+        print(png_diff(target, argv[3], tuple(int(v) for v in argv[4:8]), command == "diff-in"))
         return
     if command == "decode-mouse":
         decode_mouse(target, argv[3], argv[4])
