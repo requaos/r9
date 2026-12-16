@@ -341,6 +341,9 @@ fn threat_model_rows_and_bullets_are_cited_or_marked() {
 /// both built and host-tested but reached by no booted kernel.
 const PHASE4_STATUS: &str = "implemented and host-tested in Phase 4; not used by a booted kernel";
 const PHASE6_STATUS: &str = "implemented and host-tested in Phase 6; not used by a booted kernel";
+/// The RFNOLEGACY row: its marking and refusals are booted, the gateway is not.
+const PHASE6_CONTAINMENT_STATUS: &str =
+    "implemented and host-tested in Phase 6; the marking and refusals run in a booted kernel, the legacy gateway does not";
 const NOT_IMPLEMENTED: &str = "not implemented";
 const USED_CLAIM: &str = "used by a booted kernel";
 const NEGATION: &str = "not ";
@@ -376,12 +379,14 @@ fn threat_model_protections_are_not_overclaimed() {
             !r.contains(NOT_IMPLEMENTED)
                 && !r.contains(PHASE4_STATUS)
                 && !r.contains(PHASE6_STATUS)
+                && !r.contains(PHASE6_CONTAINMENT_STATUS)
         })
         .collect();
     assert!(
         wrong.is_empty(),
         "{} protection row(s) in section 5 carry neither the status `not implemented` nor the \
-         Phase 4 status `{PHASE4_STATUS}` nor the Phase 6 status `{PHASE6_STATUS}`:\n{}",
+         Phase 4 status `{PHASE4_STATUS}` nor a Phase 6 status (`{PHASE6_STATUS}` or \
+         `{PHASE6_CONTAINMENT_STATUS}`):\n{}",
         wrong.len(),
         wrong.join("\n")
     );

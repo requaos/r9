@@ -143,7 +143,7 @@ host-tested but not yet used by a booted kernel.
 | A capability token on a pooled connection is validated against a revocation list | Process on a shared connection using a revoked or forged token | [RFC 4.4] | Phase 4 | not implemented |
 | After failover, a reclaimed handle is restored only when the client's capability token validates; unreclaimed handles are freed and their keys zeroized | Client replaying a stale handle | [RFC 6.2.4] [RFC 5.2] | Phase 4 and Phase 6 | not implemented |
 | Legacy traffic exists as plaintext only in pre-pinned, non-pageable bounce frames that are zeroized and cache-cleaned (`CLFLUSHOPT`/`CLFLUSH` on x86_64, `DC CIVAC + DSB ISH` on aarch64) after each use (N10) | Cleartext legacy peer; local process hoping to find leftovers | [AC 5] [RFC 9.2] [RFC 10.2] | Phase 6 | implemented and host-tested in Phase 6; not used by a booted kernel |
-| A process that calls `rfork(RFNOLEGACY)` (bit 18) cannot mount, bind, walk, open or inherit a channel that goes through the legacy gateway; the refusal is `Eperm`.  `factotum` runs under it alongside `private` and `noswap` | Cleartext legacy peer (accidental leakage to it) | [RFC 10.3] [AC 5] [RFC 10.2] | Phase 6 | implemented and host-tested in Phase 6; not used by a booted kernel |
+| A process that calls `rfork(RFNOLEGACY)` (bit 18) cannot mount, bind, walk, open, create in or inherit a legacy channel; the refusal is `Eperm` (`permission denied: RFNOLEGACY`).  A legacy channel is one through the legacy gateway, or under a mount whose transport is a `#D` ssl session or a network conversation (`#I`) that did not complete 9P2000.aead; a `#|` pipe to a local server is not legacy.  `factotum` runs under it alongside `private` and `noswap` | Cleartext legacy peer (accidental leakage to it) | [RFC 10.3] [AC 5] [RFC 10.2] | Phase 6 | implemented and host-tested in Phase 6; the marking and refusals run in a booted kernel, the legacy gateway does not |
 | A client that does not acknowledge a lease revocation within the timeout (default 5 seconds) loses the lease and its channel | Malicious or unresponsive client holding leases | [RFC 11] [RFC 6.2.3] | Phase 6 | not implemented |
 | A discovered resource is authenticated before its channel is registered in `/srv` | Sender of forged discovery beacons | [new] (was [AC 5.9] of the superseded v4 compendium) | Phase 6 | implemented and host-tested in Phase 6; not used by a booted kernel |
 | A note is delivered only onto a real stack segment, with checked arithmetic inside the stack bounds | Malicious local process aiming its stack pointer | [AC 1] [IG 2] | Phase 7 | not implemented |
@@ -151,8 +151,12 @@ host-tested but not yet used by a booted kernel.
 | File access follows owner and group permissions, only a group leader can change a group's membership, and a user with no local record is attenuated to `none` | Authenticated user without permission; user from another domain | [PT Test 1.1] [PT Test 1.3] [PT Test 3.2] | Phase 13 | not implemented |
 
 The two Phase 6 legacy rows are host-tested by `cargo xtask test` and `cargo xtask test-9p`
-(`port/tests/legacy_9p_test.rs` and the arch `rfork` mask pins) but are not reached by a live
-cleartext peer until the two-VM harness lands; the x86_64 interop gate is a CI/Linux-host task.
+(`port/tests/legacy_9p_test.rs`, `port/tests/devmnt_test.rs` and the arch `rfork` mask pins).
+The `RFNOLEGACY` row's marking (`sys_mount` through `legacy_9p::mount_gate`, carried by every
+devmnt walk, clone, open and create) and its refusals are in the booted kernel; the legacy
+gateway itself is not reached by a live cleartext peer until the two-VM harness lands, and the
+x86_64 interop gate is a CI/Linux-host task.  A userland process that pumps a cleartext
+network conversation into a `#|` pipe is outside what the kernel can see.
 The N10 boundary is therefore: cleartext exists only inside the gateway's two pre-allocated
 kernel bounce frames, and each frame is zeroized and cache-cleaned on release before the next
 frame may use it.
