@@ -10,8 +10,8 @@ use r9_draw::input::{MouseEvent, SCROLL_DOWN, SCROLL_UP};
 use r9_draw::{Color, Point, Rectangle};
 use r9_gpui::scene::{Quad, Scene, ScenePrimitive};
 use r9_gpui::{
-    Chord, ChordEvent, PlatformEvent, PresentedFrame, PresenterError, R9Window, ScenePresenter,
-    ScrollDelta, ScrollWheelEvent,
+    Chord, ChordEvent, MouseButton, Pixels, PlatformEvent, Point as GpuiPoint, PresentedFrame,
+    PresenterError, R9Window, ScenePresenter, ScrollDelta, ScrollWheelEvent,
 };
 
 use crate::addr::RuneRange;
@@ -42,8 +42,10 @@ pub const TEXT_MARK: Color = Color(0x3341_55FF);
 pub enum AcmeChordOutcome {
     /// The pointer was outside every window or the chord had no target.
     None,
-    /// Button 2 ran a tag command or selection.
+    /// Button 2 ran a built-in tag command or selection.
     Executed { win: WinId, command: String },
+    /// Button 2 named a command acme does not know: run it externally.
+    Run { win: WinId, command: String },
     /// Button 3 routed a token through `Look`/the plumber.
     Plumbed { win: WinId, token: String },
     /// `1+2` removed the selection and wrote `/dev/snarf`.
@@ -56,7 +58,15 @@ pub enum AcmeChordOutcome {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AcmeInputOutcome {
     Chord(AcmeChordOutcome),
-    Scrolled { win: WinId, line: usize },
+    Scrolled {
+        win: WinId,
+        line: usize,
+    },
+    /// Button 1 focused a window and set its caret.
+    Selected {
+        win: WinId,
+        caret: usize,
+    },
 }
 
 /// The acme scene builder and chord router.
@@ -212,9 +222,13 @@ impl AcmeGpuiView {
                 let Some(command) = self.target_text(fs, win, point) else {
                     return AcmeChordOutcome::None;
                 };
-                let _ = fs.apply_tag_command(win, &command);
+                let builtin = fs.apply_tag_command(win, &command);
                 fs.emit_event(win, 'M', 'x', 0, 0, 0, &command);
-                AcmeChordOutcome::Executed { win, command }
+                if builtin {
+                    AcmeChordOutcome::Executed { win, command }
+                } else {
+                    AcmeChordOutcome::Run { win, command }
+                }
             }
             Chord::Plumb => {
                 let Some(token) = self.target_text(fs, win, point) else {
@@ -299,10 +313,66 @@ impl AcmeGpuiView {
                         out.push(AcmeInputOutcome::Scrolled { win, line });
                     }
                 }
+                PlatformEvent::MouseDown(down) if down.button == MouseButton::Left => {
+                    if let Some((win, caret)) = self.select_at(fs, down.position) {
+                        out.push(AcmeInputOutcome::Selected { win, caret });
+                    }
+                }
                 _ => {}
             }
         }
         out
+    }
+
+    /// Focus the window under `position` and put its caret there.
+    pub fn select_at(
+        &self,
+        fs: &mut AcmeFs,
+        position: GpuiPoint<Pixels>,
+    ) -> Option<(WinId, usize)> {
+        let point = Point::new(position.x.0.round() as i32, position.y.0.round() as i32);
+        let win = fs.layout.pane_at(point)?;
+        fs.layout.focus(win);
+        let pane = fs.layout.pane(win)?;
+        let doc = fs.docs.get_mut(&win)?;
+        let caret = if pane.body_rect.contains(point) {
+            pane.frame.charofpt(point).min(doc.body.len_chars())
+        } else {
+            doc.sel.q1
+        };
+        doc.sel = RuneRange::caret(caret);
+        Some((win, caret))
+    }
+
+    /// Type one rune into the focused window's body at its selection.
+    pub fn type_rune(&self, fs: &mut AcmeFs, rune: char) -> Option<WinId> {
+        let win = fs.layout.focused()?;
+        let doc = fs.docs.get_mut(&win)?;
+        let sel = doc.sel.clamp(doc.body.len_chars());
+        let (q0, text) = match rune {
+            '\x08' if sel.q0 == sel.q1 && sel.q0 > 0 => {
+                doc.body.remove_chars(RuneRange::new(sel.q0 - 1, sel.q0));
+                (sel.q0 - 1, None)
+            }
+            '\x08' => {
+                doc.body.remove_chars(sel);
+                (sel.q0, None)
+            }
+            ch if ch == '\n' || ch == '\t' || !ch.is_control() => {
+                doc.body.replace_chars(sel, ch.encode_utf8(&mut [0; 4]));
+                (sel.q0 + 1, Some(ch))
+            }
+            _ => return None,
+        };
+        doc.sel = RuneRange::caret(q0);
+        doc.dirty = true;
+        let body = doc.body.as_string();
+        fs.layout.set_pane_text(win, &body);
+        match text {
+            Some(ch) => fs.emit_event(win, 'K', 'I', q0 - 1, q0, 0, &ch.to_string()),
+            None => fs.emit_event(win, 'K', 'D', q0, sel.q1.max(q0 + 1), 0, ""),
+        }
+        Some(win)
     }
 
     /// Apply one already-scaled wheel step to the hovered pane without
