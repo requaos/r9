@@ -91,3 +91,64 @@ again.
 Not done: roads principals (`<provider>:<uid>` rows) need an id form that does
 not clash with `:`.  Under Q8 they also need an explicit row and an RBAC
 grant.
+
+## Step 3: factotum AuthInfo after noise_ik; node vs user certs
+
+### Keys and attributes
+
+- New key type `mesh_users dom=<d> path=<users> [sig=<users.sig>] [seq=<floor>]`.
+  It is a mesh key (it marks `dom` as a mesh domain, like `mesh_crl`).  `sig`
+  defaults to `<path>.sig`.  On every verified read factotum raises the key's
+  `seq=` to the accepted sequence, so a re-served older directory is refused
+  as a rollback.  An admin can also pin a floor by writing `seq=`.  With no
+  `mesh_users` key, every principal is named by its decimal uid.  A
+  configured directory that is missing, tampered with or rolled back refuses
+  the handshake.
+- The signature's kid must equal the `mesh_ca` key's `kid=` when it has one.
+- `start proto=noise_ik role=server need=user` is the interactive-login
+  check.  It refuses (a) a certificate that is not a user certificate and
+  (b) a user with no directory row (owner Q1).  `need=` on a client, or any
+  other value, is refused at `start`.
+
+### Node vs user certificates
+
+`CertFlags` can tell them apart: a **user certificate** has the `USER` bit
+and a uid other than 0 and `ANON_UID` (`noise_ik::is_user_cert`).  The
+handshake still verifies `CertFlags::NODE` for every peer, as before.  Every
+user cert carries NODE too (`domctl invite` issues `NODE|USER`).
+
+### AuthInfo
+
+After a server handshake with a user certificate, `fss.ai` holds
+`cuid = suid = name` and `secret` = the 32-byte session secret.  The name is
+`interactive_name` under `need=user`, otherwise `principal_name`.  `done
+haveai` follows on later reads, and the `authinfo` rpc returns Plan 9's
+`convAI2M` encoding with `cap = mkcap(sysuser, suid)` registered in
+`#¤/caphash`: the same path p9sk1 used, so a libauth `auth_chuid` can
+`capuse` it.  The `attr` rpc also gains `peeruid=`, `peeruser=` and
+`peergroups=` (group names for the cert's mask bits).
+
+A NODE-only peer gets no AuthInfo (`error no authinfo available`) and no
+caphash.
+
+The `done` grant is unchanged: `done <session 32><cap_token 32><peer_node_id 16>`
+(80 bytes).
+
+**Found while doing this (not changed):** cpusrv's
+`FACTOTUM_SERVER_DONE_LEN` is `5+32+32+16+4+4+4+4+8+2` = 111 bytes, with
+uid, serials, groups and epoch after the node id.  cpusrv also reads Msg2
+straight after its `write` without a `read` rpc.  Neither matches this
+factotum (80-byte grant, Plan 9 rpc `ok`/`read`) on this base or on any
+branch in the repo.  It is a pre-existing cpusrv↔factotum mismatch that
+belongs to the cpusrv/mesh-session owner.  cpusrv's client-asserted `uname`
+(design §2) is also still unfixed.  cpusrv should start the server with
+`need=user` and take the name from `authinfo`.
+
+### Tests (factotum, host)
+
+`noise_ik_user_login_fills_authinfo_from_the_directory`,
+`an_unlisted_user_is_its_decimal_uid_but_cannot_log_in`,
+`need_user_refuses_a_node_certificate_and_node_peers_get_no_authinfo`,
+`a_tampered_or_rolled_back_directory_fails_closed`.  The cmdlib libauth half
+(`auth_chuid`) is on the H20.6 branch, not this base, so the chuid step
+itself is not exercised here.  The cap string and caphash registration are.

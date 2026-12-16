@@ -16,9 +16,20 @@
 //! (`rs`, optional `!psk`) and `mesh_crl` (`path` or inline `serials`/`uids`).
 //! Because the ring's `ctl` formatter masks every `!` field, `/ctl` never
 //! echoes the private seed or the PSK.
+//!
+//! A server peer holding a user certificate (`USER`, uid not 0 or
+//! `ANON_UID`) leaves AuthInfo behind: `cuid = suid =` its name in the signed
+//! directory (`mesh_users dom= path= [sig=] [seq=]`) or its decimal uid, and
+//! `secret` = the session secret, so the `authinfo` rpc mints the
+//! `#¤/caphash` capability `auth_chuid` needs.  `role=server need=user` is
+//! the interactive-login check: it refuses a peer whose certificate is not a
+//! user certificate, and a user missing from the directory.
 
 use crypto::cert::{
     CertFlags, DalekEd25519, MeshCert, RoaringCrl, RoaringSet, SignedCrlHeader, hash_auth_domain,
+};
+use crypto::userdir::{
+    ANON_UID, NODE_UID, UserDirectory, interactive_name, principal_name, verify_signed,
 };
 use crypto::noise_ik::{
     AUTH_FLAG_HAS_CERT, CapGrant, ClientAuthPayload, HandshakeOutcome, InitiatorHandshake,
@@ -27,21 +38,31 @@ use crypto::noise_ik::{
 
 use r9_cmdlib::quote;
 
-use crate::attr::AttrList;
+use crate::attr::{AttrKind, AttrList};
 use crate::env::Env;
 use crate::keyring::{FindKeyResult, Key, KeyQuery, zeroize_bytes};
 use crate::proto::{ProtoKind, ProtoState, is_client};
 use crate::rpc::{CoreCtx, FsState, Phase, RpcOutcome};
+use crate::wire::AuthInfo;
 
 const PROLOGUE: &[u8] = b"9P2000.aead/factotum";
 const DONE_LEN: usize = 32 + 32 + 16;
 /// The server's `done`: the grant it signed after the client's 80 bytes.
 pub const SERVER_DONE_LEN: usize = DONE_LEN + 4 * 4 + 8 + 2 + 1;
 
+/// Whether a verified certificate names a user principal: the `USER` role
+/// and a uid that is neither the NODE-only 0 nor the anonymous principal.
+pub fn is_user_cert(cert: &MeshCert) -> bool {
+    cert.cert_flags & CertFlags::USER != 0
+        && cert.principal_uid() != NODE_UID
+        && cert.principal_uid() != ANON_UID
+}
+
 /// One running `noise_ik` exchange.
 pub struct NoiseState {
     client: bool,
     step: u8,
+    need_user: bool,
     msg1: Vec<u8>,
     msg2: Vec<u8>,
     done: Vec<u8>,
@@ -69,6 +90,7 @@ impl core::fmt::Debug for NoiseState {
         f.debug_struct("NoiseState")
             .field("client", &self.client)
             .field("step", &self.step)
+            .field("need_user", &self.need_user)
             .finish_non_exhaustive()
     }
 }
@@ -145,6 +167,13 @@ pub fn init<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>) -> RpcOutcome {
         Err(e) => return fss.fail(ctx, &format!("noise_ik: {e}")),
     };
     let node = attr.find_val("node").unwrap_or("").to_string();
+    let need_user = match attr.find_val("need") {
+        None => false,
+        Some("user") if !client => true,
+        Some(other) => {
+            return fss.fail(ctx, &format!("noise_ik: need={} is not a server need", quote(other)));
+        }
+    };
 
     let role_name = if client { "role=client" } else { "role=server" };
     let Some(id) = find_key(ctx, ProtoKind::MeshId, &dom, role_name) else {
@@ -202,6 +231,7 @@ pub fn init<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>) -> RpcOutcome {
         fss.ps = Some(ProtoState::NoiseIk(NoiseState {
             client: true,
             step: 0,
+            need_user: false,
             msg1: msg1.to_vec(),
             msg2: Vec::new(),
             done: Vec::new(),
@@ -222,6 +252,7 @@ pub fn init<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>) -> RpcOutcome {
     fss.ps = Some(ProtoState::NoiseIk(NoiseState {
         client: false,
         step: 0,
+        need_user,
         msg1: Vec::new(),
         msg2: Vec::new(),
         done: Vec::new(),
@@ -348,6 +379,37 @@ pub fn write<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, data: &[u8]) -
     let serial = auth.cert.serial_id();
     let groups = auth.cert.groups_mask();
     let cert_flags = auth.cert.cert_flags;
+    let user = is_user_cert(&auth.cert);
+    if state.need_user && !user {
+        return fss.fail(
+            ctx,
+            &format!("noise_ik: need=user refuses a node certificate (uid {principal})"),
+        );
+    }
+    let login = if user {
+        let dir = match load_users(ctx, &dom, &ca, &ca_pub) {
+            Ok(dir) => dir,
+            Err(e) => return fss.fail(ctx, &format!("noise_ik: {e}")),
+        };
+        // Owner Q1: an interactive login needs a directory row; other mesh
+        // access falls back to the decimal uid.
+        let name = if state.need_user {
+            match interactive_name(dir.as_ref(), principal) {
+                Some(name) => name,
+                None => {
+                    return fss.fail(
+                        ctx,
+                        &format!("noise_ik: need=user: uid {principal} has no directory entry"),
+                    );
+                }
+            }
+        } else {
+            principal_name(dir.as_ref(), principal)
+        };
+        Some((name, dir.map(|d| d.group_names(groups).join(",")).unwrap_or_default()))
+    } else {
+        None
+    };
     let mut token = cap_token(ctx.env, principal, serial, epoch);
     let grant = CapGrant {
         cap_token: token,
@@ -370,8 +432,56 @@ pub fn write<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, data: &[u8]) -
     state.done.extend_from_slice(&epoch.to_le_bytes());
     state.done.push(cert_flags);
     state.step = 1;
+    if let Some((name, group_names)) = login {
+        fss.ai = Some(AuthInfo {
+            cuid: name.clone().into_bytes(),
+            suid: name.clone().into_bytes(),
+            cap: Vec::new(),
+            secret: outcome.session_secret.to_vec(),
+        });
+        fss.haveai = true;
+        fss.attr.push(AttrKind::Nameval, "peeruid", principal.to_string());
+        fss.attr.push(AttrKind::Nameval, "peeruser", &name);
+        if !group_names.is_empty() {
+            fss.attr.push(AttrKind::Nameval, "peergroups", &group_names);
+        }
+    }
     fss.phase = Phase::Proto(0);
     RpcOutcome::Ok
+}
+
+/// The verified user directory for `dom`, or `None` when no `mesh_users`
+/// key names one.  A configured directory that fails to verify is an error,
+/// so the handshake fails closed.  The highest accepted `seq` is kept on the
+/// key, so an older signed directory is refused as a rollback.
+pub(crate) fn load_users<E: Env>(
+    ctx: &mut CoreCtx<'_, E>,
+    dom: &str,
+    ca: &Key,
+    ca_pub: &[u8; 32],
+) -> Result<Option<UserDirectory>, String> {
+    let Some(key) = find_key(ctx, ProtoKind::MeshUsers, dom, "") else {
+        return Ok(None);
+    };
+    let Some(path) = key.attr.find_val("path") else {
+        return Err("mesh_users has no path".to_string());
+    };
+    let sig_path = key.attr.find_val("sig").map_or_else(|| format!("{path}.sig"), str::to_string);
+    let floor = match key.attr.find_val("seq") {
+        Some(v) => v.parse::<u64>().map_err(|_| format!("mesh_users seq={v} is not a u64"))?,
+        None => 0,
+    };
+    let body = ctx.env.read_file(path).map_err(|e| format!("users read failed: {e}"))?;
+    let sig = ctx.env.read_file(&sig_path).map_err(|e| format!("users read failed: {e}"))?;
+    let kid = ca.attr.find_val("kid").and_then(|v| v.parse::<u16>().ok());
+    let verified = verify_signed(&DalekEd25519, &sig, &body, dom, floor, |k| {
+        kid.is_none_or(|kid| kid == k).then_some(*ca_pub)
+    })
+    .map_err(|e| format!("users directory refused: {e}"))?;
+    if verified.seq > floor {
+        ctx.ring.set_attr(key.id, "seq", &verified.seq.to_string());
+    }
+    Ok(Some(verified.directory))
 }
 
 fn copy_out(_fss: &mut FsState, out: &mut [u8], bytes: &[u8]) -> RpcOutcome {
