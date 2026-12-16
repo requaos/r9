@@ -1049,7 +1049,7 @@ pub fn lookup_host(host: &str, port: u16) -> io::Result<LookupHost> {
         return match cs::literal(host) {
             Some(ip) => Ok(vec![SocketAddr::new(ip, port)].into_iter()),
             None => Err(io::const_error!(
-                io::ErrorKind::NotFound,
+                cs::UNTRANSLATED,
                 "no /net/cs to translate the name: give a literal address"
             )),
         };
@@ -1074,7 +1074,7 @@ pub fn lookup_host(host: &str, port: u16) -> io::Result<LookupHost> {
         }
         let addrs = cs::translations(&reply);
         if addrs.is_empty() {
-            return Err(io::const_error!(io::ErrorKind::NotFound, "cs: can't translate address"));
+            return Err(io::const_error!(cs::UNTRANSLATED, "cs: can't translate address"));
         }
         Ok(addrs.into_iter())
     })();
