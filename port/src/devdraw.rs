@@ -4,12 +4,13 @@
 //! `Framebuffer2D`, and `data` carries the Plan 9 binary opcode stream
 //! (`b c d D f n N o O v y Y`).
 //!
-//! Every image carries `gpu_res_id: Option<u32>`.  When a `'d'` names two
-//! images that both have a host resource and a [`HostBlit`] hook is
-//! installed, the core dispatches the copy to host VRAM and touches no
-//! CPU pixels.  Otherwise the same draw falls back to the pure-safe
-//! software `memdraw` compositor in this file.  `bind_gpu_resource`
-//! is the `/dev/wsys/<id>/wctl` / `ctl` binding seam.
+//! Every image carries `gpu_res_id: Option<u32>`.  When a `'d'` that
+//! reduces to a copy (opaque mask, non-replicated source, S or an opaque
+//! SoverD) names two images that both have a host resource and a
+//! [`HostBlit`] hook is installed, the core dispatches the copy to host
+//! VRAM and touches no CPU pixels.  Otherwise the draw runs through the
+//! pure-safe software port of libmemdraw `memimagedraw` in this file.
+//! `bind_gpu_resource` is the `/dev/wsys/<id>/wctl` / `ctl` binding seam.
 //!
 //! Layouts follow draw(3): 51-byte `'b'`, 45-byte two-point `'d'` and the
 //! 2-byte `'D'` debug toggle.
@@ -66,8 +67,17 @@ pub const fn qid_node(path: u64) -> u8 {
 pub const NODE_DAMAGE: u8 = 0x09;
 const MAX_DAMAGE: usize = 32;
 
-/// The Porter-Duff subset this core implements.
+/// draw.h's twelve compositing operators.
 pub const OP_CLEAR: u8 = 0;
+pub const OP_DOUTS: u8 = 1;
+pub const OP_SOUTD: u8 = 2;
+pub const OP_DXORS: u8 = 3;
+pub const OP_DINS: u8 = 4;
+pub const OP_D: u8 = 5;
+pub const OP_DATOPS: u8 = 6;
+pub const OP_DOVERS: u8 = 7;
+pub const OP_SIND: u8 = 8;
+pub const OP_SATOPD: u8 = 9;
 pub const OP_S: u8 = 10;
 pub const OP_SOVERD: u8 = 11;
 
@@ -341,15 +351,6 @@ impl PixelFormat {
     /// Round-trip a color through this format, as storage would.
     fn normalize(self, rgba: u32, cmap: &[u8]) -> u32 {
         self.decode(self.encode(rgba, cmap), cmap)
-    }
-
-    /// Mask coverage: the alpha channel, else the grey value (draw(2)).
-    fn coverage(self, pixel: u32) -> u8 {
-        if self.has(CALPHA) {
-            (pixel & 0xFF) as u8
-        } else {
-            rgb2k(pixel >> 24, (pixel >> 16) & 0xFF, (pixel >> 8) & 0xFF) as u8
-        }
     }
 
     /// The bytes of a `y` payload covering `r`.
@@ -776,9 +777,24 @@ impl DrawClient {
         }
     }
 
-    fn sample(&self, meta: &ImageMeta, x: i32, y: i32) -> Option<u32> {
-        let (x, y) = if meta.repl { (meta.rect.min.x, meta.rect.min.y) } else { (x, y) };
-        self.pixel(meta.id, x, y)
+    /// An image's stored rectangle and row-major pixels (the screen for id 0).
+    fn view(&self, id: u32) -> Option<PixelView<'_>> {
+        if id == 0 {
+            let rect = Rect::from_coords(0, 0, self.fb.width as i32, self.fb.height as i32);
+            return Some(PixelView { rect, pixels: &self.fb.pixels });
+        }
+        self.images.get(&id).map(|image| PixelView { rect: image.rect, pixels: &image.pixels })
+    }
+
+    fn pixels_mut(&mut self, id: u32) -> Option<(Rect, &mut [u32])> {
+        if id == 0 {
+            let fb = Arc::make_mut(&mut self.fb);
+            return Some((
+                Rect::from_coords(0, 0, fb.width as i32, fb.height as i32),
+                &mut fb.pixels,
+            ));
+        }
+        self.images.get_mut(&id).map(|image| (image.rect, image.pixels.as_mut_slice()))
     }
 
     fn push_dirty(&mut self, r: Rect) {
@@ -1515,11 +1531,9 @@ impl DrawDevice {
                 }
                 Ok(())
             }
+            // Any byte is kept; memimagedraw skips a draw whose op is past SoverD.
             b'O' => {
                 require_len(packet, 2)?;
-                if packet[1] > OP_SOVERD {
-                    return Err(DrawError::BadPacket.message());
-                }
                 let client = self.client_mut_or(client_id)?;
                 client.op = packet[1];
                 Ok(())
@@ -1740,7 +1754,8 @@ impl DrawDevice {
         Ok(())
     }
 
-    /// `d dstid[4] srcid[4] maskid[4] R[16] P[8] P[8]`: draw(3)'s 45-byte draw.
+    /// `d dstid[4] srcid[4] maskid[4] R[16] P[8] P[8]`: draw(3)'s 45-byte draw,
+    /// composited as libmemdraw `memimagedraw` (draw.c:105-215).
     fn draw_packet(&mut self, client_id: u32, packet: &[u8]) -> Result<()> {
         require_len(packet, 45)?;
         let dst_id = read_u32(packet, 1)?;
@@ -1749,58 +1764,63 @@ impl DrawDevice {
         let r = read_rect(packet, 13)?;
         let p0 = Point::new(read_i32(packet, 29)?, read_i32(packet, 33)?);
         let p1 = Point::new(read_i32(packet, 37)?, read_i32(packet, 41)?);
-        let Some(dst) = self.clients.get(&client_id).and_then(|c| c.meta(dst_id)) else {
+        let client = self.client_mut_or(client_id)?;
+        let Some(dst) = client.meta(dst_id) else {
             return Err(DrawError::BadImage(dst_id).message());
         };
-        let Some(src) = self.clients.get(&client_id).and_then(|c| c.meta(src_id)) else {
+        let Some(src) = client.meta(src_id) else {
             return Err(DrawError::BadImage(src_id).message());
         };
-        let mask = if mask_id == 0 {
-            None
-        } else {
-            match self.clients.get(&client_id).and_then(|c| c.meta(mask_id)) {
-                Some(meta) => Some(meta),
-                None => return Err(DrawError::BadImage(mask_id).message()),
-            }
+        let mask = match mask_id {
+            0 => None,
+            id => Some(client.meta(id).ok_or(DrawError::BadImage(id).message())?),
         };
-        let Some(area) = dst.clipr.intersect(dst.rect).and_then(|clip| clip.intersect(r)) else {
+        // devdraw.c drawclientop: the op applies to this draw only.
+        let op = core::mem::replace(&mut client.op, OP_SOVERD);
+        let mask_geom = mask.as_ref().map_or(OPAQUE_MASK, Geom::of);
+        let Some(clip) = drawclip(Geom::of(&dst), r, Geom::of(&src), p0, mask_geom, p1) else {
             return Ok(());
         };
+        if op > OP_SOVERD {
+            return Ok(());
+        }
 
-        // Two bound images and a hook stay in host VRAM.  No CPU
-        // pixel is read or written on this path.
-        if let (Some(src_res), Some(dst_res), Some(hook)) =
-            (src.gpu_res_id, dst.gpu_res_id, self.host_blit.as_mut())
-            && mask.is_none()
+        let client = self.clients.get(&client_id).ok_or("devdraw: unknown client")?;
+        let douts = op & OP_DOUTS != 0;
+        if douts && simple_pixel(client, &src).is_some_and(|px| px & 0xFF == 0) {
+            return Ok(());
+        }
+        let mask_bits = mask
+            .as_ref()
+            .and_then(|m| simple_pixel(client, m).map(|px| m.format.encode(px, &client.colormap)));
+        if douts && mask_bits == Some(0) {
+            return Ok(());
+        }
+        let full_mask = match &mask {
+            None => true,
+            Some(m) => mask_bits == Some(all_ones(m.format.depth())),
+        };
+
+        // An opaque mask and a non-replicated source that S or an opaque
+        // SoverD reduces to a copy stay in host VRAM (memoptdraw's memmove
+        // case, draw.c:2222-2224).  No CPU pixel is read or written here.
+        let copy =
+            full_mask && !src.repl && (op == OP_S || (op == OP_SOVERD && !src.format.has(CALPHA)));
+        if copy
+            && let (Some(src_res), Some(dst_res), Some(hook)) =
+                (src.gpu_res_id, dst.gpu_res_id, self.host_blit.as_mut())
         {
-            let src_rect = if src.repl {
-                let Some(max_x) = src.rect.min.x.checked_add(1) else {
-                    return Err(DrawError::BadRect.message());
-                };
-                let Some(max_y) = src.rect.min.y.checked_add(1) else {
-                    return Err(DrawError::BadRect.message());
-                };
-                Rect::from_coords(src.rect.min.x, src.rect.min.y, max_x, max_y)
-            } else {
-                let min_x =
-                    i32::try_from(i64::from(p0.x) + (i64::from(area.min.x) - i64::from(r.min.x)))
-                        .map_err(|_| DrawError::BadRect.message())?;
-                let min_y =
-                    i32::try_from(i64::from(p0.y) + (i64::from(area.min.y) - i64::from(r.min.y)))
-                        .map_err(|_| DrawError::BadRect.message())?;
-                let max_x =
-                    i32::try_from(i64::from(p0.x) + (i64::from(area.max.x) - i64::from(r.min.x)))
-                        .map_err(|_| DrawError::BadRect.message())?;
-                let max_y =
-                    i32::try_from(i64::from(p0.y) + (i64::from(area.max.y) - i64::from(r.min.y)))
-                        .map_err(|_| DrawError::BadRect.message())?;
-                Rect::from_coords(min_x, min_y, max_x, max_y)
-            };
-            hook.blit(&BlitCmd { src_res, dst_res, src_rect, dst_point: area.min })?;
+            let src_rect = Rect::from_coords(
+                clip.sp.x,
+                clip.sp.y,
+                clip.sp.x.saturating_add(clip.r.dx()),
+                clip.sp.y.saturating_add(clip.r.dy()),
+            );
+            hook.blit(&BlitCmd { src_res, dst_res, src_rect, dst_point: clip.r.min })?;
             let client = self.client_mut_or(client_id)?;
-            client.push_dirty(area);
+            client.push_dirty(clip.r);
             if let Some((owner_id, owner_rect)) = self.composite_link(client_id, dst_id)
-                && let Some(damaged) = area.intersect(owner_rect)
+                && let Some(damaged) = clip.r.intersect(owner_rect)
                 && let Some(owner) = self.clients.get_mut(&owner_id)
             {
                 owner.add_damage(damaged);
@@ -1808,88 +1828,22 @@ impl DrawDevice {
             return Ok(());
         }
 
-        let op = self.clients.get(&client_id).map_or(OP_SOVERD, |c| c.op);
-        let sample_count = area.width_usize() * area.height_usize();
-        let mut src_samples = Vec::with_capacity(sample_count);
-        let mut mask_samples = Vec::with_capacity(src_samples.capacity());
-        for y in area.min.y..area.max.y {
-            for x in area.min.x..area.max.x {
-                let sx = if src.repl {
-                    Some(src.rect.min.x)
-                } else {
-                    i32::try_from(i64::from(p0.x) + (i64::from(x) - i64::from(r.min.x))).ok()
-                };
-                let sy = if src.repl {
-                    Some(src.rect.min.y)
-                } else {
-                    i32::try_from(i64::from(p0.y) + (i64::from(y) - i64::from(r.min.y))).ok()
-                };
-                let sample = match (sx, sy) {
-                    (Some(sx), Some(sy)) => {
-                        self.clients.get(&client_id).and_then(|c| c.sample(&src, sx, sy))
-                    }
-                    _ => None,
-                };
-                src_samples.push(sample);
-                if let Some(mask) = &mask {
-                    let mx = if mask.repl {
-                        Some(mask.rect.min.x)
-                    } else {
-                        i32::try_from(i64::from(p1.x) + (i64::from(x) - i64::from(r.min.x))).ok()
-                    };
-                    let my = if mask.repl {
-                        Some(mask.rect.min.y)
-                    } else {
-                        i32::try_from(i64::from(p1.y) + (i64::from(y) - i64::from(r.min.y))).ok()
-                    };
-                    let msample = match (mx, my) {
-                        (Some(mx), Some(my)) => {
-                            self.clients.get(&client_id).and_then(|c| c.sample(mask, mx, my))
-                        }
-                        _ => None,
-                    };
-                    mask_samples.push(msample);
-                }
-            }
-        }
-        let mut index = 0;
-        for y in area.min.y..area.max.y {
-            for x in area.min.x..area.max.x {
-                let Some(src_pixel) = src_samples[index] else {
-                    index += 1;
-                    continue;
-                };
-                let coverage = if mask.is_some() {
-                    let Some(mask_pixel) = mask_samples[index] else {
-                        index += 1;
-                        continue;
-                    };
-                    mask.as_ref().map_or(255, |m| m.format.coverage(mask_pixel))
-                } else {
-                    255
-                };
-                index += 1;
-                if coverage == 0 {
-                    continue;
-                }
-                let Some(dst_pixel) =
-                    self.clients.get(&client_id).and_then(|c| c.pixel(dst_id, x, y))
-                else {
-                    continue;
-                };
-                let out = match op {
-                    OP_CLEAR => 0x0000_0000,
-                    OP_S => src_pixel,
-                    _ => blend(src_pixel, dst_pixel, coverage),
-                };
-                let client = self.client_mut_or(client_id)?;
-                client.set_pixel(dst_id, x, y, out);
-            }
-        }
+        let out = composite_rect(client, op, &dst, &src, mask.as_ref(), &clip);
         let client = self.client_mut_or(client_id)?;
-        client.push_dirty(area);
-        client.op = OP_SOVERD;
-        self.mirror_named_pixels(client_id, dst_id, area);
+        if let Some((rect, pixels)) = client.pixels_mut(dst_id) {
+            let w = clip.r.width_usize();
+            for (j, row) in out.chunks_exact(w.max(1)).enumerate() {
+                let y = i64::from(clip.r.min.y) + j as i64;
+                for (i, &px) in row.iter().enumerate() {
+                    let x = i64::from(clip.r.min.x) + i as i64;
+                    if let Some(slot) = pixel_index(rect, x, y).and_then(|at| pixels.get_mut(at)) {
+                        *slot = px;
+                    }
+                }
+            }
+        }
+        client.push_dirty(clip.r);
+        self.mirror_named_pixels(client_id, dst_id, clip.r);
         Ok(())
     }
 }
@@ -2031,27 +1985,338 @@ fn push_i32(buf: &mut Vec<u8>, value: i32) {
 // Pixel conversion and software memdraw
 // ---------------------------------------------------------------------------
 
-fn blend(src: u32, dst: u32, coverage: u8) -> u32 {
-    let sa = ((src & 0xFF) * coverage as u32 + 127) / 255;
-    if sa == 0 {
-        return dst;
+/// One image's stored rectangle and row-major `0xRRGGBBAA` pixels.
+struct PixelView<'a> {
+    rect: Rect,
+    pixels: &'a [u32],
+}
+
+impl PixelView<'_> {
+    fn at(&self, x: i64, y: i64) -> u32 {
+        pixel_index(self.rect, x, y).and_then(|at| self.pixels.get(at)).copied().unwrap_or(0)
     }
-    if sa >= 255 {
-        return src;
+}
+
+fn pixel_index(rect: Rect, x: i64, y: i64) -> Option<usize> {
+    let (col, row) = (x - i64::from(rect.min.x), y - i64::from(rect.min.y));
+    if col < 0 || row < 0 || col >= i64::from(rect.dx()) || row >= i64::from(rect.dy()) {
+        return None;
     }
-    let inv = 255 - sa;
-    let sr = (src >> 24) & 0xFF;
-    let sg = (src >> 16) & 0xFF;
-    let sb = (src >> 8) & 0xFF;
-    let dr = (dst >> 24) & 0xFF;
-    let dg = (dst >> 16) & 0xFF;
-    let db = (dst >> 8) & 0xFF;
-    let da = dst & 0xFF;
-    let r = (sr * sa + dr * inv) / 255;
-    let g = (sg * sa + dg * inv) / 255;
-    let b = (sb * sa + db * inv) / 255;
-    let a = sa + da * inv / 255;
-    (r << 24) | (g << 16) | (b << 8) | a
+    (row as usize).checked_mul(rect.width_usize())?.checked_add(col as usize)
+}
+
+/// What `drawclip` reads from one image.
+#[derive(Clone, Copy)]
+struct Geom {
+    rect: Rect,
+    clipr: Rect,
+    repl: bool,
+}
+
+impl Geom {
+    fn of(meta: &ImageMeta) -> Self {
+        Self { rect: meta.rect, clipr: meta.clipr, repl: meta.repl }
+    }
+}
+
+/// libmemdraw `memopaque` (draw.c:80-96), the mask of a draw naming none.
+const OPAQUE_MASK: Geom = Geom {
+    rect: Rect::from_coords(0, 0, 1, 1),
+    clipr: Rect::from_coords(-0x3FF_FFFF, -0x3FF_FFFF, 0x3FF_FFFF, 0x3FF_FFFF),
+    repl: true,
+};
+
+/// The clipped destination rectangle and the source and mask points
+/// matching its minimum, each inside its image's rectangle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DrawClip {
+    r: Rect,
+    sp: Point,
+    mp: Point,
+}
+
+/// A rectangle in i64 so clipping arithmetic cannot overflow.
+#[derive(Clone, Copy)]
+struct Span {
+    min_x: i64,
+    min_y: i64,
+    max_x: i64,
+    max_y: i64,
+}
+
+impl Span {
+    fn of(r: Rect) -> Self {
+        Self {
+            min_x: r.min.x.into(),
+            min_y: r.min.y.into(),
+            max_x: r.max.x.into(),
+            max_y: r.max.y.into(),
+        }
+    }
+
+    fn at(x: i64, y: i64, dx: i64, dy: i64) -> Self {
+        Self { min_x: x, min_y: y, max_x: x + dx, max_y: y + dy }
+    }
+
+    fn dx(&self) -> i64 {
+        self.max_x - self.min_x
+    }
+
+    fn dy(&self) -> i64 {
+        self.max_y - self.min_y
+    }
+
+    /// libdraw `rectclip`: false unless the two overlap (`rectXrect`).
+    fn clip(&mut self, b: Rect) -> bool {
+        let b = Span::of(b);
+        if !(self.min_x < b.max_x
+            && b.min_x < self.max_x
+            && self.min_y < b.max_y
+            && b.min_y < self.max_y)
+        {
+            return false;
+        }
+        self.min_x = self.min_x.max(b.min_x);
+        self.min_y = self.min_y.max(b.min_y);
+        self.max_x = self.max_x.min(b.max_x);
+        self.max_y = self.max_y.min(b.max_y);
+        true
+    }
+}
+
+/// libdraw `drawreplxy`.
+fn replxy(min: i32, max: i32, x: i64) -> i64 {
+    let (min, max) = (i64::from(min), i64::from(max));
+    if max <= min { min } else { min + (x - min).rem_euclid(max - min) }
+}
+
+/// libmemdraw `drawclip` (draw.c:228-316).
+fn drawclip(dst: Geom, r: Rect, src: Geom, p0: Point, mask: Geom, p1: Point) -> Option<DrawClip> {
+    if r.is_empty() {
+        return None;
+    }
+    let split = p0 != p1;
+    let mut dr = Span::of(r);
+    if !dr.clip(dst.rect) || !dr.clip(dst.clipr) {
+        return None;
+    }
+    let (ox, oy) = (dr.min_x - i64::from(r.min.x), dr.min_y - i64::from(r.min.y));
+    let (mut p1x, mut p1y) = (i64::from(p1.x) + ox, i64::from(p1.y) + oy);
+    let (p0x, p0y) = (i64::from(p0.x) + ox, i64::from(p0.y) + oy);
+    let mut sr = Span::at(p0x, p0y, dr.dx(), dr.dy());
+    if (!src.repl && !sr.clip(src.rect)) || !sr.clip(src.clipr) {
+        return None;
+    }
+    if split {
+        p1x += sr.min_x - p0x;
+        p1y += sr.min_y - p0y;
+        let omr = Span::at(p1x, p1y, sr.dx(), sr.dy());
+        let mut mr = omr;
+        if (!mask.repl && !mr.clip(mask.rect)) || !mr.clip(mask.clipr) {
+            return None;
+        }
+        sr.min_x += mr.min_x - omr.min_x;
+        sr.min_y += mr.min_y - omr.min_y;
+        sr.max_x += mr.max_x - omr.max_x;
+        sr.max_y += mr.max_y - omr.max_y;
+        (p1x, p1y) = (mr.min_x, mr.min_y);
+    } else {
+        if (!mask.repl && !sr.clip(mask.rect)) || !sr.clip(mask.clipr) {
+            return None;
+        }
+        (p1x, p1y) = (sr.min_x, sr.min_y);
+    }
+    let (ddx, ddy) = (dr.min_x - p0x, dr.min_y - p0y);
+    let out = Span::at(sr.min_x + ddx, sr.min_y + ddy, sr.dx(), sr.dy());
+    let (mut sx, mut sy) = (sr.min_x, sr.min_y);
+    if src.repl {
+        sx = replxy(src.rect.min.x, src.rect.max.x, sx);
+        sy = replxy(src.rect.min.y, src.rect.max.y, sy);
+    }
+    let mx = replxy(mask.rect.min.x, mask.rect.max.x, p1x);
+    let my = replxy(mask.rect.min.y, mask.rect.max.y, p1y);
+    let i = |v: i64| i32::try_from(v).ok();
+    let r = Rect::from_coords(i(out.min_x)?, i(out.min_y)?, i(out.max_x)?, i(out.max_y)?);
+    if r.is_empty() {
+        return None;
+    }
+    Some(DrawClip { r, sp: Point::new(i(sx)?, i(sy)?), mp: Point::new(i(mx)?, i(my)?) })
+}
+
+/// The pixel of a 1×1 replicated image (memimagedraw's `Simplesrc`/`Simplemask`).
+fn simple_pixel(client: &DrawClient, meta: &ImageMeta) -> Option<u32> {
+    (meta.repl && meta.rect.dx() == 1 && meta.rect.dy() == 1)
+        .then(|| client.pixel(meta.id, meta.rect.min.x, meta.rect.min.y))
+        .flatten()
+}
+
+/// `pixelbits(..) == ~0`: every bit of a `depth`-bit pixel set.
+const fn all_ones(depth: u32) -> u32 {
+    if depth >= 32 { u32::MAX } else { (1 << depth) - 1 }
+}
+
+/// draw.c `MUL`: `a*b/255` rounded to nearest.
+const fn mul(a: u32, b: u32) -> u32 {
+    let t = a * b + 128;
+    (t + (t >> 8)) >> 8
+}
+
+/// draw.c `MUL2`: `(u*v + x*y)/255`, rounded once.
+const fn mul2(u: u32, v: u32, x: u32, y: u32) -> u32 {
+    let t = u * v + x * y + 128;
+    (t + (t >> 8)) >> 8
+}
+
+/// One pixel of the byte-path calculators (draw.c:810-1049): `s` and `d`
+/// are premultiplied r,g,b,a, `m` the mask coverage.  Results are stored
+/// as `uchar`, so channels wrap exactly as memdraw's do.
+fn composite(op: u8, s: [u32; 4], m: u32, d: [u32; 4]) -> [u32; 4] {
+    let (sa, da) = (s[3], d[3]);
+    let out = match op {
+        OP_CLEAR => [0; 4],
+        OP_D => d,
+        OP_DOUTS | OP_DINS => {
+            let fd = mul(sa, m);
+            let fd = if op == OP_DOUTS { 255 - fd } else { fd };
+            d.map(|c| mul(fd, c))
+        }
+        OP_SOUTD | OP_SIND | OP_S => {
+            let fs = match op {
+                OP_S => m,
+                OP_SOUTD => mul(m, 255 - da),
+                _ => mul(m, da),
+            };
+            s.map(|c| mul(fs, c))
+        }
+        OP_SOVERD => {
+            let fd = 255 - mul(sa, m);
+            core::array::from_fn(|i| mul2(m, s[i], fd, d[i]))
+        }
+        _ => {
+            let fs = if op == OP_SATOPD { mul(m, da) } else { mul(m, 255 - da) };
+            let fd = match op {
+                OP_DOVERS => 255,
+                OP_DATOPS => mul(sa, m),
+                _ => 255 - mul(sa, m),
+            };
+            core::array::from_fn(|i| mul2(fs, s[i], fd, d[i]))
+        }
+    };
+    out.map(|c| c & 0xFF)
+}
+
+/// How memdraw's readers see one stored pixel: channels a format lacks read
+/// as 0 (r,g,b) or 255 (alpha), and a grey destination reads colour as RGB2K.
+#[derive(Clone, Copy)]
+struct Reader {
+    no_colour: bool,
+    grey: bool,
+}
+
+impl Reader {
+    fn new(format: PixelFormat, grey: bool) -> Self {
+        let no_colour = !format.has(CRED) && !format.has(CGREY) && !format.has(CMAP);
+        Self { no_colour, grey }
+    }
+
+    fn read(self, px: u32) -> [u32; 4] {
+        let (mut r, mut g, mut b) = (px >> 24, (px >> 16) & 0xFF, (px >> 8) & 0xFF);
+        if self.no_colour {
+            (r, g, b) = (0, 0, 0);
+        }
+        if self.grey {
+            let k = rgb2k(r, g, b);
+            (r, g, b) = (k, k, k);
+        }
+        [r, g, b, px & 0xFF]
+    }
+}
+
+/// Mask coverage (draw.c:711-731): the alpha channel, else the grey value.
+fn coverage(format: PixelFormat, reader: Reader, px: u32) -> u32 {
+    let [r, g, b, a] = reader.read(px);
+    if format.has(CALPHA) { a } else { rgb2k(r, g, b) }
+}
+
+/// How a computed pixel is stored, as the destination's `writebyte` would.
+#[derive(Clone, Copy)]
+enum Store {
+    Exact,
+    Opaque,
+    Normalize,
+}
+
+impl Store {
+    fn of(format: PixelFormat) -> Self {
+        let bytes = [24u32, 16, 8, 0].iter().all(|&s| {
+            let c = (format.chan() >> s) & 0xFF;
+            c == 0 || c & 15 == 8
+        });
+        if !bytes || format.has(CMAP) || !(format.has(CRED) || format.has(CGREY)) {
+            Store::Normalize
+        } else if format.has(CALPHA) {
+            Store::Exact
+        } else {
+            Store::Opaque
+        }
+    }
+
+    fn put(self, format: PixelFormat, cmap: &[u8], [r, g, b, a]: [u32; 4]) -> u32 {
+        let px = (r << 24) | (g << 16) | (b << 8) | a;
+        match self {
+            Store::Exact => px,
+            Store::Opaque => px | 0xFF,
+            Store::Normalize => format.normalize(px, cmap),
+        }
+    }
+}
+
+/// memimagedraw's software path over a clipped draw: the new destination
+/// pixels of `clip.r`, row-major.
+fn composite_rect(
+    client: &DrawClient,
+    op: u8,
+    dst: &ImageMeta,
+    src: &ImageMeta,
+    mask: Option<&ImageMeta>,
+    clip: &DrawClip,
+) -> Vec<u32> {
+    let (Some(dv), Some(sv)) = (client.view(dst.id), client.view(src.id)) else {
+        return Vec::new();
+    };
+    let mv = mask.and_then(|m| Some((m, client.view(m.id)?)));
+    let grey = dst.format.has(CGREY);
+    let (sread, dread) = (Reader::new(src.format, grey), Reader::new(dst.format, false));
+    let mread = mask.map(|m| Reader::new(m.format, false));
+    let put = Store::of(dst.format);
+    let wrap = |g: &ImageMeta, start: i32, off: i64, x: bool| {
+        let v = i64::from(start) + off;
+        match (g.repl, x) {
+            (false, _) => v,
+            (true, true) => replxy(g.rect.min.x, g.rect.max.x, v),
+            (true, false) => replxy(g.rect.min.y, g.rect.max.y, v),
+        }
+    };
+    let (w, h) = (clip.r.width_usize(), clip.r.height_usize());
+    let mut out = Vec::with_capacity(w * h);
+    for j in 0..h as i64 {
+        let y = i64::from(clip.r.min.y) + j;
+        let sy = wrap(src, clip.sp.y, j, false);
+        let my = mask.map_or(0, |m| wrap(m, clip.mp.y, j, false));
+        for i in 0..w as i64 {
+            let x = i64::from(clip.r.min.x) + i;
+            let s = sread.read(sv.at(wrap(src, clip.sp.x, i, true), sy));
+            let m = match (&mv, mread) {
+                (Some((meta, view)), Some(reader)) => {
+                    coverage(meta.format, reader, view.at(wrap(meta, clip.mp.x, i, true), my))
+                }
+                _ => 255,
+            };
+            let d = dread.read(dv.at(x, y));
+            out.push(put.put(dst.format, &client.colormap, composite(op, s, m, d)));
+        }
+    }
+    out
 }
 
 /// Plan 9's compressed image stream (`_cloadmemimage`): a literal run is
@@ -2719,7 +2984,7 @@ pub fn boot_check() -> Result<()> {
         let dir = device.walk(&root, alloc::format!("{client}").as_bytes())?;
         let data = device.walk(&dir, b"data")?;
         let mut data = device.open(&data, OWRITE)?;
-        // `b`: id 1, RGBA32, 64x64 at the origin, opaque red.
+        // `b`: id 1, RGBA32, 64x64 at the origin, premultiplied transparent.
         let mut alloc = alloc::vec![0u8; 51];
         alloc[0] = b'b';
         alloc[1..5].copy_from_slice(&1u32.to_le_bytes());
@@ -2727,7 +2992,7 @@ pub fn boot_check() -> Result<()> {
         alloc[14] = 0;
         alloc[15..31].copy_from_slice(&rect_bytes(Rect::from_coords(0, 0, 64, 64)));
         alloc[31..47].copy_from_slice(&rect_bytes(Rect::from_coords(0, 0, 64, 64)));
-        alloc[47..51].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+        alloc[47..51].copy_from_slice(&0u32.to_le_bytes());
         device.write(&mut data, &alloc, 0)?;
         // `d`: image 1 onto the screen (id 0), no mask, 64x64 at (0,0).
         let mut draw = alloc::vec![0u8; 45];
@@ -3295,6 +3560,8 @@ mod composite_tests {
         f.dev.write(&mut f.child_data, &alloc(2, WIN, false, RED), 0).expect("src");
         f.dev.write(&mut child_ctl, b"bind-gpu 5 100\nbind-gpu 2 101\n", 0).expect("bind");
         let r = Rect::from_coords(4, 4, 12, 12);
+        // S is a straight copy for any source; SoverD only for an opaque one.
+        f.dev.write(&mut f.child_data, &[b'O', OP_S], 0).expect("op S");
         f.dev.write(&mut f.child_data, &draw(5, 2, r), 0).expect("blit");
         assert_eq!(calls.borrow().len(), 1);
         assert_eq!(f.dev.client(f.owner).expect("owner").pixel(1, 5, 5), Some(BLACK));
@@ -3774,8 +4041,10 @@ mod chan_tests {
     #[test]
     fn mask_without_alpha_uses_grey_value() {
         let rgb = PixelFormat::from_chan(CHAN_RGB24).expect("rgb24");
-        assert_eq!(rgb.coverage(0xFFFF_FFFF), 255);
-        assert_eq!(rgb.coverage(0x0000_00FF), 0);
-        assert_eq!(PixelFormat::RGBA32.coverage(0xFFFF_FF80), 0x80);
+        let read = |f: PixelFormat| Reader::new(f, false);
+        assert_eq!(coverage(rgb, read(rgb), 0xFFFF_FFFF), 255);
+        assert_eq!(coverage(rgb, read(rgb), 0x0000_00FF), 0);
+        let rgba = PixelFormat::RGBA32;
+        assert_eq!(coverage(rgba, read(rgba), 0xFFFF_FF80), 0x80);
     }
 }

@@ -12,8 +12,8 @@ use std::rc::Rc;
 use port::Result;
 use port::dat::{ORDWR, OREAD, OWRITE};
 use port::devdraw::{
-    BlitCmd, CHAN_RGBA32, DrawDevice, HostBlit, Image, NODE_CLIENTDIR, NODE_CTL, NODE_DATA,
-    NODE_REFRESH, OP_SOVERD, Rect, qid_path,
+    BlitCmd, CHAN_RGBA32, CHAN_XRGB32, DrawDevice, HostBlit, Image, NODE_CLIENTDIR, NODE_CTL,
+    NODE_DATA, NODE_REFRESH, OP_SOVERD, Rect, qid_path,
 };
 
 const RED: u32 = 0xFF00_00FF;
@@ -215,8 +215,9 @@ fn clip_and_repl_limit_the_drawn_rectangle() {
     let mut dev = DrawDevice::with_screen(4, 4);
     let (id, _new) = new_client(&mut dev);
     let mut data = open_file(&mut dev, id, b"data", OWRITE);
-    let one = Rect::from_coords(0, 0, 1, 1);
-    dev.write(&mut data, &alloc_packet(1, 1, 1, CHAN_RGBA32, true, one, RED), 0)
+    // libdraw allocimage gives a replicated image this clipr.
+    let big = Rect::from_coords(-0x3FFF_FFFF, -0x3FFF_FFFF, 0x3FFF_FFFF, 0x3FFF_FFFF);
+    dev.write(&mut data, &alloc_packet(1, 1, 1, CHAN_RGBA32, true, big, RED), 0)
         .expect("alloc replicated tile");
     let clip = Rect::from_coords(1, 1, 3, 3);
     dev.write(&mut data, &clip_packet(0, false, clip), 0).expect("clip screen");
@@ -235,7 +236,8 @@ fn gfx04_host_blit_is_zero_cpu_copy_and_falls_back_cleanly() {
     let (id, _new) = new_client(&mut dev);
     let mut data = open_file(&mut dev, id, b"data", OWRITE);
     let full = Rect::from_coords(0, 0, 2, 2);
-    dev.write(&mut data, &alloc_packet(1, 2, 2, CHAN_RGBA32, false, full, GREEN), 0).unwrap();
+    // An opaque (alpha-free) source, so SoverD reduces to the host copy.
+    dev.write(&mut data, &alloc_packet(1, 2, 2, CHAN_XRGB32, false, full, GREEN), 0).unwrap();
     dev.write(&mut data, &alloc_packet(2, 2, 2, CHAN_RGBA32, false, full, BLUE), 0).unwrap();
     dev.bind_gpu_resource(id, 1, 7).expect("bind src");
     dev.bind_gpu_resource(id, 2, 9).expect("bind dst");
@@ -365,7 +367,8 @@ fn malformed_packets_are_refused() {
         )
         .is_err()
     );
-    assert!(dev.write(&mut data, &[b'O', 12], 0).is_err());
+    // devdraw.c:1845 keeps any op byte; memimagedraw:121 skips the draw.
+    assert!(dev.write(&mut data, &[b'O', 12], 0).is_ok());
     assert!(
         dev.write(
             &mut data,
