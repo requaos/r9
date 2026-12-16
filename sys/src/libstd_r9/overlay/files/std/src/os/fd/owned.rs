@@ -106,10 +106,8 @@ impl OwnedFd {
     /// Creates a new `OwnedFd` instance that shares the same underlying file
     /// description as the existing `OwnedFd` instance.
     ///
-    /// On r9 the copy is another descriptor for the same open file, made
-    /// where this one stood: a channel is a value in the kernel
-    /// (`Chan::dup`), so the two offsets part after the dup, where Plan 9
-    /// would keep the one.
+    /// On r9 the copy is another descriptor for the same open file, sharing
+    /// its one offset as Plan 9 has it.
     #[stable(feature = "io_safety", since = "1.63.0")]
     pub fn try_clone(&self) -> io::Result<Self> {
         self.as_fd().try_clone_to_owned()
@@ -120,8 +118,8 @@ impl BorrowedFd<'_> {
     /// Creates a new `OwnedFd` instance that shares the same underlying file
     /// description as the existing `BorrowedFd` instance: `dup(2)`.
     ///
-    /// On r9 the copy is made where the borrowed descriptor stood, and the
-    /// two offsets part after the dup (`OwnedFd::try_clone`).
+    /// On r9 the copy shares the borrowed descriptor's one offset
+    /// (`OwnedFd::try_clone`).
     #[stable(feature = "io_safety", since = "1.63.0")]
     pub fn try_clone_to_owned(&self) -> io::Result<OwnedFd> {
         let fd = cvt(raw::dup(self.as_raw_fd() as usize, -1))?;

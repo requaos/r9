@@ -402,8 +402,8 @@ overlay:
 - **Descriptors, the name space, the fork and `r9-9p`** (`os/fd`, `os/r9`,
   `examples/r9-9p`, plan 09-19): `std::os::fd` provides upstream's
   `OwnedFd`, `BorrowedFd` and conversion traits over the kernel's
-  descriptor numbers (a `dup` is a value copy of `Chan`, so offsets part
-  after `try_clone`); `std::os::r9` exposes `bind`, `unmount`, `mount`
+  descriptor numbers (a `dup` shares the open file's one offset, as
+  Plan 9's does); `std::os::r9` exposes `bind`, `unmount`, `mount`
   (via a five-argument syscall wrapper), `rfork_self` (`RFPROC` stripped),
   `post_service` (the donor's `postfd`: `/srv/<name>`, 0600, `OCEXEC|ORCLOSE`,
   decimal digits alone), `OpenOptionsExt`/`PermissionsExt`, and
