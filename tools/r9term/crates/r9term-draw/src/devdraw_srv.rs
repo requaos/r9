@@ -689,7 +689,15 @@ impl DevDrawServer {
         let le = |at: usize| i32::from_le_bytes(packet[at..at + 4].try_into().expect("4"));
         let filled = packet[0] == b'P';
         let (dst_id, src_id) = (le(1) as u32, le(19) as u32);
-        let (dst, _) = self.geometry(dst_id)?;
+        let (mut dst, _) = self.geometry(dst_id)?;
+        if filled {
+            // As the kernel: scan clipr ∩ r, which bounds a replicated dst.
+            let mut clipr = dst.clipr;
+            if !memgeom::rectclip(&mut clipr, dst.rect) {
+                clipr = memgeom::Rect::default();
+            }
+            dst.clipr = clipr;
+        }
         let (e0, e1) = (le(7), le(11));
         let radius = if filled { 0 } else { le(15) };
         if radius < 0 {
