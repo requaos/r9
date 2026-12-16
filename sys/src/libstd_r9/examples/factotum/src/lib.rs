@@ -584,11 +584,16 @@ mod noise_ik_tests {
     struct MeshEnv {
         rng: u32,
         files: std::collections::HashMap<String, Vec<u8>>,
+        caphashes: Vec<[u8; 20]>,
     }
 
     impl MeshEnv {
         fn new() -> MeshEnv {
-            MeshEnv { rng: 0x1234_5678, files: std::collections::HashMap::new() }
+            MeshEnv {
+                rng: 0x1234_5678,
+                files: std::collections::HashMap::new(),
+                caphashes: Vec::new(),
+            }
         }
     }
 
@@ -603,8 +608,9 @@ mod noise_ik_tests {
                 *byte = (x & 0xff) as u8;
             }
         }
-        fn register_caphash(&mut self, _hash: &[u8; 20]) -> bool {
-            false
+        fn register_caphash(&mut self, hash: &[u8; 20]) -> bool {
+            self.caphashes.push(*hash);
+            true
         }
         fn get_as_tickets(
             &mut self,
@@ -681,10 +687,14 @@ mod noise_ik_tests {
     }
 
     fn cert_hex(seed: [u8; 32], serial: u32, uid: u32) -> String {
+        cert_hex_flags(seed, serial, uid, CertFlags::NODE)
+    }
+
+    fn cert_hex_flags(seed: [u8; 32], serial: u32, uid: u32, flags: u8) -> String {
         let pubkey = X25519.pubkey_from_secret(&seed);
         let mut cert = MeshCert::empty();
         cert.version = MESH_CERT_VERSION;
-        cert.cert_flags = CertFlags::NODE;
+        cert.cert_flags = flags;
         cert.valid_from_epoch_le = 1u16.to_le_bytes();
         cert.expires_epoch_le = 100u16.to_le_bytes();
         cert.issuer_key_id_le = 1u16.to_le_bytes();
@@ -1232,5 +1242,144 @@ mod noise_ik_tests {
         ctx.ctl(&format!("delkey proto=p9sk1 dom={DOM}"));
         ctx.ctl(&mesh_ca);
         ctx.ctl("key proto=p9sk1 dom=DEMO-legacy user=bootes !password=pw");
+    }
+
+    const USERS: &str = "1001:alice::\n1002:bob::\ng0:staff::alice\ng1:ops::\n";
+
+    /// Replace the client's mesh_id with a certificate of `flags` for `uid`.
+    fn client_cert(ctx: &mut Ctx, uid: u32, flags: u8) {
+        ctx.ctl(&format!("delkey proto=mesh_id role=client dom={DOM}"));
+        ctx.ctl(&format!(
+            "key proto=mesh_id role=client dom={DOM} !priv={} cert={}",
+            hex(&CLIENT_SEED),
+            cert_hex_flags(CLIENT_SEED, 9, uid, flags)
+        ));
+    }
+
+    fn publish_users(ctx: &mut Ctx, body: &str, seq: u64) {
+        use crypto::userdir::SignedUsersHeader;
+        let sig =
+            SignedUsersHeader::sign(&DalekEd25519, &AUTHORITY_SEED, 1, seq, DOM, body.as_bytes());
+        ctx.env.files.insert("/n/dom/users".to_string(), body.as_bytes().to_vec());
+        ctx.env.files.insert("/n/dom/users.sig".to_string(), sig.to_bytes().to_vec());
+    }
+
+    /// The full handshake with `server_start`: the server's fid and its done
+    /// reply, or the refusal text.
+    fn login(ctx: &mut Ctx, server_start: &str) -> Result<(FsState, Vec<u8>), String> {
+        let mut client = FsState::new("glenda".to_string());
+        let mut server = FsState::new("glenda".to_string());
+        let start =
+            format!("start proto=noise_ik role=client dom={DOM} node={}", node_hex(SERVER_SEED));
+        assert_eq!(ctx.rpc(&mut client, start.as_bytes()), b"ok");
+        let msg1 = ctx.rpc(&mut client, b"read");
+        let msg1 = strip(&msg1, b"ok write ").to_vec();
+        let reply = ctx.rpc(&mut server, server_start.as_bytes());
+        if reply != b"ok" {
+            return Err(String::from_utf8_lossy(&reply).into_owned());
+        }
+        let mut write1 = b"write ".to_vec();
+        write1.extend_from_slice(&msg1);
+        let reply = ctx.rpc(&mut server, &write1);
+        if reply != b"ok" {
+            return Err(String::from_utf8_lossy(&reply).into_owned());
+        }
+        let _msg2 = ctx.rpc(&mut server, b"read");
+        let done = ctx.rpc(&mut server, b"read");
+        Ok((server, done))
+    }
+
+    fn server_start(need: &str) -> String {
+        format!("start proto=noise_ik role=server dom={DOM}{need}")
+    }
+
+    #[test]
+    fn noise_ik_user_login_fills_authinfo_from_the_directory() {
+        use crate::wire::AuthInfo;
+        let mut ctx = Ctx::new();
+        add_mesh_keys(&mut ctx);
+        client_cert(&mut ctx, 1001, CertFlags::NODE | CertFlags::USER);
+        ctx.ctl(&format!("key proto=mesh_users dom={DOM} path=/n/dom/users"));
+        publish_users(&mut ctx, USERS, 3);
+
+        let (mut server, done) = login(&mut ctx, &server_start(" need=user")).expect("login");
+        assert!(done.starts_with(b"ok done "), "{done:?}");
+        assert_eq!(done.len(), 3 + 5 + 80, "the done grant stays byte-compatible");
+        let raw = ctx.rpc(&mut server, b"authinfo");
+        let (ai, _) = AuthInfo::decode(strip(&raw, b"ok ")).expect("authinfo");
+        assert_eq!(ai.cuid, b"alice");
+        assert_eq!(ai.suid, b"alice");
+        assert_eq!(ai.secret, &done[8..40], "the secret is the session secret");
+        let cap = String::from_utf8(ai.cap.clone()).unwrap();
+        assert!(cap.starts_with("glenda@alice@"), "{cap}");
+        assert_eq!(ctx.env.caphashes.len(), 1, "the cap hash reaches #¤/caphash");
+        let attr = String::from_utf8(ctx.rpc(&mut server, b"attr")).unwrap();
+        assert!(attr.contains("peeruid=1001") && attr.contains("peeruser=alice"), "{attr}");
+        assert!(attr.contains("peergroups=staff,ops"), "mask 3 names both groups: {attr}");
+        let users = ctx.ring.keys().iter().find(|k| k.proto == crate::proto::ProtoKind::MeshUsers);
+        assert_eq!(users.unwrap().attr.find_val("seq"), Some("3"), "the accepted seq is kept");
+    }
+
+    #[test]
+    fn an_unlisted_user_is_its_decimal_uid_but_cannot_log_in() {
+        use crate::wire::AuthInfo;
+        let mut ctx = Ctx::new();
+        add_mesh_keys(&mut ctx);
+        client_cert(&mut ctx, 4011, CertFlags::NODE | CertFlags::USER);
+        ctx.ctl(&format!("key proto=mesh_users dom={DOM} path=/n/dom/users"));
+        publish_users(&mut ctx, USERS, 1);
+
+        let (mut server, _) = login(&mut ctx, &server_start("")).expect("mesh access");
+        let raw = ctx.rpc(&mut server, b"authinfo");
+        let (ai, _) = AuthInfo::decode(strip(&raw, b"ok ")).expect("authinfo");
+        assert_eq!(ai.cuid, b"4011");
+        assert_eq!(ai.suid, b"4011");
+
+        let err = login(&mut ctx, &server_start(" need=user")).err().expect("refused");
+        assert!(err.contains("uid 4011 has no directory entry"), "{err}");
+    }
+
+    #[test]
+    fn need_user_refuses_a_node_certificate_and_node_peers_get_no_authinfo() {
+        let mut ctx = Ctx::new();
+        add_mesh_keys(&mut ctx);
+        let err = login(&mut ctx, &server_start(" need=user")).err().expect("refused");
+        assert!(err.contains("need=user refuses a node certificate"), "{err}");
+        client_cert(&mut ctx, 0, CertFlags::NODE | CertFlags::USER);
+        let err = login(&mut ctx, &server_start(" need=user")).err().expect("uid 0 refused");
+        assert!(err.contains("node certificate (uid 0)"), "{err}");
+
+        client_cert(&mut ctx, 1001, CertFlags::NODE);
+        let (mut server, done) = login(&mut ctx, &server_start("")).expect("node channel");
+        assert!(done.starts_with(b"ok done "));
+        assert_eq!(ctx.rpc(&mut server, b"authinfo"), b"error no authinfo available");
+        assert!(ctx.env.caphashes.is_empty());
+        let mut fss = FsState::new("glenda".to_string());
+        let start = format!("start proto=noise_ik role=client dom={DOM} need=user");
+        let reply = ctx.rpc(&mut fss, start.as_bytes());
+        assert!(String::from_utf8_lossy(&reply).contains("is not a server need"));
+    }
+
+    #[test]
+    fn a_tampered_or_rolled_back_directory_fails_closed() {
+        let mut ctx = Ctx::new();
+        add_mesh_keys(&mut ctx);
+        client_cert(&mut ctx, 1001, CertFlags::NODE | CertFlags::USER);
+        ctx.ctl(&format!("key proto=mesh_users dom={DOM} path=/n/dom/users"));
+        publish_users(&mut ctx, USERS, 5);
+        assert!(login(&mut ctx, &server_start("")).is_ok());
+
+        publish_users(&mut ctx, USERS, 4);
+        let err = login(&mut ctx, &server_start("")).err().expect("rollback refused");
+        assert!(err.contains("older than accepted seq 5"), "{err}");
+
+        publish_users(&mut ctx, USERS, 6);
+        ctx.env.files.insert("/n/dom/users".to_string(), b"1001:mallory::\n".to_vec());
+        let err = login(&mut ctx, &server_start("")).err().expect("tamper refused");
+        assert!(err.contains("users directory refused"), "{err}");
+
+        ctx.env.files.remove("/n/dom/users.sig");
+        let err = login(&mut ctx, &server_start("")).err().expect("missing sig refused");
+        assert!(err.contains("users read failed"), "{err}");
     }
 }
