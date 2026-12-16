@@ -542,13 +542,6 @@ replaces = "amd64/bin/ip/rexexec"
 mode = "0755"
 
 [[file]]
-path = "/amd64/bin/hrlogind"
-source = "rust"
-from = "target/std/x86_64/nettools.elf"
-replaces = "amd64/bin/ip/rlogind"
-mode = "0755"
-
-[[file]]
 path = "/amd64/bin/hsave"
 source = "rust"
 from = "target/std/x86_64/nettools.elf"
@@ -637,13 +630,6 @@ path = "/amd64/bin/htelnet"
 source = "rust"
 from = "target/std/x86_64/nettools.elf"
 replaces = "amd64/bin/ip/telnet"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/htelnetd"
-source = "rust"
-from = "target/std/x86_64/nettools.elf"
-replaces = "amd64/bin/ip/telnetd"
 mode = "0755"
 
 [[file]]
