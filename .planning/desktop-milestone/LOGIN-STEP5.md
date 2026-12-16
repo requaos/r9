@@ -1,6 +1,7 @@
 # Login step 5: mesh-native desktop and console login
 
 Branch `feat/login-steps-2-4`, on top of steps 2-4 (LOGIN-STEPS-2-4.md).
+The branch is rebased onto `feat/declarative-desktop` 1ad674d5.
 Host-tested only.  No QEMU or `nix run .#boot-*` gate was run.
 
 These owner decisions apply: Q1 (an interactive login needs a directory
@@ -126,7 +127,8 @@ attempt.
   - `public_key_loading_refuses_secrets`;
   - `console_login_mints_a_hostowner_to_user_capability`;
   - `the_committed_desktop_fixtures_are_current_and_glenda_logs_in`.
-- fbcons (3): the accepted login sets the hostowner and the passphrase is
+- fbcons (5; the two hostowner-rename tests are described under the kernel
+  change below): the accepted login sets the hostowner and the passphrase is
   quoted and never echoed; the Harvey-like refusal messages leave the
   hostowner alone; a stale CRL warning appears on an accepted login.
 - factotum's 53 tests and fbcons's all pass.
@@ -136,17 +138,67 @@ attempt.
 - `audit_licenses.py` PASS (503/503).
 - `cargo xtask std` builds factotum and fbcons for aarch64 and x86-64.
 
-## Kernel needs
+## Owner decisions (2026-12-16, after step 5)
 
-`.planning/desktop-milestone/LOGIN-STEP5-kernel.diff` is a proposal and has
-**not** been applied.  r9's `#c/hostowner` write stores the new eve but does
-not do the donor's `renameuser(eve, buf)` or `kstrdup(&up->user, buf)`.
-After fbcons sets the hostowner to a user other than `glenda`, no running
-process (factotum included) is eve any more.  factotum then cannot register
-a `#¤/caphash`, and rio still runs as glenda.  Logging in as `glenda` (the
-image default, and what the evidence harness types) is unaffected.  The
-diff adds an arch `renameuser` hook (in the same pattern as `PID_HOOK`) and
-sets the writer's user.  The arch proc-table walk is still to be written.
+- Enrollment (step 6) always stores the domain PSK in the user's vault, so
+  the console loopback and mesh dials have it.
+- cpusrv moves onto the AuthInfo/`attr` design: `role=server need=user`
+  and the session name from `authinfo`.  The extended `done` grant on the
+  cpu branch (`SERVER_DONE_LEN` 107) is dropped.  That migration is not on
+  this branch; the base's grant is left in place until it lands.
+- The hostowner kernel change is completed for review (next section).
+
+## Kernel change: the hostowner rename (for review, not committed)
+
+`.planning/desktop-milestone/LOGIN-STEP5-kernel.diff` is the complete change,
+against `feat/declarative-desktop` 1ad674d5 (which includes H20.5's real
+`/proc/<pid>/status` user).  It follows Harvey `hostownerwrite` (port/auth.c)
+and `renameuser` (port/proc.c):
+
+- `port/src/devcons.rs`: the `#c/hostowner` write is still refused unless
+  the writer is the hostowner (`iseve`), and still applies Harvey's length
+  bound.  It then:
+  1. records the old eve;
+  2. stores the new one;
+  3. calls the arch `renameuser` hook (`set_rename_user_hook`, registered
+     once, like `PID_HOOK`);
+  4. sets the writer's user (`kstrdup(&up->user, buf)`).
+
+  So the writer stays eve under its new name.  Harvey has no
+  `srvrenameuser`, so `/srv` owners are left alone.
+- `aarch64/src/proc.rs`, `x86_64/src/proc.rs`: `rename_user(old, new)`
+  walks `PROC_TABLE` under its lock and renames every proc whose user is
+  exactly `old`.  `main.rs` on both arches registers it next to the user
+  hooks.  H20.5's `/proc` status reads `p.user`, so `ps` shows the new name
+  with no further change.
+- Tests:
+  - `port::devcons` `hostowner_write_stores_for_eve_and_renames_its_procs`
+    replaces the old pin that recorded the missing rename.  It checks that
+    the old owner's procs are renamed, others and near-miss names are left
+    alone, the writer is renamed and stays eve, and a non-hostowner writer
+    is refused with nothing renamed.
+  - `rename_user_tests` on both arches walk the real `PROC_TABLE` with
+    mock procs.
+  - fbcons `the_session_runs_as_the_renamed_hostowner` and
+    `only_the_hostowner_may_rename_the_session` model the kernel rule and
+    pin termrc's order: factotum, then fbcons, then
+    ``user=`{cat '#c/hostowner'}``, then rio.
+
+Diff stat: aarch64/src/main.rs +1, aarch64/src/proc.rs +63,
+port/src/devcons.rs +84/-19, x86_64/src/main.rs +1, x86_64/src/proc.rs +63
+(5 files, +212/-19).
+
+Verification with the diff applied:
+
+- `cargo xtask test`: rc=0, no failures.  The three new kernel tests pass:
+  devcons, plus the aarch64 and x86_64 `rename_user` tests.
+- `cargo xtask clippy` for default, `--arch aarch64 --config virtshell`,
+  `--arch aarch64 --config virtdesktop` and `--arch x86-64 --config q35cpu`:
+  rc=0 each, with no warning in the changed code.  A `type_complexity` hit
+  on the hook static was fixed with the `RenameUserHook` alias.
+
+The tree was then reverted, and `git apply --check` of the diff against the
+reverted tree is clean.  port/src and the arch trees are not committed.
 
 ## Not done
 
@@ -156,6 +208,6 @@ sets the writer's user.  The arch proc-table walk is still to be written.
 - `auth/enroll` to create real vaults (step 6).
 - Staging `auth/login` in a CPU image.
 - PSK on the console loopback: the console factotum's server picks its first
-  `mesh_peer` PSK.  The loopback works when the console carries no domain
-  PSK, or when the user's vault holds the same one.
-- cpusrv's 111-byte `done` and client-asserted `uname` (LOGIN-STEPS-2-4 §3).
+  `mesh_peer` PSK.  By the owner decision above, step 6 puts the domain PSK
+  in every vault.
+- The cpusrv move to AuthInfo/`attr` (owner decision above).

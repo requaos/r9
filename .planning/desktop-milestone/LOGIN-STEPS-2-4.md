@@ -131,18 +131,15 @@ haveai` follows on later reads, and the `authinfo` rpc returns Plan 9's
 A NODE-only peer gets no AuthInfo (`error no authinfo available`) and no
 caphash.
 
-The `done` grant is unchanged: `done <session 32><cap_token 32><peer_node_id 16>`
-(80 bytes).
+The `done` grant is left as the base has it.  After the rebase onto
+`feat/declarative-desktop` 1ad674d5, the server's `done` carries the
+`e7dc4405` extended grant (`SERVER_DONE_LEN` 107, read by meshsession).  The
+client's `done` is still 80 bytes.  AuthInfo is added beside the grant and
+changes neither.
 
-**Found while doing this (not changed):** cpusrv's
-`FACTOTUM_SERVER_DONE_LEN` is `5+32+32+16+4+4+4+4+8+2` = 111 bytes, with
-uid, serials, groups and epoch after the node id.  cpusrv also reads Msg2
-straight after its `write` without a `read` rpc.  Neither matches this
-factotum (80-byte grant, Plan 9 rpc `ok`/`read`) on this base or on any
-branch in the repo.  It is a pre-existing cpusrv↔factotum mismatch that
-belongs to the cpusrv/mesh-session owner.  cpusrv's client-asserted `uname`
-(design §2) is also still unfixed.  cpusrv should start the server with
-`need=user` and take the name from `authinfo`.
+Owner decision (2026-12-16): cpusrv moves onto this AuthInfo/`attr` design
+(`need=user`, the name from `authinfo`), and the extended `done` grant is
+dropped.  That migration is not part of this branch.
 
 ### Tests (factotum, host)
 

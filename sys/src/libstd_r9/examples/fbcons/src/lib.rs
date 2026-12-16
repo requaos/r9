@@ -151,4 +151,70 @@ mod tests {
         assert!(a.accepted);
         assert!(a.status.contains("mesh dials refused until it is refreshed"), "{}", a.status);
     }
+
+    /// `#c/hostowner` with the kernel's hostowner rename (LOGIN-STEP5-kernel.diff,
+    /// Harvey `hostownerwrite`): only the hostowner may write, and every
+    /// proc it owned (the writer, termrc, factotum) takes the new name.
+    struct RenamingCons {
+        hostowner: String,
+        procs: Vec<(&'static str, String)>,
+        writer: &'static str,
+    }
+
+    impl TerminalHost for RenamingCons {
+        fn write_hostowner(&mut self, user: &str) -> Result<(), String> {
+            let me = self.procs.iter().find(|(n, _)| *n == self.writer).unwrap().1.clone();
+            if me != self.hostowner {
+                return Err("devcons: hostowner write requires the hostowner".into());
+            }
+            let old = std::mem::replace(&mut self.hostowner, user.to_string());
+            for (_, u) in self.procs.iter_mut().filter(|(_, u)| *u == old) {
+                *u = user.to_string();
+            }
+            Ok(())
+        }
+    }
+
+    fn boot_procs() -> Vec<(&'static str, String)> {
+        ["termrc", "factotum", "fbcons", "cpusrv"]
+            .into_iter()
+            .map(|n| (n, "glenda".to_string()))
+            .chain([("other", "norbert".to_string())])
+            .collect()
+    }
+
+    #[test]
+    fn the_session_runs_as_the_renamed_hostowner() {
+        let mut cons =
+            RenamingCons { hostowner: "glenda".into(), procs: boot_procs(), writer: "fbcons" };
+        let mut f = io(Ok(()), "key proto=mesh_id dom=r9 user=alice cert=00\n");
+        assert!(attempt(&mut f, &mut cons, "alice", "x").accepted);
+        assert_eq!(cons.hostowner, "alice");
+        for (name, user) in &cons.procs {
+            let want = if *name == "other" { "norbert" } else { "alice" };
+            assert_eq!(user, want, "{name}");
+        }
+        // termrc starts the boot factotum before fbcons and takes the
+        // session user from the renamed hostowner once fbcons succeeds.
+        let termrc = include_str!("../../../../../../xtask/fixtures/desktop/termrc");
+        let factotum = termrc.find("factotum -s factotum -m /mnt").expect("termrc starts factotum");
+        let login = termrc.find("while (! fbcons)").expect("termrc runs fbcons");
+        let user = termrc.find("user=`{cat '#c/hostowner'}").expect("user from #c/hostowner");
+        let rio = termrc.find("exec rio").expect("termrc ends in rio");
+        assert!(factotum < login && login < user && user < rio, "the termrc order");
+        assert_eq!(termrc.matches("factotum -s factotum").count(), 1, "one boot factotum");
+    }
+
+    #[test]
+    fn only_the_hostowner_may_rename_the_session() {
+        let mut procs = boot_procs();
+        procs[2].1 = "norbert".into();
+        let mut cons = RenamingCons { hostowner: "glenda".into(), procs, writer: "fbcons" };
+        let mut f = io(Ok(()), "");
+        let a = attempt(&mut f, &mut cons, "alice", "x");
+        assert!(!a.accepted, "{a:?}");
+        assert!(a.status.contains("requires the hostowner"), "{}", a.status);
+        assert_eq!(cons.hostowner, "glenda");
+        assert!(cons.procs.iter().all(|(_, u)| u != "alice"));
+    }
 }
