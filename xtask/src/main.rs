@@ -3088,6 +3088,7 @@ impl TestStep {
         // may live, who may depend on crypto/ and ds/, and the DS-07 Funnel
         // absence — likewise fails before any leg compiles.
         xtask::lintcontract::check(&workspace())?;
+        xtask::multicall::check(&workspace())?;
         // Each leg: the cargo args plus an optional profile whose cfg set
         // the leg compiles under (None = the crate's bare default cfg).
         let mut all_cmd_args: Vec<(Vec<String>, Option<Configuration>)> = Vec::new();
@@ -3322,6 +3323,7 @@ impl CheckStep {
     }
 
     fn run(self) -> Result<()> {
+        xtask::multicall::check(&workspace())?;
         // To run check for bins and lib we use the default toolchain, which has
         // been set to the OS-independent arch toolchain in each Cargo.toml file.
         // The same applies to tests and benches for non-arch-specific lib packages.
