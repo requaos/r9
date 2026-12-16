@@ -99,15 +99,53 @@ pub fn config_from_lease(mut cfg: IfaceConfig, lease: &super::dhcp::Lease, hostn
 /// Write the interface's `bind` verb alone — the donor's `binddevice`,
 /// which `dhcpquery` needs before it opens its broadcast socket.
 pub fn bind_media(net: &mut dyn NetFs, cfg: &IfaceConfig) -> Result<(), String> {
-    let conv = clone_conv(net, "ipifc").map_err(|e| e.to_string())?;
+    let conv = net.open_conv("ipifc").map_err(|e| e.to_string())?;
     for verb in cfg.verbs().into_iter().filter(|verb| verb.starts_with("bind ")) {
         net.write_str(&format!("{conv}/ctl"), &verb).map_err(|e| format!("{verb}: {e}"))?;
     }
     Ok(())
 }
 
+/// The donor's dhcpquery around doadd, on ONE held ipifc conv: bind,
+/// the `add :: ::` preconfig (devip's accept-all marker, without which an
+/// unaddressed interface has no source for the broadcast DISCOVER), the
+/// DORA, `remove :: ::`, then the lease's address, route and ndb record.
+pub fn dhcp_configure(
+    net: &mut dyn NetFs,
+    cfg: IfaceConfig,
+    host: &str,
+    xid: u32,
+    transport: &mut dyn FnMut() -> Result<Box<dyn super::dhcp::DhcpTransport>, String>,
+) -> Result<(IfaceConfig, super::dhcp::Lease), String> {
+    let conv = net.open_conv("ipifc").map_err(|e| format!("dhcp: ipifc clone: {e}"))?;
+    let ctl = format!("{conv}/ctl");
+    for verb in cfg.verbs().into_iter().filter(|verb| verb.starts_with("bind ")) {
+        net.write_str(&ctl, &verb).map_err(|e| format!("dhcp: {verb}: {e}"))?;
+    }
+    let mac = read_mac(net, &cfg.dev).unwrap_or(Mac([2, 0, 0, 0, 0, 1]));
+    net.write_str(&ctl, DHCP_PRECONFIG_ADD).map_err(|e| format!("dhcp: {DHCP_PRECONFIG_ADD}: {e}"))?;
+    let result = transport().and_then(|mut t| super::dhcp::dora(t.as_mut(), mac, host, xid));
+    let _ = net.write_str(&ctl, DHCP_PRECONFIG_REMOVE);
+    let (_, lease) = result.map_err(|e| format!("dhcp: {e}"))?;
+    let cfg = config_from_lease(cfg, &lease, host);
+    for verb in cfg.verbs().into_iter().filter(|verb| !verb.starts_with("bind ")) {
+        net.write_str(&ctl, &verb).map_err(|e| format!("{verb}: {e}"))?;
+    }
+    for verb in cfg.route_verbs() {
+        net.write_str("iproute", &verb).map_err(|e| format!("{verb}: {e}"))?;
+    }
+    if !cfg.ndb_record().is_empty() {
+        net.write_str("ndb", &cfg.ndb_record()).map_err(|e| format!("ndb: {e}"))?;
+    }
+    Ok((cfg, lease))
+}
+
+pub const DHCP_PRECONFIG_ADD: &str = "add :: ::";
+pub const DHCP_PRECONFIG_REMOVE: &str = "remove :: ::";
+
 /// Apply the configuration to a live `/net`, one ctl write at a time.
-pub fn apply(net: &mut dyn NetFs, cfg: &IfaceConfig) -> Result<String, String> {    let conv = clone_conv(net, "ipifc").map_err(|e| e.to_string())?;
+pub fn apply(net: &mut dyn NetFs, cfg: &IfaceConfig) -> Result<String, String> {
+    let conv = net.open_conv("ipifc").map_err(|e| e.to_string())?;
     for verb in cfg.verbs() {
         net.write_str(&format!("{conv}/ctl"), &verb).map_err(|e| format!("{verb}: {e}"))?;
     }
@@ -167,59 +205,30 @@ pub fn cmd_ipconfig(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wr
     // default (`main.c`'s doadd → dhcpquery); `-D` asks for it explicitly.
     let dhcp_by_default = a.operands.len() == 2 && media != "loopback";
     if a.has('D') || dhcp_by_default {
-        // The donor's order: bind the medium, then run the DORA over it
-        // (`binddevice` before `dhcpquery`), then fold the lease in.
-        let mut net = RealNet::net();
-        if let Err(e) = bind_media(&mut net, &cfg) {
-            let _ = writeln!(stderr, "ipconfig: dhcp bind: {e}");
-            return 1;
-        }
-        let mac = read_mac(&mut RealNet::net(), &cfg.dev).unwrap_or(Mac([2, 0, 0, 0, 0, 1]));
+        let mtpt = a.value('x').unwrap_or("/net").to_string();
+        let mut net = RealNet::new(mtpt.as_str());
         let host = cfg.hostname.clone().unwrap_or_else(|| "r9".into());
         let xid = std::process::id() ^ 0x4448_4350;
-        let mut t = match super::dhcp::NetDhcpTransport::new("255.255.255.255") {
-            Ok(t) => t,
-            Err(e) => {
-                let _ = writeln!(stderr, "ipconfig: {e}");
-                return 1;
-            }
+        let mut transport = || {
+            super::dhcp::NetDhcpTransport::on(RealNet::new(mtpt.as_str()), "255.255.255.255")
+                .map(|t| Box::new(t) as Box<dyn super::dhcp::DhcpTransport>)
         };
-        match super::dhcp::dora(&mut t, mac, &host, xid) {
-            Ok((_, lease)) => {
-                cfg = config_from_lease(cfg, &lease, &host);
+        match dhcp_configure(&mut net, cfg.clone(), &host, xid, &mut transport) {
+            Ok((leased, lease)) => {
+                cfg = leased;
                 let _ = writeln!(stdout, "ipconfig: dhcp lease {}/{}", lease.ip, lease.lease_secs);
             }
             Err(e) => {
-                let _ = writeln!(stderr, "ipconfig: dhcp: {e}");
-                return 1;
-            }
-        }
-        // The bind is already written; the lease's own verbs follow it.
-        let conv = match clone_conv(&mut net, "ipifc") {
-            Ok(conv) => conv,
-            Err(e) => {
                 let _ = writeln!(stderr, "ipconfig: {e}");
                 return 1;
             }
-        };
-        for verb in cfg.verbs().into_iter().filter(|verb| !verb.starts_with("bind ")) {
-            if let Err(e) = net.write_str(&format!("{conv}/ctl"), &verb) {
-                let _ = writeln!(stderr, "ipconfig: {verb}: {e}");
-                return 1;
+        }
+        if a.has('v') {
+            for v in cfg.verbs().iter().chain(cfg.route_verbs().iter()) {
+                let _ = writeln!(stdout, "{v}");
             }
         }
-        for verb in cfg.route_verbs() {
-            if let Err(e) = net.write_str("iproute", &verb) {
-                let _ = writeln!(stderr, "ipconfig: {verb}: {e}");
-                return 1;
-            }
-        }
-        if !cfg.ndb_record().is_empty()
-            && let Err(e) = net.write_str("ndb", &cfg.ndb_record())
-        {
-            let _ = writeln!(stderr, "ipconfig: ndb: {e}");
-            return 1;
-        }
+        return 0;
     } else {
         match a.operands.len() {
             2 => {}
@@ -417,6 +426,107 @@ mod tests {
         assert_eq!(conv, "ipifc/1");
         assert_eq!(net.read_str("ipifc/1/ctl").unwrap(), "add 10.0.0.2 255.255.255.0");
         assert!(net.get("ipifc/1/ctl").is_some());
+    }
+
+    /// A DHCP server on the far side of the transport.
+    struct Server {
+        table: super::super::dhcp::LeaseTable,
+        replies: Vec<Vec<u8>>,
+    }
+
+    impl super::super::dhcp::DhcpTransport for Server {
+        fn send(&mut self, packet: &[u8]) -> Result<(), String> {
+            if let Some(r) = self.table.answer(packet, 0, "10.0.2.2".parse().unwrap()) {
+                self.replies.push(r);
+            }
+            Ok(())
+        }
+
+        fn recv(&mut self, _timeout_ms: u64) -> Result<Vec<u8>, String> {
+            if self.replies.is_empty() {
+                return Err(super::super::dhcp::DHCP_TIMEOUT.into());
+            }
+            Ok(self.replies.remove(0))
+        }
+    }
+
+    /// A server whose requests never reach the wire.
+    struct Silent(Server);
+
+    impl super::super::dhcp::DhcpTransport for Silent {
+        fn send(&mut self, _packet: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn recv(&mut self, timeout_ms: u64) -> Result<Vec<u8>, String> {
+            self.0.recv(timeout_ms)
+        }
+    }
+
+    fn slirp() -> Server {
+        let mut table = super::super::dhcp::LeaseTable::new(
+            "10.0.2.15".parse().unwrap(),
+            "10.0.2.30".parse().unwrap(),
+            "255.255.255.0".parse().unwrap(),
+            86400,
+        );
+        table.gateway = Some("10.0.2.2".parse().unwrap());
+        table.dns = vec!["10.0.2.3".parse().unwrap()];
+        Server { table, replies: Vec::new() }
+    }
+
+    fn ether() -> IfaceConfig {
+        IfaceConfig { media: "ether".into(), dev: "/net/ether0".into(), ..IfaceConfig::default() }
+    }
+
+    fn ctl_writes(net: &MockNet) -> Vec<String> {
+        net.log
+            .iter()
+            .map(|(p, d)| format!("{p}: {}", String::from_utf8_lossy(d)))
+            .collect()
+    }
+
+    #[test]
+    fn dhcp_preconfigures_one_ifc_conv_around_the_dora() {
+        let mut net = MockNet::new();
+        net.proto("ipifc");
+        let mut made = 0;
+        let mut transport = || {
+            made += 1;
+            Ok(Box::new(slirp()) as Box<dyn super::super::dhcp::DhcpTransport>)
+        };
+        let (cfg, lease) = dhcp_configure(&mut net, ether(), "r9", 7, &mut transport).unwrap();
+        assert_eq!(made, 1);
+        assert_eq!(lease.ip.to_string(), "10.0.2.15");
+        assert_eq!(cfg.gateway.unwrap().to_string(), "10.0.2.2");
+        assert_eq!(
+            ctl_writes(&net),
+            vec![
+                "ipifc/1/ctl: bind ether /net/ether0",
+                "ipifc/1/ctl: add :: ::",
+                "ipifc/1/ctl: remove :: ::",
+                "ipifc/1/ctl: add 10.0.2.15 255.255.255.0",
+                "iproute: add 0.0.0.0 0.0.0.0 10.0.2.2",
+                "ndb: ip=10.0.2.15 sys=r9 dns=10.0.2.3\n",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_dora_still_removes_the_preconfig() {
+        let mut net = MockNet::new();
+        net.proto("ipifc");
+        let mut transport = || {
+            let mut s = slirp();
+            s.table.leases.clear();
+            Ok(Box::new(Silent(s)) as Box<dyn super::super::dhcp::DhcpTransport>)
+        };
+        let err = dhcp_configure(&mut net, ether(), "r9", 7, &mut transport).unwrap_err();
+        assert!(err.contains("timeout"), "{err}");
+        assert_eq!(
+            ctl_writes(&net),
+            vec!["ipifc/1/ctl: bind ether /net/ether0", "ipifc/1/ctl: add :: ::", "ipifc/1/ctl: remove :: ::"]
+        );
     }
 
     #[test]
