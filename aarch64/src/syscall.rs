@@ -1675,7 +1675,8 @@ fn sys_pipe(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
 /// count bumps — the Arc is shared, never the bytes); newfd == -1
 /// installs at the lowest free slot; an occupied newfd is EVICTED and
 /// close-dispatched AFTER the install ("close after dup'ing, so
-/// date > #d/1 works").  Returns newfd.
+/// date > #d/1 works").  A newfd past the table's capacity plus one
+/// DELTAFD step is refused with Harvey's Ebadfd (growfd).  Returns newfd.
 fn dup_fd(proc: &mut Proc, old: u64, new: i32) -> Result<u64, &'static str> {
     let Some(c) = proc.fd_ref_clone(old) else {
         return Err("dup: bad old fd");
@@ -1685,7 +1686,7 @@ fn dup_fd(proc: &mut Proc, old: u64, new: i32) -> Result<u64, &'static str> {
     }
     if new < 0 {
         port::namec::close_chan(&c);
-        return Err("dup: bad new fd");
+        return Err("fd out of range or not open");
     }
     match proc.fd_install_at(new as u64, c) {
         Some(evicted) => {
@@ -1694,7 +1695,7 @@ fn dup_fd(proc: &mut Proc, old: u64, new: i32) -> Result<u64, &'static str> {
             }
             Ok(new as u64)
         }
-        None => Err("dup: bad new fd"),
+        None => Err("fd out of range or not open"),
     }
 }
 
@@ -2651,7 +2652,7 @@ fn sys_exits(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
 /// cannot wait for its own Tclunk while exiting.
 pub(crate) fn exit_tail(proc: &mut Proc, msg: &[u8]) -> ! {
     // Detach + last-sharer sweep (see the doc comment).  The replacement
-    // is the SHARED empty group (proc.rs's empty_fdgroup): a fresh MAX_FDS-slot
+    // is the SHARED empty group (proc.rs's empty_fdgroup): a fresh
     // table per exit was ~6 KB of heap retained per husk, and the tier-1
     // sweep's ~200 fork+exit cycles measured the arena wall — a dead proc
     // never touches its group, so the sharing is never observed.  The
@@ -3202,7 +3203,7 @@ mod chan_rollback_tests {
         };
         let (reader, mut writer) = open_pipe_pair();
         proc.fd_store(3, reader);
-        assert_eq!(dup_fd(&mut proc, 3, -2), Err("dup: bad new fd"));
+        assert_eq!(dup_fd(&mut proc, 3, -2), Err("fd out of range or not open"));
 
         let last_reader = proc.fd_take(3).expect("fd 3 still present");
         namec::close_chan(&last_reader);

@@ -590,8 +590,8 @@ fn ns_thread_fd_is_the_familys() -> R {
 
 /// After `rfork_self(Rfork::RFFDG)` in a thread, its table is its own: a
 /// descriptor it opens there is not this process's.  The thread opens
-/// until it reaches fd 24 (the kernel holds `MAX_FDS`, 100), so
-/// the number it reaches is far above this process's open ones.
+/// until it reaches fd 24 (past the kernel table's first DELTAFD step of
+/// 20, so the copy grows), far above this process's open ones.
 fn ns_rfork_fdg() -> R {
     let (tx, rx) = mpsc::channel();
     let held = Arc::new(Barrier::new(2));

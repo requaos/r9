@@ -131,7 +131,7 @@ fn devdup_devsrv_device_flow() {
     {
         let mut guard = FAKE_TABLE.lock().unwrap();
         let g = guard.as_mut().unwrap();
-        g.fds[2] = Some(Chan::new(DEV_CONS, Qid { path: 1, vers: 0, typ: 0 }, OREAD));
+        g.store(2, Chan::new(DEV_CONS, Qid { path: 1, vers: 0, typ: 0 }, OREAD));
     }
     let walked = devdup::walk(&dup_root, b"2").expect("walk 2");
     assert!(devdup::open(&walked, OWRITE).is_err(), "write-open of a read-only fd errors");

@@ -1633,7 +1633,7 @@ fn sys_dup(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     }
     if new < 0 {
         port::namec::close_chan(&c);
-        return err(proc, "dup: bad new fd");
+        return err(proc, "fd out of range or not open");
     }
     match proc.fd_install_at(new as u64, c) {
         Some(evicted) => {
@@ -1642,7 +1642,7 @@ fn sys_dup(frame: &mut Ureg, proc: &mut Proc) -> u64 {
             }
             new as u64
         }
-        None => err(proc, "dup: bad new fd"),
+        None => err(proc, "fd out of range or not open"),
     }
 }
 
@@ -4043,7 +4043,7 @@ mod tests {
 
         // `dup(fd0, -2)` must fail AND close its cloned reference to `fd0`.
         assert_eq!(call(&mut mock, DUP, fd0, (-2i32 as u32) as u64, 0, 0), u64::MAX);
-        assert_eq!(errstr_of(mock.proc()), "dup: bad new fd");
+        assert_eq!(errstr_of(mock.proc()), "fd out of range or not open");
 
         // Closing `fd0` drops the reader open-count to 0; writing to `fd1` must now
         // fail immediately instead of succeeding into a leaked reader reference.
