@@ -98,9 +98,20 @@ pub fn postmountsrv<L: Launch>(launcher: &mut L, post: &Post) -> Result<(), Stri
 /// The re-exec prefix for a multi-call image: `[tool]` when the image
 /// was not run by the tool's own name (`nettools cs …`), none when it was
 /// (`/bin/ndb/cs`, `hcs`).  `canonical` maps a program name to its tool.
-pub fn leading(exe: &str, tool: &str, canonical: fn(&str) -> Option<&'static str>) -> Vec<String> {
+pub fn leading(exe: &str, tool: &str, canonical: fn(&str) -> Option<&str>) -> Vec<String> {
     let base = exe.rsplit('/').find(|part| !part.is_empty()).unwrap_or(exe);
     if canonical(base) == Some(tool) { Vec::new() } else { vec![tool.to_string()] }
+}
+
+/// [`start`] for `tool` of a multi-call image.
+pub fn start_tool(
+    post: &Post,
+    tool: &str,
+    canonical: fn(&str) -> Option<&str>,
+    args: &[String],
+) -> Result<(), String> {
+    let exe = self_program()?;
+    start(post, &leading(&exe.to_string_lossy(), tool, canonical), args)
 }
 
 /// The standard streams as one conversation (`-i`): descriptors 0 and 1
@@ -396,7 +407,7 @@ mod tests {
 
     #[test]
     fn a_multi_call_image_names_its_tool_unless_run_by_it() {
-        let canonical: fn(&str) -> Option<&'static str> = |name| match name {
+        let canonical: fn(&str) -> Option<&str> = |name| match name {
             "cs" | "hcs" => Some("cs"),
             _ => None,
         };

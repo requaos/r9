@@ -1,5 +1,6 @@
 //! `httpfile` and `webfs` — the 9P faces of an HTTP resource.
 
+use r9_9p::postmount;
 use r9_9p::{Fid, Handler, Qid, Stat, DMDIR, DMREAD, DMWRITE, Result};
 
 use crate::web::http::{Response, Url, connect, fetch};
@@ -268,10 +269,38 @@ impl Handler for Webfs {
     }
 }
 
-/// `httpfile [-a addr] url`: serve the file over 9P on a TCP socket, or
-/// over standard input/output when no address is given.
+/// httpfile.c's post and mount: `-s srvname` and `-m mtpt`, `.` when
+/// neither is given, `MBEFORE`.
+pub fn httpfile_post(a: &crate::cli::Args) -> postmount::Post {
+    let srvname = a.value('s');
+    let mtpt = a.value('m').or(if srvname.is_none() { Some(".") } else { None });
+    postmount::Post::new(srvname, mtpt, postmount::MBEFORE)
+}
+
+/// webfs's: `/mnt/web` unless `-m`, posted when `-s` names a service,
+/// `MREPL` (webfs/main.c).
+pub fn webfs_post(a: &crate::cli::Args) -> postmount::Post {
+    postmount::Post::new(a.value('s'), Some(a.value('m').unwrap_or("/mnt/web")), postmount::MREPL)
+}
+
+pub(crate) fn finish(tool: &str, outcome: Result<(), String>, stderr: &mut dyn std::io::Write) -> i32 {
+    match outcome {
+        Ok(()) => 0,
+        Err(e) => {
+            let _ = writeln!(stderr, "{tool}: {e}");
+            1
+        }
+    }
+}
+
+/// `httpfile [-Dd] [-c count] [-f file] [-m mtpt] [-s srvname] [-x net]
+/// [-a addr] url`: the file served on a pipe, mounted `MBEFORE` on `mtpt`
+/// (`.` by default) and posted as `/srv/<srvname>` when named, as
+/// httpfile.c's `threadpostmountsrv`.  `-a addr` is r9's: 9P on a TCP
+/// listener in the foreground.
 pub fn cmd_httpfile(args: &[String], stderr: &mut dyn std::io::Write) -> i32 {
-    let a = match crate::cli::Args::parse(args, "a") {
+    let (child, args) = postmount::split_child(args);
+    let a = match crate::cli::Args::parse(args, "acfmsx") {
         Ok(a) => a,
         Err(e) => {
             let _ = writeln!(stderr, "httpfile: {e}");
@@ -279,7 +308,10 @@ pub fn cmd_httpfile(args: &[String], stderr: &mut dyn std::io::Write) -> i32 {
         }
     };
     let Some(text) = a.operand(0) else {
-        let _ = writeln!(stderr, "usage: httpfile [-a addr] url");
+        let _ = writeln!(
+            stderr,
+            "usage: httpfile [-Dd] [-c count] [-f file] [-m mtpt] [-s srvname] [-x net] url"
+        );
         return 2;
     };
     let url = match Url::parse(text) {
@@ -290,19 +322,15 @@ pub fn cmd_httpfile(args: &[String], stderr: &mut dyn std::io::Write) -> i32 {
         }
     };
     let mut fs = HttpFile::new(url);
+    if let Some(child) = child {
+        let served = postmount::serve_child(&child, |conn| r9_9p::serve(conn, &mut fs));
+        return finish("httpfile", served, stderr);
+    }
     if let Some(addr) = a.value('a') {
         return serve_9p(addr, &mut fs, stderr);
     }
-    let mut stdin = std::io::stdin().lock();
-    let mut stdout = std::io::stdout().lock();
-    let mut io = Duplex { input: &mut stdin, output: &mut stdout };
-    match r9_9p::serve(&mut io, &mut fs) {
-        Ok(()) => 0,
-        Err(e) => {
-            let _ = writeln!(stderr, "httpfile: {e}");
-            1
-        }
-    }
+    let post = httpfile_post(&a);
+    finish("httpfile", postmount::start_tool(&post, "httpfile", crate::canonical, args), stderr)
 }
 
 fn serve_9p<H: Handler>(addr: &str, handler: &mut H, stderr: &mut dyn std::io::Write) -> i32 {
@@ -348,29 +376,32 @@ impl std::io::Write for Duplex<'_> {
     }
 }
 
-/// `webfs [-a addr]`: the 9P web cache server.
+/// `webfs [-Dd] [-c cookies] [-m mtpt] [-s service] [-a addr]`: the web
+/// cache served on a pipe, mounted `MREPL` on `/mnt/web` and posted when
+/// `-s` names a service (webfs/main.c).  `-a addr` is r9's: 9P on a TCP
+/// listener in the foreground.
 pub fn cmd_webfs(args: &[String], stderr: &mut dyn std::io::Write) -> i32 {
-    let a = match crate::cli::Args::parse(args, "a") {
+    let (child, args) = postmount::split_child(args);
+    let a = match crate::cli::Args::parse(args, "acms") {
         Ok(a) => a,
         Err(e) => {
             let _ = writeln!(stderr, "webfs: {e}");
             return 2;
         }
     };
+    if !a.operands.is_empty() {
+        let _ = writeln!(stderr, "usage: webfs [-c cookies] [-m mtpt] [-s service]");
+        return 2;
+    }
     let mut fs = Webfs::new();
+    if let Some(child) = child {
+        let served = postmount::serve_child(&child, |conn| r9_9p::serve(conn, &mut fs));
+        return finish("webfs", served, stderr);
+    }
     if let Some(addr) = a.value('a') {
         return serve_9p(addr, &mut fs, stderr);
     }
-    let mut stdin = std::io::stdin().lock();
-    let mut stdout = std::io::stdout().lock();
-    let mut io = Duplex { input: &mut stdin, output: &mut stdout };
-    match r9_9p::serve(&mut io, &mut fs) {
-        Ok(()) => 0,
-        Err(e) => {
-            let _ = writeln!(stderr, "webfs: {e}");
-            1
-        }
-    }
+    finish("webfs", postmount::start_tool(&webfs_post(&a), "webfs", crate::canonical, args), stderr)
 }
 
 #[cfg(test)]
@@ -398,6 +429,27 @@ mod tests {
             }
         });
         addr
+    }
+
+    #[test]
+    fn httpfile_and_webfs_post_and_mount_as_the_donor() {
+        let parse = |v: &[&str]| {
+            let v: Vec<String> = v.iter().map(|s| s.to_string()).collect();
+            crate::cli::Args::parse(&v, "acfmsx").unwrap()
+        };
+        let b = postmount::MBEFORE;
+        assert_eq!(httpfile_post(&parse(&["u"])), postmount::Post::new(None, Some("."), b));
+        assert_eq!(httpfile_post(&parse(&["-s", "h", "u"])), postmount::Post::new(Some("h"), None, b));
+        assert_eq!(
+            httpfile_post(&parse(&["-s", "h", "-m", "/n/h", "u"])),
+            postmount::Post::new(Some("h"), Some("/n/h"), b)
+        );
+        let r = postmount::MREPL;
+        assert_eq!(webfs_post(&parse(&[])), postmount::Post::new(None, Some("/mnt/web"), r));
+        assert_eq!(
+            webfs_post(&parse(&["-s", "web", "-m", "/n/web"])),
+            postmount::Post::new(Some("web"), Some("/n/web"), r)
+        );
     }
 
     #[test]

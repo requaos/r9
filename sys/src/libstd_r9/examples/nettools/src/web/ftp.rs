@@ -476,26 +476,45 @@ impl Handler for FtpFs {
     }
 }
 
-/// `ftpfs [-a addr]`: serve the FTP-backed 9P tree (stdio without `-a`).
+/// ftpfs.c's mount: `/n/ftp` unless `-m`, `MREPL|MCREATE`, never posted.
+pub fn ftpfs_post(a: &Args) -> r9_9p::postmount::Post {
+    let mtpt = a.value('m').unwrap_or("/n/ftp");
+    r9_9p::postmount::Post::new(None, Some(mtpt), r9_9p::postmount::MREPL | r9_9p::postmount::MCREATE)
+}
+
+/// `ftpfs [-/dqnt] [-a password] [-e ext] [-k keyspec] [-m mtpt] [-o os]
+/// [-r root] system`: system's FTP tree served on a pipe and mounted
+/// `MREPL|MCREATE` on `/n/ftp` (ftpfs.c).  The login is anonymous, with
+/// `-a`'s password; r9 has no factotum login here.
 pub fn cmd_ftpfs(args: &[String], stderr: &mut dyn Write) -> i32 {
-    let _a = match Args::parse(args, "a") {
+    let (child, args) = r9_9p::postmount::split_child(args);
+    let a = match Args::parse(args, "aekmor") {
         Ok(a) => a,
         Err(e) => {
             let _ = writeln!(stderr, "ftpfs: {e}");
             return 2;
         }
     };
+    let Some(system) = a.operand(0).filter(|_| a.operands.len() == 1) else {
+        let _ = writeln!(
+            stderr,
+            "usage: ftpfs [-/dqnt] [-a passwd] [-m mountpoint] [-e ext] [-k keyspec] [-o os] [-r remroot] system"
+        );
+        return 2;
+    };
+    let root = a.value('r').unwrap_or("").trim_start_matches('/');
+    let password = a.value('a').unwrap_or("");
     let mut fs = FtpFs::default();
-    let mut stdin = std::io::stdin().lock();
-    let mut stdout = std::io::stdout().lock();
-    let mut io = crate::web::fs::stdio_duplex(&mut stdin, &mut stdout);
-    match r9_9p::serve(&mut io, &mut fs) {
-        Ok(()) => 0,
-        Err(e) => {
-            let _ = writeln!(stderr, "ftpfs: {e}");
-            1
-        }
+    if let Err(e) = fs.set_url(&format!("ftp://anonymous:{password}@{system}/{root}")) {
+        let _ = writeln!(stderr, "{e}");
+        return 2;
     }
+    if let Some(child) = child {
+        let served = r9_9p::postmount::serve_child(&child, |conn| r9_9p::serve(conn, &mut fs));
+        return crate::web::fs::finish("ftpfs", served, stderr);
+    }
+    let started = r9_9p::postmount::start_tool(&ftpfs_post(&a), "ftpfs", crate::canonical, args);
+    crate::web::fs::finish("ftpfs", started, stderr)
 }
 
 // ---- TFTP ----------------------------------------------------------------
