@@ -13,9 +13,11 @@
         wh:up wh:down    one wheel detent (press + release)
         sl:MS            sleep
         A+B+...          send A, B, ... in one input-send-event (one host instant)
-  qmp.py traces QMP W H CX CY OUT.json  run the §5 trace table around (CX, CY)
+  qmp.py traces QMP W H CX CY OUT.json HX HY  run the §5 trace table around (CX, CY);
+                                        the hover trace wheels at (HX, HY)
   qmp.py serial-pump SOCK LOG FIFO      copy serial output to LOG, FIFO bytes to serial
   qmp.py decode-mouse BLOCK TRACES.json OUT   decode a dumped mousetrace log per trace
+  qmp.py diff A.png B.png X0 Y0 X1 Y1   count differing pixels outside one rectangle
 """
 
 import json
@@ -23,8 +25,10 @@ import os
 import re
 import select
 import socket
+import struct
 import sys
 import time
+import zlib
 
 ABS_MAX = 0x7FFF
 
@@ -156,15 +160,18 @@ TRACES = [
     ("wheel-up", "wh:up", "16,0", "one detent, invert=true"),
     ("wheel-down", "wh:down", "8,0", "one detent, invert=true"),
     ("wheel-left-held", "bd:left sl:80 wh:up sl:60 bu:left", "1,17,1,0", "wheel while B1 held, invert=true"),
+    ("hover-unfocused-wheel", "HOVER sl:150 wh:up sl:150 wh:down sl:150 BACK", "16,0,8,0",
+     "pointer over the unfocused shell; followsPointer=false keeps the wheel on the focused reader"),
 ]
 
 
-def run_traces(qmp, width, height, cx, cy, out):
+def run_traces(qmp, width, height, cx, cy, out, hover):
     table = []
+    names = {"MOVE": f"mv:{cx + 12},{cy + 9}", "HOVER": f"mv:{hover[0]},{hover[1]}", "BACK": f"mv:{cx},{cy}"}
     for index, (name, steps, expect, note) in enumerate(TRACES):
         marker = (cx - 60 + index * 3, cy - 40)
         run_steps(qmp, width, height, [f"mv:{marker[0]},{marker[1]}", "sl:150", f"mv:{cx},{cy}", "sl:150"])
-        expanded = [f"mv:{cx + 12},{cy + 9}" if s == "MOVE" else s for s in steps.split()]
+        expanded = [names.get(s, s) for s in steps.split()]
         run_steps(qmp, width, height, expanded)
         time.sleep(0.4)
         table.append({"name": name, "marker": marker, "steps": steps, "expect": expect, "note": note})
@@ -222,6 +229,60 @@ def decode_mouse(block_path, traces_path, out_path):
         handle.write("\n".join(lines) + "\n")
         for record in records:
             handle.write("%s %d %d %d %d\n" % record)
+
+
+def png_rows(path):
+    """(width, height, rows of RGB bytes) of a screendump PNG (8-bit RGB/RGBA)."""
+    data = open(path, "rb").read()
+    pos, idat = 8, b""
+    while pos < len(data):
+        (length,) = struct.unpack(">I", data[pos:pos + 4])
+        kind, body = data[pos + 4:pos + 8], data[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if kind == b"IHDR":
+            width, height, depth, color = struct.unpack(">IIBB", body[:10])
+            if depth != 8 or color not in (2, 6):
+                raise SystemExit(f"qmp: {path}: unsupported PNG depth/color {depth}/{color}")
+        elif kind == b"IDAT":
+            idat += body
+    raw, bpp = zlib.decompress(idat), {2: 3, 6: 4}[color]
+    stride, rows, prev, at = width * bpp, [], bytearray(width * bpp), 0
+    for _ in range(height):
+        kind, line = raw[at], bytearray(raw[at + 1:at + 1 + stride])
+        at += 1 + stride
+        for i in range(stride):
+            a = line[i - bpp] if i >= bpp else 0
+            b = prev[i]
+            c = prev[i - bpp] if i >= bpp else 0
+            if kind == 1:
+                line[i] = (line[i] + a) & 255
+            elif kind == 2:
+                line[i] = (line[i] + b) & 255
+            elif kind == 3:
+                line[i] = (line[i] + (a + b) // 2) & 255
+            elif kind == 4:
+                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        rows.append(bytes(line[j] for j in range(stride) if bpp == 3 or j % 4 != 3))
+        prev = line
+    return width, height, rows
+
+
+def png_diff(a_path, b_path, exclude):
+    """Pixels that differ between two screendumps outside the exclude rectangle."""
+    wa, ha, ra = png_rows(a_path)
+    wb, hb, rb = png_rows(b_path)
+    if (wa, ha) != (wb, hb):
+        return f"size-differs {wa}x{ha} {wb}x{hb}"
+    x0, y0, x1, y1 = exclude
+    count = 0
+    for y in range(ha):
+        for x in range(wa):
+            if x0 <= x < x1 and y0 <= y < y1:
+                continue
+            if ra[y][x * 3:x * 3 + 3] != rb[y][x * 3:x * 3 + 3]:
+                count += 1
+    return f"{count}"
 
 
 def serial_pump(sock_path, log_path, fifo_path):
@@ -292,6 +353,9 @@ def main(argv):
     if command == "serial-pump":
         serial_pump(target, argv[3], argv[4])
         return
+    if command == "diff":
+        print(png_diff(target, argv[3], tuple(int(v) for v in argv[4:8])))
+        return
     if command == "decode-mouse":
         decode_mouse(target, argv[3], argv[4])
         return
@@ -313,7 +377,8 @@ def main(argv):
     elif command == "input":
         run_steps(qmp, int(argv[3]), int(argv[4]), argv[5:])
     elif command == "traces":
-        run_traces(qmp, int(argv[3]), int(argv[4]), int(argv[5]), int(argv[6]), argv[7])
+        run_traces(qmp, int(argv[3]), int(argv[4]), int(argv[5]), int(argv[6]), argv[7],
+                   (int(argv[8]), int(argv[9])))
     else:
         raise SystemExit(f"qmp: unknown command {command!r}")
 

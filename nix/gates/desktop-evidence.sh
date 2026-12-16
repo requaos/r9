@@ -5,6 +5,10 @@
 # over the serial console and injects input over QMP. It records what it sees
 # and never declares a gate pass. Not part of any default gate.
 #
+# Generations are rio-side only: r9ev copies host-encoded desktop.cfg cases
+# (evidence/cfgenc) into /cfg/r9/generations and writes `current` from rc,
+# because guest r9-rebuild is blocked by the kernel's missing wstat.
+#
 # Env contract (everything boot-r9-desktop.sh accepts still applies):
 #   R9_KERNEL_PKG          kernel-virt-desktop-release store path (default:
 #                          resolved with `nix build` when unset).
@@ -23,9 +27,6 @@
 #   R9_EVIDENCE_TIMEOUT    whole-run watchdog seconds per boot (default 1800).
 #   R9_EVIDENCE_CMD_TIMEOUT  seconds per guest command (default 90).
 #   R9_EVIDENCE_FOLLOW_WAIT  seconds for rio to follow `current` (default 4).
-#   R9_EVIDENCE_RAW_FALLBACK=1  if switching to the example fails or yields the
-#                          classic digest, hand-stage the contract fixture as gen-9000
-#                          (labelled raw-staged in meta.txt, never rebuild evidence).
 #   R9_EVIDENCE_SERIAL_EOL cr (default) | lf — line end typed after serial commands.
 #   R9_CPU_HOST_PORT / R9_R9CPU_HOST_PORT  default 1664 / 17119 (distinct from
 #                          the stock venue's 1564 / 17019).
@@ -119,6 +120,10 @@ export R9_KERNEL_PKG
 
 python3 -I "$R9_ROOT/xtask/fixtures/desktop/evidence/gen.py" --check \
 	|| err "evidence fixtures are stale; run python3 -I xtask/fixtures/desktop/evidence/gen.py and commit"
+CFGENC="$R9_ROOT/xtask/fixtures/desktop/evidence/cfgenc/Cargo.toml"
+cargo run -q --manifest-path "$CFGENC" -- --check \
+	|| err "evidence desktop.cfg cases are stale; run cargo run --manifest-path $CFGENC and commit"
+LABEL="rio-side, pointer written by rc (r9-rebuild blocked by kernel wstat)"
 
 # --- per-boot plumbing ---------------------------------------------------
 
@@ -194,7 +199,8 @@ meta() { printf '%s=%s\n' "$1" "$2" >>"$RUN/meta.txt"; }
 
 send_line() {
 	kill -0 "$PUMP_PID" 2>/dev/null || { echo "serial pump gone; not sent: $1" >>"$RUN/commands.txt"; return 1; }
-	printf '%s%s' "$1" "$EOL" >"$FIFO"
+	# Ctrl-E then Ctrl-U empties rio's input line first (a paste may have left text).
+	printf '\005\025%s%s' "$1" "$EOL" >"$FIFO"
 }
 
 wait_serial() {
@@ -224,6 +230,13 @@ ev() {
 	tag=$(printf 'e%03d' "$SEQ")
 	local file="$RUN/guest/$tag-$1.txt"
 	send_line "r9ev $tag $*" || true
+	if ! wait_serial "R9EV-BEGIN $tag " 20; then
+		echo "$tag $* status=NO-BEGIN-RETRIED" >>"$RUN/commands.txt"
+		SEQ=$((SEQ + 1))
+		tag=$(printf 'e%03d' "$SEQ")
+		file="$RUN/guest/$tag-$1.txt"
+		send_line "r9ev $tag $*" || true
+	fi
 	if ! wait_serial "R9EV-END $tag " "$CMD_TIMEOUT"; then
 		extract "$tag" "$file" >/dev/null
 		echo "$tag $* status=TIMEOUT" >>"$RUN/commands.txt"
@@ -314,12 +327,49 @@ compare_pids() {
 	fi
 }
 
-# rio's menu (New) then a B3 sweep from (x0,y0) to (x1,y1); the new window is focused.
+# rio's desktop menu opens at its press point: New, Resize, Move, Delete, Hide,
+# Reload, 22 px rows below a 2 px inset. (20,40) is desktop at both resolutions.
+MENU_X=20
+MENU_Y=40
+menu_pick() {
+	local row=$1
+	input "mv:$MENU_X,$MENU_Y" sl:150 bd:right sl:250 "mv:$((MENU_X + 20)),$((MENU_Y + 2 + row * 22 + 11))" \
+		sl:200 bu:right sl:300
+}
+
+# New, then a B3 sweep from (x0,y0) to (x1,y1); the new window is focused.
 new_window() {
-	local px=20 py=$((YRES - 20)) mh=$((5 * 22 + 4))
-	local my=$((py > YRES - mh ? YRES - mh : py))
-	input "mv:$px,$py" sl:150 bd:right sl:250 "mv:$((px + 10)),$((my + 8))" sl:200 bu:right sl:300 \
-		"mv:$1,$2" sl:150 bd:right sl:150 "mv:$3,$4" sl:150 bu:right sl:1500
+	menu_pick 0
+	input "mv:$1,$2" sl:150 bd:right sl:150 "mv:$3,$4" sl:150 bu:right sl:1500
+}
+
+# One desktop pixel away from windows, as `R G B`, recorded beside a shot.
+px_meta() { meta "px_$1" "$(qmp pixel "$2" "$3" 2>/dev/null || echo unknown)"; }
+
+# stage <case> <gen> then point <gen>, wait for rio's 1 s poll, shoot.
+switch_to() {
+	local case=$1 gen=$2
+	ev stage "$case" "$gen"
+	meta "stage_${case}" "$LAST_STATUS $gen ($LABEL)"
+	ev point "$gen"
+	meta "point_${case}" "$LAST_STATUS"
+	sleep "$FOLLOW_WAIT"
+	shot "$3"
+	px_meta "$3" 8 $((YRES - 8))
+}
+
+same_pixels() { [ "$(shot_hash "$1")" = "$(shot_hash "$2")" ] && echo identical || echo differ; }
+
+# Differing pixels between two shots outside the shell's text interior (its
+# transcript grows with every typed command); borders, desktop and the other
+# windows are compared. 0 = identical outside that rectangle.
+shot_file() { ls "$RUN/shots/"[0-9][0-9]-"$1".png 2>/dev/null | tail -1; }
+region_diff() {
+	local a b
+	a=$(shot_file "$1")
+	b=$(shot_file "$2")
+	[ -n "$a" ] && [ -n "$b" ] || { echo missing; return; }
+	python3 -I "$HELPER" diff "$a" "$b" $((SX0 + 5)) $((SY0 + 5)) $((SX1 - 5)) $((SY1 - 5)) 2>/dev/null || echo error
 }
 
 # --- one boot -------------------------------------------------------------
@@ -422,57 +472,69 @@ boot() {
 	extract boot "$RUN/guest/boot-provision.txt" >/dev/null
 	meta provision_status "$(sed -n 's/^R9EV-END boot status=//p' "$RUN/guest/boot-provision.txt")"
 	sleep 6
+	# rio's first window is the startup shell; the classic launch plan then
+	# autolaunches `acme` in a second rc window (default_new_rect, count 1) that
+	# takes focus, so typed commands land there: (64,64)+(3/5 W, 3/5 H).
+	SX0=64
+	SY0=64
+	SX1=$((SX0 + XRES * 3 / 5))
+	SY1=$((SY0 + YRES * 3 / 5))
+	meta shell_window "$SX0 $SY0 $SX1 $SY1 (focused autolaunch rc)"
 	shot classic
+	px_meta classic 8 $((YRES - 8))
+	meta generation_source "$LABEL"
 
 	ev probe
+	cp "$LAST_FILE" "$RUN/probe.txt"
 	meta extended_input "$(sed -n 's/^extended_input=\([a-z]*\).*/\1/p' "$LAST_FILE" | head -1)"
-	meta named_damage "$(sed -n 's/^damage=\([a-z]*\).*/\1/p' "$LAST_FILE" | head -1)"
-	meta gpu_device "$(grep -q '^gpu_device=absent' "$LAST_FILE" && echo absent || echo listed-see-guest-probe)"
+	meta named_damage "$(grep '^damage=' "$LAST_FILE" | tr '\n' ' ')"
+	meta gpu_device "$(grep -q 'gpu_device=unlistable' "$LAST_FILE" && echo 'unlistable(ls #G refused)' || echo listed-see-probe.txt)"
+	ev rebuildprobe
+	meta guest_r9_rebuild "$LAST_STATUS: $(grep -m1 'r9-rebuild:' "$LAST_FILE" || echo no-diagnostic)"
 	record_pids before
 
-	ev build example
-	meta build_example "$LAST_STATUS"
-	local classic_digest example_digest digest_note=differs
-	classic_digest=$(sed -n 's/^Installed gen-[0-9]* .*digest=\([0-9a-f]*\).*/\1/p' "$RUN/guest/boot-provision.txt" | head -1)
-	example_digest=$(sed -n 's/^Staged gen-[0-9]* digest=\([0-9a-f]*\).*/\1/p' "$LAST_FILE" | head -1)
-	if [ -z "$example_digest" ] || [ -z "$classic_digest" ]; then
-		digest_note=unknown
-	elif [ "$example_digest" = "$classic_digest" ]; then
-		digest_note="same(evaluator-dropped-example-options)"
-	fi
-	meta example_digest_vs_classic "$digest_note"
+	# Staging alone (no pointer write) must not change pixels: the `build` analogue.
+	ev stage example gen-0002
+	meta stage_example_only "$LAST_STATUS"
 	sleep "$FOLLOW_WAIT"
-	shot after-build
-	meta build_pixels_vs_classic "$([ "$(shot_hash classic)" = "$(shot_hash after-build)" ] && echo identical || echo differ)"
-	record_pids after-build
+	shot staged-not-current
+	meta staged_vs_classic_pixels_differing_outside_shell_text "$(region_diff classic staged-not-current)"
+	record_pids after-stage
 
-	local staged=rebuild
-	ev switch example
-	meta switch_example "$LAST_STATUS"
-	if [ "${R9_EVIDENCE_RAW_FALLBACK:-0}" = 1 ] \
-		&& { [ "$LAST_STATUS" != ok ] || [ "$digest_note" != differs ]; }; then
-		ev stageraw
-		staged="raw-staged(switch=$LAST_STATUS digest=$digest_note)"
-	fi
-	meta example_generation_source "$staged"
+	ev point gen-0002
+	meta point_example "$LAST_STATUS ($LABEL)"
 	sleep "$FOLLOW_WAIT"
 	shot example
-	meta switch_pixels_vs_classic "$([ "$(shot_hash classic)" = "$(shot_hash example)" ] && echo identical || echo differ)"
+	px_meta example 8 $((YRES - 8))
+	meta switch_vs_classic_pixels_differing_outside_shell_text "$(region_diff classic example)"
 	record_pids after-switch
 	compare_pids before after-switch
+
+	ev point gen-0001
+	meta rollback_point "$LAST_STATUS ($LABEL)"
+	sleep "$FOLLOW_WAIT"
+	shot rollback-classic
+	meta rollback_vs_classic_pixels_differing_outside_shell_text "$(region_diff classic rollback-classic)"
+	record_pids after-rollback
+	compare_pids before after-rollback
+
+	ev point gen-0002
+	sleep "$FOLLOW_WAIT"
+	shot example-again
+	meta example_again_vs_example_pixels_differing_outside_shell_text "$(region_diff example example-again)"
 
 	if [ "$full" = 1 ]; then
 		full_script
 	fi
 
-	record_pids before-rollback
-	ev rollback gen-0001
-	meta rollback_classic "$LAST_STATUS"
+	record_pids before-final-rollback
+	ev point gen-0001
+	meta final_rollback "$LAST_STATUS ($LABEL)"
 	sleep "$FOLLOW_WAIT"
-	shot rollback-classic
-	meta rollback_pixels_vs_classic "$([ "$(shot_hash classic)" = "$(shot_hash rollback-classic)" ] && echo identical || echo differ)"
-	record_pids after-rollback
-	compare_pids before-rollback after-rollback
+	shot final-rollback-classic
+	px_meta final-rollback-classic 8 $((YRES - 8))
+	record_pids after-final-rollback
+	compare_pids before-final-rollback after-final-rollback
 	ev gens
 
 	meta finished_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -487,92 +549,105 @@ boot() {
 	meta outcome recorded
 }
 
-# The 1024x768 run: reader traces, rc gestures, named-client overlap, fallbacks.
+# The 1024x768 run (example active): reader traces, rc gestures, named-client
+# overlap, last-good and asset/font fallbacks, menu Reload.
 full_script() {
 	local w=$XRES h=$YRES
+	local sw=$((SX1 - SX0)) sh=$((SY1 - SY0))
+	# rio's startup window, behind the focused shell: 2/3 W x 3/5 H at a quarter margin.
 	local iw=$((w * 2 / 3)) ih=$((h * 3 / 5))
 	local ix=$(((w - iw) / 4)) iy=$(((h - ih) / 4))
-	[ "$ix" -ge 24 ] || ix=24
-	[ "$iy" -ge 24 ] || iy=24
 	local rx0=$((w * 70 / 100)) ry0=$((h * 55 / 100)) rx1=$((w - 20)) ry1=$((h - 20))
 	local cx=$(((rx0 + rx1) / 2)) cy=$(((ry0 + ry1) / 2))
-	meta initial_window "$ix $iy $((ix + iw)) $((iy + ih))"
+	meta startup_window "$ix $iy $((ix + iw)) $((iy + ih))"
 	meta reader_window "$rx0 $ry0 $rx1 $ry1"
 
-	# Child /dev/mouse reader in its own window (r9ev reader runs mousetrace).
+	# Child /dev/mouse reader in its own (third) window (r9ev reader runs mousetrace).
 	meta reader "mousetrace chunks=1,7,48,49,50,97,13"
 	new_window "$rx0" "$ry0" "$rx1" "$ry1"
 	ev_bg reader
 	sleep 2
 	shot reader-window
-	qmp traces "$w" "$h" "$cx" "$cy" "$RUN/traces.json"
-	# Hover/focus: wheel over the unfocused shell window while the reader is focused.
-	input "mv:$((ix + 60)),$((iy + 60))" sl:200 wh:up sl:200 wh:down sl:300
-	shot wheel-over-unfocused
+	# The last trace wheels over the unfocused shell window (hover vs focus).
+	qmp traces "$w" "$h" "$cx" "$cy" "$RUN/traces.json" "$((SX0 + 60))" "$((SY0 + 60))"
+	shot after-traces
 
-	# Focus the shell window, then rc selection, snarf, paste and menus.
-	input "mv:$((ix + 40)),$((iy + 40))" sl:100 bd:left sl:80 bu:left sl:500
+	# Focus the shell, then rc selection, snarf, paste and menus.
+	input "mv:$((SX0 + 100)),$((SY0 + 100))" sl:100 bd:left sl:80 bu:left sl:500
 	ev snarf
-	local ty=$((iy + 14))
-	input "mv:$((ix + 14)),$ty" sl:100 bd:left sl:100 "mv:$((ix + 180)),$ty" sl:200
+	cp "$LAST_FILE" "$RUN/rc-snarf-before.txt"
+	local ty=$((SY0 + 17))
+	input "mv:$((SX0 + 24)),$ty" sl:100 bd:left sl:100 "mv:$((SX0 + 190)),$ty" sl:200
 	shot rc-b1-select
 	input bd:middle sl:100 bu:middle sl:100 bu:left sl:400
 	shot rc-b1b2-snarf
 	ev snarf
 	cp "$LAST_FILE" "$RUN/rc-snarf-after-cut.txt"
-	input "mv:$((ix + 200)),$((iy + ih - 40))" sl:100 bd:left sl:100 bd:right sl:100 bu:right sl:100 bu:left sl:400
+	input "mv:$((SX0 + 200)),$((SY0 + 150))" sl:100 bd:left sl:100 bd:right sl:100 bu:right sl:100 bu:left sl:400
 	shot rc-b1b3-paste
-	input "mv:$((ix + 120)),$((iy + 120))" sl:100 bd:middle sl:400
+	input "mv:$((SX0 + 140)),$((SY0 + 120))" sl:100 bd:middle sl:400
 	shot rc-b2-menu
-	input "mv:$((ix + iw + 30)),$((iy + 20))" sl:100 bu:middle sl:400
-	input "mv:$((ix + 120)),$((iy + 120))" sl:100 bd:right sl:400
+	input "mv:$((SX1 + 30)),$((SY0 + 20))" sl:100 bu:middle sl:400
+	input "mv:$((SX0 + 140)),$((SY0 + 120))" sl:100 bd:right sl:400
 	shot rc-b3-menu
-	input "mv:$((ix + iw + 30)),$((iy + 20))" sl:100 bu:right sl:400
-	input "mv:$((ix + 40)),$((iy + 40))" sl:100 bd:left sl:80 bu:left sl:500
+	input "mv:$((SX1 + 30)),$((SY0 + 20))" sl:100 bu:right sl:400
+	input "mv:$((SX0 + 100)),$((SY0 + 100))" sl:100 bd:left sl:80 bu:left sl:500
 
 	ev dumpreader
 	cp "$LAST_FILE" "$RUN/mouse-reader.txt"
 	python3 -I "$HELPER" decode-mouse "$RUN/mouse-reader.txt" "$RUN/traces.json" "$RUN/mouse-traces.txt" \
 		|| echo "decode failed" >"$RUN/mouse-traces.txt"
 
-	# A continuously updating named client, then move and resize the shell across it.
-	local kx0=$((w * 72 / 100)) ky0=30 kx1=$((w - 20)) ky1=$((h * 45 / 100))
-	new_window "$kx0" "$ky0" "$kx1" "$ky1"
+	# A continuously updating client in the startup window (its visible right strip
+	# focuses and raises it), then move and resize the shell across it.
+	input "mv:$((SX1 + (ix + iw - SX1) / 2)),$((iy + 100))" sl:100 bd:left sl:80 bu:left sl:600
 	ev_bg clock
 	sleep 3
 	shot named-client
-	local mx=$((ix + iw / 2)) step
-	input "mv:$mx,$((iy + 2))" sl:100 bd:left sl:150
+	input "mv:$((SX0 + 300)),$((SY0 + 6))" sl:100 bd:left sl:80 bu:left sl:600
+	shot shell-raised
+	local mx=$((SX0 + sw / 2)) step
+	input "mv:$mx,$((SY0 + 1))" sl:100 bd:left sl:150
 	for step in 1 2 3; do
-		input "mv:$((mx + step * 60)),$((iy + 2 + step * 10))" sl:400
+		input "mv:$((mx + step * 60)),$((SY0 + 1 + step * 10))" sl:400
 		shot "move-step-$step"
 	done
 	input bu:left sl:600
 	shot moved-over-named
-	local bx=$((ix + 180 + iw)) by=$((iy + 30 + ih))
-	[ "$bx" -lt "$w" ] || bx=$((w - 3))
-	[ "$by" -lt "$h" ] || by=$((h - 3))
-	input "mv:$((bx - 2)),$((by - 2))" sl:100 bd:left sl:150 "mv:$((bx - 120)),$((by - 90))" sl:400 bu:left sl:600
+	local bx=$((SX1 + 180)) by=$((SY1 + 30))
+	[ "$bx" -lt "$w" ] || bx=$((w - 1))
+	[ "$by" -lt "$h" ] || by=$((h - 1))
+	input "mv:$((bx - 1)),$((by - 1))" sl:100 bd:left sl:150 "mv:$((bx - 120)),$((by - 90))" sl:400 bu:left sl:600
 	shot resized-over-named
 	sleep 2
 	shot named-client-later
-	input "mv:$((ix + 300)),$((iy + 60))" sl:100 bd:left sl:80 bu:left sl:500
+	meta named_client_2s_later "$(same_pixels resized-over-named named-client-later) (differ = clock repainting)"
+	SX0=$((SX0 + 180)); SY0=$((SY0 + 30)); SX1=$((bx - 120)); SY1=$((by - 90))
+	meta shell_window_after_move_resize "$SX0 $SY0 $SX1 $SY1"
+	input "mv:$((SX0 + 60)),$((SY0 + 60))" sl:100 bd:left sl:80 bu:left sl:500
 
-	# Last-good on a corrupt staged config, then asset fallbacks, then the file face.
-	ev corrupt
-	meta corrupt_staged "$LAST_STATUS"
-	sleep "$FOLLOW_WAIT"
-	shot corrupt-current
+	# A corrupt pointed generation: rio keeps the example and reports once.
+	local before
+	before=$(grep -a -c 'keeping last good' "$SERIAL_LOG" || true)
+	switch_to corrupt gen-0003 corrupt-current
+	meta corrupt_diagnostics "$(( $(grep -a -c 'keeping last good' "$SERIAL_LOG" || true) - before ))"
+	grep -a 'keeping last good' "$SERIAL_LOG" | tr -d '\r' >"$RUN/corrupt-diagnostics.txt" || true
 	record_pids after-corrupt
-	ev rmasset
-	ev switch volatile
-	meta switch_volatile_missing_assets "$LAST_STATUS"
+
+	# Missing wallpaper: solid #553344 fallback; then the asset appears and menu Reload retries it.
+	switch_to missing-wall gen-0004 missing-wallpaper-solid
+	ev putasset
+	meta putasset "$LAST_STATUS"
 	sleep "$FOLLOW_WAIT"
-	shot missing-assets-fallback
-	ev switch plan9font
-	meta switch_plan9font "$LAST_STATUS"
+	shot asset-present-before-reload
+	menu_pick 5
 	sleep "$FOLLOW_WAIT"
-	shot plan9-font-tga-tile
+	shot after-menu-reload
+	px_meta after-menu-reload 8 $((YRES - 8))
+	meta reload_pixels_vs_before "$(same_pixels asset-present-before-reload after-menu-reload)"
+
+	switch_to plan9font gen-0005 plan9-font-tga-tile
+	switch_to missing-font gen-0006 missing-font-builtin
 	ev probe
 	cp "$LAST_FILE" "$RUN/probe-late.txt"
 }
