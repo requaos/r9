@@ -61,7 +61,9 @@ See BASELINE.md for pre-milestone. Milestone results at 2026-12-15 (branch HEAD 
 | guitools 80/1 | PRE-EXISTING FAILURE (wire.rs::a_vt_frame_reaches_the_draw_transport, baseline) |
 | clippy all affected crates | PASS (rio: only pre-existing `cfg r9` warning) |
 | aarch64 std cross-builds rio, r9-rebuild, mousetrace, acme | PASS |
-| boot-r9-smoke (B1 only, by B1 agent) | PASS; re-run on integrated HEAD pending |
+| boot-r9-smoke (B1 only; integrated d4e0c66a) | PASS / PASS |
+| arm64 quick pass on d4e0c66a (K3+K4): tier-1 HVF, tier-1 TCG, cpu | PASS, PASS, PASS |
+| arm64 net-smoke on d4e0c66a | FAIL (meshscale timeout) → H13, classification pending |
 | boot-r9-desktop / desktop evidence | NOT RUN (pending, serialized after x86 TCG) |
 | x86_64 byte check | DONE: x86_64 kernel bytes change (B1, B2); boot-iso reproducible; no outputHash/owner check needed (CORR-02 rule) |
 | x64 TCG boot-test q35/q35lowmcfg/q35net | PASS |
@@ -98,6 +100,7 @@ Pre-existing (not milestone): kernel wstat missing (K3), fork offset sharing (K4
 | H10 kernel debug serial flood | QUEUED — `wedgedbg:` idle-wedge process dumps (aarch64/src/proc.rs ~:3074, also x86_64/src/proc.rs, port/src/devcons.rs) repeat every ~100 s on an idle desktop, and per-fault `fault: text/rodata/bss page-in` lines (aarch64/src/fault.rs ~:428) print on every demand page-in, flooding the serial console and evidence logs; gate them behind a debug/boot flag or rate-limit (keep the wedge detector's value for gates that rely on it — check nix/gates/*.sh for consumers first); port/src part needs owner approval, arch parts do not | aarch64/src/{proc,fault}.rs, x86_64/src/proc.rs, port/src/devcons.rs |
 | H11 x64 composed gates failing on main | QUEUED — PRE-EXISTING (identical at 9fe5bde4+1c0334ce and HEAD): smoke cpu leg times out at cpu-keyfs-ok and auth at keysread (both an hmntgen /mnt pipe wedge), net-smoke dhcp recv timeout, tier1 T1-FAIL nm + fpprobe. First separate venue (Docker Desktop/Rosetta/TCG) from userland by running on a native amd64 Linux host or CI; then root-cause DHCP, nm, fpprobe (hmntgen wedge is H12) | logs: scratchpad x64base-out/, x64fix/ |
 | H12 hmntgen /mnt pipe wedge | QUEUED — PRE-EXISTING on main: under x64 composed gates `/bin/hmntgen /mnt` (pid 19, child 20 in smoke cpu leg; pids 13/14 under auth-sweep.rc) blocks on a pipe and wedges cpurc/auth (smoke cpu-keyfs-ok and auth keysread timeouts). Reproduce on arm64 too; compare hmntgen (coreutils mntgen) with Harvey sys/src/cmd/mntgen.c (9P server on a pipe/srv, mount semantics) per H1's acme-class checklist; re-test after K3 (wstat) and K4 (shared offsets) since pipe/offset semantics changed; inspect wedgedbg dumps for the blocked syscall; fix userland or propose kernel change (port/src needs approval) | logs: scratchpad x64base-out/gate-smoke-smp1.log, gate-auth.log |
+| H13 arm64 net-smoke meshscale timeout | QUEUED (classification pending) — `nix run .#boot-r9-net-smoke` on integrated HEAD d4e0c66a (with K3+K4) TIMEOUT at stage `meshscale`; guest idle with rc -i waiting on cons (capture target/gates/smoke-r9-net/smoke-r9-net.log). Control run at 680a6162 (pre-K3/K4) in progress: if it passes, this is a K3/K4 REGRESSION and must be fixed before milestone closure (not tail-end); if it fails identically, bisect earlier (base 9fe5bde4) and root-cause the meshscale stage | target/gates/smoke-r9-net/, scratchpad netbase.log |
 
 ## Draw wire-format deviations (found 2026-12-16)
 - Step 1 userspace fixes approved 2026-12-16 and in progress (opaque mask, op enum, oracle framing, compressed image/subfont, single ctl fd). Kernel steps 2–4 → H5–H7; `d`/`D` → H3; `b` parse cleanup → H4. Missing C-libdraw opcodes (A S F t i l s x L p P e E) → H8.
