@@ -351,15 +351,14 @@ pub fn cmd_ftpd(args: &[String], stderr: &mut dyn Write) -> i32 {
             return 2;
         }
     };
-    let call = crate::remote::authlive::call_fd().and_then(|rd| rd.try_clone().map(|wr| (rd, wr)).map_err(|e| e.to_string()));
-    let (rd, mut wr) = match call {
+    let (rd, mut wr) = match r9_cmdlib::auth::live::call_pair() {
         Ok(pair) => pair,
         Err(e) => {
             let _ = writeln!(stderr, "ftpd: {e}");
             return 1;
         }
     };
-    let mut id = crate::remote::authlive::LiveIdentity;
+    let mut id = r9_cmdlib::auth::live::LiveIdentity;
     let mut login = FtpLogin::new(opts, FactotumRpc::open, &mut id);
     serve_ftp(&mut BufReader::new(rd), &mut wr, &mut login);
     0

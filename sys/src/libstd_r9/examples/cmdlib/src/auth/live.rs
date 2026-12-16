@@ -1,6 +1,8 @@
 //! The live [`Identity`]: `#¤/capuse`, `/srv/factotum`, newns and `#c/user`.
 
-use r9_cmdlib::auth::{self, Identity};
+#![allow(unexpected_cfgs)]
+
+use super::{Identity, write_capuse, write_none};
 
 /// The call listen hands a service on fd 0, unbuffered, so nothing past
 /// the authentication bytes is read ahead of a child.
@@ -9,12 +11,19 @@ pub fn call_fd() -> Result<std::fs::File, String> {
     std::fs::OpenOptions::new().read(true).write(true).open(path).map_err(|e| format!("opening {path}: {e}"))
 }
 
+/// The call as a reader and a writer.
+pub fn call_pair() -> Result<(std::fs::File, std::fs::File), String> {
+    let rd = call_fd()?;
+    let wr = rd.try_clone().map_err(|e| e.to_string())?;
+    Ok((rd, wr))
+}
+
 /// The running process.
 pub struct LiveIdentity;
 
 impl Identity for LiveIdentity {
     fn capuse(&mut self, cap: &str) -> Result<(), String> {
-        auth::write_capuse(cap)
+        write_capuse(cap)
     }
 
     fn mount_factotum(&mut self) {
@@ -41,6 +50,6 @@ impl Identity for LiveIdentity {
     }
 
     fn become_none(&mut self) -> Result<(), String> {
-        auth::write_none()
+        write_none()
     }
 }

@@ -311,6 +311,9 @@ pub fn write_none() -> Result<(), String> {
     f.write_all(b"none").map_err(|e| format!("becomenone: {e}"))
 }
 
+#[cfg(feature = "live")]
+pub mod live;
+
 /// Test doubles: a scripted factotum and a recording identity.
 pub mod mock {
     use super::*;

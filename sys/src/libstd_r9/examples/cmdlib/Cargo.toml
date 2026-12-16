@@ -10,3 +10,10 @@ publish = false
 # depend on this one by path, and `cargo xtask test`'s test-user leg runs
 # its host unit tests (`cargo test --manifest-path` here).
 [workspace]
+
+[dependencies]
+init = { path = "../init", optional = true }
+
+# `live`: the running process's Identity (newns needs init's parser).
+[features]
+live = ["dep:init"]

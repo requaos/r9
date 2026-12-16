@@ -7,7 +7,7 @@ use std::net::TcpStream;
 use r9_cmdlib::auth::{AuthRpc, FactotumRpc, Identity, auth_chuid, fauth_proxy};
 
 use crate::cli::Args;
-use crate::remote::authlive::{LiveIdentity, call_fd};
+use r9_cmdlib::auth::live::{LiveIdentity, call_pair};
 use crate::remote::ninep::Client;
 
 /// ndb/common's rexexec port (17007 is exportfs).
@@ -201,8 +201,7 @@ pub fn cmd_rexexec(args: &[String], stderr: &mut dyn Write) -> i32 {
         let _ = writeln!(stderr, "rexexec: {e}");
         return 2;
     }
-    let call = call_fd().and_then(|rd| rd.try_clone().map(|wr| (rd, wr)).map_err(|e| e.to_string()));
-    let (mut rd, mut wr) = match call {
+    let (mut rd, mut wr) = match call_pair() {
         Ok(pair) => pair,
         Err(e) => {
             let _ = writeln!(stderr, "rexexec: {e}");

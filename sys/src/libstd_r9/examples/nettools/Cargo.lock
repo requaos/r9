@@ -580,7 +580,6 @@ dependencies = [
  "crypto",
  "etherparse",
  "httparse",
- "init",
  "r9-9p",
  "r9-cmdlib",
  "rustls",
@@ -746,6 +745,9 @@ version = "0.1.0"
 [[package]]
 name = "r9-cmdlib"
 version = "0.1.0"
+dependencies = [
+ "init",
+]
 
 [[package]]
 name = "rand_core"

@@ -2,7 +2,6 @@
 //! and the encrypted tunnels.
 
 pub mod aan;
-pub mod authlive;
 pub mod con;
 pub mod dialtools;
 pub mod exec;

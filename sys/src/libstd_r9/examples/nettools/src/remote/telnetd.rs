@@ -12,7 +12,7 @@ use r9_cmdlib::auth::{AuthRpc, FactotumRpc, Identity, auth_challenge, auth_chuid
 use r9_cmdlib::quote;
 
 use crate::cli::Args;
-use crate::remote::authlive::{LiveIdentity, call_fd};
+use r9_cmdlib::auth::live::{LiveIdentity, call_pair};
 use crate::remote::rlogin::Start;
 use crate::remote::telnet::{Codec, DO, Event, OPT_ECHO, WILL, command};
 
@@ -275,12 +275,6 @@ fn serve(opts: &Opts, rd: std::fs::File, mut wr: std::fs::File, stderr: &mut dyn
             1
         }
     }
-}
-
-fn call_pair() -> Result<(std::fs::File, std::fs::File), String> {
-    let rd = call_fd()?;
-    let wr = rd.try_clone().map_err(|e| e.to_string())?;
-    Ok((rd, wr))
 }
 
 /// `telnetd [-adnpN] [-u user] [netdir]`.
