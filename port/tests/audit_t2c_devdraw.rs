@@ -97,10 +97,10 @@ fn origin_and_draw_packets_handle_extreme_coordinates_without_overflow() {
     origin[9..13].copy_from_slice(&0i32.to_le_bytes());
     assert!(dev.write(&mut data, &origin, 0).is_err(), "origin overflow must be rejected");
 
-    // 'D' draw with r.min.x = i32::MIN and p0.x = i32::MAX, p1.x = i32::MAX:
+    // 'd' draw with r.min.x = i32::MIN and p0.x = i32::MAX, p1.x = i32::MAX:
     // area intersects screen to (0,0,2,2), where (x - r.min.x) and p0.x + delta overflow i32.
     let mut draw = [0u8; 45];
-    draw[0] = b'D';
+    draw[0] = b'd';
     draw[1..5].copy_from_slice(&0u32.to_le_bytes()); // dst = screen
     draw[5..9].copy_from_slice(&1u32.to_le_bytes()); // src = 1
     draw[9..13].copy_from_slice(&2u32.to_le_bytes()); // mask = 2
