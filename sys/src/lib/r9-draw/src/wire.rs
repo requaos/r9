@@ -238,6 +238,8 @@ pub fn encode_ctl(ctl: &DrawCtl) -> Result<[u8; CTL_LEN], WireError> {
 }
 
 /// Encode `'b'` (51 bytes): `id[4] screenid[4] refresh[1] chan[4] repl[1] R[16] clipR[16] color[4]`.
+/// devdraw reads only the low 16 bits of `screenid` (`BGSHORT`, devdraw.c 1474), so ids
+/// above `u16::MAX` alias; libdraw's screen ids count up from 1.
 pub fn encode_alloc(
     id: u32,
     screen_id: u32,
@@ -488,6 +490,7 @@ pub enum Refresh {
 }
 
 /// Encode a window `'b'` (51 bytes) on screen `screen_id` (libdraw `_allocwindow`).
+/// As for [`encode_alloc`], only the low 16 bits of `screen_id` reach devdraw.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_alloc_window(
     id: u32,
