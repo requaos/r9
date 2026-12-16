@@ -85,6 +85,7 @@ Pre-existing (not milestone): kernel wstat missing (K3), fork offset sharing (K4
 | WP | Status | Ref |
 |---|---|---|
 | H1 userland vs Harvey C review | QUEUED — run after milestone closure work; checklist of 230 staged programs, 170 with a Harvey/9front counterpart to review (batch by crate, file servers/namespace tools first); findings become separate fix WPs | USERLAND-HARVEY-REVIEW.md |
+| H2 acme text rendering | QUEUED — acme's GPUI view draws placeholder quads; render real text (tags, body, scroll bars, selection) via the shell font stack (r9-draw fontfile/subfont, rio shellfont) or libframe-equivalent, matched against Harvey acme (wind.c, text.c, rows.c, cols.c, look.c, frame use in sys/src/libframe); include event-file handoff of external commands as Harvey does; verify live in rio | sys/src/libstd_r9/examples/acme/src/gpui_view.rs |
 
 ## Draw wire-format deviations (found 2026-12-16)
 - `b` alloc: r9-draw/r9term/test packets used a padded layout (chan@14, 12-byte clip) vs Plan 9/Harvey canonical (chan@10, 16-byte clip). Userspace fix in progress (no approval needed; kernel already accepts canonical).
