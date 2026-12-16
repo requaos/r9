@@ -54,6 +54,12 @@ from = "xtask/fixtures/desktop/evidence/config/example.nix"
 mode = "0644"
 
 [[file]]
+path = "/lib/r9ev/config/example-apply.nix"
+source = "workspace"
+from = "xtask/fixtures/desktop/evidence/config/example-apply.nix"
+mode = "0644"
+
+[[file]]
 path = "/lib/r9ev/config/plan9font.nix"
 source = "workspace"
 from = "xtask/fixtures/desktop/evidence/config/plan9font.nix"
@@ -66,7 +72,7 @@ from = "xtask/fixtures/desktop/evidence/config/volatile.nix"
 mode = "0644"
 
 # Pre-staged desktop.cfg cases, encoded on the host by cfgenc with the real v1
-# codec; r9ev copies each into a generation with one `cat` and flips `current`.
+# codec; the rio-side fallback cases copy one with `cat` and flip `current` from rc.
 
 [[file]]
 path = "/lib/r9ev/cfg/classic.cfg"

@@ -4,10 +4,10 @@
 #   R9EV-BEGIN <tag> <command...> / body / R9EV-END <tag> status=<status>
 # so the host can cut it out of the serial log. Only the evidence image stages it.
 #
-# Generations are staged without r9-rebuild (blocked: the kernel has no wstat,
-# so its rename-into-place fails): one `cat` per desktop.cfg from the host-encoded
-# /lib/r9ev/cfg cases, then one write of `current`. Every body writes straight to
-# the console device, never to a file shared by forked writers.
+# The guest r9-rebuild installs, builds, switches and rolls back generations from
+# /cfg/r9/configuration.nix. Only the rio-side fallback cases (corrupt, missing
+# asset or font) are staged by `cat` of a host-encoded /lib/r9ev/cfg case plus one
+# rc write of `current`. Every body writes straight to the console device.
 cons='#c/cons'
 ev=/tmp/r9ev
 cfg=/cfg/r9
@@ -27,7 +27,7 @@ fn ev_gens {
 	}
 }
 
-# stage <case> <gen-NNNN>: one reader, one writer, no rename.
+# stage <case> <gen-NNNN>: a rio-side case, one reader and one writer, no r9-rebuild.
 fn ev_stage {
 	if(! ~ $#* 2){
 		echo 'usage: stage <case> <gen-NNNN>'
@@ -48,15 +48,69 @@ fn ev_point {
 	cat $cfg/current
 }
 
+# A fresh writable tree gets the classic configuration and `r9-rebuild install`;
+# if install fails the classic case is staged by rc so rio still has a generation.
 fn ev_provision {
 	cu mkdir -p $ev
 	if(! cu test -d $cfg/generations){
 		ramfs -m /cfg
-		cu mkdir -p $cfg/generations
+		cu mkdir -p $cfg
+		ev_useconfig classic
+		r9-rebuild install --yes --config $cfg/configuration.nix --arch aarch64 --root /
+		if(! ~ $status ''){
+			echo 'provision=install-failed; rc-staged classic fallback'
+			ev_stage classic gen-0001
+			ev_point gen-0001
+		}
+		if not echo 'provision=r9-rebuild-install'
 	}
-	ev_stage classic gen-0001
-	ev_point gen-0001
 	ev_gens
+}
+
+# useconfig <name>: the operator's edit of /cfg/r9/configuration.nix.
+fn ev_useconfig {
+	cat $lib/config/$1.nix >$cfg/configuration.nix
+	echo 'configuration.nix='$1
+}
+
+# rebuild <args>: the real guest r9-rebuild against the writable /cfg/r9 tree.
+fn ev_rebuild {
+	r9-rebuild $*
+	st=$status
+	echo 'r9-rebuild status='$"st
+	echo -n 'current='
+	cat $cfg/current || echo missing
+	~ $"st ''
+}
+
+# Plan 9 rename semantics on the ramfs-backed tree: a rename within the directory
+# works; a rename onto an existing name is refused and leaves both files.
+fn ev_mvcheck {
+	d=$cfg/mvcheck
+	cu rm -rf $d
+	cu mkdir -p $d
+	echo one >$d/a
+	echo two >$d/c
+	cu mv $d/a $d/b
+	echo 'mv_a_b status='$status
+	ls $d
+	cu mv $d/b $d/c
+	echo 'mv_b_onto_c status='$status
+	ls $d
+	echo -n 'c='
+	cat $d/c
+	echo -n 'b='
+	cat $d/b || echo missing
+}
+
+# Two forked writers on one redirected fd must share its offset (K4).
+fn ev_offset {
+	{echo aaaa; echo bb} >/tmp/x
+	echo '--- cat /tmp/x'
+	cat /tmp/x
+	echo '--- end'
+	ls -l /tmp/x
+	cu od -c /tmp/x
 }
 
 # The missing-wall case's image, written once by one `cat` (menu Reload retries it).
@@ -64,12 +118,6 @@ fn ev_putasset {
 	cu mkdir -p $cfg/assets
 	cat /lib/wall/test-shore.png >$cfg/assets/late-wall.png
 	ls -l $cfg/assets
-}
-
-# Records why guest r9-rebuild is not used (expected: wstat refused on rename).
-fn ev_rebuildprobe {
-	cat $lib/config/example.nix >$ev/example.nix
-	r9-rebuild build --config $ev/example.nix --arch aarch64 --root /
 }
 
 fn ev_probe {
@@ -125,7 +173,7 @@ if(~ $#* 0 1){
 tag=$1
 cmd=$2
 shift 2
-if(! ~ $cmd provision probe ps gens stage point putasset rebuildprobe cat reader dumpreader snarf clock){
+if(! ~ $cmd provision probe ps gens stage point putasset useconfig rebuild mvcheck offset cat reader dumpreader snarf clock){
 	echo r9ev: unknown command $cmd >[1=2]
 	exit usage
 }
