@@ -1,6 +1,42 @@
-# H23 — growable fd table (proposal, owner approval needed)
+# H23 — growable fd table (proposal)
 
-Status: PROPOSED. `port/src` change, so it is not committed. It ships as
+Status: APPROVED by the owner on 2026-12-16, with the decisions below. The
+diff is updated for decision 1. It is still a `port/src` change kept out of
+the commits, applied from the diff file.
+
+## Owner decisions (2026-12-16)
+
+1. **dup follows Harvey.** `install_at` refuses a target at or past
+   `capacity + DELTAFD` (Harvey growfd `if(fd >= f->nfd+DELTAFD) return -1`).
+   A dup therefore grows the table by one chunk at most. A refused dup
+   leaves the table unchanged and the chan with the caller, and sys_dup
+   closes that chan. The error string on both arches is now Harvey's Ebadfd,
+   `fd out of range or not open`, for every bad newfd (sysdup's
+   `fd<0 || growfd(f, fd)<0` arm). It was `dup: bad new fd`. The two
+   existing negative-newfd tests now expect the new string.
+2. **FD_LIMIT stays 4096 = MAX_SNAP_FDS.**
+3. **No boxed chans.** Slots stay `Option<Chan>`.
+4. **No "exceeds N fds" warning.**
+
+New tests for decision 1:
+- port `dup_grows_one_step_at_most_as_harvey_growfd`: a dup to
+  capacity+DELTAFD-1 grows exactly one chunk. Dups to 3*DELTAFD, 250 and
+  4095 are refused with the table unchanged and the chan returned. An
+  in-range occupied target evicts.
+- arch `a_dup_past_one_step_is_refused_closing_the_chan`, both arches.
+- The limit and copy tests now climb one step per dup.
+
+Re-verified with the updated diff applied (12 files, +794/−218):
+- `cargo xtask test`: 166 suites, 3317 tests, 0 failed.
+- All three clippy legs exit 0, with no new warnings.
+- `cargo xtask std --program srvtest` builds on aarch64 and x86-64.
+
+Risk 1 below is resolved by decision 1. Open questions 1–4 are answered
+above.
+
+Original proposal follows.
+
+Status at proposal time: PROPOSED. `port/src` change, so it is not committed. It ships as
 `H23-kernel.diff` (apply with `git apply` on top of the ds commit
 `feat(ds): roaring first/next_absent and chunked slab for growable tables (H23)`).
 The diff also carries the aarch64, x86_64, std-overlay, port/tests and xtask
@@ -20,7 +56,7 @@ Harvey's Fgrp, built on `ds/`:
 | growfd: `nfd >= 5000` refuses | `FD_LIMIT = MAX_SNAP_FDS = 4096`, so fds run 0..4095 (see "Hard limit") |
 | findfreefd / newfd: lowest free | Roaring `next_absent(0)` on the occupied set (`lowest_free`) |
 | newfd2: two lowest, one lock | `free_pair` plus `fdgrp::install_pair`. Both fds are found and filled in one lock hold, or neither is. |
-| sysdup with growfd | `fdgrp::install_at`. It grows the table to the target fd. |
+| sysdup with growfd | `fdgrp::install_at`. It grows by one chunk at most and refuses a target at or past capacity+DELTAFD with Ebadfd (owner decision 1). |
 | dupfgrp(f): nfd = maxfd+1 rounded up to DELTAFD, copies 0..=maxfd | `fdgrp::copy_of` / `deep_copy`: the copy gets `copy_capacity()` chunks (the ones through maxfd, at least one) and dups only the occupied slots |
 | closefgrp: 0..=maxfd | `drain_all` = `take_all`, which walks up to the highest occupied index |
 
@@ -187,7 +223,8 @@ Host, with the diff applied, on HEAD plus the ds commit:
   - the hard limit with chans handed back, and a refused pair consuming
     nothing
   - a small-limit table
-  - dup onto fd 250 growing to it and evicting an occupant
+  - dup growing one step at most, as Harvey's growfd (refusals leave the
+    table unchanged), and evicting an occupant
   - RFFDG copy sized to maxfd, shrinking after the high fd closes
   - K4 offset shared on a copied high fd
   - 60 pipes = 120 fds, each carrying its own text
