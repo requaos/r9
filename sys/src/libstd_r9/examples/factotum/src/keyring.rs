@@ -103,6 +103,20 @@ impl KeyRing {
         &self.keys
     }
 
+    fn holds_dom(&self, dom: &str, of: impl Fn(ProtoKind) -> bool) -> bool {
+        self.keys.iter().any(|k| of(k.proto) && k.attr.find_val("dom") == Some(dom))
+    }
+
+    /// `dom` names a mesh domain: some `mesh_ca`/`mesh_id`/`mesh_peer`/`mesh_crl` key carries it.
+    pub fn is_mesh_dom(&self, dom: &str) -> bool {
+        self.holds_dom(dom, ProtoKind::is_mesh_key)
+    }
+
+    /// `dom` names a legacy ticket domain: some `p9sk1` key carries it.
+    pub fn is_ticket_dom(&self, dom: &str) -> bool {
+        self.holds_dom(dom, |p| p == ProtoKind::P9Sk1)
+    }
+
     /// `replacekey` (`util.c:786-810`): if an existing key's public attributes
     /// mutually `match_attr` with the new key's public attributes, replace it
     /// in place; otherwise append (or prepend when `before` is true).
@@ -137,6 +151,17 @@ impl KeyRing {
         let before = self.keys.len();
         self.keys.retain(|k| !match_attr(pat, &k.attr, Some(&k.privattr)));
         before - self.keys.len()
+    }
+
+    /// Set (or add) the public attribute `name=val` on key `id`.
+    pub fn set_attr(&mut self, id: KeyId, name: &str, val: &str) {
+        let Some(k) = self.keys.iter_mut().find(|k| k.id == id) else {
+            return;
+        };
+        match k.attr.0.iter_mut().find(|a| a.kind == AttrKind::Nameval && a.name == name) {
+            Some(a) => a.val = val.to_string(),
+            None => k.attr.push(AttrKind::Nameval, name, val),
+        }
     }
 
     /// Record a successful use of `id` (`s->key->successes++`).

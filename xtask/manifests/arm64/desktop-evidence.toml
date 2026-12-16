@@ -22,12 +22,36 @@ source = "workspace"
 from = "xtask/fixtures/root/adm/timezone/local"
 mode = "0644"
 
-# Local first-boot login consumed by fbcons; never an authentication server key.
+# Mesh login (login step 5): fbcons loads the public keys into factotum,
+# which checks the signed directory and CRL and unlocks the user's vault.
+# The domain is a TEST-ONLY, reproducible one (factotum login::tests
+# `desktop_fixtures`); replace it before exposing the machine.
+[[dir]]
+path = "/adm/mesh"
+
 [[file]]
-path = "/adm/desktop.auth"
+path = "/adm/mesh/login.keys"
 source = "workspace"
-from = "xtask/fixtures/desktop/desktop.auth"
-mode = "0600"
+from = "xtask/fixtures/desktop/mesh/login.keys"
+mode = "0644"
+
+[[file]]
+path = "/adm/mesh/users"
+source = "workspace"
+from = "xtask/fixtures/desktop/mesh/users"
+mode = "0644"
+
+[[file]]
+path = "/adm/mesh/users.sig"
+source = "workspace"
+from = "xtask/fixtures/desktop/mesh/users.sig"
+mode = "0644"
+
+[[file]]
+path = "/adm/mesh/revoked.roar"
+source = "workspace"
+from = "xtask/fixtures/desktop/mesh/revoked.roar"
+mode = "0644"
 
 [[dir]]
 path = "/arm64"
@@ -405,6 +429,13 @@ path = "/usr/glenda"
 
 [[dir]]
 path = "/usr/glenda/lib"
+
+# glenda's test-only mesh vault (passphrase `glenda`); fbcons unlocks it.
+[[file]]
+path = "/usr/glenda/lib/mesh.vault"
+source = "workspace"
+from = "xtask/fixtures/desktop/mesh/glenda.vault"
+mode = "0600"
 
 [[file]]
 path = "/usr/glenda/lib/profile"

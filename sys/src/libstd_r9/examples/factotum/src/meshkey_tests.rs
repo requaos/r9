@@ -3,7 +3,7 @@
 use super::*;
 use crate::keyring::KeyRing;
 use crate::rpc::{FsState, LogBuf, ctl_write, read_key_list, rpc_read, rpc_write};
-use crate::vault::{MemVault, VaultSink};
+use crate::vault::{KdfParams, unlock};
 use crate::wire::{TICKETLEN, TICKREQLEN};
 use crypto::cert::{Ed25519Signer, MESH_CERT_VERSION, authority_binding_id};
 use crypto::noise_ik::node_id_from_pubkey;
@@ -13,7 +13,8 @@ const CA_SEED: [u8; 32] = [0x11; 32];
 
 struct VaultEnv {
     rng: u32,
-    vault: Option<MemVault>,
+    files: std::collections::HashMap<String, Vec<u8>>,
+    writable: bool,
 }
 
 impl Env for VaultEnv {
@@ -35,8 +36,18 @@ impl Env for VaultEnv {
     ) -> Result<[u8; 2 * TICKETLEN], String> {
         Err("no auth server".into())
     }
-    fn vault(&mut self) -> Option<&mut dyn VaultSink> {
-        self.vault.as_mut().map(|v| v as &mut dyn VaultSink)
+    fn read_file(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        self.files.get(path).cloned().ok_or_else(|| format!("{path}: not found"))
+    }
+    fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
+        if !self.writable {
+            return Err("file writes are not available in this environment".into());
+        }
+        self.files.insert(path.to_string(), data.to_vec());
+        Ok(())
+    }
+    fn vault_kdf(&self) -> KdfParams {
+        KdfParams { m_kib: 64, t: 1, p: 1 }
     }
 }
 
@@ -50,10 +61,10 @@ struct Core {
 }
 
 impl Core {
-    fn new(vault: bool) -> Core {
+    fn new(writable: bool) -> Core {
         let mut core = Core {
             ring: KeyRing::new(),
-            env: VaultEnv { rng: 0x2468_ace1, vault: vault.then(MemVault::default) },
+            env: VaultEnv { rng: 0x2468_ace1, files: Default::default(), writable },
             debug: false,
             seq: 0,
             log: LogBuf::new(),
@@ -73,6 +84,7 @@ impl Core {
             owner: "glenda",
             askforkeys: false,
             sflag: false,
+            legacy: false,
             debug: &mut self.debug,
             seqnum: &mut self.seq,
             log: &mut self.log,
@@ -271,28 +283,39 @@ fn install_verifies_a_delegated_issuer() {
 }
 
 #[test]
-fn seal_hands_the_identity_to_the_vault_and_only_there() {
+fn seal_writes_a_vault_unlock_reopens_and_the_psk_is_required() {
     let mut bare = Core::new(false);
     bare.ctl(&format!("key proto=mesh_id dom={DOM} !priv?")).expect("keygen");
     let cert = user_cert(bare.pending_pub(), 9);
     bare.ctl(&install_line(&cert)).expect("install");
-    let err = bare.ctl(&format!("seal dom={DOM} vault=/usr/alice/lib/mesh.vault")).unwrap_err();
-    assert!(err.contains("no vault backend"), "{err}");
+    bare.ctl(&format!("key proto=mesh_peer dom={DOM} !psk={}", hex(&[0x41; 32]))).unwrap();
+    let err = bare.ctl(&format!("seal dom={DOM} vault=/v !passphrase=pw")).unwrap_err();
+    assert!(err.contains("file writes are not available"), "{err}");
 
     let mut core = Core::new(true);
-    let err = core.ctl(&format!("seal dom={DOM} vault=/v")).unwrap_err();
+    let err = core.ctl(&format!("seal dom={DOM} vault=/v !passphrase=pw")).unwrap_err();
     assert!(err.contains("no certified mesh_id"), "{err}");
     core.ctl(&format!("key proto=mesh_id dom={DOM} !priv?")).expect("keygen");
     let node = leaf(core.pending_pub(), 10, CertFlags::NODE, DOM, CA_SEED, 1);
     core.ctl(&install_line(&node)).expect("install");
-    core.ctl(&format!("seal dom={DOM} vault=/adm/keys/node.vault")).expect("seal");
-    let secret = hex32(Some(&core.secrets()[0])).unwrap();
-    let vault = core.env.vault.as_ref().unwrap();
-    assert_eq!(vault.records.len(), 1);
-    let rec = &vault.records[0];
-    assert_eq!(rec.private, secret);
-    assert_eq!(rec.cert, node.to_bytes());
-    assert_eq!(rec.kind, VaultKind::Node);
-    assert_eq!((rec.ca_kid, rec.epoch), (Some(1), 2));
-    assert!(!format!("{rec:?}").contains(&hex(&secret)));
+    let seal = format!("seal dom={DOM} vault=/adm/keys/node.vault !passphrase=machine");
+    let err = core.ctl(&seal).unwrap_err();
+    assert!(err.contains("no domain PSK"), "a vault never lacks the PSK: {err}");
+    assert!(core.env.files.is_empty());
+    core.ctl(&format!("key proto=mesh_peer dom={DOM} !psk={}", hex(&[0x41; 32]))).unwrap();
+    core.ctl(&seal).expect("seal");
+    let raw = core.env.files.get("/adm/keys/node.vault").unwrap().clone();
+    let secret = core.secrets()[0].clone();
+    assert!(!raw.windows(secret.len()).any(|w| w == secret.as_bytes()), "sealed, not plain");
+    assert!(!raw.windows(32).any(|w| w == [0x41; 32]));
+
+    let mut fresh = Core::new(true);
+    fresh.env.files.insert("/adm/keys/node.vault".into(), raw);
+    let report =
+        unlock(&mut fresh.ctx(), "/adm/keys/node.vault", b"machine", None).expect("unlock");
+    assert_eq!(report.keys, 3, "mesh_ca, mesh_id and the PSK");
+    assert_eq!(fresh.secrets(), vec![secret]);
+    assert!(fresh.listing().contains(&hex(&node.to_bytes())));
+    assert!(fresh.listing().contains("proto=mesh_peer"));
+    assert!(unlock(&mut fresh.ctx(), "/adm/keys/node.vault", b"wrong", None).is_err());
 }

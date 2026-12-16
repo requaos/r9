@@ -16,8 +16,9 @@
 //!   bundle carried one) and its `mesh_crl`.  The completed key replaces
 //!   every other `mesh_id` of the domain.  Installing the same certificate
 //!   again is a no-op.
-//! * `seal dom=<d> vault=<path>` — hands the certified key, its certificate
-//!   and the trust anchor to the environment's [`crate::vault::VaultSink`].
+//! * `seal dom=<d> vault=<path> !passphrase=<p>` — writes the certified key,
+//!   its trust anchor, the domain PSK and the CRL key as an `R9VAULT` vault
+//!   (login step 4's format) that `unlock` opens.
 
 use crypto::cert::{
     CertFlags, DalekEd25519, InlineAuthorityDir, MESH_CERT_LEN, MeshCert, hash_auth_domain,
@@ -30,7 +31,6 @@ use crate::keyring::{Key, zeroize_bytes, zeroize_string};
 use crate::proto::ProtoKind;
 use crate::proto::noise_ik::{find_key, hex32, load_crl, unhex};
 use crate::rpc::CoreCtx;
-use crate::vault::{VaultKind, VaultRecord};
 
 /// The role a pending key carries until its certificate arrives.
 pub const PENDING_ROLE: &str = "enroll";
@@ -270,34 +270,72 @@ fn install<E: Env>(ctx: &mut CoreCtx<'_, E>, mut pubattr: AttrList) -> Result<()
     Ok(())
 }
 
-/// ctl `seal dom=<d> vault=<path>`.
+fn key_line(key: &Key) -> String {
+    let mut line = format!("key {}", key.attr.fmt_attrs());
+    if !key.privattr.is_empty() {
+        line.push(' ');
+        line.push_str(&key.privattr.fmt_attrs());
+    }
+    line.push('\n');
+    line
+}
+
+/// ctl `seal dom=<d> vault=<path> !passphrase=<p>`: write the domain's
+/// certified `mesh_id`, its `mesh_ca`, every `mesh_peer` (the domain PSK
+/// among them) and its `mesh_crl` as a [`crate::vault`] `R9VAULT` file that
+/// ctl `unlock` and `factotum -v` open.  A domain without a PSK
+/// (`mesh_peer` with `!psk` and no `node=`) is refused: a vault must carry
+/// it (owner decision, 2026-12-16).
 pub fn ctl_seal<E: Env>(ctx: &mut CoreCtx<'_, E>, rest: &str) -> Result<(), String> {
-    let args = AttrList::parse(rest);
+    let mut args = AttrList::parse(rest);
+    let result = seal_with(ctx, &args);
+    for a in args.0.iter_mut() {
+        zeroize_string(&mut a.val);
+    }
+    result
+}
+
+fn seal_with<E: Env>(ctx: &mut CoreCtx<'_, E>, args: &AttrList) -> Result<(), String> {
     let dom = args.find_val("dom").ok_or("seal: dom not specified")?.to_string();
     let path = args.find_val("vault").ok_or("seal: vault not specified")?.to_string();
-    let key = mesh_ids(ctx, &dom)
+    let pass = args.find_val("!passphrase").ok_or("seal: no !passphrase=")?;
+    if pass.is_empty() {
+        return Err("seal: the passphrase is empty".into());
+    }
+    let id = mesh_ids(ctx, &dom)
         .find(|k| !is_pending(k) && k.attr.find("cert").is_some())
         .cloned()
         .ok_or_else(|| format!("seal: dom {dom} has no certified mesh_id"))?;
-    let cert = parse_cert(key.attr.find_val("cert").unwrap_or(""), "seal: cert")?;
-    let ca = anchor(ctx, &dom).map_err(|e| format!("seal: {e}"))?;
-    let mut priv_hex = key.privattr.find_val("!priv").unwrap_or("").to_string();
-    let private = hex32(Some(&priv_hex));
-    zeroize_string(&mut priv_hex);
-    let private = private.ok_or("seal: the key has no valid !priv")?;
-    let record = VaultRecord {
-        path,
-        dom,
-        role: key.attr.find_val("role").map(str::to_string),
-        private,
-        cert: cert.to_bytes(),
-        ca_kid: ca.kid,
-        ca_pub: ca.pubkey,
-        epoch: ca.epoch,
-        kind: VaultKind::of(&cert),
+    let of_dom = |p: ProtoKind| -> Vec<Key> {
+        ctx.ring
+            .keys()
+            .iter()
+            .filter(|k| k.proto == p && k.attr.find_val("dom") == Some(dom.as_str()))
+            .cloned()
+            .collect()
     };
-    let sink = ctx.env.vault().ok_or("seal: this factotum has no vault backend")?;
-    sink.store(&record).map_err(|e| format!("seal: {e}"))
+    let ca = of_dom(ProtoKind::MeshCa);
+    if ca.is_empty() {
+        return Err(format!("seal: no mesh_ca key for dom {dom}"));
+    }
+    let peers = of_dom(ProtoKind::MeshPeer);
+    if !peers.iter().any(|k| k.attr.find("node").is_none() && k.privattr.find("!psk").is_some()) {
+        return Err(format!("seal: dom {dom} has no domain PSK (mesh_peer !psk); not sealing"));
+    }
+    let crls = of_dom(ProtoKind::MeshCrl);
+    let mut text = String::new();
+    for key in ca.iter().chain(std::iter::once(&id)).chain(&peers).chain(&crls) {
+        text.push_str(&key_line(key));
+    }
+    let mut salt = [0u8; crate::vault::SALT_LEN];
+    let mut nonce = [0u8; crate::vault::NONCE_LEN];
+    ctx.env.fill_random(&mut salt);
+    ctx.env.fill_random(&mut nonce);
+    let kdf = ctx.env.vault_kdf();
+    let sealed = crate::vault::seal(pass.as_bytes(), text.as_bytes(), kdf, salt, nonce);
+    zeroize_string(&mut text);
+    let sealed = sealed.map_err(|e| format!("seal: {e}"))?;
+    ctx.env.write_file(&path, &sealed).map_err(|e| format!("seal: {e}"))
 }
 
 #[cfg(test)]

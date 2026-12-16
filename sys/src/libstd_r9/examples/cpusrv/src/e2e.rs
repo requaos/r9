@@ -73,6 +73,7 @@ macro_rules! ctx {
             owner: "glenda",
             askforkeys: false,
             sflag: false,
+            legacy: false,
             debug: &mut $s.debug,
             seqnum: &mut $s.seq,
             log: &mut $s.log,

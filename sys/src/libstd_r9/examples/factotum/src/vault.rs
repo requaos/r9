@@ -1,88 +1,461 @@
-//! Where factotum seals an enrolled mesh identity (login step 6).
+//! The local key vault: factotum `key` lines (a `mesh_id` `!priv` + `cert`,
+//! optionally its `mesh_ca`/`mesh_crl`/`mesh_users`) sealed under a
+//! passphrase (LOGIN-MESH-DESIGN §5a, §8).
 //!
-//! factotum is the only process that ever holds a `mesh_id` `!priv`, so the
-//! vault write happens here, behind ctl `seal`, never in the tool that asked
-//! for it.  [`VaultSink`] is the seam the passphrase vault (login step 4,
-//! `LOGIN-MESH-DESIGN.md` §5a) plugs into: [`MemVault`] is the host tests'
-//! sink, and an [`crate::env::Env`] without one refuses `seal`.
+//! Layout (integers little-endian):
+//!
+//! ```text
+//! magic "R9VAULT\n"  version 1  kdf 1 (Argon2id v0x13)
+//! m_kib u32  t u32  p u32  salt[16]  nonce[12]  ct_len u32  ct  tag[32]
+//! ```
+//!
+//! Argon2id turns the passphrase and salt into a 32-byte root.  HKDF-SHA256
+//! splits the root into a ChaCha20 key and a keyed-BLAKE3 key.  The tag
+//! covers every byte before it (encrypt-then-MAC), so the KDF parameters
+//! are authenticated too.  Only factotum opens a vault; the plaintext never
+//! leaves it.
 
-use crypto::cert::{CertFlags, MESH_CERT_LEN, MeshCert};
+use argon2::{Algorithm, Argon2, Params, Version};
+use crypto::kdf::{hkdf_expand, hkdf_extract};
+use crypto::mac::{blake3_keyed, verify_keyed};
+use crypto::page::chacha20_xor;
 
-use crate::keyring::zeroize_bytes;
+use crypto::cert::{CertFlags, DalekEd25519, MeshCert, hash_auth_domain};
+use crypto::noise_ik::{Dh25519, X25519};
+use r9_cmdlib::quote;
 
-/// What an enrolled certificate makes its holder.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum VaultKind {
-    /// A machine: `NODE` only, unlocked unattended at boot.
-    Node,
-    /// A person: `USER`, unlocked by their passphrase at login.
-    User,
+use crate::attr::AttrList;
+use crate::env::Env;
+use crate::keyring::{zeroize_bytes, zeroize_string};
+use crate::proto::ProtoKind;
+use crate::proto::noise_ik::{find_key, hex32, is_user_cert, load_crl, load_users, unhex};
+use crate::rpc::{CoreCtx, ctl_write};
+use crypto::userdir::interactive_name;
+
+/// The vault magic.
+pub const MAGIC: &[u8; 8] = b"R9VAULT\n";
+/// The vault format version.
+pub const VERSION: u8 = 1;
+/// The KDF id for Argon2id version 0x13.
+pub const KDF_ARGON2ID: u8 = 1;
+/// The salt length.
+pub const SALT_LEN: usize = 16;
+/// The ChaCha20 nonce length.
+pub const NONCE_LEN: usize = 12;
+/// The keyed-BLAKE3 tag length.
+pub const TAG_LEN: usize = 32;
+/// The largest plaintext accepted.
+pub const MAX_PLAINTEXT: usize = 64 * 1024;
+/// The fixed header length before the ciphertext.
+pub const HEADER_LEN: usize = 8 + 1 + 1 + 12 + SALT_LEN + NONCE_LEN + 4;
+
+/// Argon2id cost parameters.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct KdfParams {
+    /// Memory in KiB.
+    pub m_kib: u32,
+    /// Passes.
+    pub t: u32,
+    /// Lanes.
+    pub p: u32,
 }
 
-impl VaultKind {
-    /// The kind a certificate's flags name.
-    pub fn of(cert: &MeshCert) -> VaultKind {
-        if cert.cert_flags & CertFlags::USER != 0 { VaultKind::User } else { VaultKind::Node }
-    }
+/// The parameters new vaults use (owner decision Q2; one point of change):
+/// RustCrypto/OWASP's Argon2id baseline, 19 MiB, 2 passes, 1 lane.
+pub const DEFAULT_KDF: KdfParams = KdfParams { m_kib: 19 * 1024, t: 2, p: 1 };
+
+/// The costliest parameters `open` will run before the tag is checked, so a
+/// planted vault cannot make factotum allocate without bound.
+pub const MAX_KDF: KdfParams = KdfParams { m_kib: 256 * 1024, t: 16, p: 8 };
+
+/// A vault refusal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum VaultError {
+    /// Not a vault, or a structural error.
+    Format(String),
+    /// The passphrase is wrong or the vault was altered.
+    Authentication,
+    /// The KDF refused its parameters.
+    Kdf(String),
 }
 
-/// One identity to seal: the key, its certificate and the trust anchor that
-/// verified it.
-#[derive(Clone)]
-pub struct VaultRecord {
-    /// The vault file the caller named.
-    pub path: String,
-    /// The auth domain.
-    pub dom: String,
-    /// The `role=` the key carries, `None` for both.
-    pub role: Option<String>,
-    /// The X25519 secret.  Only a sink sees it.
-    pub private: [u8; 32],
-    /// The 152-byte certificate binding its public half.
-    pub cert: [u8; MESH_CERT_LEN],
-    /// The domain authority's key id, when the `mesh_ca` key names one.
-    pub ca_kid: Option<u16>,
-    /// The domain authority's Ed25519 key.
-    pub ca_pub: [u8; 32],
-    /// The `mesh_ca` epoch at sealing.
-    pub epoch: u16,
-    /// Node or user.
-    pub kind: VaultKind,
-}
-
-impl Drop for VaultRecord {
-    fn drop(&mut self) {
-        zeroize_bytes(&mut self.private);
-    }
-}
-
-impl core::fmt::Debug for VaultRecord {
+impl core::fmt::Display for VaultError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("VaultRecord")
-            .field("path", &self.path)
-            .field("dom", &self.dom)
-            .field("role", &self.role)
-            .field("kind", &self.kind)
-            .finish_non_exhaustive()
+        match self {
+            Self::Format(why) => write!(f, "vault format: {why}"),
+            Self::Authentication => f.write_str("vault: wrong passphrase or altered vault"),
+            Self::Kdf(why) => write!(f, "vault kdf: {why}"),
+        }
     }
 }
 
-/// A vault backend.
-pub trait VaultSink {
-    /// Seal `record` at `record.path`, replacing what was there for its domain.
-    fn store(&mut self, record: &VaultRecord) -> Result<(), String>;
+/// Plaintext that is zeroed when dropped.
+pub struct Plaintext(Vec<u8>);
+
+impl Plaintext {
+    /// The bytes.
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
 }
 
-/// The host tests' sink: records kept in memory.
-#[derive(Default)]
-pub struct MemVault {
-    pub records: Vec<VaultRecord>,
+impl Drop for Plaintext {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
 }
 
-impl VaultSink for MemVault {
-    fn store(&mut self, record: &VaultRecord) -> Result<(), String> {
-        self.records.retain(|r| !(r.path == record.path && r.dom == record.dom));
-        self.records.push(record.clone());
-        Ok(())
+struct VaultKeys {
+    enc: [u8; 32],
+    mac: [u8; 32],
+}
+
+impl Drop for VaultKeys {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.enc);
+        zeroize_bytes(&mut self.mac);
+    }
+}
+
+fn derive(
+    passphrase: &[u8],
+    salt: &[u8; SALT_LEN],
+    kdf: KdfParams,
+) -> Result<VaultKeys, VaultError> {
+    let params = Params::new(kdf.m_kib, kdf.t, kdf.p, Some(32))
+        .map_err(|e| VaultError::Kdf(e.to_string()))?;
+    let mut root = [0u8; 32];
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(passphrase, salt, &mut root)
+        .map_err(|e| VaultError::Kdf(e.to_string()))?;
+    let mut prk = hkdf_extract(b"r9-vault-v1", &root);
+    zeroize_bytes(&mut root);
+    let mut keys = VaultKeys { enc: [0; 32], mac: [0; 32] };
+    let ok = hkdf_expand(&prk, b"r9-vault-v1:encryption", &mut keys.enc).is_ok()
+        && hkdf_expand(&prk, b"r9-vault-v1:authentication", &mut keys.mac).is_ok();
+    zeroize_bytes(&mut prk);
+    if !ok {
+        return Err(VaultError::Kdf("hkdf expand".to_string()));
+    }
+    Ok(keys)
+}
+
+fn header(kdf: KdfParams, salt: &[u8; SALT_LEN], nonce: &[u8; NONCE_LEN], len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEADER_LEN);
+    out.extend_from_slice(MAGIC);
+    out.push(VERSION);
+    out.push(KDF_ARGON2ID);
+    out.extend_from_slice(&kdf.m_kib.to_le_bytes());
+    out.extend_from_slice(&kdf.t.to_le_bytes());
+    out.extend_from_slice(&kdf.p.to_le_bytes());
+    out.extend_from_slice(salt);
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(&(len as u32).to_le_bytes());
+    out
+}
+
+/// Seal `plaintext` under `passphrase` with caller-supplied random salt and
+/// nonce (factotum draws them from `#c/urandom`).
+pub fn seal(
+    passphrase: &[u8],
+    plaintext: &[u8],
+    kdf: KdfParams,
+    salt: [u8; SALT_LEN],
+    nonce: [u8; NONCE_LEN],
+) -> Result<Vec<u8>, VaultError> {
+    if plaintext.len() > MAX_PLAINTEXT {
+        return Err(VaultError::Format("plaintext too large".to_string()));
+    }
+    let keys = derive(passphrase, &salt, kdf)?;
+    let mut out = header(kdf, &salt, &nonce, plaintext.len());
+    let start = out.len();
+    out.extend_from_slice(plaintext);
+    chacha20_xor(&keys.enc, &nonce, 0, &mut out[start..])
+        .map_err(|e| VaultError::Format(format!("{e:?}")))?;
+    let tag = blake3_keyed(&keys.mac, &out);
+    out.extend_from_slice(&tag);
+    Ok(out)
+}
+
+fn u32_at(raw: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]])
+}
+
+/// The KDF parameters a vault names, checked against [`MAX_KDF`].
+pub fn vault_params(raw: &[u8]) -> Result<KdfParams, VaultError> {
+    let format = |why: &str| VaultError::Format(why.to_string());
+    if raw.len() < HEADER_LEN + TAG_LEN {
+        return Err(format("short vault"));
+    }
+    if &raw[..8] != MAGIC {
+        return Err(format("bad magic"));
+    }
+    if raw[8] != VERSION {
+        return Err(VaultError::Format(format!("unknown version {}", raw[8])));
+    }
+    if raw[9] != KDF_ARGON2ID {
+        return Err(VaultError::Format(format!("unknown kdf {}", raw[9])));
+    }
+    let kdf = KdfParams { m_kib: u32_at(raw, 10), t: u32_at(raw, 14), p: u32_at(raw, 18) };
+    if kdf.m_kib > MAX_KDF.m_kib || kdf.t > MAX_KDF.t || kdf.p > MAX_KDF.p {
+        return Err(format("kdf parameters exceed the open limit"));
+    }
+    if raw.len() != HEADER_LEN + u32_at(raw, HEADER_LEN - 4) as usize + TAG_LEN {
+        return Err(format("ciphertext length mismatch"));
+    }
+    Ok(kdf)
+}
+
+/// Open a vault, checking the tag before decrypting.
+pub fn open(passphrase: &[u8], raw: &[u8]) -> Result<Plaintext, VaultError> {
+    let kdf = vault_params(raw)?;
+    let mut salt = [0u8; SALT_LEN];
+    salt.copy_from_slice(&raw[22..22 + SALT_LEN]);
+    let mut nonce = [0u8; NONCE_LEN];
+    nonce.copy_from_slice(&raw[22 + SALT_LEN..22 + SALT_LEN + NONCE_LEN]);
+    let keys = derive(passphrase, &salt, kdf)?;
+    let body = raw.len() - TAG_LEN;
+    if verify_keyed(&keys.mac, &raw[..body], &raw[body..]).is_err() {
+        return Err(VaultError::Authentication);
+    }
+    let mut plain = Plaintext(raw[HEADER_LEN..body].to_vec());
+    chacha20_xor(&keys.enc, &nonce, 0, &mut plain.0)
+        .map_err(|e| VaultError::Format(format!("{e:?}")))?;
+    Ok(plain)
+}
+
+/// One checked `mesh_id` line.
+struct CheckedId {
+    cert: MeshCert,
+    dom: String,
+    ca_pub: [u8; 32],
+    kid: Option<u16>,
+    crl_stale: bool,
+}
+
+fn check_mesh_id<E: Env>(
+    ctx: &mut CoreCtx<'_, E>,
+    key: &AttrList,
+    vault_ca: &[AttrList],
+    tolerate_stale_crl: bool,
+) -> Result<CheckedId, String> {
+    let dom = key.find_val("dom").ok_or("vault: mesh_id without dom")?;
+    let mut seed = hex32(key.find_val("!priv")).ok_or("vault: mesh_id without a valid !priv")?;
+    let public = X25519.pubkey_from_secret(&seed);
+    zeroize_bytes(&mut seed);
+    let cert = key
+        .find_val("cert")
+        .and_then(unhex)
+        .and_then(|b| MeshCert::from_bytes(&b).ok())
+        .ok_or("vault: mesh_id without a valid cert (identity must be CA-certified)")?;
+    if cert.static_x25519_pub != public {
+        return Err("vault: mesh_id cert does not bind its !priv".to_string());
+    }
+    let field = |a: &AttrList, n: &str| a.find_val(n).map(str::to_string);
+    let ca = vault_ca
+        .iter()
+        .find(|a| a.find_val("dom") == Some(dom))
+        .map(|a| (field(a, "pub"), field(a, "epoch"), field(a, "kid")))
+        .or_else(|| {
+            find_key(ctx, ProtoKind::MeshCa, dom, "")
+                .map(|k| (field(&k.attr, "pub"), field(&k.attr, "epoch"), field(&k.attr, "kid")))
+        })
+        .ok_or_else(|| format!("vault: no mesh_ca for dom {}", quote(dom)))?;
+    let ca_pub = hex32(ca.0.as_deref()).ok_or("vault: mesh_ca has no valid pub")?;
+    let epoch = ca.1.and_then(|e| e.parse::<u16>().ok()).unwrap_or(0);
+    let kid = ca.2.and_then(|k| k.parse::<u16>().ok());
+    // Owner Q5: a CRL that cannot be read still allows a local console
+    // login; noise_ik keeps refusing mesh dials and serving until it is back.
+    let (crl, crl_stale) = match load_crl(ctx, dom, &ca_pub) {
+        Ok(crl) => (crl, false),
+        Err(_) if tolerate_stale_crl => (Default::default(), true),
+        Err(e) => return Err(e),
+    };
+    cert.verify(
+        &DalekEd25519,
+        &crl,
+        &hash_auth_domain(dom),
+        &ca_pub,
+        CertFlags::NODE,
+        epoch,
+        Some(&public),
+    )
+    .map_err(|e| format!("vault: mesh_id cert refused: {e:?}"))?;
+    Ok(CheckedId { cert, dom: dom.to_string(), ca_pub, kid, crl_stale })
+}
+
+/// What [`unlock`] loaded.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UnlockReport {
+    /// Keys loaded.
+    pub keys: usize,
+    /// The login principal's uid (login mode only).
+    pub uid: Option<u32>,
+    /// The CRL could not be read; the login was allowed (owner Q5).
+    pub crl_stale: bool,
+}
+
+/// The login-mode refusals' stable prefixes (`factotum::login` maps them).
+pub const E_NOT_USER: &str = "not a user certificate";
+/// See [`E_NOT_USER`].
+pub const E_NO_ENTRY: &str = "has no directory entry";
+/// See [`E_NOT_USER`].
+pub const E_OTHER_NAME: &str = "is another name in the directory";
+
+fn check_login<E: Env>(
+    ctx: &mut CoreCtx<'_, E>,
+    user: &str,
+    ids: &[CheckedId],
+) -> Result<u32, String> {
+    let Some(id) = ids.iter().find(|id| is_user_cert(&id.cert)) else {
+        return Err(format!("unlock: {}: {E_NOT_USER}", quote(user)));
+    };
+    let uid = id.cert.principal_uid();
+    let dir = load_users(ctx, &id.dom, id.kid, &id.ca_pub).map_err(|e| format!("unlock: {e}"))?;
+    match interactive_name(dir.as_ref(), uid) {
+        None => Err(format!("unlock: {}: uid {uid} {E_NO_ENTRY}", quote(user))),
+        Some(name) if name != user => {
+            Err(format!("unlock: {}: uid {uid} {E_OTHER_NAME}", quote(user)))
+        }
+        Some(_) => Ok(uid),
+    }
+}
+
+/// The ctl `unlock vault=<path> [user=<name>] !passphrase=<p>` verb and
+/// `factotum -v`: open the vault, check every line is a mesh `key` line and
+/// every `mesh_id` is a CA-certified key that its `!priv` matches (against
+/// the vault's or the ring's `mesh_ca`, and the CRL), then load the lines.
+///
+/// With `login_user` (interactive login) it also requires a user
+/// certificate whose directory entry is exactly that name (owner Q1), lets
+/// an unreadable CRL through as `crl_stale` (owner Q5), and tags the loaded
+/// `mesh_id` with `user=<name>` (and `crl=stale`).  Nothing loads unless
+/// every check passes.
+pub fn unlock<E: Env>(
+    ctx: &mut CoreCtx<'_, E>,
+    path: &str,
+    passphrase: &[u8],
+    login_user: Option<&str>,
+) -> Result<UnlockReport, String> {
+    let raw = ctx.env.read_file(path)?;
+    let plain = open(passphrase, &raw).map_err(|e| e.to_string())?;
+    let text = std::str::from_utf8(plain.bytes()).map_err(|_| "vault: plaintext is not text")?;
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let mut parsed = Vec::with_capacity(lines.len());
+    for line in &lines {
+        let rest = line.strip_prefix("key ").ok_or("vault: holds only key lines")?;
+        let attr = AttrList::parse(rest);
+        let proto = attr.find_val("proto").and_then(ProtoKind::from_name);
+        if !proto.is_some_and(ProtoKind::is_mesh_key) {
+            return Err("vault: holds only mesh keys".to_string());
+        }
+        parsed.push((proto, attr));
+    }
+    let cas: Vec<AttrList> = parsed
+        .iter()
+        .filter(|(p, _)| *p == Some(ProtoKind::MeshCa))
+        .map(|(_, a)| a.clone())
+        .collect();
+    let mut ids = Vec::new();
+    let mut result = Ok(());
+    for (proto, attr) in &parsed {
+        if *proto == Some(ProtoKind::MeshId) && result.is_ok() {
+            match check_mesh_id(ctx, attr, &cas, login_user.is_some()) {
+                Ok(id) => ids.push(id),
+                Err(e) => result = Err(e),
+            }
+        }
+    }
+    for (_, attr) in &mut parsed {
+        for a in attr.0.iter_mut() {
+            zeroize_string(&mut a.val);
+        }
+    }
+    result?;
+    let uid = match login_user {
+        Some(user) => Some(check_login(ctx, user, &ids)?),
+        None => None,
+    };
+    for line in &lines {
+        ctl_write(ctx, line, false)?;
+    }
+    let crl_stale = ids.iter().any(|id| id.crl_stale);
+    if let Some(user) = login_user {
+        for id in ids.iter().filter(|id| is_user_cert(&id.cert)) {
+            let cert_hex: String = id.cert.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+            let found: Vec<_> = ctx
+                .ring
+                .keys()
+                .iter()
+                .filter(|k| {
+                    k.proto == ProtoKind::MeshId && k.attr.find_val("cert") == Some(&cert_hex)
+                })
+                .map(|k| k.id)
+                .collect();
+            for kid in found {
+                ctx.ring.set_attr(kid, "user", user);
+                if id.crl_stale {
+                    ctx.ring.set_attr(kid, "crl", "stale");
+                }
+            }
+        }
+    }
+    Ok(UnlockReport { keys: lines.len(), uid, crl_stale })
+}
+
+#[cfg(test)]
+pub(crate) const TEST_KDF: KdfParams = KdfParams { m_kib: 64, t: 1, p: 1 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECRET: &[u8] = b"key proto=mesh_id dom=d role=client !priv=00 cert=00\n";
+
+    fn sealed() -> Vec<u8> {
+        seal(b"correct horse", SECRET, TEST_KDF, [7; SALT_LEN], [9; NONCE_LEN]).unwrap()
+    }
+
+    #[test]
+    fn vault_round_trip() {
+        let raw = sealed();
+        assert!(!raw.windows(8).any(|w| w == b"!priv=00"), "the plaintext is not in the file");
+        assert_eq!(open(b"correct horse", &raw).unwrap().bytes(), SECRET);
+        assert_eq!(vault_params(&raw).unwrap(), TEST_KDF);
+    }
+
+    #[test]
+    fn a_wrong_passphrase_is_refused() {
+        assert_eq!(open(b"wrong horse", &sealed()).err(), Some(VaultError::Authentication));
+    }
+
+    #[test]
+    fn tampering_anywhere_is_refused() {
+        let raw = sealed();
+        for at in [HEADER_LEN, raw.len() - 1, 22, 26] {
+            let mut bad = raw.clone();
+            bad[at] ^= 1;
+            assert_eq!(
+                open(b"correct horse", &bad).err(),
+                Some(VaultError::Authentication),
+                "{at}"
+            );
+        }
+        let mut weaker = raw.clone();
+        weaker[14] = 2;
+        assert_eq!(open(b"correct horse", &weaker).err(), Some(VaultError::Authentication));
+        let mut huge = raw.clone();
+        huge[10..14].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(open(b"correct horse", &huge), Err(VaultError::Format(_))));
+        assert!(matches!(open(b"correct horse", &raw[..40]), Err(VaultError::Format(_))));
+        let mut magic = raw.clone();
+        magic[0] = b'X';
+        assert!(matches!(open(b"correct horse", &magic), Err(VaultError::Format(_))));
+    }
+
+    #[test]
+    fn the_default_kdf_is_argon2id_baseline() {
+        assert_eq!(DEFAULT_KDF, KdfParams { m_kib: 19456, t: 2, p: 1 });
+        assert!(Params::new(DEFAULT_KDF.m_kib, DEFAULT_KDF.t, DEFAULT_KDF.p, Some(32)).is_ok());
     }
 }

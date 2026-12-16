@@ -6,6 +6,8 @@
 //! X25519 node identity; `issue-cert` signs a 152-byte `MeshCert`;
 //! `pack-crl` increments the CRL sequence and signs a 144-byte header plus
 //! the two array-only Roaring bodies; `inspect` verifies either file.
+//! `users add|rm|list|sign` keeps the signed `/n/dom/<dom>/users` directory
+//! (format and verifier: `crypto::userdir`).
 //!
 //! The core is portable `std`, `#![forbid(unsafe_code)]`, and has no
 //! crates.io dependency: only `crypto` and the standard library.
@@ -30,6 +32,7 @@ use crypto::cert::{
     SIGNED_CRL_HDR_LEN, SignedCrlHeader, hash_auth_domain,
 };
 use crypto::noise_ik::{Dh25519, X25519, node_id_from_pubkey};
+use crypto::userdir::{RowId, SignedUsersHeader, UserDirectory, UserRow, verify_signed};
 
 /// One parsed `key=value` command-line argument.
 pub fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -293,6 +296,87 @@ pub fn inspect_crl(raw: &[u8], ca_pub: &[u8; 32], dom: &str) -> Result<String, S
     ))
 }
 
+/// The signed user directory's default path, `/n/dom/<dom>/users`.
+pub fn users_default_path(dom: &str) -> String {
+    format!("/n/dom/{dom}/users")
+}
+
+/// The detached signature beside a directory: `<users>.sig`.
+pub fn users_sig_path(users: &Path) -> std::path::PathBuf {
+    let mut name = users.as_os_str().to_owned();
+    name.push(".sig");
+    std::path::PathBuf::from(name)
+}
+
+/// Read a directory, or an empty one when the file does not exist yet.
+pub fn users_load(path: &Path) -> Result<UserDirectory, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => UserDirectory::parse(&text).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(UserDirectory::new()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// `users add`: a user row (`uid=`) or a group row (`bit=`).  Changing the
+/// body invalidates the old signature until `users sign` runs again.
+pub fn users_add(path: &Path, id: RowId, name: &str, leader: &str, members: &[String]) -> Result<(), String> {
+    let mut dir = users_load(path)?;
+    dir.add(UserRow {
+        id,
+        name: name.to_string(),
+        leader: leader.to_string(),
+        members: members.to_vec(),
+    })?;
+    write_atomic(path, dir.render().as_bytes())
+}
+
+/// `users rm`: drop the row named `name` and every reference to it.
+pub fn users_rm(path: &Path, name: &str) -> Result<(), String> {
+    let mut dir = users_load(path)?;
+    dir.remove(name)?;
+    write_atomic(path, dir.render().as_bytes())
+}
+
+/// The next directory sequence above an existing signature (1 when absent).
+pub fn next_users_seq(sig: &Path) -> u64 {
+    fs::read(sig)
+        .ok()
+        .and_then(|raw| SignedUsersHeader::decode(&raw).ok())
+        .map_or(1, |h| h.seq.saturating_add(1))
+}
+
+/// `users sign`: sign the directory at the next sequence (or `seq` if higher)
+/// and write `<users>.sig`.  Returns the sequence signed.
+pub fn users_sign(path: &Path, dom: &str, kid: u16, ca_seed: &[u8; 32], seq: Option<u64>) -> Result<u64, String> {
+    let body = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = std::str::from_utf8(&body).map_err(|_| format!("{}: not UTF-8", path.display()))?;
+    UserDirectory::parse(text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let sig_path = users_sig_path(path);
+    let seq = next_users_seq(&sig_path).max(seq.unwrap_or(0));
+    let header = SignedUsersHeader::sign(&DalekEd25519, ca_seed, kid, seq, dom, &body);
+    write_atomic(&sig_path, &header.to_bytes())?;
+    Ok(seq)
+}
+
+/// `users list`: the rows, verified against `ca_pub` when it is given.
+pub fn users_list(path: &Path, verify: Option<(&str, &[u8; 32])>) -> Result<String, String> {
+    let mut out = String::new();
+    let dir = match verify {
+        None => users_load(path)?,
+        Some((dom, ca_pub)) => {
+            let body = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let sig_path = users_sig_path(path);
+            let sig = fs::read(&sig_path).map_err(|e| format!("{}: {e}", sig_path.display()))?;
+            let verified = verify_signed(&DalekEd25519, &sig, &body, dom, 0, |_| Some(*ca_pub))
+                .map_err(|e| e.to_string())?;
+            out.push_str(&format!("# users dom={dom} seq={} verified\n", verified.seq));
+            verified.directory
+        }
+    };
+    out.push_str(&dir.render());
+    Ok(out)
+}
+
 /// Parse a comma-separated list of `u32`s.
 pub fn parse_list(s: Option<&str>) -> Result<Vec<u32>, String> {
     match s {
@@ -353,6 +437,37 @@ mod tests {
         assert!(inspect_crl(&tampered, &authority, "d.example").is_err());
         // A certificate from another authority is refused.
         assert!(inspect_cert(&cert.to_bytes(), &[0x44u8; 32], "d.example").is_err());
+    }
+
+    #[test]
+    fn domctl_users_add_rm_sign_and_verify() {
+        let dir = scratch("users");
+        let users = dir.join("users");
+        let ca_seed = [0x11u8; 32];
+        let ca_pub = DalekEd25519.pubkey_from_seed(&ca_seed);
+        users_add(&users, RowId::User(1001), "alice", "", &[]).unwrap();
+        users_add(&users, RowId::User(1002), "bob", "", &[]).unwrap();
+        users_add(&users, RowId::Group(0), "staff", "alice", &["alice".into(), "bob".into()])
+            .unwrap();
+        assert!(users_add(&users, RowId::User(1003), "alice", "", &[]).is_err());
+        assert_eq!(
+            fs::read_to_string(&users).unwrap(),
+            "1001:alice::\n1002:bob::\ng0:staff:alice:alice,bob\n"
+        );
+
+        assert_eq!(users_sign(&users, "d.example", 1, &ca_seed, None).unwrap(), 1);
+        let listed = users_list(&users, Some(("d.example", &ca_pub))).unwrap();
+        assert!(listed.starts_with("# users dom=d.example seq=1 verified\n"), "{listed}");
+
+        // Editing the body breaks the old signature until it is re-signed.
+        users_rm(&users, "bob").unwrap();
+        assert!(users_list(&users, Some(("d.example", &ca_pub))).is_err());
+        assert_eq!(users_sign(&users, "d.example", 1, &ca_seed, None).unwrap(), 2);
+        assert_eq!(users_sign(&users, "d.example", 1, &ca_seed, Some(9)).unwrap(), 9);
+        let listed = users_list(&users, Some(("d.example", &ca_pub))).unwrap();
+        assert!(listed.contains("seq=9") && !listed.contains("bob"), "{listed}");
+        assert!(users_list(&users, Some(("d.example", &[0x44; 32]))).is_err());
+        assert_eq!(users_default_path("r9"), "/n/dom/r9/users");
     }
 
     #[test]

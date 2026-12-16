@@ -39,8 +39,13 @@ pub trait Env {
     /// Optional debug output sink when `debug` is enabled.
     fn debug_log(&mut self, _line: &str) {}
 
-    /// Where ctl `seal` puts an enrolled identity; `None` refuses it.
-    fn vault(&mut self) -> Option<&mut dyn crate::vault::VaultSink> {
-        None
+    /// The Argon2id cost ctl `seal` uses; host tests lower it.
+    fn vault_kdf(&self) -> crate::vault::KdfParams {
+        crate::vault::DEFAULT_KDF
+    }
+
+    /// Write a sealed vault (ctl `seal`).  The pure core defaults to refusing.
+    fn write_file(&mut self, _path: &str, _data: &[u8]) -> Result<(), String> {
+        Err("file writes are not available in this environment".to_string())
     }
 }

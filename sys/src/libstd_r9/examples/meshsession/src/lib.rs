@@ -7,7 +7,7 @@
 //!   relaying Message 1 (296 bytes) and Message 2 (112 bytes).  No end sees
 //!   a long-term private key; factotum checks the peer's MeshCert chain and
 //!   the domain's revocation list and hands back the session secret and the
-//!   grant (`factotum::SERVER_DONE_LEN`).  The result is a
+//!   grant (`done`, then factotum's `attr`: `peeruid`, `peerserial`, ...).  The result is a
 //!   [`MeshSession`]: the [`MeshIdentity`] and the secret it seals with.
 //! * Two framings: [`Framing::Raw`] for services that are not 9P
 //!   ([`raw`]: hello, status, Message 2), and [`Framing::Ninep`], cpusrv's

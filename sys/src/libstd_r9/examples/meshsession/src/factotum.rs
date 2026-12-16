@@ -3,8 +3,9 @@
 //! The conversation is factotum's own (`factotum/src/proto/noise_ik.rs`):
 //! `start` → `ok`; the client's `read` → `ok write <Msg1>`; the peer's
 //! message goes in as `write <msg>` → `ok`; the server's `read` →
-//! `ok write <Msg2>`; the last `read` → `ok done <...>`.  The server's
-//! `done` carries the grant after the 80 bytes both ends share.
+//! `ok write <Msg2>`; the last `read` → `ok done <...>`, 80 bytes at both
+//! ends.  The server then asks `attr` for the grant factotum verified
+//! (`peeruid= peerserial= peermask= peerflags= peerepoch=`).
 
 #![forbid(unsafe_code)]
 
@@ -14,10 +15,10 @@ use crypto::noise_ik::{MSG1_LEN, MSG2_LEN};
 
 use crate::ninep::{AuthenticatedClientIdentity, FactotumRpc};
 
-/// The server `done` after `ok done `: 80 shared bytes and the 26-byte grant.
-pub const SERVER_DONE_LEN: usize = 32 + 32 + 16 + 4 * 4 + 8 + 2 + 1;
-/// The client `done` after `ok done `.
+/// The `done` after `ok done `, the same at both ends.
 pub const CLIENT_DONE_LEN: usize = 32 + 32 + 16;
+/// The server's `done`.
+pub const SERVER_DONE_LEN: usize = CLIENT_DONE_LEN;
 
 /// One rpc exchange: a request line and factotum's reply.
 pub trait RpcLine {
@@ -107,8 +108,33 @@ fn read_done<R: RpcLine>(rpc: &mut R, len: usize) -> Result<Vec<u8>, String> {
     out
 }
 
-fn le32(b: &[u8]) -> u32 {
-    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+/// The verified peer's grant in factotum's `attr` reply.
+struct PeerGrant {
+    uid: u32,
+    serial: u32,
+    mask: u64,
+    flags: u8,
+    epoch: u16,
+}
+
+impl PeerGrant {
+    fn parse(line: &str) -> Result<PeerGrant, String> {
+        let field = |name: &str| -> Result<&str, String> {
+            line.split_whitespace()
+                .find_map(|w| w.strip_prefix(name).and_then(|v| v.strip_prefix('=')))
+                .ok_or_else(|| format!("factotum attr: no {name}"))
+        };
+        let bad = |name: &str| format!("factotum attr: bad {name}");
+        let mask = field("peermask")?;
+        Ok(PeerGrant {
+            uid: field("peeruid")?.parse().map_err(|_| bad("peeruid"))?,
+            serial: field("peerserial")?.parse().map_err(|_| bad("peerserial"))?,
+            mask: u64::from_str_radix(mask.trim_start_matches("0x"), 16)
+                .map_err(|_| bad("peermask"))?,
+            flags: field("peerflags")?.parse().map_err(|_| bad("peerflags"))?,
+            epoch: field("peerepoch")?.parse().map_err(|_| bad("peerepoch"))?,
+        })
+    }
 }
 
 /// The responder half for [`crate::bootstrap_srv::run_responder_phase1`].
@@ -158,19 +184,30 @@ impl<R: RpcLine> FactotumRpc for ServerFactotum<R> {
         cap_token.copy_from_slice(&raw[32..64]);
         let mut peer_node_id = [0u8; 16];
         peer_node_id.copy_from_slice(&raw[64..80]);
-        let g = &raw[80..];
+        wipe(&mut raw);
+        let attr = self.rpc.rpc(b"attr");
+        let grant = attr.and_then(|reply| match reply.strip_prefix(b"ok ") {
+            Some(line) => PeerGrant::parse(&String::from_utf8_lossy(line)),
+            None => Err(refusal("attr", &reply)),
+        });
+        let grant = match grant {
+            Ok(g) => g,
+            Err(e) => {
+                wipe(&mut secret);
+                return Err(e);
+            }
+        };
         let identity = AuthenticatedClientIdentity {
             cap_token,
             peer_node_id,
-            principal_uid: le32(&g[0..4]),
-            leaf_serial: le32(&g[4..8]),
-            delegated_parent_serial: le32(&g[8..12]),
-            delegated_parent_uid: le32(&g[12..16]),
-            groups_mask: u64::from_le_bytes(g[16..24].try_into().expect("8")),
-            server_epoch: u16::from_le_bytes([g[24], g[25]]),
-            cert_flags: g[26],
+            principal_uid: grant.uid,
+            leaf_serial: grant.serial,
+            delegated_parent_serial: 0,
+            delegated_parent_uid: 0,
+            groups_mask: grant.mask,
+            server_epoch: grant.epoch,
+            cert_flags: grant.flags,
         };
-        wipe(&mut raw);
         Ok((secret, identity))
     }
 }
@@ -260,17 +297,14 @@ mod tests {
         let mut done = vec![0x11; 32];
         done.extend_from_slice(&[0x22; 32]);
         done.extend_from_slice(&[0x33; 16]);
-        for word in [1001u32, 701, 501, 1006] {
-            done.extend_from_slice(&word.to_le_bytes());
-        }
-        done.extend_from_slice(&5u64.to_le_bytes());
-        done.extend_from_slice(&4u16.to_le_bytes());
-        done.push(3);
+        let attr = b"ok proto=noise_ik role=server dom=lab.r9 peeruid=1001 peerserial=701 \
+                     peermask=0x5 peerflags=3 peerepoch=4 peeruser=alice";
         let script = Script(VecDeque::from([
             (b"start proto=noise_ik role=server dom=lab.r9".to_vec(), b"ok".to_vec()),
             (b"write ".to_vec(), b"ok".to_vec()),
             (b"read".to_vec(), reply(b"ok write ", &[7; MSG2_LEN])),
             (b"read".to_vec(), reply(b"ok done ", &done)),
+            (b"attr".to_vec(), attr.to_vec()),
         ]));
         let mut f = ServerFactotum::new(script);
         f.start_server("lab.r9").unwrap();
@@ -279,14 +313,19 @@ mod tests {
         assert_eq!(secret, [0x11; 32]);
         assert_eq!(id.cap_token, [0x22; 32]);
         assert_eq!((id.principal_uid, id.leaf_serial), (1001, 701));
-        assert_eq!((id.delegated_parent_serial, id.delegated_parent_uid), (501, 1006));
+        assert_eq!(id.peer_node_id, [0x33; 16]);
         assert_eq!((id.groups_mask, id.server_epoch, id.cert_flags), (5, 4, 3));
     }
 
     #[test]
     fn a_short_server_done_is_refused() {
-        let script = Script(VecDeque::from([(b"read".to_vec(), reply(b"ok done ", &[0; 80]))]));
+        let script = Script(VecDeque::from([(b"read".to_vec(), reply(b"ok done ", &[0; 79]))]));
         assert!(ServerFactotum::new(script).read_done().is_err());
+        let script = Script(VecDeque::from([
+            (b"read".to_vec(), reply(b"ok done ", &[0; 80])),
+            (b"attr".to_vec(), b"ok proto=noise_ik peeruid=1".to_vec()),
+        ]));
+        assert!(ServerFactotum::new(script).read_done().is_err(), "a grant without its serial");
         assert!(ServerFactotum::new(Script(VecDeque::new())).start_server("bad dom").is_err());
     }
 
