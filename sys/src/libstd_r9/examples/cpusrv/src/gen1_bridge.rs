@@ -6,10 +6,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-use crypto::cert::{
-    CrlChecker, DalekEd25519, InlineAuthorityDir, NoRevocations, RoaringCrl, RoaringSet,
-    SignedCrlHeader, hash_auth_domain,
-};
+use crypto::cert::{CrlChecker, InlineAuthorityDir, RoaringCrl};
 use crypto::lane::MeshLane;
 use crypto::mac::{Blake3, blake3_keyed};
 use r9_9p::{Msg, NOTAG, read_message, write_message};
@@ -268,7 +265,8 @@ pub fn local_rversion(plain_frame: &[u8], negotiated_msize: u32) -> Option<Vec<u
     Msg::Rversion { tag: NOTAG, msize: effective, version: b"9P2000".to_vec() }.to_vec()
 }
 
-/// Load and verify a `revoked.roar` view, returning it with its sequence.
+/// Load and verify a `revoked.roar` view, returning it with its sequence
+/// ([`meshsession::crl::decode_crl`]; sessions use its [`meshsession::LiveCrl`]).
 pub fn load_roaring_crl(
     path: &Path,
     domain: &str,
@@ -277,21 +275,10 @@ pub fn load_roaring_crl(
     min_accepted_seq: u64,
 ) -> Result<(RoaringCrl, u64), String> {
     let raw = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let domain_hash = hash_auth_domain(domain);
-    let (header, serials_raw, uids_raw) = SignedCrlHeader::decode_and_verify_chained(
-        &DalekEd25519,
-        &NoRevocations,
-        authorities,
-        &raw,
-        &domain_hash,
-        current_epoch,
-        min_accepted_seq,
-    )
-    .map_err(|error| format!("{}: {error:?}", path.display()))?;
-    let serials =
-        RoaringSet::from_bytes(serials_raw).map_err(|error| format!("serials: {error:?}"))?;
-    let uids = RoaringSet::from_bytes(uids_raw).map_err(|error| format!("uids: {error:?}"))?;
-    Ok((RoaringCrl { serials, uids, min_valid_epoch: header.min_valid_epoch() }, header.crl_seq()))
+    let (crl, header) =
+        meshsession::crl::decode_crl(&raw, domain, authorities, current_epoch, min_accepted_seq)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok((crl, header.crl_seq()))
 }
 
 /// The generation-1 bidirectional pump.
@@ -483,7 +470,10 @@ impl<P: TermPipeBridge> Drop for Gen1TermBridge<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crypto::cert::{MESH_CERT_VERSION, MeshCert, RoaringSet};
+    use crypto::cert::{
+        DalekEd25519, MESH_CERT_VERSION, MeshCert, NoRevocations, RoaringSet, SignedCrlHeader,
+        hash_auth_domain,
+    };
     use crypto::lane::Direction;
 
     fn crl(serials: &[u32], uids: &[u32]) -> RoaringCrl {

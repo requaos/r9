@@ -1,22 +1,30 @@
-//! `cpusrv` — the CPU session daemon's Phase 1 bootstrap listener.
+//! `cpusrv` — the mesh cpu daemon — and `cpu`, its client.
 //!
-//! This binary authenticates an `r9term` peer through the local factotum and
-//! prints the granted identity.  The sealed `/mnt/cpu` clone (`sealed_session`)
-//! and the generation-1 `#|` pump (`gen1_bridge`) are library entry points: the
-//! session runner hands them the connection and the child's pipe end.
+//! `cpusrv serve ...` accepts connections and runs each as `cpusrv session
+//! ...` with the call on fds 0 and 1 (the form `listen` can run too).  A
+//! session is [`cpusrv::session`]: the handshake, the sealed clone, then
+//! Harvey's `remoteside` inside the channel.  `cpu -h host [-c cmd]` is
+//! [`cpusrv::client`].
 
 #![forbid(unsafe_code)]
+#![allow(unexpected_cfgs)]
 
-use std::net::TcpListener;
+use std::process::ExitCode;
 
-use cpusrv::bootstrap_srv::run_responder_phase1;
-use meshsession::{FileRpc, ServerFactotum};
+use cpusrv::session::SessionConfig;
 
 fn usage(program: &str) {
     eprintln!(
         "usage:
-  {program} serve addr=<host:port> dom=<name> factotum_rpc=<path>
-               [max_msize=<u32>] [required_groups=<0x...|dec>]"
+  {program} serve [addr=<host:port>] dom=<name> [factotum_rpc=<path>]
+               [max_msize=<u32>] [required_groups=<0x...|dec>] [epoch=<u16>]
+               [crl=<path>] [ca=<64hex>] [crl_poll=<secs>]
+               (addr defaults to 0.0.0.0:17010, the cpu port; the CRL to
+               /n/dom/<dom>/revoked.roar, its authority to factotum's mesh_ca;
+               a caller needs a row in factotum's mesh_users directory)
+  {program} session dom=<name> [the same options]   (the call on fds 0 and 1)
+  {}",
+        cpusrv::client::USAGE
     );
 }
 
@@ -35,72 +43,178 @@ fn parse_number(s: &str) -> Result<u64, String> {
     }
 }
 
-fn main() {
+fn config(args: &[String]) -> Result<SessionConfig, String> {
+    Ok(SessionConfig {
+        domain: arg(args, "dom").ok_or("missing dom=")?.to_string(),
+        max_msize: match arg(args, "max_msize") {
+            Some(v) => v.parse::<u32>().map_err(|_| "bad max_msize".to_string())?,
+            None => 1_048_576,
+        },
+        required_groups: match arg(args, "required_groups") {
+            Some(v) => parse_number(v)?,
+            None => 0,
+        },
+        epoch: match arg(args, "epoch") {
+            Some(v) => v.parse::<u16>().map_err(|_| "bad epoch".to_string())?,
+            None => 1,
+        },
+        crl_poll: match arg(args, "crl_poll") {
+            Some(v) => std::time::Duration::from_secs(
+                v.parse::<u64>().map_err(|_| "bad crl_poll".to_string())?.max(1),
+            ),
+            None => std::time::Duration::from_secs(10),
+        },
+    })
+}
+
+/// The domain CRL: `crl=` (or `/n/dom/<dom>/revoked.roar`), verified by
+/// `ca=` or by the `mesh_ca` key in factotum's `ctl` beside its rpc.
+fn domain_crl(args: &[String], dom: &str) -> Result<meshsession::LiveCrl, String> {
+    use meshsession::crl::{authority_from_ctl, crl_path, hex32};
+    let authority = match arg(args, "ca") {
+        Some(hex) => crypto::cert::InlineAuthorityDir {
+            root_kid: 1,
+            root_ed25519_pub: hex32(hex).ok_or("ca= is not 64 hex digits")?,
+            delegated: None,
+        },
+        None => {
+            let rpc = arg(args, "factotum_rpc").unwrap_or(meshsession::FACTOTUM_RPC);
+            let ctl = format!("{}/ctl", rpc.rsplit_once('/').map(|(d, _)| d).unwrap_or("."));
+            let text = std::fs::read_to_string(&ctl).map_err(|e| format!("{ctl}: {e}"))?;
+            authority_from_ctl(&text, dom)
+                .ok_or_else(|| format!("no mesh_ca key for dom {dom} in {ctl}; give ca="))?
+        }
+    };
+    let path = arg(args, "crl").map(str::to_string).unwrap_or_else(|| crl_path(dom));
+    Ok(meshsession::LiveCrl::open(path, dom, authority))
+}
+
+fn main() -> ExitCode {
     let mut argv = std::env::args();
-    let invoked = argv.next().map(|name| basename(&name).to_string()).unwrap_or_default();
-    let program = cpusrv::canonical(&invoked).unwrap_or("cpusrv");
+    let invoked = argv.next().unwrap_or_default();
+    let name = basename(&invoked).to_string();
     let args: Vec<String> = argv.collect();
-    if args.first().map(String::as_str) != Some("serve") {
-        usage(program);
-        std::process::exit(1);
-    }
-    if let Err(e) = serve(&args[1..]) {
-        eprintln!("cpusrv: {e}");
-        std::process::exit(1);
+    let result = match (args.first().map(String::as_str), cpusrv::program(&name)) {
+        (Some("serve"), _) => serve(&invoked, &args[1..]),
+        (Some("session"), _) => session(&args[1..]),
+        (_, Some(cpusrv::Program::Client)) => client(&args),
+        _ => {
+            usage(&name);
+            return ExitCode::from(1);
+        }
+    };
+    match result {
+        Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::from(1)
+        }
     }
 }
 
-fn serve(args: &[String]) -> Result<(), String> {
-    let addr = arg(args, "addr").unwrap_or("0.0.0.0:564");
-    let domain = arg(args, "dom").ok_or("missing dom=")?;
-    let max_msize = match arg(args, "max_msize") {
-        Some(v) => v.parse::<u32>().map_err(|_| "bad max_msize".to_string())?,
-        None => 1_048_576,
-    };
-    let required_groups = match arg(args, "required_groups") {
-        Some(v) => parse_number(v)?,
-        None => 0,
-    };
-    let factotum_rpc = arg(args, "factotum_rpc").unwrap_or("/mnt/factotum/rpc");
-    let server_epoch = match arg(args, "epoch") {
-        Some(value) => value.parse::<u16>().map_err(|_| "bad epoch".to_string())?,
-        None => 1,
-    };
-    println!("cpusrv: factotum rpc {factotum_rpc}");
+#[cfg(target_os = "r9")]
+fn client(args: &[String]) -> Result<i32, String> {
+    let opts = cpusrv::client::parse_args(args)?;
+    cpusrv::client::run(&opts, &mut cpusrv::client::live::LiveClient::default())
+}
 
-    let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
-    println!("cpusrv: bootstrap listener on {addr} for {domain}");
+#[cfg(not(target_os = "r9"))]
+fn client(args: &[String]) -> Result<i32, String> {
+    cpusrv::client::parse_args(args)?;
+    Err("cpu: the client runs on r9 (it mounts the terminal's namespace)".into())
+}
+
+/// The call as two files, for a session's 0 and 1.
+fn call_files(conn: &std::net::TcpStream) -> std::io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::fd::AsFd;
+    let a = std::fs::File::from(conn.as_fd().try_clone_to_owned()?);
+    let b = std::fs::File::from(conn.as_fd().try_clone_to_owned()?);
+    Ok((a, b))
+}
+
+/// The daemon: one `cpusrv session` per connection, the call on its 0 and 1.
+fn serve(invoked: &str, args: &[String]) -> Result<i32, String> {
+    use std::net::TcpListener;
+    use std::process::{Command, Stdio};
+
+    let cfg = config(args)?;
+    let addr = arg(args, "addr").unwrap_or("0.0.0.0:17010");
+    match domain_crl(args, &cfg.domain).and_then(|crl| crl.fresh()) {
+        Ok(()) => {}
+        Err(e) => eprintln!("cpusrv: {e}: new sessions are refused until the CRL is fresh"),
+    }
+    let exe = if invoked.contains('/') { invoked.to_string() } else { format!("/bin/{invoked}") };
+    let listener = TcpListener::bind(addr).map_err(|e| format!("cpusrv: bind {addr}: {e}"))?;
+    println!("cpusrv: listening on {addr}");
+    let forward: Vec<String> = args.iter().filter(|a| !a.starts_with("addr=")).cloned().collect();
     for stream in listener.incoming() {
-        match stream {
-            Ok(mut conn) => {
-                let mut factotum = match FileRpc::open(factotum_rpc) {
-                    Ok(rpc) => ServerFactotum::new(rpc),
-                    Err(e) => {
-                        eprintln!("cpusrv: {e}");
-                        continue;
-                    }
-                };
-                match run_responder_phase1(
-                    &mut conn,
-                    &mut factotum,
-                    domain,
-                    max_msize,
-                    required_groups,
-                    server_epoch,
-                ) {
-                    Ok(outcome) => println!(
-                        "cpusrv: authenticated user={} uid={} serial={} groups=0x{:016x} msize={}",
-                        outcome.uname,
-                        outcome.identity.principal_uid,
-                        outcome.identity.leaf_serial,
-                        outcome.identity.groups_mask,
-                        outcome.negotiated_msize
-                    ),
-                    Err(e) => eprintln!("cpusrv: bootstrap: {e}"),
-                }
+        let conn = match stream {
+            Ok(conn) => conn,
+            Err(e) => {
+                eprintln!("cpusrv: accept: {e}");
+                continue;
             }
-            Err(e) => eprintln!("cpusrv: accept: {e}"),
+        };
+        let (call_in, call_out) = match call_files(&conn) {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("cpusrv: {e}");
+                continue;
+            }
+        };
+        drop(conn);
+        match Command::new(&exe)
+            .arg("session")
+            .args(&forward)
+            .stdin(Stdio::from(call_in))
+            .stdout(Stdio::from(call_out))
+            .spawn()
+        {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(e) => eprintln!("cpusrv: session: {e}"),
         }
     }
-    Ok(())
+    Ok(0)
+}
+
+#[cfg(target_os = "r9")]
+fn session(args: &[String]) -> Result<i32, String> {
+    use std::sync::Arc;
+
+    use meshsession::{FileRpc, ServerFactotum};
+
+    let cfg = config(args)?;
+    let crl = Arc::new(domain_crl(args, &cfg.domain).map_err(|e| format!("cpusrv: {e}"))?);
+    cpusrv::namespace_spawn::enter_isolated_session().map_err(|e| format!("cpusrv: rfork: {e}"))?;
+    let rpc_path = arg(args, "factotum_rpc").unwrap_or(meshsession::FACTOTUM_RPC);
+    let mut factotum = ServerFactotum::new(FileRpc::open(rpc_path)?);
+    let (r, w) = r9_cmdlib::auth::live::call_pair()?;
+    // A revoked caller's shell has its hangup note; the call goes with the process.
+    let close: cpusrv::pump::Hangup = Arc::new(|| {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            eprintln!("cpusrv: session revoked; hanging up");
+            std::process::exit(1);
+        });
+    });
+    let conn = cpusrv::session::Duplex { r: Box::new(r), w: Box::new(w), close: Some(close) };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut os = cpusrv::session::live::LiveSession::default();
+    let mut running = cpusrv::session::start_session(conn, &mut factotum, &cfg, crl, &mut os, now)
+        .map_err(|e| format!("cpusrv: {e}"))?;
+    eprintln!("cpusrv: session for {} runs {:?}", running.user, running.argv);
+    running.shell.wait().map_err(|e| format!("cpusrv: {e}"))
+}
+
+#[cfg(not(target_os = "r9"))]
+fn session(args: &[String]) -> Result<i32, String> {
+    config(args)?;
+    Err("cpusrv: a session runs on r9 (it mounts /mnt/term)".into())
 }

@@ -42,6 +42,7 @@ pub const USER_CORES: &[&str] = &[
     "beacon",
     "discover",
     "enrollsrv",
+    "meshsession",
     "cpusrv",
     "roadssrv",
     "r9-rebuild",
@@ -52,7 +53,7 @@ pub const TRACK_M_CORES: &[&str] =
     &["r9term-proto", "r9term-draw", "r9term-vfs", "r9term-android-ffi"];
 
 /// The cores with a portable shell (`src/main.rs`), built for the host:
-/// libraries (`cmdlib`, `r9-9p`, the `r9term-*` crates) have none, and
+/// libraries (`cmdlib`, `r9-9p`, `meshsession`, the `r9term-*` crates) have none, and
 /// r9-only shells (`factotum`, `cat`, which use `std::os::r9`) build for
 /// r9 via `cargo xtask std`.
 pub const USER_SHELLS: &[&str] = &[
@@ -368,7 +369,7 @@ mod tests {
                     assert_eq!(&shell.args[..3], ["build", "--bin", core], "{core}: its shell")
                 }
                 None => assert!(
-                    ["cmdlib", "r9-9p", "factotum"].contains(core)
+                    ["cmdlib", "r9-9p", "factotum", "meshsession"].contains(core)
                         || [CAT, ECHO, LS, BIND, MOUNT, RC].contains(core),
                     "{core}: a library alone or r9-only shell has no host shell"
                 ),
@@ -399,6 +400,7 @@ mod tests {
                 "beacon",
                 "discover",
                 "enrollsrv",
+                "meshsession",
                 "cpusrv",
                 "roadssrv",
                 "r9-rebuild"
