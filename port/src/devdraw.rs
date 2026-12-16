@@ -12,7 +12,7 @@
 //! is the `/dev/wsys/<id>/wctl` / `ctl` binding seam.
 //!
 //! Layouts follow draw(3): 51-byte `'b'`, 45-byte two-point `'d'` and the
-//! 2-byte `'D'` debug toggle.  The classic 49-byte `'b'` is also accepted.
+//! 2-byte `'D'` debug toggle.
 //! Channels are Plan 9 descriptors and `y`/`Y` pixels use Plan 9 memory
 //! order (see [`PixelFormat`]); stored pixels are `0xRRGGBBAA` words.
 
@@ -484,6 +484,8 @@ pub enum DrawError {
     NameInUse,
     NoName,
     NoMem,
+    ImageExists,
+    NoScreen,
 }
 
 impl DrawError {
@@ -498,6 +500,8 @@ impl DrawError {
             DrawError::NameInUse => "devdraw: image name in use",
             DrawError::NoName => "devdraw: no image with that name",
             DrawError::NoMem => "devdraw: image memory allocation failed",
+            DrawError::ImageExists => "devdraw: image id in use",
+            DrawError::NoScreen => "devdraw: unknown id for draw screen",
         }
     }
 }
@@ -784,8 +788,14 @@ impl DrawClient {
     }
 
     fn alloc_image(&mut self, spec: AllocSpec) -> DrawResult<()> {
+        // Id 0 is the client's screen image, so Harvey reports it in use too.
         if spec.id == 0 || self.images.contains_key(&spec.id) {
-            return Err(DrawError::BadImage(spec.id));
+            return Err(DrawError::ImageExists);
+        }
+        // No `A`/`S` screens yet (H8), so every screen id is unknown; Harvey looks
+        // the screen up before it checks refresh.
+        if spec.screen_id != 0 {
+            return Err(DrawError::NoScreen);
         }
         let Some(format) = format_from_chan(spec.chan) else {
             return Err(DrawError::BadFormat);
@@ -830,6 +840,7 @@ impl DrawClient {
 #[derive(Clone, Copy, Debug)]
 struct AllocSpec {
     id: u32,
+    screen_id: u16,
     chan: u32,
     repl: bool,
     rect: Rect,
@@ -1921,61 +1932,27 @@ fn read_rect(packet: &[u8], off: usize) -> Result<Rect> {
     Ok(Rect::from_coords(min_x, min_y, max_x, max_y))
 }
 
+/// Harvey devdraw.c 1467: `b` id[4] screenid[4] refresh[1] chan[4] repl[1]
+/// R[16] clipR[16] color[4].  Harvey reads screenid with BGSHORT, so only
+/// its low 16 bits count.
 fn parse_alloc(packet: &[u8]) -> Result<AllocSpec> {
-    let (id_at, chan_at, repl_at, rect_at, clip_at, color_at, total) = match packet.len() {
-        51 => {
-            let compact = u32::from_le_bytes(packet[10..14].try_into().expect("4"));
-            if format_from_chan(compact).is_some() {
-                (1, 10, 14, 15, 31, 47, 51)
-            } else {
-                (1, 14, 18, 19, 35, 47, 51)
-            }
-        }
-        49 => (1, 8, 12, 13, 29, 45, 49),
-        _ => return Err(DrawError::Truncated.message()),
-    };
-    if packet.len() != total {
-        return Err(DrawError::Truncated.message());
-    }
+    require_len(packet, 51)?;
     Ok(AllocSpec {
-        id: read_u32(packet, id_at)?,
-        chan: read_u32(packet, chan_at)?,
-        repl: packet[repl_at] != 0,
-        rect: read_rect(packet, rect_at)?,
-        clipr: read_rect(packet, clip_at)?,
-        color: read_u32(packet, color_at)?,
+        id: read_u32(packet, 1)?,
+        screen_id: u16::from_le_bytes([packet[5], packet[6]]),
+        chan: read_u32(packet, 10)?,
+        repl: packet[14] != 0,
+        rect: read_rect(packet, 15)?,
+        clipr: read_rect(packet, 31)?,
+        color: read_u32(packet, 47)?,
     })
-}
-
-fn looks_like_alloc51(pending: &[u8]) -> bool {
-    pending.len() >= 14
-        && ((pending[9] <= 2
-            && format_from_chan(u32::from_le_bytes(pending[10..14].try_into().expect("4")))
-                .is_some())
-            || (pending.len() >= 18
-                && format_from_chan(u32::from_le_bytes(pending[14..18].try_into().expect("4")))
-                    .is_some()))
 }
 
 /// The length of the complete packet at the front of `pending`, if any.
 fn packet_len(client: &DrawClient, pending: &[u8]) -> Result<Option<usize>> {
     let Some(&op) = pending.first() else { return Ok(None) };
     let len = match op {
-        b'b' => {
-            if pending.len() >= 51 {
-                51
-            } else if pending.len() == 49 {
-                // A 51-byte packet split at its color word is held for the
-                // last two bytes; a complete classic 49-byte packet is
-                // taken when its header does not look like the r9 layout.
-                if looks_like_alloc51(pending) {
-                    return Ok(None);
-                }
-                49
-            } else {
-                return Ok(None);
-            }
-        }
+        b'b' => 51,
         b'c' => 22,
         b'd' => 45,
         b'D' => 2,
@@ -3039,9 +3016,9 @@ mod resize_tests {
         let mut alloc = [0u8; 51];
         alloc[0] = b'b';
         alloc[1..5].copy_from_slice(&1u32.to_le_bytes());
-        alloc[14..18].copy_from_slice(&CHAN_RGBA32.to_le_bytes());
-        alloc[19..35].copy_from_slice(&rect_bytes(Rect::from_coords(0, 0, 16, 16)));
-        alloc[35..51].copy_from_slice(&rect_bytes(Rect::from_coords(0, 0, 16, 16)));
+        alloc[10..14].copy_from_slice(&CHAN_RGBA32.to_le_bytes());
+        alloc[15..31].copy_from_slice(&rect_bytes(Rect::from_coords(0, 0, 16, 16)));
+        alloc[31..47].copy_from_slice(&rect_bytes(Rect::from_coords(0, 0, 16, 16)));
         device.write(&mut opened, &alloc, 0).expect("client-library alloc layout");
         let client = device.client(client_id).expect("client");
         assert_eq!(client.image(1).expect("allocated image").rect, Rect::from_coords(0, 0, 16, 16));
@@ -3692,6 +3669,106 @@ mod chan_tests {
         let short = draw(1, 2, 3, row, Point::new(0, 0), Point::new(0, 0));
         dev.write(&mut new, &short[..37], 0).expect("buffered");
         assert_eq!(dev.client(id).expect("client").pending.len(), 37, "37 bytes is a short d");
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        let digits: Vec<u8> = s.bytes().filter(u8::is_ascii_hexdigit).collect();
+        digits
+            .chunks_exact(2)
+            .map(|d| u8::from_str_radix(core::str::from_utf8(d).expect("hex"), 16).expect("hex"))
+            .collect()
+    }
+
+    // Harvey devdraw.c 1467: b id[4]@1 screenid[4]@5 refresh[1]@9 chan[4]@10
+    // repl[1]@14 R[16]@15 clipR[16]@31 color[4]@47.
+    const B_XRGB32: &str = "62 07000000 00000000 00 28180868 00 \
+        01000000 02000000 09000000 0a000000 00000000 00000000 04000000 04000000 44332211";
+    const B_GREY8_REPL: &str = "62 08000000 00000000 00 38000000 01 \
+        00000000 00000000 01000000 01000000 f0ffffff f0ffffff 10000000 10000000 ffffffff";
+    const B_CMAP8: &str = "62 09000000 00000000 00 58000000 00 \
+        00000000 00000000 02000000 02000000 00000000 00000000 02000000 02000000 000000ff";
+
+    #[test]
+    fn b_golden_bytes_use_the_harvey_offsets() {
+        let mut dev = DrawDevice::with_screen(8, 8);
+        let (id, mut new) = client(&mut dev);
+        for golden in [B_XRGB32, B_GREY8_REPL, B_CMAP8] {
+            let p = unhex(golden);
+            assert_eq!(p.len(), 51);
+            dev.write(&mut new, &p, 0).expect("canonical b");
+        }
+        let c = dev.client(id).expect("client");
+        assert!(c.pending.is_empty());
+        let x = c.image(7).expect("xrgb32");
+        assert_eq!((x.chan, x.repl), (CHAN_XRGB32, false));
+        assert_eq!(x.rect, Rect::from_coords(1, 2, 9, 10));
+        assert_eq!(x.clipr, Rect::from_coords(1, 2, 4, 4), "clipr clipped to r");
+        assert_eq!(c.pixel(7, 1, 2), Some(0x1122_33FF));
+        let k = c.image(8).expect("grey8");
+        assert_eq!((k.chan, k.repl), (CHAN_GREY8, true));
+        assert_eq!(k.clipr, Rect::from_coords(-16, -16, 16, 16), "repl keeps clipr");
+        assert_eq!(c.pixel(8, 0, 0), Some(0xFFFF_FFFF));
+        let m = c.image(9).expect("cmap8");
+        assert_eq!((m.chan, m.rect), (CHAN_CMAP8, Rect::from_coords(0, 0, 2, 2)));
+        let r = Rect::from_coords(1, 2, 9, 10);
+        let mut helper = alloc(7, CHAN_XRGB32, r, false, 0x1122_3344);
+        helper[31..47].copy_from_slice(&rect_bytes(Rect::from_coords(0, 0, 4, 4)));
+        assert_eq!(helper, unhex(B_XRGB32));
+    }
+
+    #[test]
+    fn b_with_a_screen_id_is_an_unknown_screen() {
+        let mut dev = DrawDevice::with_screen(8, 8);
+        let (id, mut new) = client(&mut dev);
+        let mut p = unhex(B_XRGB32);
+        p[5] = 1;
+        p[9] = 1;
+        assert_eq!(dev.write(&mut new, &p, 0), Err("devdraw: unknown id for draw screen"));
+        assert!(dev.client(id).expect("client").image(7).is_none());
+        // Harvey reads screenid with BGSHORT; refresh only matters with a screen.
+        p[5] = 0;
+        p[7] = 1;
+        p[9] = 7;
+        dev.write(&mut new, &p, 0).expect("screen id 0x10000 is screen 0");
+        assert!(dev.client(id).expect("client").image(7).is_some());
+    }
+
+    #[test]
+    fn b_id_zero_or_in_use_is_eimageexists() {
+        let mut dev = DrawDevice::with_screen(8, 8);
+        let (_, mut new) = client(&mut dev);
+        let one = Rect::from_coords(0, 0, 1, 1);
+        assert_eq!(
+            dev.write(&mut new, &alloc(0, CHAN_RGBA32, one, false, 0), 0),
+            Err("devdraw: image id in use")
+        );
+        dev.write(&mut new, &alloc(1, CHAN_RGBA32, one, false, 0), 0).expect("first");
+        assert_eq!(
+            dev.write(&mut new, &alloc(1, CHAN_RGBA32, one, false, 0), 0),
+            Err("devdraw: image id in use")
+        );
+    }
+
+    #[test]
+    fn b_is_51_bytes_with_no_49_byte_or_padded_form() {
+        let mut dev = DrawDevice::with_screen(8, 8);
+        let (id, mut new) = client(&mut dev);
+        let one = Rect::from_coords(0, 0, 1, 1);
+        let p = alloc(1, CHAN_XRGB32, one, false, 0);
+        dev.write(&mut new, &p[..49], 0).expect("held");
+        assert_eq!(dev.client(id).expect("client").pending.len(), 49, "49 bytes is a short b");
+        dev.write(&mut new, &p[49..], 0).expect("completed");
+        let c = dev.client(id).expect("client");
+        assert!(c.pending.is_empty());
+        assert_eq!(c.image(1).expect("image").chan, CHAN_XRGB32);
+        // The retired padded layout (chan@14) now reads chan 0 at byte 10.
+        let mut padded = alloc::vec![0u8; 51];
+        padded[0] = b'b';
+        padded[1..5].copy_from_slice(&2u32.to_le_bytes());
+        padded[14..18].copy_from_slice(&CHAN_RGBA32.to_le_bytes());
+        padded[19..35].copy_from_slice(&rect_bytes(one));
+        assert!(dev.write(&mut new, &padded, 0).is_err());
+        assert!(dev.client(id).expect("client").image(2).is_none());
     }
 
     #[test]
