@@ -47,12 +47,18 @@
 //! Roaring bitmaps.  `mark_reclaimed` keeps a slot through the next sweep;
 //! `sweep_unreclaimed` clunks every active slot that was not marked
 //! reclaimed and resets the reclaim window.
+//!
+//! [`chunked`] is the growable sibling for owned, non-atomic values: chunks
+//! that never move once allocated, growth that can be allocated outside the
+//! caller's lock, and the same Roaring occupied-set bookkeeping.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering, fence};
 
 use crate::roaring::RoaringBitmap;
+
+pub mod chunked;
 
 /// State bit 0: a writer holds the slot (D-11).
 const WRITING: u64 = 1 << 0;
