@@ -30,6 +30,6 @@ bind -c /tmp /n/tmp || echo -n
 bind '#i/mouse' /dev/mouse
 
 ipconfig -D ether /net/ether0 || echo 'termrc: DHCP unavailable; continuing offline'
-cpusrv serve 'addr=0.0.0.0:564' 'dom=r9' 'factotum_rpc=/mnt/factotum/rpc' &
+cpusrv serve 'addr=0.0.0.0:17010' 'dom=r9' 'factotum_rpc=/mnt/factotum/rpc' &
 plumber &
 exec rio
