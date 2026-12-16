@@ -824,6 +824,11 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
     // device (port can't see PROC_TABLE; the devcons set_uart
     // dependency-inversion shape).
     port::devproc::set_post_hook(proc::post_note);
+    port::devproc::set_note_group_hooks(port::devproc::NoteGroupHooks {
+        noteid: proc::proc_noteid,
+        post: proc::post_note_group,
+        current: proc::current_pid,
+    });
     // devproc's proc-table hooks (ps(1)'s data source + init's
     // #p/N/ctl "pri" record) and devcons's #c/pid hook (getpid).
     port::devproc::set_proc_hooks(port::devproc::ProcHooks {

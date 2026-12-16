@@ -11,6 +11,11 @@
 //! works unmodified (there is no postnote syscall — the note arrives by
 //! a device write); delivery occurs on return to user mode.
 //!
+//! /proc/<pid>/notepg is the group path (the donor's Qnotepg): its open
+//! latches the addressed process's note group, and each write posts the
+//! note to every live user process in that group except the writer
+//! (pgrp.c's pgrpnote), so libc's `postnote(PNGROUP, pid, msg)` works too.
+//!
 //! The ps(1) contract: ps does
 //! `chdir("/proc")`, `open(".")`, and dirreadall — a DIRECTORY read of
 //! the root carrying one stat(5) wire entry per live pid, each named by
@@ -44,7 +49,7 @@
 //! Qid encoding: the
 //! root is path 0; a pid's directory is `pid*8`; its files are
 //! `pid*8 + slot` with note = 1, status = 2, args = 3, ctl = 4,
-//! dirty = 5, snap = 6.  Pids
+//! dirty = 5, snap = 6, notepg = 7.  Pids
 //! start at 1 and slots are < 8, so the kinds never collide (path/8 is
 //! the pid, path%8 the kind).  qid.vers carries the pid, as the donor's
 //! PID(q) does; the path encoding stays an internal choice.
@@ -68,6 +73,7 @@ const SLOT_ARGS: u64 = 3;
 const SLOT_CTL: u64 = 4;
 const SLOT_DIRTY: u64 = 5;
 const SLOT_SNAP: u64 = 6;
+const SLOT_NOTEPG: u64 = 7;
 
 /// The stat(5) wire's name for the root (the donor's procgen DEVDOTDOT
 /// name, "#p").
@@ -93,11 +99,12 @@ fn is_eve() -> bool {
 /// donor's default `p->procmode` (0640, proc.c); status is 0444.  args is
 /// read-only (0444) because there is no setargs operation. dirty/snap are binary
 /// files and are listed only when `ProcMigHooks` is registered.
-const PID_FILES: [(&[u8], u64, u32); 6] = [
+const PID_FILES: [(&[u8], u64, u32); 7] = [
     (b"args", SLOT_ARGS, 0o444),
     (b"ctl", SLOT_CTL, 0o640),
     (b"dirty", SLOT_DIRTY, 0o400),
     (b"note", SLOT_NOTE, 0o640),
+    (b"notepg", SLOT_NOTEPG, 0o640),
     (b"snap", SLOT_SNAP, 0o600),
     (b"status", SLOT_STATUS, 0o444),
 ];
@@ -124,6 +131,43 @@ pub fn set_post_hook(hook: PostHook) {
     let mut guard = POST_HOOK.lock(&node);
     assert!(guard.is_none(), "devproc: post hook registered twice");
     *guard = Some(hook);
+}
+
+/// The arch-side note-group hooks behind /proc/<pid>/notepg: `noteid`
+/// answers a live pid's note group (the open's latch), `post` delivers a
+/// note to every live user process of a group but the caller (pgrpnote:
+/// Moribund and kernel processes are skipped, per-process failures
+/// ignored), and `current` is the caller's pid (the donor's nonone test).
+#[derive(Clone, Copy)]
+pub struct NoteGroupHooks {
+    pub noteid: fn(u64) -> Result<u64>,
+    pub post: fn(u64, &[u8]),
+    pub current: fn() -> u64,
+}
+
+static NOTE_GROUP_HOOKS: Lock<Option<NoteGroupHooks>> = Lock::new("devproc-notepg", None);
+
+/// Register the arch-side note-group hooks, once, before the first exec.
+pub fn set_note_group_hooks(hooks: NoteGroupHooks) {
+    let node = LockNode::new();
+    let mut guard = NOTE_GROUP_HOOKS.lock(&node);
+    assert!(guard.is_none(), "devproc: note group hooks registered twice");
+    *guard = Some(hooks);
+}
+
+fn note_group_hooks() -> Result<NoteGroupHooks> {
+    let node = LockNode::new();
+    (*NOTE_GROUP_HOOKS.lock(&node)).ok_or("devproc: note group hooks not registered")
+}
+
+/// The donor's `nonone`: user `none` may touch only its own process,
+/// unless it is the hostowner.  Host tests without user hooks are not none.
+fn nonone(hooks: &NoteGroupHooks, pid: u64) -> Result<()> {
+    if pid == (hooks.current)() {
+        return Ok(());
+    }
+    let none = crate::devcons::current_user().is_ok_and(|u| u == b"none");
+    if none && !is_eve() { Err("devproc: permission denied") } else { Ok(()) }
 }
 
 /// The per-pid status/args data the arch side LENDS for one call: the
@@ -277,10 +321,13 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
 }
 
 /// Open `c`: the directories open OREAD (ps's `open(".")` + a pid dir's
-/// listing); status/args open OREAD; note/ctl open OWRITE (the
+/// listing); status/args open OREAD; note/ctl/notepg open OWRITE (the
 /// note discipline, extended to ctl).  Every other mode errors loudly —
-/// the scope guard is the open path.
+/// the scope guard is the open path.  A notepg open latches the target's
+/// note group on the chan, so later writes reach the group even after
+/// the process itself has gone (the donor's `c->pgrpid.vers`).
 pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
+    let mut noteid = 0;
     if c.qid.typ == QTDIR {
         if mode != OREAD {
             return Err("devproc: directories open OREAD only");
@@ -289,15 +336,22 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
         let slot = c.qid.path % 8;
         let ok = match slot {
             SLOT_STATUS | SLOT_ARGS | SLOT_DIRTY | SLOT_SNAP => mode == OREAD,
-            SLOT_NOTE | SLOT_CTL => mode == OWRITE,
+            SLOT_NOTE | SLOT_CTL | SLOT_NOTEPG => mode == OWRITE,
             _ => false,
         };
         if !ok {
             return Err("devproc: bad per-process file mode");
         }
+        if slot == SLOT_NOTEPG {
+            let pid = c.qid.path / 8;
+            let hooks = note_group_hooks()?;
+            nonone(&hooks, pid)?;
+            noteid = (hooks.noteid)(pid)?;
+        }
     }
     let mut nc = Chan::new(c.dev, c.qid, mode);
     nc.path = c.path.clone();
+    nc.noteid = noteid;
     Ok(nc)
 }
 
@@ -541,7 +595,7 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
                 let blob = proc_mig::encode_proc_snap(&data)?;
                 serve_at(&blob, buf, off)
             }
-            SLOT_NOTE => return Err("devproc: note files are write-only"),
+            SLOT_NOTE | SLOT_NOTEPG => return Err("devproc: note files are write-only"),
             SLOT_CTL => return Err("devproc: ctl files are write-only"),
             _ => return Err("devproc: read of unknown file"),
         }
@@ -556,6 +610,9 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
 /// decode the pid and file kind from the chan's qid.
 ///   * note (kind 1): bound the message to ERRMAX (the note buffer's
 ///     size, NUL-padded) and hand it to the arch-side post hook.
+///   * notepg (kind 7): the same bound, then the post to every member of
+///     the group the open latched but the writer; the count is the
+///     write's whatever the members took (pgrpnote).
 ///   * ctl (kind 4): parse `pri N` and record it via the arch-side
 ///     hooks (accepting + storing is the honest degradation — no
 ///     scheduler priority exists this era), `private` and `noswap` the
@@ -587,6 +644,16 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
                 return Err("devproc: note post hook not registered");
             };
             hook(pid, buf)?;
+            Ok(buf.len() as u64)
+        }
+        SLOT_NOTEPG => {
+            if buf.len() >= ERRMAX - 1 {
+                return Err("devproc: note too big");
+            }
+            if c.noteid == 0 {
+                return Err("devproc: notepg not open");
+            }
+            (note_group_hooks()?.post)(c.noteid, buf);
             Ok(buf.len() as u64)
         }
         SLOT_CTL => {

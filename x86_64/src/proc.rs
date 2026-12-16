@@ -4622,6 +4622,36 @@ pub fn note_pending() -> bool {
     }
 }
 
+/// devproc's notepg latch: a live pid's note group.
+pub fn proc_noteid(pid: u64) -> Result<u64> {
+    let node = LockNode::new();
+    let table = PROC_TABLE.lock(&node);
+    table
+        .procs
+        .iter()
+        .flatten()
+        .find(|p| p.pid == pid && p.state != ProcState::Moribund)
+        .map(|p| p.noteid)
+        .ok_or("devproc: no such process")
+}
+
+/// devproc's notepg write (the donor's pgrpnote): the note to every live
+/// user process of group `noteid` but the writer; Moribund members and
+/// full queues are skipped (push_note's refusals).
+pub fn post_note_group(noteid: u64, msg: &[u8]) {
+    post_note_group_except(noteid, msg, current().map(|p| p.pid));
+}
+
+fn post_note_group_except(noteid: u64, msg: &[u8], writer: Option<u64>) {
+    let node = LockNode::new();
+    let mut table = PROC_TABLE.lock(&node);
+    for p in table.procs.iter_mut().flatten() {
+        if p.noteid == noteid && !p.is_kproc && Some(p.pid) != writer {
+            let _ = push_note(p, msg);
+        }
+    }
+}
+
 /// devcons's DEL path — post a note to the note GROUPS of the given
 /// reader pids.
 pub fn post_note_group_of_members(readers: &[u64], msg: &[u8]) {

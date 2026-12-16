@@ -3838,6 +3838,36 @@ pub fn note_pending() -> bool {
     }
 }
 
+/// devproc's notepg latch: a live pid's note group.
+pub fn proc_noteid(pid: u64) -> Result<u64> {
+    let node = LockNode::new();
+    let table = PROC_TABLE.lock(&node);
+    table
+        .procs
+        .iter()
+        .flatten()
+        .find(|p| p.pid == pid && p.state != ProcState::Moribund)
+        .map(|p| p.noteid)
+        .ok_or("devproc: no such process")
+}
+
+/// devproc's notepg write (the donor's pgrpnote): the note to every live
+/// user process of group `noteid` but the writer; Moribund members and
+/// full queues are skipped (push_note's refusals).
+pub fn post_note_group(noteid: u64, msg: &[u8]) {
+    post_note_group_except(noteid, msg, current().map(|p| p.pid));
+}
+
+fn post_note_group_except(noteid: u64, msg: &[u8], writer: Option<u64>) {
+    let node = LockNode::new();
+    let mut table = PROC_TABLE.lock(&node);
+    for p in table.procs.iter_mut().flatten() {
+        if p.noteid == noteid && !p.is_kproc && Some(p.pid) != writer {
+            let _ = push_note(p, msg);
+        }
+    }
+}
+
 /// Post the console interrupt note to the groups of the supplied readers.
 pub fn post_note_group_of_members(readers: &[u64], msg: &[u8]) {
     let node = LockNode::new();
@@ -6770,6 +6800,60 @@ mod proc_info_tests {
         let node = LockNode::new();
         let mut table = PROC_TABLE.lock(&node);
         table.procs[usize::from(slot)] = None;
+    }
+}
+
+/// /proc/n/notepg's arch half (H27): the latch answers a live pid's group,
+/// and the post reaches the group's live user processes but the writer.
+#[cfg(test)]
+mod note_group_tests {
+    use super::{
+        LockNode, PROC_TABLE, ProcState, post_note_group_except, proc_noteid,
+        test_support::{mock_in_table, set_state},
+    };
+
+    fn notes(slot: u16) -> Vec<Vec<u8>> {
+        let node = LockNode::new();
+        let table = PROC_TABLE.lock(&node);
+        let p = table.procs[usize::from(slot)].as_ref().expect("the mock is in its slot");
+        p.note_queue.iter().map(|n| n.buf[..n.len].to_vec()).collect()
+    }
+
+    #[test]
+    fn a_group_note_reaches_every_live_user_member_but_the_writer() {
+        let mocks: Vec<(u16, u64)> = ["writer", "member", "other", "kproc", "dying", "outsider"]
+            .into_iter()
+            .map(mock_in_table)
+            .collect();
+        let group = proc_noteid(mocks[0].1).expect("a live pid has a group");
+        {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            for (i, (slot, _)) in mocks.iter().enumerate().take(5) {
+                let p = table.procs[usize::from(*slot)].as_mut().expect("the mock is in its slot");
+                p.noteid = group;
+                p.is_kproc = i == 3;
+            }
+        }
+        set_state(mocks[4].0, mocks[4].1, ProcState::Moribund);
+        assert_eq!(proc_noteid(mocks[1].1), Ok(group), "the latch reads the member's group");
+        assert!(proc_noteid(mocks[4].1).is_err(), "a Moribund pid has no group to latch");
+        assert_ne!(proc_noteid(mocks[5].1), Ok(group), "the outsider is in a group of its own");
+
+        post_note_group_except(group, b"hangup", Some(mocks[0].1));
+        let got: Vec<usize> = mocks.iter().map(|(slot, _)| notes(*slot).len()).collect();
+        assert_eq!(
+            got,
+            [0, 1, 1, 0, 0, 0],
+            "members only: not the writer, a kproc, the dying, or outsiders"
+        );
+        assert_eq!(notes(mocks[1].0), [b"hangup".to_vec()]);
+
+        let node = LockNode::new();
+        let mut table = PROC_TABLE.lock(&node);
+        for (slot, _) in mocks {
+            table.procs[usize::from(slot)] = None;
+        }
     }
 }
 

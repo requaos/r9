@@ -963,6 +963,11 @@ pub(crate) fn exec_prologue_with_bootargs(
     // inversion as devcons's Console::set_uart).  Before the first exec so
     // a /proc/N/note write from the very first process resolves.
     port::devproc::set_post_hook(proc::post_note);
+    port::devproc::set_note_group_hooks(port::devproc::NoteGroupHooks {
+        noteid: proc::proc_noteid,
+        post: proc::post_note_group,
+        current: proc::current_pid,
+    });
     // devproc's proc-table hooks — the ps(1) data source
     // (the /proc root's live-pid listing + the per-pid status/args) and
     // init's #p/N/ctl "pri 10" record — and devcons's #c/pid hook (libc

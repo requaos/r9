@@ -855,7 +855,7 @@ fn devproc_parity_qids_ctl_pri_and_note_bound() {
     let files = listing(&lb[..n]);
     assert_eq!(
         files.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
-        ["args", "ctl", "note", "status"]
+        ["args", "ctl", "note", "notepg", "status"]
     );
     for f in &files {
         assert_eq!(f.vers, 2, "every per-pid file carries the pid in qid.vers");

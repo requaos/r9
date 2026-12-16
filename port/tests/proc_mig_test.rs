@@ -318,7 +318,11 @@ fn proc_mig_ctl_dirty_snap_surface() {
     // -- Before the arch backend registers, the migration files are absent
     //    from the listing, walkable by name, and read cleanly as unsupported.
     let names: Vec<String> = pid_listing(PID).into_iter().map(|e| e.0).collect();
-    assert_eq!(names, ["args", "ctl", "note", "status"], "no migration files without hooks");
+    assert_eq!(
+        names,
+        ["args", "ctl", "note", "notepg", "status"],
+        "no migration files without hooks"
+    );
     let mut unsupported = open_pid_file(PID, b"dirty", OREAD);
     assert_eq!(read_snapshot(&mut unsupported), Err(MIG_NOT_SUPPORTED));
     let mut unsupported = open_pid_file(PID, b"snap", OREAD);
@@ -330,7 +334,7 @@ fn proc_mig_ctl_dirty_snap_surface() {
     // -- With hooks the pid dir advertises the binary pair, read-only.
     let entries = pid_listing(PID);
     let names: Vec<&str> = entries.iter().map(|e| e.0.as_str()).collect();
-    assert_eq!(names, ["args", "ctl", "dirty", "note", "snap", "status"]);
+    assert_eq!(names, ["args", "ctl", "dirty", "note", "notepg", "snap", "status"]);
     let dirty_entry = entries.iter().find(|e| e.0 == "dirty").unwrap();
     let snap_entry = entries.iter().find(|e| e.0 == "snap").unwrap();
     assert_eq!(dirty_entry.2, 0o400, "dirty is read-only");

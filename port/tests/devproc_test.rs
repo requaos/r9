@@ -229,7 +229,7 @@ fn devproc_root_status_args_ctl_and_note_surface() {
     let mut d = devproc::open(&d, OREAD).expect("the pid dir opens OREAD");
     let n = devproc::read(&mut d, &mut buf, u64::MAX).expect("the pid dir reads");
     let names: Vec<String> = parse_dir(&buf[..n as usize]).into_iter().map(|e| e.0).collect();
-    assert_eq!(names, ["args", "ctl", "note", "status"], "the pid dir's file set");
+    assert_eq!(names, ["args", "ctl", "note", "notepg", "status"], "the pid dir's file set");
 
     // -- status: ≥12 whitespace-separated fields in devproc.c's order
     //    (ps.c's tokenizer map: [0] name, [1] user, [2] state,
