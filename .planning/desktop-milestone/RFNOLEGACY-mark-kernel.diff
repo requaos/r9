@@ -1,0 +1,134 @@
+diff --git a/aarch64/src/syscall.rs b/aarch64/src/syscall.rs
+index 9d001cfb..76e95e60 100644
+--- a/aarch64/src/syscall.rs
++++ b/aarch64/src/syscall.rs
+@@ -937,7 +937,7 @@ fn sys_mount(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+     let Some(mut chan) = proc.fd_take(fd) else {
+         return err(proc, "mount: bad fd");
+     };
+-    let legacy_wire = chan.untrusted_wire;
++    let legacy_wire = port::legacy_9p::legacy_mount_fd(&chan);
+     if proc.no_legacy && legacy_wire {
+         proc.fd_store(fd, chan);
+         return err(proc, "mount: permission denied: RFNOLEGACY");
+diff --git a/port/src/devmnt.rs b/port/src/devmnt.rs
+index abfaf6d1..0239af7b 100644
+--- a/port/src/devmnt.rs
++++ b/port/src/devmnt.rs
+@@ -2297,6 +2297,7 @@ pub fn walk_with_deadline(
+     nc.mnt = Some(mnt.clone());
+     nc.mnt_fid = Some(Arc::new(newfid));
+     nc.devno = mnt.id;
++    nc.untrusted_wire = c.untrusted_wire;
+     nc.path = c.path.clone();
+     nc.path.push(b'/');
+     nc.path.extend_from_slice(name);
+@@ -2319,6 +2320,7 @@ pub fn clone_chan(c: &Chan) -> Result<Chan> {
+     nc.mnt = Some(mnt.clone());
+     nc.mnt_fid = Some(Arc::new(newfid));
+     nc.devno = mnt.id;
++    nc.untrusted_wire = c.untrusted_wire;
+     nc.path = c.path.clone();
+     Ok(nc)
+ }
+@@ -2344,6 +2346,7 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
+     nc.mnt = Some(mnt.clone());
+     nc.mnt_fid = c.mnt_fid.clone();
+     nc.devno = mnt.id;
++    nc.untrusted_wire = c.untrusted_wire;
+     nc.path = c.path.clone();
+     // Expose the clamped `iounit` through `#d/Nctl` so libdraw can size
+     // its buffer without splitting a draw message across RPCs.
+diff --git a/port/src/legacy_9p.rs b/port/src/legacy_9p.rs
+index eebcaa5f..29f31ea4 100644
+--- a/port/src/legacy_9p.rs
++++ b/port/src/legacy_9p.rs
+@@ -27,7 +27,7 @@ use zeroize::Zeroize;
+ 
+ use crate::chan::msg::{self, Msg};
+ use crate::chan::wire;
+-use crate::dat::{Chan, Qid};
++use crate::dat::{Chan, DEV_SSL, Qid};
+ use crate::exportfs::{ExportVfs, dispatch_base};
+ use crate::mcslock::{Lock, LockNode};
+ 
+@@ -341,6 +341,14 @@ pub fn mark_untrusted(c: &mut Chan) {
+     c.untrusted_wire = true;
+ }
+ 
++/// Whether a 9P conversation `sys_mount` is handed is a legacy wire: one
++/// already marked, or a `#D` ssl session (rc4/sha1 keyed outside the
++/// domain — Harvey `cpu -R` and `import -E ssl`).  A `#|` pipe is a local
++/// server's or cpusrv's sealed bridge, and is not.
++pub fn legacy_mount_fd(c: &Chan) -> bool {
++    c.untrusted_wire || c.dev == DEV_SSL
++}
++
+ fn encode_body(message: &Msg) -> core::result::Result<Vec<u8>, &'static str> {
+     if let Msg::Rread { data } = message {
+         // Cleartext `Rread` carries `count[4] data[count]` without 4096-byte page padding.
+diff --git a/port/tests/devmnt_test.rs b/port/tests/devmnt_test.rs
+index 3c5e448d..4fc51efb 100644
+--- a/port/tests/devmnt_test.rs
++++ b/port/tests/devmnt_test.rs
+@@ -1937,3 +1937,18 @@ fn wstat_chan_refuses_a_non_mount_chan() {
+         Err("wstat: device does not implement wstat")
+     );
+ }
++
++#[test]
++fn a_legacy_mark_survives_walk_clone_and_open() {
++    let (fake, _fids, _clunked, _writes) = FakeServer::new_with_writes();
++    let (r, w) = fake.split();
++    let mnt = Mnt::negotiate(r, w, 0).expect("negotiate");
++    let mut root = devmnt::attach(&Arc::new(mnt), b"").expect("attach");
++    let plain = devmnt::walk(&root, b"top.txt").expect("walk");
++    assert!(!plain.untrusted_wire, "an unmarked mount stays unmarked");
++    root.untrusted_wire = true;
++    let leaf = devmnt::walk(&root, b"top.txt").expect("walk top.txt");
++    assert!(leaf.untrusted_wire, "the walk carries the mark");
++    assert!(devmnt::clone_chan(&root).expect("clone").untrusted_wire, "the clone carries it");
++    assert!(devmnt::open(&leaf, OREAD).expect("open").untrusted_wire, "the open carries it");
++}
+diff --git a/port/tests/legacy_9p_test.rs b/port/tests/legacy_9p_test.rs
+index b8f7c5d3..25f23464 100644
+--- a/port/tests/legacy_9p_test.rs
++++ b/port/tests/legacy_9p_test.rs
+@@ -10,10 +10,10 @@
+ use port::chan::msg::{self, Msg};
+ use port::chan::NOTAG;
+ use port::chan::wire;
+-use port::dat::{Chan, DEV_PIPE, OREAD, Qid, QTDIR};
++use port::dat::{Chan, DEV_PIPE, DEV_SSL, OREAD, Qid, QTDIR};
+ use port::exportfs::{ExportVfs, SimpleVfs};
+ use port::legacy_9p::{
+-    BounceFrame, LegacyDialect, LegacySession, cache_clean_count, mark_untrusted,
++    BounceFrame, LegacyDialect, LegacySession, cache_clean_count, legacy_mount_fd, mark_untrusted,
+     set_cache_clean_hook,
+ };
+ use port::namec;
+@@ -210,3 +210,11 @@ fn untrusted_wire_survives_dup_and_clone_and_is_refused_under_no_legacy() {
+     };
+     assert!(!legacy_refusal(&pipe_err), "the gate is off: {pipe_err}");
+ }
++
++#[test]
++fn an_ssl_session_is_a_legacy_mount_and_a_pipe_is_not() {
++    let q = Qid { path: 1, vers: 0, typ: 0 };
++    assert!(legacy_mount_fd(&Chan::new(DEV_SSL, q, 2)), "#D ssl is keyed outside the domain");
++    assert!(!legacy_mount_fd(&Chan::new(DEV_PIPE, q, 2)), "a local server's or cpusrv's pipe");
++    assert!(legacy_mount_fd(&untrusted()), "a marked chan stays legacy");
++}
+diff --git a/x86_64/src/syscall.rs b/x86_64/src/syscall.rs
+index c71a10e3..bf338a4a 100644
+--- a/x86_64/src/syscall.rs
++++ b/x86_64/src/syscall.rs
+@@ -941,7 +941,7 @@ fn sys_mount(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+     let Some(mut chan) = proc.fd_take(fd) else {
+         return err(proc, "mount: bad fd");
+     };
+-    let legacy_wire = chan.untrusted_wire;
++    let legacy_wire = port::legacy_9p::legacy_mount_fd(&chan);
+     if proc.no_legacy && legacy_wire {
+         proc.fd_store(fd, chan);
+         return err(proc, "mount: permission denied: RFNOLEGACY");
