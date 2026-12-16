@@ -12,8 +12,9 @@
 //! `--rbac-key` or the sidecar `<policy>.pub`.  `--ctl` names the synthetic
 //! control file (default `/adm/ctl`); `snap`/`gc`/`rbac-reload`/`stats`
 //! are written to it and its read returns the last output.  `--post-srv`
-//! posts the server's end of a pipe as `/srv/<name>` through
-//! `std::os::r9::post_service` on r9 targets.
+//! starts a detached server (this image again) that posts the client end
+//! of a pipe as `/srv/<name>` through `std::os::r9::post_service` and
+//! serves it; the caller returns once the posting is there.
 
 #![forbid(unsafe_code)]
 // r9's target spec names its OS `r9`; the host rustc's list does not.
@@ -52,6 +53,10 @@ fn main() {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
+    let (child, args) = match args.split_first() {
+        Some((first, rest)) if first == r9_9p::post::CHILD => (true, rest),
+        _ => (false, args),
+    };
     let mut dev_path = None;
     let mut listen = None;
     let mut stdio = false;
@@ -116,6 +121,11 @@ fn run(args: &[String]) -> Result<(), String> {
     let transports = (stdio as usize) + (listen.is_some() as usize) + (post_srv.is_some() as usize);
     if transports != 1 {
         return Err("name exactly one of --listen, --stdio and --post-srv".to_string());
+    }
+    // As lib9p's postmountsrv: the caller starts the server, which opens
+    // the device and posts, and returns once the posting is there.
+    if let (Some(name), false) = (&post_srv, child) {
+        return detach(name, args);
     }
 
     let dev = FileBlockDev::open(&dev_path).map_err(|error| format!("{dev_path}: {error}"))?;
@@ -244,6 +254,35 @@ impl Write for Stdio {
     }
 }
 
+/// The caller's half: start this image again as the server, with the
+/// conversation on its standard input and the end to post on its standard
+/// output, and wait for `/srv/<name>`.
+#[cfg(target_os = "r9")]
+fn detach(name: &str, args: &[String]) -> Result<(), String> {
+    use r9_9p::post::{CHILD, self_program, spawn_server, wait_for_posting};
+    use std::os::fd::OwnedFd;
+    use std::path::Path;
+
+    let srv = Path::new("/srv").join(name);
+    if srv.exists() {
+        return Err(format!("post {}: exists", srv.display()));
+    }
+    let (server, client) = io::pipe().map_err(|error| format!("pipe: {error}"))?;
+    let program = self_program().map_err(|error| format!("current_exe: {error}"))?;
+    let child_args = std::iter::once(CHILD.to_string()).chain(args.iter().cloned());
+    let mut child =
+        spawn_server(&program, child_args, OwnedFd::from(server), Some(OwnedFd::from(client)))
+            .map_err(|error| format!("starting the server: {error}"))?;
+    wait_for_posting(&srv, &mut child)
+}
+
+#[cfg(not(target_os = "r9"))]
+fn detach(_name: &str, _args: &[String]) -> Result<(), String> {
+    Err("--post-srv is an r9 target's /srv posting; this host has none".to_string())
+}
+
+/// The serving child: posts its standard output, the client end, and
+/// serves its standard input while the posting lasts.
 #[cfg(target_os = "r9")]
 fn post_and_serve(
     name: &str,
@@ -254,12 +293,12 @@ fn post_and_serve(
     show_stats: bool,
 ) -> Result<(), String> {
     use std::fs::File;
-    use std::os::fd::{AsFd, OwnedFd};
+    use std::os::fd::AsFd;
     use std::os::r9::post_service;
 
-    let (server_end, speaker) = io::pipe().map_err(|error| format!("pipe: {error}"))?;
-    let mut conn = File::from(OwnedFd::from(server_end));
-    let posting = post_service(name, speaker.as_fd())
+    let input = io::stdin().as_fd().try_clone_to_owned().map_err(|e| format!("stdin: {e}"))?;
+    let mut conn = File::from(input);
+    let posting = post_service(name, io::stdout().as_fd())
         .map_err(|error| format!("post /srv/{name}: {error}"))?;
     eprintln!("fossilsrv: posted /srv/{name}");
     let (_, outcome) = converse(fs, options, ctl, trust_key, &mut conn);
@@ -296,5 +335,15 @@ mod tests {
         assert!(run(&args(&["--dev", "/tmp/nope", "--stdio", "--post-srv", "x"])).is_err());
         assert!(run(&args(&["--dev", "/tmp/nope", "--stdio", "--budget", "15"])).is_err());
         assert!(run(&args(&["--dev", "/tmp/nope", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn a_posting_server_detaches_before_it_opens_the_device() {
+        let detached = run(&args(&["--dev", "/nonexistent/dev", "--post-srv", "f"])).unwrap_err();
+        assert!(detached.contains("this host has none"), "{detached}");
+        let child =
+            run(&args(&[r9_9p::post::CHILD, "--dev", "/nonexistent/dev", "--post-srv", "f"]))
+                .unwrap_err();
+        assert!(child.contains("/nonexistent/dev"), "{child}");
     }
 }
