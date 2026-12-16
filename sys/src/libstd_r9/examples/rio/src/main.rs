@@ -46,7 +46,8 @@ fn exec_window_shell(srv_path: &str) -> std::io::Result<()> {
 
     rfork_self(Rfork::RFNAMEG)?;
     let srv = OpenOptions::new().read(true).write(true).open(srv_path)?;
-    mount(srv.as_fd(), None, Path::new("/dev"), MountFlags::MBEFORE, "")?;
+    let winid = std::env::var("winid").unwrap_or_default();
+    mount(srv.as_fd(), None, Path::new("/dev"), MountFlags::MBEFORE, &winid)?;
     drop(srv);
     let err = Command::new("/bin/rc").arg("-i").exec();
     Err(err)
