@@ -169,6 +169,10 @@ impl MeshSession {
 /// principal's decimal uid, or the local name `owner` gives that one
 /// principal.  A name the client sent is accepted only when it is that
 /// name; it never replaces it.
+///
+/// This is the one identity step: when the signed user directory
+/// (`/n/dom/<dom>/users`) lands it becomes "refuse an interactive session
+/// unless the principal is listed", the listed name standing for the uid.
 pub fn derive_user(
     principal_uid: u32,
     cert_flags: u8,

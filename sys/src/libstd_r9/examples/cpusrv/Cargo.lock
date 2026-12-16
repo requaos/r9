@@ -112,8 +112,10 @@ name = "cpusrv"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "factotum",
  "meshsession",
  "r9-9p",
+ "r9-cmdlib",
  "r9term-draw",
  "r9term-proto",
  "r9term-vfs",
@@ -213,6 +215,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ds"
+version = "0.1.0"
+
+[[package]]
 name = "ed25519"
 version = "2.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -232,6 +238,16 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "factotum"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "ds",
+ "r9-9p",
+ "r9-cmdlib",
 ]
 
 [[package]]
@@ -282,6 +298,10 @@ checksum = "bddab54b28b8a2c2c8b5c976a5a325b3f166910cf5b0f64f0a415e9317072a89"
 dependencies = [
  "typenum",
 ]
+
+[[package]]
+name = "init"
+version = "0.1.0"
 
 [[package]]
 name = "inout"
@@ -335,6 +355,13 @@ dependencies = [
 [[package]]
 name = "r9-9p"
 version = "0.1.0"
+
+[[package]]
+name = "r9-cmdlib"
+version = "0.1.0"
+dependencies = [
+ "init",
+]
 
 [[package]]
 name = "r9term-draw"
