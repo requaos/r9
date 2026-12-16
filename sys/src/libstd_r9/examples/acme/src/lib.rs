@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod addr;
+pub mod exec;
 pub mod fs;
 pub mod gpui_view;
 pub mod layout;
