@@ -254,10 +254,55 @@ impl<O: shared::NamespaceOps> shared::NamespaceOps for Traced<'_, O> {
     fn set_env(&mut self, name: &str, value: &str) -> Result<(), String> {
         self.inner.set_env(name, value)
     }
+
+    fn hold_factotum(&mut self, srv: &str) -> Result<bool, String> {
+        self.inner.hold_factotum(srv)
+    }
+
+    fn mount_held_factotum(&mut self) -> Result<(), String> {
+        self.trace(format_args!("mount -b $factotum {}", shared::FACTOTUM_MTPT));
+        self.inner.mount_held_factotum()
+    }
+
+    fn mesh_admit(&mut self, dom: &str) -> Result<(), String> {
+        self.inner.mesh_admit(dom)
+    }
+
+    fn mesh_node(&mut self, dom: &str, host: &str) -> Result<String, String> {
+        self.inner.mesh_node(dom, host)
+    }
+
+    fn mount_sealed(
+        &mut self,
+        source: &shared::MeshSource,
+        target: &str,
+        flags: shared::NsFlags,
+        spec: &str,
+    ) -> Result<(), String> {
+        self.trace(format_args!("mount -k {}{source:?} {target}", flag_letters(flags)));
+        self.inner.mount_sealed(source, target, flags, spec)
+    }
+}
+
+/// The domain's checks for a session's mesh mounts: the CRL through the
+/// session factotum's `mesh_ca`/`mesh_crl` keys, the node from the
+/// domain's tree.
+pub struct DomainMesh;
+
+impl shared::MeshPolicy for DomainMesh {
+    fn admit(&mut self, dom: &str) -> Result<(), String> {
+        meshsession::LiveCrl::for_domain(dom, shared::FACTOTUM_CTL)?.admit_new()
+    }
+
+    fn node(&mut self, dom: &str, host: &str) -> Result<String, String> {
+        let addrs = meshsession::peers::host_addrs(host);
+        meshsession::peers::lookup_node(&meshsession::peers::dom_root(dom), host, &addrs)
+    }
 }
 
 /// `newns` or `addns` over `ops` for `user`, as the invocation asks; the
-/// report's lines go to stderr under `-d`, as the donor's do.
+/// report's lines go to stderr under `-d`, as the donor's do, and its mesh
+/// warnings always.
 pub fn build<O: shared::NamespaceOps>(
     ops: &mut O,
     invocation: &Invocation,
@@ -269,10 +314,9 @@ pub fn build<O: shared::NamespaceOps>(
     } else {
         shared::load(&mut traced, user, Some(&invocation.file))?
     };
-    if invocation.debug {
-        for line in &report.errors {
-            eprintln!("newns: {line}");
-        }
+    let said = if invocation.debug { &report.errors } else { &report.warnings };
+    for line in said {
+        eprintln!("newns: {line}");
     }
     Ok(report)
 }
@@ -299,7 +343,7 @@ pub fn main(args: &[String]) -> i32 {
     let user = fs::read("/dev/user")
         .map(|bytes| String::from_utf8_lossy(&bytes).trim_end().to_string())
         .unwrap_or_else(|_| "none".into());
-    let mut live = shared::LiveNamespace;
+    let mut live = shared::SessionNamespace::new(Some(Box::new(DomainMesh)));
     if let Err(error) = build(&mut live, &invocation, &user) {
         eprintln!("newns: {error}");
     }
@@ -604,6 +648,92 @@ clear
         let invocation = parse(&strings(&["-a", "-n", "/tmp/ns.test"])).unwrap();
         build(&mut added, &invocation, "ada").unwrap();
         assert_eq!(added.log, strings(&["bind /a /b"]));
+    }
+
+    /// `-d`'s tracer forwards the session factotum and the mesh calls, so
+    /// `auxtools newns` makes the sealed mount the shared core asks for.
+    struct Session {
+        log: Vec<String>,
+    }
+
+    impl shared::NamespaceOps for Session {
+        fn new_namespace(&mut self) -> Result<(), String> {
+            self.log.push("rfork".into());
+            Ok(())
+        }
+        fn clear_namespace(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn bind(&mut self, _: &str, _: &str, _: shared::NsFlags) -> Result<(), String> {
+            Ok(())
+        }
+        fn mount(&mut self, s: &str, _: &str, _: &str, _: shared::NsFlags) -> Result<(), String> {
+            self.log.push(format!("plain {s}"));
+            Ok(())
+        }
+        fn unmount(&mut self, _: Option<&str>, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn chdir(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn import(&mut self, _: &str, _: &str, _: &str, _: shared::NsFlags) -> Result<(), String> {
+            Ok(())
+        }
+        fn read_file(&mut self, _: &str) -> Result<Vec<u8>, String> {
+            Ok(b"mount -k dom=r9 tcp!fs!17010 /n/home /usr/ada\nmount tcp!fs /n/x\n".to_vec())
+        }
+        fn env(&mut self, name: &str) -> Option<String> {
+            (name == "factotum").then(|| "/srv/factotum.ada.1".into())
+        }
+        fn set_env(&mut self, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn hold_factotum(&mut self, srv: &str) -> Result<bool, String> {
+            self.log.push(format!("hold {srv}"));
+            Ok(true)
+        }
+        fn mount_held_factotum(&mut self) -> Result<(), String> {
+            self.log.push("factotum".into());
+            Ok(())
+        }
+        fn mesh_admit(&mut self, dom: &str) -> Result<(), String> {
+            self.log.push(format!("admit {dom}"));
+            Ok(())
+        }
+        fn mesh_node(&mut self, _: &str, host: &str) -> Result<String, String> {
+            Ok(format!("node-of-{host}"))
+        }
+        fn mount_sealed(
+            &mut self,
+            source: &shared::MeshSource,
+            target: &str,
+            _: shared::NsFlags,
+            spec: &str,
+        ) -> Result<(), String> {
+            self.log.push(format!("sealed {source:?} {target} {spec}"));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn build_forwards_the_session_factotum_and_the_sealed_mount() {
+        let mut session = Session { log: Vec::new() };
+        let invocation = parse(&strings(&["-d", "rc"])).unwrap();
+        let report = build(&mut session, &invocation, "ada").unwrap();
+        assert_eq!(
+            session.log,
+            strings(&[
+                "hold /srv/factotum.ada.1",
+                "rfork",
+                "factotum",
+                "admit r9",
+                "sealed Dial { host: \"fs\", port: 17010 } /n/home \
+                 dom=r9 node=node-of-fs aname=/usr/ada",
+            ])
+        );
+        assert_eq!(report.warnings.len(), 1, "the plain tcp line: {report:?}");
+        assert!(report.warnings[0].contains("plain 9P over the network is refused"));
     }
 
     #[test]

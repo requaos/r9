@@ -15,6 +15,8 @@ cfb = "0.17"
 crypto = { path = "../../../../../crypto" }
 html5gum = { version = "0.9", default-features = false }
 init = { path = "../init" }
+# newns's mesh mounts: the domain CRL and the node a host is (login step 10).
+meshsession = { path = "../meshsession" }
 r9-9p = { path = "../r9-9p" }
 zeroize = { version = "=1.9.2", features = ["alloc"] }
 

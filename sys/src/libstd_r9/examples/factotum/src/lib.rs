@@ -852,6 +852,28 @@ mod noise_ik_tests {
         assert_eq!(grant[26], CertFlags::NODE, "the caller's certificate flags");
     }
 
+    /// A client start beside a machine `mesh_id` is the logged-in user's
+    /// (`user=`, as login tags it): an `MAEAD` mount is the user's.
+    #[test]
+    fn factotum_noise_ik_client_prefers_the_logged_in_users_mesh_id() {
+        const USER_SEED: [u8; 32] = [0x55; 32];
+        let mut ctx = Ctx::new();
+        add_mesh_keys(&mut ctx);
+        ctx.ctl(&format!(
+            "key proto=mesh_id role=client dom={DOM} user=ada !priv={} cert={}",
+            hex(&USER_SEED),
+            cert_hex_flags(USER_SEED, 21, 2001, CertFlags::NODE | CertFlags::USER)
+        ));
+        let (client_done, server_done) = run_handshake(&mut ctx);
+        assert!(client_done.starts_with(b"ok done "), "{client_done:?}");
+        assert_eq!(
+            &server_done[72..88],
+            &node_id_from_pubkey(&X25519.pubkey_from_secret(&USER_SEED)),
+            "the server saw the user's key, not the machine's listed first"
+        );
+        assert_eq!(&server_done[88..92], &2001u32.to_le_bytes(), "the user's principal");
+    }
+
     /// Drive the Noise client/server RPC through Msg1 and return the
     /// server's reply text (the CRL refusal rides here).
     fn noise_server_refusal(ctx: &mut Ctx) -> String {

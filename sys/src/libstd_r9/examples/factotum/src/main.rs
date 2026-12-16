@@ -31,7 +31,7 @@ mod r9_shell {
     use factotum::fs::{FactotumConfig, FactotumFs};
     use factotum::getkey::{Cons, prompt_for_key, readcons, unlock_prompt};
     use factotum::login::{
-        FileFactotum, LOGIN_KEYS, STALE_CRL_WARNING, console_login, load_public_keys,
+        FileFactotum, LOGIN_KEYS, STALE_CRL_WARNING, console_login, load_public_keys, session_env,
     };
     use std::process::Command;
     use factotum::ndb;
@@ -357,12 +357,12 @@ mod r9_shell {
         if let Err(e) = mount_srv("/mnt") {
             return fatal(&e);
         }
+        // newns's RFCNAMEG drops that mount; $factotum has it hold the post
+        // and mount it before the namespace file's mesh lines.
         let home = format!("/usr/{user}");
         let mut rc = Command::new("/bin/auxtools");
         rc.args(["newns", "/bin/rc", "-li"])
-            .env("service", "con")
-            .env("user", user)
-            .env("home", &home)
+            .envs(session_env(user, &srv))
             .current_dir(if Path::new(&home).is_dir() { home.as_str() } else { "/" });
         match rc.status() {
             Ok(s) if s.success() => ExitCode::SUCCESS,

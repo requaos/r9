@@ -396,7 +396,7 @@ mod tests {
         fn setup_namespace(&mut self, user: &str) -> Result<newns::Report, String> {
             self.calls.push("newns".into());
             self.namespace = Some((user.into(), "/lib/namespace".into()));
-            Ok(newns::Report { errors: self.ns_errors.clone() })
+            Ok(newns::Report { errors: self.ns_errors.clone(), ..Default::default() })
         }
 
         fn rc(&mut self, args: &[String]) -> Result<String, String> {

@@ -405,3 +405,17 @@ fn the_committed_desktop_fixtures_are_current_and_glenda_logs_in() {
     assert!(!ok.crl_stale);
     assert_eq!(host.hostowner.as_deref(), Some("glenda"));
 }
+
+#[test]
+fn the_console_session_names_its_factotum_for_newns() {
+    let env = session_env("ada", "factotum.ada.42");
+    assert_eq!(env[3], ("factotum", "/srv/factotum.ada.42".to_string()));
+    assert_eq!(
+        env[..3],
+        [
+            ("service", "con".to_string()),
+            ("user", "ada".to_string()),
+            ("home", "/usr/ada".to_string()),
+        ]
+    );
+}

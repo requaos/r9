@@ -32,4 +32,13 @@ bind '#i/mouse' /dev/mouse
 ipconfig -D ether /net/ether0 || echo 'termrc: DHCP unavailable; continuing offline'
 cpusrv serve 'addr=0.0.0.0:17010' 'dom=r9' 'factotum_rpc=/mnt/factotum/rpc' &
 plumber &
+# Login step 10: with $meshfs set, rio's name space gains /lib/namespace.mesh,
+# sealed mesh mounts made with the logged-in user's key.  $factotum is set
+# only now, so cpusrv's remote sessions never take this factotum.
+if (! ~ $#meshfs 0) {
+	if (~ $#dom 0)
+		dom=r9
+	factotum=/srv/factotum
+	exec auxtools newns -a -n /lib/namespace.mesh rio
+}
 exec rio
