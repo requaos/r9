@@ -33,9 +33,12 @@ fn dispatch(
 ) -> Result<(), String> {
     match tool {
         "bmp" | "gif" | "ico" | "jpg" | "png" | "ppm" | "tga" | "yuv" | "v210" => {
-            encode_tool(tool, args, stdin, stdout)
+            crate::jpgtools::show_tool(tool, args, stdin, stdout, stderr)
         }
-        "togif" | "toico" | "topng" | "toppm" => decode_tool(tool, args, stdin, stdout),
+        "topng" => crate::jpgtools::topng(args, stdin, stdout),
+        "toppm" => crate::jpgtools::toppm(args, stdin, stdout),
+        "togif" => crate::jpgtools::togif(args, stdin, stdout),
+        "toico" => crate::jpgtools::toico(args, stdin, stdout),
         "crop" => crop_tool(args, stdin, stdout),
         "resample" => resample_tool(args, stdin, stdout),
         "colors" => colors_tool(args, stdout),
@@ -119,21 +122,6 @@ fn decode_any(data: &[u8]) -> Result<Image, String> {
             return Ok(image);
         }
     codec::decode(data, None)
-}
-
-fn encode_tool(tool: &str, args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> Result<(), String> {
-    let format = Format::from_name(tool).ok_or("unknown format")?;
-    let data = read_input(args, stdin)?;
-    let image = decode_any(&data)?;
-    let encoded = codec::encode(&image, format);
-    write_output(args, stdout, &encoded)
-}
-
-fn decode_tool(tool: &str, args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> Result<(), String> {
-    let format = Format::from_name(tool.trim_start_matches("to")).ok_or("unknown format")?;
-    let data = read_input(args, stdin)?;
-    let image = codec::decode(&data, Some(format))?;
-    write_output(args, stdout, &codec::encode_plan9(&image))
 }
 
 fn crop_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> Result<(), String> {
