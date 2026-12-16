@@ -500,6 +500,7 @@ mod tests {
             "std/src/sys/stdio/r9.rs",
             "std/src/sys/args/r9.rs",
             "std/src/sys/fs/r9.rs",
+            "std/src/sys/fs/r9/nulldir.rs",
             "std/src/sys/pal/r9/futex.rs",
             "std/src/sys/pal/r9/waiters.rs",
             "std/src/sys/pal/r9/family.rs",
