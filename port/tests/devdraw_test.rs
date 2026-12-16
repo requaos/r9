@@ -25,7 +25,7 @@ fn new_client(dev: &mut DrawDevice) -> (u32, port::dat::Chan) {
     let root = dev.attach();
     let new = dev.walk(&root, b"new").expect("walk new");
     let mut new = dev.open(&new, ORDWR).expect("open new");
-    let mut buf = [0u8; 64];
+    let mut buf = [0u8; 144];
     let n = dev.read(&mut new, &mut buf, 0).expect("read client info");
     let text = String::from_utf8_lossy(&buf[..n as usize]);
     let id: u32 = text.split_ascii_whitespace().next().unwrap().parse().unwrap();
@@ -179,11 +179,8 @@ fn alloc_load_draw_and_flush_are_pixel_exact() {
     dev.write(&mut data, b"v", 0).expect("flush");
     assert!(dev.client_mut(id).unwrap().take_dirty().is_empty());
     let mut refresh = open_file(&mut dev, id, b"refresh", OREAD);
-    let mut rects = [0u8; 16];
-    let n = dev.read(&mut refresh, &mut rects, 0).expect("refresh");
-    assert_eq!(n, 16);
-    assert_eq!(i32::from_le_bytes(rects[0..4].try_into().unwrap()), 0);
-    assert_eq!(i32::from_le_bytes(rects[8..12].try_into().unwrap()), 2);
+    let mut rects = [0u8; 20];
+    assert!(dev.read(&mut refresh, &mut rects, 0).is_err(), "a flush queues no refresh record");
 
     dev.close(&new);
     dev.close(&data);
