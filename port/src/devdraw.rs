@@ -4,7 +4,7 @@
 //! its own `Framebuffer2D` and returns that client's exclusive `ctl`, as in
 //! draw(3): the 144-byte info read, 4-byte image-id writes and r9's text
 //! verbs.  `data` carries the Plan 9 binary opcode stream
-//! (`b c d D f n N o O r v y Y`) and reads back an `r` result; `refresh`
+//! (`b c d D e E f L n N o O p P r v y Y`) and reads back an `r` result; `refresh`
 //! blocks for 20-byte `id rect` records; `colormap` is 256 text lines.
 //!
 //! Every image carries `gpu_res_id: Option<u32>`.  When a `'d'` that
@@ -39,6 +39,12 @@ use crate::smp::LockRank;
 pub use crate::dat::DEV_DRAW;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+/// Harvey libmemdraw line, polygon, ellipse and arc geometry; the same
+/// file as the r9term oracle's `memgeom.rs`, whose API the kernel only
+/// partly uses.
+#[allow(dead_code)]
+mod memgeom;
 
 const QTDIR: u8 = 0x80;
 const QTFILE: u8 = 0x00;
@@ -605,6 +611,10 @@ pub struct DrawClient {
     next_image_id: u32,
     op: u8,
     pending: Vec<u8>,
+    /// How far `packet_len` has framed an incomplete `p`/`P` at the front
+    /// of `pending`: (byte offset, coordinates), so a trickled polygon is
+    /// scanned once, not once per write.
+    poly_scan: core::cell::Cell<(usize, usize)>,
     /// Rects written since the last `v`, with the image each was written to.
     dirty: Vec<(u32, Rect)>,
     /// Pending `refresh` records, one per image id (Harvey `drawrefresh`).
@@ -657,6 +667,7 @@ impl DrawClient {
             next_image_id: 1,
             op: OP_SOVERD,
             pending: Vec::new(),
+            poly_scan: core::cell::Cell::new((0, 0)),
             dirty: Vec::new(),
             refresh: Vec::new(),
             refresh_waiters: 0,
@@ -1354,6 +1365,9 @@ impl DrawDevice {
         }
         let client = self.client_mut_or(id)?;
         client.pending = pending;
+        if client.pending.is_empty() {
+            client.poly_scan.set((0, 0));
+        }
         result
     }
 
@@ -1394,6 +1408,7 @@ impl DrawDevice {
             b'd' => self.draw_packet(client_id, packet),
             // `D val[1]` toggles server debugging, which this core does not print.
             b'D' => require_len(packet, 2),
+            b'L' | b'p' | b'P' | b'e' | b'E' => self.primitive(client_id, packet),
             b'f' => {
                 require_len(packet, 5)?;
                 let id = read_u32(packet, 1)?;
@@ -1771,7 +1786,40 @@ impl DrawDevice {
         let r = read_rect(packet, 13)?;
         let p0 = Point::new(read_i32(packet, 29)?, read_i32(packet, 33)?);
         let p1 = Point::new(read_i32(packet, 37)?, read_i32(packet, 41)?);
+        // Harvey looks every image up before drawclientop, so a bad id
+        // leaves the pending op in place.
         let client = self.client_mut_or(client_id)?;
+        for id in
+            [Some(dst_id), Some(src_id), (mask_id != 0).then_some(mask_id)].into_iter().flatten()
+        {
+            if client.meta(id).is_none() {
+                return Err(DrawError::BadImage(id).message());
+            }
+        }
+        let op = self.take_op(client_id)?;
+        self.memdraw(client_id, dst_id, r, src_id, p0, (mask_id != 0).then_some((mask_id, p1)), op)
+    }
+
+    /// devdraw.c `drawclientop` (812): the pending operator, reset to SoverD.
+    fn take_op(&mut self, client_id: u32) -> Result<u8> {
+        Ok(core::mem::replace(&mut self.client_mut_or(client_id)?.op, OP_SOVERD))
+    }
+
+    /// `memdraw(dst, r, src, p0, mask, p1, op)`, composited as libmemdraw
+    /// `memimagedraw` (draw.c:105-215); no mask is memopaque.
+    #[allow(clippy::too_many_arguments)]
+    fn memdraw(
+        &mut self,
+        client_id: u32,
+        dst_id: u32,
+        r: Rect,
+        src_id: u32,
+        p0: Point,
+        mask: Option<(u32, Point)>,
+        op: u8,
+    ) -> Result<()> {
+        let (mask_id, p1) = mask.unwrap_or_default();
+        let client = self.clients.get(&client_id).ok_or("devdraw: unknown client")?;
         let Some(dst) = client.meta(dst_id) else {
             return Err(DrawError::BadImage(dst_id).message());
         };
@@ -1782,8 +1830,6 @@ impl DrawDevice {
             0 => None,
             id => Some(client.meta(id).ok_or(DrawError::BadImage(id).message())?),
         };
-        // devdraw.c drawclientop: the op applies to this draw only.
-        let op = core::mem::replace(&mut client.op, OP_SOVERD);
         let mask_geom = mask.as_ref().map_or(OPAQUE_MASK, Geom::of);
         let Some(clip) = drawclip(Geom::of(&dst), r, Geom::of(&src), p0, mask_geom, p1) else {
             return Ok(());
@@ -1862,6 +1908,300 @@ impl Default for DrawDevice {
 }
 
 // ---------------------------------------------------------------------------
+// libdraw primitives: Harvey devdraw.c `L p P e E` over libmemdraw geometry
+// ---------------------------------------------------------------------------
+
+/// The largest semidiameter or thickness `e`/`E` accepts.  Harvey's `int`
+/// products (ellipse.c `a*a`) overflow past 46340, and this also bounds the
+/// rows one message scans.
+pub const MAX_SEMIAXIS: i32 = 0x7FFF;
+
+/// One primitive's spans: each is a [`DrawDevice::memdraw`] through memopaque.
+struct Painter<'a> {
+    dev: &'a mut DrawDevice,
+    client: u32,
+    dst: u32,
+    src: u32,
+    err: Option<&'static str>,
+}
+
+impl memgeom::Sink for Painter<'_> {
+    fn draw(&mut self, r: memgeom::Rect, sp: memgeom::Pt, op: u8) {
+        if self.err.is_some() {
+            return;
+        }
+        let r = Rect::from_coords(r.min.x, r.min.y, r.max.x, r.max.y);
+        let sp = Point::new(sp.x, sp.y);
+        if let Err(e) = self.dev.memdraw(self.client, self.dst, r, self.src, sp, None, op) {
+            self.err = Some(e);
+        }
+    }
+}
+
+/// The work one `L p P e E` message may cost (an r9 bound; Harvey's DRAW
+/// is a sleeping qlock, this one an MCS spin lock).  A span costs
+/// [`SPAN_UNITS`] plus its pixels and a geometry loop step [`STEP_UNITS`];
+/// a dry run counts them and a message over the budget is refused before
+/// any pixel changes.  On the H8 review stress harness (release) a unit is
+/// 0.5-1.5 ns: the costliest accepted message, a 65536-point `P` zig-zag,
+/// holds DRAW 62 ms, and refusals return within 40 ms where the messages
+/// would have held it up to 15.7 s (`p` of 65536 points, radius 20) or
+/// 1.3 s (`P` with 65536 full-height edges).
+pub const MAX_MESSAGE_UNITS: u64 = 1 << 26;
+const SPAN_UNITS: u64 = 512;
+const STEP_UNITS: u64 = 8;
+
+/// A dry run of one primitive: counts its spans, their pixels and the
+/// geometry's loop steps, and stops it once over [`MAX_MESSAGE_UNITS`].
+#[derive(Default)]
+struct Meter {
+    units: u64,
+}
+
+impl Meter {
+    fn charge(&mut self, units: u64) -> bool {
+        self.units = self.units.saturating_add(units);
+        self.units <= MAX_MESSAGE_UNITS
+    }
+}
+
+impl memgeom::Sink for Meter {
+    fn draw(&mut self, r: memgeom::Rect, _sp: memgeom::Pt, _op: u8) {
+        let w = (i64::from(r.max.x) - i64::from(r.min.x)).max(0) as u64;
+        let h = (i64::from(r.max.y) - i64::from(r.min.y)).max(0) as u64;
+        self.charge(SPAN_UNITS.saturating_add(w.saturating_mul(h)));
+    }
+
+    fn work(&mut self, steps: u64) -> bool {
+        self.charge(steps.saturating_mul(STEP_UNITS))
+    }
+}
+
+const fn geom_rect(r: Rect) -> memgeom::Rect {
+    memgeom::Rect::new(r.min.x, r.min.y, r.max.x, r.max.y)
+}
+
+fn geom_dst(m: &ImageMeta) -> memgeom::Dst {
+    memgeom::Dst { rect: geom_rect(m.rect), clipr: geom_rect(m.clipr) }
+}
+
+fn geom_src(m: &ImageMeta) -> memgeom::Src {
+    memgeom::Src { rect: geom_rect(m.rect), clipr: geom_rect(m.clipr), repl: m.repl }
+}
+
+/// devdraw.c `drawcoord` (1357): a 7-bit signed delta from `old`, or with
+/// the top bit set a 23-bit signed absolute value in three bytes.
+fn drawcoord(data: &[u8], at: &mut usize, old: i32) -> Option<i32> {
+    let b = *data.get(*at)?;
+    *at += 1;
+    let mut x = i32::from(b & 0x7F);
+    if b & 0x80 != 0 {
+        let rest = data.get(*at..*at + 2)?;
+        *at += 2;
+        x |= i32::from(rest[0]) << 7 | i32::from(rest[1]) << 15;
+        if x & 1 << 22 != 0 {
+            x |= !0 << 23;
+        }
+    } else {
+        if b & 0x40 != 0 {
+            x |= !0 << 7;
+        }
+        x = x.wrapping_add(old);
+    }
+    Some(x)
+}
+
+/// The n+1 points of a `p`/`P` message, or None while it is incomplete.
+fn poly_points(packet: &[u8]) -> Option<(Vec<memgeom::Pt>, usize)> {
+    let n = usize::from(u16::from_le_bytes(packet.get(5..7)?.try_into().ok()?)) + 1;
+    if packet.len() < 31 {
+        return None;
+    }
+    let (mut at, mut ox, mut oy) = (31usize, 0, 0);
+    let mut points = Vec::with_capacity(n);
+    for _ in 0..n {
+        ox = drawcoord(packet, &mut at, ox)?;
+        oy = drawcoord(packet, &mut at, oy)?;
+        points.push(memgeom::pt(ox, oy));
+    }
+    Some((points, at))
+}
+
+/// The length of the `p`/`P` message at the front of `pending`, if whole.
+/// `scan` carries the progress over an incomplete message between writes.
+fn poly_len(pending: &[u8], scan: &core::cell::Cell<(usize, usize)>) -> Option<usize> {
+    if pending.len() < 31 {
+        return None;
+    }
+    let coords = 2 * (usize::from(u16::from_le_bytes([pending[5], pending[6]])) + 1);
+    let (mut at, mut done) = scan.get();
+    if at == 0 {
+        (at, done) = (31, 0);
+    }
+    while done < coords {
+        let start = at;
+        if drawcoord(pending, &mut at, 0).is_none() {
+            scan.set((start, done));
+            return None;
+        }
+        done += 1;
+    }
+    scan.set((0, 0));
+    Some(at)
+}
+
+impl DrawDevice {
+    fn meta_or(&self, client_id: u32, id: u32) -> Result<ImageMeta> {
+        self.clients
+            .get(&client_id)
+            .and_then(|c| c.meta(id))
+            .ok_or(DrawError::BadImage(id).message())
+    }
+
+    /// Meter a primitive's geometry, refuse it over budget, else run it
+    /// from `src` into `dst` and fold the dirty spans it pushed into one.
+    fn paint(
+        &mut self,
+        client_id: u32,
+        dst: u32,
+        src: u32,
+        f: impl Fn(&mut dyn memgeom::Sink),
+    ) -> Result<()> {
+        let mut meter = Meter::default();
+        f(&mut meter);
+        if meter.units > MAX_MESSAGE_UNITS {
+            return Err("devdraw: draw message over the work budget");
+        }
+        let mark = self.client_mut_or(client_id)?.dirty.len();
+        let mut painter = Painter { dev: self, client: client_id, dst, src, err: None };
+        f(&mut painter);
+        let err = painter.err;
+        self.fold_dirty(client_id, mark);
+        err.map_or(Ok(()), Err)
+    }
+
+    /// Fold the dirty rects pushed since `mark` into their bounding rect;
+    /// one message's spans all name the same destination image.
+    fn fold_dirty(&mut self, client_id: u32, mark: usize) {
+        let Some(client) = self.clients.get_mut(&client_id) else { return };
+        let spans = client.dirty.split_off(mark.min(client.dirty.len()));
+        if let Some(bounds) = spans.into_iter().reduce(|(id, a), (_, b)| {
+            let r = Rect::from_coords(
+                a.min.x.min(b.min.x),
+                a.min.y.min(b.min.y),
+                a.max.x.max(b.max.x),
+                a.max.y.max(b.max.y),
+            );
+            (id, r)
+        }) {
+            client.dirty.push(bounds);
+        }
+    }
+
+    /// `L`, `p`/`P` and `e`/`E`, parsed in Harvey's order so the same
+    /// errors win (devdraw.c 1605-1638, 1715-1740, 1848-1923).
+    fn primitive(&mut self, client_id: u32, packet: &[u8]) -> Result<()> {
+        match packet[0] {
+            // L dstid[4] p0[8] p1[8] end0[4] end1[4] radius[4] srcid[4] sp[8]
+            b'L' => {
+                require_len(packet, 45)?;
+                let dst_id = read_u32(packet, 1)?;
+                let dst = geom_dst(&self.meta_or(client_id, dst_id)?);
+                let p0 = memgeom::pt(read_i32(packet, 5)?, read_i32(packet, 9)?);
+                let p1 = memgeom::pt(read_i32(packet, 13)?, read_i32(packet, 17)?);
+                let (e0, e1) = (read_i32(packet, 21)?, read_i32(packet, 25)?);
+                let radius = read_i32(packet, 29)?;
+                if radius < 0 {
+                    return Err("devdraw: negative line width");
+                }
+                let src_id = read_u32(packet, 33)?;
+                let src = geom_src(&self.meta_or(client_id, src_id)?);
+                let sp = memgeom::pt(read_i32(packet, 37)?, read_i32(packet, 41)?);
+                let op = self.take_op(client_id)?;
+                self.paint(client_id, dst_id, src_id, |s| {
+                    memgeom::line(s, &dst, p0, p1, e0, e1, radius, &src, sp, op);
+                })
+            }
+            // p/P dstid[4] n[2] end0[4] end1[4] radius[4] srcid[4] sp[8] p0 dp...
+            b'p' | b'P' => {
+                if packet.len() < 31 {
+                    return Err(DrawError::Truncated.message());
+                }
+                let filled = packet[0] == b'P';
+                let dst_id = read_u32(packet, 1)?;
+                let dmeta = self.meta_or(client_id, dst_id)?;
+                let (e0, e1) = (read_i32(packet, 7)?, read_i32(packet, 11)?);
+                let radius = if filled { 0 } else { read_i32(packet, 15)? };
+                if radius < 0 {
+                    return Err("devdraw: negative polygon line width");
+                }
+                let src_id = read_u32(packet, 19)?;
+                let src = geom_src(&self.meta_or(client_id, src_id)?);
+                let sp = memgeom::pt(read_i32(packet, 23)?, read_i32(packet, 27)?);
+                let Some((points, len)) = poly_points(packet) else {
+                    return Err(DrawError::Truncated.message());
+                };
+                require_len(packet, len)?;
+                let op = self.take_op(client_id)?;
+                // fillpoly scans dst->clipr; ∩ dst->r is the same set of
+                // rows for every image whose clipr lies inside its rect and
+                // bounds the scan for replicated ones.
+                let mut dst = geom_dst(&dmeta);
+                let bounded = dmeta.clipr.intersect(dmeta.rect).unwrap_or_default();
+                let fill_dst = memgeom::Dst { rect: dst.rect, clipr: geom_rect(bounded) };
+                if filled {
+                    dst = fill_dst;
+                }
+                self.paint(client_id, dst_id, src_id, |s| {
+                    if filled {
+                        memgeom::fillpoly(s, &dst, &points, e0, sp, op);
+                    } else {
+                        memgeom::poly(s, &dst, &points, e0, e1, radius, &src, sp, op);
+                    }
+                })
+            }
+            // e/E dstid[4] srcid[4] c[8] a[4] b[4] thick[4] sp[8] alpha[4] phi[4]
+            _ => {
+                require_len(packet, 45)?;
+                let dst_id = read_u32(packet, 1)?;
+                let dst = geom_dst(&self.meta_or(client_id, dst_id)?);
+                let src_id = read_u32(packet, 5)?;
+                self.meta_or(client_id, src_id)?;
+                let c = memgeom::pt(read_i32(packet, 9)?, read_i32(packet, 13)?);
+                let (a, b) = (read_i32(packet, 17)?, read_i32(packet, 21)?);
+                if a < 0 || b < 0 {
+                    return Err("devdraw: invalid ellipse semidiameter");
+                }
+                let thick = read_i32(packet, 25)?;
+                if thick < 0 {
+                    return Err("devdraw: negative ellipse thickness");
+                }
+                if a > MAX_SEMIAXIS || b > MAX_SEMIAXIS || thick > MAX_SEMIAXIS {
+                    return Err("devdraw: ellipse too large");
+                }
+                let sp = memgeom::pt(read_i32(packet, 29)?, read_i32(packet, 33)?);
+                let t = if packet[0] == b'E' { -1 } else { thick };
+                // A set top bit asks for an arc; bit 30 keeps alpha negative.
+                let mut alpha = read_u32(packet, 37)?;
+                let is_arc = alpha & 1 << 31 != 0;
+                if is_arc && alpha & 1 << 30 == 0 {
+                    alpha &= !(1 << 31);
+                }
+                let phi = read_i32(packet, 41)?;
+                let op = self.take_op(client_id)?;
+                self.paint(client_id, dst_id, src_id, |s| {
+                    if is_arc {
+                        memgeom::arc(s, &dst, c, a, b, t, sp, alpha as i32, phi, op);
+                    } else {
+                        memgeom::ellipse(s, &dst, c, a, b, t, sp, op);
+                    }
+                })
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Packet helpers
 // ---------------------------------------------------------------------------
 
@@ -1917,6 +2257,11 @@ fn packet_len(client: &DrawClient, pending: &[u8]) -> Result<Option<usize>> {
         b'c' => 22,
         b'd' => 45,
         b'D' => 2,
+        b'L' | b'e' | b'E' => 45,
+        b'p' | b'P' => match poly_len(pending, &client.poly_scan) {
+            Some(len) => len,
+            None => return Ok(None),
+        },
         b'f' => 5,
         b'o' => 21,
         b'O' => 2,
@@ -4346,5 +4691,308 @@ mod chan_tests {
         assert_eq!(coverage(rgb, read(rgb), 0x0000_00FF), 0);
         let rgba = PixelFormat::RGBA32;
         assert_eq!(coverage(rgba, read(rgba), 0xFFFF_FF80), 0x80);
+    }
+}
+
+#[cfg(test)]
+mod h8a_tests {
+    //! `L p P e E` through the `data` file: golden bytes laid out at Harvey
+    //! libdraw's BPLONG offsets, pixels checked against libmemdraw semantics
+    //! (the geometry itself is golden-checked in `memgeom::tests`).
+    use super::*;
+
+    const BLACK: u32 = 0x0000_00FF;
+    const RED: u32 = 0xFF00_00FF;
+    const SIDE: i32 = 64;
+    const BIG: Rect = Rect::from_coords(-0x3FFF_FFFF, -0x3FFF_FFFF, 0x3FFF_FFFF, 0x3FFF_FFFF);
+    const ZERO: memgeom::Pt = memgeom::pt(0, 0);
+
+    struct Fx {
+        dev: DrawDevice,
+        id: u32,
+        data: Chan,
+    }
+
+    fn words(op: u8, w: &[i32]) -> Vec<u8> {
+        let mut a = alloc::vec![op];
+        for v in w {
+            a.extend_from_slice(&v.to_le_bytes());
+        }
+        a
+    }
+
+    fn alloc(id: u32, rect: Rect, clipr: Rect, repl: bool, color: u32) -> Vec<u8> {
+        let mut p = alloc::vec![0u8; 51];
+        p[0] = b'b';
+        p[1..5].copy_from_slice(&id.to_le_bytes());
+        p[10..14].copy_from_slice(&CHAN_RGBA32.to_le_bytes());
+        p[14] = u8::from(repl);
+        p[15..31].copy_from_slice(&rect_bytes(rect));
+        p[31..47].copy_from_slice(&rect_bytes(clipr));
+        p[47..51].copy_from_slice(&color.to_le_bytes());
+        p
+    }
+
+    fn fixture() -> Fx {
+        let mut dev = DrawDevice::with_screen(SIDE as u32, SIDE as u32);
+        let root = dev.attach();
+        let new = dev.walk(&root, b"new").expect("walk new");
+        let new = dev.open(&new, ORDWR).expect("open new");
+        let id = qid_client(new.qid.path);
+        let dir = dev.walk(&root, id.to_string().as_bytes()).expect("client dir");
+        let data = dev.walk(&dir, b"data").expect("walk data");
+        let mut data = dev.open(&data, OWRITE).expect("open data");
+        let full = Rect::from_coords(0, 0, SIDE, SIDE);
+        let tile = Rect::from_coords(0, 0, 1, 1);
+        dev.write(&mut data, &alloc(1, full, full, false, BLACK), 0).expect("dst");
+        dev.write(&mut data, &alloc(2, tile, BIG, true, RED), 0).expect("src");
+        Fx { dev, id, data }
+    }
+
+    impl Fx {
+        fn send(&mut self, bytes: &[u8]) -> Result<u64> {
+            self.dev.write(&mut self.data, bytes, 0)
+        }
+
+        fn pixels(&self) -> Vec<u32> {
+            let c = self.dev.client(self.id).expect("client");
+            let mut out = Vec::new();
+            for y in 0..SIDE {
+                for x in 0..SIDE {
+                    out.push(c.pixel(1, x, y).expect("pixel"));
+                }
+            }
+            out
+        }
+    }
+
+    /// libmemdraw onto opaque black from an opaque red tile: S and SoverD
+    /// give red, the split-mask Clear runs give zero.
+    struct Expect(Vec<u32>);
+
+    impl memgeom::Sink for Expect {
+        fn draw(&mut self, r: memgeom::Rect, _sp: memgeom::Pt, op: u8) {
+            for y in r.min.y.max(0)..r.max.y.min(SIDE) {
+                for x in r.min.x.max(0)..r.max.x.min(SIDE) {
+                    self.0[(y * SIDE + x) as usize] = if op == OP_CLEAR { 0 } else { RED };
+                }
+            }
+        }
+    }
+
+    fn expect(f: impl FnOnce(&mut Expect, &memgeom::Dst, &memgeom::Src)) -> Vec<u32> {
+        let full = memgeom::Rect::new(0, 0, SIDE, SIDE);
+        let dst = memgeom::Dst { rect: full, clipr: full };
+        let tile = memgeom::Rect::new(0, 0, 1, 1);
+        let src = memgeom::Src { rect: tile, clipr: geom_rect(BIG), repl: true };
+        let mut e = Expect(alloc::vec![BLACK; (SIDE * SIDE) as usize]);
+        f(&mut e, &dst, &src);
+        e.0
+    }
+
+    fn count(px: &[u32], v: u32) -> usize {
+        px.iter().filter(|&&p| p == v).count()
+    }
+
+    /// libdraw poly.c `addcoord` for the test points.
+    fn coords(points: &[(i32, i32)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let (mut ox, mut oy) = (0, 0);
+        for &(x, y) in points {
+            for (old, new) in [(ox, x), (oy, y)] {
+                let d: i32 = new - old;
+                if (d.wrapping_add(0x40) as u32) <= 0x7F {
+                    out.push((d & 0x7F) as u8);
+                } else {
+                    out.extend_from_slice(&[
+                        0x80 | (new & 0x7F) as u8,
+                        (new >> 7) as u8,
+                        (new >> 15) as u8,
+                    ]);
+                }
+            }
+            (ox, oy) = (x, y);
+        }
+        out
+    }
+
+    /// libdraw poly.c `dopoly`: a+5 n-1, a+7 end0, a+11 end1, a+15 radius, a+19 src, a+23 sp.
+    fn poly(op: u8, points: &[(i32, i32)], end0: i32, end1: i32, radius: i32) -> Vec<u8> {
+        let mut a = words(op, &[1]);
+        a.extend_from_slice(&((points.len() - 1) as u16).to_le_bytes());
+        a.extend(words(0, &[end0, end1, radius, 2, 0, 0]).into_iter().skip(1));
+        a.extend(coords(points));
+        a
+    }
+
+    #[test]
+    fn primitives_paint_the_libmemdraw_pixel_set() {
+        let arrow = 2 | (9 << 5) | (11 << 14) | (3 << 23);
+        let pts = [(4, 4), (60, 10), (-90, 50), (30, 60)];
+        let gpts: Vec<memgeom::Pt> = pts.iter().map(|&(x, y)| memgeom::pt(x, y)).collect();
+        let c = memgeom::pt(32, 30);
+        let arc_alpha = (30u32 | 1 << 31) as i32;
+        let cases: Vec<(Vec<u8>, Vec<u32>)> = alloc::vec![
+            (
+                words(b'L', &[1, 5, 9, 57, 40, 1, arrow, 2, 2, 0, 0]),
+                expect(|s, d, src| {
+                    let (p0, p1) = (memgeom::pt(5, 9), memgeom::pt(57, 40));
+                    memgeom::line(s, d, p0, p1, 1, arrow, 2, src, ZERO, OP_SOVERD)
+                }),
+            ),
+            (
+                poly(b'p', &pts, 0, 2, 1),
+                expect(|s, d, src| memgeom::poly(s, d, &gpts, 0, 2, 1, src, ZERO, OP_SOVERD)),
+            ),
+            (
+                poly(b'P', &pts, 1, 0, 0),
+                expect(|s, d, _| memgeom::fillpoly(s, d, &gpts, 1, ZERO, OP_SOVERD)),
+            ),
+            (
+                words(b'e', &[1, 2, 32, 30, 25, 14, 3, 0, 0, 0, 0]),
+                expect(|s, d, _| memgeom::ellipse(s, d, c, 25, 14, 3, ZERO, OP_SOVERD)),
+            ),
+            (
+                words(b'E', &[1, 2, 32, 30, 25, 14, 0, 0, 0, 0, 0]),
+                expect(|s, d, _| memgeom::ellipse(s, d, c, 25, 14, -1, ZERO, OP_SOVERD)),
+            ),
+            (
+                words(b'e', &[1, 2, 32, 30, 25, 14, 2, 0, 0, arc_alpha, 200]),
+                expect(|s, d, _| memgeom::arc(s, d, c, 25, 14, 2, ZERO, 30, 200, OP_SOVERD)),
+            ),
+        ];
+        for (packet, want) in cases {
+            let mut fx = fixture();
+            fx.send(&packet).expect("primitive");
+            assert!(count(&want, RED) > 50, "{}", packet[0] as char);
+            assert_eq!(fx.pixels(), want, "{}", packet[0] as char);
+        }
+    }
+
+    #[test]
+    fn op_s_zeroes_the_disc_square_outside_the_disc_like_boolcalc1011() {
+        let mut fx = fixture();
+        let line = words(b'L', &[1, 10, 20, 50, 33, 1, 1, 4, 2, 0, 0]);
+        let mut stream = alloc::vec![b'O', OP_S];
+        stream.extend_from_slice(&line);
+        fx.send(&stream).expect("S line");
+        let want = expect(|s, d, src| {
+            let (p0, p1) = (memgeom::pt(10, 20), memgeom::pt(50, 33));
+            memgeom::line(s, d, p0, p1, 1, 1, 4, src, ZERO, OP_S)
+        });
+        let got = fx.pixels();
+        assert!(count(&got, 0) > 0, "disc-square corners cleared");
+        assert_eq!(got, want);
+        assert_eq!(fx.dev.client(fx.id).unwrap().op, OP_SOVERD, "drawclientop reset the op");
+
+        // The same line under SoverD leaves the corners black.
+        let mut fx = fixture();
+        fx.send(&line).expect("SoverD line");
+        assert_eq!(count(&fx.pixels(), 0), 0);
+    }
+
+    #[test]
+    fn a_primitive_folds_its_spans_into_one_dirty_rect() {
+        let mut fx = fixture();
+        fx.dev.client_mut(fx.id).unwrap().take_dirty();
+        fx.send(&words(b'E', &[1, 2, 32, 30, 10, 6, 0, 0, 0, 0, 0])).expect("E");
+        let dirty = fx.dev.client_mut(fx.id).unwrap().take_dirty();
+        assert_eq!(dirty, [Rect::from_coords(22, 24, 43, 37)]);
+    }
+
+    #[test]
+    fn a_polygon_split_across_writes_is_held_until_whole() {
+        let mut fx = fixture();
+        let p = poly(b'P', &[(2, 2), (300, 2), (2, 40)], !0, 0, 0);
+        assert_eq!(&p[31..], &[2, 2, 0x80 | 44, 2, 0, 0, 0x80 | 2, 0, 0, 38]);
+        let (head, tail) = p.split_at(34);
+        fx.send(head).expect("first half buffered");
+        assert_eq!(count(&fx.pixels(), RED), 0);
+        fx.send(tail).expect("second half applies");
+        let want = expect(|s, d, _| {
+            let pts = [memgeom::pt(2, 2), memgeom::pt(300, 2), memgeom::pt(2, 40)];
+            memgeom::fillpoly(s, d, &pts, !0, ZERO, OP_SOVERD)
+        });
+        assert_eq!(fx.pixels(), want);
+    }
+
+    #[test]
+    fn an_over_budget_message_is_refused_before_any_pixel_changes() {
+        let mut fx = fixture();
+        let tall = Rect::from_coords(0, 0, 1024, 1024);
+        fx.send(&alloc(6, tall, tall, false, BLACK)).expect("tall dst");
+        fx.dev.client_mut(fx.id).unwrap().take_dirty();
+        let image = |fx: &Fx| fx.dev.client(fx.id).unwrap().image(6).unwrap().pixels.clone();
+        let before = image(&fx);
+        // 65536 full-height edges: 1024 rows × 65536 edges of scanning.
+        let zig: Vec<(i32, i32)> =
+            (0..65536).map(|i| ((i % 2) * 1000, (i % 4 / 2) * 1023)).collect();
+        let on6 = |pts: &[(i32, i32)]| {
+            let mut m = poly(b'P', pts, !0, 0, 0);
+            m[1] = 6;
+            m
+        };
+        assert_eq!(fx.send(&on6(&zig)), Err("devdraw: draw message over the work budget"));
+        assert!(image(&fx) == before, "no pixel changed");
+        assert!(fx.dev.client_mut(fx.id).unwrap().take_dirty().is_empty());
+        // 4096 of those edges are within budget and draw.
+        fx.send(&on6(&zig[..4096])).expect("in budget");
+        assert!(image(&fx) != before, "the smaller polygon fills");
+    }
+
+    #[test]
+    fn a_short_p_with_a_bad_dst_reports_the_dst_as_harvey() {
+        let mut fx = fixture();
+        let mut p = poly(b'p', &[(0, 0), (5, 5)], 0, 0, 1);
+        p[1] = 9;
+        p.truncate(32);
+        // devdraw.c 1855-1886: dst, radius and src are checked before the coordinates.
+        assert_eq!(fx.dev.apply(fx.id, &p), Err(DrawError::BadImage(9).message()));
+        let mut good = poly(b'p', &[(0, 0), (5, 5)], 0, 0, 1);
+        good.truncate(32);
+        assert_eq!(fx.dev.apply(fx.id, &good), Err(DrawError::Truncated.message()));
+    }
+
+    #[test]
+    fn a_polygon_trickled_a_byte_at_a_time_frames_once_and_draws_the_same() {
+        let pts: Vec<(i32, i32)> = (0..200).map(|i| ((i * 37) % 64, (i * 11) % 64)).collect();
+        let p = poly(b'P', &pts, 1, 0, 0);
+        let mut whole = fixture();
+        whole.send(&p).expect("whole");
+        let mut trickled = fixture();
+        for b in &p {
+            trickled.send(core::slice::from_ref(b)).expect("byte");
+        }
+        assert_eq!(trickled.pixels(), whole.pixels());
+        let scan = trickled.dev.client(trickled.id).unwrap().poly_scan.get();
+        assert_eq!(scan, (0, 0), "reset once the message is whole");
+
+        // A buffered polygon that completes and fails drops the scan with it.
+        let mut fx = fixture();
+        let mut bad = p.clone();
+        bad[1] = 9;
+        fx.send(&bad[..100]).expect("partial");
+        assert_ne!(fx.dev.client(fx.id).unwrap().poly_scan.get(), (0, 0));
+        assert_eq!(fx.send(&bad[100..]), Err(DrawError::BadImage(9).message()));
+        assert_eq!(fx.dev.client(fx.id).unwrap().poly_scan.get(), (0, 0));
+        fx.send(&p).expect("a fresh polygon frames from its start");
+        assert_eq!(fx.pixels(), whole.pixels());
+    }
+
+    #[test]
+    fn bad_primitives_are_refused_with_harvey_errors() {
+        let mut fx = fixture();
+        let line = |dst: i32, radius: i32| words(b'L', &[dst, 0, 0, 9, 9, 0, 0, radius, 2, 0, 0]);
+        assert_eq!(fx.send(&line(1, -1)), Err("devdraw: negative line width"));
+        assert_eq!(fx.send(&line(7, -1)), Err(DrawError::BadImage(7).message()), "dst first");
+        let p = poly(b'p', &[(0, 0), (5, 5)], 0, 0, -2);
+        assert_eq!(fx.send(&p), Err("devdraw: negative polygon line width"));
+        let e = |a: i32, b: i32, t: i32| words(b'e', &[1, 2, 9, 9, a, b, t, 0, 0, 0, 0]);
+        assert_eq!(fx.send(&e(-1, 4, 0)), Err("devdraw: invalid ellipse semidiameter"));
+        assert_eq!(fx.send(&e(4, 4, -1)), Err("devdraw: negative ellipse thickness"));
+        assert_eq!(fx.send(&e(MAX_SEMIAXIS + 1, 4, 0)), Err("devdraw: ellipse too large"));
+        let bad_src = words(b'E', &[1, 9, 9, 9, 4, 4, 0, 0, 0, 0, 0]);
+        assert_eq!(fx.send(&bad_src), Err(DrawError::BadImage(9).message()));
+        assert_eq!(count(&fx.pixels(), RED), 0);
     }
 }
