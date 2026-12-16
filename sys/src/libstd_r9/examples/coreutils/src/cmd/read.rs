@@ -28,28 +28,31 @@ pub fn run(args: &[String], stdin: &mut dyn Read, out: &mut dyn Write, err: &mut
         }
         index += 1;
     }
-    let budget = |from: &mut usize| -> bool {
-        if multi {
-            return true;
-        }
-        if *from == 0 {
-            return false;
-        }
-        *from -= 1;
-        true
-    };
-    let mut written = false;
-    if names.is_empty() {
-        let mut remaining = count.unwrap_or(1);
-        while budget(&mut remaining) {
-            match copy_line(stdin, out) {
-                Ok(0) => break,
-                Ok(_) => written = true,
-                Err(error) => {
-                    let _ = writeln!(err, "read: error reading <stdin>: {error}");
-                    return 1;
+    // read.c's `lines`: a line that comes back empty is the end, and the
+    // status says so; `-m` always reads to it.
+    let mut eof = false;
+    let mut lines =
+        |reader: &mut dyn Read, name: &str, out: &mut dyn Write| -> Result<(), String> {
+            let mut remaining = count.unwrap_or(1);
+            loop {
+                match copy_line(reader, out) {
+                    Ok(0) => {
+                        eof = true;
+                        return Ok(());
+                    }
+                    Ok(_) => {}
+                    Err(error) => return Err(format!("read: error reading {name}: {error}")),
+                }
+                remaining = remaining.saturating_sub(1);
+                if !multi && remaining == 0 {
+                    return Ok(());
                 }
             }
+        };
+    if names.is_empty() {
+        if let Err(error) = lines(stdin, "<stdin>", out) {
+            let _ = writeln!(err, "{error}");
+            return 1;
         }
     } else {
         for name in names {
@@ -60,23 +63,18 @@ pub fn run(args: &[String], stdin: &mut dyn Read, out: &mut dyn Write, err: &mut
                     return 1;
                 }
             };
-            let mut remaining = count.unwrap_or(1);
-            while budget(&mut remaining) {
-                match copy_line(&mut file, out) {
-                    Ok(0) => break,
-                    Ok(_) => written = true,
-                    Err(error) => {
-                        let _ = writeln!(err, "read: error reading {name}: {error}");
-                        return 1;
-                    }
-                }
+            if let Err(error) = lines(&mut file, &name, out) {
+                let _ = writeln!(err, "{error}");
+                return 1;
             }
         }
     }
     let _ = out.flush();
-    if written { 0 } else { 1 }
+    if eof { 1 } else { 0 }
 }
 
+/// One line, a byte per read as read.c takes it, so nothing past the
+/// newline leaves the descriptor.
 fn copy_line(reader: &mut dyn Read, out: &mut dyn Write) -> std::io::Result<usize> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
@@ -108,12 +106,32 @@ mod tests {
         assert_eq!(out, b"a\n");
         let mut input = std::io::Cursor::new(b"a\nb\nc\n".to_vec());
         let mut out = Vec::new();
-        assert_eq!(run(&["-m".into()], &mut input, &mut out, &mut Vec::new()), 0);
+        assert_eq!(run(&["-m".into()], &mut input, &mut out, &mut Vec::new()), 1);
         assert_eq!(out, b"a\nb\nc\n");
         let mut input = std::io::Cursor::new(b"a\nb\nc\n".to_vec());
         let mut out = Vec::new();
         assert_eq!(run(&["-n".into(), "2".into()], &mut input, &mut out, &mut Vec::new()), 0);
         assert_eq!(out, b"a\nb\n");
+    }
+
+    #[test]
+    fn nothing_past_the_newline_is_read() {
+        let mut input = std::io::Cursor::new(b"a\nb\nc".to_vec());
+        let mut out = Vec::new();
+        assert_eq!(run(&[], &mut input, &mut out, &mut Vec::new()), 0);
+        assert_eq!(input.position(), 2, "the next process gets b");
+        assert_eq!(run(&["-n".into(), "2".into()], &mut input, &mut out, &mut Vec::new()), 0);
+        assert_eq!(out, b"a\nb\nc", "an unterminated line comes back as it was");
+    }
+
+    #[test]
+    fn running_out_of_lines_is_the_eof_status() {
+        let mut input = std::io::Cursor::new(b"a\nb\n".to_vec());
+        let mut out = Vec::new();
+        assert_eq!(run(&["-n".into(), "3".into()], &mut input, &mut out, &mut Vec::new()), 1);
+        assert_eq!(out, b"a\nb\n");
+        let mut input = std::io::Cursor::new(b"a\n".to_vec());
+        assert_eq!(run(&["-m".into()], &mut input, &mut Vec::new(), &mut Vec::new()), 1);
     }
 
     #[test]

@@ -99,6 +99,9 @@ pub const TOOLS: &[&str] = &[
     "random",
 ];
 
+/// The tools handed the standard input's descriptor unbuffered.
+pub const RAW_STDIN: &[&str] = &["read", "dd"];
+
 /// The names the boot images gave Harvey's tools, kept as aliases: the
 /// chain-family images stage `seq`, `sort` and `awk` as `hseq`, `hsort`
 /// and `hawk`, and the gates typed those names.
@@ -151,7 +154,7 @@ pub fn run(
         "pwd" => cmd::pwd::run(args, stdout, stderr),
         "pbd" => cmd::pbd::run(args, stdout),
         "walk" => cmd::walk::run(args, stdout, stderr),
-        "test" => cmd::test::run(args),
+        "test" => cmd::test::run(args, stderr),
         "tee" => cmd::tee::run(args, stdin, stdout, stderr),
         "touch" => cmd::touch::run(args, stderr),
         "read" => cmd::read::run(args, stdin, stdout, stderr),
@@ -252,9 +255,12 @@ mod tests {
             let mut out = Vec::new();
             let mut err = Vec::new();
             // A missing operand is a usage refusal, not an unknown tool;
-            // the two tree walkers are given a path that cannot be walked.
-            let operands: Vec<String> =
-                if matches!(*tool, "walk" | "du") { vec!["--".into()] } else { Vec::new() };
+            // the two tree walkers are given a path that cannot be walked,
+            // and file, which reads the real standard input, a missing file.
+            let operands: Vec<String> = match *tool {
+                "walk" | "du" | "file" => vec!["/no/such/file".into()],
+                _ => Vec::new(),
+            };
             let _ = run(tool, &operands, &mut stdin, &mut out, &mut err);
             assert!(
                 !String::from_utf8_lossy(&err).contains("unknown tool"),

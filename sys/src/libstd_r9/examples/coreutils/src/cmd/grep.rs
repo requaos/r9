@@ -51,8 +51,8 @@ pub fn run(
     for source in sources {
         let name = source.unwrap_or(stdin_name);
         let read_name = source.unwrap_or("-");
-        let bytes = match text::read_source(read_name, stdin) {
-            Ok(bytes) => bytes,
+        let mut input = match text::open_input(read_name, stdin) {
+            Ok(input) => input,
             Err(error) => {
                 if !flags.quiet {
                     let _ = writeln!(err, "grep: can't open {name}: {error}");
@@ -62,7 +62,18 @@ pub fn run(
             }
         };
         let mut selected = 0u64;
-        for (number, line) in text::lines(&bytes).into_iter().enumerate() {
+        let mut line = Vec::new();
+        let mut number = 0u64;
+        loop {
+            let newline = match text::next_line(&mut input, &mut line) {
+                Ok(Some(newline)) => newline,
+                Ok(None) => break,
+                Err(error) => {
+                    let _ = writeln!(err, "grep: read error on {name}: {error}");
+                    break;
+                }
+            };
+            number += 1;
             let mut haystack = String::from_utf8_lossy(&line).into_owned();
             if flags.fold {
                 haystack = haystack.to_lowercase();
@@ -76,13 +87,19 @@ pub fn run(
             if flags.quiet || flags.count || flags.names_only || flags.names_without {
                 continue;
             }
-            if multiple && !flags.no_name {
+            let labelled = multiple && !flags.no_name;
+            if labelled {
                 let _ = write!(out, "{name}:");
             }
             if flags.number {
-                let _ = write!(out, "{}: ", number + 1);
+                let _ = write!(out, "{number}: ");
             }
-            let _ = text::write_line(out, &line);
+            // main.c writes an unterminated last line as it came unless it labels it.
+            let _ = out.write_all(&line);
+            if newline || labelled {
+                let _ = out.write_all(b"\n");
+            }
+            let _ = out.flush();
         }
         if flags.count && !flags.quiet {
             if multiple && !flags.no_name {
@@ -219,6 +236,16 @@ fn parse<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_match_is_written_before_the_next_line_is_read() {
+        let out = crate::text::feed::Shared::default();
+        let mut stdin = crate::text::feed::Feed::new(&[b"a\n", b"b\n", b"ab"], &out);
+        let code = run(&["a".to_string()], &mut stdin, &mut out.clone(), &mut Vec::new());
+        assert_eq!(code, 0);
+        assert_eq!(stdin.seen.borrow()[1], "a\n");
+        assert_eq!(out.text(), "a\nab", "an unterminated last line stays unterminated");
+    }
 
     fn args(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|part| part.to_string()).collect()
