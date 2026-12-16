@@ -677,6 +677,7 @@ mod tests {
             delegated_parent_uid: 1006,
             groups_mask: 5,
             server_epoch: 4,
+            cert_flags: 3,
         };
         let cap = ActiveCapEntry::from(&id);
         assert_eq!(cap.cert_serial, 701);
