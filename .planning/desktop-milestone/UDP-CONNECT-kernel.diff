@@ -1,0 +1,142 @@
+diff --git a/port/src/devip.rs b/port/src/devip.rs
+index 19065ac2..7e1700fe 100644
+--- a/port/src/devip.rs
++++ b/port/src/devip.rs
+@@ -810,6 +810,9 @@ fn listen_open(c: &Chan, p: Proto, id: usize, mode: u32) -> Result<Chan> {
+             if hooks.is_none() {
+                 hooks = Some(stack::hooks()?);
+             }
++            if (hooks.unwrap().note_pending)() {
++                return Err("interrupted");
++            }
+             let pid = (hooks.unwrap().current)();
+             cv.waiters.register(pid);
+             stack::register_net_waiter(pid);
+@@ -1312,6 +1315,9 @@ fn err_read(_c: &mut Chan, buf: &mut [u8], path: u64) -> Result<u64> {
+             if hooks.is_none() {
+                 hooks = Some(stack::hooks()?);
+             }
++            if (hooks.unwrap().note_pending)() {
++                return Err("interrupted");
++            }
+             let pid = (hooks.unwrap().current)();
+             cv.waiters.register(pid);
+             stack::register_net_waiter(pid);
+diff --git a/port/src/devip/netlog.rs b/port/src/devip/netlog.rs
+index 551ce639..18d79872 100644
+--- a/port/src/devip/netlog.rs
++++ b/port/src/devip/netlog.rs
+@@ -237,6 +237,9 @@ pub(crate) fn read(buf: &mut [u8]) -> Result<u64> {
+             if hooks.is_none() {
+                 hooks = Some(stack::hooks()?);
+             }
++            if (hooks.unwrap().note_pending)() {
++                return Err("interrupted");
++            }
+             let pid = (hooks.unwrap().current)();
+             g.waiters.register(pid);
+         }
+diff --git a/port/src/devip/proto.rs b/port/src/devip/proto.rs
+index 368bd4bd..f1065d42 100644
+--- a/port/src/devip/proto.rs
++++ b/port/src/devip/proto.rs
+@@ -1401,13 +1401,18 @@ pub(crate) fn udp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
+         // wakeup-loss-free shape).  The recv waker arms the socket that
+         // FEEDS this conv — a spawned conv's datagrams arrive on its
+         // announcer's socket.
++        if hooks.is_none() {
++            hooks = Some(stack::hooks()?);
++        }
++        // A queued note interrupts the read (qread's notepending check),
++        // as on the icmp and tcp paths.
++        if (hooks.as_ref().unwrap().note_pending)() {
++            return Err("interrupted");
++        }
+         let mut ready;
+         {
+             let node = LockNode::new();
+             let mut t = conv::TABLES.lock(&node);
+-            if hooks.is_none() {
+-                hooks = Some(stack::hooks()?);
+-            }
+             let hks = hooks.unwrap();
+             let pid = (hks.current)();
+             // THE BLOCK SHAPE, asked under this one table lock: is a
+@@ -2110,6 +2115,9 @@ pub(crate) fn icmp6_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
+             if hooks.is_none() {
+                 hooks = Some(stack::hooks()?);
+             }
++            if (hooks.as_ref().unwrap().note_pending)() {
++                return Err("interrupted");
++            }
+             let hks = hooks.unwrap();
+             let pid = (hks.current)();
+             c.waiters.register(pid);
+diff --git a/port/src/devip_tests.rs b/port/src/devip_tests.rs
+index 87320c18..00276d07 100644
+--- a/port/src/devip_tests.rs
++++ b/port/src/devip_tests.rs
+@@ -69,6 +69,8 @@ static TEST_TICKS: AtomicU64 = AtomicU64::new(0);
+ /// Serializes the stateful pins (process-global seam statics).
+ static SEAM_TEST_LOCK: Mutex<()> = Mutex::new(());
+ static HOOKS_ONCE: Once = Once::new();
++/// The note probe's answer (a pin posts a note by setting it).
++static NOTE_PENDING: AtomicBool = AtomicBool::new(false);
+ 
+ /// The wakee slots the pins register from (statics — the waker bridge's
+ /// never-outlives-the-conv invariant made mechanical).
+@@ -87,6 +89,7 @@ fn stub_block() {
+     // complete inside the real blocking paths).  Both run with no seam
+     // locks held (the block paths drop everything before blocking).
+     BLOCK_COUNT.fetch_add(1, Ordering::Relaxed);
++    assert!(!NOTE_PENDING.load(Ordering::Relaxed), "blocked with a note pending");
+     if let Some(act) = ON_BLOCK.lock().unwrap_or_else(|e| e.into_inner()).take() {
+         act();
+     }
+@@ -131,7 +134,7 @@ fn ensure_hooks() {
+             block: stub_block,
+             block_timeout: stub_block_timeout,
+             wake: stub_wake,
+-            note_pending: || false,
++            note_pending: || NOTE_PENDING.load(Ordering::Relaxed),
+         });
+     });
+ }
+@@ -147,6 +150,7 @@ fn fresh_scripted_stack() -> std::sync::MutexGuard<'static, ()> {
+     take_wake_log();
+     RELAYED.store(0, Ordering::Relaxed);
+     BLOCK_RELAY.store(false, Ordering::Relaxed);
++    NOTE_PENDING.store(false, Ordering::Relaxed);
+     // Clear unused one-shot actions so a later test cannot inherit them.
+     *ON_BLOCK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+     stack::install_test_stack(StackCore::new_scripted(ScriptedDev::new()));
+@@ -1317,6 +1321,29 @@ fn udp_conv_isolation_distinct_ids_and_ctl_isolation() {
+     assert_eq!(udp_conv_ttl_tos(b), (255, 5), "pin (isolation): B never sees A's write");
+ }
+ 
++/// A note interrupts a blocked udp read, as it does icmp and tcp reads.
++/// ipconfig's DHCP reader thread blocks on its headers-mode `*!68` conv. If
++/// the exit's `kill` note does not end that read, the thread outlives the
++/// closes, keeps reading the reset slot, and takes the datagrams meant for
++/// the slot's next owner (net-smoke's v6-udp-echo).
++#[test]
++fn udp_blocked_read_is_interrupted_by_a_note() {
++    let _serial = fresh_scripted_stack();
++    set_guest_addr();
++    let (id, _guard) = alloc_udp_conv();
++    crate::devip::proto::ctl_write(crate::devip::conv::Proto::Udp, id, b"announce *!68")
++        .expect("udp note: announce");
++    crate::devip::proto::ctl_write(crate::devip::conv::Proto::Udp, id, b"headers")
++        .expect("udp note: headers");
++    // The note lands while the reader is parked; stub_block asserts that
++    // the reader never parks again with it pending.
++    *ON_BLOCK.lock().unwrap() = Some(Box::new(|| NOTE_PENDING.store(true, Ordering::Relaxed)));
++    let mut buf = [0u8; 128];
++    let r = crate::devip::proto::udp_read_data(id, &mut buf);
++    NOTE_PENDING.store(false, Ordering::Relaxed);
++    assert_eq!(r, Err("interrupted"), "udp note: the note ends the blocked read");
++}
++
+ /// A wedged reader on conv A
+ /// (registered, never woken) leaves sibling conv B's data path fully
+ /// operational — and the wedge's pid is never woken by B's activity.

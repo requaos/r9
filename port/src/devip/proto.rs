@@ -1401,13 +1401,18 @@ pub(crate) fn udp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
         // wakeup-loss-free shape).  The recv waker arms the socket that
         // FEEDS this conv — a spawned conv's datagrams arrive on its
         // announcer's socket.
+        if hooks.is_none() {
+            hooks = Some(stack::hooks()?);
+        }
+        // A queued note interrupts the read (qread's notepending check),
+        // as on the icmp and tcp paths.
+        if (hooks.as_ref().unwrap().note_pending)() {
+            return Err("interrupted");
+        }
         let mut ready;
         {
             let node = LockNode::new();
             let mut t = conv::TABLES.lock(&node);
-            if hooks.is_none() {
-                hooks = Some(stack::hooks()?);
-            }
             let hks = hooks.unwrap();
             let pid = (hks.current)();
             // THE BLOCK SHAPE, asked under this one table lock: is a
@@ -2109,6 +2114,9 @@ pub(crate) fn icmp6_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
             }
             if hooks.is_none() {
                 hooks = Some(stack::hooks()?);
+            }
+            if (hooks.as_ref().unwrap().note_pending)() {
+                return Err("interrupted");
             }
             let hks = hooks.unwrap();
             let pid = (hks.current)();

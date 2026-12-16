@@ -132,7 +132,6 @@ fn usage(tool: &str) {
         "msexceltables" => "msexceltables [file]",
         "mswordstrings" => "mswordstrings [-n minimum] [file]",
         "olefs" => "olefs -f file",
-        "plumber" => "plumber [--stdio]",
         "portmap" => "portmap -s host null|dump|getport prog vers proto",
         "rdwr" => "rdwr [-w text] file",
         "reboot" => "reboot [-f path]",
@@ -209,7 +208,6 @@ pub fn dispatch(tool: &str, args: &[String]) -> i32 {
         "msexceltables" => msexceltables(args),
         "mswordstrings" => mswordstrings_cli(args),
         "olefs" => olefs(args),
-        "plumber" => plumber(args),
         "portmap" => portmap(args),
         "rdwr" => rdwr(args),
         "reboot" => reboot_cli(args),
@@ -729,65 +727,6 @@ fn olefs(args: &[String]) -> i32 {
             1
         }
     }
-}
-
-fn plumber(args: &[String]) -> i32 {
-    match args {
-        [flag] if flag == "--stdio" => {
-            let mut fs = crate::plumber::PlumberFs::new();
-            serve(&mut fs)
-        }
-        [] => plumber_mount(),
-        _ => {
-            eprintln!("usage: plumber [--stdio]");
-            2
-        }
-    }
-}
-
-#[cfg(target_os = "r9")]
-fn plumber_mount() -> i32 {
-    use std::fs::File;
-    use std::os::fd::{AsFd, OwnedFd};
-    use std::os::r9::{MountFlags, mount};
-    use std::process::{Command, Stdio};
-
-    let result = (|| -> Result<(), String> {
-        let (server, client) = io::pipe().map_err(|error| error.to_string())?;
-        let input: OwnedFd =
-            server.as_fd().try_clone_to_owned().map_err(|error| error.to_string())?;
-        let output: OwnedFd = server.into();
-        let program = std::env::current_exe().map_err(|error| error.to_string())?;
-        let alias = program.file_name().is_some_and(|name| name == "plumber");
-        let mut command = Command::new(program);
-        if !alias {
-            command.arg("plumber");
-        }
-        command
-            .arg("--stdio")
-            .stdin(Stdio::from(File::from(input)))
-            .stdout(Stdio::from(File::from(output)))
-            .spawn()
-            .map_err(|error| format!("start plumber server: {error}"))?;
-        // The root contains a plumb directory, so this union mount provides
-        // /mnt/plumb without requiring a mountpoint inside factotum's tree.
-        mount(client.as_fd(), None, Path::new("/mnt"), MountFlags::MBEFORE, "")
-            .map_err(|error| format!("mount /mnt/plumb: {error}"))?;
-        Ok(())
-    })();
-    match result {
-        Ok(()) => 0,
-        Err(error) => {
-            eprintln!("plumber: {error}");
-            1
-        }
-    }
-}
-
-#[cfg(not(target_os = "r9"))]
-fn plumber_mount() -> i32 {
-    eprintln!("plumber: mounting is r9-only; use --stdio for a 9P stdio server");
-    1
 }
 
 struct RpcTcp {

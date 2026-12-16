@@ -211,10 +211,10 @@ fn not_built_the_options_the_kernel_has_no_verb_for_are_refused_unsupported() {
     assert_eq!(stream.read_timeout().unwrap(), None);
 }
 
-/// The backend accepts numeric addresses but has no hostname resolver.
+/// The gate runs no /net/cs: a hostname is untranslated, so `NotFound`.
 #[test]
-fn not_built_no_name_is_resolved_and_a_hostname_is_refused_unsupported() {
+fn with_no_cs_a_hostname_is_refused_not_found() {
     let err = ("localhost", 80u16).to_socket_addrs().expect_err("a hostname was resolved");
     println!("a hostname: {err} (kind {:?})", err.kind());
-    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported, "{err}");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
 }

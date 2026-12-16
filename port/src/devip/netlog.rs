@@ -237,6 +237,9 @@ pub(crate) fn read(buf: &mut [u8]) -> Result<u64> {
             if hooks.is_none() {
                 hooks = Some(stack::hooks()?);
             }
+            if (hooks.unwrap().note_pending)() {
+                return Err("interrupted");
+            }
             let pid = (hooks.unwrap().current)();
             g.waiters.register(pid);
         }

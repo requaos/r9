@@ -42,12 +42,9 @@ fn an_owned_fd_closes_its_descriptor_and_the_next_open_takes_its_number() {
     assert_eq!(again.as_raw_fd(), number, "the lowest free descriptor was not taken");
 }
 
-/// A fact of the kernel, pinned as it has it (`port/src/dat.rs`,
-/// `Chan::dup`): a dup is a value copy of the channel — the copy begins
-/// where the original stood, and the two offsets part after it, where
-/// Plan 9 keeps the one.
+/// A dup shares the channel and its one offset, as Plan 9 has it (K4).
 #[test]
-fn a_dup_is_a_value_copy_of_the_channel_and_the_two_offsets_part() {
+fn a_dup_shares_the_channel_and_its_one_offset() {
     let scratch = support::scratch("dup");
     let file = scratch.join("six");
     fs::write(&file, b"abcdef").unwrap();
@@ -60,7 +57,7 @@ fn a_dup_is_a_value_copy_of_the_channel_and_the_two_offsets_part() {
     copy.read_exact(&mut two).unwrap();
     assert_eq!(&two, b"cd", "the copy did not begin where the original stood");
     first.read_exact(&mut two).unwrap();
-    assert_eq!(&two, b"cd", "the original's offset did not stay its own");
+    assert_eq!(&two, b"ef", "the original's offset is not the copy's");
 }
 
 /// `OwnedFd::try_clone` is a `dup`, and a file made of the copy writes

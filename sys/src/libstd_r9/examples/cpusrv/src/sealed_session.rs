@@ -59,7 +59,8 @@ pub struct ReverseCutover {
     pub cpu_session_id: u32,
     pub server_epoch: u16,
     pub term_msize: u32,
-    pub remote_cmd: String,
+    pub cmd: Option<String>,
+    pub dir: Option<String>,
     pub uname: String,
     pub term_cap_nonce: [u8; 16],
 }
@@ -193,7 +194,8 @@ impl SealedCpuSession {
         let cpu_session_id = u32::try_from(sid).map_err(|_| SessionError::SessionId)?;
         let session = self.vfs.session(sid).ok_or(SessionError::SessionId)?;
         let term_msize = session.msize;
-        let remote_cmd = session.cmd.clone();
+        let cmd = session.cmd.clone();
+        let dir = session.dir.clone();
         let term_cap_nonce = session.term_cap_nonce;
         let epoch = self.identity.0.server_epoch;
 
@@ -245,7 +247,8 @@ impl SealedCpuSession {
             cpu_session_id,
             server_epoch: epoch,
             term_msize,
-            remote_cmd,
+            cmd,
+            dir,
             uname: self.uname,
             term_cap_nonce,
         })

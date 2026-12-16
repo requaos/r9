@@ -1,0 +1,54 @@
+# verbs and variables basic does not use; replayed against Harvey's
+# rules.c and match.c by the golden test
+
+include ./inc.rules
+greeting = 'hello world'
+quoted='it''s'
+
+plumb to web
+plumb to audio
+
+# attr delete: a message without the attribute fails the set
+type is text
+attr delete kill
+attr add	seen=yes 'note=two words'
+plumb to web
+plumb start echo $attr $greeting $quoted
+
+src is tester
+wdir matches '[a-z]+'
+type matches 'te.t'
+arg isdir	$data
+plumb to audio
+plumb start echo dir $dir src $src dst $dst type $type wdir $wdir
+
+kind is image
+data isfile	ignored
+plumb to web
+plumb start echo file $file
+
+type is text
+wdir isdir	ignored
+data matches 'go ([a-z]+)'
+data set	'$1 there'
+plumb to web
+plumb client echo $data $0 $1 '$quoted' x$nosuch $9 $
+
+# two data matches against a click must expand to the same text
+type is text
+data matches '[a-z]+'
+data matches 'ab'
+plumb to audio
+plumb start echo two $0
+
+type is text
+data matches '(a)|(b)(c)'
+plumb to audio
+plumb start echo alt $1 $2 $3
+
+# dst and src set, then an unimplemented 'is' on attr
+type is text
+data is unknownverbtarget
+dst set	web
+src set	$data
+plumb start echo $src $dst

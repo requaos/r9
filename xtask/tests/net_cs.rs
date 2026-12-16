@@ -10,6 +10,9 @@ mod vec {
 mod net {
     pub use std::net::*;
 }
+mod io {
+    pub use std::io::*;
+}
 
 #[path = "../../sys/src/libstd_r9/overlay/files/std/src/sys/net/connection/r9/cs.rs"]
 mod cs;
@@ -76,4 +79,9 @@ fn the_literal_is_the_kernels_parseip() {
     {
         assert_eq!(cs::literal(refused), None, "{refused}");
     }
+}
+
+#[test]
+fn an_untranslated_name_is_not_found_not_unsupported() {
+    assert_eq!(cs::UNTRANSLATED, std::io::ErrorKind::NotFound);
 }

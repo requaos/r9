@@ -1,8 +1,10 @@
 //! A pure-safe server-side `/dev/draw` opcode interpreter.
 //!
 //! The supported subset is the one `r9-draw`, `rio` and `acme` use for
-//! image allocation, pixel loads, copies, clipping and flushing.  Font and
-//! ellipse opcodes are refused rather than silently mis-rendered.
+//! image allocation, pixel loads, copies, clipping and flushing, plus the
+//! libmemdraw primitives `L p P e E` (geometry from [`crate::memgeom`]) and
+//! the font cache `i l s x`, as Harvey devdraw.c 1605-1740, 1848-2014.
+//! Screens and windows (`A F S t`) are refused.
 //!
 //! Channels are Plan 9 descriptors and `y` payloads use Plan 9 memory
 //! order, the same as the kernel's `devdraw`: the pixel word packs the
@@ -15,6 +17,7 @@
 use std::collections::HashMap;
 
 use crate::Point;
+use crate::memgeom::{self, pt};
 
 /// draw.h channel types.
 pub const CRED: u32 = 0;
@@ -218,6 +221,73 @@ pub enum DrawError {
     BadFormat,
     BadRect,
     Unsupported(u8),
+    /// A bad argument: negative width, semidiameter or thickness, font id 0.
+    BadArg,
+    /// devdraw `Enotfont`: `l`, `s` or `x` names an image without `i`.
+    NotFont,
+    /// devdraw `Eindex`: a glyph index outside the font cache.
+    BadIndex,
+    /// The kernel's per-message work budget (`MAX_MESSAGE_UNITS`).
+    OverBudget,
+    /// The kernel's per-client glyph bound ("no memory for font").
+    NoFontMemory,
+}
+
+/// devdraw.c `FChar`: one cached glyph.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct FontChar {
+    pub minx: i32,
+    pub maxx: i32,
+    pub miny: u8,
+    pub maxy: u8,
+    pub left: i8,
+    pub width: u8,
+}
+
+/// The `i` state of a font cache image.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FontCache {
+    pub ascent: u8,
+    pub chars: Vec<FontChar>,
+}
+
+/// devdraw.c `'i'`: at most 4096 glyphs per cache image.
+pub const MAX_FONT_CHARS: u32 = 4096;
+/// The kernel's bounds, mirrored so a client that passes here passes there:
+/// glyph slots across one client's caches, and one message's work (a span
+/// is `SPAN_UNITS` plus its pixels, a geometry loop step `STEP_UNITS`).
+pub const MAX_CLIENT_FONT_CHARS: usize = 16 * MAX_FONT_CHARS as usize;
+pub const MAX_MESSAGE_UNITS: u64 = 1 << 26;
+pub const SPAN_UNITS: u64 = 512;
+pub const STEP_UNITS: u64 = 8;
+
+/// The kernel's dry run: counts a primitive's spans, pixels and steps.
+#[derive(Default)]
+struct Meter {
+    units: u64,
+}
+
+impl Meter {
+    fn charge(&mut self, units: u64) -> bool {
+        self.units = self.units.saturating_add(units);
+        self.units <= MAX_MESSAGE_UNITS
+    }
+}
+
+impl memgeom::Sink for Meter {
+    fn draw(&mut self, r: memgeom::Rect, _sp: memgeom::Pt, _op: u8) {
+        let w = (i64::from(r.max.x) - i64::from(r.min.x)).max(0) as u64;
+        let h = (i64::from(r.max.y) - i64::from(r.min.y)).max(0) as u64;
+        self.charge(SPAN_UNITS.saturating_add(w.saturating_mul(h)));
+    }
+
+    fn work(&mut self, steps: u64) -> bool {
+        self.charge(steps.saturating_mul(STEP_UNITS))
+    }
+}
+
+fn area(r: Rect) -> u64 {
+    u64::from(r.dx().max(0) as u32) * u64::from(r.dy().max(0) as u32)
 }
 
 /// One image slot; `pixels` are straight R,G,B,A bytes, row-major over `rect`.
@@ -284,6 +354,7 @@ pub trait FramePresenter {
 /// The interpreter.
 pub struct DevDrawServer {
     images: HashMap<u32, DrawImage>,
+    fonts: HashMap<u32, FontCache>,
     next_id: u32,
     dirty: Vec<Rect>,
     porter_duff: u8,
@@ -297,7 +368,13 @@ impl Default for DevDrawServer {
 
 impl DevDrawServer {
     pub fn new() -> Self {
-        Self { images: HashMap::new(), next_id: 1, dirty: Vec::new(), porter_duff: SOVERD }
+        Self {
+            images: HashMap::new(),
+            fonts: HashMap::new(),
+            next_id: 1,
+            dirty: Vec::new(),
+            porter_duff: SOVERD,
+        }
     }
 
     /// Interpret one wire packet.
@@ -321,10 +398,17 @@ impl DevDrawServer {
                 let id = u32::from_le_bytes(packet[1..5].try_into().expect("4"));
                 if id != 0 {
                     self.images.remove(&id).ok_or(DrawError::BadImage(id))?;
+                    self.fonts.remove(&id);
                 }
                 Ok(())
             }
             b'v' => fixed(packet, 1),
+            b'L' => self.line(packet),
+            b'p' | b'P' => self.poly(packet),
+            b'e' | b'E' => self.ellipse(packet),
+            b'i' => self.init_font(packet),
+            b'l' => self.load_char(packet),
+            b's' | b'x' => self.string(packet),
             other => Err(DrawError::Unsupported(other)),
         }
     }
@@ -353,6 +437,17 @@ impl DevDrawServer {
             b'O' => 2,
             b'o' => 21,
             b'v' => 1,
+            b'L' | b'e' | b'E' => 45,
+            b'i' => 10,
+            b'l' => 37,
+            b's' | b'x' => {
+                let head = if data[0] == b'x' { 59 } else { 47 };
+                if data.len() < head {
+                    return Err(DrawError::Truncated);
+                }
+                head + 2 * usize::from(u16::from_le_bytes([data[45], data[46]]))
+            }
+            b'p' | b'P' => poly_len(data)?,
             b'y' => {
                 if data.len() < 21 {
                     return Err(DrawError::Truncated);
@@ -491,15 +586,41 @@ impl DevDrawServer {
         let r = rect_at(packet, 13)?;
         let sp = Point::new(le(29) as i32, le(33) as i32);
         let mp = Point::new(le(37) as i32, le(41) as i32);
+        // Every image is looked up before drawclientop, so a bad id keeps the op.
+        for id in
+            [Some(src_id), (mask_id != 0).then_some(mask_id), Some(dst_id)].into_iter().flatten()
+        {
+            if !self.images.contains_key(&id) {
+                return Err(DrawError::BadImage(id));
+            }
+        }
+        let op = self.take_op();
+        self.memdraw(dst_id, r, src_id, sp, (mask_id != 0).then_some((mask_id, mp)), op)
+    }
 
+    /// devdraw.c `drawclientop` (812): the pending operator, reset to SoverD.
+    fn take_op(&mut self) -> u8 {
+        std::mem::replace(&mut self.porter_duff, SOVERD)
+    }
+
+    /// `memdraw(dst, r, src, sp, mask, mp, op)`, composited as libmemdraw
+    /// `memimagedraw`; no mask is memopaque.
+    fn memdraw(
+        &mut self,
+        dst_id: u32,
+        r: Rect,
+        src_id: u32,
+        sp: Point,
+        mask: Option<(u32, Point)>,
+        op: u8,
+    ) -> Result<(), DrawError> {
+        let (mask_id, mp) = mask.unwrap_or_default();
         let src = self.images.get(&src_id).ok_or(DrawError::BadImage(src_id))?;
         let mask = match mask_id {
             0 => None,
             id => Some(self.images.get(&id).ok_or(DrawError::BadImage(id))?),
         };
         let dst = self.images.get(&dst_id).ok_or(DrawError::BadImage(dst_id))?;
-        // The op applies to this draw only (devdraw.c drawclientop).
-        let op = std::mem::replace(&mut self.porter_duff, SOVERD);
         let mask_geom = mask.map_or(OPAQUE_MASK, Geom::of);
         let Some(clip) = drawclip(Geom::of(dst), r, Geom::of(src), sp, mask_geom, mp) else {
             return Ok(());
@@ -549,6 +670,324 @@ impl DevDrawServer {
         Ok(())
     }
 
+    /// Fold the dirty rects pushed since `mark` into their union.
+    fn fold_dirty(&mut self, mark: usize) {
+        let spans = self.dirty.split_off(mark);
+        if let Some(bounds) = spans.into_iter().reduce(|a, b| a.union(b)) {
+            self.dirty.push(bounds);
+        }
+    }
+
+    /// Meter a primitive as the kernel does, then run its geometry as
+    /// `memdraw`s from `src_id` into `dst_id`.
+    fn paint(
+        &mut self,
+        dst_id: u32,
+        src_id: u32,
+        f: impl Fn(&mut dyn memgeom::Sink),
+    ) -> Result<(), DrawError> {
+        let mut meter = Meter::default();
+        f(&mut meter);
+        if meter.units > MAX_MESSAGE_UNITS {
+            return Err(DrawError::OverBudget);
+        }
+        let mark = self.dirty.len();
+        let mut painter = Painter { server: self, dst_id, src_id, err: None };
+        f(&mut painter);
+        let err = painter.err;
+        self.fold_dirty(mark);
+        err.map_or(Ok(()), Err)
+    }
+
+    fn geometry(&self, id: u32) -> Result<(memgeom::Dst, memgeom::Src), DrawError> {
+        let image = self.images.get(&id).ok_or(DrawError::BadImage(id))?;
+        let g = |r: Rect| memgeom::Rect::new(r.min.x, r.min.y, r.max.x, r.max.y);
+        Ok((
+            memgeom::Dst { rect: g(image.rect), clipr: g(image.clipr) },
+            memgeom::Src { rect: g(image.rect), clipr: g(image.clipr), repl: image.repl },
+        ))
+    }
+
+    /// `L dstid[4] p0[8] p1[8] end0[4] end1[4] radius[4] srcid[4] sp[8]` (devdraw.c 1715).
+    fn line(&mut self, packet: &[u8]) -> Result<(), DrawError> {
+        fixed(packet, 45)?;
+        let le = |at: usize| i32::from_le_bytes(packet[at..at + 4].try_into().expect("4"));
+        let (dst_id, src_id) = (le(1) as u32, le(33) as u32);
+        let (dst, _) = self.geometry(dst_id)?;
+        let radius = le(29);
+        if radius < 0 {
+            return Err(DrawError::BadArg);
+        }
+        let (_, src) = self.geometry(src_id)?;
+        let op = self.take_op();
+        let (p0, p1, sp) = (pt(le(5), le(9)), pt(le(13), le(17)), pt(le(37), le(41)));
+        let (e0, e1) = (le(21), le(25));
+        self.paint(dst_id, src_id, |s| memgeom::line(s, &dst, p0, p1, e0, e1, radius, &src, sp, op))
+    }
+
+    /// `p`/`P dstid[4] n[2] end0[4] end1[4] radius[4] srcid[4] sp[8] p0 dp...`
+    /// (devdraw.c 1848); coordinates use `drawcoord` (1357).
+    fn poly(&mut self, packet: &[u8]) -> Result<(), DrawError> {
+        let len = poly_len(packet)?;
+        if packet.len() != len {
+            return Err(DrawError::Truncated);
+        }
+        let le = |at: usize| i32::from_le_bytes(packet[at..at + 4].try_into().expect("4"));
+        let filled = packet[0] == b'P';
+        let (dst_id, src_id) = (le(1) as u32, le(19) as u32);
+        let (mut dst, _) = self.geometry(dst_id)?;
+        if filled {
+            // As the kernel: scan clipr ∩ r, which bounds a replicated dst.
+            let mut clipr = dst.clipr;
+            if !memgeom::rectclip(&mut clipr, dst.rect) {
+                clipr = memgeom::Rect::default();
+            }
+            dst.clipr = clipr;
+        }
+        let (e0, e1) = (le(7), le(11));
+        let radius = if filled { 0 } else { le(15) };
+        if radius < 0 {
+            return Err(DrawError::BadArg);
+        }
+        let (_, src) = self.geometry(src_id)?;
+        let sp = pt(le(23), le(27));
+        let points = poly_points(packet)?;
+        let op = self.take_op();
+        self.paint(dst_id, src_id, |s| {
+            if filled {
+                memgeom::fillpoly(s, &dst, &points, e0, sp, op);
+            } else {
+                memgeom::poly(s, &dst, &points, e0, e1, radius, &src, sp, op);
+            }
+        })
+    }
+
+    /// `e`/`E dstid[4] srcid[4] c[8] a[4] b[4] thick[4] sp[8] alpha[4] phi[4]`
+    /// (devdraw.c 1605); bit 31 of alpha asks for an arc.
+    fn ellipse(&mut self, packet: &[u8]) -> Result<(), DrawError> {
+        fixed(packet, 45)?;
+        let le = |at: usize| i32::from_le_bytes(packet[at..at + 4].try_into().expect("4"));
+        let (dst_id, src_id) = (le(1) as u32, le(5) as u32);
+        let (dst, _) = self.geometry(dst_id)?;
+        self.geometry(src_id)?;
+        let (c, a, b, thick, sp) = (pt(le(9), le(13)), le(17), le(21), le(25), pt(le(29), le(33)));
+        if a < 0
+            || b < 0
+            || thick < 0
+            || a > MAX_SEMIAXIS
+            || b > MAX_SEMIAXIS
+            || thick > MAX_SEMIAXIS
+        {
+            return Err(DrawError::BadArg);
+        }
+        let t = if packet[0] == b'E' { -1 } else { thick };
+        let (mut alpha, phi) = (le(37) as u32, le(41));
+        let is_arc = alpha & 1 << 31 != 0;
+        if is_arc && alpha & 1 << 30 == 0 {
+            alpha &= !(1 << 31);
+        }
+        let op = self.take_op();
+        self.paint(dst_id, src_id, |s| {
+            if is_arc {
+                memgeom::arc(s, &dst, c, a, b, t, sp, alpha as i32, phi, op);
+            } else {
+                memgeom::ellipse(s, &dst, c, a, b, t, sp, op);
+            }
+        })
+    }
+
+    /// `i fontid[4] nchars[4] ascent[1]` (devdraw.c 1662).
+    fn init_font(&mut self, packet: &[u8]) -> Result<(), DrawError> {
+        fixed(packet, 10)?;
+        let id = u32::from_le_bytes(packet[1..5].try_into().expect("4"));
+        if id == 0 {
+            return Err(DrawError::BadArg);
+        }
+        if !self.images.contains_key(&id) {
+            return Err(DrawError::BadImage(id));
+        }
+        let n = u32::from_le_bytes(packet[5..9].try_into().expect("4"));
+        if n == 0 || n > MAX_FONT_CHARS {
+            return Err(DrawError::BadArg);
+        }
+        let held: usize =
+            self.fonts.iter().filter(|(k, _)| **k != id).map(|(_, f)| f.chars.len()).sum();
+        if held + n as usize > MAX_CLIENT_FONT_CHARS {
+            return Err(DrawError::NoFontMemory);
+        }
+        let chars = vec![FontChar::default(); n as usize];
+        self.fonts.insert(id, FontCache { ascent: packet[9], chars });
+        Ok(())
+    }
+
+    /// `l fontid[4] srcid[4] index[2] R[16] P[8] left[1] width[1]` (devdraw.c 1688).
+    fn load_char(&mut self, packet: &[u8]) -> Result<(), DrawError> {
+        fixed(packet, 37)?;
+        let le = |at: usize| u32::from_le_bytes(packet[at..at + 4].try_into().expect("4"));
+        let (font_id, src_id) = (le(1), le(5));
+        if !self.images.contains_key(&font_id) {
+            return Err(DrawError::BadImage(font_id));
+        }
+        let n = self.fonts.get(&font_id).map_or(0, |f| f.chars.len());
+        if n == 0 {
+            return Err(DrawError::NotFont);
+        }
+        if !self.images.contains_key(&src_id) {
+            return Err(DrawError::BadImage(src_id));
+        }
+        let ci = usize::from(u16::from_le_bytes([packet[9], packet[10]]));
+        if ci >= n {
+            return Err(DrawError::BadIndex);
+        }
+        let r = raw_rect(packet, 11);
+        let p = Point::new(le(27) as i32, le(31) as i32);
+        self.memdraw(font_id, r, src_id, p, None, 10)?;
+        self.fonts.get_mut(&font_id).expect("font").chars[ci] = FontChar {
+            minx: r.min.x,
+            maxx: r.max.x,
+            miny: r.min.y as u8,
+            maxy: r.max.y as u8,
+            left: packet[35] as i8,
+            width: packet[36],
+        };
+        Ok(())
+    }
+
+    /// `s dstid[4] srcid[4] fontid[4] P[8] clipr[16] sp[8] ni[2] index[2n]`;
+    /// `x` puts `bgid[4] bgpt[8]` before the indices (devdraw.c 1949).
+    fn string(&mut self, packet: &[u8]) -> Result<(), DrawError> {
+        let le = |at: usize| u32::from_le_bytes(packet[at..at + 4].try_into().expect("4"));
+        let bg = packet[0] == b'x';
+        let head = if bg { 59 } else { 47 };
+        if packet.len() < head {
+            return Err(DrawError::Truncated);
+        }
+        let (dst_id, src_id, font_id) = (le(1), le(5), le(9));
+        for id in [dst_id, src_id, font_id] {
+            if !self.images.contains_key(&id) {
+                return Err(DrawError::BadImage(id));
+            }
+        }
+        let Some(font) = self.fonts.get(&font_id).filter(|f| !f.chars.is_empty()).cloned() else {
+            return Err(DrawError::NotFont);
+        };
+        let p = Point::new(le(13) as i32, le(17) as i32);
+        let clipr = raw_rect(packet, 21);
+        let mut sp = Point::new(le(37) as i32, le(41) as i32);
+        let ni = usize::from(u16::from_le_bytes([packet[45], packet[46]]));
+        if packet.len() != head + 2 * ni {
+            return Err(DrawError::Truncated);
+        }
+        let index = |k: usize| {
+            usize::from(u16::from_le_bytes([packet[head + 2 * k], packet[head + 2 * k + 1]]))
+        };
+        let font_dy = self.images[&font_id].rect.dy();
+        // Harvey looks up the background before it reads any index.
+        if bg && !self.images.contains_key(&le(47)) {
+            return Err(DrawError::BadImage(le(47)));
+        }
+        // The kernel's budget: a span per glyph (and the background) plus
+        // its visible pixels, counted up to the first bad index.
+        let dst_rect = self.images[&dst_id].rect;
+        let visible =
+            |r: Rect| clipr.intersect(dst_rect).and_then(|c| c.intersect(r)).map_or(0, area);
+        let ascent = i32::from(font.ascent);
+        let mut meter = Meter::default();
+        let mut q = p;
+        let mut width = 0;
+        for k in 0..ni {
+            let Some(fc) = font.chars.get(index(k)) else { break };
+            let (miny, maxy) = (i32::from(fc.miny), i32::from(fc.maxy));
+            let x0 = q.x + i32::from(fc.left);
+            let y0 = q.y - (ascent - miny);
+            meter.charge(
+                SPAN_UNITS
+                    + visible(Rect::from_coords(
+                        x0,
+                        y0,
+                        x0 + (fc.maxx - fc.minx),
+                        y0 + (maxy - miny),
+                    )),
+            );
+            q.x += i32::from(fc.width);
+            width += i32::from(fc.width);
+        }
+        if bg {
+            let top = p.y - ascent;
+            meter.charge(
+                SPAN_UNITS + visible(Rect::from_coords(p.x, top, p.x + width, top + font_dy)),
+            );
+        }
+        if meter.units > MAX_MESSAGE_UNITS {
+            return Err(DrawError::OverBudget);
+        }
+        let saved = std::mem::replace(&mut self.images.get_mut(&dst_id).expect("dst").clipr, clipr);
+        let op = self.take_op();
+        let mark = self.dirty.len();
+        let mut result = Ok(());
+        if bg {
+            let bg_id = le(47);
+            let q = Point::new(le(51) as i32, le(55) as i32);
+            let min = Point::new(p.x, p.y - i32::from(font.ascent));
+            let mut r = Rect::from_coords(min.x, min.y, min.x, min.y + font_dy);
+            for k in 0..ni {
+                match font.chars.get(index(k)) {
+                    Some(fc) => r.max.x += i32::from(fc.width),
+                    None => result = Err(DrawError::BadIndex),
+                }
+            }
+            if result.is_ok() {
+                result = self.memdraw(dst_id, r, bg_id, q, None, op);
+            }
+        }
+        let mut q = p;
+        for k in 0..ni {
+            if result.is_err() {
+                break;
+            }
+            let Some(&fc) = font.chars.get(index(k)) else {
+                result = Err(DrawError::BadIndex);
+                break;
+            };
+            match self.draw_char(dst_id, q, src_id, &mut sp, font_id, font.ascent, fc, op) {
+                Ok(next) => q = next,
+                Err(e) => result = Err(e),
+            }
+        }
+        if let Some(image) = self.images.get_mut(&dst_id) {
+            image.clipr = saved;
+        }
+        self.fold_dirty(mark);
+        result
+    }
+
+    /// devdraw.c `drawchar` (887): the glyph cell through the font image.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_char(
+        &mut self,
+        dst_id: u32,
+        p: Point,
+        src_id: u32,
+        sp: &mut Point,
+        font_id: u32,
+        ascent: u8,
+        fc: FontChar,
+        op: u8,
+    ) -> Result<Point, DrawError> {
+        let (miny, maxy) = (i32::from(fc.miny), i32::from(fc.maxy));
+        let min = Point::new(p.x + i32::from(fc.left), p.y - (i32::from(ascent) - miny));
+        let r = Rect::from_coords(min.x, min.y, min.x + (fc.maxx - fc.minx), min.y + (maxy - miny));
+        let sp1 = Point::new(sp.x + i32::from(fc.left), sp.y + miny);
+        self.memdraw(dst_id, r, src_id, sp1, Some((font_id, Point::new(fc.minx, miny))), op)?;
+        sp.x += i32::from(fc.width);
+        Ok(Point::new(p.x + i32::from(fc.width), p.y))
+    }
+
+    /// The font cache `i` made of an image, if any.
+    pub fn font(&self, id: u32) -> Option<&FontCache> {
+        self.fonts.get(&id)
+    }
+
     fn clip(&mut self, packet: &[u8]) -> Result<(), DrawError> {
         fixed(packet, 22)?;
         let id = u32::from_le_bytes(packet[1..5].try_into().expect("4"));
@@ -574,6 +1013,89 @@ impl DevDrawServer {
         image.origin = scr;
         Ok(())
     }
+}
+
+/// The largest semidiameter or thickness accepted: Harvey's `int` products
+/// (ellipse.c `a*a`) overflow past 46340.
+pub const MAX_SEMIAXIS: i32 = 0x7FFF;
+
+/// A primitive's sink: each opaque-mask span is one `memdraw`.
+struct Painter<'a> {
+    server: &'a mut DevDrawServer,
+    dst_id: u32,
+    src_id: u32,
+    err: Option<DrawError>,
+}
+
+impl memgeom::Sink for Painter<'_> {
+    fn draw(&mut self, r: memgeom::Rect, sp: memgeom::Pt, op: u8) {
+        if self.err.is_some() {
+            return;
+        }
+        let r = Rect::from_coords(r.min.x, r.min.y, r.max.x, r.max.y);
+        let sp = Point::new(sp.x, sp.y);
+        if let Err(e) = self.server.memdraw(self.dst_id, r, self.src_id, sp, None, op) {
+            self.err = Some(e);
+        }
+    }
+}
+
+/// devdraw.c `drawcoord` (1357): a 1-byte delta or a 3-byte absolute value.
+fn drawcoord(data: &[u8], at: &mut usize, old: i32) -> Result<i32, DrawError> {
+    let b = *data.get(*at).ok_or(DrawError::Truncated)?;
+    *at += 1;
+    let mut x = i32::from(b & 0x7F);
+    if b & 0x80 != 0 {
+        let Some(&[b1, b2]) = data.get(*at..*at + 2) else {
+            return Err(DrawError::Truncated);
+        };
+        *at += 2;
+        x |= i32::from(b1) << 7 | i32::from(b2) << 15;
+        if x & 1 << 22 != 0 {
+            x |= !0 << 23;
+        }
+    } else {
+        if b & 0x40 != 0 {
+            x |= !0 << 7;
+        }
+        x = x.wrapping_add(old);
+    }
+    Ok(x)
+}
+
+/// The n+1 points of a `p`/`P` message.
+fn poly_points(data: &[u8]) -> Result<Vec<memgeom::Pt>, DrawError> {
+    if data.len() < 31 {
+        return Err(DrawError::Truncated);
+    }
+    let n = usize::from(u16::from_le_bytes([data[5], data[6]])) + 1;
+    let (mut at, mut ox, mut oy) = (31usize, 0, 0);
+    let mut points = Vec::with_capacity(n);
+    for _ in 0..n {
+        ox = drawcoord(data, &mut at, ox)?;
+        oy = drawcoord(data, &mut at, oy)?;
+        points.push(pt(ox, oy));
+    }
+    Ok(points)
+}
+
+/// The length of the `p`/`P` message at the front of `data`.
+fn poly_len(data: &[u8]) -> Result<usize, DrawError> {
+    if data.len() < 31 {
+        return Err(DrawError::Truncated);
+    }
+    let n = usize::from(u16::from_le_bytes([data[5], data[6]])) + 1;
+    let mut at = 31usize;
+    for _ in 0..2 * n {
+        drawcoord(data, &mut at, 0)?;
+    }
+    Ok(at)
+}
+
+/// devdraw.c `drawrectangle`: four words, unchecked.
+fn raw_rect(packet: &[u8], at: usize) -> Rect {
+    let le = |at: usize| i32::from_le_bytes(packet[at..at + 4].try_into().expect("4"));
+    Rect::from_coords(le(at), le(at + 4), le(at + 8), le(at + 12))
 }
 
 fn fixed(packet: &[u8], len: usize) -> Result<(), DrawError> {
@@ -918,6 +1440,65 @@ mod tests {
         server.apply_stream(&stream).unwrap();
         assert_eq!(server.apply(&stream[..37]), Err(DrawError::Truncated));
         assert_eq!(server.apply_stream(&stream[..37]), Err(DrawError::Truncated));
+    }
+
+    /// Harvey devdraw.c 1848-1923: `p`/`P` length is the header plus the
+    /// `drawcoord` bytes, so a stream can mix them with fixed messages.
+    #[test]
+    fn primitive_and_font_messages_frame_in_one_stream() {
+        let mut server = DevDrawServer::new();
+        alloc(&mut server, 1, 32, 32, RGBA32, 0x0000_00FF);
+        alloc(&mut server, 2, 1, 1, RGBA32, 0xFF00_00FF);
+        alloc(&mut server, 3, 8, 8, GREY8, 0);
+        let mut stream = Vec::new();
+        let words = |op: u8, w: &[i32]| -> Vec<u8> {
+            let mut a = vec![op];
+            for v in w {
+                a.extend_from_slice(&v.to_le_bytes());
+            }
+            a
+        };
+        stream.extend(words(b'L', &[1, 1, 1, 30, 20, 1, 0, 1, 2, 0, 0]));
+        // P with n=2: (2,2) as 1-byte deltas, (300,2) as a 3-byte value, (2,20).
+        let mut p = words(b'P', &[1]);
+        p.extend_from_slice(&2u16.to_le_bytes());
+        p.extend(words(0, &[-1, 0, 0, 2, 0, 0])[1..].iter());
+        p.extend_from_slice(&[
+            2,
+            2,
+            0x80 | (300 & 0x7F) as u8,
+            (300 >> 7) as u8,
+            0,
+            0,
+            0x80 | 2,
+            0,
+            0,
+            18,
+        ]);
+        stream.extend(&p);
+        stream.extend(words(b'E', &[1, 2, 16, 16, 5, 3, 0, 0, 0, 0, 0]));
+        let mut i = words(b'i', &[3, 1]);
+        i.push(4);
+        stream.extend(i);
+        let mut l = words(b'l', &[3, 3]);
+        l.extend_from_slice(&0u16.to_le_bytes());
+        l.extend(words(0, &[0, 0, 2, 2, 0, 0])[1..].iter());
+        l.extend_from_slice(&[0, 2]);
+        stream.extend(l);
+        let mut s = words(b's', &[1, 2, 3, 4, 8, 0, 0, 32, 32, 0, 0]);
+        s.extend_from_slice(&1u16.to_le_bytes());
+        s.extend_from_slice(&0u16.to_le_bytes());
+        let mut x = s.clone();
+        x[0] = b'x';
+        x.splice(47..47, words(0, &[2, 0, 0])[1..].iter().copied());
+        stream.extend(s);
+        stream.extend(x);
+        stream.push(b'v');
+        assert_eq!(server.packet_len(&p), Ok(p.len()));
+        server.apply_stream(&stream).unwrap();
+        assert_eq!(&server.image(1).unwrap().pixels[4 * (32 + 1)..][..4], &RED, "L from (1,1)");
+        assert_eq!(server.font(3).unwrap().chars[0].width, 2);
+        assert_eq!(server.apply_stream(&p[..p.len() - 1]), Err(DrawError::Truncated));
     }
 
     #[test]

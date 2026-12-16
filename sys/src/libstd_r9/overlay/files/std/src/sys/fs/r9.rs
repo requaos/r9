@@ -803,10 +803,8 @@ impl File {
         self.seek(SeekFrom::Current(0))
     }
 
-    /// `dup(2)`: another descriptor for the same open file, its offset as
-    /// it stood at the dup — on r9 a channel is a value (`port/src/dat.rs`,
-    /// `Chan::dup`), so the two offsets part after it, where Plan 9 would
-    /// keep the one.
+    /// `dup(2)`: another descriptor for the same open file, sharing its
+    /// one offset as Plan 9 has it (K4).
     pub fn duplicate(&self) -> io::Result<File> {
         cvt(raw::dup(self.fd, -1)).map(|fd| File { fd, append: self.append })
     }

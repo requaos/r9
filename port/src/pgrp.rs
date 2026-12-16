@@ -29,7 +29,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-pub use crate::dat::{MAFTER, MBEFORE, MCACHE, MCREATE, MMASK, MNT_MESH_SOFT, MORDER, MREPL};
+pub use crate::dat::{MAEAD, MAFTER, MBEFORE, MCACHE, MCREATE, MMASK, MNT_MESH_SOFT, MORDER, MREPL};
 use crate::dat::{Chan, MountEntry, MountLabel};
 use crate::mcslock::{Lock, LockNode};
 use crate::union::UnionResolver;

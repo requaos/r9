@@ -134,9 +134,28 @@ mod gui {
             let col = model.layout.default_column();
             model.open_path(col, file, None);
         }
+        if let Ok(dir) = std::env::current_dir() {
+            model.wdir = dir.display().to_string();
+        }
+        // Harvey acme.c: plumbopen("edit", OREAD|OCEXEC) and ("send", OWRITE|OCEXEC).
+        let plumbedit = r9_plumb::open("edit", r9_plumb::OREAD | r9_plumb::OCEXEC).ok();
+        if let Ok(mut send) = r9_plumb::open("send", r9_plumb::OWRITE | r9_plumb::OCEXEC) {
+            model.plumbsend = Some(Box::new(move |m| r9_plumb::send(&mut send, m).is_ok()));
+        }
         let fs = Arc::new(Mutex::new(model));
 
         let (tx, rx) = mpsc::channel();
+        if let Some(mut edit) = plumbedit {
+            let (fs, tx) = (fs.clone(), tx.clone());
+            thread::Builder::new().name("plumbproc".into()).spawn(move || {
+                while let Some(m) = r9_plumb::recv(&mut edit) {
+                    fs.lock().unwrap_or_else(|p| p.into_inner()).pending_plumb.push_back(m);
+                    if tx.send(Input::Changed).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        }
         // fsysinit: the server end is served here, the client end mounted by commands.
         let (server_end, client_end) = io::pipe()?;
         let changed = tx.clone();

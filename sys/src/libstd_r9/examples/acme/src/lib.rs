@@ -17,6 +17,7 @@ pub mod gpui_view;
 pub mod layout;
 pub mod look;
 pub mod plumb;
+pub mod plumbing;
 pub mod regex;
 pub mod srv;
 pub mod text;
@@ -33,4 +34,5 @@ pub use look::Action;
 pub use plumb::{
     PlumbAction, PlumbMessage, PlumbOutcome, PlumbRule, RuleSet, resolve_path, split_file_line,
 };
+pub use plumbing::{PlumbLook, PlumbSend};
 pub use regex::{Match, Regex};

@@ -15,6 +15,15 @@ r9-cmdlib = { path = "../cmdlib" }
 crypto = { path = "../../../../../crypto" }
 ds = { path = "../../../../../ds" }
 
+# Argon2id (RFC 9106), the memory-hard KDF that turns a passphrase into the
+# key vault's key (owner decision Q2, LOGIN-STEPS-2-4).  MIT OR Apache-2.0,
+# pure Rust.  default-features = false drops password-hash and getrandom;
+# "alloc" gives hash_password_into, "zeroize" wipes its working memory.
+# 0.6.0 was released
+# 2026-08-27 and uses blake2 0.11 on digest 0.11, which crypto's sha2
+# already pins.
+argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+
 [profile.dev]
 panic = "abort"
 opt-level = 1

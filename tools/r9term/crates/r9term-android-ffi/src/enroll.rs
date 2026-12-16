@@ -334,6 +334,7 @@ mod tests {
             subca_cert: MeshCert::empty(),
             subca_ed25519_pub: [0u8; 32],
             edge_cert: edge,
+            wrapped_psk: None,
         };
         let uri = ticket_uri(&[0xA5; 32]);
         let json = verify_bundle_json(&uri, &bundle.to_bytes(), 2).expect("verify");

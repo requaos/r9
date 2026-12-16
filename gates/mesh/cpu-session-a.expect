@@ -29,8 +29,9 @@ stage A cpusrv {cpurc: CPUSRV-LISTEN}
 stage A cpurc-done {cpurc: DONE}
 stage A prompt {\n% }
 send "$env(R9_RAMFS)\r"
-stage A ramfs-mounted {ramfs: mounted on}
 stage A ramfs-prompt {\n% }
+send "echo ramfs-ok >/tmp/ramfs.probe; cat /tmp/ramfs.probe\r"
+stage A ramfs-mounted {\nramfs-ok\r}
 load_feed A $env(R9_A_FEED) A
 exec touch $env(R9_READY)
 puts stderr "A: cpusrv serving with the mesh server identity loaded"

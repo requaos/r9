@@ -812,7 +812,7 @@ pub fn exec_replace(
     crate::swap_arch::ensure_kept_private_attached_resident(proc, &kept)?;
     let kept_records = proc.detach_attached_pages(&kept);
     segments.attached = kept;
-    if !released.is_empty() {
+    if !released.is_empty() && crate::debugflags::proc_trace() {
         port::println!(
             "exec: releasing {} attached segment(s), keeping {}",
             released.len(),

@@ -127,6 +127,21 @@ pub fn set_pid_hook(hook: fn() -> u64) {
     *guard = Some(hook);
 }
 
+/// The arch's `renameuser(old, new)` (Harvey port/proc.c): every proc whose
+/// user is `old` becomes `new`.  The hostowner write calls it.
+pub type RenameUserHook = fn(&[u8], &[u8]);
+
+static RENAME_USER_HOOK: Lock<Option<RenameUserHook>> = Lock::new("consrename", None);
+
+/// Register the arch-side `renameuser` hook.  A second registration is a
+/// boot bug.
+pub fn set_rename_user_hook(hook: RenameUserHook) {
+    let node = LockNode::new();
+    let mut guard = RENAME_USER_HOOK.lock(&node);
+    assert!(guard.is_none(), "devcons: rename hook registered twice");
+    *guard = Some(hook);
+}
+
 /// The arch frame pools' cardinalities, for `#c/swap` (MEM-15
 /// diagnostics: a pressure run can show the pool was genuinely exhausted and
 /// how much reclaim returned to it).
@@ -1062,10 +1077,24 @@ pub fn write(c: &mut crate::dat::Chan, buf: &[u8]) -> crate::Result<u64> {
             if buf.is_empty() || buf.len() >= 128 {
                 return Err("devcons: bad arg to hostowner write");
             }
-            let node = LockNode::new();
-            let mut stored = HOSTOWNER.lock(&node);
-            stored.clear();
-            stored.extend_from_slice(buf);
+            // Harvey hostownerwrite: renameuser(eve, buf); kstrdup(&eve,
+            // buf); kstrdup(&up->user, buf).  Every proc the old eve owned,
+            // the writer included, becomes the new hostowner.
+            let old = hostowner();
+            {
+                let node = LockNode::new();
+                let mut stored = HOSTOWNER.lock(&node);
+                stored.clear();
+                stored.extend_from_slice(buf);
+            }
+            let rename = {
+                let node = LockNode::new();
+                *RENAME_USER_HOOK.lock(&node)
+            };
+            if let Some(rename) = rename {
+                rename(&old, buf);
+            }
+            set_current_user(buf.to_vec())?;
             Ok(buf.len() as u64)
         }
         QID_TIME => time_write(buf),
@@ -2271,31 +2300,67 @@ pub(crate) mod tests {
         set_stub_user(b"glenda");
     }
 
-    /// The gate preserves the
-    /// boot-default arm — an eve writer's write stores (replace
-    /// semantics) and returns the byte count.  Documented divergence
-    /// from the donor: hostownerwrite also RENAMES the writer
-    /// (`kstrdup(&up->user, buf)`); no in-tree writer exists, so the
-    /// rename is NOT ported — an eve writing a foreign name makes the
-    /// base foreign, and iseve() flips FALSE for the writer
-    /// (fail-closed; the donor's rename semantics arrive with the first
-    /// real hostowner-write consumer).
+    /// The stub arch proc table the rename hook walks: `(pid, user)` rows.
+    static TEST_PROCS: Mutex<Vec<(u64, Vec<u8>)>> = Mutex::new(Vec::new());
+
+    fn stub_rename_user(old: &[u8], new: &[u8]) {
+        for (_, user) in TEST_PROCS.lock().unwrap().iter_mut() {
+            if user.as_slice() == old {
+                *user = new.to_vec();
+            }
+        }
+    }
+
+    fn install_rename_hook_once() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| super::set_rename_user_hook(stub_rename_user));
+    }
+
+    /// Harvey's hostownerwrite: an eve writer's write stores (replace
+    /// semantics), renames every proc the old hostowner owned (Harvey
+    /// `renameuser(eve, buf)`), leaves other users' procs alone, and
+    /// renames the writer (`kstrdup(&up->user, buf)`), so the writer is
+    /// still eve under the new name.  A non-hostowner's write renames
+    /// nothing.
     #[test]
-    fn hostowner_write_stores_for_eve() {
+    fn hostowner_write_stores_for_eve_and_renames_its_procs() {
         let _g = seam_guard();
         install_user_hooks_once();
+        install_rename_hook_once();
         set_stub_user(b"glenda");
         clear_stub_hostowner(); // the empty static defaults the base to glenda -> eve
-        assert_eq!(super::write(&mut hostowner_chan(), b"bootes\n").expect("the eve write"), 7);
+        *TEST_PROCS.lock().unwrap() = vec![
+            (1, b"glenda".to_vec()),
+            (2, b"norbert".to_vec()),
+            (3, b"glenda".to_vec()),
+            (4, b"glendas".to_vec()),
+        ];
+        assert_eq!(super::write(&mut hostowner_chan(), b"alice").expect("the eve write"), 5);
         {
             let node = crate::mcslock::LockNode::new();
             let stored = super::HOSTOWNER.lock(&node);
-            assert_eq!(stored.as_slice(), b"bootes\n".as_slice(), "replace-store semantics");
+            assert_eq!(stored.as_slice(), b"alice".as_slice(), "replace-store semantics");
         }
-        assert!(
-            !super::iseve().expect("iseve"),
-            "glenda is no longer eve after writing bootes — fail-closed (no donor rename this era)"
+        assert_eq!(
+            *TEST_PROCS.lock().unwrap(),
+            vec![
+                (1, b"alice".to_vec()),
+                (2, b"norbert".to_vec()),
+                (3, b"alice".to_vec()),
+                (4, b"glendas".to_vec()),
+            ],
+            "the old hostowner's procs are renamed, exact matches only"
         );
+        assert_eq!(stub_current_user(), b"alice".to_vec(), "the writer is renamed");
+        assert!(super::iseve().expect("iseve"), "the renamed writer is still eve");
+
+        set_stub_user(b"norbert");
+        let err = super::write(&mut hostowner_chan(), b"norbert").expect_err("not the hostowner");
+        assert!(err.contains("requires the hostowner"), "{err:?}");
+        assert_eq!(TEST_PROCS.lock().unwrap()[0].1, b"alice".to_vec(), "a refusal renames nothing");
+        assert_eq!(stub_current_user(), b"norbert".to_vec());
+
+        TEST_PROCS.lock().unwrap().clear();
         clear_stub_hostowner();
         set_stub_user(b"glenda");
     }

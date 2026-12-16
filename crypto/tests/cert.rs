@@ -2,9 +2,9 @@
 //! (`docs/meshcerts_roaringbitmap_crl_integration.md` §§1–2).
 
 use crypto::cert::{
-    CertError, CertFlags, CrlChecker, DalekEd25519, Ed25519Signer, MESH_CERT_LEN, MESH_CERT_VERSION,
-    MeshCert, SIGNED_CRL_HDR_LEN, SIGNED_CRL_MAGIC, SIGNED_CRL_VERSION, SignedCrlHeader,
-    hash_auth_domain,
+    CertError, CertFlags, CrlChecker, DalekEd25519, Ed25519Signer, MESH_CERT_LEN,
+    MESH_CERT_VERSION, MeshCert, SIGNED_CRL_HDR_LEN, SIGNED_CRL_MAGIC, SIGNED_CRL_VERSION,
+    SignedCrlHeader, hash_auth_domain,
 };
 use crypto::noise_ik::{Dh25519, X25519, node_id_from_pubkey};
 
@@ -191,6 +191,51 @@ fn mesh_cert_delegated_authority_chain_requires_the_role() {
         Err(CertError::MissingRequiredRole(CertFlags::AUTHORITY)),
         "a non-authority signer is refused"
     );
+}
+
+#[test]
+fn signed_crl_carries_the_current_epoch_under_the_signature() {
+    let domain = hash_auth_domain(DOMAIN);
+    let authority = authority_pub();
+    let (serials, uids) = ([0x3a, 0x30, 0x00, 0x00], [0x3a, 0x30, 0x00, 0x00]);
+    let header = SignedCrlHeader::sign_at_epoch(
+        &DalekEd25519,
+        &AUTHORITY_SEED,
+        1,
+        3,
+        0,
+        412,
+        &domain,
+        &serials,
+        &uids,
+    );
+    let mut raw = header.to_bytes().to_vec();
+    raw.extend_from_slice(&serials);
+    raw.extend_from_slice(&uids);
+    assert_eq!(&raw[18..20], &412u16.to_le_bytes());
+    let (decoded, _, _) =
+        SignedCrlHeader::decode_and_verify(&DalekEd25519, &raw, &domain, 0, |_| Some(authority))
+            .expect("verifies");
+    assert_eq!(decoded.current_epoch(), 412);
+
+    let mut moved = raw.clone();
+    moved[18] ^= 1;
+    assert_eq!(
+        SignedCrlHeader::decode_and_verify(&DalekEd25519, &moved, &domain, 0, |_| Some(authority)),
+        Err(CertError::SignatureInvalid),
+        "the epoch is signed"
+    );
+    let mut reserved = raw.clone();
+    reserved[21] = 1;
+    assert_eq!(
+        SignedCrlHeader::decode_and_verify(&DalekEd25519, &reserved, &domain, 0, |_| {
+            Some(authority)
+        }),
+        Err(CertError::CrlMagicOrVersionInvalid)
+    );
+    let legacy =
+        SignedCrlHeader::sign(&DalekEd25519, &AUTHORITY_SEED, 1, 3, 0, &domain, &serials, &uids);
+    assert_eq!(legacy.current_epoch(), 0);
 }
 
 #[test]

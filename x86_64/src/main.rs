@@ -245,10 +245,10 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
     print_directmap_info();
     #[cfg(not(test))]
     print_kstack_info();
-    // The demand pager's per-fault trace and the idle autopsy, only when asked for.
+    // The demand pager's per-fault trace, the idle autopsy and the process trace, only when asked for.
     let debug = debugflags::parse(facts.cmdline());
     proc::fault::set_trace(debug.fault || boot_token(facts.cmdline(), b"faulttrace"));
-    debugflags::arm_wedge(debug);
+    debugflags::arm(debug);
 
     // Select the FP save format before self-test and AP startup. Each AP applies
     // the BSP's XSAVE/XCR0 selection, with FXSAVE as the fallback.
@@ -861,6 +861,7 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
         current: proc::current_user,
         set: proc::set_current_user,
     });
+    port::devcons::set_rename_user_hook(proc::rename_user);
     // RFNOLEGACY containment: namec asks the arch
     // whether the calling proc took bit 18; the legacy gateway's bounce
     // frames clean their cache lines through the arch hook.

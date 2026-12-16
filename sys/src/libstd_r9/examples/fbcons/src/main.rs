@@ -1,10 +1,13 @@
-//! `fbcons`: authenticate before termrc starts any desktop services.
+//! `fbcons`: mesh login before termrc starts any desktop services.  The
+//! boot factotum must already be mounted on `/mnt`.
 
 #![forbid(unsafe_code)]
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 
+use factotum::login::FileFactotum;
+use fbcons::Mode;
 use guitools::canvas::{self, Draw};
 use guitools::pixel::{Image, Rgba};
 use r9_draw::display::{Display, DrawTransport, FsDrawTransport};
@@ -31,17 +34,51 @@ impl Drop for RawConsole {
 }
 
 fn main() {
-    if std::env::args().skip(1).any(|arg| arg == "--version") {
-        println!("fbcons graphical-login-1");
-        return;
-    }
-    if let Err(error) = run() {
-        eprintln!("fbcons: {error}; authentication remains closed");
-        std::process::exit(1);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let session = match fbcons::parse_args(&args) {
+        Ok(Mode::Version) => {
+            println!("fbcons mesh-login-3");
+            return;
+        }
+        Ok(Mode::Watch { pid, user }) => {
+            let mut io = FileFactotum::new("/mnt");
+            match factotum::supervise::supervise_login(&mut io, &user, pid, || false, "fbcons") {
+                Ok(_) => return,
+                Err(error) => {
+                    eprintln!("fbcons: not supervising {user}: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Ok(Mode::Login { session }) => session,
+        Err(usage) => {
+            eprintln!("{usage}");
+            std::process::exit(1);
+        }
+    };
+    match run() {
+        Ok(user) => watch(session, &user),
+        Err(error) => {
+            eprintln!("fbcons: {error}; authentication remains closed");
+            std::process::exit(1);
+        }
     }
 }
 
-fn run() -> io::Result<()> {
+/// Start the login-session supervisor for termrc's session (login step 9):
+/// std's spawn puts it in its own note group, so the hangup it may post to
+/// the session's group never reaches it.
+fn watch(session: Option<u32>, user: &str) {
+    let Some(pid) = session else { return };
+    let spawned = std::process::Command::new("/bin/fbcons")
+        .args(["-w", &pid.to_string(), user])
+        .spawn();
+    if let Err(error) = spawned {
+        eprintln!("fbcons: session supervisor not started: {error}");
+    }
+}
+
+fn run() -> io::Result<String> {
     let mut display = Display::<FsDrawTransport>::connect()
         .map_err(|error| io::Error::new(error.kind(), format!("open /dev/draw: {error}")))?;
     let rect = display.screen_rect();
@@ -53,27 +90,32 @@ fn run() -> io::Result<()> {
     let input = File::open("/dev/cons")
         .map_err(|error| io::Error::new(error.kind(), format!("open /dev/cons: {error}")))?;
     let mut keyboard = Keyboardctl::with_transport(input);
-    let mut status = "local first-boot authentication";
+    let mut factotum = FileFactotum::new("/mnt");
+    if let Err(error) = fbcons::load_login_keys(&mut factotum) {
+        let _ = paint(&mut display, &mut raster, "mesh login keys unavailable; authentication closed", "", "");
+        return Err(io::Error::other(error));
+    }
+    let mut status = String::from("mesh login: your name and vault passphrase");
     loop {
-        let credential = fbcons::load(fbcons::CREDENTIAL_PATH).map_err(|error| {
-            let _ = paint(
-                &mut display,
-                &mut raster,
-                "credential unavailable; authentication closed",
-                "",
-                "",
-            );
-            io::Error::new(error.kind(), format!("read {}: {error}", fbcons::CREDENTIAL_PATH))
-        })?;
-        let user = read_line(&mut display, &mut raster, &mut keyboard, "user: ", true, status)?;
-        let password =
-            read_line(&mut display, &mut raster, &mut keyboard, "password: ", false, status)?;
-        if credential.matches(&user, &password) {
-            paint(&mut display, &mut raster, "login accepted", "", "")?;
-            return Ok(());
+        let user =
+            read_line(&mut display, &mut raster, &mut keyboard, fbcons::USER_PROMPT, true, &status)?;
+        let mut passphrase = read_line(
+            &mut display,
+            &mut raster,
+            &mut keyboard,
+            fbcons::PASSPHRASE_PROMPT,
+            false,
+            &status,
+        )?;
+        paint(&mut display, &mut raster, "unlocking vault...", "", "")?;
+        let attempt = fbcons::attempt(&mut factotum, &mut fbcons::ConsHost, &user, &passphrase);
+        passphrase.replace_range(.., &"\0".repeat(passphrase.len()));
+        status = attempt.status;
+        paint(&mut display, &mut raster, &status, "", "")?;
+        if attempt.accepted {
+            eprintln!("fbcons: {status}");
+            return Ok(user);
         }
-        status = "login incorrect; try again";
-        paint(&mut display, &mut raster, status, "", "")?;
     }
 }
 

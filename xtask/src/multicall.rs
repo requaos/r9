@@ -35,6 +35,7 @@ const MULTICALL: &[MultiCall] = &[
     MultiCall { krate: "archivetools", h_prefix: true },
     MultiCall { krate: "auxtools", h_prefix: true },
     MultiCall { krate: "coreutils", h_prefix: true },
+    MultiCall { krate: "cpusrv", h_prefix: true },
     MultiCall { krate: "devtools", h_prefix: true },
     MultiCall { krate: "fstools", h_prefix: true },
     MultiCall { krate: "games", h_prefix: false },
@@ -47,7 +48,6 @@ const MULTICALL: &[MultiCall] = &[
 /// ELFs that run the same program whatever name they are staged under.
 const SINGLE: &[&str] = &[
     "cat",
-    "cpusrv",
     "echo",
     "exportfs",
     "factotum",
@@ -55,6 +55,8 @@ const SINGLE: &[&str] = &[
     "markerinit",
     "ramfs",
     "rc",
+    // sam's own argv[0] check makes `aux/samterm` the terminal half.
+    "sam",
     "smokeinit",
     "substrateinit",
     "wc",

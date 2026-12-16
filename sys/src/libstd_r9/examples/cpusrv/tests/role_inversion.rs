@@ -11,7 +11,9 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use cpusrv::bootstrap_srv::{AuthenticatedClientIdentity, FactotumRpc, run_responder_phase1};
+use cpusrv::bootstrap_srv::{
+    AuthenticatedClientIdentity, FactotumPeer, FactotumRpc, run_responder_phase1,
+};
 use cpusrv::gen1_bridge::{ActiveCapEntry, Gen1TermBridge, StreamTermPipe};
 use cpusrv::sealed_session::{SealedCpuSession, SessionError};
 use crypto::cert::{
@@ -175,11 +177,12 @@ struct MockFactotum<C: CrlChecker> {
     dir: InlineAuthorityDir,
     crl: Arc<C>,
     done: Option<([u8; 32], AuthenticatedClientIdentity)>,
+    uid: Option<u32>,
 }
 
 impl<C: CrlChecker> MockFactotum<C> {
     fn new(dir: InlineAuthorityDir, crl: Arc<C>) -> Self {
-        Self { responder: None, dir, crl, done: None }
+        Self { responder: None, dir, crl, done: None, uid: None }
     }
 }
 
@@ -241,7 +244,14 @@ impl<C: CrlChecker> FactotumRpc for MockFactotum<C> {
     }
 
     fn read_done(&mut self) -> Result<([u8; 32], AuthenticatedClientIdentity), String> {
-        self.done.take().ok_or_else(|| "no done grant".to_string())
+        let done = self.done.take().ok_or_else(|| "no done grant".to_string())?;
+        self.uid = Some(done.1.principal_uid);
+        Ok(done)
+    }
+
+    fn peer(&mut self) -> Result<FactotumPeer, String> {
+        let name = self.uid.map(|u| u.to_string());
+        Ok(FactotumPeer { name, ..FactotumPeer::default() })
     }
 }
 

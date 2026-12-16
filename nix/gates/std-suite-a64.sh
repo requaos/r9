@@ -123,6 +123,9 @@ HI=$(printf '0x%x' $((END >> 32)))
 LO=$(printf '0x%x' $((END & 0xffffffff)))
 fdtput -t x "$DTB" /chosen linux,initrd-end "$HI" "$LO" \
 	|| err "fdtput linux,initrd-end patch failed"
+# The expect reads `process N exited: "<status>"`, printed only under debug=proc.
+fdtput -t s "$DTB" /chosen bootargs "debug=proc" \
+	|| err "fdtput bootargs patch failed"
 R9_DTB="$DTB"
 export R9_KERNEL R9_DTB R9_INITRD R9_SUITE_DTB
 

@@ -1006,6 +1006,7 @@ pub(crate) fn exec_prologue_with_bootargs(
         current: proc::current_user,
         set: proc::set_current_user,
     });
+    port::devcons::set_rename_user_hook(proc::rename_user);
     // RFNOLEGACY containment: namec asks the arch
     // whether the calling proc took bit 18; the legacy gateway's bounce
     // frames clean their cache lines through the arch hook.

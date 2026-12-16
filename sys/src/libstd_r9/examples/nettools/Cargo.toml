@@ -13,6 +13,9 @@ publish = false
 [dependencies]
 r9-9p = { path = "../r9-9p" }
 r9-cmdlib = { path = "../cmdlib", features = ["live"] }
+# The mesh session (noise_ik handshake, group gate, sealed stream) for
+# rexexec and rx.
+meshsession = { path = "../meshsession" }
 crypto = { path = "../../../../../crypto" }
 # newns for listen's becomenone: the namespace file and its live calls.
 init = { path = "../init" }
@@ -48,6 +51,10 @@ spki = { version = "0.8", default-features = false }
 # RustCrypto SSH crate implements that construction (chacha20 + poly1305,
 # Apache-2.0 OR MIT) and is checked against OpenSSH's own vector.
 ssh-cipher = { version = "=0.4.0", default-features = false, features = ["chacha20poly1305"] }
+
+[dev-dependencies]
+# The real factotum core drives rx and rexexec end to end in the tests.
+factotum = { path = "../factotum" }
 
 [profile.dev]
 panic = "abort"

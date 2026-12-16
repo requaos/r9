@@ -2324,6 +2324,138 @@ mod tests {
         )
     }
 
+    /// A client factotum that answers the loopback's exchange with the
+    /// loopback's secret; `begins` counts `start`s, `dropped` its release.
+    struct FakeClientFactotum {
+        begins: Arc<core::sync::atomic::AtomicUsize>,
+        dropped: Arc<core::sync::atomic::AtomicBool>,
+    }
+
+    impl FactotumRpcChan for FakeClientFactotum {
+        fn rpc(&mut self, _request: &[u8]) -> core::result::Result<Vec<u8>, crate::devmnt::MntAuthError> {
+            Err(crate::devmnt::MntAuthError::Protocol)
+        }
+        fn begin(&mut self, _role: Role) -> core::result::Result<Vec<u8>, crate::devmnt::MntAuthError> {
+            self.begins.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            Ok(b"fake noise msg1".to_vec())
+        }
+        fn exchange(&mut self, inbound: &[u8]) -> core::result::Result<Vec<u8>, crate::devmnt::MntAuthError> {
+            assert_eq!(inbound, SERVER_EXCHANGE, "Msg2 is the server's Rread");
+            Ok(Vec::new())
+        }
+        fn session_secret(&mut self) -> core::result::Result<Key, crate::devmnt::MntAuthError> {
+            Ok(test_secret())
+        }
+    }
+
+    impl Drop for FakeClientFactotum {
+        fn drop(&mut self) {
+            self.dropped.store(true, core::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    type FakeFactotum = (
+        Box<dyn FactotumRpcChan>,
+        Arc<core::sync::atomic::AtomicUsize>,
+        Arc<core::sync::atomic::AtomicBool>,
+    );
+
+    fn fake_factotum() -> FakeFactotum {
+        let begins = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let dropped = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let fake = FakeClientFactotum { begins: Arc::clone(&begins), dropped: Arc::clone(&dropped) };
+        (Box::new(fake), begins, dropped)
+    }
+
+    /// A plain 9P2000 server: every Tversion is answered `9P2000`.
+    struct PlainVersionIo {
+        rx: Arc<Lock<VecDeque<u8>>>,
+    }
+
+    impl MntIo for PlainVersionIo {
+        fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
+            if buf.get(4) == Some(&wire::TVERSION) {
+                let body = encoded_body(&Msg::Rversion { msize: 8192, version: b"9P2000".to_vec() })?;
+                let reply = plain_frame(wire::RVERSION, chan::NOTAG, &body);
+                let node = LockNode::new();
+                self.rx.lock(&node).extend(reply.iter().copied());
+            }
+            Ok(buf.len() as u64)
+        }
+        fn read_some(&mut self, buf: &mut [u8]) -> Result<u64> {
+            let node = LockNode::new();
+            let mut rx = self.rx.lock(&node);
+            let n = rx.len().min(buf.len());
+            for slot in buf.iter_mut().take(n) {
+                *slot = rx.pop_front().unwrap_or(0);
+            }
+            Ok(n as u64)
+        }
+    }
+
+    fn plain_link() -> (Box<dyn MntIo>, Box<dyn MntIo>) {
+        let rx = Arc::new(Lock::new("plain-version-rx", VecDeque::new()));
+        (Box::new(PlainVersionIo { rx: Arc::clone(&rx) }), Box::new(PlainVersionIo { rx }))
+    }
+
+    /// `mount(2)`'s `MAEAD` leg end to end: spec, Noise bootstrap through a
+    /// (fake) factotum, sealed Tattach and read, `#m` registration, session
+    /// reuse, plain-session refusal, and the factotum kept for re-keys.
+    #[test]
+    fn maead_mount_seals_attaches_registers_reuses_and_refuses_plain() {
+        use core::sync::atomic::Ordering::SeqCst;
+        let _g = global_guard();
+        reset_global();
+        assert_eq!(
+            crate::mesh::parse_aead_spec(b"dom=mesh role=server").err(),
+            Some("mount: unknown aead spec attribute"),
+            "the spec takes dom, node and aname only"
+        );
+        let spec = crate::mesh::parse_aead_spec(b"dom=mesh node=0a").expect("spec");
+        let table = Arc::new(FidTable::synthetic(domain_key(), 1));
+        let (io_r, io_w) = rebind_link(&table);
+        let (factotum, begins, dropped) = fake_factotum();
+        let mnt = crate::mesh::aead_session(None, false, || Ok((io_r, io_w, factotum)))
+            .expect("the MAEAD bootstrap seals the session");
+        assert!(mnt.sealed_transport().is_some(), "the session is 9P2000.aead");
+        assert_eq!(begins.load(SeqCst), 1, "one Noise start");
+
+        let root = crate::mesh::aead_attach(&mnt, &spec).expect("the sealed Tattach");
+        assert_eq!(read_file(&root, 0), expected_file(0), "the sealed mount serves the file");
+        assert_eq!(crate::mesh::registered_count(&mnt), 1, "the mount joined #m");
+        let second = crate::mesh::aead_attach(&mnt, &spec).expect("a second attach");
+        assert_eq!(crate::mesh::registered_count(&mnt), 1, "one record per session");
+
+        let reused = crate::mesh::aead_session(Some(Arc::clone(&mnt)), false, || {
+            panic!("a sealed session is reused, never re-negotiated")
+        })
+        .expect("reuse");
+        assert!(Arc::ptr_eq(&reused, &mnt));
+        assert!(!dropped.load(SeqCst), "the mount keeps its factotum conversation for the re-key");
+
+        let (plain_r, plain_w) = plain_link();
+        let plain = Arc::new(Mnt::negotiate(plain_r, plain_w, 8192).expect("a plain session"));
+        assert_eq!(
+            crate::mesh::aead_session(Some(plain), false, || panic!("no bootstrap over a plain session"))
+                .err(),
+            Some("mount: fd already carries a plain 9P session")
+        );
+        let (plain_r, plain_w) = plain_link();
+        let (factotum, begins, dropped) = fake_factotum();
+        assert_eq!(
+            crate::mesh::aead_session(None, false, || Ok((plain_r, plain_w, factotum))).err(),
+            Some("devmnt: server answered plain 9P2000 to a 9P2000.aead offer"),
+            "a plain server fails closed"
+        );
+        assert_eq!(begins.load(SeqCst), 0, "no Noise start before the dialect is agreed");
+        assert!(dropped.load(SeqCst), "a failed bootstrap keeps no factotum");
+
+        crate::namec::close_chan(&second);
+        crate::namec::close_chan(&root);
+        drop((second, root, reused));
+        reset_global();
+    }
+
     #[test]
     fn aead_loop_rebind_swaps_noise_reclaims_every_fid_and_resumes_the_stream() {
         let _g = global_guard();
