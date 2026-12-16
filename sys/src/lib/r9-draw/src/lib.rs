@@ -17,6 +17,8 @@ pub mod geom;
 pub mod image;
 pub mod imagefile;
 pub mod input;
+pub mod keyboard;
+pub mod menu;
 pub mod scroll;
 pub mod subfont;
 pub mod wire;
@@ -30,6 +32,7 @@ pub use font::{Font, Fontchar, Glyph, Subfont};
 pub use frame::{FrBox, FrBoxKind, Frame, FrameColors};
 pub use geom::{Point, Rect, Rectangle, ZP, ZR};
 pub use image::Image;
+pub use menu::{Menu, MenuEvent, MenuHit, MenuLayout, MenuPaint};
 pub use input::{
     BUTTON_1, BUTTON_2, BUTTON_3, KeyEvent, Keyboardctl, MouseEvent, Mousectl, SCROLL_DOWN,
     SCROLL_UP,
