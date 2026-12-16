@@ -283,10 +283,17 @@ pub fn net_ext(netmtpt: Option<&str>) -> String {
 }
 
 /// Where `cs` and `dns` post and mount: `/srv/<name><ext>` and the
-/// network's mount point (default `/net`), `MAFTER` (`mountinit`).
+/// network's mount point (default `/net`), `MAFTER` (`mountinit`).  cs.c
+/// posts `create(OWRITE|ORCLOSE, 0666)`, held by the server; dns.c
+/// `create(OWRITE, 0666)`, closed, so `/srv/dns` outlives the process.
 pub fn net_post(name: &str, netmtpt: Option<&str>) -> postmount::Post {
     let srvname = format!("{name}{}", net_ext(netmtpt));
+    let posting = match name {
+        "dns" => postmount::Posting::Lasting(0o666),
+        _ => postmount::Posting::Held(0o666),
+    };
     postmount::Post::new(Some(&srvname), Some(netmtpt.unwrap_or("/net")), postmount::MAFTER)
+        .posting(posting)
 }
 
 fn finish(tool: &str, outcome: Result<(), String>, stderr: &mut dyn Write) -> i32 {
@@ -857,11 +864,17 @@ mod tests {
     #[test]
     fn cs_and_dns_post_and_mount_as_the_donor() {
         let a = postmount::MAFTER;
-        assert_eq!(net_post("cs", None), postmount::Post::new(Some("cs"), Some("/net"), a));
-        assert_eq!(net_post("dns", None), postmount::Post::new(Some("dns"), Some("/net"), a));
+        let held = postmount::Posting::Held(0o666);
+        let lasting = postmount::Posting::Lasting(0o666);
+        let cs = postmount::Post::new(Some("cs"), Some("/net"), a).posting(held);
+        assert_eq!(net_post("cs", None), cs);
+        assert_eq!(net_post("cs", None).child().marker(), "--child=666/cs");
+        let dns = postmount::Post::new(Some("dns"), Some("/net"), a).posting(lasting);
+        assert_eq!(net_post("dns", None), dns);
+        assert_eq!(net_post("dns", None).child().marker(), "--child");
         assert_eq!(
             net_post("cs", Some("/net.alt")),
-            postmount::Post::new(Some("cs_net.alt"), Some("/net.alt"), a)
+            postmount::Post::new(Some("cs_net.alt"), Some("/net.alt"), a).posting(held)
         );
     }
 

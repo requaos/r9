@@ -452,14 +452,9 @@ mod target {
 
     /// This image again, named so it dispatches to `tool`.
     fn self_command(tool: &str) -> io::Result<Command> {
-        let exe = std::env::current_exe()?;
-        let program =
-            if exe.components().count() == 1 { Path::new("/bin").join(&exe) } else { exe };
+        let program = r9_9p::post::self_program()?;
         let mut command = Command::new(&program);
-        let named = program.file_name().and_then(|n| n.to_str());
-        if named.and_then(crate::canonical) != Some(tool) {
-            command.arg(tool);
-        }
+        command.args(r9_9p::post::leading(&program, tool, crate::canonical));
         Ok(command)
     }
 

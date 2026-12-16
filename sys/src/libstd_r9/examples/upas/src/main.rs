@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 #![allow(unexpected_cfgs)]
 
-use r9_9p::postmount::{self, MREPL, Post};
+use r9_9p::postmount::{self, MREPL, Post, Posting};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Options {
@@ -98,7 +98,9 @@ fn mbox(options: &Options, user: &str) -> Option<String> {
 /// `MREPL` on `-m`'s mount point or `/mail/fs`.
 fn post(options: &Options, user: &str) -> Post {
     if options.srvpost {
-        Post::new(Some(&format!("upasfs.{user}")), None, MREPL)
+        // fs.c post(): create(OWRITE, 0600), closed, so the entry stays.
+        let srvname = format!("upasfs.{user}");
+        Post::new(Some(&srvname), None, MREPL).posting(Posting::Lasting(0o600))
     } else {
         Post::new(None, Some(options.mntpt.as_deref().unwrap_or("/mail/fs")), MREPL)
     }
@@ -127,7 +129,9 @@ mod tests {
         assert_eq!(post(&o, "glenda"), Post::new(None, Some("/mail/fs"), MREPL));
         assert_eq!(mbox(&o, "glenda").as_deref(), Some("/mail/box/glenda/mbox"));
         let o = parse(&args(&["-s"])).unwrap();
-        assert_eq!(post(&o, "glenda"), Post::new(Some("upasfs.glenda"), None, MREPL));
+        let lasting =
+            Post::new(Some("upasfs.glenda"), None, MREPL).posting(Posting::Lasting(0o600));
+        assert_eq!(post(&o, "glenda"), lasting);
         let o = parse(&args(&["-m", "/n/mail", "-f", "/tmp/box"])).unwrap();
         assert_eq!(post(&o, "u"), Post::new(None, Some("/n/mail"), MREPL));
         assert_eq!(mbox(&o, "u").as_deref(), Some("/tmp/box"));

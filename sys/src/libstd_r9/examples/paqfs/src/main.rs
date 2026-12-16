@@ -15,10 +15,9 @@
 #![forbid(unsafe_code)]
 #![allow(unexpected_cfgs)]
 
-use std::io::{self, Read, Write};
-
 use paqfs::PaqFs;
 use paqfs::image::Archive;
+use r9_9p::postmount::{self, Post, Posting};
 
 fn usage() -> ! {
     eprintln!(
@@ -39,20 +38,15 @@ struct Options {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Err(error) = run(&args) {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let (child, args) = postmount::split_child(&argv);
+    if let Err(error) = run(child, args) {
         eprintln!("paqfs: {error}");
         usage();
     }
 }
 
-use r9_9p::post::CHILD;
-
-fn run(args: &[String]) -> Result<(), String> {
-    let (child, args) = match args.split_first() {
-        Some((first, rest)) if first == CHILD => (true, rest),
-        _ => (false, args),
-    };
+fn run(child: Option<postmount::Child>, args: &[String]) -> Result<(), String> {
     let options = parse(args)?;
     let path = options.archive.as_deref().ok_or("missing archive")?;
     let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
@@ -64,14 +58,23 @@ fn run(args: &[String]) -> Result<(), String> {
     fs.set_debug(options.debug);
 
     if options.stdio {
-        let mut conn = Stdio::default();
-        return r9_9p::serve(&mut conn, &mut fs).map_err(|e| format!("stdio: {e}"));
+        return postmount::serve_stdio(|conn| r9_9p::serve(conn, &mut fs));
     }
-    if child {
-        return serve_child(options, fs);
+    if let Some(child) = child {
+        return postmount::serve_child(&child, |conn| r9_9p::serve(conn, &mut fs));
     }
     drop(fs);
-    serve_target(options, args)
+    postmount::start(&options.post(), &[], args)
+}
+
+impl Options {
+    /// paqfs.c: mounted `MREPL|MCREATE`, posted `create(OWRITE, 0666)` by
+    /// the caller and closed, so the entry outlives the server.
+    fn post(&self) -> Post {
+        let flags = postmount::MREPL | postmount::MCREATE;
+        Post::new(self.srvname.as_deref(), self.mtpt.as_deref(), flags)
+            .posting(Posting::Lasting(0o666))
+    }
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
@@ -156,101 +159,6 @@ fn parse(args: &[String]) -> Result<Options, String> {
     Ok(options)
 }
 
-struct Stdio {
-    input: io::Stdin,
-    output: io::Stdout,
-}
-
-impl Default for Stdio {
-    fn default() -> Stdio {
-        Stdio { input: io::stdin(), output: io::stdout() }
-    }
-}
-
-impl Read for Stdio {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.input.read(buf)
-    }
-}
-
-impl Write for Stdio {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.output.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.output.flush()
-    }
-}
-
-/// The caller's half, as the donor's parent: start the serving child,
-/// mount its conversation `MREPL|MCREATE`, and return.  The child is
-/// spawned under `RFNAMEG|RFNOTEG`, so it outlives this process.
-#[cfg(target_os = "r9")]
-fn serve_target(options: Options, args: &[String]) -> Result<(), String> {
-    use r9_9p::post::{self_program, spawn_server, wait_for_posting};
-    use std::os::fd::{AsFd, OwnedFd};
-    use std::os::r9::{MountFlags, mount};
-    use std::path::Path;
-
-    let srv = options.srvname.as_ref().map(|name| Path::new("/srv").join(name));
-    if let Some(srv) = &srv {
-        if srv.exists() {
-            return Err(format!("post {}: exists", srv.display()));
-        }
-    }
-    let (server, client) = io::pipe().map_err(|e| format!("pipe: {e}"))?;
-    let client = OwnedFd::from(client);
-    let posted = match srv {
-        Some(_) => Some(client.try_clone().map_err(|e| format!("dup: {e}"))?),
-        None => None,
-    };
-    let program = self_program().map_err(|e| format!("current_exe: {e}"))?;
-    let child_args = std::iter::once(CHILD.to_string()).chain(args.iter().cloned());
-    let mut child = spawn_server(&program, child_args, OwnedFd::from(server), posted)
-        .map_err(|e| format!("starting the server: {e}"))?;
-    match (&options.mtpt, &srv) {
-        // The mount's version and attach wait on the child, which posts first.
-        (Some(mtpt), _) => {
-            let flags = MountFlags::MREPL | MountFlags::MCREATE;
-            mount(client.as_fd(), None, Path::new(mtpt), flags, "")
-                .map_err(|e| format!("mount {mtpt}: {e}"))?;
-        }
-        (None, Some(srv)) => wait_for_posting(srv, &mut child)?,
-        (None, None) => {}
-    }
-    Ok(())
-}
-
-/// The serving child: posts the client end on its standard output when
-/// named, then serves its standard input until the last client goes.
-#[cfg(target_os = "r9")]
-fn serve_child(options: Options, mut fs: PaqFs) -> Result<(), String> {
-    use std::os::fd::AsFd;
-    use std::os::r9::post_service;
-
-    let fd = io::stdin().as_fd().try_clone_to_owned().map_err(|e| format!("stdin: {e}"))?;
-    let mut conn = std::fs::File::from(fd);
-    let _posting = match &options.srvname {
-        Some(name) => Some(
-            post_service(name, io::stdout().as_fd())
-                .map_err(|e| format!("post /srv/{name}: {e}"))?,
-        ),
-        None => None,
-    };
-    r9_9p::serve(&mut conn, &mut fs).map_err(|e| format!("session: {e}"))
-}
-
-#[cfg(not(target_os = "r9"))]
-fn serve_target(_options: Options, _args: &[String]) -> Result<(), String> {
-    Err("mounting or posting is an r9 target's; use -i for stdio".into())
-}
-
-#[cfg(not(target_os = "r9"))]
-fn serve_child(_options: Options, _fs: PaqFs) -> Result<(), String> {
-    Err("serving a child is an r9 target's; use -i for stdio".into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,5 +188,8 @@ mod tests {
         assert!(parse(&args(&["-z", "a.paq"])).is_err());
         assert!(parse(&args(&["a.paq", "b.paq"])).is_err());
         assert!(parse(&args(&["-m"])).is_err());
+        let post = parse(&args(&["-p", "a.paq"])).unwrap().post();
+        assert_eq!(post.posting, Posting::Lasting(0o666));
+        assert_eq!(post.child().marker(), "--child");
     }
 }

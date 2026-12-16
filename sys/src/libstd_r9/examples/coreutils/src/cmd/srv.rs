@@ -251,10 +251,8 @@ pub fn run(args: &[String], err: &mut dyn Write) -> i32 {
 
 #[cfg(target_os = "r9")]
 mod target {
-    use std::fs::{File, OpenOptions};
-    use std::io::Write;
-    use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-    use std::os::r9::fs::OpenOptionsExt;
+    use std::fs::OpenOptions;
+    use std::os::fd::{AsFd, OwnedFd};
     use std::os::r9::{MountFlags, mount};
     use std::path::Path;
     use std::process::{Command, Stdio};
@@ -306,13 +304,10 @@ mod target {
         // Harvey's post(): create(srv, OWRITE, 0666), no ORCLOSE, so the
         // entry keeps the connection after srv exits.
         fn post(&mut self, srv: &str, conn: &OwnedFd) -> Result<(), String> {
-            let mut posting: File = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o666)
-                .open(srv)
-                .map_err(|e| e.to_string())?;
-            write!(posting, "{}", conn.as_raw_fd()).map_err(|e| format!("write: {e}"))
+            let lasting = r9_9p::post::Posting::Lasting(0o666);
+            r9_9p::post::post_at(Path::new(srv), conn.as_fd(), lasting)
+                .map(drop)
+                .map_err(|e| e.to_string())
         }
 
         fn mount(&mut self, conn: &OwnedFd, plan: &Plan) -> Result<(), String> {

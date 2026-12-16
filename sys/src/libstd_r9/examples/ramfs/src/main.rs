@@ -48,12 +48,6 @@ fn run(child: Option<postmount::Child>, args: &[String]) -> Result<(), String> {
     let mut fs = RamFs::new();
     fs.set_debug(options.debug);
     if let Some(child) = child {
-        // ramfs.c posts create(OWRITE|ORCLOSE, 0666), not lib9p's 0600 (H20.3).
-        let _posting = match &child.srvname {
-            Some(name) => Some(post_world(name)?),
-            None => None,
-        };
-        let child = postmount::Child { srvname: None };
         return postmount::serve_child(&child, |conn| r9_9p::serve(conn, &mut fs));
     }
     if options.stdio {
@@ -63,7 +57,8 @@ fn run(child: Option<postmount::Child>, args: &[String]) -> Result<(), String> {
 }
 
 impl Options {
-    /// The donor's flags: `MREPL|MCREATE` unless `-b`, `-a` or `-c`.
+    /// The donor's flags: `MREPL|MCREATE` unless `-b`, `-a` or `-c`; its
+    /// posting `create(OWRITE|ORCLOSE, 0666)`, held by the server (H20.3).
     fn post(&self) -> postmount::Post {
         let mut flags = postmount::MREPL;
         if self.before {
@@ -79,30 +74,8 @@ impl Options {
             flags = postmount::MREPL | postmount::MCREATE;
         }
         postmount::Post::new(self.srvname.as_deref(), self.mtpt.as_deref(), flags)
+            .posting(postmount::Posting::Held(0o666))
     }
-}
-
-#[cfg(target_os = "r9")]
-fn post_world(name: &str) -> Result<std::fs::File, String> {
-    use std::io::Write as _;
-    use std::os::fd::{AsFd, AsRawFd};
-    use std::os::r9::fs::OpenOptionsExt;
-
-    let mut posting = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o666)
-        .remove_on_close(true)
-        .open(std::path::Path::new("/srv").join(name))
-        .map_err(|e| format!("post /srv/{name}: {e}"))?;
-    write!(posting, "{}", std::io::stdout().as_fd().as_raw_fd())
-        .map_err(|e| format!("writing service file: {e}"))?;
-    Ok(posting)
-}
-
-#[cfg(not(target_os = "r9"))]
-fn post_world(_name: &str) -> Result<std::fs::File, String> {
-    Err("serving a child is an r9 target's; use -i for stdio".into())
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
@@ -189,9 +162,13 @@ mod tests {
         let o = parse(&args(&[])).unwrap();
         assert_eq!(o.mtpt.as_deref(), Some("/tmp"));
         assert!(parse(&args(&["-z"])).is_err());
-        assert_eq!(parse(&args(&[])).unwrap().post(), postmount::Post::new(None, Some("/tmp"), 4));
+        let world = postmount::Posting::Held(0o666);
+        let post = parse(&args(&[])).unwrap().post();
+        assert_eq!(post, postmount::Post::new(None, Some("/tmp"), 4).posting(world));
         let o = parse(&args(&["-b", "-S", "r", "-m", "/n/r"])).unwrap();
-        assert_eq!(o.post(), postmount::Post::new(Some("r"), Some("/n/r"), postmount::MBEFORE));
+        let post = postmount::Post::new(Some("r"), Some("/n/r"), postmount::MBEFORE);
+        assert_eq!(o.post(), post.posting(world));
+        assert_eq!(o.post().child().marker(), "--child=666/r");
         assert!(parse(&args(&["-i"])).unwrap().stdio);
         assert!(parse(&args(&["operand"])).is_err());
     }

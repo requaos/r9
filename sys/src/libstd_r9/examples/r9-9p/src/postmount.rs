@@ -3,14 +3,14 @@
 //! posts `/srv/<srvname>` when named, the other end mounted at `mtpt`,
 //! and the caller returns.
 //!
-//! Crates here forbid `unsafe`, so there is no raw fork: the detached
-//! server is this image run again ([`Exec`]) with [`CHILD`] first, its
-//! standard input the server's end and its standard output the end to
-//! post.  The child posts (the posting lives as long as it does: a
-//! `/srv` entry goes when its poster's descriptor closes), the parent
-//! mounts and exits.  [`Launch`] is the seam host tests drive.
+//! The detached server is this image run again through [`crate::post`]
+//! ([`Exec`]), its standard input the server's end and its standard output
+//! the end it posts.  A held posting is the child's, a lasting one the
+//! caller's ([`Posting`]).  [`Launch`] is the seam host tests drive.
 
 use std::io::{self, Read, Write};
+
+pub use crate::post::{CHILD, Child, Posting, leading, self_program, split_child, wait_until};
 
 /// `MREPL`: what is mounted takes the place of what was there.
 pub const MREPL: u32 = 0x0000;
@@ -21,86 +21,72 @@ pub const MAFTER: u32 = 0x0002;
 /// `MCREATE`: a create in the union reaches the mount.
 pub const MCREATE: u32 = 0x0004;
 
-/// The serving child's first argument: `--postmountsrv`, or
-/// `--postmountsrv=<srvname>` when it posts.
-pub const CHILD: &str = "--postmountsrv";
-
-/// `postmountsrv(srv, srvname, mtpt, flag)`'s last three arguments.
+/// `postmountsrv(srv, srvname, mtpt, flag)`'s last three arguments, and
+/// how the entry is posted (lib9p's `postfd` unless the donor differs).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Post {
     pub srvname: Option<String>,
     pub mtpt: Option<String>,
     pub flags: u32,
+    pub posting: Posting,
 }
 
 impl Post {
     pub fn new(srvname: Option<&str>, mtpt: Option<&str>, flags: u32) -> Post {
-        Post { srvname: srvname.map(str::to_string), mtpt: mtpt.map(str::to_string), flags }
-    }
-}
-
-/// What the serving child was told: the name it posts, if any.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Child {
-    pub srvname: Option<String>,
-}
-
-impl Child {
-    /// The marker argument that starts this child.
-    pub fn marker(&self) -> String {
-        match &self.srvname {
-            Some(name) => format!("{CHILD}={name}"),
-            None => CHILD.to_string(),
+        Post {
+            srvname: srvname.map(str::to_string),
+            mtpt: mtpt.map(str::to_string),
+            flags,
+            posting: Posting::LIB9P,
         }
     }
-}
 
-/// Splits the child's marker off `args`: `Some` when this process is the
-/// serving child, with the program's own arguments after it.
-pub fn split_child(args: &[String]) -> (Option<Child>, &[String]) {
-    match args.split_first() {
-        Some((first, rest)) if first == CHILD => (Some(Child { srvname: None }), rest),
-        Some((first, rest)) => match first.strip_prefix(CHILD).and_then(|r| r.strip_prefix('=')) {
-            Some(name) if !name.is_empty() => {
-                (Some(Child { srvname: Some(name.to_string()) }), rest)
-            }
-            _ => (None, args),
-        },
-        None => (None, args),
+    /// The donor's own posting, where it is not lib9p's.
+    pub fn posting(mut self, posting: Posting) -> Post {
+        self.posting = posting;
+        self
+    }
+
+    /// The serving child this post starts.
+    pub fn child(&self) -> Child {
+        Child::for_post(self.srvname.as_deref(), self.posting)
     }
 }
 
-/// `postmountsrv`'s two halves: start a detached server, then mount it.
+/// `postmountsrv`'s halves: start a detached server, post, mount.
 pub trait Launch {
     type Client;
-    /// Starts the server, which posts `/srv/<srvname>` when named, and
-    /// returns the client end of its conversation.
-    fn spawn(&mut self, srvname: Option<&str>) -> Result<Self::Client, String>;
+    /// Starts the server, which holds `post`'s entry when the posting is
+    /// [`Posting::Held`], and returns the client end of its conversation.
+    fn spawn(&mut self, post: &Post) -> Result<Self::Client, String>;
+    /// Posts the client end as a [`Posting::Lasting`] `/srv/<srvname>`.
+    fn post(
+        &mut self,
+        client: &Self::Client,
+        srvname: &str,
+        posting: Posting,
+    ) -> Result<(), String>;
     /// Mounts the client end at `mtpt` under `flags` (`MREPL` …).
     fn mount(&mut self, client: &Self::Client, mtpt: &str, flags: u32) -> Result<(), String>;
-    /// Waits until `/srv/<srvname>` is posted, so a caller that only
-    /// posts returns with the service there to mount.
+    /// Waits until the child has posted `/srv/<srvname>`, so a caller
+    /// that only posts returns with the service there to mount.
     fn wait_posted(&mut self, srvname: &str) -> Result<(), String>;
 }
 
 /// The caller's half: start the server, post and mount it, and return.
 pub fn postmountsrv<L: Launch>(launcher: &mut L, post: &Post) -> Result<(), String> {
-    let client = launcher.spawn(post.srvname.as_deref())?;
+    let client = launcher.spawn(post)?;
+    let held = matches!(post.posting, Posting::Held(_));
+    if let (Some(name), false) = (&post.srvname, held) {
+        launcher.post(&client, name, post.posting).map_err(|e| format!("post /srv/{name}: {e}"))?;
+    }
     match (&post.mtpt, &post.srvname) {
         (Some(mtpt), _) => {
             launcher.mount(&client, mtpt, post.flags).map_err(|e| format!("mount {mtpt}: {e}"))
         }
-        (None, Some(name)) => launcher.wait_posted(name),
-        (None, None) => Ok(()),
+        (None, Some(name)) if held => launcher.wait_posted(name),
+        _ => Ok(()),
     }
-}
-
-/// The re-exec prefix for a multi-call image: `[tool]` when the image
-/// was not run by the tool's own name (`nettools cs …`), none when it was
-/// (`/bin/ndb/cs`, `hcs`).  `canonical` maps a program name to its tool.
-pub fn leading(exe: &str, tool: &str, canonical: fn(&str) -> Option<&str>) -> Vec<String> {
-    let base = exe.rsplit('/').find(|part| !part.is_empty()).unwrap_or(exe);
-    if canonical(base) == Some(tool) { Vec::new() } else { vec![tool.to_string()] }
 }
 
 /// [`start`] for `tool` of a multi-call image.
@@ -110,8 +96,8 @@ pub fn start_tool(
     canonical: fn(&str) -> Option<&str>,
     args: &[String],
 ) -> Result<(), String> {
-    let exe = self_program()?;
-    start(post, &leading(&exe.to_string_lossy(), tool, canonical), args)
+    let exe = self_program().map_err(|e| format!("current_exe: {e}"))?;
+    start(post, &leading(&exe, tool, canonical), args)
 }
 
 /// The standard streams as one conversation (`-i`): descriptors 0 and 1
@@ -152,8 +138,9 @@ pub fn serve_stdio(serve: impl FnOnce(&mut Stdio) -> io::Result<()>) -> Result<(
     serve(&mut conn).map_err(|e| format!("session: {e}"))
 }
 
-/// The serving child: post the client end (standard output) when named,
-/// then serve standard input until the last client goes.
+/// The serving child: hold its posting of the client end (standard
+/// output) when it has one, then serve standard input until the last
+/// client goes.
 #[cfg(target_os = "r9")]
 pub fn serve_child(
     child: &Child,
@@ -163,10 +150,8 @@ pub fn serve_child(
     let fd = io::stdin().as_fd().try_clone_to_owned().map_err(|e| format!("stdin: {e}"))?;
     let mut conn = std::fs::File::from(fd);
     let _posting = match &child.srvname {
-        Some(name) => Some(
-            std::os::r9::post_service(name, io::stdout().as_fd())
-                .map_err(|e| format!("post /srv/{name}: {e}"))?,
-        ),
+        Some(name) => crate::post::post(name, io::stdout().as_fd(), Posting::Held(child.mode))
+            .map_err(|e| format!("post /srv/{name}: {e}"))?,
         None => None,
     };
     serve(&mut conn).map_err(|e| format!("session: {e}"))
@@ -193,16 +178,9 @@ pub fn start(_post: &Post, _leading: &[String], _args: &[String]) -> Result<(), 
     Err("posting and mounting are an r9 target's; use -i for stdio".into())
 }
 
-/// This image's path as `argv[0]` gave it, `/bin/<name>` for a bare name.
-pub fn self_program() -> Result<std::path::PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    if exe.components().count() == 1 { Ok(std::path::Path::new("/bin").join(exe)) } else { Ok(exe) }
-}
-
 pub use detach::Exec;
 
-/// The donor's fork as an exec of this image; kept apart so a shared
-/// detach helper can replace it.
+/// The donor's fork as an exec of this image, through [`crate::post`].
 mod detach {
     use std::path::PathBuf;
 
@@ -216,7 +194,7 @@ mod detach {
     impl Exec {
         pub fn new(leading: &[String], args: &[String]) -> Result<Exec, String> {
             Ok(Exec {
-                program: super::self_program()?,
+                program: crate::post::self_program().map_err(|e| format!("current_exe: {e}"))?,
                 leading: leading.to_vec(),
                 args: args.to_vec(),
                 child: None,
@@ -230,33 +208,39 @@ mod detach {
 
         // Command::spawn forks under RFNAMEG|RFNOTEG: the server outlives
         // this process and keeps the name space as it was before the mount.
-        fn spawn(&mut self, srvname: Option<&str>) -> Result<Self::Client, String> {
-            use std::fs::File;
+        fn spawn(&mut self, post: &super::Post) -> Result<Self::Client, String> {
             use std::os::fd::OwnedFd;
-            use std::process::{Command, Stdio};
 
-            if let Some(name) = srvname {
-                if std::path::Path::new("/srv").join(name).exists() {
+            if let Some(name) = &post.srvname {
+                let srv = crate::post::srv_path(name).map_err(|e| format!("post {name}: {e}"))?;
+                if srv.exists() {
                     return Err(format!("post /srv/{name}: exists"));
                 }
             }
             let (server, client) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
             let client = OwnedFd::from(client);
-            let marker = super::Child { srvname: srvname.map(str::to_string) }.marker();
-            let mut command = Command::new(&self.program);
-            command
-                .args(&self.leading)
-                .arg(marker)
-                .args(&self.args)
-                .stdin(Stdio::from(File::from(OwnedFd::from(server))));
-            if srvname.is_some() {
-                let posted = client.try_clone().map_err(|e| format!("dup: {e}"))?;
-                command.stdout(Stdio::from(File::from(posted)));
-            } else {
-                command.stdout(Stdio::null());
-            }
-            self.child = Some(command.spawn().map_err(|e| format!("starting the server: {e}"))?);
+            let child = post.child();
+            let posted = match child.srvname {
+                Some(_) => Some(client.try_clone().map_err(|e| format!("dup: {e}"))?),
+                None => None,
+            };
+            let args =
+                self.leading.iter().cloned().chain([child.marker()]).chain(self.args.clone());
+            let spawned =
+                crate::post::spawn_server(&self.program, args, OwnedFd::from(server), posted)
+                    .map_err(|e| format!("starting the server: {e}"))?;
+            self.child = Some(spawned);
             Ok(client)
+        }
+
+        fn post(
+            &mut self,
+            client: &Self::Client,
+            srvname: &str,
+            posting: super::Posting,
+        ) -> Result<(), String> {
+            use std::os::fd::AsFd;
+            crate::post::post(srvname, client.as_fd(), posting).map(drop).map_err(|e| e.to_string())
         }
 
         // The mount's version and attach wait on the child, which posts first.
@@ -274,16 +258,9 @@ mod detach {
 
         fn wait_posted(&mut self, srvname: &str) -> Result<(), String> {
             let srv = std::path::Path::new("/srv").join(srvname);
-            let child = &mut self.child;
-            let posted = super::wait_until(
-                || srv.exists(),
-                || child.as_mut().is_none_or(|c| !matches!(c.try_wait(), Ok(None))),
-                || std::thread::sleep(std::time::Duration::from_millis(10)),
-            );
-            if posted {
-                Ok(())
-            } else {
-                Err(format!("post /srv/{srvname}: the server exited first"))
+            match &mut self.child {
+                Some(child) => crate::post::wait_for_posting(&srv, child),
+                None => Err(format!("post /srv/{srvname}: no server")),
             }
         }
     }
@@ -305,30 +282,9 @@ mod detach {
     }
 }
 
-/// Polls `done` until it holds; false once `gone` says the server went.
-pub fn wait_until(
-    mut done: impl FnMut() -> bool,
-    mut gone: impl FnMut() -> bool,
-    mut pause: impl FnMut(),
-) -> bool {
-    loop {
-        if done() {
-            return true;
-        }
-        if gone() {
-            return done();
-        }
-        pause();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn args(parts: &[&str]) -> Vec<String> {
-        parts.iter().map(|p| p.to_string()).collect()
-    }
 
     #[derive(Default)]
     struct Fake {
@@ -340,9 +296,14 @@ mod tests {
     impl Launch for Fake {
         type Client = u32;
 
-        fn spawn(&mut self, srvname: Option<&str>) -> Result<u32, String> {
-            self.calls.push(format!("spawn {}", srvname.unwrap_or("-")));
+        fn spawn(&mut self, post: &Post) -> Result<u32, String> {
+            self.calls.push(format!("spawn {}", post.child().marker()));
             if self.refuse_spawn { Err("starting the server: refused".into()) } else { Ok(7) }
+        }
+
+        fn post(&mut self, client: &u32, srvname: &str, posting: Posting) -> Result<(), String> {
+            self.calls.push(format!("post {client} {srvname} {:o}", posting.mode()));
+            Ok(())
         }
 
         fn mount(&mut self, client: &u32, mtpt: &str, flags: u32) -> Result<(), String> {
@@ -359,21 +320,34 @@ mod tests {
     #[test]
     fn a_post_and_mount_spawns_then_mounts_with_the_flags() {
         let mut fake = Fake::default();
-        postmountsrv(&mut fake, &Post::new(Some("cs"), Some("/net"), MAFTER)).unwrap();
-        assert_eq!(fake.calls, ["spawn cs", "mount 7 /net 0x2"]);
+        let cs = Post::new(Some("cs"), Some("/net"), MAFTER).posting(Posting::Held(0o666));
+        postmountsrv(&mut fake, &cs).unwrap();
+        assert_eq!(fake.calls, ["spawn --child=666/cs", "mount 7 /net 0x2"]);
         let mut fake = Fake::default();
         postmountsrv(&mut fake, &Post::new(None, Some("/tmp"), MREPL | MCREATE)).unwrap();
-        assert_eq!(fake.calls, ["spawn -", "mount 7 /tmp 0x4"]);
+        assert_eq!(fake.calls, ["spawn --child", "mount 7 /tmp 0x4"]);
         let mut fake = Fake::default();
         postmountsrv(&mut fake, &Post::new(None, Some("/dev"), MBEFORE)).unwrap();
-        assert_eq!(fake.calls, ["spawn -", "mount 7 /dev 0x1"]);
+        assert_eq!(fake.calls, ["spawn --child", "mount 7 /dev 0x1"]);
     }
 
     #[test]
-    fn a_post_alone_waits_for_the_posting_and_mounts_nothing() {
+    fn a_held_post_alone_waits_for_the_childs_posting() {
         let mut fake = Fake::default();
         postmountsrv(&mut fake, &Post::new(Some("dos"), None, MREPL)).unwrap();
-        assert_eq!(fake.calls, ["spawn dos", "wait dos"]);
+        assert_eq!(fake.calls, ["spawn --child=600/dos", "wait dos"]);
+    }
+
+    #[test]
+    fn a_lasting_post_is_the_callers_before_the_mount() {
+        let lasting = Posting::Lasting(0o666);
+        let mut fake = Fake::default();
+        postmountsrv(&mut fake, &Post::new(Some("dns"), Some("/net"), MAFTER).posting(lasting))
+            .unwrap();
+        assert_eq!(fake.calls, ["spawn --child", "post 7 dns 666", "mount 7 /net 0x2"]);
+        let mut fake = Fake::default();
+        postmountsrv(&mut fake, &Post::new(Some("paqfs"), None, MREPL).posting(lasting)).unwrap();
+        assert_eq!(fake.calls, ["spawn --child", "post 7 paqfs 666"]);
     }
 
     #[test]
@@ -381,54 +355,10 @@ mod tests {
         let mut fake = Fake { refuse_spawn: true, ..Fake::default() };
         let err = postmountsrv(&mut fake, &Post::new(None, Some("/n"), MREPL)).unwrap_err();
         assert!(err.contains("refused"), "{err}");
-        assert_eq!(fake.calls, ["spawn -"]);
+        assert_eq!(fake.calls, ["spawn --child"]);
         let mut fake = Fake { refuse_mount: true, ..Fake::default() };
         let err = postmountsrv(&mut fake, &Post::new(None, Some("/n"), MREPL)).unwrap_err();
         assert_eq!(err, "mount /n: hungup");
-    }
-
-    #[test]
-    fn the_child_marker_round_trips() {
-        let child = Child { srvname: Some("dns".into()) };
-        let argv = [vec![child.marker()], args(&["-f", "db"])].concat();
-        let (found, rest) = split_child(&argv);
-        assert_eq!(found, Some(child));
-        assert_eq!(rest, args(&["-f", "db"]));
-        let argv = [vec![Child::default().marker()], args(&["x"])].concat();
-        let (found, rest) = split_child(&argv);
-        assert_eq!(found, Some(Child { srvname: None }));
-        assert_eq!(rest, args(&["x"]));
-        let argv = args(&["-f", "db"]);
-        assert_eq!(split_child(&argv), (None, &argv[..]));
-        let argv = args(&["--postmountsrv="]);
-        assert_eq!(split_child(&argv).0, None);
-        assert_eq!(split_child(&[]).0, None);
-    }
-
-    #[test]
-    fn a_multi_call_image_names_its_tool_unless_run_by_it() {
-        let canonical: fn(&str) -> Option<&str> = |name| match name {
-            "cs" | "hcs" => Some("cs"),
-            _ => None,
-        };
-        assert!(leading("/bin/ndb/cs", "cs", canonical).is_empty());
-        assert!(leading("/amd64/bin/hcs", "cs", canonical).is_empty());
-        assert_eq!(leading("/bin/nettools", "cs", canonical), ["cs"]);
-    }
-
-    #[test]
-    fn waiting_ends_at_the_posting_or_the_servers_exit() {
-        let mut polls = 0;
-        let posted = wait_until(
-            || {
-                polls += 1;
-                polls == 3
-            },
-            || false,
-            || {},
-        );
-        assert!(posted);
-        assert!(!wait_until(|| false, || true, || {}));
     }
 
     #[cfg(not(target_os = "r9"))]
