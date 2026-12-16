@@ -84,6 +84,8 @@ pub enum FindKeyResult {
 pub struct KeyRing {
     keys: Vec<Key>,
     next_id: u64,
+    /// The last verified signed CRL per mesh domain.
+    pub(crate) crl_views: crate::crlview::CrlViews,
 }
 
 impl KeyRing {
@@ -151,6 +153,17 @@ impl KeyRing {
         let before = self.keys.len();
         self.keys.retain(|k| !match_attr(pat, &k.attr, Some(&k.privattr)));
         before - self.keys.len()
+    }
+
+    /// Set (or add) the public attribute `name=val` on key `id`.
+    pub fn set_attr(&mut self, id: KeyId, name: &str, val: &str) {
+        let Some(k) = self.keys.iter_mut().find(|k| k.id == id) else {
+            return;
+        };
+        match k.attr.0.iter_mut().find(|a| a.kind == AttrKind::Nameval && a.name == name) {
+            Some(a) => a.val = val.to_string(),
+            None => k.attr.push(AttrKind::Nameval, name, val),
+        }
     }
 
     /// Record a successful use of `id` (`s->key->successes++`).

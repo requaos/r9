@@ -1,16 +1,33 @@
 #!/bin/rc
 # Native desktop terminal startup. The boot script owns the bootarg; this
 # script deliberately has no unauthenticated graphical-shell fallback.
-path=(/bin /arm64/bin /rc/bin /usr/glenda/bin/rc /usr/glenda/bin/$cputype .)
+path=(/bin /arm64/bin /rc/bin .)
 prompt=('term% ' '	')
 
 # Explicit headless escape hatch only. Normal desktop boot always passes
-# through fbcons, and a failed/missing credential or device retries closed.
+# through fbcons, and a failed login or missing device retries closed.
 if (~ $desktop_autologin 1)
 	exec rc -i
-while (! fbcons) {
+# Mesh login (login step 5): fbcons hands the name and vault passphrase to
+# this factotum, which checks the cert, the user flag and the signed
+# directory; on success #c/hostowner becomes the user before rio starts.
+factotum -s factotum -m /mnt
+# Login step 9: the domain CRL lives at /n/dom/r9/revoked.roar, kept in
+# step by auth/crlsync.  This TEST-ONLY domain has no authority on the
+# network, so the image's signed CRL is the source; a real terminal names
+# its authority's mounted /n/dom export instead.
+ramfs -m /n/dom
+crlsync -1 -k /adm/mesh/login.keys r9=/adm/mesh || echo 'termrc: no domain CRL; mesh dials refused'
+crlsync -k /adm/mesh/login.keys r9=/adm/mesh &
+# fbcons -p: after the login, a supervisor ends this session (hangup to
+# its note group) if the user's certificate is revoked or expires.
+bind '#p' /proc || echo -n
+while (! fbcons -p ) {
 	coreutils sleep 1
 }
+user=`{cat '#c/hostowner'}
+home=/usr/$user
+path=(/bin /arm64/bin /rc/bin $home/bin/rc $home/bin/$cputype .)
 
 ramfs
 bind -a '#l' /net || echo 'termrc: no ethernet device; continuing offline'
@@ -23,7 +40,18 @@ bind -c /tmp /n/tmp || echo -n
 bind '#i/mouse' /dev/mouse
 
 ipconfig -D ether /net/ether0 || echo 'termrc: DHCP unavailable; continuing offline'
-factotum -s factotum -m /mnt
-cpusrv serve 'addr=0.0.0.0:564' 'dom=r9' 'factotum_rpc=/mnt/factotum/rpc' &
-plumber &
+cpusrv serve 'addr=0.0.0.0:17010' 'dom=r9' 'factotum_rpc=/mnt/factotum/rpc' &
+# Harvey lib/profile: the plumber in the foreground; it returns once
+# /srv/plumb.$user.$pid is posted and /mnt/plumb mounted, so rio and its
+# windows inherit the mount.
+plumber
+# Login step 10: with $meshfs set, rio's name space gains /lib/namespace.mesh,
+# sealed mesh mounts made with the logged-in user's key.  $factotum is set
+# only now, so cpusrv's remote sessions never take this factotum.
+if (! ~ $#meshfs 0) {
+	if (~ $#dom 0)
+		dom=r9
+	factotum=/srv/factotum
+	exec auxtools newns -a -n /lib/namespace.mesh rio
+}
 exec rio

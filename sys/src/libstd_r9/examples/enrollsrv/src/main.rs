@@ -26,7 +26,8 @@ fn usage() {
                     [epoch=<u16>] [lifetime=<u16>]
                     [serial_start=<u32>] [serial_ceiling=<u32>]
                     [crl_path=<revoked.roar>]
-                    pop_notify_key=<64hex> [pop_ttl=<u16>]"
+                    pop_notify_key=<64hex> [pop_ttl=<u16>]
+                    [psk=<64hex|path>]   the domain PSK each bundle carries, wrapped"
     );
 }
 
@@ -152,6 +153,15 @@ fn serve(args: &[String]) -> Result<(), String> {
     );
     pop_notify_key.fill(0);
     core::hint::black_box(&pop_notify_key);
+    let service = match arg(args, "psk") {
+        Some(v) => {
+            let mut psk = read_hex32(v)?;
+            let service = service.with_domain_psk(psk);
+            psk.fill(0);
+            service
+        }
+        None => service,
+    };
     let mut handler = EnrollHandler::new(service);
 
     let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;

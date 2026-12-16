@@ -126,6 +126,12 @@ impl<E: Env> FactotumFs<E> {
         ctl_write(&mut ctx, line, false)
     }
 
+    /// Open a key vault and load its keys (`factotum -v`).
+    pub fn unlock_vault(&mut self, path: &str, passphrase: &[u8]) -> Result<usize, String> {
+        let mut ctx = self.ctx();
+        crate::vault::unlock(&mut ctx, path, passphrase, None).map(|r| r.keys)
+    }
+
     fn fill_stat(&self, name: &str, qtype: u8, path: u64, mode: u32) -> Stat {
         let now = self.env.now_secs();
         let owner = self.config.owner.as_bytes().to_vec();

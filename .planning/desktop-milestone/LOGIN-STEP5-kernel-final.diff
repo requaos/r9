@@ -1,0 +1,551 @@
+# LOGIN-STEP5-kernel-final.diff: the #c/hostowner rename, as approved.
+#
+# Owner-approved 2026-12-16, with one change: no allocation under
+# PROC_TABLE's lock.  Not applied on any branch.  Made against integ/wave3
+# at 5717ed9b ("fix(xtask): register sam (aux/samterm by argv0) in the
+# multicall guard").  Apply from the repo root on that commit with
+#     git apply .planning/desktop-milestone/LOGIN-STEP5-kernel-final.diff
+#
+# Harvey port/auth.c hostownerwrite, in full:
+#     if(!iseve()) error(Eperm);
+#     if(n <= 0 || n >= sizeof buf) error(Ebadarg);
+#     renameuser(eve, buf); kstrdup(&eve, buf); kstrdup(&up->user, buf);
+# port/proc.c renameuser renames every proc whose user is the old eve.
+#
+# devcons calls an arch rename hook (set_rename_user_hook, the PID_HOOK
+# pattern) and then renames the writer.  The arch rename_user (identical on
+# aarch64 and x86_64) keeps Proc.user a Vec<u8> and runs in rounds:
+#   1. count the matches under the lock;
+#   2. drop the lock, then allocate one copy of the new name per match, plus
+#      a pre-sized vector for the displaced names;
+#   3. retake the lock and swap a copy into every proc that still matches;
+#   4. free the displaced names and leftover copies after the lock drops.
+# Races between the count and the swap:
+#   - a counted proc that exited or changed user (capuse) fails the
+#     re-check and is skipped;
+#   - a proc that appeared with the old name (an rfork copy) can leave the
+#     round short.  The round stops, and the loop counts again.
+# The loop returns only after a locked pass that renamed every proc still
+# holding the old name.  The lock is never held across an allocation or a
+# free.
+#
+diff --git a/aarch64/src/main.rs b/aarch64/src/main.rs
+index a6c081d5..8c22e8e5 100644
+--- a/aarch64/src/main.rs
++++ b/aarch64/src/main.rs
+@@ -1006,6 +1006,7 @@ pub(crate) fn exec_prologue_with_bootargs(
+         current: proc::current_user,
+         set: proc::set_current_user,
+     });
++    port::devcons::set_rename_user_hook(proc::rename_user);
+     // RFNOLEGACY containment: namec asks the arch
+     // whether the calling proc took bit 18; the legacy gateway's bounce
+     // frames clean their cache lines through the arch hook.
+diff --git a/aarch64/src/proc.rs b/aarch64/src/proc.rs
+index 0a88051c..4d473dd5 100644
+--- a/aarch64/src/proc.rs
++++ b/aarch64/src/proc.rs
+@@ -3943,6 +3943,68 @@ pub fn set_current_user(user: Vec<u8>) {
+     current().expect("user set with no current process").user = user;
+ }
+ 
++/// Harvey port/proc.c `renameuser(old, new)`: every proc whose user is
++/// exactly `old` becomes `new` (devcons's rename hook, run by a
++/// `#c/hostowner` write; the writer is one of them).
++///
++/// PROC_TABLE's lock is held without allocating or freeing.  Each round
++/// counts the matches under the lock, drops it, allocates one copy of
++/// `new` per match (plus room for the displaced names), then retakes the
++/// lock and swaps a copy into every proc that STILL matches.
++///
++/// In between, the table can change:
++/// - A matching proc that exited or changed user (`capuse`) is skipped by
++///   the re-check.  Its unused copy is freed after the lock drops.
++/// - A proc that appeared with the old user (an rfork copy) can leave the
++///   round one copy short.  The round then stops, frees what it displaced
++///   outside the lock, and the loop counts again.
++///
++/// The loop ends only after a locked pass in which every proc still
++/// matching was renamed, so at that point no proc carries the old name.
++/// The displaced names are freed after the lock drops.
++pub fn rename_user(old: &[u8], new: &[u8]) {
++    rename_user_with(old, new, || {});
++}
++
++/// `rename_user` with a seam run while the lock is dropped between a
++/// round's count and its assignment (the race tests use it).
++fn rename_user_with(old: &[u8], new: &[u8], mut between: impl FnMut()) {
++    let mut spare: Vec<Vec<u8>> = Vec::new();
++    loop {
++        let need = {
++            let node = LockNode::new();
++            let table = PROC_TABLE.lock(&node);
++            table.procs.iter().flatten().filter(|p| p.user.as_slice() == old).count()
++        };
++        while spare.len() < need {
++            spare.push(new.to_vec());
++        }
++        let mut displaced: Vec<Vec<u8>> = Vec::with_capacity(spare.len());
++        between();
++        let short = {
++            let node = LockNode::new();
++            let mut table = PROC_TABLE.lock(&node);
++            let mut short = false;
++            for p in table.procs.iter_mut().flatten() {
++                if p.user.as_slice() != old {
++                    continue;
++                }
++                let Some(name) = spare.pop() else {
++                    short = true;
++                    break;
++                };
++                // Within the reserved capacity: no allocation.
++                displaced.push(core::mem::replace(&mut p.user, name));
++            }
++            short
++        };
++        drop(displaced);
++        if !short {
++            return;
++        }
++    }
++}
++
+ /// The calling proc's `RFNOLEGACY` bit (namec's containment hook, D-10).
+ /// A context with no current process is not flagged.
+ pub fn current_no_legacy() -> bool {
+@@ -7075,3 +7137,105 @@ mod exit_probe_tests {
+         assert_eq!(unmapped, alloc::vec![r0.va]);
+     }
+ }
++
++/// The hostowner rename's table walk (Harvey `renameuser`).
++#[cfg(test)]
++mod rename_user_tests {
++    use super::{KSTACK_PAGES, LockNode, PROC_TABLE, Proc, ProcState, rename_user};
++
++    fn put(name: &str, user: &[u8]) -> u64 {
++        let node = LockNode::new();
++        let mut table = PROC_TABLE.lock(&node);
++        let at =
++            table.procs.iter().position(|slot| slot.is_none()).expect("the host table has room");
++        let pid = table.next_pid;
++        table.next_pid += 1;
++        let mut p = Proc::new(pid, at as u16, name, 0, [0; KSTACK_PAGES], core::ptr::null_mut());
++        p.user = user.to_vec();
++        table.procs[at] = Some(p);
++        pid
++    }
++
++    fn user_of(pid: u64) -> Vec<u8> {
++        let node = LockNode::new();
++        let table = PROC_TABLE.lock(&node);
++        table.procs.iter().flatten().find(|p| p.pid == pid).expect("resident").user.clone()
++    }
++
++    fn retire(pid: u64) {
++        let node = LockNode::new();
++        let mut table = PROC_TABLE.lock(&node);
++        if let Some(p) = table.procs.iter_mut().flatten().find(|p| p.pid == pid) {
++            p.state = ProcState::Moribund;
++        }
++    }
++
++    #[test]
++    fn rename_user_renames_exactly_the_old_owners_procs() {
++        // Names no other test uses, so a concurrent pin's procs are untouched.
++        let a = put("rn-a", b"rn-eve");
++        let b = put("rn-b", b"rn-eve");
++        let c = put("rn-c", b"rn-other");
++        let d = put("rn-d", b"rn-eve2");
++        rename_user(b"rn-eve", b"rn-alice");
++        assert_eq!(user_of(a), b"rn-alice".to_vec());
++        assert_eq!(user_of(b), b"rn-alice".to_vec());
++        assert_eq!(user_of(c), b"rn-other".to_vec(), "another user's proc is untouched");
++        assert_eq!(user_of(d), b"rn-eve2".to_vec(), "only exact matches");
++        for pid in [a, b, c, d] {
++            retire(pid);
++        }
++    }
++
++    /// The two-pass race: between the first round's count (three procs) and
++    /// its assignment, one counted proc changes user (`capuse`), one exits,
++    /// and three new old-owned procs appear (rfork copies).  The re-check
++    /// skips the first two.  The round runs a copy short and counts again,
++    /// and every proc still holding the old name is renamed.
++    #[test]
++    fn rename_user_rechecks_procs_that_change_between_passes() {
++        let a = put("rr-a", b"rr-eve");
++        let b = put("rr-b", b"rr-eve");
++        let c = put("rr-c", b"rr-eve");
++        let mut late = Vec::new();
++        let mut rounds = 0;
++        super::rename_user_with(b"rr-eve", b"rr-alice", || {
++            rounds += 1;
++            if rounds == 1 {
++                {
++                    let node = LockNode::new();
++                    let mut table = PROC_TABLE.lock(&node);
++                    for p in table.procs.iter_mut().flatten() {
++                        if p.pid == b {
++                            p.user = b"rr-capused".to_vec();
++                        }
++                        if p.pid == c {
++                            p.user = b"rr-gone".to_vec();
++                            p.state = ProcState::Moribund;
++                        }
++                    }
++                }
++                for name in ["rr-l0", "rr-l1", "rr-l2"] {
++                    late.push(put(name, b"rr-eve"));
++                }
++            }
++        });
++        assert!(rounds >= 2, "the short round counts again");
++        assert_eq!(user_of(a), b"rr-alice".to_vec());
++        assert_eq!(user_of(b), b"rr-capused".to_vec(), "a proc that changed user is skipped");
++        for &pid in &late {
++            assert_eq!(user_of(pid), b"rr-alice".to_vec(), "a proc that appeared is renamed");
++        }
++        {
++            let node = LockNode::new();
++            let table = PROC_TABLE.lock(&node);
++            assert!(
++                !table.procs.iter().flatten().any(|p| p.user.as_slice() == b"rr-eve"),
++                "no proc keeps the old name"
++            );
++        }
++        for pid in [a, b, c].into_iter().chain(late) {
++            retire(pid);
++        }
++    }
++}
+diff --git a/port/src/devcons.rs b/port/src/devcons.rs
+index a7976431..be1d06a9 100644
+--- a/port/src/devcons.rs
++++ b/port/src/devcons.rs
+@@ -127,6 +127,21 @@ pub fn set_pid_hook(hook: fn() -> u64) {
+     *guard = Some(hook);
+ }
+ 
++/// The arch's `renameuser(old, new)` (Harvey port/proc.c): every proc whose
++/// user is `old` becomes `new`.  The hostowner write calls it.
++pub type RenameUserHook = fn(&[u8], &[u8]);
++
++static RENAME_USER_HOOK: Lock<Option<RenameUserHook>> = Lock::new("consrename", None);
++
++/// Register the arch-side `renameuser` hook.  A second registration is a
++/// boot bug.
++pub fn set_rename_user_hook(hook: RenameUserHook) {
++    let node = LockNode::new();
++    let mut guard = RENAME_USER_HOOK.lock(&node);
++    assert!(guard.is_none(), "devcons: rename hook registered twice");
++    *guard = Some(hook);
++}
++
+ /// The arch frame pools' cardinalities, for `#c/swap` (MEM-15
+ /// diagnostics: a pressure run can show the pool was genuinely exhausted and
+ /// how much reclaim returned to it).
+@@ -1062,10 +1077,24 @@ pub fn write(c: &mut crate::dat::Chan, buf: &[u8]) -> crate::Result<u64> {
+             if buf.is_empty() || buf.len() >= 128 {
+                 return Err("devcons: bad arg to hostowner write");
+             }
+-            let node = LockNode::new();
+-            let mut stored = HOSTOWNER.lock(&node);
+-            stored.clear();
+-            stored.extend_from_slice(buf);
++            // Harvey hostownerwrite: renameuser(eve, buf); kstrdup(&eve,
++            // buf); kstrdup(&up->user, buf).  Every proc the old eve owned,
++            // the writer included, becomes the new hostowner.
++            let old = hostowner();
++            {
++                let node = LockNode::new();
++                let mut stored = HOSTOWNER.lock(&node);
++                stored.clear();
++                stored.extend_from_slice(buf);
++            }
++            let rename = {
++                let node = LockNode::new();
++                *RENAME_USER_HOOK.lock(&node)
++            };
++            if let Some(rename) = rename {
++                rename(&old, buf);
++            }
++            set_current_user(buf.to_vec())?;
+             Ok(buf.len() as u64)
+         }
+         QID_TIME => time_write(buf),
+@@ -2271,31 +2300,67 @@ pub(crate) mod tests {
+         set_stub_user(b"glenda");
+     }
+ 
+-    /// The gate preserves the
+-    /// boot-default arm — an eve writer's write stores (replace
+-    /// semantics) and returns the byte count.  Documented divergence
+-    /// from the donor: hostownerwrite also RENAMES the writer
+-    /// (`kstrdup(&up->user, buf)`); no in-tree writer exists, so the
+-    /// rename is NOT ported — an eve writing a foreign name makes the
+-    /// base foreign, and iseve() flips FALSE for the writer
+-    /// (fail-closed; the donor's rename semantics arrive with the first
+-    /// real hostowner-write consumer).
++    /// The stub arch proc table the rename hook walks: `(pid, user)` rows.
++    static TEST_PROCS: Mutex<Vec<(u64, Vec<u8>)>> = Mutex::new(Vec::new());
++
++    fn stub_rename_user(old: &[u8], new: &[u8]) {
++        for (_, user) in TEST_PROCS.lock().unwrap().iter_mut() {
++            if user.as_slice() == old {
++                *user = new.to_vec();
++            }
++        }
++    }
++
++    fn install_rename_hook_once() {
++        static ONCE: Once = Once::new();
++        ONCE.call_once(|| super::set_rename_user_hook(stub_rename_user));
++    }
++
++    /// Harvey's hostownerwrite: an eve writer's write stores (replace
++    /// semantics), renames every proc the old hostowner owned (Harvey
++    /// `renameuser(eve, buf)`), leaves other users' procs alone, and
++    /// renames the writer (`kstrdup(&up->user, buf)`), so the writer is
++    /// still eve under the new name.  A non-hostowner's write renames
++    /// nothing.
+     #[test]
+-    fn hostowner_write_stores_for_eve() {
++    fn hostowner_write_stores_for_eve_and_renames_its_procs() {
+         let _g = seam_guard();
+         install_user_hooks_once();
++        install_rename_hook_once();
+         set_stub_user(b"glenda");
+         clear_stub_hostowner(); // the empty static defaults the base to glenda -> eve
+-        assert_eq!(super::write(&mut hostowner_chan(), b"bootes\n").expect("the eve write"), 7);
++        *TEST_PROCS.lock().unwrap() = vec![
++            (1, b"glenda".to_vec()),
++            (2, b"norbert".to_vec()),
++            (3, b"glenda".to_vec()),
++            (4, b"glendas".to_vec()),
++        ];
++        assert_eq!(super::write(&mut hostowner_chan(), b"alice").expect("the eve write"), 5);
+         {
+             let node = crate::mcslock::LockNode::new();
+             let stored = super::HOSTOWNER.lock(&node);
+-            assert_eq!(stored.as_slice(), b"bootes\n".as_slice(), "replace-store semantics");
++            assert_eq!(stored.as_slice(), b"alice".as_slice(), "replace-store semantics");
+         }
+-        assert!(
+-            !super::iseve().expect("iseve"),
+-            "glenda is no longer eve after writing bootes — fail-closed (no donor rename this era)"
++        assert_eq!(
++            *TEST_PROCS.lock().unwrap(),
++            vec![
++                (1, b"alice".to_vec()),
++                (2, b"norbert".to_vec()),
++                (3, b"alice".to_vec()),
++                (4, b"glendas".to_vec()),
++            ],
++            "the old hostowner's procs are renamed, exact matches only"
+         );
++        assert_eq!(stub_current_user(), b"alice".to_vec(), "the writer is renamed");
++        assert!(super::iseve().expect("iseve"), "the renamed writer is still eve");
++
++        set_stub_user(b"norbert");
++        let err = super::write(&mut hostowner_chan(), b"norbert").expect_err("not the hostowner");
++        assert!(err.contains("requires the hostowner"), "{err:?}");
++        assert_eq!(TEST_PROCS.lock().unwrap()[0].1, b"alice".to_vec(), "a refusal renames nothing");
++        assert_eq!(stub_current_user(), b"norbert".to_vec());
++
++        TEST_PROCS.lock().unwrap().clear();
+         clear_stub_hostowner();
+         set_stub_user(b"glenda");
+     }
+diff --git a/x86_64/src/main.rs b/x86_64/src/main.rs
+index 597d4390..a0ec2aa5 100644
+--- a/x86_64/src/main.rs
++++ b/x86_64/src/main.rs
+@@ -861,6 +861,7 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
+         current: proc::current_user,
+         set: proc::set_current_user,
+     });
++    port::devcons::set_rename_user_hook(proc::rename_user);
+     // RFNOLEGACY containment: namec asks the arch
+     // whether the calling proc took bit 18; the legacy gateway's bounce
+     // frames clean their cache lines through the arch hook.
+diff --git a/x86_64/src/proc.rs b/x86_64/src/proc.rs
+index ff83d277..42977fb9 100644
+--- a/x86_64/src/proc.rs
++++ b/x86_64/src/proc.rs
+@@ -4726,6 +4726,68 @@ pub fn set_current_user(user: Vec<u8>) {
+     current().expect("user set with no current process").user = user;
+ }
+ 
++/// Harvey port/proc.c `renameuser(old, new)`: every proc whose user is
++/// exactly `old` becomes `new` (devcons's rename hook, run by a
++/// `#c/hostowner` write; the writer is one of them).
++///
++/// PROC_TABLE's lock is held without allocating or freeing.  Each round
++/// counts the matches under the lock, drops it, allocates one copy of
++/// `new` per match (plus room for the displaced names), then retakes the
++/// lock and swaps a copy into every proc that STILL matches.
++///
++/// In between, the table can change:
++/// - A matching proc that exited or changed user (`capuse`) is skipped by
++///   the re-check.  Its unused copy is freed after the lock drops.
++/// - A proc that appeared with the old user (an rfork copy) can leave the
++///   round one copy short.  The round then stops, frees what it displaced
++///   outside the lock, and the loop counts again.
++///
++/// The loop ends only after a locked pass in which every proc still
++/// matching was renamed, so at that point no proc carries the old name.
++/// The displaced names are freed after the lock drops.
++pub fn rename_user(old: &[u8], new: &[u8]) {
++    rename_user_with(old, new, || {});
++}
++
++/// `rename_user` with a seam run while the lock is dropped between a
++/// round's count and its assignment (the race tests use it).
++fn rename_user_with(old: &[u8], new: &[u8], mut between: impl FnMut()) {
++    let mut spare: Vec<Vec<u8>> = Vec::new();
++    loop {
++        let need = {
++            let node = LockNode::new();
++            let table = PROC_TABLE.lock(&node);
++            table.procs.iter().flatten().filter(|p| p.user.as_slice() == old).count()
++        };
++        while spare.len() < need {
++            spare.push(new.to_vec());
++        }
++        let mut displaced: Vec<Vec<u8>> = Vec::with_capacity(spare.len());
++        between();
++        let short = {
++            let node = LockNode::new();
++            let mut table = PROC_TABLE.lock(&node);
++            let mut short = false;
++            for p in table.procs.iter_mut().flatten() {
++                if p.user.as_slice() != old {
++                    continue;
++                }
++                let Some(name) = spare.pop() else {
++                    short = true;
++                    break;
++                };
++                // Within the reserved capacity: no allocation.
++                displaced.push(core::mem::replace(&mut p.user, name));
++            }
++            short
++        };
++        drop(displaced);
++        if !short {
++            return;
++        }
++    }
++}
++
+ /// The calling proc's `RFNOLEGACY` bit (namec's containment hook, D-10).
+ /// A context with no current process is not flagged.
+ pub fn current_no_legacy() -> bool {
+@@ -8803,3 +8865,105 @@ mod proc_info_tests {
+         reap(entry);
+     }
+ }
++
++/// The hostowner rename's table walk (Harvey `renameuser`).
++#[cfg(test)]
++mod rename_user_tests {
++    use super::{KSTACK_PAGES, LockNode, PROC_TABLE, Proc, ProcState, rename_user};
++
++    fn put(name: &str, user: &[u8]) -> u64 {
++        let node = LockNode::new();
++        let mut table = PROC_TABLE.lock(&node);
++        let at =
++            table.procs.iter().position(|slot| slot.is_none()).expect("the host table has room");
++        let pid = table.next_pid;
++        table.next_pid += 1;
++        let mut p = Proc::new(pid, at as u16, name, 0, [0; KSTACK_PAGES], 0);
++        p.user = user.to_vec();
++        table.procs[at] = Some(p);
++        pid
++    }
++
++    fn user_of(pid: u64) -> Vec<u8> {
++        let node = LockNode::new();
++        let table = PROC_TABLE.lock(&node);
++        table.procs.iter().flatten().find(|p| p.pid == pid).expect("resident").user.clone()
++    }
++
++    fn retire(pid: u64) {
++        let node = LockNode::new();
++        let mut table = PROC_TABLE.lock(&node);
++        if let Some(p) = table.procs.iter_mut().flatten().find(|p| p.pid == pid) {
++            p.state = ProcState::Moribund;
++        }
++    }
++
++    #[test]
++    fn rename_user_renames_exactly_the_old_owners_procs() {
++        // Names no other test uses, so a concurrent pin's procs are untouched.
++        let a = put("rn-a", b"rn-eve");
++        let b = put("rn-b", b"rn-eve");
++        let c = put("rn-c", b"rn-other");
++        let d = put("rn-d", b"rn-eve2");
++        rename_user(b"rn-eve", b"rn-alice");
++        assert_eq!(user_of(a), b"rn-alice".to_vec());
++        assert_eq!(user_of(b), b"rn-alice".to_vec());
++        assert_eq!(user_of(c), b"rn-other".to_vec(), "another user's proc is untouched");
++        assert_eq!(user_of(d), b"rn-eve2".to_vec(), "only exact matches");
++        for pid in [a, b, c, d] {
++            retire(pid);
++        }
++    }
++
++    /// The two-pass race: between the first round's count (three procs) and
++    /// its assignment, one counted proc changes user (`capuse`), one exits,
++    /// and three new old-owned procs appear (rfork copies).  The re-check
++    /// skips the first two.  The round runs a copy short and counts again,
++    /// and every proc still holding the old name is renamed.
++    #[test]
++    fn rename_user_rechecks_procs_that_change_between_passes() {
++        let a = put("rr-a", b"rr-eve");
++        let b = put("rr-b", b"rr-eve");
++        let c = put("rr-c", b"rr-eve");
++        let mut late = Vec::new();
++        let mut rounds = 0;
++        super::rename_user_with(b"rr-eve", b"rr-alice", || {
++            rounds += 1;
++            if rounds == 1 {
++                {
++                    let node = LockNode::new();
++                    let mut table = PROC_TABLE.lock(&node);
++                    for p in table.procs.iter_mut().flatten() {
++                        if p.pid == b {
++                            p.user = b"rr-capused".to_vec();
++                        }
++                        if p.pid == c {
++                            p.user = b"rr-gone".to_vec();
++                            p.state = ProcState::Moribund;
++                        }
++                    }
++                }
++                for name in ["rr-l0", "rr-l1", "rr-l2"] {
++                    late.push(put(name, b"rr-eve"));
++                }
++            }
++        });
++        assert!(rounds >= 2, "the short round counts again");
++        assert_eq!(user_of(a), b"rr-alice".to_vec());
++        assert_eq!(user_of(b), b"rr-capused".to_vec(), "a proc that changed user is skipped");
++        for &pid in &late {
++            assert_eq!(user_of(pid), b"rr-alice".to_vec(), "a proc that appeared is renamed");
++        }
++        {
++            let node = LockNode::new();
++            let table = PROC_TABLE.lock(&node);
++            assert!(
++                !table.procs.iter().flatten().any(|p| p.user.as_slice() == b"rr-eve"),
++                "no proc keeps the old name"
++            );
++        }
++        for pid in [a, b, c].into_iter().chain(late) {
++            retire(pid);
++        }
++    }
++}

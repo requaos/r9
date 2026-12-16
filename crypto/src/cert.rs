@@ -621,8 +621,11 @@ pub struct SignedCrlHeader {
     pub crl_seq_le: [u8; 8],
     /// 16..18: emergency domain-wide epoch floor.
     pub min_valid_epoch_le: [u8; 2],
-    /// 18..24: zero.
-    pub reserved: [u8; 6],
+    /// 18..20: the domain's current epoch (1 epoch = 1 day), monotonic
+    /// across CRLs; 0 in a CRL that predates it.
+    pub current_epoch_le: [u8; 2],
+    /// 20..24: zero.
+    pub reserved: [u8; 4],
     /// 24..40: the auth-domain hash.
     pub domain_hash: [u8; 16],
     /// 40..44: the serials Roaring bitmap's byte length.
@@ -651,6 +654,10 @@ impl SignedCrlHeader {
     pub fn min_valid_epoch(&self) -> u16 {
         u16::from_le_bytes(self.min_valid_epoch_le)
     }
+    /// The domain's current epoch the authority published (0: none).
+    pub fn current_epoch(&self) -> u16 {
+        u16::from_le_bytes(self.current_epoch_le)
+    }
     /// The serials bitmap's byte length.
     pub fn serials_roar_len(&self) -> usize {
         u32::from_le_bytes(self.serials_roar_len_le) as usize
@@ -669,7 +676,8 @@ impl SignedCrlHeader {
         out[6..8].copy_from_slice(&self.issuer_key_id_le);
         out[8..16].copy_from_slice(&self.crl_seq_le);
         out[16..18].copy_from_slice(&self.min_valid_epoch_le);
-        out[18..24].copy_from_slice(&self.reserved);
+        out[18..20].copy_from_slice(&self.current_epoch_le);
+        out[20..24].copy_from_slice(&self.reserved);
         out[24..40].copy_from_slice(&self.domain_hash);
         out[40..44].copy_from_slice(&self.serials_roar_len_le);
         out[44..48].copy_from_slice(&self.uids_roar_len_le);
@@ -685,7 +693,8 @@ impl SignedCrlHeader {
         out
     }
 
-    /// Build and sign a header for a body with the authority seed.
+    /// Build and sign a header for a body with the authority seed, with no
+    /// current epoch (see [`SignedCrlHeader::sign_at_epoch`]).
     #[allow(clippy::too_many_arguments)]
     pub fn sign<S: Ed25519Signer>(
         signer: &S,
@@ -693,6 +702,32 @@ impl SignedCrlHeader {
         issuer_key_id: u16,
         crl_seq: u64,
         min_valid_epoch: u16,
+        domain_hash: &[u8; 16],
+        serials_roar: &[u8],
+        uids_roar: &[u8],
+    ) -> SignedCrlHeader {
+        Self::sign_at_epoch(
+            signer,
+            seed,
+            issuer_key_id,
+            crl_seq,
+            min_valid_epoch,
+            0,
+            domain_hash,
+            serials_roar,
+            uids_roar,
+        )
+    }
+
+    /// Build and sign a header that publishes the domain's `current_epoch`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_at_epoch<S: Ed25519Signer>(
+        signer: &S,
+        seed: &[u8; 32],
+        issuer_key_id: u16,
+        crl_seq: u64,
+        min_valid_epoch: u16,
+        current_epoch: u16,
         domain_hash: &[u8; 16],
         serials_roar: &[u8],
         uids_roar: &[u8],
@@ -708,7 +743,8 @@ impl SignedCrlHeader {
             issuer_key_id_le: issuer_key_id.to_le_bytes(),
             crl_seq_le: crl_seq.to_le_bytes(),
             min_valid_epoch_le: min_valid_epoch.to_le_bytes(),
-            reserved: [0; 6],
+            current_epoch_le: current_epoch.to_le_bytes(),
+            reserved: [0; 4],
             domain_hash: *domain_hash,
             serials_roar_len_le: (serials_roar.len() as u32).to_le_bytes(),
             uids_roar_len_le: (uids_roar.len() as u32).to_le_bytes(),
@@ -737,7 +773,7 @@ impl SignedCrlHeader {
         {
             return Err(CertError::CrlMagicOrVersionInvalid);
         }
-        if raw_file[18..24] != [0u8; 6] {
+        if raw_file[20..24] != [0u8; 4] {
             return Err(CertError::CrlMagicOrVersionInvalid);
         }
         let mut header = SignedCrlHeader {
@@ -747,7 +783,8 @@ impl SignedCrlHeader {
             issuer_key_id_le: [raw_file[6], raw_file[7]],
             crl_seq_le: [0; 8],
             min_valid_epoch_le: [raw_file[16], raw_file[17]],
-            reserved: [0; 6],
+            current_epoch_le: [raw_file[18], raw_file[19]],
+            reserved: [0; 4],
             domain_hash: [0; 16],
             serials_roar_len_le: [0; 4],
             uids_roar_len_le: [0; 4],

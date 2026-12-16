@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 #![allow(unexpected_cfgs)]
 
+pub mod client;
 mod fcall;
 mod frame;
 pub mod post;

@@ -546,6 +546,11 @@ pub fn ctl_write<E: Env>(
             if protos.is_empty() {
                 return Err("key without protos".to_string());
             }
+            if let [only] = protos.as_slice()
+                && crate::meshkey::wants(&only.val, &pubattr, &privattr)
+            {
+                return crate::meshkey::ctl_key(ctx, pubattr, privattr);
+            }
             let mut last_err: Option<String> = None;
             for pa in protos {
                 let Some(proto) = ProtoKind::from_name(&pa.val) else {
@@ -566,6 +571,22 @@ pub fn ctl_write<E: Env>(
                 None => Ok(()),
             }
         }
+        "unlock" => {
+            let mut attr = AttrList::parse(rest);
+            let path = attr.find_val("vault").ok_or("unlock: no vault=")?.to_string();
+            let result = match attr.find_val("!passphrase") {
+                Some(pass) => {
+                    let user = attr.find_val("user").map(str::to_string);
+                    crate::vault::unlock(ctx, &path, pass.as_bytes(), user.as_deref()).map(|_| ())
+                }
+                None => Err("unlock: no !passphrase=".to_string()),
+            };
+            for a in attr.0.iter_mut() {
+                crate::keyring::zeroize_string(&mut a.val);
+            }
+            result
+        }
+        "seal" => crate::meshkey::ctl_seal(ctx, rest),
         _ => Err("unknown verb".to_string()),
     }
 }

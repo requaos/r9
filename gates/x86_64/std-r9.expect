@@ -47,9 +47,9 @@
 #      create_new and a second mkdir refused as `create: file exists`;
 #      a directory listed, and one of 200 files listed across several
 #      directory reads; 100 KiB past one 9P message each way; fs::copy;
-#      rename refused with the kernel's words (every device refuses
-#      wstat); canonicalize with `..` resolved; a file and a directory
-#      removed; /dev listed with its thirteen files, /dev/pid read and equal
+#      rename through ramfs's wstat, onto an existing name refused;
+#      canonicalize with `..` resolved; a file and a directory
+#      removed; /dev listed with its fourteen files, /dev/pid read and equal
 #      to the pid; a file of /env (#e) created, written, read, stat'd and
 #      removed; the standard streams the console (IsTerminal by fd2path);
 #      vectored reads and writes; the working directory read and changed;
@@ -566,11 +566,11 @@ stage fs-over-dir {fstest: create /tmp/fstest\.d: devmnt: directory opens OREAD 
 stage fs-listing {fstest: /tmp holds: fstest\.d/ fstest\.txt}
 stage fs-many {fstest: /tmp/fstest\.d listed 200 files across its directory reads}
 stage fs-not-empty {fstest: remove_dir /tmp/fstest\.full: devmnt: server error \(os error [0-9]+\)}
-stage fs-rename {fstest: rename /tmp/fstest\.txt: wstat: device does not implement wstat \(os error [0-9]+\)}
+stage fs-rename {fstest: rename onto /tmp/fstest\.txt: devmnt: server error \(os error [0-9]+\)\r+\n(?:[^\n]*\n)*?fstest: ok rename\r}
 stage fs-canonical {fstest: /tmp/fstest\.d/\.\./fstest\.txt canonicalizes to /tmp/fstest\.txt}
 stage fs-mountpoint {fstest: /tmp/\.\. canonicalizes to /tmp/\.\.}
 stage fs-device-root {fstest: #c/pid canonicalizes to /pid}
-stage fs-dev {fstest: /dev holds: bintime cons consctl hostowner null pid random swap sysname sysstat time urandom user}
+stage fs-dev {fstest: /dev holds: bintime cons consctl hostowner mnt null pid random swap sysname sysstat time urandom user}
 stage fs-env {fstest: /env/fstest is a file of 8 bytes, modified 0 s after the epoch}
 stage fs-terminal {fstest: the standard streams are the console}
 stage fs-cwd {fstest: after chdir /tmp/\.\. the working directory is /tmp/\.\.}
@@ -1076,7 +1076,7 @@ stage srv-arenas-line {srvtest: a large buffer filled before the fork is whole a
 stage srv-arenas {srvtest: ok fork-arenas-apart\r}
 stage srv-fd-kernels-line {srvtest: fd [0-9]+ read `012`, and #d/[0-9]+ read on: `3456789`\r}
 stage srv-fd-kernels {srvtest: ok fd-is-the-kernels\r}
-stage srv-fd-clone-line {srvtest: fd [0-9]+ read `0`, was cloned as [0-9]+, and each then read `12` and `12`: the clone began where the original stood, and their offsets part \(a chan is a value on r9\)\r}
+stage srv-fd-clone-line {srvtest: fd [0-9]+ read `0`, was cloned as [0-9]+, and each then read `12` and `34`: the clone began where the original stood, and the two share one offset\r}
 stage srv-fd-clone {srvtest: ok fd-owned-clone-is-dup\r}
 stage srv-fd-round-trip-line {srvtest: fd [0-9]+ through OwnedFd, a raw number, a borrow and a File again: `0123456789`, its clone [0-9]+\r}
 stage srv-fd-round-trip {srvtest: ok fd-file-owned-round-trip\r}

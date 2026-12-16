@@ -53,6 +53,7 @@ pub enum ProtoKind {
     MeshId,
     MeshPeer,
     MeshCrl,
+    MeshUsers,
     MeshBeaconSign,
     MeshBeaconVerify,
 }
@@ -68,6 +69,7 @@ impl ProtoKind {
             "mesh_id" => Some(Self::MeshId),
             "mesh_peer" => Some(Self::MeshPeer),
             "mesh_crl" => Some(Self::MeshCrl),
+            "mesh_users" => Some(Self::MeshUsers),
             "mesh_beacon_sign" => Some(Self::MeshBeaconSign),
             "mesh_beacon_verify" => Some(Self::MeshBeaconVerify),
             _ => None,
@@ -84,6 +86,7 @@ impl ProtoKind {
             Self::MeshId => "mesh_id",
             Self::MeshPeer => "mesh_peer",
             Self::MeshCrl => "mesh_crl",
+            Self::MeshUsers => "mesh_users",
             Self::MeshBeaconSign => "mesh_beacon_sign",
             Self::MeshBeaconVerify => "mesh_beacon_verify",
         }
@@ -97,7 +100,10 @@ impl ProtoKind {
 
     /// The mesh domain authority's key types; their `dom=` names a mesh domain.
     pub fn is_mesh_key(self) -> bool {
-        matches!(self, Self::MeshCa | Self::MeshId | Self::MeshPeer | Self::MeshCrl)
+        matches!(
+            self,
+            Self::MeshCa | Self::MeshId | Self::MeshPeer | Self::MeshCrl | Self::MeshUsers
+        )
     }
 
     pub fn key_prompt(self) -> &'static str {
@@ -110,6 +116,7 @@ impl ProtoKind {
             | Self::MeshId
             | Self::MeshPeer
             | Self::MeshCrl
+            | Self::MeshUsers
             | Self::MeshBeaconSign
             | Self::MeshBeaconVerify => "",
         }
@@ -124,6 +131,7 @@ impl ProtoKind {
                 | Self::MeshId
                 | Self::MeshPeer
                 | Self::MeshCrl
+                | Self::MeshUsers
         )
     }
 
@@ -155,7 +163,7 @@ impl ProtoKind {
             Self::NoiseIk | Self::MeshBeaconSign | Self::MeshBeaconVerify => {
                 Err(format!("proto {} doesn't take keys", self.name()))
             }
-            Self::MeshCa | Self::MeshId | Self::MeshPeer | Self::MeshCrl => {
+            Self::MeshCa | Self::MeshId | Self::MeshPeer | Self::MeshCrl | Self::MeshUsers => {
                 Ok(ring.replace_key(self, attr, privattr, None, before))
             }
             Self::P9Sk1 => {
@@ -252,7 +260,11 @@ pub fn proto_init<E: Env>(
         ProtoKind::MeshBeaconSign | ProtoKind::MeshBeaconVerify => {
             mesh_beacon::init(fss, ctx)
         }
-        ProtoKind::MeshCa | ProtoKind::MeshId | ProtoKind::MeshPeer | ProtoKind::MeshCrl => {
+        ProtoKind::MeshCa
+        | ProtoKind::MeshId
+        | ProtoKind::MeshPeer
+        | ProtoKind::MeshCrl
+        | ProtoKind::MeshUsers => {
             fss.fail(ctx, "mesh key types are not protocol instances")
         }
     }

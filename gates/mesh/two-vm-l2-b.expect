@@ -45,8 +45,9 @@ stage $client_id banner {r9 from the Internet}
 stage $client_id bulkpage {mesh: bulkpage pager selftest ok faults=1 drained=1}
 stage $client_id prompt {\n% }
 send "$env(R9_RAMFS)\r"
-stage $client_id ramfs-mounted {ramfs: mounted on}
 stage $client_id ramfs-prompt {\n% }
+send "echo ramfs-ok >/tmp/ramfs.probe; cat /tmp/ramfs.probe\r"
+stage $client_id ramfs-mounted {\nramfs-ok\r}
 send "$env(R9_FACTOTUM) -s factotum -m /mnt\r"
 after 2000
 send "ls /mnt/factotum/rpc >/dev/null; echo F-OK\r"

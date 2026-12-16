@@ -29,8 +29,9 @@ expect_before -re {panic|Unhandled interrupt|uart16550: WARNING: RX byte loss} {
 stage B banner {r9 from the Internet}
 stage B prompt {\n% }
 send "$env(R9_RAMFS)\r"
-stage B ramfs-mounted {ramfs: mounted on}
 stage B ramfs-prompt {\n% }
+send "echo ramfs-ok >/tmp/ramfs.probe; cat /tmp/ramfs.probe\r"
+stage B ramfs-mounted {\nramfs-ok\r}
 send "$env(R9_FACTOTUM) -s factotum -m /mnt\r"
 after 2000
 send "ls /mnt/factotum/rpc >/dev/null; echo F-OK\r"

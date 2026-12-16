@@ -22,7 +22,7 @@
 #   R9_AUDIODEV    the -audiodev backend (default coreaudio on Darwin, none
 #                  on any other host or when R9_DISPLAY=none).
 #   R9_CPU_HOST_PORT   host loopback port forwarded to the guest cpusrv
-#                  :564 (default 1564, user-mode NAT only).
+#                  :17010, the cpu port (default 1564, user-mode NAT only).
 #   R9_R9CPU_HOST_PORT host loopback port forwarded to the guest r9cpu
 #                  :17019 (default 17019, user-mode NAT only).
 #   R9_VMNET       =1 selects socket_vmnet instead of user/slirp.  QEMU is
@@ -44,7 +44,7 @@
 #     bind -a '#l' /net; bind -a '#I' /net
 #     ipconfig ether /net/ether0 add 10.0.2.15 255.255.255.0 10.0.2.2
 #     factotum -s factotum -m /mnt
-#     /bin/cpusrv serve 'addr=0.0.0.0:564' 'dom=r9' 'factotum_rpc=/mnt/factotum/rpc'
+#     /bin/cpusrv serve 'addr=0.0.0.0:17010' 'dom=r9' 'factotum_rpc=/mnt/factotum/rpc'
 #
 #   Under R9_VMNET=1 substitute the vmnet lease for the static line, e.g.
 #     ipconfig ether /net/ether0 add 192.168.105.2 255.255.255.0 192.168.105.1
@@ -55,8 +55,8 @@
 #       --psk <64-hex> --server-pub <64-hex>
 #
 #   Under R9_VMNET=1 use the guest's vmnet lease instead of the forward:
-#     r9term-desktop -h 192.168.105.x -p 564 ...   # shared daemon
-#     r9term-desktop -h 192.168.106.x -p 564 ...   # host daemon
+#     r9term-desktop -h 192.168.105.x -p 17010 ...   # shared daemon
+#     r9term-desktop -h 192.168.106.x -p 17010 ...   # host daemon
 #
 #   The --psk and --server-pub pins must match the guest factotum ring:
 #   `mesh_peer !psk=<psk>` and the `mesh_id role=server !priv=<seed>` public
@@ -280,13 +280,13 @@ if [ "${R9_VMNET:-0}" = "1" ]; then
 	NET=( -netdev socket,id=n0,fd=3 \
 		-device virtio-net-pci-non-transitional,netdev=n0 )
 	echo "== net:         socket_vmnet $R9_VMNET_SOCKET via $R9_SOCKET_VMNET_CLIENT"
-	echo "== connect:     r9term-desktop -h <guest 192.168.105.x|192.168.106.x> -p 564 ..."
+	echo "== connect:     r9term-desktop -h <guest 192.168.105.x|192.168.106.x> -p 17010 ..."
 else
 	# Strictly loopback: nothing on the LAN reaches the guest CPU service.
 	# shellcheck disable=SC2054  # the commas are qemu's key=value syntax
-	NET=( -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:${R9_CPU_HOST_PORT}-:564,hostfwd=tcp:127.0.0.1:${R9_R9CPU_HOST_PORT}-:17019" \
+	NET=( -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:${R9_CPU_HOST_PORT}-:17010,hostfwd=tcp:127.0.0.1:${R9_R9CPU_HOST_PORT}-:17019" \
 		-device virtio-net-pci-non-transitional,netdev=n0 )
-	echo "== net:         user (slirp) hostfwd tcp:127.0.0.1:$R9_CPU_HOST_PORT -> guest :564 (cpusrv)"
+	echo "== net:         user (slirp) hostfwd tcp:127.0.0.1:$R9_CPU_HOST_PORT -> guest :17010 (cpusrv)"
 	echo "==               hostfwd tcp:127.0.0.1:$R9_R9CPU_HOST_PORT -> guest :17019 (r9cpu)"
 	echo "== connect:     r9term-desktop -h 127.0.0.1 -p $R9_CPU_HOST_PORT ..."
 fi

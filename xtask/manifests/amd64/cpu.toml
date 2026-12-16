@@ -331,10 +331,19 @@ source = "rust"
 from = "target/std/x86_64/mount.elf"
 mode = "0755"
 
+# Harvey's plumbing: the plumber (rules in /usr/glenda/lib/plumbing and
+# /sys/lib/plumb below, mounted on /mnt/plumb) and the plumb command.
+[[file]]
+path = "/amd64/bin/plumb"
+source = "rust"
+from = "target/std/x86_64/plumb.elf"
+replaces = "amd64/bin/plumb"
+mode = "0755"
+
 [[file]]
 path = "/amd64/bin/plumber"
 source = "rust"
-from = "target/std/x86_64/auxtools.elf"
+from = "target/std/x86_64/plumber.elf"
 replaces = "amd64/bin/plumber"
 mode = "0755"
 

@@ -3,13 +3,19 @@
 //! `csdial`), and the literal the kernel takes when there is no `cs`.
 //!
 //! Plain memory, so it is also compiled on the host, by path, from xtask's
-//! `net_cs` test, with `std`'s `crate::vec` and `crate::net` answered by
-//! modules of that test.
+//! `net_cs` test, with `std`'s `crate::vec`, `crate::net` and `crate::io`
+//! answered by modules of that test.
 
 #![forbid(unsafe_code)]
 
+use crate::io::ErrorKind;
 use crate::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use crate::vec::Vec;
+
+/// The kind of a name left untranslated, with no `/net/cs` or by cs's own
+/// refusal: lookup is supported here, so not `Unsupported`; the name was
+/// not found, as dial(2) fails with no translation.
+pub(super) const UNTRANSLATED: ErrorKind = ErrorKind::NotFound;
 
 /// The connection server, NUL-terminated as `raw::open` takes it.
 pub(super) const PATH: &[u8] = b"/net/cs\0";

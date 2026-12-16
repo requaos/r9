@@ -227,6 +227,7 @@ version = "0.1.0"
 dependencies = [
  "crypto",
  "r9-9p",
+ "r9term-proto",
 ]
 
 [[package]]
@@ -320,6 +321,15 @@ dependencies = [
 [[package]]
 name = "r9-9p"
 version = "0.1.0"
+
+[[package]]
+name = "r9term-proto"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "r9-9p",
+ "zeroize",
+]
 
 [[package]]
 name = "rand_core"

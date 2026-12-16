@@ -16,10 +16,12 @@ use crypto::cert::{
 use domctl::invite::{self, OfflineBundleParams, TicketParams};
 use domctl::qr_iso18004::QrMatrix;
 use domctl::{
-    arg, arg_u16, arg_u32, gen_node, hex_encode, hex32, init_ca, inspect_cert, inspect_crl,
-    issue_cert, next_crl_seq, node_ctl_line, pack_crl, parse_list, parse_number, role_mask,
+    arg, arg_u16, arg_u32, crl_epoch, gen_node, hex_encode, hex32, init_ca, inspect_cert,
+    inspect_crl, issue_cert, next_crl_seq, node_ctl_line, pack_crl_at, parse_list, parse_number,
+    role_mask, users_add, users_default_path, users_list, users_rm, users_sig_path, users_sign,
     write_atomic,
 };
+use crypto::userdir::RowId;
 use domctl::{render_draw, render_utf8};
 
 fn usage() {
@@ -33,16 +35,22 @@ fn usage() {
                     [role=node,user,authority] [sign_pub=<64hex>] [out_dir=<peers_dir>]
                     [priv_file=<path>] [auth_out=<184-byte record path>]
   domctl pack-crl   dom=<name> ca_key=<path> kid=<u16> [seq=<u64>] [min_epoch=<u16>]
-                    [serials=1,2,...] [uids=10,20,...] out=<revoked.roar>
+                    [epoch=<u16>] [serials=1,2,...] [uids=10,20,...] out=<revoked.roar>
   domctl inspect    file=<.cert|revoked.roar> dom=<name> ca_pub=<64hex>
   domctl invite     --domain <name> --uid <u32> [--user <label>] [--groups <0x...|dec>]
+                    [--role user|node]
                     [--issuer-groups <0x...|dec>] --ca-kid <u16> --ca-pub <64hex|path>
                     [--ca-key <path>] --edge-cert <path> --edge-dial <string>
                     --mode ticket [--ttl <secs>] --enroll-url <url>
                     [--invites-dir <dir>] [--qr-utf8] [--qr-draw] [--dark-bg] [--uri-only]
                     --mode offline --ca-priv <path> --peer-pub <64hex|path>
-                    --serial <u32> [--from <u16>] [--expires <u16>]
+                    --serial <u32> [--from <u16>] [--expires <u16>] [--psk <64hex|path>]
                     [--qr-utf8] [--qr-draw] [--dark-bg] [--uri-only]
+  domctl users      add  dom=<name> [file=<users>] name=<name> (uid=<u32> | bit=<0..63>)
+                         [leader=<name>] [members=a,b,...]
+                    rm   dom=<name> [file=<users>] name=<name>
+                    list dom=<name> [file=<users>] [ca_pub=<64hex>]
+                    sign dom=<name> [file=<users>] ca_key=<path> [kid=<u16>] [seq=<u64>]
   domctl rbac       <compile|explain|member-add|role-grant|user-deny|...> [flags]"
     );
 }
@@ -81,6 +89,7 @@ fn main() {
         "pack-crl" => cmd_pack_crl(rest),
         "inspect" => cmd_inspect(rest),
         "invite" => cmd_invite(rest),
+        "users" => cmd_users(rest),
         "rbac" => domctl::rbac_cmd::run_rbac_cli(rest),
         _ => Err(format!("unknown subcommand {sub}")),
     };
@@ -125,7 +134,8 @@ fn cmd_sign_pub(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_issue_cert(args: &[String]) -> Result<(), String> {    let dom = arg(args, "dom").ok_or("missing dom=")?;
+fn cmd_issue_cert(args: &[String]) -> Result<(), String> {
+    let dom = arg(args, "dom").ok_or("missing dom=")?;
     let ca_key = arg(args, "ca_key").ok_or("missing ca_key=")?;
     let kid = arg_u16(args, "kid", 1)?;
     let public = hex32(arg(args, "pub").ok_or("missing pub=")?)?;
@@ -185,10 +195,16 @@ fn cmd_pack_crl(args: &[String]) -> Result<(), String> {
     }
     let serials = parse_list(arg(args, "serials"))?;
     let uids = parse_list(arg(args, "uids"))?;
+    // The published epoch never moves backwards; it defaults to the file's.
+    let previous = crl_epoch(Path::new(out));
+    let epoch = arg_u16(args, "epoch", previous)?;
+    if epoch < previous {
+        return Err(format!("epoch {epoch} is before the published epoch {previous}"));
+    }
     let ca_seed = read_seed(ca_key)?;
-    let bytes = pack_crl(&ca_seed, dom, kid, seq, min_epoch, &serials, &uids);
+    let bytes = pack_crl_at(&ca_seed, dom, kid, seq, min_epoch, epoch, &serials, &uids);
     write_atomic(Path::new(out), &bytes)?;
-    println!("crl dom={dom} seq={seq} serials={} uids={}", serials.len(), uids.len());
+    println!("crl dom={dom} seq={seq} epoch={epoch} serials={} uids={}", serials.len(), uids.len());
     Ok(())
 }
 
@@ -201,6 +217,51 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
         println!("{}", inspect_crl(&raw, &ca_pub, dom)?);
     } else {
         println!("{}", inspect_cert(&raw, &ca_pub, dom)?);
+    }
+    Ok(())
+}
+
+/// `users add|rm|list|sign`: the signed `/n/dom/<dom>/users` directory.
+fn cmd_users(args: &[String]) -> Result<(), String> {
+    let verb = args.first().map(String::as_str).ok_or("missing add|rm|list|sign")?;
+    let args = &args[1..];
+    let dom = arg(args, "dom").ok_or("missing dom=")?;
+    let file = arg(args, "file").map_or_else(|| users_default_path(dom), str::to_string);
+    let path = Path::new(&file);
+    match verb {
+        "add" => {
+            let name = arg(args, "name").ok_or("missing name=")?;
+            let id = match (arg(args, "uid"), arg(args, "bit")) {
+                (Some(_), None) => RowId::User(arg_u32(args, "uid")?),
+                (None, Some(bit)) => match bit.parse::<u8>() {
+                    Ok(bit) if bit <= 63 => RowId::Group(bit),
+                    _ => return Err("bit: not in 0..=63".to_string()),
+                },
+                _ => return Err("want exactly one of uid= or bit=".to_string()),
+            };
+            let members: Vec<String> = match arg(args, "members") {
+                None | Some("") => Vec::new(),
+                Some(m) => m.split(',').map(str::to_string).collect(),
+            };
+            users_add(path, id, name, arg(args, "leader").unwrap_or(""), &members)?;
+            println!("# {file} changed; run domctl users sign");
+        }
+        "rm" => {
+            users_rm(path, arg(args, "name").ok_or("missing name=")?)?;
+            println!("# {file} changed; run domctl users sign");
+        }
+        "list" => {
+            let ca_pub = arg(args, "ca_pub").map(hex32).transpose()?;
+            print!("{}", users_list(path, ca_pub.as_ref().map(|k| (dom, k)))?);
+        }
+        "sign" => {
+            let ca_seed = read_seed(arg(args, "ca_key").ok_or("missing ca_key=")?)?;
+            let kid = arg_u16(args, "kid", 1)?;
+            let seq = arg(args, "seq").map(parse_number).transpose()?;
+            let seq = users_sign(path, dom, kid, &ca_seed, seq)?;
+            println!("users dom={dom} seq={seq} sig={}", users_sig_path(path).display());
+        }
+        other => return Err(format!("unknown users verb {other}")),
     }
     Ok(())
 }
@@ -303,6 +364,7 @@ fn cmd_invite(raw_args: &[String]) -> Result<(), String> {
                 domain,
                 user,
                 principal_uid: uid,
+                role: arg(&args, "role").unwrap_or("user"),
                 groups_mask: groups,
                 issuer_allowed_groups,
                 ttl_secs: ttl,
@@ -349,6 +411,7 @@ fn cmd_invite(raw_args: &[String]) -> Result<(), String> {
                 user_cert,
                 edge_cert,
                 edge_dial,
+                domain_psk: arg(&args, "psk").map(read_seed_or_hex).transpose()?,
             };
             invite::build_offline_bundle_invite(&params)?
         }

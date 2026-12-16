@@ -32,9 +32,7 @@ err() { echo "error: $*" >&2; exit 1; }
 R9_SMOKE_DRIVER="${R9_SMOKE_DRIVER:-$R9_ROOT/gates/aarch64/sd-r9.expect}"
 [ -f "$R9_SMOKE_DRIVER" ] || err "R9_SMOKE_DRIVER=$R9_SMOKE_DRIVER missing"
 
-for v in R9_KERNEL_PKG; do
-	[ -n "${!v:-}" ] || err "$v unset — run via nix run .#boot-r9-sd"
-done
+[ -n "${R9_KERNEL_PKG:-}" ] || err "R9_KERNEL_PKG unset — run via nix run .#boot-r9-sd"
 [ -d "$R9_KERNEL_PKG" ] || err "R9_KERNEL_PKG $R9_KERNEL_PKG: not a directory"
 
 R9_KERNEL="$R9_KERNEL_PKG/kernel-virt.elf"
