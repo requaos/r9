@@ -2,6 +2,7 @@
 """Host helper for nix/gates/desktop-evidence.sh (stdlib only; run with python3 -I).
 
   qmp.py screendump QMP FILE            PNG screendump (falls back to PPM)
+  qmp.py pixel QMP X Y                  `R G B` at one screen pixel
   qmp.py hmp QMP 'info status'          one human-monitor command, output on stdout
   qmp.py quit QMP
   qmp.py input QMP W H STEP...          inject input; STEP is one of
@@ -251,6 +252,39 @@ def serial_pump(sock_path, log_path, fifo_path):
                     time.sleep(0.004)
 
 
+def screen_dump(qmp):
+    """(width, pixels) of a fresh 8-bit P6 screendump."""
+    path = f"/tmp/r9ev-pixel-{os.getpid()}.ppm"
+    try:
+        qmp.call("screendump", filename=path)
+        data = open(path, "rb").read()
+    finally:
+        if os.path.exists(path):
+            os.unlink(path)
+    fields = data.split(maxsplit=4)
+    if fields[0] != b"P6" or int(fields[3]) != 255:
+        raise SystemExit("qmp: screendump is not an 8-bit P6 PPM")
+    return int(fields[1]), fields[4]
+
+
+def screen_pixel(qmp, width, pixels, x, y):
+    offset = (y * width + x) * 3
+    return tuple(pixels[offset:offset + 3])
+
+
+# fbcons paints a (30,48,68) title bar and a (90,220,180) cursor at y=165..166 just
+# after its 12px-per-char prompt ("user: " ends at x=90, "password: " at x=138).
+# The screendump shows fbcons with red and blue swapped, so accept either order.
+def login_state(qmp):
+    dump = screen_dump(qmp)
+    if screen_pixel(qmp, *dump, 5, 5) not in ((30, 48, 68), (68, 48, 30)):
+        return "other"
+    for name, x in (("user", 90), ("password", 138)):
+        if screen_pixel(qmp, *dump, x + 5, 165) in ((90, 220, 180), (180, 220, 90)):
+            return name
+    return "fbcons"
+
+
 def main(argv):
     if len(argv) < 3:
         raise SystemExit(__doc__)
@@ -268,6 +302,10 @@ def main(argv):
         except RuntimeError:
             qmp.call("screendump", filename=argv[3] + ".ppm")
             print("ppm")
+    elif command == "pixel":
+        print(" ".join(str(v) for v in screen_pixel(qmp, *screen_dump(qmp), int(argv[3]), int(argv[4]))))
+    elif command == "login-state":
+        print(login_state(qmp))
     elif command == "hmp":
         print(qmp.call("human-monitor-command", **{"command-line": argv[3]}), end="")
     elif command == "quit":

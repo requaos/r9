@@ -249,6 +249,33 @@ ev_bg() {
 	fi
 }
 
+STATE=other
+probe_state() { STATE=$(qmp login-state 2>/dev/null || echo other); }
+
+wait_state() {
+	local want=$1 limit=$2 waited=0
+	while :; do
+		kill -0 "$BOOT_PID" 2>/dev/null || return 1
+		probe_state
+		[ "$STATE" = "$want" ] && return 0
+		[ "$waited" -lt "$limit" ] || return 1
+		sleep 1
+		waited=$((waited + 1))
+	done
+}
+
+wait_state_change() {
+	local from=$1 limit=$2 waited=0
+	while :; do
+		kill -0 "$BOOT_PID" 2>/dev/null || return 1
+		probe_state
+		[ "$STATE" != "$from" ] && [ "$STATE" != fbcons ] && return 0
+		[ "$waited" -lt "$limit" ] || return 1
+		sleep 1
+		waited=$((waited + 1))
+	done
+}
+
 SHOTS=0
 shot() {
 	SHOTS=$((SHOTS + 1))
@@ -305,6 +332,7 @@ boot() {
 	SHOTS=0
 	mkdir -p "$RUN/guest" "$RUN/shots"
 	: >"$RUN/meta.txt"
+	: >"$RUN/commands.txt"
 	SERIAL_SOCK="$SOCKDIR/serial-$res.sock"
 	QMP="$SOCKDIR/qmp-$res.sock"
 	FIFO="$SOCKDIR/serial-$res.in"
@@ -322,7 +350,7 @@ boot() {
 	meta image desktop-evidence
 	meta resolution "$res"
 	meta display "$R9_EVIDENCE_DISPLAY"
-	meta qemu_display_override "${R9_EVIDENCE_QEMU_DISPLAY:-none-applied}"
+	meta qemu_display_override "${R9_EVIDENCE_QEMU_DISPLAY:-(not set)}"
 	meta input_devices "virtio-keyboard-pci virtio-tablet-pci"
 	meta login "fbcons user=$LOGIN_USER"
 	meta kernel_pkg "$R9_KERNEL_PKG"
@@ -353,18 +381,44 @@ boot() {
 	if [ -f "$image" ]; then meta image_sha256 "$(sha256 "$image")"; fi
 	meta cargo_profile_dev_debug "$CARGO_PROFILE_DEV_DEBUG"
 	meta qemu_shape "$(sed -n 's/^== shape: *//p' "$RUN/boot.log" | head -1)"
+	# boot.log echoes the boot script's argv; qemu-argv.txt is what the wrapper ran.
+	meta qemu_display_effective "$(grep -o -- '-display [^ ]*' "$RUN/qemu-argv.txt" | head -1 | cut -d' ' -f2)"
+	meta serial_effective "$(grep -o -- '-serial [^ ]*' "$RUN/qemu-argv.txt" | head -1 | cut -d' ' -f2)"
 
-	log "boot $res: waiting ${LOGIN_DELAY}s for fbcons, then logging in"
-	sleep "$LOGIN_DELAY"
+	log "boot $res: waiting for the fbcons login screen"
+	if ! wait_state user "$((LOGIN_DELAY + 120))"; then
+		shot no-login-screen
+		meta outcome "fbcons-user-prompt-not-observed(last=$STATE)"
+		stop_boot
+		return 1
+	fi
+	sleep 1
 	shot login-prompt
-	local attempt
-	for attempt in 1 2; do
-		input "text:$LOGIN_USER~n" sl:500 "text:$LOGIN_PASSWORD~n"
-		if wait_serial 'R9EV-END boot ' 120; then
-			break
+	# Type each field only while fbcons shows its prompt; once the screen leaves
+	# fbcons nothing more is typed, so nothing can land in the rc window.
+	local typed=0
+	while :; do
+		case "$STATE" in
+			user) input "text:$LOGIN_USER~n" sl:300 ;;
+			password) input "text:$LOGIN_PASSWORD~n" sl:300 ;;
+			other) break ;;
+		esac
+		typed=$((typed + 1))
+		if [ "$typed" -gt 6 ]; then
+			shot login-stuck
+			meta outcome "login-not-accepted(state=$STATE)"
+			stop_boot
+			return 1
 		fi
-		[ "$attempt" = 2 ] && { meta outcome "login-or-provision-not-observed"; shot login-failed; stop_boot; return 1; }
+		wait_state_change "$STATE" 20 || true
 	done
+	meta login_fields_typed "$typed"
+	if ! wait_serial 'R9EV-END boot ' 120; then
+		shot provision-missing
+		meta outcome "desktop-up-but-provision-frame-not-observed (see serial.log)"
+		stop_boot
+		return 1
+	fi
 	extract boot "$RUN/guest/boot-provision.txt" >/dev/null
 	meta provision_status "$(sed -n 's/^R9EV-END boot status=//p' "$RUN/guest/boot-provision.txt")"
 	sleep 6
@@ -422,9 +476,15 @@ boot() {
 	ev gens
 
 	meta finished_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-	meta outcome recorded
+	local timeouts
+	timeouts=$(grep -c 'status=\(TIMEOUT\|NOT-STARTED\)' "$RUN/commands.txt" || true)
 	log "boot $res: shutting down"
 	stop_boot
+	if [ "$timeouts" -gt 0 ]; then
+		meta outcome "incomplete($timeouts guest commands timed out; see commands.txt)"
+		return 1
+	fi
+	meta outcome recorded
 }
 
 # The 1024x768 run: reader traces, rc gestures, named-client overlap, fallbacks.
@@ -519,9 +579,13 @@ full_script() {
 
 log "evidence: $OUT"
 first=1
+failed=0
 for res in $RESOLUTIONS; do
 	case "$res" in *x*) ;; *) err "resolution '$res': want WxH" ;; esac
-	boot "$res" "$first" || log "boot $res did not complete; see $OUT/$res/meta.txt"
+	if ! boot "$res" "$first"; then
+		log "boot $res did not complete; see $OUT/$res/meta.txt"
+		failed=$((failed + 1))
+	fi
 	first=0
 done
 {
@@ -530,3 +594,7 @@ done
 	echo "extended_input (B1 /dev/draw/mousex) and named_damage (B2 #i/<id>/damage) are recorded as observed."
 } >"$OUT/README.txt"
 log "evidence written to $OUT"
+if [ "$failed" -gt 0 ]; then
+	echo "desktop-evidence: $failed boot(s) did not complete the live script" >&2
+	exit 1
+fi
