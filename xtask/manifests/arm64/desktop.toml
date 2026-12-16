@@ -91,17 +91,25 @@ source = "rust"
 from = "target/std/aarch64/sam.elf"
 mode = "0755"
 
-# System helpers and the real plumber 9P provider (one multicall ELF).
+# System helpers (one multicall ELF).
 [[file]]
 path = "/arm64/bin/auxtools"
 source = "rust"
 from = "target/std/aarch64/auxtools.elf"
 mode = "0755"
 
+# Harvey's plumbing: the plumber (rules in /usr/glenda/lib/plumbing and
+# /sys/lib/plumb, mounted on /mnt/plumb by termrc) and the plumb command.
 [[file]]
 path = "/arm64/bin/plumber"
 source = "rust"
-from = "target/std/aarch64/auxtools.elf"
+from = "target/std/aarch64/plumber.elf"
+mode = "0755"
+
+[[file]]
+path = "/arm64/bin/plumb"
+source = "rust"
+from = "target/std/aarch64/plumb.elf"
 mode = "0755"
 
 # Plan 11-05 (CLI-02): Harvey's bind replaced by the Rust one.
@@ -423,6 +431,9 @@ path = "/mnt"
 path = "/mnt/acme"
 
 [[dir]]
+path = "/mnt/plumb"
+
+[[dir]]
 path = "/mnt/wsys"
 
 [[dir]]
@@ -473,6 +484,28 @@ path = "/root"
 path = "/srv"
 
 [[dir]]
+path = "/sys"
+
+[[dir]]
+path = "/sys/lib"
+
+# Harvey's plumbing rules, verbatim: r9 keeps Harvey's paths for them.
+[[dir]]
+path = "/sys/lib/plumb"
+
+[[file]]
+path = "/sys/lib/plumb/basic"
+source = "workspace"
+from = "xtask/fixtures/root/sys/lib/plumb/basic"
+mode = "0644"
+
+[[file]]
+path = "/sys/lib/plumb/fileaddr"
+source = "workspace"
+from = "xtask/fixtures/root/sys/lib/plumb/fileaddr"
+mode = "0644"
+
+[[dir]]
 path = "/tmp"
 
 [[dir]]
@@ -495,4 +528,11 @@ mode = "0600"
 path = "/usr/glenda/lib/profile"
 source = "workspace"
 from = "xtask/fixtures/desktop/profile"
+mode = "0644"
+
+# The plumber's default rules ($home/lib/plumbing): editor=acme, include basic.
+[[file]]
+path = "/usr/glenda/lib/plumbing"
+source = "workspace"
+from = "xtask/fixtures/root/usr/glenda/lib/plumbing"
 mode = "0644"

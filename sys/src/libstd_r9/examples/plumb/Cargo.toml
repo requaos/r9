@@ -1,0 +1,19 @@
+[package]
+name = "plumb"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Harvey's plumb(1): send a message to the plumber"
+
+# Standalone workspace — never a member of the kernel workspace.  Host unit
+# tests run here; the r9 ELF64 binary builds via
+# `cargo xtask std --arch <arch> --program plumb`.
+[workspace]
+
+[dependencies]
+r9-plumb = { path = "../r9-plumb" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0

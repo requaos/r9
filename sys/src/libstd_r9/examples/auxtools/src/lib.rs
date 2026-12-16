@@ -20,7 +20,6 @@ pub mod mswordstrings;
 pub mod newns;
 pub mod ninep;
 pub mod olefs;
-pub mod plumber;
 pub mod portmap;
 pub mod searchfs;
 pub mod secstore;
@@ -55,7 +54,6 @@ pub const TOOLS: &[&str] = &[
     "mswordstrings",
     "newns",
     "olefs",
-    "plumber",
     "portmap",
     "print",
     "rdwr",
@@ -111,6 +109,5 @@ mod tests {
         assert_eq!(canonical("tcp9902"), None);
         assert_eq!(canonical("hauthsrv"), None);
         assert!(TOOLS.contains(&"secstore"));
-        assert_eq!(canonical("plumber"), Some("plumber"));
     }
 }

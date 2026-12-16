@@ -189,6 +189,14 @@ pub struct AcmeFs {
     pub exit_requested: bool,
     /// Wakes the server when an event is queued.
     pub event_waker: Option<Box<dyn Fn() + Send>>,
+    /// The plumber's `send` (`plumbsendfd`), when acme found a plumber.
+    pub plumbsend: Option<crate::plumbing::PlumbSend>,
+    /// Messages from the plumber's `edit` port, for the GUI to show.
+    pub pending_plumb: VecDeque<r9_plumb::Plumbmsg>,
+    /// acme's working directory (`wdir`), the plumb messages' fallback.
+    pub wdir: String,
+    /// `nuntitled`: windows `plumbshow` named `Untitled-n`.
+    pub nuntitled: usize,
     next_id: WinId,
 }
 
@@ -204,6 +212,10 @@ impl AcmeFs {
             pending_runs: VecDeque::new(),
             exit_requested: false,
             event_waker: None,
+            plumbsend: None,
+            pending_plumb: VecDeque::new(),
+            wdir: String::from("/"),
+            nuntitled: 0,
             next_id: 1,
         }
     }
@@ -310,6 +322,8 @@ impl AcmeFs {
         let rest = words.next().unwrap_or("").trim();
         match verb {
             "Del" | "Delete" | "del" | "delete" => {
+                let path = self.docs.get(&id).map(|doc| doc.path.clone()).unwrap_or_default();
+                self.plumb_notify("close", &path);
                 self.close_window(id);
                 true
             }
@@ -375,6 +389,7 @@ impl AcmeFs {
         doc.dirty = false;
         let path = doc.path.clone();
         self.log.push_str(&format!("{id} put {path}\n"));
+        self.plumb_notify("put", &path);
     }
 
     fn get_window(&mut self, id: WinId) {

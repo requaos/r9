@@ -5,6 +5,7 @@
 use crate::addr::RuneRange;
 use crate::fs::AcmeFs;
 use crate::layout::{TextId, WinId};
+use crate::plumbing::PlumbLook;
 use crate::text::event_text;
 
 /// Harvey's `exectab` names: flag 1 of an `x` event.
@@ -195,6 +196,13 @@ impl AcmeFs {
                 self.emit_event(win, 'M', c, e.q0, e.q1, flag & !2, event_text(&token));
             }
             return Action::Delivered { win };
+        }
+        // Harvey: the whitespace-delimited word goes to the plumber first;
+        // acme looks it up itself only when the plumber is absent or refuses.
+        match self.plumb_look(t, q0, q1) {
+            PlumbLook::Sent(token) => return Action::Looked { token },
+            PlumbLook::Nothing => return Action::None,
+            PlumbLook::NoPlumber | PlumbLook::Refused => {}
         }
         let Some(e) = expanded else { return Action::None };
         let token = e.token(&runes);

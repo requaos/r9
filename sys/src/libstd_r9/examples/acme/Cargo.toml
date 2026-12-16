@@ -13,7 +13,12 @@ description = "Pure-Rust acme programmer's editor and /mnt/acme 9P2000 filesyste
 [dependencies]
 r9-9p = { path = "../r9-9p" }
 r9-draw = { path = "../../../lib/r9-draw" }
+r9-plumb = { path = "../r9-plumb" }
 r9-gpui = { path = "../../../lib/r9-gpui" }
+
+[dev-dependencies]
+# The plumber itself, for host tests of B3 through Harvey's rules.
+plumber = { path = "../plumber" }
 
 [profile.dev]
 panic = "abort"
