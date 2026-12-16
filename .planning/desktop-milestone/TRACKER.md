@@ -85,3 +85,8 @@ Pre-existing (not milestone): kernel wstat missing (K3), fork offset sharing (K4
 | WP | Status | Ref |
 |---|---|---|
 | H1 userland vs Harvey C review | QUEUED — run after milestone closure work; checklist of 230 staged programs, 170 with a Harvey/9front counterpart to review (batch by crate, file servers/namespace tools first); findings become separate fix WPs | USERLAND-HARVEY-REVIEW.md |
+
+## Draw wire-format deviations (found 2026-12-16)
+- `b` alloc: r9-draw/r9term/test packets used a padded layout (chan@14, 12-byte clip) vs Plan 9/Harvey canonical (chan@10, 16-byte clip). Userspace fix in progress (no approval needed; kernel already accepts canonical).
+- PROPOSED (needs owner approval, port/src): drop the padded/49-byte `b` forms and layout guessing from port/src/devdraw.rs parse_alloc/packet_len once userspace is canonical.
+- PROPOSED (needs owner approval, wire break): `d` is 37-byte one-point in r9 vs 45-byte two-point in Plan 9; r9 repurposes `D` (Plan 9 debug toggle) as the 45-byte draw. Candidate for the H1 Harvey-conformance follow-up.
