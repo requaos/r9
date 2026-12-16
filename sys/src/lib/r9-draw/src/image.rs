@@ -208,8 +208,9 @@ impl Image {
         self.load_pixels(r, pixels, bpp)
     }
 
-    /// Upload a straight R,G,B,A byte raster covering `r`, packed into this
-    /// image's channel (so red stays red whatever the channel's byte order).
+    /// Upload an R,G,B,A byte raster covering `r`, packed into this image's
+    /// channel (so red stays red whatever the channel's byte order).  As in
+    /// Plan 9, alpha channels hold premultiplied colour: premultiply first.
     pub fn load_rgba(&mut self, r: Rectangle, rgba: &[u8]) -> io::Result<()> {
         let bpp = self.channel.bytes_per_pixel();
         if bpp == 0 {

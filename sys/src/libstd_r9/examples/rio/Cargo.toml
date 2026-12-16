@@ -17,6 +17,10 @@ r9-desktop-config = { path = "../../../lib/r9-desktop-config" }
 r9-draw = { path = "../../../lib/r9-draw" }
 r9-gpui = { path = "../../../lib/r9-gpui" }
 
+[dev-dependencies]
+# libmemdraw-semantics devdraw oracle for the premultiplied upload tests.
+r9term-draw = { path = "../../../../../tools/r9term/crates/r9term-draw" }
+
 [profile.dev]
 panic = "abort"
 opt-level = 1

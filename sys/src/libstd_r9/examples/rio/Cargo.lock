@@ -217,6 +217,10 @@ name = "r9-venus"
 version = "0.1.0"
 
 [[package]]
+name = "r9term-draw"
+version = "0.1.0"
+
+[[package]]
 name = "rio"
 version = "0.1.0"
 dependencies = [
@@ -225,6 +229,7 @@ dependencies = [
  "r9-desktop-config",
  "r9-draw",
  "r9-gpui",
+ "r9term-draw",
 ]
 
 [[package]]
