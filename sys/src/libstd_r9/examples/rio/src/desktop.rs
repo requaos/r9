@@ -2646,7 +2646,8 @@ impl Native {
         desktop: &WindowedDesktop,
         at: Point,
     ) -> io::Result<()> {
-        let mut target = DrawTarget { dev: device, display: &mut self.display, windows: &self.windows };
+        let gui = self.windows.iter().filter_map(|(&id, l)| Some((id, l.draw_img.as_ref()?))).collect();
+        let mut target = DrawTarget::new(device, &mut self.display, gui);
         presenter.present(&mut target, renderer, desktop, at)
     }
 
@@ -2830,7 +2831,7 @@ impl Native {
 }
 
 /// Server-side images backing the [`Surface`] on `/dev/draw`.
-struct DeviceSurface {
+pub struct DeviceSurface {
     retained: r9_draw::Image,
     layer: r9_draw::Image,
     cursor: Option<(Image, r9_draw::Image, r9_draw::Image)>,
@@ -2838,7 +2839,7 @@ struct DeviceSurface {
 }
 
 impl DeviceSurface {
-    fn new(display: &mut Display<FsDrawTransport>, screen: Rectangle) -> io::Result<Self> {
+    pub fn new<T: DrawTransport>(display: &mut Display<T>, screen: Rectangle) -> io::Result<Self> {
         Ok(Self {
             retained: display.alloc_image(screen, RGBA32, false, Color::BLACK)?,
             layer: display.alloc_image(screen, RGBA32, false, Color::TRANSPARENT)?,
@@ -2847,7 +2848,7 @@ impl DeviceSurface {
         })
     }
 
-    fn resize(&mut self, display: &mut Display<FsDrawTransport>, screen: Rectangle) -> io::Result<()> {
+    pub fn resize<T: DrawTransport>(&mut self, display: &mut Display<T>, screen: Rectangle) -> io::Result<()> {
         self.retained = display.alloc_image(screen, RGBA32, false, Color::BLACK)?;
         self.layer = display.alloc_image(screen, RGBA32, false, Color::TRANSPARENT)?;
         Ok(())
@@ -2855,35 +2856,57 @@ impl DeviceSurface {
 }
 
 /// The device [`Surface`] for one frame.
-struct DrawTarget<'a> {
+pub struct DrawTarget<'a, T: DrawTransport + 'static> {
     dev: &'a mut DeviceSurface,
-    display: &'a mut Display<FsDrawTransport>,
-    windows: &'a BTreeMap<WinId, LiveWindow>,
+    display: &'a mut Display<T>,
+    gui: BTreeMap<WinId, &'a r9_draw::Image>,
 }
 
-/// `rect` of `image` as straight R,G,B,A bytes for `load_rgba`, clipped to the image.
-fn wire_rgba(image: &Image, rect: Rectangle) -> Option<(Rectangle, Vec<u8>)> {
+impl<'a, T: DrawTransport + 'static> DrawTarget<'a, T> {
+    /// `gui` maps each window with a live named image to that image.
+    pub fn new(dev: &'a mut DeviceSurface, display: &'a mut Display<T>, gui: BTreeMap<WinId, &'a r9_draw::Image>) -> Self {
+        Self { dev, display, gui }
+    }
+}
+
+/// libmemdraw `MUL` (draw.c:21): `a·b/255` rounded.
+const fn mul(a: u8, b: u8) -> u8 {
+    let t = a as u32 * b as u32 + 128;
+    ((t + (t >> 8)) >> 8) as u8
+}
+
+/// The one straight → premultiplied conversion between rio's rasters and
+/// devdraw memory, which is premultiplied as in Plan 9 (libdraw `setalpha`).
+pub const fn premultiply(p: Px) -> [u8; 4] {
+    if p.a == 0xFF {
+        return [p.r, p.g, p.b, p.a];
+    }
+    [mul(p.r, p.a), mul(p.g, p.a), mul(p.b, p.a), p.a]
+}
+
+/// `rect` of `image` as premultiplied R,G,B,A bytes for `load_rgba`, clipped to the image.
+fn premultiplied_wire(image: &Image, rect: Rectangle) -> Option<(Rectangle, Vec<u8>)> {
     let r = rect.intersect(bounds(image))?;
     let iw = image.width as usize;
     let mut wire = Vec::with_capacity(area(r) as usize * 4);
     for y in r.min.y as usize..r.max.y as usize {
-        for p in &image.pixels[y * iw + r.min.x as usize..y * iw + r.max.x as usize] {
-            wire.extend_from_slice(&[p.r, p.g, p.b, p.a]);
+        for &p in &image.pixels[y * iw + r.min.x as usize..y * iw + r.max.x as usize] {
+            wire.extend_from_slice(&premultiply(p));
         }
     }
     Some((r, wire))
 }
 
-impl Surface for DrawTarget<'_> {
+impl<T: DrawTransport + 'static> Surface for DrawTarget<'_, T> {
     fn has_gui(&self, win: WinId) -> bool {
-        self.windows.get(&win).is_some_and(|l| l.draw_img.is_some())
+        self.gui.contains_key(&win)
     }
 
     fn upload(&mut self, src: &Image, rect: Rectangle, blend: bool) -> io::Result<()> {
-        let Some((r, wire)) = wire_rgba(src, rect) else { return Ok(()) };
+        let Some((r, wire)) = premultiplied_wire(src, rect) else { return Ok(()) };
         let DeviceSurface { retained, layer, .. } = &mut *self.dev;
         if blend {
-            // Straight-alpha layer, then SoverD onto the retained frame.
+            // Premultiplied layer, then SoverD onto the retained frame.
             layer.load_rgba(r, &wire)?;
             retained.draw(r, layer, None, r.min)
         } else {
@@ -2892,7 +2915,7 @@ impl Surface for DrawTarget<'_> {
     }
 
     fn gui(&mut self, win: WinId, rect: Rectangle, opacity: u8) -> io::Result<()> {
-        let Some(img) = self.windows.get(&win).and_then(|l| l.draw_img.as_ref()) else { return Ok(()) };
+        let Some(&img) = self.gui.get(&win) else { return Ok(()) };
         let Some(r) = rect.intersect(img.rect()) else { return Ok(()) };
         let DeviceSurface { retained, masks, .. } = &mut *self.dev;
         if opacity >= 100 {
@@ -2931,14 +2954,14 @@ impl Surface for DrawTarget<'_> {
         self.display.flush()
     }
 }
-fn alloc_cursor_images(
-    display: &mut Display<FsDrawTransport>,
+fn alloc_cursor_images<T: DrawTransport>(
+    display: &mut Display<T>,
     pointer: &Image,
 ) -> io::Result<(r9_draw::Image, r9_draw::Image)> {
     let rect = Rectangle::from_coords(0, 0, pointer.width as i32, pointer.height as i32);
     let mut img = display.alloc_image(rect, RGBA32, false, Color::TRANSPARENT)?;
     let mut mask = display.alloc_image(rect, RGBA32, false, Color::TRANSPARENT)?;
-    let img_wire: Vec<u8> = pointer.pixels.iter().flat_map(|p| [p.r, p.g, p.b, p.a]).collect();
+    let img_wire: Vec<u8> = pointer.pixels.iter().flat_map(|&p| premultiply(p)).collect();
     let mask_wire: Vec<u8> =
         pointer.pixels.iter().flat_map(|p| if p.a == 0 { [0; 4] } else { [255; 4] }).collect();
     img.load_rgba(rect, &img_wire)?;
