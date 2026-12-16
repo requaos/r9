@@ -3637,9 +3637,9 @@ from = \"target/std/x86_64/stale.aout\"
         assert!(err.contains("IMAGE-LEGACY-AUTH"), "{err}");
     }
 
-    /// Only the legacy x86_64 auth and cpu images opt into the ticket line.
+    /// Mesh-only: no shipped image opts into the ticket line.
     #[test]
-    fn only_the_legacy_images_opt_into_the_ticket_line() {
+    fn no_shipped_image_opts_into_the_ticket_line() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("manifests");
         let mut opted = Vec::new();
         for arch in ["amd64", "arm64"] {
@@ -3654,7 +3654,7 @@ from = \"target/std/x86_64/stale.aout\"
             }
         }
         opted.sort();
-        assert_eq!(opted, ["amd64/auth", "amd64/cpu"]);
+        assert!(opted.is_empty(), "{opted:?}");
     }
 
     /// The reference comparison reports an r9-built member and does not
@@ -4471,8 +4471,8 @@ tokens = ["@GUESTV4@", "@MASKV4@", "@GWV4@", "@ETHER@"]
     fn the_migrated_amd64_manifests_carry_no_harvey_sources() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("manifests/amd64");
         for name in [
-            "auth", "chain", "churn", "cpu", "largemem", "marker", "mempressure", "net",
-            "services", "smpstress", "substrate", "suite", "tier",
+            "chain", "churn", "cpu", "largemem", "marker", "mempressure", "net", "services",
+            "smpstress", "substrate", "suite", "tier",
         ] {
             let text = fs::read_to_string(root.join(format!("{name}.toml"))).unwrap();
             let manifest = parse_manifest(&text).unwrap();

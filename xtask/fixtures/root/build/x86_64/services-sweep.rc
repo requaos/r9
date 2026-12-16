@@ -5,10 +5,10 @@
 # ONLY through a real client interaction through it (mntgen serves a
 # walk-created directory, cs answers a scripted lookup via /net/cs, dns
 # resolves a baked entry, exportfs serves a guest-side mount, listen's
-# announce accepts a loopback connect, factotum answers a ctl probe,
-# keyfs exercises the write-back-on-create, authsrv accepts the
-# listener's per-connection exec) — a daemon that merely started is
-# NEVER an OK.  Venue-impossible probes take named SVC-SKIP lines with
+# announce accepts a loopback connect, factotum answers a ctl probe) —
+# a daemon that merely started is NEVER an OK.  Mesh-only (2026-12-16):
+# the keyfs and authsrv probes are retired with the Harvey ticket
+# service; the mesh identity checks live in boot-r9-auth-x64.  Venue-impossible probes take named SVC-SKIP lines with
 # the reason, never a weaker pass.
 #
 # ONE file, TWO venues: the k10t1 donor's k10t1.rc sources it after the
@@ -309,61 +309,6 @@ if($B/hfactotum -s factotum){
 }
 if not echo SVC-FAIL factotum
 
-# --- keyfs: the write-back-on-create over an absent test keyfile ------
-# hkeyfs -m /mnt/keys with an ABSENT keyfile: readnvram's amd64->"pc"
-# rows all target #S/nvram/9fat devices this venue does not have, and
-# THIS tree's getauthkey escalates the failed readnvram into an
-# INTERACTIVE Password prompt (getauthkey.c — readln opens /dev/cons
-# by path; measured: the no-input harness venue wedges there — the
-# zero-key+warning landing the plan projected lives one call lower,
-# inside readnvram itself).  The probe isolates the interaction the
-# namespace way: the READ-ONLY tier-1 sentinel bound over /dev/cons
-# for the keyfs run — readln's fresh opens read the same fixed first
-# line for the password AND its confirm (a chan's offset restarts at 0
-# per open; the prompt's own write to the 0555 file fails silently),
-# passtokey derives the throwaway machine key.  The bind stays for the
-# venue lifetime: nothing after this probe opens /dev/cons fresh (the
-# sweep's markers ride already-open fds; no unmount binary embedded).
-# The interaction: hmkdir's DMDIR create through the mounted fs
-# installs a probe user — keyfs's Create handler itself calls
-# writeusers() (the write-back-on-create), and the server child's
-# RFENVG means the keyfile it writes lands in the child's PRIVATE env
-# copy (measured: unobservable in the parent's /env) — so the honest
-# observable is the USER DIRECTORY standing through the mount after
-# the create.
-if(! $B/htest -e /env/svckeys){
-	if(bind /boot/sentinel.txt /dev/cons){
-		if($B/hkeyfs -m /mnt/keys /env/svckeys){
-			if($B/hmkdir /mnt/keys/probeuser){
-				kuout=`{$B/hls -ld /mnt/keys/probeuser}
-				if(~ $"kuout d*) echo SVC-OK keyfs
-				if not echo SVC-FAIL keyfs
-			}
-			if not echo SVC-FAIL keyfs
-		}
-		if not echo SVC-FAIL keyfs
-	}
-	if not echo SVC-FAIL keyfs
-}
-if not echo SVC-FAIL keyfs
-
-# --- authsrv: the listener topology's per-connection exec (D-08) ------
-# tcp9902 IS authsrv under its service name (the staged-copy trick) —
-# the SAME hlisten instance announced it with tcp9901.  D-08's shape:
-# starts and LISTENS — the connect-accept is the proof (hsvctcpecho
-# -c dials; an announced port accepts, an unannounced one refuses);
-# the p9sk1 handshake itself is Phase 18's, never duplicated here.
-if(~ $svclo up){
-	svc_waitport 10 9902
-	if(! ~ $svcportfound ''){
-		aout=`{$B/hsvctcpecho -c 'tcp!127.0.0.1!9902'}
-		echo SVC-AUTHOBS $"aout
-		if(~ $"aout connected*) echo SVC-OK authsrv
-		if not echo SVC-FAIL authsrv
-	}
-	if not echo SVC-FAIL authsrv
-}
-
 # the loopback-gated probes' shared named-SKIP arm (the flagged
 # assumption's honest landing: 9k devip loopback is proven on this
 # venue now, so this fires only if the bring-up regresses — the reason
@@ -372,7 +317,6 @@ if(! ~ $svclo up){
 	echo SVC-SKIP-WHY k10t1-no-loopback
 	echo SVC-SKIP dns
 	echo SVC-SKIP listen
-	echo SVC-SKIP authsrv
 }
 
 echo SVC-DONE
