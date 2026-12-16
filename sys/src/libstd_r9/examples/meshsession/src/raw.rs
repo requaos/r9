@@ -148,7 +148,11 @@ pub fn server_with<S, F, G>(
 where
     S: Read + Write + ?Sized,
     F: FactotumRpc,
-    G: FnOnce(&AuthenticatedClientIdentity, &crate::ninep::FactotumPeer, &str) -> Result<String, String>,
+    G: FnOnce(
+        &AuthenticatedClientIdentity,
+        &crate::ninep::FactotumPeer,
+        &str,
+    ) -> Result<String, String>,
 {
     let mut t = Blake3::new();
     let mut magic = [0u8; 8];
