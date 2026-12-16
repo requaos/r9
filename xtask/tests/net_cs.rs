@@ -41,7 +41,10 @@ fn the_donors_records_are_translated() {
 
 #[test]
 fn a_records_flags_are_ignored() {
-    assert_eq!(cs::translations(b"/net/il/clone 10.0.0.1!17008!fasttimeout"), vec![v4(10, 0, 0, 1, 17008)]);
+    assert_eq!(
+        cs::translations(b"/net/il/clone 10.0.0.1!17008!fasttimeout"),
+        vec![v4(10, 0, 0, 1, 17008)]
+    );
 }
 
 #[test]
@@ -68,7 +71,9 @@ fn the_literal_is_the_kernels_parseip() {
     assert_eq!(cs::literal("1.2.3.4"), Some(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))));
     assert_eq!(cs::literal("[::1]"), Some(IpAddr::V6(Ipv6Addr::LOCALHOST)));
     assert_eq!(cs::literal("::ffff:1.2.3.4"), Some(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))));
-    for refused in ["", "localhost", "1.2.3.4.5", "256.1.1.1", "1.16777216", "1.2.65536","1..2", "a.b"] {
+    for refused in
+        ["", "localhost", "1.2.3.4.5", "256.1.1.1", "1.16777216", "1.2.65536", "1..2", "a.b"]
+    {
         assert_eq!(cs::literal(refused), None, "{refused}");
     }
 }

@@ -96,7 +96,9 @@ pub(super) fn literal(host: &str) -> Option<IpAddr> {
         {
             return None;
         }
-        parts[n] = comp.bytes().fold(0u32, |v, b| v.saturating_mul(10).saturating_add(u32::from(b - b'0')));
+        parts[n] = comp
+            .bytes()
+            .fold(0u32, |v, b| v.saturating_mul(10).saturating_add(u32::from(b - b'0')));
         n += 1;
     }
     if n == 0 {
