@@ -329,10 +329,10 @@ impl DevDrawServer {
             return Err(DrawError::Truncated);
         }
         let id = u32::from_le_bytes(packet[1..5].try_into().expect("4"));
-        let chan = u32::from_le_bytes(packet[14..18].try_into().expect("4"));
-        let repl = packet[18] != 0;
-        let rect = rect_at(packet, 19)?;
-        let clipr = rect_at(packet, 35)?;
+        let chan = u32::from_le_bytes(packet[10..14].try_into().expect("4"));
+        let repl = packet[14] != 0;
+        let rect = rect_at(packet, 15)?;
+        let clipr = rect_at(packet, 31)?;
         let color = u32::from_le_bytes(packet[47..51].try_into().expect("4"));
         let (format, order) = PixelFormat::from_wire_chan(chan);
         // The side limits keep DrawImage::new's i32 area in range; the byte cap uses storage bpp.
@@ -561,14 +561,10 @@ mod tests {
         let mut p = vec![0u8; 51];
         p[0] = b'b';
         p[1..5].copy_from_slice(&id.to_le_bytes());
-        p[14..18].copy_from_slice(&chan.to_le_bytes());
-        p[19..23].copy_from_slice(&0i32.to_le_bytes());
-        p[23..27].copy_from_slice(&0i32.to_le_bytes());
-        p[27..31].copy_from_slice(&w.to_le_bytes());
-        p[31..35].copy_from_slice(&h.to_le_bytes());
-        p[35..39].copy_from_slice(&0i32.to_le_bytes());
-        p[39..43].copy_from_slice(&0i32.to_le_bytes());
-        p[43..47].copy_from_slice(&w.to_le_bytes());
+        p[10..14].copy_from_slice(&chan.to_le_bytes());
+        for (i, v) in [0, 0, w, h, 0, 0, w, h].iter().enumerate() {
+            p[15 + 4 * i..19 + 4 * i].copy_from_slice(&v.to_le_bytes());
+        }
         p[47..51].copy_from_slice(&color.to_le_bytes());
         server.apply(&p).unwrap();
     }
@@ -666,10 +662,8 @@ mod tests {
         let mut b = vec![0u8; 51];
         b[0] = b'b';
         b[1..5].copy_from_slice(&2u32.to_le_bytes());
-        b[19..23].copy_from_slice(&0i32.to_le_bytes());
-        b[23..27].copy_from_slice(&0i32.to_le_bytes());
-        b[27..31].copy_from_slice(&100_000i32.to_le_bytes()); // width > 16384
-        b[31..35].copy_from_slice(&100_000i32.to_le_bytes());
+        b[23..27].copy_from_slice(&100_000i32.to_le_bytes()); // width > 16384
+        b[27..31].copy_from_slice(&100_000i32.to_le_bytes());
         assert_eq!(server.apply(&b), Err(DrawError::BadRect));
     }
 

@@ -2,10 +2,7 @@
 //! `/dev/draw/new` + `ctl` parser.
 //!
 //! The layouts for `'b'`, `'c'`, `'d'`, `'D'`, `'f'`, `'o'`, `'O'`, `'v'`
-//! and `'y'` mirror `tools/r9term/crates/r9term-draw/src/devdraw_srv.rs`
-//! byte for byte.  In particular the server reads `'b'`'s channel at offset
-//! 14, `repl` at 18, the rectangle at 19 and the fill color at 47; the
-//! encoder deliberately reproduces those offsets.
+//! and `'y'` follow Plan 9 `draw(3)` byte for byte.
 
 use std::fmt;
 
@@ -225,10 +222,7 @@ pub fn encode_ctl(ctl: &DrawCtl) -> Result<[u8; CTL_LEN], WireError> {
     Ok(out)
 }
 
-/// Encode `'b'` (51 bytes) for the r9 draw server.
-///
-/// The server reads bytes 47..51 as both `clipr.max.y` and the fill color.
-/// This packet sends `color` there; use `'c'` to set an independent clip.
+/// Encode `'b'` (51 bytes): `id[4] screenid[4] refresh[1] chan[4] repl[1] R[16] clipR[16] color[4]`.
 pub fn encode_alloc(
     id: u32,
     screen_id: u32,
@@ -243,14 +237,10 @@ pub fn encode_alloc(
     out.extend_from_slice(&id.to_le_bytes());
     out.extend_from_slice(&screen_id.to_le_bytes());
     out.push(0); // refresh
-    // Pad to the server's channel offset at byte 14.
-    out.extend_from_slice(&[0; 4]);
     out.extend_from_slice(&channel.0.to_le_bytes());
     out.push(u8::from(replicated));
     push_rect(&mut out, rect);
-    out.extend_from_slice(&clipr.min.x.to_le_bytes());
-    out.extend_from_slice(&clipr.min.y.to_le_bytes());
-    out.extend_from_slice(&clipr.max.x.to_le_bytes());
+    push_rect(&mut out, clipr);
     out.extend_from_slice(&color.to_le_bytes());
     debug_assert_eq!(out.len(), 51);
     out
@@ -523,54 +513,63 @@ mod tests {
     use super::*;
     use crate::color::{GREY8, RGBA32};
 
+    // Golden bytes laid out as Harvey libdraw/alloc.c writes them.
+    fn harvey_alloc(
+        id: u32,
+        screen_id: u32,
+        chan: u32,
+        repl: bool,
+        r: [i32; 4],
+        clipr: [i32; 4],
+        val: u32,
+    ) -> Vec<u8> {
+        let mut a = vec![0u8; 51];
+        a[0] = b'b';
+        a[1..5].copy_from_slice(&id.to_le_bytes());
+        a[5..9].copy_from_slice(&screen_id.to_le_bytes());
+        a[9] = 0;
+        a[10..14].copy_from_slice(&chan.to_le_bytes());
+        a[14] = u8::from(repl);
+        for (i, v) in r.iter().chain(clipr.iter()).enumerate() {
+            a[15 + 4 * i..19 + 4 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        a[47..51].copy_from_slice(&val.to_le_bytes());
+        a
+    }
+
     #[test]
-    fn alloc_matches_the_server_offsets() {
+    fn alloc_matches_the_plan9_layout() {
         let p = encode_alloc(
             10,
-            0,
+            3,
             RGBA32,
             true,
-            Rectangle::from_coords(0, 0, 1, 1),
-            Rectangle::from_coords(-100, -100, 100, 100),
+            Rectangle::from_coords(1, 2, 30, 40),
+            Rectangle::from_coords(-100, -200, 300, 400),
             0xFF00_00FF,
         );
-        assert_eq!(p.len(), 51);
-        assert_eq!(p[0], b'b');
-        assert_eq!(u32::from_le_bytes(p[1..5].try_into().unwrap()), 10);
-        assert_eq!(&p[5..14], &[0u8; 9]);
-        assert_eq!(u32::from_le_bytes(p[14..18].try_into().unwrap()), 0x4444);
-        assert_eq!(p[18], 1);
-        assert_eq!(i32::from_le_bytes(p[19..23].try_into().unwrap()), 0);
-        assert_eq!(i32::from_le_bytes(p[31..35].try_into().unwrap()), 1);
-        assert_eq!(i32::from_le_bytes(p[35..39].try_into().unwrap()), -100);
-        assert_eq!(i32::from_le_bytes(p[43..47].try_into().unwrap()), 100);
+        assert_eq!(
+            p,
+            harvey_alloc(10, 3, 0x4444, true, [1, 2, 30, 40], [-100, -200, 300, 400], 0xFF00_00FF)
+        );
+        assert_eq!(u32::from_le_bytes(p[10..14].try_into().unwrap()), 0x4444);
+        assert_eq!(p[14], 1);
+        assert_eq!(i32::from_le_bytes(p[15..19].try_into().unwrap()), 1);
+        assert_eq!(i32::from_le_bytes(p[31..35].try_into().unwrap()), -100);
+        assert_eq!(i32::from_le_bytes(p[43..47].try_into().unwrap()), 400);
         assert_eq!(u32::from_le_bytes(p[47..51].try_into().unwrap()), 0xFF00_00FF);
 
-        // Byte-for-byte the same 51-byte fixture `devdraw_srv.rs` builds.
-        let mut expected = vec![0u8; 51];
-        expected[0] = b'b';
-        expected[1..5].copy_from_slice(&10u32.to_le_bytes());
-        expected[14..18].copy_from_slice(&0x4444u32.to_le_bytes());
-        expected[18] = 0;
-        expected[19..23].copy_from_slice(&0i32.to_le_bytes());
-        expected[23..27].copy_from_slice(&0i32.to_le_bytes());
-        expected[27..31].copy_from_slice(&4i32.to_le_bytes());
-        expected[31..35].copy_from_slice(&4i32.to_le_bytes());
-        expected[35..39].copy_from_slice(&0i32.to_le_bytes());
-        expected[39..43].copy_from_slice(&0i32.to_le_bytes());
-        expected[43..47].copy_from_slice(&4i32.to_le_bytes());
-        expected[47..51].copy_from_slice(&0x1122_3344u32.to_le_bytes());
         assert_eq!(
             encode_alloc(
-                10,
+                7,
                 0,
-                RGBA32,
+                GREY8,
                 false,
                 Rectangle::from_coords(0, 0, 4, 4),
                 Rectangle::from_coords(0, 0, 4, 4),
                 0x1122_3344,
             ),
-            expected
+            harvey_alloc(7, 0, GREY8.0, false, [0, 0, 4, 4], [0, 0, 4, 4], 0x1122_3344)
         );
     }
 
