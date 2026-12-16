@@ -1076,6 +1076,15 @@ pub fn remove_chan(c: &Chan) -> Result<()> {
     }
 }
 
+/// The wstat dispatch (sys_wstat/sys_fwstat, after validstat): DEV_MNT
+/// forwards Twstat to its server; every other device refuses loudly.
+pub fn wstat_chan(c: &Chan, stat: &[u8]) -> Result<()> {
+    match c.dev {
+        DEV_MNT => crate::devmnt::wstat(c, stat),
+        _ => Err("wstat: device does not implement wstat"),
+    }
+}
+
 /// Best-effort local ORCLOSE for `#s` and `#e` only. The strong count is a
 /// snapshot shared by descriptor copies and transient operations. Mounted
 /// opens carry ORCLOSE in Topen/Tcreate; the server acts on Tclunk.

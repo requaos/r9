@@ -134,6 +134,8 @@ const TSTAT: u8 = 124;
 const RSTAT: u8 = 125;
 const TREMOVE: u8 = 122;
 const RREMOVE: u8 = 123;
+const TWSTAT: u8 = 126;
+const RWSTAT: u8 = 127;
 
 const QID_ROOT: u64 = 100;
 const QID_ADIR: u64 = 101;
@@ -197,6 +199,8 @@ struct FakeServer {
     /// 20-14: EVERY Tremove the server accepted, as (fid, removed qid)
     /// — the remove pins read which fid carried the remove.
     removed: Rc<RefCell<Vec<(u32, u64)>>>,
+    /// Every inbound Twstat, as (fid, the whole raw T-message).
+    wstats: Rc<RefCell<Vec<(u32, Vec<u8>)>>>,
     /// The server's msize answer cap (rversion: min(offer, this)).
     server_msize: u32,
     /// Malformation knobs (T-05-13's rejection proofs):
@@ -239,6 +243,7 @@ impl FakeServer {
                 clunked: Rc::clone(&clunked),
                 writes: Rc::clone(&writes),
                 removed: Rc::new(RefCell::new(Vec::new())),
+                wstats: Rc::new(RefCell::new(Vec::new())),
                 server_msize: 8192,
                 inflate_msize: false,
                 size_boost: 0,
@@ -465,6 +470,28 @@ impl FakeServer {
                 }
                 self.removed.borrow_mut().push((fid, node));
                 self.finish(RREMOVE, tag, &[])
+            }
+            TWSTAT => {
+                // wstat(5): the fid stays live.  A rename onto an existing
+                // name is refused (ramfs's EEXIST shape).
+                let fid = c.u32();
+                let nstat = c.u16() as usize;
+                let stat = &msg[c.p..c.p + nstat];
+                self.wstats.borrow_mut().push((fid, msg.to_vec()));
+                let found = { self.fids.borrow().get(&fid).copied() };
+                let Some(node) = found else {
+                    return self.rerror(tag, b"fid not found");
+                };
+                let mut sc = Cur::new(stat);
+                sc.p = 41;
+                let name = sc.string();
+                let parent = t[&node].parent;
+                if t.iter()
+                    .any(|(q, n)| *q != node && n.parent == parent && n.name == name.as_slice())
+                {
+                    return self.rerror(tag, b"file already exists");
+                }
+                self.finish(RWSTAT, tag, &[])
             }
             TCLUNK => {
                 let fid = c.u32();
@@ -1818,4 +1845,95 @@ fn walk_through_a_mount_carries_the_servers_words_and_the_path() {
         .expect("refused")
         .to_string();
     assert_eq!(err, "'/dir/nowhere' devroot: name not found");
+}
+
+// ---------------------------------------------------------------------------
+// K3: the DEV_MNT wstat leg (devmnt::wstat via namec::wstat_chan)
+// ---------------------------------------------------------------------------
+
+/// A mounted fake with the clunk and Twstat logs exposed, bound at /dir.
+#[allow(clippy::type_complexity)]
+fn mounted_with_wstat_log() -> (
+    Chan,
+    Lock<Pgrp>,
+    Rc<RefCell<HashMap<u32, u64>>>,
+    Rc<RefCell<Vec<u32>>>,
+    Rc<RefCell<Vec<(u32, Vec<u8>)>>>,
+) {
+    let slash = fixture_slash();
+    let pg = Lock::new("pgrp-test", Pgrp::new());
+    let (fake, fids, clunked) = FakeServer::new();
+    let wstats = Rc::clone(&fake.wstats);
+    let (r, w) = fake.split();
+    let mnt = Mnt::negotiate(r, w, 0).expect("the version handshake negotiates");
+    let root = devmnt::attach(&Arc::new(mnt), b"").expect("attach the fake tree");
+    let tgt = namec::namec(b"/dir", &slash, &slash, &pg, NamecMode::MountTarget)
+        .expect("the mount target resolves");
+    let node = LockNode::new();
+    pg.lock(&node).bind(root, &tgt, pgrp::MREPL).expect("the mount inserts");
+    (slash, pg, fids, clunked, wstats)
+}
+
+fn leaf_renamed(name: &'static [u8]) -> Vec<u8> {
+    pack_stat(&Node { name, parent: QID_ADIR, typ: QTFILE, content: LEAF_CONTENT }, QID_LEAF)
+}
+
+/// A rename through a mount is one Twstat on the walked chan's OWN fid
+/// (wstat does not consume it), carrying `fid[4] nstat[2] stat[nstat]`;
+/// close_chan then Tclunks that fid exactly once.
+#[test]
+fn devmnt_wstat_sends_twstat_on_the_chans_own_fid() {
+    let (slash, pg, fids, clunked, wstats) = mounted_with_wstat_log();
+    let leaf = namec::namec(b"/dir/adir/leaf.txt", &slash, &slash, &pg, NamecMode::Open)
+        .expect("the crossed file resolves");
+    let leaf_fid = fid_for(&fids, QID_LEAF).expect("the walked fid lives server-side");
+    let stat = leaf_renamed(b"moved.txt");
+
+    namec::wstat_chan(&leaf, &stat).expect("the server accepts the Twstat");
+    let log = wstats.borrow().clone();
+    assert_eq!(log.len(), 1, "exactly one Twstat");
+    let (fid, raw) = &log[0];
+    assert_eq!(*fid, leaf_fid, "the Twstat rode the chan's own fid");
+    let tag = u16::from_le_bytes([raw[5], raw[6]]);
+    let mut body = Vec::new();
+    pu32(&mut body, leaf_fid);
+    pu16(&mut body, stat.len() as u16);
+    body.extend_from_slice(&stat);
+    assert_eq!(raw, &frame(TWSTAT, tag, &body), "the Twstat wire bytes");
+    assert!(fids.borrow().contains_key(&leaf_fid), "the fid survives the wstat");
+
+    namec::close_chan(&leaf);
+    drop(leaf);
+    assert_eq!(clunked.borrow().iter().filter(|f| **f == leaf_fid).count(), 1);
+    assert_eq!(fids.borrow().len(), 1, "only the mount table's attach fid remains");
+}
+
+/// A Twstat the server refuses (a rename onto an existing name) is the
+/// loud Rerror, and leaks no fid.
+#[test]
+fn devmnt_wstat_refused_is_loud_and_leaks_no_fid() {
+    let (slash, pg, fids, _clunked, wstats) = mounted_with_wstat_log();
+    let top = namec::namec(b"/dir/top.txt", &slash, &slash, &pg, NamecMode::Open)
+        .expect("the crossed file resolves");
+    let onto = Node { name: b"adir", parent: QID_ROOT, typ: QTFILE, content: b"" };
+    let stat = pack_stat(&onto, QID_TOP);
+    assert_eq!(namec::wstat_chan(&top, &stat), Err("devmnt: server error"));
+    assert_eq!(wstats.borrow().len(), 1, "the refusal came from the server");
+    let huge = vec![0u8; 8192];
+    assert_eq!(namec::wstat_chan(&top, &huge), Err("devmnt: wstat record exceeds msize"));
+    assert_eq!(wstats.borrow().len(), 1, "an over-msize record is never sent");
+    namec::close_chan(&top);
+    drop(top);
+    assert_eq!(fids.borrow().len(), 1, "only the mount table's attach fid remains");
+}
+
+/// A chan on a device without a wstat arm keeps the loud refusal.
+#[test]
+fn wstat_chan_refuses_a_non_mount_chan() {
+    let slash = fixture_slash();
+    assert_eq!(slash.dev, DEV_ROOT);
+    assert_eq!(
+        namec::wstat_chan(&slash, &leaf_renamed(b"x")),
+        Err("wstat: device does not implement wstat")
+    );
 }

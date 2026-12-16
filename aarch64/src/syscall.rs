@@ -1101,10 +1101,10 @@ fn remove_chan(c: &Chan) -> Result<u64, &'static str> {
     port::namec::remove_chan(c).map(|_| 0)
 }
 
-/// The device layer has no wstat implementation. Refuse a validated request
-/// rather than reporting a metadata change that never happened.
-fn wstat_chan(_c: &Chan, _stat: &[u8]) -> Result<u64, &'static str> {
-    Err("wstat: device does not implement wstat")
+/// Port's shared wstat dispatch: mounted servers get a Twstat, every other
+/// device refuses loudly rather than reporting a change that never happened.
+fn wstat_chan(c: &Chan, stat: &[u8]) -> Result<u64, &'static str> {
+    port::namec::wstat_chan(c, stat).map(|_| 0)
 }
 
 /// REMOVE(25): walk without opening and dispatch to the device. The channel
