@@ -51,7 +51,7 @@ Programs: 230 unique; 158 with a Harvey counterpart (TODO), 72 r9-only (N/A). St
 | beacon | beacon |  | — (r9-only) | N/A |
 | bigblock | bigblock |  | — (r9-only) | N/A |
 | bind | bind |  | sys/src/cmd/bind.c | TODO |
-| boot | boot |  | sys/src/cmd/disk/9660/boot.c | TODO |
+| boot | boot |  | sys/src/9k/boot (corrected by H1a) | TODO |
 | cat | cat | hcat | sys/src/cmd/cat.c | TODO |
 | clitest | clitest |  | — (r9-only) | N/A |
 | coreutils | awk | hawk | sys/src/cmd/awk | TODO |
