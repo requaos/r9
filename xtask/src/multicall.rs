@@ -49,6 +49,7 @@ const SINGLE: &[&str] = &[
     "cat",
     "cpusrv",
     "echo",
+    "exportfs",
     "factotum",
     "ls",
     "markerinit",

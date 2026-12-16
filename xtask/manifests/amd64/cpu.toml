@@ -177,6 +177,23 @@ replaces = "amd64/bin/echo"
 mode = "0755"
 
 # Plan 06-01 (USER-05): r9's Rust factotum replaces Harvey's C binary.
+# exportfs(4) for local and in-channel use only (srv -e, srvfs, cpusrv's
+# /mnt/term): no network or auth role; network exports are the kernel's
+# 9P2000.aead responder.
+[[file]]
+path = "/amd64/bin/exportfs"
+source = "rust"
+from = "target/std/x86_64/exportfs.elf"
+replaces = "amd64/bin/exportfs"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/hexportfs"
+source = "rust"
+from = "target/std/x86_64/exportfs.elf"
+replaces = "amd64/bin/exportfs"
+mode = "0755"
+
 [[file]]
 path = "/amd64/bin/hfactotum"
 source = "rust"
