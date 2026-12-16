@@ -2,7 +2,9 @@
 //!
 //! The grammar, quoting, `$name` expansion and includes live in
 //! [`init::newns`]; this module only translates its callbacks into the
-//! backend the CLI records or applies.
+//! backend the CLI records or applies.  [`main`] is `auth/newns` itself.
+
+#![allow(unexpected_cfgs)]
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -87,11 +89,239 @@ impl Namespace {
         Ok(Self { text: fs::read_to_string(path)?, path: path.display().to_string() })
     }
 
-    /// Apply the operations to a backend.
-    pub fn apply(&self, backend: &mut dyn Backend) -> Result<(), String> {
+    /// Apply the operations to a backend; a line that fails is skipped and
+    /// named in the report.
+    pub fn apply(&self, backend: &mut dyn Backend) -> Result<shared::Report, String> {
         let mut ops = Ops { backend, text: Some(self.text.clone()) };
-        shared::add(&mut ops, &self.path)
+        shared::add(&mut ops, Some(&self.path))
     }
+}
+
+/// `newns [-ad] [-n namespace] [cmd [args...]]`, as `ARGBEGIN` reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Invocation {
+    /// `-a`: `addns` over the name space that is, not `newns`.
+    pub add: bool,
+    /// `-d`: the donor's `newnsdebug`: each line and each failure on stderr.
+    pub debug: bool,
+    pub file: String,
+    /// The command, `/bin/rc -i` when none is given.
+    pub argv: Vec<String>,
+}
+
+pub const USAGE: &str = "usage: newns [-ad] [-n namespace] [cmd [args...]]";
+
+/// The options up to the first operand, then the command.
+pub fn parse(args: &[String]) -> Result<Invocation, String> {
+    let mut invocation =
+        Invocation { add: false, debug: false, file: "/lib/namespace".into(), argv: Vec::new() };
+    let mut at = 0;
+    while at < args.len() {
+        let arg = &args[at];
+        if arg == "--" {
+            at += 1;
+            break;
+        }
+        let Some(letters) = arg.strip_prefix('-').filter(|letters| !letters.is_empty()) else {
+            break;
+        };
+        at += 1;
+        for (index, letter) in letters.char_indices() {
+            match letter {
+                'a' => invocation.add = true,
+                'd' => invocation.debug = true,
+                'n' => {
+                    let rest = &letters[index + 1..];
+                    invocation.file = if rest.is_empty() {
+                        let value = args.get(at).ok_or_else(|| USAGE.to_string())?;
+                        at += 1;
+                        value.clone()
+                    } else {
+                        rest.to_string()
+                    };
+                    break;
+                }
+                _ => return Err(USAGE.into()),
+            }
+        }
+    }
+    invocation.argv = args[at..].to_vec();
+    if invocation.argv.is_empty() {
+        invocation.argv = vec!["/bin/rc".into(), "-i".into()];
+    }
+    Ok(invocation)
+}
+
+/// The donor's `rooted`: a name exec takes as it is, with no `/bin` tried.
+pub fn rooted(name: &str) -> bool {
+    name.starts_with('/') || name.starts_with("./") || name.starts_with("../")
+}
+
+/// `newnsdebug`'s trace: each operation on stderr before it is made.
+pub struct Traced<'a, O: shared::NamespaceOps> {
+    pub inner: &'a mut O,
+    pub debug: bool,
+}
+
+impl<O: shared::NamespaceOps> Traced<'_, O> {
+    fn trace(&self, line: std::fmt::Arguments<'_>) {
+        if self.debug {
+            eprintln!("{line}");
+        }
+    }
+}
+
+fn flag_letters(flags: shared::NsFlags) -> String {
+    let mut out = String::new();
+    for (set, letter) in
+        [(flags.after, 'a'), (flags.before, 'b'), (flags.create, 'c'), (flags.cache, 'C')]
+    {
+        if set {
+            if out.is_empty() {
+                out.push('-');
+            }
+            out.push(letter);
+        }
+    }
+    if !out.is_empty() {
+        out.push(' ');
+    }
+    out
+}
+
+impl<O: shared::NamespaceOps> shared::NamespaceOps for Traced<'_, O> {
+    fn new_namespace(&mut self) -> Result<(), String> {
+        self.inner.new_namespace()
+    }
+
+    fn clear_namespace(&mut self) -> Result<(), String> {
+        self.trace(format_args!("clear"));
+        self.inner.clear_namespace()
+    }
+
+    fn bind(&mut self, source: &str, target: &str, flags: shared::NsFlags) -> Result<(), String> {
+        self.trace(format_args!("bind {}{source} {target}", flag_letters(flags)));
+        self.inner.bind(source, target, flags)
+    }
+
+    fn mount(
+        &mut self,
+        source: &str,
+        target: &str,
+        aname: &str,
+        flags: shared::NsFlags,
+    ) -> Result<(), String> {
+        self.trace(format_args!("mount {}{source} {target} {aname}", flag_letters(flags)));
+        self.inner.mount(source, target, aname, flags)
+    }
+
+    fn unmount(&mut self, source: Option<&str>, target: &str) -> Result<(), String> {
+        self.trace(format_args!(
+            "unmount {}{target}",
+            source.map(|s| format!("{s} ")).unwrap_or_default()
+        ));
+        self.inner.unmount(source, target)
+    }
+
+    fn chdir(&mut self, path: &str) -> Result<(), String> {
+        self.trace(format_args!("cd {path}"));
+        self.inner.chdir(path)
+    }
+
+    fn cwd(&mut self) -> Option<String> {
+        self.inner.cwd()
+    }
+
+    fn import(
+        &mut self,
+        system: &str,
+        tree: &str,
+        target: &str,
+        flags: shared::NsFlags,
+    ) -> Result<(), String> {
+        self.trace(format_args!("import {}{system} {tree} {target}", flag_letters(flags)));
+        self.inner.import(system, tree, target, flags)
+    }
+
+    fn read_file(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        self.inner.read_file(path)
+    }
+
+    fn env(&mut self, name: &str) -> Option<String> {
+        self.inner.env(name)
+    }
+
+    fn set_env(&mut self, name: &str, value: &str) -> Result<(), String> {
+        self.inner.set_env(name, value)
+    }
+}
+
+/// `newns` or `addns` over `ops` for `user`, as the invocation asks; the
+/// report's lines go to stderr under `-d`, as the donor's do.
+pub fn build<O: shared::NamespaceOps>(
+    ops: &mut O,
+    invocation: &Invocation,
+    user: &str,
+) -> Result<shared::Report, String> {
+    let mut traced = Traced { inner: ops, debug: invocation.debug };
+    let report = if invocation.add {
+        shared::add(&mut traced, Some(&invocation.file))?
+    } else {
+        shared::load(&mut traced, user, Some(&invocation.file))?
+    };
+    if invocation.debug {
+        for line in &report.errors {
+            eprintln!("newns: {line}");
+        }
+    }
+    Ok(report)
+}
+
+/// The donor's `main`: `rfork(RFNAMEG)`, newns or addns for `getuser()`,
+/// then exec the command, with `/bin/` tried for a name that is not rooted.
+#[cfg(target_os = "r9")]
+pub fn main(args: &[String]) -> i32 {
+    use std::os::r9::process::CommandExt;
+    use std::os::r9::{Rfork, rfork_self};
+    use std::process::Command;
+
+    let invocation = match parse(args) {
+        Ok(invocation) => invocation,
+        Err(usage) => {
+            eprintln!("{usage}");
+            return 2;
+        }
+    };
+    if let Err(error) = rfork_self(Rfork::RFNAMEG) {
+        eprintln!("newns: rfork: {error}");
+        return 1;
+    }
+    let user = fs::read("/dev/user")
+        .map(|bytes| String::from_utf8_lossy(&bytes).trim_end().to_string())
+        .unwrap_or_else(|_| "none".into());
+    let mut live = shared::LiveNamespace;
+    if let Err(error) = build(&mut live, &invocation, &user) {
+        eprintln!("newns: {error}");
+    }
+    let (program, rest) = invocation.argv.split_first().expect("parse gives a command");
+    let error = Command::new(program).args(rest).exec();
+    if !rooted(program) {
+        let error = Command::new(format!("/bin/{program}")).args(rest).exec();
+        eprintln!("newns: exec: {program}: {error}");
+        return 1;
+    }
+    eprintln!("newns: exec: {program}: {error}");
+    1
+}
+
+#[cfg(not(target_os = "r9"))]
+pub fn main(args: &[String]) -> i32 {
+    if let Err(usage) = parse(args) {
+        eprintln!("{usage}");
+        return 2;
+    }
+    eprintln!("newns: a new name space is an r9 target's");
+    1
 }
 
 struct Ops<'a> {
@@ -288,6 +518,92 @@ clear
         let mut backend = RecordingBackend::default();
         ns.apply(&mut backend).unwrap();
         assert_eq!(backend.operations, vec![String::from("bind /a b /c d")]);
+    }
+
+    fn strings(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| part.to_string()).collect()
+    }
+
+    #[test]
+    fn options_stop_at_the_command_and_rc_is_the_default() {
+        let invocation = parse(&strings(&["-n", "/tmp/ns", "rc", "-c", "date"])).unwrap();
+        assert_eq!(invocation.file, "/tmp/ns");
+        assert_eq!(invocation.argv, strings(&["rc", "-c", "date"]));
+        assert!(!invocation.add && !invocation.debug);
+
+        let invocation = parse(&strings(&["-ad", "-n/lib/x"])).unwrap();
+        assert!(invocation.add && invocation.debug);
+        assert_eq!(invocation.file, "/lib/x");
+        assert_eq!(invocation.argv, strings(&["/bin/rc", "-i"]));
+
+        assert_eq!(parse(&strings(&["-z"])).unwrap_err(), USAGE);
+        assert_eq!(parse(&strings(&["-n"])).unwrap_err(), USAGE);
+        assert!(rooted("/bin/rc") && rooted("./x") && rooted("../x") && !rooted("rc"));
+    }
+
+    struct Live {
+        log: Vec<String>,
+        file: String,
+    }
+
+    impl shared::NamespaceOps for Live {
+        fn new_namespace(&mut self) -> Result<(), String> {
+            self.log.push("rfork".into());
+            Ok(())
+        }
+        fn clear_namespace(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn bind(&mut self, source: &str, target: &str, _: shared::NsFlags) -> Result<(), String> {
+            self.log.push(format!("bind {source} {target}"));
+            if target == "/net" { Err("no device".into()) } else { Ok(()) }
+        }
+        fn mount(&mut self, _: &str, _: &str, _: &str, _: shared::NsFlags) -> Result<(), String> {
+            Ok(())
+        }
+        fn unmount(&mut self, _: Option<&str>, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn chdir(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn import(&mut self, _: &str, _: &str, _: &str, _: shared::NsFlags) -> Result<(), String> {
+            Ok(())
+        }
+        fn read_file(&mut self, _: &str) -> Result<Vec<u8>, String> {
+            Ok(self.file.clone().into_bytes())
+        }
+        fn env(&mut self, _: &str) -> Option<String> {
+            None
+        }
+        fn set_env(&mut self, name: &str, value: &str) -> Result<(), String> {
+            self.log.push(format!("{name}={value}"));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn build_makes_a_new_name_space_and_goes_past_a_failed_line() {
+        let mut live =
+            Live { log: Vec::new(), file: "bind '#l' /net\nbind /tmp/marker /n/m\n".into() };
+        let invocation = parse(&strings(&["-n", "/tmp/ns.test", "ls"])).unwrap();
+        let report = build(&mut live, &invocation, "ada").unwrap();
+        assert_eq!(
+            live.log,
+            strings(&[
+                "rfork",
+                "user=ada",
+                "home=/usr/ada",
+                "bind #l /net",
+                "bind /tmp/marker /n/m"
+            ])
+        );
+        assert_eq!(report.errors.len(), 1);
+
+        let mut added = Live { log: Vec::new(), file: "bind /a /b\n".into() };
+        let invocation = parse(&strings(&["-a", "-n", "/tmp/ns.test"])).unwrap();
+        build(&mut added, &invocation, "ada").unwrap();
+        assert_eq!(added.log, strings(&["bind /a /b"]));
     }
 
     #[test]

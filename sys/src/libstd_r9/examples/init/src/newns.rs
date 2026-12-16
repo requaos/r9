@@ -4,7 +4,9 @@
 //! `import`, and `.` for an include), options before operands, single
 //! quotes grouping and `$name` expanded outside them.  The donor is
 //! `sys/src/libauth/newns.c`; [`load`] is its `newns(user, file)` and
-//! [`add`] its `addns`.
+//! [`add`] its `addns`.  As there, a line that fails is skipped and the
+//! file goes on; its failure is kept in the [`Report`] for the caller to
+//! print, where the donor prints it only under `newnsdebug`.
 //!
 //! The operations are a trait — [`NamespaceOps`] — so parsing and order
 //! are pinned on the host; `LiveNamespace` is `std::os::r9`'s calls.
@@ -33,6 +35,8 @@ pub trait NamespaceOps {
     /// A new, empty namespace, keeping the environment (`RFCNAMEG`).
     fn clear_namespace(&mut self) -> Result<(), String>;
     fn bind(&mut self, source: &str, target: &str, flags: NsFlags) -> Result<(), String>;
+    /// The donor's `famount`: `fauth`, then the mount with the auth
+    /// descriptor it gave, or with none.
     fn mount(
         &mut self,
         source: &str,
@@ -42,6 +46,11 @@ pub trait NamespaceOps {
     ) -> Result<(), String>;
     fn unmount(&mut self, source: Option<&str>, target: &str) -> Result<(), String>;
     fn chdir(&mut self, path: &str) -> Result<(), String>;
+    /// The working directory, for the donor's "make sure we managed to cd
+    /// into the new name space".
+    fn cwd(&mut self) -> Option<String> {
+        None
+    }
     fn import(
         &mut self,
         system: &str,
@@ -60,44 +69,90 @@ pub trait NamespaceOps {
 const MAX_ARG: usize = 10 * 28;
 /// The donor's `ANAMELEN`.
 const MAX_NAME: usize = 28;
+/// The donor's `NARG`: a line of this many words or more is skipped.
+const NARG: usize = 15;
 /// Includes within includes; the donor has no limit and recurses.
 const MAX_DEPTH: usize = 32;
 
-/// `newns(user, file)`: a fresh namespace and environment with `user`
-/// and `home`, then `file`'s commands.
-pub fn load<O: NamespaceOps>(ops: &mut O, user: &str, file: &str) -> Result<(), String> {
+/// The lines that failed, each `file:line: what: why`, in file order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    pub errors: Vec<String>,
+}
+
+/// `newns(user, file)`: the file is opened first (a file that will not
+/// open changes nothing), then a fresh namespace and environment with
+/// `user` and `home`, then the file's commands.  `None` is
+/// `/lib/namespace`.  Without a rooted `cd` the old directory is entered
+/// again in the new name space, or `/`.
+pub fn load<O: NamespaceOps>(
+    ops: &mut O,
+    user: &str,
+    file: Option<&str>,
+) -> Result<Report, String> {
+    let file = file.unwrap_or("/lib/namespace");
+    let bytes = ops.read_file(file).map_err(|error| format!("can't open {file}: {error}"))?;
+    let dir = ops.cwd();
     ops.new_namespace()?;
-    ops.set_env("user", user)?;
-    ops.set_env("home", &format!("/usr/{user}"))?;
-    load_file(ops, file, 0)
-}
-
-/// `addns(user, file)`: `file`'s commands in the namespace that is.
-pub fn add<O: NamespaceOps>(ops: &mut O, file: &str) -> Result<(), String> {
-    load_file(ops, file, 0)
-}
-
-fn load_file<O: NamespaceOps>(ops: &mut O, path: &str, depth: usize) -> Result<(), String> {
-    if depth > MAX_DEPTH {
-        return Err(format!("{path}: includes nested more than {MAX_DEPTH} deep"));
+    let mut report = Report::default();
+    if let Err(error) = ops.set_env("user", user) {
+        report.errors.push(format!("setenv user: {error}"));
     }
-    let bytes = ops.read_file(path)?;
-    let text = String::from_utf8_lossy(&bytes);
+    if let Err(error) = ops.set_env("home", &format!("/usr/{user}")) {
+        report.errors.push(format!("setenv home: {error}"));
+    }
+    let cdroot = run_file(ops, file, &bytes, 0, &mut report);
+    if !cdroot && dir.is_none_or(|dir| ops.chdir(&dir).is_err()) {
+        let _ = ops.chdir("/");
+    }
+    Ok(report)
+}
+
+/// `addns(user, file)`: the file's commands in the namespace that is.  The
+/// donor has no default file for it.
+pub fn add<O: NamespaceOps>(ops: &mut O, file: Option<&str>) -> Result<Report, String> {
+    let Some(file) = file else {
+        return Err("no namespace file specified".into());
+    };
+    let bytes = ops.read_file(file).map_err(|error| format!("can't open {file}: {error}"))?;
+    let mut report = Report::default();
+    run_file(ops, file, &bytes, 0, &mut report);
+    Ok(report)
+}
+
+/// The donor's `nsfile`: every line, whatever the one before did; true
+/// when a line `cd`'d to a rooted directory.
+fn run_file<O: NamespaceOps>(
+    ops: &mut O,
+    path: &str,
+    bytes: &[u8],
+    depth: usize,
+    report: &mut Report,
+) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    let mut cdroot = false;
     for (number, line) in text.lines().enumerate() {
         let line = line.trim_start_matches([' ', '\t']);
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let raw = split_args(line).map_err(|error| format!("{path}:{}: {error}", number + 1))?;
-        let args = raw
-            .iter()
-            .map(|argument| expand(ops, argument))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| format!("{path}:{}: {error}", number + 1))?;
-        apply(ops, &args, depth)
-            .map_err(|error| format!("{path}:{}: {error}", number + 1))?;
+        let at = format!("{path}:{}", number + 1);
+        let args = split_args(line).and_then(|raw| {
+            raw.iter().map(|argument| expand(ops, argument)).collect::<Result<Vec<_>, _>>()
+        });
+        let args = match args {
+            Ok(args) => args,
+            Err(error) => {
+                report.errors.push(format!("{at}: {error}; line skipped"));
+                continue;
+            }
+        };
+        match apply(ops, &args, depth, report) {
+            Ok(rooted) => cdroot |= rooted,
+            Err(error) => report.errors.push(format!("{at}: {error}")),
+        }
     }
-    Ok(())
+    cdroot
 }
 
 /// A line into raw arguments: space, tab and carriage return separate,
@@ -138,6 +193,9 @@ fn split_args(line: &str) -> Result<Vec<String>, String> {
     }
     if in_token {
         arguments.push(current);
+    }
+    if arguments.len() >= NARG {
+        return Err(format!("more than {} words", NARG - 1));
     }
     Ok(arguments)
 }
@@ -180,9 +238,7 @@ fn expand<O: NamespaceOps>(ops: &mut O, argument: &str) -> Result<String, String
             rest = after;
             continue;
         }
-        let end = after
-            .find(['/', '.', '!', '\'', '$'])
-            .unwrap_or(after.len());
+        let end = after.find(['/', '.', '!', '\'', '$']).unwrap_or(after.len());
         let name = &after[..end];
         if !name.is_empty()
             && name.len() < MAX_NAME
@@ -223,27 +279,57 @@ fn command(args: &[String]) -> Option<(&str, NsFlags, &[String])> {
     Some((name, flags, &args[index..]))
 }
 
-fn apply<O: NamespaceOps>(ops: &mut O, args: &[String], depth: usize) -> Result<(), String> {
+/// The donor's `nsop`: one line, answering whether it was a rooted `cd`.
+/// A shape the donor does not know is skipped without a word, as there.
+fn apply<O: NamespaceOps>(
+    ops: &mut O,
+    args: &[String],
+    depth: usize,
+    report: &mut Report,
+) -> Result<bool, String> {
     let Some((name, flags, operands)) = command(args) else {
-        return Ok(());
+        return Ok(false);
     };
+    let what = |verb: &str, error: String| format!("{verb} {}: {error}", operands.join(" "));
     match (name, operands) {
         (".", [file]) => {
-            let _ = load_file(ops, file, depth + 1);
+            if depth >= MAX_DEPTH {
+                return Err(format!(". {file}: includes nested more than {MAX_DEPTH} deep"));
+            }
+            // An include that will not open is skipped silently, as the donor's.
+            if let Ok(bytes) = ops.read_file(file) {
+                return Ok(run_file(ops, file, &bytes, depth + 1, report));
+            }
         }
-        ("clear", []) => ops.clear_namespace()?,
-        ("bind", [source, target]) => ops.bind(source, target, flags)?,
-        ("mount", [source, target]) => ops.mount(source, target, "", flags)?,
-        ("mount", [source, target, aname]) => ops.mount(source, target, aname, flags)?,
-        ("unmount", [target]) => ops.unmount(None, target)?,
-        ("unmount", [source, target]) => ops.unmount(Some(source), target)?,
-        ("cd", [path]) => ops.chdir(path)?,
-        ("import", [system, tree]) => ops.import(system, tree, tree, flags)?,
-        ("import", [system, tree, target]) => ops.import(system, tree, target, flags)?,
-        // The donor silently skips a command whose shape it does not know.
+        ("clear", []) => ops.clear_namespace().map_err(|error| format!("clear: {error}"))?,
+        ("bind", [source, target]) => {
+            ops.bind(source, target, flags).map_err(|error| what("bind", error))?
+        }
+        ("mount", [source, target]) => {
+            ops.mount(source, target, "", flags).map_err(|error| what("mount", error))?
+        }
+        ("mount", [source, target, aname]) => {
+            ops.mount(source, target, aname, flags).map_err(|error| what("mount", error))?
+        }
+        ("unmount", [target]) => {
+            ops.unmount(None, target).map_err(|error| what("unmount", error))?
+        }
+        ("unmount", [source, target]) => {
+            ops.unmount(Some(source), target).map_err(|error| what("unmount", error))?
+        }
+        ("cd", [path]) => {
+            ops.chdir(path).map_err(|error| what("cd", error))?;
+            return Ok(path.starts_with('/'));
+        }
+        ("import", [system, tree]) => {
+            ops.import(system, tree, tree, flags).map_err(|error| what("import", error))?
+        }
+        ("import", [system, tree, target]) => {
+            ops.import(system, tree, target, flags).map_err(|error| what("import", error))?
+        }
         _ => {}
     }
-    Ok(())
+    Ok(false)
 }
 
 /// The live namespace: `std::os::r9`'s calls and `#e`'s files.
@@ -269,6 +355,9 @@ impl NamespaceOps for LiveNamespace {
             .map_err(|error| error.to_string())
     }
 
+    /// r9 has no `fauth(2)`, which is the donor's "authentication not
+    /// required" answer: the mount is made with no auth descriptor, and a
+    /// server that wants one refuses the attach in its own words.
     fn mount(
         &mut self,
         source: &str,
@@ -299,6 +388,10 @@ impl NamespaceOps for LiveNamespace {
         std::env::set_current_dir(path).map_err(|error| error.to_string())
     }
 
+    fn cwd(&mut self) -> Option<String> {
+        std::env::current_dir().ok().map(|dir| dir.display().to_string())
+    }
+
     fn import(
         &mut self,
         _system: &str,
@@ -306,7 +399,7 @@ impl NamespaceOps for LiveNamespace {
         _target: &str,
         _flags: NsFlags,
     ) -> Result<(), String> {
-        Err("import: no exportfs client in this namespace".into())
+        Err("no exportfs client in this namespace".into())
     }
 
     fn read_file(&mut self, path: &str) -> Result<Vec<u8>, String> {
@@ -346,13 +439,15 @@ fn mount_flags(flags: NsFlags) -> std::os::r9::MountFlags {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     #[derive(Default)]
     struct Mock {
         log: Vec<String>,
         files: HashMap<String, String>,
         env: HashMap<String, String>,
+        failing: HashSet<String>,
+        cwd: Option<String>,
     }
 
     impl Mock {
@@ -365,6 +460,19 @@ mod tests {
             mock.env.insert("cputype".into(), "amd64".into());
             mock.env.insert("objtype".into(), "amd64".into());
             mock
+        }
+
+        fn fails(mut self, target: &str) -> Mock {
+            self.failing.insert(target.into());
+            self
+        }
+
+        fn result(&self, target: &str) -> Result<(), String> {
+            if self.failing.contains(target) {
+                Err(format!("'{target}' does not exist"))
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -381,7 +489,7 @@ mod tests {
 
         fn bind(&mut self, source: &str, target: &str, flags: NsFlags) -> Result<(), String> {
             self.log.push(format!("bind {} {} {}", flag_word(flags), source, target));
-            Ok(())
+            self.result(target)
         }
 
         fn mount(
@@ -391,19 +499,22 @@ mod tests {
             aname: &str,
             flags: NsFlags,
         ) -> Result<(), String> {
-            self.log
-                .push(format!("mount {} {} {} {}", flag_word(flags), source, target, aname));
-            Ok(())
+            self.log.push(format!("mount {} {} {} {}", flag_word(flags), source, target, aname));
+            self.result(target)
         }
 
         fn unmount(&mut self, source: Option<&str>, target: &str) -> Result<(), String> {
             self.log.push(format!("unmount {} {}", source.unwrap_or("-"), target));
-            Ok(())
+            self.result(target)
         }
 
         fn chdir(&mut self, path: &str) -> Result<(), String> {
             self.log.push(format!("cd {path}"));
-            Ok(())
+            self.result(path)
+        }
+
+        fn cwd(&mut self) -> Option<String> {
+            self.cwd.clone()
         }
 
         fn import(
@@ -413,16 +524,15 @@ mod tests {
             target: &str,
             flags: NsFlags,
         ) -> Result<(), String> {
-            self.log
-                .push(format!("import {} {system} {tree} {target}", flag_word(flags)));
-            Ok(())
+            self.log.push(format!("import {} {system} {tree} {target}", flag_word(flags)));
+            self.result(target)
         }
 
         fn read_file(&mut self, path: &str) -> Result<Vec<u8>, String> {
             self.files
                 .get(path)
                 .map(|text| text.as_bytes().to_vec())
-                .ok_or_else(|| format!("can't open {path}"))
+                .ok_or_else(|| format!("'{path}' does not exist"))
         }
 
         fn env(&mut self, name: &str) -> Option<String> {
@@ -461,7 +571,8 @@ mod tests {
              cd /usr/$user\n\
              clear\n",
         )]);
-        load(&mut mock, "glenda", "/lib/namespace").unwrap();
+        let report = load(&mut mock, "glenda", None).unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
         assert_eq!(
             mock.log,
             vec![
@@ -479,23 +590,75 @@ mod tests {
     }
 
     #[test]
+    fn a_failing_line_is_reported_and_the_rest_still_runs() {
+        let mut mock = Mock::with(&[(
+            "/lib/namespace",
+            "bind '#l' /net\nmount /srv/none /n/none\nbind /boot /n/b\n",
+        )])
+        .fails("/net")
+        .fails("/n/none");
+        let report = load(&mut mock, "glenda", None).unwrap();
+        assert!(mock.log.contains(&"bind repl /boot /n/b".to_string()), "{:?}", mock.log);
+        assert_eq!(
+            report.errors,
+            vec![
+                "/lib/namespace:1: bind #l /net: '/net' does not exist",
+                "/lib/namespace:2: mount /srv/none /n/none: '/n/none' does not exist",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_namespace_file_that_will_not_open_changes_nothing() {
+        let mut mock = Mock::with(&[]);
+        let error = load(&mut mock, "glenda", Some("/lib/missing")).unwrap_err();
+        assert!(error.starts_with("can't open /lib/missing"), "{error}");
+        assert!(mock.log.is_empty(), "no rfork, no setenv: {:?}", mock.log);
+        assert_eq!(add(&mut mock, None).unwrap_err(), "no namespace file specified");
+    }
+
+    #[test]
+    fn without_a_rooted_cd_the_old_directory_is_entered_again() {
+        let mut mock = Mock::with(&[("/lib/namespace", "bind /a /b\n")]);
+        mock.cwd = Some("/usr/glenda".into());
+        load(&mut mock, "glenda", None).unwrap();
+        assert_eq!(mock.log.last().map(String::as_str), Some("cd /usr/glenda"));
+
+        let mut gone = Mock::with(&[("/lib/namespace", "bind /a /b\n")]).fails("/old");
+        gone.cwd = Some("/old".into());
+        load(&mut gone, "glenda", None).unwrap();
+        assert_eq!(gone.log[gone.log.len() - 2..], ["cd /old", "cd /"]);
+
+        let mut rooted = Mock::with(&[("/lib/namespace", "cd /tmp\nbind /a /b\n")]);
+        rooted.cwd = Some("/usr/glenda".into());
+        load(&mut rooted, "glenda", None).unwrap();
+        assert_eq!(rooted.log.last().map(String::as_str), Some("bind repl /a /b"));
+    }
+
+    #[test]
     fn an_include_is_read_where_it_stands() {
         let mut mock = Mock::with(&[
             ("/lib/namespace", "bind /a /b\n. /lib/extra\ncd /end\n"),
             ("/lib/extra", "bind -b /x /y\ncd /inner\n"),
         ]);
-        add(&mut mock, "/lib/namespace").unwrap();
-        assert_eq!(
-            mock.log,
-            vec!["bind repl /a /b", "bind before /x /y", "cd /inner", "cd /end"]
-        );
+        add(&mut mock, Some("/lib/namespace")).unwrap();
+        assert_eq!(mock.log, vec!["bind repl /a /b", "bind before /x /y", "cd /inner", "cd /end"]);
     }
 
     #[test]
     fn a_missing_include_is_skipped_like_the_donor() {
         let mut mock = Mock::with(&[("/lib/namespace", ". /lib/none\ncd /after\n")]);
-        add(&mut mock, "/lib/namespace").unwrap();
+        let report = add(&mut mock, Some("/lib/namespace")).unwrap();
         assert_eq!(mock.log, vec!["cd /after"]);
+        assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn an_include_loop_stops_and_is_reported() {
+        let mut mock = Mock::with(&[("/lib/namespace", ". /lib/namespace\n")]);
+        let report = add(&mut mock, Some("/lib/namespace")).unwrap();
+        assert_eq!(report.errors.len(), 1, "{report:?}");
+        assert!(report.errors[0].contains("nested"));
     }
 
     #[test]
@@ -506,7 +669,7 @@ mod tests {
              bind '/usr/$user' /literal\n\
              bind /x/$unknown/y /z\n",
         )]);
-        add(&mut mock, "/lib/namespace").unwrap();
+        add(&mut mock, Some("/lib/namespace")).unwrap();
         assert_eq!(
             mock.log,
             vec![
@@ -520,22 +683,20 @@ mod tests {
     #[test]
     fn a_doubled_quote_is_one_quote_and_flags_are_bundled() {
         let mut mock = Mock::with(&[("/lib/namespace", "bind -abcC '/a''b' /t\n")]);
-        add(&mut mock, "/lib/namespace").unwrap();
+        add(&mut mock, Some("/lib/namespace")).unwrap();
         assert_eq!(mock.log, vec!["bind after,before,create,cache /a'b /t"]);
     }
 
     #[test]
     fn import_mounts_at_the_tree_without_a_fourth_word() {
-        let mut mock = Mock::with(&[
-            ("/lib/namespace", "import tcp!x /n/remote\nimport -a tcp!y /tree /n/dest\n"),
-        ]);
-        add(&mut mock, "/lib/namespace").unwrap();
+        let mut mock = Mock::with(&[(
+            "/lib/namespace",
+            "import tcp!x /n/remote\nimport -a tcp!y /tree /n/dest\n",
+        )]);
+        add(&mut mock, Some("/lib/namespace")).unwrap();
         assert_eq!(
             mock.log,
-            vec![
-                "import repl tcp!x /n/remote /n/remote",
-                "import after tcp!y /tree /n/dest",
-            ]
+            vec!["import repl tcp!x /n/remote /n/remote", "import after tcp!y /tree /n/dest",]
         );
     }
 
@@ -545,8 +706,20 @@ mod tests {
             "/lib/namespace",
             "bind only-one\nmount -z /a /b\nbogus /a /b\nbind /a /b /c\ncd\n",
         )]);
-        add(&mut mock, "/lib/namespace").unwrap();
+        let report = add(&mut mock, Some("/lib/namespace")).unwrap();
         assert!(mock.log.is_empty(), "{:?}", mock.log);
+        assert!(report.errors.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn a_line_that_does_not_parse_is_skipped_and_the_next_runs() {
+        let words = vec!["w"; NARG].join(" ");
+        let text = format!("bind 'unterminated /a\n{words}\nbind /a /b\n");
+        let mut mock = Mock::with(&[("/lib/namespace", &text)]);
+        let report = add(&mut mock, Some("/lib/namespace")).unwrap();
+        assert_eq!(mock.log, vec!["bind repl /a /b"]);
+        assert_eq!(report.errors.len(), 2, "{report:?}");
+        assert!(report.errors[0].starts_with("/lib/namespace:1: unterminated quote"));
     }
 
     #[test]
@@ -575,15 +748,8 @@ mod tests {
              cd /usr/$user\n",
         )]);
         mock.env.insert("user".into(), "o'neil".into());
-        add(&mut mock, "/lib/namespace").unwrap();
-        assert_eq!(
-            mock.log,
-            vec![
-                "mount repl /srv/x /n/x ",
-                "bind repl ' /t",
-                "cd /usr/o'neil",
-            ]
-        );
+        add(&mut mock, Some("/lib/namespace")).unwrap();
+        assert_eq!(mock.log, vec!["mount repl /srv/x /n/x ", "bind repl ' /t", "cd /usr/o'neil",]);
         let quoted_near_limit = format!("'{}'", "x".repeat(MAX_ARG - 1));
         assert_eq!(expand(&mut mock, &quoted_near_limit).unwrap().len(), MAX_ARG - 1);
     }
