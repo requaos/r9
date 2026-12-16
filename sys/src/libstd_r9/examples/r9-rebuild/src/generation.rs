@@ -1428,7 +1428,7 @@ impl GenerationRoot {
             return Err(GenerationError::UnknownGeneration(format!("gen-{default_gen:04}")));
         }
         let ini = synthesize_plan9_ini(&entries, default_gen, max_generations);
-        rewrite_file(&self.plan9_ini_path(), ini.as_bytes())
+        rewrite_boot_menu(&self.plan9_ini_path(), ini.as_bytes())
     }
 
     /// Removes all but the newest `retention` generations, always keeping the
@@ -1494,6 +1494,22 @@ pub fn rewrite_file(path: &Path, bytes: &[u8]) -> Result<(), GenerationError> {
     }
     file.write_all(bytes).map_err(io)?;
     file.sync_all().map_err(io)
+}
+
+/// The recovery copy of the previous boot menu, kept 8.3 for 9fat.
+pub fn boot_menu_backup_path(ini: &Path) -> PathBuf {
+    ini.with_file_name("plan9.old")
+}
+
+/// Rewrites the boot menu with the previous one saved whole to `plan9.old`
+/// first, so a crash mid-rewrite always leaves one complete menu on 9fat.
+pub fn rewrite_boot_menu(ini: &Path, bytes: &[u8]) -> Result<(), GenerationError> {
+    match fs::read(ini) {
+        Ok(old) if old == bytes => return Ok(()),
+        Ok(old) if !old.is_empty() => rewrite_file(&boot_menu_backup_path(ini), &old)?,
+        _ => {}
+    }
+    rewrite_file(ini, bytes)
 }
 
 /// A rename with Plan 9 wstat rules on every host: same directory, and the
@@ -1811,13 +1827,22 @@ mod plan9_write_tests {
     }
 
     #[test]
-    fn boot_menu_rewrite_leaves_no_temporary_sibling() {
+    fn boot_menu_rewrite_keeps_the_previous_menu_whole() {
         let gens = scratch("ini");
         let ini = gens.plan9_ini_path();
-        rewrite_file(&ini, b"[menu]\nmenuitem=gen0001 a long first menu\n").unwrap();
-        rewrite_file(&ini, b"[menu]\nmenuitem=gen0002\n").unwrap();
-        assert_eq!(fs::read(&ini).unwrap(), b"[menu]\nmenuitem=gen0002\n");
-        assert_eq!(fs::read_dir(ini.parent().unwrap()).unwrap().count(), 1);
+        let backup = boot_menu_backup_path(&ini);
+        let first: &[u8] = b"[menu]\nmenuitem=gen0001 a long first menu\n";
+        let second: &[u8] = b"[menu]\nmenuitem=gen0002\n";
+        rewrite_boot_menu(&ini, first).unwrap();
+        assert!(!backup.exists(), "no previous menu, no backup");
+        rewrite_boot_menu(&ini, second).unwrap();
+        assert_eq!(fs::read(&ini).unwrap(), second);
+        assert_eq!(fs::read(&backup).unwrap(), first);
+        rewrite_boot_menu(&ini, second).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), first, "an unchanged menu keeps the backup");
+        rewrite_boot_menu(&ini, first).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), second);
+        assert_eq!(fs::read_dir(ini.parent().unwrap()).unwrap().count(), 2);
         let _ = fs::remove_dir_all(gens.root());
     }
 }
