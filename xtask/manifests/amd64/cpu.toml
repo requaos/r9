@@ -17,6 +17,7 @@
 # build — the dedicated tools by their own ELF, the auth/net/fs/gui and
 # core suites by their multi-call binaries (the images' h-prefixed names
 # are aliases), and init/boot/paqfs/ramfs by their ports.
+# A tool no Rust binary ports is not staged at all (H20.4, xtask/src/multicall.rs).
 
 schema = 1
 arch = "amd64"
@@ -66,13 +67,6 @@ path = "/amd64"
 
 [[dir]]
 path = "/amd64/bin"
-
-[[file]]
-path = "/amd64/bin/authsrv"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/authsrv"
-mode = "0755"
 
 [[dir]]
 path = "/amd64/bin/aux"
@@ -127,38 +121,10 @@ replaces = "amd64/bin/echo"
 mode = "0755"
 
 [[file]]
-path = "/amd64/bin/haescbc"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/aescbc"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/has"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/as"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hauthsrv"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/authsrv"
-mode = "0755"
-
-[[file]]
 path = "/amd64/bin/hcat"
 source = "rust"
 from = "target/std/x86_64/cat.elf"
 replaces = "amd64/bin/cat"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hchangeuser"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/changeuser"
 mode = "0755"
 
 [[file]]
@@ -173,13 +139,6 @@ path = "/amd64/bin/hcsquery"
 source = "rust"
 from = "target/std/x86_64/nettools.elf"
 replaces = "amd64/bin/ndb/csquery"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hdebug"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/debug"
 mode = "0755"
 
 [[file]]
@@ -217,13 +176,6 @@ from = "target/std/x86_64/echo.elf"
 replaces = "amd64/bin/echo"
 mode = "0755"
 
-[[file]]
-path = "/amd64/bin/hexportfs"
-source = "rust"
-from = "target/std/x86_64/fstools.elf"
-replaces = "amd64/bin/exportfs"
-mode = "0755"
-
 # Plan 06-01 (USER-05): r9's Rust factotum replaces Harvey's C binary.
 [[file]]
 path = "/amd64/bin/hfactotum"
@@ -243,13 +195,6 @@ path = "/amd64/bin/hipquery"
 source = "rust"
 from = "target/std/x86_64/nettools.elf"
 replaces = "amd64/bin/ndb/ipquery"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hkeyfs"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/keyfs"
 mode = "0755"
 
 [[file]]
@@ -323,13 +268,6 @@ replaces = "amd64/bin/auth/secstored"
 mode = "0755"
 
 [[file]]
-path = "/amd64/bin/hsecuser"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/secuser"
-mode = "0755"
-
-[[file]]
 path = "/amd64/bin/hsed"
 source = "rust"
 from = "target/std/x86_64/coreutils.elf"
@@ -395,16 +333,9 @@ from = "target/std/x86_64/mount.elf"
 mode = "0755"
 
 [[file]]
-path = "/amd64/bin/plumb"
-source = "rust"
-from = "target/std/x86_64/guitools.elf"
-replaces = "amd64/bin/plumb"
-mode = "0755"
-
-[[file]]
 path = "/amd64/bin/plumber"
 source = "rust"
-from = "target/std/x86_64/guitools.elf"
+from = "target/std/x86_64/auxtools.elf"
 replaces = "amd64/bin/plumber"
 mode = "0755"
 
@@ -434,13 +365,6 @@ path = "/amd64/bin/rio"
 source = "rust"
 from = "target/std/x86_64/rio.elf"
 replaces = "amd64/bin/rio"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/syscall"
-source = "rust"
-from = "target/std/x86_64/coreutils.elf"
-replaces = "amd64/bin/syscall"
 mode = "0755"
 
 [[file]]
