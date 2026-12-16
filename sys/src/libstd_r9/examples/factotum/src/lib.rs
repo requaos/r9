@@ -16,6 +16,7 @@ pub mod env;
 pub mod fs;
 pub mod getkey;
 pub mod keyring;
+pub mod login;
 pub mod ndb;
 pub mod proto;
 pub mod rpc;
@@ -1476,7 +1477,7 @@ mod noise_ik_tests {
         ctx.env.files.insert("/v/alice".into(), vault_bytes(&user_vault_lines(1001), b"s3cret"));
         let mut cons = FakeCons::new(b"guess\ns3cret\n");
         unlock_prompt(&mut cons, "/v/alice", |pass| {
-            ctx.with(|c| crate::vault::unlock(c, "/v/alice", pass)).map(|_| ())
+            ctx.with(|c| crate::vault::unlock(c, "/v/alice", pass, None)).map(|_| ())
         })
         .unwrap();
         assert!(cons.out.contains("passphrase for /v/alice: <rawon>"), "{}", cons.out);

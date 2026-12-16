@@ -570,7 +570,10 @@ pub fn ctl_write<E: Env>(
             let mut attr = AttrList::parse(rest);
             let path = attr.find_val("vault").ok_or("unlock: no vault=")?.to_string();
             let result = match attr.find_val("!passphrase") {
-                Some(pass) => crate::vault::unlock(ctx, &path, pass.as_bytes()).map(|_| ()),
+                Some(pass) => {
+                    let user = attr.find_val("user").map(str::to_string);
+                    crate::vault::unlock(ctx, &path, pass.as_bytes(), user.as_deref()).map(|_| ())
+                }
                 None => Err("unlock: no !passphrase=".to_string()),
             };
             for a in attr.0.iter_mut() {

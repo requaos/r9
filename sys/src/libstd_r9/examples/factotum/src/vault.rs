@@ -28,8 +28,9 @@ use crate::attr::AttrList;
 use crate::env::Env;
 use crate::keyring::{zeroize_bytes, zeroize_string};
 use crate::proto::ProtoKind;
-use crate::proto::noise_ik::{find_key, hex32, load_crl, unhex};
+use crate::proto::noise_ik::{find_key, hex32, is_user_cert, load_crl, load_users, unhex};
 use crate::rpc::{CoreCtx, ctl_write};
+use crypto::userdir::interactive_name;
 
 /// The vault magic.
 pub const MAGIC: &[u8; 8] = b"R9VAULT\n";
@@ -223,11 +224,21 @@ pub fn open(passphrase: &[u8], raw: &[u8]) -> Result<Plaintext, VaultError> {
     Ok(plain)
 }
 
+/// One checked `mesh_id` line.
+struct CheckedId {
+    cert: MeshCert,
+    dom: String,
+    ca_pub: [u8; 32],
+    kid: Option<u16>,
+    crl_stale: bool,
+}
+
 fn check_mesh_id<E: Env>(
     ctx: &mut CoreCtx<'_, E>,
     key: &AttrList,
     vault_ca: &[AttrList],
-) -> Result<(), String> {
+    tolerate_stale_crl: bool,
+) -> Result<CheckedId, String> {
     let dom = key.find_val("dom").ok_or("vault: mesh_id without dom")?;
     let mut seed = hex32(key.find_val("!priv")).ok_or("vault: mesh_id without a valid !priv")?;
     let public = X25519.pubkey_from_secret(&seed);
@@ -240,22 +251,26 @@ fn check_mesh_id<E: Env>(
     if cert.static_x25519_pub != public {
         return Err("vault: mesh_id cert does not bind its !priv".to_string());
     }
+    let field = |a: &AttrList, n: &str| a.find_val(n).map(str::to_string);
     let ca = vault_ca
         .iter()
         .find(|a| a.find_val("dom") == Some(dom))
-        .map(|a| (a.find_val("pub").map(str::to_string), a.find_val("epoch").map(str::to_string)))
+        .map(|a| (field(a, "pub"), field(a, "epoch"), field(a, "kid")))
         .or_else(|| {
-            find_key(ctx, ProtoKind::MeshCa, dom, "").map(|k| {
-                (
-                    k.attr.find_val("pub").map(str::to_string),
-                    k.attr.find_val("epoch").map(str::to_string),
-                )
-            })
+            find_key(ctx, ProtoKind::MeshCa, dom, "")
+                .map(|k| (field(&k.attr, "pub"), field(&k.attr, "epoch"), field(&k.attr, "kid")))
         })
         .ok_or_else(|| format!("vault: no mesh_ca for dom {}", quote(dom)))?;
     let ca_pub = hex32(ca.0.as_deref()).ok_or("vault: mesh_ca has no valid pub")?;
     let epoch = ca.1.and_then(|e| e.parse::<u16>().ok()).unwrap_or(0);
-    let crl = load_crl(ctx, dom, &ca_pub)?;
+    let kid = ca.2.and_then(|k| k.parse::<u16>().ok());
+    // Owner Q5: a CRL that cannot be read still allows a local console
+    // login; noise_ik keeps refusing mesh dials and serving until it is back.
+    let (crl, crl_stale) = match load_crl(ctx, dom, &ca_pub) {
+        Ok(crl) => (crl, false),
+        Err(_) if tolerate_stale_crl => (Default::default(), true),
+        Err(e) => return Err(e),
+    };
     cert.verify(
         &DalekEd25519,
         &crl,
@@ -265,19 +280,63 @@ fn check_mesh_id<E: Env>(
         epoch,
         Some(&public),
     )
-    .map_err(|e| format!("vault: mesh_id cert refused: {e:?}"))
+    .map_err(|e| format!("vault: mesh_id cert refused: {e:?}"))?;
+    Ok(CheckedId { cert, dom: dom.to_string(), ca_pub, kid, crl_stale })
 }
 
-/// The ctl `unlock vault=<path> !passphrase=<p>` verb and `factotum -v`:
-/// open the vault, check every line is a mesh `key` line and every
-/// `mesh_id` is a CA-certified key that its `!priv` matches (against the
-/// vault's or the ring's `mesh_ca`, and the CRL), then load the lines.
-/// Returns the number of keys loaded.
+/// What [`unlock`] loaded.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UnlockReport {
+    /// Keys loaded.
+    pub keys: usize,
+    /// The login principal's uid (login mode only).
+    pub uid: Option<u32>,
+    /// The CRL could not be read; the login was allowed (owner Q5).
+    pub crl_stale: bool,
+}
+
+/// The login-mode refusals' stable prefixes (`factotum::login` maps them).
+pub const E_NOT_USER: &str = "not a user certificate";
+/// See [`E_NOT_USER`].
+pub const E_NO_ENTRY: &str = "has no directory entry";
+/// See [`E_NOT_USER`].
+pub const E_OTHER_NAME: &str = "is another name in the directory";
+
+fn check_login<E: Env>(
+    ctx: &mut CoreCtx<'_, E>,
+    user: &str,
+    ids: &[CheckedId],
+) -> Result<u32, String> {
+    let Some(id) = ids.iter().find(|id| is_user_cert(&id.cert)) else {
+        return Err(format!("unlock: {}: {E_NOT_USER}", quote(user)));
+    };
+    let uid = id.cert.principal_uid();
+    let dir = load_users(ctx, &id.dom, id.kid, &id.ca_pub).map_err(|e| format!("unlock: {e}"))?;
+    match interactive_name(dir.as_ref(), uid) {
+        None => Err(format!("unlock: {}: uid {uid} {E_NO_ENTRY}", quote(user))),
+        Some(name) if name != user => {
+            Err(format!("unlock: {}: uid {uid} {E_OTHER_NAME}", quote(user)))
+        }
+        Some(_) => Ok(uid),
+    }
+}
+
+/// The ctl `unlock vault=<path> [user=<name>] !passphrase=<p>` verb and
+/// `factotum -v`: open the vault, check every line is a mesh `key` line and
+/// every `mesh_id` is a CA-certified key that its `!priv` matches (against
+/// the vault's or the ring's `mesh_ca`, and the CRL), then load the lines.
+///
+/// With `login_user` (interactive login) it also requires a user
+/// certificate whose directory entry is exactly that name (owner Q1), lets
+/// an unreadable CRL through as `crl_stale` (owner Q5), and tags the loaded
+/// `mesh_id` with `user=<name>` (and `crl=stale`).  Nothing loads unless
+/// every check passes.
 pub fn unlock<E: Env>(
     ctx: &mut CoreCtx<'_, E>,
     path: &str,
     passphrase: &[u8],
-) -> Result<usize, String> {
+    login_user: Option<&str>,
+) -> Result<UnlockReport, String> {
     let raw = ctx.env.read_file(path)?;
     let plain = open(passphrase, &raw).map_err(|e| e.to_string())?;
     let text = std::str::from_utf8(plain.bytes()).map_err(|_| "vault: plaintext is not text")?;
@@ -297,10 +356,14 @@ pub fn unlock<E: Env>(
         .filter(|(p, _)| *p == Some(ProtoKind::MeshCa))
         .map(|(_, a)| a.clone())
         .collect();
+    let mut ids = Vec::new();
     let mut result = Ok(());
     for (proto, attr) in &parsed {
-        if *proto == Some(ProtoKind::MeshId) {
-            result = result.and_then(|()| check_mesh_id(ctx, attr, &cas));
+        if *proto == Some(ProtoKind::MeshId) && result.is_ok() {
+            match check_mesh_id(ctx, attr, &cas, login_user.is_some()) {
+                Ok(id) => ids.push(id),
+                Err(e) => result = Err(e),
+            }
         }
     }
     for (_, attr) in &mut parsed {
@@ -309,10 +372,35 @@ pub fn unlock<E: Env>(
         }
     }
     result?;
+    let uid = match login_user {
+        Some(user) => Some(check_login(ctx, user, &ids)?),
+        None => None,
+    };
     for line in &lines {
         ctl_write(ctx, line, false)?;
     }
-    Ok(lines.len())
+    let crl_stale = ids.iter().any(|id| id.crl_stale);
+    if let Some(user) = login_user {
+        for id in ids.iter().filter(|id| is_user_cert(&id.cert)) {
+            let cert_hex: String = id.cert.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+            let found: Vec<_> = ctx
+                .ring
+                .keys()
+                .iter()
+                .filter(|k| {
+                    k.proto == ProtoKind::MeshId && k.attr.find_val("cert") == Some(&cert_hex)
+                })
+                .map(|k| k.id)
+                .collect();
+            for kid in found {
+                ctx.ring.set_attr(kid, "user", user);
+                if id.crl_stale {
+                    ctx.ring.set_attr(kid, "crl", "stale");
+                }
+            }
+        }
+    }
+    Ok(UnlockReport { keys: lines.len(), uid, crl_stale })
 }
 
 #[cfg(test)]
