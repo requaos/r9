@@ -29,7 +29,7 @@
 //! user certificate, and a user missing from the directory.
 
 use crypto::cert::{
-    CertFlags, DalekEd25519, MeshCert, RoaringCrl, RoaringSet, SignedCrlHeader, hash_auth_domain,
+    CertFlags, DalekEd25519, MeshCert, RoaringCrl, hash_auth_domain,
 };
 use crypto::userdir::{
     ANON_UID, NODE_UID, UserDirectory, interactive_name, principal_name, verify_signed,
@@ -66,6 +66,8 @@ pub struct NoiseState {
     client: bool,
     step: u8,
     need_user: bool,
+    /// `login=console`: a local console login's loopback (owner Q5).
+    console: bool,
     msg1: Vec<u8>,
     msg2: Vec<u8>,
     done: Vec<u8>,
@@ -94,6 +96,7 @@ impl core::fmt::Debug for NoiseState {
             .field("client", &self.client)
             .field("step", &self.step)
             .field("need_user", &self.need_user)
+            .field("console", &self.console)
             .finish_non_exhaustive()
     }
 }
@@ -172,6 +175,43 @@ fn sole_mesh_id_dom<E: Env>(ctx: &CoreCtx<'_, E>) -> Option<String> {
     doms.all(|dom| dom == first).then(|| first.to_string())
 }
 
+/// Owner Q5 at `start`: with a signed CRL configured for `dom`, a dial or a
+/// serve needs a fresh one (a console login's loopback excepted), and the
+/// `mesh_id` it will use must not be revoked or expired at the published
+/// epoch.
+fn dial_check<E: Env>(
+    ctx: &mut CoreCtx<'_, E>,
+    dom: &str,
+    console: bool,
+    own: &Key,
+    client: bool,
+) -> Result<(), String> {
+    let refused = if client { "mesh dials refused" } else { "mesh serving refused" };
+    let Some(ca) = find_key(ctx, ProtoKind::MeshCa, dom, "") else {
+        return Ok(());
+    };
+    let Some(ca_pub) = hex32(ca.attr.find_val("pub")) else {
+        return Ok(());
+    };
+    let view = match crate::crlview::load(ctx, dom, &ca_pub) {
+        Ok(view) => view,
+        // The server half reports an unreadable CRL when Message 1 arrives.
+        Err(_) if console => return Ok(()),
+        Err(e) => return Err(format!("{e}; {refused}")),
+    };
+    if !console {
+        view.require_fresh().map_err(|e| format!("{e}; {refused}"))?;
+    }
+    let Some(cert) = own.attr.find_val("cert").and_then(unhex) else {
+        return Ok(());
+    };
+    let Ok(cert) = MeshCert::from_bytes(&cert) else {
+        return Ok(());
+    };
+    crypto::crl::recheck(&cert, &view.crl, view.epoch(u16_attr(&ca, "epoch")))
+        .map_err(|e| format!("own certificate refused: {e:?}"))
+}
+
 /// Start a `noise_ik` client or server.
 pub fn init<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>) -> RpcOutcome {
     let attr = fss.attr.clone();
@@ -191,10 +231,20 @@ pub fn init<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>) -> RpcOutcome {
         }
     };
 
+    let console = match attr.find_val("login") {
+        None => false,
+        Some("console") => true,
+        Some(other) => {
+            return fss.fail(ctx, &format!("noise_ik: login={} is not console", quote(other)));
+        }
+    };
     let role_name = if client { "role=client" } else { "role=server" };
     let Some(id) = find_key(ctx, ProtoKind::MeshId, &dom, role_name) else {
         return fss.fail(ctx, &format!("noise_ik: no mesh_id key for dom {dom} ({role_name})"));
     };
+    if let Err(e) = dial_check(ctx, &dom, console, &id, client) {
+        return fss.fail(ctx, &format!("noise_ik: {e}"));
+    }
     let Some(mut local_static) = hex32(id.privattr.find_val("!priv")) else {
         return fss.fail(ctx, "noise_ik: mesh_id has no valid !priv");
     };
@@ -248,6 +298,7 @@ pub fn init<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>) -> RpcOutcome {
             client: true,
             step: 0,
             need_user: false,
+            console,
             msg1: msg1.to_vec(),
             msg2: Vec::new(),
             done: Vec::new(),
@@ -269,6 +320,7 @@ pub fn init<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>) -> RpcOutcome {
         client: false,
         step: 0,
         need_user,
+        console,
         msg1: Vec::new(),
         msg2: Vec::new(),
         done: Vec::new(),
@@ -372,17 +424,27 @@ pub fn write<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, data: &[u8]) -
     let Some(ca_pub) = hex32(ca.attr.find_val("pub")) else {
         return fss.fail(ctx, "noise_ik: mesh_ca has no valid pub");
     };
-    let epoch = u16_attr(&ca, "epoch");
     if !auth.has_cert() {
         return fss.fail(ctx, "noise_ik: peer presented no certificate");
     }
-    let crl = match load_crl(ctx, &dom, &ca_pub) {
-        Ok(crl) => crl,
+    let console = state.console;
+    let view = match crate::crlview::load(ctx, &dom, &ca_pub) {
+        Ok(view) => view,
+        // A console login with an unreadable CRL, like a terminal's (Q5).
+        Err(_) if console => crate::crlview::CrlView::default(),
         Err(e) => return fss.fail(ctx, &format!("noise_ik: {e}")),
     };
+    // Owner Q5: a stale CRL refuses mesh serving, except the loopback of a
+    // local console login (the server's own `login=console`).
+    if let Err(e) = view.require_fresh()
+        && !state.console
+    {
+        return fss.fail(ctx, &format!("noise_ik: {e}; mesh serving refused"));
+    }
+    let epoch = view.epoch(u16_attr(&ca, "epoch"));
     if let Err(e) = auth.cert.verify(
         &DalekEd25519,
-        &crl,
+        &view.crl,
         &hash_auth_domain(&dom),
         &ca_pub,
         CertFlags::NODE,
@@ -533,64 +595,11 @@ fn cap_token<E: Env>(env: &mut E, principal: u32, serial: u32, epoch: u16) -> [u
     token
 }
 
+/// The revocations alone (the beacon's view; freshness is not its call).
 pub(crate) fn load_crl<E: Env>(
     ctx: &mut CoreCtx<'_, E>,
     dom: &str,
     ca_pub: &[u8; 32],
 ) -> Result<RoaringCrl, String> {
-    let Some(key) = find_key(ctx, ProtoKind::MeshCrl, dom, "") else {
-        return Ok(RoaringCrl::default());
-    };
-    if let Some(path) = key.attr.find_val("path") {
-        let raw = ctx.env.read_file(path).map_err(|e| format!("CRL read failed ({path}): {e}"))?;
-        let domain = hash_auth_domain(dom);
-        let (header, serials, uids) = SignedCrlHeader::decode_and_verify(
-            &DalekEd25519,
-            &raw,
-            &domain,
-            0,
-            |_| Some(*ca_pub),
-        )
-        .map_err(|e| format!("CRL header verification failed ({path}): {e:?}"))?;
-        let serials = RoaringSet::from_bytes(serials)
-            .map_err(|e| format!("CRL serial bitmap malformed ({path}): {e:?}"))?;
-        let uids = RoaringSet::from_bytes(uids)
-            .map_err(|e| format!("CRL uid bitmap malformed ({path}): {e:?}"))?;
-        return Ok(RoaringCrl {
-            serials,
-            uids,
-            min_valid_epoch: header.min_valid_epoch(),
-        });
-    }
-    let parse_csv_u32 = |raw: Option<&str>, field: &str| -> Result<Vec<u32>, String> {
-        let Some(s) = raw else {
-            return Ok(Vec::new());
-        };
-        let mut out = Vec::new();
-        for part in s.split(',') {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let val = trimmed
-                .parse::<u32>()
-                .map_err(|_| format!("invalid u32 in mesh_crl {field}={s}"))?;
-            out.push(val);
-        }
-        Ok(out)
-    };
-    let serials = parse_csv_u32(key.attr.find_val("serials"), "serials")?;
-    let uids = parse_csv_u32(key.attr.find_val("uids"), "uids")?;
-    let min_valid_epoch = match key.attr.find_val("floor") {
-        Some(v) => v
-            .trim()
-            .parse::<u16>()
-            .map_err(|_| format!("invalid u16 floor in mesh_crl floor={v}"))?,
-        None => 0,
-    };
-    Ok(RoaringCrl {
-        serials: RoaringSet::from_values(serials),
-        uids: RoaringSet::from_values(uids),
-        min_valid_epoch,
-    })
+    crate::crlview::load(ctx, dom, ca_pub).map(|v| v.crl)
 }

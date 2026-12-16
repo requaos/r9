@@ -30,6 +30,16 @@ pub trait Env {
         0
     }
 
+    /// Seconds since 1970, for the CRL date sanity check.
+    fn now_unix(&self) -> u64 {
+        u64::from(self.now_secs())
+    }
+
+    /// A file's mtime in seconds since 1970 (`None`: unknown).
+    fn file_mtime(&mut self, _path: &str) -> Option<u64> {
+        None
+    }
+
     /// Read a CRL or certificate file (`/n/dom/<dom>/revoked.roar` on r9).
     /// The pure core defaults to refusing; the thin r9 shell reads the path.
     fn read_file(&mut self, _path: &str) -> Result<Vec<u8>, String> {

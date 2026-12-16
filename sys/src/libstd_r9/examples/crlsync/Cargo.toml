@@ -1,0 +1,21 @@
+[package]
+name = "crlsync"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "auth/crlsync: keep /n/dom/<dom>/revoked.roar in step with the domain authority"
+
+# Standalone workspace — never a member of the kernel workspace. Host tests
+# run via `cargo xtask test-user`; the r9 ELF64 builds with
+# `cargo xtask std --program crlsync`.
+[workspace]
+
+[dependencies]
+crypto = { path = "../../../../../crypto" }
+factotum = { path = "../factotum" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"

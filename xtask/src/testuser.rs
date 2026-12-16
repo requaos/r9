@@ -47,6 +47,7 @@ pub const USER_CORES: &[&str] = &[
     "cpusrv",
     "roadssrv",
     "r9-rebuild",
+    "crlsync",
 ];
 
 /// Track M's Rust crates, each in the `tools/r9term/` workspace.
@@ -69,6 +70,7 @@ pub const USER_SHELLS: &[&str] = &[
     "cpusrv",
     "roadssrv",
     "r9-rebuild",
+    "crlsync",
 ];
 
 /// What one core's unit tests may take by the test harness's own clock,
@@ -406,7 +408,8 @@ mod tests {
                 "meshsession",
                 "cpusrv",
                 "roadssrv",
-                "r9-rebuild"
+                "r9-rebuild",
+                "crlsync"
             ][..]
         );
         assert_eq!(
@@ -422,7 +425,8 @@ mod tests {
                 "enroll",
                 "cpusrv",
                 "roadssrv",
-                "r9-rebuild"
+                "r9-rebuild",
+                "crlsync"
             ][..]
         );
         assert_eq!(

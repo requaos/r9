@@ -218,6 +218,15 @@ mod r9_shell {
             std::fs::write(path, data).map_err(|e| format!("{path}: {e}"))
         }
 
+        fn now_unix(&self) -> u64 {
+            SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+        }
+
+        fn file_mtime(&mut self, path: &str) -> Option<u64> {
+            let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+            modified.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
+        }
+
         fn debug_log(&mut self, line: &str) {
             eprintln!("{line}");
         }
@@ -368,7 +377,29 @@ mod r9_shell {
             .env("user", user)
             .env("home", &home)
             .current_dir(if Path::new(&home).is_dir() { home.as_str() } else { "/" });
-        match rc.status() {
+        // The shell runs in its own note group (std's spawn takes RFNOTEG);
+        // the login-session supervisor ends it if the user's certificate is
+        // revoked or expires (login step 9).
+        let mut child = match rc.spawn() {
+            Ok(child) => child,
+            Err(e) => return fatal(&format!("rc: {e}")),
+        };
+        let pid = child.id();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watch = {
+            let (done, user) = (std::sync::Arc::clone(&done), user.clone());
+            std::thread::spawn(move || {
+                let stop = || done.load(std::sync::atomic::Ordering::SeqCst);
+                let mut io = FileFactotum::new("/n");
+                if let Err(e) = factotum::supervise::supervise_login(&mut io, &user, pid, stop, "login") {
+                    eprintln!("login: not supervising {}: {e}", quote(&user));
+                }
+            })
+        };
+        let status = child.wait();
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = watch.join();
+        match status {
             Ok(s) if s.success() => ExitCode::SUCCESS,
             Ok(_) => ExitCode::FAILURE,
             Err(e) => fatal(&format!("rc: {e}")),

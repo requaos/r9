@@ -31,7 +31,13 @@ struct TestEnv {
     rng: u32,
     files: Files,
     caphashes: Vec<[u8; 20]>,
+    /// The wall clock and every file's mtime (seconds since 1970).
+    now: u64,
+    mtime: u64,
 }
+
+const NOW: u64 = 1_800_000_000;
+const DAY: u64 = crypto::crl::EPOCH_SECS;
 
 impl Env for TestEnv {
     fn fill_random(&mut self, dst: &mut [u8]) {
@@ -56,6 +62,12 @@ impl Env for TestEnv {
     fn read_file(&mut self, path: &str) -> Result<Vec<u8>, String> {
         self.files.0.get(path).cloned().ok_or_else(|| format!("{path}: file does not exist"))
     }
+    fn now_unix(&self) -> u64 {
+        self.now
+    }
+    fn file_mtime(&mut self, path: &str) -> Option<u64> {
+        self.files.0.contains_key(path).then_some(self.mtime)
+    }
 }
 
 /// A factotum served in-process, seen through [`FactotumIo`].
@@ -67,7 +79,13 @@ struct Local {
 
 impl Local {
     fn new(owner: &'static str, files: Files) -> Local {
-        let env = TestEnv { rng: 0x5eed_1234, files, caphashes: Vec::new() };
+        let env = TestEnv {
+            rng: 0x5eed_1234,
+            files,
+            caphashes: Vec::new(),
+            now: NOW,
+            mtime: NOW - 3600,
+        };
         Local {
             fs: FactotumFs::new(FactotumConfig::new(owner), env),
             sysuser: owner,
@@ -145,10 +163,27 @@ fn login_keys() -> String {
     )
 }
 
+/// The epoch the test CRLs publish (the certificates are valid 1..=100).
+const EPOCH: u16 = 5;
+
 fn crl(serials: &[u32]) -> Vec<u8> {
+    crl_at(2, EPOCH, serials)
+}
+
+fn crl_at(seq: u64, epoch: u16, serials: &[u32]) -> Vec<u8> {
     let s = RoaringSet::from_values(serials.iter().copied()).to_bytes();
     let u = RoaringSet::new().to_bytes();
-    let h = SignedCrlHeader::sign(&DalekEd25519, &CA, 1, 2, 0, &hash_auth_domain(DOM), &s, &u);
+    let h = SignedCrlHeader::sign_at_epoch(
+        &DalekEd25519,
+        &CA,
+        1,
+        seq,
+        0,
+        epoch,
+        &hash_auth_domain(DOM),
+        &s,
+        &u,
+    );
     let mut out = h.to_bytes().to_vec();
     out.extend_from_slice(&s);
     out.extend_from_slice(&u);
@@ -234,8 +269,29 @@ fn unlisted_user_node_cert_and_revoked_cert_are_refused() {
     assert_eq!(host.hostowner, None, "no refusal sets the hostowner");
 }
 
+/// Add a server identity and a peer for it, then try to serve and to dial:
+/// the two replies to `start`.
+fn serve_and_dial(io: &mut Local) -> (String, String) {
+    io.ctl_write(&format!(
+        "key proto=mesh_id role=server dom={DOM} !priv={} cert={}",
+        hex(&NODE),
+        cert(NODE, 2, 0, CertFlags::NODE)
+    ))
+    .unwrap();
+    let node = hex(&node_id_from_pubkey(&X25519.pubkey_from_secret(&NODE)));
+    let rs = hex(&X25519.pubkey_from_secret(&NODE));
+    io.ctl_write(&format!("key proto=mesh_peer dom={DOM} node={node} rs={rs}")).unwrap();
+    let s = io.rpc_open().unwrap();
+    let serve = io.rpc(s, format!("start proto=noise_ik role=server dom={DOM}").as_bytes());
+    let c = io.rpc_open().unwrap();
+    let dial = io.rpc(c, format!("start proto=noise_ik role=client dom={DOM} node={node}").as_bytes());
+    let text = |r: Result<Vec<u8>, String>| String::from_utf8_lossy(&r.unwrap()).into_owned();
+    (text(serve), text(dial))
+}
+
 #[test]
 fn a_stale_crl_warns_but_allows_local_login_and_mesh_service_stays_refused() {
+    // Unreadable.
     let mut f = files(&[("alice", 1001, USER)], &[]);
     f.0.remove("/adm/mesh/revoked.roar");
     let mut io = terminal(f);
@@ -244,24 +300,86 @@ fn a_stale_crl_warns_but_allows_local_login_and_mesh_service_stays_refused() {
     assert!(ok.crl_stale);
     assert_eq!(host.hostowner.as_deref(), Some("alice"));
     assert!(io.ctl_read().unwrap().contains("crl=stale"));
-    // The same factotum refuses to serve a mesh handshake without its CRL.
-    io.ctl_write(&format!("key proto=mesh_id role=server dom={DOM} !priv={}", hex(&NODE))).unwrap();
-    let s = io.rpc_open().unwrap();
-    assert_eq!(
-        io.rpc(s, format!("start proto=noise_ik role=server dom={DOM}").as_bytes()).unwrap(),
-        b"ok"
-    );
-    let c = io.rpc_open().unwrap();
-    let node = hex(&node_id_from_pubkey(&X25519.pubkey_from_secret(&NODE)));
-    let rs = hex(&X25519.pubkey_from_secret(&NODE));
-    io.ctl_write(&format!("key proto=mesh_peer dom={DOM} node={node} rs={rs}")).unwrap();
-    let start = format!("start proto=noise_ik role=client dom={DOM} node={node}");
-    assert_eq!(io.rpc(c, start.as_bytes()).unwrap(), b"ok");
-    let msg1 = io.rpc(c, b"read").unwrap();
-    let mut w = b"write ".to_vec();
-    w.extend_from_slice(&msg1[9..]);
-    let reply = String::from_utf8_lossy(&io.rpc(s, &w).unwrap()).into_owned();
-    assert!(reply.contains("CRL read failed"), "{reply}");
+    let (serve, dial) = serve_and_dial(&mut io);
+    assert!(serve.contains("CRL read failed") && serve.contains("mesh serving refused"), "{serve}");
+    assert!(dial.contains("CRL read failed") && dial.contains("mesh dials refused"), "{dial}");
+
+    // Verified but three days old (the wall-clock sanity check), and a CRL
+    // that publishes no epoch: the same local-only answer.
+    for (raw, mtime, why) in [
+        (crl(&[]), NOW - 3 * DAY, "72 hours old"),
+        (crl_at(2, 0, &[]), NOW - 3600, "publishes no epoch"),
+    ] {
+        let mut f = files(&[("alice", 1001, USER)], &[]);
+        f.0.insert("/adm/mesh/revoked.roar".into(), raw);
+        let mut io = terminal(f);
+        io.fs.env_mut().mtime = mtime;
+        let ok = terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap();
+        assert!(ok.crl_stale, "{why}");
+        let (serve, dial) = serve_and_dial(&mut io);
+        assert!(serve.contains(why) && serve.contains("mesh serving refused"), "{serve}");
+        assert!(dial.contains(why) && dial.contains("mesh dials refused"), "{dial}");
+    }
+
+    // Fresh: no warning, and the same factotum serves and dials.
+    let mut io = terminal(files(&[("alice", 1001, USER)], &[]));
+    let ok = terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap();
+    assert!(!ok.crl_stale);
+    assert_eq!(serve_and_dial(&mut io), ("ok".to_string(), "ok".to_string()));
+}
+
+#[test]
+fn a_rolled_back_crl_is_refused_and_the_last_verified_view_is_kept() {
+    let mut io = terminal(files(&[("alice", 1001, USER)], &[]));
+    io.fs.env_mut().files.0.insert("/adm/mesh/revoked.roar".into(), crl_at(7, 9, &[]));
+    assert!(serve_and_dial(&mut io).0 == "ok");
+    let listing = io.ctl_read().unwrap();
+    assert!(listing.contains("proto=mesh_crl") && listing.contains("seq=7") && listing.contains("epoch=9"), "{listing}");
+    // An older file put back: by seq, then a newer seq with an older epoch.
+    for raw in [crl_at(6, 9, &[9]), crl_at(8, 8, &[9])] {
+        io.fs.env_mut().files.0.insert("/adm/mesh/revoked.roar".into(), raw);
+        let unlocked = terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse");
+        // The rolled-back file revokes alice, but it is refused and the
+        // last verified view (which does not) is used, marked by its age.
+        assert!(unlocked.is_ok(), "{unlocked:?}");
+    }
+    // A newer CRL revokes.
+    io.fs.env_mut().files.0.insert("/adm/mesh/revoked.roar".into(), crl_at(9, 10, &[9]));
+    let err = terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap_err();
+    assert_eq!(err, LoginError::Revoked("alice".into()));
+}
+
+#[test]
+fn a_certificate_expired_at_the_published_epoch_is_refused() {
+    // The certificates expire after epoch 100; the CRL publishes 101.
+    let mut f = files(&[("alice", 1001, USER)], &[]);
+    f.0.insert("/adm/mesh/revoked.roar".into(), crl_at(3, 101, &[]));
+    let mut io = terminal(f);
+    let err = terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap_err();
+    assert!(matches!(&err, LoginError::Other(e) if e.contains("Expired { current: 101, expires: 100 }")), "{err:?}");
+    // The mesh_ca epoch= floor alone (no CRL epoch yet) expires it too.
+    let mut f = files(&[("alice", 1001, USER)], &[]);
+    f.0.insert("/adm/mesh/revoked.roar".into(), crl_at(3, 0, &[]));
+    let mut io = Local::new("glenda", f);
+    load_public_keys(&mut io, &login_keys().replace("epoch=1", "epoch=101")).unwrap();
+    let err = terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap_err();
+    assert!(matches!(&err, LoginError::Other(e) if e.contains("Expired")), "{err:?}");
+}
+
+#[test]
+fn delkey_by_user_or_uid_drops_every_key_the_login_loaded() {
+    let mut io = terminal(files(&[("alice", 1001, USER)], &[]));
+    let public = io.fs.ring().len();
+    terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap();
+    let listing = io.ctl_read().unwrap();
+    assert!(listing.contains("user=alice uid=1001"), "{listing}");
+    assert!(io.fs.ring().len() > public);
+    io.ctl_write("delkey user=alice").unwrap();
+    assert_eq!(io.fs.ring().len(), public, "only the public login keys remain");
+    assert!(io.ctl_write("delkey user=alice").is_err(), "Harvey: found no keys to delete");
+    terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap();
+    io.ctl_write("delkey uid=1001").unwrap();
+    assert_eq!(io.fs.ring().len(), public);
 }
 
 #[test]
@@ -330,14 +448,23 @@ fn desktop_fixtures() -> Vec<(&'static str, Vec<u8>)> {
          # fbcons and auth/login load these into factotum; secrets live only in vaults.\n\
          key proto=mesh_ca dom={DOM} kid=1 epoch=1 pub={}\n\
          key proto=mesh_users dom={DOM} path=/adm/mesh/users\n\
-         key proto=mesh_crl dom={DOM} path=/adm/mesh/revoked.roar\n",
+         key proto=mesh_crl dom={DOM} path=/n/dom/{DOM}/revoked.roar\n",
         hex(&DalekEd25519.pubkey_from_seed(&ca))
     );
     let users = "1000:glenda::\ng0:staff::glenda\n";
     let sig = SignedUsersHeader::sign(&DalekEd25519, &ca, 1, 1, DOM, users.as_bytes());
     let empty = RoaringSet::new().to_bytes();
-    let crl_header =
-        SignedCrlHeader::sign(&DalekEd25519, &ca, 1, 1, 1, &hash_auth_domain(DOM), &empty, &empty);
+    let crl_header = SignedCrlHeader::sign_at_epoch(
+        &DalekEd25519,
+        &ca,
+        1,
+        1,
+        1,
+        1,
+        &hash_auth_domain(DOM),
+        &empty,
+        &empty,
+    );
     let mut crl = crl_header.to_bytes().to_vec();
     crl.extend_from_slice(&empty);
     crl.extend_from_slice(&empty);
@@ -392,6 +519,10 @@ fn the_committed_desktop_fixtures_are_current_and_glenda_logs_in() {
             "glenda.vault" => {
                 f.0.insert(vault_path("glenda"), bytes);
             }
+            "revoked.roar" => {
+                // termrc's auth/crlsync installs the image's CRL here.
+                f.0.insert(format!("/n/dom/{DOM}/revoked.roar"), bytes);
+            }
             other => {
                 f.0.insert(format!("/adm/mesh/{other}"), bytes);
             }
@@ -404,4 +535,186 @@ fn the_committed_desktop_fixtures_are_current_and_glenda_logs_in() {
     let ok = terminal_login(&mut io, &mut host, "glenda", "glenda").unwrap();
     assert!(!ok.crl_stale);
     assert_eq!(host.hostowner.as_deref(), Some("glenda"));
+}
+
+// --- The login-session supervisor (login step 9) ---
+
+use crate::supervise::{
+    CrlFile, ProcFs, Procs, Supervisor, Verdict, end_session, supervise, watched_from_ctl,
+};
+use crypto::cert::CertError;
+use std::time::Duration;
+
+/// A fake `/proc/<pid>` with `notepg`, `ctl` and `status`.
+fn fake_proc(name: &str, pid: u32) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!("factotum-sup-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join(pid.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in ["notepg", "ctl", "status"] {
+        std::fs::write(dir.join(f), b"").unwrap();
+    }
+    root
+}
+
+/// [`ProcFs`] that records each write and lets the leader die on `hangup`
+/// when `obeys_hangup`.
+struct Recording {
+    fs: ProcFs,
+    log: Vec<String>,
+    obeys_hangup: bool,
+}
+
+impl Recording {
+    fn take(&mut self, pid: u32, file: &str) {
+        let path = self.fs.0.join(pid.to_string()).join(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        self.log.push(format!("{file} {text}"));
+        std::fs::write(&path, b"").unwrap();
+    }
+}
+
+impl Procs for Recording {
+    fn post_group(&mut self, pid: u32, note: &str) -> Result<(), String> {
+        self.fs.post_group(pid, note)?;
+        self.take(pid, "notepg");
+        if note == "hangup" && self.obeys_hangup {
+            std::fs::remove_file(self.fs.0.join(pid.to_string()).join("status")).unwrap();
+        }
+        Ok(())
+    }
+    fn ctl(&mut self, pid: u32, msg: &str) -> Result<(), String> {
+        self.fs.ctl(pid, msg)?;
+        self.take(pid, "ctl");
+        Ok(())
+    }
+    fn alive(&mut self, pid: u32) -> bool {
+        self.fs.alive(pid)
+    }
+}
+
+fn logged_in() -> (Local, usize) {
+    let mut io = terminal(files(&[("alice", 1001, USER)], &[]));
+    let public = io.fs.ring().len();
+    terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap();
+    (io, public)
+}
+
+fn supervisor(io: &mut Local) -> Supervisor {
+    let watched = watched_from_ctl(&io.ctl_read().unwrap(), "alice").unwrap();
+    assert_eq!(watched.crl_path.as_deref(), Some("/adm/mesh/revoked.roar"));
+    assert_eq!((watched.floor.seq, watched.floor.epoch), (2, EPOCH), "factotum's record");
+    Supervisor::new(watched)
+}
+
+#[test]
+fn revocation_mid_session_deletes_the_keys_and_hangs_up_the_note_group() {
+    let (mut io, public) = logged_in();
+    let mut sup = supervisor(&mut io);
+    let fresh = NOW - 60;
+    assert_eq!(sup.check(Some(&crl(&[])), fresh, NOW), Verdict::Ok);
+
+    let why = match sup.check(Some(&crl_at(3, EPOCH, &[9])), fresh, NOW) {
+        Verdict::End(why) => why,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(why, CertError::RevokedSerial(9));
+    let root = fake_proc("revoke", 42);
+    let mut procs = Recording { fs: ProcFs(root.clone()), log: Vec::new(), obeys_hangup: true };
+    let log = end_session(&mut io, &mut procs, sup.principal(), 42, &why, Duration::from_secs(5));
+    assert_eq!(io.fs.ring().len(), public, "every key the login loaded is gone");
+    assert_eq!(procs.log, ["notepg hangup"], "the group obeyed hangup; no kill");
+    assert_eq!(log[0], "alice: certificate RevokedSerial(9); ending session 42");
+    assert!(log.contains(&"delkey user=alice".to_string()), "{log:?}");
+    assert!(log.contains(&"hangup note group 42".to_string()), "{log:?}");
+
+    // A session that ignores hangup is killed after the grace period.
+    let (mut io, _) = logged_in();
+    let sup = supervisor(&mut io);
+    let root = fake_proc("stubborn", 43);
+    let mut procs = Recording { fs: ProcFs(root), log: Vec::new(), obeys_hangup: false };
+    let log = end_session(&mut io, &mut procs, sup.principal(), 43, &why, Duration::from_millis(20));
+    assert_eq!(procs.log, ["notepg hangup", "notepg kill", "ctl kill"]);
+    assert!(log.contains(&"kill 43".to_string()), "{log:?}");
+}
+
+#[test]
+fn expiry_at_a_newer_epoch_ends_the_session_and_a_stale_or_rolled_back_crl_does_not() {
+    let (mut io, _) = logged_in();
+    let mut sup = supervisor(&mut io);
+    // Three days without a refreshed CRL: stale, logged, the session goes on.
+    match sup.check(Some(&crl(&[])), NOW - 3 * DAY, NOW) {
+        Verdict::Stale(why) => assert!(why.contains("72 hours old"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    // An older CRL (one that does not revoke) is refused, never installed.
+    match sup.check(Some(&crl_at(1, EPOCH, &[])), NOW, NOW) {
+        Verdict::Stale(why) => assert!(why.contains("CrlStaleSequence"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    // A newer CRL at epoch 101: the certificate (valid to 100) has expired.
+    assert_eq!(
+        sup.check(Some(&crl_at(4, 101, &[])), NOW, NOW),
+        Verdict::End(CertError::Expired { current: 101, expires: 100 })
+    );
+    // Once seen, epoch 101 stays: an epoch-100 CRL is a rollback.
+    assert_eq!(
+        sup.check(Some(&crl_at(5, 100, &[])), NOW, NOW),
+        Verdict::End(CertError::Expired { current: 101, expires: 100 })
+    );
+}
+
+struct Sequence(Vec<Vec<u8>>);
+
+impl CrlFile for Sequence {
+    fn read(&mut self) -> (Option<Vec<u8>>, u64) {
+        let next = if self.0.len() > 1 { self.0.remove(0) } else { self.0[0].clone() };
+        (Some(next), NOW - 60)
+    }
+}
+
+#[test]
+fn the_supervisor_loop_acts_on_the_first_crl_that_revokes() {
+    let (mut io, public) = logged_in();
+    let sup = supervisor(&mut io);
+    let root = fake_proc("loop", 44);
+    let mut procs = Recording { fs: ProcFs(root), log: Vec::new(), obeys_hangup: true };
+    let mut lines = Vec::new();
+    let ended = supervise(
+        sup,
+        &mut Sequence(vec![crl(&[]), crl(&[]), crl_at(3, EPOCH, &[9])]),
+        &mut io,
+        &mut procs,
+        44,
+        Duration::from_millis(1),
+        Duration::from_millis(20),
+        || NOW,
+        || false,
+        |l| lines.push(l.to_string()),
+    );
+    assert!(ended);
+    assert_eq!(lines[0], "alice: certificate RevokedSerial(9); ending session 44");
+    assert_eq!(procs.log, ["notepg hangup"]);
+    assert_eq!(io.fs.ring().len(), public);
+
+    // A leader that is gone ends supervision without touching anything.
+    let (mut io, public_plus) = logged_in();
+    let sup = supervisor(&mut io);
+    let root = fake_proc("gone", 45);
+    std::fs::remove_file(root.join("45/status")).unwrap();
+    let mut procs = Recording { fs: ProcFs(root), log: Vec::new(), obeys_hangup: true };
+    let keys = io.fs.ring().len();
+    let ended = supervise(
+        sup,
+        &mut Sequence(vec![crl_at(3, EPOCH, &[9])]),
+        &mut io,
+        &mut procs,
+        45,
+        Duration::from_millis(1),
+        Duration::ZERO,
+        || NOW,
+        || false,
+        |_| {},
+    );
+    assert!(!ended && procs.log.is_empty() && io.fs.ring().len() == keys && keys > public_plus);
 }

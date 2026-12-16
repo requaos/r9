@@ -16,37 +16,21 @@ use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crypto::cert::{
-    CrlChecker, DalekEd25519, InlineAuthorityDir, NoRevocations, RoaringCrl, RoaringSet,
-    SignedCrlHeader, hash_auth_domain,
-};
+use crypto::cert::{CrlChecker, InlineAuthorityDir, RoaringCrl, SignedCrlHeader};
 use crypto::mac::Blake3;
 
 use crate::MeshIdentity;
 
-/// One epoch, the owner's unit (2026-12-16): a day.
-pub const EPOCH_SECS: u64 = 86_400;
-/// A CRL is fresh for its own epoch and one more: the authority re-signs
-/// at least once an epoch, and a day's grace covers a late refresh.
-pub const MAX_CRL_AGE_EPOCHS: u64 = 2;
+/// The policy constants and the stamp are `crypto::crl`'s: the one rule.
+pub use crypto::crl::{CrlStamp, EPOCH_SECS, MAX_CRL_AGE_EPOCHS};
 
 /// Where a domain's CRL lives.
 pub fn crl_path(dom: &str) -> String {
     format!("/n/dom/{dom}/revoked.roar")
 }
 
-/// What a verified CRL says about itself.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CrlStamp {
-    pub seq: u64,
-    /// The domain's current epoch, from the signed header.
-    pub epoch: u16,
-    /// When the file was written (its mtime), seconds since 1970.
-    pub published_unix: u64,
-}
-
-/// The freshness rule, the only one: may a new mesh session start on this
-/// view of the CRL?
+/// The freshness rule, the only one (`crypto::crl::freshness`): may a new
+/// mesh session start on this view of the CRL?
 ///
 /// * no verified CRL: stale;
 /// * the header publishes no epoch (0): stale (the authority must sign
@@ -62,27 +46,7 @@ pub fn crl_freshness(
     newest_epoch: u16,
     now_unix: u64,
 ) -> Result<(), String> {
-    let Some(s) = stamp else {
-        return Err("no verified domain CRL".into());
-    };
-    if s.epoch == 0 {
-        return Err(format!("the domain CRL (seq {}) publishes no epoch", s.seq));
-    }
-    if s.epoch < newest_epoch {
-        return Err(format!("the domain CRL epoch {} is behind epoch {newest_epoch}", s.epoch));
-    }
-    if s.published_unix > now_unix.saturating_add(EPOCH_SECS) {
-        return Err("the domain CRL is dated in the future; check the clock".into());
-    }
-    let age = now_unix.saturating_sub(s.published_unix);
-    if age > MAX_CRL_AGE_EPOCHS * EPOCH_SECS {
-        return Err(format!(
-            "the domain CRL (epoch {}) is {} hours old; refusing new sessions until it is refreshed",
-            s.epoch,
-            age / 3600
-        ));
-    }
-    Ok(())
+    crypto::crl::freshness(stamp, newest_epoch, now_unix).into_result().map_err(|f| f.to_string())
 }
 
 /// Verify a `revoked.roar` image: the envelope, the authority's signature
@@ -95,19 +59,8 @@ pub fn decode_crl(
     current_epoch: u16,
     min_seq: u64,
 ) -> Result<(RoaringCrl, SignedCrlHeader), String> {
-    let (header, serials, uids) = SignedCrlHeader::decode_and_verify_chained(
-        &DalekEd25519,
-        &NoRevocations,
-        authority,
-        raw,
-        &hash_auth_domain(dom),
-        current_epoch,
-        min_seq,
-    )
-    .map_err(|e| format!("domain CRL: {e:?}"))?;
-    let serials = RoaringSet::from_bytes(serials).map_err(|e| format!("CRL serials: {e:?}"))?;
-    let uids = RoaringSet::from_bytes(uids).map_err(|e| format!("CRL uids: {e:?}"))?;
-    Ok((RoaringCrl { serials, uids, min_valid_epoch: header.min_valid_epoch() }, header))
+    crypto::crl::decode_crl(raw, dom, authority, current_epoch, min_seq)
+        .map_err(|e| format!("domain CRL: {e:?}"))
 }
 
 /// The authority key a factotum `ctl` listing pins for `dom`
@@ -235,8 +188,13 @@ impl LiveCrl {
         h.update(&raw);
         let digest = h.finalize();
         let (min_seq, newest) = {
-            let st = self.state.read().map_err(|_| "CRL lock poisoned")?;
-            if st.stamp.is_some() && st.digest == digest {
+            let mut st = self.state.write().map_err(|_| "CRL lock poisoned")?;
+            if st.digest == digest
+                && let Some(stamp) = st.stamp.as_mut()
+            {
+                // The same verified bytes, rewritten: auth/crlsync confirmed
+                // them with the authority again, so the date moves on.
+                stamp.published_unix = stamp.published_unix.max(published_unix);
                 return Ok(false);
             }
             (st.stamp.map(|s| s.seq).unwrap_or(0), st.newest_epoch)

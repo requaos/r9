@@ -240,13 +240,17 @@ pub fn console_login(
         .map_err(other)?;
 
     let c = user_io.rpc_open().map_err(other)?;
-    let start = format!("start proto=noise_ik role=client dom={} node={node}", quote(&dom));
+    // `login=console`: this loopback is a local login, which a stale CRL
+    // does not refuse (owner Q5); every other dial and serve it does.
+    let start =
+        format!("start proto=noise_ik role=client dom={} node={node} login=console", quote(&dom));
     expect_ok(user_io.rpc(c, start.as_bytes()).map_err(other)?, "client start").map_err(other)?;
     let msg1 =
         expect_write(user_io.rpc(c, b"read").map_err(other)?, "client msg1").map_err(other)?;
 
     let s = host_io.rpc_open().map_err(other)?;
-    let start = format!("start proto=noise_ik role=server dom={} need=user", quote(&dom));
+    let start =
+        format!("start proto=noise_ik role=server dom={} need=user login=console", quote(&dom));
     expect_ok(host_io.rpc(s, start.as_bytes()).map_err(other)?, "server start").map_err(other)?;
     let mut write1 = b"write ".to_vec();
     write1.extend_from_slice(&msg1);

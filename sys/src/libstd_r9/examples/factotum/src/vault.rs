@@ -28,7 +28,7 @@ use crate::attr::AttrList;
 use crate::env::Env;
 use crate::keyring::{zeroize_bytes, zeroize_string};
 use crate::proto::ProtoKind;
-use crate::proto::noise_ik::{find_key, hex32, is_user_cert, load_crl, load_users, unhex};
+use crate::proto::noise_ik::{find_key, hex32, is_user_cert, load_users, unhex};
 use crate::rpc::{CoreCtx, ctl_write};
 use crypto::userdir::interactive_name;
 
@@ -264,20 +264,25 @@ fn check_mesh_id<E: Env>(
     let ca_pub = hex32(ca.0.as_deref()).ok_or("vault: mesh_ca has no valid pub")?;
     let epoch = ca.1.and_then(|e| e.parse::<u16>().ok()).unwrap_or(0);
     let kid = ca.2.and_then(|k| k.parse::<u16>().ok());
-    // Owner Q5: a CRL that cannot be read still allows a local console
-    // login; noise_ik keeps refusing mesh dials and serving until it is back.
-    let (crl, crl_stale) = match load_crl(ctx, dom, &ca_pub) {
-        Ok(crl) => (crl, false),
+    // Owner Q5: a CRL that cannot be read, or is not fresh, still allows a
+    // local console login; noise_ik refuses mesh dials and serving until it
+    // is refreshed.  The revocations a stale view holds still apply, and
+    // the certificate must be valid at the epoch the CRL published.
+    let (view, crl_stale) = match crate::crlview::load(ctx, dom, &ca_pub) {
+        Ok(view) => {
+            let stale = view.require_fresh().is_err();
+            (view, stale)
+        }
         Err(_) if tolerate_stale_crl => (Default::default(), true),
         Err(e) => return Err(e),
     };
     cert.verify(
         &DalekEd25519,
-        &crl,
+        &view.crl,
         &hash_auth_domain(dom),
         &ca_pub,
         CertFlags::NODE,
-        epoch,
+        view.epoch(epoch),
         Some(&public),
     )
     .map_err(|e| format!("vault: mesh_id cert refused: {e:?}"))?;
@@ -376,8 +381,17 @@ pub fn unlock<E: Env>(
         Some(user) => Some(check_login(ctx, user, &ids)?),
         None => None,
     };
+    // A login tags every key it loads with its user and uid, so the session
+    // supervisor's `delkey user=<name>` (or `delkey uid=<n>`) drops them all.
+    let tag = match (login_user, uid) {
+        (Some(user), Some(uid)) => format!(" user={} uid={uid}", quote(user)),
+        _ => String::new(),
+    };
     for line in &lines {
-        ctl_write(ctx, line, false)?;
+        let mut tagged = format!("{line}{tag}");
+        let loaded = ctl_write(ctx, &tagged, false);
+        zeroize_string(&mut tagged);
+        loaded?;
     }
     let crl_stale = ids.iter().any(|id| id.crl_stale);
     if let Some(user) = login_user {
