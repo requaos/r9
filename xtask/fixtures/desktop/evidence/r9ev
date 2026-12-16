@@ -78,8 +78,7 @@ fn ev_rebuild {
 	r9-rebuild $*
 	st=$status
 	echo 'r9-rebuild status='$"st
-	echo -n 'current='
-	cat $cfg/current || echo missing
+	echo 'current='^`{cat $cfg/current || echo missing}
 	~ $"st ''
 }
 
@@ -97,10 +96,8 @@ fn ev_mvcheck {
 	cu mv $d/b $d/c
 	echo 'mv_b_onto_c status='$status
 	ls $d
-	echo -n 'c='
-	cat $d/c
-	echo -n 'b='
-	cat $d/b || echo missing
+	echo 'c='^`{cat $d/c || echo missing}
+	echo 'b='^`{cat $d/b || echo missing}
 }
 
 # Two forked writers on one redirected fd must share its offset (K4).
@@ -110,7 +107,6 @@ fn ev_offset {
 	cat /tmp/x
 	echo '--- end'
 	ls -l /tmp/x
-	cu od -c /tmp/x
 }
 
 # The missing-wall case's image, written once by one `cat` (menu Reload retries it).

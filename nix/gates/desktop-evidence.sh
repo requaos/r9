@@ -548,10 +548,10 @@ boot() {
 	meta provision "$(grep -a -E '^(provision=|Installed |r9-rebuild)' "$RUN/guest/boot-provision.txt" | tr '\n' ';')"
 	ev mvcheck
 	cp "$LAST_FILE" "$RUN/mvcheck.txt"
-	meta mvcheck "$(grep -a -E '^(mv_|c=|b=|coreutils|mv:)' "$LAST_FILE" | tr '\n' ';')"
+	meta mvcheck "$(tr -d '\r' <"$LAST_FILE" | grep -a -E '^(mv_|c=|b=|/cfg/r9/mvcheck/)' | tr '\n' ';')"
 	ev offset
 	cp "$LAST_FILE" "$RUN/offset.txt"
-	meta offset_cat "$(tr -d '\r' <"$LAST_FILE" | awk '/^--- cat/ { on = 1; next } /^--- end/ { on = 0 } on && !/^(fault|devmnt|exec|process) / { print }' | tr '\n' ' ')"
+	meta offset_cat "$(tr -d '\r' <"$LAST_FILE" | awk '/^--- cat/ { on = 1; next } /^--- end/ { on = 0 } on && !/^(fault|devmnt|exec|process)[: ]/ { print }' | tr '\n' ' ')"
 	record_pids before
 
 	# build: a new generation is staged; current and pixels stay.
@@ -612,8 +612,7 @@ boot() {
 		full_script
 
 		record_pids before-final-rollback
-		rb rollback --to gen-0001
-		meta final_rollback "$LAST_STATUS: $(rb_out)"
+		activate gen-0001
 		sleep "$FOLLOW_WAIT"
 		shot final-rollback-classic
 		px_meta final-rollback-classic 8 $((YRES - 8))
