@@ -331,3 +331,10 @@ fn a_plan9_font_sets_the_cell_and_draws_its_glyphs() {
         assert_cell(&raster, &font, cell(&fs, TextId::Body(id), col as i32, 0), ch, BODY_BACK);
     }
 }
+
+#[test]
+fn later_font_ranges_lose_runes_earlier_ranges_hold() {
+    let text = "13 10\n0x0000 0x001F a\n0x0000 0x00FF b\n0x0040 0x0050 5 c\n";
+    let out = acme::font::first_match_ranges(text).unwrap();
+    assert_eq!(out, "13 10\n0x0 0x1F 0 a\n0x20 0xFF 32 b\n");
+}

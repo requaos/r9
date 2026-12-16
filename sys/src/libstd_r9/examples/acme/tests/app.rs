@@ -190,6 +190,16 @@ fn a_server_change_redraws_and_draw_fills_the_window() {
     assert!(frame.primitives > 0);
 }
 
+#[test]
+fn commands_written_back_to_event_run_in_the_host() {
+    let (mut app, log, id) = app("echo hi\nExit\n");
+    app.fs.lock().unwrap().write_event(id, "MX0 4\n").unwrap();
+    assert_eq!(app.dispatch(Input::Changed).unwrap(), Step::Redraw);
+    assert_eq!(log.borrow().ran, [(Some(id), String::from("echo"))]);
+    app.fs.lock().unwrap().write_event(id, "MX8 12\n").unwrap();
+    assert_eq!(app.dispatch(Input::Changed).unwrap(), Step::Quit);
+}
+
 #[derive(Clone, Default)]
 struct Recording(Rc<RefCell<Vec<u8>>>);
 
