@@ -200,6 +200,64 @@ Verification with the diff applied:
 The tree was then reverted, and `git apply --check` of the diff against the
 reverted tree is clean.  port/src and the arch trees are not committed.
 
+### Final, approved version: `LOGIN-STEP5-kernel-final.diff`
+
+The owner approved the rename on 2026-12-16 with one change: no allocation
+under PROC_TABLE's lock.  The final diff supersedes `LOGIN-STEP5-kernel.diff`
+and is made against **integ/wave3 at 5717ed9b**.  That commit has the newer
+MAEAD and debug=proc arch changes, and the earlier diff applied to it cleanly.
+
+`rename_user` keeps `Proc.user` a `Vec<u8>`, because changing its type is
+invasive, and runs in rounds:
+
+1. Count the procs whose user is `old`, under the lock.
+2. Drop the lock.  Allocate that many copies of `new`, plus a pre-sized
+   vector for the names they displace.
+3. Retake the lock.  Re-check every proc and swap a copy into each one whose
+   user is still `old`.
+4. Drop the lock, then free the displaced names and any unused copies.
+
+How the race between the count and the swap is handled:
+
+- **A counted proc exited or changed user** (for example by `capuse`): the
+  re-check skips it, and its copy is freed after the lock drops.
+- **A new proc appeared with the old name** (an rfork copy of an old-owned
+  proc): the round can run out of copies.  It stops, frees what it
+  displaced, and the loop counts again.
+- `rename_user` returns only after a locked pass that renamed every proc
+  still holding the old name.  So once it returns, no proc keeps the old
+  name.  The lock is never held across an allocation or a free.  Pushes into
+  the displaced-names vector stay within its reserved capacity.
+
+Both arches carry the same code.  `rename_user_with` takes a seam that runs
+while the lock is dropped, and the new race test uses it:
+`rename_user_rechecks_procs_that_change_between_passes`.  In it, one counted
+proc changes user, one exits, and three old-owned procs appear.  The test
+checks that the run takes more than one round, that the changed proc is left
+alone, that the new procs are renamed, and that no proc keeps the old name.
+
+Diff stat against 5717ed9b:
+
+| File | Change |
+|---|---|
+| aarch64/src/main.rs | +1 |
+| aarch64/src/proc.rs | +164 |
+| port/src/devcons.rs | +84/-19 |
+| x86_64/src/main.rs | +1 |
+| x86_64/src/proc.rs | +164 |
+| **Total** | 5 files, +414/-19 |
+
+Verification at 5717ed9b with the diff applied:
+
+- `cargo xtask test`: rc=0, 3426 tests passed, no failures.  The new tests
+  pass: devcons `hostowner_write_stores_for_eve_and_renames_its_procs`, and
+  on each arch `rename_user_renames_exactly_the_old_owners_procs` and
+  `rename_user_rechecks_procs_that_change_between_passes`.
+- `cargo xtask clippy`: rc=0 for default, aarch64 virtshell, aarch64
+  virtdesktop and x86-64 q35cpu, with no warnings in the new code.
+
+The tree was reverted, and `git apply --check` at 5717ed9b is clean.
+
 ## Not done
 
 - newns from `/lib/namespace` in termrc (termrc's explicit binds remain the
