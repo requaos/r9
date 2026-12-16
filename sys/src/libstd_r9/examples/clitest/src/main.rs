@@ -34,7 +34,7 @@
 //! `/mnt` and `/mnt/hello` reads the server's bytes; `unmount` by the
 //! service's name leaves the tree and the same posting mounts again;
 //! without `-n` the mount is made with no auth descriptor, Harvey's
-//! fallback for a server that needs none (r9 has no `fauth`); `-k` is
+//! fallback for a server that needs none (no Plan 9 auth protocol); `-k` is
 //! accepted with its value
 //! in no output; `-q` silences an open failure; `-a -b` is the usage;
 //! and `-C` mounts.  Every mount child is forked before its server
@@ -471,9 +471,10 @@ fn mount_unmount_by_name() -> R {
     finish(live)
 }
 
-/// 3. Without `-n`, `/bin/mount /srv/clitest /mnt` is Harvey's `amount0`:
-/// the server needs no authentication, so the mount is made with no auth
-/// descriptor — the empty status, nothing said, and `/mnt/hello` reads.
+/// 3. Without `-n`, `/bin/mount /srv/clitest /mnt` makes the same no-afd
+/// mount (Harvey's fallback for a server that needs no auth; r9's
+/// authenticated 9P is the kernel's 9P2000.aead, not a tool protocol) —
+/// the empty status, nothing said, and `/mnt/hello` reads.
 fn mount_auth_fallback() -> R {
     let (ran, live) = mount_live(&["/srv/clitest", "/mnt"])?;
     quiet_ok(&ran, "mount /srv/clitest /mnt")?;

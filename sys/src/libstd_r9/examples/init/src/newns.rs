@@ -35,8 +35,8 @@ pub trait NamespaceOps {
     /// A new, empty namespace, keeping the environment (`RFCNAMEG`).
     fn clear_namespace(&mut self) -> Result<(), String>;
     fn bind(&mut self, source: &str, target: &str, flags: NsFlags) -> Result<(), String>;
-    /// The donor's `famount`: `fauth`, then the mount with the auth
-    /// descriptor it gave, or with none.
+    /// The donor's `famount`, which on r9 is the no-auth mount: identity is
+    /// the kernel's 9P2000.aead (mesh), never a Plan 9 p9any exchange here.
     fn mount(
         &mut self,
         source: &str,
@@ -355,9 +355,9 @@ impl NamespaceOps for LiveNamespace {
             .map_err(|error| error.to_string())
     }
 
-    /// r9 has no `fauth(2)`, which is the donor's "authentication not
-    /// required" answer: the mount is made with no auth descriptor, and a
-    /// server that wants one refuses the attach in its own words.
+    /// No Plan 9 auth protocol: the mount is made with no auth descriptor
+    /// under the kernel's rules (RFNOLEGACY refuses a legacy conversation),
+    /// and a server that wants auth refuses the attach in its own words.
     fn mount(
         &mut self,
         source: &str,
