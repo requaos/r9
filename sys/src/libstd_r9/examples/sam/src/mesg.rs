@@ -137,6 +137,11 @@ pub fn inlong(d: &[u8], n: usize) -> i64 {
     v as i32 as i64
 }
 
+/// samterm's `inlong`: the top byte goes through `long`, so no sign.
+pub fn inlong_term(d: &[u8], n: usize) -> i64 {
+    (b(d, n) as i64) | (b(d, n + 1) as i64) << 8 | (b(d, n + 2) as i64) << 16 | (b(d, n + 3) as i64) << 24
+}
+
 pub fn invlong(d: &[u8], n: usize) -> i64 {
     let mut v: u64 = 0;
     for i in (0..8).rev() {
@@ -247,5 +252,21 @@ mod tests {
         let _ = r.push(0xFF);
         assert_eq!(r.push(0xFF), Err(0xFFFF));
         assert!(r.idle());
+    }
+
+    #[test]
+    fn terminal_messages_frame_as_samterm_sends_them() {
+        // outTslS(Ttype, tag, p0, runes): the text goes NUL-terminated.
+        let m = Out::start(Tmesg::Ttype as u8).short(1).long(5).bytes("hé\0".as_bytes()).finish();
+        assert_eq!(m, vec![7, 10, 0, 1, 0, 5, 0, 0, 0, b'h', 0xC3, 0xA9, 0]);
+        let t = Out::start(Tmesg::Tstartcmdfile as u8).vlong(0).finish();
+        assert_eq!(t.len(), 11);
+        assert_eq!(&t[..3], &[1, 8, 0]);
+        let r = Out::start(Tmesg::Trequest as u8).short(2).long(100).short(512).finish();
+        assert_eq!(inshort(&r[3..], 0), 2);
+        assert_eq!(inlong(&r[3..], 2), 100);
+        assert_eq!(inshort(&r[3..], 6), 512);
+        assert_eq!(inlong(&[0, 0, 0, 0x80], 0), -0x8000_0000);
+        assert_eq!(inlong_term(&[0, 0, 0, 0x80], 0), 0x8000_0000);
     }
 }

@@ -92,7 +92,7 @@ impl Sam {
                 self.out_ts(Hmesg::Hcurrent, tag);
                 let g = self.genstr.clone();
                 self.logsetname(cmd, &g)?;
-                self.fm(cmd).rasp = Some(Vec::new());
+                self.fm(cmd).rasp = Some(super::file::PList::default());
                 self.fm(cmd).mod_ = false;
                 if self.cmdstr.n() > 0 {
                     let s = self.cmdstr.s.clone();
@@ -137,7 +137,7 @@ impl Sam {
                 self.termlocked += 1;
                 let f = self.whichfile(short!())?;
                 if self.f(f).rasp.is_none() {
-                    self.fm(f).rasp = Some(Vec::new());
+                    self.fm(f).rasp = Some(super::file::PList::default());
                 }
                 self.current(Some(f));
                 let tag = self.f(f).tag;
@@ -227,7 +227,7 @@ impl Sam {
                 let v = vlong!();
                 self.genstr.dupl(&[0])?;
                 let f = self.newfile();
-                self.fm(f).rasp = Some(Vec::new());
+                self.fm(f).rasp = Some(super::file::PList::default());
                 let tag = self.f(f).tag;
                 self.out_tsv(Hmesg::Hbindname, tag, v);
                 let g = self.genstr.clone();

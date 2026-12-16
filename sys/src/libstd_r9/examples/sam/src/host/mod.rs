@@ -32,6 +32,9 @@ pub const INFINITY: Posn = 0x7FFF_FFFF;
 
 pub type Posn = i64;
 
+/// Whether a terminal is attached, for the panic report (Harvey prints it twice then).
+pub static DOWNLOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct Range {
     pub p1: Posn,

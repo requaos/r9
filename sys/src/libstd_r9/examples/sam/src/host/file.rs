@@ -64,7 +64,7 @@ pub struct File {
     pub ndot: Address,
     pub tdot: Range,
     pub mark: Range,
-    pub rasp: Option<Vec<Posn>>,
+    pub rasp: Option<PList>,
     pub tag: i64,
     pub closeok: bool,
     pub deleted: bool,
@@ -712,19 +712,19 @@ impl Sam {
     }
 }
 
-fn t(r: &[Posn], i: usize) -> bool {
+fn t(r: &PList, i: usize) -> bool {
     r[i] & M != 0
 }
 
-fn l(r: &[Posn], i: usize) -> Posn {
+fn l(r: &PList, i: usize) -> Posn {
     r[i] & !M
 }
 
-fn set(r: &mut [Posn], i: usize, term: bool, x: Posn) {
+fn set(r: &mut PList, i: usize, term: bool, x: Posn) {
     r[i] = if term { x | M } else { x };
 }
 
-pub fn rcut(r: &mut Vec<Posn>, p1: Posn, p2: Posn) {
+pub fn rcut(r: &mut PList, p1: Posn, p2: Posn) {
     assert!(p1 != p2, "rcut 0");
     let (mut p, mut i) = (0, 0);
     while i < r.len() && p + l(r, i) <= p1 {
@@ -764,7 +764,7 @@ pub fn rcut(r: &mut Vec<Posn>, p1: Posn, p2: Posn) {
     }
 }
 
-pub fn rgrow(r: &mut Vec<Posn>, p1: Posn, n: Posn) {
+pub fn rgrow(r: &mut PList, p1: Posn, n: Posn) {
     assert!(n != 0, "rgrow 0");
     let (mut p, mut i) = (0, 0);
     while i < r.len() && p + l(r, i) <= p1 {
@@ -792,7 +792,7 @@ pub fn rgrow(r: &mut Vec<Posn>, p1: Posn, n: Posn) {
     }
 }
 
-pub fn rterm(r: &[Posn], p1: Posn) -> bool {
+pub fn rterm(r: &PList, p1: Posn) -> bool {
     let (mut p, mut i) = (0, 0);
     while i < r.len() && p + l(r, i) <= p1 {
         p += l(r, i);
@@ -801,11 +801,62 @@ pub fn rterm(r: &[Posn], p1: Posn) -> bool {
     if i == r.len() && (i == 0 || !t(r, i - 1)) {
         return false;
     }
-    // Harvey reads one past the end here when the last piece is known.
-    i < r.len() && t(r, i)
+    // When the last piece is known Harvey reads the slot past the end, which
+    // still holds whatever dellist left there.
+    r.slot(i) & M != 0
 }
 
-pub fn rdata(r: &mut Vec<Posn>, mut p1: Posn, mut n: Posn) -> Range {
+/// Harvey's `List` of type 'P': `nused` live entries in `nalloc` slots,
+/// grown 25 at a time; `dellist` leaves a stale copy in the last slot.
+#[derive(Clone, Debug, Default)]
+pub struct PList {
+    v: Vec<Posn>,
+    nused: usize,
+}
+
+impl PList {
+    pub fn len(&self) -> usize {
+        self.nused
+    }
+    pub fn is_empty(&self) -> bool {
+        self.nused == 0
+    }
+    pub fn insert(&mut self, i: usize, x: Posn) {
+        if self.nused == self.v.len() {
+            self.v.resize(self.v.len() + 25, 0);
+        }
+        self.v.copy_within(i..self.nused, i + 1);
+        self.v[i] = x;
+        self.nused += 1;
+    }
+    pub fn remove(&mut self, i: usize) {
+        self.nused -= 1;
+        self.v.copy_within(i + 1..self.nused + 1, i);
+    }
+    fn slot(&self, i: usize) -> Posn {
+        self.v.get(i).copied().unwrap_or(0)
+    }
+    pub fn live(&self) -> &[Posn] {
+        &self.v[..self.nused]
+    }
+}
+
+impl std::ops::Index<usize> for PList {
+    type Output = Posn;
+    fn index(&self, i: usize) -> &Posn {
+        assert!(i < self.nused);
+        &self.v[i]
+    }
+}
+
+impl std::ops::IndexMut<usize> for PList {
+    fn index_mut(&mut self, i: usize) -> &mut Posn {
+        assert!(i < self.nused);
+        &mut self.v[i]
+    }
+}
+
+pub fn rdata(r: &mut PList, mut p1: Posn, mut n: Posn) -> Range {
     assert!(n != 0, "rdata 0");
     let (mut p, mut i) = (0, 0);
     while i < r.len() && p + l(r, i) <= p1 {
@@ -977,16 +1028,16 @@ mod tests {
 
     #[test]
     fn rasp_pieces_track_the_terminal() {
-        let mut r = Vec::new();
+        let mut r = PList::default();
         rgrow(&mut r, 0, 10);
-        assert_eq!(r, vec![10]);
+        assert_eq!(r.live(), &[10]);
         assert_eq!(rdata(&mut r, 0, 4), Range::new(0, 4));
-        assert_eq!(r, vec![4 | M, 6]);
+        assert_eq!(r.live(), &[4 | M, 6]);
         assert!(rterm(&r, 2));
         assert!(!rterm(&r, 5));
         rgrow(&mut r, 2, 3);
-        assert_eq!(r, vec![2 | M, 3, 2 | M, 6]);
+        assert_eq!(r.live(), &[2 | M, 3, 2 | M, 6]);
         rcut(&mut r, 1, 6);
-        assert_eq!(r, vec![2 | M, 6]);
+        assert_eq!(r.live(), &[2 | M, 6]);
     }
 }

@@ -23,8 +23,12 @@ fn main() -> ExitCode {
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_default();
         eprintln!("sam: panic: {msg}: ");
+        if sam::host::DOWNLOADED.load(std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("sam: panic: {msg}: ");
+        }
     }));
     let mut dflag = false;
+    let mut rflag = false;
     let mut samterm: Option<String> = None;
     let mut termargs: Vec<String> = Vec::new();
     let mut i = 1;
@@ -42,7 +46,7 @@ fn main() -> ExitCode {
         while k < flags.len() {
             match flags[k] {
                 'd' => dflag = true,
-                'R' => {}
+                'R' => rflag = true,
                 'a' => termargs.push("-a".into()),
                 c @ ('r' | 't' | 's') => {
                     let rest: String = flags[k + 1..].iter().collect();
@@ -91,7 +95,10 @@ fn main() -> ExitCode {
     if let Some(t) = samterm {
         s.samterm = t;
     }
-    if !dflag
+    if rflag && !dflag {
+        // -R: the terminal is already on fd 0 and 1.
+        s.startup_remote();
+    } else if !dflag
         && let Err(e) = s.startup(&termargs)
     {
         eprintln!("sam: {e}");

@@ -362,6 +362,13 @@ impl Sam {
         }
     }
 
+    /// `startup` with `-R`: the terminal is already on the other end of fd 0/1.
+    pub fn startup_remote(&mut self) {
+        self.downloaded = true;
+        super::DOWNLOADED.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.out_ts(Hmesg::Hversion, VERSION as i64);
+    }
+
     /// `startup` and `bootterm`: run samterm on a pipe and talk to it.
     pub fn startup(&mut self, termargs: &[String]) -> Result<(), String> {
         let mut child = Command::new(&self.samterm)
@@ -376,6 +383,7 @@ impl Sam {
         self.out = Box::new(to);
         self.term = Some(child);
         self.downloaded = true;
+        super::DOWNLOADED.store(true, std::sync::atomic::Ordering::Relaxed);
         self.out_ts(Hmesg::Hversion, VERSION as i64);
         Ok(())
     }
