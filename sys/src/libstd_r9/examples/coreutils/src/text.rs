@@ -84,6 +84,90 @@ pub fn raw_stdin() -> io::Result<std::fs::File> {
     io::stdin().as_fd().try_clone_to_owned().map(std::fs::File::from)
 }
 
+/// The stat(5) record of a file, as `walk -e` and `du` print it.  On a
+/// host the inode stands for the qid path and owners are numbers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stat {
+    pub qid_path: u64,
+    pub qid_vers: u32,
+    pub qid_type: u8,
+    pub dev: u64,
+    pub kind: u16,
+    pub mode: u32,
+    pub atime: u64,
+    pub mtime: u64,
+    pub length: u64,
+    pub uid: String,
+    pub gid: String,
+    pub muid: String,
+}
+
+pub const QTDIR: u8 = 0x80;
+pub const QTTMP: u8 = 0x04;
+pub const DMDIR: u32 = 0x8000_0000;
+pub const DMEXEC: u32 = 0x1;
+
+impl Stat {
+    pub fn is_dir(&self) -> bool {
+        self.qid_type & QTDIR != 0
+    }
+
+    /// du.c's and walk.c's `seen` key: the qid path, type and dev.
+    pub fn identity(&self) -> (u64, u16, u64) {
+        (self.qid_path, self.kind, self.dev)
+    }
+}
+
+#[cfg(target_os = "r9")]
+pub fn stat_of(metadata: &std::fs::Metadata) -> Stat {
+    use std::os::r9::fs::MetadataExt;
+    let qid = metadata.qid();
+    Stat {
+        qid_path: qid.path,
+        qid_vers: qid.vers,
+        qid_type: qid.typ,
+        dev: u64::from(metadata.dev()),
+        kind: metadata.type_(),
+        mode: metadata.mode(),
+        atime: u64::from(metadata.atime()),
+        mtime: u64::from(metadata.mtime()),
+        length: metadata.length(),
+        uid: metadata.uid().to_string_lossy().into_owned(),
+        gid: metadata.gid().to_string_lossy().into_owned(),
+        muid: metadata.muid().to_string_lossy().into_owned(),
+    }
+}
+
+#[cfg(all(unix, not(target_os = "r9")))]
+pub fn stat_of(metadata: &std::fs::Metadata) -> Stat {
+    use std::os::unix::fs::MetadataExt;
+    let directory = metadata.is_dir();
+    Stat {
+        qid_path: metadata.ino(),
+        qid_vers: 0,
+        qid_type: if directory { QTDIR } else { 0 },
+        dev: metadata.dev(),
+        kind: 0,
+        mode: (metadata.mode() & 0o777) | if directory { DMDIR } else { 0 },
+        atime: metadata.atime().max(0) as u64,
+        mtime: metadata.mtime().max(0) as u64,
+        length: metadata.len(),
+        uid: metadata.uid().to_string(),
+        gid: metadata.gid().to_string(),
+        muid: metadata.uid().to_string(),
+    }
+}
+
+/// libc's `%q` with `needsrcquote`: a word rc reads back as itself.
+pub fn rc_quote(word: &str) -> String {
+    let needs =
+        word.is_empty() || word.chars().any(|ch| ch <= ' ' || "`^#*[]=|\\'?{}()<>$&;".contains(ch));
+    if !needs {
+        return word.to_string();
+    }
+    format!("'{}'", word.replace('\'', "''"))
+}
+
 /// Lines without their newlines; a final newline does not make an empty
 /// last line, and an empty input has no lines.
 pub fn lines(bytes: &[u8]) -> Vec<Vec<u8>> {

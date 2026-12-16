@@ -2587,6 +2587,11 @@ fn format_values(format: &str, values: &[Value]) -> String {
     out
 }
 
+/// C's `%.6g`, for the tools that print as Plan 9's `%g` does.
+pub(crate) fn sprintf_g(value: f64) -> String {
+    format_values("%.6g", &[Value::Number(value)])
+}
+
 const USAGE: &str = "usage: awk [-F fs] [-v var=value] [-safe] [-f progfile | 'prog'] [file ...]";
 
 pub fn run(
