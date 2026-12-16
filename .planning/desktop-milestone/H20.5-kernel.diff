@@ -1,0 +1,1089 @@
+diff --git a/aarch64/src/main.rs b/aarch64/src/main.rs
+index b1534bb6..d177cfb8 100644
+--- a/aarch64/src/main.rs
++++ b/aarch64/src/main.rs
+@@ -975,6 +975,8 @@ pub(crate) fn exec_prologue_with_bootargs(
+         set_pri: proc::proc_set_pri,
+         set_private: proc::proc_set_private,
+         waitstop: proc::proc_wait_stop,
++        kill: proc::proc_kill,
++        ns: proc::proc_ns,
+     });
+     port::devcons::set_pid_hook(proc::current_pid);
+     // Register dirty tracking, freeze/thaw and snapshot hooks for `#p`.
+diff --git a/aarch64/src/proc.rs b/aarch64/src/proc.rs
+index 8f20d2c0..a432c3d4 100644
+--- a/aarch64/src/proc.rs
++++ b/aarch64/src/proc.rs
+@@ -1476,6 +1476,9 @@ pub struct Proc {
+     /// `kstrdup(&up->user, to)`).  No trailing newline (the readstr
+     /// serve rule).  An owned Vec per proc — fork copies, never shares.
+     pub user: Vec<u8>,
++    /// The donor's `Proc_exitme` after a `kill` ctl: the next note
++    /// delivery exits with `sys: killed`, handler or not.
++    pub killed: bool,
+ }
+ 
+ impl Proc {
+@@ -1571,6 +1574,7 @@ impl Proc {
+             // readenv, devcap's eve gate) sees the same bytes the
+             // const-serve era produced.
+             user: b"glenda".to_vec(),
++            killed: false,
+         };
+         proc.set_name(name);
+         proc
+@@ -3302,11 +3306,10 @@ pub fn sched_from_moribund() -> ! {
+ /// existing subprocs in own namespace") or a fresh EMPTY group otherwise
+ /// (RFCNAMEG — the newns wipe).  Flag validation stays in sys_rfork.
+ pub fn rfork_namespace_split(proc: &mut Proc, copy: bool) {
+-    let next = if copy {
++    let next = {
+         let node = LockNode::new();
+-        proc.pgrp.lock(&node).deep_copy()
+-    } else {
+-        Pgrp::new()
++        let old = proc.pgrp.lock(&node);
++        if copy { old.deep_copy() } else { old.new_inheriting() }
+     };
+     let fresh = Arc::new(Lock::new("pgrp", next));
+     release_pgrp(&mut proc.pgrp, fresh, port::namec::close_chan);
+@@ -3637,6 +3640,7 @@ pub fn proc_info(pid: u64, lend: &mut dyn FnMut(port::devproc::ProcInfo<'_>)) ->
+     }
+     lend(port::devproc::ProcInfo {
+         name: &p.name,
++        user: &p.user,
+         state: state_name(p.state),
+         args: &p.argv,
+         pri: p.pri,
+@@ -3644,6 +3648,49 @@ pub fn proc_info(pid: u64, lend: &mut dyn FnMut(port::devproc::ProcInfo<'_>)) ->
+     true
+ }
+ 
++/// devproc's `kill` ctl (the donor's CMkill): mark the process and queue
++/// `sys: killed` past the queue's cap, waking it, so its next return to
++/// EL0 exits whatever handler it has.
++pub fn proc_kill(pid: u64) -> Result<()> {
++    let node = LockNode::new();
++    let mut table = PROC_TABLE.lock(&node);
++    let Some(p) = table.procs.iter_mut().flatten().find(|p| p.pid == pid) else {
++        return Err("devproc: no such process");
++    };
++    if p.state == ProcState::Moribund {
++        return Err("devproc: no such process");
++    }
++    const KILLED: &[u8] = b"sys: killed";
++    let mut note = Note { buf: [0; ERRMAX], len: KILLED.len() };
++    note.buf[..KILLED.len()].copy_from_slice(KILLED);
++    p.killed = true;
++    p.note_queue.push_front(note);
++    if p.state == ProcState::Blocked {
++        p.sleep_until = 0;
++        wake_locked(p);
++    }
++    Ok(())
++}
++
++/// devproc's `ns` hook: the pid's mount table and the name of its dot,
++/// lent with PROC_TABLE released (the group has its own lock).
++pub fn proc_ns(pid: u64, lend: &mut dyn FnMut(&Pgrp, &[u8])) -> bool {
++    let (pgrp, dot) = {
++        let node = LockNode::new();
++        let table = PROC_TABLE.lock(&node);
++        let Some(p) = table.procs.iter().flatten().find(|p| p.pid == pid) else {
++            return false;
++        };
++        if p.state == ProcState::Moribund {
++            return false;
++        }
++        (p.pgrp.clone(), p.dot.as_ref().map(|c| c.path.clone()).unwrap_or_default())
++    };
++    let node = LockNode::new();
++    lend(&pgrp.lock(&node), &dot);
++    true
++}
++
+ /// Record `pri N` on the addressed process. Missing and moribund targets are
+ /// rejected.
+ pub fn proc_set_pri(pid: u64, pri: u32) -> Result<()> {
+@@ -4852,13 +4899,19 @@ fn rfork_copy(
+     // RFCNAMEG = fresh EMPTY group (the newns wipe); NEITHER = share the
+     // parent's handle (Arc clone).
+     child.pgrp = if flag & port::rfork::RFCNAMEG != 0 {
+-        Arc::new(Lock::new("pgrp", Pgrp::new()))
++        let node = LockNode::new();
++        Arc::new(Lock::new("pgrp", parent.pgrp.lock(&node).new_inheriting()))
+     } else if flag & port::rfork::RFNAMEG != 0 {
+         let node = LockNode::new();
+         Arc::new(Lock::new("pgrp", parent.pgrp.lock(&node).deep_copy()))
+     } else {
+         parent.pgrp.clone()
+     };
++    // RFNOMNT: the child's group takes noattach (shared, the parent's too).
++    if flag & port::rfork::RFNOMNT != 0 {
++        let node = LockNode::new();
++        child.pgrp.lock(&node).set_noattach();
++    }
+     // The env group, fork(2)/9k sysrfork semantics — the
+     // SAME shape as the namespace group above: RFENVG = fresh deep COPY
+     // of the parent's group (envcpy); RFCENVG = fresh EMPTY group;
+diff --git a/aarch64/src/syscall.rs b/aarch64/src/syscall.rs
+index 9d001cfb..ece6105c 100644
+--- a/aarch64/src/syscall.rs
++++ b/aarch64/src/syscall.rs
+@@ -20,8 +20,8 @@ use port::namec::{self, NamecMode, PATHMAX};
+ use port::pgrp::{MAFTER, MBEFORE, MMASK, MORDER};
+ use port::println;
+ use port::rfork::{
+-    RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOLEGACY, RFNOTEG, RFNOWAIT,
+-    RFPROC, RFREND, RFSTACK,
++    RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOLEGACY, RFNOMNT, RFNOTEG,
++    RFNOWAIT, RFPROC, RFREND, RFSTACK,
+ };
+ 
+ use crate::exec;
+@@ -77,7 +77,8 @@ const NSEC: u64 = 53;
+ /// The rfork flags this kernel implements.  Any other bit is rejected
+ /// with "rfork: unsupported flags".  `RFSTACK` rides
+ /// with `RFPROC | RFMEM` and reads a second argument.  `RFNOLEGACY`
+-/// is the bit-18 containment flag (D-10).
++/// is the bit-18 containment flag (D-10).  `RFNOMNT` is the donor's
++/// `noattach` on the resulting name space group.
+ pub(crate) const RFORK_SUPPORTED: u64 = RFPROC
+     | RFMEM
+     | RFFDG
+@@ -89,6 +90,7 @@ pub(crate) const RFORK_SUPPORTED: u64 = RFPROC
+     | RFENVG
+     | RFCENVG
+     | RFCFDG
++    | RFNOMNT
+     | RFNOLEGACY
+     | RFSTACK;
+ 
+@@ -923,6 +925,13 @@ fn sys_mount(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+     if afd != -1 {
+         return err(proc, "mount: auth fd unsupported this era (D-02)");
+     }
++    let noattach = {
++        let node = LockNode::new();
++        proc.pgrp.lock(&node).noattach()
++    };
++    if noattach {
++        return err(proc, port::namec::ENOATTACH);
++    }
+     let old = match copy_user_str(proc, old_va, PATHMAX) {
+         Ok(s) => s,
+         Err(msg) => return err(proc, msg),
+@@ -938,6 +947,7 @@ fn sys_mount(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+         return err(proc, "mount: bad fd");
+     };
+     let legacy_wire = chan.untrusted_wire;
++    let source = chan.path.clone();
+     if proc.no_legacy && legacy_wire {
+         proc.fd_store(fd, chan);
+         return err(proc, "mount: permission denied: RFNOLEGACY");
+@@ -983,6 +993,11 @@ fn sys_mount(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+         return err(proc, "mount: no namespace (pre-exec)");
+     };
+     let pg = proc.pgrp.clone();
++    {
++        // What #p/N/ns names this mount by: the service file and the spec.
++        let node = LockNode::new();
++        pg.lock(&node).label_mount(&mnt_chan, &source, &aname);
++    }
+     let res = finish_bind_or_mount(&pg, slash, dot, mnt_chan, &old, flag, true);
+     match res {
+         Ok(()) => 0,
+@@ -1925,6 +1940,11 @@ fn sys_rfork(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+         if flag & (RFNAMEG | RFCNAMEG) != 0 {
+             proc::rfork_namespace_split(proc, flag & RFNAMEG != 0);
+         }
++        // RFNOMNT: the group the caller now has takes noattach (sysproc.c).
++        if flag & RFNOMNT != 0 {
++            let node = LockNode::new();
++            proc.pgrp.lock(&node).set_noattach();
++        }
+         if flag & (RFENVG | RFCENVG) != 0 {
+             proc::rfork_env_split(proc, flag & RFENVG != 0);
+         }
+@@ -3092,7 +3112,7 @@ mod stat_wire_tests {
+     }
+ }
+ 
+-// RFNOLEGACY is supported; RFNOMNT is outside the accepted mask.
++// RFNOLEGACY and RFNOMNT are both in the accepted mask.
+ #[cfg(test)]
+ mod rfork_mask_tests {
+     use super::RFORK_SUPPORTED;
+@@ -3100,13 +3120,13 @@ mod rfork_mask_tests {
+ 
+     #[test]
+     fn rfork_rfnolegacy_is_live() {
+-        assert_eq!(RFORK_SUPPORTED & RFNOMNT, 0, "RFNOMNT must stay outside RFORK_SUPPORTED");
++        assert_eq!(RFORK_SUPPORTED & RFNOMNT, RFNOMNT, "RFNOMNT is the donor's noattach (H20.5)");
+         assert_eq!(
+             RFORK_SUPPORTED & RFNOLEGACY, RFNOLEGACY,
+             "RFNOLEGACY is armed (plan 06-07, D-10)"
+         );
+         assert_eq!(RFORK_SUPPORTED & RFSTACK, RFSTACK, "RFSTACK is implemented (plan 09-16)");
+-        assert_eq!(RFORK_SUPPORTED, 0xc3c7f, "the implemented set is bits 0-6, 10-13, 18 and 19");
++        assert_eq!(RFORK_SUPPORTED, 0xc7c7f, "the implemented set is bits 0-6, 10-14, 18 and 19");
+     }
+ }
+ 
+diff --git a/aarch64/src/trap.rs b/aarch64/src/trap.rs
+index 6f3a3a4b..18f32a33 100644
+--- a/aarch64/src/trap.rs
++++ b/aarch64/src/trap.rs
+@@ -545,6 +545,10 @@ pub(crate) fn deliver_notes(frame: &mut TrapFrame) {
+     let Some(mut proc) = proc::current() else {
+         return;
+     };
++    // A `kill` ctl is the donor's Proc_exitme: no handler sees it.
++    if proc.killed {
++        syscall::exit_tail(&mut proc, b"sys: killed");
++    }
+     // Leave the note queued while a handler is active.
+     if proc.notified {
+         return;
+diff --git a/port/src/devproc.rs b/port/src/devproc.rs
+index 7c53a37a..860ef728 100644
+--- a/port/src/devproc.rs
++++ b/port/src/devproc.rs
+@@ -29,7 +29,10 @@
+ //!     (the %q quoting is a no-measured-caller era limit).  A pid that
+ //!     never exec'd reads EMPTY (ps prints just the name — ps.c:135's
+ //!     Noargs arm), never garbage.
+-//!   * ctl records `pri N` and `fixedpri N` through the architecture hooks.
++//!   * ctl records `pri N` and `fixedpri N` through the architecture hooks,
++//!     and `kill` ends the process with `sys: killed`.
++//!   * ns serves the mount table as the donor's `bind`/`mount` lines and a
++//!     closing `cd` (devproc.c's Qns, mntscan order).
+ //!
+ //! The proc-table bookkeeping lives in the arch crate, so the data
+ //! crosses via injected hooks — the same dependency inversion as the
+@@ -44,7 +47,7 @@
+ //! Qid encoding: the
+ //! root is path 0; a pid's directory is `pid*8`; its files are
+ //! `pid*8 + slot` with note = 1, status = 2, args = 3, ctl = 4,
+-//! dirty = 5, snap = 6.  Pids
++//! dirty = 5, snap = 6, ns = 7.  Pids
+ //! start at 1 and slots are < 8, so the kinds never collide (path/8 is
+ //! the pid, path%8 the kind).  qid.vers carries the pid, as the donor's
+ //! PID(q) does; the path encoding stays an internal choice.
+@@ -68,6 +71,7 @@ const SLOT_ARGS: u64 = 3;
+ const SLOT_CTL: u64 = 4;
+ const SLOT_DIRTY: u64 = 5;
+ const SLOT_SNAP: u64 = 6;
++const SLOT_NS: u64 = 7;
+ 
+ /// The stat(5) wire's name for the root (the donor's procgen DEVDOTDOT
+ /// name, "#p").
+@@ -93,11 +97,12 @@ fn is_eve() -> bool {
+ /// donor's default `p->procmode` (0640, proc.c); status is 0444.  args is
+ /// read-only (0444) because there is no setargs operation. dirty/snap are binary
+ /// files and are listed only when `ProcMigHooks` is registered.
+-const PID_FILES: [(&[u8], u64, u32); 6] = [
++const PID_FILES: [(&[u8], u64, u32); 7] = [
+     (b"args", SLOT_ARGS, 0o444),
+     (b"ctl", SLOT_CTL, 0o640),
+     (b"dirty", SLOT_DIRTY, 0o400),
+     (b"note", SLOT_NOTE, 0o640),
++    (b"ns", SLOT_NS, 0o444),
+     (b"snap", SLOT_SNAP, 0o600),
+     (b"status", SLOT_STATUS, 0o444),
+ ];
+@@ -135,6 +140,8 @@ pub fn set_post_hook(hook: PostHook) {
+ /// clones nothing.
+ pub struct ProcInfo<'a> {
+     pub name: &'a [u8],
++    /// The process's owner (`p->user`), status's second field.
++    pub user: &'a [u8],
+     pub state: &'static str,
+     pub args: &'a [u8],
+     pub pri: u32,
+@@ -145,6 +152,10 @@ pub struct ProcInfo<'a> {
+ /// `ProcInfo` of any lifetime, since the arch side chooses it.
+ pub type ProcInfoHook = for<'a> fn(u64, &'a mut (dyn for<'i> FnMut(ProcInfo<'i>) + 'a)) -> bool;
+ 
++/// The arch side's namespace hook: lends a pid's mount table and the name
++/// of its dot to the callback (`#p/N/ns`); false for no such live process.
++pub type NsHook = for<'a> fn(u64, &'a mut (dyn FnMut(&crate::pgrp::Pgrp, &[u8]) + 'a)) -> bool;
++
+ /// The arch-side proc-table hooks (the note-post hook's
+ /// siblings): `list` returns the LIVE (non-Moribund) pids (the root
+ /// listing's content); `info` lends a pid's status/args data and
+@@ -163,6 +174,11 @@ pub struct ProcHooks {
+     /// call returns when that process has exited, and answers an error to
+     /// a second waiter. It blocks in the writing process's syscall.
+     pub waitstop: fn(u64) -> Result<()>,
++    /// The `kill` ctl verb (the donor's CMkill): the process exits with
++    /// `sys: killed` at its next return to user mode, handler or not.
++    pub kill: fn(u64) -> Result<()>,
++    /// `#p/N/ns`'s mount table.
++    pub ns: NsHook,
+ }
+ 
+ /// The arch-side proc hooks.  Same one-time-publish idiom as POST_HOOK.
+@@ -288,7 +304,7 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
+     } else {
+         let slot = c.qid.path % 8;
+         let ok = match slot {
+-            SLOT_STATUS | SLOT_ARGS | SLOT_DIRTY | SLOT_SNAP => mode == OREAD,
++            SLOT_STATUS | SLOT_ARGS | SLOT_DIRTY | SLOT_SNAP | SLOT_NS => mode == OREAD,
+             SLOT_NOTE | SLOT_CTL => mode == OWRITE,
+             _ => false,
+         };
+@@ -413,7 +429,9 @@ impl PartSink for At<'_> {
+ fn status_parts(pid: u64, sink: &mut dyn PartSink) -> Result<()> {
+     with_info(pid, &mut |info| {
+         sink.part(info.name);
+-        sink.part(b" glenda ");
++        sink.part(b" ");
++        sink.part(info.user);
++        sink.part(b" ");
+         sink.part(info.state.as_bytes());
+         sink.part(b" 0 0 0 0 0 0 0 ");
+         let mut nbuf = [0u8; 20];
+@@ -472,6 +490,19 @@ impl Served {
+     }
+ }
+ 
++/// `#p/N/ns`: the process's mount table in the donor's `bind`/`mount`/`cd`
++/// lines, rendered whole at each read (Harvey's one-entry-per-read walk
++/// is a byte stream here, so `ns` splits it on newlines).
++fn ns_text(pid: u64) -> Result<alloc::vec::Vec<u8>> {
++    let hooks = proc_hooks()?;
++    let mut text = alloc::vec::Vec::new();
++    if (hooks.ns)(pid, &mut |pg, dot| text = pg.ns_text(dot)) {
++        Ok(text)
++    } else {
++        Err("devproc: no such process")
++    }
++}
++
+ /// Serve `content` at `off` into `buf` (the pread convention; EOF = 0 at
+ /// or past the end) — the dir listings and file contents share it.
+ fn serve_at(content: &[u8], buf: &mut [u8], off: u64) -> u64 {
+@@ -541,6 +572,7 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+                 let blob = proc_mig::encode_proc_snap(&data)?;
+                 serve_at(&blob, buf, off)
+             }
++            SLOT_NS => serve_at(&ns_text(c.qid.path / 8)?, buf, off),
+             SLOT_NOTE => return Err("devproc: note files are write-only"),
+             SLOT_CTL => return Err("devproc: ctl files are write-only"),
+             _ => return Err("devproc: read of unknown file"),
+@@ -620,6 +652,16 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
+                     (hooks.set_private)(pid)?;
+                     Ok(buf.len() as u64)
+                 }
++                // The donor's CMkill: `sys: killed`, which no handler can
++                // catch (Proc_exitme + NExit).
++                Some("kill") => {
++                    if arg.is_some() || extra.is_some() {
++                        return Err("devproc: malformed ctl write");
++                    }
++                    let hooks = proc_hooks()?;
++                    (hooks.kill)(pid)?;
++                    Ok(buf.len() as u64)
++                }
+                 // Compatibility no-op; this verb does not set PROC_SEC_NOSWAP.
+                 Some("noswap") => {
+                     if arg.is_some() || extra.is_some() {
+diff --git a/port/src/namec.rs b/port/src/namec.rs
+index dea186fd..66930131 100644
+--- a/port/src/namec.rs
++++ b/port/src/namec.rs
+@@ -95,6 +95,9 @@ fn legacy_gate(c: &Chan) -> core::result::Result<(), Words> {
+ /// string a call copies in. 16 KiB is the largest quick-fit size class.
+ pub const PATHMAX: usize = 16 * 1024;
+ 
++/// The donor's `Enoattach`: RFNOMNT refused a mount or a `#` attach.
++pub const ENOATTACH: &str = "mount/attach disallowed";
++
+ /// What the caller intends — the donor namec's amode decides whether the
+ /// FINAL component crosses a mount point (chan.c: Aopen/Abind domount,
+ /// Amount/Atodir do not).
+@@ -547,6 +550,15 @@ pub fn namec(
+         b'#' => {
+             nomount = true;
+             let (rune, w) = first_rune(&path[1..]).map_err(Words::from)?;
++            // RFNOMNT sandboxing (the donor's namec): pipes, this process's
++            // fds and env, cons and proc stay reachable; nothing else.
++            let noattach = {
++                let node = LockNode::new();
++                pg.lock(&node).noattach()
++            };
++            if noattach && !"|decp".contains(rune) {
++                return Err(Words::from(ENOATTACH));
++            }
+             let after = &path[1 + w..];
+             let (spec, rest_start) = match after.iter().position(|&b| b == b'/') {
+                 Some(i) => (&after[..i], 1 + w + i + 1),
+diff --git a/port/src/namec_tests.rs b/port/src/namec_tests.rs
+index 75f245c8..0fdaf2b7 100644
+--- a/port/src/namec_tests.rs
++++ b/port/src/namec_tests.rs
+@@ -821,3 +821,49 @@ fn audit_t2a_mount_snapshots_balance_open_chan_refs_across_walks_and_redirects()
+     );
+     namec::close_chan(&peer);
+ }
++
++/// RFNOMNT (the donor's `pg->noattach`): `#` attaches other than
++/// `| d e c p` are refused with Enoattach, and the bit survives the
++/// RFNAMEG copy and the RFCNAMEG wipe.
++#[test]
++fn noattach_refuses_sharp_attaches_but_the_sandbox_set_and_is_inherited() {
++    let slash = slash();
++    let pg = Lock::new("pgrp-test", Pgrp::new());
++    let open = |path: &[u8]| namec::namec(path, &slash, &slash, &pg, NamecMode::Open);
++    let srv = open(b"#s").expect("#s attaches before RFNOMNT");
++    namec::close_chan(&srv);
++    {
++        let node = LockNode::new();
++        pg.lock(&node).set_noattach();
++    }
++    let refused = open(b"#s").err().expect("#s refused under RFNOMNT");
++    assert_eq!(refused.as_bytes(), namec::ENOATTACH.as_bytes());
++    for allowed in [b"#p".as_slice(), b"#e", b"#c"] {
++        let c = open(allowed).expect("the sandbox set still attaches");
++        namec::close_chan(&c);
++    }
++    let node = LockNode::new();
++    let g = pg.lock(&node);
++    assert!(g.deep_copy().noattach(), "RFNAMEG keeps it");
++    assert!(g.new_inheriting().noattach(), "RFCNAMEG keeps it");
++    assert!(!Pgrp::new().noattach());
++}
++
++/// `#p/N/ns` order and flags: a replaced point's member has none, later
++/// MBEFORE/MAFTER members are -b/-a, MCREATE is c, lines go in mount-id
++/// order and the dot closes it.
++#[test]
++fn ns_text_is_the_donors_lines_in_mount_order() {
++    let dir = |dev, path: u64, name: &[u8]| {
++        let mut c = Chan::new(dev, crate::dat::Qid { path, vers: 0, typ: 0x80 }, 0);
++        c.path = name.to_vec();
++        c
++    };
++    let mut pg = Pgrp::new();
++    let n = dir(DEV_ROOT, 9, b"/n");
++    pg.bind(dir(DEV_ROOT, 1, b"/a"), &n, pgrp::MREPL).unwrap();
++    pg.bind(dir(DEV_ENV, 0, b""), &n, pgrp::MBEFORE | pgrp::MCREATE).unwrap();
++    pg.bind(dir(DEV_PROC, 0, b""), &n, pgrp::MAFTER).unwrap();
++    let text = String::from_utf8(pg.ns_text(b"")).unwrap();
++    assert_eq!(text, "bind  /a /n\nbind -bc #e /n\nbind -a #p /n\ncd /\n");
++}
+diff --git a/port/src/pgrp.rs b/port/src/pgrp.rs
+index aa1b9f48..47975ee0 100644
+--- a/port/src/pgrp.rs
++++ b/port/src/pgrp.rs
+@@ -76,6 +76,71 @@ struct MountPoint {
+ pub struct Pgrp {
+     mounts: Vec<MountPoint>,
+     next_mountid: u64,
++    /// The donor's `pg->noattach` (RFNOMNT): no mount, and `#` names only
++    /// for `| d e c p`.  Inherited by every group made from this one.
++    noattach: bool,
++    /// What `#p/N/ns` names a mount by: the service it was mounted from
++    /// and its spec, keyed by the mounted root's (devno, qid.path).
++    labels: Vec<MountLabel>,
++}
++
++/// A mount's `ns` words: the donor prints `srvname(mchan)` and `cm->spec`.
++#[derive(Clone)]
++struct MountLabel {
++    devno: u32,
++    path: u64,
++    source: Vec<u8>,
++    spec: Vec<u8>,
++}
++
++/// A `#`-device chan with no walked path is named by its device letter.
++fn device_name(dev: usize) -> &'static [u8] {
++    use crate::dat::*;
++    match dev {
++        DEV_ROOT => b"#/",
++        DEV_CONS => b"#c",
++        DEV_PROC => b"#p",
++        DEV_ENV => b"#e",
++        DEV_PIPE => b"#|",
++        DEV_DUP => b"#d",
++        DEV_SRV => b"#s",
++        DEV_MNT => b"#M",
++        DEV_ETHER => b"#l",
++        DEV_IP => b"#I",
++        DEV_CAP => "#¤".as_bytes(),
++        DEV_SSL => b"#D",
++        DEV_SD => b"#S",
++        DEV_MESH => b"#m",
++        DEV_GPU => b"#G",
++        DEV_DRAW => b"#i",
++        DEV_AUDIO => b"#A",
++        DEV_VIRTIO_PORT => b"#P",
++        DEV_VM => b"#V",
++        _ => b"#?",
++    }
++}
++
++fn chan_name(c: &Chan) -> &[u8] {
++    if c.path.is_empty() { device_name(c.dev) } else { &c.path }
++}
++
++/// The donor's `int2flag`: nothing for no flag, else `-` and the letters.
++fn flag_word(order: u32, mflag: u32) -> Vec<u8> {
++    let mut word = Vec::new();
++    for (bit, letter) in [(MAFTER, b'a'), (MBEFORE, b'b')] {
++        if order == bit {
++            word.push(letter);
++        }
++    }
++    for (bit, letter) in [(MCREATE, b'c'), (MCACHE, b'C')] {
++        if mflag & bit != 0 {
++            word.push(letter);
++        }
++    }
++    if !word.is_empty() {
++        word.insert(0, b'-');
++    }
++    word
+ }
+ 
+ /// Chan identity for mount-table matching (9k eqchanddq with skipvers:
+@@ -131,7 +196,95 @@ fn chans_of(mp: MountPoint) -> Vec<Chan> {
+ 
+ impl Pgrp {
+     pub fn new() -> Pgrp {
+-        Pgrp { mounts: Vec::new(), next_mountid: 1 }
++        Pgrp { mounts: Vec::new(), next_mountid: 1, noattach: false, labels: Vec::new() }
++    }
++
++    /// RFCNAMEG's fresh, empty group: it keeps this one's `noattach`, as
++    /// the donor's sysrfork does (`up->pgrp->noattach = opg->noattach`).
++    pub fn new_inheriting(&self) -> Pgrp {
++        Pgrp { noattach: self.noattach, ..Pgrp::new() }
++    }
++
++    /// RFNOMNT is in force: `mount` and most `#` attaches are refused.
++    pub fn noattach(&self) -> bool {
++        self.noattach
++    }
++
++    /// `rfork(RFNOMNT)`: for this group and every group made from it.
++    pub fn set_noattach(&mut self) {
++        self.noattach = true;
++    }
++
++    /// Record what a mount came from, for `#p/N/ns`: `root` is the attached
++    /// chan the mount inserts, `source` the service file's name.
++    pub fn label_mount(&mut self, root: &Chan, source: &[u8], spec: &[u8]) {
++        self.labels.retain(|l| !(l.devno == root.devno && l.path == root.qid.path));
++        self.labels.push(MountLabel {
++            devno: root.devno,
++            path: root.qid.path,
++            source: source.to_vec(),
++            spec: spec.to_vec(),
++        });
++    }
++
++    fn label_of(&self, to: &Chan) -> Option<&MountLabel> {
++        self.labels.iter().rev().find(|l| l.devno == to.devno && l.path == to.qid.path)
++    }
++
++    /// The donor's `#p/N/ns`: one `bind` or `mount` line per table entry in
++    /// the order they were made (mountid; a union's underlying directory
++    /// just before its first member), then `cd` with the dot's name.  The
++    /// order flag is read from the entry's place around the union's anchor
++    /// (its underlying directory, or the oldest member of a replaced point).
++    pub fn ns_text(&self, dot: &[u8]) -> Vec<u8> {
++        let mut lines: Vec<((u64, u8), Vec<u8>)> = Vec::new();
++        for mp in &self.mounts {
++            let first = mp.chain.iter().map(|e| e.mountid).filter(|&id| id != 0).min().unwrap_or(0);
++            let anchor = mp
++                .chain
++                .iter()
++                .position(|e| e.mountid == 0)
++                .or_else(|| mp.chain.iter().position(|e| e.mountid == first))
++                .unwrap_or(0);
++            let point = if mp.from.path.is_empty() { b"/".as_slice() } else { &mp.from.path };
++            for (i, e) in mp.chain.iter().enumerate() {
++                let order = match i.cmp(&anchor) {
++                    core::cmp::Ordering::Less => MBEFORE,
++                    core::cmp::Ordering::Greater => MAFTER,
++                    core::cmp::Ordering::Equal => MREPL,
++                };
++                let key = if e.mountid == 0 { (first, 0) } else { (e.mountid, 1) };
++                let flag = flag_word(order, e.mflag);
++                let mut line = Vec::new();
++                if e.to.mnt_session().is_some() {
++                    let (source, spec) = match self.label_of(&e.to) {
++                        Some(l) => (l.source.as_slice(), l.spec.as_slice()),
++                        None => (chan_name(&e.to), b"".as_slice()),
++                    };
++                    for (n, word) in [b"mount".as_slice(), &flag, source, point, spec].iter().enumerate() {
++                        if n > 0 {
++                            line.push(b' ');
++                        }
++                        line.extend_from_slice(word);
++                    }
++                } else {
++                    for (n, word) in [b"bind".as_slice(), &flag, chan_name(&e.to), point].iter().enumerate() {
++                        if n > 0 {
++                            line.push(b' ');
++                        }
++                        line.extend_from_slice(word);
++                    }
++                }
++                line.push(b'\n');
++                lines.push((key, line));
++            }
++        }
++        lines.sort_by_key(|(key, _)| *key);
++        let mut out: Vec<u8> = lines.into_iter().flat_map(|(_, line)| line).collect();
++        out.extend_from_slice(b"cd ");
++        out.extend_from_slice(if dot.is_empty() { b"/" } else { dot });
++        out.push(b'\n');
++        out
+     }
+ 
+     /// Drain mount chans at group teardown. The caller must close them
+@@ -316,6 +469,8 @@ impl Pgrp {
+                 })
+                 .collect(),
+             next_mountid: self.next_mountid,
++            noattach: self.noattach,
++            labels: self.labels.clone(),
+         }
+     }
+ 
+diff --git a/port/src/rfork.rs b/port/src/rfork.rs
+index 365fd352..80ed44d0 100644
+--- a/port/src/rfork.rs
++++ b/port/src/rfork.rs
+@@ -1,7 +1,7 @@
+ //! rfork(2) flag bits: the one definition both arch crates import.
+ //!
+-//! Bits 0–6 and 10–14 follow the Plan 9 ABI. Both architectures exclude
+-//! `RFNOMNT` from `RFORK_SUPPORTED` and support r9's `RFNOLEGACY` (18)
++//! Bits 0–6 and 10–14 follow the Plan 9 ABI. Both architectures accept
++//! `RFNOMNT` (the donor's `noattach`) and support r9's `RFNOLEGACY` (18)
+ //! and `RFSTACK` (19).
+ //!
+ //! This file is also compiled into xtask (`#[path]`) to generate
+@@ -28,7 +28,8 @@ rfork_flags! {
+     RFCENVG = 1 << 11;
+     RFCFDG = 1 << 12;
+     RFREND = 1 << 13;
+-    /// Defined by the ABI but rejected by rfork.
++    /// No mounts and no `#` attaches but `| d e c p`, for the group and
++    /// every group made from it (the donor's `noattach`).
+     RFNOMNT = 1 << 14;
+     /// Restrict access to legacy mounts; inherited across fork.
+     RFNOLEGACY = 1 << 18;
+diff --git a/port/tests/devproc_test.rs b/port/tests/devproc_test.rs
+index 18ff0b94..e76e9593 100644
+--- a/port/tests/devproc_test.rs
++++ b/port/tests/devproc_test.rs
+@@ -102,7 +102,36 @@ fn hook_info(pid: u64, lend: &mut dyn FnMut(ProcInfo<'_>)) -> bool {
+     let Some(p) = procs.iter().find(|p| p.pid == pid) else {
+         return false;
+     };
+-    lend(ProcInfo { name: p.name.as_bytes(), state: p.state, args: &p.argv, pri: p.pri });
++    let user: &[u8] = if p.pid == 3 { b"ada" } else { b"glenda" };
++    lend(ProcInfo { name: p.name.as_bytes(), user, state: p.state, args: &p.argv, pri: p.pri });
++    true
++}
++
++/// The pids a `kill` ctl write reached.
++static KILLED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
++
++fn hook_kill(pid: u64) -> port::Result<()> {
++    if !PROCS.lock().unwrap().iter().any(|p| p.pid == pid) {
++        return Err("devproc: no such process");
++    }
++    KILLED.lock().unwrap().push(pid);
++    Ok(())
++}
++
++/// pid 2's mount table: `#c` before /dev, then a pipe after it.
++fn hook_ns(pid: u64, lend: &mut dyn FnMut(&port::pgrp::Pgrp, &[u8])) -> bool {
++    use port::dat::{Chan, DEV_CONS, DEV_PIPE, DEV_ROOT, Qid};
++    use port::pgrp::{MAFTER, MBEFORE, Pgrp};
++    if pid != 2 {
++        return false;
++    }
++    let dir = |dev, path| Chan::new(dev, Qid { path, vers: 0, typ: 0x80 }, 0);
++    let mut dev = dir(DEV_ROOT, 5);
++    dev.path = b"/dev".to_vec();
++    let mut pg = Pgrp::new();
++    pg.bind(dir(DEV_CONS, 0), &dev, MBEFORE).unwrap();
++    pg.bind(dir(DEV_PIPE, 0), &dev, MAFTER).unwrap();
++    lend(&pg, b"/usr/glenda");
+     true
+ }
+ 
+@@ -203,6 +232,8 @@ fn devproc_root_status_args_ctl_and_note_surface() {
+         set_pri: hook_set_pri,
+         set_private: hook_set_private,
+         waitstop: hook_wait_stop,
++        kill: hook_kill,
++        ns: hook_ns,
+     });
+     devproc::set_post_hook(hook_post);
+ 
+@@ -229,7 +260,7 @@ fn devproc_root_status_args_ctl_and_note_surface() {
+     let mut d = devproc::open(&d, OREAD).expect("the pid dir opens OREAD");
+     let n = devproc::read(&mut d, &mut buf, u64::MAX).expect("the pid dir reads");
+     let names: Vec<String> = parse_dir(&buf[..n as usize]).into_iter().map(|e| e.0).collect();
+-    assert_eq!(names, ["args", "ctl", "note", "status"], "the pid dir's file set");
++    assert_eq!(names, ["args", "ctl", "note", "ns", "status"], "the pid dir's file set");
+ 
+     // -- status: ≥12 whitespace-separated fields in devproc.c's order
+     //    (ps.c's tokenizer map: [0] name, [1] user, [2] state,
+@@ -295,6 +326,31 @@ fn devproc_root_status_args_ctl_and_note_surface() {
+         "the verb takes nothing after it"
+     );
+ 
++    // -- kill (the donor's CMkill): one word, for the ADDRESSED pid.
++    assert_eq!(devproc::write(&mut c, b"kill").expect("the kill write"), 4);
++    assert_eq!(KILLED.lock().unwrap().as_slice(), &[2]);
++    assert_eq!(devproc::write(&mut c, b"kill 9"), Err("devproc: malformed ctl write"));
++
++    // -- status's user is the process's own.
++    let d3 = devproc::walk(&root, b"3").unwrap();
++    let mut s3 = devproc::open(&devproc::walk(&d3, b"status").unwrap(), OREAD).unwrap();
++    let n = devproc::read(&mut s3, &mut buf, u64::MAX).unwrap();
++    let text = std::str::from_utf8(&buf[..n as usize]).unwrap();
++    assert_eq!(text.split_whitespace().nth(1), Some("ada"), "field 1 is p->user: {text}");
++
++    // -- ns: the mount table in the donor's lines, then cd; read-only.
++    let ns = devproc::walk(&d, b"ns").expect("walk ns");
++    assert!(devproc::open(&ns, OWRITE).is_err(), "ns opens OREAD only");
++    let mut ns = devproc::open(&ns, OREAD).expect("ns opens OREAD");
++    let n = devproc::read(&mut ns, &mut buf, 0).expect("ns reads");
++    assert_eq!(
++        std::str::from_utf8(&buf[..n as usize]).unwrap(),
++        "bind  /dev /dev\nbind -b #c /dev\nbind -a #| /dev\ncd /usr/glenda\n"
++    );
++    let ns4 = devproc::walk(&d4, b"ns").unwrap();
++    let mut ns4 = devproc::open(&ns4, OREAD).unwrap();
++    assert!(devproc::read(&mut ns4, &mut buf, 0).is_err(), "no table, no such process");
++
+     // -- note: the 04-08 path is byte-identical (Pitfall 5) — a write
+     //    posts the message to the addressed pid via the post hook.
+     let nn = devproc::walk(&d, b"note").expect("walk note");
+diff --git a/port/tests/kdev_parity.rs b/port/tests/kdev_parity.rs
+index 9c68a7b9..ded48e09 100644
+--- a/port/tests/kdev_parity.rs
++++ b/port/tests/kdev_parity.rs
+@@ -157,7 +157,13 @@ fn hook_info(pid: u64, lend: &mut dyn FnMut(ProcInfo<'_>)) -> bool {
+     let Some(p) = procs.iter().find(|p| p.pid == pid) else {
+         return false;
+     };
+-    lend(ProcInfo { name: p.name.as_bytes(), state: p.state, args: &p.argv, pri: p.pri });
++    lend(ProcInfo {
++        name: p.name.as_bytes(),
++        user: b"glenda",
++        state: p.state,
++        args: &p.argv,
++        pri: p.pri,
++    });
+     true
+ }
+ 
+@@ -195,6 +201,8 @@ fn install_proc_hooks() {
+             set_pri: hook_set_pri,
+             set_private: hook_set_private,
+             waitstop: hook_wait_stop,
++            kill: hook_wait_stop,
++            ns: |_, _| false,
+         });
+         devproc::set_post_hook(hook_post);
+     });
+@@ -855,7 +863,7 @@ fn devproc_parity_qids_ctl_pri_and_note_bound() {
+     let files = listing(&lb[..n]);
+     assert_eq!(
+         files.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+-        ["args", "ctl", "note", "status"]
++        ["args", "ctl", "note", "ns", "status"]
+     );
+     for f in &files {
+         assert_eq!(f.vers, 2, "every per-pid file carries the pid in qid.vers");
+diff --git a/port/tests/proc_mig_test.rs b/port/tests/proc_mig_test.rs
+index c21c4552..ec833f4f 100644
+--- a/port/tests/proc_mig_test.rs
++++ b/port/tests/proc_mig_test.rs
+@@ -286,7 +286,7 @@ fn hook_info(pid: u64, lend: &mut dyn FnMut(devproc::ProcInfo<'_>)) -> bool {
+     if ![PID, PID_PRIVATE, PID_NOSWAP].contains(&pid) {
+         return false;
+     }
+-    lend(devproc::ProcInfo { name: b"mig", state: "Running", args: b"mig\0", pri: 0 });
++    lend(devproc::ProcInfo { name: b"mig", user: b"glenda", state: "Running", args: b"mig\0", pri: 0 });
+     true
+ }
+ 
+@@ -310,6 +310,8 @@ fn proc_mig_ctl_dirty_snap_surface() {
+         set_pri: hook_pri,
+         set_private: hook_noop,
+         waitstop: hook_noop,
++        kill: hook_noop,
++        ns: |_, _| false,
+     });
+     seed_proc(PID, PROC_SEC_RFCKEY, vec![0x2000, 0x2007, 0x203F]);
+     seed_proc(PID_PRIVATE, PROC_SEC_PRIVATE, vec![0x2001]);
+@@ -318,7 +320,7 @@ fn proc_mig_ctl_dirty_snap_surface() {
+     // -- Before the arch backend registers, the migration files are absent
+     //    from the listing, walkable by name, and read cleanly as unsupported.
+     let names: Vec<String> = pid_listing(PID).into_iter().map(|e| e.0).collect();
+-    assert_eq!(names, ["args", "ctl", "note", "status"], "no migration files without hooks");
++    assert_eq!(names, ["args", "ctl", "note", "ns", "status"], "no migration files without hooks");
+     let mut unsupported = open_pid_file(PID, b"dirty", OREAD);
+     assert_eq!(read_snapshot(&mut unsupported), Err(MIG_NOT_SUPPORTED));
+     let mut unsupported = open_pid_file(PID, b"snap", OREAD);
+@@ -330,7 +332,7 @@ fn proc_mig_ctl_dirty_snap_surface() {
+     // -- With hooks the pid dir advertises the binary pair, read-only.
+     let entries = pid_listing(PID);
+     let names: Vec<&str> = entries.iter().map(|e| e.0.as_str()).collect();
+-    assert_eq!(names, ["args", "ctl", "dirty", "note", "snap", "status"]);
++    assert_eq!(names, ["args", "ctl", "dirty", "note", "ns", "snap", "status"]);
+     let dirty_entry = entries.iter().find(|e| e.0 == "dirty").unwrap();
+     let snap_entry = entries.iter().find(|e| e.0 == "snap").unwrap();
+     assert_eq!(dirty_entry.2, 0o400, "dirty is read-only");
+diff --git a/x86_64/src/main.rs b/x86_64/src/main.rs
+index c367fb15..b8bbfeed 100644
+--- a/x86_64/src/main.rs
++++ b/x86_64/src/main.rs
+@@ -832,6 +832,8 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
+         set_pri: proc::proc_set_pri,
+         set_private: proc::proc_set_private,
+         waitstop: proc::proc_wait_stop,
++        kill: proc::proc_kill,
++        ns: proc::proc_ns,
+     });
+     port::devcons::set_pid_hook(proc::current_pid);
+     // Register dirty tracking, freeze/thaw and snapshot hooks for `#p`.
+diff --git a/x86_64/src/proc.rs b/x86_64/src/proc.rs
+index 7fc2252b..8839a09a 100644
+--- a/x86_64/src/proc.rs
++++ b/x86_64/src/proc.rs
+@@ -2503,6 +2503,9 @@ pub struct Proc {
+     /// `kstrdup(&up->user, to)` — 18-02's AUTH-03, the first r9 kernel
+     /// uid mutation).  No trailing newline (the readstr serve rule).
+     pub user: Vec<u8>,
++    /// The donor's `Proc_exitme` after a `kill` ctl: the next note
++    /// delivery exits with `sys: killed`, handler or not.
++    pub killed: bool,
+ }
+ 
+ impl Proc {
+@@ -2574,6 +2577,7 @@ impl Proc {
+             // readenv, devcap's eve gate) sees the same bytes the
+             // const-serve era produced.
+             user: b"glenda".to_vec(),
++            killed: false,
+         };
+         proc.set_name(name);
+         proc
+@@ -4259,11 +4263,10 @@ pub fn sched_from_moribund() -> ! {
+ /// branch): the CALLER's group becomes a fresh deep COPY when `copy`
+ /// is set (RFNAMEG) or a fresh EMPTY group otherwise (RFCNAMEG).
+ pub fn rfork_namespace_split(proc: &mut Proc, copy: bool) {
+-    let next = if copy {
++    let next = {
+         let node = LockNode::new();
+-        proc.pgrp.lock(&node).deep_copy()
+-    } else {
+-        Pgrp::new()
++        let old = proc.pgrp.lock(&node);
++        if copy { old.deep_copy() } else { old.new_inheriting() }
+     };
+     proc.pgrp = Arc::new(Lock::new("pgrp", next));
+ }
+@@ -4552,6 +4555,7 @@ pub fn proc_info(pid: u64, lend: &mut dyn FnMut(port::devproc::ProcInfo<'_>)) ->
+     }
+     lend(port::devproc::ProcInfo {
+         name: &p.name,
++        user: &p.user,
+         state: state_name(p.state),
+         args: &p.argv,
+         pri: p.pri,
+@@ -4559,6 +4563,49 @@ pub fn proc_info(pid: u64, lend: &mut dyn FnMut(port::devproc::ProcInfo<'_>)) ->
+     true
+ }
+ 
++/// devproc's `kill` ctl (the donor's CMkill): mark the process and queue
++/// `sys: killed` past the queue's cap, waking it, so its next return to
++/// ring 3 exits whatever handler it has.
++pub fn proc_kill(pid: u64) -> Result<()> {
++    let node = LockNode::new();
++    let mut table = PROC_TABLE.lock(&node);
++    let Some(p) = table.procs.iter_mut().flatten().find(|p| p.pid == pid) else {
++        return Err("devproc: no such process");
++    };
++    if p.state == ProcState::Moribund {
++        return Err("devproc: no such process");
++    }
++    const KILLED: &[u8] = b"sys: killed";
++    let mut note = Note { buf: [0; ERRMAX], len: KILLED.len() };
++    note.buf[..KILLED.len()].copy_from_slice(KILLED);
++    p.killed = true;
++    p.note_queue.push_front(note);
++    if p.state == ProcState::Blocked {
++        p.sleep_until = 0;
++        wake_locked(p);
++    }
++    Ok(())
++}
++
++/// devproc's `ns` hook: the pid's mount table and the name of its dot,
++/// lent with PROC_TABLE released (the group has its own lock).
++pub fn proc_ns(pid: u64, lend: &mut dyn FnMut(&Pgrp, &[u8])) -> bool {
++    let (pgrp, dot) = {
++        let node = LockNode::new();
++        let table = PROC_TABLE.lock(&node);
++        let Some(p) = table.procs.iter().flatten().find(|p| p.pid == pid) else {
++            return false;
++        };
++        if p.state == ProcState::Moribund {
++            return false;
++        }
++        (p.pgrp.clone(), p.dot.as_ref().map(|c| c.path.clone()).unwrap_or_default())
++    };
++    let node = LockNode::new();
++    lend(&pgrp.lock(&node), &dot);
++    true
++}
++
+ /// devproc's ctl hook: record the "pri N" write on the ADDRESSED pid.
+ pub fn proc_set_pri(pid: u64, pri: u32) -> Result<()> {
+     let node = LockNode::new();
+@@ -5489,13 +5536,19 @@ fn rfork_copy(
+     // The namespace group: RFNAMEG = fresh COPY; RFCNAMEG = fresh
+     // EMPTY; NEITHER = share.
+     child.pgrp = if flag & RFCNAMEG != 0 {
+-        Arc::new(Lock::new("pgrp", Pgrp::new()))
++        let node = LockNode::new();
++        Arc::new(Lock::new("pgrp", parent.pgrp.lock(&node).new_inheriting()))
+     } else if flag & RFNAMEG != 0 {
+         let node = LockNode::new();
+         Arc::new(Lock::new("pgrp", parent.pgrp.lock(&node).deep_copy()))
+     } else {
+         parent.pgrp.clone()
+     };
++    // RFNOMNT: the child's group takes noattach (shared, the parent's too).
++    if flag & port::rfork::RFNOMNT != 0 {
++        let node = LockNode::new();
++        child.pgrp.lock(&node).set_noattach();
++    }
+     // The env group: the SAME shape.
+     child.env_group = if flag & RFCENVG != 0 {
+         Arc::new(Lock::new("env", EnvGroup::new()))
+diff --git a/x86_64/src/syscall.rs b/x86_64/src/syscall.rs
+index c71a10e3..b6aab75d 100644
+--- a/x86_64/src/syscall.rs
++++ b/x86_64/src/syscall.rs
+@@ -73,14 +73,15 @@ const PWRITE: u64 = 51;
+ const NSEC: u64 = 53;
+ 
+ use port::rfork::{
+-    RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOLEGACY, RFNOTEG, RFNOWAIT,
+-    RFPROC, RFREND, RFSTACK,
++    RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOLEGACY, RFNOMNT, RFNOTEG,
++    RFNOWAIT, RFPROC, RFREND, RFSTACK,
+ };
+ 
+ /// The rfork flags this kernel implements.  Any other bit is rejected
+ /// with "rfork: unsupported flags".  `RFSTACK` rides
+ /// with `RFPROC | RFMEM` and reads a second argument.  `RFNOLEGACY`
+-/// is the bit-18 containment flag (D-10).
++/// is the bit-18 containment flag (D-10).  `RFNOMNT` is the donor's
++/// `noattach` on the resulting name space group.
+ pub(crate) const RFORK_SUPPORTED: u64 = RFPROC
+     | RFMEM
+     | RFFDG
+@@ -92,6 +93,7 @@ pub(crate) const RFORK_SUPPORTED: u64 = RFPROC
+     | RFENVG
+     | RFCENVG
+     | RFCFDG
++    | RFNOMNT
+     | RFNOLEGACY
+     | RFSTACK;
+ 
+@@ -929,6 +931,13 @@ fn sys_mount(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+     if afd != -1 {
+         return err(proc, "mount: auth fd unsupported this era (D-02)");
+     }
++    let noattach = {
++        let node = LockNode::new();
++        proc.pgrp.lock(&node).noattach()
++    };
++    if noattach {
++        return err(proc, port::namec::ENOATTACH);
++    }
+     let old = match copy_user_str(proc, old_va, PATHMAX) {
+         Ok(s) => s,
+         Err(msg) => return err(proc, msg),
+@@ -942,6 +951,7 @@ fn sys_mount(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+         return err(proc, "mount: bad fd");
+     };
+     let legacy_wire = chan.untrusted_wire;
++    let source = chan.path.clone();
+     if proc.no_legacy && legacy_wire {
+         proc.fd_store(fd, chan);
+         return err(proc, "mount: permission denied: RFNOLEGACY");
+@@ -991,6 +1001,8 @@ fn sys_mount(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+     let pg = proc.pgrp.clone();
+     let node = LockNode::new();
+     let mut guard = pg.lock(&node);
++    // What #p/N/ns names this mount by: the service file and the spec.
++    guard.label_mount(&mnt_chan, &source, &aname);
+     let result = guard.bind_reclaim(mnt_chan, &tgt, flag);
+     drop(guard);
+     port::namec::close_chan(&tgt);
+@@ -1857,6 +1869,11 @@ fn sys_rfork(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+         if flag & (RFNAMEG | RFCNAMEG) != 0 {
+             proc::rfork_namespace_split(proc, flag & RFNAMEG != 0);
+         }
++        // RFNOMNT: the group the caller now has takes noattach (sysproc.c).
++        if flag & RFNOMNT != 0 {
++            let node = LockNode::new();
++            proc.pgrp.lock(&node).set_noattach();
++        }
+         if flag & (RFENVG | RFCENVG) != 0 {
+             proc::rfork_env_split(proc, flag & RFENVG != 0);
+         }
+@@ -2611,6 +2628,10 @@ pub(crate) fn deliver_notes(frame: &mut Ureg) {
+     let Some(mut proc) = proc::current() else {
+         return;
+     };
++    // A `kill` ctl is the donor's Proc_exitme: no handler sees it.
++    if proc.killed {
++        exit_tail(&mut proc, b"sys: killed");
++    }
+     // Leave the note queued while a handler is active.
+     if proc.notified {
+         return;
+@@ -4055,7 +4076,7 @@ mod tests {
+     }
+ }
+ 
+-// RFNOLEGACY is supported; RFNOMNT is outside the accepted mask.
++// RFNOLEGACY and RFNOMNT are both in the accepted mask.
+ #[cfg(test)]
+ mod rfork_mask_tests {
+     use super::RFORK_SUPPORTED;
+@@ -4063,12 +4084,12 @@ mod rfork_mask_tests {
+ 
+     #[test]
+     fn rfork_rfnolegacy_is_live() {
+-        assert_eq!(RFORK_SUPPORTED & RFNOMNT, 0, "RFNOMNT must stay outside RFORK_SUPPORTED");
++        assert_eq!(RFORK_SUPPORTED & RFNOMNT, RFNOMNT, "RFNOMNT is the donor's noattach (H20.5)");
+         assert_eq!(
+             RFORK_SUPPORTED & RFNOLEGACY, RFNOLEGACY,
+             "RFNOLEGACY is armed (plan 06-07, D-10)"
+         );
+         assert_eq!(RFORK_SUPPORTED & RFSTACK, RFSTACK, "RFSTACK is implemented (plan 09-16)");
+-        assert_eq!(RFORK_SUPPORTED, 0xc3c7f, "the implemented set is bits 0-6, 10-13, 18 and 19");
++        assert_eq!(RFORK_SUPPORTED, 0xc7c7f, "the implemented set is bits 0-6, 10-14, 18 and 19");
+     }
+ }
