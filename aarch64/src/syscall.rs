@@ -2772,7 +2772,9 @@ pub(crate) fn exit_tail(proc: &mut Proc, msg: &[u8]) -> ! {
     proc.note_queue = VecDeque::new();
     proc.state = ProcState::Moribund;
     let pid = proc.pid;
-    println!("process {pid} exited: \"{}\"", core::str::from_utf8(msg).unwrap_or("<bad utf8>"));
+    if crate::debugflags::proc_trace() {
+        println!("process {pid} exited: \"{}\"", core::str::from_utf8(msg).unwrap_or("<bad utf8>"));
+    }
     // 20-09 (dev_churn, the x86_64 17-02 marker): the per-exit heap
     // line.  The kernel-side churn driver samples the cursor at its own
     // four points; this line gives any churn venue the same vocabulary

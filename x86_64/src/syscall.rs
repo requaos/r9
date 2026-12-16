@@ -2625,7 +2625,9 @@ pub(crate) fn exit_tail(proc: &mut Proc, msg: &[u8]) -> ! {
     proc::sweep_husk_payloads(proc);
     proc.state = ProcState::Moribund;
     let pid = proc.pid;
-    println!("process {pid} exited: \"{}\"", core::str::from_utf8(msg).unwrap_or("<bad utf8>"));
+    if crate::debugflags::proc_trace() {
+        println!("process {pid} exited: \"{}\"", core::str::from_utf8(msg).unwrap_or("<bad utf8>"));
+    }
     // Sample after releasing the process payloads so the churn gate measures
     // retained heap usage rather than the dying process's live allocations.
     #[cfg(dev_churn)]

@@ -218,6 +218,8 @@ fdtput -t x "$DTB" /chosen linux,initrd-start "$HI" "$LO"
 HI=$(printf '0x%x' $((END >> 32)))
 LO=$(printf '0x%x' $((END & 0xffffffff)))
 fdtput -t x "$DTB" /chosen linux,initrd-end "$HI" "$LO"
+# The expect reads `process N exited: "<status>"`, printed only under debug=proc.
+fdtput -t s "$DTB" /chosen bootargs "debug=proc"
 
 R9_SMOKE_LOG="${R9_SMOKE_LOG:-$R9_GATE_OUT/bootstrap-vs-apex-a64.log}"
 rm -f "$R9_SMOKE_LOG"
