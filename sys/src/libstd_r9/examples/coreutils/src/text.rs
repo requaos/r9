@@ -19,6 +19,71 @@ pub fn read_source(name: &str, stdin: &mut dyn BufRead) -> io::Result<Vec<u8>> {
     }
 }
 
+/// A named input read as it arrives, as Bio reads it: the standard input
+/// for `-`, otherwise the file through its own buffer.
+pub enum Input<'a> {
+    Stdin(&'a mut dyn BufRead),
+    File(io::BufReader<std::fs::File>),
+}
+
+impl io::Read for Input<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Input::Stdin(stdin) => stdin.read(buf),
+            Input::File(file) => file.read(buf),
+        }
+    }
+}
+
+impl BufRead for Input<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        match self {
+            Input::Stdin(stdin) => stdin.fill_buf(),
+            Input::File(file) => file.fill_buf(),
+        }
+    }
+
+    fn consume(&mut self, amount: usize) {
+        match self {
+            Input::Stdin(stdin) => stdin.consume(amount),
+            Input::File(file) => file.consume(amount),
+        }
+    }
+}
+
+/// Open `name` for streaming; `-` is the standard input.
+pub fn open_input<'a>(name: &str, stdin: &'a mut dyn BufRead) -> io::Result<Input<'a>> {
+    if name == "-" {
+        Ok(Input::Stdin(stdin))
+    } else {
+        std::fs::File::open(name).map(|file| Input::File(io::BufReader::new(file)))
+    }
+}
+
+/// The next line into `line`, its newline dropped (`Brdline`): `None` at
+/// the end, otherwise whether the line had a newline.  It reads no further
+/// than the newline, so a caller that stops early leaves the rest unread.
+pub fn next_line(source: &mut dyn BufRead, line: &mut Vec<u8>) -> io::Result<Option<bool>> {
+    line.clear();
+    if source.read_until(b'\n', line)? == 0 {
+        return Ok(None);
+    }
+    if line.last() == Some(&b'\n') {
+        line.pop();
+        Ok(Some(true))
+    } else {
+        Ok(Some(false))
+    }
+}
+
+/// The standard input as its own unbuffered descriptor, for the commands
+/// that must leave unread bytes to the next process (`read`) or keep the
+/// writer's record boundaries (`dd`).
+pub fn raw_stdin() -> io::Result<std::fs::File> {
+    use std::os::fd::AsFd;
+    io::stdin().as_fd().try_clone_to_owned().map(std::fs::File::from)
+}
+
 /// Lines without their newlines; a final newline does not make an empty
 /// last line, and an empty input has no lines.
 pub fn lines(bytes: &[u8]) -> Vec<Vec<u8>> {
@@ -155,9 +220,138 @@ pub fn remove_scratch(path: &std::path::Path) {
     let _ = std::fs::remove_dir_all(path);
 }
 
+/// Streaming probes for the commands' tests: an input that notes what had
+/// been written before each further read, and one that never ends.
+#[cfg(test)]
+pub mod feed {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::io::{self, BufRead, Read, Write};
+    use std::rc::Rc;
+
+    #[derive(Clone, Default)]
+    pub struct Shared(pub Rc<RefCell<Vec<u8>>>);
+
+    impl Shared {
+        pub fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.borrow()).into_owned()
+        }
+    }
+
+    impl Write for Shared {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Hands out one chunk per fill.  `seen[i]` is the output as it stood
+    /// when chunk `i` was asked for (the last entry is the ask for EOF).
+    pub struct Feed {
+        chunks: VecDeque<Vec<u8>>,
+        current: Vec<u8>,
+        at: usize,
+        out: Shared,
+        pub seen: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Feed {
+        pub fn new(chunks: &[&[u8]], out: &Shared) -> Feed {
+            Feed {
+                chunks: chunks.iter().map(|chunk| chunk.to_vec()).collect(),
+                current: Vec::new(),
+                at: 0,
+                out: out.clone(),
+                seen: Rc::default(),
+            }
+        }
+    }
+
+    impl Read for Feed {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let available = self.fill_buf()?;
+            let count = available.len().min(buf.len());
+            buf[..count].copy_from_slice(&available[..count]);
+            self.consume(count);
+            Ok(count)
+        }
+    }
+
+    impl BufRead for Feed {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            if self.at == self.current.len() {
+                self.seen.borrow_mut().push(self.out.text());
+                self.current = self.chunks.pop_front().unwrap_or_default();
+                self.at = 0;
+            }
+            Ok(&self.current[self.at..])
+        }
+
+        fn consume(&mut self, amount: usize) {
+            self.at += amount;
+        }
+    }
+
+    /// `line` forever, one line per fill; reading more than `limit` bytes
+    /// panics, so a command that runs to EOF fails its test.
+    pub struct Endless {
+        pub line: Vec<u8>,
+        at: usize,
+        pub served: usize,
+        limit: usize,
+    }
+
+    impl Endless {
+        pub fn new(line: &str, limit: usize) -> Endless {
+            Endless { line: line.as_bytes().to_vec(), at: 0, served: 0, limit }
+        }
+    }
+
+    impl Read for Endless {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let available = self.fill_buf()?;
+            let count = available.len().min(buf.len());
+            buf[..count].copy_from_slice(&available[..count]);
+            self.consume(count);
+            Ok(count)
+        }
+    }
+
+    impl BufRead for Endless {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            if self.at == self.line.len() {
+                self.at = 0;
+            }
+            assert!(self.served <= self.limit, "read {} bytes of an endless input", self.served);
+            Ok(&self.line[self.at..])
+        }
+
+        fn consume(&mut self, amount: usize) {
+            self.at += amount;
+            self.served += amount;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_line_stops_at_the_newline() {
+        let mut source = io::Cursor::new(b"a\nb".to_vec());
+        let mut line = Vec::new();
+        assert_eq!(next_line(&mut source, &mut line).unwrap(), Some(true));
+        assert_eq!(line, b"a");
+        assert_eq!(source.position(), 2);
+        assert_eq!(next_line(&mut source, &mut line).unwrap(), Some(false));
+        assert_eq!(line, b"b");
+        assert_eq!(next_line(&mut source, &mut line).unwrap(), None);
+    }
 
     #[test]
     fn lines_keep_empty_interior_lines_and_drop_one_final_newline() {

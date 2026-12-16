@@ -97,6 +97,9 @@ pub const TOOLS: &[&str] = &[
     "random",
 ];
 
+/// The tools handed the standard input's descriptor unbuffered.
+pub const RAW_STDIN: &[&str] = &["read", "dd"];
+
 /// The names the boot images gave Harvey's tools, kept as aliases: the
 /// chain-family images stage `seq`, `sort` and `awk` as `hseq`, `hsort`
 /// and `hawk`, and the gates typed those names.

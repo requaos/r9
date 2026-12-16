@@ -144,29 +144,8 @@ pub fn run(
             return 2;
         }
     };
-    let mut input = Vec::new();
-    if files.is_empty() {
-        match text::read_source("-", stdin) {
-            Ok(bytes) => input = bytes,
-            Err(error) => {
-                let _ = writeln!(err, "sed: stdin: {error}");
-                return 2;
-            }
-        }
-    } else {
-        for name in &files {
-            match text::read_source(name, stdin) {
-                Ok(mut bytes) => {
-                    input.append(&mut bytes);
-                }
-                Err(error) => {
-                    let _ = writeln!(err, "sed: can't open {name}: {error}");
-                    return 2;
-                }
-            }
-        }
-    }
-    let lines = text::lines(&input);
+    let names: Vec<&str> = if files.is_empty() { vec!["-"] } else { files };
+    let mut input = Lines::new(names, stdin);
     let mut state = State {
         pattern: String::new(),
         hold: String::new(),
@@ -174,24 +153,21 @@ pub fn run(
         append: Vec::new(),
         substituted: false,
     };
-    let mut at = 0usize;
     let mut status = 0;
-    while at < lines.len() {
-        state.pattern = String::from_utf8_lossy(&lines[at]).into_owned();
-        state.line_number = at + 1;
+    while let Some(line) = input.next(err) {
+        state.pattern = line;
+        state.line_number += 1;
         state.substituted = false;
-        let last = at + 1 == lines.len();
         let mut deleted = false;
         let mut quit = false;
         let outcome = execute(
             &mut commands,
             &mut state,
-            &lines,
-            &mut at,
-            last,
+            &mut input,
             quiet,
             global,
             out,
+            err,
             &mut deleted,
             &mut quit,
         );
@@ -209,27 +185,119 @@ pub fn run(
         if quit {
             break;
         }
-        at += 1;
+    }
+    if input.failed && status == 0 {
+        status = 2;
     }
     status
+}
+
+/// The data files catenated and read a line at a time (`gline`).  `$` is
+/// the last line of the last file, known by peeking only when an address
+/// asks, so a line is written before the next one has arrived.
+struct Lines<'a> {
+    names: std::collections::VecDeque<&'a str>,
+    stdin: &'a mut dyn BufRead,
+    file: Option<std::io::BufReader<std::fs::File>>,
+    on_stdin: bool,
+    line: Vec<u8>,
+    failed: bool,
+}
+
+impl<'a> Lines<'a> {
+    fn new(names: Vec<&'a str>, stdin: &'a mut dyn BufRead) -> Lines<'a> {
+        Lines {
+            names: names.into(),
+            stdin,
+            file: None,
+            on_stdin: false,
+            line: Vec::new(),
+            failed: false,
+        }
+    }
+
+    fn source(&mut self) -> Option<&mut dyn BufRead> {
+        if self.on_stdin {
+            Some(&mut *self.stdin)
+        } else {
+            self.file.as_mut().map(|file| file as &mut dyn BufRead)
+        }
+    }
+
+    /// Open the next data file; `false` when none is left.
+    fn advance(&mut self, err: &mut dyn Write) -> bool {
+        self.file = None;
+        self.on_stdin = false;
+        while let Some(name) = self.names.pop_front() {
+            if name == "-" {
+                self.on_stdin = true;
+                return true;
+            }
+            match std::fs::File::open(name) {
+                Ok(file) => {
+                    self.file = Some(std::io::BufReader::new(file));
+                    return true;
+                }
+                Err(error) => {
+                    let _ = writeln!(err, "sed: can't open {name}: {error}");
+                    self.failed = true;
+                }
+            }
+        }
+        false
+    }
+
+    fn next(&mut self, err: &mut dyn Write) -> Option<String> {
+        loop {
+            if self.source().is_none() && !self.advance(err) {
+                return None;
+            }
+            let mut line = std::mem::take(&mut self.line);
+            let source = self.source().expect("a source is open");
+            let read = text::next_line(source, &mut line);
+            self.line = line;
+            match read {
+                Ok(Some(_)) => return Some(String::from_utf8_lossy(&self.line).into_owned()),
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = writeln!(err, "sed: read error: {error}");
+                    self.failed = true;
+                }
+            }
+            if !self.advance(err) {
+                return None;
+            }
+        }
+    }
+
+    /// Whether the line just read is the last: this source is at its end
+    /// and no file is left to enroll.
+    fn is_last(&mut self) -> bool {
+        if !self.names.is_empty() {
+            return false;
+        }
+        match self.source() {
+            Some(source) => source.fill_buf().map(|bytes| bytes.is_empty()).unwrap_or(true),
+            None => true,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn execute(
     commands: &mut [Command],
     state: &mut State,
-    lines: &[Vec<u8>],
-    at: &mut usize,
-    last: bool,
+    input: &mut Lines,
     quiet: bool,
     global: bool,
     out: &mut dyn Write,
+    err: &mut dyn Write,
     deleted: &mut bool,
     quit: &mut bool,
 ) -> Result<(), String> {
     let mut pc = 0usize;
     while pc < commands.len() {
-        let selected = selected(&mut commands[pc], state, last);
+        let selected = selected(&mut commands[pc], state, input);
         if !selected {
             pc += 1;
             continue;
@@ -281,25 +349,23 @@ fn execute(
                 if !quiet {
                     let _ = text::write_line(out, state.pattern.as_bytes());
                 }
-                if *at + 1 >= lines.len() {
+                let Some(line) = input.next(err) else {
                     *quit = true;
                     *deleted = true;
                     return Ok(());
-                }
-                *at += 1;
-                state.line_number = *at + 1;
-                state.pattern = String::from_utf8_lossy(&lines[*at]).into_owned();
+                };
+                state.line_number += 1;
+                state.pattern = line;
             }
             Kind::AppendNext => {
-                if *at + 1 >= lines.len() {
+                let Some(line) = input.next(err) else {
                     *quit = true;
                     *deleted = true;
                     return Ok(());
-                }
-                *at += 1;
-                state.line_number = *at + 1;
+                };
+                state.line_number += 1;
                 state.pattern.push('\n');
-                state.pattern.push_str(&String::from_utf8_lossy(&lines[*at]));
+                state.pattern.push_str(&line);
             }
             Kind::Hold => state.hold.clone_from(&state.pattern),
             Kind::HoldAppend => {
@@ -338,18 +404,16 @@ fn execute(
             }
             Kind::Label(_) => {}
             Kind::Block(mut inner) => {
-                let inner_last = last;
                 let mut inner_deleted = false;
                 let mut inner_quit = false;
                 execute(
                     &mut inner,
                     state,
-                    lines,
-                    at,
-                    inner_last,
+                    input,
                     quiet,
                     global,
                     out,
+                    err,
                     &mut inner_deleted,
                     &mut inner_quit,
                 )?;
@@ -400,19 +464,19 @@ fn jump(commands: &[Command], label: Option<&str>, pc: usize) -> usize {
     pc + 1
 }
 
-fn selected(command: &mut Command, state: &State, last: bool) -> bool {
+fn selected(command: &mut Command, state: &State, input: &mut Lines) -> bool {
     let matched = match (&command.start, &command.end) {
         (None, _) => true,
-        (Some(start), None) => address_matches(start, state, last),
+        (Some(start), None) => address_matches(start, state, input),
         (Some(start), Some(end)) => {
             if command.active {
-                if address_matches(end, state, last) {
+                if address_matches(end, state, input) {
                     command.active = false;
                 }
                 true
-            } else if address_matches(start, state, last) {
+            } else if address_matches(start, state, input) {
                 command.active = true;
-                if address_matches(end, state, last) {
+                if address_matches(end, state, input) {
                     command.active = false;
                 }
                 true
@@ -424,10 +488,10 @@ fn selected(command: &mut Command, state: &State, last: bool) -> bool {
     matched != command.negate
 }
 
-fn address_matches(address: &Address, state: &State, last: bool) -> bool {
+fn address_matches(address: &Address, state: &State, input: &mut Lines) -> bool {
     match address {
         Address::Line(number) => state.line_number == *number,
-        Address::Last => last,
+        Address::Last => input.is_last(),
         Address::Regex(regex) => regex.is_match(&state.pattern),
     }
 }
@@ -815,6 +879,36 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_line_is_edited_before_the_next_is_read() {
+        let out = crate::text::feed::Shared::default();
+        let mut stdin = crate::text::feed::Feed::new(&[b"a\n", b"b\n", b"c\n"], &out);
+        let code = run(&["s/./x/".to_string()], &mut stdin, &mut out.clone(), &mut Vec::new());
+        assert_eq!(code, 0);
+        assert_eq!(stdin.seen.borrow()[1], "x\n");
+        assert_eq!(out.text(), "x\nx\nx\n");
+    }
+
+    #[test]
+    fn q_stops_reading_an_endless_input() {
+        let mut stdin = crate::text::feed::Endless::new("y\n", 16);
+        let mut out = Vec::new();
+        assert_eq!(run(&["2q".to_string()], &mut stdin, &mut out, &mut Vec::new()), 0);
+        assert_eq!(out, b"y\ny\n");
+    }
+
+    #[test]
+    fn dollar_is_the_last_line_of_the_last_file_even_after_n() {
+        let mut stdin = std::io::Cursor::new(b"1\n2\n3\n".to_vec());
+        let mut out = Vec::new();
+        assert_eq!(run(&["-n".into(), "N;$p".into()], &mut stdin, &mut out, &mut Vec::new()), 0);
+        assert_eq!(out, b"", "a lone third line ends the N without $");
+        let mut stdin = std::io::Cursor::new(b"1\n2\n3\n4\n".to_vec());
+        let mut out = Vec::new();
+        assert_eq!(run(&["-n".into(), "N;$p".into()], &mut stdin, &mut out, &mut Vec::new()), 0);
+        assert_eq!(out, b"3\n4\n");
+    }
 
     fn args(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|part| part.to_string()).collect()
