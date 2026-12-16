@@ -9,6 +9,7 @@
 
 mod allocator;
 mod cache;
+mod debugflags;
 mod deviceutil;
 mod io;
 mod kmem;
@@ -584,6 +585,7 @@ pub extern "C" fn main9(dtb_va: usize) {
         #[cfg(all(dev_exec, any(not(dev_churn), dev_bootchain)))]
         {
             let bootargs = platform::bootconf::read_bootargs(&dt);
+            debugflags::arm(bootargs.as_bytes());
             if port::aead_loop::maybe_start_from_cmdline(
                 core::str::from_utf8(bootargs.as_bytes()).unwrap_or(""),
             ) {

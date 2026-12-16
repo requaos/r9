@@ -4046,7 +4046,7 @@ pub(crate) fn sched_loop() -> ! {
             Some(ctx) => unsafe { swtch::swtch(&mut *sched_context(), &*ctx) }
             None => {
                 all_blocked += 1;
-                if all_blocked == 200_000 {
+                if all_blocked == 200_000 && crate::debugflags::take_wedge_dump() {
                     println!("wedgedbg: fully idle — dumping (pipe-RPC wedge shape)");
                     dump_proc_states();
                 }
