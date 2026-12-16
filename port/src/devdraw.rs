@@ -4,7 +4,7 @@
 //! its own `Framebuffer2D` and returns that client's exclusive `ctl`, as in
 //! draw(3): the 144-byte info read, 4-byte image-id writes and r9's text
 //! verbs.  `data` carries the Plan 9 binary opcode stream
-//! (`b c d D e E f L n N o O p P r v y Y`) and reads back an `r` result; `refresh`
+//! (`b c d D e E f i l L n N o O p P r s v x y Y`) and reads back an `r` result; `refresh`
 //! blocks for 20-byte `id rect` records; `colormap` is 256 text lines.
 //!
 //! Every image carries `gpu_res_id: Option<u32>`.  When a `'d'` that
@@ -622,6 +622,8 @@ pub struct DrawClient {
     refresh_waiters: usize,
     refresh_wake: bool,
     colormap: Vec<u8>,
+    /// `i`: the font caches made of this client's images, by image id.
+    fonts: BTreeMap<u32, FontCache>,
     label: String,
     /// Local image ids attached via `b'n'` mapped to `(owner_client, owner_image)`.
     named_links: BTreeMap<u32, (u32, u32)>,
@@ -673,6 +675,7 @@ impl DrawClient {
             refresh_waiters: 0,
             refresh_wake: false,
             colormap,
+            fonts: BTreeMap::new(),
             label: String::new(),
             named_links: BTreeMap::new(),
             infoid: Some(0),
@@ -1409,6 +1412,7 @@ impl DrawDevice {
             // `D val[1]` toggles server debugging, which this core does not print.
             b'D' => require_len(packet, 2),
             b'L' | b'p' | b'P' | b'e' | b'E' => self.primitive(client_id, packet),
+            b'i' | b'l' | b's' | b'x' => self.font_op(client_id, packet),
             b'f' => {
                 require_len(packet, 5)?;
                 let id = read_u32(packet, 1)?;
@@ -1420,6 +1424,7 @@ impl DrawDevice {
                     return Err(DrawError::BadImage(id).message());
                 }
                 client.named_links.remove(&id);
+                client.fonts.remove(&id);
                 self.named.retain(|_, (owner, image)| !(*owner == client_id && *image == id));
                 for other in self.clients.values_mut() {
                     other.named_links.retain(|_, &mut link| link != (client_id, id));
@@ -2202,6 +2207,263 @@ impl DrawDevice {
 }
 
 // ---------------------------------------------------------------------------
+// Font cache: Harvey devdraw.c `i l s x` and `drawchar`
+// ---------------------------------------------------------------------------
+
+/// devdraw.c `'i'`: at most 4096 glyphs per cache image.
+pub const MAX_FONT_CHARS: u32 = 4096;
+/// The glyph slots one client may hold across its cache images (an r9
+/// bound; Harvey has none): 16 full caches, 768 KiB of [`FontChar`]s.
+pub const MAX_CLIENT_FONT_CHARS: usize = 16 * MAX_FONT_CHARS as usize;
+
+/// devdraw.c `FChar` (107): one cached glyph cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FontChar {
+    pub minx: i32,
+    pub maxx: i32,
+    pub miny: u8,
+    pub maxy: u8,
+    pub left: i8,
+    pub width: u8,
+}
+
+/// The `i` state of a cache image: a fixed array sized once, as Harvey's
+/// `malloc(ni*sizeof(FChar))`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FontCache {
+    pub ascent: u8,
+    pub chars: Box<[FontChar]>,
+}
+
+impl DrawClient {
+    /// The font cache `i` made of image `id`, if any.
+    pub fn font(&self, id: u32) -> Option<&FontCache> {
+        self.fonts.get(&id)
+    }
+
+    /// Swap image `id`'s clip rectangle, returning the old one.
+    fn swap_clipr(&mut self, id: u32, clipr: Rect) -> Option<Rect> {
+        let slot =
+            if id == 0 { &mut self.screen.clipr } else { &mut self.images.get_mut(&id)?.clipr };
+        Some(core::mem::replace(slot, clipr))
+    }
+}
+
+/// devdraw.c `drawrectangle`: four words, unchecked.
+fn raw_rect(packet: &[u8], at: usize) -> Result<Rect> {
+    Ok(Rect::from_coords(
+        read_i32(packet, at)?,
+        read_i32(packet, at + 4)?,
+        read_i32(packet, at + 8)?,
+        read_i32(packet, at + 12)?,
+    ))
+}
+
+/// One `s`/`x` message, parsed.
+struct StringMsg {
+    dst: u32,
+    src: u32,
+    font: u32,
+    p: Point,
+    sp: Point,
+    bg: Option<(u32, Point)>,
+}
+
+impl DrawDevice {
+    /// `i`, `l`, `s` and `x` (devdraw.c 1662-1713, 1949-2014).
+    fn font_op(&mut self, client_id: u32, packet: &[u8]) -> Result<()> {
+        match packet[0] {
+            // i fontid[4] nchars[4] ascent[1]
+            b'i' => {
+                require_len(packet, 10)?;
+                let id = read_u32(packet, 1)?;
+                if id == 0 {
+                    return Err("devdraw: cannot use display as font");
+                }
+                self.meta_or(client_id, id)?;
+                let n = read_u32(packet, 5)?;
+                if n == 0 || n > MAX_FONT_CHARS {
+                    return Err("devdraw: bad font size (4096 chars max)");
+                }
+                let client = self.client_mut_or(client_id)?;
+                let held: usize = client
+                    .fonts
+                    .iter()
+                    .filter(|(k, _)| **k != id)
+                    .map(|(_, f)| f.chars.len())
+                    .sum();
+                if held + n as usize > MAX_CLIENT_FONT_CHARS {
+                    return Err("devdraw: no memory for font");
+                }
+                let chars = alloc::vec![FontChar::default(); n as usize].into_boxed_slice();
+                client.fonts.insert(id, FontCache { ascent: packet[9], chars });
+                Ok(())
+            }
+            // l fontid[4] srcid[4] index[2] R[16] P[8] left[1] width[1]
+            b'l' => {
+                require_len(packet, 37)?;
+                let font_id = read_u32(packet, 1)?;
+                self.meta_or(client_id, font_id)?;
+                let n = self
+                    .clients
+                    .get(&client_id)
+                    .and_then(|c| c.font(font_id))
+                    .map_or(0, |f| f.chars.len());
+                if n == 0 {
+                    return Err("devdraw: image not a font");
+                }
+                let src_id = read_u32(packet, 5)?;
+                self.meta_or(client_id, src_id)?;
+                let ci = usize::from(u16::from_le_bytes([packet[9], packet[10]]));
+                if ci >= n {
+                    return Err("devdraw: character index out of range");
+                }
+                let r = raw_rect(packet, 11)?;
+                let p = Point::new(read_i32(packet, 27)?, read_i32(packet, 31)?);
+                // memdraw(font->image, r, src, p, memopaque, p, S): the client op stays.
+                self.memdraw(client_id, font_id, r, src_id, p, None, OP_S)?;
+                let client = self.client_mut_or(client_id)?;
+                if let Some(slot) = client.fonts.get_mut(&font_id).and_then(|f| f.chars.get_mut(ci))
+                {
+                    *slot = FontChar {
+                        minx: r.min.x,
+                        maxx: r.max.x,
+                        miny: r.min.y as u8,
+                        maxy: r.max.y as u8,
+                        left: packet[35] as i8,
+                        width: packet[36],
+                    };
+                }
+                Ok(())
+            }
+            // s dstid[4] srcid[4] fontid[4] P[8] clipr[16] sp[8] ni[2] index[2n];
+            // x adds bgid[4] bgpt[8] before the indices
+            _ => {
+                let head = if packet[0] == b'x' { 59 } else { 47 };
+                if packet.len() < head {
+                    return Err(DrawError::Truncated.message());
+                }
+                let dst = read_u32(packet, 1)?;
+                self.meta_or(client_id, dst)?;
+                let src = read_u32(packet, 5)?;
+                self.meta_or(client_id, src)?;
+                let font = read_u32(packet, 9)?;
+                let font_dy = self.meta_or(client_id, font)?.rect.dy();
+                if self
+                    .clients
+                    .get(&client_id)
+                    .and_then(|c| c.font(font))
+                    .is_none_or(|f| f.chars.is_empty())
+                {
+                    return Err("devdraw: image not a font");
+                }
+                let ni = usize::from(u16::from_le_bytes([packet[45], packet[46]]));
+                require_len(packet, head + 2 * ni)?;
+                let index = &packet[head..];
+                let bg = if head == 59 {
+                    let q = Point::new(read_i32(packet, 51)?, read_i32(packet, 55)?);
+                    Some((read_u32(packet, 47)?, q))
+                } else {
+                    None
+                };
+                let msg = StringMsg {
+                    dst,
+                    src,
+                    font,
+                    p: Point::new(read_i32(packet, 13)?, read_i32(packet, 17)?),
+                    sp: Point::new(read_i32(packet, 37)?, read_i32(packet, 41)?),
+                    bg,
+                };
+                // dst->clipr = r for the message, restored after it.
+                let clipr = raw_rect(packet, 21)?;
+                let saved = self.client_mut_or(client_id)?.swap_clipr(dst, clipr);
+                let op = self.take_op(client_id)?;
+                let mark = self.client_mut_or(client_id)?.dirty.len();
+                // The cache leaves the table for the message instead of being
+                // copied; memdraw reads the cache image, never the glyph table.
+                let client = self.client_mut_or(client_id)?;
+                let cache = client.fonts.remove(&font).unwrap_or_default();
+                let result = self.string(client_id, &msg, &cache, font_dy, index, op);
+                if let Some(client) = self.clients.get_mut(&client_id) {
+                    client.fonts.insert(font, cache);
+                    if let Some(old) = saved {
+                        client.swap_clipr(dst, old);
+                    }
+                }
+                self.fold_dirty(client_id, mark);
+                result
+            }
+        }
+    }
+
+    /// The body of `s`/`x` with the message clipr installed on `dst`:
+    /// metered first (a span per glyph plus its visible pixels, as for the
+    /// primitives), then drawn.  `index` holds the 2-byte glyph indices.
+    fn string(
+        &mut self,
+        client_id: u32,
+        m: &StringMsg,
+        font: &FontCache,
+        font_dy: i32,
+        index: &[u8],
+        op: u8,
+    ) -> Result<()> {
+        let glyphs =
+            || index.chunks_exact(2).map(|c| usize::from(u16::from_le_bytes([c[0], c[1]])));
+        let ascent = i32::from(font.ascent);
+        let cell = |q: Point, fc: &FontChar| {
+            let (miny, maxy) = (i32::from(fc.miny), i32::from(fc.maxy));
+            let x0 = q.x + i32::from(fc.left);
+            let y0 = q.y - (ascent - miny);
+            Rect::from_coords(x0, y0, x0 + (fc.maxx - fc.minx), y0 + (maxy - miny))
+        };
+        let dmeta = self.meta_or(client_id, m.dst)?;
+        let clip = dmeta.clipr.intersect(dmeta.rect);
+        let visible = |r: Rect| {
+            clip.and_then(|c| c.intersect(r))
+                .map_or(0, |v| v.width_usize() as u64 * v.height_usize() as u64)
+        };
+        let mut meter = Meter::default();
+        let mut bg_rect = None;
+        if let Some((bg, _)) = m.bg {
+            self.meta_or(client_id, bg)?;
+            let top = m.p.y - ascent;
+            let mut r = Rect::from_coords(m.p.x, top, m.p.x, top + font_dy);
+            for ci in glyphs() {
+                let fc = font.chars.get(ci).ok_or("devdraw: character index out of range")?;
+                r.max.x += i32::from(fc.width);
+            }
+            meter.charge(SPAN_UNITS + visible(r));
+            bg_rect = Some(r);
+        }
+        let mut q = m.p;
+        for ci in glyphs() {
+            // A bad index stops here when drawn, so it stops the count too.
+            let Some(fc) = font.chars.get(ci) else { break };
+            meter.charge(SPAN_UNITS + visible(cell(q, fc)));
+            q.x += i32::from(fc.width);
+        }
+        if meter.units > MAX_MESSAGE_UNITS {
+            return Err("devdraw: draw message over the work budget");
+        }
+        if let (Some(r), Some((bg, q))) = (bg_rect, m.bg) {
+            self.memdraw(client_id, m.dst, r, bg, q, None, op)?;
+        }
+        let (mut q, mut sp) = (m.p, m.sp);
+        for ci in glyphs() {
+            let fc = *font.chars.get(ci).ok_or("devdraw: character index out of range")?;
+            // drawchar: the glyph cell, the cache image as mask at (minx, miny).
+            let sp1 = Point::new(sp.x + i32::from(fc.left), sp.y + i32::from(fc.miny));
+            let mask = Some((m.font, Point::new(fc.minx, i32::from(fc.miny))));
+            self.memdraw(client_id, m.dst, cell(q, &fc), m.src, sp1, mask, op)?;
+            q.x += i32::from(fc.width);
+            sp.x += i32::from(fc.width);
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Packet helpers
 // ---------------------------------------------------------------------------
 
@@ -2262,6 +2524,15 @@ fn packet_len(client: &DrawClient, pending: &[u8]) -> Result<Option<usize>> {
             Some(len) => len,
             None => return Ok(None),
         },
+        b'i' => 10,
+        b'l' => 37,
+        b's' | b'x' => {
+            if pending.len() < 47 {
+                return Ok(None);
+            }
+            let head = if op == b'x' { 59 } else { 47 };
+            head + 2 * usize::from(u16::from_le_bytes([pending[45], pending[46]]))
+        }
         b'f' => 5,
         b'o' => 21,
         b'O' => 2,
@@ -4994,5 +5265,261 @@ mod h8a_tests {
         let bad_src = words(b'E', &[1, 9, 9, 9, 4, 4, 0, 0, 0, 0, 0]);
         assert_eq!(fx.send(&bad_src), Err(DrawError::BadImage(9).message()));
         assert_eq!(count(&fx.pixels(), RED), 0);
+    }
+}
+
+#[cfg(test)]
+mod h8b_tests {
+    //! `i l s x` through the `data` file; messages laid out at Harvey
+    //! libdraw font.c / string.c offsets, glyph placement as devdraw.c
+    //! `drawchar` (887).
+    use super::*;
+
+    const BLACK: u32 = 0x0000_00FF;
+    const RED: u32 = 0xFF00_00FF;
+    const BLUE: u32 = 0x0000_FFFF;
+    const SIDE: i32 = 64;
+    const BIG: Rect = Rect::from_coords(-0x3FFF_FFFF, -0x3FFF_FFFF, 0x3FFF_FFFF, 0x3FFF_FFFF);
+    const FULL: Rect = Rect::from_coords(0, 0, SIDE, SIDE);
+
+    struct Fx {
+        dev: DrawDevice,
+        id: u32,
+        data: Chan,
+    }
+
+    fn words(op: u8, w: &[i32]) -> Vec<u8> {
+        let mut a = alloc::vec![op];
+        for v in w {
+            a.extend_from_slice(&v.to_le_bytes());
+        }
+        a
+    }
+
+    fn alloc(id: u32, chan: u32, rect: Rect, clipr: Rect, repl: bool, color: u32) -> Vec<u8> {
+        let mut p = alloc::vec![0u8; 51];
+        p[0] = b'b';
+        p[1..5].copy_from_slice(&id.to_le_bytes());
+        p[10..14].copy_from_slice(&chan.to_le_bytes());
+        p[14] = u8::from(repl);
+        p[15..31].copy_from_slice(&rect_bytes(rect));
+        p[31..47].copy_from_slice(&rect_bytes(clipr));
+        p[47..51].copy_from_slice(&color.to_le_bytes());
+        p
+    }
+
+    /// font.c: 'i' a+1 id, a+5 ncache, a[9] ascent.
+    fn init(id: i32, n: i32, ascent: u8) -> Vec<u8> {
+        let mut a = words(b'i', &[id, n]);
+        a.push(ascent);
+        a
+    }
+
+    /// font.c loadchar: a+1 cache, a+5 bits, a+9 index[2], a+11 R, a+27 P, a[35] left, a[36] width.
+    fn load(
+        font: i32,
+        src: i32,
+        index: u16,
+        r: [i32; 4],
+        p: [i32; 2],
+        left: i8,
+        width: u8,
+    ) -> Vec<u8> {
+        let mut a = words(b'l', &[font, src]);
+        a.extend_from_slice(&index.to_le_bytes());
+        a.extend(words(0, &[r[0], r[1], r[2], r[3], p[0], p[1]]).into_iter().skip(1));
+        a.extend_from_slice(&[left as u8, width]);
+        a
+    }
+
+    /// string.c _string: b+1 dst, b+5 src, b+9 font, b+13 P, b+21 clipr,
+    /// b+37 sp, b+45 n, ['x': b+47 bg, b+51 bgp], then the indices.
+    fn string(p: [i32; 2], clipr: Rect, indices: &[u16], bg: Option<(i32, [i32; 2])>) -> Vec<u8> {
+        let c = clipr;
+        let op = if bg.is_some() { b'x' } else { b's' };
+        let mut a = words(op, &[1, 2, 3, p[0], p[1], c.min.x, c.min.y, c.max.x, c.max.y, 0, 0]);
+        a.extend_from_slice(&(indices.len() as u16).to_le_bytes());
+        if let Some((id, q)) = bg {
+            a.extend(words(0, &[id, q[0], q[1]]).into_iter().skip(1));
+        }
+        for i in indices {
+            a.extend_from_slice(&i.to_le_bytes());
+        }
+        a
+    }
+
+    /// Image 1 black dst, 2 red tile, 5 blue tile, 4 a GREY8 subfont whose
+    /// glyph 0 is a 3x4 block at rows 1..5 and glyph 1 a bar at column 5;
+    /// image 3 the 2-glyph cache (ascent 5) loaded from it.
+    fn fixture() -> Fx {
+        let mut dev = DrawDevice::with_screen(SIDE as u32, SIDE as u32);
+        let root = dev.attach();
+        let new = dev.walk(&root, b"new").expect("walk new");
+        let new = dev.open(&new, ORDWR).expect("open new");
+        let id = qid_client(new.qid.path);
+        let dir = dev.walk(&root, id.to_string().as_bytes()).expect("client dir");
+        let data = dev.walk(&dir, b"data").expect("walk data");
+        let data = dev.open(&data, OWRITE).expect("open data");
+        let mut fx = Fx { dev, id, data };
+        let tile = Rect::from_coords(0, 0, 1, 1);
+        let cell = Rect::from_coords(0, 0, 8, 6);
+        fx.send(&alloc(1, CHAN_RGBA32, FULL, FULL, false, BLACK)).expect("dst");
+        fx.send(&alloc(2, CHAN_RGBA32, tile, BIG, true, RED)).expect("red");
+        fx.send(&alloc(5, CHAN_RGBA32, tile, BIG, true, BLUE)).expect("blue");
+        fx.send(&alloc(3, CHAN_GREY8, cell, cell, false, 0)).expect("cache");
+        fx.send(&alloc(4, CHAN_GREY8, cell, cell, false, 0)).expect("subfont");
+        let mut y = words(b'y', &[4, 0, 0, 8, 6]);
+        let mut raster = [0u8; 48];
+        for row in 1..5 {
+            raster[row * 8..row * 8 + 3].fill(0xFF);
+            raster[row * 8 + 5] = 0xFF;
+        }
+        y.extend_from_slice(&raster);
+        fx.send(&y).expect("subfont bits");
+        fx.send(&init(3, 2, 5)).expect("i");
+        fx.send(&load(3, 4, 0, [0, 0, 4, 6], [0, 0], 0, 4)).expect("l 0");
+        fx.send(&load(3, 4, 1, [4, 0, 8, 6], [4, 0], 1, 3)).expect("l 1");
+        fx
+    }
+
+    impl Fx {
+        fn send(&mut self, bytes: &[u8]) -> Result<u64> {
+            self.dev.write(&mut self.data, bytes, 0)
+        }
+
+        fn at(&self, x: i32, y: i32) -> u32 {
+            self.dev.client(self.id).unwrap().pixel(1, x, y).unwrap()
+        }
+
+        fn client(&self) -> &DrawClient {
+            self.dev.client(self.id).unwrap()
+        }
+    }
+
+    #[test]
+    fn l_fills_the_cache_cell_and_records_fchar() {
+        let fx = fixture();
+        let font = fx.client().font(3).expect("font");
+        assert_eq!(font.ascent, 5);
+        let g = FontChar { minx: 4, maxx: 8, miny: 0, maxy: 6, left: 1, width: 3 };
+        assert_eq!(font.chars[1], g);
+        let cache = fx.client().image(3).unwrap();
+        assert_eq!(cache.pixel(5, 2), Some(0xFFFF_FFFF), "subfont bar copied with S");
+        assert_eq!(cache.pixel(6, 2).map(|p| p >> 8), Some(0));
+    }
+
+    #[test]
+    fn s_places_glyphs_as_drawchar() {
+        let mut fx = fixture();
+        fx.send(&string([10, 20], FULL, &[0, 1, 0], None)).expect("s");
+        // Cell top = baseline 20 - ascent 5; glyph rows 1..5 land on 16..20.
+        // Glyph 0 at x 10..13, glyph 1's bar at 14+1+1, glyph 0 again at 17..20.
+        let row: Vec<u32> = (10..21).map(|x| fx.at(x, 17)).collect();
+        let r = RED;
+        let k = BLACK;
+        assert_eq!(row, [r, r, r, k, k, k, r, r, r, r, k]);
+        assert_eq!((fx.at(10, 15), fx.at(10, 16), fx.at(10, 19), fx.at(10, 20)), (k, r, r, k));
+        let dirty = fx.dev.client_mut(fx.id).unwrap().take_dirty();
+        assert_eq!(dirty.last(), Some(&Rect::from_coords(10, 15, 21, 21)), "one folded rect");
+    }
+
+    #[test]
+    fn x_paints_the_background_and_the_message_clipr_replaces_the_dst_clip() {
+        let mut fx = fixture();
+        let narrow = Rect::from_coords(0, 0, 12, SIDE);
+        fx.send(&string([10, 20], narrow, &[0, 1], Some((5, [0, 0])))).expect("x");
+        assert_eq!(fx.at(10, 17), RED, "glyph");
+        assert_eq!(fx.at(10, 15), BLUE, "background over the cell height");
+        assert_eq!(fx.at(11, 20), BLUE, "row 20 is the last cell row");
+        assert_eq!(fx.at(10, 21), BLACK);
+        assert_eq!(fx.at(12, 15), BLACK, "clipped by the message clipr");
+        assert_eq!(fx.client().image(1).unwrap().clipr, FULL, "dst clipr restored");
+    }
+
+    #[test]
+    fn the_op_is_consumed_by_s_not_by_l() {
+        let mut fx = fixture();
+        fx.send(&[b'O', OP_CLEAR]).expect("O");
+        fx.send(&load(3, 4, 0, [0, 0, 4, 6], [0, 0], 0, 4)).expect("l uses S");
+        assert_eq!(fx.client().op, OP_CLEAR, "l keeps the pending op");
+        assert_eq!(fx.client().image(3).unwrap().pixel(0, 2), Some(0xFFFF_FFFF));
+        fx.send(&string([10, 20], FULL, &[0], None)).expect("s with Clear");
+        assert_eq!(fx.at(10, 17), 0, "the glyph cleared");
+        // Clear is alphacalc0 (M draw.c 811): it zeroes the whole clipped cell
+        // whatever the mask says, so the cell's empty top row goes too.
+        assert_eq!(fx.at(10, 15), 0, "Clear ignores the cache mask");
+        assert_eq!(fx.at(14, 17), BLACK, "outside the cell");
+        assert_eq!(fx.client().op, OP_SOVERD);
+    }
+
+    #[test]
+    fn bad_font_messages_are_refused_as_harvey() {
+        let mut fx = fixture();
+        assert_eq!(fx.send(&init(0, 1, 1)), Err("devdraw: cannot use display as font"));
+        assert_eq!(fx.send(&init(9, 1, 1)), Err(DrawError::BadImage(9).message()));
+        assert_eq!(fx.send(&init(3, 4097, 1)), Err("devdraw: bad font size (4096 chars max)"));
+        assert_eq!(fx.send(&init(3, 0, 1)), Err("devdraw: bad font size (4096 chars max)"));
+        let not_font = load(1, 4, 0, [0, 0, 1, 1], [0, 0], 0, 1);
+        assert_eq!(fx.send(&not_font), Err("devdraw: image not a font"));
+        let past_end = load(3, 4, 2, [0, 0, 1, 1], [0, 0], 0, 1);
+        assert_eq!(fx.send(&past_end), Err("devdraw: character index out of range"));
+
+        // s draws the glyphs before a bad index; x checks every index first.
+        let bad = Err("devdraw: character index out of range");
+        assert_eq!(fx.send(&string([10, 20], FULL, &[0, 7], None)), bad);
+        assert_eq!(fx.at(10, 17), RED);
+        assert_eq!(fx.send(&string([30, 40], FULL, &[0, 7], Some((5, [0, 0])))), bad);
+        assert_eq!((fx.at(30, 37), fx.at(30, 35)), (BLACK, BLACK));
+        assert_eq!(fx.client().image(1).unwrap().clipr, FULL, "clipr restored on error");
+
+        // Freeing the cache image drops its glyphs.
+        fx.send(&words(b'f', &[3])).expect("free");
+        assert!(fx.client().font(3).is_none());
+    }
+
+    #[test]
+    fn a_string_over_the_work_budget_is_refused_untouched() {
+        let mut fx = fixture();
+        let big = Rect::from_coords(0, 0, 64, 64);
+        fx.send(&alloc(7, CHAN_GREY8, big, big, false, 0xFFFF_FFFF)).expect("bits");
+        fx.send(&alloc(8, CHAN_GREY8, big, big, false, 0)).expect("cache");
+        fx.send(&init(8, 1, 0)).expect("i");
+        fx.send(&load(8, 7, 0, [0, 0, 64, 64], [0, 0], 0, 0)).expect("one 64x64 cell, width 0");
+        let px = |fx: &Fx| {
+            (0..SIDE)
+                .flat_map(|y| (0..SIDE).map(move |x| (x, y)))
+                .map(|(x, y)| fx.at(x, y))
+                .collect::<Vec<_>>()
+        };
+        let before = px(&fx);
+        let font8 = |n: usize| {
+            let mut a = string([0, 0], FULL, &alloc::vec![0u16; n], None);
+            a[9] = 8;
+            a
+        };
+        // 65535 visible 64x64 cells stacked in place: 268 M pixels.
+        assert_eq!(fx.send(&font8(0xFFFF)), Err("devdraw: draw message over the work budget"));
+        assert!(px(&fx) == before, "no pixel changed");
+        assert!(fx.client().font(8).is_some(), "the cache is back in the table");
+        assert_eq!(fx.client().image(1).unwrap().clipr, FULL);
+        fx.send(&font8(8)).expect("eight cells are fine");
+        assert_eq!(fx.at(5, 5), RED);
+        assert_eq!(fx.client().font(8).map(|f| f.chars.len()), Some(1));
+    }
+
+    #[test]
+    fn a_client_holds_at_most_sixteen_full_caches() {
+        let mut fx = fixture();
+        let cell = Rect::from_coords(0, 0, 1, 1);
+        for id in 10..26 {
+            fx.send(&alloc(id, CHAN_GREY8, cell, cell, false, 0)).expect("cache image");
+        }
+        fx.send(&init(3, 1, 1)).expect("shrink the fixture cache to one glyph");
+        for id in 10..25 {
+            fx.send(&init(id as i32, 4096, 1)).expect("full cache");
+        }
+        assert_eq!(fx.send(&init(25, 4096, 1)), Err("devdraw: no memory for font"));
+        fx.send(&init(25, 4095, 1)).expect("exactly at the bound");
+        fx.send(&init(25, 4095, 1)).expect("re-init replaces, not adds");
     }
 }
