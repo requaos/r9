@@ -639,10 +639,11 @@ mod tests {
         let mut packet = vec![0u8; 51];
         packet[0] = b'b';
         packet[1..5].copy_from_slice(&id.to_le_bytes());
-        packet[14..18].copy_from_slice(&0u32.to_le_bytes());
-        packet[27..31].copy_from_slice(&width.to_le_bytes());
-        packet[31..35].copy_from_slice(&height.to_le_bytes());
-        packet[43..47].copy_from_slice(&width.to_le_bytes());
+        packet[10..14].copy_from_slice(&0u32.to_le_bytes());
+        packet[23..27].copy_from_slice(&width.to_le_bytes());
+        packet[27..31].copy_from_slice(&height.to_le_bytes());
+        packet[39..43].copy_from_slice(&width.to_le_bytes());
+        packet[43..47].copy_from_slice(&height.to_le_bytes());
         packet[47..51].copy_from_slice(&0x1020_3040u32.to_le_bytes());
         server.apply(&packet).unwrap();
     }

@@ -76,3 +76,17 @@ fn landed_server_accepts_every_supported_r9_draw_packet() {
     server.apply(b"v").expect("flush");
     assert!(!server.take_dirty().is_empty());
 }
+
+#[test]
+fn alloc_round_trips_through_the_server_oracle() {
+    let mut server = DevDrawServer::new();
+    let rect = Rectangle::from_coords(-3, 5, 7, 9);
+    let clipr = Rectangle::from_coords(-1, 6, 4, 8);
+    server.apply(&wire::encode_alloc(9, 0, GREY8, true, rect, clipr, 0x1122_33FF)).expect("alloc");
+    let image = server.image(9).unwrap();
+    assert_eq!(image.format, PixelFormat::Grey8);
+    assert!(image.repl);
+    let r = |r: r9term_draw::devdraw_srv::Rect| (r.min.x, r.min.y, r.max.x, r.max.y);
+    assert_eq!(r(image.rect), (-3, 5, 7, 9));
+    assert_eq!(r(image.clipr), (-1, 6, 4, 8));
+}

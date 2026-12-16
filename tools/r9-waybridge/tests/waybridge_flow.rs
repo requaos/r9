@@ -34,7 +34,8 @@ fn simulated_client_emits_exact_rio_commands_and_pixel_upload() {
     let alloc = &draw[0].1;
     assert_eq!(alloc.len(), 51);
     assert_eq!(u32::from_le_bytes(alloc[1..5].try_into().unwrap()), 0x4000_0064);
-    assert_eq!(u32::from_le_bytes(alloc[14..18].try_into().unwrap()), 0x0000_4444);
+    assert_eq!(u32::from_le_bytes(alloc[10..14].try_into().unwrap()), 0x0000_4444);
+    assert_eq!(i32::from_le_bytes(alloc[43..47].try_into().unwrap()), 0x3fff_ffff);
 
     let load = &draw[1].1;
     assert_eq!(load.len(), 21 + pixels.len());

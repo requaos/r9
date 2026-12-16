@@ -393,14 +393,10 @@ fn alloc_packet(id: u32, color: u32) -> Vec<u8> {
     let mut packet = vec![0u8; 51];
     packet[0] = b'b';
     packet[1..5].copy_from_slice(&id.to_le_bytes());
-    packet[14..18].copy_from_slice(&0x4444u32.to_le_bytes());
-    packet[19..23].copy_from_slice(&0i32.to_le_bytes());
-    packet[23..27].copy_from_slice(&0i32.to_le_bytes());
-    packet[27..31].copy_from_slice(&16i32.to_le_bytes());
-    packet[31..35].copy_from_slice(&16i32.to_le_bytes());
-    packet[35..39].copy_from_slice(&0i32.to_le_bytes());
-    packet[39..43].copy_from_slice(&0i32.to_le_bytes());
-    packet[43..47].copy_from_slice(&16i32.to_le_bytes());
+    packet[10..14].copy_from_slice(&0x4444u32.to_le_bytes());
+    for (i, v) in [0i32, 0, 16, 16, 0, 0, 16, 16].iter().enumerate() {
+        packet[15 + 4 * i..19 + 4 * i].copy_from_slice(&v.to_le_bytes());
+    }
     packet[47..51].copy_from_slice(&color.to_le_bytes());
     packet
 }

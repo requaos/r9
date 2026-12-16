@@ -76,10 +76,11 @@ fn alloc_clip_draw_origin_free_and_flush_are_golden() {
     );
     assert_eq!(alloc.len(), 51);
     assert_eq!(&alloc[..5], &[b'b', 10, 0, 0, 0]);
-    assert_eq!(u32::from_le_bytes(alloc[14..18].try_into().unwrap()), 0x4444);
-    assert_eq!(alloc[18], 1);
-    assert_eq!(i32::from_le_bytes(alloc[19..23].try_into().unwrap()), 0);
-    assert_eq!(i32::from_le_bytes(alloc[35..39].try_into().unwrap()), -0x3FFF_FFFF);
+    assert_eq!(u32::from_le_bytes(alloc[10..14].try_into().unwrap()), 0x4444);
+    assert_eq!(alloc[14], 1);
+    assert_eq!(i32::from_le_bytes(alloc[15..19].try_into().unwrap()), 0);
+    assert_eq!(i32::from_le_bytes(alloc[31..35].try_into().unwrap()), -0x3FFF_FFFF);
+    assert_eq!(i32::from_le_bytes(alloc[43..47].try_into().unwrap()), 0x3FFF_FFFF);
     assert_eq!(u32::from_le_bytes(alloc[47..51].try_into().unwrap()), Color::RED.0);
 
     let clip = wire::encode_clip(10, false, Rectangle::from_coords(1, 2, 3, 4));
@@ -141,9 +142,9 @@ fn display_session_emits_b_y_d_f_v_in_order() {
 
     let alloc = &bytes[..51];
     assert_eq!(u32::from_le_bytes(alloc[1..5].try_into().unwrap()), 10);
-    assert_eq!(u32::from_le_bytes(alloc[14..18].try_into().unwrap()), 0x4444);
+    assert_eq!(u32::from_le_bytes(alloc[10..14].try_into().unwrap()), 0x4444);
+    assert_eq!(i32::from_le_bytes(alloc[23..27].try_into().unwrap()), 2);
     assert_eq!(i32::from_le_bytes(alloc[27..31].try_into().unwrap()), 2);
-    assert_eq!(i32::from_le_bytes(alloc[31..35].try_into().unwrap()), 2);
 
     let y = &bytes[51..51 + 21 + 16];
     assert_eq!(&y[21..], &[0xFF; 16]);
@@ -166,7 +167,7 @@ fn fill_rect_uses_a_cached_replicated_tile() {
     let bytes = recording.take();
     assert_eq!(decode_ops(&bytes), vec![b'b', b'd', b'd', b'v']);
     let tile = &bytes[..51];
-    assert_eq!(tile[18], 1);
+    assert_eq!(tile[14], 1);
     assert_eq!(u32::from_le_bytes(tile[47..51].try_into().unwrap()), Color::BLACK.0);
 }
 

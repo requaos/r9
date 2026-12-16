@@ -79,7 +79,7 @@ fn queued(wm: &WindowManager, id: WinId) -> usize {
 fn unconfigured_compositor_output_is_byte_for_byte_unchanged() {
     let mut wm = manager();
     let bytes = compose(None, &mut wm);
-    assert_eq!((bytes.len(), fnv(&bytes)), (677, 0xb344_7bf6_14c8_a847));
+    assert_eq!((bytes.len(), fnv(&bytes)), (677, 0x5335_2a74_3500_5baf));
 }
 
 #[test]
@@ -92,7 +92,7 @@ fn classic_style_keeps_geometry_and_unconfigured_output() {
         wm.windows().values().map(|w| (w.rect, w.titlebar_rect(), w.content_rect())).collect();
     assert_eq!(before, after);
     let bytes = compose(None, &mut wm);
-    assert_eq!((bytes.len(), fnv(&bytes)), (677, 0xb344_7bf6_14c8_a847));
+    assert_eq!((bytes.len(), fnv(&bytes)), (677, 0x5335_2a74_3500_5baf));
 }
 
 #[test]
