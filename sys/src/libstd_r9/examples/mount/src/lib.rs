@@ -21,10 +21,18 @@
 //! * `-n` mounts with no authentication descriptor; a failure is
 //!   `mount: mount DIR: ERRSTR` with the status `mount`, or `-q`'s
 //!   silence;
-//! * without `-n` the donor calls `fauth(2)`, and r9 has no such syscall:
-//!   the tool reports the kernel's own auth-descriptor refusal, the one
-//!   recorded in [`AUTH_REFUSAL`] — with the status `mount`, or `-q`'s
-//!   silence.  `-k`'s value is held for that call and never printed,
+//! * without `-n` the donor's `amount0` tries `fauth(2)` + p9any and falls
+//!   back to no auth for a server that needs none.  r9 has one identity
+//!   authority, the mesh domain: authenticated 9P is `9P2000.aead`, whose
+//!   Tversion/Tauth Noise_IKpsk2 exchange through `/mnt/factotum/rpc` the
+//!   kernel drives itself (`port/src/mesh.rs` `mount_once` →
+//!   `aead_loop::finish_mount_noise`), and `mount(2)` takes no auth
+//!   descriptor.  So the tool never runs a Plan 9 auth protocol: without
+//!   `-n` it makes the same no-afd mount, and the kernel's rules judge it —
+//!   a legacy (cleartext gateway) conversation is refused under
+//!   `RFNOLEGACY` (`mount: permission denied: RFNOLEGACY`), and a server
+//!   that wants authentication refuses the attach in its own words.  `-k`'s
+//!   value is accepted for the donor's command line and never printed,
 //!   logged or otherwise used.
 //!
 //! The names and the spec are bytes (`OsStr`): a command line that is
@@ -38,9 +46,6 @@ use r9_cmdlib::OsArgParser;
 /// The donor's usage line, to the byte: what `mount.c`'s `usage()` prints
 /// on the error stream before `exits("usage")`.
 pub const USAGE: &str = "usage: mount [-a|-b] [-cnq] [-k keypattern] /srv/service dir [spec]\n";
-
-/// Without `-n`, report the kernel's auth-fd refusal in place of `fauth(2)`.
-pub const AUTH_REFUSAL: &str = "mount: auth fd unsupported this era (D-02)\n";
 
 /// The mount flags of the command line, before the kernel's `MountFlags`:
 /// `-b` before, `-a` after, `-c` create, `-C` cache.  A word with none is
@@ -134,9 +139,9 @@ fn names<E: Write>(err: &mut E, prefix: &[u8], name: &OsStr, why: &str) {
 pub fn run<S: Sys, E: Write>(args: &[OsString], sys: &mut S, err: &mut E) -> Status {
     let mut flags = Flags::default();
     let mut quiet = false;
-    let mut noauth = false;
-    // Never include the key specification in diagnostics.
-    let mut keyspec: Option<&[u8]> = None;
+    // `-n` and `-k` are the donor's words; with no Plan 9 auth protocol in
+    // the tool both mean the one no-afd mount (the module header), and the
+    // key specification is never used or said.
     let mut parser = OsArgParser::new(args);
     while let Some(letter) = parser.next_flag() {
         match letter {
@@ -145,10 +150,10 @@ pub fn run<S: Sys, E: Write>(args: &[OsString], sys: &mut S, err: &mut E) -> Sta
             b'c' => flags.create = true,
             b'C' => flags.cache = true,
             b'k' => match parser.earg() {
-                Ok(value) => keyspec = Some(value),
+                Ok(_) => {}
                 Err(_) => return usage(err),
             },
-            b'n' => noauth = true,
+            b'n' => {}
             b'q' => quiet = true,
             _ => return usage(err),
         }
@@ -172,17 +177,6 @@ pub fn run<S: Sys, E: Write>(args: &[OsString], sys: &mut S, err: &mut E) -> Sta
             return Status::Open;
         }
     };
-    if !noauth {
-        // The donor's `fauth(2)` has no r9 syscall: the kernel's
-        // own refusal is the recorded answer, and the key stays unused.
-        let _ = keyspec;
-        sys.close(opened);
-        if quiet {
-            return Status::Ok;
-        }
-        let _ = err.write_all(AUTH_REFUSAL.as_bytes());
-        return Status::Mount;
-    }
     let mounted = sys.mount(&opened, dir, flags, spec);
     sys.close(opened);
     match mounted {
@@ -312,12 +306,12 @@ mod tests {
             assert_eq!(sys.mounted.len(), 1, "{args:?}");
         }
 
-        // `-n` was the key, not a flag: the auth refusal answers.
+        // `-n` was the key, not a flag: the same no-afd mount is made.
         let mut sys = succeeding();
         let (status, said) = run(&["-k", "-n", "/srv/service", "/mnt"], &mut sys);
-        assert_eq!(status, Status::Mount);
-        assert_eq!(said, AUTH_REFUSAL);
-        assert!(sys.mounted.is_empty());
+        assert_eq!(status, Status::Ok);
+        assert_eq!(said, "");
+        assert_eq!(sys.mounted.len(), 1);
 
         // The last argument is a key with nothing to give: the usage.
         let mut sys = succeeding();
@@ -393,18 +387,27 @@ mod tests {
         assert_eq!(said.as_bytes(), USAGE.as_bytes());
     }
 
-    /// Without `-n` the one line is the kernel's own refusal: the service
-    /// opened and nothing mounted.
+    /// Without `-n` the mount is the same no-afd mount (Harvey's fallback for
+    /// a server that needs no auth); no Plan 9 auth protocol is run.
     #[test]
-    fn the_auth_refusal_is_one_line_with_the_kernels_words() {
+    fn without_n_the_mount_is_made_with_no_auth_descriptor() {
         let mut sys = succeeding();
-        let (status, said) = run(&["/srv/service", "/mnt"], &mut sys);
-        assert_eq!(status, Status::Mount);
-        assert_eq!(status.message(), b"mount");
-        assert_eq!(said, AUTH_REFUSAL);
-        assert_eq!(sys.opened, [b"/srv/service".to_vec()], "the service was opened");
-        assert!(sys.mounted.is_empty(), "no mount was attempted");
+        let (status, said) = run(&["/srv/service", "/mnt", "spec"], &mut sys);
+        assert_eq!(status, Status::Ok);
+        assert_eq!(said, "");
+        assert_eq!(sys.mounted, [(b"/mnt".to_vec(), Flags::default(), b"spec".to_vec())]);
         assert_eq!(sys.closed, [b"/srv/service".to_vec()]);
+    }
+
+    /// The kernel's refusal of such a mount (RFNOLEGACY over a legacy
+    /// conversation, a server that wants auth) is the donor's mount line.
+    #[test]
+    fn a_kernel_refusal_without_n_is_the_mount_wording() {
+        let mut sys =
+            Mock { mount_refusal: Some("mount: permission denied: RFNOLEGACY"), ..Mock::default() };
+        let (status, said) = run(&["/srv/legacy", "/mnt"], &mut sys);
+        assert_eq!(status, Status::Mount);
+        assert_eq!(said, "mount: mount /mnt: mount: permission denied: RFNOLEGACY\n");
     }
 
     /// `-k`'s value never reaches any stream: no wording names it, and the
@@ -428,15 +431,14 @@ mod tests {
         assert!(!said.contains(KEY), "`{said}` carries the key");
     }
 
-    /// `-q` swallows the auth refusal: nothing written, empty status.
+    /// `-q` swallows a refused mount without `-n`: nothing written, empty status.
     #[test]
-    fn quiet_silences_the_auth_refusal() {
-        let mut sys = succeeding();
+    fn quiet_silences_a_refused_mount_without_n() {
+        let mut sys = Mock { mount_refusal: Some("authentication required"), ..Mock::default() };
         let (status, said) = run(&["-q", "/srv/service", "/mnt"], &mut sys);
         assert_eq!(status, Status::Ok);
         assert_eq!(status.message(), b"");
         assert_eq!(said, "");
-        assert!(sys.mounted.is_empty());
         assert_eq!(sys.closed, [b"/srv/service".to_vec()]);
     }
 

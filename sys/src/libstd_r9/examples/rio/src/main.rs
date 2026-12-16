@@ -47,7 +47,15 @@ fn exec_window_shell(srv_path: &str) -> std::io::Result<()> {
     rfork_self(Rfork::RFNAMEG)?;
     let srv = OpenOptions::new().read(true).write(true).open(srv_path)?;
     let winid = std::env::var("winid").unwrap_or_default();
-    mount(srv.as_fd(), None, Path::new("/dev"), MountFlags::MBEFORE, &winid)?;
+    // Harvey's filsysmount: the window's tree on /mnt/wsys, then before /dev.
+    let wsys = Path::new(rio::WSYS_MOUNT);
+    match mount(srv.as_fd(), None, wsys, MountFlags::MREPL, &winid) {
+        Ok(()) => std::os::r9::bind(wsys, Path::new("/dev"), MountFlags::MBEFORE)?,
+        Err(error) => {
+            eprintln!("rio: mount {}: {error}; mounting on /dev", rio::WSYS_MOUNT);
+            mount(srv.as_fd(), None, Path::new("/dev"), MountFlags::MBEFORE, &winid)?;
+        }
+    }
     drop(srv);
     let err = Command::new("/bin/rc").arg("-i").exec();
     Err(err)

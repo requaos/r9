@@ -21,7 +21,7 @@ use crate::misc::{
 use crate::mklatinkbd::ComposeTable;
 use crate::msexceltables::parse_biff;
 use crate::mswordstrings;
-use crate::newns::{Namespace, RecordingBackend};
+use crate::newns::Namespace;
 use crate::ninep::NinepCon;
 use crate::olefs::OleFs;
 use crate::portmap::{Client as PortmapClient, IPPROTO_TCP, IPPROTO_UDP, Mapping, Transport};
@@ -112,7 +112,7 @@ fn parse_flags(tool: &str, args: &[String], values: &str, toggles: &str) -> Resu
 fn usage(tool: &str) {
     let text = match tool {
         "cron" => "cron [-f file] [-u user] [-n] [-o]",
-        "newns" => "newns [-a] [-d] [-n namespace] [command ...]",
+        "newns" => "newns [-ad] [-n namespace] [cmd [args...]]",
         "secstore" => "secstore -s host -u user -P pass -n name (-w|-g|-l|-d)",
         "secstored" => "secstored [-r root] [-b port]",
         "9pcon" => "9pcon -a host:port [-c command]",
@@ -311,42 +311,7 @@ fn cron(args: &[String]) -> i32 {
 }
 
 fn newns(args: &[String]) -> i32 {
-    let Ok(flags) = parse_flags("newns", args, "n", "adh") else { return 2 };
-    let path = PathBuf::from(flags.value('n').unwrap_or("/lib/namespace"));
-    let namespace = match Namespace::load(&path) {
-        Ok(namespace) => namespace,
-        Err(error) => {
-            eprintln!("newns: {error}");
-            return 1;
-        }
-    };
-    let mut backend = RecordingBackend::default();
-    if let Err(error) = namespace.apply(&mut backend) {
-        eprintln!("newns: {error}");
-        return 1;
-    }
-    if flags.toggle('d') {
-        for operation in &backend.operations {
-            eprintln!("{operation}");
-        }
-    }
-    let Some(command) = flags.rest.first() else {
-        for operation in &backend.operations {
-            println!("{operation}");
-        }
-        return 0;
-    };
-    let status = std::process::Command::new(command)
-        .args(&flags.rest[1..])
-        .env("R9_NAMESPACE", &path)
-        .status();
-    match status {
-        Ok(status) => status.code().unwrap_or(1),
-        Err(error) => {
-            eprintln!("newns: {command}: {error}");
-            1
-        }
-    }
+    crate::newns::main(args)
 }
 
 fn secstore(args: &[String], force_server: bool) -> i32 {
