@@ -470,7 +470,8 @@ mod tests {
 
     #[test]
     fn a_hung_up_mount_redials_once() {
-        let mut fake = Fake { mount_errors: vec!["i/o on hungup channel".into()], ..Fake::default() };
+        let mut fake =
+            Fake { mount_errors: vec!["i/o on hungup channel".into()], ..Fake::default() };
         assert_eq!(go(&mut fake, &["-m", "tcp!h", "fs"]).0, 0);
         assert_eq!(fake.removed, ["/srv/fs"]);
         assert_eq!(fake.posted, ["/srv/fs"]);

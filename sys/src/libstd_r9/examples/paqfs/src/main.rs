@@ -74,7 +74,6 @@ fn run(args: &[String]) -> Result<(), String> {
     serve_target(options, args)
 }
 
-
 fn parse(args: &[String]) -> Result<Options, String> {
     let mut options = Options::default();
     let mut index = 0;
