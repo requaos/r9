@@ -1,0 +1,519 @@
+diff --git a/aarch64/src/main.rs b/aarch64/src/main.rs
+index b1534bb6..a614da09 100644
+--- a/aarch64/src/main.rs
++++ b/aarch64/src/main.rs
+@@ -963,6 +963,11 @@ pub(crate) fn exec_prologue_with_bootargs(
+     // inversion as devcons's Console::set_uart).  Before the first exec so
+     // a /proc/N/note write from the very first process resolves.
+     port::devproc::set_post_hook(proc::post_note);
++    port::devproc::set_note_group_hooks(port::devproc::NoteGroupHooks {
++        noteid: proc::proc_noteid,
++        post: proc::post_note_group,
++        current: proc::current_pid,
++    });
+     // devproc's proc-table hooks — the ps(1) data source
+     // (the /proc root's live-pid listing + the per-pid status/args) and
+     // init's #p/N/ctl "pri 10" record — and devcons's #c/pid hook (libc
+diff --git a/aarch64/src/proc.rs b/aarch64/src/proc.rs
+index 8f20d2c0..6491d480 100644
+--- a/aarch64/src/proc.rs
++++ b/aarch64/src/proc.rs
+@@ -3838,6 +3838,36 @@ pub fn note_pending() -> bool {
+     }
+ }
+ 
++/// devproc's notepg latch: a live pid's note group.
++pub fn proc_noteid(pid: u64) -> Result<u64> {
++    let node = LockNode::new();
++    let table = PROC_TABLE.lock(&node);
++    table
++        .procs
++        .iter()
++        .flatten()
++        .find(|p| p.pid == pid && p.state != ProcState::Moribund)
++        .map(|p| p.noteid)
++        .ok_or("devproc: no such process")
++}
++
++/// devproc's notepg write (the donor's pgrpnote): the note to every live
++/// user process of group `noteid` but the writer; Moribund members and
++/// full queues are skipped (push_note's refusals).
++pub fn post_note_group(noteid: u64, msg: &[u8]) {
++    post_note_group_except(noteid, msg, current().map(|p| p.pid));
++}
++
++fn post_note_group_except(noteid: u64, msg: &[u8], writer: Option<u64>) {
++    let node = LockNode::new();
++    let mut table = PROC_TABLE.lock(&node);
++    for p in table.procs.iter_mut().flatten() {
++        if p.noteid == noteid && !p.is_kproc && Some(p.pid) != writer {
++            let _ = push_note(p, msg);
++        }
++    }
++}
++
+ /// Post the console interrupt note to the groups of the supplied readers.
+ pub fn post_note_group_of_members(readers: &[u64], msg: &[u8]) {
+     let node = LockNode::new();
+@@ -6773,6 +6803,60 @@ mod proc_info_tests {
+     }
+ }
+ 
++/// /proc/n/notepg's arch half (H27): the latch answers a live pid's group,
++/// and the post reaches the group's live user processes but the writer.
++#[cfg(test)]
++mod note_group_tests {
++    use super::{
++        LockNode, PROC_TABLE, ProcState, post_note_group_except, proc_noteid,
++        test_support::{mock_in_table, set_state},
++    };
++
++    fn notes(slot: u16) -> Vec<Vec<u8>> {
++        let node = LockNode::new();
++        let table = PROC_TABLE.lock(&node);
++        let p = table.procs[usize::from(slot)].as_ref().expect("the mock is in its slot");
++        p.note_queue.iter().map(|n| n.buf[..n.len].to_vec()).collect()
++    }
++
++    #[test]
++    fn a_group_note_reaches_every_live_user_member_but_the_writer() {
++        let mocks: Vec<(u16, u64)> = ["writer", "member", "other", "kproc", "dying", "outsider"]
++            .into_iter()
++            .map(mock_in_table)
++            .collect();
++        let group = proc_noteid(mocks[0].1).expect("a live pid has a group");
++        {
++            let node = LockNode::new();
++            let mut table = PROC_TABLE.lock(&node);
++            for (i, (slot, _)) in mocks.iter().enumerate().take(5) {
++                let p = table.procs[usize::from(*slot)].as_mut().expect("the mock is in its slot");
++                p.noteid = group;
++                p.is_kproc = i == 3;
++            }
++        }
++        set_state(mocks[4].0, mocks[4].1, ProcState::Moribund);
++        assert_eq!(proc_noteid(mocks[1].1), Ok(group), "the latch reads the member's group");
++        assert!(proc_noteid(mocks[4].1).is_err(), "a Moribund pid has no group to latch");
++        assert_ne!(proc_noteid(mocks[5].1), Ok(group), "the outsider is in a group of its own");
++
++        post_note_group_except(group, b"hangup", Some(mocks[0].1));
++        let got: Vec<usize> = mocks.iter().map(|(slot, _)| notes(*slot).len()).collect();
++        assert_eq!(
++            got,
++            [0, 1, 1, 0, 0, 0],
++            "members only: not the writer, a kproc, the dying, or outsiders"
++        );
++        assert_eq!(notes(mocks[1].0), [b"hangup".to_vec()]);
++
++        let node = LockNode::new();
++        let mut table = PROC_TABLE.lock(&node);
++        for (slot, _) in mocks {
++            table.procs[usize::from(slot)] = None;
++        }
++    }
++}
++
+ /// WINDOWS #70's scheduling decision: a picked `Ready` proc that is not
+ /// blocked in the kernel resumes through the bare `trap_return` arm when
+ /// it owes no note, and through the note trampoline (`ReturnWithNotes`)
+diff --git a/port/src/dat.rs b/port/src/dat.rs
+index 0e8eaf90..572ac9e0 100644
+--- a/port/src/dat.rs
++++ b/port/src/dat.rs
+@@ -207,6 +207,9 @@ pub struct Chan {
+     /// `segattach_fd` maps this exact segment, and the close path releases
+     /// the fd's reference.
+     pub(crate) ring: Option<SharedId>,
++    /// The note group a `/proc/n/notepg` open latched (the donor's
++    /// `c->pgrpid.vers`); 0 for every other chan.
++    pub(crate) noteid: u64,
+ }
+ 
+ impl Chan {
+@@ -231,6 +234,7 @@ impl Chan {
+             iounit: 0,
+             union_dir: None,
+             ring: None,
++            noteid: 0,
+         }
+     }
+ 
+@@ -362,6 +366,7 @@ impl Chan {
+             iounit: self.iounit,
+             union_dir: self.union_dir.clone(),
+             ring: self.ring,
++            noteid: self.noteid,
+         }
+     }
+ 
+@@ -395,6 +400,7 @@ impl Chan {
+             iounit: self.iounit,
+             union_dir: self.union_dir.clone(),
+             ring: self.ring,
++            noteid: self.noteid,
+         }
+     }
+ 
+diff --git a/port/src/devproc.rs b/port/src/devproc.rs
+index 7c53a37a..67dbb0cb 100644
+--- a/port/src/devproc.rs
++++ b/port/src/devproc.rs
+@@ -11,6 +11,11 @@
+ //! works unmodified (there is no postnote syscall — the note arrives by
+ //! a device write); delivery occurs on return to user mode.
+ //!
++//! /proc/<pid>/notepg is the group path (the donor's Qnotepg): its open
++//! latches the addressed process's note group, and each write posts the
++//! note to every live user process in that group except the writer
++//! (pgrp.c's pgrpnote), so libc's `postnote(PNGROUP, pid, msg)` works too.
++//!
+ //! The ps(1) contract: ps does
+ //! `chdir("/proc")`, `open(".")`, and dirreadall — a DIRECTORY read of
+ //! the root carrying one stat(5) wire entry per live pid, each named by
+@@ -44,7 +49,7 @@
+ //! Qid encoding: the
+ //! root is path 0; a pid's directory is `pid*8`; its files are
+ //! `pid*8 + slot` with note = 1, status = 2, args = 3, ctl = 4,
+-//! dirty = 5, snap = 6.  Pids
++//! dirty = 5, snap = 6, notepg = 7.  Pids
+ //! start at 1 and slots are < 8, so the kinds never collide (path/8 is
+ //! the pid, path%8 the kind).  qid.vers carries the pid, as the donor's
+ //! PID(q) does; the path encoding stays an internal choice.
+@@ -68,6 +73,7 @@ const SLOT_ARGS: u64 = 3;
+ const SLOT_CTL: u64 = 4;
+ const SLOT_DIRTY: u64 = 5;
+ const SLOT_SNAP: u64 = 6;
++const SLOT_NOTEPG: u64 = 7;
+ 
+ /// The stat(5) wire's name for the root (the donor's procgen DEVDOTDOT
+ /// name, "#p").
+@@ -93,11 +99,12 @@ fn is_eve() -> bool {
+ /// donor's default `p->procmode` (0640, proc.c); status is 0444.  args is
+ /// read-only (0444) because there is no setargs operation. dirty/snap are binary
+ /// files and are listed only when `ProcMigHooks` is registered.
+-const PID_FILES: [(&[u8], u64, u32); 6] = [
++const PID_FILES: [(&[u8], u64, u32); 7] = [
+     (b"args", SLOT_ARGS, 0o444),
+     (b"ctl", SLOT_CTL, 0o640),
+     (b"dirty", SLOT_DIRTY, 0o400),
+     (b"note", SLOT_NOTE, 0o640),
++    (b"notepg", SLOT_NOTEPG, 0o640),
+     (b"snap", SLOT_SNAP, 0o600),
+     (b"status", SLOT_STATUS, 0o444),
+ ];
+@@ -126,6 +133,43 @@ pub fn set_post_hook(hook: PostHook) {
+     *guard = Some(hook);
+ }
+ 
++/// The arch-side note-group hooks behind /proc/<pid>/notepg: `noteid`
++/// answers a live pid's note group (the open's latch), `post` delivers a
++/// note to every live user process of a group but the caller (pgrpnote:
++/// Moribund and kernel processes are skipped, per-process failures
++/// ignored), and `current` is the caller's pid (the donor's nonone test).
++#[derive(Clone, Copy)]
++pub struct NoteGroupHooks {
++    pub noteid: fn(u64) -> Result<u64>,
++    pub post: fn(u64, &[u8]),
++    pub current: fn() -> u64,
++}
++
++static NOTE_GROUP_HOOKS: Lock<Option<NoteGroupHooks>> = Lock::new("devproc-notepg", None);
++
++/// Register the arch-side note-group hooks, once, before the first exec.
++pub fn set_note_group_hooks(hooks: NoteGroupHooks) {
++    let node = LockNode::new();
++    let mut guard = NOTE_GROUP_HOOKS.lock(&node);
++    assert!(guard.is_none(), "devproc: note group hooks registered twice");
++    *guard = Some(hooks);
++}
++
++fn note_group_hooks() -> Result<NoteGroupHooks> {
++    let node = LockNode::new();
++    (*NOTE_GROUP_HOOKS.lock(&node)).ok_or("devproc: note group hooks not registered")
++}
++
++/// The donor's `nonone`: user `none` may touch only its own process,
++/// unless it is the hostowner.  Host tests without user hooks are not none.
++fn nonone(hooks: &NoteGroupHooks, pid: u64) -> Result<()> {
++    if pid == (hooks.current)() {
++        return Ok(());
++    }
++    let none = crate::devcons::current_user().is_ok_and(|u| u == b"none");
++    if none && !is_eve() { Err("devproc: permission denied") } else { Ok(()) }
++}
++
+ /// The per-pid status/args data the arch side LENDS for one call: the
+ /// proc name (the whole name the arch side keeps), the donor-statename
+ /// state string, the exec-recorded argv (NUL-joined; empty for a
+@@ -277,10 +321,13 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
+ }
+ 
+ /// Open `c`: the directories open OREAD (ps's `open(".")` + a pid dir's
+-/// listing); status/args open OREAD; note/ctl open OWRITE (the
++/// listing); status/args open OREAD; note/ctl/notepg open OWRITE (the
+ /// note discipline, extended to ctl).  Every other mode errors loudly —
+-/// the scope guard is the open path.
++/// the scope guard is the open path.  A notepg open latches the target's
++/// note group on the chan, so later writes reach the group even after
++/// the process itself has gone (the donor's `c->pgrpid.vers`).
+ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
++    let mut noteid = 0;
+     if c.qid.typ == QTDIR {
+         if mode != OREAD {
+             return Err("devproc: directories open OREAD only");
+@@ -289,15 +336,22 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
+         let slot = c.qid.path % 8;
+         let ok = match slot {
+             SLOT_STATUS | SLOT_ARGS | SLOT_DIRTY | SLOT_SNAP => mode == OREAD,
+-            SLOT_NOTE | SLOT_CTL => mode == OWRITE,
++            SLOT_NOTE | SLOT_CTL | SLOT_NOTEPG => mode == OWRITE,
+             _ => false,
+         };
+         if !ok {
+             return Err("devproc: bad per-process file mode");
+         }
++        if slot == SLOT_NOTEPG {
++            let pid = c.qid.path / 8;
++            let hooks = note_group_hooks()?;
++            nonone(&hooks, pid)?;
++            noteid = (hooks.noteid)(pid)?;
++        }
+     }
+     let mut nc = Chan::new(c.dev, c.qid, mode);
+     nc.path = c.path.clone();
++    nc.noteid = noteid;
+     Ok(nc)
+ }
+ 
+@@ -541,7 +595,7 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+                 let blob = proc_mig::encode_proc_snap(&data)?;
+                 serve_at(&blob, buf, off)
+             }
+-            SLOT_NOTE => return Err("devproc: note files are write-only"),
++            SLOT_NOTE | SLOT_NOTEPG => return Err("devproc: note files are write-only"),
+             SLOT_CTL => return Err("devproc: ctl files are write-only"),
+             _ => return Err("devproc: read of unknown file"),
+         }
+@@ -556,6 +610,9 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+ /// decode the pid and file kind from the chan's qid.
+ ///   * note (kind 1): bound the message to ERRMAX (the note buffer's
+ ///     size, NUL-padded) and hand it to the arch-side post hook.
++///   * notepg (kind 7): the same bound, then the post to every member of
++///     the group the open latched but the writer; the count is the
++///     write's whatever the members took (pgrpnote).
+ ///   * ctl (kind 4): parse `pri N` and record it via the arch-side
+ ///     hooks (accepting + storing is the honest degradation — no
+ ///     scheduler priority exists this era), `private` and `noswap` the
+@@ -589,6 +646,16 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
+             hook(pid, buf)?;
+             Ok(buf.len() as u64)
+         }
++        SLOT_NOTEPG => {
++            if buf.len() >= ERRMAX - 1 {
++                return Err("devproc: note too big");
++            }
++            if c.noteid == 0 {
++                return Err("devproc: notepg not open");
++            }
++            (note_group_hooks()?.post)(c.noteid, buf);
++            Ok(buf.len() as u64)
++        }
+         SLOT_CTL => {
+             let text = core::str::from_utf8(buf).map_err(|_| "devproc: ctl write is not utf8")?;
+             let mut it = text.split_whitespace();
+diff --git a/port/tests/devproc_notepg_test.rs b/port/tests/devproc_notepg_test.rs
+new file mode 100644
+index 00000000..43c64d87
+--- /dev/null
++++ b/port/tests/devproc_notepg_test.rs
+@@ -0,0 +1,81 @@
++//! /proc/<pid>/notepg (H27, Harvey devproc.c Qnotepg + pgrp.c pgrpnote):
++//! the open latches the target's note group, a write posts to that group
++//! even after the target has gone, the note is bounded like a note, and
++//! the file opens OWRITE only.  The fake proc table stands in for the arch
++//! side's PROC_TABLE; the hooks are set once, so one test drives it all.
++
++use std::sync::Mutex;
++
++use port::dat::{ORDWR, OREAD, OWRITE};
++use port::devproc::{self, NoteGroupHooks};
++
++/// (pid, noteid) of the live fake processes.
++static PROCS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
++/// The group posts the hook received: (noteid, message).
++static POSTS: Mutex<Vec<(u64, Vec<u8>)>> = Mutex::new(Vec::new());
++
++const WRITER: u64 = 1;
++
++fn hook_noteid(pid: u64) -> port::Result<u64> {
++    let procs = PROCS.lock().unwrap();
++    procs.iter().find(|p| p.0 == pid).map(|p| p.1).ok_or("devproc: no such process")
++}
++
++fn hook_post(noteid: u64, msg: &[u8]) {
++    POSTS.lock().unwrap().push((noteid, msg.to_vec()));
++}
++
++fn hook_current() -> u64 {
++    WRITER
++}
++
++#[test]
++fn notepg_latches_the_group_at_open_and_posts_to_it() {
++    PROCS.lock().unwrap().extend([(WRITER, 10), (2, 20), (3, 20), (4, 30)]);
++    devproc::set_note_group_hooks(NoteGroupHooks {
++        noteid: hook_noteid,
++        post: hook_post,
++        current: hook_current,
++    });
++
++    let root = devproc::attach();
++    let pg = |pid: &[u8]| devproc::walk(&devproc::walk(&root, pid).unwrap(), b"notepg").unwrap();
++
++    for mode in [OREAD, ORDWR] {
++        assert!(devproc::open(&pg(b"2"), mode).is_err(), "notepg opens OWRITE only");
++    }
++    assert!(devproc::open(&pg(b"99"), OWRITE).is_err(), "a missing pid has no group to latch");
++
++    let mut fd = devproc::open(&pg(b"2"), OWRITE).expect("notepg opens OWRITE");
++    // Pid 2 is gone: the open's latch still names group 20.
++    PROCS.lock().unwrap().retain(|p| p.0 != 2);
++    assert_eq!(devproc::write(&mut fd, b"hangup"), Ok(6), "the write takes the note's bytes");
++    assert_eq!(
++        POSTS.lock().unwrap().as_slice(),
++        &[(20, b"hangup".to_vec())],
++        "to the latched group"
++    );
++
++    let big = [b'x'; 127];
++    assert_eq!(
++        devproc::write(&mut fd, &big),
++        Err("devproc: note too big"),
++        "n >= ERRMAX-1 is refused"
++    );
++    assert_eq!(devproc::write(&mut fd, &big[..126]), Ok(126), "ERRMAX-2 bytes post");
++    assert_eq!(POSTS.lock().unwrap().len(), 2, "the refused note posted nothing");
++
++    let mut buf = [0u8; 16];
++    assert!(devproc::read(&mut fd, &mut buf, 0).is_err(), "notepg is write-only");
++
++    // The writer's own group: the open is allowed, the post names the group
++    // (the arch side skips the writer itself, as pgrpnote's `up != p`).
++    let mut own = devproc::open(&pg(b"1"), OWRITE).expect("the writer's own notepg opens");
++    devproc::write(&mut own, b"interrupt").unwrap();
++    assert_eq!(POSTS.lock().unwrap().last(), Some(&(10, b"interrupt".to_vec())));
++
++    // A walked chan never opened has no latch.
++    let mut unopened = pg(b"4");
++    unopened.mode = OWRITE;
++    assert_eq!(devproc::write(&mut unopened, b"hangup"), Err("devproc: notepg not open"));
++}
+diff --git a/port/tests/devproc_test.rs b/port/tests/devproc_test.rs
+index 18ff0b94..dcbeee0c 100644
+--- a/port/tests/devproc_test.rs
++++ b/port/tests/devproc_test.rs
+@@ -229,7 +229,7 @@ fn devproc_root_status_args_ctl_and_note_surface() {
+     let mut d = devproc::open(&d, OREAD).expect("the pid dir opens OREAD");
+     let n = devproc::read(&mut d, &mut buf, u64::MAX).expect("the pid dir reads");
+     let names: Vec<String> = parse_dir(&buf[..n as usize]).into_iter().map(|e| e.0).collect();
+-    assert_eq!(names, ["args", "ctl", "note", "status"], "the pid dir's file set");
++    assert_eq!(names, ["args", "ctl", "note", "notepg", "status"], "the pid dir's file set");
+ 
+     // -- status: ≥12 whitespace-separated fields in devproc.c's order
+     //    (ps.c's tokenizer map: [0] name, [1] user, [2] state,
+diff --git a/port/tests/kdev_parity.rs b/port/tests/kdev_parity.rs
+index 9c68a7b9..bc3b19ce 100644
+--- a/port/tests/kdev_parity.rs
++++ b/port/tests/kdev_parity.rs
+@@ -855,7 +855,7 @@ fn devproc_parity_qids_ctl_pri_and_note_bound() {
+     let files = listing(&lb[..n]);
+     assert_eq!(
+         files.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+-        ["args", "ctl", "note", "status"]
++        ["args", "ctl", "note", "notepg", "status"]
+     );
+     for f in &files {
+         assert_eq!(f.vers, 2, "every per-pid file carries the pid in qid.vers");
+diff --git a/port/tests/proc_mig_test.rs b/port/tests/proc_mig_test.rs
+index c21c4552..2b498573 100644
+--- a/port/tests/proc_mig_test.rs
++++ b/port/tests/proc_mig_test.rs
+@@ -318,7 +318,11 @@ fn proc_mig_ctl_dirty_snap_surface() {
+     // -- Before the arch backend registers, the migration files are absent
+     //    from the listing, walkable by name, and read cleanly as unsupported.
+     let names: Vec<String> = pid_listing(PID).into_iter().map(|e| e.0).collect();
+-    assert_eq!(names, ["args", "ctl", "note", "status"], "no migration files without hooks");
++    assert_eq!(
++        names,
++        ["args", "ctl", "note", "notepg", "status"],
++        "no migration files without hooks"
++    );
+     let mut unsupported = open_pid_file(PID, b"dirty", OREAD);
+     assert_eq!(read_snapshot(&mut unsupported), Err(MIG_NOT_SUPPORTED));
+     let mut unsupported = open_pid_file(PID, b"snap", OREAD);
+@@ -330,7 +334,7 @@ fn proc_mig_ctl_dirty_snap_surface() {
+     // -- With hooks the pid dir advertises the binary pair, read-only.
+     let entries = pid_listing(PID);
+     let names: Vec<&str> = entries.iter().map(|e| e.0.as_str()).collect();
+-    assert_eq!(names, ["args", "ctl", "dirty", "note", "snap", "status"]);
++    assert_eq!(names, ["args", "ctl", "dirty", "note", "notepg", "snap", "status"]);
+     let dirty_entry = entries.iter().find(|e| e.0 == "dirty").unwrap();
+     let snap_entry = entries.iter().find(|e| e.0 == "snap").unwrap();
+     assert_eq!(dirty_entry.2, 0o400, "dirty is read-only");
+diff --git a/x86_64/src/main.rs b/x86_64/src/main.rs
+index c367fb15..9728176e 100644
+--- a/x86_64/src/main.rs
++++ b/x86_64/src/main.rs
+@@ -824,6 +824,11 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
+     // device (port can't see PROC_TABLE; the devcons set_uart
+     // dependency-inversion shape).
+     port::devproc::set_post_hook(proc::post_note);
++    port::devproc::set_note_group_hooks(port::devproc::NoteGroupHooks {
++        noteid: proc::proc_noteid,
++        post: proc::post_note_group,
++        current: proc::current_pid,
++    });
+     // devproc's proc-table hooks (ps(1)'s data source + init's
+     // #p/N/ctl "pri" record) and devcons's #c/pid hook (getpid).
+     port::devproc::set_proc_hooks(port::devproc::ProcHooks {
+diff --git a/x86_64/src/proc.rs b/x86_64/src/proc.rs
+index 7fc2252b..ae52e0eb 100644
+--- a/x86_64/src/proc.rs
++++ b/x86_64/src/proc.rs
+@@ -4622,6 +4622,36 @@ pub fn note_pending() -> bool {
+     }
+ }
+ 
++/// devproc's notepg latch: a live pid's note group.
++pub fn proc_noteid(pid: u64) -> Result<u64> {
++    let node = LockNode::new();
++    let table = PROC_TABLE.lock(&node);
++    table
++        .procs
++        .iter()
++        .flatten()
++        .find(|p| p.pid == pid && p.state != ProcState::Moribund)
++        .map(|p| p.noteid)
++        .ok_or("devproc: no such process")
++}
++
++/// devproc's notepg write (the donor's pgrpnote): the note to every live
++/// user process of group `noteid` but the writer; Moribund members and
++/// full queues are skipped (push_note's refusals).
++pub fn post_note_group(noteid: u64, msg: &[u8]) {
++    post_note_group_except(noteid, msg, current().map(|p| p.pid));
++}
++
++fn post_note_group_except(noteid: u64, msg: &[u8], writer: Option<u64>) {
++    let node = LockNode::new();
++    let mut table = PROC_TABLE.lock(&node);
++    for p in table.procs.iter_mut().flatten() {
++        if p.noteid == noteid && !p.is_kproc && Some(p.pid) != writer {
++            let _ = push_note(p, msg);
++        }
++    }
++}
++
+ /// devcons's DEL path — post a note to the note GROUPS of the given
+ /// reader pids.
+ pub fn post_note_group_of_members(readers: &[u64], msg: &[u8]) {

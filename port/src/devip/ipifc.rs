@@ -238,6 +238,10 @@ pub(crate) fn bind(id: usize, args: &[&[u8]]) -> Result<()> {
         errin: 0,
         errout: 0,
     });
+    {
+        let node = LockNode::new();
+        conv::TABLES.lock(&node).table_mut(Proto::Ipifc)[id].bound = true;
+    }
     // Replay default routes recorded before this core existed.
     super::route::replay_default_routes();
     if kind == medium::MediumKind::Ether {
@@ -292,6 +296,8 @@ pub(crate) fn unbind(id: usize) -> Result<()> {
     {
         let node = LockNode::new();
         let mut t = conv::TABLES.lock(&node);
+        // ipifcinuse goes false: the slot is free once no file holds it.
+        t.table_mut(Proto::Ipifc)[id].bound = false;
         for p in Proto::ALL {
             for c in t.table_mut(p).iter_mut() {
                 if c.sel == sel && (c.sock.is_some() || c.pool.is_some()) {

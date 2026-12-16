@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::net::{TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 
 use crate::clog;
@@ -21,12 +21,12 @@ use crate::misc::{
 use crate::mklatinkbd::ComposeTable;
 use crate::msexceltables::parse_biff;
 use crate::mswordstrings;
-use crate::newns::{Namespace, RecordingBackend};
+use crate::newns::Namespace;
 use crate::ninep::NinepCon;
 use crate::olefs::OleFs;
 use crate::portmap::{Client as PortmapClient, IPPROTO_TCP, IPPROTO_UDP, Mapping, Transport};
 use crate::searchfs::SearchFs;
-use crate::secstore::{SecStore, StoreServer, StreamChannel, serve_stream};
+use crate::secstore::{SecStore, StreamChannel};
 use crate::stub::StubFs;
 use crate::timesync::{
     Client as TimeClient, EpochSink, FileSink, Sync, SystemClock as TimeClock, UdpTransport,
@@ -112,7 +112,7 @@ fn parse_flags(tool: &str, args: &[String], values: &str, toggles: &str) -> Resu
 fn usage(tool: &str) {
     let text = match tool {
         "cron" => "cron [-f file] [-u user] [-n] [-o]",
-        "newns" => "newns [-a] [-d] [-n namespace] [command ...]",
+        "newns" => "newns [-ad] [-n namespace] [cmd [args...]]",
         "secstore" => "secstore -s host -u user -P pass -n name (-w|-g|-l|-d)",
         "secstored" => "secstored [-r root] [-b port]",
         "9pcon" => "9pcon -a host:port [-c command]",
@@ -311,42 +311,7 @@ fn cron(args: &[String]) -> i32 {
 }
 
 fn newns(args: &[String]) -> i32 {
-    let Ok(flags) = parse_flags("newns", args, "n", "adh") else { return 2 };
-    let path = PathBuf::from(flags.value('n').unwrap_or("/lib/namespace"));
-    let namespace = match Namespace::load(&path) {
-        Ok(namespace) => namespace,
-        Err(error) => {
-            eprintln!("newns: {error}");
-            return 1;
-        }
-    };
-    let mut backend = RecordingBackend::default();
-    if let Err(error) = namespace.apply(&mut backend) {
-        eprintln!("newns: {error}");
-        return 1;
-    }
-    if flags.toggle('d') {
-        for operation in &backend.operations {
-            eprintln!("{operation}");
-        }
-    }
-    let Some(command) = flags.rest.first() else {
-        for operation in &backend.operations {
-            println!("{operation}");
-        }
-        return 0;
-    };
-    let status = std::process::Command::new(command)
-        .args(&flags.rest[1..])
-        .env("R9_NAMESPACE", &path)
-        .status();
-    match status {
-        Ok(status) => status.code().unwrap_or(1),
-        Err(error) => {
-            eprintln!("newns: {command}: {error}");
-            1
-        }
-    }
+    crate::newns::main(args)
 }
 
 fn secstore(args: &[String], force_server: bool) -> i32 {
@@ -422,26 +387,14 @@ fn secstore(args: &[String], force_server: bool) -> i32 {
     }
 }
 
-fn secstored(flags: &Flags) -> i32 {
-    let root = PathBuf::from(flags.value('r').unwrap_or("/usr/glenda/secstore"));
-    let port: u16 = flags.value('b').and_then(|value| value.parse().ok()).unwrap_or(5356);
-    let server = StoreServer::new(&root);
-    let listener = match TcpListener::bind(("0.0.0.0", port)) {
-        Ok(listener) => listener,
-        Err(error) => {
-            eprintln!("secstored: {error}");
-            return 1;
-        }
-    };
-    eprintln!("secstored: listening on {port}");
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
-        let server = server.clone();
-        std::thread::spawn(move || {
-            let _ = serve_stream(stream, &server);
-        });
-    }
-    0
+/// Harvey secstored proves each caller with PAK (secstored.c dologin)
+/// before serving it; r9 has no PAK, so it refuses to listen at all.
+pub const SECSTORED_REFUSAL: &str =
+    "secstored: refusing to serve: PAK authentication (secstored.c dologin) is not implemented in r9";
+
+fn secstored(_flags: &Flags) -> i32 {
+    eprintln!("{SECSTORED_REFUSAL}");
+    1
 }
 
 fn ninep_con(args: &[String]) -> i32 {
@@ -1256,4 +1209,22 @@ pub fn clock() -> i64 {
 /// Read a namespace file, for tests.
 pub fn namespace(path: &Path) -> io::Result<Namespace> {
     Namespace::load(path)
+}
+
+#[cfg(test)]
+mod secstored_tests {
+    use super::*;
+
+    #[test]
+    fn secstored_refuses_to_serve_without_pak() {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port().to_string();
+        drop(probe);
+        let server_args = vec!["-b".to_string(), port.clone()];
+        let flag_args = vec!["-S".to_string(), "-b".to_string(), port.clone()];
+        assert_eq!(dispatch("secstored", &server_args), 1);
+        assert_eq!(dispatch("secstore", &flag_args), 1);
+        let port: u16 = port.parse().unwrap();
+        assert!(std::net::TcpListener::bind(("0.0.0.0", port)).is_ok(), "nothing may be listening");
+    }
 }

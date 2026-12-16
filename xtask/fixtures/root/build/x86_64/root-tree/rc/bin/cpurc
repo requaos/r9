@@ -1,77 +1,36 @@
 #!/amd64/bin/rc
-# cpurc — the cpu server's boot script (19-07, the §15 cpu image's
-# real body; CPU-02's composed half + CPU-03's letter), re-keyed from
-# the three-layer analogs: the auth-sweep's flat-ladder legs (18-04/05,
-# proven on this venue), the auth-termrc fail-loud ordering (the
-# pairing check gates every daemon leg — a bad bake never wedges behind
-# an interactive prompt), and the donor k10root.rc's trusted-listener
-# block (`aux/listen -t' — sys/src/9k/k10/root/k10root.rc:97-110).
-# Runs from the boot flow: the ISO append seam carries
-# init=/amd64/init -c (the bootconf), boot(8)'s execinit tokenizes it
-# verbatim, init -c's cpustart execs /bin/rc -c /rc/bin/cpurc, and the
-# kernel #! pre-pass (19-03) re-execs this file through
-# /amd64/bin/rc.
+# cpurc — the x86_64 cpu server's boot script.  init -c's cpustart runs
+# /bin/rc -c /rc/bin/cpurc (the ISO append init=/amd64/init -c), and the
+# kernel #! pre-pass re-execs this file through /amd64/bin/rc.
 #
-# Ladder (fail-loud; each leg gated on its predecessor's success):
-#	pairing	check the D-02 domain manifest BEFORE any daemon —
-#		a failed check skips every later leg (never an
-#		interactive nvram/keyfs wedge)
-#	ether	bind #I + #l0 + the slirp NIC's address from the D-11
-#		 seam via the REAL ipconfig (19-08: the hostfwd pair's
-#		reception leg — without it the guest drops dest-NIC
-#		packets and the -G session black-holes; it REPLACED
-#		19-07's loopback leg — one medium per boot is the
-#		era's r9 limit, and nothing on this image dials
-#		in-guest)
-#	keyfs	mntgen /mnt + the nvram= env path (readnvram's
-#		getenv, prompt-free on a valid five-sum nvram) +
-#		keyfs -m /mnt/keys
-#	authsrv	listen1 -t 'tcp!*!567' /amd64/bin/authsrv -d — the
-#		TRUSTED, flags-carrying arm (aux/listen execs staged
-#		copies bare and cannot pass -d); -t skips becomenone so
-#		authsrv's child keeps /mnt/keys + /lib/ndb/auth
-#	factotum hfactotum -s factotum + the DOMAIN'S p9sk1 server key
-#		(the AUTHID's own name+password, ctl-written from the baked
-#		/boot/authid-creds.txt — the generator's authid artifact;
-#		the dom token parsed from the baked /lib/ndb/local, the
-#		pairing's own artifact): no console prompt can wedge boot
-#		(T-19-17)
-#	listen	bind the service dir (the donor's own bind — the
-#		namespace's plain /bin bind shadows paq-local
-#		/bin/service, the 19-03 finding) then
-#		/amd64/bin/aux/listen -t /bin/service tcp — the TRUSTED
-#		arm (Pattern 1: the untrusted arm's becomenone would
-#		strip /mnt/factotum and the per-connection service
-#		would die mid-auth); listen rforks its announce loop and
-#		returns, the per-conn exec of tcp17010 rides the kernel
-#		#! pre-pass -> /amd64/bin/cpu -R
+# Mesh-only (owner decision 2026-12-16): the mesh domain authority
+# (domctl MeshCerts + CRL, factotum noise_ik) is the only identity
+# authority.  The Harvey ladder this file used to run (the p9sk1
+# domain pairing, keyfs, authsrv behind listen1 on tcp!*!567, the
+# p9sk1 server key, aux/listen's tcp17010 `cpu -R' service) is retired.
 #
-# Intentionally absent (discretion recorded): cs (every dial here is
-# numeric loopback — the 18-05 idiom; cs's $attr translation reds on
-# this venue anyway) and secstored (off the drawterm path).  No
-# venue-literal dials: announces are wildcard-numeric (tcp!*!567) and
-# the loopback adds are 127.0.0.1-class only.
+# Ladder (each leg gated on its predecessor; markers in emission order):
+#	ether	bind #I + #l0, then ipconfig the slirp NIC from the
+#		netaddr seam (/lib/netaddr.rc; never a literal here)
+#	factotum hfactotum -s factotum; mesh keys arrive later through
+#		/mnt/factotum/ctl (a gate's serial feed or an operator):
+#		cpusrv asks factotum per connection, so no key is needed
+#		to listen
+#	cpusrv	cpu serve on tcp 17010 for $meshdom (default mesh), the
+#		noise_ik responder; the leg passes once the announce shows
+#		in /net/tcp/*/local
 #
-# Marker vocabulary (the bring-up gate's contract, EMISSION order):
-#	cpurc: PAIR-OK  cpurc: ETHER-OK  cpurc: KEYFS-OK
-#	cpurc: AUTHSRV-LISTEN  cpurc: FACTOTUM-OK  cpurc: LISTEN-17010
-#	cpurc: DONE
-# plus the per-leg failure markers `cpurc: FAIL <leg>' the gates
-# negative-grep.  A second announce of an already-bound port fails
-# loudly inside listen (its `address in use' child exit) — the
-# idempotency backstop.
+# Markers: cpurc: ETHER-OK, cpurc: FACTOTUM-OK, cpurc: CPUSRV-LISTEN,
+# cpurc: DONE; a failed leg prints `cpurc: FAIL <leg>'.
 #
-# rc dialect: the auth-sweep flat ladders verbatim (15-02/18-05's
-# measured rules) — same-line if() bodies and `if not cmd', a braced
-# TRUE arm for multi-line bodies, whole-word assignments alone on
-# their line, single-quoted =-bearing argv, no fd-dup, no unguarded
-# output-redirect opens.
+# rc dialect: same-line if() bodies and `if not cmd', a braced TRUE arm
+# for multi-line bodies, whole-word assignments alone on their line,
+# single-quoted =-bearing argv, no fd-dup.
 
 B=/bin
+if(~ $#meshdom 0) meshdom=mesh
 
-# svc_waitpath <iters> <path> — bounded existence spin (1s sleeps),
-# the auth-sweep's shape; the counter rides a LIST append ($#n),
-# immune to the empty-substitution cascade.
+# svc_waitpath <iters> <path> — bounded existence spin (1s sleeps).
 fn svc_waitpath {
 	n=()
 	while(! $B/htest -e $2 && $B/htest $#n -lt $1){
@@ -81,9 +40,8 @@ fn svc_waitpath {
 	$B/htest -e $2
 }
 
-# svc_waitport <iters> <port> — bounded spin for an announced tcp
-# listener conv (any /net/tcp/N/local carrying !<port>), the 14-09
-# port-discovery shape.  Sets svcportfound (nonempty = found).
+# svc_waitport <iters> <port> — bounded spin for a tcp announce (any
+# /net/tcp/N/local ending !<port>); sets svcportfound when found.
 svcportfound=''
 fn svc_waitport {
 	n=()
@@ -101,84 +59,17 @@ fn svc_waitport {
 	}
 }
 
-# --- leg 1: the D-02 pairing check (BEFORE keyfs — always) -----------
-# The manifest's own 5-row shape (ten words split by hcat); flat
-# ladder, one compare per artifact — ANY mismatch names the artifact
-# and every later leg's guard fails closed.
-man=`{$B/hcat /adm/domain.manifest}
-pairfail=''
-if(! ~ $#man 10) pairfail=manifest
-if(~ $pairfail ''){
-	if(! ~ $man(1) label) pairfail=manifest
-}
-if(~ $pairfail ''){
-	if(! ~ $man(3) users) pairfail=manifest
-}
-if(~ $pairfail ''){
-	if(! ~ $man(6) nvram) pairfail=manifest
-}
-if(~ $pairfail ''){
-	if(! ~ $man(8) keys) pairfail=manifest
-}
-if(~ $pairfail ''){
-	if(! ~ $man(10) ndb-auth) pairfail=manifest
-}
-if(~ $pairfail ''){
-	sumnv=`{$B/hsha1sum /adm/nvram}
-	if(! ~ $sumnv(1) $man(5)) pairfail=nvram
-}
-if(~ $pairfail ''){
-	sumkeys=`{$B/hsha1sum /adm/keys}
-	if(! ~ $sumkeys(1) $man(7)) pairfail=keys
-}
-if(~ $pairfail ''){
-	sumndb=`{$B/hsha1sum /lib/ndb/auth}
-	if(! ~ $sumndb(1) $man(9)) pairfail=ndb-auth
-}
-if(~ $pairfail '') echo cpurc: PAIR-OK
-if(! ~ $pairfail '') echo cpurc: FAIL pairing
-
-# --- leg 2: the net ETHER bring-up (19-08's re-key of the loopback
-#     leg — the hostfwd reception seam) ----------------------------------
-# The committed D-04 hostfwd pair (host 127.0.0.1:17010/5670) lands on
-# the guest at the slirp NIC's address — the -G drawterm session dials
-# it from the host.  19-07's loopback leg (127.0.0.1 + the second
-# probe address — the auth-sweep's in-guest-dial shape, a vestige
-# here: nothing on the cpu image dials in-guest) left the guest
-# unable to RECEIVE: measured live, /net/ipifc held just loopback0 and
-# incoming hostfwd connections black-holed — the IP layer dropped
-# dest-NIC packets for want of a local address, and the listeners'
-# accepts never fired.
-#
-# ONE medium per boot is the era's r9 limit, so the ETHER REPLACES the
-# loopback leg outright: the medium registry pins one medium per conv,
-# and the clone open hands the lowest idle conv back out — a second
-# bind from any one-shot caller collides with `interface already
-# bound' (measured: rc-ctl writes AND ipconfig both).  The donor-
-# faithful kernel fix (clone allocation that skips medium-owning
-# convs) is the named r9-side follow-up; until then this image runs
-# ether-only, which also serves the wildcard announces (nothing needs
-# loopback).
-#
-# bind #I (r9's sys_bind needs the mount point, staged empty) and #l0
-# (the ether medium's device — the namespace deliberately omits it;
-# the cpu path is the first consumer), then the REAL ipconfig does the
-# whole static flow itself (binddevice's clone-open HELD across the
-# medium bind + the adds + the -g default route — the netip-static
-# fixture's proven shape).  Addresses come ONLY from the D-11 seam —
-# . /lib/netaddr.rc (staged by the §15 manifest; test -e first: a
-# failed source is uncatchable) — NEVER a literal here (the seam
-# grep's discipline).
+# --- leg 1: the ether bring-up (the hostfwd reception seam) ----------
+# One medium per boot is the era's limit, so the image runs ether only;
+# the wildcard announce below needs no loopback.
 etherstat=fail
-if(~ $pairfail ''){
-	if(bind -a '#I' /net){
-		if(bind -a '#l0' /net){
-			if($B/htest -e /lib/netaddr.rc){
-				. /lib/netaddr.rc
-				if(~ $#slirp_guestv4 1){
-					if(/amd64/bin/ip/ipconfig -g $slirp_gwv4 ether /net/ether0 add $slirp_guestv4 $slirp_maskv4){
-						etherstat=ok
-					}
+if(bind -a '#I' /net){
+	if(bind -a '#l0' /net){
+		if($B/htest -e /lib/netaddr.rc){
+			. /lib/netaddr.rc
+			if(~ $#slirp_guestv4 1){
+				if(/amd64/bin/ip/ipconfig -g $slirp_gwv4 ether /net/ether0 add $slirp_guestv4 $slirp_maskv4){
+					etherstat=ok
 				}
 			}
 		}
@@ -187,116 +78,26 @@ if(~ $pairfail ''){
 if(~ $etherstat ok) echo cpurc: ETHER-OK
 if not echo cpurc: FAIL ether
 
-# --- leg 3: mntgen + the nvram= env + NON-interactive keyfs ----------
-# mntgen mounts /mnt FIRST (the mount walk materializes /mnt/keys);
-# nvram= is a PLAIN whole-word assignment alone on its own line (the
-# 15-02 lexer rule) and MUST precede keyfs — the server's rfork
-# carries RFENVG, so the child sees a COPY of the env at fork time.
-# NO -p flag: the nvram path is readnvram -> getenv("nvram") -> the
-# plain 112-byte file, prompt-free on a paired five-sum nvram.
-keyfsstat=fail
-if(~ $etherstat ok){
-	if($B/hmntgen /mnt){
-		nvram=/adm/nvram
-		if($B/hkeyfs -m /mnt/keys /adm/keys){
-			if(svc_waitpath 10 /mnt/keys) keyfsstat=ok
-		}
-	}
-}
-if(~ $keyfsstat ok) echo cpurc: KEYFS-OK
-if not echo cpurc: FAIL keyfs
-
-# --- leg 4: authsrv behind listen1 -t (the trusted flags-carrying
-#     arm) — the 18-04 proven shape; without -v listen1 parks its own
-#     stdout on /dev/null, authsrv -d's syslog tr-* lines reach serial
-#     through the #c/cons fallback (no writable /sys/log is ever
-#     staged) --------------------------------------------------------
-lststat=fail
-if(~ $keyfsstat ok){
-	$B/hlisten1 -t 'tcp!*!567' /amd64/bin/authsrv -d &
-	svc_waitport 10 567
-	if(! ~ $svcportfound '') lststat=ok
-}
-if(~ $lststat ok) echo cpurc: AUTHSRV-LISTEN
-if not echo cpurc: FAIL authsrv-listen
-
-# --- leg 5: factotum + the domain's p9sk1 SERVER key (A3, re-keyed
-#     19-10: the authid's own material, never the hostowner's) ----------
-# The p9sk1 server key must carry the DOMAIN'S AUTHID (the fixed
-# bootes — the nvram authid, the ndb speaksfor hostid) as BOTH the
-# key's user attr AND its key bits: factotum derives the advertised
-# tr.authid from the key's user attr (factotum p9sk1.c's server init),
-# and authsrv encrypts every server-half ticket under
-# findkey(tr.authid) — any other name/bits pair fails the server-half
-# decrypt at SNeedTicket and the session dies at srvauth.  The
-# original hostowner+feed shape was DEMO-blind: the DEMO domain's
-# three users share one password, so user=<hostowner>
-# !password=<last-user's feed> carried bits that matched every
-# findkey; the first user domain with distinct passwords (19-10's
-# Leg-1 requaos report) surfaced it as `cpu: srvauth: ...' with
-# factotum logging `failure auth server protocol botch'.  The dom
-# token still comes from the BAKED /lib/ndb/local (the ipnet row's
-# authdom= — the pairing's own composed artifact, never a hardcoded
-# DEMO literal); the name+password come from the baked
-# /boot/authid-creds.txt (the generator's authid artifact — the
-# authid's OWN password, not another user's feed line).  The key
-# write is a direct ctl write — no console prompt exists on this
-# path.  The sed shape is GROUP-FREE: this lineage's sed does not
-# honor \( \) capture groups in substitutions (measured on
-# plan9port's — they silently no-op), so the parse is
-# comment-delete, line-select, strip-to-token, strip-tail — proven
-# identical on plan9 and GNU sed host-side.  The one-word guards
-# fail loud on any multi-word parse (a space-bearing password — the
-# example's interface note).
+# --- leg 2: factotum (no key at boot; mesh keys are fed later) -------
 factstat=fail
-if(~ $lststat ok){
-	authdom=`{$B/hsed -n -e '/^#/d' -e '/authdom=/!d' -e 's/.*authdom=//' -e 's/ .*//' -e p /lib/ndb/local}
-	srvuser=`{$B/hsed -n -e '/^user=/!d' -e 's/^user=//' -e p /boot/authid-creds.txt}
-	srvpw=`{$B/hsed -n -e '/^password=/!d' -e 's/^password=//' -e p /boot/authid-creds.txt}
-	if(~ $#authdom 1){
-		if(~ $#srvuser 1){
-			if(~ $#srvpw 1){
-				if($B/hfactotum -s factotum){
-					if(svc_waitpath 10 /mnt/factotum/ctl){
-						$B/hecho 'key proto=p9sk1 user='^$"srvuser^' dom='^$"authdom^' !password='^$srvpw > /mnt/factotum/ctl
-						kout=`{$B/hcat /mnt/factotum/ctl}
-						if(~ $"kout *proto*p9sk1*) factstat=ok
-					}
-				}
-			}
-		}
+if(~ $etherstat ok){
+	if($B/hfactotum -s factotum){
+		if(svc_waitpath 10 /mnt/factotum/ctl) factstat=ok
 	}
 }
 if(~ $factstat ok) echo cpurc: FACTOTUM-OK
 if not echo cpurc: FAIL factotum
 
-# --- leg 6: bind the service dir + aux/listen -t (CPU-03's letter) ---
-# The namespace's `bind /root/$cputype/bin /bin' REPLACES /bin, so the
-# paq-local bin/service is shadowed; the donor's own fix binds it back
-# over the name (the rc/bin/service union copy §15 stages makes the
-# target name resolve).  aux/listen runs TRUSTED (-t): the untrusted
-# arm's becomenone would strip /mnt/factotum and the service would die
-# mid-auth (Pattern 1).  listen rforks its announce loop and returns;
-# the bounded port spin proves the tcp17010 announce.
-l17010stat=fail
+# --- leg 3: cpusrv, the noise_ik responder on tcp 17010 --------------
+cpustat=fail
 if(~ $factstat ok){
-	if(bind /root/bin/service /bin/service){
-		/amd64/bin/aux/listen -t /bin/service tcp
-		svc_waitport 10 17010
-		if(! ~ $svcportfound '') l17010stat=ok
-	}
+	/amd64/bin/cpu serve 'addr=0.0.0.0:17010' 'dom='^$meshdom 'factotum_rpc=/mnt/factotum/rpc' &
+	svc_waitport 10 17010
+	if(! ~ $svcportfound '') cpustat=ok
 }
-if(~ $l17010stat ok) echo cpurc: LISTEN-17010
-if not echo cpurc: FAIL listen-17010
+if(~ $cpustat ok) echo cpurc: CPUSRV-LISTEN
+if not echo cpurc: FAIL cpusrv-listen
 
-# --- the terminal verdict (DONE only on a fully-green ladder) --------
-sweepstat=ok
-if(! ~ $pairfail '') sweepstat=fail
-if(! ~ $etherstat ok) sweepstat=fail
-if(! ~ $keyfsstat ok) sweepstat=fail
-if(! ~ $lststat ok) sweepstat=fail
-if(! ~ $factstat ok) sweepstat=fail
-if(! ~ $l17010stat ok) sweepstat=fail
-if(~ $sweepstat ok) echo cpurc: DONE
+if(~ $cpustat ok) echo cpurc: DONE
 if not echo cpurc: FAIL sweep
 exit

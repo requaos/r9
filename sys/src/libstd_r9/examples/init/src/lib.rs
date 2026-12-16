@@ -8,8 +8,13 @@
 //! The namespace file's grammar is in [`newns`]: `bind`, `mount`,
 //! `unmount`, `cd`, `clear`, `import`, includes and `$` expansion, as
 //! `sys/src/libauth/newns.c` reads them.
+//!
+//! cpurc and every rc are the donor's `fexec` children: a plain `fork()`
+//! (`RFPROC|RFFDG|RFREND`) that then takes `RFNOTEG`, so they share
+//! init's name space and environment group.  What cpurc binds and sets
+//! is the console rc's, and a restarted rc keeps what the last one did.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![allow(unexpected_cfgs)]
 
 pub mod newns;
@@ -99,12 +104,17 @@ pub trait InitOps {
     fn read(&mut self, path: &str) -> Result<Vec<u8>, String>;
     /// One of `#e`'s files.
     fn write(&mut self, path: &str, value: &[u8]) -> Result<(), String>;
-    /// `newns`: a fresh namespace and environment, then the file.
-    fn setup_namespace(&mut self, user: &str, file: &str) -> Result<(), String>;
-    /// Run `/bin/rc` with `args`, or answer its failure to start.
-    fn rc(&mut self, args: &[String]) -> Result<Option<String>, String>;
+    /// `newns(user, 0)`: a fresh namespace and environment, then
+    /// `/lib/namespace`; the lines that failed, each skipped.
+    fn setup_namespace(&mut self, user: &str) -> Result<newns::Report, String>;
+    /// The donor's `fexec`: `/bin/rc` with `args` in a child sharing this
+    /// name space and environment, awaited; its exit message (empty for
+    /// success), or the fork's failure.
+    fn rc(&mut self, args: &[String]) -> Result<String, String>;
     /// `sleep(1000)` between attempts.
     fn sleep_ms(&mut self, millis: u64);
+    /// The donor's "sleeping because exec failed": never returns live.
+    fn sleep_forever(&mut self);
     /// The console, for the donor's `print`s.
     fn print(&mut self, message: &str);
     /// A warning on the standard error.
@@ -162,8 +172,13 @@ pub fn init_system<O: InitOps>(ops: &mut O, options: &Options) -> Setup {
     let user = read_env(ops, "#c/user");
     let system_name = read_env(ops, "#c/sysname");
 
-    if let Err(error) = ops.setup_namespace(&user, "/lib/namespace") {
-        ops.warn(&format!("init: newns: {error}"));
+    match ops.setup_namespace(&user) {
+        Ok(report) => {
+            for line in report.errors {
+                ops.warn(&format!("init: newns: {line}"));
+            }
+        }
+        Err(error) => ops.warn(&format!("init: newns: {error}")),
     }
 
     Setup { cpu, user, system_name, service: options.service }
@@ -179,10 +194,7 @@ pub fn rc_args(options: &Options, first: bool) -> Vec<String> {
     if options.manual || is_cpu {
         Vec::new()
     } else if options.service == Service::Terminal {
-        vec![
-            "-c".into(),
-            ". /rc/bin/termrc; home=/usr/$user; cd; . lib/profile".into(),
-        ]
+        vec!["-c".into(), ". /rc/bin/termrc; home=/usr/$user; cd; . lib/profile".into()]
     } else {
         Vec::new()
     }
@@ -193,8 +205,23 @@ pub fn cpu_start<O: InitOps>(ops: &mut O, options: &Options) {
     if options.service != Service::Cpu || options.manual {
         return;
     }
-    if let Err(error) = ops.rc(&["-c".into(), "/rc/bin/cpurc".into()]) {
-        ops.warn(&format!("init: exec error: {error}"));
+    fexec(ops, &["-c".into(), "/rc/bin/cpurc".into()]);
+}
+
+/// The donor's `fexec` after the fork: a status that says "exec error"
+/// stops init for good, any other is printed.
+fn fexec<O: InitOps>(ops: &mut O, args: &[String]) {
+    match ops.rc(args) {
+        Ok(message) if message.contains("exec error") => {
+            ops.print(&format!("init: exit string {message}\n"));
+            ops.print("init: sleeping because exec failed\n");
+            ops.sleep_forever();
+        }
+        Ok(message) if !message.is_empty() => {
+            ops.print(&format!("init: rc exit status: {message}\n"));
+        }
+        Ok(_) => {}
+        Err(error) => ops.print(&format!("init: fork error: {error}\n")),
     }
 }
 
@@ -206,15 +233,7 @@ pub fn serve<O: InitOps>(ops: &mut O, options: &Options, rounds: usize) {
     for _ in 0..rounds {
         ops.print("\ninit: starting /bin/rc\n");
         let args = rc_args(&round, true);
-        match ops.rc(&args) {
-            Ok(Some(message)) if !message.is_empty() => {
-                ops.print(&format!("init: rc exit status: {message}\n"));
-            }
-            Ok(_) => {}
-            Err(error) => {
-                ops.print(&format!("init: exec error: {error}\n"));
-            }
-        }
+        fexec(ops, &args);
         // The donor's `manual = 1; cmd = 0` after the first round.
         round.manual = true;
         round.command = None;
@@ -244,33 +263,65 @@ impl InitOps for SystemOps {
         std::fs::write(path, value).map_err(|error| error.to_string())
     }
 
-    fn setup_namespace(&mut self, user: &str, file: &str) -> Result<(), String> {
+    fn setup_namespace(&mut self, user: &str) -> Result<newns::Report, String> {
         #[cfg(target_os = "r9")]
         {
             let mut namespace = newns::LiveNamespace;
-            newns::load(&mut namespace, user, file)
+            newns::load(&mut namespace, user, None)
         }
         #[cfg(not(target_os = "r9"))]
         {
-            let _ = (user, file);
+            let _ = user;
             Err("a new namespace is an r9 target's".into())
         }
     }
 
-    fn rc(&mut self, args: &[String]) -> Result<Option<String>, String> {
+    #[cfg(target_os = "r9")]
+    fn rc(&mut self, args: &[String]) -> Result<String, String> {
+        let args = args.to_vec();
+        // SAFETY: init starts no thread and its fork child touches nothing of
+        // the parent's before the exec; `Command::exec` only builds argv.
+        #[allow(unsafe_code)]
+        let pid = unsafe {
+            std::os::r9::fork(move || {
+                use std::os::r9::process::CommandExt;
+                use std::os::r9::{Rfork, rfork_self};
+                let _ = rfork_self(Rfork::RFNOTEG);
+                let error = std::process::Command::new("/bin/rc").args(&args).exec();
+                eprintln!("init: exec error: {error}");
+                std::os::r9::exit(b"exec")
+            })
+        }
+        .map_err(|error| error.to_string())?;
+        loop {
+            match std::os::r9::wait() {
+                Ok(Some(message)) if message.pid() == pid => {
+                    return Ok(String::from_utf8_lossy(message.message()).into_owned());
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) => return Err("wait: no children".into()),
+                Err(error) => return Err(format!("wait error: {error}")),
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "r9"))]
+    fn rc(&mut self, args: &[String]) -> Result<String, String> {
         let status = std::process::Command::new("/bin/rc")
             .args(args)
             .status()
             .map_err(|error| error.to_string())?;
-        if status.success() {
-            Ok(None)
-        } else {
-            Ok(Some(status.code().unwrap_or(1).to_string()))
-        }
+        Ok(if status.success() { String::new() } else { status.code().unwrap_or(1).to_string() })
     }
 
     fn sleep_ms(&mut self, millis: u64) {
         std::thread::sleep(std::time::Duration::from_millis(millis));
+    }
+
+    fn sleep_forever(&mut self) {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1000));
+        }
     }
 
     fn print(&mut self, message: &str) {
@@ -303,6 +354,9 @@ mod tests {
         printed: Vec<String>,
         warnings: Vec<String>,
         priority_error: bool,
+        ns_errors: Vec<String>,
+        /// rc's exit messages, last first.
+        statuses: Vec<String>,
     }
 
     impl Mock {
@@ -319,11 +373,7 @@ mod tests {
         fn set_priority(&mut self, pid: u32, priority: i32) -> Result<(), String> {
             self.calls.push("priority".into());
             self.priority = Some((pid, priority));
-            if self.priority_error {
-                Err("permission denied".into())
-            } else {
-                Ok(())
-            }
+            if self.priority_error { Err("permission denied".into()) } else { Ok(()) }
         }
 
         fn read(&mut self, path: &str) -> Result<Vec<u8>, String> {
@@ -343,20 +393,24 @@ mod tests {
             Ok(())
         }
 
-        fn setup_namespace(&mut self, user: &str, file: &str) -> Result<(), String> {
+        fn setup_namespace(&mut self, user: &str) -> Result<newns::Report, String> {
             self.calls.push("newns".into());
-            self.namespace = Some((user.into(), file.into()));
-            Ok(())
+            self.namespace = Some((user.into(), "/lib/namespace".into()));
+            Ok(newns::Report { errors: self.ns_errors.clone() })
         }
 
-        fn rc(&mut self, args: &[String]) -> Result<Option<String>, String> {
+        fn rc(&mut self, args: &[String]) -> Result<String, String> {
             self.calls.push(format!("rc {args:?}"));
             self.rc.push(args.to_vec());
-            Ok(None)
+            Ok(self.statuses.pop().unwrap_or_default())
         }
 
         fn sleep_ms(&mut self, millis: u64) {
             self.calls.push(format!("sleep {millis}"));
+        }
+
+        fn sleep_forever(&mut self) {
+            self.calls.push("sleep forever".into());
         }
 
         fn print(&mut self, message: &str) {
@@ -378,10 +432,7 @@ mod tests {
         let o = parse_args(&args(&["-mt"])).unwrap();
         assert!(o.manual);
         assert_eq!(o.service, Service::Terminal);
-        assert_eq!(
-            parse_args(&args(&["-z"])),
-            Err(ParseError::UnknownOption('z'))
-        );
+        assert_eq!(parse_args(&args(&["-z"])), Err(ParseError::UnknownOption('z')));
         // ARGEND: what follows the first operand is not an option.
         let o = parse_args(&args(&["command", "-t"])).unwrap();
         assert_eq!(o.service, Service::Cpu);
@@ -408,10 +459,7 @@ mod tests {
             vec![
                 ("#e/objtype".into(), "amd64".into()),
                 ("#e/service".into(), "cpu".into()),
-                (
-                    "#e/timezone".into(),
-                    "EST -18000 EDT -14400 0 1000".into()
-                ),
+                ("#e/timezone".into(), "EST -18000 EDT -14400 0 1000".into()),
             ]
         );
         assert_eq!(
@@ -435,10 +483,7 @@ mod tests {
         let mut ops = Mock { priority_error: true, ..Mock::new() };
         let _ = init_system(&mut ops, &Options::default());
         assert!(ops.warnings.iter().any(|w| w.contains("can't set priority")));
-        assert_eq!(
-            ops.namespace,
-            Some(("glenda".into(), "/lib/namespace".into()))
-        );
+        assert_eq!(ops.namespace, Some(("glenda".into(), "/lib/namespace".into())));
     }
 
     #[test]
@@ -480,10 +525,7 @@ mod tests {
         serve(&mut ops, &options, 2);
         assert_eq!(
             ops.rc,
-            vec![
-                vec!["-c".to_string(), "echo hi".to_string()],
-                Vec::<String>::new()
-            ]
+            vec![vec!["-c".to_string(), "echo hi".to_string()], Vec::<String>::new()]
         );
         assert_eq_warnings(&ops.printed);
     }
@@ -491,6 +533,31 @@ mod tests {
     fn assert_eq_warnings(warnings: &[String]) {
         assert_eq!(warnings.iter().filter(|w| w.contains("starting /bin/rc")).count(), 2);
         assert!(warnings[0].starts_with('\n'));
+    }
+
+    #[test]
+    fn failed_namespace_lines_are_warnings_and_setup_goes_on() {
+        let mut ops = Mock {
+            ns_errors: vec!["/lib/namespace:3: bind #l /net: no device".into()],
+            ..Mock::new()
+        };
+        let setup = init_system(&mut ops, &Options::default());
+        assert_eq!(setup.user, "glenda");
+        assert_eq!(ops.warnings, vec!["init: newns: /lib/namespace:3: bind #l /net: no device"]);
+    }
+
+    #[test]
+    fn rc_statuses_are_printed_and_an_exec_error_stops_init() {
+        let mut ops =
+            Mock { statuses: vec!["rc 12: exec error".into(), "rc: died".into()], ..Mock::new() };
+        serve(&mut ops, &Options::default(), 2);
+        assert!(ops.printed.contains(&"init: rc exit status: rc: died\n".to_string()));
+        assert!(ops.printed.contains(&"init: sleeping because exec failed\n".to_string()));
+        assert!(ops.calls.contains(&"sleep forever".to_string()));
+
+        let mut cpu = Mock { statuses: vec!["exec error".into()], ..Mock::new() };
+        cpu_start(&mut cpu, &Options::default());
+        assert_eq!(cpu.calls.last().map(String::as_str), Some("sleep forever"));
     }
 
     #[test]

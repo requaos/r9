@@ -129,7 +129,7 @@ fn fixtures() -> Fixtures {
 fn creds(fx: &Fixtures) -> TerminalDialCredentials {
     TerminalDialCredentials {
         domain: DOMAIN.to_string(),
-        uname: "alice".to_string(),
+        uname: USER_UID.to_string(),
         remote_cmd: "rio".to_string(),
         local_static_priv: CLIENT_STATIC,
         psk: PSK,
@@ -234,6 +234,7 @@ impl<C: CrlChecker> FactotumRpc for MockFactotum<C> {
                 delegated_parent_uid: user.delegated_parent_uid,
                 groups_mask: user.effective_groups_mask,
                 server_epoch: EPOCH,
+                cert_flags: auth.cert.cert_flags,
             },
         ));
         Ok(msg2)

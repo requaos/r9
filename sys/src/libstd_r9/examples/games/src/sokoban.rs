@@ -208,6 +208,68 @@ impl Sokoban {
         self.pushes = 0;
     }
 
+    fn walkable(&self, x: i32, y: i32) -> bool {
+        !self.is_wall(x, y) && !self.has_box(x, y)
+    }
+
+    /// Harvey's `mouse2route`: a click in line with the player that pushes
+    /// the adjacent box there (`validpush`), else a walk around boxes
+    /// (`findroute`).
+    pub fn route_to(&self, target: (i32, i32)) -> Option<Vec<Direction>> {
+        let (px, py) = self.player;
+        let (qx, qy) = (target.0 - px, target.1 - py);
+        if (qx, qy) == (0, 0) {
+            return None;
+        }
+        if qx == 0 || qy == 0 {
+            let (dir, count) = match (qx.signum(), qy.signum()) {
+                (-1, _) => (Direction::Left, -qx),
+                (1, _) => (Direction::Right, qx),
+                (_, -1) => (Direction::Up, -qy),
+                _ => (Direction::Down, qy),
+            };
+            let (dx, dy) = dir.delta();
+            let pushes = self.has_box(px + dx, py + dy)
+                && (2..=count + 1).all(|i| self.walkable(px + dx * i, py + dy * i));
+            if pushes {
+                return Some(vec![dir; count as usize]);
+            }
+        }
+        self.find_route(target)
+    }
+
+    /// Breadth-first walk over floor and goals, trying Up, Down, Left, Right.
+    pub fn find_route(&self, target: (i32, i32)) -> Option<Vec<Direction>> {
+        use std::collections::{BTreeMap, VecDeque};
+        if !self.walkable(target.0, target.1) {
+            return None;
+        }
+        let mut from: BTreeMap<(i32, i32), ((i32, i32), Direction)> = BTreeMap::new();
+        let mut queue = VecDeque::from([self.player]);
+        while let Some(at) = queue.pop_front() {
+            if at == target {
+                let mut route = Vec::new();
+                let mut cur = at;
+                while cur != self.player {
+                    let (prev, dir) = from[&cur];
+                    route.push(dir);
+                    cur = prev;
+                }
+                route.reverse();
+                return Some(route);
+            }
+            for dir in [Direction::Up, Direction::Down, Direction::Left, Direction::Right] {
+                let (dx, dy) = dir.delta();
+                let next = (at.0 + dx, at.1 + dy);
+                if next != self.player && !from.contains_key(&next) && self.walkable(next.0, next.1) {
+                    from.insert(next, (at, dir));
+                    queue.push_back(next);
+                }
+            }
+        }
+        None
+    }
+
     pub fn render_text(&self) -> String {
         let mut out = String::new();
         for y in 0..self.height {
@@ -229,6 +291,33 @@ impl Sokoban {
         }
         out
     }
+}
+
+/// A Harvey `.slc` collection: `;` comment lines, levels split by blank lines.
+pub fn parse_collection(text: &str) -> Vec<Sokoban> {
+    let mut levels = Vec::new();
+    let mut current = String::new();
+    let flush = |current: &mut String, levels: &mut Vec<Sokoban>| {
+        if !current.trim().is_empty()
+            && let Ok(level) = Sokoban::parse(&format!("level {}", levels.len() + 1), current)
+        {
+            levels.push(level);
+        }
+        current.clear();
+    };
+    for line in text.lines() {
+        if line.starts_with(';') {
+            continue;
+        }
+        if line.trim().is_empty() {
+            flush(&mut current, &mut levels);
+        } else {
+            current.push_str(line);
+            current.push('\n');
+        }
+    }
+    flush(&mut current, &mut levels);
+    levels
 }
 
 /// The first levels of Harvey's `sokoban/levels` collection.
@@ -294,6 +383,26 @@ mod tests {
         assert!(level.has_box(2, 1));
         assert!(!level.has_box(3, 1));
         assert!(!level.undo());
+    }
+
+    #[test]
+    fn clicks_route_like_mouse2route() {
+        let level = Sokoban::parse("t", "#######\n#@$  .#\n#     #\n#######\n").unwrap();
+        assert_eq!(level.route_to((3, 1)), Some(vec![Direction::Right; 2]));
+        assert_eq!(level.route_to((4, 1)), Some(vec![Direction::Right; 3]));
+        let walk = level.route_to((3, 2)).unwrap();
+        assert_eq!(walk.len(), 3);
+        assert_eq!(walk[0], Direction::Down);
+        assert_eq!(level.route_to((1, 1)), None);
+        assert_eq!(level.route_to((0, 0)), None);
+    }
+
+    #[test]
+    fn collections_split_on_blank_lines() {
+        let text = "; #1\n#####\n#@$.#\n#####\n\n; #2\n######\n#@ $.#\n######\n";
+        let levels = super::parse_collection(text);
+        assert_eq!(levels.len(), 2);
+        assert_eq!(levels[1].player, (1, 1));
     }
 
     #[test]

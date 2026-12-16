@@ -95,10 +95,6 @@ use crate::{fmt, io, thread};
 /// A child's stream as the parent holds it: one end of a pipe.
 pub type ChildPipe = crate::sys::pipe::Pipe;
 
-/// The descriptor table's size (`x86_64/src/proc.rs`: `MAX_FDS`): the
-/// child closes from 3 to there.
-const MAX_FDS: usize = 100;
-
 /// The steps a child takes before its exec, named by a byte in its report.
 const STDIO: u8 = b's';
 const DIRECTORY: u8 = b'c';
@@ -505,10 +501,10 @@ impl ChildSide {
                 }
             }
         }
-        // Everything but the streams and the report goes: the kernel's
-        // table holds MAX_FDS descriptors, and one left over here is one the
+        // Everything but the streams and the report goes, up to the
+        // highest open descriptor (`#d`): one left over here is one the
         // exec'd program holds for a sibling's pipe.
-        for fd in 3..MAX_FDS {
+        for fd in 3..crate::sys::pal::os::fd_end() {
             if fd != self.status {
                 let _ = raw::close(fd);
             }

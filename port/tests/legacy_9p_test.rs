@@ -210,3 +210,42 @@ fn untrusted_wire_survives_dup_and_clone_and_is_refused_under_no_legacy() {
     };
     assert!(!legacy_refusal(&pipe_err), "the gate is off: {pipe_err}");
 }
+
+#[test]
+fn ssl_and_network_conversations_are_legacy_mounts_and_a_pipe_is_not() {
+    use port::dat::{DEV_IP, DEV_SSL};
+    use port::legacy_9p::{legacy_mount_fd, mount_gate};
+    let q = Qid { path: 1, vers: 0, typ: 0 };
+    let ssl = Chan::new(DEV_SSL, q, 2);
+    let tcp = Chan::new(DEV_IP, q, 2);
+    let pipe = Chan::new(DEV_PIPE, q, 2);
+    assert!(legacy_mount_fd(&ssl), "#D ssl is keyed outside the domain");
+    assert!(legacy_mount_fd(&tcp), "a network conversation is cleartext");
+    assert!(!legacy_mount_fd(&pipe), "a local server's or cpusrv's pipe");
+    assert!(legacy_mount_fd(&untrusted()), "a marked chan stays legacy");
+    assert_eq!(mount_gate(&ssl, false, false), Ok(true), "unflagged: mounted and marked");
+    assert_eq!(mount_gate(&pipe, true, false), Ok(false), "flagged: a pipe mounts unmarked");
+    let refusal = mount_gate(&ssl, true, false).expect_err("flagged: an ssl mount is refused");
+    assert!(refusal.contains("permission denied") && refusal.contains("RFNOLEGACY"), "{refusal}");
+    assert!(mount_gate(&tcp, true, false).is_err() && mount_gate(&untrusted(), true, false).is_err());
+}
+
+#[test]
+fn a_sealed_mount_is_neither_marked_nor_refused_whatever_its_transport() {
+    use port::dat::{DEV_IP, DEV_SSL};
+    use port::legacy_9p::mount_gate;
+    let q = Qid { path: 1, vers: 0, typ: 0 };
+    for c in [Chan::new(DEV_IP, q, 2), Chan::new(DEV_SSL, q, 2), Chan::new(DEV_PIPE, q, 2)] {
+        assert_eq!(mount_gate(&c, false, true), Ok(false), "an aead mount is not marked");
+        assert_eq!(mount_gate(&c, true, true), Ok(false), "nor refused to a flagged caller");
+    }
+    assert_eq!(mount_gate(&untrusted(), true, true), Ok(false), "sealing over a marked fd seals it");
+}
+
+#[test]
+fn an_fd_group_holding_a_legacy_chan_is_seen_by_the_rfork_check() {
+    let mut group: port::fdgrp::FdGroup<8> = port::fdgrp::FdGroup::new();
+    assert!(!group.any_untrusted());
+    let _ = group.store(3, untrusted());
+    assert!(group.any_untrusted(), "rfork and rfork_self(RFNOLEGACY) see the legacy fd");
+}

@@ -5,7 +5,11 @@
 //! The client's `read` yields `write <296-byte Msg1>`, its `write` takes
 //! `write <112-byte Msg2>`, and the final `read` yields
 //! `done <session[32]><cap_token[32]><peer_node_id[16]>`.  The server is the
-//! mirror: `write <Msg1>`, `read -> write <Msg2>`, `read -> done ...`.
+//! mirror: `write <Msg1>`, `read -> write <Msg2>`, `read -> done ...`, and its
+//! `done` also carries the grant it signed: `<principal_uid u32><leaf_serial
+//! u32><parent_serial u32><parent_uid u32><groups u64><epoch u16><cert_flags
+//! u8>`, little-endian, after the same 80 bytes: the flags say whether the
+//! caller's certificate carries a user principal (`USER`) or is a node's.
 //!
 //! Keys are held in the ordinary key ring under the mesh types: `mesh_ca`
 //! (`pub`, `epoch`), `mesh_id` (`!priv`, optional `cert`), `mesh_peer`
@@ -31,6 +35,8 @@ use crate::rpc::{CoreCtx, FsState, Phase, RpcOutcome};
 
 const PROLOGUE: &[u8] = b"9P2000.aead/factotum";
 const DONE_LEN: usize = 32 + 32 + 16;
+/// The server's `done`: the grant it signed after the client's 80 bytes.
+pub const SERVER_DONE_LEN: usize = DONE_LEN + 4 * 4 + 8 + 2 + 1;
 
 /// One running `noise_ik` exchange.
 pub struct NoiseState {
@@ -341,6 +347,7 @@ pub fn write<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, data: &[u8]) -
     let principal = auth.cert.principal_uid();
     let serial = auth.cert.serial_id();
     let groups = auth.cert.groups_mask();
+    let cert_flags = auth.cert.cert_flags;
     let mut token = cap_token(ctx.env, principal, serial, epoch);
     let grant = CapGrant {
         cap_token: token,
@@ -356,6 +363,12 @@ pub fn write<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, data: &[u8]) -
     };
     state.msg2 = msg2.to_vec();
     state.done = done_bytes(&outcome);
+    for word in [principal, serial, 0, 0] {
+        state.done.extend_from_slice(&word.to_le_bytes());
+    }
+    state.done.extend_from_slice(&groups.to_le_bytes());
+    state.done.extend_from_slice(&epoch.to_le_bytes());
+    state.done.push(cert_flags);
     state.step = 1;
     fss.phase = Phase::Proto(0);
     RpcOutcome::Ok

@@ -6,7 +6,8 @@
 //! [`write_message`]: bytes to messages and back, under the donor's rules
 //! and no others.  A server has besides [`serve`]: one conversation, one
 //! message at a time, over a [`Handler`] — lib9p's `srv()` without its
-//! threads.
+//! threads.  [`post`] is lib9p's `postmountsrv` fork for a server that
+//! detaches from its caller.
 //!
 //! Where this crate is not the donor, the module's docs say so: what the
 //! wire cannot count it refuses where the donor would write it, where the
@@ -16,9 +17,12 @@
 //! There is no `unsafe` here.
 
 #![forbid(unsafe_code)]
+#![allow(unexpected_cfgs)]
 
 mod fcall;
 mod frame;
+pub mod post;
+pub mod postmount;
 mod serve;
 mod stat;
 

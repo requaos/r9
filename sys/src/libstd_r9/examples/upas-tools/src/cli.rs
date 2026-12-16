@@ -109,7 +109,7 @@ fn usage(tool: &str) {
         "aliasmail" => "aliasmail [-n namefiles] [-f] name ...",
         "nedmail" => "nedmail [-f mailroot] [-m mailbox]",
         "pop3" => "pop3 (-s server|-S) [-u user] [-p pass] [-m mailbox] [-r number]",
-        "imap4d" => "imap4d [-f mailroot] [-u user] [-p pass]",
+        "imap4d" => "imap4d [-acpv] [-d site] [-r remotehost] [-s servername]",
         "deliver" => "deliver [-d mailbox] [-c command] [-f sender] [recipient]",
         "filter" => "filter [-h] [-b] [-f sender] recipient mailbox [regexp file] ...",
         "list" => "list add|check patternfile [address|file ...]",
@@ -123,7 +123,7 @@ fn usage(tool: &str) {
         "unesc" => "unesc",
         "vf" => "vf [-r]",
         "news" => "news -s server [-g group] [-a article] [-l]",
-        "nntpfs" => "nntpfs [-f spoolfile]",
+        "nntpfs" => "nntpfs [-a] [-s service] [-m mtpt] [-f spoolfile] [nntp.server]",
         _ => "",
     };
     println!("usage: {text}");
@@ -627,19 +627,37 @@ fn pop3(args: &[String]) -> i32 {
 }
 
 fn imap4d(args: &[String]) -> i32 {
-    let Ok(flags) = parse_flags("imap4d", args, "fupm", "h") else { return 2 };
-    let root = flags.value('f').map(PathBuf::from).unwrap_or_else(mail_root);
-    let user = flags.value('u').unwrap_or("glenda");
-    let password = flags.value('p').unwrap_or("");
-    let mailbox = flags.value('m').unwrap_or(user);
-    let mut store = FileMailStore::new(root);
-    let mut server = match ImapServer::from_store_inbox(user, password, &mut store, mailbox) {
-        Ok(server) => server,
-        Err(error) => {
-            eprintln!("imap4d: {error}");
+    use r9_cmdlib::auth::{FactotumRpc, Identity, live::LiveIdentity};
+    use crate::imap::NoPlaintext;
+    use crate::imap_auth::{FactotumLogin, Mode};
+
+    let Ok(flags) = parse_flags("imap4d", args, "drs", "acpvh") else { return 2 };
+    if flags.toggle('c') && flags.toggle('p') {
+        eprintln!("imap4d: -c and -p are mutually exclusive");
+        return 2;
+    }
+    let load = |user: &str| ImapServer::load_inbox(&mut FileMailStore::new(mail_root()), user).map_err(|e| e.to_string());
+    let mut server = if flags.toggle('a') {
+        let user = std::fs::read_to_string("/dev/user").unwrap_or_default();
+        if let Err(error) = LiveIdentity.newns(&user, None) {
+            eprintln!("imap4d: user login failed: {error}");
             return 1;
         }
+        match load(&user) {
+            Ok(boxes) => ImapServer::preauth(boxes),
+            Err(error) => {
+                eprintln!("imap4d: can't open user's mailbox: {error}");
+                return 1;
+            }
+        }
+    } else if flags.toggle('p') {
+        ImapServer::new(Box::new(FactotumLogin::new(Mode::Cram, FactotumRpc::open, LiveIdentity, load)))
+    } else if flags.toggle('c') {
+        ImapServer::new(Box::new(FactotumLogin::new(Mode::ChallengeResponse, FactotumRpc::open, LiveIdentity, load)))
+    } else {
+        ImapServer::new(Box::new(NoPlaintext))
     };
+    let mut store = FileMailStore::new(mail_root());
     let stdin = io::stdin();
     let reader = BufReader::new(stdin.lock());
     let stdout = io::stdout();
@@ -1056,8 +1074,24 @@ fn news(args: &[String]) -> i32 {
     0
 }
 
+/// nntpfs.c's post and mount: `/mnt/news` unless `-m`, posted when `-s`
+/// names a service, `MREPL`.
+fn nntpfs_post(flags: &Flags) -> r9_9p::postmount::Post {
+    let mtpt = flags.value('m').unwrap_or("/mnt/news");
+    r9_9p::postmount::Post::new(flags.value('s'), Some(mtpt), r9_9p::postmount::MREPL)
+}
+
+/// `nntpfs [-aDN] [-s service] [-m mtpt] [-u user] [-f spoolfile]
+/// [nntp.server]`: the news tree served on a pipe, mounted `MREPL` on
+/// `/mnt/news` and posted when `-s` names a service.  r9 serves the
+/// spool `-f` names rather than dialling the server.
 fn nntpfs(args: &[String]) -> i32 {
-    let Ok(flags) = parse_flags("nntpfs", args, "f", "h") else { return 2 };
+    let (child, args) = r9_9p::postmount::split_child(args);
+    let Ok(flags) = parse_flags("nntpfs", args, "fsmu", "aDN") else { return 2 };
+    if flags.rest.len() > 1 {
+        usage("nntpfs");
+        return 2;
+    }
     let spool = match flags.value('f') {
         Some(path) => match fs::read_to_string(path) {
             Ok(text) => NewsSpool::parse(&text),
@@ -1069,8 +1103,15 @@ fn nntpfs(args: &[String]) -> i32 {
         None => NewsSpool::new(),
     };
     let mut fs = NewsFs::new(spool);
-    let mut conn = upas::Stdio;
-    match r9_9p::serve(&mut conn, &mut fs) {
+    let outcome = match child {
+        Some(child) => r9_9p::postmount::serve_child(&child, |conn| r9_9p::serve(conn, &mut fs)),
+        None => {
+            let canonical: fn(&str) -> Option<&str> =
+                |name| crate::TOOLS.iter().copied().find(|tool| *tool == name);
+            r9_9p::postmount::start_tool(&nntpfs_post(&flags), "nntpfs", canonical, args)
+        }
+    };
+    match outcome {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("nntpfs: {error}");
@@ -1093,4 +1134,30 @@ pub fn clock() -> i64 {
 /// A rewrite engine from a file, for tests.
 pub fn engine_from_file(path: &Path, system: &str) -> io::Result<RewriteEngine> {
     Ok(RewriteEngine::parse(&fs::read_to_string(path)?, system))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use r9_9p::postmount::{MREPL, Post};
+
+    fn flags(parts: &[&str]) -> Flags {
+        let args: Vec<String> = parts.iter().map(|p| p.to_string()).collect();
+        parse_flags("nntpfs", &args, "fsmu", "aDN").unwrap()
+    }
+
+    #[test]
+    fn nntpfs_mounts_and_posts_as_the_donor() {
+        assert_eq!(nntpfs_post(&flags(&[])), Post::new(None, Some("/mnt/news"), MREPL));
+        assert_eq!(
+            nntpfs_post(&flags(&["-a", "-s", "news", "-m", "/n/news", "nntp.lab"])),
+            Post::new(Some("news"), Some("/n/news"), MREPL)
+        );
+    }
+
+    #[test]
+    fn nntpfs_never_reads_9p_from_stdin_on_the_host() {
+        assert_eq!(nntpfs(&[]), 1);
+        assert_eq!(nntpfs(&["a".into(), "b".into()]), 2);
+    }
 }

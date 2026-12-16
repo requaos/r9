@@ -1,0 +1,1456 @@
+diff --git a/aarch64/src/proc.rs b/aarch64/src/proc.rs
+index 8f20d2c0..05920dc1 100644
+--- a/aarch64/src/proc.rs
++++ b/aarch64/src/proc.rs
+@@ -99,10 +99,9 @@ pub const MAX_PROCS: usize = 2048;
+ // Every kernel waiter set in `port` is sized to one slot per process;
+ // keep the two definitions locked together across every cfg profile.
+ const _: () = assert!(port::MAX_WAITERS == MAX_PROCS);
+-/// Open fd slots per proc (init's closefds closes
+-/// 3..29 — the table must hold fds through 29 without making that fatal;
+-/// pipe+dup flows hold several at once).
+-pub const MAX_FDS: usize = 100;
++/// The fd table's hard limit (fds 0..MAX_FDS). The table itself starts at
++/// DELTAFD slots and grows in DELTAFD steps (port/src/fdgrp.rs).
++pub const MAX_FDS: usize = port::fdgrp::FD_LIMIT;
+ /// A 48 KiB slot includes a low guard page and 44 KiB of usable stack. The
+ /// in-kernel `#M` loopback nests the 9P server and sealed transport inside a
+ /// live client syscall. The mesh bootstrap also decodes a full message on
+@@ -1634,7 +1633,7 @@ impl Proc {
+         for (slot, mode) in [(0, OREAD), (1, OWRITE), (2, OWRITE)] {
+             let mut c = Chan::new(DEV_CONS, cons_qid, mode);
+             c.mark_open();
+-            g.fds[slot] = Some(c);
++            g.store(slot, c);
+         }
+     }
+ 
+@@ -1706,19 +1705,12 @@ impl Proc {
+     /// count must not leak) and None returns — the caller names the
+     /// error ("open: no free fd" etc.).
+     pub fn fd_install_lowest(&mut self, c: Chan) -> Option<u64> {
+-        let node = LockNode::new();
+-        let mut g = self.fd_group.lock(&node);
+-        match g.fds.iter().position(|s| s.is_none()) {
+-            Some(slot) => {
+-                g.fds[slot] = Some(c);
+-                Some(slot as u64)
+-            }
+-            None => {
+-                drop(g);
+-                port::namec::close_chan(&c);
+-                None
+-            }
++        let mut c = Some(c);
++        let fd = port::fdgrp::install_lowest(&self.fd_group, &mut c);
++        if let Some(c) = c {
++            port::namec::close_chan(&c);
+         }
++        fd
+     }
+ 
+     /// sys_dup's onto-arm: install `c` at `fd`, returning the EVICTED
+@@ -1740,12 +1732,8 @@ impl Proc {
+     /// HERE, after the lock (an opened-but-never-installed end's count
+     /// must not leak), and None returns.
+     pub fn fd_install_pair(&mut self, c0: Chan, c1: Chan) -> Option<(usize, usize)> {
+-        let node = LockNode::new();
+         let (mut e0, mut e1) = (Some(c0), Some(c1));
+-        let pair = {
+-            let mut g = self.fd_group.lock(&node);
+-            g.install_pair(&mut e0, &mut e1)
+-        };
++        let pair = port::fdgrp::install_pair(&self.fd_group, &mut e0, &mut e1);
+         // Refused: each Option still holds its end.  Close-dispatched
+         // here, the lock gone.
+         if let Some(end) = e0.take() {
+@@ -3407,12 +3395,12 @@ pub fn kproc_sleep_ms(ms: u64) {
+ 
+ /// `Proc::fd_install_at`'s table half: an out-of-range `fd` closes `c` and returns None.
+ pub fn install_fd_at(group: &Lock<FdGroup<MAX_FDS>>, fd: u64, c: Chan) -> Option<Option<Chan>> {
+-    if fd as usize >= MAX_FDS {
++    let mut c = Some(c);
++    let evicted = port::fdgrp::install_at(group, fd, &mut c);
++    if let Some(c) = c {
+         port::namec::close_chan(&c);
+-        return None;
+     }
+-    let node = LockNode::new();
+-    Some(group.lock(&node).store(fd, c))
++    evicted
+ }
+ 
+ /// Share a single empty fd group among exiting processes until their slots
+@@ -3486,9 +3474,7 @@ pub(crate) fn split_fd_group_in_place(
+     close: impl FnMut(&Chan),
+ ) {
+     let fresh = if copy {
+-        let node = LockNode::new();
+-        let copied = slot.lock(&node).deep_copy();
+-        Arc::new(Lock::new("fdgrp", copied))
++        Arc::new(Lock::new("fdgrp", port::fdgrp::copy_of(slot)))
+     } else {
+         Arc::new(Lock::new("fdgrp", FdGroup::new()))
+     };
+@@ -4841,8 +4827,7 @@ fn rfork_copy(
+     child.fd_group = if flag & port::rfork::RFCFDG != 0 {
+         Arc::new(Lock::new("fdgrp", FdGroup::new()))
+     } else if flag & port::rfork::RFFDG != 0 {
+-        let node = LockNode::new();
+-        Arc::new(Lock::new("fdgrp", parent.fd_group.lock(&node).deep_copy()))
++        Arc::new(Lock::new("fdgrp", port::fdgrp::copy_of(&parent.fd_group)))
+     } else {
+         parent.fd_group.clone()
+     };
+@@ -5441,31 +5426,63 @@ mod fdgrp_release_tests {
+         (writer, reader)
+     }
+ 
++    fn capacity_of(g: &Group) -> usize {
++        let node = LockNode::new();
++        g.lock(&node).capacity()
++    }
++
++    /// Dup a plain chan onto the top of each next DELTAFD step until `fd`
++    /// is within one step of the capacity (Harvey growfd grows one step
++    /// per dup).
++    fn climb_to(g: &Group, fd: u64) {
++        while fd as usize >= capacity_of(g) + port::fdgrp::DELTAFD {
++            let top = (capacity_of(g) + port::fdgrp::DELTAFD - 1) as u64;
++            let c = Chan::new(port::dat::DEV_CONS, port::dat::Qid { path: 1, vers: 0, typ: 0 }, ORDWR);
++            assert!(matches!(install_fd_at(g, top, c), Some(None)), "fd {top} is one step up");
++        }
++    }
++
+     #[test]
+-    fn the_table_holds_fd_99_and_refuses_fd_100_closing_the_chan() {
+-        assert_eq!(MAX_FDS, 100);
++    fn a_dup_past_one_step_is_refused_closing_the_chan() {
+         let g = empty();
++        assert_eq!(capacity_of(&g), port::fdgrp::DELTAFD, "a fresh table is one step");
+         let (writer, mut reader) = pipe_writer();
+-        assert!(matches!(install_fd_at(&g, 99, writer), Some(None)), "fd 99 installs");
++        let far = (2 * port::fdgrp::DELTAFD) as u64;
++        assert!(install_fd_at(&g, far, writer).is_none(), "fd {far} is past capacity + DELTAFD");
++        assert!(at_eof(&mut reader), "the refused chan is closed");
++        assert_eq!(capacity_of(&g), port::fdgrp::DELTAFD, "the table is unchanged");
++    }
++
++    #[test]
++    fn the_table_climbs_to_its_last_fd_and_refuses_the_limit_closing_the_chan() {
++        assert_eq!(MAX_FDS, port::fdgrp::FD_LIMIT);
++        let g = empty();
++        let last = (MAX_FDS - 1) as u64;
++        climb_to(&g, last);
++        let (writer, mut reader) = pipe_writer();
++        assert!(matches!(install_fd_at(&g, last, writer), Some(None)), "the last fd installs");
+         {
+             let node = LockNode::new();
+-            assert!(g.lock(&node).get(99).is_some());
++            let t = g.lock(&node);
++            assert!(t.get(last).is_some());
++            assert_eq!(t.maxfd(), Some(last));
+         }
+         assert!(!at_eof(&mut reader), "the installed writer stays open");
+ 
+         let (writer, mut reader) = pipe_writer();
+-        assert!(install_fd_at(&g, 100, writer).is_none(), "fd 100 is refused");
++        assert!(install_fd_at(&g, MAX_FDS as u64, writer).is_none(), "the limit is refused");
+         assert!(at_eof(&mut reader), "the refused chan is closed");
+     }
+ 
+     #[test]
+-    fn deep_copy_preserves_fd_99() {
++    fn an_rffdg_copy_keeps_a_high_fd_and_is_sized_to_it() {
+         let g = empty();
++        climb_to(&g, 99);
+         let (writer, _reader) = pipe_writer();
+         assert!(matches!(install_fd_at(&g, 99, writer), Some(None)), "fd 99 installs");
+-        let node = LockNode::new();
+-        let copy = g.lock(&node).deep_copy();
++        let copy = port::fdgrp::copy_of(&g);
+         assert!(copy.get(99).is_some(), "the RFFDG copy keeps fd 99");
++        assert_eq!(copy.capacity(), 100, "through fd 99: five DELTAFD steps");
+     }
+ }
+ 
+diff --git a/aarch64/src/syscall.rs b/aarch64/src/syscall.rs
+index 9d001cfb..61a33f38 100644
+--- a/aarch64/src/syscall.rs
++++ b/aarch64/src/syscall.rs
+@@ -1675,7 +1675,8 @@ fn sys_pipe(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+ /// count bumps — the Arc is shared, never the bytes); newfd == -1
+ /// installs at the lowest free slot; an occupied newfd is EVICTED and
+ /// close-dispatched AFTER the install ("close after dup'ing, so
+-/// date > #d/1 works").  Returns newfd.
++/// date > #d/1 works").  A newfd past the table's capacity plus one
++/// DELTAFD step is refused with Harvey's Ebadfd (growfd).  Returns newfd.
+ fn dup_fd(proc: &mut Proc, old: u64, new: i32) -> Result<u64, &'static str> {
+     let Some(c) = proc.fd_ref_clone(old) else {
+         return Err("dup: bad old fd");
+@@ -1685,7 +1686,7 @@ fn dup_fd(proc: &mut Proc, old: u64, new: i32) -> Result<u64, &'static str> {
+     }
+     if new < 0 {
+         port::namec::close_chan(&c);
+-        return Err("dup: bad new fd");
++        return Err("fd out of range or not open");
+     }
+     match proc.fd_install_at(new as u64, c) {
+         Some(evicted) => {
+@@ -1694,7 +1695,7 @@ fn dup_fd(proc: &mut Proc, old: u64, new: i32) -> Result<u64, &'static str> {
+             }
+             Ok(new as u64)
+         }
+-        None => Err("dup: bad new fd"),
++        None => Err("fd out of range or not open"),
+     }
+ }
+ 
+@@ -2651,7 +2652,7 @@ fn sys_exits(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+ /// cannot wait for its own Tclunk while exiting.
+ pub(crate) fn exit_tail(proc: &mut Proc, msg: &[u8]) -> ! {
+     // Detach + last-sharer sweep (see the doc comment).  The replacement
+-    // is the SHARED empty group (proc.rs's empty_fdgroup): a fresh MAX_FDS-slot
++    // is the SHARED empty group (proc.rs's empty_fdgroup): a fresh
+     // table per exit was ~6 KB of heap retained per husk, and the tier-1
+     // sweep's ~200 fork+exit cycles measured the arena wall — a dead proc
+     // never touches its group, so the sharing is never observed.  The
+@@ -3202,7 +3203,7 @@ mod chan_rollback_tests {
+         };
+         let (reader, mut writer) = open_pipe_pair();
+         proc.fd_store(3, reader);
+-        assert_eq!(dup_fd(&mut proc, 3, -2), Err("dup: bad new fd"));
++        assert_eq!(dup_fd(&mut proc, 3, -2), Err("fd out of range or not open"));
+ 
+         let last_reader = proc.fd_take(3).expect("fd 3 still present");
+         namec::close_chan(&last_reader);
+diff --git a/port/src/fdgrp.rs b/port/src/fdgrp.rs
+index 03e54861..48da9a75 100644
+--- a/port/src/fdgrp.rs
++++ b/port/src/fdgrp.rs
+@@ -1,8 +1,18 @@
+ //! fdgrp — the per-process-group fd table (the RFFDG/RFCFDG
+ //! semantics; the donor's Fgrp, 9k pgrp.c dupfgrp/closefgrp).
+ //!
+-//! The fd table is a fixed array of chan slots behind the mcslock idiom
+-//! (`Arc<Lock<FdGroup>>` on the Proc — the pgrp/env_group field shape).
++//! The fd table is a growable chunked slab of chan slots behind the mcslock
++//! idiom (`Arc<Lock<FdGroup>>` on the Proc — the pgrp/env_group field
++//! shape), sized as Harvey's Fgrp is (portdat.h, sysfile.c growfd, pgrp.c
++//! dupfgrp): a fresh table holds DELTAFD slots, it grows DELTAFD at a time
++//! up to a hard limit, the lowest free fd is allocated, and an RFFDG copy
++//! holds only the chunks through the parent's highest open fd.  Growth
++//! never moves a live chan (each chunk is its own heap block,
++//! `ds::slab::chunked`), and the kernel's install paths allocate a needed
++//! chunk OUTSIDE the group lock: under it they read the growth plan, drop
++//! it, build a `ChunkReserve`, and retake it to install (the free functions
++//! `install_lowest`, `install_pair`, `install_at` and `copy_of`).
++//!
+ //! rfork's fd-group semantics follow fork(2) + 9k sysproc.c (the donor
+ //! governs):
+ //!
+@@ -38,52 +48,77 @@ extern crate alloc;
+ 
+ use alloc::vec::Vec;
+ 
++use ds::slab::chunked::{ChunkReserve, ChunkedSlab};
++
+ use crate::dat::Chan;
++use crate::mcslock::{Lock, LockNode};
++
++/// The growth step and a fresh table's size (Harvey portdat.h DELTAFD).
++pub const DELTAFD: usize = 20;
+ 
+-/// The fd group: N chan slots (None = free), HEAP-BACKED by a Vec — an
+-/// inline `[Option<Chan>; 32]` materialized ~5.7 KB on the kernel stack
+-/// inside Proc::new (the rfork → new_user_proc →
+-/// Proc::new chain on a 16 KiB kstack overflowed into the proc's
+-/// root-table page below it — the live stack then read as UART-register
+-/// garbage mid-print; a Vec's buffer is heap from the start).
+-pub struct FdGroup<const N: usize> {
+-    pub fds: Vec<Option<Chan>>,
++/// The hard limit: fds 0..FD_LIMIT.  Harvey's growfd stops at 5000
++/// ("unbounded allocation is unwise"); r9 stops at the migration snapshot's
++/// fd-record cap so every table can be snapshotted, which also keeps the
++/// occupied set one Roaring array container.
++pub const FD_LIMIT: usize = crate::migration_wire::MAX_SNAP_FDS as usize;
++
++type Slots = ChunkedSlab<Chan, DELTAFD>;
++type Reserve = ChunkReserve<Chan, DELTAFD>;
++
++/// The fd group: chan slots in DELTAFD-slot heap chunks (None = free) for
++/// fds `0..LIMIT`.  Chunks are built in place on the heap: an inline
++/// `[Option<Chan>; 32]` once materialized ~5.7 KB on the kernel stack in
++/// Proc::new and overflowed a 16 KiB kstack.
++pub struct FdGroup<const LIMIT: usize = FD_LIMIT> {
++    slots: Slots,
+ }
+ 
+-impl<const N: usize> FdGroup<N> {
+-    /// A fresh, empty table (the RFCFDG arm; Proc construction).  The
+-    /// slot array is heap-allocated and filled in place (never a giant
+-    /// stack temporary — see the type's doc comment).
+-    pub fn new() -> FdGroup<N> {
+-        let mut fds = Vec::with_capacity(N);
+-        fds.resize_with(N, || None);
+-        FdGroup { fds }
++impl<const LIMIT: usize> FdGroup<LIMIT> {
++    /// A fresh, empty table of DELTAFD slots (the RFCFDG arm; Proc
++    /// construction; Harvey dupfgrp(nil)).
++    pub fn new() -> FdGroup<LIMIT> {
++        FdGroup { slots: Slots::with_capacity(DELTAFD) }
++    }
++
++    /// The slots allocated (Harvey's nfd): whole DELTAFD chunks.
++    pub fn capacity(&self) -> usize {
++        self.slots.capacity()
++    }
++
++    /// The highest open fd (Harvey's maxfd); None for an empty table.
++    pub fn maxfd(&self) -> Option<u64> {
++        self.slots.max_index().map(|fd| fd as u64)
+     }
+ 
+     /// Whether any open slot carries a legacy-gateway chan (D-10's
+     /// inheritance refusal).
+     pub fn any_untrusted(&self) -> bool {
+-        self.fds.iter().flatten().any(|c| c.untrusted_wire)
++        self.slots.iter().any(|(_, c)| c.untrusted_wire)
+     }
+ 
+     /// The chan at `fd` (borrowed; None for out-of-range/closed).
+     pub fn get(&self, fd: u64) -> Option<&Chan> {
+-        self.fds.get(fd as usize)?.as_ref()
++        self.slots.get(usize::try_from(fd).ok()?)
+     }
+ 
+     /// Take the chan OUT of its slot (move semantics: close's pop, and
+     /// fversion's and mount's checkout).  None for out-of-range/closed.
+     pub fn take(&mut self, fd: u64) -> Option<Chan> {
+-        self.fds.get_mut(fd as usize)?.take()
++        self.slots.take(usize::try_from(fd).ok()?)
+     }
+ 
+-    /// Put a checked-out chan BACK (fversion's and mount's return
+-    /// half).  Returns the EVICTED chan if the slot was meanwhile
+-    /// occupied: a sibling thread's open or dup landed in it while it
+-    /// stood empty — the CALLER close-dispatches the evictee, after the
+-    /// lock, and says so.
++    /// Put a chan at `fd` (fversion's and mount's return half; a table
++    /// filled in place).  Returns the EVICTED chan if the slot was
++    /// meanwhile occupied: a sibling thread's open or dup landed in it
++    /// while it stood empty — the CALLER close-dispatches the evictee,
++    /// after the lock, and says so.  An fd past the capacity grows the
++    /// table here, allocating (a write-back's slot is always allocated;
++    /// installs under a shared lock use `install_at`); one at or past
++    /// LIMIT drops `c` and returns None.
+     pub fn store(&mut self, fd: u64, c: Chan) -> Option<Chan> {
+-        self.fds.get_mut(fd as usize)?.replace(c)
++        let fd = usize::try_from(fd).ok().filter(|&fd| fd < LIMIT)?;
++        self.slots.grow_to_cover(fd);
++        self.slots.replace(fd, c).ok().flatten()
+     }
+ 
+     /// The donor sysexec close-on-exec sweep's table half: take every
+@@ -92,16 +127,7 @@ impl<const N: usize> FdGroup<N> {
+     /// close-dispatches the returned chans — never under the group lock
+     /// (the leaf-lock rule).
+     pub fn take_cexec(&mut self) -> Vec<Chan> {
+-        let mut out = Vec::new();
+-        for slot in self.fds.iter_mut() {
+-            let marked = matches!(slot.as_ref(), Some(c) if c.cexec);
+-            if marked {
+-                if let Some(c) = slot.take() {
+-                    out.push(c);
+-                }
+-            }
+-        }
+-        out
++        self.slots.take_where(|c| c.cexec)
+     }
+ 
+     /// A REFERENCE clone of the chan at `fd` (Chan::dup — bumps an open
+@@ -132,20 +158,35 @@ impl<const N: usize> FdGroup<N> {
+         if c.offset != c.op_base {
+             c.shared_off.store(c.offset, core::sync::atomic::Ordering::Relaxed);
+         }
+-        if let Some(slot) = self.fds.get_mut(fd as usize).and_then(|s| s.as_mut()) {
++        if let Some(slot) = usize::try_from(fd).ok().and_then(|fd| self.slots.get_mut(fd)) {
+             slot.offset = slot.shared_offset();
+             slot.op_base = slot.offset;
+         }
+         c.drop_op_ref();
+     }
+ 
+-    /// Install `c` at the lowest free slot; None when the table is full
+-    /// (the caller names the error: "open: no free fd" etc. — loud,
+-    /// never a silent -1).
++    /// The lowest free fd below LIMIT (Harvey findfreefd(f, 0)); it may be
++    /// past the capacity, where an install grows the table.
++    pub fn lowest_free(&self) -> Option<usize> {
++        Some(self.slots.lowest_free()).filter(|&fd| fd < LIMIT)
++    }
++
++    /// The two lowest free fds below LIMIT (Harvey newfd2).
++    pub fn free_pair(&self) -> Option<(usize, usize)> {
++        let first = self.lowest_free()?;
++        let second = self.slots.lowest_free_from(first + 1);
++        (second < LIMIT).then_some((first, second))
++    }
++
++    /// Install `c` at the lowest free slot, growing here (allocating) when
++    /// that slot is past the capacity; None when every fd below LIMIT is
++    /// open (the caller names the error: "open: no free fd" etc. — loud,
++    /// never a silent -1).  Kernel callers use `install_lowest`.
+     pub fn alloc_lowest(&mut self, c: Chan) -> Option<u64> {
+-        let slot = self.fds.iter().position(|s| s.is_none())?;
+-        self.fds[slot] = Some(c);
+-        Some(slot as u64)
++        let fd = self.lowest_free()?;
++        self.slots.grow_to_cover(fd);
++        self.slots.replace(fd, c).ok()?;
++        Some(fd as u64)
+     }
+ 
+     /// sys_pipe's pair (donor newfd2): the two lowest free slots found
+@@ -154,55 +195,61 @@ impl<const N: usize> FdGroup<N> {
+     /// lock and filled under another is a free slot to a sibling's
+     /// open or dup in between — that chan was then replaced here without
+     /// being closed, and its fd named a pipe end.  Both slots or
+-    /// neither: with fewer than two free slots nothing is installed (a
+-    /// one-slot table fails the pipe without consuming an fd).  The
+-    /// chans arrive in the caller's two `Option`s and are taken from
+-    /// them as they are installed; refused, each `Option` still holds
+-    /// its chan for the caller to close after the lock.
++    /// neither: with fewer than two free fds below LIMIT nothing is
++    /// installed.  The chans arrive in the caller's two `Option`s and are
++    /// taken from them as they are installed; refused, each `Option`
++    /// still holds its chan for the caller to close after the lock.
++    /// Grows here (allocating) when the pair is past the capacity; kernel
++    /// callers use the free function `install_pair`.
+     pub fn install_pair(
+         &mut self,
+         c0: &mut Option<Chan>,
+         c1: &mut Option<Chan>,
+     ) -> Option<(usize, usize)> {
+-        let first = self.fds.iter().position(|s| s.is_none());
+-        let second = match first {
+-            Some(first) => {
+-                self.fds[first + 1..].iter().position(|s| s.is_none()).map(|s| s + first + 1)
+-            }
+-            None => None,
+-        };
+-        match (first, second) {
+-            (Some(a), Some(b)) => {
+-                self.fds[a] = c0.take();
+-                self.fds[b] = c1.take();
+-                Some((a, b))
+-            }
+-            _ => None,
+-        }
++        let (a, b) = self.free_pair()?;
++        self.slots.grow_to_cover(b);
++        self.fill_pair(a, b, c0, c1)
+     }
+ 
+-    /// The RFFDG arm (donor dupfgrp): a fresh table, each occupied slot
+-    /// dup'd (pipe chans clone their Arc — BOTH tables' pipe fds
+-    /// reference the SAME shared queue; slot identity is distinct).
+-    pub fn deep_copy(&self) -> FdGroup<N> {
+-        let mut to = FdGroup::new();
+-        for (i, slot) in self.fds.iter().enumerate() {
+-            if let Some(c) = slot {
+-                to.fds[i] = Some(c.dup());
++    /// Fill a free pair the capacity covers; the caller found it free.
++    fn fill_pair(
++        &mut self,
++        a: usize,
++        b: usize,
++        c0: &mut Option<Chan>,
++        c1: &mut Option<Chan>,
++    ) -> Option<(usize, usize)> {
++        if b >= self.slots.capacity() || self.slots.contains(a) || self.slots.contains(b) {
++            return None;
++        }
++        for (fd, end) in [(a, c0), (b, c1)] {
++            if let Some(c) = end.take() {
++                *end = self.slots.replace(fd, c).err();
+             }
+         }
++        Some((a, b))
++    }
++
++    /// The RFFDG arm (donor dupfgrp): a fresh table holding the chunks
++    /// through this one's highest open fd (at least DELTAFD slots), each
++    /// occupied slot dup'd (pipe chans clone their Arc — BOTH tables' pipe
++    /// fds reference the SAME shared queue; slot identity is distinct).
++    /// Allocates here; kernel callers holding the source's lock use
++    /// `copy_of`.
++    pub fn deep_copy(&self) -> FdGroup<LIMIT> {
++        let mut to = FdGroup { slots: Slots::with_capacity(self.copy_capacity()) };
++        self.slots.copy_into(&mut to.slots, Chan::dup);
+         to
+     }
+ 
++    /// A copy's size: Harvey dupfgrp's maxfd+1 rounded up to DELTAFD.
++    fn copy_capacity(&self) -> usize {
++        self.slots.copy_capacity().max(DELTAFD)
++    }
++
+     /// The open slots as (fd, mode) pairs (devdup's directory listing).
+     pub fn list_open(&self) -> Vec<(u64, u32)> {
+-        let mut out = Vec::new();
+-        for (i, slot) in self.fds.iter().enumerate() {
+-            if let Some(c) = slot {
+-                out.push((i as u64, c.mode));
+-            }
+-        }
+-        out
++        self.slots.iter().map(|(fd, c)| (fd as u64, c.mode)).collect()
+     }
+ 
+     /// The donor pexit closefgrp's table half: take
+@@ -211,18 +258,117 @@ impl<const N: usize> FdGroup<N> {
+     /// dying proc's group this way and close-dispatches each chan AFTER
+     /// the group lock drops (never under it — the fdgrp leaf-lock rule).
+     pub fn drain_all(&mut self) -> Vec<Chan> {
+-        let mut out = Vec::new();
+-        for slot in self.fds.iter_mut() {
+-            if let Some(c) = slot.take() {
+-                out.push(c);
+-            }
+-        }
+-        out
++        self.slots.take_all()
+     }
+ }
+ 
+-impl<const N: usize> Default for FdGroup<N> {
+-    fn default() -> FdGroup<N> {
++impl<const LIMIT: usize> Default for FdGroup<LIMIT> {
++    fn default() -> FdGroup<LIMIT> {
+         FdGroup::new()
+     }
+ }
++
++/// Run `act` under the group lock with the table covering the fd `target`
++/// names (None: the op is refused and nothing grows).  A chunk the table
++/// lacks is allocated with the lock DROPPED; the lock is then retaken and
++/// the target asked again (a sibling may have moved it), and the chunk
++/// moves in as a box — no live chan moves.  Whatever the growth did not
++/// use, and a retired chunk directory, are freed after the lock.
++fn with_room<const LIMIT: usize, R>(
++    group: &Lock<FdGroup<LIMIT>>,
++    target: impl Fn(&FdGroup<LIMIT>) -> Option<usize>,
++    act: impl FnOnce(&mut FdGroup<LIMIT>, Option<usize>) -> R,
++) -> R {
++    let mut reserve = Reserve::new();
++    loop {
++        let node = LockNode::new();
++        let mut g = group.lock(&node);
++        let top = target(&g);
++        if let Some(top) = top
++            && !g.slots.grow_from(&mut reserve, top)
++        {
++            let plan = g.slots.plan_to_cover(top);
++            drop(g);
++            reserve = plan.map_or_else(Reserve::new, Reserve::for_plan);
++            continue;
++        }
++        let out = act(&mut g, top);
++        drop(g);
++        return out;
++    }
++}
++
++/// Install the chan in `c` at the lowest free fd (Harvey newfd), growing
++/// outside the lock; with every fd below LIMIT open, None, and `c` still
++/// holds the chan for the caller to close.
++pub fn install_lowest<const LIMIT: usize>(group: &Lock<FdGroup<LIMIT>>, c: &mut Option<Chan>) -> Option<u64> {
++    with_room(group, FdGroup::lowest_free, |g, top| {
++        let fd = top?;
++        *c = g.slots.replace(fd, c.take()?).err();
++        c.is_none().then_some(fd as u64)
++    })
++}
++
++/// sys_pipe's pair (Harvey newfd2): the two lowest free fds filled under
++/// one lock hold, growing outside the lock.  The chans are taken from the
++/// `Option`s as they are installed; refused, each still holds its chan.
++pub fn install_pair<const LIMIT: usize>(
++    group: &Lock<FdGroup<LIMIT>>,
++    c0: &mut Option<Chan>,
++    c1: &mut Option<Chan>,
++) -> Option<(usize, usize)> {
++    with_room(
++        group,
++        |g| g.free_pair().map(|(_, b)| b),
++        |g, _| {
++            let (a, b) = g.free_pair()?;
++            g.fill_pair(a, b, c0, c1)
++        },
++    )
++}
++
++/// sys_dup's onto-arm (Harvey sysdup with growfd): install the chan in `c`
++/// at `fd`, growing outside the lock, and return the evicted occupant for
++/// the caller to close.  As growfd, the target must lie below the capacity
++/// plus one DELTAFD step (one chunk at most per dup) and below LIMIT;
++/// otherwise None, the table is unchanged and the chan stays in `c`.
++pub fn install_at<const LIMIT: usize>(
++    group: &Lock<FdGroup<LIMIT>>,
++    fd: u64,
++    c: &mut Option<Chan>,
++) -> Option<Option<Chan>> {
++    let fd = usize::try_from(fd).ok().filter(|&fd| fd < LIMIT);
++    let target = |g: &FdGroup<LIMIT>| fd.filter(|&fd| fd < g.capacity() + DELTAFD);
++    with_room(group, target, |g, top| {
++        let fd = top?;
++        match g.slots.replace(fd, c.take()?) {
++            Ok(evicted) => Some(evicted),
++            Err(back) => {
++                *c = Some(back);
++                None
++            }
++        }
++    })
++}
++
++/// The RFFDG copy (Harvey dupfgrp) of a locked group: sized to the
++/// source's highest open fd and allocated with the lock dropped, then
++/// filled (each chan dup'd) under it; a source that grew meanwhile is
++/// sized again.
++pub fn copy_of<const LIMIT: usize>(group: &Lock<FdGroup<LIMIT>>) -> FdGroup<LIMIT> {
++    let mut want = {
++        let node = LockNode::new();
++        group.lock(&node).copy_capacity()
++    };
++    loop {
++        let mut to = FdGroup { slots: Slots::with_capacity(want) };
++        let node = LockNode::new();
++        let g = group.lock(&node);
++        if g.slots.copy_into(&mut to.slots, Chan::dup) {
++            drop(g);
++            return to;
++        }
++        want = g.copy_capacity();
++        drop(g);
++    }
++}
+diff --git a/port/tests/audit_t2a_devsrv.rs b/port/tests/audit_t2a_devsrv.rs
+index 61d7d63a..83bef9f2 100644
+--- a/port/tests/audit_t2a_devsrv.rs
++++ b/port/tests/audit_t2a_devsrv.rs
+@@ -66,8 +66,8 @@ fn devsrv_write_fd_overflow_returns_err() {
+     // 20 digits == 2^64 < 32-byte limit: wraps to fd 0 without checked arithmetic
+     // (or panics with overflow checks enabled).
+     let res = devsrv::write(&mut svc, b"18446744073709551616", u64::MAX);
+-    let old_table = FAKE_TABLE.lock().unwrap().take().unwrap();
+-    for c in old_table.fds.into_iter().flatten() {
++    let mut old_table = FAKE_TABLE.lock().unwrap().take().unwrap();
++    for c in old_table.drain_all() {
+         namec::close_chan(&c);
+     }
+     let _ = devsrv::remove(&svc);
+@@ -176,8 +176,8 @@ fn devsrv_failed_write_and_open_do_not_leak_chan_refs() {
+     namec::close_chan(&svc);
+ 
+     // Tear down all fds in FAKE_TABLE and close original `e0`.
+-    let old_table = FAKE_TABLE.lock().unwrap().take().unwrap();
+-    for c in old_table.fds.into_iter().flatten() {
++    let mut old_table = FAKE_TABLE.lock().unwrap().take().unwrap();
++    for c in old_table.drain_all() {
+         namec::close_chan(&c);
+     }
+     namec::close_chan(&e0);
+diff --git a/port/tests/devdup_devsrv_test.rs b/port/tests/devdup_devsrv_test.rs
+index 98928945..28712e92 100644
+--- a/port/tests/devdup_devsrv_test.rs
++++ b/port/tests/devdup_devsrv_test.rs
+@@ -131,7 +131,7 @@ fn devdup_devsrv_device_flow() {
+     {
+         let mut guard = FAKE_TABLE.lock().unwrap();
+         let g = guard.as_mut().unwrap();
+-        g.fds[2] = Some(Chan::new(DEV_CONS, Qid { path: 1, vers: 0, typ: 0 }, OREAD));
++        g.store(2, Chan::new(DEV_CONS, Qid { path: 1, vers: 0, typ: 0 }, OREAD));
+     }
+     let walked = devdup::walk(&dup_root, b"2").expect("walk 2");
+     assert!(devdup::open(&walked, OWRITE).is_err(), "write-open of a read-only fd errors");
+diff --git a/port/tests/fdgrp_growth_test.rs b/port/tests/fdgrp_growth_test.rs
+new file mode 100644
+index 00000000..1eadbbc1
+--- /dev/null
++++ b/port/tests/fdgrp_growth_test.rs
+@@ -0,0 +1,342 @@
++//! H23: the growable fd table (port/src/fdgrp.rs on ds::slab::chunked) —
++//! Harvey's Fgrp sizing: DELTAFD-slot steps up to the hard limit,
++//! lowest-free allocation, maxfd tracking, an RFFDG copy sized to maxfd,
++//! the locked install paths and the migration snapshot of a grown table.
++
++use std::sync::Arc;
++
++use port::dat::{Chan, DEV_CONS, ORDWR, Qid};
++use port::devpipe;
++use port::fdgrp::{self, DELTAFD, FD_LIMIT, FdGroup};
++use port::mcslock::{Lock, LockNode};
++use port::migration_wire::{MAX_SNAP_FDS, MigArch, ProcSnapHeader, SnapFdPayload, SnapFdRecord};
++use port::namec;
++use port::proc_mig::{ProcSnapData, ProcSnapThread, encode_proc_snap};
++
++fn cons_chan() -> Chan {
++    Chan::new(DEV_CONS, Qid { path: 1, vers: 0, typ: 0 }, ORDWR)
++}
++
++fn open_cons_chan() -> Chan {
++    let mut c = cons_chan();
++    c.mark_open();
++    c
++}
++
++fn locked<const L: usize>(g: FdGroup<L>) -> Arc<Lock<FdGroup<L>>> {
++    Arc::new(Lock::new("fdgrp", g))
++}
++
++fn with<const L: usize, R>(g: &Lock<FdGroup<L>>, f: impl FnOnce(&mut FdGroup<L>) -> R) -> R {
++    let node = LockNode::new();
++    f(&mut g.lock(&node))
++}
++
++/// install_lowest of a chan nobody needs back.
++fn lowest<const L: usize>(g: &Lock<FdGroup<L>>, c: Chan) -> Option<u64> {
++    fdgrp::install_lowest(g, &mut Some(c))
++}
++
++fn at<const L: usize>(g: &Lock<FdGroup<L>>, fd: u64, c: Chan) -> Option<Option<Chan>> {
++    fdgrp::install_at(g, fd, &mut Some(c))
++}
++
++/// Grow the table to cover `fd` the way Harvey allows, one DELTAFD step
++/// per dup (each onto the top of the next step), then close the climbing
++/// fds again: only the capacity is left.
++fn climb_to<const L: usize>(g: &Lock<FdGroup<L>>, fd: u64) {
++    let mut tops = Vec::new();
++    while fd as usize >= with(g, |t| t.capacity()) {
++        let top = (with(g, |t| t.capacity()) + DELTAFD - 1) as u64;
++        assert!(matches!(at(g, top, cons_chan()), Some(None)), "fd {top} is one step up");
++        tops.push(top);
++    }
++    with(g, |t| tops.iter().for_each(|&top| drop(t.take(top))));
++}
++
++fn open_pipe() -> (Chan, Chan) {
++    let dir = devpipe::attach();
++    let c0 = devpipe::walk(&dir, b"data").expect("walk data");
++    let c1 = devpipe::walk(&dir, b"data1").expect("walk data1");
++    (namec::open_chan(&c0, ORDWR).expect("open data"), namec::open_chan(&c1, ORDWR).expect("open data1"))
++}
++
++#[test]
++fn the_hard_limit_is_the_snapshot_fd_cap() {
++    assert_eq!(DELTAFD, 20, "Harvey portdat.h DELTAFD");
++    assert_eq!(FD_LIMIT, MAX_SNAP_FDS as usize);
++}
++
++/// A fresh table's slots are one DELTAFD chunk: a fifth of H18's fixed
++/// 100-slot table.
++#[test]
++fn a_fresh_table_costs_one_chunk_of_slots() {
++    let slot = core::mem::size_of::<Option<Chan>>();
++    let fresh = FdGroup::<FD_LIMIT>::new().capacity() * slot;
++    eprintln!("Option<Chan> {slot} B; fresh table slots {fresh} B; H18 table {} B", 100 * slot);
++    assert_eq!(fresh * 5, 100 * slot);
++}
++
++#[test]
++fn a_fresh_table_is_one_step_and_grows_across_each_boundary() {
++    let g = locked(FdGroup::<FD_LIMIT>::new());
++    assert_eq!(with(&g, |t| t.capacity()), DELTAFD);
++    for fd in 0..(3 * DELTAFD + 1) as u64 {
++        assert_eq!(lowest(&g, cons_chan()), Some(fd));
++        let want = (fd as usize / DELTAFD + 1) * DELTAFD;
++        assert_eq!(with(&g, |t| t.capacity()), want, "after fd {fd}");
++        assert_eq!(with(&g, |t| t.maxfd()), Some(fd));
++    }
++}
++
++#[test]
++fn lowest_free_is_reused_and_maxfd_follows_closes() {
++    let g = locked(FdGroup::<FD_LIMIT>::new());
++    for _ in 0..45 {
++        lowest(&g, cons_chan()).unwrap();
++    }
++    with(&g, |t| {
++        t.take(7);
++        t.take(30);
++        t.take(44);
++    });
++    assert_eq!(with(&g, |t| t.maxfd()), Some(43), "the top follows a close");
++    assert_eq!(lowest(&g, cons_chan()), Some(7), "the lowest hole first");
++    let (mut e0, mut e1) = (Some(cons_chan()), Some(cons_chan()));
++    assert_eq!(fdgrp::install_pair(&*g, &mut e0, &mut e1), Some((30, 44)), "a pair takes the next two holes");
++    assert!(e0.is_none() && e1.is_none());
++    let (mut e0, mut e1) = (Some(cons_chan()), Some(cons_chan()));
++    assert_eq!(fdgrp::install_pair(&*g, &mut e0, &mut e1), Some((45, 46)));
++    assert_eq!(with(&g, |t| t.capacity()), 60, "the table never shrinks while live");
++}
++
++#[test]
++fn a_pair_straddling_a_boundary_grows_once() {
++    let g = locked(FdGroup::<FD_LIMIT>::new());
++    for _ in 0..19 {
++        lowest(&g, cons_chan()).unwrap();
++    }
++    let (mut e0, mut e1) = (Some(cons_chan()), Some(cons_chan()));
++    assert_eq!(fdgrp::install_pair(&*g, &mut e0, &mut e1), Some((19, 20)));
++    assert_eq!(with(&g, |t| t.capacity()), 40);
++}
++
++#[test]
++fn the_hard_limit_refuses_and_hands_the_chans_back() {
++    let g = locked(FdGroup::<FD_LIMIT>::new());
++    for fd in 0..FD_LIMIT as u64 {
++        assert_eq!(lowest(&g, cons_chan()), Some(fd));
++    }
++    assert_eq!(with(&g, |t| t.maxfd()), Some(FD_LIMIT as u64 - 1));
++    assert!(with(&g, |t| t.capacity()) >= FD_LIMIT);
++    let mut back = Some(cons_chan());
++    assert_eq!(fdgrp::install_lowest(&*g, &mut back), None, "a full table refuses");
++    assert!(back.is_some_and(|c| c.dev == DEV_CONS), "the chan stays for the caller to close");
++    let (mut e0, mut e1) = (Some(cons_chan()), Some(cons_chan()));
++    assert_eq!(fdgrp::install_pair(&*g, &mut e0, &mut e1), None);
++    assert!(e0.is_some() && e1.is_some(), "a refused pair keeps both ends");
++    let mut onto = Some(cons_chan());
++    assert!(fdgrp::install_at(&*g, FD_LIMIT as u64, &mut onto).is_none(), "dup onto the limit");
++    assert!(onto.is_some(), "the refused chan stays with the caller");
++
++    // One free fd: a single install fits, a pair does not and consumes nothing.
++    with(&g, |t| t.take(100));
++    let (mut e0, mut e1) = (Some(cons_chan()), Some(cons_chan()));
++    assert_eq!(fdgrp::install_pair(&*g, &mut e0, &mut e1), None);
++    assert!(with(&g, |t| t.get(100).is_none()), "the refused pair took no slot");
++    assert_eq!(lowest(&g, cons_chan()), Some(100));
++}
++
++#[test]
++fn a_small_limit_table_refuses_past_its_limit_though_its_chunk_is_bigger() {
++    let mut g = FdGroup::<32>::new();
++    for fd in 0..32 {
++        assert_eq!(g.alloc_lowest(cons_chan()), Some(fd));
++    }
++    assert_eq!(g.capacity(), 40);
++    assert_eq!(g.alloc_lowest(cons_chan()), None);
++    assert!(g.store(32, cons_chan()).is_none());
++    assert!(g.get(32).is_none(), "a store past the limit installs nothing");
++}
++
++/// Harvey sysdup/growfd: a dup target below capacity + DELTAFD grows the
++/// table by one chunk; one at or past it is refused (Ebadfd), the table
++/// unchanged and the chan left with the caller.
++#[test]
++fn dup_grows_one_step_at_most_as_harvey_growfd() {
++    let g = locked(FdGroup::<FD_LIMIT>::new());
++    let top = (DELTAFD + DELTAFD - 1) as u64;
++    assert!(matches!(at(&g, top, cons_chan()), Some(None)), "capacity + DELTAFD - 1 installs");
++    assert_eq!(with(&g, |t| t.capacity()), 2 * DELTAFD, "by one chunk");
++    assert_eq!(with(&g, |t| t.maxfd()), Some(top));
++
++    for far in [3 * DELTAFD as u64, 250, FD_LIMIT as u64 - 1] {
++        let mut c = Some(cons_chan());
++        assert!(fdgrp::install_at(&*g, far, &mut c).is_none(), "fd {far} is past capacity + DELTAFD");
++        assert!(c.is_some(), "the refused chan stays with the caller");
++        assert_eq!(with(&g, |t| (t.capacity(), t.maxfd())), (2 * DELTAFD, Some(top)), "table unchanged");
++    }
++
++    // An occupied in-range target evicts its occupant.
++    let reader = Chan::new(DEV_CONS, Qid { path: 1, vers: 0, typ: 0 }, port::dat::OREAD);
++    let Some(evicted) = at(&g, top, reader) else { panic!("fd {top} is in range") };
++    assert!(evicted.is_some_and(|c| c.mode == ORDWR), "the old occupant is handed back");
++    assert_eq!(with(&g, |t| t.get(top).map(|c| c.mode)), Some(port::dat::OREAD));
++    assert_eq!(lowest(&g, cons_chan()), Some(0), "lowest free is still 0");
++}
++
++#[test]
++fn an_rffdg_copy_holds_only_the_chunks_through_maxfd() {
++    let g = locked(FdGroup::<FD_LIMIT>::new());
++    assert_eq!(fdgrp::copy_of(&*g).capacity(), DELTAFD, "an empty table copies to one step");
++    for _ in 0..3 {
++        lowest(&g, cons_chan()).unwrap();
++    }
++    climb_to(&g, 130);
++    at(&g, 130, cons_chan()).unwrap();
++    assert_eq!(with(&g, |t| t.capacity()), 140);
++    let copy = fdgrp::copy_of(&*g);
++    assert_eq!(copy.capacity(), 140);
++    assert_eq!(copy.list_open().iter().map(|&(fd, _)| fd).collect::<Vec<_>>(), [0, 1, 2, 130]);
++
++    // The parent closes its high fd: the next copy is one step again
++    // (Harvey dupfgrp: "make new fd list shorter if possible").
++    with(&g, |t| t.take(130));
++    let copy = fdgrp::copy_of(&*g);
++    assert_eq!(copy.capacity(), DELTAFD);
++    assert_eq!(copy.maxfd(), Some(2));
++    assert_eq!(with(&g, |t| t.deep_copy().capacity()), DELTAFD, "deep_copy sizes alike");
++}
++
++/// K4 across a grown table: the RFFDG copy's high fd shares the parent's offset.
++#[test]
++fn a_copied_high_fd_shares_the_offset() {
++    let g = locked(FdGroup::<FD_LIMIT>::new());
++    climb_to(&g, 77);
++    at(&g, 77, open_cons_chan()).unwrap();
++    let child = locked(fdgrp::copy_of(&*g));
++    with(&child, |t| {
++        let mut c = t.op_ref(77).unwrap();
++        c.offset += 9;
++        t.op_done(77, c);
++    });
++    let off = with(&g, |t| {
++        let c = t.op_ref(77).unwrap();
++        let off = c.offset;
++        c.drop_op_ref();
++        off
++    });
++    assert_eq!(off, 9, "the child's advance is the parent's");
++}
++
++/// More than 100 fds at once: sixty pipes, 120 descriptors, each pipe
++/// carrying its own text (srvtest fd-many-pipes, in the host table).
++#[test]
++fn sixty_pipes_hold_120_fds_each_with_its_own_text() {
++    let g = locked(FdGroup::<FD_LIMIT>::new());
++    let mut pairs = Vec::new();
++    for _ in 0..60 {
++        let (r, w) = open_pipe();
++        let (mut e0, mut e1) = (Some(r), Some(w));
++        pairs.push(fdgrp::install_pair(&*g, &mut e0, &mut e1).expect("a free pair"));
++    }
++    assert_eq!(pairs.last(), Some(&(118, 119)));
++    assert_eq!(with(&g, |t| t.list_open().len()), 120);
++    for (i, &(r, w)) in pairs.iter().enumerate() {
++        let text = format!("pipe {i}");
++        let mut wc = with(&g, |t| t.op_ref(w as u64)).unwrap();
++        devpipe::write(&mut wc, text.as_bytes(), u64::MAX).expect("write");
++        with(&g, |t| t.op_done(w as u64, wc));
++        let mut rc = with(&g, |t| t.op_ref(r as u64)).unwrap();
++        let mut buf = [0u8; 16];
++        let n = devpipe::read(&mut rc, &mut buf, u64::MAX).expect("read");
++        with(&g, |t| t.op_done(r as u64, rc));
++        assert_eq!(&buf[..n as usize], text.as_bytes());
++    }
++    for c in with(&g, |t| t.drain_all()) {
++        namec::close_chan(&c);
++    }
++}
++
++/// Sibling threads installing into one shared table across many growth
++/// steps: every fd is distinct, none is lost, the table is exactly as big
++/// as its highest fd needs.
++#[test]
++fn sharers_installing_together_get_distinct_fds() {
++    let g = locked(FdGroup::<FD_LIMIT>::new());
++    let threads: Vec<_> = (0..4)
++        .map(|_| {
++            let g = g.clone();
++            std::thread::spawn(move || {
++                let mut mine = Vec::new();
++                for i in 0..150 {
++                    if i % 3 == 0 {
++                        let (mut e0, mut e1) = (Some(cons_chan()), Some(cons_chan()));
++                        let (a, b) = fdgrp::install_pair(&*g, &mut e0, &mut e1).unwrap();
++                        mine.extend([a as u64, b as u64]);
++                    } else {
++                        mine.push(lowest(&g, cons_chan()).unwrap());
++                    }
++                }
++                mine
++            })
++        })
++        .collect();
++    let mut all: Vec<u64> = threads.into_iter().flat_map(|t| t.join().unwrap()).collect();
++    all.sort_unstable();
++    let n = all.len() as u64;
++    assert_eq!(all, (0..n).collect::<Vec<_>>(), "distinct and dense");
++    assert_eq!(with(&g, |t| t.list_open().len()) as u64, n);
++    assert_eq!(with(&g, |t| t.capacity()), (n as usize).div_ceil(DELTAFD) * DELTAFD);
++}
++
++/// A grown, sparse table snapshots as the arch capture does (list_open +
++/// the shared offset) and every record survives the encoding; a FULL table
++/// still fits the snapshot's fd cap.
++#[test]
++fn a_grown_table_round_trips_through_the_snapshot() {
++    fn capture(t: &FdGroup) -> Vec<SnapFdRecord> {
++        t.list_open()
++            .into_iter()
++            .map(|(fd, mode)| SnapFdRecord {
++                fd: fd as u32,
++                open_mode: mode as u8,
++                mount_slot: 0,
++                offset: t.get(fd).unwrap().shared_offset(),
++                payload: SnapFdPayload::LocalSynthetic { dev_letter: b'c', sub_kind: 1 },
++            })
++            .collect()
++    }
++    fn round_trip(fds: Vec<SnapFdRecord>) -> Vec<SnapFdRecord> {
++        let data = ProcSnapData {
++            arch: MigArch::Aarch64,
++            pid: 42,
++            sec_flags: 0,
++            frozen: true,
++            threads: vec![ProcSnapThread { slot: 0, regs: vec![1; 8], stack: Vec::new() }],
++            fds,
++            ns_mounts: Vec::new(),
++        };
++        let blob = encode_proc_snap(&data).expect("the snapshot encodes");
++        let hdr = ProcSnapHeader::decode(&blob[..ProcSnapHeader::LEN]).unwrap();
++        let start = ProcSnapHeader::LEN + hdr.ureg_blob_bytes as usize;
++        (0..hdr.fd_count as usize)
++            .map(|i| SnapFdRecord::decode(&blob[start + i * SnapFdRecord::LEN..]).unwrap())
++            .collect()
++    }
++
++    let mut t = FdGroup::<FD_LIMIT>::new();
++    for fd in (0..150u64).filter(|fd| fd % 7 != 3).chain([999, FD_LIMIT as u64 - 1]) {
++        assert!(t.store(fd, open_cons_chan()).is_none());
++        let mut c = t.op_ref(fd).unwrap();
++        c.offset = fd * 10;
++        t.op_done(fd, c);
++    }
++    let records = capture(&t);
++    assert_eq!(round_trip(records.clone()), records);
++
++    let mut full = FdGroup::<FD_LIMIT>::new();
++    while full.alloc_lowest(cons_chan()).is_some() {}
++    assert_eq!(full.list_open().len(), FD_LIMIT);
++    assert_eq!(round_trip(capture(&full)).len(), FD_LIMIT, "a full table is migratable");
++}
+diff --git a/sys/src/libstd_r9/examples/srvtest/src/main.rs b/sys/src/libstd_r9/examples/srvtest/src/main.rs
+index 6368874b..9e731fcd 100644
+--- a/sys/src/libstd_r9/examples/srvtest/src/main.rs
++++ b/sys/src/libstd_r9/examples/srvtest/src/main.rs
+@@ -590,8 +590,8 @@ fn ns_thread_fd_is_the_familys() -> R {
+ 
+ /// After `rfork_self(Rfork::RFFDG)` in a thread, its table is its own: a
+ /// descriptor it opens there is not this process's.  The thread opens
+-/// until it reaches fd 24 (the kernel holds `MAX_FDS`, 100), so
+-/// the number it reaches is far above this process's open ones.
++/// until it reaches fd 24 (past the kernel table's first DELTAFD step of
++/// 20, so the copy grows), far above this process's open ones.
+ fn ns_rfork_fdg() -> R {
+     let (tx, rx) = mpsc::channel();
+     let held = Arc::new(Barrier::new(2));
+diff --git a/sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/os.rs b/sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/os.rs
+index 830f7296..8e06bff7 100644
+--- a/sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/os.rs
++++ b/sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/os.rs
+@@ -132,9 +132,63 @@ pub fn exit_with_message(message: &[u8]) -> ! {
+ /// one: a note interrupts `await(2)` and the `kill` is delivered on return.
+ const END_LIMIT: Duration = Duration::from_millis(250);
+ 
+-/// The kernel's descriptor table, as `sys::process::r9` closes at an exec
+-/// (`x86_64/src/proc.rs`: `MAX_FDS`).
+-const MAX_FDS: usize = 100;
++/// The kernel's descriptor-table hard limit (`port/src/fdgrp.rs`:
++/// `FD_LIMIT`), the sweeps' bound when `#d` cannot be read.
++const MAX_FDS: usize = 4096;
++
++/// The size of the `#d` read buffer, and the longest `#d` record kept.
++const DUP_BUF: usize = 1024;
++const DUP_RECORD: usize = 128;
++
++/// One past the highest open descriptor, from the kernel's `#d` listing
++/// (each record's qid path is `2*fd+1` or `2*fd+2`, devdup's scheme); the
++/// table's limit when the listing cannot be read.  The table grows to
++/// what a process opens, so a sweep to its limit would be thousands of
++/// closes of nothing.  Stack only, and only the floor's calls: a child
++/// between its fork and its exec runs this.
++pub(crate) fn fd_end() -> usize {
++    let dir = raw::open(b"#d\0", raw::OREAD);
++    if dir < 0 {
++        return MAX_FDS;
++    }
++    let dir = dir as usize;
++    let (mut buf, mut record) = ([0u8; DUP_BUF], [0u8; DUP_RECORD]);
++    let (mut at, mut have, mut end) = (0, 0, dir + 1);
++    // devdup slices its listing at any byte, so records are put back
++    // together across reads.
++    let whole = loop {
++        let n = raw::pread(dir, &mut buf, at);
++        if n <= 0 {
++            break n == 0 && have == 0;
++        }
++        at += n as usize;
++        let mut torn = false;
++        for &b in &buf[..n as usize] {
++            record[have] = b;
++            have += 1;
++            if have < 2 {
++                continue;
++            }
++            let size = 2 + u16::from_le_bytes([record[0], record[1]]) as usize;
++            if size > DUP_RECORD || size < 21 {
++                torn = true;
++                break;
++            }
++            if have == size {
++                let mut path = [0u8; 8];
++                path.copy_from_slice(&record[13..21]);
++                let fd = (u64::from_le_bytes(path).saturating_sub(1) / 2) as usize;
++                end = end.max(fd + 1);
++                have = 0;
++            }
++        }
++        if torn {
++            break false;
++        }
++    };
++    raw::close(dir);
++    if whole { end.min(MAX_FDS) } else { MAX_FDS }
++}
+ 
+ /// "/proc/", ten digits, the longest of `/status`, and the NUL.
+ const PROC_NAME: usize = 6 + 10 + 7 + 1;
+@@ -203,7 +257,7 @@ fn end_from(me: u32) -> bool {
+ /// go too, after what was written to them (the caller flushed); a refusal
+ /// — a descriptor not open — is not this exit's to report.
+ pub(super) fn release() {
+-    for fd in 0..MAX_FDS {
++    for fd in 0..fd_end() {
+         raw::close(fd);
+     }
+ }
+diff --git a/sys/src/libstd_r9/overlay/files/std/src/sys/process/r9.rs b/sys/src/libstd_r9/overlay/files/std/src/sys/process/r9.rs
+index 04da80ff..5f319721 100644
+--- a/sys/src/libstd_r9/overlay/files/std/src/sys/process/r9.rs
++++ b/sys/src/libstd_r9/overlay/files/std/src/sys/process/r9.rs
+@@ -95,10 +95,6 @@ use crate::{fmt, io, thread};
+ /// A child's stream as the parent holds it: one end of a pipe.
+ pub type ChildPipe = crate::sys::pipe::Pipe;
+ 
+-/// The descriptor table's size (`x86_64/src/proc.rs`: `MAX_FDS`): the
+-/// child closes from 3 to there.
+-const MAX_FDS: usize = 100;
+-
+ /// The steps a child takes before its exec, named by a byte in its report.
+ const STDIO: u8 = b's';
+ const DIRECTORY: u8 = b'c';
+@@ -505,10 +501,10 @@ impl ChildSide {
+                 }
+             }
+         }
+-        // Everything but the streams and the report goes: the kernel's
+-        // table holds MAX_FDS descriptors, and one left over here is one the
++        // Everything but the streams and the report goes, up to the
++        // highest open descriptor (`#d`): one left over here is one the
+         // exec'd program holds for a sibling's pipe.
+-        for fd in 3..MAX_FDS {
++        for fd in 3..crate::sys::pal::os::fd_end() {
+             if fd != self.status {
+                 let _ = raw::close(fd);
+             }
+diff --git a/x86_64/src/proc.rs b/x86_64/src/proc.rs
+index 7fc2252b..ccdab481 100644
+--- a/x86_64/src/proc.rs
++++ b/x86_64/src/proc.rs
+@@ -160,10 +160,9 @@ pub const MAX_PROCS: usize = 2048;
+ // Every kernel waiter set in `port` is sized to one slot per process;
+ // keep the two definitions locked together across every cfg profile.
+ const _: () = assert!(port::MAX_WAITERS == MAX_PROCS);
+-/// Open fd slots per proc (init's closefds closes 3..29 — the table
+-/// must hold fds through 29 without making that fatal; pipe+dup flows
+-/// hold several at once).
+-pub const MAX_FDS: usize = 100;
++/// The fd table's hard limit (fds 0..MAX_FDS). The table itself starts at
++/// DELTAFD slots and grows in DELTAFD steps (port/src/fdgrp.rs).
++pub const MAX_FDS: usize = port::fdgrp::FD_LIMIT;
+ /// A 48 KiB slot includes a low guard page and 44 KiB of usable stack. The
+ /// in-kernel 9P loopback nests the sealed server path inside a live client
+ /// syscall. The shared KZERO mapping also lets remote CPUs reach
+@@ -2635,7 +2634,7 @@ impl Proc {
+         for (slot, mode) in [(0, OREAD), (1, OWRITE), (2, OWRITE)] {
+             let mut c = Chan::new(DEV_CONS, cons_qid, mode);
+             c.mark_open();
+-            g.fds[slot] = Some(c);
++            g.store(slot, c);
+         }
+     }
+ 
+@@ -2692,19 +2691,12 @@ impl Proc {
+     /// Install `c` at the lowest free slot.  On a full table the chan
+     /// is close-dispatched HERE and None returns.
+     pub fn fd_install_lowest(&mut self, c: Chan) -> Option<u64> {
+-        let node = LockNode::new();
+-        let mut g = self.fd_group.lock(&node);
+-        match g.fds.iter().position(|s| s.is_none()) {
+-            Some(slot) => {
+-                g.fds[slot] = Some(c);
+-                Some(slot as u64)
+-            }
+-            None => {
+-                drop(g);
+-                port::namec::close_chan(&c);
+-                None
+-            }
++        let mut c = Some(c);
++        let fd = port::fdgrp::install_lowest(&self.fd_group, &mut c);
++        if let Some(c) = c {
++            port::namec::close_chan(&c);
+         }
++        fd
+     }
+ 
+     /// sys_dup's onto-arm: install `c` at `fd`, returning the EVICTED
+@@ -2723,12 +2715,8 @@ impl Proc {
+     /// HERE, after the lock (an opened-but-never-installed end's count
+     /// must not leak), and None returns.
+     pub fn fd_install_pair(&mut self, c0: Chan, c1: Chan) -> Option<(usize, usize)> {
+-        let node = LockNode::new();
+         let (mut e0, mut e1) = (Some(c0), Some(c1));
+-        let pair = {
+-            let mut g = self.fd_group.lock(&node);
+-            g.install_pair(&mut e0, &mut e1)
+-        };
++        let pair = port::fdgrp::install_pair(&self.fd_group, &mut e0, &mut e1);
+         // Refused: each Option still holds its end.  Close-dispatched
+         // here, the lock gone.
+         if let Some(end) = e0.take() {
+@@ -4351,12 +4339,12 @@ pub fn kproc_sleep_ms(ms: u64) {
+ 
+ /// `Proc::fd_install_at`'s table half: an out-of-range `fd` closes `c` and returns None.
+ pub fn install_fd_at(group: &Lock<FdGroup<MAX_FDS>>, fd: u64, c: Chan) -> Option<Option<Chan>> {
+-    if fd as usize >= MAX_FDS {
++    let mut c = Some(c);
++    let evicted = port::fdgrp::install_at(group, fd, &mut c);
++    if let Some(c) = c {
+         port::namec::close_chan(&c);
+-        return None;
+     }
+-    let node = LockNode::new();
+-    Some(group.lock(&node).store(fd, c))
++    evicted
+ }
+ 
+ /// Share a single empty fd group among exiting processes until their slots
+@@ -4430,9 +4418,7 @@ pub(crate) fn split_fd_group_in_place(
+     close: impl FnMut(&Chan),
+ ) {
+     let fresh = if copy {
+-        let node = LockNode::new();
+-        let copied = slot.lock(&node).deep_copy();
+-        Arc::new(Lock::new("fdgrp", copied))
++        Arc::new(Lock::new("fdgrp", port::fdgrp::copy_of(slot)))
+     } else {
+         Arc::new(Lock::new("fdgrp", FdGroup::new()))
+     };
+@@ -5480,8 +5466,7 @@ fn rfork_copy(
+     child.fd_group = if flag & RFCFDG != 0 {
+         Arc::new(Lock::new("fdgrp", FdGroup::new()))
+     } else if flag & RFFDG != 0 {
+-        let node = LockNode::new();
+-        Arc::new(Lock::new("fdgrp", parent.fd_group.lock(&node).deep_copy()))
++        Arc::new(Lock::new("fdgrp", port::fdgrp::copy_of(&parent.fd_group)))
+     } else {
+         parent.fd_group.clone()
+     };
+@@ -6368,8 +6353,8 @@ mod tests {
+         // fd 0/1/2 preopened as devcons chans.
+         let node = LockNode::new();
+         let g = guard.fd_group.lock(&node);
+-        assert!(g.fds[0].is_some() && g.fds[1].is_some() && g.fds[2].is_some());
+-        assert!(g.fds[3].is_none());
++        assert!(g.get(0).is_some() && g.get(1).is_some() && g.get(2).is_some());
++        assert!(g.get(3).is_none());
+         // 18-02 (AUTH-03): the user seeds glenda at construction (the
+         // donor's first-proc `kstrdup(&p->user, eve)` re-keyed to the
+         // sane-default era) — the #c/user serve stays byte-identical to
+@@ -7294,31 +7279,63 @@ mod fdgrp_release_tests {
+         (writer, reader)
+     }
+ 
++    fn capacity_of(g: &Group) -> usize {
++        let node = LockNode::new();
++        g.lock(&node).capacity()
++    }
++
++    /// Dup a plain chan onto the top of each next DELTAFD step until `fd`
++    /// is within one step of the capacity (Harvey growfd grows one step
++    /// per dup).
++    fn climb_to(g: &Group, fd: u64) {
++        while fd as usize >= capacity_of(g) + port::fdgrp::DELTAFD {
++            let top = (capacity_of(g) + port::fdgrp::DELTAFD - 1) as u64;
++            let c = Chan::new(port::dat::DEV_CONS, port::dat::Qid { path: 1, vers: 0, typ: 0 }, ORDWR);
++            assert!(matches!(install_fd_at(g, top, c), Some(None)), "fd {top} is one step up");
++        }
++    }
++
+     #[test]
+-    fn the_table_holds_fd_99_and_refuses_fd_100_closing_the_chan() {
+-        assert_eq!(MAX_FDS, 100);
++    fn a_dup_past_one_step_is_refused_closing_the_chan() {
+         let g = empty();
++        assert_eq!(capacity_of(&g), port::fdgrp::DELTAFD, "a fresh table is one step");
+         let (writer, mut reader) = pipe_writer();
+-        assert!(matches!(install_fd_at(&g, 99, writer), Some(None)), "fd 99 installs");
++        let far = (2 * port::fdgrp::DELTAFD) as u64;
++        assert!(install_fd_at(&g, far, writer).is_none(), "fd {far} is past capacity + DELTAFD");
++        assert!(at_eof(&mut reader), "the refused chan is closed");
++        assert_eq!(capacity_of(&g), port::fdgrp::DELTAFD, "the table is unchanged");
++    }
++
++    #[test]
++    fn the_table_climbs_to_its_last_fd_and_refuses_the_limit_closing_the_chan() {
++        assert_eq!(MAX_FDS, port::fdgrp::FD_LIMIT);
++        let g = empty();
++        let last = (MAX_FDS - 1) as u64;
++        climb_to(&g, last);
++        let (writer, mut reader) = pipe_writer();
++        assert!(matches!(install_fd_at(&g, last, writer), Some(None)), "the last fd installs");
+         {
+             let node = LockNode::new();
+-            assert!(g.lock(&node).get(99).is_some());
++            let t = g.lock(&node);
++            assert!(t.get(last).is_some());
++            assert_eq!(t.maxfd(), Some(last));
+         }
+         assert!(!at_eof(&mut reader), "the installed writer stays open");
+ 
+         let (writer, mut reader) = pipe_writer();
+-        assert!(install_fd_at(&g, 100, writer).is_none(), "fd 100 is refused");
++        assert!(install_fd_at(&g, MAX_FDS as u64, writer).is_none(), "the limit is refused");
+         assert!(at_eof(&mut reader), "the refused chan is closed");
+     }
+ 
+     #[test]
+-    fn deep_copy_preserves_fd_99() {
++    fn an_rffdg_copy_keeps_a_high_fd_and_is_sized_to_it() {
+         let g = empty();
++        climb_to(&g, 99);
+         let (writer, _reader) = pipe_writer();
+         assert!(matches!(install_fd_at(&g, 99, writer), Some(None)), "fd 99 installs");
+-        let node = LockNode::new();
+-        let copy = g.lock(&node).deep_copy();
++        let copy = port::fdgrp::copy_of(&g);
+         assert!(copy.get(99).is_some(), "the RFFDG copy keeps fd 99");
++        assert_eq!(copy.capacity(), 100, "through fd 99: five DELTAFD steps");
+     }
+ }
+ 
+diff --git a/x86_64/src/syscall.rs b/x86_64/src/syscall.rs
+index c71a10e3..5bc426e7 100644
+--- a/x86_64/src/syscall.rs
++++ b/x86_64/src/syscall.rs
+@@ -1633,7 +1633,7 @@ fn sys_dup(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+     }
+     if new < 0 {
+         port::namec::close_chan(&c);
+-        return err(proc, "dup: bad new fd");
++        return err(proc, "fd out of range or not open");
+     }
+     match proc.fd_install_at(new as u64, c) {
+         Some(evicted) => {
+@@ -1642,7 +1642,7 @@ fn sys_dup(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+             }
+             new as u64
+         }
+-        None => err(proc, "dup: bad new fd"),
++        None => err(proc, "fd out of range or not open"),
+     }
+ }
+ 
+@@ -4043,7 +4043,7 @@ mod tests {
+ 
+         // `dup(fd0, -2)` must fail AND close its cloned reference to `fd0`.
+         assert_eq!(call(&mut mock, DUP, fd0, (-2i32 as u32) as u64, 0, 0), u64::MAX);
+-        assert_eq!(errstr_of(mock.proc()), "dup: bad new fd");
++        assert_eq!(errstr_of(mock.proc()), "fd out of range or not open");
+ 
+         // Closing `fd0` drops the reader open-count to 0; writing to `fd1` must now
+         // fail immediately instead of succeeding into a leaked reader reference.
+diff --git a/xtask/tests/fd_table.rs b/xtask/tests/fd_table.rs
+index a819f108..03f85678 100644
+--- a/xtask/tests/fd_table.rs
++++ b/xtask/tests/fd_table.rs
+@@ -1,8 +1,10 @@
+-//! The std overlay's copies of the kernel's descriptor-table size.
++//! The std overlay's view of the kernel's growable descriptor table (H23).
+ //!
+-//! `sys::process::r9` closes 3..MAX_FDS in a child before its exec, and
+-//! `sys::pal::r9::os` closes 0..MAX_FDS at exit; a copy smaller than the
+-//! kernel's table leaks every fd above it into the exec'd child.
++//! `sys::process::r9` closes 3..fd_end() in a child before its exec, and
++//! `sys::pal::r9::os` closes 0..fd_end() at exit, where `fd_end` reads the
++//! highest open fd from `#d` and falls back to the table's hard limit; a
++//! fallback below the kernel's limit leaks every fd above it into the
++//! exec'd child.
+ //!
+ //! Run with `cargo test -p xtask --test fd_table`.
+ 
+@@ -13,47 +15,48 @@ fn source(rel: &str) -> String {
+     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+ }
+ 
+-/// The value of the one `const MAX_FDS: usize = N;` in `rel`.
+-fn max_fds(rel: &str) -> usize {
++/// The value of the one `<prefix>N;` line in `rel`.
++fn literal(rel: &str, prefix: &str) -> usize {
+     let text = source(rel);
+     let found: Vec<usize> = text
+         .lines()
+-        .filter_map(|l| {
+-            l.trim()
+-                .strip_prefix("pub const MAX_FDS: usize = ")
+-                .or_else(|| l.trim().strip_prefix("const MAX_FDS: usize = "))
+-        })
+-        .map(|v| v.trim_end_matches(';').trim().parse().expect("a literal MAX_FDS"))
++        .filter_map(|l| l.trim().strip_prefix(prefix))
++        .map(|v| v.trim_end_matches(';').trim().parse().expect("a literal"))
+         .collect();
+-    assert_eq!(found.len(), 1, "{rel}: exactly one MAX_FDS definition");
++    assert_eq!(found.len(), 1, "{rel}: exactly one `{prefix}N;`");
+     found[0]
+ }
+ 
+ const KERNELS: [&str; 2] = ["aarch64/src/proc.rs", "x86_64/src/proc.rs"];
++const FDGRP: &str = "port/src/fdgrp.rs";
++const WIRE: &str = "port/src/migration_wire.rs";
+ const OS: &str = "sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/os.rs";
+ const PROCESS: &str = "sys/src/libstd_r9/overlay/files/std/src/sys/process/r9.rs";
+ 
+ #[test]
+-fn the_kernels_hold_100_descriptors() {
++fn both_kernels_take_the_limit_from_the_port_table() {
+     for k in KERNELS {
+-        assert_eq!(max_fds(k), 100, "{k}");
++        assert!(source(k).contains("pub const MAX_FDS: usize = port::fdgrp::FD_LIMIT;"), "{k}");
+     }
++    assert!(
++        source(FDGRP).contains("pub const FD_LIMIT: usize = crate::migration_wire::MAX_SNAP_FDS as usize;"),
++        "{FDGRP}: the limit is the snapshot's fd cap"
++    );
+ }
+ 
+ #[test]
+-fn the_std_copies_match_the_kernel_table() {
+-    let kernel = max_fds(KERNELS[0]);
+-    assert_eq!(max_fds(KERNELS[1]), kernel, "both arches size the table alike");
+-    assert_eq!(max_fds(OS), kernel, "{OS}");
+-    assert_eq!(max_fds(PROCESS), kernel, "{PROCESS}");
++fn the_std_fallback_matches_the_kernel_limit() {
++    let kernel = literal(WIRE, "pub const MAX_SNAP_FDS: u16 = ");
++    assert_eq!(literal(OS, "const MAX_FDS: usize = "), kernel, "{OS}");
++    assert!(!source(PROCESS).contains("const MAX_FDS"), "{PROCESS}: one copy, in os.rs");
+ }
+ 
+ #[test]
+-fn the_close_loops_run_to_the_table_end() {
+-    assert!(source(OS).contains("for fd in 0..MAX_FDS {"), "{OS}: the exit closes every slot");
++fn the_close_loops_run_to_the_highest_open_fd() {
++    assert!(source(OS).contains("for fd in 0..fd_end() {"), "{OS}: the exit closes every open slot");
+     assert!(
+-        source(PROCESS).contains("for fd in 3..MAX_FDS {"),
++        source(PROCESS).contains("for fd in 3..crate::sys::pal::os::fd_end() {"),
+         "{PROCESS}: the child closes past the streams"
+     );
+-    assert!(max_fds(PROCESS) > 32, "the child's close covers fds at and above 32");
++    assert!(source(OS).contains("raw::open(b\"#d\\0\", raw::OREAD)"), "{OS}: the top is read from #d");
+ }

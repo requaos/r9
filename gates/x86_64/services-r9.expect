@@ -166,8 +166,6 @@ stage srv-verdict     {SVC-(OK|FAIL) srv}
 stage exportfs-verdict {SVC-(OK|FAIL) exportfs}
 stage listen-verdict  {SVC-(OK|FAIL) listen}
 stage factotum-verdict {SVC-(OK|FAIL) factotum}
-stage keyfs-verdict   {SVC-(OK|FAIL) keyfs}
-stage authsrv-verdict {SVC-(OK|FAIL) authsrv}
 stage sweep-done      {SVC-DONE}
 
 # 3. the interactive % prompt — the shell the sweep's termrc execs

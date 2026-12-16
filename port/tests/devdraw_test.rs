@@ -12,8 +12,8 @@ use std::rc::Rc;
 use port::Result;
 use port::dat::{ORDWR, OREAD, OWRITE};
 use port::devdraw::{
-    BlitCmd, CHAN_RGBA32, DrawDevice, HostBlit, Image, NODE_CLIENTDIR, NODE_CTL, NODE_DATA,
-    NODE_REFRESH, OP_SOVERD, Rect, qid_path,
+    BlitCmd, CHAN_RGBA32, CHAN_XRGB32, DrawDevice, HostBlit, Image, NODE_CLIENTDIR, NODE_CTL,
+    NODE_DATA, NODE_REFRESH, OP_SOVERD, Rect, qid_path,
 };
 
 const RED: u32 = 0xFF00_00FF;
@@ -25,7 +25,7 @@ fn new_client(dev: &mut DrawDevice) -> (u32, port::dat::Chan) {
     let root = dev.attach();
     let new = dev.walk(&root, b"new").expect("walk new");
     let mut new = dev.open(&new, ORDWR).expect("open new");
-    let mut buf = [0u8; 64];
+    let mut buf = [0u8; 144];
     let n = dev.read(&mut new, &mut buf, 0).expect("read client info");
     let text = String::from_utf8_lossy(&buf[..n as usize]);
     let id: u32 = text.split_ascii_whitespace().next().unwrap().parse().unwrap();
@@ -179,11 +179,8 @@ fn alloc_load_draw_and_flush_are_pixel_exact() {
     dev.write(&mut data, b"v", 0).expect("flush");
     assert!(dev.client_mut(id).unwrap().take_dirty().is_empty());
     let mut refresh = open_file(&mut dev, id, b"refresh", OREAD);
-    let mut rects = [0u8; 16];
-    let n = dev.read(&mut refresh, &mut rects, 0).expect("refresh");
-    assert_eq!(n, 16);
-    assert_eq!(i32::from_le_bytes(rects[0..4].try_into().unwrap()), 0);
-    assert_eq!(i32::from_le_bytes(rects[8..12].try_into().unwrap()), 2);
+    let mut rects = [0u8; 20];
+    assert!(dev.read(&mut refresh, &mut rects, 0).is_err(), "a flush queues no refresh record");
 
     dev.close(&new);
     dev.close(&data);
@@ -215,8 +212,9 @@ fn clip_and_repl_limit_the_drawn_rectangle() {
     let mut dev = DrawDevice::with_screen(4, 4);
     let (id, _new) = new_client(&mut dev);
     let mut data = open_file(&mut dev, id, b"data", OWRITE);
-    let one = Rect::from_coords(0, 0, 1, 1);
-    dev.write(&mut data, &alloc_packet(1, 1, 1, CHAN_RGBA32, true, one, RED), 0)
+    // libdraw allocimage gives a replicated image this clipr.
+    let big = Rect::from_coords(-0x3FFF_FFFF, -0x3FFF_FFFF, 0x3FFF_FFFF, 0x3FFF_FFFF);
+    dev.write(&mut data, &alloc_packet(1, 1, 1, CHAN_RGBA32, true, big, RED), 0)
         .expect("alloc replicated tile");
     let clip = Rect::from_coords(1, 1, 3, 3);
     dev.write(&mut data, &clip_packet(0, false, clip), 0).expect("clip screen");
@@ -235,7 +233,8 @@ fn gfx04_host_blit_is_zero_cpu_copy_and_falls_back_cleanly() {
     let (id, _new) = new_client(&mut dev);
     let mut data = open_file(&mut dev, id, b"data", OWRITE);
     let full = Rect::from_coords(0, 0, 2, 2);
-    dev.write(&mut data, &alloc_packet(1, 2, 2, CHAN_RGBA32, false, full, GREEN), 0).unwrap();
+    // An opaque (alpha-free) source, so SoverD reduces to the host copy.
+    dev.write(&mut data, &alloc_packet(1, 2, 2, CHAN_XRGB32, false, full, GREEN), 0).unwrap();
     dev.write(&mut data, &alloc_packet(2, 2, 2, CHAN_RGBA32, false, full, BLUE), 0).unwrap();
     dev.bind_gpu_resource(id, 1, 7).expect("bind src");
     dev.bind_gpu_resource(id, 2, 9).expect("bind dst");
@@ -365,7 +364,8 @@ fn malformed_packets_are_refused() {
         )
         .is_err()
     );
-    assert!(dev.write(&mut data, &[b'O', 12], 0).is_err());
+    // devdraw.c:1845 keeps any op byte; memimagedraw:121 skips the draw.
+    assert!(dev.write(&mut data, &[b'O', 12], 0).is_ok());
     assert!(
         dev.write(
             &mut data,

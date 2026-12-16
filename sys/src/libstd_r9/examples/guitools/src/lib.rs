@@ -8,12 +8,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod awd;
 pub mod bmp;
 pub mod canvas;
 pub mod codec;
 pub mod gif;
 pub mod ico;
 pub mod jpeg;
+pub mod jpgtools;
 pub mod ops;
 pub mod pixel;
 pub mod png;

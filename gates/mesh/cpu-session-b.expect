@@ -1,0 +1,49 @@
+#!/usr/bin/env expect -f
+# Client half of the x86_64 cpusrv session gate: the cpu image booted as a
+# terminal (no init -c).  B starts factotum, loads its mesh client identity
+# and A's peer pin, then runs the r9-native client against A's cpusrv and
+# expects the remote command's output back over the sealed session.
+source [file join [file dirname [info script]] two-vm-l2-common.tcl]
+set timeout 600
+set waited 0
+while {![file exists $env(R9_READY)]} {
+    after 500
+    incr waited
+    if {$waited > 1200} {
+        puts stderr "B: A never ready"
+        exit 1
+    }
+}
+
+eval spawn $env(R9_QEMU) {*}[qemu_args "cpu-session-b" $env(R9_B_MAC) off ""]
+set spawn_pid [exp_pid]
+match_max 524288
+log_file $env(R9_B_LOG)
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+}
+
+expect_before -re {panic|Unhandled interrupt|uart16550: WARNING: RX byte loss} { puts stderr "B: panic or UART RX loss"; cleanup; exit 1 }
+stage B banner {r9 from the Internet}
+stage B prompt {\n% }
+send "$env(R9_RAMFS)\r"
+stage B ramfs-mounted {ramfs: mounted on}
+stage B ramfs-prompt {\n% }
+send "$env(R9_FACTOTUM) -s factotum -m /mnt\r"
+after 2000
+send "ls /mnt/factotum/rpc >/dev/null; echo F-OK\r"
+stage B factotum {\nF-OK\r}
+load_feed B $env(R9_B_FEED) B
+send "bind -a '#l' /net;bind -a '#I' /net;$env(R9_IPCONFIG) ether /net/ether0 add $env(R9_B_IP) 255.255.255.0;echo NET-OK\r"
+stage B net {\nNET-OK\r}
+# The marker is joined with rc's ^ so the typed line never contains it.
+send "$env(R9_CPU_CMD)\r"
+stage B session {\nCPU-SESSION-ok}
+stage B session-prompt {\n% }
+send "exit\r"
+after 1000
+cleanup
+puts stderr "B: remote command ran over the cpusrv noise_ik session"
+exit 0

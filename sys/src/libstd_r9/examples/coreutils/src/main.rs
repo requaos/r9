@@ -38,10 +38,20 @@ fn main() -> ExitCode {
             }
         }
     };
-    let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    let code = coreutils::run(&tool, operands, &mut stdin, &mut stdout, &mut stderr);
+    // read(1) and dd(1) read the descriptor itself: a buffer would take bytes the next process is owed.
+    let raw = coreutils::RAW_STDIN.contains(&tool.as_str());
+    let code = match raw.then(coreutils::text::raw_stdin).and_then(Result::ok) {
+        Some(raw) => {
+            let mut stdin = io::BufReader::with_capacity(1, raw);
+            coreutils::run(&tool, operands, &mut stdin, &mut stdout, &mut stderr)
+        }
+        None => {
+            let mut stdin = io::stdin().lock();
+            coreutils::run(&tool, operands, &mut stdin, &mut stdout, &mut stderr)
+        }
+    };
     let _ = stdout.flush();
     ExitCode::from(code.clamp(0, 255) as u8)
 }

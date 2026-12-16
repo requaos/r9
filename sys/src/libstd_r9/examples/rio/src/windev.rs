@@ -1,8 +1,11 @@
-//! Per-window Plan 9 `/dev` 9P2000 server mounted `MBEFORE` on `/dev` inside
-//! each `rio` window's private namespace (`rfork(RFNAMEG)`).
+//! Per-window Plan 9 `/dev` 9P2000 server, mounted on `/mnt/wsys` and bound
+//! `MBEFORE` on `/dev` inside each `rio` window's private namespace
+//! (`rfork(RFNAMEG)`), as Harvey rio's `filsysmount`.
 //!
 //! Exposes `winname`, `winid`, `window`, `wctl`, `mouse`, `cons`, `consctl`,
-//! `label`, `snarf` and the read-only `scroll` wheel step.  Blocking `Tread`s on `mouse` and `cons` run off the
+//! `label`, `snarf`, the read-only `scroll` wheel step and Harvey's `cursor`,
+//! `screen`, `text`, `wdir` and `wsys/` (every window's directory by id).
+//! Blocking `Tread`s on `mouse` and `cons` run off the
 //! dispatch loop so concurrent readers (e.g. a GUI app reading `/dev/mouse` on
 //! one thread and `/dev/cons` on another) never head-of-line block each other.
 
@@ -35,7 +38,54 @@ pub enum WinDevNotice {
     Wctl { win_id: WinId, command: String },
     /// The window's `/dev/label` was updated.
     Label { win_id: WinId, label: String },
+    /// `/dev/cursor` was written: the window's cursor, or `None` for rio's arrow.
+    Cursor { win_id: WinId, cursor: Option<WinCursor> },
 }
+
+/// A Plan 9 `Cursor` as `/dev/cursor` takes it: the hot-spot offset, then 16
+/// rows of 16 bits of `clr` (white) and of `set` (black), big-endian.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WinCursor {
+    pub offset: (i32, i32),
+    pub clr: [u8; 32],
+    pub set: [u8; 32],
+}
+
+/// The bytes Harvey's `xfidwrite` reads a cursor from: two longs and two
+/// 32-byte bitmaps.
+pub const CURSOR_BYTES: usize = 2 * 4 + 2 * 2 * 16;
+
+impl WinCursor {
+    /// The cursor a write gives: fewer than [`CURSOR_BYTES`] is the reset.
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        if data.len() < CURSOR_BYTES {
+            return None;
+        }
+        let long = |at: usize| i32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+        let mut clr = [0u8; 32];
+        let mut set = [0u8; 32];
+        clr.copy_from_slice(&data[8..40]);
+        set.copy_from_slice(&data[40..72]);
+        Some(Self { offset: (long(0), long(4)), clr, set })
+    }
+
+    /// Pixel `(x, y)` of the 16×16 cursor: black where `set`, else white
+    /// where `clr`, else transparent (`None`).
+    pub fn pixel(&self, x: usize, y: usize) -> Option<bool> {
+        let byte = y * 2 + x / 8;
+        let bit = 0x80 >> (x % 8);
+        if self.set[byte] & bit != 0 {
+            Some(true)
+        } else if self.clr[byte] & bit != 0 {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
+/// Serves `/dev/screen`: the whole screen as an uncompressed image(6) file.
+pub type ScreenSource = Arc<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum DevNode {
@@ -50,20 +100,30 @@ enum DevNode {
     Label,
     Snarf,
     Scroll,
+    Cursor,
+    Screen,
+    Text,
+    Wdir,
+    Wsys,
 }
 
 impl DevNode {
-    const CHILDREN: [DevNode; 10] = [
-        DevNode::WinName,
-        DevNode::WinId,
-        DevNode::Window,
-        DevNode::Wctl,
-        DevNode::Mouse,
+    const CHILDREN: [DevNode; 15] = [
         DevNode::Cons,
+        DevNode::Cursor,
         DevNode::ConsCtl,
+        DevNode::WinId,
+        DevNode::WinName,
         DevNode::Label,
-        DevNode::Snarf,
+        DevNode::Mouse,
+        DevNode::Screen,
         DevNode::Scroll,
+        DevNode::Snarf,
+        DevNode::Text,
+        DevNode::Wdir,
+        DevNode::Wctl,
+        DevNode::Window,
+        DevNode::Wsys,
     ];
 
     fn from_name(name: &str) -> Option<Self> {
@@ -78,6 +138,11 @@ impl DevNode {
             "label" => Some(Self::Label),
             "snarf" => Some(Self::Snarf),
             "scroll" => Some(Self::Scroll),
+            "cursor" => Some(Self::Cursor),
+            "screen" => Some(Self::Screen),
+            "text" => Some(Self::Text),
+            "wdir" => Some(Self::Wdir),
+            "wsys" => Some(Self::Wsys),
             _ => None,
         }
     }
@@ -95,11 +160,32 @@ impl DevNode {
             Self::Label => "label",
             Self::Snarf => "snarf",
             Self::Scroll => "scroll",
+            Self::Cursor => "cursor",
+            Self::Screen => "screen",
+            Self::Text => "text",
+            Self::Wdir => "wdir",
+            Self::Wsys => "wsys",
         }
     }
 
     fn is_dir(self) -> bool {
-        matches!(self, Self::Root)
+        matches!(self, Self::Root | Self::Wsys)
+    }
+
+    /// Opened for reading only.
+    fn read_only(self) -> bool {
+        matches!(
+            self,
+            Self::Root
+                | Self::WinName
+                | Self::WinId
+                | Self::Window
+                | Self::Mouse
+                | Self::Scroll
+                | Self::Screen
+                | Self::Text
+                | Self::Wsys
+        )
     }
 
     fn qid_path(self, win_id: WinId) -> u64 {
@@ -115,6 +201,11 @@ impl DevNode {
             Self::Label => 9,
             Self::Snarf => 10,
             Self::Scroll => 11,
+            Self::Cursor => 12,
+            Self::Screen => 13,
+            Self::Text => 14,
+            Self::Wdir => 15,
+            Self::Wsys => 16,
         };
         (u64::from(win_id) << 16) | code
     }
@@ -125,10 +216,62 @@ impl DevNode {
 
     fn mode(self) -> u32 {
         match self {
-            Self::Root => DMDIR | 0o555,
-            Self::WinName | Self::WinId | Self::Window | Self::Mouse | Self::Scroll => 0o444,
-            Self::Wctl | Self::Cons | Self::ConsCtl | Self::Label | Self::Snarf => 0o666,
+            Self::Root | Self::Wsys => DMDIR | 0o555,
+            Self::WinName
+            | Self::WinId
+            | Self::Window
+            | Self::Mouse
+            | Self::Scroll
+            | Self::Screen
+            | Self::Text => 0o444,
+            Self::Wctl
+            | Self::Cons
+            | Self::ConsCtl
+            | Self::Label
+            | Self::Snarf
+            | Self::Cursor
+            | Self::Wdir => 0o666,
         }
+    }
+}
+
+/// Plan 9's `cleanname`: `.` and empty elements dropped, `..` taken back.
+pub fn cleanname(path: &str) -> String {
+    let rooted = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|last| *last != "..") {
+                    parts.pop();
+                } else if !rooted {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    match (rooted, joined.is_empty()) {
+        (true, _) => format!("/{joined}"),
+        (false, true) => ".".into(),
+        (false, false) => joined,
+    }
+}
+
+/// Harvey's `Qwdir` write: one trailing newline dropped, a rooted name
+/// replaces the directory and any other is taken relative to it.
+pub fn apply_wdir(dir: &str, data: &[u8]) -> Option<String> {
+    let data = data.strip_suffix(b"\n").unwrap_or(data);
+    if data.is_empty() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(data);
+    if name.starts_with('/') {
+        Some(name.into_owned())
+    } else {
+        Some(cleanname(&format!("{dir}/{name}")))
     }
 }
 
@@ -136,6 +279,8 @@ struct WinDevInner {
     win_id: WinId,
     winname: String,
     inner_rect: Rectangle,
+    /// Harvey's `w->screenr`: the whole window, border included; `wctl` reports it.
+    screen_rect: Option<Rectangle>,
     label: String,
     focused: bool,
     hidden: bool,
@@ -151,6 +296,11 @@ struct WinDevInner {
     // Per-open readers by fid, so one blocked fid never stalls another; a closed window drops them.
     readers: BTreeMap<u32, Sender<ReadReq>>,
     closed: bool,
+    /// Harvey's `wcontents`: the window's whole text, kept current by rio.
+    text: String,
+    /// Harvey's `w->dir`: the window's working directory.
+    dir: String,
+    cursor: Option<WinCursor>,
 }
 
 impl WinDevInner {
@@ -185,6 +335,7 @@ impl WinDevShared {
                 win_id,
                 winname,
                 inner_rect,
+                screen_rect: None,
                 label,
                 focused: true,
                 hidden: false,
@@ -198,6 +349,9 @@ impl WinDevShared {
                 flushed: BTreeSet::new(),
                 readers: BTreeMap::new(),
                 closed: false,
+                text: String::new(),
+                dir: "/".into(),
+                cursor: None,
             }),
             mouse_cv: Condvar::new(),
             cons_cv: Condvar::new(),
@@ -226,6 +380,24 @@ impl WinDevShared {
         self.lock().scroll.clone()
     }
 
+    /// What `/dev/text` serves: the window's transcript and input line.
+    pub fn set_text(&self, text: String) {
+        self.lock().text = text;
+    }
+
+    /// What `/dev/wdir` starts as: Harvey's window directory, rio's own.
+    pub fn set_dir(&self, dir: String) {
+        self.lock().dir = dir;
+    }
+
+    pub fn dir(&self) -> String {
+        self.lock().dir.clone()
+    }
+
+    pub fn cursor(&self) -> Option<WinCursor> {
+        self.lock().cursor
+    }
+
     /// True while `/dev/mouse` is open or `/dev/consctl` is raw.
     pub fn is_gui_active(&self) -> bool {
         self.lock().gui_active()
@@ -247,6 +419,11 @@ impl WinDevShared {
             g.mouse.push(&ev);
             self.mouse_cv.notify_all();
         }
+    }
+
+    /// The window's outer rectangle, as `wctl` reads report it.
+    pub fn set_screen_rect(&self, screen_rect: Rectangle) {
+        self.lock().screen_rect = Some(screen_rect);
     }
 
     /// Deliver one pointer sample under the shared [`MouseQueue`] policy.
@@ -416,16 +593,19 @@ impl WinDevShared {
                 g.inner_rect.min.x, g.inner_rect.min.y, g.inner_rect.max.x, g.inner_rect.max.y
             )
             .into_bytes(),
-            DevNode::Wctl => format!(
-                "{:11} {:11} {:11} {:11} {:11} {:11}\n",
-                g.inner_rect.min.x,
-                g.inner_rect.min.y,
-                g.inner_rect.max.x,
-                g.inner_rect.max.y,
-                if g.focused { "current" } else { "notcurrent" },
-                if g.hidden { "hidden" } else { "visible" },
-            )
-            .into_bytes(),
+            DevNode::Wctl => {
+                let r = g.screen_rect.unwrap_or(g.inner_rect);
+                format!(
+                    "{:11} {:11} {:11} {:11} {:11} {:11}\n",
+                    r.min.x,
+                    r.min.y,
+                    r.max.x,
+                    r.max.y,
+                    if g.focused { "current" } else { "notcurrent" },
+                    if g.hidden { "hidden" } else { "visible" },
+                )
+                .into_bytes()
+            }
             DevNode::ConsCtl => if g.cons_raw { b"raw\n".to_vec() } else { b"cooked\n".to_vec() },
             DevNode::Label => format!("{}\n", g.label).into_bytes(),
             DevNode::Scroll => g.scroll.render().into_bytes(),
@@ -433,12 +613,19 @@ impl WinDevShared {
                 drop(g);
                 self.snarf.lock().unwrap_or_else(|e| e.into_inner()).clone()
             }
-            DevNode::Root | DevNode::Mouse | DevNode::Cons => Vec::new(),
+            DevNode::Text => g.text.as_bytes().to_vec(),
+            DevNode::Wdir => g.dir.as_bytes().to_vec(),
+            DevNode::Root
+            | DevNode::Mouse
+            | DevNode::Cons
+            | DevNode::Cursor
+            | DevNode::Screen
+            | DevNode::Wsys => Vec::new(),
         }
     }
 
     fn stat_for(&self, node: DevNode) -> Stat {
-        let len = if matches!(node, DevNode::Root | DevNode::Mouse | DevNode::Cons) {
+        let len = if node.is_dir() || matches!(node, DevNode::Mouse | DevNode::Cons) {
             0
         } else {
             self.snapshot_bytes(node).len() as i64
@@ -471,6 +658,7 @@ const EUNKID: &[u8] = b"unknown id in attach";
 struct Windows {
     live: BTreeMap<WinId, Arc<WinDevShared>>,
     default: Option<WinId>,
+    screen: Option<ScreenSource>,
 }
 
 /// The windows one `/dev` connection serves, attached by id; a window taken
@@ -517,6 +705,20 @@ impl WinDevRegistry {
 
     fn get(&self, win_id: WinId) -> Option<Arc<WinDevShared>> {
         self.lock().live.get(&win_id).cloned()
+    }
+
+    /// What `/dev/screen` is read from; without one its open fails.
+    pub fn set_screen_source(&self, source: ScreenSource) {
+        self.lock().screen = Some(source);
+    }
+
+    fn screen(&self) -> Option<Vec<u8>> {
+        let source = self.lock().screen.clone()?;
+        source()
+    }
+
+    fn ids(&self) -> Vec<WinId> {
+        self.lock().live.keys().copied().collect()
     }
 
     fn attach_id(&self, aname: &[u8]) -> Option<WinId> {
@@ -593,12 +795,21 @@ struct OpenFid {
     win_id: WinId,
     node: DevNode,
     opened: bool,
+    /// `/dev/screen` as it stood at the open, read in pieces from there.
+    screen: Option<Arc<Vec<u8>>>,
 }
 
 impl OpenFid {
     fn new(win_id: WinId, node: DevNode) -> Self {
-        Self { win_id, node, opened: false }
+        Self { win_id, node, opened: false, screen: None }
     }
+}
+
+/// A window's directory as `wsys/` lists it: named by its id.
+fn wsys_entry(win_id: WinId) -> Stat {
+    let mut stat = node_stat(win_id, DevNode::Root, 0);
+    stat.name = win_id.to_string().into_bytes();
+    stat
 }
 
 fn spawn_read_worker<W: Write + Send + 'static>(
@@ -751,20 +962,26 @@ where
                     continue;
                 }
                 let mut cur = base_node;
+                let mut cur_win = win_id;
                 let mut wqid = Vec::with_capacity(wname.len());
                 let mut failed = false;
                 for name in &wname {
                     let s = String::from_utf8_lossy(name);
-                    let next = if s == ".." || s == "." {
-                        Some(DevNode::Root)
-                    } else if cur == DevNode::Root {
-                        DevNode::from_name(&s)
-                    } else {
-                        None
+                    let next = match (&*s, cur) {
+                        (".", DevNode::Wsys) => Some((cur_win, DevNode::Wsys)),
+                        (".", _) | ("..", _) => Some((cur_win, DevNode::Root)),
+                        (name, DevNode::Root) => DevNode::from_name(name).map(|n| (cur_win, n)),
+                        (name, DevNode::Wsys) => name
+                            .parse::<WinId>()
+                            .ok()
+                            .filter(|id| windows.get(*id).is_some())
+                            .map(|id| (id, DevNode::Root)),
+                        _ => None,
                     };
-                    if let Some(n) = next {
+                    if let Some((w, n)) = next {
                         cur = n;
-                        wqid.push(n.qid(win_id));
+                        cur_win = w;
+                        wqid.push(n.qid(w));
                     } else {
                         failed = true;
                         break;
@@ -775,7 +992,7 @@ where
                     continue;
                 }
                 if !failed {
-                    fids.insert(newfid, OpenFid::new(win_id, cur));
+                    fids.insert(newfid, OpenFid::new(cur_win, cur));
                 }
                 send(&writer, &Msg::Rwalk { tag, wqid })?;
             }
@@ -789,18 +1006,16 @@ where
                     continue;
                 };
                 let access = mode & 3;
-                let read_only = matches!(
-                    ofid.node,
-                    DevNode::Root
-                        | DevNode::WinName
-                        | DevNode::WinId
-                        | DevNode::Window
-                        | DevNode::Mouse
-                        | DevNode::Scroll
-                );
-                if read_only && access != 0 {
+                if ofid.node.read_only() && access != 0 {
                     send(&writer, &Msg::Rerror { tag, ename: b"permission denied".to_vec() })?;
                     continue;
+                }
+                if ofid.node == DevNode::Screen && !ofid.opened {
+                    let Some(image) = windows.screen() else {
+                        send(&writer, &Msg::Rerror { tag, ename: b"no top-level screen".to_vec() })?;
+                        continue;
+                    };
+                    ofid.screen = Some(Arc::new(image));
                 }
                 if !ofid.opened {
                     if matches!(ofid.node, DevNode::Mouse | DevNode::Cons) {
@@ -845,6 +1060,25 @@ where
                             dir_bytes.extend_from_slice(&encode_stat(&shared.stat_for(child)));
                         }
                         let data = slice_at(&dir_bytes, offset, max_count);
+                        send(&writer, &Msg::Rread { tag, data })?;
+                    }
+                    DevNode::Wsys => {
+                        let mut dir_bytes = Vec::new();
+                        for id in windows.ids() {
+                            dir_bytes.extend_from_slice(&encode_stat(&wsys_entry(id)));
+                        }
+                        let data = slice_at(&dir_bytes, offset, max_count);
+                        send(&writer, &Msg::Rread { tag, data })?;
+                    }
+                    DevNode::Cursor => {
+                        let ename = b"cursor read not implemented".to_vec();
+                        send(&writer, &Msg::Rerror { tag, ename })?;
+                    }
+                    DevNode::Screen => {
+                        let data = match &ofid.screen {
+                            Some(image) => slice_at(image, offset, max_count),
+                            None => Vec::new(),
+                        };
                         send(&writer, &Msg::Rread { tag, data })?;
                     }
                     node @ (DevNode::Mouse | DevNode::Cons) => {
@@ -921,6 +1155,20 @@ where
                     }
                     DevNode::Snarf => {
                         *shared.snarf.lock().unwrap_or_else(|e| e.into_inner()) = data;
+                        send(&writer, &Msg::Rwrite { tag, count })?;
+                    }
+                    DevNode::Wdir => {
+                        let mut g = shared.lock();
+                        if let Some(dir) = apply_wdir(&g.dir, &data) {
+                            g.dir = dir;
+                        }
+                        drop(g);
+                        send(&writer, &Msg::Rwrite { tag, count })?;
+                    }
+                    DevNode::Cursor => {
+                        let cursor = WinCursor::parse(&data);
+                        shared.lock().cursor = cursor;
+                        notify(WinDevNotice::Cursor { win_id, cursor });
                         send(&writer, &Msg::Rwrite { tag, count })?;
                     }
                     _ => {

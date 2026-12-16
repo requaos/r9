@@ -362,6 +362,13 @@ mode = "0644"
 [[dir]]
 path = "/mnt"
 
+# Mount points Harvey's root carries: acme's commands mount /mnt/acme, rio's window shells /mnt/wsys.
+[[dir]]
+path = "/mnt/acme"
+
+[[dir]]
+path = "/mnt/wsys"
+
 [[dir]]
 path = "/net"
 

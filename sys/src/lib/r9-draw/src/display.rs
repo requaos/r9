@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::marker::PhantomData;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::color::{Channel, Color, GREY8};
@@ -44,36 +45,69 @@ impl DrawTransport for File {
 pub struct FsDrawTransport {
     data: Rc<File>,
     ctl: Rc<File>,
+    dir: PathBuf,
+    verbs_on_ctl: bool,
 }
 
 impl FsDrawTransport {
-    /// Open `/dev/draw/new`, read the 144-byte control record and keep the
-    /// client's data channel.
+    /// libdraw `initdisplay`: open `/dev/draw/new` (the client's ctl), read
+    /// the 144-byte info block, then write draw data to `<id>/data`.
     pub fn connect() -> io::Result<(Self, DrawCtl)> {
-        let first_error = match OpenOptions::new().read(true).write(true).open("/dev/draw/new") {
+        Self::connect_dir("/dev/draw")
+    }
+
+    /// [`Self::connect`] against a draw directory other than `/dev/draw`.
+    /// Servers without `<id>/data` (r9term) keep taking data on `new`.
+    pub fn connect_dir(dir: impl AsRef<Path>) -> io::Result<(Self, DrawCtl)> {
+        let dir = dir.as_ref().to_path_buf();
+        let new = dir.join("new");
+        let first_error = match OpenOptions::new().read(true).write(true).open(&new) {
             Ok(mut file) => {
                 let ctl = read_ctl(&mut file)?;
-                let file = Rc::new(file);
-                return Ok((Self { data: file.clone(), ctl: file }, ctl));
+                let ctl_fd = Rc::new(file);
+                let data_path = dir.join(ctl.client_id.to_string()).join("data");
+                let transport = match OpenOptions::new().read(true).write(true).open(data_path) {
+                    Ok(data) => {
+                        let verbs_on_ctl = ctl_takes_image_ids(&ctl_fd);
+                        Self { data: Rc::new(data), ctl: ctl_fd, dir, verbs_on_ctl }
+                    }
+                    Err(_) => Self { data: ctl_fd.clone(), ctl: ctl_fd, dir, verbs_on_ctl: false },
+                };
+                return Ok((transport, ctl));
             }
             Err(err) => err,
         };
 
-        let mut file = File::open("/dev/draw/new")?;
+        let mut file = File::open(&new)?;
         let ctl = read_ctl(&mut file)?;
-        let paths = [format!("/dev/draw/{}/data", ctl.client_id), "/dev/draw/data".to_string()];
+        let paths = [dir.join(ctl.client_id.to_string()).join("data"), dir.join("data")];
         for path in paths {
             if let Ok(data) = OpenOptions::new().write(true).open(&path) {
-                return Ok((Self { data: Rc::new(data), ctl: Rc::new(file) }, ctl));
+                let ctl_fd = Rc::new(file);
+                return Ok((
+                    Self { data: Rc::new(data), ctl: ctl_fd, dir, verbs_on_ctl: false },
+                    ctl,
+                ));
             }
         }
         Err(first_error)
     }
 
+    /// Whether r9's text verbs go through the init fd (Plan 9 ctl semantics).
+    pub fn verbs_on_ctl(&self) -> bool {
+        self.verbs_on_ctl
+    }
+
     /// The per-client files, reading through the ctl fd this connection holds.
     pub fn draw_files(&self) -> DevDrawFiles {
-        DevDrawFiles::shared(self.ctl.clone())
+        DevDrawFiles::shared(self.ctl.clone(), self.dir.clone(), self.verbs_on_ctl)
     }
+}
+
+/// A Plan 9 ctl fd takes a 4-byte image id (0, the screen: harmless); a
+/// kernel that treats `new` as the data stream refuses opcode 0.
+fn ctl_takes_image_ids(ctl: &File) -> bool {
+    Write::write(&mut &*ctl, &0u32.to_le_bytes()).is_ok_and(|n| n == 4)
 }
 
 fn read_ctl(file: &mut File) -> io::Result<DrawCtl> {

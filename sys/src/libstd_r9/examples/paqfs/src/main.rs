@@ -15,10 +15,9 @@
 #![forbid(unsafe_code)]
 #![allow(unexpected_cfgs)]
 
-use std::io::{self, Read, Write};
-
 use paqfs::PaqFs;
 use paqfs::image::Archive;
+use r9_9p::postmount::{self, Post, Posting};
 
 fn usage() -> ! {
     eprintln!(
@@ -39,22 +38,15 @@ struct Options {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Err(error) = run(&args) {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let (child, args) = postmount::split_child(&argv);
+    if let Err(error) = run(child, args) {
         eprintln!("paqfs: {error}");
         usage();
     }
 }
 
-/// The serving child's first argument: this image run again, as the
-/// donor's forked child, to serve its standard input.
-const CHILD: &str = "--child";
-
-fn run(args: &[String]) -> Result<(), String> {
-    let (child, args) = match args.split_first() {
-        Some((first, rest)) if first == CHILD => (true, rest),
-        _ => (false, args),
-    };
+fn run(child: Option<postmount::Child>, args: &[String]) -> Result<(), String> {
     let options = parse(args)?;
     let path = options.archive.as_deref().ok_or("missing archive")?;
     let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
@@ -66,31 +58,22 @@ fn run(args: &[String]) -> Result<(), String> {
     fs.set_debug(options.debug);
 
     if options.stdio {
-        let mut conn = Stdio::default();
-        return r9_9p::serve(&mut conn, &mut fs).map_err(|e| format!("stdio: {e}"));
+        return postmount::serve_stdio(|conn| r9_9p::serve(conn, &mut fs));
     }
-    if child {
-        return serve_child(options, fs);
+    if let Some(child) = child {
+        return postmount::serve_child(&child, |conn| r9_9p::serve(conn, &mut fs));
     }
     drop(fs);
-    serve_target(options, args)
+    postmount::start(&options.post(), &[], args)
 }
 
-/// Waits until the child's posting is there, or the child has gone.
-#[cfg_attr(not(target_os = "r9"), allow(dead_code))]
-fn wait_posted(
-    mut posted: impl FnMut() -> bool,
-    mut exited: impl FnMut() -> bool,
-    mut pause: impl FnMut(),
-) -> Result<(), String> {
-    loop {
-        if posted() {
-            return Ok(());
-        }
-        if exited() {
-            return Err("the server exited before posting".into());
-        }
-        pause();
+impl Options {
+    /// paqfs.c: mounted `MREPL|MCREATE`, posted `create(OWRITE, 0666)` by
+    /// the caller and closed, so the entry outlives the server.
+    fn post(&self) -> Post {
+        let flags = postmount::MREPL | postmount::MCREATE;
+        Post::new(self.srvname.as_deref(), self.mtpt.as_deref(), flags)
+            .posting(Posting::Lasting(0o666))
     }
 }
 
@@ -176,116 +159,6 @@ fn parse(args: &[String]) -> Result<Options, String> {
     Ok(options)
 }
 
-struct Stdio {
-    input: io::Stdin,
-    output: io::Stdout,
-}
-
-impl Default for Stdio {
-    fn default() -> Stdio {
-        Stdio { input: io::stdin(), output: io::stdout() }
-    }
-}
-
-impl Read for Stdio {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.input.read(buf)
-    }
-}
-
-impl Write for Stdio {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.output.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.output.flush()
-    }
-}
-
-/// The caller's half, as the donor's parent: start the serving child,
-/// mount its conversation `MREPL|MCREATE`, and return.  The child is
-/// spawned under `RFNAMEG|RFNOTEG`, so it outlives this process.
-#[cfg(target_os = "r9")]
-fn serve_target(options: Options, args: &[String]) -> Result<(), String> {
-    use std::fs::File;
-    use std::os::fd::{AsFd, OwnedFd};
-    use std::os::r9::{MountFlags, mount};
-    use std::path::Path;
-    use std::process::{Command, Stdio};
-
-    let srv = options.srvname.as_ref().map(|name| Path::new("/srv").join(name));
-    if let Some(srv) = &srv {
-        if srv.exists() {
-            return Err(format!("post {}: exists", srv.display()));
-        }
-    }
-    let (server, client) = io::pipe().map_err(|e| format!("pipe: {e}"))?;
-    let client = OwnedFd::from(client);
-    let mut command = Command::new(self_program()?);
-    command.arg(CHILD).args(args).stdin(Stdio::from(File::from(OwnedFd::from(server))));
-    if srv.is_some() {
-        let posted = client.try_clone().map_err(|e| format!("dup: {e}"))?;
-        command.stdout(Stdio::from(File::from(posted)));
-    } else {
-        command.stdout(Stdio::null());
-    }
-    let mut child = command.spawn().map_err(|e| format!("starting the server: {e}"))?;
-    match (&options.mtpt, &srv) {
-        // The mount's version and attach wait on the child, which posts first.
-        (Some(mtpt), _) => {
-            let flags = MountFlags::MREPL | MountFlags::MCREATE;
-            mount(client.as_fd(), None, Path::new(mtpt), flags, "")
-                .map_err(|e| format!("mount {mtpt}: {e}"))?;
-        }
-        (None, Some(srv)) => wait_posted(
-            || srv.exists(),
-            || !matches!(child.try_wait(), Ok(None)),
-            || std::thread::sleep(std::time::Duration::from_millis(10)),
-        )?,
-        (None, None) => {}
-    }
-    Ok(())
-}
-
-/// The serving child: posts the client end on its standard output when
-/// named, then serves its standard input until the last client goes.
-#[cfg(target_os = "r9")]
-fn serve_child(options: Options, mut fs: PaqFs) -> Result<(), String> {
-    use std::os::fd::AsFd;
-    use std::os::r9::post_service;
-
-    let fd = io::stdin().as_fd().try_clone_to_owned().map_err(|e| format!("stdin: {e}"))?;
-    let mut conn = std::fs::File::from(fd);
-    let _posting = match &options.srvname {
-        Some(name) => Some(
-            post_service(name, io::stdout().as_fd())
-                .map_err(|e| format!("post /srv/{name}: {e}"))?,
-        ),
-        None => None,
-    };
-    r9_9p::serve(&mut conn, &mut fs).map_err(|e| format!("session: {e}"))
-}
-
-/// This image's own path: `argv[0]` when it is a path, `/bin/<name>`
-/// when the shell ran it by name.
-#[cfg(target_os = "r9")]
-fn self_program() -> Result<std::path::PathBuf, String> {
-    use std::path::Path;
-    let exe = std::env::current_exe().map_err(|error| format!("current_exe: {error}"))?;
-    if exe.components().count() == 1 { Ok(Path::new("/bin").join(exe)) } else { Ok(exe) }
-}
-
-#[cfg(not(target_os = "r9"))]
-fn serve_target(_options: Options, _args: &[String]) -> Result<(), String> {
-    Err("mounting or posting is an r9 target's; use -i for stdio".into())
-}
-
-#[cfg(not(target_os = "r9"))]
-fn serve_child(_options: Options, _fs: PaqFs) -> Result<(), String> {
-    Err("serving a child is an r9 target's; use -i for stdio".into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,20 +188,8 @@ mod tests {
         assert!(parse(&args(&["-z", "a.paq"])).is_err());
         assert!(parse(&args(&["a.paq", "b.paq"])).is_err());
         assert!(parse(&args(&["-m"])).is_err());
-    }
-
-    #[test]
-    fn the_caller_waits_for_the_posting_or_the_child() {
-        let mut polls = 0;
-        let posted = wait_posted(
-            || {
-                polls += 1;
-                polls == 3
-            },
-            || false,
-            || {},
-        );
-        assert!(posted.is_ok());
-        assert!(wait_posted(|| false, || true, || {}).is_err());
+        let post = parse(&args(&["-p", "a.paq"])).unwrap().post();
+        assert_eq!(post.posting, Posting::Lasting(0o666));
+        assert_eq!(post.child().marker(), "--child");
     }
 }

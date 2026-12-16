@@ -35,8 +35,9 @@
 //!   * [`fs`]: [`OpenOptionsExt`](fs::OpenOptionsExt) — a new file's
 //!     permission bits, `open(2)`'s close-on-exec and remove-on-close —
 //!     [`PermissionsExt`](fs::PermissionsExt), the mode word read back,
-//!     and [`MetadataExt`](fs::MetadataExt), the stat(5) record's fields
-//!     with its owners.
+//!     [`DirBuilderExt`](fs::DirBuilderExt), a new directory's permission
+//!     bits, and [`MetadataExt`](fs::MetadataExt), the stat(5) record's
+//!     fields with its owners.
 //!   * [`exit`] is `exits(2)`: the message is the process's status, where
 //!     `std::process::exit` spells a code into one — the donor's `exits`,
 //!     which a tool whose status is its words calls.

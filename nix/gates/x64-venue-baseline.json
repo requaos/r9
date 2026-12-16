@@ -1,0 +1,319 @@
+{
+  "baselines": [
+    {
+      "default": false,
+      "fixes": {},
+      "gates": {
+        "auth": {
+          "causes": [
+            "wedge"
+          ],
+          "gate": "auth",
+          "key": "timeout:keysread | wedge=hmntgen",
+          "kind": "timeout",
+          "last_ok": "pairing-verdict",
+          "markers": [],
+          "missing_t1_ok": [],
+          "stage": "keysread",
+          "verdict": "FAIL",
+          "wedged": [
+            "hmntgen"
+          ]
+        },
+        "net-smoke": {
+          "causes": [
+            "dhcp-recv-timeout"
+          ],
+          "gate": "net-smoke",
+          "key": "explicit-fail:ipconfig | netip:ipconfig",
+          "kind": "explicit-fail",
+          "last_ok": "unbind-eth-prompt",
+          "markers": [
+            "netip:ipconfig"
+          ],
+          "missing_t1_ok": [],
+          "stage": "ipconfig",
+          "verdict": "FAIL",
+          "wedged": []
+        },
+        "smoke-smp1": {
+          "causes": [
+            "wedge"
+          ],
+          "gate": "smoke-smp1",
+          "key": "timeout:cpu-keyfs-ok | wedge=hmntgen",
+          "kind": "timeout",
+          "last_ok": "cpu-ether-ok",
+          "markers": [],
+          "missing_t1_ok": [],
+          "stage": "cpu-keyfs-ok",
+          "verdict": "FAIL",
+          "wedged": [
+            "hmntgen"
+          ]
+        },
+        "tier1": {
+          "causes": [
+            "fpprobe-bad",
+            "not-an-elf",
+            "stack-spoof"
+          ],
+          "gate": "tier1",
+          "key": "post-pass:missing-T1-OK | t1:fpprobe,t1:nm | missing=nm",
+          "kind": "post-pass",
+          "last_ok": "prompt",
+          "markers": [
+            "t1:fpprobe",
+            "t1:nm"
+          ],
+          "missing_t1_ok": [
+            "nm"
+          ],
+          "stage": "missing-T1-OK",
+          "verdict": "FAIL",
+          "wedged": []
+        }
+      },
+      "label": "9fe5bde4+1c0334ce",
+      "ref": "77f3fc6f",
+      "tree": "e1950e5f89dd1b999be386c7c86b56e7f815324f",
+      "venue": "docker-desktop-amd64-rosetta-tcg"
+    },
+    {
+      "default": true,
+      "fixes": {},
+      "gates": {
+        "auth": {
+          "causes": [
+            "wedge"
+          ],
+          "gate": "auth",
+          "key": "timeout:keysread | wedge=hmntgen",
+          "kind": "timeout",
+          "last_ok": "pairing-verdict",
+          "markers": [],
+          "missing_t1_ok": [],
+          "stage": "keysread",
+          "verdict": "FAIL",
+          "wedged": [
+            "hmntgen"
+          ]
+        },
+        "net-smoke": {
+          "causes": [
+            "dhcp-recv-timeout"
+          ],
+          "gate": "net-smoke",
+          "key": "explicit-fail:ipconfig | netip:ipconfig",
+          "kind": "explicit-fail",
+          "last_ok": "unbind-eth-prompt",
+          "markers": [
+            "netip:ipconfig"
+          ],
+          "missing_t1_ok": [],
+          "stage": "ipconfig",
+          "verdict": "FAIL",
+          "wedged": []
+        },
+        "smoke-smp1": {
+          "causes": [
+            "wedge"
+          ],
+          "gate": "smoke-smp1",
+          "key": "timeout:cpu-keyfs-ok | wedge=hmntgen",
+          "kind": "timeout",
+          "last_ok": "cpu-ether-ok",
+          "markers": [],
+          "missing_t1_ok": [],
+          "stage": "cpu-keyfs-ok",
+          "verdict": "FAIL",
+          "wedged": [
+            "hmntgen"
+          ]
+        },
+        "tier1": {
+          "causes": [
+            "fpprobe-bad",
+            "not-an-elf",
+            "stack-spoof"
+          ],
+          "gate": "tier1",
+          "key": "post-pass:missing-T1-OK | t1:fpprobe,t1:nm | missing=nm",
+          "kind": "post-pass",
+          "last_ok": "prompt",
+          "markers": [
+            "t1:fpprobe",
+            "t1:nm"
+          ],
+          "missing_t1_ok": [
+            "nm"
+          ],
+          "stage": "missing-T1-OK",
+          "verdict": "FAIL",
+          "wedged": []
+        }
+      },
+      "label": "1c0334ce",
+      "ref": "1c0334ce",
+      "tree": "b958eed63a2cb02e45f71c06b960a127a3782e50",
+      "venue": "docker-desktop-amd64-rosetta-tcg"
+    },
+    {
+      "default": false,
+      "fixes": {},
+      "gates": {
+        "auth": {
+          "causes": [
+            "wedge"
+          ],
+          "gate": "auth",
+          "key": "timeout:keysread | wedge=hmntgen",
+          "kind": "timeout",
+          "last_ok": "pairing-verdict",
+          "markers": [],
+          "missing_t1_ok": [],
+          "stage": "keysread",
+          "verdict": "FAIL",
+          "wedged": [
+            "hmntgen"
+          ]
+        },
+        "net-smoke": {
+          "causes": [
+            "dhcp-recv-timeout"
+          ],
+          "gate": "net-smoke",
+          "key": "explicit-fail:ipconfig | netip:ipconfig",
+          "kind": "explicit-fail",
+          "last_ok": "unbind-eth-prompt",
+          "markers": [
+            "netip:ipconfig"
+          ],
+          "missing_t1_ok": [],
+          "stage": "ipconfig",
+          "verdict": "FAIL",
+          "wedged": []
+        },
+        "smoke-smp1": {
+          "causes": [
+            "kernel-panic",
+            "stash-overflow"
+          ],
+          "gate": "smoke-smp1",
+          "key": "timeout:cpu-bootconf",
+          "kind": "timeout",
+          "last_ok": "cpu-fpu-format",
+          "markers": [],
+          "missing_t1_ok": [],
+          "stage": "cpu-bootconf",
+          "verdict": "FAIL",
+          "wedged": []
+        },
+        "tier1": {
+          "causes": [
+            "fpprobe-bad",
+            "not-an-elf",
+            "stack-spoof"
+          ],
+          "gate": "tier1",
+          "key": "post-pass:missing-T1-OK | t1:fpprobe,t1:nm | missing=nm",
+          "kind": "post-pass",
+          "last_ok": "prompt",
+          "markers": [
+            "t1:fpprobe",
+            "t1:nm"
+          ],
+          "missing_t1_ok": [
+            "nm"
+          ],
+          "stage": "missing-T1-OK",
+          "verdict": "FAIL",
+          "wedged": []
+        }
+      },
+      "label": "c94cdd47",
+      "ref": "c94cdd47",
+      "tree": "22be13517513c30821a3531471757cbb9ad5f457",
+      "venue": "docker-desktop-amd64-rosetta-tcg"
+    },
+    {
+      "default": false,
+      "fixes": {},
+      "gates": {
+        "auth": {
+          "causes": [
+            "wedge"
+          ],
+          "gate": "auth",
+          "key": "timeout:keysread | wedge=hmntgen",
+          "kind": "timeout",
+          "last_ok": "pairing-verdict",
+          "markers": [],
+          "missing_t1_ok": [],
+          "stage": "keysread",
+          "verdict": "FAIL",
+          "wedged": [
+            "hmntgen"
+          ]
+        },
+        "net-smoke": {
+          "causes": [
+            "dhcp-recv-timeout"
+          ],
+          "gate": "net-smoke",
+          "key": "explicit-fail:ipconfig | netip:ipconfig",
+          "kind": "explicit-fail",
+          "last_ok": "unbind-eth-prompt",
+          "markers": [
+            "netip:ipconfig"
+          ],
+          "missing_t1_ok": [],
+          "stage": "ipconfig",
+          "verdict": "FAIL",
+          "wedged": []
+        },
+        "smoke-smp1": {
+          "causes": [
+            "kernel-panic",
+            "stash-overflow"
+          ],
+          "gate": "smoke-smp1",
+          "key": "timeout:cpu-bootconf",
+          "kind": "timeout",
+          "last_ok": "cpu-fpu-format",
+          "markers": [],
+          "missing_t1_ok": [],
+          "stage": "cpu-bootconf",
+          "verdict": "FAIL",
+          "wedged": []
+        },
+        "tier1": {
+          "causes": [
+            "fpprobe-bad",
+            "not-an-elf",
+            "stack-spoof"
+          ],
+          "gate": "tier1",
+          "key": "post-pass:missing-T1-OK | t1:fpprobe,t1:nm | missing=nm",
+          "kind": "post-pass",
+          "last_ok": "prompt",
+          "markers": [
+            "t1:fpprobe",
+            "t1:nm"
+          ],
+          "missing_t1_ok": [
+            "nm"
+          ],
+          "stage": "missing-T1-OK",
+          "verdict": "FAIL",
+          "wedged": []
+        }
+      },
+      "label": "c94cdd47-ctl",
+      "ref": "c94cdd47+daad0155-kernel-sources",
+      "tree": "",
+      "venue": "docker-desktop-amd64-rosetta-tcg"
+    }
+  ],
+  "comment": "Rosetta/Docker Desktop amd64 TCG signatures (H11/H16), generated by x64-venue-sig.py baseline"
+}

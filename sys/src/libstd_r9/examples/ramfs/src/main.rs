@@ -15,8 +15,7 @@
 #![forbid(unsafe_code)]
 #![allow(unexpected_cfgs)]
 
-use std::io::{self, Read, Write};
-
+use r9_9p::postmount;
 use ramfs::RamFs;
 
 fn usage() -> ! {
@@ -36,22 +35,47 @@ struct Options {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Err(error) = run(&args) {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let (child, args) = postmount::split_child(&argv);
+    if let Err(error) = run(child, args) {
         eprintln!("ramfs: {error}");
         usage();
     }
 }
 
-fn run(args: &[String]) -> Result<(), String> {
+fn run(child: Option<postmount::Child>, args: &[String]) -> Result<(), String> {
     let options = parse(args)?;
-    if options.stdio {
-        let mut conn = Stdio::default();
-        let mut fs = RamFs::new();
-        fs.set_debug(options.debug);
-        return r9_9p::serve(&mut conn, &mut fs).map_err(|e| format!("stdio: {e}"));
+    let mut fs = RamFs::new();
+    fs.set_debug(options.debug);
+    if let Some(child) = child {
+        return postmount::serve_child(&child, |conn| r9_9p::serve(conn, &mut fs));
     }
-    serve_target(options)
+    if options.stdio {
+        return postmount::serve_stdio(|conn| r9_9p::serve(conn, &mut fs));
+    }
+    postmount::start(&options.post(), &[], args)
+}
+
+impl Options {
+    /// The donor's flags: `MREPL|MCREATE` unless `-b`, `-a` or `-c`; its
+    /// posting `create(OWRITE|ORCLOSE, 0666)`, held by the server (H20.3).
+    fn post(&self) -> postmount::Post {
+        let mut flags = postmount::MREPL;
+        if self.before {
+            flags |= postmount::MBEFORE;
+        }
+        if self.after {
+            flags |= postmount::MAFTER;
+        }
+        if self.create {
+            flags |= postmount::MCREATE;
+        }
+        if flags == postmount::MREPL {
+            flags = postmount::MREPL | postmount::MCREATE;
+        }
+        postmount::Post::new(self.srvname.as_deref(), self.mtpt.as_deref(), flags)
+            .posting(postmount::Posting::Held(0o666))
+    }
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
@@ -113,97 +137,6 @@ fn parse(args: &[String]) -> Result<Options, String> {
     Ok(options)
 }
 
-/// The standard streams as one connection: `-i`.
-struct Stdio {
-    input: io::Stdin,
-    output: io::Stdout,
-}
-
-impl Default for Stdio {
-    fn default() -> Stdio {
-        Stdio { input: io::stdin(), output: io::stdout() }
-    }
-}
-
-impl Read for Stdio {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.input.read(buf)
-    }
-}
-
-impl Write for Stdio {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.output.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.output.flush()
-    }
-}
-
-#[cfg(target_os = "r9")]
-fn serve_target(options: Options) -> Result<(), String> {
-    use std::fs::File;
-    use std::os::fd::{AsFd, OwnedFd};
-    use std::os::r9::{MountFlags, mount, post_service};
-    use std::path::Path;
-    use std::process::{Command, Stdio};
-
-    let mut flags = MountFlags::default();
-    if options.before {
-        flags |= MountFlags::MBEFORE;
-    }
-    if options.after {
-        flags |= MountFlags::MAFTER;
-    }
-    if options.create {
-        flags |= MountFlags::MCREATE;
-    }
-    if flags.is_empty() {
-        flags = MountFlags::MREPL | MountFlags::MCREATE;
-    }
-
-    // The donor forks: the caller posts/mounts and returns, the child
-    // serves.  The child is the same image's `-i`, so the server never
-    // shares this process's exit (a thread would: exit ends the family).
-    let (server, client) = std::io::pipe().map_err(|error| error.to_string())?;
-    let input: OwnedFd = server.as_fd().try_clone_to_owned().map_err(|error| error.to_string())?;
-    let output: OwnedFd = server.into();
-    let program = self_program()?;
-    let _child = Command::new(program)
-        .arg("-i")
-        .stdin(Stdio::from(File::from(input)))
-        .stdout(Stdio::from(File::from(output)))
-        .spawn()
-        .map_err(|error| format!("restarting ramfs -i: {error}"))?;
-
-    let _posting = if let Some(name) = &options.srvname {
-        Some(post_service(name, client.as_fd()).map_err(|e| format!("post /srv/{name}: {e}"))?)
-    } else {
-        None
-    };
-    if let Some(mtpt) = &options.mtpt {
-        mount(client.as_fd(), None, Path::new(mtpt), flags, "")
-            .map_err(|e| format!("mount {mtpt}: {e}"))?;
-        eprintln!("ramfs: mounted on {mtpt}");
-    }
-    Ok(())
-}
-
-/// This image's own path, for the serving child: `argv[0]` when it is a
-/// path, `/bin/<name>` when the shell ran it by name.
-#[cfg(target_os = "r9")]
-fn self_program() -> Result<std::path::PathBuf, String> {
-    use std::path::Path;
-    let exe = std::env::current_exe().map_err(|error| format!("current_exe: {error}"))?;
-    if exe.components().count() == 1 { Ok(Path::new("/bin").join(exe)) } else { Ok(exe) }
-}
-
-#[cfg(not(target_os = "r9"))]
-fn serve_target(_options: Options) -> Result<(), String> {
-    Err("mounting or posting is an r9 target's; use -i for stdio".into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,6 +162,14 @@ mod tests {
         let o = parse(&args(&[])).unwrap();
         assert_eq!(o.mtpt.as_deref(), Some("/tmp"));
         assert!(parse(&args(&["-z"])).is_err());
+        let world = postmount::Posting::Held(0o666);
+        let post = parse(&args(&[])).unwrap().post();
+        assert_eq!(post, postmount::Post::new(None, Some("/tmp"), 4).posting(world));
+        let o = parse(&args(&["-b", "-S", "r", "-m", "/n/r"])).unwrap();
+        let post = postmount::Post::new(Some("r"), Some("/n/r"), postmount::MBEFORE);
+        assert_eq!(o.post(), post.posting(world));
+        assert_eq!(o.post().child().marker(), "--child=666/r");
+        assert!(parse(&args(&["-i"])).unwrap().stdio);
         assert!(parse(&args(&["operand"])).is_err());
     }
 }

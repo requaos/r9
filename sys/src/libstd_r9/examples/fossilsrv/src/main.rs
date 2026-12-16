@@ -12,8 +12,9 @@
 //! `--rbac-key` or the sidecar `<policy>.pub`.  `--ctl` names the synthetic
 //! control file (default `/adm/ctl`); `snap`/`gc`/`rbac-reload`/`stats`
 //! are written to it and its read returns the last output.  `--post-srv`
-//! posts the server's end of a pipe as `/srv/<name>` through
-//! `std::os::r9::post_service` on r9 targets.
+//! starts a detached server (this image again, through r9-9p's
+//! postmount) that posts the client end of a pipe as `/srv/<name>` and
+//! serves it; the caller returns once the posting is there.
 
 #![forbid(unsafe_code)]
 // r9's target spec names its OS `r9`; the host rustc's list does not.
@@ -28,6 +29,7 @@ use fossil::rbac::RbacEnforcer;
 use fossilsrv::handler::{DEFAULT_CTL, FossilHandler, Stats};
 use fossilsrv::policy;
 use fossilsrv::{FileFs, filedev::FileBlockDev};
+use r9_9p::postmount::{self, Post, Posting};
 
 /// The store's memory budget by default: 64 MiB.
 const DEFAULT_BUDGET: u64 = 64 * 1024 * 1024;
@@ -44,14 +46,15 @@ fn usage() -> ! {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Err(error) = run(&args) {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let (child, args) = postmount::split_child(&argv);
+    if let Err(error) = run(child, args) {
         eprintln!("fossilsrv: {error}");
         usage();
     }
 }
 
-fn run(args: &[String]) -> Result<(), String> {
+fn run(child: Option<postmount::Child>, args: &[String]) -> Result<(), String> {
     let mut dev_path = None;
     let mut listen = None;
     let mut stdio = false;
@@ -117,6 +120,12 @@ fn run(args: &[String]) -> Result<(), String> {
     if transports != 1 {
         return Err("name exactly one of --listen, --stdio and --post-srv".to_string());
     }
+    // As lib9p's postmountsrv: the caller starts the server, which opens
+    // the device and posts, and returns once the posting is there.
+    let child = match (&post_srv, child) {
+        (Some(name), None) => return postmount::start(&post(name), &[], args),
+        (_, child) => child,
+    };
 
     let dev = FileBlockDev::open(&dev_path).map_err(|error| format!("{dev_path}: {error}"))?;
     let options = FsOptions::new(budget, DEFAULT_CACHE);
@@ -141,15 +150,22 @@ fn run(args: &[String]) -> Result<(), String> {
     }
 
     if stdio {
-        let mut conn = Stdio::default();
+        let mut conn = postmount::Stdio::open().map_err(|error| format!("stdio: {error}"))?;
         let (_, outcome) = converse(fs, options, ctl, rbac_key, &mut conn);
         let stats = outcome.map_err(|error| format!("stdio: {error}"))?;
         report_stats(show_stats, stats);
         return Ok(());
     }
 
-    if let Some(name) = post_srv {
-        return post_and_serve(&name, fs, options, ctl, rbac_key, show_stats);
+    if let Some(child) = child {
+        let mut stats = None;
+        postmount::serve_child(&child, |conn| {
+            let (_, outcome) = converse(fs, options, ctl, rbac_key, conn);
+            stats = Some(outcome.map_err(io::Error::other)?);
+            Ok(())
+        })?;
+        stats.into_iter().for_each(|stats| report_stats(show_stats, stats));
+        return Ok(());
     }
 
     let addr = listen.ok_or("missing --listen")?;
@@ -216,69 +232,10 @@ fn hex(score: &[u8; 32]) -> String {
     score.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// The standard streams as one connection.
-struct Stdio {
-    input: io::Stdin,
-    output: io::Stdout,
-}
-
-impl Default for Stdio {
-    fn default() -> Stdio {
-        Stdio { input: io::stdin(), output: io::stdout() }
-    }
-}
-
-impl Read for Stdio {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.input.read(buf)
-    }
-}
-
-impl Write for Stdio {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.output.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.output.flush()
-    }
-}
-
-#[cfg(target_os = "r9")]
-fn post_and_serve(
-    name: &str,
-    fs: FileFs,
-    options: FsOptions,
-    ctl: Vec<u8>,
-    trust_key: Option<[u8; 32]>,
-    show_stats: bool,
-) -> Result<(), String> {
-    use std::fs::File;
-    use std::os::fd::{AsFd, OwnedFd};
-    use std::os::r9::post_service;
-
-    let (server_end, speaker) = io::pipe().map_err(|error| format!("pipe: {error}"))?;
-    let mut conn = File::from(OwnedFd::from(server_end));
-    let posting = post_service(name, speaker.as_fd())
-        .map_err(|error| format!("post /srv/{name}: {error}"))?;
-    eprintln!("fossilsrv: posted /srv/{name}");
-    let (_, outcome) = converse(fs, options, ctl, trust_key, &mut conn);
-    let stats = outcome.map_err(|error| format!("session: {error}"))?;
-    report_stats(show_stats, stats);
-    drop(posting);
-    Ok(())
-}
-
-#[cfg(not(target_os = "r9"))]
-fn post_and_serve(
-    _name: &str,
-    _fs: FileFs,
-    _options: FsOptions,
-    _ctl: Vec<u8>,
-    _trust_key: Option<[u8; 32]>,
-    _show_stats: bool,
-) -> Result<(), String> {
-    Err("--post-srv is an r9 target's /srv posting; this host has none".to_string())
+/// `--post-srv`: posted only, not mounted, the entry held by the server
+/// as fossil's 9srv.c `srvFd` (`create(ORCLOSE|OWRITE, 0666)`).
+fn post(name: &str) -> Post {
+    Post::new(Some(name), None, postmount::MREPL).posting(Posting::Held(0o666))
 }
 
 #[cfg(test)]
@@ -291,10 +248,20 @@ mod tests {
 
     #[test]
     fn the_transport_is_named_once_and_the_budget_is_bounded() {
-        assert!(run(&args(&["--stdio"])).is_err());
-        assert!(run(&args(&["--dev", "/tmp/nope", "--stdio", "--listen", "x:1"])).is_err());
-        assert!(run(&args(&["--dev", "/tmp/nope", "--stdio", "--post-srv", "x"])).is_err());
-        assert!(run(&args(&["--dev", "/tmp/nope", "--stdio", "--budget", "15"])).is_err());
-        assert!(run(&args(&["--dev", "/tmp/nope", "--bogus"])).is_err());
+        assert!(run(None, &args(&["--stdio"])).is_err());
+        assert!(run(None, &args(&["--dev", "/tmp/nope", "--stdio", "--listen", "x:1"])).is_err());
+        assert!(run(None, &args(&["--dev", "/tmp/nope", "--stdio", "--post-srv", "x"])).is_err());
+        assert!(run(None, &args(&["--dev", "/tmp/nope", "--stdio", "--budget", "15"])).is_err());
+        assert!(run(None, &args(&["--dev", "/tmp/nope", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn a_posting_server_detaches_before_it_opens_the_device() {
+        let argv = args(&["--dev", "/nonexistent/dev", "--post-srv", "f"]);
+        let detached = run(None, &argv).unwrap_err();
+        assert!(detached.contains("r9 target"), "{detached}");
+        let child = run(Some(post("f").child()), &argv).unwrap_err();
+        assert!(child.contains("/nonexistent/dev"), "{child}");
+        assert_eq!(post("f").child().marker(), "--child=666/f");
     }
 }

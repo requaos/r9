@@ -5,7 +5,7 @@
 //! shared with `bc`.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, Write};
 
 use crate::big::BigDec;
 use crate::cmd::bc::format_in_base;
@@ -288,18 +288,21 @@ fn parse_number(text: &str, base: u32) -> Result<BigDec, String> {
     BigDec { value, scale: 0 }.div(&BigDec { value: denominator, scale: 0 }, fraction.len())
 }
 
-pub fn run(args: &[String], stdin: &mut dyn Read, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    let mut source = String::new();
+pub fn run(
+    args: &[String],
+    stdin: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let mut expressions = Vec::new();
+    let mut file = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "-e" => {
                 index += 1;
                 match args.get(index) {
-                    Some(text) => {
-                        source.push_str(text);
-                        source.push('\n');
-                    }
+                    Some(text) => expressions.push(text.clone()),
                     None => {
                         let _ = writeln!(err, "usage: dc [-e expression] [file]");
                         return 2;
@@ -310,31 +313,97 @@ pub fn run(args: &[String], stdin: &mut dyn Read, out: &mut dyn Write, err: &mut
                 let _ = writeln!(err, "usage: dc [-e expression] [file]");
                 return 2;
             }
-            other => match std::fs::read_to_string(other) {
-                Ok(text) => {
-                    source.push_str(&text);
-                    source.push('\n');
-                }
-                Err(error) => {
-                    let _ = writeln!(err, "dc: {other}: {error}");
-                    return 1;
-                }
-            },
+            other => file = Some(other.to_string()),
         }
         index += 1;
     }
-    if let Err(error) = stdin.read_to_string(&mut source) {
-        let _ = writeln!(err, "dc: {error}");
-        return 1;
-    }
     let mut machine = Dc::new(out);
-    match machine.execute(&source) {
-        Ok(()) => 0,
-        Err(error) => {
+    let mut failed = false;
+    for expression in &expressions {
+        if let Err(error) = machine.execute(expression) {
             let _ = writeln!(err, "dc: {error}");
-            1
+            failed = true;
         }
     }
+    if let Some(name) = file {
+        match std::fs::File::open(&name) {
+            Ok(file) => failed |= machine.feed(&mut std::io::BufReader::new(file), err),
+            Err(error) => {
+                let _ = writeln!(err, "dc: {name}: {error}");
+                return 1;
+            }
+        }
+    }
+    if !machine.quit {
+        failed |= machine.feed(stdin, err);
+    }
+    let _ = machine.out.flush();
+    i32::from(failed)
+}
+
+impl Dc<'_> {
+    /// Run the input a line at a time, a bracketed string that spans lines
+    /// waiting for its close; the answers are flushed before the next read.
+    /// `true` when a command failed.
+    fn feed(&mut self, input: &mut dyn BufRead, err: &mut dyn Write) -> bool {
+        let mut failed = false;
+        let mut pending = String::new();
+        let mut line = Vec::new();
+        while !self.quit {
+            match crate::text::next_line(input, &mut line) {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(error) => {
+                    let _ = writeln!(err, "dc: {error}");
+                    return true;
+                }
+            }
+            pending.push_str(&String::from_utf8_lossy(&line));
+            pending.push('\n');
+            if open_brackets(&pending) {
+                continue;
+            }
+            if let Err(error) = self.execute(&pending) {
+                let _ = writeln!(err, "dc: {error}");
+                failed = true;
+            }
+            pending.clear();
+            let _ = self.out.flush();
+        }
+        if !pending.is_empty()
+            && !self.quit
+            && let Err(error) = self.execute(&pending)
+        {
+            let _ = writeln!(err, "dc: {error}");
+            failed = true;
+        }
+        failed
+    }
+}
+
+/// Whether a `[` string is still open at the end of `source`, comments
+/// and register names (`sa`, `l[`…) aside.
+fn open_brackets(source: &str) -> bool {
+    let mut depth = 0usize;
+    let mut characters = source.chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '[' => depth += 1,
+            ']' if depth > 0 => depth -= 1,
+            '#' if depth == 0 => {
+                for skipped in characters.by_ref() {
+                    if skipped == '\n' {
+                        break;
+                    }
+                }
+            }
+            's' | 'l' | 'S' | 'L' | ':' | ';' | '<' | '>' | '=' if depth == 0 => {
+                characters.next();
+            }
+            _ => {}
+        }
+    }
+    depth > 0
 }
 
 #[cfg(test)]
@@ -348,6 +417,28 @@ mod tests {
             machine.execute(source).unwrap();
         }
         String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn each_line_is_answered_before_the_next_is_read() {
+        let out = crate::text::feed::Shared::default();
+        let mut stdin = crate::text::feed::Feed::new(
+            &[b"2 3 + p\n", b"[1\n", b"p] x\n", b"q\n", b"9 p\n"],
+            &out,
+        );
+        assert_eq!(run(&[], &mut stdin, &mut out.clone(), &mut Vec::new()), 0);
+        let seen = stdin.seen.borrow();
+        assert_eq!(seen[1], "5\n");
+        assert_eq!(seen[2], "5\n", "an open string waits for its close");
+        assert_eq!(seen[3], "5\n1\n");
+        assert_eq!(seen.len(), 4, "nothing is read after q");
+    }
+
+    #[test]
+    fn brackets_and_register_names() {
+        assert!(open_brackets("[abc"));
+        assert!(!open_brackets("[a[b]c]"));
+        assert!(!open_brackets("s[ l[ # [\n"));
     }
 
     #[test]

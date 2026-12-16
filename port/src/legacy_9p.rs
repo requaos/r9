@@ -27,7 +27,7 @@ use zeroize::Zeroize;
 
 use crate::chan::msg::{self, Msg};
 use crate::chan::wire;
-use crate::dat::{Chan, Qid};
+use crate::dat::{Chan, DEV_IP, DEV_SSL, Qid};
 use crate::exportfs::{ExportVfs, dispatch_base};
 use crate::mcslock::{Lock, LockNode};
 
@@ -339,6 +339,29 @@ impl Drop for LegacySession {
 /// at attach and at every walk; `dup` and `op_clone` carry it.
 pub fn mark_untrusted(c: &mut Chan) {
     c.untrusted_wire = true;
+}
+
+/// Whether a 9P conversation handed to `sys_mount` is a legacy wire: one
+/// already marked, a `#D` ssl session (keyed by p9sk1 outside the domain),
+/// or a network conversation.  A `#|` pipe is a local transport and is not.
+pub fn legacy_mount_fd(c: &Chan) -> bool {
+    c.untrusted_wire || c.dev == DEV_SSL || c.dev == DEV_IP
+}
+
+/// `sys_mount`'s RFNOLEGACY gate: whether the mount root is to be marked,
+/// or the refusal a flagged caller gets.  `sealed` is true only when the
+/// mount completes 9P2000.aead over the fd; such a mount is neither marked
+/// nor refused whatever its transport.
+pub fn mount_gate(
+    c: &Chan,
+    no_legacy: bool,
+    sealed: bool,
+) -> core::result::Result<bool, &'static str> {
+    let legacy = !sealed && legacy_mount_fd(c);
+    if legacy && no_legacy {
+        return Err("mount: permission denied: RFNOLEGACY");
+    }
+    Ok(legacy)
 }
 
 fn encode_body(message: &Msg) -> core::result::Result<Vec<u8>, &'static str> {

@@ -2,6 +2,7 @@
 # Exercise terminal and CPU startup with the same packaged kernel. Assemble separate chain
 # and cpu images; only the CPU ISO carries the `init=/amd64/init -c` append. The driver
 # checks each boot's serial markers.
+# Venues, R9_SMP/R9_ACCEL per venue, cleanup and known failures: docs/r9-x64-gate-venues.md
 #
 # Env contract (the flake app apps.x86_64-linux.boot-r9-smoke-x64
 # exports the package paths; a standalone run needs the same values):
@@ -13,8 +14,8 @@
 #                       (the cpu leg's slirp argv with the D-04 hostfwd
 #                       pair comes ONLY from its output, captured once
 #                       and exported as R9_NETDEV_ARGV).
-#   R9_AUTHDOMAIN_GEN   REQUIRED — the host p9sk1 domain generator (the
-#                       cpu image's per-bake authdomain).
+#   (mesh-only, 2026-12-16: the cpu image bakes no p9sk1 domain, so
+#   R9_AUTHDOMAIN_GEN is no longer read.)
 #   R9_GATE_OUT         output dir (default target/gates/smoke-r9-x64);
 #                       the run scratch dirs and BOTH captures live
 #                       under it.
@@ -67,7 +68,7 @@ R9_SMOKE_DRIVER="${R9_SMOKE_DRIVER:-$R9_ROOT/gates/x86_64/smoke-r9.expect}"
 
 # --- step 0: the kernel-package + builder + assembler contract ---------
 
-for v in R9_KERNEL_X64_PKG R9_ISO_BUILDER R9_NETDEV_EMITTER R9_AUTHDOMAIN_GEN; do
+for v in R9_KERNEL_X64_PKG R9_ISO_BUILDER R9_NETDEV_EMITTER; do
 	[ -n "${!v:-}" ] \
 		|| err "$v unset — run via the flake app (nix run .#boot-r9-smoke-x64), which exports the r9 supply"
 done
@@ -83,8 +84,6 @@ fi
 	|| err "R9_ISO_BUILDER $R9_ISO_BUILDER: not an executable file (want <pkg>/bin/r9-iso-builder)"
 [ -f "$R9_NETDEV_EMITTER" ] && [ -x "$R9_NETDEV_EMITTER" ] \
 	|| err "R9_NETDEV_EMITTER $R9_NETDEV_EMITTER: not an executable file (want <pkg>/bin/r9-netdev-args)"
-[ -f "$R9_AUTHDOMAIN_GEN" ] && [ -x "$R9_AUTHDOMAIN_GEN" ] \
-	|| err "R9_AUTHDOMAIN_GEN $R9_AUTHDOMAIN_GEN: not an executable file (want <pkg>/bin/authdomain-gen)"
 
 # Get the slirp forwarding rules from the same emitter as the interactive boot.
 

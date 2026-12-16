@@ -205,7 +205,7 @@ mod tests {
         assert!(status.success(), "build the xtask binary");
         let xtask = ws.join("target/debug/xtask");
         for image in [
-            "marker", "substrate", "churn", "net", "auth", "cpu", "services", "smpstress",
+            "marker", "substrate", "churn", "net", "cpu", "services", "smpstress",
             "mempressure", "largemem", "suite",
         ] {
             let status = Command::new(&xtask)

@@ -60,17 +60,17 @@ pub fn type_name(t: u16) -> String {
 pub fn type_number(name: &str) -> Option<u16> {
     let up = name.to_ascii_uppercase();
     Some(match up.as_str() {
-        "A" => TYPE_A,
+        "A" | "IP" => TYPE_A,
         "NS" => TYPE_NS,
         "CNAME" => TYPE_CNAME,
         "SOA" => TYPE_SOA,
         "PTR" | "PTRREV" => TYPE_PTR,
         "MX" => TYPE_MX,
         "TXT" => TYPE_TXT,
-        "AAAA" => TYPE_AAAA,
+        "AAAA" | "IPV6" => TYPE_AAAA,
         "SRV" => TYPE_SRV,
         "OPT" => TYPE_OPT,
-        "ANY" | "*" => TYPE_ANY,
+        "ANY" | "ALL" | "*" => TYPE_ANY,
         _ => return up.parse().ok(),
     })
 }

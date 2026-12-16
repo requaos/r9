@@ -29,6 +29,9 @@ use std::io::{self, Read, Write};
 
 use r9_desktop_config::ResolvedDesktop;
 
+/// Where a window shell mounts its window's tree before binding it on `/dev`.
+pub const WSYS_MOUNT: &str = "/mnt/wsys";
+
 pub use gpui_compositor::{
     GPU_SURFACE_BG, GpuSurface, GpuiCompositor, GpuiDiagnostic, GpuiFrame, GpuiStyle,
     VDBAR_ACTIVE, VDBAR_BG, VDBAR_H, VDBAR_TAB, VdbarSlot,

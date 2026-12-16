@@ -3446,6 +3446,48 @@ fn ipifc_bind_rejects_a_conv_already_bound_to_another_medium() {
     conv::conv_close(conv::Proto::Ipifc, id);
 }
 
+/// Fsprotoclone's `p->inuse` (ipifcinuse): an ipifc conv that bound a
+/// medium is in use after its last close, so the next clone gets another
+/// slot; an unbind frees it for the clone after.
+#[test]
+fn ipifc_clone_never_reissues_a_bound_conv() {
+    let _serial = SEAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_hooks();
+    set_ticks(0);
+    take_wake_log();
+    {
+        let mut g = stack::enter_stack();
+        g.core = None;
+        g.ether = None;
+    }
+    crate::devip::arp::test_flush();
+    use crate::devip::{conv, ipifc};
+    let bound = conv::conv_alloc(conv::Proto::Ipifc).expect("pin (inuse): ipifc clone");
+    ipifc::ctl(bound, b"bind", &[b"loopback"]).expect("pin (inuse): bind loopback");
+    ipifc::ctl(bound, b"add", &[b"127.0.0.1", b"255.0.0.0"]).expect("pin (inuse): add");
+    conv::conv_close(conv::Proto::Ipifc, bound);
+
+    let next = conv::conv_alloc(conv::Proto::Ipifc).expect("pin (inuse): second clone");
+    assert_ne!(next, bound, "pin (inuse): a bound conv is not handed out again");
+    let e = ipifc::ctl(next, b"bind", &[b"loopback"]).expect_err("pin (inuse): the medium stays bound");
+    assert_eq!(e, "interface already bound");
+    conv::conv_close(conv::Proto::Ipifc, next);
+
+    // Reopening the bound conv's ctl (conv_open's revival) keeps it bound.
+    conv::conv_open(conv::Proto::Ipifc, bound).expect("pin (inuse): reopen ctl");
+    conv::conv_close(conv::Proto::Ipifc, bound);
+    let again = conv::conv_alloc(conv::Proto::Ipifc).expect("pin (inuse): clone after reopen");
+    assert_ne!(again, bound, "pin (inuse): a revived conv is still bound");
+    conv::conv_close(conv::Proto::Ipifc, again);
+
+    // The unbind ends ipifcinuse: the slot is the first free one again.
+    ipifc::ctl(bound, b"remove", &[b"127.0.0.1", b"255.0.0.0"]).expect("pin (inuse): remove");
+    ipifc::ctl(bound, b"unbind", &[]).expect("pin (inuse): unbind");
+    let reused = conv::conv_alloc(conv::Proto::Ipifc).expect("pin (inuse): clone after unbind");
+    assert_eq!(reused, bound, "pin (inuse): an unbound, closed conv is free");
+    conv::conv_close(conv::Proto::Ipifc, reused);
+}
+
 /// Two IPv4 logical interfaces on the same subnet
 /// share the net/bcast/defmask/255.255.255.255 self-cache entries (the
 /// adds collapse duplicates), so removing ONE address must keep the

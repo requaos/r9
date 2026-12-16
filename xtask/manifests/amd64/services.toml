@@ -17,6 +17,7 @@
 # build — the dedicated tools by their own ELF, the auth/net/fs/gui and
 # core suites by their multi-call binaries (the images' h-prefixed names
 # are aliases), and init/boot/paqfs/ramfs by their ports.
+# A tool no Rust binary ports is not staged at all (H20.4, xtask/src/multicall.rs).
 
 schema = 1
 arch = "amd64"
@@ -89,45 +90,10 @@ replaces = "amd64/bin/grep"
 mode = "0755"
 
 [[file]]
-path = "/amd64/bin/h6in4"
-source = "rust"
-from = "target/std/x86_64/nettools.elf"
-replaces = "amd64/bin/ip/6in4"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/has"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/as"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hasn12dsa"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/asn12dsa"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hasn12rsa"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/asn12rsa"
-mode = "0755"
-
-[[file]]
 path = "/amd64/bin/hat"
 source = "rust"
 from = "target/std/x86_64/nettools.elf"
 replaces = "amd64/bin/dial/at"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hauthsrv"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/authsrv"
 mode = "0755"
 
 [[file]]
@@ -159,13 +125,6 @@ replaces = "amd64/bin/cat"
 mode = "0755"
 
 [[file]]
-path = "/amd64/bin/hchangeuser"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/changeuser"
-mode = "0755"
-
-[[file]]
 path = "/amd64/bin/hcmp"
 source = "rust"
 from = "target/std/x86_64/coreutils.elf"
@@ -177,20 +136,6 @@ path = "/amd64/bin/hcomm"
 source = "rust"
 from = "target/std/x86_64/coreutils.elf"
 replaces = "amd64/bin/comm"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hconvkeys"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/convkeys"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hconvkeys2"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/convkeys2"
 mode = "0755"
 
 [[file]]
@@ -233,13 +178,6 @@ path = "/amd64/bin/hdc"
 source = "rust"
 from = "target/std/x86_64/coreutils.elf"
 replaces = "amd64/bin/dc"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hdebug"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/debug"
 mode = "0755"
 
 [[file]]
@@ -292,27 +230,6 @@ replaces = "amd64/bin/dial/drain"
 mode = "0755"
 
 [[file]]
-path = "/amd64/bin/hdsa2pub"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/dsa2pub"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hdsa2ssh"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/dsa2ssh"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hdsagen"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/dsagen"
-mode = "0755"
-
-[[file]]
 path = "/amd64/bin/hdu"
 source = "rust"
 from = "target/std/x86_64/coreutils.elf"
@@ -333,14 +250,24 @@ from = "target/std/x86_64/nettools.elf"
 replaces = "amd64/bin/dial/expect"
 mode = "0755"
 
+# Plan 06-01 (USER-05): r9's Rust factotum replaces Harvey's C binary.
+# exportfs(4) for local and in-channel use only (srv -e, srvfs, cpusrv's
+# /mnt/term): no network or auth role; network exports are the kernel's
+# 9P2000.aead responder.
 [[file]]
-path = "/amd64/bin/hexportfs"
+path = "/amd64/bin/exportfs"
 source = "rust"
-from = "target/std/x86_64/fstools.elf"
+from = "target/std/x86_64/exportfs.elf"
 replaces = "amd64/bin/exportfs"
 mode = "0755"
 
-# Plan 06-01 (USER-05): r9's Rust factotum replaces Harvey's C binary.
+[[file]]
+path = "/amd64/bin/hexportfs"
+source = "rust"
+from = "target/std/x86_64/exportfs.elf"
+replaces = "amd64/bin/exportfs"
+mode = "0755"
+
 [[file]]
 path = "/amd64/bin/hfactotum"
 source = "rust"
@@ -384,13 +311,6 @@ replaces = "amd64/bin/grep"
 mode = "0755"
 
 [[file]]
-path = "/amd64/bin/hguard.srv"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/guard.srv"
-mode = "0755"
-
-[[file]]
 path = "/amd64/bin/hhogports"
 source = "rust"
 from = "target/std/x86_64/nettools.elf"
@@ -416,13 +336,6 @@ path = "/amd64/bin/himagemap"
 source = "rust"
 from = "target/std/x86_64/nettools.elf"
 replaces = "amd64/bin/ip/httpd/imagemap"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/himap4d"
-source = "rust"
-from = "target/std/x86_64/upas-tools.elf"
-replaces = "amd64/bin/ip/imap4d"
 mode = "0755"
 
 [[file]]
@@ -468,13 +381,6 @@ replaces = "amd64/bin/join"
 mode = "0755"
 
 [[file]]
-path = "/amd64/bin/hkeyfs"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/keyfs"
-mode = "0755"
-
-[[file]]
 path = "/amd64/bin/hlinklocal"
 source = "rust"
 from = "target/std/x86_64/nettools.elf"
@@ -493,13 +399,6 @@ path = "/amd64/bin/hlisten1"
 source = "rust"
 from = "target/std/x86_64/nettools.elf"
 replaces = "amd64/bin/listen1"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hlogin"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/login"
 mode = "0755"
 
 [[file]]
@@ -559,13 +458,6 @@ replaces = "amd64/bin/mntgen"
 mode = "0755"
 
 [[file]]
-path = "/amd64/bin/hnetkey"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/netkey"
-mode = "0755"
-
-[[file]]
 path = "/amd64/bin/hnetlib_find"
 source = "rust"
 from = "target/std/x86_64/nettools.elf"
@@ -594,13 +486,6 @@ replaces = "amd64/bin/nm"
 mode = "0755"
 
 [[file]]
-path = "/amd64/bin/hnone"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/none"
-mode = "0755"
-
-[[file]]
 path = "/amd64/bin/hpass"
 source = "rust"
 from = "target/std/x86_64/nettools.elf"
@@ -608,66 +493,10 @@ replaces = "amd64/bin/dial/pass"
 mode = "0755"
 
 [[file]]
-path = "/amd64/bin/hpasswd"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/passwd"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hpemdecode"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/pemdecode"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hpemencode"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/pemencode"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hppp"
-source = "rust"
-from = "target/std/x86_64/nettools.elf"
-replaces = "amd64/bin/ip/ppp"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hpppoe"
-source = "rust"
-from = "target/std/x86_64/nettools.elf"
-replaces = "amd64/bin/ip/pppoe"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hpptp"
-source = "rust"
-from = "target/std/x86_64/nettools.elf"
-replaces = "amd64/bin/ip/pptp"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hpptpd"
-source = "rust"
-from = "target/std/x86_64/nettools.elf"
-replaces = "amd64/bin/ip/pptpd"
-mode = "0755"
-
-[[file]]
 path = "/amd64/bin/hpr"
 source = "rust"
 from = "target/std/x86_64/coreutils.elf"
 replaces = "amd64/bin/pr"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hprintnetkey"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/printnetkey"
 mode = "0755"
 
 [[file]]
@@ -692,13 +521,6 @@ replaces = "amd64/bin/ramfs"
 mode = "0755"
 
 [[file]]
-path = "/amd64/bin/hrarpd"
-source = "rust"
-from = "target/std/x86_64/nettools.elf"
-replaces = "amd64/bin/ip/rarpd"
-mode = "0755"
-
-[[file]]
 path = "/amd64/bin/hrc"
 source = "rust"
 from = "target/std/x86_64/rc.elf"
@@ -713,73 +535,10 @@ replaces = "amd64/bin/read"
 mode = "0755"
 
 [[file]]
-path = "/amd64/bin/hreadnvram"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/readnvram"
-mode = "0755"
-
-[[file]]
 path = "/amd64/bin/hrexexec"
 source = "rust"
 from = "target/std/x86_64/nettools.elf"
 replaces = "amd64/bin/ip/rexexec"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hrip"
-source = "rust"
-from = "target/std/x86_64/nettools.elf"
-replaces = "amd64/bin/ip/rip"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hrlogind"
-source = "rust"
-from = "target/std/x86_64/nettools.elf"
-replaces = "amd64/bin/ip/rlogind"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hrsa2csr"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/rsa2csr"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hrsa2pub"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/rsa2pub"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hrsa2ssh"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/rsa2ssh"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hrsa2x509"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/rsa2x509"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hrsafill"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/rsafill"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hrsagen"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/rsagen"
 mode = "0755"
 
 [[file]]
@@ -822,13 +581,6 @@ path = "/amd64/bin/hsleep"
 source = "rust"
 from = "target/std/x86_64/coreutils.elf"
 replaces = "amd64/bin/sleep"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hsnoopy"
-source = "rust"
-from = "target/std/x86_64/nettools.elf"
-replaces = "amd64/bin/snoopy"
 mode = "0755"
 
 [[file]]
@@ -881,13 +633,6 @@ replaces = "amd64/bin/ip/telnet"
 mode = "0755"
 
 [[file]]
-path = "/amd64/bin/htelnetd"
-source = "rust"
-from = "target/std/x86_64/nettools.elf"
-replaces = "amd64/bin/ip/telnetd"
-mode = "0755"
-
-[[file]]
 path = "/amd64/bin/htest"
 source = "rust"
 from = "target/std/x86_64/coreutils.elf"
@@ -916,13 +661,6 @@ replaces = "amd64/bin/tr"
 mode = "0755"
 
 [[file]]
-path = "/amd64/bin/htraceroute"
-source = "rust"
-from = "target/std/x86_64/nettools.elf"
-replaces = "amd64/bin/ip/traceroute"
-mode = "0755"
-
-[[file]]
 path = "/amd64/bin/huniq"
 source = "rust"
 from = "target/std/x86_64/coreutils.elf"
@@ -934,13 +672,6 @@ path = "/amd64/bin/hunits"
 source = "rust"
 from = "target/std/x86_64/coreutils.elf"
 replaces = "amd64/bin/units"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hwarning"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/warning"
 mode = "0755"
 
 [[file]]
@@ -976,13 +707,6 @@ path = "/amd64/bin/hwol"
 source = "rust"
 from = "target/std/x86_64/nettools.elf"
 replaces = "amd64/bin/ip/wol"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/hwrkey"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/wrkey"
 mode = "0755"
 
 [[file]]
@@ -1078,15 +802,6 @@ mode = "0755"
 path = "/bin"
 
 [[dir]]
-path = "/bin/service"
-
-[[file]]
-path = "/bin/service/tcp17010"
-source = "workspace"
-from = "xtask/fixtures/root/build/x86_64/root-tree/bin/service/tcp17010"
-mode = "0755"
-
-[[dir]]
 path = "/boot"
 
 [[file]]
@@ -1120,13 +835,6 @@ path = "/boot/tcp9901"
 source = "rust"
 from = "target/std/x86_64/echo.elf"
 replaces = "amd64/bin/echo"
-mode = "0755"
-
-[[file]]
-path = "/boot/tcp9902"
-source = "rust"
-from = "target/std/x86_64/auxtools.elf"
-replaces = "amd64/bin/auth/authsrv"
 mode = "0755"
 
 [[dir]]

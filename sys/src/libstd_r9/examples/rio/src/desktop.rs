@@ -26,9 +26,10 @@ use r9_draw::color::{Color, RGBA32};
 use r9_draw::damage::{CompositeSupport, DamageReader};
 use r9_draw::display::{Display, DrawTransport, FsDrawTransport};
 use r9_draw::fontfile::{FontAssetSource, StdFontSource};
-use r9_draw::geom::{Point, Rectangle, ZP};
+use r9_draw::geom::{Point, Rectangle};
 use r9_draw::input::{
-    BUTTON_1, BUTTON_2, BUTTON_3, Keyboardctl, MouseEvent, PointerSample, PointerSource, ResetCause,
+    BUTTON_1, BUTTON_2, BUTTON_3, Keyboardctl, MOUSEX_PATH, MouseEvent, Mousectl, PointerSample,
+    PointerSource, ResetCause,
 };
 
 use crate::config::{
@@ -49,7 +50,7 @@ use crate::shell_edit::{EDIT_MENU, EditItem, ShellAction, ShellEditor, ShellText
 use crate::shellfont::{CellMetrics, FontDiagnostic, ShellFont};
 use crate::theme::{CLASSIC_BORDER_WIDTH, Theme};
 use crate::wallpaper::{self, AssetSource, FsAssets, PreparedWallpaper, WallpaperCache};
-use crate::windev::{WinDevNotice, WinDevRegistry, WinDevShared, serve_windows};
+use crate::windev::{WinCursor, WinDevNotice, WinDevRegistry, WinDevShared, serve_windows};
 use crate::window::{MIN_WIN_H, MIN_WIN_W, WinId, WindowManager};
 
 const SMALL_CHAR_W: i32 = 6;
@@ -248,6 +249,8 @@ pub struct TermWindow {
     /// True while a client has this window's `/dev/mouse` open; only then does it get pointer input.
     pub mouse_open: bool,
     pub shell: ShellEditor,
+    /// What `/dev/cursor` set: drawn while the pointer is over this window (Harvey's `wsetcursor`).
+    pub cursor: Option<WinCursor>,
 }
 
 impl ShellText for TermWindow {
@@ -302,6 +305,18 @@ impl TermWindow {
         }
         self.editor.set(last, cursor.saturating_sub(consumed));
         sent
+    }
+
+    /// Harvey's `wcontents`: every line of the transcript, then the prompt and input.
+    pub fn contents(&self) -> String {
+        let mut text = String::new();
+        for line in self.transcript.lines() {
+            text.push_str(line);
+            text.push('\n');
+        }
+        text.push_str(&self.transcript.partial);
+        text.push_str(self.editor.text());
+        text
     }
 
     /// Wrapped transcript plus the active prompt/input line under `layout`.
@@ -1311,6 +1326,29 @@ pub fn pointer_image(theme: &Theme) -> Image {
     Image { width: CURSOR_W as u32, height: CURSOR_H as u32, pixels }
 }
 
+/// A `/dev/cursor` cursor as an image: `set` black, `clr` white, the rest clear.
+pub fn cursor_image(cursor: &WinCursor) -> Image {
+    let black = Px { r: 0, g: 0, b: 0, a: 255 };
+    let white = Px { r: 255, g: 255, b: 255, a: 255 };
+    let pixels = (0..16)
+        .flat_map(|y| (0..16).map(move |x| (x, y)))
+        .map(|(x, y)| match cursor.pixel(x, y) {
+            Some(true) => black,
+            Some(false) => white,
+            None => Px::TRANSPARENT,
+        })
+        .collect();
+    Image { width: 16, height: 16, pixels }
+}
+
+/// The cursor of the window under the pointer and where its image goes, if it set one.
+pub fn window_cursor(desk: &WindowedDesktop, at: Point) -> Option<(Point, Image)> {
+    let id = desk.wm.hit_test(at)?;
+    let cursor = desk.terms.get(&id)?.cursor?;
+    let origin = Point::new(at.x + cursor.offset.0, at.y + cursor.offset.1);
+    Some((origin, cursor_image(&cursor)))
+}
+
 type Painter<'a> = Box<dyn FnMut(&mut Canvas<'_>) + 'a>;
 
 /// Terminal background, scroll chrome, selection, text and caret as one body.
@@ -1946,7 +1984,8 @@ pub struct Presenter {
     damage: Vec<Rectangle>,
     full: bool,
     snapshot: Option<SceneSnapshot>,
-    cursor: Option<Point>,
+    /// Where the pointer was drawn, and what.
+    cursor: Option<(Point, Image)>,
     counters: PerfCounters,
 }
 
@@ -2020,7 +2059,14 @@ impl Presenter {
         };
         self.damage.clear();
         self.full = false;
-        let moved = self.cursor != Some(at);
+        let (origin, pointer) = match window_cursor(desk, at) {
+            Some(found) => found,
+            None => (at, renderer.pointer(&desk.style.theme).clone()),
+        };
+        let moved = self
+            .cursor
+            .as_ref()
+            .is_none_or(|(old, image)| *old != origin || image.pixels != pointer.pixels);
         if rects.is_empty() && !moved {
             self.snapshot = Some(snap);
             return Ok(());
@@ -2033,8 +2079,8 @@ impl Presenter {
             surface.show(r)?;
         }
         if moved {
-            if let Some(old) = self.cursor {
-                let old = cursor_rect(old, screen);
+            if let Some((old, image)) = &self.cursor {
+                let old = cursor_rect(*old, image, screen);
                 if !old.is_empty() && !rects.iter().any(|r| r.intersect(old) == Some(old)) {
                     surface.show(old)?;
                 }
@@ -2043,10 +2089,22 @@ impl Presenter {
                 self.counters.cursor_moves += 1;
             }
         }
-        surface.pointer(at, renderer.pointer(&desk.style.theme))?;
-        self.cursor = Some(at);
+        surface.pointer(origin, &pointer)?;
+        self.cursor = Some((origin, pointer));
         self.snapshot = Some(snap);
         surface.flush()
+    }
+
+    /// `/dev/screen`: the composed frame (rio's scene, without the pointer) as an
+    /// uncompressed image(6) file in `x8r8g8b8`, Harvey's `Qscreen` layout.
+    pub fn screen_image(&self) -> Vec<u8> {
+        let (w, h) = (self.base.width, self.base.height);
+        let mut out = format!("{:>11} {:>11} {:>11} {:>11} {:>11} ", "x8r8g8b8", 0, 0, w, h).into_bytes();
+        out.reserve(self.base.pixels.len() * 4);
+        for p in &self.base.pixels {
+            out.extend_from_slice(&[p.b, p.g, p.r, 0xff]);
+        }
+        out
     }
 
     fn upload(&mut self, surface: &mut dyn Surface, which: bool, rect: Rectangle, blend: bool) -> io::Result<()> {
@@ -2248,20 +2306,51 @@ pub fn apply_activation<S: AssetSource>(
     diagnostics
 }
 
+/// Harvey wind.c's `w->notefd`: the window shell's `<proc>/<pid>/notepg`, opened
+/// when the shell starts so the note group stays reachable after the shell exits.
+/// A kernel without notepg leaves it unopened and hangup does nothing.
+pub struct NoteGroup(Option<File>);
+
+impl NoteGroup {
+    pub fn open(proc_root: &std::path::Path, pid: u32) -> Self {
+        let path = proc_root.join(pid.to_string()).join("notepg");
+        Self(OpenOptions::new().write(true).open(path).ok())
+    }
+
+    /// Post `hangup` to the group once, as wind.c's `Deleted` arm does.
+    pub fn hangup(&mut self) {
+        if let Some(mut fd) = self.0.take() {
+            let _ = Write::write_all(&mut fd, b"hangup");
+        }
+    }
+}
+
 struct LiveWindow {
     stdin: Option<ChildStdin>,
     pid: u32,
+    notepg: NoteGroup,
     exited: Arc<AtomicBool>,
     output: OutputPipe,
     shared: Arc<WinDevShared>,
     draw_img: Option<r9_draw::Image>,
     published_rect: Rectangle,
+    /// The [`text_stamp`] `/dev/text` was last filled at.
+    text_stamp: u64,
+}
+
+/// What `/dev/text` changes with: the lines ever pushed, the prompt, the input.
+fn text_stamp(term: &TermWindow) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    (term.transcript.pushed, &term.transcript.partial, term.editor.text()).hash(&mut h);
+    h.finish()
 }
 
 impl LiveWindow {
     /// Harvey's `wclosewin`: the window is deleted for clients that outlive it and
     /// rio's descriptors for it close now; `kill` also ends a shell still running.
     fn teardown(mut self, display: &Display<FsDrawTransport>, devs: &WinDevRegistry, kill: bool) {
+        self.notepg.hangup();
         devs.delete(self.shared.win_id());
         self.stdin = None;
         self.output.hangup();
@@ -2338,6 +2427,8 @@ enum InputEvent {
     ConfigPointer(PointerReading),
     #[cfg(target_os = "r9")]
     WinNotice(WinDevNotice),
+    /// A `/dev/screen` open wants the composed frame.
+    Screen(mpsc::Sender<Vec<u8>>),
     Failed(String),
 }
 
@@ -2398,6 +2489,8 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
     let clock = Instant::now();
     let display = Display::<FsDrawTransport>::connect_root()?;
     let screen = display.screen_rect();
+    // #i/mousex has one opener: take it before any client starts (acme once won it).
+    let mousex = File::open(MOUSEX_PATH);
     // Startup may decode before the loop exists.
     let (mut watcher, prepared) = ConfigWatcher::start(
         &StdFs,
@@ -2448,7 +2541,7 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
     })?;
     let mouse_tx = tx.clone();
     std::thread::Builder::new().name("rio-mouse".into()).spawn(move || {
-        if let Err(error) = mouse_loop(&mouse_tx, clock) {
+        if let Err(error) = mouse_loop(mousex, &mouse_tx, clock) {
             let _ = mouse_tx.send(InputEvent::Failed(format!("mouse input: {error}")));
         }
     })?;
@@ -2548,6 +2641,12 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
                                 }
                                 false
                             }
+                            WinDevNotice::Cursor { win_id, cursor } => {
+                                if let Some(term) = desktop.terms.get_mut(&win_id) {
+                                    term.cursor = cursor;
+                                }
+                                false
+                            }
                             WinDevNotice::Wctl { win_id, command } => {
                                 let Ok(verbs) = parse_wctl(&command) else { return false };
                                 let mut dirty = false;
@@ -2590,6 +2689,9 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
                             }
                         }
                     })();
+                }
+                InputEvent::Screen(reply) => {
+                    let _ = reply.send(presenter.screen_image());
                 }
                 InputEvent::Failed(error) => return Err(io::Error::other(error)),
             }
@@ -2646,7 +2748,8 @@ impl Native {
         desktop: &WindowedDesktop,
         at: Point,
     ) -> io::Result<()> {
-        let mut target = DrawTarget { dev: device, display: &mut self.display, windows: &self.windows };
+        let gui = self.windows.iter().filter_map(|(&id, l)| Some((id, l.draw_img.as_ref()?))).collect();
+        let mut target = DrawTarget::new(device, &mut self.display, gui);
         presenter.present(&mut target, renderer, desktop, at)
     }
 
@@ -2662,7 +2765,16 @@ impl Native {
                 live.draw_img = Some(new_img);
                 live.published_rect = publish;
             }
+            live.shared.set_screen_rect(win.rect);
             live.shared.set_window_state(publish, focused == Some(id), win.hidden);
+        }
+        for (id, live) in self.windows.iter_mut() {
+            let Some(term) = desktop.terms.get(id) else { continue };
+            let stamp = text_stamp(term);
+            if stamp != live.text_stamp {
+                live.shared.set_text(term.contents());
+                live.text_stamp = stamp;
+            }
         }
     }
 
@@ -2748,6 +2860,9 @@ impl Native {
             Arc::clone(&desktop.snarf),
         ));
         shared.set_scroll_source(desktop.scroll_file.clone());
+        if let Ok(dir) = std::env::current_dir() {
+            shared.set_dir(dir.display().to_string());
+        }
 
         let (reader, waker) = match io::pipe() {
             Ok(pair) => pair,
@@ -2767,7 +2882,7 @@ impl Native {
             Some(path) => {
                 let exe = std::env::current_exe().unwrap_or_else(|_| "/arm64/bin/rio".into());
                 let mut c = Command::new(exe);
-                c.arg("--win-shell").arg(path);
+                c.arg("--win-shell").arg(path).env("wsys", path);
                 c
             }
             None => {
@@ -2808,11 +2923,13 @@ impl Native {
         let live = LiveWindow {
             stdin,
             pid: child.id(),
+            notepg: NoteGroup::open(std::path::Path::new("/proc"), child.id()),
             exited: Arc::clone(&exited),
             output,
             shared,
             draw_img,
             published_rect: inner,
+            text_stamp: 0,
         };
         let exit_tx = self.tx.clone();
         let waiter = std::thread::Builder::new().name(format!("rio-wait-{win_id}")).spawn(move || {
@@ -2830,7 +2947,7 @@ impl Native {
 }
 
 /// Server-side images backing the [`Surface`] on `/dev/draw`.
-struct DeviceSurface {
+pub struct DeviceSurface {
     retained: r9_draw::Image,
     layer: r9_draw::Image,
     cursor: Option<(Image, r9_draw::Image, r9_draw::Image)>,
@@ -2838,7 +2955,7 @@ struct DeviceSurface {
 }
 
 impl DeviceSurface {
-    fn new(display: &mut Display<FsDrawTransport>, screen: Rectangle) -> io::Result<Self> {
+    pub fn new<T: DrawTransport>(display: &mut Display<T>, screen: Rectangle) -> io::Result<Self> {
         Ok(Self {
             retained: display.alloc_image(screen, RGBA32, false, Color::BLACK)?,
             layer: display.alloc_image(screen, RGBA32, false, Color::TRANSPARENT)?,
@@ -2847,7 +2964,7 @@ impl DeviceSurface {
         })
     }
 
-    fn resize(&mut self, display: &mut Display<FsDrawTransport>, screen: Rectangle) -> io::Result<()> {
+    pub fn resize<T: DrawTransport>(&mut self, display: &mut Display<T>, screen: Rectangle) -> io::Result<()> {
         self.retained = display.alloc_image(screen, RGBA32, false, Color::BLACK)?;
         self.layer = display.alloc_image(screen, RGBA32, false, Color::TRANSPARENT)?;
         Ok(())
@@ -2855,35 +2972,57 @@ impl DeviceSurface {
 }
 
 /// The device [`Surface`] for one frame.
-struct DrawTarget<'a> {
+pub struct DrawTarget<'a, T: DrawTransport + 'static> {
     dev: &'a mut DeviceSurface,
-    display: &'a mut Display<FsDrawTransport>,
-    windows: &'a BTreeMap<WinId, LiveWindow>,
+    display: &'a mut Display<T>,
+    gui: BTreeMap<WinId, &'a r9_draw::Image>,
 }
 
-/// `rect` of `image` as straight R,G,B,A bytes for `load_rgba`, clipped to the image.
-fn wire_rgba(image: &Image, rect: Rectangle) -> Option<(Rectangle, Vec<u8>)> {
+impl<'a, T: DrawTransport + 'static> DrawTarget<'a, T> {
+    /// `gui` maps each window with a live named image to that image.
+    pub fn new(dev: &'a mut DeviceSurface, display: &'a mut Display<T>, gui: BTreeMap<WinId, &'a r9_draw::Image>) -> Self {
+        Self { dev, display, gui }
+    }
+}
+
+/// libmemdraw `MUL` (draw.c:21): `a·b/255` rounded.
+const fn mul(a: u8, b: u8) -> u8 {
+    let t = a as u32 * b as u32 + 128;
+    ((t + (t >> 8)) >> 8) as u8
+}
+
+/// The one straight → premultiplied conversion between rio's rasters and
+/// devdraw memory, which is premultiplied as in Plan 9 (libdraw `setalpha`).
+pub const fn premultiply(p: Px) -> [u8; 4] {
+    if p.a == 0xFF {
+        return [p.r, p.g, p.b, p.a];
+    }
+    [mul(p.r, p.a), mul(p.g, p.a), mul(p.b, p.a), p.a]
+}
+
+/// `rect` of `image` as premultiplied R,G,B,A bytes for `load_rgba`, clipped to the image.
+fn premultiplied_wire(image: &Image, rect: Rectangle) -> Option<(Rectangle, Vec<u8>)> {
     let r = rect.intersect(bounds(image))?;
     let iw = image.width as usize;
     let mut wire = Vec::with_capacity(area(r) as usize * 4);
     for y in r.min.y as usize..r.max.y as usize {
-        for p in &image.pixels[y * iw + r.min.x as usize..y * iw + r.max.x as usize] {
-            wire.extend_from_slice(&[p.r, p.g, p.b, p.a]);
+        for &p in &image.pixels[y * iw + r.min.x as usize..y * iw + r.max.x as usize] {
+            wire.extend_from_slice(&premultiply(p));
         }
     }
     Some((r, wire))
 }
 
-impl Surface for DrawTarget<'_> {
+impl<T: DrawTransport + 'static> Surface for DrawTarget<'_, T> {
     fn has_gui(&self, win: WinId) -> bool {
-        self.windows.get(&win).is_some_and(|l| l.draw_img.is_some())
+        self.gui.contains_key(&win)
     }
 
     fn upload(&mut self, src: &Image, rect: Rectangle, blend: bool) -> io::Result<()> {
-        let Some((r, wire)) = wire_rgba(src, rect) else { return Ok(()) };
+        let Some((r, wire)) = premultiplied_wire(src, rect) else { return Ok(()) };
         let DeviceSurface { retained, layer, .. } = &mut *self.dev;
         if blend {
-            // Straight-alpha layer, then SoverD onto the retained frame.
+            // Premultiplied layer, then SoverD onto the retained frame.
             layer.load_rgba(r, &wire)?;
             retained.draw(r, layer, None, r.min)
         } else {
@@ -2892,7 +3031,7 @@ impl Surface for DrawTarget<'_> {
     }
 
     fn gui(&mut self, win: WinId, rect: Rectangle, opacity: u8) -> io::Result<()> {
-        let Some(img) = self.windows.get(&win).and_then(|l| l.draw_img.as_ref()) else { return Ok(()) };
+        let Some(&img) = self.gui.get(&win) else { return Ok(()) };
         let Some(r) = rect.intersect(img.rect()) else { return Ok(()) };
         let DeviceSurface { retained, masks, .. } = &mut *self.dev;
         if opacity >= 100 {
@@ -2920,25 +3059,25 @@ impl Surface for DrawTarget<'_> {
             self.dev.cursor = Some((image.clone(), img, mask));
         }
         let Some((_, img, mask)) = &self.dev.cursor else { return Ok(()) };
-        let r = cursor_rect(at, self.display.screen_rect());
+        let r = cursor_rect(at, image, self.display.screen_rect());
         if r.is_empty() {
             return Ok(());
         }
-        self.display.draw_screen(r, img, Some(mask), ZP)
+        self.display.draw_screen(r, img, Some(mask), Point::new(r.min.x - at.x, r.min.y - at.y))
     }
 
     fn flush(&mut self) -> io::Result<()> {
         self.display.flush()
     }
 }
-fn alloc_cursor_images(
-    display: &mut Display<FsDrawTransport>,
+fn alloc_cursor_images<T: DrawTransport>(
+    display: &mut Display<T>,
     pointer: &Image,
 ) -> io::Result<(r9_draw::Image, r9_draw::Image)> {
     let rect = Rectangle::from_coords(0, 0, pointer.width as i32, pointer.height as i32);
     let mut img = display.alloc_image(rect, RGBA32, false, Color::TRANSPARENT)?;
     let mut mask = display.alloc_image(rect, RGBA32, false, Color::TRANSPARENT)?;
-    let img_wire: Vec<u8> = pointer.pixels.iter().flat_map(|p| [p.r, p.g, p.b, p.a]).collect();
+    let img_wire: Vec<u8> = pointer.pixels.iter().flat_map(|&p| premultiply(p)).collect();
     let mask_wire: Vec<u8> =
         pointer.pixels.iter().flat_map(|p| if p.a == 0 { [0; 4] } else { [255; 4] }).collect();
     img.load_rgba(rect, &img_wire)?;
@@ -2966,6 +3105,27 @@ impl Write for SharedFile {
     }
 }
 
+/// Harvey's `filsysinit` user: `/dev/user`, or a stand-in when it cannot be read.
+pub fn srv_user(read: impl FnOnce() -> io::Result<Vec<u8>>) -> String {
+    let user = read().map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string()).unwrap_or_default();
+    if user.is_empty() || user.contains('/') { "none".into() } else { user }
+}
+
+/// Harvey's `srvpipe`: `rio.<user>.<pid>` under `/srv`, which `$wsys` names.
+pub fn srv_name(user: &str, pid: u32) -> String {
+    format!("rio.{user}.{pid}")
+}
+
+/// `/dev/screen`'s reader asks the main loop, which owns the frame, for a copy.
+fn screen_source(tx: mpsc::Sender<InputEvent>) -> crate::windev::ScreenSource {
+    let tx = Mutex::new(tx);
+    Arc::new(move || {
+        let (reply, answer) = mpsc::channel();
+        tx.lock().unwrap_or_else(|e| e.into_inner()).send(InputEvent::Screen(reply)).ok()?;
+        answer.recv_timeout(Duration::from_secs(5)).ok()
+    })
+}
+
 /// Harvey's single window-system service: one pipe and one `/srv` posting serve
 /// every window, each attached by its id, so a window costs no descriptor here.
 #[cfg(target_os = "r9")]
@@ -2975,8 +3135,10 @@ fn spawn_window_server(devs: WinDevRegistry, tx: mpsc::Sender<InputEvent>) -> Op
 
     let (server_end, client_end) = io::pipe().ok()?;
     let srv = SharedFile(Arc::new(File::from(OwnedFd::from(server_end))));
-    let srv_name = format!("rio.{}", std::process::id());
+    let user = srv_user(|| std::fs::read("/dev/user"));
+    let srv_name = srv_name(&user, std::process::id());
     let posting = post_service(&srv_name, client_end.as_fd()).ok()?;
+    devs.set_screen_source(screen_source(tx.clone()));
     drop(client_end);
     std::thread::Builder::new()
         .name("rio-dev".into())
@@ -2992,6 +3154,7 @@ fn spawn_window_server(devs: WinDevRegistry, tx: mpsc::Sender<InputEvent>) -> Op
 #[cfg(not(target_os = "r9"))]
 fn spawn_window_server(_devs: WinDevRegistry, _tx: mpsc::Sender<InputEvent>) -> Option<(File, String)> {
     let _ = serve_windows::<io::Empty, io::Sink, fn(WinDevNotice)>;
+    let _ = screen_source;
     None
 }
 
@@ -3006,8 +3169,12 @@ fn keyboard_loop(tx: &mpsc::Sender<InputEvent>) -> io::Result<()> {
 }
 
 /// Stamp each sample with its monotonic arrival time; the legacy `msec` is never used for timing.
-fn mouse_loop(tx: &mpsc::Sender<InputEvent>, clock: Instant) -> io::Result<()> {
-    let mut source = PointerSource::open()?;
+fn mouse_loop(
+    mousex: io::Result<File>,
+    tx: &mpsc::Sender<InputEvent>,
+    clock: Instant,
+) -> io::Result<()> {
+    let mut source = PointerSource::from_open(mousex, Mousectl::open)?;
     loop {
         let sample = source.read()?;
         if tx.send(InputEvent::Pointer { sample, at: elapsed_ms(clock) }).is_err() {
@@ -3016,11 +3183,11 @@ fn mouse_loop(tx: &mpsc::Sender<InputEvent>, clock: Instant) -> io::Result<()> {
     }
 }
 
-fn cursor_rect(pt: Point, screen: Rectangle) -> Rectangle {
+fn cursor_rect(pt: Point, image: &Image, screen: Rectangle) -> Rectangle {
     let x0 = pt.x.clamp(screen.min.x, screen.max.x);
     let y0 = pt.y.clamp(screen.min.y, screen.max.y);
-    let x1 = (pt.x + CURSOR_W).clamp(screen.min.x, screen.max.x);
-    let y1 = (pt.y + CURSOR_H).clamp(screen.min.y, screen.max.y);
+    let x1 = (pt.x + image.width as i32).clamp(screen.min.x, screen.max.x);
+    let y1 = (pt.y + image.height as i32).clamp(screen.min.y, screen.max.y);
     Rectangle::from_coords(x0, y0, x1, y1)
 }
 

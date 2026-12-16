@@ -152,7 +152,8 @@ PROFILE_LIST=(q35 q35lowmcfg q35net q35exec q35churn q35shell q35churnshell q35c
 # boot-r9-stress-x64) are NOT in it: they need the owner's tap venue and
 # run as their own steps.  boot-r9-smp-stress-x64 is a different gate
 # (the -smp 2 CPU stress, 05-21) and stays in the full tier.
-FULL_APPS=(drawterm-gate-x64 boot-r9-x64 boot-r9-smoke-x64 boot-r9-tier1-x64
+# drawterm-gate-x64 left the full tier with the mesh-only rescope (2026-12-16).
+FULL_APPS=(boot-r9-x64 boot-r9-smoke-x64 boot-r9-tier1-x64
 	boot-r9-net-smoke-x64 boot-r9-services-x64 boot-r9-churn-x64 boot-r9-auth-x64
 	boot-r9-smp-stress-x64 boot-r9-mem-pressure-x64)
 # The moved apps' ACTUAL R9_GATE_OUT directories (app:dir).  The flake
@@ -162,7 +163,6 @@ FULL_APPS=(drawterm-gate-x64 boot-r9-x64 boot-r9-smoke-x64 boot-r9-tier1-x64
 # rows (01-34).  xtask's FULL_APP_OUT_DIRS_X86_64 mirrors this list, and
 # its gate:: test fails if the two drift.
 FULL_APP_OUT_DIRS=(
-	drawterm-gate-x64:drawterm-gate-x64
 	boot-r9-x64:boot-r9-x64
 	boot-r9-smoke-x64:smoke-r9-x64
 	boot-r9-tier1-x64:tier1-r9-x64

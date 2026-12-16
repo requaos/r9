@@ -1,0 +1,23 @@
+tier1-r9-x64: stage ok — banner
+paqfs...tier1-r9-x64: stage ok — paqfs
+version...tier1-r9-x64: stage ok — version
+tier1-r9-x64: stage ok — float-canary
+tier1-r9-x64: stage ok — coreutils-sort
+tier1-r9-x64: stage ok — digest-sum
+tier1-r9-x64: stage ok — stackclass-du
+nm: /lib/tier1/nm-input.6: not an ELF or Plan 9 a.out
+T1-FAIL nm
+tier1-r9-x64: stage ok — ipconfig
+tier1-r9-x64: stage ok — factotum
+fpprobe: BAD fork-child seed=7 round=0 xmm0.byte0 want=e9 got=00 nbad=64
+fpprobe: BAD syscall seed=1 round=0 xmm0.byte0 want=e9 got=00 nbad=16
+fpprobe: BAD errstr seed=1 round=4 xmm0.byte0 want=e9 got=00 nbad=16
+fpprobe: BAD syscall seed=2 round=0 xmm0.byte0 want=e9 got=00 nbad=16
+fpprobe: BAD errstr seed=2 round=4 xmm0.byte0 want=e9 got=00 nbad=16
+note: pid 126 refused: note: bad note stack (stack spoofing refused)
+process 126 exited: "note: bad note stack (stack spoofing refused)"
+T1-FAIL fpprobe
+tier1-r9-x64: stage ok — sweep-done
+% tier1-r9-x64: stage ok — prompt
+tier1-r9-x64: post-pass FAILED — missing T1-OK nm
+error: tier-1 r9-x64 gate FAILED (the driver named the stage on stderr; capture: /home/user/r9/target/gates/tier1-r9-x64/tier1-r9.log)

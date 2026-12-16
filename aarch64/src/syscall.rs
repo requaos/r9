@@ -20,8 +20,8 @@ use port::namec::{self, NamecMode, PATHMAX};
 use port::pgrp::{MAFTER, MBEFORE, MMASK, MORDER};
 use port::println;
 use port::rfork::{
-    RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOLEGACY, RFNOTEG, RFNOWAIT,
-    RFPROC, RFREND, RFSTACK,
+    RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOLEGACY, RFNOMNT, RFNOTEG,
+    RFNOWAIT, RFPROC, RFREND, RFSTACK,
 };
 
 use crate::exec;
@@ -77,7 +77,8 @@ const NSEC: u64 = 53;
 /// The rfork flags this kernel implements.  Any other bit is rejected
 /// with "rfork: unsupported flags".  `RFSTACK` rides
 /// with `RFPROC | RFMEM` and reads a second argument.  `RFNOLEGACY`
-/// is the bit-18 containment flag (D-10).
+/// is the bit-18 containment flag (D-10).  `RFNOMNT` is the donor's
+/// `noattach` on the resulting name space group.
 pub(crate) const RFORK_SUPPORTED: u64 = RFPROC
     | RFMEM
     | RFFDG
@@ -89,6 +90,7 @@ pub(crate) const RFORK_SUPPORTED: u64 = RFPROC
     | RFENVG
     | RFCENVG
     | RFCFDG
+    | RFNOMNT
     | RFNOLEGACY
     | RFSTACK;
 
@@ -923,6 +925,13 @@ fn sys_mount(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     if afd != -1 {
         return err(proc, "mount: auth fd unsupported this era (D-02)");
     }
+    let noattach = {
+        let node = LockNode::new();
+        proc.pgrp.lock(&node).noattach()
+    };
+    if noattach {
+        return err(proc, port::namec::ENOATTACH);
+    }
     let old = match copy_user_str(proc, old_va, PATHMAX) {
         Ok(s) => s,
         Err(msg) => return err(proc, msg),
@@ -937,11 +946,15 @@ fn sys_mount(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     let Some(mut chan) = proc.fd_take(fd) else {
         return err(proc, "mount: bad fd");
     };
-    let legacy_wire = chan.untrusted_wire;
-    if proc.no_legacy && legacy_wire {
-        proc.fd_store(fd, chan);
-        return err(proc, "mount: permission denied: RFNOLEGACY");
-    }
+    let source = chan.path.clone();
+    // `sealed` is true only for a mount that completed 9P2000.aead (MAEAD, not yet in tree).
+    let legacy_wire = match port::legacy_9p::mount_gate(&chan, proc.no_legacy, false) {
+        Ok(legacy) => legacy,
+        Err(msg) => {
+            proc.fd_store(fd, chan);
+            return err(proc, msg);
+        }
+    };
     // 20-15 (x86_64 19-08): a DEVSSL data chan is a mountable 9P
     // connection too (cpu -R mounts the client's exportfs over the
     // encrypted session — the ssl fd fversion'd into a session first;
@@ -983,9 +996,15 @@ fn sys_mount(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         return err(proc, "mount: no namespace (pre-exec)");
     };
     let pg = proc.pgrp.clone();
+    let root = (mnt_chan.devno, mnt_chan.qid.path);
     let res = finish_bind_or_mount(&pg, slash, dot, mnt_chan, &old, flag, true);
     match res {
-        Ok(()) => 0,
+        Ok(()) => {
+            // What #p/N/ns names this mount by: the service file and the spec.
+            let node = LockNode::new();
+            pg.lock(&node).label_mount(root.0, root.1, &source, &aname);
+            0
+        }
         Err(msg) => err(proc, msg),
     }
 }
@@ -1675,7 +1694,8 @@ fn sys_pipe(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
 /// count bumps — the Arc is shared, never the bytes); newfd == -1
 /// installs at the lowest free slot; an occupied newfd is EVICTED and
 /// close-dispatched AFTER the install ("close after dup'ing, so
-/// date > #d/1 works").  Returns newfd.
+/// date > #d/1 works").  A newfd past the table's capacity plus one
+/// DELTAFD step is refused with Harvey's Ebadfd (growfd).  Returns newfd.
 fn dup_fd(proc: &mut Proc, old: u64, new: i32) -> Result<u64, &'static str> {
     let Some(c) = proc.fd_ref_clone(old) else {
         return Err("dup: bad old fd");
@@ -1685,7 +1705,7 @@ fn dup_fd(proc: &mut Proc, old: u64, new: i32) -> Result<u64, &'static str> {
     }
     if new < 0 {
         port::namec::close_chan(&c);
-        return Err("dup: bad new fd");
+        return Err("fd out of range or not open");
     }
     match proc.fd_install_at(new as u64, c) {
         Some(evicted) => {
@@ -1694,7 +1714,7 @@ fn dup_fd(proc: &mut Proc, old: u64, new: i32) -> Result<u64, &'static str> {
             }
             Ok(new as u64)
         }
-        None => Err("dup: bad new fd"),
+        None => Err("fd out of range or not open"),
     }
 }
 
@@ -1915,6 +1935,12 @@ fn sys_rfork(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         // rfork_self(RFNOLEGACY): the CALLER takes the containment bit
         // (factotum's daemon child, D-10).
         if flag & RFNOLEGACY != 0 {
+            if flag & RFCFDG == 0 {
+                let node = LockNode::new();
+                if proc.fd_group.lock(&node).any_untrusted() {
+                    return err(proc, "rfork: legacy channel");
+                }
+            }
             proc.no_legacy = true;
         }
         if flag & (RFFDG | RFCFDG) != 0 {
@@ -1924,6 +1950,11 @@ fn sys_rfork(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         }
         if flag & (RFNAMEG | RFCNAMEG) != 0 {
             proc::rfork_namespace_split(proc, flag & RFNAMEG != 0);
+        }
+        // RFNOMNT: the group the caller now has takes noattach (sysproc.c).
+        if flag & RFNOMNT != 0 {
+            let node = LockNode::new();
+            proc.pgrp.lock(&node).set_noattach();
         }
         if flag & (RFENVG | RFCENVG) != 0 {
             proc::rfork_env_split(proc, flag & RFENVG != 0);
@@ -2651,7 +2682,7 @@ fn sys_exits(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
 /// cannot wait for its own Tclunk while exiting.
 pub(crate) fn exit_tail(proc: &mut Proc, msg: &[u8]) -> ! {
     // Detach + last-sharer sweep (see the doc comment).  The replacement
-    // is the SHARED empty group (proc.rs's empty_fdgroup): a fresh MAX_FDS-slot
+    // is the SHARED empty group (proc.rs's empty_fdgroup): a fresh
     // table per exit was ~6 KB of heap retained per husk, and the tier-1
     // sweep's ~200 fork+exit cycles measured the arena wall — a dead proc
     // never touches its group, so the sharing is never observed.  The
@@ -3092,7 +3123,7 @@ mod stat_wire_tests {
     }
 }
 
-// RFNOLEGACY is supported; RFNOMNT is outside the accepted mask.
+// RFNOLEGACY and RFNOMNT are both in the accepted mask.
 #[cfg(test)]
 mod rfork_mask_tests {
     use super::RFORK_SUPPORTED;
@@ -3100,13 +3131,13 @@ mod rfork_mask_tests {
 
     #[test]
     fn rfork_rfnolegacy_is_live() {
-        assert_eq!(RFORK_SUPPORTED & RFNOMNT, 0, "RFNOMNT must stay outside RFORK_SUPPORTED");
+        assert_eq!(RFORK_SUPPORTED & RFNOMNT, RFNOMNT, "RFNOMNT is the donor's noattach (H20.5)");
         assert_eq!(
             RFORK_SUPPORTED & RFNOLEGACY, RFNOLEGACY,
             "RFNOLEGACY is armed (plan 06-07, D-10)"
         );
         assert_eq!(RFORK_SUPPORTED & RFSTACK, RFSTACK, "RFSTACK is implemented (plan 09-16)");
-        assert_eq!(RFORK_SUPPORTED, 0xc3c7f, "the implemented set is bits 0-6, 10-13, 18 and 19");
+        assert_eq!(RFORK_SUPPORTED, 0xc7c7f, "the implemented set is bits 0-6, 10-14, 18 and 19");
     }
 }
 
@@ -3202,7 +3233,7 @@ mod chan_rollback_tests {
         };
         let (reader, mut writer) = open_pipe_pair();
         proc.fd_store(3, reader);
-        assert_eq!(dup_fd(&mut proc, 3, -2), Err("dup: bad new fd"));
+        assert_eq!(dup_fd(&mut proc, 3, -2), Err("fd out of range or not open"));
 
         let last_reader = proc.fd_take(3).expect("fd 3 still present");
         namec::close_chan(&last_reader);

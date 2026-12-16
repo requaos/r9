@@ -10,13 +10,13 @@ pub const EXEC_ARG_LIMIT: usize = 96;
 /// The child gets a fresh name space and environment, its own note group and
 /// the legacy-channel lockout; `RFFDG` is deliberately the caller's choice so
 /// the bridge can hand it exactly the `#|` descriptors it must inherit.
-pub const SESSION_RFORK_FLAGS: u32 = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 15);
+pub const SESSION_RFORK_FLAGS: u32 = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 18);
 
 /// The bit positions above, named for diagnostics and assertions.
 pub const RFNAMEG: u32 = 1 << 0;
 pub const RFENVG: u32 = 1 << 1;
 pub const RFNOTEG: u32 = 1 << 3;
-pub const RFNOLEGACY: u32 = 1 << 15;
+pub const RFNOLEGACY: u32 = 1 << 18;
 
 /// Enter the isolated session's name space and note group in the child.
 ///

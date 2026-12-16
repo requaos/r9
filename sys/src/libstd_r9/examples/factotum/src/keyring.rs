@@ -103,6 +103,20 @@ impl KeyRing {
         &self.keys
     }
 
+    fn holds_dom(&self, dom: &str, of: impl Fn(ProtoKind) -> bool) -> bool {
+        self.keys.iter().any(|k| of(k.proto) && k.attr.find_val("dom") == Some(dom))
+    }
+
+    /// `dom` names a mesh domain: some `mesh_ca`/`mesh_id`/`mesh_peer`/`mesh_crl` key carries it.
+    pub fn is_mesh_dom(&self, dom: &str) -> bool {
+        self.holds_dom(dom, ProtoKind::is_mesh_key)
+    }
+
+    /// `dom` names a legacy ticket domain: some `p9sk1` key carries it.
+    pub fn is_ticket_dom(&self, dom: &str) -> bool {
+        self.holds_dom(dom, |p| p == ProtoKind::P9Sk1)
+    }
+
     /// `replacekey` (`util.c:786-810`): if an existing key's public attributes
     /// mutually `match_attr` with the new key's public attributes, replace it
     /// in place; otherwise append (or prepend when `before` is true).

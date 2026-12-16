@@ -31,44 +31,64 @@ pub fn run(
         return 2;
     }
     let name = files.first().map_or("-", String::as_str);
-    let bytes = match text::read_source(name, stdin) {
-        Ok(bytes) => bytes,
+    let mut input = match text::open_input(name, stdin) {
+        Ok(input) => input,
         Err(error) => {
             let _ = writeln!(err, "uniq: can't open {name}: {error}");
             return 2;
         }
     };
-    let lines = text::lines(&bytes);
-    let mut at = 0;
-    while at < lines.len() {
-        let key = uniq_key(&lines[at], &flags);
-        let mut end = at + 1;
-        while end < lines.len() && uniq_key(&lines[end], &flags) == key {
-            end += 1;
-        }
-        let count = end - at;
-        let show = if flags.count {
-            true
-        } else if flags.unique && !flags.duplicate {
-            count == 1
-        } else if flags.duplicate && !flags.unique {
-            count > 1
-        } else {
-            true
-        };
-        if show {
-            let result = if flags.count {
-                write!(out, "{count}\t").and_then(|()| text::write_line(out, &lines[at]))
-            } else {
-                text::write_line(out, &lines[at])
-            };
-            if result.is_err() {
+    let mut held: Option<(Vec<u8>, Vec<u8>)> = None;
+    let mut count = 0usize;
+    let mut line = Vec::new();
+    loop {
+        let next = match text::next_line(&mut input, &mut line) {
+            Ok(next) => next,
+            Err(error) => {
+                let _ = writeln!(err, "uniq: read error: {error}");
                 return 1;
             }
+        };
+        let key = next.map(|_| uniq_key(&line, &flags));
+        if let (Some((_, held_key)), Some(key)) = (&held, &key)
+            && held_key == key
+        {
+            count += 1;
+            continue;
         }
-        at = end;
+        if let Some((held_line, _)) = held.take()
+            && show(&flags, count, &held_line, out).is_err()
+        {
+            return 1;
+        }
+        match key {
+            Some(key) => {
+                held = Some((line.clone(), key));
+                count = 1;
+            }
+            None => return 0,
+        }
     }
-    0
+}
+
+/// Write one run's line as the flags ask, as soon as the run ends.
+fn show(flags: &Flags, count: usize, line: &[u8], out: &mut dyn Write) -> std::io::Result<()> {
+    let wanted = if flags.count {
+        true
+    } else if flags.unique && !flags.duplicate {
+        count == 1
+    } else if flags.duplicate && !flags.unique {
+        count > 1
+    } else {
+        true
+    };
+    if !wanted {
+        return Ok(());
+    }
+    if flags.count {
+        write!(out, "{count}\t")?;
+    }
+    text::write_line(out, line)
 }
 
 fn parse(args: &[String], err: &mut dyn Write) -> Result<(Flags, Vec<String>), i32> {
@@ -175,6 +195,16 @@ mod tests {
         assert_eq!(run_it(&["-1"], input), (0, "x 1 a\nz 2 b\n".into()));
         assert_eq!(run_it(&["-f", "1"], input).1, String::new(), "-f is not a uniq flag");
         assert_eq!(run_it(&["+2"], b"xxa\nxxa\n"), (0, "xxa\n".into()));
+    }
+
+    #[test]
+    fn a_run_is_written_when_the_next_line_differs() {
+        let out = text::feed::Shared::default();
+        let mut stdin = text::feed::Feed::new(&[b"a\n", b"a\n", b"b\n", b"c\n"], &out);
+        assert_eq!(run(&args(&[]), &mut stdin, &mut out.clone(), &mut Vec::new()), 0);
+        let seen = stdin.seen.borrow();
+        assert_eq!(seen[3], "a\n", "the run of a ends at b");
+        assert_eq!(out.text(), "a\nb\nc\n");
     }
 
     #[test]
