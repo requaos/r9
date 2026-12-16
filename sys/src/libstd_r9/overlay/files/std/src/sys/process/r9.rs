@@ -97,7 +97,7 @@ pub type ChildPipe = crate::sys::pipe::Pipe;
 
 /// The descriptor table's size (`x86_64/src/proc.rs`: `MAX_FDS`): the
 /// child closes from 3 to there.
-const MAX_FDS: usize = 32;
+const MAX_FDS: usize = 100;
 
 /// The steps a child takes before its exec, named by a byte in its report.
 const STDIO: u8 = b's';
@@ -506,7 +506,7 @@ impl ChildSide {
             }
         }
         // Everything but the streams and the report goes: the kernel's
-        // table holds 32 descriptors, and one left over here is one the
+        // table holds MAX_FDS descriptors, and one left over here is one the
         // exec'd program holds for a sibling's pipe.
         for fd in 3..MAX_FDS {
             if fd != self.status {

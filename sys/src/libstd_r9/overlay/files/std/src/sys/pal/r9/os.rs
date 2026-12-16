@@ -134,7 +134,7 @@ const END_LIMIT: Duration = Duration::from_millis(250);
 
 /// The kernel's descriptor table, as `sys::process::r9` closes at an exec
 /// (`x86_64/src/proc.rs`: `MAX_FDS`).
-const MAX_FDS: usize = 32;
+const MAX_FDS: usize = 100;
 
 /// "/proc/", ten digits, the longest of `/status`, and the NUL.
 const PROC_NAME: usize = 6 + 10 + 7 + 1;
