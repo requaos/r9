@@ -357,3 +357,104 @@ fn moving_a_window_uploads_only_the_old_and_new_extents() {
     Presenter::new(GuiMode::Composite).present(&mut oracle, &mut m.renderer, &m.desk, FAR).unwrap();
     assert!(oracle.retained.pixels == m.surface.retained.pixels, "damage redraw equals a full redraw");
 }
+
+#[derive(Clone, Default)]
+struct Wire(Rc<std::cell::RefCell<Vec<u8>>>);
+
+impl r9_draw::display::DrawTransport for Wire {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.0.borrow_mut().extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+fn le(b: &[u8], at: usize) -> i32 {
+    i32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+}
+
+/// The clip devdraw ends up with for each image: `'b'` read as port/src/devdraw.rs
+/// `parse_alloc` does (r9-draw's 51-byte form: clipr is 16 bytes at 35, so its
+/// max.y aliases the colour at 47), then any `'c'` replacing it.
+fn devdraw_clips(mut b: &[u8]) -> Vec<(u32, Rectangle)> {
+    let mut out: Vec<(u32, Rectangle)> = Vec::new();
+    let rect = |b: &[u8], at: usize| Rectangle::from_coords(le(b, at), le(b, at + 4), le(b, at + 8), le(b, at + 12));
+    while let Some(&op) = b.first() {
+        let len = match op {
+            b'b' => {
+                let r = rect(b, 19).intersect(rect(b, 35)).unwrap_or_default();
+                out.push((le(b, 1) as u32, r));
+                51
+            }
+            b'c' => {
+                let id = le(b, 1) as u32;
+                let r = rect(b, 6);
+                for e in out.iter_mut().filter(|e| e.0 == id) {
+                    e.1 = r;
+                }
+                22
+            }
+            b'v' => 1,
+            other => panic!("unexpected opcode {other}"),
+        };
+        b = &b[len..];
+    }
+    out
+}
+
+#[test]
+fn frame_images_accept_draws_over_the_whole_screen() {
+    let screen = Rectangle::from_coords(0, 0, 1024, 768);
+    let wire = Wire::default();
+    let mut d = Display::new(wire.clone(), screen, RGBA32);
+    let _retained = rio::desktop::alloc_clipped_image(&mut d, screen, r9_draw::Color::BLACK).unwrap();
+    let _layer = rio::desktop::alloc_clipped_image(&mut d, screen, r9_draw::Color::TRANSPARENT).unwrap();
+    d.flush().unwrap();
+    let clips = devdraw_clips(&wire.0.borrow());
+    assert_eq!(clips.len(), 2);
+    for (id, clip) in clips {
+        assert_eq!(clip, screen, "image {id}: draws into it are clipped to {clip:?}");
+    }
+}
+
+/// The live-evidence layout at 1024x768: startup window, focused shell, then a
+/// GUI reader on top; clicking the shell raises it above the GUI window.
+#[test]
+fn raising_a_shell_above_a_gui_window_repaints_its_whole_extent() {
+    let screen = Rectangle::from_coords(0, 0, 1024, 768);
+    let resolved = ResolvedDesktop {
+        shadow: Some(ShadowSpec { offset_x: 6, offset_y: 6, radius: 4, spread: 2, color: Rgba { r: 0, g: 0, b: 0, a: 90 } }),
+        opacity_focused: 92,
+        opacity_unfocused: 80,
+        ..ResolvedDesktop::default()
+    };
+    let prepared = prepare_style(&resolved, &StdFontSource);
+    let (mut desk, startup) = WindowedDesktop::with_style(screen, prepared.style);
+    desk.wm.set_geometry(startup, Rectangle::from_coords(85, 77, 767, 537));
+    let shell = desk.alloc_term_window(Some(Rectangle::from_coords(64, 64, 678, 524)));
+    desk.apply_shell_output(shell, "term% ls\nlib\nbin\n");
+    let reader = desk.alloc_term_window(Some(Rectangle::from_coords(716, 422, 1004, 748)));
+    desk.terms.get_mut(&reader).unwrap().gui_active = true;
+    let mut renderer = SceneRenderer::new(FsAssets, prepared.font, &desk.style.theme);
+    let mut surface = SoftSurface::new(screen);
+    let publish = desk.geometry(reader).unwrap().publish().unwrap();
+    surface.set_gui(reader, publish, Image::filled(publish.dx() as u32, publish.dy() as u32, Px::TRANSPARENT));
+    let mut presenter = Presenter::new(GuiMode::Composite);
+    let far = Point::new(1010, 5);
+    presenter.present(&mut surface, &mut renderer, &desk, far).unwrap();
+
+    desk.handle_mouse(mouse(164, 164, 1));
+    desk.handle_mouse(mouse(164, 164, 0));
+    assert_eq!(desk.wm.focused(), Some(shell));
+    presenter.present(&mut surface, &mut renderer, &desk, far).unwrap();
+
+    let mut oracle = SoftSurface::new(screen);
+    oracle.set_gui(reader, publish, surface.gui_image(reader).unwrap().clone());
+    Presenter::new(GuiMode::Composite).present(&mut oracle, &mut renderer, &desk, far).unwrap();
+    let w = screen.dx() as usize;
+    let bad: Vec<usize> = (0..surface.retained.pixels.len())
+        .filter(|&i| !near(surface.retained.pixels[i], oracle.retained.pixels[i]))
+        .collect();
+    assert!(bad.is_empty(), "{} pixels differ, first at {:?}", bad.len(), bad.first().map(|i| (i % w, i / w)));
+    let border = px(desk.style.theme.border(true));
+    assert!(near(surface.retained.pixels[522 * w + 300], border), "{:?}", surface.retained.pixels[522 * w + 300]);
+}
