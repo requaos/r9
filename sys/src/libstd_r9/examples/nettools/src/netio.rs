@@ -45,9 +45,15 @@ pub trait NetFs {
     /// Clone a conversation and announce `addr` on it — the donor's
     /// `announce(3)`, whose clone descriptor stays open like `connect`'s.
     fn announce(&mut self, proto: &str, addr: &str) -> io::Result<String> {
-        let conv = self.clone_conv(proto)?;
+        let conv = self.open_conv(proto)?;
         self.write_str(&format!("{conv}/ctl"), &format!("announce {addr}"))?;
         Ok(conv)
+    }
+
+    /// Clone a conversation and keep it allocated for this value's
+    /// lifetime (the donor holds the clone fd as the conv's ctl).
+    fn open_conv(&mut self, proto: &str) -> io::Result<String> {
+        self.clone_conv(proto)
     }
 }
 
@@ -127,6 +133,27 @@ impl NetFs for RealNet {
         self.held.push(clone);
         Ok(format!("{proto}/{n}"))
     }
+
+    /// devip frees a conv on its last close, so a closed clone fd would
+    /// reset it before the next ctl write; the clone stays held.
+    fn open_conv(&mut self, proto: &str) -> io::Result<String> {
+        use std::io::Read as _;
+        let mut clone = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.path(&format!("{proto}/clone")))?;
+        let mut number = String::new();
+        clone.read_to_string(&mut number)?;
+        let n = number.trim();
+        if n.is_empty() || !n.chars().all(|c| c.is_ascii_digit()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "clone did not name a conversation",
+            ));
+        }
+        self.held.push(clone);
+        Ok(format!("{proto}/{n}"))
+    }
 }
 
 /// A `/net` tree in memory.  `clone` files answer the next conversation
@@ -136,6 +163,8 @@ pub struct MockNet {
     pub files: BTreeMap<String, Vec<u8>>,
     pub dirs: BTreeSet<String>,
     pub clones: BTreeMap<String, u32>,
+    /// Every write, in order: (path, data).
+    pub log: Vec<(String, Vec<u8>)>,
 }
 
 impl MockNet {
@@ -189,6 +218,7 @@ impl NetFs for MockNet {
 
     fn write(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
         let key = path.trim_matches('/').to_string();
+        self.log.push((key.clone(), data.to_vec()));
         self.set(&key, data.to_vec());
         Ok(())
     }
