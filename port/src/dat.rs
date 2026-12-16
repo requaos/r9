@@ -117,6 +117,17 @@ pub struct MountEntry {
     pub mflag: u32,
     /// Monotonic mount id.
     pub mountid: u64,
+    /// What `#p/N/ns` names a `mount(2)` entry by (the donor's
+    /// `srvname(mchan)` and `cm->spec`); shared by the RFNAMEG copy, never
+    /// carried into a resolution snapshot.
+    pub label: Option<alloc::sync::Arc<MountLabel>>,
+}
+
+/// A mount's `ns` words: the service file it was mounted from, and its spec.
+#[derive(Debug, PartialEq, Eq)]
+pub struct MountLabel {
+    pub source: Vec<u8>,
+    pub spec: Vec<u8>,
 }
 
 /// A kernel channel — an open-file handle bound to a device.  Grown from

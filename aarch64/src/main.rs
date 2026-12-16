@@ -980,6 +980,8 @@ pub(crate) fn exec_prologue_with_bootargs(
         set_pri: proc::proc_set_pri,
         set_private: proc::proc_set_private,
         waitstop: proc::proc_wait_stop,
+        kill: proc::proc_kill,
+        ns: proc::proc_ns,
     });
     port::devcons::set_pid_hook(proc::current_pid);
     // Register dirty tracking, freeze/thaw and snapshot hooks for `#p`.

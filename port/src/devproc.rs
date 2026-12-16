@@ -34,7 +34,10 @@
 //!     (the %q quoting is a no-measured-caller era limit).  A pid that
 //!     never exec'd reads EMPTY (ps prints just the name — ps.c:135's
 //!     Noargs arm), never garbage.
-//!   * ctl records `pri N` and `fixedpri N` through the architecture hooks.
+//!   * ctl records `pri N` and `fixedpri N` through the architecture hooks,
+//!     and `kill` ends the process with `sys: killed`.
+//!   * ns serves the mount table as the donor's `bind`/`mount` lines and a
+//!     closing `cd` (devproc.c's Qns, mntscan order).
 //!
 //! The proc-table bookkeeping lives in the arch crate, so the data
 //! crosses via injected hooks — the same dependency inversion as the
@@ -47,11 +50,11 @@
 //! them without allocating a complete line.
 //!
 //! Qid encoding: the
-//! root is path 0; a pid's directory is `pid*8`; its files are
-//! `pid*8 + slot` with note = 1, status = 2, args = 3, ctl = 4,
-//! dirty = 5, snap = 6, notepg = 7.  Pids
-//! start at 1 and slots are < 8, so the kinds never collide (path/8 is
-//! the pid, path%8 the kind).  qid.vers carries the pid, as the donor's
+//! root is path 0; a pid's directory is `pid*16`; its files are
+//! `pid*16 + slot` with note = 1, status = 2, args = 3, ctl = 4,
+//! dirty = 5, snap = 6, notepg = 7, ns = 8.  Pids
+//! start at 1 and slots are < 16, so the kinds never collide (path/16 is
+//! the pid, path%16 the kind).  qid.vers carries the pid, as the donor's
 //! PID(q) does; the path encoding stays an internal choice.
 
 #![forbid(unsafe_code)]
@@ -74,6 +77,9 @@ const SLOT_CTL: u64 = 4;
 const SLOT_DIRTY: u64 = 5;
 const SLOT_SNAP: u64 = 6;
 const SLOT_NOTEPG: u64 = 7;
+const SLOT_NS: u64 = 8;
+/// Slots per pid: the qid path is `pid * SLOTS + slot`.
+const SLOTS: u64 = 16;
 
 /// The stat(5) wire's name for the root (the donor's procgen DEVDOTDOT
 /// name, "#p").
@@ -99,12 +105,13 @@ fn is_eve() -> bool {
 /// donor's default `p->procmode` (0640, proc.c); status is 0444.  args is
 /// read-only (0444) because there is no setargs operation. dirty/snap are binary
 /// files and are listed only when `ProcMigHooks` is registered.
-const PID_FILES: [(&[u8], u64, u32); 7] = [
+const PID_FILES: [(&[u8], u64, u32); 8] = [
     (b"args", SLOT_ARGS, 0o444),
     (b"ctl", SLOT_CTL, 0o640),
     (b"dirty", SLOT_DIRTY, 0o400),
     (b"note", SLOT_NOTE, 0o640),
     (b"notepg", SLOT_NOTEPG, 0o640),
+    (b"ns", SLOT_NS, 0o444),
     (b"snap", SLOT_SNAP, 0o600),
     (b"status", SLOT_STATUS, 0o444),
 ];
@@ -179,6 +186,8 @@ fn nonone(hooks: &NoteGroupHooks, pid: u64) -> Result<()> {
 /// clones nothing.
 pub struct ProcInfo<'a> {
     pub name: &'a [u8],
+    /// The process's owner (`p->user`), status's second field.
+    pub user: &'a [u8],
     pub state: &'static str,
     pub args: &'a [u8],
     pub pri: u32,
@@ -188,6 +197,10 @@ pub struct ProcInfo<'a> {
 /// and answers whether the pid is live.  The callback must take a
 /// `ProcInfo` of any lifetime, since the arch side chooses it.
 pub type ProcInfoHook = for<'a> fn(u64, &'a mut (dyn for<'i> FnMut(ProcInfo<'i>) + 'a)) -> bool;
+
+/// The arch side's namespace hook: lends a pid's mount table and the name
+/// of its dot to the callback (`#p/N/ns`); false for no such live process.
+pub type NsHook = for<'a> fn(u64, &'a mut (dyn FnMut(&crate::pgrp::Pgrp, &[u8]) + 'a)) -> bool;
 
 /// The arch-side proc-table hooks (the note-post hook's
 /// siblings): `list` returns the LIVE (non-Moribund) pids (the root
@@ -207,6 +220,11 @@ pub struct ProcHooks {
     /// call returns when that process has exited, and answers an error to
     /// a second waiter. It blocks in the writing process's syscall.
     pub waitstop: fn(u64) -> Result<()>,
+    /// The `kill` ctl verb (the donor's CMkill): the process exits with
+    /// `sys: killed` at its next return to user mode, handler or not.
+    pub kill: fn(u64) -> Result<()>,
+    /// `#p/N/ns`'s mount table.
+    pub ns: NsHook,
 }
 
 /// The arch-side proc hooks.  Same one-time-publish idiom as POST_HOOK.
@@ -238,14 +256,14 @@ fn with_info(pid: u64, lend: &mut dyn FnMut(ProcInfo<'_>)) -> Result<()> {
 }
 
 /// The Qid path encoding (the module header's scheme): the root is 0; a
-/// pid's directory is `pid*8`; a pid's file is `pid*8 + slot`.  The
+/// pid's directory is `pid*16`; a pid's file is `pid*16 + slot`.  The
 /// donor stamps qid.vers with the pid (`PID(q)`/`procgen`'s coherence
 /// check), so a reused slot's chan is refused at the device.
 fn dir_qid(pid: u64) -> Qid {
-    Qid { path: pid * 8, vers: pid as u32, typ: QTDIR }
+    Qid { path: pid * SLOTS, vers: pid as u32, typ: QTDIR }
 }
 fn file_qid(pid: u64, slot: u64) -> Qid {
-    Qid { path: pid * 8 + slot, vers: pid as u32, typ: QTFILE }
+    Qid { path: pid * SLOTS + slot, vers: pid as u32, typ: QTFILE }
 }
 
 /// `v` in decimal ASCII, written from the end of `buf` (a u64 is at most
@@ -298,7 +316,7 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
         if pid == 0 {
             return Err("devproc: not a numeric process name");
         }
-        if pid > (u64::MAX - 7) / 8 {
+        if pid > (u64::MAX - (SLOTS - 1)) / SLOTS {
             return Err("devproc: process name overflows");
         }
         let mut nc = Chan::new(DEV_PROC, dir_qid(pid), 0);
@@ -311,7 +329,7 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
         let Some((_, slot, _)) = PID_FILES.iter().find(|(n, _, _)| *n == name) else {
             return Err("devproc: unknown per-process name");
         };
-        let pid = c.qid.path / 8;
+        let pid = c.qid.path / SLOTS;
         let mut nc = Chan::new(DEV_PROC, file_qid(pid, *slot), 0);
         nc.path = c.path.clone();
         nc.path.push(b'/');
@@ -333,9 +351,9 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
             return Err("devproc: directories open OREAD only");
         }
     } else {
-        let slot = c.qid.path % 8;
+        let slot = c.qid.path % SLOTS;
         let ok = match slot {
-            SLOT_STATUS | SLOT_ARGS | SLOT_DIRTY | SLOT_SNAP => mode == OREAD,
+            SLOT_STATUS | SLOT_ARGS | SLOT_DIRTY | SLOT_SNAP | SLOT_NS => mode == OREAD,
             SLOT_NOTE | SLOT_CTL | SLOT_NOTEPG => mode == OWRITE,
             _ => false,
         };
@@ -343,7 +361,7 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
             return Err("devproc: bad per-process file mode");
         }
         if slot == SLOT_NOTEPG {
-            let pid = c.qid.path / 8;
+            let pid = c.qid.path / SLOTS;
             let hooks = note_group_hooks()?;
             nonone(&hooks, pid)?;
             noteid = (hooks.noteid)(pid)?;
@@ -366,12 +384,12 @@ pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
     }
     if c.qid.typ == QTDIR {
         // The per-pid directory's name is the pid (decimal).
-        let pid = c.qid.path / 8;
+        let pid = c.qid.path / SLOTS;
         let mut nbuf = [0u8; 20];
         return write_stat_record(sb, dec_into(&mut nbuf, pid), c.qid, 0x8000_0000 | 0o555, 0);
     }
-    let pid = c.qid.path / 8;
-    let slot = c.qid.path % 8;
+    let pid = c.qid.path / SLOTS;
+    let slot = c.qid.path % SLOTS;
     let Some((name, _, mode)) = PID_FILES.iter().find(|(_, s, _)| *s == slot) else {
         return Err("devproc: stat of unknown file");
     };
@@ -467,7 +485,9 @@ impl PartSink for At<'_> {
 fn status_parts(pid: u64, sink: &mut dyn PartSink) -> Result<()> {
     with_info(pid, &mut |info| {
         sink.part(info.name);
-        sink.part(b" glenda ");
+        sink.part(b" ");
+        sink.part(info.user);
+        sink.part(b" ");
         sink.part(info.state.as_bytes());
         sink.part(b" 0 0 0 0 0 0 0 ");
         let mut nbuf = [0u8; 20];
@@ -526,6 +546,19 @@ impl Served {
     }
 }
 
+/// `#p/N/ns`: the process's mount table in the donor's `bind`/`mount`/`cd`
+/// lines, rendered whole at each read (Harvey's one-entry-per-read walk
+/// is a byte stream here, so `ns` splits it on newlines).
+fn ns_text(pid: u64) -> Result<alloc::vec::Vec<u8>> {
+    let hooks = proc_hooks()?;
+    let mut text = alloc::vec::Vec::new();
+    if (hooks.ns)(pid, &mut |pg, dot| text = pg.ns_text(dot)) {
+        Ok(text)
+    } else {
+        Err("devproc: no such process")
+    }
+}
+
 /// Serve `content` at `off` into `buf` (the pread convention; EOF = 0 at
 /// or past the end) — the dir listings and file contents share it.
 fn serve_at(content: &[u8], buf: &mut [u8], off: u64) -> u64 {
@@ -563,7 +596,7 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
     } else if c.qid.typ == QTDIR {
         // The pid dir's file listing (args/ctl/dirty/note/snap/status;
         // the migration pair appears only when the arch side backs it).
-        let pid = c.qid.path / 8;
+        let pid = c.qid.path / SLOTS;
         let mut listing = alloc::vec::Vec::new();
         for (name, slot, mode) in PID_FILES {
             if is_mig_slot(slot) && !proc_mig::is_supported() {
@@ -580,21 +613,22 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
         }
         serve_at(&listing, buf, off)
     } else {
-        match c.qid.path % 8 {
-            SLOT_STATUS => Served::Status.read_at(c.qid.path / 8, buf, off)?,
-            SLOT_ARGS => Served::Args.read_at(c.qid.path / 8, buf, off)?,
+        match c.qid.path % SLOTS {
+            SLOT_STATUS => Served::Status.read_at(c.qid.path / SLOTS, buf, off)?,
+            SLOT_ARGS => Served::Args.read_at(c.qid.path / SLOTS, buf, off)?,
             SLOT_DIRTY => {
                 let hooks = proc_mig::hooks().ok_or(proc_mig::MIG_NOT_SUPPORTED)?;
-                let data = hooks.harvest_dirty_mm(c.qid.path / 8, true)?;
+                let data = hooks.harvest_dirty_mm(c.qid.path / SLOTS, true)?;
                 let blob = proc_mig::encode_proc_dirty(&data)?;
                 serve_at(&blob, buf, off)
             }
             SLOT_SNAP => {
                 let hooks = proc_mig::hooks().ok_or(proc_mig::MIG_NOT_SUPPORTED)?;
-                let data = hooks.capture_proc_snap(c.qid.path / 8)?;
+                let data = hooks.capture_proc_snap(c.qid.path / SLOTS)?;
                 let blob = proc_mig::encode_proc_snap(&data)?;
                 serve_at(&blob, buf, off)
             }
+            SLOT_NS => serve_at(&ns_text(c.qid.path / SLOTS)?, buf, off),
             SLOT_NOTE | SLOT_NOTEPG => return Err("devproc: note files are write-only"),
             SLOT_CTL => return Err("devproc: ctl files are write-only"),
             _ => return Err("devproc: read of unknown file"),
@@ -629,8 +663,8 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
     if c.mode != OWRITE {
         return Err("devproc: per-process file not open for writing");
     }
-    let pid = c.qid.path / 8;
-    match c.qid.path % 8 {
+    let pid = c.qid.path / SLOTS;
+    match c.qid.path % SLOTS {
         SLOT_NOTE => {
             // The donor's `if(n >= ERRMAX-1) error(Etoobig)`.
             if buf.len() >= ERRMAX - 1 {
@@ -685,6 +719,16 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
                     }
                     let hooks = proc_hooks()?;
                     (hooks.set_private)(pid)?;
+                    Ok(buf.len() as u64)
+                }
+                // The donor's CMkill: `sys: killed`, which no handler can
+                // catch (Proc_exitme + NExit).
+                Some("kill") => {
+                    if arg.is_some() || extra.is_some() {
+                        return Err("devproc: malformed ctl write");
+                    }
+                    let hooks = proc_hooks()?;
+                    (hooks.kill)(pid)?;
                     Ok(buf.len() as u64)
                 }
                 // Compatibility no-op; this verb does not set PROC_SEC_NOSWAP.

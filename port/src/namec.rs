@@ -95,6 +95,9 @@ fn legacy_gate(c: &Chan) -> core::result::Result<(), Words> {
 /// string a call copies in. 16 KiB is the largest quick-fit size class.
 pub const PATHMAX: usize = 16 * 1024;
 
+/// The donor's `Enoattach`: RFNOMNT refused a mount or a `#` attach.
+pub const ENOATTACH: &str = "mount/attach disallowed";
+
 /// What the caller intends — the donor namec's amode decides whether the
 /// FINAL component crosses a mount point (chan.c: Aopen/Abind domount,
 /// Amount/Atodir do not).
@@ -547,6 +550,15 @@ pub fn namec(
         b'#' => {
             nomount = true;
             let (rune, w) = first_rune(&path[1..]).map_err(Words::from)?;
+            // RFNOMNT sandboxing (the donor's namec): pipes, this process's
+            // fds and env, cons and proc stay reachable; nothing else.
+            let noattach = {
+                let node = LockNode::new();
+                pg.lock(&node).noattach()
+            };
+            if noattach && !"|decp".contains(rune) {
+                return Err(Words::from(ENOATTACH));
+            }
             let after = &path[1 + w..];
             let (spec, rest_start) = match after.iter().position(|&b| b == b'/') {
                 Some(i) => (&after[..i], 1 + w + i + 1),

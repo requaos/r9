@@ -20,8 +20,8 @@ use port::namec::{self, NamecMode, PATHMAX};
 use port::pgrp::{MAFTER, MBEFORE, MMASK, MORDER};
 use port::println;
 use port::rfork::{
-    RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOLEGACY, RFNOTEG, RFNOWAIT,
-    RFPROC, RFREND, RFSTACK,
+    RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOLEGACY, RFNOMNT, RFNOTEG,
+    RFNOWAIT, RFPROC, RFREND, RFSTACK,
 };
 
 use crate::exec;
@@ -77,7 +77,8 @@ const NSEC: u64 = 53;
 /// The rfork flags this kernel implements.  Any other bit is rejected
 /// with "rfork: unsupported flags".  `RFSTACK` rides
 /// with `RFPROC | RFMEM` and reads a second argument.  `RFNOLEGACY`
-/// is the bit-18 containment flag (D-10).
+/// is the bit-18 containment flag (D-10).  `RFNOMNT` is the donor's
+/// `noattach` on the resulting name space group.
 pub(crate) const RFORK_SUPPORTED: u64 = RFPROC
     | RFMEM
     | RFFDG
@@ -89,6 +90,7 @@ pub(crate) const RFORK_SUPPORTED: u64 = RFPROC
     | RFENVG
     | RFCENVG
     | RFCFDG
+    | RFNOMNT
     | RFNOLEGACY
     | RFSTACK;
 
@@ -923,6 +925,13 @@ fn sys_mount(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     if afd != -1 {
         return err(proc, "mount: auth fd unsupported this era (D-02)");
     }
+    let noattach = {
+        let node = LockNode::new();
+        proc.pgrp.lock(&node).noattach()
+    };
+    if noattach {
+        return err(proc, port::namec::ENOATTACH);
+    }
     let old = match copy_user_str(proc, old_va, PATHMAX) {
         Ok(s) => s,
         Err(msg) => return err(proc, msg),
@@ -938,6 +947,7 @@ fn sys_mount(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         return err(proc, "mount: bad fd");
     };
     let legacy_wire = chan.untrusted_wire;
+    let source = chan.path.clone();
     if proc.no_legacy && legacy_wire {
         proc.fd_store(fd, chan);
         return err(proc, "mount: permission denied: RFNOLEGACY");
@@ -983,9 +993,15 @@ fn sys_mount(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         return err(proc, "mount: no namespace (pre-exec)");
     };
     let pg = proc.pgrp.clone();
+    let root = (mnt_chan.devno, mnt_chan.qid.path);
     let res = finish_bind_or_mount(&pg, slash, dot, mnt_chan, &old, flag, true);
     match res {
-        Ok(()) => 0,
+        Ok(()) => {
+            // What #p/N/ns names this mount by: the service file and the spec.
+            let node = LockNode::new();
+            pg.lock(&node).label_mount(root.0, root.1, &source, &aname);
+            0
+        }
         Err(msg) => err(proc, msg),
     }
 }
@@ -1925,6 +1941,11 @@ fn sys_rfork(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         }
         if flag & (RFNAMEG | RFCNAMEG) != 0 {
             proc::rfork_namespace_split(proc, flag & RFNAMEG != 0);
+        }
+        // RFNOMNT: the group the caller now has takes noattach (sysproc.c).
+        if flag & RFNOMNT != 0 {
+            let node = LockNode::new();
+            proc.pgrp.lock(&node).set_noattach();
         }
         if flag & (RFENVG | RFCENVG) != 0 {
             proc::rfork_env_split(proc, flag & RFENVG != 0);
@@ -3093,7 +3114,7 @@ mod stat_wire_tests {
     }
 }
 
-// RFNOLEGACY is supported; RFNOMNT is outside the accepted mask.
+// RFNOLEGACY and RFNOMNT are both in the accepted mask.
 #[cfg(test)]
 mod rfork_mask_tests {
     use super::RFORK_SUPPORTED;
@@ -3101,13 +3122,13 @@ mod rfork_mask_tests {
 
     #[test]
     fn rfork_rfnolegacy_is_live() {
-        assert_eq!(RFORK_SUPPORTED & RFNOMNT, 0, "RFNOMNT must stay outside RFORK_SUPPORTED");
+        assert_eq!(RFORK_SUPPORTED & RFNOMNT, RFNOMNT, "RFNOMNT is the donor's noattach (H20.5)");
         assert_eq!(
             RFORK_SUPPORTED & RFNOLEGACY, RFNOLEGACY,
             "RFNOLEGACY is armed (plan 06-07, D-10)"
         );
         assert_eq!(RFORK_SUPPORTED & RFSTACK, RFSTACK, "RFSTACK is implemented (plan 09-16)");
-        assert_eq!(RFORK_SUPPORTED, 0xc3c7f, "the implemented set is bits 0-6, 10-13, 18 and 19");
+        assert_eq!(RFORK_SUPPORTED, 0xc7c7f, "the implemented set is bits 0-6, 10-14, 18 and 19");
     }
 }
 

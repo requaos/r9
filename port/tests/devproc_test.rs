@@ -102,7 +102,36 @@ fn hook_info(pid: u64, lend: &mut dyn FnMut(ProcInfo<'_>)) -> bool {
     let Some(p) = procs.iter().find(|p| p.pid == pid) else {
         return false;
     };
-    lend(ProcInfo { name: p.name.as_bytes(), state: p.state, args: &p.argv, pri: p.pri });
+    let user: &[u8] = if p.pid == 3 { b"ada" } else { b"glenda" };
+    lend(ProcInfo { name: p.name.as_bytes(), user, state: p.state, args: &p.argv, pri: p.pri });
+    true
+}
+
+/// The pids a `kill` ctl write reached.
+static KILLED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+fn hook_kill(pid: u64) -> port::Result<()> {
+    if !PROCS.lock().unwrap().iter().any(|p| p.pid == pid) {
+        return Err("devproc: no such process");
+    }
+    KILLED.lock().unwrap().push(pid);
+    Ok(())
+}
+
+/// pid 2's mount table: `#c` before /dev, then a pipe after it.
+fn hook_ns(pid: u64, lend: &mut dyn FnMut(&port::pgrp::Pgrp, &[u8])) -> bool {
+    use port::dat::{Chan, DEV_CONS, DEV_PIPE, DEV_ROOT, Qid};
+    use port::pgrp::{MAFTER, MBEFORE, Pgrp};
+    if pid != 2 {
+        return false;
+    }
+    let dir = |dev, path| Chan::new(dev, Qid { path, vers: 0, typ: 0x80 }, 0);
+    let mut dev = dir(DEV_ROOT, 5);
+    dev.path = b"/dev".to_vec();
+    let mut pg = Pgrp::new();
+    pg.bind(dir(DEV_CONS, 0), &dev, MBEFORE).unwrap();
+    pg.bind(dir(DEV_PIPE, 0), &dev, MAFTER).unwrap();
+    lend(&pg, b"/usr/glenda");
     true
 }
 
@@ -203,6 +232,8 @@ fn devproc_root_status_args_ctl_and_note_surface() {
         set_pri: hook_set_pri,
         set_private: hook_set_private,
         waitstop: hook_wait_stop,
+        kill: hook_kill,
+        ns: hook_ns,
     });
     devproc::set_post_hook(hook_post);
 
@@ -217,7 +248,7 @@ fn devproc_root_status_args_ctl_and_note_surface() {
     assert_eq!(names, ["1", "2", "3", "4"], "one entry per live pid, decimal-named");
     for (name, path, mode) in &entries {
         assert!(mode & 0x8000_0000 != 0, "a pid entry is a directory (DMDIR)");
-        assert_eq!(*path, name.parse::<u64>().unwrap() * 8, "the dir qid encoding (pid*8)");
+        assert_eq!(*path, name.parse::<u64>().unwrap() * 16, "the dir qid encoding (pid*16)");
     }
     // EOF: a second read at the advanced streaming offset returns 0
     // (dirreadall's loop terminator).
@@ -229,7 +260,7 @@ fn devproc_root_status_args_ctl_and_note_surface() {
     let mut d = devproc::open(&d, OREAD).expect("the pid dir opens OREAD");
     let n = devproc::read(&mut d, &mut buf, u64::MAX).expect("the pid dir reads");
     let names: Vec<String> = parse_dir(&buf[..n as usize]).into_iter().map(|e| e.0).collect();
-    assert_eq!(names, ["args", "ctl", "note", "notepg", "status"], "the pid dir's file set");
+    assert_eq!(names, ["args", "ctl", "note", "notepg", "ns", "status"], "the pid dir's file set");
 
     // -- status: ≥12 whitespace-separated fields in devproc.c's order
     //    (ps.c's tokenizer map: [0] name, [1] user, [2] state,
@@ -294,6 +325,31 @@ fn devproc_root_status_args_ctl_and_note_surface() {
         Err("devproc: malformed ctl write"),
         "the verb takes nothing after it"
     );
+
+    // -- kill (the donor's CMkill): one word, for the ADDRESSED pid.
+    assert_eq!(devproc::write(&mut c, b"kill").expect("the kill write"), 4);
+    assert_eq!(KILLED.lock().unwrap().as_slice(), &[2]);
+    assert_eq!(devproc::write(&mut c, b"kill 9"), Err("devproc: malformed ctl write"));
+
+    // -- status's user is the process's own.
+    let d3 = devproc::walk(&root, b"3").unwrap();
+    let mut s3 = devproc::open(&devproc::walk(&d3, b"status").unwrap(), OREAD).unwrap();
+    let n = devproc::read(&mut s3, &mut buf, u64::MAX).unwrap();
+    let text = std::str::from_utf8(&buf[..n as usize]).unwrap();
+    assert_eq!(text.split_whitespace().nth(1), Some("ada"), "field 1 is p->user: {text}");
+
+    // -- ns: the mount table in the donor's lines, then cd; read-only.
+    let ns = devproc::walk(&d, b"ns").expect("walk ns");
+    assert!(devproc::open(&ns, OWRITE).is_err(), "ns opens OREAD only");
+    let mut ns = devproc::open(&ns, OREAD).expect("ns opens OREAD");
+    let n = devproc::read(&mut ns, &mut buf, 0).expect("ns reads");
+    assert_eq!(
+        std::str::from_utf8(&buf[..n as usize]).unwrap(),
+        "bind  /dev /dev\nbind -b #c /dev\nbind -a #| /dev\ncd /usr/glenda\n"
+    );
+    let ns4 = devproc::walk(&d4, b"ns").unwrap();
+    let mut ns4 = devproc::open(&ns4, OREAD).unwrap();
+    assert!(devproc::read(&mut ns4, &mut buf, 0).is_err(), "no table, no such process");
 
     // -- note: the 04-08 path is byte-identical (Pitfall 5) — a write
     //    posts the message to the addressed pid via the post hook.

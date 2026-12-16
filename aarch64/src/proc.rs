@@ -1475,6 +1475,9 @@ pub struct Proc {
     /// `kstrdup(&up->user, to)`).  No trailing newline (the readstr
     /// serve rule).  An owned Vec per proc — fork copies, never shares.
     pub user: Vec<u8>,
+    /// The donor's `Proc_exitme` after a `kill` ctl: the next note
+    /// delivery exits with `sys: killed`, handler or not.
+    pub killed: bool,
 }
 
 impl Proc {
@@ -1570,6 +1573,7 @@ impl Proc {
             // readenv, devcap's eve gate) sees the same bytes the
             // const-serve era produced.
             user: b"glenda".to_vec(),
+            killed: false,
         };
         proc.set_name(name);
         proc
@@ -3290,11 +3294,10 @@ pub fn sched_from_moribund() -> ! {
 /// existing subprocs in own namespace") or a fresh EMPTY group otherwise
 /// (RFCNAMEG — the newns wipe).  Flag validation stays in sys_rfork.
 pub fn rfork_namespace_split(proc: &mut Proc, copy: bool) {
-    let next = if copy {
+    let next = {
         let node = LockNode::new();
-        proc.pgrp.lock(&node).deep_copy()
-    } else {
-        Pgrp::new()
+        let old = proc.pgrp.lock(&node);
+        if copy { old.deep_copy() } else { old.new_inheriting() }
     };
     let fresh = Arc::new(Lock::new("pgrp", next));
     release_pgrp(&mut proc.pgrp, fresh, port::namec::close_chan);
@@ -3623,10 +3626,54 @@ pub fn proc_info(pid: u64, lend: &mut dyn FnMut(port::devproc::ProcInfo<'_>)) ->
     }
     lend(port::devproc::ProcInfo {
         name: &p.name,
+        user: &p.user,
         state: state_name(p.state),
         args: &p.argv,
         pri: p.pri,
     });
+    true
+}
+
+/// devproc's `kill` ctl (the donor's CMkill): mark the process and queue
+/// `sys: killed` past the queue's cap, waking it, so its next return to
+/// EL0 exits whatever handler it has.
+pub fn proc_kill(pid: u64) -> Result<()> {
+    let node = LockNode::new();
+    let mut table = PROC_TABLE.lock(&node);
+    let Some(p) = table.procs.iter_mut().flatten().find(|p| p.pid == pid) else {
+        return Err("devproc: no such process");
+    };
+    if p.state == ProcState::Moribund {
+        return Err("devproc: no such process");
+    }
+    const KILLED: &[u8] = b"sys: killed";
+    let mut note = Note { buf: [0; ERRMAX], len: KILLED.len() };
+    note.buf[..KILLED.len()].copy_from_slice(KILLED);
+    p.killed = true;
+    p.note_queue.push_front(note);
+    if p.state == ProcState::Blocked {
+        p.sleep_until = 0;
+        wake_locked(p);
+    }
+    Ok(())
+}
+
+/// devproc's `ns` hook: the pid's mount table and the name of its dot,
+/// lent with PROC_TABLE released (the group has its own lock).
+pub fn proc_ns(pid: u64, lend: &mut dyn FnMut(&Pgrp, &[u8])) -> bool {
+    let (pgrp, dot) = {
+        let node = LockNode::new();
+        let table = PROC_TABLE.lock(&node);
+        let Some(p) = table.procs.iter().flatten().find(|p| p.pid == pid) else {
+            return false;
+        };
+        if p.state == ProcState::Moribund {
+            return false;
+        }
+        (p.pgrp.clone(), p.dot.as_ref().map(|c| c.path.clone()).unwrap_or_default())
+    };
+    let node = LockNode::new();
+    lend(&pgrp.lock(&node), &dot);
     true
 }
 
@@ -4867,13 +4914,19 @@ fn rfork_copy(
     // RFCNAMEG = fresh EMPTY group (the newns wipe); NEITHER = share the
     // parent's handle (Arc clone).
     child.pgrp = if flag & port::rfork::RFCNAMEG != 0 {
-        Arc::new(Lock::new("pgrp", Pgrp::new()))
+        let node = LockNode::new();
+        Arc::new(Lock::new("pgrp", parent.pgrp.lock(&node).new_inheriting()))
     } else if flag & port::rfork::RFNAMEG != 0 {
         let node = LockNode::new();
         Arc::new(Lock::new("pgrp", parent.pgrp.lock(&node).deep_copy()))
     } else {
         parent.pgrp.clone()
     };
+    // RFNOMNT: the child's group takes noattach (shared, the parent's too).
+    if flag & port::rfork::RFNOMNT != 0 {
+        let node = LockNode::new();
+        child.pgrp.lock(&node).set_noattach();
+    }
     // The env group, fork(2)/9k sysrfork semantics — the
     // SAME shape as the namespace group above: RFENVG = fresh deep COPY
     // of the parent's group (envcpy); RFCENVG = fresh EMPTY group;

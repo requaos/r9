@@ -286,7 +286,7 @@ fn hook_info(pid: u64, lend: &mut dyn FnMut(devproc::ProcInfo<'_>)) -> bool {
     if ![PID, PID_PRIVATE, PID_NOSWAP].contains(&pid) {
         return false;
     }
-    lend(devproc::ProcInfo { name: b"mig", state: "Running", args: b"mig\0", pri: 0 });
+    lend(devproc::ProcInfo { name: b"mig", user: b"glenda", state: "Running", args: b"mig\0", pri: 0 });
     true
 }
 
@@ -310,6 +310,8 @@ fn proc_mig_ctl_dirty_snap_surface() {
         set_pri: hook_pri,
         set_private: hook_noop,
         waitstop: hook_noop,
+        kill: hook_noop,
+        ns: |_, _| false,
     });
     seed_proc(PID, PROC_SEC_RFCKEY, vec![0x2000, 0x2007, 0x203F]);
     seed_proc(PID_PRIVATE, PROC_SEC_PRIVATE, vec![0x2001]);
@@ -320,7 +322,7 @@ fn proc_mig_ctl_dirty_snap_surface() {
     let names: Vec<String> = pid_listing(PID).into_iter().map(|e| e.0).collect();
     assert_eq!(
         names,
-        ["args", "ctl", "note", "notepg", "status"],
+        ["args", "ctl", "note", "notepg", "ns", "status"],
         "no migration files without hooks"
     );
     let mut unsupported = open_pid_file(PID, b"dirty", OREAD);
@@ -334,13 +336,13 @@ fn proc_mig_ctl_dirty_snap_surface() {
     // -- With hooks the pid dir advertises the binary pair, read-only.
     let entries = pid_listing(PID);
     let names: Vec<&str> = entries.iter().map(|e| e.0.as_str()).collect();
-    assert_eq!(names, ["args", "ctl", "dirty", "note", "notepg", "snap", "status"]);
+    assert_eq!(names, ["args", "ctl", "dirty", "note", "notepg", "ns", "snap", "status"]);
     let dirty_entry = entries.iter().find(|e| e.0 == "dirty").unwrap();
     let snap_entry = entries.iter().find(|e| e.0 == "snap").unwrap();
     assert_eq!(dirty_entry.2, 0o400, "dirty is read-only");
     assert_eq!(snap_entry.2, 0o600, "snap is the frozen image");
-    assert_eq!(dirty_entry.1, PID * 8 + 5);
-    assert_eq!(snap_entry.1, PID * 8 + 6);
+    assert_eq!(dirty_entry.1, PID * 16 + 5);
+    assert_eq!(snap_entry.1, PID * 16 + 6);
     let dirty_chan =
         devproc::walk(&devproc::walk(&devproc::attach(), b"7").expect("pid dir"), b"dirty")
             .expect("dirty walks");
