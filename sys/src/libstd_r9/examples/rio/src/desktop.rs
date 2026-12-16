@@ -2762,6 +2762,7 @@ impl Native {
                 live.draw_img = Some(new_img);
                 live.published_rect = publish;
             }
+            live.shared.set_screen_rect(win.rect);
             live.shared.set_window_state(publish, focused == Some(id), win.hidden);
         }
         for (id, live) in self.windows.iter_mut() {

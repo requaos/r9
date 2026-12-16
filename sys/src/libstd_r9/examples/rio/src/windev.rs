@@ -279,6 +279,8 @@ struct WinDevInner {
     win_id: WinId,
     winname: String,
     inner_rect: Rectangle,
+    /// Harvey's `w->screenr`: the whole window, border included; `wctl` reports it.
+    screen_rect: Option<Rectangle>,
     label: String,
     focused: bool,
     hidden: bool,
@@ -333,6 +335,7 @@ impl WinDevShared {
                 win_id,
                 winname,
                 inner_rect,
+                screen_rect: None,
                 label,
                 focused: true,
                 hidden: false,
@@ -416,6 +419,11 @@ impl WinDevShared {
             g.mouse.push(&ev);
             self.mouse_cv.notify_all();
         }
+    }
+
+    /// The window's outer rectangle, as `wctl` reads report it.
+    pub fn set_screen_rect(&self, screen_rect: Rectangle) {
+        self.lock().screen_rect = Some(screen_rect);
     }
 
     /// Deliver one pointer sample under the shared [`MouseQueue`] policy.
@@ -585,16 +593,19 @@ impl WinDevShared {
                 g.inner_rect.min.x, g.inner_rect.min.y, g.inner_rect.max.x, g.inner_rect.max.y
             )
             .into_bytes(),
-            DevNode::Wctl => format!(
-                "{:11} {:11} {:11} {:11} {:11} {:11}\n",
-                g.inner_rect.min.x,
-                g.inner_rect.min.y,
-                g.inner_rect.max.x,
-                g.inner_rect.max.y,
-                if g.focused { "current" } else { "notcurrent" },
-                if g.hidden { "hidden" } else { "visible" },
-            )
-            .into_bytes(),
+            DevNode::Wctl => {
+                let r = g.screen_rect.unwrap_or(g.inner_rect);
+                format!(
+                    "{:11} {:11} {:11} {:11} {:11} {:11}\n",
+                    r.min.x,
+                    r.min.y,
+                    r.max.x,
+                    r.max.y,
+                    if g.focused { "current" } else { "notcurrent" },
+                    if g.hidden { "hidden" } else { "visible" },
+                )
+                .into_bytes()
+            }
             DevNode::ConsCtl => if g.cons_raw { b"raw\n".to_vec() } else { b"cooked\n".to_vec() },
             DevNode::Label => format!("{}\n", g.label).into_bytes(),
             DevNode::Scroll => g.scroll.render().into_bytes(),
