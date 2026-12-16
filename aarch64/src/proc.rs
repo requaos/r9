@@ -102,7 +102,7 @@ const _: () = assert!(port::MAX_WAITERS == MAX_PROCS);
 /// Open fd slots per proc (init's closefds closes
 /// 3..29 — the table must hold fds through 29 without making that fatal;
 /// pipe+dup flows hold several at once).
-pub const MAX_FDS: usize = 32;
+pub const MAX_FDS: usize = 100;
 /// A 48 KiB slot includes a low guard page and 44 KiB of usable stack. The
 /// in-kernel `#M` loopback nests the 9P server and sealed transport inside a
 /// live client syscall. The mesh bootstrap also decodes a full message on
@@ -1727,12 +1727,7 @@ impl Proc {
     /// target close-dispatches `c` HERE (same leak rule) and returns
     /// None (the caller names the error).
     pub fn fd_install_at(&mut self, fd: u64, c: Chan) -> Option<Option<Chan>> {
-        if fd as usize >= MAX_FDS {
-            port::namec::close_chan(&c);
-            return None;
-        }
-        let node = LockNode::new();
-        Some(self.fd_group.lock(&node).store(fd, c))
+        install_fd_at(&self.fd_group, fd, c)
     }
 
     /// sys_pipe's pair (donor newfd2): the two lowest free slots found
@@ -3408,6 +3403,16 @@ pub fn kproc_sleep_ms(ms: u64) {
         let _ = ms;
         block();
     }
+}
+
+/// `Proc::fd_install_at`'s table half: an out-of-range `fd` closes `c` and returns None.
+pub fn install_fd_at(group: &Lock<FdGroup<MAX_FDS>>, fd: u64, c: Chan) -> Option<Option<Chan>> {
+    if fd as usize >= MAX_FDS {
+        port::namec::close_chan(&c);
+        return None;
+    }
+    let node = LockNode::new();
+    Some(group.lock(&node).store(fd, c))
 }
 
 /// Share a single empty fd group among exiting processes until their slots
@@ -5160,7 +5165,7 @@ mod sem_tests {
 /// release_fd_group call on its own handle.
 #[cfg(test)]
 mod fdgrp_release_tests {
-    use super::{MAX_FDS, empty_fdgroup, release_fd_group, split_fd_group_in_place};
+    use super::{MAX_FDS, empty_fdgroup, install_fd_at, release_fd_group, split_fd_group_in_place};
     use alloc::sync::Arc;
     use port::dat::{Chan, ORDWR};
     use port::fdgrp::FdGroup;
@@ -5424,6 +5429,43 @@ mod fdgrp_release_tests {
         });
         assert_eq!(closes, 2, "both duplicates close");
         assert!(at_eof(&mut reader));
+    }
+
+    /// A pipe's write end and its reader, ungrouped.
+    fn pipe_writer() -> (Chan, Chan) {
+        let dir = devpipe::attach();
+        let c0 = devpipe::walk(&dir, b"data").expect("walk data");
+        let c1 = devpipe::walk(&dir, b"data1").expect("walk data1");
+        let reader = namec::open_chan(&c0, ORDWR).expect("open data");
+        let writer = namec::open_chan(&c1, ORDWR).expect("open data1");
+        (writer, reader)
+    }
+
+    #[test]
+    fn the_table_holds_fd_99_and_refuses_fd_100_closing_the_chan() {
+        assert_eq!(MAX_FDS, 100);
+        let g = empty();
+        let (writer, mut reader) = pipe_writer();
+        assert!(matches!(install_fd_at(&g, 99, writer), Some(None)), "fd 99 installs");
+        {
+            let node = LockNode::new();
+            assert!(g.lock(&node).get(99).is_some());
+        }
+        assert!(!at_eof(&mut reader), "the installed writer stays open");
+
+        let (writer, mut reader) = pipe_writer();
+        assert!(install_fd_at(&g, 100, writer).is_none(), "fd 100 is refused");
+        assert!(at_eof(&mut reader), "the refused chan is closed");
+    }
+
+    #[test]
+    fn deep_copy_preserves_fd_99() {
+        let g = empty();
+        let (writer, _reader) = pipe_writer();
+        assert!(matches!(install_fd_at(&g, 99, writer), Some(None)), "fd 99 installs");
+        let node = LockNode::new();
+        let copy = g.lock(&node).deep_copy();
+        assert!(copy.get(99).is_some(), "the RFFDG copy keeps fd 99");
     }
 }
 

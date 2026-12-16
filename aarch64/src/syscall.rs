@@ -2651,7 +2651,7 @@ fn sys_exits(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
 /// cannot wait for its own Tclunk while exiting.
 pub(crate) fn exit_tail(proc: &mut Proc, msg: &[u8]) -> ! {
     // Detach + last-sharer sweep (see the doc comment).  The replacement
-    // is the SHARED empty group (proc.rs's empty_fdgroup): a fresh 32-slot
+    // is the SHARED empty group (proc.rs's empty_fdgroup): a fresh MAX_FDS-slot
     // table per exit was ~6 KB of heap retained per husk, and the tier-1
     // sweep's ~200 fork+exit cycles measured the arena wall — a dead proc
     // never touches its group, so the sharing is never observed.  The
