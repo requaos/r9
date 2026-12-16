@@ -1,0 +1,2001 @@
+# devdraw characterization (H8c-1); regenerate with DEVDRAW_CHARACTERIZATION_BLESS=1
+
+## alloc, free, ids, packet framing
+[1] open new ORDWR
+  ok client c1
+  clients 1 state #83093b1faf159c01
+  c1 fb 48x32 #4f5e5334f06a5595 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[2] c1 open data mode=2
+  ok
+  clients 1 state #83093b1faf159c01
+[3] h0 read ctl len=143
+  err "devdraw: draw read too short"
+  clients 1 state #83093b1faf159c01
+[4] h0 read ctl len=144
+  ok 144 "          1           0    r8g8b8a8           0           0           0          48          32           0           0          48          32 "
+  clients 1 state #83093b1faf159c01
+[5] h0 read ctl len=144
+  err "devdraw: unknown id for draw image"
+  clients 1 state #83093b1faf159c01
+[6] h1 write b 1 rgba32 8x8 red (51 bytes)
+  ok 51
+  clients 1 state #86263fead3e85d4e
+  c1 img 1 id=1 r=(0,0)-(8,8) clip=(0,0)-(8,8) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=64 #1503c643508e8ea5
+[7] h1 write b 1 again (in use) (51 bytes)
+  err "devdraw: image id in use"
+  clients 1 state #86263fead3e85d4e
+[8] h1 write b 0 (screen id) (51 bytes)
+  err "devdraw: image id in use"
+  clients 1 state #86263fead3e85d4e
+[9] h1 write b 2 screen 1 (51 bytes)
+  err "devdraw: unknown id for draw screen"
+  clients 1 state #86263fead3e85d4e
+[10] h1 write b 2 screen 0x10000 (low 16 bits zero) (51 bytes)
+  ok 51
+  clients 1 state #06353cd98cb90fb1
+  c1 img 2 id=2 r=(0,0)-(4,4) clip=(0,0)-(4,4) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=16 #308753ea3d503385
+[11] h1 write f 2 (5 bytes)
+  ok 5
+  clients 1 state #86263fead3e85d4e
+  c1 img 2 gone
+[12] h1 write b 2 bad chan (51 bytes)
+  err "devdraw: unknown image channel"
+  clients 1 state #86263fead3e85d4e
+[13] h1 write b 2 empty rect (51 bytes)
+  err "devdraw: bad rectangle"
+  clients 1 state #86263fead3e85d4e
+[14] h1 write b 2 inverted rect (51 bytes)
+  err "devdraw: bad rectangle"
+  clients 1 state #86263fead3e85d4e
+[15] h1 write b 2 too wide (51 bytes)
+  err "devdraw: bad rectangle"
+  clients 1 state #86263fead3e85d4e
+[16] h1 write b 2 too many pixels (51 bytes)
+  err "devdraw: bad rectangle"
+  clients 1 state #86263fead3e85d4e
+[17] h1 write b 2 repl 1x1 (51 bytes)
+  ok 51
+  clients 1 state #d2c5642944e7addd
+  c1 img 2 id=2 r=(0,0)-(1,1) clip=(-100,-100)-(100,100) repl=1 origin=(0,0) chan=r8g8b8a8 gpu=None px=1 #988ce9653d8437db
+[18] h1 write b 3 clip intersect (51 bytes)
+  ok 51
+  clients 1 state #6f6b12afbf08b93b
+  c1 img 3 id=3 r=(2,2)-(10,10) clip=(2,2)-(5,5) repl=0 origin=(2,2) chan=r8g8b8a8 gpu=None px=64 #da5b3a56c0971925
+[19] h1 write b 4 disjoint clip (51 bytes)
+  ok 51
+  clients 1 state #53c7daac0e3aa7a9
+  c1 img 4 id=4 r=(0,0)-(4,4) clip=(0,0)-(0,0) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=16 #02136e2daf4a98a5
+[20] h1 write b 5 grey8 (51 bytes)
+  ok 51
+  clients 1 state #8a3d3bf3adda9161
+  c1 img 5 id=5 r=(0,0)-(4,4) clip=(0,0)-(4,4) repl=0 origin=(0,0) chan=k8 gpu=None px=16 #8b5cad3f673dd625
+[21] h1 write b 6 cmap8 (51 bytes)
+  ok 51
+  clients 1 state #7b6ee0106571aebc
+  c1 img 6 id=6 r=(0,0)-(4,4) clip=(0,0)-(4,4) repl=0 origin=(0,0) chan=m8 gpu=None px=16 #00c2debdb3990aa5
+[22] h1 write b 7 rgb16 negative origin (51 bytes)
+  ok 51
+  clients 1 state #7e3f3bc7626ec1ef
+  c1 img 7 id=7 r=(-2,-2)-(3,3) clip=(-2,-2)-(3,3) repl=0 origin=(-2,-2) chan=r5g6b5 gpu=None px=25 #71031bc906d43e40
+[23] h1 write b 8 grey1 (51 bytes)
+  ok 51
+  clients 1 state #e9363b6955e33706
+  c1 img 8 id=8 r=(0,0)-(13,3) clip=(0,0)-(13,3) repl=0 origin=(0,0) chan=k1 gpu=None px=39 #76514ad9d9ee9799
+[24] h1 write b 1000 xrgb32 (51 bytes)
+  ok 51
+  clients 1 state #982f0f21917692ff
+  c1 img 1000 id=1000 r=(0,0)-(2,2) clip=(0,0)-(2,2) repl=0 origin=(0,0) chan=x8r8g8b8 gpu=None px=4 #f2cc7cfcdb8ba085
+[25] h1 write b u32::MAX (51 bytes)
+  ok 51
+  clients 1 state #6fe99790afc3feec
+  c1 img 4294967295 id=4294967295 r=(0,0)-(1,1) clip=(0,0)-(1,1) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=1 #9d867aad2b3af6f5
+[26] h0 write ctl infoid 3 (4 bytes)
+  ok 4
+  clients 1 state #6fe99790afc3feec
+[27] h0 read ctl len=144
+  ok 144 "          1           3    r8g8b8a8           0           2           2          10          10           2           2           5           5 "
+  clients 1 state #6fe99790afc3feec
+[28] h0 write ctl infoid 99 (4 bytes)
+  ok 4
+  clients 1 state #6fe99790afc3feec
+[29] h0 read ctl len=144
+  err "devdraw: unknown id for draw image"
+  clients 1 state #6fe99790afc3feec
+[30] h0 write ctl infoid 2 (4 bytes)
+  ok 4
+  clients 1 state #6fe99790afc3feec
+[31] h0 read ctl len=200
+  ok 144 "          1           2    r8g8b8a8           1           0           0           1           1        -100        -100         100         100 "
+  clients 1 state #6fe99790afc3feec
+[32] h1 write f 0 (no-op) (5 bytes)
+  ok 5
+  clients 1 state #6fe99790afc3feec
+[33] h1 write f 99 unknown (5 bytes)
+  err "devdraw: unknown id for draw image"
+  clients 1 state #6fe99790afc3feec
+[34] h1 write f 3 (5 bytes)
+  ok 5
+  clients 1 state #d41ec33a397e7362
+  c1 img 3 gone
+[35] h1 write f 3 again (5 bytes)
+  err "devdraw: unknown id for draw image"
+  clients 1 state #d41ec33a397e7362
+[36] h0 write ctl infoid 3 (4 bytes)
+  ok 4
+  clients 1 state #d41ec33a397e7362
+[37] h0 read ctl len=144
+  err "devdraw: unknown id for draw image"
+  clients 1 state #d41ec33a397e7362
+[38] h1 write b 3 reuse with new geometry (51 bytes)
+  ok 51
+  clients 1 state #46cfc79d120d30a0
+  c1 img 3 id=3 r=(1,1)-(3,9) clip=(1,1)-(3,9) repl=0 origin=(1,1) chan=k8 gpu=None px=16 #cbfb47d47c2d50a5
+[39] h0 write ctl infoid 3 (4 bytes)
+  ok 4
+  clients 1 state #46cfc79d120d30a0
+[40] h0 read ctl len=144
+  ok 144 "          1           3          k8           0           1           1           3           9           1           1           3           9 "
+  clients 1 state #46cfc79d120d30a0
+[41] h1 write c 1 repl on, wide clip (22 bytes)
+  ok 22
+  clients 1 state #a7acab698f0ec257
+  c1 img 1 id=1 r=(0,0)-(8,8) clip=(-5,-5)-(50,50) repl=1 origin=(0,0) chan=r8g8b8a8 gpu=None px=64 #1503c643508e8ea5
+[42] h1 write c 1 repl off, clip intersects (22 bytes)
+  ok 22
+  clients 1 state #3c2ee9aaba6f54f8
+  c1 img 1 id=1 r=(0,0)-(8,8) clip=(2,2)-(8,8) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=64 #1503c643508e8ea5
+[43] h1 write c 1 disjoint clip (22 bytes)
+  ok 22
+  clients 1 state #59654a4e0c749f00
+  c1 img 1 id=1 r=(0,0)-(8,8) clip=(0,0)-(0,0) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=64 #1503c643508e8ea5
+[44] h1 write c 0 screen (22 bytes)
+  ok 22
+  clients 1 state #47f58a9776280d17
+  c1 fb 48x32 #4f5e5334f06a5595 screen r=(0,0)-(48,32) clip=(1,1)-(40,30) repl=1 origin=(0,0) chan=r8g8b8a8 gpu=None
+[45] h1 write c 99 unknown (22 bytes)
+  err "devdraw: unknown id for draw image"
+  clients 1 state #47f58a9776280d17
+[46] h1 write o 4 move (21 bytes)
+  ok 21
+  clients 1 state #d567f670ff900fae
+  c1 img 4 id=4 r=(10,10)-(14,14) clip=(0,0)-(0,0) repl=0 origin=(1,2) chan=r8g8b8a8 gpu=None px=16 #02136e2daf4a98a5
+[47] h1 write o 0 screen origin (21 bytes)
+  ok 21
+  clients 1 state #f1fc2cb2d8037029
+  c1 fb 48x32 #4f5e5334f06a5595 screen r=(0,0)-(48,32) clip=(1,1)-(40,30) repl=1 origin=(5,6) chan=r8g8b8a8 gpu=None
+[48] h1 write o 99 unknown (21 bytes)
+  err "devdraw: unknown id for draw image"
+  clients 1 state #f1fc2cb2d8037029
+[49] h1 write o 4 overflow (21 bytes)
+  err "devdraw: bad rectangle"
+  clients 1 state #f1fc2cb2d8037029
+[50] h0 write ctl infoid 4 (4 bytes)
+  ok 4
+  clients 1 state #f1fc2cb2d8037029
+[51] h0 read ctl len=144
+  ok 144 "          1           4    r8g8b8a8           0          10          10          14          14           0           0           0           0 "
+  clients 1 state #f1fc2cb2d8037029
+[52] h0 write ctl infoid 0 (4 bytes)
+  ok 4
+  clients 1 state #f1fc2cb2d8037029
+[53] h0 read ctl len=144
+  ok 144 "          1           0    r8g8b8a8           1           0           0          48          32           1           1          40          30 "
+  clients 1 state #f1fc2cb2d8037029
+[54] h1 write D 1 (2 bytes)
+  ok 2
+  clients 1 state #f1fc2cb2d8037029
+[55] h1 write D short (buffered) (1 bytes)
+  ok 1
+  clients 1 state #f1fc2cb2d8037029
+[56] h1 write D completed (1 bytes)
+  ok 1
+  clients 1 state #f1fc2cb2d8037029
+[57] h1 write f 5 first 3 bytes (buffered) (3 bytes)
+  ok 3
+  clients 1 state #f1fc2cb2d8037029
+[58] h1 write f 5 rest (2 bytes)
+  ok 2
+  clients 1 state #bac36847124aa469
+  c1 img 5 gone
+[59] h1 write f 6, f 99, f 7 in one write (15 bytes)
+  err "devdraw: unknown id for draw image"
+  clients 1 state #aa5c175bab014320
+  c1 img 6 gone
+[60] h1 write unknown opcode z (1 bytes)
+  err "devdraw: unsupported draw opcode"
+  clients 1 state #aa5c175bab014320
+[61] h1 write n with empty name (6 bytes)
+  err "devdraw: short draw message"
+  clients 1 state #aa5c175bab014320
+[62] h1 write N with empty name (7 bytes)
+  err "devdraw: short draw message"
+  clients 1 state #aa5c175bab014320
+[63] h1 write c partial (buffered) (5 bytes)
+  ok 5
+  clients 1 state #aa5c175bab014320
+[64] h1 write v after pending c bytes (1 bytes)
+  ok 1
+  clients 1 state #aa5c175bab014320
+[65] h1 write stream buffer overflow (4194305 bytes)
+  err "devdraw: draw stream buffer full"
+  clients 1 state #aa5c175bab014320
+[66] h1 write O S then f 7 (7 bytes)
+  ok 7
+  clients 1 state #aa5c175bab014320
+[67] close h0
+  clients 1 state #aa5c175bab014320
+[68] close h1
+  clients 0 state #08f44b07b5901a25
+  c1 gone
+  c1 img 1 gone
+  c1 img 2 gone
+  c1 img 3 gone
+  c1 img 4 gone
+  c1 img 7 gone
+  c1 img 8 gone
+  c1 img 1000 gone
+  c1 img 4294967295 gone
+
+## draw, load, readback, colormap
+[1] open new ORDWR
+  ok client c1
+  clients 1 state #83093b1faf159c01
+  c1 fb 48x32 #4f5e5334f06a5595 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[2] c1 open data mode=2
+  ok
+  clients 1 state #83093b1faf159c01
+[3] h1 write b 1 red (51 bytes)
+  ok 51
+  clients 1 state #86263fead3e85d4e
+  c1 img 1 id=1 r=(0,0)-(8,8) clip=(0,0)-(8,8) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=64 #1503c643508e8ea5
+[4] h1 write b 2 repl blue (51 bytes)
+  ok 51
+  clients 1 state #eeb8c0b374eb49c5
+  c1 img 2 id=2 r=(0,0)-(1,1) clip=(-9999,-9999)-(9999,9999) repl=1 origin=(0,0) chan=r8g8b8a8 gpu=None px=1 #988ce9653d8437db
+[5] h1 write b 3 repl grey8 mask (51 bytes)
+  ok 51
+  clients 1 state #52b981bdc8a01891
+  c1 img 3 id=3 r=(0,0)-(1,1) clip=(-9999,-9999)-(9999,9999) repl=1 origin=(0,0) chan=k8 gpu=None px=1 #bfd11867073c76fa
+[6] h1 write b 4 half alpha (51 bytes)
+  ok 51
+  clients 1 state #74672b4c2209a0f8
+  c1 img 4 id=4 r=(0,0)-(8,8) clip=(0,0)-(8,8) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=64 #8e998f63c54bb725
+[7] h1 write b 5 repl clear (51 bytes)
+  ok 51
+  clients 1 state #e2afd710c1d341d4
+  c1 img 5 id=5 r=(0,0)-(1,1) clip=(-9999,-9999)-(9999,9999) repl=1 origin=(0,0) chan=r8g8b8a8 gpu=None px=1 #4d25767f9dce13f5
+[8] h1 write b 6 grey8 (51 bytes)
+  ok 51
+  clients 1 state #1e48ce20d58dcc16
+  c1 img 6 id=6 r=(0,0)-(6,3) clip=(0,0)-(6,3) repl=0 origin=(0,0) chan=k8 gpu=None px=18 #48f3a51dfb16a8d5
+[9] h1 write b 7 grey1 (51 bytes)
+  ok 51
+  clients 1 state #e64d2aa906c4385c
+  c1 img 7 id=7 r=(1,0)-(12,2) clip=(1,0)-(12,2) repl=0 origin=(1,0) chan=k1 gpu=None px=22 #946a17e68dd18b35
+[10] h1 write b 8 Y target (51 bytes)
+  ok 51
+  clients 1 state #45911a777ad62b02
+  c1 img 8 id=8 r=(0,0)-(4,2) clip=(0,0)-(4,2) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=8 #f61d95b60d0bc9e5
+[11] h1 write d screen <- 1 (45 bytes)
+  ok 45
+  clients 1 state #ffbf732ed5bf2eb7
+  c1 fb 48x32 #3df26fb07dc3b915 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[12] h1 write d screen <- 2 mask 3 (45 bytes)
+  ok 45
+  clients 1 state #a1f2e9821d4227e4
+  c1 fb 48x32 #9390ce704c761915 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[13] h1 write d screen <- 4 SoverD alpha (45 bytes)
+  ok 45
+  clients 1 state #22455ac6ee2cc720
+  c1 fb 48x32 #7b51357d0b59a315 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[14] h1 write y 1 ramp (85 bytes)
+  ok 85
+  clients 1 state #47f31d8f3583eeea
+  c1 img 1 id=1 r=(0,0)-(8,8) clip=(0,0)-(8,8) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=64 #b41da68aea7c80b5
+[15] h1 write d screen <- 1 (after y) (45 bytes)
+  ok 45
+  clients 1 state #704aef2bb8d4f0da
+  c1 fb 48x32 #eaba868ab64ff6a5 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[16] h1 write v presents itself (1 bytes)
+  ok 1
+  scanout 48x32 #eaba868ab64ff6a5 rect=(0,0)-(32,8) fb=c1
+  clients 1 state #704aef2bb8d4f0da
+[17] h1 write v nothing dirty (1 bytes)
+  ok 1
+  clients 1 state #704aef2bb8d4f0da
+[18] h1 write d 4 <- 1 (offscreen) (45 bytes)
+  ok 45
+  clients 1 state #61f43fdef618638c
+  c1 img 4 id=4 r=(0,0)-(8,8) clip=(0,0)-(8,8) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=64 #b41da68aea7c80b5
+[19] h1 write v offscreen only (1 bytes)
+  ok 1
+  clients 1 state #61f43fdef618638c
+[20] h1 write O S, d screen <- 4 (47 bytes)
+  ok 47
+  clients 1 state #5f8b560a391bb7e7
+  c1 fb 48x32 #79e6d34674197c35 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[21] h1 write O 0xff, d skipped (47 bytes)
+  ok 47
+  clients 1 state #5f8b560a391bb7e7
+[22] h1 write d after op reset (45 bytes)
+  ok 45
+  clients 1 state #fc13ec2e3a23778e
+  c1 fb 48x32 #489dd6ccbde27f25 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[23] h1 write O DoutS with clear source (skipped) (47 bytes)
+  ok 47
+  clients 1 state #fc13ec2e3a23778e
+[24] h1 write d bad dst (45 bytes)
+  err "devdraw: unknown id for draw image"
+  clients 1 state #fc13ec2e3a23778e
+[25] h1 write d bad src (45 bytes)
+  err "devdraw: unknown id for draw image"
+  clients 1 state #fc13ec2e3a23778e
+[26] h1 write d bad mask (45 bytes)
+  err "devdraw: unknown id for draw image"
+  clients 1 state #fc13ec2e3a23778e
+[27] h1 write d all bad (45 bytes)
+  err "devdraw: unknown id for draw image"
+  clients 1 state #fc13ec2e3a23778e
+[28] h1 write d clipped away (45 bytes)
+  ok 45
+  clients 1 state #fc13ec2e3a23778e
+[29] h1 write d grey8 <- rgba (45 bytes)
+  ok 45
+  clients 1 state #ab9153d18cf3cbce
+  c1 img 6 id=6 r=(0,0)-(6,3) clip=(0,0)-(6,3) repl=0 origin=(0,0) chan=k8 gpu=None px=18 #a30de2aedae20e1b
+[30] h1 write d grey1 <- screen (45 bytes)
+  ok 45
+  clients 1 state #ab9153d18cf3cbce
+[31] h1 write d 1 <- 1 overlapping (dst below-right of src) (45 bytes)
+  ok 45
+  clients 1 state #8d102254cf3b1fbc
+  c1 img 1 id=1 r=(0,0)-(8,8) clip=(0,0)-(8,8) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=64 #77a54ebedc401415
+[32] h1 write d 1 <- 1 overlapping (dst above-left of src) (45 bytes)
+  ok 45
+  clients 1 state #c62265f8f2d85050
+  c1 img 1 id=1 r=(0,0)-(8,8) clip=(0,0)-(8,8) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=64 #ed72794b1334e996
+[33] h1 write d screen <- screen overlapping (45 bytes)
+  ok 45
+  clients 1 state #64f7692370b2a832
+  c1 fb 48x32 #87c8804d3cf8f525 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[34] h1 write Y 8 literal+copy (28 bytes)
+  ok 28
+  clients 1 state #92fc5cf6bc1d5f87
+  c1 img 8 id=8 r=(0,0)-(4,2) clip=(0,0)-(4,2) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=8 #f4279b53971404b5
+[35] h1 write Y 8 truncated (buffered) (24 bytes)
+  ok 24
+  clients 1 state #92fc5cf6bc1d5f87
+[36] h1 write Y 8 rest (4 bytes)
+  ok 4
+  clients 1 state #92fc5cf6bc1d5f87
+[37] h1 write Y bad id (28 bytes)
+  err "devdraw: unknown id for draw image"
+  clients 1 state #92fc5cf6bc1d5f87
+[38] h1 write y bad id (25 bytes)
+  err "devdraw: unknown id for draw image"
+  clients 1 state #92fc5cf6bc1d5f87
+[39] h1 write y outside image (121 bytes)
+  err "devdraw: bad rectangle"
+  clients 1 state #92fc5cf6bc1d5f87
+[40] h1 write y empty rect (21 bytes)
+  err "devdraw: bad rectangle"
+  clients 1 state #92fc5cf6bc1d5f87
+[41] h1 write y grey8 (39 bytes)
+  ok 39
+  clients 1 state #21ae871a17f01faa
+  c1 img 6 id=6 r=(0,0)-(6,3) clip=(0,0)-(6,3) repl=0 origin=(0,0) chan=k8 gpu=None px=18 #7e621dfdde2362be
+[42] h1 write y grey1 (25 bytes)
+  ok 25
+  clients 1 state #045492c838411fd7
+  c1 img 7 id=7 r=(1,0)-(12,2) clip=(1,0)-(12,2) repl=0 origin=(1,0) chan=k1 gpu=None px=22 #3c53db2878763796
+[43] h1 write y screen (85 bytes)
+  ok 85
+  clients 1 state #0d486712faac48a2
+  c1 fb 48x32 #f45776421a474535 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[44] h1 write v after y screen (1 bytes)
+  ok 1
+  scanout 48x32 #f45776421a474535 rect=(0,4)-(44,24) fb=c1
+  clients 1 state #0d486712faac48a2
+[45] h1 write r 1 (21 bytes)
+  ok 21
+  clients 1 state #0d486712faac48a2
+[46] h1 read data len=64
+  ok 32 ff0000ffff0000ffff0000ffff0000ffff0000ffff548453ff558552ff568651
+  clients 1 state #0d486712faac48a2
+[47] h1 read data len=64
+  err "devdraw: no draw data"
+  clients 1 state #0d486712faac48a2
+[48] h1 write r screen whole (21 bytes)
+  ok 21
+  clients 1 state #0d486712faac48a2
+[49] h1 read data len=16
+  err "devdraw: draw read too short"
+  clients 1 state #0d486712faac48a2
+[50] h1 read data len=6144
+  ok 6144 #817f9b4eb679bc05
+  clients 1 state #0d486712faac48a2
+[51] h1 write r grey8 (21 bytes)
+  ok 21
+  clients 1 state #0d486712faac48a2
+[52] h1 read data len=64
+  ok 18 102030405060010203040506f0e0d0c0b0a0
+  clients 1 state #0d486712faac48a2
+[53] h1 write r grey1 (21 bytes)
+  ok 21
+  clients 1 state #0d486712faac48a2
+[54] h1 read data len=64
+  ok 4 2ac05530
+  clients 1 state #0d486712faac48a2
+[55] h1 write r Y target (21 bytes)
+  ok 21
+  clients 1 state #0d486712faac48a2
+[56] h1 read data len=64
+  ok 32 112233ff112233ff112233ff112233ff112233ff112233ff112233ff112233ff
+  clients 1 state #0d486712faac48a2
+[57] h1 write r outside (21 bytes)
+  err "devdraw: readimage outside image"
+  clients 1 state #0d486712faac48a2
+[58] h1 read data len=64
+  err "devdraw: no draw data"
+  clients 1 state #0d486712faac48a2
+[59] h1 write r bad id (21 bytes)
+  err "devdraw: unknown id for draw image"
+  clients 1 state #0d486712faac48a2
+[60] h1 write r empty (21 bytes)
+  ok 21
+  clients 1 state #0d486712faac48a2
+[61] h1 read data len=64
+  ok 0 
+  clients 1 state #0d486712faac48a2
+[62] c1 open colormap mode=2
+  ok
+  clients 1 state #0d486712faac48a2
+[63] h2 read colormap len=12288
+  ok 12288 #70a04ba161b8b12d line1="          1           1           1           1"
+  clients 1 state #0d486712faac48a2
+[64] h2 write colormap 1 red, 2 mixed bases (24 bytes)
+  ok 24
+  clients 1 state #0d486712faac48a2
+[65] h2 write colormap index out of range (10 bytes)
+  err "devdraw: bad colormap line"
+  clients 1 state #0d486712faac48a2
+[66] h2 read colormap len=12288
+  ok 12288 #002a86ca4cc11ecb line1="          1         255           0           0"
+  clients 1 state #0d486712faac48a2
+[67] h1 write b 9 cmap8 red (nearest index) (51 bytes)
+  ok 51
+  clients 1 state #49b1c11273db5aa6
+  c1 img 9 id=9 r=(0,0)-(2,2) clip=(0,0)-(2,2) repl=0 origin=(0,0) chan=m8 gpu=None px=4 #bcc941082279871d
+[68] h1 write r 9 (21 bytes)
+  ok 21
+  clients 1 state #49b1c11273db5aa6
+[69] h1 read data len=64
+  ok 4 01010101
+  clients 1 state #49b1c11273db5aa6
+[70] h1 write d cmap8 <- rgba (45 bytes)
+  ok 45
+  clients 1 state #6f58c32d824357f6
+  c1 img 9 id=9 r=(0,0)-(2,2) clip=(0,0)-(2,2) repl=0 origin=(0,0) chan=m8 gpu=None px=4 #2034ba0a0e208d64
+[71] h1 write r 9 after draw (21 bytes)
+  ok 21
+  clients 1 state #6f58c32d824357f6
+[72] h1 read data len=64
+  ok 4 01010164
+  clients 1 state #6f58c32d824357f6
+[73] h0 write ctl infoid 9 (4 bytes)
+  ok 4
+  clients 1 state #6f58c32d824357f6
+[74] h0 read ctl len=144
+  ok 144 "          1           9          m8           0           0           0           2           2           0           0           2           2 "
+  clients 1 state #6f58c32d824357f6
+[75] close h0
+  clients 1 state #6f58c32d824357f6
+[76] close h1
+  clients 1 state #6f58c32d824357f6
+[77] close h2
+  clients 0 state #08f44b07b5901a25
+  c1 gone
+  c1 img 1 gone
+  c1 img 2 gone
+  c1 img 3 gone
+  c1 img 4 gone
+  c1 img 5 gone
+  c1 img 6 gone
+  c1 img 7 gone
+  c1 img 8 gone
+  c1 img 9 gone
+
+## named images across clients (legacy mirror)
+[1] open new ORDWR
+  ok client c1
+  clients 1 state #83093b1faf159c01
+  c1 fb 48x32 #4f5e5334f06a5595 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[2] c1 open data mode=1
+  ok
+  clients 1 state #83093b1faf159c01
+[3] open new ORDWR
+  ok client c2
+  clients 2 state #241d097ef69eba3e
+  c2 fb 48x32 #4f5e5334f06a5595 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[4] c2 open data mode=2
+  ok
+  clients 2 state #241d097ef69eba3e
+[5] open new ORDWR
+  ok client c3
+  clients 3 state #97beb1284bc3ba5c
+  c3 fb 48x32 #4f5e5334f06a5595 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[6] c3 open data mode=1
+  ok
+  clients 3 state #97beb1284bc3ba5c
+[7] h1 write c1 b 1 (51 bytes)
+  ok 51
+  clients 3 state #3fcbb76356b1a3ea
+  c1 img 1 id=1 r=(4,4)-(20,20) clip=(4,4)-(20,20) repl=0 origin=(4,4) chan=r8g8b8a8 gpu=None px=256 #511ac9a0f0dbdb25
+[8] h1 write c1 b 2 (51 bytes)
+  ok 51
+  clients 3 state #a9bc1346f1ae7730
+  c1 img 2 id=2 r=(0,0)-(8,8) clip=(0,0)-(8,8) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=64 #da5b3a56c0971925
+[9] h1 write c1 d screen <- 1 (45 bytes)
+  ok 45
+  clients 3 state #a9bc1346f1ae7730
+[10] h1 write c1 N publish 1 win.1 (12 bytes)
+  ok 12
+  clients 3 state #a9bc1346f1ae7730
+[11] h1 write c1 N publish screen (15 bytes)
+  ok 15
+  clients 3 state #a9bc1346f1ae7730
+[12] h1 write c1 N publish unknown id (12 bytes)
+  err "devdraw: unknown id for draw image"
+  clients 3 state #a9bc1346f1ae7730
+[13] h3 write c2 n 5 win.1 (11 bytes)
+  ok 11
+  clients 3 state #5fe1f74c36e631e9
+  c2 img 5 id=5 r=(4,4)-(20,20) clip=(4,4)-(20,20) repl=0 origin=(4,4) chan=r8g8b8a8 gpu=None px=256 #511ac9a0f0dbdb25
+[14] h2 read ctl len=144
+  ok 144 "          2           5    r8g8b8a8           0           4           4          20          20           4           4          20          20 "
+  clients 3 state #5fe1f74c36e631e9
+[15] h2 read ctl len=144
+  err "devdraw: unknown id for draw image"
+  clients 3 state #5fe1f74c36e631e9
+[16] h3 write c2 n 6 nosuch (12 bytes)
+  err "devdraw: no image with that name"
+  clients 3 state #5fe1f74c36e631e9
+[17] h3 write c2 n 0 win.1 (11 bytes)
+  err "devdraw: unknown id for draw image"
+  clients 3 state #5fe1f74c36e631e9
+[18] h3 write c2 n 0 nosuch (name checked first) (12 bytes)
+  err "devdraw: no image with that name"
+  clients 3 state #5fe1f74c36e631e9
+[19] h3 write c2 n 5 again (id in use) (11 bytes)
+  err "devdraw: unknown id for draw image"
+  clients 3 state #5fe1f74c36e631e9
+[20] h3 write c2 b 3 (51 bytes)
+  ok 51
+  clients 3 state #69f53192472e5db7
+  c2 img 3 id=3 r=(0,0)-(4,4) clip=(0,0)-(4,4) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=16 #308753ea3d503385
+[21] h3 write c2 n onto existing b id (11 bytes)
+  err "devdraw: unknown id for draw image"
+  clients 3 state #69f53192472e5db7
+[22] h3 write c2 y 5 (mirrors into c1 img 1 + screen) (85 bytes)
+  ok 85
+  clients 3 state #6c53dd778b902434
+  c1 fb 48x32 #4c66be6d084619f5 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+  c1 img 1 id=1 r=(4,4)-(20,20) clip=(4,4)-(20,20) repl=0 origin=(4,4) chan=r8g8b8a8 gpu=None px=256 #48bcaa0de281ad85
+  c2 img 5 id=5 r=(4,4)-(20,20) clip=(4,4)-(20,20) repl=0 origin=(4,4) chan=r8g8b8a8 gpu=None px=256 #48bcaa0de281ad85
+[23] h3 write c2 d 5 <- 3 (mirrors) (45 bytes)
+  ok 45
+  clients 3 state #10cefd4466d4acbf
+  c1 fb 48x32 #fe769e6ce10228d5 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+  c1 img 1 id=1 r=(4,4)-(20,20) clip=(4,4)-(20,20) repl=0 origin=(4,4) chan=r8g8b8a8 gpu=None px=256 #b65731c02c591865
+  c2 img 5 id=5 r=(4,4)-(20,20) clip=(4,4)-(20,20) repl=0 origin=(4,4) chan=r8g8b8a8 gpu=None px=256 #b65731c02c591865
+[24] h3 write c2 d own screen (45 bytes)
+  ok 45
+  clients 3 state #d25f05755599ff04
+  c2 fb 48x32 #b4236d8d93e547cd screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[25] h3 write c2 d 3 <- 5 (alias as source) (45 bytes)
+  ok 45
+  clients 3 state #7668ac191f248054
+  c2 img 3 id=3 r=(0,0)-(4,4) clip=(0,0)-(4,4) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=16 #e97b040679825f05
+[26] h3 write c2 c 5 (clip on alias, not mirrored) (22 bytes)
+  ok 22
+  clients 3 state #473ae2f30263c6aa
+  c2 img 5 id=5 r=(4,4)-(20,20) clip=(6,6)-(12,12) repl=0 origin=(4,4) chan=r8g8b8a8 gpu=None px=256 #b65731c02c591865
+[27] h3 write c2 d 5 <- own screen, clipped by alias clipr (mirrors) (45 bytes)
+  ok 45
+  clients 3 state #a414cf2be0d3a1be
+  c1 fb 48x32 #6ae10bdee8de413d screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+  c1 img 1 id=1 r=(4,4)-(20,20) clip=(4,4)-(20,20) repl=0 origin=(4,4) chan=r8g8b8a8 gpu=None px=256 #285f704ea4f53ecd
+  c2 img 5 id=5 r=(4,4)-(20,20) clip=(6,6)-(12,12) repl=0 origin=(4,4) chan=r8g8b8a8 gpu=None px=256 #285f704ea4f53ecd
+[28] h3 write c2 c 5 back to full (22 bytes)
+  ok 22
+  clients 3 state #93fdad86d20b6fc8
+  c2 img 5 id=5 r=(4,4)-(20,20) clip=(4,4)-(20,20) repl=0 origin=(4,4) chan=r8g8b8a8 gpu=None px=256 #285f704ea4f53ecd
+[29] h3 write c2 v (presents c1) (1 bytes)
+  ok 1
+  scanout 48x32 #6ae10bdee8de413d rect=(6,6)-(14,14) fb=c1
+  clients 3 state #93fdad86d20b6fc8
+[30] h3 write c2 y outside image 5 (25 bytes)
+  err "devdraw: bad rectangle"
+  clients 3 state #93fdad86d20b6fc8
+[31] h3 write c2 o 5 to origin (21 bytes)
+  ok 21
+  clients 3 state #157324abbf5142fe
+  c2 img 5 id=5 r=(0,0)-(16,16) clip=(4,4)-(20,20) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=256 #285f704ea4f53ecd
+[32] h3 write c2 y 5 after o (mirror intersects owner rect) (165 bytes)
+  ok 165
+  clients 3 state #3909ac3786004552
+  c1 fb 48x32 #f41296707548750d screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+  c1 img 1 id=1 r=(4,4)-(20,20) clip=(4,4)-(20,20) repl=0 origin=(4,4) chan=r8g8b8a8 gpu=None px=256 #073b81560cc8e69d
+  c2 img 5 id=5 r=(0,0)-(16,16) clip=(4,4)-(20,20) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=256 #bc791291d34ae51d
+[33] h3 write c2 v (1 bytes)
+  ok 1
+  scanout 48x32 #f41296707548750d rect=(0,0)-(6,6) fb=c1
+  clients 3 state #3909ac3786004552
+[34] h3 write c2 n 7 screen.1 (screen copy) (14 bytes)
+  ok 14
+  clients 3 state #4cab9cdbc02a682e
+  c2 img 7 id=7 r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=1536 #88401a597896ee9d
+[35] h2 write ctl infoid 7 (4 bytes)
+  ok 4
+  clients 3 state #4cab9cdbc02a682e
+[36] h2 read ctl len=144
+  ok 144 "          2           7    r8g8b8a8           0           0           0          48          32           0           0          48          32 "
+  clients 3 state #4cab9cdbc02a682e
+[37] h3 write c2 y 7 (mirrors into c1 screen only) (85 bytes)
+  ok 85
+  clients 3 state #794f356f5b79084f
+  c1 fb 48x32 #94642970a6a503ed screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+  c2 img 7 id=7 r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=1536 #0fd9cee1a77eed7d
+[38] h3 write c2 v (1 bytes)
+  ok 1
+  scanout 48x32 #94642970a6a503ed rect=(30,20)-(34,24) fb=c1
+  clients 3 state #794f356f5b79084f
+[39] h5 write c3 b 1 (51 bytes)
+  ok 51
+  clients 3 state #d1c7bfc6fdb54bc4
+  c3 img 1 id=1 r=(0,0)-(4,4) clip=(0,0)-(4,4) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=16 #e97b040679825f05
+[40] h5 write c3 N publish win.1 (name in use) (12 bytes)
+  err "devdraw: image name in use"
+  clients 3 state #d1c7bfc6fdb54bc4
+[41] h5 write c3 N unpublish c1's name (12 bytes)
+  err "devdraw: no image with that name"
+  clients 3 state #d1c7bfc6fdb54bc4
+[42] h1 write c1 N publish 1 alias (12 bytes)
+  ok 12
+  clients 3 state #d1c7bfc6fdb54bc4
+[43] h1 write c1 N unpublish win.1 (alias keeps link) (12 bytes)
+  ok 12
+  clients 3 state #d1c7bfc6fdb54bc4
+[44] h3 write c2 y 5 still mirrors (37 bytes)
+  ok 37
+  clients 3 state #17235f2eacd47291
+  c2 img 5 id=5 r=(0,0)-(16,16) clip=(4,4)-(20,20) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=256 #f98bdf5abddc3fcd
+[45] h1 write c1 N unpublish alias wrong id (12 bytes)
+  err "devdraw: no image with that name"
+  clients 3 state #17235f2eacd47291
+[46] h1 write c1 N unpublish unknown name (11 bytes)
+  err "devdraw: no image with that name"
+  clients 3 state #17235f2eacd47291
+[47] h1 write c1 N unpublish alias (cuts 5) (12 bytes)
+  ok 12
+  clients 3 state #17235f2eacd47291
+[48] h3 write c2 y 5 no longer mirrors (37 bytes)
+  ok 37
+  clients 3 state #33e671a01b877257
+  c2 img 5 id=5 r=(0,0)-(16,16) clip=(4,4)-(20,20) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=256 #0974426e28d5b105
+[49] h3 write c2 v (dirty 5 is unlinked: nothing) (1 bytes)
+  ok 1
+  clients 3 state #33e671a01b877257
+[50] h1 write c1 N publish 2 win.1 (12 bytes)
+  ok 12
+  clients 3 state #33e671a01b877257
+[51] h1 write c1 N republish win.1 to 1 (same owner) (12 bytes)
+  ok 12
+  clients 3 state #33e671a01b877257
+[52] h5 write c3 n 4 win.1 (11 bytes)
+  ok 11
+  clients 3 state #3f871ae9c1633207
+  c3 img 4 id=4 r=(4,4)-(20,20) clip=(4,4)-(20,20) repl=0 origin=(4,4) chan=r8g8b8a8 gpu=None px=256 #073b81560cc8e69d
+[53] h5 write c3 n 5 alias (gone) (11 bytes)
+  err "devdraw: no image with that name"
+  clients 3 state #3f871ae9c1633207
+[54] h1 write c1 f 1 while c3 aliases it (5 bytes)
+  ok 5
+  clients 3 state #29e586a7397f1a1b
+  c1 img 1 gone
+[55] h5 write c3 y 4 after owner free (85 bytes)
+  ok 85
+  clients 3 state #4991319ede913d0c
+  c3 img 4 id=4 r=(4,4)-(20,20) clip=(4,4)-(20,20) repl=0 origin=(4,4) chan=r8g8b8a8 gpu=None px=256 #16fd5128d3360d2d
+[56] h5 write c3 v (dirty 4 is unlinked: nothing) (1 bytes)
+  ok 1
+  clients 3 state #4991319ede913d0c
+[57] h1 write c1 N publish 2 self (11 bytes)
+  ok 11
+  clients 3 state #4991319ede913d0c
+[58] h1 write c1 n 10 its own name (10 bytes)
+  ok 10
+  clients 3 state #7eeaa8426f970f1e
+  c1 img 10 id=10 r=(0,0)-(8,8) clip=(0,0)-(8,8) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=64 #da5b3a56c0971925
+[59] h1 write c1 y 10 (self link, no mirror) (37 bytes)
+  ok 37
+  clients 3 state #d011c0610de6118f
+  c1 img 10 id=10 r=(0,0)-(8,8) clip=(0,0)-(8,8) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=64 #790c27545d2e2975
+[60] h1 write c1 v (1 bytes)
+  ok 1
+  scanout 48x32 #94642970a6a503ed rect=(4,4)-(20,20) fb=c1
+  clients 3 state #d011c0610de6118f
+[61] h3 write c2 f 5 (cut alias) (5 bytes)
+  ok 5
+  clients 3 state #9233a75218dba328
+  c2 img 5 gone
+[62] h3 write c2 f 7 (cut screen alias) (5 bytes)
+  ok 5
+  clients 3 state #c35d1ffc6f19965a
+  c2 img 7 gone
+[63] h3 write c2 v (no screen writes: nothing) (1 bytes)
+  ok 1
+  clients 3 state #c35d1ffc6f19965a
+[64] h3 write c2 n 5 screen.1 (id reuse) (14 bytes)
+  ok 14
+  clients 3 state #164fd0dd603c1920
+  c2 img 5 id=5 r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=1536 #0fd9cee1a77eed7d
+[65] h3 write c2 n 6 self (10 bytes)
+  ok 10
+  clients 3 state #5b6a5387c127e773
+  c2 img 6 id=6 r=(0,0)-(8,8) clip=(0,0)-(8,8) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=64 #da5b3a56c0971925
+[66] h3 write c2 y 6 mirrors into c1 img 2 + screen (57 bytes)
+  ok 57
+  clients 3 state #a5d8df74df01f2be
+  c1 fb 48x32 #059372e592af78f8 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+  c1 img 2 id=2 r=(0,0)-(8,8) clip=(0,0)-(8,8) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=64 #64915130175ef88b
+  c2 img 6 id=6 r=(0,0)-(8,8) clip=(0,0)-(8,8) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=64 #64915130175ef88b
+[67] h3 write c2 v (first link is 5 -> c1 screen) (1 bytes)
+  ok 1
+  scanout 48x32 #059372e592af78f8 rect=(0,0)-(3,3) fb=c1
+  clients 3 state #a5d8df74df01f2be
+[68] close h0
+  clients 3 state #a5d8df74df01f2be
+[69] close h1
+  clients 2 state #9c1a171576467434
+  c1 gone
+  c1 img 2 gone
+  c1 img 10 gone
+[70] close h2
+  clients 2 state #9c1a171576467434
+[71] close h3
+  clients 1 state #1993a5b6f15832b1
+  c2 gone
+  c2 img 3 gone
+  c2 img 5 gone
+  c2 img 6 gone
+[72] close h4
+  clients 1 state #1993a5b6f15832b1
+[73] close h5
+  clients 0 state #08f44b07b5901a25
+  c3 gone
+  c3 img 1 gone
+  c3 img 4 gone
+
+## composite owner, damage, host blit
+[1] open new ORDWR
+  ok client c1
+  clients 1 state #83093b1faf159c01
+  c1 fb 48x32 #4f5e5334f06a5595 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[2] c1 open data mode=1
+  ok
+  clients 1 state #83093b1faf159c01
+[3] h0 write ctl "composite off" (14 bytes)
+  err "devdraw: composite takes on"
+  clients 1 state #83093b1faf159c01
+[4] h0 write ctl "composite on extra" (19 bytes)
+  err "devdraw: composite takes on"
+  clients 1 state #83093b1faf159c01
+[5] h0 write ctl "composite on\nlabel  rio main \ntop\nresize" (41 bytes)
+  ok 41
+  clients 1 state #83093b1faf159c01
+[6] h0 write ctl "frobnicate" (11 bytes)
+  err "devdraw: unknown ctl verb"
+  clients 1 state #83093b1faf159c01
+[7] c1 open damage mode=0
+  ok
+  clients 1 state #83093b1faf159c01
+[8] c1 open damage mode=2
+  err "devdraw: damage opens OREAD"
+  clients 1 state #83093b1faf159c01
+[9] h2 read damage len=512
+  ok 0 
+  clients 1 state #83093b1faf159c01
+[10] h1 write c1 b 1 window (51 bytes)
+  ok 51
+  clients 1 state #68a25ade74f52987
+  c1 img 1 id=1 r=(0,0)-(24,24) clip=(0,0)-(24,24) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=576 #cc40c388f6700125
+[11] h1 write c1 b 2 window (51 bytes)
+  ok 51
+  clients 1 state #a438768f12aa8f88
+  c1 img 2 id=2 r=(0,0)-(24,24) clip=(0,0)-(24,24) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=576 #7d94ea0fbac36825
+[12] h1 write c1 N win.1 (12 bytes)
+  ok 12
+  clients 1 state #a438768f12aa8f88
+[13] h1 write c1 N win.2 (12 bytes)
+  ok 12
+  clients 1 state #a438768f12aa8f88
+[14] open new ORDWR
+  ok client c2
+  clients 2 state #047a968e23095aa3
+  c2 fb 48x32 #4f5e5334f06a5595 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[15] c2 open data mode=1
+  ok
+  clients 2 state #047a968e23095aa3
+[16] h4 write c2 n 5 win.1 (11 bytes)
+  ok 11
+  clients 2 state #9dc371f09320b70c
+  c2 img 5 id=5 r=(0,0)-(24,24) clip=(0,0)-(24,24) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=576 #cc40c388f6700125
+[17] h4 write c2 y 5 (backing + damage) (85 bytes)
+  ok 85
+  clients 2 state #aa8d24b42d844d54
+  c1 img 1 id=1 r=(0,0)-(24,24) clip=(0,0)-(24,24) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=576 #0ccec0d04b02b185
+  c2 img 5 id=5 r=(0,0)-(24,24) clip=(0,0)-(24,24) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=576 #0ccec0d04b02b185
+[18] h4 write c2 y 5 touching (37 bytes)
+  ok 37
+  clients 2 state #fccfb09a1bf26a10
+  c1 img 1 id=1 r=(0,0)-(24,24) clip=(0,0)-(24,24) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=576 #83f543e15e9f939d
+  c2 img 5 id=5 r=(0,0)-(24,24) clip=(0,0)-(24,24) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=576 #83f543e15e9f939d
+[19] h4 write c2 y 5 disjoint (37 bytes)
+  ok 37
+  clients 2 state #23747e27b74cc87c
+  c1 img 1 id=1 r=(0,0)-(24,24) clip=(0,0)-(24,24) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=576 #552928a3534ceb1d
+  c2 img 5 id=5 r=(0,0)-(24,24) clip=(0,0)-(24,24) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=576 #552928a3534ceb1d
+[20] h4 write c2 v (managed: no scanout) (1 bytes)
+  ok 1
+  clients 2 state #23747e27b74cc87c
+[21] h2 read damage len=512
+  ok 32 (2,2)-(8,8) (20,20)-(22,22)
+  clients 2 state #23747e27b74cc87c
+[22] h2 read damage len=512
+  ok 0 
+  clients 2 state #23747e27b74cc87c
+[23] h1 write c1 d screen <- 1 (45 bytes)
+  ok 45
+  clients 2 state #e18c5fb02bd51472
+  c1 fb 48x32 #e18bbc1c281cd58d screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[24] h1 write c1 v (1 bytes)
+  ok 1
+  scanout 48x32 #e18bbc1c281cd58d rect=(0,0)-(24,24) fb=c1
+  clients 2 state #e18c5fb02bd51472
+[25] h2 read damage len=512
+  ok 0 
+  clients 2 state #e18c5fb02bd51472
+[26] h4 write c2 scatter 0 (25 bytes)
+  ok 25
+  clients 2 state #e8b54ce7b71522be
+[27] h4 write c2 scatter 1 (25 bytes)
+  ok 25
+  clients 2 state #ed934f47dc313242
+[28] h4 write c2 scatter 2 (25 bytes)
+  ok 25
+  clients 2 state #f706e124ebfe167e
+[29] h4 write c2 scatter 3 (25 bytes)
+  ok 25
+  clients 2 state #721c0bee45479866
+[30] h4 write c2 scatter 4 (25 bytes)
+  ok 25
+  clients 2 state #81206a75faefbb6a
+[31] h4 write c2 scatter 5 (25 bytes)
+  ok 25
+  clients 2 state #f5c65522a0f18ec2
+[32] h4 write c2 scatter 6 (25 bytes)
+  ok 25
+  clients 2 state #6c0ca34882947aba
+[33] h4 write c2 scatter 7 (25 bytes)
+  ok 25
+  clients 2 state #98077a0858eb4f86
+[34] h4 write c2 scatter 8 (25 bytes)
+  ok 25
+  clients 2 state #a260556291e3c2a6
+[35] h4 write c2 scatter 9 (25 bytes)
+  ok 25
+  clients 2 state #ecfc748d3a9e6c1a
+[36] h4 write c2 scatter 10 (25 bytes)
+  ok 25
+  clients 2 state #621fd27cbdc1ac92
+[37] h4 write c2 scatter 11 (25 bytes)
+  ok 25
+  clients 2 state #ad782adf5dc33aae
+[38] h4 write c2 scatter 12 (25 bytes)
+  ok 25
+  clients 2 state #39f1cca7c2fd8186
+[39] h4 write c2 scatter 13 (25 bytes)
+  ok 25
+  clients 2 state #f638d6a694717616
+[40] h4 write c2 scatter 14 (25 bytes)
+  ok 25
+  clients 2 state #ba48e9b10a8da0d2
+[41] h4 write c2 scatter 15 (25 bytes)
+  ok 25
+  clients 2 state #a4d7164e4145e67a
+[42] h4 write c2 scatter 16 (25 bytes)
+  ok 25
+  clients 2 state #be3bea399c4a7f0a
+[43] h4 write c2 scatter 17 (25 bytes)
+  ok 25
+  clients 2 state #44d7f5ccf5c8610a
+[44] h4 write c2 scatter 18 (25 bytes)
+  ok 25
+  clients 2 state #849cc09e9c7c9632
+[45] h4 write c2 scatter 19 (25 bytes)
+  ok 25
+  clients 2 state #64c4a4c556b2a376
+[46] h4 write c2 scatter 20 (25 bytes)
+  ok 25
+  clients 2 state #6fe92004a041264e
+[47] h4 write c2 scatter 21 (25 bytes)
+  ok 25
+  clients 2 state #d3f30ceb4327094a
+[48] h4 write c2 scatter 22 (25 bytes)
+  ok 25
+  clients 2 state #1817f3e97dc79332
+[49] h4 write c2 scatter 23 (25 bytes)
+  ok 25
+  clients 2 state #df97d1f5c18d10e6
+[50] h4 write c2 scatter 24 (25 bytes)
+  ok 25
+  clients 2 state #a800bd6a4ca1aef2
+[51] h4 write c2 scatter 25 (25 bytes)
+  ok 25
+  clients 2 state #64c3acdc61bb316e
+[52] h4 write c2 scatter 26 (25 bytes)
+  ok 25
+  clients 2 state #0ddc89cf5b524742
+[53] h4 write c2 scatter 27 (25 bytes)
+  ok 25
+  clients 2 state #0e705bb8551a3166
+[54] h4 write c2 scatter 28 (25 bytes)
+  ok 25
+  clients 2 state #8b719bd9fec151aa
+[55] h4 write c2 scatter 29 (25 bytes)
+  ok 25
+  clients 2 state #d67bb6da64c1ff2a
+[56] h4 write c2 scatter 30 (25 bytes)
+  ok 25
+  clients 2 state #a6e8de2e4f98d1ea
+[57] h4 write c2 scatter 31 (25 bytes)
+  ok 25
+  clients 2 state #eaab70b22f4eb81e
+[58] h4 write c2 scatter 32 (25 bytes)
+  ok 25
+  clients 2 state #6b2ebe25ad91627a
+  c1 img 1 id=1 r=(0,0)-(24,24) clip=(0,0)-(24,24) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=576 #2bace3e69d7b21ac
+  c2 img 5 id=5 r=(0,0)-(24,24) clip=(0,0)-(24,24) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=576 #2bace3e69d7b21ac
+[59] h2 read damage len=8
+  ok 8 partial:0000000000000000
+  clients 2 state #6b2ebe25ad91627a
+[60] h2 read damage len=512
+  ok 8 partial:3000000020000000
+  clients 2 state #6b2ebe25ad91627a
+[61] h2 read damage len=512
+  ok 0 
+  clients 2 state #6b2ebe25ad91627a
+[62] h3 write ctl "bind-gpu 5 7" (13 bytes)
+  ok 13
+  clients 2 state #03d0f30ef510cafa
+  c2 img 5 id=5 r=(0,0)-(24,24) clip=(0,0)-(24,24) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=Some(7) px=576 #2bace3e69d7b21ac
+[63] h4 write c2 b 8 xrgb (51 bytes)
+  ok 51
+  clients 2 state #65223f6bcb930ce0
+  c2 img 8 id=8 r=(0,0)-(4,4) clip=(0,0)-(4,4) repl=0 origin=(0,0) chan=x8r8g8b8 gpu=None px=16 #02136e2daf4a98a5
+[64] h3 write ctl "bind-gpu 8 9" (13 bytes)
+  ok 13
+  clients 2 state #a6ed41079dd8a94c
+  c2 img 8 id=8 r=(0,0)-(4,4) clip=(0,0)-(4,4) repl=0 origin=(0,0) chan=x8r8g8b8 gpu=Some(9) px=16 #02136e2daf4a98a5
+[65] h3 write ctl "bind-gpu 99 9" (14 bytes)
+  err "devdraw: unknown id for draw image"
+  clients 2 state #a6ed41079dd8a94c
+[66] h3 write ctl "bind-gpu 8" (11 bytes)
+  err "devdraw: bind-gpu takes a resource id"
+  clients 2 state #a6ed41079dd8a94c
+[67] h3 write ctl "bind-gpu x 1" (13 bytes)
+  err "devdraw: bind-gpu takes an image id"
+  clients 2 state #a6ed41079dd8a94c
+[68] h4 write c2 d 5 <- 8 host blit (damage only) (45 bytes)
+  ok 45
+  blit src_res=9 dst_res=7 src=(0,0)-(4,4) dst=(10,10)
+  clients 2 state #a6ed41079dd8a94c
+[69] h2 read damage len=512
+  ok 16 (10,10)-(14,14)
+  clients 2 state #a6ed41079dd8a94c
+[70] h4 write c2 v after blit (1 bytes)
+  ok 1
+  clients 2 state #a6ed41079dd8a94c
+[71] h3 write ctl "bind-gpu 8 666" (15 bytes)
+  ok 15
+  clients 2 state #ce1b9ec3cb13fd03
+  c2 img 8 id=8 r=(0,0)-(4,4) clip=(0,0)-(4,4) repl=0 origin=(0,0) chan=x8r8g8b8 gpu=Some(666) px=16 #02136e2daf4a98a5
+[72] h4 write c2 d host blit refused (45 bytes)
+  err "hostblit: refused"
+  clients 2 state #ce1b9ec3cb13fd03
+[73] h3 write ctl "unbind-gpu 8" (13 bytes)
+  ok 13
+  clients 2 state #65223f6bcb930ce0
+  c2 img 8 id=8 r=(0,0)-(4,4) clip=(0,0)-(4,4) repl=0 origin=(0,0) chan=x8r8g8b8 gpu=None px=16 #02136e2daf4a98a5
+[74] h3 write ctl "unbind-gpu 99" (14 bytes)
+  err "devdraw: unknown id for draw image"
+  clients 2 state #65223f6bcb930ce0
+[75] h3 write ctl "unbind-gpu" (11 bytes)
+  err "devdraw: unbind-gpu takes an image id"
+  clients 2 state #65223f6bcb930ce0
+[76] h4 write c2 d 5 <- 8 software (45 bytes)
+  ok 45
+  clients 2 state #1d05e24be0a6f46e
+  c1 img 1 id=1 r=(0,0)-(24,24) clip=(0,0)-(24,24) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=576 #6a1afd4fad4bc2dd
+  c2 img 5 id=5 r=(0,0)-(24,24) clip=(0,0)-(24,24) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=Some(7) px=576 #6a1afd4fad4bc2dd
+[77] h3 write ctl "bind-gpu 0 11" (14 bytes)
+  ok 14
+  clients 2 state #32b1e36fedf3ddd5
+  c2 fb 48x32 #4f5e5334f06a5595 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=Some(11)
+[78] h3 write ctl "bind-gpu 8 12" (14 bytes)
+  ok 14
+  clients 2 state #09a36073d7d013b1
+  c2 img 8 id=8 r=(0,0)-(4,4) clip=(0,0)-(4,4) repl=0 origin=(0,0) chan=x8r8g8b8 gpu=Some(12) px=16 #02136e2daf4a98a5
+[79] h4 write c2 d screen <- 8 host blit (45 bytes)
+  ok 45
+  blit src_res=12 dst_res=11 src=(0,0)-(4,4) dst=(0,0)
+  clients 2 state #09a36073d7d013b1
+[80] h4 write c2 O S, d screen <- 8 host blit (47 bytes)
+  ok 47
+  blit src_res=12 dst_res=11 src=(0,0)-(4,4) dst=(4,4)
+  clients 2 state #09a36073d7d013b1
+[81] h3 write ctl "unbind-gpu 0" (13 bytes)
+  ok 13
+  clients 2 state #7b19554d33285082
+  c2 fb 48x32 #4f5e5334f06a5595 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[82] h2 read damage len=512
+  ok 16 (0,0)-(4,4)
+  clients 2 state #7b19554d33285082
+[83] open new ORDWR
+  ok client c3
+  clients 3 state #cd3e6b6b7963e258
+  c3 fb 48x32 #4f5e5334f06a5595 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[84] c3 open data mode=1
+  ok
+  clients 3 state #cd3e6b6b7963e258
+[85] h6 write c3 n 1 win.2 (11 bytes)
+  ok 11
+  clients 3 state #f680ecaefd68baa9
+  c3 img 1 id=1 r=(0,0)-(24,24) clip=(0,0)-(24,24) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=576 #7d94ea0fbac36825
+[86] h6 write c3 y 1 (damage) (85 bytes)
+  ok 85
+  clients 3 state #6eb6f55bf956c157
+  c1 img 2 id=2 r=(0,0)-(24,24) clip=(0,0)-(24,24) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=576 #fe69ed6237e44d45
+  c3 img 1 id=1 r=(0,0)-(24,24) clip=(0,0)-(24,24) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=576 #fe69ed6237e44d45
+[87] h1 write c1 N unpublish win.1 (win.2 keeps damage) (12 bytes)
+  ok 12
+  clients 3 state #6eb6f55bf956c157
+[88] h2 read damage len=512
+  ok 16 (0,0)-(4,4)
+  clients 3 state #6eb6f55bf956c157
+[89] h6 write c3 y 1 again (25 bytes)
+  ok 25
+  clients 3 state #d9605f67c2f09b4b
+  c1 img 2 id=2 r=(0,0)-(24,24) clip=(0,0)-(24,24) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=576 #a13786c225c914a7
+  c3 img 1 id=1 r=(0,0)-(24,24) clip=(0,0)-(24,24) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=576 #a13786c225c914a7
+[90] h1 write c1 f 2 (last published image: damage dropped) (5 bytes)
+  ok 5
+  clients 3 state #ee6f6e2e0f312195
+  c1 img 2 gone
+[91] h2 read damage len=512
+  ok 0 
+  clients 3 state #ee6f6e2e0f312195
+[92] h6 write c3 n 3 win.2 (name went with the image) (11 bytes)
+  err "devdraw: no image with that name"
+  clients 3 state #ee6f6e2e0f312195
+[93] h6 write c3 y 1 after its source was freed (25 bytes)
+  ok 25
+  clients 3 state #ffd38426ca45797c
+  c3 img 1 id=1 r=(0,0)-(24,24) clip=(0,0)-(24,24) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=576 #112af72e394a6ef1
+[94] h4 write c2 y 5 after cut (37 bytes)
+  ok 37
+  clients 3 state #0fb4b1953c1ff64f
+  c2 img 5 id=5 r=(0,0)-(24,24) clip=(0,0)-(24,24) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=Some(7) px=576 #e4d3aa0c4182d6dd
+[95] h4 write c2 v presents itself (1 bytes)
+  ok 1
+  scanout 48x32 #4f5e5334f06a5595 rect=(0,0)-(8,8) fb=c2,c3
+  clients 3 state #0fb4b1953c1ff64f
+[96] h1 write c1 N publish screen (image 0) (13 bytes)
+  ok 13
+  clients 3 state #0fb4b1953c1ff64f
+[97] h6 write c3 n 2 screen (12 bytes)
+  ok 12
+  clients 3 state #fb6385970d9bcd58
+  c3 img 2 id=2 r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=1536 #8a2fc4f2a33cfb1d
+[98] h6 write c3 y 2 (composite owner, image 0: screen mirror) (57 bytes)
+  ok 57
+  clients 3 state #89b46a070ed59113
+  c1 fb 48x32 #7b5ad220d0f040f7 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+  c3 img 2 id=2 r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=1536 #aced2f84c2e17887
+[99] h6 write c3 v presents c1 (1 bytes)
+  ok 1
+  scanout 48x32 #7b5ad220d0f040f7 rect=(0,0)-(3,3) fb=c1
+  clients 3 state #89b46a070ed59113
+[100] h5 write ctl "bind-gpu 2 21" (14 bytes)
+  ok 14
+  clients 3 state #f0c4625ded56c989
+  c3 img 2 id=2 r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=Some(21) px=1536 #aced2f84c2e17887
+[101] h6 write c3 b 9 xrgb (51 bytes)
+  ok 51
+  clients 3 state #64a21fe419ceba65
+  c3 img 9 id=9 r=(0,0)-(4,4) clip=(0,0)-(4,4) repl=0 origin=(0,0) chan=x8r8g8b8 gpu=None px=16 #308753ea3d503385
+[102] h5 write ctl "bind-gpu 9 22" (14 bytes)
+  ok 14
+  clients 3 state #ff6519fbc91f7f0c
+  c3 img 9 id=9 r=(0,0)-(4,4) clip=(0,0)-(4,4) repl=0 origin=(0,0) chan=x8r8g8b8 gpu=Some(22) px=16 #308753ea3d503385
+[103] h6 write c3 d 2 <- 9 host blit into a screen alias (no damage, no mirror) (45 bytes)
+  ok 45
+  blit src_res=22 dst_res=21 src=(0,0)-(4,4) dst=(0,0)
+  clients 3 state #ff6519fbc91f7f0c
+[104] h6 write c3 v after blit presents c1 (1 bytes)
+  ok 1
+  scanout 48x32 #7b5ad220d0f040f7 rect=(0,0)-(4,4) fb=c1
+  clients 3 state #ff6519fbc91f7f0c
+[105] h2 read damage len=512
+  ok 0 
+  clients 3 state #ff6519fbc91f7f0c
+[106] close h0
+  clients 3 state #ff6519fbc91f7f0c
+[107] close h1
+  clients 3 state #ff6519fbc91f7f0c
+[108] close h2
+  clients 2 state #e95c481e5391ac4c
+  c1 gone
+  c1 img 1 gone
+[109] close h3
+  clients 2 state #e95c481e5391ac4c
+[110] close h4
+  clients 1 state #fd8046a3c225d083
+  c2 gone
+  c2 img 5 gone
+  c2 img 8 gone
+[111] close h5
+  clients 1 state #fd8046a3c225d083
+[112] close h6
+  clients 0 state #08f44b07b5901a25
+  c3 gone
+  c3 img 1 gone
+  c3 img 2 gone
+  c3 img 9 gone
+
+## teardown, refs, stale chans
+[1] open new ORDWR
+  ok client c1
+  clients 1 state #83093b1faf159c01
+  c1 fb 48x32 #4f5e5334f06a5595 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[2] c1 open data mode=1
+  ok
+  clients 1 state #83093b1faf159c01
+[3] c1 open ctl mode=2
+  err "devdraw: ctl in use"
+  clients 1 state #83093b1faf159c01
+[4] h1 write c1 b 1 (51 bytes)
+  ok 51
+  clients 1 state #847ad8372a2d520e
+  c1 img 1 id=1 r=(0,0)-(16,16) clip=(0,0)-(16,16) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=256 #34d266fea2f7a525
+[5] h1 write c1 d screen <- 1 (45 bytes)
+  ok 45
+  clients 1 state #b900806436e797b1
+  c1 fb 48x32 #9ef47f1ee4f21f95 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[6] h1 write c1 N win (10 bytes)
+  ok 10
+  clients 1 state #b900806436e797b1
+[7] h1 write c1 N scr (10 bytes)
+  ok 10
+  clients 1 state #b900806436e797b1
+[8] open new ORDWR
+  ok client c2
+  clients 2 state #0c473eacd86401ee
+  c2 fb 48x32 #4f5e5334f06a5595 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[9] c2 open data mode=1
+  ok
+  clients 2 state #0c473eacd86401ee
+[10] open new ORDWR
+  ok client c3
+  clients 3 state #34bd7f8cfdcc604c
+  c3 fb 48x32 #4f5e5334f06a5595 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[11] c3 open data mode=1
+  ok
+  clients 3 state #34bd7f8cfdcc604c
+[12] h3 write c2 n 5 win (9 bytes)
+  ok 9
+  clients 3 state #3d82ffe498943ba0
+  c2 img 5 id=5 r=(0,0)-(16,16) clip=(0,0)-(16,16) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=256 #34d266fea2f7a525
+[13] h5 write c3 n 5 win (9 bytes)
+  ok 9
+  clients 3 state #3083b2ca12a181c3
+  c3 img 5 id=5 r=(0,0)-(16,16) clip=(0,0)-(16,16) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=256 #34d266fea2f7a525
+[14] h5 write c3 n 6 scr (9 bytes)
+  ok 9
+  clients 3 state #459c0f5e090c35b7
+  c3 img 6 id=6 r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=1536 #112c5f3ba9a63d25
+[15] h3 write c2 y 5 (85 bytes)
+  ok 85
+  clients 3 state #86f9196bbd8b6c7d
+  c1 fb 48x32 #bd4454947c36ae15 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+  c1 img 1 id=1 r=(0,0)-(16,16) clip=(0,0)-(16,16) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=256 #1c86b62e89f113a5
+  c2 img 5 id=5 r=(0,0)-(16,16) clip=(0,0)-(16,16) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=256 #1c86b62e89f113a5
+[16] h5 write c3 y 5 (85 bytes)
+  ok 85
+  clients 3 state #1aec97496d0e8a6d
+  c1 fb 48x32 #ed715a6d77fb21b5 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+  c1 img 1 id=1 r=(0,0)-(16,16) clip=(0,0)-(16,16) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=256 #94e7d911d2572145
+  c3 img 5 id=5 r=(0,0)-(16,16) clip=(0,0)-(16,16) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=256 #75b08c657102aec5
+[17] h5 write c3 y 6 (mirrors into c1 screen) (85 bytes)
+  ok 85
+  clients 3 state #7eabf4e3b06c50a5
+  c1 fb 48x32 #0aed245f8a103af5 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+  c3 img 6 id=6 r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=1536 #898de66d68affa65
+[18] h5 write c3 v presents c1 (dirty 5 and 6) (1 bytes)
+  ok 1
+  scanout 48x32 #0aed245f8a103af5 rect=(4,0)-(44,8) fb=c1
+  clients 3 state #7eabf4e3b06c50a5
+[19] close h0
+  clients 3 state #7eabf4e3b06c50a5
+[20] c1 open ctl mode=2
+  ok
+  clients 3 state #7eabf4e3b06c50a5
+[21] c1 open ctl mode=2
+  err "devdraw: ctl in use"
+  clients 3 state #7eabf4e3b06c50a5
+[22] close h1
+  clients 3 state #7eabf4e3b06c50a5
+[23] h3 write c2 y 5 (owner still alive) (25 bytes)
+  ok 25
+  clients 3 state #dfb4a5ccf68370ff
+  c1 fb 48x32 #4577b9ce629b1b93 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+  c1 img 1 id=1 r=(0,0)-(16,16) clip=(0,0)-(16,16) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=256 #0a5faae15f23cbe3
+  c2 img 5 id=5 r=(0,0)-(16,16) clip=(0,0)-(16,16) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=256 #ae10485265eb9443
+[24] close h6
+  clients 2 state #e0fecd4862659f26
+  c1 gone
+  c1 img 1 gone
+[25] walk 1/data
+  err "devdraw: unknown client"
+  clients 2 state #e0fecd4862659f26
+[26] c1 open data mode=1
+  err "devdraw: unknown client"
+  clients 2 state #e0fecd4862659f26
+[27] h3 write c2 y 5 after owner close (no mirror) (57 bytes)
+  ok 57
+  clients 2 state #c5f0552568d5698c
+  c2 img 5 id=5 r=(0,0)-(16,16) clip=(0,0)-(16,16) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=256 #80e747814228ec11
+[28] h3 write c2 v (only off-screen writes: nothing) (1 bytes)
+  ok 1
+  clients 2 state #c5f0552568d5698c
+[29] h3 write c2 d screen <- 5 (45 bytes)
+  ok 45
+  clients 2 state #4393656764f95d70
+  c2 fb 48x32 #6688cdf72208e281 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[30] h3 write c2 v presents itself (1 bytes)
+  ok 1
+  scanout 48x32 #6688cdf72208e281 rect=(0,0)-(16,16) fb=c2
+  clients 2 state #4393656764f95d70
+[31] h5 write c3 y 6 after owner close (37 bytes)
+  ok 37
+  clients 2 state #4393656764f95d70
+[32] h5 write c3 y screen (57 bytes)
+  ok 57
+  clients 2 state #bd60ebb8c03491b2
+  c3 fb 48x32 #941a78c78925a6b5 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[33] h5 write c3 v presents itself (1 bytes)
+  ok 1
+  scanout 48x32 #941a78c78925a6b5 rect=(0,0)-(3,3) fb=c3
+  clients 2 state #bd60ebb8c03491b2
+[34] h5 write c3 n 7 win (name gone) (9 bytes)
+  err "devdraw: no image with that name"
+  clients 2 state #bd60ebb8c03491b2
+[35] h5 write c3 f 5 (orphaned alias) (5 bytes)
+  ok 5
+  clients 2 state #a82022b0d394bfea
+  c3 img 5 gone
+[36] h5 write c3 f 6 (5 bytes)
+  ok 5
+  clients 2 state #bd9b7efff074103d
+  c3 img 6 gone
+[37] open new ORDWR
+  ok client c4
+  clients 3 state #fb3920eb20001958
+  c4 fb 48x32 #4f5e5334f06a5595 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[38] c4 open data mode=1
+  ok
+  clients 3 state #fb3920eb20001958
+[39] h8 write c4 b 1 (51 bytes)
+  ok 51
+  clients 3 state #bdef0f38005bf584
+  c4 img 1 id=1 r=(0,0)-(2,2) clip=(0,0)-(2,2) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=4 #d6607508f5a1e855
+[40] h8 write c4 N win (name free again) (10 bytes)
+  ok 10
+  clients 3 state #bdef0f38005bf584
+[41] h3 write c2 n 6 win (c4's) (9 bytes)
+  ok 9
+  clients 3 state #e1781d50e6df4a6a
+  c2 img 6 id=6 r=(0,0)-(2,2) clip=(0,0)-(2,2) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=4 #d6607508f5a1e855
+[42] close h3
+  clients 3 state #e1781d50e6df4a6a
+[43] h8 write c4 y 1 after child data close (25 bytes)
+  ok 25
+  clients 3 state #e4377cb1a1a9d5f8
+  c4 img 1 id=1 r=(0,0)-(2,2) clip=(0,0)-(2,2) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=4 #65ba56c2c2d2b137
+[44] close h2
+  clients 2 state #db7f85ecb45c0bd2
+  c2 gone
+  c2 img 5 gone
+  c2 img 6 gone
+[45] h8 write c4 N unpublish after child close (10 bytes)
+  ok 10
+  clients 2 state #db7f85ecb45c0bd2
+[46] c4 open refresh mode=0
+  ok
+  clients 2 state #db7f85ecb45c0bd2
+[47] c4 open refresh mode=1
+  err "devdraw: refresh opens OREAD or ORDWR"
+  clients 2 state #db7f85ecb45c0bd2
+[48] c4 open colormap mode=3
+  err "devdraw: bad open mode"
+  clients 2 state #db7f85ecb45c0bd2
+[49] walk 4/bogus
+  err "devdraw: no such file"
+  clients 2 state #db7f85ecb45c0bd2
+[50] walk bogus
+  err "devdraw: no such file"
+  clients 2 state #db7f85ecb45c0bd2
+[51] walk 4/data/x
+  err "devdraw: not a directory"
+  clients 2 state #db7f85ecb45c0bd2
+[52] close h9
+  clients 2 state #db7f85ecb45c0bd2
+[53] c4 open data mode=0
+  ok
+  clients 2 state #db7f85ecb45c0bd2
+[54] close h8
+  clients 2 state #db7f85ecb45c0bd2
+[55] close h7
+  clients 2 state #db7f85ecb45c0bd2
+[56] h10 write write on the last ref (client still alive) (5 bytes)
+  ok 5
+  clients 2 state #4e43045510b71c0c
+  c4 img 1 gone
+[57] close h10
+  clients 1 state #6108405822ff81c1
+  c4 gone
+[58] walk 4
+  err "devdraw: unknown client"
+  clients 1 state #6108405822ff81c1
+[59] close h4
+  clients 1 state #6108405822ff81c1
+[60] close h5
+  clients 0 state #08f44b07b5901a25
+  c3 gone
+
+## dup chans and refs
+[1] open new ORDWR
+  ok client c1
+  clients 1 state #83093b1faf159c01
+  c1 fb 48x32 #4f5e5334f06a5595 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[2] c1 open data mode=1
+  ok
+  clients 1 state #83093b1faf159c01
+[3] h1 write c1 b 1 (51 bytes)
+  ok 51
+  clients 1 state #86263fead3e85d4e
+  c1 img 1 id=1 r=(0,0)-(8,8) clip=(0,0)-(8,8) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=64 #1503c643508e8ea5
+[4] h1 write c1 N win (10 bytes)
+  ok 10
+  clients 1 state #86263fead3e85d4e
+[5] open new ORDWR
+  ok client c2
+  clients 2 state #a1f8fb2fc0261255
+  c2 fb 48x32 #4f5e5334f06a5595 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[6] c2 open data mode=1
+  ok
+  clients 2 state #a1f8fb2fc0261255
+[7] h3 write c2 n 5 win (9 bytes)
+  ok 9
+  clients 2 state #2210a7553b08448d
+  c2 img 5 id=5 r=(0,0)-(8,8) clip=(0,0)-(8,8) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=64 #1503c643508e8ea5
+[8] dup h0
+  ok h4
+  clients 2 state #2210a7553b08448d
+[9] dup h1
+  ok h5
+  clients 2 state #2210a7553b08448d
+[10] close h0
+  clients 2 state #2210a7553b08448d
+[11] c1 open ctl mode=2
+  err "devdraw: ctl in use"
+  clients 2 state #2210a7553b08448d
+[12] close h4
+  clients 2 state #2210a7553b08448d
+[13] c1 open ctl mode=2
+  ok
+  clients 2 state #2210a7553b08448d
+[14] close h1
+  clients 2 state #2210a7553b08448d
+[15] close h6
+  clients 2 state #2210a7553b08448d
+[16] h3 write c2 y 5 (owner alive through the data dup) (37 bytes)
+  ok 37
+  clients 2 state #528abac5f85ec37c
+  c1 fb 48x32 #b4236d8d93e547cd screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+  c1 img 1 id=1 r=(0,0)-(8,8) clip=(0,0)-(8,8) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=64 #d8b5a290fc0099c5
+  c2 img 5 id=5 r=(0,0)-(8,8) clip=(0,0)-(8,8) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=64 #d8b5a290fc0099c5
+[17] close h5
+  clients 1 state #c6b9bc0b66d42d54
+  c1 gone
+  c1 img 1 gone
+[18] h3 write c2 y 5 after the last owner ref (37 bytes)
+  ok 37
+  clients 1 state #efca5baa1c7bd137
+  c2 img 5 id=5 r=(0,0)-(8,8) clip=(0,0)-(8,8) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=64 #4d1b7637860da0e5
+[19] h3 write c2 n 6 win (gone with the owner) (9 bytes)
+  err "devdraw: no image with that name"
+  clients 1 state #efca5baa1c7bd137
+[20] close h2
+  clients 1 state #efca5baa1c7bd137
+[21] close h3
+  clients 0 state #08f44b07b5901a25
+  c2 gone
+  c2 img 5 gone
+
+## client limit
+[1] open new ORDWR
+  ok client c1
+  clients 1 state #83093b1faf159c01
+[2] open new ORDWR
+  ok client c2
+  clients 2 state #241d097ef69eba3e
+[3] open new ORDWR
+  ok client c3
+  clients 3 state #97beb1284bc3ba5c
+[4] open new ORDWR
+  ok client c4
+  clients 4 state #72d28680a82819fd
+[5] open new ORDWR
+  ok client c5
+  clients 5 state #c7f03230f2426b21
+[6] open new ORDWR
+  ok client c6
+  clients 6 state #49083748a54c4f92
+[7] open new ORDWR
+  ok client c7
+  clients 7 state #ccc1269012ab551c
+[8] open new ORDWR
+  ok client c8
+  clients 8 state #9d2f4b6d34e1c081
+[9] open new ORDWR
+  ok client c9
+  clients 9 state #d09f3bf16067d869
+[10] open new ORDWR
+  ok client c10
+  clients 10 state #4739203d56ec667f
+[11] open new ORDWR
+  ok client c11
+  clients 11 state #f106c3be943a3060
+[12] open new ORDWR
+  ok client c12
+  clients 12 state #563594ad97a0765e
+[13] open new ORDWR
+  ok client c13
+  clients 13 state #e6e9f012a7767ed5
+[14] open new ORDWR
+  ok client c14
+  clients 14 state #690ed0af1e36d807
+[15] open new ORDWR
+  ok client c15
+  clients 15 state #9d2b4aaec5ea897c
+[16] open new ORDWR
+  ok client c16
+  clients 16 state #7a428d22bdd4fab6
+[17] open new ORDWR
+  ok client c17
+  clients 17 state #89d08199d799ac79
+[18] open new ORDWR
+  ok client c18
+  clients 18 state #dc180a362a306927
+[19] open new ORDWR
+  ok client c19
+  clients 19 state #87888cf4476898f0
+[20] open new ORDWR
+  ok client c20
+  clients 20 state #a33e335419330a55
+[21] open new ORDWR
+  ok client c21
+  clients 21 state #a5fc621056437cc3
+[22] open new ORDWR
+  ok client c22
+  clients 22 state #c0a12c13d797d8c6
+[23] open new ORDWR
+  ok client c23
+  clients 23 state #335ec0e6bd015e4c
+[24] open new ORDWR
+  ok client c24
+  clients 24 state #e6aa0553df3fbae5
+[25] open new ORDWR
+  ok client c25
+  clients 25 state #6dc7a51fe8e79fdf
+[26] open new ORDWR
+  ok client c26
+  clients 26 state #94de3c0ae5ab801e
+[27] open new ORDWR
+  ok client c27
+  clients 27 state #3924698f444d6d30
+[28] open new ORDWR
+  ok client c28
+  clients 28 state #dc15244af9617ebd
+[29] open new ORDWR
+  ok client c29
+  clients 29 state #4484ded67853fe73
+[30] open new ORDWR
+  ok client c30
+  clients 30 state #0bbcc50bc2a688ab
+[31] open new ORDWR
+  ok client c31
+  clients 31 state #a1f107e02bbd1b9a
+[32] open new ORDWR
+  ok client c32
+  clients 32 state #2c5c1c569e6ba68a
+[33] open new ORDWR
+  ok client c33
+  clients 33 state #de1763159f6da563
+[34] open new ORDWR
+  ok client c34
+  clients 34 state #f146e78551ae9047
+[35] open new ORDWR
+  ok client c35
+  clients 35 state #d1c9d52f00d4622a
+[36] open new ORDWR
+  ok client c36
+  clients 36 state #822b27883d8a6406
+[37] open new ORDWR
+  ok client c37
+  clients 37 state #3fccc672c322b403
+[38] open new ORDWR
+  ok client c38
+  clients 38 state #6bab75d8158223c3
+[39] open new ORDWR
+  ok client c39
+  clients 39 state #2450ddf955e25c5a
+[40] open new ORDWR
+  ok client c40
+  clients 40 state #6bfeed6fbd3f5a4d
+[41] open new ORDWR
+  ok client c41
+  clients 41 state #a461e04ef9fb3405
+[42] open new ORDWR
+  ok client c42
+  clients 42 state #3032f2fc2e2dd8da
+[43] open new ORDWR
+  ok client c43
+  clients 43 state #ef7d400897854f4a
+[44] open new ORDWR
+  ok client c44
+  clients 44 state #4065d5d1a3c71d09
+[45] open new ORDWR
+  ok client c45
+  clients 45 state #7e2a857b200aa0ad
+[46] open new ORDWR
+  ok client c46
+  clients 46 state #d62ac48e5d1b6aee
+[47] open new ORDWR
+  ok client c47
+  clients 47 state #0220f9ab795a0c1a
+[48] open new ORDWR
+  ok client c48
+  clients 48 state #e5e3abc374776865
+[49] open new ORDWR
+  ok client c49
+  clients 49 state #8564a6970a6445d5
+[50] open new ORDWR
+  ok client c50
+  clients 50 state #12a46b850bf0502f
+[51] open new ORDWR
+  ok client c51
+  clients 51 state #30bb9e67ba985ffc
+[52] open new ORDWR
+  ok client c52
+  clients 52 state #c83f0d1234690646
+[53] open new ORDWR
+  ok client c53
+  clients 53 state #b4176a2b83e111b1
+[54] open new ORDWR
+  ok client c54
+  clients 54 state #1d2b30981c63ea1f
+[55] open new ORDWR
+  ok client c55
+  clients 55 state #e860f66323f23bf8
+[56] open new ORDWR
+  ok client c56
+  clients 56 state #69cffb46fa138d46
+[57] open new ORDWR
+  ok client c57
+  clients 57 state #3d42a2ecd90e4f45
+[58] open new ORDWR
+  ok client c58
+  clients 58 state #d7f7a03ec2a6a637
+[59] open new ORDWR
+  ok client c59
+  clients 59 state #2271970c84b6213c
+[60] open new ORDWR
+  ok client c60
+  clients 60 state #d50c9a9568fdd50d
+[61] open new ORDWR
+  ok client c61
+  clients 61 state #7ad8150e80cac74f
+[62] open new ORDWR
+  ok client c62
+  clients 62 state #9b5ca11845413c5e
+[63] open new ORDWR
+  ok client c63
+  clients 63 state #eedd39e9e7195998
+[64] open new ORDWR
+  ok client c64
+  clients 64 state #57a7342bb57067c5
+[65] open new ORDWR
+  err "devdraw: too many clients"
+  clients 64 state #57a7342bb57067c5
+[66] close h0
+  clients 63 state #de6f9dfc06a77665
+[67] walk 1
+  err "devdraw: unknown client"
+  clients 63 state #de6f9dfc06a77665
+[68] open new ORDWR
+  ok client c65
+  clients 64 state #d08a998e7090713b
+  reopened as c65
+[69] close h1
+  clients 63 state #227ff9977b8bd3d0
+  c2 gone
+[70] close h2
+  clients 62 state #e3269e66d3c21a4a
+  c3 gone
+[71] close h3
+  clients 61 state #0fbb06a79011791f
+  c4 gone
+[72] close h4
+  clients 60 state #540fd41da558149b
+  c5 gone
+[73] close h5
+  clients 59 state #0aebf64220810354
+  c6 gone
+[74] close h6
+  clients 58 state #85e5ab4d2e88851a
+  c7 gone
+[75] close h7
+  clients 57 state #b800d26120c80dbb
+  c8 gone
+[76] close h8
+  clients 56 state #d622e4fe5dbaf593
+  c9 gone
+[77] close h9
+  clients 55 state #8bc7a95e009e34d9
+  c10 gone
+[78] close h10
+  clients 54 state #69922d744f5f39be
+  c11 gone
+[79] close h11
+  clients 53 state #28c0dc2bc8b25f8e
+  c12 gone
+[80] close h12
+  clients 52 state #f43133bc37eeb087
+  c13 gone
+[81] close h13
+  clients 51 state #705d117b0c63c331
+  c14 gone
+[82] close h14
+  clients 50 state #3841c0d2dc95099e
+  c15 gone
+[83] close h15
+  clients 49 state #0045cc35cd5b0372
+  c16 gone
+[84] close h16
+  clients 48 state #c8103054a5e42be3
+  c17 gone
+[85] close h17
+  clients 47 state #ce571d3226104ce9
+  c18 gone
+[86] close h18
+  clients 46 state #aa320d5cff78be8e
+  c19 gone
+[87] close h19
+  clients 45 state #bf9e41cb685ab9c7
+  c20 gone
+[88] close h20
+  clients 44 state #2b54aa64f310ae79
+  c21 gone
+[89] close h21
+  clients 43 state #da5ca56eda365b7e
+  c22 gone
+[90] close h22
+  clients 42 state #2d47c64885f465c6
+  c23 gone
+[91] close h23
+  clients 41 state #07b4837e35fe539f
+  c24 gone
+[92] close h24
+  clients 40 state #b0ba0414ee8b7505
+  c25 gone
+[93] close h25
+  clients 39 state #c30ac9180cd2eb82
+  c26 gone
+[94] close h26
+  clients 38 state #cc6b03bc6754ffa6
+  c27 gone
+[95] close h27
+  clients 37 state #02b66f2cbf8ac07f
+  c28 gone
+[96] close h28
+  clients 36 state #97fe60be2cd85811
+  c29 gone
+[97] close h29
+  clients 35 state #e2a49e37b912a5a9
+  c30 gone
+[98] close h30
+  clients 34 state #bf5720eab5974740
+  c31 gone
+[99] close h31
+  clients 33 state #5bc816f776a4d4be
+  c32 gone
+[100] close h32
+  clients 32 state #c78f90cdb6f95269
+  c33 gone
+[101] close h33
+  clients 31 state #e8d9ba2b12648425
+  c34 gone
+[102] close h34
+  clients 30 state #1dce62a18d55bc64
+  c35 gone
+[103] close h35
+  clients 29 state #f215aa3139cd1bde
+  c36 gone
+[104] close h36
+  clients 28 state #773f4f9cbccecd19
+  c37 gone
+[105] close h37
+  clients 27 state #be4d9764927b9e79
+  c38 gone
+[106] close h38
+  clients 26 state #2ab810c6e9bd6cd8
+  c39 gone
+[107] close h39
+  clients 25 state #f42fc697e6a80a07
+  c40 gone
+[108] close h40
+  clients 24 state #d268cc2f614243d7
+  c41 gone
+[109] close h41
+  clients 23 state #2c89484d0e203b62
+  c42 gone
+[110] close h42
+  clients 22 state #17f7300a09d6e51c
+  c43 gone
+[111] close h43
+  clients 21 state #d1720e1245a45893
+  c44 gone
+[112] close h44
+  clients 20 state #8925803a97d38fbf
+  c45 gone
+[113] close h45
+  clients 19 state #83ebf2fef93e20b2
+  c46 gone
+[114] close h46
+  clients 18 state #844d4d13835df108
+  c47 gone
+[115] close h47
+  clients 17 state #70d88aec809aee4f
+  c48 gone
+[116] close h48
+  clients 16 state #bb12b61441a22317
+  c49 gone
+[117] close h49
+  clients 15 state #1a8e3b228d240859
+  c50 gone
+[118] close h50
+  clients 14 state #c4b6a7084b5a1192
+  c51 gone
+[119] close h51
+  clients 13 state #bbe5d50d5d5f38fe
+  c52 gone
+[120] close h52
+  clients 12 state #26d3875bd50ec5cb
+  c53 gone
+[121] close h53
+  clients 11 state #638c8501db1ff871
+  c54 gone
+[122] close h54
+  clients 10 state #75bd4e319ca1ce32
+  c55 gone
+[123] close h55
+  clients 9 state #a98a57e413c9ec8a
+  c56 gone
+[124] close h56
+  clients 8 state #1ea638a1976d4a17
+  c57 gone
+[125] close h57
+  clients 7 state #cf0af2428b4b54b9
+  c58 gone
+[126] close h58
+  clients 6 state #ec256ce2a6cf6fd2
+  c59 gone
+[127] close h59
+  clients 5 state #4bdf9126c7b8c3d7
+  c60 gone
+[128] close h60
+  clients 4 state #24b5cf7d9a9e601d
+  c61 gone
+[129] close h61
+  clients 3 state #744ebc294aa205b6
+  c62 gone
+[130] close h62
+  clients 2 state #c633f7a596d18c62
+  c63 gone
+[131] close h63
+  clients 1 state #599f5d83f44249b7
+  c64 gone
+[132] close h64
+  clients 0 state #08f44b07b5901a25
+  c65 gone
+
+## refresh records and resize
+[1] open new ORDWR
+  ok client c1
+  clients 1 state #83093b1faf159c01
+  c1 fb 48x32 #4f5e5334f06a5595 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[2] c1 open data mode=2
+  ok
+  clients 1 state #83093b1faf159c01
+[3] open new ORDWR
+  ok client c2
+  clients 2 state #241d097ef69eba3e
+  c2 fb 48x32 #4f5e5334f06a5595 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[4] c2 open data mode=1
+  ok
+  clients 2 state #241d097ef69eba3e
+[5] c1 open refresh mode=0
+  ok
+  clients 2 state #241d097ef69eba3e
+[6] c2 open refresh mode=2
+  ok
+  clients 2 state #241d097ef69eba3e
+[7] h4 read refresh len=20
+  err "devdraw: no refresh pending"
+  clients 2 state #241d097ef69eba3e
+[8] h4 read refresh len=10
+  err "devdraw: refresh reads take 20-byte records"
+  clients 2 state #241d097ef69eba3e
+[9] h1 write c1 b 1 (51 bytes)
+  ok 51
+  clients 2 state #399ec1de940669e6
+  c1 img 1 id=1 r=(0,0)-(10,10) clip=(0,0)-(10,10) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=100 #501e527afb7e565d
+[10] h1 write c1 d screen <- 1 near the corner (45 bytes)
+  ok 45
+  clients 2 state #da5db10bde9c194d
+  c1 fb 48x32 #7b7fb4f8134cafed screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[11] h1 write c1 N scr (10 bytes)
+  ok 10
+  clients 2 state #da5db10bde9c194d
+[12] h3 write c2 y screen (277 bytes)
+  ok 277
+  clients 2 state #1616723d22b280dd
+  c2 fb 48x32 #e803995034e05f95 screen r=(0,0)-(48,32) clip=(0,0)-(48,32) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None
+[13] resize screen 40x24 res=3
+  clients 2 state #9dfbda8b62b16195
+  c1 fb 40x24 #fd5f96a0436d6205 screen r=(0,0)-(40,24) clip=(0,0)-(40,24) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=Some(3)
+  c2 fb 40x24 #08851b4f8c688715 screen r=(0,0)-(40,24) clip=(0,0)-(40,24) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=Some(3)
+[14] h4 read refresh len=40
+  ok 20 0:(0,0)-(40,24)
+  clients 2 state #9dfbda8b62b16195
+[15] h4 read refresh len=40
+  err "devdraw: no refresh pending"
+  clients 2 state #9dfbda8b62b16195
+[16] resize screen 56x40 res=4
+  clients 2 state #3af3a928b2a5d111
+  c1 fb 56x40 #7e98adf77f26b705 screen r=(0,0)-(56,40) clip=(0,0)-(40,24) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=Some(4)
+  c2 fb 56x40 #6b7a0418e0765c15 screen r=(0,0)-(56,40) clip=(0,0)-(40,24) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=Some(4)
+[17] resize screen 20x10 res=5
+  clients 2 state #facfe69d4ac06467
+  c1 fb 20x10 #be3942165d03b6bb screen r=(0,0)-(20,10) clip=(0,0)-(20,10) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=Some(5)
+  c2 fb 20x10 #23de5d49fff66f3b screen r=(0,0)-(20,10) clip=(0,0)-(20,10) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=Some(5)
+[18] h5 read refresh len=100
+  ok 20 0:(0,0)-(56,40)
+  clients 2 state #facfe69d4ac06467
+[19] h0 write ctl infoid 0 (4 bytes)
+  ok 4
+  clients 2 state #facfe69d4ac06467
+[20] h0 read ctl len=144
+  ok 144 "          1           0    r8g8b8a8           0           0           0          20          10           0           0          20          10 "
+  clients 2 state #facfe69d4ac06467
+[21] h3 write c2 n 3 scr after resize (9 bytes)
+  ok 9
+  clients 2 state #184a71c7c18ef804
+  c2 img 3 id=3 r=(0,0)-(20,10) clip=(0,0)-(20,10) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=Some(5) px=200 #dd1c7a1ead2813e5
+[22] h3 write c2 b 4 (51 bytes)
+  ok 51
+  clients 2 state #ff8afc86e34108ad
+  c2 img 4 id=4 r=(0,0)-(4,4) clip=(0,0)-(4,4) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=None px=16 #02136e2daf4a98a5
+[23] h2 write ctl "bind-gpu 4 8" (13 bytes)
+  ok 13
+  clients 2 state #50383c1e3420219a
+  c2 img 4 id=4 r=(0,0)-(4,4) clip=(0,0)-(4,4) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=Some(8) px=16 #02136e2daf4a98a5
+[24] h3 write c2 O S, d 3 <- 4 (both bound: host blit) (47 bytes)
+  ok 47
+  blit src_res=8 dst_res=5 src=(0,0)-(4,4) dst=(0,0)
+  clients 2 state #50383c1e3420219a
+[25] h3 write c2 v (1 bytes)
+  ok 1
+  scanout 20x10 #be3942165d03b6bb rect=(0,0)-(4,4) fb=c1
+  clients 2 state #50383c1e3420219a
+[26] h1 write c1 d screen <- 1 (screen bound, 1 unbound) (45 bytes)
+  ok 45
+  clients 2 state #0aade21ff4085336
+  c1 fb 20x10 #f9fe9f13f761cf13 screen r=(0,0)-(20,10) clip=(0,0)-(20,10) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=Some(5)
+[27] h1 write c1 v (1 bytes)
+  ok 1
+  scanout 20x10 #f9fe9f13f761cf13 rect=(0,0)-(40,30) fb=c1
+  clients 2 state #0aade21ff4085336
+[28] resize screen 20x10 res=6
+  clients 2 state #2e6df0bf628b8302
+  c1 fb 20x10 #f9fe9f13f761cf13 screen r=(0,0)-(20,10) clip=(0,0)-(20,10) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=Some(6)
+  c2 fb 20x10 #23de5d49fff66f3b screen r=(0,0)-(20,10) clip=(0,0)-(20,10) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=Some(6)
+[29] h5 read refresh len=20
+  ok 20 0:(0,0)-(20,10)
+  clients 2 state #2e6df0bf628b8302
+[30] h5 read refresh len=20
+  err "devdraw: no refresh pending"
+  clients 2 state #2e6df0bf628b8302
+[31] open new ORDWR
+  ok client c3
+  clients 3 state #a97b459f912b8b6f
+  c3 fb 20x10 #be3942165d03b6bb screen r=(0,0)-(20,10) clip=(0,0)-(20,10) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=Some(6)
+[32] c3 open data mode=1
+  ok
+  clients 3 state #a97b459f912b8b6f
+[33] h6 write ctl infoid 0 (4 bytes)
+  ok 4
+  clients 3 state #a97b459f912b8b6f
+[34] h6 read ctl len=144
+  ok 144 "          3           0    r8g8b8a8           0           0           0          20          10           0           0          20          10 "
+  clients 3 state #a97b459f912b8b6f
+[35] h7 write c3 n 1 scr (9 bytes)
+  ok 9
+  clients 3 state #90a5453603e7ca37
+  c3 img 1 id=1 r=(0,0)-(20,10) clip=(0,0)-(20,10) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=Some(6) px=200 #f115eb37ee20323d
+[36] h7 write c3 y 1 (mirrors into c1 screen) (37 bytes)
+  ok 37
+  clients 3 state #04dbb4c6e89b3757
+  c1 fb 20x10 #a9d889ecc47ba6e3 screen r=(0,0)-(20,10) clip=(0,0)-(20,10) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=Some(6)
+  c3 img 1 id=1 r=(0,0)-(20,10) clip=(0,0)-(20,10) repl=0 origin=(0,0) chan=r8g8b8a8 gpu=Some(6) px=200 #ef76223d56f45c0d
+[37] h7 write c3 v presents c1 (1 bytes)
+  ok 1
+  scanout 20x10 #a9d889ecc47ba6e3 rect=(18,8)-(20,10) fb=c1
+  clients 3 state #04dbb4c6e89b3757
+[38] close h0
+  clients 3 state #04dbb4c6e89b3757
+[39] close h1
+  clients 3 state #04dbb4c6e89b3757
+[40] close h2
+  clients 3 state #04dbb4c6e89b3757
+[41] close h3
+  clients 3 state #04dbb4c6e89b3757
+[42] close h4
+  clients 2 state #9415023165f8584a
+  c1 gone
+  c1 img 1 gone
+[43] close h5
+  clients 1 state #f9da39238d017af2
+  c2 gone
+  c2 img 3 gone
+  c2 img 4 gone
+[44] close h6
+  clients 1 state #f9da39238d017af2
+[45] close h7
+  clients 0 state #08f44b07b5901a25
+  c3 gone
+  c3 img 1 gone
+

@@ -3755,7 +3755,7 @@ pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
 }
 
 impl DrawDevice {
-    fn ref_open(&mut self, path: u64) {
+    pub fn ref_open(&mut self, path: u64) {
         let node = qid_node(path);
         if matches!(
             node,
