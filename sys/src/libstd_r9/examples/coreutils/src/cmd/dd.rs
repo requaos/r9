@@ -414,6 +414,29 @@ mod tests {
         assert!(device.0 <= 16, "dd read {} bytes", device.0);
     }
 
+    /// netip-loopback's `dd -if /net/udp/N/data -bs 512 -count 1`: one
+    /// read is one datagram, a short record, and is never refilled.
+    #[test]
+    fn a_short_read_is_one_partial_record_not_refilled() {
+        struct Chunks(usize);
+        impl Read for Chunks {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                let count = buf.len().min(5);
+                buf[..count].fill(b'd');
+                Ok(count)
+            }
+        }
+        let mut socket = Chunks(0);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(&args(&["-bs", "512", "-count", "1"]), &mut socket, &mut out, &mut err);
+        assert_eq!(code, 0);
+        assert_eq!(socket.0, 1, "exactly one read");
+        assert_eq!(out, b"ddddd");
+        assert_eq!(String::from_utf8_lossy(&err), "0+1 records in\n0+1 records out\n");
+    }
+
     #[test]
     fn count_and_skip_are_blocks() {
         let mut input = std::io::Cursor::new(b"abcdefgh".to_vec());
