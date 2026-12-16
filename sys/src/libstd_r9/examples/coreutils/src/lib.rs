@@ -114,6 +114,25 @@ pub fn canonical(name: &str) -> Option<&str> {
     name.strip_prefix('h').filter(|tool| TOOLS.contains(tool))
 }
 
+/// The image and leading arguments that run `tool` again, as a detached
+/// server's child: the tool's name goes first when the image is not called
+/// by it.
+pub fn reexec(tool: &str) -> std::io::Result<(std::path::PathBuf, Vec<String>)> {
+    let program = r9_9p::post::self_program()?;
+    let lead = reexec_lead(&program, tool);
+    Ok((program, lead))
+}
+
+fn reexec_lead(program: &std::path::Path, tool: &str) -> Vec<String> {
+    let named = program.file_name().and_then(|name| name.to_str());
+    let mut lead = Vec::new();
+    if named.and_then(canonical) != Some(tool) {
+        lead.push(tool.to_string());
+    }
+    lead.push(r9_9p::post::CHILD.to_string());
+    lead
+}
+
 /// Run `tool` with `args` (the program name left off).  The exit status is
 /// Plan 9's: 0 for success, 1 for "some difference"/failure, 2 for usage.
 pub fn run(
@@ -210,6 +229,14 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reexec_names_the_tool_unless_the_image_is_it() {
+        use std::path::Path;
+        assert_eq!(reexec_lead(Path::new("/bin/hsrv"), "srv"), ["--child"]);
+        assert_eq!(reexec_lead(Path::new("/bin/coreutils"), "srv"), ["srv", "--child"]);
+        assert_eq!(reexec_lead(Path::new("/bin/hmntgen"), "srv"), ["srv", "--child"]);
+    }
 
     #[test]
     fn the_merged_wave_has_seventy_six_tools() {

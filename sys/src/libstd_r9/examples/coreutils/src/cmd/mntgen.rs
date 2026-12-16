@@ -172,9 +172,7 @@ impl Handler for Mntgen {
     }
 }
 
-/// The serving child's first argument: this image run again to serve its
-/// standard input.
-pub const CHILD: &str = "--child";
+pub use r9_9p::post::CHILD;
 
 /// `postmountsrv`'s two halves: a detached server, then the mount.
 pub trait Launch {
@@ -304,13 +302,11 @@ fn serve_child(_service: Option<&str>, err: &mut dyn Write) -> i32 {
 
 #[cfg(target_os = "r9")]
 mod target {
-    use std::fs::File;
     use std::os::fd::{AsFd, OwnedFd};
     use std::os::r9::{MountFlags, mount};
-    use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+    use std::path::Path;
 
-    use super::{CHILD, Launch};
+    use super::Launch;
 
     /// The donor's fork as an exec of this image.  `spawn` forks under
     /// `RFNAMEG|RFNOTEG`, so the server outlives this process and keeps
@@ -323,23 +319,17 @@ mod target {
         fn spawn(&mut self, service: Option<&str>) -> Result<OwnedFd, String> {
             let (server, client) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
             let client = OwnedFd::from(client);
-            let program = self_program()?;
-            let mut command = Command::new(&program);
-            let named = program.file_name().and_then(|name| name.to_str());
-            if named.and_then(crate::canonical) != Some("mntgen") {
-                command.arg("mntgen");
-            }
-            command.arg(CHILD).stdin(Stdio::from(File::from(OwnedFd::from(server))));
-            match service {
+            let (program, mut args) =
+                crate::reexec("mntgen").map_err(|e| format!("current_exe: {e}"))?;
+            let posted = match service {
                 Some(name) => {
-                    let posted = client.try_clone().map_err(|e| format!("dup: {e}"))?;
-                    command.args(["-s", name]).stdout(Stdio::from(File::from(posted)));
+                    args.extend(["-s".to_string(), name.to_string()]);
+                    Some(client.try_clone().map_err(|e| format!("dup: {e}"))?)
                 }
-                None => {
-                    command.stdout(Stdio::null());
-                }
-            }
-            command.spawn().map_err(|e| format!("starting the server: {e}"))?;
+                None => None,
+            };
+            r9_9p::post::spawn_server(&program, args, OwnedFd::from(server), posted)
+                .map_err(|e| format!("starting the server: {e}"))?;
             Ok(client)
         }
 
@@ -348,11 +338,6 @@ mod target {
             mount(client.as_fd(), None, Path::new(mountpoint), MountFlags::MAFTER, "")
                 .map_err(|e| e.to_string())
         }
-    }
-
-    fn self_program() -> Result<PathBuf, String> {
-        let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-        if exe.components().count() == 1 { Ok(Path::new("/bin").join(exe)) } else { Ok(exe) }
     }
 }
 
