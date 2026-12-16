@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use acme::AcmeFs;
-use acme::app::{App, Host, Input, Step, WindowSurface};
+use acme::app::{App, Host, Input, Step, WindowSurface, open_window_mouse};
 use r9_draw::input::{
     BUTTON_2, Keyboardctl, MouseEvent, Mousectl, SCROLL_DOWN, ScriptStep, ScriptedTransport,
 };
@@ -168,6 +168,22 @@ fn a_resize_record_reattaches_and_relayouts() {
     let fs = app.fs.lock().unwrap();
     assert_eq!(fs.layout.screen(), Rectangle::from_coords(0, 0, 600, 400));
     assert!(fs.layout.pane(id).unwrap().body_rect.max.x <= 600);
+}
+
+// H22/H14 live: on #i/mousex acme never saw rio's 'r' record and left its window blank.
+#[test]
+fn the_pointer_is_the_windows_dev_mouse_and_carries_rios_resize() {
+    let (mut app, log, _) = app("x\n");
+    let resize = MouseEvent { xy: Point::new(0, 0), buttons: 0, msec: 5, resized: true };
+    let opened = RefCell::new(None);
+    let source = open_window_mouse(|path| {
+        *opened.borrow_mut() = Some(path.to_path_buf());
+        Ok(ScriptedTransport::new([ScriptStep::Bytes(resize.encode_49b().to_vec())]))
+    })
+    .unwrap();
+    assert_eq!(opened.into_inner().as_deref(), Some(std::path::Path::new("/dev/mouse")));
+    assert_eq!(feed(&mut app, source, 1), [Step::Redraw]);
+    assert_eq!(log.borrow().reattached, 1);
 }
 
 #[test]

@@ -3,11 +3,12 @@
 
 use std::cell::RefCell;
 use std::io;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use r9_draw::display::DrawTransport;
-use r9_draw::input::MouseEvent;
+use r9_draw::input::{InputTransport, MouseEvent, Mousectl};
 use r9_draw::{Color, Display, Rectangle};
 use r9_gpui::{PresentedFrame, PresenterError, R9Window, SoftwareSurface, px};
 
@@ -15,6 +16,19 @@ use crate::font::AcmeFont;
 use crate::fs::AcmeFs;
 use crate::gpui_view::{AcmeChordOutcome, AcmeGpuiView, AcmeInputOutcome};
 use crate::layout::WinId;
+
+/// The window's pointer file (Harvey `initmouse(nil)`); rio's resize records and
+/// focus routing arrive only here, never on the kernel's global `#i/mousex`.
+pub const WINDOW_MOUSE: &str = "/dev/mouse";
+
+/// Open the window's `/dev/mouse` with `open`.
+pub fn open_window_mouse<T, O>(open: O) -> io::Result<Mousectl>
+where
+    T: InputTransport + 'static,
+    O: FnOnce(&Path) -> io::Result<T>,
+{
+    Ok(Mousectl::with_transport(open(Path::new(WINDOW_MOUSE))?))
+}
 
 /// One event for the main loop.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
