@@ -152,7 +152,7 @@ pub fn run(
         "pwd" => cmd::pwd::run(args, stdout, stderr),
         "pbd" => cmd::pbd::run(args, stdout),
         "walk" => cmd::walk::run(args, stdout, stderr),
-        "test" => cmd::test::run(args),
+        "test" => cmd::test::run(args, stderr),
         "tee" => cmd::tee::run(args, stdin, stdout, stderr),
         "touch" => cmd::touch::run(args, stderr),
         "read" => cmd::read::run(args, stdin, stdout, stderr),
@@ -247,8 +247,7 @@ mod tests {
             // the two tree walkers are given a path that cannot be walked,
             // and file, which reads the real standard input, a missing file.
             let operands: Vec<String> = match *tool {
-                "walk" | "du" => vec!["--".into()],
-                "file" => vec!["/no/such/file".into()],
+                "walk" | "du" | "file" => vec!["/no/such/file".into()],
                 _ => Vec::new(),
             };
             let _ = run(tool, &operands, &mut stdin, &mut out, &mut err);
