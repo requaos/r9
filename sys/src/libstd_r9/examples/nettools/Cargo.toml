@@ -14,6 +14,8 @@ publish = false
 r9-9p = { path = "../r9-9p" }
 r9-cmdlib = { path = "../cmdlib", features = ["live"] }
 crypto = { path = "../../../../../crypto" }
+# newns for listen's becomenone: the namespace file and its live calls.
+init = { path = "../init" }
 
 # RFC 1035 packets: header, questions, name compression and the listed
 # RR wire forms.  MIT, no_std with alloc; no C, no OS bindings.

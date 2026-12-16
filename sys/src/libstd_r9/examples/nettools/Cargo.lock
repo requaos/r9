@@ -580,6 +580,7 @@ dependencies = [
  "crypto",
  "etherparse",
  "httparse",
+ "init",
  "r9-9p",
  "r9-cmdlib",
  "rustls",
