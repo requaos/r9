@@ -38,13 +38,6 @@ path = "/arm64"
 [[dir]]
 path = "/arm64/bin"
 
-[[file]]
-path = "/arm64/bin/aan"
-source = "rust"
-from = "target/std/aarch64/nettools.elf"
-replaces = "arm64/bin/aan"
-mode = "0755"
-
 [[dir]]
 path = "/arm64/bin/auth"
 
