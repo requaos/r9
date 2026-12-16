@@ -12,10 +12,12 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use guitools::pixel::{Image, Rgba as Px};
@@ -47,7 +49,7 @@ use crate::shell_edit::{EDIT_MENU, EditItem, ShellAction, ShellEditor, ShellText
 use crate::shellfont::{CellMetrics, FontDiagnostic, ShellFont};
 use crate::theme::{CLASSIC_BORDER_WIDTH, Theme};
 use crate::wallpaper::{self, AssetSource, FsAssets, PreparedWallpaper, WallpaperCache};
-use crate::windev::{WinDevNotice, WinDevShared, serve_window_dev};
+use crate::windev::{WinDevNotice, WinDevRegistry, WinDevShared, serve_windows};
 use crate::window::{MIN_WIN_H, MIN_WIN_W, WinId, WindowManager};
 
 const SMALL_CHAR_W: i32 = 6;
@@ -2248,23 +2250,82 @@ pub fn apply_activation<S: AssetSource>(
 
 struct LiveWindow {
     stdin: Option<ChildStdin>,
-    child: Child,
+    pid: u32,
+    exited: Arc<AtomicBool>,
+    output: OutputPipe,
     shared: Arc<WinDevShared>,
     draw_img: Option<r9_draw::Image>,
     published_rect: Rectangle,
-    _srv_posting: Option<PostingGuard>,
 }
 
 impl LiveWindow {
-    fn shutdown(mut self, display: &Display<FsDrawTransport>) {
-        self.shared.close();
+    /// Harvey's `wclosewin`: the window is deleted for clients that outlive it and
+    /// rio's descriptors for it close now; `kill` also ends a shell still running.
+    fn teardown(mut self, display: &Display<FsDrawTransport>, devs: &WinDevRegistry, kill: bool) {
+        devs.delete(self.shared.win_id());
         self.stdin = None;
+        self.output.hangup();
         if let Some(img) = self.draw_img.take() {
             let _ = display.unpublish_named(&img, &self.shared.winname());
-            drop(img);
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if kill && !self.exited.load(Ordering::Acquire) {
+            let _ = OpenOptions::new()
+                .write(true)
+                .open(format!("/proc/{}/note", self.pid))
+                .and_then(|mut note| Write::write_all(&mut note, b"kill"));
+        }
+    }
+}
+
+/// rio's end of a window shell's output pipe, plus a writer of its own so a close
+/// can wake the reader while the shell's background children hold the other end.
+pub struct OutputPipe {
+    hungup: Arc<AtomicBool>,
+    waker: Option<io::PipeWriter>,
+}
+
+impl OutputPipe {
+    /// Read `reader` on a thread of its own, handing text to `text` until it returns false.
+    pub fn spawn(
+        name: String,
+        mut reader: io::PipeReader,
+        waker: io::PipeWriter,
+        mut text: impl FnMut(String) -> bool + Send + 'static,
+    ) -> io::Result<(Self, JoinHandle<()>)> {
+        let hungup = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&hungup);
+        let handle = std::thread::Builder::new().name(name).spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if flag.load(Ordering::Acquire)
+                            || !text(String::from_utf8_lossy(&buf[..n]).into_owned())
+                        {
+                            break;
+                        }
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        })?;
+        Ok((Self { hungup, waker: Some(waker) }, handle))
+    }
+
+    /// Stop the reader and close both of rio's ends; the shell's writers then get errors.
+    pub fn hangup(&mut self) {
+        if let Some(mut waker) = self.waker.take() {
+            self.hungup.store(true, Ordering::Release);
+            let _ = waker.write_all(b"\n");
+        }
+    }
+}
+
+impl Drop for OutputPipe {
+    fn drop(&mut self) {
+        self.hangup();
     }
 }
 
@@ -2326,6 +2387,8 @@ fn spawn_probe_worker(tx: &mpsc::Sender<InputEvent>) -> io::Result<mpsc::Sender<
 struct Native {
     display: Display<FsDrawTransport>,
     windows: BTreeMap<WinId, LiveWindow>,
+    devs: WinDevRegistry,
+    dev_srv: Option<(File, String)>,
     tx: mpsc::Sender<InputEvent>,
     probe_tx: mpsc::Sender<PointerProbe>,
     watcher: ConfigWatcher<PreparedStyle>,
@@ -2361,7 +2424,10 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
     let (mut composite, note) = start_composite(&display);
     log_all(note);
     let mut device = DeviceSurface::new(&mut display, screen)?;
-    let mut native = Native { display, windows: BTreeMap::new(), tx: tx.clone(), probe_tx, watcher };
+    let devs = WinDevRegistry::new();
+    let dev_srv = spawn_window_server(devs.clone(), tx.clone());
+    let mut native =
+        Native { display, windows: BTreeMap::new(), devs, dev_srv, tx: tx.clone(), probe_tx, watcher };
     let mut presenter = Presenter::new(composite.mode());
     let stats = std::env::var_os("R9_RIO_STATS").is_some_and(|v| v == "1");
     let mut last_perf = PerfCounters::default();
@@ -2444,13 +2510,8 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
                     desktop.apply_shell_output(win_id, &text);
                 }
                 InputEvent::ShellExited { win_id } => {
-                    if let Some(mut live) = native.windows.remove(&win_id) {
-                        live.shared.close();
-                        drop(live.stdin.take());
-                        if let Some(img) = live.draw_img.take() {
-                            let _ = native.display.unpublish_named(&img, &live.shared.winname());
-                        }
-                        let _ = live.child.wait();
+                    if let Some(live) = native.windows.remove(&win_id) {
+                        live.teardown(&native.display, &native.devs, false);
                     }
                     desktop.remove_window(win_id);
                 }
@@ -2494,7 +2555,7 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
                                     match verb {
                                         WctlVerb::Delete => {
                                             if let Some(live) = native.windows.remove(&win_id) {
-                                                live.shutdown(&native.display);
+                                                live.teardown(&native.display, &native.devs, true);
                                             }
                                             desktop.remove_window(win_id);
                                             dirty = true;
@@ -2638,7 +2699,7 @@ impl Native {
             }
             DesktopAction::KillShell { win_id } => {
                 if let Some(live) = self.windows.remove(&win_id) {
-                    live.shutdown(&self.display);
+                    live.teardown(&self.display, &self.devs, true);
                 }
                 true
             }
@@ -2688,23 +2749,21 @@ impl Native {
         ));
         shared.set_scroll_source(desktop.scroll_file.clone());
 
-        let (srv_posting, srv_path) = spawn_win_dev_server(win_id, Arc::clone(&shared), self.tx.clone());
-
-        let (mut reader, writer) = match io::pipe() {
+        let (reader, waker) = match io::pipe() {
             Ok(pair) => pair,
             Err(error) => {
                 desktop.apply_shell_output(win_id, &format!("rio: pipe failed: {error}\n"));
                 return;
             }
         };
-        let writer_err = match writer.try_clone() {
-            Ok(dup) => dup,
-            Err(error) => {
+        let (writer, writer_err) = match (waker.try_clone(), waker.try_clone()) {
+            (Ok(out), Ok(err)) => (out, err),
+            (Err(error), _) | (_, Err(error)) => {
                 desktop.apply_shell_output(win_id, &format!("rio: pipe dup failed: {error}\n"));
                 return;
             }
         };
-        let mut cmd = match srv_path {
+        let mut cmd = match self.dev_srv.as_ref().map(|(_, path)| path) {
             Some(path) => {
                 let exe = std::env::current_exe().unwrap_or_else(|_| "/arm64/bin/rio".into());
                 let mut c = Command::new(exe);
@@ -2722,44 +2781,51 @@ impl Native {
             .stdin(Stdio::piped())
             .stdout(Stdio::from(writer))
             .stderr(Stdio::from(writer_err));
-        let mut child = match cmd.spawn() {
+        let out_tx = self.tx.clone();
+        let output = OutputPipe::spawn(format!("rio-rc-{win_id}"), reader, waker, move |text| {
+            out_tx.send(InputEvent::ShellOutput { win_id, text }).is_ok()
+        });
+        let output = match output {
+            Ok((output, _)) => output,
+            Err(error) => {
+                desktop.apply_shell_output(win_id, &format!("rio: no output reader: {error}\n"));
+                return;
+            }
+        };
+        self.devs.insert(Arc::clone(&shared));
+        let spawned = cmd.spawn();
+        drop(cmd);
+        let mut child = match spawned {
             Ok(child) => child,
             Err(error) => {
+                self.devs.delete(win_id);
                 desktop.apply_shell_output(win_id, &format!("rio: could not start shell: {error}\n"));
                 return;
             }
         };
         let stdin = child.stdin.take();
-        self.windows.insert(
-            win_id,
-            LiveWindow {
-                stdin,
-                child,
-                shared,
-                draw_img,
-                published_rect: inner,
-                _srv_posting: srv_posting,
-            },
-        );
-
-        let out_tx = self.tx.clone();
-        let _ = std::thread::Builder::new().name(format!("rio-rc-{win_id}")).spawn(move || {
-            let mut buf = [0u8; 4096];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-                        if out_tx.send(InputEvent::ShellOutput { win_id, text }).is_err() {
-                            return;
-                        }
-                    }
-                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-            let _ = out_tx.send(InputEvent::ShellExited { win_id });
+        let exited = Arc::new(AtomicBool::new(false));
+        let live = LiveWindow {
+            stdin,
+            pid: child.id(),
+            exited: Arc::clone(&exited),
+            output,
+            shared,
+            draw_img,
+            published_rect: inner,
+        };
+        let exit_tx = self.tx.clone();
+        let waiter = std::thread::Builder::new().name(format!("rio-wait-{win_id}")).spawn(move || {
+            let _ = child.wait();
+            exited.store(true, Ordering::Release);
+            let _ = exit_tx.send(InputEvent::ShellExited { win_id });
         });
+        if let Err(error) = waiter {
+            desktop.apply_shell_output(win_id, &format!("rio: cannot watch shell: {error}\n"));
+            live.teardown(&self.display, &self.devs, true);
+            return;
+        }
+        self.windows.insert(win_id, live);
     }
 }
 
@@ -2880,52 +2946,6 @@ fn alloc_cursor_images(
     Ok((img, mask))
 }
 
-/// A `/srv` posting (remove-on-close) kept only until its client has opened it,
-/// so a window costs no descriptor for it once its shell has mounted the service.
-#[derive(Clone)]
-pub struct Posting(Arc<Mutex<Option<File>>>);
-
-impl Posting {
-    pub fn new(file: File) -> Self {
-        Self(Arc::new(Mutex::new(Some(file))))
-    }
-
-    pub fn release(&self) {
-        drop(self.0.lock().unwrap_or_else(|e| e.into_inner()).take());
-    }
-
-    pub fn is_held(&self) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-    }
-}
-
-/// Releases its posting when dropped: a window that never started frees the name too.
-pub struct PostingGuard(pub Posting);
-
-impl Drop for PostingGuard {
-    fn drop(&mut self) {
-        self.0.release();
-    }
-}
-
-/// A reader that releases a posting once the first bytes arrive (the client has opened it).
-pub struct ReleaseOnRead<R> {
-    pub inner: R,
-    pub posting: Option<Posting>,
-}
-
-impl<R: Read> Read for ReleaseOnRead<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        if n > 0
-            && let Some(p) = self.posting.take()
-        {
-            p.release();
-        }
-        Ok(n)
-    }
-}
-
 /// One descriptor read by one thread and written by others (no `try_clone`).
 #[derive(Clone)]
 pub struct SharedFile(pub Arc<File>);
@@ -2946,42 +2966,33 @@ impl Write for SharedFile {
     }
 }
 
+/// Harvey's single window-system service: one pipe and one `/srv` posting serve
+/// every window, each attached by its id, so a window costs no descriptor here.
 #[cfg(target_os = "r9")]
-fn spawn_win_dev_server(
-    win_id: WinId,
-    shared: Arc<WinDevShared>,
-    tx: mpsc::Sender<InputEvent>,
-) -> (Option<PostingGuard>, Option<String>) {
+fn spawn_window_server(devs: WinDevRegistry, tx: mpsc::Sender<InputEvent>) -> Option<(File, String)> {
     use std::os::fd::{AsFd, OwnedFd};
     use std::os::r9::post_service;
 
-    let Ok((server_end, client_end)) = io::pipe() else {
-        return (None, None);
-    };
+    let (server_end, client_end) = io::pipe().ok()?;
     let srv = SharedFile(Arc::new(File::from(OwnedFd::from(server_end))));
-    let srv_name = format!("rio.{}.{win_id}", std::process::id());
-    let Ok(posting) = post_service(&srv_name, client_end.as_fd()) else {
-        return (None, None);
-    };
+    let srv_name = format!("rio.{}", std::process::id());
+    let posting = post_service(&srv_name, client_end.as_fd()).ok()?;
     drop(client_end);
-    let posting = Posting::new(posting);
-    let reader = ReleaseOnRead { inner: srv.clone(), posting: Some(posting.clone()) };
-    let _ = std::thread::Builder::new().name(format!("rio-dev-{win_id}")).spawn(move || {
-        let _ = serve_window_dev(reader, srv, shared, move |notice| {
-            let _ = tx.send(InputEvent::WinNotice(notice));
-        });
-    });
-    (Some(PostingGuard(posting)), Some(format!("/srv/{srv_name}")))
+    std::thread::Builder::new()
+        .name("rio-dev".into())
+        .spawn(move || {
+            let _ = serve_windows(srv.clone(), srv, devs, move |notice| {
+                let _ = tx.send(InputEvent::WinNotice(notice));
+            });
+        })
+        .ok()?;
+    Some((posting, format!("/srv/{srv_name}")))
 }
 
 #[cfg(not(target_os = "r9"))]
-fn spawn_win_dev_server(
-    _win_id: WinId,
-    _shared: Arc<WinDevShared>,
-    _tx: mpsc::Sender<InputEvent>,
-) -> (Option<PostingGuard>, Option<String>) {
-    let _ = serve_window_dev::<io::Empty, io::Sink, fn(WinDevNotice)>;
-    (None, None)
+fn spawn_window_server(_devs: WinDevRegistry, _tx: mpsc::Sender<InputEvent>) -> Option<(File, String)> {
+    let _ = serve_windows::<io::Empty, io::Sink, fn(WinDevNotice)>;
+    None
 }
 
 fn keyboard_loop(tx: &mpsc::Sender<InputEvent>) -> io::Result<()> {

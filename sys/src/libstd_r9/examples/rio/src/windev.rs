@@ -145,10 +145,11 @@ struct WinDevInner {
     cons_queue: VecDeque<u8>,
     cons_raw: bool,
     consctl_opens: usize,
-    next_read: u64,
     // Outstanding blocking reads by serial; serials never repeat, unlike reused 9P tags.
     active_reads: BTreeMap<u64, (u32, u16)>,
     flushed: BTreeSet<u64>,
+    // Per-open readers by fid, so one blocked fid never stalls another; a closed window drops them.
+    readers: BTreeMap<u32, Sender<ReadReq>>,
     closed: bool,
 }
 
@@ -193,9 +194,9 @@ impl WinDevShared {
                 cons_queue: VecDeque::new(),
                 cons_raw: false,
                 consctl_opens: 0,
-                next_read: 0,
                 active_reads: BTreeMap::new(),
                 flushed: BTreeSet::new(),
+                readers: BTreeMap::new(),
                 closed: false,
             }),
             mouse_cv: Condvar::new(),
@@ -277,19 +278,32 @@ impl WinDevShared {
         self.cons_cv.notify_all();
     }
 
+    /// Pending reads end at EOF and the window's reader threads exit once idle.
     pub fn close(&self) {
         let mut g = self.lock();
         g.closed = true;
+        g.readers.clear();
         self.mouse_cv.notify_all();
         self.cons_cv.notify_all();
     }
 
-    fn register_read(&self, fid: u32, tag: u16) -> u64 {
+    pub fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
+
+    fn add_reader(&self, fid: u32, tx: Sender<ReadReq>) {
         let mut g = self.lock();
-        g.next_read += 1;
-        let serial = g.next_read;
-        g.active_reads.insert(serial, (fid, tag));
-        serial
+        if !g.closed {
+            g.readers.insert(fid, tx);
+        }
+    }
+
+    fn reader(&self, fid: u32) -> Option<Sender<ReadReq>> {
+        self.lock().readers.get(&fid).cloned()
+    }
+
+    fn register_read(&self, serial: u64, fid: u32, tag: u16) {
+        self.lock().active_reads.insert(serial, (fid, tag));
     }
 
     // The writer is held across consume and reply, so a racing Tflush either cancels
@@ -333,6 +347,18 @@ impl WinDevShared {
         }
     }
 
+    fn serve_cons_read<W: Write>(
+        &self,
+        serial: u64,
+        tag: u16,
+        count: usize,
+        writer: &Mutex<W>,
+    ) -> io::Result<()> {
+        let Some(data) = self.read_cons_blocking(serial, count) else { return Ok(()) };
+        let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+        write_msg(&mut *w, &Msg::Rread { tag, data })
+    }
+
     fn read_cons_blocking(&self, serial: u64, count: usize) -> Option<Vec<u8>> {
         let mut g = self.lock();
         let res = loop {
@@ -353,7 +379,7 @@ impl WinDevShared {
         res
     }
 
-    fn cancel_where(&self, pred: impl Fn(u32, u16) -> bool) {
+    fn cancel_where(&self, pred: &dyn Fn(u32, u16) -> bool) {
         let mut g = self.lock();
         let hits: Vec<u64> =
             g.active_reads.iter().filter(|&(_, &(f, t))| pred(f, t)).map(|(&s, _)| s).collect();
@@ -362,14 +388,6 @@ impl WinDevShared {
             self.mouse_cv.notify_all();
             self.cons_cv.notify_all();
         }
-    }
-
-    fn cancel_tag(&self, tag: u16) {
-        self.cancel_where(|_, t| t == tag);
-    }
-
-    fn cancel_fid(&self, fid: u32) {
-        self.cancel_where(|f, _| f == fid);
     }
 
     fn open_mouse(&self) -> Vec<WinDevNotice> {
@@ -420,24 +438,135 @@ impl WinDevShared {
     }
 
     fn stat_for(&self, node: DevNode) -> Stat {
-        let win_id = self.win_id();
         let len = if matches!(node, DevNode::Root | DevNode::Mouse | DevNode::Cons) {
             0
         } else {
             self.snapshot_bytes(node).len() as i64
         };
-        Stat {
-            r#type: 0,
-            dev: 0,
-            qid: node.qid(win_id),
-            mode: node.mode(),
-            atime: 0,
-            mtime: 0,
-            length: len,
-            name: node.name().as_bytes().to_vec(),
-            uid: b"glenda".to_vec(),
-            gid: b"glenda".to_vec(),
-            muid: b"glenda".to_vec(),
+        node_stat(self.win_id(), node, len)
+    }
+}
+
+fn node_stat(win_id: WinId, node: DevNode, length: i64) -> Stat {
+    Stat {
+        r#type: 0,
+        dev: 0,
+        qid: node.qid(win_id),
+        mode: node.mode(),
+        atime: 0,
+        mtime: 0,
+        length,
+        name: node.name().as_bytes().to_vec(),
+        uid: b"glenda".to_vec(),
+        gid: b"glenda".to_vec(),
+        muid: b"glenda".to_vec(),
+    }
+}
+
+/// Harvey rio's `Edeleted`: every request but walk, stat and clunk on a closed window's files.
+pub const EDELETED: &str = "window deleted";
+const EUNKID: &[u8] = b"unknown id in attach";
+
+#[derive(Default)]
+struct Windows {
+    live: BTreeMap<WinId, Arc<WinDevShared>>,
+    default: Option<WinId>,
+}
+
+/// The windows one `/dev` connection serves, attached by id; a window taken
+/// out is deleted for every fid that still names it.
+#[derive(Clone, Default)]
+pub struct WinDevRegistry(Arc<Mutex<Windows>>);
+
+impl WinDevRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// One window, also attached by the empty name.
+    pub fn single(shared: Arc<WinDevShared>) -> Self {
+        let reg = Self::new();
+        reg.lock().default = Some(shared.win_id());
+        reg.insert(shared);
+        reg
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Windows> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn insert(&self, shared: Arc<WinDevShared>) {
+        let id = shared.win_id();
+        self.lock().live.insert(id, shared);
+    }
+
+    /// Delete a window: pending reads end at EOF and later requests fail with [`EDELETED`].
+    pub fn delete(&self, win_id: WinId) -> bool {
+        let Some(shared) = self.lock().live.remove(&win_id) else { return false };
+        shared.close();
+        true
+    }
+
+    pub fn len(&self) -> usize {
+        self.lock().live.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn get(&self, win_id: WinId) -> Option<Arc<WinDevShared>> {
+        self.lock().live.get(&win_id).cloned()
+    }
+
+    fn attach_id(&self, aname: &[u8]) -> Option<WinId> {
+        let g = self.lock();
+        let name = String::from_utf8_lossy(aname);
+        let id = match name.trim() {
+            "" => g.default?,
+            id => id.parse().ok()?,
+        };
+        g.live.contains_key(&id).then_some(id)
+    }
+}
+
+/// Blocking reads in flight on one connection, by serial, holding their window only meanwhile.
+#[derive(Default)]
+struct Inflight(Mutex<Reads>);
+
+type Reads = (u64, BTreeMap<u64, (u32, u16, Arc<WinDevShared>)>);
+
+impl Inflight {
+    fn lock(&self) -> MutexGuard<'_, Reads> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn start(&self, shared: &Arc<WinDevShared>, fid: u32, tag: u16) -> u64 {
+        let serial = {
+            let mut g = self.lock();
+            g.0 += 1;
+            let serial = g.0;
+            g.1.insert(serial, (fid, tag, Arc::clone(shared)));
+            serial
+        };
+        shared.register_read(serial, fid, tag);
+        serial
+    }
+
+    fn finish(&self, serial: u64) {
+        self.lock().1.remove(&serial);
+    }
+
+    fn cancel(&self, pred: &dyn Fn(u32, u16) -> bool) {
+        let hit: Vec<Arc<WinDevShared>> = self
+            .lock()
+            .1
+            .values()
+            .filter(|(f, t, _)| pred(*f, *t))
+            .map(|(_, _, s)| Arc::clone(s))
+            .collect();
+        for shared in hit {
+            shared.cancel_where(pred);
         }
     }
 }
@@ -458,34 +587,41 @@ fn write_msg<W: Write>(to: &mut W, msg: &Msg) -> io::Result<()> {
     to.flush()
 }
 
-type ReadReq = (u64, u16, usize);
+type ReadReq = (Arc<WinDevShared>, u64, u16, usize);
 
 struct OpenFid {
+    win_id: WinId,
     node: DevNode,
     opened: bool,
-    // Per-open mouse reader so one blocked fid never stalls another.
-    mouse_tx: Option<Sender<ReadReq>>,
 }
 
 impl OpenFid {
-    fn new(node: DevNode) -> Self {
-        Self { node, opened: false, mouse_tx: None }
+    fn new(win_id: WinId, node: DevNode) -> Self {
+        Self { win_id, node, opened: false }
     }
 }
 
-fn spawn_mouse_worker<W: Write + Send + 'static>(
-    shared: &Arc<WinDevShared>,
+fn spawn_read_worker<W: Write + Send + 'static>(
     writer: &Arc<Mutex<W>>,
+    inflight: &Arc<Inflight>,
+    win_id: WinId,
     fid: u32,
+    node: DevNode,
 ) -> io::Result<(Sender<ReadReq>, JoinHandle<()>)> {
     let (tx, rx) = channel::<ReadReq>();
-    let shared = Arc::clone(shared);
     let writer = Arc::clone(writer);
-    let win_id = shared.win_id();
-    let handle = std::thread::Builder::new().name(format!("rio-dev-m-{win_id}-{fid}")).spawn(
+    let inflight = Arc::clone(inflight);
+    let handle = std::thread::Builder::new().name(format!("rio-dev-{win_id}-{fid}")).spawn(
         move || {
-            while let Ok((serial, tag, count)) = rx.recv() {
-                if shared.serve_mouse_read(serial, fid, tag, count, &writer).is_err() {
+            while let Ok((shared, serial, tag, count)) = rx.recv() {
+                let sent = if node == DevNode::Mouse {
+                    shared.serve_mouse_read(serial, fid, tag, count, &writer)
+                } else {
+                    shared.serve_cons_read(serial, tag, count, &writer)
+                };
+                inflight.finish(serial);
+                drop(shared);
+                if sent.is_err() {
                     break;
                 }
             }
@@ -494,17 +630,24 @@ fn spawn_mouse_worker<W: Write + Send + 'static>(
     Ok((tx, handle))
 }
 
-fn close_fid(shared: &WinDevShared, fid: u32, ofid: OpenFid, notify: &dyn Fn(WinDevNotice)) {
-    shared.cancel_fid(fid);
+fn close_fid(
+    windows: &WinDevRegistry,
+    inflight: &Inflight,
+    fid: u32,
+    ofid: OpenFid,
+    notify: &dyn Fn(WinDevNotice),
+) {
+    inflight.cancel(&|f, _| f == fid);
+    let Some(shared) = windows.get(ofid.win_id) else { return };
+    shared.lock().readers.remove(&fid);
     if ofid.opened {
-        release_open(shared, fid, ofid.node, notify);
+        release_open(&shared, fid, ofid.node, notify);
     }
 }
 
-/// Serve a window's `/dev` 9P2000 session over separate reader and writer halves
-/// until EOF, dispatching blocking `mouse`/`cons` reads on worker threads.
+/// Serve one window's `/dev` until EOF; the window is closed when the session ends.
 pub fn serve_window_dev<R, W, F>(
-    mut reader: R,
+    reader: R,
     writer: W,
     shared: Arc<WinDevShared>,
     notify: F,
@@ -514,34 +657,37 @@ where
     W: Write + Send + 'static,
     F: Fn(WinDevNotice) + Send + Sync + 'static,
 {
+    let served = serve_windows(reader, writer, WinDevRegistry::single(Arc::clone(&shared)), notify);
+    shared.close();
+    served
+}
+
+/// Serve every window in `windows` over one 9P2000 connection until EOF, each
+/// attached by its id, dispatching blocking `mouse`/`cons` reads on worker threads.
+pub fn serve_windows<R, W, F>(
+    mut reader: R,
+    writer: W,
+    windows: WinDevRegistry,
+    notify: F,
+) -> io::Result<()>
+where
+    R: Read,
+    W: Write + Send + 'static,
+    F: Fn(WinDevNotice) + Send + Sync + 'static,
+{
     let writer = Arc::new(Mutex::new(writer));
     let notify = Arc::new(notify);
+    let inflight = Arc::new(Inflight::default());
     let io_hdr = IO_HDR_SZ as u32;
     let mut msize: u32 = 8192 + io_hdr;
     let mut fids: BTreeMap<u32, OpenFid> = BTreeMap::new();
-    let win_id = shared.win_id();
-
-    let mut mouse_workers: Vec<JoinHandle<()>> = Vec::new();
-    let (cons_tx, cons_rx) = channel::<ReadReq>();
-    let cons_worker = {
-        let shared_c = Arc::clone(&shared);
-        let writer_c = Arc::clone(&writer);
-        std::thread::Builder::new().name(format!("rio-dev-c-{win_id}")).spawn(move || {
-            while let Ok((serial, tag, max_count)) = cons_rx.recv() {
-                if let Some(data) = shared_c.read_cons_blocking(serial, max_count) {
-                    let mut w = writer_c.lock().unwrap_or_else(|e| e.into_inner());
-                    if write_msg(&mut *w, &Msg::Rread { tag, data }).is_err() {
-                        break;
-                    }
-                }
-            }
-        })
-    };
+    let mut workers: Vec<JoinHandle<()>> = Vec::new();
 
     let send = |writer: &Arc<Mutex<W>>, msg: &Msg| -> io::Result<()> {
         let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
         write_msg(&mut *w, msg)
     };
+    let deleted = |tag: u16| Msg::Rerror { tag, ename: EDELETED.as_bytes().to_vec() };
 
     loop {
         let raw = match read_message(&mut reader, msize as usize) {
@@ -562,14 +708,14 @@ where
                     b"unknown".to_vec()
                 };
                 for (fid, ofid) in std::mem::take(&mut fids) {
-                    close_fid(&shared, fid, ofid, &*notify);
+                    close_fid(&windows, &inflight, fid, ofid, &*notify);
                 }
                 send(&writer, &Msg::Rversion { tag, msize, version: reply_ver })?;
             }
             Msg::Tauth { tag, .. } => {
                 send(&writer, &Msg::Rerror { tag, ename: b"no auth".to_vec() })?;
             }
-            Msg::Tattach { tag, fid, afid, .. } => {
+            Msg::Tattach { tag, fid, afid, aname, .. } => {
                 if afid != NOFID {
                     send(&writer, &Msg::Rerror { tag, ename: b"no auth".to_vec() })?;
                     continue;
@@ -578,15 +724,21 @@ where
                     send(&writer, &Msg::Rerror { tag, ename: b"duplicate fid".to_vec() })?;
                     continue;
                 }
-                fids.insert(fid, OpenFid::new(DevNode::Root));
+                let Some(win_id) = windows.attach_id(&aname) else {
+                    send(&writer, &Msg::Rerror { tag, ename: EUNKID.to_vec() })?;
+                    continue;
+                };
+                fids.insert(fid, OpenFid::new(win_id, DevNode::Root));
                 send(&writer, &Msg::Rattach { tag, qid: DevNode::Root.qid(win_id) })?;
             }
             Msg::Tflush { tag, oldtag } => {
-                shared.cancel_tag(oldtag);
+                inflight.cancel(&|_, t| t == oldtag);
                 send(&writer, &Msg::Rflush { tag })?;
             }
             Msg::Twalk { tag, fid, newfid, wname } => {
-                let Some((base_node, base_open)) = fids.get(&fid).map(|f| (f.node, f.opened)) else {
+                let Some((win_id, base_node, base_open)) =
+                    fids.get(&fid).map(|f| (f.win_id, f.node, f.opened))
+                else {
                     send(&writer, &Msg::Rerror { tag, ename: b"unknown fid".to_vec() })?;
                     continue;
                 };
@@ -623,13 +775,17 @@ where
                     continue;
                 }
                 if !failed {
-                    fids.insert(newfid, OpenFid::new(cur));
+                    fids.insert(newfid, OpenFid::new(win_id, cur));
                 }
                 send(&writer, &Msg::Rwalk { tag, wqid })?;
             }
             Msg::Topen { tag, fid, mode } => {
                 let Some(ofid) = fids.get_mut(&fid) else {
                     send(&writer, &Msg::Rerror { tag, ename: b"unknown fid".to_vec() })?;
+                    continue;
+                };
+                let Some(shared) = windows.get(ofid.win_id) else {
+                    send(&writer, &deleted(tag))?;
                     continue;
                 };
                 let access = mode & 3;
@@ -647,15 +803,19 @@ where
                     continue;
                 }
                 if !ofid.opened {
+                    if matches!(ofid.node, DevNode::Mouse | DevNode::Cons) {
+                        let Ok((tx, handle)) =
+                            spawn_read_worker(&writer, &inflight, ofid.win_id, fid, ofid.node)
+                        else {
+                            send(&writer, &Msg::Rerror { tag, ename: b"no reader".to_vec() })?;
+                            continue;
+                        };
+                        shared.add_reader(fid, tx);
+                        workers.retain(|h| !h.is_finished());
+                        workers.push(handle);
+                    }
                     match ofid.node {
                         DevNode::Mouse => {
-                            let Ok((tx, handle)) = spawn_mouse_worker(&shared, &writer, fid) else {
-                                send(&writer, &Msg::Rerror { tag, ename: b"no mouse reader".to_vec() })?;
-                                continue;
-                            };
-                            ofid.mouse_tx = Some(tx);
-                            mouse_workers.retain(|h| !h.is_finished());
-                            mouse_workers.push(handle);
                             for n in shared.open_mouse() {
                                 notify(n);
                             }
@@ -665,7 +825,7 @@ where
                     }
                     ofid.opened = true;
                 }
-                let qid = ofid.node.qid(win_id);
+                let qid = ofid.node.qid(ofid.win_id);
                 send(&writer, &Msg::Ropen { tag, qid, iounit: msize.saturating_sub(io_hdr) })?;
             }
             Msg::Tread { tag, fid, offset, count } => {
@@ -673,9 +833,12 @@ where
                     send(&writer, &Msg::Rerror { tag, ename: b"unknown fid".to_vec() })?;
                     continue;
                 };
-                let node = ofid.node;
+                let Some(shared) = windows.get(ofid.win_id) else {
+                    send(&writer, &deleted(tag))?;
+                    continue;
+                };
                 let max_count = (count.min(msize.saturating_sub(io_hdr))) as usize;
-                match node {
+                match ofid.node {
                     DevNode::Root => {
                         let mut dir_bytes = Vec::new();
                         for child in DevNode::CHILDREN {
@@ -684,21 +847,19 @@ where
                         let data = slice_at(&dir_bytes, offset, max_count);
                         send(&writer, &Msg::Rread { tag, data })?;
                     }
-                    DevNode::Mouse => {
-                        let Some(tx) = ofid.mouse_tx.as_ref() else {
+                    node @ (DevNode::Mouse | DevNode::Cons) => {
+                        let Some(tx) = shared.reader(fid).filter(|_| ofid.opened) else {
                             send(&writer, &Msg::Rerror { tag, ename: b"fid not open".to_vec() })?;
                             continue;
                         };
-                        if max_count == 0 {
+                        if node == DevNode::Mouse && max_count == 0 {
                             send(&writer, &Msg::Rread { tag, data: Vec::new() })?;
                             continue;
                         }
-                        let serial = shared.register_read(fid, tag);
-                        let _ = tx.send((serial, tag, max_count));
-                    }
-                    DevNode::Cons => {
-                        let serial = shared.register_read(fid, tag);
-                        let _ = cons_tx.send((serial, tag, max_count));
+                        let serial = inflight.start(&shared, fid, tag);
+                        if tx.send((shared, serial, tag, max_count)).is_err() {
+                            inflight.finish(serial);
+                        }
                     }
                     other => {
                         let bytes = shared.snapshot_bytes(other);
@@ -708,8 +869,12 @@ where
                 }
             }
             Msg::Twrite { tag, fid, data, .. } => {
-                let Some(node) = fids.get(&fid).map(|f| f.node) else {
+                let Some((win_id, node)) = fids.get(&fid).map(|f| (f.win_id, f.node)) else {
                     send(&writer, &Msg::Rerror { tag, ename: b"unknown fid".to_vec() })?;
+                    continue;
+                };
+                let Some(shared) = windows.get(win_id) else {
+                    send(&writer, &deleted(tag))?;
                     continue;
                 };
                 let count = data.len() as u32;
@@ -765,17 +930,21 @@ where
             }
             Msg::Tclunk { tag, fid } => {
                 match fids.remove(&fid) {
-                    Some(ofid) => close_fid(&shared, fid, ofid, &*notify),
-                    None => shared.cancel_fid(fid),
+                    Some(ofid) => close_fid(&windows, &inflight, fid, ofid, &*notify),
+                    None => inflight.cancel(&|f, _| f == fid),
                 }
                 send(&writer, &Msg::Rclunk { tag })?;
             }
             Msg::Tstat { tag, fid } => {
-                let Some(node) = fids.get(&fid).map(|f| f.node) else {
+                let Some((win_id, node)) = fids.get(&fid).map(|f| (f.win_id, f.node)) else {
                     send(&writer, &Msg::Rerror { tag, ename: b"unknown fid".to_vec() })?;
                     continue;
                 };
-                send(&writer, &Msg::Rstat { tag, stat: encode_stat(&shared.stat_for(node)) })?;
+                let stat = match windows.get(win_id) {
+                    Some(shared) => shared.stat_for(node),
+                    None => node_stat(win_id, node, 0),
+                };
+                send(&writer, &Msg::Rstat { tag, stat: encode_stat(&stat) })?;
             }
             Msg::Tcreate { tag, .. } | Msg::Tremove { tag, .. } | Msg::Twstat { tag, .. } => {
                 send(&writer, &Msg::Rerror { tag, ename: b"permission denied".to_vec() })?;
@@ -787,14 +956,9 @@ where
     }
 
     for (fid, ofid) in std::mem::take(&mut fids) {
-        close_fid(&shared, fid, ofid, &*notify);
+        close_fid(&windows, &inflight, fid, ofid, &*notify);
     }
-    drop(cons_tx);
-    shared.close();
-    for h in mouse_workers {
-        let _ = h.join();
-    }
-    if let Ok(h) = cons_worker {
+    for h in workers {
         let _ = h.join();
     }
     Ok(())
