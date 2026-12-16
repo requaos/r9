@@ -11,16 +11,36 @@ This page covers where and how to run the four x86_64 composed gates, and which 
 
 The apps exist only on `x86_64-linux`. The flake adds them under `optionalAttrs (system == "x86_64-linux")` because the BIOS ISO builder is the q35 channel's venue. On macOS they can run only inside an amd64 Linux container or VM.
 
-Status: the venue-versus-code verdicts below are **pending H16**, the native amd64 / CI venue check. H16's tooling is `nix/gates/x64-venue-check.sh`, `nix/gates/x64-venue-sig.py` (the signature comparator) and a manual-dispatch workflow under `.github/workflows/`. When H16 reports, fill in the verdict column and the native durations.
+Status: H16 reported on 2026-12-16. It was [x64-venue.yml](../.github/workflows/x64-venue.yml) run 49909018004 on branch `ci/x64-venue-h16`, on a GitHub-hosted `Linux 7.0.0-1020-azure x86_64` runner with `/dev/kvm` usable. Each of the four gates ran under KVM and under TCG at two refs: the base `9fe5bde4+1c0334ce` and HEAD `1ad674d5`. The tooling is `nix/gates/x64-venue-check.sh` and `nix/gates/x64-venue-sig.py` (the signature comparator). Verdict: **no failure is venue-only.** Every failure seen under Docker/Rosetta reproduces with the same signature on native KVM and native TCG, so all of them are code. The full results are in [H16 results](#h16-results-2026-12-16).
+
+## H16 results (2026-12-16)
+
+| Gate | Base 9fe5bde4+1c0334ce, KVM / TCG | HEAD 1ad674d5, KVM / TCG | Verdict | Status after 1ad674d5 |
+|---|---|---|---|---|
+| smoke-x64 (`R9_SMP=1`) | `timeout@cpu-keyfs-ok` (hmntgen wedge), both | **PASS** / **PASS** | code (H12 wedge), fixed | fixed by H12 plus the mesh-only re-scope |
+| net-smoke-x64 | KVM did not reach a verdict / `explicit-fail@ipconfig` (`dhcp recv: timeout`) | **PASS** / `timeout@v6-udp-echo` | code: H13 DHCP fixed; v6-udp-echo is a timing-dependent kernel race that TCG exposes | v6-udp-echo root-caused and fixed by UDP-CONNECT (`65bce0b9`: blocking devip reads honour a pending note; [UDP-CONNECT-findings.md](../.planning/desktop-milestone/UDP-CONNECT-findings.md)). Not yet re-run in CI |
+| auth-x64 | `timeout@keysread` (hmntgen wedge), both | `timeout@A-ramfs-mounted`, both | code: the expect waited for a `ramfs: mounted on` line that H20.1's postmountsrv refactor removed | expectation fixed on `fix/ci-expectations` (merged in wave 3). Not yet re-run in CI |
+| tier1-x64 | `T1-FAIL nm`, `T1-FAIL fpprobe`, both | the same, both | code | open (H11): `nm: /lib/tier1/nm-input.6: not an ELF or Plan 9 a.out`; fpprobe exits with `note: bad note stack (stack spoofing refused)` |
+
+Native wall clock in seconds (KVM / TCG). Each figure includes the image bake:
+
+| Gate | Base | HEAD |
+|---|---|---|
+| smoke-x64 (`R9_SMP=1`) | 1617 / 1226 (failing, includes a 600 s stage timeout) | 686 / 390 (passing) |
+| net-smoke-x64 | 122 / 162 | 94 / 779 (TCG failing at the 600 s stage timeout) |
+| auth-x64 | 783 / 798 | 495 / 492 (failing, includes a 600 s stage timeout) |
+| tier1-x64 | 159 / 367 | 113 / 209 |
+
+The artifacts of run 49909018004 are `x64-venue-HEAD-49909018004` and `x64-venue-9fe5bde4_1c0334ce-49909018004`. Each holds `summary.md`/`.tsv`/`.json` and, per accel and gate, the gate log plus its serial captures. The companion [gates.yml](../.github/workflows/gates.yml) run 49909017884 at the same commit had 15 jobs pass and 21 fail. Its triage is in the tracker. The root causes were the ramfs marker (RC1), the devip UDP race (RC2, UDP-CONNECT) and stale std expectations (RC3, `fix/ci-expectations`).
 
 ## Venues
 
 | Venue | Accel | Status | Caveats |
 |---|---|---|---|
-| Native amd64 Linux with `/dev/kvm` | `kvm` (the default) | Reference venue, not yet exercised for these gates in this milestone (H16) | The user needs access to `/dev/kvm`. `R9_CPU` defaults to `host`. |
+| Native amd64 Linux with `/dev/kvm` | `kvm` (the default) | Reference venue. Exercised by H16 on a GitHub-hosted runner with KVM enabled (x64-venue.yml) | The user needs access to `/dev/kvm`. `R9_CPU` defaults to `host`. |
 | Native amd64 Linux, no KVM | `R9_ACCEL=tcg` | Supported | The gate refuses to fall back to TCG silently: without `/dev/kvm` you must set `R9_ACCEL=tcg`. `R9_CPU` defaults to `qemu64`. |
 | GitHub Actions `ubuntu-latest` | `R9_ACCEL=tcg` | Used by [gates.yml](../.github/workflows/gates.yml) on every push | Jobs: `boot-r9-smoke-x64-smp1` (`R9_SMP=1`), `boot-r9-smoke-x64-avx2-tcg`, `boot-r9-net-smoke-x64` and `boot-r9-auth-x64`, each with `timeout-minutes: 90`. tier1-x64 has no job in gates.yml, so it runs only by hand or through H16's manual workflow. |
-| Docker Desktop amd64 container on Apple Silicon (Rosetta) | `R9_ACCEL=tcg` | Fallback only. Every H11 failure so far was seen only here | QEMU is itself an x86_64 binary translated by Rosetta, and it runs TCG inside that, so expect it to be several times slower than native TCG. There is no `/dev/kvm`. Nix needs `sandbox = false` and `filter-syscalls = false`. Timing-sensitive stages (600 s per stage) are the first suspects. |
+| Docker Desktop amd64 container on Apple Silicon (Rosetta) | `R9_ACCEL=tcg` | Fallback only. H16 found that none of its H11 failures was venue-only: all of them reproduce natively | QEMU is itself an x86_64 binary translated by Rosetta, and it runs TCG inside that, so expect it to be several times slower than native TCG. There is no `/dev/kvm`. Nix needs `sandbox = false` and `filter-syscalls = false`. Timing-sensitive stages (600 s per stage) are the first suspects. |
 
 ## Host requirements and nix setup
 
@@ -41,7 +61,7 @@ Every gate takes `R9_ACCEL=kvm|tcg` (default `kvm`), `R9_CPU` (default `host` un
 | auth-x64 | two guests on a QEMU stream link | `R9_MESH_EXPECT=mounted` (default) or `refused` (mesh-only rewrite; the p9sk1 sweep and its demo password are retired) | `smoke-r9-auth-x64/` | not yet measured since the mesh-only rewrite |
 | tier1-x64 | fixed at 2, with `-m 1024M` | `R9_TIER1_LOG`, `R9_TIER1_DRIVER` | `tier1-r9-x64/tier1-r9.log` | 298–334 s |
 
-Native KVM and native TCG durations: pending H16.
+For native KVM and native TCG durations, see [H16 results](#h16-results-2026-12-16). A passing native smoke run takes about 7 minutes under KVM and about 6.5 under TCG. A failing stage adds its 600 s timeout.
 
 Typical runs:
 
@@ -59,7 +79,7 @@ On a KVM host, drop `R9_ACCEL=tcg`.
 Run these gates one after another, never in parallel on the same host or checkout:
 
 - The cpu leg of smoke-x64 and net-smoke-x64 bind the fixed slirp hostfwd ports `127.0.0.1:17010` and `127.0.0.1:5670` ([config_q35.toml](../x86_64/lib/config_q35.toml)).
-- TODO(mesh-only): confirm which host ports or sockets the rewritten auth-x64 (two guests on a QEMU stream link) holds, and whether it may run beside the others.
+- auth-x64 binds no TCP port. Its two guests share a QEMU `stream` netdev on a Unix socket, `$R9_GATE_OUT/run.XXXXXX/mesh.sock`, made per run ([two-vm-l2-common.tcl](../gates/mesh/two-vm-l2-common.tcl)). It cannot collide with the others on ports, but it still shares `target/images/x86_64/` and the CPU budget, so run it serially too. Keep `R9_GATE_OUT` short on macOS (the socket path limit is 104 bytes).
 - All four gates rebuild images into the same `target/images/x86_64/`.
 - Under TCG, a second guest also steals CPU from the 600 s stage budget.
 
@@ -79,21 +99,15 @@ These were seen under Docker Desktop amd64 / Rosetta / TCG at `77f3fc6f` (main `
 
 | Gate | Signature | Explanation so far | Fix status | Verdict |
 |---|---|---|---|---|
-| smoke-x64 (cpu leg) | `smoke-r9-x64: TIMEOUT at stage: cpu-keyfs-ok` | H12: `/bin/hmntgen /mnt` never exited, which wedged cpurc. The Rust mntgen joined its server thread instead of detaching the way Harvey's `postmountsrv` does | Retired by the mesh-only gate re-scope: the cpu leg no longer runs keyfs or mntgen ([GATE-RESCOPE-MESH-ONLY.md](../.planning/desktop-milestone/GATE-RESCOPE-MESH-ONLY.md)). The H12 fix (`eae30632`, `a540154a`) stays merged | retired (mesh-only) |
-| auth-x64 | `smoke-r9-auth-x64: TIMEOUT at stage: keysread` | Same hmntgen wedge (H12), seen under `auth-sweep.rc` | Retired: `auth-sweep.rc` and the `auth` image are gone; the gate is now the certified x64 mesh | retired (mesh-only) |
-| net-smoke-x64 | `ipconfig: dhcp: dhcp recv: timeout`, then `netip: FAIL ipconfig` | H13: the Rust ipconfig had no `add :: ::` preconfig, freed its reply conv as soon as it announced it, and did not use headers mode. DISCOVER never reached the wire | Fixed in userspace by `e4ea190a` (H13; [H13-findings.md](../.planning/desktop-milestone/H13-findings.md)), not yet verified on target | pending H16 |
-| tier1-x64 | `T1-FAIL nm` (`nm: /lib/tier1/nm-input.6: not an ELF or Plan 9 a.out`), `post-pass FAILED — missing T1-OK nm` | Not yet root-caused (H11) | open | pending H16 |
-| tier1-x64 | `T1-FAIL fpprobe` (process exits with `note: bad note stack (stack spoofing refused)`) | Not yet root-caused (H11) | open | pending H16 |
+| smoke-x64 (cpu leg) | `smoke-r9-x64: TIMEOUT at stage: cpu-keyfs-ok` | H12: `/bin/hmntgen /mnt` never exited, which wedged cpurc. The Rust mntgen joined its server thread instead of detaching the way Harvey's `postmountsrv` does | Retired by the mesh-only gate re-scope: the cpu leg no longer runs keyfs or mntgen ([GATE-RESCOPE-MESH-ONLY.md](../.planning/desktop-milestone/GATE-RESCOPE-MESH-ONLY.md)). The H12 fix (`eae30632`, `a540154a`) stays merged | **code** (reproduced natively by H16 at the base ref); retired (mesh-only) |
+| auth-x64 | `smoke-r9-auth-x64: TIMEOUT at stage: keysread` | Same hmntgen wedge (H12), seen under `auth-sweep.rc` | Retired: `auth-sweep.rc` and the `auth` image are gone; the gate is now the certified x64 mesh | **code** (reproduced natively by H16 at the base ref); retired (mesh-only) |
+| net-smoke-x64 | `ipconfig: dhcp: dhcp recv: timeout`, then `netip: FAIL ipconfig` | H13: the Rust ipconfig had no `add :: ::` preconfig, freed its reply conv as soon as it announced it, and did not use headers mode. DISCOVER never reached the wire | Fixed in userspace by `e4ea190a` (H13; [H13-findings.md](../.planning/desktop-milestone/H13-findings.md)). Verified by H16: DHCP passes on KVM and TCG at `1ad674d5` | **code, fixed** (base reproduces natively) |
+| tier1-x64 | `T1-FAIL nm` (`nm: /lib/tier1/nm-input.6: not an ELF or Plan 9 a.out`), `post-pass FAILED — missing T1-OK nm` | Not yet root-caused (H11) | open | **code** (same on native KVM and TCG, both refs; H16) |
+| tier1-x64 | `T1-FAIL fpprobe` (process exits with `note: bad note stack (stack spoofing refused)`) | Not yet root-caused (H11) | open | **code** (same on native KVM and TCG, both refs; H16) |
 | smoke-x64 / auth-x64 (and services-x64) | keyfs/authsrv/exportfs/debug/secuser legs fail with "file does not exist" / not found | H20.4 stopped staging about 64 multi-call names that had no implementation, among them 33 auth names that pointed at `auxtools.elf` | Expected after H20.4 (`d9a0bac3`, on `integ/h20-wave1`). Owner decision MESH-ONLY: the authsrv/keyfs/secuser/debug legs are retired, and exportfs is restaged for local uses (H20.4 exportfs crate) | code, by design (not venue) |
 | any leg that starts `secstored` / `secstore -S` | prints why it refuses and exits 1 without listening | H20.6: r9 has no PAK, so secstored fails closed instead of serving unauthenticated | By design (`00860726`, on `integ/h20-wave1`) | code, by design (not venue) |
 
-When H16 lands, mark each "pending H16" row as one of:
-
-- **venue**: the failure reproduces only under Docker/Rosetta.
-- **code**: it reproduces on native TCG/KVM or in CI.
-- **fixed**: it is gone at HEAD.
-
-Link the run's logs in the same row.
+The verdicts use three classes: **venue** (the failure reproduces only under Docker/Rosetta), **code** (it reproduces on native TCG/KVM or in CI) and **fixed** (it is gone at HEAD). H16 found no venue-only failure. The logs are in the run 49909018004 artifacts listed under [H16 results](#h16-results-2026-12-16). Re-run `x64-venue.yml` (or push a `ci/x64-venue*` branch) after the next x64 code change to classify new signatures.
 
 ## Docker Desktop amd64 (Rosetta) recipe
 
