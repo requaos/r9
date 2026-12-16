@@ -381,8 +381,6 @@ pub extern "C" fn main9(dtb_va: usize) {
     // vmdebug::print_recursive_tables(RootPageTableType::Kernel);
     // vmdebug::print_recursive_tables(RootPageTableType::User);
 
-    vmdebug::print_recursive_tables(RootPageTableType::Kernel);
-
     let _b = Box::new("ddododo");
 
     println!("looping now");
@@ -586,6 +584,9 @@ pub extern "C" fn main9(dtb_va: usize) {
         {
             let bootargs = platform::bootconf::read_bootargs(&dt);
             debugflags::arm(bootargs.as_bytes());
+            if debugflags::vm_dump() {
+                vmdebug::print_recursive_tables(RootPageTableType::Kernel);
+            }
             if port::aead_loop::maybe_start_from_cmdline(
                 core::str::from_utf8(bootargs.as_bytes()).unwrap_or(""),
             ) {

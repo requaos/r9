@@ -1,6 +1,7 @@
 //! Opt-in kernel debug prints, armed by the boot line's `debug=` pair
-//! (`debug=fault,wedge`): `fault` prints each demand page-in, `wedge`
-//! arms the idle autopsy on the desktop, where it is off by default.
+//! (`debug=fault,wedge,vm`): `fault` prints each demand page-in, `wedge`
+//! arms the idle autopsy on the desktop, where it is off by default, and
+//! `vm` dumps the kernel page tables at boot.
 #![cfg_attr(not(all(dev_exec, any(not(dev_churn), dev_bootchain))), allow(dead_code))]
 
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -9,6 +10,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 const WEDGE_DEFAULT: bool = !cfg!(dev_gpu);
 
 static FAULT: AtomicBool = AtomicBool::new(false);
+static VM: AtomicBool = AtomicBool::new(false);
 static WEDGE: AtomicBool = AtomicBool::new(WEDGE_DEFAULT);
 static WEDGE_DUMPED: AtomicBool = AtomicBool::new(false);
 
@@ -17,6 +19,7 @@ static WEDGE_DUMPED: AtomicBool = AtomicBool::new(false);
 pub(crate) struct Flags {
     pub fault: bool,
     pub wedge: bool,
+    pub vm: bool,
 }
 
 /// Parse every whitespace-delimited `debug=a,b` token; unknown items are ignored.
@@ -28,6 +31,7 @@ pub(crate) fn parse(cmdline: &[u8]) -> Flags {
             match item {
                 b"fault" => flags.fault = true,
                 b"wedge" => flags.wedge = true,
+                b"vm" => flags.vm = true,
                 _ => {}
             }
         }
@@ -39,7 +43,13 @@ pub(crate) fn parse(cmdline: &[u8]) -> Flags {
 pub(crate) fn arm(cmdline: &[u8]) {
     let flags = parse(cmdline);
     FAULT.store(flags.fault, Ordering::Relaxed);
+    VM.store(flags.vm, Ordering::Relaxed);
     WEDGE.store(WEDGE_DEFAULT || flags.wedge, Ordering::Relaxed);
+}
+
+/// Whether boot dumps the kernel page tables.
+pub(crate) fn vm_dump() -> bool {
+    VM.load(Ordering::Relaxed)
 }
 
 /// Whether a demand page-in prints its line.
@@ -64,14 +74,15 @@ mod tests {
 
     #[test]
     fn debug_items_parse() {
-        assert_eq!(parse(b"debug=fault"), Flags { fault: true, wedge: false });
-        assert_eq!(parse(b"debug=wedge"), Flags { fault: false, wedge: true });
-        assert_eq!(parse(b"init=/arm64/init debug=wedge,fault"), Flags { fault: true, wedge: true });
+        assert_eq!(parse(b"debug=fault"), Flags { fault: true, ..Flags::default() });
+        assert_eq!(parse(b"debug=wedge"), Flags { wedge: true, ..Flags::default() });
+        assert_eq!(parse(b"init=/arm64/init debug=wedge,fault"), Flags { fault: true, wedge: true, vm: false });
+        assert_eq!(parse(b"debug=vm"), Flags { vm: true, ..Flags::default() });
     }
 
     #[test]
     fn repeated_tokens_accumulate_and_unknown_items_are_ignored() {
-        assert_eq!(parse(b"debug=fault\tdebug=bogus,wedge"), Flags { fault: true, wedge: true });
+        assert_eq!(parse(b"debug=fault\tdebug=bogus,wedge"), Flags { fault: true, wedge: true, vm: false });
         assert_eq!(parse(b"debug= debug=, debug=faults"), Flags::default());
     }
 
