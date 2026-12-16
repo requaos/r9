@@ -12,6 +12,8 @@ publish = false
 
 [dependencies]
 r9-9p = { path = "../r9-9p" }
+r9-cmdlib = { path = "../cmdlib" }
+init = { path = "../init" }
 crypto = { path = "../../../../../crypto" }
 
 # RFC 1035 packets: header, questions, name compression and the listed
