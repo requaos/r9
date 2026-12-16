@@ -138,8 +138,9 @@ prepare_ref() {
 contains() { git -C "$REF_DIR" merge-base --is-ancestor "$1" HEAD 2>/dev/null && echo true || echo false; }
 
 write_meta() {
-	local dir=$1 spec=$2 h20_4=false
+	local dir=$1 spec=$2 h20_4=false mesh_only=false
 	grep -q '^path = "/amd64/bin/hkeyfs"' "$REF_DIR/xtask/manifests/amd64/auth.toml" 2>/dev/null || h20_4=true
+	[ -f "$REF_DIR/xtask/fixtures/root/build/x86_64/auth-sweep.rc" ] || mesh_only=true
 	cat >"$dir/meta.json" <<EOF
 {
   "label": "$REF_LABEL",
@@ -150,7 +151,8 @@ write_meta() {
     "1c0334ce": $(contains 1c0334ce),
     "H12": $(contains eae30632),
     "H13": $(contains e4ea190a),
-    "H20.4": $h20_4
+    "H20.4": $h20_4,
+    "MESH-ONLY": $mesh_only
   },
   "host": "$(uname -srm)",
   "kvm_usable": $(kvm_usable && echo true || echo false),

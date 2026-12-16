@@ -47,6 +47,7 @@ GUEST_FAIL_RES = (
     ("netip", re.compile(r"netip: FAIL (\S+)")),
     ("cpurc", re.compile(r"cpurc: FAIL (\S+)")),
     ("auth", re.compile(r"AUTH-FAIL[: ]+(\S+)")),
+    ("mesh", re.compile(r"mesh: (bootstrap refused|mount did not complete)")),
     ("t1", re.compile(r"\bT1-FAIL (\S+)")),
 )
 
@@ -254,6 +255,22 @@ EXPECTED_SHIFTS = (
         "from": None,
         "expect": lambda s: "file-does-not-exist" in s["causes"] or "cant-exec" in s["causes"],
         "note": "H20.4 unstages auth names that map to auxtools.elf without handlers: keyfs/authsrv legs fail with `file does not exist` / can't exec instead of `unknown tool`",
+    },
+    {
+        "id": "MESH-ONLY-auth",
+        "gate": "auth",
+        "flag": "MESH-ONLY",
+        "from": None,
+        "expect": lambda s: s["verdict"] == "PASS" or not any(m.startswith("auth:") for m in s["markers"]),
+        "note": "mesh-only rescope: boot-r9-auth-x64 is the two-guest domctl/noise_ik gate (stages A-*/B-* relayed as smoke-r9-auth-x64 lines); no AUTH-FAIL/keyfs vocabulary is emittable, so an AUTH-FAIL marker means a stale tree",
+    },
+    {
+        "id": "MESH-ONLY-smoke",
+        "gate": "smoke-smp1",
+        "flag": "MESH-ONLY",
+        "from": None,
+        "expect": lambda s: s["verdict"] == "PASS" or not any(m in s["markers"] for m in ("cpurc:keyfs", "cpurc:authsrv-listen", "cpurc:pairing", "cpurc:listen-17010")),
+        "note": "mesh-only rescope: the cpu leg is ETHER-OK, FACTOTUM-OK, CPUSRV-LISTEN, DONE; the pairing/keyfs/authsrv/listen-17010 FAIL markers no longer exist, so the H12/H20.4 keyfs expectations do not apply",
     },
     {
         "id": "H20.4-smoke",
