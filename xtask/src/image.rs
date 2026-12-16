@@ -3585,6 +3585,33 @@ from = \"target/std/x86_64/stale.aout\"
         }
     }
 
+    /// acme mounts its pipe on /mnt/acme and rio's window shells mount on /mnt/wsys
+    /// (Harvey fsys.c / rio filsysmount); a missing directory fails every acme command.
+    #[test]
+    fn arm64_manifests_with_acme_or_rio_carry_their_mount_points() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("manifests/arm64");
+        let mut checked = 0;
+        for entry in fs::read_dir(&root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "toml") {
+                continue;
+            }
+            let manifest = parse_manifest(&fs::read_to_string(&path).unwrap()).unwrap();
+            let ships = |bin: &str| manifest.file.iter().any(|f| f.path == format!("/arm64/bin/{bin}"));
+            let has_dir = |dir: &str| manifest.dir.iter().any(|d| d.path == dir);
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if ships("acme") {
+                assert!(has_dir("/mnt/acme"), "{name} ships acme without /mnt/acme");
+                checked += 1;
+            }
+            if ships("rio") {
+                assert!(has_dir("/mnt/wsys"), "{name} ships rio without /mnt/wsys");
+                checked += 1;
+            }
+        }
+        assert!(checked >= 4, "desktop and desktop-evidence ship acme and rio");
+    }
+
     /// The reference comparison reports an r9-built member and does not
     /// differ over it; a member nothing declares is still `added`.
     #[test]
