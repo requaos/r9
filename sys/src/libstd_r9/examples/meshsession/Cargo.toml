@@ -1,0 +1,27 @@
+[package]
+name = "meshsession"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone workspace, a library of the programs beside it: the mesh
+# session (factotum noise_ik in both roles, the group gate, the sealed
+# stream).  cpusrv, cpu and nettools depend on it by path; its host tests
+# run in `cargo xtask test-user`.
+[workspace]
+
+[dependencies]
+crypto = { path = "../../../../../crypto" }
+r9-9p = { path = "../r9-9p" }
+r9term-proto = { path = "../../../../../tools/r9term/crates/r9term-proto" }
+zeroize = { version = "1", features = ["alloc"] }
+
+[dev-dependencies]
+# The real factotum core drives the host handshake tests.
+factotum = { path = "../factotum" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"

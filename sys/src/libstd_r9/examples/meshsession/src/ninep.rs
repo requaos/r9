@@ -1,22 +1,28 @@
-//! Phase 1: the plain 9P responder bootstrap over `/mnt/factotum/rpc`.
+//! The `9P2000.aead` framing of the handshake (cpusrv's Phase 1): a plain
+//! `Tversion`, a `Tauth` naming the service's aname, Message 1 in a
+//! `Twrite` and Message 2 in an `Rread`, every frame hashed into `H_0`.
 //!
-//! `cpusrv` never touches the CPU node's long-term private key: the local
-//! factotum performs the Noise responder math and returns the session secret
-//! and authenticated identity in a `done ` grant.
+//! Neither end touches a long-term private key: the local factotum does the
+//! Noise math and returns the session secret and the grant in its `done`.
 
 #![forbid(unsafe_code)]
 
 use std::io::{Read, Write};
 
 use crypto::mac::Blake3;
-use crypto::noise_ik::{MSG1_LEN, MSG2_LEN};
+use crypto::noise_ik::{CapGrant, MSG1_LEN, MSG2_LEN};
 use r9_9p::{Msg, NOTAG, Qid, read_message, write_message};
-use r9term_proto::handshake::decode_plain_frame;
+use r9term_proto::handshake::{
+    BootstrapSecrets, DIALECT_AEAD as CLIENT_DIALECT, decode_plain_frame,
+};
+use zeroize::Zeroizing;
+
+use crate::factotum::InitiatorFactotum;
 
 /// The required dialect.
 pub const DIALECT_AEAD: &[u8] = b"9P2000.aead";
 /// The factotum `done ` grant length.
-pub const FACTOTUM_SERVER_DONE_LEN: usize = 5 + 32 + 32 + 16 + 4 + 4 + 4 + 4 + 8 + 2;
+pub const FACTOTUM_SERVER_DONE_LEN: usize = 5 + 32 + 32 + 16 + 4 + 4 + 4 + 4 + 8 + 2 + 1;
 
 /// What a factotum grant says about the peer.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -29,6 +35,8 @@ pub struct AuthenticatedClientIdentity {
     pub delegated_parent_uid: u32,
     pub groups_mask: u64,
     pub server_epoch: u16,
+    /// The caller's certificate flags (`CertFlags::USER` for a user).
+    pub cert_flags: u8,
 }
 
 /// The local factotum's responder side.
@@ -59,7 +67,10 @@ impl Drop for Phase1Outcome {
     }
 }
 
-/// Run the four plain exchanges over `conn`.
+/// The anames cpusrv's `Tauth` may name.
+pub const CPU_ANAMES: &[&str] = &["/mnt/cpu", "cpu"];
+
+/// Run the four plain exchanges over `conn` for cpusrv (`/mnt/cpu`).
 pub fn run_responder_phase1<RW: Read + Write, F: FactotumRpc>(
     conn: &mut RW,
     factotum: &mut F,
@@ -67,6 +78,34 @@ pub fn run_responder_phase1<RW: Read + Write, F: FactotumRpc>(
     max_msize: u32,
     required_cpu_group_mask: u64,
     server_epoch: u16,
+) -> Result<Phase1Outcome, String> {
+    run_responder(
+        conn,
+        factotum,
+        auth_domain,
+        CPU_ANAMES,
+        max_msize,
+        required_cpu_group_mask,
+        server_epoch,
+        None,
+    )
+}
+
+/// Run the four plain exchanges over `conn`, the `Tauth` naming one of `anames`.
+///
+/// The outcome's `uname` is the session user [`crate::derive_user`] takes
+/// from the verified grant (`owner` names the one principal this server
+/// maps to a local name); the `Tauth` uname is only checked against it.
+#[allow(clippy::too_many_arguments)]
+pub fn run_responder<RW: Read + Write, F: FactotumRpc>(
+    conn: &mut RW,
+    factotum: &mut F,
+    auth_domain: &str,
+    anames: &[&str],
+    max_msize: u32,
+    required_cpu_group_mask: u64,
+    server_epoch: u16,
+    owner: Option<(u32, &str)>,
 ) -> Result<Phase1Outcome, String> {
     let mut transcript = Blake3::new();
 
@@ -89,8 +128,8 @@ pub fn run_responder_phase1<RW: Read + Write, F: FactotumRpc>(
     let Msg::Tauth { tag, afid, uname, aname } = reply else {
         return Err("expected plain Tauth".into());
     };
-    if aname != b"/mnt/cpu" && aname != b"cpu" {
-        return Err("unexpected Tauth aname on cpusrv".into());
+    if !anames.iter().any(|a| a.as_bytes() == aname.as_slice()) {
+        return Err(format!("unexpected Tauth aname {}", String::from_utf8_lossy(&aname)));
     }
     factotum.start_server(auth_domain)?;
     send(conn, &mut transcript, Msg::Rauth { tag, aqid: auth_qid() })?;
@@ -135,18 +174,27 @@ pub fn run_responder_phase1<RW: Read + Write, F: FactotumRpc>(
         core::hint::black_box(&identity.cap_token);
         return Err("Eperm: caller MeshCert lacks the cpu_access group".into());
     }
-    let uname = match String::from_utf8(uname) {
+    let claimed = String::from_utf8(uname).map_err(|_| "non-UTF8 uname".to_string());
+    let uname = match claimed
+        .and_then(|c| crate::derive_user(identity.principal_uid, identity.cert_flags, &c, owner))
+    {
         Ok(u) => u,
-        Err(_) => {
+        Err(e) => {
             session_secret.fill(0);
             identity.cap_token.fill(0);
             core::hint::black_box(&session_secret);
             core::hint::black_box(&identity.cap_token);
-            return Err("non-UTF8 uname".into());
+            return Err(e);
         }
     };
 
-    Ok(Phase1Outcome { h0: transcript.finalize(), session_secret, negotiated_msize, uname, identity })
+    Ok(Phase1Outcome {
+        h0: transcript.finalize(),
+        session_secret,
+        negotiated_msize,
+        uname,
+        identity,
+    })
 }
 
 fn exchange<RW: Read + Write>(conn: &mut RW, transcript: &mut Blake3) -> Result<Msg, String> {
@@ -179,6 +227,103 @@ fn send_version<RW: Write>(
 
 fn auth_qid() -> Qid {
     Qid::new(Qid::QTAUTH, 0, 1)
+}
+
+/// The initiator's auth fid.
+const AFID: u32 = 1;
+
+fn client_exchange<RW: Read + Write>(
+    conn: &mut RW,
+    transcript: &mut Blake3,
+    msg: Msg,
+) -> Result<Msg, String> {
+    let out = msg.to_vec().ok_or("a bootstrap frame the wire cannot say")?;
+    transcript.update(&out);
+    write_message(conn, &out).map_err(|e| format!("bootstrap write: {e}"))?;
+    let bytes = read_message(conn, 65_536)
+        .map_err(|e| format!("bootstrap read: {e}"))?
+        .ok_or("the server hung up during the bootstrap")?;
+    transcript.update(&bytes);
+    let reply = decode_plain_frame(&bytes).ok_or("malformed bootstrap reply")?;
+    if let Msg::Rerror { ename, .. } = &reply {
+        return Err(format!("server: {}", String::from_utf8_lossy(ename)));
+    }
+    Ok(reply)
+}
+
+/// The initiator: Phase 1 over `conn`, `factotum` holding the keys.
+pub fn run_initiator_phase1<RW: Read + Write, F: InitiatorFactotum>(
+    conn: &mut RW,
+    factotum: &mut F,
+    keyspec: &str,
+    uname: &str,
+    aname: &str,
+    msize: u32,
+) -> Result<BootstrapSecrets, String> {
+    let mut transcript = Blake3::new();
+    let msize = msize.max(16_384);
+    let reply = client_exchange(
+        conn,
+        &mut transcript,
+        Msg::Tversion { tag: NOTAG, msize, version: CLIENT_DIALECT.to_vec() },
+    )?;
+    let Msg::Rversion { msize: server_msize, version, .. } = reply else {
+        return Err("the server did not answer the version".into());
+    };
+    if version != CLIENT_DIALECT {
+        return Err(format!(
+            "the server speaks {}, not 9P2000.aead",
+            String::from_utf8_lossy(&version)
+        ));
+    }
+    let negotiated_msize = msize.min(server_msize);
+
+    let reply = client_exchange(
+        conn,
+        &mut transcript,
+        Msg::Tauth {
+            tag: 1,
+            afid: AFID,
+            uname: uname.as_bytes().to_vec(),
+            aname: aname.as_bytes().to_vec(),
+        },
+    )?;
+    if !matches!(reply, Msg::Rauth { .. }) {
+        return Err("the server did not answer the auth".into());
+    }
+
+    let msg1 = factotum.start_client(keyspec)?;
+    let reply = client_exchange(
+        conn,
+        &mut transcript,
+        Msg::Twrite { tag: 2, fid: AFID, offset: 0, data: msg1.to_vec() },
+    )?;
+    if !matches!(reply, Msg::Rwrite { count, .. } if count as usize == MSG1_LEN) {
+        return Err("the server did not take Message 1".into());
+    }
+    let reply = client_exchange(
+        conn,
+        &mut transcript,
+        Msg::Tread { tag: 3, fid: AFID, offset: 0, count: MSG2_LEN as u32 },
+    )?;
+    let Msg::Rread { data, .. } = reply else {
+        return Err("the server did not answer Message 2".into());
+    };
+    let msg2: [u8; MSG2_LEN] =
+        data.try_into().map_err(|_| "Message 2 is the wrong length".to_string())?;
+    let done = factotum.finish(&msg2)?;
+    Ok(BootstrapSecrets {
+        session_secret: Zeroizing::new(done.session_secret),
+        h0: transcript.finalize(),
+        cap_grant: CapGrant {
+            cap_token: done.cap_token,
+            principal_uid_le: [0; 4],
+            cert_serial_le: [0; 4],
+            groups_mask_le: [0; 8],
+        },
+        peer_node_id: done.peer_node_id,
+        negotiated_msize,
+    })
 }
 
 #[cfg(test)]
@@ -290,6 +435,7 @@ mod tests {
                 delegated_parent_uid: user.delegated_parent_uid,
                 groups_mask: user.effective_groups_mask,
                 server_epoch: 1,
+                cert_flags: auth.cert.cert_flags,
             });
             self.grant = Some(grant);
             Ok(msg2)
@@ -308,7 +454,7 @@ mod tests {
         let server_pub = X25519.pubkey_from_secret(&SERVER_STATIC);
         TerminalDialCredentials {
             domain: DOMAIN.to_string(),
-            uname: "alice".to_string(),
+            uname: "1001".to_string(),
             remote_cmd: "rio".to_string(),
             local_static_priv: CLIENT_STATIC,
             psk: PSK,
@@ -341,6 +487,7 @@ mod tests {
         let client = run_initiator_phase1(&c, &NoRevocations, &mut conn).expect("initiator");
         let server = join.join().unwrap();
         assert_eq!(client.h0, server.h0);
+        assert_eq!(server.uname, "1001", "the session user is the certificate's");
         assert_eq!(client.negotiated_msize, server.negotiated_msize);
         assert_eq!(client.session_secret, server.session_secret);
         assert_eq!(client.cap_grant, server.identity.cap_token_grant());

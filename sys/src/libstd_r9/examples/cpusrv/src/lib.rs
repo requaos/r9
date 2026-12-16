@@ -1,10 +1,13 @@
-//! `cpusrv`'s pure core: Phase 1 bootstrap, `/mnt/cpu` clone state,
+//! `cpusrv`'s pure core: `/mnt/cpu` clone state (Phase 1 is meshsession's),
 //! generation-1 cutover, and the isolated child script.
 
 #![forbid(unsafe_code)]
 #![allow(unexpected_cfgs)]
 
-pub mod bootstrap_srv;
+/// The `9P2000.aead` bootstrap, which lives in [`meshsession::ninep`].
+pub mod bootstrap_srv {
+    pub use meshsession::ninep::*;
+}
 pub mod cpu_handler;
 pub mod cpu_vfs;
 pub mod gen1_bridge;

@@ -808,6 +808,15 @@ mod noise_ik_tests {
             &node_id_from_pubkey(&X25519.pubkey_from_secret(&CLIENT_SEED)),
             "the server's peer node id is the client"
         );
+        assert_eq!(client_done.len(), 8 + 80, "the client's done is unchanged");
+        assert_eq!(server_done.len(), 8 + crate::proto::noise_ik::SERVER_DONE_LEN);
+        let grant = &server_done[88..];
+        assert_eq!(&grant[0..4], &1001u32.to_le_bytes(), "the principal");
+        assert_eq!(&grant[4..8], &9u32.to_le_bytes(), "the leaf serial");
+        assert_eq!(&grant[8..16], &[0u8; 8], "no delegated parent");
+        assert_eq!(&grant[16..24], &3u64.to_le_bytes(), "the groups");
+        assert_eq!(&grant[24..26], &1u16.to_le_bytes(), "the CA epoch");
+        assert_eq!(grant[26], CertFlags::NODE, "the caller's certificate flags");
     }
 
     /// Drive the Noise client/server RPC through Msg1 and return the

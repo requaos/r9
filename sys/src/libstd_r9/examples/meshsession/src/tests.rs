@@ -1,0 +1,466 @@
+//! Both ends of the handshake against the real factotum core, one factotum
+//! per end, over a socket pair.
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::thread;
+
+use ::factotum::env::Env;
+use ::factotum::keyring::KeyRing;
+use ::factotum::rpc::{CoreCtx, FsState, LogBuf, ctl_write, rpc_read, rpc_write};
+use ::factotum::wire::{TICKETLEN, TICKREQLEN};
+use crypto::cert::{
+    CertFlags, DalekEd25519, Ed25519Signer, MESH_CERT_VERSION, MeshCert, hash_auth_domain,
+};
+use crypto::noise_ik::{Dh25519, X25519, node_id_from_pubkey};
+
+use super::*;
+
+pub(crate) const DOM: &str = "example.dom";
+const AUTHORITY_SEED: [u8; 32] = [0x11; 32];
+const CLIENT_SEED: [u8; 32] = [0x21; 32];
+const SERVER_SEED: [u8; 32] = [0x31; 32];
+const PSK: [u8; 32] = [0x41; 32];
+
+struct TestEnv(u32);
+
+impl Env for TestEnv {
+    fn fill_random(&mut self, dst: &mut [u8]) {
+        for b in dst {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            *b = self.0 as u8;
+        }
+    }
+    fn register_caphash(&mut self, _hash: &[u8; 20]) -> bool {
+        false
+    }
+    fn get_as_tickets(
+        &mut self,
+        _d: &str,
+        _t: &[u8; TICKREQLEN],
+    ) -> Result<[u8; 2 * TICKETLEN], String> {
+        Err("no auth server".into())
+    }
+}
+
+/// A factotum: its key ring and one rpc conversation.
+pub(crate) struct Core {
+    ring: KeyRing,
+    env: TestEnv,
+    debug: bool,
+    seq: u32,
+    log: LogBuf,
+    err: String,
+    fss: FsState,
+}
+
+impl Core {
+    fn new(seed: u32) -> Core {
+        Core {
+            ring: KeyRing::new(),
+            env: TestEnv(seed),
+            debug: false,
+            seq: 0,
+            log: LogBuf::new(),
+            err: String::new(),
+            fss: FsState::new("glenda".into()),
+        }
+    }
+
+    fn ctl(&mut self, line: &str) {
+        let mut ctx = CoreCtx {
+            ring: &mut self.ring,
+            owner: "glenda",
+            askforkeys: false,
+            sflag: false,
+            debug: &mut self.debug,
+            seqnum: &mut self.seq,
+            log: &mut self.log,
+            last_err: &mut self.err,
+            env: &mut self.env,
+        };
+        ctl_write(&mut ctx, line, false).expect("ctl");
+    }
+}
+
+impl RpcLine for Core {
+    fn rpc(&mut self, line: &[u8]) -> Result<Vec<u8>, String> {
+        let mut ctx = CoreCtx {
+            ring: &mut self.ring,
+            owner: "glenda",
+            askforkeys: false,
+            sflag: false,
+            debug: &mut self.debug,
+            seqnum: &mut self.seq,
+            log: &mut self.log,
+            last_err: &mut self.err,
+            env: &mut self.env,
+        };
+        rpc_write(&mut self.fss, line)?;
+        let mut out = vec![0u8; 4096];
+        let n = rpc_read(&mut self.fss, &mut ctx, &mut out)?;
+        out.truncate(n);
+        Ok(out)
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn cert_hex(dom: &str, serial: u32, uid: u32, groups: u64, flags: u8) -> String {
+    let pubkey = X25519.pubkey_from_secret(&CLIENT_SEED);
+    let mut cert = MeshCert::empty();
+    cert.version = MESH_CERT_VERSION;
+    cert.cert_flags = flags;
+    cert.valid_from_epoch_le = 1u16.to_le_bytes();
+    cert.expires_epoch_le = 100u16.to_le_bytes();
+    cert.issuer_key_id_le = 1u16.to_le_bytes();
+    cert.serial_id_le = serial.to_le_bytes();
+    cert.principal_uid_le = uid.to_le_bytes();
+    cert.groups_mask_le = groups.to_le_bytes();
+    cert.domain_hash = hash_auth_domain(dom);
+    cert.node_id = node_id_from_pubkey(&pubkey);
+    cert.static_x25519_pub = pubkey;
+    cert.sign_in_place(&DalekEd25519, &AUTHORITY_SEED);
+    hex(&cert.to_bytes())
+}
+
+pub(crate) fn server_node() -> String {
+    hex(&node_id_from_pubkey(&X25519.pubkey_from_secret(&SERVER_SEED)))
+}
+
+/// The server's factotum, revoking `revoked` serials.
+pub(crate) fn server_core(revoked: Option<u32>) -> Core {
+    let mut c = Core::new(0x1234_5678);
+    c.ctl(&format!(
+        "key proto=mesh_ca dom={DOM} kid=1 epoch=1 pub={}",
+        hex(&DalekEd25519.pubkey_from_seed(&AUTHORITY_SEED))
+    ));
+    c.ctl(&format!("key proto=mesh_id role=server dom={DOM} !priv={}", hex(&SERVER_SEED)));
+    c.ctl(&format!("key proto=mesh_peer dom={DOM} !psk={}", hex(&PSK)));
+    if let Some(serial) = revoked {
+        c.ctl(&format!("key proto=mesh_crl dom={DOM} serials={serial}"));
+    }
+    c
+}
+
+/// The client's factotum in `dom`, its user cert carrying `groups`.
+pub(crate) fn client_core(dom: &str, groups: u64) -> Core {
+    client_core_flags(dom, groups, CertFlags::NODE | CertFlags::USER)
+}
+
+/// The client's factotum with a cert of `flags`.
+pub(crate) fn client_core_flags(dom: &str, groups: u64, flags: u8) -> Core {
+    let mut c = Core::new(0x8765_4321);
+    c.ctl(&format!(
+        "key proto=mesh_id role=client dom={dom} !priv={} cert={}",
+        hex(&CLIENT_SEED),
+        cert_hex(dom, 9, 1001, groups, flags)
+    ));
+    c.ctl(&format!(
+        "key proto=mesh_peer dom={dom} node={} rs={} !psk={}",
+        server_node(),
+        hex(&X25519.pubkey_from_secret(&SERVER_SEED)),
+        hex(&PSK)
+    ));
+    c
+}
+
+type Sides = (Result<MeshSession, String>, Result<MeshSession, String>, UnixStream, UnixStream);
+
+fn run(
+    framing: Framing,
+    client: Core,
+    client_dom: &str,
+    server: Core,
+    aname: &str,
+    groups: u64,
+) -> Sides {
+    run_as(framing, client, client_dom, server, aname, groups, "", None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_as(
+    framing: Framing,
+    client: Core,
+    client_dom: &str,
+    server: Core,
+    aname: &str,
+    groups: u64,
+    uname: &str,
+    owner: Option<(u32, &'static str)>,
+) -> Sides {
+    let (mut cs, mut ss) = UnixStream::pair().unwrap();
+    let (cs2, ss2) = (cs.try_clone().unwrap(), ss.try_clone().unwrap());
+    let dom = client_dom.to_string();
+    let aname = aname.to_string();
+    let srv = thread::spawn(move || {
+        let mut p = Params::new(DOM, "rexexec");
+        p.framing = framing;
+        p.required_groups = groups;
+        p.owner = owner;
+        let out = handshake_with(&mut ss, server, Role::Server, &p);
+        if out.is_err() {
+            let _ = ss.shutdown(std::net::Shutdown::Both);
+        }
+        out
+    });
+    let keyspec = format!("node={}", server_node());
+    let mut p = Params::new(&dom, &aname);
+    p.uname = uname;
+    p.keyspec = &keyspec;
+    p.framing = framing;
+    let c = handshake_with(&mut cs, client, Role::Client, &p);
+    if c.is_err() {
+        let _ = cs.shutdown(std::net::Shutdown::Both);
+    }
+    (c, srv.join().unwrap(), cs2, ss2)
+}
+
+pub(crate) fn good_pair() -> (MeshSession, MeshSession, UnixStream, UnixStream) {
+    let (c, s, cs, ss) =
+        run(Framing::Raw, client_core(DOM, 3), DOM, server_core(None), "rexexec", 1);
+    (c.expect("client"), s.expect("server"), cs, ss)
+}
+
+#[test]
+fn both_framings_agree_and_carry_the_grant() {
+    for framing in [Framing::Raw, Framing::Ninep] {
+        let (c, s, _, _) = run(framing, client_core(DOM, 3), DOM, server_core(None), "rexexec", 1);
+        let (c, s) = (c.expect("client"), s.expect("server"));
+        assert_eq!(c.h0(), s.h0(), "{framing:?}: one transcript");
+        assert_eq!(*c.secret, *s.secret, "{framing:?}: one session secret");
+        assert_eq!(c.identity.cap_token, s.identity.cap_token);
+        assert_eq!(s.identity.uname, "1001", "the certificate's user");
+        assert_eq!((s.identity.principal_uid, s.identity.leaf_serial), (1001, 9));
+        assert_eq!((s.identity.groups_mask, s.identity.server_epoch), (3, 1));
+        assert_eq!(hex(&c.identity.peer_node_id), server_node());
+        assert!(require_groups(&s.identity, 3).is_ok());
+        assert!(require_groups(&s.identity, 4).is_err());
+    }
+}
+
+#[test]
+fn a_revoked_certificate_is_refused() {
+    let (c, s, _, _) =
+        run(Framing::Raw, client_core(DOM, 3), DOM, server_core(Some(9)), "rexexec", 0);
+    let err = s.err().expect("the server refuses");
+    assert!(err.contains("refused") || err.contains("revoked"), "{err}");
+    assert!(c.err().expect("the client is told").contains("server refused"));
+}
+
+#[test]
+fn another_domain_is_refused() {
+    let (c, s, _, _) = run(
+        Framing::Raw,
+        client_core("other.dom", 3),
+        "other.dom",
+        server_core(None),
+        "rexexec",
+        0,
+    );
+    assert!(s.is_err());
+    assert!(c.is_err());
+}
+
+#[test]
+fn a_missing_group_is_refused_before_message_2() {
+    let (c, s, _, _) = run(Framing::Raw, client_core(DOM, 3), DOM, server_core(None), "rexexec", 4);
+    assert!(s.err().unwrap().contains("lacks required groups 0x4"));
+    assert!(c.err().unwrap().contains("lacks required groups"));
+    let (_, s, _, _) =
+        run(Framing::Ninep, client_core(DOM, 3), DOM, server_core(None), "rexexec", 4);
+    assert!(s.err().unwrap().contains("cpu_access"));
+}
+
+#[test]
+fn another_service_is_refused() {
+    let (c, s, _, _) = run(Framing::Raw, client_core(DOM, 3), DOM, server_core(None), "telnet", 0);
+    assert!(s.err().unwrap().contains("no service telnet"));
+    assert!(c.is_err());
+}
+
+fn sealed_pair() -> (SealedStream<UnixStream, UnixStream>, SealedStream<UnixStream, UnixStream>) {
+    let (c, s, cs, ss) = good_pair();
+    let c = c.sealed(cs.try_clone().unwrap(), cs);
+    let s = s.sealed(ss.try_clone().unwrap(), ss);
+    (c, s)
+}
+
+#[test]
+fn the_sealed_stream_carries_both_ways_and_ends() {
+    let (c, s) = sealed_pair();
+    let (mut cr, mut cw) = c.split();
+    let (mut sr, mut sw) = s.split();
+    let big: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
+    let sent = big.clone();
+    let writer = thread::spawn(move || {
+        cw.write_all(&sent).unwrap();
+        cw.close_write().unwrap();
+        cw
+    });
+    let mut got = Vec::new();
+    sr.read_to_end(&mut got).unwrap();
+    assert_eq!(got, big);
+    let _cw = writer.join().unwrap();
+    sw.write_all(b"reply").unwrap();
+    sw.close_write().unwrap();
+    let mut back = Vec::new();
+    cr.read_to_end(&mut back).unwrap();
+    assert_eq!(back, b"reply");
+}
+
+#[test]
+fn the_wire_is_not_the_plaintext() {
+    let (c, s, cs, ss) = good_pair();
+    let mut tap = Vec::new();
+    let mut w = c.sealed(cs.try_clone().unwrap(), &mut tap).writer;
+    w.write_all(b"secret words").unwrap();
+    drop(w);
+    assert!(!tap.windows(12).any(|win| win == b"secret words"));
+    drop((s, ss));
+}
+
+/// Flips one bit of the `n`th byte written.
+struct Flip<W> {
+    inner: W,
+    at: usize,
+    n: usize,
+}
+
+impl<W: Write> Write for Flip<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut b = buf.to_vec();
+        if self.at <= self.n && self.n < self.at + b.len() {
+            b[self.n - self.at] ^= 1;
+        }
+        self.at += b.len();
+        self.inner.write_all(&b)?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[test]
+fn a_tampered_packet_is_refused() {
+    for n in [3, 40, 70] {
+        let (c, s, cs, ss) = good_pair();
+        let mut w = c.sealed(cs.try_clone().unwrap(), Flip { inner: cs, at: 0, n }).writer;
+        let mut r = s.sealed(ss.try_clone().unwrap(), ss).reader;
+        w.write_all(b"hello, sealed world").unwrap();
+        let mut buf = [0u8; 64];
+        assert!(r.read(&mut buf).is_err(), "byte {n} flipped must not open");
+        assert!(r.read(&mut buf).is_err(), "the stream stays closed");
+    }
+}
+
+#[test]
+fn a_replayed_packet_is_refused() {
+    let (c, s, cs, ss) = good_pair();
+    let mut tap = Vec::new();
+    let mut w = c.sealed(cs.try_clone().unwrap(), &mut tap).writer;
+    w.write_all(b"once").unwrap();
+    drop(w);
+    let mut twice = tap.clone();
+    twice.extend_from_slice(&tap);
+    let mut r = s.sealed(&twice[..], ss).reader;
+    let mut buf = [0u8; 8];
+    assert_eq!(r.read(&mut buf).unwrap(), 4);
+    assert!(r.read(&mut buf).is_err());
+    drop(cs);
+}
+
+#[test]
+fn each_direction_rekeys_at_its_boundary() {
+    let (c, s) = sealed_pair();
+    let (_cr, mut cw) = c.split();
+    let (mut sr, _sw) = s.split();
+    cw.set_rekey_after(2);
+    for i in 0..5u8 {
+        cw.write_all(&[i; 10]).unwrap();
+    }
+    cw.close_write().unwrap();
+    let mut got = Vec::new();
+    sr.read_to_end(&mut got).unwrap();
+    assert_eq!(got.len(), 50);
+    assert_eq!(cw.generation(), 2, "two boundaries crossed");
+    assert_eq!(sr.generation(), 2, "the reader followed both");
+}
+
+#[test]
+fn the_session_user_is_the_certificates() {
+    for framing in [Framing::Raw, Framing::Ninep] {
+        let spoof = run_as(
+            framing,
+            client_core(DOM, 3),
+            DOM,
+            server_core(None),
+            "rexexec",
+            0,
+            "glenda",
+            None,
+        );
+        let err = spoof.1.err().expect("a spoofed uname is refused");
+        assert!(
+            err.contains("uname glenda is not the certificate's user 1001"),
+            "{framing:?}: {err}"
+        );
+        assert!(spoof.0.is_err() || framing == Framing::Ninep);
+
+        let named = run_as(
+            framing,
+            client_core(DOM, 3),
+            DOM,
+            server_core(None),
+            "rexexec",
+            0,
+            "1001",
+            None,
+        );
+        assert_eq!(named.1.expect("the matching name").identity.uname, "1001");
+
+        let unnamed =
+            run_as(framing, client_core(DOM, 3), DOM, server_core(None), "rexexec", 0, "", None);
+        assert_eq!(unnamed.1.expect("no name").identity.uname, "1001", "derived, not substituted");
+
+        let owner = Some((1001, "glenda"));
+        let owned = run_as(
+            framing,
+            client_core(DOM, 3),
+            DOM,
+            server_core(None),
+            "rexexec",
+            0,
+            "glenda",
+            owner,
+        );
+        assert_eq!(owned.1.expect("the owner's local name").identity.uname, "glenda");
+        let other = run_as(
+            framing,
+            client_core(DOM, 3),
+            DOM,
+            server_core(None),
+            "rexexec",
+            0,
+            "1001",
+            owner,
+        );
+        assert!(other.1.is_err(), "the owner's uid is named glenda, not 1001");
+    }
+}
+
+#[test]
+fn a_node_certificate_opens_no_user_session() {
+    for framing in [Framing::Raw, Framing::Ninep] {
+        let node = client_core_flags(DOM, 3, CertFlags::NODE);
+        let (_, s, _, _) = run_as(framing, node, DOM, server_core(None), "rexexec", 0, "", None);
+        assert!(s.err().unwrap().contains("node certificate"), "{framing:?}");
+    }
+    assert!(derive_user(0, CertFlags::NODE, "", None).is_err());
+    assert_eq!(derive_user(0, CertFlags::NODE | CertFlags::USER, "", None), Ok("0".into()));
+}
