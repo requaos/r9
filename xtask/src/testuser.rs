@@ -45,6 +45,9 @@ pub const USER_CORES: &[&str] = &[
     "cpusrv",
     "roadssrv",
     "r9-rebuild",
+    "r9-plumb",
+    "plumber",
+    "plumb",
 ];
 
 /// Track M's Rust crates, each in the `tools/r9term/` workspace.
@@ -52,7 +55,7 @@ pub const TRACK_M_CORES: &[&str] =
     &["r9term-proto", "r9term-draw", "r9term-vfs", "r9term-android-ffi"];
 
 /// The cores with a portable shell (`src/main.rs`), built for the host:
-/// libraries (`cmdlib`, `r9-9p`, the `r9term-*` crates) have none, and
+/// libraries (`cmdlib`, `r9-9p`, `r9-plumb`, the `r9term-*` crates) have none, and
 /// r9-only shells (`factotum`, `cat`, which use `std::os::r9`) build for
 /// r9 via `cargo xtask std`.
 pub const USER_SHELLS: &[&str] = &[
@@ -66,6 +69,8 @@ pub const USER_SHELLS: &[&str] = &[
     "cpusrv",
     "roadssrv",
     "r9-rebuild",
+    "plumber",
+    "plumb",
 ];
 
 /// What one core's unit tests may take by the test harness's own clock,
@@ -368,7 +373,7 @@ mod tests {
                     assert_eq!(&shell.args[..3], ["build", "--bin", core], "{core}: its shell")
                 }
                 None => assert!(
-                    ["cmdlib", "r9-9p", "factotum"].contains(core)
+                    ["cmdlib", "r9-9p", "r9-plumb", "factotum"].contains(core)
                         || [CAT, ECHO, LS, BIND, MOUNT, RC].contains(core),
                     "{core}: a library alone or r9-only shell has no host shell"
                 ),
@@ -401,7 +406,10 @@ mod tests {
                 "enrollsrv",
                 "cpusrv",
                 "roadssrv",
-                "r9-rebuild"
+                "r9-rebuild",
+                "r9-plumb",
+                "plumber",
+                "plumb"
             ][..]
         );
         assert_eq!(
@@ -416,7 +424,9 @@ mod tests {
                 "enrollsrv",
                 "cpusrv",
                 "roadssrv",
-                "r9-rebuild"
+                "r9-rebuild",
+                "plumber",
+                "plumb"
             ][..]
         );
         assert_eq!(
