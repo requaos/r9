@@ -3,14 +3,18 @@ name = "sam"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Plan r9 pure-Rust sam: gap buffer, structural regex and command language"
+description = "Harvey's sam and samterm ported to pure Rust"
 
-# Standalone workspace — never a member of the kernel workspace.
-# Zero external dependencies; builds via
+# Standalone workspace: never a member of the kernel workspace.  Host tests
+# run here; the r9 ELF64 binary builds via
 # `cargo xtask std --arch <arch> --program sam`.
 [workspace]
 
 [dependencies]
+r9-draw = { path = "../../../lib/r9-draw" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("r9"))'] }
 
 [profile.dev]
 panic = "abort"

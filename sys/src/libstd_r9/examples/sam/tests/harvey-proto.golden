@@ -1,0 +1,1365 @@
+== startcmd
+@@ stream - 56
+00020002000108000000000000000000140000140000140000140000
+@@ out - 100
+Hversion 2
+Hnewname 0
+Hbindname 0 0
+Hcurrent 0
+Hmovname 0 b'~~sam~~'
+Hcheck0 0
+Hack b''
+Hunlock b''
+
+@@ stderr - 0
+
+== open-file
+@@ file f 30
+hello world
+second line
+third
+
+@@ stream - 162
+00020002000108000000000000000000140000140000140000140000050a000000010000000000000014000014000014000014000003080000000000000000020202000000140000140000140000140000
+@@ out - 307
+Hversion 2
+Hnewname 0
+Hmovname 0 b'f'
+Hnewname 1
+Hbindname 1 0
+Hcurrent 1
+Hmovname 1 b'~~sam~~'
+Hcheck0 1
+Hack b''
+Hunlock b''
+Hbindname 0 1
+Hcurrent 0
+Hgrow 0 0 30
+Hcheck0 0
+Hcheck0 0
+Hack b''
+Hgrow 1 0 6
+Hcheck0 1
+Hack b''
+Hsetdot 1 6 6
+Hunlock b''
+Hdata 0 0 b'hello world\nsecond line\nthird\n'
+Hcheck 0
+
+@@ stderr - 0
+
+@@ after f 30
+hello world
+second line
+third
+
+== command
+@@ file f 30
+hello world
+second line
+third
+
+@@ stream - 168
+00020002000108000000000000000000140000140000140000140000070a000100000000002c700a001400001400001400001400000710000100030000002f7365636f6e642f0a00140000140000140000140000
+@@ out - 198
+Hversion 2
+Hnewname 0
+Hmovname 0 b'f'
+Hnewname 1
+Hbindname 1 0
+Hcurrent 1
+Hmovname 1 b'~~sam~~'
+Hcheck0 1
+Hack b''
+Hunlock b''
+Hgrow 1 3 36
+Hcheck0 1
+Hack b''
+Hsetdot 1 39 39
+Hcurrent 0
+Hunlock b''
+
+@@ stderr - 0
+
+@@ after f 30
+hello world
+second line
+third
+
+== type-in-file
+@@ file f 30
+hello world
+second line
+third
+
+@@ stream - 322
+00020002000108000000000000000000140000140000140000140000050a00000001000000000000001400001400001400001400000308000000000000000002140000140000140000140000060a00000005000000050000000708000000050000002c00140000140000140000140000080a00000000000000050000001400001400001400001400000709000100000000003d0a00140000140000140000140000
+@@ out - 307
+Hversion 2
+Hnewname 0
+Hmovname 0 b'f'
+Hnewname 1
+Hbindname 1 0
+Hcurrent 1
+Hmovname 1 b'~~sam~~'
+Hcheck0 1
+Hack b''
+Hunlock b''
+Hbindname 0 1
+Hcurrent 0
+Hgrow 0 0 30
+Hcheck0 0
+Hcheck0 0
+Hack b''
+Hgrow 1 0 6
+Hcheck0 1
+Hack b''
+Hsetdot 1 6 6
+Hunlock b''
+Hdata 0 0 b'hello world\nsecond line\nthird\n'
+Hdirty 0
+
+@@ stderr - 0
+
+@@ after f 30
+hello world
+second line
+third
+
+== snarf-paste
+@@ file f 30
+hello world
+second line
+third
+
+@@ stream - 286
+00020002000108000000000000000000140000140000140000140000050a00000001000000000000001400001400001400001400000a0a000000000000000500000009060000000c0000001400001400001400001400001200001400001400001400001400001302000300616263140000140000140000140000090600000000000000140000140000140000140000
+@@ out - 414
+Hversion 2
+Hnewname 0
+Hmovname 0 b'f'
+Hnewname 1
+Hbindname 1 0
+Hcurrent 1
+Hmovname 1 b'~~sam~~'
+Hcheck0 1
+Hack b''
+Hunlock b''
+Hbindname 0 1
+Hcurrent 0
+Hgrow 0 0 30
+Hcheck0 0
+Hcheck0 0
+Hack b''
+Hgrow 1 0 6
+Hcheck0 1
+Hack b''
+Hsetdot 1 6 6
+Hunlock b''
+Hdirty 0
+Hgrow 0 12 5
+Hcheck0 0
+Hack b''
+Hsetdot 0 12 17
+Hunlockfile 0
+Hsetsnarf 5 b'hello'
+Hunlock b''
+Hgrow 0 0 3
+Hcheck0 0
+Hack b''
+Hsetdot 0 0 3
+Hunlockfile 0
+
+@@ stderr - 0
+
+@@ after f 30
+hello world
+second line
+third
+
+== look-search
+@@ file f 30
+hello world
+second line
+third
+
+@@ stream - 244
+00020002000108000000000000000000140000140000140000140000050a00000001000000000000001400001400001400001400000e0a000000060000000b000000140000140000140000140000070e000100000000002f6c696e652f0a001400001400001400001400000f0000140000140000140000140000
+@@ out - 290
+Hversion 2
+Hnewname 0
+Hmovname 0 b'f'
+Hnewname 1
+Hbindname 1 0
+Hcurrent 1
+Hmovname 1 b'~~sam~~'
+Hcheck0 1
+Hack b''
+Hunlock b''
+Hbindname 0 1
+Hcurrent 0
+Hgrow 0 0 30
+Hcheck0 0
+Hcheck0 0
+Hack b''
+Hgrow 1 0 6
+Hcheck0 1
+Hack b''
+Hsetdot 1 6 6
+Hunlock b''
+Hsetdot 0 6 11
+Hmoveto 0 6
+Hunlock b''
+
+@@ stderr - 44
+sam: panic: Tsearch: 
+sam: panic: Tsearch: 
+
+@@ after f 30
+hello world
+second line
+third
+
+== dclick-origin
+@@ file f 30
+hello world
+second line
+third
+
+@@ stream - 240
+00020002000108000000000000000000140000140000140000140000050a000000010000000000000014000014000014000014000011060000000200000014000014000014000014000011060000000c000000140000140000140000140000040a0000001400000001000000140000140000140000140000
+@@ out - 322
+Hversion 2
+Hnewname 0
+Hmovname 0 b'f'
+Hnewname 1
+Hbindname 1 0
+Hcurrent 1
+Hmovname 1 b'~~sam~~'
+Hcheck0 1
+Hack b''
+Hunlock b''
+Hbindname 0 1
+Hcurrent 0
+Hgrow 0 0 30
+Hcheck0 0
+Hcheck0 0
+Hack b''
+Hgrow 1 0 6
+Hcheck0 1
+Hack b''
+Hsetdot 1 6 6
+Hunlock b''
+Hsetdot 0 0 5
+Hunlockfile 0
+Hsetdot 0 12 24
+Hunlockfile 0
+Horigin 0 12
+
+@@ stderr - 0
+
+@@ after f 30
+hello world
+second line
+third
+
+== newfile-write-close
+@@ file f 30
+hello world
+second line
+third
+
+@@ stream - 452
+000200020001080000000000000000001400001400001400001400000b080007000000000000001400001400001400001400000710000200000000006e657720746578740a00140000140000140000140000070d0001000000000066206f75740a001400001400001400001400000c020002001400001400001400001400000d02000200140000140000140000140000050a000000010000000000000014000014000014000014000007080000000000000078001400001400001400001400000d020000001400001400001400001400000d02000000140000140000140000140000
+@@ out - 635
+Hversion 2
+Hnewname 0
+Hmovname 0 b'f'
+Hnewname 1
+Hbindname 1 0
+Hcurrent 1
+Hmovname 1 b'~~sam~~'
+Hcheck0 1
+Hack b''
+Hunlock b''
+Hnewname 2
+Hbindname 2 7
+Hmovname 2 b''
+Hcurrent 2
+Hcheck0 2
+Hack b''
+Hgrow 1 0 5
+Hcheck0 1
+Hack b''
+Hsetdot 1 5 5
+Hdirty 2
+Hcurrent 2
+Hgrow 1 11 14
+Hcheck0 1
+Hack b''
+Hsetdot 1 25 25
+Hunlock b''
+Hcurrent 2
+Hgrow 1 25 28
+Hcheck0 1
+Hack b''
+Hsetdot 1 53 53
+Hunlock b''
+Hbindname 0 1
+Hcurrent 0
+Hgrow 0 0 30
+Hcheck0 0
+Hcheck0 0
+Hack b''
+Hgrow 1 53 6
+Hcheck0 1
+Hack b''
+Hsetdot 1 59 59
+Hunlock b''
+Hdirty 0
+Hcurrent 0
+Hgrow 1 59 16
+Hcheck0 1
+Hack b''
+Hsetdot 1 75 75
+Hunlock b''
+Hclose 0
+Hdelname 0
+Hunlock b''
+
+@@ stderr - 0
+
+@@ after f 30
+hello world
+second line
+third
+
+== send
+@@ file f 30
+hello world
+second line
+third
+
+@@ stream - 154
+00020002000108000000000000000000140000140000140000140000070900010000000000317000140000140000140000140000100a0000000000000002000000140000140000140000140000
+@@ out - 244
+Hversion 2
+Hnewname 0
+Hmovname 0 b'f'
+Hnewname 1
+Hbindname 1 0
+Hcurrent 1
+Hmovname 1 b'~~sam~~'
+Hcheck0 1
+Hack b''
+Hunlock b''
+Hsnarflen 2
+Hgrow 1 2 3
+Hcheck0 1
+Hack b''
+Hsetdot 1 5 5
+Hgrow 1 5 18
+Hcheck0 1
+Hack b''
+Hsetdot 1 23 23
+Hunlock b''
+
+@@ stderr - 0
+
+@@ after f 30
+hello world
+second line
+third
+
+== x-edit-in-window
+@@ file f 30
+hello world
+second line
+third
+
+@@ stream - 312
+00020002000108000000000000000000140000140000140000140000050a000000010000000000000014000014000014000014000003080000000000000000021400001400001400001400000711000100000000002c782f6c2f632f4c2f0a0014000014000014000014000014000014000014000014000007090001000b000000750a00140000140000140000140000140000140000140000140000
+@@ out - 298
+Hversion 2
+Hnewname 0
+Hmovname 0 b'f'
+Hnewname 1
+Hbindname 1 0
+Hcurrent 1
+Hmovname 1 b'~~sam~~'
+Hcheck0 1
+Hack b''
+Hunlock b''
+Hbindname 0 1
+Hcurrent 0
+Hgrow 0 0 30
+Hcheck0 0
+Hcheck0 0
+Hack b''
+Hgrow 1 0 6
+Hcheck0 1
+Hack b''
+Hsetdot 1 6 6
+Hunlock b''
+Hdata 0 0 b'hello world\nsecond line\nthird\n'
+
+@@ stderr - 0
+
+@@ after f 30
+hello world
+second line
+third
+
+== errors-to-cmd
+@@ file f 30
+hello world
+second line
+third
+
+@@ stream - 208
+00020002000108000000000000000000140000140000140000140000070d000100000000002f7a7a7a2f0a0014000014000014000014000007090001000d000000710a0014000014000014000014000007090001000f000000710a00140000140000140000140000
+@@ out - 213
+Hversion 2
+Hnewname 0
+Hmovname 0 b'f'
+Hnewname 1
+Hbindname 1 0
+Hcurrent 1
+Hmovname 1 b'~~sam~~'
+Hcheck0 1
+Hack b''
+Hunlock b''
+Hcurrent 0
+Hgrow 1 6 14
+Hcheck0 1
+Hack b''
+Hsetdot 1 20 20
+Hsetpat b'zzz'
+Hunlock b''
+
+@@ stderr - 0
+
+@@ after f 30
+hello world
+second line
+third
+
+== big-insert
+@@ file f 30
+hello world
+second line
+third
+
+@@ stream - 842
+00020002000108000000000000000000140000140000140000140000050a000000010000000000000014000014000014000014000007380101000000000024612f7878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878782f0a001400001400001400001400001400001400001400001400001400001400000308000000000000005802140000140000140000140000
+@@ out - 298
+Hversion 2
+Hnewname 0
+Hmovname 0 b'f'
+Hnewname 1
+Hbindname 1 0
+Hcurrent 1
+Hmovname 1 b'~~sam~~'
+Hcheck0 1
+Hack b''
+Hunlock b''
+Hbindname 0 1
+Hcurrent 0
+Hgrow 0 0 30
+Hcheck0 0
+Hcheck0 0
+Hack b''
+Hgrow 1 0 6
+Hcheck0 1
+Hack b''
+Hsetdot 1 6 6
+Hunlock b''
+Hdata 0 0 b'hello world\nsecond line\nthird\n'
+
+@@ stderr - 0
+
+@@ after f 30
+hello world
+second line
+third
+
+== plumb
+@@ file f 30
+hello world
+second line
+third
+
+@@ stream - 156
+00020002000108000000000000000000140000140000140000140000050a0000000100000000000000140000140000140000140000160a0000000200000002000000140000140000140000140000
+@@ out - 251
+Hversion 2
+Hnewname 0
+Hmovname 0 b'f'
+Hnewname 1
+Hbindname 1 0
+Hcurrent 1
+Hmovname 1 b'~~sam~~'
+Hcheck0 1
+Hack b''
+Hunlock b''
+Hbindname 0 1
+Hcurrent 0
+Hgrow 0 0 30
+Hcheck0 0
+Hcheck0 0
+Hack b''
+Hgrow 1 0 6
+Hcheck0 1
+Hack b''
+Hsetdot 1 6 6
+Hunlock b''
+
+@@ stderr - 0
+
+@@ after f 30
+hello world
+second line
+third
+
+== big-file
+@@ file f 3000
+line 0000
+line 0001
+line 0002
+line 0003
+line 0004
+line 0005
+line 0006
+line 0007
+line 0008
+line 0009
+line 0010
+line 0011
+line 0012
+line 0013
+line 0014
+line 0015
+line 0016
+line 0017
+line 0018
+line 0019
+line 0020
+line 0021
+line 0022
+line 0023
+line 0024
+line 0025
+line 0026
+line 0027
+line 0028
+line 0029
+line 0030
+line 0031
+line 0032
+line 0033
+line 0034
+line 0035
+line 0036
+line 0037
+line 0038
+line 0039
+line 0040
+line 0041
+line 0042
+line 0043
+line 0044
+line 0045
+line 0046
+line 0047
+line 0048
+line 0049
+line 0050
+line 0051
+line 0052
+line 0053
+line 0054
+line 0055
+line 0056
+line 0057
+line 0058
+line 0059
+line 0060
+line 0061
+line 0062
+line 0063
+line 0064
+line 0065
+line 0066
+line 0067
+line 0068
+line 0069
+line 0070
+line 0071
+line 0072
+line 0073
+line 0074
+line 0075
+line 0076
+line 0077
+line 0078
+line 0079
+line 0080
+line 0081
+line 0082
+line 0083
+line 0084
+line 0085
+line 0086
+line 0087
+line 0088
+line 0089
+line 0090
+line 0091
+line 0092
+line 0093
+line 0094
+line 0095
+line 0096
+line 0097
+line 0098
+line 0099
+line 0100
+line 0101
+line 0102
+line 0103
+line 0104
+line 0105
+line 0106
+line 0107
+line 0108
+line 0109
+line 0110
+line 0111
+line 0112
+line 0113
+line 0114
+line 0115
+line 0116
+line 0117
+line 0118
+line 0119
+line 0120
+line 0121
+line 0122
+line 0123
+line 0124
+line 0125
+line 0126
+line 0127
+line 0128
+line 0129
+line 0130
+line 0131
+line 0132
+line 0133
+line 0134
+line 0135
+line 0136
+line 0137
+line 0138
+line 0139
+line 0140
+line 0141
+line 0142
+line 0143
+line 0144
+line 0145
+line 0146
+line 0147
+line 0148
+line 0149
+line 0150
+line 0151
+line 0152
+line 0153
+line 0154
+line 0155
+line 0156
+line 0157
+line 0158
+line 0159
+line 0160
+line 0161
+line 0162
+line 0163
+line 0164
+line 0165
+line 0166
+line 0167
+line 0168
+line 0169
+line 0170
+line 0171
+line 0172
+line 0173
+line 0174
+line 0175
+line 0176
+line 0177
+line 0178
+line 0179
+line 0180
+line 0181
+line 0182
+line 0183
+line 0184
+line 0185
+line 0186
+line 0187
+line 0188
+line 0189
+line 0190
+line 0191
+line 0192
+line 0193
+line 0194
+line 0195
+line 0196
+line 0197
+line 0198
+line 0199
+line 0200
+line 0201
+line 0202
+line 0203
+line 0204
+line 0205
+line 0206
+line 0207
+line 0208
+line 0209
+line 0210
+line 0211
+line 0212
+line 0213
+line 0214
+line 0215
+line 0216
+line 0217
+line 0218
+line 0219
+line 0220
+line 0221
+line 0222
+line 0223
+line 0224
+line 0225
+line 0226
+line 0227
+line 0228
+line 0229
+line 0230
+line 0231
+line 0232
+line 0233
+line 0234
+line 0235
+line 0236
+line 0237
+line 0238
+line 0239
+line 0240
+line 0241
+line 0242
+line 0243
+line 0244
+line 0245
+line 0246
+line 0247
+line 0248
+line 0249
+line 0250
+line 0251
+line 0252
+line 0253
+line 0254
+line 0255
+line 0256
+line 0257
+line 0258
+line 0259
+line 0260
+line 0261
+line 0262
+line 0263
+line 0264
+line 0265
+line 0266
+line 0267
+line 0268
+line 0269
+line 0270
+line 0271
+line 0272
+line 0273
+line 0274
+line 0275
+line 0276
+line 0277
+line 0278
+line 0279
+line 0280
+line 0281
+line 0282
+line 0283
+line 0284
+line 0285
+line 0286
+line 0287
+line 0288
+line 0289
+line 0290
+line 0291
+line 0292
+line 0293
+line 0294
+line 0295
+line 0296
+line 0297
+line 0298
+line 0299
+
+@@ stream - 486
+00020002000108000000000000000000140000140000140000140000050a000000010000000000000014000014000014000014000003080000000000000000021400001400001400001400000308000000000200000002140000140000140000140000040a000000d0070000020000001400001400001400001400000713000100060000002f6c696e6520303135302f0a00140000140000140000140000070a000100120000002c640a00140000140000140000140000140000140000140000140000140000140000070900010015000000750a00140000140000140000140000140000140000140000140000140000140000
+@@ out - 1635
+Hversion 2
+Hnewname 0
+Hmovname 0 b'f'
+Hnewname 1
+Hbindname 1 0
+Hcurrent 1
+Hmovname 1 b'~~sam~~'
+Hcheck0 1
+Hack b''
+Hunlock b''
+Hbindname 0 1
+Hcurrent 0
+Hgrow 0 0 3000
+Hcheck0 0
+Hcheck0 0
+Hack b''
+Hgrow 1 0 6
+Hcheck0 1
+Hack b''
+Hsetdot 1 6 6
+Hunlock b''
+Hdata 0 0 b'line 0000\nline 0001\nline 0002\nline 0003\nline 0004\nline 0005\nline 0006\nline 0007\nline 0008\nline 0009\nline 0010\nline 0011\nline 0012\nline 0013\nline 0014\nline 0015\nline 0016\nline 0017\nline 0018\nline 0019\nline 0020\nline 0021\nline 0022\nline 0023\nline 0024\nline 0025\nline 0026\nline 0027\nline 0028\nline 0029\nline 0030\nline 0031\nline 0032\nline 0033\nline 0034\nline 0035\nline 0036\nline 0037\nline 0038\nline 0039\nline 0040\nline 0041\nline 0042\nline 0043\nline 0044\nline 0045\nline 0046\nline 0047\nline 0048\nline 0049\nline 0050\nli'
+Hdata 0 512 b'ne 0051\nline 0052\nline 0053\nline 0054\nline 0055\nline 0056\nline 0057\nline 0058\nline 0059\nline 0060\nline 0061\nline 0062\nline 0063\nline 0064\nline 0065\nline 0066\nline 0067\nline 0068\nline 0069\nline 0070\nline 0071\nline 0072\nline 0073\nline 0074\nline 0075\nline 0076\nline 0077\nline 0078\nline 0079\nline 0080\nline 0081\nline 0082\nline 0083\nline 0084\nline 0085\nline 0086\nline 0087\nline 0088\nline 0089\nline 0090\nline 0091\nline 0092\nline 0093\nline 0094\nline 0095\nline 0096\nline 0097\nline 0098\nline 0099\nline 0100\nline 0101\nline'
+Horigin 0 1990
+Hsetdot 0 1500 1509
+Hmoveto 0 1500
+Hsetpat b'line 0150'
+Hunlock b''
+Hdirty 0
+Hcut 0 0 3000
+Hcheck0 0
+Hack b''
+Hsetdot 0 0 0
+Hunlock b''
+Hgrow 0 0 3000
+Hcheck0 0
+Hack b''
+Hclean 0
+Hsetdot 0 1500 1509
+Hunlock b''
+
+@@ stderr - 0
+
+@@ after f 3000
+line 0000
+line 0001
+line 0002
+line 0003
+line 0004
+line 0005
+line 0006
+line 0007
+line 0008
+line 0009
+line 0010
+line 0011
+line 0012
+line 0013
+line 0014
+line 0015
+line 0016
+line 0017
+line 0018
+line 0019
+line 0020
+line 0021
+line 0022
+line 0023
+line 0024
+line 0025
+line 0026
+line 0027
+line 0028
+line 0029
+line 0030
+line 0031
+line 0032
+line 0033
+line 0034
+line 0035
+line 0036
+line 0037
+line 0038
+line 0039
+line 0040
+line 0041
+line 0042
+line 0043
+line 0044
+line 0045
+line 0046
+line 0047
+line 0048
+line 0049
+line 0050
+line 0051
+line 0052
+line 0053
+line 0054
+line 0055
+line 0056
+line 0057
+line 0058
+line 0059
+line 0060
+line 0061
+line 0062
+line 0063
+line 0064
+line 0065
+line 0066
+line 0067
+line 0068
+line 0069
+line 0070
+line 0071
+line 0072
+line 0073
+line 0074
+line 0075
+line 0076
+line 0077
+line 0078
+line 0079
+line 0080
+line 0081
+line 0082
+line 0083
+line 0084
+line 0085
+line 0086
+line 0087
+line 0088
+line 0089
+line 0090
+line 0091
+line 0092
+line 0093
+line 0094
+line 0095
+line 0096
+line 0097
+line 0098
+line 0099
+line 0100
+line 0101
+line 0102
+line 0103
+line 0104
+line 0105
+line 0106
+line 0107
+line 0108
+line 0109
+line 0110
+line 0111
+line 0112
+line 0113
+line 0114
+line 0115
+line 0116
+line 0117
+line 0118
+line 0119
+line 0120
+line 0121
+line 0122
+line 0123
+line 0124
+line 0125
+line 0126
+line 0127
+line 0128
+line 0129
+line 0130
+line 0131
+line 0132
+line 0133
+line 0134
+line 0135
+line 0136
+line 0137
+line 0138
+line 0139
+line 0140
+line 0141
+line 0142
+line 0143
+line 0144
+line 0145
+line 0146
+line 0147
+line 0148
+line 0149
+line 0150
+line 0151
+line 0152
+line 0153
+line 0154
+line 0155
+line 0156
+line 0157
+line 0158
+line 0159
+line 0160
+line 0161
+line 0162
+line 0163
+line 0164
+line 0165
+line 0166
+line 0167
+line 0168
+line 0169
+line 0170
+line 0171
+line 0172
+line 0173
+line 0174
+line 0175
+line 0176
+line 0177
+line 0178
+line 0179
+line 0180
+line 0181
+line 0182
+line 0183
+line 0184
+line 0185
+line 0186
+line 0187
+line 0188
+line 0189
+line 0190
+line 0191
+line 0192
+line 0193
+line 0194
+line 0195
+line 0196
+line 0197
+line 0198
+line 0199
+line 0200
+line 0201
+line 0202
+line 0203
+line 0204
+line 0205
+line 0206
+line 0207
+line 0208
+line 0209
+line 0210
+line 0211
+line 0212
+line 0213
+line 0214
+line 0215
+line 0216
+line 0217
+line 0218
+line 0219
+line 0220
+line 0221
+line 0222
+line 0223
+line 0224
+line 0225
+line 0226
+line 0227
+line 0228
+line 0229
+line 0230
+line 0231
+line 0232
+line 0233
+line 0234
+line 0235
+line 0236
+line 0237
+line 0238
+line 0239
+line 0240
+line 0241
+line 0242
+line 0243
+line 0244
+line 0245
+line 0246
+line 0247
+line 0248
+line 0249
+line 0250
+line 0251
+line 0252
+line 0253
+line 0254
+line 0255
+line 0256
+line 0257
+line 0258
+line 0259
+line 0260
+line 0261
+line 0262
+line 0263
+line 0264
+line 0265
+line 0266
+line 0267
+line 0268
+line 0269
+line 0270
+line 0271
+line 0272
+line 0273
+line 0274
+line 0275
+line 0276
+line 0277
+line 0278
+line 0279
+line 0280
+line 0281
+line 0282
+line 0283
+line 0284
+line 0285
+line 0286
+line 0287
+line 0288
+line 0289
+line 0290
+line 0291
+line 0292
+line 0293
+line 0294
+line 0295
+line 0296
+line 0297
+line 0298
+line 0299
+
+== two-files-window
+@@ file a 30
+hello world
+second line
+third
+
+@@ file b 4
+bee
+
+@@ stream - 396
+00020002000108000000000000000000140000140000140000140000050a0001000200000000000000140000140000140000140000050a0000000300000000000000140000140000140000140000060a000100000000000000000007120002000000000058202c732f652f452f670a0014000014000014000014000014000014000014000014000014000014000007090002000b0000006e0a00140000140000140000140000070b0002000d0000004220630a00140000140000140000140000140000140000
+@@ out - 403
+Hversion 2
+Hnewname 0
+Hmovname 0 b'a'
+Hnewname 1
+Hmovname 1 b'b'
+Hnewname 2
+Hbindname 2 0
+Hcurrent 2
+Hmovname 2 b'~~sam~~'
+Hcheck0 2
+Hack b''
+Hunlock b''
+Hbindname 1 2
+Hcurrent 1
+Hgrow 1 0 4
+Hcheck0 1
+Hcheck0 1
+Hack b''
+Hgrow 2 0 6
+Hcheck0 2
+Hack b''
+Hsetdot 2 6 6
+Hunlock b''
+Hbindname 0 3
+Hcurrent 0
+Hgrow 0 0 30
+Hcheck0 0
+Hcheck0 0
+Hack b''
+Hgrow 2 6 6
+Hcheck0 2
+Hack b''
+Hsetdot 2 12 12
+Hunlock b''
+
+@@ stderr - 0
+
+@@ after a 30
+hello world
+second line
+third
+
+@@ after b 4
+bee
+
+== unread-plumb-panics
+@@ file f 30
+hello world
+second line
+third
+
+@@ stream - 106
+00020002000108000000000000000000140000140000140000140000160a0000000200000002000000140000140000140000140000
+@@ out - 127
+Hversion 2
+Hnewname 0
+Hmovname 0 b'f'
+Hnewname 1
+Hbindname 1 0
+Hcurrent 1
+Hmovname 1 b'~~sam~~'
+Hcheck0 1
+Hack b''
+Hunlock b''
+
+@@ stderr - 76
+sam: panic: bufread: internal error: 
+sam: panic: bufread: internal error: 
+
+@@ after f 30
+hello world
+second line
+third
+
+== bad-tag
+@@ file f 30
+hello world
+second line
+third
+
+@@ stream - 138
+0002000200010800000000000000000014000014000014000014000002020063001400001400001400001400000709000100000000003d0a00140000140000140000140000
+@@ out - 184
+Hversion 2
+Hnewname 0
+Hmovname 0 b'f'
+Hnewname 1
+Hbindname 1 0
+Hcurrent 1
+Hmovname 1 b'~~sam~~'
+Hcheck0 1
+Hack b''
+Hunlock b''
+Hgrow 1 2 6
+Hcheck0 1
+Hack b''
+Hsetdot 1 8 8
+Hunlock b''
+
+@@ stderr - 0
+
+@@ after f 30
+hello world
+second line
+third
+
+== type-cmd-partial
+@@ file f 30
+hello world
+second line
+third
+
+@@ stream - 150
+000200020001080000000000000000001400001400001400001400000708000100000000003100140000140000140000140000070900010001000000700a00140000140000140000140000
+@@ out - 246
+Hversion 2
+Hnewname 0
+Hmovname 0 b'f'
+Hnewname 1
+Hbindname 1 0
+Hcurrent 1
+Hmovname 1 b'~~sam~~'
+Hcheck0 1
+Hack b''
+Hunlock b''
+Hgrowdata 1 3 12 b'hello world\n'
+Hgrowdata 1 3 6 b' -. f\n'
+Hcheck0 1
+Hack b''
+Hsetdot 1 21 21
+Hcurrent 0
+Hunlock b''
+
+@@ stderr - 0
+
+@@ after f 30
+hello world
+second line
+third
+
+== undo-cmd
+@@ file f 30
+hello world
+second line
+third
+
+@@ stream - 326
+00020002000108000000000000000000140000140000140000140000050a0000000100000000000000140000140000140000140000070a0000000000000061626300140000140000140000140000070a0000000300000064656600140000140000140000140000070900010000000000750a00140000140000140000140000140000140000070900010002000000750a00140000140000140000140000140000140000
+@@ out - 260
+Hversion 2
+Hnewname 0
+Hmovname 0 b'f'
+Hnewname 1
+Hbindname 1 0
+Hcurrent 1
+Hmovname 1 b'~~sam~~'
+Hcheck0 1
+Hack b''
+Hunlock b''
+Hbindname 0 1
+Hcurrent 0
+Hgrow 0 0 30
+Hcheck0 0
+Hcheck0 0
+Hack b''
+Hgrow 1 0 6
+Hcheck0 1
+Hack b''
+Hsetdot 1 6 6
+Hunlock b''
+Hdirty 0
+
+@@ stderr - 0
+
+@@ after f 30
+hello world
+second line
+third
+

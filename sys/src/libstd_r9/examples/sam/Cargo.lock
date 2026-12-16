@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "r9-draw"
+version = "0.1.0"
+
+[[package]]
 name = "sam"
 version = "0.1.0"
+dependencies = [
+ "r9-draw",
+]

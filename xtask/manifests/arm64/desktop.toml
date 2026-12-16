@@ -50,6 +50,23 @@ source = "rust"
 from = "target/std/aarch64/acme.elf"
 mode = "0755"
 
+# sam and samterm are one ELF: run as samterm it is the terminal, which sam
+# runs on a pipe as Harvey's /bin/aux/samterm.
+[[file]]
+path = "/arm64/bin/sam"
+source = "rust"
+from = "target/std/aarch64/sam.elf"
+mode = "0755"
+
+[[dir]]
+path = "/arm64/bin/aux"
+
+[[file]]
+path = "/arm64/bin/aux/samterm"
+source = "rust"
+from = "target/std/aarch64/sam.elf"
+mode = "0755"
+
 # System helpers and the real plumber 9P provider (one multicall ELF).
 [[file]]
 path = "/arm64/bin/auxtools"

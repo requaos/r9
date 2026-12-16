@@ -1,0 +1,2564 @@
+== print-all
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 3
+,p
+
+@@ out - 55
+ -. f
+one two three
+four five six
+seven eight nine
+ten
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== lines
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 19
+2p
+3,4p
+$p
+0p
+1,$p
+
+@@ out - 90
+ -. f
+four five six
+seven eight nine
+ten
+one two three
+four five six
+seven eight nine
+ten
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== chars
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 20
+#3,#7p
+#0p
+=
+#4=
+=#
+
+@@ out - 25
+ -. f
+ two1; #0
+1; #4
+#0
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== regex-addr
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 30
+/five/p
+/e/p
+?o?p
+-/s/p
++p
+.=
+
+@@ out - 28
+ -. f
+fiveeosten
+4; #45,#49
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== regex-wrap
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 20
+$
+/one/p
+=
+?ten?p
+=
+
+@@ out - 32
+ -. f
+one1; #0,#3
+ten4; #45,#48
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== search-fail
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 10
+/zzz/p
+2p
+
+@@ out - 28
+ -. f
+?search
+four five six
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== compound
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 36
+/two/,/eight/p
+2;+1p
+/four/;/nine/=
+
+@@ out - 85
+ -. f
+two three
+four five six
+seven eightfour five six
+seven eight nine
+2,3; #14,#44
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== plus-minus
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 25
+2
++2p
+-p
+--p
+2+#3=
+2-#1=
+
+@@ out - 69
+ -. f
+four five six
+ten
+seven eight nine
+one two three
+3; #31
+1; #13
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== append-insert
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 43
+2a
+NEW LINE
+.
+,p
+1i/first/
+,p
+$a/end\n/
+,p
+
+@@ out - 209
+ -. f
+one two three
+four five six
+NEW LINE
+seven eight nine
+ten
+firstone two three
+four five six
+NEW LINE
+seven eight nine
+ten
+firstone two three
+four five six
+NEW LINE
+seven eight nine
+ten
+end
+?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== change-delete
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 19
+2c
+CHANGED
+.
+3d
+,p
+
+@@ out - 47
+ -. f
+one two three
+CHANGED
+ten
+?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== x-loop
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 13
+,x/e/c/E/
+,p
+
+@@ out - 70
+ -. f
+onE two thrEE
+four fivE six
+sEvEn Eight ninE
+tEn
+?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== y-loop
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 13
+,y/ /c/_/
+,p
+
+@@ out - 34
+ -. f
+_ _ _ _ _ _ _?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== x-lines
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 13
+,x p
+,x d
+,p
+
+@@ out - 70
+ -. f
+one two three
+four five six
+seven eight nine
+ten
+?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== x-nopat
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 5
+1,2x
+
+@@ out - 34
+ -. f
+one two three
+four five six
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== g-v
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 28
+,x/.*\n/g/e/p
+,x/.*\n/v/e/p
+
+@@ out - 55
+ -. f
+one two three
+four five six
+seven eight nine
+ten
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== subst
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 35
+,s/e/E/
+,p
+,s/o/0/g
+,p
+,s2/0/O/
+,p
+
+@@ out - 168
+ -. f
+onE two three
+four five six
+seven eight nine
+ten
+0nE tw0 three
+f0ur five six
+seven eight nine
+ten
+0nE twO three
+f0ur five six
+seven eight nine
+ten
+?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== subst-amp
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 19
+,s/[a-z]+/<&>/g
+,p
+
+@@ out - 90
+ -. f
+<one> <two> <three>
+<four> <five> <six>
+<seven> <eight> <nine>
+<ten>
+?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== subst-sub
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 44
+,s/(o)(n)(e)/\3\2\1/
+,p
+,s/t(..)/T\1\n/g
+,p
+
+@@ out - 123
+ -. f
+eno two three
+four five six
+seven eight nine
+ten
+eno Two
+ Thr
+ee
+four five six
+seven eighT n
+ine
+Ten
+
+?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== subst-fail
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 15
+,s/xyz/abc/
+,p
+
+@@ out - 69
+ -. f
+?substitution
+one two three
+four five six
+seven eight nine
+ten
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== subst-empty
+@@ file f 4
+aaa
+
+@@ script - 13
+,s/x*/-/g
+,p
+
+@@ out - 30
+ -. f
+-a-a-a-
+-?changed files
+
+@@ after f 4
+aaa
+
+== undo
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 24
+,s/e/E/g
+,p
+u
+,p
+u-1
+,p
+
+@@ out - 168
+ -. f
+onE two thrEE
+four fivE six
+sEvEn Eight ninE
+tEn
+one two three
+four five six
+seven eight nine
+ten
+onE two thrEE
+four fivE six
+sEvEn Eight ninE
+tEn
+?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== undo-multi
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 19
+1d
+1d
+u2
+,p
+u-1
+,p
+
+@@ out - 105
+ -. f
+one two three
+four five six
+seven eight nine
+ten
+four five six
+seven eight nine
+ten
+?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== mark
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 12
+3k
+1p
+'p
+'=
+
+@@ out - 48
+ -. f
+one two three
+seven eight nine
+3; #28,#45
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== move-copy
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 23
+1m3
+,p
+1t$
+,p
+2,3m0
+,p
+
+@@ out - 196
+ -. f
+four five six
+seven eight nine
+one two three
+ten
+four five six
+seven eight nine
+one two three
+ten
+four five six
+seven eight nine
+one two three
+four five six
+ten
+four five six
+?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== move-overlap
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 6
+1,3m2
+
+@@ out - 25
+ -. f
+?addresses overlap
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== braces
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 22
+,x/e/{
+a/[/
+i/]/
+}
+,p
+
+@@ out - 80
+ -. f
+?changes not in sequence
+one two three
+four five six
+seven eight nine
+ten
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== brace-nest
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 14
+{
+1p
+{
+2p
+}
+}
+
+@@ out - 34
+ -. f
+one two three
+four five six
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== unmatched-brace
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 5
+}
+1p
+
+@@ out - 35
+ -. f
+?unmatched `}'
+one two three
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== errors
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 47
+Z
+1,2,3p
+5p
+/(/p
+/a)/p
+/[a/p
+/*/p
+s/a/
+2,1p
+1p
+
+@@ out - 171
+ -. f
+?unknown command `Z'
+one two three
+four five six
+seven eight nine
+?no operand for `('
+?unmatched `)'
+?malformed `[]'
+?no operand for `*'
+?substitution
+one two three
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== bad-delim
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 10
+s a b 
+1p
+
+@@ out - 39
+ -. f
+?bad delimiter `a'
+one two three
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== files-n
+@@ file a 2
+A
+
+@@ file b 2
+B
+
+@@ script - 11
+n
+b b
+,p
+n
+
+@@ out - 38
+ -. a
+ -. a
+ -  b
+ -. b
+B
+ -  a
+ -. b
+
+@@ after a 2
+A
+
+@@ after b 2
+B
+
+== files-B-D
+@@ file a 2
+A
+
+@@ script - 14
+B c
+n
+D c
+n
+f
+
+@@ out - 90
+ -. a
+ -. c
+?can't open "c": No such file or directory
+ -  a
+ -. c
+ -  a
+?no current file
+
+@@ after a 2
+A
+
+== file-name
+@@ file a 2
+A
+
+@@ script - 14
+f newname
+n
+f
+
+@@ out - 57
+ -. a
+'-. newname
+'-. newname
+'-. newname
+?changed files
+
+@@ after a 2
+A
+
+== X-Y
+@@ file a 2
+A
+
+@@ file b 2
+B
+
+@@ file c 2
+C
+
+@@ script - 34
+X/[ab]/ ,p
+Y/a/ ,p
+X ,s/$/!/
+X ,p
+
+@@ out - 50
+ -. a
+A
+ -  b
+B
+B
+ -  c
+C
+A!
+B!
+C!
+?changed files
+
+@@ after a 2
+A
+
+@@ after b 2
+B
+
+@@ after c 2
+C
+
+== X-nest
+@@ file a 2
+A
+
+@@ script - 6
+X X p
+
+@@ out - 25
+ -. a
+?can't nest X or Y
+
+@@ after a 2
+A
+
+== quote-addr
+@@ file a 7
+Ahello
+
+@@ file b 7
+Bworld
+
+@@ script - 28
+"b",p
+"a"/hello/p
+"z"p
+"."p
+
+@@ out - 79
+ -. a
+ -  b
+?addresses out of order
+hello?file search
+?non-unique match for ""
+
+@@ after a 7
+Ahello
+
+@@ after b 7
+Bworld
+
+== write
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 13
+1d
+w
+w out
+n
+
+@@ out - 28
+ -. f
+f: #35
+out: #35
+ -. f
+
+@@ after f 35
+four five six
+seven eight nine
+ten
+
+@@ after out 35
+four five six
+seven eight nine
+ten
+
+== write-range
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 20
+2,3w part
+e part
+,p
+
+@@ out - 56
+ -. f
+part: #31
+ -. part
+four five six
+seven eight nine
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ after part 31
+four five six
+seven eight nine
+
+== edit
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ file g 4
+gee
+
+@@ script - 9
+e g
+,p
+n
+
+@@ out - 62
+ -. f
+ -. g
+?warning: duplicate file name `g'
+gee
+ -  g
+ -. g
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ after g 4
+gee
+
+== read
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ file g 4
+gee
+
+@@ script - 8
+1r g
+,p
+
+@@ out - 63
+ -. f
+#4
+gee
+four five six
+seven eight nine
+ten
+?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ after g 4
+gee
+
+== quit-dirty
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 7
+1d
+q
+q
+
+@@ out - 21
+ -. f
+?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== quit-clean
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 5
+q
+1p
+
+@@ out - 6
+ -. f
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== shell-bang
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 9
+!echo hi
+
+@@ out - 11
+ -. f
+hi
+!
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== shell-lt
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 19
+2<echo replaced
+,p
+
+@@ out - 67
+ -. f
+!
+one two three
+replaced
+seven eight nine
+ten
+?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== shell-pipe
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 16
+,|tr a-z A-Z
+,p
+
+@@ out - 72
+ -. f
+!
+ONE TWO THREE
+FOUR FIVE SIX
+SEVEN EIGHT NINE
+TEN
+?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== shell-status
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 11
+1|false
+,p
+
+@@ out - 89
+ -. f
+?warning: exit status `exit 1'
+!
+four five six
+seven eight nine
+ten
+?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== nl-cmd
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 4
+2
+
+
+
+@@ out - 41
+ -. f
+four five six
+seven eight nine
+ten
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== dot-after
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 16
+/four/
+=
+.,.+1p
+
+@@ out - 52
+ -. f
+four2; #14,#18
+four five six
+seven eight nine
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== class
+@@ file f 48
+int main(void)
+{
+	printf("hello");
+	return 0;
+}
+
+@@ script - 27
+,x/[a-z]+/p
+,x/[^a-z\n]+/p
+
+@@ out - 49
+ -. f
+intmainvoidprintfhelloreturn (){	("");	 0;}
+@@ after f 48
+int main(void)
+{
+	printf("hello");
+	return 0;
+}
+
+== class-esc
+@@ file f 6
+a]b\c
+
+@@ script - 31
+,x/[\]]/p
+,x/[\\]/p
+,s/[\n]/N/
+
+@@ out - 21
+ -. f
+?changed files
+
+@@ after f 6
+a]b\c
+
+== alternation
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 40
+,x/one|six|ten/p
+,x/(f|s)(i|e)/c/XX/
+,p
+
+@@ out - 79
+ -. f
+onesixtenone two three
+four XXve XXx
+XXven eight nine
+ten
+?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== star-plus-quest
+@@ file f 13
+abbbc ac abc
+
+@@ script - 30
+,x/ab*c/p
+,x/ab+c/p
+,x/ab?c/p
+
+@@ out - 29
+ -. f
+abbbcacabcabbbcabcacabc
+@@ after f 13
+abbbc ac abc
+
+== bol-eol
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 29
+,x/^./p
+,x/.$/p
+,s/^/> /g
+,p
+
+@@ out - 86
+ -. f
+ofstexen> one two three
+> four five six
+> seven eight nine
+> ten
+?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== backward-search
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 23
+$-/e/p
+=
+-/e/p
+=
+?^t?p
+
+@@ out - 31
+ -. f
+e4; #46,#47
+e3; #43,#44
+t
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== empty-file
+@@ script - 12
+a/x/
+,p
+=
+w
+
+@@ out - 44
+ -. 
+x1; #0,#1
+?no file name
+?changed files
+
+== nofile
+@@ script - 7
+,p
+f
+n
+
+@@ out - 15
+ -. 
+ -. 
+ -. 
+
+== dup-name
+@@ file a 2
+A
+
+@@ script - 6
+B a
+n
+
+@@ out - 17
+ -. a
+ -. 
+ -. a
+
+@@ after a 2
+A
+
+== getnum-neg
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 17
+1d
+2d
+u-2
+u-2
+,p
+
+@@ out - 39
+ -. f
+four five six
+ten
+?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== text-dot-lines
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 14
+0a
+..
+.x
+.
+,p
+
+@@ out - 76
+ -. f
+..
+.x
+one two three
+four five six
+seven eight nine
+ten
+?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== multi-change-seq
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 14
+,x/o/{
+d
+}
+,p
+
+@@ out - 67
+ -. f
+ne tw three
+fur five six
+seven eight nine
+ten
+?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== seq-error
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 13
+{
+2d
+1d
+}
+,p
+
+@@ out - 80
+ -. f
+?changes not in sequence
+one two three
+four five six
+seven eight nine
+ten
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== utf8
+@@ file f 21
+héllo wörld €uro
+
+@@ script - 37
+,x/[éö€]/p
+#1,#4p
+,s/ö/o/
+,p
+=#
+
+@@ out - 59
+ -. f
+éö€éllhéllo world €uro
+#0,#17
+?changed files
+
+@@ after f 21
+héllo wörld €uro
+
+== tabs-xy
+@@ file f 6
+a	b	c
+
+@@ script - 8
+,y/\t/p
+
+@@ out - 12
+ -. f
+a	b	c
+
+@@ after f 6
+a	b	c
+
+== long-regexp-stack
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 52
+/((((((((((((((((((((((a))))))))))))))))))))))/p
+1p
+
+@@ out - 66
+ -. f
+sam: panic: regexp: can't happen: operator stack overflow: 
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== k-quote
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 13
+2k
+'+p
+'-#2p
+
+@@ out - 23
+ -. f
+seven eight nine
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== eq-variants
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 12
+1,2=
+3=#
+=x
+
+@@ out - 44
+ -. f
+1,2; #0,#28
+#28,#45
+?newline expected
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== u-nothing
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 5
+u
+1p
+
+@@ out - 20
+ -. f
+one two three
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== change-name-undo
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 12
+f other
+u
+f
+
+@@ out - 22
+ -. f
+'-. other
+ -. f
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== lastpat
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 27
+/e/
+//p
+//p
+,s//E/g
+,p
+??p
+
+@@ out - 81
+ -. f
+eeeonE two thrEE
+four fivE six
+sEvEn Eight ninE
+tEn
+?search
+?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== nopattern
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 4
+//p
+
+@@ out - 15
+ -. f
+?pattern
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== x-empty-matches
+@@ file f 4
+abc
+
+@@ script - 14
+,x/b*/c/-/
+,p
+
+@@ out - 28
+ -. f
+-a-c-
+-?changed files
+
+@@ after f 4
+abc
+
+== y-nomatch
+@@ file f 4
+abc
+
+@@ script - 7
+,y/z/p
+
+@@ out - 10
+ -. f
+abc
+
+@@ after f 4
+abc
+
+== wseq
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 9
+{
+1d
+w
+}
+
+@@ out - 39
+ -. f
+?can't write while changing: "f"
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== e-noname
+@@ script - 2
+e
+
+@@ out - 19
+ -. 
+?no file name
+
+== D-list
+@@ file a 2
+A
+
+@@ file b 2
+B
+
+@@ file c 2
+C
+
+@@ script - 15
+D a b
+n
+D zz
+n
+
+@@ out - 46
+ -. a
+ -  c
+?warning: no such file `zz'
+ -  c
+
+@@ after a 2
+A
+
+@@ after b 2
+B
+
+@@ after c 2
+C
+
+== D-dirty
+@@ file a 2
+A
+
+@@ script - 11
+1d
+D
+n
+D
+n
+
+@@ out - 28
+ -. a
+?changes to "a"
+'-. a
+
+@@ after a 2
+A
+
+== B-lt
+@@ file a 2
+A
+
+@@ script - 14
+B <echo x y
+n
+
+@@ out - 75
+ -. a
+!
+ -. y
+?can't open "y": No such file or directory
+ -  a
+ -  x
+ -. y
+
+@@ after a 2
+A
+
+== b-missing
+@@ file a 2
+A
+
+@@ script - 7
+b zz
+b
+
+@@ out - 41
+ -. a
+?not in menu: "zz"
+?blank expected
+
+@@ after a 2
+A
+
+== nulls
+@@ file f 4
+a b
+
+@@ script - 3
+,p
+
+@@ out - 42
+ -. f
+?warning: null characters elided
+ab
+
+@@ after f 4
+a b
+
+== long-line
+@@ file f 5001
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+@@ script - 17
+,x/x+/=
+$-#10,$p
+
+@@ out - 28
+ -. f
+1; #0,#5000
+xxxxxxxxx
+
+@@ after f 5001
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+== undo-redo-name
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 20
+f g
+1d
+u
+f
+u-1
+f
+,p
+
+@@ out - 74
+ -. f
+'-. g
+'-. g
+'-. g
+four five six
+seven eight nine
+ten
+?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== multifile-undo
+@@ file a 2
+A
+
+@@ file b 2
+B
+
+@@ script - 26
+X ,s/./Z/
+X ,p
+b a
+u
+X ,p
+
+@@ out - 26
+ -. a
+ -  b
+Z
+Z
+'-. a
+A
+B
+
+@@ after a 2
+A
+
+@@ after b 2
+B
+
+== k-undo
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 11
+2k
+1d
+u
+'p
+
+@@ out - 20
+ -. f
+four five six
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== subst-nl
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 13
+,s/\n/|/g
+,p
+
+@@ out - 70
+ -. f
+one two three|four five six|seven eight nine|ten|?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== subst-backslash
+@@ file f 4
+a\b
+
+@@ script - 27
+,s/\\/\\\\/
+,p
+,s/b/\//
+,p
+
+@@ out - 31
+ -. f
+a\\b
+a\\/
+?changed files
+
+@@ after f 4
+a\b
+
+== a-backslash
+@@ file f 2
+x
+
+@@ script - 17
+a/a\/b\nc\\d/
+,p
+
+@@ out - 30
+ -. f
+a/b
+c\dx
+?changed files
+
+@@ after f 2
+x
+
+== t-to-other
+@@ file a 2
+A
+
+@@ file b 2
+B
+
+@@ script - 17
+b a
+1t"b"$
+"b",p
+
+@@ out - 57
+ -. a
+ -. a
+ -  b
+?addresses out of order
+?changed files
+
+@@ after a 2
+A
+
+@@ after b 2
+B
+
+== m-other
+@@ file a 2
+A
+
+@@ file b 2
+B
+
+@@ script - 16
+b a
+1m"b"0
+X ,p
+
+@@ out - 37
+ -. a
+ -. a
+ -  b
+A
+B
+?changed files
+
+@@ after a 2
+A
+
+@@ after b 2
+B
+
+== nested-groups
+@@ file f 7
+abcabc
+
+@@ script - 29
+,s/((a)(b))c/[\1|\2|\3]/g
+,p
+
+@@ out - 38
+ -. f
+[ab|a|b][ab|a|b]
+?changed files
+
+@@ after f 7
+abcabc
+
+== star-empty
+@@ file f 4
+aaa
+
+@@ script - 8
+,x/a*/p
+
+@@ out - 9
+ -. f
+aaa
+@@ after f 4
+aaa
+
+== dot-star
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 14
+/.*/p
+/e.*e/p
+
+@@ out - 34
+ -. f
+one two threeeven eight nine
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== caret-mid
+@@ file f 6
+a^b$c
+
+@@ script - 11
+,x/\^|\$/p
+
+@@ out - 8
+ -. f
+^$
+@@ after f 6
+a^b$c
+
+== range-class
+@@ file f 7
+a1b2c3
+
+@@ script - 39
+,x/[0-9]/p
+,x/[^0-9\n]/p
+,x/[a-b0-1]/p
+
+@@ out - 15
+ -. f
+123abca1b
+@@ after f 7
+a1b2c3
+
+== addr-ops
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 36
+3-1p
+1+1p
+$-1,$p
+/two/+/six/p
+#5+1p
+
+@@ out - 55
+ -. f
+four five six
+four five six
+ten
+sixfour five six
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== neg-range
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 16
+0-1p
+$+1p
+#999p
+
+@@ out - 21
+ -. f
+?address range
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== comma-forms
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 14
+,=
+;=
+2,=
+,3=
+
+@@ out - 55
+ -. f
+1,4; #0,#49
+1,4; #0,#49
+2,4; #14,#49
+1,3; #0,#45
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== semicolon-dot
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 5
+3;.p
+
+@@ out - 23
+ -. f
+seven eight nine
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== i-empty
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 8
+1i//
+,p
+
+@@ out - 55
+ -. f
+one two three
+four five six
+seven eight nine
+ten
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== c-multiline
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 18
+1,2c
+A
+B
+C
+.
+,p
+=
+
+@@ out - 60
+ -. f
+A
+B
+C
+seven eight nine
+ten
+1,5; #0,#27
+?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== g-nested
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 18
+,x/.*\n/g/o/v/t/p
+
+@@ out - 20
+ -. f
+four five six
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== text-eof
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 8
+a
+no end
+@@ out - 21
+ -. f
+?changed files
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== cmd-eof
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 2
+1p
+@@ out - 6
+ -. f
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== whitespace
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 12
+  2  p
+	3p 
+
+@@ out - 37
+ -. f
+four five six
+seven eight nine
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== p-noaddr-file
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 2
+p
+
+@@ out - 6
+ -. f
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== r-missing
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 12
+r nosuch
+,p
+
+@@ out - 103
+ -. f
+?can't open "nosuch": No such file or directory
+one two three
+four five six
+seven eight nine
+ten
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== eq-hash-addr
+@@ file f 49
+one two three
+four five six
+seven eight nine
+ten
+
+@@ script - 9
+/five/=#
+
+@@ out - 14
+ -. f
+#19,#23
+
+@@ after f 49
+one two three
+four five six
+seven eight nine
+ten
+
+== x-y-combined
+@@ file f 6
+a,b;c
+
+@@ script - 19
+,x/[^\n]+/y/[,;]/p
+
+@@ out - 9
+ -. f
+abc
+@@ after f 6
+a,b;c
+
+== Y-nomatch-all
+@@ file a 2
+A
+
+@@ file b 2
+B
+
+@@ script - 8
+Y/zz/ =
+
+@@ out - 24
+ -. a
+1; #0
+ -  b
+1; #0
+
+@@ after a 2
+A
+
+@@ after b 2
+B
+
+== X-D
+@@ file a 2
+A
+
+@@ file b 2
+B
+
+@@ script - 9
+X/b/ D
+n
+
+@@ out - 18
+ -. a
+ -  b
+ -. a
+
+@@ after a 2
+A
+
+@@ after b 2
+B
+
+== q-nofile
+@@ script - 2
+q
+
+@@ out - 5
+ -. 
+
