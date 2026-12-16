@@ -195,6 +195,10 @@ impl DrawFiles for FakeFiles {
         assert_eq!(bytes, b"composite on\n");
         if self.refuse { Err(io::Error::other("unknown ctl verb")) } else { Ok(()) }
     }
+
+    fn read_ctl(&mut self, _client: u32) -> io::Result<DrawCtl> {
+        Err(io::Error::other("the compositor never re-reads ctl"))
+    }
 }
 
 fn display(files: FakeFiles) -> Display<Vec<u8>> {
