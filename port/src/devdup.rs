@@ -271,7 +271,7 @@ fn fd_line(fd: u64, c: &Chan, out: &mut Vec<u8>) {
     out.extend_from_slice(b") ");
     dec(c.iounit as u64, 5, out);
     out.push(b' ');
-    dec(c.offset, 8, out);
+    dec(c.shared_offset(), 8, out);
     out.push(b' ');
     out.extend_from_slice(&c.path);
     out.push(b'\n');

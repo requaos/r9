@@ -495,7 +495,7 @@ impl ProcMigHooks for Hooks {
                     fd,
                     open_mode: (mode & 0xff) as u8,
                     mount_slot: 0,
-                    offset: chan.offset,
+                    offset: chan.shared_offset(),
                     payload: SnapFdPayload::LocalSynthetic {
                         dev_letter: dev_letter(chan.dev),
                         sub_kind: chan.dev as u8,
