@@ -33,7 +33,9 @@
 #   R9_EVIDENCE_QEMU_DISPLAY  optional qemu -display override applied after the
 #                          boot script chose the graphical venue (e.g. `none` for
 #                          an unattended host; recorded in meta.txt).
-#   R9_EVIDENCE_USER / R9_EVIDENCE_PASSWORD  fbcons login (default glenda/glenda).
+#   R9_EVIDENCE_USER / R9_EVIDENCE_PASSPHRASE  fbcons mesh login: the user and
+#                          vault passphrase (default glenda/glenda, the image's
+#                          test-only vault, xtask/fixtures/desktop/mesh).
 #   R9_EVIDENCE_LOGIN_DELAY  seconds from QMP up to typing the login (default 25).
 #   R9_EVIDENCE_TIMEOUT    whole-run watchdog seconds per boot (default 1800).
 #   R9_EVIDENCE_CMD_TIMEOUT  seconds per guest command (default 90).
@@ -79,7 +81,7 @@ case "$EVIDENCE_CASE" in
 	*) err "R9_EVIDENCE_CASE: want default|acme" ;;
 esac
 LOGIN_USER="${R9_EVIDENCE_USER:-glenda}"
-LOGIN_PASSWORD="${R9_EVIDENCE_PASSWORD:-glenda}"
+LOGIN_PASSPHRASE="${R9_EVIDENCE_PASSPHRASE:-glenda}"
 LOGIN_DELAY="${R9_EVIDENCE_LOGIN_DELAY:-25}"
 RUN_TIMEOUT="${R9_EVIDENCE_TIMEOUT:-1800}"
 CMD_TIMEOUT="${R9_EVIDENCE_CMD_TIMEOUT:-90}"
@@ -524,7 +526,7 @@ boot() {
 	while :; do
 		case "$STATE" in
 			user) input "text:$LOGIN_USER~n" sl:300 ;;
-			password) input "text:$LOGIN_PASSWORD~n" sl:300 ;;
+			passphrase) input "text:$LOGIN_PASSPHRASE~n" sl:300 ;;
 			other) break ;;
 		esac
 		typed=$((typed + 1))
@@ -534,7 +536,13 @@ boot() {
 			stop_boot
 			return 1
 		fi
-		wait_state_change "$STATE" 20 || true
+		# After the passphrase factotum runs Argon2id on the vault (slow
+		# under TCG); fbcons shows no prompt until it answers.
+		if [ "$STATE" = passphrase ]; then
+			wait_state_change "$STATE" 180 || true
+		else
+			wait_state_change "$STATE" 20 || true
+		fi
 	done
 	meta login_fields_typed "$typed"
 	if ! wait_serial 'R9EV-END boot ' 120; then
