@@ -45,6 +45,33 @@ pub fn attempt(
     }
 }
 
+/// How fbcons was invoked.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Mode {
+    /// `fbcons [-p pid]`: prompt for a login; with `-p`, supervise the
+    /// session whose note group `pid` leads (termrc passes its `$pid`).
+    Login { session: Option<u32> },
+    /// `fbcons -w pid user`: the login-session supervisor (login step 9).
+    Watch { pid: u32, user: String },
+    /// `fbcons --version`.
+    Version,
+}
+
+/// The usage line.
+pub const USAGE: &str = "usage: fbcons [-p pid] | fbcons -w pid user";
+
+/// Parse fbcons's arguments.
+pub fn parse_args(args: &[String]) -> Result<Mode, String> {
+    let pid = |s: &str| s.parse::<u32>().map_err(|_| format!("bad pid {s}; {USAGE}"));
+    match args {
+        [] => Ok(Mode::Login { session: None }),
+        [v] if v == "--version" => Ok(Mode::Version),
+        [p, n] if p == "-p" => Ok(Mode::Login { session: Some(pid(n)?) }),
+        [w, n, user] if w == "-w" => Ok(Mode::Watch { pid: pid(n)?, user: user.clone() }),
+        _ => Err(USAGE.to_string()),
+    }
+}
+
 /// Load the machine's public login keys into the boot factotum.
 pub fn load_login_keys(io: &mut impl FactotumIo) -> Result<usize, String> {
     let text = std::fs::read_to_string(LOGIN_KEYS).map_err(|e| format!("{LOGIN_KEYS}: {e}"))?;
@@ -150,5 +177,15 @@ mod tests {
         let a = attempt(&mut f, &mut Host::default(), "alice", "x");
         assert!(a.accepted);
         assert!(a.status.contains("mesh dials refused until it is refreshed"), "{}", a.status);
+    }
+
+    #[test]
+    fn the_session_pid_and_the_watch_mode_parse() {
+        let a = |v: &[&str]| parse_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(a(&[]), Ok(Mode::Login { session: None }));
+        assert_eq!(a(&["-p", "17"]), Ok(Mode::Login { session: Some(17) }));
+        assert_eq!(a(&["-w", "17", "glenda"]), Ok(Mode::Watch { pid: 17, user: "glenda".into() }));
+        assert_eq!(a(&["--version"]), Ok(Mode::Version));
+        assert!(a(&["-p", "x"]).is_err() && a(&["-w", "1"]).is_err());
     }
 }
