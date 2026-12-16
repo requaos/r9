@@ -6,7 +6,7 @@
 //! truncates to `scale` places as the donor's does.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, Write};
 
 use crate::big::{BigDec, BigInt};
 
@@ -696,39 +696,153 @@ pub(crate) fn format_in_base(value: &BigDec, base: u32) -> String {
     out
 }
 
-pub fn run(args: &[String], stdin: &mut dyn Read, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+pub fn run(
+    args: &[String],
+    stdin: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     for argument in args {
         if argument.starts_with('-') && argument != "-" {
             let _ = writeln!(err, "usage: bc [file ...]");
             return 2;
         }
     }
-    let mut source = String::new();
-    if args.is_empty() {
-        if let Err(error) = stdin.read_to_string(&mut source) {
-            let _ = writeln!(err, "bc: {error}");
-            return 1;
+    let mut session = Session::new(out);
+    // bc(1): the named files first, then the standard input.
+    for name in args {
+        let mut file = match std::fs::File::open(name) {
+            Ok(file) => std::io::BufReader::new(file),
+            Err(error) => {
+                let _ = writeln!(err, "bc: can't open {name}: {error}");
+                return 1;
+            }
+        };
+        if session.feed(&mut file, err) == Fed::Quit {
+            return session.status(err);
         }
-    } else {
-        for name in args {
-            match std::fs::read_to_string(name) {
-                Ok(text) => {
-                    source.push_str(&text);
-                    source.push('\n');
-                }
+    }
+    session.feed(stdin, err);
+    session.status(err)
+}
+
+#[derive(PartialEq, Eq)]
+enum Fed {
+    End,
+    Quit,
+}
+
+/// bc read a line at a time: each complete statement runs, and its answer
+/// is written, before the next line is read; a statement that runs on
+/// (an open brace, a trailing operator) waits for more lines.
+struct Session<'a> {
+    machine: Machine<'a>,
+    pending: String,
+    failed: bool,
+}
+
+enum Compiled {
+    Complete(Vec<Statement>),
+    Incomplete,
+    Error(String),
+}
+
+fn compile(source: &str) -> Compiled {
+    let tokens = match lex(source) {
+        Ok(tokens) => tokens,
+        Err(error) if error == "unterminated string" => return Compiled::Incomplete,
+        Err(error) => return Compiled::Error(error),
+    };
+    if open_comment(source) {
+        return Compiled::Incomplete;
+    }
+    let mut parser = Parser { tokens, index: 0 };
+    match parser.program() {
+        Ok(statements) => Compiled::Complete(statements),
+        Err(_) if parser.index + 1 >= parser.tokens.len() => Compiled::Incomplete,
+        Err(error) => Compiled::Error(error),
+    }
+}
+
+fn open_comment(source: &str) -> bool {
+    source.rfind("/*").is_some_and(|open| !source[open..].contains("*/"))
+}
+
+impl<'a> Session<'a> {
+    fn new(out: &'a mut dyn Write) -> Session<'a> {
+        Session {
+            machine: Machine { variables: HashMap::new(), scale: 0, ibase: 10, obase: 10, out },
+            pending: String::new(),
+            failed: false,
+        }
+    }
+
+    fn feed(&mut self, input: &mut dyn BufRead, err: &mut dyn Write) -> Fed {
+        let mut line = Vec::new();
+        loop {
+            match crate::text::next_line(input, &mut line) {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
                 Err(error) => {
-                    let _ = writeln!(err, "bc: {name}: {error}");
-                    return 1;
+                    let _ = writeln!(err, "bc: {error}");
+                    self.failed = true;
+                    break;
+                }
+            }
+            self.pending.push_str(&String::from_utf8_lossy(&line));
+            self.pending.push('\n');
+            let compiled = compile(&self.pending);
+            if matches!(compiled, Compiled::Incomplete) {
+                continue;
+            }
+            self.pending.clear();
+            let quit = self.run(compiled, err);
+            let _ = self.machine.out.flush();
+            if quit {
+                return Fed::Quit;
+            }
+        }
+        Fed::End
+    }
+
+    /// Run a compiled chunk; `true` when it says `quit`.
+    fn run(&mut self, compiled: Compiled, err: &mut dyn Write) -> bool {
+        let statements = match compiled {
+            Compiled::Complete(statements) => statements,
+            Compiled::Incomplete => return false,
+            Compiled::Error(error) => {
+                let _ = writeln!(err, "bc: {error}");
+                self.failed = true;
+                return false;
+            }
+        };
+        for statement in statements {
+            match self.machine.execute(&statement) {
+                Ok(Flow::Quit) => return true,
+                Ok(_) => {}
+                Err(error) => {
+                    let _ = writeln!(err, "bc: {error}");
+                    self.failed = true;
+                    return false;
                 }
             }
         }
+        false
     }
-    match execute(&source, out) {
-        Ok(()) => 0,
-        Err(error) => {
-            let _ = writeln!(err, "bc: {error}");
-            1
+
+    /// The exit status, after the last lines: one still waiting for its end
+    /// is an error.
+    fn status(&mut self, err: &mut dyn Write) -> i32 {
+        if !self.pending.trim().is_empty() {
+            let pending = std::mem::take(&mut self.pending);
+            let compiled = match compile(&pending) {
+                Compiled::Incomplete => Compiled::Error("unexpected end of input".into()),
+                other => other,
+            };
+            self.run(compiled, err);
         }
+        let _ = self.machine.out.flush();
+        i32::from(self.failed)
     }
 }
 
@@ -739,7 +853,8 @@ pub fn execute(source: &str, out: &mut dyn Write) -> Result<(), String> {
     let mut machine = Machine { variables: HashMap::new(), scale: 0, ibase: 10, obase: 10, out };
     for statement in statements {
         match machine.execute(&statement)? {
-            Flow::Quit | Flow::Normal | Flow::Break | Flow::Continue => {}
+            Flow::Quit => break,
+            Flow::Normal | Flow::Break | Flow::Continue => {}
         }
     }
     Ok(())
@@ -776,6 +891,31 @@ mod tests {
         assert_eq!(bc("print \"x=\", 4, \"\\n\"\n"), "x=4\n");
         assert_eq!(bc("x=1; x=2; x\n"), "2\n");
         assert_eq!(bc("length(1234)\n"), "4\n");
+    }
+
+    #[test]
+    fn each_line_is_answered_before_the_next_is_read() {
+        let out = crate::text::feed::Shared::default();
+        let mut stdin = crate::text::feed::Feed::new(
+            &[b"1+2\n", b"x=2\n", b"while (x > 0) {\n", b"x; x=x-1\n", b"}\n", b"quit\n", b"9\n"],
+            &out,
+        );
+        assert_eq!(run(&[], &mut stdin, &mut out.clone(), &mut Vec::new()), 0);
+        let seen = stdin.seen.borrow();
+        assert_eq!(seen[1], "3\n");
+        assert_eq!(seen[4], "3\n", "the loop waits for its brace");
+        assert_eq!(seen[5], "3\n2\n1\n");
+        assert_eq!(seen.len(), 6, "nothing is read after quit");
+    }
+
+    #[test]
+    fn a_bad_line_is_reported_and_the_next_still_runs() {
+        let mut stdin = std::io::Cursor::new(b"1 ) 2\n4\n".to_vec());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run(&[], &mut stdin, &mut out, &mut err), 1);
+        assert_eq!(out, b"4\n");
+        assert!(!err.is_empty());
     }
 
     #[test]

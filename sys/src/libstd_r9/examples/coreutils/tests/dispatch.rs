@@ -80,4 +80,7 @@ fn filters_answer_a_line_at_a_time_over_a_pipe() {
     answers_before_eof(&["head", "-1"], b"a\nb\n", "a\n");
     answers_before_eof(&["tr", "a", "b"], b"a\n", "b\n");
     answers_before_eof(&["uniq"], b"a\nb\n", "a\n");
+    answers_before_eof(&["bc"], b"1+2\n", "3\n");
+    answers_before_eof(&["dc"], b"2 3 + p\n", "5\n");
+    answers_before_eof(&["ed"], b"a\nx\n.\np\n", "x\n");
 }
