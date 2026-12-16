@@ -289,11 +289,9 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("gate")
-                .about("The golden-invariant gate (HARN-01, D-11/D-12/D-14): assemble image:cpu, \
-                        build the q35cpu kernel, boot it on q35, prove rio is serving (the D-28 \
-                        pair) and that the unchanged control sees no rio, then check the Harvey \
-                        tree is unmodified; exits 0 only then.  --full runs the moved gate apps \
-                        in sequence.")
+                .about("The gate tiers: --full runs the moved gate apps in sequence; --stream, \
+                        --vmnet and the other mesh flags run one certified mesh gate.  The quick \
+                        drawterm tier is retired (mesh-only, 2026-12-16).")
                 .args(&[
                     clap::arg!(--arch <arch> "Target architecture (the quick tier is x86-64)")
                         .value_parser(clap::builder::EnumValueParser::<Arch>::new()),
@@ -313,17 +311,8 @@ fn main() {
                     clap::arg!(--"three-vm-vde-star" "Run the same 3-guest vde switch with B and \
                                                      C mounting A CONCURRENTLY (the multi-client \
                                                      exporter shape)"),
-                    clap::arg!(--"force-no-rio" "Exercise the failing direction: the rio assertion \
-                                                 over a -G session, which must exit non-zero with \
-                                                 GATE-FAIL rio-not-serving"),
-                    clap::arg!(--"serial-check" <pair> "A serial-console probe `<cmd>=<marker>` \
-                                                          typed after a passing rio assertion; \
-                                                          every marker must appear (repeatable)")
-                        .value_parser(clap::builder::NonEmptyStringValueParser::new())
-                        .action(clap::ArgAction::Append),
-                    clap::arg!(--accel <accel> "Accelerator override (kvm/tcg); beats R9_ACCEL. \
-                                                kvm is the default and never silently downgrades \
-                                                (D-13)")
+                    clap::arg!(--accel <accel> "Accelerator override for the mesh gates (kvm/tcg/hvf); \
+                                                beats R9_ACCEL")
                         .value_parser(clap::builder::NonEmptyStringValueParser::new()),
                     clap::arg!(--verbose "Print commands"),
                 ]),
@@ -547,16 +536,6 @@ impl BuildStep {
         let verbose = verbose(matches);
 
         Self { arch, config, profile, verbose }
-    }
-
-    /// The quick gate builds the debug q35cpu kernel.
-    pub(crate) fn for_gate(arch: Arch, config_name: &str, verbose: bool) -> Self {
-        Self {
-            arch,
-            config: load_named_config(arch, config_name),
-            profile: Profile::Debug,
-            verbose,
-        }
     }
 
     fn run(self) -> Result<()> {

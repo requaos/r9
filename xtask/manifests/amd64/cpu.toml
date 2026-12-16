@@ -1,13 +1,16 @@
 # The x86_64 cpu image (build/x86_64/mkimage.sh §15 at c697666): the chain
-# tree + the §14 auth suite + cmd/cpu + aux/listen + the real cpurc + the
-# tcp17010 service file + the §15 font payload + the §15 bake-time p9sk1
-# domain + the 19-10 desktop suite.
+# tree + cmd/cpu (cpusrv, the mesh noise_ik responder) + the real cpurc +
+# the §15 font payload + the 19-10 desktop suite.
+#
+# Mesh-only (2026-12-16): the §15 bake-time p9sk1 domain (/adm/keys,
+# /adm/nvram, /adm/domain.manifest, /lib/ndb/auth, /boot/authid-creds.txt)
+# and the tcp17010 `cpu -R' service file are no longer staged; cpurc
+# starts cpusrv itself and mesh keys reach factotum at run time.
 #
 # Derived from the reference bake's cpu.members by `cargo xtask image
-# --emit-manifest`, then resolved: every opaque p9sk1 path is an
-# `authdomain` generator entry (path, size and mode compared), /lib/ndb/local
-# is the `ndb-template` composition from the fixture root's local.template
-# through the netaddr seam, and the whole /lib/font/bit payload is one
+# --emit-manifest`, then resolved: /lib/ndb/local is the `ndb-template`
+# composition from the fixture root's local.template through the netaddr
+# seam (the authdom row stripped), and the whole /lib/font/bit payload is one
 # [[tree]] entry from the fixture root (fonts-bit.members, one line per
 # file).  Every other member is an r9 workspace fixture.  No unresolved
 # marker remains.
@@ -30,27 +33,6 @@ mode = "0644"
 
 [[dir]]
 path = "/adm"
-
-[[file]]
-path = "/adm/domain.manifest"
-source = "generated"
-generator = "authdomain"
-from = "manifest"
-mode = "0644"
-
-[[file]]
-path = "/adm/keys"
-source = "generated"
-generator = "authdomain"
-from = "keys"
-mode = "0600"
-
-[[file]]
-path = "/adm/nvram"
-source = "generated"
-generator = "authdomain"
-from = "nvram"
-mode = "0600"
 
 [[dir]]
 path = "/adm/timezone"
@@ -461,23 +443,7 @@ mode = "0755"
 path = "/bin"
 
 [[dir]]
-path = "/bin/service"
-
-[[file]]
-path = "/bin/service/tcp17010"
-source = "workspace"
-from = "xtask/fixtures/root/build/x86_64/root-tree/bin/service/tcp17010"
-mode = "0755"
-
-[[dir]]
 path = "/boot"
-
-[[file]]
-path = "/boot/authid-creds.txt"
-source = "generated"
-generator = "authdomain"
-from = "authid-creds"
-mode = "0444"
 
 [[file]]
 path = "/boot/boot"
@@ -530,20 +496,14 @@ mode = "0644"
 path = "/lib/ndb"
 
 [[file]]
-path = "/lib/ndb/auth"
-source = "generated"
-generator = "authdomain"
-from = "ndb-auth"
-mode = "0644"
-
-[[file]]
 path = "/lib/ndb/local"
 source = "generated"
 generator = "ndb-template"
 template_source = "workspace"
 from = "xtask/fixtures/root/build/x86_64/root-tree/lib/ndb/local.template"
 seam = "xtask/fixtures/root/build/x86_64/root-tree/lib/netaddr.rc"
-tokens = ["@GUESTV4@", "@MASKV4@", "@GWV4@", "@ETHER@", "@AUTHDOM@"]
+tokens = ["@GUESTV4@", "@MASKV4@", "@GWV4@", "@ETHER@"]
+strip = ["authdom=@AUTHDOM@"]
 mode = "0644"
 
 [[file]]
@@ -625,15 +585,6 @@ path = "/rc/bin"
 path = "/rc/bin/cpurc"
 source = "workspace"
 from = "xtask/fixtures/root/build/x86_64/root-tree/rc/bin/cpurc"
-mode = "0755"
-
-[[dir]]
-path = "/rc/bin/service"
-
-[[file]]
-path = "/rc/bin/service/tcp17010"
-source = "workspace"
-from = "xtask/fixtures/root/build/x86_64/root-tree/bin/service/tcp17010"
 mode = "0755"
 
 [[file]]

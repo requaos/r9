@@ -109,15 +109,6 @@ mode = "0755"
 path = "/bin"
 
 [[dir]]
-path = "/bin/service"
-
-[[file]]
-path = "/bin/service/tcp17010"
-source = "workspace"
-from = "xtask/fixtures/root/build/x86_64/root-tree/bin/service/tcp17010"
-mode = "0755"
-
-[[dir]]
 path = "/boot"
 
 # Phase 12 (RETIRE-02): Harvey's boot replaced by the Rust one.

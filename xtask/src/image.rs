@@ -4398,8 +4398,8 @@ tokens = ["@GUESTV4@", "@MASKV4@", "@GWV4@", "@ETHER@"]
     fn the_migrated_amd64_manifests_carry_no_harvey_sources() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("manifests/amd64");
         for name in [
-            "auth", "chain", "churn", "cpu", "largemem", "marker", "mempressure", "net",
-            "services", "smpstress", "substrate", "suite", "tier",
+            "chain", "churn", "cpu", "largemem", "marker", "mempressure", "net", "services",
+            "smpstress", "substrate", "suite", "tier",
         ] {
             let text = fs::read_to_string(root.join(format!("{name}.toml"))).unwrap();
             let manifest = parse_manifest(&text).unwrap();

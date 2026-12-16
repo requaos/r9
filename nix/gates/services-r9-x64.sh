@@ -111,7 +111,8 @@ echo "== image ok: $SVC_PAQ"
 
 # --- step 2: the expected marker sets (computed, never a second
 #     hardcoded list — the donor gate's compute_svc_expected
-#     discipline).  The OK set: the sweep's nine probe subjects, each
+#     discipline).  The OK set: the sweep's seven probe subjects (the
+#     keyfs and authsrv probes retired mesh-only, 2026-12-16), each
 #     verified against the tier entry it rides (cmd/ndb is the
 #     resolver pair's home — cs + dns are its probe subjects; factotum
 #     rides its TIER-1 line, never a tier-2 member), minus every
@@ -123,7 +124,7 @@ echo "== image ok: $SVC_PAQ"
 #     subject plus the converse on every emitted name). ---
 SVC_T2="$R9_FIXTURE_ROOT/build/x86_64/tiers/tier2-services.txt"
 SVC_T1D="$R9_FIXTURE_ROOT/build/x86_64/tiers/tier1-cmds.txt"
-for e in cmd/mntgen cmd/ndb cmd/exportfs cmd/srv cmd/aux:listen cmd/auth/authsrv cmd/auth/keyfs; do
+for e in cmd/mntgen cmd/ndb cmd/exportfs cmd/srv cmd/aux:listen; do
 	"$GREP" -q "^${e}[[:space:]#]" "$SVC_T2" || err "svc expectation: tier-2 data lacks the probe-subject entry $e"
 done
 "$GREP" -q "^cmd/auth/factotum:factotum[[:space:]#]" "$SVC_T1D" || err "svc expectation: tier-1 data lacks cmd/auth/factotum:factotum (factotum rides its tier-1 line)"
@@ -132,7 +133,7 @@ done
 # must compute an EMPTY set, not kill the driver).
 SVC_SKIP=$({ "$GREP" -oE '(^|[[:space:]])echo SVC-SKIP [A-Za-z0-9.-]+' "$R9_FIXTURE_ROOT/build/x86_64/services-sweep.rc" || true; } \
 	| awk '{print $NF}' | sort -u | tr '\n' ' ')
-SVC_OK_ALL="mntgen cs dns exportfs srv listen factotum keyfs authsrv"
+SVC_OK_ALL="mntgen cs dns exportfs srv listen factotum"
 SVC_OK=""
 for m in $SVC_OK_ALL; do
 	case " $SVC_SKIP" in

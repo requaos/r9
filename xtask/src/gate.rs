@@ -1,29 +1,21 @@
-//! `cargo xtask gate` runs the quick x86_64 drawterm check or the full flake app suite.
-//! The quick gate assembles the CPU image, builds q35cpu and compares the rio and control
-//! sessions. It verifies `sys/bootstrap` against its initial digest or Nix store
-//! identity. The driver receives a private password file path, never the value in argv or
-//! the environment.
-//! The full gate records app results under `target/gate/<run-id>/`. KVM requires writable
-//! `/dev/kvm`; TCG must be selected explicitly.
+//! `cargo xtask gate` runs the full flake app suite (`--full`) or one of the certified
+//! mesh gates (`--stream`, `--vmnet`, ...).  The quick x86_64 drawterm check is retired
+//! with the mesh-only rescope (2026-12-16): drawterm spoke p9sk1 to `cpu -R`, and the
+//! remote-session gate is now `nix run .#boot-r9-cpu-session-x64` (cpusrv over Noise).
+//! The full gate records app results under `target/gate/<run-id>/`.
 
 use std::{
     env, fs,
-    io::{Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
-    process::{Command, Output},
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::{
-    Arch, BuildStep, DynError, Profile, Result, assemble_named_image, build_x86_64_iso,
-    bootstrap, load_named_config, workspace,
-};
-use xtask::config::netdev_args;
+use crate::{Arch, Result, workspace};
 
 /// Flake app names for the full x86_64 gate.
 pub const FULL_APPS_X86_64: &[&str] = &[
-    "drawterm-gate-x64",
     "boot-r9-x64",
     "boot-r9-smoke-x64",
     "boot-r9-tier1-x64",
@@ -47,7 +39,6 @@ pub const FULL_APPS_AARCH64: &[&str] = &[
 /// Map flake attributes to the scripts' `R9_GATE_OUT` defaults. Using the attribute as a
 /// directory can silently yield an empty capture.
 pub const FULL_APP_OUT_DIRS_X86_64: &[(&str, &str)] = &[
-    ("drawterm-gate-x64", "drawterm-gate-x64"),
     ("boot-r9-x64", "boot-r9-x64"),
     ("boot-r9-smoke-x64", "smoke-r9-x64"),
     ("boot-r9-tier1-x64", "tier1-r9-x64"),
@@ -99,130 +90,6 @@ pub fn full_apps(arch: Arch) -> &'static [&'static str] {
     }
 }
 
-/// The quick-gate venue gate: Linux host, grub-mkrescue in PATH.  A Mac
-/// run must refuse with `GATE-VENUE` (it is not the witness, D-13), and a
-/// Linux run outside the devshell must name the devshell.
-pub fn quick_venue(linux: bool, grub_mkrescue: bool) -> std::result::Result<(), String> {
-    if !linux {
-        return Err(
-            "GATE-VENUE not-linux — the quick gate boots a q35 KVM guest and composes a GRUB \
-             ISO; run it on the Linux host inside the Linux devshell (`nix develop`), never on \
-             the Mac (D-13: the Mac is not the witness)"
-                .into(),
-        );
-    }
-    if !grub_mkrescue {
-        return Err(
-            "GATE-VENUE grub-mkrescue-missing — grub-mkrescue is not in PATH; run inside the \
-             Linux devshell (`nix develop`, which carries grub2 and xorriso)"
-                .into(),
-        );
-    }
-    Ok(())
-}
-
-/// The accel chain (D-13): `--accel` beats `R9_ACCEL` beats kvm.  A kvm
-/// request without a writable `/dev/kvm` is an error, never a silent TCG
-/// downgrade; TCG is returned only when TCG was asked for.
-pub fn resolve_accel(
-    flag: Option<&str>,
-    env_value: Option<&str>,
-    kvm_writable: bool,
-) -> Result<String> {
-    let value = flag.or(env_value).unwrap_or("kvm");
-    match value {
-        "kvm" if !kvm_writable => Err(
-            "GATE-VENUE kvm-unavailable — /dev/kvm is absent or not writable and kvm was \
-             selected; no silent TCG downgrade (D-13).  Pass --accel tcg explicitly for the \
-             best-effort leg."
-                .into(),
-        ),
-        "kvm" => Ok("kvm".into()),
-        "tcg" => Ok("tcg".into()),
-        other => {
-            Err(format!("GATE-VENUE accel-unknown — --accel/R9_ACCEL={other}: want kvm|tcg").into())
-        }
-    }
-}
-
-/// Parse one `--serial-check <cmd>=<marker>` pair (the driver types `cmd`
-/// on the serial console and requires `marker`).  A value with no `=`, an
-/// empty command or an empty marker is an error.
-pub fn parse_serial_check(value: &str) -> Result<(String, String)> {
-    let Some((cmd, marker)) = value.split_once('=') else {
-        return Err(format!(
-            "GATE-VENUE serial-check — {value:?} has no `=`: want <cmd>=<marker>"
-        )
-        .into());
-    };
-    if cmd.trim().is_empty() {
-        return Err("GATE-VENUE serial-check — the command before `=` is empty".into());
-    }
-    if marker.trim().is_empty() {
-        return Err("GATE-VENUE serial-check — the marker after `=` is empty".into());
-    }
-    Ok((cmd.to_string(), marker.to_string()))
-}
-
-/// A stable content digest of a directory tree: an FNV-1a 64 hash over the
-/// sorted (relative path, kind, bytes) of every entry.  Stable across runs
-/// of one binary, and changes when any file's bytes change (the non-store
-/// override's HARN-02 witness).
-pub fn tree_digest(dir: &Path) -> Result<String> {
-    let mut entries = Vec::new();
-    collect_entries(dir, dir, &mut entries)?;
-    entries.sort();
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for (rel, path) in entries {
-        fnv_bytes(&mut hash, rel.as_os_str().as_encoded_bytes());
-        if path.is_file() {
-            fnv_bytes(&mut hash, b"f");
-            let mut file = fs::File::open(&path)
-                .map_err(|e| -> DynError { format!("tree digest: read {}: {e}", path.display()).into() })?;
-            let mut buf = [0u8; 8192];
-            loop {
-                let n = file.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                fnv_bytes(&mut hash, &buf[..n]);
-            }
-        } else {
-            fnv_bytes(&mut hash, b"d");
-        }
-    }
-    Ok(format!("{hash:016x}"))
-}
-
-fn collect_entries(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
-    let mut children: Vec<_> = fs::read_dir(dir)
-        .map_err(|e| -> DynError { format!("tree digest: read dir {}: {e}", dir.display()).into() })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    children.sort_by_key(|entry| entry.file_name());
-    for child in children {
-        let path = child.path();
-        let rel = path
-            .strip_prefix(root)
-            .map_err(|e| -> DynError { format!("tree digest: {}: {e}", path.display()).into() })?
-            .to_path_buf();
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.is_dir() {
-            out.push((rel, path.clone()));
-            collect_entries(root, &path, out)?;
-        } else {
-            out.push((rel, path));
-        }
-    }
-    Ok(())
-}
-
-fn fnv_bytes(hash: &mut u64, bytes: &[u8]) {
-    for byte in bytes {
-        *hash ^= u64::from(*byte);
-        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-}
-
 /// The full tier's app list for a flake system name.
 fn flake_system(arch: Arch) -> Result<&'static str> {
     match arch {
@@ -243,10 +110,7 @@ pub struct GateStep {
     stream_rekey: bool,
     three_vm_vde: bool,
     three_vm_vde_star: bool,
-    force_no_rio: bool,
-    serial_checks: Vec<String>,
     accel: Option<String>,
-    verbose: bool,
 }
 
 impl GateStep {
@@ -259,11 +123,6 @@ impl GateStep {
         let stream_rekey = matches.get_flag("stream-rekey");
         let three_vm_vde = matches.get_flag("three-vm-vde");
         let three_vm_vde_star = matches.get_flag("three-vm-vde-star");
-        let force_no_rio = matches.get_flag("force-no-rio");
-        let serial_checks = matches
-            .get_many::<String>("serial-check")
-            .map(|values| values.cloned().collect())
-            .unwrap_or_default();
         let accel = matches
             .try_get_one::<String>("accel")
             .ok()
@@ -271,7 +130,6 @@ impl GateStep {
             .cloned()
             .or_else(|| env::var("R9_ACCEL").ok())
             .filter(|value| !value.trim().is_empty());
-        let verbose = matches.get_flag("verbose");
         Self {
             arch,
             full,
@@ -281,17 +139,11 @@ impl GateStep {
             stream_rekey,
             three_vm_vde,
             three_vm_vde_star,
-            force_no_rio,
-            serial_checks,
             accel,
-            verbose,
         }
     }
 
     pub fn run(self) -> Result<()> {
-        for check in &self.serial_checks {
-            parse_serial_check(check)?;
-        }
         if self.vmnet {
             return self.run_mesh(
                 "vmnet",
@@ -343,200 +195,10 @@ impl GateStep {
         if self.full {
             return self.run_full();
         }
-        quick_venue(cfg!(target_os = "linux"), command_in_path("grub-mkrescue").is_some())
-            .map_err(|e| -> DynError { e.into() })?;
-        if self.arch != Arch::X86_64 {
-            return Err(
-                "GATE-VENUE arch — the quick gate is x86-64 only (D-14); the aarch64 apps \
-                 belong to the full tier (--full)"
-                    .into(),
-            );
-        }
-        let accel = resolve_accel(
-            self.accel.as_deref(),
-            env_value("R9_ACCEL").as_deref(),
-            kvm_writable(),
-        )?;
-        self.run_quick(&accel)
-    }
-
-    fn run_quick(self, accel: &str) -> Result<()> {
-        if command_in_path("expect").is_none() {
-            return Err(
-                "GATE-VENUE expect-missing — the drawterm driver is an expect script; run \
-                 inside the Linux devshell (`nix develop`)"
-                    .into(),
-            );
-        }
-        let drawterm_bin = drawterm_bin()?;
-        let run_id = run_id();
-        let gate_dir = target_gate_dir(&run_id);
-        fs::create_dir_all(&gate_dir)?;
-        let q35cpu = load_named_config(Arch::X86_64, "q35cpu");
-        let cpu = env_value("R9_CPU").unwrap_or_else(|| cpu_default(accel).to_string());
-        println!("gate: venue accel={accel} cpu={cpu} run={run_id}");
-
-        // 1. the tree identity (store path, or a digest for an override).
-        let tree = bootstrap::dir(Arch::X86_64)?;
-        let store_tree = tree.starts_with("/nix/store");
-        let tree_before = if store_tree { None } else { Some(tree_digest(&tree)?) };
-        println!(
-            "gate: tree {} ({})",
-            tree.display(),
-            if store_tree {
-                "store path — nix store verify after the run".to_string()
-            } else {
-                format!("override tree — digest {}", tree_before.clone().unwrap_or_default())
-            }
-        );
-
-        // 2. the cpu image through the checked engine (drift + provenance).
-        let assembled = assemble_named_image(Arch::X86_64, "cpu", self.verbose)?;
-        println!(
-            "gate: image cpu {} sha256 {} members {}",
-            assembled.paq.display(),
-            assembled.sha256,
-            assembled.members.len()
-        );
-
-        // 3. the kernel through BuildStep, the ISO through the q35 path.
-        BuildStep::for_gate(Arch::X86_64, "q35cpu", self.verbose).run()?;
-        let kernel_rel =
-            format!("target/{}/{}/x86_64", Arch::X86_64.target(), Profile::Debug.dir());
-        let iso_rel = build_x86_64_iso(&kernel_rel, "q35cpu", &q35cpu, self.verbose)?;
-        let iso = workspace().join(&iso_rel);
-        println!("gate: iso {} ", iso.display());
-
-        // Pass only the path of the mode-0600 file to the driver.
-        let creds_path = workspace().join("target/images/x86_64/cpu.creds");
-        let (user, password) = read_creds(&creds_path)?;
-        let pwfile = gate_dir.join("dt-password");
-        write_private(&pwfile, &password)?;
-        drop(password);
-
-        let netdev = netdev_args(&q35cpu, "slirp", None).join(" ");
-        if netdev.trim().is_empty() {
-            let _ = fs::remove_file(&pwfile);
-            return Err(
-                "GATE-VENUE netdev — config_q35cpu carries no slirp argv (the D-04 hostfwd \
-                 pair is the driver's dial contract)"
-                    .into(),
-            );
-        }
-
-        let legs: Vec<&str> =
-            if self.force_no_rio { vec!["force-no-rio"] } else { vec!["rio", "control-noG"] };
-        let mut leg_failure: Option<DynError> = None;
-        for leg in legs {
-            let log = gate_dir.join(format!("{leg}.log"));
-            println!("gate: leg {leg} (capture {})", log.display());
-            let (ok, marker) = self.run_driver(
-                leg,
-                accel,
-                &cpu,
-                &iso,
-                &log,
-                &user,
-                &pwfile,
-                &creds_path,
-                &drawterm_bin,
-                &netdev,
-                &run_id,
-            )?;
-            if !ok {
-                let marker = marker.unwrap_or_else(|| format!("GATE-FAIL {leg}-leg-failed"));
-                leg_failure = Some(format!("{marker} (leg {leg}; capture {})", log.display()).into());
-                break;
-            }
-        }
-        let _ = fs::remove_file(&pwfile);
-
-        // 5. the tree-unmodified proof (HARN-02), on pass AND fail.
-        let tree_failure: Option<String> = if store_tree {
-            store_verify(&tree).err().map(|e| e.to_string())
-        } else {
-            let after = tree_digest(&tree)?;
-            if Some(&after) == tree_before.as_ref() {
-                None
-            } else {
-                Some(format!(
-                    "GATE-FAIL harvey-tree-modified — override tree {} changed during the gate \
-                     (digest {} -> {after})",
-                    tree.display(),
-                    tree_before.clone().unwrap_or_default()
-                ))
-            }
-        };
-        if let Some(failure) = tree_failure {
-            return Err(failure.into());
-        }
-        if let Some(failure) = leg_failure {
-            return Err(failure);
-        }
-
-        println!("GATE PASS quick x86_64 run={run_id}");
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_driver(
-        &self,
-        leg: &str,
-        accel: &str,
-        cpu: &str,
-        iso: &Path,
-        log: &Path,
-        user: &str,
-        pwfile: &Path,
-        creds_path: &Path,
-        drawterm_bin: &Path,
-        netdev: &str,
-        run_id: &str,
-    ) -> Result<(bool, Option<String>)> {
-        let driver = workspace().join("gates/x86_64/drawterm-gate.expect");
-        if !driver.is_file() {
-            return Err(format!(
-                "GATE-VENUE driver-missing — {} is not in this checkout",
-                driver.display()
-            )
-            .into());
-        }
-        let mut command = Command::new("expect");
-        command
-            .arg(&driver)
-            .current_dir(workspace())
-            .env("R9_ISO", iso)
-            .env("R9_SMOKE_LOG", log)
-            .env("R9_NETDEV_ARGV", netdev)
-            .env("R9_DEMO_USER", user)
-            .env("R9_DEMO_PWFILE", pwfile)
-            .env("R9_CREDS_FILE", creds_path)
-            .env("DRAWTERM_BIN", drawterm_bin)
-            .env("R9_QEMU", Arch::X86_64.qemu_system())
-            .env("R9_MACHINE", "q35")
-            .env("R9_CPU", cpu)
-            .env("R9_ACCEL", accel)
-            .env("R9_RUN_TAG", format!("r9x64dtgate-{run_id}"))
-            .env("R9_DT_TAG", format!("r9x64dtgate-dt-{run_id}"))
-            .env("GATE_MODE", leg)
-            .env("GATE_DT_USER", "glenda")
-            .env("GATE_SERIAL_CHECKS", self.serial_checks.join("\n"));
-        if self.verbose {
-            println!("Executing {command:?}");
-        }
-        let output = command.output().map_err(|e| -> DynError {
-            format!(
-                "GATE-VENUE expect-spawn — {e}: the driver needs expect on PATH (the Linux \
-                 devshell carries it)"
-            )
-            .into()
-        })?;
-        print!("{}", String::from_utf8_lossy(&output.stdout));
-        eprint!("{}", String::from_utf8_lossy(&output.stderr));
-        if output.status.success() {
-            return Ok((true, None));
-        }
-        Ok((false, driver_marker(&output)))
+        Err("GATE-RETIRED quick — the drawterm gate (p9sk1 over `cpu -R`) is retired with the \
+             mesh-only rescope; run `--full`, a mesh gate (`--stream`, ...) or \
+             `nix run .#boot-r9-cpu-session-x64` (cpusrv over Noise)"
+            .into())
     }
 
     /// The stream link uses a point-to-point Unix socket; socket_vmnet requires macOS.
@@ -646,18 +308,6 @@ impl GateStep {
     }
 }
 
-fn env_value(var: &str) -> Option<String> {
-    env::var(var).ok().filter(|value| !value.trim().is_empty())
-}
-
-fn cpu_default(accel: &str) -> &'static str {
-    if accel == "kvm" { "host" } else { "qemu64" }
-}
-
-fn kvm_writable() -> bool {
-    fs::OpenOptions::new().write(true).open("/dev/kvm").is_ok()
-}
-
 fn command_in_path(name: &str) -> Option<PathBuf> {
     let paths = env::var_os("PATH")?;
     env::split_paths(&paths).map(|dir| dir.join(name)).find(|candidate| {
@@ -665,18 +315,6 @@ fn command_in_path(name: &str) -> Option<PathBuf> {
             && fs::metadata(candidate)
                 .map(|meta| meta.permissions().mode() & 0o111 != 0)
                 .unwrap_or(false)
-    })
-}
-
-fn drawterm_bin() -> Result<PathBuf> {
-    if let Some(value) = env_value("DRAWTERM_BIN") {
-        return Ok(PathBuf::from(value));
-    }
-    command_in_path("drawterm").ok_or_else(|| -> DynError {
-        "GATE-VENUE drawterm-missing — drawterm is not in PATH and DRAWTERM_BIN is unset; run \
-         inside the Linux devshell (`nix develop`, which carries drawterm) or pass \
-         DRAWTERM_BIN"
-            .into()
     })
 }
 
@@ -690,199 +328,15 @@ fn target_gate_dir(run_id: &str) -> PathBuf {
     workspace().join("target/gate").join(run_id)
 }
 
-fn read_creds(path: &Path) -> Result<(String, String)> {
-    let text = fs::read_to_string(path).map_err(|e| -> DynError {
-        format!(
-            "GATE-VENUE creds — {}: {e}: the image assembler writes this 0600 file \
-             (target/images/x86_64/cpu.creds); assemble image:cpu first",
-            path.display()
-        )
-        .into()
-    })?;
-    let field = |key: &str| {
-        text.lines()
-            .find_map(|line| line.strip_prefix(key))
-            .map(|value| value.trim_end_matches('\r').to_string())
-            .filter(|value| !value.is_empty())
-    };
-    let user = field("user=").ok_or_else(|| -> DynError {
-        format!("GATE-VENUE creds — {}: no non-empty user= line", path.display()).into()
-    })?;
-    let password = field("password=").ok_or_else(|| -> DynError {
-        format!("GATE-VENUE creds — {}: no non-empty password= line", path.display()).into()
-    })?;
-    Ok((user, password))
-}
-
-fn write_private(path: &Path, secret: &str) -> Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| -> DynError { format!("GATE-VENUE pwfile — {}: {e}", path.display()).into() })?;
-    file.write_all(secret.as_bytes())?;
-    file.sync_all()?;
-    Ok(())
-}
-
-fn driver_marker(output: &Output) -> Option<String> {
-    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-    text.push('\n');
-    text.push_str(&String::from_utf8_lossy(&output.stderr));
-    text.lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| line.starts_with("GATE-FAIL"))
-        .map(str::to_string)
-}
-
-fn store_verify(path: &Path) -> Result<()> {
-    let output = Command::new("nix")
-        .args(["store", "verify", "--no-trust"])
-        .arg(path)
-        .output()
-        .map_err(|e| -> DynError {
-            format!(
-                "GATE-VENUE nix-missing — `nix store verify` could not run ({e}); run inside \
-                 the Linux devshell (`nix develop`)"
-            )
-            .into()
-        })?;
-    if output.status.success() {
-        return Ok(());
-    }
-    Err(format!(
-        "GATE-FAIL harvey-tree-modified — `nix store verify --no-trust {}` failed: {}",
-        path.display(),
-        String::from_utf8_lossy(&output.stderr).trim()
-    )
-    .into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = env::temp_dir().join(format!("r9-gate-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn accel_prefers_the_flag_then_the_env_then_kvm() {
-        assert_eq!(resolve_accel(Some("tcg"), Some("kvm"), true).unwrap(), "tcg");
-        assert_eq!(resolve_accel(None, Some("tcg"), true).unwrap(), "tcg");
-        assert_eq!(resolve_accel(None, None, true).unwrap(), "kvm");
-        assert_eq!(resolve_accel(Some("kvm"), None, true).unwrap(), "kvm");
-    }
-
-    #[test]
-    fn accel_never_downgrades_kvm_to_tcg() {
-        let err = resolve_accel(None, None, false).unwrap_err().to_string();
-        assert!(err.contains("GATE-VENUE kvm-unavailable"), "{err}");
-        assert!(!err.contains("tcg —"), "a kvm venue error must not return tcg: {err}");
-        let err = resolve_accel(None, Some("kvm"), false).unwrap_err().to_string();
-        assert!(err.contains("GATE-VENUE kvm-unavailable"), "{err}");
-        // TCG is returned only when it was asked for.
-        assert_eq!(resolve_accel(Some("tcg"), None, false).unwrap(), "tcg");
-        let err = resolve_accel(Some("hvf"), None, true).unwrap_err().to_string();
-        assert!(err.contains("GATE-VENUE accel-unknown"), "{err}");
-    }
-
-    #[test]
-    fn quick_venue_refuses_the_mac_and_names_the_linux_devshell() {
-        let err = quick_venue(false, true).unwrap_err();
-        assert!(err.contains("GATE-VENUE"), "{err}");
-        assert!(err.contains("Linux devshell"), "{err}");
-
-        let err = quick_venue(true, false).unwrap_err();
-        assert!(err.contains("GATE-VENUE"), "{err}");
-        assert!(err.contains("grub-mkrescue"), "{err}");
-        assert!(err.contains("Linux devshell"), "{err}");
-
-        assert!(quick_venue(true, true).is_ok());
-    }
-
-    #[test]
-    fn parse_serial_check_splits_on_the_first_equals() {
-        let (cmd, marker) = parse_serial_check("/bin/ps=R9-RUST-AOUT-PROBE-OK").unwrap();
-        assert_eq!(cmd, "/bin/ps");
-        assert_eq!(marker, "R9-RUST-AOUT-PROBE-OK");
-        let (cmd, marker) = parse_serial_check("echo a=b").unwrap();
-        assert_eq!(cmd, "echo a");
-        assert_eq!(marker, "b");
-        assert!(parse_serial_check("no-equals").is_err());
-        assert!(parse_serial_check("=marker").is_err());
-        assert!(parse_serial_check("cmd=").is_err());
-    }
-
-    #[test]
-    fn tree_digest_is_stable_and_changes_with_file_bytes() {
-        let dir = scratch("digest");
-        fs::write(dir.join("a.txt"), "one").unwrap();
-        fs::create_dir_all(dir.join("sub")).unwrap();
-        fs::write(dir.join("sub/b.txt"), "two").unwrap();
-
-        let first = tree_digest(&dir).unwrap();
-        let second = tree_digest(&dir).unwrap();
-        assert_eq!(first, second, "the digest must be stable across runs");
-
-        fs::write(dir.join("a.txt"), "ONE").unwrap();
-        let changed = tree_digest(&dir).unwrap();
-        assert_ne!(first, changed, "a file byte change must change the digest");
-
-        fs::write(dir.join("sub/c.txt"), "three").unwrap();
-        let added = tree_digest(&dir).unwrap();
-        assert_ne!(changed, added, "an added file must change the digest");
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// Stop B2: the positive rio leg passed every stage but died in the
-    /// final teardown — the identity sweep's `pgrep -f` matched the
-    /// driver's own argv and environment (both carry the run tag), so it
-    /// SIGTERMed the expect process before `ALL STAGES PASS`.  The final
-    /// cleanup is now caught (a teardown warning cannot mask the green
-    /// verdict), the sweep excludes its own caller chain, and cleanup
-    /// guards every pid read.
-    #[test]
-    fn driver_final_teardown_cannot_mask_a_passing_leg() {
-        const DRIVER: &str = include_str!("../../gates/x86_64/drawterm-gate.expect");
-        let cleanup = DRIVER
-            .rfind("if {[catch {cleanup} cleanup_err]}")
-            .expect("the final cleanup is caught");
-        let pass = DRIVER
-            .rfind("ALL STAGES PASS")
-            .expect("the green verdict prints");
-        assert!(
-            cleanup < pass,
-            "the final caught cleanup must precede the last ALL STAGES PASS print (cleanup at \
-             {cleanup}, PASS at {pass})"
-        );
-        assert!(
-            DRIVER.contains("catch { sweep_identity }")
-                && DRIVER.contains("catch { redact_capture }"),
-            "cleanup must catch the identity sweep and the capture redaction"
-        );
-        assert!(
-            DRIVER.contains("if {[info exists qemu_pid] && $qemu_pid ne \"\"}"),
-            "cleanup must guard its pid reads with info exists"
-        );
-        assert!(
-            DRIVER.contains("case \"$excl\" in *\" $p \"*) continue ;;"),
-            "the identity sweep must exclude its own caller chain (expect + ancestors)"
-        );
-    }
+    use std::path::Path;
 
     #[test]
     fn full_tier_lists_are_complete() {
         let x86_64 = full_apps(Arch::X86_64);
         for app in [
-            "drawterm-gate-x64",
             "boot-r9-x64",
             "boot-r9-smoke-x64",
             "boot-r9-tier1-x64",
@@ -895,7 +349,8 @@ mod tests {
         ] {
             assert!(x86_64.contains(&app), "x86-64 full tier lacks {app}: {x86_64:?}");
         }
-        assert_eq!(x86_64.len(), 10);
+        assert_eq!(x86_64.len(), 9);
+        assert!(!x86_64.contains(&"drawterm-gate-x64"), "the drawterm gate is retired (mesh-only)");
 
         let aarch64 = full_apps(Arch::Aarch64);
         for app in [
@@ -1029,132 +484,6 @@ mod tests {
         assert!(
             !body.contains("FULL_APP_OUT_DIRS"),
             "step_full must not walk the whole app→dir map: its soak/stress rows are separate steps"
-        );
-    }
-
-    /// Expect cannot attach its failure handler to `spawn_id` until QEMU has spawned.
-    #[test]
-    fn driver_fast_fail_registers_after_the_qemu_spawn() {
-        const DRIVER: &str = include_str!("../../gates/x86_64/drawterm-gate.expect");
-        let spawn = DRIVER
-            .find("spawn $QEMU")
-            .expect("the qemu spawn line is present");
-        let register = DRIVER
-            .find("expect_before -i $qemu_sid")
-            .expect("the fast-fail block registers against the qemu spawn id");
-        assert!(
-            register > spawn,
-            "the expect_before registration must follow the qemu spawn (spawn at {spawn}, \
-             registration at {register})"
-        );
-        assert!(
-            !DRIVER.contains("expect_before -i $spawn_id"),
-            "the fast-fail block must not register against the bare spawn_id — it is undefined \
-             before the spawn and aborts the driver"
-        );
-    }
-
-    /// Set the default before spawning. Otherwise scheduler output can push the rc prompt
-    /// out of Expect's small match window under TCG.
-    #[test]
-    fn driver_sets_its_match_buffer_as_the_default() {
-        const DRIVER: &str = include_str!("../../gates/x86_64/drawterm-gate.expect");
-        let set = DRIVER
-            .find("match_max -d 1048576")
-            .expect("the driver sets its match buffer as the default");
-        let spawn = DRIVER.find("spawn $QEMU").expect("the qemu spawn line is present");
-        assert!(
-            set < spawn,
-            "the default must be set before the first spawn (set at {set}, spawn at {spawn})"
-        );
-        let bare = DRIVER
-            .lines()
-            .filter(|line| {
-                let trimmed = line.trim_start();
-                trimmed.starts_with("match_max") && !trimmed.contains(" -d ")
-            })
-            .count();
-        assert_eq!(bare, 0, "every match_max in the driver must set the default (-d)");
-    }
-
-    /// CI's quick gate uploads its captures when its job is red, and the
-    /// upload names the driver's logs and nothing else of the gate's run
-    /// directory: the password file stands there until the gate takes it
-    /// away, and a return before that leaves it (T-01-58).  The logs are
-    /// copied under a directory of their own once they carry the driver's
-    /// redaction record, and that directory alone is uploaded.  Static,
-    /// like the guard above: the committed workflow is what CI runs.
-    #[test]
-    fn the_quick_gate_uploads_its_captures_and_never_the_password_file() {
-        const WORKFLOW: &str = include_str!("../../.github/workflows/gates.yml");
-        const LOGS: &str =
-            "target/gate/*/rio.log target/gate/*/control-noG.log target/gate/*/force-no-rio.log";
-        let rest =
-            WORKFLOW.split("\n  quick-gate-tcg:\n").nth(1).expect("the job is in the workflow");
-        let job: Vec<&str> = rest.split("\n\n").next().expect("the job's block").lines().collect();
-        let code: Vec<&str> =
-            job.iter().copied().filter(|line| !line.trim_start().starts_with('#')).collect();
-        assert!(
-            code.contains(&"      actions: write"),
-            "the job grants the upload its one permission"
-        );
-        assert!(
-            !job.iter().any(|line| line.contains("dt-password")),
-            "nothing in the job names the password file"
-        );
-        // A step's block: the lines indented deeper than its own `- `, up to the next step's.
-        let step = |name: &str| -> Vec<&str> {
-            let at = code
-                .iter()
-                .position(|line| line.trim_start() == format!("- name: {name}"))
-                .unwrap_or_else(|| panic!("the step {name:?} is in the job"));
-            code[at + 1..]
-                .iter()
-                .take_while(|line| line.len() > line.trim_start().len() + 6)
-                .copied()
-                .collect()
-        };
-        let copy = step("The gate's captures (a red gate)");
-        let named = format!("for log in {LOGS}; do");
-        for line in [
-            "if: failure()",
-            "mkdir -p target/gate-captures",
-            named.as_str(),
-            "if grep -q 'redaction contract held' \"$log\"; then",
-        ] {
-            assert!(
-                copy.iter().any(|l| l.trim() == line),
-                "the copy step carries {line:?}: {copy:?}"
-            );
-        }
-        // The run directory is named once and by its three logs alone — never as a directory.
-        let run_dir: Vec<&str> = code
-            .iter()
-            .map(|line| line.trim())
-            .filter(|line| line.contains("target/gate/"))
-            .collect();
-        assert_eq!(
-            run_dir,
-            vec![named.as_str()],
-            "the run directory is named once, its three logs by name"
-        );
-        let upload = step("Upload the gate's captures");
-        assert!(
-            upload.iter().any(|l| l.trim() == "if: failure()"),
-            "the upload runs only when the job is red: {upload:?}"
-        );
-        let pinned = upload
-            .iter()
-            .find_map(|line| line.trim().strip_prefix("uses: actions/upload-artifact@"))
-            .expect("the upload is actions/upload-artifact");
-        let sha = pinned.split_whitespace().next().expect("a pin follows the action's name");
-        assert!(
-            sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()),
-            "the action is pinned by its full commit sha (T-01-80): {sha}"
-        );
-        assert!(
-            upload.iter().any(|l| l.trim() == "path: target/gate-captures/*.log"),
-            "the upload takes the copies' directory alone: {upload:?}"
         );
     }
 
