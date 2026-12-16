@@ -1,8 +1,8 @@
-//! Telnet's option negotiation and data escaping, and the `telnet` and
-//! `telnetd` stream pumps.
+//! Telnet's option negotiation and data escaping, and the `telnet`
+//! client stream pump (the server is `telnetd.rs`).
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 
 use crate::cli::Args;
 
@@ -211,64 +211,6 @@ pub fn cmd_telnet(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write,
     let _ = out.join();
     let _ = stdout.flush();
     0
-}
-
-/// `telnetd [-a addr] [-1]`: negotiate and echo each connection.
-pub fn cmd_telnetd(args: &[String], stderr: &mut dyn Write) -> i32 {
-    let a = match Args::parse(args, "a") {
-        Ok(a) => a,
-        Err(e) => {
-            let _ = writeln!(stderr, "telnetd: {e}");
-            return 2;
-        }
-    };
-    let addr = a.value('a').unwrap_or("0.0.0.0:23");
-    let listener = match TcpListener::bind(addr) {
-        Ok(l) => l,
-        Err(e) => {
-            let _ = writeln!(stderr, "telnetd: bind {addr}: {e}");
-            return 1;
-        }
-    };
-    let one = a.has('1');
-    for conn in listener.incoming() {
-        let Ok(mut stream) = conn else { continue };
-        let _ = stream.write_all(&server_hello());
-        serve_telnet(&mut stream);
-        if one {
-            return 0;
-        }
-    }
-    0
-}
-
-fn serve_telnet(stream: &mut TcpStream) {
-    let mut codec = Codec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        let Ok(n) = stream.read(&mut buf) else { return };
-        if n == 0 {
-            return;
-        }
-        for event in codec.feed(&buf[..n]) {
-            match event {
-                Event::Data(d) => {
-                    if stream.write_all(&Codec::encode(&d)).is_err() {
-                        return;
-                    }
-                }
-                Event::Command { verb, option } => {
-                    let reply = match verb {
-                        WILL | DO => command(if verb == WILL { DO } else { WILL }, option),
-                        WONT | DONT => command(if verb == WONT { DONT } else { WONT }, option),
-                        _ => continue,
-                    };
-                    let _ = stream.write_all(&reply);
-                }
-                _ => {}
-            }
-        }
-    }
 }
 
 #[cfg(test)]

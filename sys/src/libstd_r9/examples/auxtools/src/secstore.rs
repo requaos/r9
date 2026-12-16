@@ -240,6 +240,13 @@ pub enum Request {
 }
 
 impl Request {
+    /// The account the request names.
+    pub fn user(&self) -> &str {
+        match self {
+            Self::Put { user, .. } | Self::Get { user, .. } | Self::List { user } | Self::Remove { user, .. } => user,
+        }
+    }
+
     /// Encode the request.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -479,8 +486,10 @@ impl<S: Read + Write> Channel for StreamChannel<S> {
     }
 }
 
-/// Serve framed requests on a stream until it ends.
-pub fn serve_stream<S: Read + Write>(mut stream: S, server: &StoreServer) -> io::Result<()> {
+/// Serve framed requests on a stream until it ends, for a connection
+/// already authenticated as `authenticated`: a request naming any other
+/// account is refused (Harvey secstored serves only the PAK-proven user).
+pub fn serve_stream<S: Read + Write>(mut stream: S, server: &StoreServer, authenticated: &str) -> io::Result<()> {
     loop {
         let mut length = [0u8; 4];
         match stream.read_exact(&mut length) {
@@ -495,6 +504,9 @@ pub fn serve_stream<S: Read + Write>(mut stream: S, server: &StoreServer) -> io:
         let mut request = vec![0u8; length];
         stream.read_exact(&mut request)?;
         let response = match Request::from_bytes(&request) {
+            Ok(request) if authenticated.is_empty() || request.user() != authenticated => {
+                Response::Err(format!("permission denied: {} is not {authenticated:?}", request.user())).to_bytes()
+            }
             Ok(request) => server.handle(&request).to_bytes(),
             Err(error) => Response::Err(error.to_string()).to_bytes(),
         };
@@ -699,7 +711,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            serve_stream(stream, &server).unwrap();
+            serve_stream(stream, &server, "u").unwrap();
         });
         let stream = TcpStream::connect(address).unwrap();
         let mut client = SecStore::new(StreamChannel { stream }, "u");
@@ -708,5 +720,34 @@ mod tests {
         assert_eq!(&secret[..], b"over the wire");
         drop(client);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn a_stream_serves_only_its_authenticated_user() {
+        use std::net::{TcpListener, TcpStream};
+        let dir = TempDir::new("secstore-authz").unwrap();
+        let server = StoreServer::new(dir.path());
+        server.handle(&Request::Put { user: "b".into(), name: "n".into(), vault: b"bs secret".to_vec() });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for who in ["a", ""] {
+                let (stream, _) = listener.accept().unwrap();
+                serve_stream(stream, &server, who).unwrap();
+            }
+        });
+        for _ in 0..2 {
+            let mut channel = StreamChannel { stream: TcpStream::connect(address).unwrap() };
+            for request in [
+                Request::Get { user: "b".into(), name: "n".into() },
+                Request::Remove { user: "b".into(), name: "n".into() },
+                Request::List { user: "b".into() },
+            ] {
+                let reply = Response::from_bytes(&channel.call(&request.to_bytes()).unwrap()).unwrap();
+                assert!(matches!(reply, Response::Err(ref e) if e.starts_with("permission denied")), "{reply:?}");
+            }
+        }
+        let _ = handle.join();
+        assert!(dir.path().join("b").join("n").exists());
     }
 }
