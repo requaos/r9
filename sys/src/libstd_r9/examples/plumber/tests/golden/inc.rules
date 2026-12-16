@@ -1,0 +1,7 @@
+word='[a-z]+'
+plumb to included
+
+type is text
+data matches 'inc:('$word')'
+plumb to included
+plumb start echo included $1
