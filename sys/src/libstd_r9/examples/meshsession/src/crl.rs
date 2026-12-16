@@ -188,8 +188,13 @@ impl LiveCrl {
         h.update(&raw);
         let digest = h.finalize();
         let (min_seq, newest) = {
-            let st = self.state.read().map_err(|_| "CRL lock poisoned")?;
-            if st.stamp.is_some() && st.digest == digest {
+            let mut st = self.state.write().map_err(|_| "CRL lock poisoned")?;
+            if st.digest == digest
+                && let Some(stamp) = st.stamp.as_mut()
+            {
+                // The same verified bytes, rewritten: auth/crlsync confirmed
+                // them with the authority again, so the date moves on.
+                stamp.published_unix = stamp.published_unix.max(published_unix);
                 return Ok(false);
             }
             (st.stamp.map(|s| s.seq).unwrap_or(0), st.newest_epoch)

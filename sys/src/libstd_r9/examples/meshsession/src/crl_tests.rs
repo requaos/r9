@@ -181,6 +181,19 @@ fn a_stale_crl_refuses_a_new_session_and_a_refreshed_one_accepts() {
 }
 
 #[test]
+fn the_same_crl_rewritten_by_crlsync_is_dated_again() {
+    let fx = Fixture::new(1, 10, &[]);
+    let crl = fx.live();
+    assert_eq!(crl.fresh(), Ok(()));
+    fx.days_later(3);
+    assert!(crl.admit_new().is_err(), "three days without confirmation is stale");
+    // auth/crlsync rewrites the identical bytes after a verified fetch.
+    fx.publish(1, 10, &[]);
+    assert_eq!(crl.admit_new(), Ok(()));
+    assert_eq!(crl.stamp().map(|s| s.seq), Some(1));
+}
+
+#[test]
 fn a_serial_the_live_crl_revokes_gets_no_session() {
     let fx = Fixture::new(1, 10, &[9]);
     let (c, s, _, _) = run_with_crl(
