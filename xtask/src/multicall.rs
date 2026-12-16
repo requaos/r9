@@ -55,6 +55,8 @@ const SINGLE: &[&str] = &[
     "markerinit",
     "ramfs",
     "rc",
+    // sam's own argv[0] check makes `aux/samterm` the terminal half.
+    "sam",
     "smokeinit",
     "substrateinit",
     "wc",
