@@ -82,6 +82,8 @@ const TREMOVE: u8 = 122;
 const RREMOVE: u8 = 123;
 const TSTAT: u8 = 124;
 const RSTAT: u8 = 125;
+const TWSTAT: u8 = 126;
+const RWSTAT: u8 = 127;
 const TCOMPOUND: u8 = 130;
 const TSTREAM: u8 = 132;
 const RSTREAM: u8 = 133;
@@ -1939,6 +1941,22 @@ impl Mnt {
         Ok(())
     }
 
+    /// Twstat (donor mntwstat): `stat` is a whole stat(5) record, its own
+    /// size prefix included.  Unlike Tremove the fid stays live.
+    pub fn wstat(&self, fid: u32, stat: &[u8]) -> Result<()> {
+        if stat.len() > u16::MAX as usize || 13 + stat.len() > self.msize as usize {
+            return Err("devmnt: wstat record exceeds msize");
+        }
+        let tag = self.alloc_tag();
+        let mut body = Vec::new();
+        pw32(&mut body, fid);
+        pwstr(&mut body, stat);
+        let msg = tmsg(TWSTAT, tag, &body);
+        let reply = self.rpc(&msg, RWSTAT, tag)?;
+        RepCur::new(&reply[7..]).done()?;
+        Ok(())
+    }
+
     /// Tclunk (donor mntclunk): release the fid server-side.
     pub fn clunk(&self, fid: u32) -> Result<()> {
         let tag = self.alloc_tag();
@@ -2482,6 +2500,16 @@ pub fn remove(c: &Chan) -> Result<()> {
     };
     let newfid = mnt.clone_fid(**fid)?;
     mnt.remove(newfid)
+}
+
+/// The DEV_MNT wstat leg (namec::wstat_chan): Twstat on the chan's own
+/// fid, which wstat(5) leaves live for close_chan to Tclunk.
+pub fn wstat(c: &Chan, stat: &[u8]) -> Result<()> {
+    let Some(mnt) = &c.mnt else { return Err("devmnt: wstat of a non-mount chan") };
+    let Some(fid) = &c.mnt_fid else {
+        return Err("devmnt: wstat of an fid-less chan");
+    };
+    mnt.wstat(**fid, stat)
 }
 
 /// The DEV_MNT close dispatch (namec::close_chan): Tclunk, best-effort —

@@ -928,8 +928,8 @@ fn remove(p: &Path) -> io::Result<()> {
 
 /// A rename is `wstat(2)` with the new name in the record's name slot: the
 /// rest of the record as it was, and the size said again.  r9's kernel
-/// refuses `wstat` for every device today — the refusal is the answer, and
-/// the kind `Unsupported`.
+/// forwards `wstat` to mounted 9P servers; every other device refuses it,
+/// and that refusal is the answer, of kind `Unsupported`.
 pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
     let Some(last) = new.file_name() else {
         return Err(io::const_error!(
