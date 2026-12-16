@@ -2248,9 +2248,29 @@ pub fn apply_activation<S: AssetSource>(
     diagnostics
 }
 
+/// Harvey wind.c's `w->notefd`: the window shell's `<proc>/<pid>/notepg`, opened
+/// when the shell starts so the note group stays reachable after the shell exits.
+/// A kernel without notepg leaves it unopened and hangup does nothing.
+pub struct NoteGroup(Option<File>);
+
+impl NoteGroup {
+    pub fn open(proc_root: &std::path::Path, pid: u32) -> Self {
+        let path = proc_root.join(pid.to_string()).join("notepg");
+        Self(OpenOptions::new().write(true).open(path).ok())
+    }
+
+    /// Post `hangup` to the group once, as wind.c's `Deleted` arm does.
+    pub fn hangup(&mut self) {
+        if let Some(mut fd) = self.0.take() {
+            let _ = Write::write_all(&mut fd, b"hangup");
+        }
+    }
+}
+
 struct LiveWindow {
     stdin: Option<ChildStdin>,
     pid: u32,
+    notepg: NoteGroup,
     exited: Arc<AtomicBool>,
     output: OutputPipe,
     shared: Arc<WinDevShared>,
@@ -2262,6 +2282,7 @@ impl LiveWindow {
     /// Harvey's `wclosewin`: the window is deleted for clients that outlive it and
     /// rio's descriptors for it close now; `kill` also ends a shell still running.
     fn teardown(mut self, display: &Display<FsDrawTransport>, devs: &WinDevRegistry, kill: bool) {
+        self.notepg.hangup();
         devs.delete(self.shared.win_id());
         self.stdin = None;
         self.output.hangup();
@@ -2808,6 +2829,7 @@ impl Native {
         let live = LiveWindow {
             stdin,
             pid: child.id(),
+            notepg: NoteGroup::open(std::path::Path::new("/proc"), child.id()),
             exited: Arc::clone(&exited),
             output,
             shared,

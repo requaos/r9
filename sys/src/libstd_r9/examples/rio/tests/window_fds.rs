@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use r9_9p::{Msg, NOFID, VERSION, read_message, write_message};
 use r9_draw::geom::Rectangle;
-use rio::desktop::{OutputPipe, SharedFile};
+use rio::desktop::{NoteGroup, OutputPipe, SharedFile};
 use rio::windev::{EDELETED, WinDevRegistry, WinDevShared, serve_windows};
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -278,4 +278,41 @@ fn one_descriptor_serves_reads_and_writes() {
     writer.flush().unwrap();
     assert_eq!(reader.read(&mut [0; 4]).unwrap(), 0);
     assert_eq!(Arc::strong_count(&file), 3);
+}
+
+/// A fake `/proc`: `<root>/<pid>/notepg` as a plain file that records what rio writes.
+fn fake_proc(tag: &str, pid: u32, with_notepg: bool) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!("rio-notepg-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(pid.to_string())).unwrap();
+    if with_notepg {
+        File::create(root.join(pid.to_string()).join("notepg")).unwrap();
+    }
+    root
+}
+
+#[test]
+fn window_close_posts_hangup_to_the_shell_note_group_once() {
+    let _turn = serial();
+    let root = fake_proc("posted", 42, true);
+    let baseline = open_fds();
+    let mut group = NoteGroup::open(&root, 42);
+    assert_eq!(open_fds(), baseline + 1, "notepg is held open from the shell's start");
+    group.hangup();
+    group.hangup();
+    assert_eq!(open_fds(), baseline, "the close releases it");
+    assert_eq!(std::fs::read(root.join("42/notepg")).unwrap(), b"hangup");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_kernel_without_notepg_leaves_window_close_as_before() {
+    let _turn = serial();
+    let root = fake_proc("absent", 42, false);
+    let baseline = open_fds();
+    let mut group = NoteGroup::open(&root, 42);
+    group.hangup();
+    assert_eq!(open_fds(), baseline);
+    assert!(!root.join("42/notepg").exists(), "nothing is created");
+    std::fs::remove_dir_all(root).unwrap();
 }
