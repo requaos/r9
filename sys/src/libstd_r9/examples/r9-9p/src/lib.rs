@@ -17,6 +17,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod client;
 mod fcall;
 mod frame;
 mod serve;
