@@ -372,26 +372,18 @@ fn le(b: &[u8], at: usize) -> i32 {
     i32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
 
-/// The clip devdraw ends up with for each image: `'b'` read as port/src/devdraw.rs
-/// `parse_alloc` does (r9-draw's 51-byte form: clipr is 16 bytes at 35, so its
-/// max.y aliases the colour at 47), then any `'c'` replacing it.
+/// The clip devdraw ends up with for each image: canonical draw(3) `'b'`
+/// (R at 15, clipR at 31, colour at 47), clipR intersected with R as for a non-replicated image.
 fn devdraw_clips(mut b: &[u8]) -> Vec<(u32, Rectangle)> {
     let mut out: Vec<(u32, Rectangle)> = Vec::new();
     let rect = |b: &[u8], at: usize| Rectangle::from_coords(le(b, at), le(b, at + 4), le(b, at + 8), le(b, at + 12));
     while let Some(&op) = b.first() {
         let len = match op {
             b'b' => {
-                let r = rect(b, 19).intersect(rect(b, 35)).unwrap_or_default();
+                assert_eq!(b[14], 0, "frame images are not replicated");
+                let r = rect(b, 15).intersect(rect(b, 31)).unwrap_or_default();
                 out.push((le(b, 1) as u32, r));
                 51
-            }
-            b'c' => {
-                let id = le(b, 1) as u32;
-                let r = rect(b, 6);
-                for e in out.iter_mut().filter(|e| e.0 == id) {
-                    e.1 = r;
-                }
-                22
             }
             b'v' => 1,
             other => panic!("unexpected opcode {other}"),
@@ -406,8 +398,8 @@ fn frame_images_accept_draws_over_the_whole_screen() {
     let screen = Rectangle::from_coords(0, 0, 1024, 768);
     let wire = Wire::default();
     let mut d = Display::new(wire.clone(), screen, RGBA32);
-    let _retained = rio::desktop::alloc_clipped_image(&mut d, screen, r9_draw::Color::BLACK).unwrap();
-    let _layer = rio::desktop::alloc_clipped_image(&mut d, screen, r9_draw::Color::TRANSPARENT).unwrap();
+    let _retained = d.alloc_image(screen, RGBA32, false, r9_draw::Color::BLACK).unwrap();
+    let _layer = d.alloc_image(screen, RGBA32, false, r9_draw::Color::TRANSPARENT).unwrap();
     d.flush().unwrap();
     let clips = devdraw_clips(&wire.0.borrow());
     assert_eq!(clips.len(), 2);

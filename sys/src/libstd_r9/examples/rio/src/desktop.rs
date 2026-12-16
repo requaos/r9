@@ -2595,7 +2595,7 @@ impl Native {
             let Some(win) = desktop.wm.window(id) else { continue };
             let Some(publish) = WindowGeometry::new(win.rect, win.border_width(), false).publish() else { continue };
             if publish != live.published_rect
-                && let Ok(new_img) = alloc_clipped_image(&mut self.display, publish, Color::WHITE)
+                && let Ok(new_img) = self.display.alloc_image(publish, RGBA32, false, Color::WHITE)
                 && self.display.publish_named(&new_img, &live.shared.winname()).is_ok()
             {
                 live.draw_img = Some(new_img);
@@ -2676,7 +2676,7 @@ impl Native {
         let inner = geometry.publish().unwrap_or_else(|| geometry.content());
         let winname = format!("win.{win_id}");
         let display = &mut self.display;
-        let draw_img = alloc_clipped_image(display, inner, Color::WHITE).ok().and_then(|img| {
+        let draw_img = display.alloc_image(inner, RGBA32, false, Color::WHITE).ok().and_then(|img| {
             if display.publish_named(&img, &winname).is_ok() { Some(img) } else { None }
         });
         let shared = Arc::new(WinDevShared::new(
@@ -2771,31 +2771,19 @@ struct DeviceSurface {
     masks: BTreeMap<u8, r9_draw::Image>,
 }
 
-/// An RGBA32 server image that draws may target. devdraw reads r9-draw's `'b'`
-/// clipr max.y from the colour word (BLACK clips draws at y=255), so the clip is set explicitly.
-pub fn alloc_clipped_image<T: DrawTransport + 'static>(
-    display: &mut Display<T>,
-    rect: Rectangle,
-    color: Color,
-) -> io::Result<r9_draw::Image> {
-    let mut img = display.alloc_image(rect, RGBA32, false, color)?;
-    img.set_clip(false, rect)?;
-    Ok(img)
-}
-
 impl DeviceSurface {
     fn new(display: &mut Display<FsDrawTransport>, screen: Rectangle) -> io::Result<Self> {
         Ok(Self {
-            retained: alloc_clipped_image(display, screen, Color::BLACK)?,
-            layer: alloc_clipped_image(display, screen, Color::TRANSPARENT)?,
+            retained: display.alloc_image(screen, RGBA32, false, Color::BLACK)?,
+            layer: display.alloc_image(screen, RGBA32, false, Color::TRANSPARENT)?,
             cursor: None,
             masks: BTreeMap::new(),
         })
     }
 
     fn resize(&mut self, display: &mut Display<FsDrawTransport>, screen: Rectangle) -> io::Result<()> {
-        self.retained = alloc_clipped_image(display, screen, Color::BLACK)?;
-        self.layer = alloc_clipped_image(display, screen, Color::TRANSPARENT)?;
+        self.retained = display.alloc_image(screen, RGBA32, false, Color::BLACK)?;
+        self.layer = display.alloc_image(screen, RGBA32, false, Color::TRANSPARENT)?;
         Ok(())
     }
 }
