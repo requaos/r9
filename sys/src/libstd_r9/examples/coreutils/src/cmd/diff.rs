@@ -3,7 +3,10 @@
 //! Normal `ed`-style output: `a` to append, `d` to delete and `c` to
 //! change, with the affected lines flagged `<` and `>`.  `-b` ignores
 //! trailing blanks, `-w` all blanks, `-i` case, `-r` descends into
-//! subdirectories and `-m` always names the files compared.
+//! subdirectories and `-m` always names the files compared.  As
+//! Harvey's `diffio.c`, `-e` writes an ed script (last change first),
+//! `-f` a script in forward order, `-n` names each change's file and
+//! lines, `-c` shows three lines of context and `-a` the whole file.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,6 +21,8 @@ struct Options {
     recursive: bool,
     name_always: bool,
     text: bool,
+    /// `e`, `f`, `n`, `c` or `a`: main.c's `mode`.
+    mode: Option<char>,
 }
 
 struct Differ<'a> {
@@ -88,8 +93,9 @@ fn parse(args: &[String], err: &mut dyn Write) -> Result<(Options, Vec<String>),
                     'i' => options.fold = true,
                     'r' => options.recursive = true,
                     'm' => options.name_always = true,
-                    'a' => options.text = true,
-                    'e' | 'f' | 'n' | 'c' | 'h' => {}
+                    'a' => options.mode = Some('a'),
+                    'e' | 'f' | 'n' | 'c' => options.mode = Some(letter),
+                    'h' => {}
                     other => {
                         let _ = writeln!(err, "diff: unknown option -{other}");
                         return Err(2);
@@ -137,14 +143,26 @@ impl Differ<'_> {
                 writeln!(self.out, "Binary files {} and {} differ", from.display(), to.display());
             return Ok(true);
         }
-        if name {
-            let _ = writeln!(self.out, "diff {} {}", from.display(), to.display());
-        }
         let left_lines = text::lines(&left);
         let right_lines = text::lines(&right);
-        let hunks = hunks(&left_lines, &right_lines, self.options);
-        for hunk in &hunks {
-            self.print_hunk(hunk, &left_lines, &right_lines);
+        let mut hunks = hunks(&left_lines, &right_lines, self.options);
+        if name && !hunks.is_empty() {
+            let mode = self.options.mode.map(|mode| format!("-{mode} ")).unwrap_or_default();
+            let _ = writeln!(self.out, "diff {mode}{} {}", from.display(), to.display());
+        }
+        if self.options.mode == Some('e') {
+            hunks.reverse();
+        }
+        let files = Files {
+            names: [from.display().to_string(), to.display().to_string()],
+            lines: [&left_lines, &right_lines],
+        };
+        if matches!(self.options.mode, Some('c' | 'a')) {
+            self.context(&hunks, &files);
+        } else {
+            for hunk in &hunks {
+                self.print_hunk(hunk, &files);
+            }
         }
         Ok(!hunks.is_empty())
     }
@@ -189,37 +207,107 @@ impl Differ<'_> {
         Ok(differs)
     }
 
-    fn print_hunk(&mut self, hunk: &Hunk, left: &[Vec<u8>], right: &[Vec<u8>]) {
-        let a_start = hunk.a_start;
-        let a_end = hunk.a_end;
-        let b_start = hunk.b_start;
-        let b_end = hunk.b_end;
-        if a_start == a_end {
-            let _ = writeln!(self.out, "{}a{}", a_start, range(b_start + 1, b_end));
-            for line in &right[b_start..b_end] {
-                let _ = writeln!(self.out, "> {}", String::from_utf8_lossy(line));
-            }
-        } else if b_start == b_end {
-            let _ = writeln!(self.out, "{}d{}", range(a_start + 1, a_end), b_start);
-            for line in &left[a_start..a_end] {
-                let _ = writeln!(self.out, "< {}", String::from_utf8_lossy(line));
-            }
+    /// diffio.c's `change`, for a hunk in the half-open lines it holds.
+    fn print_hunk(&mut self, hunk: &Hunk, files: &Files) {
+        let (a, b, c, d) = hunk.inclusive();
+        let verb = if a > b {
+            'a'
+        } else if c > d {
+            'd'
         } else {
-            let _ =
-                writeln!(self.out, "{}c{}", range(a_start + 1, a_end), range(b_start + 1, b_end));
-            for line in &left[a_start..a_end] {
-                let _ = writeln!(self.out, "< {}", String::from_utf8_lossy(line));
+            'c'
+        };
+        let header = match self.options.mode {
+            Some('e') => format!("{}{verb}", c_range(a, b, ",")),
+            Some('f') => format!("{verb}{}", c_range(a, b, " ")),
+            Some('n') => format!(
+                "{}:{} {verb} {}:{}",
+                files.names[0],
+                c_range(a, b, ","),
+                files.names[1],
+                c_range(c, d, ",")
+            ),
+            _ => format!("{}{verb}{}", c_range(a, b, ","), c_range(c, d, ",")),
+        };
+        let _ = writeln!(self.out, "{header}");
+        let classic = matches!(self.options.mode, None | Some('n'));
+        if classic {
+            self.fetch(files.lines[0], a, b, "< ");
+            if a <= b && c <= d {
+                let _ = writeln!(self.out, "---");
             }
-            let _ = writeln!(self.out, "---");
-            for line in &right[b_start..b_end] {
-                let _ = writeln!(self.out, "> {}", String::from_utf8_lossy(line));
+        }
+        self.fetch(files.lines[1], c, d, if classic { "> " } else { "" });
+        if !classic && c <= d {
+            let _ = writeln!(self.out, ".");
+        }
+    }
+
+    /// Lines `a..=b` (1-based) of `lines`, each after `prefix`.
+    fn fetch(&mut self, lines: &[Vec<u8>], a: usize, b: usize, prefix: &str) {
+        let a = a.max(1);
+        for line in lines.iter().take(b).skip(a - 1) {
+            let _ = writeln!(self.out, "{prefix}{}", String::from_utf8_lossy(line));
+        }
+    }
+
+    /// diffio.c's `flushchanges`: changes within six lines share a hunk of
+    /// three lines' context (`-c`), or the whole file is one (`-a`).
+    fn context(&mut self, hunks: &[Hunk], files: &Files) {
+        const LINES: usize = 3;
+        let changes: Vec<(usize, usize, usize, usize)> =
+            hunks.iter().map(Hunk::inclusive).collect();
+        let (left_len, right_len) = (files.lines[0].len(), files.lines[1].len());
+        let mut i = 0;
+        while i < changes.len() {
+            let mut j = i;
+            while j + 1 < changes.len() && changes[j].1 + 1 + 2 * LINES > changes[j + 1].0 {
+                j += 1;
             }
+            let mut j = j + 1;
+            let (mut a, mut b, mut c, mut d) = (
+                changes[i].0.saturating_sub(LINES).max(1),
+                (changes[j - 1].1 + LINES).min(left_len),
+                changes[i].2.saturating_sub(LINES).max(1),
+                (changes[j - 1].3 + LINES).min(right_len),
+            );
+            if self.options.mode == Some('a') {
+                (a, b, c, d) = (1, left_len, 1, right_len);
+                j = changes.len();
+            }
+            let _ = writeln!(
+                self.out,
+                "{}:{} - {}:{}",
+                files.names[0],
+                c_range(a, b, ","),
+                files.names[1],
+                c_range(c, d, ",")
+            );
+            let mut at = a;
+            while i < j {
+                let (ca, cb, cc, cd) = changes[i];
+                if ca > at {
+                    self.fetch(files.lines[0], at, ca - 1, "  ");
+                }
+                self.fetch(files.lines[0], ca, cb, "- ");
+                self.fetch(files.lines[1], cc, cd, "+ ");
+                at = cb + 1;
+                i += 1;
+            }
+            self.fetch(files.lines[0], at, b, "  ");
         }
     }
 }
 
-fn range(start: usize, end: usize) -> String {
-    if start == end { start.to_string() } else { format!("{start},{end}") }
+struct Files<'a> {
+    names: [String; 2],
+    lines: [&'a [Vec<u8>]; 2],
+}
+
+/// diffio.c's `range`: the smaller of `a` and `b`, then `sep` and `b`
+/// when `a < b`.
+fn c_range(a: usize, b: usize, separator: &str) -> String {
+    if a < b { format!("{a}{separator}{b}") } else { b.min(a).to_string() }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,6 +316,14 @@ struct Hunk {
     a_end: usize,
     b_start: usize,
     b_end: usize,
+}
+
+impl Hunk {
+    /// The hunk as `change(a, b, c, d)` takes it: 1-based, inclusive,
+    /// `a > b` for an append and `c > d` for a delete.
+    fn inclusive(&self) -> (usize, usize, usize, usize) {
+        (self.a_start + 1, self.a_end, self.b_start + 1, self.b_end)
+    }
 }
 
 fn same(left: &[u8], right: &[u8], options: Options) -> bool {
@@ -361,6 +457,48 @@ mod tests {
             run_files(&[dir.join("a").to_str().unwrap(), dir.join("ins").to_str().unwrap()]);
         assert_eq!(code, 1);
         assert_eq!(out, "2a3\n> new\n");
+        text::remove_scratch(&dir);
+    }
+
+    #[test]
+    fn e_is_an_ed_script_last_change_first_that_ed_applies() {
+        let dir = text::scratch("diff-e");
+        let old = "one\ntwo\nthree\nfour\nfive\n";
+        let new = "zero\none\nTWO\nthree\nfive\nsix\n";
+        std::fs::write(dir.join("a"), old).unwrap();
+        std::fs::write(dir.join("b"), new).unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
+        let (code, script) = run_files(&["-e", a, b]);
+        assert_eq!(code, 1);
+        assert_eq!(script, "5a\nsix\n.\n4d\n2c\nTWO\n.\n0a\nzero\n.\n");
+        let mut editor = crate::cmd::ed::Editor::new();
+        let mut out = Vec::new();
+        editor.script(&format!("e {a}\n{script}w\n"), &mut out);
+        assert_eq!(std::fs::read_to_string(dir.join("a")).unwrap(), new);
+        std::fs::write(dir.join("a"), old).unwrap();
+        let (_, forward) = run_files(&["-f", a, b]);
+        assert_eq!(forward, "a0\nzero\n.\nc2\nTWO\n.\nd4\na5\nsix\n.\n");
+        let (_, named) = run_files(&["-n", a, b]);
+        assert!(named.starts_with(&format!("{a}:0 a {b}:1\n> zero\n{a}:2 c {b}:3\n")), "{named}");
+        let (_, header) = run_files(&["-me", a, b]);
+        assert!(header.starts_with(&format!("diff -e {a} {b}\n5a\n")), "{header}");
+        text::remove_scratch(&dir);
+    }
+
+    #[test]
+    fn c_shows_three_lines_of_context_and_a_the_whole_file() {
+        let dir = text::scratch("diff-c");
+        let old: String = (1..=12).map(|n| format!("{n}\n")).collect();
+        let new = old.replace("6\n", "six\n");
+        std::fs::write(dir.join("a"), &old).unwrap();
+        std::fs::write(dir.join("b"), &new).unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
+        let (_, out) = run_files(&["-c", a, b]);
+        assert_eq!(out, format!("{a}:3,9 - {b}:3,9\n  3\n  4\n  5\n- 6\n+ six\n  7\n  8\n  9\n"));
+        let (_, out) = run_files(&["-a", a, b]);
+        assert!(out.starts_with(&format!("{a}:1,12 - {b}:1,12\n  1\n")), "{out}");
         text::remove_scratch(&dir);
     }
 
