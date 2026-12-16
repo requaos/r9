@@ -36,6 +36,7 @@ pub const USER_CORES: &[&str] = &[
     MOUNT,
     RC,
     "r9-9p",
+    "exportfs",
     "factotum",
     "domctl",
     "beacon",
@@ -57,6 +58,7 @@ pub const TRACK_M_CORES: &[&str] =
 pub const USER_SHELLS: &[&str] = &[
     "rhello",
     "wc",
+    "exportfs",
     "domctl",
     "beacon",
     "discover",
@@ -391,6 +393,7 @@ mod tests {
                 MOUNT,
                 RC,
                 "r9-9p",
+                "exportfs",
                 "factotum",
                 "domctl",
                 "beacon",
@@ -406,6 +409,7 @@ mod tests {
             &[
                 "rhello",
                 "wc",
+                "exportfs",
                 "domctl",
                 "beacon",
                 "discover",
