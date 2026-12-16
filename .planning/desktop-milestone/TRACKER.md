@@ -129,8 +129,8 @@ Branch `feat/declarative-desktop` (NOT pushed; no push approved). Integrated: al
 Active agents and their worktree branches (merge each after reviewing diff + tests; port/src diffs → owner review BEFORE merge):
 - H15→H14 harness acme fix + live guest r9-rebuild — branch worktree-agent-a163e06387cb20467 (QEMU user; serialize others)
 - H1 batches B/C/D — read-only, write H1-findings-{B,C,D}.md in main checkout (A done)
-- H2 acme text rendering — worktree-agent-ab8152c3c9a7e50bc
-- H3+H5+H9 draw d/D + chan codes + byte order + fbcons — worktree-agent-a4fc... NO: see agent list; kernel commits need owner review
+- H2 acme text rendering — worktree-agent-a273e6d1dc4002e8c
+- H3+H5+H9 draw d/D + chan codes + byte order + fbcons — worktree-agent-ab8152c3c9a7e50bc (kernel commits need owner review)
 - H10 debug serial flood — worktree-agent-a4fc3504be530dfb7 (port/src part needs owner review)
 - H12 mntgen detach fix — (new worktree agent, branch worktree-agent-a01072de4db029b37)
 - H18 MAX_FDS 32→100 — worktree-agent-a97d85955ad323293 (arch-only; then arm64 quick pass)
