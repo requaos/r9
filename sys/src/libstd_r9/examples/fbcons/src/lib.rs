@@ -1,129 +1,154 @@
-//! Credential parsing and comparison for the graphical login console.
+//! The graphical login console's decisions (login step 5).
+//!
+//! fbcons never sees a key.  It hands the typed name and passphrase to the
+//! boot factotum (`factotum::login::terminal_login`), which unlocks
+//! `/usr/<name>/lib/mesh.vault` and checks the certificate, the user flag
+//! and the directory entry.  On success `#c/hostowner` becomes the user
+//! before termrc goes on to start rio (owner Q3).
 
 #![forbid(unsafe_code)]
 
-use std::fs;
-use std::io;
-use std::path::Path;
+use std::fs::OpenOptions;
+use std::io::Write;
 
-pub const CREDENTIAL_PATH: &str = "/adm/desktop.auth";
+use factotum::login::{
+    FactotumIo, LOGIN_KEYS, STALE_CRL_WARNING, TerminalHost, load_public_keys, terminal_login,
+};
 
-#[derive(Clone, Eq, PartialEq)]
-pub struct Credential {
-    user: String,
-    password: String,
+/// The prompts the screen shows (the evidence harness keys on their widths).
+pub const USER_PROMPT: &str = "user: ";
+/// See [`USER_PROMPT`].
+pub const PASSPHRASE_PROMPT: &str = "passphrase: ";
+
+/// What one attempt left on the screen.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Attempt {
+    /// The session may start.
+    pub accepted: bool,
+    /// The status line.
+    pub status: String,
 }
 
-impl Credential {
-    pub fn user(&self) -> &str {
-        &self.user
-    }
-
-    /// Compare both fields without a user-match short circuit. The byte
-    /// comparison does not stop at the first mismatch.
-    pub fn matches(&self, user: &str, password: &str) -> bool {
-        let user_matches = constant_time_eq(self.user.as_bytes(), user.as_bytes());
-        let password_matches = constant_time_eq(self.password.as_bytes(), password.as_bytes());
-        user_matches & password_matches
-    }
-}
-
-pub fn load(path: impl AsRef<Path>) -> io::Result<Credential> {
-    let text = fs::read_to_string(path)?;
-    parse(&text).map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))
-}
-
-pub fn parse(text: &str) -> Result<Credential, String> {
-    let mut credential = None;
-    for (index, line) in text.lines().enumerate() {
-        if line.trim().is_empty() || line.trim_start().starts_with('#') {
-            continue;
+/// One login attempt.
+pub fn attempt(
+    io: &mut impl FactotumIo,
+    host: &mut impl TerminalHost,
+    user: &str,
+    passphrase: &str,
+) -> Attempt {
+    match terminal_login(io, host, user, passphrase) {
+        Ok(ok) if ok.crl_stale => {
+            Attempt { accepted: true, status: format!("login accepted; {STALE_CRL_WARNING}") }
         }
-        if credential.is_some() {
-            return Err("desktop.auth: exactly one credential record is required".into());
-        }
-        if line.len() > 4096 || line.trim() != line || line.chars().any(char::is_control) {
-            return Err(format!("desktop.auth: malformed record on line {}", index + 1));
-        }
-        let Some((user, password)) = line.split_once(':') else {
-            return Err(format!("desktop.auth: line {} is not user:password", index + 1));
-        };
-        if user.is_empty() || password.is_empty() || password.contains(':') {
-            return Err(format!("desktop.auth: malformed record on line {}", index + 1));
-        }
-        credential = Some(Credential { user: user.into(), password: password.into() });
+        Ok(_) => Attempt { accepted: true, status: "login accepted".to_string() },
+        Err(e) => Attempt { accepted: false, status: format!("{e}; try again") },
     }
-    credential.ok_or_else(|| "desktop.auth: no credential record".into())
 }
 
-/// Constant-time with respect to byte contents and matching lengths. As is
-/// conventional, the iteration count reveals only the longer input length.
-pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    constant_time_eq_with(left, right, || {})
+/// Load the machine's public login keys into the boot factotum.
+pub fn load_login_keys(io: &mut impl FactotumIo) -> Result<usize, String> {
+    let text = std::fs::read_to_string(LOGIN_KEYS).map_err(|e| format!("{LOGIN_KEYS}: {e}"))?;
+    load_public_keys(io, &text)
 }
 
-fn constant_time_eq_with(left: &[u8], right: &[u8], mut visit: impl FnMut()) -> bool {
-    let mut difference = left.len() ^ right.len();
-    for index in 0..left.len().max(right.len()) {
-        visit();
-        let a = left.get(index).copied().unwrap_or(0);
-        let b = right.get(index).copied().unwrap_or(0);
-        difference |= usize::from(a ^ b);
+/// `#c/hostowner`, written once the login checks pass.
+pub struct ConsHost;
+
+impl TerminalHost for ConsHost {
+    fn write_hostowner(&mut self, user: &str) -> Result<(), String> {
+        OpenOptions::new()
+            .write(true)
+            .open("#c/hostowner")
+            .and_then(|mut f| f.write_all(user.as_bytes()))
+            .map_err(|e| e.to_string())
     }
-    difference == 0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn parses_one_record_and_ignores_comments() {
-        let credential = parse("# first boot\n\nglenda:glenda\n").unwrap();
-        assert_eq!(credential.user(), "glenda");
-        assert!(credential.matches("glenda", "glenda"));
-        assert!(!credential.matches("glenda", "wrong"));
-        assert!(!credential.matches("other", "glenda"));
-        assert!(!credential.matches("other", "wrong"));
+    /// A factotum that answers ctl with a scripted unlock result.
+    struct Scripted {
+        unlock: Result<(), String>,
+        listing: String,
+        lines: Vec<String>,
+    }
+
+    impl FactotumIo for Scripted {
+        fn ctl_write(&mut self, line: &str) -> Result<(), String> {
+            self.lines.push(line.to_string());
+            if line.starts_with("unlock ") { self.unlock.clone() } else { Ok(()) }
+        }
+        fn ctl_read(&mut self) -> Result<String, String> {
+            Ok(self.listing.clone())
+        }
+        fn rpc_open(&mut self) -> Result<usize, String> {
+            Err("unused".into())
+        }
+        fn rpc(&mut self, _: usize, _: &[u8]) -> Result<Vec<u8>, String> {
+            Err("unused".into())
+        }
+    }
+
+    #[derive(Default)]
+    struct Host(Option<String>);
+
+    impl TerminalHost for Host {
+        fn write_hostowner(&mut self, user: &str) -> Result<(), String> {
+            self.0 = Some(user.to_string());
+            Ok(())
+        }
+    }
+
+    fn io(unlock: Result<(), &str>, listing: &str) -> Scripted {
+        Scripted {
+            unlock: unlock.map_err(str::to_string),
+            listing: listing.to_string(),
+            lines: Vec::new(),
+        }
     }
 
     #[test]
-    fn malformed_and_ambiguous_files_are_closed_failures() {
-        for text in [
-            "",
-            "# only a comment\n",
-            "glenda\n",
-            ":password\n",
-            "glenda:\n",
-            "glenda:two:fields\n",
-            " glenda:glenda\n",
-            "glenda:glenda \n",
-            "one:one\ntwo:two\n",
+    fn accepted_login_sets_the_hostowner_and_never_echoes_the_passphrase() {
+        let mut f = io(Ok(()), "key proto=mesh_id dom=r9 user=alice cert=00 !priv?\n");
+        let mut host = Host::default();
+        let a = attempt(&mut f, &mut host, "alice", "pass phrase");
+        assert_eq!(a, Attempt { accepted: true, status: "login accepted".into() });
+        assert_eq!(host.0.as_deref(), Some("alice"));
+        assert_eq!(
+            f.lines,
+            ["unlock vault=/usr/alice/lib/mesh.vault user=alice !passphrase='pass phrase'"]
+        );
+    }
+
+    #[test]
+    fn refusals_read_like_harvey_and_leave_the_hostowner_alone() {
+        for (err, want) in [
+            ("vault: wrong passphrase or altered vault", "login incorrect; try again"),
+            ("/usr/alice/lib/mesh.vault: file does not exist", "login incorrect; try again"),
+            (
+                "unlock: alice: uid 1001 has no directory entry",
+                "alice: not in the domain user directory; try again",
+            ),
+            ("unlock: alice: not a user certificate", "alice: not a user certificate; try again"),
+            (
+                "vault: mesh_id cert refused: RevokedSerial(9)",
+                "alice: certificate revoked; try again",
+            ),
         ] {
-            assert!(parse(text).is_err(), "accepted {text:?}");
+            let mut host = Host::default();
+            let a = attempt(&mut io(Err(err), ""), &mut host, "alice", "x");
+            assert_eq!(a, Attempt { accepted: false, status: want.into() }, "{err}");
+            assert_eq!(host.0, None);
         }
     }
 
     #[test]
-    fn constant_time_compare_covers_every_position_and_length() {
-        use std::cell::Cell;
-
-        let visits = Cell::new(0);
-        assert!(!constant_time_eq_with(b"xecret", b"secret", || visits.set(visits.get() + 1)));
-        assert_eq!(visits.get(), 6, "a first-byte mismatch still visits every byte");
-        visits.set(0);
-        assert!(!constant_time_eq_with(b"secret", b"secrets", || visits.set(visits.get() + 1)));
-        assert_eq!(visits.get(), 7, "length padding also visits the longer input");
-        assert!(constant_time_eq(b"", b""));
-        assert!(constant_time_eq(b"secret", b"secret"));
-        for index in 0..6 {
-            let mut other = *b"secret";
-            other[index] ^= 1;
-            assert!(!constant_time_eq(b"secret", &other));
-        }
-        for other in [&b""[..], &b"s"[..], &b"secre"[..], &b"secrets"[..]] {
-            assert!(!constant_time_eq(b"secret", other));
-            assert!(!constant_time_eq(other, b"secret"));
-        }
+    fn a_stale_crl_is_a_warning_on_an_accepted_login() {
+        let mut f = io(Ok(()), "key proto=mesh_id dom=r9 user=alice crl=stale cert=00\n");
+        let a = attempt(&mut f, &mut Host::default(), "alice", "x");
+        assert!(a.accepted);
+        assert!(a.status.contains("mesh dials refused until it is refreshed"), "{}", a.status);
     }
 }
