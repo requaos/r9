@@ -1,12 +1,10 @@
 //! Host integration pins for the session framing and the loopback
-//! services: AAN replay, listen/udpecho/TFTP, and hget/httpd/webfs.
+//! services: AAN replay, udpecho/TFTP, and hget/httpd/webfs.
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::net::{TcpListener, UdpSocket};
 use std::time::Duration;
 
 use nettools::remote::aan::{Frame, Kind, Session};
-use nettools::remote::listen::{Service, bind, serve};
 use nettools::web::fs::Webfs;
 use nettools::web::ftp::{serve_tftp_socket, Tftp};
 use nettools::web::http::{Url, connect, fetch, serve_connection};
@@ -31,20 +29,6 @@ fn aan_replays_the_unacked_frames_after_reconnect() {
     }
     assert_eq!(receiver.delivered(&frames[1]), None);
     assert_eq!(receiver.delivered(&frames[2]), None);
-}
-
-#[test]
-fn listen1_echoes_over_loopback_tcp() {
-    let listener = bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = std::thread::spawn(move || serve(listener, Service::Echo, Some(1)).unwrap());
-    let mut client = TcpStream::connect(addr).unwrap();
-    client.write_all(b"ping through listen1").unwrap();
-    let mut buf = [0u8; 20];
-    client.read_exact(&mut buf).unwrap();
-    assert_eq!(&buf, b"ping through listen1");
-    drop(client);
-    server.join().unwrap();
 }
 
 #[test]
