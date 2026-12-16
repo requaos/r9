@@ -120,6 +120,36 @@ pub fn server<S: Read + Write + ?Sized, F: FactotumRpc>(
     interactive: bool,
     crl: Option<&crate::LiveCrl>,
 ) -> Result<ServerOutcome, String> {
+    server_with(stream, factotum, dom, aname, interactive, crl, |identity, peer, uname| {
+        crate::check_groups(identity.groups_mask, required_groups).and_then(|_| {
+            crate::derive_user(
+                identity.principal_uid,
+                identity.cert_flags,
+                peer.name.as_deref(),
+                uname,
+                interactive,
+            )
+        })
+    })
+}
+
+/// The server with its own gate: after the CRL checks, `gate` sees the
+/// grant factotum signed, factotum's authinfo and the client's claimed name,
+/// and answers the session user or a refusal before Message 2 leaves.
+pub fn server_with<S, F, G>(
+    stream: &mut S,
+    factotum: &mut F,
+    dom: &str,
+    aname: &str,
+    interactive: bool,
+    crl: Option<&crate::LiveCrl>,
+    gate: G,
+) -> Result<ServerOutcome, String>
+where
+    S: Read + Write + ?Sized,
+    F: FactotumRpc,
+    G: FnOnce(&AuthenticatedClientIdentity, &crate::ninep::FactotumPeer, &str) -> Result<String, String>,
+{
     let mut t = Blake3::new();
     let mut magic = [0u8; 8];
     read_exact(stream, &mut magic, &mut t)?;
@@ -152,17 +182,7 @@ pub fn server<S: Read + Write + ?Sized, F: FactotumRpc>(
         Ok(g) => g,
         Err(e) => return Err(refuse(stream, &mut t, e)),
     };
-    let user = crate::check_grant(crl, &identity)
-        .and_then(|_| crate::check_groups(identity.groups_mask, required_groups))
-        .and_then(|_| {
-            crate::derive_user(
-                identity.principal_uid,
-                identity.cert_flags,
-                peer.name.as_deref(),
-                &uname,
-                interactive,
-            )
-        });
+    let user = crate::check_grant(crl, &identity).and_then(|_| gate(&identity, &peer, &uname));
     let uname = match user {
         Ok(u) => u,
         Err(e) => {

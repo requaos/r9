@@ -546,6 +546,11 @@ pub fn ctl_write<E: Env>(
             if protos.is_empty() {
                 return Err("key without protos".to_string());
             }
+            if let [only] = protos.as_slice()
+                && crate::meshkey::wants(&only.val, &pubattr, &privattr)
+            {
+                return crate::meshkey::ctl_key(ctx, pubattr, privattr);
+            }
             let mut last_err: Option<String> = None;
             for pa in protos {
                 let Some(proto) = ProtoKind::from_name(&pa.val) else {
@@ -581,6 +586,7 @@ pub fn ctl_write<E: Env>(
             }
             result
         }
+        "seal" => crate::meshkey::ctl_seal(ctx, rest),
         _ => Err("unknown verb".to_string()),
     }
 }

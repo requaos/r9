@@ -49,6 +49,14 @@ from = "target/std/aarch64/factotum.elf"
 replaces = "arm64/bin/auth/factotum"
 mode = "0755"
 
+# Login step 6: claim a domain MeshCert for a key factotum makes, prove
+# possession to the gateway, and seal it in the vault.  No Harvey donor.
+[[file]]
+path = "/arm64/bin/auth/enroll"
+source = "rust"
+from = "target/std/aarch64/enroll.elf"
+mode = "0755"
+
 # Plan 11-05 (CLI-02): Harvey's bind replaced by the Rust one — the tool
 # maps only its four letters to the kernel's flags and keeps the donor's
 # usage line and three failure wordings; the kernel stays the authority.

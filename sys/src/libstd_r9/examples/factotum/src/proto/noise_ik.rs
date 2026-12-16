@@ -10,6 +10,9 @@
 //! u32><parent_serial u32><parent_uid u32><groups u64><epoch u16><cert_flags
 //! u8>`, little-endian, after the same 80 bytes: the flags say whether the
 //! caller's certificate carries a user principal (`USER`) or is a node's.
+//! The `attr` rpc then names the same grant: `peeruid= peerserial=
+//! peermask=0x.. peerflags= peerepoch=` (and `peeruser=`/`peergroups=` for
+//! a user certificate).
 //!
 //! Keys are held in the ordinary key ring under the mesh types: `mesh_ca`
 //! (`pub`, `epoch`), `mesh_id` (`!priv`, optional `cert`), `mesh_peer`
@@ -446,6 +449,13 @@ pub fn write<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, data: &[u8]) -
     state.done.extend_from_slice(&epoch.to_le_bytes());
     state.done.push(cert_flags);
     state.step = 1;
+    // The grant this server signed, for every verified peer: the `attr` rpc
+    // is how a service (meshsession) reads it after `done`.
+    fss.attr.push(AttrKind::Nameval, "peeruid", principal.to_string());
+    fss.attr.push(AttrKind::Nameval, "peerserial", serial.to_string());
+    fss.attr.push(AttrKind::Nameval, "peermask", format!("0x{groups:x}"));
+    fss.attr.push(AttrKind::Nameval, "peerflags", cert_flags.to_string());
+    fss.attr.push(AttrKind::Nameval, "peerepoch", epoch.to_string());
     if let Some((name, group_names)) = login {
         fss.ai = Some(AuthInfo {
             cuid: name.clone().into_bytes(),
@@ -454,7 +464,6 @@ pub fn write<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, data: &[u8]) -
             secret: outcome.session_secret.to_vec(),
         });
         fss.haveai = true;
-        fss.attr.push(AttrKind::Nameval, "peeruid", principal.to_string());
         fss.attr.push(AttrKind::Nameval, "peeruser", &name);
         if !group_names.is_empty() {
             fss.attr.push(AttrKind::Nameval, "peergroups", &group_names);

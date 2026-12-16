@@ -15,7 +15,7 @@ use crypto::cert::{
 };
 use crypto::noise_ik::node_id_from_pubkey;
 
-use crate::ticket_store::StagedTicket;
+use crate::ticket_store::{StagedTicket, TicketRole};
 use crate::wire_bundle::EnrollBundle;
 
 /// The authority that signs member certificates.
@@ -148,7 +148,8 @@ impl EnrollmentSigner {
         })
     }
 
-    /// Mint a `NODE | USER` leaf for a redeemed ticket and peer key.
+    /// Mint a leaf for a redeemed ticket and peer key: `NODE | USER` for a
+    /// user ticket, `NODE` alone (uid 0 allowed) for a node ticket.
     pub fn mint_member_cert(
         &self,
         ticket: &StagedTicket,
@@ -160,8 +161,15 @@ impl EnrollmentSigner {
         if (ticket.groups_mask & !self.allowed_groups_mask) != 0 {
             return Err("privilege escalation blocked: ticket groups exceed authority mask");
         }
-        if ticket.principal_uid == 0 {
+        let cert_flags = match ticket.role {
+            TicketRole::User => CertFlags::NODE | CertFlags::USER,
+            TicketRole::Node => CertFlags::NODE,
+        };
+        if ticket.role == TicketRole::User && ticket.principal_uid == 0 {
             return Err("enrollsrv refuses to mint UID 0 root certificates");
+        }
+        if ticket.principal_uid == u32::MAX {
+            return Err("enrollsrv refuses to mint ANON_UID certificates");
         }
         if *peer_x25519_pub == [0u8; 32] {
             return Err("all-zero X25519 public key rejected");
@@ -178,7 +186,7 @@ impl EnrollmentSigner {
         let static_x25519_pub = *peer_x25519_pub;
         let mut cert = MeshCert::empty();
         cert.version = MESH_CERT_VERSION;
-        cert.cert_flags = CertFlags::NODE | CertFlags::USER;
+        cert.cert_flags = cert_flags;
         cert.valid_from_epoch_le = self.current_epoch.to_le_bytes();
         cert.expires_epoch_le = expires_epoch.to_le_bytes();
         cert.issuer_key_id_le = self.issuer_kid.to_le_bytes();
@@ -214,6 +222,7 @@ impl EnrollmentSigner {
             subca_cert,
             subca_ed25519_pub,
             edge_cert: self.edge_cert,
+            wrapped_psk: None,
         })
     }
 
@@ -291,6 +300,7 @@ mod tests {
             principal_uid: 1001,
             groups_mask: 0x05,
             expires_unix: 1_000,
+            role: TicketRole::User,
         }
     }
 
@@ -331,6 +341,36 @@ mod tests {
         )
         .expect("leaf verifies");
         assert_eq!(fs::read_to_string(dir.join("serial")).unwrap(), "2");
+    }
+
+    #[test]
+    fn a_node_ticket_mints_a_node_only_leaf() {
+        let dir = scratch("node-role");
+        let seed = [0x11; 32];
+        let signer = EnrollmentSigner::new(
+            "lab.r9",
+            1,
+            DalekEd25519.pubkey_from_seed(&seed),
+            1,
+            seed,
+            None,
+            edge_cert(),
+            1,
+            100,
+            1,
+            10,
+            dir.join("serial"),
+        )
+        .expect("signer");
+        let peer = X25519.pubkey_from_secret(&[0x42; 32]);
+        let node = StagedTicket { principal_uid: 0, role: TicketRole::Node, ..ticket() };
+        let cert = signer.mint_member_cert(&node, &peer).expect("mint");
+        assert_eq!(cert.cert_flags, CertFlags::NODE);
+        assert_eq!(cert.principal_uid(), 0);
+        let user0 = StagedTicket { principal_uid: 0, ..ticket() };
+        assert!(signer.mint_member_cert(&user0, &peer).is_err(), "a user ticket needs a uid");
+        let anon = StagedTicket { principal_uid: u32::MAX, ..node };
+        assert!(signer.mint_member_cert(&anon, &peer).is_err(), "ANON_UID is never minted");
     }
 
     #[test]

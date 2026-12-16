@@ -17,7 +17,17 @@ pub struct EnrollmentService {
     tracker: PopTracker,
     pop_ttl_secs: u16,
     crl_path: Option<PathBuf>,
+    domain_psk: Option<[u8; 32]>,
     last_bundle: Vec<u8>,
+}
+
+impl Drop for EnrollmentService {
+    fn drop(&mut self) {
+        if let Some(psk) = self.domain_psk.as_mut() {
+            psk.fill(0);
+            core::hint::black_box(psk);
+        }
+    }
 }
 
 impl EnrollmentService {
@@ -35,18 +45,39 @@ impl EnrollmentService {
             tracker: PopTracker::new(pop_notify_key),
             pop_ttl_secs,
             crl_path,
+            domain_psk: None,
             last_bundle: Vec::new(),
         }
+    }
+
+    /// Send the domain PSK in every bundle, wrapped under the claim's token.
+    pub fn with_domain_psk(mut self, psk: [u8; 32]) -> Self {
+        self.domain_psk = Some(psk);
+        self
     }
 
     /// Handle a `Twrite` to `/enroll/claim`.
     pub fn claim(&mut self, request: &[u8], now_unix: u64) -> Result<(), String> {
         let req = ClaimRequest::from_bytes(request).map_err(str::to_string)?;
-        let ticket = self.store.redeem_ticket_once(&req, now_unix).map_err(str::to_string)?;
-        let bundle = self
-            .signer
-            .build_bundle(&ticket, &req.static_x25519_pub, self.pop_ttl_secs)
-            .map_err(str::to_string)?;
+        let (ticket, mut pad) =
+            self.store.redeem_with_psk_pad(&req, now_unix).map_err(str::to_string)?;
+        let built = self.signer.build_bundle(&ticket, &req.static_x25519_pub, self.pop_ttl_secs);
+        let mut bundle = match built {
+            Ok(b) => b,
+            Err(e) => {
+                pad.fill(0);
+                return Err(e.to_string());
+            }
+        };
+        bundle.wrapped_psk = self.domain_psk.map(|psk| {
+            let mut out = [0u8; 32];
+            for (o, (a, b)) in out.iter_mut().zip(psk.iter().zip(pad.iter())) {
+                *o = a ^ b;
+            }
+            out
+        });
+        pad.fill(0);
+        core::hint::black_box(&pad);
         self.tracker.register_pending(bundle.user_cert, now_unix, u32::from(self.pop_ttl_secs));
         self.last_bundle = bundle.to_bytes();
         Ok(())
@@ -252,6 +283,21 @@ mod tests {
             service.claim(&request(&peer), 500),
             Err("ticket unknown, expired, or already claimed".to_string())
         );
+    }
+
+    #[test]
+    fn a_bundle_carries_the_domain_psk_wrapped_for_the_claim() {
+        let dir = scratch("psk");
+        fs::create_dir_all(dir.join("invites")).unwrap();
+        stage(&dir.join("invites"), &TOKEN);
+        let (service, _) = service(&dir);
+        let mut service = service.with_domain_psk([0x41; 32]);
+        let peer = X25519.pubkey_from_secret(&PEER);
+        service.claim(&request(&peer), 500).expect("claim");
+        let bundle = EnrollBundle::from_bytes(service.last_bundle()).expect("bundle");
+        let wrapped = bundle.wrapped_psk.expect("the PSK rides along");
+        assert_ne!(wrapped, [0x41; 32], "never in the clear");
+        assert_eq!(crate::wire_bundle::wrap_psk(&wrapped, &TOKEN, &peer), [0x41; 32]);
     }
 
     #[test]

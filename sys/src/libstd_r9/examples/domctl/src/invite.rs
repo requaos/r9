@@ -48,6 +48,8 @@ pub struct TicketParams<'a> {
     pub user: &'a str,
     /// The invitee's principal UID.
     pub principal_uid: u32,
+    /// `user` (a `NODE | USER` certificate) or `node` (`NODE` alone).
+    pub role: &'a str,
     /// The groups the invite grants.
     pub groups_mask: u64,
     /// The most the issuing officer may grant.
@@ -86,6 +88,8 @@ pub struct OfflineBundleParams<'a> {
     pub edge_cert: MeshCert,
     /// The gateway's dial string.
     pub edge_dial: &'a str,
+    /// The domain PSK, appended so `auth/enroll` can seal it in the vault.
+    pub domain_psk: Option<[u8; 32]>,
 }
 
 /// Stage the one-time ticket and build the Mode A URI.
@@ -106,7 +110,12 @@ pub fn build_online_ticket_invite(
     {
         return Err("edge_cert must assert CertFlags::NODE without AUTHORITY");
     }
-    if params.principal_uid == 0 || params.principal_uid == r9_rbac::ANON_UID {
+    let user_role = match params.role {
+        "user" => true,
+        "node" => false,
+        _ => return Err("role must be user or node"),
+    };
+    if (user_role && params.principal_uid == 0) || params.principal_uid == r9_rbac::ANON_UID {
         return Err("an invitation cannot grant UID 0 or ANON_UID");
     }
     if params.ttl_secs == 0 {
@@ -131,10 +140,11 @@ pub fn build_online_ticket_invite(
             .map_err(|_| "failed creating atomic ticket file")?;
         let mut token_hex = hex_encode(csprng_token);
         let mut record = format!(
-            "domain={}\nuser={}\nuid={}\ngroups=0x{:016x}\nexpires_unix={}\ntoken_blake3_key={}\nstate=PENDING_POP\n",
+            "domain={}\nuser={}\nuid={}\nrole={}\ngroups=0x{:016x}\nexpires_unix={}\ntoken_blake3_key={}\nstate=PENDING_POP\n",
             params.domain,
             params.user,
             params.principal_uid,
+            params.role,
             params.groups_mask,
             expires_unix,
             token_hex,
@@ -206,6 +216,9 @@ pub fn build_offline_bundle_invite(
     raw.extend_from_slice(&params.user_cert.to_bytes());
     raw.extend_from_slice(&params.edge_cert.to_bytes());
     push_lp_str(&mut raw, params.edge_dial);
+    if let Some(psk) = &params.domain_psk {
+        raw.extend_from_slice(psk);
+    }
 
     let sas_digits = compute_six_digit_sas(&raw);
     let qr_uri = format!("{}{}", R9_QR_URI_PREFIX, encode_base64url_nopad(&raw));
@@ -367,6 +380,7 @@ mod tests {
             domain: "lab.r9",
             user: "larry-phone",
             principal_uid: 1001,
+            role: "user",
             groups_mask: 0x05,
             issuer_allowed_groups: 0x2F,
             ttl_secs: 300,
@@ -414,6 +428,7 @@ mod tests {
             domain: "lab.r9",
             user: "eve",
             principal_uid: 1002,
+            role: "user",
             groups_mask: 0x80,
             issuer_allowed_groups: 0x2F,
             ttl_secs: 300,
@@ -443,6 +458,7 @@ mod tests {
             user_cert: user,
             edge_cert: edge,
             edge_dial: "tcp!10.9.0.1!564",
+            domain_psk: None,
         };
         let summary = build_offline_bundle_invite(&params).expect("offline invite");
         assert_eq!(summary.ttl_secs, None);
@@ -487,6 +503,7 @@ mod tests {
             domain: "lab.r9",
             user: "eve\ngroups=0xffffffffffffffff\nuid=1",
             principal_uid: 1002,
+            role: "user",
             groups_mask: 0x01,
             issuer_allowed_groups: 0x2F,
             ttl_secs: 300,
@@ -506,6 +523,13 @@ mod tests {
         let zero_ttl = TicketParams { user: "eve", ttl_secs: 0, ..base };
         assert!(build_online_ticket_invite(&zero_ttl, &TOKEN).is_err(), "zero TTL refused");
 
+        let bad_role = TicketParams { user: "eve", role: "admin", ..base };
+        assert!(build_online_ticket_invite(&bad_role, &TOKEN).is_err(), "unknown role refused");
+        let node = TicketParams { user: "cpu01", role: "node", principal_uid: 0, ..base };
+        let summary = build_online_ticket_invite(&node, &TOKEN).expect("a node invite has uid 0");
+        let text = fs::read_to_string(summary.ticket_path.unwrap()).unwrap();
+        assert!(text.contains("uid=0\nrole=node\n"), "{text}");
+
         let auth_user =
             cert(0x41, CertFlags::NODE | CertFlags::USER | CertFlags::AUTHORITY, 614, 1002, 0x05);
         let offline = OfflineBundleParams {
@@ -516,6 +540,7 @@ mod tests {
             user_cert: auth_user,
             edge_cert: edge,
             edge_dial: "tcp!10.9.0.1!564",
+            domain_psk: None,
         };
         assert!(build_offline_bundle_invite(&offline).is_err(), "AUTHORITY user_cert refused");
     }

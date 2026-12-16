@@ -17,6 +17,7 @@ pub mod fs;
 pub mod getkey;
 pub mod keyring;
 pub mod login;
+pub mod meshkey;
 pub mod ndb;
 pub mod proto;
 pub mod rpc;

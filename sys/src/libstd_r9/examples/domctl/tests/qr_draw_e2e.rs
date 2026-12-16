@@ -105,6 +105,7 @@ fn qr_draw_paints_a_real_r9qr1_invite_with_b_y_d_v() {
         domain: "lab.r9",
         user: "larry-phone",
         principal_uid: 1001,
+        role: "user",
         groups_mask: 0x05,
         issuer_allowed_groups: 0x2F,
         ttl_secs: 300,

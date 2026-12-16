@@ -214,6 +214,10 @@ mod r9_shell {
             std::fs::read(path).map_err(|e| format!("{path}: {e}"))
         }
 
+        fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
+            std::fs::write(path, data).map_err(|e| format!("{path}: {e}"))
+        }
+
         fn debug_log(&mut self, line: &str) {
             eprintln!("{line}");
         }

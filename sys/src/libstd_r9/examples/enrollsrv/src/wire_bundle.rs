@@ -5,7 +5,6 @@
 
 #![forbid(unsafe_code)]
 
-use crypto::cert::{CertError, MESH_CERT_LEN, MeshCert};
 use crypto::mac::blake3_keyed;
 
 /// A claim request is exactly 80 bytes.
@@ -16,8 +15,6 @@ pub const ENROLL_BUNDLE_MAGIC: [u8; 5] = *b"R9EB1";
 pub const ENROLL_BUNDLE_LEN: usize = 500;
 /// A delegated bundle appends the sub-authority signing key: 532 bytes.
 pub const ENROLL_BUNDLE_LEN_WITH_SUBCA: usize = 532;
-/// The bundle's `HAS_SUBCA` flag.
-pub const BUNDLE_FLAG_HAS_SUBCA: u8 = 0x01;
 /// The proof-of-possession record magic.
 pub const POP_RECORD_MAGIC: [u8; 4] = *b"R9PP";
 /// A proof-of-possession record is exactly 56 bytes.
@@ -65,93 +62,11 @@ impl ClaimRequest {
     }
 }
 
-/// The response bundle carrying the fresh leaf and the entry gateway.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct EnrollBundle {
-    /// Whether `subca_cert` and `subca_ed25519_pub` are present.
-    pub has_subca: bool,
-    /// The root authority key id.
-    pub ca_kid: u16,
-    /// The domain epoch at issuance.
-    pub current_epoch: u16,
-    /// Seconds allowed for the first authenticated mount.
-    pub pop_ttl_secs: u16,
-    /// The root authority Ed25519 public key.
-    pub ca_ed25519_pub: [u8; 32],
-    /// The invitee's new certificate.
-    pub user_cert: MeshCert,
-    /// The delegated authority certificate, or empty for a root-signed leaf.
-    pub subca_cert: MeshCert,
-    /// The delegated authority's Ed25519 signing key, when present.
-    pub subca_ed25519_pub: [u8; 32],
-    /// The entry gateway's NODE certificate.
-    pub edge_cert: MeshCert,
-}
-
-impl EnrollBundle {
-    /// The wire length this bundle needs.
-    pub const fn wire_len(&self) -> usize {
-        if self.has_subca { ENROLL_BUNDLE_LEN_WITH_SUBCA } else { ENROLL_BUNDLE_LEN }
-    }
-
-    /// Encode the bundle; 500 bytes flat, 532 with a sub-authority.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = vec![0u8; self.wire_len()];
-        out[0..5].copy_from_slice(&ENROLL_BUNDLE_MAGIC);
-        out[5] = if self.has_subca { BUNDLE_FLAG_HAS_SUBCA } else { 0 };
-        out[6..8].copy_from_slice(&self.ca_kid.to_le_bytes());
-        out[8..10].copy_from_slice(&self.current_epoch.to_le_bytes());
-        out[10..12].copy_from_slice(&self.pop_ttl_secs.to_le_bytes());
-        out[12..44].copy_from_slice(&self.ca_ed25519_pub);
-        out[44..44 + MESH_CERT_LEN].copy_from_slice(&self.user_cert.to_bytes());
-        out[196..196 + MESH_CERT_LEN].copy_from_slice(&self.subca_cert.to_bytes());
-        out[348..348 + MESH_CERT_LEN].copy_from_slice(&self.edge_cert.to_bytes());
-        if self.has_subca {
-            out[ENROLL_BUNDLE_LEN..ENROLL_BUNDLE_LEN_WITH_SUBCA]
-                .copy_from_slice(&self.subca_ed25519_pub);
-        }
-        out
-    }
-
-    /// Decode a flat or delegated bundle.
-    pub fn from_bytes(buf: &[u8]) -> Result<Self, CertError> {
-        if buf.len() < 6 || buf[0..5] != ENROLL_BUNDLE_MAGIC {
-            return Err(CertError::Truncated);
-        }
-        if (buf[5] & !BUNDLE_FLAG_HAS_SUBCA) != 0 {
-            return Err(CertError::UnsupportedVersion(buf[5]));
-        }
-        let has_subca = (buf[5] & BUNDLE_FLAG_HAS_SUBCA) != 0;
-        let expected = if has_subca { ENROLL_BUNDLE_LEN_WITH_SUBCA } else { ENROLL_BUNDLE_LEN };
-        if buf.len() != expected {
-            return Err(CertError::Truncated);
-        }
-        let ca_kid = u16::from_le_bytes([buf[6], buf[7]]);
-        let current_epoch = u16::from_le_bytes([buf[8], buf[9]]);
-        let pop_ttl_secs = u16::from_le_bytes([buf[10], buf[11]]);
-        let mut ca_ed25519_pub = [0u8; 32];
-        ca_ed25519_pub.copy_from_slice(&buf[12..44]);
-        let user_cert = MeshCert::from_bytes(&buf[44..196])?;
-        let subca_cert =
-            if has_subca { MeshCert::from_bytes(&buf[196..348])? } else { MeshCert::empty() };
-        let edge_cert = MeshCert::from_bytes(&buf[348..500])?;
-        let mut subca_ed25519_pub = [0u8; 32];
-        if has_subca {
-            subca_ed25519_pub.copy_from_slice(&buf[ENROLL_BUNDLE_LEN..]);
-        }
-        Ok(Self {
-            has_subca,
-            ca_kid,
-            current_epoch,
-            pop_ttl_secs,
-            ca_ed25519_pub,
-            user_cert,
-            subca_cert,
-            subca_ed25519_pub,
-            edge_cert,
-        })
-    }
-}
+/// The response bundle carrying the fresh leaf and the entry gateway: the
+/// one codec r9term, enrollsrv and auth/enroll share.
+pub use r9term_proto::qr_enroll::{
+    BUNDLE_FLAG_HAS_PSK, BUNDLE_FLAG_HAS_SUBCA, EnrollBundle, wrap_psk,
+};
 
 /// The gateway's 56-byte proof that the invitee completed Message 1.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -231,7 +146,7 @@ impl PopProofRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crypto::cert::{CertFlags, DalekEd25519, MESH_CERT_VERSION, hash_auth_domain};
+    use crypto::cert::{CertFlags, DalekEd25519, MESH_CERT_VERSION, MeshCert, hash_auth_domain};
     use crypto::noise_ik::{Dh25519, X25519, node_id_from_pubkey};
 
     fn cert(seed: u8, flags: u8, serial: u32, uid: u32) -> MeshCert {
@@ -282,6 +197,7 @@ mod tests {
             subca_cert: MeshCert::empty(),
             subca_ed25519_pub: [0u8; 32],
             edge_cert: cert(0x42, CertFlags::NODE, 7, 0),
+            wrapped_psk: None,
         };
         let bytes = bundle.to_bytes();
         assert_eq!(bytes.len(), ENROLL_BUNDLE_LEN);
@@ -301,6 +217,7 @@ mod tests {
             subca_cert: cert(0x43, CertFlags::AUTHORITY, 502, 502),
             subca_ed25519_pub: [0x44; 32],
             edge_cert: cert(0x42, CertFlags::NODE, 7, 0),
+            wrapped_psk: None,
         };
         let bytes = bundle.to_bytes();
         assert_eq!(bytes.len(), ENROLL_BUNDLE_LEN_WITH_SUBCA);
@@ -343,6 +260,7 @@ mod tests {
             subca_cert: MeshCert::empty(),
             subca_ed25519_pub: [0u8; 32],
             edge_cert: cert(0x42, CertFlags::NODE, 7, 0),
+            wrapped_psk: None,
         };
         let mut bad_flags = bundle.to_bytes();
         bad_flags[5] = 0x80;

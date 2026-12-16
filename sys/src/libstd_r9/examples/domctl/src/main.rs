@@ -18,7 +18,8 @@ use domctl::qr_iso18004::QrMatrix;
 use domctl::{
     arg, arg_u16, arg_u32, crl_epoch, gen_node, hex_encode, hex32, init_ca, inspect_cert,
     inspect_crl, issue_cert, next_crl_seq, node_ctl_line, pack_crl_at, parse_list, parse_number,
-    role_mask, users_add, users_default_path, users_list, users_rm, users_sig_path, users_sign, write_atomic,
+    role_mask, users_add, users_default_path, users_list, users_rm, users_sig_path, users_sign,
+    write_atomic,
 };
 use crypto::userdir::RowId;
 use domctl::{render_draw, render_utf8};
@@ -37,12 +38,13 @@ fn usage() {
                     [epoch=<u16>] [serials=1,2,...] [uids=10,20,...] out=<revoked.roar>
   domctl inspect    file=<.cert|revoked.roar> dom=<name> ca_pub=<64hex>
   domctl invite     --domain <name> --uid <u32> [--user <label>] [--groups <0x...|dec>]
+                    [--role user|node]
                     [--issuer-groups <0x...|dec>] --ca-kid <u16> --ca-pub <64hex|path>
                     [--ca-key <path>] --edge-cert <path> --edge-dial <string>
                     --mode ticket [--ttl <secs>] --enroll-url <url>
                     [--invites-dir <dir>] [--qr-utf8] [--qr-draw] [--dark-bg] [--uri-only]
                     --mode offline --ca-priv <path> --peer-pub <64hex|path>
-                    --serial <u32> [--from <u16>] [--expires <u16>]
+                    --serial <u32> [--from <u16>] [--expires <u16>] [--psk <64hex|path>]
                     [--qr-utf8] [--qr-draw] [--dark-bg] [--uri-only]
   domctl users      add  dom=<name> [file=<users>] name=<name> (uid=<u32> | bit=<0..63>)
                          [leader=<name>] [members=a,b,...]
@@ -362,6 +364,7 @@ fn cmd_invite(raw_args: &[String]) -> Result<(), String> {
                 domain,
                 user,
                 principal_uid: uid,
+                role: arg(&args, "role").unwrap_or("user"),
                 groups_mask: groups,
                 issuer_allowed_groups,
                 ttl_secs: ttl,
@@ -408,6 +411,7 @@ fn cmd_invite(raw_args: &[String]) -> Result<(), String> {
                 user_cert,
                 edge_cert,
                 edge_dial,
+                domain_psk: arg(&args, "psk").map(read_seed_or_hex).transpose()?,
             };
             invite::build_offline_bundle_invite(&params)?
         }
