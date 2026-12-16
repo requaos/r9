@@ -26,6 +26,28 @@ pub struct StagedTicket {
     pub groups_mask: u64,
     /// The Unix expiry.
     pub expires_unix: u64,
+    /// What the certificate makes its holder (`role=`, user when absent).
+    pub role: TicketRole,
+}
+
+/// The kind of certificate a ticket redeems for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TicketRole {
+    /// `NODE | USER`: a person, `principal_uid` naming them.
+    User,
+    /// `NODE` alone: a machine, unattended at boot.
+    Node,
+}
+
+impl TicketRole {
+    /// Parse a ticket's `role=` value.
+    pub fn parse(s: &str) -> Option<TicketRole> {
+        match s {
+            "user" => Some(TicketRole::User),
+            "node" => Some(TicketRole::Node),
+            _ => None,
+        }
+    }
 }
 
 /// A directory of staged one-time tickets.
@@ -82,6 +104,7 @@ impl TicketStore {
         let mut uid = None;
         let mut groups = None;
         let mut expires_unix = None;
+        let mut role = Some(TicketRole::User);
         let mut raw_token = [0u8; 32];
         let mut has_token = false;
         let mut parse_err = None;
@@ -94,6 +117,7 @@ impl TicketStore {
                 "uid" => uid = v.trim().parse::<u32>().ok(),
                 "groups" => groups = parse_u64(v.trim()),
                 "expires_unix" => expires_unix = v.trim().parse::<u64>().ok(),
+                "role" => role = TicketRole::parse(v.trim()),
                 "token_blake3_key" => match decode_hex_32(v.trim()) {
                     Ok(tok) => {
                         raw_token = tok;
@@ -148,6 +172,7 @@ impl TicketStore {
                 principal_uid: uid.ok_or("missing uid")?,
                 groups_mask: groups.ok_or("missing groups")?,
                 expires_unix: exp,
+                role: role.ok_or("corrupt ticket: unknown role")?,
             })
         })();
 

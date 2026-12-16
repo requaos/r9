@@ -36,6 +36,7 @@ fn usage() {
                     [serials=1,2,...] [uids=10,20,...] out=<revoked.roar>
   domctl inspect    file=<.cert|revoked.roar> dom=<name> ca_pub=<64hex>
   domctl invite     --domain <name> --uid <u32> [--user <label>] [--groups <0x...|dec>]
+                    [--role user|node]
                     [--issuer-groups <0x...|dec>] --ca-kid <u16> --ca-pub <64hex|path>
                     [--ca-key <path>] --edge-cert <path> --edge-dial <string>
                     --mode ticket [--ttl <secs>] --enroll-url <url>
@@ -303,6 +304,7 @@ fn cmd_invite(raw_args: &[String]) -> Result<(), String> {
                 domain,
                 user,
                 principal_uid: uid,
+                role: arg(&args, "role").unwrap_or("user"),
                 groups_mask: groups,
                 issuer_allowed_groups,
                 ttl_secs: ttl,

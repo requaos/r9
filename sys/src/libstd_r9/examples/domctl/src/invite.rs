@@ -48,6 +48,8 @@ pub struct TicketParams<'a> {
     pub user: &'a str,
     /// The invitee's principal UID.
     pub principal_uid: u32,
+    /// `user` (a `NODE | USER` certificate) or `node` (`NODE` alone).
+    pub role: &'a str,
     /// The groups the invite grants.
     pub groups_mask: u64,
     /// The most the issuing officer may grant.
@@ -106,7 +108,12 @@ pub fn build_online_ticket_invite(
     {
         return Err("edge_cert must assert CertFlags::NODE without AUTHORITY");
     }
-    if params.principal_uid == 0 || params.principal_uid == r9_rbac::ANON_UID {
+    let user_role = match params.role {
+        "user" => true,
+        "node" => false,
+        _ => return Err("role must be user or node"),
+    };
+    if (user_role && params.principal_uid == 0) || params.principal_uid == r9_rbac::ANON_UID {
         return Err("an invitation cannot grant UID 0 or ANON_UID");
     }
     if params.ttl_secs == 0 {
@@ -131,10 +138,11 @@ pub fn build_online_ticket_invite(
             .map_err(|_| "failed creating atomic ticket file")?;
         let mut token_hex = hex_encode(csprng_token);
         let mut record = format!(
-            "domain={}\nuser={}\nuid={}\ngroups=0x{:016x}\nexpires_unix={}\ntoken_blake3_key={}\nstate=PENDING_POP\n",
+            "domain={}\nuser={}\nuid={}\nrole={}\ngroups=0x{:016x}\nexpires_unix={}\ntoken_blake3_key={}\nstate=PENDING_POP\n",
             params.domain,
             params.user,
             params.principal_uid,
+            params.role,
             params.groups_mask,
             expires_unix,
             token_hex,
@@ -367,6 +375,7 @@ mod tests {
             domain: "lab.r9",
             user: "larry-phone",
             principal_uid: 1001,
+            role: "user",
             groups_mask: 0x05,
             issuer_allowed_groups: 0x2F,
             ttl_secs: 300,
@@ -414,6 +423,7 @@ mod tests {
             domain: "lab.r9",
             user: "eve",
             principal_uid: 1002,
+            role: "user",
             groups_mask: 0x80,
             issuer_allowed_groups: 0x2F,
             ttl_secs: 300,
@@ -487,6 +497,7 @@ mod tests {
             domain: "lab.r9",
             user: "eve\ngroups=0xffffffffffffffff\nuid=1",
             principal_uid: 1002,
+            role: "user",
             groups_mask: 0x01,
             issuer_allowed_groups: 0x2F,
             ttl_secs: 300,
@@ -505,6 +516,13 @@ mod tests {
 
         let zero_ttl = TicketParams { user: "eve", ttl_secs: 0, ..base };
         assert!(build_online_ticket_invite(&zero_ttl, &TOKEN).is_err(), "zero TTL refused");
+
+        let bad_role = TicketParams { user: "eve", role: "admin", ..base };
+        assert!(build_online_ticket_invite(&bad_role, &TOKEN).is_err(), "unknown role refused");
+        let node = TicketParams { user: "cpu01", role: "node", principal_uid: 0, ..base };
+        let summary = build_online_ticket_invite(&node, &TOKEN).expect("a node invite has uid 0");
+        let text = fs::read_to_string(summary.ticket_path.unwrap()).unwrap();
+        assert!(text.contains("uid=0\nrole=node\n"), "{text}");
 
         let auth_user =
             cert(0x41, CertFlags::NODE | CertFlags::USER | CertFlags::AUTHORITY, 614, 1002, 0x05);
