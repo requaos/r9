@@ -74,3 +74,9 @@ See BASELINE.md for pre-milestone. Milestone results at 2026-12-15 (branch HEAD 
 
 ## Follow-ups (outside this milestone)
 - x86_64 runtime-sized boot-module stash (option 3 above).
+
+## Live evidence (rio-side; pointer written by rc; r9-rebuild live blocked until K3)
+Evidence: target/gates/desktop-evidence/iter3/ (1024x768, 1920x1080). Harness commits add34722, 9605b829, cb2333c2, 8f9fc88f.
+PASS: classic capture; stage w/o pointer write unchanged; switch to example (same rio/rc PIDs, dark/border/shadow/85% unfocused/wallpaper, both resolutions); rollback (0 px diff); all 15 §5 mouse traces; hover-vs-focus wheel; rc select/cut/B2/B3 menus; corrupt config keeps last good + 1 diagnostic; missing wallpaper → solid, menu Reload; plan9 font + TGA; missing font → builtin; /dev/draw/mousex and #i/<id>/damage present.
+FAIL/OPEN: windows not drawn below row ~255 after focus change with 3 windows; 4th window "pipe: no free fd pair"; acme autolaunch 9P header error; named client no repaint (likely the redraw bug); rc paste lands in undrawn area (NEEDS-OWNER after fix); run without extended input not done; guest r9-rebuild BLOCKED (K3).
+Pre-existing (not milestone): kernel wstat missing (K3), fork offset sharing (K4), fbcons red/blue swap, wedgedbg serial flood.
