@@ -1,11 +1,14 @@
 #![forbid(unsafe_code)]
 
-//! The `r9-gpui` acme view: columns, tags, scrollbars and selections.
-//!
-//! Plan 9's three-button vocabulary is routed back into the normal acme
-//! document/event model: `2` executes, `3` plumbs/looks, `1+2` cuts and
-//! `1+3` pastes.
+//! The `r9-gpui` acme view: Harvey's row, column and window texts drawn
+//! with their frames, scroll bars (`scrl.c`), selections and ticks, and
+//! Plan 9's three buttons routed to text positions: `1` selects, `2`
+//! executes, `3` looks, `1+2` cuts and `1+3` pastes.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
+use r9_draw::frame::FrameLine;
 use r9_draw::input::{MouseEvent, SCROLL_DOWN, SCROLL_UP};
 use r9_draw::{Color, Point, Rectangle};
 use r9_gpui::scene::{Quad, Scene, ScenePrimitive};
@@ -15,43 +18,57 @@ use r9_gpui::{
 };
 
 use crate::addr::RuneRange;
-use crate::fs::{AcmeFs, Document};
-use crate::layout::{AcmeLayout, LINE_HEIGHT, PaneLayout, WinId};
+use crate::font::AcmeFont;
+use crate::fs::AcmeFs;
+use crate::layout::{BORDER, SCROLL_WID, TextId, WinId};
+use crate::look::Action;
 
-/// The focused tag accent.
-pub const TAG_ACTIVE: Color = Color(0x0F76_6EFF);
-/// The idle tag background.
-pub const TAG_BG: Color = Color(0xE2E8_F0FF);
-/// The body background.
-pub const BODY_BG: Color = Color(0xFFFF_FFFF);
-/// The desktop background behind the columns.
-pub const DESKTOP_BG: Color = Color(0x1F29_38FF);
-/// The selection highlight.
-pub const SELECTION: Color = Color(0xC5D8_F7FF);
-/// The scrollbar track.
-pub const SCROLL_TRACK: Color = Color(0xE2E8_F0FF);
-/// The scrollbar thumb.
-pub const SCROLL_THUMB: Color = Color(0x6474_8BFF);
-/// The dirty-window marker.
-pub const DIRTY_MARK: Color = Color(0x2563_EBFF);
-/// Body text placeholder.
-pub const TEXT_MARK: Color = Color(0x3341_55FF);
+/// `tagcols[BACK]`: `allocimagemix(DPalebluegreen, DWhite)`.
+pub const TAG_BACK: Color = Color(0xEAFF_FFFF);
+/// `tagcols[HIGH]`: `DPalegreygreen`.
+pub const TAG_HIGH: Color = Color(0x9EEE_EEFF);
+/// `tagcols[BORD]`: `DPurpleblue`.
+pub const TAG_BORD: Color = Color(0x8888_CCFF);
+/// `textcols[BACK]`: `allocimagemix(DPaleyellow, DWhite)`.
+pub const BODY_BACK: Color = Color(0xFFFF_EAFF);
+/// `textcols[HIGH]`: `DDarkyellow`.
+pub const BODY_HIGH: Color = Color(0xEEEE_9EFF);
+/// `textcols[BORD]`: `DYellowgreen`.
+pub const BODY_BORD: Color = Color(0x9999_4CFF);
+/// `TEXT` and `HTEXT`.
+pub const TEXT: Color = Color::BLACK;
+/// The dirty window's button centre: `DMedblue`.
+pub const MOD_BUTTON: Color = Color(0x0000_99FF);
+/// The column button: `DPurpleblue`.
+pub const COL_BUTTON: Color = Color(0x8888_CCFF);
+/// The lines between rows, columns and windows.
+pub const BORDER_COLOR: Color = Color::BLACK;
+/// A column's background below its windows.
+pub const COLUMN_BACK: Color = Color::WHITE;
+/// libframe's `FRTICKW`.
+pub const FRTICKW: i32 = 3;
 
 /// What a chord did to the acme model.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AcmeChordOutcome {
-    /// The pointer was outside every window or the chord had no target.
+    /// The pointer was outside every text or the chord had no target.
     None,
-    /// Button 2 ran a built-in tag command or selection.
-    Executed { win: WinId, command: String },
+    /// Button 2 ran a builtin.
+    Executed { text: TextId, command: String },
     /// Button 2 named a command acme does not know: run it externally.
-    Run { win: WinId, command: String },
-    /// Button 3 routed a token through `Look`/the plumber.
-    Plumbed { win: WinId, token: String },
-    /// `1+2` removed the selection and wrote `/dev/snarf`.
-    Cut { win: WinId, range: RuneRange, text: String },
-    /// `1+3` replaced the selection with `/dev/snarf`.
-    Pasted { win: WinId, range: RuneRange, text: String },
+    Run { win: Option<WinId>, command: String },
+    /// Button 2 on `Exit`.
+    Exit,
+    /// Button 3 looked a token up.
+    Plumbed { text: TextId, token: String },
+    /// The click went to the window's event client.
+    Delivered { win: WinId },
+    /// Button 2 or 3 in a scroll bar.
+    Scrolled { win: WinId, line: usize },
+    /// `1+2` removed the selection into the snarf buffer.
+    Cut { text: TextId, range: RuneRange, snarf: String },
+    /// `1+3` replaced the selection with the snarf buffer.
+    Pasted { text: TextId, range: RuneRange, snarf: String },
 }
 
 /// What one `/dev/mouse` record did to the acme model.
@@ -62,23 +79,81 @@ pub enum AcmeInputOutcome {
         win: WinId,
         line: usize,
     },
-    /// Button 1 focused a window and set its caret.
+    /// Button 1 set a text's selection.
     Selected {
-        win: WinId,
-        caret: usize,
+        text: TextId,
+        range: RuneRange,
     },
 }
 
-/// The acme scene builder and chord router.
+/// The acme scene builder and mouse router.
 #[derive(Clone, Debug)]
 pub struct AcmeGpuiView {
     screen: Rectangle,
+    font: Rc<AcmeFont>,
+    drag: Cell<Option<(TextId, usize)>>,
+}
+
+fn pt(p: GpuiPoint<Pixels>) -> Point {
+    Point::new(p.x.0.round() as i32, p.y.0.round() as i32)
+}
+
+fn fill(scene: &mut Scene, rect: Rectangle, clip: Rectangle, color: Color) {
+    if let Some(r) = rect.intersect(clip)
+        && !r.is_empty()
+    {
+        scene.push(ScenePrimitive::Quad(Quad::new(r, color)));
+    }
+}
+
+/// Harvey `scrl.c:scrpos`: the thumb for runes `p0..p1` of `tot` in `r`.
+pub fn scrpos(r: Rectangle, p0: usize, p1: usize, tot: usize) -> Rectangle {
+    let mut q = r;
+    let h = r.dy() as u64;
+    if tot == 0 {
+        return q;
+    }
+    let (mut p0, mut p1, mut tot) = (p0 as u64, p1 as u64, tot as u64);
+    if tot > 1024 * 1024 {
+        tot >>= 10;
+        p0 >>= 10;
+        p1 >>= 10;
+    }
+    if p0 > 0 {
+        q.min.y += (h * p0 / tot) as i32;
+    }
+    if p1 < tot {
+        q.max.y -= (h * (tot - p1) / tot) as i32;
+    }
+    if q.max.y < q.min.y + 2 {
+        if q.min.y + 2 <= r.max.y {
+            q.max.y = q.min.y + 2;
+        } else {
+            q.min.y = q.max.y - 2;
+        }
+    }
+    q
+}
+
+// The x of rune `q` on a laid-out line.
+fn x_of(line: &FrameLine, q: usize, left: i32, cell_w: i32) -> i32 {
+    for span in &line.spans {
+        if q < span.end {
+            return left + span.x + (q.saturating_sub(span.start) as i32) * cell_w;
+        }
+    }
+    left + line.content_width()
 }
 
 impl AcmeGpuiView {
-    /// Build a view over `screen`.
+    /// A view over `screen` with the builtin face.
     pub fn new(screen: Rectangle) -> Self {
-        Self { screen: screen.canonical() }
+        Self::with_font(screen, Rc::new(AcmeFont::builtin()))
+    }
+
+    /// A view over `screen` drawing with `font`.
+    pub fn with_font(screen: Rectangle, font: Rc<AcmeFont>) -> Self {
+        Self { screen: screen.canonical(), font, drag: Cell::new(None) }
     }
 
     /// The current screen rectangle.
@@ -86,208 +161,281 @@ impl AcmeGpuiView {
         self.screen
     }
 
+    pub fn font(&self) -> &AcmeFont {
+        &self.font
+    }
+
+    pub fn font_rc(&self) -> Rc<AcmeFont> {
+        self.font.clone()
+    }
+
     /// Build the scene from the acme layout and documents.
     pub fn build_scene(&self, fs: &AcmeFs) -> Scene {
         let mut scene = Scene::new(self.screen);
-        scene.push(ScenePrimitive::Quad(Quad::new(self.screen, DESKTOP_BG)));
-        let focused = fs.layout.focused();
-        for column in fs.layout.columns() {
+        let screen = self.screen;
+        let layout = &fs.layout;
+        let (_, line_h) = layout.metrics();
+        fill(&mut scene, screen, screen, BORDER_COLOR);
+        fill(&mut scene, layout.row_tag_rect(), screen, TAG_BACK);
+        self.push_text(&mut scene, fs, TextId::RowTag, TAG_HIGH);
+        for column in layout.columns() {
+            fill(&mut scene, column.rect, screen, COLUMN_BACK);
+            fill(&mut scene, column.tag_rect, screen, TAG_BACK);
+            let button = Rectangle::from_coords(
+                column.tag_rect.min.x,
+                column.tag_rect.min.y,
+                column.tag_rect.min.x + SCROLL_WID,
+                column.tag_rect.max.y,
+            );
+            fill(&mut scene, button, column.tag_rect, COL_BUTTON);
+            self.push_text(&mut scene, fs, TextId::ColTag(column.id), TAG_HIGH);
             for pane in &column.panes {
                 let Some(doc) = fs.docs.get(&pane.id) else { continue };
-                let active = focused == Some(pane.id);
-                scene.push(ScenePrimitive::Quad(
-                    Quad::new(pane.tag_rect, if active { Color(0xD1FA_F1FF) } else { TAG_BG })
-                        .with_border(
-                            if active { TAG_ACTIVE } else { Color::DIVIDER_GREY },
-                            [1.0; 4],
-                        ),
-                ));
-                scene.push(ScenePrimitive::Quad(Quad::new(pane.body_rect, BODY_BG)));
-                let tag_mark = Rectangle::from_coords(
-                    pane.tag_rect.min.x + 6,
-                    pane.tag_rect.min.y + 8,
-                    pane.tag_rect.min.x
-                        + 6
-                        + (pane.tag.chars().count() * 6)
-                            .min((pane.tag_rect.dx() - 12).max(0) as usize)
-                            .max(20) as i32,
-                    pane.tag_rect.min.y + 12,
+                let border = Rectangle::from_coords(
+                    pane.rect.min.x,
+                    pane.rect.min.y - BORDER,
+                    pane.rect.max.x,
+                    pane.rect.min.y,
                 );
-                scene.push(ScenePrimitive::Quad(Quad::new(
-                    tag_mark,
-                    if active { TAG_ACTIVE } else { TEXT_MARK },
-                )));
-                if doc.dirty {
-                    let marker = Rectangle::from_coords(
-                        pane.tag_rect.max.x - 12,
-                        pane.tag_rect.min.y + 6,
-                        pane.tag_rect.max.x - 4,
-                        pane.tag_rect.min.y + 14,
-                    );
-                    scene.push(ScenePrimitive::Quad(Quad::new(marker, DIRTY_MARK)));
-                }
-                self.push_body(&mut scene, pane, doc);
-                self.push_scrollbar(&mut scene, pane);
+                fill(&mut scene, border, column.rect, BORDER_COLOR);
+                fill(&mut scene, pane.tag_rect, screen, TAG_BACK);
+                let rule = Rectangle::from_coords(
+                    pane.rect.min.x,
+                    pane.tag_rect.max.y,
+                    pane.rect.max.x,
+                    pane.body_all.min.y,
+                );
+                fill(&mut scene, rule, pane.rect, TAG_BORD);
+                self.push_text(&mut scene, fs, TextId::Tag(pane.id), TAG_HIGH);
+                self.push_button(&mut scene, pane.tag_rect.min, pane.rect, line_h, doc);
+                fill(&mut scene, pane.body_all, screen, BODY_BACK);
+                self.push_scrollbar(&mut scene, fs, pane.id);
+                self.push_text(&mut scene, fs, TextId::Body(pane.id), BODY_HIGH);
             }
         }
         scene
     }
 
-    fn push_body(&self, scene: &mut Scene, pane: &PaneLayout, doc: &Document) {
-        let lines = pane.frame.lines();
-        let total = lines.len().max(1);
-        let start = pane.scroll_line.min(total.saturating_sub(1));
-        for line in lines.iter().skip(start) {
-            let clipped = intersection(line.rect, pane.body_rect);
-            if clipped.is_empty() {
-                if line.rect.min.y >= pane.body_rect.max.y {
-                    break;
-                }
-                continue;
-            }
-            let width = line.content_width().max(8);
-            let text_rect = Rectangle::from_coords(
-                clipped.min.x,
-                clipped.min.y + LINE_HEIGHT / 2 - 1,
-                (clipped.min.x + width).min(clipped.max.x),
-                clipped.min.y + LINE_HEIGHT / 2 + 2,
-            );
-            scene.push(ScenePrimitive::Quad(Quad::new(text_rect, TEXT_MARK)));
+    fn push_button(
+        &self,
+        scene: &mut Scene,
+        at: Point,
+        clip: Rectangle,
+        line_h: i32,
+        doc: &crate::fs::Document,
+    ) {
+        let all = Rectangle::new(at, at.add(Point::new(SCROLL_WID + 2, line_h + 1)));
+        let Some(all) = all.intersect(clip) else { return };
+        scene.push(ScenePrimitive::Quad(Quad::new(all, TAG_BACK)));
+        let framed = Rectangle::from_coords(all.min.x, all.min.y, all.max.x - 2, all.max.y);
+        scene.push(ScenePrimitive::Quad(
+            Quad::new(framed, TAG_BACK).with_border(TAG_BORD, [2.0; 4]),
+        ));
+        let scratch = doc.path.ends_with('/') || doc.path.ends_with("+Errors");
+        if doc.dirty && !scratch {
+            fill(scene, framed.inset(2), framed, MOD_BUTTON);
         }
+    }
 
-        if doc.sel.q0 < doc.sel.q1 {
-            let first = doc.body.char_to_line(doc.sel.q0);
-            let last = doc.body.char_to_line(doc.sel.q1.saturating_sub(1));
-            for (line_index, line) in lines.iter().enumerate().skip(start) {
-                if line_index < first || line_index > last {
+    // Harvey `textscrdraw`: the bar in BORD, the visible part in BACK with a
+    // BORD line at its right.
+    fn push_scrollbar(&self, scene: &mut Scene, fs: &AcmeFs, id: WinId) {
+        let Some(pane) = fs.layout.pane(id) else { return };
+        let bar = pane.scroll_rect;
+        if bar.is_empty() {
+            return;
+        }
+        let (org, end) = self.visible_range(fs, id);
+        let total = fs.docs.get(&id).map_or(0, |doc| doc.body.len_chars());
+        fill(scene, bar, bar, BODY_BORD);
+        let thumb = scrpos(bar, org, end, total);
+        fill(scene, thumb, bar, BODY_BACK);
+        let edge = Rectangle::from_coords(thumb.max.x - 1, thumb.min.y, thumb.max.x, thumb.max.y);
+        fill(scene, edge, bar, BODY_BORD);
+    }
+
+    /// The runes a body shows: its origin and one past its last visible rune.
+    pub fn visible_range(&self, fs: &AcmeFs, id: WinId) -> (usize, usize) {
+        let Some(pane) = fs.layout.pane(id) else { return (0, 0) };
+        let lines = pane.frame.lines();
+        let rows = fs.layout.visible_lines(id);
+        let first = pane.scroll_line.min(lines.len().saturating_sub(1));
+        let org = lines.get(first).map_or(0, |line| line.start);
+        let last = (first + rows).min(lines.len());
+        let end = if last > first { lines[last - 1].end } else { org };
+        (org, end.max(org))
+    }
+
+    fn push_text(&self, scene: &mut Scene, fs: &AcmeFs, t: TextId, high: Color) {
+        let layout = &fs.layout;
+        let (Some(rect), Some(frame)) = (layout.text_rect(t), layout.frame(t)) else { return };
+        if rect.is_empty() {
+            return;
+        }
+        let (cell_w, line_h) = layout.metrics();
+        let first = layout.origin_line(t);
+        let rows = layout.rows_of(t);
+        let lines = frame.lines();
+        let sel = fs.sel_of(t);
+        for (row, line) in lines.iter().skip(first).take(rows).enumerate() {
+            let y = rect.min.y + row as i32 * line_h;
+            let (a, b) = (sel.q0.max(line.start), sel.q1.min(line.end));
+            if a < b {
+                let x0 = x_of(line, a, rect.min.x, cell_w);
+                let x1 = if b > line.content_end {
+                    rect.max.x
+                } else {
+                    x_of(line, b, rect.min.x, cell_w)
+                };
+                fill(scene, Rectangle::from_coords(x0, y, x1, y + line_h), rect, high);
+            }
+            self.push_line(scene, line, rect, y);
+        }
+        if sel.is_empty()
+            && let Some(p) = layout.pt_of_char(t, sel.q0)
+        {
+            let x = p.x - 1;
+            let tick = Rectangle::from_coords(x, p.y, (x + FRTICKW).min(rect.max.x), p.y + line_h);
+            let clip = Rectangle::from_coords(rect.min.x - 1, rect.min.y, rect.max.x, rect.max.y);
+            let Some(tick) = tick.intersect(clip) else { return };
+            let mid = FRTICKW / 2;
+            fill(
+                scene,
+                Rectangle::from_coords(x + mid, p.y, x + mid + 1, p.y + line_h),
+                tick,
+                TEXT,
+            );
+            fill(scene, Rectangle::from_coords(x, p.y, x + FRTICKW, p.y + FRTICKW), tick, TEXT);
+            let bottom = p.y + line_h;
+            fill(
+                scene,
+                Rectangle::from_coords(x, bottom - FRTICKW, x + FRTICKW, bottom),
+                tick,
+                TEXT,
+            );
+        }
+    }
+
+    // One line's glyphs as merged horizontal runs per pixel row.
+    fn push_line(&self, scene: &mut Scene, line: &FrameLine, rect: Rectangle, y: i32) {
+        let height = self.font.height().max(1) as usize;
+        let cell_w = self.font.width();
+        let mut rows: Vec<Vec<(i32, i32)>> = vec![Vec::new(); height];
+        let chars: Vec<char> = line.text.chars().collect();
+        let mut k = 0;
+        for span in &line.spans {
+            for j in 0..span.end.saturating_sub(span.start) {
+                let Some(&ch) = chars.get(k) else { break };
+                k += 1;
+                if ch == '\t' {
                     continue;
                 }
-                let highlight = intersection(
-                    Rectangle::from_coords(
-                        line.rect.min.x,
-                        line.rect.min.y,
-                        line.rect.max.x,
-                        line.rect.max.y,
-                    ),
-                    pane.body_rect,
-                );
-                if !highlight.is_empty() {
-                    scene.push(ScenePrimitive::Quad(Quad::new(highlight, SELECTION)));
+                let x = rect.min.x + span.x + j as i32 * cell_w;
+                for run in self.font.runs(ch).iter() {
+                    let Some(row) = rows.get_mut(run.y as usize) else { continue };
+                    let (x0, x1) = (x + run.x0, x + run.x1);
+                    match row.last_mut() {
+                        Some(last) if last.1 >= x0 => last.1 = last.1.max(x1),
+                        _ => row.push((x0, x1)),
+                    }
                 }
+            }
+        }
+        for (dy, runs) in rows.into_iter().enumerate() {
+            let yy = y + dy as i32;
+            for (x0, x1) in runs {
+                fill(scene, Rectangle::from_coords(x0, yy, x1, yy + 1), rect, TEXT);
             }
         }
     }
 
-    fn push_scrollbar(&self, scene: &mut Scene, pane: &PaneLayout) {
-        let track = Rectangle::from_coords(
-            pane.body_rect.max.x - 7,
-            pane.body_rect.min.y,
-            pane.body_rect.max.x - 2,
-            pane.body_rect.max.y,
-        );
-        if track.is_empty() {
-            return;
-        }
-        scene.push(ScenePrimitive::Quad(Quad::new(track, SCROLL_TRACK)));
-        let total = pane.frame.line_count().max(1);
-        let visible = (track.dy() / LINE_HEIGHT).max(1) as usize;
-        let thumb_h = ((track.dy() as usize * visible.min(total)) / total).max(12) as i32;
-        let range = (track.dy() - thumb_h).max(0) as f32;
-        let offset = if total <= visible {
-            0
-        } else {
-            (pane.scroll_line as f32 / (total - visible) as f32 * range).round() as i32
+    fn scrollbar_hit(&self, fs: &AcmeFs, point: Point) -> Option<WinId> {
+        let id = fs.layout.pane_at(point)?;
+        fs.layout.pane(id)?.scroll_rect.contains(point).then_some(id)
+    }
+
+    // Harvey `textscroll`: 1 back, 2 absolute, 3 forward.
+    fn scroll_click(&self, fs: &mut AcmeFs, id: WinId, button: u8, point: Point) -> usize {
+        let (_, line_h) = fs.layout.metrics();
+        let Some(pane) = fs.layout.pane(id) else { return 0 };
+        let bar = pane.scroll_rect;
+        let current = pane.scroll_line;
+        let total = pane.frame.line_count();
+        let lines = (((point.y - bar.min.y) / line_h).max(1)) as usize;
+        let target = match button {
+            1 => current.saturating_sub(lines),
+            2 => total * (point.y - bar.min.y).max(0) as usize / bar.dy().max(1) as usize,
+            _ => current + lines,
         };
-        scene.push(ScenePrimitive::Quad(Quad::new(
-            Rectangle::from_coords(
-                track.min.x,
-                track.min.y + offset,
-                track.max.x,
-                track.min.y + offset + thumb_h,
-            ),
-            SCROLL_THUMB,
-        )));
+        fs.layout.scroll_to(id, target);
+        fs.layout.pane(id).map_or(0, |pane| pane.scroll_line)
+    }
+
+    // Tag scroll strips hold the button, not text.
+    fn text_hit(&self, fs: &AcmeFs, point: Point) -> Option<(TextId, usize)> {
+        let t = fs.layout.text_at(point)?;
+        let rect = fs.layout.text_rect(t)?;
+        if point.x < rect.min.x {
+            return None;
+        }
+        Some((t, fs.layout.char_of_pt(t, point)?))
     }
 
     /// Route a 3-button chord into the acme model at its pointer position.
     pub fn route_chord(&self, fs: &mut AcmeFs, event: &ChordEvent) -> AcmeChordOutcome {
-        let point =
-            Point::new(event.position.x.0.round() as i32, event.position.y.0.round() as i32);
-        let Some(win) = fs.layout.pane_at(point) else {
-            return AcmeChordOutcome::None;
-        };
-        fs.layout.focus(win);
+        let point = pt(event.position);
+        if let Some(win) = self.scrollbar_hit(fs, point) {
+            let button = match event.chord {
+                Chord::Exec => 2,
+                Chord::Plumb => 3,
+                _ => return AcmeChordOutcome::None,
+            };
+            let line = self.scroll_click(fs, win, button, point);
+            return AcmeChordOutcome::Scrolled { win, line };
+        }
+        let Some((t, q)) = self.text_hit(fs, point) else { return AcmeChordOutcome::None };
+        if let Some(id) = t.window() {
+            fs.layout.focus(id);
+        }
         match event.chord {
-            Chord::Exec => {
-                let Some(command) = self.target_text(fs, win, point) else {
-                    return AcmeChordOutcome::None;
-                };
-                let builtin = fs.apply_tag_command(win, &command);
-                fs.emit_event(win, 'M', 'x', 0, 0, 0, &command);
-                if builtin {
-                    AcmeChordOutcome::Executed { win, command }
-                } else {
-                    AcmeChordOutcome::Run { win, command }
-                }
-            }
-            Chord::Plumb => {
-                let Some(token) = self.target_text(fs, win, point) else {
-                    return AcmeChordOutcome::None;
-                };
-                fs.look(win, &token);
-                fs.emit_event(win, 'M', 'l', 0, 0, 0, &token);
-                AcmeChordOutcome::Plumbed { win, token }
-            }
+            Chord::Exec => match fs.execute(t, q, q, false) {
+                Action::Delivered { win } => AcmeChordOutcome::Delivered { win },
+                Action::Builtin { command } => AcmeChordOutcome::Executed { text: t, command },
+                Action::Run { win, command } => AcmeChordOutcome::Run { win, command },
+                Action::Exit => AcmeChordOutcome::Exit,
+                Action::None | Action::Looked { .. } => AcmeChordOutcome::None,
+            },
+            Chord::Plumb => match fs.look3(t, q, q, false) {
+                Action::Delivered { win } => AcmeChordOutcome::Delivered { win },
+                Action::Looked { token } => AcmeChordOutcome::Plumbed { text: t, token },
+                _ => AcmeChordOutcome::None,
+            },
             Chord::Snarf => {
-                let Some(doc) = fs.docs.get_mut(&win) else {
-                    return AcmeChordOutcome::None;
-                };
-                let range = if doc.sel.q0 < doc.sel.q1 {
-                    doc.sel
-                } else {
-                    let Some(word) = word_range(doc, point_in_body(fs.layout.pane(win), point))
-                    else {
-                        return AcmeChordOutcome::None;
-                    };
-                    word
-                };
-                let text = doc.body.slice_chars(range);
-                if text.is_empty() {
+                let t = self.drag.get().map_or(t, |(anchor, _)| anchor);
+                let range = fs.sel_of(t);
+                if range.is_empty() {
                     return AcmeChordOutcome::None;
                 }
-                fs.snarf = text.clone().into_bytes();
-                doc.body.remove_chars(range);
-                doc.sel = RuneRange::caret(range.q0);
-                doc.dirty = true;
-                let body = doc.body.as_string();
-                fs.layout.set_pane_text(win, &body);
-                fs.emit_event(win, 'M', 'x', range.q0, range.q1, 0, "Snarf");
-                AcmeChordOutcome::Cut { win, range, text }
+                let snarf: String = fs.runes_of(t)[range.q0..range.q1].iter().collect();
+                fs.snarf = snarf.clone().into_bytes();
+                fs.replace_text(t, range, "", 'M');
+                fs.set_sel(t, RuneRange::caret(range.q0));
+                AcmeChordOutcome::Cut { text: t, range, snarf }
             }
             Chord::Paste => {
-                let text = String::from_utf8_lossy(&fs.snarf).into_owned();
-                if text.is_empty() {
+                let t = self.drag.get().map_or(t, |(anchor, _)| anchor);
+                let snarf = String::from_utf8_lossy(&fs.snarf).into_owned();
+                if snarf.is_empty() {
                     return AcmeChordOutcome::None;
                 }
-                let Some(doc) = fs.docs.get_mut(&win) else {
-                    return AcmeChordOutcome::None;
-                };
-                let range = doc.sel;
-                let q0 = range.q0.min(doc.body.len_chars());
-                doc.body.replace_chars(range, &text);
-                let added = text.chars().count();
-                let new_sel = RuneRange::new(q0, q0 + added);
-                doc.sel = new_sel;
-                doc.dirty = true;
-                let body = doc.body.as_string();
-                fs.layout.set_pane_text(win, &body);
-                fs.emit_event(win, 'M', 'i', q0, q0, 0, &text.replace('\n', " "));
-                AcmeChordOutcome::Pasted { win, range: new_sel, text }
+                let range = fs.replace_text(t, fs.sel_of(t), &snarf, 'M');
+                fs.set_sel(t, range);
+                AcmeChordOutcome::Pasted { text: t, range, snarf }
             }
         }
     }
 
-    /// Feed one record through `window` and route its chords and wheel steps.
+    /// Feed one record through `window` and route its buttons and wheel steps.
     pub fn handle_mouse(
         &self,
         fs: &mut AcmeFs,
@@ -296,8 +444,7 @@ impl AcmeGpuiView {
     ) -> Vec<AcmeInputOutcome> {
         if packet.buttons & (SCROLL_UP | SCROLL_DOWN) != 0 {
             // `page` steps by the hovered pane's rows, not the whole window's.
-            let at = window.local_position(packet.xy);
-            let point = Point::new(at.x.0.round() as i32, at.y.0.round() as i32);
+            let point = pt(window.local_position(packet.xy));
             if let Some(win) = fs.layout.pane_at(point) {
                 window.set_viewport_rows(fs.layout.visible_lines(win) as u64);
             }
@@ -314,65 +461,73 @@ impl AcmeGpuiView {
                     }
                 }
                 PlatformEvent::MouseDown(down) if down.button == MouseButton::Left => {
-                    if let Some((win, caret)) = self.select_at(fs, down.position) {
-                        out.push(AcmeInputOutcome::Selected { win, caret });
-                    }
+                    out.extend(self.press(fs, down.position, down.click_count));
                 }
+                PlatformEvent::MouseMove(moved)
+                    if moved.pressed_button == Some(MouseButton::Left) =>
+                {
+                    out.extend(self.sweep(fs, moved.position));
+                }
+                PlatformEvent::MouseUp(up) if up.button == MouseButton::Left => self.drag.set(None),
                 _ => {}
             }
         }
         out
     }
 
-    /// Focus the window under `position` and put its caret there.
+    /// Button 1 down: scroll back in a scroll bar, else select in a text.
+    pub fn press(
+        &self,
+        fs: &mut AcmeFs,
+        position: GpuiPoint<Pixels>,
+        clicks: usize,
+    ) -> Option<AcmeInputOutcome> {
+        let point = pt(position);
+        if let Some(win) = self.scrollbar_hit(fs, point) {
+            let line = self.scroll_click(fs, win, 1, point);
+            return Some(AcmeInputOutcome::Scrolled { win, line });
+        }
+        let (t, q) = self.text_hit(fs, point)?;
+        if let Some(id) = t.window() {
+            fs.layout.focus(id);
+        }
+        fs.layout.typing = Some(t);
+        let range = if clicks >= 2 { fs.double_click(t, q) } else { RuneRange::caret(q) };
+        fs.set_sel(t, range);
+        self.drag.set((clicks < 2).then_some((t, q)));
+        Some(AcmeInputOutcome::Selected { text: t, range: fs.sel_of(t) })
+    }
+
+    /// Button 1 held and moved: extend the selection from where it went down.
+    pub fn sweep(&self, fs: &mut AcmeFs, position: GpuiPoint<Pixels>) -> Option<AcmeInputOutcome> {
+        let (t, anchor) = self.drag.get()?;
+        let q = fs.layout.char_of_pt(t, pt(position))?;
+        fs.set_sel(t, RuneRange::new(anchor, q));
+        Some(AcmeInputOutcome::Selected { text: t, range: fs.sel_of(t) })
+    }
+
+    /// Focus the text under `position` and put its caret there.
     pub fn select_at(
         &self,
         fs: &mut AcmeFs,
         position: GpuiPoint<Pixels>,
-    ) -> Option<(WinId, usize)> {
-        let point = Point::new(position.x.0.round() as i32, position.y.0.round() as i32);
-        let win = fs.layout.pane_at(point)?;
-        fs.layout.focus(win);
-        let pane = fs.layout.pane(win)?;
-        let doc = fs.docs.get_mut(&win)?;
-        let caret = if pane.body_rect.contains(point) {
-            pane.frame.charofpt(point).min(doc.body.len_chars())
-        } else {
-            doc.sel.q1
-        };
-        doc.sel = RuneRange::caret(caret);
-        Some((win, caret))
+    ) -> Option<(TextId, usize)> {
+        let outcome = self.press(fs, position, 1);
+        self.drag.set(None);
+        match outcome? {
+            AcmeInputOutcome::Selected { text, range } => Some((text, range.q0)),
+            _ => None,
+        }
     }
 
-    /// Type one rune into the focused window's body at its selection.
-    pub fn type_rune(&self, fs: &mut AcmeFs, rune: char) -> Option<WinId> {
-        let win = fs.layout.focused()?;
-        let doc = fs.docs.get_mut(&win)?;
-        let sel = doc.sel.clamp(doc.body.len_chars());
-        let (q0, text) = match rune {
-            '\x08' if sel.q0 == sel.q1 && sel.q0 > 0 => {
-                doc.body.remove_chars(RuneRange::new(sel.q0 - 1, sel.q0));
-                (sel.q0 - 1, None)
-            }
-            '\x08' => {
-                doc.body.remove_chars(sel);
-                (sel.q0, None)
-            }
-            ch if ch == '\n' || ch == '\t' || !ch.is_control() => {
-                doc.body.replace_chars(sel, ch.encode_utf8(&mut [0; 4]));
-                (sel.q0 + 1, Some(ch))
-            }
-            _ => return None,
-        };
-        doc.sel = RuneRange::caret(q0);
-        doc.dirty = true;
-        let body = doc.body.as_string();
-        fs.layout.set_pane_text(win, &body);
-        match text {
-            Some(ch) => fs.emit_event(win, 'K', 'I', q0 - 1, q0, 0, &ch.to_string()),
-            None => fs.emit_event(win, 'K', 'D', q0, sel.q1.max(q0 + 1), 0, ""),
-        }
-        Some(win)
+    /// Type one rune into the text last clicked, else the focused body.
+    pub fn type_rune(&self, fs: &mut AcmeFs, rune: char) -> Option<TextId> {
+        let t = fs
+            .layout
+            .typing
+            .filter(|t| fs.text_of(*t).is_some())
+            .or_else(|| fs.layout.focused().map(TextId::Body))?;
+        fs.type_rune(t, rune).then_some(t)
     }
 
     /// Apply one already-scaled wheel step to the hovered pane without
@@ -382,12 +537,12 @@ impl AcmeGpuiView {
         fs: &mut AcmeFs,
         event: &ScrollWheelEvent,
     ) -> Option<(WinId, usize)> {
-        let point =
-            Point::new(event.position.x.0.round() as i32, event.position.y.0.round() as i32);
+        let point = pt(event.position);
         let win = fs.layout.pane_at(point)?;
+        let (_, line_h) = fs.layout.metrics();
         let lines = match event.delta {
             ScrollDelta::Lines { y, .. } => y,
-            ScrollDelta::Pixels { y, .. } => y / LINE_HEIGHT as f32,
+            ScrollDelta::Pixels { y, .. } => y / line_h as f32,
         };
         let step = lines.abs().round() as usize;
         let current = fs.layout.pane(win)?.scroll_line;
@@ -395,22 +550,6 @@ impl AcmeGpuiView {
             if lines > 0.0 { current.saturating_sub(step) } else { current.saturating_add(step) };
         fs.layout.scroll_to(win, target);
         Some((win, fs.layout.pane(win)?.scroll_line))
-    }
-
-    fn target_text(&self, fs: &AcmeFs, win: WinId, point: Point) -> Option<String> {
-        let doc = fs.docs.get(&win)?;
-        if doc.sel.q0 < doc.sel.q1 {
-            let text = doc.body.slice_chars(doc.sel);
-            if !text.trim().is_empty() {
-                return Some(text.trim().to_owned());
-            }
-        }
-        let pane = fs.layout.pane(win)?;
-        if pane.tag_rect.contains(point) {
-            let char_at = ((point.x - pane.tag_rect.min.x) / 8).max(0) as usize;
-            return word_at(&pane.tag, char_at);
-        }
-        word_range(doc, Some(pane.frame.charofpt(point))).map(|range| doc.body.slice_chars(range))
     }
 
     /// Present the scene through a testable seam.
@@ -422,67 +561,4 @@ impl AcmeGpuiView {
         presenter.resize(self.screen.dx().max(1) as u32, self.screen.dy().max(1) as u32)?;
         presenter.render(&self.build_scene(fs))
     }
-}
-
-fn point_in_body(pane: Option<&PaneLayout>, point: Point) -> Option<usize> {
-    pane.map(|pane| pane.frame.charofpt(point))
-}
-
-fn word_range(doc: &Document, at: Option<usize>) -> Option<RuneRange> {
-    let at = at?;
-    let chars: Vec<char> = doc.body.as_str().chars().collect();
-    if chars.is_empty() {
-        return None;
-    }
-    let at = at.min(chars.len().saturating_sub(1));
-    if !is_word(chars[at]) {
-        return None;
-    }
-    let mut start = at;
-    while start > 0 && is_word(chars[start - 1]) {
-        start -= 1;
-    }
-    let mut end = at + 1;
-    while end < chars.len() && is_word(chars[end]) {
-        end += 1;
-    }
-    Some(RuneRange::new(start, end))
-}
-
-fn word_at(text: &str, at: usize) -> Option<String> {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() {
-        return None;
-    }
-    let at = at.min(chars.len().saturating_sub(1));
-    if !is_word(chars[at]) {
-        return None;
-    }
-    let mut start = at;
-    while start > 0 && is_word(chars[start - 1]) {
-        start -= 1;
-    }
-    let mut end = at + 1;
-    while end < chars.len() && is_word(chars[end]) {
-        end += 1;
-    }
-    Some(chars[start..end].iter().collect())
-}
-
-fn is_word(ch: char) -> bool {
-    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':' | '#' | '@')
-}
-
-fn intersection(a: Rectangle, b: Rectangle) -> Rectangle {
-    Rectangle::from_coords(
-        a.min.x.max(b.min.x),
-        a.min.y.max(b.min.y),
-        a.max.x.min(b.max.x),
-        a.max.y.min(b.max.y),
-    )
-}
-
-/// The acme layout rectangle for a column (used by tests and hit helpers).
-pub fn column_rect(layout: &AcmeLayout, index: usize) -> Option<Rectangle> {
-    layout.columns().get(index).map(|column| column.rect)
 }

@@ -65,7 +65,8 @@ fn the_pipe_served_tree_answers_version_attach_walk_and_read() {
     let seen = notified.clone();
     let server = spawn_server(
         fs.clone(),
-        server_end,
+        server_end.rx,
+        server_end.tx,
         Box::new(move || {
             seen.fetch_add(1, Ordering::SeqCst);
         }),
@@ -120,7 +121,7 @@ fn the_pipe_served_tree_answers_version_attach_walk_and_read() {
 fn cons_writes_land_in_the_errors_window() {
     let fs = Arc::new(Mutex::new(AcmeFs::new(Rectangle::from_coords(0, 0, 800, 600))));
     let (server_end, mut client) = duplex();
-    let server = spawn_server(fs.clone(), server_end, Box::new(|| {})).unwrap();
+    let server = spawn_server(fs.clone(), server_end.rx, server_end.tx, Box::new(|| {})).unwrap();
     rpc(&mut client, Msg::Tversion { tag: 0, msize: 8216, version: b"9P2000".to_vec() });
     rpc(
         &mut client,

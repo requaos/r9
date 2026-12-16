@@ -4,9 +4,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use acme::gpui_view::{
-    AcmeChordOutcome, AcmeGpuiView, BODY_BG, SCROLL_THUMB, SCROLL_TRACK, SELECTION,
+    AcmeChordOutcome, AcmeGpuiView, BODY_BACK, BODY_BORD, BODY_HIGH, TAG_BACK, TEXT,
 };
-use acme::{AcmeFs, RuneRange};
+use acme::{AcmeFs, RuneRange, TextId};
 use r9_draw::{Color, Rectangle};
 use r9_gpui::scene::ScenePrimitive;
 use r9_gpui::{Chord, ChordEvent, Point, SoftwareScenePresenter, SoftwareSurface, px};
@@ -17,48 +17,50 @@ fn filesystem() -> (AcmeFs, u32) {
     (fs, id)
 }
 
-fn chord(chord: Chord, point: Point<r9_gpui::Pixels>) -> ChordEvent {
-    ChordEvent { chord, position: point, msec: 1 }
+fn chord(chord: Chord, point: r9_draw::Point) -> ChordEvent {
+    ChordEvent { chord, position: Point::new(px(point.x as f32), px(point.y as f32)), msec: 1 }
+}
+
+// Inside the body cell at `col`, `row`.
+fn body_cell(fs: &AcmeFs, id: u32, col: i32, row: i32) -> r9_draw::Point {
+    let (cw, lh) = fs.layout.metrics();
+    fs.layout.pane(id).unwrap().body_rect.min.add(r9_draw::Point::new(col * cw + 2, row * lh + 4))
 }
 
 #[test]
-fn scene_draws_columns_tags_bodies_scrollbars_and_selection() {
+fn scene_draws_backgrounds_scrollbar_selection_and_glyphs() {
     let (mut fs, id) = filesystem();
     fs.docs.get_mut(&id).unwrap().sel = RuneRange::new(0, 5);
     let view = AcmeGpuiView::new(fs.layout.screen());
     let scene = view.build_scene(&fs);
-    assert!(scene.len() > 6);
-    let mut selection_quads = 0;
-    let mut scroll_tracks = 0;
-    let mut scroll_thumbs = 0;
-    let mut body = 0;
-    for primitive in scene.primitives() {
-        if let ScenePrimitive::Quad(quad) = primitive {
-            selection_quads += usize::from(quad.background == SELECTION);
-            scroll_tracks += usize::from(quad.background == SCROLL_TRACK);
-            scroll_thumbs += usize::from(quad.background == SCROLL_THUMB);
-            body += usize::from(quad.background == BODY_BG);
-        }
-    }
-    assert_eq!(selection_quads, 1);
-    assert_eq!(scroll_tracks, 1);
-    assert_eq!(scroll_thumbs, 1);
-    assert_eq!(body, 1);
+    let count = |color: Color| {
+        scene
+            .primitives()
+            .iter()
+            .filter(|p| matches!(p, ScenePrimitive::Quad(q) if q.background == color))
+            .count()
+    };
+    assert_eq!(count(BODY_HIGH), 1);
+    assert!(count(BODY_BORD) >= 2, "scroll bar and thumb edge");
+    assert!(count(BODY_BACK) >= 2, "body and thumb");
+    assert!(count(TAG_BACK) >= 3);
+    assert!(count(TEXT) > 40, "glyph runs");
 }
 
 #[test]
 fn one_two_cuts_the_selection_to_snarf() {
     let (mut fs, id) = filesystem();
-    let point = fs.layout.pane(id).unwrap().body_rect.min.add(r9_draw::Point::new(20, 8));
+    let point = body_cell(&fs, id, 1, 0);
     fs.docs.get_mut(&id).unwrap().sel = RuneRange::new(0, 5);
     let view = AcmeGpuiView::new(fs.layout.screen());
-    let outcome = view.route_chord(
-        &mut fs,
-        &chord(Chord::Snarf, Point::new(px(point.x as f32), px(point.y as f32))),
-    );
+    let outcome = view.route_chord(&mut fs, &chord(Chord::Snarf, point));
     assert_eq!(
         outcome,
-        AcmeChordOutcome::Cut { win: id, range: RuneRange::new(0, 5), text: String::from("hello") }
+        AcmeChordOutcome::Cut {
+            text: TextId::Body(id),
+            range: RuneRange::new(0, 5),
+            snarf: String::from("hello")
+        }
     );
     assert_eq!(fs.docs[&id].body.as_str(), " world\nsecond line\nthird line\n");
     assert_eq!(fs.snarf, b"hello");
@@ -69,58 +71,102 @@ fn one_two_cuts_the_selection_to_snarf() {
 fn one_three_pastes_snarf_over_the_selection() {
     let (mut fs, id) = filesystem();
     fs.snarf = b"HELLO".to_vec();
-    let point = fs.layout.pane(id).unwrap().body_rect.min.add(r9_draw::Point::new(20, 8));
+    let point = body_cell(&fs, id, 1, 0);
     fs.docs.get_mut(&id).unwrap().sel = RuneRange::new(0, 5);
     let view = AcmeGpuiView::new(fs.layout.screen());
-    let outcome = view.route_chord(
-        &mut fs,
-        &chord(Chord::Paste, Point::new(px(point.x as f32), px(point.y as f32))),
-    );
+    let outcome = view.route_chord(&mut fs, &chord(Chord::Paste, point));
     assert_eq!(
         outcome,
         AcmeChordOutcome::Pasted {
-            win: id,
+            text: TextId::Body(id),
             range: RuneRange::new(0, 5),
-            text: String::from("HELLO")
+            snarf: String::from("HELLO")
         }
     );
     assert_eq!(fs.docs[&id].body.as_str(), "HELLO world\nsecond line\nthird line\n");
 }
 
 #[test]
-fn button_two_executes_a_selected_tag_command() {
+fn button_two_executes_the_word_under_the_pointer() {
     let (mut fs, id) = filesystem();
-    fs.docs.get_mut(&id).unwrap().body = acme::TextBuf::from_text("Snarf");
-    fs.layout.set_pane_text(id, "Snarf");
-    fs.docs.get_mut(&id).unwrap().sel = RuneRange::new(0, 5);
-    let point = fs.layout.pane(id).unwrap().body_rect.min.add(r9_draw::Point::new(20, 8));
+    fs.docs.get_mut(&id).unwrap().body = acme::TextBuf::from_text("x Snarf y");
+    fs.layout.set_pane_text(id, "x Snarf y");
+    fs.docs.get_mut(&id).unwrap().sel = RuneRange::new(0, 1);
     let view = AcmeGpuiView::new(fs.layout.screen());
-    let outcome = view.route_chord(
-        &mut fs,
-        &chord(Chord::Exec, Point::new(px(point.x as f32), px(point.y as f32))),
+    let at = body_cell(&fs, id, 4, 0);
+    let outcome = view.route_chord(&mut fs, &chord(Chord::Exec, at));
+    assert_eq!(
+        outcome,
+        AcmeChordOutcome::Executed { text: TextId::Body(id), command: String::from("Snarf") }
     );
-    assert_eq!(outcome, AcmeChordOutcome::Executed { win: id, command: String::from("Snarf") });
-    assert_eq!(fs.snarf, b"Snarf");
-    assert!(!fs.docs[&id].events.is_empty());
+    assert_eq!(fs.snarf, b"x");
+    assert!(fs.docs[&id].events.is_empty(), "no event client, no events");
 }
 
 #[test]
-fn button_three_plumbs_the_word_under_the_pointer() {
+fn button_two_on_a_tag_word_runs_that_word() {
     let (mut fs, id) = filesystem();
-    let tag = fs.layout.pane(id).unwrap().tag_rect;
-    let point = r9_draw::Point::new(tag.min.x + 40, tag.min.y + 8);
+    let (cw, lh) = fs.layout.metrics();
+    let tag = fs.layout.text_rect(TextId::Tag(id)).unwrap();
+    // " Del Snarf Put": `Put` starts at rune 11.
+    let point = tag.min.add(r9_draw::Point::new(12 * cw + 2, lh / 2));
+    let view = AcmeGpuiView::new(fs.layout.screen());
+    let outcome = view.route_chord(&mut fs, &chord(Chord::Exec, point));
+    assert_eq!(
+        outcome,
+        AcmeChordOutcome::Executed { text: TextId::Tag(id), command: "Put".into() }
+    );
+}
+
+#[test]
+fn button_two_in_the_row_tag_makes_a_column() {
+    let (mut fs, _) = filesystem();
+    let (cw, lh) = fs.layout.metrics();
+    let row = fs.layout.text_rect(TextId::RowTag).unwrap();
     let view = AcmeGpuiView::new(fs.layout.screen());
     let outcome = view.route_chord(
         &mut fs,
-        &chord(Chord::Plumb, Point::new(px(point.x as f32), px(point.y as f32))),
+        &chord(Chord::Exec, row.min.add(r9_draw::Point::new(2 * cw, lh / 2))),
     );
-    match outcome {
-        AcmeChordOutcome::Plumbed { win, token } => {
-            assert_eq!(win, id);
-            assert!(!token.is_empty());
-        }
-        other => panic!("unexpected outcome: {other:?}"),
-    }
+    assert_eq!(
+        outcome,
+        AcmeChordOutcome::Executed { text: TextId::RowTag, command: "Newcol".into() }
+    );
+    assert_eq!(fs.layout.column_count(), 2);
+    let exit = row.min.add(r9_draw::Point::new(26 * cw, lh / 2));
+    assert_eq!(view.route_chord(&mut fs, &chord(Chord::Exec, exit)), AcmeChordOutcome::Exit);
+}
+
+#[test]
+fn button_three_looks_up_the_word_under_the_pointer() {
+    let (mut fs, id) = filesystem();
+    let view = AcmeGpuiView::new(fs.layout.screen());
+    let at = body_cell(&fs, id, 2, 1);
+    let outcome = view.route_chord(&mut fs, &chord(Chord::Plumb, at));
+    assert_eq!(
+        outcome,
+        AcmeChordOutcome::Plumbed { text: TextId::Body(id), token: String::from("second") }
+    );
+}
+
+#[test]
+fn buttons_two_and_three_in_the_scroll_bar_jump_and_page() {
+    let mut fs = AcmeFs::new(Rectangle::from_coords(0, 0, 900, 600));
+    let text = (0..200).map(|line| format!("line {line}\n")).collect::<String>();
+    let id = fs.alloc_window("", &text, None);
+    let (_, lh) = fs.layout.metrics();
+    let bar = fs.layout.pane(id).unwrap().scroll_rect;
+    let view = AcmeGpuiView::new(fs.layout.screen());
+    let middle = r9_draw::Point::new(bar.min.x + 3, bar.min.y + bar.dy() / 2 + 1);
+    assert_eq!(
+        view.route_chord(&mut fs, &chord(Chord::Exec, middle)),
+        AcmeChordOutcome::Scrolled { win: id, line: 100 }
+    );
+    let down = r9_draw::Point::new(bar.min.x + 3, bar.min.y + 4 * lh + 1);
+    assert_eq!(
+        view.route_chord(&mut fs, &chord(Chord::Plumb, down)),
+        AcmeChordOutcome::Scrolled { win: id, line: 104 }
+    );
 }
 
 #[test]
@@ -132,8 +178,7 @@ fn scroll_position_moves_the_visible_line_window() {
     assert_eq!(fs.layout.pane(id).unwrap().scroll_line, 40);
     assert!(fs.layout.visible_lines(id) > 0);
     let view = AcmeGpuiView::new(fs.layout.screen());
-    let scene = view.build_scene(&fs);
-    assert!(!scene.is_empty());
+    assert_eq!(view.visible_range(&fs, id).0, fs.layout.pane(id).unwrap().frame.lines()[40].start);
 }
 
 #[test]

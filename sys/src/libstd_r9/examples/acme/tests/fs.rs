@@ -229,19 +229,19 @@ fn body_writes_emit_events_and_event_writes_dispatch() {
         &[
             version(0),
             attach(1, 0),
-            walk(2, 0, 1, &["1", "body"]),
-            open(3, 1, r9_9p::ORDWR),
-            write(4, 1, "hello"),
-            walk(5, 0, 2, &["1", "event"]),
-            open(6, 2, r9_9p::OREAD),
+            walk(2, 0, 2, &["1", "event"]),
+            open(3, 2, r9_9p::OREAD),
+            walk(4, 0, 1, &["1", "body"]),
+            open(5, 1, r9_9p::ORDWR),
+            write(6, 1, "hello"),
             read(7, 2, 0, 256),
             walk(8, 0, 3, &["1", "event"]),
             open(9, 3, r9_9p::ORDWR),
-            write(10, 3, "Mx0 0 0 4 Del\n"),
+            write(10, 3, "Mx1 4\n"),
         ],
     );
     let event = String::from_utf8(rread(&replies[7])).unwrap();
-    assert_eq!(event, "Mi0 0 0 5 hello\n");
+    assert_eq!(event, "FI0 5 0 5 hello\n");
     assert!(fs.docs.is_empty(), "the Del event closed the window");
     assert!(matches!(replies[10], Msg::Rwrite { .. }));
 }

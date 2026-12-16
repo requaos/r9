@@ -11,9 +11,10 @@ use r9_draw::input::MouseEvent;
 use r9_draw::{Color, Display, Rectangle};
 use r9_gpui::{PresentedFrame, PresenterError, R9Window, SoftwareSurface, px};
 
+use crate::font::AcmeFont;
 use crate::fs::AcmeFs;
 use crate::gpui_view::{AcmeChordOutcome, AcmeGpuiView, AcmeInputOutcome};
-use crate::layout::{LINE_HEIGHT, WinId};
+use crate::layout::WinId;
 
 /// One event for the main loop.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,8 +39,8 @@ pub trait Host {
     fn reattach(&mut self) -> io::Result<Rectangle>;
     /// The input/presentation window over screen rectangle `rect`.
     fn window(&mut self, rect: Rectangle) -> R9Window;
-    /// Run an external command for window `win`.
-    fn run(&mut self, win: WinId, command: &str);
+    /// Run an external command, for window `win` when it has one.
+    fn run(&mut self, win: Option<WinId>, command: &str);
 }
 
 /// The dispatcher: the shared model, its view and the window.
@@ -55,28 +56,59 @@ fn local(rect: Rectangle) -> Rectangle {
 }
 
 impl<H: Host> App<H> {
-    /// Lay acme out over the window at screen rectangle `rect`.
-    pub fn new(fs: Arc<Mutex<AcmeFs>>, mut host: H, rect: Rectangle) -> Self {
+    /// Lay acme out over the window at screen rectangle `rect`, with the
+    /// builtin face.
+    pub fn new(fs: Arc<Mutex<AcmeFs>>, host: H, rect: Rectangle) -> Self {
+        Self::with_font(fs, host, rect, Rc::new(AcmeFont::builtin()))
+    }
+
+    /// Lay acme out drawing with `font`.
+    pub fn with_font(
+        fs: Arc<Mutex<AcmeFs>>,
+        mut host: H,
+        rect: Rectangle,
+        font: Rc<AcmeFont>,
+    ) -> Self {
         let window = host.window(rect);
-        window.set_line_height(px(LINE_HEIGHT as f32));
-        let view = AcmeGpuiView::new(local(rect));
-        lock(&fs).layout.set_screen(local(rect));
+        window.set_line_height(px(font.height() as f32));
+        {
+            let mut model = lock(&fs);
+            model.layout.set_metrics(font.width(), font.height());
+            model.layout.set_screen(local(rect));
+        }
+        let view = AcmeGpuiView::with_font(local(rect), font);
         Self { fs, view, window, host }
+    }
+
+    // Commands and `Exit` that arrived through `event` writes.
+    fn drain_requests(&mut self) -> Step {
+        let (runs, exit) = {
+            let mut fs = lock(&self.fs);
+            (fs.pending_runs.drain(..).collect::<Vec<_>>(), std::mem::take(&mut fs.exit_requested))
+        };
+        if exit {
+            return Step::Quit;
+        }
+        for (win, command) in runs {
+            self.host.run(win, &command);
+        }
+        Step::Redraw
     }
 
     /// Apply one input event.
     pub fn dispatch(&mut self, input: Input) -> io::Result<Step> {
         match input {
-            Input::Changed => Ok(Step::Redraw),
+            Input::Changed => Ok(self.drain_requests()),
             Input::Key(rune) => {
                 let typed = self.view.type_rune(&mut lock(&self.fs), rune);
                 Ok(if typed.is_some() { Step::Redraw } else { Step::Idle })
             }
             Input::Mouse(event) if event.resized => {
                 let rect = self.host.reattach()?;
+                let font = self.view.font_rc();
                 self.window = self.host.window(rect);
-                self.window.set_line_height(px(LINE_HEIGHT as f32));
-                self.view = AcmeGpuiView::new(local(rect));
+                self.window.set_line_height(px(font.height() as f32));
+                self.view = AcmeGpuiView::with_font(local(rect), font);
                 lock(&self.fs).layout.set_screen(local(rect));
                 Ok(Step::Redraw)
             }
@@ -86,11 +118,7 @@ impl<H: Host> App<H> {
                 for outcome in outcomes {
                     match outcome {
                         AcmeInputOutcome::Chord(AcmeChordOutcome::None) => {}
-                        AcmeInputOutcome::Chord(AcmeChordOutcome::Run { command, .. })
-                            if command == "Exit" =>
-                        {
-                            return Ok(Step::Quit);
-                        }
+                        AcmeInputOutcome::Chord(AcmeChordOutcome::Exit) => return Ok(Step::Quit),
                         AcmeInputOutcome::Chord(AcmeChordOutcome::Run { win, command }) => {
                             self.host.run(win, &command);
                             step = Step::Redraw;
