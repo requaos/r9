@@ -17,7 +17,7 @@ use port::dat::{
 };
 use port::mcslock::LockNode;
 use port::namec::{self, NamecMode, PATHMAX};
-use port::pgrp::{MAFTER, MBEFORE, MMASK, MORDER};
+use port::pgrp::{MAEAD, MAFTER, MBEFORE, MMASK, MORDER};
 use port::println;
 
 use crate::dat::Ureg;
@@ -914,6 +914,7 @@ fn sys_fversion(frame: &mut Ureg, proc: &mut Proc) -> u64 {
 /// must be a 9P connection (auto-version when fversion never ran),
 /// Tattach with afid = NOFID (afd != -1 is loud-unsupported — the
 /// no-auth era), then the mount-table insertion at the resolved target.
+/// `MAEAD` seals the session first (`port::mesh::aead_mount`).
 fn sys_mount(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 5) else {
         return err(proc, "mount: bad argument block");
@@ -925,6 +926,9 @@ fn sys_mount(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         (args[3] & 0xffff_ffff) as u32,
         args[4],
     );
+    // MAEAD selects the session, never the mount entry: strip it first.
+    let aead = flag & MAEAD != 0;
+    let flag = flag & !MAEAD;
     if flag & !MMASK != 0 || (flag & MORDER) == (MBEFORE | MAFTER) {
         return err(proc, "mount: bad flags");
     }
@@ -946,12 +950,48 @@ fn sys_mount(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         Ok(s) => s,
         Err(msg) => return err(proc, msg),
     };
+    let spec = if aead {
+        match port::mesh::parse_aead_spec(&aname) {
+            Ok(spec) => Some(spec),
+            Err(msg) => return err(proc, msg),
+        }
+    } else {
+        None
+    };
 
     let Some(mut chan) = proc.fd_take(fd) else {
         return err(proc, "mount: bad fd");
     };
     let source = chan.path.clone();
-    // `sealed` is true only for a mount that completed 9P2000.aead (MAEAD, not yet in tree).
+    if let Some(spec) = &spec {
+        // The sealed leg: a network conversation is mountable only this way.
+        let (Some(slash), Some(dot)) = (proc.slash.as_ref(), proc.dot.as_ref()) else {
+            proc.fd_store(fd, chan);
+            return err(proc, "mount: no namespace (pre-exec)");
+        };
+        let pg = proc.pgrp.clone();
+        let sealed = port::mesh::aead_mount(&mut chan, spec, || {
+            port::mesh::open_factotum_rpc(slash, dot, &pg)
+        });
+        let mut mnt_chan = match sealed {
+            Ok(c) => c,
+            Err(msg) => {
+                proc.fd_store(fd, chan);
+                return err(proc, msg);
+            }
+        };
+        // The session completed 9P2000.aead: the gate's sealed verdict.
+        let legacy_wire = port::legacy_9p::mount_gate(&chan, proc.no_legacy, true);
+        proc.fd_store(fd, chan);
+        mnt_chan.untrusted_wire = match legacy_wire {
+            Ok(legacy) => legacy,
+            Err(msg) => {
+                port::namec::close_chan(&mnt_chan);
+                return err(proc, msg);
+            }
+        };
+        return finish_mount(proc, mnt_chan, &old, flag, &source, &spec.aname);
+    }
     let legacy_wire = match port::legacy_9p::mount_gate(&chan, proc.no_legacy, false) {
         Ok(legacy) => legacy,
         Err(msg) => {
@@ -988,12 +1028,24 @@ fn sys_mount(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         Err(msg) => return err(proc, msg),
     };
     mnt_chan.untrusted_wire = legacy_wire;
+    finish_mount(proc, mnt_chan, &old, flag, &source, &aname)
+}
 
+/// sys_mount's last step for either leg: resolve the target, insert the
+/// entry, and label it for #p/N/ns.
+fn finish_mount(
+    proc: &mut Proc,
+    mut mnt_chan: Chan,
+    old: &[u8],
+    flag: u32,
+    source: &[u8],
+    aname: &[u8],
+) -> u64 {
     let (Some(slash), Some(dot)) = (proc.slash.as_ref(), proc.dot.as_ref()) else {
         port::namec::close_chan(&mnt_chan);
         return err(proc, "mount: no namespace (pre-exec)");
     };
-    let tgt = match namec::namec(&old, slash, dot, &proc.pgrp, NamecMode::MountTarget) {
+    let tgt = match namec::namec(old, slash, dot, &proc.pgrp, NamecMode::MountTarget) {
         Ok(c) => c,
         Err(msg) => {
             port::namec::close_chan(&mnt_chan);
@@ -1008,7 +1060,7 @@ fn sys_mount(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let result = guard.bind_reclaim(mnt_chan, &tgt, flag);
     if result.is_ok() {
         // What #p/N/ns names this mount by: the service file and the spec.
-        guard.label_mount(root.0, root.1, &source, &aname);
+        guard.label_mount(root.0, root.1, source, aname);
     }
     drop(guard);
     port::namec::close_chan(&tgt);

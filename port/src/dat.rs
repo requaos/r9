@@ -102,6 +102,9 @@ pub const MCREATE: u32 = 0x0004;
 pub const MCACHE: u32 = 0x0010;
 /// `MNT_MESH_SOFT`: bypass a degraded mesh peer instead of wedging.
 pub const MNT_MESH_SOFT: u32 = 0x0020;
+/// `MAEAD`: mount(2) only — run the `9P2000.aead` client bootstrap over the
+/// fd through the caller's `/mnt/factotum/rpc`; never stored on an entry.
+pub const MAEAD: u32 = 0x0040;
 pub const MORDER: u32 = 0x0003;
 pub const MMASK: u32 = 0x0037;
 
