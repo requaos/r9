@@ -152,3 +152,101 @@ belongs to the cpusrv/mesh-session owner.  cpusrv's client-asserted `uname`
 `a_tampered_or_rolled_back_directory_fails_closed`.  The cmdlib libauth half
 (`auth_chuid`) is on the H20.6 branch, not this base, so the chuid step
 itself is not exercised here.  The cap string and caphash registration are.
+
+## Step 4: passphrase vault and getkey prompt
+
+### KDF (owner Q2): done, Argon2id
+
+- `argon2 = "=0.6.0"` (RustCrypto, MIT OR Apache-2.0), `default-features =
+  false, features = ["alloc", "zeroize"]`.  It is a factotum-only dependency:
+  the kernel `crypto/` crate is untouched.  It adds `argon2 0.6.0` and
+  `blake2 0.11.0`, sharing digest 0.11 with crypto's sha2, plus
+  `cpufeatures` on x86.
+- `audit_licenses.py`: PASS after `--write` (501/501 crates; the
+  `THIRD_PARTY_LICENSES.md` rows regenerated).
+- `cargo xtask std --program factotum` builds for x86-64 and aarch64.
+- Parameters: `vault::DEFAULT_KDF` = Argon2id v0x13, m = 19 MiB, t = 2,
+  p = 1 (the RustCrypto/OWASP baseline; one constant).  They are stored in
+  the vault header and authenticated by the tag.  `vault::MAX_KDF` (256 MiB,
+  t = 16, p = 8) caps what `open` will compute before the tag is checked.
+
+### Vault format (`factotum::vault`)
+
+```
+"R9VAULT\n" | version 1 | kdf 1 (Argon2id) | m_kib u32 | t u32 | p u32
+| salt[16] | nonce[12] | ct_len u32 | ct | tag[32]          (LE integers)
+```
+
+The Argon2id root goes through HKDF-SHA256 to give a ChaCha20 key and a
+keyed-BLAKE3 key.  The tag covers every byte before it (encrypt-then-MAC,
+crypto's primitives, the same construction as the auxtools secstore vault).
+The plaintext is factotum `key` lines.
+
+API: `seal(pass, plaintext, KdfParams, salt, nonce)`, `open(pass, raw) ->
+Plaintext` (zeroed on drop), `vault_params(raw)`, and
+`unlock(ctx, path, pass)`.  `unlock` refuses the whole vault, before
+loading any of it, when:
+
+- a line is not a `key` line;
+- a key is not a mesh key (MESH-ONLY);
+- a `mesh_id` has no cert (only CA-certified identity);
+- the cert does not bind the line's `!priv`;
+- the cert fails to verify against the vault's or the ring's `mesh_ca` and
+  the CRL.
+
+A vault may hold a NODE cert (the unattended node vault), so `unlock` does
+not require `USER`.  The login checks (`USER`, a directory entry) belong to
+the handshake `need=user` and to step 5.
+
+### factotum entry points
+
+- ctl `unlock vault=<path> !passphrase=<p>`.
+- `factotum -v <vault>`: at start-up, Harvey's secstore loop on `/dev/cons`
+  with `rawon` (`passphrase for <vault>: `; a wrong passphrase reprompts and
+  an empty one quits).  Harvey's factotum has no vault flag, so `-v` is r9's.
+- `factotum -g 'params'`: Harvey `askuser`, i.e. `promptforkey`
+  (`!Adding key: …`, then the public queries, then the `!` queries under
+  `rawon`, then `!`) followed by `sendkey` to `<mtpt>/factotum/ctl`.  `-g`
+  no longer refuses.
+- `getkey::rpc_with_getkey(rpc, request, getkey, tries)`: libauth
+  `auth_rpc`'s `needkey` → `auth_getkey` → retry loop, bounded.  cmdlib has
+  no `auth` module on this base (it is on the H20.6 branch), so the helper
+  lives in factotum.  When H20.6 lands, `auth_getkey` should be a thin
+  `factotum -g` spawn around it.
+- `getkey::Cons` is the console seam (`write`, `read_byte`, `set_raw`).
+  `readcons` follows Harvey's editing: `\b`, `^U`, DEL/EOF to cancel, and an
+  empty line takes the default.
+
+Not done: the blocking `/mnt/factotum/needkey` reader protocol (an rpc
+parked until a getkey agent answers by tag).  `r9_9p::serve` is
+synchronous, so a `needkey` reply is still returned at once (as
+`rpc.rs:324` notes) and the client-side retry loop does the work.  The
+`needkey` and `confirm` files stay inert.
+
+### Tests (factotum, host; 46 total)
+
+- `vault::tests`: round trip, wrong passphrase, tamper (header, KDF
+  parameters, ciphertext, tag, magic, truncation, oversized parameters),
+  and the default parameters.
+- `getkey::tests`: promptforkey with a fake console (raw only for `!`, never
+  echoed), line kill and cancel, the unlock retry loop, and the needkey retry.
+- `noise_ik_tests`:
+  - `a_vault_unlocks_into_factotum_and_its_key_logs_in`: a wrong passphrase
+    loads nothing; the unlocked key completes a `need=user` login as
+    `alice`.
+  - `a_tampered_or_foreign_vault_is_refused`: tampered, wrong `!priv`,
+    certless, non-mesh key, and foreign CA.
+  - `the_passphrase_prompt_unlocks_through_a_fake_console`.
+
+## Verification (steps 2-4)
+
+- crypto `cargo test`: green (userdir 6).
+- domctl `cargo test --lib`: 25.
+- factotum `cargo test --lib`: 46.
+- clippy: no new warnings in the touched code.
+- `cargo xtask check`: rc=0.
+- `cargo test -p xtask`: green.
+- `cargo xtask test-user`: rc=0.
+- `audit_licenses.py`: PASS.
+- `cargo xtask std` for factotum and domctl on x86-64 and aarch64: built.
+- No QEMU gate was run.

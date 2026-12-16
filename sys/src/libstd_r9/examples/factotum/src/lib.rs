@@ -14,10 +14,12 @@ pub mod cap;
 pub mod des;
 pub mod env;
 pub mod fs;
+pub mod getkey;
 pub mod keyring;
 pub mod ndb;
 pub mod proto;
 pub mod rpc;
+pub mod vault;
 pub mod wire;
 
 #[cfg(test)]
@@ -1348,7 +1350,7 @@ mod noise_ik_tests {
         assert_eq!(ai.cuid, b"4011");
         assert_eq!(ai.suid, b"4011");
 
-        let err = login(&mut ctx, &server_start(" need=user")).err().expect("refused");
+        let err = login(&mut ctx, &server_start(" need=user")).expect_err("refused");
         assert!(err.contains("uid 4011 has no directory entry"), "{err}");
     }
 
@@ -1356,10 +1358,10 @@ mod noise_ik_tests {
     fn need_user_refuses_a_node_certificate_and_node_peers_get_no_authinfo() {
         let mut ctx = Ctx::new();
         add_mesh_keys(&mut ctx);
-        let err = login(&mut ctx, &server_start(" need=user")).err().expect("refused");
+        let err = login(&mut ctx, &server_start(" need=user")).expect_err("refused");
         assert!(err.contains("need=user refuses a node certificate"), "{err}");
         client_cert(&mut ctx, 0, CertFlags::NODE | CertFlags::USER);
-        let err = login(&mut ctx, &server_start(" need=user")).err().expect("uid 0 refused");
+        let err = login(&mut ctx, &server_start(" need=user")).expect_err("uid 0 refused");
         assert!(err.contains("node certificate (uid 0)"), "{err}");
 
         client_cert(&mut ctx, 1001, CertFlags::NODE);
@@ -1383,16 +1385,116 @@ mod noise_ik_tests {
         assert!(login(&mut ctx, &server_start("")).is_ok());
 
         publish_users(&mut ctx, USERS, 4);
-        let err = login(&mut ctx, &server_start("")).err().expect("rollback refused");
+        let err = login(&mut ctx, &server_start("")).expect_err("rollback refused");
         assert!(err.contains("older than accepted seq 5"), "{err}");
 
         publish_users(&mut ctx, USERS, 6);
         ctx.env.files.insert("/n/dom/users".to_string(), b"1001:mallory::\n".to_vec());
-        let err = login(&mut ctx, &server_start("")).err().expect("tamper refused");
+        let err = login(&mut ctx, &server_start("")).expect_err("tamper refused");
         assert!(err.contains("users directory refused"), "{err}");
 
         ctx.env.files.remove("/n/dom/users.sig");
-        let err = login(&mut ctx, &server_start("")).err().expect("missing sig refused");
+        let err = login(&mut ctx, &server_start("")).expect_err("missing sig refused");
         assert!(err.contains("users read failed"), "{err}");
+    }
+
+    fn vault_bytes(lines: &str, pass: &[u8]) -> Vec<u8> {
+        use crate::vault::{TEST_KDF, seal};
+        seal(pass, lines.as_bytes(), TEST_KDF, [3; 16], [4; 12]).unwrap()
+    }
+
+    fn user_vault_lines(uid: u32) -> String {
+        format!(
+            "key proto=mesh_ca dom={DOM} kid=1 epoch=1 pub={}\nkey proto=mesh_id role=client dom={DOM} !priv={} cert={}\n",
+            authority_pub_hex(),
+            hex(&CLIENT_SEED),
+            cert_hex_flags(CLIENT_SEED, 9, uid, CertFlags::NODE | CertFlags::USER)
+        )
+    }
+
+    /// The machine's keys without the user's: the server identity and peers.
+    fn machine_keys(ctx: &mut Ctx) {
+        add_mesh_keys(ctx);
+        ctx.ctl(&format!("delkey proto=mesh_id role=client dom={DOM}"));
+    }
+
+    fn unlock(ctx: &mut Ctx, line: &str) -> Result<(), String> {
+        ctx.with(|c| ctl_write(c, line, false))
+    }
+
+    #[test]
+    fn a_vault_unlocks_into_factotum_and_its_key_logs_in() {
+        use crate::wire::AuthInfo;
+        let mut ctx = Ctx::new();
+        machine_keys(&mut ctx);
+        ctx.env.files.insert("/usr/alice/lib/mesh.vault".into(), vault_bytes(&user_vault_lines(1001), b"pw"));
+        let before = ctx.ring.len();
+        let err = unlock(&mut ctx, "unlock vault=/usr/alice/lib/mesh.vault !passphrase=nope").unwrap_err();
+        assert!(err.contains("wrong passphrase"), "{err}");
+        assert_eq!(ctx.ring.len(), before, "a wrong passphrase loads nothing");
+
+        unlock(&mut ctx, "unlock vault=/usr/alice/lib/mesh.vault !passphrase=pw").unwrap();
+        let mut fss = FsState::new("glenda".to_string());
+        let mut out = [0u8; 8192];
+        let n = crate::rpc::read_key_list(&ctx.ring, "glenda", false, &mut fss, &mut out);
+        let listed = String::from_utf8_lossy(&out[..n]);
+        assert!(listed.contains("proto=mesh_id role=client") && listed.contains("!priv?"), "{listed}");
+        assert!(!listed.contains(&hex(&CLIENT_SEED)), "the unlocked seed is never echoed");
+
+        ctx.ctl(&format!("key proto=mesh_users dom={DOM} path=/n/dom/users"));
+        publish_users(&mut ctx, USERS, 1);
+        let (mut server, _) = login(&mut ctx, &server_start(" need=user")).expect("login");
+        let raw = ctx.rpc(&mut server, b"authinfo");
+        let (ai, _) = AuthInfo::decode(strip(&raw, b"ok ")).unwrap();
+        assert_eq!(ai.cuid, b"alice");
+    }
+
+    #[test]
+    fn a_tampered_or_foreign_vault_is_refused() {
+        let mut ctx = Ctx::new();
+        machine_keys(&mut ctx);
+        let before = ctx.ring.len();
+        let mut tampered = vault_bytes(&user_vault_lines(1001), b"pw");
+        let last = tampered.len() - 40;
+        tampered[last] ^= 1;
+        ctx.env.files.insert("/v/tampered".into(), tampered);
+        assert!(unlock(&mut ctx, "unlock vault=/v/tampered !passphrase=pw").unwrap_err().contains("altered"));
+
+        // A !priv the cert does not bind, an uncertified key, a non-mesh key
+        // and a cert from another authority are all refused before loading.
+        let wrong_priv = user_vault_lines(1001).replace(&hex(&CLIENT_SEED), &hex(&[0x77; 32]));
+        let certless = format!("key proto=mesh_id role=client dom={DOM} !priv={}\n", hex(&CLIENT_SEED));
+        let pass = "key proto=pass user=alice !password=x\n".to_string();
+        let foreign = user_vault_lines(1001).replace(&authority_pub_hex(), &hex(&DalekEd25519.pubkey_from_seed(&[0x99; 32])));
+        for (name, lines, want) in [
+            ("wrong", wrong_priv, "does not bind"),
+            ("certless", certless, "CA-certified"),
+            ("pass", pass, "only mesh keys"),
+            ("foreign", foreign, "cert refused"),
+        ] {
+            ctx.env.files.insert(format!("/v/{name}"), vault_bytes(&lines, b"pw"));
+            let err = unlock(&mut ctx, &format!("unlock vault=/v/{name} !passphrase=pw")).unwrap_err();
+            assert!(err.contains(want), "{name}: {err}");
+            assert_eq!(ctx.ring.len(), before, "{name}: nothing loads");
+        }
+        assert!(unlock(&mut ctx, "unlock vault=/v/none !passphrase=pw").is_err());
+        assert!(unlock(&mut ctx, "unlock vault=/v/wrong").unwrap_err().contains("no !passphrase"));
+    }
+
+    #[test]
+    fn the_passphrase_prompt_unlocks_through_a_fake_console() {
+        use crate::getkey::{tests::FakeCons, unlock_prompt};
+        let mut ctx = Ctx::new();
+        machine_keys(&mut ctx);
+        ctx.env.files.insert("/v/alice".into(), vault_bytes(&user_vault_lines(1001), b"s3cret"));
+        let mut cons = FakeCons::new(b"guess\ns3cret\n");
+        unlock_prompt(&mut cons, "/v/alice", |pass| {
+            ctx.with(|c| crate::vault::unlock(c, "/v/alice", pass)).map(|_| ())
+        })
+        .unwrap();
+        assert!(cons.out.contains("passphrase for /v/alice: <rawon>"), "{}", cons.out);
+        assert!(!cons.out.contains("s3cret") && !cons.out.contains("guess"), "never echoed");
+        assert!(cons.out.contains("wrong passphrase"), "{}", cons.out);
+        assert!(ctx.ring.keys().iter().any(|k| k.attr.find_val("role") == Some("client")));
     }
 }

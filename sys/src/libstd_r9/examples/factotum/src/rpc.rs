@@ -566,6 +566,18 @@ pub fn ctl_write<E: Env>(
                 None => Ok(()),
             }
         }
+        "unlock" => {
+            let mut attr = AttrList::parse(rest);
+            let path = attr.find_val("vault").ok_or("unlock: no vault=")?.to_string();
+            let result = match attr.find_val("!passphrase") {
+                Some(pass) => crate::vault::unlock(ctx, &path, pass.as_bytes()).map(|_| ()),
+                None => Err("unlock: no !passphrase=".to_string()),
+            };
+            for a in attr.0.iter_mut() {
+                crate::keyring::zeroize_string(&mut a.val);
+            }
+            result
+        }
         _ => Err("unknown verb".to_string()),
     }
 }

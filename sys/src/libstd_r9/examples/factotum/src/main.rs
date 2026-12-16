@@ -3,7 +3,9 @@
 //!
 //! Parses Plan 9 flags (`-DSdknpu -a authaddr -m mtpt -s service`) plus r9's
 //! `-L` (run the legacy p9sk1/p9any ticket line; off by default, since the
-//! mesh domain authority is r9's only identity root), opens
+//! mesh domain authority is r9's only identity root) and `-v vault` (unlock
+//! a passphrase vault of mesh keys at start; `-g params` prompts for a key on
+//! `/dev/cons` and sends it to `<mtpt>/factotum/ctl`), opens
 //! `#¤/caphash`, loads `-S` NVRAM only under `-L` and posts `/srv/<service>`
 //! (`0666 | OCEXEC | ORCLOSE`), forks the daemon child (`std::os::r9::fork`,
 //! the single `unsafe` block in this crate), isolates the child with
@@ -27,6 +29,7 @@ mod r9_shell {
     use factotum::cap::SHA1_LEN;
     use factotum::env::Env;
     use factotum::fs::{FactotumConfig, FactotumFs};
+    use factotum::getkey::{Cons, prompt_for_key, unlock_prompt};
     use factotum::ndb;
     use factotum::wire::{AERRLEN, AUTH_ERR, AUTH_OK, NVRSAFE_LEN, Nvrsafe, TICKETLEN, TICKREQLEN};
     use r9_cmdlib::{ArgParser, quote};
@@ -212,6 +215,74 @@ mod r9_shell {
         }
     }
 
+    /// `/dev/cons` with `rawon`/`rawoff` on `/dev/consctl` (Harvey `readcons`).
+    struct R9Cons {
+        cons: Option<File>,
+        ctl: Option<File>,
+    }
+
+    impl R9Cons {
+        fn open() -> Self {
+            Self { cons: OpenOptions::new().read(true).write(true).open("/dev/cons").ok(), ctl: None }
+        }
+    }
+
+    impl Cons for R9Cons {
+        fn write(&mut self, text: &str) {
+            match self.cons {
+                Some(ref mut f) => {
+                    let _ = f.write_all(text.as_bytes());
+                }
+                None => eprint!("{text}"),
+            }
+        }
+
+        fn read_byte(&mut self) -> Option<u8> {
+            let mut b = [0u8; 1];
+            match self.cons {
+                Some(ref mut f) => (f.read(&mut b).ok()? == 1).then_some(b[0]),
+                None => (io::stdin().read(&mut b).ok()? == 1).then_some(b[0]),
+            }
+        }
+
+        fn set_raw(&mut self, raw: bool) {
+            if raw {
+                self.ctl = OpenOptions::new().write(true).open("/dev/consctl").ok();
+                if let Some(ref mut c) = self.ctl {
+                    let _ = c.write_all(b"rawon");
+                }
+            } else if let Some(mut c) = self.ctl.take() {
+                let _ = c.write_all(b"rawoff");
+            }
+        }
+    }
+
+    /// `factotum -g params` (Harvey `askuser`): prompt on the console and
+    /// send the key to the mounted factotum's ctl.
+    fn askuser(argv0: &str, params: &str, mtpt: &str) -> ExitCode {
+        let mut cons = R9Cons::open();
+        let mut line = match prompt_for_key(&mut cons, params, &read_user()) {
+            Ok(line) => line,
+            Err(e) => {
+                eprintln!("{argv0}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let ctl = format!("{mtpt}/factotum/ctl");
+        let sent = OpenOptions::new()
+            .write(true)
+            .open(&ctl)
+            .and_then(|mut f| f.write_all(line.as_bytes()));
+        line.replace_range(.., &"\0".repeat(line.len()));
+        match sent {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{argv0}: sending key to factotum ({ctl}): {e}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+
     fn read_user() -> String {
         match std::fs::read("/dev/user") {
             Ok(bytes) => {
@@ -292,7 +363,7 @@ mod r9_shell {
     }
 
     fn usage(argv0: &str) -> ExitCode {
-        eprintln!("usage: {argv0} [-DLSdknpu] [-a authaddr] [-m mtpt] [-s service]");
+        eprintln!("usage: {argv0} [-DLSdknpu] [-a authaddr] [-m mtpt] [-s service] [-v vault]");
         eprintln!("or    {argv0} -g 'params'");
         ExitCode::FAILURE
     }
@@ -312,6 +383,7 @@ mod r9_shell {
         let mut service: Option<String> = None;
         let mut sflag = false;
         let mut uflag = false;
+        let mut vault: Option<String> = None;
 
         let mut parser = ArgParser::new(&rest);
         while let Some(opt) = parser.next_flag() {
@@ -342,13 +414,19 @@ mod r9_shell {
                     Err(_) => return usage(&argv0),
                 },
                 'u' => uflag = true,
+                'v' => match parser.earg() {
+                    Ok(v) => vault = Some(v.to_string()),
+                    Err(_) => return usage(&argv0),
+                },
                 _ => return usage(&argv0),
             }
         }
         let operands = parser.operands();
         if gflag {
-            eprintln!("{argv0}: -g interactive key prompting is not supported in plan 06-01");
-            return ExitCode::FAILURE;
+            if operands.len() != 1 {
+                return usage(&argv0);
+            }
+            return askuser(&argv0, &operands[0], &mtpt);
         }
         if !operands.is_empty() {
             return usage(&argv0);
@@ -387,6 +465,15 @@ mod r9_shell {
             && let Err(e) = fs.ctl_write(&line)
         {
             eprintln!("factotum warning: cannot add nvram key: {e}");
+        }
+        // Harvey's secstore start-up loop, for the local vault: an empty
+        // passphrase starts factotum without the vault's keys.
+        if let Some(ref path) = vault {
+            let mut cons = R9Cons::open();
+            match unlock_prompt(&mut cons, path, |pass| fs.unlock_vault(path, pass).map(|_| ())) {
+                Ok(()) => {}
+                Err(e) => eprintln!("factotum warning: vault {path} not unlocked: {e}"),
+            }
         }
 
         let (server_end, client_end) = match io::pipe() {
