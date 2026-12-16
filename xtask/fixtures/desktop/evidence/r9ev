@@ -48,10 +48,30 @@ fn ev_point {
 	cat $cfg/current
 }
 
+# H21 (bootarg r9ev_nomousex=1, before rio starts): a mode-000 file bound over
+# /dev/draw/mousex, so rio's open is refused as on a kernel without #i/mousex.
+fn refuse_mousex {
+	cu mkdir -p $ev/nomousex
+	echo -n >$ev/nomousex/mousex
+	if(bind $ev/nomousex/mousex /dev/draw/mousex && cu chmod 000 $ev/nomousex/mousex)
+		echo 'nomousex=bound' /dev/draw/mousex
+	if not echo 'nomousex=bind-failed' /dev/draw/mousex
+}
+
+# From the desktop: the open rio made at startup, repeated (never blocks: the stub
+# refuses with permission denied, a live mousex held by rio answers "in use").
+fn ev_nomousex {
+	echo 'r9ev_nomousex='$"r9ev_nomousex
+	ls -l /dev/draw/mousex
+	if(cat /dev/draw/mousex >[2=1] >$ev/mousex.read) echo 'mousex_open=opened'
+	if not echo 'mousex_open=refused'
+}
+
 # A fresh writable tree gets the classic configuration and `r9-rebuild install`;
 # if install fails the classic case is staged by rc so rio still has a generation.
 fn ev_provision {
 	cu mkdir -p $ev
+	if(~ $r9ev_nomousex 1) refuse_mousex
 	if(! cu test -d $cfg/generations){
 		ramfs -m /cfg
 		cu mkdir -p $cfg
@@ -169,7 +189,7 @@ if(~ $#* 0 1){
 tag=$1
 cmd=$2
 shift 2
-if(! ~ $cmd provision probe ps gens stage point putasset useconfig rebuild mvcheck offset cat reader dumpreader snarf clock){
+if(! ~ $cmd provision probe ps gens stage point putasset useconfig rebuild mvcheck offset cat reader dumpreader snarf clock nomousex){
 	echo r9ev: unknown command $cmd >[1=2]
 	exit usage
 }

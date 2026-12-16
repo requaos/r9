@@ -580,3 +580,62 @@ fn modifier_warning_survives_rebuild() {
     let _ = fresh.feed(none);
     assert!(fresh.take_modifier_warning());
 }
+
+/// H21: the evidence harness's §5 traces as a legacy `/dev/mouse` source delivers them
+/// (no modifier snapshot; key events make no pointer record) under the example bindings
+/// and the default 55 ms window. Deduplicated wire masks, before rio's scroll inversion;
+/// they match `LEGACY_EXPECT` in nix/gates/desktop-evidence-qmp.py.
+#[test]
+fn legacy_source_runs_the_evidence_traces_without_modifiers() {
+    const UP: u32 = 8;
+    type Step = (u64, u32, i32);
+    let traces: &[(&str, &[Step], &str)] = &[
+        ("ctrl-right-ctrlup-move", &[(0, R, 0), (132, R, 12), (144, 0, 12)], "4,0"),
+        ("ctrl-right-rightup-first", &[(0, R, 0), (72, 0, 0)], "4,0"),
+        ("right-then-ctrl", &[(0, R, 0), (192, 0, 0)], "4,0"),
+        ("left-right-quick", &[(0, L | R, 0), (80, L, 0), (92, 0, 0)], "2,0"),
+        ("right-left-quick", &[(0, L | R, 0), (80, R, 0), (92, 0, 0)], "2,0"),
+        ("left-delayed-right", &[(0, L, 0), (212, L | R, 0), (304, L, 0), (376, 0, 0)], "1,5,1,0"),
+        ("shift-right-cut", &[(0, R, 0), (92, 0, 0)], "4,0"),
+        ("meta-left-paste", &[(0, L, 0), (92, 0, 0)], "1,0"),
+        (
+            "left-held-ctrl-right",
+            &[(0, L, 0), (174, L | R, 0), (266, L, 0), (338, 0, 0)],
+            "1,5,1,0",
+        ),
+        ("alt-left-b3", &[(0, L, 0), (92, 0, 0)], "1,0"),
+        ("ctrl-alt-middle-b1", &[(0, M, 0), (104, 0, 0)], "2,0"),
+        ("physical-middle", &[(0, M, 0), (80, 0, 0)], "2,0"),
+        ("wheel-up", &[(0, UP, 0), (12, 0, 0)], "8,0"),
+        ("wheel-left-held", &[(0, L, 0), (80, L | UP, 0), (92, L, 0), (152, 0, 0)], "1,9,1,0"),
+    ];
+    let mut m = PointerMapper::from_bindings(&example(), 55, SLOP);
+    let mut warnings = 0;
+    let mut base = 1_000;
+    for (name, steps, expect) in traces {
+        let mut wire: Vec<i32> = Vec::new();
+        let mut moved = false;
+        for &(dt, buttons, x) in std::iter::once(&(0, 0, -5)).chain(steps.iter()) {
+            let at = base + dt;
+            let mut out = m.tick(at);
+            out.extend(m.feed(PhysicalSample { x, y: 0, buttons, modifiers: None, at }));
+            warnings += usize::from(m.take_modifier_warning());
+            for b in out.iter().map(LogicalSample::wire_buttons) {
+                if wire.last() == Some(&b) {
+                    moved |= b != 0;
+                } else {
+                    wire.push(b);
+                }
+            }
+        }
+        while wire.first() == Some(&0) {
+            wire.remove(0);
+        }
+        let got: Vec<String> = wire.iter().map(i32::to_string).collect();
+        assert_eq!(got.join(","), *expect, "{name}");
+        assert_eq!(moved, *name == "ctrl-right-ctrlup-move", "{name}: held motion");
+        assert!(m.is_neutral(), "{name}: stuck buttons");
+        base += 1_000;
+    }
+    assert_eq!(warnings, 1, "one modifier-bindings-ignored warning");
+}
