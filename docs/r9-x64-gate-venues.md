@@ -6,7 +6,7 @@ This page covers where and how to run the four x86_64 composed gates, and which 
 |---|---|---|---|
 | `boot-r9-smoke-x64` | [smoke-r9-x64.sh](../nix/gates/smoke-r9-x64.sh) | [smoke-r9.expect](../gates/x86_64/smoke-r9.expect) | `chain` + `cpu` (two legs) |
 | `boot-r9-net-smoke-x64` | [smoke-r9-net-x64.sh](../nix/gates/smoke-r9-net-x64.sh) | [smoke-r9-net.expect](../gates/x86_64/smoke-r9-net.expect) | `net` |
-| `boot-r9-auth-x64` | [smoke-r9-auth-x64.sh](../nix/gates/smoke-r9-auth-x64.sh) | [smoke-r9-auth.expect](../gates/x86_64/smoke-r9-auth.expect) | `auth` |
+| `boot-r9-auth-x64` | [smoke-r9-auth-x64.sh](../nix/gates/smoke-r9-auth-x64.sh) | [two-vm-l2-a.expect](../gates/mesh/two-vm-l2-a.expect), [two-vm-l2-b.expect](../gates/mesh/two-vm-l2-b.expect) (mesh-only) | `chain` (two guests) |
 | `boot-r9-tier1-x64` | [tier1-r9-x64.sh](../nix/gates/tier1-r9-x64.sh) | [tier1-r9.expect](../gates/x86_64/tier1-r9.expect) | `tier` |
 
 The apps exist only on `x86_64-linux`. The flake adds them under `optionalAttrs (system == "x86_64-linux")` because the BIOS ISO builder is the q35 channel's venue. On macOS they can run only inside an amd64 Linux container or VM.
@@ -28,7 +28,7 @@ Status: the venue-versus-code verdicts below are **pending H16**, the native amd
 - Run every app from the r9 checkout root. The scripts refuse to run when `$R9_ROOT/Cargo.toml` or the `xtask/manifests/amd64/<image>.toml` manifests are missing.
 - Flakes see only tracked or staged files. Commit or `git add` your changes before you run a gate.
 - The flake app's runtime inputs supply qemu, expect, procps (the survivor sweep), iproute2 (the hostfwd `ss` check) and the Rust toolchain for `cargo xtask image`. Nothing else needs to be installed on the host.
-- Allow for disk space and a first-run build: each gate bakes its image into `target/images/x86_64/*.paq`. Observed sizes were chain about 8 MB, cpu about 61 MB, auth about 33 MB, net about 14 MB and tier about 41 MB.
+- Allow for disk space and a first-run build: each gate bakes its image into `target/images/x86_64/*.paq`. Observed sizes were chain about 8 MB, cpu about 61 MB, net about 14 MB and tier about 41 MB.
 
 ## Per-gate settings
 
@@ -38,7 +38,7 @@ Every gate takes `R9_ACCEL=kvm|tcg` (default `kvm`), `R9_CPU` (default `host` un
 |---|---|---|---|---|
 | smoke-x64 | `R9_SMP`, default 2. Use `R9_SMP=1` for the single-CPU leg, which is what CI and every milestone run used | `R9_MEM` (default 1024M), `R9_MEM_PATH`, `R9_SMOKE_LOG`, `R9_CPU_LOG`, `R9_SMOKE_DRIVER`. The `boot-r9-smoke-x64-release` app runs the release kernel | `smoke-r9-x64/smoke-r9.log`, `smoke-r9-x64/smoke-r9-cpu.log` | 1504–2779 s. Includes the `cpu` image bake and one 600 s stage timeout |
 | net-smoke-x64 | fixed at 2 | `R9_MEM`, `R9_MEM_PATH`, `R9_QEMU_ARGV`, `R9_REQUIRE`, `R9_UEFI`, `R9_ISO_APPEND`, `R9_NET_LOG` | `smoke-r9-net-x64/smoke-r9-net.log` | 158–188 s, aborting at the first `netip: FAIL` |
-| auth-x64 | fixed at 2, with `-m 1024M` | `R9_AUTH_LOG`, `R9_AUTH_DRIVER`. The demo password is passed through a private temporary file that is removed at exit | `smoke-r9-auth-x64/smoke-r9-auth.log` | 789–829 s. Includes one 600 s stage timeout |
+| auth-x64 | two guests on a QEMU stream link | `R9_MESH_EXPECT=mounted` (default) or `refused` (mesh-only rewrite; the p9sk1 sweep and its demo password are retired) | `smoke-r9-auth-x64/` | not yet measured since the mesh-only rewrite |
 | tier1-x64 | fixed at 2, with `-m 1024M` | `R9_TIER1_LOG`, `R9_TIER1_DRIVER` | `tier1-r9-x64/tier1-r9.log` | 298–334 s |
 
 Native KVM and native TCG durations: pending H16.
@@ -58,7 +58,8 @@ On a KVM host, drop `R9_ACCEL=tcg`.
 
 Run these gates one after another, never in parallel on the same host or checkout:
 
-- The cpu leg of smoke-x64, net-smoke-x64 and auth-x64 all bind the fixed slirp hostfwd ports `127.0.0.1:17010` and `127.0.0.1:5670` ([config_q35.toml](../x86_64/lib/config_q35.toml)).
+- The cpu leg of smoke-x64 and net-smoke-x64 bind the fixed slirp hostfwd ports `127.0.0.1:17010` and `127.0.0.1:5670` ([config_q35.toml](../x86_64/lib/config_q35.toml)).
+- TODO(mesh-only): confirm which host ports or sockets the rewritten auth-x64 (two guests on a QEMU stream link) holds, and whether it may run beside the others.
 - All four gates rebuild images into the same `target/images/x86_64/`.
 - Under TCG, a second guest also steals CPU from the 600 s stage budget.
 
@@ -78,12 +79,12 @@ These were seen under Docker Desktop amd64 / Rosetta / TCG at `77f3fc6f` (main `
 
 | Gate | Signature | Explanation so far | Fix status | Verdict |
 |---|---|---|---|---|
-| smoke-x64 (cpu leg) | `smoke-r9-x64: TIMEOUT at stage: cpu-keyfs-ok` | H12: `/bin/hmntgen /mnt` never exited, which wedged cpurc. The Rust mntgen joined its server thread instead of detaching the way Harvey's `postmountsrv` does | The H12 userspace fix is merged (`eae30632` mntgen, `a540154a` paqfs) but not yet verified on target. The next blocker is that `hkeyfs` is no longer staged (H20.4 row below) | pending H16 |
-| auth-x64 | `smoke-r9-auth-x64: TIMEOUT at stage: keysread` | Same hmntgen wedge (H12), seen under `auth-sweep.rc` | As above | pending H16 |
+| smoke-x64 (cpu leg) | `smoke-r9-x64: TIMEOUT at stage: cpu-keyfs-ok` | H12: `/bin/hmntgen /mnt` never exited, which wedged cpurc. The Rust mntgen joined its server thread instead of detaching the way Harvey's `postmountsrv` does | Retired by the mesh-only gate re-scope: the cpu leg no longer runs keyfs or mntgen ([GATE-RESCOPE-MESH-ONLY.md](../.planning/desktop-milestone/GATE-RESCOPE-MESH-ONLY.md)). The H12 fix (`eae30632`, `a540154a`) stays merged | retired (mesh-only) |
+| auth-x64 | `smoke-r9-auth-x64: TIMEOUT at stage: keysread` | Same hmntgen wedge (H12), seen under `auth-sweep.rc` | Retired: `auth-sweep.rc` and the `auth` image are gone; the gate is now the certified x64 mesh | retired (mesh-only) |
 | net-smoke-x64 | `ipconfig: dhcp: dhcp recv: timeout`, then `netip: FAIL ipconfig` | H13: the Rust ipconfig had no `add :: ::` preconfig, freed its reply conv as soon as it announced it, and did not use headers mode. DISCOVER never reached the wire | Fixed in userspace by `e4ea190a` (H13; [H13-findings.md](../.planning/desktop-milestone/H13-findings.md)), not yet verified on target | pending H16 |
 | tier1-x64 | `T1-FAIL nm` (`nm: /lib/tier1/nm-input.6: not an ELF or Plan 9 a.out`), `post-pass FAILED — missing T1-OK nm` | Not yet root-caused (H11) | open | pending H16 |
 | tier1-x64 | `T1-FAIL fpprobe` (process exits with `note: bad note stack (stack spoofing refused)`) | Not yet root-caused (H11) | open | pending H16 |
-| smoke-x64 / auth-x64 (and services-x64) | keyfs/authsrv/exportfs/debug/secuser legs fail with "file does not exist" / not found | H20.4 stopped staging about 64 multi-call names that had no implementation, among them 33 auth names that pointed at `auxtools.elf` | Expected after H20.4 (`d9a0bac3`, on `integ/h20-wave1`). Waiting on an owner decision: port authsrv/keyfs/exportfs/secuser/debug, or allow a Harvey C exception | code, by design (not venue) |
+| smoke-x64 / auth-x64 (and services-x64) | keyfs/authsrv/exportfs/debug/secuser legs fail with "file does not exist" / not found | H20.4 stopped staging about 64 multi-call names that had no implementation, among them 33 auth names that pointed at `auxtools.elf` | Expected after H20.4 (`d9a0bac3`, on `integ/h20-wave1`). Owner decision MESH-ONLY: the authsrv/keyfs/secuser/debug legs are retired, and exportfs is restaged for local uses (H20.4 exportfs crate) | code, by design (not venue) |
 | any leg that starts `secstored` / `secstore -S` | prints why it refuses and exits 1 without listening | H20.6: r9 has no PAK, so secstored fails closed instead of serving unauthenticated | By design (`00860726`, on `integ/h20-wave1`) | code, by design (not venue) |
 
 When H16 lands, mark each "pending H16" row as one of:
