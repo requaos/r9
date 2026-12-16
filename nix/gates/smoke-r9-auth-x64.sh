@@ -2,6 +2,7 @@
 # Boot the amd64 auth image with a freshly generated domain. The driver checks the pairing
 # banner and noninteractive authentication sweep over serial. Pass the demo password by
 # private file path and remove that temporary file at exit.
+# Venues, R9_ACCEL per venue, cleanup and known failures: docs/r9-x64-gate-venues.md
 #
 # Env contract (the flake app apps.x86_64-linux.boot-r9-auth-x64
 # exports the package paths; a standalone run needs the same values):

@@ -59,6 +59,8 @@ Choose an app with `nix run .#<app>` from the checkout root. The [project status
 | x86_64 `q35` | `boot-r9-smoke-x64`, `boot-r9-std-x64`, `boot-r9-std-suite-x64` | Boot and native `std` on an `x86_64-linux` host |
 | x86_64 `q35` | `boot-r9-smp-stress-x64`, `boot-r9-mem-pressure-x64` | Scheduler stress and page reclaim on an `x86_64-linux` host |
 
+For where to run the x86_64 composed gates (KVM, TCG, CI, or an amd64 container on macOS) and their known failures, see [x64 composed gates: venues](docs/r9-x64-gate-venues.md).
+
 On `x86_64-linux`, `cargo xtask gate --arch x86-64` uses GRUB and nixpkgs `drawterm` to compare a `rio` session with a negative control. It defaults to KVM; pass `--accel tcg` for software emulation. [r9term](tools/r9term/) is the project's own terminal client. The `riscv64` port remains a [workspace member](Cargo.toml) outside the kernel gates.
 
 ## How it works

@@ -2,6 +2,7 @@
 # Exercise terminal and CPU startup with the same packaged kernel. Assemble separate chain
 # and cpu images; only the CPU ISO carries the `init=/amd64/init -c` append. The driver
 # checks each boot's serial markers.
+# Venues, R9_SMP/R9_ACCEL per venue, cleanup and known failures: docs/r9-x64-gate-venues.md
 #
 # Env contract (the flake app apps.x86_64-linux.boot-r9-smoke-x64
 # exports the package paths; a standalone run needs the same values):
