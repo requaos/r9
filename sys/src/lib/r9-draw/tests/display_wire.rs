@@ -126,7 +126,7 @@ fn ctl_record_round_trips_at_144_bytes() {
 }
 
 #[test]
-fn display_session_emits_b_y_d_f_v_in_order() {
+fn display_session_emits_b_y_b_d_f_v_in_order() {
     let recording = Recording::default();
     let mut display = Display::new(recording.clone(), Rectangle::from_coords(0, 0, 64, 64), RGBA32);
     let rect = Rectangle::from_coords(0, 0, 2, 2);
@@ -138,7 +138,7 @@ fn display_session_emits_b_y_d_f_v_in_order() {
 
     let bytes = recording.take();
     let ops = decode_ops(&bytes);
-    assert_eq!(ops, vec![b'b', b'y', b'd', b'f', b'v']);
+    assert_eq!(ops, vec![b'b', b'y', b'b', b'd', b'f', b'v']);
 
     let alloc = &bytes[..51];
     assert_eq!(u32::from_le_bytes(alloc[1..5].try_into().unwrap()), 10);
@@ -149,7 +149,7 @@ fn display_session_emits_b_y_d_f_v_in_order() {
     let y = &bytes[51..51 + 21 + 16];
     assert_eq!(&y[21..], &[0xFF; 16]);
 
-    let d = &bytes[51 + 37..51 + 37 + 37];
+    let d = &bytes[51 + 37 + 51..51 + 37 + 51 + 37];
     assert_eq!(d[0], b'd');
     assert_eq!(u32::from_le_bytes(d[5..9].try_into().unwrap()), 10);
 
@@ -165,7 +165,7 @@ fn fill_rect_uses_a_cached_replicated_tile() {
     display.screen.fill_rect(Rectangle::from_coords(1, 1, 8, 8), Color::BLACK).unwrap();
     display.flush().unwrap();
     let bytes = recording.take();
-    assert_eq!(decode_ops(&bytes), vec![b'b', b'd', b'd', b'v']);
+    assert_eq!(decode_ops(&bytes), vec![b'b', b'b', b'd', b'd', b'v']);
     let tile = &bytes[..51];
     assert_eq!(tile[14], 1);
     assert_eq!(u32::from_le_bytes(tile[47..51].try_into().unwrap()), Color::BLACK.0);
@@ -204,4 +204,50 @@ fn frame_selection_draws_the_high_color_tile() {
         bytes.windows(4).any(|window| window == high),
         "no ACCENT_BLUE highlight tile was allocated"
     );
+}
+
+fn packets(buf: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < buf.len() {
+        let len = packet_len(&buf[pos..]);
+        out.push(&buf[pos..pos + len]);
+        pos += len;
+    }
+    out
+}
+
+fn le32(p: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(p[at..at + 4].try_into().unwrap())
+}
+
+#[test]
+fn unmasked_draws_use_one_replicated_opaque_mask_never_id_0() {
+    let recording = Recording::default();
+    let mut display = Display::new(recording.clone(), Rectangle::from_coords(0, 0, 32, 32), RGBA32);
+    let rect = Rectangle::from_coords(0, 0, 2, 2);
+    let image = display.alloc_image(rect, RGBA32, false, Color::WHITE).unwrap();
+    display.screen.fill_rect(Rectangle::from_coords(0, 0, 8, 8), Color::BLACK).unwrap();
+    display.screen.draw(rect, &image, None, ZP).unwrap();
+    display.draw_screen(rect, &image, None, ZP).unwrap();
+    display.fill_screen(rect, Color::RED).unwrap();
+    drop(image);
+    drop(display);
+
+    let bytes = recording.take();
+    let all = packets(&bytes);
+    let draws: Vec<&[u8]> = all.iter().copied().filter(|p| p[0] == b'd').collect();
+    assert_eq!(draws.len(), 4);
+    let mask = le32(draws[0], 9);
+    assert_ne!(mask, 0);
+    assert!(draws.iter().all(|d| le32(d, 9) == mask));
+
+    let allocs: Vec<&[u8]> =
+        all.iter().copied().filter(|p| p[0] == b'b' && le32(p, 1) == mask).collect();
+    assert_eq!(allocs.len(), 1);
+    let alloc = allocs[0];
+    assert_eq!(alloc[14], 1, "replicated");
+    assert_eq!([le32(alloc, 15), le32(alloc, 19), le32(alloc, 23), le32(alloc, 27)], [0, 0, 1, 1]);
+    assert_eq!(le32(alloc, 47), 0xFFFF_FFFF);
+    assert!(all.iter().any(|p| p[0] == b'f' && le32(p, 1) == mask));
 }

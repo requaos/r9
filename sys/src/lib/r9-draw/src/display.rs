@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::marker::PhantomData;
 use std::rc::Rc;
 
-use crate::color::{Channel, Color};
+use crate::color::{Channel, Color, GREY8};
 use crate::damage::{CompositeSupport, DamageReader, DevDrawFiles, DrawFiles};
 use crate::font::Font;
 use crate::geom::{Point, Rectangle, ZP};
@@ -96,6 +96,7 @@ pub struct DisplayInner {
     pending: Vec<u8>,
     next_id: u32,
     color_tiles: HashMap<u32, u32>,
+    opaque: Option<u32>,
     screen_rect: Rectangle,
     screen_channel: Channel,
     client_id: Option<u32>,
@@ -113,6 +114,7 @@ impl DisplayInner {
             pending: Vec::with_capacity(4096),
             next_id: 10,
             color_tiles: HashMap::new(),
+            opaque: None,
             screen_rect,
             screen_channel,
             client_id: None,
@@ -160,11 +162,34 @@ impl DisplayInner {
         self.color_tiles.insert(color.0, id);
         Ok(id)
     }
+
+    /// libdraw's `display->opaque`: a 1×1 replicated white mask, since id 0
+    /// is the screen image and never means "no mask".
+    pub(crate) fn opaque_mask(&mut self) -> io::Result<u32> {
+        if let Some(id) = self.opaque {
+            return Ok(id);
+        }
+        let id = self.next_id();
+        let rect = Rectangle::from_coords(0, 0, 1, 1);
+        let clipr = Rectangle::from_coords(-BIG_COORD, -BIG_COORD, BIG_COORD, BIG_COORD);
+        let packet = wire::encode_alloc(id, 0, GREY8, true, rect, clipr, Color::WHITE.0);
+        self.queue(&packet)?;
+        self.opaque = Some(id);
+        Ok(id)
+    }
+
+    pub(crate) fn mask_or_opaque(&mut self, mask: Option<&Image>) -> io::Result<u32> {
+        match mask {
+            Some(mask) => Ok(mask.id()),
+            None => self.opaque_mask(),
+        }
+    }
 }
 
 impl Drop for DisplayInner {
     fn drop(&mut self) {
-        let ids: Vec<u32> = self.color_tiles.drain().map(|(_, id)| id).collect();
+        let mut ids: Vec<u32> = self.color_tiles.drain().map(|(_, id)| id).collect();
+        ids.extend(self.opaque.take());
         for id in ids {
             let _ = self.queue(&wire::encode_free(id));
         }
@@ -289,7 +314,8 @@ impl<T: DrawTransport + 'static> Display<T> {
     pub fn fill_screen(&self, r: Rectangle, color: Color) -> io::Result<()> {
         let mut inner = self.inner.borrow_mut();
         let tile = inner.color_tile(color)?;
-        let packet = wire::encode_draw(self.screen.id, tile, 0, r, ZP);
+        let mask = inner.opaque_mask()?;
+        let packet = wire::encode_draw(self.screen.id, tile, mask, r, ZP);
         inner.queue(&packet)
     }
 
@@ -301,9 +327,10 @@ impl<T: DrawTransport + 'static> Display<T> {
         mask: Option<&Image>,
         p0: Point,
     ) -> io::Result<()> {
-        let mask_id = mask.map_or(0, Image::id);
+        let mut inner = self.inner.borrow_mut();
+        let mask_id = inner.mask_or_opaque(mask)?;
         let packet = wire::encode_draw(self.screen.id, src.id(), mask_id, r, p0);
-        self.inner.borrow_mut().queue(&packet)
+        inner.queue(&packet)
     }
 
     /// Publish an image under a global `/dev/draw` name (`b'N'`).

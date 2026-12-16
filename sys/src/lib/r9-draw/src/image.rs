@@ -95,9 +95,10 @@ impl Image {
         if r.is_empty() {
             return Ok(());
         }
-        let mask_id = mask.map_or(0, Image::id);
+        let mut inner = self.inner.borrow_mut();
+        let mask_id = inner.mask_or_opaque(mask)?;
         let packet = wire::encode_draw(self.id, src.id, mask_id, r, p0);
-        self.inner.borrow_mut().queue(&packet)
+        inner.queue(&packet)
     }
 
     /// Fill `r` with a solid color through the display's replicated tile
@@ -108,7 +109,8 @@ impl Image {
         }
         let mut inner = self.inner.borrow_mut();
         let tile = inner.color_tile(color)?;
-        let packet = wire::encode_draw(self.id, tile, 0, r, ZP);
+        let mask = inner.opaque_mask()?;
+        let packet = wire::encode_draw(self.id, tile, mask, r, ZP);
         inner.queue(&packet)
     }
 
