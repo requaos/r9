@@ -134,10 +134,23 @@ fn random8<E: Env>(env: &mut E) -> [u8; 8] {
     out
 }
 
+/// The one domain the ring's enabled `mesh_id` keys name, for a `start`
+/// with no `dom` (a kernel `MAEAD` mount without `-k dom=`).
+fn sole_mesh_id_dom<E: Env>(ctx: &CoreCtx<'_, E>) -> Option<String> {
+    let mut doms = ctx
+        .ring
+        .keys()
+        .iter()
+        .filter(|k| k.proto == ProtoKind::MeshId && k.attr.find_val("disabled").is_none())
+        .filter_map(|k| k.attr.find_val("dom"));
+    let first = doms.next()?;
+    doms.all(|dom| dom == first).then(|| first.to_string())
+}
+
 /// Start a `noise_ik` client or server.
 pub fn init<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>) -> RpcOutcome {
     let attr = fss.attr.clone();
-    let Some(dom) = attr.find_val("dom").map(str::to_string) else {
+    let Some(dom) = attr.find_val("dom").map(str::to_string).or_else(|| sole_mesh_id_dom(ctx)) else {
         return fss.fail(ctx, "noise_ik: dom not specified");
     };
     let client = match is_client(attr.find_val("role")) {
