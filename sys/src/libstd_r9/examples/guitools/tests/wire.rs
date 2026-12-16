@@ -109,7 +109,7 @@ fn a_vt_frame_reaches_the_draw_transport() {
         Display::new(recording.clone(), Rectangle::from_coords(0, 0, 48, 28), RGBA32);
     canvas::paint(&mut display, &vt::render(&terminal)).unwrap();
     let bytes = recording.0.borrow();
-    assert_eq!(bytes.first(), Some(&b'b'));
+    assert_eq!(bytes.first(), Some(&b'y'));
     assert_eq!(bytes.last(), Some(&b'v'));
 }
 
