@@ -22,6 +22,12 @@
 #   R9_EVIDENCE_OUT        evidence dir (default target/gates/desktop-evidence/<utc>-<rev>).
 #   R9_EVIDENCE_RESOLUTIONS  boots, in order (default "1024x768 1920x1080"); the
 #                          first runs the full script, later ones the switch subset.
+#   R9_EVIDENCE_CASE       default | acme. `acme` (H22) skips the r9-rebuild and rio-side
+#                          cases and drives the autolaunched acme instead (draw, typing,
+#                          B1/B2, /mnt/acme from an acme-run command, wheel, resize, Exit,
+#                          stdio); resolutions default to 1024x768. acme_check_* in meta.txt.
+#   R9_EVIDENCE_ACME_CELL / R9_EVIDENCE_ACME_BORDER  acme's face cell (default 12x16, the
+#                          builtin face) and rio's border (default 4), for click positions.
 #   R9_EVIDENCE_DISPLAY    the boot script's R9_DISPLAY (default cocoa,gl=off on
 #                          Darwin, gtk elsewhere); `none` is refused.
 #   R9_EVIDENCE_QEMU_DISPLAY  optional qemu -display override applied after the
@@ -61,6 +67,12 @@ R9_EVIDENCE_DISPLAY="${R9_EVIDENCE_DISPLAY:-$([ "$HOST_DARWIN" = 1 ] && echo 'co
 [ "$R9_EVIDENCE_DISPLAY" != none ] \
 	|| err "R9_EVIDENCE_DISPLAY=none selects the headless autologin venue, which is not desktop evidence; use R9_EVIDENCE_QEMU_DISPLAY=none for an unattended host"
 RESOLUTIONS="${R9_EVIDENCE_RESOLUTIONS:-1024x768 1920x1080}"
+EVIDENCE_CASE="${R9_EVIDENCE_CASE:-default}"
+case "$EVIDENCE_CASE" in
+	default) ;;
+	acme) RESOLUTIONS="${R9_EVIDENCE_RESOLUTIONS:-1024x768}" ;;
+	*) err "R9_EVIDENCE_CASE: want default|acme" ;;
+esac
 LOGIN_USER="${R9_EVIDENCE_USER:-glenda}"
 LOGIN_PASSWORD="${R9_EVIDENCE_PASSWORD:-glenda}"
 LOGIN_DELAY="${R9_EVIDENCE_LOGIN_DELAY:-25}"
@@ -553,6 +565,7 @@ boot() {
 	cp "$LAST_FILE" "$RUN/offset.txt"
 	meta offset_cat "$(tr -d '\r' <"$LAST_FILE" | awk '/^--- cat/ { on = 1; next } /^--- end/ { on = 0 } on && !/^(fault|devmnt|exec|process)[: ]/ { print }' | tr '\n' ' ')"
 	record_pids before
+	if [ "$EVIDENCE_CASE" = acme ]; then acme_case; return; fi
 
 	# build: a new generation is staged; current and pixels stay.
 	ev useconfig example
@@ -736,6 +749,193 @@ full_script() {
 	cp "$LAST_FILE" "$RUN/probe-late.txt"
 }
 
+# --- the acme case (R9_EVIDENCE_CASE=acme, tracker H22) -------------------
+#
+# Positions are acme's own layout (layout.rs) over its rio content rectangle:
+# row tag at y 0, column tag at lh+2, first window's tag at 2lh+4 and body at
+# 3lh+5; every text starts 16 px in (Scrollwid 12 + Scrollgap 4). The shell is
+# focused before every r9ev command, since serial input goes to the focused window.
+
+acme_check() { meta "acme_check_$1" "$([ "$2" = 1 ] && echo PASS || echo FAIL): $3"; }
+acme_raise() { input "mv:$AC_RAISE_X,$AC_ROW_Y" sl:100 bd:left sl:80 bu:left sl:800; }
+acme_shell() { input "mv:$AC_SHELL_X,$(((SY0 + SY1) / 2))" sl:100 bd:left sl:80 bu:left sl:800; }
+acme_line_y() { echo $((AC_BODY_Y + ($1 - 1) * AC_LH + AC_LH / 2)); }
+acme_count() { awk '$1 == "acme"' "$1" 2>/dev/null | wc -l | tr -d ' '; }
+acme_wctl() { sed -n "s/.* wctl=r $AX0 $AY0 \([0-9]*\) \([0-9]*\).*/\1 \2/p" "$1" | head -1; }
+acme_colors() { python3 -I "$HELPER" colors "$(shot_file "$1")" "$AC_X0" "$AC_Y0" "$2" "$3" 2>/dev/null || echo error; }
+acme_click() { input "mv:$2,$3" sl:150 "bd:$1" sl:80 "bu:$1" sl:"${4:-2500}"; }
+acme_dclick() { input "mv:$1,$2" sl:150 bd:left sl:40 bu:left sl:60 bd:left sl:40 bu:left sl:500; }
+
+acme_case() {
+	local cell=${R9_EVIDENCE_ACME_CELL:-12x16} b=${R9_EVIDENCE_ACME_BORDER:-4}
+	local cw=${cell%%x*} f n v
+	AC_LH=${cell##*x}
+	AC_X0=$((AX0 + b))
+	AC_Y0=$((AY0 + b))
+	local x1=$((AX1 - b)) y1=$((AY1 - b))
+	local tx=$((AC_X0 + 16)) w=$((AX1 - AX0 - 2 * b))
+	AC_ROW_Y=$((AC_Y0 + AC_LH / 2))
+	AC_BODY_Y=$((AC_Y0 + 3 * AC_LH + 5))
+	AC_RAISE_X=$((AC_X0 + 4))
+	AC_SHELL_X=$(((AX1 + SX1) / 2))
+	meta evidence_case "acme (H22; r9-rebuild and rio-side cases skipped)"
+	meta acme_content "$AC_X0 $AC_Y0 $x1 $y1 cell=$cell border=$b"
+
+	# Attach: acme runs in its own rio window at the computed rectangle.
+	ev wins
+	cp "$LAST_FILE" "$RUN/acme-wins-start.txt"
+	v=$(acme_wctl "$LAST_FILE")
+	acme_check window_rect "$([ "$v" = "$AX1 $AY1" ] && echo 1)" "wctl max=${v:-none} want $AX1 $AY1"
+	n=$(acme_count "$RUN/procs-before.txt")
+	acme_check running "$([ "$n" -ge 1 ] && echo 1)" "$n acme process(es) at start"
+	local blank tagpx bodypx
+	blank=$(qmp pixel $((SX1 - 20)) $((SY1 - 20)) 2>/dev/null || echo unknown)
+
+	# Draw: raised, acme's window holds tag and body colours, unlike a blank rc window.
+	acme_raise
+	shot acme-raised
+	tagpx=$(qmp pixel $((AC_X0 + w * 3 / 4)) $((AC_Y0 + 2)) 2>/dev/null || echo unknown)
+	bodypx=$(qmp pixel $((AC_X0 + w * 3 / 4)) $((y1 - 10)) 2>/dev/null || echo unknown)
+	v=$(acme_colors acme-raised "$x1" "$y1")
+	meta acme_colors_raised "$v"
+	n=$(echo "$v" | sed -n 's/^distinct=\([0-9]*\).*/\1/p')
+	acme_check draws "$([ "${n:-0}" -ge 3 ] && [ "$tagpx" != unknown ] && [ "$tagpx" != "$bodypx" ] && [ "$tagpx" != "$blank" ] && [ "$bodypx" != "$blank" ] && echo 1)" \
+		"distinct=${n:-?} tag=($tagpx) body=($bodypx) blank-rc=($blank)"
+
+	# Keyboard: B1 in the first window's body, then three command lines.
+	acme_click left $((tx + 200)) "$(acme_line_y 1)" 600
+	shot acme-before-typing
+	input "text:r9evacme~nr9evacme_sel_b1;~nr9evacme_long~n" sl:800
+	shot acme-typed
+	v=$(region_same_in acme-before-typing acme-typed "$tx" "$AC_BODY_Y" "$x1" $((AC_BODY_Y + 3 * AC_LH)))
+	acme_check keyboard "$([ "${v:-0}" -gt 0 ] 2>/dev/null && echo 1)" "$v px changed on body lines 1-3"
+
+	# B2 on a word: direct exec of /bin/r9evacme.
+	acme_click middle $((tx + 3 * cw + cw / 2)) "$(acme_line_y 1)"
+	shot acme-b2-word
+	# B1 double-click selects line 2; B2 inside the selection runs it through rc -c.
+	input "mv:$((tx + 1)),$(acme_line_y 2)" sl:400
+	shot acme-before-select
+	acme_dclick $((tx + 1)) "$(acme_line_y 2)"
+	shot acme-b1-select
+	v=$(region_same_in acme-before-select acme-b1-select "$tx" $((AC_BODY_Y + AC_LH)) "$x1" $((AC_BODY_Y + 2 * AC_LH)))
+	acme_check b1_select "$([ "${v:-0}" -gt 0 ] 2>/dev/null && echo 1)" "$v px changed on body line 2"
+	acme_click middle $((tx + 4 * cw + cw / 2)) "$(acme_line_y 2)"
+	shot acme-b2-sel
+	acme_dclick $((tx + 1)) "$(acme_line_y 3)"
+	acme_click middle $((tx + 4 * cw + cw / 2)) "$(acme_line_y 3)" 3000
+	shot acme-long
+
+	# /mnt/acme as the commands saw it, read back from the startup rc window.
+	acme_shell
+	ev acmeexec
+	cp "$LAST_FILE" "$RUN/acme-exec.txt"
+	shot shell-acmeexec
+	f="$RUN/acme-exec.txt"
+	acme_check exec_word "$(grep -q '^mode=word' "$f" && echo 1)" "acme-word.txt $(grep -q '^mode=word' "$f" && echo present || echo missing)"
+	acme_check exec_sel "$(grep -q '^mode=sel args=sel b1' "$f" && echo 1)" "$(grep '^mode=sel' "$f" || echo 'acme-sel.txt missing')"
+	n=$(grep -c '^mnt_acme=served' "$f" || true)
+	acme_check mnt_acme_served "$([ "$n" -ge 1 ] && ! grep -q '^mnt_acme=absent' "$f" && echo 1)" "$n command(s) saw /mnt/acme/index"
+	n=$(grep -c '^mnt_wsys_is_acme=yes' "$f" || true)
+	acme_check bound_over_wsys "$([ "$n" -ge 1 ] && ! grep -q '^mnt_wsys_is_acme=no' "$f" && echo 1)" "$n command(s) saw acme at /mnt/wsys"
+	n=$(grep -c '^dev_cons=acme-before-dev' "$f" || true)
+	acme_check bound_before_dev "$([ "$n" -ge 1 ] && grep -q '^dev_union_has_acme=yes' "$f" && ! grep -q '^dev_cons=not-acme' "$f" && echo 1)" \
+		"$n command(s) wrote /dev/cons into +Errors"
+	v=$(sed -n 's/^long_window=//p' "$f" | head -1)
+	acme_check long_window "$(echo "$v" | grep -q '^[0-9][0-9]*$' && echo 1)" "window ${v:-none} filled over /mnt/acme"
+	meta acme_exec_winname "$(grep '^winname=' "$f" | sort -u | tr '\n' ' ')"
+
+	# Wheel over the last window (300 lines): the view moves, and back.
+	acme_raise
+	local wx=$((AC_X0 + w / 2)) wy=$((y1 - 3 * AC_LH))
+	input "mv:$wx,$wy" sl:400
+	shot acme-wheel-before
+	input wh:down sl:150 wh:down sl:150 wh:down sl:150 wh:down sl:150 wh:down sl:800
+	shot acme-wheel-down
+	input wh:up sl:150 wh:up sl:150 wh:up sl:150 wh:up sl:150 wh:up sl:800
+	shot acme-wheel-up
+	local pane_y=$((y1 - (y1 - AC_Y0) / 3)) down up back
+	down=$(region_same_in acme-wheel-before acme-wheel-down "$AC_X0" "$pane_y" "$x1" "$y1")
+	up=$(region_same_in acme-wheel-down acme-wheel-up "$AC_X0" "$pane_y" "$x1" "$y1")
+	back=$(region_same_in acme-wheel-before acme-wheel-up "$AC_X0" "$pane_y" "$x1" "$y1")
+	acme_check wheel "$({ [ "${down:-0}" -gt 0 ] || [ "${up:-0}" -gt 0 ]; } 2>/dev/null && echo 1)" \
+		"down changed $down px, up changed $up px, up-vs-before $back px (0 = back where it was)"
+
+	# Resize by the bottom-right corner, leaving a strip of the shell to click.
+	local dx=$(((SX1 - AX1) * 2 / 3)) dy=$((4 * AC_LH))
+	local nx1=$((AX1 + dx)) ny1=$((AY1 + dy))
+	shot acme-before-resize
+	input "mv:$((AX1 - 1)),$((AY1 - 1))" sl:150 bd:left sl:150 "mv:$((nx1 - 1)),$((ny1 - 1))" sl:400 bu:left sl:2000
+	shot acme-resized
+	local ntag nbody
+	ntag=$(qmp pixel $((nx1 - b - 10)) $((AC_Y0 + 2)) 2>/dev/null || echo unknown)
+	nbody=$(qmp pixel $((nx1 - b - 10)) $((ny1 - b - 10)) 2>/dev/null || echo unknown)
+	acme_check resize_relayout "$([ "$ntag" = "$tagpx" ] && [ "$nbody" = "$bodypx" ] && echo 1)" \
+		"tag colour at new right edge ($ntag) want ($tagpx); body at new bottom-right ($nbody) want ($bodypx)"
+	meta acme_colors_resized "$(acme_colors acme-resized $((nx1 - b)) $((ny1 - b)))"
+	AC_SHELL_X=$(((nx1 + SX1) / 2))
+	acme_shell
+	ev wins
+	cp "$LAST_FILE" "$RUN/acme-wins-resized.txt"
+	v=$(acme_wctl "$LAST_FILE")
+	acme_check resize_rect "$([ "$v" = "$nx1 $ny1" ] && echo 1)" "wctl max=${v:-none} want $nx1 $ny1"
+
+	# Exit (row tag): acme ends; its window keeps the rc that autolaunch typed `acme` into.
+	acme_raise
+	acme_click middle $((tx + 25 * cw + cw / 2)) "$AC_ROW_Y" 3000
+	shot acme-exited
+	v=$(qmp pixel $((AC_X0 + w * 3 / 4)) $((AC_Y0 + 2)) 2>/dev/null || echo unknown)
+	acme_check exit_undrawn "$([ "$v" != "$tagpx" ] && echo 1)" "tag position now ($v), acme tag was ($tagpx)"
+	acme_shell
+	record_pids after-acme-exit
+	n=$(acme_count "$RUN/procs-after-acme-exit.txt")
+	acme_check exit_process "$([ "$n" = 0 ] && echo 1)" "$n acme process(es) after Exit; delta $(procs_delta before after-acme-exit)"
+	ev wins
+	cp "$LAST_FILE" "$RUN/acme-wins-exited.txt"
+	local kept
+	kept=$([ -n "$(acme_wctl "$LAST_FILE")" ] && echo kept || echo closed)
+	meta acme_exit_window "$kept (rio autolaunch runs acme inside an rc window, so kept is expected)"
+
+	# stdio: relaunch acme in that rc with stdout/stderr in files, Exit it, read them.
+	if [ "$kept" = kept ]; then
+		acme_raise
+		send_line "acme >/tmp/r9ev/acme-stdio.out >[2]/tmp/r9ev/acme-stdio.err" || true
+		sleep 8
+		shot acme-relaunched
+		v=$(qmp pixel $((AC_X0 + w * 3 / 4)) $((AC_Y0 + 2)) 2>/dev/null || echo unknown)
+		meta acme_relaunch_tag_pixel "($v) acme tag ($tagpx)"
+		acme_click middle $((tx + 25 * cw + cw / 2)) "$AC_ROW_Y" 3000
+		shot acme-relaunch-exited
+		acme_shell
+		ev acmestdio
+		cp "$LAST_FILE" "$RUN/acme-stdio.txt"
+		f="$RUN/acme-stdio.txt"
+		acme_check stdio_out_empty "$(grep -q 'acme-stdio.out=empty' "$f" && echo 1)" "$(grep -o 'acme-stdio.out=[a-z]*' "$f" || echo unreadable)"
+		awk '/^R9EV-STDIO-ERR-BEGIN/ { on = 1; next } /^R9EV-STDIO-ERR-END/ { on = 0 } on' "$f" >"$RUN/acme-stdio-err.txt"
+		n=$(LC_ALL=C tr -d '\n\t\r -~' <"$RUN/acme-stdio-err.txt" | wc -c | tr -d ' ')
+		acme_check stdio_err_text "$([ "$n" = 0 ] && grep -q 'acme-stdio.err=\(empty\|nonempty\)' "$f" && echo 1)" "$n non-text byte(s) on stderr"
+		record_pids after-relaunch-exit
+		n=$(acme_count "$RUN/procs-after-relaunch-exit.txt")
+		acme_check relaunch_exit_process "$([ "$n" = 0 ] && echo 1)" "$n acme process(es) after the second Exit"
+	else
+		acme_check stdio_out_empty 0 "not run: acme's window closed on Exit"
+	fi
+	n=$(tr -d '\r' <"$SERIAL_LOG" | grep -a -c '9P2000' || true)
+	acme_check serial_no_9p "$([ "$n" = 0 ] && echo 1)" "$n line(s) with 9P2000 in serial.log"
+	meta acme_checks "$(grep -c '^acme_check_.*=PASS' "$RUN/meta.txt") PASS, $(grep -c '^acme_check_.*=FAIL' "$RUN/meta.txt") FAIL"
+
+	meta commands_needing_retype "$(grep -c 'NO-BEGIN-RETRIED' "$RUN/commands.txt" || true) of $SEQ"
+	meta finished_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+	n=$(grep -c 'status=\(TIMEOUT\|NOT-STARTED\)' "$RUN/commands.txt" || true)
+	log "boot ${XRES}x$YRES: acme case done; shutting down"
+	stop_boot
+	if [ "$n" -gt 0 ]; then
+		meta outcome "incomplete($n guest commands timed out; see commands.txt)"
+		return 1
+	fi
+	meta outcome recorded
+}
+
 log "evidence: $OUT"
 first=1
 failed=0
@@ -751,6 +951,7 @@ done
 	echo "revision=$REV dirty=$DIRTY"
 	echo "Nothing here is a gate verdict: owners review shots/, mouse-traces.txt, pids-*.txt and meta.txt."
 	echo "extended_input (B1 /dev/draw/mousex) and named_damage (B2 #i/<id>/damage) are recorded as observed."
+	[ "$EVIDENCE_CASE" != acme ] || echo "case=acme (H22): acme_check_* lines in <res>/meta.txt; guest records in acme-*.txt."
 } >"$OUT/README.txt"
 log "evidence written to $OUT"
 if [ "$failed" -gt 0 ]; then
