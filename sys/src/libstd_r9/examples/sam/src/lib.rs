@@ -1,43 +1,46 @@
 #![forbid(unsafe_code)]
 
-//! Plan r9's pure-Rust `sam`: a gap-buffer text editor, a linear-time
-//! structural regular-expression engine, and the `sam` command language.
-//!
-//! The library is frontend-free; `main.rs` provides the `-d` pipe mode, and a
-//! future `r9-draw` frontend drives the same [`cmd::SamState`].
+//! A port of Harvey's sam: the host (`host`, `sys/src/cmd/sam`), the
+//! host/terminal protocol (`mesg`, `mesg.h`) and the terminal (`term`,
+//! `sys/src/cmd/samterm`).  One binary is both: run as `samterm` it is the
+//! terminal.
 
-pub mod buf;
-pub mod cmd;
-pub mod regex;
+pub mod host;
+pub mod mesg;
+pub mod plumb;
+pub mod utf;
 
-pub use buf::{Buffer, BufferError, Span};
-pub use cmd::{CmdError, Command, SamState, parse_script};
-pub use regex::{Match, Regex, RegexError};
+use std::cell::RefCell;
+use std::io::{self, Read, Write};
+use std::rc::Rc;
 
-/// Runs a script against `files` (path, contents) and returns the command
-/// output.  Used by the pipe frontend and by end-to-end tests.
-pub fn run_script(files: &[(String, String)], script: &str) -> Result<(String, SamState), CmdError> {
-    let mut state = SamState::new();
-    if files.is_empty() {
-        state.open(None, "");
-    } else {
-        for (name, text) in files {
-            state.open(Some(name.clone()), text);
-        }
+/// A writer several ends can share, for transcripts that interleave fd 1 and 2.
+#[derive(Clone, Default)]
+pub struct Shared(pub Rc<RefCell<Vec<u8>>>);
+
+impl Write for Shared {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(b);
+        Ok(b.len())
     }
-    state.run(script)?;
-    Ok((state.take_output(), state))
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_script_prints_and_edits() {
-        let (output, state) =
-            run_script(&[("f".to_owned(), "one\ntwo\n".to_owned())], "2p\n1cONE\\n").unwrap();
-        assert_eq!(output, "two\n");
-        assert_eq!(state.text(), "ONE\ntwo\n");
+impl Shared {
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.borrow()).into_owned()
     }
+}
+
+/// Run `sam -d files...` on `script`; stdout and stderr interleaved, as
+/// `sam -d files <script >[2=1]` would give them.
+pub fn run_d(files: &[String], script: &str) -> String {
+    let out = Shared::default();
+    let input: Box<dyn Read> = Box::new(io::Cursor::new(script.as_bytes().to_vec()));
+    let mut sam = host::Sam::new(input, Box::new(out.clone()), Box::new(out.clone()));
+    sam.open_args(files);
+    sam.run();
+    out.text()
 }
