@@ -189,8 +189,8 @@ fn plan9_qsort_sorts_and_keeps_its_tie_order() {
 #[test]
 fn oversized_masks_are_skipped_like_failed_allocations() {
     assert!(Bits::new(Rect::new(0, 0, 1 << 13, 1 << 13)).is_none());
-    assert!(membrush(i32::MAX).is_none());
     let mut m = Model::new(0, source(0));
+    assert!(membrush(i32::MAX, &mut m).is_none());
     let dst = Model::dst(0);
     discend(&mut m, &dst, pt(5, 5), 1 << 14, pt(0, 0), 11);
     assert_eq!(m.calls, 0);
@@ -203,4 +203,50 @@ fn linebbox_and_endsize_match_line_c() {
     assert_eq!(lineendsize(END_ARROW), 3);
     assert_eq!(lineendsize(arrow), 4);
     assert_eq!(linebbox(pt(10, 20), pt(5, 2), END_SQUARE, arrow, 2), Rect::new(-1, -4, 17, 27));
+}
+
+/// A sink that counts and stops once `limit` steps or spans have been seen.
+struct Meter {
+    steps: u64,
+    spans: u64,
+    limit: u64,
+}
+
+impl Sink for Meter {
+    fn draw(&mut self, _r: Rect, _sp: Pt, _op: u8) {
+        self.spans += 1;
+    }
+
+    fn work(&mut self, steps: u64) -> bool {
+        self.steps += steps;
+        self.steps + self.spans <= self.limit
+    }
+}
+
+/// A named primitive run against a meter.
+type Run<'a> = (&'a str, &'a dyn Fn(&mut Meter));
+
+#[test]
+fn a_meter_stops_every_primitive_soon_after_its_limit() {
+    let dst = Model::dst(0);
+    let src = source(0);
+    let zig: Vec<Pt> = (0..4000).map(|i| pt((i % 2) * 60, (i % 4 / 2) * 63)).collect();
+    let runs: [Run<'_>; 5] = [
+        ("P", &|m| fillpoly(m, &dst, &zig, !0, pt(0, 0), 11)),
+        ("p", &|m| poly(m, &dst, &zig, 1, 1, 6, &src, pt(0, 0), 11)),
+        ("L", &|m| line(m, &dst, pt(0, 0), pt(63, 40), 1, 2, 30, &src, pt(0, 0), 11)),
+        ("e", &|m| ellipse(m, &dst, pt(32, 32), 3000, 4, 200, pt(0, 0), 11)),
+        ("arc", &|m| arc(m, &dst, pt(32, 32), 900, 700, 40, pt(0, 0), 10, 300, 11)),
+    ];
+    for (name, run) in runs {
+        let mut free = Meter { steps: 0, spans: 0, limit: u64::MAX };
+        run(&mut free);
+        let total = free.steps + free.spans;
+        assert!(total > 2000, "{name}: {total}");
+        let mut capped = Meter { steps: 0, spans: 0, limit: 1000 };
+        run(&mut capped);
+        // One last report may overshoot: the largest single report here is
+        // a mask or brush walk, well under a tenth of the free total.
+        assert!(capped.steps + capped.spans < total / 2, "{name}: stopped late");
+    }
 }

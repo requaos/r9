@@ -227,6 +227,10 @@ pub enum DrawError {
     NotFont,
     /// devdraw `Eindex`: a glyph index outside the font cache.
     BadIndex,
+    /// The kernel's per-message work budget (`MAX_MESSAGE_UNITS`).
+    OverBudget,
+    /// The kernel's per-client glyph bound ("no memory for font").
+    NoFontMemory,
 }
 
 /// devdraw.c `FChar`: one cached glyph.
@@ -249,6 +253,42 @@ pub struct FontCache {
 
 /// devdraw.c `'i'`: at most 4096 glyphs per cache image.
 pub const MAX_FONT_CHARS: u32 = 4096;
+/// The kernel's bounds, mirrored so a client that passes here passes there:
+/// glyph slots across one client's caches, and one message's work (a span
+/// is `SPAN_UNITS` plus its pixels, a geometry loop step `STEP_UNITS`).
+pub const MAX_CLIENT_FONT_CHARS: usize = 16 * MAX_FONT_CHARS as usize;
+pub const MAX_MESSAGE_UNITS: u64 = 1 << 26;
+pub const SPAN_UNITS: u64 = 512;
+pub const STEP_UNITS: u64 = 8;
+
+/// The kernel's dry run: counts a primitive's spans, pixels and steps.
+#[derive(Default)]
+struct Meter {
+    units: u64,
+}
+
+impl Meter {
+    fn charge(&mut self, units: u64) -> bool {
+        self.units = self.units.saturating_add(units);
+        self.units <= MAX_MESSAGE_UNITS
+    }
+}
+
+impl memgeom::Sink for Meter {
+    fn draw(&mut self, r: memgeom::Rect, _sp: memgeom::Pt, _op: u8) {
+        let w = (i64::from(r.max.x) - i64::from(r.min.x)).max(0) as u64;
+        let h = (i64::from(r.max.y) - i64::from(r.min.y)).max(0) as u64;
+        self.charge(SPAN_UNITS.saturating_add(w.saturating_mul(h)));
+    }
+
+    fn work(&mut self, steps: u64) -> bool {
+        self.charge(steps.saturating_mul(STEP_UNITS))
+    }
+}
+
+fn area(r: Rect) -> u64 {
+    u64::from(r.dx().max(0) as u32) * u64::from(r.dy().max(0) as u32)
+}
 
 /// One image slot; `pixels` are straight R,G,B,A bytes, row-major over `rect`.
 #[derive(Clone, Debug)]
@@ -638,13 +678,19 @@ impl DevDrawServer {
         }
     }
 
-    /// Run a primitive's geometry as `memdraw`s from `src_id` into `dst_id`.
+    /// Meter a primitive as the kernel does, then run its geometry as
+    /// `memdraw`s from `src_id` into `dst_id`.
     fn paint(
         &mut self,
         dst_id: u32,
         src_id: u32,
-        f: impl FnOnce(&mut Painter<'_>),
+        f: impl Fn(&mut dyn memgeom::Sink),
     ) -> Result<(), DrawError> {
+        let mut meter = Meter::default();
+        f(&mut meter);
+        if meter.units > MAX_MESSAGE_UNITS {
+            return Err(DrawError::OverBudget);
+        }
         let mark = self.dirty.len();
         let mut painter = Painter { server: self, dst_id, src_id, err: None };
         f(&mut painter);
@@ -736,12 +782,13 @@ impl DevDrawServer {
         }
         let t = if packet[0] == b'E' { -1 } else { thick };
         let (mut alpha, phi) = (le(37) as u32, le(41));
+        let is_arc = alpha & 1 << 31 != 0;
+        if is_arc && alpha & 1 << 30 == 0 {
+            alpha &= !(1 << 31);
+        }
         let op = self.take_op();
         self.paint(dst_id, src_id, |s| {
-            if alpha & 1 << 31 != 0 {
-                if alpha & 1 << 30 == 0 {
-                    alpha &= !(1 << 31);
-                }
+            if is_arc {
                 memgeom::arc(s, &dst, c, a, b, t, sp, alpha as i32, phi, op);
             } else {
                 memgeom::ellipse(s, &dst, c, a, b, t, sp, op);
@@ -762,6 +809,11 @@ impl DevDrawServer {
         let n = u32::from_le_bytes(packet[5..9].try_into().expect("4"));
         if n == 0 || n > MAX_FONT_CHARS {
             return Err(DrawError::BadArg);
+        }
+        let held: usize =
+            self.fonts.iter().filter(|(k, _)| **k != id).map(|(_, f)| f.chars.len()).sum();
+        if held + n as usize > MAX_CLIENT_FONT_CHARS {
+            return Err(DrawError::NoFontMemory);
         }
         let chars = vec![FontChar::default(); n as usize];
         self.fonts.insert(id, FontCache { ascent: packet[9], chars });
@@ -830,6 +882,45 @@ impl DevDrawServer {
             usize::from(u16::from_le_bytes([packet[head + 2 * k], packet[head + 2 * k + 1]]))
         };
         let font_dy = self.images[&font_id].rect.dy();
+        // Harvey looks up the background before it reads any index.
+        if bg && !self.images.contains_key(&le(47)) {
+            return Err(DrawError::BadImage(le(47)));
+        }
+        // The kernel's budget: a span per glyph (and the background) plus
+        // its visible pixels, counted up to the first bad index.
+        let dst_rect = self.images[&dst_id].rect;
+        let visible =
+            |r: Rect| clipr.intersect(dst_rect).and_then(|c| c.intersect(r)).map_or(0, area);
+        let ascent = i32::from(font.ascent);
+        let mut meter = Meter::default();
+        let mut q = p;
+        let mut width = 0;
+        for k in 0..ni {
+            let Some(fc) = font.chars.get(index(k)) else { break };
+            let (miny, maxy) = (i32::from(fc.miny), i32::from(fc.maxy));
+            let x0 = q.x + i32::from(fc.left);
+            let y0 = q.y - (ascent - miny);
+            meter.charge(
+                SPAN_UNITS
+                    + visible(Rect::from_coords(
+                        x0,
+                        y0,
+                        x0 + (fc.maxx - fc.minx),
+                        y0 + (maxy - miny),
+                    )),
+            );
+            q.x += i32::from(fc.width);
+            width += i32::from(fc.width);
+        }
+        if bg {
+            let top = p.y - ascent;
+            meter.charge(
+                SPAN_UNITS + visible(Rect::from_coords(p.x, top, p.x + width, top + font_dy)),
+            );
+        }
+        if meter.units > MAX_MESSAGE_UNITS {
+            return Err(DrawError::OverBudget);
+        }
         let saved = std::mem::replace(&mut self.images.get_mut(&dst_id).expect("dst").clipr, clipr);
         let op = self.take_op();
         let mark = self.dirty.len();

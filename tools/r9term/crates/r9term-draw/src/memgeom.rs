@@ -13,6 +13,11 @@
 //! `long` is 64 bits, as on Harvey amd64.  `int` products that overflow in
 //! C are computed in `i64` here; the device refuses inputs that large.
 //!
+//! [`Sink::work`] lets a caller meter a primitive before running it: the
+//! geometry reports its inner-loop steps (scan rows times active edges,
+//! mask pixels, brush pixels) and stops as soon as the sink says so.  The
+//! default never stops, so the drawing itself is unchanged.
+//!
 //! This file is shared byte for byte by the kernel (`port/src/devdraw/`)
 //! and the r9term oracle (`r9term-draw/src/`).
 
@@ -125,10 +130,38 @@ pub struct Src {
 /// and already clipped to the primitive's [`Dst`].
 pub trait Sink {
     fn draw(&mut self, r: Rect, sp: Pt, op: u8);
+
+    /// `steps` inner-loop iterations are about to run; false stops the
+    /// primitive where it stands.
+    fn work(&mut self, _steps: u64) -> bool {
+        true
+    }
+}
+
+fn area(r: Rect) -> u64 {
+    u64::from(r.dx().max(0) as u32) * u64::from(r.dy().max(0) as u32)
+}
+
+/// Paints a GREY1 [`Bits`] while charging every pixel to an outer sink.
+struct Charged<'a> {
+    bits: &'a mut Bits,
+    outer: &'a mut dyn Sink,
+}
+
+impl Sink for Charged<'_> {
+    fn draw(&mut self, r: Rect, sp: Pt, op: u8) {
+        if self.outer.work(area(r)) {
+            self.bits.draw(r, sp, op);
+        }
+    }
+
+    fn work(&mut self, steps: u64) -> bool {
+        self.outer.work(steps)
+    }
 }
 
 /// The destination half of libmemdraw `drawclip` (draw.c 234-246).
-fn draw<S: Sink>(s: &mut S, dst: &Dst, mut r: Rect, sp: Pt, op: u8) {
+fn draw(s: &mut dyn Sink, dst: &Dst, mut r: Rect, sp: Pt, op: u8) {
     if r.is_empty() {
         return;
     }
@@ -205,7 +238,7 @@ impl Sink for Bits {
 
 /// `memdraw(dst, r, src, sp, mask, mp, op)` with a GREY1 mask, split into
 /// runs (see the module comment).  Source clipping is left to the sink.
-fn draw_mask<S: Sink>(s: &mut S, dst: &Dst, r: Rect, sp: Pt, mask: &Bits, mp: Pt, op: u8) {
+fn draw_mask(s: &mut dyn Sink, dst: &Dst, r: Rect, sp: Pt, mask: &Bits, mp: Pt, op: u8) {
     let mut r = r;
     if r.is_empty() {
         return;
@@ -225,6 +258,9 @@ fn draw_mask<S: Sink>(s: &mut S, dst: &Dst, r: Rect, sp: Pt, mask: &Bits, mp: Pt
     r.max = r.max.add(mr.max.sub(omr.max));
     sp = sp.add(mr.min.sub(omr.min));
     mp = mr.min;
+    if !s.work(area(r)) {
+        return;
+    }
     let clear = op & OP_DOUTS == 0;
     for j in 0..r.dy() {
         let my = mp.y + j;
@@ -434,15 +470,15 @@ fn smuldivmod(x: i64, y: i64, z: i64, m: &mut i64) -> i64 {
 }
 
 /// `memfillpoly(dst, vert, nvert, w, src, sp, op)`.
-pub fn fillpoly<S: Sink>(s: &mut S, dst: &Dst, vert: &[Pt], w: i32, sp: Pt, op: u8) {
+pub fn fillpoly(s: &mut dyn Sink, dst: &Dst, vert: &[Pt], w: i32, sp: Pt, op: u8) {
     let v: Vec<(i64, i64)> = vert.iter().map(|p| (i64::from(p.x), i64::from(p.y))).collect();
     fillpolysc(s, dst, &v, i64::from(w), (i64::from(sp.x), i64::from(sp.y)), false, 0, op);
 }
 
 /// `_memfillpolysc`: `vert` and `sp` are in 1<<fixshift fixed point.
 #[allow(clippy::too_many_arguments)]
-fn fillpolysc<S: Sink>(
-    s: &mut S,
+fn fillpolysc(
+    s: &mut dyn Sink,
     dst: &Dst,
     vert: &[(i64, i64)],
     w: i64,
@@ -452,6 +488,9 @@ fn fillpolysc<S: Sink>(
     op: u8,
 ) {
     let Some(&last) = vert.last() else { return };
+    if !s.work(vert.len() as u64) {
+        return;
+    }
     let sp = ((sp.0 - vert[0].0) >> fixshift, (sp.1 - vert[0].1) >> fixshift);
     let scale = |p: (i64, i64)| if fixshift == 0 { (p.0 << 1, p.1 << 1) } else { p };
     let mut p0 = scale(last);
@@ -496,8 +535,8 @@ const SENTINEL: usize = usize::MAX;
 
 /// fillpoly.c `xscan`; "fill to infinity" ends the pass, as in Harvey.
 #[allow(clippy::too_many_arguments)]
-fn xscan<S: Sink>(
-    s: &mut S,
+fn xscan(
+    s: &mut dyn Sink,
     dst: &Dst,
     tab: &mut [Seg],
     wind: i64,
@@ -542,6 +581,9 @@ fn xscan<S: Sink>(
     let (mut ep, mut next) = (0usize, 0usize);
 
     while y < maxy {
+        if !s.work(ep as u64 + 1) {
+            return;
+        }
         let mut q = 0;
         for p in 0..ep {
             let i = seg[p];
@@ -638,7 +680,7 @@ fn xscan<S: Sink>(
 }
 
 /// fillpoly.c `yscan`, the vertical pass for thin arrowheads.
-fn yscan<S: Sink>(s: &mut S, dst: &Dst, tab: &mut [Seg], wind: i64, sp: Pt, fixshift: u32, op: u8) {
+fn yscan(s: &mut dyn Sink, dst: &Dst, tab: &mut [Seg], wind: i64, sp: Pt, fixshift: u32, op: u8) {
     let mut seg: Vec<usize> = Vec::with_capacity(tab.len() + 1);
     for (i, t) in tab.iter_mut().enumerate() {
         if t.p0.0 == t.p1.0 {
@@ -675,6 +717,9 @@ fn yscan<S: Sink>(s: &mut S, dst: &Dst, tab: &mut [Seg], wind: i64, sp: Pt, fixs
     let (mut ep, mut next) = (0usize, 0usize);
 
     while x < maxx {
+        if !s.work(ep as u64 + 1) {
+            return;
+        }
         let mut q = 0;
         for p in 0..ep {
             let i = seg[p];
@@ -770,7 +815,7 @@ fn yscan<S: Sink>(s: &mut S, dst: &Dst, tab: &mut [Seg], wind: i64, sp: Pt, fixs
 }
 
 /// fillpoly.c `fillline`/`fillpoint`: one span, src offset by `sp`.
-fn fillline<S: Sink>(s: &mut S, dst: &Dst, left: i32, right: i32, y: i32, sp: Pt, op: u8) {
+fn fillline(s: &mut dyn Sink, dst: &Dst, left: i32, right: i32, y: i32, sp: Pt, op: u8) {
     let r = Rect::new(left, y, right, y + 1);
     draw(s, dst, r, sp.add(pt(left, y)), op);
 }
@@ -780,16 +825,20 @@ fn fillline<S: Sink>(s: &mut S, dst: &Dst, left: i32, right: i32, y: i32, sp: Pt
 // ---------------------------------------------------------------------------
 
 /// line.c `membrush`: a filled disc of `radius` in a GREY1 square.
-fn membrush(radius: i32) -> Option<Bits> {
+fn membrush(radius: i32, s: &mut dyn Sink) -> Option<Bits> {
     let side = radius.checked_mul(2)?.checked_add(1)?;
     let mut b = Bits::new(Rect::new(0, 0, side, side))?;
+    if !s.work(b.words.len() as u64) {
+        return None;
+    }
     let dst = b.dst();
-    ellipse(&mut b, &dst, pt(radius, radius), radius, radius, -1, pt(radius, radius), OP_S);
+    let c = pt(radius, radius);
+    ellipse(&mut Charged { bits: &mut b, outer: s }, &dst, c, radius, radius, -1, c, OP_S);
     Some(b)
 }
 
-fn discend<S: Sink>(s: &mut S, dst: &Dst, p: Pt, radius: i32, dsrc: Pt, op: u8) {
-    if let Some(disc) = membrush(radius) {
+fn discend(s: &mut dyn Sink, dst: &Dst, p: Pt, radius: i32, dsrc: Pt, op: u8) {
+    if let Some(disc) = membrush(radius, s) {
         let r = Rect::new(p.x - radius, p.y - radius, p.x + radius + 1, p.y + radius + 1);
         draw_mask(s, dst, r, r.min.add(dsrc), &disc, pt(0, 0), op);
     }
@@ -827,8 +876,8 @@ fn arrowend(tip: (i64, i64), end: i32, sin: i64, cos: i64, radius: i64) -> [(i64
 
 /// `memimageline(dst, p0, p1, end0, end1, radius, src, sp, op)`.
 #[allow(clippy::too_many_arguments)]
-pub fn line<S: Sink>(
-    s: &mut S,
+pub fn line(
+    s: &mut dyn Sink,
     dst: &Dst,
     p0: Pt,
     p1: Pt,
@@ -929,8 +978,8 @@ pub fn line<S: Sink>(
 
 /// `mempoly`: joined segments, inner joints with disc ends.
 #[allow(clippy::too_many_arguments)]
-pub fn poly<S: Sink>(
-    s: &mut S,
+pub fn poly(
+    s: &mut dyn Sink,
     dst: &Dst,
     vert: &[Pt],
     end0: i32,
@@ -945,6 +994,9 @@ pub fn poly<S: Sink>(
     }
     let d = sp.sub(vert[0]);
     for i in 1..vert.len() {
+        if !s.work(1) {
+            return;
+        }
         let e0 = if i == 1 { end0 } else { END_DISC };
         let e1 = if i == vert.len() - 1 { end1 } else { END_DISC };
         line(s, dst, vert[i - 1], vert[i], e0, e1, radius, src, d.add(vert[i - 1]), op);
@@ -1059,7 +1111,7 @@ struct Param<'a> {
 
 /// `memellipse(dst, c, a, b, t, src, sp, op)`; `t < 0` fills.
 #[allow(clippy::too_many_arguments)]
-pub fn ellipse<S: Sink>(s: &mut S, dst: &Dst, c: Pt, a: i32, b: i32, t: i32, sp: Pt, op: u8) {
+pub fn ellipse(s: &mut dyn Sink, dst: &Dst, c: Pt, a: i32, b: i32, t: i32, sp: Pt, op: u8) {
     let a = a.wrapping_abs();
     let b = b.wrapping_abs();
     let p = Param { dst: *dst, c, t, sp: sp.sub(c), disc: None, op };
@@ -1077,7 +1129,14 @@ pub fn ellipse<S: Sink>(s: &mut S, dst: &Dst, c: Pt, a: i32, b: i32, t: i32, sp:
     };
     let mut inn = if t > 0 { newstate(a64 - t64, inb) } else { State::default() };
     let mut inx: i64 = 0;
+    // step() walks x from 0 to a+t across the whole loop.
+    if !s.work((a64 + t64.max(0)) as u64) {
+        return;
+    }
     while y >= 0 {
+        if !s.work(1) {
+            return;
+        }
         let outx = step(&mut out);
         if y > inb {
             erect(s, -outx, y, outx, y, &p);
@@ -1109,11 +1168,14 @@ pub fn ellipse<S: Sink>(s: &mut S, dst: &Dst, c: Pt, a: i32, b: i32, t: i32, sp:
 }
 
 /// ellipse.c `bellipse`: a very thick ellipse brushed with a disc.
-fn bellipse<S: Sink>(s: &mut S, y: i64, st: &mut State, p: &Param<'_>) {
+fn bellipse(s: &mut dyn Sink, y: i64, st: &mut State, p: &Param<'_>) {
     let t = p.t;
     let Some(mut disc) = Bits::new(Rect::new(-t, -t, t + 1, t + 1)) else { return };
+    if !s.work(disc.words.len() as u64) {
+        return;
+    }
     let ddst = disc.dst();
-    ellipse(&mut disc, &ddst, pt(0, 0), t, t, -1, pt(0, 0), p.op);
+    ellipse(&mut Charged { bits: &mut disc, outer: s }, &ddst, pt(0, 0), t, t, -1, pt(0, 0), p.op);
     let p = Param { dst: p.dst, c: p.c, t, sp: p.sp, disc: Some(&disc), op: p.op };
     let mut y = y;
     let mut oy = y;
@@ -1121,6 +1183,9 @@ fn bellipse<S: Sink>(s: &mut S, y: i64, st: &mut State, p: &Param<'_>) {
     let mut x = step(st);
     let mut nx = x;
     loop {
+        if !s.work(1) {
+            return;
+        }
         while nx == x {
             let old = y;
             y -= 1;
@@ -1145,7 +1210,7 @@ fn bellipse<S: Sink>(s: &mut S, y: i64, st: &mut State, p: &Param<'_>) {
 }
 
 /// ellipse.c `erect`: closed coordinates relative to the centre.
-fn erect<S: Sink>(s: &mut S, x0: i64, y0: i64, x1: i64, y1: i64, p: &Param<'_>) {
+fn erect(s: &mut dyn Sink, x0: i64, y0: i64, x1: i64, y1: i64, p: &Param<'_>) {
     let c = (i64::from(p.c.x), i64::from(p.c.y));
     let r = Rect::new(
         (c.0 + x0) as i32,
@@ -1157,7 +1222,7 @@ fn erect<S: Sink>(s: &mut S, x0: i64, y0: i64, x1: i64, y1: i64, p: &Param<'_>) 
 }
 
 /// ellipse.c `epoint`: one disc-brushed point.
-fn epoint<S: Sink>(s: &mut S, x: i64, y: i64, p: &Param<'_>) {
+fn epoint(s: &mut dyn Sink, x: i64, y: i64, p: &Param<'_>) {
     let Some(disc) = p.disc else { return };
     let p0 = pt((i64::from(p.c.x) + x) as i32, (i64::from(p.c.y) + y) as i32);
     let r = disc.rect().add(p0);
@@ -1165,7 +1230,7 @@ fn epoint<S: Sink>(s: &mut S, x: i64, y: i64, p: &Param<'_>) {
 }
 
 /// ellipse.c `eline`: a brushed horizontal or vertical line.
-fn eline<S: Sink>(s: &mut S, x0: i64, y0: i64, x1: i64, y1: i64, p: &Param<'_>) {
+fn eline(s: &mut dyn Sink, x0: i64, y0: i64, x1: i64, y1: i64, p: &Param<'_>) {
     let t = i64::from(p.t);
     if x1 > x0 + 1 {
         erect(s, x0 + 1, y0 - t, x1 - 1, y1 + t, p);
@@ -1186,8 +1251,8 @@ const CORNERS: [(i32, i32); 4] = [(1, 1), (-1, 1), (-1, -1), (1, -1)];
 
 /// `memarc(dst, c, a, b, t, src, sp, alpha, phi, op)`.
 #[allow(clippy::too_many_arguments)]
-pub fn arc<S: Sink>(
-    s: &mut S,
+pub fn arc(
+    s: &mut dyn Sink,
     dst: &Dst,
     c: Pt,
     a: i32,
@@ -1240,11 +1305,14 @@ pub fn arc<S: Sink>(
     bnd.push(pt(cx * m1, sy * m1));
 
     let Some(mut wedge) = Bits::new(rect) else { return };
+    if !s.work(3 * wedge.words.len() as u64) {
+        return;
+    }
     let wdst = wedge.dst();
-    fillpoly(&mut wedge, &wdst, &bnd, !0, pt(0, 0), OP_S);
+    fillpoly(&mut Charged { bits: &mut wedge, outer: s }, &wdst, &bnd, !0, pt(0, 0), OP_S);
     let Some(mut figure) = Bits::new(rect) else { return };
     let fdst = figure.dst();
-    ellipse(&mut figure, &fdst, pt(0, 0), a, b, t, pt(0, 0), OP_S);
+    ellipse(&mut Charged { bits: &mut figure, outer: s }, &fdst, pt(0, 0), a, b, t, pt(0, 0), OP_S);
     // memimagedraw(mask, rect, figure, rect.min, wedge, rect.min, S): figure
     // where the wedge is set, zero elsewhere.
     for i in 0..figure.words.len() {
