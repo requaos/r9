@@ -5,6 +5,7 @@
 # (keyfs, authsrv, cs authdom, auth/debug, speaksfor, secuser and the
 # secstore round trip) is retired; see
 # .planning/desktop-milestone/GATE-RESCOPE-MESH-ONLY.md.
+# Venues, R9_ACCEL per venue, cleanup and known failures: docs/r9-x64-gate-venues.md
 #
 # Two q35 guests boot the chain ISO on a QEMU stream link (no root, no
 # daemon).  The host generates a fresh domain: a CA, one MeshCert per
