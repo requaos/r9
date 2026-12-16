@@ -16,7 +16,9 @@
   qmp.py traces QMP W H CX CY OUT.json HX HY  run the §5 trace table around (CX, CY);
                                         the hover trace wheels at (HX, HY)
   qmp.py serial-pump SOCK LOG FIFO      copy serial output to LOG, FIFO bytes to serial
-  qmp.py decode-mouse BLOCK TRACES.json OUT   decode a dumped mousetrace log per trace
+  qmp.py decode-mouse BLOCK TRACES.json OUT [legacy]   decode a dumped mousetrace log per
+                                        trace (legacy: compare with LEGACY_EXPECT)
+  qmp.py compare-traces BASE RUN OUT    per-trace observations of two decoded runs
   qmp.py diff A.png B.png X0 Y0 X1 Y1   count differing pixels outside one rectangle
   qmp.py diff-in A.png B.png X0 Y0 X1 Y1  count differing pixels inside it
 """
@@ -166,6 +168,30 @@ TRACES = [
 ]
 
 
+# H21 references for rio reading legacy /dev/mouse (no modifiers): modifier-triggered
+# bindings are ignored, so only left+right=middle and identity apply; key events make no
+# record. Wheel rows assume this kernel's legacy wheel pulses (a pre-B1 kernel sent none).
+# Mirrored by rio tests/pointer.rs legacy_source_runs_the_evidence_traces_without_modifiers.
+LEGACY_EXPECT = {
+    "ctrl-right-ctrlup-move": "4,0",
+    "ctrl-right-rightup-first": "4,0",
+    "right-then-ctrl": "4,0",
+    "left-right-quick": "2,0",
+    "right-left-quick": "2,0",
+    "left-delayed-right": "1,5,1,0",
+    "shift-right-cut": "4,0",
+    "meta-left-paste": "1,0",
+    "left-held-ctrl-right": "1,5,1,0",
+    "alt-left-b3": "1,0",
+    "ctrl-alt-middle-b1": "2,0",
+    "physical-middle": "2,0",
+    "wheel-up": "16,0",
+    "wheel-down": "8,0",
+    "wheel-left-held": "1,17,1,0",
+    "hover-unfocused-wheel": "16,0,8,0",
+}
+
+
 def run_traces(qmp, width, height, cx, cy, out, hover):
     table = []
     names = {"MOVE": f"mv:{cx + 12},{cy + 9}", "HOVER": f"mv:{hover[0]},{hover[1]}", "BACK": f"mv:{cx},{cy}"}
@@ -186,7 +212,7 @@ RECORD = re.compile(rb"^([mr]) (-?\d+) (-?\d+) (-?\d+) (-?\d+)\b", re.M)
 NOTE = re.compile(rb"^([!#] .*?)\r?$", re.M)
 
 
-def decode_mouse(block_path, traces_path, out_path):
+def decode_mouse(block_path, traces_path, out_path, legacy=False):
     data = open(block_path, "rb").read()
     match = re.search(rb"R9EV-MOUSE-BEGIN(.*?)R9EV-MOUSE-END", data, re.S)
     body = match.group(1).replace(b"\r", b"") if match else b""
@@ -194,7 +220,13 @@ def decode_mouse(block_path, traces_path, out_path):
     notes = [n.decode(errors="replace") for n in NOTE.findall(body)]
     anomalies = sum(1 for n in notes if n.startswith("!"))
     traces = json.load(open(traces_path))
+    if legacy:
+        for trace in traces:
+            trace["expect"] = LEGACY_EXPECT.get(trace["name"], "?")
     lines = [f"records={len(records)} anomalies={anomalies} source={'present' if match else 'missing'}"]
+    if legacy:
+        final = next((r[3] for r in reversed(records) if r[0] == "m"), None)
+        lines.append(f"expectations=legacy final_buttons={final} (0 = no stuck buttons)")
     lines += notes
     starts = []
     for trace in traces:
@@ -230,6 +262,28 @@ def decode_mouse(block_path, traces_path, out_path):
         handle.write("\n".join(lines) + "\n")
         for record in records:
             handle.write("%s %d %d %d %d\n" % record)
+
+
+TRACE_LINE = re.compile(r"^([a-z0-9-]+): expect=(\S+) observed=(\S+)")
+
+
+def compare_traces(base_path, run_path, out_path):
+    """Per trace: the base run's observation (iter3, extended input) beside this run's."""
+    def table(path):
+        try:
+            text = open(path).read()
+        except OSError:
+            return None
+        return {m.group(1): m.group(3) for m in map(TRACE_LINE.match, text.splitlines()) if m}
+    base, run = table(base_path), table(run_path)
+    lines = [f"base={base_path} ({'missing' if base is None else 'read'})", f"run={run_path}"]
+    for name, _, _, _ in TRACES:
+        b = (base or {}).get(name, "-")
+        r = (run or {}).get(name, "-")
+        lines.append(f"{name}: extended={b} legacy={r} legacy_expect={LEGACY_EXPECT[name]} "
+                     f"{'unchanged' if b == r else 'changed'}")
+    with open(out_path, "w") as handle:
+        handle.write("\n".join(lines) + "\n")
 
 
 def png_rows(path):
@@ -358,7 +412,10 @@ def main(argv):
         print(png_diff(target, argv[3], tuple(int(v) for v in argv[4:8]), command == "diff-in"))
         return
     if command == "decode-mouse":
-        decode_mouse(target, argv[3], argv[4])
+        decode_mouse(target, argv[3], argv[4], argv[5:] == ["legacy"])
+        return
+    if command == "compare-traces":
+        compare_traces(target, argv[3], argv[4])
         return
     qmp = Qmp(target)
     if command == "screendump":

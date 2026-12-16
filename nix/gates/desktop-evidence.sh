@@ -33,6 +33,11 @@
 #   R9_EVIDENCE_CMD_TIMEOUT  seconds per guest command (default 90).
 #   R9_EVIDENCE_FOLLOW_WAIT  seconds for rio to follow `current` (default 4).
 #   R9_EVIDENCE_SERIAL_EOL cr (default) | lf — line end typed after serial commands.
+#   R9_EVIDENCE_NO_MOUSEX=1  H21 run without extended input: bootarg r9ev_nomousex=1
+#                          makes r9ev provision refuse /dev/draw/mousex before rio
+#                          starts; resolutions default to 1024x768; the traces are
+#                          also decoded against legacy expectations and compared with
+#   R9_EVIDENCE_COMPARE    (default target/gates/desktop-evidence/iter3/1024x768/mouse-traces.txt).
 #   R9_CPU_HOST_PORT / R9_R9CPU_HOST_PORT  default 1664 / 17119 (distinct from
 #                          the stock venue's 1564 / 17019).
 #
@@ -71,6 +76,16 @@ case "${R9_EVIDENCE_SERIAL_EOL:-cr}" in
 	cr) EOL=$'\r' ;;
 	lf) EOL=$'\n' ;;
 	*) err "R9_EVIDENCE_SERIAL_EOL: want cr|lf" ;;
+esac
+NO_MOUSEX="${R9_EVIDENCE_NO_MOUSEX:-0}"
+case "$NO_MOUSEX" in
+	0) ;;
+	1)
+		RESOLUTIONS="${R9_EVIDENCE_RESOLUTIONS:-1024x768}"
+		export R9_BOOTARGS="${R9_BOOTARGS:+$R9_BOOTARGS }r9ev_nomousex=1"
+		COMPARE="${R9_EVIDENCE_COMPARE:-$R9_ROOT/target/gates/desktop-evidence/iter3/1024x768/mouse-traces.txt}"
+		;;
+	*) err "R9_EVIDENCE_NO_MOUSEX: want 0|1" ;;
 esac
 # r9-rebuild's dev profile keeps debuginfo (37 MB ELF), over paqfs's 4 MiB per-file
 # limit; strip it for this image until the crate sets `debug = 0` like rio.
@@ -610,6 +625,7 @@ boot() {
 		activate "${EXAMPLE_GEN:-gen-0003}"
 		sleep "$FOLLOW_WAIT"
 		full_script
+		if [ "$NO_MOUSEX" = 1 ]; then nomousex_record; fi
 
 		record_pids before-final-rollback
 		activate gen-0001
@@ -736,6 +752,26 @@ full_script() {
 	cp "$LAST_FILE" "$RUN/probe-late.txt"
 }
 
+# H21 (R9_EVIDENCE_NO_MOUSEX=1): rio's mousex open was refused before it started,
+# so full_script's traces and rc chords ran on legacy /dev/mouse without modifiers.
+nomousex_record() {
+	meta extended_input_mode "refused (bootarg r9ev_nomousex=1: mode-000 file bound over /dev/draw/mousex before rio)"
+	meta nomousex_bind "$(grep -a '^nomousex=' "$RUN/guest/boot-provision.txt" | tr '\n' ';')"
+	ev nomousex
+	cp "$LAST_FILE" "$RUN/nomousex.txt"
+	meta mousex_open_from_desktop "$(grep -a -E '^(mousex_open=|.*mousex.*(denied|in use))' "$LAST_FILE" | tr '\n' ';')"
+	grep -a 'modifier mouse bindings ignored' "$SERIAL_LOG" | tr -d '\r' >"$RUN/modifier-warnings.txt" || true
+	meta modifier_warnings_after_traces "$(wc -l <"$RUN/modifier-warnings.txt" | tr -d ' ') (exactly 1 expected)"
+	python3 -I "$HELPER" decode-mouse "$RUN/mouse-reader.txt" "$RUN/traces.json" "$RUN/mouse-traces-legacy.txt" legacy \
+		|| echo "decode failed" >"$RUN/mouse-traces-legacy.txt"
+	meta legacy_traces_same "$(grep -c '(same;' "$RUN/mouse-traces-legacy.txt" || true) of $(grep -c ': expect=' "$RUN/mouse-traces-legacy.txt" || true)"
+	meta legacy_final_buttons "$(sed -n 's/.*final_buttons=\([^ ]*\).*/\1/p' "$RUN/mouse-traces-legacy.txt")"
+	python3 -I "$HELPER" compare-traces "$COMPARE" "$RUN/mouse-traces-legacy.txt" "$RUN/traces-vs-extended.txt" \
+		|| echo "compare failed" >"$RUN/traces-vs-extended.txt"
+	meta traces_vs_extended "$(grep -c ' changed$' "$RUN/traces-vs-extended.txt" || true) changed vs $COMPARE"
+	meta wheel_source "legacy /dev/mouse 8/16 pulses from this kernel (a pre-B1 kernel sent none)"
+}
+
 log "evidence: $OUT"
 first=1
 failed=0
@@ -752,6 +788,14 @@ done
 	echo "Nothing here is a gate verdict: owners review shots/, mouse-traces.txt, pids-*.txt and meta.txt."
 	echo "extended_input (B1 /dev/draw/mousex) and named_damage (B2 #i/<id>/damage) are recorded as observed."
 } >"$OUT/README.txt"
+if [ "$NO_MOUSEX" = 1 ]; then
+	echo "H21 no-extended-input run: see mouse-traces-legacy.txt, traces-vs-extended.txt, nomousex.txt, modifier-warnings.txt." >>"$OUT/README.txt"
+	for log_file in "$OUT"/*/serial.log; do
+		[ -f "$log_file" ] || continue
+		printf 'modifier_warnings_whole_boot=%s (exactly 1 expected)\n' \
+			"$(grep -a -c 'modifier mouse bindings ignored' "$log_file" || true)" >>"$(dirname "$log_file")/meta.txt"
+	done
+fi
 log "evidence written to $OUT"
 if [ "$failed" -gt 0 ]; then
 	echo "desktop-evidence: $failed boot(s) did not complete the live script" >&2
