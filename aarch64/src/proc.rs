@@ -3070,7 +3070,7 @@ fn sched_loop() -> ! {
                     }
                 }
                 all_blocked = all_blocked + 1;
-                if all_blocked == 200_000 {
+                if all_blocked == 200_000 && crate::debugflags::take_wedge_dump() {
                     println!("wedgedbg: ~100s fully idle — dumping (pipe-RPC wedge shape)");
                     dump_proc_states();
                     port::devcons::debug_dump_input();

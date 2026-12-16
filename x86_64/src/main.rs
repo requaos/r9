@@ -10,6 +10,7 @@ mod allocator;
 mod cache;
 mod cpu;
 mod dat;
+mod debugflags;
 mod directmap;
 mod entropy;
 mod kstack;
@@ -244,8 +245,10 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
     print_directmap_info();
     #[cfg(not(test))]
     print_kstack_info();
-    // The demand pager's per-fault trace, only when asked for.
-    proc::fault::set_trace(boot_token(facts.cmdline(), b"faulttrace"));
+    // The demand pager's per-fault trace and the idle autopsy, only when asked for.
+    let debug = debugflags::parse(facts.cmdline());
+    proc::fault::set_trace(debug.fault || boot_token(facts.cmdline(), b"faulttrace"));
+    debugflags::arm_wedge(debug);
 
     // Select the FP save format before self-test and AP startup. Each AP applies
     // the BSP's XSAVE/XCR0 selection, with FXSAVE as the fallback.
