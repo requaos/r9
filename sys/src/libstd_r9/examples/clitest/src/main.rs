@@ -33,8 +33,9 @@
 //! pipe, the other posted at `/srv/clitest`; `mount -n` mounts it at
 //! `/mnt` and `/mnt/hello` reads the server's bytes; `unmount` by the
 //! service's name leaves the tree and the same posting mounts again;
-//! without `-n` the kernel's own auth-descriptor refusal is the one line
-//! (r9 has no `fauth`); `-k` is accepted with its value
+//! without `-n` the mount is made with no auth descriptor, Harvey's
+//! fallback for a server that needs none (r9 has no `fauth`); `-k` is
+//! accepted with its value
 //! in no output; `-q` silences an open failure; `-a -b` is the usage;
 //! and `-C` mounts.  Every mount child is forked before its server
 //! thread starts, and the thread is joined before the next fork: no fork
@@ -470,25 +471,15 @@ fn mount_unmount_by_name() -> R {
     finish(live)
 }
 
-/// 3. Without `-n`, `/bin/mount /srv/clitest /mnt` writes the kernel's own
-/// refusal and exits `mount`; the mount did not happen.
-fn mount_auth_refusal() -> R {
-    let (server_end, speaker) = said(io::pipe())?;
-    let conn = File::from(OwnedFd::from(server_end));
-    let posting = said(post_service("clitest", speaker.as_fd()))?;
-    // No server thread: the refusal answers before any 9P message.
-    let ran = run_image("/bin/mount", &["/srv/clitest", "/mnt"])?;
-    drop(posting);
-    drop(speaker);
-    drop(conn);
-    want(ran.status == b"mount", format!("status `{}`, want `mount`", text(&ran.status)))?;
-    want(ran.out.is_empty(), format!("stdout `{}`", ran.out.trim_end()))?;
-    want(
-        ran.err.trim_end() == "mount: auth fd unsupported this era (D-02)",
-        format!("stderr `{}`, want the kernel's own refusal", ran.err.trim_end()),
-    )?;
-    let after = std::fs::read("/mnt/hello").map_err(|error| error.to_string());
-    want(after.is_err(), format!("the refused mount left /mnt/hello reading {after:?}"))
+/// 3. Without `-n`, `/bin/mount /srv/clitest /mnt` is Harvey's `amount0`:
+/// the server needs no authentication, so the mount is made with no auth
+/// descriptor — the empty status, nothing said, and `/mnt/hello` reads.
+fn mount_auth_fallback() -> R {
+    let (ran, live) = mount_live(&["/srv/clitest", "/mnt"])?;
+    quiet_ok(&ran, "mount /srv/clitest /mnt")?;
+    let hello = said(std::fs::read("/mnt/hello"))?;
+    want(hello == HELLO, format!("/mnt/hello reads {hello:?}, want {HELLO:?}"))?;
+    finish(live)
 }
 
 /// 4. `mount -n -k proto=p9any /srv/clitest /mnt`: the value parsed, the
@@ -567,7 +558,7 @@ fn main() {
         ("bind-q-silent", bind_q_silent),
         ("mount-n-service", mount_n_service),
         ("mount-unmount-by-name", mount_unmount_by_name),
-        ("mount-auth-refusal", mount_auth_refusal),
+        ("mount-auth-fallback", mount_auth_fallback),
         ("mount-k-accepted", mount_k_accepted),
         ("mount-q-silent", mount_q_silent),
         ("mount-a-b-usage", mount_after_and_before_is_usage),

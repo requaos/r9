@@ -1,7 +1,11 @@
 //! `mount` — Plan 9's mount in Rust for r9: the thin shell over its core
-//! (`lib.rs`): the bytes, the ORDWR service, the std's `mount` with no
-//! auth descriptor, and the donor's note seam — its handler cannot write,
-//! so a note ends the process with its message (the one recorded deviation).
+//! (`lib.rs`): the bytes, the ORDWR service, the std's `mount`, and the
+//! donor's note seam — its handler cannot write, so a note ends the
+//! process with its message (the one recorded deviation).
+//!
+//! r9 has no `fauth(2)`: the answer is the one a server that needs no
+//! authentication gives, so without `-n` the mount is made with no auth
+//! descriptor, as the donor's `amount0` does then.
 
 use mount::Flags;
 use std::ffi::OsStr;
@@ -14,13 +18,34 @@ use std::path::Path;
 
 struct TheNameSpace;
 
+/// An auth descriptor this kernel never gives (no `fauth` syscall).
+enum NoAuth {}
+
 impl mount::Sys for TheNameSpace {
     type Service = File;
+    type Auth = NoAuth;
+
     fn open_service(&mut self, service: &OsStr) -> Result<File, String> {
         let mut options = OpenOptions::new();
         options.read(true).write(true).open(Path::new(service)).map_err(|e| e.to_string())
     }
-    fn mount(&mut self, fd: &File, dir: &OsStr, flags: Flags, spec: &OsStr) -> Result<(), String> {
+
+    fn fauth(&mut self, _service: &File, _aname: &OsStr) -> Result<NoAuth, String> {
+        Err("fauth: no authentication in this kernel".into())
+    }
+
+    fn auth_proxy(&mut self, auth: &NoAuth, _keyspec: &[u8]) -> Result<(), String> {
+        match *auth {}
+    }
+
+    fn mount(
+        &mut self,
+        fd: &File,
+        _auth: Option<&NoAuth>,
+        dir: &OsStr,
+        flags: Flags,
+        spec: &OsStr,
+    ) -> Result<(), String> {
         let Flags { before, after, create, cache } = flags;
         let word = [
             (before, Flag::MBEFORE),

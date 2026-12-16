@@ -21,11 +21,15 @@
 //! * `-n` mounts with no authentication descriptor; a failure is
 //!   `mount: mount DIR: ERRSTR` with the status `mount`, or `-q`'s
 //!   silence;
-//! * without `-n` the donor calls `fauth(2)`, and r9 has no such syscall:
-//!   the tool reports the kernel's own auth-descriptor refusal, the one
-//!   recorded in [`AUTH_REFUSAL`] — with the status `mount`, or `-q`'s
-//!   silence.  `-k`'s value is held for that call and never printed,
-//!   logged or otherwise used.
+//! * without `-n` it is the donor's `amount0`: `fauth(2)`, and when that
+//!   gives an auth descriptor, `auth_proxy` with `proto=p9any
+//!   role=client` and `-k`'s pattern (a failure is `mount: auth_proxy:
+//!   ERRSTR`, and the mount goes on, for the server to judge); then the
+//!   mount with that descriptor, or with none when `fauth` failed — the
+//!   server needs no authentication.  `-k`'s value goes to `auth_proxy`
+//!   alone and is never printed or logged.  r9 has no `fauth` syscall
+//!   (`main.rs`), so on r9 every mount is the no-auth one, and a server
+//!   that wants authentication refuses the attach in its own words.
 //!
 //! The names and the spec are bytes (`OsStr`): a command line that is
 //! not UTF-8 reaches the kernel unchanged and is said back as it came.
@@ -38,9 +42,6 @@ use r9_cmdlib::OsArgParser;
 /// The donor's usage line, to the byte: what `mount.c`'s `usage()` prints
 /// on the error stream before `exits("usage")`.
 pub const USAGE: &str = "usage: mount [-a|-b] [-cnq] [-k keypattern] /srv/service dir [spec]\n";
-
-/// Without `-n`, report the kernel's auth-fd refusal in place of `fauth(2)`.
-pub const AUTH_REFUSAL: &str = "mount: auth fd unsupported this era (D-02)\n";
 
 /// The mount flags of the command line, before the kernel's `MountFlags`:
 /// `-b` before, `-a` after, `-c` create, `-C` cache.  A word with none is
@@ -69,8 +70,7 @@ pub enum Status {
     /// The service could not be opened; the donor's wording is on the
     /// error stream.
     Open,
-    /// The mount was refused; the donor's wording — or the recorded auth
-    /// refusal — is on the error stream.
+    /// The mount was refused; the donor's wording is on the error stream.
     Mount,
 }
 
@@ -91,17 +91,28 @@ pub trait Sys {
     /// The open service's handle: the shell's `std::fs::File`, the mock's
     /// name.
     type Service;
+    /// An authentication descriptor `fauth` gave.
+    type Auth;
 
     /// `open(service, ORDWR)`: the service's conversation, or the
     /// kernel's reason.
     fn open_service(&mut self, service: &OsStr) -> Result<Self::Service, String>;
 
-    /// `mount(2)` of `service` at `dir`, with no authentication
-    /// descriptor and `aname` as the spec; the kernel's or the server's
-    /// reason on failure.
+    /// `fauth(2)` on the conversation for `aname`: an auth descriptor, or
+    /// why there is none (a server that needs no authentication says so).
+    fn fauth(&mut self, service: &Self::Service, aname: &OsStr) -> Result<Self::Auth, String>;
+
+    /// `auth_proxy(afd, amount_getkey, "proto=p9any role=client KEYSPEC")`
+    /// through factotum.
+    fn auth_proxy(&mut self, auth: &Self::Auth, keyspec: &[u8]) -> Result<(), String>;
+
+    /// `mount(2)` of `service` at `dir`, with the auth descriptor or none
+    /// and `aname` as the spec; the kernel's or the server's reason on
+    /// failure.
     fn mount(
         &mut self,
         service: &Self::Service,
+        auth: Option<&Self::Auth>,
         dir: &OsStr,
         flags: Flags,
         aname: &OsStr,
@@ -128,6 +139,26 @@ fn names<E: Write>(err: &mut E, prefix: &[u8], name: &OsStr, why: &str) {
     let _ = err.write_all(b"\n");
 }
 
+/// The donor's `amount0`: authenticate when the server asks for it, then
+/// mount with what that gave, or with no auth descriptor.
+fn amount0<S: Sys, E: Write>(
+    sys: &mut S,
+    service: &S::Service,
+    dir: &OsStr,
+    flags: Flags,
+    spec: &OsStr,
+    keyspec: &[u8],
+    err: &mut E,
+) -> Result<(), String> {
+    let Ok(auth) = sys.fauth(service, spec) else {
+        return sys.mount(service, None, dir, flags, spec);
+    };
+    if let Err(why) = sys.auth_proxy(&auth, keyspec) {
+        let _ = writeln!(err, "mount: auth_proxy: {why}");
+    }
+    sys.mount(service, Some(&auth), dir, flags, spec)
+}
+
 /// `mount` over a command line (its program's name left off): the options
 /// from `ARGBEGIN`, the two or three operands through `sys`, and the
 /// donor's status — which the shell exits with.
@@ -136,7 +167,7 @@ pub fn run<S: Sys, E: Write>(args: &[OsString], sys: &mut S, err: &mut E) -> Sta
     let mut quiet = false;
     let mut noauth = false;
     // Never include the key specification in diagnostics.
-    let mut keyspec: Option<&[u8]> = None;
+    let mut keyspec: &[u8] = b"";
     let mut parser = OsArgParser::new(args);
     while let Some(letter) = parser.next_flag() {
         match letter {
@@ -145,7 +176,7 @@ pub fn run<S: Sys, E: Write>(args: &[OsString], sys: &mut S, err: &mut E) -> Sta
             b'c' => flags.create = true,
             b'C' => flags.cache = true,
             b'k' => match parser.earg() {
-                Ok(value) => keyspec = Some(value),
+                Ok(value) => keyspec = value,
                 Err(_) => return usage(err),
             },
             b'n' => noauth = true,
@@ -172,18 +203,11 @@ pub fn run<S: Sys, E: Write>(args: &[OsString], sys: &mut S, err: &mut E) -> Sta
             return Status::Open;
         }
     };
-    if !noauth {
-        // The donor's `fauth(2)` has no r9 syscall: the kernel's
-        // own refusal is the recorded answer, and the key stays unused.
-        let _ = keyspec;
-        sys.close(opened);
-        if quiet {
-            return Status::Ok;
-        }
-        let _ = err.write_all(AUTH_REFUSAL.as_bytes());
-        return Status::Mount;
-    }
-    let mounted = sys.mount(&opened, dir, flags, spec);
+    let mounted = if noauth {
+        sys.mount(&opened, None, dir, flags, spec)
+    } else {
+        amount0(sys, &opened, dir, flags, spec, keyspec, err)
+    };
     sys.close(opened);
     match mounted {
         Ok(()) => Status::Ok,
@@ -215,10 +239,31 @@ mod tests {
         mounted: Vec<(Vec<u8>, Flags, Vec<u8>)>,
         /// Every service the core closed.
         closed: Vec<Vec<u8>>,
+        /// The server asks for authentication: `fauth` gives a descriptor.
+        needs_auth: bool,
+        /// What `auth_proxy` answers: `None` is success.
+        proxy_refusal: Option<&'static str>,
+        /// The key patterns `auth_proxy` was handed.
+        proxied: Vec<Vec<u8>>,
+        /// Whether each mount carried an auth descriptor.
+        with_auth: Vec<bool>,
     }
 
     impl Sys for Mock {
         type Service = Vec<u8>;
+        type Auth = ();
+
+        fn fauth(&mut self, _service: &Vec<u8>, _aname: &OsStr) -> Result<(), String> {
+            if self.needs_auth { Ok(()) } else { Err("authentication not required".into()) }
+        }
+
+        fn auth_proxy(&mut self, _auth: &(), keyspec: &[u8]) -> Result<(), String> {
+            self.proxied.push(keyspec.to_vec());
+            match self.proxy_refusal {
+                Some(why) => Err(why.to_string()),
+                None => Ok(()),
+            }
+        }
 
         fn open_service(&mut self, service: &OsStr) -> Result<Vec<u8>, String> {
             match self.open_refusal {
@@ -234,10 +279,12 @@ mod tests {
         fn mount(
             &mut self,
             _service: &Vec<u8>,
+            auth: Option<&()>,
             dir: &OsStr,
             flags: Flags,
             aname: &OsStr,
         ) -> Result<(), String> {
+            self.with_auth.push(auth.is_some());
             self.mounted.push((
                 dir.as_encoded_bytes().to_vec(),
                 flags,
@@ -312,12 +359,14 @@ mod tests {
             assert_eq!(sys.mounted.len(), 1, "{args:?}");
         }
 
-        // `-n` was the key, not a flag: the auth refusal answers.
-        let mut sys = succeeding();
+        // `-n` was the key, not a flag: the auth path runs and, with
+        // nothing asked, mounts with no descriptor.
+        let mut sys = Mock { needs_auth: true, ..Mock::default() };
         let (status, said) = run(&["-k", "-n", "/srv/service", "/mnt"], &mut sys);
-        assert_eq!(status, Status::Mount);
-        assert_eq!(said, AUTH_REFUSAL);
-        assert!(sys.mounted.is_empty());
+        assert_eq!(status, Status::Ok);
+        assert_eq!(said, "");
+        assert_eq!(sys.proxied, [b"-n".to_vec()]);
+        assert_eq!(sys.with_auth, [true]);
 
         // The last argument is a key with nothing to give: the usage.
         let mut sys = succeeding();
@@ -393,18 +442,50 @@ mod tests {
         assert_eq!(said.as_bytes(), USAGE.as_bytes());
     }
 
-    /// Without `-n` the one line is the kernel's own refusal: the service
-    /// opened and nothing mounted.
+    /// Without `-n`, a server that needs no authentication (`fauth`
+    /// fails) is mounted with no auth descriptor, and nothing is said.
     #[test]
-    fn the_auth_refusal_is_one_line_with_the_kernels_words() {
+    fn without_n_a_server_needing_no_auth_mounts_with_no_descriptor() {
         let mut sys = succeeding();
+        let (status, said) = run(&["/srv/service", "/mnt", "spec"], &mut sys);
+        assert_eq!(status, Status::Ok);
+        assert_eq!(said, "");
+        assert_eq!(sys.mounted, [(b"/mnt".to_vec(), Flags::default(), b"spec".to_vec())]);
+        assert_eq!(sys.with_auth, [false]);
+        assert!(sys.proxied.is_empty(), "no proxy without an auth descriptor");
+        assert_eq!(sys.closed, [b"/srv/service".to_vec()]);
+    }
+
+    /// A server that asks for authentication gets `auth_proxy` with the
+    /// key pattern and the mount carries the descriptor.
+    #[test]
+    fn a_server_needing_auth_is_proxied_and_mounted_with_the_descriptor() {
+        let mut sys = Mock { needs_auth: true, ..Mock::default() };
+        let (status, said) = run(&["-k", "dom=r9", "/srv/service", "/mnt"], &mut sys);
+        assert_eq!(status, Status::Ok);
+        assert_eq!(said, "");
+        assert_eq!(sys.proxied, [b"dom=r9".to_vec()]);
+        assert_eq!(sys.with_auth, [true]);
+    }
+
+    /// An `auth_proxy` failure (no factotum) is said, and the mount still
+    /// goes to the server, whose refusal is the mount's.
+    #[test]
+    fn an_auth_proxy_failure_is_said_and_the_server_judges_the_mount() {
+        let mut sys = Mock {
+            needs_auth: true,
+            proxy_refusal: Some("'/mnt/factotum/rpc' does not exist"),
+            mount_refusal: Some("authentication failed"),
+            ..Mock::default()
+        };
         let (status, said) = run(&["/srv/service", "/mnt"], &mut sys);
         assert_eq!(status, Status::Mount);
-        assert_eq!(status.message(), b"mount");
-        assert_eq!(said, AUTH_REFUSAL);
-        assert_eq!(sys.opened, [b"/srv/service".to_vec()], "the service was opened");
-        assert!(sys.mounted.is_empty(), "no mount was attempted");
-        assert_eq!(sys.closed, [b"/srv/service".to_vec()]);
+        assert_eq!(
+            said,
+            "mount: auth_proxy: '/mnt/factotum/rpc' does not exist\n\
+             mount: mount /mnt: authentication failed\n"
+        );
+        assert_eq!(sys.with_auth, [true]);
     }
 
     /// `-k`'s value never reaches any stream: no wording names it, and the
@@ -428,15 +509,15 @@ mod tests {
         assert!(!said.contains(KEY), "`{said}` carries the key");
     }
 
-    /// `-q` swallows the auth refusal: nothing written, empty status.
+    /// `-q` swallows a mount refused without `-n`: nothing written, empty
+    /// status.
     #[test]
-    fn quiet_silences_the_auth_refusal() {
-        let mut sys = succeeding();
+    fn quiet_silences_a_refused_mount_without_n() {
+        let mut sys = Mock { mount_refusal: Some("authentication required"), ..Mock::default() };
         let (status, said) = run(&["-q", "/srv/service", "/mnt"], &mut sys);
         assert_eq!(status, Status::Ok);
         assert_eq!(status.message(), b"");
         assert_eq!(said, "");
-        assert!(sys.mounted.is_empty());
         assert_eq!(sys.closed, [b"/srv/service".to_vec()]);
     }
 
