@@ -123,3 +123,17 @@ Pre-existing (not milestone): kernel wstat missing (K3), fork offset sharing (K4
 - Open: acme view renders placeholder quads, not text (pre-existing GPUI view gap); external commands are not handed to an open event-file client as Harvey does. Evidence harness must stop typing rc commands into the autolaunched acme window.
 
 Sequencing: H4, H6, H7, H8 wait on H3+H5 (all port/src/devdraw.rs). H13, H21, H22 wait for QEMU (H14 running). H16/H17 need a native amd64 Linux host or CI (not available here). H20 waits on H1.
+
+## RESUMPTION (written 2026-12-16 at ~65% orchestrator context)
+Branch `feat/declarative-desktop` (NOT pushed; no push approved). Integrated: all milestone WPs A1–A8, B0–B2 (+wheel carry), C1–C6, D1–D6, E1–E3, K3, K4, draw `b` canonical + step-1 userspace fixes, acme rio-client rework, x64 image strip, rio live fixes. Owner approvals recorded above and in B1/B2/K3-K4 proposal docs.
+Active agents and their worktree branches (merge each after reviewing diff + tests; port/src diffs → owner review BEFORE merge):
+- H15→H14 harness acme fix + live guest r9-rebuild — branch worktree-agent-a163e06387cb20467 (QEMU user; serialize others)
+- H1 batches B/C/D — read-only, write H1-findings-{B,C,D}.md in main checkout (A done)
+- H2 acme text rendering — worktree-agent-ab8152c3c9a7e50bc
+- H3+H5+H9 draw d/D + chan codes + byte order + fbcons — worktree-agent-a4fc... NO: see agent list; kernel commits need owner review
+- H10 debug serial flood — worktree-agent-a4fc3504be530dfb7 (port/src part needs owner review)
+- H12 mntgen detach fix — (new worktree agent, branch worktree-agent-a01072de4db029b37)
+- H18 MAX_FDS 32→100 — worktree-agent-a97d85955ad323293 (arch-only; then arm64 quick pass)
+- H19 rio window teardown — worktree-agent-a1ae167a830edbfd7
+Find exact branches with `git worktree list`.
+Next steps: merge finished agents; after each kernel-byte change run arm64 quick pass (smoke, tier-1 HVF+TCG, net-smoke, cpu) one QEMU at a time; then H13 bisect (9fe5bde4..680a6162), H21, H22 (QEMU); H4/H6/H7/H8 after H3+H5 (devdraw.rs serial); H20 from H1 findings; H16/H17 need native amd64/CI; H23 growable fd table on ds/ (needs approval). Final: completion report (design §15 format) with outstanding items.
