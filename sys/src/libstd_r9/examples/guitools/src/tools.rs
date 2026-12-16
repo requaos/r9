@@ -52,7 +52,7 @@ fn dispatch(
         "faces" => faces_tool(args, stdin, stdout),
         "screenlock" => screenlock_tool(args, stdout),
         "kbmap" => kbmap_tool(args, stdin, stdout),
-        "awd" => awd_tool(args, stdout),
+        "awd" => awd_tool(args),
         "gview" => gview_tool(args, stdin, stdout),
         "plot" | "graph" => graph_tool(tool, args, stdin, stdout),
         "scat" => image_or_summary("scat", args, stdout, viewers::sky_image),
@@ -363,10 +363,11 @@ fn kbmap_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> 
     Ok(())
 }
 
-fn awd_tool(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
-    let count = flag_value(args, "-n").and_then(|value| value.parse().ok()).unwrap_or(4);
-    let screen = viewers::Rect { x: 0, y: 0, w: 800, h: 600 };
-    write_output(args, stdout, &codec::encode(&viewers::awd_image(screen, count, 300, 220), Format::Ppm))
+fn awd_tool(args: &[String]) -> Result<(), String> {
+    let dir = std::env::current_dir().map_err(|err| err.to_string())?;
+    let label = args.first().map(String::as_str);
+    crate::awd::awd(std::path::Path::new(crate::awd::ACME_CTL), &dir.to_string_lossy(), label)
+        .map_err(|err| err.to_string())
 }
 
 fn gview_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> Result<(), String> {

@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod awd;
 pub mod bmp;
 pub mod canvas;
 pub mod codec;
