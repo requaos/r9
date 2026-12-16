@@ -83,14 +83,22 @@ pub fn serve<S: Read + Write, R: RpcLine, P: PopSink>(
 ) -> Result<Proved, String> {
     let mut proved = None;
     let mut factotum = ServerFactotum::new(rpc);
-    meshsession::raw::server_with(stream, &mut factotum, dom, POP_SERVICE, false, None, |id, _, _| {
-        sink.submit(&record(id, notify_key)).map_err(|e| format!("enrollsrv refused: {e}"))?;
-        proved = Some(Proved {
-            serial: id.leaf_serial,
-            principal_uid: id.principal_uid,
-            node_id: id.peer_node_id,
-        });
-        Ok(id.principal_uid.to_string())
-    })?;
+    meshsession::raw::server_with(
+        stream,
+        &mut factotum,
+        dom,
+        POP_SERVICE,
+        false,
+        None,
+        |id, _, _| {
+            sink.submit(&record(id, notify_key)).map_err(|e| format!("enrollsrv refused: {e}"))?;
+            proved = Some(Proved {
+                serial: id.leaf_serial,
+                principal_uid: id.principal_uid,
+                node_id: id.peer_node_id,
+            });
+            Ok(id.principal_uid.to_string())
+        },
+    )?;
     proved.ok_or_else(|| "no proof".to_string())
 }
