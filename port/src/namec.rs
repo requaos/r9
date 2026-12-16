@@ -761,8 +761,25 @@ fn namec_walk(
             // through the chain as it stands at open time.
             // One member is no union — the redirect alone reads it.
             if mode == NamecMode::Open && nc.qid.typ & QTDIR != 0 && chain.as_slice().len() > 1 {
-                let members = chain.into_members();
-                nc.union_dir = Some(Arc::new(BusyCell::new(UnionRead::new(members))));
+                let mut members = chain.into_members();
+                // A flagged caller's union listing skips legacy members, as its walks do.
+                if current_no_legacy() {
+                    members.retain_mut(|m| {
+                        if m.untrusted_wire {
+                            m.ring = None;
+                            close_chan(m);
+                        }
+                        !m.untrusted_wire
+                    });
+                }
+                if members.len() > 1 {
+                    nc.union_dir = Some(Arc::new(BusyCell::new(UnionRead::new(members))));
+                } else {
+                    for m in &mut members {
+                        m.ring = None;
+                        close_chan(m);
+                    }
+                }
             }
             let old = core::mem::replace(c, nc);
             if old.dev == DEV_MNT {
@@ -1047,6 +1064,13 @@ pub fn open_chan(c: &Chan, mode: u32) -> Result<Chan> {
     // The donor's COPEN — every funnel-opened chan is marked;
     // Chan::dup's pipe-reference rule and close_chan's dispatch read it.
     opened.copen = true;
+    // A device may hand back another chan (devsrv's posted conversation): it
+    // keeps the walked chan's mark, and a marked one is refused here too.
+    opened.untrusted_wire |= c.untrusted_wire;
+    if legacy_refused(&opened) {
+        close_chan(&opened);
+        return Err("open: permission denied: RFNOLEGACY");
+    }
     // The union the walked directory sits at rides to the opened chan
     // (the donor opens the walked chan itself; a device's open here
     // mints a fresh one).
@@ -1149,6 +1173,7 @@ pub fn stat_chan(c: &Chan, sb: &mut [u8]) -> Result<u64> {
 /// create op error loudly (never a silent no-op); devenv (env keys),
 /// devsrv (service names), and devmnt (Tcreate) support creation.
 pub fn create_chan(c: &Chan, name: &[u8], mode: u32, perm: u32) -> Result<Chan> {
+    legacy_gate(c).map_err(|_| "create: permission denied: RFNOLEGACY")?;
     let mut created = match c.dev {
         DEV_ENV => crate::devenv::create(c, name, mode, perm)?,
         DEV_SRV => crate::devsrv::create(c, name, mode, perm)?,
@@ -1182,7 +1207,12 @@ pub fn create_chan_union(
     let Some(chain) = chain else {
         return create_chan(c, name, mode, perm);
     };
+    let mut refused = false;
     for entry in chain.as_slice() {
+        if legacy_refused(&entry.to) {
+            refused = true;
+            continue;
+        }
         let mut base = entry.to.op_clone();
         base.path = c.path.clone();
         match base.dev {
@@ -1193,6 +1223,9 @@ pub fn create_chan_union(
             DEV_ENV | DEV_SRV | DEV_MNT => return create_chan(&base, name, mode, perm),
             _ => continue,
         }
+    }
+    if refused {
+        return Err("create: permission denied: RFNOLEGACY");
     }
     Err("namec: device has no create")
 }

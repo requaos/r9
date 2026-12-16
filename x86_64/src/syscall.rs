@@ -950,12 +950,15 @@ fn sys_mount(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(mut chan) = proc.fd_take(fd) else {
         return err(proc, "mount: bad fd");
     };
-    let legacy_wire = chan.untrusted_wire;
     let source = chan.path.clone();
-    if proc.no_legacy && legacy_wire {
-        proc.fd_store(fd, chan);
-        return err(proc, "mount: permission denied: RFNOLEGACY");
-    }
+    // `sealed` is true only for a mount that completed 9P2000.aead (MAEAD, not yet in tree).
+    let legacy_wire = match port::legacy_9p::mount_gate(&chan, proc.no_legacy, false) {
+        Ok(legacy) => legacy,
+        Err(msg) => {
+            proc.fd_store(fd, chan);
+            return err(proc, msg);
+        }
+    };
     // 19-08: a DEVSSL data chan is a mountable 9P connection too (cpu -R
     // mounts the client's exportfs at /mnt/term over the encrypted
     // session — the ssl fd fversion'd into a session just lines before).
@@ -1862,6 +1865,12 @@ fn sys_rfork(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         // rfork_self(RFNOLEGACY): the CALLER takes the containment bit
         // (factotum's daemon child, D-10).
         if flag & RFNOLEGACY != 0 {
+            if flag & RFCFDG == 0 {
+                let node = LockNode::new();
+                if proc.fd_group.lock(&node).any_untrusted() {
+                    return err(proc, "rfork: legacy channel");
+                }
+            }
             proc.no_legacy = true;
         }
         if flag & (RFFDG | RFCFDG) != 0 {
