@@ -35,20 +35,20 @@ fn ev_provision {
 }
 
 fn ev_probe {
-	if(cu test -e /dev/draw/mousex) echo extended_input=present /dev/draw/mousex
-	if not echo extended_input=absent /dev/draw/mousex
+	if(cu test -e /dev/draw/mousex) echo 'extended_input=present' /dev/draw/mousex
+	if not echo 'extended_input=absent' /dev/draw/mousex
 	n=0
 	for(d in '#i'/[0-9]*){
 		if(cu test -e $d/damage){
-			echo damage=present $d/damage
+			echo 'damage=present' $d/damage
 			n=1
 		}
 	}
-	if(~ $n 0) echo damage=absent '#i/<id>/damage'
+	if(~ $n 0) echo 'damage=absent' '#i/<id>/damage'
 	echo '--- ls #i'
 	ls '#i'
 	echo '--- ls #G'
-	ls '#G' >[2=1] || echo gpu_device=absent
+	ls '#G' >[2=1] || echo 'gpu_device=absent'
 	echo '--- ls /dev/draw'
 	ls /dev/draw
 }
@@ -112,7 +112,7 @@ fn ev_cat { cat $cfg/generations/$1/svc/desktop.cfg }
 # records and writes one decoded line each (`!` lines flag malformed or duplicate bytes).
 fn ev_reader {
 	cu mkdir -p $ev
-	echo reader=mousetrace irregular_chunks=1,7,48,49,50,97,13
+	echo 'reader=mousetrace' 'irregular_chunks=1,7,48,49,50,97,13'
 	mousetrace /dev/mouse >$ev/mouse.trace >[2=1]
 }
 
@@ -123,7 +123,7 @@ fn ev_dumpreader {
 	echo R9EV-MOUSE-END
 }
 
-fn ev_snarf { cat /dev/snarf >[2=1] || echo snarf=unavailable }
+fn ev_snarf { cat /dev/snarf >[2=1] || echo 'snarf=unavailable' }
 
 fn ev_clock { catclock }
 
