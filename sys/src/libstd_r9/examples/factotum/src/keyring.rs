@@ -84,6 +84,8 @@ pub enum FindKeyResult {
 pub struct KeyRing {
     keys: Vec<Key>,
     next_id: u64,
+    /// The last verified signed CRL per mesh domain.
+    pub(crate) crl_views: crate::crlview::CrlViews,
 }
 
 impl KeyRing {

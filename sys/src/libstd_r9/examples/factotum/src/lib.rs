@@ -11,6 +11,7 @@
 
 pub mod attr;
 pub mod cap;
+pub mod crlview;
 pub mod des;
 pub mod env;
 pub mod fs;
@@ -20,6 +21,7 @@ pub mod login;
 pub mod ndb;
 pub mod proto;
 pub mod rpc;
+pub mod supervise;
 pub mod vault;
 pub mod wire;
 
@@ -853,21 +855,20 @@ mod noise_ik_tests {
     }
 
     /// Drive the Noise client/server RPC through Msg1 and return the
-    /// server's reply text (the CRL refusal rides here).
+    /// server's reply text (the CRL refusal rides here).  Client and server
+    /// share one ring, so a CRL that refuses the client's own certificate
+    /// (or a dial) refuses at the client's `start`: that reply is returned.
     fn noise_server_refusal(ctx: &mut Ctx) -> String {
         let mut client = FsState::new("glenda".to_string());
         let mut server = FsState::new("glenda".to_string());
-        assert_eq!(
-            ctx.rpc(
-                &mut client,
-                format!(
-                    "start proto=noise_ik role=client dom={DOM} node={}",
-                    node_hex(SERVER_SEED)
-                )
-                .as_bytes()
-            ),
-            b"ok"
+        let started = ctx.rpc(
+            &mut client,
+            format!("start proto=noise_ik role=client dom={DOM} node={}", node_hex(SERVER_SEED))
+                .as_bytes(),
         );
+        if started != b"ok" {
+            return String::from_utf8_lossy(&started).into_owned();
+        }
         let msg1 = ctx.rpc(&mut client, b"read");
         let msg1 = strip(&msg1, b"ok write ").to_vec();
         assert_eq!(
@@ -892,7 +893,7 @@ mod noise_ik_tests {
         ctx.ctl(&format!("key proto=mesh_crl dom={DOM} serials=9 floor=0"));
         let text = noise_server_refusal(&mut ctx);
         assert!(
-            text.contains("peer certificate refused") && text.contains("RevokedSerial(9)"),
+            text.contains("certificate refused") && text.contains("RevokedSerial(9)"),
             "the CRL revokes the client certificate: {text}"
         );
     }
@@ -983,12 +984,13 @@ mod noise_ik_tests {
         // header followed by the two Roaring bodies.
         let serials = RoaringSet::from_values([9u32]).to_bytes();
         let uids = RoaringSet::from_values([]).to_bytes();
-        let header = SignedCrlHeader::sign(
+        let header = SignedCrlHeader::sign_at_epoch(
             &DalekEd25519,
             &AUTHORITY_SEED,
             1,
             2,
             0,
+            5,
             &hash_auth_domain(DOM),
             &serials,
             &uids,
@@ -1001,7 +1003,7 @@ mod noise_ik_tests {
         ctx.ctl(&format!("key proto=mesh_crl dom={DOM} path={path}"));
         let text = noise_server_refusal(&mut ctx);
         assert!(
-            text.contains("peer certificate refused") && text.contains("RevokedSerial(9)"),
+            text.contains("own certificate refused") && text.contains("RevokedSerial(9)"),
             "the signed CRL file revokes the client certificate: {text}"
         );
     }
