@@ -1,8 +1,7 @@
 //! `std::fs`: Plan 9 files — a create, an open, `pread` and
 //! `pwrite`, the stat(5) record decoded — over the gate's `ramfs` on
-//! `/tmp`, a mount.  What every device of the kernel refuses (`wstat`) is
-//! pinned here with the reason, and so is what a mount does to a file
-//! server's error.
+//! `/tmp`, a mount.  `wstat` reaches ramfs through the mount; what a mount
+//! does to a file server's error is pinned here with the reason.
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -13,7 +12,7 @@ use crate::support;
 
 /// The kind the kernel's words decode to, read once for each refusal.
 fn refused<T: std::fmt::Debug>(answer: std::io::Result<T>) -> std::io::ErrorKind {
-    let err = answer.expect_err("the kernel took what every device refuses");
+    let err = answer.expect_err("the refusal was taken");
     println!("{err} (kind {:?})", err.kind());
     err.kind()
 }
@@ -123,7 +122,13 @@ fn metadata_tells_a_file_from_a_directory_its_length_and_its_mode() {
 #[test]
 fn a_file_seeks_from_its_start_its_place_and_its_end() {
     let scratch = support::scratch("seek");
-    let mut file = fs::File::create(scratch.join("s")).unwrap();
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(scratch.join("s"))
+        .unwrap();
     file.write_all(b"0123456789").unwrap();
     assert_eq!(file.stream_position().unwrap(), 10);
     assert_eq!(file.seek(SeekFrom::Start(2)).unwrap(), 2);
@@ -221,35 +226,36 @@ fn read_to_string_refuses_what_is_not_utf8() {
     assert!(err.kind() == std::io::ErrorKind::InvalidData, "{err}");
 }
 
-/// A refused `wstat(2)` rename must leave the original file in place.
+/// A rename is a `wstat(2)` the mount forwards to ramfs (H24/H20.8): the
+/// file moves with its bytes, and a name already taken is refused.
 #[test]
-fn not_taken_by_the_kernel_rename_is_refused_as_wstat() {
+fn a_rename_is_a_wstat_ramfs_takes_and_a_taken_name_is_refused() {
     let scratch = support::scratch("rename");
     let (from, to) = (scratch.join("from"), scratch.join("to"));
     fs::write(&from, b"1").unwrap();
-    let kind = refused(fs::rename(&from, &to));
-    assert_eq!(kind, std::io::ErrorKind::Unsupported);
-    assert!(from.exists() && !to.exists(), "the rename moved the file");
+    fs::rename(&from, &to).unwrap();
+    assert!(!from.exists(), "the old name still walks");
+    assert_eq!(fs::read(&to).unwrap(), b"1");
+    fs::write(&from, b"2").unwrap();
+    refused(fs::rename(&from, &to));
+    assert_eq!(fs::read(&to).unwrap(), b"1", "a rename overwrote a file");
 }
 
-/// The same refusal for the permissions and the times: `set_permissions`
-/// and `set_times` are `wstat` too, and the file is as it was.
+/// `set_permissions` and `set_times` are `wstat` too, and ramfs takes them.
 #[test]
-fn not_taken_by_the_kernel_set_permissions_and_set_times_are_refused_as_wstat() {
+fn set_permissions_and_set_times_are_wstats_ramfs_takes() {
     let scratch = support::scratch("wstat");
     let file = scratch.join("f");
     fs::write(&file, b"1").unwrap();
     let was = fs::metadata(&file).unwrap().permissions().mode();
-    let mut asked = was;
-    asked ^= 0o200;
-    let kind = refused(fs::set_permissions(&file, fs::Permissions::from_mode(asked)));
-    assert_eq!(kind, std::io::ErrorKind::Unsupported);
-    assert_eq!(fs::metadata(&file).unwrap().permissions().mode(), was, "the mode was changed");
+    let asked = was ^ 0o200;
+    fs::set_permissions(&file, fs::Permissions::from_mode(asked)).unwrap();
+    assert_eq!(fs::metadata(&file).unwrap().permissions().mode(), asked, "the mode is as it was");
+    fs::set_permissions(&file, fs::Permissions::from_mode(was)).unwrap();
+    let when = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let open = OpenOptions::new().write(true).open(&file).unwrap();
-    let kind = refused(open.set_times(
-        fs::FileTimes::new().set_modified(std::time::SystemTime::now() + Duration::from_secs(1)),
-    ));
-    assert_eq!(kind, std::io::ErrorKind::Unsupported);
+    open.set_times(fs::FileTimes::new().set_modified(when)).unwrap();
+    assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), when);
 }
 
 /// Plan 9 has no links of either kind: `std::fs::symlink` is unix's and
