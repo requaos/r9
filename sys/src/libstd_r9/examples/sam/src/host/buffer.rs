@@ -88,7 +88,12 @@ impl Buffer {
 
     /// `bufload`: decode UTF-8 from `src` into the buffer at `q0`, eliding
     /// NULs; returns the runes added.
-    pub fn load(&mut self, q0: usize, src: &mut dyn std::io::Read, nulls: &mut bool) -> std::io::Result<usize> {
+    pub fn load(
+        &mut self,
+        q0: usize,
+        src: &mut dyn std::io::Read,
+        nulls: &mut bool,
+    ) -> std::io::Result<usize> {
         let mut data = Vec::new();
         src.read_to_end(&mut data)?;
         let r = cvttorunes(&data, nulls);

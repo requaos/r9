@@ -95,7 +95,8 @@ pub fn decode(b: &[u8]) -> Vec<String> {
         let l = |k| inlong(d, k);
         use Hmesg::*;
         out.push(match h {
-            Hcurrent | Hnewname | Hcheck0 | Hcheck | Hunlockfile | Hclean | Hdirty | Hdelname | Hclose | Hversion => {
+            Hcurrent | Hnewname | Hcheck0 | Hcheck | Hunlockfile | Hclean | Hdirty | Hdelname
+            | Hclose | Hversion => {
                 format!("{name} {}", s(0))
             }
             Hsetsnarf | Hplumb => {
@@ -144,7 +145,8 @@ fn host_protocol_matches_harvey() {
         let mut got = decode(&o.stdout);
         if c.name == "plumb" {
             // The recording's libplumb was a stub that packed nothing.
-            let plumb: Vec<String> = got.iter().filter(|l| l.starts_with("Hplumb")).cloned().collect();
+            let plumb: Vec<String> =
+                got.iter().filter(|l| l.starts_with("Hplumb")).cloned().collect();
             assert_eq!(plumb.len(), 1, "{got:?}");
             assert!(plumb[0].contains("b'sam\\n\\n"), "{}", plumb[0]);
             assert!(plumb[0].contains("text\\nclick=2\\n5\\nhello"), "{}", plumb[0]);
@@ -159,7 +161,10 @@ fn host_protocol_matches_harvey() {
             .collect();
         after.sort();
         if got != c.out || stderr != c.stderr || after != c.after {
-            failed.push(format!("{}:\nwant\n{}\ngot\n{}\nstderr {:?} vs {:?}", c.name, c.out, got, c.stderr, stderr));
+            failed.push(format!(
+                "{}:\nwant\n{}\ngot\n{}\nstderr {:?} vs {:?}",
+                c.name, c.out, got, c.stderr, stderr
+            ));
         }
         let _ = fs::remove_dir_all(&d);
     }

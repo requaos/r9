@@ -12,8 +12,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let invoked = args.first().map(|a| a.rsplit('/').next().unwrap_or(a)).unwrap_or("sam");
     if invoked == "samterm" {
-        eprintln!("samterm: not built in this step");
-        return ExitCode::from(1);
+        return sam::term::main(&args[1..]);
     }
     std::panic::set_hook(Box::new(|info| {
         let msg = info
@@ -98,9 +97,7 @@ fn main() -> ExitCode {
     if rflag && !dflag {
         // -R: the terminal is already on fd 0 and 1.
         s.startup_remote();
-    } else if !dflag
-        && let Err(e) = s.startup(&termargs)
-    {
+    } else if !dflag && let Err(e) = s.startup(&termargs) {
         eprintln!("sam: {e}");
         return ExitCode::from(1);
     }

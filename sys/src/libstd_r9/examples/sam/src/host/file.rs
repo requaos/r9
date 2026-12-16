@@ -128,7 +128,14 @@ impl Sam {
     }
 
     fn wrdelete(&mut self, f: FileId, seq: i64, p0: Posn, p1: Posn) {
-        self.fm(f).epsilon.push(Undo { typ: UndoType::Delete, mod_: true, seq, p0, n: p1 - p0, data: Vec::new() });
+        self.fm(f).epsilon.push(Undo {
+            typ: UndoType::Delete,
+            mod_: true,
+            seq,
+            p0,
+            n: p1 - p0,
+            data: Vec::new(),
+        });
     }
 
     pub fn flushmerge(&mut self) {
@@ -181,7 +188,8 @@ impl Sam {
         }
         if self.merge.f != Some(f)
             || self.merge_gap(p0) > MAXMERGE
-            || self.merge.buf.len() as Posn + self.merge_gap(p0).saturating_add(ns as Posn) >= RBUFSIZE as Posn
+            || self.merge.buf.len() as Posn + self.merge_gap(p0).saturating_add(ns as Posn)
+                >= RBUFSIZE as Posn
         {
             self.flushmerge();
         }
@@ -366,7 +374,8 @@ impl Sam {
                 }
                 UndoType::Insert => {
                     self.fm(f).seq = rec.seq;
-                    inverse = canredo.then(|| self.undo_rec(f, UndoType::Delete, rec.p0, rec.n, Vec::new()));
+                    inverse = canredo
+                        .then(|| self.undo_rec(f, UndoType::Delete, rec.p0, rec.n, Vec::new()));
                     self.fm(f).mod_ = rec.mod_;
                     let mut i = 0;
                     while i < rec.data.len() {
@@ -389,7 +398,8 @@ impl Sam {
                 UndoType::Dot => {
                     self.fm(f).seq = rec.seq;
                     let d = self.f(f).dot.r;
-                    inverse = canredo.then(|| self.undo_rec(f, UndoType::Dot, d.p1, d.p2 - d.p1, Vec::new()));
+                    inverse = canredo
+                        .then(|| self.undo_rec(f, UndoType::Dot, d.p1, d.p2 - d.p1, Vec::new()));
                     let ff = self.fm(f);
                     ff.mod_ = rec.mod_;
                     ff.dot.r = Range::new(rec.p0, rec.p0 + rec.n);
@@ -397,14 +407,19 @@ impl Sam {
                 UndoType::Mark => {
                     self.fm(f).seq = rec.seq;
                     let m = self.f(f).mark;
-                    inverse = canredo.then(|| self.undo_rec(f, UndoType::Mark, m.p1, m.p2 - m.p1, Vec::new()));
+                    inverse = canredo
+                        .then(|| self.undo_rec(f, UndoType::Mark, m.p1, m.p2 - m.p1, Vec::new()));
                     let ff = self.fm(f);
                     ff.mod_ = rec.mod_;
                     ff.mark = Range::new(rec.p0, rec.p0 + rec.n);
                 }
             }
             let ff = self.fm(f);
-            let (delta, epsilon) = if isundo { (&mut ff.delta, &mut ff.epsilon) } else { (&mut ff.epsilon, &mut ff.delta) };
+            let (delta, epsilon) = if isundo {
+                (&mut ff.delta, &mut ff.epsilon)
+            } else {
+                (&mut ff.epsilon, &mut ff.delta)
+            };
             delta.pop();
             if let Some(u) = inverse {
                 epsilon.push(u);

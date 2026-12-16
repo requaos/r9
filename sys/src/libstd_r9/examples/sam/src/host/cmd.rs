@@ -598,8 +598,12 @@ impl Sam {
                 Some('"') => return Err(error(Err::Eaddress)),
                 Some('l' | '#') | Some('/' | '?') => {
                     let is_num = matches!(char::from_u32(next.typ), Some('l' | '#'));
-                    if !(is_num && addr.typ == '"' as u32) && addr.typ != '+' as u32 && addr.typ != '-' as u32 {
-                        let nap = Addr { typ: '+' as u32, next: addr.next.take(), ..Default::default() };
+                    if !(is_num && addr.typ == '"' as u32)
+                        && addr.typ != '+' as u32
+                        && addr.typ != '-' as u32
+                    {
+                        let nap =
+                            Addr { typ: '+' as u32, next: addr.next.take(), ..Default::default() };
                         addr.next = Some(Box::new(nap));
                     }
                 }

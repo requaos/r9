@@ -24,7 +24,13 @@ fn parse(data: &[u8]) -> Vec<Case> {
         let head = String::from_utf8(data[i..nl].to_vec()).unwrap();
         i = nl + 1;
         if let Some(name) = head.strip_prefix("== ") {
-            cases.push(Case { name: name.into(), files: vec![], script: vec![], out: vec![], after: vec![] });
+            cases.push(Case {
+                name: name.into(),
+                files: vec![],
+                script: vec![],
+                out: vec![],
+                after: vec![],
+            });
             continue;
         }
         let parts: Vec<&str> = head.splitn(4, ' ').collect();
@@ -76,16 +82,30 @@ fn harvey_d_transcripts() {
             .map(|e| (e.file_name().to_string_lossy().into_owned(), fs::read(e.path()).unwrap()))
             .collect();
         after.sort();
-        let want_after: Vec<(String, String)> =
-            c.after.iter().map(|(n, t)| (n.clone(), String::from_utf8_lossy(t).into_owned())).collect();
-        let got_after: Vec<(String, String)> =
-            after.iter().map(|(n, t)| (n.clone(), String::from_utf8_lossy(t).into_owned())).collect();
+        let want_after: Vec<(String, String)> = c
+            .after
+            .iter()
+            .map(|(n, t)| (n.clone(), String::from_utf8_lossy(t).into_owned()))
+            .collect();
+        let got_after: Vec<(String, String)> = after
+            .iter()
+            .map(|(n, t)| (n.clone(), String::from_utf8_lossy(t).into_owned()))
+            .collect();
         if out != want || got_after != want_after {
-            failed.push(format!("{}:\n want {want:?}\n got  {out:?}\n files {want_after:?}\n vs    {got_after:?}", c.name));
+            failed.push(format!(
+                "{}:\n want {want:?}\n got  {out:?}\n files {want_after:?}\n vs    {got_after:?}",
+                c.name
+            ));
         }
         let _ = fs::remove_dir_all(&d);
     }
-    assert!(failed.is_empty(), "{} of {} cases differ:\n{}", failed.len(), cases.len(), failed.join("\n"));
+    assert!(
+        failed.is_empty(),
+        "{} of {} cases differ:\n{}",
+        failed.len(),
+        cases.len(),
+        failed.join("\n")
+    );
 }
 
 /// Run `sam -d` in `d` with stderr on stdout's pipe, as the recording was.

@@ -8,6 +8,7 @@
 pub mod host;
 pub mod mesg;
 pub mod plumb;
+pub mod term;
 pub mod utf;
 
 use std::cell::RefCell;

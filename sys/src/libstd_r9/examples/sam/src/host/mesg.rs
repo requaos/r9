@@ -118,7 +118,8 @@ impl Sam {
                 let (r, buf) = if p0 == p1 {
                     (Range::new(p0, p0), Vec::new())
                 } else {
-                    let r = super::file::rdata(self.fm(f).rasp.as_mut().expect("rasp"), p0, p1 - p0);
+                    let r =
+                        super::file::rdata(self.fm(f).rasp.as_mut().expect("rasp"), p0, p1 - p0);
                     (r, self.f(f).b.read(r.p1 as usize, (r.p2 - r.p1) as usize))
                 };
                 let tag = self.f(f).tag;
@@ -175,7 +176,11 @@ impl Sam {
                 if self.fileupdate(f, false, false)? {
                     self.seq += 1;
                 }
-                if Some(f) == self.cmd && p0 == self.nc(f) - i && i > 0 && s[s.len() - 1] == '\n' as u32 {
+                if Some(f) == self.cmd
+                    && p0 == self.nc(f) - i
+                    && i > 0
+                    && s[s.len() - 1] == '\n' as u32
+                {
                     self.termlocked += 1;
                     self.termcommand()?;
                 }
@@ -354,7 +359,9 @@ impl Sam {
                 let mut wdir = if name.starts_with('/') {
                     name
                 } else {
-                    let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                    let cwd = std::env::current_dir()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default();
                     super::file::cleanname(&format!("{cwd}/{name}"))
                 };
                 if let Some(i) = wdir.rfind('/') {

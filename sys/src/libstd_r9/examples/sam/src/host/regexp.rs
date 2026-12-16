@@ -428,7 +428,8 @@ impl Regexp {
     /// `execute`: search forwards from `startp`, wrapping when `eof` is INFINITY.
     pub fn execute(&mut self, b: &Buffer, sel: &mut Rangeset, startp: Posn, eof: Posn) -> R<bool> {
         let nc = b.nc() as Posn;
-        let readc = |p: Posn| -> i64 { if p < 0 || p >= nc { -1 } else { b.readc(p as usize) as i64 } };
+        let readc =
+            |p: Posn| -> i64 { if p < 0 || p >= nc { -1 } else { b.readc(p as usize) as i64 } };
         let mut flag = 0usize;
         let mut p = startp;
         let mut nnl = 0usize;
@@ -554,7 +555,8 @@ impl Regexp {
     /// `bexecute`: search backwards from `startp`, wrapping at the start.
     pub fn bexecute(&mut self, b: &Buffer, sel: &mut Rangeset, startp: Posn) -> R<bool> {
         let nc = b.nc() as Posn;
-        let readc = |p: Posn| -> i64 { if p < 0 || p >= nc { -1 } else { b.readc(p as usize) as i64 } };
+        let readc =
+            |p: Posn| -> i64 { if p < 0 || p >= nc { -1 } else { b.readc(p as usize) as i64 } };
         let mut flag = 0usize;
         let mut p = startp;
         let mut nnl = 0usize;

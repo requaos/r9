@@ -139,7 +139,10 @@ pub fn inlong(d: &[u8], n: usize) -> i64 {
 
 /// samterm's `inlong`: the top byte goes through `long`, so no sign.
 pub fn inlong_term(d: &[u8], n: usize) -> i64 {
-    (b(d, n) as i64) | (b(d, n + 1) as i64) << 8 | (b(d, n + 2) as i64) << 16 | (b(d, n + 3) as i64) << 24
+    (b(d, n) as i64)
+        | (b(d, n + 1) as i64) << 8
+        | (b(d, n + 2) as i64) << 16
+        | (b(d, n + 3) as i64) << 24
 }
 
 pub fn invlong(d: &[u8], n: usize) -> i64 {
@@ -201,7 +204,10 @@ impl Reader {
                 if self.data.len() == self.count {
                     self.state = 0;
                     self.count = 0;
-                    return Ok(Some(Msg { type_: self.type_, data: std::mem::take(&mut self.data) }));
+                    return Ok(Some(Msg {
+                        type_: self.type_,
+                        data: std::mem::take(&mut self.data),
+                    }));
                 }
             }
         }

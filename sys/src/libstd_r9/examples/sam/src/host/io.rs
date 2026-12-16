@@ -130,7 +130,14 @@ impl Sam {
     }
 
     /// `readio`: read `io` into `f` at `addr.r.p2`; returns the runes read.
-    pub fn readio(&mut self, f: FileId, io: &mut dyn Read, nulls: &mut bool, _setdate: bool, toterm: bool) -> R<Posn> {
+    pub fn readio(
+        &mut self,
+        f: FileId,
+        io: &mut dyn Read,
+        nulls: &mut bool,
+        _setdate: bool,
+        toterm: bool,
+    ) -> R<Posn> {
         *nulls = false;
         let nt;
         if self.f(f).unread {
@@ -235,7 +242,8 @@ impl Sam {
         let t = char::from_u32(type_).unwrap_or('!');
         if t == '|' {
             let ff = f.expect("|");
-            self.plan9buf = self.snarf_into(ff, self.addr.r.p1, self.addr.r.p2, true).unwrap_or_default();
+            self.plan9buf =
+                self.snarf_into(ff, self.addr.r.p1, self.addr.r.p2, true).unwrap_or_default();
         }
         let mut cmd = Command::new(SHPATH);
         cmd.arg("-c").arg(self.plan9cmd.to_c());

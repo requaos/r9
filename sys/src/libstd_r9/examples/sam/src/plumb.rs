@@ -15,7 +15,9 @@ pub struct Plumbmsg {
 }
 
 fn quote(v: &str) -> String {
-    if !v.is_empty() && !v.chars().any(|c| c == ' ' || c == '\t' || c == '\'' || c == '=' || c == '\n') {
+    if !v.is_empty()
+        && !v.chars().any(|c| c == ' ' || c == '\t' || c == '\'' || c == '=' || c == '\n')
+    {
         return v.to_string();
     }
     format!("'{}'", v.replace('\'', "''"))
@@ -78,8 +80,16 @@ pub fn lookup<'a>(attr: &'a [(String, String)], name: &str) -> Option<&'a str> {
 }
 
 pub fn pack(m: &Plumbmsg) -> Vec<u8> {
-    let mut b = format!("{}\n{}\n{}\n{}\n{}\n{}\n", m.src, m.dst, m.wdir, m.typ, packattr(&m.attr), m.data.len())
-        .into_bytes();
+    let mut b = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n",
+        m.src,
+        m.dst,
+        m.wdir,
+        m.typ,
+        packattr(&m.attr),
+        m.data.len()
+    )
+    .into_bytes();
     b.extend_from_slice(&m.data);
     b
 }

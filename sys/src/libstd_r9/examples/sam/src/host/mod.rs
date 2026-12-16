@@ -173,7 +173,9 @@ impl Sam {
             bpipeok: false,
             rescuing: false,
             termlocked: 0,
-            home: std::env::var(HOME).or_else(|_| std::env::var("HOME")).unwrap_or_else(|_| "/".into()),
+            home: std::env::var(HOME)
+                .or_else(|_| std::env::var("HOME"))
+                .unwrap_or_else(|_| "/".into()),
             samterm: SAMTERM.to_string(),
             addr: Address::default(),
             patset: false,
@@ -359,7 +361,11 @@ impl Sam {
         }
         if self.f(f).isdirty() && !self.f(f).closeok {
             self.fm(f).closeok = true;
-            let buf = if self.f(f).name.at(0) != 0 { self.f(f).name.to_c() } else { "nameless file".into() };
+            let buf = if self.f(f).name.at(0) != 0 {
+                self.f(f).name.to_c()
+            } else {
+                "nameless file".into()
+            };
             return Err(error_s(Err::Emodified, &buf));
         }
         self.fm(f).deleted = true;
@@ -459,7 +465,9 @@ impl Sam {
             let nc = self.nc(f);
             self.logdelete(f, 0, nc)?;
             self.addr.r.p2 = nc;
-        } else if self.f(f).b.nc() != 0 || (self.f(f).name.at(0) != 0 && strcmp(&self.genstr, &self.f(f).name) != 0) {
+        } else if self.f(f).b.nc() != 0
+            || (self.f(f).name.at(0) != 0 && strcmp(&self.genstr, &self.f(f).name) != 0)
+        {
             empty = false;
         }
         let mut io = match std::fs::File::open(&self.genc) {
@@ -562,7 +570,13 @@ impl Sam {
 
     pub fn filename(&mut self, f: FileId) {
         self.genc = self.genstr.to_c();
-        let line = format!("{}{}{} {}\n", self.menuflags(f).0, self.menuflags(f).1, self.menuflags(f).2, self.genc);
+        let line = format!(
+            "{}{}{} {}\n",
+            self.menuflags(f).0,
+            self.menuflags(f).1,
+            self.menuflags(f).2,
+            self.genc
+        );
         self.dprint(&line);
     }
 
@@ -632,7 +646,8 @@ impl Sam {
     }
 
     pub fn getcurwd(&mut self) {
-        let buf = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let buf =
+            std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         self.curwd = Str::from_c(&buf);
         if self.curwd.n() == 0 {
             self.warn(Warn::Wpwd);
@@ -643,7 +658,11 @@ impl Sam {
 
     pub fn cd(&mut self, s: &Str) -> R<()> {
         self.getcurwd();
-        let dir = if self.getname(None, Some(s), false)? > 0 { self.genc.clone() } else { self.home.clone() };
+        let dir = if self.getname(None, Some(s), false)? > 0 {
+            self.genc.clone()
+        } else {
+            self.home.clone()
+        };
         if let Err(e) = std::env::set_current_dir(&dir) {
             return Err(self.syserror("chdir", &e));
         }
