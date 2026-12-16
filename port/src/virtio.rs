@@ -3070,6 +3070,20 @@ pub const SOUND_PCM_BUFFERS: usize = 4;
 /// Used-ring poll bound for one synchronous control or PCM transfer.
 pub const SOUND_POLL_SPINS: u32 = 2_000_000;
 
+/// SET_PARAMS, PREPARE and START.
+const CONFIGURE_STEPS: usize = 3;
+
+/// Poll `reap` up to `SOUND_POLL_SPINS` times; None when the budget runs out.
+fn sound_poll<T>(mut reap: impl FnMut() -> Option<T>) -> Option<T> {
+    for _ in 0..SOUND_POLL_SPINS {
+        if let Some(done) = reap() {
+            return Some(done);
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
 /// `virtio_snd_config` (§5.14.4).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SoundConfig {
@@ -3237,6 +3251,9 @@ pub struct SoundControlQueue<M: RingMem> {
     response_cap: u32,
     qsize: u16,
     outstanding: Option<u32>,
+    /// A `transact` reply missed the poll budget: the device still owns
+    /// the chain until the late used entry is drained.
+    in_flight: bool,
     avail_idx: u16,
     last_used: u16,
 }
@@ -3273,6 +3290,7 @@ impl<M: RingMem> SoundControlQueue<M> {
             response_cap,
             qsize,
             outstanding: None,
+            in_flight: false,
             avail_idx: 0,
             last_used: 0,
         };
@@ -3362,16 +3380,32 @@ impl<M: RingMem> SoundControlQueue<M> {
         Some(Ok(reply))
     }
 
-    /// One synchronous control request.
-    pub fn transact(&mut self, request: &[u8], notify: &M, notify_off: usize) -> Result<Vec<u8>> {
-        self.post_at(request, notify, notify_off)?;
-        for _ in 0..SOUND_POLL_SPINS {
-            if let Some(reply) = self.reap() {
-                return reply;
-            }
-            core::hint::spin_loop();
+    /// Did a `transact` reply miss its budget and not yet arrive?
+    pub fn is_in_flight(&self) -> bool {
+        self.in_flight
+    }
+
+    /// Wait for the reply whose `transact` timed out: None when nothing is
+    /// in flight, an error while the device still owns the chain.
+    pub fn drain_late(&mut self) -> Result<Option<Result<Vec<u8>>>> {
+        if !self.in_flight {
+            return Ok(None);
         }
-        Err("virtio-sound: control reply did not arrive")
+        let late = sound_poll(|| self.reap())
+            .ok_or("virtio-sound: an earlier control request is still in flight")?;
+        self.in_flight = false;
+        Ok(Some(late))
+    }
+
+    /// One synchronous control request.  A reply that missed an earlier
+    /// call's budget is drained (and dropped) before the chain is reused.
+    pub fn transact(&mut self, request: &[u8], notify: &M, notify_off: usize) -> Result<Vec<u8>> {
+        self.drain_late()?;
+        self.post_at(request, notify, notify_off)?;
+        sound_poll(|| self.reap()).unwrap_or_else(|| {
+            self.in_flight = true;
+            Err("virtio-sound: control reply did not arrive")
+        })
     }
 }
 
@@ -3700,6 +3734,24 @@ impl<M: RingMem> SoundPcmQueue<M> {
         let latency_bytes = spec.status.read_u32(4);
         Some(Ok(SoundPcmStatus { slot: slot as u16, status, latency_bytes }))
     }
+
+    /// Retire every transfer the device has already returned.  Their
+    /// statuses are dropped: those callers already saw a timeout.
+    fn reap_ready(&mut self) -> Result<()> {
+        while let Some(done) = self.reap() {
+            done?;
+        }
+        Ok(())
+    }
+
+    /// Poll until `slot` retires; a late earlier transfer is retired on the
+    /// way instead of standing in for this one.
+    fn wait_slot(&mut self, slot: usize) -> Option<Result<SoundPcmStatus>> {
+        sound_poll(|| match self.reap() {
+            Some(Ok(done)) if done.slot as usize != slot => None,
+            other => other,
+        })
+    }
 }
 
 /// One retired PCM transfer.
@@ -3722,7 +3774,13 @@ pub struct SoundQueues<M: RingMem> {
     features: u64,
     streams: u32,
     stream_id: u32,
-    configured: bool,
+    /// The configure steps (SET_PARAMS, PREPARE, START) the device has
+    /// acknowledged; 3 is a running stream.
+    stage: usize,
+    /// The configure step whose reply missed the poll budget.
+    pending_step: Option<usize>,
+    /// The format `stage` was reached with.
+    format: Option<crate::devaudio::PcmFormat>,
 }
 
 impl<M: RingMem> SoundQueues<M> {
@@ -3752,7 +3810,9 @@ impl<M: RingMem> SoundQueues<M> {
             features,
             streams,
             stream_id: 0,
-            configured: false,
+            stage: 0,
+            pending_step: None,
+            format: None,
         })
     }
 
@@ -3766,6 +3826,11 @@ impl<M: RingMem> SoundQueues<M> {
 
     pub fn stream_id(&self) -> u32 {
         self.stream_id
+    }
+
+    /// Did the last configure complete (SET_PARAMS, PREPARE, START)?
+    pub fn configured(&self) -> bool {
+        self.stage == CONFIGURE_STEPS
     }
 
     pub fn control(&self) -> &SoundControlQueue<M> {
@@ -3790,14 +3855,38 @@ impl<M: RingMem> SoundQueues<M> {
     pub fn pcm_info(&mut self, count: u32) -> Result<SoundPcmInfo> {
         let request =
             encode_sound_query_info(VIRTIO_SND_R_PCM_INFO, 0, count, SOUND_PCM_INFO_LEN as u32);
-        let reply = self.control.transact(&request, &self.notify, self.control_notify_off)?;
+        let reply = self.transact(&request)?;
         decode_sound_pcm_info(&reply, 0)
     }
 
-    /// Configure the output stream: SET_PARAMS, PREPARE, START.
+    /// One control request, after settling a configure step whose reply
+    /// came late: an acknowledged step is not sent again.
+    fn transact(&mut self, request: &[u8]) -> Result<Vec<u8>> {
+        self.settle()?;
+        self.control.transact(request, &self.notify, self.control_notify_off)
+    }
+
+    /// Drain a late control reply; a late acknowledgement of a configure
+    /// step advances `stage`.
+    fn settle(&mut self) -> Result<()> {
+        if let Some(late) = self.control.drain_late()?
+            && let Some(step) = self.pending_step.take()
+            && late.and_then(|reply| expect_sound_ok(&reply)).is_ok()
+        {
+            self.stage = step + 1;
+        }
+        Ok(())
+    }
+
+    /// Configure the output stream: SET_PARAMS, PREPARE, START.  A retry
+    /// after a timeout resumes at the first step the device has not
+    /// acknowledged (§5.14.6.6.1: START is refused on a started stream).
     pub fn configure(&mut self, format: crate::devaudio::PcmFormat) -> Result<()> {
         if self.streams == 0 {
             return Err("virtio-sound: device offers no PCM stream");
+        }
+        if self.configured() {
+            self.release()?;
         }
         self.stream_id = 0;
         let frame = format.frame_bytes() as u32;
@@ -3815,25 +3904,41 @@ impl<M: RingMem> SoundQueues<M> {
             vfmt,
             vrate,
         );
-        let reply = self.control.transact(&set, &self.notify, self.control_notify_off)?;
-        expect_sound_ok(&reply)?;
-        for code in [VIRTIO_SND_R_PCM_PREPARE, VIRTIO_SND_R_PCM_START] {
-            let request = encode_sound_pcm_hdr(code, self.stream_id);
-            let reply = self.control.transact(&request, &self.notify, self.control_notify_off)?;
-            expect_sound_ok(&reply)?;
+        if self.format != Some(format) {
+            // SET_PARAMS is accepted from PARAMS_SET and PREPARED too.
+            self.stage = 0;
+            self.pending_step = None;
+            self.format = Some(format);
         }
-        self.configured = true;
-        Ok(())
+        let prepare = encode_sound_pcm_hdr(VIRTIO_SND_R_PCM_PREPARE, self.stream_id);
+        let start = encode_sound_pcm_hdr(VIRTIO_SND_R_PCM_START, self.stream_id);
+        loop {
+            self.settle()?;
+            let step = self.stage;
+            let request: &[u8] = match step {
+                0 => &set,
+                1 => &prepare,
+                2 => &start,
+                CONFIGURE_STEPS => return Ok(()),
+                _ => return Err("virtio-sound: configure stage out of range"),
+            };
+            let reply = self.control.transact(request, &self.notify, self.control_notify_off);
+            if self.control.is_in_flight() {
+                self.pending_step = Some(step);
+            }
+            expect_sound_ok(&reply?)?;
+            self.stage = step + 1;
+        }
     }
 
     /// Stop and release the stream.
     pub fn release(&mut self) -> Result<()> {
         for code in [VIRTIO_SND_R_PCM_STOP, VIRTIO_SND_R_PCM_RELEASE] {
             let request = encode_sound_pcm_hdr(code, self.stream_id);
-            let reply = self.control.transact(&request, &self.notify, self.control_notify_off)?;
+            let reply = self.transact(&request)?;
             expect_sound_ok(&reply)?;
         }
-        self.configured = false;
+        self.stage = 0;
         Ok(())
     }
 
@@ -3841,12 +3946,10 @@ impl<M: RingMem> SoundQueues<M> {
     /// and poll each to completion.  Returns the device-accepted byte
     /// count.
     pub fn play(&mut self, pcm: &[u8]) -> Result<u32> {
-        if !self.configured {
+        if !self.configured() {
             return Err("virtio-sound: output stream is not configured");
         }
-        if let Some(done) = self.tx.reap() {
-            done?;
-        }
+        self.tx.reap_ready()?;
         let cap = self.tx.data_cap() as usize;
         let mut done = 0usize;
         while done < pcm.len() {
@@ -3854,20 +3957,13 @@ impl<M: RingMem> SoundQueues<M> {
             let slot = self.tx.free_slot().ok_or("virtio-sound: TX ring full")?;
             self.tx.write_data(slot, &pcm[done..done + n]);
             self.tx.post(slot, self.stream_id, n as u32, &self.notify)?;
-            let mut completed = false;
-            for _ in 0..SOUND_POLL_SPINS {
-                if let Some(done) = self.tx.reap() {
-                    let done = done?;
-                    if done.status != VIRTIO_SND_S_OK {
+            match self.tx.wait_slot(slot) {
+                Some(retired) => {
+                    if retired?.status != VIRTIO_SND_S_OK {
                         return Err("virtio-sound: TX transfer failed");
                     }
-                    completed = true;
-                    break;
                 }
-                core::hint::spin_loop();
-            }
-            if !completed {
-                return Err("virtio-sound: TX transfer did not complete");
+                None => return Err("virtio-sound: TX transfer did not complete"),
             }
             done += n;
         }
@@ -3879,25 +3975,19 @@ impl<M: RingMem> SoundQueues<M> {
         if buf.is_empty() {
             return Ok(0);
         }
-        if let Some(done) = self.rx.reap() {
-            done?;
-        }
+        self.rx.reap_ready()?;
         let slot = self.rx.free_slot().ok_or("virtio-sound: RX ring full")?;
         let cap = self.rx.data_cap() as usize;
         let n = core::cmp::min(buf.len(), cap);
         self.rx.post(slot, self.stream_id, self.rx.data_cap(), &self.notify)?;
-        for _ in 0..SOUND_POLL_SPINS {
-            if let Some(done) = self.rx.reap() {
-                let done = done?;
-                if done.status != VIRTIO_SND_S_OK {
-                    return Err("virtio-sound: RX transfer failed");
-                }
-                self.rx.read_data(done.slot as usize, &mut buf[..n]);
-                return Ok(n);
-            }
-            core::hint::spin_loop();
+        let Some(retired) = self.rx.wait_slot(slot) else {
+            return Err("virtio-sound: RX transfer did not complete");
+        };
+        if retired?.status != VIRTIO_SND_S_OK {
+            return Err("virtio-sound: RX transfer failed");
         }
-        Err("virtio-sound: RX transfer did not complete")
+        self.rx.read_data(slot, &mut buf[..n]);
+        Ok(n)
     }
 
     /// Drain up to `max` events, re-posting each slot.
@@ -3947,6 +4037,10 @@ impl<M: RingMem> crate::devaudio::AudioDmaBackend for VirtioSoundBackend<M> {
                 hw_time_ns: (self.now_ns)(),
                 drift_ppb: 0,
             });
+        }
+        if !self.queues.configured() {
+            // The boot configure (or a later retry) failed: try again now.
+            self.queues.configure(format)?;
         }
         let mut data = Vec::with_capacity(pcm.head.len() + pcm.tail.len());
         data.extend_from_slice(pcm.head);
