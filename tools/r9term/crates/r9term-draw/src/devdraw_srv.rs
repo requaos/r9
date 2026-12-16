@@ -267,12 +267,6 @@ impl DrawImage {
     fn contains(&self, x: i32, y: i32) -> bool {
         self.rect.intersect(Rect::from_coords(x, y, x + 1, y + 1)).is_some()
     }
-
-    /// Mask coverage: the alpha channel, else the grey value (draw(2)).
-    fn coverage(&self, x: i32, y: i32) -> u8 {
-        let [r, g, b, a] = self.rgba(x, y);
-        if has(self.chan, CALPHA) { a } else { rgb2k(r, g, b) }
-    }
 }
 
 /// The sink a flush commits dirty screen rectangles to.
@@ -303,7 +297,7 @@ impl Default for DevDrawServer {
 
 impl DevDrawServer {
     pub fn new() -> Self {
-        Self { images: HashMap::new(), next_id: 1, dirty: Vec::new(), porter_duff: 11 }
+        Self { images: HashMap::new(), next_id: 1, dirty: Vec::new(), porter_duff: SOVERD }
     }
 
     /// Interpret one wire packet.
@@ -487,7 +481,9 @@ impl DevDrawServer {
         Ok(())
     }
 
-    /// `d dstid[4] srcid[4] maskid[4] R[16] sp[8] mp[8]`.
+    /// `d dstid[4] srcid[4] maskid[4] R[16] sp[8] mp[8]`, composited as
+    /// libmemdraw `memimagedraw`: `drawclip`, replicated tiling,
+    /// premultiplied alpha and all twelve operators.
     fn draw(&mut self, packet: &[u8]) -> Result<(), DrawError> {
         fixed(packet, 45)?;
         let le = |at: usize| u32::from_le_bytes(packet[at..at + 4].try_into().expect("4"));
@@ -496,57 +492,60 @@ impl DevDrawServer {
         let sp = Point::new(le(29) as i32, le(33) as i32);
         let mp = Point::new(le(37) as i32, le(41) as i32);
 
-        let src = self.images.get(&src_id).ok_or(DrawError::BadImage(src_id))?.clone();
-        let mask = if mask_id == 0 {
-            None
-        } else {
-            Some(self.images.get(&mask_id).ok_or(DrawError::BadImage(mask_id))?.clone())
+        let src = self.images.get(&src_id).ok_or(DrawError::BadImage(src_id))?;
+        let mask = match mask_id {
+            0 => None,
+            id => Some(self.images.get(&id).ok_or(DrawError::BadImage(id))?),
         };
-        let dst = self.images.get_mut(&dst_id).ok_or(DrawError::BadImage(dst_id))?;
-        let Some(area) = dst.clipr.intersect(dst.rect).and_then(|clip| clip.intersect(r)) else {
+        let dst = self.images.get(&dst_id).ok_or(DrawError::BadImage(dst_id))?;
+        // The op applies to this draw only (devdraw.c drawclientop).
+        let op = std::mem::replace(&mut self.porter_duff, SOVERD);
+        let mask_geom = mask.map_or(OPAQUE_MASK, Geom::of);
+        let Some(clip) = drawclip(Geom::of(dst), r, Geom::of(src), sp, mask_geom, mp) else {
             return Ok(());
         };
-        for y in area.min.y..area.max.y {
-            for x in area.min.x..area.max.x {
-                let coverage = match &mask {
-                    Some(mask) => {
-                        let (mx, my) =
-                            (sample(mask, mp.x, x, r.min.x), sample_y(mask, mp.y, y, r.min.y));
-                        if !mask.contains(mx, my) {
-                            continue;
-                        }
-                        mask.coverage(mx, my)
+        if op > SOVERD {
+            return Ok(());
+        }
+        let douts = op & DOUTS != 0;
+        if douts && simple(src).is_some_and(|p| p[3] == 0) {
+            return Ok(());
+        }
+        let mask_bits = mask.and_then(|m| simple(m).map(|p| encode(m.chan, p)));
+        if douts && mask_bits == Some(0) {
+            return Ok(());
+        }
+
+        let grey = has(dst.chan, CGREY);
+        let (w, h) = (clip.r.dx() as usize, clip.r.dy() as usize);
+        let mut out = Vec::with_capacity(w * h);
+        for j in 0..h as i64 {
+            let sy = wrap_y(src, clip.sp.y, j);
+            let my = mask.map_or(0, |m| wrap_y(m, clip.mp.y, j));
+            for i in 0..w as i64 {
+                let s = read(src, wrap_x(src, clip.sp.x, i), sy, grey);
+                let m = mask.map_or(255, |m| {
+                    let [r, g, b, a] = read(m, wrap_x(m, clip.mp.x, i), my, false);
+                    if has(m.chan, CALPHA) {
+                        a
+                    } else {
+                        u32::from(rgb2k(r as u8, g as u8, b as u8))
                     }
-                    None => 0xFF,
-                };
-                if coverage == 0 {
-                    continue;
-                }
-                let (sx, sy) = (sample(&src, sp.x, x, r.min.x), sample_y(&src, sp.y, y, r.min.y));
-                if !src.contains(sx, sy) {
-                    continue;
-                }
-                let s = src.rgba(sx, sy);
-                let idx = dst.index(x, y);
-                let d: [u8; 4] = dst.pixels[idx..idx + 4].try_into().expect("4");
-                let out = match self.porter_duff {
-                    0 => [0, 0, 0, 0],
-                    10 => s,
-                    _ => {
-                        let sa = u32::from(s[3]) * u32::from(coverage) / 255;
-                        let inv = 255 - sa;
-                        let mix =
-                            |s: u8, d: u8| ((u32::from(s) * sa + u32::from(d) * inv) / 255) as u8;
-                        let a = (sa + u32::from(d[3]) * inv / 255) as u8;
-                        [mix(s[0], d[0]), mix(s[1], d[1]), mix(s[2], d[2]), a]
-                    }
-                };
-                let stored = decode(dst.chan, encode(dst.chan, out));
-                dst.pixels[idx..idx + 4].copy_from_slice(&stored);
+                });
+                let (x, y) = (i64::from(clip.r.min.x) + i, i64::from(clip.r.min.y) + j);
+                let d = read(dst, x, y, false);
+                let c = composite(op, s, m, d).map(|v| v as u8);
+                out.push(decode(dst.chan, encode(dst.chan, c)));
             }
         }
-        self.porter_duff = 11;
-        self.dirty.push(area);
+        let dst = self.images.get_mut(&dst_id).ok_or(DrawError::BadImage(dst_id))?;
+        for (k, px) in out.into_iter().enumerate() {
+            let x = clip.r.min.x + (k % w) as i32;
+            let y = clip.r.min.y + (k / w) as i32;
+            let idx = dst.index(x, y);
+            dst.pixels[idx..idx + 4].copy_from_slice(&px);
+        }
+        self.dirty.push(clip.r);
         Ok(())
     }
 
@@ -581,12 +580,196 @@ fn fixed(packet: &[u8], len: usize) -> Result<(), DrawError> {
     if packet.len() == len { Ok(()) } else { Err(DrawError::Truncated) }
 }
 
-fn sample(image: &DrawImage, p0: i32, x: i32, r_min_x: i32) -> i32 {
-    if image.repl { image.rect.min.x } else { p0.saturating_add(x.saturating_sub(r_min_x)) }
+const DOUTS: u8 = 1;
+const SOUTD: u8 = 2;
+const DINS: u8 = 4;
+const D: u8 = 5;
+const DATOPS: u8 = 6;
+const DOVERS: u8 = 7;
+const SATOPD: u8 = 9;
+const S: u8 = 10;
+const SOVERD: u8 = 11;
+
+/// What `drawclip` reads from one image.
+#[derive(Clone, Copy)]
+struct Geom {
+    rect: Rect,
+    clipr: Rect,
+    repl: bool,
 }
 
-fn sample_y(image: &DrawImage, p0: i32, y: i32, r_min_y: i32) -> i32 {
-    if image.repl { image.rect.min.y } else { p0.saturating_add(y.saturating_sub(r_min_y)) }
+impl Geom {
+    fn of(image: &DrawImage) -> Self {
+        Self { rect: image.rect, clipr: image.clipr, repl: image.repl }
+    }
+}
+
+/// libmemdraw `memopaque`, the mask of a draw naming none.
+const OPAQUE_MASK: Geom = Geom {
+    rect: Rect::from_coords(0, 0, 1, 1),
+    clipr: Rect::from_coords(-0x3FF_FFFF, -0x3FF_FFFF, 0x3FF_FFFF, 0x3FF_FFFF),
+    repl: true,
+};
+
+struct Clip {
+    r: Rect,
+    sp: Point,
+    mp: Point,
+}
+
+/// `[min.x, min.y, max.x, max.y]` in i64.
+type Span = [i64; 4];
+
+fn span(r: Rect) -> Span {
+    [r.min.x.into(), r.min.y.into(), r.max.x.into(), r.max.y.into()]
+}
+
+/// libdraw `rectclip`.
+fn rectclip(a: &mut Span, b: Rect) -> bool {
+    let b = span(b);
+    if !(a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]) {
+        return false;
+    }
+    *a = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
+    true
+}
+
+/// libdraw `drawreplxy`.
+fn replxy(min: i32, max: i32, x: i64) -> i64 {
+    let (min, max) = (i64::from(min), i64::from(max));
+    if max <= min { min } else { min + (x - min).rem_euclid(max - min) }
+}
+
+/// libmemdraw `drawclip` (draw.c:228-316).
+fn drawclip(dst: Geom, r: Rect, src: Geom, p0: Point, mask: Geom, p1: Point) -> Option<Clip> {
+    if r.is_empty() {
+        return None;
+    }
+    let split = p0 != p1;
+    let mut dr = span(r);
+    if !rectclip(&mut dr, dst.rect) || !rectclip(&mut dr, dst.clipr) {
+        return None;
+    }
+    let (ox, oy) = (dr[0] - i64::from(r.min.x), dr[1] - i64::from(r.min.y));
+    let (p0x, p0y) = (i64::from(p0.x) + ox, i64::from(p0.y) + oy);
+    let (mut p1x, mut p1y) = (i64::from(p1.x) + ox, i64::from(p1.y) + oy);
+    let mut sr = [p0x, p0y, p0x + dr[2] - dr[0], p0y + dr[3] - dr[1]];
+    if (!src.repl && !rectclip(&mut sr, src.rect)) || !rectclip(&mut sr, src.clipr) {
+        return None;
+    }
+    if split {
+        p1x += sr[0] - p0x;
+        p1y += sr[1] - p0y;
+        let omr = [p1x, p1y, p1x + sr[2] - sr[0], p1y + sr[3] - sr[1]];
+        let mut mr = omr;
+        if (!mask.repl && !rectclip(&mut mr, mask.rect)) || !rectclip(&mut mr, mask.clipr) {
+            return None;
+        }
+        for k in 0..4 {
+            sr[k] += mr[k] - omr[k];
+        }
+        (p1x, p1y) = (mr[0], mr[1]);
+    } else {
+        if (!mask.repl && !rectclip(&mut sr, mask.rect)) || !rectclip(&mut sr, mask.clipr) {
+            return None;
+        }
+        (p1x, p1y) = (sr[0], sr[1]);
+    }
+    let (dx, dy) = (dr[0] - p0x, dr[1] - p0y);
+    let (mut sx, mut sy) = (sr[0], sr[1]);
+    if src.repl {
+        sx = replxy(src.rect.min.x, src.rect.max.x, sx);
+        sy = replxy(src.rect.min.y, src.rect.max.y, sy);
+    }
+    let mx = replxy(mask.rect.min.x, mask.rect.max.x, p1x);
+    let my = replxy(mask.rect.min.y, mask.rect.max.y, p1y);
+    let i = |v: i64| i32::try_from(v).ok();
+    let r = Rect::from_coords(i(sr[0] + dx)?, i(sr[1] + dy)?, i(sr[2] + dx)?, i(sr[3] + dy)?);
+    (!r.is_empty()).then_some(())?;
+    Some(Clip { r, sp: Point::new(i(sx)?, i(sy)?), mp: Point::new(i(mx)?, i(my)?) })
+}
+
+fn wrap_x(image: &DrawImage, start: i32, off: i64) -> i64 {
+    let v = i64::from(start) + off;
+    if image.repl { replxy(image.rect.min.x, image.rect.max.x, v) } else { v }
+}
+
+fn wrap_y(image: &DrawImage, start: i32, off: i64) -> i64 {
+    let v = i64::from(start) + off;
+    if image.repl { replxy(image.rect.min.y, image.rect.max.y, v) } else { v }
+}
+
+/// The pixel of a 1×1 replicated image (`Simplesrc`/`Simplemask`).
+fn simple(image: &DrawImage) -> Option<[u8; 4]> {
+    (image.repl && image.rect.dx() == 1 && image.rect.dy() == 1)
+        .then(|| image.rgba(image.rect.min.x, image.rect.min.y))
+}
+
+/// A pixel as memdraw's readers see it: missing colour reads 0, and a grey
+/// destination reads colour through RGB2K.
+fn read(image: &DrawImage, x: i64, y: i64, grey: bool) -> [u32; 4] {
+    let (Ok(x), Ok(y)) = (i32::try_from(x), i32::try_from(y)) else { return [0; 4] };
+    if !image.contains(x, y) {
+        return [0; 4];
+    }
+    let [mut r, mut g, mut b, a] = image.rgba(x, y);
+    if !has(image.chan, CRED) && !has(image.chan, CGREY) && !has(image.chan, CMAP) {
+        (r, g, b) = (0, 0, 0);
+    }
+    if grey {
+        let k = rgb2k(r, g, b);
+        (r, g, b) = (k, k, k);
+    }
+    [r, g, b, a].map(u32::from)
+}
+
+/// draw.c `MUL`.
+fn mul(a: u32, b: u32) -> u32 {
+    let t = a * b + 128;
+    (t + (t >> 8)) >> 8
+}
+
+/// draw.c `MUL2`.
+fn mul2(u: u32, v: u32, x: u32, y: u32) -> u32 {
+    let t = u * v + x * y + 128;
+    (t + (t >> 8)) >> 8
+}
+
+/// One pixel of memdraw's byte-path calculators (draw.c:810-1049) on
+/// premultiplied r,g,b,a; results wrap as memdraw's `uchar` stores do.
+fn composite(op: u8, s: [u32; 4], m: u32, d: [u32; 4]) -> [u32; 4] {
+    let (sa, da) = (s[3], d[3]);
+    let out = match op {
+        0 => [0; 4],
+        D => d,
+        DOUTS | DINS => {
+            let fd = mul(sa, m);
+            let fd = if op == DOUTS { 255 - fd } else { fd };
+            d.map(|c| mul(fd, c))
+        }
+        SOUTD | 8 | S => {
+            let fs = match op {
+                S => m,
+                SOUTD => mul(m, 255 - da),
+                _ => mul(m, da),
+            };
+            s.map(|c| mul(fs, c))
+        }
+        SOVERD => {
+            let fd = 255 - mul(sa, m);
+            std::array::from_fn(|i| mul2(m, s[i], fd, d[i]))
+        }
+        _ => {
+            let fs = if op == SATOPD { mul(m, da) } else { mul(m, 255 - da) };
+            let fd = match op {
+                DOVERS => 255,
+                DATOPS => mul(sa, m),
+                _ => 255 - mul(sa, m),
+            };
+            std::array::from_fn(|i| mul2(fs, s[i], fd, d[i]))
+        }
+    };
+    out.map(|c| c & 0xFF)
 }
 
 fn rect_at(packet: &[u8], offset: usize) -> Result<Rect, DrawError> {
@@ -772,6 +955,159 @@ mod tests {
         assert_eq!(server.apply(&b), Err(DrawError::BadRect));
         b[10..14].copy_from_slice(&0x4444u32.to_le_bytes());
         assert_eq!(server.apply(&b), Err(DrawError::BadFormat), "retired shorthand");
+    }
+
+    fn alloc_repl(
+        server: &mut DevDrawServer,
+        id: u32,
+        r: Rect,
+        chan: u32,
+        clipr: Rect,
+        color: u32,
+    ) {
+        let mut p = vec![0u8; 51];
+        p[0] = b'b';
+        p[1..5].copy_from_slice(&id.to_le_bytes());
+        p[10..14].copy_from_slice(&chan.to_le_bytes());
+        p[14] = 1;
+        for (i, v) in
+            [r.min.x, r.min.y, r.max.x, r.max.y, clipr.min.x, clipr.min.y, clipr.max.x, clipr.max.y]
+                .iter()
+                .enumerate()
+        {
+            p[15 + 4 * i..19 + 4 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        p[47..51].copy_from_slice(&color.to_le_bytes());
+        server.apply(&p).unwrap();
+    }
+
+    const BIG: Rect = Rect::from_coords(-0x3FFF_FFFF, -0x3FFF_FFFF, 0x3FFF_FFFF, 0x3FFF_FFFF);
+
+    #[test]
+    fn replicated_source_tiles_and_source_clipr_clips() {
+        let mut server = DevDrawServer::new();
+        let tile = Rect::from_coords(0, 0, 2, 2);
+        alloc_repl(&mut server, 1, tile, RGBA32, BIG, 0);
+        let px: Vec<u8> =
+            [0x11u8, 0x22, 0x33, 0x44].iter().flat_map(|&v| [0xFF, v, v, v]).collect();
+        server.apply(&load(1, tile, &px)).unwrap();
+        alloc(&mut server, 2, 5, 3, RGBA32, 0x0000_00FF);
+        server
+            .apply(&draw(
+                2,
+                1,
+                0,
+                Rect::from_coords(1, 1, 5, 3),
+                Point::new(0, 0),
+                Point::new(0, 0),
+            ))
+            .unwrap();
+        let at = |s: &DevDrawServer, x: i32, y: i32| s.image(2).unwrap().rgba(x, y)[0];
+        assert_eq!(
+            [at(&server, 1, 1), at(&server, 2, 1), at(&server, 3, 2), at(&server, 4, 2)],
+            [0x11, 0x22, 0x33, 0x44]
+        );
+        assert_eq!(at(&server, 0, 0), 0);
+
+        alloc_repl(
+            &mut server,
+            3,
+            Rect::from_coords(0, 0, 1, 1),
+            RGBA32,
+            Rect::from_coords(0, 0, 2, 2),
+            0x00FF_00FF,
+        );
+        alloc(&mut server, 2, 4, 4, RGBA32, 0x0000_00FF);
+        server
+            .apply(&draw(
+                2,
+                3,
+                0,
+                Rect::from_coords(0, 0, 4, 4),
+                Point::new(0, 0),
+                Point::new(0, 0),
+            ))
+            .unwrap();
+        assert_eq!(server.image(2).unwrap().rgba(1, 1), [0, 0xFF, 0, 0xFF]);
+        assert_eq!(server.image(2).unwrap().rgba(2, 2), [0, 0, 0, 0xFF], "outside src clipr");
+    }
+
+    #[test]
+    fn twelve_ops_premultiplied_match_the_kernel_goldens() {
+        // port/tests/devdraw_memdraw.rs OPS_FULL / OPS_HALF.
+        let full: [u32; 12] = [
+            0,
+            0x1020_4060,
+            0x180C_0020,
+            0x282C_407F,
+            0x1020_4060,
+            0x2040_80C0,
+            0x282C_4080,
+            0x384C_80E0,
+            0x4824_0060,
+            0x5844_40C0,
+            0x6030_0080,
+            0x7050_40E0,
+        ];
+        let half: [u32; 12] = [
+            0,
+            0x1830_6090,
+            0x0C06_0010,
+            0x2436_60A0,
+            0x0810_2030,
+            0x2040_80C0,
+            0x1416_2040,
+            0x2C46_80D0,
+            0x2412_0030,
+            0x3C42_60C0,
+            0x3018_0040,
+            0x4848_60D0,
+        ];
+        let one = Rect::from_coords(0, 0, 1, 1);
+        for (m, table) in [(0xFFu32, full), (0x80, half)] {
+            for op in 0..12u8 {
+                let mut server = DevDrawServer::new();
+                alloc(&mut server, 1, 1, 1, RGBA32, 0x6030_0080);
+                alloc(&mut server, 2, 1, 1, RGBA32, 0x2040_80C0);
+                alloc_repl(&mut server, 3, one, GREY8, BIG, (m * 0x0101_0100) | 0xFF);
+                server.apply(&[b'O', op]).unwrap();
+                server.apply(&draw(2, 1, 3, one, Point::new(0, 0), Point::new(0, 0))).unwrap();
+                let got = u32::from_be_bytes(server.image(2).unwrap().rgba(0, 0));
+                assert_eq!(got, table[op as usize], "op {op} m {m:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn straight_alpha_wraps_and_transparent_simple_source_is_a_noop() {
+        let mut server = DevDrawServer::new();
+        let row = Rect::from_coords(0, 0, 2, 1);
+        alloc(&mut server, 1, 2, 1, RGBA32, 0xFF00_0080);
+        alloc(&mut server, 2, 2, 1, RGBA32, 0xFFFF_FFFF);
+        server.apply(&draw(2, 1, 0, row, Point::new(0, 0), Point::new(0, 0))).unwrap();
+        assert_eq!(server.image(2).unwrap().rgba(0, 0), [0x7E, 0x7F, 0x7F, 0xFF]);
+
+        alloc_repl(&mut server, 3, Rect::from_coords(0, 0, 1, 1), RGBA32, BIG, 0xFF00_0000);
+        alloc(&mut server, 2, 2, 1, RGBA32, 0x2040_80C0);
+        server.apply(&draw(2, 3, 0, row, Point::new(0, 0), Point::new(0, 0))).unwrap();
+        assert_eq!(server.image(2).unwrap().rgba(0, 0), [0x20, 0x40, 0x80, 0xC0]);
+        server.apply(&[b'O', 0]).unwrap();
+        server
+            .apply(&draw(
+                2,
+                3,
+                0,
+                Rect::from_coords(9, 9, 10, 10),
+                Point::new(0, 0),
+                Point::new(0, 0),
+            ))
+            .unwrap();
+        server.apply(&draw(2, 1, 0, row, Point::new(0, 0), Point::new(0, 0))).unwrap();
+        assert_ne!(
+            server.image(2).unwrap().rgba(0, 0),
+            [0, 0, 0, 0],
+            "op reset after a clipped draw"
+        );
     }
 
     struct Recorder {
