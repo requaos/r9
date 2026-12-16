@@ -245,6 +245,20 @@ impl AcmeFs {
         &self.log
     }
 
+    /// Append command output to the `+Errors` window, making it if needed.
+    pub fn append_errors(&mut self, text: &str) {
+        let id = match self.docs.values().find(|doc| doc.path == "+Errors") {
+            Some(doc) => doc.id,
+            None => self.alloc_window("+Errors", "", None),
+        };
+        if let Some(doc) = self.docs.get_mut(&id) {
+            let at = doc.body.len_chars();
+            doc.body.insert_chars(at, text);
+            doc.sel = RuneRange::caret(at + text.chars().count());
+        }
+        self.sync_layout(id);
+    }
+
     /// Queue one acme event line for a window.
     #[allow(clippy::too_many_arguments)]
     pub fn emit_event(
@@ -606,6 +620,10 @@ impl AcmeFs {
     fn write_node(&mut self, fid: &mut Fid<AcmeAux>, node: AcmeNode, data: &[u8]) -> P9Result<u32> {
         let (id, file) = match node {
             AcmeNode::WinFile(id, file) => (id, file),
+            AcmeNode::Cons => {
+                self.append_errors(&String::from_utf8_lossy(data));
+                return Ok(data.len() as u32);
+            }
             _ => return Err(String::from("is a directory")),
         };
         let text = String::from_utf8_lossy(data).into_owned();
@@ -878,7 +896,7 @@ impl Handler for AcmeFs {
             {
                 return Err(String::from("permission denied"));
             }
-            if matches!(node, AcmeNode::Index | AcmeNode::Log | AcmeNode::Cons) {
+            if matches!(node, AcmeNode::Index | AcmeNode::Log) {
                 return Err(String::from("permission denied"));
             }
         }

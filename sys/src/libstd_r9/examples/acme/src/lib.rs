@@ -11,6 +11,7 @@ pub mod gpui_view;
 pub mod layout;
 pub mod plumb;
 pub mod regex;
+pub mod srv;
 
 use std::io::{self, Read, Write};
 
