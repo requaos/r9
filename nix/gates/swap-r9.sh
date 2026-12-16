@@ -100,7 +100,8 @@ fdtput -t x "$DTB" /chosen linux,initrd-start "$(printf '0x%x' $((START >> 32)))
 fdtput -t x "$DTB" /chosen linux,initrd-end "$(printf '0x%x' $((END >> 32)))" "$(printf '0x%x' $((END & 0xffffffff)))"
 fdtput -t x "$DTB" /memory@40000000 reg 0x0 0x40000000 0x0 0x10000000
 
-R9_BOOTARGS="${R9_BOOTARGS:-palloc_max_frames=${R9_PALLOC_MAX_FRAMES} zram=${R9_ZRAM}}"
+# The expect reads `process N exited: "<status>"`, printed only under debug=proc.
+R9_BOOTARGS="${R9_BOOTARGS:-palloc_max_frames=${R9_PALLOC_MAX_FRAMES} zram=${R9_ZRAM}} debug=proc"
 echo "   bootargs: /chosen/bootargs = '$R9_BOOTARGS'"
 fdtput -t s "$DTB" /chosen bootargs "$R9_BOOTARGS"
 
