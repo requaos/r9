@@ -7,7 +7,7 @@ use std::io::{self, Read};
 use std::rc::Rc;
 
 use r9_draw::color::RGBA32;
-use r9_draw::damage::{CompositeSupport, DamageReader, DrawFiles};
+use r9_draw::damage::{CompositeSupport, DamageReader, DevDrawFiles, DrawFiles};
 use r9_draw::display::{Display, DrawTransport};
 use r9_draw::geom::Rectangle;
 use r9_draw::wire::{self, DrawCtl, WireError};
@@ -128,6 +128,7 @@ struct FakeFiles {
     damage_missing: bool,
     verb_refused: bool,
     damage: Vec<u8>,
+    named: Option<DrawCtl>,
 }
 
 impl DrawFiles for FakeFiles {
@@ -147,6 +148,11 @@ impl DrawFiles for FakeFiles {
             return Err(io::Error::other("devdraw: unknown ctl verb"));
         }
         Ok(())
+    }
+
+    fn read_ctl(&mut self, client_id: u32) -> io::Result<DrawCtl> {
+        self.log.borrow_mut().push(format!("read ctl {client_id}"));
+        self.named.clone().ok_or_else(|| io::Error::other("no draw image"))
     }
 }
 
@@ -227,4 +233,41 @@ fn ctl_write_needs_a_client_id() {
     let (display, _) = root_display(&files);
     display.ctl_write("label rio\n").unwrap();
     assert_eq!(*files.log.borrow(), ["ctl 7 label rio"]);
+}
+
+#[test]
+fn named_attach_reads_the_record_through_the_held_ctl() {
+    let win = Rectangle::from_coords(100, 50, 300, 250);
+    let named = DrawCtl {
+        client_id: 7,
+        image_id: 10,
+        channel: RGBA32,
+        replicated: false,
+        rect: win,
+        clipr: Rectangle::from_coords(104, 54, 296, 246),
+    };
+    let files = FakeFiles { named: Some(named), ..FakeFiles::default() };
+    let (mut display, sent) = root_display(&files);
+    assert_eq!(display.attach_named_screen("win.3").unwrap(), win);
+    assert_eq!(*files.log.borrow(), ["read ctl 7"]);
+    let bytes = sent.0.borrow().clone();
+    assert_eq!(bytes[0], b'n');
+    assert_eq!(&bytes[5..11], b"\x05win.3");
+    let id = u32::from_le_bytes(bytes[1..5].try_into().unwrap());
+    assert_eq!(display.screen.id(), id);
+    assert_ne!(id, 0);
+    assert_eq!(display.screen.rect(), win);
+    assert_eq!(display.screen.clip_rect(), Rectangle::from_coords(104, 54, 296, 246));
+}
+
+#[test]
+fn dev_draw_files_rereads_the_ctl_fd_it_was_given() {
+    let path = std::env::temp_dir().join(format!("r9-draw-ctl-{}", std::process::id()));
+    let record = wire::encode_ctl(&root_ctl(5)).unwrap();
+    std::fs::write(&path, record).unwrap();
+    let mut files = DevDrawFiles::with_ctl(std::fs::File::open(&path).unwrap());
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(files.read_ctl(5).unwrap(), root_ctl(5));
+    assert_eq!(files.read_ctl(5).unwrap(), root_ctl(5));
+    assert!(DevDrawFiles::default().read_ctl(5).is_err());
 }
