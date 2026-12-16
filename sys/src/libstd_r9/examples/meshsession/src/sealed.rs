@@ -8,6 +8,8 @@
 //! is the writer's end of file; a `Tflush` frame with no body is a re-key:
 //! the writer moves to the next key after sending it, the reader after
 //! reading it, so nothing in flight is ever opened under the wrong key.
+//! Every packet carries tag 1: `9P2000.aead` refuses tag 0, and a byte
+//! stream has no requests to tell apart.
 //! A direction re-keys after [`SealedStream::REKEY_AFTER`] packets, or
 //! sooner when the mux says its sequence space is near its end.
 //!

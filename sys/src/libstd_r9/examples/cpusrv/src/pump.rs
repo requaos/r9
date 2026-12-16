@@ -11,6 +11,12 @@
 //!   the 9P client on the local pipe.  Its `Tversion` is answered locally;
 //!   every other request is sealed (the opening `Tattach` carrying the
 //!   session's term capability) and the sealed replies are written back.
+//!   A request with tag 0 is answered locally with an error: `9P2000.aead`
+//!   (the kernel's `chan::wire::check_header`, r9term-proto's mux) refuses
+//!   tag 0 as a correlation id, and sealing one would make the peer close
+//!   the session.  The kernel's devmnt never issues it (tags run
+//!   1..=0x7FFF, as Plan 9's `mntreset` reserves 0), so only a foreign 9P
+//!   client on the pipe could.
 //!   Every frame passes the live revocation check; a revoked session is
 //!   hung up ([`Pump::hangup`]): the keys are zeroized, no frame passes
 //!   again and the shell's note group gets `hangup`.
@@ -29,7 +35,7 @@ use std::thread::JoinHandle;
 
 use crypto::cert::CrlChecker;
 use crypto::lane::MeshLane;
-use r9_9p::{read_message, write_message};
+use r9_9p::{Msg, read_message, write_message};
 use r9term_proto::handshake::ReverseTermSession;
 use r9term_proto::mux::{FrameFlags, SealedAeadMux, read_lane_frame, write_lane_frame};
 
@@ -42,6 +48,9 @@ pub type Reader = Box<dyn Read + Send>;
 pub type Writer = Box<dyn Write + Send>;
 /// Posts a note (`hangup`, `kill`) to the session's shell.
 pub type NotePoster = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// The local answer to a request with tag 0.
+pub const TAG_ZERO: &[u8] = b"tag 0 is not carried on 9P2000.aead";
 
 /// Hangs a running pump up.
 pub type Hangup = Arc<dyn Fn() + Send + Sync>;
@@ -141,6 +150,14 @@ pub fn start_server_pump<C: CrlChecker + Send + Sync + 'static>(
                     return Err(BridgeError::Protocol("short local frame"));
                 }
                 if let Some(reply) = local_rversion(&plain, msize) {
+                    let mut w = out_pipe.lock().map_err(|_| BridgeError::Closed)?;
+                    write_message(&mut *w, &reply)?;
+                    continue;
+                }
+                if u16::from_le_bytes([plain[5], plain[6]]) == 0 {
+                    let reply = Msg::Rerror { tag: 0, ename: TAG_ZERO.to_vec() }
+                        .to_vec()
+                        .ok_or(BridgeError::Protocol("tag 0 reply"))?;
                     let mut w = out_pipe.lock().map_err(|_| BridgeError::Closed)?;
                     write_message(&mut *w, &reply)?;
                     continue;
@@ -281,4 +298,69 @@ pub fn start_client_pump(
         result
     });
     Pump { outbound, inbound, generation, hangup }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crypto::cert::NoRevocations;
+    use crypto::lane::Direction;
+    use std::os::unix::net::UnixStream;
+
+    fn plain(opcode: u8, tag: u16, body: &[u8]) -> Vec<u8> {
+        plain_frame(opcode, tag, body).unwrap()
+    }
+
+    #[test]
+    fn a_tag_0_request_is_answered_locally_and_the_session_lives_on() {
+        let (secret, h) = ([7u8; 32], [9u8; 32]);
+        let mux = |tx, rx| SealedAeadMux::bootstrap(&secret, &h, tx, rx, 65_536, false);
+        let server = mux(Direction::ServerToClient, Direction::ClientToServer);
+        let mut client = mux(Direction::ClientToServer, Direction::ServerToClient);
+        let (net_srv, mut net_cli) = UnixStream::pair().unwrap();
+        let (pipe_srv, mut pipe_mnt) = UnixStream::pair().unwrap();
+        let cap = ActiveCapEntry {
+            cap_token: [1; 32],
+            principal_uid: 1001,
+            cert_serial: 701,
+            delegated_parent_serial: 0,
+            delegated_parent_uid: 0,
+            groups_mask: 1,
+        };
+        let notes = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&notes);
+        let _pump = start_server_pump(
+            server,
+            cap,
+            [2; 32],
+            Box::new(net_srv.try_clone().unwrap()),
+            Box::new(net_srv),
+            Box::new(pipe_srv.try_clone().unwrap()),
+            Box::new(pipe_srv),
+            Arc::new(NoRevocations),
+            Arc::new(move |n: &str| seen.lock().unwrap().push(n.to_string())),
+        );
+
+        // Tclunk(fid 3) with tag 0: refused here, nothing reaches the wire.
+        write_message(&mut pipe_mnt, &plain(120, 0, &3u32.to_le_bytes())).unwrap();
+        let reply = read_message(&mut pipe_mnt, 65_536).unwrap().unwrap();
+        let (msg, _) = Msg::decode(&reply).unwrap();
+        assert_eq!(msg, Msg::Rerror { tag: 0, ename: TAG_ZERO.to_vec() });
+
+        // The next request, tag 1, is sealed and opens on the peer.
+        write_message(&mut pipe_mnt, &plain(120, 1, &3u32.to_le_bytes())).unwrap();
+        let mut buf = vec![0u8; 65_536];
+        let (lane, n) = read_lane_frame(&mut net_cli, &mut buf, 65_536).unwrap().unwrap();
+        let frame = client.open(lane, &mut buf[..n]).expect("a valid sealed frame");
+        assert_eq!((frame.header.typ, frame.header.tag), (120, 1));
+        assert!(notes.lock().unwrap().is_empty(), "the session was not hung up");
+
+        // Sealed as it came, tag 0 would have been refused by the peer.
+        let mut raw = mux(Direction::ServerToClient, Direction::ClientToServer);
+        let n = raw.seal(lane, 120, 0, [0; 8], 0, &[], &3u32.to_le_bytes(), &mut buf).unwrap();
+        assert_eq!(
+            client.open(lane, &mut buf[..n]).err(),
+            Some(r9term_proto::mux::MuxError::InvalidTag)
+        );
+    }
 }
