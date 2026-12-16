@@ -6,6 +6,8 @@
 //! same code runs on r9.
 
 #![forbid(unsafe_code)]
+// `std::fs::set_times`: a name's mtime by wstat, as Harvey's `touch` sets it.
+#![feature(fs_set_times)]
 #![allow(unexpected_cfgs)]
 #![allow(clippy::should_implement_trait)]
 

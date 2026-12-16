@@ -6,6 +6,7 @@
 //! names it answers to.  Every codec and format here is pure Rust.
 
 #![forbid(unsafe_code)]
+#![allow(unexpected_cfgs)]
 
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -21,6 +22,7 @@ pub mod lzw;
 pub mod oldfs;
 pub mod tar;
 pub mod tarsplit;
+mod tarcmd;
 pub mod vac;
 pub mod vacfs;
 pub mod venti_dev;
@@ -57,7 +59,7 @@ pub fn run(
         "bzip2" | "bunzip2" => codec(tool, args, stdin, stdout, Codec::Bzip2),
         "lzip" => codec(tool, args, stdin, stdout, Codec::Lzip),
         "compress" | "uncompress" => codec(tool, args, stdin, stdout, Codec::Compress),
-        "tar" => tar_cli(args, stdin, stdout),
+        "tar" => tarcmd::run(args, stdin, stdout, stderr),
         "tarsplit" => tarsplit_cli(args, stdin, stdout),
         "vac" => vac_cli(args, stdin),
         "unvac" => unvac_cli(args),
@@ -174,307 +176,6 @@ fn output_name(name: &str, codec: Codec, decompress: bool) -> String {
 
 fn codec_is_name(name: &str) -> bool {
     name.ends_with(".tgz") || name.ends_with(".tbz2") || name.ends_with(".tlz")
-}
-
-fn tar_cli(
-    args: &[String],
-    stdin: &mut dyn Read,
-    stdout: &mut dyn Write,
-) -> Result<(), String> {
-    let mut create = false;
-    let mut extract = false;
-    let mut list = false;
-    let mut verbose = false;
-    let mut gzip_it = false;
-    let mut keep = false;
-    let mut preserve = false;
-    let mut archive: Option<String> = None;
-    let mut operands = Vec::new();
-    let mut at = 0;
-    // Accept both `tar cf archive dir` and `tar -cf archive dir`.
-    if let Some(first) = args.first()
-        && !first.starts_with('-')
-    {
-        {
-            for letter in first.chars() {
-                match letter {
-                    'c' => create = true,
-                    'x' => extract = true,
-                    't' => list = true,
-                    'v' => verbose = true,
-                    'z' => gzip_it = true,
-                    'k' => keep = true,
-                    'p' => preserve = true,
-                    'f' | 'b' => {
-                        at += 1;
-                        archive = args.get(at).cloned();
-                    }
-                    other => return Err(format!("tar: unknown flag {other}")),
-                }
-            }
-            at += 1;
-        }
-    }
-    while at < args.len() {
-        let argument = &args[at];
-        if argument.starts_with('-') && argument.len() > 1 {
-            let letters: Vec<char> = argument[1..].chars().collect();
-            let mut i = 0;
-            while i < letters.len() {
-                match letters[i] {
-                    'c' => create = true,
-                    'x' => extract = true,
-                    't' => list = true,
-                    'v' => verbose = true,
-                    'z' => gzip_it = true,
-                    'k' => keep = true,
-                    'p' => preserve = true,
-                    'f' => {
-                        if i + 1 < letters.len() {
-                            archive = Some(letters[i + 1..].iter().collect());
-                            i = letters.len();
-                            continue;
-                        }
-                        at += 1;
-                        archive = args.get(at).cloned();
-                    }
-                    'b' => {
-                        at += 1;
-                    }
-                    other => return Err(format!("tar: unknown option -{other}")),
-                }
-                i += 1;
-            }
-        } else {
-            operands.push(argument.clone());
-        }
-        at += 1;
-    }
-    let modes = u8::from(create) + u8::from(extract) + u8::from(list);
-    if modes != 1 {
-        return Err("usage: tar (c|x|t)[vz]f archive [file ...]".into());
-    }
-    if create {
-        let mut entries = Vec::new();
-        for operand in &operands {
-            collect(Path::new(operand), operand, &mut entries)?;
-        }
-        let mut data = tar::pack(&entries);
-        if gzip_it {
-            data = gzip::encode(&data, None);
-        }
-        match &archive {
-            Some(path) => std::fs::write(path, data)
-                .map_err(|error| format!("tar: {path}: {error}"))?,
-            None => stdout.write_all(&data).map_err(|error| format!("tar: {error}"))?,
-        }
-        return Ok(());
-    }
-    let mut data = match &archive {
-        Some(path) => std::fs::read(path).map_err(|error| format!("tar: {path}: {error}"))?,
-        None => {
-            let mut data = Vec::new();
-            stdin.read_to_end(&mut data).map_err(|error| format!("tar: {error}"))?;
-            data
-        }
-    };
-    if gzip_it {
-        data = gzip::decode(&data)?;
-    }
-    let entries = tar::entries(&data)?;
-    if list {
-        for entry in &entries {
-            if verbose {
-                writeln!(stdout, "{:o} {} {}", entry.mode, entry.mtime, entry.path)
-                    .map_err(|error| format!("tar: {error}"))?;
-            } else {
-                writeln!(stdout, "{}", entry.path)
-                    .map_err(|error| format!("tar: {error}"))?;
-            }
-        }
-        return Ok(());
-    }
-    let selected = |path: &str| operands.is_empty() || operands.iter().any(|op| path.starts_with(op));
-    for entry in &entries {
-        if !selected(&entry.path) {
-            continue;
-        }
-        if verbose {
-            writeln!(stdout, "{}", entry.path).map_err(|error| format!("tar: {error}"))?;
-        }
-        extract_entry(entry, keep, preserve)?;
-    }
-    Ok(())
-}
-
-fn collect(path: &Path, name: &str, out: &mut Vec<tar::Entry>) -> Result<(), String> {
-    let meta = std::fs::metadata(path).map_err(|error| format!("tar: {name}: {error}"))?;
-    let mode = {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            meta.permissions().mode() & 0o777
-        }
-        #[cfg(not(unix))]
-        {
-            if meta.is_dir() { 0o755 } else { 0o644 }
-        }
-    };
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    if meta.is_dir() {
-        out.push(tar::Entry {
-            path: name.trim_start_matches("./").to_string(),
-            mode,
-            mtime,
-            kind: tar::Kind::Dir,
-            ..tar::Entry::default()
-        });
-        let mut children: Vec<_> = std::fs::read_dir(path)
-            .map_err(|error| format!("tar: {name}: {error}"))?
-            .collect::<Result<_, _>>()
-            .map_err(|error| format!("tar: {name}: {error}"))?;
-        children.sort_by_key(|entry| entry.file_name());
-        for child in children {
-            let child_name = format!("{}/{}", name.trim_end_matches('/'), child.file_name().to_string_lossy());
-            collect(&child.path(), &child_name, out)?;
-        }
-    } else if meta.is_file() {
-        let data = std::fs::read(path).map_err(|error| format!("tar: {name}: {error}"))?;
-        out.push(tar::Entry {
-            path: name.trim_start_matches("./").to_string(),
-            mode,
-            mtime,
-            kind: tar::Kind::File,
-            data,
-            ..tar::Entry::default()
-        });
-    }
-    Ok(())
-}
-
-fn extract_entry(entry: &tar::Entry, keep: bool, preserve: bool) -> Result<(), String> {
-    let path = safe_path(&entry.path)?;
-    let path = Path::new(&path);
-    check_no_symlinks_in_path(path)?;
-    match entry.kind {
-        tar::Kind::Dir => {
-            std::fs::create_dir_all(path)
-                .map_err(|error| format!("tar: {}: {error}", path.display()))?;
-        }
-        tar::Kind::File => {
-            if keep && path.exists() {
-                return Ok(());
-            }
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|error| format!("tar: {}: {error}", parent.display()))?;
-            }
-            if let Ok(meta) = std::fs::symlink_metadata(path) {
-                if meta.file_type().is_symlink() {
-                    let _ = std::fs::remove_file(path);
-                }
-            }
-            std::fs::write(path, &entry.data)
-                .map_err(|error| format!("tar: {}: {error}", path.display()))?;
-        }
-        tar::Kind::Symlink => {
-            safe_link(path, &entry.link)?;
-            #[cfg(unix)]
-            {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|error| format!("tar: {}: {error}", parent.display()))?;
-                }
-                let _ = std::fs::remove_file(path);
-                std::os::unix::fs::symlink(&entry.link, path)
-                    .map_err(|error| format!("tar: {}: {error}", path.display()))?;
-            }
-        }
-        tar::Kind::Hardlink => {
-            safe_link(path, &entry.link)?;
-            return Ok(());
-        }
-    }
-    if preserve {
-        set_mode(path, entry.mode);
-    }
-    Ok(())
-}
-
-fn safe_path(name: &str) -> Result<String, String> {
-    let trimmed = name.strip_prefix("./").unwrap_or(name);
-    let check = trimmed.strip_suffix('/').unwrap_or(trimmed);
-    if check.is_empty()
-        || check.starts_with('/')
-        || check.starts_with('\\')
-        || check.split('/').any(|part| part == ".." || part.is_empty())
-    {
-        return Err(format!("tar: refusing unsafe path {name}"));
-    }
-    Ok(trimmed.to_string())
-}
-
-fn safe_link(path: &Path, link: &str) -> Result<(), String> {
-    if link.is_empty() || link.starts_with('/') || link.starts_with('\\') {
-        return Err(format!("tar: refusing unsafe symlink target {link}"));
-    }
-    let mut depth: isize = 0;
-    if let Some(parent) = path.parent() {
-        for comp in parent.components() {
-            match comp {
-                std::path::Component::Normal(_) => depth += 1,
-                std::path::Component::ParentDir => depth -= 1,
-                _ => {}
-            }
-        }
-    }
-    for part in link.split('/') {
-        if part.is_empty() || part == "." {
-            continue;
-        }
-        if part == ".." {
-            depth -= 1;
-            if depth < 0 {
-                return Err(format!("tar: refusing escaping symlink target {link}"));
-            }
-        } else {
-            depth += 1;
-        }
-    }
-    Ok(())
-}
-
-fn check_no_symlinks_in_path(path: &Path) -> Result<(), String> {
-    let mut current = std::path::PathBuf::new();
-    if let Some(parent) = path.parent() {
-        for component in parent.components() {
-            current.push(component);
-            if let Ok(meta) = std::fs::symlink_metadata(&current) {
-                if meta.file_type().is_symlink() {
-                    return Err(format!(
-                        "tar: refusing to write through symlink {}",
-                        current.display()
-                    ));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn set_mode(path: &Path, mode: u32) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o777));
-    }
-    #[cfg(not(unix))]
-    let _ = (path, mode);
 }
 
 fn tarsplit_cli(
@@ -655,45 +356,6 @@ fn serve_stdio<H: r9_9p::Handler>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_safe_path_rejects_unsafe() {
-        assert!(safe_path("/etc/passwd").is_err());
-        assert!(safe_path("../foo").is_err());
-        assert!(safe_path("foo/../../bar").is_err());
-        assert!(safe_path("").is_err());
-        assert!(safe_path("foo//bar").is_err());
-        assert_eq!(safe_path("foo/bar").unwrap(), "foo/bar");
-        assert_eq!(safe_path("./foo/bar").unwrap(), "foo/bar");
-    }
-
-    #[test]
-    fn test_safe_symlink_rejects_escapes() {
-        let entry_abs = tar::Entry {
-            path: "evil_sym".into(),
-            kind: tar::Kind::Symlink,
-            link: "/etc/passwd".into(),
-            ..tar::Entry::default()
-        };
-        assert!(extract_entry(&entry_abs, false, false).is_err());
-
-        let entry_rel = tar::Entry {
-            path: "sub/evil_sym".into(),
-            kind: tar::Kind::Symlink,
-            link: "../../outside".into(),
-            ..tar::Entry::default()
-        };
-        assert!(extract_entry(&entry_rel, false, false).is_err());
-
-        // Safe relative symlink that stays inside
-        let entry_ok = tar::Entry {
-            path: "sub/dir/safe_sym".into(),
-            kind: tar::Kind::Symlink,
-            link: "../sibling".into(),
-            ..tar::Entry::default()
-        };
-        assert!(safe_link(Path::new(&entry_ok.path), &entry_ok.link).is_ok());
-    }
 
     #[test]
     fn test_pax_malformed_length_no_panic() {

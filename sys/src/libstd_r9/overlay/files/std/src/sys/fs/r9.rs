@@ -49,7 +49,7 @@ pub use crate::sys::fs::common::{Dir, exists, remove_dir_all};
 #[expect(dead_code, unused_imports)]
 #[path = "unsupported.rs"]
 mod unsupported_fs;
-pub use unsupported_fs::{FileTimes, link, readlink, symlink};
+pub use unsupported_fs::{link, readlink, symlink};
 
 /// The fixed part of a stat(5) record: `size[2] type[2] dev[4] qid.type[1]
 /// qid.vers[4] qid.path[8] mode[4] atime[4] mtime[4] length[8]`, all
@@ -385,6 +385,51 @@ impl FromInner<u32> for FilePermissions {
     fn from_inner(mode: u32) -> FilePermissions {
         FilePermissions { mode }
     }
+}
+
+/// The access and modification times a `wstat(2)` sets; one not given is
+/// sent as ~0, "don't touch".  stat(5)'s times are whole seconds since the
+/// epoch in a u32 whose ~0 means "don't touch", so a time is truncated to
+/// its second, and one before the epoch or past 0xfffffffe seconds is
+/// refused before anything is sent.  A server may refuse an atime change
+/// (stat(5) names only the mtime as changeable); that refusal is the answer.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct FileTimes {
+    accessed: Option<SystemTime>,
+    modified: Option<SystemTime>,
+}
+
+impl FileTimes {
+    pub fn set_accessed(&mut self, t: SystemTime) {
+        self.accessed = Some(t);
+    }
+
+    pub fn set_modified(&mut self, t: SystemTime) {
+        self.modified = Some(t);
+    }
+
+    fn record(&self) -> io::Result<Vec<u8>> {
+        let record = nulldir::Nulldir {
+            atime: plan9_time(self.accessed)?,
+            mtime: plan9_time(self.modified)?,
+            ..Default::default()
+        };
+        Ok(record.record().expect("an empty name fits a record"))
+    }
+}
+
+/// `t` as stat(5)'s seconds, or the refusal of a time it cannot hold.
+fn plan9_time(t: Option<SystemTime>) -> io::Result<Option<u32>> {
+    let Some(t) = t else { return Ok(None) };
+    t.sub_time(&UNIX_EPOCH)
+        .ok()
+        .and_then(|since| u32::try_from(since.as_secs()).ok())
+        .filter(|&seconds| seconds != u32::MAX)
+        .map(Some)
+        .ok_or(io::const_error!(
+            io::ErrorKind::InvalidInput,
+            "a file time before the epoch or past a Plan 9 file time's range"
+        ))
 }
 
 /// One flag of an `OpenOptions`'s mode word, set or cleared.
@@ -774,8 +819,10 @@ impl File {
         cvt(raw::fwstat(self.fd, &edited)).map(|_| ())
     }
 
-    pub fn set_times(&self, _times: FileTimes) -> io::Result<()> {
-        unsupported()
+    /// The times of this file's record, changed through `fwstat(2)`.
+    pub fn set_times(&self, times: FileTimes) -> io::Result<()> {
+        let edited = times.record()?;
+        cvt(raw::fwstat(self.fd, &edited)).map(|_| ())
     }
 
     /// The descriptor itself: `IsTerminal` asks `fd2path(2)` its name.
@@ -849,19 +896,35 @@ impl FromInner<OwnedFd> for File {
 /// A directory made by `create(2)`, DMDIR in the permission word.  Asked
 /// for exclusively: `create(2)` alone opens a directory that exists, where
 /// a `mkdir` refuses it.
-#[derive(Debug, Default)]
-pub struct DirBuilder {}
+#[derive(Debug)]
+pub struct DirBuilder {
+    mode: u32,
+}
+
+impl Default for DirBuilder {
+    fn default() -> DirBuilder {
+        DirBuilder::new()
+    }
+}
 
 impl DirBuilder {
     pub fn new() -> DirBuilder {
-        DirBuilder {}
+        DirBuilder { mode: 0o755 }
+    }
+
+    /// The permission word `create(2)` is given with DMDIR
+    /// (`std::os::r9::fs::DirBuilderExt`); the server masks it by the
+    /// parent's, as the donor's `mkdir -m` relies on.
+    pub fn set_mode(&mut self, mode: u32) {
+        self.mode = mode;
     }
 
     /// `create(2)` also opens the new directory. Close its descriptor here
     /// so creating a deep tree cannot exhaust the descriptor table.
     pub fn mkdir(&self, p: &Path) -> io::Result<()> {
+        let perm = raw::DMDIR | self.mode as usize;
         named(p, &|name| {
-            cvt(raw::create(name, raw::OREAD | raw::OEXCL, raw::DMDIR | 0o755)).map(|fd| {
+            cvt(raw::create(name, raw::OREAD | raw::OEXCL, perm)).map(|fd| {
                 raw::close(fd);
             })
         })
@@ -908,7 +971,9 @@ fn mode_record(current: &[u8], perm: FilePermissions) -> io::Result<Vec<u8>> {
     let fixed = record(current)?.fixed;
     let was = u32::from_le_bytes(fixed[MODE..MODE + 4].try_into().unwrap());
     let mode = (perm.mode & !DMDIR) | (was & DMDIR);
-    Ok(nulldir::wstat_record(b"", Some(mode)).expect("an empty name fits a record"))
+    Ok(nulldir::Nulldir { mode: Some(mode), ..Default::default() }
+        .record()
+        .expect("an empty name fits a record"))
 }
 
 /// `remove(2)`: a file.
@@ -939,7 +1004,8 @@ pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
         ));
     };
     let last = last.as_encoded_bytes();
-    let edited = nulldir::wstat_record(last, None)
+    let edited = nulldir::Nulldir { name: last, ..Default::default() }
+        .record()
         .ok_or(io::const_error!(io::ErrorKind::InvalidInput, "the new name is too long"))?;
     named(old, &|old| cvt(raw::wstat(old, &edited)).map(|_| ()))
 }
@@ -954,12 +1020,15 @@ pub fn set_perm(p: &Path, perm: FilePermissions) -> io::Result<()> {
     })
 }
 
-pub fn set_times(_p: &Path, _times: FileTimes) -> io::Result<()> {
-    unsupported()
+/// The times of `p`'s record, changed through `wstat(2)`.
+pub fn set_times(p: &Path, times: FileTimes) -> io::Result<()> {
+    let edited = times.record()?;
+    named(p, &|name| cvt(raw::wstat(name, &edited)).map(|_| ()))
 }
 
-pub fn set_times_nofollow(_p: &Path, _times: FileTimes) -> io::Result<()> {
-    unsupported()
+/// Plan 9 has no symbolic links: the file itself.
+pub fn set_times_nofollow(p: &Path, times: FileTimes) -> io::Result<()> {
+    set_times(p, times)
 }
 
 pub fn stat(p: &Path) -> io::Result<FileAttr> {
