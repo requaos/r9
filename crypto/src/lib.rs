@@ -20,6 +20,7 @@ pub mod noise_ik;
 pub mod mac;
 pub mod page;
 pub mod session;
+pub mod userdir;
 
 /// Errors returned by crypto's fallible operations.
 ///
