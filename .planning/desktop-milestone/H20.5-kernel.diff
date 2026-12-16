@@ -128,7 +128,7 @@ index 6491d480..e25b7aba 100644
      // SAME shape as the namespace group above: RFENVG = fresh deep COPY
      // of the parent's group (envcpy); RFCENVG = fresh EMPTY group;
 diff --git a/aarch64/src/syscall.rs b/aarch64/src/syscall.rs
-index 9d001cfb..ece6105c 100644
+index 9d001cfb..c03c5592 100644
 --- a/aarch64/src/syscall.rs
 +++ b/aarch64/src/syscall.rs
 @@ -20,8 +20,8 @@ use port::namec::{self, NamecMode, PATHMAX};
@@ -182,19 +182,24 @@ index 9d001cfb..ece6105c 100644
      if proc.no_legacy && legacy_wire {
          proc.fd_store(fd, chan);
          return err(proc, "mount: permission denied: RFNOLEGACY");
-@@ -983,6 +993,11 @@ fn sys_mount(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+@@ -983,9 +993,15 @@ fn sys_mount(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
          return err(proc, "mount: no namespace (pre-exec)");
      };
      let pg = proc.pgrp.clone();
-+    {
-+        // What #p/N/ns names this mount by: the service file and the spec.
-+        let node = LockNode::new();
-+        pg.lock(&node).label_mount(&mnt_chan, &source, &aname);
-+    }
++    let root = (mnt_chan.devno, mnt_chan.qid.path);
      let res = finish_bind_or_mount(&pg, slash, dot, mnt_chan, &old, flag, true);
      match res {
-         Ok(()) => 0,
-@@ -1925,6 +1940,11 @@ fn sys_rfork(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+-        Ok(()) => 0,
++        Ok(()) => {
++            // What #p/N/ns names this mount by: the service file and the spec.
++            let node = LockNode::new();
++            pg.lock(&node).label_mount(root.0, root.1, &source, &aname);
++            0
++        }
+         Err(msg) => err(proc, msg),
+     }
+ }
+@@ -1925,6 +1941,11 @@ fn sys_rfork(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
          if flag & (RFNAMEG | RFCNAMEG) != 0 {
              proc::rfork_namespace_split(proc, flag & RFNAMEG != 0);
          }
@@ -206,7 +211,7 @@ index 9d001cfb..ece6105c 100644
          if flag & (RFENVG | RFCENVG) != 0 {
              proc::rfork_env_split(proc, flag & RFENVG != 0);
          }
-@@ -3092,7 +3112,7 @@ mod stat_wire_tests {
+@@ -3092,7 +3113,7 @@ mod stat_wire_tests {
      }
  }
  
@@ -215,7 +220,7 @@ index 9d001cfb..ece6105c 100644
  #[cfg(test)]
  mod rfork_mask_tests {
      use super::RFORK_SUPPORTED;
-@@ -3100,13 +3120,13 @@ mod rfork_mask_tests {
+@@ -3100,13 +3121,13 @@ mod rfork_mask_tests {
  
      #[test]
      fn rfork_rfnolegacy_is_live() {
@@ -246,6 +251,28 @@ index 6f3a3a4b..18f32a33 100644
      // Leave the note queued while a handler is active.
      if proc.notified {
          return;
+diff --git a/port/src/dat.rs b/port/src/dat.rs
+index 572ac9e0..dc805616 100644
+--- a/port/src/dat.rs
++++ b/port/src/dat.rs
+@@ -117,6 +117,17 @@ pub struct MountEntry {
+     pub mflag: u32,
+     /// Monotonic mount id.
+     pub mountid: u64,
++    /// What `#p/N/ns` names a `mount(2)` entry by (the donor's
++    /// `srvname(mchan)` and `cm->spec`); shared by the RFNAMEG copy, never
++    /// carried into a resolution snapshot.
++    pub label: Option<alloc::sync::Arc<MountLabel>>,
++}
++
++/// A mount's `ns` words: the service file it was mounted from, and its spec.
++#[derive(Debug, PartialEq, Eq)]
++pub struct MountLabel {
++    pub source: Vec<u8>,
++    pub spec: Vec<u8>,
+ }
+ 
+ /// A kernel channel — an open-file handle bound to a device.  Grown from
 diff --git a/port/src/devproc.rs b/port/src/devproc.rs
 index 67dbb0cb..ffe8cbfe 100644
 --- a/port/src/devproc.rs
@@ -536,10 +563,10 @@ index dea186fd..66930131 100644
              let (spec, rest_start) = match after.iter().position(|&b| b == b'/') {
                  Some(i) => (&after[..i], 1 + w + i + 1),
 diff --git a/port/src/namec_tests.rs b/port/src/namec_tests.rs
-index 75f245c8..0fdaf2b7 100644
+index 75f245c8..acc3264c 100644
 --- a/port/src/namec_tests.rs
 +++ b/port/src/namec_tests.rs
-@@ -821,3 +821,49 @@ fn audit_t2a_mount_snapshots_balance_open_chan_refs_across_walks_and_redirects()
+@@ -821,3 +821,90 @@ fn audit_t2a_mount_snapshots_balance_open_chan_refs_across_walks_and_redirects()
      );
      namec::close_chan(&peer);
  }
@@ -589,29 +616,67 @@ index 75f245c8..0fdaf2b7 100644
 +    let text = String::from_utf8(pg.ns_text(b"")).unwrap();
 +    assert_eq!(text, "bind  /a /n\nbind -bc #e /n\nbind -a #p /n\ncd /\n");
 +}
++
++/// A mount's `ns` label lives on its mount entry: the newest entry with the
++/// mounted root's identity takes it, an RFNAMEG copy shares it, and it goes
++/// with the entry on unmount or an MREPL over the point.
++#[test]
++fn mount_labels_live_and_die_with_their_entries() {
++    let chan = |dev, devno: u32, path: u64, name: &[u8]| {
++        let mut c = Chan::new(dev, crate::dat::Qid { path, vers: 0, typ: 0x80 }, 0);
++        c.devno = devno;
++        c.path = name.to_vec();
++        c
++    };
++    let mut pg = Pgrp::new();
++    let n = chan(DEV_ROOT, 0, 9, b"/n");
++    let m = chan(DEV_ROOT, 0, 10, b"/m");
++    assert!(!pg.label_mount(7, 1, b"/srv/x", b""), "no entry, no label");
++    pg.bind(chan(DEV_ROOT, 7, 1, b""), &n, pgrp::MREPL).unwrap();
++    pg.bind(chan(DEV_ROOT, 7, 1, b""), &m, pgrp::MREPL).unwrap();
++    assert!(pg.label_mount(7, 1, b"/srv/x", b"spec"), "the newest entry (/m) takes it");
++    let text = String::from_utf8(pg.ns_text(b"/")).unwrap();
++    assert_eq!(text, "bind  #/ /n\nmount  /srv/x /m spec\ncd /\n");
++
++    let copy = pg.deep_copy();
++    assert_eq!(copy.ns_text(b"/"), pg.ns_text(b"/"), "RFNAMEG shares the label");
++    assert!(!pg.new_inheriting().ns_text(b"/").starts_with(b"mount"));
++
++    // Latest mount wins: a later mount of the same root at /m is labelled anew.
++    pg.bind(chan(DEV_ROOT, 7, 1, b""), &m, pgrp::MREPL).unwrap();
++    assert!(pg.label_mount(7, 1, b"/srv/y", b""));
++    assert_eq!(String::from_utf8(pg.ns_text(b"/")).unwrap(), "bind  #/ /n\nmount  /srv/y /m \ncd /\n");
++
++    // An MREPL bind over /m evicts the entry, and its label with it.
++    pg.bind(chan(DEV_ENV, 0, 0, b""), &m, pgrp::MREPL).unwrap();
++    assert_eq!(String::from_utf8(pg.ns_text(b"/")).unwrap(), "bind  #/ /n\nbind  #e /m\ncd /\n");
++    // Unmounting /n leaves nothing behind for a later root of that identity.
++    pg.unmount(&n, None, None).unwrap();
++    pg.bind(chan(DEV_ROOT, 7, 1, b""), &n, pgrp::MREPL).unwrap();
++    assert_eq!(String::from_utf8(pg.ns_text(b"/")).unwrap(), "bind  #e /m\nbind  #/ /n\ncd /\n");
++    // The copy still names its own mount: the label is not shared state.
++    assert!(String::from_utf8(copy.ns_text(b"/")).unwrap().contains("mount  /srv/x /m spec"));
++}
 diff --git a/port/src/pgrp.rs b/port/src/pgrp.rs
-index aa1b9f48..47975ee0 100644
+index aa1b9f48..31056459 100644
 --- a/port/src/pgrp.rs
 +++ b/port/src/pgrp.rs
-@@ -76,6 +76,71 @@ struct MountPoint {
+@@ -30,7 +30,7 @@ use alloc::sync::Arc;
+ use alloc::vec::Vec;
+ 
+ pub use crate::dat::{MAFTER, MBEFORE, MCACHE, MCREATE, MMASK, MNT_MESH_SOFT, MORDER, MREPL};
+-use crate::dat::{Chan, MountEntry};
++use crate::dat::{Chan, MountEntry, MountLabel};
+ use crate::mcslock::{Lock, LockNode};
+ use crate::union::UnionResolver;
+ use crate::Result;
+@@ -76,6 +76,59 @@ struct MountPoint {
  pub struct Pgrp {
      mounts: Vec<MountPoint>,
      next_mountid: u64,
 +    /// The donor's `pg->noattach` (RFNOMNT): no mount, and `#` names only
 +    /// for `| d e c p`.  Inherited by every group made from this one.
 +    noattach: bool,
-+    /// What `#p/N/ns` names a mount by: the service it was mounted from
-+    /// and its spec, keyed by the mounted root's (devno, qid.path).
-+    labels: Vec<MountLabel>,
-+}
-+
-+/// A mount's `ns` words: the donor prints `srvname(mchan)` and `cm->spec`.
-+#[derive(Clone)]
-+struct MountLabel {
-+    devno: u32,
-+    path: u64,
-+    source: Vec<u8>,
-+    spec: Vec<u8>,
 +}
 +
 +/// A `#`-device chan with no walked path is named by its device letter.
@@ -665,12 +730,12 @@ index aa1b9f48..47975ee0 100644
  }
  
  /// Chan identity for mount-table matching (9k eqchanddq with skipvers:
-@@ -131,7 +196,95 @@ fn chans_of(mp: MountPoint) -> Vec<Chan> {
+@@ -131,7 +184,96 @@ fn chans_of(mp: MountPoint) -> Vec<Chan> {
  
  impl Pgrp {
      pub fn new() -> Pgrp {
 -        Pgrp { mounts: Vec::new(), next_mountid: 1 }
-+        Pgrp { mounts: Vec::new(), next_mountid: 1, noattach: false, labels: Vec::new() }
++        Pgrp { mounts: Vec::new(), next_mountid: 1, noattach: false }
 +    }
 +
 +    /// RFCNAMEG's fresh, empty group: it keeps this one's `noattach`, as
@@ -689,20 +754,21 @@ index aa1b9f48..47975ee0 100644
 +        self.noattach = true;
 +    }
 +
-+    /// Record what a mount came from, for `#p/N/ns`: `root` is the attached
-+    /// chan the mount inserts, `source` the service file's name.
-+    pub fn label_mount(&mut self, root: &Chan, source: &[u8], spec: &[u8]) {
-+        self.labels.retain(|l| !(l.devno == root.devno && l.path == root.qid.path));
-+        self.labels.push(MountLabel {
-+            devno: root.devno,
-+            path: root.qid.path,
-+            source: source.to_vec(),
-+            spec: spec.to_vec(),
-+        });
-+    }
-+
-+    fn label_of(&self, to: &Chan) -> Option<&MountLabel> {
-+        self.labels.iter().rev().find(|l| l.devno == to.devno && l.path == to.qid.path)
++    /// Record what a mount came from, for `#p/N/ns`, on the entry the mount
++    /// made: the newest entry whose mounted root is `(devno, qid_path)`.  The
++    /// label lives and dies with that entry (unmount, MREPL eviction), and
++    /// an RFNAMEG copy shares it.  False when no such entry is present.
++    pub fn label_mount(&mut self, devno: u32, qid_path: u64, source: &[u8], spec: &[u8]) -> bool {
++        let newest = self
++            .mounts
++            .iter_mut()
++            .flat_map(|mp| mp.chain.iter_mut())
++            .filter(|e| e.mountid != 0 && e.to.devno == devno && e.to.qid.path == qid_path)
++            .max_by_key(|e| e.mountid);
++        let Some(entry) = newest else { return false };
++        entry.label =
++            Some(Arc::new(MountLabel { source: source.to_vec(), spec: spec.to_vec() }));
++        true
 +    }
 +
 +    /// The donor's `#p/N/ns`: one `bind` or `mount` line per table entry in
@@ -730,8 +796,8 @@ index aa1b9f48..47975ee0 100644
 +                let key = if e.mountid == 0 { (first, 0) } else { (e.mountid, 1) };
 +                let flag = flag_word(order, e.mflag);
 +                let mut line = Vec::new();
-+                if e.to.mnt_session().is_some() {
-+                    let (source, spec) = match self.label_of(&e.to) {
++                if e.label.is_some() || e.to.mnt_session().is_some() {
++                    let (source, spec) = match e.label.as_deref() {
 +                        Some(l) => (l.source.as_slice(), l.spec.as_slice()),
 +                        None => (chan_name(&e.to), b"".as_slice()),
 +                    };
@@ -762,15 +828,78 @@ index aa1b9f48..47975ee0 100644
      }
  
      /// Drain mount chans at group teardown. The caller must close them
-@@ -316,6 +469,8 @@ impl Pgrp {
+@@ -192,7 +334,12 @@ impl Pgrp {
+         }
+         let id = self.next_mountid;
+         self.next_mountid += 1;
+-        let entry = MountEntry { to: from, mflag: flag & (MCREATE | MNT_MESH_SOFT), mountid: id };
++        let entry = MountEntry {
++            to: from,
++            mflag: flag & (MCREATE | MNT_MESH_SOFT),
++            mountid: id,
++            label: None,
++        };
+         let mut evicted = Vec::new();
+         match order {
+             MREPL => {
+@@ -220,7 +367,7 @@ impl Pgrp {
+                     // First bind here: the underlying directory joins the
+                     // union after the mounted chan (cmount's newmount(mhead,
+                     // old, 0, 0)).
+-                    let underlying = MountEntry { to: target.dup(), mflag: 0, mountid: 0 };
++                    let underlying = MountEntry { to: target.dup(), mflag: 0, mountid: 0, label: None };
+                     self.mounts.push(MountPoint {
+                         from: target.dup(),
+                         chain: alloc::vec![entry, underlying],
+@@ -232,7 +379,7 @@ impl Pgrp {
+                 if let Some(mp) = self.mounts.iter_mut().find(|m| same_point(&m.from, target)) {
+                     mp.chain.push(entry);
+                 } else {
+-                    let underlying = MountEntry { to: target.dup(), mflag: 0, mountid: 0 };
++                    let underlying = MountEntry { to: target.dup(), mflag: 0, mountid: 0, label: None };
+                     self.mounts.push(MountPoint {
+                         from: target.dup(),
+                         chain: alloc::vec![underlying, entry],
+@@ -308,7 +455,12 @@ impl Pgrp {
+                     chain: mp
+                         .chain
+                         .iter()
+-                        .map(|e| MountEntry { to: e.to.dup(), mflag: e.mflag, mountid: e.mountid })
++                        .map(|e| MountEntry {
++                            to: e.to.dup(),
++                            mflag: e.mflag,
++                            mountid: e.mountid,
++                            label: e.label.clone(),
++                        })
+                         .collect(),
+                     // The child starts without the route cache; the next bind
+                     // rebuilds it, and the sequential walk is the fallback.
+@@ -316,6 +468,7 @@ impl Pgrp {
                  })
                  .collect(),
              next_mountid: self.next_mountid,
 +            noattach: self.noattach,
-+            labels: self.labels.clone(),
          }
      }
  
+@@ -337,7 +490,7 @@ impl Pgrp {
+         self.chain_at(c).map(|chain| {
+             chain
+                 .iter()
+-                .map(|e| MountEntry { to: e.to.dup(), mflag: e.mflag, mountid: e.mountid })
++                .map(|e| MountEntry { to: e.to.dup(), mflag: e.mflag, mountid: e.mountid, label: None })
+                 .collect()
+         })
+     }
+@@ -350,7 +503,7 @@ impl Pgrp {
+         let chain = point
+             .chain
+             .iter()
+-            .map(|e| MountEntry { to: e.to.dup(), mflag: e.mflag, mountid: e.mountid })
++            .map(|e| MountEntry { to: e.to.dup(), mflag: e.mflag, mountid: e.mountid, label: None })
+             .collect();
+         Some((chain, union))
+     }
 diff --git a/port/src/rfork.rs b/port/src/rfork.rs
 index 365fd352..80ed44d0 100644
 --- a/port/src/rfork.rs
@@ -1177,7 +1306,7 @@ index ae52e0eb..8c59fd84 100644
      child.env_group = if flag & RFCENVG != 0 {
          Arc::new(Lock::new("env", EnvGroup::new()))
 diff --git a/x86_64/src/syscall.rs b/x86_64/src/syscall.rs
-index c71a10e3..b6aab75d 100644
+index c71a10e3..82bceeba 100644
 --- a/x86_64/src/syscall.rs
 +++ b/x86_64/src/syscall.rs
 @@ -73,14 +73,15 @@ const PWRITE: u64 = 51;
@@ -1229,16 +1358,20 @@ index c71a10e3..b6aab75d 100644
      if proc.no_legacy && legacy_wire {
          proc.fd_store(fd, chan);
          return err(proc, "mount: permission denied: RFNOLEGACY");
-@@ -991,6 +1001,8 @@ fn sys_mount(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+@@ -991,7 +1001,12 @@ fn sys_mount(frame: &mut Ureg, proc: &mut Proc) -> u64 {
      let pg = proc.pgrp.clone();
      let node = LockNode::new();
      let mut guard = pg.lock(&node);
-+    // What #p/N/ns names this mount by: the service file and the spec.
-+    guard.label_mount(&mnt_chan, &source, &aname);
++    let root = (mnt_chan.devno, mnt_chan.qid.path);
      let result = guard.bind_reclaim(mnt_chan, &tgt, flag);
++    if result.is_ok() {
++        // What #p/N/ns names this mount by: the service file and the spec.
++        guard.label_mount(root.0, root.1, &source, &aname);
++    }
      drop(guard);
      port::namec::close_chan(&tgt);
-@@ -1857,6 +1869,11 @@ fn sys_rfork(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+     match result {
+@@ -1857,6 +1872,11 @@ fn sys_rfork(frame: &mut Ureg, proc: &mut Proc) -> u64 {
          if flag & (RFNAMEG | RFCNAMEG) != 0 {
              proc::rfork_namespace_split(proc, flag & RFNAMEG != 0);
          }
@@ -1250,7 +1383,7 @@ index c71a10e3..b6aab75d 100644
          if flag & (RFENVG | RFCENVG) != 0 {
              proc::rfork_env_split(proc, flag & RFENVG != 0);
          }
-@@ -2611,6 +2628,10 @@ pub(crate) fn deliver_notes(frame: &mut Ureg) {
+@@ -2611,6 +2631,10 @@ pub(crate) fn deliver_notes(frame: &mut Ureg) {
      let Some(mut proc) = proc::current() else {
          return;
      };
@@ -1261,7 +1394,7 @@ index c71a10e3..b6aab75d 100644
      // Leave the note queued while a handler is active.
      if proc.notified {
          return;
-@@ -4055,7 +4076,7 @@ mod tests {
+@@ -4055,7 +4079,7 @@ mod tests {
      }
  }
  
@@ -1270,7 +1403,7 @@ index c71a10e3..b6aab75d 100644
  #[cfg(test)]
  mod rfork_mask_tests {
      use super::RFORK_SUPPORTED;
-@@ -4063,12 +4084,12 @@ mod rfork_mask_tests {
+@@ -4063,12 +4087,12 @@ mod rfork_mask_tests {
  
      #[test]
      fn rfork_rfnolegacy_is_live() {
