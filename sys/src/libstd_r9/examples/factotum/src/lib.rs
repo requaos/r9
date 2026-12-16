@@ -362,6 +362,7 @@ mod tests {
                         owner: &owner,
                         askforkeys,
                         sflag,
+                        legacy: true,
                         debug: &mut debug,
                         seqnum: &mut seqnum,
                         log: &mut log,
@@ -417,6 +418,7 @@ mod tests {
                         owner: &owner,
                         askforkeys,
                         sflag,
+                        legacy: true,
                         debug: &mut debug,
                         seqnum: &mut seqnum,
                         log: &mut log,
@@ -449,6 +451,7 @@ mod tests {
                             owner: &owner,
                             askforkeys,
                             sflag,
+                            legacy: true,
                             debug: &mut debug,
                             seqnum: &mut seqnum,
                             log: &mut log,
@@ -481,6 +484,7 @@ mod tests {
                                             owner: &owner,
                                             askforkeys,
                                             sflag,
+                                            legacy: true,
                                             debug: &mut debug,
                                             seqnum: &mut seqnum,
                                             log: &mut log,
@@ -532,7 +536,7 @@ mod tests {
                     let mut nchunks = 0usize;
                     loop {
                         let mut buf = vec![0u8; chunk];
-                        let n = read_proto_list(&mut fss, &mut buf);
+                        let n = read_proto_list(&mut fss, &mut buf, true);
                         if n == 0 {
                             break;
                         }
@@ -644,6 +648,7 @@ mod noise_ik_tests {
                 owner: "glenda",
                 askforkeys: false,
                 sflag: false,
+                legacy: false,
                 debug: &mut self.debug,
                 seqnum: &mut self.seqnum,
                 log: &mut self.log,

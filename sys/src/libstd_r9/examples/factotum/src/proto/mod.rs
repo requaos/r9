@@ -27,6 +27,16 @@ pub const ALL_PROTOS: &[ProtoKind] = &[ProtoKind::P9Any, ProtoKind::P9Sk1, Proto
 /// Protocols advertised and negotiated by `p9any` (`p9any.c:15-17`).
 pub const NEGOTIABLE_PROTOS: &[ProtoKind] = &[ProtoKind::P9Sk1];
 
+/// The refusal for a legacy ticket protocol started without `factotum -L`.
+pub fn legacy_refusal(proto: ProtoKind) -> String {
+    format!("proto {} is the legacy ticket line; start factotum with -L", proto.name())
+}
+
+/// The protocols `/mnt/factotum/proto` lists: the ticket line only under `-L`.
+pub fn listed_protos(legacy: bool) -> impl Iterator<Item = ProtoKind> {
+    ALL_PROTOS.iter().copied().filter(move |p| legacy || !p.is_legacy())
+}
+
 /// Protocol identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProtoKind {
@@ -72,6 +82,12 @@ impl ProtoKind {
             Self::MeshBeaconSign => "mesh_beacon_sign",
             Self::MeshBeaconVerify => "mesh_beacon_verify",
         }
+    }
+
+    /// The p9sk1 ticket line (`p9any` negotiates only `p9sk1`), fenced behind
+    /// `factotum -L`: the mesh domain authority is r9's only identity root.
+    pub fn is_legacy(self) -> bool {
+        matches!(self, Self::P9Any | Self::P9Sk1)
     }
 
     pub fn key_prompt(self) -> &'static str {
