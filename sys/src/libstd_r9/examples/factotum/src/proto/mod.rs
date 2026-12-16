@@ -32,6 +32,11 @@ pub fn legacy_refusal(proto: ProtoKind) -> String {
     format!("proto {} is the legacy ticket line; start factotum with -L", proto.name())
 }
 
+/// The refusal for a ticket-line use of a domain the mesh authority owns.
+pub fn mesh_dom_refusal(dom: &str) -> String {
+    format!("dom {} is a mesh domain; the p9sk1 ticket line cannot serve it", quote(dom))
+}
+
 /// The protocols `/mnt/factotum/proto` lists: the ticket line only under `-L`.
 pub fn listed_protos(legacy: bool) -> impl Iterator<Item = ProtoKind> {
     ALL_PROTOS.iter().copied().filter(move |p| legacy || !p.is_legacy())
@@ -90,6 +95,11 @@ impl ProtoKind {
         matches!(self, Self::P9Any | Self::P9Sk1)
     }
 
+    /// The mesh domain authority's key types; their `dom=` names a mesh domain.
+    pub fn is_mesh_key(self) -> bool {
+        matches!(self, Self::MeshCa | Self::MeshId | Self::MeshPeer | Self::MeshCrl)
+    }
+
     pub fn key_prompt(self) -> &'static str {
         match self {
             Self::P9Any => "",
@@ -125,6 +135,20 @@ impl ProtoKind {
         privattr: AttrList,
         before: bool,
     ) -> Result<KeyId, String> {
+        // A domain belongs to one authority: a p9sk1 key may not name a mesh
+        // domain, and a mesh key may not name a ticket domain.
+        if let Some(dom) = attr.find_val("dom") {
+            if self == Self::P9Sk1 && ring.is_mesh_dom(dom) {
+                return Err(mesh_dom_refusal(dom));
+            }
+            if self.is_mesh_key() && ring.is_ticket_dom(dom) {
+                return Err(format!(
+                    "dom {} carries legacy p9sk1 keys; delete them before adding {} keys",
+                    quote(dom),
+                    self.name()
+                ));
+            }
+        }
         match self {
             Self::P9Any => Err(format!("proto {} doesn't take keys", self.name())),
             Self::Pass => Ok(ring.replace_key(self, attr, privattr, None, before)),
