@@ -146,7 +146,7 @@ slow "/arm64/bin/nettest"
 stage nettest-pass {nettest: PASS 15 checks}
 stage nettest-prompt {% }
 slow "/arm64/bin/srvtest"
-stage srvtest-pass {srvtest: PASS 28 checks}
+stage srvtest-pass {srvtest: PASS 29 checks}
 stage srvtest-prompt {% }
 slow "/arm64/bin/semrace"
 stage semrace-pass {semrace: PASS}

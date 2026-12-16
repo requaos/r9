@@ -439,6 +439,24 @@ fn fd_pipe_through_owned() -> R {
     )
 }
 
+/// Forty pipes held at once in one process: 80 descriptors, past the old
+/// 32-slot table, each pipe still carrying its own text.
+fn fd_many_pipes() -> R {
+    let mut pipes = Vec::new();
+    for _ in 0..40 {
+        pipes.push(go(io::pipe())?);
+    }
+    let highest = pipes.iter().map(|(r, w)| r.as_raw_fd().max(w.as_raw_fd())).max().unwrap_or(0);
+    for (i, (reader, writer)) in pipes.iter_mut().enumerate() {
+        go(writer.write_all(format!("p{i}").as_bytes()))?;
+        let mut buf = [0u8; 8];
+        let n = go(reader.read(&mut buf))?;
+        want(&buf[..n] == format!("p{i}").as_bytes(), format!("pipe {i} lost its text"))?;
+    }
+    println!("srvtest: 40 pipes open at once, highest fd {highest}");
+    want(highest >= 33, format!("highest fd {highest}: the pipes did not pass fd 32"))
+}
+
 /// A child's streams are descriptors too: a `ChildStdout` as an
 /// `OwnedFd`, an `OwnedFd` as a `ChildStdin`.
 fn fd_child_streams() -> R {
@@ -572,7 +590,7 @@ fn ns_thread_fd_is_the_familys() -> R {
 
 /// After `rfork_self(Rfork::RFFDG)` in a thread, its table is its own: a
 /// descriptor it opens there is not this process's.  The thread opens
-/// until its table is nearly full — the kernel's holds 32 (`MAX_FDS`) — so
+/// until it reaches fd 24 (the kernel holds `MAX_FDS`, 100), so
 /// the number it reaches is far above this process's open ones.
 fn ns_rfork_fdg() -> R {
     let (tx, rx) = mpsc::channel();
@@ -1428,7 +1446,7 @@ fn main() {
     println!(
         "srvtest: std::os::fd and std::os::r9 over the kernel's descriptors, name space and fork"
     );
-    let checks: [(&str, fn() -> R); 28] = [
+    let checks: [(&str, fn() -> R); 29] = [
         ("fork-child-is-waited", fork_child_is_waited),
         ("fork-arenas-apart", fork_arenas_apart),
         ("fd-is-the-kernels", fd_is_the_kernels),
@@ -1437,6 +1455,7 @@ fn main() {
         ("fd-dropped-owned-is-closed", fd_dropped_owned_is_closed),
         ("fd-stdio-are-012", fd_stdio_are_012),
         ("fd-pipe-through-owned", fd_pipe_through_owned),
+        ("fd-many-pipes", fd_many_pipes),
         ("fd-child-streams", fd_child_streams),
         ("fd-terminal", fd_terminal),
         ("fd-option-is-4", fd_option_is_4),
