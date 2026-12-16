@@ -350,6 +350,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ds"
+version = "0.1.0"
+
+[[package]]
 name = "ecdsa"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -440,6 +444,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c78ea1640fbca18d7d2c7459be6db63705ca8cce8a18be4045f4ad7a1e7c4311"
 dependencies = [
  "arrayvec",
+]
+
+[[package]]
+name = "factotum"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "ds",
+ "r9-9p",
+ "r9-cmdlib",
 ]
 
 [[package]]
@@ -589,6 +603,7 @@ version = "0.1.0"
 dependencies = [
  "crypto",
  "etherparse",
+ "factotum",
  "httparse",
  "init",
  "meshsession",

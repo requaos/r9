@@ -52,6 +52,10 @@ spki = { version = "0.8", default-features = false }
 # Apache-2.0 OR MIT) and is checked against OpenSSH's own vector.
 ssh-cipher = { version = "=0.4.0", default-features = false, features = ["chacha20poly1305"] }
 
+[dev-dependencies]
+# The real factotum core drives rx and rexexec end to end in the tests.
+factotum = { path = "../factotum" }
+
 [profile.dev]
 panic = "abort"
 # The paq format's 4 KiB blocks cap a file at 4 MiB (mkpaqfs's pointer
