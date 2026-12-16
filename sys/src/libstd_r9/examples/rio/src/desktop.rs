@@ -2252,7 +2252,7 @@ struct LiveWindow {
     shared: Arc<WinDevShared>,
     draw_img: Option<r9_draw::Image>,
     published_rect: Rectangle,
-    _srv_posting: Option<File>,
+    _srv_posting: Option<PostingGuard>,
 }
 
 impl LiveWindow {
@@ -2892,33 +2892,98 @@ fn alloc_cursor_images(
     Ok((img, mask))
 }
 
+/// A `/srv` posting (remove-on-close) kept only until its client has opened it,
+/// so a window costs no descriptor for it once its shell has mounted the service.
+#[derive(Clone)]
+pub struct Posting(Arc<Mutex<Option<File>>>);
+
+impl Posting {
+    pub fn new(file: File) -> Self {
+        Self(Arc::new(Mutex::new(Some(file))))
+    }
+
+    pub fn release(&self) {
+        drop(self.0.lock().unwrap_or_else(|e| e.into_inner()).take());
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+}
+
+/// Releases its posting when dropped: a window that never started frees the name too.
+pub struct PostingGuard(pub Posting);
+
+impl Drop for PostingGuard {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// A reader that releases a posting once the first bytes arrive (the client has opened it).
+pub struct ReleaseOnRead<R> {
+    pub inner: R,
+    pub posting: Option<Posting>,
+}
+
+impl<R: Read> Read for ReleaseOnRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0
+            && let Some(p) = self.posting.take()
+        {
+            p.release();
+        }
+        Ok(n)
+    }
+}
+
+/// One descriptor read by one thread and written by others (no `try_clone`).
+#[derive(Clone)]
+pub struct SharedFile(pub Arc<File>);
+
+impl Read for SharedFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&*self.0).read(buf)
+    }
+}
+
+impl Write for SharedFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.0).flush()
+    }
+}
+
 #[cfg(target_os = "r9")]
 fn spawn_win_dev_server(
     win_id: WinId,
     shared: Arc<WinDevShared>,
     tx: mpsc::Sender<InputEvent>,
-) -> (Option<File>, Option<String>) {
+) -> (Option<PostingGuard>, Option<String>) {
     use std::os::fd::{AsFd, OwnedFd};
     use std::os::r9::post_service;
 
     let Ok((server_end, client_end)) = io::pipe() else {
         return (None, None);
     };
-    let srv_read = File::from(OwnedFd::from(server_end));
-    let Ok(srv_write) = srv_read.try_clone() else {
-        return (None, None);
-    };
+    let srv = SharedFile(Arc::new(File::from(OwnedFd::from(server_end))));
     let srv_name = format!("rio.{}.{win_id}", std::process::id());
     let Ok(posting) = post_service(&srv_name, client_end.as_fd()) else {
         return (None, None);
     };
     drop(client_end);
+    let posting = Posting::new(posting);
+    let reader = ReleaseOnRead { inner: srv.clone(), posting: Some(posting.clone()) };
     let _ = std::thread::Builder::new().name(format!("rio-dev-{win_id}")).spawn(move || {
-        let _ = serve_window_dev(srv_read, srv_write, shared, move |notice| {
+        let _ = serve_window_dev(reader, srv, shared, move |notice| {
             let _ = tx.send(InputEvent::WinNotice(notice));
         });
     });
-    (Some(posting), Some(format!("/srv/{srv_name}")))
+    (Some(PostingGuard(posting)), Some(format!("/srv/{srv_name}")))
 }
 
 #[cfg(not(target_os = "r9"))]
@@ -2926,7 +2991,7 @@ fn spawn_win_dev_server(
     _win_id: WinId,
     _shared: Arc<WinDevShared>,
     _tx: mpsc::Sender<InputEvent>,
-) -> (Option<File>, Option<String>) {
+) -> (Option<PostingGuard>, Option<String>) {
     let _ = serve_window_dev::<io::Empty, io::Sink, fn(WinDevNotice)>;
     (None, None)
 }
