@@ -63,7 +63,9 @@ See BASELINE.md for pre-milestone. Milestone results at 2026-12-15 (branch HEAD 
 | aarch64 std cross-builds rio, r9-rebuild, mousetrace, acme | PASS |
 | boot-r9-smoke (B1 only, by B1 agent) | PASS; re-run on integrated HEAD pending |
 | boot-r9-desktop / desktop evidence | NOT RUN (pending, serialized after x86 TCG) |
-| x86_64 byte check / outputHash / TCG | in progress; owner linux boot-iso check pending |
+| x86_64 byte check | DONE: x86_64 kernel bytes change (B1, B2); boot-iso reproducible; no outputHash/owner check needed (CORR-02 rule) |
+| x64 TCG boot-test q35/q35lowmcfg/q35net | PASS |
+| x64 composed smoke/net-smoke/auth/tier1 | PRE-EXISTING FAILURE (identical at main 9fe5bde4) → H11; stash overflow fixed by 1c0334ce |
 
 ## Review notes for E4
 - guitools `Rgba::over` truncates (C3 reused). generation.rs `read_current` parses pointer loosely (rio C5 is strict). B2 deviation: unpublish cuts links only when no other alias publishes same image.
@@ -94,6 +96,7 @@ Pre-existing (not milestone): kernel wstat missing (K3), fork offset sharing (K4
 | H8 missing libdraw opcodes | QUEUED — owner approval of port/src diff needed; implement the Plan 9 draw messages r9's kernel lacks, against Harvey devdraw.c + man 3 draw, with r9-draw encoders and r9term oracle support: screens/windows A (allocate screen), F (free screen), S (use public screen), t (top/bottom windows), and window refresh semantics; font cache i (init font), l (load char), s (string), x (string with bg); primitives L (line), p (poly), P (fill poly), e (ellipse), E (fill ellipse); plus r (readback) if not covered by H7; golden-byte + pixel tests vs Harvey memdraw semantics; sequence after H3/H5/H6 | DRAW-PROTOCOL-AUDIT.md item 5 / opcode table |
 | H9 fbcons red/blue swap | QUEUED — fbcons draws with red and blue swapped (title bar meant (30,48,68), screendump shows (68,48,30); seen in live evidence iter1/iter3 01-login-prompt.png); find whether fbcons packs BGRA into a kernel that stores RGBA (same split as H5) or its own framebuffer path is wrong; fix userspace if fbcons-local, otherwise land with H5's canonical byte order; pixel test + live screendump check | sys/src/libstd_r9/examples/fbcons, DRAW-PROTOCOL-AUDIT.md item 3 |
 | H10 kernel debug serial flood | QUEUED — `wedgedbg:` idle-wedge process dumps (aarch64/src/proc.rs ~:3074, also x86_64/src/proc.rs, port/src/devcons.rs) repeat every ~100 s on an idle desktop, and per-fault `fault: text/rodata/bss page-in` lines (aarch64/src/fault.rs ~:428) print on every demand page-in, flooding the serial console and evidence logs; gate them behind a debug/boot flag or rate-limit (keep the wedge detector's value for gates that rely on it — check nix/gates/*.sh for consumers first); port/src part needs owner approval, arch parts do not | aarch64/src/{proc,fault}.rs, x86_64/src/proc.rs, port/src/devcons.rs |
+| H11 x64 composed gates failing on main | QUEUED — PRE-EXISTING (identical at 9fe5bde4+1c0334ce and HEAD): smoke cpu leg times out at cpu-keyfs-ok and auth at keysread (both an hmntgen /mnt pipe wedge), net-smoke dhcp recv timeout, tier1 T1-FAIL nm + fpprobe. First separate venue (Docker Desktop/Rosetta/TCG) from userland by running on a native amd64 Linux host or CI; then root-cause hmntgen wedge (likely related to K4 shared-offset or pipe semantics — re-test after K3/K4), DHCP, nm, fpprobe | logs: scratchpad x64base-out/, x64fix/ |
 
 ## Draw wire-format deviations (found 2026-12-16)
 - Step 1 userspace fixes approved 2026-12-16 and in progress (opaque mask, op enum, oracle framing, compressed image/subfont, single ctl fd). Kernel steps 2–4 → H5–H7; `d`/`D` → H3; `b` parse cleanup → H4. Missing C-libdraw opcodes (A S F t i l s x L p P e E) → H8.
