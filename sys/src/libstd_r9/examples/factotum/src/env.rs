@@ -38,4 +38,9 @@ pub trait Env {
 
     /// Optional debug output sink when `debug` is enabled.
     fn debug_log(&mut self, _line: &str) {}
+
+    /// Where ctl `seal` puts an enrolled identity; `None` refuses it.
+    fn vault(&mut self) -> Option<&mut dyn crate::vault::VaultSink> {
+        None
+    }
 }

@@ -15,9 +15,11 @@ pub mod des;
 pub mod env;
 pub mod fs;
 pub mod keyring;
+pub mod meshkey;
 pub mod ndb;
 pub mod proto;
 pub mod rpc;
+pub mod vault;
 pub mod wire;
 
 #[cfg(test)]
