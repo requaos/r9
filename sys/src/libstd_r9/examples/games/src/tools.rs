@@ -1,6 +1,6 @@
 //! Command-line front ends for the games and music tools.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 
 use crate::audio::{Jukebox, MP3ENC_UNAVAILABLE, PcmSink, Playlist, decode_stereo};
 use crate::blockgame::{BlockGame, PieceSet};
