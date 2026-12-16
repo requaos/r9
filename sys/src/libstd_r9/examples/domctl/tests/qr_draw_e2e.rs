@@ -138,12 +138,12 @@ fn qr_draw_paints_a_real_r9qr1_invite_with_b_y_d_v() {
     let qr_alloc = packets
         .iter()
         .find(|packet| {
-            packet.op == b'b' && rect_at(&bytes[packet.start..packet.end], 19) == layout.image_rect
+            packet.op == b'b' && rect_at(&bytes[packet.start..packet.end], 15) == layout.image_rect
         })
         .expect("QR allocation");
     let alloc = &bytes[qr_alloc.start..qr_alloc.end];
-    assert_eq!(u32_from(&alloc[14..18]), 0x4444);
-    assert_eq!(alloc[18], 0);
+    assert_eq!(u32_from(&alloc[10..14]), 0x4444);
+    assert_eq!(alloc[14], 0);
     assert_eq!(u32_from(&alloc[47..51]), Color::WHITE.0);
     let image_id = u32_from(&alloc[1..5]);
     let first_y = packets
