@@ -26,7 +26,7 @@ Legend: **M** MATCH, **D** DEVIATION, **X** MISSING, **E** EXTRA, `-` means not 
 | `n` | dstid[4] j[1] name[j] (1754) | 6+j | M layout (1164, 1780). D semantics: **copies a pixel snapshot** (1183-1218) and mirrors writes back to the owner (1434), where H shares one Memimage. Existing id gives "unknown id" where H gives Eimageexists | M (428) | X |
 | `N` | dstid[4] in[1] j[1] name[j] (1786) | 7+j | M (1226). Minor: re-publishing by the same owner is allowed (H Enamed / Enameused) | M (441) | X |
 | `o` | id[4] r.min[8] screenr.min[8] (1816) | 21 | M layout. D semantics: H acts on windows (layers) only and is a no-op otherwise. K rewrites the `rect` of any image and stores but never uses the screen point (1272-1295) | M (316) | D, same as K (487) |
-| `O` | op[1] (1839) | 2 | M layout. D: rejects op>11 (1298). Only Clear, S and SoverD are implemented; every other op is silently treated as SoverD (1663-1667). The GPU host-blit path ignores op and **does not reset it** (1591 returns before the 1674 reset) | M layout. D: **enum values wrong** (38-50): SinD=1 (Plan 9: 8), DoutS=2 (1), SoutD=3 (2), D=4 (5), DinS=5 (4), SxorD=9 (3). Only 0, 10 and 11 are right | D: 0, 10 and the rest blend (451) |
+| `O` | op[1] (1839) | 2 | M layout. D: rejects op>11 (1298). Only Clear, S and SoverD are implemented; every other op is silently treated as SoverD (1663-1667). The GPU host-blit path ignores op and **does not reset it** (1591 returns before the 1674 reset) | M layout. ~~D: enum values wrong (38-50)~~ **FIXED (userspace) 2c5add56**: all 12 values match draw.h (DatopS, DoverS, SatopD added) | D: 0, 10 and the rest blend (451) |
 | `p`/`P` | dst n[2] end0/wind end1 radius src sp p0 dp[varint] (1848, coords via `drawcoord` 1356) | 31+var | X | X | X |
 | `r` | id[4] R[16] (1925); reply comes from a `data` read | 21 | X (data is write-only, 892/958) | X | X |
 | `s` | dst src font P clipr sp ni[2] idx[2n] (1949) | 47+2n | X | M (456), unused | X |
@@ -59,13 +59,13 @@ Opcodes the r9 ports actually use (grep of acme, sam, rio, guitools, games, chat
 
 | # | Topic | Plan 9 | r9 | Ref |
 |---|---|---|---|---|
-| S1 | mask id 0 | the screen image; libdraw always sends `display->opaque` | "no mask". r9-draw sends 0 for every fill/draw, so against a Plan 9 server **fills get masked by screen contents** | H 1587 `drawimage`, libdraw draw.c 31; K 1541; W image.rs 99, 111; display.rs 292 |
+| S1 | mask id 0 | the screen image; libdraw always sends `display->opaque` | K still reads 0 as "no mask". **FIXED (userspace) 501edcc4**: r9-draw allocates one 1×1 replicated GREY8 white mask per Display (GREY8 because K rejects GREY1) and sends it for every unmasked fill/draw. K samples it at `rect.min` with coverage 255, so CPU output is unchanged. K's GPU host-blit path only runs when `mask.is_none()` (K 1557), so it no longer fires; no current userspace program binds `#i` images to GPU resources | H 1587 `drawimage`, libdraw draw.c 31; K 1541; W image.rs, display.rs |
 | S2 | Replication | source/mask tiled modulo rect (`drawreplxy`), clipped by `src->clipr`/`mask->clipr` (`drawclip`, libmemdraw drawclip.c 228) | samples **`rect.min` only**, so only 1×1 tiles are correct. Source clipr is ignored | K 566-569, 1600-1627; T 510-516 |
 | S3 | Alpha | colors are **premultiplied** (allocimage(2) 197) | K `blend` multiplies src by alpha again (non-premultiplied), 1895-1916. T forces dst alpha 0xFF (462) and treats the mask as binary (436) | |
 | S4 | Ops | 12 Porter-Duff ops, reset to SoverD after each use | 3 ops; S/Clear ignore partial mask coverage; GPU path leaks op | K 1663, 1591 |
 | S5 | Image 0 | one shared screen for all clients | each client has a private `fb` "screen" (K 375, 399-430); the screen chan is fixed to shorthand 0x4444 (417) | |
 | S6 | `n` sharing | aliases the same image | snapshot plus write-mirroring; owner writes made after the attach are not seen by the child | K 1183-1219 |
-| S7 | Framing | each write must hold whole messages (Eshortdraw); many messages per write allowed | K buffers partial packets (E). The T vfs applies **exactly one packet per write** (`r9term-vfs/src/server.rs:462`), but r9-draw batches up to 4 KiB (display.rs 129), so T rejects real client traffic | |
+| S7 | Framing | each write must hold whole messages (Eshortdraw); many messages per write allowed | K buffers partial packets (E). **FIXED (userspace) 1c20936b**: the T vfs applies every whole message in a write (`DevDrawServer::apply_stream`) and refuses a trailing partial one, as H does. Reading `/dev/draw/new` now returns the 144-byte 12×`%11d ` ctl record | |
 | S8 | Errors | bare strings (H 174-191) | "devdraw: " prefix; Eimageexists is reported as "unknown id"; Ewriteoutside is reported as "bad rectangle" | K 281-292 |
 
 ## 3. Channel descriptors and pixel byte order
@@ -97,7 +97,7 @@ Plan 9 packs `__DC(t,n)=(t<<4)|n` (draw.h 123-146), with R=0 G=1 B=2 K=3 A=4 M=5
 | `new` read | open converts to ctl; 12×`%11d ` (chan `%11s` via `chantostr`), 144 B (1197) | 144 B, right-justified plus a space (K 2042-2075) | M layout, **D chan string** |
 | `ctl` read | one-shot `infoid` (reset to -1, 1204); a short read gives Eshortread | persistent `last_named_id` (2052); short reads allowed | D minor |
 | `ctl` write | exactly 4 bytes = LE image id to report (1301-1305) | text verbs `bind-gpu`/`unbind-gpu`/`label`/`composite on`/`top`/`resize` (1020-1061); a 4-byte write is an error | D + E |
-| `ctl` open | exclusive (`busy`, Einuse, 1072) | shared. **r9-draw re-opens `<n>/ctl`** after `n` (display.rs 338, 388), which fails on Plan 9; libdraw instead `pread`s the original ctlfd (alloc.c 140) | D (client) |
+| `ctl` open | exclusive (`busy`, Einuse, 1072) | shared. ~~r9-draw re-opens `<n>/ctl` after `n`~~ **FIXED (userspace) 5ce7d802**: r9-draw re-reads the record through the `new` fd it opened at init (seek 0 + read), like libdraw's `pread` of ctlfd (alloc.c 140). Open item: r9's text verbs (`composite on`, `label`) still need a `<n>/ctl` fd, opened once on first use and kept, because K treats writes on the `new` fd as draw data. Sending them through the init fd needs a K change | D (client, verbs only) |
 | `data` read | returns the `r` result exactly once, else "no draw data" (1223) | not readable (958) | X |
 | `refresh` | blocking; 20-byte binary records `id rect` (1234-1264) | non-blocking; **16-byte** `rect` records fed from `v` dirty rects (913-938) | D |
 | `colormap` | text, 256 × `"%11d %11lud %11lud %11lud\n"`; writes are text lines (1207, 1307) | raw 768-byte binary read/write (956, 982-991) | D |
@@ -105,9 +105,9 @@ Plan 9 packs `__DC(t,n)=(t<<4)|n` (draw.h 123-146), with R=0 G=1 B=2 K=3 A=4 M=5
 | rio `wctl` read | `"%11d %11d %11d %11d %s %s "`, blocks until change (xfid.c 787, wind.c 412) | `{:11}` pads the strings, appends `\n`, non-blocking (windev.rs 401) | D minor |
 | rio `window` | image(6) dump of the window (xfid.c 751-785) | text rect (windev.rs 396) | D |
 | rio `winid`/`label` | `"%11d "` / raw label | `"{}\n"` / label + `\n` (windev.rs 395, 412) | D minor |
-| image(6) uncompressed | 5×12-byte header + bytesperline rows | guitools encode M (codec.rs 239). Decode of r8g8b8a8 reads B,G,R,A (correct is A,B,G,R) (codec.rs 302); accepts the invalid string "bgr8" (279) | D |
-| image(6) compressed | `compressed\n` + header + blocks (`%11d maxy %11d nbytes` + data) | rejected by guitools (codec.rs 258) and subfont (subfont.rs 155); only the kernel `Y` decoder exists | X |
-| subfont | image + 3×12 `n height ascent` + (n+1)×6 Fontchar | M metrics (subfont.rs 150-262). **Compressed subfonts rejected** (most `/lib/font/bit` files are compressed); min.x<0 rejected; masks k1-k8 only | D |
+| image(6) uncompressed | 5×12-byte header + bytesperline rows | guitools encode M. **FIXED (userspace) a10c8a3b**: decode follows the `strtochan` packing (r8g8b8a8 = A,B,G,R; x8r8g8b8/a8r8g8b8 = B,G,R,X/A; k1-k8 and sub-byte depths) and rejects "bgr8" and m8 | M |
+| image(6) compressed | `compressed\n` + header + blocks (`%11d maxy %11d nbytes` + data) | **FIXED (userspace) 5478eef1** with `r9_draw::imagefile`, which guitools uses since a10c8a3b. It is `creadimage`/`cloadmemimage`: 1024-byte window per block, nb ≤ max(6000, 2·bpl), maxy checks, phase errors and before-block matches refused. Sizes are checked before allocation: an i32 cap, the caller's cap, and ≤17× the remaining input | M |
+| subfont | image + 3×12 `n height ascent` + (n+1)×6 Fontchar | M metrics. **FIXED (userspace) 4e6fc0b7**: compressed subfonts decode, capped at 16 MiB of pixels. A test decodes Harvey `fixed/7x13.0000` and is skipped when that file is absent. Still: min.x<0 rejected, masks k1-k8 only, old ldepth headers rejected | M (minor D) |
 | font file | `height ascent` + `min max [offset] file` | M (fontfile.rs 169-218) | M |
 | Refresh modes | Refbackup/Refnone/Refmesg for windows only (draw.h 69, H 1489) | refresh byte ignored (no screens) | X |
 
@@ -119,13 +119,13 @@ Plan 9 packs `__DC(t,n)=(t<<4)|n` (draw.h 123-146), with R=0 G=1 B=2 K=3 A=4 M=5
 | 2 | ctl chan `"4444"` and the non-Plan 9 chan shorthand (K 2060, 169-182; W color.rs 11-19; T 40-52) | port/src (approval) for chantostr and canonical chans; userspace for constants |
 | 3 | Pixel byte order: K RGBA vs T BGRA vs Plan 9 ABGR; apps split (§3) | port/src (approval) + T + apps |
 | 4 | `b` padded layout and guessing (known; userspace fix in progress) | userspace now; K guess removal later (approval) |
-| 5 | mask 0 = opaque (S1) | userspace only: allocate a 1×1 repl opaque image (works on K today) |
+| 5 | mask 0 = opaque (S1) | **FIXED (userspace) 501edcc4**. K mask-0 semantics and the host-blit `mask.is_none()` gate are left for the kernel step |
 | 6 | Replication = rect.min only, premultiplied alpha, op subset, GPU op leak (S2-S4) | port/src (approval); T |
-| 7 | PorterDuff enum values (W 38-50) | userspace |
-| 8 | refresh 20 B, colormap text, ctl 4-byte write, exclusive ctl, `r` + data read | port/src (approval); r9-draw stops re-opening ctl |
+| 7 | PorterDuff enum values (W 38-50) | **FIXED (userspace) 2c5add56** |
+| 8 | refresh 20 B, colormap text, ctl 4-byte write, exclusive ctl, `r` + data read | port/src (approval). r9-draw no longer re-opens ctl for reads (**FIXED (userspace) 5ce7d802**). Its text verbs still need `<n>/ctl` |
 | 9 | Missing A/S/F/t/o-windows, s/x/i/l, L/p/P/e/E | port/src (approval); only needed for C libdraw ports |
-| 10 | T vfs one-packet-per-write, no ctl read (S7) | userspace (r9term) |
-| 11 | Compressed image(6)/subfont, r8g8b8a8 decode order | userspace |
+| 10 | T vfs one-packet-per-write, no ctl read (S7) | **FIXED (userspace) 1c20936b** |
+| 11 | Compressed image(6)/subfont, r8g8b8a8 decode order | **FIXED (userspace) 5478eef1, 4e6fc0b7, a10c8a3b** |
 
 **Suggested sequencing:**
 1. Userspace now, no approval needed: `b` canonical (in progress), PorterDuff enum, opaque-mask image (#5), T framing (#10), image/subfont decoders (#11). Also make r9-draw read the ctl record from the fd it already holds.
