@@ -399,6 +399,14 @@ source = "workspace"
 from = "xtask/fixtures/desktop/namespace"
 mode = "0644"
 
+# Login step 10: the session's sealed mesh mounts (the user's home from the
+# domain file server).  Inert unless bootargs set meshfs=; termrc applies it.
+[[file]]
+path = "/lib/namespace.mesh"
+source = "workspace"
+from = "xtask/fixtures/desktop/namespace.mesh"
+mode = "0644"
+
 [[dir]]
 path = "/mnt"
 
@@ -414,6 +422,9 @@ path = "/net"
 
 [[dir]]
 path = "/n"
+
+[[dir]]
+path = "/n/fs"
 
 [[dir]]
 path = "/n/tmp"

@@ -79,6 +79,20 @@ pub fn authority_from_ctl(ctl: &str, dom: &str) -> Option<InlineAuthorityDir> {
     })
 }
 
+/// The CRL file a factotum `ctl` listing names for `dom`
+/// (`key proto=mesh_crl dom=<dom> path=<file>`).
+pub fn crl_path_from_ctl(ctl: &str, dom: &str) -> Option<String> {
+    ctl.lines().find_map(|line| {
+        let attr = |name: &str| {
+            line.split_whitespace().find_map(|w| w.strip_prefix(name)?.strip_prefix('='))
+        };
+        if attr("proto") != Some("mesh_crl") || attr("dom") != Some(dom) {
+            return None;
+        }
+        attr("path").map(str::to_string)
+    })
+}
+
 /// 64 hex digits.
 pub fn hex32(s: &str) -> Option<[u8; 32]> {
     if s.len() != 64 {
@@ -153,13 +167,15 @@ impl LiveCrl {
         crl
     }
 
-    /// The domain's file, and the authority from this process's factotum.
+    /// The domain's file (factotum's `mesh_crl path=`, else [`crl_path`]),
+    /// and the authority from this process's factotum.
     pub fn for_domain(dom: &str, factotum_ctl: &str) -> Result<LiveCrl, String> {
         let ctl =
             std::fs::read_to_string(factotum_ctl).map_err(|e| format!("{factotum_ctl}: {e}"))?;
         let authority = authority_from_ctl(&ctl, dom)
             .ok_or_else(|| format!("no mesh_ca key for dom {dom} in {factotum_ctl}"))?;
-        Ok(LiveCrl::open(crl_path(dom), dom, authority))
+        let path = crl_path_from_ctl(&ctl, dom).unwrap_or_else(|| crl_path(dom));
+        Ok(LiveCrl::open(path, dom, authority))
     }
 
     pub fn path(&self) -> &Path {

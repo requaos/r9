@@ -38,6 +38,18 @@ pub fn vault_path(user: &str) -> String {
 /// `mesh_crl`): one ctl line each, never a `!` field.
 pub const LOGIN_KEYS: &str = "/adm/mesh/login.keys";
 
+/// The console session's environment for `auxtools newns`: `factotum` names
+/// the per-user factotum's post, which newns holds across its rfork and
+/// mounts before `/mnt` ahead of the namespace file's mesh lines.
+pub fn session_env(user: &str, srv: &str) -> [(&'static str, String); 4] {
+    [
+        ("service", "con".into()),
+        ("user", user.into()),
+        ("home", format!("/usr/{user}")),
+        ("factotum", format!("/srv/{srv}")),
+    ]
+}
+
 /// What a stale or unreadable CRL means for the user (owner Q5).
 pub const STALE_CRL_WARNING: &str =
     "warning: revocation list unavailable; mesh dials refused until it is refreshed";

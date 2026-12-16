@@ -718,3 +718,17 @@ fn the_supervisor_loop_acts_on_the_first_crl_that_revokes() {
     );
     assert!(!ended && procs.log.is_empty() && io.fs.ring().len() == keys && keys > public_plus);
 }
+
+#[test]
+fn the_console_session_names_its_factotum_for_newns() {
+    let env = session_env("ada", "factotum.ada.42");
+    assert_eq!(env[3], ("factotum", "/srv/factotum.ada.42".to_string()));
+    assert_eq!(
+        env[..3],
+        [
+            ("service", "con".to_string()),
+            ("user", "ada".to_string()),
+            ("home", "/usr/ada".to_string()),
+        ]
+    );
+}

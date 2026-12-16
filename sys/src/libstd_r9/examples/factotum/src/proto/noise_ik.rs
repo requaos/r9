@@ -239,7 +239,11 @@ pub fn init<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>) -> RpcOutcome {
         }
     };
     let role_name = if client { "role=client" } else { "role=server" };
-    let Some(id) = find_key(ctx, ProtoKind::MeshId, &dom, role_name) else {
+    // A client start (a kernel MAEAD mount) is the logged-in user's when
+    // login loaded one (`user=`), never the machine's beside it.
+    let user_id = client.then(|| find_key(ctx, ProtoKind::MeshId, &dom, "role=client user?"));
+    let Some(id) = user_id.flatten().or_else(|| find_key(ctx, ProtoKind::MeshId, &dom, role_name))
+    else {
         return fss.fail(ctx, &format!("noise_ik: no mesh_id key for dom {dom} ({role_name})"));
     };
     if let Err(e) = dial_check(ctx, &dom, console, &id, client) {

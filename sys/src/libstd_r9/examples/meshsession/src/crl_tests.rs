@@ -142,6 +142,27 @@ fn a_live_crl_loads_refreshes_and_refuses_rollback() {
 }
 
 #[test]
+fn for_domain_reads_the_crl_factotum_names() {
+    let fx = Fixture::new(4, 2, &[9]);
+    let ctl_path = fx.path.with_extension("ctl");
+    let pubhex: String = authority().root_ed25519_pub.iter().map(|b| format!("{b:02x}")).collect();
+    let ctl = format!(
+        "key proto=mesh_ca dom={DOM} kid=1 epoch=1 pub={pubhex}\n\
+         key proto=mesh_crl dom=other.dom path=/elsewhere\n\
+         key proto=mesh_crl dom={DOM} path={}\n",
+        fx.path.display()
+    );
+    std::fs::write(&ctl_path, &ctl).unwrap();
+    assert_eq!(crl_path_from_ctl(&ctl, DOM).as_deref(), fx.path.to_str());
+    assert_eq!(crl_path_from_ctl(&ctl, "other.dom").as_deref(), Some("/elsewhere"));
+    assert_eq!(crl_path_from_ctl("key proto=mesh_ca dom=x pub=00\n", "x"), None);
+    let crl = LiveCrl::for_domain(DOM, ctl_path.to_str().unwrap()).unwrap();
+    assert_eq!(crl.path(), fx.path.as_path());
+    assert!(crl.is_serial_revoked(9));
+    let _ = std::fs::remove_file(ctl_path);
+}
+
+#[test]
 fn a_stale_crl_refuses_a_new_session_and_a_refreshed_one_accepts() {
     let fx = Fixture::new(1, 10, &[]);
     let crl = fx.live();
