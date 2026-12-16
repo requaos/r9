@@ -3684,6 +3684,43 @@ from = \"target/std/x86_64/stale.aout\"
         assert!(checked >= 4, "desktop and desktop-evidence ship acme and rio");
     }
 
+    /// The plumber mounts on /mnt/plumb and reads $home/lib/plumbing, which
+    /// includes /sys/lib/plumb/basic and fileaddr (Harvey plumber.c, fsys.c);
+    /// an image shipping it ships plumb, the mount point and the rules.
+    #[test]
+    fn manifests_with_the_plumber_carry_its_mount_point_and_rules() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("manifests");
+        let mut checked = Vec::new();
+        for arch in ["amd64", "arm64"] {
+            for entry in fs::read_dir(root.join(arch)).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_none_or(|e| e != "toml") {
+                    continue;
+                }
+                let manifest = parse_manifest(&fs::read_to_string(&path).unwrap()).unwrap();
+                let file = |p: &str| manifest.file.iter().find(|f| f.path == p);
+                let Some(plumber) = file(&format!("/{arch}/bin/plumber")) else { continue };
+                let name = format!("{arch}/{}", manifest.image);
+                let elf = |tool: &str| {
+                    let dir = if arch == "amd64" { "x86_64" } else { "aarch64" };
+                    Some(format!("target/std/{dir}/{tool}.elf"))
+                };
+                assert_eq!(plumber.from, elf("plumber"), "{name}: plumber is plumber.elf");
+                let plumb = file(&format!("/{arch}/bin/plumb"));
+                assert_eq!(plumb.and_then(|f| f.from.clone()), elf("plumb"), "{name}: plumb");
+                assert!(manifest.dir.iter().any(|d| d.path == "/mnt/plumb"), "{name}: /mnt/plumb");
+                for rules in
+                    ["/usr/glenda/lib/plumbing", "/sys/lib/plumb/basic", "/sys/lib/plumb/fileaddr"]
+                {
+                    assert!(file(rules).is_some(), "{name} ships the plumber without {rules}");
+                }
+                checked.push(name);
+            }
+        }
+        checked.sort();
+        assert_eq!(checked, ["amd64/cpu", "arm64/desktop", "arm64/desktop-evidence"]);
+    }
+
     /// The reference comparison reports an r9-built member and does not
     /// differ over it; a member nothing declares is still `added`.
     #[test]
