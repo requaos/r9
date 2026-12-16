@@ -44,6 +44,11 @@ fn main() {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
+    if let Some((first, rest)) = args.split_first()
+        && first == r9_9p::post::CHILD
+    {
+        return serve_child(parse(rest)?);
+    }
     let options = parse(args)?;
     if options.stdio {
         let mut conn = Stdio::default();
@@ -143,11 +148,10 @@ impl Write for Stdio {
 
 #[cfg(target_os = "r9")]
 fn serve_target(options: Options) -> Result<(), String> {
-    use std::fs::File;
+    use r9_9p::post::{CHILD, self_program, spawn_server, wait_for_posting};
     use std::os::fd::{AsFd, OwnedFd};
-    use std::os::r9::{MountFlags, mount, post_service};
+    use std::os::r9::{MountFlags, mount};
     use std::path::Path;
-    use std::process::{Command, Stdio};
 
     let mut flags = MountFlags::default();
     if options.before {
@@ -163,45 +167,74 @@ fn serve_target(options: Options) -> Result<(), String> {
         flags = MountFlags::MREPL | MountFlags::MCREATE;
     }
 
-    // The donor forks: the caller posts/mounts and returns, the child
-    // serves.  The child is the same image's `-i`, so the server never
-    // shares this process's exit (a thread would: exit ends the family).
+    // The donor forks: the caller mounts and returns, the child posts and
+    // serves.  The posting is the child's, as the donor's fd is the
+    // forked server's, so /srv/<name> lasts while the server does.
     let (server, client) = std::io::pipe().map_err(|error| error.to_string())?;
-    let input: OwnedFd = server.as_fd().try_clone_to_owned().map_err(|error| error.to_string())?;
-    let output: OwnedFd = server.into();
-    let program = self_program()?;
-    let _child = Command::new(program)
-        .arg("-i")
-        .stdin(Stdio::from(File::from(input)))
-        .stdout(Stdio::from(File::from(output)))
-        .spawn()
-        .map_err(|error| format!("restarting ramfs -i: {error}"))?;
-
-    let _posting = if let Some(name) = &options.srvname {
-        Some(post_service(name, client.as_fd()).map_err(|e| format!("post /srv/{name}: {e}"))?)
-    } else {
-        None
+    let client = OwnedFd::from(client);
+    let mut child_args = vec![CHILD.to_string()];
+    if options.debug {
+        child_args.push("-D".into());
+    }
+    let posted = match &options.srvname {
+        Some(name) => {
+            child_args.extend(["-S".to_string(), name.clone()]);
+            Some(client.try_clone().map_err(|e| format!("dup: {e}"))?)
+        }
+        None => None,
     };
+    let program = self_program().map_err(|e| format!("current_exe: {e}"))?;
+    let mut child = spawn_server(&program, child_args, OwnedFd::from(server), posted)
+        .map_err(|error| format!("restarting ramfs: {error}"))?;
     if let Some(mtpt) = &options.mtpt {
         mount(client.as_fd(), None, Path::new(mtpt), flags, "")
             .map_err(|e| format!("mount {mtpt}: {e}"))?;
         eprintln!("ramfs: mounted on {mtpt}");
+    } else if let Some(name) = &options.srvname {
+        wait_for_posting(&Path::new("/srv").join(name), &mut child)?;
     }
     Ok(())
 }
 
-/// This image's own path, for the serving child: `argv[0]` when it is a
-/// path, `/bin/<name>` when the shell ran it by name.
+/// The serving child: posts its standard output as `/srv/<name>` the
+/// donor's way (`create(OWRITE|ORCLOSE, 0666)`), then serves its
+/// standard input.
 #[cfg(target_os = "r9")]
-fn self_program() -> Result<std::path::PathBuf, String> {
-    use std::path::Path;
-    let exe = std::env::current_exe().map_err(|error| format!("current_exe: {error}"))?;
-    if exe.components().count() == 1 { Ok(Path::new("/bin").join(exe)) } else { Ok(exe) }
+fn serve_child(options: Options) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::r9::fs::OpenOptionsExt;
+
+    let fd = io::stdin().as_fd().try_clone_to_owned().map_err(|e| format!("stdin: {e}"))?;
+    let mut conn = std::fs::File::from(fd);
+    let _posting = match &options.srvname {
+        Some(name) => {
+            let mut posting = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o666)
+                .remove_on_close(true)
+                .open(std::path::Path::new("/srv").join(name))
+                .map_err(|e| format!("post /srv/{name}: {e}"))?;
+            write!(posting, "{}", io::stdout().as_fd().as_raw_fd())
+                .map_err(|e| format!("writing service file: {e}"))?;
+            Some(posting)
+        }
+        None => None,
+    };
+    let mut fs = RamFs::new();
+    fs.set_debug(options.debug);
+    r9_9p::serve(&mut conn, &mut fs).map_err(|e| format!("session: {e}"))
 }
 
 #[cfg(not(target_os = "r9"))]
 fn serve_target(_options: Options) -> Result<(), String> {
     Err("mounting or posting is an r9 target's; use -i for stdio".into())
+}
+
+#[cfg(not(target_os = "r9"))]
+fn serve_child(_options: Options) -> Result<(), String> {
+    Err("serving a child is an r9 target's; use -i for stdio".into())
 }
 
 #[cfg(test)]
@@ -230,5 +263,13 @@ mod tests {
         assert_eq!(o.mtpt.as_deref(), Some("/tmp"));
         assert!(parse(&args(&["-z"])).is_err());
         assert!(parse(&args(&["operand"])).is_err());
+    }
+
+    #[test]
+    fn the_serving_child_takes_the_posting_name_and_the_host_refuses_it() {
+        let o = parse(&args(&["-D", "-S", "rt"])).unwrap();
+        assert!(o.debug && o.mtpt.is_none());
+        assert_eq!(o.srvname.as_deref(), Some("rt"));
+        assert!(run(&args(&[r9_9p::post::CHILD, "-S", "rt"])).is_err());
     }
 }
