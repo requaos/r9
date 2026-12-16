@@ -25,7 +25,7 @@ pub fn run(
     let mut source = stdin;
     Some(match tool {
         "listen" => listen::cmd_listen(args, stderr),
-        "listen1" => listen::cmd_listen1(args, stderr),
+        "listen1" => listen::cmd_listen1(args, stdout, stderr),
         "aan" => aan::cmd_aan(args, stdout, stderr),
         "import" => exec::cmd_import(args, stdout, stderr),
         "rx" => exec::cmd_rx(args, &mut source, stdout, stderr),
