@@ -1,10 +1,13 @@
 //! Plan 9 `.font` / subfont loader coverage with generated fixtures.
 
+mod common;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 
+use common::compress::compress_image;
 use r9_draw::font::Font;
 use r9_draw::fontfile::{
     DEFAULT_MAX_ASSET_BYTES, DEFAULT_MAX_CACHED_GLYPHS, DEFAULT_MAX_MASK_BYTES, DEFAULT_MAX_RANGES,
@@ -344,7 +347,7 @@ fn malformed_image_headers_are_rejected() {
 
     let mut compressed = b"compressed\n".to_vec();
     compressed.extend(tiny_k1());
-    assert_eq!(sub_err(compressed), FontError::Compressed);
+    assert!(matches!(sub_err(compressed), FontError::CorruptCompressed { y: 0, .. }));
 
     let mut bad_number = tiny_k1();
     bad_number[24..36].copy_from_slice(&field("1x"));
@@ -481,18 +484,69 @@ fn malformed_font_files_are_rejected() {
     }
 }
 
+/// `sub` re-encoded with a compressed image part of `rows_per_block`-row blocks.
+fn compress_subfont(sub: &[u8], bpl: usize, rows: usize, rows_per_block: usize) -> Vec<u8> {
+    let end = 60 + bpl * rows;
+    let mut out = compress_image(&sub[..60], &sub[60..end], 0, bpl, rows_per_block);
+    out.extend_from_slice(&sub[end..]);
+    out
+}
+
 #[test]
-fn compressed_and_variable_pitch_faces_are_typed_errors() {
-    let mut compressed = b"compressed\n".to_vec();
-    compressed.extend(tiny_k1());
+fn compressed_subfonts_decode_like_uncompressed() {
+    let k4 = subfont_bytes(
+        "k4",
+        4,
+        (1, 0, 4, 2),
+        &[vec![15, 8, 0], vec![1, 2, 3]],
+        2,
+        2,
+        &[fc(1, 0, 2, 0, 3), fc(2, 1, 2, 0, 3), fc(4, 0, 0, 0, 0)],
+    );
+    for (plain, bpl, rows, per_block) in
+        [(tiny_k1(), 2, 5, 2), (tiny_k1(), 2, 5, 5), (grey_k8(), 6, 3, 1), (k4, 2, 2, 1)]
+    {
+        let packed = compress_subfont(&plain, bpl, rows, per_block);
+        let a = SubfontFile::parse("plain", plain, DEFAULT_MAX_MASK_BYTES).unwrap();
+        let b = SubfontFile::parse("plain", packed, DEFAULT_MAX_MASK_BYTES).unwrap();
+        assert_eq!(a.subfont(), b.subfont());
+        assert_eq!(a.depth(), b.depth());
+        for index in 0..a.len() {
+            assert_eq!(a.mask(index), b.mask(index), "glyph {index}");
+        }
+    }
+}
+
+#[test]
+fn harvey_lib_font_bit_subfont_decodes_when_present() {
+    let Some(path) = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .map(|dir| dir.join("harvey/lib/font/bit/fixed/7x13.0000"))
+        .find(|path| path.is_file())
+    else {
+        eprintln!("skipped: no harvey/lib/font/bit/fixed/7x13.0000 above the crate");
+        return;
+    };
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(bytes.starts_with(b"compressed\n"));
+    let sub = SubfontFile::parse("7x13.0000", bytes, DEFAULT_MAX_MASK_BYTES).unwrap();
+    assert_eq!(sub.depth(), MaskDepth::K1);
+    assert_eq!(sub.subfont().height, 13);
+    assert!(sub.len() > b'z' as usize);
+    let a = sub.mask(usize::from(b'A')).expect("'A' has a mask");
+    assert_eq!(a.metrics.advance, 7);
+    assert!(a.coverage.contains(&255));
+    assert!(a.coverage.contains(&0));
+}
+
+#[test]
+fn compressed_and_variable_pitch_faces_load_or_fail_typed() {
     let source = MemSource::default()
         .with("/f/x.font", b"5 4\n0x41 0x44 c.k1\n".to_vec())
-        .with("/f/c.k1", compressed);
-    let err = FontFace::load("/f/x.font", &source, FontLoadOptions::default()).unwrap_err();
-    assert_eq!(
-        err,
-        FontError::Subfont { path: "/f/c.k1".into(), error: Box::new(FontError::Compressed) }
-    );
+        .with("/f/c.k1", compress_subfont(&tiny_k1(), 2, 5, 3));
+    let mut face = FontFace::load("/f/x.font", &source, FontLoadOptions::default()).unwrap();
+    let a = face.glyph('A').unwrap();
+    assert_eq!(mask_rows(&a), k1_mask(&[".##.", "#..#", "####", "#..#", "#..#"]));
 
     let mut chars = TINY_CHARS;
     chars[1].width = 6;

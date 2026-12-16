@@ -30,7 +30,7 @@ pub enum FontError {
     NoGlyphs,
     VariablePitch { expected: i32, found: i32 },
     Subfont { path: String, error: Box<FontError> },
-    Compressed,
+    CorruptCompressed { y: i32, reason: &'static str },
     TruncatedHeader,
     UnsupportedChannel(String),
     BadHeaderField { field: &'static str },
@@ -66,7 +66,9 @@ impl fmt::Display for FontError {
                 write!(f, "variable-pitch face: advance {found}, expected {expected}")
             }
             Self::Subfont { path, error } => write!(f, "{path}: {error}"),
-            Self::Compressed => f.write_str("compressed images are not supported"),
+            Self::CorruptCompressed { y, reason } => {
+                write!(f, "compressed block at y={y}: {reason}")
+            }
             Self::TruncatedHeader => f.write_str("truncated image header"),
             Self::UnsupportedChannel(chan) => write!(f, "unsupported channel {chan:?}"),
             Self::BadHeaderField { field } => write!(f, "bad image header {field}"),

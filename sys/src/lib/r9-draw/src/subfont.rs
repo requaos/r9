@@ -1,17 +1,18 @@
-//! Bounded decoder for uncompressed Plan 9 subfont files: an `image(6)`
-//! grey mask followed by the `font(6)` subfont header and Fontchar table.
+//! Bounded decoder for Plan 9 subfont files: an `image(6)` grey mask (raw
+//! or compressed) followed by the `font(6)` subfont header and Fontchar table.
 
 use crate::font::{Fontchar, Glyph, Subfont};
 use crate::fontfile::FontError;
 use crate::geom::Rectangle;
+use crate::imagefile::{self, ImageFileError};
 
-pub const IMAGE_HEADER_LEN: usize = 60;
+pub use crate::imagefile::IMAGE_HEADER_LEN;
 pub const SUBFONT_HEADER_LEN: usize = 36;
 pub const FONTCHAR_LEN: usize = 6;
 /// Largest glyph count accepted in one subfont (Fontchar `x` is 16-bit).
 pub const MAX_SUBFONT_GLYPHS: usize = 65_536;
-
-const COMPRESSED_MAGIC: &[u8] = b"compressed\n";
+/// Largest decoded mask image; checked before any pixel buffer is allocated.
+pub const MAX_SUBFONT_IMAGE_BYTES: usize = 16 << 20;
 
 /// Bits per pixel of a supported grey mask channel.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -115,7 +116,7 @@ pub struct SubfontFile {
     depth: MaskDepth,
     min_x: u32,
     stride: usize,
-    data: Vec<u8>,
+    pixels: Vec<u8>,
 }
 
 fn header_text(field: &[u8]) -> Option<&str> {
@@ -131,18 +132,16 @@ fn header_number(field: &[u8]) -> Option<i64> {
     text.parse().ok()
 }
 
-fn header_i32(data: &[u8], index: usize, name: &'static str) -> Result<i32, FontError> {
-    let field = &data[index * 12..index * 12 + 12];
-    header_number(field)
-        .and_then(|value| i32::try_from(value).ok())
-        .ok_or(FontError::BadHeaderField { field: name })
-}
-
-/// Bytes per row of a Plan 9 image with `min_x >= 0`, in Plan 9 `int` range.
-fn bytes_per_line(min_x: u32, max_x: u32, depth: u32) -> Option<u32> {
-    let end = max_x.checked_mul(depth)?.checked_add(7)? / 8;
-    let start = min_x.checked_mul(depth)? / 8;
-    end.checked_sub(start).filter(|&stride| stride <= i32::MAX as u32)
+fn font_error(err: ImageFileError) -> FontError {
+    match err {
+        ImageFileError::TruncatedHeader => FontError::TruncatedHeader,
+        ImageFileError::BadChannel(chan) => FontError::UnsupportedChannel(chan),
+        ImageFileError::BadField(field) => FontError::BadHeaderField { field },
+        ImageFileError::BadRect => FontError::BadImageRect,
+        ImageFileError::TooLarge => FontError::StrideOverflow,
+        ImageFileError::TruncatedPixels => FontError::TruncatedPixels,
+        ImageFileError::BadBlock { y, reason } => FontError::CorruptCompressed { y, reason },
+    }
 }
 
 impl SubfontFile {
@@ -152,33 +151,18 @@ impl SubfontFile {
         data: Vec<u8>,
         max_mask_bytes: usize,
     ) -> Result<Self, FontError> {
-        if data.starts_with(COMPRESSED_MAGIC) {
-            return Err(FontError::Compressed);
-        }
-        if data.len() < IMAGE_HEADER_LEN {
-            return Err(FontError::TruncatedHeader);
-        }
-        let chan = header_text(&data[..12]).unwrap_or("");
-        let depth = MaskDepth::from_chan(chan)
-            .ok_or_else(|| FontError::UnsupportedChannel(chan.to_string()))?;
-        let min_x = header_i32(&data, 1, "min.x")?;
-        let min_y = header_i32(&data, 2, "min.y")?;
-        let max_x = header_i32(&data, 3, "max.x")?;
-        let max_y = header_i32(&data, 4, "max.y")?;
-        if min_x < 0 || max_x < min_x || max_y < min_y {
+        let header = imagefile::read_header(&data).map_err(font_error)?;
+        let depth = MaskDepth::from_chan(&header.chan)
+            .ok_or_else(|| FontError::UnsupportedChannel(header.chan.clone()))?;
+        let r = header.rect;
+        if r.min.x < 0 {
             return Err(FontError::BadImageRect);
         }
-        let (min_x, max_x) = (min_x as u32, max_x as u32);
-        let rows = max_y.abs_diff(min_y);
-        let stride = bytes_per_line(min_x, max_x, depth.bits()).ok_or(FontError::StrideOverflow)?;
-        let pixel_len = stride
-            .checked_mul(rows)
-            .filter(|&len| len <= i32::MAX as u32)
-            .ok_or(FontError::StrideOverflow)? as usize;
-        let pixel_end = IMAGE_HEADER_LEN.checked_add(pixel_len).ok_or(FontError::StrideOverflow)?;
-        if data.len() < pixel_end {
-            return Err(FontError::TruncatedPixels);
-        }
+        let (min_x, max_x) = (r.min.x as u32, r.max.x as u32);
+        let rows = r.max.y.abs_diff(r.min.y);
+        let (pixels, pixel_end) =
+            header.read_pixels(&data, MAX_SUBFONT_IMAGE_BYTES).map_err(font_error)?;
+        let stride = header.bytes_per_line;
         let header_end = pixel_end + SUBFONT_HEADER_LEN;
         if data.len() < header_end {
             return Err(FontError::TruncatedSubfontHeader);
@@ -269,7 +253,7 @@ impl SubfontFile {
             chars,
             glyphs,
         };
-        Ok(Self { subfont, depth, min_x, stride: stride as usize, data })
+        Ok(Self { subfont, depth, min_x, stride, pixels })
     }
 
     /// The decoded metrics table.
@@ -318,10 +302,10 @@ impl SubfontFile {
         let width = metrics.width as usize;
         let mut coverage = Vec::with_capacity(width * metrics.height() as usize);
         for row in usize::from(fc.top)..usize::from(fc.bottom) {
-            let line = IMAGE_HEADER_LEN + row * self.stride;
+            let line = row * self.stride;
             for x in x0..x0 + width {
                 let bit = x * depth - row_base;
-                let byte = self.data[line + bit / 8];
+                let byte = self.pixels[line + bit / 8];
                 let sample = (byte >> (8 - depth - bit % 8)) & sample_mask;
                 coverage.push(self.depth.coverage(sample));
             }
