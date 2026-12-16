@@ -222,6 +222,7 @@ impl EnrollmentSigner {
             subca_cert,
             subca_ed25519_pub,
             edge_cert: self.edge_cert,
+            wrapped_psk: None,
         })
     }
 

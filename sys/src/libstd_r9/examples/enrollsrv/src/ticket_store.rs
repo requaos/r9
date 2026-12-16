@@ -73,6 +73,16 @@ impl TicketStore {
         req: &ClaimRequest,
         now_unix: u64,
     ) -> Result<StagedTicket, &'static str> {
+        self.redeem_with_psk_pad(req, now_unix).map(|(ticket, _)| ticket)
+    }
+
+    /// [`Self::redeem_ticket_once`], also answering the pad that wraps the
+    /// domain PSK for this claim (`r9term_proto::qr_enroll::psk_wrap_pad`).
+    pub fn redeem_with_psk_pad(
+        &self,
+        req: &ClaimRequest,
+        now_unix: u64,
+    ) -> Result<(StagedTicket, [u8; 32]), &'static str> {
         let id_hex = hex_encode(&req.ticket_id);
         let src_path = self.invites_dir.join(format!("{id_hex}.ticket"));
         let lock_path = self.invites_dir.join(format!("{id_hex}.claiming"));
@@ -95,7 +105,7 @@ impl TicketStore {
         lock_path: &Path,
         req: &ClaimRequest,
         now_unix: u64,
-    ) -> Result<StagedTicket, &'static str> {
+    ) -> Result<(StagedTicket, [u8; 32]), &'static str> {
         let mut content =
             fs::read_to_string(lock_path).map_err(|_| "failed reading locked ticket")?;
 
@@ -166,14 +176,16 @@ impl TicketStore {
                 return Err("claim MAC verification failed");
             }
 
-            Ok(StagedTicket {
+            let pad = r9term_proto::qr_enroll::psk_wrap_pad(&raw_token, &req.static_x25519_pub);
+            let ticket = StagedTicket {
                 domain: domain.ok_or("missing domain")?,
                 user: user.ok_or("missing user")?,
                 principal_uid: uid.ok_or("missing uid")?,
                 groups_mask: groups.ok_or("missing groups")?,
                 expires_unix: exp,
                 role: role.ok_or("corrupt ticket: unknown role")?,
-            })
+            };
+            Ok((ticket, pad))
         })();
 
         raw_token.fill(0);

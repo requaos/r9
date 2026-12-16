@@ -43,7 +43,7 @@ fn usage() {
                     --mode ticket [--ttl <secs>] --enroll-url <url>
                     [--invites-dir <dir>] [--qr-utf8] [--qr-draw] [--dark-bg] [--uri-only]
                     --mode offline --ca-priv <path> --peer-pub <64hex|path>
-                    --serial <u32> [--from <u16>] [--expires <u16>]
+                    --serial <u32> [--from <u16>] [--expires <u16>] [--psk <64hex|path>]
                     [--qr-utf8] [--qr-draw] [--dark-bg] [--uri-only]
   domctl users      add  dom=<name> [file=<users>] name=<name> (uid=<u32> | bit=<0..63>)
                          [leader=<name>] [members=a,b,...]
@@ -404,6 +404,7 @@ fn cmd_invite(raw_args: &[String]) -> Result<(), String> {
                 user_cert,
                 edge_cert,
                 edge_dial,
+                domain_psk: arg(&args, "psk").map(read_seed_or_hex).transpose()?,
             };
             invite::build_offline_bundle_invite(&params)?
         }

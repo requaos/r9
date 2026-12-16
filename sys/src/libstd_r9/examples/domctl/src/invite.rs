@@ -88,6 +88,8 @@ pub struct OfflineBundleParams<'a> {
     pub edge_cert: MeshCert,
     /// The gateway's dial string.
     pub edge_dial: &'a str,
+    /// The domain PSK, appended so `auth/enroll` can seal it in the vault.
+    pub domain_psk: Option<[u8; 32]>,
 }
 
 /// Stage the one-time ticket and build the Mode A URI.
@@ -214,6 +216,9 @@ pub fn build_offline_bundle_invite(
     raw.extend_from_slice(&params.user_cert.to_bytes());
     raw.extend_from_slice(&params.edge_cert.to_bytes());
     push_lp_str(&mut raw, params.edge_dial);
+    if let Some(psk) = &params.domain_psk {
+        raw.extend_from_slice(psk);
+    }
 
     let sas_digits = compute_six_digit_sas(&raw);
     let qr_uri = format!("{}{}", R9_QR_URI_PREFIX, encode_base64url_nopad(&raw));
@@ -453,6 +458,7 @@ mod tests {
             user_cert: user,
             edge_cert: edge,
             edge_dial: "tcp!10.9.0.1!564",
+            domain_psk: None,
         };
         let summary = build_offline_bundle_invite(&params).expect("offline invite");
         assert_eq!(summary.ttl_secs, None);
@@ -534,6 +540,7 @@ mod tests {
             user_cert: auth_user,
             edge_cert: edge,
             edge_dial: "tcp!10.9.0.1!564",
+            domain_psk: None,
         };
         assert!(build_offline_bundle_invite(&offline).is_err(), "AUTHORITY user_cert refused");
     }
