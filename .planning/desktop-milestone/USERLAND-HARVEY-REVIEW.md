@@ -7,7 +7,7 @@ Programs: 230 unique; 158 with a Harvey counterpart (TODO), 72 r9-only (N/A). St
 
 | Crate (ELF) | Program | Aliases | Harvey counterpart | Status |
 |---|---|---|---|---|
-| acme | acme |  | sys/src/cmd/acme | ISSUE(9P over stdio; fix in progress) |
+| acme | acme |  | sys/src/cmd/acme | ISSUE: stdio 9P FIXED (pipe+mount, rio client); remaining: view draws placeholder quads not text, event-file handoff of external commands differs from Harvey |
 | alloctest | alloctest |  | — (r9-only) | N/A |
 | archivetools | tar | htar | sys/src/cmd/tar.c | TODO |
 | auxtools | aescbc | haescbc | sys/src/cmd/auth/secstore/aescbc.c | TODO |

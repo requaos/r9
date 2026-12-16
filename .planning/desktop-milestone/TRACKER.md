@@ -90,3 +90,7 @@ Pre-existing (not milestone): kernel wstat missing (K3), fork offset sharing (K4
 - `b` alloc: r9-draw/r9term/test packets used a padded layout (chan@14, 12-byte clip) vs Plan 9/Harvey canonical (chan@10, 16-byte clip). Userspace fix in progress (no approval needed; kernel already accepts canonical).
 - PROPOSED (needs owner approval, port/src): drop the padded/49-byte `b` forms and layout guessing from port/src/devdraw.rs parse_alloc/packet_len once userspace is canonical.
 - PROPOSED (needs owner approval, wire break): `d` is 37-byte one-point in r9 vs 45-byte two-point in Plan 9; r9 repurposes `D` (Plan 9 debug toggle) as the 45-byte draw. Candidate for the H1 Harvey-conformance follow-up.
+
+## acme (owner direction 2026-12-16)
+- Merged: acme is a rio client serving /mnt/acme on an internal pipe; commands run in an RFNAMEG namespace with /mnt/acme mounted, bound over /mnt/wsys and before /dev (Harvey fsys.c model). No stdio 9P. Not yet seen live.
+- Open: acme view renders placeholder quads, not text (pre-existing GPUI view gap); external commands are not handed to an open event-file client as Harvey does. Evidence harness must stop typing rc commands into the autolaunched acme window.
