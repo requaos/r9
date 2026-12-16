@@ -5,9 +5,14 @@
 # over the serial console and injects input over QMP. It records what it sees
 # and never declares a gate pass. Not part of any default gate.
 #
-# Generations are rio-side only: r9ev copies host-encoded desktop.cfg cases
-# (evidence/cfgenc) into /cfg/r9/generations and writes `current` from rc,
-# because guest r9-rebuild is blocked by the kernel's missing wstat.
+# Generations come from the real guest r9-rebuild (install at provision, then
+# build, switch, switch --apply and rollback). Only the rio-side fallback cases
+# (corrupt config, missing wallpaper or font) copy a host-encoded desktop.cfg
+# (evidence/cfgenc) into a generation and write `current` from rc.
+#
+# Guest commands are typed into rio's startup rc window, focused by a click on
+# its strip beside acme's window (the classic plan autolaunches acme, which reads
+# its own keyboard); acme's window is screenshotted, never typed into.
 #
 # Env contract (everything boot-r9-desktop.sh accepts still applies):
 #   R9_KERNEL_PKG          kernel-virt-desktop-release store path (default:
@@ -123,7 +128,7 @@ python3 -I "$R9_ROOT/xtask/fixtures/desktop/evidence/gen.py" --check \
 CFGENC="$R9_ROOT/xtask/fixtures/desktop/evidence/cfgenc/Cargo.toml"
 cargo run -q --manifest-path "$CFGENC" -- --check \
 	|| err "evidence desktop.cfg cases are stale; run cargo run --manifest-path $CFGENC and commit"
-LABEL="rio-side, pointer written by rc (r9-rebuild blocked by kernel wstat)"
+LABEL="rio-side case, pointer written by rc"
 
 # --- per-boot plumbing ---------------------------------------------------
 
@@ -213,6 +218,15 @@ wait_serial() {
 	done
 }
 
+# Differing pixels inside (x0,y0)-(x1,y1) between two shots.
+region_same_in() {
+	local a b
+	a=$(shot_file "$1")
+	b=$(shot_file "$2")
+	[ -n "$a" ] && [ -n "$b" ] || { echo missing; return; }
+	python3 -I "$HELPER" diff-in "$a" "$b" "$3" "$4" "$5" "$6" 2>/dev/null || echo error
+}
+
 # Extract one framed guest reply into guest/<tag>-<cmd>.txt; echo its status.
 extract() {
 	local tag=$1 file=$2
@@ -223,7 +237,7 @@ extract() {
 	sed -n "s/^R9EV-END $tag status=//p" "$file" | tail -1
 }
 
-# ev <cmd> [args]: type `r9ev <tag> <cmd> args` into the focused window.
+# ev <cmd> [args]: type `r9ev <tag> <cmd> args` into the focused window (the shell).
 ev() {
 	SEQ=$((SEQ + 1))
 	local tag
@@ -249,7 +263,7 @@ ev() {
 	echo "$tag $* status=$LAST_STATUS" >>"$RUN/commands.txt"
 }
 
-# Start a command that never ends (reader, clock): wait only for its BEGIN frame.
+# Start a command that never ends (the mouse reader): wait only for its BEGIN frame.
 ev_bg() {
 	SEQ=$((SEQ + 1))
 	local tag
@@ -308,15 +322,48 @@ shot_hash() { awk -v n="$1" '$1 ~ "^[0-9]+-" n "$" { h = $2 } END { print h }' "
 
 input() { qmp input "$XRES" "$YRES" "$@"; }
 
+# rb <args>: the real guest r9-rebuild (r9ev rebuild); rb_out is its result lines.
+rb() { ev rebuild "$@"; }
+rb_out() {
+	grep -a -E '^(OK |Staged |Installed |Rolled back |APPLIED |STATUS |desktop: |r9-rebuild|current=)' "$LAST_FILE" \
+		| tr '\n' ';' | sed 's/;$//'
+}
+rb_gen() { sed -n 's/^OK gen=\(gen-[0-9]*\).*/\1/p' "$LAST_FILE" | head -1; }
+rb_current() { sed -n 's/^current=//p' "$LAST_FILE" | tail -1; }
+
+# activate <gen>: r9-rebuild rollback --to <gen>; rc writes `current` only if that fails.
+activate() {
+	rb rollback --to "$1"
+	if [ "$LAST_STATUS" = ok ]; then
+		meta "activate_$1" "r9-rebuild: $(rb_out)"
+	else
+		meta "activate_$1" "r9-rebuild failed ($(rb_out)); rc pointer fallback"
+		ev point "$1"
+	fi
+}
+
 # rio and rc PIDs from a framed `ps` reply.
 pids_of() {
 	awk -F'[ =]+' '$1 == "self" { self = $2 } $NF ~ /^(rio|rc)$/ && $2 != self { print $NF, $2 }' "$1" | sort
+}
+
+# Every process but this r9ev and the ps it ran, as `name pid`.
+procs_of() {
+	awk -F'[ =]+' '$1 == "self" { self = $2 } NF >= 7 && $2 ~ /^[0-9]+$/ && $2 != self && $NF != "coreutils" { print $NF, $2 }' "$1" | sort
 }
 
 record_pids() {
 	ev ps
 	cp "$LAST_FILE" "$RUN/pids-$1.ps"
 	pids_of "$LAST_FILE" >"$RUN/pids-$1.txt"
+	procs_of "$LAST_FILE" >"$RUN/procs-$1.txt"
+}
+
+# Processes that appeared (+) or went (-) between two record_pids points.
+procs_delta() {
+	local d
+	d=$(comm -3 "$RUN/procs-$1.txt" "$RUN/procs-$2.txt" | sed 's/^\t/+/; s/^\([^+]\)/-\1/' | tr '\n' ' ')
+	echo "${d:-none}"
 }
 
 compare_pids() {
@@ -472,37 +519,59 @@ boot() {
 	extract boot "$RUN/guest/boot-provision.txt" >/dev/null
 	meta provision_status "$(sed -n 's/^R9EV-END boot status=//p' "$RUN/guest/boot-provision.txt")"
 	sleep 6
-	# rio's first window is the startup shell; the classic launch plan then
-	# autolaunches `acme` in a second rc window (default_new_rect, count 1) that
-	# takes focus, so typed commands land there: (64,64)+(3/5 W, 3/5 H).
-	SX0=64
-	SY0=64
-	SX1=$((SX0 + XRES * 3 / 5))
-	SY1=$((SY0 + YRES * 3 / 5))
-	meta shell_window "$SX0 $SY0 $SX1 $SY1 (focused autolaunch rc)"
+	# The classic plan autolaunches acme in a second window (default_new_rect,
+	# count 1) that takes focus: (64,64)+(3/5 W, 3/5 H). rio's startup rc window
+	# (initial_window_rect: 2/3 W x 3/5 H at a quarter margin) lies behind it with
+	# a strip visible to acme's right; one click there focuses and raises it.
+	AX0=64
+	AY0=64
+	AX1=$((AX0 + XRES * 3 / 5))
+	AY1=$((AY0 + YRES * 3 / 5))
+	local iw=$((XRES * 2 / 3)) ih=$((YRES * 3 / 5))
+	SX0=$(((XRES - iw) / 4))
+	SY0=$(((YRES - ih) / 4))
+	SX1=$((SX0 + iw))
+	SY1=$((SY0 + ih))
+	meta acme_window "$AX0 $AY0 $AX1 $AY1 (autolaunch acme; screenshotted, never typed into)"
+	meta shell_window "$SX0 $SY0 $SX1 $SY1 (rio startup rc, focused by click)"
+	shot acme-autolaunch
+	input "mv:$(((AX1 + SX1) / 2)),$(((SY0 + SY1) / 2))" sl:100 bd:left sl:80 bu:left sl:800
 	shot classic
 	px_meta classic 8 $((YRES - 8))
-	meta generation_source "$LABEL"
+	meta generation_source "guest r9-rebuild (rio-side fallback cases: $LABEL)"
 
 	ev probe
 	cp "$LAST_FILE" "$RUN/probe.txt"
 	meta extended_input "$(sed -n 's/^extended_input=\([a-z]*\).*/\1/p' "$LAST_FILE" | head -1)"
 	meta named_damage "$(grep '^damage=' "$LAST_FILE" | tr '\n' ' ')"
 	meta gpu_device "$(grep -q 'gpu_device=unlistable' "$LAST_FILE" && echo 'unlistable(ls #G refused)' || echo listed-see-probe.txt)"
-	ev rebuildprobe
-	meta guest_r9_rebuild "$LAST_STATUS: $(grep -m1 'r9-rebuild:' "$LAST_FILE" || echo no-diagnostic)"
+	meta provision "$(grep -a -E '^(provision=|Installed |r9-rebuild)' "$RUN/guest/boot-provision.txt" | tr '\n' ';')"
+	ev mvcheck
+	cp "$LAST_FILE" "$RUN/mvcheck.txt"
+	meta mvcheck "$(tr -d '\r' <"$LAST_FILE" | grep -a -E '^(mv_|c=|b=|/cfg/r9/mvcheck/)' | tr '\n' ';')"
+	ev offset
+	cp "$LAST_FILE" "$RUN/offset.txt"
+	meta offset_cat "$(tr -d '\r' <"$LAST_FILE" | awk '/^--- cat/ { on = 1; next } /^--- end/ { on = 0 } on && !/^(fault|devmnt|exec|process)[: ]/ { print }' | tr '\n' ' ')"
 	record_pids before
 
-	# Staging alone (no pointer write) must not change pixels: the `build` analogue.
-	ev stage example gen-0002
-	meta stage_example_only "$LAST_STATUS"
+	# build: a new generation is staged; current and pixels stay.
+	ev useconfig example
+	rb build --config /cfg/r9/configuration.nix --arch aarch64
+	cp "$LAST_FILE" "$RUN/rebuild-build.txt"
+	meta rebuild_build "$LAST_STATUS: $(rb_out)"
+	meta current_after_build "$(rb_current)"
 	sleep "$FOLLOW_WAIT"
-	shot staged-not-current
-	meta staged_vs_classic_pixels_differing_outside_shell_text "$(region_diff classic staged-not-current)"
-	record_pids after-stage
+	shot built-not-current
+	meta built_vs_classic_pixels_differing_outside_shell_text "$(region_diff classic built-not-current)"
+	record_pids after-build
+	compare_pids before after-build
 
-	ev point gen-0002
-	meta point_example "$LAST_STATUS ($LABEL)"
+	# switch: current moves; the logged-in rio follows with the same PIDs.
+	rb switch --config /cfg/r9/configuration.nix --arch aarch64
+	cp "$LAST_FILE" "$RUN/rebuild-switch.txt"
+	meta rebuild_switch "$LAST_STATUS: $(rb_out)"
+	EXAMPLE_GEN=$(rb_gen)
+	meta current_after_switch "$(rb_current)"
 	sleep "$FOLLOW_WAIT"
 	shot example
 	px_meta example 8 $((YRES - 8))
@@ -510,32 +579,56 @@ boot() {
 	record_pids after-switch
 	compare_pids before after-switch
 
-	ev point gen-0001
-	meta rollback_point "$LAST_STATUS ($LABEL)"
+	# switch --apply on a desktop-payload-only change: rio is never stopped or
+	# spawned and no other unit restarts.
+	ev useconfig example-apply
+	rb switch --apply --config /cfg/r9/configuration.nix --arch aarch64
+	cp "$LAST_FILE" "$RUN/rebuild-switch-apply.txt"
+	meta rebuild_switch_apply "$LAST_STATUS: $(rb_out)"
+	meta current_after_apply "$(rb_current)"
+	sleep "$FOLLOW_WAIT"
+	shot example-apply
+	meta apply_vs_example_pixels_differing_outside_shell_text "$(region_diff example example-apply)"
+	record_pids after-apply
+	compare_pids before after-apply
+	meta processes_delta_switch_to_apply "$(procs_delta after-switch after-apply)"
+
+	# rollback: back to the installed classic generation.
+	rb rollback --to gen-0001
+	cp "$LAST_FILE" "$RUN/rebuild-rollback.txt"
+	meta rebuild_rollback "$LAST_STATUS: $(rb_out)"
+	meta current_after_rollback "$(rb_current)"
 	sleep "$FOLLOW_WAIT"
 	shot rollback-classic
 	meta rollback_vs_classic_pixels_differing_outside_shell_text "$(region_diff classic rollback-classic)"
 	record_pids after-rollback
 	compare_pids before after-rollback
-
-	ev point gen-0002
-	sleep "$FOLLOW_WAIT"
-	shot example-again
-	meta example_again_vs_example_pixels_differing_outside_shell_text "$(region_diff example example-again)"
+	rb generations
+	cp "$LAST_FILE" "$RUN/rebuild-generations.txt"
 
 	if [ "$full" = 1 ]; then
+		activate "${EXAMPLE_GEN:-gen-0003}"
+		sleep "$FOLLOW_WAIT"
 		full_script
-	fi
 
-	record_pids before-final-rollback
-	ev point gen-0001
-	meta final_rollback "$LAST_STATUS ($LABEL)"
-	sleep "$FOLLOW_WAIT"
-	shot final-rollback-classic
-	px_meta final-rollback-classic 8 $((YRES - 8))
-	record_pids after-final-rollback
-	compare_pids before-final-rollback after-final-rollback
+		record_pids before-final-rollback
+		activate gen-0001
+		sleep "$FOLLOW_WAIT"
+		shot final-rollback-classic
+		px_meta final-rollback-classic 8 $((YRES - 8))
+		record_pids after-final-rollback
+		compare_pids before-final-rollback after-final-rollback
+	fi
 	ev gens
+	local retried
+	retried=$(grep -c 'NO-BEGIN-RETRIED' "$RUN/commands.txt" || true)
+	meta commands_needing_retype "$retried of $SEQ"
+
+	# acme last: raise it by its uncovered left strip and compare its window with
+	# the first shot; nothing was typed after this point.
+	input "mv:$((AX0 + 8)),$(((AY0 + AY1) / 2))" sl:100 bd:left sl:80 bu:left sl:1500
+	shot acme-final
+	meta acme_final_vs_autolaunch_pixels_differing_inside_acme "$(region_same_in acme-autolaunch acme-final $((AX0 + 6)) $((AY0 + 6)) $((AX1 - 6)) $((AY1 - 6)))"
 
 	meta finished_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 	local timeouts
@@ -553,13 +646,9 @@ boot() {
 # overlap, last-good and asset/font fallbacks, menu Reload.
 full_script() {
 	local w=$XRES h=$YRES
-	local sw=$((SX1 - SX0)) sh=$((SY1 - SY0))
-	# rio's startup window, behind the focused shell: 2/3 W x 3/5 H at a quarter margin.
-	local iw=$((w * 2 / 3)) ih=$((h * 3 / 5))
-	local ix=$(((w - iw) / 4)) iy=$(((h - ih) / 4))
+	local sw=$((SX1 - SX0))
 	local rx0=$((w * 70 / 100)) ry0=$((h * 55 / 100)) rx1=$((w - 20)) ry1=$((h - 20))
 	local cx=$(((rx0 + rx1) / 2)) cy=$(((ry0 + ry1) / 2))
-	meta startup_window "$ix $iy $((ix + iw)) $((iy + ih))"
 	meta reader_window "$rx0 $ry0 $rx1 $ry1"
 
 	# Child /dev/mouse reader in its own (third) window (r9ev reader runs mousetrace).
@@ -598,14 +687,9 @@ full_script() {
 	python3 -I "$HELPER" decode-mouse "$RUN/mouse-reader.txt" "$RUN/traces.json" "$RUN/mouse-traces.txt" \
 		|| echo "decode failed" >"$RUN/mouse-traces.txt"
 
-	# A continuously updating client in the startup window (its visible right strip
-	# focuses and raises it), then move and resize the shell across it.
-	input "mv:$((SX1 + (ix + iw - SX1) / 2)),$((iy + 100))" sl:100 bd:left sl:80 bu:left sl:600
-	ev_bg clock
-	sleep 3
+	# acme is the named GUI client beneath the shell: move and resize the shell
+	# across its window (a fourth window for a clock hits the known fd-pair limit).
 	shot named-client
-	input "mv:$((SX0 + 300)),$((SY0 + 6))" sl:100 bd:left sl:80 bu:left sl:600
-	shot shell-raised
 	local mx=$((SX0 + sw / 2)) step
 	input "mv:$mx,$((SY0 + 1))" sl:100 bd:left sl:150
 	for step in 1 2 3; do
@@ -621,7 +705,7 @@ full_script() {
 	shot resized-over-named
 	sleep 2
 	shot named-client-later
-	meta named_client_2s_later "$(same_pixels resized-over-named named-client-later) (differ = clock repainting)"
+	meta named_client_2s_later "$(same_pixels resized-over-named named-client-later) (acme is idle: identical expected)"
 	SX0=$((SX0 + 180)); SY0=$((SY0 + 30)); SX1=$((bx - 120)); SY1=$((by - 90))
 	meta shell_window_after_move_resize "$SX0 $SY0 $SX1 $SY1"
 	input "mv:$((SX0 + 60)),$((SY0 + 60))" sl:100 bd:left sl:80 bu:left sl:500
@@ -629,13 +713,13 @@ full_script() {
 	# A corrupt pointed generation: rio keeps the example and reports once.
 	local before
 	before=$(grep -a -c 'keeping last good' "$SERIAL_LOG" || true)
-	switch_to corrupt gen-0003 corrupt-current
+	switch_to corrupt gen-0011 corrupt-current
 	meta corrupt_diagnostics "$(( $(grep -a -c 'keeping last good' "$SERIAL_LOG" || true) - before ))"
 	grep -a 'keeping last good' "$SERIAL_LOG" | tr -d '\r' >"$RUN/corrupt-diagnostics.txt" || true
 	record_pids after-corrupt
 
 	# Missing wallpaper: solid #553344 fallback; then the asset appears and menu Reload retries it.
-	switch_to missing-wall gen-0004 missing-wallpaper-solid
+	switch_to missing-wall gen-0012 missing-wallpaper-solid
 	ev putasset
 	meta putasset "$LAST_STATUS"
 	sleep "$FOLLOW_WAIT"
@@ -646,8 +730,8 @@ full_script() {
 	px_meta after-menu-reload 8 $((YRES - 8))
 	meta reload_pixels_vs_before "$(same_pixels asset-present-before-reload after-menu-reload)"
 
-	switch_to plan9font gen-0005 plan9-font-tga-tile
-	switch_to missing-font gen-0006 missing-font-builtin
+	switch_to plan9font gen-0013 plan9-font-tga-tile
+	switch_to missing-font gen-0014 missing-font-builtin
 	ev probe
 	cp "$LAST_FILE" "$RUN/probe-late.txt"
 }
