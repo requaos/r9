@@ -1,8 +1,8 @@
 diff --git a/aarch64/src/main.rs b/aarch64/src/main.rs
-index b1534bb6..d177cfb8 100644
+index a614da09..a6c081d5 100644
 --- a/aarch64/src/main.rs
 +++ b/aarch64/src/main.rs
-@@ -975,6 +975,8 @@ pub(crate) fn exec_prologue_with_bootargs(
+@@ -980,6 +980,8 @@ pub(crate) fn exec_prologue_with_bootargs(
          set_pri: proc::proc_set_pri,
          set_private: proc::proc_set_private,
          waitstop: proc::proc_wait_stop,
@@ -12,7 +12,7 @@ index b1534bb6..d177cfb8 100644
      port::devcons::set_pid_hook(proc::current_pid);
      // Register dirty tracking, freeze/thaw and snapshot hooks for `#p`.
 diff --git a/aarch64/src/proc.rs b/aarch64/src/proc.rs
-index 8f20d2c0..a432c3d4 100644
+index 6491d480..e25b7aba 100644
 --- a/aarch64/src/proc.rs
 +++ b/aarch64/src/proc.rs
 @@ -1476,6 +1476,9 @@ pub struct Proc {
@@ -106,7 +106,7 @@ index 8f20d2c0..a432c3d4 100644
  /// Record `pri N` on the addressed process. Missing and moribund targets are
  /// rejected.
  pub fn proc_set_pri(pid: u64, pri: u32) -> Result<()> {
-@@ -4852,13 +4899,19 @@ fn rfork_copy(
+@@ -4882,13 +4929,19 @@ fn rfork_copy(
      // RFCNAMEG = fresh EMPTY group (the newns wipe); NEITHER = share the
      // parent's handle (Arc clone).
      child.pgrp = if flag & port::rfork::RFCNAMEG != 0 {
@@ -247,10 +247,10 @@ index 6f3a3a4b..18f32a33 100644
      if proc.notified {
          return;
 diff --git a/port/src/devproc.rs b/port/src/devproc.rs
-index 7c53a37a..860ef728 100644
+index 67dbb0cb..ffe8cbfe 100644
 --- a/port/src/devproc.rs
 +++ b/port/src/devproc.rs
-@@ -29,7 +29,10 @@
+@@ -34,7 +34,10 @@
  //!     (the %q quoting is a no-measured-caller era limit).  A pid that
  //!     never exec'd reads EMPTY (ps prints just the name — ps.c:135's
  //!     Noargs arm), never garbage.
@@ -262,38 +262,49 @@ index 7c53a37a..860ef728 100644
  //!
  //! The proc-table bookkeeping lives in the arch crate, so the data
  //! crosses via injected hooks — the same dependency inversion as the
-@@ -44,7 +47,7 @@
+@@ -47,11 +50,11 @@
+ //! them without allocating a complete line.
+ //!
  //! Qid encoding: the
- //! root is path 0; a pid's directory is `pid*8`; its files are
- //! `pid*8 + slot` with note = 1, status = 2, args = 3, ctl = 4,
--//! dirty = 5, snap = 6.  Pids
-+//! dirty = 5, snap = 6, ns = 7.  Pids
- //! start at 1 and slots are < 8, so the kinds never collide (path/8 is
- //! the pid, path%8 the kind).  qid.vers carries the pid, as the donor's
+-//! root is path 0; a pid's directory is `pid*8`; its files are
+-//! `pid*8 + slot` with note = 1, status = 2, args = 3, ctl = 4,
+-//! dirty = 5, snap = 6, notepg = 7.  Pids
+-//! start at 1 and slots are < 8, so the kinds never collide (path/8 is
+-//! the pid, path%8 the kind).  qid.vers carries the pid, as the donor's
++//! root is path 0; a pid's directory is `pid*16`; its files are
++//! `pid*16 + slot` with note = 1, status = 2, args = 3, ctl = 4,
++//! dirty = 5, snap = 6, notepg = 7, ns = 8.  Pids
++//! start at 1 and slots are < 16, so the kinds never collide (path/16 is
++//! the pid, path%16 the kind).  qid.vers carries the pid, as the donor's
  //! PID(q) does; the path encoding stays an internal choice.
-@@ -68,6 +71,7 @@ const SLOT_ARGS: u64 = 3;
- const SLOT_CTL: u64 = 4;
+ 
+ #![forbid(unsafe_code)]
+@@ -74,6 +77,9 @@ const SLOT_CTL: u64 = 4;
  const SLOT_DIRTY: u64 = 5;
  const SLOT_SNAP: u64 = 6;
-+const SLOT_NS: u64 = 7;
+ const SLOT_NOTEPG: u64 = 7;
++const SLOT_NS: u64 = 8;
++/// Slots per pid: the qid path is `pid * SLOTS + slot`.
++const SLOTS: u64 = 16;
  
  /// The stat(5) wire's name for the root (the donor's procgen DEVDOTDOT
  /// name, "#p").
-@@ -93,11 +97,12 @@ fn is_eve() -> bool {
+@@ -99,12 +105,13 @@ fn is_eve() -> bool {
  /// donor's default `p->procmode` (0640, proc.c); status is 0444.  args is
  /// read-only (0444) because there is no setargs operation. dirty/snap are binary
  /// files and are listed only when `ProcMigHooks` is registered.
--const PID_FILES: [(&[u8], u64, u32); 6] = [
-+const PID_FILES: [(&[u8], u64, u32); 7] = [
+-const PID_FILES: [(&[u8], u64, u32); 7] = [
++const PID_FILES: [(&[u8], u64, u32); 8] = [
      (b"args", SLOT_ARGS, 0o444),
      (b"ctl", SLOT_CTL, 0o640),
      (b"dirty", SLOT_DIRTY, 0o400),
      (b"note", SLOT_NOTE, 0o640),
+     (b"notepg", SLOT_NOTEPG, 0o640),
 +    (b"ns", SLOT_NS, 0o444),
      (b"snap", SLOT_SNAP, 0o600),
      (b"status", SLOT_STATUS, 0o444),
  ];
-@@ -135,6 +140,8 @@ pub fn set_post_hook(hook: PostHook) {
+@@ -179,6 +186,8 @@ fn nonone(hooks: &NoteGroupHooks, pid: u64) -> Result<()> {
  /// clones nothing.
  pub struct ProcInfo<'a> {
      pub name: &'a [u8],
@@ -302,7 +313,7 @@ index 7c53a37a..860ef728 100644
      pub state: &'static str,
      pub args: &'a [u8],
      pub pri: u32,
-@@ -145,6 +152,10 @@ pub struct ProcInfo<'a> {
+@@ -189,6 +198,10 @@ pub struct ProcInfo<'a> {
  /// `ProcInfo` of any lifetime, since the arch side chooses it.
  pub type ProcInfoHook = for<'a> fn(u64, &'a mut (dyn for<'i> FnMut(ProcInfo<'i>) + 'a)) -> bool;
  
@@ -313,7 +324,7 @@ index 7c53a37a..860ef728 100644
  /// The arch-side proc-table hooks (the note-post hook's
  /// siblings): `list` returns the LIVE (non-Moribund) pids (the root
  /// listing's content); `info` lends a pid's status/args data and
-@@ -163,6 +174,11 @@ pub struct ProcHooks {
+@@ -207,6 +220,11 @@ pub struct ProcHooks {
      /// call returns when that process has exited, and answers an error to
      /// a second waiter. It blocks in the writing process's syscall.
      pub waitstop: fn(u64) -> Result<()>,
@@ -325,16 +336,80 @@ index 7c53a37a..860ef728 100644
  }
  
  /// The arch-side proc hooks.  Same one-time-publish idiom as POST_HOOK.
-@@ -288,7 +304,7 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
+@@ -238,14 +256,14 @@ fn with_info(pid: u64, lend: &mut dyn FnMut(ProcInfo<'_>)) -> Result<()> {
+ }
+ 
+ /// The Qid path encoding (the module header's scheme): the root is 0; a
+-/// pid's directory is `pid*8`; a pid's file is `pid*8 + slot`.  The
++/// pid's directory is `pid*16`; a pid's file is `pid*16 + slot`.  The
+ /// donor stamps qid.vers with the pid (`PID(q)`/`procgen`'s coherence
+ /// check), so a reused slot's chan is refused at the device.
+ fn dir_qid(pid: u64) -> Qid {
+-    Qid { path: pid * 8, vers: pid as u32, typ: QTDIR }
++    Qid { path: pid * SLOTS, vers: pid as u32, typ: QTDIR }
+ }
+ fn file_qid(pid: u64, slot: u64) -> Qid {
+-    Qid { path: pid * 8 + slot, vers: pid as u32, typ: QTFILE }
++    Qid { path: pid * SLOTS + slot, vers: pid as u32, typ: QTFILE }
+ }
+ 
+ /// `v` in decimal ASCII, written from the end of `buf` (a u64 is at most
+@@ -298,7 +316,7 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
+         if pid == 0 {
+             return Err("devproc: not a numeric process name");
+         }
+-        if pid > (u64::MAX - 7) / 8 {
++        if pid > (u64::MAX - (SLOTS - 1)) / SLOTS {
+             return Err("devproc: process name overflows");
+         }
+         let mut nc = Chan::new(DEV_PROC, dir_qid(pid), 0);
+@@ -311,7 +329,7 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
+         let Some((_, slot, _)) = PID_FILES.iter().find(|(n, _, _)| *n == name) else {
+             return Err("devproc: unknown per-process name");
+         };
+-        let pid = c.qid.path / 8;
++        let pid = c.qid.path / SLOTS;
+         let mut nc = Chan::new(DEV_PROC, file_qid(pid, *slot), 0);
+         nc.path = c.path.clone();
+         nc.path.push(b'/');
+@@ -333,9 +351,9 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
+             return Err("devproc: directories open OREAD only");
+         }
      } else {
-         let slot = c.qid.path % 8;
+-        let slot = c.qid.path % 8;
++        let slot = c.qid.path % SLOTS;
          let ok = match slot {
 -            SLOT_STATUS | SLOT_ARGS | SLOT_DIRTY | SLOT_SNAP => mode == OREAD,
 +            SLOT_STATUS | SLOT_ARGS | SLOT_DIRTY | SLOT_SNAP | SLOT_NS => mode == OREAD,
-             SLOT_NOTE | SLOT_CTL => mode == OWRITE,
+             SLOT_NOTE | SLOT_CTL | SLOT_NOTEPG => mode == OWRITE,
              _ => false,
          };
-@@ -413,7 +429,9 @@ impl PartSink for At<'_> {
+@@ -343,7 +361,7 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
+             return Err("devproc: bad per-process file mode");
+         }
+         if slot == SLOT_NOTEPG {
+-            let pid = c.qid.path / 8;
++            let pid = c.qid.path / SLOTS;
+             let hooks = note_group_hooks()?;
+             nonone(&hooks, pid)?;
+             noteid = (hooks.noteid)(pid)?;
+@@ -366,12 +384,12 @@ pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
+     }
+     if c.qid.typ == QTDIR {
+         // The per-pid directory's name is the pid (decimal).
+-        let pid = c.qid.path / 8;
++        let pid = c.qid.path / SLOTS;
+         let mut nbuf = [0u8; 20];
+         return write_stat_record(sb, dec_into(&mut nbuf, pid), c.qid, 0x8000_0000 | 0o555, 0);
+     }
+-    let pid = c.qid.path / 8;
+-    let slot = c.qid.path % 8;
++    let pid = c.qid.path / SLOTS;
++    let slot = c.qid.path % SLOTS;
+     let Some((name, _, mode)) = PID_FILES.iter().find(|(_, s, _)| *s == slot) else {
+         return Err("devproc: stat of unknown file");
+     };
+@@ -467,7 +485,9 @@ impl PartSink for At<'_> {
  fn status_parts(pid: u64, sink: &mut dyn PartSink) -> Result<()> {
      with_info(pid, &mut |info| {
          sink.part(info.name);
@@ -345,7 +420,7 @@ index 7c53a37a..860ef728 100644
          sink.part(info.state.as_bytes());
          sink.part(b" 0 0 0 0 0 0 0 ");
          let mut nbuf = [0u8; 20];
-@@ -472,6 +490,19 @@ impl Served {
+@@ -526,6 +546,19 @@ impl Served {
      }
  }
  
@@ -365,15 +440,55 @@ index 7c53a37a..860ef728 100644
  /// Serve `content` at `off` into `buf` (the pread convention; EOF = 0 at
  /// or past the end) — the dir listings and file contents share it.
  fn serve_at(content: &[u8], buf: &mut [u8], off: u64) -> u64 {
-@@ -541,6 +572,7 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+@@ -563,7 +596,7 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+     } else if c.qid.typ == QTDIR {
+         // The pid dir's file listing (args/ctl/dirty/note/snap/status;
+         // the migration pair appears only when the arch side backs it).
+-        let pid = c.qid.path / 8;
++        let pid = c.qid.path / SLOTS;
+         let mut listing = alloc::vec::Vec::new();
+         for (name, slot, mode) in PID_FILES {
+             if is_mig_slot(slot) && !proc_mig::is_supported() {
+@@ -580,21 +613,22 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+         }
+         serve_at(&listing, buf, off)
+     } else {
+-        match c.qid.path % 8 {
+-            SLOT_STATUS => Served::Status.read_at(c.qid.path / 8, buf, off)?,
+-            SLOT_ARGS => Served::Args.read_at(c.qid.path / 8, buf, off)?,
++        match c.qid.path % SLOTS {
++            SLOT_STATUS => Served::Status.read_at(c.qid.path / SLOTS, buf, off)?,
++            SLOT_ARGS => Served::Args.read_at(c.qid.path / SLOTS, buf, off)?,
+             SLOT_DIRTY => {
+                 let hooks = proc_mig::hooks().ok_or(proc_mig::MIG_NOT_SUPPORTED)?;
+-                let data = hooks.harvest_dirty_mm(c.qid.path / 8, true)?;
++                let data = hooks.harvest_dirty_mm(c.qid.path / SLOTS, true)?;
+                 let blob = proc_mig::encode_proc_dirty(&data)?;
+                 serve_at(&blob, buf, off)
+             }
+             SLOT_SNAP => {
+                 let hooks = proc_mig::hooks().ok_or(proc_mig::MIG_NOT_SUPPORTED)?;
+-                let data = hooks.capture_proc_snap(c.qid.path / 8)?;
++                let data = hooks.capture_proc_snap(c.qid.path / SLOTS)?;
                  let blob = proc_mig::encode_proc_snap(&data)?;
                  serve_at(&blob, buf, off)
              }
-+            SLOT_NS => serve_at(&ns_text(c.qid.path / 8)?, buf, off),
-             SLOT_NOTE => return Err("devproc: note files are write-only"),
++            SLOT_NS => serve_at(&ns_text(c.qid.path / SLOTS)?, buf, off),
+             SLOT_NOTE | SLOT_NOTEPG => return Err("devproc: note files are write-only"),
              SLOT_CTL => return Err("devproc: ctl files are write-only"),
              _ => return Err("devproc: read of unknown file"),
-@@ -620,6 +652,16 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
+@@ -629,8 +663,8 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
+     if c.mode != OWRITE {
+         return Err("devproc: per-process file not open for writing");
+     }
+-    let pid = c.qid.path / 8;
+-    match c.qid.path % 8 {
++    let pid = c.qid.path / SLOTS;
++    match c.qid.path % SLOTS {
+         SLOT_NOTE => {
+             // The donor's `if(n >= ERRMAX-1) error(Etoobig)`.
+             if buf.len() >= ERRMAX - 1 {
+@@ -687,6 +721,16 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
                      (hooks.set_private)(pid)?;
                      Ok(buf.len() as u64)
                  }
@@ -680,8 +795,65 @@ index 365fd352..80ed44d0 100644
      RFNOMNT = 1 << 14;
      /// Restrict access to legacy mounts; inherited across fork.
      RFNOLEGACY = 1 << 18;
+diff --git a/port/tests/audit_t2a_devproc.rs b/port/tests/audit_t2a_devproc.rs
+index 2eebb2fe..cbe27021 100644
+--- a/port/tests/audit_t2a_devproc.rs
++++ b/port/tests/audit_t2a_devproc.rs
+@@ -1,7 +1,7 @@
+ //! Audit T2A tests for `port::devproc`:
+-//! Reject `pid` values whose Qid path encoding (`pid * 8 + slot`, `slot <= 6`)
++//! Reject `pid` values whose Qid path encoding (`pid * 16 + slot`, `slot <= 8`)
+ //! would overflow `u64` (panicking in debug/overflow-checked builds or wrapping
+-//! to alias `#p` root (`0`) / PID 1 (`8`) in wrapping builds).
++//! to alias `#p` root (`0`) / PID 1 (`16`) in wrapping builds).
+ 
+ use port::devproc;
+ 
+@@ -9,28 +9,31 @@ use port::devproc;
+ fn devproc_walk_rejects_pid_qid_overflow() {
+     let root = devproc::attach();
+ 
+-    // 2^61 = 2305843009213693952 -> pid * 8 == 2^64 (overflows to 0, the root qid!)
++    // 2^60 = 1152921504606846976 -> pid * 16 == 2^64 (overflows to 0, the root qid!)
+     assert!(
+-        devproc::walk(&root, b"2305843009213693952").is_err(),
+-        "2^61 must be rejected instead of panicking or aliasing root qid 0"
++        devproc::walk(&root, b"1152921504606846976").is_err(),
++        "2^60 must be rejected instead of panicking or aliasing root qid 0"
+     );
+ 
+-    // 2^61 + 1 = 2305843009213693953 -> pid * 8 wraps to 8 (aliasing PID 1!)
++    // 2^60 + 1 -> pid * 16 wraps to 16 (aliasing PID 1!)
+     assert!(
+-        devproc::walk(&root, b"2305843009213693953").is_err(),
+-        "2^61 + 1 must be rejected instead of panicking or aliasing PID 1"
++        devproc::walk(&root, b"1152921504606846977").is_err(),
++        "2^60 + 1 must be rejected instead of panicking or aliasing PID 1"
+     );
+ 
++    // The old pid*8 maximum no longer fits.
++    assert!(devproc::walk(&root, b"2305843009213693951").is_err(), "2^61 - 1 must be rejected");
++
+     // u64::MAX = 18446744073709551615
+     assert!(
+         devproc::walk(&root, b"18446744073709551615").is_err(),
+         "u64::MAX must be rejected"
+     );
+ 
+-    // Largest safe pid: (u64::MAX - 7) / 8 = 2305843009213693951
+-    let max_ok = devproc::walk(&root, b"2305843009213693951")
++    // Largest safe pid: (u64::MAX - 15) / 16 = 1152921504606846975
++    let max_ok = devproc::walk(&root, b"1152921504606846975")
+         .expect("largest non-overflowing pid must walk syntactically");
+-    assert_eq!(max_ok.qid.path, 2305843009213693951u64 * 8);
+-    let snap = devproc::walk(&max_ok, b"snap").expect("walk snap under max safe pid");
+-    assert_eq!(snap.qid.path, 2305843009213693951u64 * 8 + 6);
++    assert_eq!(max_ok.qid.path, 1152921504606846975u64 * 16);
++    let ns = devproc::walk(&max_ok, b"ns").expect("walk ns under max safe pid");
++    assert_eq!(ns.qid.path, 1152921504606846975u64 * 16 + 8);
+ }
 diff --git a/port/tests/devproc_test.rs b/port/tests/devproc_test.rs
-index 18ff0b94..e76e9593 100644
+index dcbeee0c..1fa09905 100644
 --- a/port/tests/devproc_test.rs
 +++ b/port/tests/devproc_test.rs
 @@ -102,7 +102,36 @@ fn hook_info(pid: u64, lend: &mut dyn FnMut(ProcInfo<'_>)) -> bool {
@@ -731,12 +903,21 @@ index 18ff0b94..e76e9593 100644
      });
      devproc::set_post_hook(hook_post);
  
+@@ -217,7 +248,7 @@ fn devproc_root_status_args_ctl_and_note_surface() {
+     assert_eq!(names, ["1", "2", "3", "4"], "one entry per live pid, decimal-named");
+     for (name, path, mode) in &entries {
+         assert!(mode & 0x8000_0000 != 0, "a pid entry is a directory (DMDIR)");
+-        assert_eq!(*path, name.parse::<u64>().unwrap() * 8, "the dir qid encoding (pid*8)");
++        assert_eq!(*path, name.parse::<u64>().unwrap() * 16, "the dir qid encoding (pid*16)");
+     }
+     // EOF: a second read at the advanced streaming offset returns 0
+     // (dirreadall's loop terminator).
 @@ -229,7 +260,7 @@ fn devproc_root_status_args_ctl_and_note_surface() {
      let mut d = devproc::open(&d, OREAD).expect("the pid dir opens OREAD");
      let n = devproc::read(&mut d, &mut buf, u64::MAX).expect("the pid dir reads");
      let names: Vec<String> = parse_dir(&buf[..n as usize]).into_iter().map(|e| e.0).collect();
--    assert_eq!(names, ["args", "ctl", "note", "status"], "the pid dir's file set");
-+    assert_eq!(names, ["args", "ctl", "note", "ns", "status"], "the pid dir's file set");
+-    assert_eq!(names, ["args", "ctl", "note", "notepg", "status"], "the pid dir's file set");
++    assert_eq!(names, ["args", "ctl", "note", "notepg", "ns", "status"], "the pid dir's file set");
  
      // -- status: ≥12 whitespace-separated fields in devproc.c's order
      //    (ps.c's tokenizer map: [0] name, [1] user, [2] state,
@@ -773,7 +954,7 @@ index 18ff0b94..e76e9593 100644
      //    posts the message to the addressed pid via the post hook.
      let nn = devproc::walk(&d, b"note").expect("walk note");
 diff --git a/port/tests/kdev_parity.rs b/port/tests/kdev_parity.rs
-index 9c68a7b9..ded48e09 100644
+index bc3b19ce..880353fa 100644
 --- a/port/tests/kdev_parity.rs
 +++ b/port/tests/kdev_parity.rs
 @@ -157,7 +157,13 @@ fn hook_info(pid: u64, lend: &mut dyn FnMut(ProcInfo<'_>)) -> bool {
@@ -800,17 +981,26 @@ index 9c68a7b9..ded48e09 100644
          });
          devproc::set_post_hook(hook_post);
      });
+@@ -842,7 +850,7 @@ fn devproc_parity_qids_ctl_pri_and_note_bound() {
+     assert_eq!(entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["1", "2", "3"]);
+     for e in &entries {
+         let pid = e.name.parse::<u64>().unwrap();
+-        assert_eq!(e.path, pid * 8);
++        assert_eq!(e.path, pid * 16);
+         assert_eq!(e.vers, pid as u32, "the donor stamps qid.vers with the pid");
+     }
+     assert_eq!(stat_of(&root, devproc::stat).name, "#p");
 @@ -855,7 +863,7 @@ fn devproc_parity_qids_ctl_pri_and_note_bound() {
      let files = listing(&lb[..n]);
      assert_eq!(
          files.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
--        ["args", "ctl", "note", "status"]
-+        ["args", "ctl", "note", "ns", "status"]
+-        ["args", "ctl", "note", "notepg", "status"]
++        ["args", "ctl", "note", "notepg", "ns", "status"]
      );
      for f in &files {
          assert_eq!(f.vers, 2, "every per-pid file carries the pid in qid.vers");
 diff --git a/port/tests/proc_mig_test.rs b/port/tests/proc_mig_test.rs
-index c21c4552..ec833f4f 100644
+index 2b498573..a7a713e9 100644
 --- a/port/tests/proc_mig_test.rs
 +++ b/port/tests/proc_mig_test.rs
 @@ -286,7 +286,7 @@ fn hook_info(pid: u64, lend: &mut dyn FnMut(devproc::ProcInfo<'_>)) -> bool {
@@ -831,29 +1021,37 @@ index c21c4552..ec833f4f 100644
      });
      seed_proc(PID, PROC_SEC_RFCKEY, vec![0x2000, 0x2007, 0x203F]);
      seed_proc(PID_PRIVATE, PROC_SEC_PRIVATE, vec![0x2001]);
-@@ -318,7 +320,7 @@ fn proc_mig_ctl_dirty_snap_surface() {
-     // -- Before the arch backend registers, the migration files are absent
-     //    from the listing, walkable by name, and read cleanly as unsupported.
+@@ -320,7 +322,7 @@ fn proc_mig_ctl_dirty_snap_surface() {
      let names: Vec<String> = pid_listing(PID).into_iter().map(|e| e.0).collect();
--    assert_eq!(names, ["args", "ctl", "note", "status"], "no migration files without hooks");
-+    assert_eq!(names, ["args", "ctl", "note", "ns", "status"], "no migration files without hooks");
+     assert_eq!(
+         names,
+-        ["args", "ctl", "note", "notepg", "status"],
++        ["args", "ctl", "note", "notepg", "ns", "status"],
+         "no migration files without hooks"
+     );
      let mut unsupported = open_pid_file(PID, b"dirty", OREAD);
-     assert_eq!(read_snapshot(&mut unsupported), Err(MIG_NOT_SUPPORTED));
-     let mut unsupported = open_pid_file(PID, b"snap", OREAD);
-@@ -330,7 +332,7 @@ fn proc_mig_ctl_dirty_snap_surface() {
+@@ -334,13 +336,13 @@ fn proc_mig_ctl_dirty_snap_surface() {
      // -- With hooks the pid dir advertises the binary pair, read-only.
      let entries = pid_listing(PID);
      let names: Vec<&str> = entries.iter().map(|e| e.0.as_str()).collect();
--    assert_eq!(names, ["args", "ctl", "dirty", "note", "snap", "status"]);
-+    assert_eq!(names, ["args", "ctl", "dirty", "note", "ns", "snap", "status"]);
+-    assert_eq!(names, ["args", "ctl", "dirty", "note", "notepg", "snap", "status"]);
++    assert_eq!(names, ["args", "ctl", "dirty", "note", "notepg", "ns", "snap", "status"]);
      let dirty_entry = entries.iter().find(|e| e.0 == "dirty").unwrap();
      let snap_entry = entries.iter().find(|e| e.0 == "snap").unwrap();
      assert_eq!(dirty_entry.2, 0o400, "dirty is read-only");
+     assert_eq!(snap_entry.2, 0o600, "snap is the frozen image");
+-    assert_eq!(dirty_entry.1, PID * 8 + 5);
+-    assert_eq!(snap_entry.1, PID * 8 + 6);
++    assert_eq!(dirty_entry.1, PID * 16 + 5);
++    assert_eq!(snap_entry.1, PID * 16 + 6);
+     let dirty_chan =
+         devproc::walk(&devproc::walk(&devproc::attach(), b"7").expect("pid dir"), b"dirty")
+             .expect("dirty walks");
 diff --git a/x86_64/src/main.rs b/x86_64/src/main.rs
-index c367fb15..b8bbfeed 100644
+index 9728176e..6d49b002 100644
 --- a/x86_64/src/main.rs
 +++ b/x86_64/src/main.rs
-@@ -832,6 +832,8 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
+@@ -837,6 +837,8 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
          set_pri: proc::proc_set_pri,
          set_private: proc::proc_set_private,
          waitstop: proc::proc_wait_stop,
@@ -863,7 +1061,7 @@ index c367fb15..b8bbfeed 100644
      port::devcons::set_pid_hook(proc::current_pid);
      // Register dirty tracking, freeze/thaw and snapshot hooks for `#p`.
 diff --git a/x86_64/src/proc.rs b/x86_64/src/proc.rs
-index 7fc2252b..8839a09a 100644
+index ae52e0eb..8c59fd84 100644
 --- a/x86_64/src/proc.rs
 +++ b/x86_64/src/proc.rs
 @@ -2503,6 +2503,9 @@ pub struct Proc {
@@ -957,7 +1155,7 @@ index 7fc2252b..8839a09a 100644
  /// devproc's ctl hook: record the "pri N" write on the ADDRESSED pid.
  pub fn proc_set_pri(pid: u64, pri: u32) -> Result<()> {
      let node = LockNode::new();
-@@ -5489,13 +5536,19 @@ fn rfork_copy(
+@@ -5519,13 +5566,19 @@ fn rfork_copy(
      // The namespace group: RFNAMEG = fresh COPY; RFCNAMEG = fresh
      // EMPTY; NEITHER = share.
      child.pgrp = if flag & RFCNAMEG != 0 {
