@@ -15,6 +15,7 @@ pub mod fontfile;
 pub mod frame;
 pub mod geom;
 pub mod image;
+pub mod imagefile;
 pub mod input;
 pub mod scroll;
 pub mod subfont;
