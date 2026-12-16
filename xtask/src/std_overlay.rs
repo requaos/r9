@@ -510,6 +510,7 @@ mod tests {
             "std/src/sys/pipe/r9.rs",
             "std/src/sys/env/r9.rs",
             "std/src/sys/net/connection/r9.rs",
+            "std/src/sys/net/connection/r9/cs.rs",
             "std/src/sys/net/hostname/r9.rs",
         ] {
             assert!(files.join(rel).is_file(), "the overlay lacks {rel}");

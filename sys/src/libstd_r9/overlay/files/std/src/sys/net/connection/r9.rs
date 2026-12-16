@@ -61,8 +61,14 @@
 //! on; the read half of a shutdown; a listener that takes v6 alone; and
 //! broadcast and the multicast knobs and memberships (the kernel records
 //! a membership on a conversation connected to its group, which a bound
-//! socket is not).  No name is resolved: the kernel has no resolver, and
-//! a literal address never asks.
+//! socket is not).
+//!
+//! # Names
+//!
+//! A name is resolved as `dial(2)` resolves one: `tcp!host!port` written
+//! to `/net/cs` and every translation read back (`cs.rs`).  With no
+//! connection server the host is taken as the literal the kernel would
+//! take, and anything else is refused.
 
 #![forbid(unsafe_code)]
 
@@ -82,6 +88,8 @@ use crate::sys::pal::{cvt, raw, rt};
 use crate::time::Duration;
 
 use super::each_addr;
+
+mod cs;
 
 /// The two protocols a socket is made of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1028,19 +1036,48 @@ impl AsRawFd for UdpSocket {
 // Names
 // ---------------------------------------------------------------------------
 
-pub struct LookupHost(!);
+pub type LookupHost = crate::vec::IntoIter<SocketAddr>;
 
-impl Iterator for LookupHost {
-    type Item = SocketAddr;
-
-    fn next(&mut self) -> Option<SocketAddr> {
-        self.0
+/// `csdial`'s translation: `tcp!host!port` written to `/net/cs` at offset
+/// 0, the answer read to its end, each record an address; cs's refusal is
+/// the lookup's, in its words.  With no `/net/cs` the host is the literal
+/// the kernel would take (dial.c: "no connection server, don't
+/// translate").  A literal Rust parses never comes here.
+pub fn lookup_host(host: &str, port: u16) -> io::Result<LookupHost> {
+    let fd = raw::open(cs::PATH, raw::ORDWR);
+    if fd < 0 {
+        return match cs::literal(host) {
+            Some(ip) => Ok(vec![SocketAddr::new(ip, port)].into_iter()),
+            None => Err(io::const_error!(
+                io::ErrorKind::NotFound,
+                "no /net/cs to translate the name: give a literal address"
+            )),
+        };
     }
-}
-
-/// No name is resolved: the kernel has no resolver (`/net/cs` and
-/// `/net/dns` are user services).  A literal address never comes here —
-/// `ToSocketAddrs` parses it first.
-pub fn lookup_host(_host: &str, _port: u16) -> io::Result<LookupHost> {
-    refused("r9's kernel has no name resolver: give a literal address")
+    let fd = fd as usize;
+    let answered = (|| {
+        cvt(raw::pwrite(fd, &cs::request(host, port), 0))?;
+        let mut reply = crate::vec::Vec::new();
+        let mut buf = [0u8; 512];
+        let mut offset = 0;
+        while reply.len() < cs::REPLY_MAX {
+            let n = cvt(raw::pread(fd, &mut buf, offset))?;
+            if n == 0 {
+                break;
+            }
+            offset += n;
+            reply.extend_from_slice(&buf[..n]);
+            // The donor's cs answers a record a read, unterminated.
+            if n < buf.len() && buf[n - 1] != b'\n' {
+                reply.push(b'\n');
+            }
+        }
+        let addrs = cs::translations(&reply);
+        if addrs.is_empty() {
+            return Err(io::const_error!(io::ErrorKind::NotFound, "cs: can't translate address"));
+        }
+        Ok(addrs.into_iter())
+    })();
+    let _ = raw::close(fd);
+    answered
 }
