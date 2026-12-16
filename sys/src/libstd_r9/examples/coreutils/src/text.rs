@@ -80,10 +80,15 @@ pub fn permission_mode(metadata: &std::fs::Metadata) -> u32 {
     metadata.permissions().mode() & 0o7777
 }
 
-/// Set a file's permission bits (`chmod`).
+/// Set a file's nine permission bits, keeping the rest of its mode word:
+/// on r9 DMDIR, DMAPPEND, DMEXCL and DMTMP stay as the file has them.
 pub fn set_permission_mode(path: &std::path::Path, mode: u32) -> io::Result<()> {
     let mut permissions = std::fs::metadata(path)?.permissions();
-    permissions.set_mode(mode);
+    if cfg!(target_os = "r9") {
+        permissions.set_mode((permissions.mode() & !0o777) | (mode & 0o777));
+    } else {
+        permissions.set_mode(mode & 0o7777);
+    }
     std::fs::set_permissions(path, permissions)
 }
 
@@ -106,11 +111,30 @@ pub fn mode_word(metadata: &std::fs::Metadata) -> u32 {
     metadata.permissions().mode()
 }
 
-/// Set a whole mode word; a host keeps its nine permission bits.
+/// Set a whole mode word, as a nulldir `wstat` of the mode does (r9's std
+/// keeps DMDIR as the file has it); a host takes its permission bits.
 pub fn set_mode_word(path: &std::path::Path, mode: u32) -> io::Result<()> {
-    let mut permissions = std::fs::metadata(path)?.permissions();
-    permissions.set_mode(mode);
-    std::fs::set_permissions(path, permissions)
+    std::fs::set_permissions(path, host_mode(mode))
+}
+
+/// The `Permissions` a mode word asks for: the whole word on r9, the
+/// permission bits on a host.
+fn host_mode(mode: u32) -> std::fs::Permissions {
+    let mode = if cfg!(target_os = "r9") { mode } else { mode & 0o7777 };
+    std::fs::Permissions::from_mode(mode)
+}
+
+/// Harvey's `dirfwstat` after a copy (`cp -x`, `fcp -x`, `mv`): the
+/// source's mtime and its whole mode word, on the open target.
+pub fn stamp(
+    file: &std::fs::File,
+    mode: u32,
+    mtime: Option<std::time::SystemTime>,
+) -> io::Result<()> {
+    if let Some(mtime) = mtime {
+        file.set_times(std::fs::FileTimes::new().set_modified(mtime))?;
+    }
+    file.set_permissions(host_mode(mode))
 }
 
 pub fn mtime_seconds(metadata: &std::fs::Metadata) -> i64 {
@@ -122,10 +146,15 @@ pub fn mtime_seconds(metadata: &std::fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
-pub fn set_mtime(path: &std::path::Path, seconds: i64) -> io::Result<()> {
-    let file = std::fs::OpenOptions::new().write(true).open(path)?;
-    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds.max(0) as u64);
-    file.set_modified(time)
+/// `seconds` since the epoch as a `SystemTime`.
+pub fn epoch_time(seconds: u64) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)
+}
+
+/// Harvey's `dirwstat` of a nulldir carrying only the mtime: by name, so a
+/// directory or a file not open for writing takes it too.
+pub fn set_mtime(path: &std::path::Path, seconds: u64) -> io::Result<()> {
+    std::fs::set_times(path, std::fs::FileTimes::new().set_modified(epoch_time(seconds)))
 }
 
 pub fn now() -> i64 {

@@ -5,9 +5,10 @@
 //! Across directories a file is copied to a temporary name beside the
 //! target, renamed over it, and only then is the source removed; a
 //! directory is never copied.  `mv dir1 dir2` names `dir2` as the new
-//! name.  The mtime is not carried yet: r9's std has no `set_times`.
+//! name.  A copy carries the source's mode word and mtime, each a nulldir
+//! `wstat`, as `mv.c`'s `dirfwstat` does, errors ignored.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 use std::time::SystemTime;
@@ -114,7 +115,7 @@ impl Namespace for Std {
     }
 
     fn set_mtime(&mut self, path: &str, mtime: SystemTime) -> io::Result<()> {
-        OpenOptions::new().write(true).open(path)?.set_modified(mtime)
+        fs::set_times(path, FileTimes::new().set_modified(mtime))
     }
 }
 
@@ -217,7 +218,7 @@ fn mv1(
         let _ = writeln!(err, "mv: can't copy {from} to {toname}: {error}");
         return Err(Failure::One);
     }
-    // Errors ignored as mv.c's dirfwstat ignores them; mtime fails on r9 (no set_times).
+    // Errors ignored as mv.c's dirfwstat ignores them.
     let _ = ns.set_mode(&temp, entry.mode);
     if let Some(mtime) = entry.mtime {
         let _ = ns.set_mtime(&temp, mtime);
@@ -367,13 +368,17 @@ mod tests {
         fs::create_dir(dir.join("b")).unwrap();
         fs::write(dir.join("a/f"), b"x").unwrap();
         text::set_permission_mode(&dir.join("a/f"), 0o640).unwrap();
+        let mtime = text::epoch_time(1_000_000);
+        text::set_mtime(&dir.join("a/f"), 1_000_000).unwrap();
         fs::write(dir.join("b/g"), b"old").unwrap();
         let mut ns = Plan9::default();
         assert_eq!(run_ns(&mut ns, &[&dir.join("a/f"), &dir.join("b/g")]).0, 0);
         assert!(names(&dir.join("a")).is_empty(), "no a/g, no a/f");
         assert_eq!(names(&dir.join("b")), ["g"], "no temporary left");
         assert_eq!(fs::read(dir.join("b/g")).unwrap(), b"x");
-        assert_eq!(text::permission_mode(&fs::metadata(dir.join("b/g")).unwrap()), 0o640);
+        let moved = fs::metadata(dir.join("b/g")).unwrap();
+        assert_eq!(text::permission_mode(&moved), 0o640);
+        assert_eq!(moved.modified().unwrap(), mtime, "the copy keeps the mtime");
         assert!(ns.renames.iter().all(|(from, _)| !from.ends_with("a/f")));
         text::remove_scratch(&dir);
     }
