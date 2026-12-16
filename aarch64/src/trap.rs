@@ -545,6 +545,10 @@ pub(crate) fn deliver_notes(frame: &mut TrapFrame) {
     let Some(mut proc) = proc::current() else {
         return;
     };
+    // A `kill` ctl is the donor's Proc_exitme: no handler sees it.
+    if proc.killed {
+        syscall::exit_tail(&mut proc, b"sys: killed");
+    }
     // Leave the note queued while a handler is active.
     if proc.notified {
         return;

@@ -2273,7 +2273,7 @@ To preserve r9's workspace dependency graph—where crypto and ds have zero depe
 `mod pal {`  
     `pub const MREPL: i32 = 0x0000;`  
     `pub const RFNOTEG: i32 = 1 << 2;`  
-    `pub const RFNOLEGACY: i32 = 1 << 15;`
+    `pub const RFNOLEGACY: i32 = 1 << 18;`
 
     `#[cfg(target_os = "plan9")]`  
     `unsafe extern "C" {`  

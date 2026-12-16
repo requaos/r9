@@ -1,0 +1,22 @@
+smoke-r9-net-x64: stage ok — banner
+smoke-r9-net-x64: stage ok — hostfwd-17010-listening (127.0.0.1:17010 present in the host listening table)
+smoke-r9-net-x64: stage ok — hostfwd-5670-listening (127.0.0.1:5670 present in the host listening table)
+paqfs...smoke-r9-net-x64: stage ok — paqfs
+version...smoke-r9-net-x64: stage ok — version
+% smoke-r9-net-x64: stage ok — prompt
+% smoke-r9-net-x64: stage ok — seam-prompt
+smoke-r9-net-x64: stage ok — static-ok
+smoke-r9-net-x64: stage ok — static-arp
+smoke-r9-net-x64: stage ok — static-l2
+smoke-r9-net-x64: stage ok — static-done
+% smoke-r9-net-x64: stage ok — static-prompt
+smoke-r9-net-x64: stage ok — dupbind-echoed
+ipconfig: bind ether /net/ether0: interface already bound (os error 1)smoke-r9-net-x64: stage ok — dupbind-error
+smoke-r9-net-x64: stage ok — dupbind-rejected
+% smoke-r9-net-x64: stage ok — dupbind-prompt
+% smoke-r9-net-x64: stage ok — unbind-eth-prompt
+rc /lib/netip-dhcp.rc
+ipconfig: dhcp: dhcp recv: timeout
+netip: FAIL ipconfig
+smoke-r9-net-x64: a fixture printed netip: FAIL — aborting (the failing stage is named on the wire)
+error: composed net gate FAILED (the driver named the stage on stderr; capture: /home/user/r9/target/gates/smoke-r9-net-x64/smoke-r9-net.log)

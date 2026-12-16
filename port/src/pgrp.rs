@@ -30,7 +30,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 pub use crate::dat::{MAFTER, MBEFORE, MCACHE, MCREATE, MMASK, MNT_MESH_SOFT, MORDER, MREPL};
-use crate::dat::{Chan, MountEntry};
+use crate::dat::{Chan, MountEntry, MountLabel};
 use crate::mcslock::{Lock, LockNode};
 use crate::union::UnionResolver;
 use crate::Result;
@@ -76,6 +76,59 @@ struct MountPoint {
 pub struct Pgrp {
     mounts: Vec<MountPoint>,
     next_mountid: u64,
+    /// The donor's `pg->noattach` (RFNOMNT): no mount, and `#` names only
+    /// for `| d e c p`.  Inherited by every group made from this one.
+    noattach: bool,
+}
+
+/// A `#`-device chan with no walked path is named by its device letter.
+fn device_name(dev: usize) -> &'static [u8] {
+    use crate::dat::*;
+    match dev {
+        DEV_ROOT => b"#/",
+        DEV_CONS => b"#c",
+        DEV_PROC => b"#p",
+        DEV_ENV => b"#e",
+        DEV_PIPE => b"#|",
+        DEV_DUP => b"#d",
+        DEV_SRV => b"#s",
+        DEV_MNT => b"#M",
+        DEV_ETHER => b"#l",
+        DEV_IP => b"#I",
+        DEV_CAP => "#¤".as_bytes(),
+        DEV_SSL => b"#D",
+        DEV_SD => b"#S",
+        DEV_MESH => b"#m",
+        DEV_GPU => b"#G",
+        DEV_DRAW => b"#i",
+        DEV_AUDIO => b"#A",
+        DEV_VIRTIO_PORT => b"#P",
+        DEV_VM => b"#V",
+        _ => b"#?",
+    }
+}
+
+fn chan_name(c: &Chan) -> &[u8] {
+    if c.path.is_empty() { device_name(c.dev) } else { &c.path }
+}
+
+/// The donor's `int2flag`: nothing for no flag, else `-` and the letters.
+fn flag_word(order: u32, mflag: u32) -> Vec<u8> {
+    let mut word = Vec::new();
+    for (bit, letter) in [(MAFTER, b'a'), (MBEFORE, b'b')] {
+        if order == bit {
+            word.push(letter);
+        }
+    }
+    for (bit, letter) in [(MCREATE, b'c'), (MCACHE, b'C')] {
+        if mflag & bit != 0 {
+            word.push(letter);
+        }
+    }
+    if !word.is_empty() {
+        word.insert(0, b'-');
+    }
+    word
 }
 
 /// Chan identity for mount-table matching (9k eqchanddq with skipvers:
@@ -131,7 +184,96 @@ fn chans_of(mp: MountPoint) -> Vec<Chan> {
 
 impl Pgrp {
     pub fn new() -> Pgrp {
-        Pgrp { mounts: Vec::new(), next_mountid: 1 }
+        Pgrp { mounts: Vec::new(), next_mountid: 1, noattach: false }
+    }
+
+    /// RFCNAMEG's fresh, empty group: it keeps this one's `noattach`, as
+    /// the donor's sysrfork does (`up->pgrp->noattach = opg->noattach`).
+    pub fn new_inheriting(&self) -> Pgrp {
+        Pgrp { noattach: self.noattach, ..Pgrp::new() }
+    }
+
+    /// RFNOMNT is in force: `mount` and most `#` attaches are refused.
+    pub fn noattach(&self) -> bool {
+        self.noattach
+    }
+
+    /// `rfork(RFNOMNT)`: for this group and every group made from it.
+    pub fn set_noattach(&mut self) {
+        self.noattach = true;
+    }
+
+    /// Record what a mount came from, for `#p/N/ns`, on the entry the mount
+    /// made: the newest entry whose mounted root is `(devno, qid_path)`.  The
+    /// label lives and dies with that entry (unmount, MREPL eviction), and
+    /// an RFNAMEG copy shares it.  False when no such entry is present.
+    pub fn label_mount(&mut self, devno: u32, qid_path: u64, source: &[u8], spec: &[u8]) -> bool {
+        let newest = self
+            .mounts
+            .iter_mut()
+            .flat_map(|mp| mp.chain.iter_mut())
+            .filter(|e| e.mountid != 0 && e.to.devno == devno && e.to.qid.path == qid_path)
+            .max_by_key(|e| e.mountid);
+        let Some(entry) = newest else { return false };
+        entry.label =
+            Some(Arc::new(MountLabel { source: source.to_vec(), spec: spec.to_vec() }));
+        true
+    }
+
+    /// The donor's `#p/N/ns`: one `bind` or `mount` line per table entry in
+    /// the order they were made (mountid; a union's underlying directory
+    /// just before its first member), then `cd` with the dot's name.  The
+    /// order flag is read from the entry's place around the union's anchor
+    /// (its underlying directory, or the oldest member of a replaced point).
+    pub fn ns_text(&self, dot: &[u8]) -> Vec<u8> {
+        let mut lines: Vec<((u64, u8), Vec<u8>)> = Vec::new();
+        for mp in &self.mounts {
+            let first = mp.chain.iter().map(|e| e.mountid).filter(|&id| id != 0).min().unwrap_or(0);
+            let anchor = mp
+                .chain
+                .iter()
+                .position(|e| e.mountid == 0)
+                .or_else(|| mp.chain.iter().position(|e| e.mountid == first))
+                .unwrap_or(0);
+            let point = if mp.from.path.is_empty() { b"/".as_slice() } else { &mp.from.path };
+            for (i, e) in mp.chain.iter().enumerate() {
+                let order = match i.cmp(&anchor) {
+                    core::cmp::Ordering::Less => MBEFORE,
+                    core::cmp::Ordering::Greater => MAFTER,
+                    core::cmp::Ordering::Equal => MREPL,
+                };
+                let key = if e.mountid == 0 { (first, 0) } else { (e.mountid, 1) };
+                let flag = flag_word(order, e.mflag);
+                let mut line = Vec::new();
+                if e.label.is_some() || e.to.mnt_session().is_some() {
+                    let (source, spec) = match e.label.as_deref() {
+                        Some(l) => (l.source.as_slice(), l.spec.as_slice()),
+                        None => (chan_name(&e.to), b"".as_slice()),
+                    };
+                    for (n, word) in [b"mount".as_slice(), &flag, source, point, spec].iter().enumerate() {
+                        if n > 0 {
+                            line.push(b' ');
+                        }
+                        line.extend_from_slice(word);
+                    }
+                } else {
+                    for (n, word) in [b"bind".as_slice(), &flag, chan_name(&e.to), point].iter().enumerate() {
+                        if n > 0 {
+                            line.push(b' ');
+                        }
+                        line.extend_from_slice(word);
+                    }
+                }
+                line.push(b'\n');
+                lines.push((key, line));
+            }
+        }
+        lines.sort_by_key(|(key, _)| *key);
+        let mut out: Vec<u8> = lines.into_iter().flat_map(|(_, line)| line).collect();
+        out.extend_from_slice(b"cd ");
+        out.extend_from_slice(if dot.is_empty() { b"/" } else { dot });
+        out.push(b'\n');
+        out
     }
 
     /// Drain mount chans at group teardown. The caller must close them
@@ -192,7 +334,12 @@ impl Pgrp {
         }
         let id = self.next_mountid;
         self.next_mountid += 1;
-        let entry = MountEntry { to: from, mflag: flag & (MCREATE | MNT_MESH_SOFT), mountid: id };
+        let entry = MountEntry {
+            to: from,
+            mflag: flag & (MCREATE | MNT_MESH_SOFT),
+            mountid: id,
+            label: None,
+        };
         let mut evicted = Vec::new();
         match order {
             MREPL => {
@@ -220,7 +367,7 @@ impl Pgrp {
                     // First bind here: the underlying directory joins the
                     // union after the mounted chan (cmount's newmount(mhead,
                     // old, 0, 0)).
-                    let underlying = MountEntry { to: target.dup(), mflag: 0, mountid: 0 };
+                    let underlying = MountEntry { to: target.dup(), mflag: 0, mountid: 0, label: None };
                     self.mounts.push(MountPoint {
                         from: target.dup(),
                         chain: alloc::vec![entry, underlying],
@@ -232,7 +379,7 @@ impl Pgrp {
                 if let Some(mp) = self.mounts.iter_mut().find(|m| same_point(&m.from, target)) {
                     mp.chain.push(entry);
                 } else {
-                    let underlying = MountEntry { to: target.dup(), mflag: 0, mountid: 0 };
+                    let underlying = MountEntry { to: target.dup(), mflag: 0, mountid: 0, label: None };
                     self.mounts.push(MountPoint {
                         from: target.dup(),
                         chain: alloc::vec![underlying, entry],
@@ -308,7 +455,12 @@ impl Pgrp {
                     chain: mp
                         .chain
                         .iter()
-                        .map(|e| MountEntry { to: e.to.dup(), mflag: e.mflag, mountid: e.mountid })
+                        .map(|e| MountEntry {
+                            to: e.to.dup(),
+                            mflag: e.mflag,
+                            mountid: e.mountid,
+                            label: e.label.clone(),
+                        })
                         .collect(),
                     // The child starts without the route cache; the next bind
                     // rebuilds it, and the sequential walk is the fallback.
@@ -316,6 +468,7 @@ impl Pgrp {
                 })
                 .collect(),
             next_mountid: self.next_mountid,
+            noattach: self.noattach,
         }
     }
 
@@ -337,7 +490,7 @@ impl Pgrp {
         self.chain_at(c).map(|chain| {
             chain
                 .iter()
-                .map(|e| MountEntry { to: e.to.dup(), mflag: e.mflag, mountid: e.mountid })
+                .map(|e| MountEntry { to: e.to.dup(), mflag: e.mflag, mountid: e.mountid, label: None })
                 .collect()
         })
     }
@@ -350,7 +503,7 @@ impl Pgrp {
         let chain = point
             .chain
             .iter()
-            .map(|e| MountEntry { to: e.to.dup(), mflag: e.mflag, mountid: e.mountid })
+            .map(|e| MountEntry { to: e.to.dup(), mflag: e.mflag, mountid: e.mountid, label: None })
             .collect();
         Some((chain, union))
     }

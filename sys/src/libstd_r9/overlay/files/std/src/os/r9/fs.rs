@@ -18,7 +18,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use crate::ffi::OsStr;
-use crate::fs::{Metadata, OpenOptions, Permissions};
+use crate::fs::{DirBuilder, Metadata, OpenOptions, Permissions};
 use crate::sys::{AsInner, AsInnerMut, FromInner};
 
 /// Plan 9's additions to [`OpenOptions`](crate::fs::OpenOptions).
@@ -103,6 +103,25 @@ impl PermissionsExt for Permissions {
 
     fn from_mode(mode: u32) -> Permissions {
         Permissions::from_inner(FromInner::from_inner(mode))
+    }
+}
+
+/// Plan 9's addition to [`DirBuilder`](crate::fs::DirBuilder): the
+/// permission word a new directory is created with.
+#[stable(feature = "r9_ext", since = "1.95.0")]
+pub trait DirBuilderExt {
+    /// Sets the permission bits `create(2)` is given with DMDIR; the
+    /// default is `0o755`.  Plan 9 has no umask: the file server masks
+    /// them by the parent directory's, as the donor's `mkdir` relies on.
+    #[stable(feature = "r9_ext", since = "1.95.0")]
+    fn mode(&mut self, mode: u32) -> &mut Self;
+}
+
+#[stable(feature = "r9_ext", since = "1.95.0")]
+impl DirBuilderExt for DirBuilder {
+    fn mode(&mut self, mode: u32) -> &mut DirBuilder {
+        self.as_inner_mut().set_mode(mode);
+        self
     }
 }
 

@@ -273,12 +273,17 @@ pub fn aout64() -> Vec<u8> {
     out
 }
 
-/// A recipe runner: records the stripped recipe and creates its targets
-/// so the next build can see them.
+type EnvLists = std::collections::BTreeMap<String, Vec<String>>;
+
+/// A fake shell: records what mk prints, the verbatim script, the exact
+/// process (with lists NUL-encoded as on r9), and creates the targets so
+/// the next build can see them.
 pub struct Recorder {
     pub root: PathBuf,
     pub actions: Rc<RefCell<Vec<String>>>,
-    pub envs: Rc<RefCell<Vec<std::collections::BTreeMap<String, String>>>>,
+    pub scripts: Rc<RefCell<Vec<String>>>,
+    pub envs: Rc<RefCell<Vec<EnvLists>>>,
+    pub plans: Rc<RefCell<Vec<devtools::build::mk::ShellPlan>>>,
 }
 
 impl Recorder {
@@ -286,15 +291,19 @@ impl Recorder {
         Recorder {
             root: root.as_ref().to_path_buf(),
             actions: Rc::new(RefCell::new(Vec::new())),
+            scripts: Rc::new(RefCell::new(Vec::new())),
             envs: Rc::new(RefCell::new(Vec::new())),
+            plans: Rc::new(RefCell::new(Vec::new())),
         }
     }
 }
 
 impl devtools::build::mk::ShellRunner for Recorder {
     fn run(&mut self, job: &devtools::build::mk::RecipeJob) -> Result<(), String> {
-        self.actions.borrow_mut().push(job.recipe.clone());
+        self.actions.borrow_mut().push(job.display.trim_end().to_string());
+        self.scripts.borrow_mut().push(job.recipe.clone());
         self.envs.borrow_mut().push(job.env.clone());
+        self.plans.borrow_mut().push(job.shell_plan_with(devtools::build::mk::EnvEncoding::Nul));
         if job.virtual_target {
             return Ok(());
         }

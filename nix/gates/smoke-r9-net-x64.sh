@@ -2,6 +2,7 @@
 # Boot the amd64 net image and check devip configuration, rejected bindings and loopback
 # traffic in one guest. Slirp exercises the IP stack; use the tap soak for layer-2
 # evidence.
+# Venues, R9_ACCEL per venue, cleanup and known failures: docs/r9-x64-gate-venues.md
 #
 # Env contract (the flake app apps.x86_64-linux.boot-r9-net-smoke-x64
 # exports the package paths; a standalone run needs the same values):

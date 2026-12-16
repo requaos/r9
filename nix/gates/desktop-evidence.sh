@@ -33,7 +33,9 @@
 #   R9_EVIDENCE_QEMU_DISPLAY  optional qemu -display override applied after the
 #                          boot script chose the graphical venue (e.g. `none` for
 #                          an unattended host; recorded in meta.txt).
-#   R9_EVIDENCE_USER / R9_EVIDENCE_PASSWORD  fbcons login (default glenda/glenda).
+#   R9_EVIDENCE_USER / R9_EVIDENCE_PASSPHRASE  fbcons mesh login: the user and
+#                          vault passphrase (default glenda/glenda, the image's
+#                          test-only vault, xtask/fixtures/desktop/mesh).
 #   R9_EVIDENCE_LOGIN_DELAY  seconds from QMP up to typing the login (default 25).
 #   R9_EVIDENCE_TIMEOUT    whole-run watchdog seconds per boot (default 1800).
 #   R9_EVIDENCE_CMD_TIMEOUT  seconds per guest command (default 90).
@@ -79,7 +81,7 @@ case "$EVIDENCE_CASE" in
 	*) err "R9_EVIDENCE_CASE: want default|acme" ;;
 esac
 LOGIN_USER="${R9_EVIDENCE_USER:-glenda}"
-LOGIN_PASSWORD="${R9_EVIDENCE_PASSWORD:-glenda}"
+LOGIN_PASSPHRASE="${R9_EVIDENCE_PASSPHRASE:-glenda}"
 LOGIN_DELAY="${R9_EVIDENCE_LOGIN_DELAY:-25}"
 RUN_TIMEOUT="${R9_EVIDENCE_TIMEOUT:-1800}"
 CMD_TIMEOUT="${R9_EVIDENCE_CMD_TIMEOUT:-90}"
@@ -524,7 +526,7 @@ boot() {
 	while :; do
 		case "$STATE" in
 			user) input "text:$LOGIN_USER~n" sl:300 ;;
-			password) input "text:$LOGIN_PASSWORD~n" sl:300 ;;
+			passphrase) input "text:$LOGIN_PASSPHRASE~n" sl:300 ;;
 			other) break ;;
 		esac
 		typed=$((typed + 1))
@@ -534,7 +536,13 @@ boot() {
 			stop_boot
 			return 1
 		fi
-		wait_state_change "$STATE" 20 || true
+		# After the passphrase factotum runs Argon2id on the vault (slow
+		# under TCG); fbcons shows no prompt until it answers.
+		if [ "$STATE" = passphrase ]; then
+			wait_state_change "$STATE" 180 || true
+		else
+			wait_state_change "$STATE" 20 || true
+		fi
 	done
 	meta login_fields_typed "$typed"
 	if ! wait_serial 'R9EV-END boot ' 120; then
@@ -797,7 +805,7 @@ acme_raise() { input "mv:$AC_RAISE_X,$AC_ROW_Y" sl:100 bd:left sl:80 bu:left sl:
 acme_shell() { input "mv:$AC_SHELL_X,$(((SY0 + SY1) / 2))" sl:100 bd:left sl:80 bu:left sl:800; }
 acme_line_y() { echo $((AC_BODY_Y + ($1 - 1) * AC_LH + AC_LH / 2)); }
 acme_count() { awk '$1 == "acme"' "$1" 2>/dev/null | wc -l | tr -d ' '; }
-acme_wctl() { sed -n "s/.* wctl=r $AX0 $AY0 \([0-9]*\) \([0-9]*\).*/\1 \2/p" "$1" | head -1; }
+acme_wctl() { python3 -I "$HELPER" wctl "$1" "$AX0" "$AY0" 2>/dev/null; }
 acme_colors() { python3 -I "$HELPER" colors "$(shot_file "$1")" "$AC_X0" "$AC_Y0" "$2" "$3" 2>/dev/null || echo error; }
 acme_click() { input "mv:$2,$3" sl:150 "bd:$1" sl:80 "bu:$1" sl:"${4:-2500}"; }
 acme_dclick() { input "mv:$1,$2" sl:150 bd:left sl:40 bu:left sl:60 bd:left sl:40 bu:left sl:500; }

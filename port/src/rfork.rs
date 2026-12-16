@@ -1,7 +1,7 @@
 //! rfork(2) flag bits: the one definition both arch crates import.
 //!
-//! Bits 0–6 and 10–14 follow the Plan 9 ABI. Both architectures exclude
-//! `RFNOMNT` from `RFORK_SUPPORTED` and support r9's `RFNOLEGACY` (18)
+//! Bits 0–6 and 10–14 follow the Plan 9 ABI. Both architectures accept
+//! `RFNOMNT` (the donor's `noattach`) and support r9's `RFNOLEGACY` (18)
 //! and `RFSTACK` (19).
 //!
 //! This file is also compiled into xtask (`#[path]`) to generate
@@ -28,7 +28,8 @@ rfork_flags! {
     RFCENVG = 1 << 11;
     RFCFDG = 1 << 12;
     RFREND = 1 << 13;
-    /// Defined by the ABI but rejected by rfork.
+    /// No mounts and no `#` attaches but `| d e c p`, for the group and
+    /// every group made from it (the donor's `noattach`).
     RFNOMNT = 1 << 14;
     /// Restrict access to legacy mounts; inherited across fork.
     RFNOLEGACY = 1 << 18;

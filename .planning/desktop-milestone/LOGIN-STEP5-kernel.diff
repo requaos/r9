@@ -1,0 +1,65 @@
+# PROPOSAL ONLY (owner approval required; not applied).  Login step 5, owner Q3.
+#
+# The donor's hostownerwrite (Plan 9 port/devcons.c) does three things:
+#     renameuser(eve, buf);     /* every proc owned by the old eve */
+#     kstrdup(&eve, buf);
+#     kstrdup(&up->user, buf);
+# r9's QID_HOSTOWNER write does only the middle one.  After fbcons writes
+# #c/hostowner=alice, the processes still run as glenda, so none of them is
+# eve any more: factotum can no longer register a #¤/caphash and rio is not
+# owned by alice.  (Logging in as glenda, the image default, changes nothing,
+# so the evidence harness is unaffected.)
+#
+# The fix keeps the hook pattern devcons already uses (PID_HOOK, UserHooks):
+# arch registers a rename hook that walks the proc table, and the write calls
+# it, then sets the writer's own user.  Each arch's boot code would then call
+# devcons::set_rename_user_hook(proc_table_rename) (not shown: the proc-table
+# walk is arch-side).
+
+--- a/port/src/devcons.rs
++++ b/port/src/devcons.rs
+@@ static PID_HOOK
+ static PID_HOOK: Lock<Option<fn() -> u64>> = Lock::new("conspid", None);
+
++/// The arch's `renameuser(old, new)`: rename every proc whose user is `old`.
++static RENAME_USER_HOOK: Lock<Option<fn(&[u8], &[u8])>> = Lock::new("consrename", None);
++
++/// Register the arch-side `renameuser` hook (donor port/devcons.c).
++pub fn set_rename_user_hook(hook: fn(&[u8], &[u8])) {
++    let node = LockNode::new();
++    let mut guard = RENAME_USER_HOOK.lock(&node);
++    assert!(guard.is_none(), "devcons: rename hook registered twice");
++    *guard = Some(hook);
++}
++
+@@ fn write QID_HOSTOWNER
+         QID_HOSTOWNER => {
+             // `iseve` takes HOSTOWNER itself; check before locking the store.
+             if !iseve()? {
+                 return Err("devcons: hostowner write requires the hostowner");
+             }
+             if buf.is_empty() || buf.len() >= 128 {
+                 return Err("devcons: bad arg to hostowner write");
+             }
+-            let node = LockNode::new();
+-            let mut stored = HOSTOWNER.lock(&node);
+-            stored.clear();
+-            stored.extend_from_slice(buf);
++            let old = hostowner();
++            {
++                let node = LockNode::new();
++                let mut stored = HOSTOWNER.lock(&node);
++                stored.clear();
++                stored.extend_from_slice(buf);
++            }
++            // Donor hostownerwrite: renameuser(eve, buf); kstrdup(&up->user, buf).
++            let rename = {
++                let node = LockNode::new();
++                *RENAME_USER_HOOK.lock(&node)
++            };
++            if let Some(rename) = rename {
++                rename(&old, buf);
++            }
++            set_current_user(buf.to_vec())?;
+             Ok(buf.len() as u64)
+         }

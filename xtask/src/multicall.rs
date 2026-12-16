@@ -49,6 +49,7 @@ const MULTICALL: &[MultiCall] = &[
 const SINGLE: &[&str] = &[
     "cat",
     "echo",
+    "exportfs",
     "factotum",
     "ls",
     "markerinit",
@@ -81,6 +82,8 @@ const STUBS: &[(&str, &str, &str)] = &[
     ("nettools", "pptp", "prints frames and exits 0"),
     ("nettools", "pptpd", "prints frames and exits 0"),
     ("nettools", "rarpd", "reads a packet file, never the ether"),
+    ("nettools", "rlogind", "unstaged under mesh-only (owner decision 2026-12-16)"),
+    ("nettools", "telnetd", "unstaged under mesh-only (owner decision 2026-12-16)"),
     ("nettools", "snoopy", "reads a pcap file, never the ether"),
     ("nettools", "traceroute", "prints a probe plan and exits 0"),
 ];

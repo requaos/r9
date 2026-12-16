@@ -22,6 +22,8 @@
   qmp.py diff A.png B.png X0 Y0 X1 Y1   count differing pixels outside one rectangle
   qmp.py diff-in A.png B.png X0 Y0 X1 Y1  count differing pixels inside it
   qmp.py colors A.png X0 Y0 X1 Y1       distinct colours inside a rectangle and the top four
+  qmp.py wctl WINS.txt X0 Y0            `X1 Y1` of the `r9ev wins` window whose wctl starts at X0 Y0
+  qmp.py selftest -                     check the transcript parsers on fixed inputs
 """
 
 import json
@@ -354,6 +356,44 @@ def png_colors(path, rect):
     return f"distinct={len(counts)} top=" + ",".join(f"{p.hex()}:{n}" for p, n in top)
 
 
+# Harvey's wctl read: `minx miny maxx maxy current|notcurrent visible|hidden`, %11d-padded;
+# rio's --stdio wsys still writes `r minx miny maxx maxy`.
+WCTL_RE = re.compile(r"\bwctl=\s*(?:r\s+)?(-?\d+)\s+(-?\d+)\s+(-?\d+)\s+(-?\d+)")
+
+
+def wctl_max(text, x0, y0):
+    """`X1 Y1` of the first `wctl=` rectangle starting at (x0, y0), else ''."""
+    for line in text.splitlines():
+        m = WCTL_RE.search(line)
+        if m and (int(m[1]), int(m[2])) == (x0, y0):
+            return f"{m[3]} {m[4]}"
+    return ""
+
+
+def selftest():
+    harvey = ("process 9 exited: \"\"\n"
+              "win=/mnt/wsys/wsys/1 label=rc wctl=85 77 767 537 current visible\n"
+              "win=/mnt/wsys/wsys/2 label=acme wctl=64 64 678 524 notcurrent visible\n")
+    padded = "win=/mnt/wsys/wsys/2 label=acme wctl=         64          64         678         524  notcurrent     visible\n"
+    # iter6-acme e005: no /mnt/wsys, so the glob stayed literal and cat failed.
+    missing = ("win=/mnt/wsys/wsys/* label=process 137 exited: \"\"\n"
+               " wctl=process 139 exited: \"\"\n"
+               "cat: can't open /mnt/wsys/wsys/*/wctl: '/mnt/wsys' devroot: name not found\n")
+    cases = [
+        (harvey, 64, 64, "678 524"),
+        (harvey, 85, 77, "767 537"),
+        (padded, 64, 64, "678 524"),
+        ("win=x label=y wctl=r 64 64 678 524\n", 64, 64, "678 524"),
+        (harvey, 60, 60, ""),
+        (missing, 64, 64, ""),
+    ]
+    for text, x0, y0, want in cases:
+        got = wctl_max(text, x0, y0)
+        if got != want:
+            raise SystemExit(f"selftest: wctl_max({x0},{y0}) = {got!r}, want {want!r} in {text!r}")
+    print(f"selftest ok: {len(cases)} wctl cases")
+
+
 def serial_pump(sock_path, log_path, fifo_path):
     deadline = time.time() + 600
     while True:
@@ -403,13 +443,13 @@ def screen_pixel(qmp, width, pixels, x, y):
 
 
 # fbcons paints a (30,48,68) title bar and a (90,220,180) cursor at y=165..166 just
-# after its 12px-per-char prompt ("user: " ends at x=90, "password: " at x=138).
+# after its 12px-per-char prompt ("user: " ends at x=90, "passphrase: " at x=162).
 # The screendump shows fbcons with red and blue swapped, so accept either order.
 def login_state(qmp):
     dump = screen_dump(qmp)
     if screen_pixel(qmp, *dump, 5, 5) not in ((30, 48, 68), (68, 48, 30)):
         return "other"
-    for name, x in (("user", 90), ("password", 138)):
+    for name, x in (("user", 90), ("passphrase", 162)):
         if screen_pixel(qmp, *dump, x + 5, 165) in ((90, 220, 180), (180, 220, 90)):
             return name
     return "fbcons"
@@ -424,6 +464,13 @@ def main(argv):
         return
     if command in ("diff", "diff-in"):
         print(png_diff(target, argv[3], tuple(int(v) for v in argv[4:8]), command == "diff-in"))
+        return
+    if command == "wctl":
+        with open(target, errors="replace") as handle:
+            print(wctl_max(handle.read(), int(argv[3]), int(argv[4])))
+        return
+    if command == "selftest":
+        selftest()
         return
     if command == "colors":
         print(png_colors(target, tuple(int(v) for v in argv[3:7])))

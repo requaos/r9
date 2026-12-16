@@ -1,18 +1,22 @@
 //! devdraw — the kernel-side `#i` (`/dev/draw`) core. The root serves
 //! `new`, `mouse` and `<id>/{ctl,data,colormap,refresh}`. Rio serves
-//! `/dev/winname` for named images. `new` allocates a client with its own
-//! `Framebuffer2D`, and `data` carries the Plan 9 binary opcode stream
-//! (`b c d D f n N o O v y Y`).
+//! `/dev/winname` for named images. Opening `new` allocates a client with
+//! its own `Framebuffer2D` and returns that client's exclusive `ctl`, as in
+//! draw(3): the 144-byte info read, 4-byte image-id writes and r9's text
+//! verbs.  `data` carries the Plan 9 binary opcode stream
+//! (`b c d D f n N o O r v y Y`) and reads back an `r` result; `refresh`
+//! blocks for 20-byte `id rect` records; `colormap` is 256 text lines.
 //!
-//! Every image carries `gpu_res_id: Option<u32>`.  When a `'d'` names two
-//! images that both have a host resource and a [`HostBlit`] hook is
-//! installed, the core dispatches the copy to host VRAM and touches no
-//! CPU pixels.  Otherwise the same draw falls back to the pure-safe
-//! software `memdraw` compositor in this file.  `bind_gpu_resource`
-//! is the `/dev/wsys/<id>/wctl` / `ctl` binding seam.
+//! Every image carries `gpu_res_id: Option<u32>`.  When a `'d'` that
+//! reduces to a copy (opaque mask, non-replicated source, S or an opaque
+//! SoverD) names two images that both have a host resource and a
+//! [`HostBlit`] hook is installed, the core dispatches the copy to host
+//! VRAM and touches no CPU pixels.  Otherwise the draw runs through the
+//! pure-safe software port of libmemdraw `memimagedraw` in this file.
+//! `bind_gpu_resource` is the `/dev/wsys/<id>/wctl` / `ctl` binding seam.
 //!
 //! Layouts follow draw(3): 51-byte `'b'`, 45-byte two-point `'d'` and the
-//! 2-byte `'D'` debug toggle.  The classic 49-byte `'b'` is also accepted.
+//! 2-byte `'D'` debug toggle.
 //! Channels are Plan 9 descriptors and `y`/`Y` pixels use Plan 9 memory
 //! order (see [`PixelFormat`]); stored pixels are `0xRRGGBBAA` words.
 
@@ -34,7 +38,7 @@ use crate::smp::LockRank;
 /// The device-table index this core takes in namec's `#i` arm.
 pub use crate::dat::DEV_DRAW;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const QTDIR: u8 = 0x80;
 const QTFILE: u8 = 0x00;
@@ -66,8 +70,27 @@ pub const fn qid_node(path: u64) -> u8 {
 pub const NODE_DAMAGE: u8 = 0x09;
 const MAX_DAMAGE: usize = 32;
 
-/// The Porter-Duff subset this core implements.
+/// The `ctl` info read: 12 fields of 12 bytes (Harvey devdraw.c 1197).
+pub const CTL_RECORD: usize = 12 * 12;
+/// One `refresh` record: `id r.min r.max` as five LE words (devdraw.c 1247).
+pub const REFRESH_RECORD: usize = 5 * 4;
+/// One `colormap` line: `"%11d %11lud %11lud %11lud\n"` (devdraw.c 1214).
+pub const COLORMAP_LINE: usize = 4 * 12;
+/// Clients with a blocked `refresh` reader and records to give it; the
+/// tick's display-event test reads this without the DRAW lock.
+static REFRESH_WAKE: AtomicUsize = AtomicUsize::new(0);
+
+/// draw.h's twelve compositing operators.
 pub const OP_CLEAR: u8 = 0;
+pub const OP_DOUTS: u8 = 1;
+pub const OP_SOUTD: u8 = 2;
+pub const OP_DXORS: u8 = 3;
+pub const OP_DINS: u8 = 4;
+pub const OP_D: u8 = 5;
+pub const OP_DATOPS: u8 = 6;
+pub const OP_DOVERS: u8 = 7;
+pub const OP_SIND: u8 = 8;
+pub const OP_SATOPD: u8 = 9;
 pub const OP_S: u8 = 10;
 pub const OP_SOVERD: u8 = 11;
 
@@ -343,15 +366,6 @@ impl PixelFormat {
         self.decode(self.encode(rgba, cmap), cmap)
     }
 
-    /// Mask coverage: the alpha channel, else the grey value (draw(2)).
-    fn coverage(self, pixel: u32) -> u8 {
-        if self.has(CALPHA) {
-            (pixel & 0xFF) as u8
-        } else {
-            rgb2k(pixel >> 24, (pixel >> 16) & 0xFF, (pixel >> 8) & 0xFF) as u8
-        }
-    }
-
     /// The bytes of a `y` payload covering `r`.
     fn data_len(self, r: Rect) -> Option<usize> {
         bytes_per_line(r, self.depth).checked_mul(r.height_usize())
@@ -484,6 +498,8 @@ pub enum DrawError {
     NameInUse,
     NoName,
     NoMem,
+    ImageExists,
+    NoScreen,
 }
 
 impl DrawError {
@@ -498,6 +514,8 @@ impl DrawError {
             DrawError::NameInUse => "devdraw: image name in use",
             DrawError::NoName => "devdraw: no image with that name",
             DrawError::NoMem => "devdraw: image memory allocation failed",
+            DrawError::ImageExists => "devdraw: image id in use",
+            DrawError::NoScreen => "devdraw: unknown id for draw screen",
         }
     }
 }
@@ -588,14 +606,21 @@ pub struct DrawClient {
     op: u8,
     pending: Vec<u8>,
     dirty: Vec<Rect>,
-    refresh: Vec<Rect>,
-    refresh_bytes: Vec<u8>,
+    /// Pending `refresh` records, one per image id (Harvey `drawrefresh`).
+    refresh: Vec<(u32, Rect)>,
+    refresh_waiters: usize,
+    refresh_wake: bool,
     colormap: Vec<u8>,
     label: String,
     /// Local image ids attached via `b'n'` mapped to `(owner_client, owner_image)`.
     named_links: BTreeMap<u32, (u32, u32)>,
-    /// Most recently attached named image id (returned by `ctl` per Plan 9 draw(3)).
-    last_named_id: Option<u32>,
+    /// Harvey `infoid`: the image the next `ctl` read reports, once; set by
+    /// `'n'` and 4-byte `ctl` writes, the screen (0) at open.
+    infoid: Option<u32>,
+    /// Open `ctl` references; a second open is refused (Harvey `busy`).
+    ctl_refs: usize,
+    /// The last `'r'` result, read once from `data`.
+    readdata: Option<Vec<u8>>,
     /// `composite on`: children write backing only and report damage here.
     composite: bool,
     damage: Vec<Rect>,
@@ -633,11 +658,14 @@ impl DrawClient {
             pending: Vec::new(),
             dirty: Vec::new(),
             refresh: Vec::new(),
-            refresh_bytes: Vec::new(),
+            refresh_waiters: 0,
+            refresh_wake: false,
             colormap,
             label: String::new(),
             named_links: BTreeMap::new(),
-            last_named_id: None,
+            infoid: Some(0),
+            ctl_refs: 1,
+            readdata: None,
             composite: false,
             damage: Vec::new(),
             damage_overflow: false,
@@ -772,9 +800,24 @@ impl DrawClient {
         }
     }
 
-    fn sample(&self, meta: &ImageMeta, x: i32, y: i32) -> Option<u32> {
-        let (x, y) = if meta.repl { (meta.rect.min.x, meta.rect.min.y) } else { (x, y) };
-        self.pixel(meta.id, x, y)
+    /// An image's stored rectangle and row-major pixels (the screen for id 0).
+    fn view(&self, id: u32) -> Option<PixelView<'_>> {
+        if id == 0 {
+            let rect = Rect::from_coords(0, 0, self.fb.width as i32, self.fb.height as i32);
+            return Some(PixelView { rect, pixels: &self.fb.pixels });
+        }
+        self.images.get(&id).map(|image| PixelView { rect: image.rect, pixels: &image.pixels })
+    }
+
+    fn pixels_mut(&mut self, id: u32) -> Option<(Rect, &mut [u32])> {
+        if id == 0 {
+            let fb = Arc::make_mut(&mut self.fb);
+            return Some((
+                Rect::from_coords(0, 0, fb.width as i32, fb.height as i32),
+                &mut fb.pixels,
+            ));
+        }
+        self.images.get_mut(&id).map(|image| (image.rect, image.pixels.as_mut_slice()))
     }
 
     fn push_dirty(&mut self, r: Rect) {
@@ -784,8 +827,14 @@ impl DrawClient {
     }
 
     fn alloc_image(&mut self, spec: AllocSpec) -> DrawResult<()> {
+        // Id 0 is the client's screen image, so Harvey reports it in use too.
         if spec.id == 0 || self.images.contains_key(&spec.id) {
-            return Err(DrawError::BadImage(spec.id));
+            return Err(DrawError::ImageExists);
+        }
+        // No `A`/`S` screens yet (H8), so every screen id is unknown; Harvey looks
+        // the screen up before it checks refresh.
+        if spec.screen_id != 0 {
+            return Err(DrawError::NoScreen);
         }
         let Some(format) = format_from_chan(spec.chan) else {
             return Err(DrawError::BadFormat);
@@ -830,6 +879,7 @@ impl DrawClient {
 #[derive(Clone, Copy, Debug)]
 struct AllocSpec {
     id: u32,
+    screen_id: u16,
     chan: u32,
     repl: bool,
     rect: Rect,
@@ -897,8 +947,7 @@ impl DrawDevice {
             client.screen.rect = rect;
             client.screen.clipr = client.screen.clipr.intersect(rect).unwrap_or(rect);
             client.screen.gpu_res_id = Some(res);
-            client.refresh_bytes.clear();
-            client.refresh.push(rect);
+            client.queue_refresh(0, rect);
         }
     }
 
@@ -1078,8 +1127,9 @@ impl DrawDevice {
             }
             self.next_client_id += 1;
             self.clients.insert(id, DrawClient::new(id, self.width, self.height, self.scanout_res));
+            // Harvey drawopen: the new chan becomes the client's busy ctl.
             let mut nc = c.dup();
-            nc.qid = Qid { path: qid_path(id, NODE_NEW), vers: 0, typ: QTFILE };
+            nc.qid = Qid { path: qid_path(id, NODE_CTL), vers: 0, typ: QTFILE };
             nc.mode = mode;
             return Ok(nc);
         }
@@ -1096,12 +1146,12 @@ impl DrawDevice {
             return Err("devdraw: unknown client");
         };
         match node {
-            NODE_DATA if access == OWRITE || access == ORDWR => {}
-            NODE_CTL | NODE_COLORMAP | NODE_REFRESH if access == OREAD || access == ORDWR => {}
-            NODE_DATA => return Err("devdraw: data opens OWRITE or ORDWR"),
-            NODE_CTL | NODE_COLORMAP | NODE_REFRESH => {
-                return Err("devdraw: file opens OREAD or ORDWR");
-            }
+            NODE_CTL if client.ctl_refs != 0 => return Err("devdraw: ctl in use"),
+            NODE_CTL => client.ctl_refs = 1,
+            NODE_DATA | NODE_COLORMAP if matches!(access, OREAD | OWRITE | ORDWR) => {}
+            NODE_REFRESH if access == OREAD || access == ORDWR => {}
+            NODE_DATA | NODE_COLORMAP => return Err("devdraw: bad open mode"),
+            NODE_REFRESH => return Err("devdraw: refresh opens OREAD or ORDWR"),
             NODE_DAMAGE if access == OREAD => {}
             NODE_DAMAGE => return Err("devdraw: damage opens OREAD"),
             _ => return Err("devdraw: not a file"),
@@ -1120,30 +1170,11 @@ impl DrawDevice {
             return Ok(read_mouse(buf));
         }
         if node == NODE_REFRESH {
-            let Some(client) = self.clients.get_mut(&id) else {
-                return Err("devdraw: unknown client");
-            };
-            if client.refresh_bytes.is_empty() {
-                let rects = core::mem::take(&mut client.refresh);
-                for r in rects {
-                    push_i32(&mut client.refresh_bytes, r.min.x);
-                    push_i32(&mut client.refresh_bytes, r.min.y);
-                    push_i32(&mut client.refresh_bytes, r.max.x);
-                    push_i32(&mut client.refresh_bytes, r.max.y);
-                }
-            }
-            let start = offset as usize;
-            if start >= client.refresh_bytes.len() {
-                client.refresh_bytes.clear();
-                return Ok(0);
-            }
-            let n = core::cmp::min(buf.len(), client.refresh_bytes.len() - start);
-            buf[..n].copy_from_slice(&client.refresh_bytes[start..start + n]);
-            if start + n == client.refresh_bytes.len() {
-                client.refresh_bytes.clear();
-            }
-            c.offset = offset.saturating_add(n as u64);
-            return Ok(n as u64);
+            // The device core never sleeps; the live `read` blocks on `None`.
+            let n =
+                self.client_mut_or(id)?.read_refresh(buf)?.ok_or("devdraw: no refresh pending")?;
+            c.offset = c.offset.saturating_add(n);
+            return Ok(n);
         }
         if node == NODE_DAMAGE {
             let client = self.client_mut_or(id)?;
@@ -1151,19 +1182,14 @@ impl DrawDevice {
             c.offset = c.offset.saturating_add(n);
             return Ok(n);
         }
+        if node == NODE_CTL || node == NODE_DATA {
+            let client = self.client_mut_or(id)?;
+            let n = if node == NODE_CTL { client.read_ctl(buf)? } else { client.read_data(buf)? };
+            c.offset = c.offset.saturating_add(n);
+            return Ok(n);
+        }
         let bytes = match node {
-            NODE_NEW | NODE_CTL => {
-                let Some(client) = self.clients.get(&id) else {
-                    return Err("devdraw: unknown client");
-                };
-                draw_ctl(client)
-            }
-            NODE_COLORMAP => {
-                let Some(client) = self.clients.get(&id) else {
-                    return Err("devdraw: unknown client");
-                };
-                client.colormap.clone()
-            }
+            NODE_COLORMAP => self.client_mut_or(id)?.colormap_text(),
             _ => return Err("devdraw: file is not readable"),
         };
         let start = offset as usize;
@@ -1180,25 +1206,19 @@ impl DrawDevice {
         let node = qid_node(c.qid.path);
         let id = qid_client(c.qid.path);
         match node {
-            NODE_NEW | NODE_DATA => {
+            NODE_DATA => {
                 self.write_data(id, buf)?;
                 Ok(buf.len() as u64)
             }
             NODE_CTL => {
-                self.ctl_write(id, buf)?;
-                Ok(buf.len() as u64)
-            }
-            NODE_COLORMAP => {
-                let Some(client) = self.clients.get_mut(&id) else {
-                    return Err("devdraw: unknown client");
-                };
-                if buf.len() == 768 {
-                    client.colormap.copy_from_slice(buf);
-                } else if !buf.is_empty() {
-                    return Err("devdraw: colormap writes 768 bytes");
+                if let Ok(word) = <[u8; 4]>::try_from(buf) {
+                    self.client_mut_or(id)?.infoid = Some(u32::from_le_bytes(word));
+                } else {
+                    self.ctl_write(id, buf)?;
                 }
                 Ok(buf.len() as u64)
             }
+            NODE_COLORMAP => self.client_mut_or(id)?.write_colormap(buf),
             _ => Err("devdraw: file is not writable"),
         }
     }
@@ -1213,6 +1233,9 @@ impl DrawDevice {
         }
         let id = qid_client(c.qid.path);
         let Some(client) = self.clients.get_mut(&id) else { return };
+        if node == NODE_CTL {
+            client.ctl_refs = client.ctl_refs.saturating_sub(1);
+        }
         client.refs = client.refs.saturating_sub(1);
         if client.refs != 0 {
             return;
@@ -1362,9 +1385,6 @@ impl DrawDevice {
                     return Err(DrawError::BadImage(id).message());
                 }
                 client.named_links.remove(&id);
-                if client.last_named_id == Some(id) {
-                    client.last_named_id = None;
-                }
                 self.named.retain(|_, (owner, image)| !(*owner == client_id && *image == id));
                 for other in self.clients.values_mut() {
                     other.named_links.retain(|_, &mut link| link != (client_id, id));
@@ -1428,7 +1448,7 @@ impl DrawDevice {
                 }
                 client.images.insert(new_id, copy);
                 client.named_links.insert(new_id, (owner, source));
-                client.last_named_id = Some(new_id);
+                client.infoid = Some(new_id);
                 if new_id >= client.next_image_id {
                     client.next_image_id = new_id.saturating_add(1);
                 }
@@ -1504,11 +1524,9 @@ impl DrawDevice {
                 }
                 Ok(())
             }
+            // Any byte is kept; memimagedraw skips a draw whose op is past SoverD.
             b'O' => {
                 require_len(packet, 2)?;
-                if packet[1] > OP_SOVERD {
-                    return Err(DrawError::BadPacket.message());
-                }
                 let client = self.client_mut_or(client_id)?;
                 client.op = packet[1];
                 Ok(())
@@ -1530,7 +1548,6 @@ impl DrawDevice {
                             ),
                         });
                     }
-                    client.refresh.extend(dirty);
                 }
                 // The outer entry point invokes the GPU hook after releasing DRAW.
                 let flush_owner = self
@@ -1556,6 +1573,15 @@ impl DrawDevice {
             }
             b'y' => self.load_uncompressed(client_id, packet),
             b'Y' => self.load_compressed(client_id, packet),
+            b'r' => {
+                require_len(packet, 21)?;
+                let id = read_u32(packet, 1)?;
+                let r = read_rect(packet, 5)?;
+                let client = self.client_mut_or(client_id)?;
+                client.readdata = None;
+                client.readdata = Some(client.unload(id, r)?);
+                Ok(())
+            }
             other => Err(DrawError::Unsupported(other).message()),
         }
     }
@@ -1729,7 +1755,8 @@ impl DrawDevice {
         Ok(())
     }
 
-    /// `d dstid[4] srcid[4] maskid[4] R[16] P[8] P[8]`: draw(3)'s 45-byte draw.
+    /// `d dstid[4] srcid[4] maskid[4] R[16] P[8] P[8]`: draw(3)'s 45-byte draw,
+    /// composited as libmemdraw `memimagedraw` (draw.c:105-215).
     fn draw_packet(&mut self, client_id: u32, packet: &[u8]) -> Result<()> {
         require_len(packet, 45)?;
         let dst_id = read_u32(packet, 1)?;
@@ -1738,58 +1765,63 @@ impl DrawDevice {
         let r = read_rect(packet, 13)?;
         let p0 = Point::new(read_i32(packet, 29)?, read_i32(packet, 33)?);
         let p1 = Point::new(read_i32(packet, 37)?, read_i32(packet, 41)?);
-        let Some(dst) = self.clients.get(&client_id).and_then(|c| c.meta(dst_id)) else {
+        let client = self.client_mut_or(client_id)?;
+        let Some(dst) = client.meta(dst_id) else {
             return Err(DrawError::BadImage(dst_id).message());
         };
-        let Some(src) = self.clients.get(&client_id).and_then(|c| c.meta(src_id)) else {
+        let Some(src) = client.meta(src_id) else {
             return Err(DrawError::BadImage(src_id).message());
         };
-        let mask = if mask_id == 0 {
-            None
-        } else {
-            match self.clients.get(&client_id).and_then(|c| c.meta(mask_id)) {
-                Some(meta) => Some(meta),
-                None => return Err(DrawError::BadImage(mask_id).message()),
-            }
+        let mask = match mask_id {
+            0 => None,
+            id => Some(client.meta(id).ok_or(DrawError::BadImage(id).message())?),
         };
-        let Some(area) = dst.clipr.intersect(dst.rect).and_then(|clip| clip.intersect(r)) else {
+        // devdraw.c drawclientop: the op applies to this draw only.
+        let op = core::mem::replace(&mut client.op, OP_SOVERD);
+        let mask_geom = mask.as_ref().map_or(OPAQUE_MASK, Geom::of);
+        let Some(clip) = drawclip(Geom::of(&dst), r, Geom::of(&src), p0, mask_geom, p1) else {
             return Ok(());
         };
+        if op > OP_SOVERD {
+            return Ok(());
+        }
 
-        // Two bound images and a hook stay in host VRAM.  No CPU
-        // pixel is read or written on this path.
-        if let (Some(src_res), Some(dst_res), Some(hook)) =
-            (src.gpu_res_id, dst.gpu_res_id, self.host_blit.as_mut())
-            && mask.is_none()
+        let client = self.clients.get(&client_id).ok_or("devdraw: unknown client")?;
+        let douts = op & OP_DOUTS != 0;
+        if douts && simple_pixel(client, &src).is_some_and(|px| px & 0xFF == 0) {
+            return Ok(());
+        }
+        let mask_bits = mask
+            .as_ref()
+            .and_then(|m| simple_pixel(client, m).map(|px| m.format.encode(px, &client.colormap)));
+        if douts && mask_bits == Some(0) {
+            return Ok(());
+        }
+        let full_mask = match &mask {
+            None => true,
+            Some(m) => mask_bits == Some(all_ones(m.format.depth())),
+        };
+
+        // An opaque mask and a non-replicated source that S or an opaque
+        // SoverD reduces to a copy stay in host VRAM (memoptdraw's memmove
+        // case, draw.c:2222-2224).  No CPU pixel is read or written here.
+        let copy =
+            full_mask && !src.repl && (op == OP_S || (op == OP_SOVERD && !src.format.has(CALPHA)));
+        if copy
+            && let (Some(src_res), Some(dst_res), Some(hook)) =
+                (src.gpu_res_id, dst.gpu_res_id, self.host_blit.as_mut())
         {
-            let src_rect = if src.repl {
-                let Some(max_x) = src.rect.min.x.checked_add(1) else {
-                    return Err(DrawError::BadRect.message());
-                };
-                let Some(max_y) = src.rect.min.y.checked_add(1) else {
-                    return Err(DrawError::BadRect.message());
-                };
-                Rect::from_coords(src.rect.min.x, src.rect.min.y, max_x, max_y)
-            } else {
-                let min_x =
-                    i32::try_from(i64::from(p0.x) + (i64::from(area.min.x) - i64::from(r.min.x)))
-                        .map_err(|_| DrawError::BadRect.message())?;
-                let min_y =
-                    i32::try_from(i64::from(p0.y) + (i64::from(area.min.y) - i64::from(r.min.y)))
-                        .map_err(|_| DrawError::BadRect.message())?;
-                let max_x =
-                    i32::try_from(i64::from(p0.x) + (i64::from(area.max.x) - i64::from(r.min.x)))
-                        .map_err(|_| DrawError::BadRect.message())?;
-                let max_y =
-                    i32::try_from(i64::from(p0.y) + (i64::from(area.max.y) - i64::from(r.min.y)))
-                        .map_err(|_| DrawError::BadRect.message())?;
-                Rect::from_coords(min_x, min_y, max_x, max_y)
-            };
-            hook.blit(&BlitCmd { src_res, dst_res, src_rect, dst_point: area.min })?;
+            let src_rect = Rect::from_coords(
+                clip.sp.x,
+                clip.sp.y,
+                clip.sp.x.saturating_add(clip.r.dx()),
+                clip.sp.y.saturating_add(clip.r.dy()),
+            );
+            hook.blit(&BlitCmd { src_res, dst_res, src_rect, dst_point: clip.r.min })?;
             let client = self.client_mut_or(client_id)?;
-            client.push_dirty(area);
+            client.push_dirty(clip.r);
             if let Some((owner_id, owner_rect)) = self.composite_link(client_id, dst_id)
-                && let Some(damaged) = area.intersect(owner_rect)
+                && let Some(damaged) = clip.r.intersect(owner_rect)
                 && let Some(owner) = self.clients.get_mut(&owner_id)
             {
                 owner.add_damage(damaged);
@@ -1797,88 +1829,22 @@ impl DrawDevice {
             return Ok(());
         }
 
-        let op = self.clients.get(&client_id).map_or(OP_SOVERD, |c| c.op);
-        let sample_count = area.width_usize() * area.height_usize();
-        let mut src_samples = Vec::with_capacity(sample_count);
-        let mut mask_samples = Vec::with_capacity(src_samples.capacity());
-        for y in area.min.y..area.max.y {
-            for x in area.min.x..area.max.x {
-                let sx = if src.repl {
-                    Some(src.rect.min.x)
-                } else {
-                    i32::try_from(i64::from(p0.x) + (i64::from(x) - i64::from(r.min.x))).ok()
-                };
-                let sy = if src.repl {
-                    Some(src.rect.min.y)
-                } else {
-                    i32::try_from(i64::from(p0.y) + (i64::from(y) - i64::from(r.min.y))).ok()
-                };
-                let sample = match (sx, sy) {
-                    (Some(sx), Some(sy)) => {
-                        self.clients.get(&client_id).and_then(|c| c.sample(&src, sx, sy))
-                    }
-                    _ => None,
-                };
-                src_samples.push(sample);
-                if let Some(mask) = &mask {
-                    let mx = if mask.repl {
-                        Some(mask.rect.min.x)
-                    } else {
-                        i32::try_from(i64::from(p1.x) + (i64::from(x) - i64::from(r.min.x))).ok()
-                    };
-                    let my = if mask.repl {
-                        Some(mask.rect.min.y)
-                    } else {
-                        i32::try_from(i64::from(p1.y) + (i64::from(y) - i64::from(r.min.y))).ok()
-                    };
-                    let msample = match (mx, my) {
-                        (Some(mx), Some(my)) => {
-                            self.clients.get(&client_id).and_then(|c| c.sample(mask, mx, my))
-                        }
-                        _ => None,
-                    };
-                    mask_samples.push(msample);
-                }
-            }
-        }
-        let mut index = 0;
-        for y in area.min.y..area.max.y {
-            for x in area.min.x..area.max.x {
-                let Some(src_pixel) = src_samples[index] else {
-                    index += 1;
-                    continue;
-                };
-                let coverage = if mask.is_some() {
-                    let Some(mask_pixel) = mask_samples[index] else {
-                        index += 1;
-                        continue;
-                    };
-                    mask.as_ref().map_or(255, |m| m.format.coverage(mask_pixel))
-                } else {
-                    255
-                };
-                index += 1;
-                if coverage == 0 {
-                    continue;
-                }
-                let Some(dst_pixel) =
-                    self.clients.get(&client_id).and_then(|c| c.pixel(dst_id, x, y))
-                else {
-                    continue;
-                };
-                let out = match op {
-                    OP_CLEAR => 0x0000_0000,
-                    OP_S => src_pixel,
-                    _ => blend(src_pixel, dst_pixel, coverage),
-                };
-                let client = self.client_mut_or(client_id)?;
-                client.set_pixel(dst_id, x, y, out);
-            }
-        }
+        let out = composite_rect(client, op, &dst, &src, mask.as_ref(), &clip);
         let client = self.client_mut_or(client_id)?;
-        client.push_dirty(area);
-        client.op = OP_SOVERD;
-        self.mirror_named_pixels(client_id, dst_id, area);
+        if let Some((rect, pixels)) = client.pixels_mut(dst_id) {
+            let w = clip.r.width_usize();
+            for (j, row) in out.chunks_exact(w.max(1)).enumerate() {
+                let y = i64::from(clip.r.min.y) + j as i64;
+                for (i, &px) in row.iter().enumerate() {
+                    let x = i64::from(clip.r.min.x) + i as i64;
+                    if let Some(slot) = pixel_index(rect, x, y).and_then(|at| pixels.get_mut(at)) {
+                        *slot = px;
+                    }
+                }
+            }
+        }
+        client.push_dirty(clip.r);
+        self.mirror_named_pixels(client_id, dst_id, clip.r);
         Ok(())
     }
 }
@@ -1921,67 +1887,34 @@ fn read_rect(packet: &[u8], off: usize) -> Result<Rect> {
     Ok(Rect::from_coords(min_x, min_y, max_x, max_y))
 }
 
+/// Harvey devdraw.c 1467: `b` id[4] screenid[4] refresh[1] chan[4] repl[1]
+/// R[16] clipR[16] color[4].  Harvey reads screenid with BGSHORT, so only
+/// its low 16 bits count.
 fn parse_alloc(packet: &[u8]) -> Result<AllocSpec> {
-    let (id_at, chan_at, repl_at, rect_at, clip_at, color_at, total) = match packet.len() {
-        51 => {
-            let compact = u32::from_le_bytes(packet[10..14].try_into().expect("4"));
-            if format_from_chan(compact).is_some() {
-                (1, 10, 14, 15, 31, 47, 51)
-            } else {
-                (1, 14, 18, 19, 35, 47, 51)
-            }
-        }
-        49 => (1, 8, 12, 13, 29, 45, 49),
-        _ => return Err(DrawError::Truncated.message()),
-    };
-    if packet.len() != total {
-        return Err(DrawError::Truncated.message());
-    }
+    require_len(packet, 51)?;
     Ok(AllocSpec {
-        id: read_u32(packet, id_at)?,
-        chan: read_u32(packet, chan_at)?,
-        repl: packet[repl_at] != 0,
-        rect: read_rect(packet, rect_at)?,
-        clipr: read_rect(packet, clip_at)?,
-        color: read_u32(packet, color_at)?,
+        id: read_u32(packet, 1)?,
+        screen_id: u16::from_le_bytes([packet[5], packet[6]]),
+        chan: read_u32(packet, 10)?,
+        repl: packet[14] != 0,
+        rect: read_rect(packet, 15)?,
+        clipr: read_rect(packet, 31)?,
+        color: read_u32(packet, 47)?,
     })
-}
-
-fn looks_like_alloc51(pending: &[u8]) -> bool {
-    pending.len() >= 14
-        && ((pending[9] <= 2
-            && format_from_chan(u32::from_le_bytes(pending[10..14].try_into().expect("4")))
-                .is_some())
-            || (pending.len() >= 18
-                && format_from_chan(u32::from_le_bytes(pending[14..18].try_into().expect("4")))
-                    .is_some()))
 }
 
 /// The length of the complete packet at the front of `pending`, if any.
 fn packet_len(client: &DrawClient, pending: &[u8]) -> Result<Option<usize>> {
     let Some(&op) = pending.first() else { return Ok(None) };
     let len = match op {
-        b'b' => {
-            if pending.len() >= 51 {
-                51
-            } else if pending.len() == 49 {
-                // A 51-byte packet split at its color word is held for the
-                // last two bytes; a complete classic 49-byte packet is
-                // taken when its header does not look like the r9 layout.
-                if looks_like_alloc51(pending) {
-                    return Ok(None);
-                }
-                49
-            } else {
-                return Ok(None);
-            }
-        }
+        b'b' => 51,
         b'c' => 22,
         b'd' => 45,
         b'D' => 2,
         b'f' => 5,
         b'o' => 21,
         b'O' => 2,
+        b'r' => 21,
         b'v' => 1,
         b'n' => {
             if pending.len() < 6 {
@@ -2054,27 +1987,338 @@ fn push_i32(buf: &mut Vec<u8>, value: i32) {
 // Pixel conversion and software memdraw
 // ---------------------------------------------------------------------------
 
-fn blend(src: u32, dst: u32, coverage: u8) -> u32 {
-    let sa = ((src & 0xFF) * coverage as u32 + 127) / 255;
-    if sa == 0 {
-        return dst;
+/// One image's stored rectangle and row-major `0xRRGGBBAA` pixels.
+struct PixelView<'a> {
+    rect: Rect,
+    pixels: &'a [u32],
+}
+
+impl PixelView<'_> {
+    fn at(&self, x: i64, y: i64) -> u32 {
+        pixel_index(self.rect, x, y).and_then(|at| self.pixels.get(at)).copied().unwrap_or(0)
     }
-    if sa >= 255 {
-        return src;
+}
+
+fn pixel_index(rect: Rect, x: i64, y: i64) -> Option<usize> {
+    let (col, row) = (x - i64::from(rect.min.x), y - i64::from(rect.min.y));
+    if col < 0 || row < 0 || col >= i64::from(rect.dx()) || row >= i64::from(rect.dy()) {
+        return None;
     }
-    let inv = 255 - sa;
-    let sr = (src >> 24) & 0xFF;
-    let sg = (src >> 16) & 0xFF;
-    let sb = (src >> 8) & 0xFF;
-    let dr = (dst >> 24) & 0xFF;
-    let dg = (dst >> 16) & 0xFF;
-    let db = (dst >> 8) & 0xFF;
-    let da = dst & 0xFF;
-    let r = (sr * sa + dr * inv) / 255;
-    let g = (sg * sa + dg * inv) / 255;
-    let b = (sb * sa + db * inv) / 255;
-    let a = sa + da * inv / 255;
-    (r << 24) | (g << 16) | (b << 8) | a
+    (row as usize).checked_mul(rect.width_usize())?.checked_add(col as usize)
+}
+
+/// What `drawclip` reads from one image.
+#[derive(Clone, Copy)]
+struct Geom {
+    rect: Rect,
+    clipr: Rect,
+    repl: bool,
+}
+
+impl Geom {
+    fn of(meta: &ImageMeta) -> Self {
+        Self { rect: meta.rect, clipr: meta.clipr, repl: meta.repl }
+    }
+}
+
+/// libmemdraw `memopaque` (draw.c:80-96), the mask of a draw naming none.
+const OPAQUE_MASK: Geom = Geom {
+    rect: Rect::from_coords(0, 0, 1, 1),
+    clipr: Rect::from_coords(-0x3FF_FFFF, -0x3FF_FFFF, 0x3FF_FFFF, 0x3FF_FFFF),
+    repl: true,
+};
+
+/// The clipped destination rectangle and the source and mask points
+/// matching its minimum, each inside its image's rectangle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DrawClip {
+    r: Rect,
+    sp: Point,
+    mp: Point,
+}
+
+/// A rectangle in i64 so clipping arithmetic cannot overflow.
+#[derive(Clone, Copy)]
+struct Span {
+    min_x: i64,
+    min_y: i64,
+    max_x: i64,
+    max_y: i64,
+}
+
+impl Span {
+    fn of(r: Rect) -> Self {
+        Self {
+            min_x: r.min.x.into(),
+            min_y: r.min.y.into(),
+            max_x: r.max.x.into(),
+            max_y: r.max.y.into(),
+        }
+    }
+
+    fn at(x: i64, y: i64, dx: i64, dy: i64) -> Self {
+        Self { min_x: x, min_y: y, max_x: x + dx, max_y: y + dy }
+    }
+
+    fn dx(&self) -> i64 {
+        self.max_x - self.min_x
+    }
+
+    fn dy(&self) -> i64 {
+        self.max_y - self.min_y
+    }
+
+    /// libdraw `rectclip`: false unless the two overlap (`rectXrect`).
+    fn clip(&mut self, b: Rect) -> bool {
+        let b = Span::of(b);
+        if !(self.min_x < b.max_x
+            && b.min_x < self.max_x
+            && self.min_y < b.max_y
+            && b.min_y < self.max_y)
+        {
+            return false;
+        }
+        self.min_x = self.min_x.max(b.min_x);
+        self.min_y = self.min_y.max(b.min_y);
+        self.max_x = self.max_x.min(b.max_x);
+        self.max_y = self.max_y.min(b.max_y);
+        true
+    }
+}
+
+/// libdraw `drawreplxy`.
+fn replxy(min: i32, max: i32, x: i64) -> i64 {
+    let (min, max) = (i64::from(min), i64::from(max));
+    if max <= min { min } else { min + (x - min).rem_euclid(max - min) }
+}
+
+/// libmemdraw `drawclip` (draw.c:228-316).
+fn drawclip(dst: Geom, r: Rect, src: Geom, p0: Point, mask: Geom, p1: Point) -> Option<DrawClip> {
+    if r.is_empty() {
+        return None;
+    }
+    let split = p0 != p1;
+    let mut dr = Span::of(r);
+    if !dr.clip(dst.rect) || !dr.clip(dst.clipr) {
+        return None;
+    }
+    let (ox, oy) = (dr.min_x - i64::from(r.min.x), dr.min_y - i64::from(r.min.y));
+    let (mut p1x, mut p1y) = (i64::from(p1.x) + ox, i64::from(p1.y) + oy);
+    let (p0x, p0y) = (i64::from(p0.x) + ox, i64::from(p0.y) + oy);
+    let mut sr = Span::at(p0x, p0y, dr.dx(), dr.dy());
+    if (!src.repl && !sr.clip(src.rect)) || !sr.clip(src.clipr) {
+        return None;
+    }
+    if split {
+        p1x += sr.min_x - p0x;
+        p1y += sr.min_y - p0y;
+        let omr = Span::at(p1x, p1y, sr.dx(), sr.dy());
+        let mut mr = omr;
+        if (!mask.repl && !mr.clip(mask.rect)) || !mr.clip(mask.clipr) {
+            return None;
+        }
+        sr.min_x += mr.min_x - omr.min_x;
+        sr.min_y += mr.min_y - omr.min_y;
+        sr.max_x += mr.max_x - omr.max_x;
+        sr.max_y += mr.max_y - omr.max_y;
+        (p1x, p1y) = (mr.min_x, mr.min_y);
+    } else {
+        if (!mask.repl && !sr.clip(mask.rect)) || !sr.clip(mask.clipr) {
+            return None;
+        }
+        (p1x, p1y) = (sr.min_x, sr.min_y);
+    }
+    let (ddx, ddy) = (dr.min_x - p0x, dr.min_y - p0y);
+    let out = Span::at(sr.min_x + ddx, sr.min_y + ddy, sr.dx(), sr.dy());
+    let (mut sx, mut sy) = (sr.min_x, sr.min_y);
+    if src.repl {
+        sx = replxy(src.rect.min.x, src.rect.max.x, sx);
+        sy = replxy(src.rect.min.y, src.rect.max.y, sy);
+    }
+    let mx = replxy(mask.rect.min.x, mask.rect.max.x, p1x);
+    let my = replxy(mask.rect.min.y, mask.rect.max.y, p1y);
+    let i = |v: i64| i32::try_from(v).ok();
+    let r = Rect::from_coords(i(out.min_x)?, i(out.min_y)?, i(out.max_x)?, i(out.max_y)?);
+    if r.is_empty() {
+        return None;
+    }
+    Some(DrawClip { r, sp: Point::new(i(sx)?, i(sy)?), mp: Point::new(i(mx)?, i(my)?) })
+}
+
+/// The pixel of a 1×1 replicated image (memimagedraw's `Simplesrc`/`Simplemask`).
+fn simple_pixel(client: &DrawClient, meta: &ImageMeta) -> Option<u32> {
+    (meta.repl && meta.rect.dx() == 1 && meta.rect.dy() == 1)
+        .then(|| client.pixel(meta.id, meta.rect.min.x, meta.rect.min.y))
+        .flatten()
+}
+
+/// `pixelbits(..) == ~0`: every bit of a `depth`-bit pixel set.
+const fn all_ones(depth: u32) -> u32 {
+    if depth >= 32 { u32::MAX } else { (1 << depth) - 1 }
+}
+
+/// draw.c `MUL`: `a*b/255` rounded to nearest.
+const fn mul(a: u32, b: u32) -> u32 {
+    let t = a * b + 128;
+    (t + (t >> 8)) >> 8
+}
+
+/// draw.c `MUL2`: `(u*v + x*y)/255`, rounded once.
+const fn mul2(u: u32, v: u32, x: u32, y: u32) -> u32 {
+    let t = u * v + x * y + 128;
+    (t + (t >> 8)) >> 8
+}
+
+/// One pixel of the byte-path calculators (draw.c:810-1049): `s` and `d`
+/// are premultiplied r,g,b,a, `m` the mask coverage.  Results are stored
+/// as `uchar`, so channels wrap exactly as memdraw's do.
+fn composite(op: u8, s: [u32; 4], m: u32, d: [u32; 4]) -> [u32; 4] {
+    let (sa, da) = (s[3], d[3]);
+    let out = match op {
+        OP_CLEAR => [0; 4],
+        OP_D => d,
+        OP_DOUTS | OP_DINS => {
+            let fd = mul(sa, m);
+            let fd = if op == OP_DOUTS { 255 - fd } else { fd };
+            d.map(|c| mul(fd, c))
+        }
+        OP_SOUTD | OP_SIND | OP_S => {
+            let fs = match op {
+                OP_S => m,
+                OP_SOUTD => mul(m, 255 - da),
+                _ => mul(m, da),
+            };
+            s.map(|c| mul(fs, c))
+        }
+        OP_SOVERD => {
+            let fd = 255 - mul(sa, m);
+            core::array::from_fn(|i| mul2(m, s[i], fd, d[i]))
+        }
+        _ => {
+            let fs = if op == OP_SATOPD { mul(m, da) } else { mul(m, 255 - da) };
+            let fd = match op {
+                OP_DOVERS => 255,
+                OP_DATOPS => mul(sa, m),
+                _ => 255 - mul(sa, m),
+            };
+            core::array::from_fn(|i| mul2(fs, s[i], fd, d[i]))
+        }
+    };
+    out.map(|c| c & 0xFF)
+}
+
+/// How memdraw's readers see one stored pixel: channels a format lacks read
+/// as 0 (r,g,b) or 255 (alpha), and a grey destination reads colour as RGB2K.
+#[derive(Clone, Copy)]
+struct Reader {
+    no_colour: bool,
+    grey: bool,
+}
+
+impl Reader {
+    fn new(format: PixelFormat, grey: bool) -> Self {
+        let no_colour = !format.has(CRED) && !format.has(CGREY) && !format.has(CMAP);
+        Self { no_colour, grey }
+    }
+
+    fn read(self, px: u32) -> [u32; 4] {
+        let (mut r, mut g, mut b) = (px >> 24, (px >> 16) & 0xFF, (px >> 8) & 0xFF);
+        if self.no_colour {
+            (r, g, b) = (0, 0, 0);
+        }
+        if self.grey {
+            let k = rgb2k(r, g, b);
+            (r, g, b) = (k, k, k);
+        }
+        [r, g, b, px & 0xFF]
+    }
+}
+
+/// Mask coverage (draw.c:711-731): the alpha channel, else the grey value.
+fn coverage(format: PixelFormat, reader: Reader, px: u32) -> u32 {
+    let [r, g, b, a] = reader.read(px);
+    if format.has(CALPHA) { a } else { rgb2k(r, g, b) }
+}
+
+/// How a computed pixel is stored, as the destination's `writebyte` would.
+#[derive(Clone, Copy)]
+enum Store {
+    Exact,
+    Opaque,
+    Normalize,
+}
+
+impl Store {
+    fn of(format: PixelFormat) -> Self {
+        let bytes = [24u32, 16, 8, 0].iter().all(|&s| {
+            let c = (format.chan() >> s) & 0xFF;
+            c == 0 || c & 15 == 8
+        });
+        if !bytes || format.has(CMAP) || !(format.has(CRED) || format.has(CGREY)) {
+            Store::Normalize
+        } else if format.has(CALPHA) {
+            Store::Exact
+        } else {
+            Store::Opaque
+        }
+    }
+
+    fn put(self, format: PixelFormat, cmap: &[u8], [r, g, b, a]: [u32; 4]) -> u32 {
+        let px = (r << 24) | (g << 16) | (b << 8) | a;
+        match self {
+            Store::Exact => px,
+            Store::Opaque => px | 0xFF,
+            Store::Normalize => format.normalize(px, cmap),
+        }
+    }
+}
+
+/// memimagedraw's software path over a clipped draw: the new destination
+/// pixels of `clip.r`, row-major.
+fn composite_rect(
+    client: &DrawClient,
+    op: u8,
+    dst: &ImageMeta,
+    src: &ImageMeta,
+    mask: Option<&ImageMeta>,
+    clip: &DrawClip,
+) -> Vec<u32> {
+    let (Some(dv), Some(sv)) = (client.view(dst.id), client.view(src.id)) else {
+        return Vec::new();
+    };
+    let mv = mask.and_then(|m| Some((m, client.view(m.id)?)));
+    let grey = dst.format.has(CGREY);
+    let (sread, dread) = (Reader::new(src.format, grey), Reader::new(dst.format, false));
+    let mread = mask.map(|m| Reader::new(m.format, false));
+    let put = Store::of(dst.format);
+    let wrap = |g: &ImageMeta, start: i32, off: i64, x: bool| {
+        let v = i64::from(start) + off;
+        match (g.repl, x) {
+            (false, _) => v,
+            (true, true) => replxy(g.rect.min.x, g.rect.max.x, v),
+            (true, false) => replxy(g.rect.min.y, g.rect.max.y, v),
+        }
+    };
+    let (w, h) = (clip.r.width_usize(), clip.r.height_usize());
+    let mut out = Vec::with_capacity(w * h);
+    for j in 0..h as i64 {
+        let y = i64::from(clip.r.min.y) + j;
+        let sy = wrap(src, clip.sp.y, j, false);
+        let my = mask.map_or(0, |m| wrap(m, clip.mp.y, j, false));
+        for i in 0..w as i64 {
+            let x = i64::from(clip.r.min.x) + i;
+            let s = sread.read(sv.at(wrap(src, clip.sp.x, i, true), sy));
+            let m = match (&mv, mread) {
+                (Some((meta, view)), Some(reader)) => {
+                    coverage(meta.format, reader, view.at(wrap(meta, clip.mp.x, i, true), my))
+                }
+                _ => 255,
+            };
+            let d = dread.read(dv.at(x, y));
+            out.push(put.put(dst.format, &client.colormap, composite(op, s, m, d)));
+        }
+    }
+    out
 }
 
 /// Plan 9's compressed image stream (`_cloadmemimage`): a literal run is
@@ -2209,32 +2453,219 @@ fn ctl_field(record: &mut Vec<u8>, text: impl Into<String>) {
     record[at..at + text.len()].copy_from_slice(text.as_bytes());
 }
 
-fn draw_ctl(client: &DrawClient) -> Vec<u8> {
-    let screen = &client.screen;
-    let (img_id, chan, repl, rect, clipr) = client
-        .last_named_id
-        .and_then(|id| client.images.get(&id))
-        .map_or((0, screen.chan, screen.repl, screen.rect, screen.clipr), |img| {
-            (img.id, img.chan, img.repl, img.rect, img.clipr)
-        });
-    let mut record = Vec::with_capacity(144);
-    ctl_field(&mut record, client.id.to_string());
-    ctl_field(&mut record, img_id.to_string());
-    ctl_field(&mut record, chan_to_str(chan).unwrap_or_default());
-    ctl_field(&mut record, if repl { "1" } else { "0" });
-    for value in [
-        rect.min.x,
-        rect.min.y,
-        rect.max.x,
-        rect.max.y,
-        clipr.min.x,
-        clipr.min.y,
-        clipr.max.x,
-        clipr.max.y,
-    ] {
-        ctl_field(&mut record, value.to_string());
+// -- the per-client files: ctl, data readback, refresh, colormap (draw(3)) --
+
+impl DrawClient {
+    /// The 144-byte info block for `infoid` (Harvey devdraw.c 1182-1205).
+    fn ctl_record(&self) -> Result<Vec<u8>> {
+        let id = self.infoid.ok_or(DrawError::BadImage(0).message())?;
+        let meta = self.meta(id).ok_or(DrawError::BadImage(id).message())?;
+        let mut record = Vec::with_capacity(CTL_RECORD);
+        ctl_field(&mut record, self.id.to_string());
+        ctl_field(&mut record, id.to_string());
+        ctl_field(&mut record, chan_to_str(meta.chan).unwrap_or_default());
+        ctl_field(&mut record, if meta.repl { "1" } else { "0" });
+        let (r, c) = (meta.rect, meta.clipr);
+        for value in [r.min.x, r.min.y, r.max.x, r.max.y, c.min.x, c.min.y, c.max.x, c.max.y] {
+            ctl_field(&mut record, value.to_string());
+        }
+        Ok(record)
     }
-    record
+
+    /// One `ctl` read: the whole block, after which `infoid` is spent.
+    fn read_ctl(&mut self, buf: &mut [u8]) -> Result<u64> {
+        if buf.len() < CTL_RECORD {
+            return Err("devdraw: draw read too short");
+        }
+        let record = self.ctl_record()?;
+        self.infoid = None;
+        buf[..record.len()].copy_from_slice(&record);
+        Ok(record.len() as u64)
+    }
+
+    /// One `data` read: the pending `'r'` result, whole and once.
+    fn read_data(&mut self, buf: &mut [u8]) -> Result<u64> {
+        let Some(data) = self.readdata.as_ref() else {
+            return Err("devdraw: no draw data");
+        };
+        if buf.len() < data.len() {
+            return Err("devdraw: draw read too short");
+        }
+        let data = self.readdata.take().unwrap_or_default();
+        buf[..data.len()].copy_from_slice(&data);
+        Ok(data.len() as u64)
+    }
+
+    /// libmemdraw `unloadmemimage`: `r` of image `id` in its channel's
+    /// memory order, `bytesperline(r) × Dy(r)` bytes (`'r'`, devdraw.c 1919).
+    fn unload(&self, id: u32, r: Rect) -> Result<Vec<u8>> {
+        let meta = self.meta(id).ok_or(DrawError::BadImage(id).message())?;
+        let inside = r.min.x >= meta.rect.min.x
+            && r.min.y >= meta.rect.min.y
+            && r.max.x <= meta.rect.max.x
+            && r.max.y <= meta.rect.max.y
+            && r.min.x <= r.max.x
+            && r.min.y <= r.max.y;
+        if !inside {
+            return Err("devdraw: readimage outside image");
+        }
+        let format = meta.format;
+        let bpl = bytes_per_line(r, format.depth());
+        let mut out = alloc::vec![0u8; format.data_len(r).ok_or(DrawError::BadRect.message())?];
+        for (row, y) in out.chunks_exact_mut(bpl.max(1)).zip(r.min.y..r.max.y) {
+            for x in r.min.x..r.max.x {
+                let pixel = self.pixel(id, x, y).unwrap_or(0);
+                format.write_wire(row, r, x, format.encode(pixel, &self.colormap));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Harvey `drawrefresh`: one record per image, rects combined.
+    fn queue_refresh(&mut self, id: u32, r: Rect) {
+        if let Some((_, acc)) = self.refresh.iter_mut().find(|(img, _)| *img == id) {
+            *acc = Rect::from_coords(
+                acc.min.x.min(r.min.x),
+                acc.min.y.min(r.min.y),
+                acc.max.x.max(r.max.x),
+                acc.max.y.max(r.max.y),
+            );
+        } else {
+            self.refresh.push((id, r));
+        }
+        self.sync_refresh_wake();
+    }
+
+    /// Whole 20-byte records that fit `buf`, or `None` when none are queued.
+    fn read_refresh(&mut self, buf: &mut [u8]) -> Result<Option<u64>> {
+        if buf.len() < REFRESH_RECORD {
+            return Err("devdraw: refresh reads take 20-byte records");
+        }
+        if self.refresh.is_empty() {
+            return Ok(None);
+        }
+        let take = self.refresh.len().min(buf.len() / REFRESH_RECORD);
+        let mut bytes = Vec::with_capacity(take * REFRESH_RECORD);
+        for (id, r) in self.refresh.drain(..take) {
+            bytes.extend_from_slice(&id.to_le_bytes());
+            for v in [r.min.x, r.min.y, r.max.x, r.max.y] {
+                push_i32(&mut bytes, v);
+            }
+        }
+        buf[..bytes.len()].copy_from_slice(&bytes);
+        self.sync_refresh_wake();
+        Ok(Some(bytes.len() as u64))
+    }
+
+    /// The blocking reader's step: read, or register as a waiter.
+    fn poll_refresh(&mut self, buf: &mut [u8], waiting: &mut bool) -> Result<Option<u64>> {
+        let got = self.read_refresh(buf)?;
+        if got.is_some() == *waiting {
+            *waiting = !*waiting;
+            self.set_refresh_waiting(*waiting);
+        }
+        Ok(got)
+    }
+
+    fn set_refresh_waiting(&mut self, on: bool) {
+        self.refresh_waiters =
+            if on { self.refresh_waiters + 1 } else { self.refresh_waiters.saturating_sub(1) };
+        self.sync_refresh_wake();
+    }
+
+    fn sync_refresh_wake(&mut self) {
+        let want = self.refresh_waiters != 0 && !self.refresh.is_empty();
+        if want != self.refresh_wake {
+            self.refresh_wake = want;
+            if want {
+                REFRESH_WAKE.fetch_add(1, Ordering::Release);
+            } else {
+                REFRESH_WAKE.fetch_sub(1, Ordering::Release);
+            }
+        }
+    }
+
+    /// 256 lines of `"%11d %11lud %11lud %11lud\n"` (devdraw.c 1207-1222).
+    fn colormap_text(&self) -> Vec<u8> {
+        let mut text = Vec::with_capacity(256 * COLORMAP_LINE);
+        for (index, rgb) in self.colormap.chunks_exact(3).take(256).enumerate() {
+            ctl_field(&mut text, index.to_string());
+            for &v in rgb {
+                ctl_field(&mut text, v.to_string());
+            }
+            if let Some(last) = text.last_mut() {
+                *last = b'\n';
+            }
+        }
+        text
+    }
+
+    /// Text `index r g b` lines (devdraw.c 1307-1341).  Bytes after the
+    /// last newline, or a line over 127 bytes, are left unconsumed.
+    fn write_colormap(&mut self, buf: &[u8]) -> Result<u64> {
+        let mut used = 0;
+        while used < buf.len() {
+            let window = &buf[used..buf.len().min(used + 127)];
+            let Some(nl) = window.iter().position(|&b| b == b'\n') else { break };
+            let line = core::str::from_utf8(&window[..nl]).map_err(|_| "devdraw: bad colormap")?;
+            used += nl + 1;
+            let mut fields = line.split_ascii_whitespace().map(|f| strtoul0(f.as_bytes()));
+            let mut next = || fields.next().flatten().ok_or("devdraw: bad colormap line");
+            let (i, r, g, b) = (next()?, next()?, next()?, next()?);
+            if i > 255 || r > 255 || g > 255 || b > 255 {
+                return Err("devdraw: bad colormap line");
+            }
+            let at = 3 * i as usize;
+            self.colormap[at..at + 3].copy_from_slice(&[r as u8, g as u8, b as u8]);
+        }
+        Ok(used as u64)
+    }
+}
+
+impl Drop for DrawClient {
+    fn drop(&mut self) {
+        if self.refresh_wake {
+            REFRESH_WAKE.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+impl PixelFormat {
+    /// The inverse of [`Self::read_wire`]: store `val` at column `x`.
+    fn write_wire(self, row: &mut [u8], r: Rect, x: i32, val: u32) {
+        let d = i64::from(self.depth);
+        if d >= 8 {
+            let bpp = (d / 8) as usize;
+            let at = (i64::from(x) - i64::from(r.min.x)) as usize * bpp;
+            row[at..at + bpp].copy_from_slice(&val.to_le_bytes()[..bpp]);
+            return;
+        }
+        let bit = i64::from(x) * d - (i64::from(r.min.x) * d).div_euclid(8) * 8;
+        let shift = 8 - d - bit % 8;
+        let mask = ((1u32 << d) - 1) as u8;
+        let byte = &mut row[(bit / 8) as usize];
+        *byte = (*byte & !(mask << shift)) | (((val as u8) & mask) << shift);
+    }
+}
+
+/// C `strtoul(s, &end, 0)` for one non-negative token; `None` without a digit.
+fn strtoul0(s: &[u8]) -> Option<u32> {
+    let s = s.strip_prefix(b"+").unwrap_or(s);
+    let (base, digits) = match s {
+        [b'0', b'x' | b'X', rest @ ..] if rest.first().is_some_and(u8::is_ascii_hexdigit) => {
+            (16, rest)
+        }
+        [b'0', ..] => (8, s),
+        _ => (10, s),
+    };
+    let mut value = 0u64;
+    let mut any = false;
+    for &c in digits {
+        let Some(v) = (c as char).to_digit(base) else { break };
+        value = (value * u64::from(base) + u64::from(v)).min(u64::from(u32::MAX));
+        any = true;
+    }
+    any.then_some(value as u32)
 }
 
 // ---------------------------------------------------------------------------
@@ -2453,13 +2884,14 @@ pub fn push_mouse(x: i32, y: i32, buttons: i32, mods: u8) {
     queue_mouse(b'm', x, y, buttons, mods);
 }
 
+/// The tick's display-event test: mouse records, or a blocked `refresh` reader with records.
 pub fn mouse_pending() -> bool {
     let pending = {
         let node = LockNode::new();
         MOUSE.lock(&node).pending()
     };
     let node = LockNode::new();
-    pending || MOUSEX.lock(&node).ring.pending()
+    pending || MOUSEX.lock(&node).ring.pending() || REFRESH_WAKE.load(Ordering::Acquire) != 0
 }
 
 fn push_resize_mouse(width: u32, height: u32) {
@@ -2611,7 +3043,7 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
         let ms = crate::smp::ticks() as u32;
         MOUSEX.lock(&LockNode::new()).open(ms)?;
     }
-    if qid_node(opened.qid.path) == NODE_NEW {
+    if qid_node(c.qid.path) == NODE_NEW {
         let _ = with_device(|device| {
             device.clients.remove(&0);
             device.cons_x = 0;
@@ -2631,8 +3063,35 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
     if qid_node(c.qid.path) == NODE_MOUSEX {
         return Ok(read_mousex(buf));
     }
+    if qid_node(c.qid.path) == NODE_REFRESH {
+        let n = read_refresh(qid_client(c.qid.path), buf)?;
+        c.offset = c.offset.saturating_add(n);
+        return Ok(n);
+    }
     let _ = crate::devgpu::poll_resize();
     with_device(|device| device.read(c, buf, offset))
+}
+
+/// Harvey's `refresh` read: sleep until a record is queued.  The tick
+/// wakes the reader through [`mouse_pending`] while `REFRESH_WAKE` is set.
+fn read_refresh(id: u32, buf: &mut [u8]) -> Result<u64> {
+    let mut waiting = false;
+    let got = loop {
+        let _ = crate::devgpu::poll_resize();
+        crate::smp::prepare_block();
+        match with_device(|device| device.client_mut_or(id)?.poll_refresh(buf, &mut waiting)) {
+            Ok(Some(n)) => break Ok(n),
+            Ok(None) => crate::devcons::block_current(),
+            Err(e) => break Err(e),
+        }
+    };
+    if waiting {
+        let _ = with_device(|device| {
+            device.client_mut_or(id)?.set_refresh_waiting(false);
+            Ok(())
+        });
+    }
+    got
 }
 
 /// Write a node at an offset.
@@ -2682,6 +3141,9 @@ impl DrawDevice {
         ) && let Some(client) = self.clients.get_mut(&qid_client(path))
         {
             client.refs += 1;
+            if node == NODE_CTL {
+                client.ctl_refs += 1;
+            }
         }
     }
 
@@ -2732,7 +3194,7 @@ impl DrawDevice {
 
 /// The boot gate's `#i` proof: attach, `new`, one image, one draw to the
 /// screen, the `'v'` flush (which reaches the live 2D scanout when one is
-/// published), and the refresh stream's rect.  Boot context, once.
+/// published), and an `'r'` readback of the drawn rect.  Boot context, once.
 pub fn boot_check() -> Result<()> {
     let (client, width, height, pending) = with_device(|device| {
         let root = device.attach();
@@ -2741,8 +3203,8 @@ pub fn boot_check() -> Result<()> {
         let client = qid_client(opened.qid.path);
         let dir = device.walk(&root, alloc::format!("{client}").as_bytes())?;
         let data = device.walk(&dir, b"data")?;
-        let mut data = device.open(&data, OWRITE)?;
-        // `b`: id 1, RGBA32, 64x64 at the origin, opaque red.
+        let mut data = device.open(&data, ORDWR)?;
+        // `b`: id 1, RGBA32, 64x64 at the origin, premultiplied transparent.
         let mut alloc = alloc::vec![0u8; 51];
         alloc[0] = b'b';
         alloc[1..5].copy_from_slice(&1u32.to_le_bytes());
@@ -2750,7 +3212,7 @@ pub fn boot_check() -> Result<()> {
         alloc[14] = 0;
         alloc[15..31].copy_from_slice(&rect_bytes(Rect::from_coords(0, 0, 64, 64)));
         alloc[31..47].copy_from_slice(&rect_bytes(Rect::from_coords(0, 0, 64, 64)));
-        alloc[47..51].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+        alloc[47..51].copy_from_slice(&0u32.to_le_bytes());
         device.write(&mut data, &alloc, 0)?;
         // `d`: image 1 onto the screen (id 0), no mask, 64x64 at (0,0).
         let mut draw = alloc::vec![0u8; 45];
@@ -2764,21 +3226,22 @@ pub fn boot_check() -> Result<()> {
         device.write(&mut data, &draw, 0)?;
         // `v`: the flush boundary.
         device.write(&mut data, b"v", 0)?;
-        let refresh = device.walk(&dir, b"refresh")?;
-        let mut refresh = device.open(&refresh, OREAD)?;
-        let mut rects = [0u8; 64];
-        let n = device.read(&mut refresh, &mut rects, 0)? as usize;
-        if n < 16 {
-            return Err("devdraw: no refresh rect after the flush");
+        // `r` + data read: the screen's top-left and bottom-right drawn pixels.
+        let mut read = alloc::vec![b'r'];
+        read.extend_from_slice(&0u32.to_le_bytes());
+        read.extend_from_slice(&rect_bytes(Rect::from_coords(0, 0, 64, 64)));
+        device.write(&mut data, &read, 0)?;
+        let mut pixels = alloc::vec![0u8; 64 * 64 * 4];
+        if device.read(&mut data, &mut pixels, 0)? as usize != pixels.len() {
+            return Err("devdraw: readback is not the drawn 64x64");
         }
-        let rect = Rect::from_coords(
-            i32::from_le_bytes(rects[0..4].try_into().expect("4")),
-            i32::from_le_bytes(rects[4..8].try_into().expect("4")),
-            i32::from_le_bytes(rects[8..12].try_into().expect("4")),
-            i32::from_le_bytes(rects[12..16].try_into().expect("4")),
-        );
-        if rect.dx() != 64 || rect.dy() != 64 {
-            return Err("devdraw: the flushed rect is not the drawn 64x64");
+        let fb = device.client(client).ok_or("devdraw: boot client vanished")?.framebuffer();
+        let corner = |at: usize, x, y| {
+            fb.pixel(x, y).map(u32::to_le_bytes).as_ref().map(<[u8; 4]>::as_slice)
+                == pixels.get(at..at + 4)
+        };
+        if !corner(0, 0, 0) || !corner(pixels.len() - 4, 63, 63) {
+            return Err("devdraw: readback differs from the flushed screen");
         }
         Ok((client, device.width, device.height, device.pending_flush.take()))
     })?;
@@ -3022,7 +3485,7 @@ mod resize_tests {
     }
 
     #[test]
-    fn new_control_record_is_144_bytes_and_new_accepts_draw_writes() {
+    fn new_control_record_is_144_bytes_and_new_is_the_ctl_fd() {
         let mut device = DrawDevice::with_screen(1024, 768);
         let root = device.attach();
         let new = device.walk(&root, b"new").expect("walk new");
@@ -3030,6 +3493,11 @@ mod resize_tests {
         let mut record = [0u8; 144];
         assert_eq!(device.read(&mut opened, &mut record, u64::MAX).expect("read ctl"), 144);
         assert_eq!(opened.offset, 144);
+        assert_eq!(qid_node(opened.qid.path), NODE_CTL, "Harvey: new opens as ctl");
+        assert!(device.write(&mut opened, b"v", 0).is_err(), "the new fd takes no draw data");
+        let dir = device.walk(&root, qid_client(opened.qid.path).to_string().as_bytes());
+        let data = device.walk(&dir.expect("client dir"), b"data").expect("walk data");
+        let mut opened = device.open(&data, ORDWR).expect("open data");
         assert_eq!(record.chunks_exact(12).count(), 12);
         assert!(record.chunks_exact(12).any(|field| field == b"   r8g8b8a8 "));
         assert!(record.chunks_exact(12).any(|field| field == b"       1024 "));
@@ -3039,9 +3507,9 @@ mod resize_tests {
         let mut alloc = [0u8; 51];
         alloc[0] = b'b';
         alloc[1..5].copy_from_slice(&1u32.to_le_bytes());
-        alloc[14..18].copy_from_slice(&CHAN_RGBA32.to_le_bytes());
-        alloc[19..35].copy_from_slice(&rect_bytes(Rect::from_coords(0, 0, 16, 16)));
-        alloc[35..51].copy_from_slice(&rect_bytes(Rect::from_coords(0, 0, 16, 16)));
+        alloc[10..14].copy_from_slice(&CHAN_RGBA32.to_le_bytes());
+        alloc[15..31].copy_from_slice(&rect_bytes(Rect::from_coords(0, 0, 16, 16)));
+        alloc[31..47].copy_from_slice(&rect_bytes(Rect::from_coords(0, 0, 16, 16)));
         device.write(&mut opened, &alloc, 0).expect("client-library alloc layout");
         let client = device.client(client_id).expect("client");
         assert_eq!(client.image(1).expect("allocated image").rect, Rect::from_coords(0, 0, 16, 16));
@@ -3068,23 +3536,38 @@ mod resize_tests {
         let dir = device.walk(&root, client_id.to_string().as_bytes()).expect("client dir");
         let refresh = device.walk(&dir, b"refresh").expect("refresh");
         let mut refresh = device.open(&refresh, OREAD).expect("open refresh");
-        let mut bytes = [0u8; 16];
-        assert_eq!(device.read(&mut refresh, &mut bytes, 0).expect("read refresh"), 16);
-        assert_eq!(
-            Rect::from_coords(
-                i32::from_le_bytes(bytes[0..4].try_into().expect("4")),
-                i32::from_le_bytes(bytes[4..8].try_into().expect("4")),
-                i32::from_le_bytes(bytes[8..12].try_into().expect("4")),
-                i32::from_le_bytes(bytes[12..16].try_into().expect("4")),
-            ),
-            Rect::from_coords(0, 0, 128, 96)
-        );
+        let mut bytes = [0u8; 40];
+        assert_eq!(device.read(&mut refresh, &mut bytes, 0).expect("read refresh"), 20);
+        let mut want = 0u32.to_le_bytes().to_vec();
+        want.extend_from_slice(&rect_bytes(Rect::from_coords(0, 0, 128, 96)));
+        assert_eq!(&bytes[..20], &want[..], "id 0, then the new screen rect");
+        assert!(device.read(&mut refresh, &mut bytes, 0).is_err(), "drained: a live read blocks");
 
         device.resize_screen(32, 32, 8);
         let client = device.client(client_id).expect("shrunk client");
         assert_eq!(client.fb.pixel(3, 4), Some(0x1122_3344));
         assert_eq!(client.fb.pixel(40, 40), None);
         assert_eq!(client.screen.gpu_res_id, Some(8));
+    }
+}
+
+#[cfg(test)]
+mod refresh_wake_tests {
+    use super::*;
+
+    #[test]
+    fn the_tick_wakes_only_a_waiting_reader_with_records() {
+        let mut client = DrawClient::new(1, 8, 8, None);
+        let mut buf = [0u8; REFRESH_RECORD];
+        let mut waiting = false;
+        assert_eq!(client.poll_refresh(&mut buf, &mut waiting), Ok(None));
+        assert!(waiting && client.refresh_waiters == 1 && !client.refresh_wake);
+        client.queue_refresh(0, Rect::from_coords(0, 0, 8, 8));
+        assert!(client.refresh_wake, "a record for a sleeping reader wakes the tick");
+        assert_eq!(client.poll_refresh(&mut buf, &mut waiting), Ok(Some(20)));
+        assert!(!waiting && client.refresh_waiters == 0 && !client.refresh_wake);
+        client.queue_refresh(0, Rect::from_coords(0, 0, 4, 4));
+        assert!(!client.refresh_wake, "unread records with no reader cost no wakes");
     }
 }
 
@@ -3184,7 +3667,8 @@ mod composite_tests {
         let mut dev = DrawDevice::with_screen(64, 64);
         let (owner, owner_new) = new_client(&mut dev);
         let mut owner_data = open_file(&mut dev, owner, b"data", OWRITE);
-        let mut owner_ctl = open_file(&mut dev, owner, b"ctl", ORDWR);
+        let mut owner_ctl = owner_new.dup();
+        dev.ref_open(owner_ctl.qid.path);
         if composite {
             dev.write(&mut owner_ctl, b"composite on\n", 0).expect("composite on");
         }
@@ -3294,7 +3778,7 @@ mod composite_tests {
         child_load(&mut f, 5, r);
         f.dev.write(&mut f.child_data, b"v", 0).expect("child flush");
         assert!(f.dev.pending_flush.is_none());
-        assert_eq!(f.dev.client(f.child).expect("child").refresh, [r]);
+        assert!(f.dev.client(f.child).expect("child").refresh.is_empty(), "v queues no refresh");
         f.dev.write(&mut f.owner_data, b"v", 0).expect("owner flush");
         assert_eq!(flush_fb(&f.dev), Some(fb_of(&f.dev, f.owner)));
     }
@@ -3314,10 +3798,12 @@ mod composite_tests {
         let calls = Rc::new(RefCell::new(Vec::new()));
         f.dev.set_host_blit(Box::new(FakeBlit(Rc::clone(&calls))));
         let mut damage = open_file(&mut f.dev, f.owner, b"damage", OREAD);
-        let mut child_ctl = open_file(&mut f.dev, f.child, b"ctl", ORDWR);
+        let mut child_ctl = f.child_new.dup();
         f.dev.write(&mut f.child_data, &alloc(2, WIN, false, RED), 0).expect("src");
         f.dev.write(&mut child_ctl, b"bind-gpu 5 100\nbind-gpu 2 101\n", 0).expect("bind");
         let r = Rect::from_coords(4, 4, 12, 12);
+        // S is a straight copy for any source; SoverD only for an opaque one.
+        f.dev.write(&mut f.child_data, &[b'O', OP_S], 0).expect("op S");
         f.dev.write(&mut f.child_data, &draw(5, 2, r), 0).expect("blit");
         assert_eq!(calls.borrow().len(), 1);
         assert_eq!(f.dev.client(f.owner).expect("owner").pixel(1, 5, 5), Some(BLACK));
@@ -3519,11 +4005,15 @@ mod chan_tests {
     const RED: u32 = 0xFF00_00FF;
     const BLUE: u32 = 0x0000_FFFF;
 
+    /// A client and its `data` chan (the `new` chan is its ctl).
     fn client(dev: &mut DrawDevice) -> (u32, Chan) {
         let root = dev.attach();
         let new = dev.walk(&root, b"new").expect("walk new");
         let opened = dev.open(&new, ORDWR).expect("open new");
-        (qid_client(opened.qid.path), opened)
+        let id = qid_client(opened.qid.path);
+        let dir = dev.walk(&root, id.to_string().as_bytes()).expect("client dir");
+        let data = dev.walk(&dir, b"data").expect("walk data");
+        (id, dev.open(&data, ORDWR).expect("open data"))
     }
 
     fn alloc(id: u32, chan: u32, rect: Rect, repl: bool, color: u32) -> Vec<u8> {
@@ -3591,7 +4081,8 @@ mod chan_tests {
     #[test]
     fn ctl_reports_the_screen_chan_string() {
         let mut dev = DrawDevice::with_screen(8, 8);
-        let (_, mut new) = client(&mut dev);
+        let new = dev.walk(&dev.attach(), b"new").expect("walk new");
+        let mut new = dev.open(&new, ORDWR).expect("open new");
         let mut record = [0u8; 144];
         assert_eq!(dev.read(&mut new, &mut record, 0).expect("ctl"), 144);
         assert_eq!(&record[24..36], b"   r8g8b8a8 ");
@@ -3694,11 +4185,113 @@ mod chan_tests {
         assert_eq!(dev.client(id).expect("client").pending.len(), 37, "37 bytes is a short d");
     }
 
+    fn unhex(s: &str) -> Vec<u8> {
+        let digits: Vec<u8> = s.bytes().filter(u8::is_ascii_hexdigit).collect();
+        digits
+            .chunks_exact(2)
+            .map(|d| u8::from_str_radix(core::str::from_utf8(d).expect("hex"), 16).expect("hex"))
+            .collect()
+    }
+
+    // Harvey devdraw.c 1467: b id[4]@1 screenid[4]@5 refresh[1]@9 chan[4]@10
+    // repl[1]@14 R[16]@15 clipR[16]@31 color[4]@47.
+    const B_XRGB32: &str = "62 07000000 00000000 00 28180868 00 \
+        01000000 02000000 09000000 0a000000 00000000 00000000 04000000 04000000 44332211";
+    const B_GREY8_REPL: &str = "62 08000000 00000000 00 38000000 01 \
+        00000000 00000000 01000000 01000000 f0ffffff f0ffffff 10000000 10000000 ffffffff";
+    const B_CMAP8: &str = "62 09000000 00000000 00 58000000 00 \
+        00000000 00000000 02000000 02000000 00000000 00000000 02000000 02000000 000000ff";
+
+    #[test]
+    fn b_golden_bytes_use_the_harvey_offsets() {
+        let mut dev = DrawDevice::with_screen(8, 8);
+        let (id, mut new) = client(&mut dev);
+        for golden in [B_XRGB32, B_GREY8_REPL, B_CMAP8] {
+            let p = unhex(golden);
+            assert_eq!(p.len(), 51);
+            dev.write(&mut new, &p, 0).expect("canonical b");
+        }
+        let c = dev.client(id).expect("client");
+        assert!(c.pending.is_empty());
+        let x = c.image(7).expect("xrgb32");
+        assert_eq!((x.chan, x.repl), (CHAN_XRGB32, false));
+        assert_eq!(x.rect, Rect::from_coords(1, 2, 9, 10));
+        assert_eq!(x.clipr, Rect::from_coords(1, 2, 4, 4), "clipr clipped to r");
+        assert_eq!(c.pixel(7, 1, 2), Some(0x1122_33FF));
+        let k = c.image(8).expect("grey8");
+        assert_eq!((k.chan, k.repl), (CHAN_GREY8, true));
+        assert_eq!(k.clipr, Rect::from_coords(-16, -16, 16, 16), "repl keeps clipr");
+        assert_eq!(c.pixel(8, 0, 0), Some(0xFFFF_FFFF));
+        let m = c.image(9).expect("cmap8");
+        assert_eq!((m.chan, m.rect), (CHAN_CMAP8, Rect::from_coords(0, 0, 2, 2)));
+        let r = Rect::from_coords(1, 2, 9, 10);
+        let mut helper = alloc(7, CHAN_XRGB32, r, false, 0x1122_3344);
+        helper[31..47].copy_from_slice(&rect_bytes(Rect::from_coords(0, 0, 4, 4)));
+        assert_eq!(helper, unhex(B_XRGB32));
+    }
+
+    #[test]
+    fn b_with_a_screen_id_is_an_unknown_screen() {
+        let mut dev = DrawDevice::with_screen(8, 8);
+        let (id, mut new) = client(&mut dev);
+        let mut p = unhex(B_XRGB32);
+        p[5] = 1;
+        p[9] = 1;
+        assert_eq!(dev.write(&mut new, &p, 0), Err("devdraw: unknown id for draw screen"));
+        assert!(dev.client(id).expect("client").image(7).is_none());
+        // Harvey reads screenid with BGSHORT; refresh only matters with a screen.
+        p[5] = 0;
+        p[7] = 1;
+        p[9] = 7;
+        dev.write(&mut new, &p, 0).expect("screen id 0x10000 is screen 0");
+        assert!(dev.client(id).expect("client").image(7).is_some());
+    }
+
+    #[test]
+    fn b_id_zero_or_in_use_is_eimageexists() {
+        let mut dev = DrawDevice::with_screen(8, 8);
+        let (_, mut new) = client(&mut dev);
+        let one = Rect::from_coords(0, 0, 1, 1);
+        assert_eq!(
+            dev.write(&mut new, &alloc(0, CHAN_RGBA32, one, false, 0), 0),
+            Err("devdraw: image id in use")
+        );
+        dev.write(&mut new, &alloc(1, CHAN_RGBA32, one, false, 0), 0).expect("first");
+        assert_eq!(
+            dev.write(&mut new, &alloc(1, CHAN_RGBA32, one, false, 0), 0),
+            Err("devdraw: image id in use")
+        );
+    }
+
+    #[test]
+    fn b_is_51_bytes_with_no_49_byte_or_padded_form() {
+        let mut dev = DrawDevice::with_screen(8, 8);
+        let (id, mut new) = client(&mut dev);
+        let one = Rect::from_coords(0, 0, 1, 1);
+        let p = alloc(1, CHAN_XRGB32, one, false, 0);
+        dev.write(&mut new, &p[..49], 0).expect("held");
+        assert_eq!(dev.client(id).expect("client").pending.len(), 49, "49 bytes is a short b");
+        dev.write(&mut new, &p[49..], 0).expect("completed");
+        let c = dev.client(id).expect("client");
+        assert!(c.pending.is_empty());
+        assert_eq!(c.image(1).expect("image").chan, CHAN_XRGB32);
+        // The retired padded layout (chan@14) now reads chan 0 at byte 10.
+        let mut padded = alloc::vec![0u8; 51];
+        padded[0] = b'b';
+        padded[1..5].copy_from_slice(&2u32.to_le_bytes());
+        padded[14..18].copy_from_slice(&CHAN_RGBA32.to_le_bytes());
+        padded[19..35].copy_from_slice(&rect_bytes(one));
+        assert!(dev.write(&mut new, &padded, 0).is_err());
+        assert!(dev.client(id).expect("client").image(2).is_none());
+    }
+
     #[test]
     fn mask_without_alpha_uses_grey_value() {
         let rgb = PixelFormat::from_chan(CHAN_RGB24).expect("rgb24");
-        assert_eq!(rgb.coverage(0xFFFF_FFFF), 255);
-        assert_eq!(rgb.coverage(0x0000_00FF), 0);
-        assert_eq!(PixelFormat::RGBA32.coverage(0xFFFF_FF80), 0x80);
+        let read = |f: PixelFormat| Reader::new(f, false);
+        assert_eq!(coverage(rgb, read(rgb), 0xFFFF_FFFF), 255);
+        assert_eq!(coverage(rgb, read(rgb), 0x0000_00FF), 0);
+        let rgba = PixelFormat::RGBA32;
+        assert_eq!(coverage(rgba, read(rgba), 0xFFFF_FF80), 0x80);
     }
 }

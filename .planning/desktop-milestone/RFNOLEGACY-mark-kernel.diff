@@ -1,0 +1,410 @@
+diff --git a/aarch64/src/syscall.rs b/aarch64/src/syscall.rs
+index 9d001cfb..3da36c8c 100644
+--- a/aarch64/src/syscall.rs
++++ b/aarch64/src/syscall.rs
+@@ -937,11 +937,13 @@ fn sys_mount(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+     let Some(mut chan) = proc.fd_take(fd) else {
+         return err(proc, "mount: bad fd");
+     };
+-    let legacy_wire = chan.untrusted_wire;
+-    if proc.no_legacy && legacy_wire {
+-        proc.fd_store(fd, chan);
+-        return err(proc, "mount: permission denied: RFNOLEGACY");
+-    }
++    let legacy_wire = match port::legacy_9p::mount_gate(&chan, proc.no_legacy) {
++        Ok(legacy) => legacy,
++        Err(msg) => {
++            proc.fd_store(fd, chan);
++            return err(proc, msg);
++        }
++    };
+     // 20-15 (x86_64 19-08): a DEVSSL data chan is a mountable 9P
+     // connection too (cpu -R mounts the client's exportfs over the
+     // encrypted session — the ssl fd fversion'd into a session first;
+@@ -1915,6 +1917,12 @@ fn sys_rfork(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+         // rfork_self(RFNOLEGACY): the CALLER takes the containment bit
+         // (factotum's daemon child, D-10).
+         if flag & RFNOLEGACY != 0 {
++            if flag & RFCFDG == 0 {
++                let node = LockNode::new();
++                if proc.fd_group.lock(&node).any_untrusted() {
++                    return err(proc, "rfork: legacy channel");
++                }
++            }
+             proc.no_legacy = true;
+         }
+         if flag & (RFFDG | RFCFDG) != 0 {
+diff --git a/port/src/devmnt.rs b/port/src/devmnt.rs
+index abfaf6d1..7ba571e0 100644
+--- a/port/src/devmnt.rs
++++ b/port/src/devmnt.rs
+@@ -2297,6 +2297,7 @@ pub fn walk_with_deadline(
+     nc.mnt = Some(mnt.clone());
+     nc.mnt_fid = Some(Arc::new(newfid));
+     nc.devno = mnt.id;
++    nc.untrusted_wire = c.untrusted_wire;
+     nc.path = c.path.clone();
+     nc.path.push(b'/');
+     nc.path.extend_from_slice(name);
+@@ -2319,6 +2320,7 @@ pub fn clone_chan(c: &Chan) -> Result<Chan> {
+     nc.mnt = Some(mnt.clone());
+     nc.mnt_fid = Some(Arc::new(newfid));
+     nc.devno = mnt.id;
++    nc.untrusted_wire = c.untrusted_wire;
+     nc.path = c.path.clone();
+     Ok(nc)
+ }
+@@ -2344,6 +2346,7 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
+     nc.mnt = Some(mnt.clone());
+     nc.mnt_fid = c.mnt_fid.clone();
+     nc.devno = mnt.id;
++    nc.untrusted_wire = c.untrusted_wire;
+     nc.path = c.path.clone();
+     // Expose the clamped `iounit` through `#d/Nctl` so libdraw can size
+     // its buffer without splitting a draw message across RPCs.
+@@ -2450,6 +2453,7 @@ pub fn create(c: &Chan, name: &[u8], mode: u32, perm: u32) -> Result<Chan> {
+     nc.mnt = Some(mnt.clone());
+     nc.mnt_fid = Some(Arc::new(newfid));
+     nc.devno = mnt.id;
++    nc.untrusted_wire = c.untrusted_wire;
+     nc.path = c.path.clone();
+     nc.path.push(b'/');
+     nc.path.extend_from_slice(name);
+diff --git a/port/src/legacy_9p.rs b/port/src/legacy_9p.rs
+index eebcaa5f..720271df 100644
+--- a/port/src/legacy_9p.rs
++++ b/port/src/legacy_9p.rs
+@@ -27,7 +27,7 @@ use zeroize::Zeroize;
+ 
+ use crate::chan::msg::{self, Msg};
+ use crate::chan::wire;
+-use crate::dat::{Chan, Qid};
++use crate::dat::{Chan, DEV_IP, DEV_SSL, Qid};
+ use crate::exportfs::{ExportVfs, dispatch_base};
+ use crate::mcslock::{Lock, LockNode};
+ 
+@@ -341,6 +341,23 @@ pub fn mark_untrusted(c: &mut Chan) {
+     c.untrusted_wire = true;
+ }
+ 
++/// Whether a 9P conversation handed to `sys_mount` is a legacy wire: one
++/// already marked, a `#D` ssl session (keyed by p9sk1 outside the domain),
++/// or a network conversation.  A `#|` pipe is a local transport and is not.
++pub fn legacy_mount_fd(c: &Chan) -> bool {
++    c.untrusted_wire || c.dev == DEV_SSL || c.dev == DEV_IP
++}
++
++/// `sys_mount`'s RFNOLEGACY gate: whether the mount root is to be marked,
++/// or the refusal a flagged caller gets.
++pub fn mount_gate(c: &Chan, no_legacy: bool) -> core::result::Result<bool, &'static str> {
++    let legacy = legacy_mount_fd(c);
++    if legacy && no_legacy {
++        return Err("mount: permission denied: RFNOLEGACY");
++    }
++    Ok(legacy)
++}
++
+ fn encode_body(message: &Msg) -> core::result::Result<Vec<u8>, &'static str> {
+     if let Msg::Rread { data } = message {
+         // Cleartext `Rread` carries `count[4] data[count]` without 4096-byte page padding.
+diff --git a/port/src/namec.rs b/port/src/namec.rs
+index dea186fd..96cb3386 100644
+--- a/port/src/namec.rs
++++ b/port/src/namec.rs
+@@ -749,8 +749,25 @@ fn namec_walk(
+             // through the chain as it stands at open time.
+             // One member is no union — the redirect alone reads it.
+             if mode == NamecMode::Open && nc.qid.typ & QTDIR != 0 && chain.as_slice().len() > 1 {
+-                let members = chain.into_members();
+-                nc.union_dir = Some(Arc::new(BusyCell::new(UnionRead::new(members))));
++                let mut members = chain.into_members();
++                // A flagged caller's union listing skips legacy members, as its walks do.
++                if current_no_legacy() {
++                    members.retain_mut(|m| {
++                        if m.untrusted_wire {
++                            m.ring = None;
++                            close_chan(m);
++                        }
++                        !m.untrusted_wire
++                    });
++                }
++                if members.len() > 1 {
++                    nc.union_dir = Some(Arc::new(BusyCell::new(UnionRead::new(members))));
++                } else {
++                    for m in &mut members {
++                        m.ring = None;
++                        close_chan(m);
++                    }
++                }
+             }
+             let old = core::mem::replace(c, nc);
+             if old.dev == DEV_MNT {
+@@ -1035,6 +1052,13 @@ pub fn open_chan(c: &Chan, mode: u32) -> Result<Chan> {
+     // The donor's COPEN — every funnel-opened chan is marked;
+     // Chan::dup's pipe-reference rule and close_chan's dispatch read it.
+     opened.copen = true;
++    // A device may hand back another chan (devsrv's posted conversation): it
++    // keeps the walked chan's mark, and a marked one is refused here too.
++    opened.untrusted_wire |= c.untrusted_wire;
++    if legacy_refused(&opened) {
++        close_chan(&opened);
++        return Err("open: permission denied: RFNOLEGACY");
++    }
+     // The union the walked directory sits at rides to the opened chan
+     // (the donor opens the walked chan itself; a device's open here
+     // mints a fresh one).
+@@ -1137,6 +1161,7 @@ pub fn stat_chan(c: &Chan, sb: &mut [u8]) -> Result<u64> {
+ /// create op error loudly (never a silent no-op); devenv (env keys),
+ /// devsrv (service names), and devmnt (Tcreate) support creation.
+ pub fn create_chan(c: &Chan, name: &[u8], mode: u32, perm: u32) -> Result<Chan> {
++    legacy_gate(c).map_err(|_| "create: permission denied: RFNOLEGACY")?;
+     let mut created = match c.dev {
+         DEV_ENV => crate::devenv::create(c, name, mode, perm)?,
+         DEV_SRV => crate::devsrv::create(c, name, mode, perm)?,
+@@ -1170,7 +1195,12 @@ pub fn create_chan_union(
+     let Some(chain) = chain else {
+         return create_chan(c, name, mode, perm);
+     };
++    let mut refused = false;
+     for entry in chain.as_slice() {
++        if legacy_refused(&entry.to) {
++            refused = true;
++            continue;
++        }
+         let mut base = entry.to.op_clone();
+         base.path = c.path.clone();
+         match base.dev {
+@@ -1182,6 +1212,9 @@ pub fn create_chan_union(
+             _ => continue,
+         }
+     }
++    if refused {
++        return Err("create: permission denied: RFNOLEGACY");
++    }
+     Err("namec: device has no create")
+ }
+ 
+diff --git a/port/tests/devmnt_test.rs b/port/tests/devmnt_test.rs
+index 3c5e448d..8c0e8dc9 100644
+--- a/port/tests/devmnt_test.rs
++++ b/port/tests/devmnt_test.rs
+@@ -1937,3 +1937,148 @@ fn wstat_chan_refuses_a_non_mount_chan() {
+         Err("wstat: device does not implement wstat")
+     );
+ }
++
++// ---------------------------------------------------------------------------
++// RFNOLEGACY over a mount: the legacy mark rides every chan derived from a
++// marked mount root, and a flagged caller is refused at walk, open, bind,
++// create and in a union listing.  The hook reads a per-thread flag so the
++// other tests in this binary run unflagged.
++// ---------------------------------------------------------------------------
++
++thread_local! {
++    static FLAGGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++fn flagged_here() -> bool {
++    FLAGGED.with(|f| f.get())
++}
++
++fn as_flagged<T>(f: impl FnOnce() -> T) -> T {
++    namec::set_no_legacy_hook(flagged_here);
++    FLAGGED.with(|c| c.set(true));
++    let out = f();
++    FLAGGED.with(|c| c.set(false));
++    out
++}
++
++fn refused<T, E: std::fmt::Display>(r: core::result::Result<T, E>) -> bool {
++    matches!(r, Err(e) if e.to_string().contains("RFNOLEGACY"))
++}
++
++fn words_refused<T>(r: core::result::Result<T, port::errstr::Words>) -> bool {
++    matches!(r, Err(e) if String::from_utf8_lossy(e.as_bytes()).contains("RFNOLEGACY"))
++}
++
++/// The fake's root bound after the fixture's /dir, marked legacy as
++/// sys_mount marks a `#D` session's root.
++fn legacy_union(marked: bool) -> (Lock<Pgrp>, Chan) {
++    let slash = fixture_slash();
++    let (mnt, _fids) = session();
++    let mut root = devmnt::attach(&Arc::new(mnt), b"").expect("attach the fake tree");
++    root.untrusted_wire = marked;
++    let pg = Lock::new("pgrp-test", Pgrp::new());
++    let tgt = namec::namec(b"/dir", &slash, &slash, &pg, NamecMode::MountTarget)
++        .expect("the mount target resolves");
++    let node = LockNode::new();
++    pg.lock(&node).bind(root, &tgt, pgrp::MAFTER).expect("the mount inserts");
++    (pg, slash)
++}
++
++#[test]
++fn a_legacy_mark_survives_walk_clone_open_and_the_namespace_walk() {
++    let (mnt, _fids) = session();
++    let mut root = devmnt::attach(&Arc::new(mnt), b"").expect("attach");
++    let plain = devmnt::walk(&root, b"top.txt").expect("walk");
++    assert!(!root.untrusted_wire && !plain.untrusted_wire, "an attach (the aead path's too) is unmarked");
++    assert!(!devmnt::open(&plain, OREAD).expect("open").untrusted_wire);
++    root.untrusted_wire = true;
++    let leaf = devmnt::walk(&root, b"top.txt").expect("walk top.txt");
++    assert!(leaf.untrusted_wire, "the walk carries the mark");
++    assert!(devmnt::clone_chan(&root).expect("clone").untrusted_wire, "the clone carries it");
++    assert!(devmnt::open(&leaf, OREAD).expect("open").untrusted_wire, "the open carries it");
++    assert!(leaf.dup().untrusted_wire && leaf.op_clone().untrusted_wire, "dup and op_clone carry it");
++
++    let (pg, slash) = legacy_union(true);
++    let deep = namec::namec(b"/dir/adir/leaf.txt", &slash, &slash, &pg, NamecMode::Open)
++        .expect("an unflagged caller reaches the legacy member");
++    assert!(deep.untrusted_wire, "two walks below the mount point the chan is still legacy");
++    let opened = namec::open_chan(&deep, OREAD).expect("an unflagged open");
++    assert!(opened.untrusted_wire, "the funnel-opened chan is legacy");
++}
++
++#[test]
++fn a_flagged_caller_is_refused_a_legacy_mount_at_walk_open_bind_and_create() {
++    let (pg, slash) = legacy_union(true);
++    let held = namec::namec(b"/dir/adir", &slash, &slash, &pg, NamecMode::Open)
++        .expect("walked before the flag");
++    as_flagged(|| {
++        assert!(
++            words_refused(namec::namec(b"/dir/adir/leaf.txt", &slash, &slash, &pg, NamecMode::Open)),
++            "the union walk skips the legacy member and says why"
++        );
++        let local = namec::namec(b"/dir/nested.txt", &slash, &slash, &pg, NamecMode::Open)
++            .expect("the local member still answers");
++        assert!(!local.untrusted_wire);
++        assert!(words_refused(namec::walk_one(&held, b"leaf.txt")), "walk from a held chan");
++        assert!(refused(namec::open_chan(&held, OREAD)), "open of a held chan");
++        assert!(refused(namec::create_chan(&held, b"new", ORDWR, 0o644)), "create in it");
++        let mut other = Pgrp::new();
++        assert!(refused(other.bind(held.dup(), &slash, pgrp::MREPL)), "bind of it");
++    });
++}
++
++#[test]
++fn a_flagged_callers_union_listing_skips_the_legacy_member() {
++    let (pg, slash) = legacy_union(true);
++    let everyone = union_listing(&pg, &slash, 4096);
++    let flagged = as_flagged(|| {
++        let c = namec::namec(b"/dir", &slash, &slash, &pg, NamecMode::Open).expect("/dir resolves");
++        assert!(!c.is_union_dir(), "one trusted member left: no union");
++        let mut dir = namec::open_chan(&c, OREAD).expect("/dir opens");
++        namec::close_chan(&c);
++        let mut out = Vec::new();
++        let mut buf = vec![0u8; 4096];
++        loop {
++            let n = namec::pread(&mut dir, &mut buf, u64::MAX).expect("a read");
++            if n == 0 {
++                break;
++            }
++            out.extend_from_slice(&buf[..n as usize]);
++        }
++        namec::close_chan(&dir);
++        out
++    });
++    let local_only = plain_listing(&Lock::new("pgrp-test", Pgrp::new()), &slash, 4096);
++    assert_eq!(flagged, local_only, "the flagged listing is the local member's alone");
++    assert_ne!(everyone, local_only, "an unflagged listing still reads both");
++}
++
++#[test]
++fn a_flagged_caller_keeps_an_unmarked_mount() {
++    let (pg, slash) = legacy_union(false);
++    as_flagged(|| {
++        let leaf = namec::namec(b"/dir/adir/leaf.txt", &slash, &slash, &pg, NamecMode::Open)
++            .expect("a local server's mount stays reachable");
++        let mut opened = namec::open_chan(&leaf, OREAD).expect("and opens");
++        let mut buf = [0u8; 64];
++        let n = devmnt::read(&mut opened, &mut buf, 0).expect("and reads");
++        assert_eq!(&buf[..n as usize], LEAF_CONTENT);
++    });
++}
++
++#[test]
++fn a_real_pipe_mount_is_trusted_and_stays_unmarked() {
++    ensure_pipe_hooks();
++    let (client, server) = pipe_pair();
++    let (fake, _fids, _clunked) = FakeServer::new();
++    PEER.with(|slot| *slot.borrow_mut() = Some((server, fake)));
++    assert_eq!(port::legacy_9p::mount_gate(&client, true), Ok(false), "a flagged caller may mount a pipe");
++    let mut fd = client.dup();
++    devmnt::fversion(&mut fd, 0, &mut []).expect("fversion over the pipe");
++    let root = devmnt::attach(&fd.mnt_session().expect("session"), b"").expect("attach");
++    let walked = devmnt::walk(&root, b"top.txt").expect("walk");
++    assert!(!root.untrusted_wire && !walked.untrusted_wire);
++    namec::close_chan(&walked);
++    namec::close_chan(&root);
++    let _ = take_peer();
++}
+diff --git a/port/tests/legacy_9p_test.rs b/port/tests/legacy_9p_test.rs
+index b8f7c5d3..4bd05e2c 100644
+--- a/port/tests/legacy_9p_test.rs
++++ b/port/tests/legacy_9p_test.rs
+@@ -210,3 +210,30 @@ fn untrusted_wire_survives_dup_and_clone_and_is_refused_under_no_legacy() {
+     };
+     assert!(!legacy_refusal(&pipe_err), "the gate is off: {pipe_err}");
+ }
++
++#[test]
++fn ssl_and_network_conversations_are_legacy_mounts_and_a_pipe_is_not() {
++    use port::dat::{DEV_IP, DEV_SSL};
++    use port::legacy_9p::{legacy_mount_fd, mount_gate};
++    let q = Qid { path: 1, vers: 0, typ: 0 };
++    let ssl = Chan::new(DEV_SSL, q, 2);
++    let tcp = Chan::new(DEV_IP, q, 2);
++    let pipe = Chan::new(DEV_PIPE, q, 2);
++    assert!(legacy_mount_fd(&ssl), "#D ssl is keyed outside the domain");
++    assert!(legacy_mount_fd(&tcp), "a network conversation is cleartext");
++    assert!(!legacy_mount_fd(&pipe), "a local server's or cpusrv's pipe");
++    assert!(legacy_mount_fd(&untrusted()), "a marked chan stays legacy");
++    assert_eq!(mount_gate(&ssl, false), Ok(true), "unflagged: mounted and marked");
++    assert_eq!(mount_gate(&pipe, true), Ok(false), "flagged: a pipe mounts unmarked");
++    let refusal = mount_gate(&ssl, true).expect_err("flagged: an ssl mount is refused");
++    assert!(refusal.contains("permission denied") && refusal.contains("RFNOLEGACY"), "{refusal}");
++    assert!(mount_gate(&tcp, true).is_err() && mount_gate(&untrusted(), true).is_err());
++}
++
++#[test]
++fn an_fd_group_holding_a_legacy_chan_is_seen_by_the_rfork_check() {
++    let mut group: port::fdgrp::FdGroup<8> = port::fdgrp::FdGroup::new();
++    assert!(!group.any_untrusted());
++    let _ = group.store(3, untrusted());
++    assert!(group.any_untrusted(), "rfork and rfork_self(RFNOLEGACY) see the legacy fd");
++}
+diff --git a/x86_64/src/syscall.rs b/x86_64/src/syscall.rs
+index c71a10e3..3fbfba91 100644
+--- a/x86_64/src/syscall.rs
++++ b/x86_64/src/syscall.rs
+@@ -941,11 +941,13 @@ fn sys_mount(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+     let Some(mut chan) = proc.fd_take(fd) else {
+         return err(proc, "mount: bad fd");
+     };
+-    let legacy_wire = chan.untrusted_wire;
+-    if proc.no_legacy && legacy_wire {
+-        proc.fd_store(fd, chan);
+-        return err(proc, "mount: permission denied: RFNOLEGACY");
+-    }
++    let legacy_wire = match port::legacy_9p::mount_gate(&chan, proc.no_legacy) {
++        Ok(legacy) => legacy,
++        Err(msg) => {
++            proc.fd_store(fd, chan);
++            return err(proc, msg);
++        }
++    };
+     // 19-08: a DEVSSL data chan is a mountable 9P connection too (cpu -R
+     // mounts the client's exportfs at /mnt/term over the encrypted
+     // session — the ssl fd fversion'd into a session just lines before).
+@@ -1847,6 +1849,12 @@ fn sys_rfork(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+         // rfork_self(RFNOLEGACY): the CALLER takes the containment bit
+         // (factotum's daemon child, D-10).
+         if flag & RFNOLEGACY != 0 {
++            if flag & RFCFDG == 0 {
++                let node = LockNode::new();
++                if proc.fd_group.lock(&node).any_untrusted() {
++                    return err(proc, "rfork: legacy channel");
++                }
++            }
+             proc.no_legacy = true;
+         }
+         if flag & (RFFDG | RFCFDG) != 0 {

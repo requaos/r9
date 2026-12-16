@@ -177,4 +177,28 @@ proc wait_marker {path re who what} {
     }
 }
 
+# Copy one line of host text (a hex MeshCert) into a guest file through the
+# console, in prompt-paced chunks: the console line buffer is 128 bytes.
+proc load_file {who src dst} {
+    set fh [open $src r]
+    set line [string trim [read $fh]]
+    close $fh
+    set len [string length $line]
+    set i 0
+    set first 1
+    while {$i < $len} {
+        set chunk [string range $line $i [expr {$i + 90}]]
+        if {$first} {
+            send "echo -n '$chunk' > $dst\r"
+            set first 0
+        } else {
+            send "echo -n '$chunk' >> $dst\r"
+        }
+        expect -re {\n% } { } \
+            timeout { puts stderr "$who: file chunk $dst timeout"; exit 1 }
+        incr i 91
+    }
+    puts stderr "$who: file $dst loaded ($len bytes)"
+}
+
 

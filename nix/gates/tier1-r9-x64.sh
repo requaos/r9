@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Boot the amd64 tier image and check the serial sweep against the command list and rc
 # fixtures.
+# Venues, R9_ACCEL per venue, cleanup and known failures: docs/r9-x64-gate-venues.md
 #
 # Env contract (the flake app apps.x86_64-linux.boot-r9-tier1-x64
 # exports the package paths; a standalone run needs the same values):

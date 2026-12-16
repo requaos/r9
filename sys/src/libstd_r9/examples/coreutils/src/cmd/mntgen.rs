@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
+use r9_9p::postmount::{self, Launch, Post};
 use r9_9p::{DMDIR, Fid, Handler, OREAD, Qid, Result, Stat};
 
 use crate::hash;
@@ -172,39 +173,21 @@ impl Handler for Mntgen {
     }
 }
 
-/// The serving child's first argument: this image run again to serve its
-/// standard input.
-pub const CHILD: &str = "--child";
-
-/// `postmountsrv`'s two halves: a detached server, then the mount.
-pub trait Launch {
-    type Client;
-    /// Starts the server, which posts `/srv/<service>` when named, and
-    /// returns the client end of its conversation.
-    fn spawn(&mut self, service: Option<&str>) -> std::result::Result<Self::Client, String>;
-    /// Mounts the client end after `mountpoint`.
-    fn mount(&mut self, client: Self::Client, mountpoint: &str) -> std::result::Result<(), String>;
+/// mntgen.c's `threadpostmountsrv(&fs, service, mtpt, MAFTER)`: lib9p's
+/// posting, held by the server.
+pub fn post(service: Option<&str>, mountpoint: &str) -> Post {
+    Post::new(service, Some(mountpoint), postmount::MAFTER)
 }
 
 /// The caller's half: start the server, mount it, and return.
-pub fn launch(
-    launcher: &mut impl Launch,
-    service: Option<&str>,
-    mountpoint: &str,
-    err: &mut dyn Write,
-) -> i32 {
-    let client = match launcher.spawn(service) {
-        Ok(client) => client,
+pub fn launch(launcher: &mut impl Launch, post: &Post, err: &mut dyn Write) -> i32 {
+    match postmount::postmountsrv(launcher, post) {
+        Ok(()) => 0,
         Err(error) => {
             let _ = writeln!(err, "mntgen: {error}");
-            return 1;
+            1
         }
-    };
-    if let Err(error) = launcher.mount(client, mountpoint) {
-        let _ = writeln!(err, "mntgen: mount {mountpoint}: {error}");
-        return 1;
     }
-    0
 }
 
 /// Serves the synthetic tree on `conn` until its end of file.
@@ -214,10 +197,7 @@ pub fn serve_on<C: Read + Write>(conn: &mut C) -> std::io::Result<()> {
 
 /// `mntgen [-s srvname] [mtpt]`.
 pub fn run(args: &[String], err: &mut dyn Write) -> i32 {
-    let (child, args) = match args.split_first() {
-        Some((first, rest)) if first == CHILD => (true, rest),
-        _ => (false, args),
-    };
+    let (child, args) = postmount::split_child(args);
     let mut service = None;
     let mut mountpoint = "/n".to_string();
     let mut operands = 0;
@@ -243,117 +223,27 @@ pub fn run(args: &[String], err: &mut dyn Write) -> i32 {
     if operands > 1 {
         return usage(err);
     }
-    if child {
-        return serve_child(service.as_deref(), err);
-    }
-    #[cfg(target_os = "r9")]
-    {
-        launch(&mut target::Exec, service.as_deref(), &mountpoint, err)
-    }
-    #[cfg(not(target_os = "r9"))]
-    {
-        let _ = (service, mountpoint);
-        let _ = writeln!(err, "mntgen: serving is an r9 target's");
-        1
+    let outcome = match child {
+        Some(child) => postmount::serve_child(&child, serve_on),
+        None => postmount::start_tool(
+            &post(service.as_deref(), &mountpoint),
+            "mntgen",
+            crate::canonical,
+            args,
+        ),
+    };
+    match outcome {
+        Ok(()) => 0,
+        Err(error) => {
+            let _ = writeln!(err, "mntgen: {error}");
+            1
+        }
     }
 }
 
 fn usage(err: &mut dyn Write) -> i32 {
     let _ = writeln!(err, "usage: mntgen [-s srvname] [mtpt]");
     2
-}
-
-/// The serving child: posts the client end on its standard output when
-/// named, then serves its standard input until the last client goes.
-#[cfg(target_os = "r9")]
-fn serve_child(service: Option<&str>, err: &mut dyn Write) -> i32 {
-    use std::os::fd::AsFd;
-    use std::os::r9::post_service;
-
-    let mut conn = match std::io::stdin().as_fd().try_clone_to_owned() {
-        Ok(fd) => std::fs::File::from(fd),
-        Err(error) => {
-            let _ = writeln!(err, "mntgen: stdin: {error}");
-            return 1;
-        }
-    };
-    let _posting = match service {
-        Some(name) => match post_service(name, std::io::stdout().as_fd()) {
-            Ok(posting) => Some(posting),
-            Err(error) => {
-                let _ = writeln!(err, "mntgen: post /srv/{name}: {error}");
-                return 1;
-            }
-        },
-        None => None,
-    };
-    match serve_on(&mut conn) {
-        Ok(()) => 0,
-        Err(error) => {
-            let _ = writeln!(err, "mntgen: session: {error}");
-            1
-        }
-    }
-}
-
-#[cfg(not(target_os = "r9"))]
-fn serve_child(_service: Option<&str>, err: &mut dyn Write) -> i32 {
-    let _ = writeln!(err, "mntgen: serving is an r9 target's");
-    1
-}
-
-#[cfg(target_os = "r9")]
-mod target {
-    use std::fs::File;
-    use std::os::fd::{AsFd, OwnedFd};
-    use std::os::r9::{MountFlags, mount};
-    use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
-
-    use super::{CHILD, Launch};
-
-    /// The donor's fork as an exec of this image.  `spawn` forks under
-    /// `RFNAMEG|RFNOTEG`, so the server outlives this process and keeps
-    /// the name space as it was before the mount.
-    pub struct Exec;
-
-    impl Launch for Exec {
-        type Client = OwnedFd;
-
-        fn spawn(&mut self, service: Option<&str>) -> Result<OwnedFd, String> {
-            let (server, client) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
-            let client = OwnedFd::from(client);
-            let program = self_program()?;
-            let mut command = Command::new(&program);
-            let named = program.file_name().and_then(|name| name.to_str());
-            if named.and_then(crate::canonical) != Some("mntgen") {
-                command.arg("mntgen");
-            }
-            command.arg(CHILD).stdin(Stdio::from(File::from(OwnedFd::from(server))));
-            match service {
-                Some(name) => {
-                    let posted = client.try_clone().map_err(|e| format!("dup: {e}"))?;
-                    command.args(["-s", name]).stdout(Stdio::from(File::from(posted)));
-                }
-                None => {
-                    command.stdout(Stdio::null());
-                }
-            }
-            command.spawn().map_err(|e| format!("starting the server: {e}"))?;
-            Ok(client)
-        }
-
-        // The mount's version and attach wait on the child, which posts first.
-        fn mount(&mut self, client: OwnedFd, mountpoint: &str) -> Result<(), String> {
-            mount(client.as_fd(), None, Path::new(mountpoint), MountFlags::MAFTER, "")
-                .map_err(|e| e.to_string())
-        }
-    }
-
-    fn self_program() -> Result<PathBuf, String> {
-        let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-        if exe.components().count() == 1 { Ok(Path::new("/bin").join(exe)) } else { Ok(exe) }
-    }
 }
 
 #[cfg(test)]
@@ -397,23 +287,39 @@ mod tests {
     impl Launch for Host {
         type Client = UnixStream;
 
-        fn spawn(&mut self, service: Option<&str>) -> std::result::Result<UnixStream, String> {
+        fn spawn(&mut self, post: &Post) -> std::result::Result<UnixStream, String> {
             if self.refuse {
                 return Err("starting the server: refused".into());
             }
             let (mut server, client) = UnixStream::pair().map_err(|e| e.to_string())?;
-            self.posted = service.map(str::to_string);
+            self.posted = post.child().srvname;
             thread::spawn(move || serve_on(&mut server));
             Ok(client)
         }
 
+        fn post(
+            &mut self,
+            _client: &UnixStream,
+            srvname: &str,
+            _posting: postmount::Posting,
+        ) -> std::result::Result<(), String> {
+            Err(format!("mntgen's {srvname} is held, not lasting"))
+        }
+
         fn mount(
             &mut self,
-            mut client: UnixStream,
+            client: &UnixStream,
             _mountpoint: &str,
+            flags: u32,
         ) -> std::result::Result<(), String> {
+            assert_eq!(flags, postmount::MAFTER);
+            let mut client = client.try_clone().map_err(|e| e.to_string())?;
             version_and_attach(&mut client);
             self.mounted = Some(client);
+            Ok(())
+        }
+
+        fn wait_posted(&mut self, _srvname: &str) -> std::result::Result<(), String> {
             Ok(())
         }
     }
@@ -435,7 +341,7 @@ mod tests {
         let (done, returned) = mpsc::channel();
         thread::spawn(move || {
             let mut host = Host::default();
-            let code = launch(&mut host, Some("mg"), "/n", &mut Vec::new());
+            let code = launch(&mut host, &post(Some("mg"), "/n"), &mut Vec::new());
             done.send((code, host)).unwrap();
         });
         let (code, mut host) = returned.recv_timeout(Duration::from_secs(5)).expect("wedged");
@@ -450,7 +356,7 @@ mod tests {
     fn a_server_that_will_not_start_is_a_failure() {
         let mut host = Host { refuse: true, ..Host::default() };
         let mut err = Vec::new();
-        assert_eq!(launch(&mut host, None, "/n", &mut err), 1);
+        assert_eq!(launch(&mut host, &post(None, "/n"), &mut err), 1);
         assert!(String::from_utf8_lossy(&err).contains("refused"));
     }
 

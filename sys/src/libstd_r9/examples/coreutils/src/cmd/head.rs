@@ -67,8 +67,8 @@ pub fn run(
     let names: Vec<&str> = if files.is_empty() { vec!["-"] } else { files };
     let mut status = 0;
     for (number, name) in names.iter().enumerate() {
-        let input = match text::read_source(name, stdin) {
-            Ok(bytes) => bytes,
+        let mut input = match text::open_input(name, stdin) {
+            Ok(input) => input,
             Err(error) => {
                 let _ = writeln!(err, "head: can't open {name}: {error}");
                 status = 1;
@@ -82,16 +82,45 @@ pub fn run(
             let label = if *name == "-" { "standard input" } else { name };
             let _ = writeln!(out, "==> {label} <==");
         }
-        let result = if let Some(count) = bytes {
-            out.write_all(&input[..input.len().min(count)])
-        } else {
-            text::write_lines(out, &text::lines(&input).into_iter().take(lines).collect::<Vec<_>>())
+        let result = match bytes {
+            Some(count) => copy_bytes(&mut input, out, count),
+            None => copy_lines(&mut input, out, lines),
         };
         if result.is_err() {
             status = 1;
         }
     }
     status
+}
+
+/// The first `count` lines, read no further than the last of them.
+fn copy_lines(input: &mut dyn BufRead, out: &mut dyn Write, count: usize) -> std::io::Result<()> {
+    let mut line = Vec::new();
+    for _ in 0..count {
+        match text::next_line(input, &mut line)? {
+            Some(_) => text::write_line(out, &line)?,
+            None => break,
+        }
+    }
+    Ok(())
+}
+
+fn copy_bytes(
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    mut count: usize,
+) -> std::io::Result<()> {
+    while count > 0 {
+        let available = input.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        let take = available.len().min(count);
+        out.write_all(&available[..take])?;
+        input.consume(take);
+        count -= take;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -140,6 +169,27 @@ mod tests {
         assert!(text.contains("==> ") && text.contains("one"), "{text}");
         assert!(text.contains("==> ") && text.contains("two"), "{text}");
         text::remove_scratch(&dir);
+    }
+
+    #[test]
+    fn an_endless_input_stops_after_the_lines_asked_for() {
+        let mut stdin = text::feed::Endless::new("y\n", 16);
+        let mut out = Vec::new();
+        assert_eq!(run(&args(&["-n", "3"]), &mut stdin, &mut out, &mut Vec::new()), 0);
+        assert_eq!(out, b"y\ny\ny\n");
+        assert_eq!(stdin.served, 6, "head read past its third line");
+        let mut stdin = text::feed::Endless::new("abcd", 64);
+        let mut out = Vec::new();
+        assert_eq!(run(&args(&["-c", "10"]), &mut stdin, &mut out, &mut Vec::new()), 0);
+        assert_eq!(out, b"abcdabcdab");
+    }
+
+    #[test]
+    fn each_line_is_written_before_the_next_is_read() {
+        let out = text::feed::Shared::default();
+        let mut stdin = text::feed::Feed::new(&[b"1\n", b"2\n"], &out);
+        assert_eq!(run(&args(&[]), &mut stdin, &mut out.clone(), &mut Vec::new()), 0);
+        assert_eq!(stdin.seen.borrow()[1], "1\n");
     }
 
     #[test]

@@ -14,7 +14,6 @@ cd "$repo_root" || exit 1
 
 echo "== preflight =="
 [ -w /dev/kvm ] || { echo "FATAL: /dev/kvm missing or not writable (no silent TCG downgrade)" >&2; exit 1; }
-command -v drawterm >/dev/null || echo "WARN: drawterm not on PATH; the rio gate needs it" >&2
 [ -n "$(git status --porcelain)" ] && echo "WARN: working tree is dirty; the evidence branch will include it" >&2
 
 branch="kvm-evidence-$(date -u +%Y%m%dT%H%M%SZ)"
@@ -43,8 +42,8 @@ export R9_QEMU_LOG="$diag_log"
     echo "head: $(git rev-parse HEAD)"
     echo "at:   $(date -u)"
     echo
-    echo "=== 1/4 gate: x86-64 golden invariant (rio) at -smp 2, KVM ==="
-    nix develop -c cargo xtask gate --arch x86-64 --accel kvm
+    echo "=== 1/4 gate: x86-64 mesh identity (domctl MeshCerts, noise_ik mount), KVM ==="
+    nix run .#boot-r9-auth-x64
     echo "GATE_EXIT=$?"
     echo
     echo "=== 2/4 smoke: retained -smp 1 leg ==="

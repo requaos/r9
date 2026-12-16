@@ -9,7 +9,7 @@ use crate::cap;
 use crate::env::Env;
 use crate::keyring::{FindKeyResult, KeyQuery, KeyRing, zeroize_bytes};
 use crate::proto::{
-    ALL_PROTOS, E_TOOLARGE, ProtoKind, ProtoState, proto_init, proto_read, proto_write,
+    E_TOOLARGE, ProtoKind, ProtoState, proto_init, proto_read, proto_write,
     with_proto_prefix,
 };
 use crate::wire::AuthInfo;
@@ -130,6 +130,8 @@ pub struct CoreCtx<'a, E: Env> {
     pub owner: &'a str,
     pub askforkeys: bool,
     pub sflag: bool,
+    /// `factotum -L`: the p9sk1/p9any ticket line may run.
+    pub legacy: bool,
     pub debug: &'a mut bool,
     pub seqnum: &'a mut u32,
     pub log: &'a mut LogBuf,
@@ -393,6 +395,10 @@ pub fn rpc_read<E: Env>(
                 let msg = format!("error unknown protocol {}", quote(&proto_name));
                 return ret_string(fss, out, &msg);
             };
+            if proto.is_legacy() && !ctx.legacy {
+                let msg = format!("error {}", crate::proto::legacy_refusal(proto));
+                return ret_string(fss, out, &msg);
+            }
             fss.attr = attr;
             fss.proto = Some(proto);
             *ctx.seqnum = ctx.seqnum.wrapping_add(1);
@@ -560,6 +566,21 @@ pub fn ctl_write<E: Env>(
                 None => Ok(()),
             }
         }
+        "unlock" => {
+            let mut attr = AttrList::parse(rest);
+            let path = attr.find_val("vault").ok_or("unlock: no vault=")?.to_string();
+            let result = match attr.find_val("!passphrase") {
+                Some(pass) => {
+                    let user = attr.find_val("user").map(str::to_string);
+                    crate::vault::unlock(ctx, &path, pass.as_bytes(), user.as_deref()).map(|_| ())
+                }
+                None => Err("unlock: no !passphrase=".to_string()),
+            };
+            for a in attr.0.iter_mut() {
+                crate::keyring::zeroize_string(&mut a.val);
+            }
+            result
+        }
         _ => Err("unknown verb".to_string()),
     }
 }
@@ -602,10 +623,12 @@ pub fn read_key_list(
 }
 
 /// Fill `out` with protocol names starting at `fss.listoff` (`fs.c:484-496`).
-pub fn read_proto_list(fss: &mut FsState, out: &mut [u8]) -> usize {
+/// Without `legacy` the ticket line is not listed.
+pub fn read_proto_list(fss: &mut FsState, out: &mut [u8], legacy: bool) -> usize {
+    let protos: Vec<ProtoKind> = crate::proto::listed_protos(legacy).collect();
     let mut written = 0usize;
-    while fss.listoff < ALL_PROTOS.len() {
-        let name = ALL_PROTOS[fss.listoff].name().as_bytes();
+    while fss.listoff < protos.len() {
+        let name = protos[fss.listoff].name().as_bytes();
         let need = name.len() + 1;
         if need > out.len() - written {
             break;

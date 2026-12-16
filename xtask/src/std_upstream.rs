@@ -209,10 +209,9 @@ pub fn image_manifest(chain: &str, arch_dir: &str) -> String {
 
 /// Map legacy chain paths to workspace fixtures. Already workspace-relative entries need
 /// no substitution.
-const WORKSPACE_FIXTURES: [&str; 17] = [
+const WORKSPACE_FIXTURES: [&str; 16] = [
     "build/x86_64/root-tree/README.md",
     "adm/timezone/local",
-    "build/x86_64/root-tree/bin/service/tcp17010",
     "build/x86_64/root-tree/lib/churn-cats.rc",
     "build/x86_64/root-tree/lib/namespace",
     "build/x86_64/root-tree/lib/ndb/local.template",

@@ -73,14 +73,15 @@ const PWRITE: u64 = 51;
 const NSEC: u64 = 53;
 
 use port::rfork::{
-    RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOLEGACY, RFNOTEG, RFNOWAIT,
-    RFPROC, RFREND, RFSTACK,
+    RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOLEGACY, RFNOMNT, RFNOTEG,
+    RFNOWAIT, RFPROC, RFREND, RFSTACK,
 };
 
 /// The rfork flags this kernel implements.  Any other bit is rejected
 /// with "rfork: unsupported flags".  `RFSTACK` rides
 /// with `RFPROC | RFMEM` and reads a second argument.  `RFNOLEGACY`
-/// is the bit-18 containment flag (D-10).
+/// is the bit-18 containment flag (D-10).  `RFNOMNT` is the donor's
+/// `noattach` on the resulting name space group.
 pub(crate) const RFORK_SUPPORTED: u64 = RFPROC
     | RFMEM
     | RFFDG
@@ -92,6 +93,7 @@ pub(crate) const RFORK_SUPPORTED: u64 = RFPROC
     | RFENVG
     | RFCENVG
     | RFCFDG
+    | RFNOMNT
     | RFNOLEGACY
     | RFSTACK;
 
@@ -929,6 +931,13 @@ fn sys_mount(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     if afd != -1 {
         return err(proc, "mount: auth fd unsupported this era (D-02)");
     }
+    let noattach = {
+        let node = LockNode::new();
+        proc.pgrp.lock(&node).noattach()
+    };
+    if noattach {
+        return err(proc, port::namec::ENOATTACH);
+    }
     let old = match copy_user_str(proc, old_va, PATHMAX) {
         Ok(s) => s,
         Err(msg) => return err(proc, msg),
@@ -941,11 +950,15 @@ fn sys_mount(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(mut chan) = proc.fd_take(fd) else {
         return err(proc, "mount: bad fd");
     };
-    let legacy_wire = chan.untrusted_wire;
-    if proc.no_legacy && legacy_wire {
-        proc.fd_store(fd, chan);
-        return err(proc, "mount: permission denied: RFNOLEGACY");
-    }
+    let source = chan.path.clone();
+    // `sealed` is true only for a mount that completed 9P2000.aead (MAEAD, not yet in tree).
+    let legacy_wire = match port::legacy_9p::mount_gate(&chan, proc.no_legacy, false) {
+        Ok(legacy) => legacy,
+        Err(msg) => {
+            proc.fd_store(fd, chan);
+            return err(proc, msg);
+        }
+    };
     // 19-08: a DEVSSL data chan is a mountable 9P connection too (cpu -R
     // mounts the client's exportfs at /mnt/term over the encrypted
     // session — the ssl fd fversion'd into a session just lines before).
@@ -991,7 +1004,12 @@ fn sys_mount(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let pg = proc.pgrp.clone();
     let node = LockNode::new();
     let mut guard = pg.lock(&node);
+    let root = (mnt_chan.devno, mnt_chan.qid.path);
     let result = guard.bind_reclaim(mnt_chan, &tgt, flag);
+    if result.is_ok() {
+        // What #p/N/ns names this mount by: the service file and the spec.
+        guard.label_mount(root.0, root.1, &source, &aname);
+    }
     drop(guard);
     port::namec::close_chan(&tgt);
     match result {
@@ -1633,7 +1651,7 @@ fn sys_dup(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     }
     if new < 0 {
         port::namec::close_chan(&c);
-        return err(proc, "dup: bad new fd");
+        return err(proc, "fd out of range or not open");
     }
     match proc.fd_install_at(new as u64, c) {
         Some(evicted) => {
@@ -1642,7 +1660,7 @@ fn sys_dup(frame: &mut Ureg, proc: &mut Proc) -> u64 {
             }
             new as u64
         }
-        None => err(proc, "dup: bad new fd"),
+        None => err(proc, "fd out of range or not open"),
     }
 }
 
@@ -1847,6 +1865,12 @@ fn sys_rfork(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         // rfork_self(RFNOLEGACY): the CALLER takes the containment bit
         // (factotum's daemon child, D-10).
         if flag & RFNOLEGACY != 0 {
+            if flag & RFCFDG == 0 {
+                let node = LockNode::new();
+                if proc.fd_group.lock(&node).any_untrusted() {
+                    return err(proc, "rfork: legacy channel");
+                }
+            }
             proc.no_legacy = true;
         }
         if flag & (RFFDG | RFCFDG) != 0 {
@@ -1856,6 +1880,11 @@ fn sys_rfork(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         }
         if flag & (RFNAMEG | RFCNAMEG) != 0 {
             proc::rfork_namespace_split(proc, flag & RFNAMEG != 0);
+        }
+        // RFNOMNT: the group the caller now has takes noattach (sysproc.c).
+        if flag & RFNOMNT != 0 {
+            let node = LockNode::new();
+            proc.pgrp.lock(&node).set_noattach();
         }
         if flag & (RFENVG | RFCENVG) != 0 {
             proc::rfork_env_split(proc, flag & RFENVG != 0);
@@ -2611,6 +2640,10 @@ pub(crate) fn deliver_notes(frame: &mut Ureg) {
     let Some(mut proc) = proc::current() else {
         return;
     };
+    // A `kill` ctl is the donor's Proc_exitme: no handler sees it.
+    if proc.killed {
+        exit_tail(&mut proc, b"sys: killed");
+    }
     // Leave the note queued while a handler is active.
     if proc.notified {
         return;
@@ -4043,7 +4076,7 @@ mod tests {
 
         // `dup(fd0, -2)` must fail AND close its cloned reference to `fd0`.
         assert_eq!(call(&mut mock, DUP, fd0, (-2i32 as u32) as u64, 0, 0), u64::MAX);
-        assert_eq!(errstr_of(mock.proc()), "dup: bad new fd");
+        assert_eq!(errstr_of(mock.proc()), "fd out of range or not open");
 
         // Closing `fd0` drops the reader open-count to 0; writing to `fd1` must now
         // fail immediately instead of succeeding into a leaked reader reference.
@@ -4055,7 +4088,7 @@ mod tests {
     }
 }
 
-// RFNOLEGACY is supported; RFNOMNT is outside the accepted mask.
+// RFNOLEGACY and RFNOMNT are both in the accepted mask.
 #[cfg(test)]
 mod rfork_mask_tests {
     use super::RFORK_SUPPORTED;
@@ -4063,12 +4096,12 @@ mod rfork_mask_tests {
 
     #[test]
     fn rfork_rfnolegacy_is_live() {
-        assert_eq!(RFORK_SUPPORTED & RFNOMNT, 0, "RFNOMNT must stay outside RFORK_SUPPORTED");
+        assert_eq!(RFORK_SUPPORTED & RFNOMNT, RFNOMNT, "RFNOMNT is the donor's noattach (H20.5)");
         assert_eq!(
             RFORK_SUPPORTED & RFNOLEGACY, RFNOLEGACY,
             "RFNOLEGACY is armed (plan 06-07, D-10)"
         );
         assert_eq!(RFORK_SUPPORTED & RFSTACK, RFSTACK, "RFSTACK is implemented (plan 09-16)");
-        assert_eq!(RFORK_SUPPORTED, 0xc3c7f, "the implemented set is bits 0-6, 10-13, 18 and 19");
+        assert_eq!(RFORK_SUPPORTED, 0xc7c7f, "the implemented set is bits 0-6, 10-14, 18 and 19");
     }
 }

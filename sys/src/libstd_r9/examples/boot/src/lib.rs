@@ -253,8 +253,10 @@ impl BootOps for SystemBoot {
     fn mount_bootfs(&mut self, archive: &str) -> Result<(), String> {
         #[cfg(target_os = "r9")]
         {
-            use std::os::fd::{AsFd, OwnedFd};
-            use std::os::r9::{MountFlags, mount, post_service};
+            use std::io::Write as _;
+            use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+            use std::os::r9::fs::OpenOptionsExt;
+            use std::os::r9::{MountFlags, mount};
             use std::path::Path;
             use std::process::{Command, Stdio};
 
@@ -276,8 +278,18 @@ impl BootOps for SystemBoot {
                 .stdout(Stdio::from(std::fs::File::from(output)))
                 .spawn()
                 .map_err(|error| format!("exec /boot/paqfs: {error}"))?;
-            let _posting = post_service("boot", client.as_fd())
+            // 9k boot's srvcreate: create("#s/boot", OWRITE, 0666), no
+            // ORCLOSE, so the entry outlives boot for newns's
+            // `mount -c /srv/boot /root`.
+            let mut posting = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o666)
+                .open("/srv/boot")
                 .map_err(|error| format!("post /srv/boot: {error}"))?;
+            write!(posting, "{}", client.as_raw_fd())
+                .map_err(|error| format!("post /srv/boot: {error}"))?;
+            drop(posting);
             mount(
                 client.as_fd(),
                 None,

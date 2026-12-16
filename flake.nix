@@ -736,9 +736,9 @@ EARLY
             # boot channel — permanently in the devshell so `nix develop`
             # builds the q35 ISO without a wrapping `nix shell`.  Linux-only
             # since 20-04: grub2 has no darwin hostPlatform.
-            # 01-18: the X11 gate driver's feed/venue (expect + Xvfb +
-            # xdotool + netpkgs' drawterm); `cargo xtask gate` finds them
-            # here.  tools/r9term is r9's own terminal.
+            # 01-18: the X11 gate venue (expect + Xvfb + xdotool).  drawterm
+            # left with the mesh-only rescope (2026-12-16); tools/r9term is
+            # r9's own terminal.
             packages = [ toolchain pkgs.qemu pkgs.dtc pkgs.gh ]
               ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
                 pkgs.grub2
@@ -748,7 +748,6 @@ EARLY
                 pkgs.xdotool
                 pkgs.procps
                 pkgs.iproute2
-                pkgs.drawterm
               ];
             shellHook = ''
               ${objcopyHook toolchain}
@@ -1127,32 +1126,17 @@ EARLY
             '' (bootR9RuntimeInputs ++ [ pkgs.socket-vmnet ])}/bin/boot-r9-mesh-two-vm-vmnet-a64";
           };
         }
-        # 01-18 (D-07/D-09/HARN-08): the drawterm gate app.  The binary is
-        # nixpkgs' drawterm (the package the retired flake input used to
-        # supply), so the golden-invariant gate keeps its rio leg with no
-        # Harvey input.
+        # Mesh-only (2026-12-16): the drawterm gate (p9any/p9sk1 over
+        # `cpu -R') is retired.  Its replacement is the cpusrv noise_ik
+        # session gate, which exits 77 with GATE-SKIP until cpusrv's
+        # `cpu -h' client (Phases 2-3) is in the tree.
         // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
-          drawterm-gate-x64 = {
+          boot-r9-cpu-session-x64 = {
             type = "app";
-            program = "${mkScriptApp pkgs "drawterm-gate-x64" ./nix/gates/drawterm-gate-x64.sh ''
+            program = "${mkScriptApp pkgs "boot-r9-cpu-session-x64" ./nix/gates/cpu-session-x64.sh ''
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
-              export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
-              export R9_AUTHDOMAIN_GEN="${self.packages.${system}.r9-authdomain-gen}/bin/authdomain-gen"
-              export DRAWTERM_BIN="${pkgs.drawterm}/bin/drawterm"
-            '' [
-              toolchain
-              pkgs.bash
-              pkgs.coreutils
-              pkgs.qemu
-              pkgs.expect
-              pkgs.xorgserver
-              pkgs.xdotool
-              pkgs.procps
-              pkgs.iproute2
-              pkgs.grub2
-              pkgs.xorriso
-            ]}/bin/drawterm-gate-x64";
+            '' bootR9X64RuntimeInputs}/bin/boot-r9-cpu-session-x64";
           };
         }
         # 01-23 (D-07/D-09/HARN-08): the moved x86_64 composed gate apps
@@ -1171,7 +1155,6 @@ EARLY
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
-              export R9_AUTHDOMAIN_GEN="${self.packages.${system}.r9-authdomain-gen}/bin/authdomain-gen"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-smoke-x64";
           };
           # Plan 06-08 (DIST-15): the unprivileged two-guest mesh gate.
@@ -1211,7 +1194,6 @@ EARLY
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64-release}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
-              export R9_AUTHDOMAIN_GEN="${self.packages.${system}.r9-authdomain-gen}/bin/authdomain-gen"
               export R9_GATE_OUT="target/gates/smoke-r9-x64-release"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-smoke-x64-release";
           };
@@ -1503,11 +1485,11 @@ EARLY
         }
         # 01-31 (D-07/D-09/HARN-08): the last two moved x86_64 composed
         # apps — the plain boot (its tap mode gates on the 01-24
-        # net-doctor, hence R9_NET_DOCTOR) and the auth smoke.  Each
-        # header exports r9's own supply: the kernel-x64 package, r9's
-        # iso-builder and netdev emitter, the read-only amd64 tree, the
-        # host mkpaqfs and authdomain generator (the per-bake p9sk1
-        # domain the cpu/auth images carry).  bootR9X64RuntimeInputs
+        # net-doctor, hence R9_NET_DOCTOR) and the auth smoke (mesh-only
+        # since 2026-12-16: two chain guests, a host domctl domain and a
+        # noise_ik mount; no p9sk1 bake).  Each header exports r9's own
+        # supply: the kernel-x64 package, r9's iso-builder and (boot)
+        # the netdev emitter.  bootR9X64RuntimeInputs
         # carries the Rust toolchain (`cargo xtask image`), qemu,
         # expect, procps (the auth gate's survivor sweep), iproute2
         # (the auth driver's hostfwd observation) and the text tools;
@@ -1524,7 +1506,6 @@ EARLY
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
               export R9_NET_DOCTOR="${netDoctorPkg}/bin/r9-net-doctor"
-              export R9_AUTHDOMAIN_GEN="${self.packages.${system}.r9-authdomain-gen}/bin/authdomain-gen"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-x64";
           };
           boot-r9-auth-x64 = {
@@ -1532,17 +1513,7 @@ EARLY
             program = "${mkScriptApp pkgs "boot-r9-auth-x64" ./nix/gates/smoke-r9-auth-x64.sh ''
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
-              export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
-              export R9_AUTHDOMAIN_GEN="${self.packages.${system}.r9-authdomain-gen}/bin/authdomain-gen"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-auth-x64";
-          };
-        }
-        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-          drawterm = {
-            type = "app";
-            program = "${mkScriptApp pkgs "r9-drawterm" ./nix/gates/drawterm-x64.sh ''
-              export DRAWTERM_BIN="${pkgs.drawterm}/bin/drawterm"
-            '' [ pkgs.bash ]}/bin/r9-drawterm";
           };
         });
     };

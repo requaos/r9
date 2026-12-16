@@ -160,10 +160,9 @@ pub const MAX_PROCS: usize = 2048;
 // Every kernel waiter set in `port` is sized to one slot per process;
 // keep the two definitions locked together across every cfg profile.
 const _: () = assert!(port::MAX_WAITERS == MAX_PROCS);
-/// Open fd slots per proc (init's closefds closes 3..29 — the table
-/// must hold fds through 29 without making that fatal; pipe+dup flows
-/// hold several at once).
-pub const MAX_FDS: usize = 100;
+/// The fd table's hard limit (fds 0..MAX_FDS). The table itself starts at
+/// DELTAFD slots and grows in DELTAFD steps (port/src/fdgrp.rs).
+pub const MAX_FDS: usize = port::fdgrp::FD_LIMIT;
 /// A 48 KiB slot includes a low guard page and 44 KiB of usable stack. The
 /// in-kernel 9P loopback nests the sealed server path inside a live client
 /// syscall. The shared KZERO mapping also lets remote CPUs reach
@@ -2503,6 +2502,9 @@ pub struct Proc {
     /// `kstrdup(&up->user, to)` — 18-02's AUTH-03, the first r9 kernel
     /// uid mutation).  No trailing newline (the readstr serve rule).
     pub user: Vec<u8>,
+    /// The donor's `Proc_exitme` after a `kill` ctl: the next note
+    /// delivery exits with `sys: killed`, handler or not.
+    pub killed: bool,
 }
 
 impl Proc {
@@ -2574,6 +2576,7 @@ impl Proc {
             // readenv, devcap's eve gate) sees the same bytes the
             // const-serve era produced.
             user: b"glenda".to_vec(),
+            killed: false,
         };
         proc.set_name(name);
         proc
@@ -2635,7 +2638,7 @@ impl Proc {
         for (slot, mode) in [(0, OREAD), (1, OWRITE), (2, OWRITE)] {
             let mut c = Chan::new(DEV_CONS, cons_qid, mode);
             c.mark_open();
-            g.fds[slot] = Some(c);
+            g.store(slot, c);
         }
     }
 
@@ -2692,19 +2695,12 @@ impl Proc {
     /// Install `c` at the lowest free slot.  On a full table the chan
     /// is close-dispatched HERE and None returns.
     pub fn fd_install_lowest(&mut self, c: Chan) -> Option<u64> {
-        let node = LockNode::new();
-        let mut g = self.fd_group.lock(&node);
-        match g.fds.iter().position(|s| s.is_none()) {
-            Some(slot) => {
-                g.fds[slot] = Some(c);
-                Some(slot as u64)
-            }
-            None => {
-                drop(g);
-                port::namec::close_chan(&c);
-                None
-            }
+        let mut c = Some(c);
+        let fd = port::fdgrp::install_lowest(&self.fd_group, &mut c);
+        if let Some(c) = c {
+            port::namec::close_chan(&c);
         }
+        fd
     }
 
     /// sys_dup's onto-arm: install `c` at `fd`, returning the EVICTED
@@ -2723,12 +2719,8 @@ impl Proc {
     /// HERE, after the lock (an opened-but-never-installed end's count
     /// must not leak), and None returns.
     pub fn fd_install_pair(&mut self, c0: Chan, c1: Chan) -> Option<(usize, usize)> {
-        let node = LockNode::new();
         let (mut e0, mut e1) = (Some(c0), Some(c1));
-        let pair = {
-            let mut g = self.fd_group.lock(&node);
-            g.install_pair(&mut e0, &mut e1)
-        };
+        let pair = port::fdgrp::install_pair(&self.fd_group, &mut e0, &mut e1);
         // Refused: each Option still holds its end.  Close-dispatched
         // here, the lock gone.
         if let Some(end) = e0.take() {
@@ -4259,11 +4251,10 @@ pub fn sched_from_moribund() -> ! {
 /// branch): the CALLER's group becomes a fresh deep COPY when `copy`
 /// is set (RFNAMEG) or a fresh EMPTY group otherwise (RFCNAMEG).
 pub fn rfork_namespace_split(proc: &mut Proc, copy: bool) {
-    let next = if copy {
+    let next = {
         let node = LockNode::new();
-        proc.pgrp.lock(&node).deep_copy()
-    } else {
-        Pgrp::new()
+        let old = proc.pgrp.lock(&node);
+        if copy { old.deep_copy() } else { old.new_inheriting() }
     };
     proc.pgrp = Arc::new(Lock::new("pgrp", next));
 }
@@ -4351,12 +4342,12 @@ pub fn kproc_sleep_ms(ms: u64) {
 
 /// `Proc::fd_install_at`'s table half: an out-of-range `fd` closes `c` and returns None.
 pub fn install_fd_at(group: &Lock<FdGroup<MAX_FDS>>, fd: u64, c: Chan) -> Option<Option<Chan>> {
-    if fd as usize >= MAX_FDS {
+    let mut c = Some(c);
+    let evicted = port::fdgrp::install_at(group, fd, &mut c);
+    if let Some(c) = c {
         port::namec::close_chan(&c);
-        return None;
     }
-    let node = LockNode::new();
-    Some(group.lock(&node).store(fd, c))
+    evicted
 }
 
 /// Share a single empty fd group among exiting processes until their slots
@@ -4430,9 +4421,7 @@ pub(crate) fn split_fd_group_in_place(
     close: impl FnMut(&Chan),
 ) {
     let fresh = if copy {
-        let node = LockNode::new();
-        let copied = slot.lock(&node).deep_copy();
-        Arc::new(Lock::new("fdgrp", copied))
+        Arc::new(Lock::new("fdgrp", port::fdgrp::copy_of(slot)))
     } else {
         Arc::new(Lock::new("fdgrp", FdGroup::new()))
     };
@@ -4552,10 +4541,54 @@ pub fn proc_info(pid: u64, lend: &mut dyn FnMut(port::devproc::ProcInfo<'_>)) ->
     }
     lend(port::devproc::ProcInfo {
         name: &p.name,
+        user: &p.user,
         state: state_name(p.state),
         args: &p.argv,
         pri: p.pri,
     });
+    true
+}
+
+/// devproc's `kill` ctl (the donor's CMkill): mark the process and queue
+/// `sys: killed` past the queue's cap, waking it, so its next return to
+/// ring 3 exits whatever handler it has.
+pub fn proc_kill(pid: u64) -> Result<()> {
+    let node = LockNode::new();
+    let mut table = PROC_TABLE.lock(&node);
+    let Some(p) = table.procs.iter_mut().flatten().find(|p| p.pid == pid) else {
+        return Err("devproc: no such process");
+    };
+    if p.state == ProcState::Moribund {
+        return Err("devproc: no such process");
+    }
+    const KILLED: &[u8] = b"sys: killed";
+    let mut note = Note { buf: [0; ERRMAX], len: KILLED.len() };
+    note.buf[..KILLED.len()].copy_from_slice(KILLED);
+    p.killed = true;
+    p.note_queue.push_front(note);
+    if p.state == ProcState::Blocked {
+        p.sleep_until = 0;
+        wake_locked(p);
+    }
+    Ok(())
+}
+
+/// devproc's `ns` hook: the pid's mount table and the name of its dot,
+/// lent with PROC_TABLE released (the group has its own lock).
+pub fn proc_ns(pid: u64, lend: &mut dyn FnMut(&Pgrp, &[u8])) -> bool {
+    let (pgrp, dot) = {
+        let node = LockNode::new();
+        let table = PROC_TABLE.lock(&node);
+        let Some(p) = table.procs.iter().flatten().find(|p| p.pid == pid) else {
+            return false;
+        };
+        if p.state == ProcState::Moribund {
+            return false;
+        }
+        (p.pgrp.clone(), p.dot.as_ref().map(|c| c.path.clone()).unwrap_or_default())
+    };
+    let node = LockNode::new();
+    lend(&pgrp.lock(&node), &dot);
     true
 }
 
@@ -4619,6 +4652,36 @@ pub fn note_pending() -> bool {
     match current() {
         Some(p) => !p.note_queue.is_empty(),
         None => false,
+    }
+}
+
+/// devproc's notepg latch: a live pid's note group.
+pub fn proc_noteid(pid: u64) -> Result<u64> {
+    let node = LockNode::new();
+    let table = PROC_TABLE.lock(&node);
+    table
+        .procs
+        .iter()
+        .flatten()
+        .find(|p| p.pid == pid && p.state != ProcState::Moribund)
+        .map(|p| p.noteid)
+        .ok_or("devproc: no such process")
+}
+
+/// devproc's notepg write (the donor's pgrpnote): the note to every live
+/// user process of group `noteid` but the writer; Moribund members and
+/// full queues are skipped (push_note's refusals).
+pub fn post_note_group(noteid: u64, msg: &[u8]) {
+    post_note_group_except(noteid, msg, current().map(|p| p.pid));
+}
+
+fn post_note_group_except(noteid: u64, msg: &[u8], writer: Option<u64>) {
+    let node = LockNode::new();
+    let mut table = PROC_TABLE.lock(&node);
+    for p in table.procs.iter_mut().flatten() {
+        if p.noteid == noteid && !p.is_kproc && Some(p.pid) != writer {
+            let _ = push_note(p, msg);
+        }
     }
 }
 
@@ -5480,8 +5543,7 @@ fn rfork_copy(
     child.fd_group = if flag & RFCFDG != 0 {
         Arc::new(Lock::new("fdgrp", FdGroup::new()))
     } else if flag & RFFDG != 0 {
-        let node = LockNode::new();
-        Arc::new(Lock::new("fdgrp", parent.fd_group.lock(&node).deep_copy()))
+        Arc::new(Lock::new("fdgrp", port::fdgrp::copy_of(&parent.fd_group)))
     } else {
         parent.fd_group.clone()
     };
@@ -5489,13 +5551,19 @@ fn rfork_copy(
     // The namespace group: RFNAMEG = fresh COPY; RFCNAMEG = fresh
     // EMPTY; NEITHER = share.
     child.pgrp = if flag & RFCNAMEG != 0 {
-        Arc::new(Lock::new("pgrp", Pgrp::new()))
+        let node = LockNode::new();
+        Arc::new(Lock::new("pgrp", parent.pgrp.lock(&node).new_inheriting()))
     } else if flag & RFNAMEG != 0 {
         let node = LockNode::new();
         Arc::new(Lock::new("pgrp", parent.pgrp.lock(&node).deep_copy()))
     } else {
         parent.pgrp.clone()
     };
+    // RFNOMNT: the child's group takes noattach (shared, the parent's too).
+    if flag & port::rfork::RFNOMNT != 0 {
+        let node = LockNode::new();
+        child.pgrp.lock(&node).set_noattach();
+    }
     // The env group: the SAME shape.
     child.env_group = if flag & RFCENVG != 0 {
         Arc::new(Lock::new("env", EnvGroup::new()))
@@ -6368,8 +6436,8 @@ mod tests {
         // fd 0/1/2 preopened as devcons chans.
         let node = LockNode::new();
         let g = guard.fd_group.lock(&node);
-        assert!(g.fds[0].is_some() && g.fds[1].is_some() && g.fds[2].is_some());
-        assert!(g.fds[3].is_none());
+        assert!(g.get(0).is_some() && g.get(1).is_some() && g.get(2).is_some());
+        assert!(g.get(3).is_none());
         // 18-02 (AUTH-03): the user seeds glenda at construction (the
         // donor's first-proc `kstrdup(&p->user, eve)` re-keyed to the
         // sane-default era) — the #c/user serve stays byte-identical to
@@ -7294,31 +7362,63 @@ mod fdgrp_release_tests {
         (writer, reader)
     }
 
+    fn capacity_of(g: &Group) -> usize {
+        let node = LockNode::new();
+        g.lock(&node).capacity()
+    }
+
+    /// Dup a plain chan onto the top of each next DELTAFD step until `fd`
+    /// is within one step of the capacity (Harvey growfd grows one step
+    /// per dup).
+    fn climb_to(g: &Group, fd: u64) {
+        while fd as usize >= capacity_of(g) + port::fdgrp::DELTAFD {
+            let top = (capacity_of(g) + port::fdgrp::DELTAFD - 1) as u64;
+            let c = Chan::new(port::dat::DEV_CONS, port::dat::Qid { path: 1, vers: 0, typ: 0 }, ORDWR);
+            assert!(matches!(install_fd_at(g, top, c), Some(None)), "fd {top} is one step up");
+        }
+    }
+
     #[test]
-    fn the_table_holds_fd_99_and_refuses_fd_100_closing_the_chan() {
-        assert_eq!(MAX_FDS, 100);
+    fn a_dup_past_one_step_is_refused_closing_the_chan() {
         let g = empty();
+        assert_eq!(capacity_of(&g), port::fdgrp::DELTAFD, "a fresh table is one step");
         let (writer, mut reader) = pipe_writer();
-        assert!(matches!(install_fd_at(&g, 99, writer), Some(None)), "fd 99 installs");
+        let far = (2 * port::fdgrp::DELTAFD) as u64;
+        assert!(install_fd_at(&g, far, writer).is_none(), "fd {far} is past capacity + DELTAFD");
+        assert!(at_eof(&mut reader), "the refused chan is closed");
+        assert_eq!(capacity_of(&g), port::fdgrp::DELTAFD, "the table is unchanged");
+    }
+
+    #[test]
+    fn the_table_climbs_to_its_last_fd_and_refuses_the_limit_closing_the_chan() {
+        assert_eq!(MAX_FDS, port::fdgrp::FD_LIMIT);
+        let g = empty();
+        let last = (MAX_FDS - 1) as u64;
+        climb_to(&g, last);
+        let (writer, mut reader) = pipe_writer();
+        assert!(matches!(install_fd_at(&g, last, writer), Some(None)), "the last fd installs");
         {
             let node = LockNode::new();
-            assert!(g.lock(&node).get(99).is_some());
+            let t = g.lock(&node);
+            assert!(t.get(last).is_some());
+            assert_eq!(t.maxfd(), Some(last));
         }
         assert!(!at_eof(&mut reader), "the installed writer stays open");
 
         let (writer, mut reader) = pipe_writer();
-        assert!(install_fd_at(&g, 100, writer).is_none(), "fd 100 is refused");
+        assert!(install_fd_at(&g, MAX_FDS as u64, writer).is_none(), "the limit is refused");
         assert!(at_eof(&mut reader), "the refused chan is closed");
     }
 
     #[test]
-    fn deep_copy_preserves_fd_99() {
+    fn an_rffdg_copy_keeps_a_high_fd_and_is_sized_to_it() {
         let g = empty();
+        climb_to(&g, 99);
         let (writer, _reader) = pipe_writer();
         assert!(matches!(install_fd_at(&g, 99, writer), Some(None)), "fd 99 installs");
-        let node = LockNode::new();
-        let copy = g.lock(&node).deep_copy();
+        let copy = port::fdgrp::copy_of(&g);
         assert!(copy.get(99).is_some(), "the RFFDG copy keeps fd 99");
+        assert_eq!(copy.capacity(), 100, "through fd 99: five DELTAFD steps");
     }
 }
 

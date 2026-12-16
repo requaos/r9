@@ -66,12 +66,133 @@ pub struct RecipeJob {
     pub prereqs: Vec<String>,
     pub new_prereqs: Vec<String>,
     pub stem: String,
+    /// The recipe as written: the shell, not mk, expands it.
     pub recipe: String,
-    pub env: BTreeMap<String, String>,
+    /// What mk prints for the recipe (Harvey's `shprint`).
+    pub display: String,
+    /// Every exported variable as a list of words.
+    pub env: BTreeMap<String, Vec<String>>,
+    /// The shell program: `$MKSHELL`, else /bin/rc (/bin/sh on a host without rc).
+    pub shell: String,
     pub quiet: bool,
     pub no_min_use: bool,
     pub delete: bool,
     pub virtual_target: bool,
+}
+
+/// How a list is written into a child's environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvEncoding {
+    /// Plan 9 `/env`: words separated by NUL.
+    Nul,
+    /// plan9port rc on a Unix host: words separated by `\x01`.
+    CtrlA,
+    /// A shell without lists: words separated by a blank.
+    Space,
+}
+
+/// The exact process a recipe becomes: program, argv, stdin, environment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellPlan {
+    pub program: String,
+    pub args: Vec<String>,
+    pub stdin: String,
+    /// `None` removes the variable (an empty list, as Harvey's `exportenv`).
+    pub env: Vec<(String, Option<String>)>,
+}
+
+fn is_rc(shell: &str) -> bool {
+    shell.rsplit('/').next() == Some("rc")
+}
+
+fn native_encoding(shell: &str) -> EnvEncoding {
+    if cfg!(target_os = "r9") {
+        EnvEncoding::Nul
+    } else if is_rc(shell) {
+        EnvEncoding::CtrlA
+    } else {
+        EnvEncoding::Space
+    }
+}
+
+/// A list's environment value; `None` when no word is non-empty.
+pub fn encode_list(words: &[String], encoding: EnvEncoding) -> Option<String> {
+    let sep = match encoding {
+        EnvEncoding::Nul => "\0",
+        EnvEncoding::CtrlA => "\x01",
+        EnvEncoding::Space => " ",
+    };
+    let kept: Vec<&str> = words.iter().map(String::as_str).filter(|w| !w.is_empty()).collect();
+    if kept.is_empty() { None } else { Some(kept.join(sep)) }
+}
+
+fn encode_env(
+    env: &BTreeMap<String, Vec<String>>,
+    encoding: EnvEncoding,
+) -> Vec<(String, Option<String>)> {
+    env.iter().map(|(name, words)| (name.clone(), encode_list(words, encoding))).collect()
+}
+
+/// `rc -I [-e]` reading `script` on stdin (`plan9.c` execsh); `sh [-e]` likewise.
+fn plan_for(
+    shell: &str,
+    error_exit: bool,
+    script: &str,
+    env: &BTreeMap<String, Vec<String>>,
+    encoding: EnvEncoding,
+) -> ShellPlan {
+    let mut args = Vec::new();
+    if is_rc(shell) {
+        args.push("-I".to_string());
+    }
+    if error_exit {
+        args.push("-e".to_string());
+    }
+    ShellPlan {
+        program: shell.to_string(),
+        args,
+        stdin: script.to_string(),
+        env: encode_env(env, encoding),
+    }
+}
+
+impl RecipeJob {
+    /// The process this recipe runs as, with this platform's list encoding.
+    pub fn shell_plan(&self) -> ShellPlan {
+        self.shell_plan_with(native_encoding(&self.shell))
+    }
+
+    pub fn shell_plan_with(&self, encoding: EnvEncoding) -> ShellPlan {
+        plan_for(&self.shell, !self.no_min_use, &self.recipe, &self.env, encoding)
+    }
+}
+
+impl ShellPlan {
+    /// Run the plan in `dir`; `capture` collects stdout.
+    pub fn run(&self, dir: &std::path::Path, capture: bool) -> Result<Vec<u8>, String> {
+        let mut command = Command::new(&self.program);
+        command.args(&self.args).current_dir(dir).stdin(Stdio::piped());
+        command.stdout(if capture { Stdio::piped() } else { Stdio::inherit() });
+        for (name, value) in &self.env {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        let mut child = command.spawn().map_err(|e| format!("{}: {e}", self.program))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(self.stdin.as_bytes());
+        }
+        let output = child.wait_with_output().map_err(|e| e.to_string())?;
+        if output.status.success() {
+            Ok(output.stdout)
+        } else {
+            Err(match output.status.code() {
+                Some(code) => format!("exit status {code}"),
+                None => "killed".to_string(),
+            })
+        }
+    }
 }
 
 /// What runs a recipe: the host shell in production, a recorder in tests.
@@ -148,6 +269,71 @@ pub struct MkEngine {
     pub kflag: bool,
     pub explain: bool,
     overrides: HashSet<String>,
+    /// Variables the mkfile or command line set (Harvey's `S_WESET`).
+    weset: HashSet<String>,
+    /// Variables assigned with the `U` attribute (`S_NOEXPORT`).
+    noexport: HashSet<String>,
+}
+
+/// The variables mk sets for every recipe (`env.c` myenv).
+const INTERNAL_VARS: &[&str] = &[
+    "target",
+    "stem",
+    "prereq",
+    "pid",
+    "nproc",
+    "newprereq",
+    "alltarget",
+    "newmember",
+    "stem0",
+    "stem1",
+    "stem2",
+    "stem3",
+    "stem4",
+    "stem5",
+    "stem6",
+    "stem7",
+    "stem8",
+    "stem9",
+];
+
+fn is_var_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Lines joined across backslash-newlines, with an unquoted `#` comment cut.
+fn assemble_header(lines: &[&str], i: &mut usize) -> String {
+    let mut out = String::new();
+    loop {
+        let line = lines[*i].strip_suffix('\r').unwrap_or(lines[*i]);
+        *i += 1;
+        let (text, continued) = strip_comment(line);
+        if continued && *i < lines.len() {
+            out.push_str(text.strip_suffix('\\').unwrap_or(text));
+            continue;
+        }
+        out.push_str(text);
+        return out;
+    }
+}
+
+/// The text before an unquoted `#`, and whether it ends in a backslash.
+fn strip_comment(line: &str) -> (&str, bool) {
+    let mut quote = None;
+    let mut chars = line.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '\\') => {
+                chars.next();
+            }
+            (None, '#') => return (&line[..at], line.ends_with('\\')),
+            _ => {}
+        }
+    }
+    (line, line.ends_with('\\'))
 }
 
 impl MkEngine {
@@ -164,17 +350,21 @@ impl MkEngine {
             kflag: false,
             explain: false,
             overrides: HashSet::new(),
+            weset: HashSet::new(),
+            noexport: HashSet::new(),
         }
     }
 
-    /// Import the host environment, as the donor starts with a copy of it.
+    /// Import the environment, as `readenv` does: on r9 from `/env`, whose
+    /// NUL-separated values are lists; elsewhere one word per variable.
     pub fn with_env(root: impl Into<std::path::PathBuf>) -> MkEngine {
         let mut engine = MkEngine::new(root);
-        for (name, value) in std::env::vars() {
-            if !name.is_empty()
-                && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        for (name, words) in read_environment() {
+            if is_var_name(&name)
+                && !name.starts_with(|c: char| c.is_ascii_digit())
+                && !INTERNAL_VARS.contains(&name.as_str())
             {
-                engine.vars.insert(name, vec![value]);
+                engine.vars.insert(name, words);
             }
         }
         engine
@@ -183,7 +373,9 @@ impl MkEngine {
     /// A command-line `NAME=value` beats assignments in the mkfile.
     pub fn override_var(&mut self, name: &str, value: &str) {
         self.overrides.insert(name.to_string());
-        self.vars.insert(name.to_string(), self.expand_words(value));
+        self.weset.insert(name.to_string());
+        let value = self.substitute_backquotes(value).unwrap_or_else(|_| value.to_string());
+        self.vars.insert(name.to_string(), self.expand_words(&value));
     }
 
     pub fn parse_file(&mut self, path: &str) -> Result<(), String> {
@@ -193,28 +385,36 @@ impl MkEngine {
     }
 
     pub fn parse_text(&mut self, source: &str, text: &str) -> Result<(), String> {
-        let lines: Vec<&str> = text.lines().collect();
+        let lines: Vec<&str> = text.split('\n').collect();
         let mut current: Option<usize> = None;
         let mut i = 0;
         while i < lines.len() {
-            let line = lines[i];
+            let line = lines[i].strip_suffix('\r').unwrap_or(lines[i]);
             let line_no = i + 1;
-            if line.starts_with(' ') || line.starts_with('\t') {
-                if let Some(index) = current {
-                    if !self.rules[index].recipe.is_empty() {
-                        self.rules[index].recipe.push('\n');
-                    }
-                    self.rules[index].recipe.push_str(line.trim_start());
+            // A recipe (`rbody`): lines led by a blank, less that blank, or by `#`.
+            if let Some(index) = current {
+                if let Some(body) = line.strip_prefix([' ', '\t']) {
+                    self.rules[index].recipe.push_str(body);
+                    self.rules[index].recipe.push('\n');
+                    i += 1;
+                    continue;
                 }
-                i += 1;
+                if line.starts_with('#') {
+                    self.rules[index].recipe.push_str(line);
+                    self.rules[index].recipe.push('\n');
+                    i += 1;
+                    continue;
+                }
+                current = None;
+            }
+            let header = assemble_header(&lines, &mut i);
+            if header.trim().is_empty() {
                 continue;
             }
-            current = None;
-            let trimmed = line.trim_end();
-            if trimmed.is_empty() || trimmed.trim_start().starts_with('#') {
-                i += 1;
-                continue;
-            }
+            let header = self
+                .substitute_backquotes(&header)
+                .map_err(|e| format!("{source}:{line_no}: {e}"))?;
+            let trimmed = header.trim();
             let mut quoted = false;
             let mut quote = '\0';
             let mut sep_at = None;
@@ -223,8 +423,6 @@ impl MkEngine {
                 if quoted {
                     if c == quote {
                         quoted = false;
-                    } else if c == '\\' && quote == '"' {
-                        // the escaped character is skipped by the next pass
                     }
                     continue;
                 }
@@ -253,9 +451,26 @@ impl MkEngine {
                         return Err(format!("{source}:{line_no}: one variable on the left of ="));
                     }
                     let name = words[0].clone();
+                    // `NAME=U=value`: attributes end at an `=` before any of `' \t`.
+                    let mut unexported = false;
+                    if let Some(end) = rest.find(['\'', '=', ' ', '\t'])
+                        && rest.as_bytes()[end] == b'='
+                    {
+                        for c in rest[..end].chars() {
+                            if c != 'U' {
+                                return Err(format!("{source}:{line_no}: unknown attribute '{c}'"));
+                            }
+                            unexported = true;
+                        }
+                        rest = &rest[end + 1..];
+                    }
                     if !self.overrides.contains(&name) {
                         let value = self.expand_words(rest);
-                        self.vars.insert(name, value);
+                        self.vars.insert(name.clone(), value);
+                        self.weset.insert(name.clone());
+                    }
+                    if unexported {
+                        self.noexport.insert(name);
                     }
                 }
                 '<' => {
@@ -273,7 +488,6 @@ impl MkEngine {
                                 }
                             }
                         }
-                        i += 1;
                         continue;
                     }
                     target = target.trim();
@@ -316,32 +530,127 @@ impl MkEngine {
                     });
                     if meta {
                         self.metarules.push(self.rules[rule_index].clone());
-                    } else if self.default_targets.is_empty()
-                        && let Some(first) = targets.first()
-                        && !first.is_empty()
-                    {
-                        self.default_targets.push(first.clone());
+                    } else if self.default_targets.is_empty() {
+                        self.default_targets =
+                            targets.iter().filter(|t| !t.is_empty()).cloned().collect();
                     }
                     current = Some(rule_index);
                 }
                 _ => {}
             }
-            i += 1;
         }
         Ok(())
     }
 
-    fn run_include_program(&self, command: &str) -> Result<String, String> {
-        let output = shell()
-            .arg("-c")
-            .arg(command)
-            .current_dir(&self.root)
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    /// The shell recipes run under: `$MKSHELL` if set, else the system's.
+    pub fn shell_program(&self) -> String {
+        match self.var_words("MKSHELL") {
+            Some(words) => words[0].clone(),
+            None => default_shell().to_string(),
         }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// The variables a child sees (`execinit`): all but the `U` ones.
+    fn exported_vars(&self) -> BTreeMap<String, Vec<String>> {
+        self.vars
+            .iter()
+            .filter(|(name, _)| !self.noexport.contains(*name))
+            .map(|(name, words)| (name.clone(), words.clone()))
+            .collect()
+    }
+
+    /// Run `command` on the shell's stdin without `-e`, as `execsh(0, ...)`.
+    fn run_shell_capture(&self, command: &str) -> Result<String, String> {
+        let shell = self.shell_program();
+        let mut script = command.to_string();
+        script.push('\n');
+        let plan = plan_for(&shell, false, &script, &self.exported_vars(), native_encoding(&shell));
+        let out = plan.run(&self.root, true)?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    fn run_include_program(&self, command: &str) -> Result<String, String> {
+        self.run_shell_capture(command)
+    }
+
+    /// Replace each `` `{cmd} `` (or `` `cmd` ``) outside single quotes by the
+    /// command's output, less one trailing newline (`lex.c` bquote).
+    pub fn substitute_backquotes(&self, line: &str) -> Result<String, String> {
+        if !line.contains('`') {
+            return Ok(line.to_string());
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let mut out = String::new();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '\'' {
+                out.push(c);
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                    if chars[i - 1] == '\'' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if c == '\\' && i + 1 < chars.len() {
+                out.push(c);
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c != '`' {
+                out.push(c);
+                i += 1;
+                continue;
+            }
+            i += 1;
+            while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
+                i += 1;
+            }
+            let term = if i < chars.len() && chars[i] == '{' {
+                i += 1;
+                '}'
+            } else {
+                '`'
+            };
+            let mut depth = 1;
+            let mut command = String::new();
+            let mut closed = false;
+            while i < chars.len() {
+                let c = chars[i];
+                i += 1;
+                if c == '{' && term == '}' {
+                    depth += 1;
+                }
+                if c == term {
+                    depth -= 1;
+                    if depth == 0 {
+                        closed = true;
+                        break;
+                    }
+                }
+                command.push(c);
+                if c == '\'' {
+                    while i < chars.len() {
+                        command.push(chars[i]);
+                        i += 1;
+                        if chars[i - 1] == '\'' {
+                            break;
+                        }
+                    }
+                }
+            }
+            if !closed {
+                return Err(format!("missing closing {term} after `"));
+            }
+            let output = self.run_shell_capture(&command)?;
+            out.push_str(output.strip_suffix('\n').unwrap_or(&output));
+        }
+        Ok(out)
     }
 
     fn var_words(&self, name: &str) -> Option<Vec<String>> {
@@ -372,7 +681,7 @@ impl MkEngine {
         while i < chars.len() {
             let c = chars[i];
             match c {
-                ' ' | '\t' => {
+                ' ' | '\t' | '\n' => {
                     if started {
                         out.push(std::mem::take(&mut word));
                         started = false;
@@ -474,46 +783,56 @@ impl MkEngine {
         (self.var_words(&name), end - at)
     }
 
-    /// Expand `$` references in a recipe before the shell sees it.
-    pub fn expand_recipe(&self, text: &str, env: &BTreeMap<String, String>) -> String {
+    /// The recipe as mk prints it (`shprint.c`): `$name` and `${name}` are
+    /// replaced only for internal variables and ones the mkfile set, never
+    /// inside single quotes.  The shell still gets the recipe verbatim.
+    pub fn display_recipe(&self, text: &str, env: &BTreeMap<String, Vec<String>>) -> String {
         let chars: Vec<char> = text.chars().collect();
         let mut out = String::new();
         let mut i = 0;
         while i < chars.len() {
-            if chars[i] != '$' {
-                out.push(chars[i]);
+            let c = chars[i];
+            if c == '\'' {
+                out.push(c);
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                    if chars[i - 1] == '\'' {
+                        if i < chars.len() && chars[i] == '\'' {
+                            out.push('\'');
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                continue;
+            }
+            if c != '$' {
+                out.push(c);
                 i += 1;
                 continue;
             }
-            let mut end = i + 1;
-            let name: String;
-            if end < chars.len() && chars[end] == '{' {
-                let mut close = end + 1;
-                while close < chars.len() && chars[close] != '}' {
-                    close += 1;
-                }
-                name = chars[end + 1..close.min(chars.len())].iter().collect();
-                end = if close < chars.len() { close + 1 } else { chars.len() };
+            let (name, end) = if i + 1 < chars.len() && chars[i + 1] == '{' {
+                let close = chars[i + 2..].iter().position(|&c| c == '}').map(|p| i + 2 + p);
+                let stop = close.unwrap_or(chars.len());
+                (chars[i + 2..stop].iter().collect::<String>(), close.map_or(stop, |c| c + 1))
             } else {
-                while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_')
+                let mut end = i + 1;
+                while end < chars.len()
+                    && (chars[end].is_alphanumeric() || chars[end] == '_' || !chars[end].is_ascii())
                 {
                     end += 1;
                 }
-                name = chars[i + 1..end].iter().collect();
+                (chars[i + 1..end].iter().collect::<String>(), end)
+            };
+            let known = self.weset.contains(&name) || INTERNAL_VARS.contains(&name.as_str());
+            match env.get(&name) {
+                Some(words) if known => out.push_str(&words.join(" ")),
+                _ => out.extend(&chars[i..end]),
             }
-            if name.is_empty() {
-                out.push('$');
-                i += 1;
-                continue;
-            }
-            if let Some(value) = env.get(&name) {
-                out.push_str(value);
-            } else if let Some(words) = self.var_words(&name) {
-                out.push_str(&words.join(" "));
-            } else {
-                out.extend(&chars[i..end]);
-            }
-            i = end;
+            i = end.max(i + 1);
         }
         out
     }
@@ -755,39 +1074,57 @@ impl MkEngine {
                 new_prereqs.push(name);
             }
         }
-        Action {
+        let mut action = Action {
             targets: node.all_targets.clone(),
             prereqs,
             new_prereqs,
             stem: node.stem.clone(),
-            recipe: node.recipe.clone(),
-        }
+            recipe: String::new(),
+        };
+        action.recipe = self.display_recipe(&node.recipe, &self.job_env(node, &action, 0));
+        action
     }
 
-    fn job_for(&self, graph: &Graph, index: usize, made_now: &HashSet<usize>) -> RecipeJob {
+    /// The recipe's environment (`buildenv`): every exported variable and
+    /// mk's own, all as lists.  `slot` is the job slot, `$nproc`.
+    fn job_env(&self, node: &Node, action: &Action, slot: usize) -> BTreeMap<String, Vec<String>> {
+        let mut env = self.exported_vars();
+        let regex = node.attrs.regex;
+        env.insert("target".to_string(), action.targets.clone());
+        env.insert("alltarget".to_string(), node.all_targets.clone());
+        env.insert("stem".to_string(), vec![if regex { String::new() } else { node.stem.clone() }]);
+        env.insert("prereq".to_string(), action.prereqs.clone());
+        env.insert("newprereq".to_string(), action.new_prereqs.clone());
+        env.insert("newmember".to_string(), archive_members(&action.new_prereqs));
+        env.insert("pid".to_string(), vec![std::process::id().to_string()]);
+        env.insert("nproc".to_string(), vec![slot.to_string()]);
+        for i in 0..10 {
+            let value = if regex { node.captures.get(i).cloned() } else { None };
+            env.insert(format!("stem{i}"), vec![value.unwrap_or_default()]);
+        }
+        env
+    }
+
+    fn job_for(
+        &self,
+        graph: &Graph,
+        index: usize,
+        made_now: &HashSet<usize>,
+        slot: usize,
+    ) -> RecipeJob {
         let node = &graph.nodes[index];
         let action = self.action_for(graph, index, made_now);
-        let mut env: BTreeMap<String, String> =
-            self.vars.iter().map(|(name, words)| (name.clone(), words.join(" "))).collect();
-        env.insert("target".to_string(), action.targets.join(" "));
-        env.insert("alltarget".to_string(), action.targets.join(" "));
-        env.insert("stem".to_string(), node.stem.clone());
-        env.insert("prereq".to_string(), action.prereqs.join(" "));
-        env.insert("newprereq".to_string(), action.new_prereqs.join(" "));
-        env.insert("newmember".to_string(), String::new());
-        env.insert("pid".to_string(), std::process::id().to_string());
-        env.insert("nproc".to_string(), "1".to_string());
-        for i in 0..10 {
-            env.insert(format!("stem{i}"), node.captures.get(i).cloned().unwrap_or_default());
-        }
+        let env = self.job_env(node, &action, slot);
         RecipeJob {
             root: self.root.clone(),
             targets: action.targets.clone(),
             prereqs: action.prereqs,
             new_prereqs: action.new_prereqs,
             stem: node.stem.clone(),
-            recipe: self.expand_recipe(&node.recipe, &env),
+            recipe: node.recipe.clone(),
+            display: action.recipe,
             env,
+            shell: self.shell_program(),
             quiet: node.attrs.quiet,
             no_min_use: node.attrs.no_min_use,
             delete: node.attrs.delete,
@@ -870,7 +1207,7 @@ impl MkEngine {
                     }
                     continue;
                 }
-                let job = self.job_for(&graph, index, &made_now);
+                let job = self.job_for(&graph, index, &made_now, 0);
                 match runner.run(&job) {
                     Ok(()) => {
                         made_now.insert(index);
@@ -931,7 +1268,8 @@ impl MkEngine {
                     made_now.insert(index);
                     continue;
                 }
-                jobs.push((index, self.job_for(&graph, index, &made_now)));
+                let slot = jobs.len();
+                jobs.push((index, self.job_for(&graph, index, &made_now, slot)));
             }
             if jobs.is_empty() {
                 continue;
@@ -1091,22 +1429,57 @@ fn touch(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn shell() -> Command {
-    if std::path::Path::new("/bin/rc").exists() {
-        Command::new("/bin/rc")
+/// Harvey's `/bin/rc`; a host without one falls back to `/bin/sh`.
+fn default_shell() -> &'static str {
+    if cfg!(target_os = "r9") || std::path::Path::new("/bin/rc").exists() {
+        "/bin/rc"
     } else {
-        Command::new("/bin/sh")
+        "/bin/sh"
     }
 }
 
-fn shell_with_error_check(command: &mut Command, no_min_use: bool) {
-    if !no_min_use && !std::path::Path::new("/bin/rc").exists() {
-        command.arg("-e");
-    }
+/// `$newmember`: the `member` of each `archive(member)` new prerequisite.
+fn archive_members(new_prereqs: &[String]) -> Vec<String> {
+    new_prereqs
+        .iter()
+        .filter_map(|p| {
+            let open = p.find('(')?;
+            let close = p[open + 1..].find(')')? + open + 1;
+            Some(p[open + 1..close].to_string())
+        })
+        .collect()
 }
 
-/// The host shell: `/bin/sh -e -c` (or `/bin/rc -c` on r9), in the
-/// mkfile's directory.
+/// The environment as `readenv` sees it: on r9 each `/env` file, split at
+/// NULs into a list; elsewhere each variable as one word.
+fn read_environment() -> Vec<(String, Vec<String>)> {
+    if cfg!(target_os = "r9")
+        && let Ok(entries) = std::fs::read_dir("/env")
+    {
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(bytes) = std::fs::read(entry.path()) else {
+                continue;
+            };
+            if bytes.is_empty() {
+                continue;
+            }
+            out.push((name, split_env_list(&bytes)));
+        }
+        return out;
+    }
+    std::env::vars().map(|(name, value)| (name, vec![value])).collect()
+}
+
+/// `encodenulls`: an `/env` value's words, at NULs, a trailing NUL dropped.
+pub fn split_env_list(bytes: &[u8]) -> Vec<String> {
+    let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+    bytes.split(|b| *b == 0).map(|w| String::from_utf8_lossy(w).into_owned()).collect()
+}
+
+/// The host shell: the recipe on the stdin of `rc -I -e` (`sh -e` without
+/// rc), in the mkfile's directory.
 #[derive(Clone, Debug)]
 pub struct ProcessRunner {
     pub echo: bool,
@@ -1121,48 +1494,19 @@ impl Default for ProcessRunner {
 
 impl ShellRunner for ProcessRunner {
     fn run(&mut self, job: &RecipeJob) -> Result<(), String> {
-        if self.echo && !job.quiet {
-            for line in job.recipe.lines() {
-                println!("{line}");
-            }
-        }
         if self.dry_run {
+            echo_job(job, self.echo);
             return Ok(());
         }
-        let mut command = shell();
-        shell_with_error_check(&mut command, job.no_min_use);
-        let status = command
-            .arg("-c")
-            .arg(&job.recipe)
-            .current_dir(&job.root)
-            .envs(&job.env)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .map_err(|e| e.to_string())?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(match status.code() {
-                Some(code) => format!("exit status {code}"),
-                None => "killed".to_string(),
-            })
-        }
+        run_process(job, self.echo)
     }
 }
 
-// `-e` is the default; `-c` alone when :E: is set.  `/bin/sh` rejects two
-// flags in one argument, so the no-min-use path builds its own command.
 impl BatchRunner for ProcessRunner {
     fn run_batch(&mut self, jobs: &[RecipeJob]) -> Vec<Result<(), String>> {
         if self.dry_run {
-            if self.echo {
-                for job in jobs {
-                    for line in job.recipe.lines() {
-                        println!("{line}");
-                    }
-                }
+            for job in jobs {
+                echo_job(job, self.echo);
             }
             return vec![Ok(()); jobs.len()];
         }
@@ -1170,7 +1514,6 @@ impl BatchRunner for ProcessRunner {
             let handles: Vec<_> = jobs
                 .iter()
                 .map(|job| {
-                    let job = job.clone();
                     let echo = self.echo;
                     scope.spawn(move || run_process(job, echo))
                 })
@@ -1185,32 +1528,19 @@ impl BatchRunner for ProcessRunner {
     }
 }
 
-fn run_process(job: RecipeJob, echo: bool) -> Result<(), String> {
+fn echo_job(job: &RecipeJob, echo: bool) {
     if echo && !job.quiet {
-        for line in job.recipe.lines() {
-            println!("{line}");
+        print!("{}", job.display);
+        if !job.display.ends_with('\n') {
+            println!();
         }
     }
-    let mut command = shell();
-    shell_with_error_check(&mut command, job.no_min_use);
-    let status = command
-        .arg("-c")
-        .arg(&job.recipe)
-        .current_dir(&job.root)
-        .envs(&job.env)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .map_err(|e| e.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(match status.code() {
-            Some(code) => format!("exit status {code}"),
-            None => "killed".to_string(),
-        })
-    }
+}
+
+fn run_process(job: &RecipeJob, echo: bool) -> Result<(), String> {
+    echo_job(job, echo);
+    let _ = std::io::stdout().flush();
+    job.shell_plan().run(&job.root, false).map(|_| ())
 }
 
 /// `mk`'s command line.

@@ -33,9 +33,12 @@ fn dispatch(
 ) -> Result<(), String> {
     match tool {
         "bmp" | "gif" | "ico" | "jpg" | "png" | "ppm" | "tga" | "yuv" | "v210" => {
-            encode_tool(tool, args, stdin, stdout)
+            crate::jpgtools::show_tool(tool, args, stdin, stdout, stderr)
         }
-        "togif" | "toico" | "topng" | "toppm" => decode_tool(tool, args, stdin, stdout),
+        "topng" => crate::jpgtools::topng(args, stdin, stdout),
+        "toppm" => crate::jpgtools::toppm(args, stdin, stdout),
+        "togif" => crate::jpgtools::togif(args, stdin, stdout),
+        "toico" => crate::jpgtools::toico(args, stdin, stdout),
         "crop" => crop_tool(args, stdin, stdout),
         "resample" => resample_tool(args, stdin, stdout),
         "colors" => colors_tool(args, stdout),
@@ -52,7 +55,7 @@ fn dispatch(
         "faces" => faces_tool(args, stdin, stdout),
         "screenlock" => screenlock_tool(args, stdout),
         "kbmap" => kbmap_tool(args, stdin, stdout),
-        "awd" => awd_tool(args, stdout),
+        "awd" => awd_tool(args),
         "gview" => gview_tool(args, stdin, stdout),
         "plot" | "graph" => graph_tool(tool, args, stdin, stdout),
         "scat" => image_or_summary("scat", args, stdout, viewers::sky_image),
@@ -119,21 +122,6 @@ fn decode_any(data: &[u8]) -> Result<Image, String> {
             return Ok(image);
         }
     codec::decode(data, None)
-}
-
-fn encode_tool(tool: &str, args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> Result<(), String> {
-    let format = Format::from_name(tool).ok_or("unknown format")?;
-    let data = read_input(args, stdin)?;
-    let image = decode_any(&data)?;
-    let encoded = codec::encode(&image, format);
-    write_output(args, stdout, &encoded)
-}
-
-fn decode_tool(tool: &str, args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> Result<(), String> {
-    let format = Format::from_name(tool.trim_start_matches("to")).ok_or("unknown format")?;
-    let data = read_input(args, stdin)?;
-    let image = codec::decode(&data, Some(format))?;
-    write_output(args, stdout, &codec::encode_plan9(&image))
 }
 
 fn crop_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> Result<(), String> {
@@ -363,10 +351,11 @@ fn kbmap_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> 
     Ok(())
 }
 
-fn awd_tool(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
-    let count = flag_value(args, "-n").and_then(|value| value.parse().ok()).unwrap_or(4);
-    let screen = viewers::Rect { x: 0, y: 0, w: 800, h: 600 };
-    write_output(args, stdout, &codec::encode(&viewers::awd_image(screen, count, 300, 220), Format::Ppm))
+fn awd_tool(args: &[String]) -> Result<(), String> {
+    let dir = std::env::current_dir().map_err(|err| err.to_string())?;
+    let label = args.first().map(String::as_str);
+    crate::awd::awd(std::path::Path::new(crate::awd::ACME_CTL), &dir.to_string_lossy(), label)
+        .map_err(|err| err.to_string())
 }
 
 fn gview_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> Result<(), String> {

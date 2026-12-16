@@ -16,7 +16,7 @@ fn open_client(dev: &mut DrawDevice) -> (u32, port::dat::Chan, port::dat::Chan) 
     let root = dev.attach();
     let new = dev.walk(&root, b"new").expect("walk new");
     let mut new = dev.open(&new, ORDWR).expect("open new");
-    let mut buf = [0u8; 64];
+    let mut buf = [0u8; 144];
     let n = dev.read(&mut new, &mut buf, 0).expect("read ctl");
     let id: u32 =
         core::str::from_utf8(&buf[..n as usize]).unwrap().split_ascii_whitespace().next().unwrap().parse().unwrap();

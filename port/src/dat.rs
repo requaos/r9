@@ -117,6 +117,17 @@ pub struct MountEntry {
     pub mflag: u32,
     /// Monotonic mount id.
     pub mountid: u64,
+    /// What `#p/N/ns` names a `mount(2)` entry by (the donor's
+    /// `srvname(mchan)` and `cm->spec`); shared by the RFNAMEG copy, never
+    /// carried into a resolution snapshot.
+    pub label: Option<alloc::sync::Arc<MountLabel>>,
+}
+
+/// A mount's `ns` words: the service file it was mounted from, and its spec.
+#[derive(Debug, PartialEq, Eq)]
+pub struct MountLabel {
+    pub source: Vec<u8>,
+    pub spec: Vec<u8>,
 }
 
 /// A kernel channel — an open-file handle bound to a device.  Grown from
@@ -207,6 +218,9 @@ pub struct Chan {
     /// `segattach_fd` maps this exact segment, and the close path releases
     /// the fd's reference.
     pub(crate) ring: Option<SharedId>,
+    /// The note group a `/proc/n/notepg` open latched (the donor's
+    /// `c->pgrpid.vers`); 0 for every other chan.
+    pub(crate) noteid: u64,
 }
 
 impl Chan {
@@ -231,6 +245,7 @@ impl Chan {
             iounit: 0,
             union_dir: None,
             ring: None,
+            noteid: 0,
         }
     }
 
@@ -362,6 +377,7 @@ impl Chan {
             iounit: self.iounit,
             union_dir: self.union_dir.clone(),
             ring: self.ring,
+            noteid: self.noteid,
         }
     }
 
@@ -395,6 +411,7 @@ impl Chan {
             iounit: self.iounit,
             union_dir: self.union_dir.clone(),
             ring: self.ring,
+            noteid: self.noteid,
         }
     }
 

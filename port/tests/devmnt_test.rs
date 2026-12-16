@@ -1937,3 +1937,148 @@ fn wstat_chan_refuses_a_non_mount_chan() {
         Err("wstat: device does not implement wstat")
     );
 }
+
+// ---------------------------------------------------------------------------
+// RFNOLEGACY over a mount: the legacy mark rides every chan derived from a
+// marked mount root, and a flagged caller is refused at walk, open, bind,
+// create and in a union listing.  The hook reads a per-thread flag so the
+// other tests in this binary run unflagged.
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static FLAGGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn flagged_here() -> bool {
+    FLAGGED.with(|f| f.get())
+}
+
+fn as_flagged<T>(f: impl FnOnce() -> T) -> T {
+    namec::set_no_legacy_hook(flagged_here);
+    FLAGGED.with(|c| c.set(true));
+    let out = f();
+    FLAGGED.with(|c| c.set(false));
+    out
+}
+
+fn refused<T, E: std::fmt::Display>(r: core::result::Result<T, E>) -> bool {
+    matches!(r, Err(e) if e.to_string().contains("RFNOLEGACY"))
+}
+
+fn words_refused<T>(r: core::result::Result<T, port::errstr::Words>) -> bool {
+    matches!(r, Err(e) if String::from_utf8_lossy(e.as_bytes()).contains("RFNOLEGACY"))
+}
+
+/// The fake's root bound after the fixture's /dir, marked legacy as
+/// sys_mount marks a `#D` session's root.
+fn legacy_union(marked: bool) -> (Lock<Pgrp>, Chan) {
+    let slash = fixture_slash();
+    let (mnt, _fids) = session();
+    let mut root = devmnt::attach(&Arc::new(mnt), b"").expect("attach the fake tree");
+    root.untrusted_wire = marked;
+    let pg = Lock::new("pgrp-test", Pgrp::new());
+    let tgt = namec::namec(b"/dir", &slash, &slash, &pg, NamecMode::MountTarget)
+        .expect("the mount target resolves");
+    let node = LockNode::new();
+    pg.lock(&node).bind(root, &tgt, pgrp::MAFTER).expect("the mount inserts");
+    (pg, slash)
+}
+
+#[test]
+fn a_legacy_mark_survives_walk_clone_open_and_the_namespace_walk() {
+    let (mnt, _fids) = session();
+    let mut root = devmnt::attach(&Arc::new(mnt), b"").expect("attach");
+    let plain = devmnt::walk(&root, b"top.txt").expect("walk");
+    assert!(!root.untrusted_wire && !plain.untrusted_wire, "an attach (the aead path's too) is unmarked");
+    assert!(!devmnt::open(&plain, OREAD).expect("open").untrusted_wire);
+    root.untrusted_wire = true;
+    let leaf = devmnt::walk(&root, b"top.txt").expect("walk top.txt");
+    assert!(leaf.untrusted_wire, "the walk carries the mark");
+    assert!(devmnt::clone_chan(&root).expect("clone").untrusted_wire, "the clone carries it");
+    assert!(devmnt::open(&leaf, OREAD).expect("open").untrusted_wire, "the open carries it");
+    assert!(leaf.dup().untrusted_wire && leaf.op_clone().untrusted_wire, "dup and op_clone carry it");
+
+    let (pg, slash) = legacy_union(true);
+    let deep = namec::namec(b"/dir/adir/leaf.txt", &slash, &slash, &pg, NamecMode::Open)
+        .expect("an unflagged caller reaches the legacy member");
+    assert!(deep.untrusted_wire, "two walks below the mount point the chan is still legacy");
+    let opened = namec::open_chan(&deep, OREAD).expect("an unflagged open");
+    assert!(opened.untrusted_wire, "the funnel-opened chan is legacy");
+}
+
+#[test]
+fn a_flagged_caller_is_refused_a_legacy_mount_at_walk_open_bind_and_create() {
+    let (pg, slash) = legacy_union(true);
+    let held = namec::namec(b"/dir/adir", &slash, &slash, &pg, NamecMode::Open)
+        .expect("walked before the flag");
+    as_flagged(|| {
+        assert!(
+            words_refused(namec::namec(b"/dir/adir/leaf.txt", &slash, &slash, &pg, NamecMode::Open)),
+            "the union walk skips the legacy member and says why"
+        );
+        let local = namec::namec(b"/dir/nested.txt", &slash, &slash, &pg, NamecMode::Open)
+            .expect("the local member still answers");
+        assert!(!local.untrusted_wire);
+        assert!(words_refused(namec::walk_one(&held, b"leaf.txt")), "walk from a held chan");
+        assert!(refused(namec::open_chan(&held, OREAD)), "open of a held chan");
+        assert!(refused(namec::create_chan(&held, b"new", ORDWR, 0o644)), "create in it");
+        let mut other = Pgrp::new();
+        assert!(refused(other.bind(held.dup(), &slash, pgrp::MREPL)), "bind of it");
+    });
+}
+
+#[test]
+fn a_flagged_callers_union_listing_skips_the_legacy_member() {
+    let (pg, slash) = legacy_union(true);
+    let everyone = union_listing(&pg, &slash, 4096);
+    let flagged = as_flagged(|| {
+        let c = namec::namec(b"/dir", &slash, &slash, &pg, NamecMode::Open).expect("/dir resolves");
+        assert!(!c.is_union_dir(), "one trusted member left: no union");
+        let mut dir = namec::open_chan(&c, OREAD).expect("/dir opens");
+        namec::close_chan(&c);
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let n = namec::pread(&mut dir, &mut buf, u64::MAX).expect("a read");
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n as usize]);
+        }
+        namec::close_chan(&dir);
+        out
+    });
+    let local_only = plain_listing(&Lock::new("pgrp-test", Pgrp::new()), &slash, 4096);
+    assert_eq!(flagged, local_only, "the flagged listing is the local member's alone");
+    assert_ne!(everyone, local_only, "an unflagged listing still reads both");
+}
+
+#[test]
+fn a_flagged_caller_keeps_an_unmarked_mount() {
+    let (pg, slash) = legacy_union(false);
+    as_flagged(|| {
+        let leaf = namec::namec(b"/dir/adir/leaf.txt", &slash, &slash, &pg, NamecMode::Open)
+            .expect("a local server's mount stays reachable");
+        let mut opened = namec::open_chan(&leaf, OREAD).expect("and opens");
+        let mut buf = [0u8; 64];
+        let n = devmnt::read(&mut opened, &mut buf, 0).expect("and reads");
+        assert_eq!(&buf[..n as usize], LEAF_CONTENT);
+    });
+}
+
+#[test]
+fn a_real_pipe_mount_is_trusted_and_stays_unmarked() {
+    ensure_pipe_hooks();
+    let (client, server) = pipe_pair();
+    let (fake, _fids, _clunked) = FakeServer::new();
+    PEER.with(|slot| *slot.borrow_mut() = Some((server, fake)));
+    assert_eq!(port::legacy_9p::mount_gate(&client, true, false), Ok(false), "a flagged caller may mount a pipe");
+    let mut fd = client.dup();
+    devmnt::fversion(&mut fd, 0, &mut []).expect("fversion over the pipe");
+    let root = devmnt::attach(&fd.mnt_session().expect("session"), b"").expect("attach");
+    let walked = devmnt::walk(&root, b"top.txt").expect("walk");
+    assert!(!root.untrusted_wire && !walked.untrusted_wire);
+    namec::close_chan(&walked);
+    namec::close_chan(&root);
+    let _ = take_peer();
+}

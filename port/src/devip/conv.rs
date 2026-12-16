@@ -282,6 +282,11 @@ pub(crate) struct Conv {
     /// tcp's `checksum <n>` record (tcpsetchecksum: n==0 → nochecksum).
     /// smoltcp computes checksums regardless of the recorded value.
     pub(crate) nochecksum: bool,
+    /// The proto's own `inuse` hook (Fsprotoclone's `p->inuse`): an ipifc
+    /// conv that bound a medium (ipifcinuse, ipifc.c:272-278) stays in
+    /// use after its last close, so a clone never hands it out.  Set by
+    /// `ipifc::bind`, cleared by `ipifc::unbind`; a close keeps it.
+    pub(crate) bound: bool,
 }
 
 impl Conv {
@@ -313,28 +318,33 @@ impl Conv {
             pool: None,
             estab: false,
             nochecksum: false,
+            bound: false,
         }
     }
 
     /// The clone-time reset (Fsprotoclone, devip.c:1324-1339): every
     /// field back to its freshly-allocated value, queues reopened
     /// (drained) for the next cloner.  The `allocated` mark survives
-    /// (the donor's conv slots are permanent once allocated).
+    /// (the donor's conv slots are permanent once allocated), and so does
+    /// `bound`: conv_open's revival of a bound ipifc conv is still bound.
     /// (pub(crate) for proto.rs's tcp_gc — the gc steals the slot by
     /// the same reset.)
     pub(crate) fn reset(&mut self) {
-        let was = self.allocated;
+        let (was, bound) = (self.allocated, self.bound);
         *self = Conv::new();
         self.allocated = was;
+        self.bound = bound;
         self.inuse = 1;
     }
 
     /// The close-time reset (closeconv): same surface, inuse stays 0,
-    /// the allocated mark survives.
+    /// the allocated mark and a medium binding survive (unbindonclose is
+    /// 0 for both mediums).
     fn close_reset(&mut self) {
-        let was = self.allocated;
+        let (was, bound) = (self.allocated, self.bound);
         *self = Conv::new();
         self.allocated = was;
+        self.bound = bound;
     }
 }
 
@@ -420,12 +430,13 @@ pub(crate) fn conv_alloc(p: Proto) -> Result<usize> {
     r
 }
 
-/// The first-free-slot scan (Fsprotoclone's walk): the slot resets to
+/// The first-free-slot scan (Fsprotoclone's walk): a slot no process
+/// holds (`inuse == 0`) and its proto no longer uses (`!bound`) resets to
 /// the clone-time surface and returns its id.
 fn first_free(t: &mut ConvTables, p: Proto) -> Option<usize> {
     let table = t.table_mut(p);
     for (id, c) in table.iter_mut().enumerate() {
-        if c.inuse == 0 {
+        if c.inuse == 0 && !c.bound {
             c.reset();
             c.allocated = true;
             return Some(id);
