@@ -58,7 +58,7 @@ works when `nix` is on `PATH`.
      `string ok`, `raii ok`, and
      `apex cpp smoke: apex-cpp:7 ... failures=0`.
    - Each process posts a clean exit-0 wait record:
-     `process N exited: ""`.
+     `process N exited: ""` (the driver boots with `debug=proc`).
    - No `user fault`, `panicked at`, kernel panic, bad-fd or failed check
      anywhere in the capture.
 

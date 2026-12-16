@@ -101,6 +101,10 @@ impl MountFlags {
     /// kernel takes it.
     #[stable(feature = "r9_ext", since = "1.95.0")]
     pub const MCACHE: Self = Self::from_bits(raw::MCACHE as u32);
+    /// mount(2) only: the kernel runs the 9P2000.aead bootstrap through the
+    /// caller's `/mnt/factotum/rpc`; the aname is `[dom=<d>] [node=<n>] [aname=<a>]`.
+    #[stable(feature = "r9_ext", since = "1.95.0")]
+    pub const MAEAD: Self = Self::from_bits(raw::MAEAD as u32);
 
     /// The kernel's word: these flags as the kernel's bits.
     #[inline]

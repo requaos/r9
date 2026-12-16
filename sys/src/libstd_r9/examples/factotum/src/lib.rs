@@ -800,6 +800,26 @@ mod noise_ik_tests {
     }
 
     #[test]
+    fn factotum_noise_ik_start_without_dom_takes_the_one_mesh_id_domain() {
+        let mut ctx = Ctx::new();
+        add_mesh_keys(&mut ctx);
+        let start = format!("start proto=noise_ik role=client node={}", node_hex(SERVER_SEED));
+        let mut client = FsState::new("glenda".to_string());
+        assert_eq!(ctx.rpc(&mut client, start.as_bytes()), b"ok", "one domain: it is chosen");
+        let msg1 = ctx.rpc(&mut client, b"read");
+        assert!(msg1.starts_with(b"ok write "), "Message 1 follows: {msg1:?}");
+
+        ctx.ctl(&format!("key proto=mesh_id role=client dom=other.dom !priv={}", hex(&SERVER_SEED)));
+        let mut client = FsState::new("glenda".to_string());
+        let refused = ctx.rpc(&mut client, start.as_bytes());
+        assert_ne!(refused, b"ok", "two domains: no guess");
+        assert!(
+            String::from_utf8_lossy(&refused).contains("dom not specified"),
+            "the refusal names the missing dom: {refused:?}"
+        );
+    }
+
+    #[test]
     fn factotum_noise_ik_client_and_server_rpc_exchange() {
         let mut ctx = Ctx::new();
         add_mesh_keys(&mut ctx);

@@ -247,8 +247,8 @@ if {$fail_count != 0} {
 puts stderr "churn-r9-x64: post-pass ok — zero churn: FAIL occurrences"
 
 # (c) the window: heap lines strictly between the BEFORE and AFTER
-#     marker lines; the exit count = `process ... exited' lines in the
-#     same window (the cat AND the dc counter exec per iteration — the
+#     marker lines; the exit count = the per-exit `churngate: heap exit'
+#     lines in the same window (the cat AND the dc counter exec per iteration — the
 #     per-EXIT delta is the honest unit).
 set before_idx [string first "churn: BEFORE" $whole]
 set after_idx [string first "churn: AFTER" $whole]
@@ -277,8 +277,6 @@ foreach l $win_lines {
             set first_used $used
         }
         set last_used $used
-    }
-    if {[regexp {^process [0-9]+ exited:} $l]} {
         incr exits
     }
 }
