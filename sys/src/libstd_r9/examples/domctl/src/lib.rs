@@ -119,25 +119,9 @@ pub fn node_ctl_line(dom: &str, private_seed: &[u8; 32], cert: &MeshCert) -> Str
     )
 }
 
-/// The empty CRL bytes at `seq`.
+/// The empty CRL bytes at `seq`, publishing `min_epoch` as the current epoch.
 pub fn empty_crl(ca_seed: &[u8; 32], dom: &str, kid: u16, seq: u64, min_epoch: u16) -> Vec<u8> {
-    let domain = hash_auth_domain(dom);
-    let serials = RoaringSet::new().to_bytes();
-    let uids = RoaringSet::new().to_bytes();
-    let header = SignedCrlHeader::sign(
-        &DalekEd25519,
-        ca_seed,
-        kid,
-        seq,
-        min_epoch,
-        &domain,
-        &serials,
-        &uids,
-    );
-    let mut out = header.to_bytes().to_vec();
-    out.extend_from_slice(&serials);
-    out.extend_from_slice(&uids);
-    out
+    pack_crl_at(ca_seed, dom, kid, seq, min_epoch, min_epoch, &[], &[])
 }
 
 /// `init-ca`: write the CA seed, the domain PSK and an empty CRL at seq 1.
@@ -199,7 +183,7 @@ pub fn issue_cert(
     cert
 }
 
-/// `pack-crl`: sign the two Roaring bodies at `seq`.
+/// `pack-crl`: sign the two Roaring bodies at `seq`, with no current epoch.
 pub fn pack_crl(
     ca_seed: &[u8; 32],
     dom: &str,
@@ -209,14 +193,31 @@ pub fn pack_crl(
     serials: &[u32],
     uids: &[u32],
 ) -> Vec<u8> {
+    pack_crl_at(ca_seed, dom, kid, seq, min_epoch, 0, serials, uids)
+}
+
+/// `pack-crl epoch=`: the CRL that publishes the domain's current epoch
+/// (1 epoch = 1 day; the authority re-signs at least once an epoch).
+#[allow(clippy::too_many_arguments)]
+pub fn pack_crl_at(
+    ca_seed: &[u8; 32],
+    dom: &str,
+    kid: u16,
+    seq: u64,
+    min_epoch: u16,
+    epoch: u16,
+    serials: &[u32],
+    uids: &[u32],
+) -> Vec<u8> {
     let serials_bytes = RoaringSet::from_values(serials.iter().copied()).to_bytes();
     let uids_bytes = RoaringSet::from_values(uids.iter().copied()).to_bytes();
-    let header = SignedCrlHeader::sign(
+    let header = SignedCrlHeader::sign_at_epoch(
         &DalekEd25519,
         ca_seed,
         kid,
         seq,
         min_epoch,
+        epoch,
         &hash_auth_domain(dom),
         &serials_bytes,
         &uids_bytes,
@@ -238,6 +239,16 @@ pub fn next_crl_seq(path: &Path) -> u64 {
     let mut seq = [0u8; 8];
     seq.copy_from_slice(&raw[8..16]);
     u64::from_le_bytes(seq).saturating_add(1)
+}
+
+/// The current epoch an existing CRL file publishes (0 when absent).
+pub fn crl_epoch(path: &Path) -> u16 {
+    match fs::read(path) {
+        Ok(raw) if raw.len() >= SIGNED_CRL_HDR_LEN && raw[0..4] == *b"R9CR" => {
+            u16::from_le_bytes([raw[18], raw[19]])
+        }
+        _ => 0,
+    }
 }
 
 /// Atomically write `bytes` to `path` through a sibling temp file.
@@ -285,8 +296,9 @@ pub fn inspect_crl(raw: &[u8], ca_pub: &[u8; 32], dom: &str) -> Result<String, S
     let serials = RoaringSet::from_bytes(serials).map_err(|e| format!("{e:?}"))?;
     let uids = RoaringSet::from_bytes(uids).map_err(|e| format!("{e:?}"))?;
     Ok(format!(
-        "crl dom={dom} seq={} floor={} serials={} uids={}",
+        "crl dom={dom} seq={} epoch={} floor={} serials={} uids={}",
         header.crl_seq(),
+        header.current_epoch(),
         header.min_valid_epoch(),
         serials.len(),
         uids.len()
@@ -345,6 +357,11 @@ mod tests {
         assert!(crl_text.contains("serials=1"));
         assert!(crl_text.contains("uids=1"));
         assert_eq!(next_crl_seq(&dir.join("revoked.roar")), 3);
+        assert_eq!(crl_epoch(&dir.join("revoked.roar")), 0);
+        let dated = pack_crl_at(&ca_seed, "d.example", 1, 3, 0, 412, &[7], &[]);
+        assert!(inspect_crl(&dated, &authority, "d.example").unwrap().contains("epoch=412"));
+        fs::write(dir.join("revoked.roar"), &dated).unwrap();
+        assert_eq!(crl_epoch(&dir.join("revoked.roar")), 412);
 
         // A tampered body is refused by the digest.
         let mut tampered = crl.clone();

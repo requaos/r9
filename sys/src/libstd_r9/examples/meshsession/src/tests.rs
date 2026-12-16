@@ -17,7 +17,7 @@ use crypto::noise_ik::{Dh25519, X25519, node_id_from_pubkey};
 use super::*;
 
 pub(crate) const DOM: &str = "example.dom";
-const AUTHORITY_SEED: [u8; 32] = [0x11; 32];
+pub(crate) const AUTHORITY_SEED: [u8; 32] = [0x11; 32];
 const CLIENT_SEED: [u8; 32] = [0x21; 32];
 const SERVER_SEED: [u8; 32] = [0x31; 32];
 const PSK: [u8; 32] = [0x41; 32];
@@ -169,7 +169,8 @@ pub(crate) fn client_core_flags(dom: &str, groups: u64, flags: u8) -> Core {
     c
 }
 
-type Sides = (Result<MeshSession, String>, Result<MeshSession, String>, UnixStream, UnixStream);
+pub(crate) type Sides =
+    (Result<MeshSession, String>, Result<MeshSession, String>, UnixStream, UnixStream);
 
 fn run(
     framing: Framing,
@@ -183,7 +184,7 @@ fn run(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_as(
+pub(crate) fn run_as(
     framing: Framing,
     client: Core,
     client_dom: &str,
@@ -192,6 +193,21 @@ fn run_as(
     groups: u64,
     uname: &str,
     owner: Option<(u32, &'static str)>,
+) -> Sides {
+    run_with_crl(framing, client, client_dom, server, aname, groups, uname, owner, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_with_crl(
+    framing: Framing,
+    client: Core,
+    client_dom: &str,
+    server: Core,
+    aname: &str,
+    groups: u64,
+    uname: &str,
+    owner: Option<(u32, &'static str)>,
+    crl: Option<std::sync::Arc<LiveCrl>>,
 ) -> Sides {
     let (mut cs, mut ss) = UnixStream::pair().unwrap();
     let (cs2, ss2) = (cs.try_clone().unwrap(), ss.try_clone().unwrap());
@@ -202,6 +218,8 @@ fn run_as(
         p.framing = framing;
         p.required_groups = groups;
         p.owner = owner;
+        let live = crl.as_deref();
+        p.crl = live;
         let out = handshake_with(&mut ss, server, Role::Server, &p);
         if out.is_err() {
             let _ = ss.shutdown(std::net::Shutdown::Both);
@@ -224,6 +242,15 @@ pub(crate) fn good_pair() -> (MeshSession, MeshSession, UnixStream, UnixStream) 
     let (c, s, cs, ss) =
         run(Framing::Raw, client_core(DOM, 3), DOM, server_core(None), "rexexec", 1);
     (c.expect("client"), s.expect("server"), cs, ss)
+}
+
+pub(crate) fn sealed_pair_of(
+    c: MeshSession,
+    s: MeshSession,
+    cs: UnixStream,
+    ss: UnixStream,
+) -> (SealedStream<UnixStream, UnixStream>, SealedStream<UnixStream, UnixStream>) {
+    (c.sealed(cs.try_clone().unwrap(), cs), s.sealed(ss.try_clone().unwrap(), ss))
 }
 
 #[test]
@@ -285,9 +312,7 @@ fn another_service_is_refused() {
 
 fn sealed_pair() -> (SealedStream<UnixStream, UnixStream>, SealedStream<UnixStream, UnixStream>) {
     let (c, s, cs, ss) = good_pair();
-    let c = c.sealed(cs.try_clone().unwrap(), cs);
-    let s = s.sealed(ss.try_clone().unwrap(), ss);
-    (c, s)
+    sealed_pair_of(c, s, cs, ss)
 }
 
 #[test]

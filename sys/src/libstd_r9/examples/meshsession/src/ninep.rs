@@ -88,6 +88,7 @@ pub fn run_responder_phase1<RW: Read + Write, F: FactotumRpc>(
         required_cpu_group_mask,
         server_epoch,
         None,
+        None,
     )
 }
 
@@ -96,6 +97,8 @@ pub fn run_responder_phase1<RW: Read + Write, F: FactotumRpc>(
 /// The outcome's `uname` is the session user [`crate::derive_user`] takes
 /// from the verified grant (`owner` names the one principal this server
 /// maps to a local name); the `Tauth` uname is only checked against it.
+/// With `crl`, a stale CRL refuses the `Tauth` and a revoked grant the
+/// session ([`crate::crl`]).
 #[allow(clippy::too_many_arguments)]
 pub fn run_responder<RW: Read + Write, F: FactotumRpc>(
     conn: &mut RW,
@@ -106,6 +109,7 @@ pub fn run_responder<RW: Read + Write, F: FactotumRpc>(
     required_cpu_group_mask: u64,
     server_epoch: u16,
     owner: Option<(u32, &str)>,
+    crl: Option<&crate::LiveCrl>,
 ) -> Result<Phase1Outcome, String> {
     let mut transcript = Blake3::new();
 
@@ -130,6 +134,10 @@ pub fn run_responder<RW: Read + Write, F: FactotumRpc>(
     };
     if !anames.iter().any(|a| a.as_bytes() == aname.as_slice()) {
         return Err(format!("unexpected Tauth aname {}", String::from_utf8_lossy(&aname)));
+    }
+    if let Some(Err(e)) = crl.map(|c| c.admit_new()) {
+        send(conn, &mut transcript, Msg::Rerror { tag, ename: e.clone().into_bytes() })?;
+        return Err(e);
     }
     factotum.start_server(auth_domain)?;
     send(conn, &mut transcript, Msg::Rauth { tag, aqid: auth_qid() })?;
@@ -165,6 +173,13 @@ pub fn run_responder<RW: Read + Write, F: FactotumRpc>(
     send(conn, &mut transcript, Msg::Rread { tag, data: msg2.to_vec() })?;
 
     let (mut session_secret, mut identity) = factotum.read_done()?;
+    if let Err(e) = crate::check_grant(crl, &identity) {
+        session_secret.fill(0);
+        identity.cap_token.fill(0);
+        core::hint::black_box(&session_secret);
+        core::hint::black_box(&identity.cap_token);
+        return Err(e);
+    }
     if required_cpu_group_mask != 0
         && (identity.groups_mask & required_cpu_group_mask) != required_cpu_group_mask
     {

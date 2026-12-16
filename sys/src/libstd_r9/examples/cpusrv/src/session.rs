@@ -11,17 +11,24 @@
 //! and 2, notes read from `/mnt/term/dev/cpunote` and posted to the
 //! shell, and `rc -lc cmd` or `rc -li`.  The process's own effects go
 //! through [`SessionOs`], which a test replaces.
+//!
+//! The domain CRL ([`LiveCrl`]) admits the session (a stale CRL refuses it),
+//! checks every relayed frame, and is re-read every
+//! [`SessionConfig::crl_poll`]; a revocation of the caller hangs the
+//! session up: the sealed channel closes and the shell gets `hangup`.
 
 #![forbid(unsafe_code)]
 
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
-use crypto::cert::CrlChecker;
+use meshsession::LiveCrl;
+use meshsession::crl::Watch;
 
 use crate::bootstrap_srv::{CPU_ANAMES, FactotumRpc, run_responder};
-use crate::pump::{NotePoster, Pump, Reader, Writer, start_server_pump};
+use crate::pump::{Hangup, NotePoster, Pump, Reader, Writer, start_server_pump};
 use crate::sealed_session::SealedCpuSession;
 use crate::session_spec::shell_launch;
 
@@ -103,12 +110,16 @@ pub struct SessionConfig {
     /// operator's `owner=<uid>`); every other principal is its decimal uid,
     /// which this process cannot become, so it gets no session.
     pub owner_uid: Option<u32>,
+    /// How often a running session re-reads the domain CRL.
+    pub crl_poll: Duration,
 }
 
-/// A reader and a writer as one conversation.
+/// A reader and a writer as one conversation, and how to close it.
 pub struct Duplex {
     pub r: Reader,
     pub w: Writer,
+    /// Hang the call up (a revoked session); `None` leaves it to the exit.
+    pub close: Option<Hangup>,
 }
 
 impl Read for Duplex {
@@ -132,15 +143,17 @@ pub struct Running {
     pub pump: Pump,
     pub user: String,
     pub argv: Vec<String>,
+    /// The revocation watch over the caller.
+    pub watch: Watch,
 }
 
 /// Run the bootstraps and start the session; [`Running::shell`] is the
 /// shell to wait for.
-pub fn start_session<O: SessionOs, F: FactotumRpc, C: CrlChecker + Send + Sync + 'static>(
+pub fn start_session<O: SessionOs, F: FactotumRpc>(
     mut conn: Duplex,
     factotum: &mut F,
     cfg: &SessionConfig,
-    crl: Arc<C>,
+    crl: Arc<LiveCrl>,
     os: &mut O,
     now_unix: u64,
 ) -> Result<Running, String> {
@@ -155,8 +168,17 @@ pub fn start_session<O: SessionOs, F: FactotumRpc, C: CrlChecker + Send + Sync +
         cfg.required_groups,
         cfg.epoch,
         owner,
+        Some(&crl),
     )?;
     let user = outcome.uname.clone();
+    let caller = meshsession::MeshIdentity {
+        uname: user.clone(),
+        principal_uid: outcome.identity.principal_uid,
+        leaf_serial: outcome.identity.leaf_serial,
+        delegated_parent_serial: outcome.identity.delegated_parent_serial,
+        delegated_parent_uid: outcome.identity.delegated_parent_uid,
+        ..Default::default()
+    };
     if user != me {
         return Err(format!("{user}: sessions here run as {me}; no capability to become {user}"));
     }
@@ -184,7 +206,7 @@ pub fn start_session<O: SessionOs, F: FactotumRpc, C: CrlChecker + Send + Sync +
             post(pid, note);
         }
     });
-    let Duplex { r: conn_r, w: conn_w } = conn;
+    let Duplex { r: conn_r, w: conn_w, close } = conn;
     let pump = start_server_pump(
         cut.mux,
         cut.cap,
@@ -193,9 +215,16 @@ pub fn start_session<O: SessionOs, F: FactotumRpc, C: CrlChecker + Send + Sync +
         conn_w,
         pipe_r,
         pipe_w,
-        crl,
+        Arc::clone(&crl),
         Arc::clone(&poster),
     );
+    let hangup = Arc::clone(&pump.hangup);
+    let watch = meshsession::crl::watch(crl, caller, cfg.crl_poll, move || {
+        hangup();
+        if let Some(close) = close {
+            close();
+        }
+    });
     os.mount_term(end).map_err(|e| format!("mount /mnt/term: {e}"))?;
     for (src, dst, flag) in TERM_BINDS {
         if os.exists(src)
@@ -240,7 +269,7 @@ pub fn start_session<O: SessionOs, F: FactotumRpc, C: CrlChecker + Send + Sync +
             }
         });
     }
-    Ok(Running { shell, pump, user, argv: launch.argv })
+    Ok(Running { shell, pump, user, argv: launch.argv, watch })
 }
 
 #[cfg(target_os = "r9")]

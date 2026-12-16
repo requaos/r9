@@ -11,7 +11,9 @@
 //!   the 9P client on the local pipe.  Its `Tversion` is answered locally;
 //!   every other request is sealed (the opening `Tattach` carrying the
 //!   session's term capability) and the sealed replies are written back.
-//!   Every frame passes the live revocation check.
+//!   Every frame passes the live revocation check; a revoked session is
+//!   hung up ([`Pump::hangup`]): the keys are zeroized, no frame passes
+//!   again and the shell's note group gets `hangup`.
 //! * client ([`start_client_pump`]): sealed requests are opened by
 //!   [`ReverseTermSession`] (which enforces the term capability), handed to
 //!   the local exportfs as plain 9P, and its replies are sealed back on the
@@ -21,6 +23,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -40,11 +43,17 @@ pub type Writer = Box<dyn Write + Send>;
 /// Posts a note (`hangup`, `kill`) to the session's shell.
 pub type NotePoster = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Hangs a running pump up.
+pub type Hangup = Arc<dyn Fn() + Send + Sync>;
+
 /// The two directions of a running pump.
 pub struct Pump {
     pub outbound: JoinHandle<Result<(), BridgeError>>,
     pub inbound: JoinHandle<Result<(), BridgeError>>,
     pub generation: u32,
+    /// Close the sealed channel: zeroize the keys, pass no further frame,
+    /// post `hangup` (the server's pump; the client's only closes).
+    pub hangup: Hangup,
 }
 
 impl Pump {
@@ -72,18 +81,24 @@ struct ServerShared<C> {
     cap: ActiveCapEntry,
     crl: Arc<C>,
     note: NotePoster,
+    closed: AtomicBool,
 }
 
 impl<C: CrlChecker> ServerShared<C> {
     fn admit(&self) -> bool {
-        verify_active_cap_entry(&*self.crl, &self.cap).is_some()
+        !self.closed.load(Ordering::SeqCst)
+            && verify_active_cap_entry(&*self.crl, &self.cap).is_some()
     }
 
-    fn fail(&self, note: &str) {
+    /// The first failure zeroizes the keys and posts `hangup`, once.
+    fn fail(&self) {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
         if let Ok(mut mux) = self.mux.lock() {
             mux.zeroize_all();
         }
-        (self.note)(note);
+        (self.note)("hangup");
     }
 }
 
@@ -102,7 +117,15 @@ pub fn start_server_pump<C: CrlChecker + Send + Sync + 'static>(
 ) -> Pump {
     let generation = mux.generation();
     let msize = mux.negotiated_msize();
-    let shared = Arc::new(ServerShared { mux: Mutex::new(mux), cap, crl, note });
+    let shared = Arc::new(ServerShared {
+        mux: Mutex::new(mux),
+        cap,
+        crl,
+        note,
+        closed: AtomicBool::new(false),
+    });
+    let hung = Arc::clone(&shared);
+    let hangup: Hangup = Arc::new(move || hung.fail());
     let pipe_w = Arc::new(Mutex::new(pipe_w));
 
     let out_shared = Arc::clone(&shared);
@@ -142,8 +165,8 @@ pub fn start_server_pump<C: CrlChecker + Send + Sync + 'static>(
                 write_lane_frame(&mut conn_w, lane, &tx[..n])?;
             }
         })();
-        if let Err(e) = &result {
-            out_shared.fail(if *e == BridgeError::Revoked { "kill" } else { "hangup" });
+        if result.is_err() {
+            out_shared.fail();
         }
         result
     });
@@ -173,12 +196,12 @@ pub fn start_server_pump<C: CrlChecker + Send + Sync + 'static>(
                 write_message(&mut *w, &reply)?;
             }
         })();
-        if let Err(e) = &result {
-            in_shared.fail(if *e == BridgeError::Revoked { "kill" } else { "hangup" });
+        if result.is_err() {
+            in_shared.fail();
         }
         result
     });
-    Pump { outbound, inbound, generation }
+    Pump { outbound, inbound, generation, hangup }
 }
 
 /// Start the client's pump: sealed requests in, the local server's replies out.
@@ -192,6 +215,12 @@ pub fn start_client_pump(
     let generation = session.mux.generation();
     let msize = session.mux.negotiated_msize();
     let session = Arc::new(Mutex::new(session));
+    let closing = Arc::clone(&session);
+    let hangup: Hangup = Arc::new(move || {
+        if let Ok(mut s) = closing.lock() {
+            s.mux.zeroize_all();
+        }
+    });
     let lanes: Arc<Mutex<HashMap<u16, MeshLane>>> = Arc::new(Mutex::new(HashMap::new()));
 
     let in_session = Arc::clone(&session);
@@ -251,5 +280,5 @@ pub fn start_client_pump(
         }
         result
     });
-    Pump { outbound, inbound, generation }
+    Pump { outbound, inbound, generation, hangup }
 }

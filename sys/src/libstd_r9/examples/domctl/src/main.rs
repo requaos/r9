@@ -16,9 +16,9 @@ use crypto::cert::{
 use domctl::invite::{self, OfflineBundleParams, TicketParams};
 use domctl::qr_iso18004::QrMatrix;
 use domctl::{
-    arg, arg_u16, arg_u32, gen_node, hex_encode, hex32, init_ca, inspect_cert, inspect_crl,
-    issue_cert, next_crl_seq, node_ctl_line, pack_crl, parse_list, parse_number, role_mask,
-    write_atomic,
+    arg, arg_u16, arg_u32, crl_epoch, gen_node, hex_encode, hex32, init_ca, inspect_cert,
+    inspect_crl, issue_cert, next_crl_seq, node_ctl_line, pack_crl_at, parse_list, parse_number,
+    role_mask, write_atomic,
 };
 use domctl::{render_draw, render_utf8};
 
@@ -33,7 +33,7 @@ fn usage() {
                     [role=node,user,authority] [sign_pub=<64hex>] [out_dir=<peers_dir>]
                     [priv_file=<path>] [auth_out=<184-byte record path>]
   domctl pack-crl   dom=<name> ca_key=<path> kid=<u16> [seq=<u64>] [min_epoch=<u16>]
-                    [serials=1,2,...] [uids=10,20,...] out=<revoked.roar>
+                    [epoch=<u16>] [serials=1,2,...] [uids=10,20,...] out=<revoked.roar>
   domctl inspect    file=<.cert|revoked.roar> dom=<name> ca_pub=<64hex>
   domctl invite     --domain <name> --uid <u32> [--user <label>] [--groups <0x...|dec>]
                     [--issuer-groups <0x...|dec>] --ca-kid <u16> --ca-pub <64hex|path>
@@ -125,7 +125,8 @@ fn cmd_sign_pub(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_issue_cert(args: &[String]) -> Result<(), String> {    let dom = arg(args, "dom").ok_or("missing dom=")?;
+fn cmd_issue_cert(args: &[String]) -> Result<(), String> {
+    let dom = arg(args, "dom").ok_or("missing dom=")?;
     let ca_key = arg(args, "ca_key").ok_or("missing ca_key=")?;
     let kid = arg_u16(args, "kid", 1)?;
     let public = hex32(arg(args, "pub").ok_or("missing pub=")?)?;
@@ -185,10 +186,16 @@ fn cmd_pack_crl(args: &[String]) -> Result<(), String> {
     }
     let serials = parse_list(arg(args, "serials"))?;
     let uids = parse_list(arg(args, "uids"))?;
+    // The published epoch never moves backwards; it defaults to the file's.
+    let previous = crl_epoch(Path::new(out));
+    let epoch = arg_u16(args, "epoch", previous)?;
+    if epoch < previous {
+        return Err(format!("epoch {epoch} is before the published epoch {previous}"));
+    }
     let ca_seed = read_seed(ca_key)?;
-    let bytes = pack_crl(&ca_seed, dom, kid, seq, min_epoch, &serials, &uids);
+    let bytes = pack_crl_at(&ca_seed, dom, kid, seq, min_epoch, epoch, &serials, &uids);
     write_atomic(Path::new(out), &bytes)?;
-    println!("crl dom={dom} seq={seq} serials={} uids={}", serials.len(), uids.len());
+    println!("crl dom={dom} seq={seq} epoch={epoch} serials={} uids={}", serials.len(), uids.len());
     Ok(())
 }
 

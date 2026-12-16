@@ -16,9 +16,12 @@ use cpusrv::session::SessionConfig;
 fn usage(program: &str) {
     eprintln!(
         "usage:
-  {program} serve addr=<host:port> dom=<name> [factotum_rpc=<path>]
+  {program} serve [addr=<host:port>] dom=<name> [factotum_rpc=<path>]
                [max_msize=<u32>] [required_groups=<0x...|dec>] [epoch=<u16>]
                [owner=<uid>]   (the principal whose sessions run as this user)
+               [crl=<path>] [ca=<64hex>] [crl_poll=<secs>]
+               (addr defaults to 0.0.0.0:17010, the cpu port; the CRL to
+               /n/dom/<dom>/revoked.roar, its authority to factotum's mesh_ca)
   {program} session dom=<name> [the same options]   (the call on fds 0 and 1)
   {}",
         cpusrv::client::USAGE
@@ -59,7 +62,35 @@ fn config(args: &[String]) -> Result<SessionConfig, String> {
             Some(v) => Some(v.parse::<u32>().map_err(|_| "bad owner uid".to_string())?),
             None => None,
         },
+        crl_poll: match arg(args, "crl_poll") {
+            Some(v) => std::time::Duration::from_secs(
+                v.parse::<u64>().map_err(|_| "bad crl_poll".to_string())?.max(1),
+            ),
+            None => std::time::Duration::from_secs(10),
+        },
     })
+}
+
+/// The domain CRL: `crl=` (or `/n/dom/<dom>/revoked.roar`), verified by
+/// `ca=` or by the `mesh_ca` key in factotum's `ctl` beside its rpc.
+fn domain_crl(args: &[String], dom: &str) -> Result<meshsession::LiveCrl, String> {
+    use meshsession::crl::{authority_from_ctl, crl_path, hex32};
+    let authority = match arg(args, "ca") {
+        Some(hex) => crypto::cert::InlineAuthorityDir {
+            root_kid: 1,
+            root_ed25519_pub: hex32(hex).ok_or("ca= is not 64 hex digits")?,
+            delegated: None,
+        },
+        None => {
+            let rpc = arg(args, "factotum_rpc").unwrap_or(meshsession::FACTOTUM_RPC);
+            let ctl = format!("{}/ctl", rpc.rsplit_once('/').map(|(d, _)| d).unwrap_or("."));
+            let text = std::fs::read_to_string(&ctl).map_err(|e| format!("{ctl}: {e}"))?;
+            authority_from_ctl(&text, dom)
+                .ok_or_else(|| format!("no mesh_ca key for dom {dom} in {ctl}; give ca="))?
+        }
+    };
+    let path = arg(args, "crl").map(str::to_string).unwrap_or_else(|| crl_path(dom));
+    Ok(meshsession::LiveCrl::open(path, dom, authority))
 }
 
 fn main() -> ExitCode {
@@ -110,8 +141,12 @@ fn serve(invoked: &str, args: &[String]) -> Result<i32, String> {
     use std::net::TcpListener;
     use std::process::{Command, Stdio};
 
-    config(args)?;
-    let addr = arg(args, "addr").unwrap_or("0.0.0.0:564");
+    let cfg = config(args)?;
+    let addr = arg(args, "addr").unwrap_or("0.0.0.0:17010");
+    match domain_crl(args, &cfg.domain).and_then(|crl| crl.fresh()) {
+        Ok(()) => {}
+        Err(e) => eprintln!("cpusrv: {e}: new sessions are refused until the CRL is fresh"),
+    }
     let exe = if invoked.contains('/') { invoked.to_string() } else { format!("/bin/{invoked}") };
     let listener = TcpListener::bind(addr).map_err(|e| format!("cpusrv: bind {addr}: {e}"))?;
     println!("cpusrv: listening on {addr}");
@@ -154,29 +189,30 @@ fn serve(invoked: &str, args: &[String]) -> Result<i32, String> {
 fn session(args: &[String]) -> Result<i32, String> {
     use std::sync::Arc;
 
-    use crypto::cert::NoRevocations;
     use meshsession::{FileRpc, ServerFactotum};
 
     let cfg = config(args)?;
+    let crl = Arc::new(domain_crl(args, &cfg.domain).map_err(|e| format!("cpusrv: {e}"))?);
     cpusrv::namespace_spawn::enter_isolated_session().map_err(|e| format!("cpusrv: rfork: {e}"))?;
     let rpc_path = arg(args, "factotum_rpc").unwrap_or(meshsession::FACTOTUM_RPC);
     let mut factotum = ServerFactotum::new(FileRpc::open(rpc_path)?);
     let (r, w) = r9_cmdlib::auth::live::call_pair()?;
-    let conn = cpusrv::session::Duplex { r: Box::new(r), w: Box::new(w) };
+    // A revoked caller's shell has its hangup note; the call goes with the process.
+    let close: cpusrv::pump::Hangup = Arc::new(|| {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            eprintln!("cpusrv: session revoked; hanging up");
+            std::process::exit(1);
+        });
+    });
+    let conn = cpusrv::session::Duplex { r: Box::new(r), w: Box::new(w), close: Some(close) };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let mut os = cpusrv::session::live::LiveSession::default();
-    let mut running = cpusrv::session::start_session(
-        conn,
-        &mut factotum,
-        &cfg,
-        Arc::new(NoRevocations),
-        &mut os,
-        now,
-    )
-    .map_err(|e| format!("cpusrv: {e}"))?;
+    let mut running = cpusrv::session::start_session(conn, &mut factotum, &cfg, crl, &mut os, now)
+        .map_err(|e| format!("cpusrv: {e}"))?;
     eprintln!("cpusrv: session for {} runs {:?}", running.user, running.argv);
     running.shell.wait().map_err(|e| format!("cpusrv: {e}"))
 }

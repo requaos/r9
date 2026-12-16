@@ -25,13 +25,15 @@ use std::io::{Read, Write};
 use r9term_proto::handshake::BootstrapSecrets;
 use zeroize::Zeroizing;
 
+pub mod crl;
 pub mod factotum;
 pub mod ninep;
 pub mod raw;
 pub mod sealed;
 
+pub use crl::LiveCrl;
 pub use factotum::{ClientFactotum, FileRpc, InitiatorFactotum, RpcLine, ServerFactotum};
-pub use sealed::{SealedReader, SealedStream, SealedWriter};
+pub use sealed::{Guard, SealedReader, SealedStream, SealedWriter};
 
 /// factotum's rpc file.
 pub const FACTOTUM_RPC: &str = "/mnt/factotum/rpc";
@@ -72,6 +74,9 @@ pub struct Params<'a> {
     pub epoch: u16,
     /// The principal a server maps to a local user name ([`derive_user`]).
     pub owner: Option<(u32, &'a str)>,
+    /// The domain CRL a server admits new sessions by
+    /// ([`LiveCrl::admit_new`]) and checks the caller's grant against.
+    pub crl: Option<&'a LiveCrl>,
 }
 
 impl<'a> Params<'a> {
@@ -87,6 +92,7 @@ impl<'a> Params<'a> {
             required_groups: 0,
             epoch: 1,
             owner: None,
+            crl: None,
         }
     }
 }
@@ -192,6 +198,23 @@ pub fn derive_user(
     Ok(name)
 }
 
+/// The per-packet guard that closes a sealed stream once `crl` revokes `id`.
+pub fn revocation_guard(crl: std::sync::Arc<LiveCrl>, id: &MeshIdentity) -> Guard {
+    let id = id.clone();
+    std::sync::Arc::new(move || crl.check(&id))
+}
+
+/// A grant the live CRL revokes is refused (factotum checked its own copy).
+pub(crate) fn check_grant(
+    crl: Option<&LiveCrl>,
+    g: &ninep::AuthenticatedClientIdentity,
+) -> Result<(), String> {
+    match crl {
+        Some(c) => c.check(&MeshIdentity::from_grant(String::new(), g)),
+        None => Ok(()),
+    }
+}
+
 /// `mask & !have`, as words.
 pub(crate) fn check_groups(have: u64, mask: u64) -> Result<(), String> {
     if have & mask != mask {
@@ -260,7 +283,8 @@ pub fn handshake_with<S: Read + Write, R: RpcLine>(
         }
         (Role::Server, Framing::Raw) => {
             let mut f = ServerFactotum::new(rpc);
-            let out = raw::server(stream, &mut f, p.dom, p.aname, p.required_groups, p.owner)?;
+            let out =
+                raw::server(stream, &mut f, p.dom, p.aname, p.required_groups, p.owner, p.crl)?;
             Ok(MeshSession {
                 role,
                 identity: MeshIdentity::from_grant(out.uname.clone(), &out.identity),
@@ -280,6 +304,7 @@ pub fn handshake_with<S: Read + Write, R: RpcLine>(
                 p.required_groups,
                 p.epoch,
                 p.owner,
+                p.crl,
             )?;
             Ok(MeshSession {
                 role,
@@ -318,5 +343,7 @@ pub fn handshake<S: Read + Write>(
     handshake_with(stream, FileRpc::open(FACTOTUM_RPC)?, role, &p)
 }
 
+#[cfg(test)]
+mod crl_tests;
 #[cfg(test)]
 mod tests;

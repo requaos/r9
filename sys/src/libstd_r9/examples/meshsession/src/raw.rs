@@ -97,7 +97,8 @@ impl Drop for ServerOutcome {
     }
 }
 
-/// The server: accepts `aname` alone, and enforces `required_groups` and the
+/// The server: accepts `aname` alone, and enforces the CRL's freshness and
+/// the caller's revocation ([`crate::crl`]), `required_groups` and the
 /// certificate's user ([`crate::derive_user`]) before Message 2 leaves.
 pub fn server<S: Read + Write + ?Sized, F: FactotumRpc>(
     stream: &mut S,
@@ -106,6 +107,7 @@ pub fn server<S: Read + Write + ?Sized, F: FactotumRpc>(
     aname: &str,
     required_groups: u64,
     owner: Option<(u32, &str)>,
+    crl: Option<&crate::LiveCrl>,
 ) -> Result<ServerOutcome, String> {
     let mut t = Blake3::new();
     let mut magic = [0u8; 8];
@@ -127,6 +129,9 @@ pub fn server<S: Read + Write + ?Sized, F: FactotumRpc>(
     if asked != aname {
         return Err(refuse(stream, &mut t, format!("no service {asked}")));
     }
+    if let Some(Err(e)) = crl.map(|c| c.admit_new()) {
+        return Err(refuse(stream, &mut t, e));
+    }
     let granted = factotum
         .start_server(dom)
         .and_then(|_| factotum.write_msg1(&msg1))
@@ -135,9 +140,11 @@ pub fn server<S: Read + Write + ?Sized, F: FactotumRpc>(
         Ok(g) => g,
         Err(e) => return Err(refuse(stream, &mut t, e)),
     };
-    let user = crate::check_groups(identity.groups_mask, required_groups).and_then(|_| {
-        crate::derive_user(identity.principal_uid, identity.cert_flags, &uname, owner)
-    });
+    let user = crate::check_grant(crl, &identity)
+        .and_then(|_| crate::check_groups(identity.groups_mask, required_groups))
+        .and_then(|_| {
+            crate::derive_user(identity.principal_uid, identity.cert_flags, &uname, owner)
+        });
     let uname = match user {
         Ok(u) => u,
         Err(e) => {

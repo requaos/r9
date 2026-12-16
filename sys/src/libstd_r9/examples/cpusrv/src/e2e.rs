@@ -15,10 +15,11 @@ use ::factotum::keyring::KeyRing;
 use ::factotum::rpc::{CoreCtx, FsState, LogBuf, ctl_write, rpc_read, rpc_write};
 use ::factotum::wire::{TICKETLEN, TICKREQLEN};
 use crypto::cert::{
-    CertFlags, DalekEd25519, Ed25519Signer, MESH_CERT_VERSION, MeshCert, NoRevocations,
-    hash_auth_domain,
+    CertFlags, DalekEd25519, Ed25519Signer, InlineAuthorityDir, MESH_CERT_VERSION, MeshCert,
+    RoaringSet, SignedCrlHeader, hash_auth_domain,
 };
 use crypto::noise_ik::{Dh25519, X25519, node_id_from_pubkey};
+use meshsession::LiveCrl;
 use meshsession::{RpcLine, ServerFactotum};
 use r9_9p::{Fid, Handler, Msg, NOFID, NOTAG, Qid, read_message, write_message};
 
@@ -112,6 +113,53 @@ impl RpcLine for Core {
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// ---- the domain CRL ----
+
+fn publish_crl(path: &std::path::Path, seq: u64, serials: &[u32]) {
+    let s = RoaringSet::from_values(serials.iter().copied()).to_bytes();
+    let u = RoaringSet::new().to_bytes();
+    let h = SignedCrlHeader::sign_at_epoch(
+        &DalekEd25519,
+        &CA,
+        1,
+        seq,
+        0,
+        10,
+        &hash_auth_domain(DOM),
+        &s,
+        &u,
+    );
+    let mut raw = h.to_bytes().to_vec();
+    raw.extend_from_slice(&s);
+    raw.extend_from_slice(&u);
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, raw).unwrap();
+    std::fs::rename(&tmp, path).unwrap();
+}
+
+fn authority() -> InlineAuthorityDir {
+    InlineAuthorityDir {
+        root_kid: 1,
+        root_ed25519_pub: DalekEd25519.pubkey_from_seed(&CA),
+        delegated: None,
+    }
+}
+
+/// A fresh, empty CRL at a new path.
+fn live_crl() -> (Arc<LiveCrl>, std::path::PathBuf) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "cpusrv-e2e-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("revoked.roar");
+    publish_crl(&path, 1, &[]);
+    (Arc::new(LiveCrl::open(&path, DOM, authority())), path)
 }
 
 fn server_core() -> Core {
@@ -288,6 +336,8 @@ struct SessionLog {
     spec: Option<ShellSpec>,
     cons: Option<Vec<u8>>,
     notes: Vec<(u32, String)>,
+    /// The shell's one request after the test let it go on.
+    after: Option<bool>,
 }
 
 struct FakeSession {
@@ -295,6 +345,13 @@ struct FakeSession {
     term: Arc<Mutex<Option<UnixStream>>>,
     log: Arc<Mutex<SessionLog>>,
     note_reader: Option<UnixStream>,
+    /// Hold the shell open: say it is ready, wait, then make one more request.
+    hold: Option<Hold>,
+}
+
+struct Hold {
+    ready: std::sync::mpsc::Sender<()>,
+    go: std::sync::mpsc::Receiver<()>,
 }
 
 fn rpc(s: &mut UnixStream, m: Msg) -> Msg {
@@ -349,6 +406,7 @@ impl SessionOs for FakeSession {
         self.log.lock().unwrap().spec = Some(spec.clone());
         let mut term = self.term.lock().unwrap().take().expect("mounted");
         let log = Arc::clone(&self.log);
+        let hold = self.hold.take();
         let t = thread::spawn(move || {
             let w = rpc(
                 &mut term,
@@ -373,6 +431,14 @@ impl SessionOs for FakeSession {
                 rpc(&mut term, Msg::Twrite { tag: 5, fid: 2, offset: 0, data: b"cpu% ".to_vec() });
             assert_eq!(wrote, Msg::Rwrite { tag: 5, count: 5 });
             log.lock().unwrap().cons = Some(data.clone());
+            if let Some(hold) = hold {
+                let _ = hold.ready.send(());
+                let _ = hold.go.recv();
+                let req = Msg::Tread { tag: 6, fid: 2, offset: 0, count: 100 };
+                let ok = write_message(&mut term, &req.to_vec().unwrap()).is_ok()
+                    && matches!(read_message(&mut term, 65_536), Ok(Some(_)));
+                log.lock().unwrap().after = Some(ok);
+            }
             data
         });
         Ok(Box::new(FakeShell(t)))
@@ -398,7 +464,23 @@ fn run(cmd: Option<&str>, dir_exists: bool, groups_required: u64) -> Outcome {
     run_owned(cmd, dir_exists, groups_required, Some(1001))
 }
 
-fn run_owned(cmd: Option<&str>, dir_exists: bool, groups_required: u64, owner: Option<u32>) -> Outcome {
+fn run_owned(
+    cmd: Option<&str>,
+    dir_exists: bool,
+    groups_required: u64,
+    owner: Option<u32>,
+) -> Outcome {
+    run_full(cmd, dir_exists, groups_required, owner, live_crl().0, None)
+}
+
+fn run_full(
+    cmd: Option<&str>,
+    dir_exists: bool,
+    groups_required: u64,
+    owner: Option<u32>,
+    crl: Arc<LiveCrl>,
+    hold: Option<Hold>,
+) -> Outcome {
     let (client_net, server_net) = UnixStream::pair().unwrap();
     let (note_w, note_r) = UnixStream::pair().unwrap();
     let log = Arc::new(Mutex::new(SessionLog::default()));
@@ -410,13 +492,19 @@ fn run_owned(cmd: Option<&str>, dir_exists: bool, groups_required: u64, owner: O
         exists,
         term: Arc::new(Mutex::new(None)),
         log: Arc::clone(&log),
-        note_reader: Some(note_r),
+        note_reader: if hold.is_some() { None } else { Some(note_r) },
+        hold,
     };
     let hangup = server_net.try_clone().unwrap();
+    let closer = server_net.try_clone().unwrap();
     let server = thread::spawn(move || {
+        let close: crate::pump::Hangup = Arc::new(move || {
+            let _ = closer.shutdown(std::net::Shutdown::Both);
+        });
         let conn = crate::session::Duplex {
             r: Box::new(server_net.try_clone().unwrap()),
             w: Box::new(server_net),
+            close: Some(close),
         };
         let cfg = SessionConfig {
             domain: DOM.into(),
@@ -424,9 +512,10 @@ fn run_owned(cmd: Option<&str>, dir_exists: bool, groups_required: u64, owner: O
             required_groups: groups_required,
             epoch: 1,
             owner_uid: owner,
+            crl_poll: Duration::from_millis(10),
         };
         let mut f = ServerFactotum::new(server_core());
-        let out = start_session(conn, &mut f, &cfg, Arc::new(NoRevocations), &mut os, 1_000);
+        let out = start_session(conn, &mut f, &cfg, crl, &mut os, 1_000);
         let status = out.map(|mut running| running.shell.wait());
         let _ = hangup.shutdown(std::net::Shutdown::Both);
         status
@@ -548,4 +637,43 @@ fn a_principal_this_server_cannot_become_gets_no_session() {
     assert!(out.log.lock().unwrap().spec.is_none());
     let out = run_owned(Some(" echo hi"), true, 0, Some(77));
     assert!(out.client.is_err(), "another principal is the owner");
+}
+
+#[test]
+fn a_stale_crl_refuses_the_session() {
+    let (_, path) = live_crl();
+    let old = std::time::SystemTime::now() - Duration::from_secs(3 * 86_400);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+    let stale = Arc::new(LiveCrl::open(&path, DOM, authority()));
+    let out = run_full(Some(" echo hi"), true, 0, Some(1001), stale, None);
+    let err = out.client.expect_err("refused while the CRL is stale");
+    assert!(err.contains("refreshed"), "{err}");
+    assert!(out.log.lock().unwrap().spec.is_none(), "no shell");
+}
+
+#[test]
+fn revoking_the_caller_mid_session_hangs_the_session_up() {
+    let (crl, path) = live_crl();
+    let (ready_tx, ready) = std::sync::mpsc::channel();
+    let (go, go_rx) = std::sync::mpsc::channel::<()>();
+    let hold = Hold { ready: ready_tx, go: go_rx };
+    let session_crl = Arc::clone(&crl);
+    let runner =
+        thread::spawn(move || run_full(Some(" cat"), true, 0, Some(1001), session_crl, Some(hold)));
+    ready.recv_timeout(Duration::from_secs(10)).expect("the session is live");
+    publish_crl(&path, 2, &[701]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let caller = meshsession::MeshIdentity { leaf_serial: 701, ..Default::default() };
+    while !crl.revokes(&caller) {
+        assert!(Instant::now() < deadline, "the watch never refreshed");
+        thread::sleep(Duration::from_millis(5));
+    }
+    thread::sleep(Duration::from_millis(100));
+    drop(go);
+    let out = runner.join().unwrap();
+    let log = out.log.lock().unwrap();
+    assert_eq!(log.cons.as_deref(), Some(&b"terminal cons"[..]), "live before the revocation");
+    assert_eq!(log.notes, [(42, "hangup".to_string())], "the shell's note group is hung up");
+    assert_eq!(log.after, Some(false), "no request passes after the hang-up");
+    assert_eq!(out.client, Ok(0), "the client's exportfs stops when the channel goes");
 }
