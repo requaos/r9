@@ -399,7 +399,7 @@ fn image_geometry_and_bind_api() {
     let mut data = open_file(&mut dev, id, b"data", OWRITE);
     let full = Rect::from_coords(0, 0, 2, 3);
     dev.write(&mut data, &alloc_packet(4, 2, 3, CHAN_RGBA32, false, full, RED), 0).expect("alloc");
-    let client = dev.client_mut(id).unwrap();
+    let mut client = dev.client_mut(id).unwrap();
     assert_eq!(client.image(4).unwrap().rect.dx(), 2);
     assert_eq!(client.image(4).unwrap().rect.dy(), 3);
     assert!(client.bind_gpu_resource(4, 42).is_ok());

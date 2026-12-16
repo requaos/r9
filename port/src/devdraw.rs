@@ -45,6 +45,8 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 /// partly uses.
 #[allow(dead_code)]
 mod memgeom;
+mod store;
+use store::{ImageHandle, ImageStore};
 
 const QTDIR: u8 = 0x80;
 const QTFILE: u8 = 0x00;
@@ -607,7 +609,8 @@ pub struct DrawClient {
     refs: usize,
     fb: Arc<Framebuffer2D>,
     screen: ImageMeta,
-    images: BTreeMap<u32, Image>,
+    /// The client's ids (Harvey `DImage`) and their bodies in the device store.
+    images: BTreeMap<u32, ClientImage>,
     next_image_id: u32,
     op: u8,
     pending: Vec<u8>,
@@ -622,8 +625,6 @@ pub struct DrawClient {
     refresh_waiters: usize,
     refresh_wake: bool,
     colormap: Vec<u8>,
-    /// `i`: the font caches made of this client's images, by image id.
-    fonts: BTreeMap<u32, FontCache>,
     label: String,
     /// Local image ids attached via `b'n'` mapped to `(owner_client, owner_image)`.
     named_links: BTreeMap<u32, (u32, u32)>,
@@ -675,7 +676,6 @@ impl DrawClient {
             refresh_waiters: 0,
             refresh_wake: false,
             colormap,
-            fonts: BTreeMap::new(),
             label: String::new(),
             named_links: BTreeMap::new(),
             infoid: Some(0),
@@ -753,61 +753,55 @@ impl DrawClient {
         &self.screen
     }
 
-    pub fn image(&self, id: u32) -> Option<&Image> {
-        self.images.get(&id)
-    }
-
-    pub fn images(&self) -> &BTreeMap<u32, Image> {
-        &self.images
-    }
-
-    pub fn pixel(&self, id: u32, x: i32, y: i32) -> Option<u32> {
-        if id == 0 {
-            return self.fb.pixel(x, y);
-        }
-        self.images.get(&id)?.pixel(x, y)
-    }
-
     pub fn take_dirty(&mut self) -> Vec<Rect> {
         core::mem::take(&mut self.dirty).into_iter().map(|(_, r)| r).collect()
     }
 
+    fn image_in<'a>(&self, store: &'a ImageStore, id: u32) -> Option<&'a Image> {
+        store.get(self.images.get(&id)?.handle)
+    }
+
+    fn image_mut_in<'a>(&self, store: &'a mut ImageStore, id: u32) -> Option<&'a mut Image> {
+        store.get_mut(self.images.get(&id)?.handle)
+    }
+
+    fn pixel_in(&self, store: &ImageStore, id: u32, x: i32, y: i32) -> Option<u32> {
+        if id == 0 {
+            return self.fb.pixel(x, y);
+        }
+        self.image_in(store, id)?.pixel(x, y)
+    }
+
     /// Bind an image (or the screen, id 0) to a host resource.
-    pub fn bind_gpu_resource(&mut self, image_id: u32, gpu_res_id: u32) -> DrawResult<()> {
+    fn set_gpu_resource(
+        &mut self,
+        store: &mut ImageStore,
+        image_id: u32,
+        gpu_res_id: Option<u32>,
+    ) -> DrawResult<()> {
         if image_id == 0 {
-            self.screen.gpu_res_id = Some(gpu_res_id);
+            self.screen.gpu_res_id = gpu_res_id;
             return Ok(());
         }
-        let Some(image) = self.images.get_mut(&image_id) else {
+        let Some(image) = self.image_mut_in(store, image_id) else {
             return Err(DrawError::BadImage(image_id));
         };
-        image.gpu_res_id = Some(gpu_res_id);
+        image.gpu_res_id = gpu_res_id;
         Ok(())
     }
 
-    pub fn unbind_gpu_resource(&mut self, image_id: u32) -> DrawResult<()> {
-        if image_id == 0 {
-            self.screen.gpu_res_id = None;
-            return Ok(());
-        }
-        let Some(image) = self.images.get_mut(&image_id) else {
-            return Err(DrawError::BadImage(image_id));
-        };
-        image.gpu_res_id = None;
-        Ok(())
-    }
-
-    fn meta(&self, id: u32) -> Option<ImageMeta> {
+    /// `id`'s geometry as this client names it.
+    fn meta(&self, store: &ImageStore, id: u32) -> Option<ImageMeta> {
         if id == 0 {
             return Some(self.screen.clone());
         }
-        self.images.get(&id).map(Image::meta)
+        self.image_in(store, id).map(|image| ImageMeta { id, ..image.meta() })
     }
 
-    fn set_pixel(&mut self, id: u32, x: i32, y: i32, color: u32) {
+    fn set_pixel(&mut self, store: &mut ImageStore, id: u32, x: i32, y: i32, color: u32) {
         if id == 0 {
             Arc::make_mut(&mut self.fb).put_pixel(x, y, color);
-        } else if let Some(image) = self.images.get_mut(&id)
+        } else if let Some(image) = self.image_mut_in(store, id)
             && let Some(index) = image.index(x, y)
             && let Some(slot) = image.pixels.get_mut(index)
         {
@@ -816,15 +810,19 @@ impl DrawClient {
     }
 
     /// An image's stored rectangle and row-major pixels (the screen for id 0).
-    fn view(&self, id: u32) -> Option<PixelView<'_>> {
+    fn view<'a>(&'a self, store: &'a ImageStore, id: u32) -> Option<PixelView<'a>> {
         if id == 0 {
             let rect = Rect::from_coords(0, 0, self.fb.width as i32, self.fb.height as i32);
             return Some(PixelView { rect, pixels: &self.fb.pixels });
         }
-        self.images.get(&id).map(|image| PixelView { rect: image.rect, pixels: &image.pixels })
+        self.image_in(store, id).map(|image| PixelView { rect: image.rect, pixels: &image.pixels })
     }
 
-    fn pixels_mut(&mut self, id: u32) -> Option<(Rect, &mut [u32])> {
+    fn pixels_mut<'a>(
+        &'a mut self,
+        store: &'a mut ImageStore,
+        id: u32,
+    ) -> Option<(Rect, &'a mut [u32])> {
         if id == 0 {
             let fb = Arc::make_mut(&mut self.fb);
             return Some((
@@ -832,7 +830,7 @@ impl DrawClient {
                 &mut fb.pixels,
             ));
         }
-        self.images.get_mut(&id).map(|image| (image.rect, image.pixels.as_mut_slice()))
+        self.image_mut_in(store, id).map(|image| (image.rect, image.pixels.as_mut_slice()))
     }
 
     fn push_dirty(&mut self, id: u32, r: Rect) {
@@ -860,7 +858,24 @@ impl DrawClient {
         })
     }
 
-    fn alloc_image(&mut self, spec: AllocSpec) -> DrawResult<()> {
+    /// Install `image` as this client's `id`.
+    fn install(&mut self, store: &mut ImageStore, id: u32, image: Image) -> DrawResult<()> {
+        let handle = store.insert(image).ok_or(DrawError::NoMem)?;
+        self.images.insert(id, ClientImage { handle, font: None });
+        if id >= self.next_image_id {
+            self.next_image_id = id.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// Drop this client's `id`; the body goes with its last reference.
+    fn uninstall(&mut self, store: &mut ImageStore, id: u32) -> bool {
+        let Some(entry) = self.images.remove(&id) else { return false };
+        store.release(entry.handle);
+        true
+    }
+
+    fn alloc_image(&mut self, store: &mut ImageStore, spec: AllocSpec) -> DrawResult<()> {
         // Id 0 is the client's screen image, so Harvey reports it in use too.
         if spec.id == 0 || self.images.contains_key(&spec.id) {
             return Err(DrawError::ImageExists);
@@ -889,25 +904,93 @@ impl DrawClient {
         };
         let color = format.normalize(spec.color, &self.colormap);
         let len = width * height;
-        self.images.insert(
-            spec.id,
-            Image {
-                id: spec.id,
-                rect: spec.rect,
-                clipr,
-                repl: spec.repl,
-                origin: spec.rect.min,
-                chan: spec.chan,
-                format,
-                gpu_res_id: None,
-                pixels: alloc::vec![color; len],
-            },
-        );
-        if spec.id >= self.next_image_id {
-            self.next_image_id = spec.id.saturating_add(1);
-        }
-        Ok(())
+        let image = Image {
+            id: spec.id,
+            rect: spec.rect,
+            clipr,
+            repl: spec.repl,
+            origin: spec.rect.min,
+            chan: spec.chan,
+            format,
+            gpu_res_id: None,
+            pixels: alloc::vec![color; len],
+        };
+        self.install(store, spec.id, image)
     }
+}
+
+/// A client with the device store its ids resolve in.
+pub struct ClientRef<'a> {
+    client: &'a DrawClient,
+    store: &'a ImageStore,
+}
+
+impl core::ops::Deref for ClientRef<'_> {
+    type Target = DrawClient;
+
+    fn deref(&self) -> &DrawClient {
+        self.client
+    }
+}
+
+impl<'a> ClientRef<'a> {
+    pub fn image(&self, id: u32) -> Option<&'a Image> {
+        self.client.image_in(self.store, id)
+    }
+
+    /// The font cache `i` made of image `id`, if any.
+    pub fn font(&self, id: u32) -> Option<&'a FontCache> {
+        self.client.font(id)
+    }
+
+    pub fn pixel(&self, id: u32, x: i32, y: i32) -> Option<u32> {
+        self.client.pixel_in(self.store, id, x, y)
+    }
+}
+
+/// [`ClientRef`] for callers that change the client.
+pub struct ClientMut<'a> {
+    client: &'a mut DrawClient,
+    store: &'a mut ImageStore,
+}
+
+impl core::ops::Deref for ClientMut<'_> {
+    type Target = DrawClient;
+
+    fn deref(&self) -> &DrawClient {
+        self.client
+    }
+}
+
+impl core::ops::DerefMut for ClientMut<'_> {
+    fn deref_mut(&mut self) -> &mut DrawClient {
+        self.client
+    }
+}
+
+impl ClientMut<'_> {
+    pub fn image(&self, id: u32) -> Option<&Image> {
+        self.client.image_in(self.store, id)
+    }
+
+    pub fn pixel(&self, id: u32, x: i32, y: i32) -> Option<u32> {
+        self.client.pixel_in(self.store, id, x, y)
+    }
+
+    pub fn bind_gpu_resource(&mut self, image_id: u32, gpu_res_id: u32) -> DrawResult<()> {
+        self.client.set_gpu_resource(self.store, image_id, Some(gpu_res_id))
+    }
+
+    pub fn unbind_gpu_resource(&mut self, image_id: u32) -> DrawResult<()> {
+        self.client.set_gpu_resource(self.store, image_id, None)
+    }
+}
+
+/// One client id (Harvey `DImage`): the store body it names and the font
+/// cache `i` made of it, which is per id, not per body (devdraw.c 123).
+struct ClientImage {
+    handle: ImageHandle,
+    font: Option<FontCache>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -924,6 +1007,8 @@ struct AllocSpec {
 /// The `/dev/draw` device.
 pub struct DrawDevice {
     clients: BTreeMap<u32, DrawClient>,
+    /// Every client's image bodies (H8c-1).
+    store: ImageStore,
     next_client_id: u32,
     named: BTreeMap<Vec<u8>, (u32, u32)>,
     host_blit: Option<Box<dyn HostBlit>>,
@@ -948,6 +1033,7 @@ impl DrawDevice {
     pub fn with_screen(width: u32, height: u32) -> Self {
         Self {
             clients: BTreeMap::new(),
+            store: ImageStore::new(),
             next_client_id: 1,
             named: BTreeMap::new(),
             host_blit: None,
@@ -1047,12 +1133,12 @@ impl DrawDevice {
         self.host_blit.is_some()
     }
 
-    pub fn client(&self, id: u32) -> Option<&DrawClient> {
-        self.clients.get(&id)
+    pub fn client(&self, id: u32) -> Option<ClientRef<'_>> {
+        Some(ClientRef { client: self.clients.get(&id)?, store: &self.store })
     }
 
-    pub fn client_mut(&mut self, id: u32) -> Option<&mut DrawClient> {
-        self.clients.get_mut(&id)
+    pub fn client_mut(&mut self, id: u32) -> Option<ClientMut<'_>> {
+        Some(ClientMut { client: self.clients.get_mut(&id)?, store: &mut self.store })
     }
 
     pub fn client_count(&self) -> usize {
@@ -1066,17 +1152,31 @@ impl DrawDevice {
         image_id: u32,
         gpu_res_id: u32,
     ) -> Result<()> {
-        let Some(client) = self.clients.get_mut(&client_id) else {
-            return Err("devdraw: unknown client");
-        };
-        draw_err(client.bind_gpu_resource(image_id, gpu_res_id))
+        let (client, store) = self.split(client_id)?;
+        draw_err(client.set_gpu_resource(store, image_id, Some(gpu_res_id)))
     }
 
     pub fn unbind_gpu_resource(&mut self, client_id: u32, image_id: u32) -> Result<()> {
-        let Some(client) = self.clients.get_mut(&client_id) else {
-            return Err("devdraw: unknown client");
-        };
-        draw_err(client.unbind_gpu_resource(image_id))
+        let (client, store) = self.split(client_id)?;
+        draw_err(client.set_gpu_resource(store, image_id, None))
+    }
+
+    /// The live images in the device store (every client's).
+    pub fn stored_images(&self) -> usize {
+        self.store.len()
+    }
+
+    fn split(&mut self, id: u32) -> Result<(&mut DrawClient, &mut ImageStore)> {
+        let client = self.clients.get_mut(&id).ok_or("devdraw: unknown client")?;
+        Ok((client, &mut self.store))
+    }
+
+    /// Harvey drawclose's teardown: the client goes with every image it holds.
+    fn remove_client(&mut self, id: u32) {
+        let Some(client) = self.clients.remove(&id) else { return };
+        for entry in client.images.values() {
+            self.store.release(entry.handle);
+        }
     }
 
     // -- tree ---------------------------------------------------------------
@@ -1217,8 +1317,9 @@ impl DrawDevice {
             return Ok(n);
         }
         if node == NODE_CTL || node == NODE_DATA {
-            let client = self.client_mut_or(id)?;
-            let n = if node == NODE_CTL { client.read_ctl(buf)? } else { client.read_data(buf)? };
+            let (client, store) = self.split(id)?;
+            let n =
+                if node == NODE_CTL { client.read_ctl(store, buf)? } else { client.read_data(buf)? };
             c.offset = c.offset.saturating_add(n);
             return Ok(n);
         }
@@ -1274,7 +1375,7 @@ impl DrawDevice {
         if client.refs != 0 {
             return;
         }
-        self.clients.remove(&id);
+        self.remove_client(id);
         self.named.retain(|_, (owner, _)| *owner != id);
         for other in self.clients.values_mut() {
             other.named_links.retain(|_, (owner, _)| *owner != id);
@@ -1345,7 +1446,7 @@ impl DrawDevice {
                 let Some(client) = self.clients.get(&id) else {
                     return Err("devdraw: unknown client");
                 };
-                match packet_len(client, &pending[consumed..]) {
+                match packet_len(client, &self.store, &pending[consumed..]) {
                     Ok(len) => len,
                     Err(error) => {
                         result = Err(error);
@@ -1386,20 +1487,20 @@ impl DrawDevice {
         match op {
             b'b' => {
                 let spec = parse_alloc(packet)?;
-                let client = self.client_mut_or(client_id)?;
-                draw_err(client.alloc_image(spec))
+                let (client, store) = self.split(client_id)?;
+                draw_err(client.alloc_image(store, spec))
             }
             b'c' => {
                 require_len(packet, 22)?;
                 let id = read_u32(packet, 1)?;
                 let repl = packet[5] != 0;
                 let clipr = read_rect(packet, 6)?;
-                let client = self.client_mut_or(client_id)?;
+                let (client, store) = self.split(client_id)?;
                 if id == 0 {
                     client.screen.repl = repl;
                     client.screen.clipr = clipr;
                 } else {
-                    let Some(image) = client.images.get_mut(&id) else {
+                    let Some(image) = client.image_mut_in(store, id) else {
                         return Err(DrawError::BadImage(id).message());
                     };
                     image.repl = repl;
@@ -1419,12 +1520,11 @@ impl DrawDevice {
                 if id == 0 {
                     return Ok(());
                 }
-                let client = self.client_mut_or(client_id)?;
-                if client.images.remove(&id).is_none() {
+                let (client, store) = self.split(client_id)?;
+                if !client.uninstall(store, id) {
                     return Err(DrawError::BadImage(id).message());
                 }
                 client.named_links.remove(&id);
-                client.fonts.remove(&id);
                 self.named.retain(|_, (owner, image)| !(*owner == client_id && *image == id));
                 for other in self.clients.values_mut() {
                     other.named_links.retain(|_, &mut link| link != (client_id, id));
@@ -1476,22 +1576,19 @@ impl DrawDevice {
                         },
                     }
                 } else {
-                    let Some(image) = source_client.images.get(&source) else {
+                    let Some(image) = source_client.image_in(&self.store, source) else {
                         return Err(DrawError::NoName.message());
                     };
                     image.clone()
                 };
                 copy.id = new_id;
-                let client = self.client_mut_or(client_id)?;
+                let (client, store) = self.split(client_id)?;
                 if client.images.contains_key(&new_id) {
                     return Err(DrawError::BadImage(new_id).message());
                 }
-                client.images.insert(new_id, copy);
+                draw_err(client.install(store, new_id, copy))?;
                 client.named_links.insert(new_id, (owner, source));
                 client.infoid = Some(new_id);
-                if new_id >= client.next_image_id {
-                    client.next_image_id = new_id.saturating_add(1);
-                }
                 Ok(())
             }
             b'N' => {
@@ -1545,11 +1642,11 @@ impl DrawDevice {
                 let id = read_u32(packet, 1)?;
                 let min = Point::new(read_i32(packet, 5)?, read_i32(packet, 9)?);
                 let scr = Point::new(read_i32(packet, 13)?, read_i32(packet, 17)?);
-                let client = self.client_mut_or(client_id)?;
+                let (client, store) = self.split(client_id)?;
                 if id == 0 {
                     client.screen.origin = scr;
                 } else {
-                    let Some(image) = client.images.get_mut(&id) else {
+                    let Some(image) = client.image_mut_in(store, id) else {
                         return Err(DrawError::BadImage(id).message());
                     };
                     let dx = image.rect.dx();
@@ -1603,9 +1700,9 @@ impl DrawDevice {
                 require_len(packet, 21)?;
                 let id = read_u32(packet, 1)?;
                 let r = read_rect(packet, 5)?;
-                let client = self.client_mut_or(client_id)?;
+                let (client, store) = self.split(client_id)?;
                 client.readdata = None;
-                client.readdata = Some(client.unload(id, r)?);
+                client.readdata = Some(client.unload(store, id, r)?);
                 Ok(())
             }
             other => Err(DrawError::Unsupported(other).message()),
@@ -1625,7 +1722,7 @@ impl DrawDevice {
         if r.is_empty() {
             return Err(DrawError::BadRect.message());
         }
-        let Some(meta) = self.clients.get(&client_id).and_then(|c| c.meta(id)) else {
+        let Some(meta) = self.clients.get(&client_id).and_then(|c| c.meta(&self.store, id)) else {
             return Err(DrawError::BadImage(id).message());
         };
         if r.min.x < meta.rect.min.x
@@ -1655,7 +1752,7 @@ impl DrawDevice {
         wire: &[u8],
         format: PixelFormat,
     ) -> Result<()> {
-        let client = self.client_mut_or(client_id)?;
+        let (client, store) = self.split(client_id)?;
         if id == 0 && format == PixelFormat::RGBA32 && r.min.x >= 0 && r.min.y >= 0 {
             let fb = Arc::make_mut(&mut client.fb);
             let fw = fb.width as usize;
@@ -1683,7 +1780,7 @@ impl DrawDevice {
         for (row, y) in wire.chunks_exact(bpl.max(1)).zip(r.min.y..r.max.y) {
             for x in r.min.x..r.max.x {
                 let pixel = format.decode(format.read_wire(row, r, x), &cmap);
-                client.set_pixel(id, x, y, pixel);
+                client.set_pixel(store, id, x, y, pixel);
             }
         }
         client.colormap = cmap;
@@ -1701,7 +1798,9 @@ impl DrawDevice {
         if owner_id == client_id {
             return;
         }
-        let Some(owner_rect) = self.clients.get(&owner_id).and_then(|o| o.meta(owner_img_id)).map(|m| m.rect) else {
+        let Some(owner_rect) =
+            self.clients.get(&owner_id).and_then(|o| o.meta(&self.store, owner_img_id)).map(|m| m.rect)
+        else {
             return;
         };
         let Some(area) = r.intersect(owner_rect) else {
@@ -1711,14 +1810,14 @@ impl DrawDevice {
             let mut buf = Vec::with_capacity(area.dx() as usize * area.dy() as usize);
             for y in area.min.y..area.max.y {
                 for x in area.min.x..area.max.x {
-                    buf.push(c.pixel(id, x, y).unwrap_or(0x0000_00FF));
+                    buf.push(c.pixel_in(&self.store, id, x, y).unwrap_or(0x0000_00FF));
                 }
             }
             buf
         }) else {
             return;
         };
-        let Some(owner) = self.clients.get_mut(&owner_id) else {
+        let Ok((owner, store)) = self.split(owner_id) else {
             return;
         };
         let managed = owner.composite && owner_img_id != 0;
@@ -1728,10 +1827,10 @@ impl DrawDevice {
                 let pixel = src_pixels[idx];
                 idx += 1;
                 if owner_img_id != 0 {
-                    owner.set_pixel(owner_img_id, x, y, pixel);
+                    owner.set_pixel(store, owner_img_id, x, y, pixel);
                 }
                 if !managed {
-                    owner.set_pixel(0, x, y, pixel);
+                    owner.set_pixel(store, 0, x, y, pixel);
                 }
             }
         }
@@ -1744,7 +1843,7 @@ impl DrawDevice {
     fn composite_link(&self, client_id: u32, id: u32) -> Option<(u32, Rect)> {
         let &(owner_id, image) = self.clients.get(&client_id)?.named_links.get(&id)?;
         let owner = self.clients.get(&owner_id).filter(|o| o.composite && owner_id != client_id)?;
-        Some((owner_id, owner.images.get(&image)?.rect))
+        Some((owner_id, owner.image_in(&self.store, image)?.rect))
     }
 
     fn drop_stale_damage(&mut self, owner: u32) {
@@ -1764,7 +1863,7 @@ impl DrawDevice {
         if r.is_empty() {
             return Err(DrawError::BadRect.message());
         }
-        let Some(meta) = self.clients.get(&client_id).and_then(|c| c.meta(id)) else {
+        let Some(meta) = self.clients.get(&client_id).and_then(|c| c.meta(&self.store, id)) else {
             return Err(DrawError::BadImage(id).message());
         };
         if r.min.x < meta.rect.min.x
@@ -1793,11 +1892,11 @@ impl DrawDevice {
         let p1 = Point::new(read_i32(packet, 37)?, read_i32(packet, 41)?);
         // Harvey looks every image up before drawclientop, so a bad id
         // leaves the pending op in place.
-        let client = self.client_mut_or(client_id)?;
+        let client = self.clients.get(&client_id).ok_or("devdraw: unknown client")?;
         for id in
             [Some(dst_id), Some(src_id), (mask_id != 0).then_some(mask_id)].into_iter().flatten()
         {
-            if client.meta(id).is_none() {
+            if client.meta(&self.store, id).is_none() {
                 return Err(DrawError::BadImage(id).message());
             }
         }
@@ -1825,15 +1924,16 @@ impl DrawDevice {
     ) -> Result<()> {
         let (mask_id, p1) = mask.unwrap_or_default();
         let client = self.clients.get(&client_id).ok_or("devdraw: unknown client")?;
-        let Some(dst) = client.meta(dst_id) else {
+        let store = &self.store;
+        let Some(dst) = client.meta(store, dst_id) else {
             return Err(DrawError::BadImage(dst_id).message());
         };
-        let Some(src) = client.meta(src_id) else {
+        let Some(src) = client.meta(store, src_id) else {
             return Err(DrawError::BadImage(src_id).message());
         };
         let mask = match mask_id {
             0 => None,
-            id => Some(client.meta(id).ok_or(DrawError::BadImage(id).message())?),
+            id => Some(client.meta(store, id).ok_or(DrawError::BadImage(id).message())?),
         };
         let mask_geom = mask.as_ref().map_or(OPAQUE_MASK, Geom::of);
         let Some(clip) = drawclip(Geom::of(&dst), r, Geom::of(&src), p0, mask_geom, p1) else {
@@ -1844,13 +1944,14 @@ impl DrawDevice {
         }
 
         let client = self.clients.get(&client_id).ok_or("devdraw: unknown client")?;
+        let store = &self.store;
         let douts = op & OP_DOUTS != 0;
-        if douts && simple_pixel(client, &src).is_some_and(|px| px & 0xFF == 0) {
+        if douts && simple_pixel(client, store, &src).is_some_and(|px| px & 0xFF == 0) {
             return Ok(());
         }
-        let mask_bits = mask
-            .as_ref()
-            .and_then(|m| simple_pixel(client, m).map(|px| m.format.encode(px, &client.colormap)));
+        let mask_bits = mask.as_ref().and_then(|m| {
+            simple_pixel(client, store, m).map(|px| m.format.encode(px, &client.colormap))
+        });
         if douts && mask_bits == Some(0) {
             return Ok(());
         }
@@ -1886,9 +1987,9 @@ impl DrawDevice {
             return Ok(());
         }
 
-        let out = composite_rect(client, op, &dst, &src, mask.as_ref(), &clip);
-        let client = self.client_mut_or(client_id)?;
-        if let Some((rect, pixels)) = client.pixels_mut(dst_id) {
+        let out = composite_rect(client, store, op, &dst, &src, mask.as_ref(), &clip);
+        let (client, store) = self.split(client_id)?;
+        if let Some((rect, pixels)) = client.pixels_mut(store, dst_id) {
             let w = clip.r.width_usize();
             for (j, row) in out.chunks_exact(w.max(1)).enumerate() {
                 let y = i64::from(clip.r.min.y) + j as i64;
@@ -2059,7 +2160,7 @@ impl DrawDevice {
     fn meta_or(&self, client_id: u32, id: u32) -> Result<ImageMeta> {
         self.clients
             .get(&client_id)
-            .and_then(|c| c.meta(id))
+            .and_then(|c| c.meta(&self.store, id))
             .ok_or(DrawError::BadImage(id).message())
     }
 
@@ -2238,13 +2339,16 @@ pub struct FontCache {
 impl DrawClient {
     /// The font cache `i` made of image `id`, if any.
     pub fn font(&self, id: u32) -> Option<&FontCache> {
-        self.fonts.get(&id)
+        self.images.get(&id)?.font.as_ref()
     }
 
     /// Swap image `id`'s clip rectangle, returning the old one.
-    fn swap_clipr(&mut self, id: u32, clipr: Rect) -> Option<Rect> {
-        let slot =
-            if id == 0 { &mut self.screen.clipr } else { &mut self.images.get_mut(&id)?.clipr };
+    fn swap_clipr(&mut self, store: &mut ImageStore, id: u32, clipr: Rect) -> Option<Rect> {
+        let slot = if id == 0 {
+            &mut self.screen.clipr
+        } else {
+            &mut store.get_mut(self.images.get(&id)?.handle)?.clipr
+        };
         Some(core::mem::replace(slot, clipr))
     }
 }
@@ -2287,16 +2391,19 @@ impl DrawDevice {
                 }
                 let client = self.client_mut_or(client_id)?;
                 let held: usize = client
-                    .fonts
+                    .images
                     .iter()
                     .filter(|(k, _)| **k != id)
-                    .map(|(_, f)| f.chars.len())
+                    .filter_map(|(_, e)| e.font.as_ref())
+                    .map(|f| f.chars.len())
                     .sum();
                 if held + n as usize > MAX_CLIENT_FONT_CHARS {
                     return Err("devdraw: no memory for font");
                 }
                 let chars = alloc::vec![FontChar::default(); n as usize].into_boxed_slice();
-                client.fonts.insert(id, FontCache { ascent: packet[9], chars });
+                if let Some(entry) = client.images.get_mut(&id) {
+                    entry.font = Some(FontCache { ascent: packet[9], chars });
+                }
                 Ok(())
             }
             // l fontid[4] srcid[4] index[2] R[16] P[8] left[1] width[1]
@@ -2323,7 +2430,11 @@ impl DrawDevice {
                 // memdraw(font->image, r, src, p, memopaque, p, S): the client op stays.
                 self.memdraw(client_id, font_id, r, src_id, p, None, OP_S)?;
                 let client = self.client_mut_or(client_id)?;
-                if let Some(slot) = client.fonts.get_mut(&font_id).and_then(|f| f.chars.get_mut(ci))
+                if let Some(slot) = client
+                    .images
+                    .get_mut(&font_id)
+                    .and_then(|e| e.font.as_mut())
+                    .and_then(|f| f.chars.get_mut(ci))
                 {
                     *slot = FontChar {
                         minx: r.min.x,
@@ -2376,18 +2487,22 @@ impl DrawDevice {
                 };
                 // dst->clipr = r for the message, restored after it.
                 let clipr = raw_rect(packet, 21)?;
-                let saved = self.client_mut_or(client_id)?.swap_clipr(dst, clipr);
+                let (client, store) = self.split(client_id)?;
+                let saved = client.swap_clipr(store, dst, clipr);
                 let op = self.take_op(client_id)?;
                 let mark = self.client_mut_or(client_id)?.dirty.len();
                 // The cache leaves the table for the message instead of being
                 // copied; memdraw reads the cache image, never the glyph table.
                 let client = self.client_mut_or(client_id)?;
-                let cache = client.fonts.remove(&font).unwrap_or_default();
+                let cache =
+                    client.images.get_mut(&font).and_then(|e| e.font.take()).unwrap_or_default();
                 let result = self.string(client_id, &msg, &cache, font_dy, index, op);
                 if let Some(client) = self.clients.get_mut(&client_id) {
-                    client.fonts.insert(font, cache);
+                    if let Some(entry) = client.images.get_mut(&font) {
+                        entry.font = Some(cache);
+                    }
                     if let Some(old) = saved {
-                        client.swap_clipr(dst, old);
+                        client.swap_clipr(&mut self.store, dst, old);
                     }
                 }
                 self.fold_dirty(client_id, mark);
@@ -2512,7 +2627,7 @@ fn parse_alloc(packet: &[u8]) -> Result<AllocSpec> {
 }
 
 /// The length of the complete packet at the front of `pending`, if any.
-fn packet_len(client: &DrawClient, pending: &[u8]) -> Result<Option<usize>> {
+fn packet_len(client: &DrawClient, store: &ImageStore, pending: &[u8]) -> Result<Option<usize>> {
     let Some(&op) = pending.first() else { return Ok(None) };
     let len = match op {
         b'b' => 51,
@@ -2556,7 +2671,7 @@ fn packet_len(client: &DrawClient, pending: &[u8]) -> Result<Option<usize>> {
             }
             let id = read_u32(pending, 1)?;
             let r = read_rect(pending, 5)?;
-            let Some(meta) = client.meta(id) else {
+            let Some(meta) = client.meta(store, id) else {
                 return Err(DrawError::BadImage(id).message());
             };
             if r.is_empty()
@@ -2578,7 +2693,7 @@ fn packet_len(client: &DrawClient, pending: &[u8]) -> Result<Option<usize>> {
             }
             let id = read_u32(pending, 1)?;
             let r = read_rect(pending, 5)?;
-            let Some(meta) = client.meta(id) else {
+            let Some(meta) = client.meta(store, id) else {
                 return Err(DrawError::BadImage(id).message());
             };
             if r.is_empty()
@@ -2768,9 +2883,9 @@ fn drawclip(dst: Geom, r: Rect, src: Geom, p0: Point, mask: Geom, p1: Point) -> 
 }
 
 /// The pixel of a 1×1 replicated image (memimagedraw's `Simplesrc`/`Simplemask`).
-fn simple_pixel(client: &DrawClient, meta: &ImageMeta) -> Option<u32> {
+fn simple_pixel(client: &DrawClient, store: &ImageStore, meta: &ImageMeta) -> Option<u32> {
     (meta.repl && meta.rect.dx() == 1 && meta.rect.dy() == 1)
-        .then(|| client.pixel(meta.id, meta.rect.min.x, meta.rect.min.y))
+        .then(|| client.pixel_in(store, meta.id, meta.rect.min.x, meta.rect.min.y))
         .flatten()
 }
 
@@ -2899,16 +3014,17 @@ impl Store {
 /// pixels of `clip.r`, row-major.
 fn composite_rect(
     client: &DrawClient,
+    store: &ImageStore,
     op: u8,
     dst: &ImageMeta,
     src: &ImageMeta,
     mask: Option<&ImageMeta>,
     clip: &DrawClip,
 ) -> Vec<u32> {
-    let (Some(dv), Some(sv)) = (client.view(dst.id), client.view(src.id)) else {
+    let (Some(dv), Some(sv)) = (client.view(store, dst.id), client.view(store, src.id)) else {
         return Vec::new();
     };
-    let mv = mask.and_then(|m| Some((m, client.view(m.id)?)));
+    let mv = mask.and_then(|m| Some((m, client.view(store, m.id)?)));
     let grey = dst.format.has(CGREY);
     let (sread, dread) = (Reader::new(src.format, grey), Reader::new(dst.format, false));
     let mread = mask.map(|m| Reader::new(m.format, false));
@@ -3079,9 +3195,9 @@ fn ctl_field(record: &mut Vec<u8>, text: impl Into<String>) {
 
 impl DrawClient {
     /// The 144-byte info block for `infoid` (Harvey devdraw.c 1182-1205).
-    fn ctl_record(&self) -> Result<Vec<u8>> {
+    fn ctl_record(&self, store: &ImageStore) -> Result<Vec<u8>> {
         let id = self.infoid.ok_or(DrawError::BadImage(0).message())?;
-        let meta = self.meta(id).ok_or(DrawError::BadImage(id).message())?;
+        let meta = self.meta(store, id).ok_or(DrawError::BadImage(id).message())?;
         let mut record = Vec::with_capacity(CTL_RECORD);
         ctl_field(&mut record, self.id.to_string());
         ctl_field(&mut record, id.to_string());
@@ -3095,11 +3211,11 @@ impl DrawClient {
     }
 
     /// One `ctl` read: the whole block, after which `infoid` is spent.
-    fn read_ctl(&mut self, buf: &mut [u8]) -> Result<u64> {
+    fn read_ctl(&mut self, store: &ImageStore, buf: &mut [u8]) -> Result<u64> {
         if buf.len() < CTL_RECORD {
             return Err("devdraw: draw read too short");
         }
-        let record = self.ctl_record()?;
+        let record = self.ctl_record(store)?;
         self.infoid = None;
         buf[..record.len()].copy_from_slice(&record);
         Ok(record.len() as u64)
@@ -3120,8 +3236,8 @@ impl DrawClient {
 
     /// libmemdraw `unloadmemimage`: `r` of image `id` in its channel's
     /// memory order, `bytesperline(r) × Dy(r)` bytes (`'r'`, devdraw.c 1919).
-    fn unload(&self, id: u32, r: Rect) -> Result<Vec<u8>> {
-        let meta = self.meta(id).ok_or(DrawError::BadImage(id).message())?;
+    fn unload(&self, store: &ImageStore, id: u32, r: Rect) -> Result<Vec<u8>> {
+        let meta = self.meta(store, id).ok_or(DrawError::BadImage(id).message())?;
         let inside = r.min.x >= meta.rect.min.x
             && r.min.y >= meta.rect.min.y
             && r.max.x <= meta.rect.max.x
@@ -3136,7 +3252,7 @@ impl DrawClient {
         let mut out = alloc::vec![0u8; format.data_len(r).ok_or(DrawError::BadRect.message())?];
         for (row, y) in out.chunks_exact_mut(bpl.max(1)).zip(r.min.y..r.max.y) {
             for x in r.min.x..r.max.x {
-                let pixel = self.pixel(id, x, y).unwrap_or(0);
+                let pixel = self.pixel_in(store, id, x, y).unwrap_or(0);
                 format.write_wire(row, r, x, format.encode(pixel, &self.colormap));
             }
         }
@@ -3667,7 +3783,7 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
     }
     if qid_node(c.qid.path) == NODE_NEW {
         let _ = with_device(|device| {
-            device.clients.remove(&0);
+            device.remove_client(0);
             device.cons_x = 0;
             device.cons_y = 0;
             device.console_claimed = true;
@@ -3857,7 +3973,7 @@ pub fn boot_check() -> Result<()> {
         if device.read(&mut data, &mut pixels, 0)? as usize != pixels.len() {
             return Err("devdraw: readback is not the drawn 64x64");
         }
-        let fb = device.client(client).ok_or("devdraw: boot client vanished")?.framebuffer();
+        let fb = device.clients.get(&client).ok_or("devdraw: boot client vanished")?.framebuffer();
         let corner = |at: usize, x, y| {
             fb.pixel(x, y).map(u32::to_le_bytes).as_ref().map(<[u8; 4]>::as_slice)
                 == pixels.get(at..at + 4)
@@ -4144,7 +4260,7 @@ mod resize_tests {
         let new = device.walk(&root, b"new").expect("walk new");
         let opened = device.open(&new, ORDWR).expect("open new");
         let client_id = qid_client(opened.qid.path);
-        let client = device.client_mut(client_id).expect("client");
+        let mut client = device.client_mut(client_id).expect("client");
         Arc::make_mut(&mut client.fb).put_pixel(3, 4, 0x1122_3344);
 
         device.resize_screen(128, 96, 7);
@@ -4581,6 +4697,26 @@ mod composite_tests {
         f.dev.write(&mut f.owner_data, b"v", 0).expect("flush");
         let (fb, r) = f.dev.pending_flush.take().expect("presents");
         assert_eq!((Arc::as_ptr(&fb), r), (fb_of(&f.dev, f.owner), Some(shown)));
+    }
+
+    #[test]
+    fn the_store_holds_one_body_per_id_until_free_or_close() {
+        let mut f = fixture(true);
+        assert_eq!(f.dev.stored_images(), 2, "the owner's image and the child's n snapshot");
+        f.dev.write(&mut f.child_data, &free(5), 0).expect("child free");
+        assert_eq!(f.dev.stored_images(), 1);
+        assert!(f.dev.write(&mut f.child_data, &free(5), 0).is_err(), "a freed id is unknown");
+        f.dev.write(&mut f.child_data, &name_packet(b'n', 5, None, b"win"), 0).expect("re-attach");
+        assert_eq!(f.dev.stored_images(), 2);
+        for chan in [&f.owner_new, &f.owner_data, &f.owner_ctl] {
+            f.dev.close(chan);
+        }
+        assert_eq!(f.dev.stored_images(), 1, "the owner's close released its image");
+        child_load(&mut f, 5, Rect::from_coords(0, 0, 2, 2));
+        assert_eq!(f.dev.client(f.child).expect("child").pixel(5, 1, 1), Some(RED));
+        f.dev.close(&f.child_data);
+        f.dev.close(&f.child_new);
+        assert_eq!(f.dev.stored_images(), 0);
     }
 
     #[test]
@@ -5391,7 +5527,7 @@ mod h8b_tests {
             self.dev.client(self.id).unwrap().pixel(1, x, y).unwrap()
         }
 
-        fn client(&self) -> &DrawClient {
+        fn client(&self) -> ClientRef<'_> {
             self.dev.client(self.id).unwrap()
         }
     }
