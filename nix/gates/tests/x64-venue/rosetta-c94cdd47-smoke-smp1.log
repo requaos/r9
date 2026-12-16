@@ -1,0 +1,57 @@
+smoke-r9-x64: stage ok — banner
+smoke-r9-x64: stage ok — fpu-format
+paqfs...smoke-r9-x64: stage ok — paqfs
+version...smoke-r9-x64: stage ok — version
+% smoke-r9-x64: stage ok — prompt
+smoke-r9-x64: stage ok — echo-echoed
+smoke-r9-x64: stage ok — echo-response
+% smoke-r9-x64: stage ok — echo-prompt
+r9echo1r9echo2smoke-r9-x64: stage ok — echo-n-flush
+% smoke-r9-x64: stage ok — echo-n-prompt
+smoke-r9-x64: stage ok — echo -n flush (the two words on one line)
+% smoke-r9-x64: stage ok — emptyline-prompt
+% smoke-r9-x64: stage ok — ls-prompt
+smoke-r9-x64: stage ok — ls /bin subset (rc ls cat echo ps present)
+--rwxr-xr-x  0 none none 930248 Dec 15smoke-r9-x64: stage ok — ls-long-mode
+smoke-r9-x64: stage ok — ls-long-name
+% smoke-r9-x64: stage ok — ls-long-prompt
+smoke-r9-x64: stage ok — ls -l /bin/rc (the donor's mode string and name)
+smoke-r9-x64: stage ok — clitest-bind-pass
+% smoke-r9-x64: stage ok — clitest-bind-prompt
+smoke-r9-x64: stage ok — clitest bind and mount legs (sixteen checks in a private name space)
+% smoke-r9-x64: stage ok — ps-prompt
+smoke-r9-x64: stage ok — ps (7 process lines, rc present)
+% smoke-r9-x64: stage ok — cat-prompt
+smoke-r9-x64: stage ok — cat /lib/namespace (known line present)
+cat: can't open /no/such: '/no' devroot: name not fsmoke-r9-x64: stage ok — cat-missing-file
+% smoke-r9-x64: stage ok — cat-missing-file-prompt
+can't open /no/such: '/no' devrootsmoke-r9-x64: stage ok — cat-missing-status
+% smoke-r9-x64: stage ok — cat-missing-status-prompt
+smoke-r9-x64: stage ok — cat missing-file status (the message is $status)
+smoke-r9-x64: stage ok — sysname-unset
+smoke-r9-x64: stage ok — sysname-written
+smoke-r9-x64: stage ok — sysname-read
+% smoke-r9-x64: stage ok — del-reprompt
+smoke-r9-x64: stage ok — del-echoed
+smoke-r9-x64: stage ok — del-answer
+% smoke-r9-x64: stage ok — del-prompt
+% smoke-r9-x64: stage ok — rc-export
+smoke-r9-x64: stage ok — rc-cflag
+% smoke-r9-x64: stage ok — rc-cflag-prompt
+smoke-r9-x64: stage ok — rc-whatis-sigexit
+% smoke-r9-x64: stage ok — rc-whatis-sigexit-prompt
+smoke-r9-x64: stage ok — rc-whatis-prompt
+% smoke-r9-x64: stage ok — rc-whatis-prompt-prompt
+smoke-r9-x64: stage ok — rc-prompt-count
+% smoke-r9-x64: stage ok — rc-prompt-count-prompt
+smoke-r9-x64: stage ok — rc (/bin/rc -c runs rcmain's cflag branch; whatis sigexit's removal, its own $prompt and $#prompt)
+smoke-r9-x64: stage ok — restart-print
+% smoke-r9-x64: stage ok — restart-prompt
+smoke-r9-x64: stage ok — pid-warning-absent (no #p/0/ctl in the capture)
+smoke-r9-x64: stage ok — sysname-boot-line-absent (no `init: can't open #c/sysname` in the capture)
+smoke-r9-x64: stage ok — nic-bind (#l0: virtio: 1000Mbps: bind line present in the capture)
+smoke-r9-x64: stage ok — cpu-fpu-format
+panicked at x86_64/src/main.rs:803:9:
+dev_exec: module stash length 0x4000000 != tag length 0x41480d5 (MODSTASHMAX clamp — grow the stash)
+smoke-r9-x64: TIMEOUT at stage: cpu-bootconf
+error: smoke FAILED (the driver named the stage on stderr; captures: /home/user/wt-c94cdd47/target/gates/smoke-r9-x64/smoke-r9.log + /home/user/wt-c94cdd47/target/gates/smoke-r9-x64/smoke-r9-cpu.log)
