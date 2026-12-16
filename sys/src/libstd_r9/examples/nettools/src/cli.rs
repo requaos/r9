@@ -50,6 +50,11 @@ impl Args {
         self.flags.contains_key(&c)
     }
 
+    /// Every flag given, in order.
+    pub fn flags(&self) -> impl Iterator<Item = char> + '_ {
+        self.flags.keys().copied()
+    }
+
     pub fn value(&self, c: char) -> Option<&str> {
         self.flags.get(&c).and_then(|v| v.as_deref())
     }

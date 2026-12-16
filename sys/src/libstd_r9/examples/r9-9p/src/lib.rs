@@ -17,10 +17,12 @@
 //! There is no `unsafe` here.
 
 #![forbid(unsafe_code)]
+#![allow(unexpected_cfgs)]
 
 mod fcall;
 mod frame;
 pub mod post;
+pub mod postmount;
 mod serve;
 mod stat;
 

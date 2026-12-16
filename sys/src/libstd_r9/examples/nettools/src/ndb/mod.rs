@@ -10,6 +10,8 @@ use std::io::{self, BufRead, Read, Write};
 use std::net::{TcpListener, UdpSocket};
 use std::path::PathBuf;
 
+use r9_9p::postmount;
+
 use crate::cli::{number, Args};
 use crate::netio::{clone_conv, NetFs, RealNet};
 
@@ -274,9 +276,51 @@ fn hostname() -> String {
     std::env::var("site").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "r9".into())
 }
 
-/// `cs [-f db] [-d] [-a addr]`: serve the connection server's 9P file.
+/// The suffix `-x netmtpt` gives a service's name: the mount point with
+/// each `/` a `_` (cs.c and dns.c `setext`).
+pub fn net_ext(netmtpt: Option<&str>) -> String {
+    netmtpt.map(|m| m.replace('/', "_")).unwrap_or_default()
+}
+
+/// Where `cs` and `dns` post and mount: `/srv/<name><ext>` and the
+/// network's mount point (default `/net`), `MAFTER` (`mountinit`).
+pub fn net_post(name: &str, netmtpt: Option<&str>) -> postmount::Post {
+    let srvname = format!("{name}{}", net_ext(netmtpt));
+    postmount::Post::new(Some(&srvname), Some(netmtpt.unwrap_or("/net")), postmount::MAFTER)
+}
+
+fn finish(tool: &str, outcome: Result<(), String>, stderr: &mut dyn Write) -> i32 {
+    match outcome {
+        Ok(()) => 0,
+        Err(e) => {
+            let _ = writeln!(stderr, "{tool}: {e}");
+            1
+        }
+    }
+}
+
+/// cs.c's `unmount(servefile, mntpt); remove(servefile)`: a restarted
+/// cs replaces the one before it.
+#[cfg(target_os = "r9")]
+fn retire(post: &postmount::Post) {
+    if let (Some(name), Some(mtpt)) = (&post.srvname, &post.mtpt) {
+        let srv = std::path::Path::new("/srv").join(name);
+        let _ = std::os::r9::unmount(Some(&srv), std::path::Path::new(mtpt));
+        let _ = std::fs::remove_file(&srv);
+    }
+}
+
+#[cfg(not(target_os = "r9"))]
+fn retire(_post: &postmount::Post) {}
+
+/// `cs [-4dn] [-f dbfile] [-x netmtpt] [-a addr]`: cs.c's connection
+/// server, posted as `/srv/cs` and mounted `MAFTER` on `/net` (`-x`
+/// another network, posted `cs<ext>`); the caller returns once mounted.
+/// `-n` only reads the database.  `-a addr` is r9's: 9P on a TCP
+/// listener in the foreground instead.
 pub fn cmd_cs(args: &[String], stderr: &mut dyn Write) -> i32 {
-    let a = match Args::parse(args, "fa") {
+    let (child, args) = postmount::split_child(args);
+    let a = match Args::parse(args, "fax") {
         Ok(a) => a,
         Err(e) => {
             let _ = writeln!(stderr, "cs: {e}");
@@ -289,39 +333,19 @@ pub fn cmd_cs(args: &[String], stderr: &mut dyn Write) -> i32 {
     };
     let mut query = cs::Cs::new(db, hostname());
     query.debug = a.has('d');
+    if let Some(child) = child {
+        let served = postmount::serve_child(&child, |conn| serve::serve(conn, query));
+        return finish("cs", served, stderr);
+    }
     if let Some(addr) = a.value('a') {
         return serve_tcp_9p(addr, query, stderr);
     }
-    let mut stdin = io::stdin().lock();
-    let mut stdout = io::stdout().lock();
-    let mut conn = Duplex { input: &mut stdin, output: &mut stdout };
-    match serve::serve(&mut conn, query) {
-        Ok(()) => 0,
-        Err(e) => {
-            let _ = writeln!(stderr, "cs: {e}");
-            1
-        }
+    if a.has('n') {
+        return 0;
     }
-}
-
-struct Duplex<'a> {
-    input: &'a mut dyn Read,
-    output: &'a mut dyn Write,
-}
-
-impl Read for Duplex<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.input.read(buf)
-    }
-}
-
-impl Write for Duplex<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.output.write(buf)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.output.flush()
-    }
+    let post = net_post("cs", a.value('x'));
+    retire(&post);
+    finish("cs", postmount::start_tool(&post, "cs", crate::canonical, args), stderr)
 }
 
 fn serve_tcp_9p<Q: serve::Query + Clone>(addr: &str, query: Q, stderr: &mut dyn Write) -> i32 {
@@ -349,88 +373,205 @@ fn serve_tcp_9p<Q: serve::Query + Clone>(addr: &str, query: Q, stderr: &mut dyn 
     0
 }
 
-/// `csquery [-f db] addr...`: translate dial strings and print the answers.
-pub fn cmd_csquery(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
-    let a = match Args::parse(args, "f") {
+/// One request on a query file (`/net/cs`, `/net/dns`): write it at
+/// the start, rewind, and read back every answer.
+fn ask(file: &mut std::fs::File, request: &str) -> io::Result<Vec<String>> {
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))?;
+    let n = file.write(request.as_bytes())?;
+    if n != request.len() {
+        return Err(io::Error::other("short write"));
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut answers = Vec::new();
+    let mut buf = vec![0u8; 8192];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(answers);
+        }
+        let text = String::from_utf8_lossy(&buf[..n]);
+        answers.push(text.strip_suffix('\n').unwrap_or(&text).to_string());
+    }
+}
+
+fn open_rdwr(path: &str) -> io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().read(true).write(true).open(path)
+}
+
+/// `csquery [-s] [server [addr ...]]`: csquery.c, a client of the
+/// connection server's file (default `/net/cs`).  Each addr is asked and
+/// its answers printed; with none, lines from standard input after a
+/// `> ` prompt.  `-s` prints nothing: the status alone tells.
+pub fn cmd_csquery(
+    args: &[String],
+    stdin: &mut dyn BufRead,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let a = match Args::parse(args, "") {
         Ok(a) => a,
         Err(e) => {
             let _ = writeln!(stderr, "csquery: {e}");
             return 2;
         }
     };
-    let db = match open_cli(&a, stderr) {
-        Some(db) => db,
-        None => return 1,
-    };
-    let cs = cs::Cs::new(db, hostname());
-    if a.operands.is_empty() {
-        let mut stdin = io::stdin().lock();
-        let mut line = String::new();
-        while stdin.read_line(&mut line).unwrap_or(0) > 0 {
-            let request = line.trim_end().to_string();
-            match cs.translate(&request) {
-                Ok(ts) => for t in ts {
-                    let _ = writeln!(stdout, "{}", t.text());
-                },
-                Err(e) => {
-                    let _ = writeln!(stderr, "csquery: {request}: {e}");
-                }
-            }
-            line.clear();
-        }
-        return 0;
+    if a.flags().any(|flag| flag != 's') {
+        let _ = writeln!(stderr, "usage: ndb/csquery [/net/cs [addr...]]");
+        return 2;
     }
-    let mut status = 0;
-    for request in &a.operands {
-        match cs.translate(request) {
-            Ok(ts) => for t in ts {
-                let _ = writeln!(stdout, "{}", t.text());
-            },
+    let statusonly = a.has('s');
+    let server = a.operand(0).unwrap_or("/net/cs");
+    let query = |request: &str, stdout: &mut dyn Write, stderr: &mut dyn Write| {
+        let mut file = match open_rdwr(server) {
+            Ok(file) => file,
             Err(e) => {
-                let _ = writeln!(stderr, "csquery: {request}: {e}");
-                status = 1;
+                let _ = writeln!(stderr, "csquery: cannot open {server}: {e}");
+                return Err(());
+            }
+        };
+        match ask(&mut file, request) {
+            Ok(answers) => {
+                if !statusonly {
+                    for answer in answers {
+                        let _ = writeln!(stdout, "{answer}");
+                    }
+                }
+                Ok(true)
+            }
+            Err(e) => {
+                if !statusonly {
+                    let _ = writeln!(stderr, "translating {request}: {e}");
+                }
+                Ok(false)
             }
         }
+    };
+    if a.operands.len() > 1 {
+        let mut status = 0;
+        for request in &a.operands[1..] {
+            match query(request, stdout, stderr) {
+                Ok(true) => {}
+                Ok(false) => status = 1,
+                Err(()) => return 1,
+            }
+        }
+        return status;
     }
-    status
+    let mut line = String::new();
+    loop {
+        let _ = write!(stdout, "> ");
+        let _ = stdout.flush();
+        line.clear();
+        if stdin.read_line(&mut line).unwrap_or(0) == 0 {
+            return 0;
+        }
+        if query(line.trim_end_matches('\n'), stdout, stderr).is_err() {
+            return 1;
+        }
+    }
 }
 
-/// `dnsquery [-f db] [-s server] name [type]`: ask the local database,
-/// then the resolver.
-pub fn cmd_dnsquery(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
-    let a = match Args::parse(args, "fs") {
+/// dnsquery.c's request: a bare name asks `ip`, a bare address `ptr`,
+/// and a `ptr` not already under `.arpa` is turned into in-addr.arpa.
+pub fn dnsquery_request(line: &str) -> String {
+    let mut line = line.to_string();
+    if !line.contains(' ') {
+        if line.parse::<crate::addr::Ip>().is_ok() {
+            line.push_str(" ptr");
+        } else {
+            line.push_str(" ip");
+        }
+    }
+    if line.len() > 4 && line.ends_with(" ptr") && !line.to_ascii_lowercase().contains(".arpa") {
+        let host = &line[..line.len() - 4];
+        let reversed: Vec<&str> = host.split('.').rev().collect();
+        line = format!("{}.in-addr.arpa ptr", reversed.join("."));
+    }
+    line
+}
+
+/// `dnsquery [-x] [dns-mount-point]`: dnsquery.c, a client of `/net/dns`.
+/// When the file is not there it mounts `/srv/dns` before `/net` (`-x`:
+/// `/srv/dns_net.alt` on `/net.alt`); a mount point operand turns that
+/// off.  Each line of standard input is asked after a `> ` prompt.
+pub fn cmd_dnsquery(
+    args: &[String],
+    stdin: &mut dyn BufRead,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let a = match Args::parse(args, "") {
         Ok(a) => a,
         Err(e) => {
             let _ = writeln!(stderr, "dnsquery: {e}");
             return 2;
         }
     };
-    let Some(name) = a.operand(0) else {
-        let _ = writeln!(stderr, "usage: dnsquery [-f db] [-s server] name [type]");
+    if a.flags().any(|flag| flag != 'x') || a.operands.len() > 1 {
+        let _ = writeln!(stderr, "usage: dnsquery [-x] [dns-mount-point]");
         return 2;
+    }
+    let (mut mtpt, dns, srv) = if a.has('x') {
+        ("/net.alt", "/net.alt/dns", "/srv/dns_net.alt")
+    } else {
+        ("/net", "/net/dns", "/srv/dns")
     };
-    let qtype = dns::type_number(a.operand(1).unwrap_or("A")).unwrap_or(dns::TYPE_A);
-    let db = match open_cli(&a, stderr) {
-        Some(db) => db,
-        None => return 1,
-    };
-    let servers: Vec<String> = a
-        .value('s')
-        .map(|s| s.split(',').map(str::to_string).collect())
-        .unwrap_or_default();
-    let file = dns::DnsFile::new(db, servers);
-    match file.answer_name(name, qtype) {
-        Ok(records) => {
-            for r in records {
-                let _ = writeln!(stdout, "{}", r.text());
-            }
-            0
+    let domount = a.operands.is_empty();
+    if let Some(operand) = a.operand(0) {
+        mtpt = operand;
+    }
+    let mut file = match open_rdwr(dns) {
+        Ok(file) => file,
+        Err(e) if !domount => {
+            let _ = writeln!(stderr, "dnsquery: can't open {dns}: {e}");
+            return 1;
         }
-        Err(e) => {
-            let _ = writeln!(stderr, "dnsquery: {name}: {e}");
-            1
+        Err(_) => match mount_dns(srv, mtpt).and_then(|()| open_rdwr(dns).map_err(|e| e.to_string())) {
+            Ok(file) => file,
+            Err(e) => {
+                let _ = writeln!(stderr, "dnsquery: {e}");
+                return 1;
+            }
+        },
+    };
+    let mut line = String::new();
+    loop {
+        let _ = write!(stdout, "> ");
+        let _ = stdout.flush();
+        line.clear();
+        if stdin.read_line(&mut line).unwrap_or(0) == 0 {
+            return 0;
+        }
+        let request = line.trim();
+        if request.is_empty() {
+            continue;
+        }
+        match ask(&mut file, &dnsquery_request(request)) {
+            Ok(answers) => {
+                for answer in answers {
+                    let _ = writeln!(stdout, "{answer}");
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(stdout, "!{e}");
+            }
         }
     }
+}
+
+#[cfg(target_os = "r9")]
+fn mount_dns(srv: &str, mtpt: &str) -> Result<(), String> {
+    use std::os::fd::AsFd;
+    use std::os::r9::{MountFlags, mount};
+    let fd = open_rdwr(srv).map_err(|e| format!("can't open {srv}: {e}"))?;
+    mount(fd.as_fd(), None, std::path::Path::new(mtpt), MountFlags::MBEFORE, "")
+        .map_err(|e| format!("can't mount({srv}, {mtpt}): {e}"))
+}
+
+#[cfg(not(target_os = "r9"))]
+fn mount_dns(srv: &str, mtpt: &str) -> Result<(), String> {
+    Err(format!("can't mount({srv}, {mtpt}): mounting is an r9 target's"))
 }
 
 /// `dnsdebug [-f db] [-r] [@server] domain [type]`: the resolver's view,
@@ -513,9 +654,16 @@ pub fn answer_packet(db: &parse::Database, packet: &[u8], upstream: Option<&str>
     dns::Message::response(&query, answers, 0).encode()
 }
 
-/// `dns [-f db] [-s upstream] [-a addr] [-1]`: the UDP resolver service.
+/// `dns [-FnorRst] [-a maxage] [-f dbfile] [-N target] [-T forwip]
+/// [-x netmtpt] [-z program] [-1]`: dns.c's resolver.  `/net/dns` is
+/// served on a pipe posted as `/srv/dns` and mounted `MAFTER` on `/net`
+/// (`-x` another network, `dns<ext>`); a second instance is refused.
+/// `-s` also answers UDP (r9: on 127.0.0.1:53, or the address `-a`
+/// names when it is not a maxage number); `-T` is the upstream
+/// resolver.  `-1` is r9's: answer one UDP packet in the foreground.
 pub fn cmd_dns(args: &[String], stderr: &mut dyn Write) -> i32 {
-    let a = match Args::parse(args, "fsa") {
+    let (child, args) = postmount::split_child(args);
+    let a = match Args::parse(args, "afNTxz") {
         Ok(a) => a,
         Err(e) => {
             let _ = writeln!(stderr, "dns: {e}");
@@ -526,8 +674,38 @@ pub fn cmd_dns(args: &[String], stderr: &mut dyn Write) -> i32 {
         Some(db) => db,
         None => return 1,
     };
-    let addr = a.value('a').unwrap_or("127.0.0.1:53");
-    let upstream = a.value('s');
+    let upstream = a.value('T').map(str::to_string);
+    let udp_addr = a.value('a').filter(|v| !v.chars().all(|c| c.is_ascii_digit()));
+    let serve_udp = a.has('s') || udp_addr.is_some();
+    let udp_addr = udp_addr.unwrap_or("127.0.0.1:53").to_string();
+    if a.has('1') {
+        return udp_serve(&db, &udp_addr, upstream.as_deref(), true, stderr);
+    }
+    if let Some(child) = child {
+        if serve_udp {
+            let db = db.clone();
+            let upstream = upstream.clone();
+            std::thread::spawn(move || {
+                udp_serve(&db, &udp_addr, upstream.as_deref(), false, &mut io::stderr())
+            });
+        }
+        let file = dns::DnsFile::new(db, upstream.into_iter().collect());
+        let served = postmount::serve_child(&child, |conn| serve::serve(conn, file));
+        return finish("dns", served, stderr);
+    }
+    let post = net_post("dns", a.value('x'));
+    finish("dns", postmount::start_tool(&post, "dns", crate::canonical, args), stderr)
+}
+
+/// The UDP resolver service: each query answered from the database, or
+/// forwarded upstream.
+fn udp_serve(
+    db: &parse::Database,
+    addr: &str,
+    upstream: Option<&str>,
+    one: bool,
+    stderr: &mut dyn Write,
+) -> i32 {
     let sock = match UdpSocket::bind(addr) {
         Ok(s) => s,
         Err(e) => {
@@ -535,7 +713,6 @@ pub fn cmd_dns(args: &[String], stderr: &mut dyn Write) -> i32 {
             return 1;
         }
     };
-    let one = a.has('1');
     let mut buf = vec![0u8; 4096];
     loop {
         let (n, from) = match sock.recv_from(&mut buf) {
@@ -545,7 +722,7 @@ pub fn cmd_dns(args: &[String], stderr: &mut dyn Write) -> i32 {
                 return 1;
             }
         };
-        match answer_packet(&db, &buf[..n], upstream) {
+        match answer_packet(db, &buf[..n], upstream) {
             Ok(reply) => {
                 let _ = sock.send_to(&reply, from);
             }
@@ -643,8 +820,8 @@ pub fn run(
         "mkhash" => cmd_mkhash(args, stdout),
         "mkhosts" => cmd_mkhosts(args, stdout, stderr),
         "inform" => cmd_inform(args, stdout, stderr),
-        "csquery" => cmd_csquery(args, stdout, stderr),
-        "dnsquery" => cmd_dnsquery(args, stdout, stderr),
+        "csquery" => cmd_csquery(args, stdin, stdout, stderr),
+        "dnsquery" => cmd_dnsquery(args, stdin, stdout, stderr),
         "dnsdebug" => cmd_dnsdebug(args, stdout, stderr),
         "cs" => cmd_cs(args, stderr),
         "dns" => cmd_dns(args, stderr),
@@ -675,6 +852,67 @@ mod tests {
         assert_eq!(code, 0);
         assert_eq!(out, b"10.0.0.1\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cs_and_dns_post_and_mount_as_the_donor() {
+        let a = postmount::MAFTER;
+        assert_eq!(net_post("cs", None), postmount::Post::new(Some("cs"), Some("/net"), a));
+        assert_eq!(net_post("dns", None), postmount::Post::new(Some("dns"), Some("/net"), a));
+        assert_eq!(
+            net_post("cs", Some("/net.alt")),
+            postmount::Post::new(Some("cs_net.alt"), Some("/net.alt"), a)
+        );
+    }
+
+    #[test]
+    fn cs_dash_n_only_reads_the_database_and_never_serves_stdio() {
+        let dir = std::env::temp_dir().join(format!("nettools-cs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("local");
+        std::fs::write(&f, "ip=10.0.0.1 sys=host\n").unwrap();
+        let db = f.to_string_lossy().to_string();
+        let mut err = Vec::new();
+        assert_eq!(cmd_cs(&["-n".into(), "-f".into(), db.clone()], &mut err), 0);
+        // without -n the host refuses to post and mount rather than read 9P from stdin
+        let mut err = Vec::new();
+        assert_eq!(cmd_cs(&["-f".into(), db], &mut err), 1);
+        assert!(String::from_utf8_lossy(&err).contains("-i"), "{}", String::from_utf8_lossy(&err));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn csquery_writes_the_request_and_reads_the_answers_back() {
+        let dir = std::env::temp_dir().join(format!("nettools-csq-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("cs");
+        std::fs::write(&f, "").unwrap();
+        let server = f.to_string_lossy().to_string();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut input = std::io::Cursor::new(Vec::new());
+        let args = [server.clone(), "tcp!a!b".into()];
+        assert_eq!(cmd_csquery(&args, &mut input, &mut out, &mut err), 0);
+        assert_eq!(String::from_utf8_lossy(&out), "tcp!a!b\n");
+        let mut out = Vec::new();
+        let mut input = std::io::Cursor::new(b"net!x!y\n".to_vec());
+        assert_eq!(cmd_csquery(std::slice::from_ref(&server), &mut input, &mut out, &mut err), 0);
+        assert_eq!(String::from_utf8_lossy(&out), "> net!x!y\n> ");
+        let missing = dir.join("none").to_string_lossy().to_string();
+        let args = [missing, "tcp!a!b".into()];
+        assert_eq!(cmd_csquery(&args, &mut input, &mut Vec::new(), &mut err), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dnsquery_asks_as_the_donor() {
+        assert_eq!(dnsquery_request("example.com"), "example.com ip");
+        assert_eq!(dnsquery_request("example.com mx"), "example.com mx");
+        assert_eq!(dnsquery_request("10.1.2.3"), "3.2.1.10.in-addr.arpa ptr");
+        assert_eq!(dnsquery_request("3.2.1.10.in-addr.arpa ptr"), "3.2.1.10.in-addr.arpa ptr");
+        let mut err = Vec::new();
+        let mut input = std::io::Cursor::new(Vec::new());
+        assert_eq!(cmd_dnsquery(&["-z".into()], &mut input, &mut Vec::new(), &mut err), 2);
     }
 
     #[test]

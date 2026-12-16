@@ -11,6 +11,7 @@ pub mod archfs;
 pub mod cli;
 pub use cli::run;
 pub mod crc;
+pub mod device;
 pub mod ext2;
 pub mod history;
 pub mod lnfs;

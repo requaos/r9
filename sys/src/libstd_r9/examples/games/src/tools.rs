@@ -1,6 +1,6 @@
 //! Command-line front ends for the games and music tools.
 
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 
 use crate::audio::{
     Jukebox, Playlist, decode_to_pcm, duration_ms, frames, parse_wav, wav_to_mp3,
@@ -55,18 +55,8 @@ fn dispatch(
         "mp3dec" => mp3dec_cli(args, stdin, stdout),
         "mp3enc" => mp3enc_cli(args, stdin, stdout),
         "jukebox" => jukebox_cli(args, stdout),
-        "jukefs" => {
-            let playlist = playlist_arg(args)?;
-            let mut fs = Jukefs::new(&playlist);
-            let mut conn = Stdio;
-            serve(&mut conn, &mut fs).map_err(|err| err.to_string())
-        }
-        "playlistfs" => {
-            let playlist = playlist_arg(args)?;
-            let mut fs = Playlistfs::new(playlist);
-            let mut conn = Stdio;
-            serve(&mut conn, &mut fs).map_err(|err| err.to_string())
-        }
+        "jukefs" => music_server(tool, args, |playlist| Jukefs::new(&playlist)),
+        "playlistfs" => music_server(tool, args, Playlistfs::new),
         other => {
             let _ = writeln!(stderr, "unknown tool {other}");
             Err("unknown tool".into())
@@ -74,22 +64,68 @@ fn dispatch(
     }
 }
 
-struct Stdio;
-
-impl Read for Stdio {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        io::stdin().lock().read(buf)
-    }
+/// playlistfs and jukefs (games/music): `[-m mntpt] [-s name] [-d n]
+/// [file]`, served on a pipe mounted `MBEFORE` on `/mnt` and posted as
+/// `/srv/playlist.<name>` or `/srv/jukefs.<name>` with `-s`.  The file is
+/// r9's playlist (jukefs: Harvey's map operand).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct MusicOptions {
+    pub mntpt: Option<String>,
+    pub srvname: Option<String>,
+    pub file: Option<String>,
 }
 
-impl Write for Stdio {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        io::stdout().lock().write(buf)
+pub fn music_options(args: &[String]) -> Result<MusicOptions, String> {
+    let mut options = MusicOptions::default();
+    let mut at = 0;
+    while at < args.len() {
+        let arg = &args[at];
+        match arg.as_str() {
+            "-m" | "-s" | "-d" => {
+                at += 1;
+                let value = args.get(at).ok_or_else(|| format!("{arg} needs a value"))?.clone();
+                match arg.as_str() {
+                    "-m" => options.mntpt = Some(value),
+                    "-s" => options.srvname = Some(value),
+                    _ => {}
+                }
+            }
+            "-a" | "-l" | "-f" => {}
+            flag if flag.starts_with('-') => return Err(format!("unknown option {flag}")),
+            file if options.file.is_none() => options.file = Some(file.to_string()),
+            _ => return Err("usage: [-m mntpt] [-s srvname] [-d debug] [file]".into()),
+        }
+        at += 1;
     }
+    Ok(options)
+}
 
-    fn flush(&mut self) -> io::Result<()> {
-        io::stdout().lock().flush()
+pub fn music_post(tool: &str, options: &MusicOptions) -> r9_9p::postmount::Post {
+    let prefix = if tool == "jukefs" { "jukefs" } else { "playlist" };
+    let srvname = options.srvname.as_ref().map(|name| format!("{prefix}.{name}"));
+    let mtpt = options.mntpt.as_deref().unwrap_or("/mnt");
+    r9_9p::postmount::Post::new(srvname.as_deref(), Some(mtpt), r9_9p::postmount::MBEFORE)
+}
+
+fn music_server<H: r9_9p::Handler<Aux = Vec<usize>>>(
+    tool: &str,
+    args: &[String],
+    build: impl FnOnce(Playlist) -> H,
+) -> Result<(), String> {
+    use r9_9p::postmount;
+    let (child, args) = postmount::split_child(args);
+    let options = music_options(args)?;
+    let playlist = match &options.file {
+        Some(path) => Playlist::parse(&std::fs::read_to_string(path).map_err(|e| e.to_string())?),
+        None => Playlist::default(),
+    };
+    let mut fs = build(playlist);
+    if let Some(child) = child {
+        return postmount::serve_child(&child, |conn| serve(conn, &mut fs));
     }
+    let canonical: fn(&str) -> Option<&str> =
+        |name| crate::TOOLS.iter().copied().find(|tool| *tool == name);
+    postmount::start_tool(&music_post(tool, &options), tool, canonical, args)
 }
 
 fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -573,4 +609,33 @@ fn jukebox_cli(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
         let _ = writeln!(stdout, "now {}", track.title);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use r9_9p::postmount::{MBEFORE, Post};
+
+    fn args(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|p| p.to_string()).collect()
+    }
+
+    #[test]
+    fn the_music_servers_mount_before_mnt_and_post_as_the_donor() {
+        let o = music_options(&args(&[])).unwrap();
+        assert_eq!(music_post("playlistfs", &o), Post::new(None, Some("/mnt"), MBEFORE));
+        let o = music_options(&args(&["-s", "t", "-d", "1"])).unwrap();
+        assert_eq!(music_post("playlistfs", &o), Post::new(Some("playlist.t"), Some("/mnt"), MBEFORE));
+        let o = music_options(&args(&["-s", "u", "-m", "/n/m", "map"])).unwrap();
+        assert_eq!(o.file.as_deref(), Some("map"));
+        assert_eq!(music_post("jukefs", &o), Post::new(Some("jukefs.u"), Some("/n/m"), MBEFORE));
+        assert!(music_options(&args(&["-z"])).is_err());
+        assert!(music_options(&args(&["a", "b"])).is_err());
+    }
+
+    #[test]
+    fn the_music_servers_never_read_9p_from_stdin_on_the_host() {
+        let err = music_server("playlistfs", &[], Playlistfs::new).unwrap_err();
+        assert!(err.contains("-i") || err.contains("r9"), "{err}");
+    }
 }
