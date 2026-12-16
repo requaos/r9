@@ -65,11 +65,44 @@ source = "workspace"
 from = "xtask/fixtures/desktop/evidence/config/volatile.nix"
 mode = "0644"
 
+# Pre-staged desktop.cfg cases, encoded on the host by cfgenc with the real v1
+# codec; r9ev copies each into a generation with one `cat` and flips `current`.
+
 [[file]]
-path = "/lib/r9ev/cfg/example-dark.cfg"
+path = "/lib/r9ev/cfg/classic.cfg"
 source = "workspace"
-from = "xtask/fixtures/desktop/evidence/cfg/example-dark.cfg"
-mode = "0644"
+from = "xtask/fixtures/desktop/evidence/cfg/classic.cfg"
+mode = "0444"
+
+[[file]]
+path = "/lib/r9ev/cfg/example.cfg"
+source = "workspace"
+from = "xtask/fixtures/desktop/evidence/cfg/example.cfg"
+mode = "0444"
+
+[[file]]
+path = "/lib/r9ev/cfg/missing-wall.cfg"
+source = "workspace"
+from = "xtask/fixtures/desktop/evidence/cfg/missing-wall.cfg"
+mode = "0444"
+
+[[file]]
+path = "/lib/r9ev/cfg/plan9font.cfg"
+source = "workspace"
+from = "xtask/fixtures/desktop/evidence/cfg/plan9font.cfg"
+mode = "0444"
+
+[[file]]
+path = "/lib/r9ev/cfg/missing-font.cfg"
+source = "workspace"
+from = "xtask/fixtures/desktop/evidence/cfg/missing-font.cfg"
+mode = "0444"
+
+[[file]]
+path = "/lib/r9ev/cfg/corrupt.cfg"
+source = "workspace"
+from = "xtask/fixtures/desktop/evidence/cfg/corrupt.cfg"
+mode = "0444"
 
 # Original generated test wallpapers (gen.py); immutable so rollback is reproducible.
 [[file]]
