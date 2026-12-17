@@ -2682,8 +2682,11 @@ impl Proc {
 
     /// The op-ref's return half.
     pub fn fd_op_done(&mut self, fd: u64, c: Chan) {
-        let node = LockNode::new();
-        self.fd_group.lock(&node).op_done(fd, c)
+        let c = {
+            let node = LockNode::new();
+            self.fd_group.lock(&node).op_finish(fd, c)
+        };
+        c.release_op_open();
     }
 
     /// The chan's walked path at fd (sys_fd2path's source).
