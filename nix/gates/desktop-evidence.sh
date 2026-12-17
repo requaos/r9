@@ -1288,7 +1288,8 @@ ds_val() { sed -n "s/^$1=//p" "$RUN/drawstress-stats.txt" | head -1; }
 drawstress_case() {
 	local secs=${R9_EVIDENCE_DRAWSTRESS_SECS:-60} slack=${R9_EVIDENCE_DRAWSTRESS_SLACK:-300}
 	local rate=${R9_EVIDENCE_DRAWSTRESS_MIN_RATE:-2} prints=${R9_EVIDENCE_DRAWSTRESS_MIN_PRINTS:-10}
-	local tag f s v n w lim shape
+	local tag f s v n w lim shape cap=$((secs + slack - 60))
+	[ "$cap" -ge "$secs" ] || cap=$secs
 	meta evidence_case "drawstress (DRAW sleeping-lock stress; r9-rebuild and rio-side cases skipped)"
 	shape=$(sed -n 's/^== shape: *//p' "$RUN/boot.log" | head -1)
 	ds_check smp4_hvf "$(echo "$shape" | grep -q 'accel=hvf' && echo "$shape" | grep -q 'smp=4$' && echo 1)" "shape: ${shape:-unknown}"
@@ -1297,12 +1298,12 @@ drawstress_case() {
 	# ev, with a shot mid-load and a timeout past the clients' last writes.
 	SEQ=$((SEQ + 1))
 	tag=$(printf 'e%03d' "$SEQ")
-	send_line "r9ev $tag drawstress $secs" || true
+	send_line "r9ev $tag drawstress $secs $cap" || true
 	if ! wait_serial "R9EV-BEGIN $tag " 20; then
 		echo "$tag drawstress $secs status=NO-BEGIN-RETRIED" >>"$RUN/commands.txt"
 		SEQ=$((SEQ + 1))
 		tag=$(printf 'e%03d' "$SEQ")
-		send_line "r9ev $tag drawstress $secs" || true
+		send_line "r9ev $tag drawstress $secs $cap" || true
 	fi
 	f="$RUN/guest/$tag-drawstress.txt"
 	meta drawstress_started_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -1334,6 +1335,9 @@ drawstress_case() {
 		"$(grep -a '^drawstress-exit \(off\|win\)' "$f" | tr '\n' ' ')"
 	ds_check fork_exit "$(grep -q '^drawstress-exit fork status=$' "$f" && grep -q '^drawstress: fork done .* failed=0 ' "$f" && echo 1)" \
 		"$(grep -a '^drawstress: fork done' "$f" || echo 'no fork summary')"
+	# The fork job runs until both clients are done, so the load window has no unwatched tail.
+	ds_check fork_covers_load "$(grep -q '^drawstress: fork done .* until=met' "$f" && echo 1)" \
+		"fork job $(sed -n 's/^drawstress: fork done .* until=\([a-z-]*\).*/\1/p' "$f" | head -1) (cap $cap s); clients' first writes at $(ds_val draw_first_ms) ms into the load"
 	n=$(ds_val forks_in_load)
 	ds_check prints_during_load "$([ "${n:-0}" -ge "$prints" ] 2>/dev/null && echo 1)" \
 		"${n:-0} R9DS-FORK line(s) in serial.log inside the load window (want >= $prints)"

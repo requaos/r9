@@ -410,28 +410,33 @@ DS_FORK_RE = re.compile(r"R9DS-FORK n=(\d+) t=(\d+)")
 
 def drawstress_stats(text):
     """key=value lines from a drawstress frame: the load window (first `d` write's
-    start to the last one's end), the forks printed inside it, and their longest gap."""
+    start to the last one's end), each client's first write into it, the forks printed
+    inside it, their longest gap and where in the window that gap starts."""
     writes = {}
+    first = {}
     longest = 0
     spans = []
     for m in DS_DRAW_RE.finditer(text):
         writes[m[1]] = writes.get(m[1], 0) + 1
         start, end = int(m[3]), int(m[4])
+        first[m[1]] = min(first.get(m[1], start), start)
         spans.append((start, end))
         longest = max(longest, end - start)
     forks = sorted({int(m[1]): int(m[2]) for m in DS_FORK_RE.finditer(text)}.values())
     out = {"draw_writes": " ".join(f"{k}:{v}" for k, v in sorted(writes.items())) or "none",
            "max_write_ms": longest, "forks_total": len(forks)}
     if not spans:
-        out.update(load_ms=0, forks_in_load=0, per_sec_in_load="0.0", max_gap_ms=0)
+        out.update(draw_first_ms="none", load_ms=0, forks_in_load=0, per_sec_in_load="0.0",
+                   max_gap_ms=0, max_gap_at_ms=0)
         return out
     w0, w1 = min(s for s, _ in spans), max(e for _, e in spans)
     inside = [t for t in forks if w0 <= t <= w1]
     marks = [w0] + inside + [w1]
     load = max(w1 - w0, 1)
-    out.update(load_ms=w1 - w0, forks_in_load=len(inside),
-               per_sec_in_load=f"{len(inside) * 1000 / load:.1f}",
-               max_gap_ms=max(b - a for a, b in zip(marks, marks[1:])))
+    gap, at = max((b - a, a - w0) for a, b in zip(marks, marks[1:]))
+    out.update(draw_first_ms=" ".join(f"{k}:{v - w0}" for k, v in sorted(first.items())),
+               load_ms=w1 - w0, forks_in_load=len(inside),
+               per_sec_in_load=f"{len(inside) * 1000 / load:.1f}", max_gap_ms=gap, max_gap_at_ms=at)
     return out
 
 
@@ -444,8 +449,9 @@ def selftest():
              "R9DS-DRAW win write=1 start=5000 end=9000 ms=4000\n"
              "R9DS-FORK n=4 t=4200\nR9DS-FORK n=5 t=9500\n")
     got = drawstress_stats(frame)
-    want = {"draw_writes": "off:1 win:1", "max_write_ms": 4000, "forks_total": 5, "load_ms": 8000,
-            "forks_in_load": 4, "per_sec_in_load": "0.5", "max_gap_ms": 4800}
+    want = {"draw_writes": "off:1 win:1", "max_write_ms": 4000, "forks_total": 5,
+            "draw_first_ms": "off:0 win:4000", "load_ms": 8000, "forks_in_load": 4,
+            "per_sec_in_load": "0.5", "max_gap_ms": 4800, "max_gap_at_ms": 3200}
     if got != want:
         raise SystemExit(f"selftest: drawstress_stats = {got!r}, want {want!r}")
     if drawstress_stats("nothing\n")["draw_writes"] != "none":
