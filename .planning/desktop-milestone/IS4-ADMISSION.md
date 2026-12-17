@@ -130,6 +130,14 @@ daemon event delivery and shell teardown, full-width FIDs, capuse,
 sealed pumps and shell/export dispatch. No SID issuance, resume, migration,
 foreign provider, role/scope decision or kernel cutover is implied here.
 
+## Live receipt integration
+
+`95900b43` adds the [opt-in live owner](../../sys/src/libstd_r9/examples/cpusrv/src/admission/live.rs) to the service library. `Live::start` takes an independent `Watch` and pinned witness key, a separately trusted root history, bounded policy, exact directory pair and complete CRL. `FileWatch` reopens a configured local authority endpoint, requests the exact 407 bytes, checks EOF and obtains current Unix seconds. A caller must supply a protected live endpoint: an old signed receipt and an equally old cache are not evidence of currency after a cold start.
+
+The in-process `respond` path verifies the server profile and Noise peer and checks the effective group frame. Register after successful delivery, supplying a teardown callback that owns the connection and worker lifetime. Dispatch requires the exact user and service. The daemon must serialize these calls and invoke `tick(None)` while idle and `tick(Some(crl))` on a new receipt. A missing, invalid, stale or regressing view drains active and detached entries. A newly observed receipt advances a remembered minimum even if the CRL has not arrived. A new signed list for the same pair can be applied live; changed policy or pin history requires replacement. The local node credential and all changed login bindings are checked again.
+
+See [IS-4 guest exercise](IS4-GUEST.md) for the QEMU procedure. This explicitly selected service path does not change the default public listener or implement the K-L2 principal ABI.
+
 ## Offline evidence
 
 [Synthetic tests](../../sys/src/libstd_r9/examples/cpusrv/src/e2e/admission.rs)

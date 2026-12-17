@@ -1,0 +1,24 @@
+# IS-4 — protected publication and guest revocation
+
+## How to run
+
+From the repository dev shell, with one QEMU gate at a time:
+
+```sh
+R9_ACCEL=tcg bash gates/mesh/is4-live-a64.sh
+```
+
+On Apple Silicon, `R9_ACCEL=hvf` is also supported. The script builds the normal ARM64 bootfs, copies it into a fresh run directory and bakes a separate test-only image. `R9_KERNEL_PKG` and `R9_BOOTFS_STAGE` may select the kernel package and already assembled staging tree from an earlier gate. The default run root is `target/gates/is4-live/`. Inspect both guest logs and retain the matching revision and kernel package. The isolated [is4live program](../../sys/src/libstd_r9/examples/is4live/src/main.rs) uses synthetic local Noise peers and is not a general-purpose server.
+
+## What runs where
+
+1. On the host, [provisioning](../../sys/src/libstd_r9/examples/is4live/src/provision.rs) signs the user, service node, user directory, policy and CRLs. It creates a publication cache and a separately locked [witness](IS4-PUBLICATION.md#independent-witness-and-protected-directories), signs the original checkpoint, revokes the exact wide leaf, advances the witness and reopens both stores. The domain and independent signing seeds stay on the host. The guest image includes public data and the initial receipt; the current receipt stays outside the image.
+2. On the first guest boot, the [driver](../../gates/mesh/is4-live.expect) starts ramfs and the service exercise. The actual `cpusrv::admission::Live` library verifies signed publication state and performs two v2 Noise exchanges with fresh randomness for UID `9007199254740993`. CPU uses GID 64 and import uses GID `4294967297`. Both dispatch once. CPU stays active and import detaches.
+3. Only after admission does the driver deliver the 407-byte signed update from the host in 13 prompt-paced chunks. The guest checks the signature and sequence, updates its test witness endpoint and invokes the live CRL event. Both registrations must disappear, each reader must reach EOF and further effects must be denied. A new handshake using the old client profile must fail admission.
+4. A different guest PID reopens the witness endpoint and refuses the old cache. A new QEMU boot starts with empty ramfs; the host supplies the latest receipt again. Both restart legs must load the new publication, refuse both revoked logins and exit cleanly. Process restart exercises the guest endpoint; cold restart exercises recovery from the external witness rather than persistence of ramfs.
+
+## Evidence and boundaries
+
+The ARM64 TCG two-boot gate at `95900b43` passed using the isolated bootfs (`target/gates/is4-live/run.7VayVt/`). Guest PID 10 admitted both services and reported `revoked active=1 detached=1 EOF=2 denied=2`. PID 11 and a second boot rejected the stale cache and the revoked identity. The host checked the associated signatures, separate state and restart floors. The expiry route CLI and signed acknowledgement path are exercised separately by the host `enrollsrv` suite.
+
+This is service-library integration on the real r9 kernel and userspace. The guest uses a controlled test channel for publication, not production key custody, cross-machine witness transport, the default `cpusrv serve` listener or native guest-disk rollback protection. The test issuer, credentials and Noise fixture are isolated from ordinary images. It does not establish desktop login, shell namespace transition, full-width kernel FID ownership, SID migration or interoperability for every external client. IS-5 remains gated by the [identity exit criteria](IDENTITY-SCALING.md#exit-criteria--all-required-before-k-l2-finalization).
