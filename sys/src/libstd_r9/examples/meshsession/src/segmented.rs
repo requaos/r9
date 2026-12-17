@@ -5,6 +5,8 @@ use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use crypto::identity::{Domain, ParsedCredential, Subject};
+use crypto::mac::Blake3;
 use r9_9p::{IO_HDR_SZ, client::Client};
 use r9_identity_transport::MAX_RPC;
 pub use r9_identity_transport::{Body, Kind, Rpc, ServerDone, server_done};
@@ -13,6 +15,54 @@ mod auth;
 mod raw;
 #[cfg(all(test, unix))]
 mod tests;
+
+/// Consistency-checked Factotum output, still requiring current authorization.
+/// Only accept a trusted responder RPC's own result, never bytes from the peer.
+pub struct UserResult<'a> {
+    pub credential: ParsedCredential,
+    pub epoch: u16,
+    pub serving: Domain,
+    pub effective_frame: &'a [u8],
+    pub session_secret: &'a [u8; 32],
+    pub cap_token: &'a [u8; 32],
+}
+
+/// Factotum proves possession of the static key and binds the token to the full
+/// chain. Check its peer node and grant here; compare the frame byte-for-byte
+/// with the serving policy's canonical result before accepting the secret.
+pub fn user_result(done: &Body) -> Result<UserResult<'_>, &'static str> {
+    done.expect(Kind::ServerDone)?;
+    let ServerDone { shared, grant, credential } = server_done(done)?;
+    let credential = ParsedCredential::from_bytes(credential).map_err(|_| "invalid credential")?;
+    let leaf = credential.leaf().fields;
+    let Subject::User(uid) = leaf.subject else {
+        return Err("user credential required");
+    };
+    let serving = Domain(grant[64..80].try_into().unwrap());
+    let effective_frame = &grant[144..];
+    let mut hash = Blake3::new();
+    hash.update(b"r9 mesh groups\0");
+    hash.update(&serving.0);
+    hash.update(effective_frame);
+    if shared[64..80] != leaf.node_id().0
+        || grant[12] != 3
+        || grant[16..32] != leaf.reference.domain.0
+        || grant[32..48] != *leaf.reference.issuer_id.as_bytes()
+        || grant[48..56] != leaf.reference.serial.get().to_le_bytes()
+        || grant[56..64] != uid.get().to_le_bytes()
+        || grant[80..112] != hash.finalize()
+    {
+        return Err("inconsistent responder identity");
+    }
+    Ok(UserResult {
+        credential,
+        epoch: u16::from_le_bytes(grant[14..16].try_into().unwrap()),
+        serving,
+        effective_frame,
+        session_secret: shared[..32].try_into().unwrap(),
+        cap_token: shared[32..64].try_into().unwrap(),
+    })
+}
 
 /// Absolute deadline, including time inside protocol callbacks. Check between
 /// short reads/writes as well as after the last I/O before returning a result.

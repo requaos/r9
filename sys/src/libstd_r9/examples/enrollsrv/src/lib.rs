@@ -8,6 +8,8 @@
 
 pub mod cert_signer;
 pub mod crl;
+#[cfg(feature = "issue-v2")]
+pub mod issue_v2;
 pub mod namespace;
 pub mod pop_tracker;
 pub mod service;
