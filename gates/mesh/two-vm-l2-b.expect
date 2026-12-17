@@ -24,12 +24,12 @@ while {![file exists $env(R9_READY)]} {
 }
 
 if {$venue eq "stream" || $venue eq "vde"} {
-    eval spawn $env(R9_QEMU) {*}[qemu_args $tag $client_mac off $append_b]
+    spawn $env(R9_QEMU) {*}[qemu_args $tag $client_mac off $append_b]
 } else {
     set args [list /bin/sh -c {for fd in $(seq 3 255); do eval "exec $fd>&-" 2>/dev/null; done; exec "$@"} -- \
         $env(R9_SOCKET_VMNET_CLIENT) $env(R9_SOCKET_VMNET) $env(R9_QEMU) \
         {*}[qemu_args $tag $client_mac off $append_b]]
-    eval spawn $args
+    spawn {*}$args
 }
 set spawn_pid [exp_pid]
 match_max 524288
