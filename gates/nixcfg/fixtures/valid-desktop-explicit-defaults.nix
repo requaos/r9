@@ -62,7 +62,7 @@
     };
     input = {
       mouse = { bindings = [ ]; chordWindowMs = 55; chordSlopPx = 4; };
-      scroll = { linesPerStep = 1; invert = false; followsPointer = true; };
+      scroll = { linesPerStep = 1; invert = false; followsPointer = true; wheel.enable = true; };
     };
   };
 

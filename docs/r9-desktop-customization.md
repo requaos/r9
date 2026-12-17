@@ -144,6 +144,7 @@ Paths are relative to `services.desktop`. Integer ranges are inclusive. A path w
 | `input.mouse.chordSlopPx` | int | `4` | 0…32 px | `CHORD_TIMING` |
 | `input.scroll.linesPerStep` | int or str | `1` | any positive integer, or `"page"` | `SCROLL` |
 | `input.scroll.invert` / `followsPointer` | bool | `false` / `true` | | — |
+| `input.scroll.wheel.enable` | bool | `true` | `false` drops all wheel input | — |
 
 Codes are shown without the `E_DESKTOP_` prefix.
 
@@ -215,6 +216,7 @@ In a plain `rc` window: B1 selects text, B1+B2 cuts the editable selection (hist
 | `linesPerStep = "page"` | Moves `max(1, visible rows − 1)` rows per detent. |
 | `invert` | Reverses the direction once, for shells and GUI clients alike. |
 | `followsPointer = true` | The wheel goes to the hovered window, or to the focused window if none is hovered. With `false` it always goes to the focused window. A window that holds a pointer gesture keeps the wheel until release. Open menus consume the wheel. Scrolling never raises or focuses a window. |
+| `wheel.enable = false` | `rio` discards every wheel detent, from the extended and the legacy mouse device alike, before any of the rules above: no shell window scrolls and no GUI client sees a pulse. Buttons are unaffected. It applies on switch or rollback without restarting the session. In `desktop.cfg` the key appears only when `false` (`input.scroll.wheel.enable=false`). |
 
 GUI clients receive exactly one pulse (mask 8 or 16) per detent, followed by their held mask. They read the step from the per-window file `/dev/scroll` (`N\n` or `page\n`). The `r9-draw` helper and the GPUI adapter apply it. Outside `rio`, standalone GPUI keeps its three-line default. The wheel needs B1 (§9).
 

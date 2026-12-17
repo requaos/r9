@@ -48,6 +48,7 @@ pub struct RawDesktopSettings {
     pub scroll_lines_per_step: RawScrollStep,
     pub scroll_invert: bool,
     pub scroll_follows_pointer: bool,
+    pub scroll_wheel_enable: bool,
 }
 
 impl Default for RawDesktopSettings {
@@ -83,6 +84,7 @@ impl Default for RawDesktopSettings {
             scroll_lines_per_step: RawScrollStep::Int(1),
             scroll_invert: false,
             scroll_follows_pointer: true,
+            scroll_wheel_enable: true,
         }
     }
 }
@@ -248,6 +250,8 @@ pub struct Scroll {
     pub lines_per_step: ScrollStep,
     pub invert: bool,
     pub follows_pointer: bool,
+    /// False: rio drops every wheel detent before routing.
+    pub wheel_enable: bool,
 }
 
 /// Validated customization.  `Default` equals `validate(&Raw::default())`.
@@ -307,6 +311,7 @@ impl DesktopSettings {
             },
             scroll_invert: self.scroll.invert,
             scroll_follows_pointer: self.scroll.follows_pointer,
+            scroll_wheel_enable: self.scroll.wheel_enable,
         }
     }
 }
@@ -518,6 +523,7 @@ pub fn validate(raw: &RawDesktopSettings) -> Result<DesktopSettings, DesktopErro
             lines_per_step,
             invert: raw.scroll_invert,
             follows_pointer: raw.scroll_follows_pointer,
+            wheel_enable: raw.scroll_wheel_enable,
         },
     })
 }

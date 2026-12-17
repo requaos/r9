@@ -80,8 +80,8 @@ impl fmt::Display for CodecError {
 impl std::error::Error for CodecError {}
 
 /// Dotted wire keys of the fixed scalar leaves, bytewise sorted, and whether
-/// each is nullable (omitted when null).
-const FIXED_KEYS: [(&str, bool); 28] = [
+/// each may be omitted (null, or the 2026-12-17 optional key at its default).
+const FIXED_KEYS: [(&str, bool); 29] = [
     ("background.color", true),
     ("background.fit", false),
     ("background.image", true),
@@ -99,6 +99,7 @@ const FIXED_KEYS: [(&str, bool); 28] = [
     ("input.scroll.followsPointer", false),
     ("input.scroll.invert", false),
     ("input.scroll.linesPerStep", false),
+    ("input.scroll.wheel.enable", true),
     ("shell.font.antialias", false),
     ("shell.font.family", false),
     ("shell.font.lineSpacing", false),
@@ -231,6 +232,9 @@ fn scalars(r: &RawDesktopSettings) -> Vec<(&'static str, Wire)> {
     opt("background.color", &r.background_color);
     opt("background.image", &r.background_image);
     opt("shell.font.path", &r.font_path);
+    if !r.scroll_wheel_enable {
+        out.push(("input.scroll.wheel.enable", Bool(false)));
+    }
     out.extend([
         ("background.fit", Str(r.background_fit.clone())),
         ("effects.dropShadow.color", Str(r.shadow_color.clone())),
@@ -356,6 +360,7 @@ fn apply(
                 None => RawScrollStep::Str(string()?),
             }
         }
+        "input.scroll.wheel.enable" => r.scroll_wheel_enable = boolean()?,
         "shell.font.antialias" => r.font_antialias = boolean()?,
         "shell.font.family" => r.font_family = string()?,
         "shell.font.lineSpacing" => r.font_line_spacing = int()?,
@@ -400,7 +405,7 @@ pub fn decode(bytes: &[u8]) -> Result<DesktopFile, CodecError> {
     let mut vdbar = None;
     let mut workspaces = None;
     let mut autolaunch = Vec::new();
-    // Nullable leaves and the binding list start empty; required scalars are checked below.
+    // Omittable leaves start at their defaults (null, wheel on), bindings empty; required scalars are checked below.
     let mut raw = RawDesktopSettings::default();
     let mut seen = std::collections::BTreeSet::new();
 
@@ -445,7 +450,7 @@ pub fn decode(bytes: &[u8]) -> Result<DesktopFile, CodecError> {
     let vdbar = vdbar.ok_or(CodecError::MissingKey("vdbar"))?;
     let workspaces = workspaces.ok_or(CodecError::MissingKey("workspaces"))?;
     if let Some((key, _)) =
-        FIXED_KEYS.iter().find(|(k, nullable)| !nullable && !legacy && !seen.contains(k))
+        FIXED_KEYS.iter().find(|(k, omittable)| !omittable && !legacy && !seen.contains(k))
     {
         return Err(CodecError::MissingKey(key));
     }

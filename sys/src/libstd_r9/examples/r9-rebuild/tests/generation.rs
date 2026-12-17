@@ -346,6 +346,34 @@ fn staged_desktop_cfg_is_the_encoded_v1_file() {
 }
 
 #[test]
+fn wheel_off_from_configuration_nix_reaches_desktop_cfg() {
+    let staged = |extra: &str| {
+        let mut loader = MemoryLoader::new();
+        loader.insert(
+            "/cfg/r9/configuration.nix",
+            configuration(false).replace(
+                "services.cpu.enable = true;",
+                &format!("services.cpu.enable = true; services.desktop.enable = true; {extra}"),
+            ),
+        );
+        let evaluated = evaluate_node_config(&loader, "/cfg/r9/configuration.nix", "x86_64")
+            .expect("valid config");
+        compile_units(1, &evaluated).unwrap().service_files["desktop.cfg"].clone()
+    };
+    let on = staged("");
+    let off = staged("services.desktop.input.scroll.wheel.enable = false;");
+    assert!(!on.contains("wheel"), "{on}");
+    assert_eq!(
+        off,
+        on.replace(
+            "input.scroll.linesPerStep=1\n",
+            "input.scroll.linesPerStep=1\ninput.scroll.wheel.enable=false\n"
+        )
+    );
+    assert!(!decode(off.as_bytes()).unwrap().settings.scroll.wheel_enable);
+}
+
+#[test]
 fn oversized_desktop_cfg_is_a_generation_error() {
     let mut evaluated = desktop_evaluation();
     evaluated.spec.services.desktop.auto_launch = vec!["a".repeat(1024); 64];

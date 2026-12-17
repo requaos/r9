@@ -768,6 +768,7 @@ in
             };
             invert = boolOption false;
             followsPointer = boolOption true;
+            wheel.enable = boolOption true;
           };
         };
       };

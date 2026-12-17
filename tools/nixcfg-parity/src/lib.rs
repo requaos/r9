@@ -37,6 +37,7 @@ pub const POSITIVE_FIXTURES: &[&str] = &[
     "valid-desktop-bindings-aliases.nix",
     "valid-desktop-bindings-112.nix",
     "valid-desktop-merge.nix",
+    "valid-desktop-wheel-off.nix",
 ];
 
 pub const NEGATIVE_FIXTURES: &[(&str, &str)] = &[
@@ -133,6 +134,7 @@ pub const ISOLATED_FIXTURES: &[&str] = &[
     "isolated/type-color-int.nix",
     "isolated/type-bindings-string.nix",
     "isolated/type-scroll-bool.nix",
+    "isolated/type-wheel-enable-string.nix",
     "isolated/type-shadow-enable-string.nix",
     "isolated/type-image-path-literal.nix",
     "isolated/unknown-background-key.nix",
@@ -142,6 +144,7 @@ pub const ISOLATED_FIXTURES: &[&str] = &[
     "isolated/unknown-font-key.nix",
     "isolated/unknown-input-key.nix",
     "isolated/unknown-scroll-key.nix",
+    "isolated/unknown-wheel-key.nix",
     "isolated/unknown-desktop-key.nix",
     "isolated/unknown-shadow-key-false-mkif.nix",
     "isolated/unknown-theme-key-false-mkif.nix",

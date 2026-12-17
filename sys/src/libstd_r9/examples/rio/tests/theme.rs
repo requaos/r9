@@ -35,6 +35,7 @@ fn resolved(palette: Palette, border_width: u32) -> ResolvedDesktop {
             lines_per_step: ScrollStep::Lines(3),
             invert: false,
             follows_pointer: false,
+            wheel_enable: true,
         },
     }
 }

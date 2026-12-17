@@ -231,10 +231,13 @@ const DESKTOP_MOUSE: OptionNode = group(&[
     ("chordSlopPx", int(4)),
 ]);
 
+const DESKTOP_SCROLL_WHEEL: OptionNode = group(&[("enable", bool_leaf(true))]);
+
 const DESKTOP_SCROLL: OptionNode = group(&[
     ("linesPerStep", leaf(LeafType::IntOrStr, DefaultRule::Int(1))),
     ("invert", bool_leaf(false)),
     ("followsPointer", bool_leaf(true)),
+    ("wheel", DESKTOP_SCROLL_WHEEL),
 ]);
 
 const DESKTOP_INPUT: OptionNode = group(&[("mouse", DESKTOP_MOUSE), ("scroll", DESKTOP_SCROLL)]);
@@ -1494,6 +1497,7 @@ pub fn desktop_customization_leaves(raw: &RawDesktopSettings) -> Vec<(String, Ni
         ),
         ("input.scroll.invert".to_owned(), NixValue::Bool(raw.scroll_invert)),
         ("input.scroll.followsPointer".to_owned(), NixValue::Bool(raw.scroll_follows_pointer)),
+        ("input.scroll.wheel.enable".to_owned(), NixValue::Bool(raw.scroll_wheel_enable)),
     ]);
     leaves
 }
@@ -1691,6 +1695,7 @@ pub fn project_desktop_settings(
         scroll_invert: d.boolean("input.scroll.invert", def.scroll_invert)?,
         scroll_follows_pointer: d
             .boolean("input.scroll.followsPointer", def.scroll_follows_pointer)?,
+        scroll_wheel_enable: d.boolean("input.scroll.wheel.enable", def.scroll_wheel_enable)?,
     })
 }
 

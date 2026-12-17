@@ -176,7 +176,7 @@ fn default_desktop_canonical_json_golden() {
             r##"{{"autoLaunch":["acme"],"background":{{"color":null,"fit":"cover","image":null}},"##,
             r##""effects":{{"dropShadow":{{"color":"#000000","enable":false,"offsetX":4,"offsetY":6,"opacity":35,"radius":8,"spread":0}},"windowOpacity":{{"focused":100,"unfocused":100}}}},"##,
             r##""enable":false,"exportRemoteRio":false,"##,
-            r##""input":{{"mouse":{{"bindings":[],"chordSlopPx":4,"chordWindowMs":55}},"scroll":{{"followsPointer":true,"invert":false,"linesPerStep":1}}}},"##,
+            r##""input":{{"mouse":{{"bindings":[],"chordSlopPx":4,"chordWindowMs":55}},"scroll":{{"followsPointer":true,"invert":false,"linesPerStep":1,"wheel":{{"enable":true}}}}}},"##,
             r##""localWorkspaces":4,"##,
             r##""shell":{{"font":{{"antialias":false,"family":"mono","lineSpacing":2,"padding":6,"path":null,"scale":2,"size":0,"source":"builtin","weight":"normal"}}}},"##,
             r##""theme":{{"borderWidth":4,"colors":{},"preset":"plan9-classic"}},"vdbarEnable":true}}"##
@@ -193,7 +193,7 @@ fn design_example_canonical_json_golden() {
             r##"{{"autoLaunch":["acme"],"background":{{"color":"#18252D","fit":"fill","image":"/lib/wall/shore.png"}},"##,
             r##""effects":{{"dropShadow":{{"color":"#051020CC","enable":true,"offsetX":-3,"offsetY":6,"opacity":40,"radius":10,"spread":1}},"windowOpacity":{{"focused":100,"unfocused":85}}}},"##,
             r##""enable":true,"exportRemoteRio":false,"##,
-            r##""input":{{"mouse":{{"bindings":["ctrl+right=button2","alt+left=button3","shift+right=cut","meta+left=paste","left+right=middle","ctrl+alt+middle=button1"],"chordSlopPx":4,"chordWindowMs":55}},"scroll":{{"followsPointer":false,"invert":true,"linesPerStep":5}}}},"##,
+            r##""input":{{"mouse":{{"bindings":["ctrl+right=button2","alt+left=button3","shift+right=cut","meta+left=paste","left+right=middle","ctrl+alt+middle=button1"],"chordSlopPx":4,"chordWindowMs":55}},"scroll":{{"followsPointer":false,"invert":true,"linesPerStep":5,"wheel":{{"enable":true}}}}}},"##,
             r##""localWorkspaces":4,"##,
             r##""shell":{{"font":{{"antialias":false,"family":"mono","lineSpacing":3,"padding":8,"path":null,"scale":2,"size":0,"source":"builtin","weight":"normal"}}}},"##,
             r##""theme":{{"borderWidth":3,"colors":{},"preset":"dark"}},"vdbarEnable":true}}"##
@@ -219,7 +219,7 @@ fn every_leaf_is_projected() {
     shell.font = { source = "plan9"; family = "mono"; path = "/lib/font/mono/regular.font";
                    scale = 6; size = 96; lineSpacing = 0; padding = 32; weight = "bold"; antialias = true; };
     input.mouse = { bindings = [ "left=button1" ]; chordWindowMs = 250; chordSlopPx = 0; };
-    input.scroll = { linesPerStep = "page"; invert = true; followsPointer = false; };
+    input.scroll = { linesPerStep = "page"; invert = true; followsPointer = false; wheel.enable = false; };
   };
 "##);
     assert_eq!(r.background_image.as_deref(), Some("/lib/wall/a.png"));
@@ -244,6 +244,7 @@ fn every_leaf_is_projected() {
     assert_eq!(r.scroll_lines_per_step, RawScrollStep::Str("page".to_owned()));
     assert!(r.scroll_invert);
     assert!(!r.scroll_follows_pointer);
+    assert!(!r.scroll_wheel_enable);
 
     let settings = spec(r#"services.desktop.shell.font = { source = "plan9"; path = "/f.font"; weight = "bold"; };"#)
         .services
@@ -452,6 +453,8 @@ fn unknown_keys_in_new_groups_are_structural() {
         "services.desktop.input.keyboard.repeatMs = 30;",
         "services.desktop.input.mouse.accel = 2;",
         "services.desktop.input.scroll.smooth = true;",
+        "services.desktop.input.scroll.wheel.speed = 2;",
+        "services.desktop.input.scroll.wheel = { enable = false; horizontal = true; };",
     ] {
         let err = structural(body);
         assert!(err.to_string().contains("does not exist"), "{body}: {err}");
@@ -482,6 +485,7 @@ fn unknown_keys_under_false_conditions_are_structural() {
         r##"services.desktop = lib.mkIf false (lib.mkMerge [ { } { themes.preset = "dark"; } ]);"##,
         "services = lib.mkIf false { desktop.vdbar.height = 3; };",
         "services.desktop.input = lib.mkOverride 50 (lib.mkIf false { mouse.accel = 2; });",
+        "services.desktop.input.scroll.wheel = lib.mkIf false { speed = 2; };",
     ] {
         let err = structural(body);
         assert!(err.to_string().contains("does not exist"), "{body}: {err}");
@@ -520,6 +524,8 @@ fn wrong_types_are_type_errors() {
         "services.desktop.theme = 3;",
         "services.desktop.theme.colors = [ ];",
         "services.desktop.effects.dropShadow.offsetX = { };",
+        r#"services.desktop.input.scroll.wheel.enable = "no";"#,
+        "services.desktop.input.scroll.wheel = true;",
     ] {
         structural(body);
     }
@@ -551,6 +557,22 @@ fn emitter_round_trips_enabled_and_disabled_customization() {
         r#"services.desktop = { enable = true; vdbar.localWorkspaces = 9; autoLaunch = [ ]; };"#,
     );
     round_trip("services.desktop.vdbar.enable = false;");
+    round_trip("services.desktop.input.scroll.wheel.enable = false;");
+}
+
+#[test]
+fn wheel_enable_defaults_on_and_emits_only_when_off() {
+    assert!(raw("").scroll_wheel_enable);
+    assert!(raw("services.desktop.input.scroll.wheel.enable = true;").scroll_wheel_enable);
+    let off = spec("services.desktop.input.scroll.wheel.enable = false;");
+    assert!(!off.services.desktop.settings.scroll.wheel_enable);
+    assert!(desktop_json(&off).contains(r#""wheel":{"enable":false}"#));
+    let emitted = emit_configuration_nix(&off);
+    assert!(
+        emitted.contains("    desktop = {\n      input.scroll.wheel.enable = false;\n    };"),
+        "{emitted}"
+    );
+    assert!(!emit_configuration_nix(&spec("")).contains("wheel"));
 }
 
 #[test]

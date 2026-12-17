@@ -48,7 +48,9 @@ with the same `[E_*]` code.
 preset, all 29 colour roles, every fit spelling, min/max bounds (including
 `linesPerStep = 9223372036854775807` and `"page"`), 1024-byte UTF-8 paths, a
 Plan 9 font, every binding alias, all 112 triggers, and list merging with
-`mkDefault`/`mkForce`/`mkIf` (`profiles/desktop-common.nix`).
+`mkDefault`/`mkForce`/`mkIf` (`profiles/desktop-common.nix`), and
+`input.scroll.wheel.enable = false` (`valid-desktop-wheel-off.nix`, the
+2026-12-17 contract amendment).
 `invalid-desktop-*.nix` carry at least one fixture per `E_DESKTOP_*` code,
 boundary values, and `invalid-desktop-first-*.nix` first-failure-order cases.
 Desktop checks are chained: only the first failing one is false, in the
