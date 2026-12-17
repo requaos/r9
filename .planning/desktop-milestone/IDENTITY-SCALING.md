@@ -1,14 +1,42 @@
 # ID-SCALE — mesh identity scaling before K-L2
 
-**Status:** planned by owner direction, 2026-12-17. **Blocks:** final K-L2 identity ABI, identified snapshot v3 layout, kernel integration and live migration. The session lifecycle decisions in [LOGIN-MESH-DESIGN.md §10](LOGIN-MESH-DESIGN.md#10-kernel-needs-portsrc-owner-approval-required) stand. `proposal/kl2-principal` at `76137fc2` is a behavioural prototype; do not apply its kernel patch as the final layout.
+**Status:** IS-0 in progress; nine owner decisions settled 2026-12-17. **Blocks:** final K-L2 identity ABI, identified snapshot v3 layout, kernel integration and live migration. The session lifecycle decisions in [LOGIN-MESH-DESIGN.md §10](LOGIN-MESH-DESIGN.md#10-kernel-needs-portsrc-owner-approval-required) stand. `proposal/kl2-principal` at `76137fc2` is a behavioural prototype; do not apply its kernel patch as the final layout.
 
 ## Required outcome
 
-Carry domain-scoped 64-bit principal UIDs and certificate serials from issuance through authorization, revocation and migration. Support named group memberships above bit 63. Preserve the 128-bit domain hash and the independent 128-bit per-login SID. Two sessions using the same certificate must still be independently detachable and terminable.
+Carry full-width identities and one group-set representation from issuance through authorization, revocation and migration. Preserve the 128-bit domain hash and independent 128-bit per-login SID. Two sessions using the same certificate must still be independently detachable and terminable.
 
 Do not widen unrelated PIDs, file descriptors, role numbers or transport-local handles by association. Keep membership distinct from user identity, certificate issuance and session lifetime. A membership change must not silently change the meaning of a SID.
 
-## Baseline and boundaries
+## IS-0 owner decisions
+
+| # | Decision | Required behaviour |
+|---|---|---|
+| 1 | 64-bit group IDs | A group is `(domain, gid: u64)`. IDs 0, 63, 64 and higher have identical semantics. A GID is not a bit position. |
+| 2 | Shared adaptive sets in `ds/` | Membership, revoked UIDs and revoked serials use the same generic 64-bit set implementation. Keep typed domain and issuer boundaries outside it. |
+| 3 | One membership set | Remove the low-64 mask and split-extension design everywhere, including configuration, CLI, fixtures, policy ceilings, wire grants and kernel checks. No parallel mask API, even for small sets. |
+| 4 | Clean adoption | No deployed domains exist. Change producers and consumers together, regenerate all fixtures and reject obsolete formats. No converters, dual readers, compatibility flags or downgrade path for identity or revocation. |
+| 5 | Signed digest and bundled set | The signed certificate commits to the canonical group-set bytes by digest. Bundle those bytes with the credential, including the canonical empty set. Verify before use; offline login requires no group lookup service. |
+| 6 | One canonical codec in `ds/` | Both membership and revocation use ordered buckets and deterministic array, bitmap or run containers. Choose the smallest valid encoding by byte cost with a fixed tie-break. |
+| 7 | Explicit principal namespace | A principal is `(authority_domain, uid: u64)`. Anonymous is a distinct variant. No high-bit partition, numeric anonymous sentinel or truncated hash mapping. Use explicit local mappings when necessary. |
+| 8 | Issuer-local serial counters | A certificate is `(domain, issuer_id, serial: u64)`. Each issuer allocates independently and persists its own counter. Equal serials under different issuers are ordinary. |
+| 9 | Stable issuer identity | Each domain assigns a non-reused 128-bit issuer ID to each authority, including the root. A signing-key change preserves this ID, counter and revocation history. A key ID selects a signing key, never a serial namespace. |
+
+### Shared `ds/` implementation contract
+
+- Add a general-purpose `no_std + alloc` 64-bit integer set to `ds/`. A sorted sparse directory indexes the high 32 bits; each populated bucket holds the low 32 bits. Reuse or factor the small-set implementation in [`ClientSet`](../../ds/src/clientset.rs): empty, singleton, up to four sorted inline IDs, then [`RoaringBitmap`](../../ds/src/roaring.rs). No lease-specific operations in the identity API. Keep existing `ClientSet` behaviour and layout guarantees for its current users.
+- Build large sorted inputs by container rather than repeatedly applying `insert_compact`. Reuse Roaring's union, intersection and difference and [`setops`](../../ds/src/setops.rs) dispatch. Provide ordered iteration, membership, cardinality and a bounded canonical decoder. Require no allocation for `contains`. Recheck scalar/SIMD equivalence and retain the kernel SIMD guard. The external `roaring` crate remains a host-only test oracle.
+- In-memory optimization must not determine signed bytes. Identical sets built in different orders, promoted then shrunk, or run-optimized must encode identically. Encode low-32 values by high-16 container key and low-16 values. Reject duplicate or unordered keys, empty buckets, invalid runs, noncanonical choices, inconsistent lengths and trailing bytes. Check counts and resource bounds before expanding data.
+- `ds/` owns storage, algebra and the deterministic set codec. `crypto/` owns signed envelopes, digest checks, issuer binding and CRL freshness. RBAC owns group names, mappings and policy. Replace `crypto::cert::RoaringSet`'s independent sorted-vector/codec path with the shared implementation. Use the same `ds/` source from standalone userspace crates and kernel builds; check Cargo and Nix source closures. No reverse dependency from `ds/` to mesh code.
+
+### Authority and transport boundaries
+
+- The domain CRL carries a domain-wide revoked-UID set and a directory of **issuer ID → revoked-serial set**. Authenticate the directory and sets together. Resolve each certificate's issuer ID from its verified chain. A leaf's serial belongs to its issuing sub-CA; the sub-CA certificate's own serial belongs to its parent. Never flatten these into a domain-wide serial set. Preserve sequence and epoch-floor checks.
+- Keep the certificate's **granted** set distinct from the **effective** set after delegated limits and local policy. Verify each bundle, intersect ceilings within the correct namespace and explicitly project foreign groups before applying local policy. A signed directory maps `import` to a GID; it does not authorize the caller. Test `contains(gid)` on the verified effective set. A missing or invalid bundle is not an empty grant.
+- Share immutable verified sets across local processes rather than copying them at every fork. A digest or local handle is not standalone authority. Remote consumers need the matching authenticated bytes; never transmit a process-local handle as a portable identity. Bind the full certificate reference and effective membership commitment wherever a grant or handoff relies on them.
+- K-L2 self logout remains SID-scoped. Administrative revocation selects `(domain, uid)` or `(domain, issuer_id, serial)`; a bare serial or `(domain, serial)` is ambiguous and must be refused. Carry the issuer ID, SID, full UID, serial and membership commitment through the reviewed v3 design. Recalculate sizes; the prototype's 64-byte trailer is not a constraint.
+
+## Baseline and boundaries (pre-cutover inventory)
 
 | Surface | Current contract | Deliverable |
 |---|---|---|
@@ -23,27 +51,28 @@ Do not widen unrelated PIDs, file descriptors, role numbers or transport-local h
 
 | Step | Depends on | Completion evidence |
 |---|---|---|
-| **IS-0 — contract and compatibility** | Inventory above | Trace one local and one federated identity from creation to revoke. Pin current encoded fixtures, all sentinel values and every narrowing boundary. Decide the formats below and publish old/new reader and writer expectations before changing producers. |
-| **IS-1 — identifiers and issuance** | IS-0 | Shared UID/serial types, checked text and binary conversions, non-overlapping authority ranges, crash-safe allocation and explicit exhaustion. Preserve old directory ownership and federated mappings. |
-| **IS-2 — revocation** | IS-0 | 64-bit serial and UID sets, signed CRL codec, issuer and consumer updates. Compare wire bytes, peak decode memory and membership cost for sparse and dense inputs against the old format. |
-| **IS-3 — group membership** | IS-0 | Signed group representation, policy and directory support, delegated intersection and provider ceilings. Exercise named `import` outside the first 64 groups. |
+| **IS-0 — contract and clean cutover** | Inventory above | Complete the byte layouts, limits and vectors below. Trace one local and one federated identity from creation to revoke, including every narrowing boundary. |
+| **IS-DS — shared 64-bit sets** | IS-0 | Implement the adaptive buckets, bulk builder, set operations and canonical codec once in `ds/`. Publish reference bytes and cost measurements for small, sparse, dense and contiguous sets. |
+| **IS-1 — identifiers and issuance** | IS-0 | Shared UID, GID, issuer and serial types, explicit mappings, checked conversions, crash-safe issuer-local counters, rotation and exhaustion. |
+| **IS-2 — revocation** | IS-DS, IS-1 types | Signed domain UID and issuer-indexed serial sets; issuer and consumer updates. Compare wire bytes, peak decode memory and membership cost for sparse and dense inputs against the old format. |
+| **IS-3 — group membership** | IS-DS, IS-1 types | Digest-bound bundles, policy and directory support, delegated intersection and provider ceilings. Exercise named `import` with a GID above `2^32`. |
 | **IS-4 — end-to-end consumers** | IS-1, IS-2, IS-3 | Versioned mesh certificates and grants, enrollment, factotum, RBAC, Roads, CPU/export/import, kernel checks and client interoperability. Regenerate test fixtures and measure handshake, image and archive sizes. |
 | **IS-5 — K-L2 handoff** | IS-4 | Updated K-L2 review diff plus v3 golden vectors using the same identity types. Verify all exit criteria below and record results in [TRACKER.md](TRACKER.md). Only then resume K-L2 final review. |
 
-IS-1 through IS-3 can proceed independently once IS-0 settles their interfaces. Keep `port/src` work on review branches and present the diffs before integration. IS-5 validates the revised prototype; it does not require K-L2 to have landed first.
+IS-DS and IS-1 can proceed in parallel. IS-2 and IS-3 can then share those foundations. Keep `port/src` work on review branches and present the diffs before integration. IS-5 validates the revised prototype; it does not require K-L2 to have landed first.
 
-## Format decisions for IS-0
+## IS-0 remaining specifications
 
-- **UIDs:** specify local, federated, node and anonymous ranges, including the old high-bit projection and anonymous sentinel. Preserve the meaning of existing records by source version and domain/provider, not by blindly zero-extending every value. Persist or explicitly translate old federated mappings; reject collisions rather than combining principals.
-- **Serials and CRLs:** evaluate a Roaring64-style high-32 directory of low-32 containers, with canonical ordering, explicit size limits and separate serial/UID namespaces. Define how the last serial is allocated without a wrapping watermark. Preserve the CRL sequence, epoch floor and issuer scope through conversion.
-- **Groups:** evaluate retaining the inline low 64 bits plus an authenticated sparse extension against a signed set reference. Specify canonical group IDs, names, policy version, payload limits and offline availability. Bind the complete effective membership to the verified identity. Never authorize from a group name alone or discard high groups, deny rules or delegation limits. Do not expand every fork or packet into a copy of the full set.
-- **Compatibility:** assign versions per artifact, not one global version. Keep old signed bytes verifiable as issued. Update readers before writers. A legacy peer may receive only a losslessly representable identity and policy; otherwise refuse explicitly. Prevent rollback to stale revocation or policy state. Keep v1/v2 snapshots for local diagnostics only; reserve v3 for the finalized identified format.
+- Specify the set header, bucket and container byte layouts, tie-break order and size limits for each envelope. Define the exact digest input and limits on both encoded bytes and decoded work. Pin golden vectors before independent consumers implement the format.
+- Pin issuer registration and authenticated key rotation, restart and exhaustion rules, and the distinct representations for node, anonymous and named principals. Document how user-facing decimal IDs round-trip beyond `2^53` without floating-point conversion.
+- Assign unambiguous format identifiers and offsets for the new signed artifacts, peer exchanges and v3 snapshot. Inventory obsolete encodings to remove. Keep unrelated v1/v2 snapshot diagnostics separate from identified migration.
 
 ## Exit criteria — all required before K-L2 finalization
 
 - [ ] Golden vectors cover zero/reserved values, `2^31`, `2^32−1`, `2^32`, `2^32+1`, the chosen 64-bit endpoints and overflow. Two identities or serials sharing their low 32 bits stay distinct through login, lookup, authorization, reclaim and revocation. Test restart at an allocation boundary.
-- [ ] Local, federated and anonymous records retain their meanings after conversion. Identical numbers in separate domains remain independent. Old/new fixture tests cover compatible reads, explicit refusals and rollback.
-- [ ] Groups 0, 63, 64 and a sparse high group work across issuance, delegated restriction, RBAC and import. A missing or invalid extension never enables exports. Low-only policies retain their previous results.
+- [ ] Differential-test the shared set against `BTreeSet<u64>` and the host Roaring oracle. Cover 4→5 entries, high-32 bucket boundaries, sparse IDs, dense chunks, runs, removals and set algebra. Equivalent values must yield byte-identical output regardless of insertion or optimization history.
+- [ ] Same UID in two domains and same serial under two issuers stay distinct. Revoke only issuer A's serial 42; B's 42 remains valid. Rotate A's signing key, restart and confirm A's counter advances and its revoked 42 stays revoked. Reject the old encodings.
+- [ ] Groups 0, 63, 64 and a GID above `2^32` work through the same API across issuance, delegated restriction, policy and import. Missing, altered or substituted bundles never enable exports. A verified empty set grants no group membership. Audit every interface for remaining mask-only paths.
 - [ ] Sparse and dense CRLs revoke the intended UID or serial across the 32-bit boundary; malformed, duplicate, oversized and stale data are refused. Record actual memory, wire and timing results alongside the agreed bounds.
-- [ ] Re-run host tests, fixture generation and architecture checks. Record serial QEMU evidence for desktop login, CPU/import and revocation, plus x64 CI for kernel changes. Identify any client that must upgrade before rollout.
+- [ ] Re-run host tests, regenerate fixtures and check architecture builds. Record serial QEMU evidence for desktop login, CPU/import and revocation, plus x64 CI for kernel changes. Exercise every supported client on the new formats.
 - [ ] Revised K-L2 prototype proves two SIDs on one wide identity survive detach/reattach independently, logout affects only one, and domain revocation covers both. Snapshot v3 preserves full identity and SID, rejects anonymous/`none` and mismatched membership, and requires destination chain verification and a one-use migration grant before installation. Record the revised diff and evidence; the earlier 91 tests are a baseline only.

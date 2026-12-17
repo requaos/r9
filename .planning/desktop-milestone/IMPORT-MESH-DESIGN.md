@@ -7,6 +7,12 @@ cpusrv. The kernel does no such routing: cpusrv is its own userland
 
 ## Decisions
 
+**ID-SCALE target (2026-12-17):** the mask interface described below is the pre-cutover
+implementation. Replace it across `domctl`, `cpurc`, `termrc`, `cpusrv` and the CPU-session
+fixtures. Resolve the signed directory's `import` name to a 64-bit GID, then check membership
+in the caller's verified effective `ds/` set in the serving domain. A missing group, invalid
+bundle or failed lookup disables exports. No fallback mask protocol. See [ID-SCALE](IDENTITY-SCALING.md).
+
 1. **Route (A-cpusrv).** cpusrv accepts a second service, `Tauth` aname
    `/mnt/export`, next to `/mnt/cpu`. After its usual checks it runs
    `exportfs -r <tree>` per session, as the verified user, behind its

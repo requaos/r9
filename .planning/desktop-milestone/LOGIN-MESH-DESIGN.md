@@ -80,8 +80,10 @@ Every area below needs a trustworthy `principal_uid -> name (+ group names)` map
 
 Recommendation: **N1**, with N4 as the fallback name for a principal missing from a verified
 directory. Never fall back to the client-asserted uname. Group *names* in the directory are
-labels for `groups_mask` bits and RBAC roles. Authorization still comes from the cert mask and
-RBAC policy, never from directory membership alone.
+labels for domain-scoped 64-bit GIDs under [ID-SCALE](IDENTITY-SCALING.md). Authorization comes
+from the verified bundled group set, delegated limits and RBAC policy, never from directory
+membership alone. Use `(authority_domain, uid)` for name lookup and explicit local mappings
+for federated identities.
 
 ## 5. Area 1: console and local login
 
@@ -295,7 +297,7 @@ Design:
 
 ## 10. Kernel needs (port/src, owner approval required)
 
-**K-L2 prerequisite (2026-12-17):** complete [ID-SCALE](IDENTITY-SCALING.md) before freezing the principal ABI or snapshot v3. Use its 64-bit UID and certificate serial and scalable effective group membership. The single `u64` group mask and 32-bit identifiers in the review prototype are provisional.
+**K-L2 prerequisite (2026-12-17):** complete [ID-SCALE](IDENTITY-SCALING.md) before freezing the principal ABI or snapshot v3. All interfaces use the shared `ds/` set of 64-bit GIDs. Certificates commit to the bundled set by digest. Revoke a certificate by domain, stable issuer ID and issuer-local serial; signing-key rotation preserves the issuer's namespace. The prototype's single mask, domain-only serial lookup and 32-bit identifiers are superseded.
 
 None of these is required for the minimum path (§11 steps 1-5). The existing `#¤`, `#c/user` and
 `#c/hostowner` suffice.
@@ -303,7 +305,7 @@ None of these is required for the minimum path (§11 steps 1-5). The existing `#
 - **K-L1 `/proc/n/status` user** (H20.5 bug): report the real `up->user`, not always glenda.
   Needed for login to be observable. Small.
 - **K-L2 per-process principal and login session (owner decision 2026-12-17):** isolated
-  factotum binds `(domain_hash, principal_uid, cert_serial, effective_groups, sid)` at login.
+  factotum binds `(domain_hash, principal_uid, issuer_id, cert_serial, effective_groups, sid)` at login.
   A fresh 128-bit SID distinguishes concurrent logins with the same certificate. The binding
   survives rfork, exec and migration and is readable as `#c/principal`. Ordinary `capuse`
   cannot replace it. Neither unbound processes nor processes dropped to `none` may migrate.

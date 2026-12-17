@@ -41,7 +41,8 @@ Baseline: `BASELINE.md` (603c25e1). Pre-existing failures: guitools `tests/wire.
 | A8 docs | merged | e4853447 |
 | E3 live harness + mousetrace | merged | 20a41aae, d20f89ea |
 | E4 reviews (config stack; rio/input) | done; all findings fixed | |
-| ID-SCALE — mesh identity scaling | Planned 2026-12-17; next: IS-0 format and compatibility contract. Required before K-L2 finalization. | [Work package and exit criteria](IDENTITY-SCALING.md) |
+| ID-SCALE — mesh identity scaling | IS-0 underway; nine owner decisions settled. Next: byte layouts, bounds and reference vectors. Required before K-L2 finalization. | [Work package and exit criteria](IDENTITY-SCALING.md) |
+| IS-DS — shared adaptive 64-bit sets | After IS-0, parallel with IS-1. Required for both IS-2 revocation and IS-3 membership. | [Shared ds/ contract](IDENTITY-SCALING.md#shared-ds-implementation-contract) |
 | K-L2 — per-login principal and session lifecycle | Prototype only; final ABI, snapshot v3 layout and integration blocked on ID-SCALE through IS-5 | `proposal/kl2-principal` at `76137fc2`, [login design §10](LOGIN-MESH-DESIGN.md#10-kernel-needs-portsrc-owner-approval-required) |
 
 ## Discovery facts to honour
@@ -242,10 +243,14 @@ integ/wave3-user tail (a49712f9); H16 venue doc (a3c669fd); r9evacme explicit ca
 
 ### K-L2 owner decisions (2026-12-17)
 
-**Order:** complete [ID-SCALE](IDENTITY-SCALING.md) before finalizing K-L2. The existing review diff models the lifecycle below; replace its draft UID, serial and group representation and rerun the compatibility gates before requesting final approval. This dependency does not block FIFO QLock or the userspace logout work.
+**Order:** complete [ID-SCALE](IDENTITY-SCALING.md) before finalizing K-L2. The existing review diff models the lifecycle below; replace its draft identity and membership representation and rerun the gates before requesting final approval. This dependency does not block FIFO QLock or the userspace logout work.
 
 1. Refuse migration both without a mesh principal and after a process drops to `none`. A local drop to `none` retains the principal for revocation.
 2. Lock the identity after grant: reject ordinary `capuse` changes and bound writes to `hostowner`. Restrict tagged principal grants to isolated factotum, not just a matching hostowner name.
 3. Session-only logout requires explicit detach, listing all of the user's active sessions (attached and detached), and reattachment with selectable full-screen rio or nested rio in a window. Logout ends that login's descendants including migrated jobs, not other logins with the same certificate. Administrative revocation remains domain-scoped by user or certificate. Carry a distinct login ID across fork, exec and migration. Proposed return path: keep the original login alive behind a full-screen attachment or alongside a windowed one. Closing the view detaches the guest and restores the original display or a locked prompt.
 4. Authenticated migration requires a one-use grant minted by the destination factotum for that transfer. Hostowner status alone is insufficient.
 5. Use snapshot v3 for identified processes. Reverify the full certificate chain at the target against current policy and CRL, including the `valid_from` floor and effective expiry. Do not extend v2 in place.
+
+### IS-0 owner decisions (2026-12-17)
+
+The [nine decisions](IDENTITY-SCALING.md#is-0-owner-decisions) supersede all earlier mask and staged-cutover assumptions. No deployed domains: adopt the new formats together. Use one adaptive `ds/` set and deterministic array/bitmap/run codec for 64-bit GIDs, revoked UIDs and revoked serials. Bundle the complete membership set with its signed digest; the import name resolves to a GID, not a mask. Principal identity is `(domain, uid)`; anonymous is explicit. Certificate identity is `(domain, stable 128-bit issuer ID, issuer-local u64 serial)`. Rotation preserves issuer ID, counter and revocation history. The pending import branch and K-L2 patch are pre-cutover prototypes.
