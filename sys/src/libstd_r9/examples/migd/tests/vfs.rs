@@ -401,3 +401,61 @@ fn commit_without_reclaim_ram_overflow_snap_oom_and_unopened_new_are_rejected() 
         "commit without Treclaim(LIVE_SWAP) on stateful FD must fail closed"
     );
 }
+
+/// A snapshot that cannot travel in one write is refused with its size and
+/// the limit: one past MAX_SNAP_BYTES by long mount paths, and one whose
+/// write carried only part of what its header declares.
+#[test]
+fn a_snapshot_too_long_for_one_write_is_refused_naming_its_size() {
+    use port::migration_wire::MAX_SNAP_BYTES;
+    use port::proc_mig::NsMountEntry;
+
+    let target = SimTarget::new(MigArch::X86_64, 4096);
+    let mut fs = MigFs::new(target);
+    let mut new = open(&mut fs, &[b"sessions", b"new"], OWRITE);
+    write_all(
+        &mut fs,
+        &mut new,
+        format!("begin arch=x86_64 pid=9 sec_flags=0 mm_epoch=1 key={}\n", key_hex()).as_bytes(),
+    );
+    let snapshot = |count: u32, path_len: usize| {
+        let mut ns_blob = Vec::new();
+        for i in 0..count {
+            let mut spec = format!("/srv/{i}/").into_bytes();
+            spec.resize(path_len, b'x');
+            NsMountEntry { mount_slot: i, flags: 0, spec: spec.clone(), mount_point: spec }
+                .encode(&mut ns_blob)
+                .unwrap();
+        }
+        let header = ProcSnapHeader {
+            arch: MigArch::X86_64,
+            proc_sec_flags: 0,
+            pid: 9,
+            thread_count: 1,
+            fd_count: 0,
+            ns_mount_count: count,
+            ureg_blob_bytes: 0,
+            ns_blob_bytes: ns_blob.len() as u32,
+        };
+        let mut bytes = vec![0u8; ProcSnapHeader::LEN];
+        header.encode(&mut bytes).unwrap();
+        bytes.extend_from_slice(&ns_blob);
+        bytes
+    };
+
+    let mut snap = open(&mut fs, &[b"sessions", b"1", b"snap"], OWRITE);
+    let long = snapshot(8192, 255);
+    assert!(long.len() > MAX_SNAP_BYTES as usize);
+    let err = fs.write(&mut snap, 0, &long).expect_err("an over-long snapshot is refused");
+    let err = format!("{err:?}");
+    assert!(err.contains(&format!("snapshot is {} bytes", long.len())), "{err}");
+    assert!(err.contains(&format!("over the {MAX_SNAP_BYTES}-byte one-write limit")), "{err}");
+
+    let split = snapshot(2000, 100);
+    let err = fs.write(&mut snap, 0, &split[..8192]).expect_err("a partial write is refused");
+    let err = format!("{err:?}");
+    assert!(err.contains(&format!("snapshot is {} bytes but the write carried 8192", split.len())), "{err}");
+    assert!(err.contains(&format!("at most {MAX_SNAP_BYTES} bytes")), "{err}");
+
+    write_all(&mut fs, &mut snap, &snapshot(8192, 8));
+}

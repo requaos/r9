@@ -216,6 +216,13 @@ impl<T, const CHUNK: usize> ChunkedSlab<T, CHUNK> {
         self.occupied.iter().filter_map(move |i| Some((i as usize, self.get(i as usize)?)))
     }
 
+    /// The occupied slots in index order, mutably (a walk over the capacity).
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (usize, &mut T)> + '_ {
+        self.chunks.iter_mut().enumerate().flat_map(|(c, chunk)| {
+            chunk.iter_mut().enumerate().filter_map(move |(i, slot)| Some((c * CHUNK + i, slot.as_mut()?)))
+        })
+    }
+
     /// Take every value `pred` selects out of its slot, in index order.
     /// The walk stops at the highest occupied index.
     pub fn take_where(&mut self, mut pred: impl FnMut(&T) -> bool) -> Vec<T> {
@@ -367,6 +374,21 @@ mod tests {
         assert_eq!(slab.min_index(), Some(0));
         assert_eq!(slab.take(4), None, "an empty slot takes nothing");
         assert_eq!(slab.take(400), None, "past the capacity takes nothing");
+    }
+
+    #[test]
+    fn iter_mut_visits_the_occupied_slots_in_index_order() {
+        let mut slab = Slab::with_capacity(60);
+        for i in [0usize, 3, 19, 20, 41, 59] {
+            slab.replace(i, i as u64).unwrap();
+        }
+        slab.take(20);
+        for (i, v) in slab.iter_mut() {
+            *v += 1000 * i as u64;
+        }
+        let seen: Vec<(usize, u64)> = slab.iter().map(|(i, v)| (i, *v)).collect();
+        assert_eq!(seen, [0, 3, 19, 41, 59].map(|i| (i, 1001 * i as u64)));
+        assert_eq!(Slab::new().iter_mut().count(), 0);
     }
 
     #[test]
