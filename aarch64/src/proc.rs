@@ -1691,8 +1691,8 @@ impl Proc {
         self.fd_group.lock(&node).op_ref(fd)
     }
 
-    /// The op-ref's return half (offset merge + release); a devip conv
-    /// whose fds closed mid-op runs its last close here, after the lock.
+    /// The op-ref's return half (offset merge + release); a device whose
+    /// fds closed mid-op runs its last close here, after the lock.
     pub fn fd_op_done(&mut self, fd: u64, c: Chan) {
         let c = {
             let node = LockNode::new();

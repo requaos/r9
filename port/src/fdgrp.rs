@@ -164,9 +164,10 @@ impl<const LIMIT: usize> FdGroup<LIMIT> {
 
     /// Leave the slot occupied while an operation runs outside the group
     /// lock. The clone shares fid and ORCLOSE references without counting
-    /// as a new device open, so siblings can still use the same fd; a
-    /// devip conv file's op also holds a conv reference until `op_done`,
-    /// so a sibling's close cannot reset the conv under it.
+    /// as a new device open, so siblings can still use the same fd.  The
+    /// op also holds a device open reference (`Chan::hold_op_open`) until
+    /// `op_done`, so a sibling's close cannot run the device close under
+    /// it.
     pub fn op_ref(&self, fd: u64) -> Option<Chan> {
         self.get(fd).map(|c| {
             let mut op = c.op_clone();
