@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::{Arc, Weak};
 
 use crypto::crl::current_epoch;
 use crypto::identity::directory::{self, VerifiedDirectory};
@@ -11,7 +12,7 @@ use crypto::identity::{
     MAX_DIRECT_LEN, ParsedCredential, Principal, RootPin, Uid, VerifiedCredential, VerifiedCrl,
 };
 use crypto::mac::blake3_hash;
-use crypto::noise_ik::{Dh25519, X25519};
+use crypto::noise_ik::{Dh25519, X25519, v2 as noise};
 
 use super::{HEADER_LEN, MAX_PLAINTEXT, TAG_LEN, VaultError, open, zeroize_bytes};
 
@@ -171,10 +172,35 @@ fn read_companion(mut file: impl Read, digest: &str) -> Result<Vec<u8>, Error> {
 }
 
 struct Active {
+    activation: Arc<()>,
     identity: Identity,
     secret: Secret,
     bytes: Vec<u8>,
     credential: ParsedCredential,
+}
+
+/// Pins one vault activation and gateway for a single outgoing exchange.
+pub struct PendingDial {
+    activation: Weak<()>,
+    exchange: noise::Pending,
+    gateway: ParsedCredential,
+}
+
+impl PendingDial {
+    pub fn finish(
+        self,
+        vault: &LoginVault,
+        psk: &[u8; 32],
+        now: u64,
+        reply: &[u8],
+    ) -> Result<noise::Outcome, noise::Error> {
+        let active = vault.active.as_ref().ok_or(noise::Error::Denied)?;
+        if !self.activation.ptr_eq(&Arc::downgrade(&active.activation)) {
+            return Err(noise::Error::Denied);
+        }
+        let client = vault.dial_client(active, &self.gateway, psk, now)?;
+        self.exchange.finish(&client, now, reply)
+    }
 }
 
 /// A single trusted local domain. Keep its floors across lock and replacement.
@@ -291,7 +317,7 @@ impl LoginVault {
             crl_sequence,
             directory,
         };
-        Ok(Active { identity, secret, bytes, credential })
+        Ok(Active { activation: Arc::new(()), identity, secret, bytes, credential })
     }
 
     /// Authenticate the vault and companion together, replacing the slot only on success.
@@ -315,6 +341,52 @@ impl LoginVault {
         let active = self.active.as_ref().ok_or(Error::Locked)?;
         let (verified, _, _) = self.verify(&active.credential, &active.secret, now_unix)?;
         Ok((&active.bytes, verified))
+    }
+
+    fn dial_client<'a>(
+        &'a self,
+        active: &'a Active,
+        gateway: &ParsedCredential,
+        psk: &'a [u8; 32],
+        now: u64,
+    ) -> Result<noise::Client<'a>, noise::Error> {
+        let fresh = self.crl.fresh(now).map_err(noise::Error::Crl)?;
+        let epoch = current_epoch(fresh.fields().current_epoch, self.epoch_floor);
+        let server_pin = gateway.leaf().fields.static_x25519_pub;
+        let node = gateway.verify(&self.root, &server_pin, epoch, &fresh)?;
+        if !matches!(node.principal(), crypto::identity::Principal::Node(..)) {
+            return Err(noise::Error::Denied);
+        }
+        Ok(noise::Client {
+            local: noise::Local {
+                secret: &active.secret.0,
+                credential: &active.bytes,
+                psk,
+                trust: noise::Trust {
+                    pin: &self.root,
+                    crl: &self.crl,
+                    epoch_floor: self.epoch_floor,
+                },
+            },
+            server_pin,
+            policy_domain: self.root.domain,
+        })
+    }
+
+    /// Supply the gateway retained from trusted enrollment and fresh per-attempt randomness.
+    pub fn begin_dial(
+        &self,
+        gateway: ParsedCredential,
+        psk: &[u8; 32],
+        now: u64,
+        ephemeral: noise::Secret,
+        salt: noise::Salt,
+    ) -> Result<(PendingDial, Vec<u8>), noise::Error> {
+        let active = self.active.as_ref().ok_or(noise::Error::Denied)?;
+        let client = self.dial_client(active, &gateway, psk, now)?;
+        let (exchange, message) = client.start(now, ephemeral, salt)?;
+        let activation = Arc::downgrade(&active.activation);
+        Ok((PendingDial { activation, exchange, gateway }, message))
     }
 
     pub fn lock(&mut self) {
