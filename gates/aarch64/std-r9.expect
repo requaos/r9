@@ -177,7 +177,7 @@ stage factotum-wrong-pw {factotumtest: ok wrong-password-disables\r}
 stage factotum-tampered {factotumtest: ok tampered-ticket-rejected\r}
 stage factotum-self-ticket {factotumtest: ok mkserverticket-fallback\r}
 stage factotum-dmexcl {factotumtest: ok dmexcl-lock\r}
-stage factotum-g-refused {factotumtest: ok g-flag-refused\r}
+stage factotum-g-getkey {factotumtest: ok g-getkey-agent\r}
 stage factotum-capuse {factotumtest: ok caphash-capuse-uid-transition\r}
 stage factotum-pass {factotumtest: PASS 12 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
 set timeout 120
