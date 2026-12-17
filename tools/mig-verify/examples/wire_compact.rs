@@ -12,7 +12,7 @@ use r9term_proto::mux::SealedAeadMux;
 const MSIZE: u32 = 65_536;
 const HANDLE: [u8; 8] = 19u64.to_le_bytes();
 
-fn peers(role: Role) -> (Session, SealedAeadMux) {
+fn peers(role: Role, generation: u64) -> (Session, SealedAeadMux) {
     let mut hs = Handshake::new(role, TransportConfig { msize: MSIZE, ..Default::default() });
     let mut transcript = Transcript::new();
     for typ in [wire::TAUTH, wire::RAUTH] {
@@ -24,15 +24,16 @@ fn peers(role: Role) -> (Session, SealedAeadMux) {
         Role::Client => (Direction::ClientToServer, Direction::ServerToClient),
         Role::Server => (Direction::ServerToClient, Direction::ClientToServer),
     };
-    let secret = [0x42; 32];
+    let mut secret = [0x42; 32];
+    secret[..8].copy_from_slice(&generation.to_le_bytes());
     let mux = SealedAeadMux::bootstrap(&secret, &transcript.hash(), tx, rx, MSIZE, false);
     (hs.finish(Key::from_bytes(secret)), mux)
 }
 
 fn main() {
     let strict = std::env::args().skip(1).any(|a| a == "--check");
-    let (mut kernel_client, mut mux_client) = peers(Role::Client);
-    let (mut kernel_server, mut mux_server) = peers(Role::Server);
+    let (mut kernel_client, mut mux_client) = peers(Role::Client, 0);
+    let (mut kernel_server, mut mux_server) = peers(Role::Server, 0);
     let mut cases = 0;
     let mut padded = 0;
     let mut mismatch = 0;
@@ -97,6 +98,11 @@ fn main() {
             mismatch += usize::from(!parity);
             cases += 1;
             println!("{typ} {n} {current} {exact} {parity}");
+            // Rejection closes the connection. Don't attribute that closure to later cases.
+            if !mux_read || !kernel_read {
+                (kernel_client, mux_client) = peers(Role::Client, cases);
+                (kernel_server, mux_server) = peers(Role::Server, cases);
+            }
         }
     }
     println!(
