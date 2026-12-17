@@ -26,4 +26,6 @@ pub mod slab;
 #[forbid(unsafe_code)]
 pub mod lz4;
 #[forbid(unsafe_code)]
+pub mod bulk;
+#[forbid(unsafe_code)]
 pub mod aead_pager;
