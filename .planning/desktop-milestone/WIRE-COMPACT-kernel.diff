@@ -1,0 +1,2360 @@
+diff --git a/aarch64/src/exec.rs b/aarch64/src/exec.rs
+index 77c95ee0278d4e7b5d80a002a679c20184e44938..277956ddeda29a5a35d16ac7d95a7c17d8b7f8d0 100644
+--- a/aarch64/src/exec.rs
++++ b/aarch64/src/exec.rs
+@@ -340,7 +340,7 @@ pub(crate) fn read_sealed_mnt_backing(
+                 ) && info.read.len > 0
+                     && info.read.file_page().is_some()
+                 {
+-                    sealed.push((va, info.read.file_off));
++                    sealed.push((va, info.read.file_off, info.read.len));
+                 }
+             }
+             va += PAGE_SIZE_4K;
+@@ -356,8 +356,7 @@ pub(crate) fn read_sealed_mnt_backing(
+     let arch = Arc::new(crate::aead_fault::KernelFrames);
+     let mut pages = Vec::with_capacity(sealed.len());
+     let mut holes = Vec::with_capacity(sealed.len());
+-    let mut file_len_hint = None;
+-    for (va, file_off) in sealed {
++    for (va, file_off, len) in sealed {
+         let pager: Arc<dyn port::pager_bridge::BulkPagePager> = Arc::new(
+             port::pager_bridge::SealedSegmentPager::<1, crate::aead_fault::KernelFrames>::new(
+                 mount_id,
+@@ -368,16 +367,13 @@ pub(crate) fn read_sealed_mnt_backing(
+                 keys.clone(),
+                 Arc::clone(&arch),
+                 true,
+-            ),
++            ).for_image_page(len)?,
+         );
+         let staged = port::devmnt::read_sealed_pages(c, file_off, 1, Arc::clone(&pager))?;
+-        if staged.pages != 1 || staged.data_len() == 0 {
+-            return Err("exec: a sealed text page did not stage");
+-        }
+-        let end = file_off + staged.data_len() as u64;
+-        if (staged.data_len() as usize) < PAGE_SIZE_4K {
+-            file_len_hint = Some(end);
++        if staged.pages != 1 || (staged.data_len() as usize) < len {
++            return Err("exec: short sealed text page");
+         }
++        let end = file_off.checked_add(len as u64).ok_or("exec: image offset overflow")?;
+         holes.push((file_off, end));
+         pages.push(port::pager_bridge::SealedImagePage { va, pager, mount_id });
+     }
+@@ -385,11 +381,6 @@ pub(crate) fn read_sealed_mnt_backing(
+ 
+     // Every byte outside the sealed pages is ordinary plaintext at exec time.
+     let mut file = port::devmnt::read_all_except_quiet(c, cap, &holes)?;
+-    if let Some(len) = file_len_hint
+-        && file.len() as u64 > len
+-    {
+-        file.truncate(len as usize);
+-    }
+     let keep = keep.min(file.len());
+     file[..keep].copy_from_slice(&head[..keep]);
+     Ok(ByteBacking::MntSealed { file: Arc::new(file), pages, mnt })
+diff --git a/ds/src/aead_pager.rs b/ds/src/aead_pager.rs
+index c30f22d80985384df5b255ffe6e0fa6a4a17bfc9..ed5ace49bbeb82d303cb0ef5e54fec4ed32fcaa8 100644
+--- a/ds/src/aead_pager.rs
++++ b/ds/src/aead_pager.rs
+@@ -25,7 +25,7 @@
+ //! material across the scrub.
+ //!
+ //! Every byte of this module is safe Rust: the state is atomics and the
+-//! ticket travels as three `AtomicU64` words, never a transmuted struct.
++//! ticket travels as atomic fields, never a transmuted struct.
+ 
+ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+ 
+@@ -57,6 +57,8 @@ pub struct SealedPageTicket {
+     pub packet_seq: u64,
+     /// The page's index inside the packet's data area.
+     pub pkt_page_idx: u32,
++    /// Authenticated prefix to decrypt for this mapping (1..=PAGE_SIZE).
++    pub valid_len: u16,
+     /// The physical frame holding the verified ciphertext.
+     pub cipher_pfn: u32,
+ }
+@@ -144,12 +146,12 @@ pub enum FaultResolution {
+     },
+ }
+ 
+-/// A ticket's three 64-bit atomic words (`spin_cell::TicketCell`).
++/// Atomic ticket fields published under the slot's sequence word.
+ mod spin_cell {
+     #![forbid(unsafe_code)]
+ 
+     use super::SealedPageTicket;
+-    use core::sync::atomic::{AtomicU64, Ordering};
++    use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+ 
+     pub struct TicketCell {
+         // mount_id(16) | lane_id(8) | flags(8) | key_gen(32)
+@@ -158,6 +160,7 @@ mod spin_cell {
+         word1: AtomicU64,
+         // pkt_page_idx(32) | pfn(32)  (cipher while SEALED, plain while RESIDENT)
+         word2: AtomicU64,
++        valid_len: AtomicU16,
+     }
+ 
+     impl TicketCell {
+@@ -166,6 +169,7 @@ mod spin_cell {
+                 word0: AtomicU64::new(0),
+                 word1: AtomicU64::new(0),
+                 word2: AtomicU64::new(0),
++                valid_len: AtomicU16::new(0),
+             }
+         }
+ 
+@@ -178,6 +182,7 @@ mod spin_cell {
+             self.word0.store(w0, Ordering::Relaxed);
+             self.word1.store(t.packet_seq, Ordering::Relaxed);
+             self.word2.store(w2, Ordering::Relaxed);
++            self.valid_len.store(t.valid_len, Ordering::Relaxed);
+         }
+ 
+         pub fn load_ticket(&self) -> SealedPageTicket {
+@@ -191,6 +196,7 @@ mod spin_cell {
+                 key_gen: (w0 >> 32) as u32,
+                 packet_seq: w1,
+                 pkt_page_idx: (w2 & 0xFFFF_FFFF) as u32,
++                valid_len: self.valid_len.load(Ordering::Relaxed),
+                 cipher_pfn: (w2 >> 32) as u32,
+             }
+         }
+@@ -238,12 +244,12 @@ impl AtomicPageSlot {
+         }
+     }
+ 
+-    /// Claim a non-`DECRYPTING` slot (and optionally skip `EMPTY` slots).
+-    fn claim_non_decrypting(&self, skip_empty: bool) -> Option<u64> {
++    /// The state predicate and claim must cover the same slot generation.
++    fn claim_if(&self, accept: impl Fn(u8) -> bool) -> Option<(u64, u8)> {
+         let mut observed = self.state.load(Ordering::Acquire);
+         loop {
+             let tag = (observed & STATE_MASK) as u8;
+-            if tag == STATE_DECRYPTING || (skip_empty && tag == STATE_EMPTY) {
++            if tag == STATE_DECRYPTING || !accept(tag) {
+                 return None;
+             }
+             let next = Self::next_state(observed, STATE_DECRYPTING);
+@@ -255,7 +261,7 @@ impl AtomicPageSlot {
+             ) {
+                 Ok(_) => {
+                     fence(Ordering::Release);
+-                    return Some(next);
++                    return Some((next, tag));
+                 }
+                 Err(now) => observed = now,
+             }
+@@ -345,18 +351,31 @@ impl<const PAGES: usize> AeadBackingTable<PAGES> {
+     /// owns the release of any superseded frame).  A slot another CPU is
+     /// decrypting is not disturbed: staging refuses and the caller retries.
+     pub fn stage_verified_ciphertext(&self, vpage_idx: usize, ticket: SealedPageTicket) -> bool {
+-        let Some(slot) = self.slots.get(vpage_idx) else {
+-            return false;
+-        };
+-        let Ok(_in_flight) = self.enter_in_flight() else {
+-            return false;
+-        };
+-        let Some(decrypt_word) = slot.claim_non_decrypting(false) else {
+-            return false;
+-        };
++        self.replace_ticket(vpage_idx, ticket, true).is_ok()
++    }
++
++    /// Return the superseded sealed frame under the same claim. A resident
++    /// frame may already be entering a user page table, even before note_mapped.
++    pub fn stage_before_mapping(
++        &self, vpage_idx: usize, ticket: SealedPageTicket,
++    ) -> Result<Option<u32>, PagerFaultError> {
++        self.replace_ticket(vpage_idx, ticket, false)
++    }
++
++    fn replace_ticket(
++        &self, vpage_idx: usize, ticket: SealedPageTicket, allow_resident: bool,
++    ) -> Result<Option<u32>, PagerFaultError> {
++        if !(1..=PAGE_SIZE).contains(&usize::from(ticket.valid_len)) {
++            return Err(PagerFaultError::UnmappedSlot);
++        }
++        let slot = self.slots.get(vpage_idx).ok_or(PagerFaultError::UnmappedSlot)?;
++        let _in_flight = self.enter_in_flight()?;
++        let (decrypt_word, prior) = slot.claim_if(|tag| allow_resident || tag != STATE_RESIDENT)
++            .ok_or(PagerFaultError::ContendedRetry)?;
++        let old = (prior != STATE_EMPTY).then(|| slot.ticket.load_ticket().cipher_pfn);
+         slot.ticket.store_ticket(&ticket);
+         slot.finish_claim(decrypt_word, STATE_SEALED);
+-        true
++        Ok(old)
+     }
+ 
+     /// Resolve one page fault.  `fault_va` selects the cache-hot line;
+@@ -543,7 +562,7 @@ impl<const PAGES: usize> AeadBackingTable<PAGES> {
+         }
+         let mut drained = 0usize;
+         for slot in &self.slots {
+-            let Some(decrypt_word) = slot.claim_non_decrypting(true) else {
++            let Some((decrypt_word, _)) = slot.claim_if(|tag| tag != STATE_EMPTY) else {
+                 continue;
+             };
+             let pfn = slot.ticket.load_ticket().cipher_pfn;
+@@ -595,6 +614,7 @@ mod tests {
+             key_gen: 0,
+             packet_seq: 5,
+             pkt_page_idx: page,
++            valid_len: PAGE_SIZE as u16,
+             cipher_pfn: 20 + page,
+         }
+     }
+@@ -627,6 +647,23 @@ mod tests {
+         assert_eq!(table.sealed_count(1, 1), 1);
+     }
+ 
++    #[test]
++    fn partial_ticket_publication_cannot_replace_a_faulted_mapping() {
++        let table = AeadBackingTable::<1>::new();
++        let mut tail = ticket(1);
++        for bad in [0, PAGE_SIZE as u16 + 1] {
++            tail.valid_len = bad;
++            assert!(!table.stage_verified_ciphertext(0, tail));
++        }
++        assert_eq!(table.stage_before_mapping(0, ticket(0)), Ok(None));
++        tail.valid_len = 7;
++        assert_eq!(table.stage_before_mapping(0, tail), Ok(Some(20)));
++        assert_eq!(table.sealed_ticket(0), Some(tail));
++        table.resolve_page_fault_in_place(0, 0, &Count(AtomicUsize::new(0))).unwrap();
++        assert!(table.stage_before_mapping(0, ticket(2)).is_err());
++        assert_eq!(table.resident_pfn(0), Some(21));
++    }
++
+     #[test]
+     fn abort_releases_every_frame() {
+         let table = AeadBackingTable::<4>::new();
+diff --git a/port/src/aead_loop.rs b/port/src/aead_loop.rs
+index e4edbfa8b0aa2fef885caf25225dfa60b0fd6369..78c7a0d51c43455fff457abf9ceaa5a6cb7c2ee0 100644
+--- a/port/src/aead_loop.rs
++++ b/port/src/aead_loop.rs
+@@ -275,13 +275,6 @@ fn read_exact_deadline(link_or_io: &mut dyn MntIo, buf: &mut [u8], timeout_ms: u
+     Ok(())
+ }
+ 
+-fn reply_data_len(message: &Msg) -> usize {
+-    match message {
+-        Msg::Rstream { data, .. } => data.len(),
+-        _ => 0,
+-    }
+-}
+-
+ fn read_link_exact(link: &LoopLink, from_server: bool, buf: &mut [u8]) -> Result<()> {
+     let mut got = 0usize;
+     while got < buf.len() {
+@@ -353,8 +346,7 @@ pub(crate) fn read_plain_reply(io: &mut dyn MntIo, max_msize: u32) -> Result<Vec
+     if size < 7 {
+         return Err("aeadloop: runt plain reply");
+     }
+-    let max_frame = (max_msize as usize).saturating_add(PAGE_LEN);
+-    if size > max_frame {
++    if size > max_msize as usize {
+         return Err("aeadloop: plain reply exceeds msize");
+     }
+     let mut frame = Vec::with_capacity(size);
+@@ -376,6 +368,9 @@ pub(crate) fn plain_step(
+     if frame.len() < 7 {
+         return Err("aeadloop: runt plain request");
+     }
++    if frame.len() > max_msize as usize {
++        return Err("aeadloop: plain request exceeds msize");
++    }
+     handshake.absorb_plain(frame);
+     let n = io_w.write_msg(frame)? as usize;
+     if n != frame.len() {
+@@ -429,6 +424,10 @@ impl LoopVfs {
+ }
+ 
+ impl ExportVfs for LoopVfs {
++    fn volatility(&self, qid: &Qid) -> VolatilityClass {
++        LoopServer::class_for(qid.path)
++    }
++
+     fn root_qid(&self) -> Qid {
+         qid_for(ROOT_PATH)
+     }
+@@ -525,6 +524,7 @@ impl LoopServer {
+             };
+             let answer = offer.min(MSIZE);
+             self.config.msize = answer;
++            self.streams = StreamEngine::new(answer);
+             self.handshake = Some(Handshake::new(Role::Server, self.config));
+             self.absorb(frame);
+             let mut body = encoded_body(&Msg::Rversion {
+@@ -741,11 +741,20 @@ impl LoopServer {
+             },
+             Msg::Tread { offset, count, .. } => match self.resolve(&opened.handle) {
+                 Ok(source) => {
++                    let volatile = Self::class_for(source.qid_path) == VolatilityClass::Volatile;
++                    let cap = wire::data_capacity(self.config.msize, wire::RREAD, volatile);
+                     let data = self
+                         .vfs
+-                        .read(&qid_for(source.qid_path), offset, count)
++                        .read(&qid_for(source.qid_path), offset, count.min(cap))
+                         .unwrap_or_default();
+-                    self.reply_data(opened.tag, opened.handle, &Msg::Rread { data }, source.qid_path)
++                    let lane = if !volatile && !data.is_empty()
++                        && offset.is_multiple_of(PAGE_LEN as u64) && count >= PAGE_LEN as u32
++                    {
++                        MeshLane::BulkPage
++                    } else {
++                        MeshLane::Control
++                    };
++                    self.reply_data(opened.tag, opened.handle, &Msg::Rread { data }, source.qid_path, lane)
+                 }
+                 Err(_) => self.rerror(opened.tag),
+             },
+@@ -800,23 +809,10 @@ impl LoopServer {
+         }
+     }
+ 
+-    /// Seal a data reply: a volatile qid carries the unpadded body and its
+-    /// class, so `PAGE_ALIGNED` is clear (RFC §6.2/§7).
+-    fn reply_data(&mut self, tag: u16, handle: [u8; 8], message: &Msg, path: u64) -> Result<()> {
++    /// Volatile replies carry the class TLV and are never staging candidates.
++    fn reply_data(&mut self, tag: u16, handle: [u8; 8], message: &Msg, path: u64, lane: MeshLane) -> Result<()> {
+         let volatile = Self::class_for(path) == VolatilityClass::Volatile;
+-        let body = if volatile {
+-            match message {
+-                Msg::Rread { data } => {
+-                    let mut out = Vec::with_capacity(4 + data.len());
+-                    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+-                    out.extend_from_slice(data);
+-                    out
+-                }
+-                _ => encoded_body(message)?,
+-            }
+-        } else {
+-            encoded_body(message)?
+-        };
++        let body = encoded_body(message)?;
+         let exts = if volatile {
+             Self::vol_exts(path, 1)
+         } else {
+@@ -826,7 +822,7 @@ impl LoopServer {
+         let packet = {
+             let session = self.session.as_mut().ok_or("aeadloop: no server session")?;
+             session
+-                .seal(typ, tag, handle, &exts, &body, NOW)
++                .seal_lane(lane, typ, tag, handle, &exts, &body, NOW)
+                 .map_err(|_| "aeadloop: server seal failed")?
+         };
+         self.link.push(false, &packet);
+@@ -842,18 +838,7 @@ impl LoopServer {
+             chunk_seq: reply.committed,
+             data: reply.data,
+         };
+-        let body = if volatile {
+-            let mut out = Vec::with_capacity(16 + reply_data_len(&message));
+-            if let Msg::Rstream { stream_id, chunk_seq, data } = &message {
+-                out.extend_from_slice(&stream_id.to_le_bytes());
+-                out.extend_from_slice(&chunk_seq.to_le_bytes());
+-                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+-                out.extend_from_slice(data);
+-            }
+-            out
+-        } else {
+-            encoded_body(&message)?
+-        };
++        let body = encoded_body(&message)?;
+         let exts = crate::chan::tlv::Exts {
+             stream_prio: Some((2u32 << 30) | credit),
+             qid_volatility: volatile.then_some(QidVolatility {
+@@ -1175,13 +1160,31 @@ impl ClientSealed {
+         {
+             self.set_handle(entry.fid, handle);
+         }
+-        let plain_body = plain_reply_body(&message)?;
+-        let mut frame = Vec::with_capacity(7 + plain_body.len());
+-        frame.extend_from_slice(&((7 + plain_body.len()) as u32).to_le_bytes());
+-        frame.push(typ);
+-        frame.extend_from_slice(&tag.to_le_bytes());
+-        frame.extend_from_slice(&plain_body);
+-        Ok(frame)
++        Ok(plain_frame(typ, tag, body))
++    }
++
++    fn open_reply<'a>(&self, session: &mut Session, packet: &'a mut [u8]) -> Result<wire::Verified<'a>> {
++        let tag = u16::from_le_bytes([packet[5], packet[6]]);
++        let stage = packet[4] == wire::RREAD && wire::FrameFlags::is_page_aligned(packet[7])
++            && self.has_sealed_read(tag);
++        let verified = if stage {
++            let packet = wire::Unverified::new(packet, session.msize())?;
++            session.open_lane(MeshLane::BulkPage, packet, NOW, false)
++        } else {
++            let lane = session.reply_lane(packet);
++            session.receive_lane(packet, NOW, lane)
++        }.map_err(|_| "aeadloop: client receive failed")?;
++        if let Some((first, pager, done)) = self.take_sealed_read(verified.header().tag) {
++            let result = if !stage || verified.body().len() > 4 + PAGE_LEN {
++                Err("aeadloop: expected one sealed Rread page")
++            } else {
++                pager.stage_bulk(session, &verified, verified.body(), first)
++            };
++            done.complete(result);
++        } else if stage {
++            return Err("aeadloop: sealed read cancelled");
++        }
++        Ok(verified)
+     }
+ 
+     /// Read one sealed frame.  Re-key traffic is returned to the pump; an
+@@ -1202,19 +1205,12 @@ impl ClientSealed {
+             packet[..4].copy_from_slice(&prefix);
+             read_exact(io, &mut packet[4..])?;
+             let (typ, tag, handle, body, ext_mask, tlvs) = {
+-                let lane = if packet.len() >= 5 && packet[4] == wire::RSTREAM {
+-                    MeshLane::BulkPage
+-                } else {
+-                    MeshLane::Control
+-                };
+-                let verified = match session.receive_lane(&mut packet, NOW, lane) {
+-                    Ok(verified) => verified,
+-                    Err(_) => {
+-                        crate::println!("mesh: rekey client receive failed len={len}");
+-                        return Err("aeadloop: re-key receive failed");
+-                    }
+-                };
++                let verified = self.open_reply(session, &mut packet)?;
+                 let header = *verified.header();
++                if verified.deferred_bulk() {
++                    on_plain(plain_frame(wire::RREAD, header.tag, &0u32.to_le_bytes()));
++                    continue;
++                }
+                 (
+                     header.typ,
+                     header.tag,
+@@ -1258,6 +1254,9 @@ impl SealedTransport for ClientSealed {
+         {
+             let node = LockNode::new();
+             let mut current = self.session.lock(&node);
++            if session.msize() != current.msize() {
++                return Err("aeadloop: rebind changed negotiated msize");
++            }
+             *current = session;
+         }
+         {
+@@ -1453,46 +1452,6 @@ impl RekeyPump for ClientSealed {
+     }
+ }
+ 
+-/// Rebuild the plaintext `9P2000` body a base client expects from a decoded
+-/// message.  The sealed wire pads a data message's data area to whole pages
+-/// (`msg::write_padded`), but `devmnt::Mnt` is a *plain* client and requires
+-/// `Rread.count == the remaining body` exactly, so an `Rread` is re-emitted
+-/// with just `count[4] data[count]`.  Every other reply encodes unpadded.
+-fn plain_reply_body(message: &Msg) -> Result<Vec<u8>> {
+-    match message {
+-        Msg::Rread { data } => {
+-            let mut body = Vec::with_capacity(4 + data.len());
+-            body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+-            body.extend_from_slice(data);
+-            Ok(body)
+-        }
+-        _ => encoded_body(message),
+-    }
+-}
+-
+-/// Pad a client plaintext data body to the whole-page shape the sealed wire
+-/// carries (the mirror of `msg::write_padded` for `Twrite`/`Tstream`).
+-fn pad_client_body(typ: u8, body: &[u8]) -> Vec<u8> {
+-    let params_len = match typ {
+-        wire::TWRITE => 16,
+-        // Tstream: the 8-byte handle slot plus the 20-byte StreamParamBlock.
+-        wire::TSTREAM => 28,
+-        _ => return body.to_vec(),
+-    };
+-    if body.len() < params_len {
+-        return body.to_vec();
+-    }
+-    let mut out = Vec::with_capacity(body.len() + PAGE_LEN);
+-    out.extend_from_slice(&body[..params_len]);
+-    let data = &body[params_len..];
+-    out.extend_from_slice(data);
+-    let rem = data.len() % PAGE_LEN;
+-    if rem != 0 {
+-        out.resize(out.len() + (PAGE_LEN - rem), 0);
+-    }
+-    out
+-}
+-
+ /// The plaintext-to-sealed write half the client `Mnt` sends through.
+ pub(crate) struct SealedWriteIo {
+     inner: Arc<Lock<Box<dyn MntIo>>>,
+@@ -1522,7 +1481,7 @@ impl MntIo for SealedWriteIo {
+         let handle = fid.map(|f| self.sealed.handle_for(f)).unwrap_or([0u8; 8]);
+         let volatile = matches!(typ, wire::TWRITE | wire::TSTREAM)
+             && fid.is_some_and(|f| !self.sealed.page_aligned(f));
+-        let mut wire_body = if volatile { body.to_vec() } else { pad_client_body(typ, body) };
++        let mut wire_body = body.to_vec();
+         if typ == wire::TSTREAM && wire_body.len() >= 8 {
+             // The plaintext body carries the client fid in its 8-byte handle
+             // slot; the sealed header carries the server-assigned handle, and
+@@ -1618,39 +1577,15 @@ impl SealedReadIo {
+             let mut inner = self.inner.lock(&node);
+             read_exact_deadline(&mut **inner, &mut packet[4..], timeout_ms)?;
+         }
+-        let peek_tag = u16::from_le_bytes([packet[5], packet[6]]);
+-        let wants_staged = self.sealed.has_sealed_read(peek_tag)
+-            && packet[4] == wire::RREAD
+-            && wire::FrameFlags::is_page_aligned(packet[7]);
+         let (typ, tag, handle, body, ext_mask, tlvs) = {
+             let node = LockNode::new();
+             let mut session = self.sealed.session.lock(&node);
+-            let verified = if wants_staged {
+-                let unverified = wire::Unverified::new(&mut packet, session.msize())
+-                    .map_err(|_| "aeadloop: bad sealed bulk reply")?;
+-                session
+-                    .open_lane(MeshLane::BulkPage, unverified, NOW, false)
+-                    .map_err(|_| "aeadloop: client bulk receive failed")?
+-            } else if packet.len() >= 5 && packet[4] == wire::RSTREAM {
+-                session
+-                    .receive_lane(&mut packet, NOW, MeshLane::BulkPage)
+-                    .map_err(|_| "aeadloop: client receive failed")?
+-            } else {
+-                session
+-                    .receive(&mut packet, NOW)
+-                    .map_err(|_| "aeadloop: client receive failed")?
+-            };
++            let verified = self.sealed.open_reply(&mut session, &mut packet)?;
+             let header = *verified.header();
+-            if let Some((first, pager, done)) = self.sealed.take_sealed_read(header.tag) {
+-                if wants_staged {
+-                    let ciphertext = verified.body().to_vec();
+-                    let result = pager.stage_bulk(&session, &verified, &ciphertext, first);
+-                    done.complete(result);
+-                    let frame = plain_frame(wire::RREAD, header.tag, &0u32.to_le_bytes());
+-                    self.sealed.plain.lock(&node).extend(frame);
+-                    return Ok(());
+-                }
+-                done.complete(Err("aeadloop: not a page-aligned Rread"));
++            if verified.deferred_bulk() {
++                let frame = plain_frame(wire::RREAD, header.tag, &0u32.to_le_bytes());
++                self.sealed.plain.lock(&node).extend(frame);
++                return Ok(());
+             }
+             (
+                 header.typ,
+@@ -2178,6 +2113,49 @@ mod tests {
+         reset_global();
+     }
+ 
++    #[test]
++    fn small_msize_accounts_for_macs_and_volatile_and_credit_records() {
++        let table = Arc::new(FidTable::synthetic(domain_key(), 1));
++        let (r, w) = rebind_link(&table);
++        let mnt = finish_mount(r, w, 512, test_secret()).unwrap();
++        let root = crate::devmnt::attach(&mnt, b"").unwrap();
++        let root_fid = **root.mnt_fid.as_ref().unwrap();
++        let (fid, _) = mnt.walk(root_fid, b"data7").unwrap();
++        let bytes: Vec<_> = (0..4097).map(|n| (n % 251) as u8).collect();
++        assert!(mnt.write(fid, 0, &bytes[..405]).is_err());
++        assert_eq!(mnt.write(fid, 0, &bytes[..404]).unwrap(), 404);
++        assert_eq!(mnt.read(fid, 0, 4096).unwrap().len(), 512 - 76 - 16 - 4);
++        mnt.stream_open(fid, 1, msg::STREAM_OPEN_WRITE | msg::STREAM_OPEN_READ).unwrap();
++        assert_eq!(mnt.stream_write(fid, 1, 0, &bytes).unwrap(), 4097);
++        assert_eq!(mnt.stream_read(fid, 1, 0, 4096).unwrap(), bytes[..512 - 76 - 16 - 8 - 16]);
++        assert_eq!(mnt.stream_read(fid, 1, 4096, 4096).unwrap(), bytes[4096..]);
++        mnt.stream_fin(fid, 1).unwrap();
++    }
++
++    #[test]
++    fn compact_reads_and_streams_keep_control_and_bulk_lanes_distinct() {
++        let _g = global_guard();
++        reset_global();
++        assert!(maybe_start_from_cmdline("aeadloop=1"));
++        let root = attach_root(b"").unwrap();
++        let mnt = root.mnt.as_ref().unwrap();
++        let root_fid = **root.mnt_fid.as_ref().unwrap();
++        let bytes: Vec<_> = (0..4097).map(|n| (n % 251) as u8).collect();
++        for name in [b"data0", b"data7"] {
++            let (fid, _) = mnt.walk(root_fid, name).unwrap();
++            mnt.stream_open(fid, 1, msg::STREAM_OPEN_WRITE | msg::STREAM_OPEN_READ).unwrap();
++            assert_eq!(mnt.stream_write(fid, 1, 0, &bytes).unwrap(), 4097);
++            assert_eq!(mnt.stream_read(fid, 1, 4096, 4096).unwrap(), bytes[4096..]);
++            mnt.stream_fin(fid, 1).unwrap();
++            for (off, count) in [(1, 4096), (0, 1), (4096, 4096), (0, 4097), (8192, 4096)] {
++                let expected = &bytes[off.min(bytes.len())..(off + count).min(bytes.len())];
++                assert_eq!(mnt.read_quiet(fid, off as u64, count as u32).unwrap(), expected);
++            }
++        }
++        drop(root);
++        reset_global();
++    }
++
+     #[test]
+     fn aead_loop_stream_write_read_and_credit_replenish_use_real_handles() {
+         let _g = global_guard();
+@@ -2948,6 +2926,8 @@ mod tests {
+             Some(sealed.clone()),
+         );
+         mnt.set_read_timeout(10);
++        assert_eq!(mnt.read_sealed_page(1, 1, 0, pager.clone()).unwrap_err(),
++            "devmnt: a sealed page read starts on a 4 KiB boundary");
+         assert!(mnt.read_sealed_page(1, 0, 0, pager).is_err());
+         assert!(
+             sealed.sealed_reads.lock(&LockNode::new()).is_empty(),
+diff --git a/port/src/chan/msg.rs b/port/src/chan/msg.rs
+index fc40c6308631f20701bf57cba3b9aa5e00a55f5b..49e65473fd7f70ab0205bf8155872114dfbcb39e 100644
+--- a/port/src/chan/msg.rs
++++ b/port/src/chan/msg.rs
+@@ -11,11 +11,9 @@
+ //! (T-04-14).
+ //!
+ //! This module handles body layout, leaving dispatch to the endpoints.
+-//! The three data messages
+-//! (`Twrite`, `Rread`, `Rstream`) carry the D-09 two-part body: a parameter
+-//! block, then file data padded with zeros to a whole number of
+-//! [`PAGE_LEN`](super::PAGE_LEN)-byte pages, with the true length in the
+-//! parameters.  Parameters encrypt from ChaCha20 block counter 0 and data page
++//! `Rread`, `Twrite`, `Tstream` and `Rstream` carry a parameter block
++//! followed by exactly the useful data. A read request has no data tail.
++//! Parameters encrypt from ChaCha20 block counter 0 and data chunk
+ //! `i` from `1 + 64 * i` (P5); every parameter block fits one 64-byte block.
+ 
+ use alloc::vec::Vec;
+@@ -489,9 +487,9 @@ fn qid_eq(a: &Qid, b: &Qid) -> bool {
+ /// The parameter/data split of a D-09 data-message body.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct DataLayout {
+-    /// The number of leading parameter bytes before the page-aligned data.
++    /// The number of leading parameter bytes before the data.
+     pub params_len: usize,
+-    /// The number of whole [`PAGE_LEN`](super::PAGE_LEN)-byte data pages.
++    /// Local pages required, including a possible short last chunk.
+     pub pages: usize,
+ }
+ 
+@@ -501,27 +499,35 @@ pub struct DataLayout {
+ /// The transport uses this to place the keystream (parameters from block
+ /// counter 0, page `i` from `1 + 64 * i`).
+ pub fn data_layout(typ: u8, body: &[u8]) -> Option<DataLayout> {
+-    let params_len = match typ {
++    let params_len = prefix_len(typ)?;
++    let data_len = body.len().saturating_sub(params_len);
++    Some(DataLayout { params_len, pages: data_len.div_ceil(PAGE_LEN) })
++}
++
++pub(super) fn prefix_len(typ: u8) -> Option<usize> {
++    Some(match typ {
+         wire::TWRITE => 16,
++        wire::TSTREAM => 28,
+         wire::RREAD => 4,
+         wire::RSTREAM => 16,
+         _ => return None,
+-    };
+-    let data_len = body.len().saturating_sub(params_len);
+-    Some(DataLayout {
+-        params_len,
+-        pages: data_len / PAGE_LEN,
+     })
+ }
+ 
+-/// Whether a sealed body uses the `PAGE_ALIGNED` data layout.  A volatile
+-/// `EXT_QID_VOLATILITY` class forces the unpadded form even when the body
+-/// carries data (RFC §6.2, §7).
++/// Layout eligibility only: independent of lane, file offset and tail length.
+ pub fn page_aligned(typ: u8, body: &[u8], exts: &crate::chan::tlv::Exts<'_>) -> bool {
+-    if exts.qid_volatility.is_some_and(|value| value.class == 0x80) {
+-        return false;
+-    }
+-    data_layout(typ, body).is_some_and(|layout| layout.params_len < body.len())
++    eligible(typ, body.len(), exts)
++}
++
++fn eligible(typ: u8, len: usize, exts: &crate::chan::tlv::Exts<'_>) -> bool {
++    exts.qid_volatility.is_none_or(|value| value.class != 0x80)
++        && prefix_len(typ).is_some_and(|prefix| prefix < len)
++}
++
++pub(super) fn layout_matches(
++    header: &wire::Header, body_len: usize, exts: &crate::chan::tlv::Exts<'_>,
++) -> bool {
++    wire::FrameFlags::is_page_aligned(header.flags) == eligible(header.typ, body_len, exts)
+ }
+ 
+ /// The registry opcode for a message.
+@@ -682,13 +688,13 @@ pub fn encode_body(msg: &Msg, out: &mut Vec<u8>) -> crate::Result<()> {
+         }
+         Msg::Rread { data } => {
+             p32(out, data_count(data.len())?);
+-            write_padded(out, data);
++            out.extend_from_slice(data);
+         }
+         Msg::Twrite { fid, offset, data } => {
+             p32(out, *fid);
+             p64(out, *offset);
+             p32(out, data_count(data.len())?);
+-            write_padded(out, data);
++            out.extend_from_slice(data);
+         }
+         Msg::Rwrite { count } => p32(out, *count),
+         Msg::Tclunk { fid } => p32(out, *fid),
+@@ -723,13 +729,16 @@ pub fn encode_body(msg: &Msg, out: &mut Vec<u8>) -> crate::Result<()> {
+             count,
+             data,
+         } => {
++            if !data.is_empty() && data_count(data.len())? != *count {
++                return Err("chan: stream write count does not match data");
++            }
+             out.extend_from_slice(fid_handle);
+             p32(out, *stream_id);
+             p64(out, *offset);
+             p32(out, *count);
+             p16(out, *flags);
+             p16(out, 0);
+-            write_padded(out, data);
++            out.extend_from_slice(data);
+         }
+         Msg::Rstream {
+             stream_id,
+@@ -739,7 +748,7 @@ pub fn encode_body(msg: &Msg, out: &mut Vec<u8>) -> crate::Result<()> {
+             p32(out, *stream_id);
+             p64(out, *chunk_seq);
+             p32(out, data_count(data.len())?);
+-            write_padded(out, data);
++            out.extend_from_slice(data);
+         }
+         Msg::TleaseRevoke {
+             qid_path,
+@@ -793,18 +802,6 @@ pub fn encode_body(msg: &Msg, out: &mut Vec<u8>) -> crate::Result<()> {
+     Ok(())
+ }
+ 
+-/// Append zero padding so the data area is a whole number of 4096-byte pages.
+-///
+-/// The padding is written as zeros before encryption, never left stale
+-/// (T-04-15).
+-fn write_padded(out: &mut Vec<u8>, data: &[u8]) {
+-    out.extend_from_slice(data);
+-    let rem = data.len() % PAGE_LEN;
+-    if rem != 0 {
+-        out.resize(out.len() + (PAGE_LEN - rem), 0);
+-    }
+-}
+-
+ /// The 37-byte re-key body: `kind[1] generation[4] confirm[32]` (P3).
+ fn encode_rekey(
+     out: &mut Vec<u8>,
+@@ -903,65 +900,10 @@ impl<'a> Cur<'a> {
+     }
+ }
+ 
+-/// `count[4]`, then the D-09 page-aligned data area.
+-///
+-/// The receiver requires `data_len` to be a whole number of pages,
+-/// `count <= data_len < count + PAGE_LEN`, and every padding byte to be zero
+-/// (T-04-15, T-04-16).  The true bytes are returned; the padding is dropped.
++/// The caller's final `cur.done()` rejects even zero trailing bytes.
+ fn take_data(cur: &mut Cur<'_>) -> crate::Result<Vec<u8>> {
+     let count = usize::try_from(cur.u32()?).map_err(|_| "chan: data count too large")?;
+-    let data = cur.rest();
+-    if data.len() == count {
+-        // The volatile/small-body form: count bytes, no page padding.
+-        return Ok(data.to_vec());
+-    }
+-    if !data.len().is_multiple_of(PAGE_LEN) {
+-        return Err("chan: data area is not a whole number of pages");
+-    }
+-    if count > data.len() {
+-        return Err("chan: count exceeds the data area");
+-    }
+-    let bound = count
+-        .checked_add(PAGE_LEN)
+-        .ok_or("chan: data count overflows")?;
+-    if data.len() >= bound {
+-        return Err("chan: data area is more than one page beyond the count");
+-    }
+-    if data[count..].iter().any(|&b| b != 0) {
+-        return Err("chan: nonzero data padding");
+-    }
+-    Ok(data[..count].to_vec())
+-}
+-
+-/// Consume a `Tstream`'s padded data tail.  The block's `count` is the read
+-/// count for a read request and the true data length for a write, so the
+-/// padding bound is derived from it instead of the last nonzero byte.
+-fn take_stream_tail(cur: &mut Cur<'_>, count: usize) -> crate::Result<Vec<u8>> {
+-    let data = cur.rest();
+-    if data.is_empty() {
+-        // A read request carries no payload; `count` is the requested length.
+-        return Ok(Vec::new());
+-    }
+-    if data.len() == count {
+-        // The volatile/small-body form: count bytes, no page padding.
+-        return Ok(data.to_vec());
+-    }
+-    if !data.len().is_multiple_of(PAGE_LEN) {
+-        return Err("chan: stream data area is not a whole number of pages");
+-    }
+-    if count > data.len() {
+-        return Err("chan: stream count exceeds the data area");
+-    }
+-    let bound = count
+-        .checked_add(PAGE_LEN)
+-        .ok_or("chan: stream count overflows")?;
+-    if data.len() >= bound {
+-        return Err("chan: stream data area is more than one page beyond the count");
+-    }
+-    if data[count..].iter().any(|&b| b != 0) {
+-        return Err("chan: nonzero stream data padding");
+-    }
+-    Ok(data[..count].to_vec())
++    Ok(cur.bytes(count)?.to_vec())
+ }
+ 
+ /// Decode one message body of type `typ` (no `size[4] type tag[2]`).
+@@ -1082,7 +1024,12 @@ pub fn decode_body(typ: u8, body: &[u8]) -> crate::Result<Msg> {
+             let count = cur.u32()?;
+             let flags = cur.u16()?;
+             let _reserved = cur.u16()?;
+-            let data = take_stream_tail(&mut cur, count as usize)?;
++            // With no tail, count is the read request length or control credit.
++            let data = if cur.done().is_ok() {
++                Vec::new()
++            } else {
++                cur.bytes(count as usize)?.to_vec()
++            };
+             Msg::Tstream { fid_handle, stream_id, flags, offset, count, data }
+         }
+         wire::RSTREAM => Msg::Rstream {
+diff --git a/port/src/chan/transport.rs b/port/src/chan/transport.rs
+index 74b71f0ebe70d96cd211790136aa000f0b87b43a..50a36096cc10a04ad1f4a8803051401e2aad94a0 100644
+--- a/port/src/chan/transport.rs
++++ b/port/src/chan/transport.rs
+@@ -819,6 +819,10 @@ impl Handshake {
+         }
+     }
+ 
++    pub(crate) fn limit_msize(&mut self, answer: u32) {
++        self.config.msize = self.config.msize.min(answer);
++    }
++
+     /// Derive the session keys and hand back the ready [`Session`].
+     ///
+     /// The transcript hash is the HKDF salt, the secret is the input keying
+@@ -1083,7 +1087,7 @@ impl Session {
+             }
+         }
+         self.recv_window[lane as usize].commit(seq);
+-        match Verified::new_verified(header, buf) {
++        match Verified::new_verified(header, buf, lane == MeshLane::BulkPage && !decrypt_inline) {
+             Ok(verified) => Ok(verified),
+             Err(_) => {
+                 self.fail();
+@@ -1134,7 +1138,8 @@ impl Session {
+             }
+         }
+         self.recv_window[lane as usize].commit(seq);
+-        Verified::new_verified(header, buf).map_err(|_| Closed)
++        Verified::new_verified(header, buf, lane == MeshLane::BulkPage && !decrypt_inline)
++            .map_err(|_| Closed)
+     }
+ 
+     /// Bound the prefix, check header rules and probe replay state, then
+@@ -1215,6 +1220,10 @@ impl Session {
+         } else {
+             0
+         };
++        if !msg::layout_matches(&header, body_len, &extensions) {
++            self.fail();
++            return Err(Closed);
++        }
+         Ok(StagedHeader { header, extensions, body_offset: ct_start, body_len })
+     }
+ 
+@@ -1303,12 +1312,12 @@ impl Session {
+             }
+             return Err(Closed);
+         };
+-        if tlv::parse(header.ext_mask, tlv_area).is_err() {
++        let Ok(extensions) = tlv::parse(header.ext_mask, tlv_area) else {
+             if fatal {
+                 self.fail();
+             }
+             return Err(Closed);
+-        }
++        };
+         let has_payload = wire::FrameFlags::has_payload(header.flags);
+         let Some(body_end) = (if has_payload {
+             size.checked_sub(PAYLOAD_MAC_LEN)
+@@ -1320,7 +1329,7 @@ impl Session {
+             }
+             return Err(Closed);
+         };
+-        if body_end < ct_start {
++        if body_end < ct_start || !msg::layout_matches(&header, body_end - ct_start, &extensions) {
+             if fatal {
+                 self.fail();
+             }
+@@ -1329,6 +1338,19 @@ impl Session {
+         Ok((header, ct_start, body_end))
+     }
+ 
++    /// Ordinary reads can arrive on Control or BulkPage. Disambiguate by
++    /// authenticated header, without consuming a nonce or retrying a payload.
++    pub(crate) fn reply_lane(&mut self, packet: &[u8]) -> MeshLane {
++        match packet.get(4) {
++            Some(&wire::RSTREAM) => MeshLane::BulkPage,
++            Some(&wire::RREAD) if packet.get(7).copied().is_some_and(wire::FrameFlags::is_page_aligned)
++                && self.stage1_header_inner(MeshLane::BulkPage, packet, false).is_ok() => {
++                MeshLane::BulkPage
++            }
++            _ => MeshLane::Control,
++        }
++    }
++
+     /// Decrypt the parameter block of a page-aligned data body at ChaCha20
+     /// block counter 0 (RFC 9200 §6.2).  The 4 KiB data pages stay sealed.
+     pub fn decrypt_lane_prefix(
+@@ -1876,9 +1898,7 @@ impl Session {
+ 
+     /// Encode, absorb and seal one exchange message, appending its packet.
+     ///
+-    /// The absorbed frame is [`exchange_frame`] - the unpadded standard 9P2000
+-    /// form DECISION P2 hashes - while the sealed body stays the P4 body from
+-    /// `msg::encode_body`, whole 4096-byte pages included.
++    /// The transcript and the sealed packet use the same exact-count body.
+     fn send_exchange(
+         &mut self,
+         typ: u8,
+@@ -2164,37 +2184,10 @@ impl Session {
+ 
+ /// The standard 9P2000 frame the re-key transcript absorbs (DECISION P2).
+ ///
+-/// `size[4] type[1] tag[2]` then the standard body, `size` counting all of those
+-/// bytes.  For the data messages `Twrite`, `Rread` and `Rstream` the body is
+-/// written field by field little-endian with the true `count` and exactly that
+-/// many data bytes, unpadded: the page padding P4 puts on the wire is never
+-/// hashed.  The other exchange messages have no data field, so their body is
+-/// what `msg::encode_body` already gives (the standard body).
++/// `size[4] type[1] tag[2]` followed by the exact-count standard body.
+ fn exchange_frame(typ: u8, tag: u16, message: &msg::Msg) -> crate::Result<Vec<u8>> {
+     let mut body = Vec::new();
+-    match message {
+-        msg::Msg::Twrite { fid, offset, data } => {
+-            body.extend_from_slice(&fid.to_le_bytes());
+-            body.extend_from_slice(&offset.to_le_bytes());
+-            body.extend_from_slice(&data_len(data.len())?.to_le_bytes());
+-            body.extend_from_slice(data);
+-        }
+-        msg::Msg::Rread { data } => {
+-            body.extend_from_slice(&data_len(data.len())?.to_le_bytes());
+-            body.extend_from_slice(data);
+-        }
+-        msg::Msg::Rstream {
+-            stream_id,
+-            chunk_seq,
+-            data,
+-        } => {
+-            body.extend_from_slice(&stream_id.to_le_bytes());
+-            body.extend_from_slice(&chunk_seq.to_le_bytes());
+-            body.extend_from_slice(&data_len(data.len())?.to_le_bytes());
+-            body.extend_from_slice(data);
+-        }
+-        other => msg::encode_body(other, &mut body)?,
+-    }
++    msg::encode_body(message, &mut body)?;
+     let total = 7 + body.len();
+     let size =
+         u32::try_from(total).map_err(|_| "chan: exchange frame exceeds the 32-bit size field")?;
+@@ -2206,11 +2199,6 @@ fn exchange_frame(typ: u8, tag: u16, message: &msg::Msg) -> crate::Result<Vec<u8
+     Ok(frame)
+ }
+ 
+-/// A data length as the wire's 32-bit count, checked, never narrowed.
+-fn data_len(n: usize) -> crate::Result<u32> {
+-    u32::try_from(n).map_err(|_| "chan: data length exceeds 32 bits")
+-}
+-
+ /// One data page is `PAGE_LEN` bytes, which is exactly this many ChaCha20
+ /// 64-byte blocks (P5).
+ const PAGE_BLOCKS: usize = PAGE_LEN / 64;
+@@ -2275,7 +2263,7 @@ pub fn seal_packet(
+     };
+     if has_payload {
+         header.flags |= wire::FrameFlags::HAS_PAYLOAD;
+-        if msg::data_layout(typ, body).is_some_and(|layout| layout.params_len < body.len()) {
++        if msg::page_aligned(typ, body, &Exts::default()) {
+             header.flags |= wire::FrameFlags::PAGE_ALIGNED;
+         }
+     }
+@@ -2342,6 +2330,10 @@ pub fn open_packet(
+             .map_err(|_| "chan: Payload MAC does not verify")?;
+     }
+     crypt_body(&lane_keys, header.seq, header.typ, &mut buf[ct_start..body_end])?;
+-    let verified = Verified::new_verified(header, &buf)?;
++    let extensions = tlv::parse(header.ext_mask, &buf[HEADER_LEN..hdr_end])?;
++    if !msg::layout_matches(&header, body_end - ct_start, &extensions) {
++        return Err("chan: invalid data layout flag");
++    }
++    let verified = Verified::new_verified(header, &buf, false)?;
+     Ok((header.typ, header.tag, header.fid_handle, verified.body().to_vec()))
+ }
+diff --git a/port/src/chan/wire.rs b/port/src/chan/wire.rs
+index 28e12b6e0a0bf55e119a7aa684c878e816197869..7e546071f89c5ab36f1e0bf6572fb6eea2996fc9 100644
+--- a/port/src/chan/wire.rs
++++ b/port/src/chan/wire.rs
+@@ -128,6 +128,20 @@ pub fn packet_len(tlv_len: usize, body_len: usize, msize: u32) -> crate::Result<
+     Ok(size)
+ }
+ 
++/// Useful bytes remaining after the sealed envelope, padded TLVs and fixed fields.
++pub(crate) fn data_capacity(msize: u32, typ: u8, volatile: bool) -> u32 {
++    let Some(prefix) = super::msg::prefix_len(typ) else { return 0 };
++    let exts = super::tlv::Exts {
++        qid_volatility: volatile.then_some(super::tlv::QidVolatility {
++            class: 0x80, lease_gen: 0, granted_mode: 0,
++        }),
++        stream_prio: (typ == RSTREAM).then_some(0),
++        ..Default::default()
++    };
++    let overhead = packet_len(exts.encoded_len(), prefix, u32::MAX).unwrap_or(u32::MAX);
++    msize.min(MAX_MSIZE_CEILING).saturating_sub(overhead)
++}
++
+ // ---------------------------------------------------------------------------
+ // The opcode registry (WIRE-06, D-28; fcall.h and RFC section 6.1)
+ // ---------------------------------------------------------------------------
+@@ -310,6 +324,7 @@ impl<'a> Unverified<'a> {
+ /// defers decryption.
+ pub struct Verified<'a> {
+     header: Header,
++    deferred_bulk: bool,
+     tlvs: &'a [u8],
+     body: &'a [u8],
+ }
+@@ -321,7 +336,9 @@ impl<'a> Verified<'a> {
+     /// The header's `ext_len` splits the cleartext TLV area from the
+     /// body, skipping the Header MAC. Both slices are bounds-checked against a
+     /// packet whose length the transport already validated.
+-    pub(crate) fn new_verified(header: Header, packet: &'a [u8]) -> crate::Result<Verified<'a>> {
++    pub(crate) fn new_verified(
++        header: Header, packet: &'a [u8], deferred_bulk: bool,
++    ) -> crate::Result<Verified<'a>> {
+         let size = header.size as usize;
+         if size < HEADER_LEN + HEADER_MAC_LEN {
+             return Err("chan: verified packet length below the header MAC");
+@@ -344,7 +361,12 @@ impl<'a> Verified<'a> {
+         let Some(body) = packet.get(body_start..body_end) else {
+             return Err("chan: body runs past the packet");
+         };
+-        Ok(Verified { header, tlvs, body })
++        Ok(Verified { header, tlvs, body, deferred_bulk })
++    }
++
++    /// Only authenticated BulkPage ciphertext can back a lazy fault.
++    pub(crate) fn deferred_bulk(&self) -> bool {
++        self.deferred_bulk
+     }
+ 
+     /// The verified header.
+@@ -417,6 +439,9 @@ pub fn check_header(header: &Header, packet_len: usize) -> crate::Result<()> {
+     if packet_len < min_len {
+         return Err("chan: packet below its structural length");
+     }
++    if has_payload != (packet_len > min_len) {
++        return Err("chan: HAS_PAYLOAD disagrees with body length");
++    }
+     // D-12: the capability bit is the discriminator between the two handle
+     // kinds, and a stateful handle is never all zero because its generation
+     // is never zero.
+@@ -431,7 +456,8 @@ pub fn check_header(header: &Header, packet_len: usize) -> crate::Result<()> {
+ pub struct FrameFlags(pub u8);
+ 
+ impl FrameFlags {
+-    /// The ciphertext body is a parameter block plus whole 4 KiB pages.
++    /// Nonvolatile data follows the prefix, in chunks up to 4 KiB. No lane
++    /// or physical/file alignment is implied.
+     pub const PAGE_ALIGNED: u8 = 1 << 0;
+     /// The frame carries a non-empty ciphertext body and a Payload MAC.
+     pub const HAS_PAYLOAD: u8 = 1 << 1;
+@@ -461,7 +487,7 @@ impl FrameFlags {
+         flags & Self::HAS_PAYLOAD != 0
+     }
+ 
+-    /// Whether the payload is page-aligned.
++    /// Whether the payload is eligible for page-chunk staging.
+     pub const fn is_page_aligned(flags: u8) -> bool {
+         flags & Self::PAGE_ALIGNED != 0
+     }
+diff --git a/port/src/devmnt.rs b/port/src/devmnt.rs
+index 00ca22bdd7689f721e99575e2be042df088a321a..a65e4dcc66c814cc986623ba3fea93fb85e0aefc 100644
+--- a/port/src/devmnt.rs
++++ b/port/src/devmnt.rs
+@@ -46,6 +46,7 @@ use crate::pager_bridge::{BulkPagePager, StagedBulk};
+ 
+ use crate::Result;
+ use crate::chan::msg::{self, Msg};
++use crate::chan::wire;
+ use crate::chan::transport::{
+     ExchangeStep, Handshake, LaneScheduler, Role, Session, SessionExchange,
+ };
+@@ -260,7 +261,7 @@ fn lane_of(typ: u8) -> MeshLane {
+ const STREAM_CHUNK: usize = 4096;
+ 
+ /// Encode one `Tstream` body: `fid_handle[8] stream_id[4] offset[8]
+-/// count[4] flags[2] reserved[2] data[padded to 4 KiB]`.
++/// count[4] flags[2] reserved[2] data[count]` (no tail on reads).
+ fn stream_body(
+     fid: u32,
+     stream_id: u32,
+@@ -269,7 +270,7 @@ fn stream_body(
+     count: u32,
+     data: &[u8],
+ ) -> Vec<u8> {
+-    let mut body = Vec::with_capacity(28 + data.len() + STREAM_CHUNK);
++    let mut body = Vec::with_capacity(28 + data.len());
+     body.extend_from_slice(&(fid as u64).to_le_bytes());
+     pw32(&mut body, stream_id);
+     pw64(&mut body, offset);
+@@ -277,15 +278,11 @@ fn stream_body(
+     pw16(&mut body, flags);
+     pw16(&mut body, 0);
+     body.extend_from_slice(data);
+-    let rem = data.len() % STREAM_CHUNK;
+-    if rem != 0 {
+-        body.resize(body.len() + (STREAM_CHUNK - rem), 0);
+-    }
+     body
+ }
+ 
+ /// Parse one plaintext `Rstream` reply: stream id, committed cursor, count,
+-/// data and the zero padding the sealed codec appends.
++/// then exactly count bytes.
+ fn parse_stream_reply(reply: &[u8], stream_id: u32) -> Result<(Vec<u8>, u64)> {
+     if reply.len() < 7 || reply[4] != RSTREAM {
+         return Err("devmnt: stream reply is not an Rstream");
+@@ -301,13 +298,6 @@ fn parse_stream_reply(reply: &[u8], stream_id: u32) -> Result<(Vec<u8>, u64)> {
+         return Err("devmnt: stream reply count overruns the body");
+     }
+     let data = cur.bytes(count)?.to_vec();
+-    let pad = cur.remaining();
+-    if pad >= STREAM_CHUNK {
+-        return Err("devmnt: stream reply has more than one page of padding");
+-    }
+-    if cur.bytes(pad)?.iter().any(|&b| b != 0) {
+-        return Err("devmnt: stream reply has nonzero padding");
+-    }
+     cur.done()?;
+     Ok((data, committed))
+ }
+@@ -570,8 +560,7 @@ impl Volatility {
+         cache.mark_dirty(qid, offset);
+     }
+ 
+-    /// Whether `fid`'s data may use page-aligned frames: volatile qids
+-    /// travel unpadded (RFC §6.2/§7).
++    /// Whether `fid` may use page chunks (volatile qids never stage).
+     pub fn page_aligned(&self, fid: u32) -> bool {
+         let node = LockNode::new();
+         self.classes
+@@ -1290,6 +1279,9 @@ impl Mnt {
+         let Some(transport) = &self.sealed_transport else {
+             return Err("devmnt: sealed pages on a plain mount");
+         };
++        if self.volatility.as_ref().is_some_and(|v| !v.page_aligned(fid)) {
++            return Err("devmnt: volatile reads cannot be staged");
++        }
+         if !file_off.is_multiple_of(STREAM_CHUNK as u64) {
+             return Err("devmnt: a sealed page read starts on a 4 KiB boundary");
+         }
+@@ -1711,7 +1703,7 @@ impl Mnt {
+         cur.done()?;
+         // `iounit` is the max single write. Libdraw sizes complete draw messages
+         // from it, so zero and oversized values must resolve to the RPC data cap.
+-        let cap = rpc_data_cap(self.msize) as u32;
++        let cap = self.rpc_data_cap() as u32;
+         let iounit = if iounit == 0 || iounit > cap { cap } else { iounit };
+         if let Some(volatility) = &self.volatility {
+             volatility.note_fid(fid, qid.path);
+@@ -1719,6 +1711,20 @@ impl Mnt {
+         Ok((qid, iounit))
+     }
+ 
++    fn rpc_data_cap(&self) -> usize {
++        let cap = rpc_data_cap(self.msize);
++        if self.sealed_transport.is_none() {
++            return cap;
++        }
++        // Reserve the larger of Twrite/Rread plus a possible volatility TLV.
++        cap.min(wire::data_capacity(self.msize, TWRITE, true) as usize)
++    }
++
++    fn sealed_capacity(&self, fid: u32, typ: u8) -> u32 {
++        let volatile = self.volatility.as_ref().is_some_and(|v| !v.page_aligned(fid));
++        wire::data_capacity(self.msize, typ, volatile)
++    }
++
+     /// One Tread RPC (donor mntrdwr's inner loop): the CHAN-level read
+     /// clamps count to the era's per-RPC bound; the reply's count must
+     /// exactly cover the message body (convM2S's exact-size check) and is
+@@ -1744,6 +1750,11 @@ impl Mnt {
+     }
+ 
+     fn read_uncached(&self, fid: u32, off: u64, count: u32, allow_rekey: bool) -> Result<Vec<u8>> {
++        let count = if self.sealed_transport.is_some() {
++            count.min(self.sealed_capacity(fid, RREAD))
++        } else {
++            count
++        };
+         let tag = self.alloc_tag();
+         let mut body = Vec::new();
+         pw32(&mut body, fid);
+@@ -1773,6 +1784,9 @@ impl Mnt {
+     /// by the caller to the era's per-RPC bound; the reply's count is
+     /// clamped to the request (the donor's silent clamp).
+     pub fn write(&self, fid: u32, off: u64, data: &[u8]) -> Result<u32> {
++        if self.sealed_transport.is_some() && data.len() > self.sealed_capacity(fid, TWRITE) as usize {
++            return Err("devmnt: sealed write exceeds msize");
++        }
+         let tag = self.alloc_tag();
+         let mut body = Vec::new();
+         pw32(&mut body, fid);
+@@ -1838,7 +1852,11 @@ impl Mnt {
+                 return Ok(written);
+             }
+             let start = (state.committed - offset) as usize;
+-            let chunk = (data.len() - start).min(STREAM_CHUNK);
++            let chunk = (data.len() - start).min(STREAM_CHUNK)
++                .min(self.sealed_capacity(fid, TSTREAM) as usize);
++            if chunk == 0 {
++                return Err("devmnt: msize too small for stream data");
++            }
+             if state.credit < chunk as u32 {
+                 // The window is exhausted: an empty credit frame asks the
+                 // receiver to advertise a fresh window (the RFC's pause).
+@@ -1877,6 +1895,7 @@ impl Mnt {
+     pub fn stream_read(&self, fid: u32, stream_id: u32, offset: u64, count: u32) -> Result<Vec<u8>> {
+         let key = (fid, stream_id);
+         let state = self.stream_state(key)?;
++        let count = count.min(self.sealed_capacity(fid, RSTREAM));
+         if state.credit < count {
+             let (_, credit) = self.stream_control(
+                 fid,
+@@ -1890,6 +1909,9 @@ impl Mnt {
+             }
+         }
+         let (data, committed) = self.stream_data(fid, stream_id, offset, count, &[])?;
++        if data.len() > count as usize {
++            return Err("devmnt: stream read exceeds requested count");
++        }
+         let credit = self.credit_for(stream_id, state.credit.saturating_sub(data.len() as u32));
+         self.set_stream_state(key, StreamSend { credit, committed, flags: state.flags });
+         Ok(data)
+@@ -1995,7 +2017,7 @@ impl Mnt {
+         let iounit = cur.u32()?;
+         cur.done()?;
+         // Apply the same single-RPC `iounit` limit as `Topen`.
+-        let cap = rpc_data_cap(self.msize) as u32;
++        let cap = self.rpc_data_cap() as u32;
+         let iounit = if iounit == 0 || iounit > cap { cap } else { iounit };
+         Ok((qid, iounit))
+     }
+@@ -2303,6 +2325,7 @@ impl ClientBootstrapDriver {
+         self.handshake.absorb_plain(frame);
+         if frame.get(4) == Some(&crate::chan::wire::RVERSION) && frame.len() >= 13 {
+             self.msize = u32::from_le_bytes(frame[7..11].try_into().unwrap());
++            self.handshake.limit_msize(self.msize);
+             let vlen = u16::from_le_bytes([frame[11], frame[12]]) as usize;
+             let epoch_at = 13 + vlen;
+             if frame.len() >= epoch_at + 2 {
+@@ -2460,7 +2483,7 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+     let Some(fid) = &c.mnt_fid else {
+         return Err("devmnt: read of an fid-less chan");
+     };
+-    let cap = rpc_data_cap(mnt.msize());
++    let cap = mnt.rpc_data_cap();
+     let mut off = if offset == u64::MAX { c.offset } else { offset };
+     let mut done = 0usize;
+     // Do-while, the write loop's donor-faithful shape (mntrdwr runs at
+@@ -2493,7 +2516,7 @@ pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
+     let Some(fid) = &c.mnt_fid else {
+         return Err("devmnt: write of an fid-less chan");
+     };
+-    let cap = rpc_data_cap(mnt.msize());
++    let cap = mnt.rpc_data_cap();
+     let mut off = if offset == u64::MAX { c.offset } else { offset };
+     let mut done = 0usize;
+     // The donor mntrdwr is a do-while: AT LEAST ONE rpc goes out even
+@@ -2682,7 +2705,7 @@ fn pread_inner(c: &Chan, off: u64, dst: &mut [u8], quiet: bool) -> Result<usize>
+     let Some(fid) = &c.mnt_fid else {
+         return Err("devmnt: read of an fid-less chan");
+     };
+-    let rpc_cap = rpc_data_cap(mnt.msize());
++    let rpc_cap = mnt.rpc_data_cap();
+     let mut got = 0usize;
+     while got < dst.len() {
+         let want = (dst.len() - got).min(rpc_cap);
+@@ -2697,7 +2720,7 @@ fn pread_inner(c: &Chan, off: u64, dst: &mut [u8], quiet: bool) -> Result<usize>
+         let n = data.len().min(dst.len() - got);
+         dst[got..got + n].copy_from_slice(&data[..n]);
+         got += n;
+-        if data.len() < want {
++        if !quiet && data.len() < want {
+             break;
+         }
+     }
+@@ -2714,16 +2737,15 @@ fn read_extend(
+     cap: usize,
+     quiet: bool,
+ ) -> Result<u64> {
+-    let rpc_cap = rpc_data_cap(mnt.msize());
++    let rpc_cap = mnt.rpc_data_cap();
+     loop {
+         if let Some(end) = end
+             && at >= end
+         {
+             return Ok(at);
+         }
+-        if out.len() >= cap {
+-            return Err("devmnt: file too large to stage for exec");
+-        }
++        // An exact-cap image still needs a one-byte EOF probe.
++        let rpc_cap = rpc_cap.min(cap.saturating_sub(out.len()).saturating_add(1));
+         let room = end.map_or(rpc_cap, |end| (end - at).min(rpc_cap as u64) as usize);
+         let want = room.max(1);
+         let data = if quiet {
+@@ -2739,7 +2761,7 @@ fn read_extend(
+         }
+         out.extend_from_slice(&data);
+         at += data.len() as u64;
+-        if data.len() < want {
++        if !quiet && data.len() < want {
+             return Ok(at);
+         }
+     }
+@@ -2806,12 +2828,17 @@ pub fn read_sealed_pages(
+     };
+     let mut last = None;
+     for page in 0..page_count {
+-        last = Some(mnt.read_sealed_page(
++        let staged = mnt.read_sealed_page(
+             **fid,
+-            file_off + page as u64 * STREAM_CHUNK as u64,
++            file_off.checked_add(page as u64 * STREAM_CHUNK as u64)
++                .ok_or("devmnt: sealed offset overflow")?,
+             page as usize,
+             Arc::clone(&pager),
+-        )?);
++        )?;
++        if page + 1 < page_count && staged.data_len() as usize != STREAM_CHUNK {
++            return Err("devmnt: short interior sealed page");
++        }
++        last = Some(staged);
+     }
+     last.ok_or("devmnt: no sealed pages requested")
+ }
+@@ -2829,7 +2856,7 @@ pub fn read_all(c: &Chan, cap: usize) -> Result<Vec<u8>> {
+     let Some(fid) = &c.mnt_fid else {
+         return Err("devmnt: read of an fid-less chan");
+     };
+-    let rpc_cap = rpc_data_cap(mnt.msize());
++    let rpc_cap = mnt.rpc_data_cap();
+     let mut out = Vec::new();
+     loop {
+         // want is always ≥ 1 here: out.len() ≤ cap (a larger length
+diff --git a/port/src/exportfs.rs b/port/src/exportfs.rs
+index d46082b9454bd073b5dd08003a9430e2798a51e8..0a82a91e2f4d665e0e4f5b6078b57cdc4974b076 100644
+--- a/port/src/exportfs.rs
++++ b/port/src/exportfs.rs
+@@ -305,7 +305,13 @@ impl StreamEngine {
+         if !stream.readable {
+             return Err("stream is not open for reading");
+         }
+-        let data = vfs.read(&stream.qid, *offset, *count)?;
++        let volatile = vfs.volatility(&stream.qid) == VolatilityClass::Volatile;
++        let cap = wire::data_capacity(self.ceiling, wire::RSTREAM, volatile);
++        let want = (*count).min(cap);
++        let data = vfs.read(&stream.qid, *offset, want)?;
++        if data.len() > want as usize {
++            return Err("stream read exceeds requested count");
++        }
+         let credit = stream.credit.saturating_sub(data.len() as u32);
+         let state = self.streams.get_mut(stream_id).ok_or("stream is not open")?;
+         state.credit = credit;
+@@ -520,6 +526,7 @@ impl ServerBootstrapDriver {
+                 }
+                 let answer = msize.min(self.msize);
+                 self.msize = answer;
++                self.handshake.limit_msize(answer);
+                 let reply = plain_aead_rversion(tag, answer, self.epoch)?;
+                 self.handshake.absorb_plain(frame);
+                 self.handshake.absorb_plain(&reply);
+@@ -654,6 +661,7 @@ impl ExportSession {
+         let ExportSession { session, msize, .. } = other;
+         self.session = session;
+         self.msize = msize;
++        self.streams.ceiling = msize;
+         self.generation = 0;
+     }
+ 
+@@ -1214,7 +1222,7 @@ impl ExportSession {
+             chunk_seq: reply.committed,
+             data: reply.data,
+         };
+-        let body = if volatile { msg_body_unpadded(&reply)? } else { msg_body(&reply)? };
++        let body = msg_body(&reply)?;
+         let exts = Exts {
+             stream_prio: Some((2u32 << 30) | credit),
+             qid_volatility: volatile.then_some(QidVolatility {
+@@ -1490,9 +1498,7 @@ impl ExportSession {
+                 .is_some_and(|qid| vfs.volatility(qid) == VolatilityClass::Volatile),
+             _ => false,
+         };
+-        // A whole-page OEXEC read is eligible for the bulk lane: its offset is
+-        // page-aligned and it asks for at least one full page.  The exec ingress
+-        // opens it with `decrypt_inline = false` and stages the sealed pages.
++        // Select the lane by request; a short nonempty response stays on it.
+         let bulk_read = match &message {
+             Msg::Tread { offset, count, .. } => *offset % crate::chan::PAGE_LEN as u64 == 0
+                 && *count >= crate::chan::PAGE_LEN as u32,
+@@ -1547,6 +1553,10 @@ impl ExportSession {
+             Ok(action) => action,
+             Err(ename) => return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]),
+         };
++        let mut message = message;
++        if let Msg::Tread { count, .. } = &mut message {
++            *count = (*count).min(wire::data_capacity(self.msize, wire::RREAD, read_volatile));
++        }
+         let (reply_type, reply) = match dispatch_base(message, &mut self.fids, vfs, self.msize) {
+             Ok(pair) => pair,
+             Err(ename) => {
+@@ -1624,13 +1634,14 @@ impl ExportSession {
+             && !read_volatile
+             && reply_type == wire::RREAD
+             && matches!(&reply, Msg::Rread { data } if !data.is_empty());
+-        let body = if read_volatile {
+-            msg_body_unpadded(&reply)?
+-        } else {
+-            msg_body(&reply)?
+-        };
++        let body = msg_body(&reply)?;
+         let cap_token = self.cap_token;
+-        let exts = reply_volatility(&reply, vfs, &cap_token);
++        let mut exts = reply_volatility(&reply, vfs, &cap_token);
++        if read_volatile {
++            exts.qid_volatility = Some(QidVolatility {
++                class: VolatilityClass::Volatile.as_byte(), lease_gen: 0, granted_mode: 0,
++            });
++        }
+         let reply_handle = match &reply {
+             Msg::Rattach { .. } | Msg::Rwalk { .. } | Msg::Rcreate { .. } => {
+                 new_fid.map(|fid| self.peek_handle(fid).to_wire()).unwrap_or(handle)
+@@ -1733,7 +1744,11 @@ pub(crate) fn dispatch_base(
+                 let Some(qid) = fids.get(&fid).copied() else {
+                     return Err("bad fid");
+                 };
+-                let data = vfs.read(&qid, offset, count.min(msize))?;
++                let want = count.min(msize);
++                let data = vfs.read(&qid, offset, want)?;
++                if data.len() > want as usize {
++                    return Err("read exceeds requested count");
++                }
+                 (wire::RREAD, Msg::Rread { data })
+             }
+             Msg::Twrite { fid, offset, data } => {
+@@ -1996,26 +2011,6 @@ fn msg_body(message: &Msg) -> core::result::Result<Vec<u8>, MntAuthError> {
+     Ok(out)
+ }
+ 
+-/// The unpadded body of a volatile data reply (RFC §6.2/§7): no page
+-/// padding, with `count` still recording the true length.
+-fn msg_body_unpadded(message: &Msg) -> core::result::Result<Vec<u8>, MntAuthError> {
+-    let mut out = Vec::new();
+-    match message {
+-        Msg::Rread { data } => {
+-            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+-            out.extend_from_slice(data);
+-        }
+-        Msg::Rstream { stream_id, chunk_seq, data } => {
+-            out.extend_from_slice(&stream_id.to_le_bytes());
+-            out.extend_from_slice(&chunk_seq.to_le_bytes());
+-            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+-            out.extend_from_slice(data);
+-        }
+-        _ => return msg_body(message),
+-    }
+-    Ok(out)
+-}
+-
+ /// Frame one cleartext message.
+ fn plain_frame(typ: u8, tag: u16, body: &[u8]) -> Vec<u8> {
+     let mut out = Vec::with_capacity(7 + body.len());
+@@ -2065,7 +2060,7 @@ pub fn serve_connection(
+         write_frame(&mut *io_w, &reply)?;
+         if let Some(mut session) = session {
+             loop {
+-                let mut packet = match read_frame(&mut *io_r, msize) {
++                let mut packet = match read_frame(&mut *io_r, session.msize()) {
+                     Ok(packet) => packet,
+                     Err(_) => return Ok(()),
+                 };
+@@ -2165,4 +2160,3 @@ mod tests {
+         assert_eq!(status, 0, "a seam session with no capability accepts its handle");
+     }
+ }
+-
+diff --git a/port/src/pager_bridge.rs b/port/src/pager_bridge.rs
+index d730ae5a7cf4942ed7ce465b527a7ecac78e5c77..e2e1870f7a60ff120df72a228c31e59f387cf941 100644
+--- a/port/src/pager_bridge.rs
++++ b/port/src/pager_bridge.rs
+@@ -101,10 +101,38 @@ pub struct StagedBulk {
+ impl StagedBulk {
+     /// The `count_le` of an `Rread`, or the data length of an `Rstream`.
+     pub fn data_len(&self) -> u32 {
+-        if self.param_len < 4 {
+-            return 0;
++        let at = match self.param_len {
++            4 => 0,
++            16 => 12,
++            _ => return 0,
++        };
++        u32::from_le_bytes(self.params[at..at + 4].try_into().expect("four count bytes"))
++    }
++
++    fn inspect(session: &Session, verified: &Verified<'_>, ciphertext: &[u8]) -> crate::Result<Self> {
++        let header = verified.header();
++        if !verified.deferred_bulk() || !FrameFlags::is_page_aligned(header.flags)
++            || ciphertext != verified.body()
++        {
++            return Err("pager_bridge: expected verified BulkPage ciphertext");
+         }
+-        u32::from_le_bytes([self.params[0], self.params[1], self.params[2], self.params[3]])
++        if !matches!(header.typ, wire::RREAD | wire::RSTREAM) {
++            return Err("pager_bridge: BulkPage data opcode is not Rread/Rstream");
++        }
++        let layout = msg::data_layout(header.typ, ciphertext).ok_or("pager_bridge: missing layout")?;
++        let param_len = layout.params_len;
++        if ciphertext.len() <= param_len {
++            return Err("pager_bridge: missing data");
++        }
++        let len = ciphertext.len() - param_len;
++        let mut params = [0u8; MAX_PARAMS_LEN];
++        params[..param_len].copy_from_slice(&ciphertext[..param_len]);
++        session.decrypt_lane_prefix(MeshLane::BulkPage, header.seq, &mut params[..param_len])?;
++        let staged = Self { pages: layout.pages, params, param_len };
++        if staged.data_len() as usize != len {
++            return Err("pager_bridge: count does not match verified ciphertext");
++        }
++        Ok(staged)
+     }
+ }
+ 
+@@ -113,7 +141,8 @@ impl StagedBulk {
+ ///
+ /// `ciphertext` is the packet's body as opened with `decrypt_inline = false`.
+ /// `frame_pfns[i]` receives data page `i`; `base_vpage_idx` is the segment's
+-/// virtual page for the packet's first page.
++/// virtual page for the packet's first page. The caller owns the supplied
++/// frames and any superseded sealed frames.
+ #[allow(clippy::too_many_arguments)]
+ pub fn stage_verified_bulk<const PAGES: usize, S: IngressFrameSink>(
+     session: &Session,
+@@ -125,15 +154,18 @@ pub fn stage_verified_bulk<const PAGES: usize, S: IngressFrameSink>(
+     sink: &S,
+     backing: &AeadBackingTable<PAGES>,
+ ) -> crate::Result<StagedBulk> {
++    let staged = StagedBulk::inspect(session, verified, ciphertext)?;
+     stage_verified_bulk_counted(
+         session,
+         mount_id,
+         verified,
+-        ciphertext,
++        staged,
++        staged.data_len() as usize,
+         frame_pfns,
+         base_vpage_idx,
+         sink,
+         backing,
++        |_| {},
+     )
+     .map_err(|(err, _)| err)
+ }
+@@ -143,26 +175,16 @@ fn stage_verified_bulk_counted<const PAGES: usize, S: IngressFrameSink>(
+     session: &Session,
+     mount_id: u16,
+     verified: &Verified<'_>,
+-    ciphertext: &[u8],
++    staged: StagedBulk,
++    mapped_len: usize,
+     frame_pfns: &[u32],
+     base_vpage_idx: usize,
+     sink: &S,
+     backing: &AeadBackingTable<PAGES>,
++    release: impl Fn(u32),
+ ) -> core::result::Result<StagedBulk, (&'static str, usize)> {
+     let header = verified.header();
+-    if !FrameFlags::is_page_aligned(header.flags) {
+-        return Err(("pager_bridge: not a PAGE_ALIGNED frame", 0));
+-    }
+-    let op = header.typ;
+-    let param_len = match op {
+-        wire::RREAD => 4,
+-        wire::RSTREAM => 16,
+-        _ => return Err(("pager_bridge: BulkPage data opcode is not Rread/Rstream", 0)),
+-    };
+-    if ciphertext.len() < param_len || !(ciphertext.len() - param_len).is_multiple_of(PAGE_SIZE) {
+-        return Err(("pager_bridge: page-aligned body is not params plus whole pages", 0));
+-    }
+-    let pages = (ciphertext.len() - param_len) / PAGE_SIZE;
++    let pages = staged.pages;
+     if frame_pfns.len() < pages {
+         return Err(("pager_bridge: fewer DMA frames than pages", 0));
+     }
+@@ -173,40 +195,39 @@ fn stage_verified_bulk_counted<const PAGES: usize, S: IngressFrameSink>(
+         return Err(("pager_bridge: backing slot is contended or out of range", 0));
+     }
+ 
+-    let seq = header.seq;
+-    let mut params = [0u8; MAX_PARAMS_LEN];
+-    params[..param_len].copy_from_slice(&ciphertext[..param_len]);
+-    session
+-        .decrypt_lane_prefix(MeshLane::BulkPage, seq, &mut params[..param_len])
+-        .map_err(|_| ("pager_bridge: parameter block decrypt failed", 0))?;
+-
++    let data = &verified.body()[staged.param_len..][..mapped_len];
+     let generation = session.generation();
+-    for (idx, &pfn) in frame_pfns.iter().take(pages).enumerate() {
++    for (idx, (chunk, &pfn)) in data.chunks(PAGE_SIZE).zip(frame_pfns).enumerate() {
+         let Ok(pkt_page_idx) = u32::try_from(idx) else {
+             return Err(("pager_bridge: packet page index overflow", idx));
+         };
+-        let start = param_len + idx * PAGE_SIZE;
+-        let page: &[u8; PAGE_SIZE] = ciphertext[start..start + PAGE_SIZE]
+-            .try_into()
+-            .expect("the page slice is PAGE_SIZE bytes");
+-        sink.write_cipher_frame(pfn, page);
++        if let Ok(page) = chunk.try_into() {
++            sink.write_cipher_frame(pfn, page);
++        } else {
++            let mut local = alloc::vec![0; PAGE_SIZE];
++            local[..chunk.len()].copy_from_slice(chunk);
++            sink.write_cipher_frame(pfn, local.as_slice().try_into().expect("one local frame"));
++        }
+         let ticket = SealedPageTicket {
+             mount_id,
+             lane_id: MeshLane::BulkPage as u8,
+             flags: header.flags,
+             key_gen: generation,
+-            packet_seq: seq,
++            packet_seq: header.seq,
+             pkt_page_idx,
++            valid_len: chunk.len() as u16,
+             cipher_pfn: pfn,
+         };
+         if ticket.checked_chacha_block_counter().is_none() {
+             return Err(("pager_bridge: packet page counter overflow", idx));
+         }
+-        if !backing.stage_verified_ciphertext(base_vpage_idx + idx, ticket) {
+-            return Err(("pager_bridge: backing slot is contended or out of range", idx));
++        match backing.stage_before_mapping(base_vpage_idx + idx, ticket) {
++            Ok(Some(old)) if old != pfn => release(old),
++            Ok(_) => {}
++            Err(_) => return Err(("pager_bridge: backing slot unavailable", idx)),
+         }
+     }
+-    Ok(StagedBulk { pages, params, param_len })
++    Ok(staged)
+ }
+ 
+ /// A materializer over a fixed RX key snapshot.
+@@ -239,11 +260,16 @@ impl<A: ArchFaultCommit> SealedFrameMaterializer for SessionPageMaterializer<'_,
+         let counter = ticket
+             .checked_chacha_block_counter()
+             .ok_or(PagerFaultError::FrameAllocFailed)?;
++        let valid = usize::from(ticket.valid_len);
++        if !(1..=PAGE_SIZE).contains(&valid) {
++            return Err(PagerFaultError::UnmappedSlot);
++        }
+         let mut page = [0u8; PAGE_SIZE];
+         self.arch.read_cipher_frame(ticket.cipher_pfn, &mut page);
+         self.keys[lane as usize]
+-            .keystream(ticket.packet_seq, counter, &mut page)
++            .keystream(ticket.packet_seq, counter, &mut page[..valid])
+             .map_err(|_| PagerFaultError::FrameAllocFailed)?;
++        page[valid..].fill(0);
+         self.arch.commit_dual_path_and_scrub(dst_pfn, &page, hot_cache_line.min(63));
+         page.fill(0);
+         Ok(())
+@@ -308,6 +334,7 @@ pub struct SealedSegmentPager<const PAGES: usize, A: ArchFaultCommit> {
+     /// Materialize a fault over the frame that holds the ciphertext (the
+     /// exec path owns one frame per staged page).
+     in_place: bool,
++    image_len: Option<usize>,
+     /// Pages whose materialized frame a user mapping now owns.
+     mapped: Vec<core::sync::atomic::AtomicBool>,
+ }
+@@ -333,6 +360,7 @@ impl<const PAGES: usize, A: ArchFaultCommit> SealedSegmentPager<PAGES, A> {
+             keys: Lock::new("pager_bridge.keys", Some((keys, generation))),
+             arch,
+             in_place,
++            image_len: None,
+             mapped: (0..PAGES).map(|_| core::sync::atomic::AtomicBool::new(false)).collect(),
+         }
+     }
+@@ -343,6 +371,18 @@ impl<const PAGES: usize, A: ArchFaultCommit> SealedSegmentPager<PAGES, A> {
+     }
+ }
+ 
++impl<A: ArchFaultCommit> SealedSegmentPager<1, A> {
++    /// An image segment can end before the file page does. Never expose the
++    /// next segment's bytes or turn a short read into a zero-filled mapping.
++    pub fn for_image_page(mut self, len: usize) -> crate::Result<Self> {
++        if !(1..=PAGE_SIZE).contains(&len) {
++            return Err("pager_bridge: bad image page length");
++        }
++        self.image_len = Some(len);
++        Ok(self)
++    }
++}
++
+ impl<const PAGES: usize, A: ArchFaultCommit + IngressFrameSink> BulkPagePager
+     for SealedSegmentPager<PAGES, A>
+ {
+@@ -400,15 +440,18 @@ impl<const PAGES: usize, A: ArchFaultCommit + IngressFrameSink> BulkPagePager
+         ciphertext: &[u8],
+         first_vpage: usize,
+     ) -> crate::Result<StagedBulk> {
+-        if verified.header().typ != wire::RREAD
+-            || ciphertext.len() < 4
+-            || !(ciphertext.len() - 4).is_multiple_of(PAGE_SIZE)
+-        {
+-            return Err("pager_bridge: staging wants a page-aligned Rread");
++        let staged = StagedBulk::inspect(session, verified, ciphertext)?;
++        let pages = staged.pages;
++        let mapped_len = self.image_len.unwrap_or(staged.data_len() as usize);
++        if verified.header().typ != wire::RREAD || mapped_len > staged.data_len() as usize {
++            return Err("pager_bridge: missing required image bytes");
++        }
++        if first_vpage < self.base_vpage_idx || first_vpage.checked_add(pages).is_none_or(|end| end > PAGES) {
++            return Err("pager_bridge: staging outside segment");
+         }
+-        let pages = (ciphertext.len() - 4) / PAGE_SIZE;
+-        if pages == 0 {
+-            return Err("pager_bridge: staging wants at least one page");
++        let first = first_vpage - self.base_vpage_idx;
++        if self.mapped[first..first + pages].iter().any(|flag| flag.load(core::sync::atomic::Ordering::Acquire)) {
++            return Err("pager_bridge: cannot replace mapped frames");
+         }
+         let mut pfns = Vec::with_capacity(pages);
+         for _ in 0..pages {
+@@ -420,43 +463,20 @@ impl<const PAGES: usize, A: ArchFaultCommit + IngressFrameSink> BulkPagePager
+             };
+             pfns.push(pfn);
+         }
+-        // Pre- collect any superseded unmapped frames in the target range so
+-        // restaging a slot never leaks its prior frame.
+-        let mut superseded = Vec::new();
+-        if let Some(end_vpage) = first_vpage.checked_add(pages)
+-            && end_vpage <= PAGES
+-        {
+-            for i in 0..pages {
+-                let vpage = first_vpage + i;
+-                let mapped_idx = vpage.checked_sub(self.base_vpage_idx);
+-                let is_mapped = mapped_idx
+-                    .and_then(|m| self.mapped.get(m))
+-                    .is_some_and(|flag| flag.load(core::sync::atomic::Ordering::Acquire));
+-                if !is_mapped && let Some(old_pfn) = self.backing.slot_pfn(vpage) {
+-                    superseded.push((i, old_pfn));
+-                }
+-            }
+-        }
+         match stage_verified_bulk_counted::<PAGES, A>(
+             session,
+             self.mount_id,
+             verified,
+-            ciphertext,
++            staged,
++            mapped_len,
+             &pfns,
+             first_vpage,
+             &*self.arch,
+             &self.backing,
++            |old| self.arch.free_cipher_frame(old),
+         ) {
+-            Ok(staged) => {
+-                for (_, old_pfn) in superseded {
+-                    self.arch.free_cipher_frame(old_pfn);
+-                }
+-                Ok(staged)
+-            }
++            Ok(staged) => Ok(staged),
+             Err((e, staged_count)) => {
+-                for (_, old_pfn) in superseded.into_iter().filter(|(i, _)| *i < staged_count) {
+-                    self.arch.free_cipher_frame(old_pfn);
+-                }
+                 for &pfn in &pfns[staged_count..] {
+                     self.arch.free_cipher_frame(pfn);
+                 }
+@@ -646,6 +666,7 @@ pub fn selftest<A: ArchFaultCommit>(
+                 key_gen: 0,
+                 packet_seq: 0x77,
+                 pkt_page_idx: i,
++                valid_len: PAGE_SIZE as u16,
+                 cipher_pfn: cipher_pfns[i as usize],
+             },
+         ) {
+@@ -776,6 +797,7 @@ mod tests {
+             key_gen: 0,
+             packet_seq: 9,
+             pkt_page_idx: 2,
++            valid_len: PAGE_SIZE as u16,
+             cipher_pfn: 0,
+         };
+         materializer.materialize_page(&ticket, 3, 5).expect("materializes");
+@@ -975,6 +997,7 @@ mod tests {
+                 key_gen: 0,
+                 packet_seq: 1,
+                 pkt_page_idx: 0,
++                valid_len: PAGE_SIZE as u16,
+                 cipher_pfn: pre_pfn,
+             },
+         ));
+diff --git a/port/tests/aead_negotiate.rs b/port/tests/aead_negotiate.rs
+index 28e69592dfecc83b54bd007c577e283035a5c395..065c21872d87284f538b40a9fafc751143f2a1a2 100644
+--- a/port/tests/aead_negotiate.rs
++++ b/port/tests/aead_negotiate.rs
+@@ -427,7 +427,6 @@ use common::aead_link::{
+     Stage, TestExchange, body_of as fixture_body, config_with_rekey, connect_aead,
+     connect_aead_shared, connect_aead_with,
+ };
+-use port::chan::PAGE_LEN;
+ use port::chan::msg::Msg;
+ use port::chan::tlv::Exts;
+ use port::chan::transport::{RekeyIncoming, is_rekey_traffic};
+@@ -543,8 +542,8 @@ fn aead_negotiate_end_to_end_session() {
+     assert_eq!(data, E2E_FILE_BYTES, "the sealed read returns the canned file's bytes");
+     assert_eq!(
+         read.body_len,
+-        4 + PAGE_LEN,
+-        "Rread is one padded page with the true count in its parameters (D-09, P5)"
++        4 + E2E_FILE_BYTES.len(),
++        "Rread carries only the count and useful bytes"
+     );
+ 
+     let clunked = request(
+diff --git a/port/tests/aead_pager_test.rs b/port/tests/aead_pager_test.rs
+index b6395f4e6a685903132d210edeef1ec1b7dd0c5d..ec5dfcbfa07507932f786f4d7b7cfcec51e1ab37 100644
+--- a/port/tests/aead_pager_test.rs
++++ b/port/tests/aead_pager_test.rs
+@@ -88,6 +88,7 @@ fn aead_pager_smp_rfstack_contended_fault_decrypts_once() {
+                 key_gen: 0,
+                 packet_seq: 9,
+                 pkt_page_idx: 3,
++                valid_len: PAGE_SIZE as u16,
+                 cipher_pfn: 40,
+             },
+         ),
+@@ -239,7 +240,7 @@ fn page_fill(i: usize) -> [u8; PAGE_SIZE] {
+ fn rread_body(pages: &[[u8; PAGE_SIZE]]) -> Vec<u8> {
+     let msg = Msg::Rread { data: pages.concat() };
+     let mut body = Vec::new();
+-    msg::encode_body(&msg, &mut body).expect("the Rread encodes padded");
++    msg::encode_body(&msg, &mut body).expect("the Rread encodes");
+     assert_eq!(body.len(), 4 + pages.len() * PAGE_SIZE, "count plus whole pages");
+     body
+ }
+@@ -691,6 +692,148 @@ fn drive_session_exchange(
+     assert!(done.is_empty(), "deriving keys sends nothing by itself");
+ }
+ 
++#[test]
++fn mounted_tail_stays_lazy_and_keeps_adjacent_file_bytes() {
++    use port::devmnt;
++
++    let loopback = port::aead_loop::start("aeadloop=1").unwrap();
++    let root = loopback.attach_root(b"").unwrap();
++    let mut file = devmnt::walk(&root, b"data1").unwrap();
++    let mnt = devmnt::mnt_of(&file).unwrap();
++    assert_eq!(devmnt::write(&mut file, b"textDATA", 4096).unwrap(), 8);
++    let (mount_id, generation, keys) = mnt.sealed_transport().unwrap().bulkpage_mount().unwrap();
++    let pool = Arc::new(SharedFramePool::new());
++    let backing = Arc::new(AeadBackingTable::<1>::new());
++    let pager = Arc::new(SealedSegmentPager::new(
++        mount_id, 0x1000, 0, backing.clone(), generation, keys, pool.clone(), true,
++    ).for_image_page(4).unwrap());
++    let staged = devmnt::read_sealed_pages(&file, 4096, 1, pager.clone()).unwrap();
++    assert_eq!(staged.data_len(), 8);
++    assert_eq!(backing.sealed_ticket(0).unwrap().valid_len, 4);
++    let ordinary = devmnt::read_all_except_quiet(&file, 4104, &[(4096, 4100)]).unwrap();
++    assert_eq!(&ordinary[4096..], b"\0\0\0\0DATA");
++    assert_eq!(pool.decrypts(), 0);
++    pager.resolve(0x1002, 0).unwrap();
++    let frame = pool.frame(backing.resident_pfn(0).unwrap());
++    assert_eq!(&frame[..4], b"text");
++    assert!(frame[4..].iter().all(|&b| b == 0));
++    let mut tail = [0; PAGE_SIZE];
++    assert_eq!(devmnt::read(&mut file, &mut tail, 4096).unwrap(), 8);
++    assert_eq!(&tail[..8], b"textDATA");
++}
++
++#[test]
++fn compact_bulk_tails_fault_and_drain_only_the_authenticated_prefix() {
++    let (mut server, mut client) = exportfs_sessions();
++    for typ in [wire::RREAD, wire::RSTREAM] {
++        for len in [0usize, 1, 4095, 4096, 4097] {
++            let data: Vec<_> = (0..len).map(|i| (i % 251 + 1) as u8).collect();
++            let (prefix, body) = if typ == wire::RREAD {
++                (4, encoded(&Msg::Rread { data: data.clone() }))
++            } else {
++                (16, encoded(&Msg::Rstream { stream_id: 0xf123, chunk_seq: 5, data: data.clone() }))
++            };
++            let mut packet = server.session_mut().seal_lane(
++                MeshLane::BulkPage, typ, 1, [0; 8], &Exts::default(), &body, 0,
++            ).unwrap();
++            assert_eq!(packet.len(), 28 + 16 + prefix + len + 32);
++            let verified = client.open_lane(
++                MeshLane::BulkPage, Unverified::new(&mut packet, 8192).unwrap(), 0, false,
++            ).unwrap();
++            let pool = FramePool::new(2);
++            let backing = AeadBackingTable::<2>::new();
++            let result = stage_verified_bulk(&client, MOUNT_ID, &verified, verified.body(),
++                &[0, 1], 0, &pool, &backing);
++            if len == 0 {
++                assert!(result.is_err());
++                assert_eq!(backing.sealed_count(MOUNT_ID, 0), 0);
++                continue;
++            }
++            let staged = result.unwrap();
++            assert_eq!(staged.data_len() as usize, len);
++            assert_eq!(staged.pages, len.div_ceil(PAGE_SIZE));
++            let materializer = PoolMaterializer {
++                pool: &pool, keys: client.recv_keys_snapshot(), decrypted: Arc::new(AtomicUsize::new(0)),
++            };
++            for (i, chunk) in data.chunks(PAGE_SIZE).enumerate() {
++                let ticket = backing.sealed_ticket(i).unwrap();
++                assert_eq!(usize::from(ticket.valid_len), chunk.len());
++                assert_eq!(ticket.pkt_page_idx as usize, i);
++                let mut frame = pool.read(i as u32);
++                let start = prefix + i * PAGE_SIZE;
++                assert_eq!(&frame[..chunk.len()], &verified.body()[start..start + chunk.len()]);
++                assert!(frame[chunk.len()..].iter().all(|&b| b == 0));
++                frame[chunk.len()..].fill(0xa5);
++                pool.write(i as u32, &frame);
++            }
++            if typ == wire::RSTREAM {
++                assert_eq!(backing.materialize_retiring_generation(MOUNT_ID, 0, &materializer).unwrap(), staged.pages);
++            }
++            for (i, chunk) in data.chunks(PAGE_SIZE).enumerate().rev() {
++                backing.resolve_page_fault_in_place(i, i * PAGE_SIZE, &materializer).unwrap();
++                let frame = pool.read(i as u32);
++                assert_eq!(&frame[..chunk.len()], chunk);
++                assert!(frame[chunk.len()..].iter().all(|&b| b == 0));
++            }
++            assert_eq!(materializer.decrypted.load(Ordering::SeqCst), staged.pages);
++        }
++    }
++}
++
++#[test]
++fn authenticated_bad_counts_cannot_publish_a_ticket() {
++    let (mut server, mut client) = exportfs_sessions();
++    let pool = FramePool::new(1);
++    let backing = AeadBackingTable::<1>::new();
++    for (typ, prefix) in [(wire::RREAD, 4), (wire::RSTREAM, 16)] {
++        for count in [0u32, 1, 4097, u32::MAX] {
++            let mut body = vec![0; prefix + PAGE_SIZE];
++            body[prefix - 4..prefix].copy_from_slice(&count.to_le_bytes());
++            let mut packet = server.session_mut().seal_lane(
++                MeshLane::BulkPage, typ, 1, [0; 8], &Exts::default(), &body, 0,
++            ).unwrap();
++            let verified = client.open_lane(
++                MeshLane::BulkPage, Unverified::new(&mut packet, 8192).unwrap(), 0, false,
++            ).unwrap();
++            assert!(stage_verified_bulk(&client, MOUNT_ID, &verified, verified.body(),
++                &[0], 0, &pool, &backing).is_err());
++            assert_eq!(backing.slot_pfn(0), None);
++            assert_eq!(pool.read(0), [0; PAGE_SIZE]);
++        }
++    }
++}
++
++#[test]
++fn image_page_cannot_expose_the_next_segment_or_hide_a_short_read() {
++    let (mut server, mut client) = exportfs_sessions();
++    let mut packet = server.session_mut().seal_lane(
++        MeshLane::BulkPage, wire::RREAD, 1, [0; 8], &Exts::default(),
++        &encoded(&Msg::Rread { data: b"textDATA".to_vec() }), 0,
++    ).unwrap();
++    let verified = client.open_lane(
++        MeshLane::BulkPage, Unverified::new(&mut packet, 8192).unwrap(), 0, false,
++    ).unwrap();
++    let pool = Arc::new(SharedFramePool::new());
++    let make = |len| SealedSegmentPager::<1, _>::new(
++        MOUNT_ID, 0x1000, 0, Arc::new(AeadBackingTable::new()), 0,
++        client.recv_keys_snapshot(), pool.clone(), true,
++    ).for_image_page(len).unwrap();
++    let short = make(9);
++    assert!(short.stage_bulk(&client, &verified, verified.body(), 0).is_err());
++    assert_eq!(short.backing().slot_pfn(0), None);
++    let pager = make(4);
++    pager.stage_bulk(&client, &verified, verified.body(), 0).unwrap();
++    assert_eq!(pool.decrypts(), 0);
++    let pfn = pager.backing().slot_pfn(0).unwrap();
++    pager.resolve(0x1000, 0).unwrap();
++    assert_eq!(&pool.frame(pfn)[..4], b"text");
++    assert!(pool.frame(pfn)[4..].iter().all(|&b| b == 0));
++    pager.note_mapped(0x1000);
++    assert!(pager.stage_bulk(&client, &verified, verified.body(), 0).is_err());
++    drop(pager);
++    assert_eq!(pool.freed_count(), 0, "mapping owns the resident frame");
++}
++
+ #[test]
+ fn aead_exportfs_bulkpage_rread_stages_sealed_and_fault_decrypts() {
+     const VA: usize = 0x40_0000;
+diff --git a/port/tests/aead_transport.rs b/port/tests/aead_transport.rs
+index 3f0f978a82f2bcf8363bffdab2d0d003eba4e582..be7fae3c12d9207251290a22174f8c6e317ed9a1 100644
+--- a/port/tests/aead_transport.rs
++++ b/port/tests/aead_transport.rs
+@@ -260,6 +260,44 @@ fn aead_transport_handshake_keys_are_per_connection() {
+     );
+ }
+ 
++#[test]
++fn compact_tstream_uses_split_counters_even_for_a_volatile_tail() {
++    use crypto::lane::MeshLane;
++    use port::chan::tlv::QidVolatility;
++
++    let mut handshake = Handshake::new(Role::Client, config_with_msize(8192));
++    let mut transcript = Transcript::new();
++    for frame in [tauth_frame(), rauth_frame()] {
++        handshake.absorb_plain(&frame);
++        transcript.absorb(&frame);
++    }
++    let mut client = handshake.finish(secret());
++    let keys = crypto::lane::derive_lanes(&secret(), &transcript.hash(), 0);
++    let keys = &keys.c2s[MeshLane::BulkPage as usize];
++    for seq in 0..2 {
++        let exts = Exts {
++            qid_volatility: (seq == 1).then_some(QidVolatility {
++                class: 0x80, lease_gen: 0, granted_mode: 0,
++            }),
++            ..Exts::default()
++        };
++        let mut body = vec![0; 28];
++        body[12..20].copy_from_slice(&3u64.to_le_bytes());
++        body[20..24].copy_from_slice(&4097u32.to_le_bytes());
++        body[24] = 4;
++        body.extend((0..4097).map(|i| (i % 251) as u8));
++        let packet = client.seal_lane(MeshLane::BulkPage, wire::TSTREAM, 1, [0; 8], &exts, &body, 0).unwrap();
++        let start = 28 + if seq == 1 { 16 } else { 0 } + 16;
++        assert_eq!(packet.len(), start + 28 + 4097 + 32);
++        assert_eq!(wire::FrameFlags::is_page_aligned(packet[7]), seq == 0);
++        let mut got = packet[start..packet.len() - 32].to_vec();
++        keys.keystream(seq, 0, &mut got[..28]).unwrap();
++        keys.keystream(seq, 1, &mut got[28..28 + 4096]).unwrap();
++        keys.keystream(seq, 65, &mut got[28 + 4096..]).unwrap();
++        assert_eq!(got, body);
++    }
++}
++
+ #[test]
+ fn aead_transport_wire_data_pages_decrypt_alone_at_their_block_counter() {
+     // A client session built directly from the two fixed auth messages.
+diff --git a/port/tests/aead_wire.rs b/port/tests/aead_wire.rs
+index 9ef3978170b4a3e8720448a2a19f23ed3f8b0368..81978101ec6ff51fd83a3ecaa18184eca9c5786c 100644
+--- a/port/tests/aead_wire.rs
++++ b/port/tests/aead_wire.rs
+@@ -353,11 +353,11 @@ fn round_trip(msg: &Msg) -> Msg {
+     msg::decode_body(msg::opcode(msg), &body).expect("the message decodes")
+ }
+ 
+-/// The D-09 `Rread` body: `count[4]` then the page-aligned data area.
++/// The D-09 `Rread` body: `count[4]` then the exact data.
+ fn rread_body(data: &[u8]) -> Vec<u8> {
+     let mut v = Vec::new();
+     pu32(&mut v, data.len() as u32);
+-    v.extend_from_slice(&padded(data));
++    v.extend_from_slice(data);
+     v
+ }
+ 
+@@ -367,7 +367,7 @@ fn twrite_body(fid: u32, offset: u64, data: &[u8]) -> Vec<u8> {
+     pu32(&mut v, fid);
+     pu64(&mut v, offset);
+     pu32(&mut v, data.len() as u32);
+-    v.extend_from_slice(&padded(data));
++    v.extend_from_slice(data);
+     v
+ }
+ 
+@@ -552,12 +552,12 @@ fn base_cases() -> Vec<(u8, Msg, Vec<u8>)> {
+             b,
+         ));
+     }
+-    // Rread 117 (D-09 page-aligned data)
++    // Rread 117 (exact-count data)
+     {
+         let data = b"hello".to_vec();
+         cases.push((wire::RREAD, Msg::Rread { data: data.clone() }, rread_body(&data)));
+     }
+-    // Twrite 118 (D-09 page-aligned data)
++    // Twrite 118 (exact-count data)
+     {
+         let data = b"hello".to_vec();
+         cases.push((
+@@ -791,19 +791,9 @@ fn aead_wire_messages_reject_truncated_and_trailing() {
+ }
+ 
+ // ---------------------------------------------------------------------------
+-// Task 2 pins: the new pairs 130 to 139 and the D-09 page-aligned data bodies
++// Task 2 pins: the new pairs 130 to 139 and the exact-count data bodies
+ // ---------------------------------------------------------------------------
+ 
+-/// A buffer padded with zeros to a whole number of 4096-byte pages.
+-fn padded(data: &[u8]) -> Vec<u8> {
+-    let mut v = data.to_vec();
+-    let rem = v.len() % PAGE_LEN;
+-    if rem != 0 {
+-        v.resize(v.len() + (PAGE_LEN - rem), 0);
+-    }
+-    v
+-}
+-
+ /// One sample message for every registry opcode, so a missing decoder arm is
+ /// a failing round trip rather than a silent wildcard.
+ fn sample_message(typ: u8) -> Msg {
+@@ -952,6 +942,10 @@ fn data_msg(typ: u8, data: Vec<u8>) -> Msg {
+             data,
+         },
+         wire::RREAD => Msg::Rread { data },
++        wire::TSTREAM => Msg::Tstream {
++            fid_handle: [1; 8], stream_id: 9, flags: msg::STREAM_DATA,
++            offset: 3, count: data.len() as u32, data,
++        },
+         wire::RSTREAM => Msg::Rstream {
+             stream_id: 9,
+             chunk_seq: 11,
+@@ -966,6 +960,7 @@ fn params_len(typ: u8) -> usize {
+     match typ {
+         wire::TWRITE => 16,
+         wire::RREAD => 4,
++        wire::TSTREAM => 28,
+         wire::RSTREAM => 16,
+         _ => panic!("opcode {typ} is not a data message"),
+     }
+@@ -976,6 +971,7 @@ fn count_offset(typ: u8) -> usize {
+     match typ {
+         wire::TWRITE => 12,
+         wire::RREAD => 0,
++        wire::TSTREAM => 20,
+         wire::RSTREAM => 12,
+         _ => panic!("opcode {typ} is not a data message"),
+     }
+@@ -1060,7 +1056,7 @@ fn aead_wire_messages_new_pairs_roundtrip() {
+         pu32(&mut b, 0x0a0b_0c0d);
+         pu64(&mut b, 0x1122_3344_5566_7788);
+         pu32(&mut b, data.len() as u32);
+-        b.extend_from_slice(&padded(&data));
++        b.extend_from_slice(&data);
+         cases.push((
+             wire::RSTREAM,
+             Msg::Rstream {
+@@ -1228,37 +1224,43 @@ fn aead_wire_messages_rekey_body() {
+ }
+ 
+ #[test]
+-fn aead_wire_messages_data_bodies_are_whole_pages() {
+-    for typ in [wire::TWRITE, wire::RREAD, wire::RSTREAM] {
++fn aead_wire_messages_data_bodies_are_exact() {
++    for typ in [wire::TWRITE, wire::RREAD, wire::TSTREAM, wire::RSTREAM] {
+         for count in [0usize, 1, 4095, 4096, 4097] {
+             let data: Vec<u8> = (0..count).map(|i| (i % 251) as u8).collect();
+             let m = data_msg(typ, data.clone());
+             let body = encode(&m);
+ 
+-            let pages = count.div_ceil(PAGE_LEN);
+-            assert_eq!(
+-                body.len() - params_len(typ),
+-                pages * PAGE_LEN,
+-                "{count} bytes of {typ} data occupy {pages} whole pages"
+-            );
++            assert_eq!(body.len(), params_len(typ) + count);
++            assert_eq!(&body[params_len(typ)..], data);
++            let layout = msg::data_layout(typ, &body).unwrap();
++            assert_eq!(layout.params_len, params_len(typ));
++            assert_eq!(layout.pages, count.div_ceil(PAGE_LEN));
++            assert_eq!(msg::page_aligned(typ, &body, &Default::default()), count > 0);
+             let off = count_offset(typ);
+             let wire_count = u32::from_le_bytes(
+                 body[off..off + 4].try_into().expect("four count bytes"),
+             );
+             assert_eq!(wire_count as usize, count, "the parameters carry the true count");
+-            assert!(
+-                body[params_len(typ) + count..].iter().all(|&b| b == 0),
+-                "the data padding is zero"
+-            );
+-
+-            let got = msg::decode_body(typ, &body).expect("a whole-page data body decodes");
+-            let got_data = match got {
+-                Msg::Twrite { data, .. } | Msg::Rread { data } | Msg::Rstream { data, .. } => data,
+-                other => panic!("{typ} decoded to {other:?}"),
+-            };
+-            assert_eq!(got_data, data, "decode returns exactly the {count} true bytes");
++            assert_eq!(msg::decode_body(typ, &body), Ok(m));
++            let mut extra = body.clone();
++            extra.resize(params_len(typ) + (count + 1).next_multiple_of(PAGE_LEN), 0);
++            assert!(msg::decode_body(typ, &extra).is_err(), "reject zero padding");
++            if count > 0 {
++                let mut wrong = body;
++                for n in [count as u32 - 1, count as u32 + 1, u32::MAX] {
++                    wrong[off..off + 4].copy_from_slice(&n.to_le_bytes());
++                    assert!(msg::decode_body(typ, &wrong).is_err(), "{typ}: invalid count {n}");
++                }
++            }
+         }
+     }
++    let mut read = data_msg(wire::TSTREAM, Vec::new());
++    if let Msg::Tstream { count, .. } = &mut read { *count = 4097; }
++    assert_eq!(encode(&read).len(), 28);
++    assert_eq!(round_trip(&read), read);
++    if let Msg::Tstream { data, .. } = &mut read { data.push(1); }
++    assert!(msg::encode_body(&read, &mut Vec::new()).is_err());
+ }
+ 
+ #[test]
+@@ -1269,12 +1271,12 @@ fn aead_wire_messages_data_bounds() {
+         data: vec![1, 2, 3, 4, 5],
+     });
+ 
+-    // A data area that is not a whole number of pages.
++    // A truncated data area.
+     let mut a = body.clone();
+     a.pop();
+     assert!(
+         msg::decode_body(wire::TWRITE, &a).is_err(),
+-        "a data area that is not a multiple of 4096 is a decode error"
++        "a missing byte is a decode error"
+     );
+ 
+     // A count greater than the data area.
+@@ -1301,7 +1303,7 @@ fn aead_wire_messages_data_bounds() {
+ 
+     // A non-zero padding byte.
+     let mut d = body.clone();
+-    d[params_len(wire::TWRITE) + 5] = 1;
++    d.push(1);
+     assert!(
+         msg::decode_body(wire::TWRITE, &d).is_err(),
+         "a non-zero padding byte is a decode error"
+@@ -1329,7 +1331,7 @@ fn aead_wire_messages_data_bounds() {
+     r.extend_from_slice(&vec![0u8; 100]);
+     assert!(
+         msg::decode_body(wire::RREAD, &r).is_err(),
+-        "a non-page Rread data area is a decode error"
++        "an overlong Rread data area is a decode error"
+     );
+     let mut s = Vec::new();
+     pu32(&mut s, 1);
+@@ -1338,7 +1340,7 @@ fn aead_wire_messages_data_bounds() {
+     s.extend_from_slice(&vec![0u8; 100]);
+     assert!(
+         msg::decode_body(wire::RSTREAM, &s).is_err(),
+-        "a non-page Rstream data area is a decode error"
++        "an overlong Rstream data area is a decode error"
+     );
+ }
+ 
+@@ -1372,10 +1374,10 @@ fn aead_wire_messages_data_split_matches_layout() {
+         "Rstream: 16 parameter bytes then zero pages"
+     );
+ 
+-    // Exactly the three data opcodes return Some.
++    // Exactly the four data opcodes return Some.
+     let mut some = 0;
+     for &(typ, _name) in REGISTRY.iter() {
+-        let is_data = [wire::TWRITE, wire::RREAD, wire::RSTREAM].contains(&typ);
++        let is_data = [wire::TWRITE, wire::RREAD, wire::TSTREAM, wire::RSTREAM].contains(&typ);
+         let layout = msg::data_layout(typ, &[]);
+         if is_data {
+             assert!(layout.is_some(), "opcode {typ} is a data message");
+@@ -1384,10 +1386,10 @@ fn aead_wire_messages_data_split_matches_layout() {
+             assert!(layout.is_none(), "opcode {typ} is not a data message");
+         }
+     }
+-    assert_eq!(some, 3, "data_layout returns Some for exactly three opcodes");
++    assert_eq!(some, 4, "data_layout returns Some for exactly four opcodes");
+ 
+     assert_eq!(msg::MAX_PARAMS_LEN, 64, "a parameter block is at most one ChaCha20 block");
+-    for typ in [wire::TWRITE, wire::RREAD, wire::RSTREAM] {
++    for typ in [wire::TWRITE, wire::RREAD, wire::TSTREAM, wire::RSTREAM] {
+         let layout = msg::data_layout(typ, &[]).expect("a data opcode");
+         assert!(
+             layout.params_len <= msg::MAX_PARAMS_LEN,
+diff --git a/port/tests/common/aead_link.rs b/port/tests/common/aead_link.rs
+index 01f2d47167a484b9cbb928aa8e86013698704dc6..848f2ff8ac85bfcf91bde737697b9942a5419c5b 100644
+--- a/port/tests/common/aead_link.rs
++++ b/port/tests/common/aead_link.rs
+@@ -833,7 +833,7 @@ pub struct E2eOpened {
+     pub handle: [u8; 8],
+     /// The capability TLV, when the packet carried one.
+     pub cap: Option<[u8; 36]>,
+-    /// The decrypted body length (the padded page for a data message).
++    /// The decrypted body length, including the parameter prefix.
+     pub body_len: usize,
+ }
+ 
+diff --git a/x86_64/src/exec.rs b/x86_64/src/exec.rs
+index 67ec01a8dc016253eb2d9208a21577400affd6f7..54a2f90ce0d80cff742011c6380a3170ce218043 100644
+--- a/x86_64/src/exec.rs
++++ b/x86_64/src/exec.rs
+@@ -307,7 +307,7 @@ pub(crate) fn read_sealed_mnt_backing(c: &port::dat::Chan, cap: usize) -> Result
+                 ) && info.read.len > 0
+                     && info.read.file_page().is_some()
+                 {
+-                    sealed.push((va, info.read.file_off));
++                    sealed.push((va, info.read.file_off, info.read.len));
+                 }
+             }
+             va += PAGE_SIZE_4K;
+@@ -323,8 +323,7 @@ pub(crate) fn read_sealed_mnt_backing(c: &port::dat::Chan, cap: usize) -> Result
+     let arch = Arc::new(crate::aead_fault::KernelFrames);
+     let mut pages = Vec::with_capacity(sealed.len());
+     let mut holes = Vec::with_capacity(sealed.len());
+-    let mut file_len_hint = None;
+-    for (va, file_off) in sealed {
++    for (va, file_off, len) in sealed {
+         let pager: Arc<dyn port::pager_bridge::BulkPagePager> = Arc::new(
+             port::pager_bridge::SealedSegmentPager::<1, crate::aead_fault::KernelFrames>::new(
+                 mount_id,
+@@ -335,27 +334,19 @@ pub(crate) fn read_sealed_mnt_backing(c: &port::dat::Chan, cap: usize) -> Result
+                 keys.clone(),
+                 Arc::clone(&arch),
+                 true,
+-            ),
++            ).for_image_page(len)?,
+         );
+         let staged = port::devmnt::read_sealed_pages(c, file_off, 1, Arc::clone(&pager))?;
+-        if staged.pages != 1 || staged.data_len() == 0 {
+-            return Err("exec: a sealed text page did not stage");
+-        }
+-        let end = file_off + staged.data_len() as u64;
+-        if (staged.data_len() as usize) < PAGE_SIZE_4K {
+-            file_len_hint = Some(end);
++        if staged.pages != 1 || (staged.data_len() as usize) < len {
++            return Err("exec: short sealed text page");
+         }
++        let end = file_off.checked_add(len as u64).ok_or("exec: image offset overflow")?;
+         holes.push((file_off, end));
+         pages.push(port::pager_bridge::SealedImagePage { va, pager, mount_id });
+     }
+     holes.sort_unstable();
+ 
+     let mut file = port::devmnt::read_all_except_quiet(c, cap, &holes)?;
+-    if let Some(len) = file_len_hint
+-        && file.len() as u64 > len
+-    {
+-        file.truncate(len as usize);
+-    }
+     let keep = keep.min(file.len());
+     file[..keep].copy_from_slice(&head[..keep]);
+     Ok(ByteBacking::MntSealed { file: Arc::new(file), pages, mnt })
