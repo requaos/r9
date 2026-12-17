@@ -26,7 +26,7 @@ An authenticated packet carries exactly its useful data. The receiver chooses lo
 | WC-4 | Batch adjacent pages up to the smallest of actual frame capacity, stream credit, destination space and lane scheduling budget. Preserve partial writes and resume cursor. | Owner approved bounded eight-page batching in combined diff `33071550`. |
 | WC-5 | Explicit zero extents for bulk transfers; distinguish zeros from omitted/unchanged pages. | Integrated `5c41eff2`. Explicit sparse opt-in on both endpoints. |
 | WC-6 | Independent `ds::lz4` full-page compression. Compare CPU, tail latency, memory and bytes, including metadata. | Integrated `5c41eff2`. Separate sparse + LZ4 opt-in. [Host measurements](WC6-LZ4.md); live measurements pending. |
-| WC-7 | Run cross-peer harness against the integrated tree, serial QEMU and x64 CI. Verify real workload bytes, not just synthetic ratios. | 68/68 host, seven ARM64 gates and three two-node gates passed. Live traffic measurements and x64 CI review still due. |
+| WC-7 | Run cross-peer harness against the integrated tree, serial QEMU and x64 CI. Verify real workload bytes, not just synthetic ratios. | [Verified](WC7-VERIFICATION.md): 2,040 opt-in and 68 raw host cases, live paired transfers and reconnect on an instrumented ARM64 kernel, default hosted ARM64 stream and x64 mesh/auth/SMP gates passed. |
 
 WC-5/6 are optional extensions to the exact-length base codec. Do not infer zero pages from short reads, make a partial write zero the complement, or share a compression dictionary across principals.
 
@@ -38,7 +38,7 @@ The authenticated layout uses mandatory bit 6 (`0x0040`), defined in [9P2000.aea
 
 Owner approved the [combined review](WC5-SPARSE.md) at `61ad487e`. All 11 kernel files in `5c41eff2` match the [reviewed patch](WC5-SPARSE-kernel.diff). The [peer probe](../../tools/mig-verify/examples/wire_bulk_peers.rs) reproduced identical sealed bytes and logical data for all 2,040 kernel/r9term cases. Across 1,020 cases per mode: ordinary 29,481,314 bytes, sparse 14,823,714, sparse + LZ4 7,872,538. Also passed: 68/68 raw cases, 1,539 DS/port/crypto tests (7 ignored), and `dev_exec` checks on both architectures. Mounted host tests covered both opt-in modes through rekey.
 
-The integrated tree passed `boot-r9-mesh-two-vm-stream-rekey-a64` on HVF with the **raw default**. Both peers reached generation 1 at threshold 8; B staged 45 pages, faulted at `0x10000` and ran the remote executable. Captures: `target/gates/wc56-25afd84f/rekey/`. The live gate has no layout selector. Opt-in live validation and production policy selection remain pending.
+The integrated tree passed `boot-r9-mesh-two-vm-stream-rekey-a64` on HVF with the **raw default**. Both peers reached generation 1 at threshold 8; B staged 45 pages, faulted at `0x10000` and ran the remote executable. Captures: `target/gates/wc56-25afd84f/rekey/`. [WC-7](WC7-VERIFICATION.md) subsequently exercised all modes on a dedicated test link. Production selection remains opt-in; no boot-time activation is integrated.
 
 ## Ingress and sizing
 
