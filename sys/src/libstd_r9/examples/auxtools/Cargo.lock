@@ -128,6 +128,7 @@ dependencies = [
  "blake3",
  "chacha20",
  "curve25519-dalek",
+ "ds",
  "ed25519-dalek",
  "hkdf",
  "hmac",
@@ -212,6 +213,10 @@ dependencies = [
  "crypto-common 0.2.2",
  "ctutils",
 ]
+
+[[package]]
+name = "ds"
+version = "0.1.0"
 
 [[package]]
 name = "ed25519"
