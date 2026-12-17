@@ -37,6 +37,8 @@ fn usage() {
   domctl pack-crl   dom=<name> ca_key=<path> kid=<u16> [seq=<u64>] [min_epoch=<u16>]
                     [epoch=<u16>] [serials=1,2,...] [uids=10,20,...] out=<revoked.roar>
   domctl inspect    file=<.cert|revoked.roar> dom=<name> ca_pub=<64hex>
+  domctl invite-v2  offline TRUST CRL USER_CRED GATEWAY_CRED DIAL OUT [--uri-only]
+                    ticket TRUST CRL GATEWAY_CRED DIAL ENDPOINT (32-byte token on stdin)
   domctl invite     --domain <name> --uid <u32> [--user <label>] [--groups <0x...|dec>]
                     [--role user|node]
                     [--issuer-groups <0x...|dec>] --ca-kid <u16> --ca-pub <64hex|path>
@@ -89,6 +91,15 @@ fn main() {
         "pack-crl" => cmd_pack_crl(rest),
         "inspect" => cmd_inspect(rest),
         "invite" => cmd_invite(rest),
+        #[cfg(feature = "invite-v2")]
+        "invite-v2" => domctl::invite_v2::run(
+            rest,
+            std::io::stdin().lock(),
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+        ),
+        #[cfg(not(feature = "invite-v2"))]
+        "invite-v2" => Err("build domctl with --features invite-v2".into()),
         "users" => cmd_users(rest),
         "rbac" => domctl::rbac_cmd::run_rbac_cli(rest),
         _ => Err(format!("unknown subcommand {sub}")),

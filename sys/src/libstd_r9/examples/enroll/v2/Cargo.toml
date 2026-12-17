@@ -1,0 +1,9 @@
+[package]
+name = "r9-enroll-v2"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+crypto = { path = "../../../../../../crypto" }
+r9term-proto = { path = "../../../../../../tools/r9term/crates/r9term-proto" }
