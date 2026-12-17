@@ -465,7 +465,9 @@ fn delegate_ceiling_and_renewal_across_rotation_and_restart() {
 mod durable {
     use super::*;
     use domctl::issue_v2::LedgerWitness;
-    use enrollsrv::issue_v2::durable::{ExpiryRoute, MAX_BATCH_BYTES, Owner, TicketBook};
+    use enrollsrv::issue_v2::durable::{
+        ExpiryRoute, MAX_BATCH_BYTES, Owner, RouteRole, TicketBook,
+    };
     use r9_identity_store::{PolicyLimits, Publication, Store};
 
     #[test]
@@ -645,12 +647,34 @@ mod durable {
             now(),
         )
         .unwrap();
-        let route =
-            |k| ExpiryRoute::new(ParsedCredential::from_bytes(&gateway).unwrap(), [k; 32]).unwrap();
-        let expected_gateway =
-            ParsedCredential::from_bytes(&gateway).unwrap().leaf().fields.reference;
-        let sender = route(45);
-        let recipient = route(45);
+        let gw = ParsedCredential::from_bytes(&gateway).unwrap();
+        let signing = &[58; 32];
+        let witness_pin = DalekEd25519.pubkey_from_seed(signing);
+        let mut witness = r9_identity_store::Witness::create(
+            &independent.join("publication-witness"),
+            &authority,
+            signing,
+        )
+        .unwrap();
+        let prior = authority.checkpoint().unwrap();
+        let old_receipt = witness.receipt().unwrap().to_vec();
+        let expected_gateway = gw.leaf().fields.reference;
+        let public = key(41);
+        let trust = revoked.trust(&public).unwrap();
+        let list_now = trust.crl.fresh(trust.now_unix).unwrap();
+        let verified = gw.verify(trust.pin, &public, 9, &list_now).unwrap();
+        let send_slot = path.join("gateway-route");
+        let receive_slot = independent.join("authority-route");
+        let commitment = ExpiryRoute::provision(&verified, &send_slot, &receive_slot).unwrap();
+        assert!(ExpiryRoute::provision(&verified, &send_slot, &receive_slot).is_err());
+        let route = |slot: &Path, role, pin: &[u8; 32]| {
+            ExpiryRoute::open(slot, role, ParsedCredential::from_bytes(&gateway).unwrap(), pin)
+        };
+        assert!(route(&send_slot, RouteRole::Authority, &commitment).is_err());
+        assert!(route(&receive_slot, RouteRole::Authority, &[0; 32]).is_err());
+        let sender = route(&send_slot, RouteRole::Gateway, &commitment).unwrap();
+        let recipient = route(&receive_slot, RouteRole::Authority, &commitment).unwrap();
+        assert!(owner.expiry_batch(&revoked, &recipient).is_err());
         let frame = owner.expiry_batch(&revoked, &sender).unwrap().unwrap();
         assert_eq!(frame, owner.expiry_batch(&revoked, &sender).unwrap().unwrap());
         let (tx, rx) = std::os::unix::net::UnixDatagram::pair().unwrap();
@@ -659,9 +683,7 @@ mod durable {
         let size = rx.recv(&mut input).unwrap();
         let message = &input[..size];
         let allowed = |g, r| g == expected_gateway && r == b;
-        assert!(
-            route(46).publish(&authority, predecessor, message, &ROOT, now(), allowed).is_err()
-        );
+        assert!(sender.publish(&authority, predecessor, message, &ROOT, now(), allowed).is_err());
         assert!(
             recipient
                 .publish(&authority, predecessor, message, &ROOT, now(), |_, _| false)
@@ -692,13 +714,24 @@ mod durable {
         assert_eq!(owner.expired(now()).unwrap(), [b]);
         let current = pinned_list(pin(), &bytes, floor.published_unix);
         assert!(owner.reconcile(&current).is_err());
-        assert!(matches!(owner.acknowledge(&revoked, &bytes), Err(Error::Snapshot)));
+        assert!(matches!(
+            owner.acknowledge(&current, &bytes, &old_receipt, &witness_pin),
+            Err(Error::Snapshot)
+        ));
+        let receipt = witness.acknowledge(prior, &authority, signing).unwrap();
+        assert!(owner.acknowledge(&current, &bytes, receipt, &[0; 32]).is_err());
+        assert!(matches!(
+            owner.acknowledge(&revoked, &bytes, receipt, &witness_pin),
+            Err(Error::Snapshot)
+        ));
         assert_eq!(owner.expired(now()).unwrap(), [b]);
         assert_eq!(publication.checkpoint().unwrap().crl, predecessor);
-        owner.acknowledge(&current, &bytes).unwrap();
-        owner.acknowledge(&current, &bytes).unwrap();
+        owner.acknowledge(&current, &bytes, receipt, &witness_pin).unwrap();
+        owner.acknowledge(&current, &bytes, receipt, &witness_pin).unwrap();
         assert_eq!(publication.checkpoint().unwrap().crl, floor);
-        assert!(owner.acknowledge(&revoked, &list(2, Some(a))).is_err());
+        assert!(
+            owner.acknowledge(&revoked, &list(2, Some(a)), &old_receipt, &witness_pin).is_err()
+        );
         assert!(owner.expiry_batch(&current, &sender).unwrap().is_none());
         drop(owner);
         let mut owner = reopen().unwrap();

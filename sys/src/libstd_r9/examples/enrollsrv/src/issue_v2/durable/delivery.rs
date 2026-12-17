@@ -3,6 +3,7 @@
 use super::*;
 use crypto::identity::MAX_REVOCATIONS_PER_UPDATE;
 use r9_identity_store::{CrlFloor, Publication};
+use std::os::unix::fs::OpenOptionsExt;
 
 const MAGIC: &[u8; 8] = b"R9EXPR02";
 const HEADER: usize = 8 + 32 + 32 + 8 + 4;
@@ -15,16 +16,91 @@ pub struct ExpiryRoute {
     gateway: ParsedCredential,
     digest: [u8; 32],
     key: Zeroizing<[u8; 32]>,
+    role: RouteRole,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum RouteRole {
+    Gateway = 1,
+    Authority = 2,
+}
+
+fn slot_label(digest: &[u8; 32], role: RouteRole) -> Vec<u8> {
+    let mut label = b"r9 expiry slot v2\0".to_vec();
+    label.extend_from_slice(digest);
+    label.push(role as u8);
+    label
 }
 
 impl ExpiryRoute {
-    pub fn new(gateway: ParsedCredential, key: [u8; 32]) -> Result<Self, Error> {
-        let key = Zeroizing::new(key);
-        if *key == [0; 32] || gateway.leaf().fields.subject != Subject::Node {
+    /// First provision only. Distribute the returned commitment independently of the slots.
+    pub fn provision(
+        gateway: &VerifiedCredential<'_>,
+        sender: &Path,
+        receiver: &Path,
+    ) -> Result<[u8; 32], Error> {
+        if !matches!(gateway.principal(), Principal::Node(..)) {
+            return Err(Error::Gateway);
+        }
+        let digest = blake3_hash(&gateway.parsed().to_bytes()?);
+        let mut key = Zeroizing::new([0; 32]);
+        File::open("/dev/urandom")?.read_exact(key.as_mut())?;
+        if *key == [0; 32] {
+            return Err(Error::Delivery);
+        }
+        let mut labels = Vec::new();
+        for (path, role) in [(sender, RouteRole::Gateway), (receiver, RouteRole::Authority)] {
+            let dir = Directory::create(path)?;
+            let label = slot_label(&digest, role);
+            let mut file = File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o400)
+                .open(dir.path.join("route"))?;
+            file.write_all(&*key)?;
+            file.write_all(&blake3_keyed(&key, &label))?;
+            file.sync_all()?;
+            dir.handle.sync_all()?;
+            labels.extend_from_slice(&label);
+        }
+        Ok(blake3_keyed(&key, &labels))
+    }
+
+    pub fn open(
+        path: &Path,
+        role: RouteRole,
+        gateway: ParsedCredential,
+        commitment: &[u8; 32],
+    ) -> Result<Self, Error> {
+        if gateway.leaf().fields.subject != Subject::Node {
             return Err(Error::Gateway);
         }
         let digest = blake3_hash(&gateway.to_bytes()?);
-        Ok(Self { gateway, digest, key })
+        let dir = Directory::open(path)?;
+        let path = dir.path.join("route");
+        let meta = path.symlink_metadata()?;
+        if !meta.is_file() || meta.len() != 64 || meta.mode() & 0o777 != 0o400 || meta.nlink() != 1
+        {
+            return Err(Error::InvalidStore);
+        }
+        let mut file = File::open(&path)?;
+        let found = file.metadata()?;
+        if (meta.dev(), meta.ino()) != (found.dev(), found.ino()) {
+            return Err(Error::InvalidStore);
+        }
+        let mut key = Zeroizing::new([0; 32]);
+        let mut tag = [0; 32];
+        file.read_exact(key.as_mut())?;
+        file.read_exact(&mut tag)?;
+        if *key == [0; 32] || file.read(&mut [0])? != 0 {
+            return Err(Error::InvalidStore);
+        }
+        verify_keyed(&key, &slot_label(&digest, role), &tag).map_err(|_| Error::Delivery)?;
+        let labels =
+            [slot_label(&digest, RouteRole::Gateway), slot_label(&digest, RouteRole::Authority)]
+                .concat();
+        verify_keyed(&key, &labels, commitment).map_err(|_| Error::Delivery)?;
+        Ok(Self { gateway, digest, key, role })
     }
 
     /// Apply one complete frame. The caller checks each reference against its own issuance records.
@@ -37,7 +113,9 @@ impl ExpiryRoute {
         now: u64,
         mut authorized: impl FnMut(CertificateRef, CertificateRef) -> bool,
     ) -> Result<(CrlFloor, Vec<u8>), Error> {
-        if !(HEADER + ENTRY + TAG..=MAX_BATCH_BYTES).contains(&frame.len()) {
+        if self.role != RouteRole::Authority
+            || !(HEADER + ENTRY + TAG..=MAX_BATCH_BYTES).contains(&frame.len())
+        {
             return Err(Error::Delivery);
         }
         let (data, tag) = frame.split_at(frame.len() - TAG);
@@ -90,17 +168,33 @@ impl ExpiryRoute {
 
 impl Owner<'_> {
     /// Install only the independently acknowledged publication, then retire exact matches.
-    pub fn acknowledge(&mut self, witnessed: &Snapshot, bytes: &[u8]) -> Result<(), Error> {
+    pub fn acknowledge(
+        &mut self,
+        witnessed: &Snapshot,
+        bytes: &[u8],
+        receipt: &[u8],
+        witness_pin: &[u8; 32],
+    ) -> Result<(), Error> {
         self.ready()?;
+        let floor = r9_identity_store::verify_receipt(receipt, witness_pin)
+            .map_err(Error::Publication)?
+            .crl;
+        if (floor.signer, floor.digest, floor.published_unix) != witnessed.publication() {
+            return Err(Error::Snapshot);
+        }
         let gateway = &self.claims.gateway.leaf().fields.static_x25519_pub;
         let trust = pinned(witnessed, &self.claims.pin, gateway)?;
         let (_, digest, published_unix) = witnessed.publication();
         if bytes.len() > crypto::identity::MAX_CRL_LEN || blake3_hash(bytes) != digest {
             return Err(Error::Snapshot);
         }
-        self.publication
+        let installed = self
+            .publication
             .publish_crl(Publication { crl: bytes, published_unix }, trust.now_unix)
             .map_err(Error::Publication)?;
+        if installed != floor {
+            return Err(Error::Snapshot);
+        }
         self.reconcile(witnessed)
     }
 
@@ -111,7 +205,9 @@ impl Owner<'_> {
         route: &ExpiryRoute,
     ) -> Result<Option<Vec<u8>>, Error> {
         let now = self.current(snapshot)?;
-        if route.digest != blake3_hash(&self.claims.gateway.to_bytes()?) {
+        if route.role != RouteRole::Gateway
+            || route.digest != blake3_hash(&self.claims.gateway.to_bytes()?)
+        {
             return Err(Error::Gateway);
         }
         let pending = self.expired(now)?;
