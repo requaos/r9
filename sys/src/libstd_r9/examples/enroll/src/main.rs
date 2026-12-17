@@ -10,7 +10,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::net::TcpStream;
 
 use enroll::{Claim, FileClaim, NinepClaim, Options, Role, VaultTarget, tcp_addr};
@@ -21,7 +21,8 @@ fn usage() -> ! {
     eprintln!(
         "usage: auth/enroll [-fn] [-r node|user] [-u name] [-c crl] [-e enroll] [-v vault] [-E epoch] [-m mtpt] invite\n\
          \x20      auth/enroll -k [-f] [-m mtpt] dom\n\
-         \x20      auth/enroll -p [-m mtpt] [-s pop] dom notifykey"
+         \x20      auth/enroll -p [-m mtpt] [-s pop] dom notifykey\n\
+         \x20      auth/enroll stage-v2 TRUST CRL PENDING_PUB_HEX SCAN_FILE BUNDLE NEW_DIR"
     );
     std::process::exit(1)
 }
@@ -280,8 +281,49 @@ fn run_pop(f: &Flags, io: &mut FileFactotum) -> Result<(), String> {
     Ok(())
 }
 
+fn stage_v2(args: &[String]) -> io::Result<()> {
+    use enroll::v2::{OfflineFile, Snapshot, hex32, stage};
+    use r9term_proto::enrollment_v2::MAX_URI_LEN;
+
+    let [record, crl, public, scan, bundle, dir] = args else { usage() };
+    let pending = hex32(public)?;
+    let mut uri = String::new();
+    File::open(scan)?.take(MAX_URI_LEN as u64 + 2).read_to_string(&mut uri)?;
+    let picked = OfflineFile::read(uri.strip_suffix('\n').unwrap_or(&uri), File::open(bundle)?)?;
+    eprintln!("Enter the six digits from the trusted issuer display (empty cancels):");
+    let mut digits = String::new();
+    io::stdin().lock().take(8).read_line(&mut digits)?;
+    let sas = digits.strip_suffix('\n').unwrap_or(&digits);
+    if sas.is_empty() {
+        return Err(io::Error::other("cancelled"));
+    }
+    let snapshot = Snapshot::read(File::open(record)?, File::open(crl)?)?;
+    picked.with_verified(&snapshot, &pending, sas, |qr, verified| {
+        let staged = stage(verified, dir.as_ref())?;
+        writeln!(
+            io::stdout().lock(),
+            "staged domain={} uid={} issuer={} serial={} epoch={} user={} gateway={} dial={}",
+            qr.domain(),
+            staged.uid,
+            staged.reference.issuer_id,
+            staged.reference.serial,
+            staged.epoch,
+            staged.user_digest,
+            staged.gateway_digest,
+            qr.gateway(),
+        )
+    })
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().is_some_and(|sub| sub == "stage-v2") {
+        if let Err(err) = stage_v2(&argv[1..]) {
+            eprintln!("auth/enroll stage-v2: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let f = Flags::parse(&argv);
     let mut io = FileFactotum::new(f.val('m').unwrap_or("/mnt"));
     let result = if f.has('k') {

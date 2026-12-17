@@ -23,6 +23,7 @@
 #![forbid(unsafe_code)]
 
 pub mod pop;
+pub use r9_enroll_v2 as v2;
 
 use std::io::{Read, Write};
 
