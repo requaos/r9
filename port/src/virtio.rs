@@ -1584,7 +1584,48 @@ pub fn bind_scanout_resource<B: crate::devgpu::GpuBackend + ?Sized>(
     Ok(())
 }
 
-/// How many used-ring polls one synchronous control request makes.
+/// Monotonic microseconds for a polled wait's deadline; `None`: no clock.
+pub type PollClock = fn() -> Option<u64>;
+
+/// Reaps between two clock reads.
+const POLL_CLOCK_STRIDE: u64 = 64;
+/// Reaps a timed wait makes at most, should the clock stop advancing.
+pub const POLL_BACKSTOP_SPINS: u64 = 1 << 32;
+
+/// Poll `reap` until it yields or `budget_us` passes on `clock`; without a
+/// clock, `fallback_spins` polls.  None when the wait runs out.
+pub fn poll_deadline<T>(
+    clock: PollClock,
+    budget_us: u64,
+    fallback_spins: u32,
+    mut reap: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    let Some(start) = clock() else {
+        for _ in 0..fallback_spins {
+            if let Some(done) = reap() {
+                return Some(done);
+            }
+            core::hint::spin_loop();
+        }
+        return None;
+    };
+    for spin in 1..=POLL_BACKSTOP_SPINS {
+        if let Some(done) = reap() {
+            return Some(done);
+        }
+        if spin % POLL_CLOCK_STRIDE == 0
+            && clock().is_none_or(|now| now.saturating_sub(start) >= budget_us)
+        {
+            return None;
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
+/// One synchronous controlq reply's deadline (and the late-reply drain's).
+pub const GPU_POLL_DEADLINE_US: u64 = 1_000_000;
+/// The controlq's poll count when no clock is registered (host tests).
 pub const GPU_POLL_SPINS: u32 = 2_000_000;
 /// The response page's capacity: the largest command reply (16 scanout
 /// modes = 24 + 384 bytes) fits with room.
@@ -1607,6 +1648,7 @@ pub struct VirtioGpuBackend<M: RingMem, D: GpuDma> {
     /// The header of a request whose reply missed the poll budget: the
     /// device still owns its chain until the late used entry is drained.
     in_flight: Option<Vec<u8>>,
+    clock: PollClock,
 }
 
 impl<M: RingMem, D: GpuDma> VirtioGpuBackend<M, D> {
@@ -1631,7 +1673,14 @@ impl<M: RingMem, D: GpuDma> VirtioGpuBackend<M, D> {
             scanout_res: None,
             completed: alloc::collections::BTreeMap::new(),
             in_flight: None,
+            clock: crate::console::now_us,
         }
+    }
+
+    /// Time the controlq waits on `clock` instead of the console's.
+    pub fn with_poll_clock(mut self, clock: PollClock) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Post one control packet and return the raw reply (device error
@@ -1662,15 +1711,10 @@ impl<M: RingMem, D: GpuDma> VirtioGpuBackend<M, D> {
         }
     }
 
-    /// Poll the used ring for the outstanding reply, `GPU_POLL_SPINS` times.
+    /// Poll the used ring for the outstanding reply until `GPU_POLL_DEADLINE_US`.
     fn wait_reply(&mut self) -> Option<Result<Vec<u8>>> {
-        for _ in 0..GPU_POLL_SPINS {
-            if let Some(reply) = self.queue.reap() {
-                return Some(reply);
-            }
-            core::hint::spin_loop();
-        }
-        None
+        let queue = &mut self.queue;
+        poll_deadline(self.clock, GPU_POLL_DEADLINE_US, GPU_POLL_SPINS, || queue.reap())
     }
 
     /// The reply's header, validated, with the command's own fence
@@ -3067,21 +3111,19 @@ pub const SOUND_PCM_BUF: u32 = 4096;
 pub const SOUND_EVENT_BUFFERS: usize = 8;
 /// PCM queue slots per direction (each slot is three descriptors).
 pub const SOUND_PCM_BUFFERS: usize = 4;
-/// Used-ring poll bound for one synchronous control or PCM transfer.
+/// One control reply's deadline: PREPARE opens the host voice synchronously.
+pub const SOUND_CONTROL_DEADLINE_US: u64 = 2_000_000;
+/// One PCM transfer's deadline: the device returns it at the backend's pace.
+pub const SOUND_PCM_DEADLINE_US: u64 = 500_000;
+/// The poll count for either wait when no clock is registered (host tests).
 pub const SOUND_POLL_SPINS: u32 = 2_000_000;
 
 /// SET_PARAMS, PREPARE and START.
 const CONFIGURE_STEPS: usize = 3;
 
-/// Poll `reap` up to `SOUND_POLL_SPINS` times; None when the budget runs out.
-fn sound_poll<T>(mut reap: impl FnMut() -> Option<T>) -> Option<T> {
-    for _ in 0..SOUND_POLL_SPINS {
-        if let Some(done) = reap() {
-            return Some(done);
-        }
-        core::hint::spin_loop();
-    }
-    None
+/// Poll `reap` until `budget_us` on `clock`; None when the wait runs out.
+fn sound_poll<T>(clock: PollClock, budget_us: u64, reap: impl FnMut() -> Option<T>) -> Option<T> {
+    poll_deadline(clock, budget_us, SOUND_POLL_SPINS, reap)
 }
 
 /// `virtio_snd_config` (§5.14.4).
@@ -3256,6 +3298,7 @@ pub struct SoundControlQueue<M: RingMem> {
     in_flight: bool,
     avail_idx: u16,
     last_used: u16,
+    clock: PollClock,
 }
 
 impl<M: RingMem> SoundControlQueue<M> {
@@ -3293,6 +3336,7 @@ impl<M: RingMem> SoundControlQueue<M> {
             in_flight: false,
             avail_idx: 0,
             last_used: 0,
+            clock: crate::console::now_us,
         };
         queue.desc.write_u64(DESC_OFF_ADDR, request_pa);
         queue.desc.write_u32(DESC_OFF_LEN, request_cap);
@@ -3391,7 +3435,7 @@ impl<M: RingMem> SoundControlQueue<M> {
         if !self.in_flight {
             return Ok(None);
         }
-        let late = sound_poll(|| self.reap())
+        let late = sound_poll(self.clock, SOUND_CONTROL_DEADLINE_US, || self.reap())
             .ok_or("virtio-sound: an earlier control request is still in flight")?;
         self.in_flight = false;
         Ok(Some(late))
@@ -3402,7 +3446,7 @@ impl<M: RingMem> SoundControlQueue<M> {
     pub fn transact(&mut self, request: &[u8], notify: &M, notify_off: usize) -> Result<Vec<u8>> {
         self.drain_late()?;
         self.post_at(request, notify, notify_off)?;
-        sound_poll(|| self.reap()).unwrap_or_else(|| {
+        sound_poll(self.clock, SOUND_CONTROL_DEADLINE_US, || self.reap()).unwrap_or_else(|| {
             self.in_flight = true;
             Err("virtio-sound: control reply did not arrive")
         })
@@ -3567,6 +3611,7 @@ pub struct SoundPcmQueue<M: RingMem> {
     posted_len: Vec<u32>,
     avail_idx: u16,
     last_used: u16,
+    clock: PollClock,
 }
 
 impl<M: RingMem> SoundPcmQueue<M> {
@@ -3604,6 +3649,7 @@ impl<M: RingMem> SoundPcmQueue<M> {
             posted_len: alloc::vec![0; qsize as usize],
             avail_idx: 0,
             last_used: 0,
+            clock: crate::console::now_us,
         };
         for (slot, spec) in queue.slots.iter().enumerate() {
             let head = (slot * 3) as u16;
@@ -3747,7 +3793,8 @@ impl<M: RingMem> SoundPcmQueue<M> {
     /// Poll until `slot` retires; a late earlier transfer is retired on the
     /// way instead of standing in for this one.
     fn wait_slot(&mut self, slot: usize) -> Option<Result<SoundPcmStatus>> {
-        sound_poll(|| match self.reap() {
+        let clock = self.clock;
+        sound_poll(clock, SOUND_PCM_DEADLINE_US, || match self.reap() {
             Some(Ok(done)) if done.slot as usize != slot => None,
             other => other,
         })
@@ -3814,6 +3861,14 @@ impl<M: RingMem> SoundQueues<M> {
             pending_step: None,
             format: None,
         })
+    }
+
+    /// Time the control and PCM waits on `clock` instead of the console's.
+    pub fn with_poll_clock(mut self, clock: PollClock) -> Self {
+        self.control.clock = clock;
+        self.tx.clock = clock;
+        self.rx.clock = clock;
+        self
     }
 
     pub fn features(&self) -> u64 {

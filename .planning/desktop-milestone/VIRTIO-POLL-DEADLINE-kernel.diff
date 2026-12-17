@@ -1,0 +1,445 @@
+diff --git a/port/src/console.rs b/port/src/console.rs
+index 80a6bb32..4e6106e5 100644
+--- a/port/src/console.rs
++++ b/port/src/console.rs
+@@ -110,6 +110,12 @@ pub fn set_clock(clock: &'static ConsoleClock) {
+     CLOCK.publish(clock);
+ }
+ 
++/// The registered counter clock in microseconds (CNTPCT / TSC: it runs with
++/// interrupts masked); `None` before registration.
++pub fn now_us() -> Option<u64> {
++    clock()
++}
++
+ fn clock() -> Option<u64> {
+     #[cfg(test)]
+     if let Some(now) = test_hooks::clock_override() {
+diff --git a/port/src/virtio.rs b/port/src/virtio.rs
+index 827fc0f7..c20985b9 100644
+--- a/port/src/virtio.rs
++++ b/port/src/virtio.rs
+@@ -1584,7 +1584,48 @@ pub fn bind_scanout_resource<B: crate::devgpu::GpuBackend + ?Sized>(
+     Ok(())
+ }
+ 
+-/// How many used-ring polls one synchronous control request makes.
++/// Monotonic microseconds for a polled wait's deadline; `None`: no clock.
++pub type PollClock = fn() -> Option<u64>;
++
++/// Reaps between two clock reads.
++const POLL_CLOCK_STRIDE: u64 = 64;
++/// Reaps a timed wait makes at most, should the clock stop advancing.
++pub const POLL_BACKSTOP_SPINS: u64 = 1 << 32;
++
++/// Poll `reap` until it yields or `budget_us` passes on `clock`; without a
++/// clock, `fallback_spins` polls.  None when the wait runs out.
++pub fn poll_deadline<T>(
++    clock: PollClock,
++    budget_us: u64,
++    fallback_spins: u32,
++    mut reap: impl FnMut() -> Option<T>,
++) -> Option<T> {
++    let Some(start) = clock() else {
++        for _ in 0..fallback_spins {
++            if let Some(done) = reap() {
++                return Some(done);
++            }
++            core::hint::spin_loop();
++        }
++        return None;
++    };
++    for spin in 1..=POLL_BACKSTOP_SPINS {
++        if let Some(done) = reap() {
++            return Some(done);
++        }
++        if spin % POLL_CLOCK_STRIDE == 0
++            && clock().is_none_or(|now| now.saturating_sub(start) >= budget_us)
++        {
++            return None;
++        }
++        core::hint::spin_loop();
++    }
++    None
++}
++
++/// One synchronous controlq reply's deadline (and the late-reply drain's).
++pub const GPU_POLL_DEADLINE_US: u64 = 1_000_000;
++/// The controlq's poll count when no clock is registered (host tests).
+ pub const GPU_POLL_SPINS: u32 = 2_000_000;
+ /// The response page's capacity: the largest command reply (16 scanout
+ /// modes = 24 + 384 bytes) fits with room.
+@@ -1607,6 +1648,7 @@ pub struct VirtioGpuBackend<M: RingMem, D: GpuDma> {
+     /// The header of a request whose reply missed the poll budget: the
+     /// device still owns its chain until the late used entry is drained.
+     in_flight: Option<Vec<u8>>,
++    clock: PollClock,
+ }
+ 
+ impl<M: RingMem, D: GpuDma> VirtioGpuBackend<M, D> {
+@@ -1631,9 +1673,16 @@ impl<M: RingMem, D: GpuDma> VirtioGpuBackend<M, D> {
+             scanout_res: None,
+             completed: alloc::collections::BTreeMap::new(),
+             in_flight: None,
++            clock: crate::console::now_us,
+         }
+     }
+ 
++    /// Time the controlq waits on `clock` instead of the console's.
++    pub fn with_poll_clock(mut self, clock: PollClock) -> Self {
++        self.clock = clock;
++        self
++    }
++
+     /// Post one control packet and return the raw reply (device error
+     /// types included).  The submission is synchronous: the used ring is
+     /// polled until the response page is ours again.
+@@ -1662,15 +1711,10 @@ impl<M: RingMem, D: GpuDma> VirtioGpuBackend<M, D> {
+         }
+     }
+ 
+-    /// Poll the used ring for the outstanding reply, `GPU_POLL_SPINS` times.
++    /// Poll the used ring for the outstanding reply until `GPU_POLL_DEADLINE_US`.
+     fn wait_reply(&mut self) -> Option<Result<Vec<u8>>> {
+-        for _ in 0..GPU_POLL_SPINS {
+-            if let Some(reply) = self.queue.reap() {
+-                return Some(reply);
+-            }
+-            core::hint::spin_loop();
+-        }
+-        None
++        let queue = &mut self.queue;
++        poll_deadline(self.clock, GPU_POLL_DEADLINE_US, GPU_POLL_SPINS, || queue.reap())
+     }
+ 
+     /// The reply's header, validated, with the command's own fence
+@@ -3067,21 +3111,19 @@ pub const SOUND_PCM_BUF: u32 = 4096;
+ pub const SOUND_EVENT_BUFFERS: usize = 8;
+ /// PCM queue slots per direction (each slot is three descriptors).
+ pub const SOUND_PCM_BUFFERS: usize = 4;
+-/// Used-ring poll bound for one synchronous control or PCM transfer.
++/// One control reply's deadline: PREPARE opens the host voice synchronously.
++pub const SOUND_CONTROL_DEADLINE_US: u64 = 2_000_000;
++/// One PCM transfer's deadline: the device returns it at the backend's pace.
++pub const SOUND_PCM_DEADLINE_US: u64 = 500_000;
++/// The poll count for either wait when no clock is registered (host tests).
+ pub const SOUND_POLL_SPINS: u32 = 2_000_000;
+ 
+ /// SET_PARAMS, PREPARE and START.
+ const CONFIGURE_STEPS: usize = 3;
+ 
+-/// Poll `reap` up to `SOUND_POLL_SPINS` times; None when the budget runs out.
+-fn sound_poll<T>(mut reap: impl FnMut() -> Option<T>) -> Option<T> {
+-    for _ in 0..SOUND_POLL_SPINS {
+-        if let Some(done) = reap() {
+-            return Some(done);
+-        }
+-        core::hint::spin_loop();
+-    }
+-    None
++/// Poll `reap` until `budget_us` on `clock`; None when the wait runs out.
++fn sound_poll<T>(clock: PollClock, budget_us: u64, reap: impl FnMut() -> Option<T>) -> Option<T> {
++    poll_deadline(clock, budget_us, SOUND_POLL_SPINS, reap)
+ }
+ 
+ /// `virtio_snd_config` (§5.14.4).
+@@ -3256,6 +3298,7 @@ pub struct SoundControlQueue<M: RingMem> {
+     in_flight: bool,
+     avail_idx: u16,
+     last_used: u16,
++    clock: PollClock,
+ }
+ 
+ impl<M: RingMem> SoundControlQueue<M> {
+@@ -3293,6 +3336,7 @@ impl<M: RingMem> SoundControlQueue<M> {
+             in_flight: false,
+             avail_idx: 0,
+             last_used: 0,
++            clock: crate::console::now_us,
+         };
+         queue.desc.write_u64(DESC_OFF_ADDR, request_pa);
+         queue.desc.write_u32(DESC_OFF_LEN, request_cap);
+@@ -3391,7 +3435,7 @@ impl<M: RingMem> SoundControlQueue<M> {
+         if !self.in_flight {
+             return Ok(None);
+         }
+-        let late = sound_poll(|| self.reap())
++        let late = sound_poll(self.clock, SOUND_CONTROL_DEADLINE_US, || self.reap())
+             .ok_or("virtio-sound: an earlier control request is still in flight")?;
+         self.in_flight = false;
+         Ok(Some(late))
+@@ -3402,7 +3446,7 @@ impl<M: RingMem> SoundControlQueue<M> {
+     pub fn transact(&mut self, request: &[u8], notify: &M, notify_off: usize) -> Result<Vec<u8>> {
+         self.drain_late()?;
+         self.post_at(request, notify, notify_off)?;
+-        sound_poll(|| self.reap()).unwrap_or_else(|| {
++        sound_poll(self.clock, SOUND_CONTROL_DEADLINE_US, || self.reap()).unwrap_or_else(|| {
+             self.in_flight = true;
+             Err("virtio-sound: control reply did not arrive")
+         })
+@@ -3567,6 +3611,7 @@ pub struct SoundPcmQueue<M: RingMem> {
+     posted_len: Vec<u32>,
+     avail_idx: u16,
+     last_used: u16,
++    clock: PollClock,
+ }
+ 
+ impl<M: RingMem> SoundPcmQueue<M> {
+@@ -3604,6 +3649,7 @@ impl<M: RingMem> SoundPcmQueue<M> {
+             posted_len: alloc::vec![0; qsize as usize],
+             avail_idx: 0,
+             last_used: 0,
++            clock: crate::console::now_us,
+         };
+         for (slot, spec) in queue.slots.iter().enumerate() {
+             let head = (slot * 3) as u16;
+@@ -3747,7 +3793,8 @@ impl<M: RingMem> SoundPcmQueue<M> {
+     /// Poll until `slot` retires; a late earlier transfer is retired on the
+     /// way instead of standing in for this one.
+     fn wait_slot(&mut self, slot: usize) -> Option<Result<SoundPcmStatus>> {
+-        sound_poll(|| match self.reap() {
++        let clock = self.clock;
++        sound_poll(clock, SOUND_PCM_DEADLINE_US, || match self.reap() {
+             Some(Ok(done)) if done.slot as usize != slot => None,
+             other => other,
+         })
+@@ -3816,6 +3863,14 @@ impl<M: RingMem> SoundQueues<M> {
+         })
+     }
+ 
++    /// Time the control and PCM waits on `clock` instead of the console's.
++    pub fn with_poll_clock(mut self, clock: PollClock) -> Self {
++        self.control.clock = clock;
++        self.tx.clock = clock;
++        self.rx.clock = clock;
++        self
++    }
++
+     pub fn features(&self) -> u64 {
+         self.features
+     }
+diff --git a/port/src/virtio_gpu_tests.rs b/port/src/virtio_gpu_tests.rs
+index dbb90ced..1657a260 100644
+--- a/port/src/virtio_gpu_tests.rs
++++ b/port/src/virtio_gpu_tests.rs
+@@ -828,3 +828,134 @@ fn a_drained_late_submit_retires_its_fence() {
+     backend.display_info().expect("the next request drains the late reply first");
+     assert!(backend.fence_completed(7, 9).expect("fence"));
+ }
++
++// ---------------------------------------------------------------------------
++// Time-based poll deadlines.
++// ---------------------------------------------------------------------------
++
++std::thread_local! {
++    static FAKE_NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
++    static FAKE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
++}
++
++/// A clock that advances 1 ms on every read.
++fn fake_clock() -> Option<u64> {
++    FAKE_READS.with(|reads| reads.set(reads.get() + 1));
++    FAKE_NOW.with(|now| {
++        let at = now.get();
++        now.set(at + 1_000);
++        Some(at)
++    })
++}
++
++fn fake_clock_reset() {
++    FAKE_NOW.with(|now| now.set(0));
++    FAKE_READS.with(|reads| reads.set(0));
++}
++
++fn fake_clock_reads() -> u64 {
++    FAKE_READS.with(|reads| reads.get())
++}
++
++#[test]
++fn a_timed_wait_ends_at_its_deadline_not_a_spin_count() {
++    fake_clock_reset();
++    let mut reaps = 0u64;
++    let got: Option<()> = virtio::poll_deadline(fake_clock, 50_000, 7, || {
++        reaps += 1;
++        None
++    });
++    assert!(got.is_none());
++    // The start read, then one read per 64 reaps until 50 ms have passed.
++    assert_eq!(fake_clock_reads(), 51);
++    assert_eq!(reaps, 50 * 64);
++}
++
++#[test]
++fn a_timed_wait_returns_the_reply_that_lands_before_the_deadline() {
++    fake_clock_reset();
++    let mut reaps = 0u64;
++    let got = virtio::poll_deadline(fake_clock, 50_000, 7, || {
++        reaps += 1;
++        (reaps == 1_000).then_some(reaps)
++    });
++    assert_eq!(got, Some(1_000));
++}
++
++#[test]
++fn without_a_clock_the_wait_falls_back_to_the_spin_count() {
++    fn no_clock() -> Option<u64> {
++        None
++    }
++    let mut reaps = 0u32;
++    let got: Option<()> = virtio::poll_deadline(no_clock, 1, 7, || {
++        reaps += 1;
++        None
++    });
++    assert!(got.is_none());
++    assert_eq!(reaps, 7);
++}
++
++#[test]
++fn a_clock_that_disappears_ends_the_wait() {
++    fn vanishing() -> Option<u64> {
++        let first = FAKE_READS.with(|reads| {
++            reads.set(reads.get() + 1);
++            reads.get() == 1
++        });
++        first.then_some(0)
++    }
++    fake_clock_reset();
++    let mut reaps = 0u64;
++    let got: Option<()> = virtio::poll_deadline(vanishing, u64::MAX, 7, || {
++        reaps += 1;
++        None
++    });
++    assert!(got.is_none());
++    assert_eq!(reaps, 64);
++}
++
++/// The controlq gives up after `GPU_POLL_DEADLINE_US` of clock time, then
++/// drains the late reply on the next call and does not stay latched.
++#[test]
++fn the_controlq_times_out_by_clock_and_drains_the_late_reply() {
++    let sim = SimDevice::new(2);
++    let mut backend = sim_backend(&sim).with_poll_clock(fake_clock);
++    let rect = GpuRect::new(0, 0, 64, 64);
++
++    fake_clock_reset();
++    *sim.slow.borrow_mut() = true;
++    let transfer = devgpu::encode_transfer_to_host_2d(0, 1, 0, rect);
++    assert_eq!(
++        backend.submit_control(&transfer).err(),
++        Some("virtio-gpu: controlq response did not arrive")
++    );
++    assert_eq!(fake_clock_reads(), virtio::GPU_POLL_DEADLINE_US / 1_000 + 1);
++
++    // The drain waits one more deadline, then refuses without reposting.
++    fake_clock_reset();
++    let flush = devgpu::encode_resource_flush(0, 1, rect);
++    assert_eq!(
++        backend.submit_control(&flush).err(),
++        Some("virtio-gpu: an earlier controlq request is still in flight")
++    );
++    assert_eq!(fake_clock_reads(), virtio::GPU_POLL_DEADLINE_US / 1_000 + 1);
++    assert_eq!(*sim.late.borrow(), 1, "the chain was reposted while the device owned it");
++
++    sim.complete_late();
++    *sim.slow.borrow_mut() = false;
++    for _ in 0..3 {
++        backend.submit_control(&flush).expect("the late reply is drained and the queue is free");
++    }
++    let types: Vec<u32> =
++        sim.packets.borrow().iter().map(|p| decode_ctrl_hdr(p).expect("hdr").typ).collect();
++    assert_eq!(
++        types,
++        [
++            VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
++            VIRTIO_GPU_CMD_RESOURCE_FLUSH,
++            VIRTIO_GPU_CMD_RESOURCE_FLUSH,
++            VIRTIO_GPU_CMD_RESOURCE_FLUSH
++        ]
++    );
++}
+diff --git a/port/tests/virtio_sound_test.rs b/port/tests/virtio_sound_test.rs
+index 0e07d227..023544e5 100644
+--- a/port/tests/virtio_sound_test.rs
++++ b/port/tests/virtio_sound_test.rs
+@@ -740,3 +740,81 @@ fn a_late_tx_completion_is_not_taken_for_the_next_transfer() {
+     assert_eq!(queues.play(&pcm).expect("the next transfer stands alone"), 160);
+     assert!(!queues.tx_queue().is_outstanding(), "every late slot was retired");
+ }
++
++std::thread_local! {
++    static FAKE_NOW: Cell<u64> = const { Cell::new(0) };
++    static FAKE_READS: Cell<u64> = const { Cell::new(0) };
++}
++
++/// A clock that advances 1 ms on every read.
++fn fake_clock() -> Option<u64> {
++    FAKE_READS.with(|reads| reads.set(reads.get() + 1));
++    FAKE_NOW.with(|now| {
++        let at = now.get();
++        now.set(at + 1_000);
++        Some(at)
++    })
++}
++
++fn fake_clock_reads() -> u64 {
++    FAKE_READS.with(|reads| reads.replace(0))
++}
++
++/// The control waits end at `SOUND_CONTROL_DEADLINE_US` of clock time; the
++/// late reply is drained by the next call and the queue is not latched.
++#[test]
++fn a_control_reply_deadline_is_clock_time_and_the_late_reply_is_drained() {
++    let log: Log = Rc::new(RefCell::new(Vec::new()));
++    let (control, device) = build_slow_control_queue(&log);
++    let mut queues = build_queues_with(&log, control, build_pcm_queue(&log, Dir::Tx))
++        .with_poll_clock(fake_clock);
++    let reads_per_wait = virtio::SOUND_CONTROL_DEADLINE_US / 1_000 + 1;
++    fake_clock_reads();
++
++    device.slow_code.set(Some(virtio::VIRTIO_SND_R_PCM_PREPARE));
++    assert_eq!(
++        queues.configure(port::devaudio::PcmFormat::default()).err(),
++        Some("virtio-sound: control reply did not arrive")
++    );
++    // SET_PARAMS answered at once (one start read each), PREPARE ran out.
++    assert_eq!(fake_clock_reads(), 1 + reads_per_wait);
++    assert_eq!(
++        queues.configure(port::devaudio::PcmFormat::default()).err(),
++        Some("virtio-sound: an earlier control request is still in flight")
++    );
++    assert_eq!(fake_clock_reads(), reads_per_wait);
++    assert_eq!(device.late.borrow().len(), 1, "the chain was reposted while the device owned it");
++
++    device.complete_late();
++    device.slow_code.set(None);
++    queues.configure(port::devaudio::PcmFormat::default()).expect("the control queue recovers");
++    assert!(queues.configured());
++    assert_eq!(
++        *device.seen.borrow(),
++        [
++            virtio::VIRTIO_SND_R_PCM_SET_PARAMS,
++            virtio::VIRTIO_SND_R_PCM_PREPARE,
++            virtio::VIRTIO_SND_R_PCM_START,
++        ]
++    );
++}
++
++/// A PCM transfer waits `SOUND_PCM_DEADLINE_US` of clock time.
++#[test]
++fn a_pcm_transfer_deadline_is_clock_time() {
++    let log: Log = Rc::new(RefCell::new(Vec::new()));
++    let (tx, device) = build_slow_tx_queue(&log);
++    let mut queues =
++        build_queues_with(&log, build_control_queue(&log), tx).with_poll_clock(fake_clock);
++    queues.configure(port::devaudio::PcmFormat::default()).expect("configure");
++    fake_clock_reads();
++
++    device.slow.set(true);
++    let pcm = vec![0u8; 160];
++    assert_eq!(queues.play(&pcm).err(), Some("virtio-sound: TX transfer did not complete"));
++    assert_eq!(fake_clock_reads(), virtio::SOUND_PCM_DEADLINE_US / 1_000 + 1);
++    device.complete_late(VIRTIO_SND_S_OK);
++    device.slow.set(false);
++    assert_eq!(queues.play(&pcm).expect("the late slot is retired first"), 160);
++    assert!(!queues.tx_queue().is_outstanding());
++}
