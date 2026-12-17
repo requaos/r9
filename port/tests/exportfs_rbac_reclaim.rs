@@ -39,6 +39,105 @@ use r9_rbac::{
 
 const SECRET: [u8; 32] = [0x55; 32];
 
+mod certified {
+    use super::*;
+    use crypto::cert::{DalekEd25519, Ed25519Signer};
+    use crypto::identity::*;
+    use crypto::mac::Blake3;
+    use port::exportfs::{CertifiedExport, ExportAuthority};
+    use r9_rbac::membership::{PolicyLimits, writer::*};
+    use std::sync::atomic::AtomicBool;
+
+    const WIDE:u64 = 4294967297;
+    #[test]
+    fn certified_bootstrap_never_delegates_or_accepts_an_unbound_exchange() {
+        let mut driver = ServerBootstrapDriver::certified(9, TransportConfig::default());
+        let legacy = frame(wire::TVERSION, NOTAG, &body(&Msg::Tversion {msize:8192, version:b"9P2000".to_vec()}));
+        assert!(driver.on_plain_frame(&legacy, &mut MockFactotum).is_err());
+        let mut driver = ServerBootstrapDriver::certified(9, TransportConfig::default());
+        for (opcode,tag,msg) in [
+            (wire::TVERSION, NOTAG, Msg::Tversion {msize:8192, version:port::chan::VERSION_AEAD.to_vec()}),
+            (wire::TAUTH,1,Msg::Tauth{afid:7,uname:b"ada".to_vec(),aname:Vec::new()}),
+            (wire::TWRITE,2,Msg::Twrite{fid:7,offset:0,data:b"exchange".to_vec()}),
+        ] {
+            driver.on_plain_frame(&frame(opcode,tag,&body(&msg)), &mut MockFactotum).unwrap();
+        }
+        let read=frame(wire::TREAD,3,&body(&Msg::Tread{fid:7,offset:0,count:512}));
+        assert!(driver.on_plain_frame(&read,&mut MockFactotum).is_err());
+    }
+    struct Guard(AtomicBool);
+    impl ExportAuthority for Guard {
+        fn current(&self, binding:&CertifiedExport)->bool {
+            binding.origin == Principal::User(binding.leaf.domain,Uid::new(WIDE).unwrap())
+                && binding.leaf.serial.get()==WIDE && self.0.load(Ordering::Acquire)
+        }
+        fn permits(&self,_:&CertifiedExport,_:&[u8],msg:&Msg)->bool {
+            matches!(msg, Msg::Tattach{..}|Msg::Twalk{..}|Msg::Tread{..})
+        }
+    }
+
+    #[test]
+    fn wide_grant_owns_fids_until_revocation_and_refuses_legacy_adoption() {
+        let seed=&[3;32];
+        let pin=RootPin{domain:Domain::from_name("test"),key:AuthorityKey { issuer_id:IssuerId::new([1;16]).unwrap(),kid:KeyId::new(5).unwrap(),ed25519_pub:DalekEd25519.pubkey_from_seed(seed) }};
+        let domain=pin.domain;
+        let uid=Uid::new(WIDE).unwrap();
+        let groups=IdSet64::from_sorted_unique(&[WIDE]).unwrap();
+        let fields=CertificateFields{reference:CertificateRef{domain,issuer_id:pin.key.issuer_id,serial:Serial::new(WIDE).unwrap()},issuer_kid:pin.key.kid,subject:Subject::User(uid),static_x25519_pub:[15;32],valid_from:1,expires:9};
+        let parsed=ParsedCredential::new(BundledCertificate::sign(fields,&groups,seed).unwrap(),None).unwrap();
+        let list=CrlFields{seq:1,min_valid_epoch:1,current_epoch:9}.sign(&pin,&IdSet64::new(),&[],seed).unwrap();
+        let state=CrlState::restore(VerifiedCrl::verify(&list,&pin,100).unwrap());
+        let peer=parsed.verify(&pin,&fields.static_x25519_pub,9,&state.fresh(100).unwrap()).unwrap();
+        let users=b"4294967297:ada::\ng4294967297:import::\n";
+        let sig=directory::sign(&pin,1,users,seed).unwrap();
+        let labels=VerifiedLabels::verify_users(&pin,"test",&sig,users,1).unwrap();
+        let limits=PolicyLimits{image_bytes:4096,referenced_bytes:4096,sets:GROUP_LIMITS};
+        let image=Policy{domain,sequence:WIDE,issued_epoch:1,min_valid_epoch:1,providers:vec![Provider{slot:0,origin:domain,enabled:true,ceiling:groups.clone()}],mappings:vec![Mapping{slot:0,uid,mapped_uid:uid,projected:groups.clone()}],projections:vec![]}.sign(&labels,seed,limits).unwrap();
+        let policy=labels.verify_policy(&image,9,1,limits).unwrap();
+        let effective=policy.resolve(0,&peer).unwrap();
+        let token=[7;32];
+        let mut frame=vec![0;groups.encoded_len().unwrap()];
+        groups.encode_into(&mut frame).unwrap();
+        let mut grant=vec![0;144];
+        grant[..8].copy_from_slice(b"R9GRANT2");
+        grant[8..12].copy_from_slice(&(144+frame.len() as u32).to_le_bytes());
+        grant[12]=3;
+        grant[14]=9;
+        grant[16..32].copy_from_slice(&domain.0);
+        grant[32..48].copy_from_slice(pin.key.issuer_id.as_bytes());
+        grant[48..56].copy_from_slice(&WIDE.to_le_bytes());
+        grant[56..64].copy_from_slice(&WIDE.to_le_bytes());
+        grant[64..80].copy_from_slice(&domain.0);
+        let mut h=Blake3::new();
+        h.update(b"r9 mesh groups\0"); h.update(&domain.0); h.update(&frame);
+        grant[80..112].copy_from_slice(&h.finalize());
+        grant[112..].copy_from_slice(&token);
+        grant.extend_from_slice(&frame);
+        let (mut server,mut client)=new_session();
+        server.set_peer(Some(fields.node_id().0),Some(token));
+        let guard=Arc::new(Guard(AtomicBool::new(true)));
+        for byte in [32,52,60,80,112] {
+            grant[byte]^=1;
+            assert!(server.bind_certified(&peer,&effective,&grant,guard.clone()).is_err());
+            grant[byte]^=1;
+        }
+        server.bind_certified(&peer,&effective,&grant,guard.clone()).unwrap();
+        let mut vfs=SimpleVfs::new();
+        vfs.add_file(b"file",b"contents");
+        let attach=Msg::Tattach{fid:1,afid:0,uname:b"ada".to_vec(),aname:vec![]};
+        let exts=Exts{cap_token:Some(&token),..Default::default()};
+        assert!(matches!(one_rpc_ext(&mut client,&mut server,&mut vfs,wire::TATTACH,1,&exts,&attach),Msg::Rattach{..}));
+        assert!(matches!(walk(&mut client,&mut server,&mut vfs,2,1,2,b"file"),Msg::Rwalk{..}));
+        assert!(server.adopt_transport(new_session().0).is_err());
+        let write=Msg::Twrite{fid:2,offset:0,data:vec![7]};
+        assert!(matches!(one_rpc(&mut client,&mut server,&mut vfs,wire::TWRITE,3,&write),Msg::Rerror{..}));
+        guard.0.store(false,Ordering::Release);
+        let read=Msg::Tread{fid:2,offset:0,count:8};
+        let mut packet=client.seal(wire::TREAD,4,[0;8],&Exts::default(),&body(&read),0).unwrap();
+        assert!(server.handle_packet(&mut packet,&mut vfs,0,&mut MockFactotum).is_err());
+    }
+}
+
 struct MockFactotum;
 
 impl FactotumRpcChan for MockFactotum {

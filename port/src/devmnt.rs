@@ -2311,6 +2311,12 @@ pub enum MntAuthError {
 
 /// The factotum RPC seam the bootstrap driver reads the Noise secret from.
 pub trait FactotumRpcChan {
+    /// Bind the verified export grant from this exchange before releasing its reply.
+    fn certify_export(&mut self, _export: &mut crate::exportfs::ExportSession)
+        -> core::result::Result<(), MntAuthError> {
+        Err(MntAuthError::Protocol)
+    }
+
     /// Send one `rpc` payload and return the reply (the `ok ` prefix removed).
     fn rpc(&mut self, request: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError>;
     /// Begin the authenticated exchange for `role`; returns the first

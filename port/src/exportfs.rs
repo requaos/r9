@@ -47,6 +47,9 @@ use crate::reclaim_batch::{
     process_live_swap_batch,
 };
 
+mod certified;
+pub use certified::{CertifiedExport, ExportAuthority};
+
 /// A non-console boot-stage marker: the
 /// live kernel cannot print once the console path is suspect, so each
 /// bootstrap step publishes a number that `#m/status` serves.
@@ -481,6 +484,7 @@ impl ExportVfs for SimpleVfs {
 
 /// The cleartext bootstrap for one server connection.
 pub struct ServerBootstrapDriver {
+    require_certified: bool,
     handshake: Handshake,
     epoch: u16,
     msize: u32,
@@ -492,12 +496,17 @@ impl ServerBootstrapDriver {
     /// A fresh server driver whose `Rversion` names `epoch`.
     pub fn new(epoch: u16, config: TransportConfig) -> ServerBootstrapDriver {
         ServerBootstrapDriver {
+            require_certified: false,
             handshake: Handshake::new(Role::Server, config),
             epoch,
             msize: config.msize,
             session: None,
             server_exchange: Vec::new(),
         }
+    }
+
+    pub fn certified(epoch: u16, config: TransportConfig) -> Self {
+        Self { require_certified: true, ..Self::new(epoch, config) }
     }
 
     /// The epoch this driver answers with.
@@ -530,6 +539,9 @@ impl ServerBootstrapDriver {
                     return Err(MntAuthError::Protocol);
                 };
                 if version != crate::chan::VERSION_AEAD {
+                    if self.require_certified {
+                        return Err(MntAuthError::Protocol);
+                    }
                     let reply = plain_frame(
                         wire::RVERSION,
                         tag,
@@ -590,7 +602,7 @@ impl ServerBootstrapDriver {
                 let cap = factotum.cap_token().unwrap_or([0u8; 32]);
                 stage(9);
                 self.session = Some(self.handshake.finish(secret));
-                let session = self.session.take().map(|session| {
+                let mut session = self.session.take().map(|session| {
                     alloc::boxed::Box::new(ExportSession {
                         session,
                         msize: self.msize,
@@ -604,6 +616,7 @@ impl ServerBootstrapDriver {
                         lease_now: zero_now,
                         rbac: None,
                         principal_uid: ANON_UID,
+                        certified: None,
                         leases: BTreeMap::new(),
                         reclaim_caller: None,
                         reclaim_crl: Arc::new(NoRevocations),
@@ -613,6 +626,13 @@ impl ServerBootstrapDriver {
                         cap_token: cap,
                     })
                 });
+                if self.require_certified {
+                    let export = session.as_deref_mut().ok_or(MntAuthError::Protocol)?;
+                    factotum.certify_export(export)?;
+                    if !export.certified.as_ref().is_some_and(|s| s.binding.epoch == self.epoch) {
+                        return Err(MntAuthError::Protocol);
+                    }
+                }
                 Ok((reply, session, None))
             }
             _ => Err(MntAuthError::Protocol),
@@ -622,6 +642,7 @@ impl ServerBootstrapDriver {
 
 /// One sealed server session.
 pub struct ExportSession {
+    certified: Option<certified::Scope>,
     session: Session,
     msize: u32,
     fids: BTreeMap<u32, Qid>,
@@ -672,12 +693,16 @@ impl ExportSession {
     /// Adopt a fresh Noise transport from a reconnecting peer, keeping this
     /// session's fids, handles and grants (the `rebind` seam).
     #[doc(hidden)]
-    pub fn adopt_transport(&mut self, other: ExportSession) {
+    pub fn adopt_transport(&mut self, other: ExportSession) -> crate::Result<()> {
+        if self.certified.is_some() || other.certified.is_some() {
+            return Err("exportfs: v2 requires a fresh authenticated attach");
+        }
         let ExportSession { session, msize, .. } = other;
         self.session = session;
         self.msize = msize;
         self.streams.ceiling = msize;
         self.generation = 0;
+        Ok(())
     }
 
     /// Attach the shared lease broker and this connection's client id.
@@ -838,6 +863,7 @@ impl ExportSession {
     }
 
     fn rbac_action(&self, message: &Msg) -> core::result::Result<FidAction, &'static str> {
+        self.check_certified(message)?;
         match message {
             Msg::Tattach { fid, aname, .. } => {
                 let path = attach_path(aname);
@@ -1209,6 +1235,7 @@ impl ExportSession {
         let Msg::Tstream { fid_handle, stream_id, flags, data, .. } = message else {
             return Err(MntAuthError::Protocol);
         };
+        self.check_certified(message).map_err(|_| MntAuthError::Protocol)?;
         let qid = if header_handle == [0; 8] && self.fids.is_empty() && self.rbac.is_none() {
             // The unmounted test seam names the qid directly.
             Qid { path: u64::from_le_bytes(*fid_handle), vers: 0, typ: 0 }
@@ -1474,6 +1501,17 @@ impl ExportSession {
         let ext_mask = verified.header().ext_mask;
         let tlvs = verified.tlvs().to_vec();
         let body = verified.body();
+        if let Some(scope) = &self.certified {
+            if typ == wire::TRECLAIM || !scope.authority.current(&scope.binding) {
+                return Err(MntAuthError::Protocol);
+            }
+            let extensions = tlv::parse(ext_mask, &tlvs).map_err(|_| MntAuthError::Protocol)?;
+            if (typ == wire::TATTACH && extensions.cap_token.is_none())
+                || extensions.cap_token.is_some_and(|token| !certified::same(token, &self.cap_token))
+            {
+                return Err(MntAuthError::Protocol);
+            }
+        }
         if typ == wire::TRECLAIM && body.len() >= 12 && body[..8] == R9_TRECLAIM_MAGIC {
             let flags = u16::from_le_bytes([body[10], body[11]]);
             if flags & RECLAIM_FLAG_LIVE_SWAP != 0 {

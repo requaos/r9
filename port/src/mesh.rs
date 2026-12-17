@@ -1175,7 +1175,7 @@ fn serve_with(
                 let mut peers = PEER_SESSIONS.lock(&node);
                 if let Some(existing) = peers.get(&peer).cloned() {
                     let node = LockNode::new();
-                    existing.lock(&node).adopt_transport(session);
+                    existing.lock(&node).adopt_transport(session)?;
                     existing
                 } else {
                     session.set_peer(Some(peer), cap);
