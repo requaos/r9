@@ -3798,9 +3798,11 @@ pub fn install_host_blit(hook: Box<dyn HostBlit>) {
     after_release();
 }
 
+/// Drained in place: the queue keeps its capacity, so the fd ops' bumps
+/// do not allocate under the fd-group lock once it has grown.
 fn apply_deferred_refs(device: &mut DrawDevice) {
-    let refs = core::mem::take(&mut *DEFERRED_REFS.lock(&LockNode::new()));
-    for path in refs {
+    let node = LockNode::new();
+    for path in DEFERRED_REFS.lock(&node).drain(..) {
         device.ref_open(path);
     }
 }
@@ -3925,8 +3927,9 @@ pub fn close(c: &Chan) {
     });
 }
 
-/// Bump a client's open count for a dup'd chan.  `Chan::dup` runs under
-/// the fd-group spin lock, so the bump is queued, not taken under DRAW.
+/// Bump a client's open count for a dup'd chan or an fd op's hold.  Both
+/// run under the fd-group spin lock, so the bump is queued, not taken
+/// under DRAW.
 pub fn ref_open(path: u64) {
     if qid_node(path) == NODE_MOUSEX {
         return MOUSEX.lock(&LockNode::new()).dup();

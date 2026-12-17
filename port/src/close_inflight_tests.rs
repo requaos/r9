@@ -41,3 +41,23 @@ fn pipe_close_under_an_inflight_read_keeps_the_end_open() {
     );
     namec::close_chan(&e1);
 }
+
+/// A sibling's close of a draw client's only fd under an in-flight op
+/// leaves the client to the op (Harvey drawclose at the last cclose); the
+/// op's release frees it.
+#[test]
+fn draw_close_under_an_inflight_op_keeps_the_client() {
+    let root = crate::devdraw::attach().expect("#i attach");
+    let new = namec::walk_one(&root, b"new").expect("walk new");
+    let opened = namec::open_chan(&new, ORDWR).expect("open new");
+    let mut g: FdGroup = FdGroup::new();
+    let fd = g.alloc_lowest(opened).expect("the new fd");
+    let mut op = g.op_ref(fd).expect("the op ref");
+    let closed = g.take(fd).expect("the sibling's close");
+    namec::close_chan(&closed);
+    let mut buf = [0u8; 144];
+    assert_eq!(namec::pread(&mut op, &mut buf, 0), Ok(144), "the client outlives the close");
+    let mut after = op.op_clone();
+    g.op_done(fd, op);
+    assert!(namec::pread(&mut after, &mut buf, 0).is_err(), "the op's release is the last close");
+}
