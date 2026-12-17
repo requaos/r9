@@ -1,0 +1,13 @@
+[package]
+name = "r9-issuer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Persistent userspace issuer registration and serial reservation for Plan r9"
+license = "MIT OR Apache-2.0"
+
+# Standalone workspace — never a member of the kernel workspace.
+[workspace]
+
+[dependencies]
+crypto = { path = "../../../../crypto" }
