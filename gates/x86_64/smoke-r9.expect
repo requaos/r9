@@ -677,7 +677,7 @@ if {[string first "cpurc: DONE" $cpuwhole] < 0} {
     cleanup
     exit 1
 }
-if {[string first "cpusrv: bootstrap listener on 0.0.0.0:17010" $cpuwhole] < 0} {
+if {[string first "cpusrv: listening on 0.0.0.0:17010" $cpuwhole] < 0} {
     puts stderr "smoke-r9-x64: cpusrv's listener line is absent from the cpu capture (cpurc announced 17010 but cpusrv never said so)"
     cleanup
     exit 1
