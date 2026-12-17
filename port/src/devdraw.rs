@@ -33,6 +33,7 @@ use alloc::vec::Vec;
 use crate::Result;
 use crate::dat::{Chan, OMASK, ORDWR, OREAD, OWRITE, Qid};
 use crate::mcslock::{IrqSpinLock, Lock, LockNode};
+use crate::qlock::QLock;
 use crate::smp::LockRank;
 
 /// The device-table index this core takes in namec's `#i` arm.
@@ -1456,6 +1457,9 @@ impl DrawDevice {
             };
             let Some(len) = len else { break };
             let end = consumed + len;
+            // One write can hold IRQs masked for seconds; ack remote TLB
+            // shootdowns between packets.
+            crate::smp::poll_shootdown_if_pending();
             result = self.apply_packet(id, &pending[consumed..end]);
             consumed = end;
             if result.is_err() {
@@ -3668,7 +3672,15 @@ fn note_screen_size(width: u32, height: u32) {
 }
 
 static EARLY_CONS: Lock<Vec<u8>> = Lock::new("earlycons", Vec::new());
-static DRAW: Lock<Option<DrawDevice>> = Lock::new("devdraw", None);
+/// Process context only: `with` parks a contender, so no interrupt path,
+/// spin-lock holder or proc-less boot code may take it that way.
+static DRAW: QLock<Option<DrawDevice>> = QLock::new("devdraw", None);
+/// Console text waiting for DRAW: a print may hold any spin lock.
+static CONS_DEFERRED: Lock<Vec<u8>> = Lock::new("drawcons", Vec::new());
+/// `Chan::dup` refs taken under the fd-group spin lock, applied at the
+/// next DRAW acquire (before any close can be applied).
+static DEFERRED_REFS: Lock<Vec<u64>> = Lock::new("drawrefs", Vec::new());
+const CONS_DEFERRED_MAX: usize = 64 * 1024;
 type ScanoutHook = fn(&Framebuffer2D, Option<Rect>) -> Result<()>;
 static SCANOUT_HOOK: Lock<Option<ScanoutHook>> = Lock::new("drawscanout", None);
 
@@ -3687,32 +3699,60 @@ fn scanout_hook() -> Option<ScanoutHook> {
     *SCANOUT_HOOK.lock(&node)
 }
 
+fn append_bounded(buf: &mut Vec<u8>, bytes: &[u8]) {
+    let excess = buf.len().saturating_add(bytes.len()).saturating_sub(CONS_DEFERRED_MAX);
+    if excess > 0 {
+        buf.drain(..excess.min(buf.len()));
+    }
+    buf.extend_from_slice(&bytes[bytes.len().saturating_sub(CONS_DEFERRED_MAX)..]);
+}
+
+/// The print mirror: never blocks (Harvey's screenputs `canqlock`); a
+/// busy DRAW leaves the text for its holder's release to draw.
 pub fn console_write(bytes: &[u8]) {
     let Some(hook) = scanout_hook() else {
         let node = LockNode::new();
-        let mut early = EARLY_CONS.lock(&node);
-        let excess = early.len().saturating_add(bytes.len()).saturating_sub(64 * 1024);
-        if excess > 0 {
-            early.drain(..excess);
-        }
-        early.extend_from_slice(bytes);
+        append_bounded(&mut EARLY_CONS.lock(&node), bytes);
         return;
     };
-    let pending = with_device(|device| {
-        device.console_write(bytes);
-        Ok(device.pending_flush.take())
-    });
-    if let Ok(Some((fb, dirty))) = pending {
-        let _ = hook(&fb, dirty);
+    if !bytes.is_empty() {
+        let node = LockNode::new();
+        append_bounded(&mut CONS_DEFERRED.lock(&node), bytes);
     }
+    while cons_deferred_pending() {
+        let Some(pending) = DRAW.try_with(|slot| {
+            let device = device_of(slot);
+            let text = core::mem::take(&mut *CONS_DEFERRED.lock(&LockNode::new()));
+            device.console_write(&text);
+            device.pending_flush.take()
+        }) else {
+            return;
+        };
+        if let Some((fb, dirty)) = pending {
+            let _ = hook(&fb, dirty);
+        }
+    }
+}
+
+fn cons_deferred_pending() -> bool {
+    let node = LockNode::new();
+    !CONS_DEFERRED.lock(&node).is_empty()
 }
 
 /// Publish the live screen: its size and the host scanout resource every
 /// client's screen binds to.  Boot context, once (a soft `#i` came first
 /// only when no GPU was bound).
 pub fn publish_screen(width: u32, height: u32, res: Option<u32>) {
-    let node = LockNode::new();
-    let mut guard = DRAW.lock(&node);
+    DRAW.with_spin(|guard| publish_screen_locked(guard, width, height, res));
+    after_release();
+}
+
+fn publish_screen_locked(
+    guard: &mut Option<DrawDevice>,
+    width: u32,
+    height: u32,
+    res: Option<u32>,
+) {
     match guard.as_mut() {
         Some(device) => {
             if let Some(res) = res {
@@ -3736,12 +3776,13 @@ pub fn publish_screen(width: u32, height: u32, res: Option<u32>) {
 }
 
 pub fn resize_live_screen(width: u32, height: u32, res: u32) {
-    let node = LockNode::new();
-    let mut guard = DRAW.lock(&node);
-    let device = guard.get_or_insert_with(|| DrawDevice::with_screen(width, height));
-    device.resize_screen(width, height, res);
-    note_screen_size(device.width, device.height);
-    drop(guard);
+    DRAW.with(|guard| {
+        let device = guard.get_or_insert_with(|| DrawDevice::with_screen(width, height));
+        apply_deferred_refs(device);
+        device.resize_screen(width, height, res);
+        note_screen_size(device.width, device.height);
+    });
+    after_release();
     push_resize_mouse(width, height);
 }
 
@@ -3753,15 +3794,40 @@ pub fn live_screen_size() -> (u32, u32) {
 
 /// Install the host-blit hook.
 pub fn install_host_blit(hook: Box<dyn HostBlit>) {
-    let node = LockNode::new();
-    let mut guard = DRAW.lock(&node);
-    guard.get_or_insert_with(DrawDevice::new).set_host_blit(hook);
+    DRAW.with_spin(|guard| device_of(guard).set_host_blit(hook));
+    after_release();
+}
+
+fn apply_deferred_refs(device: &mut DrawDevice) {
+    let refs = core::mem::take(&mut *DEFERRED_REFS.lock(&LockNode::new()));
+    for path in refs {
+        device.ref_open(path);
+    }
+}
+
+fn device_of(slot: &mut Option<DrawDevice>) -> &mut DrawDevice {
+    let device = slot.get_or_insert_with(DrawDevice::new);
+    apply_deferred_refs(device);
+    device
+}
+
+/// Draw console text a print deferred while this holder had DRAW.
+fn after_release() {
+    if cons_deferred_pending() {
+        console_write(&[]);
+    }
 }
 
 fn with_device<R>(f: impl FnOnce(&mut DrawDevice) -> Result<R>) -> Result<R> {
-    let node = LockNode::new();
-    let mut guard = DRAW.lock(&node);
-    f(guard.get_or_insert_with(DrawDevice::new))
+    let out = DRAW.with(|slot| f(device_of(slot)));
+    after_release();
+    out
+}
+
+fn with_device_spin<R>(f: impl FnOnce(&mut DrawDevice) -> Result<R>) -> Result<R> {
+    let out = DRAW.with_spin(|slot| f(device_of(slot)));
+    after_release();
+    out
 }
 
 /// `#i`'s attach (namec's registry arm).
@@ -3835,11 +3901,16 @@ fn read_refresh(id: u32, buf: &mut [u8]) -> Result<u64> {
 /// Write a node at an offset.
 pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
     let _ = crate::devgpu::poll_resize();
-    let written = with_device(|device| device.write(c, buf, offset))?;
-    let pending = with_device(|device| Ok(device.pending_flush.take()))?;
-    if let (Some(hook), Some((fb, dirty))) = (scanout_hook(), pending) {
-        hook(&fb, dirty)?;
-    }
+    let (written, pending) = with_device(|device| {
+        let written = device.write(c, buf, offset);
+        Ok((written, device.pending_flush.take()))
+    })?;
+    let flushed = match (scanout_hook(), pending) {
+        (Some(hook), Some((fb, dirty))) => hook(&fb, dirty),
+        _ => Ok(()),
+    };
+    let written = written?;
+    flushed?;
     Ok(written)
 }
 
@@ -3854,15 +3925,13 @@ pub fn close(c: &Chan) {
     });
 }
 
-/// Bump a client's open count for a dup'd chan.
+/// Bump a client's open count for a dup'd chan.  `Chan::dup` runs under
+/// the fd-group spin lock, so the bump is queued, not taken under DRAW.
 pub fn ref_open(path: u64) {
     if qid_node(path) == NODE_MOUSEX {
         return MOUSEX.lock(&LockNode::new()).dup();
     }
-    let _ = with_device(|device| {
-        device.ref_open(path);
-        Ok(())
-    });
+    DEFERRED_REFS.lock(&LockNode::new()).push(path);
 }
 
 /// Stat a node.
@@ -3934,7 +4003,7 @@ impl DrawDevice {
 /// screen, the `'v'` flush (which reaches the live 2D scanout when one is
 /// published), and an `'r'` readback of the drawn rect.  Boot context, once.
 pub fn boot_check() -> Result<()> {
-    let (client, width, height, pending) = with_device(|device| {
+    let (client, width, height, pending) = with_device_spin(|device| {
         let root = device.attach();
         let new = device.walk(&root, b"new")?;
         let opened = device.open(&new, ORDWR)?;
@@ -5657,5 +5726,54 @@ mod h8b_tests {
         assert_eq!(fx.send(&init(25, 4096, 1)), Err("devdraw: no memory for font"));
         fx.send(&init(25, 4095, 1)).expect("exactly at the bound");
         fx.send(&init(25, 4095, 1)).expect("re-init replaces, not adds");
+    }
+}
+
+#[cfg(test)]
+mod hold_probe;
+
+#[cfg(test)]
+mod sleeplock_tests {
+    use super::*;
+
+    static FLUSHES: AtomicUsize = AtomicUsize::new(0);
+
+    fn count_flush(_: &Framebuffer2D, _: Option<Rect>) -> Result<()> {
+        FLUSHES.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn lit(device: &DrawDevice) -> bool {
+        let fb = device.clients.get(&0).expect("console client").framebuffer();
+        (0..8).any(|y| (0..6).any(|x| fb.pixel(x, y).is_some_and(|p| p != 0x0000_00FF)))
+    }
+
+    /// The two acquirers that may run under a spin lock defer instead of
+    /// waiting: a print's text is drawn by the holder's release, and a
+    /// dup's ref lands before the next close.
+    #[test]
+    fn print_and_dup_under_a_held_draw_defer_to_the_release() {
+        set_scanout_hook(count_flush);
+        DRAW.try_with(|_| {
+            console_write(b"A\n");
+            assert!(cons_deferred_pending(), "the print did not wait for DRAW");
+        })
+        .expect("DRAW free");
+        let before = FLUSHES.load(Ordering::Relaxed);
+        after_release();
+        assert!(!cons_deferred_pending());
+        assert!(FLUSHES.load(Ordering::Relaxed) > before, "the deferred text was presented");
+        assert!(DRAW.with_spin(|slot| lit(device_of(slot))), "the deferred text was drawn");
+
+        let root = attach().expect("attach");
+        let new = walk(&root, b"new").expect("walk new");
+        let ctl = open(&new, ORDWR).expect("open new");
+        let id = qid_client(ctl.qid.path);
+        DRAW.try_with(|_| ref_open(ctl.qid.path)).expect("DRAW free");
+        let exists = || DRAW.with_spin(|slot| device_of(slot).clients.contains_key(&id));
+        close(&ctl);
+        assert!(exists(), "the deferred dup kept the client");
+        close(&ctl);
+        assert!(!exists(), "the last close freed it");
     }
 }

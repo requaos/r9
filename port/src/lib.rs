@@ -117,6 +117,8 @@ pub mod paqfs;
 #[forbid(unsafe_code)]
 pub mod pgrp;
 #[forbid(unsafe_code)]
+pub mod qlock;
+#[forbid(unsafe_code)]
 pub mod rendez;
 #[forbid(unsafe_code)]
 pub mod rfork;
