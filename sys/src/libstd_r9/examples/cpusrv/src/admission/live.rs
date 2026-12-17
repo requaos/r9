@@ -170,7 +170,7 @@ impl<'a, W: Watch> Live<'a, W> {
     }
 }
 
-fn check_local(view: &View<'_, Authorized<'_>>, own: &ParsedCredential) -> Result<(), String> {
+pub(super) fn check_local(view: &View<'_, Authorized<'_>>, own: &ParsedCredential) -> Result<(), String> {
     view.decide(|current| {
         own.verify(
             current.credential_root(),

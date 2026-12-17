@@ -85,18 +85,16 @@ pub(crate) fn plain_frame(opcode: u8, tag: u16, body: &[u8]) -> Result<Vec<u8>, 
     Ok(out)
 }
 
-struct ServerShared<C> {
+struct ServerShared {
     mux: Mutex<SealedAeadMux>,
-    cap: ActiveCapEntry,
-    crl: Arc<C>,
+    allowed: Admit,
     note: NotePoster,
     closed: AtomicBool,
 }
 
-impl<C: CrlChecker> ServerShared<C> {
+impl ServerShared {
     fn admit(&self) -> bool {
-        !self.closed.load(Ordering::SeqCst)
-            && verify_active_cap_entry(&*self.crl, &self.cap).is_some()
+        !self.closed.load(Ordering::SeqCst) && (self.allowed)()
     }
 
     /// The first failure zeroizes the keys and posts `hangup`, once.
@@ -117,19 +115,33 @@ pub fn start_server_pump<C: CrlChecker + Send + Sync + 'static>(
     mux: SealedAeadMux,
     cap: ActiveCapEntry,
     expected_term_cap: [u8; 32],
+    conn_r: Reader,
+    conn_w: Writer,
+    pipe_r: Reader,
+    pipe_w: Writer,
+    crl: Arc<C>,
+    note: NotePoster,
+) -> Pump {
+    let allowed = Arc::new(move || verify_active_cap_entry(&*crl, &cap).is_some());
+    checked_server_pump(mux, expected_term_cap, conn_r, conn_w, pipe_r, pipe_w, allowed, note)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn checked_server_pump(
+    mux: SealedAeadMux,
+    expected_term_cap: [u8; 32],
     mut conn_r: Reader,
     mut conn_w: Writer,
     mut pipe_r: Reader,
     pipe_w: Writer,
-    crl: Arc<C>,
+    allowed: Admit,
     note: NotePoster,
 ) -> Pump {
     let generation = mux.generation();
     let msize = mux.negotiated_msize();
     let shared = Arc::new(ServerShared {
         mux: Mutex::new(mux),
-        cap,
-        crl,
+        allowed,
         note,
         closed: AtomicBool::new(false),
     });
@@ -260,10 +272,10 @@ pub fn start_export_pump<C: CrlChecker + Send + Sync + 'static>(
     relay_requests(session, conn_r, conn_w, local_r, local_w, admit, Some(first), closed)
 }
 
-type Admit = Arc<dyn Fn() -> bool + Send + Sync>;
+pub(crate) type Admit = Arc<dyn Fn() -> bool + Send + Sync>;
 
 #[allow(clippy::too_many_arguments)]
-fn relay_requests(
+pub(crate) fn relay_requests(
     session: ReverseTermSession,
     mut conn_r: Reader,
     mut conn_w: Writer,

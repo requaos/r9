@@ -337,6 +337,34 @@ pub extern "system" fn Java_io_r9_term_NativeBridge_nativeConnect<'local>(
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_r9_term_NativeBridge_nativeConnectProfile<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    endpoint: JString<'local>,
+    domain: JString<'local>,
+    uname: JString<'local>,
+    profile: JString<'local>,
+    rpc: JString<'local>,
+) -> jint {
+    let Some(runtime) = runtime() else { return -1 };
+    let [Some(endpoint), Some(domain), Some(uname), Some(profile), Some(rpc)] =
+        [endpoint, domain, uname, profile, rpc].map(|s| java_string(&mut env, &s))
+    else {
+        return -2;
+    };
+    match runtime.connect_profile(endpoint, domain, uname, &profile, &rpc) {
+        Ok(id) => {
+            runtime.host().notify(EVENT_CONNECTED, &format!("session {id} connected"));
+            id
+        }
+        Err(error) => {
+            runtime.host().notify(EVENT_DISCONNECTED, &error.message);
+            error.code
+        }
+    }
+}
+
 /// Close one session.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_r9_term_NativeBridge_nativeDisconnect<'local>(

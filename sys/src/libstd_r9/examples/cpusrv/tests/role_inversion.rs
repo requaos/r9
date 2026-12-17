@@ -458,7 +458,10 @@ fn full_reverse_mount_rasterizes_draw_serves_mouse_cons_and_snarf() {
     assert_eq!(session.mux.rx_direction(), Direction::ServerToClient);
     assert_eq!(session.cpu_session_id, 1);
     assert_eq!(session.server_epoch, EPOCH);
-    assert_eq!(session.authenticated_uid, USER_UID);
+    assert!(matches!(
+        session.identity,
+        r9term_proto::handshake::TerminalIdentity::Legacy { uid: USER_UID, .. }
+    ));
     let expected_cap = session.expected_term_cap;
 
     let clipboard = Arc::new(Mutex::new(String::new()));

@@ -8,6 +8,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+meshsession = { path = "../../../../sys/src/libstd_r9/examples/meshsession" }
 crypto = { workspace = true }
 r9term-proto = { workspace = true }
 r9term-draw = { workspace = true }

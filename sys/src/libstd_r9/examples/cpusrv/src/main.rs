@@ -14,9 +14,14 @@ use std::process::ExitCode;
 
 use cpusrv::session::SessionConfig;
 
+mod certified;
+
 fn usage(program: &str) {
     eprintln!(
         "usage:
+  {program} serve-v2 addr=<ip:port> dom=<name> service=cpu|import user=<name> uid=<u64>
+               profile=<name> rpc=<path> publication=<directory> receipt=<path>
+               witness=<public hex> node_digest=<public hex> epoch_floor=<u16> [root=<tree>]
   {program} serve [addr=<host:port>] dom=<name> [factotum_rpc=<path>]
                [max_msize=<u32>] [required_groups=<0x...|dec>] [epoch=<u16>]
                [crl=<path>] [ca=<64hex>] [crl_poll=<secs>]
@@ -105,7 +110,9 @@ fn main() -> ExitCode {
     let name = basename(&invoked).to_string();
     let args: Vec<String> = argv.collect();
     let result = match (args.first().map(String::as_str), cpusrv::program(&name)) {
-        (Some("serve"), _) => serve(&invoked, &args[1..]),
+        (Some("serve-v2"), Some(cpusrv::Program::Server)) => serve(&invoked, &args[1..], true),
+        (Some("session-v2"), Some(cpusrv::Program::Server)) => certified::session(&args[1..]),
+        (Some("serve"), _) => serve(&invoked, &args[1..], false),
         (Some("session"), _) => session(&args[1..]),
         (_, Some(cpusrv::Program::Client)) => client(&args),
         (_, Some(cpusrv::Program::Import)) => import(&invoked, &args),
@@ -166,20 +173,25 @@ fn call_files(conn: &std::net::TcpStream) -> std::io::Result<(std::fs::File, std
 }
 
 /// The daemon: one `cpusrv session` per connection, the call on its 0 and 1.
-fn serve(invoked: &str, args: &[String]) -> Result<i32, String> {
+fn serve(invoked: &str, args: &[String], certified: bool) -> Result<i32, String> {
     use std::net::TcpListener;
     use std::process::{Command, Stdio};
 
-    let cfg = config(args)?;
-    let addr = arg(args, "addr").unwrap_or("0.0.0.0:17010");
-    match domain_crl(args, &cfg.domain).and_then(|crl| crl.fresh()) {
-        Ok(()) => {}
-        Err(e) => eprintln!("cpusrv: {e}: new sessions are refused until the CRL is fresh"),
-    }
+    let addr = if certified {
+        certified::preflight(args)?;
+        arg(args, "addr").ok_or("serve-v2 requires an explicit addr")?
+    } else {
+        let cfg = config(args)?;
+        if let Err(e) = domain_crl(args, &cfg.domain).and_then(|crl| crl.fresh()) {
+            eprintln!("cpusrv: {e}: new sessions are refused until the CRL is fresh");
+        }
+        arg(args, "addr").unwrap_or("0.0.0.0:17010")
+    };
     let exe = if invoked.contains('/') { invoked.to_string() } else { format!("/bin/{invoked}") };
     let listener = TcpListener::bind(addr).map_err(|e| format!("cpusrv: bind {addr}: {e}"))?;
     println!("cpusrv: listening on {addr}");
     let forward: Vec<String> = args.iter().filter(|a| !a.starts_with("addr=")).cloned().collect();
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for stream in listener.incoming() {
         let conn = match stream {
             Ok(conn) => conn,
@@ -188,6 +200,9 @@ fn serve(invoked: &str, args: &[String]) -> Result<i32, String> {
                 continue;
             }
         };
+        if certified && active.load(std::sync::atomic::Ordering::Acquire) >= 32 {
+            continue;
+        }
         let (call_in, call_out) = match call_files(&conn) {
             Ok(pair) => pair,
             Err(e) => {
@@ -197,15 +212,18 @@ fn serve(invoked: &str, args: &[String]) -> Result<i32, String> {
         };
         drop(conn);
         match Command::new(&exe)
-            .arg("session")
+            .arg(if certified { "session-v2" } else { "session" })
             .args(&forward)
             .stdin(Stdio::from(call_in))
             .stdout(Stdio::from(call_out))
             .spawn()
         {
             Ok(mut child) => {
+                let active = active.clone();
+                active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 std::thread::spawn(move || {
                     let _ = child.wait();
+                    active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                 });
             }
             Err(e) => eprintln!("cpusrv: session: {e}"),

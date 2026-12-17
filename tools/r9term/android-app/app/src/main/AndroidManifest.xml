@@ -27,6 +27,9 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.R9Term">
 
+        <meta-data android:name="android.content.APP_RESTRICTIONS"
+            android:resource="@xml/managed_profiles" />
+
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|density|uiMode"

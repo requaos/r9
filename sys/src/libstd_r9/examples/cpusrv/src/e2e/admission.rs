@@ -14,6 +14,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+mod public;
+
 const DOM: &str = "consumer.test";
 const NOW: u64 = 1_800_000_000;
 const ROOT: u8 = 1;

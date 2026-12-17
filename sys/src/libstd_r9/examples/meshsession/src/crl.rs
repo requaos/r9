@@ -328,11 +328,27 @@ pub fn watch(
     every: Duration,
     hangup: impl FnOnce() + Send + 'static,
 ) -> Watch {
+    watch_check(
+        every,
+        move || {
+            let _ = crl.refresh();
+            !crl.revokes(&id)
+        },
+        hangup,
+    )
+}
+
+/// Check idle sessions as well as the per-frame authorization path.
+pub fn watch_check(
+    every: Duration,
+    admitted: impl Fn() -> bool + Send + 'static,
+    hangup: impl FnOnce() + Send + 'static,
+) -> Watch {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
     let handle = std::thread::spawn(move || {
         loop {
-            if crl.revokes(&id) {
+            if !admitted() {
                 hangup();
                 return true;
             }
@@ -345,7 +361,6 @@ pub fn watch(
                 std::thread::sleep(step);
                 slept += step;
             }
-            let _ = crl.refresh();
         }
     });
     Watch { stop, handle: Some(handle) }

@@ -10,6 +10,7 @@ use zeroize::Zeroizing;
 mod registry;
 pub use registry::{Login, Registry};
 mod live;
+pub mod listener;
 pub use live::{FileWatch, Live, Watch};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

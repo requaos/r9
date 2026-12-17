@@ -41,9 +41,10 @@ use crate::bootstrap_srv::{FactotumRpc, Phase1Outcome, run_responder};
 use crate::client::Exported;
 use crate::gen1_bridge::{ActiveCapEntry, verify_active_cap_entry};
 use crate::pump::{
-    Hangup, NotePoster, Pump, Reader, Writer, plain_frame, start_export_pump, start_server_pump,
+    Admit, Hangup, NotePoster, Pump, Reader, Writer, checked_server_pump, plain_frame,
+    relay_requests,
 };
-use crate::sealed_session::SealedCpuSession;
+use crate::sealed_session::{ReverseCutover, SealedCpuSession};
 use crate::session_spec::shell_launch;
 
 /// A bind's place among what is there.
@@ -204,6 +205,28 @@ pub struct Running {
     pub watch: Watch,
 }
 
+pub(crate) struct Checks {
+    pub admit: Admit,
+    pub watch: Box<dyn FnOnce(Hangup) -> Watch>,
+    pub certified: bool,
+}
+
+impl Checks {
+    fn legacy(
+        crl: Arc<LiveCrl>,
+        caller: meshsession::MeshIdentity,
+        cap: ActiveCapEntry,
+        every: Duration,
+    ) -> Self {
+        let verifier = crl.clone();
+        Self {
+            admit: Arc::new(move || verify_active_cap_entry(&*verifier, &cap).is_some()),
+            watch: Box::new(move |end| meshsession::crl::watch(crl, caller, every, move || end())),
+            certified: false,
+        }
+    }
+}
+
 /// Run the bootstraps and start the session; [`Running::shell`] is the
 /// shell to wait for.
 pub fn start_session<O: SessionOs, F: FactotumRpc>(
@@ -252,7 +275,24 @@ pub fn start_session<O: SessionOs, F: FactotumRpc>(
     if user != me {
         os.capuse(&cap).map_err(|e| format!("capuse {user}: {e}"))?;
     }
+    let checks = Checks::legacy(crl, caller, cut.cap, cfg.crl_poll);
+    finish_cpu(conn, cut, checks, os)
+}
+
+pub(crate) fn finish_cpu<O: SessionOs, C>(
+    conn: Duplex,
+    cut: ReverseCutover<C>,
+    checks: Checks,
+    os: &mut O,
+) -> Result<Running, String> {
+    let user = cut.uname.clone();
+    if !(checks.admit)() {
+        return Err("revoked before namespace".into());
+    }
     if let Err(e) = os.newns(&user) {
+        if checks.certified {
+            return Err(format!("newns {user}: {e}"));
+        }
         os.warn(&format!("newns {user}: {e}"));
     }
     let home = format!("/usr/{user}");
@@ -273,24 +313,23 @@ pub fn start_session<O: SessionOs, F: FactotumRpc>(
         }
     });
     let Duplex { r: conn_r, w: conn_w, close } = conn;
-    let pump = start_server_pump(
+    let pump = checked_server_pump(
         cut.mux,
-        cut.cap,
         cut.expected_term_cap,
         conn_r,
         conn_w,
         pipe_r,
         pipe_w,
-        Arc::clone(&crl),
+        Arc::clone(&checks.admit),
         Arc::clone(&poster),
     );
     let hangup = Arc::clone(&pump.hangup);
-    let watch = meshsession::crl::watch(crl, caller, cfg.crl_poll, move || {
+    let watch = (checks.watch)(Arc::new(move || {
         hangup();
-        if let Some(close) = close {
+        if let Some(close) = &close {
             close();
         }
-    });
+    }));
     os.mount_term(end).map_err(|e| format!("mount /mnt/term: {e}"))?;
     for (src, dst, flag) in TERM_BINDS {
         if os.exists(src)
@@ -300,6 +339,9 @@ pub fn start_session<O: SessionOs, F: FactotumRpc>(
         }
     }
     if let Err(e) = os.nolegacy() {
+        if checks.certified {
+            return Err(format!("RFNOLEGACY: {e}"));
+        }
         os.warn(&format!("RFNOLEGACY: {e}"));
     }
 
@@ -317,8 +359,16 @@ pub fn start_session<O: SessionOs, F: FactotumRpc>(
         dir,
         banner,
     };
+    if checks.certified && !(checks.admit)() {
+        (pump.hangup)();
+        return Err("revoked before shell".into());
+    }
     let shell = os.spawn_shell(&spec)?;
     shell_pid.store(shell.pid(), Ordering::SeqCst);
+    if checks.certified && !(checks.admit)() {
+        poster("hangup");
+        return Err("revoked during shell launch".into());
+    }
 
     if let Some(mut notes) = os.note_reader() {
         let poster = Arc::clone(&poster);
@@ -374,7 +424,7 @@ fn rerror_body(why: &str) -> Vec<u8> {
 /// The export session: the caller's namespace, the opening attach's tree
 /// checked there, and `exportfs -r <tree>` behind the sealed lanes.
 fn start_export<O: SessionOs>(
-    mut conn: Duplex,
+    conn: Duplex,
     outcome: Phase1Outcome,
     cfg: &SessionConfig,
     crl: Arc<LiveCrl>,
@@ -406,19 +456,38 @@ fn start_export<O: SessionOs>(
     );
     drop(outcome);
     let cap = ActiveCapEntry::from(&id);
-    let mut session = ReverseTermSession {
+    let session = ReverseTermSession {
         mux,
         cpu_session_id: 0,
         server_epoch: id.server_epoch,
         peer_node_id: id.peer_node_id,
-        authenticated_uid: id.principal_uid,
-        authenticated_groups: id.groups_mask,
+        identity: r9term_proto::handshake::TerminalIdentity::Legacy {
+            uid: id.principal_uid,
+            groups: id.groups_mask,
+        },
         expected_term_cap: id.cap_token,
         term_attached: false,
     };
 
     if user != me {
         os.capuse(&cap_word).map_err(|e| format!("capuse {user}: {e}"))?;
+    }
+    let checks = Checks::legacy(crl, caller, cap, cfg.crl_poll);
+    finish_export(conn, session, user, checks, os, cfg.export_patterns.as_deref(), None)
+}
+
+pub(crate) fn finish_export<O: SessionOs>(
+    mut conn: Duplex,
+    mut session: ReverseTermSession,
+    user: String,
+    checks: Checks,
+    os: &mut O,
+    patterns: Option<&str>,
+    root: Option<&str>,
+) -> Result<Running, String> {
+    let msize = session.mux.negotiated_msize();
+    if !(checks.admit)() {
+        return Err("revoked before namespace".into());
     }
     os.newns(&user).map_err(|e| format!("newns {user}: {e}"))?;
 
@@ -443,21 +512,28 @@ fn start_export<O: SessionOs>(
         }
         Err::<Running, String>(why)
     };
-    let aname = match attach_aname(&attach) {
-        Some(a) => a,
+    let aname = match attach_names(&attach) {
+        Some((name, a)) if !checks.certified || name == user || name.is_empty() => a,
+        Some(_) => return refuse(&mut session, &mut conn, "import: wrong user".into()),
         None => return refuse(&mut session, &mut conn, "import: malformed attach".into()),
     };
     let tree = match export_tree(&aname) {
         Ok(t) => t,
         Err(e) => return refuse(&mut session, &mut conn, e),
     };
+    if checks.certified && (root != Some(tree.as_str()) || tree.contains('\0')) {
+        return refuse(&mut session, &mut conn, "import: tree not authorized".into());
+    }
     if !os.exists(&tree) {
         return refuse(&mut session, &mut conn, format!("import: {tree}: does not exist"));
     }
-    if verify_active_cap_entry(&*crl, &cap).is_none() {
+    if !(checks.admit)() {
         return refuse(&mut session, &mut conn, "import: revoked".into());
     }
     if let Err(e) = os.nolegacy() {
+        if checks.certified {
+            return Err(format!("RFNOLEGACY: {e}"));
+        }
         os.warn(&format!("RFNOLEGACY: {e}"));
     }
 
@@ -469,8 +545,8 @@ fn start_export<O: SessionOs>(
         "-m".into(),
         local_msize.to_string(),
     ];
-    if let Some(p) = &cfg.export_patterns {
-        argv.extend(["-P".to_string(), p.clone()]);
+    if let Some(p) = patterns {
+        argv.extend(["-P".to_string(), p.to_string()]);
     }
     let (mut er, mut ew, mut child) = os.spawn_exportfs(&argv)?;
     let versioned = (|| -> Result<(), String> {
@@ -484,6 +560,9 @@ fn start_export<O: SessionOs>(
             Some((Msg::Rversion { .. }, _)) => {}
             _ => return Err("exportfs refused the version".into()),
         }
+        if checks.certified && !(checks.admit)() {
+            return Err("revoked before attach".into());
+        }
         let plain = plain_frame(104, tag, &attach).map_err(|e| format!("{e:?}"))?;
         write_message(&mut ew, &plain).map_err(|e| e.to_string())
     })();
@@ -496,38 +575,37 @@ fn start_export<O: SessionOs>(
     let flag = Arc::clone(&done);
     let closed: Hangup = Arc::new(move || flag.store(true, Ordering::SeqCst));
     let Duplex { r: conn_r, w: conn_w, close } = conn;
-    let pump = start_export_pump(
+    let pump = relay_requests(
         session,
-        (tag, lane),
         conn_r,
         conn_w,
         er,
         ew,
-        Arc::clone(&crl),
-        cap,
+        checks.admit,
+        Some((tag, lane)),
         Arc::clone(&closed),
     );
     let hangup = Arc::clone(&pump.hangup);
-    let watch = meshsession::crl::watch(crl, caller, cfg.crl_poll, move || {
+    let watch = (checks.watch)(Arc::new(move || {
         hangup();
         closed();
-        if let Some(close) = close {
+        if let Some(close) = &close {
             close();
         }
-    });
+    }));
     Ok(Running { shell: Box::new(ExportShell { child, done }), pump, user, argv, watch })
 }
 
 /// A `Tattach` body's aname: fid, afid, uname, aname.
-fn attach_aname(body: &[u8]) -> Option<String> {
+fn attach_names(body: &[u8]) -> Option<(String, String)> {
     let s = |at: usize| -> Option<(String, usize)> {
         let n = u16::from_le_bytes([*body.get(at)?, *body.get(at + 1)?]) as usize;
         let text = body.get(at + 2..at + 2 + n)?;
         Some((String::from_utf8(text.to_vec()).ok()?, at + 2 + n))
     };
-    let (_, at) = s(8)?;
+    let (user, at) = s(8)?;
     let (aname, end) = s(at)?;
-    (end == body.len()).then_some(aname)
+    (end == body.len()).then_some((user, aname))
 }
 
 #[cfg(target_os = "r9")]

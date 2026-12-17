@@ -33,6 +33,8 @@ pub struct Options {
     pub psk: Option<[u8; 32]>,
     /// The pinned CPU server X25519 static public key.
     pub server_pub: Option<[u8; 32]>,
+    pub profile: Option<String>,
+    pub factotum_rpc: Option<String>,
     /// The initial window width.
     pub width: u32,
     /// The initial window height.
@@ -50,6 +52,8 @@ impl Default for Options {
             domain: DEFAULT_DOMAIN.to_string(),
             psk: None,
             server_pub: None,
+            profile: None,
+            factotum_rpc: None,
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
             demo: false,
@@ -126,6 +130,14 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Invocation, CliE
             "-u" | "--user" => options.user = value("--user")?,
             "-d" | "--domain" => options.domain = value("--domain")?,
             "--psk" => options.psk = Some(parse_key("--psk", &value("--psk")?)?),
+            "--profile-v2" => {
+                let name = value("--profile-v2")?;
+                meshsession::segmented::terminal::profile(&name).map_err(CliError)?;
+                if options.profile.replace(name).is_some() {
+                    return Err(CliError("duplicate v2 profile".into()));
+                }
+            }
+            "--factotum-rpc" => options.factotum_rpc = Some(value("--factotum-rpc")?),
             "--server-pub" => {
                 options.server_pub = Some(parse_key("--server-pub", &value("--server-pub")?)?);
             }
@@ -138,6 +150,16 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Invocation, CliE
         }
     }
 
+    if options.profile.is_some()
+        && (options.psk.is_some() || options.server_pub.is_some() || options.demo)
+    {
+        return Err(CliError("--profile-v2 requires a dedicated remote session".into()));
+    }
+    if let Some(path) = &options.factotum_rpc
+        && (options.profile.is_none() || !std::path::Path::new(path).is_absolute())
+    {
+        return Err(CliError("--factotum-rpc requires --profile-v2 and an absolute path".into()));
+    }
     if options.host.is_empty() {
         return Err(CliError("host must not be empty".to_string()));
     }
@@ -188,6 +210,8 @@ pub fn usage(program: &str) -> String {
   -p, --port <port>        CPU server port (default {DEFAULT_PORT})
   -u, --user <user>        remote Plan 9 user (default $USER)
   -d, --domain <domain>    authentication domain (default {DEFAULT_DOMAIN})
+      --profile-v2 <name>  certified CPU connection via a protected Factotum profile
+      --factotum-rpc <path> mounted local RPC endpoint for --profile-v2
       --psk <hex>          pinned 32-byte domain PSK
       --server-pub <hex>   pinned 32-byte CPU server X25519 key
       --width <pixels>     initial window width (default {DEFAULT_WIDTH})
@@ -219,6 +243,27 @@ mod tests {
         assert_eq!((options.width, options.height), (DEFAULT_WIDTH, DEFAULT_HEIGHT));
         assert!(!options.demo);
         assert_eq!(options.endpoint(), "127.0.0.1:17010");
+    }
+
+    #[test]
+    fn certified_profiles_refuse_downgrade_and_mixed_credentials() {
+        let Invocation::Run(options) =
+            parse(args(&["--profile-v2=work", "--factotum-rpc", "/mnt/agent/rpc"])).unwrap()
+        else {
+            panic!("run")
+        };
+        assert_eq!(options.profile.as_deref(), Some("work"));
+        assert!(options.pinned_credentials().is_none());
+        for input in [
+            vec!["--profile-v2=work", "--demo"],
+            vec!["--profile-v2=work", "--profile-v2=x"],
+            vec!["--profile-v2=a b"],
+            vec!["--factotum-rpc=/tmp/rpc"],
+            vec!["--profile-v2=work", "--factotum-rpc=relative"],
+        ] {
+            assert!(parse(args(&input)).is_err());
+        }
+        assert!(parse(args(&["--profile-v2=work", "--psk", &"11".repeat(32)])).is_err());
     }
 
     #[test]

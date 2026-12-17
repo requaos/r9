@@ -13,6 +13,7 @@ pub use r9_identity_transport::{Body, Kind, Rpc, ServerDone, server_done};
 
 mod auth;
 mod raw;
+pub mod terminal;
 #[cfg(all(test, unix))]
 mod tests;
 

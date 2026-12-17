@@ -18,9 +18,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use meshsession::segmented::{Rpc, terminal};
 use meshsession::{Framing, Params, Role, RpcLine, handshake_with};
 use r9_9p::{Msg, NOTAG, read_message, write_message};
-use r9term_proto::handshake::{BootstrapSecrets, complete_sealed_bootstrap_ctl};
 
 use crate::notefs::NoteFs;
 use crate::pump::{Reader, Writer, start_client_pump};
@@ -247,7 +247,7 @@ fn dir_word(dir: Option<String>) -> Option<String> {
 /// A handshake done with a cpusrv: the call and the session's secrets.
 pub struct Dialed {
     pub conn: Duplex,
-    pub secrets: BootstrapSecrets,
+    pub secrets: terminal::Channel,
     pub user: String,
 }
 
@@ -263,6 +263,26 @@ pub fn dial_mesh<O: MeshDial + ?Sized>(
 ) -> Result<Dialed, String> {
     let (host, port) = dial_target(system)?;
     let user = user.map(str::to_string).unwrap_or_else(|| os.user());
+    if keyspec.split_whitespace().any(|field| field.starts_with("profile=")) {
+        let mut profile = None;
+        for field in keyspec.split_whitespace() {
+            if let Some(name) = field.strip_prefix("profile=") {
+                terminal::profile(name)?;
+                if profile.replace(name).is_some() {
+                    return Err("duplicate v2 profile".into());
+                }
+            } else if field.strip_prefix("user=") != Some(&user) {
+                return Err("v2 profiles cannot be mixed with key attributes".into());
+            }
+        }
+        let (r, w) = os.dial(&host, port)?;
+        let mut conn = Duplex(r, w);
+        let mut file = os.factotum()?;
+        let rpc = Rpc::new(move |line: &[u8]| file.rpc(line), 4096)?;
+        let secrets =
+            terminal::dial(&mut conn, rpc, profile.ok_or("missing profile")?, aname, &user)?;
+        return Ok(Dialed { conn, secrets, user });
+    }
     let keyspec = if keyspec.contains("dom=") {
         keyspec.to_string()
     } else {
@@ -291,7 +311,7 @@ pub fn dial_mesh<O: MeshDial + ?Sized>(
     let rpc = os.factotum()?;
     let mesh =
         handshake_with(&mut conn, rpc, Role::Client, &p).map_err(|e| format!("{who}: {e}"))?;
-    Ok(Dialed { conn, secrets: mesh.into_bootstrap(), user })
+    Ok(Dialed { conn, secrets: mesh.into_bootstrap().into(), user })
 }
 
 /// Run a cpu session to its end; the status is exportfs's.
@@ -300,13 +320,11 @@ pub fn run<O: ClientOs>(o: &ClientOpts, os: &mut O) -> Result<i32, String> {
     let Dialed { mut conn, secrets, user } =
         dial_mesh(&system, o.user.as_deref(), &o.keyspec, CPU_ANAME, os, "cpu")?;
 
-    let spec = SessionSpec {
-        msize: secrets.negotiated_msize,
-        cmd: o.cmd.clone(),
-        dir: dir_word(os.getwd()),
-    };
+    let spec = SessionSpec { msize: secrets.msize, cmd: o.cmd.clone(), dir: dir_word(os.getwd()) };
     let ctl = spec.to_ctl().map_err(|e| format!("cpu: {e}"))?;
-    let session = complete_sealed_bootstrap_ctl(&secrets, &user, &ctl, &mut conn)
+    let session = secrets
+        .bootstrap()
+        .finish(&user, &ctl, &mut conn)
         .map_err(|e| format!("cpu: remote cpu: {e:?}"))?;
     drop(secrets);
 

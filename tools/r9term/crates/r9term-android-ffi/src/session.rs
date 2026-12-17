@@ -86,6 +86,11 @@ pub struct SessionInfo {
     pub uname: String,
     pub peer_node_id: [u8; 16],
     pub msize: u32,
+    pub legacy: Option<LegacySummary>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LegacySummary {
     pub uid: u32,
     pub serial: u32,
     pub groups: u64,
@@ -94,17 +99,19 @@ pub struct SessionInfo {
 impl SessionInfo {
     /// A JSON object for `NativeBridge.nativeSessionInfo`.
     pub fn to_json(&self) -> String {
+        let auth = match &self.legacy {
+            Some(v) => format!("\"uid\":{},\"serial\":{},\"groups\":{}", v.uid, v.serial, v.groups),
+            None => "\"identity\":\"certified-v2\"".into(),
+        };
         format!(
             "{{\"endpoint\":{},\"domain\":{},\"uname\":{},\"peer_node_id\":\"{}\",\
-             \"msize\":{},\"uid\":{},\"serial\":{},\"groups\":{}}}",
+             \"msize\":{},{}}}",
             json_string(&self.endpoint),
             json_string(&self.domain),
             json_string(&self.uname),
             hex(&self.peer_node_id),
             self.msize,
-            self.uid,
-            self.serial,
-            self.groups
+            auth
         )
     }
 }
@@ -288,6 +295,9 @@ impl<H: PlatformHost> Session<H> {
 
     /// Write one already-framed byte packet to the transport.
     pub fn write_transport(&self, bytes: &[u8]) -> Result<(), &'static str> {
+        if self.info.legacy.is_none() {
+            return Err("certified transport is owned by the sealed pump");
+        }
         let mut transport = self.transport.lock().unwrap_or_else(|e| e.into_inner());
         let stream = transport.as_mut().ok_or("session transport is closed")?;
         stream.write_all(bytes).map_err(|_| "session transport write failed")
@@ -386,14 +396,89 @@ impl<H: PlatformHost> SessionRuntime<H> {
             uname: params.uname,
             peer_node_id: outcome.peer_node_id,
             msize: outcome.negotiated_msize,
-            uid: outcome.user.principal_uid,
-            serial: outcome.user.leaf_serial,
-            groups: outcome.user.effective_groups_mask,
+            legacy: Some(LegacySummary {
+                uid: outcome.user.principal_uid,
+                serial: outcome.user.leaf_serial,
+                groups: outcome.user.effective_groups_mask,
+            }),
         };
         let session = Arc::new(Session::new(id, self.host.clone(), info));
         session.with_transport(stream);
         self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(id, session);
         Ok(id)
+    }
+
+    /// Managed devices use the same protected profile and sealed terminal as desktop.
+    pub fn connect_profile(
+        self: &Arc<Self>,
+        endpoint: String,
+        domain: String,
+        uname: String,
+        profile: &str,
+        rpc: &str,
+    ) -> Result<i32, SessionError> {
+        use meshsession::segmented::{file_rpc, terminal};
+        let connect = || {
+            if !std::path::Path::new(rpc).is_absolute() {
+                return Err(SessionError::new(-2, "invalid profile endpoint"));
+            }
+            terminal::profile(profile).map_err(|e| SessionError::new(-2, e))?;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(rpc)
+                .map_err(|_| SessionError::new(-3, "protected profile unavailable"))?;
+            let agent = file_rpc(file, 4096).map_err(|e| SessionError::new(-3, e))?;
+            let mut stream = dial(&parse_endpoint(&endpoint)?)?;
+            let channel = terminal::dial(&mut stream, agent, profile, "/mnt/cpu", &uname)
+                .map_err(|e| SessionError::new(-5, e))?;
+            let ctl = r9term_proto::handshake::reverse_ctl(channel.msize, "rio")?;
+            let reverse = channel.bootstrap().finish(&uname, &ctl, &mut stream)?;
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let info = SessionInfo {
+                endpoint,
+                domain,
+                uname,
+                peer_node_id: channel.peer,
+                msize: channel.msize,
+                legacy: None,
+            };
+            let session = Session::new(id, self.host.clone(), info);
+            let input = session
+                .server
+                .lock()
+                .map_err(|_| SessionError::new(-5, "terminal unavailable"))?
+                .input
+                .clone();
+            let mut term = r9term_vfs::session::TermSession::new(
+                reverse,
+                Term9pServer::new_shared_with_input(self.host.clone(), input),
+            );
+            stream
+                .set_read_timeout(None)
+                .map_err(|_| SessionError::new(-4, "transport unavailable"))?;
+            session.with_transport(
+                stream.try_clone().map_err(|_| SessionError::new(-4, "transport unavailable"))?,
+            );
+            let runtime = Arc::downgrade(self);
+            self.register(session);
+            if std::thread::Builder::new()
+                .spawn(move || {
+                    let _ = term.serve(&mut stream);
+                    if let Some(runtime) = runtime.upgrade() {
+                        runtime.disconnect(id);
+                    }
+                })
+                .is_err()
+            {
+                self.disconnect(id);
+                return Err(SessionError::new(-5, "terminal worker unavailable"));
+            }
+            Ok(id)
+        };
+        connect().inspect_err(|err| {
+            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = err.message.clone()
+        })
     }
 
     /// Register a pre-built session (tests and loopback harnesses).
@@ -544,9 +629,7 @@ mod tests {
             uname: "alice".into(),
             peer_node_id: [0xAB; 16],
             msize: 65_536,
-            uid: 1001,
-            serial: 7,
-            groups: 5,
+            legacy: Some(LegacySummary { uid: 1001, serial: 7, groups: 5 }),
         }
     }
 
@@ -613,7 +696,7 @@ mod tests {
         let s = Session::new(42, Arc::new(MockHost), info());
         assert_eq!(runtime.register(s), 42);
         assert_eq!(runtime.len(), 1);
-        assert_eq!(runtime.session(42).unwrap().info.uid, 1001);
+        assert_eq!(runtime.session(42).unwrap().info.legacy.as_ref().unwrap().uid, 1001);
         assert!(!runtime.disconnect(42));
         assert!(runtime.is_empty());
         assert!(runtime.session(42).is_none());
@@ -626,6 +709,30 @@ mod tests {
         assert_eq!(parse_endpoint("tcp!fe80::1!564").unwrap(), "[fe80::1]:564");
         assert!(parse_endpoint("tcp!!564").is_err());
         assert!(parse_endpoint("").is_err());
+    }
+
+    #[test]
+    fn certified_metadata_does_not_fabricate_legacy_ids() {
+        let summary = SessionInfo { legacy: None, ..info() }.to_json();
+        assert!(summary.contains("certified-v2"));
+        assert!(
+            !summary.contains("\"uid\"")
+                && !summary.contains("\"serial\"")
+                && !summary.contains("\"groups\"")
+        );
+        let runtime = Arc::new(SessionRuntime::new(MockHost));
+        assert!(
+            runtime
+                .connect_profile(
+                    "127.0.0.1:1".into(),
+                    "lab.r9".into(),
+                    "alice".into(),
+                    "work",
+                    "relative"
+                )
+                .is_err()
+        );
+        assert!(runtime.is_empty());
     }
 
     #[test]

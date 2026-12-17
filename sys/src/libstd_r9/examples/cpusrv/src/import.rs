@@ -171,7 +171,7 @@ pub fn relay<O: MeshDial + ?Sized>(
         &secrets.h0,
         Direction::ClientToServer,
         Direction::ServerToClient,
-        secrets.negotiated_msize,
+        secrets.msize,
         false,
     );
     pipe_w.write_all(b"OK").and_then(|_| pipe_w.flush()).map_err(|e| format!("import: {e}"))?;
@@ -186,7 +186,7 @@ pub fn relay<O: MeshDial + ?Sized>(
     Ok(start_server_pump(
         mux,
         unchecked,
-        secrets.cap_grant.cap_token,
+        *secrets.token,
         r,
         w,
         pipe_r,

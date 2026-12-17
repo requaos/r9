@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use crypto::mac::Blake3;
 use crypto::noise_ik::{ClientAuthPayload, InitiatorHandshake, MSG1_LEN, MSG2_LEN, X25519};
+use meshsession::segmented::{file_rpc, terminal};
 use r9_9p::{Msg, NOTAG, read_message, write_message};
 use r9term_proto::handshake::{
     BootstrapSecrets, DIALECT_AEAD, HandshakeError, NOISE_PROLOGUE, complete_sealed_bootstrap,
@@ -30,6 +31,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_TIMEOUT: Duration = Duration::from_millis(100);
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Login {
+    Pinned { psk: [u8; 32], server_pub: [u8; 32] },
+    Certified { profile: String, rpc: String },
+}
+
 /// The dial parameters for one desktop session.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionConfig {
@@ -41,10 +48,7 @@ pub struct SessionConfig {
     pub uname: String,
     /// The authentication domain.
     pub domain: String,
-    /// The pinned domain PSK.
-    pub psk: [u8; 32],
-    /// The pinned CPU server static public key.
-    pub server_pub: [u8; 32],
+    pub login: Login,
     /// The remote command.
     pub remote_cmd: String,
     /// The requested plain-frame size.
@@ -54,18 +58,29 @@ pub struct SessionConfig {
 impl SessionConfig {
     /// Build a remote configuration from parsed options.
     pub fn from_options(options: &Options) -> Result<Self, SessionError> {
-        let Some((psk, server_pub)) = options.pinned_credentials() else {
-            return Err(SessionError::new(
-                "remote mode needs both --psk and --server-pub (or use --demo)",
-            ));
+        let login = match (&options.profile, options.pinned_credentials()) {
+            (Some(profile), None) if options.psk.is_none() && options.server_pub.is_none() => {
+                Login::Certified {
+                    profile: profile.clone(),
+                    rpc: options
+                        .factotum_rpc
+                        .clone()
+                        .unwrap_or_else(|| meshsession::FACTOTUM_RPC.into()),
+                }
+            }
+            (None, Some((psk, server_pub))) => Login::Pinned { psk, server_pub },
+            _ => {
+                return Err(SessionError::new(
+                    "remote mode requires --profile-v2 or both --psk and --server-pub",
+                ));
+            }
         };
         Ok(Self {
             host: options.host.clone(),
             port: options.port,
             uname: options.user.clone(),
             domain: options.domain.clone(),
-            psk,
-            server_pub,
+            login,
             remote_cmd: crate::cli::DEFAULT_REMOTE_CMD.to_string(),
             msize: 65_536,
         })
@@ -244,21 +259,47 @@ fn serve(
     *transport.lock().unwrap_or_else(|error| error.into_inner()) =
         Some(stream.try_clone().map_err(SessionError::from)?);
 
-    let secrets = pinned_phase1(&mut stream, config)?;
-    let serial = u32::from_le_bytes(secrets.cap_grant.cert_serial_le);
-    let reverse =
-        complete_sealed_bootstrap(&secrets, &config.uname, &config.remote_cmd, &mut stream)?;
-    let info = SessionInfo {
-        endpoint: config.endpoint(),
-        domain: config.domain.clone(),
-        uname: config.uname.clone(),
-        peer_node_id: reverse.peer_node_id,
-        msize: reverse.mux.negotiated_msize(),
-        uid: reverse.authenticated_uid,
-        serial,
-        groups: reverse.authenticated_groups,
+    let (reverse, info) = match &config.login {
+        Login::Certified { profile, rpc } => {
+            let file = std::fs::OpenOptions::new().read(true).write(true).open(rpc)?;
+            let agent = file_rpc(file, 4096).map_err(SessionError::new)?;
+            let channel = terminal::dial(&mut stream, agent, profile, "/mnt/cpu", &config.uname)
+                .map_err(SessionError::new)?;
+            let ctl = r9term_proto::handshake::reverse_ctl(channel.msize, &config.remote_cmd)?;
+            let reverse = channel.bootstrap().finish(&config.uname, &ctl, &mut stream)?;
+            (
+                reverse,
+                format!(
+                    "{} {} profile={} node={}",
+                    config.endpoint(),
+                    config.uname,
+                    profile,
+                    hex(&channel.peer)
+                ),
+            )
+        }
+        Login::Pinned { .. } => {
+            let secrets = pinned_phase1(&mut stream, config)?;
+            let reverse = complete_sealed_bootstrap(
+                &secrets,
+                &config.uname,
+                &config.remote_cmd,
+                &mut stream,
+            )?;
+            let info = SessionInfo {
+                endpoint: config.endpoint(),
+                domain: config.domain.clone(),
+                uname: config.uname.clone(),
+                peer_node_id: reverse.peer_node_id,
+                msize: reverse.mux.negotiated_msize(),
+                uid: u32::from_le_bytes(secrets.cap_grant.principal_uid_le),
+                serial: u32::from_le_bytes(secrets.cap_grant.cert_serial_le),
+                groups: u64::from_le_bytes(secrets.cap_grant.groups_mask_le),
+            };
+            (reverse, info.to_string())
+        }
     };
-    frames.notify(DesktopEvent::SessionInfo(info.to_string()));
+    frames.notify(DesktopEvent::SessionInfo(info));
 
     stream.set_read_timeout(Some(POLL_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -306,6 +347,9 @@ fn pinned_phase1(
     config: &SessionConfig,
 ) -> Result<BootstrapSecrets, SessionError> {
     let mut transcript = Blake3::new();
+    let Login::Pinned { psk, server_pub } = config.login else {
+        return Err(SessionError::new("wrong login mode"));
+    };
     let msize = config.msize.max(16_384);
     let version = Msg::Tversion { tag: NOTAG, msize, version: DIALECT_AEAD.to_vec() };
     let reply = exchange_version(stream, &mut transcript, version)?;
@@ -344,8 +388,8 @@ fn pinned_phase1(
         NOISE_PROLOGUE,
         *static_secret,
         *ephemeral_secret,
-        config.server_pub,
-        config.psk,
+        server_pub,
+        psk,
     );
     let auth = ClientAuthPayload {
         auth_flags: 0,
@@ -384,7 +428,7 @@ fn pinned_phase1(
     let outcome = handshake
         .read_msg2(&X25519, &msg2)
         .map_err(|error| SessionError::new(format!("Noise message 2: {error:?}")))?;
-    if outcome.peer_static_pub != config.server_pub {
+    if outcome.peer_static_pub != server_pub {
         return Err(SessionError::new("server static key does not match --server-pub"));
     }
     Ok(BootstrapSecrets {
@@ -452,8 +496,7 @@ mod tests {
             port: 5640,
             uname: "glenda".to_string(),
             domain: "lab.r9".to_string(),
-            psk: [1; 32],
-            server_pub: [2; 32],
+            login: Login::Pinned { psk: [1; 32], server_pub: [2; 32] },
             remote_cmd: "rio".to_string(),
             msize: 65_536,
         }
@@ -477,8 +520,7 @@ mod tests {
         assert!(SessionConfig::from_options(&options).is_err());
         options.server_pub = Some([4; 32]);
         let config = SessionConfig::from_options(&options).unwrap();
-        assert_eq!(config.psk, [3; 32]);
-        assert_eq!(config.server_pub, [4; 32]);
+        assert_eq!(config.login, Login::Pinned { psk: [3; 32], server_pub: [4; 32] });
         assert_eq!(config.remote_cmd, "rio");
     }
 

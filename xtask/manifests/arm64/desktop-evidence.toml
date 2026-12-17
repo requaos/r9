@@ -160,7 +160,19 @@ source = "rust"
 from = "target/std/aarch64/cpusrv.elf"
 mode = "0755"
 
-# import over the mesh (the client half; this image stages no exportfs).
+# CPU client and exportfs for the sealed reverse terminal and import pumps.
+[[file]]
+path = "/arm64/bin/cpu"
+source = "rust"
+from = "target/std/aarch64/cpusrv.elf"
+mode = "0755"
+
+[[file]]
+path = "/arm64/bin/exportfs"
+source = "rust"
+from = "target/std/aarch64/exportfs.elf"
+mode = "0755"
+
 [[file]]
 path = "/arm64/bin/import"
 source = "rust"

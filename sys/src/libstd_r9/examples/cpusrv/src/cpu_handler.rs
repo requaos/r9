@@ -196,9 +196,10 @@ impl Handler for CpuHandler {
         }
         if let CpuNode::Clone = node {
             let uname = std::str::from_utf8(&fid.uid).unwrap_or("unknown");
-            let uid = uname.parse::<u32>().unwrap_or(0);
+            let uid = uname.parse::<u64>().unwrap_or(0);
             let mut nonce = [0u8; 16];
-            let mut file = File::open("/dev/random").map_err(|_| "random unavailable".to_string())?;
+            let mut file =
+                File::open("/dev/random").map_err(|_| "random unavailable".to_string())?;
             file.read_exact(&mut nonce).map_err(|_| "random unavailable".to_string())?;
             let sid = self.vfs.open_clone(uid, uname, [0u8; 16], now_unix(), nonce);
             fid.aux = Some(CpuNode::SessionCtl(sid));

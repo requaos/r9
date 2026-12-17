@@ -17,7 +17,7 @@ pub const QSESSION: u64 = 0x1000;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CpuSession {
     pub sid: u64,
-    pub principal_uid: u32,
+    pub principal_uid: u64,
     pub uname: String,
     pub peer_node_id: [u8; 16],
     pub epoch: u16,
@@ -49,7 +49,7 @@ impl CpuVfs {
     /// Allocate a clone session and return its id.
     pub fn open_clone(
         &mut self,
-        principal_uid: u32,
+        principal_uid: u64,
         uname: &str,
         peer_node_id: [u8; 16],
         created_unix: u64,

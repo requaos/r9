@@ -40,7 +40,9 @@ bind -c /tmp /n/tmp || echo -n
 bind '#i/mouse' /dev/mouse
 
 ipconfig -D ether /net/ether0 || echo 'termrc: DHCP unavailable; continuing offline'
-cpusrv serve 'addr=0.0.0.0:17010' 'dom=r9' 'factotum_rpc=/mnt/factotum/rpc' &
+# A certified seat is launched in its own service account by the operator.
+if (~ $#cpusrv_v2 0)
+	cpusrv serve 'addr=0.0.0.0:17010' 'dom=r9' 'factotum_rpc=/mnt/factotum/rpc' &
 # Harvey lib/profile: the plumber in the foreground; it returns once
 # /srv/plumb.$user.$pid is posted and /mnt/plumb mounted, so rio and its
 # windows inherit the mount.
