@@ -3,7 +3,7 @@ use crypto::identity::{CRL_HEADER_LEN, crl_total_len, directory};
 use crypto::mac::Blake3;
 use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -16,18 +16,25 @@ pub(super) struct Stream {
 
 pub(super) const PAIR: Stream = Stream { name: "pair", floor: "pair.floor", magic: b"R9PAIR01" };
 pub(super) const CRL: Stream = Stream { name: "crl", floor: "crl.floor", magic: b"R9LIST01" };
+pub(super) const WITNESS: Stream =
+    Stream { name: "receipt", floor: "receipt.floor", magic: b"R9WIT001" };
 const HEADER: usize = 48;
 const TRAILER: usize = 32;
 
 impl Stream {
-    fn preflight(self, file: &File, size: usize, limits: PolicyLimits) -> Result<()> {
-        if self == CRL {
+    fn preflight(self, file: &File, size: usize, limits: Option<PolicyLimits>) -> Result<()> {
+        if self == WITNESS {
+            if size != super::RECEIPT_LEN {
+                return Err(Error::Corrupt);
+            }
+        } else if self == CRL {
             let mut header = [0; CRL_HEADER_LEN];
             file.read_exact_at(&mut header, HEADER as u64)?;
             if crl_total_len(&header)? != size {
                 return Err(Error::Corrupt);
             }
         } else if size != 0 {
+            let limits = limits.ok_or(Error::Corrupt)?;
             if size > pair_limit(limits)? {
                 return Err(Error::Limit);
             }
@@ -63,10 +70,11 @@ impl Directory {
     pub fn acquire(path: &Path, create: bool) -> Result<Self> {
         let path = std::path::absolute(path)?;
         if create {
-            fs::create_dir(&path)?;
+            fs::DirBuilder::new().mode(0o700).create(&path)?;
             File::open(path.parent().ok_or(Error::Corrupt)?)?.sync_all()?;
         }
-        if !path.symlink_metadata()?.is_dir() {
+        let meta = path.symlink_metadata()?;
+        if !meta.is_dir() || meta.mode() & 0o077 != 0 {
             return Err(Error::Corrupt);
         }
         let lock = File::open(&path)?;
@@ -84,7 +92,7 @@ impl Directory {
         let fence = |_: &std::io::Error| self.fenced.store(true, Ordering::Release);
         let held = self.lock.metadata().inspect_err(fence)?;
         let found = self.path.symlink_metadata().inspect_err(fence)?;
-        if (held.dev(), held.ino()) != (found.dev(), found.ino()) {
+        if found.mode() & 0o077 != 0 || (held.dev(), held.ino()) != (found.dev(), found.ino()) {
             self.fenced.store(true, Ordering::Release);
             return Err(Error::Fenced);
         }
@@ -111,6 +119,27 @@ impl Directory {
     }
 
     pub fn recover(&self, stream: Stream, limits: PolicyLimits) -> Result<Record> {
+        self.recover_inner(stream, Some(limits))
+    }
+
+    pub fn recover_receipt(&self) -> Result<Record> {
+        self.recover_inner(WITNESS, None)
+    }
+
+    pub fn separate_from(&self, other: &Path) -> Result<()> {
+        let here = self.path.canonicalize()?;
+        let there = other
+            .parent()
+            .ok_or(Error::Corrupt)?
+            .canonicalize()?
+            .join(other.file_name().ok_or(Error::Corrupt)?);
+        if here.starts_with(&there) || there.starts_with(&here) {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
+    fn recover_inner(&self, stream: Stream, limits: Option<PolicyLimits>) -> Result<Record> {
         self.check()?;
         let floor = self.floor(stream)?;
         let (mut f, len) = self.file(stream.name)?;
@@ -147,7 +176,7 @@ impl Directory {
     }
 
     // Check the live writer's predecessor without allocating another image.
-    fn matches(&self, stream: Stream, expected: Digest, limit: usize) -> Result<()> {
+    pub(super) fn matches(&self, stream: Stream, expected: Digest, limit: usize) -> Result<()> {
         let (mut f, len) = self.file(stream.name)?;
         let size = len.checked_sub(HEADER + TRAILER).ok_or(Error::Corrupt)?;
         if size > limit || self.floor(stream)? != expected {

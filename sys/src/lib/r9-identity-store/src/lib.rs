@@ -5,6 +5,10 @@
 
 mod current;
 pub use current::{Authorized, Current, Source};
+mod witness;
+#[cfg(feature = "host")]
+pub use witness::Witness;
+pub use witness::{RECEIPT_LEN, verify_receipt};
 #[cfg(feature = "host")]
 mod storage;
 

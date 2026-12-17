@@ -172,6 +172,55 @@ fn signed(directory: u64, seq: u64) -> Signed<'static> {
 }
 
 #[test]
+fn independent_witness_survives_restart_and_refuses_a_rolled_back_store() {
+    let cache = Temp::new();
+    let remote = Temp::new();
+    let store = cache.store();
+    let seed = &[9; 32];
+    let public = DalekEd25519.pubkey_from_seed(seed);
+    let first = store.checkpoint().unwrap();
+    assert!(Witness::create(&cache.path().join("nested"), &store, seed).is_err());
+    assert!(Witness::create(&remote.path(), &store, &[ROOT; 32]).is_err());
+    let mut witness = Witness::create(&remote.path(), &store, seed).unwrap();
+    let empty = witness.receipt().unwrap().to_vec();
+    assert_eq!(verify_receipt(&empty, &public).unwrap(), first);
+    assert!(Witness::open(&remote.path(), public, first).is_err());
+    store.publish_pair(signed(1, 1).pair(), NOW).unwrap();
+    let paired = store.checkpoint().unwrap();
+    let receipt = witness.acknowledge(first, &store, seed).unwrap().to_vec();
+    assert!(witness.acknowledge(first, &store, seed).is_err());
+    assert_eq!(verify_receipt(&receipt, &public).unwrap(), paired);
+    assert!(verify_receipt(&receipt[..receipt.len() - 1], &public).is_err());
+    assert!(verify_receipt(&receipt, &pin(ROOT).key.ed25519_pub).is_err());
+    for i in [0, 8, 42, 60, 300, RECEIPT_LEN - 1] {
+        let mut wrong = receipt.clone();
+        wrong[i] ^= 1;
+        assert!(verify_receipt(&wrong, &public).is_err());
+    }
+    let old = ["crl", "crl.floor"].map(|f| fs::read(cache.path().join(f)).unwrap());
+    store
+        .publish_crl(
+            publication(&crl(ROOT, CrlFields { seq: 10, ..FIELDS }, &[WIDE]), NOW + 1),
+            NOW + 1,
+        )
+        .unwrap();
+    let current = store.checkpoint().unwrap();
+    witness.acknowledge(paired, &store, seed).unwrap();
+    drop((store, witness));
+    let witness = Witness::open(&remote.path(), public, paired).unwrap();
+    let floor = verify_receipt(witness.receipt().unwrap(), &public).unwrap();
+    assert_eq!(floor, current);
+    for (f, bytes) in ["crl", "crl.floor"].into_iter().zip(old) {
+        fs::write(cache.path().join(f), bytes).unwrap();
+    }
+    assert!(matches!(cache.reopen(floor), Err(Error::Rollback)));
+    fs::write(remote.path().join("receipt"), empty).unwrap();
+    assert!(witness.receipt().is_err());
+    drop(witness);
+    assert!(Witness::open(&remote.path(), public, current).is_err());
+}
+
+#[test]
 fn verified_local_decision_observes_independent_revocation() {
     let temp = Temp::new();
     let store = temp.store();
