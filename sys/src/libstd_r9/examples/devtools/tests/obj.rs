@@ -236,3 +236,59 @@ fn ar_cli_replaces_and_tables() {
     let bytes = std::fs::read(&archive).unwrap();
     assert!(devtools::obj::ar::symdef(&bytes).iter().any(|(_, _, name)| name == "main"));
 }
+
+fn compiler_object(arch: &str, name: &str) -> Option<std::path::PathBuf> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../../xtask/fixtures/root/build")
+        .join(arch)
+        .join(name);
+    path.exists().then_some(path)
+}
+
+#[test]
+fn nm_lists_a_6c_object_as_harvey_nm_does() {
+    let Some(path) = compiler_object("x86_64", "nm-input.6") else {
+        eprintln!("nm-input.6 absent; skipped");
+        return;
+    };
+    let path = path.to_str().unwrap();
+    let (code, out, err) = run("nm", &[path]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, " U exits\n T main\n U print\n");
+    let (_, out, _) = run("nm", &["-g", path]);
+    assert_eq!(out, " T main\n");
+    let (_, out, _) = run("nm", &["-u", path]);
+    assert_eq!(out, " U exits\n U print\n");
+    let (_, out, _) = run("nm", &["-a", path]);
+    assert!(out.starts_with(" d .string\n ? </\n ? </\n ? </\n ? <amd64\n"), "{out}");
+    assert!(out.ends_with(" ? <x86_64\n U exits\n T main\n U print\n"), "{out}");
+    assert_eq!(out.lines().count(), 29, "{out}");
+}
+
+#[test]
+fn nm_lists_a_7c_object_as_harvey_nm_does() {
+    let Some(path) = compiler_object("aarch64", "nm-input.7") else {
+        eprintln!("nm-input.7 absent; skipped");
+        return;
+    };
+    let (code, out, err) = run("nm", &[path.to_str().unwrap()]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, " U exits\n T main\n U print\n");
+}
+
+#[test]
+fn nm_lists_compiler_objects_inside_an_archive() {
+    let Some(path) = compiler_object("x86_64", "nm-input.6") else {
+        eprintln!("nm-input.6 absent; skipped");
+        return;
+    };
+    let mut archive = Archive::default();
+    archive.members.push(Member::object("hello.6", std::fs::read(path).unwrap()));
+    let dir = TempDir::new("obj-ar6");
+    let lib = dir.write("lib.a", &archive.write(false));
+    let (code, out, err) = run("nm", &[lib.to_str().unwrap()]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "hello.6: U exits\nhello.6: T main\nhello.6: U print\n");
+    let (_, out, _) = run("nm", &["-h", lib.to_str().unwrap()]);
+    assert_eq!(out, " U exits\n T main\n U print\n");
+}

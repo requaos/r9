@@ -1,8 +1,9 @@
-//! `nm` — symbol tables of ELF64 and Plan 9 `a.out`, in one listing.
+//! `nm` — symbol tables of ELF64, Plan 9 `a.out` and Plan 9 compiler
+//! objects, in one listing.
 
 use std::io::Write;
 
-use crate::obj::{Object, Symbol};
+use crate::obj::{Object, Symbol, p9obj};
 use crate::util::basename;
 
 fn usage(err: &mut dyn Write) {
@@ -15,6 +16,7 @@ pub fn main(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let mut numeric = false;
     let mut symdef = false;
     let mut undefined = false;
+    let mut headless = false;
     let mut files: Vec<String> = Vec::new();
     for arg in args {
         if arg.starts_with('-') && arg.len() > 1 {
@@ -25,7 +27,8 @@ pub fn main(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                     'n' => numeric = true,
                     's' => symdef = true,
                     'u' => undefined = true,
-                    'h' | 'T' => {}
+                    'h' => headless = true,
+                    'T' => {}
                     _ => {
                         usage(err);
                         return 2;
@@ -40,7 +43,7 @@ pub fn main(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         usage(err);
         return 2;
     }
-    let multiple = files.len() > 1;
+    let multiple = files.len() > 1 && !headless;
     let mut status = 0;
     for file in &files {
         let bytes = match std::fs::read(file) {
@@ -71,43 +74,39 @@ pub fn main(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                 if member.name == crate::obj::ar::SYMDEF {
                     continue;
                 }
-                let Ok(object) = Object::parse(&member.data) else {
-                    continue;
+                let symbols = match p9obj::parse(&member.data) {
+                    Some(Ok(symbols)) => listed(&symbols, all, globals, undefined),
+                    Some(Err(e)) => {
+                        let _ = writeln!(err, "nm: {file}[{}]: {e}", member.name);
+                        status = 1;
+                        continue;
+                    }
+                    None => match Object::parse(&member.data) {
+                        Ok(object) => select(&object.symbols(), all, globals, undefined),
+                        Err(_) => continue,
+                    },
                 };
-                let symbols = select(&object.symbols(), all, globals, undefined);
-                print_symbols(
-                    out,
-                    &format!("{}[{}]", basename(file), member.name),
-                    &symbols,
-                    numeric,
-                    multiple,
-                );
+                print_symbols(out, &member.name, &symbols, numeric, true, !headless);
             }
             continue;
         }
-        let symbols = if crate::obj::obj7::is_object(&bytes) {
-            // A compiler object: the `.7` record stream, not an Exec image.
-            match crate::obj::obj7::symbols(&bytes) {
-                Ok(symbols) => symbols,
-                Err(e) => {
-                    let _ = writeln!(err, "nm: {file}: {e}");
-                    status = 1;
-                    continue;
-                }
+        let symbols = match p9obj::parse(&bytes) {
+            Some(Ok(symbols)) => listed(&symbols, all, globals, undefined),
+            Some(Err(e)) => {
+                let _ = writeln!(err, "nm: {file}: {e}");
+                status = 1;
+                continue;
             }
-        } else {
-            let object = match Object::parse(&bytes) {
-                Ok(o) => o,
+            None => match Object::parse(&bytes) {
+                Ok(object) => select(&object.symbols(), all, globals, undefined),
                 Err(e) => {
                     let _ = writeln!(err, "nm: {file}: {e}");
                     status = 1;
                     continue;
                 }
-            };
-            object.symbols()
+            },
         };
-        let symbols = select(&symbols, all, globals, undefined);
-        print_symbols(out, basename(file), &symbols, numeric, multiple);
+        print_symbols(out, basename(file), &symbols, numeric, !symdef, multiple);
     }
     status
 }
@@ -131,25 +130,39 @@ fn select(symbols: &[Symbol], all: bool, globals: bool, undefined: bool) -> Vec<
         .collect()
 }
 
+fn listed(symbols: &[Symbol], all: bool, globals: bool, undefined: bool) -> Vec<Symbol> {
+    symbols.iter().filter(|s| p9obj::listed(s, all, globals, undefined)).cloned().collect()
+}
+
+/// `printsyms`: values padded to 8 once one is non-zero, to 16 once a
+/// later one needs it, and none at all when every value is zero.
 fn print_symbols(
     out: &mut dyn Write,
     file: &str,
     symbols: &[Symbol],
     numeric: bool,
+    sort: bool,
     multiple: bool,
 ) {
     let mut list = symbols.to_vec();
-    if numeric {
+    if sort && numeric {
         list.sort_by(|a, b| a.value.cmp(&b.value).then_with(|| a.name.cmp(&b.name)));
-    } else {
+    } else if sort {
         list.sort_by(|a, b| a.name.cmp(&b.name));
     }
-    let width = if list.iter().any(|s| s.value >= 0x1_0000_0000) { 16 } else { 8 };
+    let mut width = 0;
+    for sym in &list {
+        if sym.value != 0 && width == 0 {
+            width = 8;
+        } else if sym.value >= 0x1_0000_0000 && width == 8 {
+            width = 16;
+        }
+    }
     for sym in list {
         if multiple {
             let _ = write!(out, "{file}:");
         }
-        if sym.value != 0 {
+        if sym.value != 0 || sym.kind == 'a' || sym.kind == 'p' {
             let _ = write!(out, "{:width$x} ", sym.value, width = width);
         } else {
             let _ = write!(out, "{:width$} ", "", width = width);

@@ -1,13 +1,7 @@
-//! Plan 9 *object* files: the `7c` record stream (`ANAME`, `ATEXT`,
-//! `AGLOBL`), which is what the compiler's `.7` output is — as opposed to
-//! the `Exec`-headed executable [`aout`](super::aout) reads.
-//!
-//! Only the symbol-bearing records are decoded: an `ANAME` names a symbol
-//! and its linkage, and the `ATEXT`/`AGLOBL` that refer to it give it its
-//! letter and value.  The encodings are those of `sys/src/cmd/7c/7.out.h`
-//! and `sys/src/libmach/7obj.c`.
+//! The arm64 `7c` object record stream, as `sys/src/libmach/7obj.c` reads
+//! it with `7c/7.out.h`'s encodings.
 
-use crate::obj::Symbol;
+use crate::obj::p9obj::{Cursor, Linkage, Prog, Table};
 
 const ANAME: u16 = 0x0139;
 const ASIGNAME: u16 = 0x0140;
@@ -27,180 +21,79 @@ const D_CONST: u8 = 0x0a;
 const D_DCONST: u8 = 0x0b;
 const D_FCONST: u8 = 0x0c;
 const D_SCONST: u8 = 0x0d;
-const D_REG: u8 = 0x0e;
-const D_SP: u8 = 0x0f;
-const D_FREG: u8 = 0x10;
-const D_VREG: u8 = 0x11;
 const D_SPR: u8 = 0x12;
 const D_FILE: u8 = 0x13;
-const D_COND: u8 = 0x20;
+const D_SHIFT: u8 = 0x16;
+const D_EXTREG: u8 = 0x1b;
+const D_ROFF: u8 = 0x1c;
 const NSNAME: usize = 8;
+const LINKAGE: Linkage =
+    Linkage { external: D_EXTERN, static_: D_STATIC, auto: D_AUTO, param: D_PARAM };
 
-/// Whether the bytes open with the arm64 object stream's first record: an
-/// `ANAME` of a file name.
+/// `_is7`: the stream opens with the `ANAME` of a file name.
 pub fn is_object(bytes: &[u8]) -> bool {
     bytes.len() >= 5
         && u16::from_le_bytes([bytes[0], bytes[1]]) == ANAME
         && bytes[2] == D_FILE
+        && bytes[3] == 1
         && bytes[4] == b'<'
 }
 
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    at: usize,
+/// `_read7`: the next record, or `None` at the end of the stream.
+pub fn read(cursor: &mut Cursor, table: &mut Table) -> Result<Option<Prog>, String> {
+    let op = cursor.op().unwrap_or(0xffff);
+    if op == 0 || op >= ALAST {
+        return Ok(None);
+    }
+    if op == ANAME || op == ASIGNAME {
+        return cursor.name(op == ASIGNAME, &LINKAGE).map(Some);
+    }
+    let flag = cursor.byte()?;
+    cursor.skip(4)?;
+    let target = addr(cursor, table)?;
+    if flag & 0x40 != 0 {
+        addr(cursor, table)?;
+    }
+    addr(cursor, table)?;
+    if target.kind != D_OREG || (target.name != D_STATIC && target.name != D_EXTERN) {
+        return Ok(Some(Prog::None));
+    }
+    Ok(Some(match op {
+        ATEXT => Prog::Text { sym: target.sym },
+        AGLOBL => Prog::Data { sym: target.sym },
+        _ => Prog::None,
+    }))
 }
 
-impl Cursor<'_> {
-    fn byte(&mut self) -> Option<u8> {
-        let value = *self.bytes.get(self.at)?;
-        self.at += 1;
-        Some(value)
-    }
-
-    fn le16(&mut self) -> Option<u16> {
-        Some(u16::from(self.byte()?) | u16::from(self.byte()?) << 8)
-    }
-
-    fn le32(&mut self) -> Option<u32> {
-        let mut value = 0u32;
-        for shift in [0, 8, 16, 24] {
-            value |= u32::from(self.byte()?) << shift;
-        }
-        Some(value)
-    }
-
-    fn skip(&mut self, count: usize) -> Option<()> {
-        self.at = self.at.checked_add(count)?;
-        (self.at <= self.bytes.len()).then_some(())
-    }
-
-    fn cstring(&mut self) -> Option<String> {
-        let start = self.at;
-        while *self.bytes.get(self.at)? != 0 {
-            self.at += 1;
-        }
-        let text = String::from_utf8_lossy(&self.bytes[start..self.at]).into_owned();
-        self.at += 1;
-        Some(text)
-    }
-}
-
-/// One operand: its addressing type and the symbol it names.
 struct Addr {
     kind: u8,
-    sym: u8,
+    sym: i8,
     name: u8,
-    offset: u64,
 }
 
-fn addr(cursor: &mut Cursor) -> Option<Addr> {
+fn addr(cursor: &mut Cursor, table: &mut Table) -> Result<Addr, String> {
     let kind = cursor.byte()?;
     cursor.skip(1)?;
-    let sym = cursor.byte()?;
+    let sym = cursor.byte()? as i8;
     let name = cursor.byte()?;
-    let offset = match kind {
-        D_OREG | D_XPRE | D_XPOST | D_CONST | D_BRANCH | D_SPR => {
-            let raw = cursor.le32()? as i32;
-            u64::from(raw.unsigned_abs())
+    match kind {
+        D_OREG | D_XPRE | D_XPOST | D_CONST | D_BRANCH | D_SHIFT | D_EXTREG | D_ROFF | D_SPR => {
+            let off = u64::from((cursor.le32()? as i32).unsigned_abs());
+            if sym != 0 && (name == D_PARAM || name == D_AUTO) {
+                table.offset(sym, off);
+            }
         }
-        D_DCONST | D_FCONST => {
-            cursor.skip(8)?;
-            0
-        }
-        D_SCONST => {
-            cursor.skip(NSNAME)?;
-            0
-        }
-        D_REG | D_SP | D_FREG | D_VREG | D_COND => 0,
-        _ => 0,
-    };
-    Some(Addr { kind, sym, name, offset })
-}
-
-/// The symbol `nm` prints for a linkage: `U` for extern, `b` for static,
-/// `a`/`p` for an auto or a parameter.
-fn letter(linkage: u8) -> char {
-    match linkage {
-        D_EXTERN => 'U',
-        D_STATIC => 'b',
-        D_AUTO => 'a',
-        D_PARAM => 'p',
-        _ => '?',
+        D_DCONST | D_FCONST => cursor.skip(8)?,
+        D_SCONST => cursor.skip(NSNAME)?,
+        _ => {}
     }
-}
-
-/// The object's symbols: its `ANAME`s, each upgraded to `T` or `D` by the
-/// `ATEXT`/`AGLOBL` that refers to it, with that record's offset as value.
-/// File-name records carry no symbol and are left out, as the donor does.
-pub fn symbols(bytes: &[u8]) -> Result<Vec<Symbol>, String> {
-    let mut cursor = Cursor { bytes, at: 0 };
-    let mut symbols: Vec<Symbol> = Vec::new();
-    let mut index_of: Vec<(u8, usize)> = Vec::new();
-    while let Some(op) = cursor.le16() {
-        if op == 0 || op >= ALAST {
-            break;
-        }
-        match op {
-            ANAME | ASIGNAME => {
-                if op == ASIGNAME {
-                    cursor.skip(4).ok_or_else(short)?;
-                }
-                let linkage = cursor.byte().ok_or_else(short)?;
-                let sym = cursor.byte().ok_or_else(short)?;
-                let name = cursor.cstring().ok_or_else(short)?;
-                if matches!(linkage, D_EXTERN | D_STATIC | D_AUTO | D_PARAM) {
-                    symbols.push(Symbol {
-                        name,
-                        value: 0,
-                        size: 0,
-                        kind: letter(linkage),
-                        global: linkage == D_EXTERN,
-                    });
-                    index_of.push((sym, symbols.len() - 1));
-                }
-            }
-            ATEXT | AGLOBL => {
-                let flag = cursor.byte().ok_or_else(short)?;
-                cursor.skip(4).ok_or_else(short)?;
-                let target = addr(&mut cursor).ok_or_else(short)?;
-                if flag & 0x40 != 0 {
-                    addr(&mut cursor).ok_or_else(short)?;
-                }
-                addr(&mut cursor).ok_or_else(short)?;
-                if target.kind == D_OREG && matches!(target.name, D_STATIC | D_EXTERN) {
-                    let kind = if op == ATEXT { 'T' } else { 'D' };
-                    if let Some((_, at)) = index_of.iter().find(|(sym, _)| *sym == target.sym) {
-                        if let Some(symbol) = symbols.get_mut(*at) {
-                            symbol.kind = kind;
-                            symbol.value = target.offset;
-                        }
-                    }
-                }
-            }
-            // Every other record is an instruction: `AHISTORY` and the
-            // opcodes' own operands.  The donor walks them the same way
-            // and only ever reads the ANAME and ATEXT/AGLOBL ones.
-            _ => {
-                let flag = cursor.byte().ok_or_else(short)?;
-                cursor.skip(4).ok_or_else(short)?;
-                addr(&mut cursor).ok_or_else(short)?;
-                if flag & 0x40 != 0 {
-                    addr(&mut cursor).ok_or_else(short)?;
-                }
-                addr(&mut cursor).ok_or_else(short)?;
-            }
-        }
-    }
-    Ok(symbols)
-}
-
-fn short() -> String {
-    "short Plan 9 object".to_string()
+    Ok(Addr { kind, sym, name })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::obj::p9obj::{self, Arch};
 
     /// The tier-1 sweep's committed `nm-input.7`: `7c`'s object for
     /// `build/aarch64/hello.c`, whose `main` must be named.
@@ -216,11 +109,12 @@ mod tests {
             eprintln!("the_compilers_object_names_main: nm-input.7 absent; skipped");
             return;
         };
-        assert!(is_object(&bytes));
-        let symbols = symbols(&bytes).unwrap();
+        assert_eq!(Arch::detect(&bytes), Some(Arch::Arm64));
+        let symbols = p9obj::symbols(Arch::Arm64, &bytes).unwrap();
         let main = symbols.iter().find(|s| s.name == "main").expect("main");
         assert_eq!(main.kind, 'T');
-        assert!(symbols.iter().any(|s| s.name == ".string"));
+        let string = symbols.iter().find(|s| s.name == ".string").expect(".string");
+        assert_eq!(string.kind, 'd');
     }
 
     #[test]
@@ -230,8 +124,25 @@ mod tests {
             return;
         };
         for cut in [3, 6, 12, 40] {
-            let _ = symbols(&bytes[..cut]);
+            let _ = p9obj::symbols(Arch::Arm64, &bytes[..cut]);
         }
-        assert!(symbols(&bytes[..3]).is_err());
+        assert!(p9obj::symbols(Arch::Arm64, &bytes[..3]).is_err());
+    }
+
+    #[test]
+    fn shifted_and_extended_operands_carry_an_offset() {
+        let mut bytes = vec![0x39, 0x01, D_FILE, 1, b'<', b'f', 0];
+        bytes.extend([0x39, 0x01, D_EXTERN, 2, b'g', 0]);
+        for kind in [D_SHIFT, D_EXTREG, D_ROFF] {
+            bytes.extend([0x01, 0x00, 0, 0, 0, 0, 0]);
+            bytes.extend([kind, 0, 0, 0, 1, 2, 3, 4]);
+            bytes.extend([0x0e, 0, 0, 0]);
+        }
+        bytes.extend([0x35, 0x01, 0, 0, 0, 0, 0]);
+        bytes.extend([D_OREG, 0, 2, D_EXTERN, 0, 0, 0, 0]);
+        bytes.extend([D_CONST, 0, 0, 0, 0, 0, 0, 0]);
+        let symbols = p9obj::symbols(Arch::Arm64, &bytes).unwrap();
+        let g = symbols.iter().find(|s| s.name == "g").unwrap();
+        assert_eq!(g.kind, 'T');
     }
 }
