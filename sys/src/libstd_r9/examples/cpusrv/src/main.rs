@@ -3,8 +3,9 @@
 //! `cpusrv serve ...` accepts connections and runs each as `cpusrv session
 //! ...` with the call on fds 0 and 1 (the form `listen` can run too).  A
 //! session is [`cpusrv::session`]: the handshake, the sealed clone, then
-//! Harvey's `remoteside` inside the channel.  `cpu -h host [-c cmd]` is
-//! [`cpusrv::client`].
+//! Harvey's `remoteside` inside the channel, or an export for `import`.
+//! `cpu -h host [-c cmd]` is [`cpusrv::client`]; `import` is
+//! [`cpusrv::import`].
 
 #![forbid(unsafe_code)]
 #![allow(unexpected_cfgs)]
@@ -19,12 +20,16 @@ fn usage(program: &str) {
   {program} serve [addr=<host:port>] dom=<name> [factotum_rpc=<path>]
                [max_msize=<u32>] [required_groups=<0x...|dec>] [epoch=<u16>]
                [crl=<path>] [ca=<64hex>] [crl_poll=<secs>]
+               [import_groups=<0x...|dec>] [export_patterns=<file>]
                (addr defaults to 0.0.0.0:17010, the cpu port; the CRL to
                /n/dom/<dom>/revoked.roar, its authority to factotum's mesh_ca;
-               a caller needs a row in factotum's mesh_users directory)
+               a caller needs a row in factotum's mesh_users directory;
+               without import_groups= nothing is exported)
   {program} session dom=<name> [the same options]   (the call on fds 0 and 1)
+  {}
   {}",
-        cpusrv::client::USAGE
+        cpusrv::client::USAGE,
+        cpusrv::import::USAGE
     );
 }
 
@@ -54,6 +59,11 @@ fn config(args: &[String]) -> Result<SessionConfig, String> {
             Some(v) => parse_number(v)?,
             None => 0,
         },
+        import_groups: match arg(args, "import_groups") {
+            Some(v) => parse_number(v)?,
+            None => 0,
+        },
+        export_patterns: arg(args, "export_patterns").map(str::to_string),
         epoch: match arg(args, "epoch") {
             Some(v) => v.parse::<u16>().map_err(|_| "bad epoch".to_string())?,
             None => 1,
@@ -98,6 +108,7 @@ fn main() -> ExitCode {
         (Some("serve"), _) => serve(&invoked, &args[1..]),
         (Some("session"), _) => session(&args[1..]),
         (_, Some(cpusrv::Program::Client)) => client(&args),
+        (_, Some(cpusrv::Program::Import)) => import(&invoked, &args),
         _ => {
             usage(&name);
             return ExitCode::from(1);
@@ -122,6 +133,28 @@ fn client(args: &[String]) -> Result<i32, String> {
 fn client(args: &[String]) -> Result<i32, String> {
     cpusrv::client::parse_args(args)?;
     Err("cpu: the client runs on r9 (it mounts the terminal's namespace)".into())
+}
+
+#[cfg(target_os = "r9")]
+fn import(invoked: &str, args: &[String]) -> Result<i32, String> {
+    use cpusrv::import::{RELAY, live, parse_args, run};
+    let (relay, args) = match args.split_first() {
+        Some((first, rest)) if first == RELAY => (true, rest),
+        _ => (false, args),
+    };
+    let opts = parse_args(args)?;
+    let exe = if invoked.contains('/') { invoked.to_string() } else { format!("/bin/{invoked}") };
+    let mut os = live::LiveImport { exe: exe.into(), args: args.to_vec() };
+    if relay {
+        return live::run_relay(&opts, &mut os);
+    }
+    run(&opts, &mut os).map(|()| 0)
+}
+
+#[cfg(not(target_os = "r9"))]
+fn import(_invoked: &str, args: &[String]) -> Result<i32, String> {
+    cpusrv::import::parse_args(args)?;
+    Err("import: mounting is an r9 target's".into())
 }
 
 /// The call as two files, for a session's 0 and 1.

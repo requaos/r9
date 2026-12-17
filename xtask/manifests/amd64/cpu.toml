@@ -93,6 +93,14 @@ from = "target/std/x86_64/cpusrv.elf"
 replaces = "amd64/bin/cpu"
 mode = "0755"
 
+# import over the mesh: cpusrv's /mnt/export attach (IMPORT-MESH-DESIGN.md).
+[[file]]
+path = "/amd64/bin/himport"
+source = "rust"
+from = "target/std/x86_64/cpusrv.elf"
+replaces = "amd64/bin/import"
+mode = "0755"
+
 # Plan 11-03 (CLI-05): Harvey's echo replaced by the Rust one — the core
 # flushes the line buffer, so `echo -n` survives the exit (Pitfall 1).
 [[file]]

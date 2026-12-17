@@ -168,6 +168,13 @@ source = "rust"
 from = "target/std/aarch64/cpusrv.elf"
 mode = "0755"
 
+# import over the mesh (the client half; this image stages no exportfs).
+[[file]]
+path = "/arm64/bin/import"
+source = "rust"
+from = "target/std/aarch64/cpusrv.elf"
+mode = "0755"
+
 # The Domain Authority CLI, for generating the factotum key feed in-guest.
 [[file]]
 path = "/arm64/bin/domctl"

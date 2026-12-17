@@ -79,7 +79,6 @@ const STUBS: &[(&str, &str, &str)] = &[
     ("fstools", "srvold9p", "refused by name: not ported"),
     ("nettools", "6in4", "prints fixed sample addresses and exits 0"),
     ("nettools", "aan", "sends one private hello and exits 0; no relay"),
-    ("nettools", "import", "reads one file over plain tcp; mesh import awaits its remote side"),
     ("nettools", "ppp", "prints frames and exits 0"),
     ("nettools", "pppoe", "prints frames and exits 0"),
     ("nettools", "pptp", "prints frames and exits 0"),

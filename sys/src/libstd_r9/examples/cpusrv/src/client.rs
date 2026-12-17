@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use meshsession::{Framing, Params, Role, RpcLine, handshake_with};
 use r9_9p::{Msg, NOTAG, read_message, write_message};
-use r9term_proto::handshake::complete_sealed_bootstrap_ctl;
+use r9term_proto::handshake::{BootstrapSecrets, complete_sealed_bootstrap_ctl};
 
 use crate::notefs::NoteFs;
 use crate::pump::{Reader, Writer, start_client_pump};
@@ -153,23 +153,12 @@ pub trait Exported {
     fn kill(&mut self);
 }
 
-/// What the client does to its process.
-pub trait ClientOs {
+/// How a mesh client reaches a cpusrv: the dial, its factotum, and the
+/// lookups the handshake needs.  `cpu` and `import` share it.
+pub trait MeshDial {
     fn dial(&mut self, host: &str, port: u16) -> Result<(Reader, Writer), String>;
     fn factotum(&mut self) -> Result<Box<dyn RpcLine>, String>;
     fn user(&mut self) -> String;
-    /// The working directory, or `None` (cpu.c's `NO`).
-    fn getwd(&mut self) -> Option<String>;
-    /// Mount a `cpunote` fs before `/dev` in the namespace exportfs will
-    /// serve, and start serving it; `None` where that cannot be done.
-    fn mount_notefs(&mut self, user: &str) -> Option<Arc<NoteFs>>;
-    /// Start exportfs with `argv`, its 0 and 1 the returned pipe end.
-    fn spawn_exportfs(
-        &mut self,
-        argv: &[String],
-    ) -> Result<(Reader, Writer, Box<dyn Exported>), String>;
-    /// A note caught since the last call.
-    fn poll_note(&mut self) -> Option<String>;
     /// The domain's tree, where the server's node id is found.
     fn dom_root(&mut self, dom: &str) -> PathBuf {
         meshsession::peers::dom_root(dom)
@@ -182,7 +171,23 @@ pub trait ClientOs {
     fn crl_fresh(&mut self, dom: &str) -> Result<(), String>;
 }
 
-struct Duplex(Reader, Writer);
+/// What the cpu client does to its process.
+pub trait ClientOs: MeshDial {
+    /// The working directory, or `None` (cpu.c's `NO`).
+    fn getwd(&mut self) -> Option<String>;
+    /// Mount a `cpunote` fs before `/dev` in the namespace exportfs will
+    /// serve, and start serving it; `None` where that cannot be done.
+    fn mount_notefs(&mut self, user: &str) -> Option<Arc<NoteFs>>;
+    /// Start exportfs with `argv`, its 0 and 1 the returned pipe end.
+    fn spawn_exportfs(
+        &mut self,
+        argv: &[String],
+    ) -> Result<(Reader, Writer, Box<dyn Exported>), String>;
+    /// A note caught since the last call.
+    fn poll_note(&mut self) -> Option<String>;
+}
+
+pub struct Duplex(pub Reader, pub Writer);
 
 impl Read for Duplex {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
@@ -239,17 +244,31 @@ fn dir_word(dir: Option<String>) -> Option<String> {
     dir.filter(|d| d.starts_with('/') && d.len() <= crate::session_spec::MAX_STR)
 }
 
-/// Run a cpu session to its end; the status is exportfs's.
-pub fn run<O: ClientOs>(o: &ClientOpts, os: &mut O) -> Result<i32, String> {
-    let system = o.system.clone().or_else(|| std::env::var("cpu").ok()).ok_or("cpu: set $cpu")?;
-    let (host, port) = dial_target(&system)?;
-    let user = o.user.clone().unwrap_or_else(|| os.user());
-    let keyspec = if o.keyspec.contains("dom=") {
-        o.keyspec.clone()
+/// A handshake done with a cpusrv: the call and the session's secrets.
+pub struct Dialed {
+    pub conn: Duplex,
+    pub secrets: BootstrapSecrets,
+    pub user: String,
+}
+
+/// Dial `system` and run the `9P2000.aead` handshake for `aname`; errors
+/// are prefixed `who:`.
+pub fn dial_mesh<O: MeshDial + ?Sized>(
+    system: &str,
+    user: Option<&str>,
+    keyspec: &str,
+    aname: &str,
+    os: &mut O,
+    who: &str,
+) -> Result<Dialed, String> {
+    let (host, port) = dial_target(system)?;
+    let user = user.map(str::to_string).unwrap_or_else(|| os.user());
+    let keyspec = if keyspec.contains("dom=") {
+        keyspec.to_string()
     } else {
         match std::env::var("dom") {
-            Ok(d) => format!("dom={d} {}", o.keyspec),
-            Err(_) => return Err("cpu: no dom= in -k keypattern (or $dom)".into()),
+            Ok(d) => format!("dom={d} {keyspec}"),
+            Err(_) => return Err(format!("{who}: no dom= in -k keypattern (or $dom)")),
         }
     };
     let dom = keyspec
@@ -261,17 +280,25 @@ pub fn run<O: ClientOs>(o: &ClientOpts, os: &mut O) -> Result<i32, String> {
     let root = os.dom_root(&dom);
     let addrs = os.host_addrs(&host);
     let rest = meshsession::peers::with_node(&rest.join(" "), &root, &host, &addrs)
-        .map_err(|e| format!("cpu: {e}"))?;
-    os.crl_fresh(&dom).map_err(|e| format!("cpu: {e}"))?;
-    let (r, w) = os.dial(&host, port).map_err(|e| format!("cpu: can't dial: {system}: {e}"))?;
+        .map_err(|e| format!("{who}: {e}"))?;
+    os.crl_fresh(&dom).map_err(|e| format!("{who}: {e}"))?;
+    let (r, w) = os.dial(&host, port).map_err(|e| format!("{who}: can't dial: {system}: {e}"))?;
     let mut conn = Duplex(r, w);
-    let mut p = Params::new(&dom, CPU_ANAME);
+    let mut p = Params::new(&dom, aname);
     p.framing = Framing::Ninep;
     p.uname = &user;
     p.keyspec = &rest;
     let rpc = os.factotum()?;
-    let mesh = handshake_with(&mut conn, rpc, Role::Client, &p).map_err(|e| format!("cpu: {e}"))?;
-    let secrets = mesh.into_bootstrap();
+    let mesh =
+        handshake_with(&mut conn, rpc, Role::Client, &p).map_err(|e| format!("{who}: {e}"))?;
+    Ok(Dialed { conn, secrets: mesh.into_bootstrap(), user })
+}
+
+/// Run a cpu session to its end; the status is exportfs's.
+pub fn run<O: ClientOs>(o: &ClientOpts, os: &mut O) -> Result<i32, String> {
+    let system = o.system.clone().or_else(|| std::env::var("cpu").ok()).ok_or("cpu: set $cpu")?;
+    let Dialed { mut conn, secrets, user } =
+        dial_mesh(&system, o.user.as_deref(), &o.keyspec, CPU_ANAME, os, "cpu")?;
 
     let spec = SessionSpec {
         msize: secrets.negotiated_msize,
@@ -363,21 +390,40 @@ pub mod live {
         Ok((File::from(OwnedFd::from(a)), File::from(OwnedFd::from(b))))
     }
 
-    impl ClientOs for LiveClient {
+    impl MeshDial for LiveClient {
         fn dial(&mut self, host: &str, port: u16) -> Result<(Reader, Writer), String> {
-            let s = TcpStream::connect((host, port)).map_err(|e| e.to_string())?;
-            let w = s.try_clone().map_err(|e| e.to_string())?;
-            Ok((Box::new(s), Box::new(w)))
+            live_dial(host, port)
         }
 
         fn factotum(&mut self) -> Result<Box<dyn RpcLine>, String> {
-            Ok(Box::new(meshsession::FileRpc::open(meshsession::FACTOTUM_RPC)?))
+            live_factotum()
         }
 
         fn user(&mut self) -> String {
             meshsession::local_user()
         }
 
+        fn crl_fresh(&mut self, dom: &str) -> Result<(), String> {
+            live_crl_fresh(dom)
+        }
+    }
+
+    pub fn live_dial(host: &str, port: u16) -> Result<(Reader, Writer), String> {
+        let s = TcpStream::connect((host, port)).map_err(|e| e.to_string())?;
+        let w = s.try_clone().map_err(|e| e.to_string())?;
+        Ok((Box::new(s), Box::new(w)))
+    }
+
+    pub fn live_factotum() -> Result<Box<dyn RpcLine>, String> {
+        Ok(Box::new(meshsession::FileRpc::open(meshsession::FACTOTUM_RPC)?))
+    }
+
+    pub fn live_crl_fresh(dom: &str) -> Result<(), String> {
+        let ctl = meshsession::FACTOTUM_RPC.replace("/rpc", "/ctl");
+        meshsession::LiveCrl::for_domain(dom, &ctl)?.admit_new()
+    }
+
+    impl ClientOs for LiveClient {
         fn getwd(&mut self) -> Option<String> {
             std::env::current_dir().ok().map(|d| d.display().to_string())
         }
@@ -412,11 +458,6 @@ pub mod live {
                 .map_err(|e| format!("cpu: starting exportfs: {e}"))?;
             let w = mine.try_clone().map_err(|e| e.to_string())?;
             Ok((Box::new(mine), Box::new(w), Box::new(LiveExport(child))))
-        }
-
-        fn crl_fresh(&mut self, dom: &str) -> Result<(), String> {
-            let ctl = meshsession::FACTOTUM_RPC.replace("/rpc", "/ctl");
-            meshsession::LiveCrl::for_domain(dom, &ctl)?.admit_new()
         }
 
         fn poll_note(&mut self) -> Option<String> {

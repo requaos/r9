@@ -13,6 +13,7 @@ pub mod client;
 pub mod cpu_handler;
 pub mod cpu_vfs;
 pub mod gen1_bridge;
+pub mod import;
 pub mod namespace_spawn;
 pub mod notefs;
 pub mod pump;
@@ -24,15 +25,16 @@ pub mod session_spec;
 mod e2e;
 
 /// What this binary runs as: the client under `cpu`/`hcpu`, the daemon
-/// under `cpusrv`.
+/// under `cpusrv`, the mesh import under `import`/`himport`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Program {
     Client,
     Server,
+    Import,
 }
 
 /// The names this binary answers to.
-pub const TOOLS: &[&str] = &["cpusrv", "cpu"];
+pub const TOOLS: &[&str] = &["cpusrv", "cpu", "import"];
 
 /// The tool `name` runs: itself, or the images' `h<tool>`.
 pub fn canonical(name: &str) -> Option<&'static str> {
@@ -45,6 +47,7 @@ pub fn program(name: &str) -> Option<Program> {
     match canonical(name)? {
         "cpu" => Some(Program::Client),
         "cpusrv" => Some(Program::Server),
+        "import" => Some(Program::Import),
         _ => None,
     }
 }
@@ -59,6 +62,7 @@ mod tests {
         assert_eq!(program("cpu"), Some(Program::Client));
         assert_eq!(program("hcpu"), Some(Program::Client));
         assert_eq!(canonical("hcpu"), Some("cpu"));
+        assert_eq!(program("himport"), Some(Program::Import));
         assert_eq!(program("hnotatool"), None);
     }
 }

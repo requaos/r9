@@ -145,6 +145,14 @@ from = "target/std/x86_64/cpusrv.elf"
 replaces = "amd64/bin/cpu"
 mode = "0755"
 
+# import over the mesh: cpusrv's /mnt/export attach (IMPORT-MESH-DESIGN.md).
+[[file]]
+path = "/amd64/bin/himport"
+source = "rust"
+from = "target/std/x86_64/cpusrv.elf"
+replaces = "amd64/bin/import"
+mode = "0755"
+
 [[file]]
 path = "/amd64/bin/hcron"
 source = "rust"

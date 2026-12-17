@@ -1,5 +1,5 @@
-//! `import`, `rx` and `rexexec` — moving a remote file and running a
-//! remote command over one TCP conversation.  rx and rexexec authenticate
+//! `rx` and `rexexec` — running a remote command over one TCP
+//! conversation (`import` is cpusrv's, over the mesh).  rx and rexexec authenticate
 //! with the mesh ([`NoiseIk`]) and carry the command's streams sealed.
 
 use std::io::{Read, Write};
@@ -13,16 +13,10 @@ use meshsession::{LiveCrl, MeshSession, Params, Role, RpcLine, handshake_with};
 use r9_cmdlib::auth::Identity;
 
 use crate::cli::Args;
-use crate::remote::ninep::Client;
 use r9_cmdlib::auth::live::{LiveIdentity, call_pair};
 
 /// ndb/common's rexexec port (17007 is exportfs).
 pub const REXEXEC_PORT: u16 = 17009;
-
-/// Connect to `net!host!port` (or `host:port`), exportfs's port for a bare host.
-pub fn connect(dial: &str) -> Result<TcpStream, String> {
-    connect_port(dial, 17007)
-}
 
 /// Connect, with `default_port` for a bare host.
 pub fn connect_port(dial: &str, default_port: u16) -> Result<TcpStream, String> {
@@ -39,48 +33,6 @@ pub fn connect_port(dial: &str, default_port: u16) -> Result<TcpStream, String> 
         (dial.to_string(), default_port)
     };
     TcpStream::connect((host.as_str(), port)).map_err(|e| format!("connect {dial}: {e}"))
-}
-
-/// `import [-o file] net!host!port [path]`: read one remote file.
-pub fn cmd_import(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
-    let a = match Args::parse(args, "o") {
-        Ok(a) => a,
-        Err(e) => {
-            let _ = writeln!(stderr, "import: {e}");
-            return 2;
-        }
-    };
-    let Some(dial) = a.operand(0) else {
-        let _ = writeln!(stderr, "usage: import [-o file] net!host!port [path]");
-        return 2;
-    };
-    let path = a.operand(1).unwrap_or("/");
-    let stream = match connect(dial) {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = writeln!(stderr, "import: {e}");
-            return 1;
-        }
-    };
-    let mut client = Client::new(stream);
-    let data = match client.read_file("glenda", path, 64 * 1024 * 1024) {
-        Ok(d) => d,
-        Err(e) => {
-            let _ = writeln!(stderr, "import: {path}: {e}");
-            return 1;
-        }
-    };
-    let result = match a.value('o') {
-        Some(out) => std::fs::write(out, &data).map_err(|e| format!("{out}: {e}")),
-        None => stdout.write_all(&data).map_err(|e| e.to_string()),
-    };
-    match result {
-        Ok(()) => 0,
-        Err(e) => {
-            let _ = writeln!(stderr, "import: {e}");
-            1
-        }
-    }
 }
 
 /// The groups a rexexec caller's grant must carry: `cpu_access` (0x1),
