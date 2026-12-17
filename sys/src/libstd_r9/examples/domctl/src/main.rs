@@ -318,12 +318,7 @@ fn read_seed_or_hex(path_or_hex: &str) -> Result<[u8; 32], String> {
 
 fn read_cert_file(path: &str) -> Result<MeshCert, String> {
     let raw = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    if raw.len() == crypto::cert::MESH_CERT_LEN {
-        return MeshCert::from_bytes(&raw).map_err(|e| format!("{path}: {e:?}"));
-    }
-    let text = std::str::from_utf8(&raw).map_err(|_| format!("{path}: not a certificate"))?;
-    let bytes = domctl::hex_decode(text.trim()).map_err(|e| format!("{path}: {e}"))?;
-    MeshCert::from_bytes(&bytes).map_err(|e| format!("{path}: {e:?}"))
+    domctl::decode_cert_file(&raw).map_err(|e| format!("{path}: {e}"))
 }
 
 fn read_optional_sign_pub(args: &[String]) -> Result<Option<[u8; 32]>, String> {

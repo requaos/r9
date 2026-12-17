@@ -264,9 +264,23 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Accept the binary certificate file or the exact hex line emitted by `issue-cert`.
+pub fn decode_cert_file(raw: &[u8]) -> Result<MeshCert, String> {
+    const LEN: usize = crypto::cert::MESH_CERT_LEN;
+    if raw.len() == LEN {
+        return MeshCert::from_bytes(raw).map_err(|e| format!("{e:?}"));
+    }
+    let text = raw.trim_ascii();
+    if text.len() != 2 * LEN || !text.iter().all(u8::is_ascii_hexdigit) {
+        return Err("expected a binary or hex certificate".into());
+    }
+    let bytes = hex_decode(std::str::from_utf8(text).expect("ASCII hex"))?;
+    MeshCert::from_bytes(&bytes).map_err(|e| format!("{e:?}"))
+}
+
 /// `inspect`: verify a certificate and return its fields.
 pub fn inspect_cert(raw: &[u8], ca_pub: &[u8; 32], dom: &str) -> Result<String, String> {
-    let cert = MeshCert::from_bytes(raw).map_err(|e| format!("{e:?}"))?;
+    let cert = decode_cert_file(raw)?;
     let crl = RoaringCrl::default();
     cert.verify(
         &DalekEd25519,
@@ -431,6 +445,10 @@ mod tests {
             issue_cert(&ca_seed, "d.example", 1, &public, 7, 1001, 0x0003, 1, 100, CertFlags::NODE);
         let authority = DalekEd25519.pubkey_from_seed(&ca_seed);
         let cert_text = inspect_cert(&cert.to_bytes(), &authority, "d.example").expect("cert");
+        let hex = hex_encode(&cert.to_bytes());
+        assert_eq!(inspect_cert(hex.as_bytes(), &authority, "d.example").unwrap(), cert_text);
+        assert!(inspect_cert(hex.as_bytes(), &[0x44; 32], "d.example").is_err());
+        assert!(decode_cert_file(format!("{hex}00").as_bytes()).is_err());
         assert!(cert_text.contains("serial=7"));
         assert!(cert_text.contains("uid=1001"));
         assert!(cert_text.contains("epochs=1..100"));

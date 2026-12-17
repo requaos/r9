@@ -59,7 +59,7 @@ if {[info exists env(R9_CERT_HEX)] && $env(R9_CERT_HEX) ne ""} {
     set domctl [expr {[info exists env(R9_DOMCTL)] ? $env(R9_DOMCTL) : "domctl"}]
     set dom [expr {[info exists env(R9_MESH_DOM)] ? $env(R9_MESH_DOM) : "mesh"}]
     load_file $client_id $env(R9_CERT_HEX) /tmp/b.crt
-    send "$domctl inspect file=/tmp/b.crt dom=$dom ca_pub=$env(R9_CA_PUB)\r"
+    send "$domctl inspect 'file=/tmp/b.crt' 'dom=$dom' 'ca_pub=$env(R9_CA_PUB)'\r"
     stage $client_id cert-inspect "\ncert dom=$dom serial=$env(R9_CERT_SERIAL) uid=\[0-9\]+ "
     stage $client_id cert-inspect-prompt {\n% }
 }
