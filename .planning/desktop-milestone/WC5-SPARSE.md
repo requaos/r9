@@ -39,6 +39,27 @@ At 8192, each maximum batch leaves a short raw suffix even for zero input. At 65
 
 ## Reproduction and remaining work
 
+### Combined verification (preferred)
+
+The same 11-file patch was independently applied on `bc87c2c2` (shared `ds/`, r9term and IS-4 integration). All 11 destination blobs matched the original tested prototype. This base includes the shared zero-page comparison and rejects a raw all-zero page within a transformed layout. The ordinary exact-length path is unaffected. Use this base or a descendant containing the same codec, rather than copying individual files for integration.
+
+The [cross-peer probe](WC56-PEERS.rs) ran 510 page patterns in both directions per mode, including zero-only writes, ordinary fallback, mixed pages, credit TLVs, and short tails. Each test compares the entire sealed kernel packet with r9term's packet, opens each peer's output and verifies the exact logical bytes. The host results include framing, but not time or packets on a real link.
+
+| Mode | Cases | Raw / zero only / LZ4 only / both | Ordinary bytes | Encoded bytes |
+|---|---:|---|---:|---:|
+| Sparse | 1,020 | 16 / 1,004 / 0 / 0 | 29,481,314 | 14,823,714 |
+| Sparse + independent LZ4 | 1,020 | 2 / 118 / 14 / 886 | 29,481,314 | 7,872,538 |
+
+All 2,040 cases passed, plus 68/68 existing `wire_compact --check` cases, 1,539 DS/port/crypto tests (7 ignored), and both bare-metal `dev_exec` checks (`virt` AArch64, `q35` x86-64). In an isolated archive of `bc87c2c2`, apply this review patch, copy `WC56-PEERS.rs` to `tools/mig-verify/examples/wire_bulk_peers.rs`, and run:
+
+```sh
+cargo run --locked --offline --manifest-path tools/mig-verify/Cargo.toml --example wire_bulk_peers
+cargo run --locked --offline --manifest-path tools/mig-verify/Cargo.toml --example wire_compact -- --check
+cargo test --locked --offline -p ds -p port -p crypto --no-fail-fast
+```
+
+### Original kernel-only reproduction
+
 From the proposal root, use a **fresh** ignored directory for an independent reproduction. Both copied codecs used here matched their Git blobs at `7f274c21`.
 
 ```sh
@@ -60,4 +81,4 @@ Host results: `port` library check passed; **9/9 focused tests passed**; combine
 
 The focused tests cover actual ciphertext counters including skipped and compressed blocks, explicit-zero overwrite over existing data, partial commit and resume, raw fallback, short tails, volatility, per-stream tokens, rekey and credit parity. Negative cases include missing opt-in, compressed input on a sparse-only session, invalid LZ4, malformed authenticated metadata/counts, MAC failure, data in an acknowledgement and replay. The TLV suite covers all 128 known masks.
 
-Memory and scheduling: the shared sender keeps an 8192-byte dictionary and 4032-byte candidate on the heap per LZ4 session. Packing runs before the send-half lock and outside the mount queue and pending-read locks. The mounted writer still holds its writer token and outer client session lock; inline decode also runs under session ownership. Packed and expanded temporary vectors are batch-bounded, with a prefix insertion that can reallocate and shift the expanded body. The existing caller/VFS paths may copy again. No page-sized codec buffers are placed on the kernel stack. Measure allocator pressure, CPU and control-tail latency on real workloads before deployment. Cross-peer byte parity, architecture builds and live mount/rekey gates belong to integration after review; this is kernel-to-kernel host evidence only.
+Memory and scheduling: the shared sender keeps an 8192-byte dictionary and 4032-byte candidate on the heap per LZ4 session. Packing runs before the send-half lock and outside the mount queue and pending-read locks. The mounted writer still holds its writer token and outer client session lock; inline decode also runs under session ownership. Packed and expanded temporary vectors are batch-bounded, with a prefix insertion that can reallocate and shift the expanded body. The existing caller/VFS paths may copy again. No page-sized codec buffers are placed on the kernel stack. Measure allocator pressure, CPU and control-tail latency on real workloads before deployment. Live mount/rekey checks with the feature explicitly selected remain due after owner approval.
