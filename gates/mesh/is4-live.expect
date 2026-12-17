@@ -8,8 +8,11 @@ match_max 262144
 log_file $env(R9_LOG)
 proc finish {code} {
     global guest
-    catch { exec kill -KILL $guest }
-    catch { wait }
+    catch { send -- "\001x" }
+    expect -timeout 5 {
+        eof { catch { wait } }
+        timeout { catch { exec kill -KILL $guest }; wait -nowait; exit 1 }
+    }
     exit $code
 }
 proc stage {label pattern} {
@@ -36,15 +39,74 @@ expect_before -re {panic|Unhandled interrupt|unhandled IRQ|unresolvable fault} {
     expect -timeout 1 -re {\n% }
     finish 1
 }
+proc loopback {} {
+    foreach line {{bind -a '#I0' /net} {cat '#I0/ipifc/clone'} {echo bind loopback > '#I0/ipifc/0/ctl'} {echo add 127.0.0.1 255.0.0.0 > '#I0/ipifc/0/ctl'}} {
+        send "$line\r"
+        stage net {\n% }
+    }
+}
+proc publish {} {
+    send "/arm64/bin/is4live deploy publish\r"
+    update
+    stage published {is4deploy: revocation published}
+}
+proc listen_import {} {
+    send "/arm64/bin/is4live deploy listen import &\r"
+    stage import-listener {cpusrv: listening on 127\.0\.0\.1:17011}
+}
+proc deny_and_stop {pass} {
+    send "/arm64/bin/is4live deploy dial import\r"
+    stage refused-$pass {is4deploy: revoked peer refused}
+    stage denied-$pass {is4deploy: import client done}
+    stage prompt-$pass {\n% }
+    send "echo stop >/tmp/stop-import\r"
+    stage stop-$pass {is4deploy: import reaped pid=[0-9]+}
+    stage reap-$pass {is4deploy: import server done}
+}
 stage ready {\n% }
+if {$env(R9_BOOT) >= 3} {
+    send "/arm64/bin/ramfs -S is4-state -m /tmp\r"
+    stage ramfs {\n% }
+    loopback
+    send "/arm64/bin/is4live deploy setup\r"
+    stage publication {is4deploy: publication ready}
+    stage setup {\n% }
+    if {$env(R9_BOOT) == 4} {
+        publish
+        stage cold-publication {\n% }
+        listen_import
+        deny_and_stop cold
+        finish 0
+    }
+    send "/arm64/bin/is4live deploy listen cpu &\r"
+    stage cpu-listener {cpusrv: listening on 127\.0\.0\.1:17010}
+    send "/arm64/bin/is4live deploy dial cpu\r"
+    stage remote {\nis4-remote-cpu-ok\r}
+    stage cpu-done {is4deploy: cpu client done}
+    stage cpu-prompt {\n% }
+    send "echo stop >/tmp/stop-cpu\r"
+    stage cpu-stop {is4deploy: cpu reaped pid=[0-9]+}
+    stage cpu-reap {is4deploy: cpu server done}
+    listen_import
+    send "/arm64/bin/is4live deploy dial import &\r"
+    stage wrong-user {is4deploy: refused import: wrong user}
+    stage wrong-tree {is4deploy: refused import: tree not authorized}
+    stage import-read {is4deploy: sealed export read ok}
+    publish
+    stage disconnected {is4deploy: idle import EOF}
+    stage import-done {is4deploy: import client done}
+    deny_and_stop live
+    send "rm /tmp/stop-import\r"
+    stage rm {\n% }
+    listen_import
+    deny_and_stop restart
+    finish 0
+}
 send "/arm64/bin/ramfs\r"
 stage ramfs {\n% }
 if {$env(R9_BOOT) == 1} {
     if {[info exists env(R9_IS4_TCP)] && $env(R9_IS4_TCP) == 1} {
-        foreach line {{bind -a '#I0' /net} {cat '#I0/ipifc/clone'} {echo bind loopback > '#I0/ipifc/0/ctl'} {echo add 127.0.0.1 255.0.0.0 > '#I0/ipifc/0/ctl'}} {
-            send "$line\r"
-            stage net {\n% }
-        }
+        loopback
         send "/arm64/bin/is4live launch\r"
         stage tcp {is4live: mounted Factotum \+ certified TCP admission ok}
         stage tcp-prompt {\n% }

@@ -1,6 +1,6 @@
-# IS-4 native kernel export binding — review only
+# IS-4 native kernel export binding — approved and integrated
 
-Base `8bb652d77996803de6b1b125d3a66aa5a756cd5f`. [Five-file diff](IS4-EXPORT-kernel.diff), SHA-256 `c10f8f63a3f02cb35f936eaf8e57811a59435f06da9717bad37432b06f5fcd60`. Built and tested in a separate checkout. Owner approval of `port/src` is required before integration.
+Base `8bb652d77996803de6b1b125d3a66aa5a756cd5f`. [Five-file diff](IS4-EXPORT-kernel.diff), SHA-256 `c10f8f63a3f02cb35f936eaf8e57811a59435f06da9717bad37432b06f5fcd60`. Owner approved 2026-12-17. Applied at `5fe2ee40` on `73f6a23c`; all five blobs match the isolated review checkout. The integrated tree repeated the port suite and both architecture checks below successfully.
 
 `ServerBootstrapDriver::certified` refuses delegation to the legacy gateway. Its final reply requires the protected `FactotumRpcChan::certify_export` hook to install a checked binding for the advertised epoch. The default hook refuses. The adapter must obtain the credential and grant from the **same authenticated exchange**, verify possession, chain and revocation, resolve the effective set under the pinned local directory, and supply a nonblocking `ExportAuthority`. A grant blob on its own is not authority.
 

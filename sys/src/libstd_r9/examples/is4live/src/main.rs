@@ -13,6 +13,8 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "r9")]
+mod deploy;
 #[cfg(not(target_os = "r9"))]
 mod provision;
 
@@ -302,6 +304,8 @@ fn run(root: &Path, channel: &Path, phase: &str) {
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        #[cfg(target_os = "r9")]
+        Some("deploy") => deploy::run(&args[1..]),
         #[cfg(target_os = "r9")]
         Some("launch") => launch(),
         Some("worker") => worker(),

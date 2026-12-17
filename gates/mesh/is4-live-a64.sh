@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Dedicated two-boot IS-4 gate, run in the dev shell. Ordinary images never include is4live.
+# Disposable IS-4 guest gate. Ordinary images never include is4live.
 set -euo pipefail
 out=${R9_GATE_OUT:-"$PWD/target/gates/is4-live"}
 mkdir -p "$out"
@@ -21,10 +21,21 @@ fi
 cargo build --locked --release --manifest-path tools/r9-mkpaqfs/Cargo.toml
 cargo xtask std --arch aarch64 --program is4live
 cp -R "$R9_BOOTFS_STAGE" "$out/stage"
-if [ "${R9_IS4_TCP:-0}" = 1 ]; then
+if [ "${R9_IS4_TCP:-0}" = 1 ] || [ "${R9_IS4_DEPLOY:-0}" = 1 ]; then
     cargo xtask std --arch aarch64 --program factotum
     cp target/std/aarch64/factotum.elf "$out/stage/arm64/bin/factotum"
     chmod 755 "$out/stage/arm64/bin/factotum"
+fi
+if [ "${R9_IS4_DEPLOY:-0}" = 1 ]; then
+    for program in cpusrv exportfs; do
+        cargo xtask std --arch aarch64 --program "$program"
+        install -m 755 "target/std/aarch64/$program.elf" "$out/stage/arm64/bin/$program"
+    done
+    install -m 755 target/std/aarch64/cpusrv.elf "$out/stage/arm64/bin/cpu"
+    mkdir -p "$out/stage/usr/ada" "$out/stage/mnt/term"
+    echo is4-export > "$out/stage/usr/ada/probe"
+    chmod u+w "$out/stage/lib/namespace"
+    echo 'mount #s/is4-state /tmp' >> "$out/stage/lib/namespace"
 fi
 cp target/std/aarch64/is4live.elf "$out/stage/arm64/bin/is4live"
 chmod 755 "$out/stage/arm64/bin/is4live"
@@ -41,7 +52,9 @@ size=$(wc -c < "$R9_INITRD")
 fdtput -t x "$R9_DTB" /chosen linux,initrd-start 0 48000000
 fdtput -t x "$R9_DTB" /chosen linux,initrd-end 0 "$(printf '%x' "$((0x48000000 + size))")"
 fdtput -t s "$R9_DTB" /chosen bootargs debug=proc
-for boot in 1 2; do
+boots=(1 2)
+if [ "${R9_IS4_DEPLOY:-0}" = 1 ]; then boots+=(3 4); fi
+for boot in "${boots[@]}"; do
     R9_BOOT=$boot R9_LOG="$out/boot-$boot.log" expect gates/mesh/is4-live.expect
 done
 echo "is4: PASS ($R9_ACCEL)"

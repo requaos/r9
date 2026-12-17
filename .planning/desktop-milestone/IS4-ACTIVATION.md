@@ -59,4 +59,4 @@ The r9term Rust suites passed 104 tests. `nix develop --no-write-lock-file ./too
 
 Verify the signed floor and test a named CPU session, a permitted import, rejection of another tree and another mapped UID, and idle revocation. Stop the listeners and their supervised workers before rotating the profile or replacing trust. To withdraw service, stop its supervisor, terminate sessions, unmount the agent and close the advertised endpoint. Keep the latest independently retained receipt, ticket markers and issuer counters. Do not roll identity state back with a software rollback.
 
-The userspace reverse terminal and exportfs use local 9P pipes. Kernel-native certified exports are a separate [review proposal](IS4-EXPORT.md); no kernel selector is enabled in this tree. Do not advertise a native kernel cutover or proceed to IS-5 on the basis of userspace tests.
+The userspace reverse terminal and exportfs use local 9P pipes. The owner-approved [kernel enforcement hook](IS4-EXPORT.md) landed at `5fe2ee40`. Native `#m` still needs the certified transport, policy owner and binding callback. IS-5 remains on hold. Activation is limited to the isolated synthetic guest.

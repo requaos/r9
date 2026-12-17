@@ -314,7 +314,7 @@ pub fn dial_mesh<O: MeshDial + ?Sized>(
     Ok(Dialed { conn, secrets: mesh.into_bootstrap().into(), user })
 }
 
-/// Run a cpu session to its end; the status is exportfs's.
+/// Return exportfs's status unless we stopped it ourselves after a clean peer EOF.
 pub fn run<O: ClientOs>(o: &ClientOpts, os: &mut O) -> Result<i32, String> {
     let system = o.system.clone().or_else(|| std::env::var("cpu").ok()).ok_or("cpu: set $cpu")?;
     let Dialed { mut conn, secrets, user } =
@@ -343,11 +343,18 @@ pub fn run<O: ClientOs>(o: &ClientOpts, os: &mut O) -> Result<i32, String> {
         {
             fs.post(&note);
         }
-        if notes.as_ref().is_some_and(|fs| fs.done()) || pump.inbound.is_finished() {
-            child.kill();
-        }
         if let Some(status) = child.try_wait() {
             return Ok(status);
+        }
+        if pump.inbound.is_finished() || notes.as_ref().is_some_and(|fs| fs.done()) {
+            let clean = pump.inbound.is_finished() && matches!(pump.inbound.join(), Ok(Ok(())));
+            child.kill();
+            loop {
+                if let Some(status) = child.try_wait() {
+                    return Ok(if clean { 0 } else { status });
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
         std::thread::sleep(Duration::from_millis(20));
     }

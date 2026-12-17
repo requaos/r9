@@ -41,6 +41,37 @@ pub fn create(output: &Path, cache: &Path, witness: &Path) {
     let node = cert(1, Subject::Node, SERVER, &IdSet64::new()).to_bytes().unwrap();
     save("node.cred", &node);
     save("node.digest", &crypto::mac::blake3_hash(&node));
+    let hex = |pin: &[u8]| pin.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    for (service, port, root, dial) in [
+        (
+            "cpu",
+            17010,
+            "",
+            "/bin/cpu -h 127.0.0.1:17010 -u ada -k 'profile=cpu' -c echo is4-remote-cpu-ok",
+        ),
+        ("import", 17011, " 'root=/usr/ada'", "/bin/is4live deploy read"),
+    ] {
+        let listen = format!(
+            "/bin/cpusrv serve-v2 'addr=127.0.0.1:{port}' 'dom=is4.test' 'service={service}' 'user=ada' 'uid={WIDE}' 'profile={service}' 'rpc=/mnt/factotum/rpc' 'publication=/tmp/public' 'receipt=/tmp/current' 'witness={}' 'node_digest={}' 'epoch_floor=1'{root}",
+            hex(&public),
+            hex(&crypto::mac::blake3_hash(&node))
+        );
+        save(&format!("{service}-seat.rc"), format!("exec {listen}\n").as_bytes());
+        let listen = format!("/bin/is4live deploy seat {service}");
+        for (role, cmd) in [("server", listen.as_str()), ("client", dial)] {
+            let name = format!("{service}-{role}");
+            let view =
+                if role == "server" { "/tmp/public /tmp/current" } else { "/is4 /is4/old.ack" };
+            let config = format!(
+                "{service} {role} {service} {DOMAIN} 1 {view} /is4/witness.pub /is4/node.digest\n"
+            );
+            save(&format!("{name}.conf"), config.as_bytes());
+            save(
+                &format!("{name}.rc"),
+                format!("/bin/factotum -2 /is4/{name}.conf -m /mnt && exec {cmd}\n").as_bytes(),
+            );
+        }
+    }
     save(
         "agent.conf",
         b"cpu server cpu is4.test 1 /is4 /tmp/current /is4/witness.pub /is4/node.digest\n",
