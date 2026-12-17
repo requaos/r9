@@ -57,20 +57,18 @@ fn a_directory_lists_its_entries_and_is_removed_once_empty() {
     assert!(!dir.exists());
 }
 
-/// `/tmp` is mounted. The server's `directory not empty` goes to the
-/// console; the generic `devmnt: server error` reaching `std` cannot be
-/// classified as `DirectoryNotEmpty`.
+/// `/tmp` is mounted. The server's `directory not empty` reaches `std` as
+/// its own words (Harvey's devmnt), so the kind is `DirectoryNotEmpty`.
 #[test]
-fn limit_through_a_mount_a_file_server_s_error_is_not_its_own_words() {
+fn through_a_mount_a_file_server_s_error_is_its_own_words() {
     let scratch = support::scratch("mounted");
     let dir = scratch.join("inner");
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("kept"), b"1").unwrap();
     let err = fs::remove_dir(&dir).unwrap_err();
     assert!(dir.exists(), "a directory that is not empty was removed");
-    assert_eq!(err.to_string(), "devmnt: server error (os error 2)", "{err}");
-    // `Uncategorized` is unstable to name: its Debug is the word.
-    assert_eq!(format!("{:?}", err.kind()), "Uncategorized", "{err}");
+    assert!(err.to_string().starts_with("directory not empty (os error "), "{err}");
+    assert_eq!(err.kind(), std::io::ErrorKind::DirectoryNotEmpty, "{err}");
 }
 
 /// A name that is not there is `NotFound`, by read, by metadata and by a
