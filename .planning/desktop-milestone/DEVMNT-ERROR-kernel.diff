@@ -1,0 +1,317 @@
+diff --git a/gates/x86_64/std-r9.expect b/gates/x86_64/std-r9.expect
+index ab7ab9df..9ec0c00f 100644
+--- a/gates/x86_64/std-r9.expect
++++ b/gates/x86_64/std-r9.expect
+@@ -291,8 +291,6 @@
+ #      was refused, `unmount: name not in union`).  And the kernel's end
+ #      of a mounted pipe goes with the mount (plan 13-01's deferred item
+ #      6): the server's read returns.
+-#      The kernel prints its `devmnt: server error` line for each refusal
+-#      the service answers, so its lines stand between the program's.
+ #      The whole-capture pass counts the 28 `ok` lines and refuses a
+ #      `FAIL`.
+ #   4l. `factotum` (plan 06-01, USER-05): `/bin/factotum -s factotum` starts
+@@ -553,9 +551,8 @@ stage segshare-prompt {% }
+ # --- 4c. std::fs, std::io and paths over Plan 9 files (plan 09-07, STD-02) --
+ # ramfs, run bare, mounts itself on /tmp and says nothing; fstest then
+ # runs its checks there and on the kernel's devices (/dev, bound from #c,
+-# and /env, bound from #e).  The kernel prints a line of its own when a
+-# file server refuses (devmnt: server error: ...), so whole lines may
+-# stand between the program's.
++# and /env, bound from #e).  A refusal ramfs answers reaches the program
++# in ramfs's own words (Harvey's devmnt: error(r->reply.ename)).
+ slow "ramfs"
+ stage fs-ramfs-prompt {% }
+ slow "/bin/fstest"
+@@ -565,8 +562,8 @@ stage fs-exists {fstest: create_new /tmp/fstest\.txt: create: file exists \(os e
+ stage fs-over-dir {fstest: create /tmp/fstest\.d: devmnt: directory opens OREAD only \(os error [0-9]+\)}
+ stage fs-listing {fstest: /tmp holds: fstest\.d/ fstest\.txt}
+ stage fs-many {fstest: /tmp/fstest\.d listed 200 files across its directory reads}
+-stage fs-not-empty {fstest: remove_dir /tmp/fstest\.full: devmnt: server error \(os error [0-9]+\)}
+-stage fs-rename {fstest: rename onto /tmp/fstest\.txt: devmnt: server error \(os error [0-9]+\)\r+\n(?:[^\n]*\n)*?fstest: ok rename\r}
++stage fs-not-empty {fstest: remove_dir /tmp/fstest\.full: directory not empty \(os error [0-9]+\)}
++stage fs-rename {fstest: rename onto /tmp/fstest\.txt: file exists \(os error [0-9]+\)\r+\n(?:[^\n]*\n)*?fstest: ok rename\r}
+ stage fs-canonical {fstest: /tmp/fstest\.d/\.\./fstest\.txt canonicalizes to /tmp/fstest\.txt}
+ stage fs-mountpoint {fstest: /tmp/\.\. canonicalizes to /tmp/\.\.}
+ stage fs-device-root {fstest: #c/pid canonicalizes to /pid}
+@@ -1057,8 +1054,7 @@ stage alloc-prompt {% }
+ # read by shape: the numbers are the kernel's (a pid, a descriptor), and a
+ # refusal's words are the kernel's own.  The fork opens the leg — its two
+ # checks run while the program has the one thread.  The kernel prints an
+-# exit line per child and per thread, and its `devmnt: server error` line
+-# for each refusal the service answers, so its lines stand between the
++# exit line per child and per thread, so its lines stand between the
+ # program's.  The union directory's listing is the donor's (plan 13-01's
+ # deferred item 1): /dev with the environment bound after it lists every
+ # member (this image has no disk, so #S — the lookup's member — has
+diff --git a/port/src/devmnt.rs b/port/src/devmnt.rs
+index 7ba571e0..00ca22bd 100644
+--- a/port/src/devmnt.rs
++++ b/port/src/devmnt.rs
+@@ -108,6 +108,105 @@ const MAXWELEM: usize = 16;
+ /// The version string (fcall.h VERSION9P).
+ pub const VERSION9P: &[u8] = b"9P2000";
+ 
++/// An Rerror whose words [`SERVER_WORDS`] lacks (or that does not decode).
++pub const ESERVER: &str = "devmnt: server error";
++
++/// The Rerror words a non-walk RPC returns verbatim: Harvey's port/error.h,
++/// lib9p's srv.c and r9's own file servers.
++pub const SERVER_WORDS: &[&str] = &[
++    // port/error.h
++    "inconsistent mount",
++    "not mounted",
++    "is a mount point",
++    "not in union",
++    "mount rpc error",
++    "device shut down",
++    "mounted directory forbids creation",
++    "file does not exist",
++    "file already exists",
++    "unknown device in # filename",
++    "not a directory",
++    "file is a directory",
++    "bad character in file name",
++    "file name syntax",
++    "permission denied",
++    "inappropriate use of fd",
++    "bad arg in system call",
++    "device or object already in use",
++    "i/o error",
++    "read or write too large",
++    "read or write too small",
++    "network port not available",
++    "i/o on hungup channel",
++    "bad process or channel control request",
++    "no free devices",
++    "process exited",
++    "no living children",
++    "i/o error in demand load",
++    "virtual memory allocation failed",
++    "fd out of range or not open",
++    "no free file descriptors",
++    "seek on a stream",
++    "exec header invalid",
++    "connection timed out",
++    "connection refused",
++    "connection in use",
++    "interrupted",
++    "kernel allocate failed",
++    "swap space full",
++    "segments overlap",
++    "i/o count too small",
++    "bad attach specifier",
++    "mount/attach disallowed",
++    "stat buffer too small",
++    "malformed stat buffer",
++    "negative i/o offset",
++    "wrong #args in control message",
++    "bad ip address syntax",
++    "seek in directory",
++    // lib9p srv.c
++    "unknown specifier in attach",
++    "bad offset",
++    "bad count",
++    "9P protocol botch",
++    "create in non-directory",
++    "duplicate fid",
++    "duplicate tag",
++    "is a directory",
++    "create prohibited",
++    "out of memory",
++    "remove prohibited",
++    "stat prohibited",
++    "file not found",
++    "write prohibited",
++    "wstat prohibited",
++    "unknown fid",
++    "bad directory in wstat",
++    "walk in non-directory",
++    // r9's servers (ramfs, paqfs, fossilsrv, plumber, acme, exportfs)
++    "file exists",
++    "file in use",
++    "not owner",
++    "file already open",
++    "file already open for I/O",
++    "exclusive use file already open",
++    "illegal name",
++    "directory not empty",
++    "bad length",
++    "write too big",
++    "bad fid",
++    "fid not open",
++    "bad fcall type",
++    "read only file system",
++    "file system read only",
++    "bad 9P2000 version",
++];
++
++/// The caller's error for an Rerror's `ename`.
++pub fn server_words(ename: &[u8]) -> &'static str {
++    SERVER_WORDS.iter().copied().find(|words| words.as_bytes() == ename).unwrap_or(ESERVER)
++}
++
+ /// Default `msize` offer when the caller passes zero.
+ pub const DEFAULT_MSIZE: u32 = 8192;
+ 
+@@ -982,17 +1081,16 @@ impl Mnt {
+ 
+     /// The reply validation (the old transact's tail, run by the
+     /// OWNER on its routed reply — every R-message is untrusted input
+-    /// whoever framed it): Rerror maps to a loud errstr with the
+-    /// server's ename on the serial log; the tag/type checks stay as
+-    /// defense in depth (routing already matched the tag).
++    /// whoever framed it): Rerror is the caller's error, in the server's
++    /// words where a `&'static str` can carry them (Harvey's mountrpc:
++    /// `error(r->reply.ename)`, nothing on the console); the tag/type
++    /// checks stay as defense in depth (routing already matched the tag).
+     fn check_reply(reply: &[u8], expect_type: u8, expect_tag: u16) -> Result<()> {
+         let rtype = reply[4];
+         let rtag = u16::from_le_bytes(reply[5..7].try_into().unwrap());
+         if rtype == RERROR {
+             let mut cur = RepCur::new(&reply[7..]);
+-            let ename = cur.string().unwrap_or_else(|_| b"<malformed Rerror>".to_vec());
+-            println!("devmnt: server error: {}", alloc::string::String::from_utf8_lossy(&ename));
+-            return Err("devmnt: server error");
++            return Err(cur.string().map_or(ESERVER, |ename| server_words(&ename)));
+         }
+         if rtag != expect_tag {
+             println!("devmnt: reply tag {rtag} is not the outstanding tag {expect_tag}");
+@@ -1006,7 +1104,7 @@ impl Mnt {
+     }
+ 
+     /// Reply validation returning `Words` — used by `walk` so a 9P server's
+-    /// own `Rerror` ename reaches `namec` as well as the serial log.
++    /// own `Rerror` ename reaches `namec` whole.
+     fn check_reply_words(
+         reply: &[u8],
+         expect_type: u8,
+@@ -1016,9 +1114,9 @@ impl Mnt {
+         let rtag = u16::from_le_bytes(reply[5..7].try_into().unwrap());
+         if rtype == RERROR {
+             let mut cur = RepCur::new(&reply[7..]);
+-            let ename = cur.string().unwrap_or_else(|_| b"<malformed Rerror>".to_vec());
+-            println!("devmnt: server error: {}", alloc::string::String::from_utf8_lossy(&ename));
+-            return Err(Words::from_bytes(&ename));
++            let words =
++                cur.string().map_or(Words::from(ESERVER), |ename| Words::from_bytes(&ename));
++            return Err(words);
+         }
+         if rtag != expect_tag {
+             println!("devmnt: reply tag {rtag} is not the outstanding tag {expect_tag}");
+diff --git a/port/tests/devmnt_test.rs b/port/tests/devmnt_test.rs
+index 6a61ab9e..1e38f910 100644
+--- a/port/tests/devmnt_test.rs
++++ b/port/tests/devmnt_test.rs
+@@ -1767,8 +1767,8 @@ fn devmnt_remove_rides_a_clone_and_close_clunks_the_walked_fid_once() {
+     assert!(fids.borrow().contains_key(&attach_fid));
+ }
+ 
+-/// A remove the server refuses is the loud error (devmnt's Rerror arm),
+-/// never a silent 0, and still leaks no fid: the server clunked the
++/// A remove the server refuses is the server's own words (devmnt's Rerror
++/// arm), never a silent 0, and still leaks no fid: the server clunked the
+ /// clone, and close_chan clunks the walked fid.
+ #[test]
+ fn devmnt_remove_refused_is_loud_and_leaks_no_fid() {
+@@ -1776,7 +1776,7 @@ fn devmnt_remove_refused_is_loud_and_leaks_no_fid() {
+     let adir = namec::namec(b"/dir/adir", &slash, &slash, &pg, NamecMode::Open)
+         .expect("the crossed directory resolves");
+     let before = fids.borrow().len();
+-    assert_eq!(namec::remove_chan(&adir), Err("devmnt: server error"));
++    assert_eq!(namec::remove_chan(&adir), Err("permission denied"));
+     assert!(removed.borrow().is_empty(), "the server accepted nothing");
+     assert_eq!(fids.borrow().len(), before, "the refused Tremove's clone is gone server-side");
+     namec::close_chan(&adir);
+@@ -1909,7 +1909,7 @@ fn devmnt_wstat_sends_twstat_on_the_chans_own_fid() {
+ }
+ 
+ /// A Twstat the server refuses (a rename onto an existing name) is the
+-/// loud Rerror, and leaks no fid.
++/// server's own words, and leaks no fid.
+ #[test]
+ fn devmnt_wstat_refused_is_loud_and_leaks_no_fid() {
+     let (slash, pg, fids, _clunked, wstats) = mounted_with_wstat_log();
+@@ -1917,7 +1917,7 @@ fn devmnt_wstat_refused_is_loud_and_leaks_no_fid() {
+         .expect("the crossed file resolves");
+     let onto = Node { name: b"adir", parent: QID_ROOT, typ: QTFILE, content: b"" };
+     let stat = pack_stat(&onto, QID_TOP);
+-    assert_eq!(namec::wstat_chan(&top, &stat), Err("devmnt: server error"));
++    assert_eq!(namec::wstat_chan(&top, &stat), Err("file already exists"));
+     assert_eq!(wstats.borrow().len(), 1, "the refusal came from the server");
+     let huge = vec![0u8; 8192];
+     assert_eq!(namec::wstat_chan(&top, &huge), Err("devmnt: wstat record exceeds msize"));
+@@ -2082,3 +2082,26 @@ fn a_real_pipe_mount_is_trusted_and_stays_unmarked() {
+     namec::close_chan(&root);
+     let _ = take_peer();
+ }
++
++/// Harvey's mountrpc: an Rerror is the caller's error in the server's words
++/// (no console line).  Words a `&'static str` cannot carry are the generic
++/// error; a walk's refusal keeps any words whole.
++#[test]
++fn an_rerror_is_the_server_s_words() {
++    assert_eq!(devmnt::server_words(b"directory not empty"), "directory not empty");
++    assert_eq!(devmnt::server_words(b"file does not exist"), "file does not exist");
++    assert_eq!(devmnt::server_words(b"directory busy"), devmnt::ESERVER);
++    assert_eq!(devmnt::server_words(b"file does not exist\0junk"), devmnt::ESERVER);
++    assert_eq!(devmnt::server_words(b""), devmnt::ESERVER);
++    let mut seen = std::collections::HashSet::new();
++    for words in devmnt::SERVER_WORDS {
++        assert!(seen.insert(*words), "{words} listed twice");
++        assert!(words.len() < port::errstr::ERRMAX, "{words} outgrows ERRMAX");
++    }
++
++    let (mnt, _fids, _clunked) = session_with_dir_knobs(true, false);
++    let root = devmnt::attach(&Arc::new(mnt), b"").expect("attach");
++    assert_eq!(devmnt::open(&root, OREAD).err(), Some(devmnt::ESERVER), "unlisted words");
++    let refused = devmnt::walk(&root, b"no-such").err().expect("the walk is refused");
++    assert_eq!(refused, "file does not exist");
++}
+diff --git a/sys/src/libstd_r9/README.md b/sys/src/libstd_r9/README.md
+index 1b5356cd..044c3fb0 100644
+--- a/sys/src/libstd_r9/README.md
++++ b/sys/src/libstd_r9/README.md
+@@ -346,9 +346,9 @@ ticks from the one running, where the donor's timer counts nanoseconds
+ from now; std promises a sleep is never short), a note pulls no process
+ out of `rendezvous(2)` (so `Child::kill` does not end a child parked on
+ a mutex, a channel or a condvar; the donor's `postnote` pulls it out),
+-and through a mount a file server's error is `devmnt: server error`
+-(the server's own words go to the console, so the kind is none the std
+-can read).  A test named `not_built_…` is what the std does not build
++and through a mount a file server's error was `devmnt: server error`
++(the server's own words went to the console; since 2026-12-17 devmnt
++returns them, as Harvey's does, and the kind is the std's to read).  A test named `not_built_…` is what the std does not build
+ (`Command` searches no `PATH`, `home_dir` is `None`), `limit_…` what the
+ kernel keeps as it has it.
+ 
+diff --git a/sys/src/libstd_r9/tests/stdsuite/fs.rs b/sys/src/libstd_r9/tests/stdsuite/fs.rs
+index 2ca3b258..54b68fe7 100644
+--- a/sys/src/libstd_r9/tests/stdsuite/fs.rs
++++ b/sys/src/libstd_r9/tests/stdsuite/fs.rs
+@@ -57,20 +57,18 @@ fn a_directory_lists_its_entries_and_is_removed_once_empty() {
+     assert!(!dir.exists());
+ }
+ 
+-/// `/tmp` is mounted. The server's `directory not empty` goes to the
+-/// console; the generic `devmnt: server error` reaching `std` cannot be
+-/// classified as `DirectoryNotEmpty`.
++/// `/tmp` is mounted. The server's `directory not empty` reaches `std` as
++/// its own words (Harvey's devmnt), so the kind is `DirectoryNotEmpty`.
+ #[test]
+-fn limit_through_a_mount_a_file_server_s_error_is_not_its_own_words() {
++fn through_a_mount_a_file_server_s_error_is_its_own_words() {
+     let scratch = support::scratch("mounted");
+     let dir = scratch.join("inner");
+     fs::create_dir(&dir).unwrap();
+     fs::write(dir.join("kept"), b"1").unwrap();
+     let err = fs::remove_dir(&dir).unwrap_err();
+     assert!(dir.exists(), "a directory that is not empty was removed");
+-    assert_eq!(err.to_string(), "devmnt: server error (os error 2)", "{err}");
+-    // `Uncategorized` is unstable to name: its Debug is the word.
+-    assert_eq!(format!("{:?}", err.kind()), "Uncategorized", "{err}");
++    assert!(err.to_string().starts_with("directory not empty (os error "), "{err}");
++    assert_eq!(err.kind(), std::io::ErrorKind::DirectoryNotEmpty, "{err}");
+ }
+ 
+ /// A name that is not there is `NotFound`, by read, by metadata and by a
