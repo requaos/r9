@@ -16,6 +16,15 @@ cargo build --release --manifest-path tools/r9term/Cargo.toml -p r9term-desktop
 
 ## Run
 
+From the repository root with Nix:
+
+```sh
+nix run .#r9term-aarch64-darwin
+nix run .#r9term-x86_64-linux
+```
+
+Without arguments the app opens the local demo, including from Finder. Use `--` before connection arguments in `nix run`.
+
 Local smoke test with no server:
 
 ```sh

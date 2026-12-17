@@ -8,7 +8,7 @@ plugins {
 }
 
 val r9termRoot = rootProject.projectDir.parentFile
-val jniLibsDir = layout.projectDirectory.dir("src/main/jniLibs")
+val buildNative = providers.gradleProperty("r9term.buildNative").orNull == "true"
 
 android {
     namespace = "io.r9.term"
@@ -21,8 +21,8 @@ android {
         applicationId = "io.r9.term"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = providers.gradleProperty("r9term.versionCode").orNull?.toInt() ?: 1
+        versionName = providers.gradleProperty("r9term.versionName").orNull ?: "0.1.0"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }
@@ -38,7 +38,12 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    sourceSets["main"].jniLibs.srcDirs("src/main/jniLibs")
+    if (buildNative) {
+        sourceSets["main"].jniLibs.setSrcDirs(emptyList<String>())
+        for (variant in listOf("debug", "release")) {
+            sourceSets[variant].jniLibs.srcDir(layout.buildDirectory.dir("native/$variant"))
+        }
+    }
 
     packaging {
         jniLibs {
@@ -57,24 +62,17 @@ android {
     }
 }
 
-val cargoNdkDebug by tasks.registering(Exec::class) {
-    group = "r9term"
-    description = "Cross-compiles libr9term_android_ffi.so for arm64-v8a and x86_64"
-    workingDir = r9termRoot
-    commandLine(
-        "cargo", "ndk",
-        "-t", "arm64-v8a",
-        "-t", "x86_64",
-        "-o", jniLibsDir.asFile.absolutePath,
-        "build",
-        "--manifest-path", File(r9termRoot, "Cargo.toml").absolutePath,
-        "-p", "r9term-android-ffi",
-    )
-}
-
-if (providers.gradleProperty("r9term.buildNative").orNull == "true") {
-    tasks.named("preBuild").configure {
-        dependsOn(cargoNdkDebug)
+for (variant in listOf("Debug", "Release")) {
+    val output = layout.buildDirectory.dir("native/${variant.lowercase()}")
+    val nativeBuild = tasks.register<Exec>("cargoNdk$variant") {
+        group = "r9term"
+        workingDir = r9termRoot
+        commandLine("cargo", "ndk", "-t", "arm64-v8a", "-t", "x86_64",
+            "-o", output.get().asFile.absolutePath, "build", "--locked", "-p", "r9term-android-ffi")
+        if (variant == "Release") args("--release")
+    }
+    if (buildNative) {
+        tasks.matching { it.name == "pre${variant}Build" }.configureEach { dependsOn(nativeBuild) }
     }
 }
 

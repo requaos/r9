@@ -10,6 +10,17 @@ r9 combines an SMP kernel, a native Rust userland and an authenticated `9P2000.a
 
 > **Harvey is retired and archived read-only (Phase 16).** Harvey provided the original 64-bit reference and bootstrap userland. Builds now use this checkout. [The bootstrap inventory](sys/bootstrap/README.md) records the six Plan 9 compiler tools, headers, runtime archives and fixtures carried from the final pin, `c697666`.
 
+## Releases
+
+Each pushed tag runs the [release workflow](.github/workflows/release.yml). It boots both release ISOs in QEMU and publishes them alongside the Android APK, Apple silicon DMG, Linux x86-64 `.tgz` and `SHA256SUMS` on [GitHub Releases](https://github.com/requaos/r9/releases). See [release builds and signing](docs/releases.md) for the machine profiles and packaging details.
+
+Run the native r9term client from this checkout on the matching host:
+
+```sh
+nix run .#r9term-aarch64-darwin
+nix run .#r9term-x86_64-linux
+```
+
 ## Quick start
 
 From the checkout root, use Nix with flakes enabled. The [flake](flake.nix) defines development shells for `aarch64-darwin`, `aarch64-linux` and `x86_64-linux`, with the pinned Rust nightly, `rust-src`, LLVM tools, QEMU and device-tree tools.

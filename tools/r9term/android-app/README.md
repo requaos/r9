@@ -32,6 +32,15 @@ nix develop ./tools/r9term -c gradle -p tools/r9term/android-app \
   :app:assembleDebug -Pr9term.buildNative=true
 ```
 
+For the release variant, run:
+
+```sh
+nix develop ./tools/r9term -c gradle -p tools/r9term/android-app \
+  :app:assembleRelease -Pr9term.buildNative=true
+```
+
+The native tasks use separate `build/native/debug` and `build/native/release` directories, ignoring manually staged JNI libraries when enabled. The release APK is unsigned until the [release signing step](../../../docs/releases.md#r9term).
+
 ## Gradle configuration check
 
 ```sh

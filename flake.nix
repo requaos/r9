@@ -554,6 +554,54 @@ EARLY
             src = ./.;
             version = self.shortRev or "wip";
           };
+          r9termCargoDeps = pkgs.rustPlatform.importCargoLock {
+            lockFile = ./tools/r9term/Cargo.lock;
+          };
+          r9termLinuxLibs = [
+            pkgs.wayland
+            pkgs.libxkbcommon
+            pkgs.libGL
+            pkgs.vulkan-loader
+            pkgs.libx11
+            pkgs.libxcursor
+            pkgs.libxi
+            pkgs.libxrandr
+          ];
+          r9term = pkgs.stdenv.mkDerivation {
+            pname = "r9term";
+            version = self.shortRev or "wip";
+            src = ./.;
+            nativeBuildInputs = [ toolchain pkgs.rustPlatform.cargoSetupHook ]
+              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+                pkgs.pkg-config
+                pkgs.patchelf
+              ];
+            buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux r9termLinuxLibs;
+            cargoRoot = "tools/r9term";
+            cargoDeps = r9termCargoDeps;
+            buildPhase = ''
+              runHook preBuild
+              cargo build --release --locked --manifest-path tools/r9term/Cargo.toml \
+                -p r9term-desktop
+              runHook postBuild
+            '';
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out/bin"
+              install -m755 tools/r9term/target/release/r9term-desktop "$out/bin/r9term-desktop"
+              ln -s r9term-desktop "$out/bin/r9term"
+              runHook postInstall
+            '';
+            postFixup = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+              patchelf --add-rpath "${pkgs.lib.makeLibraryPath r9termLinuxLibs}" \
+                "$out/bin/r9term-desktop"
+            '';
+            meta = {
+              description = "Native macOS/Linux r9term drawterm client";
+              license = pkgs.lib.licenses.mit;
+              mainProgram = "r9term";
+            };
+          };
         in
         {
           kernel-virt = pkgs.stdenv.mkDerivation {
@@ -686,6 +734,8 @@ EARLY
           # (01-14's R9_AUTHDOMAIN_GEN; the archive builder is built in).
           r9-mkpaqfs = r9Mkpaqfs;
           r9-authdomain-gen = r9AuthdomainGen;
+          r9term = r9term;
+          "r9term-${system}" = r9term;
         }
         // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
           inherit (builder) iso-builder;
@@ -731,6 +781,10 @@ EARLY
           r9AuthdomainGen = self.packages.${system}.r9-authdomain-gen;
         in
         {
+          release-iso = pkgs.mkShellNoCC {
+            packages = [ toolchain pkgs.dtc pkgs.xorriso pkgs.mtools pkgs.llvmPackages.clang-unwrapped ];
+            shellHook = objcopyHook toolchain;
+          };
           default = pkgs.mkShellNoCC {
             # grub2 + xorriso (13-01): grub-mkrescue for the x86_64 mb2
             # boot channel — permanently in the devshell so `nix develop`
@@ -902,6 +956,14 @@ EARLY
           build = { type = "app"; program = "${r9-build}/bin/r9-build"; };
           boot-virt = { type = "app"; program = "${r9-boot-virt}/bin/r9-boot-virt"; };
           default = { type = "app"; program = "${r9-build}/bin/r9-build"; };
+          r9term = {
+            type = "app";
+            program = "${self.packages.${system}.r9term}/bin/r9term";
+          };
+          "r9term-${system}" = {
+            type = "app";
+            program = "${self.packages.${system}.r9term}/bin/r9term";
+          };
         }
         # 01-21 (D-07/D-09/HARN-08): the moved aarch64 boot, smoke and
         # tier-1 gate apps, on all three systems.  Each header exports
