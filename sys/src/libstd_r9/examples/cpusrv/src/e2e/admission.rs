@@ -148,9 +148,10 @@ impl Fixture {
         let id = N.fetch_add(1, Ordering::Relaxed);
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join(format!("target/v2-{}-{id}", std::process::id()));
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
         let crl = list(FIELDS, &[], None);
-        let store = Store::create(&path, pin(), LIMITS, publication(&crl), NOW).unwrap();
+        let store =
+            Store::create(path.join("cache"), pin(), LIMITS, publication(&crl), NOW).unwrap();
         let image = Image::sign(USERS, 1, policy());
         store.publish_pair(image.pair(), NOW).unwrap();
         Self { store, path, image, crl }
@@ -181,6 +182,40 @@ fn request() -> Request<'static> {
         service: Service::from_aname("/mnt/export").unwrap(),
         claimed_user: "ada",
     }
+}
+
+#[test]
+fn live_owner_remembers_a_new_receipt_even_before_the_list_arrives() {
+    use r9_identity_store::{RECEIPT_LEN, Witness};
+    struct Feed(std::vec::IntoIter<Vec<u8>>);
+    impl Watch for Feed {
+        fn read(&mut self) -> Result<([u8; RECEIPT_LEN], u64), String> {
+            Ok((self.0.next().ok_or("no receipt")?.try_into().map_err(|_| "bad length")?, NOW))
+        }
+    }
+    let f = Fixture::new();
+    let pins = [pin()];
+    let seed = &[61; 32];
+    let key = DalekEd25519.pubkey_from_seed(seed);
+    let mut independent = Witness::create(&f.path.join("witness"), &f.store, seed).unwrap();
+    let first = f.witness();
+    let old = independent.receipt().unwrap().to_vec();
+    let next = list(CrlFields { seq: 2, ..FIELDS }, &[WIDE], None);
+    f.store.publish_crl(publication(&next), NOW).unwrap();
+    let updated = independent.acknowledge(first, &f.store, seed).unwrap().to_vec();
+    let mut bad = updated.clone();
+    bad[50] ^= 1;
+    let source = Feed(vec![old.clone()].into_iter());
+    assert!(Live::start(source, key, &pins, LIMITS, f.image.pair(), &next, 1).is_err());
+    let feed =
+        Feed(vec![old.clone(), updated.clone(), old, bad, updated.clone(), updated].into_iter());
+    let mut live = Live::start(feed, key, &pins, LIMITS, f.image.pair(), &f.crl, 1).unwrap();
+    assert!(live.tick(None).is_err());
+    assert!(live.tick(Some(&f.crl)).is_err());
+    assert!(live.tick(Some(&next)).is_err());
+    assert_eq!(live.tick(Some(&next)).unwrap(), 0);
+    assert_eq!(live.tick(None).unwrap(), 0);
+    assert!(live.tick(None).is_err());
 }
 
 fn transport() -> (crate::pump::Hangup, UnixStream, std::sync::Arc<AtomicUsize>) {
