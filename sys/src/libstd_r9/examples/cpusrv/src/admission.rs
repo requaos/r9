@@ -2,6 +2,7 @@
 
 use crate::session::{EXPORT_ANAME, export_tree};
 use crypto::identity::{CertificateRef, Domain, Gid, ParsedCredential, Principal};
+use crypto::noise_ik::v2 as noise;
 use meshsession::segmented::{Body, Rpc, user_result};
 use r9_identity_store::{Checkpoint, Current, Source};
 use zeroize::Zeroizing;
@@ -118,6 +119,47 @@ impl<S: Source> View<'_, S> {
                 f(current)
             })
             .map_err(|_| "no current witnessed publication")?
+    }
+
+    /// Use in the local Factotum server's authorization callback, before Msg2 exists.
+    pub fn authorize_noise<'a>(
+        self,
+        request: &Request<'_>,
+        proof: noise::Request<'a>,
+    ) -> Result<noise::Decision<'a>, noise::Error> {
+        if request.domain != self.witnessed.crl.signer.domain
+            || request.server_epoch != self.witnessed.crl.fields.current_epoch
+            || proof.server_epoch() != request.server_epoch
+            || proof.policy().domain != request.domain
+            || proof.policy().provider_slot != 0
+        {
+            return Err(noise::Error::Denied);
+        }
+        self.decide(|current| {
+            let peer = proof.peer();
+            let groups = current
+                .resolve_local(
+                    peer.parsed(),
+                    &peer.leaf().fields.static_x25519_pub,
+                    request.min_valid_epoch,
+                )
+                .map_err(|_| "credential no longer admitted")?;
+            if (!request.claimed_user.is_empty() && groups.user_name() != request.claimed_user)
+                || !groups.allows_named(request.domain, request.service.group())
+            {
+                return Err("service not admitted".into());
+            }
+            proof
+                .allow(
+                    groups.origin(),
+                    groups.certificates(),
+                    groups.provider_slot(),
+                    groups.policy_sequence(),
+                    groups.effective(),
+                )
+                .map_err(|_| "wrong Noise policy binding".into())
+        })
+        .map_err(|_| noise::Error::Denied)
     }
 
     /// In-process boundary: `peer` is the static public key authenticated by Noise.

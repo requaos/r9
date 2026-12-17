@@ -52,6 +52,10 @@ fn frame(ids: &[u64]) -> Vec<u8> {
 }
 
 fn credential(uid: u64) -> ParsedCredential {
+    credential_for(uid, PEER)
+}
+
+fn credential_for(uid: u64, public: [u8; 32]) -> ParsedCredential {
     let cert = |issuer, serial, valid_from, subject, public| {
         let fields = CertificateFields {
             reference: CertificateRef {
@@ -68,7 +72,7 @@ fn credential(uid: u64) -> ParsedCredential {
         let grants = set(&[0, 1, 63, CPU, IMPORT, u64::MAX]);
         BundledCertificate::sign(fields, &grants, &[issuer; 32]).unwrap()
     };
-    let leaf = cert(CA, uid, 5, Subject::User(Uid::new(uid).unwrap()), PEER);
+    let leaf = cert(CA, uid, 5, Subject::User(Uid::new(uid).unwrap()), public);
     let authority = cert(ROOT, WIDE + 1, 3, Subject::Authority(key(CA)), [8; 32]);
     ParsedCredential::new(leaf, Some(authority)).unwrap()
 }
@@ -434,6 +438,145 @@ fn segmented_factotum_and_auth_fid_release_only_the_checked_grant() {
             assert_eq!(accepted.session.import_tree(f.view(), "ada", "/mnt/export").unwrap(), "/");
         });
     }
+}
+
+#[test]
+fn noise_grant_and_cpu_admission_use_the_same_witnessed_snapshot() {
+    use super::{CLIENT, PSK, SERVER};
+    use crypto::noise_ik::{Dh25519, X25519, v2};
+    use factotum::proto::noise_ik_v2 as agent;
+    use factotum::rpc::local_noise_v2;
+    use std::sync::{Arc, Mutex, Weak};
+
+    struct Profile {
+        fixture: Arc<Fixture>,
+        pin: RootPin,
+        crl: CrlState,
+        server: Vec<u8>,
+    }
+    impl agent::Profile for Profile {
+        fn now_unix(&self) -> u64 {
+            NOW
+        }
+        fn client(&self) -> Option<v2::Client<'_>> {
+            None
+        }
+        fn server(&self) -> Option<v2::Server<'_>> {
+            Some(v2::Server {
+                local: v2::Local {
+                    secret: &SERVER,
+                    psk: &PSK,
+                    credential: &self.server,
+                    trust: v2::Trust { pin: &self.pin, crl: &self.crl, epoch_floor: 1 },
+                },
+                foreign: None,
+                policy: v2::Policy { domain: self.pin.domain, sequence: 1, provider_slot: 0 },
+            })
+        }
+        fn authorize<'a>(&self, proof: v2::Request<'a>) -> Result<v2::Decision<'a>, v2::Error> {
+            self.fixture.view().authorize_noise(&request(), proof)
+        }
+    }
+    struct Env(Arc<Mutex<Profile>>, TestEnv);
+    impl factotum::env::Env for Env {
+        fn fill_random(&mut self, bytes: &mut [u8]) {
+            self.1.fill_random(bytes);
+        }
+        fn register_caphash(&mut self, _: &[u8; 20]) -> bool {
+            unreachable!()
+        }
+        fn get_as_tickets(
+            &mut self,
+            _: &str,
+            _: &[u8; factotum::wire::TICKREQLEN],
+        ) -> Result<[u8; 2 * factotum::wire::TICKETLEN], String> {
+            unreachable!()
+        }
+    }
+    impl agent::Provider for Env {
+        type Profile = Profile;
+        fn select(
+            &self,
+            user: &str,
+            role: SegmentRole,
+            name: &str,
+        ) -> Option<Weak<Mutex<Profile>>> {
+            (user == "glenda" && matches!(role, SegmentRole::Server) && name == "import")
+                .then(|| Arc::downgrade(&self.0))
+        }
+        fn random(&mut self, bytes: &mut [u8]) -> Result<(), String> {
+            factotum::env::Env::fill_random(self, bytes);
+            Ok(())
+        }
+    }
+    let fixture = Arc::new(Fixture::new());
+    let pin = pin();
+    let restore = || CrlState::restore(VerifiedCrl::verify(&fixture.crl, &pin, NOW).unwrap());
+    let client_crl = restore();
+    let server_crl = restore();
+    let public = X25519.pubkey_from_secret(&SERVER);
+    let fields = CertificateFields {
+        reference: CertificateRef {
+            domain: pin.domain,
+            issuer_id: pin.key.issuer_id,
+            serial: Serial::new(42).unwrap(),
+        },
+        issuer_kid: pin.key.kid,
+        valid_from: 1,
+        expires: 10,
+        static_x25519_pub: public,
+        subject: Subject::Node,
+    };
+    let node = BundledCertificate::sign(fields, &set(&[]), &[ROOT; 32]).unwrap();
+    let server = ParsedCredential::new(node, None).unwrap().to_bytes().unwrap();
+    let state =
+        Arc::new(Mutex::new(Profile { fixture: fixture.clone(), pin, crl: server_crl, server }));
+    let user = credential_for(WIDE, X25519.pubkey_from_secret(&CLIENT)).to_bytes().unwrap();
+    let client = v2::Client {
+        local: v2::Local {
+            secret: &CLIENT,
+            psk: &PSK,
+            credential: &user,
+            trust: v2::Trust { pin: &pin, crl: &client_crl, epoch_floor: 1 },
+        },
+        server_pin: public,
+        policy_domain: pin.domain,
+    };
+    let mut env = Env(state.clone(), TestEnv(42));
+    let mut core = Core::new(3, &[]);
+    let mut ctx = CoreCtx {
+        ring: &mut core.ring,
+        owner: "glenda",
+        askforkeys: false,
+        sflag: false,
+        legacy: false,
+        debug: &mut core.debug,
+        seqnum: &mut core.seq,
+        log: &mut core.log,
+        last_err: &mut core.err,
+        env: &mut env,
+    };
+    let first = |x| client.start(NOW, v2::Secret::new([x; 32]), v2::Salt::new([x; 8])).unwrap();
+    let (pending, msg) = first(11);
+    let msg = Body::new(Kind::Msg1, msg).unwrap();
+    let rpc = local_noise_v2(&mut ctx, "glenda".into());
+    let (reply, mut accepted) =
+        respond(&msg, rpc, "profile=import", &request(), || Ok(fixture.view())).unwrap();
+    let outcome = pending.finish(&client, NOW, &reply).unwrap();
+    assert_eq!(*outcome.session_secret, *accepted.session_secret);
+    assert_eq!(outcome.token(), &*accepted.cap_token);
+    assert_eq!(accepted.session.identity().effective_frame, frame(EFFECTIVE));
+    let changed = list(CrlFields { seq: 2, ..FIELDS }, &[], Some((CA, WIDE)));
+    {
+        let live = state.lock().unwrap();
+        live.fixture.store.publish_crl(publication(&changed), NOW).unwrap();
+        assert!(accepted.session.recheck(live.fixture.view()).is_err());
+        assert_eq!(accepted.session.state(), State::Closed);
+    }
+    // The server profile still holds the old CRL, but the grant callback sees the new one.
+    let (_, msg) = first(12);
+    let rpc = local_noise_v2(&mut ctx, "glenda".into());
+    assert!(rpc.server("profile=import", &Body::new(Kind::Msg1, msg).unwrap()).is_err());
 }
 
 #[test]

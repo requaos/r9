@@ -455,6 +455,11 @@ pub struct VerifiedCredential<'a> {
 }
 
 impl VerifiedCredential<'_> {
+    /// Borrow the signed chain for a fresh decision under a different publication.
+    pub fn parsed(&self) -> &ParsedCredential {
+        self.credential
+    }
+
     pub fn principal(&self) -> Principal {
         self.principal
     }
