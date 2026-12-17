@@ -2,6 +2,7 @@
 
 pub mod mesh_beacon;
 pub mod noise_ik;
+pub mod noise_ik_v2;
 pub mod p9any;
 pub mod p9sk1;
 pub mod pass;

@@ -25,6 +25,11 @@ ds = { path = "../../../../../ds" }
 # already pins.
 argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 
+[dev-dependencies]
+# Exercise certified segmented RPCs with the real caller and signed group policy.
+meshsession = { path = "../meshsession" }
+r9-rbac = { path = "../../../lib/r9-rbac" }
+
 [profile.dev]
 panic = "abort"
 opt-level = 1

@@ -100,6 +100,13 @@ impl<E: Env> FactotumFs<E> {
         self
     }
 
+    pub fn with_noise_v2(self) -> Self
+    where
+        E: crate::proto::noise_ik_v2::Provider,
+    {
+        self.with_segment_start(crate::proto::noise_ik_v2::start)
+    }
+
     pub fn env(&self) -> &E {
         &self.env
     }
