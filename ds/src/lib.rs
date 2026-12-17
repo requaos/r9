@@ -20,6 +20,8 @@ pub mod setops;
 #[forbid(unsafe_code)]
 pub mod clientset;
 #[forbid(unsafe_code)]
+pub mod waitqueue;
+#[forbid(unsafe_code)]
 pub mod slab;
 #[forbid(unsafe_code)]
 pub mod lz4;

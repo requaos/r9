@@ -1,0 +1,640 @@
+diff --git a/aarch64/src/main.rs b/aarch64/src/main.rs
+index 1f103e23..f286b3ea 100644
+--- a/aarch64/src/main.rs
++++ b/aarch64/src/main.rs
+@@ -1076,6 +1076,7 @@ pub(crate) fn exec_prologue_with_bootargs(
+     port::kproc::set_hooks(port::kproc::KprocHooks {
+         current: proc::pipe_current_pid,
+         block: proc::pipe_block_current,
++        block_for: proc::block_for,
+         wake: proc::pipe_wake,
+         note_pending: proc::note_pending,
+         sleep_ms: proc::kproc_sleep_ms,
+diff --git a/aarch64/src/proc.rs b/aarch64/src/proc.rs
+index dc51a867..52f9de4c 100644
+--- a/aarch64/src/proc.rs
++++ b/aarch64/src/proc.rs
+@@ -2927,6 +2927,11 @@ fn sched_context() -> *mut swtch::Context {
+ /// or (b) lands after — its waker sees Blocked and readies + enqueues
+ /// us.  No interleave can park the proc past its wake.
+ pub fn block() {
++    block_for(0);
++}
++
++/// Zero preserves the caller's existing sleep deadline.
++pub fn block_for(ticks: u64) {
+     let mut cur = current().expect("block with no current process");
+     {
+         let node = LockNode::new();
+@@ -2937,6 +2942,9 @@ pub fn block() {
+             // caller's loop re-checks its condition.
+             return;
+         }
++        if ticks != 0 {
++            cur.sleep_until = port::smp::ticks().saturating_add(ticks);
++        }
+         cur.state = ProcState::Blocked;
+         cur.blocked_in_kernel = true;
+         // Preserve the live trap frame for any blocking path entered from a
+@@ -2962,6 +2970,11 @@ pub fn block() {
+     }
+     // Resumed inside the syscall handler; the caller re-checks its wait
+     // records and returns up the trap-return tail.
++    if ticks != 0 {
++        let node = LockNode::new();
++        let _table = PROC_TABLE.lock(&node);
++        cur.sleep_until = 0;
++    }
+ }
+
+ /// The scheduler loop (entered via swtch on the legacy interrupt stack —
+diff --git a/ds/src/lib.rs b/ds/src/lib.rs
+index 611f4585..6ede4fac 100644
+--- a/ds/src/lib.rs
++++ b/ds/src/lib.rs
+@@ -19,6 +19,8 @@ pub mod setops;
+ #[forbid(unsafe_code)]
+ pub mod clientset;
+ #[forbid(unsafe_code)]
++pub mod waitqueue;
++#[forbid(unsafe_code)]
+ pub mod slab;
+ #[forbid(unsafe_code)]
+ pub mod lz4;
+diff --git a/port/src/kproc.rs b/port/src/kproc.rs
+index 7d9806ba..c4de0f34 100644
+--- a/port/src/kproc.rs
++++ b/port/src/kproc.rs
+@@ -25,6 +25,8 @@ pub struct KprocHooks {
+     /// lost-wakeup seam (`port::smp::prepare_block()`) before publishing their
+     /// waiter registration.
+     pub block: fn(),
++    /// Like `block`, with a timeout in scheduler ticks. Never prepares again.
++    pub block_for: fn(u64),
+     /// Ready the given PIDs (marking `wake_pending` and enqueueing on the run
+     /// queue).
+     pub wake: fn(&[u64]),
+@@ -175,6 +177,7 @@ mod tests {
+         KprocHooks {
+             current: fake_current,
+             block: fake_block,
++            block_for: |_| fake_block(),
+             wake: fake_wake,
+             note_pending: fake_note_pending,
+             sleep_ms: fake_sleep_ms,
+diff --git a/port/src/qlock.rs b/port/src/qlock.rs
+index 8b82a45e..f7b4d94d 100644
+--- a/port/src/qlock.rs
++++ b/port/src/qlock.rs
+@@ -5,10 +5,9 @@
+ //! A gate (a short MCS critical section) records the holder and the
+ //! parked pids; the payload sits in its own `Lock` that only the gate
+ //! holder ever takes, so it is never contended.  A contender parks
+-//! instead of spinning with IRQs masked.  Release clears the gate and
+-//! wakes every parked pid; each re-competes (no handoff, so a stale or
+-//! exited pid can never strand the lock).  Not FIFO: a woken waiter can
+-//! lose to a newcomer.
++//! instead of spinning with IRQs masked. Release reserves the gate for
++//! the oldest ticket. Timed rechecks can revoke an unclaimed reservation,
++//! never an actual hold.
+ //!
+ //! Rules: [`QLock::with`] may block, so it must not run in interrupt
+ //! context, under any spin lock, or without a current process (boot code
+@@ -19,12 +18,50 @@
+
+ use crate::kproc::KprocHooks;
+ use crate::mcslock::{Lock, LockNode};
+-use ds::clientset::ClientSet;
++use ds::waitqueue::{Ticket, WaitQueue};
++
++const HANDOFF_MS: u64 = 250;
++const RECHECK_TICKS: u64 = 50;
++
++fn clock_ms() -> u64 {
++    crate::console::now_us().map_or_else(crate::smp::ticks, |us| us / 1000)
++}
+
+ struct Gate {
+     held: bool,
+     owner: u64,
+-    waiters: ClientSet,
++    waiters: WaitQueue,
++    offered_ms: u64,
++}
++
++enum Claim {
++    Acquired,
++    Wait { wake: Option<u64> },
++}
++
++impl Gate {
++    fn claim(&mut self, me: u64, ticket: Option<Ticket>, now: impl FnOnce() -> u64) -> Claim {
++        if self.held {
++            return Claim::Wait { wake: None };
++        }
++        if self.waiters.front().is_some() && self.waiters.front() != ticket {
++            let now = now();
++            if now.saturating_sub(self.offered_ms) < HANDOFF_MS {
++                return Claim::Wait { wake: None };
++            }
++            self.waiters.pop();
++            self.offered_ms = now;
++        }
++        if let Some(head) = self.waiters.front() {
++            if ticket != Some(head) {
++                return Claim::Wait { wake: self.waiters.front_pid() };
++            }
++            self.waiters.pop();
++        }
++        self.held = true;
++        self.owner = me;
++        Claim::Acquired
++    }
+ }
+
+ pub struct QLock<T> {
+@@ -37,8 +74,11 @@ pub struct QLock<T> {
+ pub(crate) trait Park {
+     fn current(&self) -> u64;
+     fn prepare(&self);
+-    fn block(&self);
++    fn block_for(&self, ticks: u64);
+     fn wake(&self, pids: &[u64]);
++    fn now_ms(&self) -> u64 {
++        clock_ms()
++    }
+ }
+
+ impl Park for KprocHooks {
+@@ -48,8 +88,8 @@ impl Park for KprocHooks {
+     fn prepare(&self) {
+         crate::smp::prepare_block();
+     }
+-    fn block(&self) {
+-        (self.block)()
++    fn block_for(&self, ticks: u64) {
++        (self.block_for)(ticks)
+     }
+     fn wake(&self, pids: &[u64]) {
+         (self.wake)(pids)
+@@ -59,7 +99,10 @@ impl Park for KprocHooks {
+ impl<T> QLock<T> {
+     pub const fn new(name: &'static str, data: T) -> QLock<T> {
+         QLock {
+-            gate: Lock::new(name, Gate { held: false, owner: 0, waiters: ClientSet::new() }),
++            gate: Lock::new(
++                name,
++                Gate { held: false, owner: 0, waiters: WaitQueue::EMPTY, offered_ms: 0 },
++            ),
+             data: Lock::new(name, data),
+         }
+     }
+@@ -85,11 +128,10 @@ impl<T> QLock<T> {
+         {
+             let node = LockNode::new();
+             let mut g = self.gate.try_lock(&node)?;
+-            if g.held {
++            let now = || park.map_or_else(clock_ms, Park::now_ms);
++            if let Claim::Wait { .. } = g.claim(0, None, now) {
+                 return None;
+             }
+-            g.held = true;
+-            g.owner = 0;
+         }
+         Some(self.run_and_release(park, f))
+     }
+@@ -139,9 +181,7 @@ impl<T> QLock<T> {
+             {
+                 let node = LockNode::new();
+                 let mut g = self.gate.lock(&node);
+-                if !g.held {
+-                    g.held = true;
+-                    g.owner = 0;
++                if let Claim::Acquired = g.claim(0, None, clock_ms) {
+                     return;
+                 }
+             }
+@@ -152,31 +192,21 @@ impl<T> QLock<T> {
+
+     fn acquire_park(&self, park: &impl Park) {
+         let me = park.current();
++        let mut ticket = None;
+         loop {
+             let node = LockNode::new();
+             let mut g = self.gate.lock(&node);
+-            if !g.held {
+-                g.held = true;
+-                g.owner = me;
+-                if let Ok(id) = u32::try_from(me) {
+-                    g.waiters.remove(id);
+-                }
++            let Claim::Wait { wake } = g.claim(me, ticket, || park.now_ms()) else {
+                 return;
+-            }
++            };
+             assert!(g.owner != me || me == 0, "qlock: recursive acquire");
+-            match u32::try_from(me) {
+-                Ok(id) => {
+-                    park.prepare();
+-                    g.waiters.insert(id);
+-                    drop(g);
+-                    park.block();
+-                }
+-                Err(_) => {
+-                    drop(g);
+-                    crate::smp::poll_shootdown_if_pending();
+-                    core::hint::spin_loop();
+-                }
++            park.prepare();
++            ticket = Some(g.waiters.register(me, ticket));
++            drop(g);
++            if let Some(pid) = wake {
++                park.wake(&[pid]);
+             }
++            park.block_for(RECHECK_TICKS);
+         }
+     }
+
+@@ -212,20 +242,23 @@ impl<T> QLock<T> {
+     }
+
+     fn release(&self, park: Option<&impl Park>) {
+-        let waiters = {
++        let wake = {
+             let node = LockNode::new();
+             let mut g = self.gate.lock(&node);
+             g.held = false;
+             g.owner = 0;
+-            core::mem::replace(&mut g.waiters, ClientSet::new())
++            if g.waiters.front().is_none() {
++                return;
++            }
++            g.offered_ms = park.map_or_else(clock_ms, Park::now_ms);
++            g.waiters.front_pid()
+         };
+-        if !waiters.is_empty() {
+-            let pids: alloc::vec::Vec<u64> = waiters.iter().map(u64::from).collect();
++        if let Some(pid) = wake {
+             match park {
+-                Some(p) => p.wake(&pids),
++                Some(p) => p.wake(&[pid]),
+                 None => {
+                     if let Some(h) = crate::kproc::hooks() {
+-                        h.wake(&pids);
++                        h.wake(&[pid]);
+                     }
+                 }
+             }
+@@ -239,8 +272,10 @@ mod tests {
+
+     use super::*;
+     use std::collections::HashMap;
+-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
++    use std::sync::mpsc::{Receiver, Sender, channel};
+     use std::sync::{Arc, Condvar, Mutex};
++    use std::time::Duration;
+     use std::vec::Vec;
+
+     /// Thread parking with the kernel's wake_pending shape: a wake before
+@@ -249,6 +284,7 @@ mod tests {
+     struct Threads {
+         flags: Arc<(Mutex<HashMap<u64, bool>>, Condvar)>,
+         blocks: Arc<AtomicUsize>,
++        now: Arc<AtomicU64>,
+     }
+
+     std::thread_local! {
+@@ -256,20 +292,25 @@ mod tests {
+     }
+
+     impl Park for Threads {
++        fn now_ms(&self) -> u64 {
++            self.now.load(Ordering::Relaxed)
++        }
+         fn current(&self) -> u64 {
+             PID.with(|p| p.get())
+         }
+         fn prepare(&self) {
+             self.flags.0.lock().unwrap().insert(self.current(), false);
+         }
+-        fn block(&self) {
++        fn block_for(&self, ticks: u64) {
+             self.blocks.fetch_add(1, Ordering::Relaxed);
+             let me = self.current();
+             let (m, cv) = &*self.flags;
+-            let mut g = m.lock().unwrap();
+-            while !g.get(&me).copied().unwrap_or(false) {
+-                g = cv.wait(g).unwrap();
+-            }
++            let g = m.lock().unwrap();
++            let (mut g, _) = cv
++                .wait_timeout_while(g, Duration::from_millis(ticks), |g| {
++                    !g.get(&me).copied().unwrap_or(false)
++                })
++                .unwrap();
+             g.insert(me, false);
+         }
+         fn wake(&self, pids: &[u64]) {
+@@ -282,6 +323,179 @@ mod tests {
+         }
+     }
+
++    #[derive(Debug, PartialEq)]
++    enum Event {
++        Parked(u64),
++        Wake(u64),
++        Enter(u64),
++    }
++
++    use Event::*;
++
++    struct Controlled {
++        pid: u64,
++        now: Arc<AtomicU64>,
++        events: Sender<Event>,
++        resume: Receiver<()>,
++    }
++
++    impl Park for Controlled {
++        fn current(&self) -> u64 {
++            self.pid
++        }
++        fn prepare(&self) {}
++        fn block_for(&self, ticks: u64) {
++            assert!(ticks > 0 && ticks < HANDOFF_MS);
++            self.events.send(Parked(self.pid)).unwrap();
++            self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
++        }
++        fn wake(&self, pids: &[u64]) {
++            for &pid in pids {
++                self.events.send(Wake(pid)).unwrap();
++            }
++        }
++        fn now_ms(&self) -> u64 {
++            self.now.load(Ordering::Relaxed)
++        }
++    }
++
++    impl Controlled {
++        fn owner() -> (Self, impl Fn(Event)) {
++            let (events, rx) = channel();
++            let owner = Self { pid: 1, now: Arc::default(), events, resume: channel().1 };
++            (owner, move |event| {
++                assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), event)
++            })
++        }
++
++        fn waiter(
++            &self,
++            q: &'static QLock<()>,
++            pid: u64,
++        ) -> (Sender<()>, std::thread::JoinHandle<()>) {
++            let (tx, resume) = channel();
++            let p = Self { pid, now: self.now.clone(), events: self.events.clone(), resume };
++            let join = std::thread::spawn(move || {
++                q.acquire_park(&p);
++                p.events.send(Enter(pid)).unwrap();
++                q.release(Some(&p));
++            });
++            (tx, join)
++        }
++    }
++
++    #[test]
++    fn fifo_survives_a_note_and_the_releaser_joins_last() {
++        static Q: QLock<()> = QLock::new("fifo", ());
++        let (owner, expect) = Controlled::owner();
++        Q.acquire_park(&owner);
++        let (a, ja) = owner.waiter(&Q, u64::MAX);
++        expect(Parked(u64::MAX));
++        let (b, jb) = owner.waiter(&Q, 3);
++        expect(Parked(3));
++        let (c, jc) = owner.waiter(&Q, 7);
++        expect(Parked(7));
++        a.send(()).unwrap(); // note before release
++        expect(Parked(u64::MAX));
++        Q.release(Some(&owner));
++        expect(Wake(u64::MAX));
++        assert_eq!(Q.try_with_in(Some(&owner), |_| ()), None);
++        let (d, jd) = owner.waiter(&Q, 1);
++        expect(Parked(1));
++        for (pid, tx, join, next) in
++            [(u64::MAX, a, ja, Some(3)), (3, b, jb, Some(7)), (7, c, jc, Some(1)), (1, d, jd, None)]
++        {
++            tx.send(()).unwrap();
++            expect(Enter(pid));
++            if let Some(next) = next {
++                expect(Wake(next));
++            }
++            join.join().unwrap();
++        }
++        assert_eq!(Q.try_with_in(Some(&owner), |_| ()), Some(()));
++    }
++
++    #[test]
++    fn timed_rechecks_alone_skip_dead_and_frozen_heads_and_thaw_rejoins_last() {
++        static Q: QLock<()> = QLock::new("timeout", ());
++        let (owner, expect) = Controlled::owner();
++        Q.acquire_park(&owner);
++        Q.gate.lock(&LockNode::new()).waiters.register(2, None);
++        let (a, ja) = owner.waiter(&Q, 3);
++        expect(Parked(3));
++        let (b, jb) = owner.waiter(&Q, 4);
++        expect(Parked(4));
++        let (c, jc) = owner.waiter(&Q, 5);
++        expect(Parked(5));
++        owner.now.store(10 * HANDOFF_MS, Ordering::Relaxed);
++        Q.release(Some(&owner));
++        expect(Wake(2));
++        for head in [3, 4] {
++            owner.now.fetch_add(HANDOFF_MS - 1, Ordering::Relaxed);
++            c.send(()).unwrap();
++            expect(Parked(5));
++            owner.now.fetch_add(1, Ordering::Relaxed);
++            c.send(()).unwrap();
++            expect(Wake(head));
++            expect(Parked(5));
++        }
++        a.send(()).unwrap();
++        expect(Parked(3));
++        b.send(()).unwrap();
++        expect(Enter(4));
++        expect(Wake(5));
++        c.send(()).unwrap();
++        expect(Enter(5));
++        expect(Wake(3));
++        a.send(()).unwrap();
++        expect(Enter(3));
++        for join in [ja, jb, jc] {
++            join.join().unwrap();
++        }
++        assert_eq!(Q.try_with_in(Some(&owner), |_| ()), Some(()));
++    }
++
++    #[test]
++    fn sole_live_sleeper_recovers_without_another_wake_or_arrival() {
++        static Q: QLock<()> = QLock::new("orphan", ());
++        let park = Threads::default();
++        PID.with(|p| p.set(1));
++        Q.acquire_park(&park);
++        Q.gate.lock(&LockNode::new()).waiters.register(2, None);
++        let (tx, rx) = channel();
++        let p = park.clone();
++        let waiter = std::thread::spawn(move || {
++            PID.with(|id| id.set(3));
++            Q.with_park(&p, |_| ());
++            tx.send(()).unwrap();
++        });
++        let start = std::time::Instant::now();
++        while park.blocks.load(Ordering::Relaxed) == 0 {
++            assert!(start.elapsed() < Duration::from_secs(5));
++            std::thread::yield_now();
++        }
++        Q.release(Some(&park));
++        park.now.store(HANDOFF_MS, Ordering::Relaxed);
++        rx.recv_timeout(Duration::from_secs(5)).unwrap();
++        waiter.join().unwrap();
++    }
++
++    #[test]
++    fn try_only_traffic_recovers_an_abandoned_reservation_without_queueing() {
++        let q = QLock::new("abandoned", ());
++        let (owner, expect) = Controlled::owner();
++        q.acquire_park(&owner);
++        q.gate.lock(&LockNode::new()).waiters.register(2, None);
++        q.release(Some(&owner));
++        expect(Wake(2));
++        for now in [1, HANDOFF_MS - 1] {
++            owner.now.store(now, Ordering::Relaxed);
++            assert_eq!(q.try_with_in(Some(&owner), |_| ()), None);
++        }
++        owner.now.store(HANDOFF_MS, Ordering::Relaxed);
++        assert_eq!(q.try_with_in(Some(&owner), |_| ()), Some(()));
++    }
++
+     #[test]
+     fn contenders_park_and_every_increment_lands() {
+         static Q: QLock<u64> = QLock::new("qtest", 0);
+diff --git a/x86_64/src/main.rs b/x86_64/src/main.rs
+index fb91ade6..209b1bf6 100644
+--- a/x86_64/src/main.rs
++++ b/x86_64/src/main.rs
+@@ -925,6 +925,7 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
+     port::kproc::set_hooks(port::kproc::KprocHooks {
+         current: proc::pipe_current_pid,
+         block: proc::pipe_block_current,
++        block_for: proc::block_for,
+         wake: proc::pipe_wake,
+         note_pending: proc::note_pending,
+         sleep_ms: proc::kproc_sleep_ms,
+diff --git a/x86_64/src/proc.rs b/x86_64/src/proc.rs
+index edb76084..ad1a823b 100644
+--- a/x86_64/src/proc.rs
++++ b/x86_64/src/proc.rs
+@@ -3915,6 +3915,11 @@ fn sched_context() -> *mut swtch::Context {
+ /// or (b) lands after — its waker sees Blocked and readies + enqueues
+ /// us.  No interleave can park the proc past its wake.
+ pub fn sched() {
++    block_for(0);
++}
++
++/// Zero preserves the caller's existing sleep deadline.
++pub fn block_for(ticks: u64) {
+     let mut cur = current().expect("sched with no current process");
+     {
+         let node = LockNode::new();
+@@ -3925,6 +3930,9 @@ pub fn sched() {
+             // caller's loop re-checks its condition.
+             return;
+         }
++        if ticks != 0 {
++            cur.sleep_until = port::smp::ticks().saturating_add(ticks);
++        }
+         cur.state = ProcState::Blocked;
+         cur.blocked_in_kernel = true;
+         // Preserve the live trap frame for any blocking path entered from a
+@@ -3953,6 +3961,11 @@ pub fn sched() {
+     }
+     // Resumed inside the syscall handler; the caller re-checks its
+     // wait records and returns up the return tail.
++    if ticks != 0 {
++        let node = LockNode::new();
++        let _table = PROC_TABLE.lock(&node);
++        cur.sleep_until = 0;
++    }
+ }
+
+ /// The scheduler loop (entered via swtch on this CPU's Mach scheduler
+diff --git a/ds/src/waitqueue.rs b/ds/src/waitqueue.rs
+new file mode 100644
+index 00000000..05bb54f7
+--- /dev/null
++++ b/ds/src/waitqueue.rs
+@@ -0,0 +1,66 @@
++//! FIFO tickets with a bounded cache of wake targets. Callers must retry on a timer.
++
++const SLOTS: usize = 64;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Ticket(u64);
++
++pub struct WaitQueue {
++    head: u64,
++    next: u64,
++    pids: [Option<u64>; SLOTS],
++}
++
++impl WaitQueue {
++    pub const EMPTY: Self = Self { head: 0, next: 0, pids: [None; SLOTS] };
++
++    pub fn front(&self) -> Option<Ticket> {
++        (self.head != self.next).then_some(Ticket(self.head))
++    }
++
++    pub fn front_pid(&self) -> Option<u64> {
++        self.pids[self.head as usize % SLOTS]
++    }
++
++    /// Re-arm a live ticket in place. A skipped ticket rejoins at the tail.
++    pub fn register(&mut self, pid: u64, previous: Option<Ticket>) -> Ticket {
++        let live =
++            previous.filter(|t| t.0.wrapping_sub(self.head) < self.next.wrapping_sub(self.head));
++        let ticket = live.unwrap_or_else(|| {
++            let ticket = Ticket(self.next);
++            self.next = self.next.wrapping_add(1);
++            ticket
++        });
++        if ticket.0.wrapping_sub(self.head) < SLOTS as u64 {
++            self.pids[ticket.0 as usize % SLOTS] = Some(pid);
++        }
++        ticket
++    }
++
++    pub fn pop(&mut self) {
++        assert!(self.head != self.next);
++        self.pids[self.head as usize % SLOTS] = None;
++        self.head = self.head.wrapping_add(1);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn overflow_does_not_alias_the_head_or_lose_fifo_order_across_wrap() {
++        let mut q = WaitQueue { head: u64::MAX - 1, next: u64::MAX - 1, ..WaitQueue::EMPTY };
++        let tickets: Vec<_> = (0..=SLOTS as u64 + 1).map(|pid| q.register(pid, None)).collect();
++        assert_eq!(q.front_pid(), Some(0));
++        q.pop();
++        assert_eq!(q.register(64, Some(tickets[SLOTS])), tickets[SLOTS]);
++        for (pid, ticket) in tickets.iter().enumerate().skip(1) {
++            assert_eq!(q.front(), Some(*ticket));
++            assert_eq!(q.front_pid(), (pid <= SLOTS).then_some(pid as u64));
++            q.pop();
++        }
++        assert_eq!(q.front(), None);
++        assert_eq!(q.front_pid(), None);
++    }
++}

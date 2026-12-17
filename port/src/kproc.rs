@@ -25,6 +25,8 @@ pub struct KprocHooks {
     /// lost-wakeup seam (`port::smp::prepare_block()`) before publishing their
     /// waiter registration.
     pub block: fn(),
+    /// Like `block`, with a timeout in scheduler ticks. Never prepares again.
+    pub block_for: fn(u64),
     /// Ready the given PIDs (marking `wake_pending` and enqueueing on the run
     /// queue).
     pub wake: fn(&[u64]),
@@ -175,6 +177,7 @@ mod tests {
         KprocHooks {
             current: fake_current,
             block: fake_block,
+            block_for: |_| fake_block(),
             wake: fake_wake,
             note_pending: fake_note_pending,
             sleep_ms: fake_sleep_ms,

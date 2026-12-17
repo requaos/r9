@@ -1076,6 +1076,7 @@ pub(crate) fn exec_prologue_with_bootargs(
     port::kproc::set_hooks(port::kproc::KprocHooks {
         current: proc::pipe_current_pid,
         block: proc::pipe_block_current,
+        block_for: proc::block_for,
         wake: proc::pipe_wake,
         note_pending: proc::note_pending,
         sleep_ms: proc::kproc_sleep_ms,

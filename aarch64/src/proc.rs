@@ -2927,6 +2927,11 @@ fn sched_context() -> *mut swtch::Context {
 /// or (b) lands after — its waker sees Blocked and readies + enqueues
 /// us.  No interleave can park the proc past its wake.
 pub fn block() {
+    block_for(0);
+}
+
+/// Zero preserves the caller's existing sleep deadline.
+pub fn block_for(ticks: u64) {
     let mut cur = current().expect("block with no current process");
     {
         let node = LockNode::new();
@@ -2936,6 +2941,9 @@ pub fn block() {
             // registration and here — return without sleeping; the
             // caller's loop re-checks its condition.
             return;
+        }
+        if ticks != 0 {
+            cur.sleep_until = port::smp::ticks().saturating_add(ticks);
         }
         cur.state = ProcState::Blocked;
         cur.blocked_in_kernel = true;
@@ -2962,6 +2970,11 @@ pub fn block() {
     }
     // Resumed inside the syscall handler; the caller re-checks its wait
     // records and returns up the trap-return tail.
+    if ticks != 0 {
+        let node = LockNode::new();
+        let _table = PROC_TABLE.lock(&node);
+        cur.sleep_until = 0;
+    }
 }
 
 /// The scheduler loop (entered via swtch on the legacy interrupt stack —
