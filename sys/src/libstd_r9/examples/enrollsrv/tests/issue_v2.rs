@@ -61,14 +61,18 @@ fn signed_list(
     let entries = revoked.map(|r| (r.issuer_id, set(&[r.serial.get()])));
     let refs: Vec<_> = entries.iter().map(|(id, ids)| (*id, ids)).collect();
     let bytes = fields.sign(&pin, &set(uids), &refs, &ROOT).unwrap();
+    pinned_list(pin, &bytes, published)
+}
+
+fn pinned_list(pin: RootPin, bytes: &[u8], published: u64) -> Snapshot {
     let record = format!(
         "{DOMAIN} {} {} {} 9 {published} {}",
         pin.key.issuer_id,
         pin.key.kid,
         domctl::hex_encode(&pin.key.ed25519_pub),
-        domctl::hex_encode(&blake3_hash(&bytes))
+        domctl::hex_encode(&blake3_hash(bytes))
     );
-    Snapshot::read(record.as_bytes(), bytes.as_slice()).unwrap()
+    Snapshot::read(record.as_bytes(), bytes).unwrap()
 }
 
 struct Scratch(PathBuf);
@@ -615,7 +619,7 @@ mod durable {
         assert_eq!(owner.expired(now()).unwrap(), [b]);
         let revoked = snapshot(2, Some(a), &[], published);
         assert!(matches!(owner.reconcile(&revoked), Err(Error::Snapshot)));
-        publication
+        let predecessor = publication
             .publish_crl(Publication { crl: &list(2, Some(a)), published_unix: published }, now())
             .unwrap();
         assert!(matches!(owner.active(&state, a), Err(Error::Snapshot)));
@@ -629,10 +633,12 @@ mod durable {
             issue(&mut owner, 61, &revoked),
             Err(Error::Issuance(IssueError::BadClaim))
         ));
-        publication
-            .publish_crl(Publication { crl: &list(3, Some(b)), published_unix: published }, now())
-            .unwrap();
-        let current = snapshot(3, Some(b), &[], published);
+        let outbox = owner.expired(now()).unwrap();
+        let (floor, bytes) =
+            publication.revoke_certificates(predecessor, &outbox, &ROOT, now()).unwrap();
+        assert_eq!(floor.fields.seq, 3);
+        assert_eq!(owner.expired(now()).unwrap(), [b]);
+        let current = pinned_list(pin(), &bytes, floor.published_unix);
         owner.reconcile(&current).unwrap();
         drop(owner);
         let mut owner = reopen().unwrap();

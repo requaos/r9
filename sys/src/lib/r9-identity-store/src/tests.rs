@@ -80,6 +80,54 @@ fn publication(crl: &[u8], published_unix: u64) -> Publication<'_> {
     Publication { crl, published_unix }
 }
 
+#[test]
+fn expiry_publication_preserves_unrelated_revocations_and_retries_across_restart() {
+    let root = pin(ROOT);
+    let dir = Temp::new();
+    let bytes = crl(ROOT, FIELDS, &[WIDE]);
+    let store = Store::create(dir.path(), root, LIMITS, publication(&bytes, NOW), NOW).unwrap();
+    let before = store.checkpoint().unwrap();
+    let expired = CertificateRef {
+        domain: root.domain,
+        issuer_id: IssuerId::new([2; 16]).unwrap(),
+        serial: Serial::new(IMPORT).unwrap(),
+    };
+    let wrong = CertificateRef { domain: Domain::from_name("other.test"), ..expired };
+    let seed = &[ROOT; 32];
+    assert!(store.revoke_certificates(before.crl, &[expired, wrong], seed, NOW).is_err());
+    assert!(store.revoke_certificates(before.crl, &[expired], &[NEXT; 32], NOW).is_err());
+    assert_eq!(store.checkpoint().unwrap(), before);
+    let (floor, signed) =
+        store.revoke_certificates(before.crl, &[expired, expired], seed, NOW + 1).unwrap();
+    assert_eq!(floor.fields, CrlFields { seq: FIELDS.seq + 1, ..FIELDS });
+    assert!(matches!(
+        store.revoke_certificates(before.crl, &[expired], seed, NOW + 2),
+        Err(Error::Unwitnessed)
+    ));
+    drop(store);
+    let store = dir.reopen(Checkpoint { crl: floor, ..before }).unwrap();
+    assert_eq!(
+        store.revoke_certificates(floor, &[expired], seed, NOW + 3).unwrap(),
+        (floor, signed)
+    );
+    store
+        .with_crl(NOW + 3, |list, _| {
+            let other = CertificateRef { issuer_id: root.key.issuer_id, ..expired };
+            assert!(list.is_user_revoked(root.domain, Uid::new(WIDE).unwrap()));
+            assert!(list.is_certificate_revoked(CertificateRef {
+                serial: Serial::new(WIDE).unwrap(),
+                ..other
+            }));
+            assert!(list.is_certificate_revoked(expired));
+            assert!(!list.is_certificate_revoked(other));
+            assert!(!list.is_certificate_revoked(CertificateRef {
+                serial: Serial::new(1).unwrap(),
+                ..expired
+            }));
+        })
+        .unwrap();
+}
+
 fn policy(sequence: u64) -> Policy {
     let domain = pin(ROOT).domain;
     let uid = Uid::new(WIDE).unwrap();

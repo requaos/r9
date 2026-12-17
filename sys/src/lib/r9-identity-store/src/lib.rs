@@ -241,6 +241,38 @@ impl Store {
     /// Refresh from the authoritative source, even with no pair or an expired old list.
     pub fn publish_crl(&self, input: Publication<'_>, now_unix: u64) -> Result<CrlFloor> {
         let _writer = self.refresh.lock().map_err(|_| Error::Fenced)?;
+        self.install_crl(input, now_unix)
+    }
+
+    /// Authority only. Consume authorized expiry requests against the exact
+    /// witnessed list. Duplicate delivery returns the original bytes and timestamp.
+    pub fn revoke_certificates(
+        &self,
+        expected: CrlFloor,
+        references: &[crypto::identity::CertificateRef],
+        seed: &[u8; 32],
+        now_unix: u64,
+    ) -> Result<(CrlFloor, Vec<u8>)> {
+        let _writer = self.refresh.lock().map_err(|_| Error::Fenced)?;
+        if expected.signer != self.active || self.with_crl(now_unix, |_, floor| floor)? != expected
+        {
+            return Err(Error::Unwitnessed);
+        }
+        let old = self.directory.recover(CRL, self.limits)?;
+        let input = Publication { crl: &old.bytes, published_unix: old.published_unix };
+        let (list, floor) = input.verify(self.active)?;
+        if floor != expected {
+            return Err(Error::Unwitnessed);
+        }
+        let Some(bytes) = list.revoke_certificates(references, seed)? else {
+            return Ok((floor, old.bytes));
+        };
+        let next =
+            self.install_crl(Publication { crl: &bytes, published_unix: now_unix }, now_unix)?;
+        Ok((next, bytes))
+    }
+
+    fn install_crl(&self, input: Publication<'_>, now_unix: u64) -> Result<CrlFloor> {
         self.directory.check()?;
         let (verified, floor) = input.verify(self.active)?;
         let mut old = self.crl.write().map_err(|_| Error::Fenced)?;

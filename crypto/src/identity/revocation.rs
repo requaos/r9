@@ -10,6 +10,7 @@ const LABEL: &[u8] = b"r9 mesh crl v2\0";
 const TBS_LEN: usize = 112;
 pub const CRL_HEADER_LEN: usize = 176;
 pub const MAX_CRL_ISSUERS: usize = 4096;
+pub const MAX_REVOCATIONS_PER_UPDATE: usize = 4096;
 pub const CRL_LIMITS: Limits = Limits {
     bytes: 16 * 1024 * 1024,
     buckets: 262_144,
@@ -240,6 +241,43 @@ impl VerifiedCrl {
 
     pub fn fields(&self) -> CrlFields {
         self.fields
+    }
+
+    /// Authority-side addition to an authenticated complete list. The publisher
+    /// must serialize against its witnessed predecessor before releasing the result.
+    pub fn revoke_certificates(
+        mut self,
+        references: &[CertificateRef],
+        seed: &[u8; 32],
+    ) -> Result<Option<Vec<u8>>, Error> {
+        if references.len() > MAX_REVOCATIONS_PER_UPDATE {
+            return Err(Error::Limit);
+        }
+        let mut changed = false;
+        for reference in references {
+            if reference.domain != self.root.domain {
+                return Err(Error::DomainMismatch);
+            }
+            let id = reference.issuer_id;
+            let i = match self.issuers.binary_search_by_key(&id, |entry| entry.0) {
+                Ok(i) => i,
+                Err(i) => {
+                    if self.issuers.len() == MAX_CRL_ISSUERS {
+                        return Err(Error::Limit);
+                    }
+                    self.issuers.try_reserve(1).map_err(|_| Error::Allocation)?;
+                    self.issuers.insert(i, (id, IdSet64::new()));
+                    i
+                }
+            };
+            changed |= self.issuers[i].1.insert(reference.serial.get());
+        }
+        if !changed {
+            return Ok(None);
+        }
+        self.fields.seq = self.fields.seq.checked_add(1).ok_or(Error::Limit)?;
+        let sets: Vec<_> = self.issuers.iter().map(|(id, set)| (*id, set)).collect();
+        self.fields.sign(&self.root, &self.uids, &sets, seed).map(Some)
     }
 
     fn check_age(&self, newest_epoch: u16, now_unix: u64) -> Result<(), Error> {

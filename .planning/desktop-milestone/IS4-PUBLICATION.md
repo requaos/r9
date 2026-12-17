@@ -7,6 +7,14 @@ and the [complete domain CRL](IDENTITY-WIRE.md#4-revocation). A new revocation
 does not need a policy rebuild. The store has no signing keys or sequence
 allocator. The opt-in [durable enrollment owner](IS4-ISSUANCE.md) compares each independently pinned CRL with the current publication. Default daemon selection remains pending.
 
+## Enrollment expiry publication
+
+The domain authority can submit up to `MAX_REVOCATIONS_PER_UPDATE` (4,096) authorized references from the durable expiry outbox to `Store::revoke_certificates(expected_crl_floor, references, seed, now_unix)`. Keep signing on the authority. Authenticate the source and authorize each requested revocation before submission. Use a fresh, independently witnessed predecessor, not a floor copied from an incoming request.
+
+The operation serializes with full-list refresh, checks the in-memory and on-disk predecessor, preserves all UID and issuer sets, and adds each serial under its own issuer. New entries advance the sequence once without raising the epoch floor. An already-applied batch returns the existing signed bytes and original timestamp. A stale predecessor, different domain, exhausted sequence, signing failure or exceeded budget cannot publish a replacement. Rotation requires the normal complete-list publication under the active signer first.
+
+Persist the returned floor independently before distributing the bytes and source timestamp. If publication or acknowledgement is interrupted, recover and reconcile the authoritative checkpoint, then resubmit outstanding requests. The gateway retains each entry until `Owner::reconcile` sees its exact reference on the current signed list. The integration test exercises this handoff with real disk stores; authenticated cross-machine delivery and independent witness provisioning remain deployment work.
+
 ## Owner and consumer protocol
 
 1. Authenticate the domain's `RootPin` and provisioning data independently.
