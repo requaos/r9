@@ -21,6 +21,11 @@ fi
 cargo build --locked --release --manifest-path tools/r9-mkpaqfs/Cargo.toml
 cargo xtask std --arch aarch64 --program is4live
 cp -R "$R9_BOOTFS_STAGE" "$out/stage"
+if [ "${R9_IS4_TCP:-0}" = 1 ]; then
+    cargo xtask std --arch aarch64 --program factotum
+    cp target/std/aarch64/factotum.elf "$out/stage/arm64/bin/factotum"
+    chmod 755 "$out/stage/arm64/bin/factotum"
+fi
 cp target/std/aarch64/is4live.elf "$out/stage/arm64/bin/is4live"
 chmod 755 "$out/stage/arm64/bin/is4live"
 cargo run --locked --manifest-path sys/src/libstd_r9/examples/is4live/Cargo.toml -- \

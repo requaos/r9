@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 cpusrv = { path = "../cpusrv" }
+meshsession = { path = "../meshsession" }
 crypto = { path = "../../../../../crypto" }
 r9-identity-store = { path = "../../../lib/r9-identity-store", default-features = false }
 

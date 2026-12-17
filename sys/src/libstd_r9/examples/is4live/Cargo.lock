@@ -307,6 +307,7 @@ version = "0.1.0"
 dependencies = [
  "cpusrv",
  "crypto",
+ "meshsession",
  "r9-identity-store",
  "r9-rbac",
 ]

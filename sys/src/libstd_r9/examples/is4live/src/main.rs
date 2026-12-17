@@ -113,6 +113,72 @@ fn worker() {
     assert_eq!(input.read(&mut [0]).unwrap(), 0);
 }
 
+#[cfg(target_os = "r9")]
+fn launch() {
+    // Command creates a new name group; mount the agent and exec the listener in that group.
+    fs::write("/tmp/current", fs::read("/is4/old.ack").unwrap()).unwrap();
+    let mut child = Command::new("/bin/rc")
+        .args(["-c", "/arm64/bin/factotum -2 /is4/agent.conf -m /mnt && exec /arm64/bin/is4live tcp /is4 /tmp/current"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(&SERVER).unwrap();
+        pipe.write_all(&PSK).unwrap();
+    }
+    assert!(child.wait().unwrap().success());
+}
+
+#[cfg(target_os = "r9")]
+fn tcp_gate(endpoint: &Endpoint, channel: &Path, root: &Path, witness_key: [u8; 32]) {
+    use cpusrv::admission::listener::Profile;
+    use meshsession::segmented::{Body, Exchange, Kind, file_rpc};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+    let agent = fs::OpenOptions::new().read(true).write(true).open("/mnt/factotum/rpc").unwrap();
+    let profile = Profile {
+        publication: root.to_owned(),
+        receipt: channel.to_owned(),
+        witness_key,
+        node_digest: crypto::mac::blake3_hash(&endpoint.server),
+        domain: endpoint.pin.domain,
+        user: "ada".into(),
+        uid: Uid::new(WIDE).unwrap(),
+        name: "cpu".into(),
+        service: Service::Cpu,
+        export_root: None,
+        epoch_floor: 1,
+    };
+    let listener = TcpListener::bind("127.0.0.1:17010").unwrap();
+    let task = std::thread::spawn(move || {
+        let (mut call, _) = listener.accept().unwrap();
+        let rpc = file_rpc(agent, 4096).unwrap();
+        let _connection = profile.accept(&mut call, rpc).unwrap();
+    });
+    let client = v2::Client {
+        local: v2::Local {
+            secret: &CLIENT,
+            psk: &PSK,
+            credential: &endpoint.client,
+            trust: v2::Trust { pin: &endpoint.pin, crl: &endpoint.list, epoch_floor: 1 },
+        },
+        server_pin: X25519.pubkey_from_secret(&SERVER),
+        policy_domain: endpoint.pin.domain,
+    };
+    let (pending, msg) =
+        client.start(now(), v2::Secret::new(random()), v2::Salt::new(random())).unwrap();
+    let call = TcpStream::connect("127.0.0.1:17010").unwrap();
+    let cancel = AtomicBool::new(false);
+    let exchange = Exchange::new(call, Instant::now() + Duration::from_secs(30), &cancel);
+    let (response, _) =
+        exchange.raw_client("/mnt/cpu", "ada", &Body::new(Kind::Msg1, msg).unwrap()).unwrap();
+    pending.finish(&client, now(), &response).unwrap();
+    task.join().unwrap();
+    println!("is4live: mounted Factotum + certified TCP admission ok");
+}
+
 fn run(root: &Path, channel: &Path, phase: &str) {
     let load = |name: &str| fs::read(root.join(name)).unwrap();
     let key = load("witness.pub").try_into().unwrap();
@@ -139,6 +205,11 @@ fn run(root: &Path, channel: &Path, phase: &str) {
     };
     let start =
         |crl: &[u8]| Live::start(FileWatch(channel.into()), key, &pins, LIMITS, pair, crl, 4);
+    #[cfg(target_os = "r9")]
+    if phase == "tcp" {
+        tcp_gate(&endpoint, channel, root, key);
+        return;
+    }
     let restart = phase != "live";
     println!("is4live: pid={} restart={restart}", std::process::id());
     if restart {
@@ -231,12 +302,14 @@ fn run(root: &Path, channel: &Path, phase: &str) {
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        #[cfg(target_os = "r9")]
+        Some("launch") => launch(),
         Some("worker") => worker(),
         #[cfg(not(target_os = "r9"))]
         Some("provision") => {
             provision::create(Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]))
         }
-        Some(phase @ ("live" | "restart" | "cold")) => {
+        Some(phase @ ("live" | "restart" | "cold" | "tcp")) => {
             run(Path::new(&args[1]), Path::new(&args[2]), phase)
         }
         _ => panic!("is4live: expected phase and publication paths"),

@@ -38,7 +38,13 @@ pub fn create(output: &Path, cache: &Path, witness: &Path) {
     };
     let user = cert(WIDE, Subject::User(uid), CLIENT, &groups);
     save("user.cred", &user.to_bytes().unwrap());
-    save("node.cred", &cert(1, Subject::Node, SERVER, &IdSet64::new()).to_bytes().unwrap());
+    let node = cert(1, Subject::Node, SERVER, &IdSet64::new()).to_bytes().unwrap();
+    save("node.cred", &node);
+    save("node.digest", &crypto::mac::blake3_hash(&node));
+    save(
+        "agent.conf",
+        b"cpu server cpu is4.test 1 /is4 /tmp/current /is4/witness.pub /is4/node.digest\n",
+    );
     let users = format!("{WIDE}:ada::\ng64:cpu_access::\ng{IMPORT}:import::\n");
     let signature = directory::sign(&pin, 1, users.as_bytes(), &signing).unwrap();
     let labels =
@@ -74,6 +80,7 @@ pub fn create(output: &Path, cache: &Path, witness: &Path) {
     let mut independent = Witness::create(witness, &store, &signer).unwrap();
     let before = verify_receipt(independent.receipt().unwrap(), &public).unwrap();
     save("old.crl", &old);
+    save("current.crl", &old);
     save("old.ack", independent.receipt().unwrap());
     let (_, next) = store
         .revoke_certificates(before.crl, &[user.leaf().fields.reference], &signing, t)

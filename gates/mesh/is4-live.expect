@@ -31,11 +31,24 @@ proc update {} {
         send -- "$hex\r"
     }
 }
-expect_before -re {panic|Unhandled interrupt|unhandled IRQ|unresolvable fault} { finish 1 }
+expect_before -re {panic|Unhandled interrupt|unhandled IRQ|unresolvable fault} {
+    expect_before
+    expect -timeout 1 -re {\n% }
+    finish 1
+}
 stage ready {\n% }
 send "/arm64/bin/ramfs\r"
 stage ramfs {\n% }
 if {$env(R9_BOOT) == 1} {
+    if {[info exists env(R9_IS4_TCP)] && $env(R9_IS4_TCP) == 1} {
+        foreach line {{bind -a '#I0' /net} {cat '#I0/ipifc/clone'} {echo bind loopback > '#I0/ipifc/0/ctl'} {echo add 127.0.0.1 255.0.0.0 > '#I0/ipifc/0/ctl'}} {
+            send "$line\r"
+            stage net {\n% }
+        }
+        send "/arm64/bin/is4live launch\r"
+        stage tcp {is4live: mounted Factotum \+ certified TCP admission ok}
+        stage tcp-prompt {\n% }
+    }
     send "/arm64/bin/is4live live /is4 /tmp/current\r"
     regexp {pid=([0-9]+)} [stage active {is4live: pid=[0-9]+ restart=false}] -> first
     regexp {pid=([0-9]+)} [stage cpu {is4live: Cpu worker pid=[0-9]+\r}] -> cpu
