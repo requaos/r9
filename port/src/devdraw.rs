@@ -3679,7 +3679,7 @@ static DRAW: QLock<Option<DrawDevice>> = QLock::new("devdraw", None);
 static CONS_DEFERRED: Lock<Vec<u8>> = Lock::new("drawcons", Vec::new());
 /// `Chan::dup` refs taken under the fd-group spin lock, applied at the
 /// next DRAW acquire (before any close can be applied).
-static DEFERRED_REFS: Lock<Vec<u64>> = Lock::new("drawrefs", Vec::new());
+static DEFERRED_REFS: crate::fdgrp::RefQueue = crate::fdgrp::RefQueue::new("drawrefs");
 const CONS_DEFERRED_MAX: usize = 64 * 1024;
 type ScanoutHook = fn(&Framebuffer2D, Option<Rect>) -> Result<()>;
 static SCANOUT_HOOK: Lock<Option<ScanoutHook>> = Lock::new("drawscanout", None);
@@ -3798,13 +3798,8 @@ pub fn install_host_blit(hook: Box<dyn HostBlit>) {
     after_release();
 }
 
-/// Drained in place: the queue keeps its capacity, so the fd ops' bumps
-/// do not allocate under the fd-group lock once it has grown.
 fn apply_deferred_refs(device: &mut DrawDevice) {
-    let node = LockNode::new();
-    for path in DEFERRED_REFS.lock(&node).drain(..) {
-        device.ref_open(path);
-    }
+    DEFERRED_REFS.apply(|path| device.ref_open(path));
 }
 
 fn device_of(slot: &mut Option<DrawDevice>) -> &mut DrawDevice {
@@ -3934,7 +3929,7 @@ pub fn ref_open(path: u64) {
     if qid_node(path) == NODE_MOUSEX {
         return MOUSEX.lock(&LockNode::new()).dup();
     }
-    DEFERRED_REFS.lock(&LockNode::new()).push(path);
+    DEFERRED_REFS.push(path);
 }
 
 /// Stat a node.

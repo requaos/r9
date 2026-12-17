@@ -61,3 +61,28 @@ fn draw_close_under_an_inflight_op_keeps_the_client() {
     g.op_done(fd, op);
     assert!(namec::pread(&mut after, &mut buf, 0).is_err(), "the op's release is the last close");
 }
+
+/// A sibling's close of a GPU context's only fd under an in-flight op
+/// leaves the context to the op; the op's release destroys it.
+#[test]
+fn gpu_close_under_an_inflight_op_keeps_the_context() {
+    crate::namec_tests::publish_mock_gpu();
+    let root = crate::devgpu::attach().expect("#G attach");
+    let clone = crate::devgpu::walk(&root, b"clone").expect("walk clone");
+    let mut opened = crate::devgpu::open(&clone, crate::dat::OREAD).expect("open clone");
+    opened.mark_open();
+    let mut g: FdGroup = FdGroup::new();
+    let fd = g.alloc_lowest(opened).expect("the clone fd");
+    let mut op = g.op_ref(fd).expect("the op ref");
+    let closed = g.take(fd).expect("the sibling's close");
+    namec::close_chan(&closed);
+    let mut buf = [0u8; 16];
+    assert!(crate::devgpu::read(&mut op, &mut buf, 0).is_ok(), "the context outlives the close");
+    let mut after = op.op_clone();
+    g.op_done(fd, op);
+    assert_eq!(
+        crate::devgpu::read(&mut after, &mut buf, 0),
+        Err("devgpu: no such context"),
+        "the op's release is the last close"
+    );
+}
