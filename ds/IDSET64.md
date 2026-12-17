@@ -4,7 +4,7 @@ IS-0 draft 1 · 2026-12-17 · [Identity scaling work package](../.planning/deskt
 
 `IdSet64` represents a mathematical set of unsigned 64-bit integers. Every ID from 0 through `u64::MAX` is valid. There is one encoding per set, including the empty set. A group, UID or certificate serial has meaning only in its enclosing namespace. The set carries no domain, issuer, policy or signing data.
 
-This specification pins the bytes and reference cases for IS-DS. It does not freeze Rust memory layout. `R9IDSET1` is an r9 format, not a portable Roaring file or a concatenation of legacy CRL bodies.
+This specification pins the bytes and reference cases for IS-DS. It does not freeze Rust memory layout. `R9IDSET1` is an r9 format, not a portable Roaring file or a concatenation of legacy CRL bodies. Implementation: [adaptive set](src/roaring/idset64.rs), [bounded codec](src/roaring/idset64/wire.rs).
 
 ## 1. Shared implementation contract
 
@@ -12,11 +12,11 @@ Target: `ds::idset64::IdSet64`, safe Rust, `no_std + alloc`. The same implementa
 
 | Operation | Required semantics |
 |---|---|
-| `new`, `is_empty`, `len` | Empty construction allocates nothing. Exact cardinality, never a wrapped counter. |
+| `new`, `is_empty`, `len` | Empty construction allocates nothing. `len()` returns `u128` to represent the full universe without wrapping. |
 | `contains(id)` | Allocation-free lookup. Search only the requested bucket and low-32 set. |
 | `insert(id)`, `remove(id)` | Report whether membership changed. Duplicate insert and absent remove are no-ops. Remove empty buckets. |
 | `iter()` | Strictly increasing unsigned IDs, once each, including `u64::MAX` without incrementing past it. |
-| `from_sorted_unique` | Build by bucket and container in one forward pass. Reject duplicates and inversions. Do not compact after every insertion. |
+| `from_sorted_unique(&[u64])` | Build by bucket and container in linear time. Reject duplicates and inversions. Do not compact after every insertion. |
 | `union`, `intersection`, `difference` | Merge bucket keys in order. Reuse low-set operations for matching keys. Difference is left minus right. No mutation of inputs. |
 | `encoded_len`, `encode_into`, `decode_exact(bytes, limits)` | Use checked lengths. Sizing and writing must agree. Reject an undersized destination before writing; return the exact number written on success. Decode one complete frame or return an error. |
 
@@ -79,12 +79,12 @@ Examples: `{7,8}` costs four bytes as an array or run; array wins. `{7,8,9}` is 
 
 ## 4. Bounded decoding
 
-The caller supplies inclusive ceilings for **frame bytes, bucket count, total container count and cardinality**. No unbounded network default. Envelope owners must also bound total work across all sets, including every issuer and certificate in a chain. The following are proposed initial test profiles, not new wire fields or final deployment limits:
+The caller supplies inclusive `Limits` for **frame bytes, bucket count, total container count, cardinality and charge**. Charge is `bytes + 64 × buckets + 128 × containers`, an admission estimate rather than measured RSS. `decode_exact` takes limits by value. `decode_charged(bytes, &mut remaining)` subtracts all five costs only on success. Use one remaining budget across all issuer frames, including the domain UID set; also bound the outer directory. There is no unbounded network default. The following are proposed initial test profiles, not new wire fields or final deployment limits:
 
-| Profile | Bytes | Buckets | Containers | Members |
-|---|---:|---:|---:|---:|
-| One membership set | 65,536 | 2,048 | 4,096 | 1,048,576 |
-| CRL, cumulative set budget | 16,777,216 | 262,144 | 524,288 | 4,294,967,296 |
+| Profile | Bytes | Buckets | Containers | Members | Charge |
+|---|---:|---:|---:|---:|---:|
+| One membership set | 65,536 | 2,048 | 4,096 | 1,048,576 | 704 KiB |
+| CRL, cumulative set budget | 16,777,216 | 262,144 | 524,288 | 4,294,967,296 | 96 MiB |
 
 The smallest container is 10 bytes and the smallest populated bucket is 18 bytes. Before reserving storage, check the header, limits, `bucket_count ≤ cardinality`, and `bucket_count ≤ (frame_bytes − 32) / 18`. Do not allocate from a declared count alone. For each bucket check the remaining minimum space, the cumulative container budget and the remaining member count. For each container check bounds, validate its payload and canonical choice, and accumulate counts with checked arithmetic. End exactly at `frame_bytes` with the declared counts. Check every conversion to `usize` before indexing or allocating.
 
@@ -104,7 +104,7 @@ For revocation, the signed CRL envelope binds one domain-wide UID frame and a st
 
 ## 6. Conformance
 
-[`vectors/idset64.rs`](vectors/idset64.rs) supplies ordered IDs and exact expected bytes independently of the production codec. [`crypto/tests/idset64_vectors.rs`](../crypto/tests/idset64_vectors.rs) pins their group commitments for domain bytes `00 01 … 0f`. Run `cargo test -p crypto --test idset64_vectors`. The IS-DS implementation must consume the same fixtures for both encode and decode, including after reverse insertion, duplicate insertion, promotion/removal and run optimization.
+[`vectors/idset64.rs`](vectors/idset64.rs) supplies ordered IDs and exact expected bytes independently of the production codec. [`crypto/tests/idset64_vectors.rs`](../crypto/tests/idset64_vectors.rs) pins their group commitments for domain bytes `00 01 … 0f`. Run `cargo test -p crypto --test idset64_vectors` and `cargo test -p ds --test idset64`. The [codec tests](tests/idset64.rs) exercise bulk construction, reverse and duplicate insertion, promotion/removal, canonicality, aggregate accounting, full-range runs and comparison with both reference sets.
 
 | Vector | Input | Bytes | Expected selection |
 |---|---|---:|---|

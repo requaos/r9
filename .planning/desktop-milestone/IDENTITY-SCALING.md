@@ -1,6 +1,6 @@
 # ID-SCALE — mesh identity scaling before K-L2
 
-**Status:** IS-0 draft 1 specified 2026-12-17; [identity envelopes and operating limits](IDENTITY-WIRE.md) and [set contract](../../ds/IDSET64.md) ready for IS-DS and IS-1. **Blocks:** final K-L2 identity ABI, identified snapshot v3 layout, kernel integration and live migration. The session lifecycle decisions in [LOGIN-MESH-DESIGN.md §10](LOGIN-MESH-DESIGN.md#10-kernel-needs-portsrc-owner-approval-required) stand. `proposal/kl2-principal` at `76137fc2` is a behavioural prototype; do not apply its kernel patch as the final layout.
+**Status:** IS-0 draft 1 specified 2026-12-17; IS-DS implemented and host-tested. Next: IS-1 identifiers and issuer lifecycle. See [identity envelopes and operating limits](IDENTITY-WIRE.md) and [set contract](../../ds/IDSET64.md). **Blocks:** final K-L2 identity ABI, identified snapshot v3 layout, kernel integration and live migration. The session lifecycle decisions in [LOGIN-MESH-DESIGN.md §10](LOGIN-MESH-DESIGN.md#10-kernel-needs-portsrc-owner-approval-required) stand. `proposal/kl2-principal` at `76137fc2` is a behavioural prototype; do not apply its kernel patch as the final layout.
 
 ## Required outcome
 
@@ -72,7 +72,7 @@ IS-DS and IS-1 can proceed in parallel. IS-2 and IS-3 can then share those found
 ## Exit criteria — all required before K-L2 finalization
 
 - [ ] Golden vectors cover zero/reserved values, `2^31`, `2^32−1`, `2^32`, `2^32+1`, the chosen 64-bit endpoints and overflow. Two identities or serials sharing their low 32 bits stay distinct through login, lookup, authorization, reclaim and revocation. Test restart at an allocation boundary.
-- [ ] Differential-test the shared set against `BTreeSet<u64>` and the host Roaring oracle. Cover 4→5 entries, high-32 bucket boundaries, sparse IDs, dense chunks, runs, removals and set algebra. Equivalent values must yield byte-identical output regardless of insertion or optimization history.
+- [x] Differential-test the shared set against `BTreeSet<u64>` and the host Roaring oracle. Cover 4→5 entries, high-32 bucket boundaries, sparse IDs, dense chunks, runs, removals and set algebra. [Host tests](../../ds/tests/idset64.rs) and [measurements](IDENTITY-WIRE.md#is-ds-decoder-measurement).
 - [ ] Same UID in two domains and same serial under two issuers stay distinct. Revoke only issuer A's serial 42; B's 42 remains valid. Rotate A's signing key, restart and confirm A's counter advances and its revoked 42 stays revoked. Reject the old encodings.
 - [ ] Groups 0, 63, 64 and a GID above `2^32` work through the same API across issuance, delegated restriction, policy and import. Missing, altered or substituted bundles never enable exports. A verified empty set grants no group membership. Audit every interface for remaining mask-only paths.
 - [ ] Sparse and dense CRLs revoke the intended UID or serial across the 32-bit boundary; malformed, duplicate, oversized and stale data are refused. Record actual memory, wire and timing results alongside the agreed bounds.

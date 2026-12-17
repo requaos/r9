@@ -34,6 +34,8 @@ use core::ops::{Range, RangeInclusive};
 
 use crate::setops;
 
+pub mod idset64;
+
 /// The cardinality at which an array container becomes a bitmap container.
 pub const ARRAY_MAX: usize = 4096;
 
@@ -333,6 +335,15 @@ impl RoaringBitmap {
 
     /// Chunk-wise merge of the two sorted chunk lists.
     fn combine(&self, other: &Self, op: SetOp) -> Self {
+        self.combine_with(other, op, combine_containers)
+    }
+
+    fn combine_with(
+        &self,
+        other: &Self,
+        op: SetOp,
+        combine_pair: impl Fn(&Container, &Container, SetOp) -> Option<Container>,
+    ) -> Self {
         let mut chunks = Vec::new();
         let mut left = 0usize;
         let mut right = 0usize;
@@ -358,7 +369,7 @@ impl RoaringBitmap {
                 None
             };
             let container = match (a, b) {
-                (Some(a), Some(b)) => combine_containers(&a.container, &b.container, op),
+                (Some(a), Some(b)) => combine_pair(&a.container, &b.container, op),
                 (Some(a), None) => match op {
                     SetOp::Union | SetOp::Difference => Some(a.container.clone()),
                     SetOp::Intersection => None,

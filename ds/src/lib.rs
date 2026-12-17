@@ -14,6 +14,7 @@ pub mod tpht;
 mod setops_simd;
 #[forbid(unsafe_code)]
 pub mod roaring;
+pub use roaring::idset64;
 #[forbid(unsafe_code)]
 pub mod setops;
 #[forbid(unsafe_code)]

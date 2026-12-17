@@ -128,6 +128,18 @@ On arm64 Darwin, `cargo build -p ds --example idset64_profile`, then `/usr/bin/t
 
 Initial admission charge per set: `frame_bytes + 64 × buckets + 128 × containers`, checked before allocating. This gives 704 KiB per membership and 96 MiB across CRL sets at their four independent maxima. Charge issuer directory and wrapper buffers separately. This is a deterministic work estimate, **not** an allocator guarantee. Track actual reserved capacity with fallible allocation as a second bound. Budget for old and candidate CRLs concurrently; serialize refreshes, avoid a third copy and reject an over-budget candidate without weakening freshness rules. Confirm limits on the real decoder and the smallest supported target before enabling writers. No large variable buffers on kernel stacks.
 
+### IS-DS decoder measurement
+
+The same shapes encoded as canonical frames were each loaded in a separate arm64 Darwin process with `/usr/bin/time -l target/debug/examples/idset64_profile decode FILE`. These are single dev-profile observations, not timing thresholds. Times cover `IdSet64::decode_charged` alone; RSS includes both input and output. The scattered case remains the largest resident set despite a smaller frame than the bitmap case.
+
+| Shape | Decode | Peak RSS (bytes) |
+|---|---:|---:|
+| Empty | 0.00025 ms | 2,097,152 |
+| Sparse | 10.37 ms | 17,416,192 |
+| Scattered | 15.61 ms | 51,691,520 |
+| Runs | 1.33 ms | 6,635,520 |
+| Bitmap | 4.80 ms | 35,799,040 |
+
 ### Cutover checks
 
 The [signed reference vectors](../../crypto/tests/identity_envelopes.rs) pin one direct credential with UID `2^53+1`, serial `2^32+42` and the mixed group frame, plus a CRL containing equal maximum serials under two issuers. They test the draft bytes with the existing Ed25519 backend, not production interoperation. IS-1 through IS-4 must also exercise one-sided revocation of equal serials, rotation and restart, delegated ceiling violations, missing and altered bundles, aggregate budget boundaries, partial transfers, stale CRLs, mismatched offline file/QR, exact ID round trips and obsolete-format refusal. Regenerate the desktop and CPU fixtures, r9term/Android bindings and enrollment tools together. No deployed-format reader is required.
