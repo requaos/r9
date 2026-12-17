@@ -8,6 +8,10 @@ license = "MIT OR Apache-2.0"
 
 [workspace]
 
+[features]
+default = ["host"]
+host = []
+
 [dependencies]
 crypto = { path = "../../../../crypto" }
 r9-rbac = { path = "../r9-rbac" }
