@@ -3,6 +3,9 @@
 #[path = "../../ds/vectors/idset64.rs"]
 mod idset64;
 
+#[path = "identity_envelopes/v2.rs"]
+mod v2;
+
 use crypto::cert::{DalekEd25519, Ed25519Signer, Ed25519Verifier, hash_auth_domain};
 use crypto::mac::{Blake3, blake3_hash};
 use crypto::noise_ik::node_id_from_pubkey;
