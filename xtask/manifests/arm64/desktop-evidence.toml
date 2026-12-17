@@ -566,6 +566,13 @@ source = "rust"
 from = "target/std/aarch64/mousetrace.elf"
 mode = "0755"
 
+# H21 no-wheel case (bootarg r9ev_nowheel=1): /dev/mouse without wheel pulses, over 9P.
+[[file]]
+path = "/arm64/bin/wheelstrip"
+source = "rust"
+from = "target/std/aarch64/wheelstrip.elf"
+mode = "0755"
+
 [[file]]
 path = "/rc/bin/r9ev"
 source = "workspace"
@@ -595,6 +602,12 @@ mode = "0644"
 path = "/lib/r9ev/config/example-apply.nix"
 source = "workspace"
 from = "xtask/fixtures/desktop/evidence/config/example-apply.nix"
+mode = "0644"
+
+[[file]]
+path = "/lib/r9ev/config/nowheel.nix"
+source = "workspace"
+from = "xtask/fixtures/desktop/evidence/config/nowheel.nix"
 mode = "0644"
 
 [[file]]

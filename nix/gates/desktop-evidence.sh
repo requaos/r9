@@ -50,6 +50,12 @@
 #                          starts; resolutions default to 1024x768; the traces are
 #                          also decoded against legacy expectations and compared with
 #   R9_EVIDENCE_COMPARE    (default target/gates/desktop-evidence/iter3/1024x768/mouse-traces.txt).
+#   R9_EVIDENCE_NO_WHEEL=1   with R9_EVIDENCE_NO_MOUSEX=1 only: bootarg r9ev_nowheel=1 makes
+#                          r9ev provision bind wheelstrip's /dev/mouse (8/16 stripped, 9P on a
+#                          pipe) over /dev/mouse before rio, the design §7 kernel without wheel
+#                          pulses; traces use the no-wheel expectations, wheel_check_* in meta.txt.
+#                          Without it, the full run also switches to a wheel.enable=false
+#                          generation and back (wheel_check_option_*).
 #   R9_CPU_HOST_PORT / R9_R9CPU_HOST_PORT  default 1664 / 17119 (distinct from
 #                          the stock venue's 1564 / 17019).
 #
@@ -104,6 +110,15 @@ case "$NO_MOUSEX" in
 		COMPARE="${R9_EVIDENCE_COMPARE:-$R9_ROOT/target/gates/desktop-evidence/iter3/1024x768/mouse-traces.txt}"
 		;;
 	*) err "R9_EVIDENCE_NO_MOUSEX: want 0|1" ;;
+esac
+NO_WHEEL="${R9_EVIDENCE_NO_WHEEL:-0}"
+case "$NO_WHEEL" in
+	0) ;;
+	1)
+		[ "$NO_MOUSEX" = 1 ] || err "R9_EVIDENCE_NO_WHEEL=1 needs R9_EVIDENCE_NO_MOUSEX=1 (mousex carries the wheel otherwise)"
+		export R9_BOOTARGS="${R9_BOOTARGS:+$R9_BOOTARGS }r9ev_nowheel=1"
+		;;
+	*) err "R9_EVIDENCE_NO_WHEEL: want 0|1" ;;
 esac
 # r9-rebuild's dev profile keeps debuginfo (37 MB ELF), over paqfs's 4 MiB per-file
 # limit; strip it for this image until the crate sets `debug = 0` like rio.
@@ -648,6 +663,7 @@ boot() {
 	cp "$LAST_FILE" "$RUN/rebuild-generations.txt"
 
 	if [ "$full" = 1 ]; then
+		if [ "$NO_WHEEL" = 0 ]; then wheel_option_step; fi
 		activate "${EXAMPLE_GEN:-gen-0003}"
 		sleep "$FOLLOW_WAIT"
 		full_script
@@ -788,14 +804,103 @@ nomousex_record() {
 	meta mousex_open_from_desktop "$(grep -a -E '^(mousex_open=|.*mousex.*(denied|in use))' "$LAST_FILE" | tr '\n' ';')"
 	grep -a 'modifier mouse bindings ignored' "$SERIAL_LOG" | tr -d '\r' >"$RUN/modifier-warnings.txt" || true
 	meta modifier_warnings_after_traces "$(wc -l <"$RUN/modifier-warnings.txt" | tr -d ' ') (exactly 1 expected)"
-	python3 -I "$HELPER" decode-mouse "$RUN/mouse-reader.txt" "$RUN/traces.json" "$RUN/mouse-traces-legacy.txt" legacy \
+	local expect=legacy
+	if [ "$NO_WHEEL" = 1 ]; then expect=nowheel; fi
+	python3 -I "$HELPER" decode-mouse "$RUN/mouse-reader.txt" "$RUN/traces.json" "$RUN/mouse-traces-legacy.txt" "$expect" \
 		|| echo "decode failed" >"$RUN/mouse-traces-legacy.txt"
 	meta legacy_traces_same "$(grep -c '(same;' "$RUN/mouse-traces-legacy.txt" || true) of $(grep -c ': expect=' "$RUN/mouse-traces-legacy.txt" || true)"
 	meta legacy_final_buttons "$(sed -n 's/.*final_buttons=\([^ ]*\).*/\1/p' "$RUN/mouse-traces-legacy.txt")"
 	python3 -I "$HELPER" compare-traces "$COMPARE" "$RUN/mouse-traces-legacy.txt" "$RUN/traces-vs-extended.txt" \
 		|| echo "compare failed" >"$RUN/traces-vs-extended.txt"
 	meta traces_vs_extended "$(grep -c ' changed$' "$RUN/traces-vs-extended.txt" || true) changed vs $COMPARE"
-	meta wheel_source "legacy /dev/mouse 8/16 pulses from this kernel (a pre-B1 kernel sent none)"
+	if [ "$NO_WHEEL" = 1 ]; then
+		nowheel_record
+	else
+		meta wheel_source "legacy /dev/mouse 8/16 pulses from this kernel (a pre-B1 kernel sent none)"
+	fi
+}
+
+# --- wheel input: the no-wheel source (H21) and input.scroll.wheel.enable -----
+
+wheel_check() { meta "wheel_check_$1" "$([ "$2" = 1 ] && echo PASS || echo FAIL): $3"; }
+gt0() { [ "${1:-0}" -gt 0 ] 2>/dev/null; }
+is0() { [ "${1:-x}" = 0 ]; }
+
+# Sixty lines of output in the focused shell, so it has history to scroll back into.
+fill_shell() {
+	send_line "coreutils seq 1 60" || true
+	sleep 3
+}
+
+# Three detents up then three down over the shell; sets WHEEL_UP_PX (pixels changed
+# inside its text by the ups) and WHEEL_BACK_PX (after the downs, against before).
+wheel_scroll() {
+	local name=$1 x=$(((SX0 + SX1) / 2)) y=$(((SY0 + SY1) / 2))
+	local x0=$((SX0 + 5)) y0=$((SY0 + 5)) x1=$((SX1 - 5)) y1=$((SY1 - 5))
+	input "mv:$x,$y" sl:400
+	shot "$name-wheel-before"
+	input wh:up sl:150 wh:up sl:150 wh:up sl:800
+	shot "$name-wheel-up"
+	input wh:down sl:150 wh:down sl:150 wh:down sl:800
+	shot "$name-wheel-down"
+	WHEEL_UP_PX=$(region_same_in "$name-wheel-before" "$name-wheel-up" "$x0" "$y0" "$x1" "$y1")
+	WHEEL_BACK_PX=$(region_same_in "$name-wheel-before" "$name-wheel-down" "$x0" "$y0" "$x1" "$y1")
+	meta "wheel_${name}_shell_px_changed_up" "$WHEEL_UP_PX"
+	meta "wheel_${name}_shell_px_changed_back" "$WHEEL_BACK_PX"
+}
+
+# Default run: classic (wheel on), a switch to config/nowheel.nix (wheel off, applied
+# live by rio's activation), then rollback to classic. The shell must scroll, then not, then again.
+wheel_option_step() {
+	fill_shell
+	wheel_scroll option-on
+	wheel_check option_on_scrolls "$(gt0 "$WHEEL_UP_PX" && echo 1)" \
+		"wheel on: 3 detents up changed $WHEEL_UP_PX shell px (needs history; fill_shell typed 60 lines)"
+	ev useconfig nowheel
+	rb switch --config /cfg/r9/configuration.nix --arch aarch64
+	cp "$LAST_FILE" "$RUN/rebuild-switch-nowheel.txt"
+	meta rebuild_switch_nowheel "$LAST_STATUS: $(rb_out)"
+	local gen
+	gen=$(rb_gen)
+	meta current_after_switch_nowheel "$(rb_current)"
+	ev cat "${gen:-missing}"
+	cp "$LAST_FILE" "$RUN/nowheel-desktop.cfg.txt"
+	meta nowheel_desktop_cfg_key "$(grep -a '^input\.scroll\.wheel\.' "$LAST_FILE" | tr '\n' ';')"
+	sleep "$FOLLOW_WAIT"
+	fill_shell
+	wheel_scroll option-off
+	wheel_check option_off_no_scroll "$(is0 "$WHEEL_UP_PX" && is0 "$WHEEL_BACK_PX" && echo 1)" \
+		"wheel.enable=false (${gen:-gen?}): 3 detents up changed $WHEEL_UP_PX shell px, back $WHEEL_BACK_PX (0 expected)"
+	record_pids after-nowheel
+	compare_pids before after-nowheel
+	activate gen-0001
+	sleep "$FOLLOW_WAIT"
+	fill_shell
+	wheel_scroll option-rollback
+	wheel_check option_rollback_scrolls "$(gt0 "$WHEEL_UP_PX" && echo 1)" \
+		"rolled back to gen-0001: 3 detents up changed $WHEEL_UP_PX shell px"
+}
+
+# R9_EVIDENCE_NO_WHEEL=1: rio read wheelstrip's /dev/mouse; no detent may reach a reader or the shell.
+nowheel_record() {
+	local bound n same
+	bound=$(grep -a '^nowheel=' "$RUN/guest/boot-provision.txt" | tr '\n' ';')
+	meta wheel_source "none: wheelstrip serves /dev/mouse with 8/16 stripped (bootarg r9ev_nowheel=1, bound before rio)"
+	meta nowheel_bind "$bound"
+	ev nowheel
+	cp "$LAST_FILE" "$RUN/nowheel.txt"
+	meta nowheel_ns "$(grep -a -E '^(r9ev_nowheel=|ns_|.*(wheelstrip|nowheel|/dev/mouse))' "$LAST_FILE" | grep -v '^R9EV' | tr '\n' ';')"
+	wheel_check nowheel_bound "$(case "$bound" in nowheel=bound*) echo 1 ;; esac)" "provision: $bound"
+	n=$(python3 -I "$HELPER" wheel-records "$RUN/mouse-reader.txt" 2>/dev/null || echo error)
+	wheel_check nowheel_reader_no_pulse "$(is0 "$n" && echo 1)" \
+		"$n records the child reader got carry 8 or 16 (0 expected)"
+	same=$(grep -E '^(wheel-|hover-)' "$RUN/mouse-traces-legacy.txt" | grep -c '(same;' || true)
+	wheel_check nowheel_traces "$([ "$same" = 4 ] && echo 1)" \
+		"$same of 4 wheel traces match the no-wheel expectation (no pulse; held masks unchanged)"
+	fill_shell
+	wheel_scroll nowheel
+	wheel_check nowheel_shell_no_scroll "$(is0 "$WHEEL_UP_PX" && is0 "$WHEEL_BACK_PX" && echo 1)" \
+		"3 detents up over the focused shell changed $WHEEL_UP_PX px, back $WHEEL_BACK_PX (0 expected; with the wheel on the same check scrolls: wheel_check_option_on_scrolls)"
 }
 
 # --- the acme case (R9_EVIDENCE_CASE=acme, tracker H22) -------------------
@@ -1175,11 +1280,13 @@ done
 	echo "revision=$REV dirty=$DIRTY"
 	echo "Nothing here is a gate verdict: owners review shots/, mouse-traces.txt, pids-*.txt and meta.txt."
 	echo "extended_input (B1 /dev/draw/mousex) and named_damage (B2 #i/<id>/damage) are recorded as observed."
+	[ "$EVIDENCE_CASE" != default ] || [ "$NO_WHEEL" = 1 ] || echo "wheel.enable option: wheel_check_option_* lines in the first resolution's meta.txt."
 	[ "$EVIDENCE_CASE" != acme ] || echo "case=acme (H22): acme_check_* lines in <res>/meta.txt; guest records in acme-*.txt."
 	[ "$EVIDENCE_CASE" != samplumb ] || echo "case=samplumb: plumb_check_* and sam_check_* lines in <res>/meta.txt; guest records in plumb-*.txt and sam-*.txt."
 } >"$OUT/README.txt"
 if [ "$NO_MOUSEX" = 1 ]; then
 	echo "H21 no-extended-input run: see mouse-traces-legacy.txt, traces-vs-extended.txt, nomousex.txt, modifier-warnings.txt." >>"$OUT/README.txt"
+	[ "$NO_WHEEL" != 1 ] || echo "H21 no-wheel run (wheelstrip over /dev/mouse): wheel_check_* in <res>/meta.txt, nowheel.txt." >>"$OUT/README.txt"
 	for log_file in "$OUT"/*/serial.log; do
 		[ -f "$log_file" ] || continue
 		printf 'modifier_warnings_whole_boot=%s (exactly 1 expected)\n' \

@@ -58,6 +58,25 @@ fn refuse_mousex {
 	if not echo 'nomousex=bind-failed' /dev/draw/mousex
 }
 
+# H21 (bootarg r9ev_nowheel=1, with r9ev_nomousex=1, before rio): wheelstrip serves a
+# /dev/mouse copy without wheel pulses over 9P on a pipe, mounted on $ev/nowheel; its
+# server keeps the name space from before the bind, so it reads the real device.
+fn strip_wheel {
+	cu mkdir -p $ev/nowheel
+	if(wheelstrip $ev/nowheel /dev/mouse && bind $ev/nowheel/mouse /dev/mouse)
+		echo 'nowheel=bound' /dev/mouse
+	if not echo 'nowheel=bind-failed' /dev/mouse
+}
+
+# From the desktop: the name space's /dev/mouse entries (no stat of /dev/mouse:
+# wheelstrip answers one message at a time and rio's read is outstanding).
+fn ev_nowheel {
+	echo 'r9ev_nowheel='$"r9ev_nowheel
+	cu ns >$ev/ns.txt
+	if(cu grep mouse $ev/ns.txt) echo 'ns_mouse=listed'
+	if not echo 'ns_mouse=none'
+}
+
 # From the desktop: the open rio made at startup, repeated (never blocks: the stub
 # refuses with permission denied, a live mousex held by rio answers "in use").
 fn ev_nomousex {
@@ -72,6 +91,7 @@ fn ev_nomousex {
 fn ev_provision {
 	cu mkdir -p $ev
 	if(~ $r9ev_nomousex 1) refuse_mousex
+	if(~ $r9ev_nowheel 1) strip_wheel
 	if(! cu test -d $cfg/generations){
 		ramfs -m /cfg
 		cu mkdir -p $cfg
@@ -336,7 +356,7 @@ if(~ $#* 0 1){
 tag=$1
 cmd=$2
 shift 2
-if(! ~ $cmd provision probe ps gens stage point putasset useconfig rebuild mvcheck offset cat reader dumpreader snarf clock nomousex wins acmeexec acmestdio plumbinfo plumbrules plumbedit plumblocal samprep samfile samplumb samplumbed samkill){
+if(! ~ $cmd provision probe ps gens stage point putasset useconfig rebuild mvcheck offset cat reader dumpreader snarf clock nomousex nowheel wins acmeexec acmestdio plumbinfo plumbrules plumbedit plumblocal samprep samfile samplumb samplumbed samkill){
 	echo r9ev: unknown command $cmd >[1=2]
 	exit usage
 }
