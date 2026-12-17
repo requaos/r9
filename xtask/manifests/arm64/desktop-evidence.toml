@@ -160,6 +160,13 @@ source = "rust"
 from = "target/std/aarch64/cpusrv.elf"
 mode = "0755"
 
+# import over the mesh (the client half; this image stages no exportfs).
+[[file]]
+path = "/arm64/bin/import"
+source = "rust"
+from = "target/std/aarch64/cpusrv.elf"
+mode = "0755"
+
 # The Domain Authority CLI, for generating the factotum key feed in-guest.
 [[file]]
 path = "/arm64/bin/domctl"
@@ -573,6 +580,13 @@ source = "rust"
 from = "target/std/aarch64/drawstress.elf"
 mode = "0755"
 
+# H21 no-wheel case (bootarg r9ev_nowheel=1): /dev/mouse without wheel pulses, over 9P.
+[[file]]
+path = "/arm64/bin/wheelstrip"
+source = "rust"
+from = "target/std/aarch64/wheelstrip.elf"
+mode = "0755"
+
 [[file]]
 path = "/rc/bin/r9ev"
 source = "workspace"
@@ -602,6 +616,12 @@ mode = "0644"
 path = "/lib/r9ev/config/example-apply.nix"
 source = "workspace"
 from = "xtask/fixtures/desktop/evidence/config/example-apply.nix"
+mode = "0644"
+
+[[file]]
+path = "/lib/r9ev/config/nowheel.nix"
+source = "workspace"
+from = "xtask/fixtures/desktop/evidence/config/nowheel.nix"
 mode = "0644"
 
 [[file]]

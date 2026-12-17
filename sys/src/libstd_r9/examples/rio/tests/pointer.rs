@@ -568,6 +568,7 @@ fn modifier_warning_survives_rebuild() {
         lines_per_step: r9_desktop_config::ScrollStep::Lines(3),
         invert: false,
         follows_pointer: true,
+        wheel_enable: true,
     };
     let none = PhysicalSample { x: 0, y: 0, buttons: 0, modifiers: None, at: 0 };
     let mut m = PointerMapper::new(&spec);
@@ -581,42 +582,52 @@ fn modifier_warning_survives_rebuild() {
     assert!(fresh.take_modifier_warning());
 }
 
+type Step = (u64, u32, i32);
+const UP: u32 = 8;
+
 /// H21: the evidence harness's §5 traces as a legacy `/dev/mouse` source delivers them
-/// (no modifier snapshot; key events make no pointer record) under the example bindings
-/// and the default 55 ms window. Deduplicated wire masks, before rio's scroll inversion;
-/// they match `LEGACY_EXPECT` in nix/gates/desktop-evidence-qmp.py.
-#[test]
-fn legacy_source_runs_the_evidence_traces_without_modifiers() {
-    const UP: u32 = 8;
-    type Step = (u64, u32, i32);
-    let traces: &[(&str, &[Step], &str)] = &[
-        ("ctrl-right-ctrlup-move", &[(0, R, 0), (132, R, 12), (144, 0, 12)], "4,0"),
-        ("ctrl-right-rightup-first", &[(0, R, 0), (72, 0, 0)], "4,0"),
-        ("right-then-ctrl", &[(0, R, 0), (192, 0, 0)], "4,0"),
-        ("left-right-quick", &[(0, L | R, 0), (80, L, 0), (92, 0, 0)], "2,0"),
-        ("right-left-quick", &[(0, L | R, 0), (80, R, 0), (92, 0, 0)], "2,0"),
-        ("left-delayed-right", &[(0, L, 0), (212, L | R, 0), (304, L, 0), (376, 0, 0)], "1,5,1,0"),
-        ("shift-right-cut", &[(0, R, 0), (92, 0, 0)], "4,0"),
-        ("meta-left-paste", &[(0, L, 0), (92, 0, 0)], "1,0"),
-        (
-            "left-held-ctrl-right",
-            &[(0, L, 0), (174, L | R, 0), (266, L, 0), (338, 0, 0)],
-            "1,5,1,0",
-        ),
-        ("alt-left-b3", &[(0, L, 0), (92, 0, 0)], "1,0"),
-        ("ctrl-alt-middle-b1", &[(0, M, 0), (104, 0, 0)], "2,0"),
-        ("physical-middle", &[(0, M, 0), (80, 0, 0)], "2,0"),
-        ("wheel-up", &[(0, UP, 0), (12, 0, 0)], "8,0"),
-        ("wheel-left-held", &[(0, L, 0), (80, L | UP, 0), (92, L, 0), (152, 0, 0)], "1,9,1,0"),
-    ];
-    let mut m = PointerMapper::from_bindings(&example(), 55, SLOP);
+/// (no modifier snapshot; key events make no pointer record), with the legacy expectation
+/// and the no-wheel one (`LEGACY_EXPECT` and `NOWHEEL_EXPECT` in nix/gates/desktop-evidence-qmp.py).
+const LEGACY_TRACES: &[(&str, &[Step], &str, &str)] = &[
+    ("ctrl-right-ctrlup-move", &[(0, R, 0), (132, R, 12), (144, 0, 12)], "4,0", "4,0"),
+    ("ctrl-right-rightup-first", &[(0, R, 0), (72, 0, 0)], "4,0", "4,0"),
+    ("right-then-ctrl", &[(0, R, 0), (192, 0, 0)], "4,0", "4,0"),
+    ("left-right-quick", &[(0, L | R, 0), (80, L, 0), (92, 0, 0)], "2,0", "2,0"),
+    ("right-left-quick", &[(0, L | R, 0), (80, R, 0), (92, 0, 0)], "2,0", "2,0"),
+    (
+        "left-delayed-right",
+        &[(0, L, 0), (212, L | R, 0), (304, L, 0), (376, 0, 0)],
+        "1,5,1,0",
+        "1,5,1,0",
+    ),
+    ("shift-right-cut", &[(0, R, 0), (92, 0, 0)], "4,0", "4,0"),
+    ("meta-left-paste", &[(0, L, 0), (92, 0, 0)], "1,0", "1,0"),
+    (
+        "left-held-ctrl-right",
+        &[(0, L, 0), (174, L | R, 0), (266, L, 0), (338, 0, 0)],
+        "1,5,1,0",
+        "1,5,1,0",
+    ),
+    ("alt-left-b3", &[(0, L, 0), (92, 0, 0)], "1,0", "1,0"),
+    ("ctrl-alt-middle-b1", &[(0, M, 0), (104, 0, 0)], "2,0", "2,0"),
+    ("physical-middle", &[(0, M, 0), (80, 0, 0)], "2,0", "2,0"),
+    ("wheel-up", &[(0, UP, 0), (12, 0, 0)], "8,0", "(none)"),
+    ("wheel-left-held", &[(0, L, 0), (80, L | UP, 0), (92, L, 0), (152, 0, 0)], "1,9,1,0", "1,0"),
+];
+
+/// Deduplicated wire masks per trace (before rio's scroll inversion) and the
+/// modifier-warning count; `strip` removes 8/16 from every sample first, as the
+/// evidence `wheelstrip` filter does to `/dev/mouse`.
+fn legacy_traces(m: &mut PointerMapper, strip: bool) -> (Vec<String>, usize) {
     let mut warnings = 0;
     let mut base = 1_000;
-    for (name, steps, expect) in traces {
+    let mut all = Vec::new();
+    for (name, steps, _, _) in LEGACY_TRACES {
         let mut wire: Vec<i32> = Vec::new();
         let mut moved = false;
         for &(dt, buttons, x) in std::iter::once(&(0, 0, -5)).chain(steps.iter()) {
             let at = base + dt;
+            let buttons = if strip { buttons & !24 } else { buttons };
             let mut out = m.tick(at);
             out.extend(m.feed(PhysicalSample { x, y: 0, buttons, modifiers: None, at }));
             warnings += usize::from(m.take_modifier_warning());
@@ -632,10 +643,83 @@ fn legacy_source_runs_the_evidence_traces_without_modifiers() {
             wire.remove(0);
         }
         let got: Vec<String> = wire.iter().map(i32::to_string).collect();
-        assert_eq!(got.join(","), *expect, "{name}");
+        all.push(if got.is_empty() { "(none)".to_owned() } else { got.join(",") });
         assert_eq!(moved, *name == "ctrl-right-ctrlup-move", "{name}: held motion");
         assert!(m.is_neutral(), "{name}: stuck buttons");
         base += 1_000;
     }
+    (all, warnings)
+}
+
+#[test]
+fn legacy_source_runs_the_evidence_traces_without_modifiers() {
+    let mut m = PointerMapper::from_bindings(&example(), 55, SLOP);
+    let (got, warnings) = legacy_traces(&mut m, false);
+    for ((name, _, expect, _), got) in LEGACY_TRACES.iter().zip(&got) {
+        assert_eq!(got, expect, "{name}");
+    }
     assert_eq!(warnings, 1, "one modifier-bindings-ignored warning");
+}
+
+/// The H21 no-wheel case (`wheelstrip` over `/dev/mouse`) and `wheel.enable = false`
+/// on the unfiltered stream give the same logical stream: no pulse, edges unchanged.
+#[test]
+fn stripped_legacy_stream_and_wheel_off_both_run_the_nowheel_traces() {
+    let off = spec_with(|s| s.wheel_enable = false);
+    for (mut m, strip) in [
+        (PointerMapper::from_bindings(&example(), 55, SLOP), true),
+        (PointerMapper::new(&off), false),
+    ] {
+        let (got, _) = legacy_traces(&mut m, strip);
+        for ((name, _, _, expect), got) in LEGACY_TRACES.iter().zip(&got) {
+            assert_eq!(got, expect, "{name} strip={strip}");
+        }
+    }
+}
+
+fn spec_with(edit: impl FnOnce(&mut r9_desktop_config::InputSpec)) -> r9_desktop_config::InputSpec {
+    let mut spec = r9_desktop_config::InputSpec {
+        bindings: example(),
+        chord_window_ms: 55,
+        chord_slop_px: SLOP,
+        lines_per_step: r9_desktop_config::ScrollStep::Lines(1),
+        invert: false,
+        follows_pointer: true,
+        wheel_enable: true,
+    };
+    edit(&mut spec);
+    spec
+}
+
+#[test]
+fn wheel_off_drops_detents_for_physical_and_logical_provenance() {
+    let off = spec_with(|s| s.wheel_enable = false);
+    let mut m = PointerMapper::new(&off);
+    prime(&mut m);
+    assert!(m.feed(s(0, 0, 8, 0, 5)).is_empty(), "a detent alone is no sample");
+    assert!(m.feed(s(0, 0, 16, 0, 6)).is_empty());
+    let out = m.feed(s(0, 0, M | 8, 0, 10));
+    assert_eq!(out, vec![LogicalSample { x: 0, y: 0, buttons: 2, wheel: None }]);
+    assert!(m.feed(s(3, 0, M | 16, 0, 11)).iter().all(|o| o.wheel.is_none() && o.buttons == 2));
+    assert_eq!(masks(&m.feed(s(3, 0, 0, 0, 12))), vec![0]);
+
+    assert!(m.set_provenance(Provenance::Logical).is_empty());
+    let out = run(&mut m, &[s(0, 0, 5 | 8, 0, 20), s(0, 0, 5 | 16, 0, 21), s(0, 0, 0, 0, 22)]);
+    assert!(out.iter().all(|o| o.wheel.is_none()), "{out:?}");
+    assert_eq!(out.iter().map(LogicalSample::wire_buttons).collect::<Vec<_>>(), vec![5, 5, 0]);
+}
+
+#[test]
+fn rebuild_applies_wheel_enable_live() {
+    let on = spec_with(|_| {});
+    let off = spec_with(|s| s.wheel_enable = false);
+    let mut m = PointerMapper::new(&on);
+    prime(&mut m);
+    assert_eq!(m.feed(s(0, 0, 8, 0, 1))[0].wheel, Some(Wheel::Up));
+    let mut m = m.rebuild(&off);
+    prime(&mut m);
+    assert!(m.feed(s(0, 0, 8, 0, 2)).is_empty());
+    let mut m = m.rebuild(&on);
+    prime(&mut m);
+    assert_eq!(m.feed(s(0, 0, 16, 0, 3))[0].wheel, Some(Wheel::Down));
 }

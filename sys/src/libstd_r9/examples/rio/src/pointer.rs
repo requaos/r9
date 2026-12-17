@@ -103,6 +103,7 @@ pub struct PointerMapper {
     window_ms: u32,
     slop_px: u32,
     provenance: Provenance,
+    wheel_enable: bool,
     held: u8,
     groups: Vec<Group>,
     pending: Option<Pending>,
@@ -117,7 +118,8 @@ pub struct PointerMapper {
 
 impl PointerMapper {
     pub fn new(spec: &InputSpec) -> Self {
-        Self::from_bindings(&spec.bindings, spec.chord_window_ms, spec.chord_slop_px)
+        let mapper = Self::from_bindings(&spec.bindings, spec.chord_window_ms, spec.chord_slop_px);
+        Self { wheel_enable: spec.wheel_enable, ..mapper }
     }
 
     /// A fresh mapper for `spec` that keeps the once-only modifier warning spent.
@@ -140,6 +142,7 @@ impl PointerMapper {
             window_ms,
             slop_px,
             provenance: Provenance::Physical,
+            wheel_enable: true,
             held: 0,
             groups: Vec::new(),
             pending: None,
@@ -219,7 +222,8 @@ impl PointerMapper {
     pub fn feed(&mut self, s: PhysicalSample) -> Vec<LogicalSample> {
         let mut out = Vec::new();
         let phys = (s.buttons & u32::from(BUTTONS)) as u8;
-        let wheel = s.buttons & (WHEEL_UP | WHEEL_DOWN);
+        // `input.scroll.wheel.enable = false`: detents from any source are dropped here.
+        let wheel = if self.wheel_enable { s.buttons & (WHEEL_UP | WHEEL_DOWN) } else { 0 };
         self.cur = (s.x, s.y);
         if self.provenance == Provenance::Logical {
             self.held = phys;

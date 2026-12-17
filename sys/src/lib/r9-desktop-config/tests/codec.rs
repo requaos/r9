@@ -91,6 +91,7 @@ fn every_key_raw() -> RawDesktopSettings {
         scroll_lines_per_step: RawScrollStep::Int(i64::MAX),
         scroll_invert: true,
         scroll_follows_pointer: false,
+        scroll_wheel_enable: false,
         ..Default::default()
     };
     for (i, role) in ColorRole::ALL.iter().enumerate() {
@@ -160,17 +161,72 @@ fn every_key_non_default() {
     let bytes = roundtrip(&f);
     let s = String::from_utf8(bytes).unwrap();
     let lines: Vec<&str> = s.lines().collect();
-    assert_eq!(lines.len(), 1 + 2 + 3 + 28 + 29 + 112);
+    assert_eq!(lines.len(), 1 + 2 + 3 + 29 + 29 + 112);
     assert!(s.contains("\ninput.scroll.linesPerStep=9223372036854775807\n"));
     assert!(s.contains("\neffects.dropShadow.offsetX=-128\n"));
     assert!(s.contains("\nworkspaces=4294967295\n"));
+    assert!(s.contains("\ninput.scroll.wheel.enable=false\n"));
     assert!(s.contains("\nautolaunch=\n"));
     assert!(s.contains("\nautolaunch=a=b\n"));
-    let keys: Vec<&str> = lines[6..6 + 57].iter().map(|l| l.split_once('=').unwrap().0).collect();
+    let keys: Vec<&str> = lines[6..6 + 58].iter().map(|l| l.split_once('=').unwrap().0).collect();
     let mut sorted = keys.clone();
     sorted.sort();
     assert_eq!(keys, sorted);
-    assert!(lines[63..].iter().all(|l| l.starts_with("input.mouse.bindings=")));
+    assert!(lines[64..].iter().all(|l| l.starts_with("input.mouse.bindings=")));
+}
+
+// 2026-12-17 amendment: optional, omitted at its default, so pre-amendment files stay valid.
+#[test]
+fn wheel_enable_is_optional_and_omitted_when_on() {
+    let on = decode(CLASSIC).unwrap();
+    assert!(on.settings.scroll.wheel_enable);
+    assert!(!text(&on).contains("wheel"));
+
+    let raw = RawDesktopSettings { scroll_wheel_enable: false, ..Default::default() };
+    let off = file(validate(&raw).unwrap());
+    let bytes = roundtrip(&off);
+    assert_eq!(
+        bytes,
+        classic_with(
+            "input.scroll.linesPerStep=1\n",
+            "input.scroll.linesPerStep=1\ninput.scroll.wheel.enable=false\n"
+        )
+    );
+    assert!(!decode(&bytes).unwrap().settings.scroll.wheel_enable);
+
+    let explicit = classic_with(
+        "input.scroll.linesPerStep=1\n",
+        "input.scroll.linesPerStep=1\ninput.scroll.wheel.enable=true\n",
+    );
+    let decoded = decode(&explicit).unwrap();
+    assert_eq!(decoded, on);
+    assert_eq!(encode(&decoded).unwrap(), CLASSIC);
+
+    let k = |s: &str| s.to_string();
+    let twice = classic_with(
+        "input.scroll.linesPerStep=1\n",
+        "input.scroll.linesPerStep=1\ninput.scroll.wheel.enable=false\ninput.scroll.wheel.enable=false\n",
+    );
+    assert_eq!(
+        decode(&twice),
+        Err(CodecError::DuplicateKey { line: 21, key: k("input.scroll.wheel.enable") })
+    );
+    let bad = classic_with(
+        "input.scroll.linesPerStep=1\n",
+        "input.scroll.linesPerStep=1\ninput.scroll.wheel.enable=off\n",
+    );
+    assert_eq!(
+        decode(&bad),
+        Err(CodecError::BadValue { line: 20, key: k("input.scroll.wheel.enable") })
+    );
+    let group = classic_with(
+        "input.scroll.linesPerStep=1\n",
+        "input.scroll.linesPerStep=1\ninput.scroll.wheel=false\n",
+    );
+    assert_eq!(
+        decode(&group),
+        Err(CodecError::UnknownKey { line: 20, key: k("input.scroll.wheel") })
+    );
 }
 
 #[test]

@@ -50,6 +50,9 @@ unsigned conversion. `<path>` is the `DesktopError.path` string.
 | 23 | `input.mouse.chordWindowMs`, then `.chordSlopPx` | 0…250, 0…32 | `CHORD_TIMING` |
 | 24 | `input.scroll.linesPerStep` | `Int` ≥ 1 (any positive i64), or `Str` exactly `page` | `SCROLL` |
 
+`input.scroll.wheel.enable` (amendment below) is a plain bool with no row: it
+cannot fail validation.
+
 * **Colour:** `#` + exactly 6 or 8 ASCII hex digits, either case, alpha last,
   implicit `FF` (`ColorValue::parse`). The raw spelling is kept.
 * **Guest path** (`validate_guest_path`): starts with `/`; 2…1024 UTF-8 bytes;
@@ -103,7 +106,8 @@ Encoding (byte-exact; fixtures in `fixtures/`):
 * Keys are dotted camelCase paths relative to `services.desktop`: `background.{color,fit,image}`,
   `effects.dropShadow.{color,enable,offsetX,offsetY,opacity,radius,spread}`,
   `effects.windowOpacity.{focused,unfocused}`, `input.mouse.{chordSlopPx,chordWindowMs}`,
-  `input.scroll.{followsPointer,invert,linesPerStep}`,
+  `input.scroll.{followsPointer,invert,linesPerStep}`, `input.scroll.wheel.enable`
+  (optional, see the amendment),
   `shell.font.{antialias,family,lineSpacing,padding,path,scale,size,source,weight}`,
   `theme.borderWidth`, `theme.colors.<role>`, `theme.preset`. Null leaves
   (`background.image`, `background.color`, `shell.font.path`, unset colours)
@@ -132,7 +136,27 @@ Decoding:
    bool/int/u32 or an unescaped control byte ⇒ `BadValue`; `%` not followed by
    two uppercase hex digits encoding a byte that must be escaped ⇒ `BadEscape`.
 5. Missing `vdbar`, then `workspaces`, then the first missing non-null scalar
-   in sorted key order ⇒ `MissingKey`.
+   in sorted key order ⇒ `MissingKey`. `input.scroll.wheel.enable` is exempt
+   (absent means `true`).
 6. The resulting `RawDesktopSettings` must pass `validate` (`Invalid`).
 7. Legacy: only `vdbar`, `workspaces`, `autolaunch` (values raw, not
    unescaped; control bytes ⇒ `BadValue`); settings = defaults; `legacy = true`.
+
+## Amendment 2026-12-17: `input.scroll.wheel.enable` (owner-approved)
+
+One optional key is added to v1; `version` stays `1`.
+
+* Option: `services.desktop.input.scroll.wheel.enable`, bool, default `true`.
+  Raw `scroll_wheel_enable`, validated `Scroll::wheel_enable`, resolved
+  `InputSpec::wheel_enable`. `false`: rio's pointer mapper drops every wheel
+  detent (bits 8/16) from both the mousex and the legacy `/dev/mouse` source
+  before routing, so no window, console or client scrolls; it is applied live
+  with the rest of `input` on activation.
+* Wire: omitted when `true`; `input.scroll.wheel.enable=false` when `false`, in
+  its sorted place (after `input.scroll.linesPerStep`). Every file written
+  before the amendment, and every fixture here, is byte-identical and still
+  decodes. An explicit `=true` decodes to the default and re-encodes as
+  omission; a repeat is `DuplicateKey`, a non-bool `BadValue`.
+* A decoder from before the amendment rejects the key as `UnknownKey` (rio
+  then keeps its last good configuration). That is accepted because rio and
+  r9-rebuild ship in one image, so a writer never runs ahead of its reader.

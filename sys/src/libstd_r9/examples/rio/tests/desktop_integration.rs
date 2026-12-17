@@ -344,6 +344,50 @@ fn reset_sample_cancels_capture_with_a_final_zero() {
     assert!(!desk.take_capture_lost());
 }
 
+// `input.scroll.wheel.enable = false` swapped in by activation: no detent from the
+// mousex or the legacy source scrolls a console or reaches a client; back on, it does.
+#[test]
+fn wheel_enable_applies_live_to_mousex_and_legacy_samples() {
+    let (mut desk, shell) = WindowedDesktop::new(SCREEN);
+    let text: String = (0..200).map(|n| format!("line {n}\n")).collect();
+    desk.apply_shell_output(shell, &text);
+    let gui = gui_window(&mut desk, Rectangle::from_coords(300, 240, 470, 310));
+    let mut renderer = renderer_for(&desk);
+    let mut input = PointerInput::new(&desk.style.resolved.input);
+    let mousex = |x, y, b, seq| PointerSample { event: mouse(x, y, b), modifiers: Some(0), reset: None, seq: Some(seq) };
+    let legacy = |x, y, b| PointerSample { event: mouse(x, y, b), modifiers: None, reset: None, seq: None };
+    let wheeled = |fb: &rio::desktop::Feedback| fb.actions.iter().filter_map(forwarded).any(|(_, b)| b & 24 != 0);
+
+    input.feed(&mut desk, &mousex(100, 100, 8, 1), 10);
+    input.feed(&mut desk, &mousex(100, 100, 0, 2), 11);
+    assert_eq!(desk.terms[&shell].scrollback, 1);
+    assert!(wheeled(&input.feed(&mut desk, &legacy(350, 270, 16), 12)));
+    input.feed(&mut desk, &legacy(350, 270, 0), 13);
+
+    let off = resolve(&validate(&RawDesktopSettings { scroll_wheel_enable: false, ..Default::default() }).unwrap());
+    apply_activation(&mut desk, &mut renderer, &mut input, prepare_style(&off, &StdFontSource), false);
+    assert!(!desk.style.resolved.input.wheel_enable);
+    let mut at = 20;
+    for (x, y) in [(100, 100), (350, 270)] {
+        for (seq, b) in [(3, 8), (4, 0), (5, 16), (6, 0)] {
+            at += 1;
+            assert!(!wheeled(&input.feed(&mut desk, &mousex(x, y, b, seq), at)), "mousex {b} at {x},{y}");
+            at += 1;
+            assert!(!wheeled(&input.feed(&mut desk, &legacy(x, y, b), at)), "legacy {b} at {x},{y}");
+        }
+    }
+    assert_eq!(desk.terms[&shell].scrollback, 1);
+    assert_eq!(desk.terms[&gui].scrollback, 0);
+    let fb = input.feed(&mut desk, &legacy(350, 270, 1 | 8), 40);
+    assert_eq!(fb.actions.iter().filter_map(forwarded).collect::<Vec<_>>(), [(gui, 1)]);
+    input.feed(&mut desk, &legacy(350, 270, 0), 41);
+
+    apply_activation(&mut desk, &mut renderer, &mut input, prepare_style(&ResolvedDesktop::default(), &StdFontSource), false);
+    input.feed(&mut desk, &legacy(100, 100, 8), 50);
+    input.feed(&mut desk, &legacy(100, 100, 0), 51);
+    assert_eq!(desk.terms[&shell].scrollback, 2);
+}
+
 struct BlockingAssets {
     entered: std::sync::mpsc::Sender<()>,
     release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,

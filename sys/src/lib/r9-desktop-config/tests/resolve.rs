@@ -83,7 +83,7 @@ fn default_resolved_is_classic() {
     assert!(d.input.bindings.is_empty());
     assert_eq!((d.input.chord_window_ms, d.input.chord_slop_px), (55, 4));
     assert_eq!(d.input.lines_per_step, ScrollStep::Lines(1));
-    assert!(!d.input.invert && d.input.follows_pointer);
+    assert!(!d.input.invert && d.input.follows_pointer && d.input.wheel_enable);
 }
 
 #[test]
@@ -226,6 +226,7 @@ fn font_input_and_window_settings() {
         r.scroll_lines_per_step = RawScrollStep::Str("page".into());
         r.scroll_invert = true;
         r.scroll_follows_pointer = false;
+        r.scroll_wheel_enable = false;
     });
     assert_eq!(
         d.font,
@@ -246,5 +247,5 @@ fn font_input_and_window_settings() {
     assert_eq!(d.input.bindings[0].target.0, 5);
     assert_eq!((d.input.chord_window_ms, d.input.chord_slop_px), (0, 32));
     assert_eq!(d.input.lines_per_step, ScrollStep::Page);
-    assert!(d.input.invert && !d.input.follows_pointer);
+    assert!(d.input.invert && !d.input.follows_pointer && !d.input.wheel_enable);
 }

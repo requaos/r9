@@ -87,6 +87,7 @@ pub struct InputSpec {
     pub lines_per_step: ScrollStep,
     pub invert: bool,
     pub follows_pointer: bool,
+    pub wheel_enable: bool,
 }
 
 /// The immutable snapshot `rio` swaps in between frames.
@@ -177,6 +178,7 @@ pub fn resolve(settings: &DesktopSettings) -> ResolvedDesktop {
             lines_per_step: settings.scroll.lines_per_step,
             invert: settings.scroll.invert,
             follows_pointer: settings.scroll.follows_pointer,
+            wheel_enable: settings.scroll.wheel_enable,
         },
     }
 }

@@ -27,6 +27,7 @@ fn spec(step: ScrollStep, invert: bool, follows_pointer: bool) -> InputSpec {
         lines_per_step: step,
         invert,
         follows_pointer,
+        wheel_enable: true,
     }
 }
 

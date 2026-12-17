@@ -134,7 +134,7 @@ fn defaults_are_valid_and_match_design() {
     assert!(s.mouse.bindings.is_empty());
     assert_eq!((s.mouse.chord_window_ms, s.mouse.chord_slop_px), (55, 4));
     assert_eq!(s.scroll.lines_per_step, ScrollStep::Lines(1));
-    assert!(!s.scroll.invert && s.scroll.follows_pointer);
+    assert!(!s.scroll.invert && s.scroll.follows_pointer && s.scroll.wheel_enable);
     assert_eq!(s.to_raw(), RawDesktopSettings::default());
 }
 

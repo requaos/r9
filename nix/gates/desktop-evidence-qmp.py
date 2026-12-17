@@ -16,8 +16,9 @@
   qmp.py traces QMP W H CX CY OUT.json HX HY  run the §5 trace table around (CX, CY);
                                         the hover trace wheels at (HX, HY)
   qmp.py serial-pump SOCK LOG FIFO      copy serial output to LOG, FIFO bytes to serial
-  qmp.py decode-mouse BLOCK TRACES.json OUT [legacy]   decode a dumped mousetrace log per
-                                        trace (legacy: compare with LEGACY_EXPECT)
+  qmp.py decode-mouse BLOCK TRACES.json OUT [legacy|nowheel]   decode a dumped mousetrace log
+                                        per trace (legacy: LEGACY_EXPECT, nowheel: NOWHEEL_EXPECT)
+  qmp.py wheel-records BLOCK            records in a dumped mousetrace log carrying 8 or 16
   qmp.py compare-traces BASE RUN OUT    per-trace observations of two decoded runs
   qmp.py diff A.png B.png X0 Y0 X1 Y1   count differing pixels outside one rectangle
   qmp.py diff-in A.png B.png X0 Y0 X1 Y1  count differing pixels inside it
@@ -196,6 +197,24 @@ LEGACY_EXPECT = {
 }
 
 
+def strip_wheel(expect):
+    """A legacy expectation as a source without wheel pulses delivers it: 8/16 cleared,
+    repeats merged and leading zeros dropped, as decode_mouse reduces a trace."""
+    masks = []
+    for mask in expect.split(","):
+        mask = str(int(mask) & ~24)
+        if not masks or masks[-1] != mask:
+            masks.append(mask)
+    while masks and masks[0] == "0":
+        masks.pop(0)
+    return ",".join(masks) or "(none)"
+
+
+# H21 no-wheel case (R9_EVIDENCE_NO_WHEEL=1, wheelstrip over /dev/mouse). Mirrored by rio
+# tests/pointer.rs stripped_legacy_stream_and_wheel_off_both_run_the_nowheel_traces.
+NOWHEEL_EXPECT = {name: strip_wheel(expect) for name, expect in LEGACY_EXPECT.items()}
+
+
 def run_traces(qmp, width, height, cx, cy, out, hover):
     table = []
     names = {"MOVE": f"mv:{cx + 12},{cy + 9}", "HOVER": f"mv:{hover[0]},{hover[1]}", "BACK": f"mv:{cx},{cy}"}
@@ -216,21 +235,35 @@ RECORD = re.compile(rb"^([mr]) (-?\d+) (-?\d+) (-?\d+) (-?\d+)\b", re.M)
 NOTE = re.compile(rb"^([!#] .*?)\r?$", re.M)
 
 
-def decode_mouse(block_path, traces_path, out_path, legacy=False):
+def mouse_block(block_path):
+    """(records, notes, found) of a dumped `r9ev dumpreader` block."""
     data = open(block_path, "rb").read()
     match = re.search(rb"R9EV-MOUSE-BEGIN(.*?)R9EV-MOUSE-END", data, re.S)
     body = match.group(1).replace(b"\r", b"") if match else b""
     records = [(k.decode(), int(x), int(y), int(b), int(t)) for k, x, y, b, t in RECORD.findall(body)]
     notes = [n.decode(errors="replace") for n in NOTE.findall(body)]
+    return records, notes, match is not None
+
+
+def wheel_records(block_path):
+    records, _, found = mouse_block(block_path)
+    if not found:
+        raise SystemExit("qmp: no R9EV-MOUSE block")
+    return sum(1 for r in records if r[0] == "m" and r[3] & 24)
+
+
+def decode_mouse(block_path, traces_path, out_path, legacy=None):
+    records, notes, found = mouse_block(block_path)
     anomalies = sum(1 for n in notes if n.startswith("!"))
     traces = json.load(open(traces_path))
-    if legacy:
+    table = {"legacy": LEGACY_EXPECT, "nowheel": NOWHEEL_EXPECT}.get(legacy)
+    if table is not None:
         for trace in traces:
-            trace["expect"] = LEGACY_EXPECT.get(trace["name"], "?")
-    lines = [f"records={len(records)} anomalies={anomalies} source={'present' if match else 'missing'}"]
-    if legacy:
+            trace["expect"] = table.get(trace["name"], "?")
+    lines = [f"records={len(records)} anomalies={anomalies} source={'present' if found else 'missing'}"]
+    if table is not None:
         final = next((r[3] for r in reversed(records) if r[0] == "m"), None)
-        lines.append(f"expectations=legacy final_buttons={final} (0 = no stuck buttons)")
+        lines.append(f"expectations={legacy} final_buttons={final} (0 = no stuck buttons)")
     lines += notes
     starts = []
     for trace in traces:
@@ -437,7 +470,23 @@ def selftest():
         got = wctl_max(text, x0, y0)
         if got != want:
             raise SystemExit(f"selftest: wctl_max({x0},{y0}) = {got!r}, want {want!r} in {text!r}")
-    print(f"selftest ok: {len(cases)} wctl cases, 2 drawstress cases")
+    nowheel = {"wheel-up": "(none)", "wheel-down": "(none)", "wheel-left-held": "1,0",
+               "hover-unfocused-wheel": "(none)"}
+    for name, legacy in LEGACY_EXPECT.items():
+        want = nowheel.get(name, legacy)
+        if NOWHEEL_EXPECT[name] != want:
+            raise SystemExit(f"selftest: NOWHEEL_EXPECT[{name}] = {NOWHEEL_EXPECT[name]!r}, want {want!r}")
+    if set(NOWHEEL_EXPECT) != {t[0] for t in TRACES}:
+        raise SystemExit("selftest: NOWHEEL_EXPECT does not name every trace")
+    import tempfile
+    block = (b"R9EV-MOUSE-BEGIN\r\n# header\nm 1 2 0 5\nm 1 2 8 6\nm 1 2 0 7\nr 0 0 0 8\n"
+             b"m 3 4 17 9 0 12\nm 3 4 1 10\nR9EV-MOUSE-END\n")
+    with tempfile.NamedTemporaryFile(suffix=".txt") as handle:
+        handle.write(block)
+        handle.flush()
+        if wheel_records(handle.name) != 2:
+            raise SystemExit(f"selftest: wheel_records = {wheel_records(handle.name)}, want 2")
+    print(f"selftest ok: {len(cases)} wctl cases, 2 drawstress cases, {len(NOWHEEL_EXPECT)} no-wheel traces, wheel-records")
 
 
 def serial_pump(sock_path, log_path, fifo_path):
@@ -527,7 +576,13 @@ def main(argv):
         print(png_colors(target, tuple(int(v) for v in argv[3:7])))
         return
     if command == "decode-mouse":
-        decode_mouse(target, argv[3], argv[4], argv[5:] == ["legacy"])
+        mode = argv[5] if len(argv) > 5 else None
+        if mode not in (None, "legacy", "nowheel"):
+            raise SystemExit(f"qmp: decode-mouse: unknown expectations {mode!r}")
+        decode_mouse(target, argv[3], argv[4], mode)
+        return
+    if command == "wheel-records":
+        print(wheel_records(target))
         return
     if command == "compare-traces":
         compare_traces(target, argv[3], argv[4])

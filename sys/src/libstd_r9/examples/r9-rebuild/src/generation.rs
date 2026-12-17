@@ -1665,6 +1665,7 @@ mod desktop_tests {
             |raw| raw.shadow_offset_x = 3,
             |raw| raw.theme_border_width = 3,
             |raw| raw.scroll_invert = true,
+            |raw| raw.scroll_wheel_enable = false,
             |raw| raw.font_antialias = true,
         ];
         for (index, mutate) in mutations.into_iter().enumerate() {
