@@ -6,6 +6,252 @@ approve it. Branch `proposal/pgrp-mounts-ds`, based on
 then the code. `PGRP-MOUNTS-DS-kernel.diff` holds the whole change for
 review.
 
+## Owner decisions (2026-12-17)
+
+The owner approved the base diff and kept today's full route-cache
+rebuild. There is no out-of-lock allocation for now. The 512-entry limit
+first requested was dropped before it was committed, because mesh-scale
+namespaces need thousands of mounts. The scale work below replaces it.
+Each item is its own commit for owner review, collected in
+`PGRP-MOUNTS-SCALE-kernel.diff`, which is `git diff 0245cf1b`.
+
+## Scale
+
+### (a) Route caches and growable head buckets (two commits)
+
+**a1. The rebuild walks only unions.** Owner decision 2 keeps the
+rebuild of every union's route cache after each bind. Before this
+commit, the rebuild walked every point, which cost O(points) per bind
+and O(n²) to build a large table. A 100k-point test could not run.
+
+- A point with one member never has a cache: `union_for` returns None
+  below two members.
+- The table now keeps `unions`, a Roaring set of the points with two or
+  more members, and walks only that.
+- The factory calls are identical, in the same slab order. Every
+  single-member point already held `union: None`.
+- `port/tests/pgrp_union_cache_test.rs` (factory installed, 1500 random
+  ops) checks the cache rules: every union has a cache after a bind, a
+  copy has none, and a by-source unmount rebuilds only that point. It
+  passes on the old and the new code.
+- Unions still cost O(unions) factory calls per bind, which is inherent
+  to decision 2.
+
+**a2. Buckets resize by load.**
+
+- The table starts at Harvey's 32 buckets.
+- It doubles (full rehash) when points exceed 4 × buckets.
+- It halves when points fall below the bucket count, and never goes below
+  32.
+- Why shrink with hysteresis rather than never shrink: a table that once
+  held 100k points would otherwise keep a 32k-bucket head (768 KiB)
+  forever. The 4:1 gap between the grow line (load 4) and the shrink line
+  (load 1) means a resize leaves load at about 2. The next resize then
+  needs Θ(buckets) binds or unmounts, so rehash cost is amortised O(1)
+  and there is no thrash at a boundary.
+- An RFNAMEG copy keeps its parent's bucket count.
+- Creation order is untouched, because ordered walks never look at
+  buckets.
+- **Allocation:** the new head Vec (buckets × 24 B, plus Roaring boxes for
+  any bucket past 4) is allocated under the namespace lock. The rank rules
+  allow it: the pgrp lock is unranked and `HeapAlloc` is rank 80, the same
+  as slab growth. A rehash is O(points) under the MCS spin lock. The worst
+  bind measured at 100k points was 1.9 ms. At 1M points expect about
+  20 ms. Moving rehash out of the lock would need the H23 reserve pattern
+  and arch call-site changes (decision 3 says not now).
+- **Tests:** `head_buckets_grow_and_shrink_with_hysteresis` checks the
+  exact boundaries: 32, then 64 at 129 points, then 256 at 1000, back to
+  128 below 256 points, and a floor of 32. `ten_thousand_points_resolve`
+  and `a_hundred_thousand_points_resolve` check every hit, a miss per
+  point, snapshot creation order, copy and teardown. The VecOracle random
+  test passes, and its tables now cross several resizes.
+
+Measured, release, loaded host. The scale rows bind MREPL points (one
+member each):
+
+| points | buckets | bind/op | worst bind (incl. rehash) | hit | miss |
+|---:|---:|---:|---:|---:|---:|
+| 1,000 | 256 | 614 ns | 88 µs | 17.1 ns | 23.5 ns |
+| 10,000 | 4,096 | 599 ns | 201 µs | 21.7 ns | 20.3 ns |
+| 100,000 | 32,768 | 727 ns | 1.9 ms | 58.5 ns | 59.4 ns |
+
+Hits at 100k are dominated by cache misses: the slab is ~30 MB.
+
+### (b) Hard limit: MAX_NS_MOUNTS = 1,048,576 chain entries
+
+- **What it counts.** The limit counts what the migration snapshot counts:
+  `mount_snapshot`, and so `ns_mounts`, emits one record per chain entry,
+  including each union's underlying directory.
+- **How it is kept.** `Pgrp` keeps an exact entry counter (O(1) per op,
+  updated on bind, unmount, teardown and copy). A bind computes the
+  table's size afterwards: MREPL leaves the point 1 entry, a new union
+  point is 2, and a member added to an existing point is +1. If that
+  exceeds the limit, the bind returns `Err(("bind: mount table full",
+  source))` (`pgrp::EMOUNTFULL`). The check runs after the existing
+  validation and before a mountid is spent. The table is unchanged and
+  the source chan goes back to the caller, which closes it after the lock
+  (both arches already do so for every refused bind or mount). mount(2)
+  does not label anything on that path.
+- **The error string.** Harvey has no mount-table limit, so there is no
+  donor string. The text follows r9's `bind:` prefix for every cmount
+  refusal ("bind: bad order bits", "bind: mount dir/file mismatch"), and
+  mount(2) reports through the same path. The wording follows Harvey
+  error.h's style for an exhausted table (Enofd "no free file
+  descriptors", Enoswap "swap space full").
+- **Test hook.** `Pgrp::with_mount_limit(n)` is `#[doc(hidden)]`, and
+  copies and RFCNAMEG groups inherit it. 1M entries is about 300 MB of
+  slab on a host, so the tests use small limits.
+- **Tests:** `a_bind_past_the_entry_limit_fails_cleanly` (each refusal
+  kind hands the source back, spends no mountid, and leaves ns and
+  snapshot unchanged; an MREPL at the limit still succeeds),
+  `unmount_frees_room_under_the_limit` (whole point, by source, and
+  teardown resetting the count), and
+  `a_fork_copy_at_the_limit_is_full_and_independent` (RFNAMEG copy and
+  RFCNAMEG). The oracle applies the same rule, and the random test
+  gained runs at limits of 300 and 97.
+
+### (c)+(d) Snapshot wire v2 (one commit)
+
+`R9PSNAP1` versions per header, and the decoder refused any version other
+than `MIG_WIRE_VERSION` (1). This commit adds `PSNAP_WIRE_VERSION = 2`
+for the process snapshot only. The other headers stay at 1.
+
+- **Header.** v2 carries `fd_count` and `ns_mount_count` as u32 at 36 and
+  40, with 22..28 zero. `decode`/`decode_versioned` accept v1 (u16 at 22
+  and 24, with the v1 reserved bytes checked as before) and v2.
+  `encode_as(.., 1)` still writes v1 for an older peer and refuses counts
+  past u16.
+- **Records.** `NsMountEntry.mount_slot` and `SnapFdRecord.mount_slot`
+  become u32 with the **high half in bytes v1 reserved as zero**: 12..14
+  of the mount record header, and 62..64 of the fd record. The common
+  free tail of all three fd kinds is 52..64, so `LEN` stays 64, pinned by
+  a const assert. So every v1 record is a v2 record, and a slot below
+  65,536 encodes as the v1 bytes. Version dispatch is needed only in the
+  header, and migd's stored raw `ns_blob` needs no rewrite.
+  `encode_proc_snap_as(.., 1)` refuses a slot past u16.
+- **Why (c) and (d) are one commit.** They share one header version.
+  Splitting them would mean two version bumps or an unshipped
+  intermediate format.
+- **Callers.** The arch capture now numbers slots as u32 (it was
+  `u16::try_from(slot) else break`, which silently dropped entries past
+  65,535). migd's sim builds u32 counts.
+- **Tests.**
+  - `port/tests/proc_snap_wire_v2_test.rs`: a full snapshot at the caps
+    round trips as v2 and as v1, with identical record bytes; slots
+    70,000 to 70,299 travel in v2 and are refused for v1; a hand-built v1
+    mount record decodes and re-encodes byte-identically; over-cap counts
+    are refused.
+  - `migration_wire_test`: pinned v1 and v2 header layouts, version 3
+    refused, forged over-cap counts refused in both versions, fd slots
+    70,000 and u32::MAX round tripping in 64 bytes. The reserved-byte
+    sweep is updated for the v2 layout: 22..28 and 44..64, with 62..64
+    now the slot's high half.
+
+**STOP on raising MAX_SNAP_NS_MOUNTS to 1,048,576.** It stays 512. The
+format above carries 1M, but two existing limits make a 1M-entry snapshot
+unreachable in practice:
+
+1. **The target installs a snapshot in one write.** migd's
+   `sessions/<sid>/snap` accepts exactly one Twrite at offset 0 holding
+   the whole stream (`vfs.rs` `install_snapshot_bytes`). A Twrite is at
+   most msize − IOHDRSZ, and devmnt caps msize at 1 MiB (`MSIZE_MAX`). The
+   default is 8 KiB. So the whole snapshot must fit in about 1 MiB: about
+   12k mount entries at 64 to 80 B, less whatever the fd records take.
+   At the 8 KiB default msize, even today's 512 entries (about 40 KiB)
+   do not fit.
+2. **The source re-captures on every read.** devproc's `SLOT_SNAP`
+   re-runs `capture_proc_snap` and `encode_proc_snap` on every read call,
+   and serves the requested offset out of a fresh blob. A blob of B bytes
+   read in R-byte pieces costs B/R full captures. Each capture walks the
+   pgrp under its lock and holds about 3× B of heap: the
+   `ProcSnapData` records, `ns_blob`, and the final copy. Local reads go
+   through the syscall layer in 256 KiB `MAX_IO_PIN` windows, so an 80 MiB
+   blob is about 320 captures; over 9P at 8 KiB it is about 10k.
+   `/proc/n/ns` has the same per-read rebuild (`ns_text`).
+
+**Worst-case size.** A mount entry is 16 B + pad8(spec) + pad8(point).
+
+| case | per entry | 1M entries |
+|---|---:|---:|
+| typical, 16 to 32-byte paths | ~64 to 80 B | 64 to 80 MiB |
+| 255-byte paths | 528 B | ~528 MiB |
+| field cap (`ns_blob_bytes: u32`) | | 4 GiB |
+
+The only other byte cap, `MAX_ROARING_STREAM_BYTES = 8 MiB`, applies to
+the dirty map, not the snapshot. Full fd records stay at 4096 × 64 =
+256 KiB.
+
+**Options for the owner:**
+
+- **A. Raise the cap to what one write carries** (about 8k entries at a
+  1 MiB msize). No protocol change, and larger namespaces stay
+  non-migratable.
+- **B. Chunked snap.** devproc captures once per open and serves offsets
+  from the cached blob, freeing it at clunk. migd accepts sequential
+  writes and installs on clunk or a `commit` ctl. 1M becomes reachable,
+  but the kernel then holds up to the blob size per open snapshot, and a
+  new per-snapshot byte cap is needed (for example 256 MiB). That memory
+  cap is the owner's to set.
+- **C. Stream the namespace separately**, as a `/proc/n/nssnap` of
+  records encoded lazily from a frozen `deep_copy` of the table. No
+  full-size blob in the kernel and the most scalable, but the most design
+  work.
+- **D. Migrate the namespace by recipe.** Replay `/proc/n/ns` on the
+  target, and the snapshot carries only fd → mount_slot references. This
+  is streamable once `ns_text` is served incrementally.
+
+### fd scale
+
+MAX_SNAP_FDS and FD_LIMIT stay 4096, keeping the H23 tie, and arch
+`MAX_FDS` is unchanged. r9 servers run one process per connection, so no
+current server needs thousands of fds per process. The v2 format already
+carries u32 `fd_count` and u32 fd mount slots, so raising the fd limit
+later is a one-constant change to `MAX_SNAP_FDS`, which `FD_LIMIT`
+follows, once a server design or per-user accounting needs it. The
+transfer limit above applies here too: a full 4096-fd table is 256 KiB of
+records, so it can only be installed over a link negotiated at
+msize ≥ 256 KiB plus the rest of the snapshot.
+
+### Scale commits and results (host only, no QEMU)
+
+| commit | change | diffstat |
+|---|---|---|
+| 04354211 | a1: union-only route-cache rebuild | 2 files, +154/−53 |
+| da765074 | a2: growable head buckets | 3 files, +152/−12 |
+| ce0218d8 | b: MAX_NS_MOUNTS limit | 2 files, +142/−9 |
+| de83164f | c+d: snapshot wire v2 | 8 files, +297/−42 |
+
+`PGRP-MOUNTS-SCALE-kernel.diff` is `git diff 0245cf1b -- ds port aarch64
+x86_64 sys tools`: 11 files, +745/−116.
+
+- `cargo xtask test`: exit 0, 184 suites, 3661 passed, 0 failed.
+  - The first run hit one failure in `qlock::tests::contenders_park_and_every_increment_lands`,
+    a timing assertion ("some contender parked") on this loaded host.
+    That file is untouched here. The test passed 5 of 5 times alone, and
+    the full re-run was green.
+- `cargo xtask clippy`: exit 0 on default, aarch64 virtshell, aarch64
+  virtdesktop and x86-64 q35cpu. The only warning in a touched file is
+  the existing `result_large_err` on `bind_reclaim`.
+- migd (`sys/src/libstd_r9/examples/migd`, `cargo test`): all pass. This
+  covers the v2 header in the sim and vfs tests.
+- mig-verify (`tools/mig-verify`, `cargo test --no-fail-fast`): 3 failures.
+  `m8_proc_live_swap` fails 2 tests with "commit without a committed
+  Treclaim(LIVE_SWAP)", and `m8_security_and_rollback` fails
+  `trekey_drains_the_retiring_generation_before_key_retirement`. These are
+  **pre-existing**: the same 3 fail with pgrp, ds, migration_wire,
+  proc_mig, arch proc_mig and migd sim all checked out at a8807d0e.
+  `cargo xtask test` does not run either standalone workspace.
+
+### Remaining scale risks (not changed)
+
+- `label_mount` scans every entry once per mount(2): O(entries).
+- `ns_text` and `mount_snapshot` sort all points and lines, and are
+  rebuilt per read.
+- An RFNAMEG `deep_copy` of a huge table dups every chan under the
+  parent's lock. At 100k points that is about 30 MB copied under a spin
+  lock.
+- `take_mount_chans` sorts every point by creation order at teardown.
+
 ## Today
 
 `Pgrp` (port/src/pgrp.rs) holds `mounts: Vec<MountPoint>`, plus

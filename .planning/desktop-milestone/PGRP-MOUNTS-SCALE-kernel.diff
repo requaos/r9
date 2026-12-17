@@ -1,0 +1,1320 @@
+diff --git a/aarch64/src/proc_mig.rs b/aarch64/src/proc_mig.rs
+index cc02c793..32de6094 100644
+--- a/aarch64/src/proc_mig.rs
++++ b/aarch64/src/proc_mig.rs
+@@ -509,7 +509,7 @@ impl ProcMigHooks for Hooks {
+             let node = LockNode::new();
+             let guard = pgrp.lock(&node);
+             for (slot, (spec, mount_point)) in guard.mount_snapshot().into_iter().enumerate() {
+-                let Ok(mount_slot) = u16::try_from(slot) else { break };
++                let Ok(mount_slot) = u32::try_from(slot) else { break };
+                 ns_mounts.push(NsMountEntry { mount_slot, flags: 0, spec, mount_point });
+             }
+         }
+diff --git a/port/src/migration_wire.rs b/port/src/migration_wire.rs
+index 70d3d911..d62da818 100644
+--- a/port/src/migration_wire.rs
++++ b/port/src/migration_wire.rs
+@@ -520,14 +520,21 @@ impl RoaringContainerHdr {
+ // 2. Process snapshot (`/proc/<pid>/snap`)
+ // ---------------------------------------------------------------------------
+ 
++/// `R9PSNAP1` header versions: 1 carries u16 fd and mount counts at 22 and
++/// 24; 2 carries them as u32 at 36 and 40 (22..28 zero).  The records are
++/// the same in both: their u32 mount slots keep the high half in bytes v1
++/// reserved as zero, so every v1 record is a v2 record.
++pub const PSNAP_WIRE_V1: u16 = 1;
++pub const PSNAP_WIRE_VERSION: u16 = 2;
++
+ #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+ pub struct ProcSnapHeader {
+     pub arch: MigArch,
+     pub proc_sec_flags: u32,
+     pub pid: u32,
+     pub thread_count: u16,
+-    pub fd_count: u16,
+-    pub ns_mount_count: u16,
++    pub fd_count: u32,
++    pub ns_mount_count: u32,
+     pub ureg_blob_bytes: u32,
+     pub ns_blob_bytes: u32,
+ }
+@@ -536,6 +543,12 @@ impl ProcSnapHeader {
+     pub const LEN: usize = 64;
+ 
+     pub fn encode(&self, out: &mut [u8]) -> Result<usize, MigWireError> {
++        self.encode_as(out, PSNAP_WIRE_VERSION)
++    }
++
++    /// Encode as `version` (a v1 header for an older peer refuses counts
++    /// past u16).
++    pub fn encode_as(&self, out: &mut [u8], version: u16) -> Result<usize, MigWireError> {
+         if out.len() < Self::LEN {
+             return Err(MigWireError::BufferTooSmall { needed: Self::LEN, got: out.len() });
+         }
+@@ -543,19 +556,36 @@ impl ProcSnapHeader {
+ 
+         out[..Self::LEN].fill(0);
+         out[0..8].copy_from_slice(&R9_PSNAP_MAGIC);
+-        out[8..10].copy_from_slice(&MIG_WIRE_VERSION.to_le_bytes());
++        out[8..10].copy_from_slice(&version.to_le_bytes());
+         out[10..12].copy_from_slice(&(self.arch as u16).to_le_bytes());
+         out[12..16].copy_from_slice(&self.proc_sec_flags.to_le_bytes());
+         out[16..20].copy_from_slice(&self.pid.to_le_bytes());
+         out[20..22].copy_from_slice(&self.thread_count.to_le_bytes());
+-        out[22..24].copy_from_slice(&self.fd_count.to_le_bytes());
+-        out[24..26].copy_from_slice(&self.ns_mount_count.to_le_bytes());
++        match version {
++            PSNAP_WIRE_V1 => {
++                let narrow = |n: u32| {
++                    u16::try_from(n).map_err(|_| MigWireError::CountExceedsCeiling { count: n, max: u16::MAX as u32 })
++                };
++                out[22..24].copy_from_slice(&narrow(self.fd_count)?.to_le_bytes());
++                out[24..26].copy_from_slice(&narrow(self.ns_mount_count)?.to_le_bytes());
++            }
++            PSNAP_WIRE_VERSION => {
++                out[36..40].copy_from_slice(&self.fd_count.to_le_bytes());
++                out[40..44].copy_from_slice(&self.ns_mount_count.to_le_bytes());
++            }
++            v => return Err(MigWireError::UnsupportedVersion(v)),
++        }
+         out[28..32].copy_from_slice(&self.ureg_blob_bytes.to_le_bytes());
+         out[32..36].copy_from_slice(&self.ns_blob_bytes.to_le_bytes());
+         Ok(Self::LEN)
+     }
+ 
+     pub fn decode(buf: &[u8]) -> Result<Self, MigWireError> {
++        Self::decode_versioned(buf).map(|(hdr, _)| hdr)
++    }
++
++    /// The header and the version it was written as (1 or 2).
++    pub fn decode_versioned(buf: &[u8]) -> Result<(Self, u16), MigWireError> {
+         if buf.len() < Self::LEN {
+             return Err(MigWireError::BufferTooSmall { needed: Self::LEN, got: buf.len() });
+         }
+@@ -563,24 +593,32 @@ impl ProcSnapHeader {
+             return Err(MigWireError::BadMagic);
+         }
+         let ver = read_u16_le(buf, 8);
+-        if ver != MIG_WIRE_VERSION {
+-            return Err(MigWireError::UnsupportedVersion(ver));
+-        }
+-        check_all_zero(&buf[26..28])?;
+-        check_all_zero(&buf[36..64])?;
++        let (fd_count, ns_mount_count) = match ver {
++            PSNAP_WIRE_V1 => {
++                check_all_zero(&buf[26..28])?;
++                check_all_zero(&buf[36..64])?;
++                (read_u16_le(buf, 22) as u32, read_u16_le(buf, 24) as u32)
++            }
++            PSNAP_WIRE_VERSION => {
++                check_all_zero(&buf[22..28])?;
++                check_all_zero(&buf[44..64])?;
++                (read_u32_le(buf, 36), read_u32_le(buf, 40))
++            }
++            v => return Err(MigWireError::UnsupportedVersion(v)),
++        };
+ 
+         let hdr = Self {
+             arch: MigArch::from_u16(read_u16_le(buf, 10))?,
+             proc_sec_flags: read_u32_le(buf, 12),
+             pid: read_u32_le(buf, 16),
+             thread_count: read_u16_le(buf, 20),
+-            fd_count: read_u16_le(buf, 22),
+-            ns_mount_count: read_u16_le(buf, 24),
++            fd_count,
++            ns_mount_count,
+             ureg_blob_bytes: read_u32_le(buf, 28),
+             ns_blob_bytes: read_u32_le(buf, 32),
+         };
+         hdr.validate()?;
+-        Ok(hdr)
++        Ok((hdr, ver))
+     }
+ 
+     pub fn validate(&self) -> Result<(), MigWireError> {
+@@ -596,15 +634,15 @@ impl ProcSnapHeader {
+                 max: MAX_SNAP_THREADS as u32,
+             });
+         }
+-        if self.fd_count > MAX_SNAP_FDS {
++        if self.fd_count > MAX_SNAP_FDS as u32 {
+             return Err(MigWireError::CountExceedsCeiling {
+-                count: self.fd_count as u32,
++                count: self.fd_count,
+                 max: MAX_SNAP_FDS as u32,
+             });
+         }
+-        if self.ns_mount_count > MAX_SNAP_NS_MOUNTS {
++        if self.ns_mount_count > MAX_SNAP_NS_MOUNTS as u32 {
+             return Err(MigWireError::CountExceedsCeiling {
+-                count: self.ns_mount_count as u32,
++                count: self.ns_mount_count,
+                 max: MAX_SNAP_NS_MOUNTS as u32,
+             });
+         }
+@@ -643,7 +681,8 @@ pub const FD_KIND_LOCAL_DEV: u8 = 3;
+ pub struct SnapFdRecord {
+     pub fd: u32,
+     pub open_mode: u8,
+-    pub mount_slot: u16,
++    /// Low half at 6..8, high half at 62..64 (zero in every v1 record).
++    pub mount_slot: u32,
+     pub offset: u64,
+     pub payload: SnapFdPayload,
+ }
+@@ -660,7 +699,8 @@ impl SnapFdRecord {
+         out[..Self::LEN].fill(0);
+         out[0..4].copy_from_slice(&self.fd.to_le_bytes());
+         out[5] = self.open_mode;
+-        out[6..8].copy_from_slice(&self.mount_slot.to_le_bytes());
++        out[6..8].copy_from_slice(&(self.mount_slot as u16).to_le_bytes());
++        out[62..64].copy_from_slice(&((self.mount_slot >> 16) as u16).to_le_bytes());
+         out[8..16].copy_from_slice(&self.offset.to_le_bytes());
+ 
+         match self.payload {
+@@ -696,12 +736,12 @@ impl SnapFdRecord {
+         let fd = read_u32_le(buf, 0);
+         let kind = buf[4];
+         let open_mode = buf[5];
+-        let mount_slot = read_u16_le(buf, 6);
++        let mount_slot = read_u16_le(buf, 6) as u32 | (read_u16_le(buf, 62) as u32) << 16;
+         let offset = read_u64_le(buf, 8);
+ 
+         let payload = match kind {
+             FD_KIND_STATEFUL => {
+-                check_all_zero(&buf[34..64])?;
++                check_all_zero(&buf[34..62])?;
+                 if buf[33] > 1 {
+                     return Err(MigWireError::NonZeroReserved);
+                 }
+@@ -713,11 +753,11 @@ impl SnapFdRecord {
+                 }
+             }
+             FD_KIND_STATELESS => {
+-                check_all_zero(&buf[16 + STATELESS_CAP_LEN..64])?;
++                check_all_zero(&buf[16 + STATELESS_CAP_LEN..62])?;
+                 SnapFdPayload::Stateless { cap: StatelessCap::from_wire(&read_arr(buf, 16)) }
+             }
+             FD_KIND_LOCAL_DEV => {
+-                check_all_zero(&buf[18..64])?;
++                check_all_zero(&buf[18..62])?;
+                 SnapFdPayload::LocalSynthetic { dev_letter: buf[16], sub_kind: buf[17] }
+             }
+             other => return Err(MigWireError::InvalidFdRecordKind(other)),
+@@ -1439,6 +1479,7 @@ const _: [(); 64] = [(); DirtySegmentDesc::LEN];
+ const _: [(); 16] = [(); RoaringContainerHdr::LEN];
+ const _: [(); 64] = [(); ProcSnapHeader::LEN];
+ const _: [(); 64] = [(); SnapFdRecord::LEN];
++const _: () = assert!(16 + STATELESS_CAP_LEN <= 62, "the mount slot's high half sits at 62..64");
+ const _: [(); 64] = [(); GpuStateHeader::LEN];
+ const _: [(); 64] = [(); GpuResourceDesc::LEN];
+ const _: [(); 64] = [(); VenusReplayHeader::LEN];
+diff --git a/port/src/pgrp.rs b/port/src/pgrp.rs
+index 69d5b688..77001723 100644
+--- a/port/src/pgrp.rs
++++ b/port/src/pgrp.rs
+@@ -18,8 +18,9 @@
+ //! session — the donor's mntalloc.id++).
+ //!
+ //! The table is Harvey's shape on ds/: the points (Mheads) live in a
+-//! `ChunkedSlab` and MNTHASH buckets of slab indices (`ClientSet`s, inline
+-//! up to four) find them by identity.  Slots are reused, mountids never are;
++//! `ChunkedSlab` and hash buckets of slab indices (`ClientSet`s, inline up
++//! to four; Harvey's 32 MNTHASH to start, resized by load) find them by
++//! identity.  Slots are reused, mountids never are;
+ //! ordered walks go by each point's creation mountid, the old Vec order.
+ //!
+ //! The group is shared state: Proc holds it as `Arc<Lock<Pgrp>>` (the arch
+@@ -35,6 +36,7 @@ use alloc::sync::Arc;
+ use alloc::vec::Vec;
+ 
+ use ds::clientset::ClientSet;
++use ds::roaring::RoaringBitmap;
+ use ds::slab::chunked::ChunkedSlab;
+ use ds::tpht::feistel::mix32;
+ 
+@@ -67,8 +69,17 @@ fn union_factory() -> Option<UnionFactory> {
+ /// cmount's QTDIR-xor check needs.
+ const QTDIR: u8 = 0x80;
+ 
+-/// Head buckets (Harvey MNTLOG 5).
++/// The fewest head buckets (Harvey MNTLOG 5).  The table doubles past
++/// GROW_LOAD points per bucket and halves below one, never under MNTHASH.
+ const MNTHASH: usize = 32;
++const GROW_LOAD: usize = 4;
++
++/// The most chain entries a table holds (underlying directories included:
++/// the unit `mount_snapshot` emits).
++pub const MAX_NS_MOUNTS: usize = 1_048_576;
++
++/// A bind or mount that would take the table past its limit.
++pub const EMOUNTFULL: &str = "bind: mount table full";
+ const POINT_CHUNK: usize = 8;
+ 
+ /// A mount point (the donor's Mhead): the mount-point chan (identity
+@@ -90,8 +101,14 @@ struct MountPoint {
+ /// copied independently by rfork.
+ pub struct Pgrp {
+     points: ChunkedSlab<MountPoint, POINT_CHUNK>,
+-    /// MNTHASH buckets of `points` indices; empty until the first bind.
++    /// Buckets of `points` indices, a power of two from MNTHASH up; empty
++    /// until the first bind.
+     heads: Vec<ClientSet>,
++    /// The `points` whose chain has two or more members (a union).
++    unions: RoaringBitmap,
++    /// Chain entries across every point, and the most allowed.
++    entries: usize,
++    limit: usize,
+     next_mountid: u64,
+     /// The donor's `pg->noattach` (RFNOMNT): no mount, and `#` names only
+     /// for `| d e c p`.  Inherited by every group made from this one.
+@@ -154,11 +171,21 @@ fn same_point(a: &Chan, b: &Chan) -> bool {
+     a.dev == b.dev && a.devno == b.devno && a.qid.path == b.qid.path
+ }
+ 
+-/// The head bucket of a point identity (`same_point`'s fields).
++/// The hash of a point identity (`same_point`'s fields); a table of `n`
++/// buckets (a power of two) uses its low bits.
+ fn mhash(c: &Chan) -> usize {
+     let path = c.qid.path as u32 ^ (c.qid.path >> 32) as u32;
+-    let h = mix32(path ^ c.devno.rotate_left(16) ^ (c.dev as u32).wrapping_mul(0x9E37_79B9));
+-    h as usize & (MNTHASH - 1)
++    mix32(path ^ c.devno.rotate_left(16) ^ (c.dev as u32).wrapping_mul(0x9E37_79B9)) as usize
++}
++
++/// A head table of `n` buckets holding `points`' indices.
++fn heads_for(points: &ChunkedSlab<MountPoint, POINT_CHUNK>, n: usize) -> Vec<ClientSet> {
++    let mut heads = Vec::with_capacity(n);
++    heads.resize_with(n, ClientSet::new);
++    for (i, mp) in points.iter() {
++        heads[mhash(&mp.from) & (n - 1)].insert(i as u32);
++    }
++    heads
+ }
+ 
+ /// Whether a chain entry is the one a name stands for — the donor's
+@@ -208,13 +235,28 @@ fn chans_of(mp: MountPoint) -> Vec<Chan> {
+ 
+ impl Pgrp {
+     pub fn new() -> Pgrp {
+-        Pgrp { points: ChunkedSlab::new(), heads: Vec::new(), next_mountid: 1, noattach: false }
++        Pgrp {
++            points: ChunkedSlab::new(),
++            heads: Vec::new(),
++            unions: RoaringBitmap::new(),
++            next_mountid: 1,
++            noattach: false,
++            entries: 0,
++            limit: MAX_NS_MOUNTS,
++        }
++    }
++
++    /// A table refusing binds past `limit` entries (tests; MAX_NS_MOUNTS
++    /// is too big to fill on a host).  Copies keep it.
++    #[doc(hidden)]
++    pub fn with_mount_limit(limit: usize) -> Pgrp {
++        Pgrp { limit, ..Pgrp::new() }
+     }
+ 
+     /// The slab index of the point `c` stands on (findmount over MOUNTH).
+     fn find(&self, c: &Chan) -> Option<usize> {
+-        self.heads
+-            .get(mhash(c))?
++        let mask = self.heads.len().checked_sub(1)?;
++        self.heads[mhash(c) & mask]
+             .iter()
+             .map(|i| i as usize)
+             .find(|&i| self.points.get(i).is_some_and(|mp| same_point(&mp.from, c)))
+@@ -224,25 +266,60 @@ impl Pgrp {
+         self.points.get(self.find(c)?)
+     }
+ 
+-    fn insert_point(&mut self, mp: MountPoint) {
++    fn insert_point(&mut self, mp: MountPoint) -> usize {
+         let i = self.points.lowest_free();
+         self.points.grow_to_cover(i);
+-        let bucket = mhash(&mp.from);
++        let hash = mhash(&mp.from);
+         let placed = self.points.replace(i, mp);
+         debug_assert!(matches!(placed, Ok(None)), "mount table: a grown slot is free");
+         if self.heads.is_empty() {
+             self.heads.resize_with(MNTHASH, ClientSet::new);
+         }
+-        self.heads[bucket].insert(i as u32);
++        if self.points.len() > GROW_LOAD * self.heads.len() {
++            self.heads = heads_for(&self.points, 2 * self.heads.len());
++        } else {
++            let mask = self.heads.len() - 1;
++            self.heads[hash & mask].insert(i as u32);
++        }
++        i
+     }
+ 
+     fn remove_point(&mut self, i: usize) -> Option<MountPoint> {
+         let mp = self.points.take(i)?;
+-        let unlinked = self.heads.get_mut(mhash(&mp.from)).is_some_and(|b| b.remove(i as u32));
++        let mask = self.heads.len().wrapping_sub(1);
++        let unlinked = self.heads.get_mut(mhash(&mp.from) & mask).is_some_and(|b| b.remove(i as u32));
+         debug_assert!(unlinked, "mount table: a point is in its head bucket");
++        self.unions.remove(i as u32);
++        if self.heads.len() > MNTHASH && self.points.len() < self.heads.len() {
++            self.heads = heads_for(&self.points, self.heads.len() / 2);
++        }
+         Some(mp)
+     }
+ 
++    /// The head table's bucket count (0 before the first bind).
++    pub fn mount_buckets(&self) -> usize {
++        self.heads.len()
++    }
++
++    /// Keep `unions` = the points whose chain has two or more members.
++    fn track_union(&mut self, i: usize) {
++        match self.points.get(i) {
++            Some(mp) if mp.chain.len() >= 2 => self.unions.insert(i as u32),
++            _ => self.unions.remove(i as u32),
++        };
++    }
++
++    /// Every union's route cache, rebuilt (after each bind).  A point with
++    /// one member never has a cache, so only `unions` is walked.
++    fn rebuild_unions(&mut self) {
++        let (unions, points) = (&self.unions, &mut self.points);
++        for i in unions.iter() {
++            if let Some(point) = points.get_mut(i as usize) {
++                point.union = union_for(&point.chain);
++            }
++        }
++    }
++
+     /// The points' slab indices in creation order (the table order).
+     fn order(&self) -> Vec<usize> {
+         let mut order: Vec<(u64, usize)> = self.points.iter().map(|(i, mp)| (mp.created, i)).collect();
+@@ -253,7 +330,7 @@ impl Pgrp {
+     /// RFCNAMEG's fresh, empty group: it keeps this one's `noattach`, as
+     /// the donor's sysrfork does (`up->pgrp->noattach = opg->noattach`).
+     pub fn new_inheriting(&self) -> Pgrp {
+-        Pgrp { noattach: self.noattach, ..Pgrp::new() }
++        Pgrp { noattach: self.noattach, limit: self.limit, ..Pgrp::new() }
+     }
+ 
+     /// RFNOMNT is in force: `mount` and most `#` attaches are refused.
+@@ -351,6 +428,8 @@ impl Pgrp {
+             }
+         }
+         self.heads.clear();
++        self.unions = RoaringBitmap::new();
++        self.entries = 0;
+         out
+     }
+ 
+@@ -396,6 +475,17 @@ impl Pgrp {
+         if !matches!(order, MREPL | MBEFORE | MAFTER) {
+             return Err(("bind: bad order bits", from));
+         }
++        let held = self.point(target).map_or(0, |mp| mp.chain.len());
++        let after = self.entries - held
++            + match order {
++                MREPL => 1,
++                _ if held > 0 => held + 1,
++                _ => 2,
++            };
++        if after > self.limit {
++            return Err((EMOUNTFULL, from));
++        }
++        self.entries = after;
+         let id = self.next_mountid;
+         self.next_mountid += 1;
+         let entry = MountEntry {
+@@ -405,61 +495,40 @@ impl Pgrp {
+             label: None,
+         };
+         let mut evicted = Vec::new();
+-        match order {
+-            MREPL => {
+-                // cmount: mountfree the whole chain; the underlying
+-                // directory is NOT carried (a replaced point shadows
+-                // everything, including the dir it was bound over).
+-                let replaced = MountPoint {
+-                    from: target.dup(),
+-                    chain: alloc::vec![entry],
+-                    union: None,
+-                    created: id,
+-                };
+-                if let Some(slot) = self.find(target).and_then(|i| self.points.get_mut(i)) {
+-                    let old = core::mem::replace(slot, replaced);
+-                    slot.created = old.created;
+-                    evicted.push(old.from);
+-                    evicted.extend(old.chain.into_iter().map(|e| e.to));
+-                } else {
+-                    self.insert_point(replaced);
+-                }
+-            }
+-            MBEFORE => {
+-                if let Some(mp) = self.find(target).and_then(|i| self.points.get_mut(i)) {
++        let touched = match self.find(target).and_then(|i| Some((i, self.points.get_mut(i)?))) {
++            Some((i, mp)) => {
++                match order {
++                    MREPL => {
++                        // cmount: mountfree the whole chain; the underlying
++                        // directory is NOT carried (a replaced point shadows
++                        // everything, including the dir it was bound over).
++                        let created = mp.created;
++                        let replaced =
++                            MountPoint { from: target.dup(), chain: alloc::vec![entry], union: None, created };
++                        let old = core::mem::replace(mp, replaced);
++                        evicted.push(old.from);
++                        evicted.extend(old.chain.into_iter().map(|e| e.to));
++                    }
+                     // Head insertion (latest MBEFORE resolves first).
+-                    mp.chain.insert(0, entry);
+-                } else {
+-                    // First bind here: the underlying directory joins the
+-                    // union after the mounted chan (cmount's newmount(mhead,
+-                    // old, 0, 0)).
+-                    let underlying = MountEntry { to: target.dup(), mflag: 0, mountid: 0, label: None };
+-                    self.insert_point(MountPoint {
+-                        from: target.dup(),
+-                        chain: alloc::vec![entry, underlying],
+-                        union: None,
+-                        created: id,
+-                    });
++                    MBEFORE => mp.chain.insert(0, entry),
++                    _ => mp.chain.push(entry),
+                 }
++                i
+             }
+-            MAFTER => {
+-                if let Some(mp) = self.find(target).and_then(|i| self.points.get_mut(i)) {
+-                    mp.chain.push(entry);
+-                } else {
+-                    let underlying = MountEntry { to: target.dup(), mflag: 0, mountid: 0, label: None };
+-                    self.insert_point(MountPoint {
+-                        from: target.dup(),
+-                        chain: alloc::vec![underlying, entry],
+-                        union: None,
+-                        created: id,
+-                    });
+-                }
++            None => {
++                // A first non-MREPL bind: the underlying directory joins the
++                // union (cmount's newmount(mhead, old, 0, 0)).
++                let underlying = || MountEntry { to: target.dup(), mflag: 0, mountid: 0, label: None };
++                let chain = match order {
++                    MREPL => alloc::vec![entry],
++                    MBEFORE => alloc::vec![entry, underlying()],
++                    _ => alloc::vec![underlying(), entry],
++                };
++                self.insert_point(MountPoint { from: target.dup(), chain, union: None, created: id })
+             }
+-            _ => unreachable!("order bits validated above"),
+-        }
+-        for (_, point) in self.points.iter_mut() {
+-            point.union = union_for(&point.chain);
+-        }
++        };
++        self.track_union(touched);
++        self.rebuild_unions();
+         Ok((id, evicted))
+     }
+ 
+@@ -486,7 +555,11 @@ impl Pgrp {
+             return Err(not_a_point);
+         };
+         match from {
+-            None => self.remove_point(i).map(chans_of).ok_or(not_a_point),
++            None => {
++                let mp = self.remove_point(i).ok_or(not_a_point)?;
++                self.entries -= mp.chain.len();
++                Ok(chans_of(mp))
++            }
+             Some(c) => {
+                 let Some(mp) = self.points.get_mut(i) else { return Err(not_a_point) };
+                 // The underlying-directory chain entry (mountid 0) is not
+@@ -497,8 +570,10 @@ impl Pgrp {
+                     return Err("unmount: name not in union");
+                 };
+                 let entry = mp.chain.remove(j);
++                self.entries -= 1;
+                 if !mp.chain.is_empty() {
+                     mp.union = union_for(&mp.chain);
++                    self.track_union(i);
+                     return Ok(alloc::vec![entry.to]);
+                 }
+                 let mut removed = self.remove_point(i).map(chans_of).unwrap_or_default();
+@@ -540,8 +615,11 @@ impl Pgrp {
+         Pgrp {
+             points,
+             heads: self.heads.clone(),
++            unions: self.unions.clone(),
+             next_mountid: self.next_mountid,
+             noattach: self.noattach,
++            entries: self.entries,
++            limit: self.limit,
+         }
+     }
+ 
+diff --git a/port/src/proc_mig.rs b/port/src/proc_mig.rs
+index a098b549..43762b94 100644
+--- a/port/src/proc_mig.rs
++++ b/port/src/proc_mig.rs
+@@ -148,7 +148,7 @@ impl ProcSnapThread {
+ /// canonical spec (server/device path) and the mount point.
+ #[derive(Clone, Debug, Eq, PartialEq)]
+ pub struct NsMountEntry {
+-    pub mount_slot: u16,
++    pub mount_slot: u32,
+     /// Reserved for mount flags; zero until a flag is defined.
+     pub flags: u16,
+     pub spec: Vec<u8>,
+@@ -156,8 +156,9 @@ pub struct NsMountEntry {
+ }
+ 
+ impl NsMountEntry {
+-    /// `slot[2] flags[2] spec_len[4] point_len[4] reserved[4]`, then the two
+-    /// payloads each padded with zeros to an 8-byte boundary.
++    /// `slot_lo[2] flags[2] spec_len[4] point_len[4] slot_hi[2] reserved[2]`,
++    /// then the two payloads each padded with zeros to an 8-byte boundary
++    /// (`slot_hi` was reserved zero in wire v1).
+     pub const HDR_LEN: usize = 16;
+ 
+     pub fn wire_len(&self) -> usize {
+@@ -178,10 +179,11 @@ impl NsMountEntry {
+ 
+         let start = out.len();
+         out.resize(start + Self::HDR_LEN, 0);
+-        out[start..start + 2].copy_from_slice(&self.mount_slot.to_le_bytes());
++        out[start..start + 2].copy_from_slice(&(self.mount_slot as u16).to_le_bytes());
+         out[start + 2..start + 4].copy_from_slice(&self.flags.to_le_bytes());
+         out[start + 4..start + 8].copy_from_slice(&spec_len.to_le_bytes());
+         out[start + 8..start + 12].copy_from_slice(&point_len.to_le_bytes());
++        out[start + 12..start + 14].copy_from_slice(&((self.mount_slot >> 16) as u16).to_le_bytes());
+         push_padded(out, &self.spec);
+         push_padded(out, &self.mount_point);
+         Ok(())
+@@ -191,10 +193,11 @@ impl NsMountEntry {
+         if buf.len() < Self::HDR_LEN {
+             return Err("proc_mig: truncated mount record");
+         }
+-        if buf[12..16].iter().any(|&b| b != 0) {
++        if buf[14..16].iter().any(|&b| b != 0) {
+             return Err("proc_mig: malformed mount record");
+         }
+-        let mount_slot = u16::from_le_bytes(buf[0..2].try_into().unwrap());
++        let mount_slot = u16::from_le_bytes(buf[0..2].try_into().unwrap()) as u32
++            | (u16::from_le_bytes(buf[12..14].try_into().unwrap()) as u32) << 16;
+         let flags = u16::from_le_bytes(buf[2..4].try_into().unwrap());
+         if flags != 0 {
+             return Err("proc_mig: unknown mount-namespace flags");
+@@ -448,6 +451,18 @@ fn encode_container(out: &mut Vec<u8>, high_key: u32, lows: &[u16]) -> Result<()
+ /// Fails closed before any record is built for a private/non-swappable
+ /// process (`factotum`) and for a process that is not frozen.
+ pub fn encode_proc_snap(data: &ProcSnapData) -> Result<Vec<u8>> {
++    encode_proc_snap_as(data, crate::migration_wire::PSNAP_WIRE_VERSION)
++}
++
++/// [`encode_proc_snap`] as header `version`; a v1 stream (for an older
++/// peer) refuses counts and mount slots past u16.
++pub fn encode_proc_snap_as(data: &ProcSnapData, version: u16) -> Result<Vec<u8>> {
++    if version == crate::migration_wire::PSNAP_WIRE_V1
++        && (data.ns_mounts.iter().any(|m| m.mount_slot > u16::MAX as u32)
++            || data.fds.iter().any(|f| f.mount_slot > u16::MAX as u32))
++    {
++        return Err("proc_mig: a mount slot past u16 needs snapshot wire v2");
++    }
+     if (data.sec_flags & (PROC_SEC_PRIVATE | PROC_SEC_NOSWAP)) != 0 {
+         return Err(NON_MIGRATABLE);
+     }
+@@ -501,8 +516,8 @@ pub fn encode_proc_snap(data: &ProcSnapData) -> Result<Vec<u8>> {
+         proc_sec_flags: data.sec_flags,
+         pid: data.pid,
+         thread_count: data.threads.len() as u16,
+-        fd_count: data.fds.len() as u16,
+-        ns_mount_count: data.ns_mounts.len() as u16,
++        fd_count: data.fds.len() as u32,
++        ns_mount_count: data.ns_mounts.len() as u32,
+         ureg_blob_bytes: u32::try_from(ureg_blob.len())
+             .map_err(|_| "proc_mig: thread blob too big")?,
+         ns_blob_bytes: u32::try_from(ns_blob.len())
+@@ -510,7 +525,8 @@ pub fn encode_proc_snap(data: &ProcSnapData) -> Result<Vec<u8>> {
+     };
+ 
+     let mut out = vec![0u8; ProcSnapHeader::LEN];
+-    hdr.encode(&mut out[..ProcSnapHeader::LEN]).map_err(|_| "proc_mig: invalid snapshot header")?;
++    hdr.encode_as(&mut out[..ProcSnapHeader::LEN], version)
++        .map_err(|_| "proc_mig: invalid snapshot header")?;
+     out.extend_from_slice(&ureg_blob);
+     out.extend_from_slice(&fd_records);
+     out.extend_from_slice(&ns_blob);
+diff --git a/port/tests/migration_wire_test.rs b/port/tests/migration_wire_test.rs
+index 5f25b055..d6ea709a 100644
+--- a/port/tests/migration_wire_test.rs
++++ b/port/tests/migration_wire_test.rs
+@@ -368,23 +368,26 @@ fn mig_wire_rejects_nonzero_reserved_padding_on_every_struct() {
+     }
+ 
+     let snap = encoded(&proc_snap(), 64, ProcSnapHeader::encode);
+-    for off in 26..28 {
++    for off in (22..28).chain(44..64) {
+         expect_nonzero_reserved_at(&snap, off, ProcSnapHeader::decode);
+     }
+-    for off in 36..64 {
+-        expect_nonzero_reserved_at(&snap, off, ProcSnapHeader::decode);
++    let mut v1 = vec![0u8; 64];
++    proc_snap().encode_as(&mut v1, PSNAP_WIRE_V1).unwrap();
++    for off in (26..28).chain(36..64) {
++        expect_nonzero_reserved_at(&v1, off, ProcSnapHeader::decode);
+     }
+ 
++    // 62..64 is the mount slot's high half (wire v2), not reserved.
+     let stateful = encoded(&fd_stateful(), 64, SnapFdRecord::encode);
+-    for off in 34..64 {
++    for off in 34..62 {
+         expect_nonzero_reserved_at(&stateful, off, SnapFdRecord::decode);
+     }
+     let stateless = encoded(&fd_stateless(), 64, SnapFdRecord::encode);
+-    for off in 52..64 {
++    for off in 52..62 {
+         expect_nonzero_reserved_at(&stateless, off, SnapFdRecord::decode);
+     }
+     let local = encoded(&fd_local(), 64, SnapFdRecord::encode);
+-    for off in 18..64 {
++    for off in 18..62 {
+         expect_nonzero_reserved_at(&local, off, SnapFdRecord::decode);
+     }
+ 
+@@ -825,6 +828,66 @@ fn mig_wire_proc_snap_enforces_counts_and_alignments() {
+     assert_eq!(hdr.validate(), Err(MigWireError::UnknownFlags(hdr.proc_sec_flags)));
+ }
+ 
++/// Snapshot wire v2 (u32 fd/mount counts and mount slots): v2 is written,
++/// v1 is still read, both layouts are pinned, and a v1 header refuses
++/// counts it cannot carry.
++#[test]
++fn mig_wire_proc_snap_v2_writes_u32_counts_and_still_reads_v1() {
++    assert_eq!((PSNAP_WIRE_V1, PSNAP_WIRE_VERSION), (1, 2));
++    let hdr = proc_snap();
++    let v2 = encoded(&hdr, 64, ProcSnapHeader::encode);
++    assert_eq!(&v2[8..10], &2u16.to_le_bytes());
++    assert_eq!(&v2[36..40], &hdr.fd_count.to_le_bytes());
++    assert_eq!(&v2[40..44], &hdr.ns_mount_count.to_le_bytes());
++    assert!(v2[22..28].iter().all(|&b| b == 0));
++    assert_eq!(ProcSnapHeader::decode_versioned(&v2), Ok((hdr, 2)));
++
++    let mut v1 = vec![0u8; 64];
++    hdr.encode_as(&mut v1, PSNAP_WIRE_V1).unwrap();
++    assert_eq!(&v1[8..10], &1u16.to_le_bytes());
++    assert_eq!(&v1[22..24], &(hdr.fd_count as u16).to_le_bytes());
++    assert_eq!(&v1[24..26], &(hdr.ns_mount_count as u16).to_le_bytes());
++    assert!(v1[36..64].iter().all(|&b| b == 0));
++    assert_eq!(ProcSnapHeader::decode_versioned(&v1), Ok((hdr, 1)));
++    assert_eq!((&v1[..8], &v1[10..22]), (&v2[..8], &v2[10..22]), "the rest of the prefix is unchanged");
++
++    let mut v3 = v2.clone();
++    v3[8] = 3;
++    assert_eq!(ProcSnapHeader::decode(&v3), Err(MigWireError::UnsupportedVersion(3)));
++    assert_eq!(hdr.encode_as(&mut [0u8; 64], 3), Err(MigWireError::UnsupportedVersion(3)));
++
++    for version in [PSNAP_WIRE_V1, PSNAP_WIRE_VERSION] {
++        let mut over = hdr;
++        over.ns_mount_count = MAX_SNAP_NS_MOUNTS as u32 + 1;
++        assert!(matches!(over.encode_as(&mut [0u8; 64], version), Err(MigWireError::CountExceedsCeiling { .. })));
++        let mut forged = vec![0u8; 64];
++        hdr.encode_as(&mut forged, version).unwrap();
++        match version {
++            PSNAP_WIRE_V1 => forged[24..26].copy_from_slice(&(MAX_SNAP_NS_MOUNTS + 1).to_le_bytes()),
++            _ => forged[40..44].copy_from_slice(&(70_000u32).to_le_bytes()),
++        }
++        assert!(matches!(ProcSnapHeader::decode(&forged), Err(MigWireError::CountExceedsCeiling { .. })));
++    }
++}
++
++/// An fd record's mount slot is u32: the high half lives in bytes 62..64,
++/// which v1 kept zero, so a v1 record decodes unchanged and a slot past
++/// u16 (70,000) round trips in the same 64 bytes.
++#[test]
++fn mig_wire_snap_fd_mount_slot_is_u32_in_the_same_64_bytes() {
++    for base in [fd_stateful(), fd_stateless(), fd_local()] {
++        let v1 = encoded(&base, 64, SnapFdRecord::encode);
++        assert_eq!(&v1[62..64], &[0, 0], "a slot below 65,536 is the v1 layout");
++        let wide = SnapFdRecord { mount_slot: 70_000, ..base };
++        let buf = encoded(&wide, 64, SnapFdRecord::encode);
++        assert_eq!(&buf[6..8], &(70_000u32 as u16).to_le_bytes());
++        assert_eq!(&buf[62..64], &1u16.to_le_bytes());
++        assert_eq!(SnapFdRecord::decode(&buf), Ok(wide));
++        let top = SnapFdRecord { mount_slot: u32::MAX, ..base };
++        assert_eq!(SnapFdRecord::decode(&encoded(&top, 64, SnapFdRecord::encode)), Ok(top));
++    }
++}
++
+ #[test]
+ fn mig_wire_snap_fd_discriminates_stateful_stateless_and_local() {
+     let stateful = encoded(&fd_stateful(), 64, SnapFdRecord::encode);
+diff --git a/port/tests/pgrp_bench.rs b/port/tests/pgrp_bench.rs
+index 234e4ce5..0e730162 100644
+--- a/port/tests/pgrp_bench.rs
++++ b/port/tests/pgrp_bench.rs
+@@ -65,3 +65,41 @@ fn bench_mount_table() {
+         );
+     }
+ }
++
++#[test]
++#[ignore]
++fn bench_mount_table_at_scale() {
++    for n in [1_000u64, 10_000, 100_000] {
++        let mut pg = Pgrp::new();
++        let mut worst = 0u128;
++        let t = Instant::now();
++        for i in 0..n {
++            let one = Instant::now();
++            pg.bind(dir(DEV_ENV, i, b""), &point(i), pgrp::MREPL).unwrap();
++            worst = worst.max(one.elapsed().as_nanos());
++        }
++        let build = t.elapsed().as_nanos() as f64 / n as f64;
++        let probes: Vec<Chan> = (0..n).map(point).collect();
++        let misses: Vec<Chan> = (0..n).map(|i| dir(DEV_ROOT, 9_000_000 + i, b"/x")).collect();
++        let rounds = (2_000_000 / n).max(3);
++        let t = Instant::now();
++        for _ in 0..rounds {
++            for p in &probes {
++                black_box(pg.chain_at(black_box(p)));
++            }
++        }
++        let hit = t.elapsed().as_nanos() as f64 / (rounds * n) as f64;
++        let t = Instant::now();
++        for _ in 0..rounds {
++            for p in &misses {
++                black_box(pg.chain_at(black_box(p)));
++            }
++        }
++        let miss = t.elapsed().as_nanos() as f64 / (rounds * n) as f64;
++        println!(
++            "n={n:6} buckets={:6} bind/op={build:6.0}ns worst bind={:8.1}us hit={hit:6.1}ns miss={miss:6.1}ns",
++            pg.mount_buckets(),
++            worst as f64 / 1000.0
++        );
++    }
++}
+diff --git a/port/tests/pgrp_table_test.rs b/port/tests/pgrp_table_test.rs
+index 168d364f..363a2911 100644
+--- a/port/tests/pgrp_table_test.rs
++++ b/port/tests/pgrp_table_test.rs
+@@ -5,7 +5,7 @@
+ 
+ use port::dat::{Chan, MountEntry, MountLabel, Qid, DEV_ENV, DEV_PROC, DEV_ROOT};
+ use port::migration_wire::{MigArch, ProcSnapHeader};
+-use port::pgrp::{Pgrp, MAFTER, MBEFORE, MCACHE, MCREATE, MNT_MESH_SOFT, MORDER, MREPL};
++use port::pgrp::{Pgrp, EMOUNTFULL, MAX_NS_MOUNTS, MAFTER, MBEFORE, MCACHE, MCREATE, MNT_MESH_SOFT, MORDER, MREPL};
+ use port::proc_mig::{encode_proc_snap, NsMountEntry, ProcSnapData, ProcSnapThread};
+ use std::sync::Arc;
+ 
+@@ -46,6 +46,8 @@ struct OraclePoint {
+ struct VecOracle {
+     mounts: Vec<OraclePoint>,
+     next_mountid: u64,
++    /// The entry limit (scale b), checked by summing every chain.
++    limit: usize,
+ }
+ 
+ fn same_point(a: &Chan, b: &Chan) -> bool {
+@@ -88,7 +90,7 @@ fn dup_entry(e: &MountEntry) -> MountEntry {
+ 
+ impl VecOracle {
+     fn new() -> Self {
+-        VecOracle { mounts: Vec::new(), next_mountid: 1 }
++        VecOracle { mounts: Vec::new(), next_mountid: 1, limit: MAX_NS_MOUNTS }
+     }
+ 
+     fn bind(&mut self, from: Chan, target: &Chan, flag: u32) -> Result<(u64, Vec<Chan>), &'static str> {
+@@ -99,6 +101,16 @@ impl VecOracle {
+         if !matches!(order, MREPL | MBEFORE | MAFTER) {
+             return Err("bind: bad order bits");
+         }
++        let held = self.chain_at(target).map_or(0, <[MountEntry]>::len);
++        let entries: usize = self.mounts.iter().map(|m| m.chain.len()).sum();
++        let grow = match order {
++            MREPL => 1,
++            _ if held > 0 => held + 1,
++            _ => 2,
++        };
++        if entries - held + grow > self.limit {
++            return Err(EMOUNTFULL);
++        }
+         let id = self.next_mountid;
+         self.next_mountid += 1;
+         let entry = MountEntry { to: from, mflag: flag & (MCREATE | MNT_MESH_SOFT), mountid: id, label: None };
+@@ -174,6 +186,7 @@ impl VecOracle {
+                 .map(|mp| OraclePoint { from: mp.from.dup(), chain: mp.chain.iter().map(dup_entry).collect() })
+                 .collect(),
+             next_mountid: self.next_mountid,
++            limit: self.limit,
+         }
+     }
+ 
+@@ -270,12 +283,14 @@ fn assert_same(pg: &Pgrp, or: &VecOracle, points: u64, what: &str) {
+ #[test]
+ fn the_ds_table_matches_the_vec_table_under_random_edits() {
+     const POINTS: u64 = 320;
+-    for seed in [0x9E37_79B9_7F4A_7C15u64, 7, 0xDEAD_BEEF] {
++    let runs = [(0x9E37_79B9_7F4A_7C15u64, MAX_NS_MOUNTS), (7, MAX_NS_MOUNTS), (0xDEAD_BEEF, MAX_NS_MOUNTS), (11, 300), (13, 97)];
++    for (seed, limit) in runs {
+         let mut rng = Rng(seed);
+-        let mut pg = Pgrp::new();
+-        let mut or = VecOracle::new();
++        let mut pg = Pgrp::with_mount_limit(limit);
++        let mut or = VecOracle { limit, ..VecOracle::new() };
+         let mut sources = 0u64;
+         let mut peak = 0usize;
++        let mut full = 0usize;
+         for step in 0..6000 {
+             match rng.below(100) {
+                 0..=64 => {
+@@ -290,7 +305,10 @@ fn the_ds_table_matches_the_vec_table_under_random_edits() {
+                             assert_eq!(a, b, "step {step}: mountid");
+                             assert_eq!(idents(&ea), idents(&eb), "step {step}: evicted");
+                         }
+-                        (got, want) => assert_eq!(got.err(), want.err(), "step {step}"),
++                        (got, want) => {
++                            full += usize::from(want.as_ref().err() == Some(&EMOUNTFULL));
++                            assert_eq!(got.err(), want.err(), "step {step}")
++                        }
+                     }
+                 }
+                 65..=74 => {
+@@ -332,7 +350,11 @@ fn the_ds_table_matches_the_vec_table_under_random_edits() {
+             }
+         }
+         assert_same(&pg, &or, POINTS, &format!("seed {seed:#x} end"));
+-        assert!(peak >= 256, "seed {seed:#x}: the table reached {peak} points");
++        if limit == MAX_NS_MOUNTS {
++            assert!(peak >= 256, "seed {seed:#x}: the table reached {peak} points");
++        } else {
++            assert!(full > 0, "seed {seed:#x}: the {limit}-entry limit was reached");
++        }
+     }
+ }
+ 
+@@ -537,7 +559,7 @@ fn the_mount_snapshot_round_trips_through_the_migration_wire() {
+         .into_iter()
+         .enumerate()
+         .map(|(slot, (spec, mount_point))| NsMountEntry {
+-            mount_slot: u16::try_from(slot).unwrap(),
++            mount_slot: u32::try_from(slot).unwrap(),
+             flags: 0,
+             spec,
+             mount_point,
+@@ -567,3 +589,150 @@ fn the_mount_snapshot_round_trips_through_the_migration_wire() {
+     let pairs: Vec<(Vec<u8>, Vec<u8>)> = decoded.into_iter().map(|m| (m.spec, m.mount_point)).collect();
+     assert_eq!(pairs, or.mount_snapshot());
+ }
++
++/// The head table starts at Harvey's 32 buckets, doubles once a bucket
++/// averages more than four points, halves below one, and never drops
++/// under 32; lookups stay exact across every resize.
++#[test]
++fn head_buckets_grow_and_shrink_with_hysteresis() {
++    let mut pg = Pgrp::new();
++    assert_eq!(pg.mount_buckets(), 0);
++    pg.bind(source(0), &point(0), MREPL).unwrap();
++    assert_eq!(pg.mount_buckets(), 32);
++    for k in 1..128 {
++        pg.bind(source(k), &point(k), MREPL).unwrap();
++    }
++    assert_eq!(pg.mount_buckets(), 32, "128 points is load 4");
++    pg.bind(source(128), &point(128), MREPL).unwrap();
++    assert_eq!(pg.mount_buckets(), 64);
++    for k in 129..1000 {
++        pg.bind(source(k), &point(k), MREPL).unwrap();
++    }
++    assert_eq!(pg.mount_buckets(), 256);
++    let copy = pg.deep_copy();
++    assert_eq!(copy.mount_buckets(), 256, "a copy keeps its parent's size");
++    for k in 0..1000 {
++        assert!(copy.chain_at(&point(k)).is_some());
++    }
++    for k in 0..744 {
++        pg.unmount(&point(k), None, None).unwrap();
++    }
++    assert_eq!(pg.mount_buckets(), 256, "256 points at 256 buckets: load 1 stays");
++    pg.unmount(&point(744), None, None).unwrap();
++    assert_eq!(pg.mount_buckets(), 128, "below one point per bucket halves");
++    for k in 745..1000 {
++        assert_eq!(ids(pg.chain_at(&point(k))).map(|c| c[0].2), Some(1_000_000 + k));
++    }
++    for k in 745..1000 {
++        pg.unmount(&point(k), None, None).unwrap();
++    }
++    assert_eq!(pg.mount_buckets(), 32, "never below Harvey's 32");
++    assert!((0..1000).all(|k| pg.chain_at(&point(k)).is_none()));
++}
++
++fn scale(n: u64, union_every: u64) {
++    let mut pg = Pgrp::new();
++    for k in 0..n {
++        let flag = if k % union_every == 0 { MBEFORE } else { MREPL };
++        pg.bind(source(k), &point(k), flag).unwrap();
++    }
++    assert!(pg.mount_buckets() >= n as usize / 4 && pg.mount_buckets() < n as usize / 2);
++    for k in 0..n {
++        let chain = pg.chain_at(&point(k)).expect("every point resolves");
++        assert_eq!(chain[0].to.qid.path, 1_000_000 + k);
++        assert_eq!(chain.len(), if k % union_every == 0 { 2 } else { 1 });
++    }
++    for k in 0..n {
++        assert!(pg.chain_at(&dir(DEV_ROOT, 50_000_000 + k, b"/m")).is_none());
++    }
++    let snap = pg.mount_snapshot();
++    assert_eq!(snap.len() as u64, n + n.div_ceil(union_every));
++    assert_eq!(snap[0].1, b"/p0");
++    assert_eq!(snap.last().unwrap().1, format!("/p{}", n - 1).into_bytes(), "creation order");
++    let copy = pg.deep_copy();
++    assert_eq!(copy.mount_snapshot(), snap);
++    assert_eq!(pg.take_mount_chans().len() as u64, 2 * n + n.div_ceil(union_every));
++}
++
++#[test]
++fn ten_thousand_points_resolve() {
++    scale(10_000, 100);
++}
++
++#[test]
++fn a_hundred_thousand_points_resolve() {
++    scale(100_000, 1_000);
++}
++
++/// The limit counts chain entries, what `mount_snapshot` emits: a refused
++/// bind hands its source back, spends no mountid and changes nothing; an
++/// MREPL that does not grow the table still succeeds at the limit.
++#[test]
++fn a_bind_past_the_entry_limit_fails_cleanly() {
++    assert_eq!(MAX_NS_MOUNTS, 1 << 20);
++    assert_eq!(EMOUNTFULL, "bind: mount table full");
++    let mut pg = Pgrp::with_mount_limit(64);
++    for k in 0..62 {
++        pg.bind(source(k), &point(k), MREPL).unwrap();
++    }
++    let last = pg.bind(source(900), &point(900), MBEFORE).unwrap();
++    assert_eq!(pg.mount_snapshot().len(), 64, "a new union point is two entries");
++    let before = (pg.ns_text(b"/"), pg.mount_snapshot());
++    for (target, flag) in [(point(901), MREPL), (point(902), MAFTER), (point(0), MBEFORE), (point(900), MAFTER)] {
++        let Err((msg, back)) = pg.bind_reclaim(source(910), &target, flag) else {
++            panic!("a bind past the limit was accepted");
++        };
++        assert_eq!(msg, EMOUNTFULL);
++        assert_eq!((back.dev, back.qid.path), (source(910).dev, source(910).qid.path));
++    }
++    assert_eq!((pg.ns_text(b"/"), pg.mount_snapshot()), before, "refusals change nothing");
++    let (id, evicted) = pg.bind_reclaim(source(920), &point(900), MREPL).map_err(|(e, _)| e).unwrap();
++    assert_eq!(id, last + 1, "refusals spend no mountid");
++    assert_eq!(evicted.len(), 3);
++    assert_eq!(pg.mount_snapshot().len(), 63);
++    pg.bind(source(921), &point(901), MREPL).unwrap();
++    assert_eq!(pg.bind(source(922), &point(902), MREPL).err(), Some(EMOUNTFULL));
++}
++
++#[test]
++fn unmount_frees_room_under_the_limit() {
++    let mut pg = Pgrp::with_mount_limit(40);
++    for k in 0..40 {
++        pg.bind(source(k), &point(k), MREPL).unwrap();
++    }
++    assert_eq!(pg.bind(source(600), &point(600), MREPL).err(), Some(EMOUNTFULL));
++    pg.unmount(&point(17), None, None).unwrap();
++    pg.bind(source(600), &point(600), MREPL).unwrap();
++    pg.unmount(&point(18), None, None).unwrap();
++    pg.unmount(&point(19), None, None).unwrap();
++    pg.bind(source(602), &point(602), MBEFORE).unwrap();
++    assert_eq!(pg.bind(source(603), &point(602), MAFTER).err(), Some(EMOUNTFULL));
++    pg.unmount(&point(602), Some(&source(602)), None).unwrap();
++    pg.bind(source(603), &point(602), MAFTER).unwrap();
++    assert_eq!(pg.mount_snapshot().len(), 40);
++    assert_eq!(pg.take_mount_chans().len(), 39 + 40, "39 points, 40 entries");
++    for k in 0..40 {
++        pg.bind(source(k), &point(k), MREPL).unwrap();
++    }
++    assert_eq!(pg.bind(source(41), &point(41), MREPL).err(), Some(EMOUNTFULL), "teardown resets the count");
++}
++
++#[test]
++fn a_fork_copy_at_the_limit_is_full_and_independent() {
++    let mut parent = Pgrp::with_mount_limit(50);
++    for k in 0..25 {
++        parent.bind(source(k), &point(k), MAFTER).unwrap();
++    }
++    let mut child = parent.deep_copy();
++    let mut clean = parent.new_inheriting();
++    assert_eq!(child.bind(source(700), &point(700), MREPL).err(), Some(EMOUNTFULL));
++    child.unmount(&point(3), None, None).unwrap();
++    child.bind(source(700), &point(700), MREPL).unwrap();
++    child.bind(source(701), &point(701), MREPL).unwrap();
++    assert_eq!(child.bind(source(702), &point(702), MREPL).err(), Some(EMOUNTFULL));
++    assert_eq!(parent.bind(source(702), &point(702), MREPL).err(), Some(EMOUNTFULL), "the parent is still full");
++    for k in 0..50 {
++        clean.bind(source(k), &point(k), MREPL).unwrap();
++    }
++    assert_eq!(clean.bind(source(51), &point(51), MREPL).err(), Some(EMOUNTFULL), "RFCNAMEG keeps the limit");
++}
+diff --git a/port/tests/pgrp_union_cache_test.rs b/port/tests/pgrp_union_cache_test.rs
+new file mode 100644
+index 00000000..bd76b2c0
+--- /dev/null
++++ b/port/tests/pgrp_union_cache_test.rs
+@@ -0,0 +1,89 @@
++//! Which mount points carry a union route cache: every bind rebuilds the
++//! cache of every point with two or more members, an RFNAMEG copy starts
++//! with none, and an unmount of one member rebuilds only that point.  The
++//! table walks only its unions to do this; this pins that nothing else moved.
++
++use std::collections::BTreeMap;
++use std::sync::Arc;
++
++use port::dat::{Chan, Qid, DEV_ENV, DEV_ROOT};
++use port::pgrp::{Pgrp, MAFTER, MBEFORE, MREPL};
++
++fn install_union_factory() {
++    use std::sync::Once;
++    static ONCE: Once = Once::new();
++    ONCE.call_once(|| {
++        port::pgrp::set_union_hooks(|layers| {
++            let layers = layers
++                .iter()
++                .map(|(priority, soft)| port::union::UnionLayer::new(b"", *priority, false, *soft))
++                .collect();
++            port::union::UnionTable::<ds::tpht::store::BoxedStore<4>>::new(layers, 32)
++                .ok()
++                .map(|table| Arc::new(table) as Arc<dyn port::union::UnionResolver>)
++        });
++    });
++}
++
++fn dir(dev: usize, path: u64) -> Chan {
++    let mut c = Chan::new(dev, Qid { path, vers: 0, typ: 0x80 }, 0);
++    c.path = format!("/d{path}").into_bytes();
++    c
++}
++
++fn point(k: u64) -> Chan {
++    dir(DEV_ROOT, 10_000 + k)
++}
++
++fn len_at(pg: &Pgrp, k: u64) -> usize {
++    pg.chain_at(&point(k)).map_or(0, <[_]>::len)
++}
++
++#[test]
++fn route_caches_follow_the_full_rebuild_rule() {
++    install_union_factory();
++    const POINTS: u64 = 48;
++    let mut rng = 0x2545_F491_4F6C_DD1Du64;
++    let mut next = move |n: u64| {
++        rng ^= rng << 13;
++        rng ^= rng >> 7;
++        rng ^= rng << 17;
++        rng % n
++    };
++    let mut pg = Pgrp::new();
++    let mut cached: BTreeMap<u64, bool> = BTreeMap::new();
++    let mut sources = 0u64;
++    for step in 0..1500 {
++        match next(10) {
++            0..=5 => {
++                sources += 1;
++                let order = [MREPL, MBEFORE, MAFTER][next(3) as usize];
++                pg.bind(dir(DEV_ENV, sources), &point(next(POINTS)), order).unwrap();
++                for k in 0..POINTS {
++                    cached.insert(k, len_at(&pg, k) >= 2);
++                }
++            }
++            6 => {
++                let k = next(POINTS);
++                if pg.unmount(&point(k), None, None).is_ok() {
++                    cached.insert(k, false);
++                }
++            }
++            7 | 8 => {
++                let k = next(POINTS);
++                let named = dir(DEV_ENV, 1 + next(sources.max(1)));
++                if pg.unmount(&point(k), Some(&named), None).is_ok() {
++                    cached.insert(k, len_at(&pg, k) >= 2);
++                }
++            }
++            _ => {
++                pg = pg.deep_copy();
++                cached.values_mut().for_each(|c| *c = false);
++            }
++        }
++        for k in 0..POINTS {
++            let want = cached.get(&k).copied().unwrap_or(false);
++            assert_eq!(pg.union_snapshot(&point(k)).is_some(), want, "step {step}: cache at /d{}", 10_000 + k);
++        }
++    }
++}
+diff --git a/port/tests/proc_snap_wire_v2_test.rs b/port/tests/proc_snap_wire_v2_test.rs
+new file mode 100644
+index 00000000..fa4059f3
+--- /dev/null
++++ b/port/tests/proc_snap_wire_v2_test.rs
+@@ -0,0 +1,135 @@
++//! `/proc/<pid>/snap` wire v2: u32 fd and mount counts in the header and
++//! u32 mount slots in the records, with v1 streams still decoded.
++
++use port::fid::{StatefulHandle, VolatilityClass};
++use port::migration_wire::{
++    MAX_SNAP_FDS, MAX_SNAP_NS_MOUNTS, MigArch, PSNAP_WIRE_V1, PSNAP_WIRE_VERSION, ProcSnapHeader,
++    SnapFdPayload, SnapFdRecord,
++};
++use port::proc_mig::{NsMountEntry, ProcSnapData, ProcSnapThread, encode_proc_snap, encode_proc_snap_as};
++
++fn mounts(n: u32, first_slot: u32) -> Vec<NsMountEntry> {
++    (0..n)
++        .map(|i| NsMountEntry {
++            mount_slot: first_slot + i,
++            flags: 0,
++            spec: format!("/srv/s{i}").into_bytes(),
++            mount_point: format!("/n/p{i}").into_bytes(),
++        })
++        .collect()
++}
++
++fn fds(n: u32, slot: u32) -> Vec<SnapFdRecord> {
++    (0..n)
++        .map(|fd| SnapFdRecord {
++            fd,
++            open_mode: 2,
++            mount_slot: slot + fd % 3,
++            offset: fd as u64 * 8,
++            payload: if fd % 2 == 0 {
++                SnapFdPayload::LocalSynthetic { dev_letter: b'c', sub_kind: 1 }
++            } else {
++                SnapFdPayload::Stateful {
++                    handle: StatefulHandle { slot_idx: fd as u16, r#gen: 1, shard_id: 0, flags: 0, epoch: 1 },
++                    lease_generation: 3,
++                    volatility: VolatilityClass::Leased,
++                    chan_untrusted_wire: false,
++                }
++            },
++        })
++        .collect()
++}
++
++fn data(ns_mounts: Vec<NsMountEntry>, fds: Vec<SnapFdRecord>) -> ProcSnapData {
++    ProcSnapData {
++        arch: MigArch::Aarch64,
++        pid: 42,
++        sec_flags: 0,
++        frozen: true,
++        threads: vec![ProcSnapThread { slot: 0, regs: vec![7; 16], stack: Vec::new() }],
++        fds,
++        ns_mounts,
++    }
++}
++
++/// Decode a whole stream the way a target does: header (any version),
++/// threads, fd records, mount records.
++fn decode(blob: &[u8]) -> (u16, Vec<SnapFdRecord>, Vec<NsMountEntry>) {
++    let (hdr, version) = ProcSnapHeader::decode_versioned(blob).expect("header");
++    let mut at = ProcSnapHeader::LEN;
++    for _ in 0..hdr.thread_count {
++        at += ProcSnapThread::decode(&blob[at..]).unwrap().wire_len();
++    }
++    let fds = (0..hdr.fd_count)
++        .map(|_| {
++            let r = SnapFdRecord::decode(&blob[at..at + SnapFdRecord::LEN]).unwrap();
++            at += SnapFdRecord::LEN;
++            r
++        })
++        .collect();
++    let ns_start = at;
++    let mounts = (0..hdr.ns_mount_count)
++        .map(|_| {
++            let m = NsMountEntry::decode(&blob[at..]).unwrap();
++            at += m.wire_len();
++            m
++        })
++        .collect();
++    assert_eq!(at, blob.len());
++    assert_eq!((at - ns_start) as u32, hdr.ns_blob_bytes);
++    (version, fds, mounts)
++}
++
++#[test]
++fn a_full_snapshot_round_trips_as_v2_and_as_v1() {
++    let d = data(mounts(MAX_SNAP_NS_MOUNTS as u32, 0), fds(MAX_SNAP_FDS as u32, 0));
++    let v2 = encode_proc_snap(&d).unwrap();
++    assert_eq!(decode(&v2), (PSNAP_WIRE_VERSION, d.fds.clone(), d.ns_mounts.clone()));
++    let v1 = encode_proc_snap_as(&d, PSNAP_WIRE_V1).unwrap();
++    assert_eq!(decode(&v1), (PSNAP_WIRE_V1, d.fds.clone(), d.ns_mounts.clone()));
++    assert_eq!(v1[ProcSnapHeader::LEN..], v2[ProcSnapHeader::LEN..], "the records are the same bytes");
++}
++
++/// Mount slots past u16 (70,000 and up) travel in v2 and are refused for v1.
++#[test]
++fn mount_slots_past_u16_need_v2() {
++    let d = data(mounts(300, 70_000), fds(40, 70_100));
++    let v2 = encode_proc_snap(&d).unwrap();
++    let (_, got_fds, got_mounts) = decode(&v2);
++    assert_eq!(got_mounts, d.ns_mounts);
++    assert_eq!(got_fds, d.fds);
++    assert_eq!(got_mounts.last().unwrap().mount_slot, 70_299);
++    assert_eq!(encode_proc_snap_as(&d, PSNAP_WIRE_V1), Err("proc_mig: a mount slot past u16 needs snapshot wire v2"));
++}
++
++/// A mount record's slot high half sits in bytes v1 reserved (12..14); a
++/// hand-built v1 record decodes, the last two bytes stay reserved.
++#[test]
++fn a_v1_mount_record_decodes_and_the_remaining_reserve_is_checked() {
++    let mut v1 = vec![0u8; 16];
++    v1[0..2].copy_from_slice(&513u16.to_le_bytes());
++    v1[4..8].copy_from_slice(&3u32.to_le_bytes());
++    v1[8..12].copy_from_slice(&2u32.to_le_bytes());
++    v1.extend_from_slice(b"/sv\0\0\0\0\0/n\0\0\0\0\0\0");
++    let m = NsMountEntry::decode(&v1).unwrap();
++    assert_eq!((m.mount_slot, m.spec.as_slice(), m.mount_point.as_slice()), (513, b"/sv".as_slice(), b"/n".as_slice()));
++    let mut out = Vec::new();
++    m.encode(&mut out).unwrap();
++    assert_eq!(out, v1, "a slot below 65,536 encodes as v1 bytes");
++
++    let wide = NsMountEntry { mount_slot: u32::MAX, ..m.clone() };
++    let mut out = Vec::new();
++    wide.encode(&mut out).unwrap();
++    assert_eq!(NsMountEntry::decode(&out).unwrap(), wide);
++    let mut bad = v1.clone();
++    bad[14] = 1;
++    assert_eq!(NsMountEntry::decode(&bad), Err("proc_mig: malformed mount record"));
++}
++
++#[test]
++fn counts_over_the_caps_are_refused() {
++    let over = data(mounts(MAX_SNAP_NS_MOUNTS as u32 + 1, 0), Vec::new());
++    assert_eq!(encode_proc_snap(&over), Err("proc_mig: invalid snapshot mount count"));
++    let over = data(Vec::new(), fds(MAX_SNAP_FDS as u32 + 1, 0));
++    assert_eq!(encode_proc_snap(&over), Err("proc_mig: invalid snapshot fd count"));
++}
+diff --git a/sys/src/libstd_r9/examples/migd/src/sim.rs b/sys/src/libstd_r9/examples/migd/src/sim.rs
+index 02924b1a..effd8b46 100644
+--- a/sys/src/libstd_r9/examples/migd/src/sim.rs
++++ b/sys/src/libstd_r9/examples/migd/src/sim.rs
+@@ -359,7 +359,7 @@ impl MigSource for SimProcess {
+             proc_sec_flags: self.sec_flags,
+             pid: self.pid,
+             thread_count: self.threads.len() as u16,
+-            fd_count: self.fds.len() as u16,
++            fd_count: self.fds.len() as u32,
+             ns_mount_count: 2,
+             ureg_blob_bytes: ureg_bytes,
+             ns_blob_bytes: self.ns_blob.len() as u32,
+diff --git a/x86_64/src/proc_mig.rs b/x86_64/src/proc_mig.rs
+index d4aaa130..1ccfc7fe 100644
+--- a/x86_64/src/proc_mig.rs
++++ b/x86_64/src/proc_mig.rs
+@@ -502,7 +502,7 @@ impl ProcMigHooks for Hooks {
+             let node = LockNode::new();
+             let guard = pgrp.lock(&node);
+             for (slot, (spec, mount_point)) in guard.mount_snapshot().into_iter().enumerate() {
+-                let Ok(mount_slot) = u16::try_from(slot) else { break };
++                let Ok(mount_slot) = u32::try_from(slot) else { break };
+                 ns_mounts.push(NsMountEntry { mount_slot, flags: 0, spec, mount_point });
+             }
+         }
