@@ -11,9 +11,11 @@ publish = false
 
 [features]
 invite-v2 = ["dep:r9-enroll-v2", "dep:r9term-proto", "dep:zeroize"]
+issue-v2 = ["dep:r9-issuer", "dep:r9-enroll-v2", "dep:r9term-proto"]
 
 [dependencies]
 crypto = { path = "../../../../../crypto" }
+r9-issuer = { path = "../../../lib/r9-issuer", optional = true }
 r9-enroll-v2 = { path = "../enroll/v2", optional = true }
 r9term-proto = { path = "../../../../../tools/r9term/crates/r9term-proto", optional = true }
 zeroize = { version = "1", optional = true }

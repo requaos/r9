@@ -25,6 +25,8 @@ use std::path::Path;
 pub mod invite;
 #[cfg(feature = "invite-v2")]
 pub mod invite_v2;
+#[cfg(feature = "issue-v2")]
+pub mod issue_v2;
 pub mod qr_iso18004;
 pub mod render_draw;
 pub mod render_utf8;
