@@ -304,6 +304,18 @@ the 9 tests.
 ds: `iter_mut_visits_the_occupied_slots_in_index_order`.
 `port/tests/pgrp_bench.rs` is the `#[ignore]` bench above.
 
+## Command results (host only)
+
+- `cargo xtask test`: exit 0. 182 suites passed, 3648 tests, 0 failed.
+- `cargo xtask clippy` on all four legs exits 0: default, `--arch aarch64
+  --config virtshell`, `--arch aarch64 --config virtdesktop`, and `--arch
+  x86-64 --config q35cpu`. The one warning in pgrp.rs is the existing
+  `result_large_err` on `bind_reclaim`'s unchanged signature.
+- `PGRP-MOUNTS-DS-kernel.diff` is `git diff a8807d0e -- ds port`, 4 files,
+  +779/−48. It covers ds/src/slab/chunked.rs, port/src/pgrp.rs and the two
+  new port/tests files. No arch or caller changes: the public `Pgrp` API is
+  unchanged.
+
 ## Risks
 
 1. **Order regressions.** Any path that iterated the Vec and now iterates
