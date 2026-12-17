@@ -12,7 +12,8 @@
 #   R9_ACCEL       auto (default) | hvf | kvm | tcg.
 #   R9_GICV2       =1 restores the gicv2/cortex-a72/tcg bisection shape.
 #   R9_BOOTARGS    the /chosen bootargs string (default aeadloop=1 — the
-#                  switch that starts the in-kernel 9P2000.aead server).
+#                  switch that starts the in-kernel 9P2000.aead server);
+#                  debug=proc is always appended.
 #   R9_BOOTARGS_PROP  the /chosen property name (default bootargs).
 #
 # Hygiene: the capture is rm -f'd BEFORE launch; the expect driver kills
@@ -129,7 +130,8 @@ fdtput -t x "$DTB" /chosen linux,initrd-end "$HI" "$LO" \
 # in-kernel 9P2000.aead loopback server (#M).  Written as a string property
 # on the throwaway DTB copy; the kernel's DTB bootconf reader seeds the
 # command line from it.
-R9_BOOTARGS="${R9_BOOTARGS:-aeadloop=1}"
+# The expect reads `process N exited: "<status>"`, printed only under debug=proc.
+R9_BOOTARGS="${R9_BOOTARGS:-aeadloop=1} debug=proc"
 R9_BOOTARGS_PROP="${R9_BOOTARGS_PROP:-bootargs}"
 echo "   bootargs: /chosen/$R9_BOOTARGS_PROP = '$R9_BOOTARGS'"
 fdtput -t s "$DTB" /chosen "$R9_BOOTARGS_PROP" "$R9_BOOTARGS" \

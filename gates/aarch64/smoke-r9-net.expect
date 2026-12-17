@@ -246,7 +246,7 @@ stage prompt    {% }
 # 1b. the 06-12 boot token and link surface: meshscale defaults to 1,
 #     and the ifstats file carries the link state + monotonic generation.
 send "cat '#e/meshscale'\r"
-stage meshscale {1process}
+stage meshscale {1(process|%)}
 
 # 2. source the D-11 seam into the interactive shell (the typed legs
 #    below take its values — NO hardcoded 10.0.2.x/127.0.0.1 outside the
