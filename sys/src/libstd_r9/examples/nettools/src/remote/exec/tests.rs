@@ -583,7 +583,7 @@ fn dial_forms() {
         s.read_exact(&mut buf).unwrap();
         s.write_all(&buf).unwrap();
     });
-    let mut s = connect(&addr.to_string()).unwrap();
+    let mut s = connect_port(&addr.to_string(), REXEXEC_PORT).unwrap();
     s.write_all(b"abc").unwrap();
     let mut out = [0u8; 3];
     s.read_exact(&mut out).unwrap();

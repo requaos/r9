@@ -28,7 +28,6 @@ pub fn run(
         "listen" => listen::cmd_listen(args, stderr),
         "listen1" => listen::cmd_listen1(args, stdout, stderr),
         "aan" => aan::cmd_aan(args, stdout, stderr),
-        "import" => exec::cmd_import(args, stdout, stderr),
         "rx" => exec::cmd_rx(args, &mut source, stdout, stderr),
         "rexexec" => exec::cmd_rexexec(args, stderr),
         "telnet" => telnet::cmd_telnet(args, &mut source, stdout, stderr),
@@ -51,6 +50,6 @@ pub fn run(
 
 /// The names this family answers to, for `-l`.
 pub const TOOLS: &[&str] = &[
-    "listen", "listen1", "aan", "import", "rx", "rexexec", "telnet", "telnetd", "rlogind", "con",
+    "listen", "listen1", "aan", "rx", "rexexec", "telnet", "telnetd", "rlogind", "con",
     "hayes", "xms", "xmr", "at", "drain", "expect", "pass", "tlsclient", "tlssrv", "ssh2",
 ];

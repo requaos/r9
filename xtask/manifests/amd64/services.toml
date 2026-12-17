@@ -145,6 +145,14 @@ from = "target/std/x86_64/cpusrv.elf"
 replaces = "amd64/bin/cpu"
 mode = "0755"
 
+# import over the mesh: cpusrv's /mnt/export attach (IMPORT-MESH-DESIGN.md).
+[[file]]
+path = "/amd64/bin/himport"
+source = "rust"
+from = "target/std/x86_64/cpusrv.elf"
+replaces = "amd64/bin/import"
+mode = "0755"
+
 [[file]]
 path = "/amd64/bin/hcron"
 source = "rust"
@@ -268,6 +276,14 @@ from = "target/std/x86_64/exportfs.elf"
 replaces = "amd64/bin/exportfs"
 mode = "0755"
 
+# srvfs.c: exportfs on a pipe, the other end posted in /srv.
+[[file]]
+path = "/amd64/bin/hsrvfs"
+source = "rust"
+from = "target/std/x86_64/fstools.elf"
+replaces = "amd64/bin/srvfs"
+mode = "0755"
+
 [[file]]
 path = "/amd64/bin/hfactotum"
 source = "rust"
@@ -336,13 +352,6 @@ path = "/amd64/bin/himagemap"
 source = "rust"
 from = "target/std/x86_64/nettools.elf"
 replaces = "amd64/bin/ip/httpd/imagemap"
-mode = "0755"
-
-[[file]]
-path = "/amd64/bin/himport"
-source = "rust"
-from = "target/std/x86_64/nettools.elf"
-replaces = "amd64/bin/import"
 mode = "0755"
 
 [[file]]

@@ -74,7 +74,7 @@ impl Pump {
     }
 }
 
-fn plain_frame(opcode: u8, tag: u16, body: &[u8]) -> Result<Vec<u8>, BridgeError> {
+pub(crate) fn plain_frame(opcode: u8, tag: u16, body: &[u8]) -> Result<Vec<u8>, BridgeError> {
     let total =
         u32::try_from(7 + body.len()).map_err(|_| BridgeError::Protocol("frame too long"))?;
     let mut out = Vec::with_capacity(total as usize);
@@ -224,10 +224,55 @@ pub fn start_server_pump<C: CrlChecker + Send + Sync + 'static>(
 /// Start the client's pump: sealed requests in, the local server's replies out.
 pub fn start_client_pump(
     session: ReverseTermSession,
+    conn_r: Reader,
+    conn_w: Writer,
+    local_r: Reader,
+    local_w: Writer,
+) -> Pump {
+    relay_requests(
+        session,
+        conn_r,
+        conn_w,
+        local_r,
+        local_w,
+        Arc::new(|| true),
+        None,
+        Arc::new(|| {}),
+    )
+}
+
+/// The export side of `/mnt/export`: the importer's sealed requests to the
+/// local exportfs, its replies sealed back.  Every frame each way passes
+/// `admit` (the live CRL); `first` is the opening attach, already given to
+/// exportfs, and `closed` runs once either direction ends.
+#[allow(clippy::too_many_arguments)]
+pub fn start_export_pump<C: CrlChecker + Send + Sync + 'static>(
+    session: ReverseTermSession,
+    first: (u16, MeshLane),
+    conn_r: Reader,
+    conn_w: Writer,
+    local_r: Reader,
+    local_w: Writer,
+    crl: Arc<C>,
+    cap: ActiveCapEntry,
+    closed: Hangup,
+) -> Pump {
+    let admit = Arc::new(move || verify_active_cap_entry(&*crl, &cap).is_some());
+    relay_requests(session, conn_r, conn_w, local_r, local_w, admit, Some(first), closed)
+}
+
+type Admit = Arc<dyn Fn() -> bool + Send + Sync>;
+
+#[allow(clippy::too_many_arguments)]
+fn relay_requests(
+    session: ReverseTermSession,
     mut conn_r: Reader,
     mut conn_w: Writer,
     mut local_r: Reader,
     mut local_w: Writer,
+    admit: Admit,
+    first: Option<(u16, MeshLane)>,
+    closed: Hangup,
 ) -> Pump {
     let generation = session.mux.generation();
     let msize = session.mux.negotiated_msize();
@@ -238,10 +283,13 @@ pub fn start_client_pump(
             s.mux.zeroize_all();
         }
     });
-    let lanes: Arc<Mutex<HashMap<u16, MeshLane>>> = Arc::new(Mutex::new(HashMap::new()));
+    let lanes: Arc<Mutex<HashMap<u16, MeshLane>>> =
+        Arc::new(Mutex::new(first.into_iter().collect()));
 
     let in_session = Arc::clone(&session);
     let in_lanes = Arc::clone(&lanes);
+    let in_admit = Arc::clone(&admit);
+    let in_closed = Arc::clone(&closed);
     let inbound = std::thread::spawn(move || {
         let result = (|| -> Result<(), BridgeError> {
             let mut rx = vec![0u8; msize as usize];
@@ -255,6 +303,9 @@ pub fn start_client_pump(
                         .open_inbound_request(lane, &mut rx[..n])
                         .map_err(|_| BridgeError::Protocol("sealed request refused"))?
                         .ok_or(BridgeError::Closed)?;
+                    if !in_admit() {
+                        return Err(BridgeError::Revoked);
+                    }
                     in_lanes.lock().map_err(|_| BridgeError::Closed)?.insert(req.tag, req.lane);
                     plain_frame(req.opcode, req.tag, req.body)?
                 };
@@ -264,6 +315,7 @@ pub fn start_client_pump(
         if let Ok(mut s) = in_session.lock() {
             s.mux.zeroize_all();
         }
+        in_closed();
         result
     });
 
@@ -276,6 +328,9 @@ pub fn start_client_pump(
                 };
                 if plain.len() < 7 {
                     return Err(BridgeError::Protocol("short local reply"));
+                }
+                if !admit() {
+                    return Err(BridgeError::Revoked);
                 }
                 let opcode = plain[4];
                 let tag = u16::from_le_bytes([plain[5], plain[6]]);
@@ -295,6 +350,7 @@ pub fn start_client_pump(
         if let Ok(mut s) = session.lock() {
             s.mux.zeroize_all();
         }
+        closed();
         result
     });
     Pump { outbound, inbound, generation, hangup }

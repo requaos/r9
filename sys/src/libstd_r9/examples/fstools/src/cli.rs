@@ -559,33 +559,16 @@ fn ext2_serve_cli(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write)
 }
 
 /// `srvfs [-dR] [-p perm] [-P patternfile] [-e exportfs] srvname path`:
-/// path's tree posted as `/srv/<srvname>`, not mounted (srvfs.c).  r9
-/// serves the tree itself rather than exec'ing exportfs.
+/// exportfs on a pipe, the other end posted (srvfs.c).
 fn srvfs_cli(args: &[String], _stdin: &mut dyn Read, _stdout: &mut dyn Write) -> Result<(), String> {
-    let (child, args) = postmount::split_child(args);
-    let usage = "usage: srvfs [-dR] [-p perm] [-P patternfile] [-e exportfs] srvname path";
-    let o = Opts::parse(args, "pPe", "dR").map_err(|e| format!("srvfs: {e}\n{usage}"))?;
-    let [srvname, path] = o.operands.as_slice() else { return Err(usage.into()) };
-    let mut fs = crate::srvfs::HostFs::new(path);
-    match child {
-        Some(child) => postmount::serve_child(&child, |conn| r9_9p::serve(conn, &mut fs)),
-        None => {
-            let post = srvfs_post(srvname, o.value('p'))?;
-            postmount::start_tool(&post, "srvfs", crate::canonical, args)
-        }
+    let o = crate::srvfs::parse(args)?;
+    #[cfg(target_os = "r9")]
+    return crate::srvfs::run(&o, &mut crate::srvfs::live::Live);
+    #[cfg(not(target_os = "r9"))]
+    {
+        let _ = o;
+        Err("srvfs: posting in /srv is an r9 target's".into())
     }
-    .map_err(|e| format!("srvfs: {e}"))
-}
-
-/// srvfs.c's posting: `create(OWRITE, perm)`, closed, so the entry
-/// stays; `perm` is `-p`'s octal, 0600 by default.
-pub fn srvfs_post(srvname: &str, perm: Option<&str>) -> Result<postmount::Post, String> {
-    let perm = match perm {
-        Some(p) => u32::from_str_radix(p, 8).map_err(|_| format!("srvfs: bad perm {p}"))?,
-        None => 0o600,
-    };
-    Ok(postmount::Post::new(Some(srvname), None, postmount::MREPL)
-        .posting(postmount::Posting::Lasting(perm)))
 }
 
 fn pipefile_cli(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> Result<(), String> {
@@ -814,15 +797,6 @@ mod tests {
         assert_eq!(d.srvname, "mine");
         assert!(disk_args(&args(&["a", "b"]), "dos", "f", "s").is_err());
         assert!(disk_args(&args(&["-z"]), "dos", "f", "s").is_err());
-    }
-
-    #[test]
-    fn srvfs_leaves_its_entry_at_the_perm_asked() {
-        use r9_9p::postmount::Posting;
-        let post = srvfs_post("x", None).unwrap();
-        assert_eq!(post, Post::new(Some("x"), None, MREPL).posting(Posting::Lasting(0o600)));
-        assert_eq!(srvfs_post("x", Some("666")).unwrap().posting, Posting::Lasting(0o666));
-        assert!(srvfs_post("x", Some("9")).is_err());
     }
 
     #[test]

@@ -23,7 +23,7 @@ use meshsession::LiveCrl;
 use meshsession::{RpcLine, ServerFactotum};
 use r9_9p::{Fid, Handler, Msg, NOFID, NOTAG, Qid, read_message, write_message};
 
-use crate::client::{ClientOpts, ClientOs, Exported};
+use crate::client::{ClientOpts, ClientOs, Exported, MeshDial};
 use crate::notefs::NoteFs;
 use crate::pump::{Reader, Writer};
 use crate::session::{BindFlag, SessionConfig, SessionOs, Shell, ShellSpec, start_session};
@@ -293,7 +293,7 @@ struct FakeClient {
     tree: Option<std::path::PathBuf>,
 }
 
-impl ClientOs for FakeClient {
+impl MeshDial for FakeClient {
     fn dial(&mut self, host: &str, port: u16) -> Result<(Reader, Writer), String> {
         assert_eq!((host, port), ("cpuhost", 17010), "the cpu port");
         let s = self.conn.take().unwrap();
@@ -305,6 +305,20 @@ impl ClientOs for FakeClient {
     fn user(&mut self) -> String {
         "glenda".into()
     }
+    fn dom_root(&mut self, dom: &str) -> std::path::PathBuf {
+        assert_eq!(dom, DOM);
+        self.tree.clone().unwrap_or_else(|| "/nonexistent".into())
+    }
+    fn host_addrs(&mut self, host: &str) -> Vec<std::net::IpAddr> {
+        assert_eq!(host, "cpuhost");
+        vec!["10.0.0.2".parse().unwrap()]
+    }
+    fn crl_fresh(&mut self, _dom: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl ClientOs for FakeClient {
     fn getwd(&mut self) -> Option<String> {
         Some("/usr/glenda/src".into())
     }
@@ -332,17 +346,6 @@ impl ClientOs for FakeClient {
     }
     fn poll_note(&mut self) -> Option<String> {
         None
-    }
-    fn dom_root(&mut self, dom: &str) -> std::path::PathBuf {
-        assert_eq!(dom, DOM);
-        self.tree.clone().unwrap_or_else(|| "/nonexistent".into())
-    }
-    fn host_addrs(&mut self, host: &str) -> Vec<std::net::IpAddr> {
-        assert_eq!(host, "cpuhost");
-        vec!["10.0.0.2".parse().unwrap()]
-    }
-    fn crl_fresh(&mut self, _dom: &str) -> Result<(), String> {
-        Ok(())
     }
 }
 
@@ -373,6 +376,7 @@ struct SessionLog {
     caps: Vec<String>,
     /// The shell's one request after the test let it go on.
     after: Option<bool>,
+    exportfs: Vec<String>,
 }
 
 struct FakeSession {
@@ -382,6 +386,8 @@ struct FakeSession {
     note_reader: Option<UnixStream>,
     /// Hold the shell open: say it is ready, wait, then make one more request.
     hold: Option<Hold>,
+    /// What an importer wrote to the export's tree.
+    served: Arc<Mutex<Vec<u8>>>,
 }
 
 struct Hold {
@@ -490,6 +496,20 @@ impl SessionOs for FakeSession {
         Arc::new(move |pid, note| log.lock().unwrap().notes.push((pid, note.to_string())))
     }
     fn warn(&mut self, _line: &str) {}
+    fn spawn_exportfs(
+        &mut self,
+        argv: &[String],
+    ) -> Result<(Reader, Writer, Box<dyn Exported>), String> {
+        self.log.lock().unwrap().exportfs = argv.to_vec();
+        let (mine, mut theirs) = UnixStream::pair().unwrap();
+        let killer = theirs.try_clone().unwrap();
+        let written = Arc::clone(&self.served);
+        let t = thread::spawn(move || {
+            let mut h = Tree { cons: b"server cons".to_vec(), written };
+            let _ = r9_9p::serve(&mut theirs, &mut h);
+        });
+        Ok((Box::new(mine.try_clone().unwrap()), Box::new(mine), Box::new(FakeExport(t, killer))))
+    }
 }
 
 struct Outcome {
@@ -534,6 +554,7 @@ fn run_full(
         log: Arc::clone(&log),
         note_reader: if hold.is_some() { None } else { Some(note_r) },
         hold,
+        served: Arc::default(),
     };
     let hangup = server_net.try_clone().unwrap();
     let closer = server_net.try_clone().unwrap();
@@ -550,6 +571,8 @@ fn run_full(
             domain: DOM.into(),
             max_msize: 65_536,
             required_groups: groups_required,
+            import_groups: 0x04,
+            export_patterns: None,
             epoch: 1,
             crl_poll: Duration::from_millis(10),
         };
@@ -761,4 +784,230 @@ fn the_servers_node_is_looked_up_in_the_domain_tree() {
     std::fs::write(tree.join("peers").join(format!("{}.cert", node())), [0u8; 152]).unwrap();
     let out = run_full(Some(" echo hi"), true, 0, GLENDA, live_crl().0, None, Some(tree));
     assert_eq!(out.client, Ok(0), "no node= given; the projection named it");
+}
+
+// ---- import: the export attach and the relay, end to end ----
+
+struct ImportRun {
+    client: Result<(), String>,
+    cons: Option<Vec<u8>>,
+    attach_error: Option<String>,
+    exportfs: Vec<String>,
+    newns: Vec<String>,
+    served: Vec<u8>,
+}
+
+struct FakeImport {
+    client: Option<FakeClient>,
+    net: UnixStream,
+    cons: Arc<Mutex<Option<Vec<u8>>>>,
+    attach_error: Arc<Mutex<Option<String>>>,
+}
+
+impl crate::import::ImportOs for FakeImport {
+    type End = UnixStream;
+    fn start_relay(&mut self, o: &crate::import::ImportOpts) -> Result<UnixStream, String> {
+        let (mnt, relay_end) = UnixStream::pair().unwrap();
+        let mut client = self.client.take().unwrap();
+        let o = o.clone();
+        let net = self.net.try_clone().unwrap();
+        thread::spawn(move || {
+            let r = Box::new(relay_end.try_clone().unwrap());
+            if let Ok(pump) = crate::import::relay(&o, &mut client, r, Box::new(relay_end)) {
+                while !pump.outbound.is_finished() && !pump.inbound.is_finished() {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            let _ = net.shutdown(std::net::Shutdown::Both);
+        });
+        Ok(mnt)
+    }
+    fn post(&mut self, _end: &UnixStream, _srvname: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn mount(
+        &mut self,
+        mut end: UnixStream,
+        mtpt: &str,
+        _want: crate::import::MountWant,
+        aname: &str,
+    ) -> Result<(), String> {
+        assert_eq!(mtpt, "/n/g");
+        let v = rpc(
+            &mut end,
+            Msg::Tversion { tag: NOTAG, msize: 8192 + 24, version: b"9P2000".to_vec() },
+        );
+        assert!(matches!(v, Msg::Rversion { .. }), "{v:?}");
+        let attach = Msg::Tattach {
+            tag: 1,
+            fid: 1,
+            afid: NOFID,
+            uname: b"glenda".to_vec(),
+            aname: aname.as_bytes().to_vec(),
+        };
+        write_message(&mut end, &attach.to_vec().unwrap()).unwrap();
+        let Ok(Some(reply)) = read_message(&mut end, 65_536) else {
+            return Err("hangup".into());
+        };
+        if let Msg::Rerror { ename, .. } = Msg::decode(&reply).unwrap().0 {
+            let e = String::from_utf8_lossy(&ename).into_owned();
+            *self.attach_error.lock().unwrap() = Some(e.clone());
+            return Err(e);
+        }
+        let w = rpc(
+            &mut end,
+            Msg::Twalk {
+                tag: 2,
+                fid: 1,
+                newfid: 2,
+                wname: vec![b"dev".to_vec(), b"cons".to_vec()],
+            },
+        );
+        assert!(matches!(w, Msg::Rwalk { ref wqid, .. } if wqid.len() == 2), "{w:?}");
+        assert!(matches!(rpc(&mut end, Msg::Topen { tag: 3, fid: 2, mode: 2 }), Msg::Ropen { .. }));
+        let Msg::Rread { data, .. } =
+            rpc(&mut end, Msg::Tread { tag: 4, fid: 2, offset: 0, count: 100 })
+        else {
+            panic!("read")
+        };
+        let wrote =
+            rpc(&mut end, Msg::Twrite { tag: 5, fid: 2, offset: 0, data: b"imported".to_vec() });
+        assert_eq!(wrote, Msg::Rwrite { tag: 5, count: 8 });
+        *self.cons.lock().unwrap() = Some(data);
+        Ok(())
+    }
+}
+
+fn run_import(
+    tree: &str,
+    import_groups: u64,
+    users: Option<&'static str>,
+    crl: Arc<LiveCrl>,
+) -> ImportRun {
+    let (client_net, server_net) = UnixStream::pair().unwrap();
+    let log = Arc::new(Mutex::new(SessionLog::default()));
+    let served = Arc::new(Mutex::new(Vec::new()));
+    let mut os = FakeSession {
+        exists: ["/usr/glenda".to_string()].into(),
+        term: Arc::new(Mutex::new(None)),
+        log: Arc::clone(&log),
+        note_reader: None,
+        hold: None,
+        served: Arc::clone(&served),
+    };
+    let hangup = server_net.try_clone().unwrap();
+    let server = thread::spawn(move || {
+        let conn = crate::session::Duplex {
+            r: Box::new(server_net.try_clone().unwrap()),
+            w: Box::new(server_net),
+            close: None,
+        };
+        let cfg = SessionConfig {
+            domain: DOM.into(),
+            max_msize: 65_536,
+            required_groups: 0x01,
+            import_groups,
+            export_patterns: Some("/lib/exportpat".into()),
+            epoch: 1,
+            crl_poll: Duration::from_millis(10),
+        };
+        let mut f = ServerFactotum::new(server_core(users));
+        let out = start_session(conn, &mut f, &cfg, crl, &mut os, 1_000);
+        let status = out.map(|mut running| running.shell.wait());
+        let _ = hangup.shutdown(std::net::Shutdown::Both);
+        status
+    });
+    let net = client_net.try_clone().unwrap();
+    let fake = FakeClient {
+        conn: Some(client_net),
+        seen: Arc::default(),
+        written: Arc::default(),
+        tree: None,
+    };
+    let mut import =
+        FakeImport { client: Some(fake), net, cons: Arc::default(), attach_error: Arc::default() };
+    let args: Vec<String> =
+        ["-k", &format!("dom={DOM} node={}", node()), "tcp!cpuhost!17010", tree, "/n/g"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+    let opts = crate::import::parse_args(&args).unwrap();
+    let client = crate::import::run(&opts, &mut import);
+    let _ = import.net.shutdown(std::net::Shutdown::Both);
+    let _ = server.join().unwrap();
+    let log = log.lock().unwrap();
+    let cons = import.cons.lock().unwrap().clone();
+    let attach_error = import.attach_error.lock().unwrap().clone();
+    let served = served.lock().unwrap().clone();
+    ImportRun {
+        client,
+        cons,
+        attach_error,
+        exportfs: log.exportfs.clone(),
+        newns: log.newns.clone(),
+        served,
+    }
+}
+
+#[test]
+fn an_import_mounts_the_users_tree_through_exportfs() {
+    let out = run_import("/usr/glenda", 0x04, GLENDA, live_crl().0);
+    assert_eq!(out.client, Ok(()));
+    assert_eq!(out.cons.as_deref(), Some(&b"server cons"[..]), "read through the sealed lanes");
+    assert_eq!(out.served, b"imported");
+    assert_eq!(out.newns, ["glenda"], "the verified user's namespace");
+    assert_eq!(
+        out.exportfs,
+        ["/bin/exportfs", "-r", "/usr/glenda", "-m", "65456", "-P", "/lib/exportpat"]
+    );
+}
+
+#[test]
+fn cpu_access_alone_does_not_grant_import() {
+    let out = run_import("/usr/glenda", 0x02, GLENDA, live_crl().0);
+    assert!(out.client.is_err(), "{:?}", out.client);
+    assert!(out.exportfs.is_empty(), "no exportfs");
+    assert!(out.newns.is_empty());
+    let out = run_import("/usr/glenda", 0, GLENDA, live_crl().0);
+    assert!(out.client.is_err(), "no import_groups= exports nothing");
+    assert!(out.exportfs.is_empty());
+}
+
+#[test]
+fn an_unlisted_principal_cannot_import() {
+    let out = run_import("/usr/glenda", 0x04, None, live_crl().0);
+    let err = out.client.expect_err("no directory");
+    assert!(err.contains("no directory entry"), "{err}");
+    assert!(out.exportfs.is_empty());
+    let out = run_import("/usr/glenda", 0x04, Some("77:glenda::\n"), live_crl().0);
+    assert!(out.client.is_err());
+    assert!(out.exportfs.is_empty());
+}
+
+#[test]
+fn a_stale_crl_refuses_the_import() {
+    let (_, path) = live_crl();
+    let old = std::time::SystemTime::now() - Duration::from_secs(3 * 86_400);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+    let stale = Arc::new(LiveCrl::open(&path, DOM, authority()));
+    let out = run_import("/usr/glenda", 0x04, GLENDA, stale);
+    let err = out.client.expect_err("refused while the CRL is stale");
+    assert!(err.contains("refreshed"), "{err}");
+    assert!(out.exportfs.is_empty());
+}
+
+#[test]
+fn a_bad_tree_is_refused_at_the_attach() {
+    let out = run_import("/usr/nobody", 0x04, GLENDA, live_crl().0);
+    assert!(out.client.is_err());
+    let err = out.attach_error.expect("a sealed Rerror");
+    assert!(err.contains("/usr/nobody: does not exist"), "{err}");
+    assert!(out.exportfs.is_empty());
+    assert_eq!(crate::session::export_tree("/mnt/export"), Ok("/".into()));
+    assert_eq!(crate::session::export_tree("/mnt/export/a/b"), Ok("/a/b".into()));
+    for bad in
+        ["/mnt/cpu", "/mnt/exporter", "/mnt/export/../x", "/mnt/export//x", "/mnt/export/a/."]
+    {
+        assert!(crate::session::export_tree(bad).is_err(), "{bad}");
+    }
 }

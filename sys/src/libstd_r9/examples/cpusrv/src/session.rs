@@ -16,6 +16,11 @@
 //! checks every relayed frame, and is re-read every
 //! [`SessionConfig::crl_poll`]; a revocation of the caller hangs the
 //! session up: the sealed channel closes and the shell gets `hangup`.
+//!
+//! A `Tauth` naming [`EXPORT_ANAME`] is an import instead
+//! (`.planning/desktop-milestone/IMPORT-MESH-DESIGN.md`): the same identity
+//! checks under the import group, the caller's namespace, and
+//! `exportfs -r <tree>` serving the importer's sealed requests.
 
 #![forbid(unsafe_code)]
 
@@ -27,8 +32,17 @@ use std::time::Duration;
 use meshsession::LiveCrl;
 use meshsession::crl::Watch;
 
-use crate::bootstrap_srv::{CPU_ANAMES, FactotumRpc, run_responder};
-use crate::pump::{Hangup, NotePoster, Pump, Reader, Writer, start_server_pump};
+use crypto::lane::Direction;
+use r9_9p::{Msg, NOTAG, read_message, write_message};
+use r9term_proto::handshake::ReverseTermSession;
+use r9term_proto::mux::{SealedAeadMux, read_lane_frame, write_lane_frame};
+
+use crate::bootstrap_srv::{FactotumRpc, Phase1Outcome, run_responder};
+use crate::client::Exported;
+use crate::gen1_bridge::{ActiveCapEntry, verify_active_cap_entry};
+use crate::pump::{
+    Hangup, NotePoster, Pump, Reader, Writer, plain_frame, start_export_pump, start_server_pump,
+};
 use crate::sealed_session::SealedCpuSession;
 use crate::session_spec::shell_launch;
 
@@ -99,7 +113,18 @@ pub trait SessionOs {
     fn note_poster(&mut self) -> PidNotePoster;
     /// Something worth saying about the session that does not stop it.
     fn warn(&mut self, line: &str);
+    /// Start exportfs with `argv`, its 0 and 1 the returned pipe end.
+    fn spawn_exportfs(
+        &mut self,
+        argv: &[String],
+    ) -> Result<(Reader, Writer, Box<dyn Exported>), String>;
 }
+
+/// The attach name of an import; `/mnt/export/<tree>` attaches `<tree>`.
+pub const EXPORT_ANAME: &str = "/mnt/export";
+
+/// The `Tauth` anames a cpusrv session answers.
+pub const SERVICE_ANAMES: &[&str] = &["/mnt/cpu", "cpu", EXPORT_ANAME];
 
 /// The daemon's settings for one session.
 #[derive(Clone, Debug)]
@@ -107,9 +132,43 @@ pub struct SessionConfig {
     pub domain: String,
     pub max_msize: u32,
     pub required_groups: u64,
+    /// The groups an importer must carry; 0 exports nothing.
+    pub import_groups: u64,
+    /// exportfs `-P`: the server's patterns narrowing every export.
+    pub export_patterns: Option<String>,
     pub epoch: u16,
     /// How often a running session re-reads the domain CRL.
     pub crl_poll: Duration,
+}
+
+/// The group gate of the service `aname` names: cpu's `required_groups`,
+/// or the import group, which cpu access does not stand in for.
+pub fn service_gate(aname: &str, groups: u64, cfg: &SessionConfig) -> Result<(), String> {
+    if aname == EXPORT_ANAME {
+        if cfg.import_groups == 0 {
+            return Err("Eperm: this cpusrv exports nothing (no import_groups=)".into());
+        }
+        if groups & cfg.import_groups != cfg.import_groups {
+            return Err("Eperm: caller MeshCert lacks the import group".into());
+        }
+    } else if groups & cfg.required_groups != cfg.required_groups {
+        return Err("Eperm: caller MeshCert lacks the cpu_access group".into());
+    }
+    Ok(())
+}
+
+/// The tree an export attach names: `/mnt/export` is `/`, and
+/// `/mnt/export/a/b` is `/a/b`; `.`, `..` and empty elements are refused.
+pub fn export_tree(aname: &str) -> Result<String, String> {
+    let rest = match aname.strip_prefix(EXPORT_ANAME) {
+        Some("") | Some("/") => return Ok("/".into()),
+        Some(rest) if rest.starts_with('/') => &rest[1..],
+        _ => return Err(format!("import: attach {aname}: not under {EXPORT_ANAME}")),
+    };
+    if rest.split('/').any(|e| e.is_empty() || e == "." || e == "..") {
+        return Err(format!("import: attach {aname}: not a clean tree"));
+    }
+    Ok(format!("/{rest}"))
 }
 
 /// A reader and a writer as one conversation, and how to close it.
@@ -160,13 +219,17 @@ pub fn start_session<O: SessionOs, F: FactotumRpc>(
         &mut conn,
         factotum,
         &cfg.domain,
-        CPU_ANAMES,
+        SERVICE_ANAMES,
         cfg.max_msize,
-        cfg.required_groups,
+        0,
         cfg.epoch,
         true,
         Some(&crl),
     )?;
+    service_gate(&outcome.aname, outcome.identity.groups_mask, cfg)?;
+    if outcome.aname == EXPORT_ANAME {
+        return start_export(conn, outcome, cfg, crl, os, &me);
+    }
     let user = outcome.uname.clone();
     let caller = meshsession::MeshIdentity {
         uname: user.clone(),
@@ -273,6 +336,198 @@ pub fn start_session<O: SessionOs, F: FactotumRpc>(
         });
     }
     Ok(Running { shell, pump, user, argv: launch.argv, watch })
+}
+
+/// exportfs's process as the session's [`Shell`]: killed once the sealed
+/// channel has gone, so the session ends with it.
+struct ExportShell {
+    child: Box<dyn Exported>,
+    done: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Shell for ExportShell {
+    fn pid(&self) -> u32 {
+        0
+    }
+    fn wait(&mut self) -> Result<i32, String> {
+        loop {
+            if let Some(status) = self.child.try_wait() {
+                return Ok(status);
+            }
+            if self.done.load(Ordering::SeqCst) {
+                self.child.kill();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// A 9P string, as an `Rerror` body carries it.
+fn rerror_body(why: &str) -> Vec<u8> {
+    let b = why.as_bytes();
+    let n = b.len().min(u16::MAX as usize);
+    let mut out = (n as u16).to_le_bytes().to_vec();
+    out.extend_from_slice(&b[..n]);
+    out
+}
+
+/// The export session: the caller's namespace, the opening attach's tree
+/// checked there, and `exportfs -r <tree>` behind the sealed lanes.
+fn start_export<O: SessionOs>(
+    mut conn: Duplex,
+    outcome: Phase1Outcome,
+    cfg: &SessionConfig,
+    crl: Arc<LiveCrl>,
+    os: &mut O,
+    me: &str,
+) -> Result<Running, String> {
+    let user = outcome.uname.clone();
+    let id = outcome.identity;
+    let caller = meshsession::MeshIdentity {
+        uname: user.clone(),
+        principal_uid: id.principal_uid,
+        leaf_serial: id.leaf_serial,
+        delegated_parent_serial: id.delegated_parent_serial,
+        delegated_parent_uid: id.delegated_parent_uid,
+        ..Default::default()
+    };
+    let cap_word = outcome.peer.cap.clone();
+    if user != me && cap_word.is_empty() {
+        return Err(format!("{user}: sessions here run as {me}; no capability to become {user}"));
+    }
+    let msize = outcome.negotiated_msize;
+    let mux = SealedAeadMux::bootstrap(
+        &outcome.session_secret,
+        &outcome.h0,
+        Direction::ServerToClient,
+        Direction::ClientToServer,
+        msize,
+        false,
+    );
+    drop(outcome);
+    let cap = ActiveCapEntry::from(&id);
+    let mut session = ReverseTermSession {
+        mux,
+        cpu_session_id: 0,
+        server_epoch: id.server_epoch,
+        peer_node_id: id.peer_node_id,
+        authenticated_uid: id.principal_uid,
+        authenticated_groups: id.groups_mask,
+        expected_term_cap: id.cap_token,
+        term_attached: false,
+    };
+
+    if user != me {
+        os.capuse(&cap_word).map_err(|e| format!("capuse {user}: {e}"))?;
+    }
+    os.newns(&user).map_err(|e| format!("newns {user}: {e}"))?;
+
+    let mut buf = vec![0u8; msize as usize];
+    let (lane, n) = read_lane_frame(&mut conn, &mut buf, msize)
+        .map_err(|e| format!("import attach: {e:?}"))?
+        .ok_or("import: the caller hung up before its attach")?;
+    let (tag, attach) = {
+        let req = session
+            .open_inbound_request(lane, &mut buf[..n])
+            .map_err(|e| format!("import attach: {e:?}"))?
+            .ok_or("import: no attach")?;
+        if req.opcode != 104 {
+            return Err("import: the first request is not an attach".into());
+        }
+        (req.tag, req.body.to_vec())
+    };
+    let refuse = |session: &mut ReverseTermSession, conn: &mut Duplex, why: String| {
+        let mut out = vec![0u8; msize as usize];
+        if let Ok(n) = session.seal_outbound_reply(lane, 107, tag, &rerror_body(&why), &mut out) {
+            let _ = write_lane_frame(conn, lane, &out[..n]);
+        }
+        Err::<Running, String>(why)
+    };
+    let aname = match attach_aname(&attach) {
+        Some(a) => a,
+        None => return refuse(&mut session, &mut conn, "import: malformed attach".into()),
+    };
+    let tree = match export_tree(&aname) {
+        Ok(t) => t,
+        Err(e) => return refuse(&mut session, &mut conn, e),
+    };
+    if !os.exists(&tree) {
+        return refuse(&mut session, &mut conn, format!("import: {tree}: does not exist"));
+    }
+    if verify_active_cap_entry(&*crl, &cap).is_none() {
+        return refuse(&mut session, &mut conn, "import: revoked".into());
+    }
+    if let Err(e) = os.nolegacy() {
+        os.warn(&format!("RFNOLEGACY: {e}"));
+    }
+
+    let local_msize = msize.saturating_sub(80);
+    let mut argv = vec![
+        "/bin/exportfs".to_string(),
+        "-r".into(),
+        tree.clone(),
+        "-m".into(),
+        local_msize.to_string(),
+    ];
+    if let Some(p) = &cfg.export_patterns {
+        argv.extend(["-P".to_string(), p.clone()]);
+    }
+    let (mut er, mut ew, mut child) = os.spawn_exportfs(&argv)?;
+    let versioned = (|| -> Result<(), String> {
+        let tv = Msg::Tversion { tag: NOTAG, msize: local_msize, version: b"9P2000".to_vec() }
+            .to_vec()
+            .ok_or("tversion")?;
+        write_message(&mut ew, &tv).map_err(|e| e.to_string())?;
+        let reply =
+            read_message(&mut er, 65_536).map_err(|e| e.to_string())?.ok_or("exportfs hung up")?;
+        match Msg::decode(&reply) {
+            Some((Msg::Rversion { .. }, _)) => {}
+            _ => return Err("exportfs refused the version".into()),
+        }
+        let plain = plain_frame(104, tag, &attach).map_err(|e| format!("{e:?}"))?;
+        write_message(&mut ew, &plain).map_err(|e| e.to_string())
+    })();
+    if let Err(e) = versioned {
+        child.kill();
+        return refuse(&mut session, &mut conn, format!("import: exportfs {tree}: {e}"));
+    }
+
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&done);
+    let closed: Hangup = Arc::new(move || flag.store(true, Ordering::SeqCst));
+    let Duplex { r: conn_r, w: conn_w, close } = conn;
+    let pump = start_export_pump(
+        session,
+        (tag, lane),
+        conn_r,
+        conn_w,
+        er,
+        ew,
+        Arc::clone(&crl),
+        cap,
+        Arc::clone(&closed),
+    );
+    let hangup = Arc::clone(&pump.hangup);
+    let watch = meshsession::crl::watch(crl, caller, cfg.crl_poll, move || {
+        hangup();
+        closed();
+        if let Some(close) = close {
+            close();
+        }
+    });
+    Ok(Running { shell: Box::new(ExportShell { child, done }), pump, user, argv, watch })
+}
+
+/// A `Tattach` body's aname: fid, afid, uname, aname.
+fn attach_aname(body: &[u8]) -> Option<String> {
+    let s = |at: usize| -> Option<(String, usize)> {
+        let n = u16::from_le_bytes([*body.get(at)?, *body.get(at + 1)?]) as usize;
+        let text = body.get(at + 2..at + 2 + n)?;
+        Some((String::from_utf8(text.to_vec()).ok()?, at + 2 + n))
+    };
+    let (_, at) = s(8)?;
+    let (aname, end) = s(at)?;
+    (end == body.len()).then_some(aname)
 }
 
 #[cfg(target_os = "r9")]
@@ -412,6 +667,35 @@ pub mod live {
 
         fn warn(&mut self, line: &str) {
             eprintln!("cpusrv: {line}");
+        }
+
+        fn spawn_exportfs(
+            &mut self,
+            argv: &[String],
+        ) -> Result<(Reader, Writer, Box<dyn Exported>), String> {
+            let (a, b) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
+            let theirs = File::from(OwnedFd::from(b));
+            let out = theirs.try_clone().map_err(|e| e.to_string())?;
+            let child = Command::new(&argv[0])
+                .args(&argv[1..])
+                .stdin(Stdio::from(theirs))
+                .stdout(Stdio::from(out))
+                .spawn()
+                .map_err(|e| format!("exec exportfs: {e}"))?;
+            let mine = File::from(OwnedFd::from(a));
+            let w = mine.try_clone().map_err(|e| e.to_string())?;
+            Ok((Box::new(mine), Box::new(w), Box::new(LiveExport(child))))
+        }
+    }
+
+    struct LiveExport(Child);
+
+    impl Exported for LiveExport {
+        fn try_wait(&mut self) -> Option<i32> {
+            self.0.try_wait().ok().flatten().map(|s| s.code().unwrap_or(1))
+        }
+        fn kill(&mut self) {
+            let _ = self.0.kill();
         }
     }
 }

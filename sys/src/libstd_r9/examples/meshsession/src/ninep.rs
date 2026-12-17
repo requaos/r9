@@ -74,6 +74,8 @@ pub struct Phase1Outcome {
     pub session_secret: [u8; 32],
     pub negotiated_msize: u32,
     pub uname: String,
+    /// The `Tauth` aname, one of the responder's `anames`.
+    pub aname: String,
     pub identity: AuthenticatedClientIdentity,
     pub peer: FactotumPeer,
 }
@@ -162,9 +164,9 @@ pub fn run_responder<RW: Read + Write, F: FactotumRpc>(
     let Msg::Tauth { tag, afid, uname, aname } = reply else {
         return Err("expected plain Tauth".into());
     };
-    if !anames.iter().any(|a| a.as_bytes() == aname.as_slice()) {
+    let Some(aname) = anames.iter().find(|a| a.as_bytes() == aname.as_slice()) else {
         return Err(format!("unexpected Tauth aname {}", String::from_utf8_lossy(&aname)));
-    }
+    };
     if let Some(Err(e)) = crl.map(|c| c.admit_new()) {
         send(conn, &mut transcript, Msg::Rerror { tag, ename: e.clone().into_bytes() })?;
         return Err(e);
@@ -245,6 +247,7 @@ pub fn run_responder<RW: Read + Write, F: FactotumRpc>(
         session_secret,
         negotiated_msize,
         uname,
+        aname: aname.to_string(),
         identity,
         peer,
     })

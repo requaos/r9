@@ -694,14 +694,35 @@ impl NamespaceOps for LiveNamespace {
         std::env::current_dir().ok().map(|dir| dir.display().to_string())
     }
 
+    /// The mesh import posts its conversation (`import -s`) and the line is
+    /// a mount of that post with the export's attach name.
     fn import(
         &mut self,
-        _system: &str,
-        _tree: &str,
-        _target: &str,
-        _flags: NsFlags,
+        system: &str,
+        tree: &str,
+        target: &str,
+        flags: NsFlags,
     ) -> Result<(), String> {
-        Err("no exportfs client in this namespace".into())
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let program = ["/bin/himport", "/bin/import"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .ok_or("no /bin/himport")?;
+        let name =
+            format!("newns.import.{}.{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst));
+        let status = std::process::Command::new(program)
+            .args(["-s", &name, system, tree, target])
+            .status()
+            .map_err(|error| format!("{program}: {error}"))?;
+        if !status.success() {
+            return Err(format!("{program} {system} {tree}: {status}"));
+        }
+        let srv = format!("/srv/{name}");
+        let aname = format!("/mnt/export{}", tree.trim_end_matches('/'));
+        let mounted = self.mount(&srv, target, &aname, flags);
+        let _ = std::fs::remove_file(&srv);
+        mounted
     }
 
     fn read_file(&mut self, path: &str) -> Result<Vec<u8>, String> {
