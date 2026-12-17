@@ -660,13 +660,42 @@ mod durable {
         let old_receipt = witness.receipt().unwrap().to_vec();
         let expected_gateway = gw.leaf().fields.reference;
         let public = key(41);
-        let trust = revoked.trust(&public).unwrap();
-        let list_now = trust.crl.fresh(trust.now_unix).unwrap();
-        let verified = gw.verify(trust.pin, &public, 9, &list_now).unwrap();
         let send_slot = path.join("gateway-route");
         let receive_slot = independent.join("authority-route");
-        let commitment = ExpiryRoute::provision(&verified, &send_slot, &receive_slot).unwrap();
-        assert!(ExpiryRoute::provision(&verified, &send_slot, &receive_slot).is_err());
+        let record = format!(
+            "{DOMAIN} {} {} {} 9 {published} {}",
+            pin().key.issuer_id,
+            pin().key.kid,
+            domctl::hex_encode(&pin().key.ed25519_pub),
+            domctl::hex_encode(&predecessor.digest)
+        );
+        std::fs::write(path.join("trust"), record).unwrap();
+        std::fs::write(path.join("list"), list(2, Some(a))).unwrap();
+        std::fs::write(path.join("receipt"), &old_receipt).unwrap();
+        std::fs::write(path.join("node"), &gateway).unwrap();
+        let provision = |peer: [u8; 32]| {
+            std::process::Command::new(env!("CARGO_BIN_EXE_enrollsrv"))
+                .current_dir(path)
+                .args([
+                    "provision-route-v2",
+                    "trust",
+                    "list",
+                    "receipt",
+                    &domctl::hex_encode(&witness_pin),
+                    "node",
+                    &domctl::hex_encode(&peer),
+                ])
+                .args([&send_slot, &receive_slot])
+                .output()
+                .unwrap()
+        };
+        assert!(!provision(key(42)).status.success());
+        assert!(!send_slot.exists() && !receive_slot.exists());
+        let result = provision(public);
+        assert!(result.status.success());
+        let output = std::str::from_utf8(&result.stdout).unwrap().trim();
+        let commitment = r9_enroll_v2::hex32(output.strip_prefix("commitment=").unwrap()).unwrap();
+        assert!(!provision(public).status.success());
         let route = |slot: &Path, role, pin: &[u8; 32]| {
             ExpiryRoute::open(slot, role, ParsedCredential::from_bytes(&gateway).unwrap(), pin)
         };

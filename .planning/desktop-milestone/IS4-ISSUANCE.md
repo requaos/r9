@@ -1,8 +1,9 @@
 # IS-4 — host v2 issuance and confirmation
 
 Base `87fc6f59`. Enable `issue-v2` on the standalone `domctl` or `enrollsrv`
-manifest. These are explicit **library** entry points. The existing binaries,
-9P namespace and default dependency paths still speak their original formats.
+manifest. Issuance and the durable owner are explicit library entry points.
+The host [`provision-route-v2` command](IS4-PUBLICATION.md#authenticated-outbox-handoff)
+provisions the two expiry endpoints. The default 9P namespace still uses its original format.
 No v2 error selects another version. See [wire §§2–6](IDENTITY-WIRE.md),
 [snapshot inputs](IS4-CLIENTS.md) and the [shared codec](IS4-ENROLLMENT.md).
 

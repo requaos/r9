@@ -7,6 +7,14 @@ and the [complete domain CRL](IDENTITY-WIRE.md#4-revocation). A new revocation
 does not need a policy rebuild. The store has no signing keys or sequence
 allocator. The opt-in [durable enrollment owner](IS4-ISSUANCE.md) compares each independently pinned CRL with the current publication. Default daemon selection remains pending.
 
+## Independent witness and protected directories
+
+`0a1d7189` adds [`Witness`](../../sys/src/lib/r9-identity-store/src/witness.rs). Provision a private publication directory and a separate private witness directory with different failure and access-control domains. Both directories are created with mode 0700; the handles reject group/world access and check directory identity. Existing directories must already be private. The witness rejects a path nested inside the cache, locks its own directory and persists its signed receipt and floor with the same record/rename/sync protocol as publication. Separate paths on the same disk, as used by the host tests, do not protect against joint rollback.
+
+1. Supply the witness signing seed from independent protected custody. Never store it in the publication or the receipt. Pin its public key separately from the domain root at consumers. `Witness::create(path, &store, seed)` is first provisioning only. Record the initial checkpoint independently. There is no automatic initialization on missing state.
+2. After local publication use `acknowledge(previous, &store, seed)` on the exclusive witness. It checks the previous receipt, signer and monotone successor before syncing a replacement. A retry with the current checkpoint returns the same receipt. Reopen with `Witness::open(path, public, minimum)` and `Store::open(..., verified_checkpoint)`. Reconcile any local advance before use. Drain for a pin-history change; this writer does not authorize rotation.
+3. `receipt()` checks the disk record and floor before returning the signed 407-byte `R9ACK002`. Its 343-byte body binds pin history, optional membership floor (zero-filled when absent), CRL floor, signer identities, exact byte digests, epoch bounds and the original publication time. Signature: Ed25519 over `"r9 publication witness v2\0" || BLAKE3(body)`. `verify_receipt` works with the portable consumer build. Authenticity alone does not establish currency; the caller must fetch the live receipt independently or supply an independently retained minimum on restart. Do not trust a receipt selected by the peer or recovered from a rolled-back cache.
+
 ## Enrollment expiry publication
 
 The domain authority can submit up to `MAX_REVOCATIONS_PER_UPDATE` (4,096) authorized references from the durable expiry outbox to `Store::revoke_certificates(expected_crl_floor, references, seed, now_unix)`. Keep signing on the authority. Authenticate the source and authorize each requested revocation before submission. Use a fresh, independently witnessed predecessor, not a floor copied from an incoming request.
@@ -17,13 +25,21 @@ Persist the returned floor independently before distributing the bytes and sourc
 
 ### Authenticated outbox handoff
 
-[ExpiryRoute](../../sys/src/libstd_r9/examples/enrollsrv/src/issue_v2/durable/delivery.rs) is a host-only `issue-v2` adapter. Configure both endpoints with the exact gateway node credential and a dedicated per-route key. Keep it separate from the confirmation key. The authority alone receives the signing seed. `Owner::expiry_batch` returns one bounded frame or `None`. It never acknowledges delivery.
+[ExpiryRoute](../../sys/src/libstd_r9/examples/enrollsrv/src/issue_v2/durable/delivery.rs) is a host-only `issue-v2` adapter. `7c3474e3` adds `provision(&verified_gateway, sender_path, receiver_path)`. Use two fresh protected destinations. It draws a dedicated route key from the OS, writes and syncs two exclusively created 0400 slots under 0700 directories and returns a commitment after both succeed. Distribute the commitment independently. A failed partial provision publishes no commitment; quarantine the incomplete pair and provision fresh paths. `open(path, role, credential, &commitment)` rejects role/credential substitution, malformed slots, extra links, unsafe modes and mismatching commitments. The authority alone receives the CRL signing seed. `Owner::expiry_batch` returns one bounded frame or `None`. It never acknowledges delivery.
+
+Host command (`enrollsrv`, `issue-v2` feature, Linux/macOS):
+
+```sh
+enrollsrv provision-route-v2 TRUST CRL RECEIPT WITNESS_PUB_HEX GATEWAY_CRED GATEWAY_PUB_HEX NEW_GATEWAY_DIR NEW_AUTHORITY_DIR
+```
+
+Supply the trusted enrollment snapshot record and complete CRL, the current signed witness receipt, the separately pinned witness Ed25519 public key, the complete node credential and the authenticated gateway X25519 public key. Both hex inputs are public, 64 lowercase digits. The command checks the receipt against the snapshot and verifies the node at the current epoch before creating either destination. Stdout contains only `commitment=<64hex>`. The integration test invokes the binary and opens both slots; wrong gateway, wrong role, wrong commitment and repeated provisioning fail.
 
 `R9EXPR02 | gateway_credential_digest[32] | crl_digest[32] | source_unix:u64 | count:u32 | (issuer_id[16], serial:u64)[count] | mac[32]` uses little-endian integers and keyed BLAKE3 over all preceding bytes. The digests cover the complete credential and signed CRL respectively. Entries are strictly ordered and unique; count is 1–4,096, maximum frame 98,420 bytes. Use a confidential channel and enforce the bound before allocation. The MAC authenticates but does not encrypt the references.
 
-`ExpiryRoute::publish` checks the configured gateway, exact witnessed predecessor and fresh gateway chain, then requires an authority-side authorization decision for **every** `(gateway reference, requested reference)` before publication. The callback must check local issuance and expiry policy. A concurrent publication invalidates the predecessor. After an uncertain response, obtain the current witnessed list before retrying: an old frame cannot advance a newer list. `Owner::acknowledge` accepts only the signed bytes matching the independently pinned `Snapshot`, publishes them locally and reconciles the outbox. If entries remain, build the next batch against that publication.
+`ExpiryRoute::publish` checks the configured gateway, exact witnessed predecessor and fresh gateway chain, then requires an authority-side authorization decision for **every** `(gateway reference, requested reference)` before publication. The callback must check local issuance and expiry policy. A concurrent publication invalidates the predecessor. After an uncertain response, obtain the current witnessed list before retrying: an old frame cannot advance a newer list. `Owner::acknowledge(snapshot, bytes, receipt, witness_pin)` requires the independently signed receipt and exact accepted snapshot, publishes the matching CRL locally and reconciles the outbox. If entries remain, build the next batch against that publication.
 
-The host integration test sends the request over a Unix socket between separate gateway and authority stores. It covers wrong route keys, modified and truncated frames, refused references, predecessor changes, missed acknowledgement, retry and rollback. Live distribution, key provisioning and independent witness storage remain deployment work.
+The host integration test sends the request over a Unix socket between separate gateway and authority stores. It covers modified and truncated frames, refused references, predecessor changes, missed acknowledgement, retry and rollback. Deployment still needs independent operator custody, route distribution to the intended hosts and authenticated transport for the live receipt feed.
 
 ## Owner and consumer protocol
 
@@ -158,7 +174,7 @@ CARGO_BUILD_JOBS=2 nice -n 15 cargo test --offline --locked
 CARGO_BUILD_JOBS=2 nice -n 15 cargo clippy --offline --locked --all-targets -- -D warnings
 ```
 
-Ten tests exercise synthetic signed decisions, stale restart, rotation,
+Twelve tests exercise synthetic signed decisions, stale restart, rotation,
 conflicts, concurrent readers and writers, writer fencing, failure on either
 side of record replacement, recovery and rollback. Bounds include 65,536 rows
 in 1,048,576 bytes, exact policy image/reference limits and a 16,842,928-byte
