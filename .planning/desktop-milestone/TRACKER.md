@@ -41,8 +41,8 @@ Baseline: `BASELINE.md` (603c25e1). Pre-existing failures: guitools `tests/wire.
 | A8 docs | merged | e4853447 |
 | E3 live harness + mousetrace | merged | 20a41aae, d20f89ea |
 | E4 reviews (config stack; rio/input) | done; all findings fixed | |
-| WIRE-COMPACT — exact data, aligned ingress | Owner adopted 2026-12-17 alongside ID-SCALE. WC-0 baseline: 52 padded cases and 33 stream mismatches in 68. WC-1/2 under development; kernel review pending. | [Contract, benchmarks and gates](WIRE-COMPACT.md) |
-| ID-SCALE — mesh identity scaling | IS-0 draft 1 and signed vectors `352084a3`. Next: IS-1 identifiers and issuance. Confirm deployment budgets before enabling writers. Required before K-L2 finalization. | [Work package](IDENTITY-SCALING.md), [wire formats and budgets](IDENTITY-WIRE.md) |
+| WIRE-COMPACT — exact data, aligned ingress | WC-1/2 paired host review passed 68/68: no padding or peer mismatches. Review `proposal/wire-compact` `577d2355` before landing together with userspace `85152689`. | [Contract, benchmarks and gates](WIRE-COMPACT.md) |
+| ID-SCALE — mesh identity scaling | IS-0 draft 1 `352084a3`, IS-1/2/3 libraries integrated through `5c3447cc`. Next: signed group directory agreement, durable publication and IS-4 consumer cutover. Required before K-L2 finalization. | [Work package](IDENTITY-SCALING.md), [wire formats and budgets](IDENTITY-WIRE.md) |
 | IS-DS — shared adaptive 64-bit sets | Implemented in `ds/`. 11 reference vectors, cumulative limits, differential tests; `cargo test -p ds` 151 passed, 3 ignored. Both bare-metal targets checked. Consumers pending IS-2 and IS-3. | [Wire specification](../../ds/IDSET64.md), [decoder measurements](IDENTITY-WIRE.md#is-ds-decoder-measurement) |
 | K-L2 — per-login principal and session lifecycle | Prototype only; final ABI, snapshot v3 layout and integration blocked on ID-SCALE through IS-5 | `proposal/kl2-principal` at `76137fc2`, [login design §10](LOGIN-MESH-DESIGN.md#10-kernel-needs-portsrc-owner-approval-required) |
 

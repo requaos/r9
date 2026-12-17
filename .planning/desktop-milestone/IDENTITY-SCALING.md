@@ -1,6 +1,6 @@
 # ID-SCALE — mesh identity scaling before K-L2
 
-**Status:** IS-0 draft 1 specified 2026-12-17; IS-DS implemented and host-tested. Next: IS-1 identifiers and issuer lifecycle. See [identity envelopes and operating limits](IDENTITY-WIRE.md) and [set contract](../../ds/IDSET64.md). **Blocks:** final K-L2 identity ABI, identified snapshot v3 layout, kernel integration and live migration. The session lifecycle decisions in [LOGIN-MESH-DESIGN.md §10](LOGIN-MESH-DESIGN.md#10-kernel-needs-portsrc-owner-approval-required) stand. `proposal/kl2-principal` at `76137fc2` is a behavioural prototype; do not apply its kernel patch as the final layout.
+**Status:** IS-0 draft 1, IS-DS and IS-1/2/3 libraries integrated locally through `5c3447cc` (2026-12-17). Producer and consumer cutover remains pending. See [identity envelopes and operating limits](IDENTITY-WIRE.md) and [set contract](../../ds/IDSET64.md). **Blocks:** final K-L2 identity ABI, identified snapshot v3 layout, kernel integration and live migration. The session lifecycle decisions in [LOGIN-MESH-DESIGN.md §10](LOGIN-MESH-DESIGN.md#10-kernel-needs-portsrc-owner-approval-required) stand. `proposal/kl2-principal` at `76137fc2` is a behavioural prototype; do not apply its kernel patch as the final layout.
 
 ## Required outcome
 
@@ -68,6 +68,13 @@ IS-DS and IS-1 can proceed in parallel. IS-2 and IS-3 can then share those found
 
 - [Identity wire draft](IDENTITY-WIRE.md) §§1–7 covers issuance and rotation, typed callers, certificate and CRL signatures, grant and RPC framing, offline enrollment, RBAC, migration and narrowing boundaries. [Reference vectors](../../crypto/tests/identity_envelopes.rs) pin certificate, CRL and offline file/QR bytes.
 - [Budget evidence](IDENTITY-WIRE.md#8-budgets-and-evidence) includes the largest serialized envelopes and a reproducible `ds/` storage baseline. Validate peak decode cost and concurrent publication on actual targets before enabling new writers. Transport segmentation and the offline file path are implementation requirements, not delivered by these fixtures.
+
+## Integration record — 2026-12-17
+
+- **IS-1:** `06c268b2` [identity and credential verification](../../crypto/src/identity.rs); `50b67663` and `b563bcc0` [issuer registration and typed serial reservation](../../sys/src/lib/r9-issuer/README.md). The issuer suite passed 11 tests including restart above `u32::MAX` and key rotation. Verify target locking, replacement and sync guarantees and supply an independent trusted checkpoint before using allocated serials in production.
+- **IS-2:** `70e5d7d7` [issuer-qualified signed lists](../../crypto/src/identity/revocation.rs) add complete verification, sequence/epoch admission and a fresh snapshot for credential checks. The full crypto suite passed 129 tests. Durable publication and live rechecks still need wiring.
+- **IS-3:** `39e99272` [policy membership](../../sys/src/lib/r9-rbac/src/membership.rs) resolves verified local and foreign identities with explicit projection and provider ceilings. 15 RBAC tests passed. `R9GROUP1` in the signed policy arena is provisional. Agree on the signed-directory/compiler boundary before cutover; role/scope grants are separate.
+- **Builds:** updated 34 standalone lockfiles for `crypto → ds` and 17 locks including the root for `r9-rbac → ds`. Locked offline metadata, `cargo xtask check` and host integration checks passed. No production consumer switch, kernel approval or live certification is implied by library results.
 
 ## Exit criteria — all required before K-L2 finalization
 
