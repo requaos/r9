@@ -9,7 +9,7 @@
 use port::chan::msg::{self, Msg};
 use port::chan::wire::{self, Header};
 use port::chan::{
-    EXT_CAP_TOKEN, EXT_DEADLINE, EXT_KNOWN, EXT_OBINARY, EXT_QID_VOLATILITY, EXT_STATELESS_CAP,
+    EXT_BULK_LAYOUT, EXT_CAP_TOKEN, EXT_DEADLINE, EXT_KNOWN, EXT_OBINARY, EXT_QID_VOLATILITY, EXT_STATELESS_CAP,
     EXT_STREAM_PRIO, HEADER_LEN, MAC_LEN, MIN_PACKET_LEN, OFF_EXTLEN, OFF_EXTMASK, OFF_FIDHANDLE,
     OFF_PAD, OFF_SEQ, OFF_SIZE, OFF_TAG, OFF_TYPE, PAGE_LEN,
 };
@@ -225,8 +225,8 @@ fn aead_wire_registry_table_is_pinned() {
     assert_eq!(
         EXT_KNOWN,
         EXT_DEADLINE | EXT_CAP_TOKEN | EXT_QID_VOLATILITY | EXT_STREAM_PRIO | EXT_OBINARY
-            | EXT_STATELESS_CAP,
-        "EXT_KNOWN is exactly the OR of the six mask constants (P1)"
+            | EXT_STATELESS_CAP | EXT_BULK_LAYOUT,
+        "EXT_KNOWN is exactly the OR of the seven mask constants"
     );
 }
 
@@ -283,7 +283,7 @@ fn aead_wire_header_rules_after_verification() {
     assert!(wire::check_header(&h(140, 0, 0, 0, [0; 8]), 44).is_err(), "opcode 140 is rejected");
     // Rejected: an unknown mandatory mask bit; allowed: an advisory one.
     assert!(
-        wire::check_header(&h(118, 0, 1 << 6, 8, [0; 8]), 52).is_err(),
+        wire::check_header(&h(118, 0, 1 << 7, 8, [0; 8]), 52).is_err(),
         "an unknown mandatory ExtMask bit fails closed"
     );
     // Rejected: the capability bit with a nonzero handle.

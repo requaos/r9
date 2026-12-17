@@ -1,0 +1,1531 @@
+diff --git a/port/src/aead_loop.rs b/port/src/aead_loop.rs
+index 62a126ab..a9ab29dd 100644
+--- a/port/src/aead_loop.rs
++++ b/port/src/aead_loop.rs
+@@ -414,6 +414,7 @@ struct Opened {
+     msg: Msg,
+     tag: u16,
+     handle: [u8; 8],
++    sparse: bool,
+ }
+
+ /// The loopback server's `ExportVfs`: the deterministic synthetic tree with
+@@ -615,7 +616,7 @@ impl LoopServer {
+         let mut packet = alloc::vec![0u8; len];
+         packet[..4].copy_from_slice(&prefix);
+         read_link_exact(&link, false, &mut packet[4..])?;
+-        let (typ, tag, handle, body) = {
++        let (typ, tag, handle, sparse, body) = {
+             let session = self.session.as_mut().ok_or("aeadloop: no server session")?;
+             let lane = if packet.len() >= 5 && packet[4] == wire::TSTREAM {
+                 MeshLane::BulkPage
+@@ -626,9 +627,10 @@ impl LoopServer {
+                 .receive_lane(&mut packet, NOW, lane)
+                 .map_err(|_| "aeadloop: server receive failed")?;
+             let header = *verified.header();
+-            (header.typ, header.tag, header.fid_handle, verified.body().to_vec())
++            (header.typ, header.tag, header.fid_handle, header.ext_mask & chan::EXT_BULK_LAYOUT != 0,
++                verified.body().to_vec())
+         };
+-        Ok(Opened { msg: msg::decode_body(typ, &body)?, tag, handle })
++        Ok(Opened { msg: msg::decode_body(typ, &body)?, tag, handle, sparse })
+     }
+
+     fn resolve(&self, handle: &[u8; 8]) -> Result<FidEntry> {
+@@ -683,6 +685,9 @@ impl LoopServer {
+                 data: data.clone(),
+             };
+             let volatile = Self::class_for(source.qid_path) == VolatilityClass::Volatile;
++            if volatile && opened.sparse {
++                return Err("aeadloop: sparse write to volatile stream");
++            }
+             return match self.streams.serve(&message, qid_for(source.qid_path), &mut self.vfs) {
+                 Ok(reply) => self.reply_stream(opened.tag, *stream_id, reply, volatile),
+                 Err(_) => self.rerror(opened.tag),
+@@ -1015,6 +1020,12 @@ impl ReplySession<'_> {
+     }
+ }
+
++struct PendingStreamRead {
++    fid: u32,
++    id: u32,
++    count: usize,
++}
++
+ /// The client's sealed state: the real `Session`, the client-fid to
+ /// server-handle map, the tags awaiting a new-fid reply, the raw link halves
+ /// the live re-key pump drives, and the factotum seam for each exchange.
+@@ -1027,6 +1038,7 @@ pub(crate) struct ClientSealed {
+     exchange: Lock<Option<Box<dyn FactotumRpcChan>>>,
+     plain: Lock<VecDeque<u8>>,
+     stream_credit: Lock<BTreeMap<u32, u32>>,
++    stream_reads: Lock<BTreeMap<u16, PendingStreamRead>>,
+     volatility: Option<Arc<Volatility>>,
+     pending_fid: Lock<Vec<(u16, u32)>>,
+     tokens: Lock<Vec<(u32, [u8; 32])>>,
+@@ -1051,6 +1063,7 @@ impl ClientSealed {
+             exchange: Lock::new("aeadloop-client-exchange", exchange),
+             plain: Lock::new("aeadloop-client-plain", VecDeque::new()),
+             stream_credit: Lock::new("aeadloop-client-credit", BTreeMap::new()),
++            stream_reads: Lock::new("aeadloop-client-stream-reads", BTreeMap::new()),
+             volatility,
+             pending_fid: Lock::new("aeadloop-client-fid", Vec::new()),
+             tokens: Lock::new("aeadloop-client-tokens", Vec::new()),
+@@ -1319,6 +1332,18 @@ impl ClientSealed {
+             let packet = wire::Unverified::new(&mut packet, session.msize())?;
+             let verified = session.open_lane(lane, packet, NOW, !stage)
+                 .map_err(|_| "aeadloop: client receive failed")?;
++            if session.sparse_bulk_enabled() && matches!(header.typ, wire::RSTREAM | wire::RERROR) {
++                let read = self.stream_reads.lock(&LockNode::new()).remove(&tag);
++                if header.ext_mask & chan::EXT_BULK_LAYOUT != 0 {
++                    let read = read.ok_or("aeadloop: sparse data without a stream read")?;
++                    let body = verified.body();
++                    if body[..4] != read.id.to_le_bytes() || body.len() - 16 > read.count
++                        || !self.page_aligned(read.fid)
++                    {
++                        return Err("aeadloop: sparse reply outside requested stream");
++                    }
++                }
++            }
+             if let Some(read) = pending {
+                 if !self.claim_page(&read) {
+                     return Ok(None);
+@@ -1415,6 +1440,7 @@ impl SealedTransport for ClientSealed {
+             let node = LockNode::new();
+             self.pending_fid.lock(&node).clear();
+         }
++        self.stream_reads.lock(&LockNode::new()).clear();
+         {
+             let node = LockNode::new();
+             self.sealed_reads.lock(&node).clear();
+@@ -1667,6 +1693,18 @@ impl MntIo for SealedWriteIo {
+                 }
+                 read.handle = Some(handle);
+             }
++            if session.sparse_bulk_enabled() {
++                let node = LockNode::new();
++                let mut reads = self.sealed.stream_reads.lock(&node);
++                reads.remove(&tag);
++                if typ == wire::TSTREAM && !volatile && body.len() == 28
++                    && let Msg::Tstream { stream_id, flags: msg::STREAM_DATA, count, .. } = msg::decode_body(typ, body)?
++                {
++                    reads.insert(tag, PendingStreamRead {
++                        fid: fid.ok_or("aeadloop: stream missing fid")?, id: stream_id, count: count as usize,
++                    });
++                }
++            }
+             let lane = if typ == wire::TSTREAM { MeshLane::BulkPage } else { MeshLane::Control };
+             session
+                 .seal_lane(lane, typ, tag, handle, &exts, &wire_body, NOW)
+@@ -1697,12 +1735,14 @@ impl MntIo for SealedWriteIo {
+             Err(e) => {
+                 let _ = self.sealed.take_pending(tag);
+                 let _ = self.sealed.take_pending_fid(tag);
++                self.sealed.stream_reads.lock(&LockNode::new()).remove(&tag);
+                 return Err(e);
+             }
+         };
+         if written != packet.len() {
+             let _ = self.sealed.take_pending(tag);
+             let _ = self.sealed.take_pending_fid(tag);
++            self.sealed.stream_reads.lock(&LockNode::new()).remove(&tag);
+             return Err("aeadloop: short sealed write on the loopback");
+         }
+         Ok(buf.len() as u64)
+diff --git a/port/src/aead_loop/batching.rs b/port/src/aead_loop/batching.rs
+index 9e4683ec..05a814e2 100644
+--- a/port/src/aead_loop/batching.rs
++++ b/port/src/aead_loop/batching.rs
+@@ -6,6 +6,8 @@ use crate::pager_bridge::{
+ };
+ use std::sync::Mutex;
+
++mod sparse;
++
+ struct Exchange;
+
+ impl FactotumRpcChan for Exchange {
+@@ -63,7 +65,9 @@ struct Peer {
+     rx: VecDeque<u8>,
+     requests: Vec<usize>,
+     replies: Vec<usize>,
++    windows: Vec<u32>,
+     direct_lengths: Vec<usize>,
++    fault: Option<sparse::Fault>,
+ }
+
+ struct Link(Arc<Mutex<Peer>>);
+@@ -94,7 +98,10 @@ impl MntIo for Link {
+
+     fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
+         let mut peer = self.0.lock().unwrap();
+-        let Peer { session, file, rx, requests, replies, .. } = &mut *peer;
++        if let Some(fault) = peer.fault.take() {
++            return fault.deliver(&mut peer, buf);
++        }
++        let Peer { session, file, rx, requests, replies, windows, .. } = &mut *peer;
+         assert!(buf.len() <= session.msize() as usize);
+         if buf[4] == wire::TSTREAM {
+             requests.push(buf.len());
+@@ -103,6 +110,9 @@ impl MntIo for Link {
+             assert!(reply.len() <= session.msize() as usize);
+             if reply[4] == wire::RSTREAM {
+                 replies.push(reply.len());
++                let h = wire::Header::decode(reply[..28].try_into().unwrap());
++                let exts = tlv::parse(h.ext_mask, &reply[28..28 + h.ext_len as usize]).unwrap();
++                windows.push(tlv::stream_prio_parts(exts.stream_prio.unwrap()).1);
+             }
+             rx.extend(reply);
+         }
+@@ -111,6 +121,12 @@ impl MntIo for Link {
+ }
+
+ fn mount(msize: u32, rekey_after_packets: u64, volatile: bool) -> (Chan, Arc<Mutex<Peer>>) {
++    mount_with_codec(msize, rekey_after_packets, volatile, |_| {})
++}
++
++fn mount_with_codec(
++    msize: u32, rekey_after_packets: u64, volatile: bool, configure: impl Fn(&mut Session),
++) -> (Chan, Arc<Mutex<Peer>>) {
+     let config = TransportConfig { msize, rekey_after_packets, ..TransportConfig::default() };
+     let mut server = ServerBootstrapDriver::new(1, config);
+     let mut client = ClientBootstrapDriver::new(Role::Client, config);
+@@ -129,16 +145,22 @@ fn mount(msize: u32, rekey_after_packets: u64, volatile: bool) -> (Chan, Arc<Mut
+     }
+     let mut tree = SimpleVfs::new();
+     tree.add_file(b"file", &[]);
++    let mut session = session.unwrap();
++    let mut client = client.finish(test_secret());
++    configure(session.session_mut());
++    configure(&mut client);
+     let peer = Arc::new(Mutex::new(Peer {
+-        session: session.unwrap(),
++        session,
+         file: File { tree, calls: Vec::new(), write_limit: usize::MAX, volatile },
+         rx: VecDeque::new(),
+         requests: Vec::new(),
+         replies: Vec::new(),
++        windows: Vec::new(),
+         direct_lengths: Vec::new(),
++        fault: None,
+     }));
+     let mnt = wrap_sealed(
+-        client.finish(test_secret()),
++        client,
+         Some(Box::new(Exchange)),
+         Box::new(Link(peer.clone())),
+         Box::new(Link(peer.clone())),
+diff --git a/port/src/aead_loop/batching/sparse.rs b/port/src/aead_loop/batching/sparse.rs
+new file mode 100644
+index 00000000..c5f81198
+--- /dev/null
++++ b/port/src/aead_loop/batching/sparse.rs
+@@ -0,0 +1,454 @@
++use super::*;
++
++const MS: u32 = 65536;
++const NO_REKEY: u64 = 1 << 48;
++const BULK: MeshLane = MeshLane::BulkPage;
++
++fn lz4(session: &mut Session) {
++    session.enable_lz4_bulk_for_non_sensitive_single_principal().unwrap();
++}
++
++fn endpoint(role: Role, enabled: bool) -> Session {
++    let mut hs = Handshake::new(role, TransportConfig { msize: MS, ..Default::default() });
++    hs.absorb_plain(&tauth_frame().unwrap());
++    hs.absorb_plain(&plain_frame(wire::RAUTH, 1, &[0; 13]));
++    let mut session = hs.finish(test_secret());
++    if enabled {
++        session.enable_sparse_bulk();
++    }
++    session
++}
++
++fn write_body(data: Vec<u8>) -> Vec<u8> {
++    encoded_body(&Msg::Tstream {
++        fid_handle: [3; 8],
++        stream_id: 7,
++        flags: msg::STREAM_DATA,
++        offset: 19,
++        count: data.len() as u32,
++        data,
++    })
++    .unwrap()
++}
++
++fn mixed() -> Vec<u8> {
++    let mut data = vec![0; 3 * PAGE_LEN + 7];
++    data[PAGE_LEN..2 * PAGE_LEN].fill(0x5a);
++    let mut seed = 0x1234_5678u32;
++    for b in &mut data[2 * PAGE_LEN..3 * PAGE_LEN] {
++        seed ^= seed << 13;
++        seed ^= seed >> 17;
++        seed ^= seed << 5;
++        *b = seed as u8;
++    }
++    data[3 * PAGE_LEN] = 1;
++    data
++}
++
++#[test]
++fn sparse_lz4_mounted_credits_match_raw_through_rekey() {
++    let data = mixed();
++    let n = data.len() as u32;
++    for codec in ["raw", "sparse", "lz4"] {
++        let (file, peer) = mount_with_codec(MS, 8, false, |s| match codec {
++            "sparse" => s.enable_sparse_bulk(),
++            "lz4" => lz4(s),
++            _ => (),
++        });
++        let mnt = file.mnt.as_ref().unwrap();
++        let fid = **file.mnt_fid.as_ref().unwrap();
++        for flags in [msg::STREAM_OPEN_WRITE, msg::STREAM_OPEN_READ] {
++            assert_eq!(mnt.stream_open(fid, 1, flags).unwrap(), MS);
++            for i in 0..12 {
++                let off = i * n as u64;
++                if flags == msg::STREAM_OPEN_WRITE {
++                    assert_eq!(mnt.stream_write(fid, 1, off, &data).unwrap(), n);
++                } else {
++                    assert_eq!(mnt.stream_read(fid, 1, off, n).unwrap(), data);
++                }
++                assert_eq!(mnt.stream_committed(fid, 1), off + n as u64);
++            }
++            mnt.stream_fin(fid, 1).unwrap();
++            let mut p = peer.lock().unwrap();
++            assert!(p.session.session_mut().generation() >= 1);
++            assert_eq!(p.windows, [vec![MS], [MS - n, MS - 2 * n, MS].repeat(4), vec![0]].concat());
++            let wire = p.requests.iter().chain(&p.replies).sum::<usize>();
++            let stored = match codec {
++                "sparse" => 24 + 4096 + 4096 + 7,
++                "lz4" => {
++                    let (layout, _) =
++                        ds::bulk::lz4::Scratch::new().unwrap().pack(&data).unwrap().unwrap();
++                    assert_eq!(layout.flags(), ds::bulk::ZERO | ds::bulk::LZ4);
++                    24 + layout.stored_len()
++                }
++                _ => data.len(),
++            };
++            assert_eq!(wire, 14 * 204 + 12 * stored);
++            std::println!("wc56 {codec} flags={flags} bytes={} pairs=14 wire={wire}", n * 12);
++            p.requests.clear();
++            p.replies.clear();
++            p.windows.clear();
++        }
++    }
++}
++
++#[test]
++fn sparse_lz4_counters_refusal_and_fallback() {
++    let mut sender = endpoint(Role::Client, false);
++    let mut receiver = endpoint(Role::Server, false);
++    lz4(&mut sender);
++    lz4(&mut receiver);
++    let data = mixed();
++    let body = write_body(data.clone());
++    let exts = tlv::Exts::default();
++    let mut packet = sender.seal_lane(BULK, wire::TSTREAM, 1, [3; 8], &exts, &body, NOW).unwrap();
++    let layout = tlv::parse(0x40, &packet[28..52]).unwrap().bulk_layout.unwrap();
++    let lengths = layout.lengths();
++    assert_eq!(lengths, &[0, lengths[1], 4096, 7]);
++    assert!((1..4096).contains(&lengths[1]));
++    let (_, stored) = ds::bulk::lz4::Scratch::new().unwrap().pack(&data).unwrap().unwrap();
++    let keys = &receiver.recv_keys_snapshot()[BULK as usize];
++    let start = 52 + 16 + 28;
++    let mut offset = 0;
++    for (&len, counter) in lengths[1..].iter().zip([65, 129, 193]) {
++        let end = offset + len as usize;
++        let mut block = packet[start + offset..start + end].to_vec();
++        keys.keystream(0, counter, &mut block).unwrap();
++        assert_eq!(block, stored[offset..end]);
++        offset = end;
++    }
++    let mut sparse_only = endpoint(Role::Server, true);
++    assert!(sparse_only.receive_lane(&mut packet.clone(), NOW, BULK).is_err());
++    let mut broken = packet.clone();
++    let block = &mut broken[start..start + lengths[1] as usize];
++    block.fill(0);
++    keys.keystream(0, 65, block).unwrap();
++    let end = broken.len() - 32;
++    let mac = keys.payload_mac(&broken[..end]);
++    broken[end..].copy_from_slice(&mac);
++    let bad = wire::Unverified::new(&mut broken, MS).unwrap();
++    assert!(receiver.open_lane_lossy(BULK, bad, NOW, true).is_err());
++    assert_eq!(receiver.receive_lane(&mut packet, NOW, BULK).unwrap().body(), body);
++    let raw = write_body(data[8192..12288].to_vec());
++    let mut packet = sender.seal_lane(BULK, wire::TSTREAM, 2, [3; 8], &exts, &raw, NOW).unwrap();
++    assert_eq!(packet.len(), 104 + 4096);
++    assert_eq!(receiver.receive_lane(&mut packet, NOW, BULK).unwrap().body(), raw);
++}
++
++#[test]
++fn sparse_lz4_excludes_other_traffic_and_multiplexed_principals() {
++    let mut sender = endpoint(Role::Client, false);
++    let mut receiver = endpoint(Role::Server, false);
++    lz4(&mut sender);
++    lz4(&mut receiver);
++    let body = write_body(vec![7; PAGE_LEN]);
++    for (lane, typ) in [
++        (MeshLane::Control, wire::TSTREAM),
++        (BULK, wire::TWRITE),
++        (MeshLane::Metadata, wire::TSTREAM),
++    ] {
++        let p = sender.seal_lane(lane, typ, 1, [3; 8], &tlv::Exts::default(), &body, NOW).unwrap();
++        assert_eq!(wire::Header::decode(p[..28].try_into().unwrap()).ext_mask, 0);
++    }
++    let pooled = tlv::Exts { cap_token: Some(&[7; 32]), ..Default::default() };
++    let response =
++        encoded_body(&Msg::Rstream { stream_id: 7, chunk_seq: 0, data: vec![7; PAGE_LEN] })
++            .unwrap();
++    let page = encoded_body(&Msg::Rread { data: vec![0; PAGE_LEN] }).unwrap();
++    let p = receiver
++        .seal_lane(BULK, wire::RREAD, 1, [3; 8], &tlv::Exts::default(), &page, NOW)
++        .unwrap();
++    assert_eq!(p.len(), 80 + PAGE_LEN);
++    let mut client = endpoint(Role::Client, false);
++    lz4(&mut client);
++    let mut packet = client.seal_lane(BULK, wire::TSTREAM, 2, [3; 8], &pooled, &body, NOW).unwrap();
++    assert_eq!(packet.len(), 104 + 40 + PAGE_LEN);
++    receiver.receive_lane(&mut packet, NOW, BULK).unwrap();
++    let p = receiver
++        .seal_lane(BULK, wire::RSTREAM, 2, [0; 8], &tlv::Exts::default(), &response, NOW)
++        .unwrap();
++    assert_eq!(p.len(), 92 + PAGE_LEN);
++}
++
++#[test]
++fn sparse_ciphertext_uses_logical_counters_in_both_directions() {
++    let mut data = vec![0; 7 * PAGE_LEN + 3];
++    data[PAGE_LEN..2 * PAGE_LEN].fill(71);
++    data[5 * PAGE_LEN..6 * PAGE_LEN].fill(92);
++    data[7 * PAGE_LEN] = 9;
++    for (tx, rx, typ, prefix) in [
++        (Role::Client, Role::Server, wire::TSTREAM, 28),
++        (Role::Server, Role::Client, wire::RSTREAM, 16),
++    ] {
++        let mut sender = endpoint(tx, true);
++        let mut receiver = endpoint(rx, true);
++        let mut body = if typ == wire::TSTREAM {
++            write_body(data.clone())
++        } else {
++            encoded_body(&Msg::Rstream { stream_id: 7, chunk_seq: 19, data: data.clone() }).unwrap()
++        };
++        let exts = tlv::Exts {
++            stream_prio: (typ == wire::RSTREAM).then_some(0x8000_4000),
++            ..Default::default()
++        };
++        let mut request = body[..prefix].to_vec();
++        if typ == wire::RSTREAM {
++            request[12..16].fill(0);
++        }
++        let mut raw = sender.seal_lane(BULK, typ, 1, [3; 8], &exts, &request, NOW).unwrap();
++        assert_eq!(raw[7], wire::FrameFlags::HAS_PAYLOAD);
++        assert_eq!(raw.len(), 76 + exts.encoded_len() + prefix);
++        assert_eq!(receiver.receive_lane(&mut raw, NOW, BULK).unwrap().body(), request);
++        let mut packet = sender.seal_lane(BULK, typ, 2, [3; 8], &exts, &body, NOW).unwrap();
++        let h = wire::Header::decode(packet[..28].try_into().unwrap());
++        assert_eq!(h.seq, 1);
++        assert_eq!(h.ext_mask, exts.mask() | 0x40);
++        assert_eq!(h.ext_len as usize, exts.encoded_len() + 32);
++        let start = 44 + h.ext_len as usize;
++        assert_eq!(packet.len(), start + prefix + 8195 + 32);
++        let keys = &receiver.recv_keys_snapshot()[BULK as usize];
++        keys.keystream(1, 0, &mut body[..prefix]).unwrap();
++        assert_eq!(&packet[start..start + prefix], &body[..prefix]);
++        let mut pos = start + prefix;
++        for (i, counter) in [(1, 65), (5, 321), (7, 449)] {
++            let mut chunk = data.chunks(PAGE_LEN).nth(i).unwrap().to_vec();
++            keys.keystream(1, counter, &mut chunk).unwrap();
++            assert_eq!(packet[pos..pos + chunk.len()], chunk);
++            pos += chunk.len();
++        }
++        keys.keystream(1, 0, &mut body[..prefix]).unwrap();
++        let opened = receiver.receive_lane(&mut packet, NOW, BULK).unwrap();
++        assert_eq!(opened.body(), body);
++        assert!(receiver.receive_lane(&mut packet, NOW, BULK).is_err());
++    }
++}
++
++#[test]
++fn sparse_rejects_inconsistent_authenticated_frames_and_preserves_lossy_replay_state() {
++    let mut sender = endpoint(Role::Client, true);
++    let body = write_body(vec![0; 4096]);
++    let packet = sender
++        .seal_lane(BULK, wire::TSTREAM, 1, [3; 8], &tlv::Exts::default(), &body, NOW)
++        .unwrap();
++    assert_eq!(packet.len(), 120);
++    assert_eq!(packet[7], wire::FrameFlags::HAS_PAYLOAD | wire::FrameFlags::PAGE_ALIGNED);
++    assert_eq!(&packet[28..44], &[6, 0, 10, 0, 1, 1, 1, 0, 0, 16, 0, 0, 0, 0, 0, 0]);
++    let mut default = endpoint(Role::Server, false);
++    assert!(default.receive_lane(&mut packet.clone(), NOW, BULK).is_err());
++    assert!(default.is_closed());
++    let mut small =
++        Handshake::new(Role::Server, TransportConfig { msize: 4096, ..Default::default() });
++    small.absorb_plain(&tauth_frame().unwrap());
++    small.absorb_plain(&plain_frame(wire::RAUTH, 1, &[0; 13]));
++    let mut small = small.finish(test_secret());
++    small.enable_sparse_bulk();
++    assert!(small.verify_header_stage(BULK, &packet[..60]).is_err());
++    let mut receiver = endpoint(Role::Server, true);
++    let keys = &receiver.recv_keys_snapshot()[BULK as usize];
++    let mut reject = |mut p: Vec<u8>, inline| {
++        let mac = keys.header_mac(&p[..44]);
++        p[44..60].copy_from_slice(&mac);
++        let end = p.len() - 32;
++        let mac = keys.payload_mac(&p[..end]);
++        p[end..].copy_from_slice(&mac);
++        let unverified = wire::Unverified::new(&mut p, MS).unwrap();
++        assert!(receiver.open_lane_lossy(BULK, unverified, NOW, inline).is_err());
++    };
++    reject(packet.clone(), false);
++    for (index, delta) in [
++        (7, 1),
++        (4, wire::TSTREAM ^ wire::RREAD),
++        (33, 1),
++        (43, 1),
++        (60 + 20, 1),
++        (60 + 24, 4 ^ 8),
++        (60 + 26, 1),
++    ] {
++        let mut p = packet.clone();
++        p[index] ^= delta;
++        reject(p, true);
++    }
++    let mut overflow = packet.clone();
++    for (byte, old) in overflow[72..80].iter_mut().zip(19u64.to_le_bytes()) {
++        *byte ^= old ^ 0xff;
++    }
++    reject(overflow, true);
++    let mut extra = packet.clone();
++    extra.insert(88, 0);
++    extra[0] += 1;
++    reject(extra.clone(), true);
++    extra[33] = ds::bulk::LZ4;
++    extra[40] = 1;
++    reject(extra, true);
++    let mut bad_mac = packet.clone();
++    bad_mac[119] ^= 1;
++    let unverified = wire::Unverified::new(&mut bad_mac, MS).unwrap();
++    assert!(receiver.open_lane_lossy(BULK, unverified, NOW, true).is_err());
++    assert_eq!(receiver.receive_lane(&mut packet.clone(), NOW, BULK).unwrap().body(), body);
++}
++
++pub(super) enum Fault {
++    BadMac,
++    BecameVolatile,
++    DataAck,
++}
++
++impl Fault {
++    pub(super) fn deliver(self, peer: &mut Peer, buf: &[u8]) -> Result<u64> {
++        assert_eq!(buf[4], wire::TSTREAM);
++        let mut request = buf.to_vec();
++        let header = wire::Header::decode(buf[..28].try_into().unwrap());
++        assert_eq!(header.ext_mask, chan::EXT_BULK_LAYOUT);
++        match self {
++            Self::BadMac => *request.last_mut().unwrap() ^= 1,
++            Self::BecameVolatile => peer.file.volatile = true,
++            Self::DataAck => {
++                let body = encoded_body(&Msg::Rstream {
++                    stream_id: 1,
++                    chunk_seq: 4096,
++                    data: vec![0; 4096],
++                })?;
++                let reply = peer
++                    .session
++                    .session_mut()
++                    .seal_lane(
++                        MeshLane::BulkPage,
++                        wire::RSTREAM,
++                        header.tag,
++                        [0; 8],
++                        &tlv::Exts::default(),
++                        &body,
++                        NOW,
++                    )
++                    .unwrap();
++                assert_eq!(reply.len(), 92 + 16);
++                peer.rx.extend(reply);
++                return Ok(buf.len() as u64);
++            }
++        }
++        assert!(
++            peer.session.handle_packet(&mut request, &mut peer.file, NOW, &mut Exchange).is_err()
++        );
++        Err("rejected sparse request")
++    }
++}
++
++#[test]
++fn sparse_refusal_before_vfs_or_client_progress() {
++    for fault in [Fault::BadMac, Fault::BecameVolatile, Fault::DataAck] {
++        let (file, peer) = mount_with_codec(MS, NO_REKEY, false, Session::enable_sparse_bulk);
++        let mnt = file.mnt.as_ref().unwrap();
++        let fid = **file.mnt_fid.as_ref().unwrap();
++        mnt.stream_open(fid, 1, msg::STREAM_OPEN_WRITE).unwrap();
++        peer.lock().unwrap().fault = Some(fault);
++        assert!(mnt.stream_write(fid, 1, 0, &[0; 4096]).is_err());
++        assert_eq!(mnt.stream_committed(fid, 1), 0);
++        let peer = peer.lock().unwrap();
++        assert!(peer.fault.is_none());
++        assert!(peer.file.calls.is_empty());
++    }
++}
++
++#[test]
++fn sparse_zero_write_overwrites_existing_data_and_resumes_a_short_commit() {
++    let (file, peer) = mount_with_codec(MS, NO_REKEY, false, Session::enable_sparse_bulk);
++    let mnt = file.mnt.as_ref().unwrap();
++    let fid = **file.mnt_fid.as_ref().unwrap();
++    mnt.stream_open(fid, 1, msg::STREAM_OPEN_WRITE).unwrap();
++    assert_eq!(mnt.stream_write(fid, 1, 0, &vec![9; 12290]).unwrap(), 12290);
++    mnt.stream_fin(fid, 1).unwrap();
++    mnt.stream_open_at(fid, 2, msg::STREAM_OPEN_WRITE | msg::STREAM_OPEN_READ, 1).unwrap();
++    peer.lock().unwrap().file.write_limit = 4097;
++    let zeros = vec![0; 12288];
++    assert_eq!(mnt.stream_write(fid, 2, 1, &zeros).unwrap(), 4097);
++    assert_eq!(mnt.stream_committed(fid, 2), 4098);
++    assert_eq!(mnt.stream_read(fid, 2, 4097, 2).unwrap(), [0, 9]);
++    peer.lock().unwrap().file.write_limit = usize::MAX;
++    assert_eq!(mnt.stream_write(fid, 2, 1, &zeros).unwrap(), 8191);
++    assert_eq!(mnt.stream_committed(fid, 2), 12289);
++    assert_eq!(mnt.stream_read(fid, 2, 1, 12288).unwrap(), zeros);
++    assert_eq!(mnt.stream_read(fid, 2, 12289, 2).unwrap(), [9]);
++    let p = peer.lock().unwrap();
++    assert_eq!(&p.requests[4..], &[104 + 24, 104, 104 + 16 + 4095, 104, 104]);
++    assert_eq!(&p.replies[4..], &[100, 102, 100, 100 + 24, 101]);
++    assert_eq!(&p.file.calls[1..], &[(1, 12288), (4097, 2), (4098, 8191), (1, 12288), (12289, 2)]);
++}
++
++#[test]
++fn sparse_volatile_is_exact_raw_both_ways() {
++    let (file, peer) = mount_with_codec(MS, NO_REKEY, true, lz4);
++    let mnt = file.mnt.as_ref().unwrap();
++    let fid = **file.mnt_fid.as_ref().unwrap();
++    mnt.stream_open(fid, 1, msg::STREAM_OPEN_WRITE | msg::STREAM_OPEN_READ).unwrap();
++    assert_eq!(mnt.stream_write(fid, 1, 0, &[0; 4096]).unwrap(), 4096);
++    assert_eq!(mnt.stream_read(fid, 1, 0, 4096).unwrap(), [0; 4096]);
++    let p = peer.lock().unwrap();
++    assert_eq!(p.requests, [120, 4216, 120]);
++    assert_eq!(p.replies, [116, 116, 4212]);
++}
++
++#[test]
++fn sparse_measured_stream_round_trips() {
++    for (msize, kind, len) in [
++        (8192, "zero", 1 << 20),
++        (MS, "zero", 1 << 20),
++        (MS, "dense", 1 << 20),
++        (MS, "mixed", (1 << 20) - 1),
++    ] {
++        let mut bytes = vec![0; len];
++        for (i, page) in bytes.chunks_mut(PAGE_LEN).enumerate() {
++            if kind == "dense" || (kind == "mixed" && i % 2 == 1 && page.len() == PAGE_LEN) {
++                for (j, b) in page.iter_mut().enumerate() {
++                    *b = ((i + j) % 251) as u8;
++                }
++            }
++        }
++        for enabled in [false, true] {
++            let (file, peer) = mount_with_codec(msize, NO_REKEY, false, |s| {
++                if enabled {
++                    s.enable_sparse_bulk();
++                }
++            });
++            let mnt = file.mnt.as_ref().unwrap();
++            let fid = **file.mnt_fid.as_ref().unwrap();
++            for flags in [msg::STREAM_OPEN_WRITE, msg::STREAM_OPEN_READ] {
++                mnt.stream_open(fid, 1, flags).unwrap();
++                let write = flags == msg::STREAM_OPEN_WRITE;
++                if write {
++                    assert_eq!(mnt.stream_write(fid, 1, 0, &bytes).unwrap() as usize, len);
++                } else {
++                    let mut got = Vec::new();
++                    while got.len() != len {
++                        let data = mnt
++                            .stream_read(fid, 1, got.len() as u64, (len - got.len()) as u32)
++                            .unwrap();
++                        assert!(!data.is_empty());
++                        got.extend(data);
++                    }
++                    assert_eq!(got, bytes);
++                }
++                assert_eq!(mnt.stream_committed(fid, 1), len as u64);
++                mnt.stream_fin(fid, 1).unwrap();
++                let mut p = peer.lock().unwrap();
++                let cap = (msize as usize - if write { 104 } else { 100 }).min(32768);
++                let pairs = len.div_ceil(cap) + 2;
++                assert_eq!((p.requests.len(), p.replies.len()), (pairs, pairs));
++                let wire = p.requests.iter().chain(&p.replies).sum::<usize>();
++                let saved = match (enabled, msize, kind) {
++                    (true, MS, "zero") => 32 * (32768 - 32),
++                    (true, MS, "mixed") => 32 * (16384 - 32),
++                    (true, 8192, "zero") => {
++                        (len / cap + usize::from(len % cap >= 4096)) * (4096 - 16)
++                    }
++                    _ => 0,
++                };
++                assert_eq!(wire, len + 204 * pairs - saved);
++                std::println!(
++                    "wc5 {msize} {kind} enabled={enabled} write={write} pairs={pairs} wire={wire}"
++                );
++                p.requests.clear();
++                p.replies.clear();
++            }
++        }
++    }
++}
+diff --git a/port/src/chan.rs b/port/src/chan.rs
+index 4a039cb2..617f1ed7 100644
+--- a/port/src/chan.rs
++++ b/port/src/chan.rs
+@@ -115,5 +115,7 @@ pub const EXT_STREAM_PRIO: u16 = 1 << 3;
+ pub const EXT_OBINARY: u16 = 1 << 4;
+ /// `EXT_STATELESS_CAP` (RFC §4.5): the capability TLV bit; value 36 bytes.
+ pub const EXT_STATELESS_CAP: u16 = 1 << 5;
+-/// Every `ExtMask` bit this dialect knows (P1): the OR of the six above.
+-pub const EXT_KNOWN: u16 = 0x003F;
++/// Mandatory explicit chunk lengths for opted-in bulk streams.
++pub const EXT_BULK_LAYOUT: u16 = 1 << 6;
++/// Every mandatory `ExtMask` bit this dialect knows.
++pub const EXT_KNOWN: u16 = 0x007F;
+diff --git a/port/src/chan/tlv.rs b/port/src/chan/tlv.rs
+index 586b2d44..3796c663 100644
+--- a/port/src/chan/tlv.rs
++++ b/port/src/chan/tlv.rs
+@@ -33,22 +33,24 @@
+ //! - `EXT_STREAM_PRIO`: 4 bytes, `tier << 30 | credit` ([`stream_prio_parts`]).
+ //! - `EXT_OBINARY`: 0 bytes; the record's presence is the marker.
+ //! - `EXT_STATELESS_CAP`: 20-byte capability body and 16-byte tag (RFC §5.2).
++//! - `EXT_BULK_LAYOUT`: 8-byte header plus 1..=8 stored lengths (`ds::bulk`).
+ //!
+ //! # The rules (P1)
+ //!
+ //! Records appear in ascending `type` order, each type at most once, and the
+-//! set of record types equals the set bits of `ExtMask` exactly.  `len` is the
+-//! fixed value length for known types (8, 32, 10, 4, 0, 36). `reserved` and every
++//! set of record types equals the set bits of `ExtMask` exactly.  `len` is
++//! fixed for types 0..=5 (8, 32, 10, 4, 0, 36). `reserved` and every
+ //! padding byte are zero, and the area is consumed exactly.
+ //!
+ //! Unknown mandatory bits (0–7) fail the parse. Unknown advisory records
+ //! (8–15) still undergo framing checks before their values are skipped.
+
+ use alloc::vec::Vec;
++use ds::bulk::{Layout, MAX_CHUNKS};
+
+ use super::{
+     EXT_ADVISORY_MASK, EXT_CAP_TOKEN, EXT_DEADLINE, EXT_KNOWN, EXT_MANDATORY_MASK, EXT_OBINARY,
+-    EXT_QID_VOLATILITY, EXT_STATELESS_CAP, EXT_STREAM_PRIO,
++    EXT_BULK_LAYOUT, EXT_QID_VOLATILITY, EXT_STATELESS_CAP, EXT_STREAM_PRIO,
+ };
+
+ /// The fixed record header length: `type[1] reserved[1] len[2]`.
+@@ -96,6 +98,8 @@ pub struct Exts<'a> {
+     pub obinary: bool,
+     /// `EXT_STATELESS_CAP`: the 36-byte capability (RFC §5.2).
+     pub stateless_cap: Option<&'a [u8; LEN_STATELESS_CAP]>,
++    /// Derived by the transport from logical data on send.
++    pub bulk_layout: Option<Layout>,
+     /// The unknown advisory-zone bits whose records were skipped (RFC §4.5).
+     pub skipped_advisory_mask: u16,
+ }
+@@ -122,6 +126,9 @@ impl Exts<'_> {
+         if self.stateless_cap.is_some() {
+             mask |= EXT_STATELESS_CAP;
+         }
++        if self.bulk_layout.is_some() {
++            mask |= EXT_BULK_LAYOUT;
++        }
+         mask
+     }
+
+@@ -146,16 +153,19 @@ impl Exts<'_> {
+         if self.stateless_cap.is_some() {
+             len += record_len(LEN_STATELESS_CAP);
+         }
++        if let Some(layout) = self.bulk_layout {
++            len += record_len(layout.value_len());
++        }
+         len
+     }
+ }
+
+ /// The padded length of a record whose value is `value_len` bytes.
+-const fn record_len(value_len: usize) -> usize {
++pub(super) const fn record_len(value_len: usize) -> usize {
+     (TLV_HEADER_LEN + value_len).next_multiple_of(8)
+ }
+
+-/// The fixed value length for an `ExtMask` bit, or `None` for an unknown bit.
++/// The fixed value length, or `None` for variable-length or unknown records.
+ const fn fixed_value_len(bit: u16) -> Option<usize> {
+     match bit {
+         EXT_DEADLINE => Some(LEN_DEADLINE),
+@@ -281,6 +291,9 @@ pub fn parse(mask: u16, area: &[u8]) -> crate::Result<Exts<'_>> {
+                     value.try_into().map_err(|_| "chan: tlv wrong value length")?;
+                 exts.stateless_cap = Some(bytes);
+             }
++            EXT_BULK_LAYOUT => {
++                exts.bulk_layout = Some(Layout::parse(value).map_err(|_| "chan: bad bulk layout")?);
++            }
+             _ if rec_bit & EXT_ADVISORY_MASK != 0 => {
+                 exts.skipped_advisory_mask |= rec_bit;
+             }
+@@ -361,6 +374,11 @@ pub fn encode(exts: &Exts<'_>, out: &mut Vec<u8>) {
+     if let Some(value) = exts.stateless_cap {
+         push_record(out, EXT_STATELESS_CAP.trailing_zeros() as u8, value);
+     }
++    if let Some(layout) = exts.bulk_layout {
++        let mut value = [0; 8 + 2 * MAX_CHUNKS];
++        let n = layout.write(&mut value).expect("space for the largest bulk layout");
++        push_record(out, EXT_BULK_LAYOUT.trailing_zeros() as u8, &value[..n]);
++    }
+ }
+
+ /// Append one record: `type[1] reserved[1] len[2] value padding`.
+diff --git a/port/src/chan/transport.rs b/port/src/chan/transport.rs
+index f4ce3e35..b36e881a 100644
+--- a/port/src/chan/transport.rs
++++ b/port/src/chan/transport.rs
+@@ -45,6 +45,7 @@ use alloc::vec::Vec;
+ use crypto::key::Key;
+ use crypto::lane::{self, LaneKeys, MeshLane, ReplayWindow, TransportSemantics};
+ use crypto::session::{Direction, DirectionKeys, Transcript};
++use ds::bulk::Layout;
+
+ use crate::dat::Qid;
+ use crate::mcslock::{Lock, LockNode};
+@@ -56,6 +57,8 @@ use super::{
+     AFID_REKEY, HEADER_LEN, HEADER_MAC_LEN, MIN_PACKET_LEN, PAGE_LEN, PAYLOAD_MAC_LEN,
+ };
+
++mod sparse;
++
+ /// The auth fid the in-band re-key exchange rides (RFC §4.3, settling D-06).
+ ///
+ /// `0xFFFF_FFFD` is two below `devmnt::NOFID`; `0xFFFF_FFFE` is
+@@ -543,7 +546,7 @@ impl SendHalf {
+         let control = MeshLane::Control as usize;
+         let seq = state.seq[control];
+         let packet =
+-            seal_into(&mut state, self.msize, control, seq, typ, tag, fid_handle, exts, body)?;
++            seal_into(&mut state, self.msize, control, seq, typ, tag, fid_handle, exts, body, None)?;
+         // The seal, the write and the advance all sit inside this one lock
+         // scope, so two senders cannot put packets on the wire out of order
+         // (D-21).  A write that does not land whole closes the direction.
+@@ -566,6 +569,7 @@ impl SendHalf {
+
+     /// Seal one message into a `Vec`, used by [`Session::seal`] for
+     /// single-owner sending through the same lock and counter.
++    #[allow(clippy::too_many_arguments)]
+     fn seal_single(
+         &self,
+         lane: MeshLane,
+@@ -574,13 +578,14 @@ impl SendHalf {
+         fid_handle: [u8; 8],
+         exts: &Exts<'_>,
+         body: &[u8],
++        packed: Option<(Layout, Vec<u8>)>,
+     ) -> core::result::Result<Vec<u8>, Closed> {
+         let node = LockNode::new();
+         let mut state = self.state.lock(&node);
+         let lane_idx = lane as usize;
+         let seq = state.seq[lane_idx];
+         let packet =
+-            seal_into(&mut state, self.msize, lane_idx, seq, typ, tag, fid_handle, exts, body)?;
++            seal_into(&mut state, self.msize, lane_idx, seq, typ, tag, fid_handle, exts, body, packed)?;
+         state.seq[lane_idx] = seq.checked_add(1).ok_or(Closed)?;
+         Ok(packet)
+     }
+@@ -613,6 +618,7 @@ impl SendHalf {
+             [0u8; 8],
+             &Exts::default(),
+             body,
++            None,
+         )?;
+         let old = core::mem::replace(&mut state.keys, new_keys);
+         state.superseded = Some(old);
+@@ -717,6 +723,7 @@ fn seal_into(
+     fid_handle: [u8; 8],
+     exts: &Exts<'_>,
+     body: &[u8],
++    packed: Option<(Layout, Vec<u8>)>,
+ ) -> core::result::Result<Vec<u8>, Closed> {
+     if state.closed {
+         return Err(Closed);
+@@ -727,18 +734,28 @@ fn seal_into(
+         state.fail();
+         return Err(Closed);
+     }
++    // Only the transport can derive a layout; callers supply logical bytes.
++    if exts.bulk_layout.is_some() {
++        state.fail();
++        return Err(Closed);
++    }
++    let mut exts = *exts;
++    exts.bulk_layout = packed.as_ref().map(|(layout, _)| *layout);
+     let tlv_len = exts.encoded_len();
+     let Ok(ext_len) = u16::try_from(tlv_len) else {
+         state.fail();
+         return Err(Closed);
+     };
+-    let Ok(size) = packet_len(tlv_len, body.len(), msize) else {
++    let wire_len = exts.bulk_layout.map_or(body.len(), |layout| {
++        body.len() - layout.logical_len() + layout.stored_len()
++    });
++    let Ok(size) = packet_len(tlv_len, wire_len, msize) else {
+         state.fail();
+         return Err(Closed);
+     };
+     let size = size as usize;
+     let has_payload = !body.is_empty();
+-    let page_aligned = has_payload && msg::page_aligned(typ, body, exts);
++    let page_aligned = has_payload && msg::page_aligned(typ, body, &exts);
+     let mut flags = 0u8;
+     if has_payload {
+         flags |= wire::FrameFlags::HAS_PAYLOAD;
+@@ -758,19 +775,28 @@ fn seal_into(
+     };
+     let hdr_end = HEADER_LEN + tlv_len;
+     let ct_start = hdr_end + HEADER_MAC_LEN;
+-    let ct_end = ct_start + body.len();
++    let ct_end = ct_start + wire_len;
+     let mut packet = alloc::vec![0u8; size];
+     let mut encoded = [0u8; HEADER_LEN];
+     header.encode(&mut encoded);
+     packet[..HEADER_LEN].copy_from_slice(&encoded);
+     let mut tlv_bytes = Vec::with_capacity(tlv_len);
+-    tlv::encode(exts, &mut tlv_bytes);
++    tlv::encode(&exts, &mut tlv_bytes);
+     packet[HEADER_LEN..hdr_end].copy_from_slice(&tlv_bytes);
+     let header_mac = state.keys[lane_idx].header_mac(&packet[..hdr_end]);
+     packet[hdr_end..ct_start].copy_from_slice(&header_mac);
+-    packet[ct_start..ct_end].copy_from_slice(body);
+-
+-    if crypt_body(&state.keys[lane_idx], seq, typ, &mut packet[ct_start..ct_end]).is_err() {
++    let ciphertext = &mut packet[ct_start..ct_end];
++    let keys = &state.keys[lane_idx];
++    let sealed = if let Some((layout, stored)) = packed {
++        let prefix = body.len() - layout.logical_len();
++        ciphertext[..prefix].copy_from_slice(&body[..prefix]);
++        ciphertext[prefix..].copy_from_slice(&stored);
++        sparse::crypt(keys, seq, layout, ciphertext)
++    } else {
++        ciphertext.copy_from_slice(body);
++        crypt_body(keys, seq, typ, ciphertext)
++    };
++    if sealed.is_err() {
+         state.fail();
+         return Err(Closed);
+     }
+@@ -860,6 +886,7 @@ impl Handshake {
+         };
+         Session {
+             config: self.config,
++            bulk: sparse::Mode::Off,
+             generation: 0,
+             transcript,
+             send_direction: send_direction_of(self.role),
+@@ -954,6 +981,7 @@ pub struct VerifiedPage {
+ /// One end of an established connection (D-15).
+ pub struct Session {
+     config: TransportConfig,
++    bulk: sparse::Mode,
+     /// The current derivation generation (P2, D-18).
+     generation: u32,
+     /// The current generation's transcript hash; a re-key chains from it.
+@@ -977,6 +1005,28 @@ pub struct Session {
+ }
+
+ impl Session {
++    /// Enable WC-5 only for a matched peer, after authentication and before use.
++    pub fn enable_sparse_bulk(&mut self) {
++        self.bulk = sparse::Mode::Sparse;
++    }
++
++    /// WC-5 + WC-6. The caller must dedicate this matched session to one
++    /// principal's non-sensitive streams; never opt in a pooled connection.
++    pub fn enable_lz4_bulk_for_non_sensitive_single_principal(&mut self) -> Result<(), ds::bulk::Error> {
++        self.bulk = sparse::Mode::Lz4(ds::bulk::lz4::Scratch::new()?);
++        Ok(())
++    }
++
++    pub(crate) fn sparse_bulk_enabled(&self) -> bool {
++        !matches!(self.bulk, sparse::Mode::Off)
++    }
++
++    pub(crate) fn disable_lz4_bulk(&mut self) {
++        if matches!(self.bulk, sparse::Mode::Lz4(_)) {
++            self.bulk = sparse::Mode::Sparse;
++        }
++    }
++
+     /// The negotiated frame bound.
+     pub fn msize(&self) -> u32 {
+         self.config.msize
+@@ -1024,7 +1074,22 @@ impl Session {
+             self.fail();
+             return Err(Closed);
+         }
+-        match self.send.seal_single(lane, typ, tag, fid_handle, exts, body) {
++        if matches!(typ, wire::TSTREAM | wire::RSTREAM) && exts.cap_token.is_some() {
++            self.disable_lz4_bulk();
++        }
++        let packed = if self.sparse_bulk_enabled() && lane == MeshLane::BulkPage && tag != REKEY_TAG
++            && sparse::stream_opcode(self.send_direction) == typ
++            && msg::page_aligned(typ, body, exts)
++        {
++            if packet_len(exts.encoded_len(), body.len(), self.msize()).is_err() {
++                self.fail();
++                return Err(Closed);
++            }
++            self.bulk.pack(typ, body)
++        } else {
++            None
++        };
++        match self.send.seal_single(lane, typ, tag, fid_handle, exts, body, packed) {
+             Ok(packet) => Ok(packet),
+             Err(closed) => {
+                 self.fail();
+@@ -1047,7 +1112,7 @@ impl Session {
+     /// Stage 1 bounds `Size`, decodes the header, checks the lane's replay
+     /// window without mutating it and verifies the 16-byte Header MAC over
+     /// `header || TLVs`. Stage 2 verifies the 32-byte Payload MAC if present,
+-    /// decrypts in place when asked, then commits the sequence.
++    /// decrypts inline when asked and expands any stream layout before committing.
+     pub fn open_lane<'a>(
+         &mut self,
+         lane: MeshLane,
+@@ -1066,41 +1131,7 @@ impl Session {
+             self.fail();
+             return Err(Closed);
+         }
+-        let buf = packet.take();
+-        let (header, ct_start, body_end) = self.stage1_header(lane, buf)?;
+-        let flags = header.flags;
+-        let seq = header.seq;
+-        if wire::FrameFlags::has_payload(flags) {
+-            let Ok(tag) = <[u8; PAYLOAD_MAC_LEN]>::try_from(&buf[body_end..body_end + PAYLOAD_MAC_LEN])
+-            else {
+-                self.fail();
+-                return Err(Closed);
+-            };
+-            if self.recv_keys[lane as usize].verify_payload_mac(&buf[..body_end], &tag).is_err() {
+-                self.fail();
+-                return Err(Closed);
+-            }
+-            if decrypt_inline
+-                && crypt_body(
+-                    &self.recv_keys[lane as usize],
+-                    seq,
+-                    header.typ,
+-                    &mut buf[ct_start..body_end],
+-                )
+-                .is_err()
+-            {
+-                self.fail();
+-                return Err(Closed);
+-            }
+-        }
+-        self.recv_window[lane as usize].commit(seq);
+-        match Verified::new_verified(header, buf, lane == MeshLane::BulkPage && !decrypt_inline) {
+-            Ok(verified) => Ok(verified),
+-            Err(_) => {
+-                self.fail();
+-                Err(Closed)
+-            }
+-        }
++        self.open_checked(lane, packet, decrypt_inline).inspect_err(|_| self.fail())
+     }
+
+     /// The datagram-mesh ingress: identical Stage-1/Stage-2 verification to
+@@ -1120,8 +1151,15 @@ impl Session {
+         if self.send.deadline_passed(now) {
+             return Err(Closed);
+         }
++        self.open_checked(lane, packet, decrypt_inline)
++    }
++
++    fn open_checked<'a>(
++        &mut self, lane: MeshLane, packet: Unverified<'a>, decrypt_inline: bool,
++    ) -> core::result::Result<Verified<'a>, Closed> {
+         let buf = packet.take();
+-        let (header, ct_start, body_end) = self.stage1_header_inner(lane, buf, buf.len(), false)?;
++        let (header, ct_start, body_end, layout) = self.stage1_header_inner(lane, buf, buf.len(), false)?;
++        let mut expanded = None;
+         let flags = header.flags;
+         let seq = header.seq;
+         if wire::FrameFlags::has_payload(flags) {
+@@ -1132,21 +1170,24 @@ impl Session {
+             if self.recv_keys[lane as usize].verify_payload_mac(&buf[..body_end], &tag).is_err() {
+                 return Err(Closed);
+             }
+-            if decrypt_inline
+-                && crypt_body(
+-                    &self.recv_keys[lane as usize],
+-                    seq,
+-                    header.typ,
+-                    &mut buf[ct_start..body_end],
+-                )
+-                .is_err()
+-            {
+-                return Err(Closed);
++            let keys = &self.recv_keys[lane as usize];
++            let body = &mut buf[ct_start..body_end];
++            if let Some(layout) = layout {
++                if !decrypt_inline {
++                    return Err(Closed);
++                }
++                expanded = Some(sparse::open(keys, &header, layout, body).map_err(|_| Closed)?);
++            } else if decrypt_inline {
++                crypt_body(keys, seq, header.typ, body).map_err(|_| Closed)?;
+             }
+         }
++        let deferred = lane == MeshLane::BulkPage && !decrypt_inline;
++        let verified = Verified::new_verified(header, buf, deferred, expanded).map_err(|_| Closed)?;
++        if matches!(header.typ, wire::TSTREAM | wire::RSTREAM) && header.ext_mask & super::EXT_CAP_TOKEN != 0 {
++            self.disable_lz4_bulk();
++        }
+         self.recv_window[lane as usize].commit(seq);
+-        Verified::new_verified(header, buf, lane == MeshLane::BulkPage && !decrypt_inline)
+-            .map_err(|_| Closed)
++        Ok(verified)
+     }
+
+     /// Bound the prefix, check header rules and probe replay state, then
+@@ -1227,21 +1268,21 @@ impl Session {
+         } else {
+             0
+         };
+-        if !msg::layout_matches(&header, body_len, &extensions) {
++        if !self.layout_matches(lane, &header, body_len, &extensions) {
+             self.fail();
+             return Err(Closed);
+         }
+         Ok(StagedHeader { header, extensions, body_offset: ct_start, body_len })
+     }
+
+-    /// Stage 1 shared by `open_lane`: the same checks, with the TLV value
+-    /// dropped so the caller can mutate the packet.
+-    fn stage1_header(
+-        &mut self,
+-        lane: MeshLane,
+-        buf: &[u8],
+-    ) -> core::result::Result<(Header, usize, usize), Closed> {
+-        self.stage1_header_inner(lane, buf, buf.len(), true)
++    fn layout_matches(&self, lane: MeshLane, h: &Header, len: usize, exts: &Exts<'_>) -> bool {
++        let Some(layout) = exts.bulk_layout else { return msg::layout_matches(h, len, exts) };
++        self.sparse_bulk_enabled() && lane == MeshLane::BulkPage && h.tag != REKEY_TAG
++            && h.flags & wire::FrameFlags::REKEY_EXCHANGE == 0
++            && h.typ == sparse::stream_opcode(self.recv_direction())
++            && (layout.flags() == ds::bulk::ZERO
++                || (matches!(self.bulk, sparse::Mode::Lz4(_)) && exts.cap_token.is_none()))
++            && sparse::valid_header(h, len, exts, layout, self.msize())
+     }
+
+     fn stage1_header_inner(
+@@ -1250,7 +1291,7 @@ impl Session {
+         buf: &[u8],
+         size: usize,
+         fatal: bool,
+-    ) -> core::result::Result<(Header, usize, usize), Closed> {
++    ) -> core::result::Result<(Header, usize, usize, Option<Layout>), Closed> {
+         if buf.len() < MIN_PACKET_LEN || buf.len() > size {
+             if fatal {
+                 self.fail();
+@@ -1336,13 +1377,13 @@ impl Session {
+             }
+             return Err(Closed);
+         };
+-        if body_end < ct_start || !msg::layout_matches(&header, body_end - ct_start, &extensions) {
++        if body_end < ct_start || !self.layout_matches(lane, &header, body_end - ct_start, &extensions) {
+             if fatal {
+                 self.fail();
+             }
+             return Err(Closed);
+         }
+-        Ok((header, ct_start, body_end))
++        Ok((header, ct_start, body_end, extensions.bulk_layout))
+     }
+
+     /// Ordinary reads can arrive on Control or BulkPage. Disambiguate by
+@@ -1357,7 +1398,7 @@ impl Session {
+         let size = self.frame_len(control.get(..4).ok_or(Closed)?.try_into().map_err(|_| Closed)?)?;
+         if control.get(4) == Some(&wire::RREAD)
+             && control.get(7).copied().is_some_and(wire::FrameFlags::is_page_aligned)
+-            && let Ok((h, start, end)) = self.stage1_header_inner(MeshLane::BulkPage, control, size, false)
++            && let Ok((h, start, end, _)) = self.stage1_header_inner(MeshLane::BulkPage, control, size, false)
+         {
+             return Ok((MeshLane::BulkPage, h, end - start));
+         }
+@@ -1366,7 +1407,7 @@ impl Session {
+         } else {
+             MeshLane::Control
+         };
+-        let (h, start, end) = self.stage1_header_inner(lane, control, size, true)?;
++        let (h, start, end, _) = self.stage1_header_inner(lane, control, size, true)?;
+         Ok((lane, h, end - start))
+     }
+
+@@ -1977,7 +2018,7 @@ impl Session {
+         self.absorb_frame(&frame);
+         let packet =
+             self.send
+-                .seal_single(MeshLane::Control, typ, tag, [0u8; 8], &Exts::default(), &body)?;
++                .seal_single(MeshLane::Control, typ, tag, [0u8; 8], &Exts::default(), &body, None)?;
+         packets.push(packet);
+         Ok(())
+     }
+@@ -1996,7 +2037,7 @@ impl Session {
+         let (typ, tag) = self.control_type_tag();
+         let packet =
+             self.send
+-                .seal_single(MeshLane::Control, typ, tag, [0u8; 8], &Exts::default(), &body)?;
++                .seal_single(MeshLane::Control, typ, tag, [0u8; 8], &Exts::default(), &body, None)?;
+         packets.push(packet);
+         Ok(())
+     }
+@@ -2387,9 +2428,9 @@ pub fn open_packet(
+     }
+     crypt_body(&lane_keys, header.seq, header.typ, &mut buf[ct_start..body_end])?;
+     let extensions = tlv::parse(header.ext_mask, &buf[HEADER_LEN..hdr_end])?;
+-    if !msg::layout_matches(&header, body_end - ct_start, &extensions) {
++    if extensions.bulk_layout.is_some() || !msg::layout_matches(&header, body_end - ct_start, &extensions) {
+         return Err("chan: invalid data layout flag");
+     }
+-    let verified = Verified::new_verified(header, &buf, false)?;
++    let verified = Verified::new_verified(header, &buf, false, None)?;
+     Ok((header.typ, header.tag, header.fid_handle, verified.body().to_vec()))
+ }
+diff --git a/port/src/chan/transport/sparse.rs b/port/src/chan/transport/sparse.rs
+new file mode 100644
+index 00000000..2e2a807b
+--- /dev/null
++++ b/port/src/chan/transport/sparse.rs
+@@ -0,0 +1,122 @@
++//! WC-5/6: explicit sparse and optional compressed stream layouts.
++
++use super::{
++    Direction, Exts, Header, LaneKeys, Layout, PAGE_BLOCKS, PAGE_LEN, msg, packet_len, tlv, wire,
++};
++use alloc::vec::Vec;
++use ds::bulk::{MAX_LOGICAL, lz4};
++
++const _: () = assert!(PAGE_LEN == ds::bulk::PAGE);
++
++pub(super) fn stream_opcode(direction: Direction) -> u8 {
++    match direction {
++        Direction::ClientToServer => wire::TSTREAM,
++        Direction::ServerToClient => wire::RSTREAM,
++    }
++}
++
++fn valid_params(typ: u8, params: &[u8], logical: usize) -> bool {
++    let count = match typ {
++        wire::TSTREAM
++            if params.len() == 28
++                && params[24..26] == msg::STREAM_DATA.to_le_bytes()
++                && params[26..] == [0; 2] =>
++        {
++            let offset = u64::from_le_bytes(params[12..20].try_into().expect("stream offset"));
++            if offset.checked_add(logical as u64).is_none() {
++                return false;
++            }
++            &params[20..24]
++        }
++        wire::RSTREAM if params.len() == 16 => &params[12..16],
++        _ => return false,
++    };
++    count == (logical as u32).to_le_bytes()
++}
++
++pub(super) enum Mode {
++    Off,
++    Sparse,
++    Lz4(lz4::Scratch),
++}
++
++impl Mode {
++    // Run before the send lock. Encoding is optional: allocation failure falls back to raw.
++    pub(super) fn pack(&mut self, typ: u8, body: &[u8]) -> Option<(Layout, Vec<u8>)> {
++        let (params, data) = body.split_at_checked(msg::prefix_len(typ)?)?;
++        if !(PAGE_LEN..=MAX_LOGICAL).contains(&data.len()) || !valid_params(typ, params, data.len())
++        {
++            return None;
++        }
++        match self {
++            Self::Off => None,
++            Self::Sparse => {
++                let layout = Layout::sparse(data)?;
++                Some((layout, layout.pack_sparse(data).ok()?))
++            }
++            Self::Lz4(scratch) => scratch.pack(data).ok()?,
++        }
++    }
++}
++
++pub(super) fn valid_header(
++    h: &Header,
++    len: usize,
++    exts: &Exts<'_>,
++    layout: Layout,
++    msize: u32,
++) -> bool {
++    let Some(prefix) = msg::prefix_len(h.typ) else { return false };
++    let Some(base) = usize::from(h.ext_len).checked_sub(tlv::record_len(layout.value_len())) else {
++        return false;
++    };
++    len == prefix + layout.stored_len()
++        && wire::FrameFlags::is_page_aligned(h.flags)
++        && msg::layout_matches(h, prefix + layout.logical_len(), exts)
++        && packet_len(base, prefix + layout.logical_len(), msize).is_ok()
++}
++
++// Each chunk keeps its logical counter even after omitted or compressed chunks.
++pub(super) fn crypt(
++    keys: &LaneKeys,
++    seq: u64,
++    layout: Layout,
++    wire: &mut [u8],
++) -> crate::Result<()> {
++    let (params, mut tail) = wire.split_at_mut(wire.len() - layout.stored_len());
++    keys.keystream(seq, 0, params).map_err(|_| "chan: bulk prefix keystream failed")?;
++    for (i, &n) in layout.lengths().iter().enumerate() {
++        if n == 0 {
++            continue;
++        }
++        let (block, rest) = tail.split_at_mut(usize::from(n));
++        keys.keystream(seq, 1 + (i * PAGE_BLOCKS) as u32, block)
++            .map_err(|_| "chan: bulk block keystream failed")?;
++        tail = rest;
++    }
++    Ok(())
++}
++
++pub(super) fn open(
++    keys: &LaneKeys,
++    h: &Header,
++    layout: Layout,
++    wire: &mut [u8],
++) -> crate::Result<Vec<u8>> {
++    crypt(keys, h.seq, layout, wire)?;
++    let (params, tail) = wire.split_at(wire.len() - layout.stored_len());
++    if !valid_params(h.typ, params, layout.logical_len()) {
++        return Err("chan: stream parameters disagree with layout");
++    }
++    let mut body = if layout.flags() == ds::bulk::ZERO {
++        layout.expand_sparse(tail)
++    } else {
++        lz4::expand(&layout, tail)
++    }
++    .map_err(|_| "chan: invalid bulk data")?;
++    body.try_reserve_exact(params.len()).map_err(|_| "chan: bulk body allocation failed")?;
++    body.resize(params.len() + layout.logical_len(), 0);
++    body.copy_within(..layout.logical_len(), params.len());
++    body[..params.len()].copy_from_slice(params);
++    Ok(body)
++}
+diff --git a/port/src/chan/wire.rs b/port/src/chan/wire.rs
+index 7e546071..cc32d042 100644
+--- a/port/src/chan/wire.rs
++++ b/port/src/chan/wire.rs
+@@ -326,7 +326,7 @@ pub struct Verified<'a> {
+     header: Header,
+     deferred_bulk: bool,
+     tlvs: &'a [u8],
+-    body: &'a [u8],
++    body: alloc::borrow::Cow<'a, [u8]>,
+ }
+
+ impl<'a> Verified<'a> {
+@@ -337,7 +337,7 @@ impl<'a> Verified<'a> {
+     /// body, skipping the Header MAC. Both slices are bounds-checked against a
+     /// packet whose length the transport already validated.
+     pub(crate) fn new_verified(
+-        header: Header, packet: &'a [u8], deferred_bulk: bool,
++        header: Header, packet: &'a [u8], deferred_bulk: bool, expanded: Option<alloc::vec::Vec<u8>>,
+     ) -> crate::Result<Verified<'a>> {
+         let size = header.size as usize;
+         if size < HEADER_LEN + HEADER_MAC_LEN {
+@@ -361,6 +361,10 @@ impl<'a> Verified<'a> {
+         let Some(body) = packet.get(body_start..body_end) else {
+             return Err("chan: body runs past the packet");
+         };
++        let body = match expanded {
++            Some(bytes) => alloc::borrow::Cow::Owned(bytes),
++            None => alloc::borrow::Cow::Borrowed(body),
++        };
+         Ok(Verified { header, tlvs, body, deferred_bulk })
+     }
+
+@@ -379,9 +383,9 @@ impl<'a> Verified<'a> {
+         self.tlvs
+     }
+
+-    /// The authenticated body, still sealed if inline decryption was disabled.
+-    pub fn body(&self) -> &'a [u8] {
+-        self.body
++    /// Logical body for inline opens; deferred bodies remain sealed and borrowed.
++    pub fn body(&self) -> &[u8] {
++        &self.body
+     }
+ }
+
+diff --git a/port/src/exportfs.rs b/port/src/exportfs.rs
+index 4cf757f8..09401882 100644
+--- a/port/src/exportfs.rs
++++ b/port/src/exportfs.rs
+@@ -698,13 +698,16 @@ impl ExportSession {
+     /// unauthenticated peers stay [`ANON_UID`].
+     #[doc(hidden)]
+     pub fn set_principal_uid(&mut self, principal_uid: u32) {
++        if self.principal_uid != principal_uid && !self.fid_meta.is_empty() {
++            self.session.disable_lz4_bulk();
++        }
+         self.principal_uid = principal_uid;
+     }
+
+     /// Bind the principal carried by the Noise `CapGrant`.
+     #[doc(hidden)]
+     pub fn set_cap_grant(&mut self, grant: &crypto::noise_ik::CapGrant) {
+-        self.principal_uid = u32::from_le_bytes(grant.principal_uid_le);
++        self.set_principal_uid(u32::from_le_bytes(grant.principal_uid_le));
+     }
+
+     /// Attach the authenticated caller context for `Treclaim(LIVE_SWAP)`.
+@@ -1197,7 +1200,7 @@ impl ExportSession {
+     fn handle_stream(
+         &mut self,
+         message: &Msg,
+-        _exts: &Exts<'_>,
++        exts: &Exts<'_>,
+         tag: u16,
+         header_handle: [u8; 8],
+         vfs: &mut dyn ExportVfs,
+@@ -1217,6 +1220,12 @@ impl ExportSession {
+                 return self.stream_error(tag, "bad stream handle", now);
+             };
+             let meta = &self.fid_meta[&fid];
++            if meta.principal_uid != self.principal_uid || meta.owner_client_id != self.client_id {
++                self.session.disable_lz4_bulk();
++                if exts.bulk_layout.is_some_and(|layout| layout.flags() & ds::bulk::LZ4 != 0) {
++                    return Err(MntAuthError::Protocol);
++                }
++            }
+             if flags & msg::STREAM_DATA != 0 {
+                 let access = if data.is_empty() { PermMask::READ } else { PermMask::WRITE };
+                 if (self.rbac.is_some() && meta.opened && !meta.open_req_perms.contains(access))
+@@ -1228,6 +1237,9 @@ impl ExportSession {
+             meta.qid
+         };
+         let volatile = vfs.volatility(&qid) == VolatilityClass::Volatile;
++        if volatile && exts.bulk_layout.is_some() {
++            return Err(MntAuthError::Protocol);
++        }
+         match self.streams.serve(message, qid, vfs) {
+             Ok(reply) => self.stream_reply(tag, *stream_id, reply, volatile, now),
+             Err(ename) => self.stream_error(tag, ename, now),
+diff --git a/port/tests/aead_tlv.rs b/port/tests/aead_tlv.rs
+index b9668e59..6c6205f3 100644
+--- a/port/tests/aead_tlv.rs
++++ b/port/tests/aead_tlv.rs
+@@ -1,4 +1,4 @@
+-//! The TLV pin: the six `ExtMask` records, every mask combination and the
++//! The TLV pin: the seven `ExtMask` records, every mask combination and the
+ //! zero-allocation parse (WIRE-02; D-11, D-12, D-27; P1).
+ //!
+ //! Every expected wire byte is written by hand from the P1 record format,
+@@ -14,7 +14,7 @@ use port::chan::tlv::{
+ };
+ use port::chan::{
+     EXT_CAP_TOKEN, EXT_DEADLINE, EXT_OBINARY, EXT_QID_VOLATILITY, EXT_STATELESS_CAP,
+-    EXT_STREAM_PRIO,
++    EXT_BULK_LAYOUT, EXT_STREAM_PRIO,
+ };
+
+ // ---------------------------------------------------------------------------
+@@ -232,12 +232,12 @@ fn aead_tlv_each_extension_roundtrips() {
+ }
+
+ #[test]
+-fn aead_tlv_all_64_masks_roundtrip() {
+-    const RECORD_LENS: [usize; 6] = [16, 40, 16, 8, 8, 40];
++fn aead_tlv_all_128_masks_roundtrip() {
++    const RECORD_LENS: [usize; 7] = [16, 40, 16, 8, 8, 40, 16];
+     let cap = CAP_TOKEN_VALUE;
+     let stateless = STATELESS_CAP_VALUE;
+
+-    for mask in 0u16..64 {
++    for mask in 0u16..128 {
+         let exts = Exts {
+             deadline: (mask & EXT_DEADLINE != 0).then_some(0x0102_0304_0506_0708),
+             cap_token: (mask & EXT_CAP_TOKEN != 0).then_some(&cap),
+@@ -249,11 +249,12 @@ fn aead_tlv_all_64_masks_roundtrip() {
+             stream_prio: (mask & EXT_STREAM_PRIO != 0).then_some(0x8000_1234),
+             obinary: mask & EXT_OBINARY != 0,
+             stateless_cap: (mask & EXT_STATELESS_CAP != 0).then_some(&stateless),
++            bulk_layout: (mask & EXT_BULK_LAYOUT != 0).then(|| ds::bulk::Layout::new(4096, &[0]).unwrap()),
+             skipped_advisory_mask: 0,
+         };
+         assert_eq!(exts.mask(), mask, "mask() is the OR of the set fields");
+
+-        let expected_len: usize = (0..6)
++        let expected_len: usize = (0..7)
+             .filter(|i| mask & (1 << i) != 0)
+             .map(|i| RECORD_LENS[i])
+             .sum();
+@@ -326,9 +327,9 @@ fn qid_record(class: u8) -> Vec<u8> {
+ #[test]
+ fn aead_tlv_rejects_unknown_bit() {
+     assert_eq!(
+-        tlv::parse(0x0040, &[]).err(),
++        tlv::parse(0x0080, &[]).err(),
+         Some("chan: tlv unknown mandatory extension bit"),
+-        "bit 6 is an unknown mandatory bit"
++        "bit 7 is an unknown mandatory bit"
+     );
+     assert_eq!(
+         tlv::parse(0x8000, &[]).err(),
+@@ -336,7 +337,7 @@ fn aead_tlv_rejects_unknown_bit() {
+         "advisory bit 15 is allowed, but a set bit with no record is not"
+     );
+     assert_eq!(
+-        tlv::parse(EXT_DEADLINE | 0x0040, &DEADLINE_RECORD).err(),
++        tlv::parse(EXT_DEADLINE | 0x0080, &DEADLINE_RECORD).err(),
+         Some("chan: tlv unknown mandatory extension bit"),
+         "one unknown mandatory bit rejects the whole mask"
+     );
+diff --git a/port/tests/aead_wire.rs b/port/tests/aead_wire.rs
+index 81978101..ce93c462 100644
+--- a/port/tests/aead_wire.rs
++++ b/port/tests/aead_wire.rs
+@@ -9,7 +9,7 @@
+ use port::chan::msg::{self, Msg};
+ use port::chan::wire::{self, Header};
+ use port::chan::{
+-    EXT_CAP_TOKEN, EXT_DEADLINE, EXT_KNOWN, EXT_OBINARY, EXT_QID_VOLATILITY, EXT_STATELESS_CAP,
++    EXT_BULK_LAYOUT, EXT_CAP_TOKEN, EXT_DEADLINE, EXT_KNOWN, EXT_OBINARY, EXT_QID_VOLATILITY, EXT_STATELESS_CAP,
+     EXT_STREAM_PRIO, HEADER_LEN, MAC_LEN, MIN_PACKET_LEN, OFF_EXTLEN, OFF_EXTMASK, OFF_FIDHANDLE,
+     OFF_PAD, OFF_SEQ, OFF_SIZE, OFF_TAG, OFF_TYPE, PAGE_LEN,
+ };
+@@ -225,8 +225,8 @@ fn aead_wire_registry_table_is_pinned() {
+     assert_eq!(
+         EXT_KNOWN,
+         EXT_DEADLINE | EXT_CAP_TOKEN | EXT_QID_VOLATILITY | EXT_STREAM_PRIO | EXT_OBINARY
+-            | EXT_STATELESS_CAP,
+-        "EXT_KNOWN is exactly the OR of the six mask constants (P1)"
++            | EXT_STATELESS_CAP | EXT_BULK_LAYOUT,
++        "EXT_KNOWN is exactly the OR of the seven mask constants"
+     );
+ }
+
+@@ -283,7 +283,7 @@ fn aead_wire_header_rules_after_verification() {
+     assert!(wire::check_header(&h(140, 0, 0, 0, [0; 8]), 44).is_err(), "opcode 140 is rejected");
+     // Rejected: an unknown mandatory mask bit; allowed: an advisory one.
+     assert!(
+-        wire::check_header(&h(118, 0, 1 << 6, 8, [0; 8]), 52).is_err(),
++        wire::check_header(&h(118, 0, 1 << 7, 8, [0; 8]), 52).is_err(),
+         "an unknown mandatory ExtMask bit fails closed"
+     );
+     // Rejected: the capability bit with a nonzero handle.

@@ -698,13 +698,16 @@ impl ExportSession {
     /// unauthenticated peers stay [`ANON_UID`].
     #[doc(hidden)]
     pub fn set_principal_uid(&mut self, principal_uid: u32) {
+        if self.principal_uid != principal_uid && !self.fid_meta.is_empty() {
+            self.session.disable_lz4_bulk();
+        }
         self.principal_uid = principal_uid;
     }
 
     /// Bind the principal carried by the Noise `CapGrant`.
     #[doc(hidden)]
     pub fn set_cap_grant(&mut self, grant: &crypto::noise_ik::CapGrant) {
-        self.principal_uid = u32::from_le_bytes(grant.principal_uid_le);
+        self.set_principal_uid(u32::from_le_bytes(grant.principal_uid_le));
     }
 
     /// Attach the authenticated caller context for `Treclaim(LIVE_SWAP)`.
@@ -1197,7 +1200,7 @@ impl ExportSession {
     fn handle_stream(
         &mut self,
         message: &Msg,
-        _exts: &Exts<'_>,
+        exts: &Exts<'_>,
         tag: u16,
         header_handle: [u8; 8],
         vfs: &mut dyn ExportVfs,
@@ -1217,6 +1220,12 @@ impl ExportSession {
                 return self.stream_error(tag, "bad stream handle", now);
             };
             let meta = &self.fid_meta[&fid];
+            if meta.principal_uid != self.principal_uid || meta.owner_client_id != self.client_id {
+                self.session.disable_lz4_bulk();
+                if exts.bulk_layout.is_some_and(|layout| layout.flags() & ds::bulk::LZ4 != 0) {
+                    return Err(MntAuthError::Protocol);
+                }
+            }
             if flags & msg::STREAM_DATA != 0 {
                 let access = if data.is_empty() { PermMask::READ } else { PermMask::WRITE };
                 if (self.rbac.is_some() && meta.opened && !meta.open_req_perms.contains(access))
@@ -1228,6 +1237,9 @@ impl ExportSession {
             meta.qid
         };
         let volatile = vfs.volatility(&qid) == VolatilityClass::Volatile;
+        if volatile && exts.bulk_layout.is_some() {
+            return Err(MntAuthError::Protocol);
+        }
         match self.streams.serve(message, qid, vfs) {
             Ok(reply) => self.stream_reply(tag, *stream_id, reply, volatile, now),
             Err(ename) => self.stream_error(tag, ename, now),

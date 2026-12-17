@@ -414,6 +414,7 @@ struct Opened {
     msg: Msg,
     tag: u16,
     handle: [u8; 8],
+    sparse: bool,
 }
 
 /// The loopback server's `ExportVfs`: the deterministic synthetic tree with
@@ -615,7 +616,7 @@ impl LoopServer {
         let mut packet = alloc::vec![0u8; len];
         packet[..4].copy_from_slice(&prefix);
         read_link_exact(&link, false, &mut packet[4..])?;
-        let (typ, tag, handle, body) = {
+        let (typ, tag, handle, sparse, body) = {
             let session = self.session.as_mut().ok_or("aeadloop: no server session")?;
             let lane = if packet.len() >= 5 && packet[4] == wire::TSTREAM {
                 MeshLane::BulkPage
@@ -626,9 +627,10 @@ impl LoopServer {
                 .receive_lane(&mut packet, NOW, lane)
                 .map_err(|_| "aeadloop: server receive failed")?;
             let header = *verified.header();
-            (header.typ, header.tag, header.fid_handle, verified.body().to_vec())
+            (header.typ, header.tag, header.fid_handle, header.ext_mask & chan::EXT_BULK_LAYOUT != 0,
+                verified.body().to_vec())
         };
-        Ok(Opened { msg: msg::decode_body(typ, &body)?, tag, handle })
+        Ok(Opened { msg: msg::decode_body(typ, &body)?, tag, handle, sparse })
     }
 
     fn resolve(&self, handle: &[u8; 8]) -> Result<FidEntry> {
@@ -683,6 +685,9 @@ impl LoopServer {
                 data: data.clone(),
             };
             let volatile = Self::class_for(source.qid_path) == VolatilityClass::Volatile;
+            if volatile && opened.sparse {
+                return Err("aeadloop: sparse write to volatile stream");
+            }
             return match self.streams.serve(&message, qid_for(source.qid_path), &mut self.vfs) {
                 Ok(reply) => self.reply_stream(opened.tag, *stream_id, reply, volatile),
                 Err(_) => self.rerror(opened.tag),
@@ -1015,6 +1020,12 @@ impl ReplySession<'_> {
     }
 }
 
+struct PendingStreamRead {
+    fid: u32,
+    id: u32,
+    count: usize,
+}
+
 /// The client's sealed state: the real `Session`, the client-fid to
 /// server-handle map, the tags awaiting a new-fid reply, the raw link halves
 /// the live re-key pump drives, and the factotum seam for each exchange.
@@ -1027,6 +1038,7 @@ pub(crate) struct ClientSealed {
     exchange: Lock<Option<Box<dyn FactotumRpcChan>>>,
     plain: Lock<VecDeque<u8>>,
     stream_credit: Lock<BTreeMap<u32, u32>>,
+    stream_reads: Lock<BTreeMap<u16, PendingStreamRead>>,
     volatility: Option<Arc<Volatility>>,
     pending_fid: Lock<Vec<(u16, u32)>>,
     tokens: Lock<Vec<(u32, [u8; 32])>>,
@@ -1051,6 +1063,7 @@ impl ClientSealed {
             exchange: Lock::new("aeadloop-client-exchange", exchange),
             plain: Lock::new("aeadloop-client-plain", VecDeque::new()),
             stream_credit: Lock::new("aeadloop-client-credit", BTreeMap::new()),
+            stream_reads: Lock::new("aeadloop-client-stream-reads", BTreeMap::new()),
             volatility,
             pending_fid: Lock::new("aeadloop-client-fid", Vec::new()),
             tokens: Lock::new("aeadloop-client-tokens", Vec::new()),
@@ -1319,6 +1332,18 @@ impl ClientSealed {
             let packet = wire::Unverified::new(&mut packet, session.msize())?;
             let verified = session.open_lane(lane, packet, NOW, !stage)
                 .map_err(|_| "aeadloop: client receive failed")?;
+            if session.sparse_bulk_enabled() && matches!(header.typ, wire::RSTREAM | wire::RERROR) {
+                let read = self.stream_reads.lock(&LockNode::new()).remove(&tag);
+                if header.ext_mask & chan::EXT_BULK_LAYOUT != 0 {
+                    let read = read.ok_or("aeadloop: sparse data without a stream read")?;
+                    let body = verified.body();
+                    if body[..4] != read.id.to_le_bytes() || body.len() - 16 > read.count
+                        || !self.page_aligned(read.fid)
+                    {
+                        return Err("aeadloop: sparse reply outside requested stream");
+                    }
+                }
+            }
             if let Some(read) = pending {
                 if !self.claim_page(&read) {
                     return Ok(None);
@@ -1415,6 +1440,7 @@ impl SealedTransport for ClientSealed {
             let node = LockNode::new();
             self.pending_fid.lock(&node).clear();
         }
+        self.stream_reads.lock(&LockNode::new()).clear();
         {
             let node = LockNode::new();
             self.sealed_reads.lock(&node).clear();
@@ -1667,6 +1693,18 @@ impl MntIo for SealedWriteIo {
                 }
                 read.handle = Some(handle);
             }
+            if session.sparse_bulk_enabled() {
+                let node = LockNode::new();
+                let mut reads = self.sealed.stream_reads.lock(&node);
+                reads.remove(&tag);
+                if typ == wire::TSTREAM && !volatile && body.len() == 28
+                    && let Msg::Tstream { stream_id, flags: msg::STREAM_DATA, count, .. } = msg::decode_body(typ, body)?
+                {
+                    reads.insert(tag, PendingStreamRead {
+                        fid: fid.ok_or("aeadloop: stream missing fid")?, id: stream_id, count: count as usize,
+                    });
+                }
+            }
             let lane = if typ == wire::TSTREAM { MeshLane::BulkPage } else { MeshLane::Control };
             session
                 .seal_lane(lane, typ, tag, handle, &exts, &wire_body, NOW)
@@ -1697,12 +1735,14 @@ impl MntIo for SealedWriteIo {
             Err(e) => {
                 let _ = self.sealed.take_pending(tag);
                 let _ = self.sealed.take_pending_fid(tag);
+                self.sealed.stream_reads.lock(&LockNode::new()).remove(&tag);
                 return Err(e);
             }
         };
         if written != packet.len() {
             let _ = self.sealed.take_pending(tag);
             let _ = self.sealed.take_pending_fid(tag);
+            self.sealed.stream_reads.lock(&LockNode::new()).remove(&tag);
             return Err("aeadloop: short sealed write on the loopback");
         }
         Ok(buf.len() as u64)

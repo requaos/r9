@@ -176,7 +176,7 @@ All multi-byte integers are little-endian:
 Each TLV record uses the layout type\[1\] reserved\[1\] len\[2\] value\[len\] pad\[0..7\], where type is the bit index (0..=15), reserved **MUST** be 0, len is the unpadded value length, and zero-filled pad rounds each record to an 8-byte multiple. Records **MUST** appear in strictly ascending type order with no duplicates, matching the set bits of ExtMask.  
 ExtMask is partitioned into two 8-bit zones for rolling mesh forward compatibility:
 
-> * **Mandatory Zone (bits 0..=7, mask 0x00FF):** Known mask is 0x003F. Any unknown set bit in 0x00FF **MUST** fail closed.  
+> * **Mandatory Zone (bits 0..=7, mask 0x00FF):** Known mask is 0x007F. Any unknown set bit in 0x00FF **MUST** fail closed. Recognition of bit 6 does not enable it (§6.2.1).
 > * **Advisory Zone (bits 8..=15, mask 0xFF00):** Unrecognized advisory records **MUST** still pass Header MAC, ascending order, reserved \== 0, and zero-pad checks, after which the receiver skips align\_up\_8(4 \+ len) bytes cleanly.
 
 | Bit | Constant | Mask | Value len | Wire Record | Semantics |
@@ -187,6 +187,7 @@ ExtMask is partitioned into two 8-bit zones for rolling mesh forward compatibili
 | 3 | EXT\_STREAM\_PRIO | 0x0008 | 4 | 8B | Packed u32: high 2 bits priority\_tier (0 Control, 1 Metadata, 2 Bulk), low 30 bits the current available byte window. Each advertisement replaces the previous window; never add them. |
 | 4 | EXT\_OBINARY | 0x0010 | 0 | 8B | Negotiates aligned binary structs over synthetic kernel devices (/proc, \#G, /net) in place of ASCII text formatting. |
 | 5 | EXT\_STATELESS\_CAP | 0x0020 | 36 | 40B | Carries a 36-byte StatelessCap (Section 5.2). When set, AeadHeader.FidHandle **MUST** be \[0u8; 8\]. |
+| 6 | EXT\_BULK\_LAYOUT | 0x0040 | 10–24 | 16/24/32B | Explicit zero pages and optional independent LZ4 blocks on opted-in BulkPage streams (§6.2.1). |
 
 ## **5\. Hybrid File Handle Architecture**
 
@@ -262,9 +263,17 @@ mac\_tag is the first 16 bytes of Keyed\_BLAKE3(volume\_secret, "r9 stateless ca
 | 132 `Tstream` | `fid_handle[8] stream_id[4] offset[8] count[4] flags[2] reserved_zero[2]` | 28 |
 | 133 `Rstream` | `stream_id[4] chunk_seq[8] count[4]` | 16 |
 
-For a transfer carrying data, the bytes after the parameter block MUST equal `count`, including meaningful trailing zeros. Reject any surplus or shortage. A stream read request carries a requested count and no data; control operations carry no file data. Validate this distinction against the stream operation and state. `HAS_PAYLOAD` still denotes a nonempty **body**, including parameter-only messages. `PAGE_ALIGNED` denotes nonempty page-chunk data eligible for local staging; clear it for volatile I/O and parameter-only messages. It never selects a different cipher layout.
+In the default raw format, the bytes after the parameter block for a transfer carrying data MUST equal `count`, including meaningful trailing zeros. Reject any surplus or shortage. A stream read request carries a requested count and no data; control operations carry no file data. Validate this distinction against the stream operation and state. `HAS_PAYLOAD` still denotes a nonempty **body**, including parameter-only messages. `PAGE_ALIGNED` denotes nonempty page-chunk data eligible for local staging; clear it for volatile I/O and parameter-only messages. It never selects a different cipher layout.
 
 For all four opcodes the parameter block begins at ChaCha20 counter 0. Split the data starting immediately after it into chunks of **at most 4096** bytes. Chunk `i` starts at counter `1 + 64*i` relative to this packet, even on the byte-oriented path. A short last chunk uses only its actual length. There is no authentication, encryption or transmission of a fictitious suffix. `Size = 28 + ext_len + 16 + params_len + data_bytes + 32` for these opcodes. Check negotiated `msize` before sending; bound or split the operation using its true overhead. Leave the header and payload MAC coverage, sequence space and lane ordering intact.
+
+#### **6.2.1 Optional bulk layout (WC-5/6)**
+
+Each new session starts in raw mode. Both authenticated endpoints MUST explicitly select sparse or sparse + LZ4 before use. Rekey preserves the selection; a replacement session requires fresh opt-in. Never infer support from incoming frames. Raw mode rejects any layout; sparse-only mode rejects the LZ4 flag. Layouts disclose zero positions and block lengths. LZ4 requires a dedicated, non-sensitive, single-principal session. A token-bearing stream disables LZ4 for the session.
+
+Only nonvolatile BulkPage `Tstream` DATA writes and `Rstream` data replies qualify. The little-endian TLV value is `version:u8=1 | flags:u8 | chunks:u16 | logical_bytes:u32 | stored_len:u16[chunks]`. Require 1–32,768 logical bytes matching `count` and `ceil(count / 4096)` chunks. For a full chunk, 0 means **write 4096 zeros**, 4096 means raw, and 1–4095 means an independent LZ4 block expanding to exactly 4096 bytes. A short final chunk is always raw. Flags MUST equal the union of the representations used (zero = 1, LZ4 = 2). Require strict savings including the padded TLV; otherwise send raw.
+
+Both the raw frame without the layout and the encoded frame MUST fit `msize`. `Size` and MACs cover the transmitted representation: after the parameter block, send exactly the sum of the stored lengths, in order. Retain counter `1 + 64*i` by **logical** chunk index. Set `PAGE_ALIGNED` even for an all-zero layout. Authenticate the complete packet before expansion. Charge credits and advance committed cursors in logical bytes. This format does not apply to pager reads or deferred decryption.
 
 ### **6.3 Semantics of Extended Message Pairs**
 

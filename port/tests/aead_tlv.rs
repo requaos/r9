@@ -1,4 +1,4 @@
-//! The TLV pin: the six `ExtMask` records, every mask combination and the
+//! The TLV pin: the seven `ExtMask` records, every mask combination and the
 //! zero-allocation parse (WIRE-02; D-11, D-12, D-27; P1).
 //!
 //! Every expected wire byte is written by hand from the P1 record format,
@@ -14,7 +14,7 @@ use port::chan::tlv::{
 };
 use port::chan::{
     EXT_CAP_TOKEN, EXT_DEADLINE, EXT_OBINARY, EXT_QID_VOLATILITY, EXT_STATELESS_CAP,
-    EXT_STREAM_PRIO,
+    EXT_BULK_LAYOUT, EXT_STREAM_PRIO,
 };
 
 // ---------------------------------------------------------------------------
@@ -232,12 +232,12 @@ fn aead_tlv_each_extension_roundtrips() {
 }
 
 #[test]
-fn aead_tlv_all_64_masks_roundtrip() {
-    const RECORD_LENS: [usize; 6] = [16, 40, 16, 8, 8, 40];
+fn aead_tlv_all_128_masks_roundtrip() {
+    const RECORD_LENS: [usize; 7] = [16, 40, 16, 8, 8, 40, 16];
     let cap = CAP_TOKEN_VALUE;
     let stateless = STATELESS_CAP_VALUE;
 
-    for mask in 0u16..64 {
+    for mask in 0u16..128 {
         let exts = Exts {
             deadline: (mask & EXT_DEADLINE != 0).then_some(0x0102_0304_0506_0708),
             cap_token: (mask & EXT_CAP_TOKEN != 0).then_some(&cap),
@@ -249,11 +249,12 @@ fn aead_tlv_all_64_masks_roundtrip() {
             stream_prio: (mask & EXT_STREAM_PRIO != 0).then_some(0x8000_1234),
             obinary: mask & EXT_OBINARY != 0,
             stateless_cap: (mask & EXT_STATELESS_CAP != 0).then_some(&stateless),
+            bulk_layout: (mask & EXT_BULK_LAYOUT != 0).then(|| ds::bulk::Layout::new(4096, &[0]).unwrap()),
             skipped_advisory_mask: 0,
         };
         assert_eq!(exts.mask(), mask, "mask() is the OR of the set fields");
 
-        let expected_len: usize = (0..6)
+        let expected_len: usize = (0..7)
             .filter(|i| mask & (1 << i) != 0)
             .map(|i| RECORD_LENS[i])
             .sum();
@@ -326,9 +327,9 @@ fn qid_record(class: u8) -> Vec<u8> {
 #[test]
 fn aead_tlv_rejects_unknown_bit() {
     assert_eq!(
-        tlv::parse(0x0040, &[]).err(),
+        tlv::parse(0x0080, &[]).err(),
         Some("chan: tlv unknown mandatory extension bit"),
-        "bit 6 is an unknown mandatory bit"
+        "bit 7 is an unknown mandatory bit"
     );
     assert_eq!(
         tlv::parse(0x8000, &[]).err(),
@@ -336,7 +337,7 @@ fn aead_tlv_rejects_unknown_bit() {
         "advisory bit 15 is allowed, but a set bit with no record is not"
     );
     assert_eq!(
-        tlv::parse(EXT_DEADLINE | 0x0040, &DEADLINE_RECORD).err(),
+        tlv::parse(EXT_DEADLINE | 0x0080, &DEADLINE_RECORD).err(),
         Some("chan: tlv unknown mandatory extension bit"),
         "one unknown mandatory bit rejects the whole mask"
     );

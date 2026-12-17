@@ -6,6 +6,8 @@ use crate::pager_bridge::{
 };
 use std::sync::Mutex;
 
+mod sparse;
+
 struct Exchange;
 
 impl FactotumRpcChan for Exchange {
@@ -63,7 +65,9 @@ struct Peer {
     rx: VecDeque<u8>,
     requests: Vec<usize>,
     replies: Vec<usize>,
+    windows: Vec<u32>,
     direct_lengths: Vec<usize>,
+    fault: Option<sparse::Fault>,
 }
 
 struct Link(Arc<Mutex<Peer>>);
@@ -94,7 +98,10 @@ impl MntIo for Link {
 
     fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
         let mut peer = self.0.lock().unwrap();
-        let Peer { session, file, rx, requests, replies, .. } = &mut *peer;
+        if let Some(fault) = peer.fault.take() {
+            return fault.deliver(&mut peer, buf);
+        }
+        let Peer { session, file, rx, requests, replies, windows, .. } = &mut *peer;
         assert!(buf.len() <= session.msize() as usize);
         if buf[4] == wire::TSTREAM {
             requests.push(buf.len());
@@ -103,6 +110,9 @@ impl MntIo for Link {
             assert!(reply.len() <= session.msize() as usize);
             if reply[4] == wire::RSTREAM {
                 replies.push(reply.len());
+                let h = wire::Header::decode(reply[..28].try_into().unwrap());
+                let exts = tlv::parse(h.ext_mask, &reply[28..28 + h.ext_len as usize]).unwrap();
+                windows.push(tlv::stream_prio_parts(exts.stream_prio.unwrap()).1);
             }
             rx.extend(reply);
         }
@@ -111,6 +121,12 @@ impl MntIo for Link {
 }
 
 fn mount(msize: u32, rekey_after_packets: u64, volatile: bool) -> (Chan, Arc<Mutex<Peer>>) {
+    mount_with_codec(msize, rekey_after_packets, volatile, |_| {})
+}
+
+fn mount_with_codec(
+    msize: u32, rekey_after_packets: u64, volatile: bool, configure: impl Fn(&mut Session),
+) -> (Chan, Arc<Mutex<Peer>>) {
     let config = TransportConfig { msize, rekey_after_packets, ..TransportConfig::default() };
     let mut server = ServerBootstrapDriver::new(1, config);
     let mut client = ClientBootstrapDriver::new(Role::Client, config);
@@ -129,16 +145,22 @@ fn mount(msize: u32, rekey_after_packets: u64, volatile: bool) -> (Chan, Arc<Mut
     }
     let mut tree = SimpleVfs::new();
     tree.add_file(b"file", &[]);
+    let mut session = session.unwrap();
+    let mut client = client.finish(test_secret());
+    configure(session.session_mut());
+    configure(&mut client);
     let peer = Arc::new(Mutex::new(Peer {
-        session: session.unwrap(),
+        session,
         file: File { tree, calls: Vec::new(), write_limit: usize::MAX, volatile },
         rx: VecDeque::new(),
         requests: Vec::new(),
         replies: Vec::new(),
+        windows: Vec::new(),
         direct_lengths: Vec::new(),
+        fault: None,
     }));
     let mnt = wrap_sealed(
-        client.finish(test_secret()),
+        client,
         Some(Box::new(Exchange)),
         Box::new(Link(peer.clone())),
         Box::new(Link(peer.clone())),

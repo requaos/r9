@@ -33,22 +33,24 @@
 //! - `EXT_STREAM_PRIO`: 4 bytes, `tier << 30 | credit` ([`stream_prio_parts`]).
 //! - `EXT_OBINARY`: 0 bytes; the record's presence is the marker.
 //! - `EXT_STATELESS_CAP`: 20-byte capability body and 16-byte tag (RFC §5.2).
+//! - `EXT_BULK_LAYOUT`: 8-byte header plus 1..=8 stored lengths (`ds::bulk`).
 //!
 //! # The rules (P1)
 //!
 //! Records appear in ascending `type` order, each type at most once, and the
-//! set of record types equals the set bits of `ExtMask` exactly.  `len` is the
-//! fixed value length for known types (8, 32, 10, 4, 0, 36). `reserved` and every
+//! set of record types equals the set bits of `ExtMask` exactly.  `len` is
+//! fixed for types 0..=5 (8, 32, 10, 4, 0, 36). `reserved` and every
 //! padding byte are zero, and the area is consumed exactly.
 //!
 //! Unknown mandatory bits (0–7) fail the parse. Unknown advisory records
 //! (8–15) still undergo framing checks before their values are skipped.
 
 use alloc::vec::Vec;
+use ds::bulk::{Layout, MAX_CHUNKS};
 
 use super::{
     EXT_ADVISORY_MASK, EXT_CAP_TOKEN, EXT_DEADLINE, EXT_KNOWN, EXT_MANDATORY_MASK, EXT_OBINARY,
-    EXT_QID_VOLATILITY, EXT_STATELESS_CAP, EXT_STREAM_PRIO,
+    EXT_BULK_LAYOUT, EXT_QID_VOLATILITY, EXT_STATELESS_CAP, EXT_STREAM_PRIO,
 };
 
 /// The fixed record header length: `type[1] reserved[1] len[2]`.
@@ -96,6 +98,8 @@ pub struct Exts<'a> {
     pub obinary: bool,
     /// `EXT_STATELESS_CAP`: the 36-byte capability (RFC §5.2).
     pub stateless_cap: Option<&'a [u8; LEN_STATELESS_CAP]>,
+    /// Derived by the transport from logical data on send.
+    pub bulk_layout: Option<Layout>,
     /// The unknown advisory-zone bits whose records were skipped (RFC §4.5).
     pub skipped_advisory_mask: u16,
 }
@@ -122,6 +126,9 @@ impl Exts<'_> {
         if self.stateless_cap.is_some() {
             mask |= EXT_STATELESS_CAP;
         }
+        if self.bulk_layout.is_some() {
+            mask |= EXT_BULK_LAYOUT;
+        }
         mask
     }
 
@@ -146,16 +153,19 @@ impl Exts<'_> {
         if self.stateless_cap.is_some() {
             len += record_len(LEN_STATELESS_CAP);
         }
+        if let Some(layout) = self.bulk_layout {
+            len += record_len(layout.value_len());
+        }
         len
     }
 }
 
 /// The padded length of a record whose value is `value_len` bytes.
-const fn record_len(value_len: usize) -> usize {
+pub(super) const fn record_len(value_len: usize) -> usize {
     (TLV_HEADER_LEN + value_len).next_multiple_of(8)
 }
 
-/// The fixed value length for an `ExtMask` bit, or `None` for an unknown bit.
+/// The fixed value length, or `None` for variable-length or unknown records.
 const fn fixed_value_len(bit: u16) -> Option<usize> {
     match bit {
         EXT_DEADLINE => Some(LEN_DEADLINE),
@@ -281,6 +291,9 @@ pub fn parse(mask: u16, area: &[u8]) -> crate::Result<Exts<'_>> {
                     value.try_into().map_err(|_| "chan: tlv wrong value length")?;
                 exts.stateless_cap = Some(bytes);
             }
+            EXT_BULK_LAYOUT => {
+                exts.bulk_layout = Some(Layout::parse(value).map_err(|_| "chan: bad bulk layout")?);
+            }
             _ if rec_bit & EXT_ADVISORY_MASK != 0 => {
                 exts.skipped_advisory_mask |= rec_bit;
             }
@@ -360,6 +373,11 @@ pub fn encode(exts: &Exts<'_>, out: &mut Vec<u8>) {
     }
     if let Some(value) = exts.stateless_cap {
         push_record(out, EXT_STATELESS_CAP.trailing_zeros() as u8, value);
+    }
+    if let Some(layout) = exts.bulk_layout {
+        let mut value = [0; 8 + 2 * MAX_CHUNKS];
+        let n = layout.write(&mut value).expect("space for the largest bulk layout");
+        push_record(out, EXT_BULK_LAYOUT.trailing_zeros() as u8, &value[..n]);
     }
 }
 

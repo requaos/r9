@@ -326,7 +326,7 @@ pub struct Verified<'a> {
     header: Header,
     deferred_bulk: bool,
     tlvs: &'a [u8],
-    body: &'a [u8],
+    body: alloc::borrow::Cow<'a, [u8]>,
 }
 
 impl<'a> Verified<'a> {
@@ -337,7 +337,7 @@ impl<'a> Verified<'a> {
     /// body, skipping the Header MAC. Both slices are bounds-checked against a
     /// packet whose length the transport already validated.
     pub(crate) fn new_verified(
-        header: Header, packet: &'a [u8], deferred_bulk: bool,
+        header: Header, packet: &'a [u8], deferred_bulk: bool, expanded: Option<alloc::vec::Vec<u8>>,
     ) -> crate::Result<Verified<'a>> {
         let size = header.size as usize;
         if size < HEADER_LEN + HEADER_MAC_LEN {
@@ -361,6 +361,10 @@ impl<'a> Verified<'a> {
         let Some(body) = packet.get(body_start..body_end) else {
             return Err("chan: body runs past the packet");
         };
+        let body = match expanded {
+            Some(bytes) => alloc::borrow::Cow::Owned(bytes),
+            None => alloc::borrow::Cow::Borrowed(body),
+        };
         Ok(Verified { header, tlvs, body, deferred_bulk })
     }
 
@@ -379,9 +383,9 @@ impl<'a> Verified<'a> {
         self.tlvs
     }
 
-    /// The authenticated body, still sealed if inline decryption was disabled.
-    pub fn body(&self) -> &'a [u8] {
-        self.body
+    /// Logical body for inline opens; deferred bodies remain sealed and borrowed.
+    pub fn body(&self) -> &[u8] {
+        &self.body
     }
 }
 
