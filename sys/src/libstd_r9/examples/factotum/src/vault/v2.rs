@@ -15,6 +15,9 @@ use crypto::noise_ik::{Dh25519, X25519};
 
 use super::{HEADER_LEN, MAX_PLAINTEXT, TAG_LEN, VaultError, open, zeroize_bytes};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod provision;
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error {
     Io(std::io::ErrorKind),

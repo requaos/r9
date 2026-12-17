@@ -200,64 +200,227 @@ fn scan_and_stage_exact_credentials_even_if_file_replaced_during_comparison() {
     assert!(f.0.join("new/ready").is_file());
 }
 
-#[test]
-fn factotum_loads_the_staged_companion_and_rechecks_revocation() {
-    use crypto::noise_ik::{Dh25519, X25519};
-    use factotum::vault::{self, KdfParams, v2};
-
-    let f = Fixture::new("factotum");
-    let pin = root(&SEED);
-    let private = [0x64; 32];
-    let public = X25519.pubkey_from_secret(&private);
-    let bytes = credential(Subject::User(Uid::new(UID).unwrap()), u64::MAX, public);
-    fs::write(f.0.join("user"), &bytes).unwrap();
-    let digits = f.invite();
-    let mut child = f.command(&public, "new").spawn().unwrap();
-    writeln!(child.stdin.take().unwrap(), "{digits}").unwrap();
-    assert!(child.wait_with_output().unwrap().status.success());
-
-    // Only the enrollment consumer writes the companion. Simulate separate protected provisioning.
-    let digest = v2::companion_basename(&bytes);
-    let line = format!(
-        "key proto=mesh_id_v2 dom={DOMAIN} uid={UID} issuer={} serial={} cred={digest} !priv={}\n",
-        pin.key.issuer_id,
-        u64::MAX,
-        hex(&private)
-    );
-    let kdf = KdfParams { m_kib: 8 * 1024, t: 1, p: 1 };
-    let path = f.0.join("new/mesh.vault");
-    fs::write(&path, vault::seal(b"test", line.as_bytes(), kdf, [7; 16], [9; 12]).unwrap())
-        .unwrap();
-    let users = format!("{UID}:alice::\ng4294967297:import::alice\n");
-    let signature = directory::sign(&pin, 1, users.as_bytes(), &SEED).unwrap();
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    let crl = fs::read(f.0.join("crl")).unwrap();
-    let mut login = v2::LoginVault::restore(DOMAIN, pin, 6, None, &crl, now).unwrap();
-    let request = v2::Unlock {
-        path: &path,
-        passphrase: b"test",
-        user: "alice",
-        users: users.as_bytes(),
-        signature: &signature,
-        now_unix: now,
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod protected {
+    use super::*;
+    use enroll::provision_v2::{
+        Error, PendingIdentity, Publication, PublishError, VAULT_NAME, provision,
     };
-    let receipt = login.unlock(request).unwrap();
-    assert_eq!(receipt.uid.get(), UID);
-    let leaf = receipt.leaf;
-    let (retained, verified) = login.verified(now).unwrap();
-    assert_eq!(retained, bytes);
-    assert!(verified.grants_group(pin.domain, Gid(4294967297)));
-    assert!(!verified.grants_group(pin.domain, Gid(1)));
+    use factotum::vault::{self, v2};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    let revoked = IdSet64::from_sorted_unique(&[u64::MAX]).unwrap();
-    let updated = CrlFields { seq: 13, current_epoch: 6, min_valid_epoch: 1 }
-        .sign(&pin, &IdSet64::new(), &[(pin.key.issuer_id, &revoked)], &SEED)
-        .unwrap();
-    login.publish_crl(&updated, now, now).unwrap();
-    assert_eq!(
-        login.verified(now).err(),
-        Some(v2::Error::Credential(CredentialError::RevokedCertificate(leaf)))
-    );
+    struct Attempt {
+        f: Fixture,
+        pending: PendingIdentity,
+        bytes: Vec<u8>,
+        digits: String,
+        selection: OfflineFile,
+        cancelled: AtomicBool,
+    }
+
+    impl Attempt {
+        fn stage(name: &str, serial: u64) -> Self {
+            let f = Fixture::new(name);
+            let pending = PendingIdentity::generate().unwrap();
+            let public = pending.public_key();
+            let bytes = credential(Subject::User(Uid::new(UID).unwrap()), serial, public);
+            fs::write(f.0.join("user"), &bytes).unwrap();
+            let digits = f.invite();
+            let mut child = f.command(&public, "new").spawn().unwrap();
+            writeln!(child.stdin.take().unwrap(), "{digits}").unwrap();
+            assert!(child.wait_with_output().unwrap().status.success());
+            let uri = fs::read_to_string(f.0.join("scan")).unwrap();
+            let selection =
+                OfflineFile::read(&uri, fs::File::open(f.0.join("bundle")).unwrap()).unwrap();
+            fs::write(f.0.join("bundle"), b"replaced after selection").unwrap();
+            Self { f, pending, bytes, digits, selection, cancelled: AtomicBool::new(false) }
+        }
+
+        fn destination(&self) -> PathBuf {
+            let dir = self.f.0.join("protected");
+            fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            dir
+        }
+
+        fn login(&self) -> v2::LoginVault {
+            let crl = fs::read(self.f.0.join("crl")).unwrap();
+            let record = fs::read_to_string(self.f.0.join("trust")).unwrap();
+            let published = record.split_whitespace().nth(5).unwrap().parse().unwrap();
+            v2::LoginVault::restore(DOMAIN, root(&SEED), 6, None, &crl, published).unwrap()
+        }
+
+        fn publish(
+            &self,
+            vault: &v2::LoginVault,
+            directory: &Path,
+            now_unix: u64,
+        ) -> Result<(), Error> {
+            let target = Publication {
+                directory,
+                now_unix,
+                passphrase: b"synthetic",
+                cancelled: &self.cancelled,
+            };
+            provision(
+                vault,
+                &self.pending,
+                &self.selection,
+                &self.digits,
+                &self.f.0.join("new"),
+                target,
+            )
+        }
+    }
+
+    #[test]
+    fn factotum_loads_the_staged_companion_and_rechecks_revocation() {
+        let a = Attempt::stage("factotum", u64::MAX);
+        let pin = root(&SEED);
+        let dir = a.destination();
+        let path = dir.join(VAULT_NAME);
+        let slot = dir.join(v2::companion_basename(&a.bytes));
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let login = a.login();
+        a.publish(&login, &dir, now).unwrap();
+        assert_eq!(login.verified(now).err(), Some(v2::Error::Locked));
+        let first = fs::read(&path).unwrap();
+        assert_eq!(vault::vault_params(&first).unwrap(), vault::DEFAULT_KDF);
+        assert!(!first.windows(6).any(|w| w == b"!priv="));
+        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&slot).unwrap(), a.bytes);
+        let meta = slot.metadata().unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o400);
+        a.publish(&login, &dir, now).unwrap();
+        assert_eq!(slot.metadata().unwrap().ino(), meta.ino());
+        let second = fs::read(&path).unwrap();
+        assert_ne!(first[22..38], second[22..38]);
+        assert_ne!(first[38..50], second[38..50]);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        let users = format!("{UID}:alice::\ng4294967297:import::alice\n");
+        let signature = directory::sign(&pin, 1, users.as_bytes(), &SEED).unwrap();
+        let mut login = a.login();
+        let request = v2::Unlock {
+            path: &path,
+            passphrase: b"synthetic",
+            user: "alice",
+            users: users.as_bytes(),
+            signature: &signature,
+            now_unix: now,
+        };
+        let receipt = login.unlock(request).unwrap();
+        assert_eq!(receipt.uid.get(), UID);
+        assert_eq!(receipt.epoch, 6);
+        assert_eq!(receipt.leaf.serial.get(), u64::MAX);
+        let leaf = receipt.leaf;
+        let (retained, verified) = login.verified(now).unwrap();
+        assert_eq!(retained, a.bytes);
+        assert!(verified.grants_group(pin.domain, Gid(4294967297)));
+        assert!(!verified.grants_group(pin.domain, Gid(1)));
+
+        let revoked = IdSet64::from_sorted_unique(&[u64::MAX]).unwrap();
+        let updated = CrlFields { seq: 13, current_epoch: 6, min_valid_epoch: 1 }
+            .sign(&pin, &IdSet64::new(), &[(pin.key.issuer_id, &revoked)], &SEED)
+            .unwrap();
+        login.publish_crl(&updated, now, now).unwrap();
+        assert_eq!(
+            login.verified(now).err(),
+            Some(v2::Error::Credential(CredentialError::RevokedCertificate(leaf)))
+        );
+        assert!(matches!(a.publish(&login, &dir, now), Err(Error::Intake(_))));
+        assert_eq!(fs::read(&path).unwrap(), second);
+    }
+
+    #[test]
+    fn gateway_revoked_after_stage_prevents_publication() {
+        let a = Attempt::stage("gateway-revoked", 7);
+        let dir = a.destination();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let mut login = a.login();
+        let pin = root(&SEED);
+        let revoked = IdSet64::from_sorted_unique(&[2]).unwrap();
+        let crl = CrlFields { seq: 13, current_epoch: 6, min_valid_epoch: 1 }
+            .sign(&pin, &IdSet64::new(), &[(pin.key.issuer_id, &revoked)], &SEED)
+            .unwrap();
+        login.publish_crl(&crl, now, now).unwrap();
+        assert!(matches!(a.publish(&login, &dir, now), Err(Error::Intake(_))));
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn failed_replacements_preserve_the_old_pair_and_resident_key() {
+        let old = Attempt::stage("old", 43);
+        let mut next = Attempt::stage("next", 44);
+        let mut login = old.login();
+        let dir = old.destination();
+        let path = dir.join(VAULT_NAME);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        old.publish(&login, &dir, now).unwrap();
+        let previous = fs::read(&path).unwrap();
+        let users = format!("{UID}:alice::\n");
+        let sig = directory::sign(&root(&SEED), 1, users.as_bytes(), &SEED).unwrap();
+        let request = || v2::Unlock {
+            path: &path,
+            passphrase: b"synthetic",
+            user: "alice",
+            users: users.as_bytes(),
+            signature: &sig,
+            now_unix: now,
+        };
+        login.unlock(request()).unwrap();
+
+        let digits = std::mem::take(&mut next.digits);
+        assert!(matches!(next.publish(&login, &dir, now), Err(Error::Intake(_))));
+        next.digits = digits;
+        let pending = std::mem::replace(&mut next.pending, PendingIdentity::generate().unwrap());
+        assert!(matches!(next.publish(&login, &dir, now), Err(Error::Intake(_))));
+        next.pending = pending;
+        assert!(matches!(next.publish(&login, &dir, now + 3 * 86_400), Err(Error::Intake(_))));
+        next.cancelled.store(true, Ordering::Release);
+        assert_eq!(next.publish(&login, &dir, now), Err(Error::Publish(PublishError::Cancelled)));
+        next.cancelled.store(false, Ordering::Release);
+        let digest = v2::companion_basename(&next.bytes);
+        let staged = next.f.0.join("new");
+        let marker = staged.join("ready");
+        fs::remove_file(&marker).unwrap();
+        assert!(matches!(next.publish(&login, &dir, now), Err(Error::Intake(_))));
+        fs::File::create_new(&marker).unwrap();
+        for role in ["user", "gateway"] {
+            let bytes = fs::read(next.f.0.join(role)).unwrap();
+            let file = staged.join(v2::companion_basename(&bytes));
+            let mut bad = bytes.clone();
+            bad[32] ^= 1;
+            fs::write(&file, bad).unwrap();
+            assert!(matches!(next.publish(&login, &dir, now), Err(Error::Intake(_))));
+            fs::write(&file, bytes).unwrap();
+        }
+        let lock = fs::File::open(&dir).unwrap();
+        lock.try_lock().unwrap();
+        assert_eq!(next.publish(&login, &dir, now), Err(Error::Publish(PublishError::Busy)));
+        drop(lock);
+        let slot = dir.join(&digest);
+        assert!(!slot.exists());
+        symlink(staged.join(&digest), &slot).unwrap();
+        assert_eq!(next.publish(&login, &dir, now), Err(Error::Publish(PublishError::UnsafePath)));
+        fs::remove_file(&slot).unwrap();
+        fs::write(&slot, &old.bytes).unwrap();
+        fs::set_permissions(&slot, fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(
+            next.publish(&login, &dir, now),
+            Err(Error::Publish(PublishError::Refused(v2::Error::Digest)))
+        );
+        assert_eq!(fs::read(&slot).unwrap(), old.bytes);
+        fs::remove_file(&slot).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), previous);
+        assert_eq!(login.verified(now).unwrap().0, old.bytes);
+        login.unlock(request()).unwrap();
+        next.publish(&login, &dir, now).unwrap();
+        assert_eq!(login.verified(now).unwrap().0, old.bytes);
+        assert_eq!(fs::read(dir.join(v2::companion_basename(&old.bytes))).unwrap(), old.bytes);
+        login.unlock(request()).unwrap();
+        assert_eq!(login.verified(now).unwrap().0, next.bytes);
+    }
 }
 
 #[test]
