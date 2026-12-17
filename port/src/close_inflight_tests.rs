@@ -1,0 +1,43 @@
+//! A sibling's close under an in-flight fd op (Harvey: the syscall's
+//! fdtochan incref keeps the chan, and the device close runs only at the
+//! last cclose).  Each pin takes the op reference first, closes the fd as
+//! a sibling thread would, then runs the device op on the op chan.
+
+use crate::dat::{Chan, ORDWR};
+use crate::fdgrp::FdGroup;
+use crate::{devpipe, namec};
+
+fn pipe_pair() -> (Chan, Chan) {
+    let dir = devpipe::attach();
+    let w0 = devpipe::walk(&dir, b"data").expect("walk data");
+    let w1 = devpipe::walk(&dir, b"data1").expect("walk data1");
+    let mut e0 = devpipe::open(&w0, ORDWR).expect("open data");
+    let mut e1 = devpipe::open(&w1, ORDWR).expect("open data1");
+    e0.mark_open();
+    e1.mark_open();
+    (e0, e1)
+}
+
+/// A reader keeps its pipe end open across a sibling's close of the only
+/// fd naming it: the peer's writes still land and the reader takes them
+/// (Harvey pipeclose runs at the reader's own cclose).
+#[test]
+fn pipe_close_under_an_inflight_read_keeps_the_end_open() {
+    let (e0, mut e1) = pipe_pair();
+    let mut g: FdGroup = FdGroup::new();
+    let fd0 = g.alloc_lowest(e0).expect("the end 0 fd");
+    let mut op = g.op_ref(fd0).expect("the op ref");
+    let closed = g.take(fd0).expect("the sibling's close");
+    namec::close_chan(&closed);
+    assert_eq!(devpipe::write(&mut e1, b"hi", u64::MAX), Ok(2), "the peer writes to a held end");
+    let mut buf = [0u8; 8];
+    assert_eq!(devpipe::read(&mut op, &mut buf, u64::MAX), Ok(2), "the reader takes the bytes");
+    assert_eq!(&buf[..2], b"hi");
+    g.op_done(fd0, op);
+    assert_eq!(
+        devpipe::write(&mut e1, b"x", u64::MAX),
+        Err("devpipe: write on closed pipe"),
+        "the op's release is the end's last close"
+    );
+    namec::close_chan(&e1);
+}

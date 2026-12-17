@@ -431,7 +431,7 @@ impl Chan {
 
     /// The device open reference an fd op holds while it runs (Harvey's
     /// fdtochan incref), so a sibling's close cannot run the device close
-    /// under it.  Covers devip and devether conversation files.
+    /// under it.  Covers devip and devether conversation files and pipe ends.
     pub(crate) fn hold_op_open(&self) {
         if !self.copen {
             return;
@@ -439,6 +439,11 @@ impl Chan {
         match self.dev {
             DEV_IP => crate::devip::ref_open(self.qid.path),
             DEV_ETHER => crate::devether::ref_open(self.qid.path),
+            DEV_PIPE => {
+                if let Some(pipe) = &self.pipe {
+                    crate::devpipe::ref_open_end(pipe, self.qid.path);
+                }
+            }
             _ => {}
         }
     }
@@ -453,6 +458,7 @@ impl Chan {
         match self.dev {
             DEV_IP => crate::devip::close(&self),
             DEV_ETHER => crate::devether::close(&self),
+            DEV_PIPE => crate::devpipe::close(&self),
             _ => {}
         }
     }
