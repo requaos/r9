@@ -101,9 +101,32 @@ rollback, stale list or failed recheck closes the session permanently. An
 unrelated directory change can pass. Require a new login on configuration or
 pin changes. The owner must terminate work and tear down streams on closure.
 
-Still to activate: real Factotum v2 callback and protected RPC provisioning,
+### Bounded service owner
+
+The opt-in [admission registry](../../sys/src/libstd_r9/examples/cpusrv/src/admission/registry.rs)
+owns active and detached logins for one serving domain. `register(session, hangup,
+current_view())` rechecks a newly accepted exchange before issuing a process-local
+handle. Supply a non-panicking `pump::Hangup` that terminates the transport and its
+work. A failed registration also invokes it. Handles are never recycled or sent
+over the wire. They are not K-L2 login IDs.
+
+Serialize `dispatch`, `detach`, `close` and `recheck` on the owner. Pass a fresh
+`Result<View, String>` even when the witness or clock request failed. On publication
+events and freshness ticks call `recheck` even while idle. One pinned view covers
+all entries; only changed publications require resolving all identities. A failed
+view, time regression or rollback drains the registry. An individual revocation
+or binding change drops only affected entries. Teardown and bounded dispatch run
+after publication locks are released. A detached login cannot dispatch. Recheck
+again after any blocking operation before committing its effects.
+
+Host tests cover a real local Noise response followed by revocation and socket
+shutdown, two logins on one certificate (one detached), an unaffected CPU user,
+equal serials at different issuers, stale/missing authority, admission capacity
+and owner shutdown. `cpusrv` passed 54 tests and built for ARM64 and x86-64.
+
+Still to activate: protected Factotum RPC provisioning,
 version selection coordinated with clients, authority/witness distribution,
-live and detached session registry and termination, full-width FIDs, capuse,
+daemon event delivery and shell teardown, full-width FIDs, capuse,
 sealed pumps and shell/export dispatch. No SID issuance, resume, migration,
 foreign provider, role/scope decision or kernel cutover is implied here.
 

@@ -183,6 +183,94 @@ fn request() -> Request<'static> {
     }
 }
 
+fn transport() -> (crate::pump::Hangup, UnixStream, std::sync::Arc<AtomicUsize>) {
+    let (server, client) = UnixStream::pair().unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let count = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    let hangup = std::sync::Arc::new(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+        server.shutdown(std::net::Shutdown::Both).unwrap();
+    });
+    (hangup, client, count)
+}
+
+#[test]
+fn registry_revokes_active_and_detached_imports_without_closing_other_cpu_users() {
+    use std::io::Read;
+    let f = Fixture::new();
+    let mut live = Registry::new(3);
+    let (a, mut first, n1) = transport();
+    let (b, mut second, n2) = transport();
+    let (c, mut third, n3) = transport();
+    let one = live.register(f.import().unwrap(), a, Ok(f.view())).unwrap();
+    let two = live.register(f.import().unwrap(), b, Ok(f.view())).unwrap();
+    assert_ne!(one, two);
+    live.detach(two).unwrap();
+    let bob = Request { service: Service::Cpu, claimed_user: "bob", ..request() };
+    let session = f.view().admit(&bob, credential(1), PEER).unwrap();
+    let three = live.register(session, c, Ok(f.view())).unwrap();
+    for (id, service, user) in
+        [(one, Service::Cpu, "ada"), (one, Service::Import, "bob"), (two, Service::Import, "ada")]
+    {
+        assert!(
+            live.dispatch(id, service, user, Ok(f.view()), |_| -> Result<(), String> {
+                panic!("denied effect")
+            })
+            .is_err()
+        );
+    }
+    let leaf = live
+        .dispatch(one, Service::Import, "ada", Ok(f.view()), |identity| Ok(identity.leaf))
+        .unwrap();
+    let wrong = CertificateRef { issuer_id: key(ROOT).issuer_id, ..leaf };
+    f.store.revoke_certificates(f.witness().crl, &[wrong], &[ROOT; 32], NOW).unwrap();
+    assert_eq!(live.recheck(Ok(f.view())).unwrap(), 0);
+    f.store.revoke_certificates(f.witness().crl, &[leaf], &[ROOT; 32], NOW).unwrap();
+    assert_eq!(live.recheck(Ok(f.view())).unwrap(), 2);
+    assert_eq!(first.read(&mut [0]).unwrap(), 0);
+    assert_eq!(second.read(&mut [0]).unwrap(), 0);
+    assert!(!live.close(one));
+    assert!(!live.close(two));
+    assert_eq!(n3.load(Ordering::SeqCst), 0);
+    live.dispatch(three, Service::Cpu, "bob", Ok(f.view()), |_| Ok(())).unwrap();
+    assert!(live.recheck(Err::<View<'_, Store>, _>("witness unavailable".into())).is_err());
+    assert_eq!(third.read(&mut [0]).unwrap(), 0);
+    assert!(!live.close(three));
+    drop(live);
+    for n in [n1, n2, n3] {
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn registry_fences_failed_registration_stale_clocks_and_owner_drop() {
+    let f = Fixture::new();
+    let mut live = Registry::new(1);
+    let (a, _first, n1) = transport();
+    let (b, _second, n2) = transport();
+    let id = live.register(f.import().unwrap(), a, Ok(f.view())).unwrap();
+    assert!(live.register(f.import().unwrap(), b, Ok(f.view())).is_err());
+    assert_eq!(n2.load(Ordering::SeqCst), 1);
+    assert!(live.recheck(Ok(View { now_unix: NOW - 1, ..f.view() })).is_err());
+    assert_eq!(n1.load(Ordering::SeqCst), 1);
+    assert!(!live.close(id));
+    let (c, _third, n3) = transport();
+    let next = live.register(f.import().unwrap(), c, Ok(f.view())).unwrap();
+    assert_ne!(id, next);
+    live.detach(next).unwrap();
+    let stale = NOW + EPOCH_SECS * MAX_CRL_AGE_EPOCHS + 1;
+    assert!(live.recheck(Ok(View { now_unix: stale, ..f.view() })).is_err());
+    assert_eq!(n3.load(Ordering::SeqCst), 1);
+    let (d, _fourth, n4) = transport();
+    let mut other = Registry::new(1);
+    let fourth = other.register(f.import().unwrap(), d, Ok(f.view())).unwrap();
+    assert!(!other.close(id));
+    other.detach(fourth).unwrap();
+    drop(other);
+    assert_eq!(n4.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn wide_principals_are_isolated_across_services_and_uid_revocation() {
     let f = Fixture::new();
@@ -560,18 +648,23 @@ fn noise_grant_and_cpu_admission_use_the_same_witnessed_snapshot() {
     let (pending, msg) = first(11);
     let msg = Body::new(Kind::Msg1, msg).unwrap();
     let rpc = local_noise_v2(&mut ctx, "glenda".into());
-    let (reply, mut accepted) =
+    let (reply, accepted) =
         respond(&msg, rpc, "profile=import", &request(), || Ok(fixture.view())).unwrap();
     let outcome = pending.finish(&client, NOW, &reply).unwrap();
     assert_eq!(*outcome.session_secret, *accepted.session_secret);
     assert_eq!(outcome.token(), &*accepted.cap_token);
     assert_eq!(accepted.session.identity().effective_frame, frame(EFFECTIVE));
+    let (hangup, mut peer, calls) = transport();
+    let mut registry = Registry::new(1);
+    let login = registry.register(accepted.session, hangup, Ok(fixture.view())).unwrap();
     let changed = list(CrlFields { seq: 2, ..FIELDS }, &[], Some((CA, WIDE)));
     {
         let live = state.lock().unwrap();
         live.fixture.store.publish_crl(publication(&changed), NOW).unwrap();
-        assert!(accepted.session.recheck(live.fixture.view()).is_err());
-        assert_eq!(accepted.session.state(), State::Closed);
+        assert_eq!(registry.recheck(Ok(live.fixture.view())).unwrap(), 1);
+        assert_eq!(std::io::Read::read(&mut peer, &mut [0]).unwrap(), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!registry.close(login));
     }
     // The server profile still holds the old CRL, but the grant callback sees the new one.
     let (_, msg) = first(12);

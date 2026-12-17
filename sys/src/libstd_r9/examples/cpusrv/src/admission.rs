@@ -7,6 +7,9 @@ use meshsession::segmented::{Body, Rpc, user_result};
 use r9_identity_store::{Checkpoint, Current, Source};
 use zeroize::Zeroizing;
 
+mod registry;
+pub use registry::{Login, Registry};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Service {
     Cpu,
@@ -77,7 +80,7 @@ pub struct Session {
 }
 
 fn resolve(
-    current: Current<'_>,
+    current: &Current<'_>,
     credential: &ParsedCredential,
     peer: &[u8; 32],
     min_valid_epoch: u16,
@@ -175,7 +178,7 @@ impl<S: Source> View<'_, S> {
             return Err("wrong serving domain or epoch".into());
         }
         let identity = self.decide(|current| {
-            resolve(current, &credential, &peer, request.min_valid_epoch, request.service)
+            resolve(&current, &credential, &peer, request.min_valid_epoch, request.service)
         })?;
         if !request.claimed_user.is_empty() && request.claimed_user != identity.user {
             return Err("wrong v2 user".into());
@@ -210,30 +213,32 @@ impl Session {
     /// Run on every publication change and freshness tick, even after detach.
     /// A failed decision is terminal; never rebind an existing login or its grant.
     pub fn recheck(&mut self, view: View<'_, impl Source>) -> Result<(), String> {
-        let previous = self.state;
-        self.state = State::Closed;
-        if previous == State::Closed {
+        let result = view.decide(|current| self.check_binding(&current));
+        if result.is_err() {
+            self.state = State::Closed;
+        }
+        result
+    }
+
+    fn check_binding(&mut self, current: &Current<'_>) -> Result<(), String> {
+        if self.state == State::Closed {
             return Err("v2 session closed".into());
         }
-        view.witnessed.check_successor(self.checkpoint).map_err(|_| "publication rollback")?;
-        view.decide(|current| {
-            // Freshness is checked even when every signed byte and epoch is unchanged.
-            if current.checkpoint() != self.checkpoint {
-                let identity = resolve(
-                    current,
-                    &self.credential,
-                    &self.peer,
-                    self.min_valid_epoch,
-                    self.identity.service,
-                )?;
-                if identity != self.identity {
-                    return Err("v2 session binding changed".into());
-                }
+        let next = current.checkpoint();
+        if next != self.checkpoint {
+            next.check_successor(self.checkpoint).map_err(|_| "publication rollback")?;
+            let identity = resolve(
+                current,
+                &self.credential,
+                &self.peer,
+                self.min_valid_epoch,
+                self.identity.service,
+            )?;
+            if identity != self.identity {
+                return Err("v2 session binding changed".into());
             }
-            Ok(())
-        })?;
-        self.checkpoint = view.witnessed;
-        self.state = previous;
+            self.checkpoint = next;
+        }
         Ok(())
     }
 
@@ -245,6 +250,10 @@ impl Session {
         user: &str,
     ) -> Result<&Identity, String> {
         self.recheck(view)?;
+        self.require_active(service, user)
+    }
+
+    fn require_active(&self, service: Service, user: &str) -> Result<&Identity, String> {
         if self.state != State::Active
             || self.identity.service != service
             || self.identity.user != user
