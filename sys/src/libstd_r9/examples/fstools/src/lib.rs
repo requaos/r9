@@ -6,6 +6,7 @@
 //! the names it answers to.
 
 #![forbid(unsafe_code)]
+#![allow(unexpected_cfgs)]
 
 pub mod archfs;
 pub mod cli;

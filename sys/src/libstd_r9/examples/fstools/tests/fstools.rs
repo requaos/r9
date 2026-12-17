@@ -373,27 +373,6 @@ fn mkfs_mkext_exsort_and_lnfs() {
 }
 
 #[test]
-fn srvfs_walks_and_reads_a_host_directory() {
-    let dir = scratch("srvfs");
-    std::fs::write(dir.join("hello"), b"host file\n").unwrap();
-    let mut fs = Session::new(fstools::srvfs::HostFs::new(&dir));
-    let replies = fs.talk(&[attach(0, 1), walk(2, 0, 1, &["hello"])]);
-    assert!(matches!(replies[1], Msg::Rwalk { .. }), "{replies:?}");
-    assert_eq!(read_all(&mut fs, 1), b"host file\n");
-    let created = fs.talk(&[Msg::Tcreate {
-        tag: 3,
-        fid: 0,
-        name: b"new".to_vec(),
-        perm: 0o644,
-        mode: 1,
-    }]);
-    assert!(matches!(created[0], Msg::Rcreate { .. }), "{created:?}");
-    fs.talk(&[Msg::Twrite { tag: 4, fid: 0, offset: 0, data: b"made\n".to_vec() }]);
-    assert_eq!(std::fs::read(dir.join("new")).unwrap(), b"made\n");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn history_sees_versions_newest_first() {
     let dump = scratch("history");
     std::fs::create_dir_all(dump.join("20260101")).unwrap();

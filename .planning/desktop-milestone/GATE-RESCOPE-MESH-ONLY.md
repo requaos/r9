@@ -41,7 +41,7 @@ None of this has run live. QEMU was not available (another process owns the slot
 | | exportfs | `hsrv -n -e 'hexportfs -r /boot'` + cmp | KEEP (local use) | unchanged. **Conflict:** H20.4 (integ/h20-wave1) unstages `hexportfs`, so this leg reds after that merge unless feat/h20-exportfs-import lands first | open |
 | | keyfs | write-back-on-create under /mnt/keys | RETIRE | — | removed |
 | | authsrv | tcp9902 connect-accept | RETIRE | — (the `SVC-SKIP authsrv` arm is gone too) | removed |
-| | himport staging | nettools' one-file `import` stub staged as `/amd64/bin/himport` | RETIRE (staging) | no gate leg uses it; drop the staging with H20.4/H20.7's import work (left alone here to avoid a services.toml conflict) | open |
+| | himport staging | nettools' one-file `import` stub staged as `/amd64/bin/himport` | RETIRE (staging) | no gate leg uses it; dropped on feat/srvfs-himport; nettools `import` is in multicall's STUBS until mesh import's remote side is decided | done |
 | tier1-r9-x64 | factotum T1 | proto=pass ctl round trip | KEEP | unchanged | — |
 | std-r9 (factotumtest) | checks 5–9, 12 | p9any/p9sk1 over TCP authsrv, v2 client, … | REPLACE | noise_ik / caphash checks (per the legacy-auth fence branch, factotumtest now runs its own factotum with `-L`) | **not done here.** It belongs with the fence branch (worktree-agent-a831165962fa27d9e) to avoid a conflict |
 | boot-r9-cpu (arm64 cpurc) | shebang/stat/cap/remove/ssl | — | KEEP | auth-independent | — |

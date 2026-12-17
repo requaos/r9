@@ -77,7 +77,7 @@ Open questions for the owner:
 
 ## srvfs
 
-Harvey's srvfs (`cmd/srvfs.c:20-60`) execs `/bin/exportfs -r path` with
-`-R`, `-P` and `-p perm`. r9's fstools srvfs (H20.1) serves its tree
-itself. It could now exec exportfs as Harvey does. That was not changed
-here.
+Harvey's srvfs (`cmd/srvfs.c`) execs exportfs (`-e`, default
+`/bin/exportfs`) on a pipe with `-d`, `-R` and `-P`, names the tree on the
+pipe, reads `OK`, and posts the other end at `-p perm` (0600). fstools
+srvfs does the same (feat/srvfs-himport), staged as `/amd64/bin/hsrvfs`.
