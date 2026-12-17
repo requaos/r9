@@ -52,6 +52,14 @@ Baseline: `BASELINE.md` (603c25e1). Pre-existing failures: guitools `tests/wire.
 | IS-DS — shared adaptive 64-bit sets | Implemented in `ds/`. 11 reference vectors, cumulative limits, differential tests; `cargo test -p ds` 151 passed, 3 ignored. Both bare-metal targets checked. Consumers pending IS-2 and IS-3. | [Wire specification](../../ds/IDSET64.md), [decoder measurements](IDENTITY-WIRE.md#is-ds-decoder-measurement) |
 | K-L2 — per-login principal and session lifecycle | Prototype only; final ABI, snapshot v3 layout and integration blocked on ID-SCALE through IS-5 | `proposal/kl2-principal` at `76137fc2`, [login design §10](LOGIN-MESH-DESIGN.md#10-kernel-needs-portsrc-owner-approval-required) |
 
+## Hosted gate follow-up — 2026-12-17
+
+The [integrated run](https://github.com/requaos/r9/actions/runs/50130457645) uses `d8d4c180`. The following follow-ups are **later local revisions**. The ARM64 stream mount, rekey and CRL jobs passed on their first attempts; see [WC-7](WC7-VERIFICATION.md).
+
+- [x64 std](https://github.com/requaos/r9/actions/runs/50130457645/job/154576065929) reached 389 of 2,176 `spawn` lines in 600 seconds, still completing processes. `69cffe7e` bounds idle time at 120 seconds and checks a 75-minute sweep ceiling; it still requires exactly 2,176 leaves and the final capture count. A PTY replay accepted 2,176, rejected 2,175 and 2,177 and stopped on a stall or fatal marker. Hosted x64 confirmation pending.
+- [ARM64 storage](https://github.com/requaos/r9/actions/runs/50130457645/job/154576065972) printed the expected tree but the matcher rejected an intervening `exec: releasing` diagnostic. Local reproduction then exposed the missing `/dev/mnt` expectation and a `dd` output counter that lost the accepted prefix when the remaining write failed. `e23b6eea` fixes the counter and requires the actual diagnostic, failure status and record counts. Eight `dd` unit tests and the CLI dispatch check passed.
+- `0ff677e4` corrects a discovery matcher that consumed 14,141 characters across multiple transitions when replaying a buffered log. Matching the announced node consumed 69 characters; all 18 ordered markers passed. Both wrappers now relay only stage timings on client failure. Replay demonstrates a driver issue, not the cause of an earlier hosted failure with no stage trace.
+
 ## Discovery facts to honour
 - test-user runs r9-rebuild `--lib` only → put key regression tests in src/ cfg(test) as well.
 - `switch` promotes without --apply (kept); --apply uses fresh supervisor state → must exclude rio / session_pending.
