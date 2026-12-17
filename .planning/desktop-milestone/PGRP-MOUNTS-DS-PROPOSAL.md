@@ -240,6 +240,70 @@ as it does today (open question 1).
   chunks (about 7 KiB), plus 768 B of heads and about 0.1 KiB of Roaring.
   Equal or smaller. At 0 points both use 0 B.
 
+## Measured after the change
+
+Same bench, same host, run back to back with the base. The base was
+re-run at the same time as the ds version, so this table is the
+like-for-like comparison. The host was loaded, so allow ±20 %.
+
+| points | Vec hit | ds hit | Vec miss | ds miss | Vec copy | ds copy | Vec ns_text | ds ns_text |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8 | 2.5 ns | 4.9 ns | 4.1 ns | 4.2 ns | 1.0 µs | 1.1 µs | 1.4 µs | 1.2 µs |
+| 16 | 4.2 ns | 5.0 ns | 8.4 ns | 4.5 ns | 1.7 µs | 1.9 µs | 2.4 µs | 2.2 µs |
+| 32 | 8.2 ns | 8.1 ns | 13.9 ns | 5.4 ns | 3.9 µs | 3.6 µs | 4.8 µs | 4.0 µs |
+| 64 | 15.5 ns | 6.2 ns | 29.1 ns | 7.2 ns | 7.2 µs | 8.6 µs | 13.2 µs | 8.4 µs |
+| 128 | 32.4 ns | 12.1 ns | 60.2 ns | 17.9 ns | 15.0 µs | 15.7 µs | 20.6 µs | 17.4 µs |
+| 256 | 65.2 ns | 29.9 ns | 137.1 ns | 37.0 ns | 37.5 µs | 32.7 µs | 48.6 µs | 39.1 µs |
+| 512 | 181.2 ns | 47.4 ns | 500.1 ns | 65.0 ns | 65.5 µs | 70.6 µs | 99.0 µs | 87.3 µs |
+
+bind/op is within noise of the base at every size, because the unchanged
+rebuild loop dominates it.
+
+What the numbers show:
+
+- **Hits.** Below about 16 points a hit is 1 to 2 ns slower: one hash and
+  one more indirection. That is the small-n constant factor predicted
+  above.
+- **Misses.** Misses are the common namec consult. They are already 2x
+  faster at 16 to 32 points and 4x to 8x faster at 256 to 512.
+- **Large tables.** Lookups are not perfectly flat at 256 or more points.
+  With a fixed 32 buckets (Harvey's MNTHASH), each bucket averages n/32
+  candidates. Each candidate is a ~296-byte stride, so cache misses
+  dominate. A growing bucket count would flatten this. It is not proposed,
+  because realistic tables stay under 64 points, where a bucket holds 1 or
+  2.
+- **Copy and ns_text** are the same within noise.
+
+Sizes, measured: `Pgrp` is 88 B (it was 40 B), `Chan` is 248 B, a
+`MountPoint` is about 296 B, and an 8-point chunk is about 2.4 KiB.
+
+## Tests (port/tests/pgrp_table_test.rs, 9 tests)
+
+The file carries `VecOracle`, the pre-change Vec table copied verbatim
+from a8807d0e without the union cache. The whole file also passes against
+the **old** pgrp.rs, so every assertion pins existing behaviour, not new
+behaviour. A mutation check (dropping the creation-order sort) fails 4 of
+the 9 tests.
+
+- `the_ds_table_matches_the_vec_table_under_random_edits` runs 3 seeds ×
+  6000 random ops over 320 point identities against the oracle: binds
+  (MREPL/MBEFORE/MAFTER, ±MCREATE), whole-point and by-source unmounts,
+  `label_mount`, and RFNAMEG copies, where the old table is torn down and
+  its teardown order compared. It checks mountids, evicted chans, every
+  chain, ns_text and mount_snapshot. Each seed must reach at least 256
+  live points.
+- `union_order_is_before_newest_first_underlying_then_after`
+- `unmount_of_a_specific_source_removes_only_that_member`
+- `mountids_are_never_reused_and_order_survives_slot_reuse`
+- `ns_ties_keep_creation_order_across_slot_reuse`
+- `an_rfnameg_copy_is_independent_of_its_parent`
+- `rfnomnt_is_inherited_by_copies_and_clean_groups`
+- `many_mounts_resolve_and_tear_down` (512 points × 4 entries)
+- `the_mount_snapshot_round_trips_through_the_migration_wire`
+
+ds: `iter_mut_visits_the_occupied_slots_in_index_order`.
+`port/tests/pgrp_bench.rs` is the `#[ignore]` bench above.
+
 ## Risks
 
 1. **Order regressions.** Any path that iterated the Vec and now iterates

@@ -17,6 +17,11 @@
 //! `Chan::devno` is the instance discriminator (devmnt stamps each 9P
 //! session — the donor's mntalloc.id++).
 //!
+//! The table is Harvey's shape on ds/: the points (Mheads) live in a
+//! `ChunkedSlab` and MNTHASH buckets of slab indices (`ClientSet`s, inline
+//! up to four) find them by identity.  Slots are reused, mountids never are;
+//! ordered walks go by each point's creation mountid, the old Vec order.
+//!
 //! The group is shared state: Proc holds it as `Arc<Lock<Pgrp>>` (the arch
 //! side's wiring), and the rfork flag semantics follow fork(2) — neither
 //! RFNAMEG nor RFCNAMEG (with RFPROC) shares the handle, RFNAMEG
@@ -28,6 +33,10 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+
+use ds::clientset::ClientSet;
+use ds::slab::chunked::ChunkedSlab;
+use ds::tpht::feistel::mix32;
 
 pub use crate::dat::{MAEAD, MAFTER, MBEFORE, MCACHE, MCREATE, MMASK, MNT_MESH_SOFT, MORDER, MREPL};
 use crate::dat::{Chan, MountEntry, MountLabel};
@@ -58,6 +67,10 @@ fn union_factory() -> Option<UnionFactory> {
 /// cmount's QTDIR-xor check needs.
 const QTDIR: u8 = 0x80;
 
+/// Head buckets (Harvey MNTLOG 5).
+const MNTHASH: usize = 32;
+const POINT_CHUNK: usize = 8;
+
 /// A mount point (the donor's Mhead): the mount-point chan (identity
 /// key + the chain's underlying member) plus its ordered union chain.
 struct MountPoint {
@@ -69,12 +82,16 @@ struct MountPoint {
     chain: Vec<MountEntry>,
     /// The chain's speculative union coordinator (None for one member).
     union: Option<UnionCache>,
+    /// The mountid of the bind that made the point: the table order.
+    created: u64,
 }
 
 /// The per-process mount namespace. `devenv::EnvGroup` is shared or
 /// copied independently by rfork.
 pub struct Pgrp {
-    mounts: Vec<MountPoint>,
+    points: ChunkedSlab<MountPoint, POINT_CHUNK>,
+    /// MNTHASH buckets of `points` indices; empty until the first bind.
+    heads: Vec<ClientSet>,
     next_mountid: u64,
     /// The donor's `pg->noattach` (RFNOMNT): no mount, and `#` names only
     /// for `| d e c p`.  Inherited by every group made from this one.
@@ -137,6 +154,13 @@ fn same_point(a: &Chan, b: &Chan) -> bool {
     a.dev == b.dev && a.devno == b.devno && a.qid.path == b.qid.path
 }
 
+/// The head bucket of a point identity (`same_point`'s fields).
+fn mhash(c: &Chan) -> usize {
+    let path = c.qid.path as u32 ^ (c.qid.path >> 32) as u32;
+    let h = mix32(path ^ c.devno.rotate_left(16) ^ (c.dev as u32).wrapping_mul(0x9E37_79B9));
+    h as usize & (MNTHASH - 1)
+}
+
 /// Whether a chain entry is the one a name stands for — the donor's
 /// cunmount, `eqchan(f->to, mounted, 1) || (f->to->mchan && eqchan(f->to->
 /// mchan, mounted, 1))`: the mounted chan's own identity, or the 9P
@@ -184,7 +208,46 @@ fn chans_of(mp: MountPoint) -> Vec<Chan> {
 
 impl Pgrp {
     pub fn new() -> Pgrp {
-        Pgrp { mounts: Vec::new(), next_mountid: 1, noattach: false }
+        Pgrp { points: ChunkedSlab::new(), heads: Vec::new(), next_mountid: 1, noattach: false }
+    }
+
+    /// The slab index of the point `c` stands on (findmount over MOUNTH).
+    fn find(&self, c: &Chan) -> Option<usize> {
+        self.heads
+            .get(mhash(c))?
+            .iter()
+            .map(|i| i as usize)
+            .find(|&i| self.points.get(i).is_some_and(|mp| same_point(&mp.from, c)))
+    }
+
+    fn point(&self, c: &Chan) -> Option<&MountPoint> {
+        self.points.get(self.find(c)?)
+    }
+
+    fn insert_point(&mut self, mp: MountPoint) {
+        let i = self.points.lowest_free();
+        self.points.grow_to_cover(i);
+        let bucket = mhash(&mp.from);
+        let placed = self.points.replace(i, mp);
+        debug_assert!(matches!(placed, Ok(None)), "mount table: a grown slot is free");
+        if self.heads.is_empty() {
+            self.heads.resize_with(MNTHASH, ClientSet::new);
+        }
+        self.heads[bucket].insert(i as u32);
+    }
+
+    fn remove_point(&mut self, i: usize) -> Option<MountPoint> {
+        let mp = self.points.take(i)?;
+        let unlinked = self.heads.get_mut(mhash(&mp.from)).is_some_and(|b| b.remove(i as u32));
+        debug_assert!(unlinked, "mount table: a point is in its head bucket");
+        Some(mp)
+    }
+
+    /// The points' slab indices in creation order (the table order).
+    fn order(&self) -> Vec<usize> {
+        let mut order: Vec<(u64, usize)> = self.points.iter().map(|(i, mp)| (mp.created, i)).collect();
+        order.sort_unstable();
+        order.into_iter().map(|(_, i)| i).collect()
     }
 
     /// RFCNAMEG's fresh, empty group: it keeps this one's `noattach`, as
@@ -209,9 +272,9 @@ impl Pgrp {
     /// an RFNAMEG copy shares it.  False when no such entry is present.
     pub fn label_mount(&mut self, devno: u32, qid_path: u64, source: &[u8], spec: &[u8]) -> bool {
         let newest = self
-            .mounts
+            .points
             .iter_mut()
-            .flat_map(|mp| mp.chain.iter_mut())
+            .flat_map(|(_, mp)| mp.chain.iter_mut())
             .filter(|e| e.mountid != 0 && e.to.devno == devno && e.to.qid.path == qid_path)
             .max_by_key(|e| e.mountid);
         let Some(entry) = newest else { return false };
@@ -227,7 +290,7 @@ impl Pgrp {
     /// (its underlying directory, or the oldest member of a replaced point).
     pub fn ns_text(&self, dot: &[u8]) -> Vec<u8> {
         let mut lines: Vec<((u64, u8), Vec<u8>)> = Vec::new();
-        for mp in &self.mounts {
+        for mp in self.order().into_iter().filter_map(|i| self.points.get(i)) {
             let first = mp.chain.iter().map(|e| e.mountid).filter(|&id| id != 0).min().unwrap_or(0);
             let anchor = mp
                 .chain
@@ -281,12 +344,13 @@ impl Pgrp {
     /// a server-side resource such as a rio window reference.
     pub fn take_mount_chans(&mut self) -> alloc::vec::Vec<Chan> {
         let mut out = alloc::vec::Vec::new();
-        for m in self.mounts.drain(..) {
-            out.push(m.from);
-            for e in m.chain {
-                out.push(e.to);
+        for i in self.order() {
+            if let Some(m) = self.points.take(i) {
+                out.push(m.from);
+                out.extend(m.chain.into_iter().map(|e| e.to));
             }
         }
+        self.heads.clear();
         out
     }
 
@@ -350,17 +414,19 @@ impl Pgrp {
                     from: target.dup(),
                     chain: alloc::vec![entry],
                     union: None,
+                    created: id,
                 };
-                if let Some(i) = self.mounts.iter().position(|m| same_point(&m.from, target)) {
-                    let old = core::mem::replace(&mut self.mounts[i], replaced);
+                if let Some(slot) = self.find(target).and_then(|i| self.points.get_mut(i)) {
+                    let old = core::mem::replace(slot, replaced);
+                    slot.created = old.created;
                     evicted.push(old.from);
                     evicted.extend(old.chain.into_iter().map(|e| e.to));
                 } else {
-                    self.mounts.push(replaced);
+                    self.insert_point(replaced);
                 }
             }
             MBEFORE => {
-                if let Some(mp) = self.mounts.iter_mut().find(|m| same_point(&m.from, target)) {
+                if let Some(mp) = self.find(target).and_then(|i| self.points.get_mut(i)) {
                     // Head insertion (latest MBEFORE resolves first).
                     mp.chain.insert(0, entry);
                 } else {
@@ -368,28 +434,30 @@ impl Pgrp {
                     // union after the mounted chan (cmount's newmount(mhead,
                     // old, 0, 0)).
                     let underlying = MountEntry { to: target.dup(), mflag: 0, mountid: 0, label: None };
-                    self.mounts.push(MountPoint {
+                    self.insert_point(MountPoint {
                         from: target.dup(),
                         chain: alloc::vec![entry, underlying],
                         union: None,
+                        created: id,
                     });
                 }
             }
             MAFTER => {
-                if let Some(mp) = self.mounts.iter_mut().find(|m| same_point(&m.from, target)) {
+                if let Some(mp) = self.find(target).and_then(|i| self.points.get_mut(i)) {
                     mp.chain.push(entry);
                 } else {
                     let underlying = MountEntry { to: target.dup(), mflag: 0, mountid: 0, label: None };
-                    self.mounts.push(MountPoint {
+                    self.insert_point(MountPoint {
                         from: target.dup(),
                         chain: alloc::vec![underlying, entry],
                         union: None,
+                        created: id,
                     });
                 }
             }
             _ => unreachable!("order bits validated above"),
         }
-        for point in &mut self.mounts {
+        for (_, point) in self.points.iter_mut() {
             point.union = union_for(&point.chain);
         }
         Ok((id, evicted))
@@ -413,13 +481,14 @@ impl Pgrp {
         from: Option<&Chan>,
         session: Option<&alloc::sync::Arc<crate::devmnt::Mnt>>,
     ) -> Result<Vec<Chan>> {
-        let Some(i) = self.mounts.iter().position(|m| same_point(&m.from, target)) else {
-            return Err("unmount: not a mount point");
+        let not_a_point = "unmount: not a mount point";
+        let Some(i) = self.find(target) else {
+            return Err(not_a_point);
         };
         match from {
-            None => Ok(chans_of(self.mounts.remove(i))),
+            None => self.remove_point(i).map(chans_of).ok_or(not_a_point),
             Some(c) => {
-                let mp = &mut self.mounts[i];
+                let Some(mp) = self.points.get_mut(i) else { return Err(not_a_point) };
                 // The underlying-directory chain entry (mountid 0) is not
                 // removable by name — cunmount removes mounted chans.
                 let Some(j) =
@@ -428,13 +497,13 @@ impl Pgrp {
                     return Err("unmount: name not in union");
                 };
                 let entry = mp.chain.remove(j);
-                if mp.chain.is_empty() {
-                    let mut removed = chans_of(self.mounts.remove(i));
-                    removed.insert(0, entry.to);
-                    return Ok(removed);
+                if !mp.chain.is_empty() {
+                    mp.union = union_for(&mp.chain);
+                    return Ok(alloc::vec![entry.to]);
                 }
-                mp.union = union_for(&mp.chain);
-                Ok(alloc::vec![entry.to])
+                let mut removed = self.remove_point(i).map(chans_of).unwrap_or_default();
+                removed.insert(0, entry.to);
+                Ok(removed)
             }
         }
     }
@@ -446,27 +515,31 @@ impl Pgrp {
     /// copy preserves the semantics — ids carry forward and the counter
     /// continues from the parent's next.)
     pub fn deep_copy(&self) -> Pgrp {
-        Pgrp {
-            mounts: self
-                .mounts
+        let mut points = match self.points.copy_capacity() {
+            0 => ChunkedSlab::new(),
+            n => ChunkedSlab::with_capacity(n),
+        };
+        let copied = self.points.copy_into(&mut points, |mp| MountPoint {
+            from: mp.from.dup(),
+            chain: mp
+                .chain
                 .iter()
-                .map(|mp| MountPoint {
-                    from: mp.from.dup(),
-                    chain: mp
-                        .chain
-                        .iter()
-                        .map(|e| MountEntry {
-                            to: e.to.dup(),
-                            mflag: e.mflag,
-                            mountid: e.mountid,
-                            label: e.label.clone(),
-                        })
-                        .collect(),
-                    // The child starts without the route cache; the next bind
-                    // rebuilds it, and the sequential walk is the fallback.
-                    union: None,
+                .map(|e| MountEntry {
+                    to: e.to.dup(),
+                    mflag: e.mflag,
+                    mountid: e.mountid,
+                    label: e.label.clone(),
                 })
                 .collect(),
+            // The child starts without the route cache; the next bind
+            // rebuilds it, and the sequential walk is the fallback.
+            union: None,
+            created: mp.created,
+        });
+        debug_assert!(copied, "mount table: a fresh copy is sized to the source");
+        Pgrp {
+            points,
+            heads: self.heads.clone(),
             next_mountid: self.next_mountid,
             noattach: self.noattach,
         }
@@ -476,7 +549,7 @@ impl Pgrp {
     /// if that chan is a mount point (findmount by identity — never by
     /// path; see the module header).
     pub fn chain_at(&self, c: &Chan) -> Option<&[MountEntry]> {
-        self.mounts.iter().find(|m| same_point(&m.from, c)).map(|m| m.chain.as_slice())
+        self.point(c).map(|m| m.chain.as_slice())
     }
 
     /// A COPY of the union chain at `c` (the snapshot discipline):
@@ -498,7 +571,7 @@ impl Pgrp {
     /// The chain and its union coordinator as one snapshot: the caller walks
     /// the coordinator's winning member without holding the group lock.
     pub fn union_snapshot(&self, c: &Chan) -> Option<(Vec<MountEntry>, UnionCache)> {
-        let point = self.mounts.iter().find(|m| same_point(&m.from, c))?;
+        let point = self.point(c)?;
         let union = point.union.clone()?;
         let chain = point
             .chain
@@ -516,7 +589,7 @@ impl Pgrp {
     /// empty string.
     pub fn mount_snapshot(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
         let mut out = Vec::new();
-        for mp in &self.mounts {
+        for mp in self.order().into_iter().filter_map(|i| self.points.get(i)) {
             let point =
                 if mp.from.path.is_empty() { b"/".to_vec() } else { mp.from.path.clone() };
             for entry in &mp.chain {
