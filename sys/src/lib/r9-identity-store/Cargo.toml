@@ -15,3 +15,8 @@ host = []
 [dependencies]
 crypto = { path = "../../../../crypto" }
 r9-rbac = { path = "../r9-rbac" }
+
+[[bin]]
+name = "r9-witness"
+path = "src/bin/witness.rs"
+required-features = ["host"]
