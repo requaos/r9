@@ -4343,6 +4343,17 @@ pub fn kproc_sleep_ms(ms: u64) {
     }
 }
 
+/// The kproc registry's `yield_now` (sys_sleep(0)'s reschedule).  A kernel
+/// process is never preempted, and a frozen proc keeps its CPU to the
+/// syscall's end, as without the yield.
+pub fn kproc_yield() {
+    let runs_on = current()
+        .is_some_and(|p| !p.is_kproc && p.frozen.load(Ordering::Acquire) == 0);
+    if runs_on {
+        reschedule();
+    }
+}
+
 /// `Proc::fd_install_at`'s table half: an out-of-range `fd` closes `c` and returns None.
 pub fn install_fd_at(group: &Lock<FdGroup<MAX_FDS>>, fd: u64, c: Chan) -> Option<Option<Chan>> {
     let mut c = Some(c);

@@ -1432,6 +1432,18 @@ impl DrawDevice {
     /// packet in place, without a second full-screen packet allocation.  A
     /// short trailing packet stays buffered for the next write.
     pub fn write_data(&mut self, id: u32, bytes: &[u8]) -> Result<()> {
+        self.write_data_until(id, bytes, &mut || false).map(|_| ())
+    }
+
+    /// [`DrawDevice::write_data`] that stops after any packet once `over`
+    /// says so: `Ok(false)` leaves the rest in the client's stream, and a
+    /// call with no new bytes resumes it.
+    fn write_data_until(
+        &mut self,
+        id: u32,
+        bytes: &[u8],
+        over: &mut dyn FnMut() -> bool,
+    ) -> Result<bool> {
         let Some(client) = self.clients.get_mut(&id) else {
             return Err("devdraw: unknown client");
         };
@@ -1442,6 +1454,7 @@ impl DrawDevice {
         pending.extend_from_slice(bytes);
         let mut consumed = 0;
         let mut result = Ok(());
+        let mut paused = false;
         loop {
             let len = {
                 let Some(client) = self.clients.get(&id) else {
@@ -1465,6 +1478,10 @@ impl DrawDevice {
             if result.is_err() {
                 break;
             }
+            if over() {
+                paused = true;
+                break;
+            }
         }
         if result.is_err() {
             pending.clear();
@@ -1476,7 +1493,7 @@ impl DrawDevice {
         if client.pending.is_empty() {
             client.poly_scan.set((0, 0));
         }
-        result
+        result.map(|()| !paused)
     }
 
     /// Apply one complete binary packet.
@@ -3898,13 +3915,97 @@ fn read_refresh(id: u32, buf: &mut [u8]) -> Result<u64> {
     got
 }
 
+/// CPU time one DRAW hold may run before the holder yields, keeping DRAW.
+const DRAW_SLICE_US: u64 = 2_000;
+
+/// What a long write does with its CPU between slices.
+trait Pause {
+    fn yield_now(&mut self);
+    fn sleep_tick(&mut self);
+}
+
+struct KernelPause;
+
+impl Pause for KernelPause {
+    fn yield_now(&mut self) {
+        let _ = crate::kproc::yield_now();
+    }
+    fn sleep_tick(&mut self) {
+        let _ = crate::kproc::sleep_ms(1);
+    }
+}
+
+/// One slice of a DRAW hold.  CPU 0's tick is the timebase, so an
+/// unmoved tick count on CPU 0 means this hold is what masks it.
+#[derive(Clone, Copy)]
+struct Slice {
+    start_us: Option<u64>,
+    start_tick: u64,
+}
+
+impl Slice {
+    fn start() -> Slice {
+        Slice { start_us: crate::console::now_us(), start_tick: crate::smp::ticks() }
+    }
+
+    fn spent(&self) -> bool {
+        match (self.start_us, crate::console::now_us()) {
+            (Some(start), Some(now)) => now.saturating_sub(start) >= DRAW_SLICE_US,
+            _ => false,
+        }
+    }
+
+    /// Yield to queued work; on a starved CPU 0, sleep to the next tick so
+    /// the input pump and the timeouts run.
+    fn pause(self, pause: &mut impl Pause) -> Slice {
+        if crate::smp::current_cpu_id() == 0 && crate::smp::ticks() == self.start_tick {
+            pause.sleep_tick();
+        } else {
+            pause.yield_now();
+        }
+        Slice::start()
+    }
+}
+
+type Flush = Option<(Arc<Framebuffer2D>, Option<Rect>)>;
+
+/// The write under DRAW: a data stream pauses between packets each
+/// [`DRAW_SLICE_US`], still holding DRAW, so no other holder interleaves
+/// and the pending flush stays this write's.
+fn write_held(
+    lock: &QLock<Option<DrawDevice>>,
+    c: &mut Chan,
+    buf: &[u8],
+    offset: u64,
+    pause: &mut impl Pause,
+) -> (Result<u64>, Flush) {
+    let data = qid_node(c.qid.path) == NODE_DATA;
+    let id = qid_client(c.qid.path);
+    let mut fresh = Some(buf);
+    let slice = core::cell::Cell::new(Slice::start());
+    lock.with_pauses(
+        |slot| {
+            let device = device_of(slot);
+            let written = if data {
+                let bytes = fresh.take().unwrap_or_default();
+                match device.write_data_until(id, bytes, &mut || slice.get().spent()) {
+                    Ok(false) => return None,
+                    done => done.map(|_| buf.len() as u64),
+                }
+            } else {
+                device.write(c, buf, offset)
+            };
+            Some((written, device.pending_flush.take()))
+        },
+        || slice.set(slice.get().pause(pause)),
+    )
+}
+
 /// Write a node at an offset.
 pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
     let _ = crate::devgpu::poll_resize();
-    let (written, pending) = with_device(|device| {
-        let written = device.write(c, buf, offset);
-        Ok((written, device.pending_flush.take()))
-    })?;
+    let (written, pending) = write_held(&DRAW, c, buf, offset, &mut KernelPause);
+    after_release();
     let flushed = match (scanout_hook(), pending) {
         (Some(hook), Some((fb, dirty))) => hook(&fb, dirty),
         _ => Ok(()),
@@ -5775,5 +5876,195 @@ mod sleeplock_tests {
         assert!(exists(), "the deferred dup kept the client");
         close(&ctl);
         assert!(!exists(), "the last close freed it");
+    }
+}
+
+#[cfg(test)]
+mod yield_tests {
+    use super::*;
+    use crate::{console, smp};
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static NOW: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// Every read moves the clock 700 µs: a slice is three packets.
+    fn ticking_clock() -> Option<u64> {
+        NOW.with(|n| {
+            n.set(n.get() + 700);
+            Some(n.get())
+        })
+    }
+
+    struct Counting<'a> {
+        lock: &'a QLock<Option<DrawDevice>>,
+        yields: usize,
+        sleeps: usize,
+    }
+
+    impl Pause for Counting<'_> {
+        fn yield_now(&mut self) {
+            assert!(self.lock.try_with(|_| ()).is_none(), "DRAW was free during a yield");
+            self.yields += 1;
+        }
+        fn sleep_tick(&mut self) {
+            assert!(self.lock.try_with(|_| ()).is_none(), "DRAW was free during a sleep");
+            self.sleeps += 1;
+        }
+    }
+
+    fn alloc(id: u32, color: u32) -> Vec<u8> {
+        let r = Rect::from_coords(0, 0, 1, 1);
+        let clip = Rect::from_coords(-9999, -9999, 9999, 9999);
+        let mut p = alloc::vec![0u8; 51];
+        p[0] = b'b';
+        p[1..5].copy_from_slice(&id.to_le_bytes());
+        p[10..14].copy_from_slice(&CHAN_RGBA32.to_le_bytes());
+        p[14] = 1;
+        p[15..31].copy_from_slice(&rect_bytes(r));
+        p[31..47].copy_from_slice(&rect_bytes(clip));
+        p[47..51].copy_from_slice(&color.to_le_bytes());
+        p
+    }
+
+    fn draw(dst: u32, src: u32, r: Rect) -> Vec<u8> {
+        let mut p = alloc::vec![b'd'];
+        p.extend_from_slice(&dst.to_le_bytes());
+        p.extend_from_slice(&src.to_le_bytes());
+        p.extend_from_slice(&0u32.to_le_bytes());
+        p.extend_from_slice(&rect_bytes(r));
+        p.extend_from_slice(&[0u8; 16]);
+        p
+    }
+
+    /// Overlapping strips in many colors, a flush early, more strips, and
+    /// half a packet left over: order, the flush and the tail all show.
+    fn stream() -> (Vec<u8>, Vec<u8>) {
+        let mut s = Vec::new();
+        for k in 0..24u32 {
+            s.extend(alloc(k + 1, 0x0101_01FF * (k + 1)));
+        }
+        for k in 0..24i32 {
+            s.extend(draw(0, k as u32 + 1, Rect::from_coords(k * 2, 0, k * 2 + 20, 64)));
+            if k == 4 {
+                s.push(b'v');
+            }
+        }
+        let last = draw(0, 1, Rect::from_coords(0, 30, 64, 34));
+        s.extend_from_slice(&last[..20]);
+        (s, last[20..].to_vec())
+    }
+
+    fn device() -> (DrawDevice, u32, Chan) {
+        let mut dev = DrawDevice::with_screen(64, 64);
+        let root = dev.attach();
+        let new = dev.walk(&root, b"new").expect("walk new");
+        let new = dev.open(&new, ORDWR).expect("open new");
+        let id = qid_client(new.qid.path);
+        let dir = dev.walk(&root, id.to_string().as_bytes()).expect("client dir");
+        let data = dev.walk(&dir, b"data").expect("walk data");
+        let data = dev.open(&data, OWRITE).expect("open data");
+        (dev, id, data)
+    }
+
+    fn pixels(dev: &DrawDevice, id: u32) -> Vec<Option<u32>> {
+        let client = dev.client(id).expect("client");
+        (0..64)
+            .flat_map(|y| (0..64).map(move |x| (x, y)))
+            .map(|(x, y)| client.pixel(0, x, y))
+            .collect()
+    }
+
+    fn stream_left(q: &QLock<Option<DrawDevice>>, id: u32) -> usize {
+        q.with_spin(|slot| slot.as_ref().expect("device").clients[&id].pending.len())
+    }
+
+    #[test]
+    fn a_long_write_yields_holding_draw_and_ends_as_an_unpaced_write() {
+        static Q: QLock<Option<DrawDevice>> = QLock::new("drawyield", None);
+        let (s, tail) = stream();
+        let (mut plain, plain_id, mut plain_data) = device();
+        plain.write(&mut plain_data, &s, 0).expect("plain write");
+        assert!(plain.pending_flush.take().is_some());
+        plain.write(&mut plain_data, &tail, 0).expect("plain tail");
+
+        let (dev, id, mut data) = device();
+        Q.with_spin(|slot| *slot = Some(dev));
+        console::test_hooks::set_clock(Some(ticking_clock));
+        smp::test_hooks::set_cpu_id(1);
+        let mut pause = Counting { lock: &Q, yields: 0, sleeps: 0 };
+        let (written, flush) = write_held(&Q, &mut data, &s, 0, &mut pause);
+        assert_eq!(written, Ok(s.len() as u64));
+        assert!(flush.is_some(), "the early v survived the yields");
+        assert!(pause.yields >= 10, "only {} yields", pause.yields);
+        assert_eq!(pause.sleeps, 0, "cpu 1 never sleeps for the tick");
+        assert_eq!(stream_left(&Q, id), 20, "the half packet stays queued");
+        let (written, _) = write_held(&Q, &mut data, &tail, 0, &mut pause);
+        console::test_hooks::set_clock(None);
+        assert_eq!(written, Ok(tail.len() as u64));
+        let paced = Q.with_spin(|slot| pixels(slot.as_ref().expect("device"), id));
+        let mut colors: Vec<_> = paced.iter().flatten().collect();
+        colors.sort();
+        colors.dedup();
+        assert!(colors.len() > 20, "the strips were not drawn");
+        assert_eq!(paced, pixels(&plain, plain_id), "the paced write drew something else");
+        assert_eq!(stream_left(&Q, id), 0);
+    }
+
+    #[test]
+    fn a_failing_packet_after_a_yield_fails_the_write_and_clears_the_stream() {
+        static Q: QLock<Option<DrawDevice>> = QLock::new("drawyielderr", None);
+        let (dev, id, mut data) = device();
+        Q.with_spin(|slot| *slot = Some(dev));
+        let mut s = Vec::new();
+        for k in 0..8u32 {
+            s.extend(alloc(k + 1, 0xFF));
+        }
+        s.extend(draw(0, 77, Rect::from_coords(0, 0, 8, 8)));
+        s.extend(draw(0, 1, Rect::from_coords(0, 0, 8, 8)));
+        console::test_hooks::set_clock(Some(ticking_clock));
+        smp::test_hooks::set_cpu_id(1);
+        let mut pause = Counting { lock: &Q, yields: 0, sleeps: 0 };
+        let (written, _) = write_held(&Q, &mut data, &s, 0, &mut pause);
+        console::test_hooks::set_clock(None);
+        assert!(written.is_err());
+        assert!(pause.yields > 0);
+        assert_eq!(stream_left(&Q, id), 0);
+        assert!(Q.try_with(|_| ()).is_some(), "DRAW released after the error");
+    }
+
+    #[test]
+    fn no_clock_means_one_hold() {
+        static Q: QLock<Option<DrawDevice>> = QLock::new("drawnoclock", None);
+        let (dev, _, mut data) = device();
+        Q.with_spin(|slot| *slot = Some(dev));
+        let (s, _) = stream();
+        let mut pause = Counting { lock: &Q, yields: 0, sleeps: 0 };
+        let (written, _) = write_held(&Q, &mut data, &s, 0, &mut pause);
+        assert_eq!(written, Ok(s.len() as u64));
+        assert_eq!((pause.yields, pause.sleeps), (0, 0));
+    }
+
+    #[test]
+    fn a_starved_cpu0_sleeps_for_its_tick_and_otherwise_yields() {
+        struct Log(Vec<&'static str>);
+        impl Pause for Log {
+            fn yield_now(&mut self) {
+                self.0.push("yield");
+            }
+            fn sleep_tick(&mut self) {
+                self.0.push("sleep");
+            }
+        }
+        let mut log = Log(Vec::new());
+        smp::test_hooks::set_ticks(10);
+        smp::test_hooks::set_cpu_id(0);
+        let slice = Slice::start().pause(&mut log);
+        smp::test_hooks::advance_ticks(1);
+        let slice = slice.pause(&mut log);
+        smp::test_hooks::set_cpu_id(2);
+        slice.pause(&mut log);
+        assert_eq!(log.0, ["sleep", "yield", "yield"]);
     }
 }

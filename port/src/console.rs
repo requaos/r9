@@ -110,6 +110,12 @@ pub fn set_clock(clock: &'static ConsoleClock) {
     CLOCK.publish(clock);
 }
 
+/// The registered counter clock in microseconds (CNTPCT / TSC: it runs with
+/// interrupts masked); `None` before registration.
+pub fn now_us() -> Option<u64> {
+    clock()
+}
+
 fn clock() -> Option<u64> {
     #[cfg(test)]
     if let Some(now) = test_hooks::clock_override() {

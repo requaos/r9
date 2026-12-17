@@ -13,7 +13,9 @@
 //! Rules: [`QLock::with`] may block, so it must not run in interrupt
 //! context, under any spin lock, or without a current process (boot code
 //! uses [`QLock::with_spin`]).  [`QLock::try_with`] never blocks.  The
-//! closure must not block or re-enter the same QLock.
+//! closure must not block or re-enter the same QLock; only
+//! [`QLock::with_pauses`]'s `pause` may block, since it runs with no spin
+//! lock held.
 
 use crate::kproc::KprocHooks;
 use crate::mcslock::{Lock, LockNode};
@@ -95,6 +97,44 @@ impl<T> QLock<T> {
     /// Run `f` holding the lock, spinning while it is held (boot context,
     /// no current process).
     pub fn with_spin<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        self.acquire_spin();
+        self.run_and_release(None::<&KprocHooks>, f)
+    }
+
+    /// [`QLock::with`] for a long hold: `step` runs until it returns `Some`.
+    /// Between steps the payload lock is dropped and `pause` runs with the
+    /// QLock still held, so it may yield or sleep and no other holder
+    /// interleaves.
+    pub fn with_pauses<R>(
+        &self,
+        step: impl FnMut(&mut T) -> Option<R>,
+        pause: impl FnMut(),
+    ) -> R {
+        match crate::kproc::hooks() {
+            Some(hooks) => self.with_pauses_in(&hooks, step, pause),
+            None => {
+                self.acquire_spin();
+                self.run_paused(None::<&KprocHooks>, step, pause)
+            }
+        }
+    }
+
+    pub(crate) fn with_pauses_in<R>(
+        &self,
+        park: &impl Park,
+        step: impl FnMut(&mut T) -> Option<R>,
+        pause: impl FnMut(),
+    ) -> R {
+        self.acquire_park(park);
+        self.run_paused(Some(park), step, pause)
+    }
+
+    pub(crate) fn with_park<R>(&self, park: &impl Park, f: impl FnOnce(&mut T) -> R) -> R {
+        self.acquire_park(park);
+        self.run_and_release(Some(park), f)
+    }
+
+    fn acquire_spin(&self) {
         loop {
             {
                 let node = LockNode::new();
@@ -102,16 +142,15 @@ impl<T> QLock<T> {
                 if !g.held {
                     g.held = true;
                     g.owner = 0;
-                    break;
+                    return;
                 }
             }
             crate::smp::poll_shootdown_if_pending();
             core::hint::spin_loop();
         }
-        self.run_and_release(None::<&KprocHooks>, f)
     }
 
-    pub(crate) fn with_park<R>(&self, park: &impl Park, f: impl FnOnce(&mut T) -> R) -> R {
+    fn acquire_park(&self, park: &impl Park) {
         let me = park.current();
         loop {
             let node = LockNode::new();
@@ -122,7 +161,7 @@ impl<T> QLock<T> {
                 if let Ok(id) = u32::try_from(me) {
                     g.waiters.remove(id);
                 }
-                break;
+                return;
             }
             assert!(g.owner != me || me == 0, "qlock: recursive acquire");
             match u32::try_from(me) {
@@ -139,7 +178,27 @@ impl<T> QLock<T> {
                 }
             }
         }
-        self.run_and_release(Some(park), f)
+    }
+
+    fn run_paused<R>(
+        &self,
+        park: Option<&impl Park>,
+        mut step: impl FnMut(&mut T) -> Option<R>,
+        mut pause: impl FnMut(),
+    ) -> R {
+        let out = loop {
+            let done = {
+                let node = LockNode::new();
+                let mut data = self.data.lock(&node);
+                step(&mut data)
+            };
+            match done {
+                Some(out) => break out,
+                None => pause(),
+            }
+        };
+        self.release(park);
+        out
     }
 
     fn run_and_release<R>(&self, park: Option<&impl Park>, f: impl FnOnce(&mut T) -> R) -> R {
@@ -148,6 +207,11 @@ impl<T> QLock<T> {
             let mut data = self.data.lock(&node);
             f(&mut data)
         };
+        self.release(park);
+        out
+    }
+
+    fn release(&self, park: Option<&impl Park>) {
         let waiters = {
             let node = LockNode::new();
             let mut g = self.gate.lock(&node);
@@ -166,7 +230,6 @@ impl<T> QLock<T> {
                 }
             }
         }
-        out
     }
 }
 
@@ -282,5 +345,45 @@ mod tests {
         rx.recv().unwrap();
         waiter.lock().unwrap().take().unwrap().join().unwrap();
         assert_eq!(Q.with_spin(|n| *n), 1);
+    }
+
+    #[test]
+    fn pauses_keep_the_lock_and_a_parked_waiter_runs_after_the_last_step() {
+        static Q: QLock<Vec<u32>> = QLock::new("qpause", Vec::new());
+        let park = Threads::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p2 = park.clone();
+        let mut waiter = None;
+        let mut steps = 0;
+        let mut pauses = 0;
+        PID.with(|p| p.set(3));
+        let out = Q.with_pauses_in(
+            &park,
+            |v| {
+                steps += 1;
+                v.push(steps);
+                (steps == 3).then_some(steps)
+            },
+            || {
+                pauses += 1;
+                assert!(Q.try_with(|_| ()).is_none(), "a pause released the lock");
+                if waiter.is_none() {
+                    let p2 = p2.clone();
+                    let tx = tx.clone();
+                    waiter = Some(std::thread::spawn(move || {
+                        PID.with(|p| p.set(4));
+                        Q.with_park(&p2, |v| v.push(99));
+                        tx.send(()).unwrap();
+                    }));
+                    while park.blocks.load(Ordering::Relaxed) == 0 {
+                        std::thread::yield_now();
+                    }
+                }
+            },
+        );
+        assert_eq!((out, pauses), (3, 2));
+        rx.recv().unwrap();
+        waiter.take().unwrap().join().unwrap();
+        assert_eq!(Q.with_spin(|v| v.clone()), [1, 2, 3, 99], "the waiter ran after every step");
     }
 }
