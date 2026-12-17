@@ -463,9 +463,16 @@ fn aout_loaded(aout: &AoutHeader, file_len: u64) -> Result<Loaded> {
 /// The segment map a loaded image makes: its table, its heap, the stack
 /// window and its Tos, and the attached segments an exec leaves in place.
 fn segments_for(loaded: Loaded, attached: Vec<port::attach::AttachedSeg>) -> Segments {
-    let stack = VirtRange::with_end(USTACKTOP - USTKSIZE, USTACKTOP);
-    let tos = VirtRange::with_end(USTACKTOP - 2 * PAGE_SIZE_4K, USTACKTOP - PAGE_SIZE_4K);
+    let (stack, tos) = stack_windows();
     Segments { image: loaded.image, heap: loaded.heap, stack, tos, attached }
+}
+
+/// The stack window and its Tos page, the top page `seed_tos_va` writes.
+pub(crate) fn stack_windows() -> (VirtRange, VirtRange) {
+    (
+        VirtRange::with_end(USTACKTOP - USTKSIZE, USTACKTOP),
+        VirtRange::with_end(USTACKTOP - PAGE_SIZE_4K, USTACKTOP),
+    )
 }
 
 /// The segment map an a.out header states alone — what the tests build.

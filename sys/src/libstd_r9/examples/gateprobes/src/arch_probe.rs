@@ -10,7 +10,7 @@
 #![allow(unexpected_cfgs)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-use gateprobes::fp::{FpBackend, FpDiff};
+use gateprobes::fp::{FpBackend, FpDiff, SysLeg};
 
 pub struct Backend {
     entry: Vec<u8>,
@@ -49,6 +49,14 @@ impl FpBackend for Backend {
 
     fn diff(&self, want: &[u8], got: &[u8]) -> Option<FpDiff> {
         self.imp.diff(want, got)
+    }
+
+    fn call_saved(&self, state: &[u8]) -> Vec<u8> {
+        self.imp.call_saved(state)
+    }
+
+    fn syscall_window(&self, state: &[u8], leg: SysLeg, n: usize) -> Option<Vec<u8>> {
+        self.imp.syscall_window(state, leg, n)
     }
 }
 
@@ -235,9 +243,14 @@ mod imp {
 
 #[cfg(all(target_os = "r9", target_arch = "x86_64"))]
 mod imp {
-    use gateprobes::fp::{FpBackend, FpDiff};
+    use gateprobes::fp::{FpBackend, FpDiff, SysLeg};
 
     const NFX: usize = 512;
+    /// XMM0-15 in the FXSAVE image: all caller-saved under the SysV ABI.
+    const XMM: core::ops::Range<usize> = 160..416;
+    const NSEC: usize = 53;
+    const ERRSTR: usize = 41;
+    const ERRMAX: usize = 128;
 
     #[repr(align(16))]
     struct Aligned([u8; NFX]);
@@ -308,9 +321,63 @@ mod imp {
             }
         }
 
+        fn call_saved(&self, state: &[u8]) -> Vec<u8> {
+            let mut masked = state.to_vec();
+            let end = masked.len().min(XMM.end);
+            if XMM.start < end {
+                masked[XMM.start..end].fill(0);
+            }
+            masked
+        }
+
+        fn syscall_window(&self, state: &[u8], leg: SysLeg, n: usize) -> Option<Vec<u8>> {
+            if n == 0 {
+                return None;
+            }
+            let mut image = Aligned([0u8; NFX]);
+            let k = state.len().min(NFX);
+            image.0[..k].copy_from_slice(&state[..k]);
+            let mut saved = Aligned([0u8; NFX]);
+            let mut errbuf = [0u8; ERRMAX];
+            let call: [usize; 3] = match leg {
+                SysLeg::Syscall => [NSEC, 0, 0],
+                SysLeg::Errstr => [ERRSTR, errbuf.as_mut_ptr() as usize, ERRMAX],
+            };
+            // SAFETY: FXRSTOR64/FXSAVE64 take the two 512-byte, 16-byte
+            // aligned images.  Each trap is the std stubs' frame (number in
+            // BP, a return slot at [rsp], arguments above it), popped before
+            // the next; BP is restored, the loop state rides r12-r15, which
+            // the kernel keeps, and clobber_abi covers what a call may not.
+            // ERRSTR writes only `errbuf`, and an even count swaps it back.
+            unsafe {
+                core::arch::asm!(
+                    "fxrstor64 [{img}]",
+                    "2:",
+                    "push rbp",
+                    "push qword ptr [r15 + 16]",
+                    "push qword ptr [r15 + 8]",
+                    "push 0",
+                    "mov rbp, qword ptr [r15]",
+                    "syscall",
+                    "add rsp, 24",
+                    "pop rbp",
+                    "dec r14",
+                    "jnz 2b",
+                    "fxsave64 [r13]",
+                    img = in(reg) image.0.as_ptr(),
+                    in("r13") saved.0.as_mut_ptr(),
+                    inout("r14") n => _,
+                    in("r15") call.as_ptr(),
+                    clobber_abi("C"),
+                );
+            }
+            Some(saved.0.to_vec())
+        }
+
         fn pattern(&self, seed: i32, round: i32) -> Vec<u8> {
             let mut b = vec![0u8; NFX];
-            let fcw = 0x3fu32
+            // FCW bit 6 is reserved and reads back as 1 on hardware.
+            let fcw = 0x7fu32
                 | ((seed as u32) & 3) << 8
                 | ((((seed >> 2) as u32) + round as u32) & 3) << 10;
             b[0] = fcw as u8;
