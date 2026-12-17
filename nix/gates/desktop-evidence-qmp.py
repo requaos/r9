@@ -28,6 +28,7 @@
   qmp.py selftest -                     check the transcript parsers on fixed inputs
 """
 
+import bisect
 import json
 import os
 import re
@@ -414,13 +415,19 @@ def drawstress_stats(text):
     inside it, their longest gap and where in the window that gap starts."""
     writes = {}
     first = {}
+    first_end = {}
+    ends = {"off": [], "win": []}
     longest = 0
     spans = []
     for m in DS_DRAW_RE.finditer(text):
         writes[m[1]] = writes.get(m[1], 0) + 1
         start, end = int(m[3]), int(m[4])
         first[m[1]] = min(first.get(m[1], start), start)
-        spans.append((start, end))
+        if m[1] in ends:
+            ends[m[1]].append(end)
+            if m[2] == "1":
+                first_end[m[1]] = end
+        spans.append((start, end, m[1]))
         longest = max(longest, end - start)
     forks = sorted({int(m[1]): int(m[2]) for m in DS_FORK_RE.finditer(text)}.values())
     out = {"draw_writes": " ".join(f"{k}:{v}" for k, v in sorted(writes.items())) or "none",
@@ -429,7 +436,16 @@ def drawstress_stats(text):
         out.update(draw_first_ms="none", load_ms=0, forks_in_load=0, per_sec_in_load="0.0",
                    max_gap_ms=0, max_gap_at_ms=0)
         return out
-    w0, w1 = min(s for s, _ in spans), max(e for _, e in spans)
+    w0, w1 = min(s for s, _, _ in spans), max(e for _, e, _ in spans)
+    overlap = min(first_end.values()) - max(first.values()) if len(first_end) == 2 else 0
+    for times in ends.values():
+        times.sort()
+    # Equal millisecond stamps don't establish ordering.
+    passes = 0
+    for start, end, name in spans:
+        peer = ends["win" if name == "off" else "off"]
+        passes = max(passes, bisect.bisect_left(peer, end) - bisect.bisect_right(peer, start))
+    out.update(first_overlap_ms=max(0, overlap), max_peer_completions=passes)
     inside = [t for t in forks if w0 <= t <= w1]
     marks = [w0] + inside + [w1]
     load = max(w1 - w0, 1)
@@ -451,11 +467,19 @@ def selftest():
     got = drawstress_stats(frame)
     want = {"draw_writes": "off:1 win:1", "max_write_ms": 4000, "forks_total": 5,
             "draw_first_ms": "off:0 win:4000", "load_ms": 8000, "forks_in_load": 4,
-            "per_sec_in_load": "0.5", "max_gap_ms": 4800, "max_gap_at_ms": 3200}
+            "per_sec_in_load": "0.5", "max_gap_ms": 4800, "max_gap_at_ms": 3200,
+            "first_overlap_ms": 0, "max_peer_completions": 0}
     if got != want:
         raise SystemExit(f"selftest: drawstress_stats = {got!r}, want {want!r}")
     if drawstress_stats("nothing\n")["draw_writes"] != "none":
         raise SystemExit("selftest: drawstress_stats on an empty frame")
+    overlap = frame.replace("start=5000", "start=1010")
+    fair = drawstress_stats(overlap)
+    if fair["first_overlap_ms"] != 3990 or fair["max_peer_completions"] != 1:
+        raise SystemExit("selftest: overlapping draw writes")
+    starved = drawstress_stats(overlap + "R9DS-DRAW off write=2 start=5001 end=8999\n")
+    if starved["max_peer_completions"] != 2:
+        raise SystemExit("selftest: repeated DRAW overtaking")
     harvey = ("process 9 exited: \"\"\n"
               "win=/mnt/wsys/wsys/1 label=rc wctl=85 77 767 537 current visible\n"
               "win=/mnt/wsys/wsys/2 label=acme wctl=64 64 678 524 notcurrent visible\n")
@@ -492,7 +516,7 @@ def selftest():
         handle.flush()
         if wheel_records(handle.name) != 2:
             raise SystemExit(f"selftest: wheel_records = {wheel_records(handle.name)}, want 2")
-    print(f"selftest ok: {len(cases)} wctl cases, 2 drawstress cases, {len(NOWHEEL_EXPECT)} no-wheel traces, wheel-records")
+    print(f"selftest ok: {len(cases)} wctl cases, 4 drawstress cases, {len(NOWHEEL_EXPECT)} no-wheel traces, wheel-records")
 
 
 def serial_pump(sock_path, log_path, fifo_path):

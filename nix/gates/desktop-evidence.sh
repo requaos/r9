@@ -1330,6 +1330,10 @@ drawstress_case() {
 	v=$(ds_val max_write_ms)
 	ds_check draw_load "$([ "$n" -ge 1 ] && [ "$w" -ge 1 ] && [ "${v:-0}" -ge 250 ] 2>/dev/null && echo 1)" \
 		"off $n and win $w 256 KiB write(s); longest ${v:-?} ms; load window $(ds_val load_ms) ms"
+	v=$(ds_val first_overlap_ms)
+	n=$(ds_val max_peer_completions)
+	ds_check competing_writes "$([ "${v:-0}" -gt 0 ] && [ "${n:-2}" -le 1 ] && echo 1)" \
+		"first writes overlap ${v:-?} ms; at most ${n:-?} peer completions during one write (want <= 1)"
 	ds_check clients_exit "$(grep -q '^drawstress-exit off status=$' "$f" && grep -q '^drawstress-exit win status=$' "$f" \
 		&& grep -q '^drawstress: draw off done' "$f" && grep -q '^drawstress: draw win done' "$f" && echo 1)" \
 		"$(grep -a '^drawstress-exit \(off\|win\)' "$f" | tr '\n' ' ')"

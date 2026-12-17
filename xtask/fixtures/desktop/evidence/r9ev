@@ -354,9 +354,9 @@ fn ev_samkill {
 # until both clients are done (at most <cap> s). All output goes to #c/cons.
 fn ev_drawstress {
 	s=$1
-	cu rm -f $ev/ds-off.done $ev/ds-win.done
-	{drawstress draw -t $s -n off -c 4080c080; echo 'drawstress-exit off status='$status; echo >$ev/ds-off.done} >[2=1] &
-	{drawstress draw -t $s -n win -w -c c0804080; echo 'drawstress-exit win status='$status; echo >$ev/ds-win.done} >[2=1] &
+	cu rm -f $ev/ds-off.done $ev/ds-win.done $ev/off.ready $ev/win.ready
+	{drawstress draw -t $s -n off -c 4080c080 -s $ev/off.ready $ev/win.ready; echo 'drawstress-exit off status='$status; echo >$ev/ds-off.done} >[2=1] &
+	{drawstress draw -t $s -n win -w -c c0804080 -s $ev/win.ready $ev/off.ready; echo 'drawstress-exit win status='$status; echo >$ev/ds-win.done} >[2=1] &
 	drawstress fork -t $2 -u $ev/ds-off.done -u $ev/ds-win.done >[2=1]
 	echo 'drawstress-exit fork status='$status
 	wait

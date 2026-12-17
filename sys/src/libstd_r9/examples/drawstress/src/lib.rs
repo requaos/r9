@@ -15,7 +15,7 @@
 use r9_draw::geom::{Rectangle, ZP};
 use r9_draw::wire;
 
-pub const USAGE: &str = "usage: drawstress draw [-w] [-t secs] [-b bytes] [-c rrggbbaa] [-n name]\n       drawstress fork [-t secs] [-p prog] [-u file]...";
+pub const USAGE: &str = "usage: drawstress draw [-w] [-t secs] [-b bytes] [-c rrggbbaa] [-n name] [-s ready peer]\n       drawstress fork [-t secs] [-p prog] [-u file]...";
 
 /// devdraw's `MAX_IO_PIN`: the largest write it takes in one hold.
 pub const MAX_WRITE: usize = 256 * 1024;
@@ -27,6 +27,7 @@ pub struct DrawOpts {
     pub bytes: usize,
     pub color: u32,
     pub name: String,
+    pub sync: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +50,7 @@ pub fn parse_args(args: &[String]) -> Result<Mode, String> {
     let mut bytes = MAX_WRITE;
     let mut color = 0x4080_C080;
     let mut name = String::from("draw");
+    let mut sync = None;
     let mut prog = String::from("/bin/echo");
     let mut until = Vec::new();
     let mut it = rest.iter();
@@ -71,13 +73,21 @@ pub fn parse_args(args: &[String]) -> Result<Mode, String> {
                     .map_err(|_| format!("drawstress: bad -c\n{USAGE}"))?
             }
             ("draw", "-n") => name = value()?.clone(),
+            ("draw", "-s") => {
+                let ready = value()?.clone();
+                let peer = value()?.clone();
+                if ready == peer || sync.is_some() {
+                    return Err(USAGE.into());
+                }
+                sync = Some((ready, peer));
+            }
             ("fork", "-p") => prog = value()?.clone(),
             ("fork", "-u") => until.push(value()?.clone()),
             _ => return Err(USAGE.into()),
         }
     }
     match mode.as_str() {
-        "draw" => Ok(Mode::Draw(DrawOpts { secs, window, bytes, color, name })),
+        "draw" => Ok(Mode::Draw(DrawOpts { secs, window, bytes, color, name, sync })),
         "fork" => Ok(Mode::Fork(ForkOpts { secs, prog, until })),
         _ => Err(USAGE.into()),
     }
@@ -137,13 +147,16 @@ mod tests {
     #[test]
     fn draw_and_fork_options_parse() {
         assert_eq!(
-            parse_args(&args(&["draw", "-w", "-t", "30", "-c", "c0804080", "-n", "win"])),
+            parse_args(&args(&[
+                "draw", "-w", "-t", "30", "-c", "c0804080", "-n", "win", "-s", "a", "b"
+            ])),
             Ok(Mode::Draw(DrawOpts {
                 secs: 30,
                 window: true,
                 bytes: MAX_WRITE,
                 color: 0xC080_4080,
-                name: "win".into()
+                name: "win".into(),
+                sync: Some(("a".into(), "b".into())),
             }))
         );
         assert_eq!(
@@ -169,6 +182,8 @@ mod tests {
             &["fork", "-w"],
             &["draw", "-p", "x"],
             &["draw", "-u", "x"],
+            &["draw", "-s", "a"],
+            &["draw", "-s", "a", "a"],
             &["fork", "-u"],
             &["spin"],
             &[],

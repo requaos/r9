@@ -53,6 +53,16 @@ fn draw(o: &DrawOpts) -> Result<(), String> {
     let mask = display.alloc_image(one, GREY8, true, Color::WHITE).map_err(|e| err("alloc", e))?;
     display.flush().map_err(|e| err("flush", e))?;
     let batch = draw_batch(dst, src.id(), mask.id(), r, o.bytes);
+    if let Some((ready, peer)) = &o.sync {
+        std::fs::write(ready, b"ready\n").map_err(|e| err("ready", e))?;
+        let limit = Instant::now() + Duration::from_secs(60);
+        while !std::path::Path::new(peer).exists() {
+            if Instant::now() >= limit {
+                return Err(format!("draw {name}: timed out waiting for {peer}"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     println!(
         "drawstress: draw {name} start t={} dst={dst} rect={} {} {} {} packets={} bytes={}",
         epoch_ms(),
@@ -69,10 +79,10 @@ fn draw(o: &DrawOpts) -> Result<(), String> {
     while Instant::now() < deadline {
         let t0 = epoch_ms();
         display.write_opcodes(&batch).map_err(|e| err("write", e))?;
+        let t1 = epoch_ms();
         if o.window {
             display.flush().map_err(|e| err("flush", e))?;
         }
-        let t1 = epoch_ms();
         writes += 1;
         longest = longest.max(t1 - t0);
         println!("R9DS-DRAW {name} write={writes} start={t0} end={t1} ms={}", t1 - t0);
