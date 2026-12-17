@@ -30,6 +30,14 @@
 #                          window (/srv post, $plumbsrv, /mnt/plumb, an edit-port reader,
 #                          rules, `Local`) and sam in a new window (draw, B3 menu, typing,
 #                          w, plumb -d edit into samterm, q); plumb_check_* and sam_check_*.
+#                          `drawstress` (DRAW-SLEEPLOCK-PROPOSAL.md test plan; wants the
+#                          boot script's default -smp 4 on HVF) also skips them: two #i
+#                          clients loop 256 KiB full-screen `d` writes while a fork job
+#                          prints through /bin/echo; drawstress_check_* in meta.txt.
+#   R9_EVIDENCE_DRAWSTRESS_SECS  load seconds (default 60); _SLACK seconds past that for
+#                          the last writes (default 300); _MIN_RATE forks/s in the load
+#                          window (default 2); _MIN_PRINTS fork prints in it (default 10);
+#                          _MAX_GAP_MS longest fork gap (default max(1000, longest write / 2)).
 #   R9_EVIDENCE_ACME_CELL / R9_EVIDENCE_ACME_BORDER  acme's face cell (default 12x16, the
 #                          builtin face) and rio's border (default 4), for click positions.
 #   R9_EVIDENCE_DISPLAY    the boot script's R9_DISPLAY (default cocoa,gl=off on
@@ -81,8 +89,8 @@ RESOLUTIONS="${R9_EVIDENCE_RESOLUTIONS:-1024x768 1920x1080}"
 EVIDENCE_CASE="${R9_EVIDENCE_CASE:-default}"
 case "$EVIDENCE_CASE" in
 	default) ;;
-	acme | samplumb) RESOLUTIONS="${R9_EVIDENCE_RESOLUTIONS:-1024x768}" ;;
-	*) err "R9_EVIDENCE_CASE: want default|acme|samplumb" ;;
+	acme | samplumb | drawstress) RESOLUTIONS="${R9_EVIDENCE_RESOLUTIONS:-1024x768}" ;;
+	*) err "R9_EVIDENCE_CASE: want default|acme|samplumb|drawstress" ;;
 esac
 LOGIN_USER="${R9_EVIDENCE_USER:-glenda}"
 LOGIN_PASSPHRASE="${R9_EVIDENCE_PASSPHRASE:-glenda}"
@@ -594,6 +602,7 @@ boot() {
 	record_pids before
 	if [ "$EVIDENCE_CASE" = acme ]; then acme_case; return; fi
 	if [ "$EVIDENCE_CASE" = samplumb ]; then samplumb_case; return; fi
+	if [ "$EVIDENCE_CASE" = drawstress ]; then drawstress_case; return; fi
 
 	# build: a new generation is staged; current and pixels stay.
 	ev useconfig example
@@ -1160,6 +1169,106 @@ samplumb_case() {
 	meta outcome recorded
 }
 
+# --- the DRAW sleeping-lock stress (R9_EVIDENCE_CASE=drawstress) ----------
+#
+# `r9ev drawstress` runs in rio's startup rc window: client `off` draws on a
+# screen-sized off-screen image, client `win` on that window (with a `v` per
+# write), and `drawstress fork` runs /bin/echo until the time is up. Every line
+# carries guest epoch ms; the load window is the first write's start to the last
+# one's end. Before the QLock, a write froze the other CPUs for its whole hold.
+
+ds_check() { meta "drawstress_check_$1" "$([ "$2" = 1 ] && echo PASS || echo FAIL): $3"; }
+ds_val() { sed -n "s/^$1=//p" "$RUN/drawstress-stats.txt" | head -1; }
+
+drawstress_case() {
+	local secs=${R9_EVIDENCE_DRAWSTRESS_SECS:-60} slack=${R9_EVIDENCE_DRAWSTRESS_SLACK:-300}
+	local rate=${R9_EVIDENCE_DRAWSTRESS_MIN_RATE:-2} prints=${R9_EVIDENCE_DRAWSTRESS_MIN_PRINTS:-10}
+	local tag f s v n w lim shape
+	meta evidence_case "drawstress (DRAW sleeping-lock stress; r9-rebuild and rio-side cases skipped)"
+	shape=$(sed -n 's/^== shape: *//p' "$RUN/boot.log" | head -1)
+	ds_check smp4_hvf "$(echo "$shape" | grep -q 'accel=hvf' && echo "$shape" | grep -q 'smp=4$' && echo 1)" "shape: ${shape:-unknown}"
+	shot drawstress-before
+
+	# ev, with a shot mid-load and a timeout past the clients' last writes.
+	SEQ=$((SEQ + 1))
+	tag=$(printf 'e%03d' "$SEQ")
+	send_line "r9ev $tag drawstress $secs" || true
+	if ! wait_serial "R9EV-BEGIN $tag " 20; then
+		echo "$tag drawstress $secs status=NO-BEGIN-RETRIED" >>"$RUN/commands.txt"
+		SEQ=$((SEQ + 1))
+		tag=$(printf 'e%03d' "$SEQ")
+		send_line "r9ev $tag drawstress $secs" || true
+	fi
+	f="$RUN/guest/$tag-drawstress.txt"
+	meta drawstress_started_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+	sleep $((secs / 2))
+	shot drawstress-mid
+	if wait_serial "R9EV-END $tag " $((secs + slack)); then
+		s=$(extract "$tag" "$f")
+	else
+		extract "$tag" "$f" >/dev/null
+		s=TIMEOUT
+	fi
+	echo "$tag drawstress $secs status=$s" >>"$RUN/commands.txt"
+	meta drawstress_finished_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+	shot drawstress-after
+	cp "$f" "$RUN/drawstress.txt"
+	python3 -I "$HELPER" drawstress "$f" >"$RUN/drawstress-stats.txt" 2>/dev/null || echo 'parse=error' >>"$RUN/drawstress-stats.txt"
+	while IFS= read -r v; do meta "drawstress_${v%%=*}" "${v#*=}"; done <"$RUN/drawstress-stats.txt"
+	grep -a '^drawstress: ' "$f" >"$RUN/drawstress-summary.txt" || true
+	meta drawstress_summary "$(tr '\n' ';' <"$RUN/drawstress-summary.txt")"
+
+	ds_check frame "$([ "$s" = ok ] && grep -q '^drawstress=finished' "$f" && echo 1)" "r9ev drawstress status=$s"
+	n=$(grep -a -c 'R9DS-DRAW off ' "$f" || true)
+	w=$(grep -a -c 'R9DS-DRAW win ' "$f" || true)
+	v=$(ds_val max_write_ms)
+	ds_check draw_load "$([ "$n" -ge 1 ] && [ "$w" -ge 1 ] && [ "${v:-0}" -ge 250 ] 2>/dev/null && echo 1)" \
+		"off $n and win $w 256 KiB write(s); longest ${v:-?} ms; load window $(ds_val load_ms) ms"
+	ds_check clients_exit "$(grep -q '^drawstress-exit off status=$' "$f" && grep -q '^drawstress-exit win status=$' "$f" \
+		&& grep -q '^drawstress: draw off done' "$f" && grep -q '^drawstress: draw win done' "$f" && echo 1)" \
+		"$(grep -a '^drawstress-exit \(off\|win\)' "$f" | tr '\n' ' ')"
+	ds_check fork_exit "$(grep -q '^drawstress-exit fork status=$' "$f" && grep -q '^drawstress: fork done .* failed=0 ' "$f" && echo 1)" \
+		"$(grep -a '^drawstress: fork done' "$f" || echo 'no fork summary')"
+	n=$(ds_val forks_in_load)
+	ds_check prints_during_load "$([ "${n:-0}" -ge "$prints" ] 2>/dev/null && echo 1)" \
+		"${n:-0} R9DS-FORK line(s) in serial.log inside the load window (want >= $prints)"
+	v=$(ds_val per_sec_in_load)
+	ds_check fork_rate "$(awk -v r="${v:-0}" -v m="$rate" 'BEGIN { exit !(r >= m) }' && echo 1)" \
+		"${v:-0} forks/s in the load window (want >= $rate); $(ds_val forks_total) in all"
+	v=$(ds_val max_write_ms)
+	lim=${R9_EVIDENCE_DRAWSTRESS_MAX_GAP_MS:-$((${v:-0} / 2))}
+	v=$(ds_val max_gap_ms)
+	[ "${lim:-0}" -ge 1000 ] 2>/dev/null || lim=1000
+	ds_check fork_gap "$([ "${v:-999999}" -le "$lim" ] 2>/dev/null && echo 1)" \
+		"longest fork gap ${v:-?} ms in the load window (want <= $lim; a frozen CPU set shows about one write)"
+	n=$(tr -d '\r' <"$f" | grep -a -c -E 'WATCHDOG|wedgedbg|panicked at|stuck for|deadlock' || true)
+	v=$(tr -d '\r' <"$SERIAL_LOG" | grep -a -c -E 'WATCHDOG|wedgedbg|panicked at|stuck for|deadlock' || true)
+	ds_check no_wedge "$([ "$n" = 0 ] && echo 1)" "$n watchdog/wedge/panic line(s) during the stress; $v in the whole serial.log"
+	meta drawstress_screen_before_vs_mid "$(region_same_in drawstress-before drawstress-mid 0 0 "$XRES" "$YRES") px"
+	meta drawstress_shell_before_vs_after "$(region_same_in drawstress-before drawstress-after "$SX0" "$SY0" "$SX1" "$SY1") px (win client painted it)"
+
+	# Afterwards rio still takes the typed command and rc still answers it.
+	record_pids after-drawstress
+	shot drawstress-rc-answered
+	v=$(region_same_in drawstress-after drawstress-rc-answered "$SX0" "$SY0" "$SX1" "$SY1")
+	ds_check desktop_responsive "$([ "$LAST_STATUS" = ok ] && [ "${v:-0}" -gt 0 ] 2>/dev/null && echo 1)" \
+		"r9ev ps status=$LAST_STATUS; $v px of the shell window changed"
+	n=$(awk '$1 == "drawstress"' "$RUN/procs-after-drawstress.txt" 2>/dev/null | wc -l | tr -d ' ')
+	ds_check no_leftover "$([ "$n" = 0 ] && echo 1)" "$n drawstress process(es) after; delta $(procs_delta before after-drawstress)"
+	meta drawstress_checks "$(grep -c '^drawstress_check_.*=PASS' "$RUN/meta.txt") PASS, $(grep -c '^drawstress_check_.*=FAIL' "$RUN/meta.txt") FAIL"
+
+	meta commands_needing_retype "$(grep -c 'NO-BEGIN-RETRIED' "$RUN/commands.txt" || true) of $SEQ"
+	meta finished_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+	n=$(grep -c 'status=\(TIMEOUT\|NOT-STARTED\)' "$RUN/commands.txt" || true)
+	log "boot ${XRES}x$YRES: drawstress case done; shutting down"
+	stop_boot
+	if [ "$n" -gt 0 ]; then
+		meta outcome "incomplete($n guest commands timed out; see commands.txt)"
+		return 1
+	fi
+	meta outcome recorded
+}
+
 log "evidence: $OUT"
 first=1
 failed=0
@@ -1177,6 +1286,7 @@ done
 	echo "extended_input (B1 /dev/draw/mousex) and named_damage (B2 #i/<id>/damage) are recorded as observed."
 	[ "$EVIDENCE_CASE" != acme ] || echo "case=acme (H22): acme_check_* lines in <res>/meta.txt; guest records in acme-*.txt."
 	[ "$EVIDENCE_CASE" != samplumb ] || echo "case=samplumb: plumb_check_* and sam_check_* lines in <res>/meta.txt; guest records in plumb-*.txt and sam-*.txt."
+	[ "$EVIDENCE_CASE" != drawstress ] || echo "case=drawstress: drawstress_check_* lines in <res>/meta.txt; the guest frame in drawstress.txt, its numbers in drawstress-stats.txt."
 } >"$OUT/README.txt"
 if [ "$NO_MOUSEX" = 1 ]; then
 	echo "H21 no-extended-input run: see mouse-traces-legacy.txt, traces-vs-extended.txt, nomousex.txt, modifier-warnings.txt." >>"$OUT/README.txt"

@@ -23,6 +23,7 @@
   qmp.py diff-in A.png B.png X0 Y0 X1 Y1  count differing pixels inside it
   qmp.py colors A.png X0 Y0 X1 Y1       distinct colours inside a rectangle and the top four
   qmp.py wctl WINS.txt X0 Y0            `X1 Y1` of the `r9ev wins` window whose wctl starts at X0 Y0
+  qmp.py drawstress FRAME.txt           load window, forks inside it and their longest gap
   qmp.py selftest -                     check the transcript parsers on fixed inputs
 """
 
@@ -370,7 +371,52 @@ def wctl_max(text, x0, y0):
     return ""
 
 
+DS_DRAW_RE = re.compile(r"R9DS-DRAW (\S+) write=(\d+) start=(\d+) end=(\d+)")
+DS_FORK_RE = re.compile(r"R9DS-FORK n=(\d+) t=(\d+)")
+
+
+def drawstress_stats(text):
+    """key=value lines from a drawstress frame: the load window (first `d` write's
+    start to the last one's end), the forks printed inside it, and their longest gap."""
+    writes = {}
+    longest = 0
+    spans = []
+    for m in DS_DRAW_RE.finditer(text):
+        writes[m[1]] = writes.get(m[1], 0) + 1
+        start, end = int(m[3]), int(m[4])
+        spans.append((start, end))
+        longest = max(longest, end - start)
+    forks = sorted({int(m[1]): int(m[2]) for m in DS_FORK_RE.finditer(text)}.values())
+    out = {"draw_writes": " ".join(f"{k}:{v}" for k, v in sorted(writes.items())) or "none",
+           "max_write_ms": longest, "forks_total": len(forks)}
+    if not spans:
+        out.update(load_ms=0, forks_in_load=0, per_sec_in_load="0.0", max_gap_ms=0)
+        return out
+    w0, w1 = min(s for s, _ in spans), max(e for _, e in spans)
+    inside = [t for t in forks if w0 <= t <= w1]
+    marks = [w0] + inside + [w1]
+    load = max(w1 - w0, 1)
+    out.update(load_ms=w1 - w0, forks_in_load=len(inside),
+               per_sec_in_load=f"{len(inside) * 1000 / load:.1f}",
+               max_gap_ms=max(b - a for a, b in zip(marks, marks[1:])))
+    return out
+
+
 def selftest():
+    frame = ("R9EV-BEGIN e009 drawstress 60\n"
+             "R9DS-FORK n=1 t=1000\n"
+             "R9DS-DRAW off write=1 start=1000 end=5000 ms=4000\n"
+             "R9DS-FORK n=2 t=1500\nR9DS-FORK n=3 t=2000\n"
+             "cpu1: some kernel R9DS-FORK n=4 t=4200 print\n"
+             "R9DS-DRAW win write=1 start=5000 end=9000 ms=4000\n"
+             "R9DS-FORK n=4 t=4200\nR9DS-FORK n=5 t=9500\n")
+    got = drawstress_stats(frame)
+    want = {"draw_writes": "off:1 win:1", "max_write_ms": 4000, "forks_total": 5, "load_ms": 8000,
+            "forks_in_load": 4, "per_sec_in_load": "0.5", "max_gap_ms": 4800}
+    if got != want:
+        raise SystemExit(f"selftest: drawstress_stats = {got!r}, want {want!r}")
+    if drawstress_stats("nothing\n")["draw_writes"] != "none":
+        raise SystemExit("selftest: drawstress_stats on an empty frame")
     harvey = ("process 9 exited: \"\"\n"
               "win=/mnt/wsys/wsys/1 label=rc wctl=85 77 767 537 current visible\n"
               "win=/mnt/wsys/wsys/2 label=acme wctl=64 64 678 524 notcurrent visible\n")
@@ -391,7 +437,7 @@ def selftest():
         got = wctl_max(text, x0, y0)
         if got != want:
             raise SystemExit(f"selftest: wctl_max({x0},{y0}) = {got!r}, want {want!r} in {text!r}")
-    print(f"selftest ok: {len(cases)} wctl cases")
+    print(f"selftest ok: {len(cases)} wctl cases, 2 drawstress cases")
 
 
 def serial_pump(sock_path, log_path, fifo_path):
@@ -471,6 +517,11 @@ def main(argv):
         return
     if command == "selftest":
         selftest()
+        return
+    if command == "drawstress":
+        with open(target, errors="replace") as handle:
+            for key, value in drawstress_stats(handle.read()).items():
+                print(f"{key}={value}")
         return
     if command == "colors":
         print(png_colors(target, tuple(int(v) for v in argv[3:7])))

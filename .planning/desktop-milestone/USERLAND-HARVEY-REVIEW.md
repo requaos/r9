@@ -108,6 +108,7 @@ Programs: 230 unique; 158 with a Harvey counterpart (TODO), 72 r9-only (N/A). St
 | devtools | yacc | hyacc | sys/src/cmd/yacc.c | TODO |
 | discover | discover |  | — (r9-only) | N/A |
 | domctl | domctl |  | — (r9-only) | N/A |
+| drawstress | drawstress |  | — (r9-only) | N/A |
 | echo | echo | hecho | sys/src/cmd/echo.c | TODO |
 | echo | tcp9901 |  | — (r9-only) | N/A |
 | elftest | elftest |  | — (r9-only) | N/A |

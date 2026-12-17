@@ -329,6 +329,18 @@ fn ev_samkill {
 	}
 }
 
+# The drawstress case: drawstress <secs> runs two #i clients, one on a screen-sized
+# off-screen image and one on this window, while a fork job prints from /bin/echo.
+fn ev_drawstress {
+	s=$1
+	{drawstress draw -t $s -n off -c 4080c080; echo 'drawstress-exit off status='$status} >[2=1] &
+	{drawstress draw -t $s -n win -w -c c0804080; echo 'drawstress-exit win status='$status} >[2=1] &
+	drawstress fork -t $s >[2=1]
+	echo 'drawstress-exit fork status='$status
+	wait
+	echo 'drawstress=finished'
+}
+
 if(~ $#* 0 1){
 	echo 'usage: r9ev <tag> <command> [args]' >[1=2]
 	exit usage
@@ -336,7 +348,7 @@ if(~ $#* 0 1){
 tag=$1
 cmd=$2
 shift 2
-if(! ~ $cmd provision probe ps gens stage point putasset useconfig rebuild mvcheck offset cat reader dumpreader snarf clock nomousex wins acmeexec acmestdio plumbinfo plumbrules plumbedit plumblocal samprep samfile samplumb samplumbed samkill){
+if(! ~ $cmd provision probe ps gens stage point putasset useconfig rebuild mvcheck offset cat reader dumpreader snarf clock nomousex wins acmeexec acmestdio plumbinfo plumbrules plumbedit plumblocal samprep samfile samplumb samplumbed samkill drawstress){
 	echo r9ev: unknown command $cmd >[1=2]
 	exit usage
 }
