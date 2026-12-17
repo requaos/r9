@@ -1091,6 +1091,9 @@ type LiveBackend = alloc::boxed::Box<dyn VirtioPortBackend>;
 
 static LIVE_PORTS: Lock<Option<VirtioPortDevice<LiveBackend>>> =
     Lock::new("devvirtioport", None);
+/// Port bumps from under the fd-group lock: LIVE_PORTS is held across the
+/// transport's queue work, so they are queued, not taken under it.
+static DEFERRED_REFS: crate::fdgrp::RefQueue = crate::fdgrp::RefQueue::new("vportrefs");
 
 /// Publish the arch's bound console backend as the live `#P` device.  Boot
 /// context, once; a second publication is a boot bug.
@@ -1117,6 +1120,7 @@ fn live_device<R>(f: impl FnOnce(&mut VirtioPortDevice<LiveBackend>) -> Result<R
     let Some(device) = guard.as_mut() else {
         return Err("devvirtioport: no VirtIO console bound (#P)");
     };
+    DEFERRED_REFS.apply(|path| device.ref_open(path));
     f(device)
 }
 
@@ -1153,12 +1157,10 @@ pub fn close(c: &Chan) {
     });
 }
 
-/// Retain one open reference on `Chan::dup`.
+/// Retain one open reference on `Chan::dup` or an fd op's hold (queued:
+/// both run under the fd-group spin lock).
 pub fn ref_open(path: u64) {
-    let _ = live_device(|device| {
-        device.ref_open(path);
-        Ok(())
-    });
+    DEFERRED_REFS.push(path);
 }
 
 /// Stat a node.

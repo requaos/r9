@@ -432,9 +432,10 @@ impl Chan {
     /// The device open reference an fd op holds while it runs (Harvey's
     /// fdtochan incref), so a sibling's close cannot run the device close
     /// under it.  Covers the devip, devether and devssl conversation files,
-    /// pipe ends, devdraw clients, devgpu contexts and devvm VMs.  Runs
-    /// under the fd-group spin lock, so each arm is short and never sleeps
-    /// (devdraw, devgpu and devvm queue their bump).
+    /// pipe ends, devdraw clients, devgpu contexts, devvm VMs and
+    /// devvirtioport ports: every open count `Chan::dup` moves.  Runs under
+    /// the fd-group spin lock, so each arm is short and never sleeps (the
+    /// draw, gpu, vm and port bumps are queued).
     pub(crate) fn hold_op_open(&self) {
         if !self.copen {
             return;
@@ -451,6 +452,7 @@ impl Chan {
             DEV_DRAW => crate::devdraw::ref_open(self.qid.path),
             DEV_GPU => crate::devgpu::ref_open(self.qid.path),
             DEV_VM => crate::devvm::ref_open(self.qid.path),
+            DEV_VIRTIO_PORT => crate::devvirtioport::ref_open(self.qid.path),
             _ => {}
         }
     }
@@ -470,6 +472,7 @@ impl Chan {
             DEV_DRAW => crate::devdraw::close(&self),
             DEV_GPU => crate::devgpu::close(&self),
             DEV_VM => crate::devvm::close(&self),
+            DEV_VIRTIO_PORT => crate::devvirtioport::close(&self),
             _ => {}
         }
     }

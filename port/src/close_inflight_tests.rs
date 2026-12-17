@@ -126,3 +126,45 @@ fn vm_close_under_an_inflight_op_keeps_the_vm() {
         "the op's release is the last close"
     );
 }
+
+fn publish_mock_ports() {
+    use crate::devvirtioport::{self as vport, ConsoleControlHdr, MockVirtioPortBackend};
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let mut mock = MockVirtioPortBackend::new();
+        mock.push_control_event(1, vport::VIRTIO_CONSOLE_DEVICE_ADD, 0);
+        mock.push_control(
+            ConsoleControlHdr { id: 1, event: vport::VIRTIO_CONSOLE_PORT_NAME, value: 0 },
+            b"inflight",
+        );
+        vport::publish_live(alloc::boxed::Box::new(mock), 2).expect("publish the mock ports");
+        vport::poll().expect("the handshake");
+    });
+}
+
+fn vport_ctl() -> String {
+    let root = crate::devvirtioport::attach().expect("#P attach");
+    let ctl = crate::devvirtioport::walk(&root, b"ctl").expect("walk ctl");
+    let mut ctl = crate::devvirtioport::open(&ctl, crate::dat::OREAD).expect("open ctl");
+    let mut buf = [0u8; 256];
+    let n = crate::devvirtioport::read(&mut ctl, &mut buf, 0).expect("read ctl") as usize;
+    String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+/// A sibling's close of a port's only fd under an in-flight op leaves the
+/// guest open (no PORT_OPEN(0) to the host); the op's release closes it.
+#[test]
+fn vport_close_under_an_inflight_op_keeps_the_guest_open() {
+    publish_mock_ports();
+    let root = crate::devvirtioport::attach().expect("#P attach");
+    let port = crate::devvirtioport::walk(&root, b"inflight").expect("walk the port");
+    let opened = crate::devvirtioport::open(&port, ORDWR).expect("open the port");
+    let mut g: FdGroup = FdGroup::new();
+    let fd = g.alloc_lowest(opened).expect("the port fd");
+    let op = g.op_ref(fd).expect("the op ref");
+    let closed = g.take(fd).expect("the sibling's close");
+    namec::close_chan(&closed);
+    assert!(vport_ctl().contains("guest_open=1"), "the port stays open under the op");
+    g.op_done(fd, op);
+    assert!(vport_ctl().contains("guest_open=0"), "the op's release is the last close");
+}
