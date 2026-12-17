@@ -1,0 +1,19 @@
+[package]
+name = "drawstress"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Evidence load: #i clients looping large full-screen `d` writes, and a fork-and-print job"
+
+# Standalone workspace, never a kernel workspace member; the r9 ELF builds via
+# `cargo xtask std --arch <arch> --program drawstress`.
+[workspace]
+
+[dependencies]
+r9-draw = { path = "../../../lib/r9-draw" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"

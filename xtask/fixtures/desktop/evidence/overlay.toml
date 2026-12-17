@@ -35,6 +35,13 @@ source = "rust"
 from = "target/std/aarch64/mousetrace.elf"
 mode = "0755"
 
+# The drawstress case's load: #i clients looping 256 KiB full-screen `d` writes, a fork job.
+[[file]]
+path = "/arm64/bin/drawstress"
+source = "rust"
+from = "target/std/aarch64/drawstress.elf"
+mode = "0755"
+
 [[file]]
 path = "/rc/bin/r9ev"
 source = "workspace"
