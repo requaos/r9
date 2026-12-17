@@ -65,3 +65,41 @@ fn bench_mount_table() {
         );
     }
 }
+
+#[test]
+#[ignore]
+fn bench_mount_table_at_scale() {
+    for n in [1_000u64, 10_000, 100_000] {
+        let mut pg = Pgrp::new();
+        let mut worst = 0u128;
+        let t = Instant::now();
+        for i in 0..n {
+            let one = Instant::now();
+            pg.bind(dir(DEV_ENV, i, b""), &point(i), pgrp::MREPL).unwrap();
+            worst = worst.max(one.elapsed().as_nanos());
+        }
+        let build = t.elapsed().as_nanos() as f64 / n as f64;
+        let probes: Vec<Chan> = (0..n).map(point).collect();
+        let misses: Vec<Chan> = (0..n).map(|i| dir(DEV_ROOT, 9_000_000 + i, b"/x")).collect();
+        let rounds = (2_000_000 / n).max(3);
+        let t = Instant::now();
+        for _ in 0..rounds {
+            for p in &probes {
+                black_box(pg.chain_at(black_box(p)));
+            }
+        }
+        let hit = t.elapsed().as_nanos() as f64 / (rounds * n) as f64;
+        let t = Instant::now();
+        for _ in 0..rounds {
+            for p in &misses {
+                black_box(pg.chain_at(black_box(p)));
+            }
+        }
+        let miss = t.elapsed().as_nanos() as f64 / (rounds * n) as f64;
+        println!(
+            "n={n:6} buckets={:6} bind/op={build:6.0}ns worst bind={:8.1}us hit={hit:6.1}ns miss={miss:6.1}ns",
+            pg.mount_buckets(),
+            worst as f64 / 1000.0
+        );
+    }
+}

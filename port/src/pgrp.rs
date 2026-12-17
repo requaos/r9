@@ -18,8 +18,9 @@
 //! session — the donor's mntalloc.id++).
 //!
 //! The table is Harvey's shape on ds/: the points (Mheads) live in a
-//! `ChunkedSlab` and MNTHASH buckets of slab indices (`ClientSet`s, inline
-//! up to four) find them by identity.  Slots are reused, mountids never are;
+//! `ChunkedSlab` and hash buckets of slab indices (`ClientSet`s, inline up
+//! to four; Harvey's 32 MNTHASH to start, resized by load) find them by
+//! identity.  Slots are reused, mountids never are;
 //! ordered walks go by each point's creation mountid, the old Vec order.
 //!
 //! The group is shared state: Proc holds it as `Arc<Lock<Pgrp>>` (the arch
@@ -68,8 +69,10 @@ fn union_factory() -> Option<UnionFactory> {
 /// cmount's QTDIR-xor check needs.
 const QTDIR: u8 = 0x80;
 
-/// Head buckets (Harvey MNTLOG 5).
+/// The fewest head buckets (Harvey MNTLOG 5).  The table doubles past
+/// GROW_LOAD points per bucket and halves below one, never under MNTHASH.
 const MNTHASH: usize = 32;
+const GROW_LOAD: usize = 4;
 const POINT_CHUNK: usize = 8;
 
 /// A mount point (the donor's Mhead): the mount-point chan (identity
@@ -91,7 +94,8 @@ struct MountPoint {
 /// copied independently by rfork.
 pub struct Pgrp {
     points: ChunkedSlab<MountPoint, POINT_CHUNK>,
-    /// MNTHASH buckets of `points` indices; empty until the first bind.
+    /// Buckets of `points` indices, a power of two from MNTHASH up; empty
+    /// until the first bind.
     heads: Vec<ClientSet>,
     /// The `points` whose chain has two or more members (a union).
     unions: RoaringBitmap,
@@ -157,11 +161,21 @@ fn same_point(a: &Chan, b: &Chan) -> bool {
     a.dev == b.dev && a.devno == b.devno && a.qid.path == b.qid.path
 }
 
-/// The head bucket of a point identity (`same_point`'s fields).
+/// The hash of a point identity (`same_point`'s fields); a table of `n`
+/// buckets (a power of two) uses its low bits.
 fn mhash(c: &Chan) -> usize {
     let path = c.qid.path as u32 ^ (c.qid.path >> 32) as u32;
-    let h = mix32(path ^ c.devno.rotate_left(16) ^ (c.dev as u32).wrapping_mul(0x9E37_79B9));
-    h as usize & (MNTHASH - 1)
+    mix32(path ^ c.devno.rotate_left(16) ^ (c.dev as u32).wrapping_mul(0x9E37_79B9)) as usize
+}
+
+/// A head table of `n` buckets holding `points`' indices.
+fn heads_for(points: &ChunkedSlab<MountPoint, POINT_CHUNK>, n: usize) -> Vec<ClientSet> {
+    let mut heads = Vec::with_capacity(n);
+    heads.resize_with(n, ClientSet::new);
+    for (i, mp) in points.iter() {
+        heads[mhash(&mp.from) & (n - 1)].insert(i as u32);
+    }
+    heads
 }
 
 /// Whether a chain entry is the one a name stands for — the donor's
@@ -222,8 +236,8 @@ impl Pgrp {
 
     /// The slab index of the point `c` stands on (findmount over MOUNTH).
     fn find(&self, c: &Chan) -> Option<usize> {
-        self.heads
-            .get(mhash(c))?
+        let mask = self.heads.len().checked_sub(1)?;
+        self.heads[mhash(c) & mask]
             .iter()
             .map(|i| i as usize)
             .find(|&i| self.points.get(i).is_some_and(|mp| same_point(&mp.from, c)))
@@ -236,22 +250,36 @@ impl Pgrp {
     fn insert_point(&mut self, mp: MountPoint) -> usize {
         let i = self.points.lowest_free();
         self.points.grow_to_cover(i);
-        let bucket = mhash(&mp.from);
+        let hash = mhash(&mp.from);
         let placed = self.points.replace(i, mp);
         debug_assert!(matches!(placed, Ok(None)), "mount table: a grown slot is free");
         if self.heads.is_empty() {
             self.heads.resize_with(MNTHASH, ClientSet::new);
         }
-        self.heads[bucket].insert(i as u32);
+        if self.points.len() > GROW_LOAD * self.heads.len() {
+            self.heads = heads_for(&self.points, 2 * self.heads.len());
+        } else {
+            let mask = self.heads.len() - 1;
+            self.heads[hash & mask].insert(i as u32);
+        }
         i
     }
 
     fn remove_point(&mut self, i: usize) -> Option<MountPoint> {
         let mp = self.points.take(i)?;
-        let unlinked = self.heads.get_mut(mhash(&mp.from)).is_some_and(|b| b.remove(i as u32));
+        let mask = self.heads.len().wrapping_sub(1);
+        let unlinked = self.heads.get_mut(mhash(&mp.from) & mask).is_some_and(|b| b.remove(i as u32));
         debug_assert!(unlinked, "mount table: a point is in its head bucket");
         self.unions.remove(i as u32);
+        if self.heads.len() > MNTHASH && self.points.len() < self.heads.len() {
+            self.heads = heads_for(&self.points, self.heads.len() / 2);
+        }
         Some(mp)
+    }
+
+    /// The head table's bucket count (0 before the first bind).
+    pub fn mount_buckets(&self) -> usize {
+        self.heads.len()
     }
 
     /// Keep `unions` = the points whose chain has two or more members.

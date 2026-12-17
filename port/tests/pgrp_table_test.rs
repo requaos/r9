@@ -567,3 +567,77 @@ fn the_mount_snapshot_round_trips_through_the_migration_wire() {
     let pairs: Vec<(Vec<u8>, Vec<u8>)> = decoded.into_iter().map(|m| (m.spec, m.mount_point)).collect();
     assert_eq!(pairs, or.mount_snapshot());
 }
+
+/// The head table starts at Harvey's 32 buckets, doubles once a bucket
+/// averages more than four points, halves below one, and never drops
+/// under 32; lookups stay exact across every resize.
+#[test]
+fn head_buckets_grow_and_shrink_with_hysteresis() {
+    let mut pg = Pgrp::new();
+    assert_eq!(pg.mount_buckets(), 0);
+    pg.bind(source(0), &point(0), MREPL).unwrap();
+    assert_eq!(pg.mount_buckets(), 32);
+    for k in 1..128 {
+        pg.bind(source(k), &point(k), MREPL).unwrap();
+    }
+    assert_eq!(pg.mount_buckets(), 32, "128 points is load 4");
+    pg.bind(source(128), &point(128), MREPL).unwrap();
+    assert_eq!(pg.mount_buckets(), 64);
+    for k in 129..1000 {
+        pg.bind(source(k), &point(k), MREPL).unwrap();
+    }
+    assert_eq!(pg.mount_buckets(), 256);
+    let copy = pg.deep_copy();
+    assert_eq!(copy.mount_buckets(), 256, "a copy keeps its parent's size");
+    for k in 0..1000 {
+        assert!(copy.chain_at(&point(k)).is_some());
+    }
+    for k in 0..744 {
+        pg.unmount(&point(k), None, None).unwrap();
+    }
+    assert_eq!(pg.mount_buckets(), 256, "256 points at 256 buckets: load 1 stays");
+    pg.unmount(&point(744), None, None).unwrap();
+    assert_eq!(pg.mount_buckets(), 128, "below one point per bucket halves");
+    for k in 745..1000 {
+        assert_eq!(ids(pg.chain_at(&point(k))).map(|c| c[0].2), Some(1_000_000 + k));
+    }
+    for k in 745..1000 {
+        pg.unmount(&point(k), None, None).unwrap();
+    }
+    assert_eq!(pg.mount_buckets(), 32, "never below Harvey's 32");
+    assert!((0..1000).all(|k| pg.chain_at(&point(k)).is_none()));
+}
+
+fn scale(n: u64, union_every: u64) {
+    let mut pg = Pgrp::new();
+    for k in 0..n {
+        let flag = if k % union_every == 0 { MBEFORE } else { MREPL };
+        pg.bind(source(k), &point(k), flag).unwrap();
+    }
+    assert!(pg.mount_buckets() >= n as usize / 4 && pg.mount_buckets() < n as usize / 2);
+    for k in 0..n {
+        let chain = pg.chain_at(&point(k)).expect("every point resolves");
+        assert_eq!(chain[0].to.qid.path, 1_000_000 + k);
+        assert_eq!(chain.len(), if k % union_every == 0 { 2 } else { 1 });
+    }
+    for k in 0..n {
+        assert!(pg.chain_at(&dir(DEV_ROOT, 50_000_000 + k, b"/m")).is_none());
+    }
+    let snap = pg.mount_snapshot();
+    assert_eq!(snap.len() as u64, n + n.div_ceil(union_every));
+    assert_eq!(snap[0].1, b"/p0");
+    assert_eq!(snap.last().unwrap().1, format!("/p{}", n - 1).into_bytes(), "creation order");
+    let copy = pg.deep_copy();
+    assert_eq!(copy.mount_snapshot(), snap);
+    assert_eq!(pg.take_mount_chans().len() as u64, 2 * n + n.div_ceil(union_every));
+}
+
+#[test]
+fn ten_thousand_points_resolve() {
+    scale(10_000, 100);
+}
+
+#[test]
+fn a_hundred_thousand_points_resolve() {
+    scale(100_000, 1_000);
+}
