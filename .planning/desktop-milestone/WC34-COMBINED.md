@@ -1,6 +1,6 @@
 # WC-3 + WC-4 — combined kernel review
 
-**Owner decision needed before integration.** [Cumulative patch](WC34-COMBINED-kernel.diff) against `b26ce00971d0d86725e0abf614be579c3379d136`, SHA-256 `c6423953064f03c461ce1a1d49ffe72ed203dfec2deb68d4ed29227a5a162de4`. Apply this patch **once**, not the two original patches as well. The review branch carries no applied source changes.
+**Owner approved 2026-12-17; integrated at `cf2cdf82`.** [Cumulative patch](WC34-COMBINED-kernel.diff) against `b26ce00971d0d86725e0abf614be579c3379d136`, SHA-256 `c6423953064f03c461ce1a1d49ffe72ed203dfec2deb68d4ed29227a5a162de4`. This supersedes the two separate patches.
 
 Inputs: `proposal/wc3-ingress` `62b7937a` and `proposal/wc4-batching` `719e5f3e`. Three overlapping hunks in `port/src/aead_loop.rs` required integration. Host source was assembled under ignored `target/wc34-review`; the generated patch was applied to an independent base index and all 13 blobs checked against the tested files.
 
@@ -10,7 +10,7 @@ Inputs: `proposal/wc3-ingress` `62b7937a` and `proposal/wc4-batching` `719e5f3e`
 - One-page request + vectored transport + private frame support: receive encrypted count, exact data and trailer separately, into one private frame for data. Authenticate the complete message, validate count and generation, and claim the same registration before publication. A late cancellation cannot satisfy a new request with the same tag. Review the new scoped frame alias on both architectures and private PFN cleanup on all error paths.
 - Larger requests use the existing contiguous authenticated `stage_bulk` path. Only a final **one-page request** switches back to direct ingress. No assumption that the NIC scatters arbitrary batches or that a first-page buffer can hold a multi-page response. Ordinary byte reads and volatile operations remain byte-oriented. Current exec mappings use per-page pagers; they benefit from WC-3 but cannot share WC-4 batches across distinct pagers.
 - Stream batching caps at 32 KiB, dropping to one page with queued Control/Metadata work. Actual ceilings account for available bytes, `msize`, opcode-specific headers, extensions, receiver credit and destination capacity. Acknowledged bytes determine progress, including short writes, partial-page resume and cache invalidation. Recheck scheduling and rekey between batches.
-- The kernel treats the low 30 bits of `EXT_STREAM_PRIO` as the receiver's **current available window**, replacing the previous grant. RFC §4.5 still describes an increment. Recommend specifying replacement semantics to match the implementation and prevent double counting. Require the same convention at other stream endpoints before live cutover.
+- The kernel treats the low 30 bits of `EXT_STREAM_PRIO` as the receiver's **current available window**, replacing the previous grant. RFC §4.5 now records this convention. Require the same convention at other stream endpoints before live cutover.
 
 ## Measured host results
 

@@ -42,7 +42,7 @@ Baseline: `BASELINE.md` (603c25e1). Pre-existing failures: guitools `tests/wire.
 | E3 live harness + mousetrace | merged | 20a41aae, d20f89ea |
 | E4 reviews (config stack; rio/input) | done; all findings fixed | |
 | WIRE-COMPACT — exact data, aligned ingress | WC-1/2 owner-approved and integrated `ca2c4f5e`; 68/68 host cases, no padding or peer mismatches. ARM64 quick and SMP gates passed. | [Contract, benchmarks and gates](WIRE-COMPACT.md) |
-| WC-3/4 — scatter ingress and batching | Combined prototype `proposal/wc34-combined` `33071550` awaiting owner review. Use only the cumulative diff. | `WC34-COMBINED.md`, `WC34-COMBINED-kernel.diff` on that branch |
+| WC-3/4 — scatter ingress and batching | Owner approved `33071550`. Integrated at `cf2cdf82`; all 13 applied files match the tested proposal. | [Combined review](WC34-COMBINED.md), [approved patch](WC34-COMBINED-kernel.diff) |
 | IS-4 — publication, vault, file enrollment and segmented transport | Combined `2d58982a`, including end-to-end QR → staged companion → Factotum → revocation. Host-tested, runtime opt-in only. | [Publication](IS4-PUBLICATION.md), [Factotum](IS4-FACTOTUM.md), [clients](IS4-CLIENTS.md), [segments](IS4-SEGMENTS.md) |
 | DRAW FIFO QLock | Owner-approved and integrated `1098c9dd`; synchronized live drawstress 13/13. | [Proposal](QLOCK-FIFO-PROPOSAL.md) |
 | ID-SCALE — mesh identity scaling | IS-1/2/3 libraries through `5c3447cc`; IS-4 directory, membership writer and enrollment codecs at `1b75628a`. Durable publication and consumer cutover pending. | [Work package](IDENTITY-SCALING.md), [wire formats and budgets](IDENTITY-WIRE.md) |

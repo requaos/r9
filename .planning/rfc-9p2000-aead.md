@@ -184,7 +184,7 @@ ExtMask is partitioned into two 8-bit zones for rolling mesh forward compatibili
 | 0 | EXT\_DEADLINE | 0x0001 | 8 | 16B | remaining\_budget\_ns: u64 relative hop budget. Each sender, exportfs proxy, or queue deducts local monotonic residence time (saturating\_sub); if 0, the request is cancelled immediately without cross-node wall-clock sync. |
 | 1 | EXT\_CAP\_TOKEN | 0x0002 | 32 | 40B | 32-byte Keyed BLAKE3 user capability token minted during Tauth, enabling multi-user multiplexing over pooled node-to-node channels; validated in O(1) against a Roaring Bitmap revocation set. |
 | 2 | EXT\_QID\_VOLATILITY | 0x0004 | 10 | 16B | Carried on Rwalk, Ropen, Rcreate: class\[1\] (0x20 Immutable, 0x40 Leased, 0x80 Volatile), lease\_generation\_le\[8\], granted\_mode\[1\] (0 None, 1 SharedRead, 2 ExclusiveWrite). class **MUST NEVER** overwrite Qid.qtype (QTEXCL/QTAPPEND/QTDIR). |
-| 3 | EXT\_STREAM\_PRIO | 0x0008 | 4 | 8B | Packed u32: high 2 bits priority\_tier (0 Control, 1 Metadata, 2 Bulk), low 30 bits incremental flow\_credit in bytes. |
+| 3 | EXT\_STREAM\_PRIO | 0x0008 | 4 | 8B | Packed u32: high 2 bits priority\_tier (0 Control, 1 Metadata, 2 Bulk), low 30 bits the current available byte window. Each advertisement replaces the previous window; never add them. |
 | 4 | EXT\_OBINARY | 0x0010 | 0 | 8B | Negotiates aligned binary structs over synthetic kernel devices (/proc, \#G, /net) in place of ASCII text formatting. |
 | 5 | EXT\_STATELESS\_CAP | 0x0020 | 36 | 40B | Carries a 36-byte StatelessCap (Section 5.2). When set, AeadHeader.FidHandle **MUST** be \[0u8; 8\]. |
 
@@ -277,6 +277,8 @@ Collapses dependent operations (Walk \-\> Open \-\> Read \-\> Clunk) into a sing
 #### **6.3.2 Tstream / Rstream (132 / 133\)**
 
 Provides bidirectional sliding-window bulk transfers over BulkPage using the Tstream flags (OPEN_READ = 0x01, OPEN_WRITE = 0x02, DATA = 0x04, CREDIT = 0x08, FIN = 0x10) and `EXT_STREAM_PRIO` byte credits. Charge actual data bytes only. Resume from the last committed byte cursor, including a short tail; never advance a cursor by rounding to the next page.
+
+The sender MUST bound each batch by the remaining request, advertised credit and negotiated `msize` after accounting for both request and reply overhead. A missing credit update cannot renew a previously consumed grant. A short write commits only the acknowledged prefix. The r9 implementation caps a bulk batch at eight pages, falling to one when higher-priority traffic is queued. This scheduling limit does not change the wire format.
 
 #### **6.3.3 Tlease\_revoke / Rlease\_ack (134 / 135\)**
 
