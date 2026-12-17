@@ -1233,6 +1233,19 @@ pub fn read_deadline(c: &mut Chan, buf: &mut [u8], timeout_ms: u64) -> Result<u6
     read(c, buf, u64::MAX)
 }
 
+pub(crate) fn is_tcp_data(c: &Chan) -> bool {
+    let path = c.qid.path;
+    c.dev == DEV_IP && c.qid.typ != QTDIR && qtype(path) == QDATA
+        && matches!(Proto::from_index(qproto(path)), Some(Proto::Tcp))
+}
+
+pub(crate) fn readv_deadline(c: &Chan, bufs: &mut [&mut [u8]], timeout_ms: u64) -> Result<u64> {
+    if !is_tcp_data(c) {
+        return Err("devip: readv requires TCP data");
+    }
+    proto::tcp_readv_deadline(qconv(c.qid.path) as usize, bufs, timeout_ms)
+}
+
 pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
     let path = c.qid.path;
     if c.qid.typ == QTDIR {

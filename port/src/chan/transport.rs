@@ -944,6 +944,13 @@ pub struct StagedHeader<'a> {
     pub body_len: usize,
 }
 
+/// A single authenticated BulkPage Rread, with only its count decrypted.
+pub struct VerifiedPage {
+    pub(crate) header: Header,
+    pub(crate) generation: u32,
+    pub(crate) count: u32,
+}
+
 /// One end of an established connection (D-15).
 pub struct Session {
     config: TransportConfig,
@@ -1114,7 +1121,7 @@ impl Session {
             return Err(Closed);
         }
         let buf = packet.take();
-        let (header, ct_start, body_end) = self.stage1_header_inner(lane, buf, false)?;
+        let (header, ct_start, body_end) = self.stage1_header_inner(lane, buf, buf.len(), false)?;
         let flags = header.flags;
         let seq = header.seq;
         if wire::FrameFlags::has_payload(flags) {
@@ -1234,17 +1241,17 @@ impl Session {
         lane: MeshLane,
         buf: &[u8],
     ) -> core::result::Result<(Header, usize, usize), Closed> {
-        self.stage1_header_inner(lane, buf, true)
+        self.stage1_header_inner(lane, buf, buf.len(), true)
     }
 
     fn stage1_header_inner(
         &mut self,
         lane: MeshLane,
         buf: &[u8],
+        size: usize,
         fatal: bool,
     ) -> core::result::Result<(Header, usize, usize), Closed> {
-        let size = buf.len();
-        if size < MIN_PACKET_LEN {
+        if buf.len() < MIN_PACKET_LEN || buf.len() > size {
             if fatal {
                 self.fail();
             }
@@ -1270,7 +1277,7 @@ impl Session {
             }
             return Err(Closed);
         };
-        if size < ct_start {
+        if buf.len() < ct_start || header.size as usize != size {
             if fatal {
                 self.fail();
             }
@@ -1340,15 +1347,64 @@ impl Session {
 
     /// Ordinary reads can arrive on Control or BulkPage. Disambiguate by
     /// authenticated header, without consuming a nonce or retrying a payload.
-    pub(crate) fn reply_lane(&mut self, packet: &[u8]) -> MeshLane {
-        match packet.get(4) {
-            Some(&wire::RSTREAM) => MeshLane::BulkPage,
-            Some(&wire::RREAD) if packet.get(7).copied().is_some_and(wire::FrameFlags::is_page_aligned)
-                && self.stage1_header_inner(MeshLane::BulkPage, packet, false).is_ok() => {
-                MeshLane::BulkPage
-            }
-            _ => MeshLane::Control,
+    pub(crate) fn reply_header(
+        &mut self, control: &[u8], now: u64,
+    ) -> core::result::Result<(MeshLane, Header, usize), Closed> {
+        if !self.authenticated || self.is_closed() || self.send.deadline_passed(now) {
+            self.fail();
+            return Err(Closed);
         }
+        let size = self.frame_len(control.get(..4).ok_or(Closed)?.try_into().map_err(|_| Closed)?)?;
+        if control.get(4) == Some(&wire::RREAD)
+            && control.get(7).copied().is_some_and(wire::FrameFlags::is_page_aligned)
+            && let Ok((h, start, end)) = self.stage1_header_inner(MeshLane::BulkPage, control, size, false)
+        {
+            return Ok((MeshLane::BulkPage, h, end - start));
+        }
+        let lane = if control.get(4) == Some(&wire::RSTREAM) {
+            MeshLane::BulkPage
+        } else {
+            MeshLane::Control
+        };
+        let (h, start, end) = self.stage1_header_inner(lane, control, size, true)?;
+        Ok((lane, h, end - start))
+    }
+
+    pub(crate) fn open_page(
+        &mut self, control: &[u8], mut count: [u8; 4], data: &[u8],
+        trailer: &[u8; PAYLOAD_MAC_LEN], now: u64,
+    ) -> core::result::Result<VerifiedPage, Closed> {
+        let lane = MeshLane::BulkPage;
+        let stage = self.verify_header_stage(lane, control)?;
+        let h = stage.header;
+        if self.is_closed() || self.send.deadline_passed(now) || h.typ != wire::RREAD
+            || !wire::FrameFlags::is_page_aligned(h.flags) || h.flags & wire::FrameFlags::REKEY_EXCHANGE != 0
+            || h.tag == REKEY_TAG || control.len() != stage.body_offset
+            || !(1..=PAGE_LEN).contains(&data.len()) || stage.body_len != count.len() + data.len()
+        {
+            self.fail();
+            return Err(Closed);
+        }
+        let mut mac = self.recv_keys[lane as usize].as_direction().mac();
+        mac.update(lane::PKT_MAC_DOMAIN);
+        mac.update(control);
+        mac.update(&count);
+        mac.update(data);
+        if mac.verify(trailer).is_err()
+            || self.decrypt_lane_prefix(lane, h.seq, &mut count).is_err()
+            || u32::from_le_bytes(count) as usize != data.len()
+        {
+            self.fail();
+            return Err(Closed);
+        }
+        self.recv_window[lane as usize].commit(h.seq);
+        Ok(VerifiedPage { header: h, generation: self.recv_generation(), count: u32::from_le_bytes(count) })
+    }
+
+    /// Derivation can precede the peer's RX marker.
+    pub(crate) fn recv_generation(&self) -> u32 {
+        let pending = self.rekey.pending[dir_index(self.recv_direction())].is_some();
+        self.generation.saturating_sub(u32::from(pending))
     }
 
     /// Decrypt the parameter block of a page-aligned data body at ChaCha20

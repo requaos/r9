@@ -638,6 +638,14 @@ impl Drop for ChanRead {
 }
 
 impl MntIo for ChanRead {
+    fn supports_readv(&self) -> bool {
+        crate::devip::is_tcp_data(&self.c)
+    }
+
+    fn readv_deadline(&mut self, bufs: &mut [&mut [u8]], timeout_ms: u64) -> Result<u64> {
+        crate::devip::readv_deadline(&self.c, bufs, timeout_ms)
+    }
+
     fn write_msg(&mut self, _buf: &[u8]) -> Result<u64> {
         Err("mesh: the read half never writes")
     }

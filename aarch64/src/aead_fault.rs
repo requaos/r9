@@ -159,6 +159,21 @@ pub fn sync_icache_user(va: usize, len: usize) {
 pub struct KernelFrames;
 
 impl port::pager_bridge::ArchFaultCommit for KernelFrames {
+    fn supports_ingress(&self) -> bool {
+        true
+    }
+
+    fn receive_private(
+        &self,
+        frame: &mut port::pager_bridge::PrivateFrame<'_, Self>,
+        fill: &mut port::pager_bridge::PageReceiver<'_>,
+    ) -> port::Result<port::chan::transport::VerifiedPage> {
+        let pa = u64::from(frame.pfn()) * PAGE_SIZE_4K as u64;
+        let dst = crate::fault::map_kernel_alias(port::mem::PhysAddr::new(pa))?;
+        // SAFETY: the guard exclusively owns this clean page and outlives the borrow.
+        fill(unsafe { &mut *dst.cast::<[u8; PAGE_SIZE_4K]>() })
+    }
+
     fn read_cipher_frame(&self, cipher_pfn: u32, out_4k: &mut [u8; PAGE_SIZE_4K]) {
         let pa = u64::from(cipher_pfn) * PAGE_SIZE_4K as u64;
         let src = crate::fault::map_kernel_alias(port::mem::PhysAddr::new(pa))

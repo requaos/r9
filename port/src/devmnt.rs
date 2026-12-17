@@ -257,8 +257,8 @@ fn lane_of(typ: u8) -> MeshLane {
     }
 }
 
-/// The page unit every stream chunk and resume cursor is aligned to.
-const STREAM_CHUNK: usize = 4096;
+/// At most one bounded BulkPage packet per scheduler turn.
+pub(crate) const BULK_BATCH_BYTES: u32 = 8 * crate::chan::PAGE_LEN as u32;
 
 /// Encode one `Tstream` body: `fid_handle[8] stream_id[4] offset[8]
 /// count[4] flags[2] reserved[2] data[count]` (no tail on reads).
@@ -394,6 +394,16 @@ pub trait MntIo {
         self.read_some(buf)
     }
 
+    /// Opt in only for ordered streams that can fill disjoint destinations.
+    fn supports_readv(&self) -> bool {
+        false
+    }
+
+    /// Fill a prefix of the concatenated slices. A short count can end in any slice.
+    fn readv_deadline(&mut self, _bufs: &mut [&mut [u8]], _timeout_ms: u64) -> Result<u64> {
+        Err("devmnt: vectored reads unsupported")
+    }
+
     /// Release the transport's kernel reference (the session-teardown
     /// half, the donor mntdec's cclose of m->c): the SESSION's Drop
     /// calls this so a dying session's connection chans dispatch their
@@ -411,6 +421,14 @@ pub struct ChanIo {
 }
 
 impl MntIo for ChanIo {
+    fn supports_readv(&self) -> bool {
+        crate::devip::is_tcp_data(&self.chan)
+    }
+
+    fn readv_deadline(&mut self, bufs: &mut [&mut [u8]], timeout_ms: u64) -> Result<u64> {
+        crate::devip::readv_deadline(&self.chan, bufs, timeout_ms)
+    }
+
     fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
         match self.chan.dev {
             DEV_PIPE => devpipe::write(&mut self.chan, buf, u64::MAX),
@@ -588,7 +606,15 @@ impl Volatility {
 struct StreamSend {
     credit: u32,
     committed: u64,
+    opened_at: u64,
     flags: u16,
+}
+
+impl StreamSend {
+    fn matches_cursor(self, cursor: u64) -> bool {
+        // Older exporters echo OPEN's offset throughout a read-only stream.
+        cursor == self.committed || (self.flags & msg::STREAM_OPEN_WRITE == 0 && cursor == self.opened_at)
+    }
 }
 
 /// The sealed adapter's last advertised stream credit, keyed by stream id
@@ -619,13 +645,28 @@ pub trait SealedHandles: Send + Sync {
 /// The completion slot of one page-aligned read the sealed adapter stages
 /// into a pager instead of handing back plaintext.
 pub struct SealedReadDone {
+    pages: u32,
+    allow_tail: bool,
     result: Lock<Option<Result<StagedBulk>>>,
 }
 
 impl SealedReadDone {
     /// An incomplete read.
     pub fn new() -> SealedReadDone {
-        SealedReadDone { result: Lock::new("mnt-sealed-read", None) }
+        Self::batch(1, true)
+    }
+
+    pub(crate) fn batch(pages: u32, allow_tail: bool) -> Self {
+        Self { pages, allow_tail, result: Lock::new("mnt-sealed-read", None) }
+    }
+
+    pub(crate) fn requested_bytes(&self) -> usize {
+        self.pages as usize * crate::chan::PAGE_LEN
+    }
+
+    pub(crate) fn accepts(&self, len: usize) -> bool {
+        let full = self.requested_bytes();
+        len == full || (self.allow_tail && len < full && full - len < crate::chan::PAGE_LEN)
     }
 
     /// Publish the staged packet (or the refusal).
@@ -670,6 +711,18 @@ pub trait SealedTransport: Send + Sync {
         first_vpage: usize,
         pager: Arc<dyn BulkPagePager>,
     ) -> Result<Arc<SealedReadDone>>;
+    /// A legacy adapter registers one page. Batch-aware adapters bind the
+    /// destination range to the tag before sending the request.
+    fn begin_sealed_batch(
+        &self,
+        tag: u16,
+        first_vpage: usize,
+        pager: Arc<dyn BulkPagePager>,
+        _pages: u32,
+        _allow_tail: bool,
+    ) -> Result<Arc<SealedReadDone>> {
+        self.begin_sealed_read(tag, first_vpage, pager)
+    }
     /// Cancel an uncompleted `begin_sealed_read` registration on RPC failure.
     fn cancel_sealed_read(&self, _tag: u16) {}
     /// The mount id and current receive generation/keys for a new pager.
@@ -1276,28 +1329,53 @@ impl Mnt {
         first_vpage: usize,
         pager: Arc<dyn BulkPagePager>,
     ) -> Result<StagedBulk> {
+        self.read_sealed_batch(fid, file_off, first_vpage, 1, pager)
+    }
+
+    fn read_sealed_batch(
+        &self,
+        fid: u32,
+        file_off: u64,
+        first_vpage: usize,
+        remaining: u32,
+        pager: Arc<dyn BulkPagePager>,
+    ) -> Result<StagedBulk> {
         let Some(transport) = &self.sealed_transport else {
             return Err("devmnt: sealed pages on a plain mount");
         };
         if self.volatility.as_ref().is_some_and(|v| !v.page_aligned(fid)) {
             return Err("devmnt: volatile reads cannot be staged");
         }
-        if !file_off.is_multiple_of(STREAM_CHUNK as u64) {
+        let page = crate::chan::PAGE_LEN as u32;
+        if !file_off.is_multiple_of(page as u64) {
             return Err("devmnt: a sealed page read starts on a 4 KiB boundary");
         }
+        let pages = remaining.min(self.sealed_capacity(fid, RREAD).min(self.bulk_budget()) / page);
+        if pages == 0 {
+            return Err("devmnt: msize too small for a sealed page");
+        }
+        first_vpage.checked_add(pages as usize).ok_or("devmnt: sealed vpage overflow")?;
+        file_off.checked_add((pages * page) as u64).ok_or("devmnt: sealed offset overflow")?;
         let tag = self.alloc_tag();
-        let done = transport.begin_sealed_read(tag, first_vpage, pager)?;
+        let done = transport.begin_sealed_batch(tag, first_vpage, pager, pages, pages == remaining)?;
+        if done.pages == 0 || done.pages > pages {
+            transport.cancel_sealed_read(tag);
+            return Err("devmnt: invalid sealed batch size");
+        }
         let mut body = Vec::new();
         pw32(&mut body, fid);
         pw64(&mut body, file_off);
-        pw32(&mut body, STREAM_CHUNK as u32);
+        pw32(&mut body, done.pages * page);
         let msg = tmsg(TREAD, tag, &body);
         if let Err(e) = self.transact_raw_quiet(&msg, tag) {
             transport.cancel_sealed_read(tag);
             return Err(e);
         }
         match done.take() {
-            Some(Ok(staged)) => Ok(staged),
+            Some(Ok(staged)) if staged.pages == done.pages as usize
+                && done.accepts(staged.data_len() as usize)
+                && (done.pages == remaining || staged.data_len() == done.pages * page) => Ok(staged),
+            Some(Ok(_)) => Err("devmnt: invalid sealed page range"),
             Some(Err(e)) => Err(e),
             None => Err("devmnt: the sealed read did not complete"),
         }
@@ -1495,7 +1573,7 @@ impl Mnt {
         Ok(replayed)
     }
 
-    /// Re-open every live stream at its last committed 4 KiB cursor.  Called
+    /// Re-open every live stream at its last committed byte cursor.  Called
     /// after a transport rebind so an interrupted `Tstream` resumes exactly
     /// where the previous link acknowledged.
     pub fn reopen_streams(&self) -> Result<usize> {
@@ -1725,6 +1803,18 @@ impl Mnt {
         wire::data_capacity(self.msize, typ, volatile)
     }
 
+    fn bulk_budget(&self) -> u32 {
+        let node = LockNode::new();
+        let tx = self.tx.lock(&node);
+        if !tx.pending[MeshLane::Control as usize].is_empty()
+            || !tx.pending[MeshLane::Metadata as usize].is_empty()
+        {
+            crate::chan::PAGE_LEN as u32
+        } else {
+            BULK_BATCH_BYTES
+        }
+    }
+
     /// One Tread RPC (donor mntrdwr's inner loop): the CHAN-level read
     /// clamps count to the era's per-RPC bound; the reply's count must
     /// exactly cover the message body (convM2S's exact-size check) and is
@@ -1812,7 +1902,7 @@ impl Mnt {
 
     /// Re-open `stream_id` at `offset` (the resume path).  The server starts
     /// its committed cursor there, so a re-opened sender continues from the
-    /// last 4 KiB boundary it had acknowledged.
+    /// last byte it had acknowledged.
     pub fn stream_open_at(
         &self,
         fid: u32,
@@ -1824,97 +1914,118 @@ impl Mnt {
         if open == 0 {
             return Err("devmnt: a stream open names read or write");
         }
-        let (_, credit) = self.stream_control(fid, stream_id, open, offset, 0)?;
+        let (cursor, credit) = self.stream_control(fid, stream_id, open, offset, 0)?;
+        if cursor != offset {
+            return Err("devmnt: stream open cursor mismatch");
+        }
         let node = LockNode::new();
         self.streams
             .lock(&node)
-            .insert((fid, stream_id), StreamSend { credit, committed: offset, flags });
+            .insert((fid, stream_id), StreamSend { credit, committed: offset, opened_at: offset, flags });
         Ok(credit)
     }
 
-    /// Send `data` as a run of 4 KiB `Tstream` chunks, never exceeding the
+    /// Send `data` as a run of bounded `Tstream` requests, never exceeding the
     /// granted credit.  `offset` is the buffer's starting file offset; bytes
     /// below the stream's committed cursor are skipped, so a caller can
     /// replay the whole buffer after a drop without duplicating pages.
     pub fn stream_write(&self, fid: u32, stream_id: u32, offset: u64, data: &[u8]) -> Result<u32> {
-        if !offset.is_multiple_of(STREAM_CHUNK as u64) {
-            return Err("devmnt: a stream write starts on a 4 KiB boundary");
-        }
         let key = (fid, stream_id);
-        let end = offset.saturating_add(data.len() as u64);
+        let end = offset.checked_add(data.len() as u64).ok_or("devmnt: stream write overflow")?;
         let mut written = 0u32;
         loop {
-            let mut state = self.stream_state(key)?;
+            let state = self.stream_state(key)?;
+            if state.flags & msg::STREAM_OPEN_WRITE == 0 {
+                return Err("devmnt: stream not writable");
+            }
             if state.committed < offset || state.committed > end {
                 return Err("devmnt: the stream cursor is outside the write");
             }
-            if state.committed == end {
+            if state.committed == end || written == u32::MAX {
                 return Ok(written);
             }
             let start = (state.committed - offset) as usize;
-            let chunk = (data.len() - start).min(STREAM_CHUNK)
-                .min(self.sealed_capacity(fid, TSTREAM) as usize);
-            if chunk == 0 {
-                return Err("devmnt: msize too small for stream data");
-            }
-            if state.credit < chunk as u32 {
-                // The window is exhausted: an empty credit frame asks the
-                // receiver to advertise a fresh window (the RFC's pause).
-                let (_, credit) = self.stream_control(
-                    fid,
-                    stream_id,
-                    crate::chan::msg::STREAM_CREDIT,
-                    state.committed,
-                    0,
-                )?;
-                if credit < chunk as u32 {
-                    return Err("devmnt: stream credit is below one 4 KiB chunk");
+            let remaining = (data.len() - start).min((u32::MAX - written) as usize) as u32;
+            match self.stream_write_batch(key, state, &data[start..start + remaining as usize]) {
+                Ok((accepted, count)) => {
+                    written += accepted;
+                    if accepted < count {
+                        return Ok(written);
+                    }
                 }
-                state.credit = credit;
-                self.set_stream_state(key, state);
-                continue;
+                Err(_) if written > 0 => return Ok(written),
+                Err(e) => return Err(e),
             }
-            let (_, committed) = self.stream_data(
-                fid,
-                stream_id,
-                state.committed,
-                chunk as u32,
-                &data[start..start + chunk],
-            )?;
-            if committed <= state.committed {
-                return Err("devmnt: the stream reply did not advance the cursor");
-            }
-            let credit = self.credit_for(stream_id, state.credit.saturating_sub(chunk as u32));
-            self.set_stream_state(key, StreamSend { credit, committed, flags: state.flags });
-            written += chunk as u32;
         }
     }
 
-    /// Read one `Tstream` chunk (the caller asks for at most one 4 KiB page
-    /// per call so the resume cursor stays page-aligned).
+    fn stream_write_batch(
+        &self,
+        key: (u32, u32),
+        state: StreamSend,
+        data: &[u8],
+    ) -> Result<(u32, u32)> {
+        let (fid, id) = key;
+        let (count, window) = self.stream_batch(key, state, TSTREAM, data.len() as u32)?;
+        let (ack, committed) = self.stream_data(fid, id, state.committed, count, &data[..count as usize])?;
+        if !ack.is_empty() || committed <= state.committed || committed - state.committed > count as u64 {
+            return Err("devmnt: invalid stream write acknowledgement");
+        }
+        let accepted = (committed - state.committed) as u32;
+        let credit = self.credit_for(id, window - accepted);
+        self.set_stream_state(key, StreamSend { credit, committed, ..state });
+        if let Some(volatility) = &self.volatility {
+            volatility.wrote(fid, state.committed, accepted as usize);
+        }
+        Ok((accepted, count))
+    }
+
+    /// One DATA reply per call. A short nonempty read is progress, not EOF.
     pub fn stream_read(&self, fid: u32, stream_id: u32, offset: u64, count: u32) -> Result<Vec<u8>> {
         let key = (fid, stream_id);
         let state = self.stream_state(key)?;
-        let count = count.min(self.sealed_capacity(fid, RSTREAM));
-        if state.credit < count {
-            let (_, credit) = self.stream_control(
-                fid,
-                stream_id,
-                crate::chan::msg::STREAM_CREDIT,
-                offset,
-                0,
-            )?;
-            if credit < count {
-                return Err("devmnt: stream credit is below the read");
-            }
+        if state.flags & msg::STREAM_OPEN_READ == 0 {
+            return Err("devmnt: stream not readable");
         }
-        let (data, committed) = self.stream_data(fid, stream_id, offset, count, &[])?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let (count, window) = self.stream_batch(key, state, RSTREAM, count)?;
+        offset.checked_add(count as u64).ok_or("devmnt: stream read overflow")?;
+        let (data, cursor) = self.stream_data(fid, stream_id, offset, count, &[])?;
         if data.len() > count as usize {
             return Err("devmnt: stream read exceeds requested count");
         }
-        let credit = self.credit_for(stream_id, state.credit.saturating_sub(data.len() as u32));
-        self.set_stream_state(key, StreamSend { credit, committed, flags: state.flags });
+        let committed = if state.flags & msg::STREAM_OPEN_WRITE != 0 || data.is_empty() {
+            state.committed
+        } else {
+            offset + data.len() as u64
+        };
+        let credit = self.credit_for(stream_id, window - data.len() as u32);
+        let next = StreamSend { credit, committed, ..state };
+        if !next.matches_cursor(cursor) {
+            return Err("devmnt: stream read cursor mismatch");
+        }
+        self.set_stream_state(key, next);
         Ok(data)
+    }
+
+    fn stream_batch(
+        &self, key: (u32, u32), mut state: StreamSend, typ: u8, remaining: u32,
+    ) -> Result<(u32, u32)> {
+        let cap = self.sealed_capacity(key.0, typ);
+        if cap == 0 {
+            return Err("devmnt: msize too small for stream data");
+        }
+        if state.credit == 0 {
+            let (cursor, credit) = self.stream_control(key.0, key.1, msg::STREAM_CREDIT, state.committed, 0)?;
+            if credit == 0 || !state.matches_cursor(cursor) {
+                return Err("devmnt: invalid stream credit reply");
+            }
+            state.credit = credit;
+            self.set_stream_state(key, state);
+        }
+        Ok((remaining.min(cap).min(state.credit).min(self.bulk_budget()), state.credit))
     }
 
     /// Close one stream (`FIN`).
@@ -1968,11 +2079,11 @@ impl Mnt {
         let tag = self.alloc_tag();
         let body = stream_body(fid, stream_id, flags, offset, count, &[]);
         let reply = self.rpc(&tmsg(TSTREAM, tag, &body), RSTREAM, tag)?;
-        let (_, committed) = parse_stream_reply(&reply, stream_id)?;
-        let fallback = self.streams.lock(&LockNode::new()).get(&(fid, stream_id)).map_or(
-            self.msize,
-            |state| state.credit,
-        );
+        let (data, committed) = parse_stream_reply(&reply, stream_id)?;
+        if !data.is_empty() {
+            return Err("devmnt: data in stream control reply");
+        }
+        let fallback = if self.stream_credit.is_none() { self.msize } else { 0 };
         Ok((committed, self.credit_for(stream_id, fallback)))
     }
 
@@ -2814,7 +2925,7 @@ fn read_all_except_inner(
 /// Stage `page_count` whole pages at `file_off` into `pager` through
 /// page-aligned BulkPage `Rread`s, without decrypting them on RX.
 ///
-/// Each page is one packet; the last packet's `StagedBulk` is returned (its
+/// The last packet's `StagedBulk` is returned (its
 /// `data_len` is the true byte count, which detects a short final page).
 pub fn read_sealed_pages(
     c: &Chan,
@@ -2826,21 +2937,23 @@ pub fn read_sealed_pages(
     let Some(fid) = &c.mnt_fid else {
         return Err("devmnt: read of an fid-less chan");
     };
-    let mut last = None;
-    for page in 0..page_count {
-        let staged = mnt.read_sealed_page(
+    file_off.checked_add(page_count as u64 * crate::chan::PAGE_LEN as u64)
+        .ok_or("devmnt: sealed offset overflow")?;
+    let mut page = 0;
+    while page < page_count {
+        let staged = mnt.read_sealed_batch(
             **fid,
-            file_off.checked_add(page as u64 * STREAM_CHUNK as u64)
-                .ok_or("devmnt: sealed offset overflow")?,
+            file_off + page as u64 * crate::chan::PAGE_LEN as u64,
             page as usize,
+            page_count - page,
             Arc::clone(&pager),
         )?;
-        if page + 1 < page_count && staged.data_len() as usize != STREAM_CHUNK {
-            return Err("devmnt: short interior sealed page");
+        page += staged.pages as u32;
+        if page == page_count {
+            return Ok(staged);
         }
-        last = Some(staged);
     }
-    last.ok_or("devmnt: no sealed pages requested")
+    Err("devmnt: no sealed pages requested")
 }
 
 /// sys_exec's byte source for a mounted binary:
@@ -2915,6 +3028,49 @@ mod push_tests {
 
     static CONTENTION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    #[test]
+    fn stream_uses_subpage_credit_and_stops_on_bad_ack_or_stalled_refresh() {
+        struct Replies(VecDeque<u8>);
+        impl MntIo for Replies {
+            fn write_msg(&mut self, _: &[u8]) -> Result<u64> { unreachable!() }
+
+            fn read_some(&mut self, out: &mut [u8]) -> Result<u64> {
+                let n = out.len().min(self.0.len());
+                for (dst, b) in out.iter_mut().zip(self.0.drain(..n)) {
+                    *dst = b;
+                }
+                Ok(n as u64)
+            }
+        }
+        struct Windows(std::sync::Mutex<VecDeque<u32>>);
+        impl StreamCredit for Windows {
+            fn credit(&self, _: u32) -> Option<u32> { self.0.lock().unwrap().pop_front() }
+        }
+        let mut replies = VecDeque::new();
+        for (i, cursor) in [0, 3, 3, 8, 8, 8, 20].into_iter().enumerate() {
+            let mut body = Vec::new();
+            msg::encode_body(&Msg::Rstream { stream_id: 2, chunk_seq: cursor, data: Vec::new() },
+                &mut body).unwrap();
+            replies.extend(tmsg(RSTREAM, 1 + i as u16, &body));
+        }
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let grants = Windows(std::sync::Mutex::new([3, 0, 5, 0, 0, 2].into()));
+        let mnt = Mnt::sealed_session(Box::new(Replies(replies)), Box::new(RecordIo(sent.clone())),
+            8192, None, Some(Arc::new(grants)), None, None, None);
+        mnt.stream_open(1, 2, msg::STREAM_OPEN_WRITE).unwrap();
+        assert_eq!(mnt.stream_write(1, 2, 0, b"0123456789").unwrap(), 8);
+        assert!(mnt.stream_write(1, 2, 8, b"89").is_err());
+        assert_eq!(mnt.stream_committed(1, 2), 8);
+        let frames = sent.lock().unwrap();
+        assert_eq!(frames.len(), 7);
+        assert_eq!(&frames[1][35..], b"012");
+        assert_eq!(&frames[3][35..], b"34567");
+        assert_eq!(&frames[6][35..], b"89");
+        for i in [2, 4, 5] {
+            assert_eq!(frames[i][31], msg::STREAM_CREDIT as u8);
+        }
+    }
+
     fn park_one_tick() {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
@@ -2949,6 +3105,7 @@ mod push_tests {
                 assert!(std::time::Instant::now() < deadline, "the two sends never queued");
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
+            assert_eq!(mnt.bulk_budget(), 4096);
             drop(guard);
         });
         let order = order.lock().unwrap();

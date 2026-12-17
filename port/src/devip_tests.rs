@@ -2652,6 +2652,15 @@ fn tcp_two_write_client_pattern_round_trips() {
     let n2 = proto::tcp_read_data(nid, &mut got_payload).expect("pin (two_write): the payload read") as usize;
     assert_eq!(n2, 31, "pin (two_write): the payload read returns 31");
     assert_eq!(got_payload, payload, "pin (two_write): the payload bytes arrive second, in order");
+    use crate::devmnt::{ChanIo, MntIo};
+    let mut chan = tcp_listen_chan(nid);
+    chan.qid.path = crate::devip::qid(Proto::Tcp.index(), nid as u64, crate::devip::QDATA);
+    let mut reader = ChanIo { chan };
+    assert!(reader.supports_readv());
+    proto::tcp_write_data(cid, b"ABdataMAC").unwrap();
+    let (mut prefix, mut data, mut mac) = ([0; 2], [0; 4], [0; 4]);
+    assert_eq!(reader.readv_deadline(&mut [&mut prefix, &mut data, &mut mac], 50), Ok(9));
+    assert_eq!((&prefix, &data, &mac), (b"AB", b"data", b"MAC\0"));
     crate::devip::close(&nc);
 }
 

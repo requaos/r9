@@ -2701,6 +2701,10 @@ pub(crate) fn tcp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
 /// The timed twin of [`tcp_read_data`]: `timeout_ms == 0` blocks, otherwise
 /// the read returns `connection timed out` once the deadline passes.
 pub(crate) fn tcp_read_data_deadline(id: usize, buf: &mut [u8], timeout_ms: u64) -> Result<u64> {
+    tcp_readv_deadline(id, &mut [buf], timeout_ms)
+}
+
+pub(crate) fn tcp_readv_deadline(id: usize, bufs: &mut [&mut [u8]], timeout_ms: u64) -> Result<u64> {
     let deadline = if timeout_ms == 0 {
         None
     } else {
@@ -2736,15 +2740,16 @@ pub(crate) fn tcp_read_data_deadline(id: usize, buf: &mut [u8], timeout_ms: u64)
                     };
                     let s = core.sockets.get_mut::<tcp::Socket>(h);
                     if s.can_recv() {
-                        match s.recv_slice(buf) {
-                            Ok(n) => {
-                                TCP_STATS[TCPSTAT_IN_SEGS].fetch_add(1, Ordering::Relaxed);
-                                R::Done(n as u64)
+                        let mut total = 0;
+                        for dst in bufs.iter_mut() {
+                            let Ok(n) = s.recv_slice(dst) else { break };
+                            total += n;
+                            if n < dst.len() || !s.can_recv() {
+                                break;
                             }
-                            // can_recv raced the state; the Finished arm
-                            // is the graceful EOF.
-                            Err(_) => R::Eof,
                         }
+                        TCP_STATS[TCPSTAT_IN_SEGS].fetch_add(1, Ordering::Relaxed);
+                        R::Done(total as u64)
                     } else if !s.may_recv()
                         && !matches!(
                             s.state(),

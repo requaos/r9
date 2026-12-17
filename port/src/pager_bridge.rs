@@ -29,7 +29,7 @@ use ds::aead_pager::{
 pub use ds::aead_pager::{AeadBackingTable, FaultResolution};
 
 use crate::chan::msg;
-use crate::chan::transport::Session;
+use crate::chan::transport::{Session, VerifiedPage};
 use crate::chan::wire::{self, FrameFlags, Verified};
 use crate::mcslock::Lock;
 
@@ -42,6 +42,20 @@ pub const MAX_PARAMS_LEN: usize = msg::MAX_PARAMS_LEN;
 /// exporter's own session).
 pub const DEFAULT_MOUNT_ID: u16 = 0;
 
+#[cfg(test)]
+pub(crate) mod ingress_meter {
+    use core::cell::Cell;
+
+    std::thread_local! {
+        pub static SCRATCH: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) };
+    }
+
+    pub fn record(allocated: usize, copied: usize) {
+        let (n, bytes, copies) = SCRATCH.get();
+        SCRATCH.set((n + usize::from(allocated != 0), bytes + allocated, copies + copied));
+    }
+}
+
 /// The architecture half of a page materialization.
 ///
 /// Implemented once per architecture in `{x86_64,aarch64}/src/aead_fault.rs`.
@@ -50,6 +64,17 @@ pub const DEFAULT_MOUNT_ID: u16 = 0;
 /// the remaining 4,032 bytes non-temporally and scrubs every SIMD register
 /// before returning.
 pub trait ArchFaultCommit: Send + Sync {
+    fn supports_ingress(&self) -> bool {
+        false
+    }
+
+    /// Lend a fresh frame exclusively to the receiver, never an arbitrary PFN.
+    fn receive_private(
+        &self, _frame: &mut PrivateFrame<'_, Self>, _fill: &mut PageReceiver<'_>,
+    ) -> crate::Result<VerifiedPage> where Self: Sized {
+        Err("pager_bridge: direct ingress unsupported")
+    }
+
     /// Copy the 4 KiB ciphertext frame `cipher_pfn` into `out_4k`.
     fn read_cipher_frame(&self, cipher_pfn: u32, out_4k: &mut [u8; PAGE_SIZE]);
 
@@ -75,6 +100,26 @@ pub trait ArchFaultCommit: Send + Sync {
     /// Return a frame reserved by [`Self::alloc_cipher_frame`] whose page was
     /// never faulted.
     fn free_cipher_frame(&self, _cipher_pfn: u32) {}
+}
+
+pub type PageReceiver<'a> = dyn FnMut(&mut [u8; PAGE_SIZE]) -> crate::Result<VerifiedPage> + 'a;
+
+/// This guard owns its PFN until the backing table accepts the ticket.
+pub struct PrivateFrame<'a, A: ArchFaultCommit> {
+    arch: &'a A,
+    pfn: u32,
+}
+
+impl<A: ArchFaultCommit> PrivateFrame<'_, A> {
+    pub fn pfn(&self) -> u32 {
+        self.pfn
+    }
+}
+
+impl<A: ArchFaultCommit> Drop for PrivateFrame<'_, A> {
+    fn drop(&mut self) {
+        self.arch.free_cipher_frame(self.pfn);
+    }
 }
 
 /// The ingress destination for verified ciphertext pages.
@@ -196,7 +241,7 @@ fn stage_verified_bulk_counted<const PAGES: usize, S: IngressFrameSink>(
     }
 
     let data = &verified.body()[staged.param_len..][..mapped_len];
-    let generation = session.generation();
+    let generation = session.recv_generation();
     for (idx, (chunk, &pfn)) in data.chunks(PAGE_SIZE).zip(frame_pfns).enumerate() {
         let Ok(pkt_page_idx) = u32::try_from(idx) else {
             return Err(("pager_bridge: packet page index overflow", idx));
@@ -205,6 +250,8 @@ fn stage_verified_bulk_counted<const PAGES: usize, S: IngressFrameSink>(
             sink.write_cipher_frame(pfn, page);
         } else {
             let mut local = alloc::vec![0; PAGE_SIZE];
+            #[cfg(test)]
+            ingress_meter::record(local.capacity(), chunk.len());
             local[..chunk.len()].copy_from_slice(chunk);
             sink.write_cipher_frame(pfn, local.as_slice().try_into().expect("one local frame"));
         }
@@ -292,6 +339,13 @@ pub struct BulkPageSegment {
 
 /// The fault and rekey half of an installed `BulkPage` pager.
 pub trait BulkPagePager: Send + Sync {
+    /// None selects copying ingress before consuming any body bytes.
+    fn receive_page(
+        &self, _first_vpage: usize, _fill: &mut PageReceiver<'_>,
+    ) -> Option<crate::Result<StagedBulk>> {
+        None
+    }
+
     /// Resolve a fault at `fault_va` into a freshly allocated `dst_pfn`.
     fn resolve(&self, fault_va: usize, dst_pfn: u32) -> Result<FaultResolution, PagerFaultError>;
 
@@ -369,6 +423,53 @@ impl<const PAGES: usize, A: ArchFaultCommit> SealedSegmentPager<PAGES, A> {
     pub fn backing(&self) -> &Arc<AeadBackingTable<PAGES>> {
         &self.backing
     }
+
+    fn check_range(&self, first_vpage: usize, pages: usize) -> crate::Result<()> {
+        if first_vpage < self.base_vpage_idx || first_vpage.checked_add(pages).is_none_or(|end| end > PAGES) {
+            return Err("pager_bridge: staging outside segment");
+        }
+        let first = first_vpage - self.base_vpage_idx;
+        if self.mapped[first..first + pages].iter().any(|flag| flag.load(core::sync::atomic::Ordering::Acquire)) {
+            return Err("pager_bridge: cannot replace mapped frames");
+        }
+        Ok(())
+    }
+
+    fn receive_one(&self, vpage: usize, fill: &mut PageReceiver<'_>) -> crate::Result<StagedBulk> {
+        self.check_range(vpage, 1)?;
+        let pfn = self.arch.alloc_cipher_frame().ok_or("pager_bridge: no frame for a sealed exec page")?;
+        let mut frame = PrivateFrame { arch: &*self.arch, pfn };
+        let page = self.arch.receive_private(&mut frame, fill)?;
+        let valid = self.image_len.unwrap_or(page.count as usize);
+        if valid > page.count as usize {
+            return Err("pager_bridge: missing required image bytes");
+        }
+        let ticket = SealedPageTicket {
+            mount_id: self.mount_id,
+            lane_id: MeshLane::BulkPage as u8,
+            flags: page.header.flags,
+            key_gen: page.generation,
+            packet_seq: page.header.seq,
+            pkt_page_idx: 0,
+            valid_len: valid as u16,
+            cipher_pfn: pfn,
+        };
+        let node = crate::mcslock::LockNode::new();
+        let keys = self.keys.lock(&node);
+        if keys.as_ref().is_none_or(|(_, generation)| *generation != page.generation) {
+            return Err("pager_bridge: receive generation changed");
+        }
+        let old = self.backing.stage_before_mapping(vpage, ticket)
+            .map_err(|_| "pager_bridge: backing slot unavailable")?;
+        core::mem::forget(frame);
+        drop(keys);
+        if let Some(old) = old {
+            self.arch.free_cipher_frame(old);
+        }
+        let mut params = [0; MAX_PARAMS_LEN];
+        params[..4].copy_from_slice(&page.count.to_le_bytes());
+        Ok(StagedBulk { pages: 1, params, param_len: 4 })
+    }
 }
 
 impl<A: ArchFaultCommit> SealedSegmentPager<1, A> {
@@ -386,6 +487,12 @@ impl<A: ArchFaultCommit> SealedSegmentPager<1, A> {
 impl<const PAGES: usize, A: ArchFaultCommit + IngressFrameSink> BulkPagePager
     for SealedSegmentPager<PAGES, A>
 {
+    fn receive_page(
+        &self, first_vpage: usize, fill: &mut PageReceiver<'_>,
+    ) -> Option<crate::Result<StagedBulk>> {
+        self.arch.supports_ingress().then(|| self.receive_one(first_vpage, fill))
+    }
+
     fn resolve(&self, fault_va: usize, dst_pfn: u32) -> Result<FaultResolution, PagerFaultError> {
         let seg_bytes = PAGES.checked_mul(PAGE_SIZE).ok_or(PagerFaultError::UnmappedSlot)?;
         let va_end = self.va_start.checked_add(seg_bytes).ok_or(PagerFaultError::UnmappedSlot)?;
@@ -446,14 +553,14 @@ impl<const PAGES: usize, A: ArchFaultCommit + IngressFrameSink> BulkPagePager
         if verified.header().typ != wire::RREAD || mapped_len > staged.data_len() as usize {
             return Err("pager_bridge: missing required image bytes");
         }
-        if first_vpage < self.base_vpage_idx || first_vpage.checked_add(pages).is_none_or(|end| end > PAGES) {
-            return Err("pager_bridge: staging outside segment");
-        }
-        let first = first_vpage - self.base_vpage_idx;
-        if self.mapped[first..first + pages].iter().any(|flag| flag.load(core::sync::atomic::Ordering::Acquire)) {
-            return Err("pager_bridge: cannot replace mapped frames");
+        self.check_range(first_vpage, pages)?;
+        let node = crate::mcslock::LockNode::new();
+        if self.keys.lock(&node).as_ref().is_none_or(|(_, generation)| *generation != session.recv_generation()) {
+            return Err("pager_bridge: receive generation changed");
         }
         let mut pfns = Vec::with_capacity(pages);
+        #[cfg(test)]
+        ingress_meter::record(pfns.capacity() * size_of::<u32>(), 0);
         for _ in 0..pages {
             let Some(pfn) = self.arch.alloc_cipher_frame() else {
                 for pfn in &pfns {

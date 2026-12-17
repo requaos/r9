@@ -257,14 +257,17 @@ impl StreamEngine {
                 committed: *offset,
             });
         }
+        let stream = self.streams.get_mut(stream_id).ok_or("stream is not open")?;
+        if stream.qid.path != qid.path {
+            return Err("stream file mismatch");
+        }
         if flags & msg::STREAM_CREDIT != 0 {
-            let stream = self.streams.get_mut(stream_id).ok_or("stream is not open")?;
             // An empty credit frame replenishes the full window; a nonzero
             // count extends it by that many bytes.
             stream.credit = if *count == 0 {
                 self.ceiling
             } else {
-                stream.credit.saturating_add(*count)
+                stream.credit.saturating_add(*count).min(self.ceiling)
             };
             return Ok(StreamReply {
                 data: Vec::new(),
@@ -283,39 +286,51 @@ impl StreamEngine {
         if flags & msg::STREAM_DATA == 0 {
             return Err("stream flag has no data");
         }
-        let stream = *self.streams.get(stream_id).ok_or("stream is not open")?;
         if *count > stream.credit {
             return Err("stream credit exceeded");
         }
-        if !data.is_empty() {
+        offset.checked_add(*count as u64).ok_or("stream offset overflow")?;
+        let volatile = vfs.volatility(&stream.qid) == VolatilityClass::Volatile;
+        let batch = wire::data_capacity(self.ceiling, wire::RSTREAM, volatile)
+            .min(crate::devmnt::BULK_BATCH_BYTES);
+        let (data, accepted) = if !data.is_empty() {
             if !stream.writable {
                 return Err("stream is not open for writing");
             }
-            if data.len() as u32 != *count {
+            if *offset != stream.committed {
+                return Err("stream write cursor mismatch");
+            }
+            if data.len() != *count as usize {
                 return Err("stream write count does not match the payload");
             }
-            let written = vfs.write(&stream.qid, *offset, data)?;
-            let credit = stream.credit.saturating_sub(written);
-            let committed = offset.saturating_add(written as u64);
-            let state = self.streams.get_mut(stream_id).ok_or("stream is not open")?;
-            state.credit = credit;
-            state.committed = committed;
-            return Ok(StreamReply { data: Vec::new(), credit, committed });
+            let chunk = &data[..data.len().min(crate::devmnt::BULK_BATCH_BYTES as usize)];
+            let written = vfs.write(&stream.qid, *offset, chunk)?;
+            if written as usize > chunk.len() {
+                return Err("stream write exceeds requested count");
+            }
+            stream.committed += written as u64;
+            (Vec::new(), written)
+        } else {
+            if !stream.readable {
+                return Err("stream is not open for reading");
+            }
+            let want = (*count).min(batch);
+            let data = vfs.read(&stream.qid, *offset, want)?;
+            if data.len() > want as usize {
+                return Err("stream read exceeds requested count");
+            }
+            let read = data.len() as u32;
+            if !stream.writable && read != 0 {
+                stream.committed = *offset + read as u64;
+            }
+            (data, read)
+        };
+        stream.credit -= accepted;
+        // Piggyback a fresh window when the next full batch would no longer fit.
+        if accepted != 0 && stream.credit < batch {
+            stream.credit = self.ceiling;
         }
-        if !stream.readable {
-            return Err("stream is not open for reading");
-        }
-        let volatile = vfs.volatility(&stream.qid) == VolatilityClass::Volatile;
-        let cap = wire::data_capacity(self.ceiling, wire::RSTREAM, volatile);
-        let want = (*count).min(cap);
-        let data = vfs.read(&stream.qid, *offset, want)?;
-        if data.len() > want as usize {
-            return Err("stream read exceeds requested count");
-        }
-        let credit = stream.credit.saturating_sub(data.len() as u32);
-        let state = self.streams.get_mut(stream_id).ok_or("stream is not open")?;
-        state.credit = credit;
-        Ok(StreamReply { data, credit, committed: stream.committed })
+        Ok(StreamReply { data, credit: stream.credit, committed: stream.committed })
     }
 }
 
@@ -1179,28 +1194,39 @@ impl ExportSession {
     }
 
     /// Serve one `Tstream` request (RFC §6.3.2): open, data, credit, fin.
-    /// The request's `fid_handle` names a qid path; the live export session
-    /// has no separate handle table in this seam, so the test tree uses the
-    /// qid path as the handle and the kernel path uses the same translation.
     fn handle_stream(
         &mut self,
         message: &Msg,
         _exts: &Exts<'_>,
         tag: u16,
-        _header_handle: [u8; 8],
+        header_handle: [u8; 8],
         vfs: &mut dyn ExportVfs,
         now: u64,
     ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
-        let Msg::Tstream { fid_handle, stream_id, .. } = message else {
+        let Msg::Tstream { fid_handle, stream_id, flags, data, .. } = message else {
             return Err(MntAuthError::Protocol);
         };
-        let path = u64::from_le_bytes(*fid_handle);
-        let qid = self
-            .fids
-            .values()
-            .copied()
-            .find(|q| q.path == path)
-            .unwrap_or(Qid { path, vers: 0, typ: 0 });
+        let qid = if header_handle == [0; 8] && self.fids.is_empty() && self.rbac.is_none() {
+            // The unmounted test seam names the qid directly.
+            Qid { path: u64::from_le_bytes(*fid_handle), vers: 0, typ: 0 }
+        } else {
+            let Some(fid) = StatefulHandle::from_wire(fid_handle).ok()
+                .filter(|_| *fid_handle == header_handle)
+                .and_then(|handle| meta_fid(&self.fid_meta, handle))
+            else {
+                return self.stream_error(tag, "bad stream handle", now);
+            };
+            let meta = &self.fid_meta[&fid];
+            if flags & msg::STREAM_DATA != 0 {
+                let access = if data.is_empty() { PermMask::READ } else { PermMask::WRITE };
+                if (self.rbac.is_some() && meta.opened && !meta.open_req_perms.contains(access))
+                    || self.check_fid_perm(meta, meta.open_req_perms.union(access)).is_err()
+                {
+                    return self.stream_error(tag, "permission denied", now);
+                }
+            }
+            meta.qid
+        };
         let volatile = vfs.volatility(&qid) == VolatilityClass::Volatile;
         match self.streams.serve(message, qid, vfs) {
             Ok(reply) => self.stream_reply(tag, *stream_id, reply, volatile, now),
