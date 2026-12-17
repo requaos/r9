@@ -352,7 +352,8 @@ pub fn decode_plain_frame(bytes: &[u8]) -> Option<Msg> {
             Msg::Rversion { tag, msize, version }
         });
     }
-    Msg::decode(bytes).map(|(message, _)| message)
+    let (message, used) = Msg::decode(bytes)?;
+    (used == bytes.len()).then_some(message)
 }
 
 fn exchange<RW: Read + Write>(
@@ -790,7 +791,7 @@ fn parse_r9cpu_compound_reply(body: &[u8]) -> Result<ParsedCpuGrant, HandshakeEr
     }
     let len = reader.u32()? as usize;
     let line = reader.bytes(len)?;
-    if !line.starts_with(R9CPU_ACK_PREFIX) {
+    if reader.pos != body.len() || !line.starts_with(R9CPU_ACK_PREFIX) {
         return Err(HandshakeError::MalformedR9CpuGrant);
     }
     let text = core::str::from_utf8(&line[R9CPU_ACK_PREFIX.len()..])
@@ -987,6 +988,24 @@ mod tests {
 
     struct TcpListenerSentinel {
         listener: TcpListener,
+    }
+
+    #[test]
+    fn clone_grant_rejects_bytes_past_the_final_rread_count() {
+        let ack = b"OK R9CPU1 sid=7 epoch=4 nonce=0123456789abcdef0123456789abcdef\n";
+        let mut reply = vec![4, 0, 111, 1, 0];
+        reply.extend_from_slice(&[0; 13 + 8]);
+        reply.push(113);
+        reply.extend_from_slice(&[0; 17]);
+        reply.extend_from_slice(&[119, 1, 0, 0, 0, 117]);
+        reply.extend_from_slice(&(ack.len() as u32).to_le_bytes());
+        reply.extend_from_slice(ack);
+        assert_eq!(parse_r9cpu_compound_reply(&reply).unwrap().cpu_session_id, 7);
+        reply.push(0);
+        assert!(matches!(
+            parse_r9cpu_compound_reply(&reply),
+            Err(HandshakeError::MalformedR9CpuGrant)
+        ));
     }
 
     #[test]

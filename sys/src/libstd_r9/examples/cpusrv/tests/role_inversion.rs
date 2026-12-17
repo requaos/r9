@@ -512,14 +512,16 @@ fn full_reverse_mount_rasterizes_draw_serves_mouse_cons_and_snarf() {
     walk(&mut child_pipe, 1, 7, b"dev");
     walk(&mut child_pipe, 7, 8, b"snarf");
     open(&mut child_pipe, 8, ORDWR);
-    write(&mut child_pipe, 8, b"hello snarf");
-    assert_eq!(clipboard.lock().expect("clipboard").as_str(), "hello snarf");
+    let mut snarf = vec![b'x'; 4095];
+    snarf.extend_from_slice(&[0, 0]);
+    write(&mut child_pipe, 8, &snarf);
+    assert_eq!(clipboard.lock().expect("clipboard").as_bytes(), snarf);
     assert_eq!(rpc(&mut child_pipe, Msg::Tclunk { tag: 8, fid: 8 }), Msg::Rclunk { tag: 8 });
 
     walk(&mut child_pipe, 1, 9, b"dev");
     walk(&mut child_pipe, 9, 10, b"snarf");
     open(&mut child_pipe, 10, 0);
-    assert_eq!(read(&mut child_pipe, 10, 64), b"hello snarf");
+    assert_eq!(read(&mut child_pipe, 10, 8192), snarf);
     assert_eq!(rpc(&mut child_pipe, Msg::Tclunk { tag: 9, fid: 10 }), Msg::Rclunk { tag: 9 });
 
     walk(&mut child_pipe, 1, 11, b"dev");
@@ -700,7 +702,9 @@ fn tampered_macs_and_replayed_nonces_fail_closed_over_a_stream() {
 
     // A tampered Payload MAC is refused.
     let (mut client, mut server) = mux_pair();
-    let mut packet = seal_frame(&mut client, MeshLane::BulkPage, 118, &[7; 64]);
+    let mut body = [7; 64];
+    body[12..16].copy_from_slice(&48u32.to_le_bytes());
+    let mut packet = seal_frame(&mut client, MeshLane::BulkPage, 118, &body);
     *packet.last_mut().expect("payload") ^= 0x80;
     write_lane_frame(&mut client_side, MeshLane::BulkPage, &packet).expect("write");
     let (lane, mut received) = read_frame(&mut server_side);

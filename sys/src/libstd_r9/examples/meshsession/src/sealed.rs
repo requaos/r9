@@ -4,7 +4,8 @@
 //! before each, as cpusrv's sealed lanes travel.
 //!
 //! Each direction is its own mux and key chain.  A data packet is a
-//! `Twrite`-typed frame on the metadata lane; a `Tclunk` frame with no body
+//! raw byte chunk under opcode 118 on the metadata lane, without a 9P
+//! `Twrite` parameter block; a `Tclunk` frame with no body
 //! is the writer's end of file; a `Tflush` frame with no body is a re-key:
 //! the writer moves to the next key after sending it, the reader after
 //! reading it, so nothing in flight is ever opened under the wrong key.
@@ -47,7 +48,7 @@ struct Chain {
 
 impl Chain {
     fn mux(&self) -> SealedAeadMux {
-        SealedAeadMux::bootstrap(&self.secret, &self.h, self.tx, self.rx, self.msize, false)
+        SealedAeadMux::bootstrap_byte_stream(&self.secret, &self.h, self.tx, self.rx, self.msize)
     }
 
     fn advance(&mut self) -> SealedAeadMux {

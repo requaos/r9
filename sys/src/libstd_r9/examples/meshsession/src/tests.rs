@@ -431,6 +431,48 @@ fn the_sealed_stream_carries_both_ways_and_ends() {
 }
 
 #[test]
+fn private_chunks_remain_raw_after_either_handshake_and_rekey() {
+    use crypto::lane::{Direction, MeshLane};
+    use r9term_proto::mux::{MuxError, SealedAeadMux, read_lane_frame};
+
+    for framing in [Framing::Raw, Framing::Ninep] {
+        let (c, s, cs, ss) =
+            run(framing, client_core(DOM, 3), DOM, server_core(None), "rexexec", 1);
+        let s = s.unwrap();
+        let mut strict = SealedAeadMux::bootstrap(
+            &s.secret,
+            &s.h0,
+            Direction::ServerToClient,
+            Direction::ClientToServer,
+            s.msize,
+            false,
+        );
+        let mut wire = Vec::new();
+        let mut writer = c.unwrap().sealed(cs, &mut wire).writer;
+        writer.set_rekey_after(3);
+        let mut expected = Vec::new();
+        for n in [17, 1, 15, 16, 4095, 4096, 4097] {
+            let mut chunk = vec![0xff; n];
+            chunk[n - 1] = 0;
+            writer.write_all(&chunk).unwrap();
+            expected.extend_from_slice(&chunk);
+        }
+        writer.close_write().unwrap();
+        drop(writer);
+        let mut packet = vec![0; s.msize as usize];
+        let (lane, size) = read_lane_frame(&mut &wire[..], &mut packet, s.msize).unwrap().unwrap();
+        assert_eq!((lane, packet[4], size), (MeshLane::Metadata, 118, 76 + 17));
+        assert!(matches!(strict.open(lane, &mut packet[..size]), Err(MuxError::SizeMismatch)));
+
+        let mut reader = s.sealed(&wire[..], ss).reader;
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received).unwrap();
+        assert_eq!(received, expected);
+        assert_eq!(reader.generation(), 2);
+    }
+}
+
+#[test]
 fn the_wire_is_not_the_plaintext() {
     let (c, s, cs, ss) = good_pair();
     let mut tap = Vec::new();

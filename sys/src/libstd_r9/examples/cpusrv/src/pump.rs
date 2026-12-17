@@ -37,7 +37,7 @@ use crypto::cert::CrlChecker;
 use crypto::lane::MeshLane;
 use r9_9p::{Msg, read_message, write_message};
 use r9term_proto::handshake::ReverseTermSession;
-use r9term_proto::mux::{FrameFlags, SealedAeadMux, read_lane_frame, write_lane_frame};
+use r9term_proto::mux::{SealedAeadMux, read_lane_frame, write_lane_frame};
 
 use crate::gen1_bridge::{
     ActiveCapEntry, BridgeError, classify_outbound_tmsg_lane, encode_term_cap_tlv, local_rversion,
@@ -202,7 +202,6 @@ pub fn start_server_pump<C: CrlChecker + Send + Sync + 'static>(
                     repack_r9term_reply_for_local_pipe(
                         frame.header.typ,
                         frame.header.tag,
-                        FrameFlags::is_page_aligned(frame.header.flags),
                         frame.body,
                     )?
                 };
