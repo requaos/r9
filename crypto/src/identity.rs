@@ -1,18 +1,21 @@
-//! Full-width mesh identifiers and the R9MC v2 / R9CRED02 contract.
+//! Full-width mesh identifiers, R9MC v2 / R9CRED02 credentials and R9CRL002 revocation.
 //!
 //! [`ParsedCredential`] checks framing, field bindings and canonical group commitments.
 //! Its claims are untrusted. Only [`ParsedCredential::verify`] checks the pinned chain,
 //! peer key, validity, revocation snapshot and delegated ceiling. [`VerifiedCredential`]
 //! exposes grants, before projection or local policy; it is not a session or capability.
 //!
-//! Existing protocols still use [`crate::cert`]. Switch producers, consumers, trust
-//! records and fixtures together once fresh domain CRLs and bounded transfers are
-//! available. A v2 error is terminal: no legacy decoding or anonymous fallback.
+//! [`VerifiedCrl::verify`] authenticates a complete domain list. [`CrlState::publish`]
+//! admits updates, and [`CrlState::fresh`] gates each use as a [`Revocations`] view.
+//! Existing protocols still use [`crate::cert`]. A v2 error is terminal: no legacy
+//! decoding or anonymous fallback.
 
 use core::{fmt, str::FromStr};
 
 mod credential;
+mod revocation;
 pub use credential::*;
+pub use revocation::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IdError {

@@ -8,6 +8,8 @@
 
 extern crate alloc;
 
+pub mod membership;
+
 use alloc::borrow::ToOwned;
 use alloc::collections::BTreeSet;
 use alloc::string::String;

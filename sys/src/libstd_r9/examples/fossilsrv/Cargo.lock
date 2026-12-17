@@ -345,6 +345,7 @@ name = "r9-rbac"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "ds",
 ]
 
 [[package]]
