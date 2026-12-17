@@ -22,7 +22,7 @@ crlsync -k /adm/mesh/login.keys 'r9=/adm/mesh' &
 # fbcons -p: after the login, a supervisor ends this session (hangup to
 # its note group) if the user's certificate is revoked or expires.
 bind '#p' /proc || echo -n
-while (! fbcons -p ) {
+while (! fbcons -p $pid ) {
 	coreutils sleep 1
 }
 user=`{cat '#c/hostowner'}
