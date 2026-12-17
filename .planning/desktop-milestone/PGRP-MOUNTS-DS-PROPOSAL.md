@@ -147,7 +147,8 @@ for the process snapshot only. The other headers stay at 1.
     sweep is updated for the v2 layout: 22..28 and 44..64, with 62..64
     now the slot's high half.
 
-**STOP on raising MAX_SNAP_NS_MOUNTS to 1,048,576.** It stays 512. The
+**STOP on raising MAX_SNAP_NS_MOUNTS to 1,048,576.** It was held at 512
+here. Section (e) below raises it to 8192, as the owner decided. The
 format above carries 1M, but two existing limits make a 1M-entry snapshot
 unreachable in practice:
 
@@ -200,6 +201,58 @@ the dirty map, not the snapshot. Full fd records stay at 4096 × 64 =
   target, and the snapshot carries only fd → mount_slot references. This
   is streamable once `ns_text` is served incrementally.
 
+### (e) The 8192 cap and the one-write refusal (owner decision, 2026-12-17)
+
+The owner chose option A. Commit `564a5769` (6 files, +119/−6) does the
+following:
+
+- **The cap.** `MAX_SNAP_NS_MOUNTS` = 8192. With typical paths a
+  snapshot then fits one 1 MiB write: 8192 entries at 32 to 40 B is
+  256 to 320 KiB, plus 256 KiB of fds at the 4096 cap.
+- **A new byte limit.** `MAX_SNAP_BYTES` = 1 MiB − IOHDRSZ = 1,048,552.
+  That is the largest single Twrite any r9 link negotiates, since devmnt's
+  `MSIZE_MAX` is 1 MiB. No memory cap is raised.
+- **Source side.** `encode_proc_snap_as` is where the encoded size is
+  first known. It refuses a stream over `MAX_SNAP_BYTES` as a whole with
+  `ESNAPTOOBIG` = "proc_mig: snapshot over 1048552 bytes, one 1 MiB 9P
+  write". `/proc/n/snap` reads return that error at every offset, so no
+  partial stream is ever served.
+  - The kernel's error strings are `&'static str`, so this one names the
+    limit, but not the actual size.
+  - A const assert keeps the number in the string equal to the constant.
+- **Target side (migd install).** `ProcSnapHeader::stream_len()` gives
+  the length the header declares. Before parsing any record, migd checks
+  it against what the write carried, with formatted errors naming both
+  sizes:
+  - "snap: snapshot is N bytes, over the 1048552-byte one-write limit"
+  - "snap: snapshot is N bytes but the write carried M; it must arrive in
+    one write of at most 1048552 bytes"
+  - Before this commit, a split write failed later as a generic
+    "truncated" error.
+- **Tests.**
+  - `the_mount_cap_is_8192_and_an_over_long_snapshot_is_refused`: 8192
+    short entries round trip; 8192 entries with 255-byte paths (about
+    4.1 MiB) are refused with `ESNAPTOOBIG`; 1900 long entries fit and
+    2000 do not.
+  - `counts_over_the_caps_are_refused`: 8193 entries are refused.
+  - migd `a_snapshot_too_long_for_one_write_is_refused_naming_its_size`:
+    an over-long snapshot and a split write are each refused with sizes
+    and limit named; 8192 short entries install.
+  - `migration_wire_test` now expects the 8192 cap.
+
+**The remaining gap is chunked transfer later (option B).** A namespace
+whose snapshot exceeds 1,048,552 bytes cannot be migrated. That is a
+table over 8192 entries, or fewer entries with long paths: about 1980 at
+255-byte paths. It now fails cleanly on both sides. Lifting this needs:
+
+- a per-open capture in devproc, served from a cached blob and freed at
+  clunk, so a read no longer re-captures the whole snapshot;
+- sequential-offset writes and an install-on-commit in migd;
+- a per-snapshot byte cap, which is the owner's to set.
+
+The table itself still accepts up to `MAX_NS_MOUNTS` (1M) entries for
+use on the node itself.
+
 ### fd scale
 
 MAX_SNAP_FDS and FD_LIMIT stay 4096, keeping the H23 tie, and arch
@@ -220,11 +273,16 @@ msize ≥ 256 KiB plus the rest of the snapshot.
 | da765074 | a2: growable head buckets | 3 files, +152/−12 |
 | ce0218d8 | b: MAX_NS_MOUNTS limit | 2 files, +142/−9 |
 | de83164f | c+d: snapshot wire v2 | 8 files, +297/−42 |
+| 564a5769 | e: 8192 cap, one-write refusal | 6 files, +119/−6 |
 
 `PGRP-MOUNTS-SCALE-kernel.diff` is `git diff 0245cf1b -- ds port aarch64
-x86_64 sys tools`: 11 files, +745/−116.
+x86_64 sys tools`: 13 files, +862/−120. It was regenerated after (e).
 
-- `cargo xtask test`: exit 0, 184 suites, 3661 passed, 0 failed.
+- After (e): `cargo xtask test` exited 0, with 184 suites, 3662 passed and
+  0 failed. All four clippy legs exited 0, with no new warnings. migd
+  `cargo test` passed in full, and its vfs suite went from 6 to 7 tests.
+  mig-verify showed the same 3 pre-existing failures.
+- Before (e): `cargo xtask test`: exit 0, 184 suites, 3661 passed, 0 failed.
   - The first run hit one failure in `qlock::tests::contenders_park_and_every_increment_lands`,
     a timing assertion ("some contender parked") on this loaded host.
     That file is untouched here. The test passed 5 of 5 times alone, and

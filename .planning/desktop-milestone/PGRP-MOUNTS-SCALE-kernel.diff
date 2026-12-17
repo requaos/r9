@@ -12,10 +12,22 @@ index cc02c793..32de6094 100644
              }
          }
 diff --git a/port/src/migration_wire.rs b/port/src/migration_wire.rs
-index 70d3d911..d62da818 100644
+index 70d3d911..c290e5aa 100644
 --- a/port/src/migration_wire.rs
 +++ b/port/src/migration_wire.rs
-@@ -520,14 +520,21 @@ impl RoaringContainerHdr {
+@@ -75,7 +75,10 @@ pub const MAX_DIRTY_SEGMENTS: u16 = 256;
+ pub const MAX_ROARING_STREAM_BYTES: u32 = 8 * 1024 * 1024;
+ pub const MAX_SNAP_THREADS: u16 = 256;
+ pub const MAX_SNAP_FDS: u16 = 4096;
+-pub const MAX_SNAP_NS_MOUNTS: u16 = 512;
++pub const MAX_SNAP_NS_MOUNTS: u16 = 8192;
++/// The longest `R9PSNAP1` stream: the target installs a snapshot in one
++/// Twrite, and devmnt's msize ceiling is 1 MiB less IOHDRSZ (24).
++pub const MAX_SNAP_BYTES: u32 = 1024 * 1024 - 24;
+ pub const MAX_GPU_RESOURCES: u32 = 4096;
+ pub const MAX_VENUS_REPLAY_BYTES: u32 = 16 * 1024 * 1024;
+ pub const MAX_VM_VCPUS: u16 = 64;
+@@ -520,14 +523,21 @@ impl RoaringContainerHdr {
  // 2. Process snapshot (`/proc/<pid>/snap`)
  // ---------------------------------------------------------------------------
  
@@ -39,7 +51,7 @@ index 70d3d911..d62da818 100644
      pub ureg_blob_bytes: u32,
      pub ns_blob_bytes: u32,
  }
-@@ -536,6 +543,12 @@ impl ProcSnapHeader {
+@@ -536,6 +546,12 @@ impl ProcSnapHeader {
      pub const LEN: usize = 64;
  
      pub fn encode(&self, out: &mut [u8]) -> Result<usize, MigWireError> {
@@ -52,7 +64,7 @@ index 70d3d911..d62da818 100644
          if out.len() < Self::LEN {
              return Err(MigWireError::BufferTooSmall { needed: Self::LEN, got: out.len() });
          }
-@@ -543,19 +556,36 @@ impl ProcSnapHeader {
+@@ -543,19 +559,44 @@ impl ProcSnapHeader {
  
          out[..Self::LEN].fill(0);
          out[0..8].copy_from_slice(&R9_PSNAP_MAGIC);
@@ -87,12 +99,20 @@ index 70d3d911..d62da818 100644
 +        Self::decode_versioned(buf).map(|(hdr, _)| hdr)
 +    }
 +
++    /// The whole stream's length as this header declares it.
++    pub fn stream_len(&self) -> u64 {
++        Self::LEN as u64
++            + self.ureg_blob_bytes as u64
++            + self.fd_count as u64 * SnapFdRecord::LEN as u64
++            + self.ns_blob_bytes as u64
++    }
++
 +    /// The header and the version it was written as (1 or 2).
 +    pub fn decode_versioned(buf: &[u8]) -> Result<(Self, u16), MigWireError> {
          if buf.len() < Self::LEN {
              return Err(MigWireError::BufferTooSmall { needed: Self::LEN, got: buf.len() });
          }
-@@ -563,24 +593,32 @@ impl ProcSnapHeader {
+@@ -563,24 +604,32 @@ impl ProcSnapHeader {
              return Err(MigWireError::BadMagic);
          }
          let ver = read_u16_le(buf, 8);
@@ -133,7 +153,7 @@ index 70d3d911..d62da818 100644
      }
  
      pub fn validate(&self) -> Result<(), MigWireError> {
-@@ -596,15 +634,15 @@ impl ProcSnapHeader {
+@@ -596,15 +645,15 @@ impl ProcSnapHeader {
                  max: MAX_SNAP_THREADS as u32,
              });
          }
@@ -153,7 +173,7 @@ index 70d3d911..d62da818 100644
                  max: MAX_SNAP_NS_MOUNTS as u32,
              });
          }
-@@ -643,7 +681,8 @@ pub const FD_KIND_LOCAL_DEV: u8 = 3;
+@@ -643,7 +692,8 @@ pub const FD_KIND_LOCAL_DEV: u8 = 3;
  pub struct SnapFdRecord {
      pub fd: u32,
      pub open_mode: u8,
@@ -163,7 +183,7 @@ index 70d3d911..d62da818 100644
      pub offset: u64,
      pub payload: SnapFdPayload,
  }
-@@ -660,7 +699,8 @@ impl SnapFdRecord {
+@@ -660,7 +710,8 @@ impl SnapFdRecord {
          out[..Self::LEN].fill(0);
          out[0..4].copy_from_slice(&self.fd.to_le_bytes());
          out[5] = self.open_mode;
@@ -173,7 +193,7 @@ index 70d3d911..d62da818 100644
          out[8..16].copy_from_slice(&self.offset.to_le_bytes());
  
          match self.payload {
-@@ -696,12 +736,12 @@ impl SnapFdRecord {
+@@ -696,12 +747,12 @@ impl SnapFdRecord {
          let fd = read_u32_le(buf, 0);
          let kind = buf[4];
          let open_mode = buf[5];
@@ -188,7 +208,7 @@ index 70d3d911..d62da818 100644
                  if buf[33] > 1 {
                      return Err(MigWireError::NonZeroReserved);
                  }
-@@ -713,11 +753,11 @@ impl SnapFdRecord {
+@@ -713,11 +764,11 @@ impl SnapFdRecord {
                  }
              }
              FD_KIND_STATELESS => {
@@ -202,7 +222,7 @@ index 70d3d911..d62da818 100644
                  SnapFdPayload::LocalSynthetic { dev_letter: buf[16], sub_kind: buf[17] }
              }
              other => return Err(MigWireError::InvalidFdRecordKind(other)),
-@@ -1439,6 +1479,7 @@ const _: [(); 64] = [(); DirtySegmentDesc::LEN];
+@@ -1439,6 +1490,7 @@ const _: [(); 64] = [(); DirtySegmentDesc::LEN];
  const _: [(); 16] = [(); RoaringContainerHdr::LEN];
  const _: [(); 64] = [(); ProcSnapHeader::LEN];
  const _: [(); 64] = [(); SnapFdRecord::LEN];
@@ -556,9 +576,18 @@ index 69d5b688..77001723 100644
      }
  
 diff --git a/port/src/proc_mig.rs b/port/src/proc_mig.rs
-index a098b549..43762b94 100644
+index a098b549..da5a47ed 100644
 --- a/port/src/proc_mig.rs
 +++ b/port/src/proc_mig.rs
+@@ -36,7 +36,7 @@ use crate::Result;
+ use crate::mcslock::{Lock, LockNode};
+ use crate::migration_wire::{
+     DIRTY_FLAG_CLEARED_ON_READ, DIRTY_FLAG_FROZEN_FINAL, DIRTY_FLAG_HAS_SHARED_SEG, DirtyDomain,
+-    DirtyMapHeader, DirtySegmentDesc, MAX_ROARING_STREAM_BYTES, MAX_SNAP_FDS, MAX_SNAP_NS_MOUNTS,
++    DirtyMapHeader, DirtySegmentDesc, MAX_ROARING_STREAM_BYTES, MAX_SNAP_BYTES, MAX_SNAP_FDS, MAX_SNAP_NS_MOUNTS,
+     MAX_SNAP_THREADS, MigArch, PROC_SEC_NOSWAP, PROC_SEC_PRIVATE, ProcSnapHeader,
+     RoaringContainerHdr, RoaringContainerKind, SEG_FLAG_SHARED, SEG_FLAG_VENTI_BACKED,
+     SnapFdRecord, validate_dirty_segment_set,
 @@ -148,7 +148,7 @@ impl ProcSnapThread {
  /// canonical spec (server/device path) and the mount point.
  #[derive(Clone, Debug, Eq, PartialEq)]
@@ -637,7 +666,7 @@ index a098b549..43762b94 100644
          ureg_blob_bytes: u32::try_from(ureg_blob.len())
              .map_err(|_| "proc_mig: thread blob too big")?,
          ns_blob_bytes: u32::try_from(ns_blob.len())
-@@ -510,7 +525,8 @@ pub fn encode_proc_snap(data: &ProcSnapData) -> Result<Vec<u8>> {
+@@ -510,13 +525,21 @@ pub fn encode_proc_snap(data: &ProcSnapData) -> Result<Vec<u8>> {
      };
  
      let mut out = vec![0u8; ProcSnapHeader::LEN];
@@ -647,8 +676,21 @@ index a098b549..43762b94 100644
      out.extend_from_slice(&ureg_blob);
      out.extend_from_slice(&fd_records);
      out.extend_from_slice(&ns_blob);
++    if out.len() > MAX_SNAP_BYTES as usize {
++        return Err(ESNAPTOOBIG);
++    }
+     Ok(out)
+ }
+ 
++/// A snapshot too long for the one write a target installs it from.
++pub const ESNAPTOOBIG: &str = "proc_mig: snapshot over 1048552 bytes, one 1 MiB 9P write";
++const _: () = assert!(MAX_SNAP_BYTES == 1_048_552, "ESNAPTOOBIG names the limit");
++
+ // ---------------------------------------------------------------------------
+ // 8-byte padding
+ // ---------------------------------------------------------------------------
 diff --git a/port/tests/migration_wire_test.rs b/port/tests/migration_wire_test.rs
-index 5f25b055..d6ea709a 100644
+index 5f25b055..762f7775 100644
 --- a/port/tests/migration_wire_test.rs
 +++ b/port/tests/migration_wire_test.rs
 @@ -368,23 +368,26 @@ fn mig_wire_rejects_nonzero_reserved_padding_on_every_struct() {
@@ -684,6 +726,17 @@ index 5f25b055..d6ea709a 100644
          expect_nonzero_reserved_at(&local, off, SnapFdRecord::decode);
      }
  
+@@ -809,8 +812,8 @@ fn mig_wire_proc_snap_enforces_counts_and_alignments() {
+     assert_eq!(hdr.validate(), Err(MigWireError::CountExceedsCeiling { count: 4097, max: 4096 }));
+ 
+     let mut hdr = proc_snap();
+-    hdr.ns_mount_count = 513;
+-    assert_eq!(hdr.validate(), Err(MigWireError::CountExceedsCeiling { count: 513, max: 512 }));
++    hdr.ns_mount_count = 8193;
++    assert_eq!(hdr.validate(), Err(MigWireError::CountExceedsCeiling { count: 8193, max: 8192 }));
+ 
+     let mut hdr = proc_snap();
+     hdr.ureg_blob_bytes = 7;
 @@ -825,6 +828,66 @@ fn mig_wire_proc_snap_enforces_counts_and_alignments() {
      assert_eq!(hdr.validate(), Err(MigWireError::UnknownFlags(hdr.proc_sec_flags)));
  }
@@ -1153,19 +1206,19 @@ index 00000000..bd76b2c0
 +}
 diff --git a/port/tests/proc_snap_wire_v2_test.rs b/port/tests/proc_snap_wire_v2_test.rs
 new file mode 100644
-index 00000000..fa4059f3
+index 00000000..ce7f0e2d
 --- /dev/null
 +++ b/port/tests/proc_snap_wire_v2_test.rs
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,161 @@
 +//! `/proc/<pid>/snap` wire v2: u32 fd and mount counts in the header and
 +//! u32 mount slots in the records, with v1 streams still decoded.
 +
 +use port::fid::{StatefulHandle, VolatilityClass};
 +use port::migration_wire::{
-+    MAX_SNAP_FDS, MAX_SNAP_NS_MOUNTS, MigArch, PSNAP_WIRE_V1, PSNAP_WIRE_VERSION, ProcSnapHeader,
++    MAX_SNAP_BYTES, MAX_SNAP_FDS, MAX_SNAP_NS_MOUNTS, MigArch, PSNAP_WIRE_V1, PSNAP_WIRE_VERSION, ProcSnapHeader,
 +    SnapFdPayload, SnapFdRecord,
 +};
-+use port::proc_mig::{NsMountEntry, ProcSnapData, ProcSnapThread, encode_proc_snap, encode_proc_snap_as};
++use port::proc_mig::{ESNAPTOOBIG, NsMountEntry, ProcSnapData, ProcSnapThread, encode_proc_snap, encode_proc_snap_as};
 +
 +fn mounts(n: u32, first_slot: u32) -> Vec<NsMountEntry> {
 +    (0..n)
@@ -1285,6 +1338,32 @@ index 00000000..fa4059f3
 +    assert_eq!(NsMountEntry::decode(&bad), Err("proc_mig: malformed mount record"));
 +}
 +
++/// 8192 mount entries is the cap and fits one write with typical paths;
++/// the same count with 255-byte paths is over MAX_SNAP_BYTES and refused
++/// whole, never truncated.
++#[test]
++fn the_mount_cap_is_8192_and_an_over_long_snapshot_is_refused() {
++    assert_eq!(MAX_SNAP_NS_MOUNTS, 8192);
++    assert_eq!(MAX_SNAP_BYTES, 1024 * 1024 - port::devmnt::IOHDRSZ);
++    let full = data(mounts(8192, 0), Vec::new());
++    let blob = encode_proc_snap(&full).unwrap();
++    assert!(blob.len() <= MAX_SNAP_BYTES as usize);
++    assert_eq!(decode(&blob).2, full.ns_mounts);
++
++    let long = |n: u32| {
++        let mut m = mounts(n, 0);
++        for e in &mut m {
++            e.spec.resize(255, b'x');
++            e.mount_point.resize(255, b'y');
++        }
++        data(m, Vec::new())
++    };
++    assert_eq!(encode_proc_snap(&long(8192)), Err(ESNAPTOOBIG));
++    assert!(ESNAPTOOBIG.contains(&MAX_SNAP_BYTES.to_string()), "the error names the limit");
++    assert!(encode_proc_snap(&long(1900)).unwrap().len() <= MAX_SNAP_BYTES as usize);
++    assert_eq!(encode_proc_snap(&long(2000)), Err(ESNAPTOOBIG));
++}
++
 +#[test]
 +fn counts_over_the_caps_are_refused() {
 +    let over = data(mounts(MAX_SNAP_NS_MOUNTS as u32 + 1, 0), Vec::new());
@@ -1305,6 +1384,94 @@ index 02924b1a..effd8b46 100644
              ns_mount_count: 2,
              ureg_blob_bytes: ureg_bytes,
              ns_blob_bytes: self.ns_blob.len() as u32,
+diff --git a/sys/src/libstd_r9/examples/migd/src/vfs.rs b/sys/src/libstd_r9/examples/migd/src/vfs.rs
+index c30e53e3..ff642089 100644
+--- a/sys/src/libstd_r9/examples/migd/src/vfs.rs
++++ b/sys/src/libstd_r9/examples/migd/src/vfs.rs
+@@ -430,6 +430,17 @@ impl<T: MigTarget> MigFs<T> {
+             return Err("snap: shorter than ProcSnapHeader".to_string());
+         }
+         let header = ProcSnapHeader::decode(data).map_err(|e| format!("snap: {e:?}"))?;
++        let total = header.stream_len();
++        let limit = port::migration_wire::MAX_SNAP_BYTES;
++        if total > limit as u64 {
++            return Err(format!("snap: snapshot is {total} bytes, over the {limit}-byte one-write limit"));
++        }
++        if (data.len() as u64) < total {
++            return Err(format!(
++                "snap: snapshot is {total} bytes but the write carried {}; it must arrive in one write of at most {limit} bytes",
++                data.len()
++            ));
++        }
+         let (fds, ns_start) = self.decode_fds(&header, data)?;
+         let ns_len = header.ns_blob_bytes as usize;
+         let ns_end =
+diff --git a/sys/src/libstd_r9/examples/migd/tests/vfs.rs b/sys/src/libstd_r9/examples/migd/tests/vfs.rs
+index 2f4e961a..a69c91a8 100644
+--- a/sys/src/libstd_r9/examples/migd/tests/vfs.rs
++++ b/sys/src/libstd_r9/examples/migd/tests/vfs.rs
+@@ -401,3 +401,61 @@ fn commit_without_reclaim_ram_overflow_snap_oom_and_unopened_new_are_rejected()
+         "commit without Treclaim(LIVE_SWAP) on stateful FD must fail closed"
+     );
+ }
++
++/// A snapshot that cannot travel in one write is refused with its size and
++/// the limit: one past MAX_SNAP_BYTES by long mount paths, and one whose
++/// write carried only part of what its header declares.
++#[test]
++fn a_snapshot_too_long_for_one_write_is_refused_naming_its_size() {
++    use port::migration_wire::MAX_SNAP_BYTES;
++    use port::proc_mig::NsMountEntry;
++
++    let target = SimTarget::new(MigArch::X86_64, 4096);
++    let mut fs = MigFs::new(target);
++    let mut new = open(&mut fs, &[b"sessions", b"new"], OWRITE);
++    write_all(
++        &mut fs,
++        &mut new,
++        format!("begin arch=x86_64 pid=9 sec_flags=0 mm_epoch=1 key={}\n", key_hex()).as_bytes(),
++    );
++    let snapshot = |count: u32, path_len: usize| {
++        let mut ns_blob = Vec::new();
++        for i in 0..count {
++            let mut spec = format!("/srv/{i}/").into_bytes();
++            spec.resize(path_len, b'x');
++            NsMountEntry { mount_slot: i, flags: 0, spec: spec.clone(), mount_point: spec }
++                .encode(&mut ns_blob)
++                .unwrap();
++        }
++        let header = ProcSnapHeader {
++            arch: MigArch::X86_64,
++            proc_sec_flags: 0,
++            pid: 9,
++            thread_count: 1,
++            fd_count: 0,
++            ns_mount_count: count,
++            ureg_blob_bytes: 0,
++            ns_blob_bytes: ns_blob.len() as u32,
++        };
++        let mut bytes = vec![0u8; ProcSnapHeader::LEN];
++        header.encode(&mut bytes).unwrap();
++        bytes.extend_from_slice(&ns_blob);
++        bytes
++    };
++
++    let mut snap = open(&mut fs, &[b"sessions", b"1", b"snap"], OWRITE);
++    let long = snapshot(8192, 255);
++    assert!(long.len() > MAX_SNAP_BYTES as usize);
++    let err = fs.write(&mut snap, 0, &long).expect_err("an over-long snapshot is refused");
++    let err = format!("{err:?}");
++    assert!(err.contains(&format!("snapshot is {} bytes", long.len())), "{err}");
++    assert!(err.contains(&format!("over the {MAX_SNAP_BYTES}-byte one-write limit")), "{err}");
++
++    let split = snapshot(2000, 100);
++    let err = fs.write(&mut snap, 0, &split[..8192]).expect_err("a partial write is refused");
++    let err = format!("{err:?}");
++    assert!(err.contains(&format!("snapshot is {} bytes but the write carried 8192", split.len())), "{err}");
++    assert!(err.contains(&format!("at most {MAX_SNAP_BYTES} bytes")), "{err}");
++
++    write_all(&mut fs, &mut snap, &snapshot(8192, 8));
++}
 diff --git a/x86_64/src/proc_mig.rs b/x86_64/src/proc_mig.rs
 index d4aaa130..1ccfc7fe 100644
 --- a/x86_64/src/proc_mig.rs
