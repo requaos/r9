@@ -203,6 +203,7 @@ fn scan_and_stage_exact_credentials_even_if_file_replaced_during_comparison() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod protected {
     use super::*;
+    use crypto::noise_ik::{Dh25519, X25519, v2 as noise};
     use enroll::provision_v2::{
         Error, PendingIdentity, Publication, PublishError, VAULT_NAME, provision,
     };
@@ -210,6 +211,8 @@ mod protected {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    const GATEWAY: [u8; 32] = [0x63; 32];
 
     struct Attempt {
         f: Fixture,
@@ -223,6 +226,8 @@ mod protected {
     impl Attempt {
         fn stage(name: &str, serial: u64) -> Self {
             let f = Fixture::new(name);
+            let gateway = credential(Subject::Node, 2, X25519.pubkey_from_secret(&GATEWAY));
+            fs::write(f.0.join("gateway"), gateway).unwrap();
             let pending = PendingIdentity::generate().unwrap();
             let public = pending.public_key();
             let bytes = credential(Subject::User(Uid::new(UID).unwrap()), serial, public);
@@ -330,6 +335,95 @@ mod protected {
         );
         assert!(matches!(a.publish(&login, &dir, now), Err(Error::Intake(_))));
         assert_eq!(fs::read(&path).unwrap(), second);
+    }
+
+    #[test]
+    fn provisioned_vault_dials_only_while_the_login_and_gateway_remain_current() {
+        let a = Attempt::stage("dial", u64::MAX);
+        let pin = root(&SEED);
+        let dir = a.destination();
+        let path = dir.join(VAULT_NAME);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let mut login = a.login();
+        a.publish(&login, &dir, now).unwrap();
+        let users = format!("{UID}:alice::\n");
+        let sig = directory::sign(&pin, 1, users.as_bytes(), &SEED).unwrap();
+        let unlock = || v2::Unlock {
+            path: &path,
+            passphrase: b"synthetic",
+            user: "alice",
+            users: users.as_bytes(),
+            signature: &sig,
+            now_unix: now,
+        };
+        let gateway = fs::read(a.f.0.join("gateway")).unwrap();
+        let server_state = a.login();
+        let (_, root, crl, epoch_floor) = server_state.enrollment_state();
+        let server = noise::Server {
+            local: noise::Local {
+                secret: &GATEWAY,
+                psk: &[9; 32],
+                credential: &gateway,
+                trust: noise::Trust { pin: root, crl, epoch_floor },
+            },
+            foreign: None,
+            policy: noise::Policy { domain: pin.domain, sequence: 1, provider_slot: 0 },
+        };
+        let exchange = |login: &v2::LoginVault, i: u8| {
+            let (pending, msg1) = login
+                .begin_dial(
+                    ParsedCredential::from_bytes(&gateway).unwrap(),
+                    &[9; 32],
+                    now,
+                    noise::Secret::new([i; 32]),
+                    noise::Salt::new([i; 8]),
+                )
+                .unwrap();
+            let (reply, accepted) = server
+                .respond(
+                    now,
+                    noise::Secret::new([i + 1; 32]),
+                    noise::Secret::new([i + 2; 32]),
+                    &msg1,
+                    |proof| {
+                        let peer = proof.peer();
+                        assert_eq!(
+                            peer.principal(),
+                            Principal::User(pin.domain, Uid::new(UID).unwrap())
+                        );
+                        assert!(peer.grants_group(pin.domain, Gid(4294967297)));
+                        proof.allow(
+                            peer.principal(),
+                            (peer.leaf().fields.reference, None),
+                            0,
+                            1,
+                            (pin.domain, peer.granted_groups()),
+                        )
+                    },
+                )
+                .unwrap();
+            assert_eq!(accepted.peer_credential(), a.bytes);
+            (pending, reply, accepted)
+        };
+        login.unlock(unlock()).unwrap();
+        let (pending, reply, accepted) = exchange(&login, 11);
+        let result = pending.finish(&login, &[9; 32], now, &reply).unwrap();
+        assert_eq!(*result.session_secret, *accepted.outcome.session_secret);
+        assert_eq!(result.token(), accepted.outcome.token());
+        let (pending, reply, _) = exchange(&login, 21);
+        login.lock();
+        login.unlock(unlock()).unwrap();
+        assert_eq!(pending.finish(&login, &[9; 32], now, &reply).err(), Some(noise::Error::Denied));
+        let (pending, reply, _) = exchange(&login, 31);
+        let refs = IdSet64::from_sorted_unique(&[2]).unwrap();
+        let newer = CrlFields { seq: 13, current_epoch: 6, min_valid_epoch: 1 }
+            .sign(&pin, &IdSet64::new(), &[(pin.key.issuer_id, &refs)], &SEED)
+            .unwrap();
+        login.publish_crl(&newer, now, now).unwrap();
+        assert!(matches!(
+            pending.finish(&login, &[9; 32], now, &reply),
+            Err(noise::Error::Credential(CredentialError::RevokedCertificate(_)))
+        ));
     }
 
     #[test]
