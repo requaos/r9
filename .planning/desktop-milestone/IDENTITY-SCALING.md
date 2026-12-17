@@ -1,6 +1,6 @@
 # ID-SCALE — mesh identity scaling before K-L2
 
-**Status:** IS-0 draft 1, IS-DS and IS-1/2/3 libraries through `5c3447cc`; IS-4 signed directory, membership compiler and enrollment codecs integrated at `1b75628a` (2026-12-17). Producer and consumer cutover remains pending. See [identity envelopes and operating limits](IDENTITY-WIRE.md) and [set contract](../../ds/IDSET64.md). **Blocks:** final K-L2 identity ABI, identified snapshot v3 layout, kernel integration and live migration. The session lifecycle decisions in [LOGIN-MESH-DESIGN.md §10](LOGIN-MESH-DESIGN.md#10-kernel-needs-portsrc-owner-approval-required) stand. `proposal/kl2-principal` at `76137fc2` is a behavioural prototype; do not apply its kernel patch as the final layout.
+**Status:** IS-0 draft 1, IS-DS and IS-1/2/3 libraries through `5c3447cc`; IS-4 staged through `2d58982a` (2026-12-17). Default producer and consumer cutover remains pending. See [identity envelopes and operating limits](IDENTITY-WIRE.md) and [set contract](../../ds/IDSET64.md). **Blocks:** final K-L2 identity ABI, identified snapshot v3 layout, kernel integration and live migration. The session lifecycle decisions in [LOGIN-MESH-DESIGN.md §10](LOGIN-MESH-DESIGN.md#10-kernel-needs-portsrc-owner-approval-required) stand. `proposal/kl2-principal` at `76137fc2` is a behavioural prototype; do not apply its kernel patch as the final layout.
 
 ## Required outcome
 
@@ -68,6 +68,12 @@ IS-DS and IS-1 can proceed in parallel. IS-2 and IS-3 can then share those found
 
 - [Identity wire draft](IDENTITY-WIRE.md) §§1–7 covers issuance and rotation, typed callers, certificate and CRL signatures, grant and RPC framing, offline enrollment, RBAC, migration and narrowing boundaries. [Reference vectors](../../crypto/tests/identity_envelopes.rs) pin certificate, CRL and offline file/QR bytes.
 - [Budget evidence](IDENTITY-WIRE.md#8-budgets-and-evidence) includes the largest serialized envelopes and a reproducible `ds/` storage baseline. Validate peak decode cost and concurrent publication on actual targets before enabling new writers. Transport segmentation and the offline file path are implementation requirements, not delivered by these fixtures.
+
+## IS-4 consumer checkpoint — 2026-12-17
+
+`2d58982a` combines the [publication store](IS4-PUBLICATION.md), [Factotum consumer](IS4-FACTOTUM.md), [file enrollment](IS4-CLIENTS.md) and [segmented transport](IS4-SEGMENTS.md). Both factotum and meshsession use the standalone framing crate. Host checks: 219 passed and 1 ignored across factotum, meshsession, enroll, cpusrv and domctl with `invite-v2`; 10 store tests and 5 framing tests passed. ARM64 and x86-64 `cargo xtask std` builds passed for factotum, enroll, cpusrv and default domctl. The new domctl producer is a host feature.
+
+The [offline integration test](../../sys/src/libstd_r9/examples/enroll/tests/offline_v2.rs) scans the rendered QR, stages the exact public companion, adds a synthetic protected vault in the test directory, unlocks through Factotum, distinguishes GID `4294967297` from 1, then verifies that a new signed CRL rejects that specific issuer-qualified leaf. This does not exercise live provisioning. Still required: independent checkpoint and rotation wiring, target storage guarantees, protected provisioning and companion publication, local-only stale-CRL handling, a real variable-length Noise verifier behind the segmented callbacks, online claims, consumer selection and target integration. No fallback to v1 on v2 failure.
 
 ## Integration record — 2026-12-17
 
