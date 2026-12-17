@@ -149,7 +149,7 @@ fn run() -> Result<(), String> {
 }
 
 fn read_ctl(path: &str) -> String {
-    match fs::read_to_string(path) {
+    match fs::File::open(path).and_then(beacon::read_ctl_rows) {
         Ok(text) => text,
         Err(e) => {
             eprintln!("discover: {path}: {e}");

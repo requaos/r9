@@ -60,10 +60,12 @@ if {$role eq "a"} {
     stage A ramfs-prompt {\n% }
     send "echo ramfs-ok >/tmp/ramfs.probe; cat /tmp/ramfs.probe\r"
     stage A ramfs-mounted {\nramfs-ok\r}
+    stage A probe-prompt {\n% }
     send "$env(R9_FACTOTUM) -s factotum -m /mnt\r"
-    after 2000
-    send "ls /mnt/factotum/rpc >/dev/null; echo F-OK\r"
+    stage A factotum-prompt {\n% }
+    send "ls /mnt/factotum/rpc >/dev/null && echo F-OK\r"
     stage A factotum {\nF-OK\r}
+    stage A rpc-prompt {\n% }
     load_feed A $env(R9_A_FEED) A
     send "cd /mnt; echo -n 10 > /env/meshscale; echo CD-OK\r"
     stage A cd {\nCD-OK\r}
@@ -131,10 +133,12 @@ send "$env(R9_RAMFS)\r"
 stage B ramfs-prompt {\n% }
 send "echo ramfs-ok >/tmp/ramfs.probe; cat /tmp/ramfs.probe\r"
 stage B ramfs-mounted {\nramfs-ok\r}
+stage B probe-prompt {\n% }
 send "$env(R9_FACTOTUM) -s factotum -m /mnt\r"
-after 2000
-send "ls /mnt/factotum/rpc >/dev/null; echo F-OK\r"
+stage B factotum-prompt {\n% }
+send "ls /mnt/factotum/rpc >/dev/null && echo F-OK\r"
 stage B factotum {\nF-OK\r}
+stage B rpc-prompt {\n% }
 load_feed B $env(R9_B_FEED) B
 send "cd /mnt; echo -n 10 > /env/meshscale; echo CD-OK\r"
 stage B cd {\nCD-OK\r}

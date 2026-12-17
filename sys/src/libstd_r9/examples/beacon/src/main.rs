@@ -162,7 +162,7 @@ fn run() -> Result<(), String> {
 }
 
 fn read_ctl(path: &str) -> String {
-    match fs::read_to_string(path) {
+    match File::open(path).and_then(beacon::read_ctl_rows) {
         Ok(text) => {
             println!("beacon: {path} {} bytes", text.len());
             text
