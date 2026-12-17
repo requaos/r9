@@ -9,6 +9,7 @@ use r9_identity_store::{Pair, PolicyLimits, RECEIPT_LEN};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -101,6 +102,17 @@ impl Endpoint {
     }
 }
 
+fn worker() {
+    let mut data = [0; 2];
+    let mut input = std::io::stdin().lock();
+    input.read_exact(&mut data).unwrap();
+    assert_eq!(&data, b"ok");
+    let mut output = std::io::stdout().lock();
+    output.write_all(&data).unwrap();
+    output.flush().unwrap();
+    assert_eq!(input.read(&mut [0]).unwrap(), 0);
+}
+
 fn run(root: &Path, channel: &Path, phase: &str) {
     let load = |name: &str| fs::read(root.join(name)).unwrap();
     let key = load("witness.pub").try_into().unwrap();
@@ -151,7 +163,14 @@ fn run(root: &Path, channel: &Path, phase: &str) {
     for service in [Service::Cpu, Service::Import] {
         let Accepted { session, session_secret, cap_token } =
             endpoint.login(&mut live, service).unwrap();
-        let (mut reader, writer) = std::io::pipe().unwrap();
+        let mut child = Command::new(std::env::args().next().unwrap())
+            .arg("worker")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let writer = child.stdin.take().unwrap();
+        let mut reader = child.stdout.take().unwrap();
         let resources = Arc::new(Mutex::new(Some((writer, session_secret, cap_token))));
         let close = resources.clone();
         let login = live
@@ -183,14 +202,17 @@ fn run(root: &Path, channel: &Path, phase: &str) {
         if service == Service::Import {
             live.detach(login).unwrap();
         }
-        peers.push((login, service, reader, resources));
+        println!("is4live: {service:?} worker pid={}", child.id());
+        peers.push((login, service, reader, resources, child));
     }
     println!("is4live: Noise CPU active import detached uid={WIDE} gid={IMPORT}");
     receive(channel, &key);
     assert_eq!(live.tick(Some(&new)).unwrap(), 2);
-    for (login, service, mut reader, resources) in peers {
+    for (login, service, mut reader, resources, mut child) in peers {
         assert!(resources.lock().unwrap().is_none());
         assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+        assert!(child.wait().unwrap().success());
+        println!("is4live: {service:?} worker stopped pid={}", child.id());
         assert!(
             live.dispatch(login, service, "ada", |_| -> Result<(), String> {
                 panic!("revoked dispatch")
@@ -209,6 +231,7 @@ fn run(root: &Path, channel: &Path, phase: &str) {
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("worker") => worker(),
         #[cfg(not(target_os = "r9"))]
         Some("provision") => {
             provision::create(Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]))

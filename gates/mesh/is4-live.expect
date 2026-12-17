@@ -38,8 +38,13 @@ stage ramfs {\n% }
 if {$env(R9_BOOT) == 1} {
     send "/arm64/bin/is4live live /is4 /tmp/current\r"
     regexp {pid=([0-9]+)} [stage active {is4live: pid=[0-9]+ restart=false}] -> first
+    regexp {pid=([0-9]+)} [stage cpu {is4live: Cpu worker pid=[0-9]+\r}] -> cpu
+    regexp {pid=([0-9]+)} [stage import {is4live: Import worker pid=[0-9]+\r}] -> import
+    if {$cpu == $import} { finish 1 }
     stage admitted {is4live: Noise CPU active import detached uid=9007199254740993 gid=4294967297}
     update
+    stage cpu-stopped "is4live: Cpu worker stopped pid=$cpu\r"
+    stage import-stopped "is4live: Import worker stopped pid=$import\r"
     stage revoked {is4live: revoked active=1 detached=1 EOF=2 denied=2}
     stage clean "process $first exited: \"\""
     stage prompt {\n% }
