@@ -2,6 +2,8 @@
 
 use alloc::vec::Vec;
 
+pub mod lz4;
+
 pub const PAGE: usize = crate::lz4::LZ4_PAGE_SIZE;
 pub const MAX_CHUNKS: usize = 8;
 pub const MAX_LOGICAL: usize = PAGE * MAX_CHUNKS;
