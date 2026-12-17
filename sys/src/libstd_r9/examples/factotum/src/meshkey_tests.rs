@@ -5,7 +5,7 @@ use crate::keyring::KeyRing;
 use crate::rpc::{FsState, LogBuf, ctl_write, read_key_list, rpc_read, rpc_write};
 use crate::vault::{KdfParams, unlock};
 use crate::wire::{TICKETLEN, TICKREQLEN};
-use crypto::cert::{Ed25519Signer, MESH_CERT_VERSION, authority_binding_id};
+use crypto::cert::{DalekEd25519, Ed25519Signer, MESH_CERT_VERSION, authority_binding_id};
 use crypto::noise_ik::node_id_from_pubkey;
 
 const DOM: &str = "lab.r9";
@@ -279,7 +279,27 @@ fn install_verifies_a_delegated_issuer() {
         hex(&sub_sign)
     );
     core.ctl(&line).expect("install via the delegate");
-    assert!(!core.listing().contains("subca"), "the chain is checked, not stored");
+    let listing = core.listing();
+    assert!(
+        listing.contains(&format!("subca={}", hex(&sub.to_bytes())))
+            && listing.contains(&format!("subca_pub={}", hex(&sub_sign))),
+        "the delegate is kept for noise_ik to present: {listing}"
+    );
+
+    core.env.writable = true;
+    core.ctl(&format!("key proto=mesh_peer dom={DOM} !psk={}", hex(&[0x41; 32]))).unwrap();
+    core.ctl(&format!("seal dom={DOM} vault=/v !passphrase=pw")).expect("seal");
+    let raw = core.env.files.get("/v").unwrap().clone();
+    let mut fresh = Core::new(true);
+    fresh.env.files.insert("/v".into(), raw.clone());
+    unlock(&mut fresh.ctx(), "/v", b"pw", None).expect("a delegated identity unlocks");
+    assert!(fresh.listing().contains(&format!("subca={}", hex(&sub.to_bytes()))));
+
+    let mut revoked = Core::new(true);
+    revoked.ctl(&format!("key proto=mesh_crl dom={DOM} serials=502 floor=0")).unwrap();
+    revoked.env.files.insert("/v".into(), raw);
+    let err = unlock(&mut revoked.ctx(), "/v", b"pw", None).unwrap_err();
+    assert!(err.contains("RevokedSerial(502)"), "a revoked delegate does not unlock: {err}");
 }
 
 #[test]

@@ -332,6 +332,69 @@ fn a_missing_group_is_refused_before_message_2() {
     assert!(s.err().unwrap().contains("cpu_access"));
 }
 
+/// A client whose certificate delegate 502 issued, keeping the delegate.
+fn delegated_client_core() -> Core {
+    use crypto::cert::authority_binding_id;
+    let sub_seed = [0x61; 32];
+    let sub_sign = DalekEd25519.pubkey_from_seed(&sub_seed);
+    let sub_x = X25519.pubkey_from_secret(&[0x62; 32]);
+    let sub_hex = cert_hex(DOM, 502, 1006, u64::MAX, CertFlags::AUTHORITY);
+    let mut sub = MeshCert::from_bytes(&unhex(&sub_hex)).unwrap();
+    sub.node_id = authority_binding_id(&sub_x, &sub_sign);
+    sub.static_x25519_pub = sub_x;
+    sub.sign_in_place(&DalekEd25519, &AUTHORITY_SEED);
+    let leaf_hex = cert_hex(DOM, 701, 1001, 3, CertFlags::NODE | CertFlags::USER);
+    let mut leaf = MeshCert::from_bytes(&unhex(&leaf_hex)).unwrap();
+    leaf.issuer_key_id_le = 502u16.to_le_bytes();
+    leaf.sign_in_place(&DalekEd25519, &sub_seed);
+    let mut c = Core::new(0x8765_4321);
+    c.ctl(&format!(
+        "key proto=mesh_id role=client dom={DOM} !priv={} cert={} subca={} subca_pub={}",
+        hex(&CLIENT_SEED),
+        hex(&leaf.to_bytes()),
+        hex(&sub.to_bytes()),
+        hex(&sub_sign)
+    ));
+    c.ctl(&format!(
+        "key proto=mesh_peer dom={DOM} node={} rs={} !psk={}",
+        server_node(),
+        hex(&X25519.pubkey_from_secret(&SERVER_SEED)),
+        hex(&PSK)
+    ));
+    c
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+}
+
+#[test]
+fn a_delegated_certificate_is_served_over_both_framings() {
+    for framing in [Framing::Raw, Framing::Ninep] {
+        let (c, s, _, _) =
+            run(framing, delegated_client_core(), DOM, server_core(None), "rexexec", 1);
+        let (c, s) = (c.expect("client"), s.expect("server"));
+        assert_eq!(c.h0(), s.h0(), "{framing:?}: one transcript");
+        assert_eq!(*c.secret, *s.secret);
+        let id = &s.identity;
+        assert_eq!((id.principal_uid, id.leaf_serial), (1001, 701), "{framing:?}: the leaf");
+        assert_eq!((id.delegated_parent_serial, id.delegated_parent_uid), (502, 1006));
+        let live = crate::crl::revoked(
+            &crypto::cert::RoaringCrl {
+                serials: crypto::cert::RoaringSet::from_values([502]),
+                ..Default::default()
+            },
+            id,
+        );
+        assert!(live, "a later CRL naming the delegate revokes the session");
+
+        let (c, s, _, _) =
+            run(framing, delegated_client_core(), DOM, server_core(Some(502)), "rexexec", 1);
+        assert!(s.err().unwrap().contains("RevokedSerial(502)"), "{framing:?}");
+        assert!(c.is_err());
+    }
+}
+
 #[test]
 fn another_service_is_refused() {
     let (c, s, _, _) = run(Framing::Raw, client_core(DOM, 3), DOM, server_core(None), "telnet", 0);

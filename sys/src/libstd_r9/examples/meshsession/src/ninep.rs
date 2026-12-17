@@ -10,7 +10,7 @@
 use std::io::{Read, Write};
 
 use crypto::mac::Blake3;
-use crypto::noise_ik::{CapGrant, MSG1_LEN, MSG2_LEN};
+use crypto::noise_ik::{CapGrant, MSG1_LEN, MSG1_MAX_LEN, MSG2_LEN};
 use r9_9p::{Msg, NOTAG, Qid, read_message, write_message};
 use r9term_proto::handshake::{
     BootstrapSecrets, DIALECT_AEAD as CLIENT_DIALECT, decode_plain_frame,
@@ -62,8 +62,8 @@ pub trait FactotumRpc {
     }
     /// After `done`: the caller's name, capability and groups.
     fn peer(&mut self) -> Result<FactotumPeer, String>;
-    /// Feed Message 1 and return Message 2.
-    fn write_msg1(&mut self, msg1: &[u8; MSG1_LEN]) -> Result<[u8; MSG2_LEN], String>;
+    /// Feed Message 1 (296 bytes, or longer with a presented chain).
+    fn write_msg1(&mut self, msg1: &[u8]) -> Result<[u8; MSG2_LEN], String>;
     /// Read the session secret and identity.
     fn read_done(&mut self) -> Result<([u8; 32], AuthenticatedClientIdentity), String>;
 }
@@ -179,11 +179,10 @@ pub fn run_responder<RW: Read + Write, F: FactotumRpc>(
     let Msg::Twrite { tag, fid, offset, data } = reply else {
         return Err("expected plain Twrite(Msg1)".into());
     };
-    if fid != afid || offset != 0 || data.len() != MSG1_LEN {
+    if fid != afid || offset != 0 || !(MSG1_LEN..=MSG1_MAX_LEN).contains(&data.len()) {
         return Err("malformed Msg1 Twrite".into());
     }
-    let msg1: [u8; MSG1_LEN] = data.try_into().map_err(|_| "malformed Msg1 Twrite")?;
-    let msg2 = match factotum.write_msg1(&msg1) {
+    let msg2 = match factotum.write_msg1(&data) {
         Ok(msg2) => msg2,
         Err(e) => {
             let why = format!("Eperm: {e}");
@@ -191,7 +190,7 @@ pub fn run_responder<RW: Read + Write, F: FactotumRpc>(
             return Err(why);
         }
     };
-    send(conn, &mut transcript, Msg::Rwrite { tag, count: MSG1_LEN as u32 })?;
+    send(conn, &mut transcript, Msg::Rwrite { tag, count: data.len() as u32 })?;
 
     let reply = exchange(conn, &mut transcript)?;
     let Msg::Tread { tag, fid, offset, count } = reply else {
@@ -349,9 +348,9 @@ pub fn run_initiator_phase1<RW: Read + Write, F: InitiatorFactotum>(
     let reply = client_exchange(
         conn,
         &mut transcript,
-        Msg::Twrite { tag: 2, fid: AFID, offset: 0, data: msg1.to_vec() },
+        Msg::Twrite { tag: 2, fid: AFID, offset: 0, data: msg1.clone() },
     )?;
-    if !matches!(reply, Msg::Rwrite { count, .. } if count as usize == MSG1_LEN) {
+    if !matches!(reply, Msg::Rwrite { count, .. } if count as usize == msg1.len()) {
         return Err("the server did not take Message 1".into());
     }
     let reply = client_exchange(
@@ -451,9 +450,10 @@ mod tests {
             Ok(())
         }
 
-        fn write_msg1(&mut self, msg1: &[u8; MSG1_LEN]) -> Result<[u8; MSG2_LEN], String> {
+        fn write_msg1(&mut self, msg1: &[u8]) -> Result<[u8; MSG2_LEN], String> {
             let responder = self.responder.as_mut().ok_or("not started")?;
-            let (peer, auth) = responder.read_msg1(&X25519, msg1).map_err(|e| format!("{e:?}"))?;
+            let (peer, auth, _) =
+                responder.read_msg1_chained(&X25519, msg1).map_err(|e| format!("{e:?}"))?;
             let dir =
                 InlineAuthorityDir { root_kid: 1, root_ed25519_pub: root_pub(), delegated: None };
             let user = auth

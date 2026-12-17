@@ -201,9 +201,10 @@ impl<C: CrlChecker> FactotumRpc for MockFactotum<C> {
         Ok(())
     }
 
-    fn write_msg1(&mut self, msg1: &[u8; MSG1_LEN]) -> Result<[u8; 112], String> {
+    fn write_msg1(&mut self, msg1: &[u8]) -> Result<[u8; 112], String> {
         let responder = self.responder.as_mut().ok_or("not started")?;
-        let (peer, auth) = responder.read_msg1(&X25519, msg1).map_err(|e| format!("{e:?}"))?;
+        let (peer, auth, _) =
+            responder.read_msg1_chained(&X25519, msg1).map_err(|e| format!("{e:?}"))?;
         let user = auth
             .cert
             .verify_chain(

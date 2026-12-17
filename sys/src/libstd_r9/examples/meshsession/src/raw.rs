@@ -5,6 +5,7 @@
 //!
 //! ```text
 //! C->S  "r9mesh1\0" aname[s] uname[s] Msg1[296]       s = u16 LE length + bytes
+//! C->S  "r9mesh2\0" aname[s] uname[s] Msg1[s]         Msg1 with a chain block
 //! S->C  0x00 Msg2[112]          accepted
 //! S->C  0x01 reason[s]          refused
 //! ```
@@ -14,13 +15,15 @@
 use std::io::{Read, Write};
 
 use crypto::mac::Blake3;
-use crypto::noise_ik::{MSG1_LEN, MSG2_LEN};
+use crypto::noise_ik::{MSG1_LEN, MSG1_MAX_LEN, MSG2_LEN};
 
 use crate::factotum::InitiatorFactotum;
 use crate::ninep::{AuthenticatedClientIdentity, FactotumRpc};
 
 /// The hello's first eight bytes.
 pub const MAGIC: &[u8; 8] = b"r9mesh1\0";
+/// The hello of a Message 1 longer than 296 bytes, which carries its length.
+pub const MAGIC_CHAINED: &[u8; 8] = b"r9mesh2\0";
 const MAX_STR: usize = 256;
 
 fn put_str(out: &mut Vec<u8>, s: &str) -> Result<(), String> {
@@ -65,9 +68,13 @@ pub fn client<S: Read + Write + ?Sized, F: InitiatorFactotum>(
 ) -> Result<(crate::factotum::ClientDone, [u8; 32]), String> {
     let mut t = Blake3::new();
     let msg1 = factotum.start_client(params)?;
-    let mut hello = MAGIC.to_vec();
+    let chained = msg1.len() != MSG1_LEN;
+    let mut hello = if chained { MAGIC_CHAINED } else { MAGIC }.to_vec();
     put_str(&mut hello, aname)?;
     put_str(&mut hello, uname)?;
+    if chained {
+        hello.extend_from_slice(&(msg1.len() as u16).to_le_bytes());
+    }
     hello.extend_from_slice(&msg1);
     send(stream, &hello, &mut t)?;
     let mut status = [0u8; 1];
@@ -157,12 +164,23 @@ where
     let mut t = Blake3::new();
     let mut magic = [0u8; 8];
     read_exact(stream, &mut magic, &mut t)?;
-    if &magic != MAGIC {
+    let chained = &magic == MAGIC_CHAINED;
+    if !chained && &magic != MAGIC {
         return Err("not a mesh hello".into());
     }
     let asked = get_str(stream, &mut t)?;
     let uname = get_str(stream, &mut t)?;
-    let mut msg1 = [0u8; MSG1_LEN];
+    let len = if chained {
+        let mut len = [0u8; 2];
+        read_exact(stream, &mut len, &mut t)?;
+        usize::from(u16::from_le_bytes(len))
+    } else {
+        MSG1_LEN
+    };
+    if !(MSG1_LEN..=MSG1_MAX_LEN).contains(&len) {
+        return Err("malformed Message 1 length".into());
+    }
+    let mut msg1 = vec![0u8; len];
     read_exact(stream, &mut msg1, &mut t)?;
     let refuse = |stream: &mut S, t: &mut Blake3, why: String| -> String {
         let mut out = vec![1u8];

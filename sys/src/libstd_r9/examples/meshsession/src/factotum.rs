@@ -10,7 +10,7 @@
 
 use std::io::{Read, Write};
 
-use crypto::noise_ik::{MSG1_LEN, MSG2_LEN};
+use crypto::noise_ik::{MSG1_LEN, MSG1_MAX_LEN, MSG2_LEN};
 
 use crate::ninep::{AuthenticatedClientIdentity, FactotumPeer, FactotumRpc};
 
@@ -89,10 +89,14 @@ fn write_line(msg: &[u8]) -> Vec<u8> {
     line
 }
 
-fn read_write<R: RpcLine>(rpc: &mut R, len: usize, what: &str) -> Result<Vec<u8>, String> {
+fn read_write<R: RpcLine>(
+    rpc: &mut R,
+    len: core::ops::RangeInclusive<usize>,
+    what: &str,
+) -> Result<Vec<u8>, String> {
     let reply = rpc.rpc(b"read")?;
     match reply.strip_prefix(b"ok write ") {
-        Some(msg) if msg.len() == len => Ok(msg.to_vec()),
+        Some(msg) if len.contains(&msg.len()) => Ok(msg.to_vec()),
         _ => Err(refusal(what, &reply)),
     }
 }
@@ -187,9 +191,9 @@ impl<R: RpcLine> FactotumRpc for ServerFactotum<R> {
         Ok(peer)
     }
 
-    fn write_msg1(&mut self, msg1: &[u8; MSG1_LEN]) -> Result<[u8; MSG2_LEN], String> {
+    fn write_msg1(&mut self, msg1: &[u8]) -> Result<[u8; MSG2_LEN], String> {
         expect_ok(&mut self.rpc, &write_line(msg1), "Msg1")?;
-        let msg2 = read_write(&mut self.rpc, MSG2_LEN, "Msg2")?;
+        let msg2 = read_write(&mut self.rpc, MSG2_LEN..=MSG2_LEN, "Msg2")?;
         msg2.try_into().map_err(|_| "malformed Msg2 length".to_string())
     }
 
@@ -234,8 +238,9 @@ impl Drop for ClientDone {
 
 /// The initiator's factotum, for the `cpu` client.
 pub trait InitiatorFactotum {
-    /// `start proto=noise_ik role=client <params>` and Message 1.
-    fn start_client(&mut self, params: &str) -> Result<[u8; MSG1_LEN], String>;
+    /// `start proto=noise_ik role=client <params>` and Message 1 (longer
+    /// than 296 bytes when the key presents a delegated issuer).
+    fn start_client(&mut self, params: &str) -> Result<Vec<u8>, String>;
     /// Message 2 in, the session out.
     fn finish(&mut self, msg2: &[u8; MSG2_LEN]) -> Result<ClientDone, String>;
 }
@@ -252,14 +257,13 @@ impl<R: RpcLine> ClientFactotum<R> {
 }
 
 impl<R: RpcLine> InitiatorFactotum for ClientFactotum<R> {
-    fn start_client(&mut self, params: &str) -> Result<[u8; MSG1_LEN], String> {
+    fn start_client(&mut self, params: &str) -> Result<Vec<u8>, String> {
         if params.bytes().any(|b| b == 0 || b == b'\n') {
             return Err("bad key pattern".to_string());
         }
         let line = format!("start proto=noise_ik role=client {params}");
         expect_ok(&mut self.rpc, line.trim_end().as_bytes(), "start")?;
-        let msg1 = read_write(&mut self.rpc, MSG1_LEN, "Msg1")?;
-        msg1.try_into().map_err(|_| "malformed Msg1 length".to_string())
+        read_write(&mut self.rpc, MSG1_LEN..=MSG1_MAX_LEN, "Msg1")
     }
 
     fn finish(&mut self, msg2: &[u8; MSG2_LEN]) -> Result<ClientDone, String> {

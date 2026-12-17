@@ -1543,4 +1543,6 @@ mod noise_ik_tests {
         assert!(cons.out.contains("wrong passphrase"), "{}", cons.out);
         assert!(ctx.ring.keys().iter().any(|k| k.attr.find_val("role") == Some("client")));
     }
+
+    mod chain;
 }

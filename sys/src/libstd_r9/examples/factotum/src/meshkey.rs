@@ -13,23 +13,21 @@
 //!   [subca=<hex> subca_pub=<hex>]` (no `!priv`) — completes the pending
 //!   key whose `pub=` the certificate binds, after verifying the certificate
 //!   against the domain's `mesh_ca` (and the delegated authority when the
-//!   bundle carried one) and its `mesh_crl`.  The completed key replaces
-//!   every other `mesh_id` of the domain.  Installing the same certificate
-//!   again is a no-op.
+//!   bundle carried one) and its `mesh_crl`.  The completed key keeps the
+//!   delegate, which `noise_ik` presents, and replaces every other `mesh_id`
+//!   of the domain.  Installing the same certificate again is a no-op.
 //! * `seal dom=<d> vault=<path> !passphrase=<p>` — writes the certified key,
 //!   its trust anchor, the domain PSK and the CRL key as an `R9VAULT` vault
 //!   (login step 4's format) that `unlock` opens.
 
-use crypto::cert::{
-    CertFlags, DalekEd25519, InlineAuthorityDir, MESH_CERT_LEN, MeshCert, hash_auth_domain,
-};
+use crypto::cert::{CertFlags, MESH_CERT_LEN, MeshCert, hash_auth_domain};
 use crypto::noise_ik::{Dh25519, X25519};
 
 use crate::attr::{Attr, AttrKind, AttrList};
 use crate::env::Env;
 use crate::keyring::{Key, zeroize_bytes, zeroize_string};
 use crate::proto::ProtoKind;
-use crate::proto::noise_ik::{find_key, hex32, load_crl, unhex};
+use crate::proto::noise_ik::{find_key, hex32, key_chain, load_crl, unhex, verify_cert};
 use crate::rpc::CoreCtx;
 
 /// The role a pending key carries until its certificate arrives.
@@ -170,15 +168,8 @@ fn install<E: Env>(ctx: &mut CoreCtx<'_, E>, mut pubattr: AttrList) -> Result<()
     {
         return Err(format!("install: unknown role {r}"));
     }
-    let subca = match (pubattr.find_val("subca"), pubattr.find_val("subca_pub")) {
-        (Some(c), Some(p)) => Some((
-            parse_cert(c, "install: subca")?,
-            hex32(Some(p)).ok_or("install: subca_pub is not 32 hex bytes")?,
-        )),
-        (None, None) => None,
-        _ => return Err("install: subca and subca_pub go together".into()),
-    };
-    for transient in ["subca", "subca_pub", "cert", "role", "pub"] {
+    let chain = key_chain(&pubattr).map_err(|e| format!("install: {e}"))?;
+    for transient in ["cert", "role", "pub"] {
         pubattr.del(transient);
     }
 
@@ -213,39 +204,12 @@ fn install<E: Env>(ctx: &mut CoreCtx<'_, E>, mut pubattr: AttrList) -> Result<()
     }
     let ca = anchor(ctx, &dom).map_err(|e| format!("install: {e}"))?;
     let crl = load_crl(ctx, &dom, &ca.pubkey).map_err(|e| format!("install: {e}"))?;
-    let domain = hash_auth_domain(&dom);
-    let verified = match subca {
-        None => cert
-            .verify(
-                &DalekEd25519,
-                &crl,
-                &domain,
-                &ca.pubkey,
-                CertFlags::NODE,
-                ca.epoch,
-                Some(&public),
-            )
-            .map(|_| ()),
-        Some((sub, sub_pub)) => {
-            let root_kid = ca.kid.ok_or("install: a delegated certificate needs mesh_ca kid=")?;
-            let dir = InlineAuthorityDir {
-                root_kid,
-                root_ed25519_pub: ca.pubkey,
-                delegated: Some((cert.issuer_key_id(), sub, sub_pub)),
-            };
-            cert.verify_chain(
-                &DalekEd25519,
-                &crl,
-                &dir,
-                &domain,
-                CertFlags::NODE,
-                ca.epoch,
-                Some(&public),
-            )
-            .map(|_| ())
-        }
-    };
-    verified.map_err(|e| format!("install: certificate refused: {e:?}"))?;
+    if !chain.is_empty() && ca.kid.is_none() {
+        return Err("install: a delegated certificate needs mesh_ca kid=".into());
+    }
+    let (kid, epoch) = (ca.kid, ca.epoch);
+    verify_cert(&cert, &chain, &crl, &dom, kid, &ca.pubkey, CertFlags::NODE, epoch, Some(&public))
+        .map_err(|e| format!("install: certificate refused: {e}"))?;
 
     let mut attr = AttrList::new();
     attr.push(AttrKind::Nameval, "proto", ProtoKind::MeshId.name());

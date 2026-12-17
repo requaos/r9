@@ -496,15 +496,12 @@ fn a_revoked_issuer_is_refused() {
 
     let uri = invite(&dir, "node", 0, now(), [0xAB; 32]);
     let r = run(Local::new(6), service(&dir, true, true), &uri, opts(Role::Node, false));
-    // The bundle and factotum's install accept the delegated chain, but a
-    // gateway's noise_ik server still verifies peers against the root key
-    // only, so it refuses the proof: a known gap (LOGIN-STEP6.md).
-    let err = r.result.unwrap_err();
-    assert!(
-        err.contains("proof of possession failed") && err.contains("SignatureInvalid"),
-        "{err}"
-    );
-    assert!(r.device.ring.keys().iter().any(|k| k.attr.find("cert").is_some()));
+    // The device presents the delegate in Message 1 and the gateway verifies
+    // the chain, so a delegated enrollment proves possession.
+    let report = r.result.expect("a delegated certificate proves possession");
+    assert!(report.proved);
+    let id = r.device.ring.keys().iter().find(|k| k.attr.find("cert").is_some()).cloned();
+    assert!(id.is_some_and(|k| k.attr.find("subca").is_some()), "the delegate is kept");
 }
 
 #[test]
