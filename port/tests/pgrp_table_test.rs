@@ -5,7 +5,7 @@
 
 use port::dat::{Chan, MountEntry, MountLabel, Qid, DEV_ENV, DEV_PROC, DEV_ROOT};
 use port::migration_wire::{MigArch, ProcSnapHeader};
-use port::pgrp::{Pgrp, MAFTER, MBEFORE, MCACHE, MCREATE, MNT_MESH_SOFT, MORDER, MREPL};
+use port::pgrp::{Pgrp, EMOUNTFULL, MAX_NS_MOUNTS, MAFTER, MBEFORE, MCACHE, MCREATE, MNT_MESH_SOFT, MORDER, MREPL};
 use port::proc_mig::{encode_proc_snap, NsMountEntry, ProcSnapData, ProcSnapThread};
 use std::sync::Arc;
 
@@ -46,6 +46,8 @@ struct OraclePoint {
 struct VecOracle {
     mounts: Vec<OraclePoint>,
     next_mountid: u64,
+    /// The entry limit (scale b), checked by summing every chain.
+    limit: usize,
 }
 
 fn same_point(a: &Chan, b: &Chan) -> bool {
@@ -88,7 +90,7 @@ fn dup_entry(e: &MountEntry) -> MountEntry {
 
 impl VecOracle {
     fn new() -> Self {
-        VecOracle { mounts: Vec::new(), next_mountid: 1 }
+        VecOracle { mounts: Vec::new(), next_mountid: 1, limit: MAX_NS_MOUNTS }
     }
 
     fn bind(&mut self, from: Chan, target: &Chan, flag: u32) -> Result<(u64, Vec<Chan>), &'static str> {
@@ -98,6 +100,16 @@ impl VecOracle {
         }
         if !matches!(order, MREPL | MBEFORE | MAFTER) {
             return Err("bind: bad order bits");
+        }
+        let held = self.chain_at(target).map_or(0, <[MountEntry]>::len);
+        let entries: usize = self.mounts.iter().map(|m| m.chain.len()).sum();
+        let grow = match order {
+            MREPL => 1,
+            _ if held > 0 => held + 1,
+            _ => 2,
+        };
+        if entries - held + grow > self.limit {
+            return Err(EMOUNTFULL);
         }
         let id = self.next_mountid;
         self.next_mountid += 1;
@@ -174,6 +186,7 @@ impl VecOracle {
                 .map(|mp| OraclePoint { from: mp.from.dup(), chain: mp.chain.iter().map(dup_entry).collect() })
                 .collect(),
             next_mountid: self.next_mountid,
+            limit: self.limit,
         }
     }
 
@@ -270,12 +283,14 @@ fn assert_same(pg: &Pgrp, or: &VecOracle, points: u64, what: &str) {
 #[test]
 fn the_ds_table_matches_the_vec_table_under_random_edits() {
     const POINTS: u64 = 320;
-    for seed in [0x9E37_79B9_7F4A_7C15u64, 7, 0xDEAD_BEEF] {
+    let runs = [(0x9E37_79B9_7F4A_7C15u64, MAX_NS_MOUNTS), (7, MAX_NS_MOUNTS), (0xDEAD_BEEF, MAX_NS_MOUNTS), (11, 300), (13, 97)];
+    for (seed, limit) in runs {
         let mut rng = Rng(seed);
-        let mut pg = Pgrp::new();
-        let mut or = VecOracle::new();
+        let mut pg = Pgrp::with_mount_limit(limit);
+        let mut or = VecOracle { limit, ..VecOracle::new() };
         let mut sources = 0u64;
         let mut peak = 0usize;
+        let mut full = 0usize;
         for step in 0..6000 {
             match rng.below(100) {
                 0..=64 => {
@@ -290,7 +305,10 @@ fn the_ds_table_matches_the_vec_table_under_random_edits() {
                             assert_eq!(a, b, "step {step}: mountid");
                             assert_eq!(idents(&ea), idents(&eb), "step {step}: evicted");
                         }
-                        (got, want) => assert_eq!(got.err(), want.err(), "step {step}"),
+                        (got, want) => {
+                            full += usize::from(want.as_ref().err() == Some(&EMOUNTFULL));
+                            assert_eq!(got.err(), want.err(), "step {step}")
+                        }
                     }
                 }
                 65..=74 => {
@@ -332,7 +350,11 @@ fn the_ds_table_matches_the_vec_table_under_random_edits() {
             }
         }
         assert_same(&pg, &or, POINTS, &format!("seed {seed:#x} end"));
-        assert!(peak >= 256, "seed {seed:#x}: the table reached {peak} points");
+        if limit == MAX_NS_MOUNTS {
+            assert!(peak >= 256, "seed {seed:#x}: the table reached {peak} points");
+        } else {
+            assert!(full > 0, "seed {seed:#x}: the {limit}-entry limit was reached");
+        }
     }
 }
 
@@ -640,4 +662,77 @@ fn ten_thousand_points_resolve() {
 #[test]
 fn a_hundred_thousand_points_resolve() {
     scale(100_000, 1_000);
+}
+
+/// The limit counts chain entries, what `mount_snapshot` emits: a refused
+/// bind hands its source back, spends no mountid and changes nothing; an
+/// MREPL that does not grow the table still succeeds at the limit.
+#[test]
+fn a_bind_past_the_entry_limit_fails_cleanly() {
+    assert_eq!(MAX_NS_MOUNTS, 1 << 20);
+    assert_eq!(EMOUNTFULL, "bind: mount table full");
+    let mut pg = Pgrp::with_mount_limit(64);
+    for k in 0..62 {
+        pg.bind(source(k), &point(k), MREPL).unwrap();
+    }
+    let last = pg.bind(source(900), &point(900), MBEFORE).unwrap();
+    assert_eq!(pg.mount_snapshot().len(), 64, "a new union point is two entries");
+    let before = (pg.ns_text(b"/"), pg.mount_snapshot());
+    for (target, flag) in [(point(901), MREPL), (point(902), MAFTER), (point(0), MBEFORE), (point(900), MAFTER)] {
+        let Err((msg, back)) = pg.bind_reclaim(source(910), &target, flag) else {
+            panic!("a bind past the limit was accepted");
+        };
+        assert_eq!(msg, EMOUNTFULL);
+        assert_eq!((back.dev, back.qid.path), (source(910).dev, source(910).qid.path));
+    }
+    assert_eq!((pg.ns_text(b"/"), pg.mount_snapshot()), before, "refusals change nothing");
+    let (id, evicted) = pg.bind_reclaim(source(920), &point(900), MREPL).map_err(|(e, _)| e).unwrap();
+    assert_eq!(id, last + 1, "refusals spend no mountid");
+    assert_eq!(evicted.len(), 3);
+    assert_eq!(pg.mount_snapshot().len(), 63);
+    pg.bind(source(921), &point(901), MREPL).unwrap();
+    assert_eq!(pg.bind(source(922), &point(902), MREPL).err(), Some(EMOUNTFULL));
+}
+
+#[test]
+fn unmount_frees_room_under_the_limit() {
+    let mut pg = Pgrp::with_mount_limit(40);
+    for k in 0..40 {
+        pg.bind(source(k), &point(k), MREPL).unwrap();
+    }
+    assert_eq!(pg.bind(source(600), &point(600), MREPL).err(), Some(EMOUNTFULL));
+    pg.unmount(&point(17), None, None).unwrap();
+    pg.bind(source(600), &point(600), MREPL).unwrap();
+    pg.unmount(&point(18), None, None).unwrap();
+    pg.unmount(&point(19), None, None).unwrap();
+    pg.bind(source(602), &point(602), MBEFORE).unwrap();
+    assert_eq!(pg.bind(source(603), &point(602), MAFTER).err(), Some(EMOUNTFULL));
+    pg.unmount(&point(602), Some(&source(602)), None).unwrap();
+    pg.bind(source(603), &point(602), MAFTER).unwrap();
+    assert_eq!(pg.mount_snapshot().len(), 40);
+    assert_eq!(pg.take_mount_chans().len(), 39 + 40, "39 points, 40 entries");
+    for k in 0..40 {
+        pg.bind(source(k), &point(k), MREPL).unwrap();
+    }
+    assert_eq!(pg.bind(source(41), &point(41), MREPL).err(), Some(EMOUNTFULL), "teardown resets the count");
+}
+
+#[test]
+fn a_fork_copy_at_the_limit_is_full_and_independent() {
+    let mut parent = Pgrp::with_mount_limit(50);
+    for k in 0..25 {
+        parent.bind(source(k), &point(k), MAFTER).unwrap();
+    }
+    let mut child = parent.deep_copy();
+    let mut clean = parent.new_inheriting();
+    assert_eq!(child.bind(source(700), &point(700), MREPL).err(), Some(EMOUNTFULL));
+    child.unmount(&point(3), None, None).unwrap();
+    child.bind(source(700), &point(700), MREPL).unwrap();
+    child.bind(source(701), &point(701), MREPL).unwrap();
+    assert_eq!(child.bind(source(702), &point(702), MREPL).err(), Some(EMOUNTFULL));
+    assert_eq!(parent.bind(source(702), &point(702), MREPL).err(), Some(EMOUNTFULL), "the parent is still full");
+    for k in 0..50 {
+        clean.bind(source(k), &point(k), MREPL).unwrap();
+    }
+    assert_eq!(clean.bind(source(51), &point(51), MREPL).err(), Some(EMOUNTFULL), "RFCNAMEG keeps the limit");
 }

@@ -73,6 +73,13 @@ const QTDIR: u8 = 0x80;
 /// GROW_LOAD points per bucket and halves below one, never under MNTHASH.
 const MNTHASH: usize = 32;
 const GROW_LOAD: usize = 4;
+
+/// The most chain entries a table holds (underlying directories included:
+/// the unit `mount_snapshot` emits).
+pub const MAX_NS_MOUNTS: usize = 1_048_576;
+
+/// A bind or mount that would take the table past its limit.
+pub const EMOUNTFULL: &str = "bind: mount table full";
 const POINT_CHUNK: usize = 8;
 
 /// A mount point (the donor's Mhead): the mount-point chan (identity
@@ -99,6 +106,9 @@ pub struct Pgrp {
     heads: Vec<ClientSet>,
     /// The `points` whose chain has two or more members (a union).
     unions: RoaringBitmap,
+    /// Chain entries across every point, and the most allowed.
+    entries: usize,
+    limit: usize,
     next_mountid: u64,
     /// The donor's `pg->noattach` (RFNOMNT): no mount, and `#` names only
     /// for `| d e c p`.  Inherited by every group made from this one.
@@ -231,7 +241,16 @@ impl Pgrp {
             unions: RoaringBitmap::new(),
             next_mountid: 1,
             noattach: false,
+            entries: 0,
+            limit: MAX_NS_MOUNTS,
         }
+    }
+
+    /// A table refusing binds past `limit` entries (tests; MAX_NS_MOUNTS
+    /// is too big to fill on a host).  Copies keep it.
+    #[doc(hidden)]
+    pub fn with_mount_limit(limit: usize) -> Pgrp {
+        Pgrp { limit, ..Pgrp::new() }
     }
 
     /// The slab index of the point `c` stands on (findmount over MOUNTH).
@@ -311,7 +330,7 @@ impl Pgrp {
     /// RFCNAMEG's fresh, empty group: it keeps this one's `noattach`, as
     /// the donor's sysrfork does (`up->pgrp->noattach = opg->noattach`).
     pub fn new_inheriting(&self) -> Pgrp {
-        Pgrp { noattach: self.noattach, ..Pgrp::new() }
+        Pgrp { noattach: self.noattach, limit: self.limit, ..Pgrp::new() }
     }
 
     /// RFNOMNT is in force: `mount` and most `#` attaches are refused.
@@ -410,6 +429,7 @@ impl Pgrp {
         }
         self.heads.clear();
         self.unions = RoaringBitmap::new();
+        self.entries = 0;
         out
     }
 
@@ -455,6 +475,17 @@ impl Pgrp {
         if !matches!(order, MREPL | MBEFORE | MAFTER) {
             return Err(("bind: bad order bits", from));
         }
+        let held = self.point(target).map_or(0, |mp| mp.chain.len());
+        let after = self.entries - held
+            + match order {
+                MREPL => 1,
+                _ if held > 0 => held + 1,
+                _ => 2,
+            };
+        if after > self.limit {
+            return Err((EMOUNTFULL, from));
+        }
+        self.entries = after;
         let id = self.next_mountid;
         self.next_mountid += 1;
         let entry = MountEntry {
@@ -524,7 +555,11 @@ impl Pgrp {
             return Err(not_a_point);
         };
         match from {
-            None => self.remove_point(i).map(chans_of).ok_or(not_a_point),
+            None => {
+                let mp = self.remove_point(i).ok_or(not_a_point)?;
+                self.entries -= mp.chain.len();
+                Ok(chans_of(mp))
+            }
             Some(c) => {
                 let Some(mp) = self.points.get_mut(i) else { return Err(not_a_point) };
                 // The underlying-directory chain entry (mountid 0) is not
@@ -535,6 +570,7 @@ impl Pgrp {
                     return Err("unmount: name not in union");
                 };
                 let entry = mp.chain.remove(j);
+                self.entries -= 1;
                 if !mp.chain.is_empty() {
                     mp.union = union_for(&mp.chain);
                     self.track_union(i);
@@ -582,6 +618,8 @@ impl Pgrp {
             unions: self.unions.clone(),
             next_mountid: self.next_mountid,
             noattach: self.noattach,
+            entries: self.entries,
+            limit: self.limit,
         }
     }
 
