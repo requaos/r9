@@ -26,7 +26,7 @@ use r9_cmdlib::quote;
 use crate::attr::AttrList;
 use crate::keyring::zeroize_string;
 use crate::proto::noise_ik::unhex;
-use crate::vault::{E_NO_ENTRY, E_NOT_USER, E_OTHER_NAME};
+use crate::vault::{E_NO_ENTRY, E_NOT_USER, E_OTHER_NAME, v2};
 use crate::wire::AuthInfo;
 
 /// The per-user vault, `/usr/<user>/lib/mesh.vault` (LOGIN-MESH-DESIGN §5a).
@@ -170,6 +170,15 @@ pub fn unlock(
 pub trait TerminalHost {
     /// Write `#c/hostowner`.
     fn write_hostowner(&mut self, user: &str) -> Result<(), String>;
+}
+
+/// Explicit local v2 login. Commit the prepared key only if the host accepts the name.
+pub fn terminal_login_v2<'a>(
+    vault: &'a mut v2::LoginVault,
+    host: &mut impl TerminalHost,
+    request: v2::Unlock<'_>,
+) -> Result<&'a v2::Identity, v2::Error> {
+    vault.unlock_with(request, |name| host.write_hostowner(name))
 }
 
 /// Terminal login (owner Q3): unlock into the boot factotum, then make the

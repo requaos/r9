@@ -34,6 +34,8 @@ use crate::proto::noise_ik::{
 use crate::rpc::{CoreCtx, ctl_write};
 use crypto::userdir::interactive_name;
 
+pub mod v2;
+
 /// The vault magic.
 pub const MAGIC: &[u8; 8] = b"R9VAULT\n";
 /// The vault format version.
