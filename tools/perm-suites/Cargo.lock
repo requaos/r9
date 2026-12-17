@@ -160,6 +160,7 @@ dependencies = [
  "blake3",
  "chacha20",
  "curve25519-dalek",
+ "ds",
  "ed25519-dalek",
  "hkdf",
  "hmac",
@@ -486,6 +487,7 @@ dependencies = [
  "crypto",
  "ds",
  "miniz_oxide",
+ "r9-rbac",
  "smoltcp",
  "zeroize",
 ]
