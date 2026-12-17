@@ -295,13 +295,15 @@ Design:
 
 ## 10. Kernel needs (port/src, owner approval required)
 
+**K-L2 prerequisite (2026-12-17):** complete [ID-SCALE](IDENTITY-SCALING.md) before freezing the principal ABI or snapshot v3. Use its 64-bit UID and certificate serial and scalable effective group membership. The single `u64` group mask and 32-bit identifiers in the review prototype are provisional.
+
 None of these is required for the minimum path (§11 steps 1-5). The existing `#¤`, `#c/user` and
 `#c/hostowner` suffice.
 
 - **K-L1 `/proc/n/status` user** (H20.5 bug): report the real `up->user`, not always glenda.
   Needed for login to be observable. Small.
 - **K-L2 per-process principal and login session (owner decision 2026-12-17):** isolated
-  factotum binds `(domain_hash, principal_uid, cert_serial, groups_mask, sid)` at login.
+  factotum binds `(domain_hash, principal_uid, cert_serial, effective_groups, sid)` at login.
   A fresh 128-bit SID distinguishes concurrent logins with the same certificate. The binding
   survives rfork, exec and migration and is readable as `#c/principal`. Ordinary `capuse`
   cannot replace it. Neither unbound processes nor processes dropped to `none` may migrate.
@@ -354,7 +356,7 @@ SealedStream, being built now) and **[MA]** = devmnt mount-aead entry
     use the per-user factotum.
 11. **Legacy access** (owner choice): L3 gateway, and/or L2 app passwords behind TLS, and/or L4
     ssh (after fixing the ssh2 constant server ephemeral).
-12. **Kernel K-L1** landed in H20.5. **K-L2** includes session lifetime and migration (§10); kernel diff approval pending.
+12. **Kernel K-L1** landed in H20.5. Complete **ID-SCALE** first, then finalize **K-L2** session lifetime and migration (§10) and present the revised kernel diff.
 13. **Hardware tokens (b)** later.
 
 Steps 2-4 are pure host-testable userspace and can start immediately in parallel with [MS]/[MA].

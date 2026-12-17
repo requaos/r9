@@ -41,6 +41,8 @@ Baseline: `BASELINE.md` (603c25e1). Pre-existing failures: guitools `tests/wire.
 | A8 docs | merged | e4853447 |
 | E3 live harness + mousetrace | merged | 20a41aae, d20f89ea |
 | E4 reviews (config stack; rio/input) | done; all findings fixed | |
+| ID-SCALE — mesh identity scaling | Planned 2026-12-17; next: IS-0 format and compatibility contract. Required before K-L2 finalization. | [Work package and exit criteria](IDENTITY-SCALING.md) |
+| K-L2 — per-login principal and session lifecycle | Prototype only; final ABI, snapshot v3 layout and integration blocked on ID-SCALE through IS-5 | `proposal/kl2-principal` at `76137fc2`, [login design §10](LOGIN-MESH-DESIGN.md#10-kernel-needs-portsrc-owner-approval-required) |
 
 ## Discovery facts to honour
 - test-user runs r9-rebuild `--lib` only → put key regression tests in src/ cfg(test) as well.
@@ -238,7 +240,9 @@ integ/wave3-user tail (a49712f9); H16 venue doc (a3c669fd); r9evacme explicit ca
 - K-L2 review updated on `proposal/kl2-principal` at `76137fc2` (`KL2-PRINCIPAL-PROPOSAL.md` and `KL2-PRINCIPAL-kernel.diff`). 91 targeted host tests passed. The 17-file patch reproduces the tested prototype against `96b71e83`; kernel diff approval pending. Local model covers per-login membership, listing, presentation generations, detach/attach, logout, domain revocation and snapshot v3. Persistent rio, session command, distributed supervision, production issuer and migration grant/installation remain follow-ups.
 - Next: verify the combined head, run one QEMU at a time: ARM64 quick pass, audio TCG/HVF, samplumb, corrected drawstress, logout/relogin/revocation and missing CRL, import, remaining CLOSE-INFLIGHT stage 2 live checks and early-serial desktop coverage. Compare x64 CI against baseline before landing; amd64 Docker churn still outstanding.
 
-### K-L2 owner decisions (2026-12-17, supersede proposal §12)
+### K-L2 owner decisions (2026-12-17)
+
+**Order:** complete [ID-SCALE](IDENTITY-SCALING.md) before finalizing K-L2. The existing review diff models the lifecycle below; replace its draft UID, serial and group representation and rerun the compatibility gates before requesting final approval. This dependency does not block FIFO QLock or the userspace logout work.
 
 1. Refuse migration both without a mesh principal and after a process drops to `none`. A local drop to `none` retains the principal for revocation.
 2. Lock the identity after grant: reject ordinary `capuse` changes and bound writes to `hostowner`. Restrict tagged principal grants to isolated factotum, not just a matching hostowner name.
