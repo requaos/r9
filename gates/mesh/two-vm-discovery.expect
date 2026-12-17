@@ -28,6 +28,7 @@ set append [expr {[info exists env(R9_APPEND)] ? $env(R9_APPEND) : "meshscale=10
 if {$role eq "a"} {
     eval spawn $env(R9_QEMU) {*}[qemu_args "mesh-disc-a" $env(R9_A_MAC) on $append]
 } else {
+    start_progress B "$env(R9_B_LOG).stages"
     eval spawn $env(R9_QEMU) {*}[qemu_args "mesh-disc-b" $env(R9_B_MAC) off $append]
 }
 set spawn_pid [exp_pid]
@@ -158,13 +159,13 @@ stage B dok {\nD-OK\r}
 # previous match: the guest's own status lines are the evidence, and the
 # relay/probe flood can never make the matcher skip a transition.
 wait_marker $env(R9_B_LOG) "discover: srv ${anode}_gpu_compute fd=" B srv
-wait_marker $env(R9_B_LOG) "discover: status .*_gpu_compute healthy" B status1
+wait_marker $env(R9_B_LOG) "discover: status ${anode}_gpu_compute healthy" B status1
 wait_marker $env(R9_B_LOG) "discover: health replica=1 up" B health1
 wait_marker $env(R9_B_LOG) "discover: healthy node=$anode srv=${anode}_gpu_compute project=/n/dom/mesh/services/gpu/compute/$anode" B healthy
 
-wait_marker $env(R9_B_LOG) "discover: status .*_gpu_compute unhealthy" B unhealthy
+wait_marker $env(R9_B_LOG) "discover: status ${anode}_gpu_compute unhealthy" B unhealthy
 wait_marker $env(R9_B_LOG) "discover: health replica=1 down" B health2down
-wait_marker $env(R9_B_LOG) "discover: status .*_gpu_compute healthy" B healthy2
+wait_marker $env(R9_B_LOG) "discover: status ${anode}_gpu_compute healthy" B healthy2
 wait_marker $env(R9_B_LOG) "discover: health replica=1 up" B health2up
 
 wait_marker $env(R9_B_LOG) "discover: pruned srv ${anode}_gpu_compute" B dead
@@ -189,6 +190,7 @@ wait_marker $env(R9_B_LOG) {\nGONE-REV} B gonerev
 
 send "echo ALL-OK\r"
 wait_marker $env(R9_B_LOG) {\nALL-OK} B all
+startup_progress complete
 after 1000
 cleanup
 exit 0

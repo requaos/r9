@@ -7,10 +7,7 @@ set aip [expr {[info exists env(R9_A_IP)] ? $env(R9_A_IP) : "169.254.9.1"}]
 set amac [expr {[info exists env(R9_A_MAC)] ? $env(R9_A_MAC) : "52:54:00:09:00:01"}]
 set append_a [expr {[info exists env(R9_APPEND_A)] ? $env(R9_APPEND_A) : ""}]
 if {[info exists env(R9_A_PROGRESS)]} {
-    set startup_ms [clock milliseconds]
-    set startup_log [open $env(R9_A_PROGRESS) w]
-    fconfigure $startup_log -buffering line
-    startup_progress spawning
+    start_progress A $env(R9_A_PROGRESS)
 }
 
 if {$venue eq "stream" || $venue eq "vde"} {

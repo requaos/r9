@@ -49,10 +49,19 @@ proc qemu_args {tag mac server append} {
 }
 
 # Only emit driver labels to CI. The serial stream includes the echoed feed.
+proc start_progress {who path} {
+    global startup_log startup_ms startup_who
+    set startup_who $who
+    set startup_ms [clock milliseconds]
+    set startup_log [open $path w]
+    fconfigure $startup_log -buffering line
+    startup_progress spawning
+}
+
 proc startup_progress {name} {
-    global startup_log startup_ms
+    global startup_log startup_ms startup_who
     if {[info exists startup_log]} {
-        puts $startup_log "A: +[expr {[clock milliseconds] - $startup_ms}]ms $name"
+        puts $startup_log "$startup_who: +[expr {[clock milliseconds] - $startup_ms}]ms $name"
     }
 }
 
@@ -164,6 +173,7 @@ proc wait_log {path re who what} {
 # console from blocking.
 proc wait_marker {path re who what} {
     global log_pos
+    startup_progress "waiting for marker $what"
     if {![info exists log_pos]} {
         set log_pos 0
     }
