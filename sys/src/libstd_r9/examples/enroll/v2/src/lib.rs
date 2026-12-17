@@ -168,15 +168,25 @@ impl OfflineFile {
         sas: &str,
         consume: impl FnOnce(&EnrollmentQr, &VerifiedEnrollment<'_>) -> io::Result<T>,
     ) -> io::Result<T> {
+        self.with_verified_trust(snapshot.domain(), &snapshot.trust(pending)?, sas, consume)
+    }
+
+    /// Verify the retained selection against the protected owner's current trust view.
+    pub fn with_verified_trust<T>(
+        &self,
+        domain: &str,
+        trust: &EnrollmentTrust<'_>,
+        sas: &str,
+        consume: impl FnOnce(&EnrollmentQr, &VerifiedEnrollment<'_>) -> io::Result<T>,
+    ) -> io::Result<T> {
         if sas != format!("{:06}", self.scan.sas_digits()) {
             return Err(invalid("SAS mismatch or cancelled"));
         }
-        if snapshot.domain != self.scan.domain() {
+        if domain != self.scan.domain() {
             return Err(invalid("domain mismatch"));
         }
         let bundle = ParsedBundle::from_bytes(&self.bytes).map_err(refused)?;
-        let verified =
-            bundle.verify_offline(&self.scan, &snapshot.trust(pending)?).map_err(refused)?;
+        let verified = bundle.verify_offline(&self.scan, trust).map_err(refused)?;
         consume(&self.scan, &verified)
     }
 }

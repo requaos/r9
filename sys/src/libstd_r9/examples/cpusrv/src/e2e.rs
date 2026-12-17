@@ -87,6 +87,8 @@ macro_rules! ctx {
     };
 }
 
+mod admission;
+
 impl Core {
     fn new(seed: u32, keys: &[String]) -> Core {
         let mut c = Core {

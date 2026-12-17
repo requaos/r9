@@ -1,21 +1,29 @@
-//! Single-owner host publication of signed membership and domain revocations.
+//! Signed membership and revocation decisions, with optional Unix host publication.
 //! See IS4-PUBLICATION.md for the trusted clock, checkpoint and filesystem contract.
 
 #![forbid(unsafe_code)]
 
+mod current;
+pub use current::{Authorized, Current, Source};
+#[cfg(feature = "host")]
 mod storage;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host"))]
 mod tests;
 
+#[cfg(feature = "host")]
+use crypto::identity::MAX_CRL_LEN;
 use crypto::identity::directory::{self, VerifiedDirectory};
-use crypto::identity::{
-    CrlError, CrlFields, CrlState, FreshCrl, MAX_CRL_LEN, RootPin, VerifiedCrl,
-};
+use crypto::identity::{CrlError, CrlFields, CrlState, FreshCrl, RootPin, VerifiedCrl};
 use crypto::mac::{Blake3, blake3_hash};
-use r9_rbac::membership::{self, GroupPolicy, PolicyLimits};
-use std::path::Path;
-use std::sync::{Mutex, RwLock};
+pub use r9_rbac::membership::PolicyLimits;
+use r9_rbac::membership::{self, GroupPolicy};
+#[cfg(feature = "host")]
+use std::{
+    path::Path,
+    sync::{Mutex, RwLock},
+};
+#[cfg(feature = "host")]
 use storage::{CRL, Directory, PAIR};
 
 pub type Digest = [u8; 32];
@@ -31,7 +39,9 @@ pub enum Error {
     Pin,
     Rollback,
     Conflict,
+    Unwitnessed,
     NoPair,
+    Credential(crypto::identity::CredentialError),
     Directory(directory::Error),
     Policy(membership::Error),
     Crl(CrlError),
@@ -107,12 +117,14 @@ pub struct Snapshot<'a> {
     pub crl_floor: CrlFloor,
 }
 
+#[cfg(feature = "host")]
 struct Membership {
     record: Digest,
     bytes: Vec<u8>,
     floor: Option<PairFloor>,
 }
 
+#[cfg(feature = "host")]
 struct Revocation {
     record: Digest,
     state: CrlState,
@@ -121,6 +133,7 @@ struct Revocation {
 
 /// Share this handle. Lock order is membership then revocation; CRL writers
 /// never acquire the membership lock, including during recovery from staleness.
+#[cfg(feature = "host")]
 pub struct Store {
     directory: Directory,
     active: RootPin,
@@ -131,6 +144,7 @@ pub struct Store {
     refresh: Mutex<()>,
 }
 
+#[cfg(feature = "host")]
 impl Store {
     /// First provision only. Start with a fresh list; deny membership until the first pair.
     pub fn create(
@@ -269,15 +283,18 @@ impl Store {
     }
 }
 
+#[cfg(feature = "host")]
 fn pair_limit(limits: PolicyLimits) -> Result<usize> {
     limits.image_bytes.checked_add(directory::HEADER_LEN + directory::MAX_BODY).ok_or(Error::Limit)
 }
 
+#[cfg(feature = "host")]
 fn users_len(signature: &[u8; directory::HEADER_LEN]) -> usize {
     u32::from_le_bytes(signature[48..52].try_into().unwrap()) as usize
 }
 
 impl<'a> Pair<'a> {
+    #[cfg(feature = "host")]
     fn split(bytes: &'a [u8]) -> Result<Self> {
         let (signature, rest) =
             bytes.split_first_chunk::<{ directory::HEADER_LEN }>().ok_or(Error::Corrupt)?;
@@ -304,13 +321,14 @@ impl<'a> Pair<'a> {
             self.policy,
             &directory,
             epoch,
-            old.map_or(1, |p| p.policy_sequence),
+            old.map_or(1, |p| p.policy_sequence.max(1)),
             limits,
         )
         .map_err(Error::Policy)?;
         Ok((directory, policy))
     }
 
+    #[cfg(feature = "host")]
     fn admit(
         self,
         signer: RootPin,
@@ -319,8 +337,16 @@ impl<'a> Pair<'a> {
         old: Option<PairFloor>,
     ) -> Result<PairFloor> {
         let (directory, policy) = self.verify(signer, epoch, limits, old)?;
-        let floor = PairFloor {
-            signer,
+        let floor = self.floor(&directory, &policy);
+        if let Some(old) = old {
+            floor.check(old)?;
+        }
+        Ok(floor)
+    }
+
+    fn floor(self, directory: &VerifiedDirectory<'_>, policy: &GroupPolicy<'_>) -> PairFloor {
+        PairFloor {
+            signer: *directory.root(),
             directory_sequence: directory.sequence(),
             signature_digest: blake3_hash(self.signature),
             users_digest: *directory.digest(),
@@ -328,21 +354,27 @@ impl<'a> Pair<'a> {
             policy_digest: blake3_hash(self.policy),
             issued_epoch: le16(&self.policy[24..26]),
             min_valid_epoch: le16(&self.policy[26..28]),
-        };
-        if let Some(old) = old {
-            if floor.issued_epoch < old.issued_epoch || floor.min_valid_epoch < old.min_valid_epoch
-            {
-                return Err(Error::Rollback);
-            }
-            if (floor.policy_sequence == old.policy_sequence && floor != old)
-                || (floor.directory_sequence == old.directory_sequence
-                    && (floor.signature_digest != old.signature_digest
-                        || floor.users_digest != old.users_digest))
-            {
-                return Err(Error::Conflict);
-            }
         }
-        Ok(floor)
+    }
+}
+
+impl PairFloor {
+    fn check(self, old: Self) -> Result<()> {
+        if self.directory_sequence < old.directory_sequence
+            || self.policy_sequence < old.policy_sequence
+            || self.issued_epoch < old.issued_epoch
+            || self.min_valid_epoch < old.min_valid_epoch
+        {
+            return Err(Error::Rollback);
+        }
+        if (self.policy_sequence == old.policy_sequence && self != old)
+            || (self.directory_sequence == old.directory_sequence
+                && (self.signature_digest != old.signature_digest
+                    || self.users_digest != old.users_digest))
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
     }
 }
 
@@ -405,6 +437,7 @@ fn le16(bytes: &[u8]) -> u16 {
     u16::from_le_bytes(bytes.try_into().unwrap())
 }
 
+#[cfg(feature = "host")]
 fn select(
     pins: &[RootPin],
     wire: &[u8],

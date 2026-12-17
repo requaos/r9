@@ -2,6 +2,7 @@
 //! (`docs/factotum-mesh-bringup.md` §4 and
 //! `docs/meshcerts_roaringbitmap_crl_integration.md` §2).
 //!
+//! See [`v2`] for the variable-size certified exchange. In the original format,
 //! Message 1 is 296 bytes (`e_c[32]`, sealed `s_c[64]`, sealed
 //! `ClientAuthPayload[200]`); an initiator whose certificate a delegated
 //! authority issued sets [`AUTH_FLAG_HAS_CHAIN`] and appends one more
@@ -23,6 +24,8 @@ use crate::cert::{
     encode_delegated_auth_record,
 };
 use crate::mac::Blake3;
+
+pub mod v2;
 
 /// The Noise protocol name, exactly as the RFC and docs spell it.
 pub const NOISE_PROTOCOL_NAME: &[u8] = b"Noise_IKpsk2_25519_ChaChaBLAKE3_BLAKE3";
@@ -92,11 +95,7 @@ impl Dh25519 for X25519 {
 
     fn dh(&self, secret: &[u8; 32], peer_pub: &[u8; 32]) -> Option<Zeroizing<[u8; 32]>> {
         let shared = Zeroizing::new(x25519_dalek::x25519(*secret, *peer_pub));
-        if ct_eq(&shared[..], &[0u8; 32]) {
-            None
-        } else {
-            Some(shared)
-        }
+        if ct_eq(&shared[..], &[0u8; 32]) { None } else { Some(shared) }
     }
 }
 
@@ -152,7 +151,9 @@ impl ClientAuthPayload {
     }
 
     /// Decode the 168-byte wire form.
-    pub fn from_bytes(buf: &[u8; CLIENT_AUTH_PAYLOAD_LEN]) -> Result<ClientAuthPayload, NoiseError> {
+    pub fn from_bytes(
+        buf: &[u8; CLIENT_AUTH_PAYLOAD_LEN],
+    ) -> Result<ClientAuthPayload, NoiseError> {
         if buf[1..4] != [0u8; 3] {
             return Err(NoiseError::MalformedAuthPayload);
         }
@@ -243,6 +244,12 @@ struct SymmetricState {
     n: u64,
 }
 
+impl Drop for SymmetricState {
+    fn drop(&mut self) {
+        self.h.zeroize();
+    }
+}
+
 impl SymmetricState {
     fn initialize(prologue: &[u8]) -> SymmetricState {
         let init_h = pair(NOISE_PROTOCOL_NAME, b"");
@@ -252,6 +259,54 @@ impl SymmetricState {
 
     fn mix_hash(&mut self, data: &[u8]) {
         self.h = pair(&self.h, data);
+    }
+
+    fn send_first<D: Dh25519>(
+        &mut self,
+        dh: &D,
+        ephemeral: &[u8; 32],
+        secret: &[u8; 32],
+        public: &[u8; 32],
+        remote: &[u8; 32],
+        out: &mut [u8],
+    ) -> Result<(), NoiseError> {
+        let e = dh.pubkey_from_secret(ephemeral);
+        out[..32].copy_from_slice(&e);
+        self.mix_hash(&e);
+        self.mix_key(&*dh.dh(ephemeral, remote).ok_or(NoiseError::LowOrderPoint)?);
+        self.encrypt_and_hash(public, &mut out[32..96])?;
+        self.mix_key(&*dh.dh(secret, remote).ok_or(NoiseError::LowOrderPoint)?);
+        Ok(())
+    }
+
+    fn receive_first<D: Dh25519>(
+        &mut self,
+        dh: &D,
+        secret: &[u8; 32],
+        msg1: &[u8],
+    ) -> Result<([u8; 32], [u8; 32]), NoiseError> {
+        let re: [u8; 32] = msg1[..32].try_into().unwrap();
+        self.mix_hash(&re);
+        self.mix_key(&*dh.dh(secret, &re).ok_or(NoiseError::LowOrderPoint)?);
+        let mut rs = [0; 32];
+        self.decrypt_and_hash(&msg1[32..96], &mut rs)?;
+        self.mix_key(&*dh.dh(secret, &rs).ok_or(NoiseError::LowOrderPoint)?);
+        Ok((re, rs))
+    }
+
+    fn second<D: Dh25519>(
+        &mut self,
+        dh: &D,
+        responder_public: &[u8; 32],
+        ee: (&[u8; 32], &[u8; 32]),
+        se: (&[u8; 32], &[u8; 32]),
+        psk: &[u8; 32],
+    ) -> Result<(), NoiseError> {
+        self.mix_hash(responder_public);
+        self.mix_key(&*dh.dh(ee.0, ee.1).ok_or(NoiseError::LowOrderPoint)?);
+        self.mix_key(&*dh.dh(se.0, se.1).ok_or(NoiseError::LowOrderPoint)?);
+        self.mix_key_and_hash(psk);
+        Ok(())
     }
 
     fn mix_key(&mut self, ikm: &[u8; 32]) {
@@ -293,11 +348,10 @@ impl SymmetricState {
         let nonce = self.nonce();
         let (ct, tag_out) = out_ct_and_tag.split_at_mut(plaintext.len());
         ct.copy_from_slice(plaintext);
-        crate::page::chacha20_xor(&k, &nonce, 1, ct)
-            .map_err(|_| NoiseError::BufferSizeMismatch)?;
+        crate::page::chacha20_xor(k, &nonce, 1, ct).map_err(|_| NoiseError::BufferSizeMismatch)?;
 
         let mut mac_subkey = Zeroizing::new([0u8; 32]);
-        crate::page::chacha20_xor(&k, &nonce, 0, &mut mac_subkey[..])
+        crate::page::chacha20_xor(k, &nonce, 0, &mut mac_subkey[..])
             .map_err(|_| NoiseError::BufferSizeMismatch)?;
         let digest = pair(&self.h, ct);
         let tag = keyed_tag(&mac_subkey, b"r9 noise aead", &digest);
@@ -321,7 +375,7 @@ impl SymmetricState {
         let nonce = self.nonce();
         let (ct, wire_tag) = ct_and_tag.split_at(out_plain.len());
         let mut mac_subkey = Zeroizing::new([0u8; 32]);
-        crate::page::chacha20_xor(&k, &nonce, 0, &mut mac_subkey[..])
+        crate::page::chacha20_xor(k, &nonce, 0, &mut mac_subkey[..])
             .map_err(|_| NoiseError::BufferSizeMismatch)?;
         let digest = pair(&self.h, ct);
         let expected = keyed_tag(&mac_subkey, b"r9 noise aead", &digest);
@@ -329,7 +383,7 @@ impl SymmetricState {
             return Err(NoiseError::MacVerificationFailed);
         }
         out_plain.copy_from_slice(ct);
-        crate::page::chacha20_xor(&k, &nonce, 1, out_plain)
+        crate::page::chacha20_xor(k, &nonce, 1, out_plain)
             .map_err(|_| NoiseError::BufferSizeMismatch)?;
         self.mix_hash(ct_and_tag);
         self.n += 1;
@@ -443,21 +497,14 @@ impl InitiatorHandshake {
             return Err(NoiseError::BufferSizeMismatch);
         }
         let result = (|| {
-            let ephem_pub = dh.pubkey_from_secret(&self.local_ephem_sec);
-            out[0..32].copy_from_slice(&ephem_pub);
-            self.sym.mix_hash(&ephem_pub);
-
-            let es = dh
-                .dh(&self.local_ephem_sec, &self.remote_static_pub)
-                .ok_or(NoiseError::LowOrderPoint)?;
-            self.sym.mix_key(&es);
-
-            self.sym.encrypt_and_hash(&self.local_static_pub, &mut out[32..96])?;
-
-            let ss = dh
-                .dh(&self.local_static_sec, &self.remote_static_pub)
-                .ok_or(NoiseError::LowOrderPoint)?;
-            self.sym.mix_key(&ss);
+            self.sym.send_first(
+                dh,
+                &self.local_ephem_sec,
+                &self.local_static_sec,
+                &self.local_static_pub,
+                &self.remote_static_pub,
+                out,
+            )?;
 
             let plain = Zeroizing::new(*payload);
             self.sym.encrypt_and_hash(&plain[..], &mut out[96..MSG1_LEN])?;
@@ -497,17 +544,13 @@ impl InitiatorHandshake {
         }
         let peer_ephem_pub: [u8; 32] =
             msg2[0..32].try_into().expect("the peer ephemeral is 32 bytes");
-        self.sym.mix_hash(&peer_ephem_pub);
-
-        let ee = dh.dh(&self.local_ephem_sec, &peer_ephem_pub).ok_or(NoiseError::LowOrderPoint)?;
-        self.sym.mix_key(&ee);
-
-        let se = dh
-            .dh(&self.local_static_sec, &peer_ephem_pub)
-            .ok_or(NoiseError::LowOrderPoint)?;
-        self.sym.mix_key(&se);
-
-        self.sym.mix_key_and_hash(&self.psk);
+        self.sym.second(
+            dh,
+            &peer_ephem_pub,
+            (&self.local_ephem_sec, &peer_ephem_pub),
+            (&self.local_static_sec, &peer_ephem_pub),
+            &self.psk,
+        )?;
 
         let mut raw_grant = Zeroizing::new([0u8; CAP_GRANT_LEN]);
         self.sym.decrypt_and_hash(&msg2[32..MSG2_LEN], &mut raw_grant[..])?;
@@ -581,19 +624,8 @@ impl ResponderHandshake {
         if msg1.len() < MSG1_LEN {
             return Err(NoiseError::BufferSizeMismatch);
         }
-        let re: [u8; 32] = msg1[0..32].try_into().expect("the initiator ephemeral is 32 bytes");
-        self.sym.mix_hash(&re);
-
-        let es = dh.dh(&self.local_static_sec, &re).ok_or(NoiseError::LowOrderPoint)?;
-        self.sym.mix_key(&es);
-
-        let mut initiator_static_pub = [0u8; 32];
-        self.sym.decrypt_and_hash(&msg1[32..96], &mut initiator_static_pub)?;
-
-        let ss = dh
-            .dh(&self.local_static_sec, &initiator_static_pub)
-            .ok_or(NoiseError::LowOrderPoint)?;
-        self.sym.mix_key(&ss);
+        let (re, initiator_static_pub) =
+            self.sym.receive_first(dh, &self.local_static_sec, msg1)?;
 
         let mut raw_auth = Zeroizing::new([0u8; CLIENT_AUTH_PAYLOAD_LEN]);
         self.sym.decrypt_and_hash(&msg1[96..MSG1_LEN], &mut raw_auth[..])?;
@@ -650,18 +682,13 @@ impl ResponderHandshake {
 
         let ephem_pub = dh.pubkey_from_secret(&self.local_ephem_sec);
         out[0..32].copy_from_slice(&ephem_pub);
-        self.sym.mix_hash(&ephem_pub);
-
-        let ee = dh.dh(&self.local_ephem_sec, &re).ok_or(NoiseError::LowOrderPoint)?;
-        self.sym.mix_key(&ee);
-
-        // `se` is the initiator's static key with the responder's *ephemeral*
-        // key, the same DH the initiator computes with its static secret and
-        // this message's ephemeral public key.
-        let se = dh.dh(&self.local_ephem_sec, &rs).ok_or(NoiseError::LowOrderPoint)?;
-        self.sym.mix_key(&se);
-
-        self.sym.mix_key_and_hash(&self.psk);
+        self.sym.second(
+            dh,
+            &ephem_pub,
+            (&self.local_ephem_sec, &re),
+            (&self.local_ephem_sec, &rs),
+            &self.psk,
+        )?;
 
         let raw_grant = Zeroizing::new(grant.to_bytes());
         self.sym.encrypt_and_hash(&raw_grant[..], &mut out[32..MSG2_LEN])?;
@@ -733,10 +760,7 @@ mod tests {
     #[test]
     fn failed_write_msg1_poisons_initiator_state() {
         let mut init = InitiatorHandshake::new(
-            &X25519,
-            b"r9-test",
-            [0x11; 32],
-            [0x22; 32],
+            &X25519, b"r9-test", [0x11; 32], [0x22; 32],
             [0u8; 32], // low-order remote static pubkey triggers LowOrderPoint after mix_hash
             [0x33; 32],
         );
@@ -847,7 +871,8 @@ mod tests {
 
     #[test]
     fn failed_read_msg1_poisons_responder_state() {
-        let mut resp = ResponderHandshake::new(&X25519, b"r9-test", [0x44; 32], [0x55; 32], [0x66; 32]);
+        let mut resp =
+            ResponderHandshake::new(&X25519, b"r9-test", [0x44; 32], [0x55; 32], [0x66; 32]);
         let bad_msg1 = [0x77u8; MSG1_LEN];
         assert_eq!(resp.read_msg1(&X25519, &bad_msg1), Err(NoiseError::MacVerificationFailed));
         assert_eq!(

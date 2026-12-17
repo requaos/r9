@@ -80,7 +80,7 @@ fn user() -> Subject {
     Subject::User(Uid::new(UID).unwrap())
 }
 
-fn direct() -> Vec<u8> {
+pub(super) fn direct() -> Vec<u8> {
     credential(user(), &set(&[0, 63, 64, 4294967297, u64::MAX]), None)
 }
 

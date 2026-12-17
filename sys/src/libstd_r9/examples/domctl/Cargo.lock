@@ -219,6 +219,7 @@ dependencies = [
  "crypto",
  "r9-draw",
  "r9-enroll-v2",
+ "r9-issuer",
  "r9-rbac",
  "r9term-proto",
  "rnix",
@@ -369,6 +370,13 @@ version = "0.1.0"
 dependencies = [
  "crypto",
  "r9term-proto",
+]
+
+[[package]]
+name = "r9-issuer"
+version = "0.1.0"
+dependencies = [
+ "crypto",
 ]
 
 [[package]]

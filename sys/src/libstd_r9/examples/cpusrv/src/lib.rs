@@ -9,6 +9,7 @@
 pub mod bootstrap_srv {
     pub use meshsession::ninep::*;
 }
+pub mod admission;
 pub mod client;
 pub mod cpu_handler;
 pub mod cpu_vfs;
