@@ -10,6 +10,7 @@ Baseline: `BASELINE.md` (603c25e1). Pre-existing failures: guitools `tests/wire.
 |---|---|---|
 | B1 kernel input (`#i/mousex`, wheel) | interface APPROVED 2026-12-15 with recs (tick pump yes, legacy msec counter, EV_BITS probe yes); DIFF APPROVED + integrated 4040e885; follow-ups: wheel carry DIFF APPROVED + integrated, x86_64 byte check (in progress) | B1-PROPOSAL.md, B1-kernel.diff |
 | B2 kernel named-image presentation | interface APPROVED 2026-12-15 with recs (cut links on unpublish for all, poll, GPU-bound Z-order out of scope); DIFF APPROVED + integrated c5f27257 | B2-PROPOSAL.md, B2-kernel.diff |
+| WC-5/6 combined kernel diff | APPROVED 2026-12-17: “I approve the combined WC-5/6 kernel diff, retaining explicit opt-in for sparse transfers and LZ4 compression” — reviewed `61ad487e`, integrated `5c41eff2` | [Review](WC5-SPARSE.md), [approved patch](WC5-SPARSE-kernel.diff) |
 
 ## Work packages
 | WP | Status | Ref |
