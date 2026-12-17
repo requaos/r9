@@ -2358,3 +2358,23 @@ index 67ec01a8dc016253eb2d9208a21577400affd6f7..54a2f90ce0d80cff742011c6380a3170
      let keep = keep.min(file.len());
      file[..keep].copy_from_slice(&head[..keep]);
      Ok(ByteBacking::MntSealed { file: Arc::new(file), pages, mnt })
+diff --git a/sys/src/libstd_r9/examples/migd/src/pager_stage.rs b/sys/src/libstd_r9/examples/migd/src/pager_stage.rs
+index 9f771bc4..30b5cc03 100644
+--- a/sys/src/libstd_r9/examples/migd/src/pager_stage.rs
++++ b/sys/src/libstd_r9/examples/migd/src/pager_stage.rs
+@@ -775,6 +775,7 @@ impl SealedPageStager for DsAeadPager {
+             packet_seq: seal.seq_nonce,
+             pkt_page_idx: u32::from(seal.pkt_page_idx),
+             cipher_pfn: phys.0 as u32,
++            valid_len: PAGE_SIZE as u16,
+         };
+         self.bytes_sealed += PAGE_SIZE as u64;
+         self.install_ticket(seal.vpage, ticket)
+@@ -802,6 +803,7 @@ impl SealedPageStager for DsAeadPager {
+             packet_seq: ticket.seq_nonce,
+             pkt_page_idx: u32::from(ticket.pkt_page_idx),
+             cipher_pfn: ticket.phys_frame.0 as u32,
++            valid_len: PAGE_SIZE as u16,
+         };
+         self.bytes_sealed += PAGE_SIZE as u64;
+         self.install_ticket(vpage, ds)

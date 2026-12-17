@@ -1,6 +1,6 @@
 # WIRE-COMPACT WC-1/2 — kernel review
 
-**Proposal only.** Review `WIRE-COMPACT-kernel.diff` (especially `port/src/`) before integration. The cumulative patch targets `c39fc0da68aeaf19bf317911db802fb2fdb4ebe7` on `proposal/wire-compact`. The branch contains only the review artifacts. The tested source is a `git archive HEAD` extraction under `/Users/neilskinner/code/r9/.worktrees/wire-compact-kernel/target/wc-review`.
+**Proposal only.** Review [WIRE-COMPACT-kernel.diff](WIRE-COMPACT-kernel.diff) before integration. The branch contains review artifacts only. The 16-file patch applies to `c39fc0da`, the integrated identity tree `5c3447cc`, and the combined userspace branch `integ/wire-compact` at `d2e39ce2`. Land it together with `85152689` (compact userspace). The mixed userspace/new and kernel/old probe still reports 16 Tstream mismatches.
 
 ## WC-1: packet and I/O paths
 
@@ -30,7 +30,15 @@
 | AArch64 `virt` with `dev_exec` | Passed, six unused register-helper warnings | `arm.log` |
 | `git apply --check --whitespace=error .planning/desktop-milestone/WIRE-COMPACT-kernel.diff` against the clean base | Passed, 15 source/test files | worktree root |
 
-Patch SHA-256: `bad39bd771c42e74c73f1958137736969a8e7404d78debb54f698850cd383957`.
+The first 15 files were tested in `target/wc-review` in the proposal worktree. Cross-peer compilation uncovered two additional full-page ticket constructors in `migd/src/pager_stage.rs`. The cumulative diff adds `valid_len: PAGE_SIZE as u16` to both. Patch SHA-256: `b0f6989b5117fca851c901a3ac433420274f38120f0dac8ac6bc31fc29e44ddc`.
+
+Final combined test: archive `d2e39ce2` to a fresh scratch directory, apply this patch there, then run the following. The archived source at `target/wc-is-review` in the `integ/wire-compact` worktree matched all 16 patched files. The DS, port and crypto suites passed 1,489 tests, 7 ignored; migd passed 10. Strict peer parity passed 68/68 cases with 239,476 bytes and zero padding (baseline 383,088 bytes and 33 peer mismatches). This is host evidence, not a live bandwidth measurement.
+
+```sh
+cargo test --locked --offline -p ds -p port -p crypto --no-fail-fast
+cargo test --locked --offline --manifest-path sys/src/libstd_r9/examples/migd/Cargo.toml --lib
+cargo run --locked --offline --manifest-path tools/mig-verify/Cargo.toml --example wire_compact -- --check
+```
 
 Run from the scratch root with `PATH=/nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/bin:$PATH` and `CARGO_BUILD_JOBS=3`. The two cross checks use separate explicit targets because the pinned Cargo feature resolver panicked on a combined implicit-target invocation.
 
@@ -44,4 +52,4 @@ Coverage includes exact lengths 0/1/4095/4096/4097, old zero padding and malform
 
 ## Remaining checks
 
-Owner review precedes any application to live source. The milestone owner coordinates userspace interoperability (including handshake, lane policy, volatility and rekey), measurements and subsequent runtime validation. No userspace edits, guest boots or QEMU runs in this proposal.
+Owner review precedes application to live source. Run serial guest checks for mounted exec, EOF/short reads, volatile I/O, handshakes, lane policy, rekey and migration. Check x64 CI. No QEMU runs in this proposal.
