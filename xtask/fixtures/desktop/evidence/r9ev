@@ -218,6 +218,117 @@ fn ev_acmestdio {
 	echo R9EV-STDIO-ERR-END
 }
 
+# The samplumb case (R9_EVIDENCE_CASE=samplumb): the plumber's post, $plumbsrv and /mnt/plumb.
+fn ev_plumbinfo {
+	n=0
+	for(f in /srv/plumb.*){
+		if(cu test -e $f){
+			echo 'srv_post='$f
+			n=1
+		}
+	}
+	if(~ $n 0) echo 'srv_post=absent'
+	echo 'plumbsrv='$"plumbsrv
+	p=`{cat /env/plumbsrv}
+	echo 'env_plumbsrv='$"p
+	for(f in rules send edit){
+		if(cu test -e /mnt/plumb/$f) echo 'mnt_plumb_'$f'=present'
+		if not echo 'mnt_plumb_'$f'=absent'
+	}
+	l=`{ls /mnt/plumb}
+	echo 'mnt_plumb_entries='$#l
+	echo 'mnt_plumb_ls='$"l
+}
+
+fn ev_plumbrules {
+	f=$ev/plumb-rules.txt
+	cat /mnt/plumb/rules >$f
+	echo 'rules_read_status='$status
+	if(cu test -s $f) echo 'rules_nonempty=yes'
+	if not echo 'rules_nonempty=no'
+	if(cu grep 'plumb to edit' $f >/dev/null) echo 'rules_edit_port=yes'
+	if not echo 'rules_edit_port=no'
+	if(cu grep 'Local' $f >/dev/null) echo 'rules_local=yes'
+	if not echo 'rules_local=no'
+	echo R9EV-RULES-BEGIN
+	cat $f
+	echo R9EV-RULES-END
+}
+
+# plumbedit <file>: a background reader of the edit port gets `plumb -d edit <file>`.
+fn ev_plumbedit {
+	f=$ev/plumb-edit.txt
+	cu rm -f $f
+	cat /mnt/plumb/edit >$f &
+	reader=$apid
+	cu sleep 1
+	plumb -d edit $1
+	echo 'plumb_status='$status
+	cu sleep 2
+	echo kill >/proc/$reader/ctl || echo 'reader_kill=failed'
+	if(cu grep '^plumb$' $f >/dev/null) echo 'edit_src=yes'
+	if not echo 'edit_src=no'
+	if(cu grep '^edit$' $f >/dev/null) echo 'edit_dst=yes'
+	if not echo 'edit_dst=no'
+	if(cu grep $1 $f >/dev/null) echo 'edit_data=yes'
+	if not echo 'edit_data=no'
+	echo R9EV-EDIT-BEGIN
+	cat $f
+	echo
+	echo R9EV-EDIT-END
+}
+
+# The basic rules' `Local (.*)` runs `rc -c $1` from the plumber.
+fn ev_plumblocal {
+	f=$ev/plumb-local.txt
+	cu rm -f $f
+	plumb 'Local echo r9ev-plumb-local >'$f
+	echo 'plumb_status='$status
+	cu sleep 2
+	l=`{cat $f}
+	echo 'local_out='$"l
+}
+
+fn ev_samprep {
+	f=$ev/sam.txt
+	echo 'r9ev sam line one' >$f
+	echo 'r9ev sam line two' >>$f
+	ls -l $f
+}
+
+fn ev_samfile {
+	f=$ev/sam.txt
+	ls -l $f
+	if(cu grep r9evsamtyped $f >/dev/null) echo 'sam_written=yes'
+	if not echo 'sam_written=no'
+	if(cu grep 'r9ev sam line one' $f >/dev/null) echo 'sam_original=kept'
+	if not echo 'sam_original=lost'
+	echo R9EV-SAM-BEGIN
+	cat $f
+	echo R9EV-SAM-END
+}
+
+# samplumb <secs> <file>: `plumb -d edit <file>` after <secs>, so it lands while samterm has the focus.
+fn ev_samplumb {
+	cu rm -f $ev/samplumb.txt
+	{
+		cu sleep $1
+		plumb -d edit $2
+		echo 'plumb_status='$status
+	} >$ev/samplumb.txt >[2=1] &
+	echo 'samplumb=scheduled' $1 $2
+}
+
+fn ev_samplumbed { cat $ev/samplumb.txt || echo 'samplumb=missing' }
+
+# Cleanup only, when `q` left sam or samterm running.
+fn ev_samkill {
+	for(p in `{cu ps | cu awk '$NF == "sam" || $NF == "samterm" { print $2 }'}){
+		echo kill >/proc/$p/ctl
+		echo 'killed='$p
+	}
+}
+
 if(~ $#* 0 1){
 	echo 'usage: r9ev <tag> <command> [args]' >[1=2]
 	exit usage
@@ -225,7 +336,7 @@ if(~ $#* 0 1){
 tag=$1
 cmd=$2
 shift 2
-if(! ~ $cmd provision probe ps gens stage point putasset useconfig rebuild mvcheck offset cat reader dumpreader snarf clock nomousex wins acmeexec acmestdio){
+if(! ~ $cmd provision probe ps gens stage point putasset useconfig rebuild mvcheck offset cat reader dumpreader snarf clock nomousex wins acmeexec acmestdio plumbinfo plumbrules plumbedit plumblocal samprep samfile samplumb samplumbed samkill){
 	echo r9ev: unknown command $cmd >[1=2]
 	exit usage
 }

@@ -22,10 +22,14 @@
 #   R9_EVIDENCE_OUT        evidence dir (default target/gates/desktop-evidence/<utc>-<rev>).
 #   R9_EVIDENCE_RESOLUTIONS  boots, in order (default "1024x768 1920x1080"); the
 #                          first runs the full script, later ones the switch subset.
-#   R9_EVIDENCE_CASE       default | acme. `acme` (H22) skips the r9-rebuild and rio-side
+#   R9_EVIDENCE_CASE       default | acme | samplumb. `acme` (H22) skips the r9-rebuild and rio-side
 #                          cases and drives the autolaunched acme instead (draw, typing,
 #                          B1/B2, /mnt/acme from an acme-run command, wheel, resize, Exit,
 #                          stdio); resolutions default to 1024x768. acme_check_* in meta.txt.
+#                          `samplumb` also skips them and checks the plumber from the rc
+#                          window (/srv post, $plumbsrv, /mnt/plumb, an edit-port reader,
+#                          rules, `Local`) and sam in a new window (draw, B3 menu, typing,
+#                          w, plumb -d edit into samterm, q); plumb_check_* and sam_check_*.
 #   R9_EVIDENCE_ACME_CELL / R9_EVIDENCE_ACME_BORDER  acme's face cell (default 12x16, the
 #                          builtin face) and rio's border (default 4), for click positions.
 #   R9_EVIDENCE_DISPLAY    the boot script's R9_DISPLAY (default cocoa,gl=off on
@@ -77,8 +81,8 @@ RESOLUTIONS="${R9_EVIDENCE_RESOLUTIONS:-1024x768 1920x1080}"
 EVIDENCE_CASE="${R9_EVIDENCE_CASE:-default}"
 case "$EVIDENCE_CASE" in
 	default) ;;
-	acme) RESOLUTIONS="${R9_EVIDENCE_RESOLUTIONS:-1024x768}" ;;
-	*) err "R9_EVIDENCE_CASE: want default|acme" ;;
+	acme | samplumb) RESOLUTIONS="${R9_EVIDENCE_RESOLUTIONS:-1024x768}" ;;
+	*) err "R9_EVIDENCE_CASE: want default|acme|samplumb" ;;
 esac
 LOGIN_USER="${R9_EVIDENCE_USER:-glenda}"
 LOGIN_PASSPHRASE="${R9_EVIDENCE_PASSPHRASE:-glenda}"
@@ -589,6 +593,7 @@ boot() {
 	meta offset_cat "$(tr -d '\r' <"$LAST_FILE" | awk '/^--- cat/ { on = 1; next } /^--- end/ { on = 0 } on && !/^(fault|devmnt|exec|process)[: ]/ { print }' | tr '\n' ' ')"
 	record_pids before
 	if [ "$EVIDENCE_CASE" = acme ]; then acme_case; return; fi
+	if [ "$EVIDENCE_CASE" = samplumb ]; then samplumb_case; return; fi
 
 	# build: a new generation is staged; current and pixels stay.
 	ev useconfig example
@@ -980,6 +985,181 @@ acme_case() {
 	meta outcome recorded
 }
 
+# --- the sam and plumber case (R9_EVIDENCE_CASE=samplumb) -----------------
+#
+# Plumber checks are r9ev commands in rio's startup rc window. sam runs in a new
+# rio window swept at the lower right; samterm's command layer is the top fifth of
+# it and a B3 click below that layer gives a file the rest. The shell is focused
+# by a click on its strip right of acme and above sam, sam by its command layer's
+# exposed right end.
+
+sp_check() { meta "$1_check_$2" "$([ "$3" = 1 ] && echo PASS || echo FAIL): $4"; }
+sp_count() { awk -v n="$2" '$1 == n' "$1" 2>/dev/null | wc -l | tr -d ' '; }
+sp_shell() { input "mv:$SP_SHELL_X,$SP_SHELL_Y" sl:100 bd:left sl:80 bu:left sl:800; }
+sp_click() { input "mv:$2,$3" sl:150 "bd:$1" sl:80 "bu:$1" sl:"${4:-1500}"; }
+sp_val() { sed -n "s/^$1=//p" "$2" | head -1; }
+sp_gt0() { [ "${1:-0}" -gt 0 ] 2>/dev/null; }
+
+samplumb_case() {
+	local b=${R9_EVIDENCE_ACME_BORDER:-4} f v p n d1 d2
+	local samfile=/tmp/r9ev/sam.txt plumbfile=/usr/glenda/lib/profile
+	meta evidence_case "samplumb (sam/samterm and plumber; r9-rebuild and rio-side cases skipped)"
+
+	# Plumber: the /srv post, $plumbsrv, and /mnt/plumb with rules, send and the ports.
+	ev plumbinfo
+	f="$RUN/plumb-info.txt"
+	cp "$LAST_FILE" "$f"
+	v=$(sp_val srv_post "$f")
+	p=$(sp_val plumbsrv "$f")
+	sp_check plumb srv "$(case "$v" in /srv/plumb.*) grep -q -F -x "srv_post=$p" "$f" && echo 1 ;; esac)" \
+		"post=${v:-none} \$plumbsrv=${p:-unset} /env/plumbsrv=$(sp_val env_plumbsrv "$f")"
+	n=$(sp_val mnt_plumb_entries "$f")
+	sp_check plumb mnt "$(grep -q '^mnt_plumb_rules=present' "$f" && grep -q '^mnt_plumb_send=present' "$f" \
+		&& grep -q '^mnt_plumb_edit=present' "$f" && [ "${n:-0}" -ge 3 ] 2>/dev/null && echo 1)" \
+		"${n:-0} entries: $(sp_val mnt_plumb_ls "$f")"
+
+	ev plumbrules
+	f="$RUN/plumb-rules-read.txt"
+	cp "$LAST_FILE" "$f"
+	awk '/^R9EV-RULES-BEGIN/ { on = 1; next } /^R9EV-RULES-END/ { on = 0 } on' "$f" >"$RUN/plumb-rules.txt"
+	sp_check plumb rules "$(grep -q '^rules_nonempty=yes' "$f" && grep -q '^rules_edit_port=yes' "$f" && echo 1)" \
+		"$(wc -l <"$RUN/plumb-rules.txt" | tr -d ' ') line(s) read back; edit port $(sp_val rules_edit_port "$f"), Local rule $(sp_val rules_local "$f")"
+
+	# A blocked `cat /mnt/plumb/edit` in the background gets `plumb -d edit <file>`.
+	ev plumbedit "$plumbfile"
+	f="$RUN/plumb-edit.txt"
+	cp "$LAST_FILE" "$f"
+	sp_check plumb edit_reader "$(grep -q '^edit_dst=yes' "$f" && grep -q '^edit_data=yes' "$f" && echo 1)" \
+		"plumb status='$(sp_val plumb_status "$f")' src=$(sp_val edit_src "$f") dst=$(sp_val edit_dst "$f") data=$(sp_val edit_data "$f")$(grep -q '^reader_kill=failed' "$f" && echo ' (reader not killed)')"
+
+	ev plumblocal
+	f="$RUN/plumb-local.txt"
+	cp "$LAST_FILE" "$f"
+	v=$(sp_val local_out "$f")
+	sp_check plumb local "$([ "$v" = r9ev-plumb-local ] && echo 1)" \
+		"plumb status='$(sp_val plumb_status "$f")'; rc -c wrote '${v}'"
+	meta plumb_checks "$(grep -c '^plumb_check_.*=PASS' "$RUN/meta.txt") PASS, $(grep -c '^plumb_check_.*=FAIL' "$RUN/meta.txt") FAIL"
+
+	# sam: a new window over the lower right, leaving the shell's strip uncovered.
+	ev samprep
+	local qx0=$((XRES * 40 / 100)) qy0=$((YRES * 35 / 100)) qx1=$((XRES - 14)) qy1=$((YRES - 18))
+	local cx0=$((qx0 + b)) cy0=$((qy0 + b)) cx1=$((qx1 - b)) cy1=$((qy1 - b))
+	local cmdy1=$((cy0 + (cy1 - cy0) / 5))
+	local sweepx=$(((cx0 + cx1) / 2)) sweepy=$((cmdy1 + 40))
+	local wx=$((cx1 - 30)) wy=$((cmdy1 - 6)) ex=$((cx1 - 30)) ey=$((cy1 - 10))
+	SP_SHELL_X=$(((AX1 + SX1) / 2))
+	SP_SHELL_Y=$(((SY0 + qy0) / 2))
+	meta sam_window "$qx0 $qy0 $qx1 $qy1 content=$cx0 $cy0 $cx1 $cy1 cmd_layer_bottom=$cmdy1 border=$b"
+	meta sam_shell_click "$SP_SHELL_X $SP_SHELL_Y"
+	new_window "$qx0" "$qy0" "$qx1" "$qy1"
+	shot sam-blank-window
+	send_line "sam $samfile" || true
+	sleep 8
+	shot sam-started
+	meta sam_cmd_layer_colors "$(python3 -I "$HELPER" colors "$(shot_file sam-started)" "$cx0" "$cy0" "$cx1" "$cmdy1" 2>/dev/null || echo error)"
+	meta sam_started_vs_blank_cmd_layer "$(region_same_in sam-blank-window sam-started "$cx0" "$cy0" "$cx1" "$cmdy1") px"
+
+	# samterm sweeps the file's layer: a B3 click below the command layer.
+	sp_click right "$sweepx" "$sweepy" 3000
+	shot sam-file-layer
+	d1=$(region_same_in sam-blank-window sam-file-layer $((cx0 + 20)) $((cmdy1 + 4)) "$cx1" "$cy1")
+	v=$(python3 -I "$HELPER" colors "$(shot_file sam-file-layer)" "$cx0" "$cy0" "$cx1" "$cy1" 2>/dev/null || echo error)
+	meta sam_colors_file_layer "$v"
+	n=$(echo "$v" | sed -n 's/^distinct=\([0-9]*\).*/\1/p')
+	sp_check sam draws "$(sp_gt0 "$d1" && [ "${n:-0}" -ge 2 ] && echo 1)" \
+		"$d1 px of the file layer differ from the blank rc window; distinct=${n:-?}"
+
+	# B3 held in the file layer shows the file menu; released far from it, nothing is chosen.
+	local mx=$((cx0 + (cx1 - cx0) / 3)) my=$((cmdy1 + (cy1 - cmdy1) / 2))
+	input "mv:$mx,$my" sl:400
+	shot sam-before-menu
+	input bd:right sl:800
+	shot sam-b3-menu
+	input "mv:$((cx1 - 12)),$((cy1 - 8))" sl:300 bu:right sl:800
+	shot sam-b3-released
+	d1=$(region_same_in sam-before-menu sam-b3-menu $((mx - 150)) $((my - 120)) $((mx + 150)) $((my + 120)))
+	d2=$(region_same_in sam-before-menu sam-b3-released $((mx - 150)) $((my - 120)) $((mx + 150)) $((my + 120)))
+	sp_check sam b3_menu "$(sp_gt0 "$d1" && echo 1)" "$d1 px changed around ($mx,$my) while B3 held; $d2 px after release (0 = menu gone)"
+
+	# Typing: B1 makes the file layer current, a second B1 below its text puts dot at the end.
+	sp_click left "$ex" "$ey" 1500
+	sp_click left "$ex" "$ey" 1500
+	shot sam-before-typing
+	input "text:r9evsamtyped~n" sl:1500
+	shot sam-typed
+	d1=$(region_same_in sam-before-typing sam-typed $((cx0 + 20)) "$cmdy1" "$cx1" "$cy1")
+	sp_check sam typing "$(sp_gt0 "$d1" && echo 1)" "$d1 px changed in the file layer"
+
+	# `w` typed at the end of the command layer.
+	sp_click left "$wx" "$wy" 1500
+	shot sam-before-w
+	input "text:w~n" sl:2500
+	shot sam-written
+	meta sam_cmd_layer_after_w "$(region_same_in sam-before-w sam-written $((cx0 + 20)) "$cy0" "$cx1" "$cmdy1") px changed"
+
+	sp_shell
+	record_pids sam-running
+	n=$(sp_count "$RUN/procs-sam-running.txt" sam)
+	v=$(sp_count "$RUN/procs-sam-running.txt" samterm)
+	sp_check sam running "$([ "$n" -ge 1 ] && [ "$v" -ge 1 ] && echo 1)" "$n sam and $v samterm process(es)"
+	ev wins
+	cp "$LAST_FILE" "$RUN/sam-wins.txt"
+	meta sam_window_wctl_max "$(python3 -I "$HELPER" wctl "$RUN/sam-wins.txt" "$qx0" "$qy0" 2>/dev/null)"
+	ev samfile
+	f="$RUN/sam-file.txt"
+	cp "$LAST_FILE" "$f"
+	awk '/^R9EV-SAM-BEGIN/ { on = 1; next } /^R9EV-SAM-END/ { on = 0 } on' "$f" >"$RUN/sam-written.txt"
+	sp_check sam write "$(grep -q '^sam_written=yes' "$f" && echo 1)" \
+		"typed text $(grep -q '^sam_written=yes' "$f" && echo in || echo 'not in') $samfile; original lines $(sp_val sam_original "$f")"
+
+	# Plumb into samterm: a delayed `plumb -d edit`, so it lands while sam has the
+	# focus; samterm types `B <file>` into the command layer and wants a sweep.
+	ev samplumb 6 "$plumbfile"
+	sp_click left "$wx" "$wy" 800
+	shot sam-before-plumb
+	sleep 9
+	shot sam-plumbed
+	d1=$(region_same_in sam-before-plumb sam-plumbed $((cx0 + 20)) "$cy0" "$cx1" "$cmdy1")
+	sp_click right "$sweepx" "$sweepy" 3000
+	shot sam-plumb-layer
+	d2=$(region_same_in sam-plumbed sam-plumb-layer $((cx0 + 20)) $((cmdy1 + 4)) "$cx1" "$cy1")
+	sp_shell
+	ev samplumbed
+	f="$RUN/sam-plumb.txt"
+	cp "$LAST_FILE" "$f"
+	sp_check sam plumb "$(sp_gt0 "$d1" && sp_gt0 "$d2" && grep -q '^plumb_status=$' "$f" && echo 1)" \
+		"command layer changed $d1 px on the plumb; the swept layer changed $d2 px; plumb status='$(sp_val plumb_status "$f")'"
+
+	# q at the end of the command layer (twice, as sam refuses the first q over changed files).
+	sp_click left "$wx" "$wy" 1500
+	sp_click left "$wx" "$wy" 1500
+	input "text:q~n" sl:2000 "text:q~n" sl:3000
+	shot sam-quit
+	sp_shell
+	record_pids after-sam-exit
+	n=$(sp_count "$RUN/procs-after-sam-exit.txt" sam)
+	v=$(sp_count "$RUN/procs-after-sam-exit.txt" samterm)
+	sp_check sam exit_process "$([ "$n" = 0 ] && [ "$v" = 0 ] && echo 1)" \
+		"$n sam and $v samterm process(es) after q; delta $(procs_delta sam-running after-sam-exit)"
+	if [ "$n" != 0 ] || [ "$v" != 0 ]; then
+		ev samkill
+		cp "$LAST_FILE" "$RUN/sam-kill.txt"
+	fi
+	meta sam_checks "$(grep -c '^sam_check_.*=PASS' "$RUN/meta.txt") PASS, $(grep -c '^sam_check_.*=FAIL' "$RUN/meta.txt") FAIL"
+	meta samplumb_checks "$(grep -c '^\(sam\|plumb\)_check_.*=PASS' "$RUN/meta.txt") PASS, $(grep -c '^\(sam\|plumb\)_check_.*=FAIL' "$RUN/meta.txt") FAIL"
+
+	meta commands_needing_retype "$(grep -c 'NO-BEGIN-RETRIED' "$RUN/commands.txt" || true) of $SEQ"
+	meta finished_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+	n=$(grep -c 'status=\(TIMEOUT\|NOT-STARTED\)' "$RUN/commands.txt" || true)
+	log "boot ${XRES}x$YRES: samplumb case done; shutting down"
+	stop_boot
+	if [ "$n" -gt 0 ]; then
+		meta outcome "incomplete($n guest commands timed out; see commands.txt)"
+		return 1
+	fi
+	meta outcome recorded
+}
+
 log "evidence: $OUT"
 first=1
 failed=0
@@ -996,6 +1176,7 @@ done
 	echo "Nothing here is a gate verdict: owners review shots/, mouse-traces.txt, pids-*.txt and meta.txt."
 	echo "extended_input (B1 /dev/draw/mousex) and named_damage (B2 #i/<id>/damage) are recorded as observed."
 	[ "$EVIDENCE_CASE" != acme ] || echo "case=acme (H22): acme_check_* lines in <res>/meta.txt; guest records in acme-*.txt."
+	[ "$EVIDENCE_CASE" != samplumb ] || echo "case=samplumb: plumb_check_* and sam_check_* lines in <res>/meta.txt; guest records in plumb-*.txt and sam-*.txt."
 } >"$OUT/README.txt"
 if [ "$NO_MOUSEX" = 1 ]; then
 	echo "H21 no-extended-input run: see mouse-traces-legacy.txt, traces-vs-extended.txt, nomousex.txt, modifier-warnings.txt." >>"$OUT/README.txt"
