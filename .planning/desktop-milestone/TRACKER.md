@@ -216,3 +216,32 @@ integ/wave3-user tail (a49712f9); H16 venue doc (a3c669fd); r9evacme explicit ca
 - mig-verify: 3 pre-existing failures (m8_proc_live_swap x2, m8_security_and_rollback).
 - An xtask check that parses every staged rc script with r9's rc parser would have caught the termrc `=` and the r9evacme caret before a boot.
 - churn-r9 is x64-only (boot-r9-churn-x64): run in amd64 Docker.
+
+## RESUMPTION 3 — qp7 complete (2026-12-17)
+
+`feat/declarative-desktop` at `96b71e83`: x64 Tos/fpprobe (`19184560`), termrc fbcons pid (`ffdf1cf9`), approved CLOSE-INFLIGHT stage 2 (`92d5ea16`) and DRAW-YIELD (`96b71e83`) are already merged. Results below predate all eight follow-up branches.
+
+### Evidence on 96b71e83
+
+- `verify5.sh`: 8/8 (check, test, Clippy default/virtshell/virtdesktop/q35cpu, fixture generator check, QMP selftest). Rust summaries: 3,724 passed, 0 failed, 10 ignored.
+- `qp7` ran 05:25:08–07:46:48 EST, 24 steps, `ALLDONE`. 23 returned zero; desktop return codes report collection, not assertion success. ARM64 smoke, tier1 HVF + TCG, net-smoke, cpu, std-a64 and smp-stress passed. Audio TCG configured PCM 48000/2/16, passed audio/VM boot checks, then panicked at `aarch64/src/fpu.rs:376` (`kernel_begin` with IRQs unmasked). Fix `5f41260c` needs live confirmation.
+- `target/gates/desktop-evidence/iter11*`: all 17 desktop captures recorded login and provisioning on 4-CPU HVF, same release kernel and image SHA-256 `536270ef2abe2830747ad0d0313cb6fd26721aeb1092d5464e5055213bdc43c6`. Metadata says `dirty=yes`; root status at takeover had untracked planning files only. Default both resolutions, legacy mouse and wheelstrip recorded; wheel on/off/rollback passed, H21 no-wheel 0 pulses, 4/4 traces and no shell scroll. Acme 20/20.
+- `iter11-hires1`…`10`: ten consecutive 1920×1080 logins, 30/30 wheel checks, no PID changes reported, 0/400 commands retyped. No `already outstanding`, `did not arrive` or `still in flight` in captured logs. **Desktop PCM bind remains unverified**: no success or failure markers. Serial `wait=off` recordings begin after early boot; QEMU reported missing host audio input. Capture from power-on on the next run before closing H26b. The separate TCG audio marker is not evidence of HVF/CoreAudio configuration.
+- Samplumb **8/12**: rules, edit reader, file write and two lingering samterm processes. Drawstress **10/11**: `fork_gap` counted 68,114 ms after the fork job ended (60 s job vs 128 s load; 14,798 forks, no failures, 17 ms max gap while active). Separately, `win` first reported ready 66,136 ms after `off`; measure fairness with synchronized submissions.
+- Local archive `target/gates/qp7-96b71e83/`: `qp7/summary.txt`, host logs, raw captures, desktop evidence, recovery copies and `RESUME.md`. Use fresh output paths for reruns.
+
+### Recovered work (not in qp7)
+
+- Eight branches await integration: `fix/virtaudio-fpu-panic` `5f41260c`, `fix/drawstress-gap` `ba336600`, `fix/nm-object-offsets` `e59e16e0`, `chore/retire-authdomain-gen` `405712c1`, `feat/x64-runtime-module-stash` `82cdc754`, `fix/revoked-session-fbcons` `3737f37f`, `fix/samplumb-live` `d8f03759`, `feat/import-rbac-group` `1ee8d501`. The logout/import resolution is tested in isolation (45 passed, 1 ignored); see `import-logout-resolution/RESOLUTION.md` in the archive. Keep one machine-side termrc, remove the evidence termrc and retain the split termsession fixtures.
+- Owner decisions: resolve `import` from the signed user directory; absent or unverifiable means no exports. One-level sub-CA delegation, strict unused-intermediate and `kid=` checks; client presentation, kernel chain validation and sub-CA CRLs remain backlog. Keep nm object T/D record offsets, Harvey's rio menu and fail-closed legacy access. Local fbcons cleanup now; K-L2 for migrated processes next.
+- FIFO QLock: owner approved the `proposal/qlock-fifo` review diff at `b7902c52` on 2026-12-17. Apply `QLOCK-FIFO-kernel.diff` during integration; the proposal commit contains only review artifacts. Live fairness and timeout checks pending.
+- K-L2 review updated on `proposal/kl2-principal` at `76137fc2` (`KL2-PRINCIPAL-PROPOSAL.md` and `KL2-PRINCIPAL-kernel.diff`). 91 targeted host tests passed. The 17-file patch reproduces the tested prototype against `96b71e83`; kernel diff approval pending. Local model covers per-login membership, listing, presentation generations, detach/attach, logout, domain revocation and snapshot v3. Persistent rio, session command, distributed supervision, production issuer and migration grant/installation remain follow-ups.
+- Next: verify the combined head, run one QEMU at a time: ARM64 quick pass, audio TCG/HVF, samplumb, corrected drawstress, logout/relogin/revocation and missing CRL, import, remaining CLOSE-INFLIGHT stage 2 live checks and early-serial desktop coverage. Compare x64 CI against baseline before landing; amd64 Docker churn still outstanding.
+
+### K-L2 owner decisions (2026-12-17, supersede proposal §12)
+
+1. Refuse migration both without a mesh principal and after a process drops to `none`. A local drop to `none` retains the principal for revocation.
+2. Lock the identity after grant: reject ordinary `capuse` changes and bound writes to `hostowner`. Restrict tagged principal grants to isolated factotum, not just a matching hostowner name.
+3. Session-only logout requires explicit detach, listing all of the user's active sessions (attached and detached), and reattachment with selectable full-screen rio or nested rio in a window. Logout ends that login's descendants including migrated jobs, not other logins with the same certificate. Administrative revocation remains domain-scoped by user or certificate. Carry a distinct login ID across fork, exec and migration. Proposed return path: keep the original login alive behind a full-screen attachment or alongside a windowed one. Closing the view detaches the guest and restores the original display or a locked prompt.
+4. Authenticated migration requires a one-use grant minted by the destination factotum for that transfer. Hostowner status alone is insufficient.
+5. Use snapshot v3 for identified processes. Reverify the full certificate chain at the target against current policy and CRL, including the `valid_from` floor and effective expiry. Do not extend v2 in place.

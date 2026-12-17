@@ -300,14 +300,24 @@ None of these is required for the minimum path (§11 steps 1-5). The existing `#
 
 - **K-L1 `/proc/n/status` user** (H20.5 bug): report the real `up->user`, not always glenda.
   Needed for login to be observable. Small.
-- **K-L2 per-process mesh principal (optional, later):** an immutable-after-set tuple
-  `(domain_hash, principal_uid, cert_serial, groups_mask)` attached at chuid. It would be set by
-  an extended capuse whose cap factotum registers through caphash (so only factotum, as
-  hostowner, can grant it), inherited on rfork, and readable as `#c/principal`. Uses:
+- **K-L2 per-process principal and login session (owner decision 2026-12-17):** isolated
+  factotum binds `(domain_hash, principal_uid, cert_serial, groups_mask, sid)` at login.
+  A fresh 128-bit SID distinguishes concurrent logins with the same certificate. The binding
+  survives rfork, exec and migration and is readable as `#c/principal`. Ordinary `capuse`
+  cannot replace it. Neither unbound processes nor processes dropped to `none` may migrate.
+  See `proposal/kl2-principal`, `KL2-PRINCIPAL-PROPOSAL.md` §§6–7 for the review design.
+  - A supervisor keeps rio and jobs alive independently of a display. `session list` shows
+    the user's attached and detached logins. `session detach` leaves the desktop running.
+    `session attach -f SID` temporarily fills the original display; `-w` opens nested rio.
+    Detach, link loss or window close returns to the original context or a locked prompt.
+    Reattachment changes the display, never the process identity or execution node.
+  - Logout selects one SID and its local and migrated descendants. Domain-qualified
+    administrative revocation by uid or certificate reaches all matching logins, including
+    detached ones. Keep the fbcons sweep until distributed supervision is live.
+  - Identified snapshot v3 carries the SID, never display ownership. The target rechecks the
+    full certificate chain and current CRL and requires a one-use destination factotum grant.
   - devmnt can tag pooled-connection requests with the right `EXT_CAP_TOKEN` per process
-    (threat-model §4 "processes sharing one pooled connection");
-  - a single kernel revocation verb, `#¤/revoke uid=<n>`, would kill every process and hang up
-    every channel of that principal, instead of relying on supervisors.
+    (threat-model §4 "processes sharing one pooled connection").
 
   It interacts with the devmnt mount-aead entry in MOUNT-AEAD-PROPOSAL.md: if devmnt drives
   the handshake through the *calling process's* `/mnt/factotum/rpc` (bring-up guide §10), the
@@ -344,7 +354,7 @@ SealedStream, being built now) and **[MA]** = devmnt mount-aead entry
     use the per-user factotum.
 11. **Legacy access** (owner choice): L3 gateway, and/or L2 app passwords behind TLS, and/or L4
     ssh (after fixing the ssh2 constant server ephemeral).
-12. **Kernel K-L1** whenever approved; **K-L2** only if supervisors prove insufficient.
+12. **Kernel K-L1** landed in H20.5. **K-L2** includes session lifetime and migration (§10); kernel diff approval pending.
 13. **Hardware tokens (b)** later.
 
 Steps 2-4 are pure host-testable userspace and can start immediately in parallel with [MS]/[MA].
@@ -369,5 +379,5 @@ Steps 2-4 are pure host-testable userspace and can start immediately in parallel
    grants `exec` on `svc://cpu`? Under which local name?
 9. **H20.6 branch:** merge it with the p9cr/cram/PAK paths reworded to mesh-only refusals (plan
    step 1), or rebuild those services fresh on the mesh-session library?
-10. **Kernel K-L2:** is a per-process mesh principal in the kernel wanted eventually, or should
-    `#c/user` + per-user factotum remain the whole kernel story?
+10. **Kernel K-L2 (settled 2026-12-17):** per-process principal and per-login session identity
+    are required for logout and migration. See §10 and the review proposal on `proposal/kl2-principal`.
