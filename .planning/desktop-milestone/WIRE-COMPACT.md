@@ -21,12 +21,12 @@ An authenticated packet carries exactly its useful data. The receiver chooses lo
 |---|---|---|
 | WC-0 | Reconcile protocol layouts and pin unpadded lengths and cross-peer results. | RFC and host probe complete. |
 | WC-1 | Remove padding at body construction, mount, export and stream boundaries. Agree on the four prefixes across kernel, cpusrv and r9term. Preserve `msize`, stream credits, read/write distinction and rekey transcript. | Userspace `85152689` and review diff `577d2355` integrated in `ca2c4f5e`. |
-| WC-2 | Stage verified partial final pages with an explicit valid length. Never publish excess bytes. Test page faults, cancellation, rekey drain, exec and EOF on both arches. | Integrated. Host and ARM64 loopback passed; live two-node and x64 checks pending. |
-| WC-3 | Receive into bounded control, private page and MAC buffers; authenticate incrementally over exact wire order. Keep the contiguous fallback for transports without vectored reads. Measure allocations and copies, not just packet size. | After WC-1/2 interfaces settle. |
-| WC-4 | Batch adjacent pages up to the smallest of actual frame capacity, stream credit, destination space and lane scheduling budget. Preserve partial writes and resume cursor. | Size model below; live policy pending. |
+| WC-2 | Stage verified partial final pages with an explicit valid length. Never publish excess bytes. Test page faults, cancellation, rekey drain, exec and EOF on both arches. | Integrated. ARM64 two-node mount, exec, rekey and revoked-client gates passed. |
+| WC-3 | Receive into bounded control, private page and MAC buffers; authenticate incrementally over exact wire order. Keep the contiguous fallback for transports without vectored reads. Measure allocations and copies, not just packet size. | Owner approved single-page scatter in combined diff `33071550`. |
+| WC-4 | Batch adjacent pages up to the smallest of actual frame capacity, stream credit, destination space and lane scheduling budget. Preserve partial writes and resume cursor. | Owner approved bounded eight-page batching in combined diff `33071550`. |
 | WC-5 | Evaluate explicit zero extents for bulk transfers; distinguish zeros from omitted/unchanged pages. | Offline size model only. |
 | WC-6 | Evaluate independent `ds::lz4` full-page compression. Compare CPU, tail latency, memory and bytes, including metadata. | Offline size model only. |
-| WC-7 | Run cross-peer harness against the integrated tree, serial QEMU and x64 CI. Verify real workload bytes, not just synthetic ratios. | 68/68 host and seven ARM64 gates passed. Live peer traffic and x64 CI still due. |
+| WC-7 | Run cross-peer harness against the integrated tree, serial QEMU and x64 CI. Verify real workload bytes, not just synthetic ratios. | 68/68 host, seven ARM64 gates and three two-node gates passed. Live traffic measurements and x64 CI review still due. |
 
 WC-5/6 are separate experiments. Neither sparse omission nor compression is part of the exact-length base codec. Do not infer zero pages from short reads, make a partial write zero the complement, or share a compression dictionary across principals. Changing the bulk representation needs an explicit authenticated format and a separate interoperability decision.
 
@@ -72,3 +72,9 @@ On this PAQ, batching alone saves 506,500 bytes; adding compression saves just 3
 | Paired kernel and userspace | 0 | 0 | 239,476 |
 
 Exact-byte cross-opens and identical sealed frames passed 68/68. Review `cargo test -p ds -p port -p crypto` passed 1,489, 7 ignored; `migd --lib` passed 10. Userspace suites on `85152689` passed 130. Both architectures cross-checked with `dev_exec`. After integration with FIFO QLock, `58979d2b` passed the strict probe again, 1,494 host tests (7 ignored), 10 migd tests, four Clippy configurations and ARM64 quick and SMP gates. The SMP capture confirms `aeadloop: active` with `9P2000.aead`, 8 × 4096 reads and concurrent read/clunk and exec churn. This does not measure a live two-node link. A mount too small to fit one required image page cannot stage it as a single ticket yet.
+
+## Two-node evidence and next review — 2026-12-17
+
+- At `b26ce009`, `boot-r9-mesh-two-vm-stream-a64` and its `-crl-a64` variant passed on HVF. The positive client staged 45 pages, faulted at `0x10000` and ran the remote executable; the revoked client did not mount. Logs: `target/gates/wc-mesh-b26ce009/{mount,crl}/`.
+- The first rekey run stopped before boot: Tcl `eval spawn` separated `debug=proc` from the rest of `-append`. `cc0dc032` preserves argv boundaries in both drivers. `boot-r9-mesh-two-vm-stream-rekey-a64` then passed with `mesh_rekey_after=8`. Both node logs report generation 1; B staged 45 pages, switched generation, faulted and ran the remote executable, then completed `ringtest`. Logs: `target/gates/wc-mesh-cc0dc032/rekey/`.
+- Those live runs cover WC-1/2. The owner approved WC-3/4 on `proposal/wc34-combined` at `33071550`. The cumulative 13-file diff (SHA-256 `c6423953064f03c461ce1a1d49ffe72ed203dfec2deb68d4ed29227a5a162de4`) supersedes separate application of the two prototypes. Host tests passed 1,510 (7 ignored), migd 10, strict cross-peer 68/68. One-page reads can receive directly; multi-page batches use authenticated contiguous staging. Repeat live gates after integration.
