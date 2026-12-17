@@ -47,6 +47,7 @@ fn pipe_close_under_an_inflight_read_keeps_the_end_open() {
 /// op's release frees it.
 #[test]
 fn draw_close_under_an_inflight_op_keeps_the_client() {
+    let _draw = crate::devdraw::GLOBAL_DRAW_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let root = crate::devdraw::attach().expect("#i attach");
     let new = namec::walk_one(&root, b"new").expect("walk new");
     let opened = namec::open_chan(&new, ORDWR).expect("open new");

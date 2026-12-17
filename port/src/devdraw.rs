@@ -3680,6 +3680,10 @@ static CONS_DEFERRED: Lock<Vec<u8>> = Lock::new("drawcons", Vec::new());
 /// `Chan::dup` refs taken under the fd-group spin lock, applied at the
 /// next DRAW acquire (before any close can be applied).
 static DEFERRED_REFS: crate::fdgrp::RefQueue = crate::fdgrp::RefQueue::new("drawrefs");
+/// Serializes the host tests that use the global DRAW device: the
+/// sleeplock pin asserts DRAW is free and the console unclaimed.
+#[cfg(test)]
+pub(crate) static GLOBAL_DRAW_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const CONS_DEFERRED_MAX: usize = 64 * 1024;
 type ScanoutHook = fn(&Framebuffer2D, Option<Rect>) -> Result<()>;
 static SCANOUT_HOOK: Lock<Option<ScanoutHook>> = Lock::new("drawscanout", None);
@@ -5751,6 +5755,9 @@ mod sleeplock_tests {
     /// dup's ref lands before the next close.
     #[test]
     fn print_and_dup_under_a_held_draw_defer_to_the_release() {
+        let _draw = GLOBAL_DRAW_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        // Another pin's `new` open claims the console for good.
+        DRAW.with_spin(|slot| device_of(slot).console_claimed = false);
         set_scanout_hook(count_flush);
         DRAW.try_with(|_| {
             console_write(b"A\n");

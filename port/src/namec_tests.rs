@@ -655,6 +655,7 @@ fn orclose_env_key_goes_at_the_last_close() {
 
 #[test]
 fn draw_attaches_walks_opens_reads_and_closes_through_namec() {
+    let _draw = crate::devdraw::GLOBAL_DRAW_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let pg = Lock::new("pgrp-test", Pgrp::new());
     let slash = slash();
     let root = resolve(&pg, &slash, "#i").expect("#i attach");
