@@ -1,84 +1,50 @@
 //! Host compiler for the membership-only R9RBAC02 profile. Policy input is numeric;
 //! only a verified serving-domain directory can supply names.
 
-use super::wire::{HEADER, LABEL, PRINCIPAL, table};
+use super::wire::{HEADER, LABEL, PREFIX, PRINCIPAL, table};
 use super::{Error, GroupPolicy, PolicyLimits};
 use crate::PROVIDER_REC_LEN;
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 use crypto::cert::{DalekEd25519, Ed25519Signer};
+use crypto::identity::directory::VerifiedDirectory;
 use crypto::identity::{Domain, GROUP_LIMITS, Gid, RootPin, Uid};
 use crypto::mac::Blake3;
-use crypto::userdir::{RowId, verify_signed};
 pub use ds::idset64::IdSet64;
 
 /// One immutable snapshot. Its pin also selects the policy signer and serving domain.
-pub struct VerifiedLabels {
-    pin: RootPin,
-    sequence: u64,
-    users: Vec<(Uid, String)>,
-    groups: Vec<(Gid, String)>,
-}
+pub struct VerifiedLabels<'a>(VerifiedDirectory<'a>);
 
-impl VerifiedLabels {
-    /// Only user rows in the current `users` format have compatible semantics.
-    /// Refuse the entire directory if it names a group bit; never infer a GID.
+impl<'a> VerifiedLabels<'a> {
+    /// Only R9US v2 binds group labels to full-width GIDs.
     pub fn verify_users(
         pin: &RootPin,
         domain: &str,
         signature: &[u8],
-        body: &[u8],
+        body: &'a [u8],
         min_sequence: u64,
     ) -> Result<Self, Error> {
         if Domain::from_name(domain) != pin.domain {
             return Err(Error::InvalidDirectory);
         }
-        let verified = verify_signed(&DalekEd25519, signature, body, domain, min_sequence, |kid| {
-            (kid == pin.key.kid.get()).then_some(pin.key.ed25519_pub)
-        })
-        .map_err(|_| Error::InvalidDirectory)?;
-        let mut users = table(verified.directory.rows().len())?;
-        for row in verified.directory.rows() {
-            let RowId::User(id) = row.id else { return Err(Error::Unsupported) };
-            let uid = Uid::new(u64::from(id)).map_err(|_| Error::InvalidDirectory)?;
-            users.push((uid, row.name.clone()));
-        }
-        Ok(Self { pin: *pin, sequence: verified.seq, users, groups: Vec::new() })
+        VerifiedDirectory::verify(signature, body, pin, min_sequence)
+            .map(Self)
+            .map_err(|_| Error::InvalidDirectory)
     }
 
     pub fn sequence(&self) -> u64 {
-        self.sequence
-    }
-
-    fn user(&self, mapped: Uid) -> Result<&str, Error> {
-        let i =
-            self.users.binary_search_by_key(&mapped, |row| row.0).map_err(|_| Error::Unmapped)?;
-        Ok(&self.users[i].1)
+        self.0.sequence()
     }
 
     /// Check both signatures' common pin and exact label agreement at the host boundary.
     /// Directory and policy sequence floors are independent.
-    pub fn verify_policy<'a>(
+    pub fn verify_policy<'image>(
         &self,
-        image: &'a [u8],
+        image: &'image [u8],
         epoch: u16,
         min_sequence: u64,
         limits: PolicyLimits,
-    ) -> Result<GroupPolicy<'a>, Error> {
-        let policy = GroupPolicy::verify(image, &self.pin, epoch, min_sequence, limits)?;
-        if policy.labels.len() != self.groups.len()
-            || self
-                .groups
-                .iter()
-                .any(|(gid, name)| policy.group_id(self.pin.domain, name) != Some(*gid))
-        {
-            return Err(Error::InvalidDirectory);
-        }
-        for row in &policy.mappings {
-            if self.user(row.mapped_uid)? != row.name {
-                return Err(Error::InvalidDirectory);
-            }
-        }
-        Ok(policy)
+    ) -> Result<GroupPolicy<'image>, Error> {
+        GroupPolicy::verify(image, &self.0, epoch, min_sequence, limits)
     }
 }
 
@@ -172,11 +138,12 @@ impl Policy {
     /// reader before releasing any bytes. Empty role sections confer no permissions.
     pub fn sign(
         mut self,
-        directory: &VerifiedLabels,
+        directory: &VerifiedLabels<'_>,
         seed: &[u8; 32],
         limits: PolicyLimits,
     ) -> Result<Vec<u8>, Error> {
-        let pin = &directory.pin;
+        let users = &directory.0;
+        let pin = users.root();
         if self.domain != pin.domain || DalekEd25519.pubkey_from_seed(seed) != pin.key.ed25519_pub {
             return Err(Error::UntrustedPolicy);
         }
@@ -203,14 +170,16 @@ impl Policy {
 
         let mut image = Image { bytes: table(arena)?, arena, limit: limits.image_bytes };
         image.bytes.resize(arena, 0);
-        let prefix = image.append(16)?;
+        let prefix = image.append(PREFIX)?;
         prefix[..8].copy_from_slice(b"R9GROUP1");
-        prefix[8..12].copy_from_slice(&le_count(directory.groups.len())?);
+        prefix[8..12].copy_from_slice(&le_count(users.groups().len())?);
         prefix[12..16].copy_from_slice(&le_count(self.projections.len())?);
+        prefix[16..24].copy_from_slice(&users.sequence().to_le_bytes());
+        prefix[24..56].copy_from_slice(users.digest());
         for m in &self.mappings {
-            image.name(directory.user(m.mapped_uid)?)?;
+            image.name(users.user_name(m.mapped_uid).ok_or(Error::Unmapped)?)?;
         }
-        for (gid, name) in &directory.groups {
+        for (gid, name) in users.groups() {
             image.append(8)?.copy_from_slice(&gid.0.to_le_bytes());
             image.name(name)?;
         }

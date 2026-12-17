@@ -1,5 +1,7 @@
 use crypto::cert::{DalekEd25519, Ed25519Signer};
-use crypto::identity::{AuthorityKey, Domain, GROUP_LIMITS, IssuerId, KeyId, RootPin, Uid};
+use crypto::identity::{
+    AuthorityKey, Domain, GROUP_LIMITS, Gid, IssuerId, KeyId, RootPin, Uid, directory,
+};
 use crypto::userdir::SignedUsersHeader;
 use domctl::rbac_compile::{SignedUsers, compile_membership};
 use r9_rbac::membership::writer::{IdSet64, Mapping, Policy, Provider, VerifiedLabels};
@@ -7,7 +9,7 @@ use r9_rbac::membership::{Error, PolicyLimits};
 
 const DOMAIN: &str = "serving.test";
 const SEED: [u8; 32] = [0x37; 32];
-const BODY: &[u8] = b"1:alice::\n2:import::alice\n";
+const BODY: &[u8] = b"1:alice::\n9007199254740993:guest::\ng4294967297:import::alice\n";
 const LIMITS: PolicyLimits =
     PolicyLimits { image_bytes: 1024, referenced_bytes: 1024, sets: GROUP_LIMITS };
 
@@ -38,7 +40,7 @@ fn compile(body: &[u8], signature: &[u8]) -> Result<(u64, Vec<u8>), Error> {
         mappings: vec![Mapping {
             slot: 7,
             uid: Uid::new(u64::MAX).unwrap(),
-            mapped_uid: Uid::new(2).unwrap(),
+            mapped_uid: Uid::new(9_007_199_254_740_993).unwrap(),
             projected: groups(),
         }],
         projections: vec![],
@@ -48,37 +50,49 @@ fn compile(body: &[u8], signature: &[u8]) -> Result<(u64, Vec<u8>), Error> {
 }
 
 #[test]
-fn only_serving_directory_user_rows_can_supply_mapped_names() {
-    let sign =
-        |body| SignedUsersHeader::sign(&DalekEd25519, &SEED, 123, 11, DOMAIN, body).to_bytes();
+fn only_signed_v2_group_rows_can_supply_wide_import_labels() {
+    let sign = |body| directory::sign(&pin(), 11, body, &SEED).unwrap();
     let sig = sign(BODY);
     let (sequence, image) = compile(BODY, &sig).unwrap();
     assert_eq!(sequence, 11);
     let labels = VerifiedLabels::verify_users(&pin(), DOMAIN, &sig, BODY, 11).unwrap();
     let policy = labels.verify_policy(&image, 5, 21, LIMITS).unwrap();
-    assert_eq!(policy.group_id(pin().domain, "import"), None);
-    let changed = b"1:alice::\n2:guest::\n";
+    assert_eq!(policy.group_id(pin().domain, "import"), Some(Gid(4_294_967_297)));
+    let changed = b"1:alice::\n9007199254740993:guest::\ng4294967297:import::guest\n";
     let other = VerifiedLabels::verify_users(&pin(), DOMAIN, &sign(changed), changed, 11).unwrap();
     assert!(matches!(other.verify_policy(&image, 5, 21, LIMITS), Err(Error::InvalidDirectory)));
     assert_eq!(compile(changed, &sig), Err(Error::InvalidDirectory));
     let missing = b"1:alice::\n";
     assert_eq!(compile(missing, &sign(missing)), Err(Error::Unmapped));
-    let legacy = b"2:alice::\ng1:import::alice\n";
-    assert_eq!(compile(legacy, &sign(legacy)), Err(Error::Unsupported));
-    let wide = b"2:alice::\ng4294967297:import::alice\n";
-    assert_eq!(compile(wide, &sign(wide)), Err(Error::InvalidDirectory));
+    let user_only = b"9007199254740993:import::\n";
+    let sig = sign(user_only);
+    let (_, image) = compile(user_only, &sig).unwrap();
+    let labels = VerifiedLabels::verify_users(&pin(), DOMAIN, &sig, user_only, 11).unwrap();
+    assert_eq!(
+        labels.verify_policy(&image, 5, 21, LIMITS).unwrap().group_id(pin().domain, "import"),
+        None
+    );
 }
 
 #[test]
 fn refuses_wrong_domain_key_kid_stale_and_unsigned_directory() {
-    for (domain, seed, kid, seq) in [
-        ("other.test", SEED, 123, 11),
-        (DOMAIN, [0x33; 32], 123, 11),
-        (DOMAIN, SEED, 124, 11),
-        (DOMAIN, SEED, 123, 10),
+    for (domain, seed, issuer, kid, seq) in [
+        ("other.test", SEED, 0x42, 123, 11),
+        (DOMAIN, [0x33; 32], 0x42, 123, 11),
+        (DOMAIN, SEED, 0x43, 123, 11),
+        (DOMAIN, SEED, 0x42, 124, 11),
+        (DOMAIN, SEED, 0x42, 123, 10),
     ] {
-        let sig = SignedUsersHeader::sign(&DalekEd25519, &seed, kid, seq, domain, BODY).to_bytes();
+        let mut root = pin();
+        root.domain = Domain::from_name(domain);
+        root.key.issuer_id = IssuerId::new([issuer; 16]).unwrap();
+        root.key.kid = KeyId::new(kid).unwrap();
+        root.key.ed25519_pub = DalekEd25519.pubkey_from_seed(&seed);
+        let sig = directory::sign(&root, seq, BODY, &seed).unwrap();
         assert_eq!(compile(BODY, &sig), Err(Error::InvalidDirectory));
     }
+    let legacy = b"1:alice::\ng1:import::alice\n";
+    let sig = SignedUsersHeader::sign(&DalekEd25519, &SEED, 123, 11, DOMAIN, legacy);
+    assert_eq!(compile(legacy, &sig.to_bytes()), Err(Error::InvalidDirectory));
     assert_eq!(compile(BODY, &[]), Err(Error::InvalidDirectory));
 }

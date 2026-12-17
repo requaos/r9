@@ -193,7 +193,7 @@ pub fn compute_scope_path_hash64(domain_hash: &[u8; 16], canon_path: &str) -> u6
 
 pub use r9_rbac::derive_federated_local_uid;
 
-/// Detached serving-domain `users` input for the offline membership compiler.
+/// Detached R9US v2 serving-domain `users` input for the offline membership compiler.
 pub struct SignedUsers<'a> {
     pub domain: &'a str,
     pub body: &'a [u8],
@@ -201,7 +201,7 @@ pub struct SignedUsers<'a> {
     pub min_sequence: u64,
 }
 
-/// Return the verified directory sequence and candidate R9RBAC02 image together.
+/// Return the verified directory sequence and the R9RBAC02 image bound to that snapshot.
 /// The existing Nix IR lacks full-width identities and explicit mappings.
 pub fn compile_membership(
     policy: writer::Policy,
