@@ -755,16 +755,27 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
 /// `hangup` marker, set by tcp's close/hangup verbs on a listener).
 /// udp's incoming calls queue in `incall` (the Fsnewcall drain); tcp's
 /// live in the ACCEPT POOL (§12.3 — the pool IS the incall queue).
+/// The listen holds the announcer for as long as it waits (Harvey
+/// ipopen's `cv->inuse++` and closeconv on every exit), so a sibling's
+/// close of the announcer's fds cannot reset it under the listen.
 fn listen_open(c: &Chan, p: Proto, id: usize, mode: u32) -> Result<Chan> {
     // Drop unregisters the waiter on every exit, including errors.
     let _net_waiter = stack::NetWaiterScope::enter()?;
     {
         let node = LockNode::new();
-        let t = conv::TABLES.lock(&node);
-        if t.table(p)[id].state != conv::ConvState::Announced {
+        let mut t = conv::TABLES.lock(&node);
+        let cv = &mut t.table_mut(p)[id];
+        if cv.state != conv::ConvState::Announced {
             return Err("not announced");
         }
+        cv.inuse += 1;
     }
+    let r = listen_wait(c, p, id, mode);
+    conv::conv_close(p, id);
+    r
+}
+
+fn listen_wait(c: &Chan, p: Proto, id: usize, mode: u32) -> Result<Chan> {
     let mut hooks: Option<stack::DevipHooks> = None;
     loop {
         // udp's Fsnewcall machine: drain the announced conv's socket
@@ -844,8 +855,11 @@ fn listen_open(c: &Chan, p: Proto, id: usize, mode: u32) -> Result<Chan> {
         // And the pop again AFTER the arming (proto.rs's THE BLOCK SHAPE):
         // a handshake another CPU's drive completed between the pop at
         // the loop's top and the arming fired no waker of ours — the pool
-        // holds it, and nothing would say so.
-        if let Some(nc) = tcp_listen_pop(c, id, mode)? {
+        // holds it, and nothing would say so.  Only tcp has a pool: a udp
+        // listen that parks must not read the tcp table's slot.
+        if p == Proto::Tcp
+            && let Some(nc) = tcp_listen_pop(c, id, mode)?
+        {
             return Ok(nc);
         }
         (hooks.unwrap().block)();
