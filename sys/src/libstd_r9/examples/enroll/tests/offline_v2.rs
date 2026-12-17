@@ -201,6 +201,66 @@ fn scan_and_stage_exact_credentials_even_if_file_replaced_during_comparison() {
 }
 
 #[test]
+fn factotum_loads_the_staged_companion_and_rechecks_revocation() {
+    use crypto::noise_ik::{Dh25519, X25519};
+    use factotum::vault::{self, KdfParams, v2};
+
+    let f = Fixture::new("factotum");
+    let pin = root(&SEED);
+    let private = [0x64; 32];
+    let public = X25519.pubkey_from_secret(&private);
+    let bytes = credential(Subject::User(Uid::new(UID).unwrap()), u64::MAX, public);
+    fs::write(f.0.join("user"), &bytes).unwrap();
+    let digits = f.invite();
+    let mut child = f.command(&public, "new").spawn().unwrap();
+    writeln!(child.stdin.take().unwrap(), "{digits}").unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+
+    // Only the enrollment consumer writes the companion. Simulate separate protected provisioning.
+    let digest = v2::companion_basename(&bytes);
+    let line = format!(
+        "key proto=mesh_id_v2 dom={DOMAIN} uid={UID} issuer={} serial={} cred={digest} !priv={}\n",
+        pin.key.issuer_id,
+        u64::MAX,
+        hex(&private)
+    );
+    let kdf = KdfParams { m_kib: 8 * 1024, t: 1, p: 1 };
+    let path = f.0.join("new/mesh.vault");
+    fs::write(&path, vault::seal(b"test", line.as_bytes(), kdf, [7; 16], [9; 12]).unwrap())
+        .unwrap();
+    let users = format!("{UID}:alice::\ng4294967297:import::alice\n");
+    let signature = directory::sign(&pin, 1, users.as_bytes(), &SEED).unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let crl = fs::read(f.0.join("crl")).unwrap();
+    let mut login = v2::LoginVault::restore(DOMAIN, pin, 6, None, &crl, now).unwrap();
+    let request = v2::Unlock {
+        path: &path,
+        passphrase: b"test",
+        user: "alice",
+        users: users.as_bytes(),
+        signature: &signature,
+        now_unix: now,
+    };
+    let receipt = login.unlock(request).unwrap();
+    assert_eq!(receipt.uid.get(), UID);
+    let leaf = receipt.leaf;
+    let (retained, verified) = login.verified(now).unwrap();
+    assert_eq!(retained, bytes);
+    assert!(verified.grants_group(pin.domain, Gid(4294967297)));
+    assert!(!verified.grants_group(pin.domain, Gid(1)));
+
+    let revoked = IdSet64::from_sorted_unique(&[u64::MAX]).unwrap();
+    let updated = CrlFields { seq: 13, current_epoch: 6, min_valid_epoch: 1 }
+        .sign(&pin, &IdSet64::new(), &[(pin.key.issuer_id, &revoked)], &SEED)
+        .unwrap();
+    login.publish_crl(&updated, now, now).unwrap();
+    assert_eq!(
+        login.verified(now).err(),
+        Some(v2::Error::Credential(CredentialError::RevokedCertificate(leaf)))
+    );
+}
+
+#[test]
 fn cancellation_and_failed_checks_never_replace_identity() {
     let f = Fixture::new("fail");
     let sas = f.invite();
