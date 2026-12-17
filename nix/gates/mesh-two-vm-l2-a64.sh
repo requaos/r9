@@ -106,6 +106,8 @@ R9_APPEND_B="${R9_APPEND_B:-}"
 if [ -n "${R9_MESH_REKEY_AFTER:-}" ]; then
     R9_APPEND_B="mesh_rekey_after=$R9_MESH_REKEY_AFTER"
 fi
+# The expect reads `process N exited: "<status>"`, printed only under debug=proc.
+R9_APPEND_B="${R9_APPEND_B:+$R9_APPEND_B }debug=proc"
 
 mkdir -p "$R9_GATE_OUT"
 echo "== step 1/4: assembling image bootfs"
