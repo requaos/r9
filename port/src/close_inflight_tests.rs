@@ -86,3 +86,43 @@ fn gpu_close_under_an_inflight_op_keeps_the_context() {
         "the op's release is the last close"
     );
 }
+
+fn publish_mock_vm() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let backend = alloc::boxed::Box::new(crate::devvm::MockHypervisor::new());
+        crate::devvm::publish_live(backend).expect("publish the mock hypervisor");
+    });
+}
+
+/// A sibling's close of a VM's last node fd under an in-flight op leaves
+/// the VM to the op; the op's release destroys it.
+#[test]
+fn vm_close_under_an_inflight_op_keeps_the_vm() {
+    publish_mock_vm();
+    let root = crate::devvm::attach().expect("#V attach");
+    let clone = crate::devvm::walk(&root, b"clone").expect("walk clone");
+    let mut clone = crate::devvm::open(&clone, ORDWR).expect("open clone");
+    clone.mark_open();
+    let mut id = [0u8; 16];
+    let n = crate::devvm::read(&mut clone, &mut id, 0).expect("read the VM id") as usize;
+    let vmdir = crate::devvm::walk(&root, id[..n].trim_ascii()).expect("walk the VM dir");
+    let ctl = crate::devvm::walk(&vmdir, b"ctl").expect("walk ctl");
+    let mut ctl = crate::devvm::open(&ctl, ORDWR).expect("open ctl");
+    ctl.mark_open();
+    namec::close_chan(&clone);
+    let mut g: FdGroup = FdGroup::new();
+    let fd = g.alloc_lowest(ctl).expect("the ctl fd");
+    let mut op = g.op_ref(fd).expect("the op ref");
+    let closed = g.take(fd).expect("the sibling's close");
+    namec::close_chan(&closed);
+    let mut buf = [0u8; 256];
+    assert!(crate::devvm::read(&mut op, &mut buf, 0).is_ok(), "the VM outlives the close");
+    let mut after = op.op_clone();
+    g.op_done(fd, op);
+    assert_eq!(
+        crate::devvm::read(&mut after, &mut buf, 0),
+        Err("devvm: no such VM"),
+        "the op's release is the last close"
+    );
+}
