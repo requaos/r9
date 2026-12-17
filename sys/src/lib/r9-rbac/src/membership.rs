@@ -12,8 +12,9 @@
 //! table order, groups `(gid:u64, name)` ordered by GID and foreign projections
 //! `(slot:u16, origin_gid:u64, serving_gid:u64)` ordered by `(slot, origin_gid)`.
 //! Names are u8 byte length + Plan 9 name bytes. All arena offsets are absolute
-//! within the arena and must follow this prefix. Final directory/compiler integration,
-//! policy publication and role/scope evaluation remain IS-4 work.
+//! within the arena and must follow this prefix. [`writer`] builds membership-only
+//! images. Wide signed-directory integration, publication and role/scope evaluation
+//! remain IS-4 work.
 
 use alloc::vec::Vec;
 use crypto::identity::{
@@ -22,6 +23,7 @@ use crypto::identity::{
 use ds::idset64::{self, IdSet64, Limits};
 
 mod wire;
+pub mod writer;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
