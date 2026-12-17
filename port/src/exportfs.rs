@@ -305,7 +305,13 @@ impl StreamEngine {
         if !stream.readable {
             return Err("stream is not open for reading");
         }
-        let data = vfs.read(&stream.qid, *offset, *count)?;
+        let volatile = vfs.volatility(&stream.qid) == VolatilityClass::Volatile;
+        let cap = wire::data_capacity(self.ceiling, wire::RSTREAM, volatile);
+        let want = (*count).min(cap);
+        let data = vfs.read(&stream.qid, *offset, want)?;
+        if data.len() > want as usize {
+            return Err("stream read exceeds requested count");
+        }
         let credit = stream.credit.saturating_sub(data.len() as u32);
         let state = self.streams.get_mut(stream_id).ok_or("stream is not open")?;
         state.credit = credit;
@@ -520,6 +526,7 @@ impl ServerBootstrapDriver {
                 }
                 let answer = msize.min(self.msize);
                 self.msize = answer;
+                self.handshake.limit_msize(answer);
                 let reply = plain_aead_rversion(tag, answer, self.epoch)?;
                 self.handshake.absorb_plain(frame);
                 self.handshake.absorb_plain(&reply);
@@ -654,6 +661,7 @@ impl ExportSession {
         let ExportSession { session, msize, .. } = other;
         self.session = session;
         self.msize = msize;
+        self.streams.ceiling = msize;
         self.generation = 0;
     }
 
@@ -1214,7 +1222,7 @@ impl ExportSession {
             chunk_seq: reply.committed,
             data: reply.data,
         };
-        let body = if volatile { msg_body_unpadded(&reply)? } else { msg_body(&reply)? };
+        let body = msg_body(&reply)?;
         let exts = Exts {
             stream_prio: Some((2u32 << 30) | credit),
             qid_volatility: volatile.then_some(QidVolatility {
@@ -1490,9 +1498,7 @@ impl ExportSession {
                 .is_some_and(|qid| vfs.volatility(qid) == VolatilityClass::Volatile),
             _ => false,
         };
-        // A whole-page OEXEC read is eligible for the bulk lane: its offset is
-        // page-aligned and it asks for at least one full page.  The exec ingress
-        // opens it with `decrypt_inline = false` and stages the sealed pages.
+        // Select the lane by request; a short nonempty response stays on it.
         let bulk_read = match &message {
             Msg::Tread { offset, count, .. } => *offset % crate::chan::PAGE_LEN as u64 == 0
                 && *count >= crate::chan::PAGE_LEN as u32,
@@ -1547,6 +1553,10 @@ impl ExportSession {
             Ok(action) => action,
             Err(ename) => return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]),
         };
+        let mut message = message;
+        if let Msg::Tread { count, .. } = &mut message {
+            *count = (*count).min(wire::data_capacity(self.msize, wire::RREAD, read_volatile));
+        }
         let (reply_type, reply) = match dispatch_base(message, &mut self.fids, vfs, self.msize) {
             Ok(pair) => pair,
             Err(ename) => {
@@ -1624,13 +1634,14 @@ impl ExportSession {
             && !read_volatile
             && reply_type == wire::RREAD
             && matches!(&reply, Msg::Rread { data } if !data.is_empty());
-        let body = if read_volatile {
-            msg_body_unpadded(&reply)?
-        } else {
-            msg_body(&reply)?
-        };
+        let body = msg_body(&reply)?;
         let cap_token = self.cap_token;
-        let exts = reply_volatility(&reply, vfs, &cap_token);
+        let mut exts = reply_volatility(&reply, vfs, &cap_token);
+        if read_volatile {
+            exts.qid_volatility = Some(QidVolatility {
+                class: VolatilityClass::Volatile.as_byte(), lease_gen: 0, granted_mode: 0,
+            });
+        }
         let reply_handle = match &reply {
             Msg::Rattach { .. } | Msg::Rwalk { .. } | Msg::Rcreate { .. } => {
                 new_fid.map(|fid| self.peek_handle(fid).to_wire()).unwrap_or(handle)
@@ -1733,7 +1744,11 @@ pub(crate) fn dispatch_base(
                 let Some(qid) = fids.get(&fid).copied() else {
                     return Err("bad fid");
                 };
-                let data = vfs.read(&qid, offset, count.min(msize))?;
+                let want = count.min(msize);
+                let data = vfs.read(&qid, offset, want)?;
+                if data.len() > want as usize {
+                    return Err("read exceeds requested count");
+                }
                 (wire::RREAD, Msg::Rread { data })
             }
             Msg::Twrite { fid, offset, data } => {
@@ -1996,26 +2011,6 @@ fn msg_body(message: &Msg) -> core::result::Result<Vec<u8>, MntAuthError> {
     Ok(out)
 }
 
-/// The unpadded body of a volatile data reply (RFC §6.2/§7): no page
-/// padding, with `count` still recording the true length.
-fn msg_body_unpadded(message: &Msg) -> core::result::Result<Vec<u8>, MntAuthError> {
-    let mut out = Vec::new();
-    match message {
-        Msg::Rread { data } => {
-            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            out.extend_from_slice(data);
-        }
-        Msg::Rstream { stream_id, chunk_seq, data } => {
-            out.extend_from_slice(&stream_id.to_le_bytes());
-            out.extend_from_slice(&chunk_seq.to_le_bytes());
-            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            out.extend_from_slice(data);
-        }
-        _ => return msg_body(message),
-    }
-    Ok(out)
-}
-
 /// Frame one cleartext message.
 fn plain_frame(typ: u8, tag: u16, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(7 + body.len());
@@ -2065,7 +2060,7 @@ pub fn serve_connection(
         write_frame(&mut *io_w, &reply)?;
         if let Some(mut session) = session {
             loop {
-                let mut packet = match read_frame(&mut *io_r, msize) {
+                let mut packet = match read_frame(&mut *io_r, session.msize()) {
                     Ok(packet) => packet,
                     Err(_) => return Ok(()),
                 };
@@ -2165,4 +2160,3 @@ mod tests {
         assert_eq!(status, 0, "a seam session with no capability accepts its handle");
     }
 }
-

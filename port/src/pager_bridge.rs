@@ -101,10 +101,38 @@ pub struct StagedBulk {
 impl StagedBulk {
     /// The `count_le` of an `Rread`, or the data length of an `Rstream`.
     pub fn data_len(&self) -> u32 {
-        if self.param_len < 4 {
-            return 0;
+        let at = match self.param_len {
+            4 => 0,
+            16 => 12,
+            _ => return 0,
+        };
+        u32::from_le_bytes(self.params[at..at + 4].try_into().expect("four count bytes"))
+    }
+
+    fn inspect(session: &Session, verified: &Verified<'_>, ciphertext: &[u8]) -> crate::Result<Self> {
+        let header = verified.header();
+        if !verified.deferred_bulk() || !FrameFlags::is_page_aligned(header.flags)
+            || ciphertext != verified.body()
+        {
+            return Err("pager_bridge: expected verified BulkPage ciphertext");
         }
-        u32::from_le_bytes([self.params[0], self.params[1], self.params[2], self.params[3]])
+        if !matches!(header.typ, wire::RREAD | wire::RSTREAM) {
+            return Err("pager_bridge: BulkPage data opcode is not Rread/Rstream");
+        }
+        let layout = msg::data_layout(header.typ, ciphertext).ok_or("pager_bridge: missing layout")?;
+        let param_len = layout.params_len;
+        if ciphertext.len() <= param_len {
+            return Err("pager_bridge: missing data");
+        }
+        let len = ciphertext.len() - param_len;
+        let mut params = [0u8; MAX_PARAMS_LEN];
+        params[..param_len].copy_from_slice(&ciphertext[..param_len]);
+        session.decrypt_lane_prefix(MeshLane::BulkPage, header.seq, &mut params[..param_len])?;
+        let staged = Self { pages: layout.pages, params, param_len };
+        if staged.data_len() as usize != len {
+            return Err("pager_bridge: count does not match verified ciphertext");
+        }
+        Ok(staged)
     }
 }
 
@@ -113,7 +141,8 @@ impl StagedBulk {
 ///
 /// `ciphertext` is the packet's body as opened with `decrypt_inline = false`.
 /// `frame_pfns[i]` receives data page `i`; `base_vpage_idx` is the segment's
-/// virtual page for the packet's first page.
+/// virtual page for the packet's first page. The caller owns the supplied
+/// frames and any superseded sealed frames.
 #[allow(clippy::too_many_arguments)]
 pub fn stage_verified_bulk<const PAGES: usize, S: IngressFrameSink>(
     session: &Session,
@@ -125,15 +154,18 @@ pub fn stage_verified_bulk<const PAGES: usize, S: IngressFrameSink>(
     sink: &S,
     backing: &AeadBackingTable<PAGES>,
 ) -> crate::Result<StagedBulk> {
+    let staged = StagedBulk::inspect(session, verified, ciphertext)?;
     stage_verified_bulk_counted(
         session,
         mount_id,
         verified,
-        ciphertext,
+        staged,
+        staged.data_len() as usize,
         frame_pfns,
         base_vpage_idx,
         sink,
         backing,
+        |_| {},
     )
     .map_err(|(err, _)| err)
 }
@@ -143,26 +175,16 @@ fn stage_verified_bulk_counted<const PAGES: usize, S: IngressFrameSink>(
     session: &Session,
     mount_id: u16,
     verified: &Verified<'_>,
-    ciphertext: &[u8],
+    staged: StagedBulk,
+    mapped_len: usize,
     frame_pfns: &[u32],
     base_vpage_idx: usize,
     sink: &S,
     backing: &AeadBackingTable<PAGES>,
+    release: impl Fn(u32),
 ) -> core::result::Result<StagedBulk, (&'static str, usize)> {
     let header = verified.header();
-    if !FrameFlags::is_page_aligned(header.flags) {
-        return Err(("pager_bridge: not a PAGE_ALIGNED frame", 0));
-    }
-    let op = header.typ;
-    let param_len = match op {
-        wire::RREAD => 4,
-        wire::RSTREAM => 16,
-        _ => return Err(("pager_bridge: BulkPage data opcode is not Rread/Rstream", 0)),
-    };
-    if ciphertext.len() < param_len || !(ciphertext.len() - param_len).is_multiple_of(PAGE_SIZE) {
-        return Err(("pager_bridge: page-aligned body is not params plus whole pages", 0));
-    }
-    let pages = (ciphertext.len() - param_len) / PAGE_SIZE;
+    let pages = staged.pages;
     if frame_pfns.len() < pages {
         return Err(("pager_bridge: fewer DMA frames than pages", 0));
     }
@@ -173,40 +195,39 @@ fn stage_verified_bulk_counted<const PAGES: usize, S: IngressFrameSink>(
         return Err(("pager_bridge: backing slot is contended or out of range", 0));
     }
 
-    let seq = header.seq;
-    let mut params = [0u8; MAX_PARAMS_LEN];
-    params[..param_len].copy_from_slice(&ciphertext[..param_len]);
-    session
-        .decrypt_lane_prefix(MeshLane::BulkPage, seq, &mut params[..param_len])
-        .map_err(|_| ("pager_bridge: parameter block decrypt failed", 0))?;
-
+    let data = &verified.body()[staged.param_len..][..mapped_len];
     let generation = session.generation();
-    for (idx, &pfn) in frame_pfns.iter().take(pages).enumerate() {
+    for (idx, (chunk, &pfn)) in data.chunks(PAGE_SIZE).zip(frame_pfns).enumerate() {
         let Ok(pkt_page_idx) = u32::try_from(idx) else {
             return Err(("pager_bridge: packet page index overflow", idx));
         };
-        let start = param_len + idx * PAGE_SIZE;
-        let page: &[u8; PAGE_SIZE] = ciphertext[start..start + PAGE_SIZE]
-            .try_into()
-            .expect("the page slice is PAGE_SIZE bytes");
-        sink.write_cipher_frame(pfn, page);
+        if let Ok(page) = chunk.try_into() {
+            sink.write_cipher_frame(pfn, page);
+        } else {
+            let mut local = alloc::vec![0; PAGE_SIZE];
+            local[..chunk.len()].copy_from_slice(chunk);
+            sink.write_cipher_frame(pfn, local.as_slice().try_into().expect("one local frame"));
+        }
         let ticket = SealedPageTicket {
             mount_id,
             lane_id: MeshLane::BulkPage as u8,
             flags: header.flags,
             key_gen: generation,
-            packet_seq: seq,
+            packet_seq: header.seq,
             pkt_page_idx,
+            valid_len: chunk.len() as u16,
             cipher_pfn: pfn,
         };
         if ticket.checked_chacha_block_counter().is_none() {
             return Err(("pager_bridge: packet page counter overflow", idx));
         }
-        if !backing.stage_verified_ciphertext(base_vpage_idx + idx, ticket) {
-            return Err(("pager_bridge: backing slot is contended or out of range", idx));
+        match backing.stage_before_mapping(base_vpage_idx + idx, ticket) {
+            Ok(Some(old)) if old != pfn => release(old),
+            Ok(_) => {}
+            Err(_) => return Err(("pager_bridge: backing slot unavailable", idx)),
         }
     }
-    Ok(StagedBulk { pages, params, param_len })
+    Ok(staged)
 }
 
 /// A materializer over a fixed RX key snapshot.
@@ -239,11 +260,16 @@ impl<A: ArchFaultCommit> SealedFrameMaterializer for SessionPageMaterializer<'_,
         let counter = ticket
             .checked_chacha_block_counter()
             .ok_or(PagerFaultError::FrameAllocFailed)?;
+        let valid = usize::from(ticket.valid_len);
+        if !(1..=PAGE_SIZE).contains(&valid) {
+            return Err(PagerFaultError::UnmappedSlot);
+        }
         let mut page = [0u8; PAGE_SIZE];
         self.arch.read_cipher_frame(ticket.cipher_pfn, &mut page);
         self.keys[lane as usize]
-            .keystream(ticket.packet_seq, counter, &mut page)
+            .keystream(ticket.packet_seq, counter, &mut page[..valid])
             .map_err(|_| PagerFaultError::FrameAllocFailed)?;
+        page[valid..].fill(0);
         self.arch.commit_dual_path_and_scrub(dst_pfn, &page, hot_cache_line.min(63));
         page.fill(0);
         Ok(())
@@ -308,6 +334,7 @@ pub struct SealedSegmentPager<const PAGES: usize, A: ArchFaultCommit> {
     /// Materialize a fault over the frame that holds the ciphertext (the
     /// exec path owns one frame per staged page).
     in_place: bool,
+    image_len: Option<usize>,
     /// Pages whose materialized frame a user mapping now owns.
     mapped: Vec<core::sync::atomic::AtomicBool>,
 }
@@ -333,6 +360,7 @@ impl<const PAGES: usize, A: ArchFaultCommit> SealedSegmentPager<PAGES, A> {
             keys: Lock::new("pager_bridge.keys", Some((keys, generation))),
             arch,
             in_place,
+            image_len: None,
             mapped: (0..PAGES).map(|_| core::sync::atomic::AtomicBool::new(false)).collect(),
         }
     }
@@ -340,6 +368,18 @@ impl<const PAGES: usize, A: ArchFaultCommit> SealedSegmentPager<PAGES, A> {
     /// The backing table (the ingress path stages into it).
     pub fn backing(&self) -> &Arc<AeadBackingTable<PAGES>> {
         &self.backing
+    }
+}
+
+impl<A: ArchFaultCommit> SealedSegmentPager<1, A> {
+    /// An image segment can end before the file page does. Never expose the
+    /// next segment's bytes or turn a short read into a zero-filled mapping.
+    pub fn for_image_page(mut self, len: usize) -> crate::Result<Self> {
+        if !(1..=PAGE_SIZE).contains(&len) {
+            return Err("pager_bridge: bad image page length");
+        }
+        self.image_len = Some(len);
+        Ok(self)
     }
 }
 
@@ -400,15 +440,18 @@ impl<const PAGES: usize, A: ArchFaultCommit + IngressFrameSink> BulkPagePager
         ciphertext: &[u8],
         first_vpage: usize,
     ) -> crate::Result<StagedBulk> {
-        if verified.header().typ != wire::RREAD
-            || ciphertext.len() < 4
-            || !(ciphertext.len() - 4).is_multiple_of(PAGE_SIZE)
-        {
-            return Err("pager_bridge: staging wants a page-aligned Rread");
+        let staged = StagedBulk::inspect(session, verified, ciphertext)?;
+        let pages = staged.pages;
+        let mapped_len = self.image_len.unwrap_or(staged.data_len() as usize);
+        if verified.header().typ != wire::RREAD || mapped_len > staged.data_len() as usize {
+            return Err("pager_bridge: missing required image bytes");
         }
-        let pages = (ciphertext.len() - 4) / PAGE_SIZE;
-        if pages == 0 {
-            return Err("pager_bridge: staging wants at least one page");
+        if first_vpage < self.base_vpage_idx || first_vpage.checked_add(pages).is_none_or(|end| end > PAGES) {
+            return Err("pager_bridge: staging outside segment");
+        }
+        let first = first_vpage - self.base_vpage_idx;
+        if self.mapped[first..first + pages].iter().any(|flag| flag.load(core::sync::atomic::Ordering::Acquire)) {
+            return Err("pager_bridge: cannot replace mapped frames");
         }
         let mut pfns = Vec::with_capacity(pages);
         for _ in 0..pages {
@@ -420,43 +463,20 @@ impl<const PAGES: usize, A: ArchFaultCommit + IngressFrameSink> BulkPagePager
             };
             pfns.push(pfn);
         }
-        // Pre- collect any superseded unmapped frames in the target range so
-        // restaging a slot never leaks its prior frame.
-        let mut superseded = Vec::new();
-        if let Some(end_vpage) = first_vpage.checked_add(pages)
-            && end_vpage <= PAGES
-        {
-            for i in 0..pages {
-                let vpage = first_vpage + i;
-                let mapped_idx = vpage.checked_sub(self.base_vpage_idx);
-                let is_mapped = mapped_idx
-                    .and_then(|m| self.mapped.get(m))
-                    .is_some_and(|flag| flag.load(core::sync::atomic::Ordering::Acquire));
-                if !is_mapped && let Some(old_pfn) = self.backing.slot_pfn(vpage) {
-                    superseded.push((i, old_pfn));
-                }
-            }
-        }
         match stage_verified_bulk_counted::<PAGES, A>(
             session,
             self.mount_id,
             verified,
-            ciphertext,
+            staged,
+            mapped_len,
             &pfns,
             first_vpage,
             &*self.arch,
             &self.backing,
+            |old| self.arch.free_cipher_frame(old),
         ) {
-            Ok(staged) => {
-                for (_, old_pfn) in superseded {
-                    self.arch.free_cipher_frame(old_pfn);
-                }
-                Ok(staged)
-            }
+            Ok(staged) => Ok(staged),
             Err((e, staged_count)) => {
-                for (_, old_pfn) in superseded.into_iter().filter(|(i, _)| *i < staged_count) {
-                    self.arch.free_cipher_frame(old_pfn);
-                }
                 for &pfn in &pfns[staged_count..] {
                     self.arch.free_cipher_frame(pfn);
                 }
@@ -646,6 +666,7 @@ pub fn selftest<A: ArchFaultCommit>(
                 key_gen: 0,
                 packet_seq: 0x77,
                 pkt_page_idx: i,
+                valid_len: PAGE_SIZE as u16,
                 cipher_pfn: cipher_pfns[i as usize],
             },
         ) {
@@ -776,6 +797,7 @@ mod tests {
             key_gen: 0,
             packet_seq: 9,
             pkt_page_idx: 2,
+            valid_len: PAGE_SIZE as u16,
             cipher_pfn: 0,
         };
         materializer.materialize_page(&ticket, 3, 5).expect("materializes");
@@ -975,6 +997,7 @@ mod tests {
                 key_gen: 0,
                 packet_seq: 1,
                 pkt_page_idx: 0,
+                valid_len: PAGE_SIZE as u16,
                 cipher_pfn: pre_pfn,
             },
         ));

@@ -819,6 +819,10 @@ impl Handshake {
         }
     }
 
+    pub(crate) fn limit_msize(&mut self, answer: u32) {
+        self.config.msize = self.config.msize.min(answer);
+    }
+
     /// Derive the session keys and hand back the ready [`Session`].
     ///
     /// The transcript hash is the HKDF salt, the secret is the input keying
@@ -1083,7 +1087,7 @@ impl Session {
             }
         }
         self.recv_window[lane as usize].commit(seq);
-        match Verified::new_verified(header, buf) {
+        match Verified::new_verified(header, buf, lane == MeshLane::BulkPage && !decrypt_inline) {
             Ok(verified) => Ok(verified),
             Err(_) => {
                 self.fail();
@@ -1134,7 +1138,8 @@ impl Session {
             }
         }
         self.recv_window[lane as usize].commit(seq);
-        Verified::new_verified(header, buf).map_err(|_| Closed)
+        Verified::new_verified(header, buf, lane == MeshLane::BulkPage && !decrypt_inline)
+            .map_err(|_| Closed)
     }
 
     /// Bound the prefix, check header rules and probe replay state, then
@@ -1215,6 +1220,10 @@ impl Session {
         } else {
             0
         };
+        if !msg::layout_matches(&header, body_len, &extensions) {
+            self.fail();
+            return Err(Closed);
+        }
         Ok(StagedHeader { header, extensions, body_offset: ct_start, body_len })
     }
 
@@ -1303,12 +1312,12 @@ impl Session {
             }
             return Err(Closed);
         };
-        if tlv::parse(header.ext_mask, tlv_area).is_err() {
+        let Ok(extensions) = tlv::parse(header.ext_mask, tlv_area) else {
             if fatal {
                 self.fail();
             }
             return Err(Closed);
-        }
+        };
         let has_payload = wire::FrameFlags::has_payload(header.flags);
         let Some(body_end) = (if has_payload {
             size.checked_sub(PAYLOAD_MAC_LEN)
@@ -1320,13 +1329,26 @@ impl Session {
             }
             return Err(Closed);
         };
-        if body_end < ct_start {
+        if body_end < ct_start || !msg::layout_matches(&header, body_end - ct_start, &extensions) {
             if fatal {
                 self.fail();
             }
             return Err(Closed);
         }
         Ok((header, ct_start, body_end))
+    }
+
+    /// Ordinary reads can arrive on Control or BulkPage. Disambiguate by
+    /// authenticated header, without consuming a nonce or retrying a payload.
+    pub(crate) fn reply_lane(&mut self, packet: &[u8]) -> MeshLane {
+        match packet.get(4) {
+            Some(&wire::RSTREAM) => MeshLane::BulkPage,
+            Some(&wire::RREAD) if packet.get(7).copied().is_some_and(wire::FrameFlags::is_page_aligned)
+                && self.stage1_header_inner(MeshLane::BulkPage, packet, false).is_ok() => {
+                MeshLane::BulkPage
+            }
+            _ => MeshLane::Control,
+        }
     }
 
     /// Decrypt the parameter block of a page-aligned data body at ChaCha20
@@ -1876,9 +1898,7 @@ impl Session {
 
     /// Encode, absorb and seal one exchange message, appending its packet.
     ///
-    /// The absorbed frame is [`exchange_frame`] - the unpadded standard 9P2000
-    /// form DECISION P2 hashes - while the sealed body stays the P4 body from
-    /// `msg::encode_body`, whole 4096-byte pages included.
+    /// The transcript and the sealed packet use the same exact-count body.
     fn send_exchange(
         &mut self,
         typ: u8,
@@ -2164,37 +2184,10 @@ impl Session {
 
 /// The standard 9P2000 frame the re-key transcript absorbs (DECISION P2).
 ///
-/// `size[4] type[1] tag[2]` then the standard body, `size` counting all of those
-/// bytes.  For the data messages `Twrite`, `Rread` and `Rstream` the body is
-/// written field by field little-endian with the true `count` and exactly that
-/// many data bytes, unpadded: the page padding P4 puts on the wire is never
-/// hashed.  The other exchange messages have no data field, so their body is
-/// what `msg::encode_body` already gives (the standard body).
+/// `size[4] type[1] tag[2]` followed by the exact-count standard body.
 fn exchange_frame(typ: u8, tag: u16, message: &msg::Msg) -> crate::Result<Vec<u8>> {
     let mut body = Vec::new();
-    match message {
-        msg::Msg::Twrite { fid, offset, data } => {
-            body.extend_from_slice(&fid.to_le_bytes());
-            body.extend_from_slice(&offset.to_le_bytes());
-            body.extend_from_slice(&data_len(data.len())?.to_le_bytes());
-            body.extend_from_slice(data);
-        }
-        msg::Msg::Rread { data } => {
-            body.extend_from_slice(&data_len(data.len())?.to_le_bytes());
-            body.extend_from_slice(data);
-        }
-        msg::Msg::Rstream {
-            stream_id,
-            chunk_seq,
-            data,
-        } => {
-            body.extend_from_slice(&stream_id.to_le_bytes());
-            body.extend_from_slice(&chunk_seq.to_le_bytes());
-            body.extend_from_slice(&data_len(data.len())?.to_le_bytes());
-            body.extend_from_slice(data);
-        }
-        other => msg::encode_body(other, &mut body)?,
-    }
+    msg::encode_body(message, &mut body)?;
     let total = 7 + body.len();
     let size =
         u32::try_from(total).map_err(|_| "chan: exchange frame exceeds the 32-bit size field")?;
@@ -2204,11 +2197,6 @@ fn exchange_frame(typ: u8, tag: u16, message: &msg::Msg) -> crate::Result<Vec<u8
     frame.extend_from_slice(&tag.to_le_bytes());
     frame.extend_from_slice(&body);
     Ok(frame)
-}
-
-/// A data length as the wire's 32-bit count, checked, never narrowed.
-fn data_len(n: usize) -> crate::Result<u32> {
-    u32::try_from(n).map_err(|_| "chan: data length exceeds 32 bits")
 }
 
 /// One data page is `PAGE_LEN` bytes, which is exactly this many ChaCha20
@@ -2275,7 +2263,7 @@ pub fn seal_packet(
     };
     if has_payload {
         header.flags |= wire::FrameFlags::HAS_PAYLOAD;
-        if msg::data_layout(typ, body).is_some_and(|layout| layout.params_len < body.len()) {
+        if msg::page_aligned(typ, body, &Exts::default()) {
             header.flags |= wire::FrameFlags::PAGE_ALIGNED;
         }
     }
@@ -2342,6 +2330,10 @@ pub fn open_packet(
             .map_err(|_| "chan: Payload MAC does not verify")?;
     }
     crypt_body(&lane_keys, header.seq, header.typ, &mut buf[ct_start..body_end])?;
-    let verified = Verified::new_verified(header, &buf)?;
+    let extensions = tlv::parse(header.ext_mask, &buf[HEADER_LEN..hdr_end])?;
+    if !msg::layout_matches(&header, body_end - ct_start, &extensions) {
+        return Err("chan: invalid data layout flag");
+    }
+    let verified = Verified::new_verified(header, &buf, false)?;
     Ok((header.typ, header.tag, header.fid_handle, verified.body().to_vec()))
 }

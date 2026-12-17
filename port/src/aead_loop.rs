@@ -275,13 +275,6 @@ fn read_exact_deadline(link_or_io: &mut dyn MntIo, buf: &mut [u8], timeout_ms: u
     Ok(())
 }
 
-fn reply_data_len(message: &Msg) -> usize {
-    match message {
-        Msg::Rstream { data, .. } => data.len(),
-        _ => 0,
-    }
-}
-
 fn read_link_exact(link: &LoopLink, from_server: bool, buf: &mut [u8]) -> Result<()> {
     let mut got = 0usize;
     while got < buf.len() {
@@ -353,8 +346,7 @@ pub(crate) fn read_plain_reply(io: &mut dyn MntIo, max_msize: u32) -> Result<Vec
     if size < 7 {
         return Err("aeadloop: runt plain reply");
     }
-    let max_frame = (max_msize as usize).saturating_add(PAGE_LEN);
-    if size > max_frame {
+    if size > max_msize as usize {
         return Err("aeadloop: plain reply exceeds msize");
     }
     let mut frame = Vec::with_capacity(size);
@@ -375,6 +367,9 @@ pub(crate) fn plain_step(
 ) -> Result<Vec<u8>> {
     if frame.len() < 7 {
         return Err("aeadloop: runt plain request");
+    }
+    if frame.len() > max_msize as usize {
+        return Err("aeadloop: plain request exceeds msize");
     }
     handshake.absorb_plain(frame);
     let n = io_w.write_msg(frame)? as usize;
@@ -429,6 +424,10 @@ impl LoopVfs {
 }
 
 impl ExportVfs for LoopVfs {
+    fn volatility(&self, qid: &Qid) -> VolatilityClass {
+        LoopServer::class_for(qid.path)
+    }
+
     fn root_qid(&self) -> Qid {
         qid_for(ROOT_PATH)
     }
@@ -525,6 +524,7 @@ impl LoopServer {
             };
             let answer = offer.min(MSIZE);
             self.config.msize = answer;
+            self.streams = StreamEngine::new(answer);
             self.handshake = Some(Handshake::new(Role::Server, self.config));
             self.absorb(frame);
             let mut body = encoded_body(&Msg::Rversion {
@@ -741,11 +741,20 @@ impl LoopServer {
             },
             Msg::Tread { offset, count, .. } => match self.resolve(&opened.handle) {
                 Ok(source) => {
+                    let volatile = Self::class_for(source.qid_path) == VolatilityClass::Volatile;
+                    let cap = wire::data_capacity(self.config.msize, wire::RREAD, volatile);
                     let data = self
                         .vfs
-                        .read(&qid_for(source.qid_path), offset, count)
+                        .read(&qid_for(source.qid_path), offset, count.min(cap))
                         .unwrap_or_default();
-                    self.reply_data(opened.tag, opened.handle, &Msg::Rread { data }, source.qid_path)
+                    let lane = if !volatile && !data.is_empty()
+                        && offset.is_multiple_of(PAGE_LEN as u64) && count >= PAGE_LEN as u32
+                    {
+                        MeshLane::BulkPage
+                    } else {
+                        MeshLane::Control
+                    };
+                    self.reply_data(opened.tag, opened.handle, &Msg::Rread { data }, source.qid_path, lane)
                 }
                 Err(_) => self.rerror(opened.tag),
             },
@@ -800,23 +809,10 @@ impl LoopServer {
         }
     }
 
-    /// Seal a data reply: a volatile qid carries the unpadded body and its
-    /// class, so `PAGE_ALIGNED` is clear (RFC §6.2/§7).
-    fn reply_data(&mut self, tag: u16, handle: [u8; 8], message: &Msg, path: u64) -> Result<()> {
+    /// Volatile replies carry the class TLV and are never staging candidates.
+    fn reply_data(&mut self, tag: u16, handle: [u8; 8], message: &Msg, path: u64, lane: MeshLane) -> Result<()> {
         let volatile = Self::class_for(path) == VolatilityClass::Volatile;
-        let body = if volatile {
-            match message {
-                Msg::Rread { data } => {
-                    let mut out = Vec::with_capacity(4 + data.len());
-                    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-                    out.extend_from_slice(data);
-                    out
-                }
-                _ => encoded_body(message)?,
-            }
-        } else {
-            encoded_body(message)?
-        };
+        let body = encoded_body(message)?;
         let exts = if volatile {
             Self::vol_exts(path, 1)
         } else {
@@ -826,7 +822,7 @@ impl LoopServer {
         let packet = {
             let session = self.session.as_mut().ok_or("aeadloop: no server session")?;
             session
-                .seal(typ, tag, handle, &exts, &body, NOW)
+                .seal_lane(lane, typ, tag, handle, &exts, &body, NOW)
                 .map_err(|_| "aeadloop: server seal failed")?
         };
         self.link.push(false, &packet);
@@ -842,18 +838,7 @@ impl LoopServer {
             chunk_seq: reply.committed,
             data: reply.data,
         };
-        let body = if volatile {
-            let mut out = Vec::with_capacity(16 + reply_data_len(&message));
-            if let Msg::Rstream { stream_id, chunk_seq, data } = &message {
-                out.extend_from_slice(&stream_id.to_le_bytes());
-                out.extend_from_slice(&chunk_seq.to_le_bytes());
-                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-                out.extend_from_slice(data);
-            }
-            out
-        } else {
-            encoded_body(&message)?
-        };
+        let body = encoded_body(&message)?;
         let exts = crate::chan::tlv::Exts {
             stream_prio: Some((2u32 << 30) | credit),
             qid_volatility: volatile.then_some(QidVolatility {
@@ -1175,13 +1160,31 @@ impl ClientSealed {
         {
             self.set_handle(entry.fid, handle);
         }
-        let plain_body = plain_reply_body(&message)?;
-        let mut frame = Vec::with_capacity(7 + plain_body.len());
-        frame.extend_from_slice(&((7 + plain_body.len()) as u32).to_le_bytes());
-        frame.push(typ);
-        frame.extend_from_slice(&tag.to_le_bytes());
-        frame.extend_from_slice(&plain_body);
-        Ok(frame)
+        Ok(plain_frame(typ, tag, body))
+    }
+
+    fn open_reply<'a>(&self, session: &mut Session, packet: &'a mut [u8]) -> Result<wire::Verified<'a>> {
+        let tag = u16::from_le_bytes([packet[5], packet[6]]);
+        let stage = packet[4] == wire::RREAD && wire::FrameFlags::is_page_aligned(packet[7])
+            && self.has_sealed_read(tag);
+        let verified = if stage {
+            let packet = wire::Unverified::new(packet, session.msize())?;
+            session.open_lane(MeshLane::BulkPage, packet, NOW, false)
+        } else {
+            let lane = session.reply_lane(packet);
+            session.receive_lane(packet, NOW, lane)
+        }.map_err(|_| "aeadloop: client receive failed")?;
+        if let Some((first, pager, done)) = self.take_sealed_read(verified.header().tag) {
+            let result = if !stage || verified.body().len() > 4 + PAGE_LEN {
+                Err("aeadloop: expected one sealed Rread page")
+            } else {
+                pager.stage_bulk(session, &verified, verified.body(), first)
+            };
+            done.complete(result);
+        } else if stage {
+            return Err("aeadloop: sealed read cancelled");
+        }
+        Ok(verified)
     }
 
     /// Read one sealed frame.  Re-key traffic is returned to the pump; an
@@ -1202,19 +1205,12 @@ impl ClientSealed {
             packet[..4].copy_from_slice(&prefix);
             read_exact(io, &mut packet[4..])?;
             let (typ, tag, handle, body, ext_mask, tlvs) = {
-                let lane = if packet.len() >= 5 && packet[4] == wire::RSTREAM {
-                    MeshLane::BulkPage
-                } else {
-                    MeshLane::Control
-                };
-                let verified = match session.receive_lane(&mut packet, NOW, lane) {
-                    Ok(verified) => verified,
-                    Err(_) => {
-                        crate::println!("mesh: rekey client receive failed len={len}");
-                        return Err("aeadloop: re-key receive failed");
-                    }
-                };
+                let verified = self.open_reply(session, &mut packet)?;
                 let header = *verified.header();
+                if verified.deferred_bulk() {
+                    on_plain(plain_frame(wire::RREAD, header.tag, &0u32.to_le_bytes()));
+                    continue;
+                }
                 (
                     header.typ,
                     header.tag,
@@ -1258,6 +1254,9 @@ impl SealedTransport for ClientSealed {
         {
             let node = LockNode::new();
             let mut current = self.session.lock(&node);
+            if session.msize() != current.msize() {
+                return Err("aeadloop: rebind changed negotiated msize");
+            }
             *current = session;
         }
         {
@@ -1453,46 +1452,6 @@ impl RekeyPump for ClientSealed {
     }
 }
 
-/// Rebuild the plaintext `9P2000` body a base client expects from a decoded
-/// message.  The sealed wire pads a data message's data area to whole pages
-/// (`msg::write_padded`), but `devmnt::Mnt` is a *plain* client and requires
-/// `Rread.count == the remaining body` exactly, so an `Rread` is re-emitted
-/// with just `count[4] data[count]`.  Every other reply encodes unpadded.
-fn plain_reply_body(message: &Msg) -> Result<Vec<u8>> {
-    match message {
-        Msg::Rread { data } => {
-            let mut body = Vec::with_capacity(4 + data.len());
-            body.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            body.extend_from_slice(data);
-            Ok(body)
-        }
-        _ => encoded_body(message),
-    }
-}
-
-/// Pad a client plaintext data body to the whole-page shape the sealed wire
-/// carries (the mirror of `msg::write_padded` for `Twrite`/`Tstream`).
-fn pad_client_body(typ: u8, body: &[u8]) -> Vec<u8> {
-    let params_len = match typ {
-        wire::TWRITE => 16,
-        // Tstream: the 8-byte handle slot plus the 20-byte StreamParamBlock.
-        wire::TSTREAM => 28,
-        _ => return body.to_vec(),
-    };
-    if body.len() < params_len {
-        return body.to_vec();
-    }
-    let mut out = Vec::with_capacity(body.len() + PAGE_LEN);
-    out.extend_from_slice(&body[..params_len]);
-    let data = &body[params_len..];
-    out.extend_from_slice(data);
-    let rem = data.len() % PAGE_LEN;
-    if rem != 0 {
-        out.resize(out.len() + (PAGE_LEN - rem), 0);
-    }
-    out
-}
-
 /// The plaintext-to-sealed write half the client `Mnt` sends through.
 pub(crate) struct SealedWriteIo {
     inner: Arc<Lock<Box<dyn MntIo>>>,
@@ -1522,7 +1481,7 @@ impl MntIo for SealedWriteIo {
         let handle = fid.map(|f| self.sealed.handle_for(f)).unwrap_or([0u8; 8]);
         let volatile = matches!(typ, wire::TWRITE | wire::TSTREAM)
             && fid.is_some_and(|f| !self.sealed.page_aligned(f));
-        let mut wire_body = if volatile { body.to_vec() } else { pad_client_body(typ, body) };
+        let mut wire_body = body.to_vec();
         if typ == wire::TSTREAM && wire_body.len() >= 8 {
             // The plaintext body carries the client fid in its 8-byte handle
             // slot; the sealed header carries the server-assigned handle, and
@@ -1618,39 +1577,15 @@ impl SealedReadIo {
             let mut inner = self.inner.lock(&node);
             read_exact_deadline(&mut **inner, &mut packet[4..], timeout_ms)?;
         }
-        let peek_tag = u16::from_le_bytes([packet[5], packet[6]]);
-        let wants_staged = self.sealed.has_sealed_read(peek_tag)
-            && packet[4] == wire::RREAD
-            && wire::FrameFlags::is_page_aligned(packet[7]);
         let (typ, tag, handle, body, ext_mask, tlvs) = {
             let node = LockNode::new();
             let mut session = self.sealed.session.lock(&node);
-            let verified = if wants_staged {
-                let unverified = wire::Unverified::new(&mut packet, session.msize())
-                    .map_err(|_| "aeadloop: bad sealed bulk reply")?;
-                session
-                    .open_lane(MeshLane::BulkPage, unverified, NOW, false)
-                    .map_err(|_| "aeadloop: client bulk receive failed")?
-            } else if packet.len() >= 5 && packet[4] == wire::RSTREAM {
-                session
-                    .receive_lane(&mut packet, NOW, MeshLane::BulkPage)
-                    .map_err(|_| "aeadloop: client receive failed")?
-            } else {
-                session
-                    .receive(&mut packet, NOW)
-                    .map_err(|_| "aeadloop: client receive failed")?
-            };
+            let verified = self.sealed.open_reply(&mut session, &mut packet)?;
             let header = *verified.header();
-            if let Some((first, pager, done)) = self.sealed.take_sealed_read(header.tag) {
-                if wants_staged {
-                    let ciphertext = verified.body().to_vec();
-                    let result = pager.stage_bulk(&session, &verified, &ciphertext, first);
-                    done.complete(result);
-                    let frame = plain_frame(wire::RREAD, header.tag, &0u32.to_le_bytes());
-                    self.sealed.plain.lock(&node).extend(frame);
-                    return Ok(());
-                }
-                done.complete(Err("aeadloop: not a page-aligned Rread"));
+            if verified.deferred_bulk() {
+                let frame = plain_frame(wire::RREAD, header.tag, &0u32.to_le_bytes());
+                self.sealed.plain.lock(&node).extend(frame);
+                return Ok(());
             }
             (
                 header.typ,
@@ -2174,6 +2109,49 @@ mod tests {
         mnt.write(file_fid, 0, b"hi").expect("the volatile write");
         let got = mnt.read(file_fid, 0, 2).expect("the volatile read");
         assert_eq!(got, b"hi", "the unpadded volatile write reads back");
+        drop(root);
+        reset_global();
+    }
+
+    #[test]
+    fn small_msize_accounts_for_macs_and_volatile_and_credit_records() {
+        let table = Arc::new(FidTable::synthetic(domain_key(), 1));
+        let (r, w) = rebind_link(&table);
+        let mnt = finish_mount(r, w, 512, test_secret()).unwrap();
+        let root = crate::devmnt::attach(&mnt, b"").unwrap();
+        let root_fid = **root.mnt_fid.as_ref().unwrap();
+        let (fid, _) = mnt.walk(root_fid, b"data7").unwrap();
+        let bytes: Vec<_> = (0..4097).map(|n| (n % 251) as u8).collect();
+        assert!(mnt.write(fid, 0, &bytes[..405]).is_err());
+        assert_eq!(mnt.write(fid, 0, &bytes[..404]).unwrap(), 404);
+        assert_eq!(mnt.read(fid, 0, 4096).unwrap().len(), 512 - 76 - 16 - 4);
+        mnt.stream_open(fid, 1, msg::STREAM_OPEN_WRITE | msg::STREAM_OPEN_READ).unwrap();
+        assert_eq!(mnt.stream_write(fid, 1, 0, &bytes).unwrap(), 4097);
+        assert_eq!(mnt.stream_read(fid, 1, 0, 4096).unwrap(), bytes[..512 - 76 - 16 - 8 - 16]);
+        assert_eq!(mnt.stream_read(fid, 1, 4096, 4096).unwrap(), bytes[4096..]);
+        mnt.stream_fin(fid, 1).unwrap();
+    }
+
+    #[test]
+    fn compact_reads_and_streams_keep_control_and_bulk_lanes_distinct() {
+        let _g = global_guard();
+        reset_global();
+        assert!(maybe_start_from_cmdline("aeadloop=1"));
+        let root = attach_root(b"").unwrap();
+        let mnt = root.mnt.as_ref().unwrap();
+        let root_fid = **root.mnt_fid.as_ref().unwrap();
+        let bytes: Vec<_> = (0..4097).map(|n| (n % 251) as u8).collect();
+        for name in [b"data0", b"data7"] {
+            let (fid, _) = mnt.walk(root_fid, name).unwrap();
+            mnt.stream_open(fid, 1, msg::STREAM_OPEN_WRITE | msg::STREAM_OPEN_READ).unwrap();
+            assert_eq!(mnt.stream_write(fid, 1, 0, &bytes).unwrap(), 4097);
+            assert_eq!(mnt.stream_read(fid, 1, 4096, 4096).unwrap(), bytes[4096..]);
+            mnt.stream_fin(fid, 1).unwrap();
+            for (off, count) in [(1, 4096), (0, 1), (4096, 4096), (0, 4097), (8192, 4096)] {
+                let expected = &bytes[off.min(bytes.len())..(off + count).min(bytes.len())];
+                assert_eq!(mnt.read_quiet(fid, off as u64, count as u32).unwrap(), expected);
+            }
+        }
         drop(root);
         reset_global();
     }
@@ -2948,6 +2926,8 @@ mod tests {
             Some(sealed.clone()),
         );
         mnt.set_read_timeout(10);
+        assert_eq!(mnt.read_sealed_page(1, 1, 0, pager.clone()).unwrap_err(),
+            "devmnt: a sealed page read starts on a 4 KiB boundary");
         assert!(mnt.read_sealed_page(1, 0, 0, pager).is_err());
         assert!(
             sealed.sealed_reads.lock(&LockNode::new()).is_empty(),

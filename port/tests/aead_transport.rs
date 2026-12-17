@@ -261,6 +261,44 @@ fn aead_transport_handshake_keys_are_per_connection() {
 }
 
 #[test]
+fn compact_tstream_uses_split_counters_even_for_a_volatile_tail() {
+    use crypto::lane::MeshLane;
+    use port::chan::tlv::QidVolatility;
+
+    let mut handshake = Handshake::new(Role::Client, config_with_msize(8192));
+    let mut transcript = Transcript::new();
+    for frame in [tauth_frame(), rauth_frame()] {
+        handshake.absorb_plain(&frame);
+        transcript.absorb(&frame);
+    }
+    let mut client = handshake.finish(secret());
+    let keys = crypto::lane::derive_lanes(&secret(), &transcript.hash(), 0);
+    let keys = &keys.c2s[MeshLane::BulkPage as usize];
+    for seq in 0..2 {
+        let exts = Exts {
+            qid_volatility: (seq == 1).then_some(QidVolatility {
+                class: 0x80, lease_gen: 0, granted_mode: 0,
+            }),
+            ..Exts::default()
+        };
+        let mut body = vec![0; 28];
+        body[12..20].copy_from_slice(&3u64.to_le_bytes());
+        body[20..24].copy_from_slice(&4097u32.to_le_bytes());
+        body[24] = 4;
+        body.extend((0..4097).map(|i| (i % 251) as u8));
+        let packet = client.seal_lane(MeshLane::BulkPage, wire::TSTREAM, 1, [0; 8], &exts, &body, 0).unwrap();
+        let start = 28 + if seq == 1 { 16 } else { 0 } + 16;
+        assert_eq!(packet.len(), start + 28 + 4097 + 32);
+        assert_eq!(wire::FrameFlags::is_page_aligned(packet[7]), seq == 0);
+        let mut got = packet[start..packet.len() - 32].to_vec();
+        keys.keystream(seq, 0, &mut got[..28]).unwrap();
+        keys.keystream(seq, 1, &mut got[28..28 + 4096]).unwrap();
+        keys.keystream(seq, 65, &mut got[28 + 4096..]).unwrap();
+        assert_eq!(got, body);
+    }
+}
+
+#[test]
 fn aead_transport_wire_data_pages_decrypt_alone_at_their_block_counter() {
     // A client session built directly from the two fixed auth messages.
     let tauth = tauth_frame();

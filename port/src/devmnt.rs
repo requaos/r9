@@ -46,6 +46,7 @@ use crate::pager_bridge::{BulkPagePager, StagedBulk};
 
 use crate::Result;
 use crate::chan::msg::{self, Msg};
+use crate::chan::wire;
 use crate::chan::transport::{
     ExchangeStep, Handshake, LaneScheduler, Role, Session, SessionExchange,
 };
@@ -260,7 +261,7 @@ fn lane_of(typ: u8) -> MeshLane {
 const STREAM_CHUNK: usize = 4096;
 
 /// Encode one `Tstream` body: `fid_handle[8] stream_id[4] offset[8]
-/// count[4] flags[2] reserved[2] data[padded to 4 KiB]`.
+/// count[4] flags[2] reserved[2] data[count]` (no tail on reads).
 fn stream_body(
     fid: u32,
     stream_id: u32,
@@ -269,7 +270,7 @@ fn stream_body(
     count: u32,
     data: &[u8],
 ) -> Vec<u8> {
-    let mut body = Vec::with_capacity(28 + data.len() + STREAM_CHUNK);
+    let mut body = Vec::with_capacity(28 + data.len());
     body.extend_from_slice(&(fid as u64).to_le_bytes());
     pw32(&mut body, stream_id);
     pw64(&mut body, offset);
@@ -277,15 +278,11 @@ fn stream_body(
     pw16(&mut body, flags);
     pw16(&mut body, 0);
     body.extend_from_slice(data);
-    let rem = data.len() % STREAM_CHUNK;
-    if rem != 0 {
-        body.resize(body.len() + (STREAM_CHUNK - rem), 0);
-    }
     body
 }
 
 /// Parse one plaintext `Rstream` reply: stream id, committed cursor, count,
-/// data and the zero padding the sealed codec appends.
+/// then exactly count bytes.
 fn parse_stream_reply(reply: &[u8], stream_id: u32) -> Result<(Vec<u8>, u64)> {
     if reply.len() < 7 || reply[4] != RSTREAM {
         return Err("devmnt: stream reply is not an Rstream");
@@ -301,13 +298,6 @@ fn parse_stream_reply(reply: &[u8], stream_id: u32) -> Result<(Vec<u8>, u64)> {
         return Err("devmnt: stream reply count overruns the body");
     }
     let data = cur.bytes(count)?.to_vec();
-    let pad = cur.remaining();
-    if pad >= STREAM_CHUNK {
-        return Err("devmnt: stream reply has more than one page of padding");
-    }
-    if cur.bytes(pad)?.iter().any(|&b| b != 0) {
-        return Err("devmnt: stream reply has nonzero padding");
-    }
     cur.done()?;
     Ok((data, committed))
 }
@@ -570,8 +560,7 @@ impl Volatility {
         cache.mark_dirty(qid, offset);
     }
 
-    /// Whether `fid`'s data may use page-aligned frames: volatile qids
-    /// travel unpadded (RFC §6.2/§7).
+    /// Whether `fid` may use page chunks (volatile qids never stage).
     pub fn page_aligned(&self, fid: u32) -> bool {
         let node = LockNode::new();
         self.classes
@@ -1290,6 +1279,9 @@ impl Mnt {
         let Some(transport) = &self.sealed_transport else {
             return Err("devmnt: sealed pages on a plain mount");
         };
+        if self.volatility.as_ref().is_some_and(|v| !v.page_aligned(fid)) {
+            return Err("devmnt: volatile reads cannot be staged");
+        }
         if !file_off.is_multiple_of(STREAM_CHUNK as u64) {
             return Err("devmnt: a sealed page read starts on a 4 KiB boundary");
         }
@@ -1711,12 +1703,26 @@ impl Mnt {
         cur.done()?;
         // `iounit` is the max single write. Libdraw sizes complete draw messages
         // from it, so zero and oversized values must resolve to the RPC data cap.
-        let cap = rpc_data_cap(self.msize) as u32;
+        let cap = self.rpc_data_cap() as u32;
         let iounit = if iounit == 0 || iounit > cap { cap } else { iounit };
         if let Some(volatility) = &self.volatility {
             volatility.note_fid(fid, qid.path);
         }
         Ok((qid, iounit))
+    }
+
+    fn rpc_data_cap(&self) -> usize {
+        let cap = rpc_data_cap(self.msize);
+        if self.sealed_transport.is_none() {
+            return cap;
+        }
+        // Reserve the larger of Twrite/Rread plus a possible volatility TLV.
+        cap.min(wire::data_capacity(self.msize, TWRITE, true) as usize)
+    }
+
+    fn sealed_capacity(&self, fid: u32, typ: u8) -> u32 {
+        let volatile = self.volatility.as_ref().is_some_and(|v| !v.page_aligned(fid));
+        wire::data_capacity(self.msize, typ, volatile)
     }
 
     /// One Tread RPC (donor mntrdwr's inner loop): the CHAN-level read
@@ -1744,6 +1750,11 @@ impl Mnt {
     }
 
     fn read_uncached(&self, fid: u32, off: u64, count: u32, allow_rekey: bool) -> Result<Vec<u8>> {
+        let count = if self.sealed_transport.is_some() {
+            count.min(self.sealed_capacity(fid, RREAD))
+        } else {
+            count
+        };
         let tag = self.alloc_tag();
         let mut body = Vec::new();
         pw32(&mut body, fid);
@@ -1773,6 +1784,9 @@ impl Mnt {
     /// by the caller to the era's per-RPC bound; the reply's count is
     /// clamped to the request (the donor's silent clamp).
     pub fn write(&self, fid: u32, off: u64, data: &[u8]) -> Result<u32> {
+        if self.sealed_transport.is_some() && data.len() > self.sealed_capacity(fid, TWRITE) as usize {
+            return Err("devmnt: sealed write exceeds msize");
+        }
         let tag = self.alloc_tag();
         let mut body = Vec::new();
         pw32(&mut body, fid);
@@ -1838,7 +1852,11 @@ impl Mnt {
                 return Ok(written);
             }
             let start = (state.committed - offset) as usize;
-            let chunk = (data.len() - start).min(STREAM_CHUNK);
+            let chunk = (data.len() - start).min(STREAM_CHUNK)
+                .min(self.sealed_capacity(fid, TSTREAM) as usize);
+            if chunk == 0 {
+                return Err("devmnt: msize too small for stream data");
+            }
             if state.credit < chunk as u32 {
                 // The window is exhausted: an empty credit frame asks the
                 // receiver to advertise a fresh window (the RFC's pause).
@@ -1877,6 +1895,7 @@ impl Mnt {
     pub fn stream_read(&self, fid: u32, stream_id: u32, offset: u64, count: u32) -> Result<Vec<u8>> {
         let key = (fid, stream_id);
         let state = self.stream_state(key)?;
+        let count = count.min(self.sealed_capacity(fid, RSTREAM));
         if state.credit < count {
             let (_, credit) = self.stream_control(
                 fid,
@@ -1890,6 +1909,9 @@ impl Mnt {
             }
         }
         let (data, committed) = self.stream_data(fid, stream_id, offset, count, &[])?;
+        if data.len() > count as usize {
+            return Err("devmnt: stream read exceeds requested count");
+        }
         let credit = self.credit_for(stream_id, state.credit.saturating_sub(data.len() as u32));
         self.set_stream_state(key, StreamSend { credit, committed, flags: state.flags });
         Ok(data)
@@ -1995,7 +2017,7 @@ impl Mnt {
         let iounit = cur.u32()?;
         cur.done()?;
         // Apply the same single-RPC `iounit` limit as `Topen`.
-        let cap = rpc_data_cap(self.msize) as u32;
+        let cap = self.rpc_data_cap() as u32;
         let iounit = if iounit == 0 || iounit > cap { cap } else { iounit };
         Ok((qid, iounit))
     }
@@ -2303,6 +2325,7 @@ impl ClientBootstrapDriver {
         self.handshake.absorb_plain(frame);
         if frame.get(4) == Some(&crate::chan::wire::RVERSION) && frame.len() >= 13 {
             self.msize = u32::from_le_bytes(frame[7..11].try_into().unwrap());
+            self.handshake.limit_msize(self.msize);
             let vlen = u16::from_le_bytes([frame[11], frame[12]]) as usize;
             let epoch_at = 13 + vlen;
             if frame.len() >= epoch_at + 2 {
@@ -2460,7 +2483,7 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
     let Some(fid) = &c.mnt_fid else {
         return Err("devmnt: read of an fid-less chan");
     };
-    let cap = rpc_data_cap(mnt.msize());
+    let cap = mnt.rpc_data_cap();
     let mut off = if offset == u64::MAX { c.offset } else { offset };
     let mut done = 0usize;
     // Do-while, the write loop's donor-faithful shape (mntrdwr runs at
@@ -2493,7 +2516,7 @@ pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
     let Some(fid) = &c.mnt_fid else {
         return Err("devmnt: write of an fid-less chan");
     };
-    let cap = rpc_data_cap(mnt.msize());
+    let cap = mnt.rpc_data_cap();
     let mut off = if offset == u64::MAX { c.offset } else { offset };
     let mut done = 0usize;
     // The donor mntrdwr is a do-while: AT LEAST ONE rpc goes out even
@@ -2682,7 +2705,7 @@ fn pread_inner(c: &Chan, off: u64, dst: &mut [u8], quiet: bool) -> Result<usize>
     let Some(fid) = &c.mnt_fid else {
         return Err("devmnt: read of an fid-less chan");
     };
-    let rpc_cap = rpc_data_cap(mnt.msize());
+    let rpc_cap = mnt.rpc_data_cap();
     let mut got = 0usize;
     while got < dst.len() {
         let want = (dst.len() - got).min(rpc_cap);
@@ -2697,7 +2720,7 @@ fn pread_inner(c: &Chan, off: u64, dst: &mut [u8], quiet: bool) -> Result<usize>
         let n = data.len().min(dst.len() - got);
         dst[got..got + n].copy_from_slice(&data[..n]);
         got += n;
-        if data.len() < want {
+        if !quiet && data.len() < want {
             break;
         }
     }
@@ -2714,16 +2737,15 @@ fn read_extend(
     cap: usize,
     quiet: bool,
 ) -> Result<u64> {
-    let rpc_cap = rpc_data_cap(mnt.msize());
+    let rpc_cap = mnt.rpc_data_cap();
     loop {
         if let Some(end) = end
             && at >= end
         {
             return Ok(at);
         }
-        if out.len() >= cap {
-            return Err("devmnt: file too large to stage for exec");
-        }
+        // An exact-cap image still needs a one-byte EOF probe.
+        let rpc_cap = rpc_cap.min(cap.saturating_sub(out.len()).saturating_add(1));
         let room = end.map_or(rpc_cap, |end| (end - at).min(rpc_cap as u64) as usize);
         let want = room.max(1);
         let data = if quiet {
@@ -2739,7 +2761,7 @@ fn read_extend(
         }
         out.extend_from_slice(&data);
         at += data.len() as u64;
-        if data.len() < want {
+        if !quiet && data.len() < want {
             return Ok(at);
         }
     }
@@ -2806,12 +2828,17 @@ pub fn read_sealed_pages(
     };
     let mut last = None;
     for page in 0..page_count {
-        last = Some(mnt.read_sealed_page(
+        let staged = mnt.read_sealed_page(
             **fid,
-            file_off + page as u64 * STREAM_CHUNK as u64,
+            file_off.checked_add(page as u64 * STREAM_CHUNK as u64)
+                .ok_or("devmnt: sealed offset overflow")?,
             page as usize,
             Arc::clone(&pager),
-        )?);
+        )?;
+        if page + 1 < page_count && staged.data_len() as usize != STREAM_CHUNK {
+            return Err("devmnt: short interior sealed page");
+        }
+        last = Some(staged);
     }
     last.ok_or("devmnt: no sealed pages requested")
 }
@@ -2829,7 +2856,7 @@ pub fn read_all(c: &Chan, cap: usize) -> Result<Vec<u8>> {
     let Some(fid) = &c.mnt_fid else {
         return Err("devmnt: read of an fid-less chan");
     };
-    let rpc_cap = rpc_data_cap(mnt.msize());
+    let rpc_cap = mnt.rpc_data_cap();
     let mut out = Vec::new();
     loop {
         // want is always ≥ 1 here: out.len() ≤ cap (a larger length

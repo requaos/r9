@@ -88,6 +88,7 @@ fn aead_pager_smp_rfstack_contended_fault_decrypts_once() {
                 key_gen: 0,
                 packet_seq: 9,
                 pkt_page_idx: 3,
+                valid_len: PAGE_SIZE as u16,
                 cipher_pfn: 40,
             },
         ),
@@ -239,7 +240,7 @@ fn page_fill(i: usize) -> [u8; PAGE_SIZE] {
 fn rread_body(pages: &[[u8; PAGE_SIZE]]) -> Vec<u8> {
     let msg = Msg::Rread { data: pages.concat() };
     let mut body = Vec::new();
-    msg::encode_body(&msg, &mut body).expect("the Rread encodes padded");
+    msg::encode_body(&msg, &mut body).expect("the Rread encodes");
     assert_eq!(body.len(), 4 + pages.len() * PAGE_SIZE, "count plus whole pages");
     body
 }
@@ -689,6 +690,148 @@ fn drive_session_exchange(
         .rekey_step(ce, Some(RekeyIncoming { tag: NOTAG, message: &msg }), now)
         .expect("the client derives generation 1");
     assert!(done.is_empty(), "deriving keys sends nothing by itself");
+}
+
+#[test]
+fn mounted_tail_stays_lazy_and_keeps_adjacent_file_bytes() {
+    use port::devmnt;
+
+    let loopback = port::aead_loop::start("aeadloop=1").unwrap();
+    let root = loopback.attach_root(b"").unwrap();
+    let mut file = devmnt::walk(&root, b"data1").unwrap();
+    let mnt = devmnt::mnt_of(&file).unwrap();
+    assert_eq!(devmnt::write(&mut file, b"textDATA", 4096).unwrap(), 8);
+    let (mount_id, generation, keys) = mnt.sealed_transport().unwrap().bulkpage_mount().unwrap();
+    let pool = Arc::new(SharedFramePool::new());
+    let backing = Arc::new(AeadBackingTable::<1>::new());
+    let pager = Arc::new(SealedSegmentPager::new(
+        mount_id, 0x1000, 0, backing.clone(), generation, keys, pool.clone(), true,
+    ).for_image_page(4).unwrap());
+    let staged = devmnt::read_sealed_pages(&file, 4096, 1, pager.clone()).unwrap();
+    assert_eq!(staged.data_len(), 8);
+    assert_eq!(backing.sealed_ticket(0).unwrap().valid_len, 4);
+    let ordinary = devmnt::read_all_except_quiet(&file, 4104, &[(4096, 4100)]).unwrap();
+    assert_eq!(&ordinary[4096..], b"\0\0\0\0DATA");
+    assert_eq!(pool.decrypts(), 0);
+    pager.resolve(0x1002, 0).unwrap();
+    let frame = pool.frame(backing.resident_pfn(0).unwrap());
+    assert_eq!(&frame[..4], b"text");
+    assert!(frame[4..].iter().all(|&b| b == 0));
+    let mut tail = [0; PAGE_SIZE];
+    assert_eq!(devmnt::read(&mut file, &mut tail, 4096).unwrap(), 8);
+    assert_eq!(&tail[..8], b"textDATA");
+}
+
+#[test]
+fn compact_bulk_tails_fault_and_drain_only_the_authenticated_prefix() {
+    let (mut server, mut client) = exportfs_sessions();
+    for typ in [wire::RREAD, wire::RSTREAM] {
+        for len in [0usize, 1, 4095, 4096, 4097] {
+            let data: Vec<_> = (0..len).map(|i| (i % 251 + 1) as u8).collect();
+            let (prefix, body) = if typ == wire::RREAD {
+                (4, encoded(&Msg::Rread { data: data.clone() }))
+            } else {
+                (16, encoded(&Msg::Rstream { stream_id: 0xf123, chunk_seq: 5, data: data.clone() }))
+            };
+            let mut packet = server.session_mut().seal_lane(
+                MeshLane::BulkPage, typ, 1, [0; 8], &Exts::default(), &body, 0,
+            ).unwrap();
+            assert_eq!(packet.len(), 28 + 16 + prefix + len + 32);
+            let verified = client.open_lane(
+                MeshLane::BulkPage, Unverified::new(&mut packet, 8192).unwrap(), 0, false,
+            ).unwrap();
+            let pool = FramePool::new(2);
+            let backing = AeadBackingTable::<2>::new();
+            let result = stage_verified_bulk(&client, MOUNT_ID, &verified, verified.body(),
+                &[0, 1], 0, &pool, &backing);
+            if len == 0 {
+                assert!(result.is_err());
+                assert_eq!(backing.sealed_count(MOUNT_ID, 0), 0);
+                continue;
+            }
+            let staged = result.unwrap();
+            assert_eq!(staged.data_len() as usize, len);
+            assert_eq!(staged.pages, len.div_ceil(PAGE_SIZE));
+            let materializer = PoolMaterializer {
+                pool: &pool, keys: client.recv_keys_snapshot(), decrypted: Arc::new(AtomicUsize::new(0)),
+            };
+            for (i, chunk) in data.chunks(PAGE_SIZE).enumerate() {
+                let ticket = backing.sealed_ticket(i).unwrap();
+                assert_eq!(usize::from(ticket.valid_len), chunk.len());
+                assert_eq!(ticket.pkt_page_idx as usize, i);
+                let mut frame = pool.read(i as u32);
+                let start = prefix + i * PAGE_SIZE;
+                assert_eq!(&frame[..chunk.len()], &verified.body()[start..start + chunk.len()]);
+                assert!(frame[chunk.len()..].iter().all(|&b| b == 0));
+                frame[chunk.len()..].fill(0xa5);
+                pool.write(i as u32, &frame);
+            }
+            if typ == wire::RSTREAM {
+                assert_eq!(backing.materialize_retiring_generation(MOUNT_ID, 0, &materializer).unwrap(), staged.pages);
+            }
+            for (i, chunk) in data.chunks(PAGE_SIZE).enumerate().rev() {
+                backing.resolve_page_fault_in_place(i, i * PAGE_SIZE, &materializer).unwrap();
+                let frame = pool.read(i as u32);
+                assert_eq!(&frame[..chunk.len()], chunk);
+                assert!(frame[chunk.len()..].iter().all(|&b| b == 0));
+            }
+            assert_eq!(materializer.decrypted.load(Ordering::SeqCst), staged.pages);
+        }
+    }
+}
+
+#[test]
+fn authenticated_bad_counts_cannot_publish_a_ticket() {
+    let (mut server, mut client) = exportfs_sessions();
+    let pool = FramePool::new(1);
+    let backing = AeadBackingTable::<1>::new();
+    for (typ, prefix) in [(wire::RREAD, 4), (wire::RSTREAM, 16)] {
+        for count in [0u32, 1, 4097, u32::MAX] {
+            let mut body = vec![0; prefix + PAGE_SIZE];
+            body[prefix - 4..prefix].copy_from_slice(&count.to_le_bytes());
+            let mut packet = server.session_mut().seal_lane(
+                MeshLane::BulkPage, typ, 1, [0; 8], &Exts::default(), &body, 0,
+            ).unwrap();
+            let verified = client.open_lane(
+                MeshLane::BulkPage, Unverified::new(&mut packet, 8192).unwrap(), 0, false,
+            ).unwrap();
+            assert!(stage_verified_bulk(&client, MOUNT_ID, &verified, verified.body(),
+                &[0], 0, &pool, &backing).is_err());
+            assert_eq!(backing.slot_pfn(0), None);
+            assert_eq!(pool.read(0), [0; PAGE_SIZE]);
+        }
+    }
+}
+
+#[test]
+fn image_page_cannot_expose_the_next_segment_or_hide_a_short_read() {
+    let (mut server, mut client) = exportfs_sessions();
+    let mut packet = server.session_mut().seal_lane(
+        MeshLane::BulkPage, wire::RREAD, 1, [0; 8], &Exts::default(),
+        &encoded(&Msg::Rread { data: b"textDATA".to_vec() }), 0,
+    ).unwrap();
+    let verified = client.open_lane(
+        MeshLane::BulkPage, Unverified::new(&mut packet, 8192).unwrap(), 0, false,
+    ).unwrap();
+    let pool = Arc::new(SharedFramePool::new());
+    let make = |len| SealedSegmentPager::<1, _>::new(
+        MOUNT_ID, 0x1000, 0, Arc::new(AeadBackingTable::new()), 0,
+        client.recv_keys_snapshot(), pool.clone(), true,
+    ).for_image_page(len).unwrap();
+    let short = make(9);
+    assert!(short.stage_bulk(&client, &verified, verified.body(), 0).is_err());
+    assert_eq!(short.backing().slot_pfn(0), None);
+    let pager = make(4);
+    pager.stage_bulk(&client, &verified, verified.body(), 0).unwrap();
+    assert_eq!(pool.decrypts(), 0);
+    let pfn = pager.backing().slot_pfn(0).unwrap();
+    pager.resolve(0x1000, 0).unwrap();
+    assert_eq!(&pool.frame(pfn)[..4], b"text");
+    assert!(pool.frame(pfn)[4..].iter().all(|&b| b == 0));
+    pager.note_mapped(0x1000);
+    assert!(pager.stage_bulk(&client, &verified, verified.body(), 0).is_err());
+    drop(pager);
+    assert_eq!(pool.freed_count(), 0, "mapping owns the resident frame");
 }
 
 #[test]
