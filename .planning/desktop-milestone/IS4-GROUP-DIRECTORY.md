@@ -23,7 +23,48 @@ publication, login, export or import path selects this writer.
   the exact serving group label **and** membership in that effective `IdSet64`.
   Unlabelled GIDs remain numeric; no decimal-name fallback or bit shifts.
 
-## Checked host path
+## R9US v2: detached `users.sig`
+
+[`crypto::identity::directory`](../../crypto/src/identity/directory.rs) signs the
+exact `users` bytes. The detached file is **exactly 160 bytes**. Offsets are
+end-exclusive; integers are little-endian. Domain and issuer IDs are opaque.
+
+| Bytes | Field |
+|---|---|
+| 0..4, 4, 5 | ASCII `R9US`, version byte `2`, zero |
+| 6..8, 8..16 | Pinned root KID `u16`, nonzero directory sequence `u64` |
+| 16..32, 32..48 | Serving domain hash, stable root issuer ID |
+| 48..52, 52..64 | Exact body length `u32`, twelve zero bytes |
+| 64..96 | Unkeyed BLAKE3-256 of the complete body, including any final LF |
+| 96..160 | Ed25519 signature over `"r9 mesh users sig v2\0"` (one NUL) followed by bytes `0..96` |
+
+`sign` validates the text and requires the seed to derive the pinned public key.
+`VerifiedDirectory::verify` requires an independently trusted `RootPin`, exact
+magic, version, reserved bytes, lengths, domain, issuer ID and KID, strict
+signature verification with that key, sequence at or above the caller's
+inclusive floor, and matching digest before allocating indexes. Any failure
+rejects the complete snapshot. Neither a v1 signature nor a raw text parser
+can produce a verified v2 directory. The legacy `users` commands still use v1.
+
+Body rules for this profile:
+
+- At most **1,048,576 bytes**, **65,536 rows**, **4,096 bytes per row** excluding
+  LF. Empty body is allowed. Separate rows with LF; the final LF is optional.
+  No blank rows, CR, whitespace trimming or text normalization.
+- Exactly `uid:name:leader:members` or `g<gid>:name:leader:members`. `Uid` is
+  `1..=2^64−1`; `Gid` is `0..=2^64−1`. Both use canonical unsigned ASCII decimal
+  without signs or redundant leading zeros. `g1` names GID 1, never a bit.
+  IDs are unique within each kind; user 1 and group 1 may coexist.
+- Names are globally unique, case-sensitive, 1–27 bytes, begin with an ASCII
+  letter and contain only `[A-Za-z0-9._-]`; `none` is reserved. The leader is
+  empty or a defined name. Members are empty or comma-separated defined names.
+  Forward references are allowed. No reference grants access.
+- The decoder counts and bounds rows, reserves indexes fallibly, borrows names
+  from the authenticated bytes, sorts by numeric ID and by name for uniqueness,
+  then binary-searches references without expanding member lists. Input row
+  order is unrestricted and remains part of the digest.
+
+## Checked host path and provisional `R9GROUP1` binding
 
 1. [`domctl::rbac_compile::compile_membership`](../../sys/src/libstd_r9/examples/domctl/src/rbac_compile.rs)
    takes numeric policy input, the exact detached signature and directory bytes,
@@ -32,49 +73,56 @@ publication, login, export or import path selects this writer.
    bytes. The existing Nix compiler's masks, derived local UIDs and ACL tables
    are not input to this profile.
 2. [`VerifiedLabels::verify_users`](../../sys/src/lib/r9-rbac/src/membership/writer.rs)
-   checks the domain against the pin and uses `crypto::userdir::verify_signed`
-   with the exact pinned KID and public key. The snapshot has private fields.
-   There is no public constructor from text labels, parsed rows or a caller's
-   assertion that verification happened.
+   checks the requested domain name against the pin, then requires the shared
+   v2 verifier above. It retains the authenticated snapshot, not a second
+   editable label table.
 3. `Policy::sign` checks the domain and signing key against that pin. It sorts
    providers by slot, principals by `(slot, UID)` and projections by `(slot,
    origin GID)`. It emits only membership tables; claims, scopes, rules, role
    lists, overrides and permission ceilings are empty. CRL failure is closed.
-   The signed arena starts with `R9GROUP1 | group_count:u32 | projection_count:u32`,
-   one length-prefixed mapped user name per principal, all serving `(GID, name)`
-   rows in GID order, then the projection triples. Each name length is one byte.
-   One canonical `R9IDSET1` frame per provider then principal follows, including
-   empty sets. References are relative to the start of the arena.
-4. Before returning bytes, `VerifiedLabels::verify_policy` runs the existing
-   signed reader with image, reference and cumulative set limits. It requires
-   exact group table agreement and compares **every** principal's mapped name.
-   Extra directory users do not acquire mappings. Use the same check against
-   the current verified directory, trusted epoch and independent durable policy
-   sequence floor when admitting a pair. `GroupPolicy::verify` alone authenticates
-   only the policy, not agreement with a current `users` snapshot.
+4. Before returning bytes, `VerifiedLabels::verify_policy` calls
+   [`GroupPolicy::verify`](../../sys/src/lib/r9-rbac/src/membership/wire.rs).
+   The reader requires a `VerifiedDirectory`, uses its root to authenticate the
+   policy, checks the independent policy sequence floor and epoch, enforces
+   image/reference/set budgets and requires exact agreement as follows.
 
-## Compatibility and open decisions
+| Signed arena bytes | Field |
+|---|---|
+| 0..8 | ASCII `R9GROUP1` |
+| 8..12, 12..16 | Group count `u32`, projection count `u32` |
+| 16..24 | Exact verified directory sequence `u64` |
+| 24..56 | Exact verified directory body digest from `users.sig[64..96]` |
+| 56.. | Mapped user names in principal order, all `(gid:u64, name)` rows in increasing GID order, then `(slot:u16, origin_gid:u64, serving_gid:u64)` triples in `(slot, origin_gid)` order |
 
-The current [`R9US` v1 verifier](../../crypto/src/userdir.rs) names `u32` users
-and labels group **bits** 0–63. Only verified user-only directories can supply
-compatible names here. The adapter refuses the whole directory on a bit row;
-the verifier rejects out-of-range IDs. Thus this adapter cannot produce a
-named `import` grant. Wide group and user labels in the [writer tests](../../sys/src/lib/r9-rbac/src/membership/writer/tests.rs)
-are private synthetic post-verification fixtures. The [domctl tests](../../sys/src/libstd_r9/examples/domctl/tests/rbac_membership.rs)
-exercise actual detached signatures, tampering, sequence, KID and domain checks.
+Each name is a `u8` byte length then name bytes. One canonical `R9IDSET1`
+frame per provider then principal follows, including empty sets. References
+are relative to the start of the arena and cannot point into the prefix.
+The policy body hash covers the entire arena. Reject a different sequence even
+for identical bytes, or different bytes at the same sequence even if all names
+match. Also compare every copied group and mapped user name with the signed
+directory: a re-signed policy cannot relabel a GID by retaining the binding.
+Extra directory users do not acquire mappings. The prior unbound layout has
+no fallback reader.
+
+## Evidence and open decisions
+
+[Directory tests](../../crypto/tests/identity_directory.rs) independently construct
+the signed header and check malformed and maximum-row inputs. [Writer tests](../../sys/src/lib/r9-rbac/src/membership/writer/tests.rs)
+verify synthetic signed directory, policy, credential and CRL bytes through
+resolution of UID `9007199254740993` and `import` GID `4294967297`, distinct
+from UID/GID 1. [domctl tests](../../sys/src/libstd_r9/examples/domctl/tests/rbac_membership.rs)
+cover v1 refusal, mismatched pins, stale directories and disagreement despite
+identical visible labels.
 
 Before coordinated cutover:
 
-- Replace the host input adapter with the shared full-width signed `users`
-  verifier once its row syntax, issuer binding, limits and rotation rules are
-  settled. Do not reinterpret bit rows or retain a dual reader. Decide whether
-  every referenced GID must have a label and how foreign aliases are reserved
-  against native UID allocation, renames and deletion.
-- Decide whether to retain the copied prefix or bind a directory sequence and
-  digest directly. The current prefix authenticates label values only; it cannot
-  distinguish two snapshots with the same relevant labels. Policy and directory
-  sequences are independent. Define durable floors, equal-sequence byte checks,
-  atomic pair publication, restart recovery and live re-evaluation on change.
-  Refuse missing, stale, ambiguous or disagreeing inputs before named access.
+- Confirm the provisional bounds and copied label layout, whether every
+  referenced GID must be named, and how foreign aliases are reserved against
+  native UID allocation, renames and deletion.
+- Define durable independent sequence floors and equal-sequence byte checks
+  against previously admitted state. Pair agreement alone cannot detect rollback
+  of both files. Specify atomic publication, restart recovery and live checks.
+  The current pair requires the same root key; settle re-signing and admission
+  across rotation while preserving issuer identity and sequence history.
 - Coordinate full-width Nix/CLI input, role/scope semantics, target memory
   budgets and consumer admission before enabling any publication or exports.
