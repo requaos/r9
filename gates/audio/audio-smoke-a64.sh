@@ -7,9 +7,11 @@
 #
 #   1. the PCI walk discovered 1af4:1059 at bus 0,
 #   2. the sound device negotiated VERSION_1 and published `#A`,
-#   3. `#A/audiostat` served the 64-byte "R9AUSTAT" record,
-#   4. the hypervisor probe ran and `#V/clone` allocated a VM,
-#   5. both boot checks passed with no panic or fault line.
+#   3. the bind configured PCM stream 0 (SET_PARAMS, PREPARE, START);
+#      a `PCM stream not configured` line fails the gate on its own,
+#   4. `#A/audiostat` served the 64-byte "R9AUSTAT" record,
+#   5. the hypervisor probe ran and `#V/clone` allocated a VM,
+#   6. both boot checks passed with no panic or fault line.
 #
 # aarch64 always runs (the ELF boots with -kernel).  x86_64 needs the
 # grub-mkrescue ISO channel, which only an x86_64-linux host builds; on
@@ -21,6 +23,7 @@
 #   R9_ARCHS         "aarch64" (default) or "aarch64 x86_64"
 #   R9_ACCEL         tcg (default) | hvf (aarch64 only) | kvm
 #   R9_AUDIO_TIMEOUT seconds a boot may take (default 120)
+#   R9_AUDIO_CHECK   judge this existing capture only (no build, no boot)
 #
 # usage: nix develop --command gates/audio/audio-smoke-a64.sh
 
@@ -42,10 +45,16 @@ command -v cargo >/dev/null || err "cargo is not on PATH — run inside nix deve
 check_capture() {
     local log="$1" arch="$2"
     [ -s "$log" ] || { echo "--- capture $log is empty"; return 1; }
+    # audio: boot check PASS only reads audiostat, so a dead stream needs its own refusal.
+    if grep -qF "virtio-sound: PCM stream not configured" "$log"; then
+        echo "AUDIO-SMOKE-FAIL: $(grep -m1 -F "virtio-sound: PCM stream not configured" "$log" | tr -d '\r')"
+        return 1
+    fi
     local want
     for want in \
         "pci: virtio-sound 1af4:1059 at" \
         "virtio-sound: 1af4:1059 features offered" \
+        "virtio-sound: PCM stream 0 configured" \
         "virtio-sound: live backend published (#A)" \
         "devaudio: #A/audiostat \"R9AUSTAT\" 64 bytes ok" \
         "audio: boot check PASS" \
@@ -114,6 +123,11 @@ run_x86_64() {
         -serial "file:$log" -cdrom "$iso_dir/boot.iso" || true
     check_capture "$log" x86_64
 }
+
+if [ -n "${R9_AUDIO_CHECK:-}" ]; then
+    check_capture "$R9_AUDIO_CHECK" capture
+    exit 0
+fi
 
 for arch in $R9_ARCHS; do
     case "$arch" in
