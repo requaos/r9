@@ -507,6 +507,7 @@ name = "r9term-proto"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "ds",
  "r9-9p",
  "zeroize",
 ]

@@ -28,6 +28,7 @@ use std::io::{self, Read, Write};
 use crypto::key::Key;
 use crypto::lane::{self, Direction, LaneKeys, MeshLane, ReplayWindow, TransportSemantics};
 use crypto::mac::{Blake3, blake3_keyed};
+use ds::bulk::Layout;
 use zeroize::Zeroizing;
 
 /// The fixed envelope header length.
@@ -51,7 +52,9 @@ pub const EXT_STREAM_PRIO: u16 = 1 << 3;
 /// `EXT_OBINARY`: the zero-length binary-open marker.
 pub const EXT_OBINARY: u16 = 1 << 4;
 /// Every extension bit this mux knows.
-pub const EXT_KNOWN: u16 = EXT_CAP_TOKEN | EXT_QID_VOLATILITY | EXT_STREAM_PRIO | EXT_OBINARY;
+pub const EXT_KNOWN: u16 =
+    EXT_CAP_TOKEN | EXT_QID_VOLATILITY | EXT_STREAM_PRIO | EXT_OBINARY | EXT_BULK_LAYOUT;
+pub const EXT_BULK_LAYOUT: u16 = 1 << 6;
 /// The mandatory zone: an unknown bit here fails closed.
 pub const EXT_MANDATORY_MASK: u16 = 0x00FF;
 /// One data page.
@@ -157,6 +160,7 @@ pub struct Extensions<'a> {
     pub stream_prio: Option<u32>,
     /// The binary-open marker.
     pub obinary: bool,
+    pub bulk: Option<Layout>,
 }
 
 impl Extensions<'_> {
@@ -174,6 +178,9 @@ impl Extensions<'_> {
         }
         if self.obinary {
             mask |= EXT_OBINARY;
+        }
+        if self.bulk.is_some() {
+            mask |= EXT_BULK_LAYOUT;
         }
         mask
     }
@@ -397,6 +404,12 @@ fn parse_extensions(mask: u16, area: &[u8]) -> Result<Extensions<'_>, MuxError> 
                 }
                 extensions.obinary = true;
             }
+            EXT_BULK_LAYOUT => {
+                extensions.bulk = Some(
+                    Layout::parse(&area[value_start..value_end])
+                        .map_err(|_| MuxError::BadExtension)?,
+                );
+            }
             _ => return Err(MuxError::UnsupportedExtension(kind)),
         }
         seen |= bit;
@@ -444,6 +457,48 @@ fn crypt_body(keys: &LaneKeys, seq: u64, typ: u8, body: &mut [u8]) -> Result<(),
     for (page, chunk) in data.chunks_mut(PAGE_LEN).enumerate() {
         let counter = 1 + (PAGE_BLOCKS * page) as u32;
         keys.keystream(seq, counter, chunk).map_err(|_| MuxError::CounterOverflow)?;
+    }
+    Ok(())
+}
+
+fn bulk_prefix(typ: u8) -> Result<usize, MuxError> {
+    if !matches!(typ, 132 | 133) {
+        return Err(MuxError::BadExtension);
+    }
+    Ok(data_layout(typ).expect("stream layout").0)
+}
+
+fn check_bulk_count(typ: u8, params: &[u8], logical: usize) -> Result<(), MuxError> {
+    let (_, at) = data_layout(typ).ok_or(MuxError::BadExtension)?;
+    if typ == 132 && params[24..28] != 4u32.to_le_bytes() {
+        return Err(MuxError::BadFlags);
+    }
+    if params[at..at + 4] != (logical as u32).to_le_bytes() {
+        return Err(MuxError::SizeMismatch);
+    }
+    Ok(())
+}
+
+fn crypt_bulk(
+    keys: &LaneKeys,
+    seq: u64,
+    typ: u8,
+    body: &mut [u8],
+    layout: Layout,
+) -> Result<(), MuxError> {
+    let prefix = bulk_prefix(typ)?;
+    if body.len() != prefix + layout.stored_len() {
+        return Err(MuxError::SizeMismatch);
+    }
+    let (params, mut data) = body.split_at_mut(prefix);
+    keys.keystream(seq, 0, params).map_err(|_| MuxError::CounterOverflow)?;
+    for (i, &n) in layout.lengths().iter().enumerate() {
+        let (chunk, rest) = data.split_at_mut(usize::from(n));
+        if !chunk.is_empty() {
+            keys.keystream(seq, 1 + (PAGE_BLOCKS * i) as u32, chunk)
+                .map_err(|_| MuxError::CounterOverflow)?;
+        }
+        data = rest;
     }
     Ok(())
 }
@@ -678,6 +733,73 @@ impl SealedAeadMux {
         body: &[u8],
         out: &mut [u8],
     ) -> Result<usize, MuxError> {
+        if ext_mask & EXT_BULK_LAYOUT != 0 {
+            return Err(MuxError::BadExtension);
+        }
+        self.seal_inner(lane, typ, tag, fid_handle, ext_mask, tlv, body, out, None)
+    }
+
+    /// Use only for a stream whose peer has agreed to the sparse layout.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_sparse(
+        &mut self,
+        typ: u8,
+        tag: u16,
+        fid_handle: [u8; 8],
+        ext_mask: u16,
+        tlv: &[u8],
+        body: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, MuxError> {
+        if self.closed {
+            return Err(MuxError::Closed);
+        }
+        let prefix = bulk_prefix(typ)?;
+        if self.byte_stream || ext_mask & EXT_BULK_LAYOUT != 0 {
+            return Err(MuxError::BadExtension);
+        }
+        let exts = parse_extensions(ext_mask, tlv)?;
+        let eligible = self.page_aligned(typ, body, &exts)?;
+        packet_len(tlv.len(), body.len(), self.msize)?;
+        let lane = MeshLane::BulkPage;
+        let layout = eligible.then(|| Layout::sparse(&body[prefix..])).flatten();
+        let Some(layout) = layout else {
+            return self.seal(lane, typ, tag, fid_handle, ext_mask, tlv, body, out);
+        };
+        check_bulk_count(typ, &body[..prefix], layout.logical_len())?;
+        let mut area = tlv.to_vec();
+        let n = layout.value_len();
+        area.extend_from_slice(&[6, 0, n as u8, 0]);
+        area.resize((area.len() + n).next_multiple_of(8), 0);
+        layout.write(&mut area[tlv.len() + 4..]).map_err(|_| MuxError::BadExtension)?;
+        let mut compact = body[..prefix].to_vec();
+        compact.extend(layout.pack_sparse(&body[prefix..]).map_err(|_| MuxError::BadExtension)?);
+        self.seal_inner(
+            lane,
+            typ,
+            tag,
+            fid_handle,
+            ext_mask | EXT_BULK_LAYOUT,
+            &area,
+            &compact,
+            out,
+            Some(layout),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seal_inner(
+        &mut self,
+        lane: MeshLane,
+        typ: u8,
+        tag: u16,
+        fid_handle: [u8; 8],
+        ext_mask: u16,
+        tlv: &[u8],
+        body: &[u8],
+        out: &mut [u8],
+        layout: Option<Layout>,
+    ) -> Result<usize, MuxError> {
         if self.closed {
             return Err(MuxError::Closed);
         }
@@ -706,9 +828,13 @@ impl SealedAeadMux {
         if out.len() < size {
             return Err(MuxError::BufferTooSmall);
         }
-        let page_aligned = parse_extensions(ext_mask, tlv)
-            .and_then(|exts| self.page_aligned(typ, body, &exts))
-            .inspect_err(|_| self.fail())?;
+        let page_aligned = if layout.is_some() {
+            true
+        } else {
+            parse_extensions(ext_mask, tlv)
+                .and_then(|exts| self.page_aligned(typ, body, &exts))
+                .inspect_err(|_| self.fail())?
+        };
         let seq = self.take_seq(lane)?;
         let has_payload = !body.is_empty();
         let mut flags = 0u8;
@@ -730,10 +856,15 @@ impl SealedAeadMux {
         let header_mac = self.tx_lanes[lane as usize].header_mac(&out[..hdr_end]);
         out[hdr_end..ct_start].copy_from_slice(&header_mac);
         out[ct_start..ct_end].copy_from_slice(body);
-        if crypt_body(&self.tx_lanes[lane as usize], seq, typ, &mut out[ct_start..ct_end]).is_err()
-        {
+        let keys = &self.tx_lanes[lane as usize];
+        let encrypted = &mut out[ct_start..ct_end];
+        let result = match layout {
+            Some(layout) => crypt_bulk(keys, seq, typ, encrypted, layout),
+            None => crypt_body(keys, seq, typ, encrypted),
+        };
+        if let Err(error) = result {
             self.fail();
-            return Err(MuxError::CounterOverflow);
+            return Err(error);
         }
         if has_payload {
             let payload_mac = self.tx_lanes[lane as usize].payload_mac(&out[..ct_end]);
@@ -752,7 +883,7 @@ impl SealedAeadMux {
         if self.closed {
             return Err(MuxError::Closed);
         }
-        match self.open_inner(lane, packet) {
+        match self.open_inner(lane, packet, None) {
             Ok(frame) => Ok(frame),
             Err(error) => {
                 self.fail();
@@ -761,10 +892,23 @@ impl SealedAeadMux {
         }
     }
 
+    /// Accept a sparse stream or its ordinary exact-length fallback. The header remains wire-sized.
+    pub fn open_sparse<'a>(
+        &mut self,
+        packet: &'a mut [u8],
+        expanded: &'a mut Vec<u8>,
+    ) -> Result<VerifiedFrame<'a>, MuxError> {
+        if self.closed {
+            return Err(MuxError::Closed);
+        }
+        self.open_inner(MeshLane::BulkPage, packet, Some(expanded)).inspect_err(|_| self.fail())
+    }
+
     fn open_inner<'a>(
         &mut self,
         lane: MeshLane,
         packet: &'a mut [u8],
+        expanded: Option<&'a mut Vec<u8>>,
     ) -> Result<VerifiedFrame<'a>, MuxError> {
         let size = packet.len();
         if size < MIN_PACKET_LEN {
@@ -803,15 +947,40 @@ impl SealedAeadMux {
             self.rx_lanes[lane as usize]
                 .verify_payload_mac(&packet[..ct_end], payload_mac)
                 .map_err(|_| MuxError::PayloadMacMismatch)?;
-            crypt_body(
-                &self.rx_lanes[lane as usize],
-                header.seq,
-                header.typ,
-                &mut packet[ct_start..ct_end],
-            )?;
         }
-        let extensions = parse_extensions(header.ext_mask, &packet[HEADER_LEN..hdr_end])?;
-        let body = &packet[ct_start..ct_end];
+        let (control, rest) = packet.split_at_mut(ct_start);
+        let extensions = parse_extensions(header.ext_mask, &control[HEADER_LEN..hdr_end])?;
+        let body = &mut rest[..ct_end - ct_start];
+        let keys = &self.rx_lanes[lane as usize];
+        let body: &[u8] = if let Some(layout) = extensions.bulk {
+            let dest = expanded.ok_or(MuxError::UnsupportedExtension(6))?;
+            if self.byte_stream
+                || !FrameFlags::is_page_aligned(header.flags)
+                || extensions.qid_volatility.is_some_and(|v| v[0] == 0x80)
+                || layout.flags() != ds::bulk::ZERO
+            {
+                return Err(MuxError::BadExtension);
+            }
+            let prefix = bulk_prefix(header.typ)?;
+            packet_len(
+                header.ext_len as usize - (4 + layout.value_len()).next_multiple_of(8),
+                prefix + layout.logical_len(),
+                self.msize,
+            )?;
+            crypt_bulk(keys, header.seq, header.typ, body, layout)?;
+            let (params, data) = body.split_at(prefix);
+            check_bulk_count(header.typ, params, layout.logical_len())?;
+            let restored = layout.expand_sparse(data).map_err(|_| MuxError::BadExtension)?;
+            dest.clear();
+            dest.extend_from_slice(params);
+            dest.extend_from_slice(&restored);
+            dest
+        } else {
+            if has_payload {
+                crypt_body(keys, header.seq, header.typ, body)?;
+            }
+            body
+        };
         if FrameFlags::is_page_aligned(header.flags)
             != self.page_aligned(header.typ, body, &extensions)?
         {
@@ -1046,6 +1215,74 @@ mod tests {
                 assert_eq!(frame.header.seq, seq);
                 seq += 1;
             }
+        }
+    }
+
+    #[test]
+    fn sparse_zero_writes_are_not_reads_and_skipped_chunks_keep_their_position() {
+        let (mut client, mut server) = pair();
+        let keys = lane::derive_lanes(&Key::from_bytes(SECRET), &TRANSCRIPT, 0);
+        let mut expanded = Vec::new();
+        for (seq, (typ, prefix, at, n)) in
+            [(132, 28, 20, 4096), (133, 16, 12, 8195)].into_iter().enumerate()
+        {
+            let mut body = counted(prefix, at, n);
+            body[prefix..prefix + 4096].fill(0);
+            let mut wire = vec![0; 16384];
+            let size = client.seal_sparse(typ, 7, [0; 8], 0, &[], &body, &mut wire).unwrap();
+            let tlv_len = if n == 4096 { 16 } else { 24 };
+            assert_eq!(size, 76 + prefix + tlv_len + n - 4096);
+            assert_eq!(wire[7], 3);
+            if n > 4096 {
+                let mut expected = body[prefix + 4096..].to_vec();
+                keys.c2s[MeshLane::BulkPage as usize]
+                    .keystream(seq as u64, 65, &mut expected)
+                    .unwrap();
+                assert_eq!(wire[44 + tlv_len + prefix..size - 32], expected);
+            }
+            let frame = server.open_sparse(&mut wire[..size], &mut expanded).unwrap();
+            assert_eq!(frame.extensions.bulk.unwrap().logical_len(), n);
+            assert_eq!(frame.body, body);
+        }
+    }
+
+    #[test]
+    fn sparse_requires_opt_in_and_authentication_before_expansion() {
+        let (mut client, mut server) = pair();
+        let mut body = counted(28, 20, 4096);
+        body[28..].fill(0);
+        let mut wire = vec![0; 8192];
+        let size = client.seal_sparse(132, 7, [0; 8], 0, &[], &body, &mut wire).unwrap();
+        wire.truncate(size);
+        let mut legacy = pair().1;
+        expect_err(
+            legacy.open(MeshLane::BulkPage, &mut wire.clone()),
+            MuxError::UnsupportedExtension(6),
+        );
+        wire[size - 1] ^= 1;
+        let mut out = vec![0x5a];
+        expect_err(server.open_sparse(&mut wire, &mut out), MuxError::PayloadMacMismatch);
+        assert_eq!(out, [0x5a]);
+        assert!(server.is_closed());
+    }
+
+    #[test]
+    fn volatile_and_unprofitable_streams_use_the_ordinary_layout() {
+        let (mut client, mut server) = pair();
+        for volatile in [false, true] {
+            let mut body = counted(16, 12, 4096);
+            let mut tlv = vec![];
+            if volatile {
+                body[16..].fill(0);
+                tlv.extend([2, 0, 10, 0, 0x80]);
+                tlv.resize(16, 0);
+            }
+            let mut wire = vec![0; 8192];
+            let mask = if volatile { EXT_QID_VOLATILITY } else { 0 };
+            let n = client.seal_sparse(133, 7, [0; 8], mask, &tlv, &body, &mut wire).unwrap();
+            let frame = server.open(MeshLane::BulkPage, &mut wire[..n]).unwrap();
+            assert_eq!(frame.body, body);
+            assert!(frame.extensions.bulk.is_none());
         }
     }
 
