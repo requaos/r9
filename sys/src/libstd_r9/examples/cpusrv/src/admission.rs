@@ -9,6 +9,8 @@ use zeroize::Zeroizing;
 
 mod registry;
 pub use registry::{Login, Registry};
+mod live;
+pub use live::{FileWatch, Live, Watch};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Service {

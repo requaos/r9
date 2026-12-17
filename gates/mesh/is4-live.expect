@@ -1,0 +1,55 @@
+#!/usr/bin/env expect -f
+set timeout 120
+spawn $env(R9_QEMU) -M virt,gic-version=3 -cpu $env(R9_CPU) -smp 2 -m 1024M \
+    -accel $env(R9_ACCEL) -kernel $env(R9_KERNEL) -dtb $env(R9_DTB) \
+    -device loader,file=$env(R9_INITRD),addr=0x48000000 -nic none -nographic
+set guest [exp_pid]
+match_max 262144
+log_file $env(R9_LOG)
+proc finish {code} {
+    global guest
+    catch { exec kill -KILL $guest }
+    catch { wait }
+    exit $code
+}
+proc stage {label pattern} {
+    expect {
+        -re $pattern { puts stderr "is4: ok $label"; return $expect_out(0,string) }
+        timeout { puts stderr "is4: TIMEOUT $label"; finish 1 }
+        eof { puts stderr "is4: EOF $label"; finish 1 }
+    }
+}
+proc update {} {
+    global env
+    set f [open $env(R9_RECEIPT) rb]
+    set bytes [read $f]
+    close $f
+    if {[string length $bytes] != 407} { finish 1 }
+    for {set pos 0} {$pos < 407} {incr pos 32} {
+        stage receipt {is4live: receipt chunk}
+        binary scan [string range $bytes $pos [expr {$pos+31}]] H* hex
+        send -- "$hex\r"
+    }
+}
+expect_before -re {panic|Unhandled interrupt|unhandled IRQ|unresolvable fault} { finish 1 }
+stage ready {\n% }
+send "/arm64/bin/ramfs\r"
+stage ramfs {\n% }
+if {$env(R9_BOOT) == 1} {
+    send "/arm64/bin/is4live live /is4 /tmp/current\r"
+    regexp {pid=([0-9]+)} [stage active {is4live: pid=[0-9]+ restart=false}] -> first
+    stage admitted {is4live: Noise CPU active import detached uid=9007199254740993 gid=4294967297}
+    update
+    stage revoked {is4live: revoked active=1 detached=1 EOF=2 denied=2}
+    stage clean "process $first exited: \"\""
+    stage prompt {\n% }
+    send "/arm64/bin/is4live restart /is4 /tmp/current\r"
+} else {
+    send "/arm64/bin/is4live cold /is4 /tmp/current\r"
+}
+regexp {pid=([0-9]+)} [stage restart {is4live: pid=[0-9]+ restart=true}] -> second
+if {$env(R9_BOOT) == 2} { update } elseif {$first == $second} { finish 1 }
+stage blocked {is4live: restart rejected stale cache and revoked logins}
+stage clean "process $second exited: \"\""
+stage prompt {\n% }
+finish 0

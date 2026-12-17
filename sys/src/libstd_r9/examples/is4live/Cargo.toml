@@ -1,0 +1,21 @@
+[package]
+name = "is4live"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+cpusrv = { path = "../cpusrv" }
+crypto = { path = "../../../../../crypto" }
+r9-identity-store = { path = "../../../lib/r9-identity-store", default-features = false }
+
+[target.'cfg(not(target_os = "r9"))'.dependencies]
+r9-identity-store = { path = "../../../lib/r9-identity-store" }
+r9-rbac = { path = "../../../lib/r9-rbac" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
