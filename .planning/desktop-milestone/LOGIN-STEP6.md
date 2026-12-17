@@ -122,13 +122,18 @@ the parser requires `NODE|USER`.
 
 ## Known gaps
 
-- **Delegated issuers at the gateway.**
-  - enroll and factotum's install verify a sub-authority chain.
-  - factotum's `noise_ik` server still verifies peers against the root key
-    only, so a gateway refuses the proof of possession for a delegate-signed
-    leaf (`SignatureInvalid`).  The test pins this.
-  - The fix is a `verify_chain` in the server with the delegate from a
-    `mesh_ca`-like key.
+- **Delegated issuers at the gateway.** Closed on `fix/noise-ik-subca-chain`.
+  - The installed `mesh_id` keeps `subca= subca_pub=`.  The client presents
+    the delegate in Message 1: flag `AUTH_FLAG_HAS_CHAIN` (0x02), then one
+    more sealed block of 184-byte records (`msg1_len(n)`, 296 + 216 for one
+    delegate).  Raw framing sends it under the hello `r9mesh2\0` with a u16
+    length.
+  - The server, install, unlock and the login supervisor all verify through
+    `MeshCert::verify_presented` and re-check the delegate against the CRL.
+    `done` carries the parent's serial and uid, and `attr` carries
+    `peerissuer=`.
+  - A root-signed client still sends the 296-byte Message 1.  An old server
+    refuses the longer one, but it already refused delegated leaves.
 - **Forced re-enroll.**
   - The old identity is replaced at install, which is before the proof of
     possession.

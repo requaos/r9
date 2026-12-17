@@ -3,7 +3,10 @@
 //! `docs/meshcerts_roaringbitmap_crl_integration.md` §2).
 //!
 //! Message 1 is 296 bytes (`e_c[32]`, sealed `s_c[64]`, sealed
-//! `ClientAuthPayload[200]`); Message 2 is 112 bytes (`e_s[32]`, sealed
+//! `ClientAuthPayload[200]`); an initiator whose certificate a delegated
+//! authority issued sets [`AUTH_FLAG_HAS_CHAIN`] and appends one more
+//! sealed block, `[MeshCert 152][ed25519 32]` per authority (see
+//! [`msg1_len`]).  Message 2 is 112 bytes (`e_s[32]`, sealed
 //! `CapGrant[80]`).  The symmetric state follows the Noise chaining rules:
 //! `ck`/`k` are HKDF-expanded from each DH mix, a PSK mix also hashes a
 //! derived `temp_h`. ChaCha20 block zero supplies the BLAKE3 key for
@@ -14,7 +17,11 @@
 
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::cert::{CertError, MeshCert, MESH_CERT_LEN};
+use crate::cert::{
+    CertError, DELEGATED_AUTH_RECORD_LEN, MAX_CERT_CHAIN_DEPTH, MAX_PRESENTED_AUTHORITIES,
+    MESH_CERT_LEN, MeshCert, PresentedAuthority, decode_delegated_auth_record,
+    encode_delegated_auth_record,
+};
 use crate::mac::Blake3;
 
 /// The Noise protocol name, exactly as the RFC and docs spell it.
@@ -30,6 +37,41 @@ pub const MSG2_LEN: usize = 32 + (CAP_GRANT_LEN + 32);
 
 /// The `ClientAuthPayload.auth_flags` bit that says a certificate follows.
 pub const AUTH_FLAG_HAS_CERT: u8 = 0x01;
+/// The `ClientAuthPayload.auth_flags` bit that says Message 1 carries a
+/// sealed block of delegated authority records after the payload.
+pub const AUTH_FLAG_HAS_CHAIN: u8 = 0x02;
+
+/// Message 1's length with `authorities` presented delegated authorities:
+/// the 296 bytes, then `[record 184]*n` sealed as one more block.
+pub const fn msg1_len(authorities: usize) -> usize {
+    if authorities == 0 {
+        MSG1_LEN
+    } else {
+        MSG1_LEN + authorities * DELEGATED_AUTH_RECORD_LEN + 32
+    }
+}
+
+/// The longest Message 1 a responder reads.
+pub const MSG1_MAX_LEN: usize = msg1_len(MAX_PRESENTED_AUTHORITIES);
+
+/// The delegated authorities a Message 1 presented, nearest issuer first.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct PresentedChain {
+    len: usize,
+    hops: [PresentedAuthority; MAX_PRESENTED_AUTHORITIES],
+}
+
+impl PresentedChain {
+    /// No authorities: a root-signed (or pinned-static) initiator.
+    pub const fn empty() -> PresentedChain {
+        PresentedChain { len: 0, hops: [(MeshCert::empty(), [0u8; 32]); MAX_PRESENTED_AUTHORITIES] }
+    }
+
+    /// The presented authorities.
+    pub fn as_slice(&self) -> &[PresentedAuthority] {
+        &self.hops[..self.len]
+    }
+}
 
 /// X25519 operations behind r9's own byte-array API.
 pub trait Dh25519 {
@@ -356,8 +398,49 @@ impl InitiatorHandshake {
         auth_payload: &ClientAuthPayload,
         out: &mut [u8; MSG1_LEN],
     ) -> Result<(), NoiseError> {
+        self.write_msg1_inner(dh, &auth_payload.to_bytes(), &[], out)
+    }
+
+    /// Write Message 1 presenting the delegated authorities above the
+    /// payload's certificate, nearest issuer first: `out` is
+    /// [`msg1_len`]`(chain.len())` bytes.  An empty chain writes the
+    /// 296-byte form.
+    pub fn write_msg1_chained<D: Dh25519>(
+        &mut self,
+        dh: &D,
+        auth_payload: &ClientAuthPayload,
+        chain: &[PresentedAuthority],
+        out: &mut [u8],
+    ) -> Result<(), NoiseError> {
+        if chain.len() > MAX_PRESENTED_AUTHORITIES {
+            return Err(NoiseError::Certificate(CertError::ChainDepthExceeded {
+                max_depth: MAX_CERT_CHAIN_DEPTH as u8,
+            }));
+        }
+        let mut payload = *auth_payload;
+        if chain.is_empty() {
+            payload.auth_flags &= !AUTH_FLAG_HAS_CHAIN;
+        } else {
+            if !payload.has_cert() {
+                return Err(NoiseError::MalformedAuthPayload);
+            }
+            payload.auth_flags |= AUTH_FLAG_HAS_CHAIN;
+        }
+        self.write_msg1_inner(dh, &payload.to_bytes(), chain, out)
+    }
+
+    fn write_msg1_inner<D: Dh25519>(
+        &mut self,
+        dh: &D,
+        payload: &[u8; CLIENT_AUTH_PAYLOAD_LEN],
+        chain: &[PresentedAuthority],
+        out: &mut [u8],
+    ) -> Result<(), NoiseError> {
         if self.msg1_sent || self.poisoned {
             return Err(NoiseError::InvalidStateTransition);
+        }
+        if chain.len() > MAX_CERT_CHAIN_DEPTH || out.len() != msg1_len(chain.len()) {
+            return Err(NoiseError::BufferSizeMismatch);
         }
         let result = (|| {
             let ephem_pub = dh.pubkey_from_secret(&self.local_ephem_sec);
@@ -376,8 +459,18 @@ impl InitiatorHandshake {
                 .ok_or(NoiseError::LowOrderPoint)?;
             self.sym.mix_key(&ss);
 
-            let plain = Zeroizing::new(auth_payload.to_bytes());
+            let plain = Zeroizing::new(*payload);
             self.sym.encrypt_and_hash(&plain[..], &mut out[96..MSG1_LEN])?;
+            if !chain.is_empty() {
+                let mut records = [0u8; MAX_CERT_CHAIN_DEPTH * DELEGATED_AUTH_RECORD_LEN];
+                let len = chain.len() * DELEGATED_AUTH_RECORD_LEN;
+                for (slot, (cert, sign_pub)) in
+                    records.chunks_exact_mut(DELEGATED_AUTH_RECORD_LEN).zip(chain)
+                {
+                    slot.copy_from_slice(&encode_delegated_auth_record(cert, sign_pub));
+                }
+                self.sym.encrypt_and_hash(&records[..len], &mut out[MSG1_LEN..])?;
+            }
             Ok(())
         })();
         match result {
@@ -470,10 +563,24 @@ impl ResponderHandshake {
         dh: &D,
         msg1: &[u8; MSG1_LEN],
     ) -> Result<([u8; 32], ClientAuthPayload), NoiseError> {
+        self.read_msg1_chained(dh, msg1).map(|(peer, auth, _)| (peer, auth))
+    }
+
+    /// Read a Message 1 of any [`msg1_len`]: the initiator's static key,
+    /// its auth payload and the delegated authorities it presented.  The
+    /// chain block is sealed and in the transcript, so Message 2 binds it.
+    pub fn read_msg1_chained<D: Dh25519>(
+        &mut self,
+        dh: &D,
+        msg1: &[u8],
+    ) -> Result<([u8; 32], ClientAuthPayload, PresentedChain), NoiseError> {
         if self.msg1_read_attempted || self.peer_static_pub.is_some() {
             return Err(NoiseError::InvalidStateTransition);
         }
         self.msg1_read_attempted = true;
+        if msg1.len() < MSG1_LEN {
+            return Err(NoiseError::BufferSizeMismatch);
+        }
         let re: [u8; 32] = msg1[0..32].try_into().expect("the initiator ephemeral is 32 bytes");
         self.sym.mix_hash(&re);
 
@@ -496,9 +603,39 @@ impl ResponderHandshake {
         {
             return Err(NoiseError::Certificate(CertError::PublicKeyMismatch));
         }
+
+        let rest = &msg1[MSG1_LEN..];
+        let mut chain = PresentedChain::empty();
+        if auth_payload.auth_flags & AUTH_FLAG_HAS_CHAIN == 0 {
+            if !rest.is_empty() {
+                return Err(NoiseError::BufferSizeMismatch);
+            }
+        } else {
+            if !auth_payload.has_cert() {
+                return Err(NoiseError::MalformedAuthPayload);
+            }
+            let body = rest.len().checked_sub(32).ok_or(NoiseError::BufferSizeMismatch)?;
+            if body == 0 || body % DELEGATED_AUTH_RECORD_LEN != 0 {
+                return Err(NoiseError::BufferSizeMismatch);
+            }
+            let n = body / DELEGATED_AUTH_RECORD_LEN;
+            if n > MAX_PRESENTED_AUTHORITIES {
+                return Err(NoiseError::Certificate(CertError::ChainDepthExceeded {
+                    max_depth: MAX_CERT_CHAIN_DEPTH as u8,
+                }));
+            }
+            let mut records = [0u8; MAX_PRESENTED_AUTHORITIES * DELEGATED_AUTH_RECORD_LEN];
+            self.sym.decrypt_and_hash(rest, &mut records[..body])?;
+            for (slot, record) in
+                chain.hops.iter_mut().zip(records[..body].chunks_exact(DELEGATED_AUTH_RECORD_LEN))
+            {
+                *slot = decode_delegated_auth_record(record).map_err(NoiseError::Certificate)?;
+            }
+            chain.len = n;
+        }
         self.peer_ephem_pub = Some(re);
         self.peer_static_pub = Some(initiator_static_pub);
-        Ok((initiator_static_pub, auth_payload))
+        Ok((initiator_static_pub, auth_payload, chain))
     }
 
     /// Write the 112-byte Message 2 and finish.
@@ -617,6 +754,94 @@ mod tests {
             init.write_msg1(&X25519, &auth, &mut msg1),
             Err(NoiseError::InvalidStateTransition),
             "second write_msg1 after partial mutation must be refused"
+        );
+    }
+
+    fn chain_pair()
+    -> (InitiatorHandshake, ResponderHandshake, ClientAuthPayload, PresentedAuthority) {
+        let server_sec = [0x44; 32];
+        let client_sec = [0x45; 32];
+        let init = InitiatorHandshake::new(
+            &X25519,
+            b"r9-test",
+            client_sec,
+            [0x46; 32],
+            X25519.pubkey_from_secret(&server_sec),
+            [0x47; 32],
+        );
+        let resp = ResponderHandshake::new(&X25519, b"r9-test", server_sec, [0x48; 32], [0x47; 32]);
+        let mut cert = MeshCert::empty();
+        cert.version = 1;
+        cert.static_x25519_pub = X25519.pubkey_from_secret(&client_sec);
+        let auth = ClientAuthPayload {
+            auth_flags: AUTH_FLAG_HAS_CERT,
+            reserved: [0; 3],
+            client_epoch_le: [0; 2],
+            mount_flags_le: [0; 2],
+            nonce_salt: [0; 8],
+            cert,
+        };
+        let mut sub = MeshCert::empty();
+        sub.version = 1;
+        sub.serial_id_le = 501u32.to_le_bytes();
+        (init, resp, auth, (sub, [0x49; 32]))
+    }
+
+    #[test]
+    fn a_chained_msg1_carries_the_authorities_and_binds_msg2() {
+        let (mut init, mut resp, auth, sub) = chain_pair();
+        let mut msg1 = [0u8; msg1_len(1)];
+        init.write_msg1_chained(&X25519, &auth, &[sub], &mut msg1).expect("chained Msg1");
+        assert_eq!(msg1.len(), MSG1_LEN + DELEGATED_AUTH_RECORD_LEN + 32);
+        let (_, got, chain) = resp.read_msg1_chained(&X25519, &msg1).expect("read");
+        assert_ne!(got.auth_flags & AUTH_FLAG_HAS_CHAIN, 0);
+        assert_eq!(chain.as_slice(), &[sub]);
+        let grant = CapGrant::from_bytes(&[0u8; CAP_GRANT_LEN]);
+        let mut msg2 = [0u8; MSG2_LEN];
+        let server = resp.write_msg2(&X25519, &grant, &mut msg2).expect("Msg2");
+        let client = init.read_msg2(&X25519, &msg2).expect("finish");
+        assert_eq!(*server.session_secret, *client.session_secret);
+    }
+
+    #[test]
+    fn a_chained_msg1_must_match_its_flag_and_length() {
+        let (mut init, mut resp, auth, sub) = chain_pair();
+        let mut msg1 = [0u8; msg1_len(1)];
+        init.write_msg1_chained(&X25519, &auth, &[sub], &mut msg1).expect("chained Msg1");
+        assert_eq!(
+            resp.read_msg1_chained(&X25519, &msg1[..MSG1_LEN]),
+            Err(NoiseError::BufferSizeMismatch),
+            "the flag promises a chain the message lacks"
+        );
+
+        let (mut init, mut resp, auth, _) = chain_pair();
+        let mut msg1 = [0u8; MSG1_LEN];
+        init.write_msg1(&X25519, &auth, &mut msg1).expect("Msg1");
+        let mut longer = msg1.to_vec();
+        longer.extend_from_slice(&[0u8; DELEGATED_AUTH_RECORD_LEN + 32]);
+        assert_eq!(resp.read_msg1_chained(&X25519, &longer), Err(NoiseError::BufferSizeMismatch));
+
+        let (mut init, mut resp, auth, _) = chain_pair();
+        init.write_msg1_chained(&X25519, &auth, &[], &mut msg1).expect("empty chain");
+        let (_, got, chain) = resp.read_msg1_chained(&X25519, &msg1).expect("296-byte form");
+        assert_eq!((got.auth_flags & AUTH_FLAG_HAS_CHAIN, chain.as_slice().len()), (0, 0));
+    }
+
+    #[test]
+    fn an_over_long_chain_is_refused_on_both_ends() {
+        let (mut init, mut resp, auth, sub) = chain_pair();
+        let mut out = [0u8; msg1_len(3)];
+        assert_eq!(
+            init.write_msg1_chained(&X25519, &auth, &[sub, sub, sub], &mut out),
+            Err(NoiseError::Certificate(CertError::ChainDepthExceeded { max_depth: 3 }))
+        );
+        let mut payload = auth;
+        payload.auth_flags |= AUTH_FLAG_HAS_CHAIN;
+        init.write_msg1_inner(&X25519, &payload.to_bytes(), &[sub, sub, sub], &mut out)
+            .expect("the raw writer forges three");
+        assert_eq!(
+            resp.read_msg1_chained(&X25519, &out),
+            Err(NoiseError::Certificate(CertError::ChainDepthExceeded { max_depth: 3 }))
         );
     }
 

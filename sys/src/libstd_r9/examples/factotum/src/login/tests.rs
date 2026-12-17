@@ -732,3 +732,38 @@ fn the_console_session_names_its_factotum_for_newns() {
         ]
     );
 }
+
+#[test]
+fn the_supervisor_ends_a_session_whose_delegated_issuer_is_revoked() {
+    use crypto::cert::authority_binding_id;
+    let sub_seed = [0x55; 32];
+    let sub_sign = DalekEd25519.pubkey_from_seed(&sub_seed);
+    let sub_x = X25519.pubkey_from_secret(&[0x56; 32]);
+    let mut sub = MeshCert::empty();
+    sub.version = MESH_CERT_VERSION;
+    sub.cert_flags = CertFlags::AUTHORITY;
+    sub.valid_from_epoch_le = 1u16.to_le_bytes();
+    sub.expires_epoch_le = 100u16.to_le_bytes();
+    sub.issuer_key_id_le = 1u16.to_le_bytes();
+    sub.serial_id_le = 502u32.to_le_bytes();
+    sub.principal_uid_le = 1006u32.to_le_bytes();
+    sub.groups_mask_le = u64::MAX.to_le_bytes();
+    sub.domain_hash = hash_auth_domain(DOM);
+    sub.node_id = authority_binding_id(&sub_x, &sub_sign);
+    sub.static_x25519_pub = sub_x;
+    sub.sign_in_place(&DalekEd25519, &CA);
+    let listing = format!(
+        "{}key proto=mesh_id dom={DOM} user=alice cert={} subca={} subca_pub={}\n",
+        login_keys(),
+        cert(ALICE, 9, 1001, USER),
+        hex(&sub.to_bytes()),
+        hex(&sub_sign)
+    );
+    let mut sup = Supervisor::new(watched_from_ctl(&listing, "alice").unwrap());
+    assert_eq!(sup.principal().issuers, vec![sub]);
+    assert_eq!(sup.check(Some(&crl(&[])), NOW - 60, NOW), Verdict::Ok);
+    assert_eq!(
+        sup.check(Some(&crl_at(3, EPOCH, &[502])), NOW - 60, NOW),
+        Verdict::End(CertError::RevokedSerial(502))
+    );
+}

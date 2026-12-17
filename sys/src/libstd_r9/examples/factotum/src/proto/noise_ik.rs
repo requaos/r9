@@ -11,12 +11,17 @@
 //! u8>`, little-endian, after the same 80 bytes: the flags say whether the
 //! caller's certificate carries a user principal (`USER`) or is a node's.
 //! The `attr` rpc then names the same grant: `peeruid= peerserial=
-//! peermask=0x.. peerflags= peerepoch=` (and `peeruser=`/`peergroups=` for
-//! a user certificate).
+//! peermask=0x.. peerflags= peerepoch=` (with `peerissuer=` for a delegated
+//! certificate, and `peeruser=`/`peergroups=` for a user certificate).
 //!
 //! Keys are held in the ordinary key ring under the mesh types: `mesh_ca`
 //! (`pub`, `epoch`), `mesh_id` (`!priv`, optional `cert`), `mesh_peer`
 //! (`rs`, optional `!psk`) and `mesh_crl` (`path` or inline `serials`/`uids`).
+//! A `mesh_id` a delegated authority certified also keeps that authority as
+//! `subca=<cert hex> subca_pub=<ed25519 hex>`: the client presents it in
+//! Message 1's chain block and the server verifies the chain up to the
+//! `mesh_ca` (whose `kid=` it then needs), its parent's serial and uid
+//! riding in `done`.
 //! Because the ring's `ctl` formatter masks every `!` field, `/ctl` never
 //! echoes the private seed or the PSK.
 //!
@@ -29,14 +34,15 @@
 //! user certificate, and a user missing from the directory.
 
 use crypto::cert::{
-    CertFlags, DalekEd25519, MeshCert, RoaringCrl, hash_auth_domain,
+    CertFlags, CrlChecker, DalekEd25519, MeshCert, PresentedAuthority, RoaringCrl,
+    VerifiedChainOutcome, hash_auth_domain,
 };
 use crypto::userdir::{
     ANON_UID, NODE_UID, UserDirectory, interactive_name, principal_name, verify_signed,
 };
 use crypto::noise_ik::{
     AUTH_FLAG_HAS_CERT, CapGrant, ClientAuthPayload, HandshakeOutcome, InitiatorHandshake,
-    MSG1_LEN, MSG2_LEN, ResponderHandshake, X25519,
+    MSG1_LEN, MSG1_MAX_LEN, MSG2_LEN, ResponderHandshake, X25519, msg1_len,
 };
 
 use r9_cmdlib::quote;
@@ -146,6 +152,55 @@ pub(crate) fn hex32(s: Option<&str>) -> Option<[u8; 32]> {
     unhex(s?)?.try_into().ok()
 }
 
+/// The delegated authority a `mesh_id` keeps (`subca=`, `subca_pub=`).
+pub(crate) fn key_chain(attr: &AttrList) -> Result<Vec<PresentedAuthority>, String> {
+    match (attr.find_val("subca"), attr.find_val("subca_pub")) {
+        (None, None) => Ok(Vec::new()),
+        (Some(c), Some(p)) => {
+            let cert = unhex(c)
+                .filter(|b| b.len() == crypto::cert::MESH_CERT_LEN)
+                .and_then(|b| MeshCert::from_bytes(&b).ok())
+                .ok_or("subca is not a certificate")?;
+            let sign_pub = hex32(Some(p)).ok_or("subca_pub is not 32 hex bytes")?;
+            Ok(vec![(cert, sign_pub)])
+        }
+        _ => Err("subca and subca_pub go together".to_string()),
+    }
+}
+
+/// The one certificate check factotum makes (the peer's in `noise_ik`,
+/// its own at install and unlock): the leaf and every presented authority
+/// up to the domain's `mesh_ca`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_cert<R: CrlChecker>(
+    cert: &MeshCert,
+    chain: &[PresentedAuthority],
+    crl: &R,
+    dom: &str,
+    ca_kid: Option<u16>,
+    ca_pub: &[u8; 32],
+    role: u8,
+    epoch: u16,
+    x25519_pub: Option<&[u8; 32]>,
+) -> Result<VerifiedChainOutcome, String> {
+    cert.verify_presented(
+        &DalekEd25519,
+        crl,
+        ca_kid,
+        ca_pub,
+        chain,
+        &hash_auth_domain(dom),
+        role,
+        epoch,
+        x25519_pub,
+    )
+    .map_err(|e| format!("{e:?}"))
+}
+
+pub(crate) fn kid_attr(key: &Key) -> Option<u16> {
+    key.attr.find_val("kid").and_then(|v| v.parse::<u16>().ok())
+}
+
 fn u16_attr(key: &Key, name: &str) -> u16 {
     key.attr.find_val(name).and_then(|v| v.parse::<u16>().ok()).unwrap_or(0)
 }
@@ -208,8 +263,14 @@ fn dial_check<E: Env>(
     let Ok(cert) = MeshCert::from_bytes(&cert) else {
         return Ok(());
     };
-    crypto::crl::recheck(&cert, &view.crl, view.epoch(u16_attr(&ca, "epoch")))
-        .map_err(|e| format!("own certificate refused: {e:?}"))
+    let epoch = view.epoch(u16_attr(&ca, "epoch"));
+    crypto::crl::recheck(&cert, &view.crl, epoch)
+        .map_err(|e| format!("own certificate refused: {e:?}"))?;
+    for (issuer, _) in key_chain(&own.attr)? {
+        crypto::crl::recheck(&issuer, &view.crl, epoch)
+            .map_err(|e| format!("own issuer refused: {e:?}"))?;
+    }
+    Ok(())
 }
 
 /// Start a `noise_ik` client or server.
@@ -281,6 +342,15 @@ pub fn init<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>) -> RpcOutcome {
             },
             None => MeshCert::empty(),
         };
+        let chain = match key_chain(&id.attr) {
+            Ok(chain) => chain,
+            Err(e) => {
+                zeroize_bytes(&mut local_static);
+                zeroize_bytes(&mut ephemeral);
+                zeroize_bytes(&mut psk);
+                return fss.fail(ctx, &format!("noise_ik: mesh_id {e}"));
+            }
+        };
         let payload = ClientAuthPayload {
             auth_flags: if cert.is_empty() { 0 } else { AUTH_FLAG_HAS_CERT },
             reserved: [0; 3],
@@ -294,8 +364,8 @@ pub fn init<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>) -> RpcOutcome {
         zeroize_bytes(&mut local_static);
         zeroize_bytes(&mut ephemeral);
         zeroize_bytes(&mut psk);
-        let mut msg1 = [0u8; MSG1_LEN];
-        if initiator.write_msg1(&X25519, &payload, &mut msg1).is_err() {
+        let mut msg1 = vec![0u8; msg1_len(chain.len())];
+        if initiator.write_msg1_chained(&X25519, &payload, &chain, &mut msg1).is_err() {
             return fss.fail(ctx, "noise_ik: Message 1 could not be written");
         }
         fss.ps = Some(ProtoState::NoiseIk(NoiseState {
@@ -303,7 +373,7 @@ pub fn init<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>) -> RpcOutcome {
             step: 0,
             need_user: false,
             console,
-            msg1: msg1.to_vec(),
+            msg1,
             msg2: Vec::new(),
             done: Vec::new(),
             initiator: Some(initiator),
@@ -406,17 +476,14 @@ pub fn write<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, data: &[u8]) -
         return RpcOutcome::Ok;
     }
 
-    if state.step != 0 || data.len() != MSG1_LEN {
+    if state.step != 0 || !(MSG1_LEN..=MSG1_MAX_LEN).contains(&data.len()) {
         return fss.phase_error("write");
     }
     let Some(mut responder) = state.responder.take() else {
         return fss.fail(ctx, "noise_ik: no responder state");
     };
-    let Ok(msg1): Result<[u8; MSG1_LEN], _> = data.try_into() else {
-        return fss.phase_error("write");
-    };
-    let (peer_static, auth) = match responder.read_msg1(&X25519, &msg1) {
-        Ok(pair) => pair,
+    let (peer_static, auth, chain) = match responder.read_msg1_chained(&X25519, data) {
+        Ok(read) => read,
         Err(e) => return fss.fail(ctx, &format!("noise_ik: Message 1 refused: {e:?}")),
     };
     let Some(dom) = fss.attr.find_val("dom").map(str::to_string) else {
@@ -446,19 +513,22 @@ pub fn write<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, data: &[u8]) -
         return fss.fail(ctx, &format!("noise_ik: {e}; mesh serving refused"));
     }
     let epoch = view.epoch(u16_attr(&ca, "epoch"));
-    if let Err(e) = auth.cert.verify(
-        &DalekEd25519,
+    let verified = match verify_cert(
+        &auth.cert,
+        chain.as_slice(),
         &view.crl,
-        &hash_auth_domain(&dom),
+        &dom,
+        kid_attr(&ca),
         &ca_pub,
         CertFlags::NODE,
         epoch,
         Some(&peer_static),
     ) {
-        return fss.fail(ctx, &format!("noise_ik: peer certificate refused: {e:?}"));
-    }
-    let principal = auth.cert.principal_uid();
-    let serial = auth.cert.serial_id();
+        Ok(verified) => verified,
+        Err(e) => return fss.fail(ctx, &format!("noise_ik: peer certificate refused: {e}")),
+    };
+    let principal = verified.principal_uid;
+    let serial = verified.leaf_serial;
     let groups = auth.cert.groups_mask();
     let cert_flags = auth.cert.cert_flags;
     let user = is_user_cert(&auth.cert);
@@ -469,8 +539,7 @@ pub fn write<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, data: &[u8]) -
         );
     }
     let login = if user {
-        let kid = ca.attr.find_val("kid").and_then(|v| v.parse::<u16>().ok());
-        let dir = match load_users(ctx, &dom, kid, &ca_pub) {
+        let dir = match load_users(ctx, &dom, kid_attr(&ca), &ca_pub) {
             Ok(dir) => dir,
             Err(e) => return fss.fail(ctx, &format!("noise_ik: {e}")),
         };
@@ -508,7 +577,8 @@ pub fn write<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, data: &[u8]) -
     };
     state.msg2 = msg2.to_vec();
     state.done = done_bytes(&outcome);
-    for word in [principal, serial, 0, 0] {
+    let parent = [verified.delegated_parent_serial, verified.delegated_parent_uid];
+    for word in [principal, serial, parent[0], parent[1]] {
         state.done.extend_from_slice(&word.to_le_bytes());
     }
     state.done.extend_from_slice(&groups.to_le_bytes());
@@ -522,6 +592,9 @@ pub fn write<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>, data: &[u8]) -
     fss.attr.push(AttrKind::Nameval, "peermask", format!("0x{groups:x}"));
     fss.attr.push(AttrKind::Nameval, "peerflags", cert_flags.to_string());
     fss.attr.push(AttrKind::Nameval, "peerepoch", epoch.to_string());
+    if parent[0] != 0 {
+        fss.attr.push(AttrKind::Nameval, "peerissuer", parent[0].to_string());
+    }
     if let Some((name, group_names)) = login {
         fss.ai = Some(AuthInfo {
             cuid: name.clone().into_bytes(),

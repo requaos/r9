@@ -39,6 +39,12 @@ pub const AUTHKEY_BIND_DOMAIN: &[u8] = b"r9 mesh auth key";
 pub const DELEGATED_AUTH_RECORD_LEN: usize = MESH_CERT_LEN + 32;
 /// The hard upper bound on certificate chain hops.
 pub const MAX_CERT_CHAIN_DEPTH: usize = 3;
+/// The most delegated authorities a peer may present above its leaf.
+pub const MAX_PRESENTED_AUTHORITIES: usize = MAX_CERT_CHAIN_DEPTH - 1;
+
+/// A delegated authority as a peer presents it: its AUTHORITY certificate
+/// and the Ed25519 signing key that certificate's NodeId binds.
+pub type PresentedAuthority = (MeshCert, [u8; 32]);
 
 /// Certificate role flags.
 pub struct CertFlags;
@@ -136,6 +142,8 @@ pub enum CertError {
     ChainDepthExceeded { max_depth: u8 },
     /// The chain revisits an issuer key id.
     ChainCycleDetected(u16),
+    /// A presented authority is not on the leaf's path to the root.
+    UnusedIntermediate,
     /// The certificate serial is revoked.
     RevokedSerial(u32),
     /// The principal UID is revoked.
@@ -230,6 +238,26 @@ impl AuthorityDirectory for InlineAuthorityDir {
             return Some(IssuerTrustAnchor::DelegatedAuthority { cert, ed25519_pub: sign_pub });
         }
         None
+    }
+}
+
+/// The pinned root plus the authorities a peer presented, each answering
+/// for the key id the certificate below it names.
+struct PresentedDir<'a> {
+    root_kid: Option<u16>,
+    root_ed25519_pub: [u8; 32],
+    kids: [u16; MAX_PRESENTED_AUTHORITIES],
+    hops: &'a [PresentedAuthority],
+}
+
+impl AuthorityDirectory for PresentedDir<'_> {
+    fn resolve_issuer(&self, issuer_key_id: u16) -> Option<IssuerTrustAnchor> {
+        if self.hops.is_empty() || self.root_kid == Some(issuer_key_id) {
+            return Some(IssuerTrustAnchor::RootAuthority { ed25519_pub: self.root_ed25519_pub });
+        }
+        let at = self.kids[..self.hops.len()].iter().position(|&k| k == issuer_key_id)?;
+        let (cert, ed25519_pub) = self.hops[at];
+        Some(IssuerTrustAnchor::DelegatedAuthority { cert, ed25519_pub })
     }
 }
 
@@ -577,6 +605,57 @@ impl MeshCert {
             expected_x25519_pub,
         )
         .map(|_| ())
+    }
+
+    /// Verify a leaf with the delegated authorities its holder presented,
+    /// nearest issuer first, up to the pinned root.
+    ///
+    /// Every presented authority must be on the path and passes
+    /// [`MeshCert::verify_chain`]'s checks (signature, AUTHORITY role and
+    /// key binding, domain, epochs, CRL serial and principal, group
+    /// attenuation, the sub-delegation lock).  With nothing presented, any
+    /// issuer key id names the root, as [`MeshCert::verify`] does; a chain
+    /// needs the root's key id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_presented<V: Ed25519Verifier, R: CrlChecker>(
+        &self,
+        ed25519: &V,
+        crl: &R,
+        root_kid: Option<u16>,
+        root_ed25519_pub: &[u8; 32],
+        presented: &[PresentedAuthority],
+        expected_domain_hash: &[u8; 16],
+        required_leaf_role_mask: u8,
+        current_epoch: u16,
+        expected_leaf_x25519_pub: Option<&[u8; 32]>,
+    ) -> Result<VerifiedChainOutcome, CertError> {
+        if presented.len() > MAX_PRESENTED_AUTHORITIES {
+            return Err(CertError::ChainDepthExceeded { max_depth: MAX_CERT_CHAIN_DEPTH as u8 });
+        }
+        if !presented.is_empty() && root_kid.is_none() {
+            return Err(CertError::UnknownIssuerKey(self.issuer_key_id()));
+        }
+        let mut kids = [0u16; MAX_PRESENTED_AUTHORITIES];
+        let mut issuer = self.issuer_key_id();
+        for (slot, (cert, _)) in kids.iter_mut().zip(presented) {
+            *slot = issuer;
+            issuer = cert.issuer_key_id();
+        }
+        let dir =
+            PresentedDir { root_kid, root_ed25519_pub: *root_ed25519_pub, kids, hops: presented };
+        let outcome = self.verify_chain(
+            ed25519,
+            crl,
+            &dir,
+            expected_domain_hash,
+            required_leaf_role_mask,
+            current_epoch,
+            expected_leaf_x25519_pub,
+        )?;
+        if usize::from(outcome.chain_depth) != presented.len() + 1 {
+            return Err(CertError::UnusedIntermediate);
+        }
+        Ok(outcome)
     }
 }
 

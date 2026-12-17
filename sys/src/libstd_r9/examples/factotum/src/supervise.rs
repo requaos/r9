@@ -37,6 +37,8 @@ pub struct Principal {
     pub dom: String,
     /// The user certificate the login unlocked.
     pub cert: MeshCert,
+    /// The delegated authorities above it (`subca=`), each re-checked too.
+    pub issuers: Vec<MeshCert>,
 }
 
 /// What a supervisor needs from a factotum `ctl` listing.
@@ -88,6 +90,7 @@ pub fn watched_from_ctl(listing: &str, user: &str) -> Result<Watched, String> {
         .and_then(unhex)
         .and_then(|b| MeshCert::from_bytes(&b).ok())
         .ok_or("mesh_id without a valid cert")?;
+    let issuers = crate::proto::noise_ik::key_chain(&id)?.into_iter().map(|(c, _)| c).collect();
     let (authority, ca_epoch) = authority_from_ctl(listing, &dom)
         .ok_or_else(|| format!("no mesh_ca for dom {}", quote(&dom)))?;
     let crl = keys(listing)
@@ -101,7 +104,7 @@ pub fn watched_from_ctl(listing: &str, user: &str) -> Result<Watched, String> {
         None => (None, CrlFloor::default()),
     };
     Ok(Watched {
-        principal: Principal { user: user.to_string(), dom, cert },
+        principal: Principal { user: user.to_string(), dom, cert, issuers },
         authority,
         ca_epoch,
         crl_path,
@@ -172,8 +175,11 @@ impl Supervisor {
                 }
             }
         }
-        if let Err(e) = recheck(&self.watched.principal.cert, &self.crl, self.epoch()) {
-            return Verdict::End(e);
+        let p = &self.watched.principal;
+        for cert in core::iter::once(&p.cert).chain(&p.issuers) {
+            if let Err(e) = recheck(cert, &self.crl, self.epoch()) {
+                return Verdict::End(e);
+            }
         }
         let fresh = freshness(self.stamp.as_ref(), self.watched.floor.epoch, now);
         match (refused, fresh) {

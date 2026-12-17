@@ -20,7 +20,7 @@ use crypto::kdf::{hkdf_expand, hkdf_extract};
 use crypto::mac::{blake3_keyed, verify_keyed};
 use crypto::page::chacha20_xor;
 
-use crypto::cert::{CertFlags, DalekEd25519, MeshCert, hash_auth_domain};
+use crypto::cert::{CertFlags, MeshCert};
 use crypto::noise_ik::{Dh25519, X25519};
 use r9_cmdlib::quote;
 
@@ -28,7 +28,9 @@ use crate::attr::AttrList;
 use crate::env::Env;
 use crate::keyring::{zeroize_bytes, zeroize_string};
 use crate::proto::ProtoKind;
-use crate::proto::noise_ik::{find_key, hex32, is_user_cert, load_users, unhex};
+use crate::proto::noise_ik::{
+    find_key, hex32, is_user_cert, key_chain, load_users, unhex, verify_cert,
+};
 use crate::rpc::{CoreCtx, ctl_write};
 use crypto::userdir::interactive_name;
 
@@ -276,16 +278,10 @@ fn check_mesh_id<E: Env>(
         Err(_) if tolerate_stale_crl => (Default::default(), true),
         Err(e) => return Err(e),
     };
-    cert.verify(
-        &DalekEd25519,
-        &view.crl,
-        &hash_auth_domain(dom),
-        &ca_pub,
-        CertFlags::NODE,
-        view.epoch(epoch),
-        Some(&public),
-    )
-    .map_err(|e| format!("vault: mesh_id cert refused: {e:?}"))?;
+    let chain = key_chain(key).map_err(|e| format!("vault: mesh_id {e}"))?;
+    let epoch = view.epoch(epoch);
+    verify_cert(&cert, &chain, &view.crl, dom, kid, &ca_pub, CertFlags::NODE, epoch, Some(&public))
+        .map_err(|e| format!("vault: mesh_id cert refused: {e}"))?;
     Ok(CheckedId { cert, dom: dom.to_string(), ca_pub, kid, crl_stale })
 }
 
