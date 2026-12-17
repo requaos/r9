@@ -39,6 +39,21 @@ pub trait FpBackend: Sync {
     fn default_state(&self) -> Vec<u8>;
     /// The first user-visible difference, if any.
     fn diff(&self, want: &[u8], got: &[u8]) -> Option<FpDiff>;
+    /// `state` without the registers a Rust call may clobber (the ABI's caller-saved vectors).
+    fn call_saved(&self, state: &[u8]) -> Vec<u8> {
+        caller_saved_zeroed(state)
+    }
+    /// `state` loaded, `n` of `leg`'s syscalls and the save in one asm window; `None` uses std.
+    fn syscall_window(&self, _state: &[u8], _leg: SysLeg, _n: usize) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+/// The syscall a register window issues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SysLeg {
+    Syscall,
+    Errstr,
 }
 
 const NLEG: usize = 5;
@@ -204,13 +219,13 @@ fn caller_saved_zeroed(state: &[u8]) -> Vec<u8> {
 fn forkleg(out: &mut dyn Write, fp: &dyn FpBackend) -> Result<bool, String> {
     let want = fp.pattern(7, 0);
     fp.restore(&want);
-    let expected = caller_saved_zeroed(&want);
-    let child_expected = caller_saved_zeroed(&want);
+    let expected = fp.call_saved(&want);
+    let child_expected = fp.call_saved(&want);
     let child = thread::scope(|scope| {
         scope
             .spawn(move || {
                 // The child image is the parent's registers as at the fork.
-                fp.diff(&child_expected, &caller_saved_zeroed(&fp.save()))
+                fp.diff(&child_expected, &fp.call_saved(&fp.save()))
             })
             .join()
             .unwrap_or_else(|_| {
@@ -226,7 +241,7 @@ fn forkleg(out: &mut dyn Write, fp: &dyn FpBackend) -> Result<bool, String> {
         report(out, "fork-child", 7, 0, &diff)?;
         return Ok(false);
     }
-    check("fork-parent", 7, 0, &expected, &caller_saved_zeroed(&fp.save()), out, fp)
+    check("fork-parent", 7, 0, &expected, &fp.call_saved(&fp.save()), out, fp)
 }
 
 fn execleg() -> Result<bool, String> {
@@ -280,8 +295,16 @@ fn work(seed: i32, spinonly: bool, opts: &Opts, fp: &dyn FpBackend) -> (bool, Ve
     for r in 0..rounds {
         let leg = if spinonly { 3 } else { r % NLEG };
         let want = fp.pattern(seed, r as i32);
-        fp.restore(&want);
+        let window = match leg {
+            0 => fp.syscall_window(&want, SysLeg::Syscall, 50),
+            4 => fp.syscall_window(&want, SysLeg::Errstr, 20),
+            _ => None,
+        };
+        if window.is_none() {
+            fp.restore(&want);
+        }
         match leg {
+            _ if window.is_some() => {}
             0 => {
                 for _ in 0..50 {
                     std::hint::black_box(std::process::id());
@@ -312,7 +335,7 @@ fn work(seed: i32, spinonly: bool, opts: &Opts, fp: &dyn FpBackend) -> (bool, Ve
             }
             _ => unreachable!(),
         }
-        let got = fp.save();
+        let got = window.unwrap_or_else(|| fp.save());
         if let Some(diff) = fp.diff(&want, &got) {
             if badleg[leg] == 0 {
                 lines.push(format!(
@@ -385,33 +408,35 @@ fn noteleg(out: &mut dyn Write, fp: &dyn FpBackend) -> Result<bool, String> {
     }
 
     // The alarm's shape: a second process posts while this one sleeps.
+    // The spawn and join run outside the register window: SysV lets them clobber XMM.
     let want = fp.pattern(23, 0);
-    fp.restore(&want);
     let poster = thread::spawn(|| {
         thread::sleep(Duration::from_millis(50));
         if let Ok(mut file) = note_file() {
             let _ = file.write_all(b"alarm");
         }
     });
+    fp.restore(&want);
     for _ in 0..20 {
         if note::take() {
             break;
         }
         thread::sleep(Duration::from_millis(1000));
     }
+    let got = fp.save();
     let _ = poster.join();
-    if !check("note-sleep", 23, 0, &want, &fp.save(), out, fp)? {
+    if !check("note-sleep", 23, 0, &want, &got, out, fp)? {
         ok = false;
     }
 
     let want = fp.pattern(25, 0);
-    fp.restore(&want);
     let poster = thread::spawn(|| {
         thread::sleep(Duration::from_millis(20));
         if let Ok(mut file) = note_file() {
             let _ = file.write_all(b"alarm");
         }
     });
+    fp.restore(&want);
     let mut acc = 0i64;
     for n in 0..200_000_000i64 {
         if note::take() {
@@ -419,9 +444,10 @@ fn noteleg(out: &mut dyn Write, fp: &dyn FpBackend) -> Result<bool, String> {
         }
         acc = acc.wrapping_add(n ^ (acc >> 3));
     }
+    let got = fp.save();
     SINK.store(acc, Ordering::Relaxed);
     let _ = poster.join();
-    if !check("note-spin", 25, 0, &want, &fp.save(), out, fp)? {
+    if !check("note-spin", 25, 0, &want, &got, out, fp)? {
         ok = false;
     }
     Ok(ok)
@@ -461,5 +487,55 @@ mod tests {
         got[3] ^= 1;
         assert!(!check("switch", 1, 2, &want, &got, &mut out, &fp).unwrap());
         assert!(String::from_utf8(out).unwrap().contains("fpprobe: BAD switch seed=1 round=2"));
+    }
+
+    /// A backend whose live registers a std call clobbers, as SysV's XMM0 is.
+    #[derive(Default)]
+    struct Windowed {
+        model: ModelFp,
+        windows: std::sync::Mutex<Vec<(SysLeg, usize)>>,
+    }
+
+    impl FpBackend for Windowed {
+        fn save(&self) -> Vec<u8> {
+            let mut state = self.model.save();
+            state[0] ^= 0xff;
+            state
+        }
+        fn restore(&self, state: &[u8]) {
+            self.model.restore(state)
+        }
+        fn pattern(&self, seed: i32, round: i32) -> Vec<u8> {
+            self.model.pattern(seed, round)
+        }
+        fn default_state(&self) -> Vec<u8> {
+            self.model.default_state()
+        }
+        fn diff(&self, want: &[u8], got: &[u8]) -> Option<FpDiff> {
+            self.model.diff(want, got)
+        }
+        fn syscall_window(&self, state: &[u8], leg: SysLeg, n: usize) -> Option<Vec<u8>> {
+            self.windows.lock().unwrap().push((leg, n));
+            Some(state.to_vec())
+        }
+    }
+
+    #[test]
+    fn the_syscall_legs_run_in_the_backends_window() {
+        let fp = Windowed::default();
+        let opts = parse(&["-n".into(), "5".into(), "-s".into(), "1".into()]).unwrap();
+        let (ok, lines) = work(1, false, &opts, &fp);
+        assert_eq!(*fp.windows.lock().unwrap(), [(SysLeg::Syscall, 50), (SysLeg::Errstr, 20)]);
+        assert!(!ok, "the std-path legs see the clobber");
+        assert!(lines.iter().all(|l| !l.contains("BAD syscall") && !l.contains("BAD errstr")));
+        assert!(lines.iter().any(|l| l.contains("BAD yield")));
+    }
+
+    #[test]
+    fn the_default_call_mask_is_aapcs64s_caller_saved_half() {
+        let fp = ModelFp::default();
+        let masked = fp.call_saved(&[0xffu8; 136]);
+        assert!(masked[..128].iter().all(|&b| b == 0));
+        assert!(masked[128..].iter().all(|&b| b == 0xff));
     }
 }
