@@ -213,6 +213,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "r9-plumb"
+version = "0.1.0"
+
+[[package]]
 name = "r9-venus"
 version = "0.1.0"
 
@@ -229,6 +233,7 @@ dependencies = [
  "r9-desktop-config",
  "r9-draw",
  "r9-gpui",
+ "r9-plumb",
  "r9term-draw",
 ]
 

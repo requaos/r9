@@ -41,6 +41,8 @@ pub enum ShellAction {
     OpenWindowMenu(Point),
     /// Submit this line as if typed and followed by newline.
     Submit(String),
+    /// Harvey's `wplumb`: the selection, or the word at `click` chars into `data`.
+    Plumb { data: String, click: Option<usize> },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -48,6 +50,7 @@ pub enum EditItem {
     Cut,
     Paste,
     Snarf,
+    Plumb,
     Send,
 }
 
@@ -57,14 +60,15 @@ impl EditItem {
             EditItem::Cut => "cut",
             EditItem::Paste => "paste",
             EditItem::Snarf => "snarf",
+            EditItem::Plumb => "plumb",
             EditItem::Send => "send",
         }
     }
 }
 
-/// The B2 editing menu, top to bottom.
-pub const EDIT_MENU: [EditItem; 4] =
-    [EditItem::Cut, EditItem::Paste, EditItem::Snarf, EditItem::Send];
+/// The B2 editing menu, top to bottom, in Harvey's `menu2str` order.
+pub const EDIT_MENU: [EditItem; 5] =
+    [EditItem::Cut, EditItem::Paste, EditItem::Snarf, EditItem::Plumb, EditItem::Send];
 
 /// A selection between two text positions in either order.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -185,6 +189,7 @@ impl ShellEditor {
                 .map(ShellAction::SetSnarf)
                 .into_iter()
                 .collect(),
+            EditItem::Plumb => vec![self.plumb(text)],
             EditItem::Send => self.send(text, snarf),
         }
     }
@@ -259,6 +264,17 @@ impl ShellEditor {
         vec![ShellAction::EditLine { text: input, cursor }]
     }
 
+    fn plumb<T: ShellText + ?Sized>(&self, text: &T) -> ShellAction {
+        let sel = self.selection(text);
+        if let Some((s, e)) = sel.filter(|s| !s.is_empty()).map(|s| s.ordered()) {
+            return ShellAction::Plumb { data: extract(text, s, e), click: None };
+        }
+        let at = sel.map_or_else(|| active_pos(text, byte_offset(text.input(), text.cursor())), |s| s.anchor);
+        let l = line(text, at.line);
+        let (p0, p1) = word_at(&l, at.offset);
+        ShellAction::Plumb { data: l[p0..p1].to_string(), click: Some(l[p0..at.offset].chars().count()) }
+    }
+
     fn send<T: ShellText + ?Sized>(&mut self, text: &T, snarf: &str) -> Vec<ShellAction> {
         let mut out = Vec::new();
         let chosen = match self.selected_text(text).filter(|s| !s.is_empty()) {
@@ -323,6 +339,14 @@ fn editable<T: ShellText + ?Sized>(text: &T, s: TextPos, e: TextPos) -> Option<R
 
 fn active_pos<T: ShellText + ?Sized>(text: &T, input_offset: usize) -> TextPos {
     TextPos { line: text.history_len(), offset: text.prompt().len() + input_offset }
+}
+
+/// The run around byte `at` bounded by blank, tab and newline, as `wplumb` widens an empty selection.
+pub fn word_at(l: &str, at: usize) -> (usize, usize) {
+    let blank = |c: char| matches!(c, ' ' | '\t' | '\n');
+    let p0 = l[..at].rfind(blank).map_or(0, |i| i + 1);
+    let p1 = l[at..].find(blank).map_or(l.len(), |i| at + i);
+    (p0, p1)
 }
 
 fn byte_offset(s: &str, chars: usize) -> usize {
