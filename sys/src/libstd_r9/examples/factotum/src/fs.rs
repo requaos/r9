@@ -19,7 +19,8 @@ use crate::attr::AttrList;
 use crate::env::Env;
 use crate::keyring::KeyRing;
 use crate::rpc::{
-    CoreCtx, FsState, LogBuf, ctl_write, read_key_list, read_proto_list, rpc_read, rpc_write,
+    CoreCtx, FsState, LogBuf, SegmentStart, ctl_write, read_key_list, read_proto_list,
+    rpc_read_with, rpc_write,
 };
 
 pub const QROOT: u64 = 0;
@@ -72,6 +73,7 @@ pub struct FactotumFs<E: Env> {
     seqnum: u32,
     last_err: String,
     inuse: [bool; DIRTAB.len()],
+    segment_start: Option<SegmentStart<E>>,
     env: E,
 }
 
@@ -84,12 +86,18 @@ impl<E: Env> FactotumFs<E> {
             seqnum: 0,
             last_err: String::new(),
             inuse: [false; DIRTAB.len()],
+            segment_start: None,
             env,
         }
     }
 
     pub fn ring(&self) -> &KeyRing {
         &self.ring
+    }
+
+    pub fn with_segment_start(mut self, start: SegmentStart<E>) -> Self {
+        self.segment_start = Some(start);
+        self
     }
 
     pub fn env(&self) -> &E {
@@ -287,8 +295,9 @@ impl<E: Env> Handler for FactotumFs<E> {
         match fid.qid.path {
             QROOT | QFACTOTUM => Ok(self.dir_read(fid.qid.path, offset, fss, buf)),
             QRPC => {
+                let start = self.segment_start;
                 let mut ctx = self.ctx();
-                rpc_read(fss, &mut ctx, buf)
+                rpc_read_with(fss, &mut ctx, buf, start)
             }
             QCTL => {
                 Ok(read_key_list(&self.ring, &self.config.owner, self.config.askforkeys, fss, buf))
@@ -525,6 +534,29 @@ mod tests {
         let n = fs.read(fid, 0, &mut buf).unwrap();
         buf.truncate(n);
         buf
+    }
+
+    #[test]
+    fn segmented_opt_in_and_invalid_result_fail_before_any_reply_part() {
+        use crate::rpc::segments::{Body, Kind};
+        use crate::rpc::{Protocol, SegmentRole, local_segments};
+
+        let mut fs = FactotumFs::new(FactotumConfig::new("test"), TestEnv::new());
+        let mut fid = rpc_fid(&mut fs, 3);
+        fs.write(&mut fid, 0, b"start2 proto=noise_ik role=server test").unwrap();
+        assert!(fs.read(&mut fid, 0, &mut [0; 64]).is_err());
+        assert!(fs.write(&mut fid, 0, b"start proto=noise_ik").is_err());
+
+        let mut ctx = fs.ctx();
+        let rpc = local_segments(&mut ctx, "test".into(), |_, _, role, _| {
+            assert!(role == SegmentRole::Server);
+            Ok(Protocol::Server(Box::new(|msg1| {
+                assert_eq!(msg1, &[9; 8001]);
+                Ok((vec![7; 240], vec![0; 107]))
+            })))
+        });
+        let msg1 = Body::new(Kind::Msg1, vec![9; 8001]).unwrap();
+        assert!(rpc.server("test", &msg1).is_err());
     }
 
     fn run_9p(fs: &mut FactotumFs<TestEnv>, reqs: &[Msg]) -> Vec<Msg> {

@@ -349,6 +349,7 @@ version = "0.1.0"
 dependencies = [
  "crypto",
  "r9-9p",
+ "r9-identity-transport",
  "r9term-proto",
  "zeroize",
 ]
@@ -385,6 +386,10 @@ dependencies = [
 
 [[package]]
 name = "r9-9p"
+version = "0.1.0"
+
+[[package]]
+name = "r9-identity-transport"
 version = "0.1.0"
 
 [[package]]

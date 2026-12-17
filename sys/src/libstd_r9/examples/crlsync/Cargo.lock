@@ -271,6 +271,7 @@ dependencies = [
  "ds",
  "r9-9p",
  "r9-cmdlib",
+ "r9-identity-transport",
 ]
 
 [[package]]
@@ -386,6 +387,10 @@ version = "0.1.0"
 
 [[package]]
 name = "r9-cmdlib"
+version = "0.1.0"
+
+[[package]]
+name = "r9-identity-transport"
 version = "0.1.0"
 
 [[package]]
