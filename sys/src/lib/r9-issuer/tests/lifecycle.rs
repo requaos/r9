@@ -36,6 +36,37 @@ impl Drop for Root {
 }
 
 #[test]
+fn certificate_reservation_checks_the_namespace_and_never_narrows_a_serial() {
+    use crypto::identity::{AuthorityKey, Domain, IssuerId as StableId, KeyId};
+
+    let root = Root::new("typed");
+    let writer = root.register();
+    let domain = Domain(ID.domain);
+    let key = AuthorityKey {
+        issuer_id: StableId::new(ID.issuer_id).unwrap(),
+        kid: KeyId::new(A.kid).unwrap(),
+        ed25519_pub: A.public_key,
+    };
+    let other = AuthorityKey { issuer_id: StableId::new([9; 16]).unwrap(), ..key };
+    assert!(matches!(writer.reserve_certificate(domain, other), Err(Error::InvalidIssuer)));
+    assert!(matches!(writer.reserve_certificate(Domain([9; 16]), key), Err(Error::InvalidIssuer)));
+    assert_eq!(writer.checkpoint().unwrap(), INITIAL);
+    writer.reserve(A, u64::from(u32::MAX)).unwrap();
+    let (reference, floor) = writer.reserve_certificate(domain, key).unwrap();
+    assert_eq!(reference.domain, domain);
+    assert_eq!(reference.issuer_id, key.issuer_id);
+    assert_eq!(reference.serial.get(), 1 << 32);
+    drop(writer);
+    let writer = Issuer::open(&root.0, floor).unwrap();
+    writer.rotate(A, B).unwrap();
+    assert!(matches!(writer.reserve_certificate(domain, key), Err(Error::Stale)));
+    let next = AuthorityKey { kid: KeyId::new(B.kid).unwrap(), ed25519_pub: B.public_key, ..key };
+    let (renewal, _) = writer.reserve_certificate(domain, next).unwrap();
+    assert_eq!(renewal.issuer_id, reference.issuer_id);
+    assert_eq!(renewal.serial.get(), reference.serial.get() + 1);
+}
+
+#[test]
 fn rotation_preserves_namespace_and_fences_old_keys() {
     let root = Root::new("rotate");
     let writer = root.register();

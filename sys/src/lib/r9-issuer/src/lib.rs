@@ -5,6 +5,7 @@
 
 mod storage;
 
+use crypto::identity::{AuthorityKey, CertificateRef, Domain, Serial};
 use std::fmt;
 use std::io;
 use std::ops::RangeInclusive;
@@ -72,6 +73,11 @@ impl Record {
         &self.bindings
     }
 
+    fn advance(&mut self, count: u64) -> Result<()> {
+        self.last_reserved = self.last_reserved.checked_add(count).ok_or(Error::SerialExhausted)?;
+        Ok(())
+    }
+
     fn install(&mut self, next: Binding) -> Result<()> {
         next.validate()?;
         if self.bindings.len() == usize::from(u16::MAX) {
@@ -132,16 +138,30 @@ impl Issuer {
         Ok(current.as_ref().ok_or(Error::Fenced)?.checkpoint())
     }
 
+    /// Reserve one full-width reference. Persist the returned checkpoint externally before use.
+    pub fn reserve_certificate(
+        &self,
+        domain: Domain,
+        key: AuthorityKey,
+    ) -> Result<(CertificateRef, Checkpoint)> {
+        let active = Binding { kid: key.kid.get(), public_key: key.ed25519_pub };
+        let issuer = IssuerId { domain: domain.0, issuer_id: *key.issuer_id.as_bytes() };
+        let checkpoint = self.update(active, |record| {
+            if record.issuer != issuer {
+                return Err(Error::InvalidIssuer);
+            }
+            record.advance(1)
+        })?;
+        let serial = Serial::new(checkpoint.last_reserved).map_err(|_| Error::Corrupt)?;
+        Ok((CertificateRef { domain, issuer_id: key.issuer_id, serial }, checkpoint))
+    }
+
     /// Burns the entire inclusive range before returning. Never recycle unused serials.
     pub fn reserve(&self, active: Binding, count: u64) -> Result<Reservation> {
         if count == 0 {
             return Err(Error::EmptyRange);
         }
-        let checkpoint = self.update(active, |record| {
-            record.last_reserved =
-                record.last_reserved.checked_add(count).ok_or(Error::SerialExhausted)?;
-            Ok(())
-        })?;
+        let checkpoint = self.update(active, |record| record.advance(count))?;
         let end = checkpoint.last_reserved;
         Ok(Reservation { checkpoint, serials: (end - count + 1)..=end })
     }

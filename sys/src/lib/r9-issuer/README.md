@@ -19,6 +19,10 @@ verifies no chain and manages no CRL.
   `last_reserved` (lost replies, unused batches), never below it. Retirement in
   either source is final. `Issuer::inspect(root, id)` recovers and reads the
   local record, including historical `bindings()`; it cannot establish trust.
+- For one certificate call `reserve_certificate(domain, authority_key)` with
+  the authenticated `crypto::identity` types. It checks the authority's stable
+  ID, domain and active binding under the same lock as allocation and returns
+  a `CertificateRef` plus checkpoint. Persist the checkpoint before issuance.
 - Share the writer among threads. `reserve(expected_binding, n)` commits and
   returns `[last + 1, last + n]` and the corresponding checkpoint. Consume the
   range once. Zero and overflow fail without advancing; `u64::MAX` is issuable
