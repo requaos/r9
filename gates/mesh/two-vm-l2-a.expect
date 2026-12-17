@@ -6,6 +6,12 @@ set timeout 300
 set aip [expr {[info exists env(R9_A_IP)] ? $env(R9_A_IP) : "169.254.9.1"}]
 set amac [expr {[info exists env(R9_A_MAC)] ? $env(R9_A_MAC) : "52:54:00:09:00:01"}]
 set append_a [expr {[info exists env(R9_APPEND_A)] ? $env(R9_APPEND_A) : ""}]
+if {[info exists env(R9_A_PROGRESS)]} {
+    set startup_ms [clock milliseconds]
+    set startup_log [open $env(R9_A_PROGRESS) w]
+    fconfigure $startup_log -buffering line
+    startup_progress spawning
+}
 
 if {$venue eq "stream" || $venue eq "vde"} {
     spawn $env(R9_QEMU) {*}[qemu_args "mesh-l2-a" $amac on $append_a]
@@ -24,25 +30,46 @@ proc cleanup {} {
     catch { exec kill -KILL $spawn_pid 2>/dev/null }
 }
 
-expect_before -re {panic|Unhandled interrupt|uart16550: WARNING: RX byte loss} { puts stderr "A: panic or UART RX loss"; cleanup; exit 1 }
+expect_before -re {panic|Unhandled interrupt|uart16550: WARNING: RX byte loss} {
+    startup_progress "panic or UART RX loss"
+    puts stderr "A: panic or UART RX loss"
+    cleanup
+    exit 1
+}
 stage A banner {r9 from the Internet}
 stage A bulkpage {mesh: bulkpage pager selftest ok faults=1 drained=1}
 stage A prompt {\n% }
+# An unexpected prompt means the command finished without its required marker.
+expect_after -re {\n% } {
+    startup_progress "unexpected prompt"
+    puts stderr "A: unexpected prompt during startup"
+    cleanup
+    exit 1
+}
 send "$env(R9_RAMFS)\r"
 stage A ramfs-prompt {\n% }
 send "echo ramfs-ok >/tmp/ramfs.probe; cat /tmp/ramfs.probe\r"
 stage A ramfs-mounted {\nramfs-ok\r}
+stage A probe-prompt {\n% }
 send "$env(R9_FACTOTUM) -s factotum -m /mnt\r"
-after 2000
-send "ls /mnt/factotum/rpc >/dev/null; echo F-OK\r"
+stage A factotum-prompt {\n% }
+send "ls /mnt/factotum/rpc >/dev/null && echo F-OK\r"
 stage A factotum {\nF-OK\r}
+stage A rpc-prompt {\n% }
 load_feed A $env(R9_A_FEED) A
-send "cd /mnt; echo CD-OK\r"
+send "cd /mnt && echo CD-OK\r"
 stage A cd {\nCD-OK\r}
-send "bind -a '#l' /net;bind -a '#I' /net;$env(R9_IPCONFIG) ether /net/ether0 add $aip 255.255.0.0;cat /net/ipselftab;echo NET-OK\r"
+stage A cd-prompt {\n% }
+send "bind -a '#l' /net;bind -a '#I' /net;$env(R9_IPCONFIG) ether /net/ether0 add $aip 255.255.0.0 && echo NET-OK\r"
 stage A net {\nNET-OK\r}
+stage A net-prompt {\n% }
+send "cat /net/ipselftab\r"
+stage A address "\n[string map {. \\.} $aip] "
+stage A address-prompt {\n% }
 send "echo export 564 factotum factotum/rpc mesh>'#m/ctl'\r"
 stage A announce {mesh: announce ok}
+expect_after
+startup_progress announced
 exec touch $env(R9_READY)
 puts stderr "A: noise exporter serving"
 while {![file exists $env(R9_STOP)]} {

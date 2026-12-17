@@ -96,3 +96,11 @@ The integrated kernel `cf2cdf82` plus the stream-credit RFC update ran nine seri
 - Smoke, tier1 HVF and TCG, network, CPU and SMP stress passed. SMP confirmed the AEAD loopback path.
 - Two-node stream mount: 45 executable pages staged, page fault at `0x10000`, remote program ran. The rekey case repeated this sequence with threshold 8 and generation 1 on both nodes before the fault. The revoked-client case produced `NEG-OK`.
 - These gates exercise live correctness. The copy and RPC counts in [the combined review](WC34-COMBINED.md) are host measurements; live latency and byte counts remain open. The first hosted TCG stream mount on this revision failed before A announced; local HVF success does not establish its cause.
+
+## Node A startup investigation — 2026-12-17
+
+The hosted ARM64 TCG [stream mount](https://github.com/requaos/r9/actions/runs/50103659494) (`84b24dc4`) and [stream rekey](https://github.com/requaos/r9/actions/runs/50112996418) (`fb5017a9`) both passed on same-revision retries. Their first attempts failed 300.856 s and 300.892 s after the L2 driver started. Both hit the wrapper's **total startup** deadline before B launched. The two revisions had identical Node A drivers. Neither failed job retained the last Expect stage, so the exact cause is unresolved.
+
+In two of three local TCG baselines the guest echoed the first two feed chunks without a prompt between them. The `F-OK` check left its prompt unread, allowing the first chunk's wait to consume it. All three runs still announced. The driver now consumes each startup prompt, waits for factotum instead of sleeping, checks command success and verifies A's address in `/net/ipselftab` before export. The kernel waits for an Ethernet bind before announcing (`port/src/mesh.rs`, `export`).
+
+All three revised TCG starts showed a prompt between chunks. A deliberately missing `hipconfig` failed at `net` in 15.2 s without signalling readiness. Full local TCG mount and rekey passed with A announcing in 16.264 s and 16.334 s; both ran the remote executable and the rekey reached generation 1 on both nodes. Captures: `target/gates/node-a-pacing/{mount,rekey}/`. The 300 s budget remains. On a recurrence, check the last `waiting for` entry in the CI log (`node-a.stages` locally); only driver labels and elapsed times are relayed, never the guest feed.

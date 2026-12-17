@@ -273,18 +273,25 @@ if [ "$R9_MESH_VENUE" = vde ]; then
 fi
 
 echo "== step 4/4: the $R9_MESH_GUESTS-guest L2 driver"
-expect "$R9_ROOT/gates/mesh/two-vm-l2-a.expect" > "$R9_GATE_OUT/node-a.out" 2>&1 &
+A_PROGRESS="$R9_GATE_OUT/node-a.stages"
+: > "$A_PROGRESS"
+R9_A_PROGRESS="$A_PROGRESS" expect "$R9_ROOT/gates/mesh/two-vm-l2-a.expect" > "$R9_GATE_OUT/node-a.out" 2>&1 &
 A_PID=$!
 waited=0
 while [ ! -f "$R9_READY" ]; do
     if ! kill -0 "$A_PID" 2>/dev/null; then
         wait "$A_PID" 2>/dev/null || true
+        cat "$A_PROGRESS" >&2
         err "Node A exited before it announced (capture: $A_LOG, driver: $R9_GATE_OUT/node-a.out)"
+    fi
+    if [ "$waited" -ge 300 ]; then
+        cat "$A_PROGRESS" >&2
+        err "Node A startup exceeded 300s (capture: $A_LOG, driver: $R9_GATE_OUT/node-a.out)"
     fi
     sleep 1
     waited=$((waited + 1))
-    [ "$waited" -lt 300 ] || err "Node A never announced (capture: $A_LOG)"
 done
+tail -n 1 "$A_PROGRESS"
 set +e
 RC_B=0
 RC_C=0
