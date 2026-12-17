@@ -1079,6 +1079,7 @@ pub(crate) fn exec_prologue_with_bootargs(
         wake: proc::pipe_wake,
         note_pending: proc::note_pending,
         sleep_ms: proc::kproc_sleep_ms,
+        yield_now: proc::kproc_yield,
         create: proc::kproc_create,
     });
     // Hardware CRC32C hook for swap units: enabled

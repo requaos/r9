@@ -34,6 +34,10 @@ pub struct KprocHooks {
     /// Timed sleep for at least `ms` milliseconds (`Proc::sleep_until`),
     /// wakeable early by [`wake`].
     pub sleep_ms: fn(u64),
+    /// Give the CPU to queued work and come back Ready (sys_sleep(0)'s
+    /// reschedule); a no-op for a kernel process.  The caller holds no
+    /// spin lock.
+    pub yield_now: fn(),
     /// Create and enqueue a kernel-only process (process-table slot, kernel
     /// stack from the arena, kernel-half-only page table, `is_kproc = true`,
     /// no fds, no user segments, seeded to `entry`).  Returns its PID.
@@ -107,6 +111,14 @@ pub fn sleep_ms(ms: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Let queued work run before the caller continues (a long syscall's
+/// voluntary preemption point).
+pub fn yield_now() -> Result<(), &'static str> {
+    let h = require_hooks()?;
+    (h.yield_now)();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,6 +178,7 @@ mod tests {
             wake: fake_wake,
             note_pending: fake_note_pending,
             sleep_ms: fake_sleep_ms,
+            yield_now: || {},
             create: fake_create,
         }
     }
