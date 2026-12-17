@@ -1,6 +1,6 @@
 # WIRE-COMPACT — exact data on the wire, aligned storage at ingress
 
-**Owner decision 2026-12-17.** Adopted in [9P2000.aead §§6.2 and 9.1](../rfc-9p2000-aead.md). Supersedes Phase 4 D-09's data padding. The design is approved; any `port/src` integration still requires review of the actual diff. Runs alongside [ID-SCALE](IDENTITY-SCALING.md). Baseline: `c39fc0da`.
+**Owner approved the design and WC-1/2 kernel diff 2026-12-17.** Integrated with userspace at `ca2c4f5e`. Adopted in [9P2000.aead §§6.2 and 9.1](../rfc-9p2000-aead.md). Supersedes Phase 4 D-09's data padding. Runs alongside [ID-SCALE](IDENTITY-SCALING.md). Baseline: `c39fc0da`.
 
 ## Contract
 
@@ -20,13 +20,13 @@ An authenticated packet carries exactly its useful data. The receiver chooses lo
 | Step | Work and acceptance | State |
 |---|---|---|
 | WC-0 | Reconcile protocol layouts and pin unpadded lengths and cross-peer results. | RFC and host probe complete. |
-| WC-1 | Remove padding at body construction, mount, export and stream boundaries. Agree on the four prefixes across kernel, cpusrv and r9term. Preserve `msize`, stream credits, read/write distinction and rekey transcript. | Userspace `85152689`, review diff `577d2355`; land together after approval. |
-| WC-2 | Stage verified partial final pages with an explicit valid length. Never publish excess bytes. Test page faults, cancellation, rekey drain, exec and EOF on both arches. | Host-tested proposal with WC-1. Guest checks pending. |
+| WC-1 | Remove padding at body construction, mount, export and stream boundaries. Agree on the four prefixes across kernel, cpusrv and r9term. Preserve `msize`, stream credits, read/write distinction and rekey transcript. | Userspace `85152689` and review diff `577d2355` integrated in `ca2c4f5e`. |
+| WC-2 | Stage verified partial final pages with an explicit valid length. Never publish excess bytes. Test page faults, cancellation, rekey drain, exec and EOF on both arches. | Integrated. Host and ARM64 loopback passed; live two-node and x64 checks pending. |
 | WC-3 | Receive into bounded control, private page and MAC buffers; authenticate incrementally over exact wire order. Keep the contiguous fallback for transports without vectored reads. Measure allocations and copies, not just packet size. | After WC-1/2 interfaces settle. |
 | WC-4 | Batch adjacent pages up to the smallest of actual frame capacity, stream credit, destination space and lane scheduling budget. Preserve partial writes and resume cursor. | Size model below; live policy pending. |
 | WC-5 | Evaluate explicit zero extents for bulk transfers; distinguish zeros from omitted/unchanged pages. | Offline size model only. |
 | WC-6 | Evaluate independent `ds::lz4` full-page compression. Compare CPU, tail latency, memory and bytes, including metadata. | Offline size model only. |
-| WC-7 | Run cross-peer harness against the combined review tree, then serial QEMU and x64 CI once approved. Verify real workload bytes, not just synthetic ratios. | Strict host gate 68/68. Live gates pending. |
+| WC-7 | Run cross-peer harness against the integrated tree, serial QEMU and x64 CI. Verify real workload bytes, not just synthetic ratios. | 68/68 host and seven ARM64 gates passed. Live peer traffic and x64 CI still due. |
 
 WC-5/6 are separate experiments. Neither sparse omission nor compression is part of the exact-length base codec. Do not infer zero pages from short reads, make a partial write zero the complement, or share a compression dictionary across principals. Changing the bulk representation needs an explicit authenticated format and a separate interoperability decision.
 
@@ -63,7 +63,7 @@ On this PAQ, batching alone saves 506,500 bytes; adding compression saves just 3
 
 ## Combined review — 2026-12-17
 
-`proposal/wire-compact` at `577d2355` contains the review note and `WIRE-COMPACT-kernel.diff`, not an applied kernel. The 16-file patch includes the two full-page `migd` constructors exposed by the combined build. Verify SHA-256 `b0f6989b5117fca851c901a3ac433420274f38120f0dac8ac6bc31fc29e44ddc`. Apply only in a scratch copy before approval. The paired review base `integ/wire-compact` at `d2e39ce2` includes userspace `85152689`, the measurement tool and IS-1/2/3 at `5c3447cc`.
+`proposal/wire-compact` at `577d2355` contains the [review note](WIRE-COMPACT-kernel.md) and [16-file patch](WIRE-COMPACT-kernel.diff), including the two full-page `migd` constructors exposed by the combined build. SHA-256 `b0f6989b5117fca851c901a3ac433420274f38120f0dac8ac6bc31fc29e44ddc`. All 16 applied files matched the tested scratch sources byte for byte.
 
 | Host configuration | Padded outputs | Peer mismatches | Encoded bytes |
 |---|---:|---:|---:|
@@ -71,4 +71,4 @@ On this PAQ, batching alone saves 506,500 bytes; adding compression saves just 3
 | New userspace only | 52 | 16 | 383,088 |
 | Paired kernel and userspace | 0 | 0 | 239,476 |
 
-Exact-byte cross-opens and identical sealed frames passed 68/68. Combined `cargo test -p ds -p port -p crypto` passed 1,489, 7 ignored; `migd --lib` passed 10. Userspace suites on `85152689` passed 130. The proposed kernel cross-checked both architectures with `dev_exec`. After approval integrate the pair, then run serial QEMU, x64 CI, real-device byte counters, and the WC-3/4 work. A mount too small to fit one required image page cannot stage it as a single ticket yet.
+Exact-byte cross-opens and identical sealed frames passed 68/68. Review `cargo test -p ds -p port -p crypto` passed 1,489, 7 ignored; `migd --lib` passed 10. Userspace suites on `85152689` passed 130. Both architectures cross-checked with `dev_exec`. After integration with FIFO QLock, `58979d2b` passed the strict probe again, 1,494 host tests (7 ignored), 10 migd tests, four Clippy configurations and ARM64 quick and SMP gates. The SMP capture confirms `aeadloop: active` with `9P2000.aead`, 8 × 4096 reads and concurrent read/clunk and exec churn. This does not measure a live two-node link. A mount too small to fit one required image page cannot stage it as a single ticket yet.

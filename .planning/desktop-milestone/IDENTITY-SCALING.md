@@ -1,6 +1,6 @@
 # ID-SCALE — mesh identity scaling before K-L2
 
-**Status:** IS-0 draft 1, IS-DS and IS-1/2/3 libraries integrated locally through `5c3447cc` (2026-12-17). Producer and consumer cutover remains pending. See [identity envelopes and operating limits](IDENTITY-WIRE.md) and [set contract](../../ds/IDSET64.md). **Blocks:** final K-L2 identity ABI, identified snapshot v3 layout, kernel integration and live migration. The session lifecycle decisions in [LOGIN-MESH-DESIGN.md §10](LOGIN-MESH-DESIGN.md#10-kernel-needs-portsrc-owner-approval-required) stand. `proposal/kl2-principal` at `76137fc2` is a behavioural prototype; do not apply its kernel patch as the final layout.
+**Status:** IS-0 draft 1, IS-DS and IS-1/2/3 libraries through `5c3447cc`; IS-4 signed directory, membership compiler and enrollment codecs integrated at `1b75628a` (2026-12-17). Producer and consumer cutover remains pending. See [identity envelopes and operating limits](IDENTITY-WIRE.md) and [set contract](../../ds/IDSET64.md). **Blocks:** final K-L2 identity ABI, identified snapshot v3 layout, kernel integration and live migration. The session lifecycle decisions in [LOGIN-MESH-DESIGN.md §10](LOGIN-MESH-DESIGN.md#10-kernel-needs-portsrc-owner-approval-required) stand. `proposal/kl2-principal` at `76137fc2` is a behavioural prototype; do not apply its kernel patch as the final layout.
 
 ## Required outcome
 
@@ -75,6 +75,7 @@ IS-DS and IS-1 can proceed in parallel. IS-2 and IS-3 can then share those found
 - **IS-2:** `70e5d7d7` [issuer-qualified signed lists](../../crypto/src/identity/revocation.rs) add complete verification, sequence/epoch admission and a fresh snapshot for credential checks. The full crypto suite passed 129 tests. Durable publication and live rechecks still need wiring.
 - **IS-3:** `39e99272` [policy membership](../../sys/src/lib/r9-rbac/src/membership.rs) resolves verified local and foreign identities with explicit projection and provider ceilings. 15 RBAC tests passed. `R9GROUP1` in the signed policy arena is provisional. Agree on the signed-directory/compiler boundary before cutover; role/scope grants are separate.
 - **Builds:** updated 34 standalone lockfiles for `crypto → ds` and 17 locks including the root for `r9-rbac → ds`. Locked offline metadata, `cargo xtask check` and host integration checks passed. No production consumer switch, kernel approval or live certification is implied by library results.
+- **IS-4, first integration:** `f2639d56` [signed directory and policy writer](IS4-GROUP-DIRECTORY.md) binds the exact R9US v2 sequence and digest to a signed membership policy. Verified UID `9007199254740993`, import GID `4294967297`, and refusal of low-bit aliases. `bd716e3b` [enrollment codec](IS4-ENROLLMENT.md) verifies online and offline bundles. Combined branch `1b75628a` passed 36 r9term-proto tests and both domctl membership tests; shared crypto checked on both bare-metal targets. `R9GROUP1` remains provisional. Durable publication, target storage, role/scope enforcement and live consumers are still required.
 
 ## Exit criteria — all required before K-L2 finalization
 
