@@ -64,6 +64,8 @@ Validate a complete candidate before atomic publication. Only a byte-identical c
 
 ## 5. Capability and transport
 
+[WIRE-COMPACT](WIRE-COMPACT.md) runs in parallel. Count only useful bytes in each 9P data fragment. Its 4096-byte cipher chunk, factotum's 4096-byte RPC boundary and the negotiated `msize` are independent limits. Preserve the distinction between plain handshake framing and sealed data frames.
+
 `R9GRANT2` has a **144-byte** prefix followed by exactly one effective `R9IDSET1` frame. `0..8` magic, `8..12` total, `12` leaf flags, `13` zero, `14..16` server epoch, `16..32` origin domain, `32..48` issuer, `48..56` serial, `56..64` UID slot, `64..80` policy domain, `80..112` effective group commitment using the **policy** domain, `112..144` existing 32-byte capability token. Bind the full principal and certificate references, policy domain and effective commitment in the grant context. This grant is not a login SID or a migration permit.
 
 - Keep the Noise IK primitive and its 16-byte client metadata. Replace the fixed certificate and separate authority records with a single bundled credential in the sealed authentication payload. The chain flag agrees with the credential count. For a certified exchange, `msg1 = 144 + credential_bytes`; `msg2 = 64 + grant_bytes`. Change all fixed stack arrays and caller lengths together. A pin alone never conveys a user identity.

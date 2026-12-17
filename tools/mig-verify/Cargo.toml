@@ -25,6 +25,9 @@ migctl = { path = "../../sys/src/libstd_r9/examples/migctl" }
 r9sl = { path = "../../sys/src/libstd_r9/examples/r9sl" }
 r9-infer = { path = "../../sys/src/libstd_r9/examples/r9-infer" }
 
+[dev-dependencies]
+r9term-proto = { path = "../r9term/crates/r9term-proto" }
+
 [profile.dev]
 panic = "abort"
 opt-level = 1

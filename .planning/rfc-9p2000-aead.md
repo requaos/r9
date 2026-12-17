@@ -8,7 +8,7 @@ Updates: 9P2000, 9P2000.u, 9P2000.e                                   December 2
 ## **Abstract**
 
 This document specifies **9P2000.aead**, an authenticated, zero-copy, mesh- and cluster-scale evolution of the Plan 9 File Protocol (9P). 9P2000.aead preserves Plan 9's universal "everything is a file" philosophy and closed system-call surface while addressing the historical scaling and wide-area bottlenecks of distributed 9P: synchronous round-trip amplification on metadata-heavy paths, absence of protocol-level cache coherence, head-of-line blocking on single-stream transports, server memory exhaustion from stateful handle tracking, and sequential search latency across multi-machine union directories.  
-The protocol defines a two-stage authenticated encryption envelope: a 28-byte header and 8-byte-aligned extension TLVs protected by a 16-byte pre-allocation Keyed BLAKE3 Header MAC, followed by an optional ChaCha20 ciphertext body (unpadded for control and small I/O, or 4 KB page-aligned for zero-copy demand-paged DMA) protected by a 32-byte Keyed BLAKE3 Payload MAC. It introduces multi-lane transport multiplexing (Control, Metadata, BulkPage) over reliable streams and lossy multi-hop mesh datagrams, 1-RTT mutual authentication via Noise\_IKpsk2 in factotum, a hybrid file-handle architecture combining 128-bit volume-scoped stateless capabilities (StatelessCap) with lock-free generational slab handles (StatefulHandle), five new message pairs (Tcompound/Rcompound, Tstream/Rstream, Tlease\_revoke/Rlease\_ack, Treclaim/Rreclaim, and Trekey/Rrekey), explicit resource volatility contracts, Roaring Bitmap union filters, and an in-kernel legacy translation gateway.
+The protocol defines a two-stage authenticated encryption envelope: a 28-byte header and 8-byte-aligned extension TLVs protected by a 16-byte pre-allocation Keyed BLAKE3 Header MAC, followed by an optional exact-length ChaCha20 ciphertext body protected by a 32-byte Keyed BLAKE3 Payload MAC. It introduces multi-lane transport multiplexing (Control, Metadata, BulkPage) over reliable streams and lossy multi-hop mesh datagrams, 1-RTT mutual authentication via Noise\_IKpsk2 in factotum, a hybrid file-handle architecture combining 128-bit volume-scoped stateless capabilities (StatelessCap) with lock-free generational slab handles (StatefulHandle), five new message pairs (Tcompound/Rcompound, Tstream/Rstream, Tlease\_revoke/Rlease\_ack, Treclaim/Rreclaim, and Trekey/Rrekey), explicit resource volatility contracts, Roaring Bitmap union filters, and an in-kernel legacy translation gateway.
 
 ## **1\. Introduction & Problem Statement**
 
@@ -40,7 +40,7 @@ The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHALL NOT**, **
 
 ## **3\. Protocol Architecture, Identity & Key Schedule**
 
-9P2000.aead establishes an end-to-end authenticated encryption channel between client and server. On bulk page-aligned transfers, the wire ciphertext layout matches the kernel's demand-paged BackingStore frame layout so network adapters can DMA sealed 4 KB pages directly into UninitializedFrame descriptors and defer decryption to page-fault time.
+9P2000.aead establishes an end-to-end authenticated encryption channel between client and server. The receiver may place eligible ciphertext directly into page-aligned frames and defer decryption to fault time. Neither the data offset in a packet nor its length needs to be page-aligned.
 
 ### **3.1 Cryptographic Primitives**
 
@@ -131,7 +131,7 @@ Every 9P2000.aead frame begins with a 28-byte little-endian header (align \== 1)
 \|                                                               \|  
 \+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+  
 \|               Ciphertext Payload (Optional)                   \|  
-\|     Unpadded (Counter 0\) OR 4KB Page-Aligned (1 \+ 64\*i)       \|  
+\|       Exact bytes: parameters (0), data chunks (1 + 64*i)       \|
 \+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+  
 \|                                                               \|  
 \+                Keyed BLAKE3 Payload MAC (32B)                 \+  
@@ -151,7 +151,7 @@ All multi-byte integers are little-endian:
   * 0x8000..=0xFFFE: Server-initiated asynchronous callback tags (Tlease\_revoke).  
   * 0xFFFF (NOTAG): Reserved exclusively for Tversion/Rversion, Trekey/Rrekey, and in-band re-key exchange frames. 0x0000 is unused and invalid.  
 > * **FrameFlags (\[7\], u8):** Bitmask authenticated under the Header MAC. Unknown set bits (\!0x0F) or PAGE\_ALIGNED without HAS\_PAYLOAD **MUST** be rejected:  
-  * 0x01 (PAGE\_ALIGNED): Ciphertext body comprises a parameter block (\\le 64 bytes at ChaCha20 block counter 0\) followed by a whole multiple of 4,096-byte pages encrypted independently at block counter 1 \+ 64 \\cdot \\text{page\\\_idx}.  
+  * 0x01 (`PAGE_ALIGNED`): Eligible for page-oriented handling (§6.2). This bit does not promise whole pages, authorize caching, identify the lane or establish the destination offset.
   * 0x02 (HAS\_PAYLOAD): Frame carries a non-empty ciphertext body and trailing 32-byte Payload MAC. When 0, the frame ends immediately after the 16-byte Header MAC.  
   * 0x04 (SOFT\_MOUNT): Indicates the caller mounted the target namespace with soft-partition semantics (MNT\_MESH\_SOFT); proxies and union tables fail fast rather than blocking on degraded routes.  
   * 0x08 (REKEY\_EXCHANGE): Marks sealed in-band re-key handshake traffic alongside NOTAG and AFID\_REKEY.  
@@ -239,7 +239,7 @@ mac\_tag is the first 16 bytes of Keyed\_BLAKE3(volume\_secret, "r9 stateless ca
 | 110 | Twalk | 111 | Rwalk | Metadata | Walks path elements; mints new StatefulHandle or EXT\_STATELESS\_CAP |
 | 112 | Topen | 113 | Ropen | Metadata | Opens handle for I/O; emits EXT\_QID\_VOLATILITY lease grant |
 | 114 | Tcreate | 115 | Rcreate | Metadata | Creates and opens entry; returns minted StatefulHandle |
-| 116 | Tread | 117 | Rread | Metadata / BulkPage | Reads data; uses PAGE\_ALIGNED on BulkPage when \\ge 4096\\text{ B} or paged |
+| 116 | Tread | 117 | Rread | Metadata / BulkPage | Reads data; a short reply is valid even for a page-sized request |
 | 118 | Twrite | 119 | Rwrite | Metadata / BulkPage | Writes data (WriteParamBlock \+ payload) |
 | 120 | Tclunk | 121 | Rclunk | Metadata | Releases StatefulHandle slot and scrubs slab entry |
 | 122 | Tremove | 123 | Rremove | Metadata | Unlinks entry and clunks handle |
@@ -251,15 +251,20 @@ mac\_tag is the first 16 bytes of Keyed\_BLAKE3(volume\_secret, "r9 stateless ca
 | **136** | **Treclaim** | **137** | **Rreclaim** | Control | Post-failover StatefulHandle recovery |
 | **138** | **Trekey** | **139** | **Rrekey** | Control | Coordinated multi-lane key generation cutover (Tag \= NOTAG) |
 
-### **6.2 Payload Encryption & Conditional Page Alignment**
+### **6.2 Exact-length data and receiver-local alignment**
 
-> * **Base Metadata & Control Bodies:** Encrypt unpadded starting at ChaCha20 block counter 0 (FrameFlags::PAGE\_ALIGNED clear). Rattach, Rwalk, and Rcreate append the newly minted 8-byte StatefulHandle to their standard bodies (or attach EXT\_STATELESS\_CAP on Rwalk).  
-> * **Data-Carrying Bodies (Twrite, Rread, Tstream, Rstream):**  
-  * **Small / Volatile Mode (PAGE\_ALIGNED \== 0):** Used for sub-page Volatile (/proc, /net, console) I/O and small reads/writes. Parameter block \+ exact count payload bytes encrypt contiguously from ChaCha20 block counter 0 with **zero padding**.  
-  * **Demand-Paged DMA Mode (PAGE\_ALIGNED \== 1):** Parameter block (\\le 64 bytes) encrypts at ChaCha20 block counter 0:  
-    * Rread: count\_le\[4\] (4 bytes).  
-    * Twrite: WriteParamBlock { offset\_le\[8\], count\_le\[4\] } (12 bytes; target handle is bound once in AeadHeader.FidHandle).  
-    * Tstream / Rstream: StreamParamBlock { stream\_id\_le\[4\], offset\_le\[8\], count\_le\[4\], stream\_flags\_le\[2\], reserved\[2\] } (20 bytes). File data follows immediately, zero-padded to a whole multiple of 4,096 bytes (count\_le records the true unpadded byte count). Data page i (0-based) encrypts independently starting at ChaCha20 block counter 1 \+ 64i.
+**WIRE-COMPACT, adopted 2026-12-17.** Supersedes Phase 4 D-09's padded data area. Send exactly the operation's useful bytes. The eight-byte TLV record alignment in §4 is unchanged. Metadata and control bodies without a separate data field start at counter 0, with `PAGE_ALIGNED` clear. The existing handle rules for Rattach, Rwalk and Rcreate are unchanged.
+
+| Opcode | Parameter block (little-endian) | Bytes before data |
+|---|---|---:|
+| 117 `Rread` | `count[4]` | 4 |
+| 118 `Twrite` | `fid[4] offset[8] count[4]` | 16 |
+| 132 `Tstream` | `fid_handle[8] stream_id[4] offset[8] count[4] flags[2] reserved_zero[2]` | 28 |
+| 133 `Rstream` | `stream_id[4] chunk_seq[8] count[4]` | 16 |
+
+For a transfer carrying data, the bytes after the parameter block MUST equal `count`, including meaningful trailing zeros. Reject any surplus or shortage. A stream read request carries a requested count and no data; control operations carry no file data. Validate this distinction against the stream operation and state. `HAS_PAYLOAD` still denotes a nonempty **body**, including parameter-only messages. `PAGE_ALIGNED` denotes nonempty page-chunk data eligible for local staging; clear it for volatile I/O and parameter-only messages. It never selects a different cipher layout.
+
+For all four opcodes the parameter block begins at ChaCha20 counter 0. Split the data starting immediately after it into chunks of **at most 4096** bytes. Chunk `i` starts at counter `1 + 64*i` relative to this packet, even on the byte-oriented path. A short last chunk uses only its actual length. There is no authentication, encryption or transmission of a fictitious suffix. `Size = 28 + ext_len + 16 + params_len + data_bytes + 32` for these opcodes. Check negotiated `msize` before sending; bound or split the operation using its true overhead. Leave the header and payload MAC coverage, sequence space and lane ordering intact.
 
 ### **6.3 Semantics of Extended Message Pairs**
 
@@ -271,7 +276,7 @@ Collapses dependent operations (Walk \-\> Open \-\> Read \-\> Clunk) into a sing
 
 #### **6.3.2 Tstream / Rstream (132 / 133\)**
 
-Provides bidirectional sliding-window bulk transfers over BulkPage using StreamParamBlock.stream\_flags\_le (OPEN\_READ \= 0x01, OPEN\_WRITE \= 0x02, DATA \= 0x04, CREDIT \= 0x08, FIN \= 0x10) and EXT\_STREAM\_PRIO byte credits. Senders **MUST NOT** exceed granted window credit; interrupted mesh streams resume cleanly from the last committed 4 KB offset\_le.
+Provides bidirectional sliding-window bulk transfers over BulkPage using the Tstream flags (OPEN_READ = 0x01, OPEN_WRITE = 0x02, DATA = 0x04, CREDIT = 0x08, FIN = 0x10) and `EXT_STREAM_PRIO` byte credits. Charge actual data bytes only. Resume from the last committed byte cursor, including a short tail; never advance a cursor by rounding to the next page.
 
 #### **6.3.3 Tlease\_revoke / Rlease\_ack (134 / 135\)**
 
@@ -298,7 +303,7 @@ EXT\_QID\_VOLATILITY binds one of three mutually exclusive caching contracts to 
 
 > 1. **Immutable (0x20):** Content-addressed blocks, static snapshots, and read-only binaries. Clients **MAY** cache pages indefinitely in DRAM/NVMe, skip Tstat/Twalk revalidation, promote contiguous 4 KB runs into 2 MB hardware superpages, and serve verified blocks to mesh peers.  
 > 2. **Leased (0x40):** Mutable files (Fossil, shared workspaces). Valid SharedRead leases serve reads locally; ExclusiveWrite leases buffer uncommitted dirty frames locally until flush or Tlease\_revoke.  
-> 3. **Volatile (0x80):** Dynamic synthetic devices (/proc, /dev, /net, \#G). Clients **MUST NOT** cache data, directory walks, or read-ahead pages, and **SHOULD** transmit payloads unpadded (PAGE\_ALIGNED \= 0).
+> 3. **Volatile (0x80):** Dynamic synthetic devices (/proc, /dev, /net, \#G). Clients **MUST NOT** cache data, directory walks, or read-ahead pages. Transmit exact data with `PAGE_ALIGNED` clear.
 
 ### **7.1 ClientSet Reader Tracking**
 
@@ -321,8 +326,8 @@ pub enum ClientSet {
 ### **9.1 Two-Stage Ingress & Lazy Fault Decryption**
 
 > 1. **Pre-Allocation Validation:** The ingress path runs Stage 1 (verify\_header\_stage) on the first 28 \+ ext\_len \+ 16 bytes. Forged Size fields or replayed headers are dropped before touching the physical frame allocator.  
-> 2. **Direct Ciphertext Placement:** For PAGE\_ALIGNED frames on BulkPage, payload pages are placed directly into un-zeroed UninitializedFrame descriptors backing the destination ds/ BackingStore and verified via the 32-byte Payload MAC (finalize\_ingress\_packet with decrypt\_inline \= false).  
-> 3. **Page-Fault Decryption:** Decryption is deferred until user execution faults on page i, invoking decrypt\_single\_dma\_page at ChaCha20 block counter 1 \+ 64i.
+> 2. **Ciphertext placement:** Eligible BulkPage reads may land in private aligned frames. Bound each destination by the actual remaining ciphertext, excluding the MAC. Verify the complete packet and validate opcode, count, pending request and destination range before publishing any ticket. An unaligned file offset or non-pager read uses the byte path unless placement is explicitly supported.
+> 3. **Page-fault decryption:** Materialize only the valid ciphertext range of each ticket at the counter in §6.2. Initialize any unused plaintext suffix locally where the mapping requires zeros. Never decrypt zero-filled storage as missing ciphertext. A partial write preserves unrelated destination bytes; a short read alone does not establish EOF. Release unpublished storage on failed or cancelled ingress.
 
 ### **9.2 Normative Hardware Memory & Side-Channel Requirements**
 

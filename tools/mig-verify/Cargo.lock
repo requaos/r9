@@ -392,6 +392,7 @@ dependencies = [
  "r9-infer",
  "r9-venus",
  "r9sl",
+ "r9term-proto",
  "venti",
 ]
 
@@ -408,6 +409,7 @@ name = "migd"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "ds",
  "port",
  "r9-9p",
 ]
@@ -496,6 +498,15 @@ dependencies = [
  "r9-9p",
  "r9-draw",
  "r9-venus",
+]
+
+[[package]]
+name = "r9term-proto"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "r9-9p",
+ "zeroize",
 ]
 
 [[package]]
