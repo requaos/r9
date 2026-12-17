@@ -478,6 +478,7 @@ dependencies = [
  "ds",
  "r9-9p",
  "r9-cmdlib",
+ "r9-identity-store",
  "r9-identity-transport",
 ]
 
@@ -822,8 +823,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "r9-identity-store"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "r9-rbac",
+]
+
+[[package]]
 name = "r9-identity-transport"
 version = "0.1.0"
+
+[[package]]
+name = "r9-rbac"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "ds",
+]
 
 [[package]]
 name = "r9term-proto"

@@ -33,15 +33,19 @@ mod r9_shell {
     use factotum::login::{
         FileFactotum, LOGIN_KEYS, STALE_CRL_WARNING, console_login, load_public_keys, session_env,
     };
-    use std::process::Command;
     use factotum::ndb;
+    use factotum::proto::noise_ik_v2::{Provider, Resident};
+    use factotum::rpc::SegmentRole;
     use factotum::wire::{AERRLEN, AUTH_ERR, AUTH_OK, NVRSAFE_LEN, Nvrsafe, TICKETLEN, TICKREQLEN};
     use r9_cmdlib::{ArgParser, quote};
+    use std::process::Command;
+    use std::sync::{Arc, Mutex, Weak};
 
     const AUTH_OKVAR: u8 = 9;
     const PB_MSG: &str = "AS protocol botch";
 
     struct R9Env {
+        profile: Option<Arc<Mutex<Resident>>>,
         caphash: Option<File>,
         urandom: Option<File>,
         authaddr: Option<String>,
@@ -50,7 +54,7 @@ mod r9_shell {
     impl R9Env {
         fn new(caphash: Option<File>, authaddr: Option<String>) -> Self {
             let urandom = File::open("#c/urandom").ok();
-            Self { caphash, urandom, authaddr }
+            Self { caphash, urandom, authaddr, profile: None }
         }
 
         fn ensure_net_cs() -> bool {
@@ -130,6 +134,21 @@ mod r9_shell {
                 return Some(sa);
             }
             None
+        }
+    }
+
+    impl Provider for R9Env {
+        type Profile = Resident;
+        fn select(&self, _: &str, role: SegmentRole, name: &str) -> Option<Weak<Mutex<Resident>>> {
+            let profile = self.profile.as_ref()?;
+            profile.lock().ok()?.matches(role, name).then(|| Arc::downgrade(profile))
+        }
+        fn random(&mut self, dst: &mut [u8]) -> Result<(), String> {
+            self.urandom
+                .as_mut()
+                .ok_or("entropy unavailable")?
+                .read_exact(dst)
+                .map_err(|_| "entropy unavailable".into())
         }
     }
 
@@ -240,7 +259,10 @@ mod r9_shell {
 
     impl R9Cons {
         fn open() -> Self {
-            Self { cons: OpenOptions::new().read(true).write(true).open("/dev/cons").ok(), ctl: None }
+            Self {
+                cons: OpenOptions::new().read(true).write(true).open("/dev/cons").ok(),
+                ctl: None,
+            }
         }
     }
 
@@ -391,7 +413,9 @@ mod r9_shell {
             std::thread::spawn(move || {
                 let stop = || done.load(std::sync::atomic::Ordering::SeqCst);
                 let mut io = FileFactotum::new("/n");
-                if let Err(e) = factotum::supervise::supervise_login(&mut io, &user, pid, stop, "login") {
+                if let Err(e) =
+                    factotum::supervise::supervise_login(&mut io, &user, pid, stop, "login")
+                {
                     eprintln!("login: not supervising {}: {e}", quote(&user));
                 }
             })
@@ -450,21 +474,25 @@ mod r9_shell {
         ))
     }
 
-    fn mark_private(argv0: &str) {
+    fn mark_private(argv0: &str) -> bool {
         let path = format!("#p/{}/ctl", std::process::id());
         let mut f = match OpenOptions::new().write(true).open(&path) {
             Ok(f) => f,
             Err(e) => {
                 eprintln!("Warning! {argv0} can't protect itself from debugging: {e}");
-                return;
+                return false;
             }
         };
+        let mut protected = true;
         if let Err(e) = f.write_all(b"private") {
             eprintln!("Warning! {argv0} can't protect itself from debugging: {e}");
+            protected = false;
         }
         if let Err(e) = f.write_all(b"noswap") {
             eprintln!("Warning! {argv0} can't turn off swapping: {e}");
+            return false;
         }
+        protected
     }
 
     fn post_factotum_service(name: &str, fd: &impl AsRawFd) -> io::Result<File> {
@@ -486,7 +514,9 @@ mod r9_shell {
     }
 
     fn usage(argv0: &str) -> ExitCode {
-        eprintln!("usage: {argv0} [-DLSdknpu] [-a authaddr] [-m mtpt] [-s service] [-v vault]");
+        eprintln!(
+            "usage: {argv0} [-DLSdknpu] [-a authaddr] [-m mtpt] [-s service] [-v vault] [-2 config]"
+        );
         eprintln!("or    {argv0} -g 'params'");
         ExitCode::FAILURE
     }
@@ -510,11 +540,16 @@ mod r9_shell {
         let mut sflag = false;
         let mut uflag = false;
         let mut vault: Option<String> = None;
+        let mut profile = None;
 
         let mut parser = ArgParser::new(&rest);
         while let Some(opt) = parser.next_flag() {
             match opt {
                 'D' => {}
+                '2' if profile.is_none() => match parser.earg() {
+                    Ok(v) if Path::new(v).is_absolute() => profile = Some(v.to_string()),
+                    _ => return usage(&argv0),
+                },
                 'L' => legacy = true,
                 'S' => {
                     askforkeys = false;
@@ -548,6 +583,17 @@ mod r9_shell {
             }
         }
         let operands = parser.operands();
+        if profile.is_some()
+            && (!dopriv
+                || legacy
+                || vault.is_some()
+                || sflag
+                || uflag
+                || gflag
+                || service.is_some())
+        {
+            return usage(&argv0);
+        }
         if gflag {
             if operands.len() != 1 {
                 return usage(&argv0);
@@ -563,7 +609,9 @@ mod r9_shell {
         // The nvram machine key is the p9sk1 ticket line's: without -L it is
         // neither read nor allowed to set #c/hostowner.
         let nvram_line = if sflag && !legacy {
-            eprintln!("factotum warning: -S nvram key is the legacy ticket line; ignored without -L");
+            eprintln!(
+                "factotum warning: -S nvram key is the legacy ticket line; ignored without -L"
+            );
             None
         } else if sflag {
             match load_nvram_key() {
@@ -640,11 +688,22 @@ mod r9_shell {
                     eprintln!("{argv0}: rfork_self(RFNOLEGACY): {e}");
                     std::process::exit(1);
                 }
-                if dopriv {
-                    mark_private(&argv0);
+                if dopriv && !mark_private(&argv0) && profile.is_some() {
+                    std::process::exit(1);
                 }
                 let mut child_conn = conn_opt.take().expect("server pipe end");
                 let mut child_fs = fs_opt.take().expect("factotum fs");
+                if let Some(path) = profile.as_deref() {
+                    let Ok(input) = io::stdin().as_fd().try_clone_to_owned() else {
+                        std::process::exit(1);
+                    };
+                    let Ok(resident) = Resident::load(Path::new(path), File::from(input)) else {
+                        eprintln!("factotum: certified profile refused");
+                        std::process::exit(1);
+                    };
+                    child_fs.env_mut().profile = Some(Arc::new(Mutex::new(resident)));
+                    child_fs = child_fs.with_noise_v2();
+                }
                 let child_posting = posting_opt.take();
                 let code = match r9_9p::serve(&mut child_conn, &mut child_fs) {
                     Ok(()) => 0,
