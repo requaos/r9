@@ -468,10 +468,21 @@ fn bulk_prefix(typ: u8) -> Result<usize, MuxError> {
     Ok(data_layout(typ).expect("stream layout").0)
 }
 
+fn stream_opcode(direction: Direction) -> u8 {
+    match direction {
+        Direction::ClientToServer => 132,
+        Direction::ServerToClient => 133,
+    }
+}
+
 fn check_bulk_count(typ: u8, params: &[u8], logical: usize) -> Result<(), MuxError> {
     let (_, at) = data_layout(typ).ok_or(MuxError::BadExtension)?;
-    if typ == 132 && params[24..28] != 4u32.to_le_bytes() {
-        return Err(MuxError::BadFlags);
+    if typ == 132 {
+        if params[24..28] != 4u32.to_le_bytes() {
+            return Err(MuxError::BadFlags);
+        }
+        let offset = u64::from_le_bytes(params[12..20].try_into().expect("stream offset"));
+        offset.checked_add(logical as u64).ok_or(MuxError::SizeMismatch)?;
     }
     if params[at..at + 4] != (logical as u32).to_le_bytes() {
         return Err(MuxError::SizeMismatch);
@@ -594,6 +605,7 @@ pub struct SealedAeadMux {
     msize: u32,
     datagram: bool,
     byte_stream: bool,
+    multiplexed: bool,
     transcript: [u8; 32],
     closed: bool,
 }
@@ -661,6 +673,7 @@ impl SealedAeadMux {
             msize,
             datagram,
             byte_stream: false,
+            multiplexed: false,
             transcript: *transcript,
             closed: false,
         }
@@ -761,10 +774,13 @@ impl SealedAeadMux {
             return Err(MuxError::BadExtension);
         }
         let exts = parse_extensions(ext_mask, tlv)?;
-        let eligible = self.page_aligned(typ, body, &exts)?;
+        let eligible = self.page_aligned(typ, body, &exts)?
+            && typ == stream_opcode(self.tx_direction)
+            && tag != NOTAG;
         packet_len(tlv.len(), body.len(), self.msize)?;
         let lane = MeshLane::BulkPage;
         let data = &body[prefix..];
+        let compressor = compressor.filter(|_| !self.multiplexed && exts.cap_token.is_none());
         let packed = if !eligible || data.len() > bulk::MAX_LOGICAL {
             None
         } else if let Some(codec) = compressor {
@@ -847,6 +863,9 @@ impl SealedAeadMux {
                 .and_then(|exts| self.page_aligned(typ, body, &exts))
                 .inspect_err(|_| self.fail())?
         };
+        if matches!(typ, 132 | 133) && ext_mask & EXT_CAP_TOKEN != 0 {
+            self.multiplexed = true;
+        }
         let seq = self.take_seq(lane)?;
         let has_payload = !body.is_empty();
         let mut flags = 0u8;
@@ -969,9 +988,13 @@ impl SealedAeadMux {
         let body: &[u8] = if let Some(layout) = extensions.bulk {
             let (dest, allow_lz4) = expanded.ok_or(MuxError::UnsupportedExtension(6))?;
             if self.byte_stream
+                || header.typ != stream_opcode(self.rx_direction)
+                || header.tag == NOTAG
+                || header.flags & FrameFlags::REKEY_EXCHANGE != 0
                 || !FrameFlags::is_page_aligned(header.flags)
                 || extensions.qid_volatility.is_some_and(|v| v[0] == 0x80)
-                || (!allow_lz4 && layout.flags() & bulk::LZ4 != 0)
+                || (layout.flags() & bulk::LZ4 != 0
+                    && (!allow_lz4 || self.multiplexed || extensions.cap_token.is_some()))
             {
                 return Err(MuxError::BadExtension);
             }
@@ -999,6 +1022,9 @@ impl SealedAeadMux {
             != self.page_aligned(header.typ, body, &extensions)?
         {
             return Err(MuxError::BadFlags);
+        }
+        if matches!(header.typ, 132 | 133) && extensions.cap_token.is_some() {
+            self.multiplexed = true;
         }
         self.rx_windows[lane as usize].commit(header.seq);
         Ok(VerifiedFrame { header, extensions, body })
@@ -1238,7 +1264,7 @@ mod tests {
         let keys = lane::derive_lanes(&Key::from_bytes(SECRET), &TRANSCRIPT, 0);
         let mut expanded = Vec::new();
         for (seq, (typ, prefix, at, n)) in
-            [(132, 28, 20, 4096), (133, 16, 12, 8195)].into_iter().enumerate()
+            [(132, 28, 20, 4096), (132, 28, 20, 8195)].into_iter().enumerate()
         {
             let mut body = counted(prefix, at, n);
             body[prefix..prefix + 4096].fill(0);
@@ -1293,7 +1319,7 @@ mod tests {
         }
         let mut packet = vec![0; 65536];
         let credit = [3, 0, 4, 0, 0, 128, 0, 128];
-        let n = client
+        let n = server
             .seal_bulk(
                 Some(&mut scratch),
                 133,
@@ -1306,14 +1332,14 @@ mod tests {
             )
             .unwrap();
         packet.truncate(n);
-        let mut sparse_only = pair().1;
+        let mut sparse_only = pair().0;
         let mut out = vec![];
         expect_err(
             sparse_only.open_bulk(&mut packet.clone(), &mut out, false),
             MuxError::BadExtension,
         );
         assert!(out.is_empty());
-        let frame = server.open_bulk(&mut packet, &mut out, true).unwrap();
+        let frame = client.open_bulk(&mut packet, &mut out, true).unwrap();
         let layout = frame.extensions.bulk.unwrap();
         assert_eq!(frame.extensions.stream_prio, Some(0x8000_8000));
         assert_eq!(layout.flags(), bulk::ZERO | bulk::LZ4);
@@ -1322,6 +1348,26 @@ mod tests {
         assert_eq!(layout.lengths()[2..], [4096, 3]);
         assert_eq!(frame.body, body);
         assert_eq!(n, 76 + 16 + credit.len() + 24 + layout.stored_len());
+    }
+
+    #[test]
+    fn stream_token_disables_compression_in_both_directions() {
+        let (mut client, mut server) = pair();
+        let mut scratch = bulk::lz4::Scratch::new().unwrap();
+        let mut wire = vec![0; 8192];
+        let token = Extensions::encode_cap_token(&[9; 32]);
+        let body = counted(28, 20, 4096);
+        let n = client
+            .seal_bulk(Some(&mut scratch), 132, 7, [0; 8], EXT_CAP_TOKEN, &token, &body, &mut wire)
+            .unwrap();
+        assert_eq!(n, 76 + 40 + body.len());
+        server.open(MeshLane::BulkPage, &mut wire[..n]).unwrap();
+        let response = counted(16, 12, 4096);
+        let n = server
+            .seal_bulk(Some(&mut scratch), 133, 7, [0; 8], 0, &[], &response, &mut wire)
+            .unwrap();
+        assert_eq!(n, 76 + response.len());
+        assert_eq!(client.open(MeshLane::BulkPage, &mut wire[..n]).unwrap().body, response);
     }
 
     #[test]
@@ -1337,8 +1383,8 @@ mod tests {
             }
             let mut wire = vec![0; 8192];
             let mask = if volatile { EXT_QID_VOLATILITY } else { 0 };
-            let n = client.seal_bulk(None, 133, 7, [0; 8], mask, &tlv, &body, &mut wire).unwrap();
-            let frame = server.open(MeshLane::BulkPage, &mut wire[..n]).unwrap();
+            let n = server.seal_bulk(None, 133, 7, [0; 8], mask, &tlv, &body, &mut wire).unwrap();
+            let frame = client.open(MeshLane::BulkPage, &mut wire[..n]).unwrap();
             assert_eq!(frame.body, body);
             assert!(frame.extensions.bulk.is_none());
         }
