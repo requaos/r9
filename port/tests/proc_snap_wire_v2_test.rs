@@ -3,10 +3,10 @@
 
 use port::fid::{StatefulHandle, VolatilityClass};
 use port::migration_wire::{
-    MAX_SNAP_FDS, MAX_SNAP_NS_MOUNTS, MigArch, PSNAP_WIRE_V1, PSNAP_WIRE_VERSION, ProcSnapHeader,
+    MAX_SNAP_BYTES, MAX_SNAP_FDS, MAX_SNAP_NS_MOUNTS, MigArch, PSNAP_WIRE_V1, PSNAP_WIRE_VERSION, ProcSnapHeader,
     SnapFdPayload, SnapFdRecord,
 };
-use port::proc_mig::{NsMountEntry, ProcSnapData, ProcSnapThread, encode_proc_snap, encode_proc_snap_as};
+use port::proc_mig::{ESNAPTOOBIG, NsMountEntry, ProcSnapData, ProcSnapThread, encode_proc_snap, encode_proc_snap_as};
 
 fn mounts(n: u32, first_slot: u32) -> Vec<NsMountEntry> {
     (0..n)
@@ -124,6 +124,32 @@ fn a_v1_mount_record_decodes_and_the_remaining_reserve_is_checked() {
     let mut bad = v1.clone();
     bad[14] = 1;
     assert_eq!(NsMountEntry::decode(&bad), Err("proc_mig: malformed mount record"));
+}
+
+/// 8192 mount entries is the cap and fits one write with typical paths;
+/// the same count with 255-byte paths is over MAX_SNAP_BYTES and refused
+/// whole, never truncated.
+#[test]
+fn the_mount_cap_is_8192_and_an_over_long_snapshot_is_refused() {
+    assert_eq!(MAX_SNAP_NS_MOUNTS, 8192);
+    assert_eq!(MAX_SNAP_BYTES, 1024 * 1024 - port::devmnt::IOHDRSZ);
+    let full = data(mounts(8192, 0), Vec::new());
+    let blob = encode_proc_snap(&full).unwrap();
+    assert!(blob.len() <= MAX_SNAP_BYTES as usize);
+    assert_eq!(decode(&blob).2, full.ns_mounts);
+
+    let long = |n: u32| {
+        let mut m = mounts(n, 0);
+        for e in &mut m {
+            e.spec.resize(255, b'x');
+            e.mount_point.resize(255, b'y');
+        }
+        data(m, Vec::new())
+    };
+    assert_eq!(encode_proc_snap(&long(8192)), Err(ESNAPTOOBIG));
+    assert!(ESNAPTOOBIG.contains(&MAX_SNAP_BYTES.to_string()), "the error names the limit");
+    assert!(encode_proc_snap(&long(1900)).unwrap().len() <= MAX_SNAP_BYTES as usize);
+    assert_eq!(encode_proc_snap(&long(2000)), Err(ESNAPTOOBIG));
 }
 
 #[test]

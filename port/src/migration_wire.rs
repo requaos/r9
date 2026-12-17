@@ -75,7 +75,10 @@ pub const MAX_DIRTY_SEGMENTS: u16 = 256;
 pub const MAX_ROARING_STREAM_BYTES: u32 = 8 * 1024 * 1024;
 pub const MAX_SNAP_THREADS: u16 = 256;
 pub const MAX_SNAP_FDS: u16 = 4096;
-pub const MAX_SNAP_NS_MOUNTS: u16 = 512;
+pub const MAX_SNAP_NS_MOUNTS: u16 = 8192;
+/// The longest `R9PSNAP1` stream: the target installs a snapshot in one
+/// Twrite, and devmnt's msize ceiling is 1 MiB less IOHDRSZ (24).
+pub const MAX_SNAP_BYTES: u32 = 1024 * 1024 - 24;
 pub const MAX_GPU_RESOURCES: u32 = 4096;
 pub const MAX_VENUS_REPLAY_BYTES: u32 = 16 * 1024 * 1024;
 pub const MAX_VM_VCPUS: u16 = 64;
@@ -582,6 +585,14 @@ impl ProcSnapHeader {
 
     pub fn decode(buf: &[u8]) -> Result<Self, MigWireError> {
         Self::decode_versioned(buf).map(|(hdr, _)| hdr)
+    }
+
+    /// The whole stream's length as this header declares it.
+    pub fn stream_len(&self) -> u64 {
+        Self::LEN as u64
+            + self.ureg_blob_bytes as u64
+            + self.fd_count as u64 * SnapFdRecord::LEN as u64
+            + self.ns_blob_bytes as u64
     }
 
     /// The header and the version it was written as (1 or 2).

@@ -812,8 +812,8 @@ fn mig_wire_proc_snap_enforces_counts_and_alignments() {
     assert_eq!(hdr.validate(), Err(MigWireError::CountExceedsCeiling { count: 4097, max: 4096 }));
 
     let mut hdr = proc_snap();
-    hdr.ns_mount_count = 513;
-    assert_eq!(hdr.validate(), Err(MigWireError::CountExceedsCeiling { count: 513, max: 512 }));
+    hdr.ns_mount_count = 8193;
+    assert_eq!(hdr.validate(), Err(MigWireError::CountExceedsCeiling { count: 8193, max: 8192 }));
 
     let mut hdr = proc_snap();
     hdr.ureg_blob_bytes = 7;

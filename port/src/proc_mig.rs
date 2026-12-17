@@ -36,7 +36,7 @@ use crate::Result;
 use crate::mcslock::{Lock, LockNode};
 use crate::migration_wire::{
     DIRTY_FLAG_CLEARED_ON_READ, DIRTY_FLAG_FROZEN_FINAL, DIRTY_FLAG_HAS_SHARED_SEG, DirtyDomain,
-    DirtyMapHeader, DirtySegmentDesc, MAX_ROARING_STREAM_BYTES, MAX_SNAP_FDS, MAX_SNAP_NS_MOUNTS,
+    DirtyMapHeader, DirtySegmentDesc, MAX_ROARING_STREAM_BYTES, MAX_SNAP_BYTES, MAX_SNAP_FDS, MAX_SNAP_NS_MOUNTS,
     MAX_SNAP_THREADS, MigArch, PROC_SEC_NOSWAP, PROC_SEC_PRIVATE, ProcSnapHeader,
     RoaringContainerHdr, RoaringContainerKind, SEG_FLAG_SHARED, SEG_FLAG_VENTI_BACKED,
     SnapFdRecord, validate_dirty_segment_set,
@@ -530,8 +530,15 @@ pub fn encode_proc_snap_as(data: &ProcSnapData, version: u16) -> Result<Vec<u8>>
     out.extend_from_slice(&ureg_blob);
     out.extend_from_slice(&fd_records);
     out.extend_from_slice(&ns_blob);
+    if out.len() > MAX_SNAP_BYTES as usize {
+        return Err(ESNAPTOOBIG);
+    }
     Ok(out)
 }
+
+/// A snapshot too long for the one write a target installs it from.
+pub const ESNAPTOOBIG: &str = "proc_mig: snapshot over 1048552 bytes, one 1 MiB 9P write";
+const _: () = assert!(MAX_SNAP_BYTES == 1_048_552, "ESNAPTOOBIG names the limit");
 
 // ---------------------------------------------------------------------------
 // 8-byte padding

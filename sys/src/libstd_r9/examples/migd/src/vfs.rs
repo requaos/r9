@@ -430,6 +430,17 @@ impl<T: MigTarget> MigFs<T> {
             return Err("snap: shorter than ProcSnapHeader".to_string());
         }
         let header = ProcSnapHeader::decode(data).map_err(|e| format!("snap: {e:?}"))?;
+        let total = header.stream_len();
+        let limit = port::migration_wire::MAX_SNAP_BYTES;
+        if total > limit as u64 {
+            return Err(format!("snap: snapshot is {total} bytes, over the {limit}-byte one-write limit"));
+        }
+        if (data.len() as u64) < total {
+            return Err(format!(
+                "snap: snapshot is {total} bytes but the write carried {}; it must arrive in one write of at most {limit} bytes",
+                data.len()
+            ));
+        }
         let (fds, ns_start) = self.decode_fds(&header, data)?;
         let ns_len = header.ns_blob_bytes as usize;
         let ns_end =
