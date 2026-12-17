@@ -1,0 +1,2393 @@
+diff --git a/aarch64/src/aead_fault.rs b/aarch64/src/aead_fault.rs
+index cc779c33..99f0011f 100644
+--- a/aarch64/src/aead_fault.rs
++++ b/aarch64/src/aead_fault.rs
+@@ -159,6 +159,21 @@ pub fn sync_icache_user(va: usize, len: usize) {
+ pub struct KernelFrames;
+
+ impl port::pager_bridge::ArchFaultCommit for KernelFrames {
++    fn supports_ingress(&self) -> bool {
++        true
++    }
++
++    fn receive_private(
++        &self,
++        frame: &mut port::pager_bridge::PrivateFrame<'_, Self>,
++        fill: &mut port::pager_bridge::PageReceiver<'_>,
++    ) -> port::Result<port::chan::transport::VerifiedPage> {
++        let pa = u64::from(frame.pfn()) * PAGE_SIZE_4K as u64;
++        let dst = crate::fault::map_kernel_alias(port::mem::PhysAddr::new(pa))?;
++        // SAFETY: the guard exclusively owns this clean page and outlives the borrow.
++        fill(unsafe { &mut *dst.cast::<[u8; PAGE_SIZE_4K]>() })
++    }
++
+     fn read_cipher_frame(&self, cipher_pfn: u32, out_4k: &mut [u8; PAGE_SIZE_4K]) {
+         let pa = u64::from(cipher_pfn) * PAGE_SIZE_4K as u64;
+         let src = crate::fault::map_kernel_alias(port::mem::PhysAddr::new(pa))
+diff --git a/port/src/aead_loop.rs b/port/src/aead_loop.rs
+index 78c7a0d5..62a126ab 100644
+--- a/port/src/aead_loop.rs
++++ b/port/src/aead_loop.rs
+@@ -267,7 +267,7 @@ fn read_exact_deadline(link_or_io: &mut dyn MntIo, buf: &mut [u8], timeout_ms: u
+     let mut got = 0usize;
+     while got < buf.len() {
+         let n = link_or_io.read_deadline(&mut buf[got..], timeout_ms)? as usize;
+-        if n == 0 {
++        if n == 0 || n > buf.len() - got {
+             return Err("aeadloop: loopback eof before a message completed");
+         }
+         got += n;
+@@ -275,6 +275,25 @@ fn read_exact_deadline(link_or_io: &mut dyn MntIo, buf: &mut [u8], timeout_ms: u
+     Ok(())
+ }
+
++fn readv_exact(io: &mut dyn MntIo, mut bufs: &mut [&mut [u8]], timeout_ms: u64) -> Result<()> {
++    while !bufs.is_empty() {
++        let mut n = io.readv_deadline(bufs, timeout_ms)? as usize;
++        if n == 0 {
++            return Err("aeadloop: eof in sealed page");
++        }
++        while n > 0 {
++            let dst = bufs.first_mut().ok_or("aeadloop: invalid readv count")?;
++            if n < dst.len() {
++                *dst = &mut core::mem::take(dst)[n..];
++                break;
++            }
++            n -= dst.len();
++            bufs = &mut bufs[1..];
++        }
++    }
++    Ok(())
++}
++
+ fn read_link_exact(link: &LoopLink, from_server: bool, buf: &mut [u8]) -> Result<()> {
+     let mut got = 0usize;
+     while got < buf.len() {
+@@ -904,6 +923,26 @@ struct LoopMntIo {
+ }
+
+ impl MntIo for LoopMntIo {
++    fn supports_readv(&self) -> bool {
++        true
++    }
++
++    fn readv_deadline(&mut self, bufs: &mut [&mut [u8]], _timeout_ms: u64) -> Result<u64> {
++        let node = LockNode::new();
++        let mut queue = self.link.s2c.lock(&node);
++        let before = queue.len();
++        for dst in bufs {
++            let n = dst.len().min(queue.len());
++            for (byte, src) in dst.iter_mut().zip(queue.drain(..n)) {
++                *byte = src;
++            }
++            if queue.is_empty() {
++                break;
++            }
++        }
++        Ok((before - queue.len()) as u64)
++    }
++
+     fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
+         let node = LockNode::new();
+         let mut server = self.server.lock(&node);
+@@ -946,6 +985,36 @@ impl PendingNewFid {
+     }
+ }
+
++#[derive(Clone)]
++struct PendingPage {
++    tag: u16,
++    generation: u32,
++    handle: Option<[u8; 8]>,
++    first: usize,
++    pager: Arc<dyn BulkPagePager>,
++    done: Arc<SealedReadDone>,
++}
++
++enum Reply {
++    Plain(Vec<u8>),
++    Rekey(u16, Msg),
++    Cancelled,
++}
++
++enum ReplySession<'a> {
++    Reader(&'a Lock<Session>),
++    Pump(&'a mut Session),
++}
++
++impl ReplySession<'_> {
++    fn with<T>(&mut self, f: impl FnOnce(&mut Session) -> T) -> T {
++        match self {
++            Self::Reader(lock) => f(&mut lock.lock(&LockNode::new())),
++            Self::Pump(session) => f(session),
++        }
++    }
++}
++
+ /// The client's sealed state: the real `Session`, the client-fid to
+ /// server-handle map, the tags awaiting a new-fid reply, the raw link halves
+ /// the live re-key pump drives, and the factotum seam for each exchange.
+@@ -961,9 +1030,7 @@ pub(crate) struct ClientSealed {
+     volatility: Option<Arc<Volatility>>,
+     pending_fid: Lock<Vec<(u16, u32)>>,
+     tokens: Lock<Vec<(u32, [u8; 32])>>,
+-    /// Page-aligned reads awaiting sealed staging: tag, first vpage, pager,
+-    /// completion slot.
+-    sealed_reads: Lock<Vec<(u16, usize, Arc<dyn BulkPagePager>, Arc<SealedReadDone>)>>,
++    sealed_reads: Lock<Vec<PendingPage>>,
+     me: Lock<Weak<ClientSealed>>,
+ }
+
+@@ -1048,23 +1115,19 @@ impl ClientSealed {
+         Some(guard.remove(pos).1)
+     }
+
+-    fn has_sealed_read(&self, tag: u16) -> bool {
++    fn pending_page(&self, tag: u16) -> Option<PendingPage> {
+         let node = LockNode::new();
+-        self.sealed_reads
+-            .lock(&node)
+-            .iter()
+-            .any(|(pending, ..)| *pending == tag)
++        self.sealed_reads.lock(&node).iter().find(|read| read.tag == tag).cloned()
+     }
+
+-    fn take_sealed_read(
+-        &self,
+-        tag: u16,
+-    ) -> Option<(usize, Arc<dyn BulkPagePager>, Arc<SealedReadDone>)> {
++    fn claim_page(&self, read: &PendingPage) -> bool {
+         let node = LockNode::new();
+         let mut guard = self.sealed_reads.lock(&node);
+-        let pos = guard.iter().position(|(pending, ..)| *pending == tag)?;
+-        let (_, first, pager, done) = guard.remove(pos);
+-        Some((first, pager, done))
++        let Some(pos) = guard.iter().position(|r| Arc::ptr_eq(&r.done, &read.done)) else {
++            return false;
++        };
++        guard.swap_remove(pos);
++        true
+     }
+
+     /// Record a reply's qid, `EXT_QID_VOLATILITY` class, and `EXT_CAP_TOKEN`
+@@ -1142,10 +1205,14 @@ impl ClientSealed {
+             return;
+         }
+         let Ok(exts) = tlv::parse(ext_mask, tlvs) else { return };
+-        let Some(prio) = exts.stream_prio else { return };
+         let stream_id = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+         let node = LockNode::new();
+-        self.stream_credit.lock(&node).insert(stream_id, prio & 0x3fff_ffff);
++        let mut windows = self.stream_credit.lock(&node);
++        if let Some(prio) = exts.stream_prio {
++            windows.insert(stream_id, prio & 0x3fff_ffff);
++        } else {
++            windows.remove(&stream_id);
++        }
+     }
+
+     /// Reconstruct the plaintext frame a base `Mnt` expects and record a
+@@ -1163,28 +1230,122 @@ impl ClientSealed {
+         Ok(plain_frame(typ, tag, body))
+     }
+
+-    fn open_reply<'a>(&self, session: &mut Session, packet: &'a mut [u8]) -> Result<wire::Verified<'a>> {
+-        let tag = u16::from_le_bytes([packet[5], packet[6]]);
+-        let stage = packet[4] == wire::RREAD && wire::FrameFlags::is_page_aligned(packet[7])
+-            && self.has_sealed_read(tag);
+-        let verified = if stage {
+-            let packet = wire::Unverified::new(packet, session.msize())?;
+-            session.open_lane(MeshLane::BulkPage, packet, NOW, false)
++    fn read_reply(&self, io: &mut dyn MntIo, mut rx: ReplySession<'_>, timeout: u64) -> Result<Reply> {
++        let mut fixed = [0u8; chan::MIN_PACKET_LEN];
++        // A timeout before byte zero leaves the stream at a message boundary.
++        let got = io.read_deadline(&mut fixed[..4], timeout)? as usize;
++        let result = if (1..=4).contains(&got) {
++            read_exact_deadline(io, &mut fixed[got..4], timeout)
++                .and_then(|()| self.receive_reply(io, &mut rx, timeout, fixed))
+         } else {
+-            let lane = session.reply_lane(packet);
+-            session.receive_lane(packet, NOW, lane)
+-        }.map_err(|_| "aeadloop: client receive failed")?;
+-        if let Some((first, pager, done)) = self.take_sealed_read(verified.header().tag) {
+-            let result = if !stage || verified.body().len() > 4 + PAGE_LEN {
+-                Err("aeadloop: expected one sealed Rread page")
+-            } else {
+-                pager.stage_bulk(session, &verified, verified.body(), first)
+-            };
+-            done.complete(result);
+-        } else if stage {
+-            return Err("aeadloop: sealed read cancelled");
++            Err("aeadloop: invalid sealed read or EOF")
++        };
++        if result.is_err() {
++            rx.with(Session::teardown);
++        }
++        result
++    }
++
++    fn receive_reply(
++        &self, io: &mut dyn MntIo, rx: &mut ReplySession<'_>, timeout: u64,
++        mut fixed: [u8; chan::MIN_PACKET_LEN],
++    ) -> Result<Reply> {
++        let size = rx.with(|s| s.frame_len(fixed[..4].try_into().unwrap()))
++            .map_err(|_| "aeadloop: bad sealed reply length")?;
++        read_exact_deadline(io, &mut fixed[4..chan::HEADER_LEN], timeout)?;
++        let raw = wire::Header::decode(fixed[..chan::HEADER_LEN].try_into().unwrap());
++        wire::check_header(&raw, size)?;
++        let mut extended;
++        let control = if raw.ext_len == 0 {
++            &mut fixed[..]
++        } else {
++            extended = alloc::vec![0; chan::MIN_PACKET_LEN + usize::from(raw.ext_len)];
++            #[cfg(test)]
++            crate::pager_bridge::ingress_meter::record(extended.capacity(), 0);
++            extended[..chan::HEADER_LEN].copy_from_slice(&fixed[..chan::HEADER_LEN]);
++            &mut extended[..]
++        };
++        read_exact_deadline(io, &mut control[chan::HEADER_LEN..], timeout)?;
++        let (lane, header, body_len) = rx.with(|s| s.reply_header(control, NOW))
++            .map_err(|_| "aeadloop: bad sealed reply header")?;
++        let tag = header.tag;
++        let pending = self.pending_page(tag);
++        let stage = pending.is_some() && header.typ == wire::RREAD
++            && wire::FrameFlags::is_page_aligned(header.flags);
++        let staged_reply = || Reply::Plain(plain_frame(wire::RREAD, tag, &0u32.to_le_bytes()));
++        if let Some(read) = &pending && stage {
++            let len = body_len.checked_sub(4).ok_or("aeadloop: missing Rread prefix")?;
++            if lane != MeshLane::BulkPage || !read.done.accepts(len)
++                || header.flags & wire::FrameFlags::REKEY_EXCHANGE != 0
++                || read.handle != Some(header.fid_handle) || read.generation != rx.with(|s| s.recv_generation())
++            {
++                return Err("aeadloop: sealed Rread outside registered batch");
++            }
++            // Only a single page has a private receive slot; larger batches use stage_bulk.
++            if read.done.requested_bytes() == PAGE_LEN && io.supports_readv() {
++                let mut claimed = None;
++                let result = read.pager.receive_page(read.first, &mut |frame| {
++                    let mut count = [0; 4];
++                    let mut trailer = [0; chan::PAYLOAD_MAC_LEN];
++                    let data = &mut frame[..len];
++                    readv_exact(io, &mut [&mut count, data, &mut trailer], timeout)?;
++                    rx.with(|session| {
++                        let page = session.open_page(control, count, data, &trailer, NOW)
++                            .map_err(|_| "aeadloop: bad sealed page")?;
++                        claimed = Some(self.claim_page(read));
++                        if claimed == Some(false) || page.generation != read.generation {
++                            return Err("aeadloop: sealed read cancelled");
++                        }
++                        Ok(page)
++                    })
++                });
++                if let Some(result) = result {
++                    match claimed {
++                        None => return Err(result.err().unwrap_or("aeadloop: incomplete page ingress")),
++                        Some(false) => return Ok(Reply::Cancelled),
++                        Some(true) => read.done.complete(result),
++                    }
++                    return Ok(staged_reply());
++                }
++            }
++        }
++
++        let mut packet = alloc::vec![0; size];
++        #[cfg(test)]
++        crate::pager_bridge::ingress_meter::record(packet.capacity(), 0);
++        packet[..control.len()].copy_from_slice(control);
++        read_exact_deadline(io, &mut packet[control.len()..], timeout)?;
++        let verified = rx.with(|session| {
++            let packet = wire::Unverified::new(&mut packet, session.msize())?;
++            let verified = session.open_lane(lane, packet, NOW, !stage)
++                .map_err(|_| "aeadloop: client receive failed")?;
++            if let Some(read) = pending {
++                if !self.claim_page(&read) {
++                    return Ok(None);
++                }
++                let result = if stage && session.recv_generation() == read.generation {
++                    read.pager.stage_bulk(session, &verified, verified.body(), read.first)
++                } else {
++                    Err("aeadloop: expected a matching sealed Rread")
++                };
++                read.done.complete(result);
++            }
++            Ok(Some(verified))
++        })?;
++        let Some(verified) = verified else { return Ok(Reply::Cancelled) };
++        if stage {
++            return Ok(staged_reply());
++        }
++        let body = verified.body();
++        self.record_credit(header.typ, body, header.ext_mask, verified.tlvs());
++        self.record_meta(header.typ, tag, body, header.ext_mask, verified.tlvs());
++        if matches!(rx, ReplySession::Pump(_)) {
++            let message = msg::decode_body(header.typ, body)?;
++            if is_rekey_traffic(tag, &message) {
++                return Ok(Reply::Rekey(tag, message));
++            }
+         }
+-        Ok(verified)
++        self.absorb_frame(header.typ, tag, header.fid_handle, body).map(Reply::Plain)
+     }
+
+     /// Read one sealed frame.  Re-key traffic is returned to the pump; an
+@@ -1196,38 +1357,11 @@ impl ClientSealed {
+         on_plain: &mut dyn FnMut(Vec<u8>),
+     ) -> Result<(u16, Msg)> {
+         loop {
+-            let mut prefix = [0u8; 4];
+-            read_exact(io, &mut prefix)?;
+-            let len = session
+-                .frame_len(&prefix)
+-                .map_err(|_| "aeadloop: bad re-key reply length")?;
+-            let mut packet = alloc::vec![0u8; len];
+-            packet[..4].copy_from_slice(&prefix);
+-            read_exact(io, &mut packet[4..])?;
+-            let (typ, tag, handle, body, ext_mask, tlvs) = {
+-                let verified = self.open_reply(session, &mut packet)?;
+-                let header = *verified.header();
+-                if verified.deferred_bulk() {
+-                    on_plain(plain_frame(wire::RREAD, header.tag, &0u32.to_le_bytes()));
+-                    continue;
+-                }
+-                (
+-                    header.typ,
+-                    header.tag,
+-                    header.fid_handle,
+-                    verified.body().to_vec(),
+-                    header.ext_mask,
+-                    verified.tlvs().to_vec(),
+-                )
+-            };
+-            self.record_credit(typ, &body, ext_mask, &tlvs);
+-            self.record_meta(typ, tag, &body, ext_mask, &tlvs);
+-            let message = msg::decode_body(typ, &body)?;
+-            if is_rekey_traffic(tag, &message) {
+-                return Ok((tag, message));
++            match self.read_reply(io, ReplySession::Pump(session), 0)? {
++                Reply::Plain(frame) => on_plain(frame),
++                Reply::Rekey(tag, message) => return Ok((tag, message)),
++                Reply::Cancelled => continue,
+             }
+-            let frame = self.absorb_frame(typ, tag, handle, &body)?;
+-            on_plain(frame);
+         }
+     }
+ }
+@@ -1308,18 +1442,35 @@ impl SealedTransport for ClientSealed {
+         first_vpage: usize,
+         pager: Arc<dyn BulkPagePager>,
+     ) -> Result<Arc<SealedReadDone>> {
+-        let done = Arc::new(SealedReadDone::new());
++        self.begin_sealed_batch(tag, first_vpage, pager, 1, true)
++    }
++
++    fn begin_sealed_batch(
++        &self,
++        tag: u16,
++        first_vpage: usize,
++        pager: Arc<dyn BulkPagePager>,
++        pages: u32,
++        allow_tail: bool,
++    ) -> Result<Arc<SealedReadDone>> {
++        if pages == 0 || pages > crate::devmnt::BULK_BATCH_BYTES / PAGE_LEN as u32 {
++            return Err("aeadloop: invalid sealed page count");
++        }
++        let done = Arc::new(SealedReadDone::batch(pages, allow_tail));
+         let node = LockNode::new();
++        let generation = self.session.lock(&node).recv_generation();
+         let mut reads = self.sealed_reads.lock(&node);
+-        if reads.iter().any(|(pending, ..)| *pending == tag) {
++        if reads.iter().any(|r| r.tag == tag) {
+             return Err("aeadloop: tag already awaits a sealed read");
+         }
+-        reads.push((tag, first_vpage, pager, Arc::clone(&done)));
++        reads.push(PendingPage {
++            tag, generation, handle: None, first: first_vpage, pager, done: Arc::clone(&done),
++        });
+         Ok(done)
+     }
+
+     fn cancel_sealed_read(&self, tag: u16) {
+-        let _ = self.take_sealed_read(tag);
++        self.sealed_reads.lock(&LockNode::new()).retain(|r| r.tag != tag);
+     }
+
+     fn bulkpage_mount(&self) -> Option<(u16, u32, [crypto::lane::LaneKeys; MeshLane::COUNT])> {
+@@ -1327,7 +1478,7 @@ impl SealedTransport for ClientSealed {
+         let session = self.session.lock(&node);
+         Some((
+             crate::pager_bridge::DEFAULT_MOUNT_ID,
+-            session.generation(),
++            session.recv_generation(),
+             session.recv_keys_snapshot(),
+         ))
+     }
+@@ -1406,10 +1557,13 @@ impl RekeyPump for ClientSealed {
+             let guard = self.raw_r.lock(&node);
+             Arc::clone(&*guard)
+         };
++        let read_node = LockNode::new();
++        let session_node = LockNode::new();
++        let exchange_node = LockNode::new();
+         let mut raw_w = raw_w.lock(&node);
+-        let mut raw_r = raw_r.lock(&node);
+-        let mut session = self.session.lock(&node);
+-        let mut exchange_guard = self.exchange.lock(&node);
++        let mut raw_r = raw_r.lock(&read_node);
++        let mut session = self.session.lock(&session_node);
++        let mut exchange_guard = self.exchange.lock(&exchange_node);
+         let Some(rpc) = exchange_guard.as_mut() else {
+             return Err("aeadloop: re-key without a factotum exchange");
+         };
+@@ -1499,6 +1653,20 @@ impl MntIo for SealedWriteIo {
+         let packet = {
+             let node = LockNode::new();
+             let mut session = self.sealed.session.lock(&node);
++            if typ == wire::TREAD
++                && let Some(read) = self.sealed.sealed_reads.lock(&LockNode::new()).iter_mut().find(|r| r.tag == tag)
++            {
++                let Msg::Tread { fid, offset, count } = msg::decode_body(typ, body)? else {
++                    return Err("aeadloop: malformed sealed read");
++                };
++                if !offset.is_multiple_of(PAGE_LEN as u64) || count as usize != read.done.requested_bytes()
++                    || !self.sealed.page_aligned(fid) || read.generation != session.recv_generation()
++                    || read.handle.is_some()
++                {
++                    return Err("aeadloop: invalid sealed read context");
++                }
++                read.handle = Some(handle);
++            }
+             let lane = if typ == wire::TSTREAM { MeshLane::BulkPage } else { MeshLane::Control };
+             session
+                 .seal_lane(lane, typ, tag, handle, &exts, &wire_body, NOW)
+@@ -1562,45 +1730,12 @@ impl SealedReadIo {
+     /// (`0` = the transport's own), open it, and enqueue the reconstructed
+     /// plaintext 9P frame (recording a new-fid reply's handle).
+     fn pull_one_deadline(&mut self, timeout_ms: u64) -> Result<()> {
+-        let mut prefix = [0u8; 4];
+-        let len = {
+-            let node = LockNode::new();
+-            let mut inner = self.inner.lock(&node);
+-            read_exact_deadline(&mut **inner, &mut prefix, timeout_ms)?;
+-            let mut session = self.sealed.session.lock(&node);
+-            session.frame_len(&prefix).map_err(|_| "aeadloop: bad sealed reply length")?
+-        };
+-        let mut packet = alloc::vec![0u8; len];
+-        packet[..4].copy_from_slice(&prefix);
+-        {
+-            let node = LockNode::new();
+-            let mut inner = self.inner.lock(&node);
+-            read_exact_deadline(&mut **inner, &mut packet[4..], timeout_ms)?;
+-        }
+-        let (typ, tag, handle, body, ext_mask, tlvs) = {
+-            let node = LockNode::new();
+-            let mut session = self.sealed.session.lock(&node);
+-            let verified = self.sealed.open_reply(&mut session, &mut packet)?;
+-            let header = *verified.header();
+-            if verified.deferred_bulk() {
+-                let frame = plain_frame(wire::RREAD, header.tag, &0u32.to_le_bytes());
+-                self.sealed.plain.lock(&node).extend(frame);
+-                return Ok(());
+-            }
+-            (
+-                header.typ,
+-                header.tag,
+-                header.fid_handle,
+-                verified.body().to_vec(),
+-                header.ext_mask,
+-                verified.tlvs().to_vec(),
+-            )
+-        };
+-        self.sealed.record_credit(typ, &body, ext_mask, &tlvs);
+-        self.sealed.record_meta(typ, tag, &body, ext_mask, &tlvs);
+-        let frame = self.sealed.absorb_frame(typ, tag, handle, &body)?;
+         let node = LockNode::new();
+-        self.sealed.plain.lock(&node).extend(frame);
++        let mut inner = self.inner.lock(&node);
++        let rx = ReplySession::Reader(&self.sealed.session);
++        if let Reply::Plain(frame) = self.sealed.read_reply(&mut **inner, rx, timeout_ms)? {
++            self.sealed.plain.lock(&LockNode::new()).extend(frame);
++        }
+         Ok(())
+     }
+ }
+@@ -1789,7 +1924,7 @@ pub(crate) fn finish_mount_noise(
+ /// The fresh SealRebind: negotiate, finish the plain afid exchange and the
+ /// Noise handshake over new halves, swap the live mount's transport in place,
+ /// replay `Treclaim` for every active handle, and resume every open
+-/// `Tstream` at its last committed 4 KiB cursor.
++/// `Tstream` at its last committed byte cursor.
+ pub(crate) fn rebind_mount(
+     mnt: &Mnt,
+     io_r: alloc::boxed::Box<dyn MntIo>,
+@@ -1962,6 +2097,12 @@ pub fn attach_root(spec: &[u8]) -> Result<Chan> {
+     crate::devmnt::clone_chan(&root)
+ }
+
++#[cfg(test)]
++mod batching;
++
++#[cfg(test)]
++mod ingress_tests;
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/port/src/aead_loop/batching.rs b/port/src/aead_loop/batching.rs
+new file mode 100644
+index 00000000..9e4683ec
+--- /dev/null
++++ b/port/src/aead_loop/batching.rs
+@@ -0,0 +1,402 @@
++use super::*;
++use crate::devmnt::{self, ClientBootstrapDriver, MntAuthError};
++use crate::exportfs::{ExportSession, ServerBootstrapDriver, SimpleVfs};
++use crate::pager_bridge::{
++    AeadBackingTable, ArchFaultCommit, IngressFrameSink, SealedSegmentPager,
++};
++use std::sync::Mutex;
++
++struct Exchange;
++
++impl FactotumRpcChan for Exchange {
++    fn rpc(&mut self, _: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
++        Err(MntAuthError::Protocol)
++    }
++
++    fn begin(&mut self, _: Role) -> core::result::Result<Vec<u8>, MntAuthError> {
++        Ok(CLIENT_EXCHANGE.to_vec())
++    }
++
++    fn exchange(&mut self, _: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
++        Ok(SERVER_EXCHANGE.to_vec())
++    }
++
++    fn session_secret(&mut self) -> core::result::Result<Key, MntAuthError> {
++        Ok(test_secret())
++    }
++}
++
++struct File {
++    tree: SimpleVfs,
++    calls: Vec<(u64, usize)>,
++    write_limit: usize,
++    volatile: bool,
++}
++
++impl ExportVfs for File {
++    fn root_qid(&self) -> Qid {
++        self.tree.root_qid()
++    }
++
++    fn walk(&mut self, from: &Qid, name: &[u8]) -> Result<Qid> {
++        self.tree.walk(from, name)
++    }
++
++    fn volatility(&self, _: &Qid) -> VolatilityClass {
++        if self.volatile { VolatilityClass::Volatile } else { VolatilityClass::Immutable }
++    }
++
++    fn read(&mut self, qid: &Qid, offset: u64, count: u32) -> Result<Vec<u8>> {
++        self.calls.push((offset, count as usize));
++        self.tree.read(qid, offset, count)
++    }
++
++    fn write(&mut self, qid: &Qid, offset: u64, data: &[u8]) -> Result<u32> {
++        self.calls.push((offset, data.len()));
++        self.tree.write(qid, offset, &data[..data.len().min(self.write_limit)])
++    }
++}
++
++struct Peer {
++    session: Box<ExportSession>,
++    file: File,
++    rx: VecDeque<u8>,
++    requests: Vec<usize>,
++    replies: Vec<usize>,
++    direct_lengths: Vec<usize>,
++}
++
++struct Link(Arc<Mutex<Peer>>);
++
++impl MntIo for Link {
++    fn supports_readv(&self) -> bool { true }
++
++    fn readv_deadline(&mut self, bufs: &mut [&mut [u8]], _: u64) -> Result<u64> {
++        assert_eq!(bufs.len(), 3);
++        let mut peer = self.0.lock().unwrap();
++        peer.direct_lengths.push(bufs[1].len());
++        let mut used = 0;
++        for dst in bufs.iter_mut().flat_map(|b| b.iter_mut()) {
++            *dst = peer.rx.pop_front().expect("complete exported response");
++            used += 1;
++        }
++        Ok(used)
++    }
++
++    fn read_some(&mut self, buf: &mut [u8]) -> Result<u64> {
++        let mut peer = self.0.lock().unwrap();
++        let n = buf.len().min(peer.rx.len());
++        for (dst, byte) in buf.iter_mut().zip(peer.rx.drain(..n)) {
++            *dst = byte;
++        }
++        Ok(n as u64)
++    }
++
++    fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
++        let mut peer = self.0.lock().unwrap();
++        let Peer { session, file, rx, requests, replies, .. } = &mut *peer;
++        assert!(buf.len() <= session.msize() as usize);
++        if buf[4] == wire::TSTREAM {
++            requests.push(buf.len());
++        }
++        for reply in session.handle_packet(&mut buf.to_vec(), file, NOW, &mut Exchange).unwrap() {
++            assert!(reply.len() <= session.msize() as usize);
++            if reply[4] == wire::RSTREAM {
++                replies.push(reply.len());
++            }
++            rx.extend(reply);
++        }
++        Ok(buf.len() as u64)
++    }
++}
++
++fn mount(msize: u32, rekey_after_packets: u64, volatile: bool) -> (Chan, Arc<Mutex<Peer>>) {
++    let config = TransportConfig { msize, rekey_after_packets, ..TransportConfig::default() };
++    let mut server = ServerBootstrapDriver::new(1, config);
++    let mut client = ClientBootstrapDriver::new(Role::Client, config);
++    let version = Msg::Tversion { msize, version: chan::VERSION_AEAD.to_vec() };
++    let mut session = None;
++    for frame in [
++        plain_frame(wire::TVERSION, chan::NOTAG, &encoded_body(&version).unwrap()),
++        tauth_frame().unwrap(),
++        twrite_frame(CLIENT_EXCHANGE).unwrap(),
++        tread_frame().unwrap(),
++    ] {
++        client.absorb(&frame);
++        let (reply, ready, _) = server.on_plain_frame(&frame, &mut Exchange).unwrap();
++        client.absorb(&reply);
++        session = ready;
++    }
++    let mut tree = SimpleVfs::new();
++    tree.add_file(b"file", &[]);
++    let peer = Arc::new(Mutex::new(Peer {
++        session: session.unwrap(),
++        file: File { tree, calls: Vec::new(), write_limit: usize::MAX, volatile },
++        rx: VecDeque::new(),
++        requests: Vec::new(),
++        replies: Vec::new(),
++        direct_lengths: Vec::new(),
++    }));
++    let mnt = wrap_sealed(
++        client.finish(test_secret()),
++        Some(Box::new(Exchange)),
++        Box::new(Link(peer.clone())),
++        Box::new(Link(peer.clone())),
++        msize,
++    );
++    let root = devmnt::attach(&mnt, b"").unwrap();
++    (devmnt::walk(&root, b"file").unwrap(), peer)
++}
++
++#[test]
++fn measured_stream_round_trips() {
++    for (msize, len) in [
++        (8192, 1 << 20),
++        (65536, 1 << 20),
++        (512, 1 << 20),
++        (256, 1),
++        (512, 4097),
++        (8192, 4096),
++        (8192, 4097),
++        (65536, 0),
++    ] {
++        let (file, peer) = mount(msize, 1 << 48, false);
++        let mnt = file.mnt.as_ref().unwrap();
++        let fid = **file.mnt_fid.as_ref().unwrap();
++        let bytes: Vec<_> = (0..len).map(|i| (i % 251) as u8).collect();
++        for flags in [msg::STREAM_OPEN_WRITE, msg::STREAM_OPEN_READ] {
++            mnt.stream_open(fid, 1, flags).unwrap();
++            if flags == msg::STREAM_OPEN_WRITE {
++                assert_eq!(mnt.stream_write(fid, 1, 0, &bytes).unwrap(), len);
++            } else {
++                let mut offset = 0;
++                while offset < len {
++                    let data = mnt.stream_read(fid, 1, offset as u64, len - offset).unwrap();
++                    assert!(!data.is_empty());
++                    assert_eq!(data, bytes[offset as usize..][..data.len()]);
++                    offset += data.len() as u32;
++                }
++            }
++            mnt.stream_fin(fid, 1).unwrap();
++            let mut p = peer.lock().unwrap();
++            let data = p.file.calls.len();
++            let credit = p.requests.len() - data - 2;
++            let prefix = if flags == msg::STREAM_OPEN_WRITE { 104 } else { 100 };
++            let capacity = (msize - prefix).min(32768);
++            assert_eq!(data, len.div_ceil(capacity) as usize);
++            assert_eq!(credit, 0);
++            assert_eq!(p.replies.len(), p.requests.len());
++            assert_eq!(
++                p.requests.iter().chain(&p.replies).sum::<usize>(),
++                len as usize + 204 * (data + 2)
++            );
++            std::println!(
++                "msize={msize} bytes={len} flags={flags} data={data} credit={credit} T={} R={} wire={}",
++                p.requests.len(),
++                p.replies.len(),
++                p.requests.iter().chain(&p.replies).sum::<usize>()
++            );
++            p.file.calls.clear();
++            p.requests.clear();
++            p.replies.clear();
++        }
++    }
++}
++
++#[test]
++fn short_write_resumes_at_its_exact_cursor_and_keeps_the_suffix() {
++    let (file, peer) = mount(65536, 1 << 48, false);
++    let mnt = file.mnt.as_ref().unwrap();
++    let fid = **file.mnt_fid.as_ref().unwrap();
++    let bytes = [vec![7; 8193], vec![0; 3]].concat();
++    mnt.stream_open(fid, 1, msg::STREAM_OPEN_WRITE).unwrap();
++    mnt.stream_write(fid, 1, 0, &vec![9; bytes.len() + 1]).unwrap();
++    mnt.stream_fin(fid, 1).unwrap();
++    assert_eq!(mnt.read(fid, 0, 4096).unwrap(), vec![9; 4096]);
++    peer.lock().unwrap().file.write_limit = 4097;
++    mnt.stream_open(fid, 1, msg::STREAM_OPEN_WRITE | msg::STREAM_OPEN_READ).unwrap();
++    assert_eq!(mnt.stream_write(fid, 1, 0, &bytes).unwrap(), 4097);
++    assert_eq!(mnt.read(fid, 0, 4096).unwrap(), bytes[..4096]);
++    assert_eq!(mnt.stream_read(fid, 1, 4096, 2).unwrap(), [7, 9]);
++    assert_eq!(mnt.stream_committed(fid, 1), 4097);
++    peer.lock().unwrap().file.write_limit = 0;
++    assert!(mnt.stream_write(fid, 1, 4097, &bytes[4097..]).is_err());
++    assert_eq!(mnt.stream_committed(fid, 1), 4097);
++    assert_eq!(mnt.reopen_streams().unwrap(), 1);
++    peer.lock().unwrap().file.write_limit = usize::MAX;
++    assert_eq!(mnt.stream_write(fid, 1, 0, &bytes).unwrap(), bytes.len() as u32 - 4097);
++    assert_eq!(mnt.stream_write(fid, 1, 0, &bytes).unwrap(), 0);
++    assert_eq!(mnt.stream_read(fid, 1, 0, 32768).unwrap(), [bytes, vec![9]].concat());
++    assert_eq!(mnt.stream_committed(fid, 1), 8196);
++}
++
++#[test]
++fn volatile_batches_fit_both_tlvs_and_stop_after_a_short_read() {
++    let (file, peer) = mount(8192, 1 << 48, true);
++    let mnt = file.mnt.as_ref().unwrap();
++    let fid = **file.mnt_fid.as_ref().unwrap();
++    let bytes = [vec![4; 8076], vec![0; 3]].concat();
++    mnt.stream_open(fid, 1, msg::STREAM_OPEN_WRITE).unwrap();
++    assert_eq!(mnt.stream_write(fid, 1, 0, &bytes).unwrap(), 8079);
++    assert_eq!(mnt.stream_write(fid, 1, 8079, &[0]).unwrap(), 1);
++    mnt.stream_fin(fid, 1).unwrap();
++    mnt.stream_open(fid, 2, msg::STREAM_OPEN_READ).unwrap();
++    assert!(mnt.stream_read(fid, 2, 0, 0).unwrap().is_empty());
++    assert_eq!(mnt.stream_read(fid, 2, 0, u32::MAX).unwrap(), bytes[..8076]);
++    assert_eq!(mnt.stream_read(fid, 2, 8076, 8192).unwrap(), [0; 4]);
++    assert_eq!(mnt.stream_committed(fid, 2), 8080);
++    assert!(mnt.stream_read(fid, 2, 8080, 8192).unwrap().is_empty());
++    assert_eq!(mnt.stream_committed(fid, 2), 8080);
++    let p = peer.lock().unwrap();
++    assert_eq!(
++        p.file.calls,
++        [(0, 8072), (8072, 7), (8079, 1), (0, 8076), (8076, 8076), (8080, 8076)]
++    );
++    assert_eq!(p.requests[1], 8192);
++    assert_eq!(&p.replies[6..], &[8192, 120, 116]);
++}
++
++#[test]
++fn stream_rekeys_between_batches() {
++    let (file, peer) = mount(16384, 8, false);
++    let mnt = file.mnt.as_ref().unwrap();
++    let fid = **file.mnt_fid.as_ref().unwrap();
++    let bytes: Vec<_> = (0..150_003).map(|n| (n % 251) as u8).collect();
++    mnt.stream_open(fid, 1, msg::STREAM_OPEN_WRITE).unwrap();
++    assert_eq!(mnt.stream_write(fid, 1, 0, &bytes).unwrap(), bytes.len() as u32);
++    assert_eq!(mnt.stream_committed(fid, 1), bytes.len() as u64);
++    assert_eq!(peer.lock().unwrap().session.session_mut().generation(), 1);
++    mnt.stream_fin(fid, 1).unwrap();
++    mnt.stream_open(fid, 2, msg::STREAM_OPEN_READ).unwrap();
++    let mut got = Vec::new();
++    while got.len() < bytes.len() {
++        let chunk = mnt.stream_read(fid, 2, got.len() as u64, 32768).unwrap();
++        assert!(!chunk.is_empty());
++        got.extend(chunk);
++    }
++    assert_eq!(got, bytes);
++    assert!(peer.lock().unwrap().session.session_mut().generation() >= 2);
++}
++
++#[derive(Default)]
++struct Frames(Mutex<Vec<[u8; PAGE_LEN]>>);
++
++impl IngressFrameSink for Frames {
++    fn write_cipher_frame(&self, pfn: u32, page: &[u8; PAGE_LEN]) {
++        self.0.lock().unwrap()[pfn as usize] = *page;
++    }
++}
++
++impl ArchFaultCommit for Frames {
++    fn supports_ingress(&self) -> bool { true }
++
++    fn receive_private(
++        &self,
++        frame: &mut crate::pager_bridge::PrivateFrame<'_, Self>,
++        fill: &mut crate::pager_bridge::PageReceiver<'_>,
++    ) -> Result<crate::chan::transport::VerifiedPage> {
++        fill(&mut self.0.lock().unwrap()[frame.pfn() as usize])
++    }
++
++    fn alloc_cipher_frame(&self) -> Option<u32> {
++        let mut frames = self.0.lock().unwrap();
++        frames.push([0; PAGE_LEN]);
++        Some(frames.len() as u32 - 1)
++    }
++
++    fn read_cipher_frame(&self, pfn: u32, page: &mut [u8; PAGE_LEN]) {
++        *page = self.0.lock().unwrap()[pfn as usize];
++    }
++
++    fn write_cipher_frame(&self, pfn: u32, page: &[u8; PAGE_LEN]) {
++        IngressFrameSink::write_cipher_frame(self, pfn, page);
++    }
++
++    fn commit_dual_path_and_scrub(&self, pfn: u32, page: &[u8; PAGE_LEN], _: usize) {
++        IngressFrameSink::write_cipher_frame(self, pfn, page);
++    }
++}
++
++#[test]
++fn sealed_mebibyte_uses_only_whole_page_requests() {
++    for (msize, pairs) in [(512, 0), (4175, 0), (4176, 256), (8192, 256), (65536, 32)] {
++        let (file, peer) = mount(msize, 1 << 48, false);
++        let mnt = file.mnt.as_ref().unwrap();
++        let fid = **file.mnt_fid.as_ref().unwrap();
++        if pairs != 0 {
++            mnt.stream_open(fid, 1, msg::STREAM_OPEN_WRITE).unwrap();
++            mnt.stream_write(fid, 1, 0, &vec![1; 1 << 20]).unwrap();
++        }
++        let (id, gen_id, keys) = mnt.sealed_transport().unwrap().bulkpage_mount().unwrap();
++        let frames = Arc::new(Frames::default());
++        let pager = Arc::new(SealedSegmentPager::new(
++            id,
++            0,
++            0,
++            Arc::new(AeadBackingTable::<256>::new()),
++            gen_id,
++            keys,
++            frames.clone(),
++            true,
++        ));
++        peer.lock().unwrap().file.calls.clear();
++        let staged = devmnt::read_sealed_pages(&file, 0, 256, pager.clone());
++        assert_eq!(staged.is_ok(), pairs != 0);
++        let p = peer.lock().unwrap();
++        assert_eq!(p.file.calls.len(), pairs);
++        assert_eq!(p.direct_lengths.len(), if pairs == 256 { 256 } else { 0 });
++        for (i, &(off, len)) in p.file.calls.iter().enumerate() {
++            assert_eq!(len, (1 << 20) / pairs);
++            assert_eq!(off as usize, i * len);
++        }
++        assert_eq!(frames.0.lock().unwrap().len(), if pairs == 0 { 0 } else { 256 });
++    }
++}
++
++#[test]
++fn sealed_run_bounds_the_last_destination_and_restarts_packet_counters() {
++    for (msize, run) in [(8192, 1), (16384, 3), (65536, 8)] {
++        let (file, peer) = mount(msize, 1 << 48, false);
++        let mnt = file.mnt.as_ref().unwrap();
++        let fid = **file.mnt_fid.as_ref().unwrap();
++        let bytes: Vec<_> = (0..9 * PAGE_LEN + 7).map(|n| (n % 251) as u8).collect();
++        mnt.stream_open(fid, 1, msg::STREAM_OPEN_WRITE).unwrap();
++        mnt.stream_write(fid, 1, 0, &bytes).unwrap();
++        let (id, gen_id, keys) = mnt.sealed_transport().unwrap().bulkpage_mount().unwrap();
++        let frames = Arc::new(Frames::default());
++        let pager = Arc::new(SealedSegmentPager::new(
++            id,
++            0,
++            0,
++            Arc::new(AeadBackingTable::<11>::new()),
++            gen_id,
++            keys,
++            frames.clone(),
++            true,
++        ));
++        peer.lock().unwrap().file.calls.clear();
++        let staged = devmnt::read_sealed_pages(&file, 0, 10, pager.clone()).unwrap();
++        assert_eq!(staged.data_len() as usize, (9 % run) * PAGE_LEN + 7);
++        assert_eq!(peer.lock().unwrap().file.calls.len(), 10usize.div_ceil(run));
++        let direct = peer.lock().unwrap().direct_lengths.clone();
++        match run {
++            1 => assert_eq!(direct, [vec![PAGE_LEN; 9], vec![7]].concat()),
++            3 => assert_eq!(direct, [7]),
++            8 => assert!(direct.is_empty()),
++            _ => unreachable!(),
++        }
++        assert!(pager.backing().sealed_ticket(10).is_none());
++        for i in 0..10 {
++            let ticket = pager.backing().sealed_ticket(i).unwrap();
++            assert_eq!(ticket.pkt_page_idx as usize, i % run);
++            let valid = if i == 9 { 7 } else { PAGE_LEN };
++            assert_eq!(ticket.valid_len as usize, valid);
++            pager.resolve(i * PAGE_LEN, 0).unwrap();
++            let page = frames.0.lock().unwrap()[ticket.cipher_pfn as usize];
++            assert_eq!(page[..valid], bytes[i * PAGE_LEN..][..valid]);
++            assert!(page[valid..].iter().all(|b| *b == 0));
++        }
++        assert!(devmnt::read_sealed_pages(&file, 9 * PAGE_LEN as u64, 2, pager.clone()).is_err());
++        assert_eq!(frames.0.lock().unwrap().len(), 10);
++    }
++}
+diff --git a/port/src/aead_loop/ingress_tests.rs b/port/src/aead_loop/ingress_tests.rs
+new file mode 100644
+index 00000000..e7477daa
+--- /dev/null
++++ b/port/src/aead_loop/ingress_tests.rs
+@@ -0,0 +1,328 @@
++use super::*;
++use crate::chan::transport::VerifiedPage;
++use crate::pager_bridge::{
++    AeadBackingTable, ArchFaultCommit, IngressFrameSink, PageReceiver, PrivateFrame,
++    SealedSegmentPager, ingress_meter,
++};
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
++
++#[repr(align(4096))]
++struct Frame([u8; PAGE_LEN]);
++
++struct Frames {
++    page: Mutex<Frame>,
++    allocations: AtomicUsize,
++    freed: AtomicUsize,
++    direct: AtomicUsize,
++    commits: AtomicUsize,
++}
++
++impl Frames {
++    fn new() -> Arc<Self> {
++        Arc::new(Self {
++            page: Mutex::new(Frame([0xad; PAGE_LEN])),
++            allocations: AtomicUsize::new(0),
++            freed: AtomicUsize::new(0),
++            direct: AtomicUsize::new(0),
++            commits: AtomicUsize::new(0),
++        })
++    }
++}
++
++impl ArchFaultCommit for Frames {
++    fn supports_ingress(&self) -> bool { true }
++
++    fn receive_private(
++        &self, frame: &mut PrivateFrame<'_, Self>, fill: &mut PageReceiver<'_>,
++    ) -> Result<VerifiedPage> {
++        assert_eq!(frame.pfn(), 99);
++        self.direct.fetch_add(1, Relaxed);
++        fill(&mut self.page.lock().unwrap().0)
++    }
++
++    fn alloc_cipher_frame(&self) -> Option<u32> {
++        assert_eq!(self.allocations.fetch_add(1, Relaxed), 0);
++        Some(99)
++    }
++
++    fn free_cipher_frame(&self, pfn: u32) {
++        assert_eq!(pfn, 99);
++        assert_eq!(self.freed.fetch_add(1, Relaxed), 0);
++    }
++
++    fn read_cipher_frame(&self, _: u32, out: &mut [u8; PAGE_LEN]) {
++        *out = self.page.lock().unwrap().0;
++    }
++
++    fn write_cipher_frame(&self, _: u32, page: &[u8; PAGE_LEN]) {
++        ingress_meter::record(0, page.len());
++        self.page.lock().unwrap().0 = *page;
++    }
++
++    fn commit_dual_path_and_scrub(&self, _: u32, page: &[u8; PAGE_LEN], _: usize) {
++        self.commits.fetch_add(1, Relaxed);
++        self.page.lock().unwrap().0 = *page;
++    }
++}
++
++impl IngressFrameSink for Frames {
++    fn write_cipher_frame(&self, pfn: u32, page: &[u8; PAGE_LEN]) {
++        ArchFaultCommit::write_cipher_frame(self, pfn, page);
++    }
++}
++
++type Pager = SealedSegmentPager<1, Frames>;
++
++#[derive(Clone, Copy, PartialEq)]
++enum Mode { Scalar, Vector, Cancel, ChangeKeys, Timeout, Overrun }
++
++struct Script {
++    wire: VecDeque<u8>,
++    mode: Mode,
++    pager: Weak<Pager>,
++    client: Weak<ClientSealed>,
++    calls: usize,
++}
++
++impl MntIo for Script {
++    fn write_msg(&mut self, buf: &[u8]) -> Result<u64> { Ok(buf.len() as u64) }
++
++    fn read_some(&mut self, buf: &mut [u8]) -> Result<u64> {
++        let n = buf.len().min(self.wire.len()).min(7);
++        for dst in &mut buf[..n] { *dst = self.wire.pop_front().unwrap(); }
++        Ok(n as u64)
++    }
++
++    fn supports_readv(&self) -> bool { self.mode != Mode::Scalar }
++
++    fn readv_deadline(&mut self, bufs: &mut [&mut [u8]], timeout: u64) -> Result<u64> {
++        assert!(timeout == 37 || timeout == 0);
++        let pager = self.pager.upgrade().unwrap();
++        assert!(pager.backing().slot_pfn(0).is_none());
++        let client = self.client.upgrade().unwrap();
++        self.calls += 1;
++        let budget = match self.calls {
++            1 => {
++                assert_eq!(bufs.len(), 3);
++                assert_eq!((bufs[0].len(), bufs[2].len()), (4, 32));
++                assert_eq!(bufs[1].as_ptr() as usize % PAGE_LEN, 0);
++                3
++            }
++            2 => {
++                assert_eq!(bufs[0].len(), 1);
++                match self.mode {
++                    Mode::Timeout => return Err("script timeout"),
++                    Mode::Overrun => return Ok(10000),
++                    Mode::Cancel => client.cancel_sealed_read(1),
++                    Mode::ChangeKeys => {
++                        let keys = client.session.lock(&LockNode::new()).recv_keys_snapshot();
++                        pager.install_keys(1, keys);
++                    }
++                    _ => {}
++                }
++                1 + bufs[1].len().min(17)
++            }
++            3 if bufs.len() == 2 => bufs[0].len() + 3,
++            _ => 5,
++        };
++        let n = budget.min(self.wire.len());
++        let mut got = 0;
++        for dst in bufs.iter_mut().flat_map(|b| b.iter_mut()).take(n) {
++            *dst = self.wire.pop_front().unwrap();
++            got += 1;
++        }
++        Ok(got)
++    }
++}
++
++fn session(role: Role) -> Session {
++    let mut hs = Handshake::new(role, TransportConfig { msize: MSIZE, ..Default::default() });
++    hs.absorb_plain(&tauth_frame().unwrap());
++    hs.absorb_plain(&plain_frame(wire::RAUTH, 1, &[0; 13]));
++    hs.finish(test_secret())
++}
++
++fn packet(len: usize, count: usize, lane: MeshLane, handle: u8, tlv: bool) -> Vec<u8> {
++    let mut body = (count as u32).to_le_bytes().to_vec();
++    body.extend((0..len).map(|i| (len - 1 - i) as u8));
++    let exts = tlv::Exts { stream_prio: tlv.then_some(42), ..Default::default() };
++    session(Role::Server).seal_lane(lane, wire::RREAD, 1, [handle; 8], &exts, &body, NOW).unwrap()
++}
++
++fn reply(len: usize) -> Vec<u8> {
++    packet(len, len, MeshLane::BulkPage, 7, false)
++}
++
++struct Rig {
++    client: Arc<ClientSealed>,
++    mnt: Mnt,
++    pager: Arc<Pager>,
++    frames: Arc<Frames>,
++}
++
++impl Rig {
++    fn new(wire: Vec<u8>, mode: Mode, image: usize) -> Self {
++        let rx = session(Role::Client);
++        let frames = Frames::new();
++        let pager = Pager::new(0, 0, 0, Arc::new(AeadBackingTable::new()), 0,
++            rx.recv_keys_snapshot(), frames.clone(), true);
++        let pager = Arc::new(if image == 0 { pager } else { pager.for_image_page(image).unwrap() });
++        let raw = || Arc::new(Lock::new("script", Box::new(DeadIo) as Box<dyn MntIo>));
++        let (r, w) = (raw(), raw());
++        let client = Arc::new(ClientSealed::new(rx, None, w.clone(), r.clone(), None));
++        client.settle_self();
++        client.set_handle(3, [7; 8]);
++        let script = |wire| Box::new(Script {
++            wire, mode, pager: Arc::downgrade(&pager), client: Arc::downgrade(&client), calls: 0,
++        });
++        *r.lock(&LockNode::new()) = script(wire.into());
++        *w.lock(&LockNode::new()) = script(VecDeque::new());
++        let mnt = Mnt::sealed_session(client.sealed_reader(r), client.sealed_writer(w), MSIZE,
++            None, None, None, Some(client.clone()), Some(client.clone()));
++        mnt.set_read_timeout(37);
++        Self { client, mnt, pager, frames }
++    }
++
++    fn read(&self) -> Result<crate::pager_bridge::StagedBulk> {
++        self.mnt.read_sealed_page(3, 0, 0, self.pager.clone())
++    }
++
++    fn refused(&self, allocations: usize) {
++        assert!(self.read().is_err());
++        assert_eq!(self.pager.backing().slot_pfn(0), None);
++        assert_eq!(self.frames.allocations.load(Relaxed), allocations);
++        assert_eq!(self.frames.freed.load(Relaxed), allocations);
++        assert_eq!(self.frames.commits.load(Relaxed), 0);
++        assert!(self.client.sealed_reads.lock(&LockNode::new()).is_empty());
++    }
++}
++
++#[test]
++fn scatter_cost_and_lazy_fault() {
++    for len in [1, 4095, 4096] {
++        for mode in [Mode::Scalar, Mode::Vector] {
++            let wire = reply(len);
++            let rig = Rig::new(wire.clone(), mode, 0);
++            ingress_meter::SCRATCH.set((0, 0, 0));
++            assert_eq!(rig.read().unwrap().data_len() as usize, len);
++            let stats = ingress_meter::SCRATCH.get();
++            let direct = mode == Mode::Vector;
++            std::println!("len={len} direct={direct} scratch_allocs={} scratch_bytes={} staging_copy_bytes={}",
++                stats.0, stats.1, stats.2);
++            assert_eq!(stats, if direct { (0, 0, 0) } else if len == PAGE_LEN {
++                (2, wire.len() + 4, PAGE_LEN)
++            } else { (3, wire.len() + 4 + PAGE_LEN, len + PAGE_LEN) });
++            assert_eq!(rig.frames.direct.load(Relaxed), usize::from(direct));
++            assert_eq!(rig.frames.commits.load(Relaxed), 0);
++            assert_eq!(rig.frames.allocations.load(Relaxed), 1);
++            assert_eq!(rig.frames.freed.load(Relaxed), 0);
++            assert_eq!(rig.pager.backing().sealed_ticket(0).unwrap().valid_len as usize, len);
++            {
++                let frame = rig.frames.page.lock().unwrap();
++                assert_eq!(frame.0[..len], wire[48..48 + len]);
++                if direct { assert!(frame.0[len..].iter().all(|&v| v == 0xad)); }
++            }
++            rig.pager.resolve(0, 0).unwrap();
++            let frame = rig.frames.page.lock().unwrap();
++            assert!(frame.0[..len].iter().enumerate().all(|(i, &v)| v == (len - 1 - i) as u8));
++            assert!(frame.0[len..].iter().all(|&v| v == 0));
++        }
++    }
++}
++
++#[test]
++fn scatter_bounds_mac_and_cleanup() {
++    for at in [0, 26, 28, 43, 44, 48, 66, 67, 98] {
++        let mut bad = reply(19);
++        bad[at] ^= 1;
++        let rig = Rig::new(bad, Mode::Vector, 0);
++        rig.refused(usize::from(at >= 44));
++        assert!(rig.client.session.lock(&LockNode::new()).keys_zeroized());
++    }
++    for cut in [3, 27, 43, 44, 47, 48, 66, 67, 98] {
++        Rig::new(reply(19)[..cut].to_vec(), Mode::Vector, 0).refused(usize::from(cut >= 44));
++    }
++    for mode in [Mode::Cancel, Mode::ChangeKeys, Mode::Timeout, Mode::Overrun] {
++        Rig::new(reply(19), mode, 0).refused(1);
++    }
++    for count in [0, 18, 20] {
++        let wire = packet(19, count, MeshLane::BulkPage, 7, true);
++        Rig::new(wire, Mode::Vector, 0).refused(1);
++    }
++    Rig::new(reply(4097), Mode::Vector, 0).refused(0);
++    Rig::new(reply(19), Mode::Vector, 20).refused(1);
++    Rig::new(packet(0, 0, MeshLane::Control, 7, false), Mode::Vector, 0).refused(0);
++    Rig::new(packet(19, 19, MeshLane::Control, 7, false), Mode::Vector, 0).refused(0);
++    Rig::new(packet(19, 19, MeshLane::BulkPage, 8, false), Mode::Vector, 0).refused(0);
++}
++
++#[test]
++fn scatter_tlv_retiring_drain_and_replay() {
++    let wire = packet(73, 73, MeshLane::BulkPage, 7, true);
++    let rig = Rig::new([wire.as_slice(), &wire].concat(), Mode::Vector, 21);
++    assert_eq!(rig.read().unwrap().data_len(), 73);
++    let keys = rig.client.session.lock(&LockNode::new()).recv_keys_snapshot();
++    assert_eq!(rig.pager.drain_generation(0, &keys), Ok(1));
++    assert_eq!(&rig.frames.page.lock().unwrap().0[..3], &[72, 71, 70]);
++    assert!(rig.frames.page.lock().unwrap().0[21..].iter().all(|&b| b == 0));
++    assert!(rig.read().is_err());
++    assert!(rig.client.session.lock(&LockNode::new()).keys_zeroized());
++    assert_eq!(rig.frames.allocations.load(Relaxed), 1);
++}
++
++#[test]
++fn loopback_pages_are_private_until_fault_and_byte_reads_stay_inline() {
++    let service = start("aeadloop=1").unwrap();
++    let root = service.attach_root(b"").unwrap();
++    let file = crate::namec::walk_one(&root, b"data0").unwrap();
++    let mnt = file.mnt.as_ref().unwrap();
++    let fid = **file.mnt_fid.as_ref().unwrap();
++    let (id, generation, keys) = mnt.sealed_transport().unwrap().bulkpage_mount().unwrap();
++    let frames = Frames::new();
++    let pager = Arc::new(Pager::new(id, 0, 0, Arc::new(AeadBackingTable::new()), generation,
++        keys, frames.clone(), true));
++    let bytes = mnt.read_quiet(fid, 0, PAGE_LEN as u32).unwrap();
++    assert_eq!(bytes.len(), PAGE_LEN);
++    let staged = crate::devmnt::read_sealed_pages(&file, 0, 1, pager.clone()).unwrap();
++    assert_eq!(staged.data_len(), PAGE_LEN as u32);
++    assert_eq!(frames.direct.load(Relaxed), 1);
++    assert_eq!(frames.commits.load(Relaxed), 0);
++    assert!(mnt.read_sealed_page(fid, PAGE_LEN as u64, 0, pager.clone()).is_err());
++    assert_eq!(mnt.read_quiet(fid, 1, 5).unwrap(), bytes[1..6]);
++    pager.resolve(12, 0).unwrap();
++    assert_eq!(frames.page.lock().unwrap().0[..], bytes);
++    crate::namec::close_chan(&file);
++    crate::namec::close_chan(&root);
++}
++
++#[test]
++fn pump_authenticates_cancelled_page_and_keeps_next_frame_intact() {
++    for mode in [Mode::Vector, Mode::Cancel] {
++        let mut wire = reply(71);
++        let exchange = encoded_body(&Msg::Rread { data: vec![1, 7, 0] }).unwrap();
++        wire.extend(session(Role::Server).seal(wire::RREAD, chan::NOTAG, [0; 8],
++            &tlv::Exts::default(), &exchange, NOW).unwrap());
++        let rig = Rig::new(wire, mode, 0);
++        let client = &rig.client;
++        let done = client.begin_sealed_read(1, 0, rig.pager.clone()).unwrap();
++        let req = encoded_body(&Msg::Tread { fid: 3, offset: 0, count: PAGE_LEN as u32 }).unwrap();
++        let w = client.raw_w.lock(&LockNode::new()).clone();
++        client.sealed_writer(w).write_msg(&plain_frame(wire::TREAD, 1, &req)).unwrap();
++        let r = client.raw_r.lock(&LockNode::new()).clone();
++        let mut routed = Vec::new();
++        let (tag, msg) = client.read_rekey_message(&mut **r.lock(&LockNode::new()),
++            &mut client.session.lock(&LockNode::new()), &mut |frame| routed.push(frame)).unwrap();
++        assert_eq!(tag, chan::NOTAG);
++        assert_eq!(encoded_body(&msg).unwrap(), exchange);
++        if mode == Mode::Cancel {
++            assert!(routed.is_empty() && done.take().is_none());
++            assert_eq!(rig.pager.backing().slot_pfn(0), None);
++            assert_eq!(rig.frames.freed.load(Relaxed), 1);
++        } else {
++            assert_eq!(routed, [plain_frame(wire::RREAD, 1, &[0; 4])]);
++            assert_eq!(done.take().unwrap().unwrap().data_len(), 71);
++            assert_eq!(rig.pager.backing().sealed_ticket(0).unwrap().valid_len, 71);
++        }
++    }
++}
+diff --git a/port/src/chan/transport.rs b/port/src/chan/transport.rs
+index 50a36096..f4ce3e35 100644
+--- a/port/src/chan/transport.rs
++++ b/port/src/chan/transport.rs
+@@ -944,6 +944,13 @@ pub struct StagedHeader<'a> {
+     pub body_len: usize,
+ }
+
++/// A single authenticated BulkPage Rread, with only its count decrypted.
++pub struct VerifiedPage {
++    pub(crate) header: Header,
++    pub(crate) generation: u32,
++    pub(crate) count: u32,
++}
++
+ /// One end of an established connection (D-15).
+ pub struct Session {
+     config: TransportConfig,
+@@ -1114,7 +1121,7 @@ impl Session {
+             return Err(Closed);
+         }
+         let buf = packet.take();
+-        let (header, ct_start, body_end) = self.stage1_header_inner(lane, buf, false)?;
++        let (header, ct_start, body_end) = self.stage1_header_inner(lane, buf, buf.len(), false)?;
+         let flags = header.flags;
+         let seq = header.seq;
+         if wire::FrameFlags::has_payload(flags) {
+@@ -1234,17 +1241,17 @@ impl Session {
+         lane: MeshLane,
+         buf: &[u8],
+     ) -> core::result::Result<(Header, usize, usize), Closed> {
+-        self.stage1_header_inner(lane, buf, true)
++        self.stage1_header_inner(lane, buf, buf.len(), true)
+     }
+
+     fn stage1_header_inner(
+         &mut self,
+         lane: MeshLane,
+         buf: &[u8],
++        size: usize,
+         fatal: bool,
+     ) -> core::result::Result<(Header, usize, usize), Closed> {
+-        let size = buf.len();
+-        if size < MIN_PACKET_LEN {
++        if buf.len() < MIN_PACKET_LEN || buf.len() > size {
+             if fatal {
+                 self.fail();
+             }
+@@ -1270,7 +1277,7 @@ impl Session {
+             }
+             return Err(Closed);
+         };
+-        if size < ct_start {
++        if buf.len() < ct_start || header.size as usize != size {
+             if fatal {
+                 self.fail();
+             }
+@@ -1340,15 +1347,64 @@ impl Session {
+
+     /// Ordinary reads can arrive on Control or BulkPage. Disambiguate by
+     /// authenticated header, without consuming a nonce or retrying a payload.
+-    pub(crate) fn reply_lane(&mut self, packet: &[u8]) -> MeshLane {
+-        match packet.get(4) {
+-            Some(&wire::RSTREAM) => MeshLane::BulkPage,
+-            Some(&wire::RREAD) if packet.get(7).copied().is_some_and(wire::FrameFlags::is_page_aligned)
+-                && self.stage1_header_inner(MeshLane::BulkPage, packet, false).is_ok() => {
+-                MeshLane::BulkPage
+-            }
+-            _ => MeshLane::Control,
++    pub(crate) fn reply_header(
++        &mut self, control: &[u8], now: u64,
++    ) -> core::result::Result<(MeshLane, Header, usize), Closed> {
++        if !self.authenticated || self.is_closed() || self.send.deadline_passed(now) {
++            self.fail();
++            return Err(Closed);
+         }
++        let size = self.frame_len(control.get(..4).ok_or(Closed)?.try_into().map_err(|_| Closed)?)?;
++        if control.get(4) == Some(&wire::RREAD)
++            && control.get(7).copied().is_some_and(wire::FrameFlags::is_page_aligned)
++            && let Ok((h, start, end)) = self.stage1_header_inner(MeshLane::BulkPage, control, size, false)
++        {
++            return Ok((MeshLane::BulkPage, h, end - start));
++        }
++        let lane = if control.get(4) == Some(&wire::RSTREAM) {
++            MeshLane::BulkPage
++        } else {
++            MeshLane::Control
++        };
++        let (h, start, end) = self.stage1_header_inner(lane, control, size, true)?;
++        Ok((lane, h, end - start))
++    }
++
++    pub(crate) fn open_page(
++        &mut self, control: &[u8], mut count: [u8; 4], data: &[u8],
++        trailer: &[u8; PAYLOAD_MAC_LEN], now: u64,
++    ) -> core::result::Result<VerifiedPage, Closed> {
++        let lane = MeshLane::BulkPage;
++        let stage = self.verify_header_stage(lane, control)?;
++        let h = stage.header;
++        if self.is_closed() || self.send.deadline_passed(now) || h.typ != wire::RREAD
++            || !wire::FrameFlags::is_page_aligned(h.flags) || h.flags & wire::FrameFlags::REKEY_EXCHANGE != 0
++            || h.tag == REKEY_TAG || control.len() != stage.body_offset
++            || !(1..=PAGE_LEN).contains(&data.len()) || stage.body_len != count.len() + data.len()
++        {
++            self.fail();
++            return Err(Closed);
++        }
++        let mut mac = self.recv_keys[lane as usize].as_direction().mac();
++        mac.update(lane::PKT_MAC_DOMAIN);
++        mac.update(control);
++        mac.update(&count);
++        mac.update(data);
++        if mac.verify(trailer).is_err()
++            || self.decrypt_lane_prefix(lane, h.seq, &mut count).is_err()
++            || u32::from_le_bytes(count) as usize != data.len()
++        {
++            self.fail();
++            return Err(Closed);
++        }
++        self.recv_window[lane as usize].commit(h.seq);
++        Ok(VerifiedPage { header: h, generation: self.recv_generation(), count: u32::from_le_bytes(count) })
++    }
++
++    /// Derivation can precede the peer's RX marker.
++    pub(crate) fn recv_generation(&self) -> u32 {
++        let pending = self.rekey.pending[dir_index(self.recv_direction())].is_some();
++        self.generation.saturating_sub(u32::from(pending))
+     }
+
+     /// Decrypt the parameter block of a page-aligned data body at ChaCha20
+diff --git a/port/src/devip.rs b/port/src/devip.rs
+index 213b04ec..5695dcde 100644
+--- a/port/src/devip.rs
++++ b/port/src/devip.rs
+@@ -1233,6 +1233,19 @@ pub fn read_deadline(c: &mut Chan, buf: &mut [u8], timeout_ms: u64) -> Result<u6
+     read(c, buf, u64::MAX)
+ }
+
++pub(crate) fn is_tcp_data(c: &Chan) -> bool {
++    let path = c.qid.path;
++    c.dev == DEV_IP && c.qid.typ != QTDIR && qtype(path) == QDATA
++        && matches!(Proto::from_index(qproto(path)), Some(Proto::Tcp))
++}
++
++pub(crate) fn readv_deadline(c: &Chan, bufs: &mut [&mut [u8]], timeout_ms: u64) -> Result<u64> {
++    if !is_tcp_data(c) {
++        return Err("devip: readv requires TCP data");
++    }
++    proto::tcp_readv_deadline(qconv(c.qid.path) as usize, bufs, timeout_ms)
++}
++
+ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+     let path = c.qid.path;
+     if c.qid.typ == QTDIR {
+diff --git a/port/src/devip/proto.rs b/port/src/devip/proto.rs
+index f1065d42..5a6ce31d 100644
+--- a/port/src/devip/proto.rs
++++ b/port/src/devip/proto.rs
+@@ -2701,6 +2701,10 @@ pub(crate) fn tcp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
+ /// The timed twin of [`tcp_read_data`]: `timeout_ms == 0` blocks, otherwise
+ /// the read returns `connection timed out` once the deadline passes.
+ pub(crate) fn tcp_read_data_deadline(id: usize, buf: &mut [u8], timeout_ms: u64) -> Result<u64> {
++    tcp_readv_deadline(id, &mut [buf], timeout_ms)
++}
++
++pub(crate) fn tcp_readv_deadline(id: usize, bufs: &mut [&mut [u8]], timeout_ms: u64) -> Result<u64> {
+     let deadline = if timeout_ms == 0 {
+         None
+     } else {
+@@ -2736,15 +2740,16 @@ pub(crate) fn tcp_read_data_deadline(id: usize, buf: &mut [u8], timeout_ms: u64)
+                     };
+                     let s = core.sockets.get_mut::<tcp::Socket>(h);
+                     if s.can_recv() {
+-                        match s.recv_slice(buf) {
+-                            Ok(n) => {
+-                                TCP_STATS[TCPSTAT_IN_SEGS].fetch_add(1, Ordering::Relaxed);
+-                                R::Done(n as u64)
++                        let mut total = 0;
++                        for dst in bufs.iter_mut() {
++                            let Ok(n) = s.recv_slice(dst) else { break };
++                            total += n;
++                            if n < dst.len() || !s.can_recv() {
++                                break;
+                             }
+-                            // can_recv raced the state; the Finished arm
+-                            // is the graceful EOF.
+-                            Err(_) => R::Eof,
+                         }
++                        TCP_STATS[TCPSTAT_IN_SEGS].fetch_add(1, Ordering::Relaxed);
++                        R::Done(total as u64)
+                     } else if !s.may_recv()
+                         && !matches!(
+                             s.state(),
+diff --git a/port/src/devip_tests.rs b/port/src/devip_tests.rs
+index b6379734..18920e5a 100644
+--- a/port/src/devip_tests.rs
++++ b/port/src/devip_tests.rs
+@@ -2652,6 +2652,15 @@ fn tcp_two_write_client_pattern_round_trips() {
+     let n2 = proto::tcp_read_data(nid, &mut got_payload).expect("pin (two_write): the payload read") as usize;
+     assert_eq!(n2, 31, "pin (two_write): the payload read returns 31");
+     assert_eq!(got_payload, payload, "pin (two_write): the payload bytes arrive second, in order");
++    use crate::devmnt::{ChanIo, MntIo};
++    let mut chan = tcp_listen_chan(nid);
++    chan.qid.path = crate::devip::qid(Proto::Tcp.index(), nid as u64, crate::devip::QDATA);
++    let mut reader = ChanIo { chan };
++    assert!(reader.supports_readv());
++    proto::tcp_write_data(cid, b"ABdataMAC").unwrap();
++    let (mut prefix, mut data, mut mac) = ([0; 2], [0; 4], [0; 4]);
++    assert_eq!(reader.readv_deadline(&mut [&mut prefix, &mut data, &mut mac], 50), Ok(9));
++    assert_eq!((&prefix, &data, &mac), (b"AB", b"data", b"MAC\0"));
+     crate::devip::close(&nc);
+ }
+
+diff --git a/port/src/devmnt.rs b/port/src/devmnt.rs
+index a65e4dcc..a48bed8e 100644
+--- a/port/src/devmnt.rs
++++ b/port/src/devmnt.rs
+@@ -257,8 +257,8 @@ fn lane_of(typ: u8) -> MeshLane {
+     }
+ }
+
+-/// The page unit every stream chunk and resume cursor is aligned to.
+-const STREAM_CHUNK: usize = 4096;
++/// At most one bounded BulkPage packet per scheduler turn.
++pub(crate) const BULK_BATCH_BYTES: u32 = 8 * crate::chan::PAGE_LEN as u32;
+
+ /// Encode one `Tstream` body: `fid_handle[8] stream_id[4] offset[8]
+ /// count[4] flags[2] reserved[2] data[count]` (no tail on reads).
+@@ -394,6 +394,16 @@ pub trait MntIo {
+         self.read_some(buf)
+     }
+
++    /// Opt in only for ordered streams that can fill disjoint destinations.
++    fn supports_readv(&self) -> bool {
++        false
++    }
++
++    /// Fill a prefix of the concatenated slices. A short count can end in any slice.
++    fn readv_deadline(&mut self, _bufs: &mut [&mut [u8]], _timeout_ms: u64) -> Result<u64> {
++        Err("devmnt: vectored reads unsupported")
++    }
++
+     /// Release the transport's kernel reference (the session-teardown
+     /// half, the donor mntdec's cclose of m->c): the SESSION's Drop
+     /// calls this so a dying session's connection chans dispatch their
+@@ -411,6 +421,14 @@ pub struct ChanIo {
+ }
+
+ impl MntIo for ChanIo {
++    fn supports_readv(&self) -> bool {
++        crate::devip::is_tcp_data(&self.chan)
++    }
++
++    fn readv_deadline(&mut self, bufs: &mut [&mut [u8]], timeout_ms: u64) -> Result<u64> {
++        crate::devip::readv_deadline(&self.chan, bufs, timeout_ms)
++    }
++
+     fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
+         match self.chan.dev {
+             DEV_PIPE => devpipe::write(&mut self.chan, buf, u64::MAX),
+@@ -588,9 +606,17 @@ impl Volatility {
+ struct StreamSend {
+     credit: u32,
+     committed: u64,
++    opened_at: u64,
+     flags: u16,
+ }
+
++impl StreamSend {
++    fn matches_cursor(self, cursor: u64) -> bool {
++        // Older exporters echo OPEN's offset throughout a read-only stream.
++        cursor == self.committed || (self.flags & msg::STREAM_OPEN_WRITE == 0 && cursor == self.opened_at)
++    }
++}
++
+ /// The sealed adapter's last advertised stream credit, keyed by stream id
+ /// (the credit rides `EXT_STREAM_PRIO` on the sealed wire, which the plain
+ /// 9P body cannot carry).
+@@ -619,13 +645,28 @@ pub trait SealedHandles: Send + Sync {
+ /// The completion slot of one page-aligned read the sealed adapter stages
+ /// into a pager instead of handing back plaintext.
+ pub struct SealedReadDone {
++    pages: u32,
++    allow_tail: bool,
+     result: Lock<Option<Result<StagedBulk>>>,
+ }
+
+ impl SealedReadDone {
+     /// An incomplete read.
+     pub fn new() -> SealedReadDone {
+-        SealedReadDone { result: Lock::new("mnt-sealed-read", None) }
++        Self::batch(1, true)
++    }
++
++    pub(crate) fn batch(pages: u32, allow_tail: bool) -> Self {
++        Self { pages, allow_tail, result: Lock::new("mnt-sealed-read", None) }
++    }
++
++    pub(crate) fn requested_bytes(&self) -> usize {
++        self.pages as usize * crate::chan::PAGE_LEN
++    }
++
++    pub(crate) fn accepts(&self, len: usize) -> bool {
++        let full = self.requested_bytes();
++        len == full || (self.allow_tail && len < full && full - len < crate::chan::PAGE_LEN)
+     }
+
+     /// Publish the staged packet (or the refusal).
+@@ -670,6 +711,18 @@ pub trait SealedTransport: Send + Sync {
+         first_vpage: usize,
+         pager: Arc<dyn BulkPagePager>,
+     ) -> Result<Arc<SealedReadDone>>;
++    /// A legacy adapter registers one page. Batch-aware adapters bind the
++    /// destination range to the tag before sending the request.
++    fn begin_sealed_batch(
++        &self,
++        tag: u16,
++        first_vpage: usize,
++        pager: Arc<dyn BulkPagePager>,
++        _pages: u32,
++        _allow_tail: bool,
++    ) -> Result<Arc<SealedReadDone>> {
++        self.begin_sealed_read(tag, first_vpage, pager)
++    }
+     /// Cancel an uncompleted `begin_sealed_read` registration on RPC failure.
+     fn cancel_sealed_read(&self, _tag: u16) {}
+     /// The mount id and current receive generation/keys for a new pager.
+@@ -1275,6 +1328,17 @@ impl Mnt {
+         file_off: u64,
+         first_vpage: usize,
+         pager: Arc<dyn BulkPagePager>,
++    ) -> Result<StagedBulk> {
++        self.read_sealed_batch(fid, file_off, first_vpage, 1, pager)
++    }
++
++    fn read_sealed_batch(
++        &self,
++        fid: u32,
++        file_off: u64,
++        first_vpage: usize,
++        remaining: u32,
++        pager: Arc<dyn BulkPagePager>,
+     ) -> Result<StagedBulk> {
+         let Some(transport) = &self.sealed_transport else {
+             return Err("devmnt: sealed pages on a plain mount");
+@@ -1282,22 +1346,36 @@ impl Mnt {
+         if self.volatility.as_ref().is_some_and(|v| !v.page_aligned(fid)) {
+             return Err("devmnt: volatile reads cannot be staged");
+         }
+-        if !file_off.is_multiple_of(STREAM_CHUNK as u64) {
++        let page = crate::chan::PAGE_LEN as u32;
++        if !file_off.is_multiple_of(page as u64) {
+             return Err("devmnt: a sealed page read starts on a 4 KiB boundary");
+         }
++        let pages = remaining.min(self.sealed_capacity(fid, RREAD).min(self.bulk_budget()) / page);
++        if pages == 0 {
++            return Err("devmnt: msize too small for a sealed page");
++        }
++        first_vpage.checked_add(pages as usize).ok_or("devmnt: sealed vpage overflow")?;
++        file_off.checked_add((pages * page) as u64).ok_or("devmnt: sealed offset overflow")?;
+         let tag = self.alloc_tag();
+-        let done = transport.begin_sealed_read(tag, first_vpage, pager)?;
++        let done = transport.begin_sealed_batch(tag, first_vpage, pager, pages, pages == remaining)?;
++        if done.pages == 0 || done.pages > pages {
++            transport.cancel_sealed_read(tag);
++            return Err("devmnt: invalid sealed batch size");
++        }
+         let mut body = Vec::new();
+         pw32(&mut body, fid);
+         pw64(&mut body, file_off);
+-        pw32(&mut body, STREAM_CHUNK as u32);
++        pw32(&mut body, done.pages * page);
+         let msg = tmsg(TREAD, tag, &body);
+         if let Err(e) = self.transact_raw_quiet(&msg, tag) {
+             transport.cancel_sealed_read(tag);
+             return Err(e);
+         }
+         match done.take() {
+-            Some(Ok(staged)) => Ok(staged),
++            Some(Ok(staged)) if staged.pages == done.pages as usize
++                && done.accepts(staged.data_len() as usize)
++                && (done.pages == remaining || staged.data_len() == done.pages * page) => Ok(staged),
++            Some(Ok(_)) => Err("devmnt: invalid sealed page range"),
+             Some(Err(e)) => Err(e),
+             None => Err("devmnt: the sealed read did not complete"),
+         }
+@@ -1495,7 +1573,7 @@ impl Mnt {
+         Ok(replayed)
+     }
+
+-    /// Re-open every live stream at its last committed 4 KiB cursor.  Called
++    /// Re-open every live stream at its last committed byte cursor.  Called
+     /// after a transport rebind so an interrupted `Tstream` resumes exactly
+     /// where the previous link acknowledged.
+     pub fn reopen_streams(&self) -> Result<usize> {
+@@ -1725,6 +1803,18 @@ impl Mnt {
+         wire::data_capacity(self.msize, typ, volatile)
+     }
+
++    fn bulk_budget(&self) -> u32 {
++        let node = LockNode::new();
++        let tx = self.tx.lock(&node);
++        if !tx.pending[MeshLane::Control as usize].is_empty()
++            || !tx.pending[MeshLane::Metadata as usize].is_empty()
++        {
++            crate::chan::PAGE_LEN as u32
++        } else {
++            BULK_BATCH_BYTES
++        }
++    }
++
+     /// One Tread RPC (donor mntrdwr's inner loop): the CHAN-level read
+     /// clamps count to the era's per-RPC bound; the reply's count must
+     /// exactly cover the message body (convM2S's exact-size check) and is
+@@ -1812,7 +1902,7 @@ impl Mnt {
+
+     /// Re-open `stream_id` at `offset` (the resume path).  The server starts
+     /// its committed cursor there, so a re-opened sender continues from the
+-    /// last 4 KiB boundary it had acknowledged.
++    /// last byte it had acknowledged.
+     pub fn stream_open_at(
+         &self,
+         fid: u32,
+@@ -1824,99 +1914,120 @@ impl Mnt {
+         if open == 0 {
+             return Err("devmnt: a stream open names read or write");
+         }
+-        let (_, credit) = self.stream_control(fid, stream_id, open, offset, 0)?;
++        let (cursor, credit) = self.stream_control(fid, stream_id, open, offset, 0)?;
++        if cursor != offset {
++            return Err("devmnt: stream open cursor mismatch");
++        }
+         let node = LockNode::new();
+         self.streams
+             .lock(&node)
+-            .insert((fid, stream_id), StreamSend { credit, committed: offset, flags });
++            .insert((fid, stream_id), StreamSend { credit, committed: offset, opened_at: offset, flags });
+         Ok(credit)
+     }
+
+-    /// Send `data` as a run of 4 KiB `Tstream` chunks, never exceeding the
++    /// Send `data` as a run of bounded `Tstream` requests, never exceeding the
+     /// granted credit.  `offset` is the buffer's starting file offset; bytes
+     /// below the stream's committed cursor are skipped, so a caller can
+     /// replay the whole buffer after a drop without duplicating pages.
+     pub fn stream_write(&self, fid: u32, stream_id: u32, offset: u64, data: &[u8]) -> Result<u32> {
+-        if !offset.is_multiple_of(STREAM_CHUNK as u64) {
+-            return Err("devmnt: a stream write starts on a 4 KiB boundary");
+-        }
+         let key = (fid, stream_id);
+-        let end = offset.saturating_add(data.len() as u64);
++        let end = offset.checked_add(data.len() as u64).ok_or("devmnt: stream write overflow")?;
+         let mut written = 0u32;
+         loop {
+-            let mut state = self.stream_state(key)?;
++            let state = self.stream_state(key)?;
++            if state.flags & msg::STREAM_OPEN_WRITE == 0 {
++                return Err("devmnt: stream not writable");
++            }
+             if state.committed < offset || state.committed > end {
+                 return Err("devmnt: the stream cursor is outside the write");
+             }
+-            if state.committed == end {
++            if state.committed == end || written == u32::MAX {
+                 return Ok(written);
+             }
+             let start = (state.committed - offset) as usize;
+-            let chunk = (data.len() - start).min(STREAM_CHUNK)
+-                .min(self.sealed_capacity(fid, TSTREAM) as usize);
+-            if chunk == 0 {
+-                return Err("devmnt: msize too small for stream data");
+-            }
+-            if state.credit < chunk as u32 {
+-                // The window is exhausted: an empty credit frame asks the
+-                // receiver to advertise a fresh window (the RFC's pause).
+-                let (_, credit) = self.stream_control(
+-                    fid,
+-                    stream_id,
+-                    crate::chan::msg::STREAM_CREDIT,
+-                    state.committed,
+-                    0,
+-                )?;
+-                if credit < chunk as u32 {
+-                    return Err("devmnt: stream credit is below one 4 KiB chunk");
++            let remaining = (data.len() - start).min((u32::MAX - written) as usize) as u32;
++            match self.stream_write_batch(key, state, &data[start..start + remaining as usize]) {
++                Ok((accepted, count)) => {
++                    written += accepted;
++                    if accepted < count {
++                        return Ok(written);
++                    }
+                 }
+-                state.credit = credit;
+-                self.set_stream_state(key, state);
+-                continue;
++                Err(_) if written > 0 => return Ok(written),
++                Err(e) => return Err(e),
+             }
+-            let (_, committed) = self.stream_data(
+-                fid,
+-                stream_id,
+-                state.committed,
+-                chunk as u32,
+-                &data[start..start + chunk],
+-            )?;
+-            if committed <= state.committed {
+-                return Err("devmnt: the stream reply did not advance the cursor");
+-            }
+-            let credit = self.credit_for(stream_id, state.credit.saturating_sub(chunk as u32));
+-            self.set_stream_state(key, StreamSend { credit, committed, flags: state.flags });
+-            written += chunk as u32;
+         }
+     }
+
+-    /// Read one `Tstream` chunk (the caller asks for at most one 4 KiB page
+-    /// per call so the resume cursor stays page-aligned).
++    fn stream_write_batch(
++        &self,
++        key: (u32, u32),
++        state: StreamSend,
++        data: &[u8],
++    ) -> Result<(u32, u32)> {
++        let (fid, id) = key;
++        let (count, window) = self.stream_batch(key, state, TSTREAM, data.len() as u32)?;
++        let (ack, committed) = self.stream_data(fid, id, state.committed, count, &data[..count as usize])?;
++        if !ack.is_empty() || committed <= state.committed || committed - state.committed > count as u64 {
++            return Err("devmnt: invalid stream write acknowledgement");
++        }
++        let accepted = (committed - state.committed) as u32;
++        let credit = self.credit_for(id, window - accepted);
++        self.set_stream_state(key, StreamSend { credit, committed, ..state });
++        if let Some(volatility) = &self.volatility {
++            volatility.wrote(fid, state.committed, accepted as usize);
++        }
++        Ok((accepted, count))
++    }
++
++    /// One DATA reply per call. A short nonempty read is progress, not EOF.
+     pub fn stream_read(&self, fid: u32, stream_id: u32, offset: u64, count: u32) -> Result<Vec<u8>> {
+         let key = (fid, stream_id);
+         let state = self.stream_state(key)?;
+-        let count = count.min(self.sealed_capacity(fid, RSTREAM));
+-        if state.credit < count {
+-            let (_, credit) = self.stream_control(
+-                fid,
+-                stream_id,
+-                crate::chan::msg::STREAM_CREDIT,
+-                offset,
+-                0,
+-            )?;
+-            if credit < count {
+-                return Err("devmnt: stream credit is below the read");
+-            }
++        if state.flags & msg::STREAM_OPEN_READ == 0 {
++            return Err("devmnt: stream not readable");
++        }
++        if count == 0 {
++            return Ok(Vec::new());
+         }
+-        let (data, committed) = self.stream_data(fid, stream_id, offset, count, &[])?;
++        let (count, window) = self.stream_batch(key, state, RSTREAM, count)?;
++        offset.checked_add(count as u64).ok_or("devmnt: stream read overflow")?;
++        let (data, cursor) = self.stream_data(fid, stream_id, offset, count, &[])?;
+         if data.len() > count as usize {
+             return Err("devmnt: stream read exceeds requested count");
+         }
+-        let credit = self.credit_for(stream_id, state.credit.saturating_sub(data.len() as u32));
+-        self.set_stream_state(key, StreamSend { credit, committed, flags: state.flags });
++        let committed = if state.flags & msg::STREAM_OPEN_WRITE != 0 || data.is_empty() {
++            state.committed
++        } else {
++            offset + data.len() as u64
++        };
++        let credit = self.credit_for(stream_id, window - data.len() as u32);
++        let next = StreamSend { credit, committed, ..state };
++        if !next.matches_cursor(cursor) {
++            return Err("devmnt: stream read cursor mismatch");
++        }
++        self.set_stream_state(key, next);
+         Ok(data)
+     }
+
++    fn stream_batch(
++        &self, key: (u32, u32), mut state: StreamSend, typ: u8, remaining: u32,
++    ) -> Result<(u32, u32)> {
++        let cap = self.sealed_capacity(key.0, typ);
++        if cap == 0 {
++            return Err("devmnt: msize too small for stream data");
++        }
++        if state.credit == 0 {
++            let (cursor, credit) = self.stream_control(key.0, key.1, msg::STREAM_CREDIT, state.committed, 0)?;
++            if credit == 0 || !state.matches_cursor(cursor) {
++                return Err("devmnt: invalid stream credit reply");
++            }
++            state.credit = credit;
++            self.set_stream_state(key, state);
++        }
++        Ok((remaining.min(cap).min(state.credit).min(self.bulk_budget()), state.credit))
++    }
++
+     /// Close one stream (`FIN`).
+     pub fn stream_fin(&self, fid: u32, stream_id: u32) -> Result<()> {
+         self.stream_control(fid, stream_id, crate::chan::msg::STREAM_FIN, 0, 0)?;
+@@ -1968,11 +2079,11 @@ impl Mnt {
+         let tag = self.alloc_tag();
+         let body = stream_body(fid, stream_id, flags, offset, count, &[]);
+         let reply = self.rpc(&tmsg(TSTREAM, tag, &body), RSTREAM, tag)?;
+-        let (_, committed) = parse_stream_reply(&reply, stream_id)?;
+-        let fallback = self.streams.lock(&LockNode::new()).get(&(fid, stream_id)).map_or(
+-            self.msize,
+-            |state| state.credit,
+-        );
++        let (data, committed) = parse_stream_reply(&reply, stream_id)?;
++        if !data.is_empty() {
++            return Err("devmnt: data in stream control reply");
++        }
++        let fallback = if self.stream_credit.is_none() { self.msize } else { 0 };
+         Ok((committed, self.credit_for(stream_id, fallback)))
+     }
+
+@@ -2814,7 +2925,7 @@ fn read_all_except_inner(
+ /// Stage `page_count` whole pages at `file_off` into `pager` through
+ /// page-aligned BulkPage `Rread`s, without decrypting them on RX.
+ ///
+-/// Each page is one packet; the last packet's `StagedBulk` is returned (its
++/// The last packet's `StagedBulk` is returned (its
+ /// `data_len` is the true byte count, which detects a short final page).
+ pub fn read_sealed_pages(
+     c: &Chan,
+@@ -2826,21 +2937,23 @@ pub fn read_sealed_pages(
+     let Some(fid) = &c.mnt_fid else {
+         return Err("devmnt: read of an fid-less chan");
+     };
+-    let mut last = None;
+-    for page in 0..page_count {
+-        let staged = mnt.read_sealed_page(
++    file_off.checked_add(page_count as u64 * crate::chan::PAGE_LEN as u64)
++        .ok_or("devmnt: sealed offset overflow")?;
++    let mut page = 0;
++    while page < page_count {
++        let staged = mnt.read_sealed_batch(
+             **fid,
+-            file_off.checked_add(page as u64 * STREAM_CHUNK as u64)
+-                .ok_or("devmnt: sealed offset overflow")?,
++            file_off + page as u64 * crate::chan::PAGE_LEN as u64,
+             page as usize,
++            page_count - page,
+             Arc::clone(&pager),
+         )?;
+-        if page + 1 < page_count && staged.data_len() as usize != STREAM_CHUNK {
+-            return Err("devmnt: short interior sealed page");
++        page += staged.pages as u32;
++        if page == page_count {
++            return Ok(staged);
+         }
+-        last = Some(staged);
+     }
+-    last.ok_or("devmnt: no sealed pages requested")
++    Err("devmnt: no sealed pages requested")
+ }
+
+ /// sys_exec's byte source for a mounted binary:
+@@ -2915,6 +3028,49 @@ mod push_tests {
+
+     static CONTENTION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
++    #[test]
++    fn stream_uses_subpage_credit_and_stops_on_bad_ack_or_stalled_refresh() {
++        struct Replies(VecDeque<u8>);
++        impl MntIo for Replies {
++            fn write_msg(&mut self, _: &[u8]) -> Result<u64> { unreachable!() }
++
++            fn read_some(&mut self, out: &mut [u8]) -> Result<u64> {
++                let n = out.len().min(self.0.len());
++                for (dst, b) in out.iter_mut().zip(self.0.drain(..n)) {
++                    *dst = b;
++                }
++                Ok(n as u64)
++            }
++        }
++        struct Windows(std::sync::Mutex<VecDeque<u32>>);
++        impl StreamCredit for Windows {
++            fn credit(&self, _: u32) -> Option<u32> { self.0.lock().unwrap().pop_front() }
++        }
++        let mut replies = VecDeque::new();
++        for (i, cursor) in [0, 3, 3, 8, 8, 8, 20].into_iter().enumerate() {
++            let mut body = Vec::new();
++            msg::encode_body(&Msg::Rstream { stream_id: 2, chunk_seq: cursor, data: Vec::new() },
++                &mut body).unwrap();
++            replies.extend(tmsg(RSTREAM, 1 + i as u16, &body));
++        }
++        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
++        let grants = Windows(std::sync::Mutex::new([3, 0, 5, 0, 0, 2].into()));
++        let mnt = Mnt::sealed_session(Box::new(Replies(replies)), Box::new(RecordIo(sent.clone())),
++            8192, None, Some(Arc::new(grants)), None, None, None);
++        mnt.stream_open(1, 2, msg::STREAM_OPEN_WRITE).unwrap();
++        assert_eq!(mnt.stream_write(1, 2, 0, b"0123456789").unwrap(), 8);
++        assert!(mnt.stream_write(1, 2, 8, b"89").is_err());
++        assert_eq!(mnt.stream_committed(1, 2), 8);
++        let frames = sent.lock().unwrap();
++        assert_eq!(frames.len(), 7);
++        assert_eq!(&frames[1][35..], b"012");
++        assert_eq!(&frames[3][35..], b"34567");
++        assert_eq!(&frames[6][35..], b"89");
++        for i in [2, 4, 5] {
++            assert_eq!(frames[i][31], msg::STREAM_CREDIT as u8);
++        }
++    }
++
+     fn park_one_tick() {
+         std::thread::sleep(std::time::Duration::from_millis(1));
+     }
+@@ -2949,6 +3105,7 @@ mod push_tests {
+                 assert!(std::time::Instant::now() < deadline, "the two sends never queued");
+                 std::thread::sleep(std::time::Duration::from_millis(1));
+             }
++            assert_eq!(mnt.bulk_budget(), 4096);
+             drop(guard);
+         });
+         let order = order.lock().unwrap();
+diff --git a/port/src/exportfs.rs b/port/src/exportfs.rs
+index 0a82a91e..4cf757f8 100644
+--- a/port/src/exportfs.rs
++++ b/port/src/exportfs.rs
+@@ -257,14 +257,17 @@ impl StreamEngine {
+                 committed: *offset,
+             });
+         }
++        let stream = self.streams.get_mut(stream_id).ok_or("stream is not open")?;
++        if stream.qid.path != qid.path {
++            return Err("stream file mismatch");
++        }
+         if flags & msg::STREAM_CREDIT != 0 {
+-            let stream = self.streams.get_mut(stream_id).ok_or("stream is not open")?;
+             // An empty credit frame replenishes the full window; a nonzero
+             // count extends it by that many bytes.
+             stream.credit = if *count == 0 {
+                 self.ceiling
+             } else {
+-                stream.credit.saturating_add(*count)
++                stream.credit.saturating_add(*count).min(self.ceiling)
+             };
+             return Ok(StreamReply {
+                 data: Vec::new(),
+@@ -283,39 +286,51 @@ impl StreamEngine {
+         if flags & msg::STREAM_DATA == 0 {
+             return Err("stream flag has no data");
+         }
+-        let stream = *self.streams.get(stream_id).ok_or("stream is not open")?;
+         if *count > stream.credit {
+             return Err("stream credit exceeded");
+         }
+-        if !data.is_empty() {
++        offset.checked_add(*count as u64).ok_or("stream offset overflow")?;
++        let volatile = vfs.volatility(&stream.qid) == VolatilityClass::Volatile;
++        let batch = wire::data_capacity(self.ceiling, wire::RSTREAM, volatile)
++            .min(crate::devmnt::BULK_BATCH_BYTES);
++        let (data, accepted) = if !data.is_empty() {
+             if !stream.writable {
+                 return Err("stream is not open for writing");
+             }
+-            if data.len() as u32 != *count {
++            if *offset != stream.committed {
++                return Err("stream write cursor mismatch");
++            }
++            if data.len() != *count as usize {
+                 return Err("stream write count does not match the payload");
+             }
+-            let written = vfs.write(&stream.qid, *offset, data)?;
+-            let credit = stream.credit.saturating_sub(written);
+-            let committed = offset.saturating_add(written as u64);
+-            let state = self.streams.get_mut(stream_id).ok_or("stream is not open")?;
+-            state.credit = credit;
+-            state.committed = committed;
+-            return Ok(StreamReply { data: Vec::new(), credit, committed });
+-        }
+-        if !stream.readable {
+-            return Err("stream is not open for reading");
+-        }
+-        let volatile = vfs.volatility(&stream.qid) == VolatilityClass::Volatile;
+-        let cap = wire::data_capacity(self.ceiling, wire::RSTREAM, volatile);
+-        let want = (*count).min(cap);
+-        let data = vfs.read(&stream.qid, *offset, want)?;
+-        if data.len() > want as usize {
+-            return Err("stream read exceeds requested count");
++            let chunk = &data[..data.len().min(crate::devmnt::BULK_BATCH_BYTES as usize)];
++            let written = vfs.write(&stream.qid, *offset, chunk)?;
++            if written as usize > chunk.len() {
++                return Err("stream write exceeds requested count");
++            }
++            stream.committed += written as u64;
++            (Vec::new(), written)
++        } else {
++            if !stream.readable {
++                return Err("stream is not open for reading");
++            }
++            let want = (*count).min(batch);
++            let data = vfs.read(&stream.qid, *offset, want)?;
++            if data.len() > want as usize {
++                return Err("stream read exceeds requested count");
++            }
++            let read = data.len() as u32;
++            if !stream.writable && read != 0 {
++                stream.committed = *offset + read as u64;
++            }
++            (data, read)
++        };
++        stream.credit -= accepted;
++        // Piggyback a fresh window when the next full batch would no longer fit.
++        if accepted != 0 && stream.credit < batch {
++            stream.credit = self.ceiling;
+         }
+-        let credit = stream.credit.saturating_sub(data.len() as u32);
+-        let state = self.streams.get_mut(stream_id).ok_or("stream is not open")?;
+-        state.credit = credit;
+-        Ok(StreamReply { data, credit, committed: stream.committed })
++        Ok(StreamReply { data, credit: stream.credit, committed: stream.committed })
+     }
+ }
+
+@@ -1179,28 +1194,39 @@ impl ExportSession {
+     }
+
+     /// Serve one `Tstream` request (RFC §6.3.2): open, data, credit, fin.
+-    /// The request's `fid_handle` names a qid path; the live export session
+-    /// has no separate handle table in this seam, so the test tree uses the
+-    /// qid path as the handle and the kernel path uses the same translation.
+     fn handle_stream(
+         &mut self,
+         message: &Msg,
+         _exts: &Exts<'_>,
+         tag: u16,
+-        _header_handle: [u8; 8],
++        header_handle: [u8; 8],
+         vfs: &mut dyn ExportVfs,
+         now: u64,
+     ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
+-        let Msg::Tstream { fid_handle, stream_id, .. } = message else {
++        let Msg::Tstream { fid_handle, stream_id, flags, data, .. } = message else {
+             return Err(MntAuthError::Protocol);
+         };
+-        let path = u64::from_le_bytes(*fid_handle);
+-        let qid = self
+-            .fids
+-            .values()
+-            .copied()
+-            .find(|q| q.path == path)
+-            .unwrap_or(Qid { path, vers: 0, typ: 0 });
++        let qid = if header_handle == [0; 8] && self.fids.is_empty() && self.rbac.is_none() {
++            // The unmounted test seam names the qid directly.
++            Qid { path: u64::from_le_bytes(*fid_handle), vers: 0, typ: 0 }
++        } else {
++            let Some(fid) = StatefulHandle::from_wire(fid_handle).ok()
++                .filter(|_| *fid_handle == header_handle)
++                .and_then(|handle| meta_fid(&self.fid_meta, handle))
++            else {
++                return self.stream_error(tag, "bad stream handle", now);
++            };
++            let meta = &self.fid_meta[&fid];
++            if flags & msg::STREAM_DATA != 0 {
++                let access = if data.is_empty() { PermMask::READ } else { PermMask::WRITE };
++                if (self.rbac.is_some() && meta.opened && !meta.open_req_perms.contains(access))
++                    || self.check_fid_perm(meta, meta.open_req_perms.union(access)).is_err()
++                {
++                    return self.stream_error(tag, "permission denied", now);
++                }
++            }
++            meta.qid
++        };
+         let volatile = vfs.volatility(&qid) == VolatilityClass::Volatile;
+         match self.streams.serve(message, qid, vfs) {
+             Ok(reply) => self.stream_reply(tag, *stream_id, reply, volatile, now),
+diff --git a/port/src/mesh.rs b/port/src/mesh.rs
+index 5cdc6702..bae7580c 100644
+--- a/port/src/mesh.rs
++++ b/port/src/mesh.rs
+@@ -638,6 +638,14 @@ impl Drop for ChanRead {
+ }
+
+ impl MntIo for ChanRead {
++    fn supports_readv(&self) -> bool {
++        crate::devip::is_tcp_data(&self.c)
++    }
++
++    fn readv_deadline(&mut self, bufs: &mut [&mut [u8]], timeout_ms: u64) -> Result<u64> {
++        crate::devip::readv_deadline(&self.c, bufs, timeout_ms)
++    }
++
+     fn write_msg(&mut self, _buf: &[u8]) -> Result<u64> {
+         Err("mesh: the read half never writes")
+     }
+diff --git a/port/src/pager_bridge.rs b/port/src/pager_bridge.rs
+index e2e1870f..61521e30 100644
+--- a/port/src/pager_bridge.rs
++++ b/port/src/pager_bridge.rs
+@@ -29,7 +29,7 @@ use ds::aead_pager::{
+ pub use ds::aead_pager::{AeadBackingTable, FaultResolution};
+
+ use crate::chan::msg;
+-use crate::chan::transport::Session;
++use crate::chan::transport::{Session, VerifiedPage};
+ use crate::chan::wire::{self, FrameFlags, Verified};
+ use crate::mcslock::Lock;
+
+@@ -42,6 +42,20 @@ pub const MAX_PARAMS_LEN: usize = msg::MAX_PARAMS_LEN;
+ /// exporter's own session).
+ pub const DEFAULT_MOUNT_ID: u16 = 0;
+
++#[cfg(test)]
++pub(crate) mod ingress_meter {
++    use core::cell::Cell;
++
++    std::thread_local! {
++        pub static SCRATCH: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) };
++    }
++
++    pub fn record(allocated: usize, copied: usize) {
++        let (n, bytes, copies) = SCRATCH.get();
++        SCRATCH.set((n + usize::from(allocated != 0), bytes + allocated, copies + copied));
++    }
++}
++
+ /// The architecture half of a page materialization.
+ ///
+ /// Implemented once per architecture in `{x86_64,aarch64}/src/aead_fault.rs`.
+@@ -50,6 +64,17 @@ pub const DEFAULT_MOUNT_ID: u16 = 0;
+ /// the remaining 4,032 bytes non-temporally and scrubs every SIMD register
+ /// before returning.
+ pub trait ArchFaultCommit: Send + Sync {
++    fn supports_ingress(&self) -> bool {
++        false
++    }
++
++    /// Lend a fresh frame exclusively to the receiver, never an arbitrary PFN.
++    fn receive_private(
++        &self, _frame: &mut PrivateFrame<'_, Self>, _fill: &mut PageReceiver<'_>,
++    ) -> crate::Result<VerifiedPage> where Self: Sized {
++        Err("pager_bridge: direct ingress unsupported")
++    }
++
+     /// Copy the 4 KiB ciphertext frame `cipher_pfn` into `out_4k`.
+     fn read_cipher_frame(&self, cipher_pfn: u32, out_4k: &mut [u8; PAGE_SIZE]);
+
+@@ -77,6 +102,26 @@ pub trait ArchFaultCommit: Send + Sync {
+     fn free_cipher_frame(&self, _cipher_pfn: u32) {}
+ }
+
++pub type PageReceiver<'a> = dyn FnMut(&mut [u8; PAGE_SIZE]) -> crate::Result<VerifiedPage> + 'a;
++
++/// This guard owns its PFN until the backing table accepts the ticket.
++pub struct PrivateFrame<'a, A: ArchFaultCommit> {
++    arch: &'a A,
++    pfn: u32,
++}
++
++impl<A: ArchFaultCommit> PrivateFrame<'_, A> {
++    pub fn pfn(&self) -> u32 {
++        self.pfn
++    }
++}
++
++impl<A: ArchFaultCommit> Drop for PrivateFrame<'_, A> {
++    fn drop(&mut self) {
++        self.arch.free_cipher_frame(self.pfn);
++    }
++}
++
+ /// The ingress destination for verified ciphertext pages.
+ ///
+ /// A driver whose NIC already DMA-placed the pages implements this as a
+@@ -196,7 +241,7 @@ fn stage_verified_bulk_counted<const PAGES: usize, S: IngressFrameSink>(
+     }
+
+     let data = &verified.body()[staged.param_len..][..mapped_len];
+-    let generation = session.generation();
++    let generation = session.recv_generation();
+     for (idx, (chunk, &pfn)) in data.chunks(PAGE_SIZE).zip(frame_pfns).enumerate() {
+         let Ok(pkt_page_idx) = u32::try_from(idx) else {
+             return Err(("pager_bridge: packet page index overflow", idx));
+@@ -205,6 +250,8 @@ fn stage_verified_bulk_counted<const PAGES: usize, S: IngressFrameSink>(
+             sink.write_cipher_frame(pfn, page);
+         } else {
+             let mut local = alloc::vec![0; PAGE_SIZE];
++            #[cfg(test)]
++            ingress_meter::record(local.capacity(), chunk.len());
+             local[..chunk.len()].copy_from_slice(chunk);
+             sink.write_cipher_frame(pfn, local.as_slice().try_into().expect("one local frame"));
+         }
+@@ -292,6 +339,13 @@ pub struct BulkPageSegment {
+
+ /// The fault and rekey half of an installed `BulkPage` pager.
+ pub trait BulkPagePager: Send + Sync {
++    /// None selects copying ingress before consuming any body bytes.
++    fn receive_page(
++        &self, _first_vpage: usize, _fill: &mut PageReceiver<'_>,
++    ) -> Option<crate::Result<StagedBulk>> {
++        None
++    }
++
+     /// Resolve a fault at `fault_va` into a freshly allocated `dst_pfn`.
+     fn resolve(&self, fault_va: usize, dst_pfn: u32) -> Result<FaultResolution, PagerFaultError>;
+
+@@ -369,6 +423,53 @@ impl<const PAGES: usize, A: ArchFaultCommit> SealedSegmentPager<PAGES, A> {
+     pub fn backing(&self) -> &Arc<AeadBackingTable<PAGES>> {
+         &self.backing
+     }
++
++    fn check_range(&self, first_vpage: usize, pages: usize) -> crate::Result<()> {
++        if first_vpage < self.base_vpage_idx || first_vpage.checked_add(pages).is_none_or(|end| end > PAGES) {
++            return Err("pager_bridge: staging outside segment");
++        }
++        let first = first_vpage - self.base_vpage_idx;
++        if self.mapped[first..first + pages].iter().any(|flag| flag.load(core::sync::atomic::Ordering::Acquire)) {
++            return Err("pager_bridge: cannot replace mapped frames");
++        }
++        Ok(())
++    }
++
++    fn receive_one(&self, vpage: usize, fill: &mut PageReceiver<'_>) -> crate::Result<StagedBulk> {
++        self.check_range(vpage, 1)?;
++        let pfn = self.arch.alloc_cipher_frame().ok_or("pager_bridge: no frame for a sealed exec page")?;
++        let mut frame = PrivateFrame { arch: &*self.arch, pfn };
++        let page = self.arch.receive_private(&mut frame, fill)?;
++        let valid = self.image_len.unwrap_or(page.count as usize);
++        if valid > page.count as usize {
++            return Err("pager_bridge: missing required image bytes");
++        }
++        let ticket = SealedPageTicket {
++            mount_id: self.mount_id,
++            lane_id: MeshLane::BulkPage as u8,
++            flags: page.header.flags,
++            key_gen: page.generation,
++            packet_seq: page.header.seq,
++            pkt_page_idx: 0,
++            valid_len: valid as u16,
++            cipher_pfn: pfn,
++        };
++        let node = crate::mcslock::LockNode::new();
++        let keys = self.keys.lock(&node);
++        if keys.as_ref().is_none_or(|(_, generation)| *generation != page.generation) {
++            return Err("pager_bridge: receive generation changed");
++        }
++        let old = self.backing.stage_before_mapping(vpage, ticket)
++            .map_err(|_| "pager_bridge: backing slot unavailable")?;
++        core::mem::forget(frame);
++        drop(keys);
++        if let Some(old) = old {
++            self.arch.free_cipher_frame(old);
++        }
++        let mut params = [0; MAX_PARAMS_LEN];
++        params[..4].copy_from_slice(&page.count.to_le_bytes());
++        Ok(StagedBulk { pages: 1, params, param_len: 4 })
++    }
+ }
+
+ impl<A: ArchFaultCommit> SealedSegmentPager<1, A> {
+@@ -386,6 +487,12 @@ impl<A: ArchFaultCommit> SealedSegmentPager<1, A> {
+ impl<const PAGES: usize, A: ArchFaultCommit + IngressFrameSink> BulkPagePager
+     for SealedSegmentPager<PAGES, A>
+ {
++    fn receive_page(
++        &self, first_vpage: usize, fill: &mut PageReceiver<'_>,
++    ) -> Option<crate::Result<StagedBulk>> {
++        self.arch.supports_ingress().then(|| self.receive_one(first_vpage, fill))
++    }
++
+     fn resolve(&self, fault_va: usize, dst_pfn: u32) -> Result<FaultResolution, PagerFaultError> {
+         let seg_bytes = PAGES.checked_mul(PAGE_SIZE).ok_or(PagerFaultError::UnmappedSlot)?;
+         let va_end = self.va_start.checked_add(seg_bytes).ok_or(PagerFaultError::UnmappedSlot)?;
+@@ -446,14 +553,14 @@ impl<const PAGES: usize, A: ArchFaultCommit + IngressFrameSink> BulkPagePager
+         if verified.header().typ != wire::RREAD || mapped_len > staged.data_len() as usize {
+             return Err("pager_bridge: missing required image bytes");
+         }
+-        if first_vpage < self.base_vpage_idx || first_vpage.checked_add(pages).is_none_or(|end| end > PAGES) {
+-            return Err("pager_bridge: staging outside segment");
+-        }
+-        let first = first_vpage - self.base_vpage_idx;
+-        if self.mapped[first..first + pages].iter().any(|flag| flag.load(core::sync::atomic::Ordering::Acquire)) {
+-            return Err("pager_bridge: cannot replace mapped frames");
++        self.check_range(first_vpage, pages)?;
++        let node = crate::mcslock::LockNode::new();
++        if self.keys.lock(&node).as_ref().is_none_or(|(_, generation)| *generation != session.recv_generation()) {
++            return Err("pager_bridge: receive generation changed");
+         }
+         let mut pfns = Vec::with_capacity(pages);
++        #[cfg(test)]
++        ingress_meter::record(pfns.capacity() * size_of::<u32>(), 0);
+         for _ in 0..pages {
+             let Some(pfn) = self.arch.alloc_cipher_frame() else {
+                 for pfn in &pfns {
+diff --git a/x86_64/src/aead_fault.rs b/x86_64/src/aead_fault.rs
+index 6c1bd7fd..827fb8a9 100644
+--- a/x86_64/src/aead_fault.rs
++++ b/x86_64/src/aead_fault.rs
+@@ -177,6 +177,21 @@ pub unsafe fn commit_page(
+ pub struct KernelFrames;
+
+ impl port::pager_bridge::ArchFaultCommit for KernelFrames {
++    fn supports_ingress(&self) -> bool {
++        true
++    }
++
++    fn receive_private(
++        &self,
++        frame: &mut port::pager_bridge::PrivateFrame<'_, Self>,
++        fill: &mut port::pager_bridge::PageReceiver<'_>,
++    ) -> port::Result<port::chan::transport::VerifiedPage> {
++        let pa = u64::from(frame.pfn()) * PAGE_SIZE_4K as u64;
++        let dst = crate::proc::phys_ptr_mut(pa);
++        // SAFETY: the guard exclusively owns this clean page and outlives the borrow.
++        fill(unsafe { &mut *dst.cast::<[u8; PAGE_SIZE_4K]>() })
++    }
++
+     fn read_cipher_frame(&self, cipher_pfn: u32, out_4k: &mut [u8; PAGE_SIZE_4K]) {
+         let pa = u64::from(cipher_pfn) * PAGE_SIZE_4K as u64;
+         let src = crate::proc::phys_ptr_mut(pa);
