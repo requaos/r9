@@ -421,12 +421,30 @@ impl Chan {
     /// A concurrent close can leave the operation holding the last fid or
     /// ORCLOSE token. Check both without decrementing device open counts:
     /// `op_clone` never incremented those counts.
-    pub fn drop_op_ref(self) {
+    pub fn drop_op_ref(&self) {
         if self.dev == DEV_MNT {
-            crate::devmnt::clunk_if_last(&self);
+            crate::devmnt::clunk_if_last(self);
         }
         // `FdGroup::op_done` can reach removal under the fd-group lock.
-        crate::namec::remove_if_last_rclose(&self);
+        crate::namec::remove_if_last_rclose(self);
+    }
+
+    /// The device open reference an fd op holds while it runs (Harvey's
+    /// fdtochan incref), so a sibling's close cannot run the device close
+    /// under it.  Covers devip conv files.
+    pub(crate) fn hold_op_open(&self) {
+        if self.copen && self.dev == DEV_IP {
+            crate::devip::ref_open(self.qid.path);
+        }
+    }
+
+    /// Drop the reference `hold_op_open` took; the last one runs the
+    /// device close (Harvey's cclose after the op).  Never under the
+    /// fd-group lock.
+    pub fn release_op_open(self) {
+        if self.copen && self.dev == DEV_IP {
+            crate::devip::close(&self);
+        }
     }
 }
 

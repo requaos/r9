@@ -139,22 +139,33 @@ impl<const LIMIT: usize> FdGroup<LIMIT> {
 
     /// Leave the slot occupied while an operation runs outside the group
     /// lock. The clone shares fid and ORCLOSE references without counting
-    /// as a new device open, so siblings can still use the same fd.
+    /// as a new device open, so siblings can still use the same fd; a
+    /// devip conv file's op also holds a conv reference until `op_done`,
+    /// so a sibling's close cannot reset the conv under it.
     pub fn op_ref(&self, fd: u64) -> Option<Chan> {
         self.get(fd).map(|c| {
             let mut op = c.op_clone();
             op.offset = op.shared_offset();
             op.op_base = op.offset;
+            op.hold_op_open();
             op
         })
+    }
+
+    /// `op_finish`, then the device release; for a caller whose group
+    /// lock is not a kernel lock.
+    pub fn op_done(&mut self, fd: u64, c: Chan) {
+        self.op_finish(fd, c).release_op_open();
     }
 
     /// Store the offset into the shared cell only if the op moved it (an
     /// explicit-offset pread must not clobber a sibling's advance), mirror
     /// it into the slot if occupied, then release the operation reference.
     /// The release can trigger Tclunk or local removal under the caller's
-    /// fd-group lock if the descriptor closed mid-op.
-    pub fn op_done(&mut self, fd: u64, c: Chan) {
+    /// fd-group lock if the descriptor closed mid-op.  The caller drops
+    /// the returned chan's device reference (`Chan::release_op_open`)
+    /// after the lock: the last one runs the device close.
+    pub fn op_finish(&mut self, fd: u64, c: Chan) -> Chan {
         if c.offset != c.op_base {
             c.shared_off.store(c.offset, core::sync::atomic::Ordering::Relaxed);
         }
@@ -163,6 +174,7 @@ impl<const LIMIT: usize> FdGroup<LIMIT> {
             slot.op_base = slot.offset;
         }
         c.drop_op_ref();
+        c
     }
 
     /// The lowest free fd below LIMIT (Harvey findfreefd(f, 0)); it may be

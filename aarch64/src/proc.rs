@@ -1684,17 +1684,21 @@ impl Proc {
     /// an open fd (pread/pwrite, fstat/fwstat/seek): the slot keeps its
     /// chan (a sibling thread's concurrent op on the same fd never sees
     /// an emptied slot, and no sibling's install lands in it) and the op
-    /// rides a count-free clone.  fdgrp.rs's op_ref/op_done.
+    /// rides a clone that holds only a devip conv reference.  fdgrp.rs's
+    /// op_ref/op_finish.
     pub fn fd_op_ref(&mut self, fd: u64) -> Option<Chan> {
         let node = LockNode::new();
         self.fd_group.lock(&node).op_ref(fd)
     }
 
-    /// The op-ref's return half (offset merge + release; never
-    /// close-dispatches an emptied slot here).
+    /// The op-ref's return half (offset merge + release); a devip conv
+    /// whose fds closed mid-op runs its last close here, after the lock.
     pub fn fd_op_done(&mut self, fd: u64, c: Chan) {
-        let node = LockNode::new();
-        self.fd_group.lock(&node).op_done(fd, c);
+        let c = {
+            let node = LockNode::new();
+            self.fd_group.lock(&node).op_finish(fd, c)
+        };
+        c.release_op_open();
     }
 
     /// The chan's walked path at fd (sys_fd2path's source) — a read, not

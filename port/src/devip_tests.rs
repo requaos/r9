@@ -71,6 +71,8 @@ static SEAM_TEST_LOCK: Mutex<()> = Mutex::new(());
 static HOOKS_ONCE: Once = Once::new();
 /// The note probe's answer (a pin posts a note by setting it).
 static NOTE_PENDING: AtomicBool = AtomicBool::new(false);
+/// Post the note at the next park (a fallback that ends a read which parks again).
+static NOTE_ON_NEXT_BLOCK: AtomicBool = AtomicBool::new(false);
 
 /// The wakee slots the pins register from (statics — the waker bridge's
 /// never-outlives-the-conv invariant made mechanical).
@@ -90,6 +92,9 @@ fn stub_block() {
     // locks held (the block paths drop everything before blocking).
     BLOCK_COUNT.fetch_add(1, Ordering::Relaxed);
     assert!(!NOTE_PENDING.load(Ordering::Relaxed), "blocked with a note pending");
+    if NOTE_ON_NEXT_BLOCK.swap(false, Ordering::Relaxed) {
+        NOTE_PENDING.store(true, Ordering::Relaxed);
+    }
     if let Some(act) = ON_BLOCK.lock().unwrap_or_else(|e| e.into_inner()).take() {
         act();
     }
@@ -151,6 +156,7 @@ fn fresh_scripted_stack() -> std::sync::MutexGuard<'static, ()> {
     RELAYED.store(0, Ordering::Relaxed);
     BLOCK_RELAY.store(false, Ordering::Relaxed);
     NOTE_PENDING.store(false, Ordering::Relaxed);
+    NOTE_ON_NEXT_BLOCK.store(false, Ordering::Relaxed);
     // Clear unused one-shot actions so a later test cannot inherit them.
     *ON_BLOCK.lock().unwrap_or_else(|e| e.into_inner()) = None;
     stack::install_test_stack(StackCore::new_scripted(ScriptedDev::new()));
@@ -1342,6 +1348,107 @@ fn udp_blocked_read_is_interrupted_by_a_note() {
     let r = crate::devip::proto::udp_read_data(id, &mut buf);
     NOTE_PENDING.store(false, Ordering::Relaxed);
     assert_eq!(r, Err("interrupted"), "udp note: the note ends the blocked read");
+}
+
+/// The conv's open reference count.
+fn udp_inuse(id: usize) -> usize {
+    let node = crate::mcslock::LockNode::new();
+    let t = crate::devip::conv::TABLES.lock(&node);
+    t.table(Proto::Udp)[id].inuse
+}
+
+type SharedFds = std::sync::Arc<Mutex<crate::fdgrp::FdGroup>>;
+
+/// ipconfig's DHCP shape in one shared fd table: a clone's ctl fd and the
+/// opened data fd of a headers-mode `*!68` conv.  Returns the table, the
+/// conv id and the data fd.
+fn udp_reader_fds() -> (SharedFds, usize, u64) {
+    let id = crate::devip::conv::conv_alloc(Proto::Udp).expect("inflight: clone");
+    crate::devip::proto::ctl_write(Proto::Udp, id, b"announce *!68").expect("inflight: announce");
+    crate::devip::proto::ctl_write(Proto::Udp, id, b"headers").expect("inflight: headers");
+    let file = |q| {
+        let path = crate::devip::qid(Proto::Udp.index(), id as u64, q);
+        let qid = crate::dat::Qid { path, vers: 0, typ: crate::dat::QTFILE };
+        crate::dat::Chan::new(crate::dat::DEV_IP, qid, crate::dat::ORDWR)
+    };
+    let mut ctl = file(crate::devip::QCTL);
+    ctl.mark_open();
+    let mut data =
+        crate::devip::open(&file(crate::devip::QDATA), crate::dat::ORDWR).expect("inflight: data open");
+    data.mark_open();
+    let mut g = crate::fdgrp::FdGroup::new();
+    g.alloc_lowest(ctl).expect("inflight: ctl fd");
+    let data_fd = g.alloc_lowest(data).expect("inflight: data fd");
+    assert_eq!(udp_inuse(id), 2, "inflight: the ctl and data opens");
+    (std::sync::Arc::new(Mutex::new(g)), id, data_fd)
+}
+
+/// The exit's close of every fd (closefgrp), run by a sibling thread.
+fn close_all(fds: &SharedFds) {
+    let chans = fds.lock().unwrap().drain_all();
+    for c in chans {
+        crate::namec::close_chan(&c);
+    }
+}
+
+/// A sibling's close of every fd while a read is blocked on the data fd
+/// does not run closeconv: the read's op reference keeps the conv, so a
+/// new clone gets another slot.  The reader stays blocked until its note,
+/// and its own release is the last close (Harvey: fdtochan's incref,
+/// cclose's decref, closeconv only at the last reference).
+#[test]
+fn udp_close_under_an_inflight_read_keeps_the_slot() {
+    let _serial = fresh_scripted_stack();
+    set_guest_addr();
+    let (fds, id, data_fd) = udp_reader_fds();
+    let mut op = fds.lock().unwrap().op_ref(data_fd).expect("inflight: op ref");
+    let seen = std::sync::Arc::new(Mutex::new(None));
+    let (closer, record) = (fds.clone(), seen.clone());
+    *ON_BLOCK.lock().unwrap() = Some(Box::new(move || {
+        close_all(&closer);
+        let inuse = udp_inuse(id);
+        let nid = crate::devip::conv::conv_alloc(Proto::Udp).expect("inflight: second clone");
+        *record.lock().unwrap() = Some((inuse, nid));
+        NOTE_ON_NEXT_BLOCK.store(true, Ordering::Relaxed);
+    }));
+    let mut buf = [0u8; 128];
+    let r = crate::devip::read(&mut op, &mut buf, 0);
+    NOTE_PENDING.store(false, Ordering::Relaxed);
+    let (inuse, nid) = seen.lock().unwrap().take().expect("inflight: the closer ran");
+    let _second = ConvGuard(Proto::Udp, nid);
+    assert_ne!(nid, id, "inflight: a clone never gets a slot an in-flight reader holds");
+    assert_eq!(inuse, 1, "inflight: the reader's op holds the last reference");
+    assert_eq!(r, Err("interrupted"), "inflight: the reader stays blocked until its note");
+    assert_eq!(udp_conv_snapshot(id).3, 68, "inflight: the conv is intact while the reader holds it");
+    fds.lock().unwrap().op_done(data_fd, op);
+    assert_eq!(udp_inuse(id), 0, "inflight: the reader's release is the last close");
+    assert_eq!(udp_conv_snapshot(id).0, ConvState::Idle, "inflight: closeconv ran at the last close");
+    assert_eq!(udp_conv_snapshot(id).3, 0, "inflight: the slot is reset");
+}
+
+/// The reader of a conv whose fds a sibling closed still receives that
+/// conv's datagrams (Plan 9: the close is invisible to the in-flight read).
+#[test]
+fn udp_inflight_reader_still_reads_its_conv_after_a_sibling_close() {
+    let _serial = fresh_scripted_stack();
+    set_guest_addr();
+    let (fds, id, data_fd) = udp_reader_fds();
+    let mut op = fds.lock().unwrap().op_ref(data_fd).expect("inflight: op ref");
+    let closer = fds.clone();
+    *ON_BLOCK.lock().unwrap() = Some(Box::new(move || {
+        close_all(&closer);
+        push_rx(udp4_frame(DHCP_SERVER, GUEST, 67, 68, b"offer"));
+        stack::drive_stack();
+        NOTE_ON_NEXT_BLOCK.store(true, Ordering::Relaxed);
+    }));
+    let mut buf = [0u8; 128];
+    let r = crate::devip::read(&mut op, &mut buf, 0);
+    NOTE_ON_NEXT_BLOCK.store(false, Ordering::Relaxed);
+    NOTE_PENDING.store(false, Ordering::Relaxed);
+    fds.lock().unwrap().op_done(data_fd, op);
+    assert_eq!(r, Ok(52 + 5), "inflight: the datagram reaches the in-flight reader");
+    assert_eq!(&buf[52..57], b"offer", "inflight: the payload");
+    assert_eq!(udp_inuse(id), 0, "inflight: the reader's release is the last close");
 }
 
 /// A wedged reader on conv A
