@@ -181,3 +181,38 @@ virtio-sound/gpu time-based poll deadline; audio smoke should fail on "PCM strea
 - CI on ci/x64-venue-h16 (1ad674d5): gates 15 pass / 21 fail, only 5 new (ramfs line, fixed on fix/ci-expectations); triage at scratchpad ci-triage.md. x64-venue run 49909018004 still running at write time. Delete branch after results (needs approval).
 - Local queue 1ad674d5: quick pass PASS, net-smoke PASS (HVF), std-r9 FAIL nettest lookup (fixed), H14 rollback 0 px both resolutions, H21 PASS.
 - Follow-ups: draw lock → sleeping lock for draw-heavy paths (proposal); devip close with in-flight read (Harvey waits); revoked desktop session should return to fbcons prompt, not kill termrc group; factotum noise_ik chain-aware verify for delegated sub-CA (step 6 gap); rio B2 plumb live check (H20.10-plumber.md item 6).
+
+## RESUMPTION 2 (2026-12-17 session; read this first, then RESUMPTION above for history)
+### Owner decisions 2026-12-17
+- APPROVED + merged (port/src): devip close with in-flight read (DEVIP-CLOSE-INFLIGHT, d69ac782); DRAW sleeping QLock (DRAW-SLEEPLOCK, a8807d0e); virtio poll deadlines by time (VIRTIO-POLL-DEADLINE); devmnt server error words, no console print (DEVMNT-ERROR); Pgrp mounts on ds/ + scale (PGRP-MOUNTS-DS, PGRP-MOUNTS-SCALE: growable buckets, MAX_NS_MOUNTS 1,048,576 "bind: mount table full", snapshot wire v2 u32 counts/slots incl. fd records, MAX_SNAP_NS_MOUNTS 8192 + MAX_SNAP_BYTES one 1 MiB write, refused cleanly when larger).
+- fd limit stays 4096 (FD_LIMIT = MAX_SNAP_FDS): r9 servers are process-per-connection like Plan 9 (cpusrv serve spawns `cpusrv session`, listen spawns per call); threads only pump inside one connection. Deviation from Plan 9 is spawn/re-exec instead of in-image fork (std has no fork; crates forbid unsafe). Raise later = one constant (wire already u32).
+- Push approved: feat pushed (86d42dd1); ci/x64-venue-h16 deleted; main fast-forwards to a verified feat head once local gates + CI are green or no worse than main's baseline.
+- Scroll wheel: optional v1 key `input.scroll.wheel.enable` (omitted when true), rio drops wheel bits for mousex + legacy, Nix `services.desktop.input.scroll.wheel.enable` (bool, default true). H21 no-wheel: evidence-only wheelstrip filter under rio (R9_EVIDENCE_NO_WHEEL=1 with NO_MOUSEX=1).
+- Import: cpusrv `/mnt/export/<tree>` attach (userspace; the kernel responder does NOT route /mnt/cpu — cpusrv does its own handshake), tree = verified user's namespace (+ optional -P), separate `import_groups=` gate, unlisted principal refused. Open: which cert group bit means import (cpurc sets no import_groups=, so nothing exports yet).
+- authdomain-gen retirement approved (mesh-only "retire, never extend"); stream D branch chore/retire-authdomain-gen in progress (image hash before/after).
+
+### Merged this session (feat head after these notes)
+integ/wave3-user tail (a49712f9); H16 venue doc (a3c669fd); r9evacme explicit caret (9f0f2d63: Plan 9 rc puts no free caret after a subscript's `)`, Harvey lex.c:200-211); samplumb evidence case; devip in-flight close; draw QLock; virtio deadlines; devmnt words; audio smoke PCM check; gates debug=proc audit (GATES-DEBUG-PROC-AUDIT.md: net-smoke meshscale regex, smp-stress / mesh-two-vm-l2 B / sd-x64 / swap-x64 boot debug=proc); factotumtest -g getkey leg (stale after login step 4); devtools nm 6c objects (H11a); drawstress case; srvfs execs exportfs + himport/import over cpusrv export; pgrp ds/ + scale; scroll wheel + wheelstrip; rio B2 plumb (Harvey wplumb; retries open, no cursor flash); H20 reconcile (H20-RECONCILE.md: 351 defects: 180 fixed, 10 partial, 126 open, 32 superseded, 3 wrong; 149 programs never reviewed); termrc quoting fix (35662a1a: `crlsync … 'r9=/adm/mesh'` — unquoted `=` was an rc syntax error that stopped termrc before fbcons since login step 9) + x64 smoke expects `cpusrv: listening on`; factotum noise_ik sub-CA chain verify.
+
+### Evidence / gates this session
+- Verify a49712f9, 86d42dd1, a8807d0e: check, test (3632/0 at a49712f9), test-user, xtask tests, clippy x4, flake check, gen.py, qmp selftest PASS; license 503/503 on a clean export (in-tree FAIL came only from stale .claude/worktrees enroll locks); retire-check 5/5.
+- H16 x64-venue 49909018004 (1ad674d5 + base): NO venue-only failures; docs/r9-x64-gate-venues.md filled.
+- CI 86d42dd1 gates 50004251379 vs main: all 6 x64 net-smoke PASS (were FAIL: UDP-CONNECT + devip), std-suite-a64 PASS, stream-crl PASS; red explained: smoke-x64 x3 (stale cpusrv listener text, fixed 35662a1a), smp-stress-a64 + mesh l2 a64 (debug=proc, fixed), net-smoke a64 (meshscale, fixed); still red: auth-x64, mesh-discovery both, sd a64, std-x64/a64, std-suite-x64. x64-venue 50004300764 (HEAD) success.
+- Local qp6 at a8807d0e: smoke, tier1 HVF+TCG, cpu PASS; net-smoke, smp-stress, std-r9 FAIL (expectations; fixed above). Desktop evidence default/nomousex/acme/samplumb all stopped at termrc:20 syntax error (no evidence this round). boot-r9-desktop is the interactive venue, not a gate (do not queue it).
+- Next: verify merged head, then QEMU round: quick pass, net-smoke, std-r9, smp-stress, evidence default/nomousex/nowheel/acme (expect 20/20 with the caret fix)/samplumb/drawstress, 10x 1920x1080 (virtio deadline: zero "already outstanding", "PCM stream 0 configured"), audio smoke; then push + CI; then fast-forward main.
+
+### In flight / awaiting owner
+- Awaiting owner (port/src diffs): DRAW-YIELD (proposal/draw-yield: pause holding DRAW every ~2 ms, no interrupt window — interrupts mid-syscall unsafe: per-CPU cur_frame overwritten on trap entry); close-inflight stage 2 (proposal/close-inflight-stage2, in progress).
+- In progress: x64 fpprobe (fix/x64-fpprobe-note-stack 06ec6303: x86_64 exec.rs declared Tos one page low → note frames below args refused; plus x64 FP state corruption: FCW 3f→7f after syscall/yield/spin/block/errstr, xmm0 zeroed after syscall/errstr/fork — investigating); x64 runtime-sized module stash; revoked session → fbcons prompt; authdomain-gen retirement.
+- Sub-CA owner questions: (1) allow two-level delegation via a new CertFlags bit? (2) keep UnusedIntermediate refusal + mesh_ca kid= requirement? (3) r9term/Android clients don't present a sub-CA yet; CRLs only from the domain authority; kernel verify_active_cap_entry checks only the leaf.
+- nm output now Harvey-shaped (widths, -s/-h, archive member labels, object T/D value 0) — confirm.
+
+### Follow-ups added
+- devmnt stat passes each server's type/dev through → mv across two ramfs mounts loses data again; du/walk skip dirs (port/src/devmnt.rs:2468-2486) — top H20 reconcile item, kernel, needs a proposal.
+- H20 reconcile fix batches R1–R8 (tr multibyte split, cp/fcp same-file by name, fstools write-back, ftpd/tftpd write errors, std rename across dirs, cs `*` host, tftpd/httpd sandbox, staged insecure/dead code, rio attach `new` + shell fds).
+- Nothing writes /dev/wdir (rc doesn't update it on cd as Harvey's does).
+- Chunked snapshot transfer (devproc capture per open, migd offset writes + commit, owner-set per-snapshot byte cap).
+- Per-user kernel resource accounting (none exists).
+- mig-verify: 3 pre-existing failures (m8_proc_live_swap x2, m8_security_and_rollback).
+- An xtask check that parses every staged rc script with r9's rc parser would have caught the termrc `=` and the r9evacme caret before a boot.
+- churn-r9 is x64-only (boot-r9-churn-x64): run in amd64 Docker.
