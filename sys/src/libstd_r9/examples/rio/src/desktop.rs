@@ -41,6 +41,7 @@ use crate::effects::{
     Backdrop, BodyLayer, BodySource, Canvas, Compositor, Layer, px, scale_alpha, window_extent,
 };
 use crate::geometry::{WindowGeometry, WindowHit};
+use crate::plumb::PlumbPort;
 use crate::pointer::{CancelReason, LogicalSample, PhysicalSample, PointerMapper, Wheel};
 use crate::scroll::{
     ConsoleView, ScrollPolicy, SharedScroll, WheelContext, WheelOutcome, WheelTarget,
@@ -501,6 +502,8 @@ pub enum DesktopAction {
     ForwardMouse { win_id: WinId, event: MouseEvent, then: Option<MouseEvent> },
     /// The menu `Reload` item: reread the selected configuration and retry assets.
     Reload,
+    /// The B2 `plumb` item: send `data` with the window's `wdir`.
+    Plumb { win_id: WinId, data: String, click: Option<usize> },
 }
 
 fn forward(win_id: WinId, event: MouseEvent) -> DesktopAction {
@@ -1118,6 +1121,7 @@ impl WindowedDesktop {
     fn apply_shell_actions(&mut self, id: WinId, actions: Vec<ShellAction>) -> (Option<DesktopAction>, bool) {
         let mut sent = String::new();
         let mut dirty = false;
+        let mut plumb = None;
         for action in actions {
             match action {
                 ShellAction::SetSnarf(text) => self.set_snarf(text),
@@ -1143,9 +1147,11 @@ impl WindowedDesktop {
                     self.open_menu_at(at);
                     dirty = true;
                 }
+                ShellAction::Plumb { data, click } => plumb = Some(DesktopAction::Plumb { win_id: id, data, click }),
             }
         }
-        let action = (!sent.is_empty()).then_some(DesktopAction::SendInput { win_id: id, data: sent });
+        let action =
+            if sent.is_empty() { plumb } else { Some(DesktopAction::SendInput { win_id: id, data: sent }) };
         (action, dirty)
     }
 
@@ -2483,6 +2489,7 @@ struct Native {
     tx: mpsc::Sender<InputEvent>,
     probe_tx: mpsc::Sender<PointerProbe>,
     watcher: ConfigWatcher<PreparedStyle>,
+    plumb: PlumbPort,
 }
 
 pub fn serve_native(selection: Selection) -> io::Result<()> {
@@ -2519,8 +2526,9 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
     let mut device = DeviceSurface::new(&mut display, screen)?;
     let devs = WinDevRegistry::new();
     let dev_srv = spawn_window_server(devs.clone(), tx.clone());
+    let plumb = PlumbPort::default();
     let mut native =
-        Native { display, windows: BTreeMap::new(), devs, dev_srv, tx: tx.clone(), probe_tx, watcher };
+        Native { display, windows: BTreeMap::new(), devs, dev_srv, tx: tx.clone(), probe_tx, watcher, plumb };
     let mut presenter = Presenter::new(composite.mode());
     let stats = std::env::var_os("R9_RIO_STATS").is_some_and(|v| v == "1");
     let mut last_perf = PerfCounters::default();
@@ -2827,6 +2835,14 @@ impl Native {
                     if let Some(next) = then {
                         live.shared.push_mouse(&next);
                     }
+                }
+                false
+            }
+            DesktopAction::Plumb { win_id, data, click } => {
+                if let Some(live) = self.windows.get(&win_id)
+                    && let Some(m) = crate::plumb::message(&live.shared.dir(), &data, click)
+                {
+                    let _ = self.plumb.send(&m);
                 }
                 false
             }

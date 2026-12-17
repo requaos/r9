@@ -253,9 +253,9 @@ fn b2_alone_requests_the_edit_menu() {
     let mut ed = ShellEditor::default();
     let out = run(&mut ed, &t, &[(2, p(0, 0)), (2, p(0, 1)), (0, p(0, 1))], "");
     assert_eq!(out, vec![ShellAction::OpenEditMenu(Point::new(7, 9))]);
-    assert_eq!(EDIT_MENU, [EditItem::Cut, EditItem::Paste, EditItem::Snarf, EditItem::Send]);
+    assert_eq!(EDIT_MENU, [EditItem::Cut, EditItem::Paste, EditItem::Snarf, EditItem::Plumb, EditItem::Send]);
     let labels: Vec<_> = EDIT_MENU.iter().map(|i| i.label()).collect();
-    assert_eq!(labels, ["cut", "paste", "snarf", "send"]);
+    assert_eq!(labels, ["cut", "paste", "snarf", "plumb", "send"]);
 }
 
 #[test]
@@ -376,6 +376,51 @@ fn menu_items_act_on_selection_and_snarf() {
         vec![ShellAction::Submit("echo date".into())]
     );
     assert!(ed.menu(&t, EditItem::Snarf, "").is_empty());
+}
+
+fn plumbed(data: &str, click: Option<usize>) -> Vec<ShellAction> {
+    vec![ShellAction::Plumb { data: data.into(), click }]
+}
+
+#[test]
+fn plumb_sends_a_selection_without_click() {
+    let t = Term::new(&["see /sys/src/cmd/rio/wind.c:795 now", "next"], "% ", "");
+    let mut ed = ShellEditor::default();
+    select(&mut ed, &t, p(0, 4), p(0, 31));
+    assert_eq!(ed.menu(&t, EditItem::Plumb, ""), plumbed("/sys/src/cmd/rio/wind.c:795", None));
+    select(&mut ed, &t, p(1, 2), p(0, 32));
+    assert_eq!(ed.menu(&t, EditItem::Plumb, ""), plumbed("now\nne", None));
+    assert_eq!(ed.selected_text(&t).as_deref(), Some("now\nne"));
+}
+
+#[test]
+fn plumb_widens_an_empty_selection_to_the_blank_delimited_word() {
+    let t = Term::new(&["open\tfoo.c:12 bar", "x"], "% ", "lc /tmp");
+    let mut ed = ShellEditor::default();
+    select(&mut ed, &t, p(0, 8), p(0, 8));
+    assert_eq!(ed.menu(&t, EditItem::Plumb, ""), plumbed("foo.c:12", Some(3)));
+    select(&mut ed, &t, p(0, 5), p(0, 5));
+    assert_eq!(ed.menu(&t, EditItem::Plumb, ""), plumbed("foo.c:12", Some(0)));
+    select(&mut ed, &t, p(0, 13), p(0, 13));
+    assert_eq!(ed.menu(&t, EditItem::Plumb, ""), plumbed("foo.c:12", Some(8)));
+    select(&mut ed, &t, p(0, 17), p(0, 17));
+    assert_eq!(ed.menu(&t, EditItem::Plumb, ""), plumbed("bar", Some(3)));
+    select(&mut ed, &t, p(0, 4), p(0, 4));
+    assert_eq!(ed.menu(&t, EditItem::Plumb, ""), plumbed("open", Some(4)));
+    assert_eq!(ed.selection(&t), Some(Selection { anchor: p(0, 4), head: p(0, 4) }));
+}
+
+#[test]
+fn plumb_without_a_selection_uses_the_input_cursor() {
+    let mut t = Term::new(&["hi"], "% ", "lc /tmp/ü.c");
+    let mut ed = ShellEditor::default();
+    assert_eq!(ed.menu(&t, EditItem::Plumb, ""), plumbed("/tmp/ü.c", Some(8)));
+    t.cursor = 2;
+    assert_eq!(ed.menu(&t, EditItem::Plumb, ""), plumbed("lc", Some(2)));
+    t.cursor = 3;
+    assert_eq!(ed.menu(&t, EditItem::Plumb, ""), plumbed("/tmp/ü.c", Some(0)));
+    let t = Term::new(&[], "% ", "");
+    assert_eq!(ed.menu(&t, EditItem::Plumb, ""), plumbed("", Some(0)));
 }
 
 #[test]

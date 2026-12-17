@@ -546,11 +546,50 @@ fn b2_on_a_console_opens_the_edit_menu_and_b3_the_window_menu() {
     let at = cell(&desk, id, 1, 2);
     desk.handle_mouse(mouse(at.0, at.1, 2));
     let labels: Vec<_> = desk.menu.as_ref().unwrap().items.iter().map(|i| i.label.clone()).collect();
-    assert_eq!(labels, ["cut", "paste", "snarf", "send"]);
+    assert_eq!(labels, ["cut", "paste", "snarf", "plumb", "send"]);
     desk.handle_mouse(mouse(at.0, at.1, 0));
     desk.menu = None;
     desk.handle_mouse(mouse(at.0, at.1, 4));
     assert_eq!(desk.menu.as_ref().unwrap().items[5].label, "Reload");
+}
+
+fn b2_menu_pick(desk: &mut WindowedDesktop, at: (i32, i32), item: i32) -> DesktopAction {
+    desk.handle_mouse(mouse(at.0, at.1, 2));
+    let r = desk.menu.as_ref().unwrap().origin;
+    let row = (r.x + 10, r.y + 2 + item * 22 + 8);
+    desk.handle_mouse(mouse(row.0, row.1, 2));
+    desk.handle_mouse(mouse(row.0, row.1, 0)).0
+}
+
+#[test]
+fn b2_plumb_sends_the_clicked_word_or_the_selection() {
+    let (mut desk, id) = shell_scene();
+    let at = cell(&desk, id, 0, 8);
+    for b in [1, 0] {
+        desk.handle_mouse(mouse(at.0, at.1, b));
+    }
+    assert_eq!(
+        b2_menu_pick(&mut desk, at, 3),
+        DesktopAction::Plumb { win_id: id, data: "world".into(), click: Some(2) }
+    );
+    assert!(desk.menu.is_none());
+
+    let (from, to) = (cell(&desk, id, 0, 0), cell(&desk, id, 0, 5));
+    for (p, b) in [(from, 1), (to, 1), (to, 0)] {
+        desk.handle_mouse(mouse(p.0, p.1, b));
+    }
+    assert_eq!(
+        b2_menu_pick(&mut desk, to, 3),
+        DesktopAction::Plumb { win_id: id, data: "hello".into(), click: None }
+    );
+
+    let (mut desk, id) = shell_scene();
+    let at = cell(&desk, id, 1, 2);
+    assert_eq!(
+        b2_menu_pick(&mut desk, at, 3),
+        DesktopAction::Plumb { win_id: id, data: "def".into(), click: Some(3) }
+    );
+    assert_eq!(desk.terms[&id].editor.text(), "abc def");
 }
 
 // ---- configuration selection and live swaps ----
