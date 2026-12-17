@@ -32,7 +32,7 @@
 # exit line with the program's status, and nothing else but the kernel's
 # own prints — so a line missing, a line extra, or another status is red
 # by that stage's name (dd's `0+1 records in` is the clipped read, its
-# status "errors" a write the device did not take whole).  At last each
+# status "1" a write the device did not take whole).  At last each
 # disk is digested whole.  QEMU is killed; the host builds what it
 # expects each disk to hold and runs cmp.
 #
@@ -268,13 +268,13 @@ proc cmd {line} {
 # when a tick preempts a process (under TCG that can be rc between its
 # fork and its wait — std-r9.expect measured it as a timeout on a tight
 # stage).  Allowed for wherever a line may end, never required.
-set noise {(?:(?:fault|sched): [^\r\n]*\r*\n)*}
+set noise {(?:(?:(?:fault|sched): [^\r\n]*|exec: releasing [0-9]+ attached segment\(s\), keeping [0-9]+)\r*\n)*}
 
 # A command and the WHOLE of what it printed: the prompt that echoed it,
 # then each line — in this order, none missing and none extra — then the
 # kernel's exit line for the command, `process N exited: "<status>"`
 # (syscall.rs; the status is the one the program passed to exits — dd's
-# is "errors").  A line the command should not print, a missing one,
+# is "1").  A line the command should not print, a missing one,
 # another status: each is red by this one stage's name.  (The prompt
 # after the exit line is the next stage's to find: each stage begins at
 # the prompt that echoed ITS command.)  The pattern's pieces come from
@@ -364,7 +364,7 @@ run tree {ls -l '#S'} {
 # name.
 run bind {bind -a '#S' /dev} {}
 # The union's LISTING is the donor's unionread (plan 13-01's deferred
-# item 1): `ls /dev` lists #c's thirteen files, then the storage
+# item 1): `ls /dev` lists #c's fourteen entries, then the storage
 # device's three, and nothing else (ls sorts the names; until
 # 2026-12-08 the kernel had no union directory read and this listed #c
 # alone, which is why the tree was listed by the device's own name
@@ -376,6 +376,7 @@ run union-list {ls -p /dev} {
     {cons}
     {consctl}
     {hostowner}
+    {mnt}
     {null}
     {pid}
     {random}
@@ -423,7 +424,7 @@ if {$boot == 1} {
     # plain, -oseekb and -iseekb are byte offsets, -count counts reads.
     # Its record counts go to the console unless -quiet 1, and say what
     # the device did: a full block is N+0, a short one 0+N; a write the
-    # device did not take whole ends dd with the status "errors".
+    # device did not take whole ends dd with the status "1".
     run w1 {dd -if /dev/sdF0/data -of /dev/sdF0/data -bs 513 -count 1 -oseekb 511 -trunc 0 -quiet 1} {}
     run w2 {dd -if /dev/sdF0/data -of /dev/sdF0/data -bs 2097152 -count 1 -oseekb 2097152 -trunc 0 -quiet 1} {}
     # 3 MiB asked, 2 MiB moved (the device's one-call bound): a short
@@ -432,16 +433,12 @@ if {$boot == 1} {
         {0\+1 records in}
         {0\+1 records out}
     }
-    # 2 MiB written at 63 MiB, 1 MiB lands (the disk's end).  dd reports
-    # the short write with a `write:` line — whose WORDS are not a stage:
-    # it clears the error string first and then prints it, and in this
-    # kernel a user's werrstr sets nothing (so the line carries whatever
-    # error the process last met) — then its counts, then the status.
+    # At 63 MiB the first MiB lands; retrying the suffix hits the device end.
     run w4 {dd -if /dev/sdF0/data -of /dev/sdF0/data -bs 3145728 -count 1 -oseekb 66060288 -trunc 0} {
-        {write: [^\r\n]*}
+        {dd: write: devsd: i/o error \(os error 1\)}
         {0\+1 records in}
         {0\+1 records out}
-    } errors
+    } 1
     # A read at the disk's end is 0 (the host's cmp holds the write
     # before it to 1 MiB); a write there is refused, and dd says so with
     # the device's own words and its status.
@@ -450,10 +447,10 @@ if {$boot == 1} {
         {0\+0 records out}
     }
     run end-write {dd -if /dev/sdF0/data -of /dev/sdF0/data -bs 4096 -count 1 -oseekb 67108864 -trunc 0} {
-        {write: devsd: i/o error}
+        {dd: write: devsd: i/o error \(os error 1\)}
         {1\+0 records in}
         {0\+0 records out}
-    } errors
+    } 1
 
     # The partition: part names it in sectors (4096 to 4112 is 8192
     # bytes), the ctl text carries it after data, and its write is
@@ -472,19 +469,19 @@ if {$boot == 1} {
         {--rw-r----- [^\r\n]* 8192[^\r\n]*/dev/sdF0/p}
     }
     run pw {dd -if /dev/sdF0/data -of /dev/sdF0/p -bs 9216 -count 1 -iseekb 1048576 -trunc 0} {
-        {write: [^\r\n]*}
+        {dd: write: devsd: i/o error \(os error 1\)}
         {1\+0 records in}
         {0\+1 records out}
-    } errors
+    } 1
     run pend-read {dd -if /dev/sdF0/p -bs 4096 -count 1 -iseekb 8192} {
         {0\+0 records in}
         {0\+0 records out}
     }
     run pend-write {dd -if /dev/sdF0/data -of /dev/sdF0/p -bs 4096 -count 1 -iseekb 1048576 -oseekb 8192 -trunc 0} {
-        {write: devsd: i/o error}
+        {dd: write: devsd: i/o error \(os error 1\)}
         {1\+0 records in}
         {0\+0 records out}
-    } errors
+    } 1
     run delpart {echo 'delpart p' > /dev/sdF0/ctl} {}
     run del-tree {ls -l /dev/sdF0} {
         {--rw-r--r-- [^\r\n]* 0 [^\r\n]*/dev/sdF0/ctl}

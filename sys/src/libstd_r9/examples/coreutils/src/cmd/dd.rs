@@ -192,7 +192,24 @@ impl<'a> Copy<'a> {
         if self.pending.is_empty() {
             return Ok(());
         }
-        if let Err(error) = output.write_all(&self.pending).and_then(|()| output.flush()) {
+        let mut remaining = self.pending.as_slice();
+        while !remaining.is_empty() {
+            let error = match output.write(remaining) {
+                Ok(0) => std::io::ErrorKind::WriteZero.into(),
+                Ok(n) => {
+                    remaining = &remaining[n..];
+                    continue;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => error,
+            };
+            if remaining.len() < self.pending.len() {
+                self.partial_out += 1;
+            }
+            let _ = writeln!(err, "dd: write: {error}");
+            return Err(1);
+        }
+        if let Err(error) = output.flush() {
             let _ = writeln!(err, "dd: write: {error}");
             return Err(1);
         }
@@ -435,6 +452,19 @@ mod tests {
         assert_eq!(socket.0, 1, "exactly one read");
         assert_eq!(out, b"ddddd");
         assert_eq!(String::from_utf8_lossy(&err), "0+1 records in\n0+1 records out\n");
+    }
+
+    #[test]
+    fn a_clipped_output_counts_only_the_record_that_made_progress() {
+        for (space, counts) in [(0, "0+0"), (3, "0+1"), (4, "1+0"), (6, "1+1")] {
+            let mut disk = vec![0u8; space];
+            let mut err = Vec::new();
+            let mut input = &b"abcdefgh"[..];
+            let status = run(&args(&["bs=4"]), &mut input, &mut disk.as_mut_slice(), &mut err);
+            assert_eq!(status, 1);
+            assert_eq!(disk, b"abcdefgh"[..space]);
+            assert!(String::from_utf8(err).unwrap().ends_with(&format!("{counts} records out\n")));
+        }
     }
 
     #[test]
