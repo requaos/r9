@@ -108,6 +108,105 @@ const MAXWELEM: usize = 16;
 /// The version string (fcall.h VERSION9P).
 pub const VERSION9P: &[u8] = b"9P2000";
 
+/// An Rerror whose words [`SERVER_WORDS`] lacks (or that does not decode).
+pub const ESERVER: &str = "devmnt: server error";
+
+/// The Rerror words a non-walk RPC returns verbatim: Harvey's port/error.h,
+/// lib9p's srv.c and r9's own file servers.
+pub const SERVER_WORDS: &[&str] = &[
+    // port/error.h
+    "inconsistent mount",
+    "not mounted",
+    "is a mount point",
+    "not in union",
+    "mount rpc error",
+    "device shut down",
+    "mounted directory forbids creation",
+    "file does not exist",
+    "file already exists",
+    "unknown device in # filename",
+    "not a directory",
+    "file is a directory",
+    "bad character in file name",
+    "file name syntax",
+    "permission denied",
+    "inappropriate use of fd",
+    "bad arg in system call",
+    "device or object already in use",
+    "i/o error",
+    "read or write too large",
+    "read or write too small",
+    "network port not available",
+    "i/o on hungup channel",
+    "bad process or channel control request",
+    "no free devices",
+    "process exited",
+    "no living children",
+    "i/o error in demand load",
+    "virtual memory allocation failed",
+    "fd out of range or not open",
+    "no free file descriptors",
+    "seek on a stream",
+    "exec header invalid",
+    "connection timed out",
+    "connection refused",
+    "connection in use",
+    "interrupted",
+    "kernel allocate failed",
+    "swap space full",
+    "segments overlap",
+    "i/o count too small",
+    "bad attach specifier",
+    "mount/attach disallowed",
+    "stat buffer too small",
+    "malformed stat buffer",
+    "negative i/o offset",
+    "wrong #args in control message",
+    "bad ip address syntax",
+    "seek in directory",
+    // lib9p srv.c
+    "unknown specifier in attach",
+    "bad offset",
+    "bad count",
+    "9P protocol botch",
+    "create in non-directory",
+    "duplicate fid",
+    "duplicate tag",
+    "is a directory",
+    "create prohibited",
+    "out of memory",
+    "remove prohibited",
+    "stat prohibited",
+    "file not found",
+    "write prohibited",
+    "wstat prohibited",
+    "unknown fid",
+    "bad directory in wstat",
+    "walk in non-directory",
+    // r9's servers (ramfs, paqfs, fossilsrv, plumber, acme, exportfs)
+    "file exists",
+    "file in use",
+    "not owner",
+    "file already open",
+    "file already open for I/O",
+    "exclusive use file already open",
+    "illegal name",
+    "directory not empty",
+    "bad length",
+    "write too big",
+    "bad fid",
+    "fid not open",
+    "bad fcall type",
+    "read only file system",
+    "file system read only",
+    "bad 9P2000 version",
+];
+
+/// The caller's error for an Rerror's `ename`.
+pub fn server_words(ename: &[u8]) -> &'static str {
+    SERVER_WORDS.iter().copied().find(|words| words.as_bytes() == ename).unwrap_or(ESERVER)
+}
+
 /// Default `msize` offer when the caller passes zero.
 pub const DEFAULT_MSIZE: u32 = 8192;
 
@@ -982,17 +1081,16 @@ impl Mnt {
 
     /// The reply validation (the old transact's tail, run by the
     /// OWNER on its routed reply — every R-message is untrusted input
-    /// whoever framed it): Rerror maps to a loud errstr with the
-    /// server's ename on the serial log; the tag/type checks stay as
-    /// defense in depth (routing already matched the tag).
+    /// whoever framed it): Rerror is the caller's error, in the server's
+    /// words where a `&'static str` can carry them (Harvey's mountrpc:
+    /// `error(r->reply.ename)`, nothing on the console); the tag/type
+    /// checks stay as defense in depth (routing already matched the tag).
     fn check_reply(reply: &[u8], expect_type: u8, expect_tag: u16) -> Result<()> {
         let rtype = reply[4];
         let rtag = u16::from_le_bytes(reply[5..7].try_into().unwrap());
         if rtype == RERROR {
             let mut cur = RepCur::new(&reply[7..]);
-            let ename = cur.string().unwrap_or_else(|_| b"<malformed Rerror>".to_vec());
-            println!("devmnt: server error: {}", alloc::string::String::from_utf8_lossy(&ename));
-            return Err("devmnt: server error");
+            return Err(cur.string().map_or(ESERVER, |ename| server_words(&ename)));
         }
         if rtag != expect_tag {
             println!("devmnt: reply tag {rtag} is not the outstanding tag {expect_tag}");
@@ -1006,7 +1104,7 @@ impl Mnt {
     }
 
     /// Reply validation returning `Words` — used by `walk` so a 9P server's
-    /// own `Rerror` ename reaches `namec` as well as the serial log.
+    /// own `Rerror` ename reaches `namec` whole.
     fn check_reply_words(
         reply: &[u8],
         expect_type: u8,
@@ -1016,9 +1114,9 @@ impl Mnt {
         let rtag = u16::from_le_bytes(reply[5..7].try_into().unwrap());
         if rtype == RERROR {
             let mut cur = RepCur::new(&reply[7..]);
-            let ename = cur.string().unwrap_or_else(|_| b"<malformed Rerror>".to_vec());
-            println!("devmnt: server error: {}", alloc::string::String::from_utf8_lossy(&ename));
-            return Err(Words::from_bytes(&ename));
+            let words =
+                cur.string().map_or(Words::from(ESERVER), |ename| Words::from_bytes(&ename));
+            return Err(words);
         }
         if rtag != expect_tag {
             println!("devmnt: reply tag {rtag} is not the outstanding tag {expect_tag}");

@@ -346,9 +346,9 @@ ticks from the one running, where the donor's timer counts nanoseconds
 from now; std promises a sleep is never short), a note pulls no process
 out of `rendezvous(2)` (so `Child::kill` does not end a child parked on
 a mutex, a channel or a condvar; the donor's `postnote` pulls it out),
-and through a mount a file server's error is `devmnt: server error`
-(the server's own words go to the console, so the kind is none the std
-can read).  A test named `not_built_…` is what the std does not build
+and through a mount a file server's error was `devmnt: server error`
+(the server's own words went to the console; since 2026-12-17 devmnt
+returns them, as Harvey's does, and the kind is the std's to read).  A test named `not_built_…` is what the std does not build
 (`Command` searches no `PATH`, `home_dir` is `None`), `limit_…` what the
 kernel keeps as it has it.
 

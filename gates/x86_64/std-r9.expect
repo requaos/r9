@@ -291,8 +291,6 @@
 #      was refused, `unmount: name not in union`).  And the kernel's end
 #      of a mounted pipe goes with the mount (plan 13-01's deferred item
 #      6): the server's read returns.
-#      The kernel prints its `devmnt: server error` line for each refusal
-#      the service answers, so its lines stand between the program's.
 #      The whole-capture pass counts the 28 `ok` lines and refuses a
 #      `FAIL`.
 #   4l. `factotum` (plan 06-01, USER-05): `/bin/factotum -s factotum` starts
@@ -553,9 +551,8 @@ stage segshare-prompt {% }
 # --- 4c. std::fs, std::io and paths over Plan 9 files (plan 09-07, STD-02) --
 # ramfs, run bare, mounts itself on /tmp and says nothing; fstest then
 # runs its checks there and on the kernel's devices (/dev, bound from #c,
-# and /env, bound from #e).  The kernel prints a line of its own when a
-# file server refuses (devmnt: server error: ...), so whole lines may
-# stand between the program's.
+# and /env, bound from #e).  A refusal ramfs answers reaches the program
+# in ramfs's own words (Harvey's devmnt: error(r->reply.ename)).
 slow "ramfs"
 stage fs-ramfs-prompt {% }
 slow "/bin/fstest"
@@ -565,8 +562,8 @@ stage fs-exists {fstest: create_new /tmp/fstest\.txt: create: file exists \(os e
 stage fs-over-dir {fstest: create /tmp/fstest\.d: devmnt: directory opens OREAD only \(os error [0-9]+\)}
 stage fs-listing {fstest: /tmp holds: fstest\.d/ fstest\.txt}
 stage fs-many {fstest: /tmp/fstest\.d listed 200 files across its directory reads}
-stage fs-not-empty {fstest: remove_dir /tmp/fstest\.full: devmnt: server error \(os error [0-9]+\)}
-stage fs-rename {fstest: rename onto /tmp/fstest\.txt: devmnt: server error \(os error [0-9]+\)\r+\n(?:[^\n]*\n)*?fstest: ok rename\r}
+stage fs-not-empty {fstest: remove_dir /tmp/fstest\.full: directory not empty \(os error [0-9]+\)}
+stage fs-rename {fstest: rename onto /tmp/fstest\.txt: file exists \(os error [0-9]+\)\r+\n(?:[^\n]*\n)*?fstest: ok rename\r}
 stage fs-canonical {fstest: /tmp/fstest\.d/\.\./fstest\.txt canonicalizes to /tmp/fstest\.txt}
 stage fs-mountpoint {fstest: /tmp/\.\. canonicalizes to /tmp/\.\.}
 stage fs-device-root {fstest: #c/pid canonicalizes to /pid}
@@ -1057,8 +1054,7 @@ stage alloc-prompt {% }
 # read by shape: the numbers are the kernel's (a pid, a descriptor), and a
 # refusal's words are the kernel's own.  The fork opens the leg — its two
 # checks run while the program has the one thread.  The kernel prints an
-# exit line per child and per thread, and its `devmnt: server error` line
-# for each refusal the service answers, so its lines stand between the
+# exit line per child and per thread, so its lines stand between the
 # program's.  The union directory's listing is the donor's (plan 13-01's
 # deferred item 1): /dev with the environment bound after it lists every
 # member (this image has no disk, so #S — the lookup's member — has

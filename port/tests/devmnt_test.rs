@@ -1767,8 +1767,8 @@ fn devmnt_remove_rides_a_clone_and_close_clunks_the_walked_fid_once() {
     assert!(fids.borrow().contains_key(&attach_fid));
 }
 
-/// A remove the server refuses is the loud error (devmnt's Rerror arm),
-/// never a silent 0, and still leaks no fid: the server clunked the
+/// A remove the server refuses is the server's own words (devmnt's Rerror
+/// arm), never a silent 0, and still leaks no fid: the server clunked the
 /// clone, and close_chan clunks the walked fid.
 #[test]
 fn devmnt_remove_refused_is_loud_and_leaks_no_fid() {
@@ -1776,7 +1776,7 @@ fn devmnt_remove_refused_is_loud_and_leaks_no_fid() {
     let adir = namec::namec(b"/dir/adir", &slash, &slash, &pg, NamecMode::Open)
         .expect("the crossed directory resolves");
     let before = fids.borrow().len();
-    assert_eq!(namec::remove_chan(&adir), Err("devmnt: server error"));
+    assert_eq!(namec::remove_chan(&adir), Err("permission denied"));
     assert!(removed.borrow().is_empty(), "the server accepted nothing");
     assert_eq!(fids.borrow().len(), before, "the refused Tremove's clone is gone server-side");
     namec::close_chan(&adir);
@@ -1909,7 +1909,7 @@ fn devmnt_wstat_sends_twstat_on_the_chans_own_fid() {
 }
 
 /// A Twstat the server refuses (a rename onto an existing name) is the
-/// loud Rerror, and leaks no fid.
+/// server's own words, and leaks no fid.
 #[test]
 fn devmnt_wstat_refused_is_loud_and_leaks_no_fid() {
     let (slash, pg, fids, _clunked, wstats) = mounted_with_wstat_log();
@@ -1917,7 +1917,7 @@ fn devmnt_wstat_refused_is_loud_and_leaks_no_fid() {
         .expect("the crossed file resolves");
     let onto = Node { name: b"adir", parent: QID_ROOT, typ: QTFILE, content: b"" };
     let stat = pack_stat(&onto, QID_TOP);
-    assert_eq!(namec::wstat_chan(&top, &stat), Err("devmnt: server error"));
+    assert_eq!(namec::wstat_chan(&top, &stat), Err("file already exists"));
     assert_eq!(wstats.borrow().len(), 1, "the refusal came from the server");
     let huge = vec![0u8; 8192];
     assert_eq!(namec::wstat_chan(&top, &huge), Err("devmnt: wstat record exceeds msize"));
@@ -2081,4 +2081,27 @@ fn a_real_pipe_mount_is_trusted_and_stays_unmarked() {
     namec::close_chan(&walked);
     namec::close_chan(&root);
     let _ = take_peer();
+}
+
+/// Harvey's mountrpc: an Rerror is the caller's error in the server's words
+/// (no console line).  Words a `&'static str` cannot carry are the generic
+/// error; a walk's refusal keeps any words whole.
+#[test]
+fn an_rerror_is_the_server_s_words() {
+    assert_eq!(devmnt::server_words(b"directory not empty"), "directory not empty");
+    assert_eq!(devmnt::server_words(b"file does not exist"), "file does not exist");
+    assert_eq!(devmnt::server_words(b"directory busy"), devmnt::ESERVER);
+    assert_eq!(devmnt::server_words(b"file does not exist\0junk"), devmnt::ESERVER);
+    assert_eq!(devmnt::server_words(b""), devmnt::ESERVER);
+    let mut seen = std::collections::HashSet::new();
+    for words in devmnt::SERVER_WORDS {
+        assert!(seen.insert(*words), "{words} listed twice");
+        assert!(words.len() < port::errstr::ERRMAX, "{words} outgrows ERRMAX");
+    }
+
+    let (mnt, _fids, _clunked) = session_with_dir_knobs(true, false);
+    let root = devmnt::attach(&Arc::new(mnt), b"").expect("attach");
+    assert_eq!(devmnt::open(&root, OREAD).err(), Some(devmnt::ESERVER), "unlisted words");
+    let refused = devmnt::walk(&root, b"no-such").err().expect("the walk is refused");
+    assert_eq!(refused, "file does not exist");
 }
