@@ -5,7 +5,9 @@ pub mod aout;
 pub mod ar;
 pub mod elf;
 pub mod nm;
+pub mod obj6;
 pub mod obj7;
+pub mod p9obj;
 pub mod size;
 pub mod strip;
 
