@@ -6,7 +6,7 @@ local slot (0). `/mnt/cpu` and `cpu` require the signed group `cpu_access`;
 `/mnt/export` requires `import`. Call `Service::from_aname` on the exact Tauth
 aname. An export subtree belongs to Tattach, not Tauth. Neither a mask nor a
 user, member list or decimal spelling with the same name supplies a group.
-No network listener selects this path by default.
+The explicit [`serve-v2` listener](IS4-ACTIVATION.md) selects this path. The fixture listener still uses the original protocol.
 
 ## Owner and publication
 
@@ -124,11 +124,7 @@ shutdown, two logins on one certificate (one detached), an unaffected CPU user,
 equal serials at different issuers, stale/missing authority, admission capacity
 and owner shutdown. `cpusrv` passed 54 tests and built for ARM64 and x86-64.
 
-Still to activate: protected Factotum RPC provisioning,
-version selection coordinated with clients, authority/witness distribution,
-daemon event delivery and shell teardown, full-width FIDs, capuse,
-sealed pumps and shell/export dispatch. No SID issuance, resume, migration,
-foreign provider, role/scope decision or kernel cutover is implied here.
+The dedicated listener uses one already-mapped service account, with protected Factotum RPCs, sealed pumps and per-frame and idle checks. Provision operators and endpoints before public deployment. Native full-width FID enforcement is [under review](IS4-EXPORT.md). No cross-user capuse, SID issuance, resume, migration or foreign-provider cutover is implied here.
 
 ## Live receipt integration
 

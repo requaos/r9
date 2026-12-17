@@ -1,0 +1,411 @@
+diff --git a/port/src/devmnt.rs b/port/src/devmnt.rs
+index a48bed8ed049a45e0e29edf46cc96f9d9f765479..f303c8656a1efc13b7497962c270630386967e57 100644
+--- a/port/src/devmnt.rs
++++ b/port/src/devmnt.rs
+@@ -2311,6 +2311,12 @@ pub enum MntAuthError {
+
+ /// The factotum RPC seam the bootstrap driver reads the Noise secret from.
+ pub trait FactotumRpcChan {
++    /// Bind the verified export grant from this exchange before releasing its reply.
++    fn certify_export(&mut self, _export: &mut crate::exportfs::ExportSession)
++        -> core::result::Result<(), MntAuthError> {
++        Err(MntAuthError::Protocol)
++    }
++
+     /// Send one `rpc` payload and return the reply (the `ok ` prefix removed).
+     fn rpc(&mut self, request: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError>;
+     /// Begin the authenticated exchange for `role`; returns the first
+diff --git a/port/src/exportfs.rs b/port/src/exportfs.rs
+index 094018821c5e4b078aac1d430fe82b719eb39e41..ad9c3657324eed8cc55a5ee57b61d4d3610dad04 100644
+--- a/port/src/exportfs.rs
++++ b/port/src/exportfs.rs
+@@ -47,6 +47,9 @@ use crate::reclaim_batch::{
+     process_live_swap_batch,
+ };
+
++mod certified;
++pub use certified::{CertifiedExport, ExportAuthority};
++
+ /// A non-console boot-stage marker: the
+ /// live kernel cannot print once the console path is suspect, so each
+ /// bootstrap step publishes a number that `#m/status` serves.
+@@ -481,6 +484,7 @@ impl ExportVfs for SimpleVfs {
+
+ /// The cleartext bootstrap for one server connection.
+ pub struct ServerBootstrapDriver {
++    require_certified: bool,
+     handshake: Handshake,
+     epoch: u16,
+     msize: u32,
+@@ -492,6 +496,7 @@ impl ServerBootstrapDriver {
+     /// A fresh server driver whose `Rversion` names `epoch`.
+     pub fn new(epoch: u16, config: TransportConfig) -> ServerBootstrapDriver {
+         ServerBootstrapDriver {
++            require_certified: false,
+             handshake: Handshake::new(Role::Server, config),
+             epoch,
+             msize: config.msize,
+@@ -500,6 +505,10 @@ impl ServerBootstrapDriver {
+         }
+     }
+
++    pub fn certified(epoch: u16, config: TransportConfig) -> Self {
++        Self { require_certified: true, ..Self::new(epoch, config) }
++    }
++
+     /// The epoch this driver answers with.
+     pub fn epoch(&self) -> u16 {
+         self.epoch
+@@ -530,6 +539,9 @@ impl ServerBootstrapDriver {
+                     return Err(MntAuthError::Protocol);
+                 };
+                 if version != crate::chan::VERSION_AEAD {
++                    if self.require_certified {
++                        return Err(MntAuthError::Protocol);
++                    }
+                     let reply = plain_frame(
+                         wire::RVERSION,
+                         tag,
+@@ -590,7 +602,7 @@ impl ServerBootstrapDriver {
+                 let cap = factotum.cap_token().unwrap_or([0u8; 32]);
+                 stage(9);
+                 self.session = Some(self.handshake.finish(secret));
+-                let session = self.session.take().map(|session| {
++                let mut session = self.session.take().map(|session| {
+                     alloc::boxed::Box::new(ExportSession {
+                         session,
+                         msize: self.msize,
+@@ -604,6 +616,7 @@ impl ServerBootstrapDriver {
+                         lease_now: zero_now,
+                         rbac: None,
+                         principal_uid: ANON_UID,
++                        certified: None,
+                         leases: BTreeMap::new(),
+                         reclaim_caller: None,
+                         reclaim_crl: Arc::new(NoRevocations),
+@@ -613,6 +626,13 @@ impl ServerBootstrapDriver {
+                         cap_token: cap,
+                     })
+                 });
++                if self.require_certified {
++                    let export = session.as_deref_mut().ok_or(MntAuthError::Protocol)?;
++                    factotum.certify_export(export)?;
++                    if !export.certified.as_ref().is_some_and(|s| s.binding.epoch == self.epoch) {
++                        return Err(MntAuthError::Protocol);
++                    }
++                }
+                 Ok((reply, session, None))
+             }
+             _ => Err(MntAuthError::Protocol),
+@@ -622,6 +642,7 @@ impl ServerBootstrapDriver {
+
+ /// One sealed server session.
+ pub struct ExportSession {
++    certified: Option<certified::Scope>,
+     session: Session,
+     msize: u32,
+     fids: BTreeMap<u32, Qid>,
+@@ -672,12 +693,16 @@ impl ExportSession {
+     /// Adopt a fresh Noise transport from a reconnecting peer, keeping this
+     /// session's fids, handles and grants (the `rebind` seam).
+     #[doc(hidden)]
+-    pub fn adopt_transport(&mut self, other: ExportSession) {
++    pub fn adopt_transport(&mut self, other: ExportSession) -> crate::Result<()> {
++        if self.certified.is_some() || other.certified.is_some() {
++            return Err("exportfs: v2 requires a fresh authenticated attach");
++        }
+         let ExportSession { session, msize, .. } = other;
+         self.session = session;
+         self.msize = msize;
+         self.streams.ceiling = msize;
+         self.generation = 0;
++        Ok(())
+     }
+
+     /// Attach the shared lease broker and this connection's client id.
+@@ -838,6 +863,7 @@ impl ExportSession {
+     }
+
+     fn rbac_action(&self, message: &Msg) -> core::result::Result<FidAction, &'static str> {
++        self.check_certified(message)?;
+         match message {
+             Msg::Tattach { fid, aname, .. } => {
+                 let path = attach_path(aname);
+@@ -1209,6 +1235,7 @@ impl ExportSession {
+         let Msg::Tstream { fid_handle, stream_id, flags, data, .. } = message else {
+             return Err(MntAuthError::Protocol);
+         };
++        self.check_certified(message).map_err(|_| MntAuthError::Protocol)?;
+         let qid = if header_handle == [0; 8] && self.fids.is_empty() && self.rbac.is_none() {
+             // The unmounted test seam names the qid directly.
+             Qid { path: u64::from_le_bytes(*fid_handle), vers: 0, typ: 0 }
+@@ -1474,6 +1501,17 @@ impl ExportSession {
+         let ext_mask = verified.header().ext_mask;
+         let tlvs = verified.tlvs().to_vec();
+         let body = verified.body();
++        if let Some(scope) = &self.certified {
++            if typ == wire::TRECLAIM || !scope.authority.current(&scope.binding) {
++                return Err(MntAuthError::Protocol);
++            }
++            let extensions = tlv::parse(ext_mask, &tlvs).map_err(|_| MntAuthError::Protocol)?;
++            if (typ == wire::TATTACH && extensions.cap_token.is_none())
++                || extensions.cap_token.is_some_and(|token| !certified::same(token, &self.cap_token))
++            {
++                return Err(MntAuthError::Protocol);
++            }
++        }
+         if typ == wire::TRECLAIM && body.len() >= 12 && body[..8] == R9_TRECLAIM_MAGIC {
+             let flags = u16::from_le_bytes([body[10], body[11]]);
+             if flags & RECLAIM_FLAG_LIVE_SWAP != 0 {
+diff --git a/port/src/exportfs/certified.rs b/port/src/exportfs/certified.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..945317010695b102a75a8c3c3cf632699ba5b763
+--- /dev/null
++++ b/port/src/exportfs/certified.rs
+@@ -0,0 +1,123 @@
++//! One certified principal per sealed export. No legacy reclaim or numerical UID projection.
++use super::*;
++use crypto::identity::{CertificateRef, Principal, VerifiedCredential};
++use crypto::noise_ik::v2::Grant;
++use r9_rbac::membership::EffectiveGroups;
++
++#[derive(Clone, Debug, Eq, PartialEq)]
++pub struct CertifiedExport {
++    pub origin: Principal,
++    pub mapped: Principal,
++    pub leaf: CertificateRef,
++    pub parent: Option<CertificateRef>,
++    pub effective_digest: [u8; 32],
++    pub peer: [u8; 16],
++    pub user: Vec<u8>,
++    pub epoch: u16,
++    pub sequence: u64,
++}
++
++/// The owner supplies a pinned, nonblocking view and enforces per-path export policy.
++pub trait ExportAuthority: Send + Sync {
++    fn current(&self, binding: &CertifiedExport) -> bool;
++    fn permits(&self, binding: &CertifiedExport, base: &[u8], message: &Msg) -> bool;
++}
++
++pub(super) struct Scope {
++    pub(super) binding: CertifiedExport,
++    pub(super) authority: Arc<dyn ExportAuthority>,
++}
++
++pub(super) fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
++    a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
++}
++
++impl ExportSession {
++    /// Call only on a fresh session with the authenticated result from the same exchange.
++    pub fn bind_certified(
++        &mut self,
++        peer: &VerifiedCredential<'_>,
++        groups: &EffectiveGroups<'_>,
++        grant: &[u8],
++        authority: Arc<dyn ExportAuthority>,
++    ) -> crate::Result<()> {
++        let (domain, effective) = groups.effective();
++        let (leaf, parent) = groups.certificates();
++        let checked = Grant::check(grant, peer, domain).map_err(|_| "invalid v2 grant")?;
++        if self.certified.is_some()
++            || self.rbac.is_some()
++            || !self.fids.is_empty()
++            || !self.fid_meta.is_empty()
++            || self.principal_uid != ANON_UID
++            || !groups.allows_import(domain)
++            || groups.provider_slot() != 0
++            || peer.principal() != groups.origin()
++            || leaf != peer.leaf().fields.reference
++            || parent != peer.authority().map(|c| c.fields.reference)
++            || self.peer_node != Some(peer.leaf().fields.node_id().0)
++            || !same(&self.cap_token, checked.token)
++            || !effective.iter().eq(checked.effective.iter())
++        {
++            return Err("v2 identity mismatch");
++        }
++        let binding = CertifiedExport {
++            origin: groups.origin(),
++            mapped: groups.mapped(),
++            leaf,
++            parent,
++            effective_digest: grant[80..112].try_into().map_err(|_| "short grant")?,
++            peer: peer.leaf().fields.node_id().0,
++            user: groups.user_name().as_bytes().to_vec(),
++            epoch: checked.server_epoch,
++            sequence: groups.policy_sequence(),
++        };
++        if !authority.current(&binding) {
++            return Err("unwitnessed v2 export");
++        }
++        self.session.disable_lz4_bulk();
++        self.certified = Some(Scope { binding, authority });
++        Ok(())
++    }
++
++    pub(super) fn check_certified(&self, message: &Msg) -> crate::Result<()> {
++        let Some(scope) = &self.certified else { return Ok(()) };
++        if self.rbac.is_some()
++            || self.principal_uid != ANON_UID
++            || self.peer_node != Some(scope.binding.peer)
++            || !scope.authority.current(&scope.binding)
++        {
++            return Err("v2 export revoked");
++        }
++        let path = match message {
++            Msg::Tattach { uname, aname, .. } if uname == &scope.binding.user => aname.as_slice(),
++            Msg::Tflush { .. } => return Ok(()),
++            _ => {
++                let fid = match message {
++                    Msg::Tstream { fid_handle, .. } => StatefulHandle::from_wire(fid_handle)
++                        .ok()
++                        .and_then(|h| meta_fid(&self.fid_meta, h))
++                        .ok_or("unknown stream fid")?,
++                    Msg::Twalk { fid, .. }
++                    | Msg::Topen { fid, .. }
++                    | Msg::Tread { fid, .. }
++                    | Msg::Twrite { fid, .. }
++                    | Msg::Tclunk { fid }
++                    | Msg::Tcreate { fid, .. }
++                    | Msg::Tremove { fid }
++                    | Msg::Tstat { fid }
++                    | Msg::Twstat { fid, .. } => *fid,
++                    _ => return Err("unsupported v2 export operation"),
++                };
++                let meta = self.fid_meta.get(&fid).ok_or("unknown v2 fid")?;
++                if meta.owner_client_id != self.client_id {
++                    return Err("v2 owner changed");
++                }
++                &meta.path
++            }
++        };
++        if !scope.authority.permits(&scope.binding, path, message) {
++            return Err("v2 scope refused");
++        }
++        Ok(())
++    }
++}
+diff --git a/port/src/mesh.rs b/port/src/mesh.rs
+index bae7580ce81ef9a8b6ef9e31390b022b3b5e880c..88c277cd658a14c4738308383db9b4023681ccd1 100644
+--- a/port/src/mesh.rs
++++ b/port/src/mesh.rs
+@@ -1175,7 +1175,7 @@ fn serve_with(
+                 let mut peers = PEER_SESSIONS.lock(&node);
+                 if let Some(existing) = peers.get(&peer).cloned() {
+                     let node = LockNode::new();
+-                    existing.lock(&node).adopt_transport(session);
++                    existing.lock(&node).adopt_transport(session)?;
+                     existing
+                 } else {
+                     session.set_peer(Some(peer), cap);
+diff --git a/port/tests/exportfs_rbac_reclaim.rs b/port/tests/exportfs_rbac_reclaim.rs
+index c406df323665ef4189d93b9422562bdbabc720e9..84780cad2800381617b881bede9276ff71901857 100644
+--- a/port/tests/exportfs_rbac_reclaim.rs
++++ b/port/tests/exportfs_rbac_reclaim.rs
+@@ -39,6 +39,105 @@ use r9_rbac::{
+
+ const SECRET: [u8; 32] = [0x55; 32];
+
++mod certified {
++    use super::*;
++    use crypto::cert::{DalekEd25519, Ed25519Signer};
++    use crypto::identity::*;
++    use crypto::mac::Blake3;
++    use port::exportfs::{CertifiedExport, ExportAuthority};
++    use r9_rbac::membership::{PolicyLimits, writer::*};
++    use std::sync::atomic::AtomicBool;
++
++    const WIDE:u64 = 4294967297;
++    #[test]
++    fn certified_bootstrap_never_delegates_or_accepts_an_unbound_exchange() {
++        let mut driver = ServerBootstrapDriver::certified(9, TransportConfig::default());
++        let legacy = frame(wire::TVERSION, NOTAG, &body(&Msg::Tversion {msize:8192, version:b"9P2000".to_vec()}));
++        assert!(driver.on_plain_frame(&legacy, &mut MockFactotum).is_err());
++        let mut driver = ServerBootstrapDriver::certified(9, TransportConfig::default());
++        for (opcode,tag,msg) in [
++            (wire::TVERSION, NOTAG, Msg::Tversion {msize:8192, version:port::chan::VERSION_AEAD.to_vec()}),
++            (wire::TAUTH,1,Msg::Tauth{afid:7,uname:b"ada".to_vec(),aname:Vec::new()}),
++            (wire::TWRITE,2,Msg::Twrite{fid:7,offset:0,data:b"exchange".to_vec()}),
++        ] {
++            driver.on_plain_frame(&frame(opcode,tag,&body(&msg)), &mut MockFactotum).unwrap();
++        }
++        let read=frame(wire::TREAD,3,&body(&Msg::Tread{fid:7,offset:0,count:512}));
++        assert!(driver.on_plain_frame(&read,&mut MockFactotum).is_err());
++    }
++    struct Guard(AtomicBool);
++    impl ExportAuthority for Guard {
++        fn current(&self, binding:&CertifiedExport)->bool {
++            binding.origin == Principal::User(binding.leaf.domain,Uid::new(WIDE).unwrap())
++                && binding.leaf.serial.get()==WIDE && self.0.load(Ordering::Acquire)
++        }
++        fn permits(&self,_:&CertifiedExport,_:&[u8],msg:&Msg)->bool {
++            matches!(msg, Msg::Tattach{..}|Msg::Twalk{..}|Msg::Tread{..})
++        }
++    }
++
++    #[test]
++    fn wide_grant_owns_fids_until_revocation_and_refuses_legacy_adoption() {
++        let seed=&[3;32];
++        let pin=RootPin{domain:Domain::from_name("test"),key:AuthorityKey { issuer_id:IssuerId::new([1;16]).unwrap(),kid:KeyId::new(5).unwrap(),ed25519_pub:DalekEd25519.pubkey_from_seed(seed) }};
++        let domain=pin.domain;
++        let uid=Uid::new(WIDE).unwrap();
++        let groups=IdSet64::from_sorted_unique(&[WIDE]).unwrap();
++        let fields=CertificateFields{reference:CertificateRef{domain,issuer_id:pin.key.issuer_id,serial:Serial::new(WIDE).unwrap()},issuer_kid:pin.key.kid,subject:Subject::User(uid),static_x25519_pub:[15;32],valid_from:1,expires:9};
++        let parsed=ParsedCredential::new(BundledCertificate::sign(fields,&groups,seed).unwrap(),None).unwrap();
++        let list=CrlFields{seq:1,min_valid_epoch:1,current_epoch:9}.sign(&pin,&IdSet64::new(),&[],seed).unwrap();
++        let state=CrlState::restore(VerifiedCrl::verify(&list,&pin,100).unwrap());
++        let peer=parsed.verify(&pin,&fields.static_x25519_pub,9,&state.fresh(100).unwrap()).unwrap();
++        let users=b"4294967297:ada::\ng4294967297:import::\n";
++        let sig=directory::sign(&pin,1,users,seed).unwrap();
++        let labels=VerifiedLabels::verify_users(&pin,"test",&sig,users,1).unwrap();
++        let limits=PolicyLimits{image_bytes:4096,referenced_bytes:4096,sets:GROUP_LIMITS};
++        let image=Policy{domain,sequence:WIDE,issued_epoch:1,min_valid_epoch:1,providers:vec![Provider{slot:0,origin:domain,enabled:true,ceiling:groups.clone()}],mappings:vec![Mapping{slot:0,uid,mapped_uid:uid,projected:groups.clone()}],projections:vec![]}.sign(&labels,seed,limits).unwrap();
++        let policy=labels.verify_policy(&image,9,1,limits).unwrap();
++        let effective=policy.resolve(0,&peer).unwrap();
++        let token=[7;32];
++        let mut frame=vec![0;groups.encoded_len().unwrap()];
++        groups.encode_into(&mut frame).unwrap();
++        let mut grant=vec![0;144];
++        grant[..8].copy_from_slice(b"R9GRANT2");
++        grant[8..12].copy_from_slice(&(144+frame.len() as u32).to_le_bytes());
++        grant[12]=3;
++        grant[14]=9;
++        grant[16..32].copy_from_slice(&domain.0);
++        grant[32..48].copy_from_slice(pin.key.issuer_id.as_bytes());
++        grant[48..56].copy_from_slice(&WIDE.to_le_bytes());
++        grant[56..64].copy_from_slice(&WIDE.to_le_bytes());
++        grant[64..80].copy_from_slice(&domain.0);
++        let mut h=Blake3::new();
++        h.update(b"r9 mesh groups\0"); h.update(&domain.0); h.update(&frame);
++        grant[80..112].copy_from_slice(&h.finalize());
++        grant[112..].copy_from_slice(&token);
++        grant.extend_from_slice(&frame);
++        let (mut server,mut client)=new_session();
++        server.set_peer(Some(fields.node_id().0),Some(token));
++        let guard=Arc::new(Guard(AtomicBool::new(true)));
++        for byte in [32,52,60,80,112] {
++            grant[byte]^=1;
++            assert!(server.bind_certified(&peer,&effective,&grant,guard.clone()).is_err());
++            grant[byte]^=1;
++        }
++        server.bind_certified(&peer,&effective,&grant,guard.clone()).unwrap();
++        let mut vfs=SimpleVfs::new();
++        vfs.add_file(b"file",b"contents");
++        let attach=Msg::Tattach{fid:1,afid:0,uname:b"ada".to_vec(),aname:vec![]};
++        let exts=Exts{cap_token:Some(&token),..Default::default()};
++        assert!(matches!(one_rpc_ext(&mut client,&mut server,&mut vfs,wire::TATTACH,1,&exts,&attach),Msg::Rattach{..}));
++        assert!(matches!(walk(&mut client,&mut server,&mut vfs,2,1,2,b"file"),Msg::Rwalk{..}));
++        assert!(server.adopt_transport(new_session().0).is_err());
++        let write=Msg::Twrite{fid:2,offset:0,data:vec![7]};
++        assert!(matches!(one_rpc(&mut client,&mut server,&mut vfs,wire::TWRITE,3,&write),Msg::Rerror{..}));
++        guard.0.store(false,Ordering::Release);
++        let read=Msg::Tread{fid:2,offset:0,count:8};
++        let mut packet=client.seal(wire::TREAD,4,[0;8],&Exts::default(),&body(&read),0).unwrap();
++        assert!(server.handle_packet(&mut packet,&mut vfs,0,&mut MockFactotum).is_err());
++    }
++}
++
+ struct MockFactotum;
+
+ impl FactotumRpcChan for MockFactotum {

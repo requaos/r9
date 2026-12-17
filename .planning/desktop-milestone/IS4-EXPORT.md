@@ -1,0 +1,13 @@
+# IS-4 native kernel export binding — review only
+
+Base `8bb652d77996803de6b1b125d3a66aa5a756cd5f`. [Five-file diff](IS4-EXPORT-kernel.diff), SHA-256 `c10f8f63a3f02cb35f936eaf8e57811a59435f06da9717bad37432b06f5fcd60`. Built and tested in a separate checkout. Owner approval of `port/src` is required before integration.
+
+`ServerBootstrapDriver::certified` refuses delegation to the legacy gateway. Its final reply requires the protected `FactotumRpcChan::certify_export` hook to install a checked binding for the advertised epoch. The default hook refuses. The adapter must obtain the credential and grant from the **same authenticated exchange**, verify possession, chain and revocation, resolve the effective set under the pinned local directory, and supply a nonblocking `ExportAuthority`. A grant blob on its own is not authority.
+
+`ExportSession::bind_certified` admits only an unused session with matching peer node, token, verified leaf and parent, origin, effective set and signed named `import` membership. A single immutable principal scope owns the session's FID table. It retains both full domain-qualified principals, the issuer-qualified references, node, user, effective digest, epoch and policy sequence. It never translates those IDs into the legacy numeric RBAC path. The transport client number stays local.
+
+The handler checks currency on each sealed packet, including compound and stream paths. Authorization on each ordinary operation, compound member and stream action also requires a matching FID owner and an explicit path decision by the supplied authority. Attach requires the bound user and capability. The legacy pooled transport adoption and reclaim paths are refused for certified sessions. Reconnect by fresh attach until an authenticated transfer design is reviewed. No SID or migration changes are in this patch.
+
+**Remaining boundary:** this is the native export enforcement hook. The public userspace listener uses its own authenticated terminal/export pumps. The kernel `#m` adapter still needs to supply the v2 segmented transport, live policy owner and binding callback before selecting this constructor. Do not switch the default kernel listener just by applying this diff.
+
+Verification: standalone `cargo test --offline --locked -p port --no-fail-fast` passed 1,235, ignored 4. `dev_exec` cross-checks passed on AArch64 `virt` and x86-64 `q35`. The two new cases exercise refusal of an unbound exchange and a sealed wide grant (`uid` and serial 4,294,967,297), mismatched fields, exact user attach, walk, scope refusal, revocation and denied adoption. The diff applies to the baseline and reverse-checks against the tested checkout.
