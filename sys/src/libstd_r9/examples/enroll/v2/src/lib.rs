@@ -80,6 +80,8 @@ pub struct Snapshot {
     pin: RootPin,
     crl: CrlState,
     epoch_floor: u16,
+    digest: [u8; 32],
+    published_unix: u64,
 }
 
 impl Snapshot {
@@ -109,11 +111,24 @@ impl Snapshot {
         let epoch_floor = floor.parse().map_err(refused)?;
         let published = published.parse().map_err(refused)?;
         let bytes = read_frame(crl, |h| crl_total_len(h).map_err(refused))?;
-        if blake3_hash(&bytes) != hex32(digest)? {
+        let digest = hex32(digest)?;
+        if blake3_hash(&bytes) != digest {
             return Err(invalid("not the pinned CRL snapshot"));
         }
         let accepted = VerifiedCrl::verify(&bytes, &pin, published).map_err(refused)?;
-        Ok(Self { domain: domain.to_string(), pin, crl: CrlState::restore(accepted), epoch_floor })
+        Ok(Self {
+            domain: domain.to_string(),
+            pin,
+            crl: CrlState::restore(accepted),
+            epoch_floor,
+            digest,
+            published_unix: published,
+        })
+    }
+
+    /// Exact independently pinned publication; a later refresh has a distinct timestamp.
+    pub fn publication(&self) -> (RootPin, [u8; 32], u64) {
+        (self.pin, self.digest, self.published_unix)
     }
 
     pub fn domain(&self) -> &str {

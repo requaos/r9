@@ -10,11 +10,12 @@ publish = false
 [workspace]
 
 [features]
-issue-v2 = ["dep:domctl", "dep:r9-enroll-v2", "dep:zeroize"]
+issue-v2 = ["dep:domctl", "dep:r9-enroll-v2", "dep:r9-identity-store", "dep:zeroize"]
 
 [dependencies]
 domctl = { path = "../domctl", features = ["issue-v2"], optional = true }
 r9-enroll-v2 = { path = "../enroll/v2", optional = true }
+r9-identity-store = { path = "../../../lib/r9-identity-store", optional = true }
 zeroize = { version = "1", optional = true }
 r9-9p = { path = "../r9-9p" }
 crypto = { path = "../../../../../crypto" }

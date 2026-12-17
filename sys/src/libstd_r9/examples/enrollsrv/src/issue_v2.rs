@@ -12,6 +12,9 @@ use r9_enroll_v2::Snapshot;
 use r9term_proto::enrollment_v2::{self, ParsedBundle, QrKind, encode_bundle};
 use zeroize::Zeroizing;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod durable;
+
 pub const POP_LEN: usize = 100;
 const LABEL: &[u8] = b"r9 pop confirm v2\0";
 
@@ -28,6 +31,9 @@ pub enum Error {
     Unknown,
     Mismatch,
     Expired,
+    Storage(std::io::Error),
+    InvalidStore,
+    Fenced,
 }
 
 impl From<CredentialError> for Error {
@@ -129,7 +135,13 @@ impl Member {
     }
 }
 
-/// Bounded in-memory tracking. Persist the pending decision before live delivery at cutover.
+struct PreparedClaim {
+    bytes: Vec<u8>,
+    checked_at: u64,
+    valid_until: u64,
+}
+
+/// Bounded in-memory tracking. Use `durable::Owner` for restart-safe delivery.
 pub struct Claims {
     pin: RootPin,
     gateway: ParsedCredential,
@@ -166,6 +178,18 @@ impl Claims {
         request: &[u8],
         spent: &mut dyn SpentTickets,
     ) -> Result<Vec<u8>, Error> {
+        Ok(self.prepare(snapshot, writer, order, approval, request, spent)?.bytes)
+    }
+
+    fn prepare(
+        &mut self,
+        snapshot: &Snapshot,
+        writer: &mut Writer<'_>,
+        order: Order<'_>,
+        approval: &[u8; 64],
+        request: &[u8],
+        spent: &mut dyn SpentTickets,
+    ) -> Result<PreparedClaim, Error> {
         let Target::Ticket(ticket) = order.target else { return Err(Error::Claim) };
         let QrKind::OnlineTicket { gateway_x25519_pub, .. } = ticket.qr.kind() else {
             return Err(Error::Claim);
@@ -200,7 +224,11 @@ impl Claims {
             return Err(Error::Claim);
         };
         slot.insert(Member { credential, state: State::Pending { deadline } });
-        Ok(bytes)
+        Ok(PreparedClaim {
+            bytes,
+            checked_at: current.now_unix,
+            valid_until: deadline.min(ticket.expires_unix),
+        })
     }
 
     pub fn confirm(&mut self, snapshot: &Snapshot, record: &[u8]) -> Result<Outcome, Error> {

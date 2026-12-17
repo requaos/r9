@@ -260,6 +260,7 @@ dependencies = [
  "domctl",
  "r9-9p",
  "r9-enroll-v2",
+ "r9-identity-store",
  "r9term-proto",
  "zeroize",
 ]
@@ -381,6 +382,14 @@ version = "0.1.0"
 dependencies = [
  "crypto",
  "r9term-proto",
+]
+
+[[package]]
+name = "r9-identity-store"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "r9-rbac",
 ]
 
 [[package]]

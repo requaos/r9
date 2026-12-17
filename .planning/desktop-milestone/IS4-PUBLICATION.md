@@ -5,7 +5,7 @@
 two independently committed objects are the [signed membership pair](IS4-GROUP-DIRECTORY.md)
 and the [complete domain CRL](IDENTITY-WIRE.md#4-revocation). A new revocation
 does not need a policy rebuild. The store has no signing keys or sequence
-allocator. No live reader or producer selects it yet.
+allocator. The opt-in [durable enrollment owner](IS4-ISSUANCE.md) compares each independently pinned CRL with the current publication. Default daemon selection remains pending.
 
 ## Owner and consumer protocol
 

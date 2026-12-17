@@ -40,6 +40,36 @@ pub trait Witness {
     fn compare_and_set(&mut self, previous: Checkpoint, next: Checkpoint) -> bool;
 }
 
+/// A second, independently provisioned ledger on trusted non-rollback storage.
+/// Its exclusive directory lock fences other owners until this handle is dropped.
+pub struct LedgerWitness(r9_issuer::Issuer);
+
+impl LedgerWitness {
+    pub fn open(root: &Path, expected: Checkpoint) -> Result<Self, Error> {
+        r9_issuer::Issuer::open(root, expected).map(Self).map_err(Error::Ledger)
+    }
+}
+
+impl Witness for LedgerWitness {
+    fn current(&mut self, issuer: r9_issuer::IssuerId) -> Option<Checkpoint> {
+        self.0.checkpoint().ok().filter(|c| c.issuer == issuer && !c.retired)
+    }
+
+    fn compare_and_set(&mut self, previous: Checkpoint, next: Checkpoint) -> bool {
+        if self.current(previous.issuer) != Some(previous)
+            || next.issuer != previous.issuer
+            || next.active != previous.active
+            || next.retired
+            || next.last_reserved <= previous.last_reserved
+        {
+            return false;
+        }
+        self.0
+            .reserve(previous.active, next.last_reserved - previous.last_reserved)
+            .is_ok_and(|r| r.checkpoint == next)
+    }
+}
+
 /// Atomically and durably consume this authenticated ticket ID once, across restarts.
 pub trait SpentTickets {
     fn consume(&mut self, domain: Domain, id: [u8; 16]) -> bool;

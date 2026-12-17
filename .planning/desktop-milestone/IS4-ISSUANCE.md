@@ -77,13 +77,23 @@ No v2 error selects another version. See [wire §§2–6](IDENTITY-WIRE.md),
   cannot acknowledge a missing leaf revocation. The publisher must merge the
   complete historical list, durably advance sequence and publish independently.
 
+## Durable host enrollment owner (2026-12-17)
+
+The `issue-v2` host path now has concrete storage adapters. The [integration tests](../../sys/src/libstd_r9/examples/enrollsrv/tests/issue_v2.rs) exercise issuance, publication, confirmation and recovery together. The following steps require private, permanent directories on storage with reliable exclusive creation, file locking, atomic rename and file/directory sync. Provision rollback protection independently: an authenticated file alone cannot detect restoration of an older valid volume.
+
+1. Register the same independently assigned issuer and binding in **two separate** `r9_issuer::Issuer` roots at provisioning. Keep the witness root in a separate trusted failure domain. Drop the registration handles. Open [`LedgerWitness`](../../sys/src/libstd_r9/examples/domctl/src/issue_v2.rs) with an independently authenticated checkpoint, then pass it to `Writer::open` on the local root. The witness exclusively owns its ledger, compares the entire prior checkpoint and reserves every skipped number before accepting a new watermark. A local ledger behind the witness cannot issue. Rotate under administrative control on both sides, never via reservation CAS.
+2. Provision one [`TicketBook`](../../sys/src/libstd_r9/examples/enrollsrv/src/issue_v2/durable.rs) per domain, shared across gateways. Each accepted ticket consumes one permanent, exclusively created marker before serial allocation. Failed delivery, expiry and CRL reconciliation never recycle a ticket. Do not create a fresh book on restart. Budget one directory entry per redemption; there is no automatic pruning.
+3. Use `durable::Owner::create` once per gateway with the book, an empty validated `Claims` and the current `r9_identity_store::Store`. On restart call `TicketBook::open` and `Owner::open` with the same domain, gateway, notification key and namespace. Keep the owner alive exclusively. There is no create-on-open. A replacement notification key, gateway credential or root requires an explicit state transition outside this API.
+4. Supply the independently accepted `Snapshot` to each operation. `claim`, `confirm` and `active` check the pinned signer, exact signed-list digest and original publication time against the live fresh publication before and after the decision. A refresh with different source time also requires a new snapshot. `reconcile` checks the publication before retiring entries. The authority must serialize administrative updates and maintain the external witness and epoch floors. No store read lock is held across filesystem sync.
+5. `claim` persists pending membership before releasing a reply, then checks both deadlines again. `confirm` persists activation before acknowledgement. `expired` durably moves pending entries to the revocation outbox; repeat publication until `reconcile` sees the exact leaf on a fresh, complete signed CRL. An uncertain commit fences the owner; reopen and reconcile. An invitation burned before the pending commit cannot produce a delivered reply.
+
+The host-only `R9CLAIM2` snapshot holds ordered `(state:u8, deadline:u64, credential_len:u32, R9CRED02)` records and a 32-byte keyed BLAKE3 tag. The local subkey binds the notification key, ticket namespace, pin and exact gateway credential. A single synced rename replaces the file. Recovery bounds the image to 64 MiB, enforces configured member capacity, authenticates before decoding and rejects conflicting order, invalid state or malformed credentials. Reads reverify current authority; recovered active records alone do not grant access. This first implementation rewrites the bounded snapshot on changes.
+
 ## Cutover dependencies
 
-The tests use synthetic in-memory witness and spent-ticket implementations
-outside the real file ledger. There is no default registry or ticket store.
-Deployment needs authenticated non-rollbackable storage, target lock/sync
-evidence, key custody, durable pending/active and revocation-outbox recovery
-before reply delivery, and coordination with [publication](IS4-PUBLICATION.md).
+The host adapters are explicit library entry points. Deployment still needs
+independently protected witness and ticket storage, target lock/sync evidence,
+key custody, an operational outbox publisher and [publication](IS4-PUBLICATION.md) coordination.
 Agree on approval policy/lifetime, machine-only enrollment, root rotation with
 live old chains, gateway notification-key distribution and epoch rollover.
 Coordinate Roads, gateway and client selection, protected private provisioning,
@@ -94,7 +104,7 @@ of network, power-loss or target interoperability.
 ## Host evidence
 
 `cargo test --offline --locked` passed for `domctl --all-features` (35) and
-`enrollsrv --features issue-v2` (23 existing + [4 synthetic integration tests](../../sys/src/libstd_r9/examples/enrollsrv/tests/issue_v2.rs)).
+`enrollsrv --features issue-v2` (23 existing + [7 integration tests](../../sys/src/libstd_r9/examples/enrollsrv/tests/issue_v2.rs)), plus 16 `enroll` tests.
 Both passed `cargo clippy --offline --locked --all-features --all-targets
 --no-deps -- -D warnings`. `rustfmt --check` passed on the new Rust files.
 
@@ -104,3 +114,4 @@ exercise failed checkpoint acknowledgement through restart and exhaustion,
 delegate renewal with a new KID, grant and claim substitutions, duplicate
 redemption, exact confirmation framing, mismatched authenticated fields,
 expiry retries and fresh/stale, wrong-pin, UID, leaf, parent and gateway CRLs.
+The durable tests also exercise concurrent redemption, a witness behind the local ledger above `2^32`, pending and active restart, a substituted ticket book, mismatched publication time, publication changes, expiry and outbox recovery, failed storage commit, replay after failure, modified tags and truncation.

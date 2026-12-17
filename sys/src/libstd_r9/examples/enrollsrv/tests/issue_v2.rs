@@ -456,3 +456,203 @@ fn delegate_ceiling_and_renewal_across_rotation_and_restart() {
         new.verify(trust.pin, &public, 9, &list).unwrap().grants_group(pin().domain, Gid(HIGH))
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod durable {
+    use super::*;
+    use domctl::issue_v2::LedgerWitness;
+    use enrollsrv::issue_v2::durable::{Owner, TicketBook};
+    use r9_identity_store::{PolicyLimits, Publication, Store};
+
+    #[test]
+    fn competing_gateways_burn_once_and_reopen_only_in_the_same_domain() {
+        let Scratch(ref root) = Scratch::new("spend");
+        let path = root.join("tickets");
+        let domain = pin().domain;
+        let mut a = TicketBook::create(&path, domain).unwrap();
+        let mut b = TicketBook::open(&path, domain).unwrap();
+        let other = Domain::from_name("other.test");
+        assert!(TicketBook::open(&path, other).is_err());
+        assert!(!b.consume(other, [1; 16]));
+        let barrier = std::sync::Barrier::new(2);
+        let claim = |book: &mut TicketBook| {
+            barrier.wait();
+            book.consume(domain, [1; 16])
+        };
+        std::thread::scope(|s| {
+            let first = s.spawn(|| claim(&mut a));
+            assert_ne!(claim(&mut b), first.join().unwrap());
+        });
+        drop((a, b));
+        assert!(!TicketBook::open(&path, domain).unwrap().consume(domain, [1; 16]));
+        assert!(TicketBook::create(&path, domain).is_err());
+    }
+
+    #[test]
+    fn witness_burns_interrupted_gap_and_fences_stale_or_retired_updates() {
+        let Scratch(ref ledger) = Scratch::new("witness-local");
+        let Scratch(ref independent) = Scratch::new("witness-remote");
+        let start = Registry::register(independent, pin().key, HIGH).checkpoint;
+        Registry::register(ledger, pin().key, HIGH + 1);
+        let mut witness = LedgerWitness::open(independent, start).unwrap();
+        assert!(LedgerWitness::open(independent, start).is_err());
+        let next = Checkpoint { last_reserved: HIGH + 2, ..start };
+        assert!(!witness.compare_and_set(start, Checkpoint { retired: true, ..next }));
+        assert!(!witness.compare_and_set(
+            start,
+            Checkpoint { active: binding(authority(1, 88, &SUB)), ..next }
+        ));
+        let state = snapshot(1, None, &[], now());
+        let mut writer =
+            Writer::open(ledger, pin().domain, pin().key, &ROOT, None, &mut witness).unwrap();
+        assert_eq!(gateway(&mut writer, &state).leaf().fields.reference.serial.get(), HIGH + 2);
+        drop(writer);
+        assert!(!witness.compare_and_set(start, next));
+        assert!(!witness.compare_and_set(next, start));
+        drop(witness);
+        assert_eq!(
+            LedgerWitness::open(independent, start).unwrap().current(start.issuer),
+            Some(next)
+        );
+    }
+
+    #[test]
+    fn pending_active_outbox_and_replay_survive_restart() {
+        let Scratch(ref path) = Scratch::new("durable");
+        let Scratch(ref independent) = Scratch::new("durable-remote");
+        let published = now();
+        let state = snapshot(1, None, &[], published);
+        let list = |seq, revoked: Option<CertificateRef>| {
+            let entry = revoked.map(|r| (r.issuer_id, set(&[r.serial.get()])));
+            let refs: Vec<_> = entry.iter().map(|(id, ids)| (*id, ids)).collect();
+            CrlFields { seq, min_valid_epoch: 2, current_epoch: 8 }
+                .sign(&pin(), &set(&[]), &refs, &ROOT)
+                .unwrap()
+        };
+        let publication = Store::create(
+            path.join("publication"),
+            pin(),
+            PolicyLimits {
+                image_bytes: 4096,
+                referenced_bytes: 4096,
+                sets: crypto::identity::GROUP_LIMITS,
+            },
+            Publication { crl: &list(1, None), published_unix: published },
+            published,
+        )
+        .unwrap();
+        let initial = Registry::register(path, pin().key, HIGH - 2).checkpoint;
+        Registry::register(independent, pin().key, HIGH - 2);
+        let mut witness = LedgerWitness::open(independent, initial).unwrap();
+        let mut writer =
+            Writer::open(path, pin().domain, pin().key, &ROOT, None, &mut witness).unwrap();
+        let gateway = gateway(&mut writer, &state).to_bytes().unwrap();
+        let claims = |notify| {
+            Claims::new(&state, ParsedCredential::from_bytes(&gateway).unwrap(), notify, 4).unwrap()
+        };
+        let tickets = path.join("spent");
+        let store = path.join("claims");
+        let reopen = || {
+            Owner::open(
+                &store,
+                TicketBook::open(&tickets, pin().domain).unwrap(),
+                claims(NOTIFY),
+                &publication,
+            )
+        };
+        let mut owner = Owner::create(
+            &store,
+            TicketBook::create(&tickets, pin().domain).unwrap(),
+            claims(NOTIFY),
+            &publication,
+        )
+        .unwrap();
+        assert!(reopen().is_err());
+        let groups = set(&[0, 63, 64, HIGH, u64::MAX]);
+        let mut issue = |owner: &mut Owner, token, current: &Snapshot| {
+            let qr = online(token, 41);
+            let order = order(&qr, &groups, pin().key);
+            let request = build_claim_request(&[token; 32], &key(51));
+            owner
+                .claim(current, &mut writer, order, &approve(order), &request)
+                .map(|raw| proof(&raw, &qr, current))
+        };
+        assert!(matches!(
+            issue(&mut owner, 61, &snapshot(1, None, &[], published - 1)),
+            Err(Error::Snapshot)
+        ));
+        let (a, proof_a) = issue(&mut owner, 61, &state).unwrap();
+        let (b, proof_b) = issue(&mut owner, 62, &state).unwrap();
+        assert_eq!(a.serial.get(), HIGH);
+        drop(owner);
+        assert!(
+            Owner::open(
+                &store,
+                TicketBook::open(&tickets, pin().domain).unwrap(),
+                claims([9; 32]),
+                &publication
+            )
+            .is_err()
+        );
+        assert!(
+            Owner::open(
+                &store,
+                TicketBook::create(&path.join("other"), pin().domain).unwrap(),
+                claims(NOTIFY),
+                &publication
+            )
+            .is_err()
+        );
+        let mut owner = reopen().unwrap();
+        assert!(owner.active(&state, a).is_err());
+        assert_eq!(owner.confirm(&state, &proof_a).unwrap(), Outcome::Activated(a));
+        assert_eq!(owner.expired(now() + 601).unwrap(), [b]);
+        drop(owner);
+        let mut owner = reopen().unwrap();
+        assert_eq!(owner.confirm(&state, &proof_a).unwrap(), Outcome::AlreadyActive(a));
+        assert!(owner.active(&state, a).unwrap().grants_group(pin().domain, Gid(HIGH)));
+        assert!(matches!(owner.confirm(&state, &proof_b), Err(Error::Expired)));
+        assert_eq!(owner.expired(now()).unwrap(), [b]);
+        let revoked = snapshot(2, Some(a), &[], published);
+        assert!(matches!(owner.reconcile(&revoked), Err(Error::Snapshot)));
+        publication
+            .publish_crl(Publication { crl: &list(2, Some(a)), published_unix: published }, now())
+            .unwrap();
+        assert!(matches!(owner.active(&state, a), Err(Error::Snapshot)));
+        assert!(owner.active(&revoked, a).is_err());
+        owner.reconcile(&revoked).unwrap();
+        assert_eq!(owner.expired(now()).unwrap(), [b]);
+        drop(owner);
+        let mut owner = reopen().unwrap();
+        assert!(matches!(owner.confirm(&revoked, &proof_a), Err(Error::Unknown)));
+        assert!(matches!(
+            issue(&mut owner, 61, &revoked),
+            Err(Error::Issuance(IssueError::BadClaim))
+        ));
+        publication
+            .publish_crl(Publication { crl: &list(3, Some(b)), published_unix: published }, now())
+            .unwrap();
+        let current = snapshot(3, Some(b), &[], published);
+        owner.reconcile(&current).unwrap();
+        drop(owner);
+        let mut owner = reopen().unwrap();
+        assert!(owner.expired(now() + 601).unwrap().is_empty());
+        std::fs::create_dir(store.join("state.new")).unwrap();
+        assert!(matches!(issue(&mut owner, 63, &current), Err(Error::Storage(_))));
+        assert!(matches!(owner.expired(now()), Err(Error::Fenced)));
+        drop(owner);
+        std::fs::remove_dir(store.join("state.new")).unwrap();
+        let mut owner = reopen().unwrap();
+        assert!(matches!(
+            issue(&mut owner, 63, &current),
+            Err(Error::Issuance(IssueError::BadClaim))
+        ));
+        drop(owner);
+        let mut modified = std::fs::read(store.join("state")).unwrap();
+        modified[8] ^= 1;
+        std::fs::write(store.join("state"), modified).unwrap();
+        assert!(matches!(reopen(), Err(Error::InvalidStore)));
+        std::fs::write(store.join("state"), b"truncated").unwrap();
+        assert!(matches!(reopen(), Err(Error::InvalidStore)));
+    }
+}
