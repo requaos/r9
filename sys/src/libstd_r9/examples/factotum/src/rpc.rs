@@ -516,6 +516,14 @@ fn rdwr_check(fss: &mut FsState, out: &mut [u8]) -> Option<Result<usize, String>
     }
 }
 
+/// In-process certified Noise, using the same explicit callback as `FactotumFs::with_noise_v2`.
+pub fn local_noise_v2<E: crate::proto::noise_ik_v2::Provider>(
+    ctx: &mut CoreCtx<'_, E>,
+    user: String,
+) -> segments::Rpc<impl FnMut(&[u8]) -> Result<Vec<u8>, String>> {
+    local_segments(ctx, user, crate::proto::noise_ik_v2::start)
+}
+
 /// In-process login uses the same write/read path as a mounted RPC file.
 pub fn local_segments<E: Env>(
     ctx: &mut CoreCtx<'_, E>,
