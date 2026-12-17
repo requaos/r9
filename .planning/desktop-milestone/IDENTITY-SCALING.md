@@ -1,6 +1,6 @@
 # ID-SCALE — mesh identity scaling before K-L2
 
-**Status:** IS-0 in progress; nine owner decisions settled 2026-12-17. **Blocks:** final K-L2 identity ABI, identified snapshot v3 layout, kernel integration and live migration. The session lifecycle decisions in [LOGIN-MESH-DESIGN.md §10](LOGIN-MESH-DESIGN.md#10-kernel-needs-portsrc-owner-approval-required) stand. `proposal/kl2-principal` at `76137fc2` is a behavioural prototype; do not apply its kernel patch as the final layout.
+**Status:** IS-0 draft 1 specified 2026-12-17; [identity envelopes and operating limits](IDENTITY-WIRE.md) and [set contract](../../ds/IDSET64.md) ready for IS-DS and IS-1. **Blocks:** final K-L2 identity ABI, identified snapshot v3 layout, kernel integration and live migration. The session lifecycle decisions in [LOGIN-MESH-DESIGN.md §10](LOGIN-MESH-DESIGN.md#10-kernel-needs-portsrc-owner-approval-required) stand. `proposal/kl2-principal` at `76137fc2` is a behavioural prototype; do not apply its kernel patch as the final layout.
 
 ## Required outcome
 
@@ -21,6 +21,7 @@ Do not widen unrelated PIDs, file descriptors, role numbers or transport-local h
 | 7 | Explicit principal namespace | A principal is `(authority_domain, uid: u64)`. Anonymous is a distinct variant. No high-bit partition, numeric anonymous sentinel or truncated hash mapping. Use explicit local mappings when necessary. |
 | 8 | Issuer-local serial counters | A certificate is `(domain, issuer_id, serial: u64)`. Each issuer allocates independently and persists its own counter. Equal serials under different issuers are ordinary. |
 | 9 | Stable issuer identity | Each domain assigns a non-reused 128-bit issuer ID to each authority, including the root. A signing-key change preserves this ID, counter and revocation history. A key ID selects a signing key, never a serial namespace. |
+| 10 | Offline enrollment | Transfer a complete file and scan a separate verification QR. Keep online invitations as a single ticket QR. Never omit memberships to fit a QR. |
 
 ### Shared `ds/` implementation contract
 
@@ -63,11 +64,10 @@ The [IdSet64 / R9IDSET1 specification](../../ds/IDSET64.md) defines the shared A
 
 IS-DS and IS-1 can proceed in parallel. IS-2 and IS-3 can then share those foundations. Keep `port/src` work on review branches and present the diffs before integration. IS-5 validates the revised prototype; it does not require K-L2 to have landed first.
 
-## IS-0 remaining specifications
+## IS-0 handoff
 
-- Validate the proposed [set budgets](../../ds/IDSET64.md#4-bounded-decoding) against the actual credential, handshake, CRL and snapshot envelopes. Account for framing, aggregate chain and issuer limits, peak memory and decode cost before fixing deployment ceilings. The shared set layout, tie-break order, group digest input and golden bytes are specified.
-- Pin issuer registration and authenticated key rotation, restart and exhaustion rules, and the distinct representations for node, anonymous and named principals. Document how user-facing decimal IDs round-trip beyond `2^53` without floating-point conversion.
-- Assign unambiguous format identifiers and offsets for the new signed artifacts, peer exchanges and v3 snapshot. Inventory obsolete encodings to remove. Keep unrelated v1/v2 snapshot diagnostics separate from identified migration.
+- [Identity wire draft](IDENTITY-WIRE.md) §§1–7 covers issuance and rotation, typed callers, certificate and CRL signatures, grant and RPC framing, offline enrollment, RBAC, migration and narrowing boundaries. [Reference vectors](../../crypto/tests/identity_envelopes.rs) pin certificate, CRL and offline file/QR bytes.
+- [Budget evidence](IDENTITY-WIRE.md#8-budgets-and-evidence) includes the largest serialized envelopes and a reproducible `ds/` storage baseline. Validate peak decode cost and concurrent publication on actual targets before enabling new writers. Transport segmentation and the offline file path are implementation requirements, not delivered by these fixtures.
 
 ## Exit criteria — all required before K-L2 finalization
 

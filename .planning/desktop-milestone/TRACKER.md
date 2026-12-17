@@ -41,7 +41,7 @@ Baseline: `BASELINE.md` (603c25e1). Pre-existing failures: guitools `tests/wire.
 | A8 docs | merged | e4853447 |
 | E3 live harness + mousetrace | merged | 20a41aae, d20f89ea |
 | E4 reviews (config stack; rio/input) | done; all findings fixed | |
-| ID-SCALE — mesh identity scaling | IS-0 underway; shared set bytes and membership commitment specified. Next: envelope limits, issuer registration and enclosing formats. Required before K-L2 finalization. | [Work package and exit criteria](IDENTITY-SCALING.md) |
+| ID-SCALE — mesh identity scaling | IS-0 draft 1 specified. IS-DS and IS-1 can start; confirm deployment budgets before enabling writers. Required before K-L2 finalization. | [Work package](IDENTITY-SCALING.md), [wire formats and budgets](IDENTITY-WIRE.md) |
 | IS-DS — shared adaptive 64-bit sets | R9IDSET1 draft 1, 11 byte/digest vectors checked. Production implementation after IS-0, parallel with IS-1. Required for IS-2 and IS-3. | [Wire specification](../../ds/IDSET64.md), [vectors](../../ds/vectors/idset64.rs) |
 | K-L2 — per-login principal and session lifecycle | Prototype only; final ABI, snapshot v3 layout and integration blocked on ID-SCALE through IS-5 | `proposal/kl2-principal` at `76137fc2`, [login design §10](LOGIN-MESH-DESIGN.md#10-kernel-needs-portsrc-owner-approval-required) |
 
@@ -253,4 +253,4 @@ integ/wave3-user tail (a49712f9); H16 venue doc (a3c669fd); r9evacme explicit ca
 
 ### IS-0 owner decisions (2026-12-17)
 
-The [nine decisions](IDENTITY-SCALING.md#is-0-owner-decisions) supersede all earlier mask and staged-cutover assumptions. No deployed domains: adopt the new formats together. Use one adaptive `ds/` set and deterministic array/bitmap/run codec for 64-bit GIDs, revoked UIDs and revoked serials. Bundle the complete membership set with its signed digest; the import name resolves to a GID, not a mask. Principal identity is `(domain, uid)`; anonymous is explicit. Certificate identity is `(domain, stable 128-bit issuer ID, issuer-local u64 serial)`. Rotation preserves issuer ID, counter and revocation history. The pending import branch and K-L2 patch are pre-cutover prototypes.
+The [ten decisions](IDENTITY-SCALING.md#is-0-owner-decisions) supersede all earlier mask and staged-cutover assumptions. No deployed domains: adopt the new formats together. Use one adaptive `ds/` set and deterministic array/bitmap/run codec for 64-bit GIDs, revoked UIDs and revoked serials. Bundle the complete membership set with its signed digest; the import name resolves to a GID, not a mask. Principal identity is `(domain, uid)`; anonymous is explicit. Certificate identity is `(domain, stable 128-bit issuer ID, issuer-local u64 serial)`. Rotation preserves issuer ID, counter and revocation history. Offline enrollment transfers a file plus verification QR; online retains a single ticket QR. The pending import branch and K-L2 patch are pre-cutover prototypes.
