@@ -4,7 +4,9 @@
 //! `d` packets (alpha source, so each takes the compositing path) until its
 //! time is up; `-w` draws on its rio window and flushes, otherwise on an
 //! off-screen image the size of the screen. `drawstress fork` runs a program
-//! (default `/bin/echo`) over and over, each run printing one line.
+//! (default `/bin/echo`) over and over, each run printing one line; with
+//! `-u file` it keeps going until every such file exists (`-t` caps it), so
+//! it covers the whole load however long the draw clients wait for DRAW.
 //! Every progress line carries the epoch milliseconds, so the host can line
 //! up the clients' writes and the forks from the serial log.
 
@@ -13,7 +15,7 @@
 use r9_draw::geom::{Rectangle, ZP};
 use r9_draw::wire;
 
-pub const USAGE: &str = "usage: drawstress draw [-w] [-t secs] [-b bytes] [-c rrggbbaa] [-n name]\n       drawstress fork [-t secs] [-p prog]";
+pub const USAGE: &str = "usage: drawstress draw [-w] [-t secs] [-b bytes] [-c rrggbbaa] [-n name]\n       drawstress fork [-t secs] [-p prog] [-u file]...";
 
 /// devdraw's `MAX_IO_PIN`: the largest write it takes in one hold.
 pub const MAX_WRITE: usize = 256 * 1024;
@@ -31,6 +33,7 @@ pub struct DrawOpts {
 pub struct ForkOpts {
     pub secs: u64,
     pub prog: String,
+    pub until: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +50,7 @@ pub fn parse_args(args: &[String]) -> Result<Mode, String> {
     let mut color = 0x4080_C080;
     let mut name = String::from("draw");
     let mut prog = String::from("/bin/echo");
+    let mut until = Vec::new();
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
         let mut value =
@@ -68,12 +72,13 @@ pub fn parse_args(args: &[String]) -> Result<Mode, String> {
             }
             ("draw", "-n") => name = value()?.clone(),
             ("fork", "-p") => prog = value()?.clone(),
+            ("fork", "-u") => until.push(value()?.clone()),
             _ => return Err(USAGE.into()),
         }
     }
     match mode.as_str() {
         "draw" => Ok(Mode::Draw(DrawOpts { secs, window, bytes, color, name })),
-        "fork" => Ok(Mode::Fork(ForkOpts { secs, prog })),
+        "fork" => Ok(Mode::Fork(ForkOpts { secs, prog, until })),
         _ => Err(USAGE.into()),
     }
 }
@@ -143,7 +148,15 @@ mod tests {
         );
         assert_eq!(
             parse_args(&args(&["fork", "-t", "5"])),
-            Ok(Mode::Fork(ForkOpts { secs: 5, prog: "/bin/echo".into() }))
+            Ok(Mode::Fork(ForkOpts { secs: 5, prog: "/bin/echo".into(), until: vec![] }))
+        );
+        assert_eq!(
+            parse_args(&args(&["fork", "-t", "600", "-u", "/tmp/a", "-u", "/tmp/b"])),
+            Ok(Mode::Fork(ForkOpts {
+                secs: 600,
+                prog: "/bin/echo".into(),
+                until: vec!["/tmp/a".into(), "/tmp/b".into()]
+            }))
         );
     }
 
@@ -155,6 +168,8 @@ mod tests {
             &["draw", "-t"],
             &["fork", "-w"],
             &["draw", "-p", "x"],
+            &["draw", "-u", "x"],
+            &["fork", "-u"],
             &["spin"],
             &[],
         ] {

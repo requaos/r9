@@ -93,7 +93,8 @@ fn fork(o: &ForkOpts) -> Result<(), String> {
     let mut gaps = Gaps::default();
     println!("drawstress: fork start t={} prog={}", epoch_ms(), o.prog);
     gaps.mark(epoch_ms());
-    while Instant::now() < deadline {
+    let done = || !o.until.is_empty() && o.until.iter().all(|f| std::path::Path::new(f).exists());
+    while Instant::now() < deadline && !done() {
         forks += 1;
         let line = format!("R9DS-FORK n={forks} t={}", epoch_ms());
         match Command::new(&o.prog).arg(line).status() {
@@ -104,9 +105,16 @@ fn fork(o: &ForkOpts) -> Result<(), String> {
     }
     let ms = begun.elapsed().as_millis().max(1) as u64;
     println!(
-        "drawstress: fork done forks={forks} failed={failed} ms={ms} per_sec={:.1} max_gap_ms={}",
+        "drawstress: fork done forks={forks} failed={failed} ms={ms} per_sec={:.1} max_gap_ms={} until={}",
         forks as f64 * 1000.0 / ms as f64,
-        gaps.max
+        gaps.max,
+        if o.until.is_empty() {
+            "unset"
+        } else if done() {
+            "met"
+        } else {
+            "timed-out"
+        }
     );
     if failed > 0 { Err(format!("fork: {failed} of {forks} runs failed")) } else { Ok(()) }
 }

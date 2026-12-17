@@ -349,13 +349,15 @@ fn ev_samkill {
 	}
 }
 
-# The drawstress case: drawstress <secs> runs two #i clients, one on a screen-sized
-# off-screen image and one on this window, while a fork job prints from /bin/echo.
+# The drawstress case: drawstress <secs> <cap> runs two #i clients, one on a screen-sized
+# off-screen image and one on this window, while a fork job prints from /bin/echo
+# until both clients are done (at most <cap> s). All output goes to #c/cons.
 fn ev_drawstress {
 	s=$1
-	{drawstress draw -t $s -n off -c 4080c080; echo 'drawstress-exit off status='$status} >[2=1] &
-	{drawstress draw -t $s -n win -w -c c0804080; echo 'drawstress-exit win status='$status} >[2=1] &
-	drawstress fork -t $s >[2=1]
+	cu rm -f $ev/ds-off.done $ev/ds-win.done
+	{drawstress draw -t $s -n off -c 4080c080; echo 'drawstress-exit off status='$status; echo >$ev/ds-off.done} >[2=1] &
+	{drawstress draw -t $s -n win -w -c c0804080; echo 'drawstress-exit win status='$status; echo >$ev/ds-win.done} >[2=1] &
+	drawstress fork -t $2 -u $ev/ds-off.done -u $ev/ds-win.done >[2=1]
 	echo 'drawstress-exit fork status='$status
 	wait
 	echo 'drawstress=finished'
