@@ -31,7 +31,7 @@ cu mkdir -p /tmp/r9ev
 	if(~ $#errs 0) echo 'errors_window=absent'
 	if not {
 		echo 'errors_window='$errs(1)
-		if(cu grep $marker /mnt/acme/$errs(1)/body >/tmp/r9ev/acme-grep.txt) echo 'dev_cons=acme-before-dev'
+		if(cu grep $marker /mnt/acme/$errs(1)^/body >/tmp/r9ev/acme-grep.txt) echo 'dev_cons=acme-before-dev'
 		if not echo 'dev_cons=not-acme'
 	}
 	# Listings first: a stat-walk of `new` would add a window, and the long one must be last.
