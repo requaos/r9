@@ -1,0 +1,797 @@
+diff --git a/aarch64/src/proc.rs b/aarch64/src/proc.rs
+index 93e257a2..a2d031e7 100644
+--- a/aarch64/src/proc.rs
++++ b/aarch64/src/proc.rs
+@@ -1691,8 +1691,8 @@ impl Proc {
+         self.fd_group.lock(&node).op_ref(fd)
+     }
+ 
+-    /// The op-ref's return half (offset merge + release); a devip conv
+-    /// whose fds closed mid-op runs its last close here, after the lock.
++    /// The op-ref's return half (offset merge + release); a device whose
++    /// fds closed mid-op runs its last close here, after the lock.
+     pub fn fd_op_done(&mut self, fd: u64, c: Chan) {
+         let c = {
+             let node = LockNode::new();
+diff --git a/port/src/close_inflight_tests.rs b/port/src/close_inflight_tests.rs
+new file mode 100644
+index 00000000..68579441
+--- /dev/null
++++ b/port/src/close_inflight_tests.rs
+@@ -0,0 +1,171 @@
++//! A sibling's close under an in-flight fd op (Harvey: the syscall's
++//! fdtochan incref keeps the chan, and the device close runs only at the
++//! last cclose).  Each pin takes the op reference first, closes the fd as
++//! a sibling thread would, then runs the device op on the op chan.
++
++use crate::dat::{Chan, ORDWR};
++use crate::fdgrp::FdGroup;
++use crate::{devpipe, namec};
++
++fn pipe_pair() -> (Chan, Chan) {
++    let dir = devpipe::attach();
++    let w0 = devpipe::walk(&dir, b"data").expect("walk data");
++    let w1 = devpipe::walk(&dir, b"data1").expect("walk data1");
++    let mut e0 = devpipe::open(&w0, ORDWR).expect("open data");
++    let mut e1 = devpipe::open(&w1, ORDWR).expect("open data1");
++    e0.mark_open();
++    e1.mark_open();
++    (e0, e1)
++}
++
++/// A reader keeps its pipe end open across a sibling's close of the only
++/// fd naming it: the peer's writes still land and the reader takes them
++/// (Harvey pipeclose runs at the reader's own cclose).
++#[test]
++fn pipe_close_under_an_inflight_read_keeps_the_end_open() {
++    let (e0, mut e1) = pipe_pair();
++    let mut g: FdGroup = FdGroup::new();
++    let fd0 = g.alloc_lowest(e0).expect("the end 0 fd");
++    let mut op = g.op_ref(fd0).expect("the op ref");
++    let closed = g.take(fd0).expect("the sibling's close");
++    namec::close_chan(&closed);
++    assert_eq!(devpipe::write(&mut e1, b"hi", u64::MAX), Ok(2), "the peer writes to a held end");
++    let mut buf = [0u8; 8];
++    assert_eq!(devpipe::read(&mut op, &mut buf, u64::MAX), Ok(2), "the reader takes the bytes");
++    assert_eq!(&buf[..2], b"hi");
++    g.op_done(fd0, op);
++    assert_eq!(
++        devpipe::write(&mut e1, b"x", u64::MAX),
++        Err("devpipe: write on closed pipe"),
++        "the op's release is the end's last close"
++    );
++    namec::close_chan(&e1);
++}
++
++/// A sibling's close of a draw client's only fd under an in-flight op
++/// leaves the client to the op (Harvey drawclose at the last cclose); the
++/// op's release frees it.
++#[test]
++fn draw_close_under_an_inflight_op_keeps_the_client() {
++    let _draw = crate::devdraw::GLOBAL_DRAW_TESTS.lock().unwrap_or_else(|e| e.into_inner());
++    let root = crate::devdraw::attach().expect("#i attach");
++    let new = namec::walk_one(&root, b"new").expect("walk new");
++    let opened = namec::open_chan(&new, ORDWR).expect("open new");
++    let mut g: FdGroup = FdGroup::new();
++    let fd = g.alloc_lowest(opened).expect("the new fd");
++    let mut op = g.op_ref(fd).expect("the op ref");
++    let closed = g.take(fd).expect("the sibling's close");
++    namec::close_chan(&closed);
++    let mut buf = [0u8; 144];
++    assert_eq!(namec::pread(&mut op, &mut buf, 0), Ok(144), "the client outlives the close");
++    let mut after = op.op_clone();
++    g.op_done(fd, op);
++    assert!(namec::pread(&mut after, &mut buf, 0).is_err(), "the op's release is the last close");
++}
++
++/// A sibling's close of a GPU context's only fd under an in-flight op
++/// leaves the context to the op; the op's release destroys it.
++#[test]
++fn gpu_close_under_an_inflight_op_keeps_the_context() {
++    crate::namec_tests::publish_mock_gpu();
++    let root = crate::devgpu::attach().expect("#G attach");
++    let clone = crate::devgpu::walk(&root, b"clone").expect("walk clone");
++    let mut opened = crate::devgpu::open(&clone, crate::dat::OREAD).expect("open clone");
++    opened.mark_open();
++    let mut g: FdGroup = FdGroup::new();
++    let fd = g.alloc_lowest(opened).expect("the clone fd");
++    let mut op = g.op_ref(fd).expect("the op ref");
++    let closed = g.take(fd).expect("the sibling's close");
++    namec::close_chan(&closed);
++    let mut buf = [0u8; 16];
++    assert!(crate::devgpu::read(&mut op, &mut buf, 0).is_ok(), "the context outlives the close");
++    let mut after = op.op_clone();
++    g.op_done(fd, op);
++    assert_eq!(
++        crate::devgpu::read(&mut after, &mut buf, 0),
++        Err("devgpu: no such context"),
++        "the op's release is the last close"
++    );
++}
++
++fn publish_mock_vm() {
++    static ONCE: std::sync::Once = std::sync::Once::new();
++    ONCE.call_once(|| {
++        let backend = alloc::boxed::Box::new(crate::devvm::MockHypervisor::new());
++        crate::devvm::publish_live(backend).expect("publish the mock hypervisor");
++    });
++}
++
++/// A sibling's close of a VM's last node fd under an in-flight op leaves
++/// the VM to the op; the op's release destroys it.
++#[test]
++fn vm_close_under_an_inflight_op_keeps_the_vm() {
++    publish_mock_vm();
++    let root = crate::devvm::attach().expect("#V attach");
++    let clone = crate::devvm::walk(&root, b"clone").expect("walk clone");
++    let mut clone = crate::devvm::open(&clone, ORDWR).expect("open clone");
++    clone.mark_open();
++    let mut id = [0u8; 16];
++    let n = crate::devvm::read(&mut clone, &mut id, 0).expect("read the VM id") as usize;
++    let vmdir = crate::devvm::walk(&root, id[..n].trim_ascii()).expect("walk the VM dir");
++    let ctl = crate::devvm::walk(&vmdir, b"ctl").expect("walk ctl");
++    let mut ctl = crate::devvm::open(&ctl, ORDWR).expect("open ctl");
++    ctl.mark_open();
++    namec::close_chan(&clone);
++    let mut g: FdGroup = FdGroup::new();
++    let fd = g.alloc_lowest(ctl).expect("the ctl fd");
++    let mut op = g.op_ref(fd).expect("the op ref");
++    let closed = g.take(fd).expect("the sibling's close");
++    namec::close_chan(&closed);
++    let mut buf = [0u8; 256];
++    assert!(crate::devvm::read(&mut op, &mut buf, 0).is_ok(), "the VM outlives the close");
++    let mut after = op.op_clone();
++    g.op_done(fd, op);
++    assert_eq!(
++        crate::devvm::read(&mut after, &mut buf, 0),
++        Err("devvm: no such VM"),
++        "the op's release is the last close"
++    );
++}
++
++fn publish_mock_ports() {
++    use crate::devvirtioport::{self as vport, ConsoleControlHdr, MockVirtioPortBackend};
++    static ONCE: std::sync::Once = std::sync::Once::new();
++    ONCE.call_once(|| {
++        let mut mock = MockVirtioPortBackend::new();
++        mock.push_control_event(1, vport::VIRTIO_CONSOLE_DEVICE_ADD, 0);
++        mock.push_control(
++            ConsoleControlHdr { id: 1, event: vport::VIRTIO_CONSOLE_PORT_NAME, value: 0 },
++            b"inflight",
++        );
++        vport::publish_live(alloc::boxed::Box::new(mock), 2).expect("publish the mock ports");
++        vport::poll().expect("the handshake");
++    });
++}
++
++fn vport_ctl() -> String {
++    let root = crate::devvirtioport::attach().expect("#P attach");
++    let ctl = crate::devvirtioport::walk(&root, b"ctl").expect("walk ctl");
++    let mut ctl = crate::devvirtioport::open(&ctl, crate::dat::OREAD).expect("open ctl");
++    let mut buf = [0u8; 256];
++    let n = crate::devvirtioport::read(&mut ctl, &mut buf, 0).expect("read ctl") as usize;
++    String::from_utf8_lossy(&buf[..n]).into_owned()
++}
++
++/// A sibling's close of a port's only fd under an in-flight op leaves the
++/// guest open (no PORT_OPEN(0) to the host); the op's release closes it.
++#[test]
++fn vport_close_under_an_inflight_op_keeps_the_guest_open() {
++    publish_mock_ports();
++    let root = crate::devvirtioport::attach().expect("#P attach");
++    let port = crate::devvirtioport::walk(&root, b"inflight").expect("walk the port");
++    let opened = crate::devvirtioport::open(&port, ORDWR).expect("open the port");
++    let mut g: FdGroup = FdGroup::new();
++    let fd = g.alloc_lowest(opened).expect("the port fd");
++    let op = g.op_ref(fd).expect("the op ref");
++    let closed = g.take(fd).expect("the sibling's close");
++    namec::close_chan(&closed);
++    assert!(vport_ctl().contains("guest_open=1"), "the port stays open under the op");
++    g.op_done(fd, op);
++    assert!(vport_ctl().contains("guest_open=0"), "the op's release is the last close");
++}
+diff --git a/port/src/dat.rs b/port/src/dat.rs
+index d5815843..afad03fe 100644
+--- a/port/src/dat.rs
++++ b/port/src/dat.rs
+@@ -431,10 +431,29 @@ impl Chan {
+ 
+     /// The device open reference an fd op holds while it runs (Harvey's
+     /// fdtochan incref), so a sibling's close cannot run the device close
+-    /// under it.  Covers devip conv files.
++    /// under it.  Covers the devip, devether and devssl conversation files,
++    /// pipe ends, devdraw clients, devgpu contexts, devvm VMs and
++    /// devvirtioport ports: every open count `Chan::dup` moves.  Runs under
++    /// the fd-group spin lock, so each arm is short and never sleeps (the
++    /// draw, gpu, vm and port bumps are queued).
+     pub(crate) fn hold_op_open(&self) {
+-        if self.copen && self.dev == DEV_IP {
+-            crate::devip::ref_open(self.qid.path);
++        if !self.copen {
++            return;
++        }
++        match self.dev {
++            DEV_IP => crate::devip::ref_open(self.qid.path),
++            DEV_ETHER => crate::devether::ref_open(self.qid.path),
++            DEV_PIPE => {
++                if let Some(pipe) = &self.pipe {
++                    crate::devpipe::ref_open_end(pipe, self.qid.path);
++                }
++            }
++            DEV_SSL => crate::devssl::ref_open(self.qid.path),
++            DEV_DRAW => crate::devdraw::ref_open(self.qid.path),
++            DEV_GPU => crate::devgpu::ref_open(self.qid.path),
++            DEV_VM => crate::devvm::ref_open(self.qid.path),
++            DEV_VIRTIO_PORT => crate::devvirtioport::ref_open(self.qid.path),
++            _ => {}
+         }
+     }
+ 
+@@ -442,8 +461,19 @@ impl Chan {
+     /// device close (Harvey's cclose after the op).  Never under the
+     /// fd-group lock.
+     pub fn release_op_open(self) {
+-        if self.copen && self.dev == DEV_IP {
+-            crate::devip::close(&self);
++        if !self.copen {
++            return;
++        }
++        match self.dev {
++            DEV_IP => crate::devip::close(&self),
++            DEV_ETHER => crate::devether::close(&self),
++            DEV_PIPE => crate::devpipe::close(&self),
++            DEV_SSL => crate::devssl::close(&self),
++            DEV_DRAW => crate::devdraw::close(&self),
++            DEV_GPU => crate::devgpu::close(&self),
++            DEV_VM => crate::devvm::close(&self),
++            DEV_VIRTIO_PORT => crate::devvirtioport::close(&self),
++            _ => {}
+         }
+     }
+ }
+diff --git a/port/src/devdraw.rs b/port/src/devdraw.rs
+index d9d1c9e4..72e13567 100644
+--- a/port/src/devdraw.rs
++++ b/port/src/devdraw.rs
+@@ -3679,7 +3679,11 @@ static DRAW: QLock<Option<DrawDevice>> = QLock::new("devdraw", None);
+ static CONS_DEFERRED: Lock<Vec<u8>> = Lock::new("drawcons", Vec::new());
+ /// `Chan::dup` refs taken under the fd-group spin lock, applied at the
+ /// next DRAW acquire (before any close can be applied).
+-static DEFERRED_REFS: Lock<Vec<u64>> = Lock::new("drawrefs", Vec::new());
++static DEFERRED_REFS: crate::fdgrp::RefQueue = crate::fdgrp::RefQueue::new("drawrefs");
++/// Serializes the host tests that use the global DRAW device: the
++/// sleeplock pin asserts DRAW is free and the console unclaimed.
++#[cfg(test)]
++pub(crate) static GLOBAL_DRAW_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+ const CONS_DEFERRED_MAX: usize = 64 * 1024;
+ type ScanoutHook = fn(&Framebuffer2D, Option<Rect>) -> Result<()>;
+ static SCANOUT_HOOK: Lock<Option<ScanoutHook>> = Lock::new("drawscanout", None);
+@@ -3799,10 +3803,7 @@ pub fn install_host_blit(hook: Box<dyn HostBlit>) {
+ }
+ 
+ fn apply_deferred_refs(device: &mut DrawDevice) {
+-    let refs = core::mem::take(&mut *DEFERRED_REFS.lock(&LockNode::new()));
+-    for path in refs {
+-        device.ref_open(path);
+-    }
++    DEFERRED_REFS.apply(|path| device.ref_open(path));
+ }
+ 
+ fn device_of(slot: &mut Option<DrawDevice>) -> &mut DrawDevice {
+@@ -3925,13 +3926,14 @@ pub fn close(c: &Chan) {
+     });
+ }
+ 
+-/// Bump a client's open count for a dup'd chan.  `Chan::dup` runs under
+-/// the fd-group spin lock, so the bump is queued, not taken under DRAW.
++/// Bump a client's open count for a dup'd chan or an fd op's hold.  Both
++/// run under the fd-group spin lock, so the bump is queued, not taken
++/// under DRAW.
+ pub fn ref_open(path: u64) {
+     if qid_node(path) == NODE_MOUSEX {
+         return MOUSEX.lock(&LockNode::new()).dup();
+     }
+-    DEFERRED_REFS.lock(&LockNode::new()).push(path);
++    DEFERRED_REFS.push(path);
+ }
+ 
+ /// Stat a node.
+@@ -5753,6 +5755,9 @@ mod sleeplock_tests {
+     /// dup's ref lands before the next close.
+     #[test]
+     fn print_and_dup_under_a_held_draw_defer_to_the_release() {
++        let _draw = GLOBAL_DRAW_TESTS.lock().unwrap_or_else(|e| e.into_inner());
++        // Another pin's `new` open claims the console for good.
++        DRAW.with_spin(|slot| device_of(slot).console_claimed = false);
+         set_scanout_hook(count_flush);
+         DRAW.try_with(|_| {
+             console_write(b"A\n");
+diff --git a/port/src/devether_tests.rs b/port/src/devether_tests.rs
+index fcc817e2..d2a4ab75 100644
+--- a/port/src/devether_tests.rs
++++ b/port/src/devether_tests.rs
+@@ -576,3 +576,96 @@ fn link_state_updates_the_generation_and_ifstats() {
+     assert!(netif::link_up());
+     assert_eq!(netif::link_generation(), before + 2);
+ }
++
++static INFLIGHT_FDS: Mutex<Option<crate::fdgrp::FdGroup>> = Mutex::new(None);
++static INFLIGHT_ID: AtomicUsize = AtomicUsize::new(0);
++static INFLIGHT_ARMED: AtomicBool = AtomicBool::new(false);
++static INFLIGHT_SEEN: Mutex<Option<(usize, usize)>> = Mutex::new(None);
++
++fn ether_inuse(id: usize) -> usize {
++    let node = LockNode::new();
++    netif::NETIF.lock(&node).as_ref().expect("published").convs[id].inuse
++}
++
++/// The sibling thread, inside the reader's park: close every fd
++/// (closefgrp), clone a new conversation for IPv4, and deliver one ARP
++/// and one IPv4 frame.
++fn sibling_closes_and_reclones() {
++    if !INFLIGHT_ARMED.swap(false, Ordering::SeqCst) {
++        return;
++    }
++    let chans = INFLIGHT_FDS.lock().unwrap().as_mut().expect("the table").drain_all();
++    for c in chans {
++        crate::namec::close_chan(&c);
++    }
++    let inuse = ether_inuse(INFLIGHT_ID.load(Ordering::SeqCst));
++    let nid = netif::conv_alloc().expect("the second clone");
++    netif::conv_connect(nid, 2048).expect("the second connect");
++    *INFLIGHT_SEEN.lock().unwrap() = Some((inuse, nid));
++    let mut ip = arp_frame();
++    ip[13] = 0x00;
++    netif::rx_ingress(&ip);
++    ingress_arp();
++}
++
++/// A sibling's close of every fd under a blocked data read leaves the
++/// conversation to the reader (Harvey: fdtochan's incref, netifclose at
++/// the last cclose).  A new clone gets another slot, and the reader takes
++/// its own conversation's frame, never the new owner's.
++#[test]
++fn a_close_under_an_inflight_read_keeps_the_conversation() {
++    let _ether = ETHER.lock().unwrap_or_else(|e| e.into_inner());
++    netif::set_hooks_if_absent(netif::EtherHooks {
++        current: stub_current,
++        block: stub_block,
++        wake: stub_wake,
++    });
++    devether::publish_driver_if_absent(EtherDriverOps {
++        mac: MAC,
++        tx_post: stub_tx_post,
++        ifstats: stub_ifstats,
++    });
++    reset();
++    let root = devether::attach(b"").expect("attach");
++    let dir = devether::walk(&root, b"ether0").expect("the interface dir");
++    let clone = devether::walk(&dir, b"clone").expect("clone");
++    let mut ctl = devether::open(&clone, ORDWR).expect("the clone open allocates");
++    ctl.mark_open();
++    let id = netif::netid(ctl.qid.path) as usize;
++    netif::conv_connect(id, 2054).expect("connect 2054");
++    let conv = devether::walk(&dir, id.to_string().as_bytes()).expect("the conversation dir");
++    let data = devether::walk(&conv, b"data").expect("data");
++    let mut data = devether::open(&data, ORDWR).expect("the data open");
++    data.mark_open();
++    let mut g = crate::fdgrp::FdGroup::new();
++    g.alloc_lowest(ctl).expect("the ctl fd");
++    let data_fd = g.alloc_lowest(data).expect("the data fd");
++    assert_eq!(ether_inuse(id), 2, "the ctl and data opens");
++    let mut op = g.op_ref(data_fd).expect("the op ref");
++    *INFLIGHT_FDS.lock().unwrap() = Some(g);
++    INFLIGHT_ID.store(id, Ordering::SeqCst);
++    INFLIGHT_ARMED.store(true, Ordering::SeqCst);
++    *INJECT_AT_BLOCK.lock().unwrap() = Some(sibling_closes_and_reclones);
++
++    let mut buf = [0u8; 1514];
++    let r = devether::read(&mut op, &mut buf, 0);
++    disarm();
++    let (inuse, nid) = INFLIGHT_SEEN.lock().unwrap().take().expect("the sibling ran");
++    let mut fresh = [0u8; 1514];
++    let new_owner = netif::pop_frame(nid, &mut fresh);
++    if nid != id {
++        netif::conv_close(nid);
++    }
++    assert_ne!(nid, id, "a clone never gets the slot an in-flight reader holds");
++    assert_eq!(inuse, 1, "the reader's op holds the last reference");
++    assert_eq!(r, Ok(60), "the reader returns a frame");
++    assert_eq!(buf[12..14], [0x08, 0x06], "the reader takes its own conversation's frame");
++    assert!(matches!(new_owner, Pop::Frame(60)), "the new owner keeps its frame");
++    assert_eq!(fresh[12..14], [0x08, 0x00], "the new owner's frame is its own type");
++
++    let mut g = INFLIGHT_FDS.lock().unwrap().take().expect("the table");
++    g.op_done(data_fd, op);
++    assert_eq!(ether_inuse(id), 0, "the reader's release is the last close");
++    assert!(matches!(netif::pop_frame(id, &mut buf), Pop::Closed), "netifclose ran at the last close");
++    reset();
++}
+diff --git a/port/src/devgpu.rs b/port/src/devgpu.rs
+index e641e491..7e4e7881 100644
+--- a/port/src/devgpu.rs
++++ b/port/src/devgpu.rs
+@@ -2366,6 +2366,9 @@ fn parse_dec_u64(bytes: &[u8]) -> Option<u64> {
+ type LiveBackend = alloc::boxed::Box<dyn GpuBackend>;
+ 
+ static LIVE_GPU: Lock<Option<GpuDevice<LiveBackend>>> = Lock::new("devgpu", None);
++/// Context bumps from under the fd-group lock: LIVE_GPU is held across
++/// backend round trips, so they are queued, not taken under it.
++static DEFERRED_REFS: crate::fdgrp::RefQueue = crate::fdgrp::RefQueue::new("gpurefs");
+ 
+ /// Publish the arch's bound backend as the live `#G` (and `#i` scanout)
+ /// device.  Boot context, once; a second publication is a boot bug.
+@@ -2415,6 +2418,7 @@ fn live_device<R>(f: impl FnOnce(&mut GpuDevice<LiveBackend>) -> Result<R>) -> R
+     let Some(device) = guard.as_mut() else {
+         return Err("devgpu: no GPU bound (#G)");
+     };
++    DEFERRED_REFS.apply(|path| device.ref_open(path));
+     f(device)
+ }
+ 
+@@ -2465,12 +2469,10 @@ pub fn close(c: &Chan) {
+     });
+ }
+ 
+-/// Bump a context's open count for a dup'd chan.
++/// Bump a context's open count for a dup'd chan or an fd op's hold
++/// (queued: both run under the fd-group spin lock).
+ pub fn ref_open(path: u64) {
+-    let _ = live_device(|device| {
+-        device.ref_open(path);
+-        Ok(())
+-    });
++    DEFERRED_REFS.push(path);
+ }
+ 
+ /// Stat a node.
+diff --git a/port/src/devip.rs b/port/src/devip.rs
+index 7e1700fe..213b04ec 100644
+--- a/port/src/devip.rs
++++ b/port/src/devip.rs
+@@ -755,16 +755,27 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
+ /// `hangup` marker, set by tcp's close/hangup verbs on a listener).
+ /// udp's incoming calls queue in `incall` (the Fsnewcall drain); tcp's
+ /// live in the ACCEPT POOL (§12.3 — the pool IS the incall queue).
++/// The listen holds the announcer for as long as it waits (Harvey
++/// ipopen's `cv->inuse++` and closeconv on every exit), so a sibling's
++/// close of the announcer's fds cannot reset it under the listen.
+ fn listen_open(c: &Chan, p: Proto, id: usize, mode: u32) -> Result<Chan> {
+     // Drop unregisters the waiter on every exit, including errors.
+     let _net_waiter = stack::NetWaiterScope::enter()?;
+     {
+         let node = LockNode::new();
+-        let t = conv::TABLES.lock(&node);
+-        if t.table(p)[id].state != conv::ConvState::Announced {
++        let mut t = conv::TABLES.lock(&node);
++        let cv = &mut t.table_mut(p)[id];
++        if cv.state != conv::ConvState::Announced {
+             return Err("not announced");
+         }
++        cv.inuse += 1;
+     }
++    let r = listen_wait(c, p, id, mode);
++    conv::conv_close(p, id);
++    r
++}
++
++fn listen_wait(c: &Chan, p: Proto, id: usize, mode: u32) -> Result<Chan> {
+     let mut hooks: Option<stack::DevipHooks> = None;
+     loop {
+         // udp's Fsnewcall machine: drain the announced conv's socket
+@@ -844,8 +855,11 @@ fn listen_open(c: &Chan, p: Proto, id: usize, mode: u32) -> Result<Chan> {
+         // And the pop again AFTER the arming (proto.rs's THE BLOCK SHAPE):
+         // a handshake another CPU's drive completed between the pop at
+         // the loop's top and the arming fired no waker of ours — the pool
+-        // holds it, and nothing would say so.
+-        if let Some(nc) = tcp_listen_pop(c, id, mode)? {
++        // holds it, and nothing would say so.  Only tcp has a pool: a udp
++        // listen that parks must not read the tcp table's slot.
++        if p == Proto::Tcp
++            && let Some(nc) = tcp_listen_pop(c, id, mode)?
++        {
+             return Ok(nc);
+         }
+         (hooks.unwrap().block)();
+diff --git a/port/src/devip_tests.rs b/port/src/devip_tests.rs
+index e0897c70..b6379734 100644
+--- a/port/src/devip_tests.rs
++++ b/port/src/devip_tests.rs
+@@ -1451,6 +1451,82 @@ fn udp_inflight_reader_still_reads_its_conv_after_a_sibling_close() {
+     assert_eq!(udp_inuse(id), 0, "inflight: the reader's release is the last close");
+ }
+ 
++/// The listen-file chan for an announced udp conv.
++fn udp_listen_chan(id: usize) -> crate::dat::Chan {
++    let q = crate::devip::qid(Proto::Udp.index(), id as u64, crate::devip::QLISTEN);
++    crate::dat::Chan::new(
++        crate::dat::DEV_IP,
++        crate::dat::Qid { path: q, vers: 0, typ: crate::dat::QTFILE },
++        crate::dat::OREAD,
++    )
++}
++
++/// A udp listen with no call queued parks until a datagram from a new
++/// quad spawns one (Harvey's listen sleep); it never reads the tcp
++/// table's slot of the same number.
++#[test]
++fn udp_listen_parks_until_a_call_arrives() {
++    let _serial = fresh_scripted_stack();
++    set_guest_addr();
++    let (id, _guard) = alloc_udp_conv();
++    crate::devip::proto::ctl_write(Proto::Udp, id, b"announce 7").expect("listen: announce");
++    let before = block_count();
++    set_on_block(|| {
++        push_rx(udp4_frame(PEER, GUEST, 5000, 7, b"call"));
++        stack::drive_stack();
++        NOTE_ON_NEXT_BLOCK.store(true, Ordering::Relaxed);
++    });
++    let r = crate::devip::open(&udp_listen_chan(id), crate::dat::OREAD);
++    NOTE_ON_NEXT_BLOCK.store(false, Ordering::Relaxed);
++    NOTE_PENDING.store(false, Ordering::Relaxed);
++    let nc = r.expect("listen: the parked listen takes the call");
++    let _call = ConvGuard(Proto::Udp, ((nc.qid.path >> 5) & 0xfff) as usize);
++    assert!(block_count() > before, "listen: the listen parked");
++}
++
++/// A sibling's close of the announcer's only fd under a blocked listen
++/// does not reset the announcer: the listen holds it (Harvey ipopen's
++/// inuse++), a new clone gets another slot, the call still arrives, and
++/// the listen's release is the last close.
++#[test]
++fn udp_listen_holds_the_announcer_across_a_sibling_close() {
++    let _serial = fresh_scripted_stack();
++    set_guest_addr();
++    let id = crate::devip::conv::conv_alloc(Proto::Udp).expect("listen: clone");
++    crate::devip::proto::ctl_write(Proto::Udp, id, b"announce 7").expect("listen: announce");
++    let path = crate::devip::qid(Proto::Udp.index(), id as u64, crate::devip::QCTL);
++    let qid = crate::dat::Qid { path, vers: 0, typ: crate::dat::QTFILE };
++    let mut ctl = crate::dat::Chan::new(crate::dat::DEV_IP, qid, crate::dat::ORDWR);
++    ctl.mark_open();
++    let mut g = crate::fdgrp::FdGroup::new();
++    g.alloc_lowest(ctl).expect("listen: ctl fd");
++    let fds: SharedFds = std::sync::Arc::new(Mutex::new(g));
++    let seen = std::sync::Arc::new(Mutex::new(None));
++    let (closer, record) = (fds.clone(), seen.clone());
++    set_on_block(move || {
++        close_all(&closer);
++        let inuse = udp_inuse(id);
++        let nid = crate::devip::conv::conv_alloc(Proto::Udp).expect("listen: second clone");
++        *record.lock().unwrap() = Some((inuse, nid));
++        push_rx(udp4_frame(PEER, GUEST, 5000, 7, b"call"));
++        stack::drive_stack();
++        NOTE_ON_NEXT_BLOCK.store(true, Ordering::Relaxed);
++    });
++    let r = crate::devip::open(&udp_listen_chan(id), crate::dat::OREAD);
++    NOTE_ON_NEXT_BLOCK.store(false, Ordering::Relaxed);
++    NOTE_PENDING.store(false, Ordering::Relaxed);
++    let (inuse, nid) = seen.lock().unwrap().take().expect("listen: the closer ran");
++    let _second = ConvGuard(Proto::Udp, nid);
++    assert_ne!(nid, id, "listen: a clone never gets the announcer a listen holds");
++    assert_eq!(inuse, 1, "listen: the listen holds the last reference");
++    let nc = r.expect("listen: the call arrives at the held announcer");
++    let popped = ((nc.qid.path >> 5) & 0xfff) as usize;
++    let _call = ConvGuard(Proto::Udp, popped);
++    assert_eq!(udp_conv_snapshot(popped).3, 7, "listen: the call is on the announced port");
++    assert_eq!(udp_inuse(id), 0, "listen: the listen's release is the last close");
++    assert_eq!(udp_conv_snapshot(id).0, ConvState::Idle, "listen: closeconv ran at the last close");
++}
++
+ /// A wedged reader on conv A
+ /// (registered, never woken) leaves sibling conv B's data path fully
+ /// operational — and the wedge's pid is never woken by B's activity.
+diff --git a/port/src/devssl_tests.rs b/port/src/devssl_tests.rs
+index adf2aba2..7cecdc2c 100644
+--- a/port/src/devssl_tests.rs
++++ b/port/src/devssl_tests.rs
+@@ -457,3 +457,31 @@ fn audit_t2a_rc4_ssl_max_edge_inputs_do_not_panic() {
+     assert_eq!(crate::rc4::ssl_max(8, 40_000), 0);
+     assert_eq!(crate::rc4::ssl_maxpad(8, 40_000), 0);
+ }
++
++/// A sibling's close of every fd under an in-flight data write leaves the
++/// conversation to the writer (Harvey sslclose at the last cclose): a new
++/// clone gets another slot, and the write still reaches its own wire.
++#[test]
++fn a_close_under_an_inflight_write_keeps_the_conversation() {
++    let _g = ready();
++    let (e0, mut e1) = pipe_pair();
++    devssl::test_fd_put(7, e0);
++    let (mut ctl, data, id) = new_conv();
++    arm(&mut ctl, 7, None, None, b"clear");
++    let mut g: crate::fdgrp::FdGroup = crate::fdgrp::FdGroup::new();
++    g.alloc_lowest(ctl).expect("the ctl fd");
++    let data_fd = g.alloc_lowest(data).expect("the data fd");
++    let mut op = g.op_ref(data_fd).expect("the op ref");
++    for c in g.drain_all() {
++        namec::close_chan(&c);
++    }
++    let (_ctl2, _data2, id2) = new_conv();
++    assert_ne!(id2, id, "a clone never gets the slot an in-flight op holds");
++    assert_eq!(devssl::write(&mut op, b"held"), Ok(4), "the in-flight write keeps its conversation");
++    let mut wire = [0u8; 16];
++    let n = devpipe::read(&mut e1, &mut wire, u64::MAX).expect("the wire read") as usize;
++    assert_eq!(&wire[n - 4..n], b"held", "the record reaches the conversation's own fd");
++    g.op_done(data_fd, op);
++    let (_ctl3, _data3, id3) = new_conv();
++    assert_eq!(id3, id, "the op's release is the last close: the slot is free again");
++}
+diff --git a/port/src/devvirtioport.rs b/port/src/devvirtioport.rs
+index c3b5d841..1deb0144 100644
+--- a/port/src/devvirtioport.rs
++++ b/port/src/devvirtioport.rs
+@@ -1091,6 +1091,9 @@ type LiveBackend = alloc::boxed::Box<dyn VirtioPortBackend>;
+ 
+ static LIVE_PORTS: Lock<Option<VirtioPortDevice<LiveBackend>>> =
+     Lock::new("devvirtioport", None);
++/// Port bumps from under the fd-group lock: LIVE_PORTS is held across the
++/// transport's queue work, so they are queued, not taken under it.
++static DEFERRED_REFS: crate::fdgrp::RefQueue = crate::fdgrp::RefQueue::new("vportrefs");
+ 
+ /// Publish the arch's bound console backend as the live `#P` device.  Boot
+ /// context, once; a second publication is a boot bug.
+@@ -1117,6 +1120,7 @@ fn live_device<R>(f: impl FnOnce(&mut VirtioPortDevice<LiveBackend>) -> Result<R
+     let Some(device) = guard.as_mut() else {
+         return Err("devvirtioport: no VirtIO console bound (#P)");
+     };
++    DEFERRED_REFS.apply(|path| device.ref_open(path));
+     f(device)
+ }
+ 
+@@ -1153,12 +1157,10 @@ pub fn close(c: &Chan) {
+     });
+ }
+ 
+-/// Retain one open reference on `Chan::dup`.
++/// Retain one open reference on `Chan::dup` or an fd op's hold (queued:
++/// both run under the fd-group spin lock).
+ pub fn ref_open(path: u64) {
+-    let _ = live_device(|device| {
+-        device.ref_open(path);
+-        Ok(())
+-    });
++    DEFERRED_REFS.push(path);
+ }
+ 
+ /// Stat a node.
+diff --git a/port/src/devvm.rs b/port/src/devvm.rs
+index fd9008a2..fb762b0c 100644
+--- a/port/src/devvm.rs
++++ b/port/src/devvm.rs
+@@ -2187,6 +2187,9 @@ fn parse_dec_u32(bytes: &[u8]) -> Option<u32> {
+ type LiveBackend = Box<dyn VmHypervisor>;
+ 
+ static LIVE_VM: Lock<Option<VmDevice<LiveBackend>>> = Lock::new("devvm", None);
++/// VM bumps from under the fd-group lock: LIVE_VM is held across a vcpu
++/// run, so they are queued, not taken under it.
++static DEFERRED_REFS: crate::fdgrp::RefQueue = crate::fdgrp::RefQueue::new("vmrefs");
+ 
+ /// Publish the arch's hypervisor backend as the live `#V` device.  Boot
+ /// context, once; a second publication is a boot bug.
+@@ -2213,6 +2216,7 @@ fn live_device<R>(f: impl FnOnce(&mut VmDevice<LiveBackend>) -> Result<R>) -> Re
+     let Some(device) = guard.as_mut() else {
+         return Err("devvm: no hypervisor bound (#V)");
+     };
++    DEFERRED_REFS.apply(|path| device.ref_open(path));
+     f(device)
+ }
+ 
+@@ -2254,12 +2258,10 @@ pub fn close(c: &Chan) {
+     });
+ }
+ 
+-/// Bump a VM context's open count for a dup'd chan.
++/// Bump a VM context's open count for a dup'd chan or an fd op's hold
++/// (queued: both run under the fd-group spin lock).
+ pub fn ref_open(path: u64) {
+-    let _ = live_device(|device| {
+-        device.ref_open(path);
+-        Ok(())
+-    });
++    DEFERRED_REFS.push(path);
+ }
+ 
+ /// The boot self-check the VM gate asserts: `#V/clone` allocates a VM.
+diff --git a/port/src/fdgrp.rs b/port/src/fdgrp.rs
+index 48386e15..ed185c68 100644
+--- a/port/src/fdgrp.rs
++++ b/port/src/fdgrp.rs
+@@ -53,6 +53,31 @@ use ds::slab::chunked::{ChunkReserve, ChunkedSlab};
+ use crate::dat::Chan;
+ use crate::mcslock::{Lock, LockNode};
+ 
++/// Device open bumps taken under the fd-group spin lock (`Chan::dup`, an
++/// fd op's hold) for a device whose own lock may be held across long or
++/// sleeping work.  The device applies them at its next acquire, before
++/// any close it runs.
++pub(crate) struct RefQueue(Lock<Vec<u64>>);
++
++impl RefQueue {
++    pub(crate) const fn new(name: &'static str) -> RefQueue {
++        RefQueue(Lock::new(name, Vec::new()))
++    }
++
++    pub(crate) fn push(&self, path: u64) {
++        self.0.lock(&LockNode::new()).push(path);
++    }
++
++    /// Drained in place: the queue keeps its capacity, so the pushes stop
++    /// allocating under the fd-group lock once it has grown.
++    pub(crate) fn apply(&self, mut f: impl FnMut(u64)) {
++        let node = LockNode::new();
++        for path in self.0.lock(&node).drain(..) {
++            f(path);
++        }
++    }
++}
++
+ /// The growth step and a fresh table's size (Harvey portdat.h DELTAFD).
+ pub const DELTAFD: usize = 20;
+ 
+@@ -139,9 +164,10 @@ impl<const LIMIT: usize> FdGroup<LIMIT> {
+ 
+     /// Leave the slot occupied while an operation runs outside the group
+     /// lock. The clone shares fid and ORCLOSE references without counting
+-    /// as a new device open, so siblings can still use the same fd; a
+-    /// devip conv file's op also holds a conv reference until `op_done`,
+-    /// so a sibling's close cannot reset the conv under it.
++    /// as a new device open, so siblings can still use the same fd.  The
++    /// op also holds a device open reference (`Chan::hold_op_open`) until
++    /// `op_done`, so a sibling's close cannot run the device close under
++    /// it.
+     pub fn op_ref(&self, fd: u64) -> Option<Chan> {
+         self.get(fd).map(|c| {
+             let mut op = c.op_clone();
+diff --git a/port/src/lib.rs b/port/src/lib.rs
+index e7a355b7..a2fc50ff 100644
+--- a/port/src/lib.rs
++++ b/port/src/lib.rs
+@@ -175,6 +175,8 @@ mod virtio_console_tests;
+ #[cfg(test)]
+ mod devether_tests;
+ #[cfg(test)]
++mod close_inflight_tests;
++#[cfg(test)]
+ mod rx_chain_tests;
+ #[cfg(test)]
+ mod devip_tests;
+diff --git a/port/src/namec_tests.rs b/port/src/namec_tests.rs
+index acc3264c..0b709fc9 100644
+--- a/port/src/namec_tests.rs
++++ b/port/src/namec_tests.rs
+@@ -655,6 +655,7 @@ fn orclose_env_key_goes_at_the_last_close() {
+ 
+ #[test]
+ fn draw_attaches_walks_opens_reads_and_closes_through_namec() {
++    let _draw = crate::devdraw::GLOBAL_DRAW_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+     let pg = Lock::new("pgrp-test", Pgrp::new());
+     let slash = slash();
+     let root = resolve(&pg, &slash, "#i").expect("#i attach");
+@@ -670,10 +671,16 @@ fn draw_attaches_walks_opens_reads_and_closes_through_namec() {
+ 
+ /// A 2D-only backend for the `#G` dispatch test: no Venus features, and
+ /// a display-info reply so the ctl read answers.
+-#[cfg(dev_gpu)]
+ struct MockGpu;
+ 
+-#[cfg(dev_gpu)]
++/// Publish `MockGpu` as the live `#G` once per test process.
++pub(crate) fn publish_mock_gpu() {
++    static ONCE: Once = Once::new();
++    ONCE.call_once(|| {
++        crate::devgpu::publish_live(alloc::boxed::Box::new(MockGpu)).expect("publish the mock");
++    });
++}
++
+ impl crate::devgpu::GpuBackend for MockGpu {
+     fn features(&self) -> u64 {
+         0
+@@ -700,7 +707,7 @@ impl crate::devgpu::GpuBackend for MockGpu {
+ #[cfg(dev_gpu)]
+ #[test]
+ fn gpu_attaches_walks_opens_reads_and_closes_through_namec() {
+-    crate::devgpu::publish_live(alloc::boxed::Box::new(MockGpu)).expect("publish the mock");
++    publish_mock_gpu();
+     let pg = Lock::new("pgrp-test", Pgrp::new());
+     let slash = slash();
+     let root = resolve(&pg, &slash, "#G").expect("#G attach");

@@ -53,6 +53,31 @@ use ds::slab::chunked::{ChunkReserve, ChunkedSlab};
 use crate::dat::Chan;
 use crate::mcslock::{Lock, LockNode};
 
+/// Device open bumps taken under the fd-group spin lock (`Chan::dup`, an
+/// fd op's hold) for a device whose own lock may be held across long or
+/// sleeping work.  The device applies them at its next acquire, before
+/// any close it runs.
+pub(crate) struct RefQueue(Lock<Vec<u64>>);
+
+impl RefQueue {
+    pub(crate) const fn new(name: &'static str) -> RefQueue {
+        RefQueue(Lock::new(name, Vec::new()))
+    }
+
+    pub(crate) fn push(&self, path: u64) {
+        self.0.lock(&LockNode::new()).push(path);
+    }
+
+    /// Drained in place: the queue keeps its capacity, so the pushes stop
+    /// allocating under the fd-group lock once it has grown.
+    pub(crate) fn apply(&self, mut f: impl FnMut(u64)) {
+        let node = LockNode::new();
+        for path in self.0.lock(&node).drain(..) {
+            f(path);
+        }
+    }
+}
+
 /// The growth step and a fresh table's size (Harvey portdat.h DELTAFD).
 pub const DELTAFD: usize = 20;
 
@@ -139,9 +164,10 @@ impl<const LIMIT: usize> FdGroup<LIMIT> {
 
     /// Leave the slot occupied while an operation runs outside the group
     /// lock. The clone shares fid and ORCLOSE references without counting
-    /// as a new device open, so siblings can still use the same fd; a
-    /// devip conv file's op also holds a conv reference until `op_done`,
-    /// so a sibling's close cannot reset the conv under it.
+    /// as a new device open, so siblings can still use the same fd.  The
+    /// op also holds a device open reference (`Chan::hold_op_open`) until
+    /// `op_done`, so a sibling's close cannot run the device close under
+    /// it.
     pub fn op_ref(&self, fd: u64) -> Option<Chan> {
         self.get(fd).map(|c| {
             let mut op = c.op_clone();

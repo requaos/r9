@@ -431,10 +431,29 @@ impl Chan {
 
     /// The device open reference an fd op holds while it runs (Harvey's
     /// fdtochan incref), so a sibling's close cannot run the device close
-    /// under it.  Covers devip conv files.
+    /// under it.  Covers the devip, devether and devssl conversation files,
+    /// pipe ends, devdraw clients, devgpu contexts, devvm VMs and
+    /// devvirtioport ports: every open count `Chan::dup` moves.  Runs under
+    /// the fd-group spin lock, so each arm is short and never sleeps (the
+    /// draw, gpu, vm and port bumps are queued).
     pub(crate) fn hold_op_open(&self) {
-        if self.copen && self.dev == DEV_IP {
-            crate::devip::ref_open(self.qid.path);
+        if !self.copen {
+            return;
+        }
+        match self.dev {
+            DEV_IP => crate::devip::ref_open(self.qid.path),
+            DEV_ETHER => crate::devether::ref_open(self.qid.path),
+            DEV_PIPE => {
+                if let Some(pipe) = &self.pipe {
+                    crate::devpipe::ref_open_end(pipe, self.qid.path);
+                }
+            }
+            DEV_SSL => crate::devssl::ref_open(self.qid.path),
+            DEV_DRAW => crate::devdraw::ref_open(self.qid.path),
+            DEV_GPU => crate::devgpu::ref_open(self.qid.path),
+            DEV_VM => crate::devvm::ref_open(self.qid.path),
+            DEV_VIRTIO_PORT => crate::devvirtioport::ref_open(self.qid.path),
+            _ => {}
         }
     }
 
@@ -442,8 +461,19 @@ impl Chan {
     /// device close (Harvey's cclose after the op).  Never under the
     /// fd-group lock.
     pub fn release_op_open(self) {
-        if self.copen && self.dev == DEV_IP {
-            crate::devip::close(&self);
+        if !self.copen {
+            return;
+        }
+        match self.dev {
+            DEV_IP => crate::devip::close(&self),
+            DEV_ETHER => crate::devether::close(&self),
+            DEV_PIPE => crate::devpipe::close(&self),
+            DEV_SSL => crate::devssl::close(&self),
+            DEV_DRAW => crate::devdraw::close(&self),
+            DEV_GPU => crate::devgpu::close(&self),
+            DEV_VM => crate::devvm::close(&self),
+            DEV_VIRTIO_PORT => crate::devvirtioport::close(&self),
+            _ => {}
         }
     }
 }

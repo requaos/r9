@@ -3679,7 +3679,11 @@ static DRAW: QLock<Option<DrawDevice>> = QLock::new("devdraw", None);
 static CONS_DEFERRED: Lock<Vec<u8>> = Lock::new("drawcons", Vec::new());
 /// `Chan::dup` refs taken under the fd-group spin lock, applied at the
 /// next DRAW acquire (before any close can be applied).
-static DEFERRED_REFS: Lock<Vec<u64>> = Lock::new("drawrefs", Vec::new());
+static DEFERRED_REFS: crate::fdgrp::RefQueue = crate::fdgrp::RefQueue::new("drawrefs");
+/// Serializes the host tests that use the global DRAW device: the
+/// sleeplock pin asserts DRAW is free and the console unclaimed.
+#[cfg(test)]
+pub(crate) static GLOBAL_DRAW_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const CONS_DEFERRED_MAX: usize = 64 * 1024;
 type ScanoutHook = fn(&Framebuffer2D, Option<Rect>) -> Result<()>;
 static SCANOUT_HOOK: Lock<Option<ScanoutHook>> = Lock::new("drawscanout", None);
@@ -3799,10 +3803,7 @@ pub fn install_host_blit(hook: Box<dyn HostBlit>) {
 }
 
 fn apply_deferred_refs(device: &mut DrawDevice) {
-    let refs = core::mem::take(&mut *DEFERRED_REFS.lock(&LockNode::new()));
-    for path in refs {
-        device.ref_open(path);
-    }
+    DEFERRED_REFS.apply(|path| device.ref_open(path));
 }
 
 fn device_of(slot: &mut Option<DrawDevice>) -> &mut DrawDevice {
@@ -3925,13 +3926,14 @@ pub fn close(c: &Chan) {
     });
 }
 
-/// Bump a client's open count for a dup'd chan.  `Chan::dup` runs under
-/// the fd-group spin lock, so the bump is queued, not taken under DRAW.
+/// Bump a client's open count for a dup'd chan or an fd op's hold.  Both
+/// run under the fd-group spin lock, so the bump is queued, not taken
+/// under DRAW.
 pub fn ref_open(path: u64) {
     if qid_node(path) == NODE_MOUSEX {
         return MOUSEX.lock(&LockNode::new()).dup();
     }
-    DEFERRED_REFS.lock(&LockNode::new()).push(path);
+    DEFERRED_REFS.push(path);
 }
 
 /// Stat a node.
@@ -5753,6 +5755,9 @@ mod sleeplock_tests {
     /// dup's ref lands before the next close.
     #[test]
     fn print_and_dup_under_a_held_draw_defer_to_the_release() {
+        let _draw = GLOBAL_DRAW_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        // Another pin's `new` open claims the console for good.
+        DRAW.with_spin(|slot| device_of(slot).console_claimed = false);
         set_scanout_hook(count_flush);
         DRAW.try_with(|_| {
             console_write(b"A\n");

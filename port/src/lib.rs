@@ -175,6 +175,8 @@ mod virtio_console_tests;
 #[cfg(test)]
 mod devether_tests;
 #[cfg(test)]
+mod close_inflight_tests;
+#[cfg(test)]
 mod rx_chain_tests;
 #[cfg(test)]
 mod devip_tests;

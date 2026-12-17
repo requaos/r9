@@ -1451,6 +1451,82 @@ fn udp_inflight_reader_still_reads_its_conv_after_a_sibling_close() {
     assert_eq!(udp_inuse(id), 0, "inflight: the reader's release is the last close");
 }
 
+/// The listen-file chan for an announced udp conv.
+fn udp_listen_chan(id: usize) -> crate::dat::Chan {
+    let q = crate::devip::qid(Proto::Udp.index(), id as u64, crate::devip::QLISTEN);
+    crate::dat::Chan::new(
+        crate::dat::DEV_IP,
+        crate::dat::Qid { path: q, vers: 0, typ: crate::dat::QTFILE },
+        crate::dat::OREAD,
+    )
+}
+
+/// A udp listen with no call queued parks until a datagram from a new
+/// quad spawns one (Harvey's listen sleep); it never reads the tcp
+/// table's slot of the same number.
+#[test]
+fn udp_listen_parks_until_a_call_arrives() {
+    let _serial = fresh_scripted_stack();
+    set_guest_addr();
+    let (id, _guard) = alloc_udp_conv();
+    crate::devip::proto::ctl_write(Proto::Udp, id, b"announce 7").expect("listen: announce");
+    let before = block_count();
+    set_on_block(|| {
+        push_rx(udp4_frame(PEER, GUEST, 5000, 7, b"call"));
+        stack::drive_stack();
+        NOTE_ON_NEXT_BLOCK.store(true, Ordering::Relaxed);
+    });
+    let r = crate::devip::open(&udp_listen_chan(id), crate::dat::OREAD);
+    NOTE_ON_NEXT_BLOCK.store(false, Ordering::Relaxed);
+    NOTE_PENDING.store(false, Ordering::Relaxed);
+    let nc = r.expect("listen: the parked listen takes the call");
+    let _call = ConvGuard(Proto::Udp, ((nc.qid.path >> 5) & 0xfff) as usize);
+    assert!(block_count() > before, "listen: the listen parked");
+}
+
+/// A sibling's close of the announcer's only fd under a blocked listen
+/// does not reset the announcer: the listen holds it (Harvey ipopen's
+/// inuse++), a new clone gets another slot, the call still arrives, and
+/// the listen's release is the last close.
+#[test]
+fn udp_listen_holds_the_announcer_across_a_sibling_close() {
+    let _serial = fresh_scripted_stack();
+    set_guest_addr();
+    let id = crate::devip::conv::conv_alloc(Proto::Udp).expect("listen: clone");
+    crate::devip::proto::ctl_write(Proto::Udp, id, b"announce 7").expect("listen: announce");
+    let path = crate::devip::qid(Proto::Udp.index(), id as u64, crate::devip::QCTL);
+    let qid = crate::dat::Qid { path, vers: 0, typ: crate::dat::QTFILE };
+    let mut ctl = crate::dat::Chan::new(crate::dat::DEV_IP, qid, crate::dat::ORDWR);
+    ctl.mark_open();
+    let mut g = crate::fdgrp::FdGroup::new();
+    g.alloc_lowest(ctl).expect("listen: ctl fd");
+    let fds: SharedFds = std::sync::Arc::new(Mutex::new(g));
+    let seen = std::sync::Arc::new(Mutex::new(None));
+    let (closer, record) = (fds.clone(), seen.clone());
+    set_on_block(move || {
+        close_all(&closer);
+        let inuse = udp_inuse(id);
+        let nid = crate::devip::conv::conv_alloc(Proto::Udp).expect("listen: second clone");
+        *record.lock().unwrap() = Some((inuse, nid));
+        push_rx(udp4_frame(PEER, GUEST, 5000, 7, b"call"));
+        stack::drive_stack();
+        NOTE_ON_NEXT_BLOCK.store(true, Ordering::Relaxed);
+    });
+    let r = crate::devip::open(&udp_listen_chan(id), crate::dat::OREAD);
+    NOTE_ON_NEXT_BLOCK.store(false, Ordering::Relaxed);
+    NOTE_PENDING.store(false, Ordering::Relaxed);
+    let (inuse, nid) = seen.lock().unwrap().take().expect("listen: the closer ran");
+    let _second = ConvGuard(Proto::Udp, nid);
+    assert_ne!(nid, id, "listen: a clone never gets the announcer a listen holds");
+    assert_eq!(inuse, 1, "listen: the listen holds the last reference");
+    let nc = r.expect("listen: the call arrives at the held announcer");
+    let popped = ((nc.qid.path >> 5) & 0xfff) as usize;
+    let _call = ConvGuard(Proto::Udp, popped);
+    assert_eq!(udp_conv_snapshot(popped).3, 7, "listen: the call is on the announced port");
+    assert_eq!(udp_inuse(id), 0, "listen: the listen's release is the last close");
+    assert_eq!(udp_conv_snapshot(id).0, ConvState::Idle, "listen: closeconv ran at the last close");
+}
+
 /// A wedged reader on conv A
 /// (registered, never woken) leaves sibling conv B's data path fully
 /// operational — and the wedge's pid is never woken by B's activity.

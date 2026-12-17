@@ -655,6 +655,7 @@ fn orclose_env_key_goes_at_the_last_close() {
 
 #[test]
 fn draw_attaches_walks_opens_reads_and_closes_through_namec() {
+    let _draw = crate::devdraw::GLOBAL_DRAW_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let pg = Lock::new("pgrp-test", Pgrp::new());
     let slash = slash();
     let root = resolve(&pg, &slash, "#i").expect("#i attach");
@@ -670,10 +671,16 @@ fn draw_attaches_walks_opens_reads_and_closes_through_namec() {
 
 /// A 2D-only backend for the `#G` dispatch test: no Venus features, and
 /// a display-info reply so the ctl read answers.
-#[cfg(dev_gpu)]
 struct MockGpu;
 
-#[cfg(dev_gpu)]
+/// Publish `MockGpu` as the live `#G` once per test process.
+pub(crate) fn publish_mock_gpu() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        crate::devgpu::publish_live(alloc::boxed::Box::new(MockGpu)).expect("publish the mock");
+    });
+}
+
 impl crate::devgpu::GpuBackend for MockGpu {
     fn features(&self) -> u64 {
         0
@@ -700,7 +707,7 @@ impl crate::devgpu::GpuBackend for MockGpu {
 #[cfg(dev_gpu)]
 #[test]
 fn gpu_attaches_walks_opens_reads_and_closes_through_namec() {
-    crate::devgpu::publish_live(alloc::boxed::Box::new(MockGpu)).expect("publish the mock");
+    publish_mock_gpu();
     let pg = Lock::new("pgrp-test", Pgrp::new());
     let slash = slash();
     let root = resolve(&pg, &slash, "#G").expect("#G attach");
