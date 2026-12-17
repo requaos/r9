@@ -14,6 +14,7 @@ extern crate alloc;
 
 pub mod cert;
 pub mod crl;
+pub mod identity;
 pub mod kdf;
 pub mod key;
 pub mod lane;
