@@ -13,7 +13,17 @@ The domain authority can submit up to `MAX_REVOCATIONS_PER_UPDATE` (4,096) autho
 
 The operation serializes with full-list refresh, checks the in-memory and on-disk predecessor, preserves all UID and issuer sets, and adds each serial under its own issuer. New entries advance the sequence once without raising the epoch floor. An already-applied batch returns the existing signed bytes and original timestamp. A stale predecessor, different domain, exhausted sequence, signing failure or exceeded budget cannot publish a replacement. Rotation requires the normal complete-list publication under the active signer first.
 
-Persist the returned floor independently before distributing the bytes and source timestamp. If publication or acknowledgement is interrupted, recover and reconcile the authoritative checkpoint, then resubmit outstanding requests. The gateway retains each entry until `Owner::reconcile` sees its exact reference on the current signed list. The integration test exercises this handoff with real disk stores; authenticated cross-machine delivery and independent witness provisioning remain deployment work.
+Persist the returned floor independently before distributing the bytes and source timestamp. If publication or acknowledgement is interrupted, recover and reconcile the authoritative checkpoint, then resubmit outstanding requests. The gateway retains each entry until `Owner::reconcile` sees its exact reference on the current signed list.
+
+### Authenticated outbox handoff
+
+[ExpiryRoute](../../sys/src/libstd_r9/examples/enrollsrv/src/issue_v2/durable/delivery.rs) is a host-only `issue-v2` adapter. Configure both endpoints with the exact gateway node credential and a dedicated per-route key. Keep it separate from the confirmation key. The authority alone receives the signing seed. `Owner::expiry_batch` returns one bounded frame or `None`. It never acknowledges delivery.
+
+`R9EXPR02 | gateway_credential_digest[32] | crl_digest[32] | source_unix:u64 | count:u32 | (issuer_id[16], serial:u64)[count] | mac[32]` uses little-endian integers and keyed BLAKE3 over all preceding bytes. The digests cover the complete credential and signed CRL respectively. Entries are strictly ordered and unique; count is 1–4,096, maximum frame 98,420 bytes. Use a confidential channel and enforce the bound before allocation. The MAC authenticates but does not encrypt the references.
+
+`ExpiryRoute::publish` checks the configured gateway, exact witnessed predecessor and fresh gateway chain, then requires an authority-side authorization decision for **every** `(gateway reference, requested reference)` before publication. The callback must check local issuance and expiry policy. A concurrent publication invalidates the predecessor. After an uncertain response, obtain the current witnessed list before retrying: an old frame cannot advance a newer list. `Owner::acknowledge` accepts only the signed bytes matching the independently pinned `Snapshot`, publishes them locally and reconciles the outbox. If entries remain, build the next batch against that publication.
+
+The host integration test sends the request over a Unix socket between separate gateway and authority stores. It covers wrong route keys, modified and truncated frames, refused references, predecessor changes, missed acknowledgement, retry and rollback. Live distribution, key provisioning and independent witness storage remain deployment work.
 
 ## Owner and consumer protocol
 

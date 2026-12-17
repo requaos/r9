@@ -34,6 +34,9 @@ pub enum Error {
     Storage(std::io::Error),
     InvalidStore,
     Fenced,
+    Delivery,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Publication(r9_identity_store::Error),
 }
 
 impl From<CredentialError> for Error {

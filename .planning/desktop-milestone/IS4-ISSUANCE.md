@@ -93,7 +93,7 @@ The host-only `R9CLAIM2` snapshot holds ordered `(state:u8, deadline:u64, creden
 
 The host adapters are explicit library entry points. Deployment still needs
 independently protected witness and ticket storage, target lock/sync evidence,
-key custody, authenticated delivery to the [expiry publisher](IS4-PUBLICATION.md#enrollment-expiry-publication) and external witness coordination.
+key custody, daemon wiring for the [authenticated outbox](IS4-PUBLICATION.md#authenticated-outbox-handoff) and external witness coordination.
 Agree on approval policy/lifetime, machine-only enrollment, root rotation with
 live old chains, gateway notification-key distribution and epoch rollover.
 Coordinate Roads, gateway and client selection, protected private provisioning,

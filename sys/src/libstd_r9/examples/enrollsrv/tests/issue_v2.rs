@@ -465,7 +465,7 @@ fn delegate_ceiling_and_renewal_across_rotation_and_restart() {
 mod durable {
     use super::*;
     use domctl::issue_v2::LedgerWitness;
-    use enrollsrv::issue_v2::durable::{Owner, TicketBook};
+    use enrollsrv::issue_v2::durable::{ExpiryRoute, MAX_BATCH_BYTES, Owner, TicketBook};
     use r9_identity_store::{PolicyLimits, Publication, Store};
 
     #[test]
@@ -633,13 +633,73 @@ mod durable {
             issue(&mut owner, 61, &revoked),
             Err(Error::Issuance(IssueError::BadClaim))
         ));
-        let outbox = owner.expired(now()).unwrap();
+        let authority = Store::create(
+            path.join("authority"),
+            pin(),
+            PolicyLimits {
+                image_bytes: 4096,
+                referenced_bytes: 4096,
+                sets: crypto::identity::GROUP_LIMITS,
+            },
+            Publication { crl: &list(2, Some(a)), published_unix: published },
+            now(),
+        )
+        .unwrap();
+        let route =
+            |k| ExpiryRoute::new(ParsedCredential::from_bytes(&gateway).unwrap(), [k; 32]).unwrap();
+        let expected_gateway =
+            ParsedCredential::from_bytes(&gateway).unwrap().leaf().fields.reference;
+        let sender = route(45);
+        let recipient = route(45);
+        let frame = owner.expiry_batch(&revoked, &sender).unwrap().unwrap();
+        assert_eq!(frame, owner.expiry_batch(&revoked, &sender).unwrap().unwrap());
+        let (tx, rx) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        tx.send(&frame).unwrap();
+        let mut input = vec![0; MAX_BATCH_BYTES + 1];
+        let size = rx.recv(&mut input).unwrap();
+        let message = &input[..size];
+        let allowed = |g, r| g == expected_gateway && r == b;
+        assert!(
+            route(46).publish(&authority, predecessor, message, &ROOT, now(), allowed).is_err()
+        );
+        assert!(
+            recipient
+                .publish(&authority, predecessor, message, &ROOT, now(), |_, _| false)
+                .is_err()
+        );
+        for index in [0, 8, 40, 72, 80, 84, 100, size - 1] {
+            let mut damaged = frame.clone();
+            damaged[index] ^= 1;
+            assert!(
+                recipient
+                    .publish(&authority, predecessor, &damaged, &ROOT, now(), allowed)
+                    .is_err()
+            );
+        }
+        assert!(
+            recipient
+                .publish(&authority, predecessor, &message[..size - 1], &ROOT, now(), allowed)
+                .is_err()
+        );
+        assert_eq!(authority.checkpoint().unwrap().crl, predecessor);
         let (floor, bytes) =
-            publication.revoke_certificates(predecessor, &outbox, &ROOT, now()).unwrap();
+            recipient.publish(&authority, predecessor, message, &ROOT, now(), allowed).unwrap();
         assert_eq!(floor.fields.seq, 3);
+        assert!(
+            recipient.publish(&authority, predecessor, message, &ROOT, now(), allowed).is_err()
+        );
+        assert!(recipient.publish(&authority, floor, message, &ROOT, now(), allowed).is_err());
         assert_eq!(owner.expired(now()).unwrap(), [b]);
         let current = pinned_list(pin(), &bytes, floor.published_unix);
-        owner.reconcile(&current).unwrap();
+        assert!(owner.reconcile(&current).is_err());
+        assert!(matches!(owner.acknowledge(&revoked, &bytes), Err(Error::Snapshot)));
+        assert_eq!(owner.expired(now()).unwrap(), [b]);
+        assert_eq!(publication.checkpoint().unwrap().crl, predecessor);
+        owner.acknowledge(&current, &bytes).unwrap();
+        owner.acknowledge(&current, &bytes).unwrap();
+        assert_eq!(publication.checkpoint().unwrap().crl, floor);
+        assert!(owner.acknowledge(&revoked, &list(2, Some(a))).is_err());
+        assert!(owner.expiry_batch(&current, &sender).unwrap().is_none());
         drop(owner);
         let mut owner = reopen().unwrap();
         assert!(owner.expired(now() + 601).unwrap().is_empty());

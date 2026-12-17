@@ -9,6 +9,9 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
+mod delivery;
+pub use delivery::{ExpiryRoute, MAX_BATCH_BYTES};
+
 const MAX_STATE: usize = 64 << 20;
 const MAGIC: &[u8; 8] = b"R9CLAIM2";
 
