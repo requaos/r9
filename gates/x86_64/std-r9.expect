@@ -893,10 +893,32 @@ stage time-prompt {% }
 # list; rc runs the second call when the first has returned.)
 slow {fn f {if(~ $#* 0) echo spawn; if not {f $*(2-); f $*(2-)}}}
 stage spawn-fn-def {% }
-set timeout 600                    ;# the sweep: 2,176 forks, TCG-sized
 slow {f a a a a a a a a a a a;f a a a a a a a}
-stage spawn-loop {% }
-set timeout 120
+# On hosted TCG each leaf can take 1.5 s. Only a complete leaf resets the idle timer.
+set leaves 0
+set deadline [expr {[clock seconds] + 4500}]
+expect {
+    -re {(?:^|\n)spawn\r*\n} {
+        incr leaves
+        if {$leaves > 2176 || [clock seconds] >= $deadline} {
+            puts stderr "std-r9-x64: FAILED spawn-loop: $leaves leaves, sweep limit exceeded"
+            cleanup
+            exit 1
+        }
+        if {$leaves % 128 == 0} { puts stderr "std-r9-x64: spawn-loop $leaves/2176" }
+        exp_continue
+    }
+    -re {% } {
+        if {$leaves != 2176} {
+            puts stderr "std-r9-x64: FAILED spawn-loop: $leaves leaves, want 2176"
+            cleanup
+            exit 1
+        }
+        puts stderr "std-r9-x64: stage ok — spawn-loop"
+    }
+    timeout { puts stderr "std-r9-x64: TIMEOUT at stage: spawn-loop ($leaves/2176)"; cleanup; exit 1 }
+    eof { puts stderr "std-r9-x64: qemu exited (EOF) at stage: spawn-loop"; cleanup; exit 1 }
+}
 
 # --- 4h. std::process, std::env and pipes (plan 09-11, STD-05) ----------
 # A child is a fork and an exec: the backend's waiter thread forks it, it
