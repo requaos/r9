@@ -77,4 +77,12 @@ Exact-byte cross-opens and identical sealed frames passed 68/68. Review `cargo t
 
 - At `b26ce009`, `boot-r9-mesh-two-vm-stream-a64` and its `-crl-a64` variant passed on HVF. The positive client staged 45 pages, faulted at `0x10000` and ran the remote executable; the revoked client did not mount. Logs: `target/gates/wc-mesh-b26ce009/{mount,crl}/`.
 - The first rekey run stopped before boot: Tcl `eval spawn` separated `debug=proc` from the rest of `-append`. `cc0dc032` preserves argv boundaries in both drivers. `boot-r9-mesh-two-vm-stream-rekey-a64` then passed with `mesh_rekey_after=8`. Both node logs report generation 1; B staged 45 pages, switched generation, faulted and ran the remote executable, then completed `ringtest`. Logs: `target/gates/wc-mesh-cc0dc032/rekey/`.
-- Those live runs cover WC-1/2. The owner approved WC-3/4 on `proposal/wc34-combined` at `33071550`. The cumulative 13-file diff (SHA-256 `c6423953064f03c461ce1a1d49ffe72ed203dfec2deb68d4ed29227a5a162de4`) supersedes separate application of the two prototypes. Host tests passed 1,510 (7 ignored), migd 10, strict cross-peer 68/68. One-page reads can receive directly; multi-page batches use authenticated contiguous staging. Repeat live gates after integration.
+- Those live runs cover WC-1/2. The owner approved WC-3/4 on `proposal/wc34-combined` at `33071550`. The cumulative 13-file diff (SHA-256 `c6423953064f03c461ce1a1d49ffe72ed203dfec2deb68d4ed29227a5a162de4`) supersedes separate application of the two prototypes. Host tests passed 1,510 (7 ignored), migd 10, strict cross-peer 68/68. One-page reads can receive directly; multi-page batches use authenticated contiguous staging.
+
+## WC-3/4 live verification — `84b24dc4`
+
+The integrated kernel `cf2cdf82` plus the stream-credit RFC update ran nine serial ARM64 gates, 11:39:30–12:27:42 EST on 2026-12-17. All nine passed. Local evidence: `target/gates/wc34-84b24dc4/summary.txt`, driver logs and per-gate captures.
+
+- Smoke, tier1 HVF and TCG, network, CPU and SMP stress passed. SMP confirmed the AEAD loopback path.
+- Two-node stream mount: 45 executable pages staged, page fault at `0x10000`, remote program ran. The rekey case repeated this sequence with threshold 8 and generation 1 on both nodes before the fault. The revoked-client case produced `NEG-OK`.
+- These gates exercise live correctness. The copy and RPC counts in [the combined review](WC34-COMBINED.md) are host measurements; live latency and byte counts remain open. The first hosted TCG stream mount on this revision failed before A announced; local HVF success does not establish its cause.
