@@ -35,6 +35,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use ds::clientset::ClientSet;
+use ds::roaring::RoaringBitmap;
 use ds::slab::chunked::ChunkedSlab;
 use ds::tpht::feistel::mix32;
 
@@ -92,6 +93,8 @@ pub struct Pgrp {
     points: ChunkedSlab<MountPoint, POINT_CHUNK>,
     /// MNTHASH buckets of `points` indices; empty until the first bind.
     heads: Vec<ClientSet>,
+    /// The `points` whose chain has two or more members (a union).
+    unions: RoaringBitmap,
     next_mountid: u64,
     /// The donor's `pg->noattach` (RFNOMNT): no mount, and `#` names only
     /// for `| d e c p`.  Inherited by every group made from this one.
@@ -208,7 +211,13 @@ fn chans_of(mp: MountPoint) -> Vec<Chan> {
 
 impl Pgrp {
     pub fn new() -> Pgrp {
-        Pgrp { points: ChunkedSlab::new(), heads: Vec::new(), next_mountid: 1, noattach: false }
+        Pgrp {
+            points: ChunkedSlab::new(),
+            heads: Vec::new(),
+            unions: RoaringBitmap::new(),
+            next_mountid: 1,
+            noattach: false,
+        }
     }
 
     /// The slab index of the point `c` stands on (findmount over MOUNTH).
@@ -224,7 +233,7 @@ impl Pgrp {
         self.points.get(self.find(c)?)
     }
 
-    fn insert_point(&mut self, mp: MountPoint) {
+    fn insert_point(&mut self, mp: MountPoint) -> usize {
         let i = self.points.lowest_free();
         self.points.grow_to_cover(i);
         let bucket = mhash(&mp.from);
@@ -234,13 +243,34 @@ impl Pgrp {
             self.heads.resize_with(MNTHASH, ClientSet::new);
         }
         self.heads[bucket].insert(i as u32);
+        i
     }
 
     fn remove_point(&mut self, i: usize) -> Option<MountPoint> {
         let mp = self.points.take(i)?;
         let unlinked = self.heads.get_mut(mhash(&mp.from)).is_some_and(|b| b.remove(i as u32));
         debug_assert!(unlinked, "mount table: a point is in its head bucket");
+        self.unions.remove(i as u32);
         Some(mp)
+    }
+
+    /// Keep `unions` = the points whose chain has two or more members.
+    fn track_union(&mut self, i: usize) {
+        match self.points.get(i) {
+            Some(mp) if mp.chain.len() >= 2 => self.unions.insert(i as u32),
+            _ => self.unions.remove(i as u32),
+        };
+    }
+
+    /// Every union's route cache, rebuilt (after each bind).  A point with
+    /// one member never has a cache, so only `unions` is walked.
+    fn rebuild_unions(&mut self) {
+        let (unions, points) = (&self.unions, &mut self.points);
+        for i in unions.iter() {
+            if let Some(point) = points.get_mut(i as usize) {
+                point.union = union_for(&point.chain);
+            }
+        }
     }
 
     /// The points' slab indices in creation order (the table order).
@@ -351,6 +381,7 @@ impl Pgrp {
             }
         }
         self.heads.clear();
+        self.unions = RoaringBitmap::new();
         out
     }
 
@@ -405,61 +436,40 @@ impl Pgrp {
             label: None,
         };
         let mut evicted = Vec::new();
-        match order {
-            MREPL => {
-                // cmount: mountfree the whole chain; the underlying
-                // directory is NOT carried (a replaced point shadows
-                // everything, including the dir it was bound over).
-                let replaced = MountPoint {
-                    from: target.dup(),
-                    chain: alloc::vec![entry],
-                    union: None,
-                    created: id,
-                };
-                if let Some(slot) = self.find(target).and_then(|i| self.points.get_mut(i)) {
-                    let old = core::mem::replace(slot, replaced);
-                    slot.created = old.created;
-                    evicted.push(old.from);
-                    evicted.extend(old.chain.into_iter().map(|e| e.to));
-                } else {
-                    self.insert_point(replaced);
-                }
-            }
-            MBEFORE => {
-                if let Some(mp) = self.find(target).and_then(|i| self.points.get_mut(i)) {
+        let touched = match self.find(target).and_then(|i| Some((i, self.points.get_mut(i)?))) {
+            Some((i, mp)) => {
+                match order {
+                    MREPL => {
+                        // cmount: mountfree the whole chain; the underlying
+                        // directory is NOT carried (a replaced point shadows
+                        // everything, including the dir it was bound over).
+                        let created = mp.created;
+                        let replaced =
+                            MountPoint { from: target.dup(), chain: alloc::vec![entry], union: None, created };
+                        let old = core::mem::replace(mp, replaced);
+                        evicted.push(old.from);
+                        evicted.extend(old.chain.into_iter().map(|e| e.to));
+                    }
                     // Head insertion (latest MBEFORE resolves first).
-                    mp.chain.insert(0, entry);
-                } else {
-                    // First bind here: the underlying directory joins the
-                    // union after the mounted chan (cmount's newmount(mhead,
-                    // old, 0, 0)).
-                    let underlying = MountEntry { to: target.dup(), mflag: 0, mountid: 0, label: None };
-                    self.insert_point(MountPoint {
-                        from: target.dup(),
-                        chain: alloc::vec![entry, underlying],
-                        union: None,
-                        created: id,
-                    });
+                    MBEFORE => mp.chain.insert(0, entry),
+                    _ => mp.chain.push(entry),
                 }
+                i
             }
-            MAFTER => {
-                if let Some(mp) = self.find(target).and_then(|i| self.points.get_mut(i)) {
-                    mp.chain.push(entry);
-                } else {
-                    let underlying = MountEntry { to: target.dup(), mflag: 0, mountid: 0, label: None };
-                    self.insert_point(MountPoint {
-                        from: target.dup(),
-                        chain: alloc::vec![underlying, entry],
-                        union: None,
-                        created: id,
-                    });
-                }
+            None => {
+                // A first non-MREPL bind: the underlying directory joins the
+                // union (cmount's newmount(mhead, old, 0, 0)).
+                let underlying = || MountEntry { to: target.dup(), mflag: 0, mountid: 0, label: None };
+                let chain = match order {
+                    MREPL => alloc::vec![entry],
+                    MBEFORE => alloc::vec![entry, underlying()],
+                    _ => alloc::vec![underlying(), entry],
+                };
+                self.insert_point(MountPoint { from: target.dup(), chain, union: None, created: id })
             }
-            _ => unreachable!("order bits validated above"),
-        }
-        for (_, point) in self.points.iter_mut() {
-            point.union = union_for(&point.chain);
-        }
+        };
+        self.track_union(touched);
+        self.rebuild_unions();
         Ok((id, evicted))
     }
 
@@ -499,6 +509,7 @@ impl Pgrp {
                 let entry = mp.chain.remove(j);
                 if !mp.chain.is_empty() {
                     mp.union = union_for(&mp.chain);
+                    self.track_union(i);
                     return Ok(alloc::vec![entry.to]);
                 }
                 let mut removed = self.remove_point(i).map(chans_of).unwrap_or_default();
@@ -540,6 +551,7 @@ impl Pgrp {
         Pgrp {
             points,
             heads: self.heads.clone(),
+            unions: self.unions.clone(),
             next_mountid: self.next_mountid,
             noattach: self.noattach,
         }
