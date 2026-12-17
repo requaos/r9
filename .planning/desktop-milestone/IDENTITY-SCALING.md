@@ -24,6 +24,8 @@ Do not widen unrelated PIDs, file descriptors, role numbers or transport-local h
 
 ### Shared `ds/` implementation contract
 
+The [IdSet64 / R9IDSET1 specification](../../ds/IDSET64.md) defines the shared API, exact bytes, bounded decoder, group commitment and conformance cases. [Eleven host vectors](../../ds/vectors/idset64.rs) are independent of the future IS-DS codec. Test their signed-input commitments with `cargo test -p crypto --test idset64_vectors`.
+
 - Add a general-purpose `no_std + alloc` 64-bit integer set to `ds/`. A sorted sparse directory indexes the high 32 bits; each populated bucket holds the low 32 bits. Reuse or factor the small-set implementation in [`ClientSet`](../../ds/src/clientset.rs): empty, singleton, up to four sorted inline IDs, then [`RoaringBitmap`](../../ds/src/roaring.rs). No lease-specific operations in the identity API. Keep existing `ClientSet` behaviour and layout guarantees for its current users.
 - Build large sorted inputs by container rather than repeatedly applying `insert_compact`. Reuse Roaring's union, intersection and difference and [`setops`](../../ds/src/setops.rs) dispatch. Provide ordered iteration, membership, cardinality and a bounded canonical decoder. Require no allocation for `contains`. Recheck scalar/SIMD equivalence and retain the kernel SIMD guard. The external `roaring` crate remains a host-only test oracle.
 - In-memory optimization must not determine signed bytes. Identical sets built in different orders, promoted then shrunk, or run-optimized must encode identically. Encode low-32 values by high-16 container key and low-16 values. Reject duplicate or unordered keys, empty buckets, invalid runs, noncanonical choices, inconsistent lengths and trailing bytes. Check counts and resource bounds before expanding data.
@@ -63,7 +65,7 @@ IS-DS and IS-1 can proceed in parallel. IS-2 and IS-3 can then share those found
 
 ## IS-0 remaining specifications
 
-- Specify the set header, bucket and container byte layouts, tie-break order and size limits for each envelope. Define the exact digest input and limits on both encoded bytes and decoded work. Pin golden vectors before independent consumers implement the format.
+- Validate the proposed [set budgets](../../ds/IDSET64.md#4-bounded-decoding) against the actual credential, handshake, CRL and snapshot envelopes. Account for framing, aggregate chain and issuer limits, peak memory and decode cost before fixing deployment ceilings. The shared set layout, tie-break order, group digest input and golden bytes are specified.
 - Pin issuer registration and authenticated key rotation, restart and exhaustion rules, and the distinct representations for node, anonymous and named principals. Document how user-facing decimal IDs round-trip beyond `2^53` without floating-point conversion.
 - Assign unambiguous format identifiers and offsets for the new signed artifacts, peer exchanges and v3 snapshot. Inventory obsolete encodings to remove. Keep unrelated v1/v2 snapshot diagnostics separate from identified migration.
 

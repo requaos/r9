@@ -41,8 +41,8 @@ Baseline: `BASELINE.md` (603c25e1). Pre-existing failures: guitools `tests/wire.
 | A8 docs | merged | e4853447 |
 | E3 live harness + mousetrace | merged | 20a41aae, d20f89ea |
 | E4 reviews (config stack; rio/input) | done; all findings fixed | |
-| ID-SCALE — mesh identity scaling | IS-0 underway; nine owner decisions settled. Next: byte layouts, bounds and reference vectors. Required before K-L2 finalization. | [Work package and exit criteria](IDENTITY-SCALING.md) |
-| IS-DS — shared adaptive 64-bit sets | After IS-0, parallel with IS-1. Required for both IS-2 revocation and IS-3 membership. | [Shared ds/ contract](IDENTITY-SCALING.md#shared-ds-implementation-contract) |
+| ID-SCALE — mesh identity scaling | IS-0 underway; shared set bytes and membership commitment specified. Next: envelope limits, issuer registration and enclosing formats. Required before K-L2 finalization. | [Work package and exit criteria](IDENTITY-SCALING.md) |
+| IS-DS — shared adaptive 64-bit sets | R9IDSET1 draft 1, 11 byte/digest vectors checked. Production implementation after IS-0, parallel with IS-1. Required for IS-2 and IS-3. | [Wire specification](../../ds/IDSET64.md), [vectors](../../ds/vectors/idset64.rs) |
 | K-L2 — per-login principal and session lifecycle | Prototype only; final ABI, snapshot v3 layout and integration blocked on ID-SCALE through IS-5 | `proposal/kl2-principal` at `76137fc2`, [login design §10](LOGIN-MESH-DESIGN.md#10-kernel-needs-portsrc-owner-approval-required) |
 
 ## Discovery facts to honour
