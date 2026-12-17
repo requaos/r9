@@ -509,7 +509,7 @@ impl ProcMigHooks for Hooks {
             let node = LockNode::new();
             let guard = pgrp.lock(&node);
             for (slot, (spec, mount_point)) in guard.mount_snapshot().into_iter().enumerate() {
-                let Ok(mount_slot) = u16::try_from(slot) else { break };
+                let Ok(mount_slot) = u32::try_from(slot) else { break };
                 ns_mounts.push(NsMountEntry { mount_slot, flags: 0, spec, mount_point });
             }
         }

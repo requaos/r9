@@ -368,23 +368,26 @@ fn mig_wire_rejects_nonzero_reserved_padding_on_every_struct() {
     }
 
     let snap = encoded(&proc_snap(), 64, ProcSnapHeader::encode);
-    for off in 26..28 {
+    for off in (22..28).chain(44..64) {
         expect_nonzero_reserved_at(&snap, off, ProcSnapHeader::decode);
     }
-    for off in 36..64 {
-        expect_nonzero_reserved_at(&snap, off, ProcSnapHeader::decode);
+    let mut v1 = vec![0u8; 64];
+    proc_snap().encode_as(&mut v1, PSNAP_WIRE_V1).unwrap();
+    for off in (26..28).chain(36..64) {
+        expect_nonzero_reserved_at(&v1, off, ProcSnapHeader::decode);
     }
 
+    // 62..64 is the mount slot's high half (wire v2), not reserved.
     let stateful = encoded(&fd_stateful(), 64, SnapFdRecord::encode);
-    for off in 34..64 {
+    for off in 34..62 {
         expect_nonzero_reserved_at(&stateful, off, SnapFdRecord::decode);
     }
     let stateless = encoded(&fd_stateless(), 64, SnapFdRecord::encode);
-    for off in 52..64 {
+    for off in 52..62 {
         expect_nonzero_reserved_at(&stateless, off, SnapFdRecord::decode);
     }
     let local = encoded(&fd_local(), 64, SnapFdRecord::encode);
-    for off in 18..64 {
+    for off in 18..62 {
         expect_nonzero_reserved_at(&local, off, SnapFdRecord::decode);
     }
 
@@ -823,6 +826,66 @@ fn mig_wire_proc_snap_enforces_counts_and_alignments() {
     let mut hdr = proc_snap();
     hdr.proc_sec_flags |= 1 << 4;
     assert_eq!(hdr.validate(), Err(MigWireError::UnknownFlags(hdr.proc_sec_flags)));
+}
+
+/// Snapshot wire v2 (u32 fd/mount counts and mount slots): v2 is written,
+/// v1 is still read, both layouts are pinned, and a v1 header refuses
+/// counts it cannot carry.
+#[test]
+fn mig_wire_proc_snap_v2_writes_u32_counts_and_still_reads_v1() {
+    assert_eq!((PSNAP_WIRE_V1, PSNAP_WIRE_VERSION), (1, 2));
+    let hdr = proc_snap();
+    let v2 = encoded(&hdr, 64, ProcSnapHeader::encode);
+    assert_eq!(&v2[8..10], &2u16.to_le_bytes());
+    assert_eq!(&v2[36..40], &hdr.fd_count.to_le_bytes());
+    assert_eq!(&v2[40..44], &hdr.ns_mount_count.to_le_bytes());
+    assert!(v2[22..28].iter().all(|&b| b == 0));
+    assert_eq!(ProcSnapHeader::decode_versioned(&v2), Ok((hdr, 2)));
+
+    let mut v1 = vec![0u8; 64];
+    hdr.encode_as(&mut v1, PSNAP_WIRE_V1).unwrap();
+    assert_eq!(&v1[8..10], &1u16.to_le_bytes());
+    assert_eq!(&v1[22..24], &(hdr.fd_count as u16).to_le_bytes());
+    assert_eq!(&v1[24..26], &(hdr.ns_mount_count as u16).to_le_bytes());
+    assert!(v1[36..64].iter().all(|&b| b == 0));
+    assert_eq!(ProcSnapHeader::decode_versioned(&v1), Ok((hdr, 1)));
+    assert_eq!((&v1[..8], &v1[10..22]), (&v2[..8], &v2[10..22]), "the rest of the prefix is unchanged");
+
+    let mut v3 = v2.clone();
+    v3[8] = 3;
+    assert_eq!(ProcSnapHeader::decode(&v3), Err(MigWireError::UnsupportedVersion(3)));
+    assert_eq!(hdr.encode_as(&mut [0u8; 64], 3), Err(MigWireError::UnsupportedVersion(3)));
+
+    for version in [PSNAP_WIRE_V1, PSNAP_WIRE_VERSION] {
+        let mut over = hdr;
+        over.ns_mount_count = MAX_SNAP_NS_MOUNTS as u32 + 1;
+        assert!(matches!(over.encode_as(&mut [0u8; 64], version), Err(MigWireError::CountExceedsCeiling { .. })));
+        let mut forged = vec![0u8; 64];
+        hdr.encode_as(&mut forged, version).unwrap();
+        match version {
+            PSNAP_WIRE_V1 => forged[24..26].copy_from_slice(&(MAX_SNAP_NS_MOUNTS + 1).to_le_bytes()),
+            _ => forged[40..44].copy_from_slice(&(70_000u32).to_le_bytes()),
+        }
+        assert!(matches!(ProcSnapHeader::decode(&forged), Err(MigWireError::CountExceedsCeiling { .. })));
+    }
+}
+
+/// An fd record's mount slot is u32: the high half lives in bytes 62..64,
+/// which v1 kept zero, so a v1 record decodes unchanged and a slot past
+/// u16 (70,000) round trips in the same 64 bytes.
+#[test]
+fn mig_wire_snap_fd_mount_slot_is_u32_in_the_same_64_bytes() {
+    for base in [fd_stateful(), fd_stateless(), fd_local()] {
+        let v1 = encoded(&base, 64, SnapFdRecord::encode);
+        assert_eq!(&v1[62..64], &[0, 0], "a slot below 65,536 is the v1 layout");
+        let wide = SnapFdRecord { mount_slot: 70_000, ..base };
+        let buf = encoded(&wide, 64, SnapFdRecord::encode);
+        assert_eq!(&buf[6..8], &(70_000u32 as u16).to_le_bytes());
+        assert_eq!(&buf[62..64], &1u16.to_le_bytes());
+        assert_eq!(SnapFdRecord::decode(&buf), Ok(wide));
+        let top = SnapFdRecord { mount_slot: u32::MAX, ..base };
+        assert_eq!(SnapFdRecord::decode(&encoded(&top, 64, SnapFdRecord::encode)), Ok(top));
+    }
 }
 
 #[test]

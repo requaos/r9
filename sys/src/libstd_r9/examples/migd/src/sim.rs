@@ -359,7 +359,7 @@ impl MigSource for SimProcess {
             proc_sec_flags: self.sec_flags,
             pid: self.pid,
             thread_count: self.threads.len() as u16,
-            fd_count: self.fds.len() as u16,
+            fd_count: self.fds.len() as u32,
             ns_mount_count: 2,
             ureg_blob_bytes: ureg_bytes,
             ns_blob_bytes: self.ns_blob.len() as u32,

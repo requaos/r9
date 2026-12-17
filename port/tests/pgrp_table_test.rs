@@ -559,7 +559,7 @@ fn the_mount_snapshot_round_trips_through_the_migration_wire() {
         .into_iter()
         .enumerate()
         .map(|(slot, (spec, mount_point))| NsMountEntry {
-            mount_slot: u16::try_from(slot).unwrap(),
+            mount_slot: u32::try_from(slot).unwrap(),
             flags: 0,
             spec,
             mount_point,

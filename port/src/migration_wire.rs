@@ -520,14 +520,21 @@ impl RoaringContainerHdr {
 // 2. Process snapshot (`/proc/<pid>/snap`)
 // ---------------------------------------------------------------------------
 
+/// `R9PSNAP1` header versions: 1 carries u16 fd and mount counts at 22 and
+/// 24; 2 carries them as u32 at 36 and 40 (22..28 zero).  The records are
+/// the same in both: their u32 mount slots keep the high half in bytes v1
+/// reserved as zero, so every v1 record is a v2 record.
+pub const PSNAP_WIRE_V1: u16 = 1;
+pub const PSNAP_WIRE_VERSION: u16 = 2;
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ProcSnapHeader {
     pub arch: MigArch,
     pub proc_sec_flags: u32,
     pub pid: u32,
     pub thread_count: u16,
-    pub fd_count: u16,
-    pub ns_mount_count: u16,
+    pub fd_count: u32,
+    pub ns_mount_count: u32,
     pub ureg_blob_bytes: u32,
     pub ns_blob_bytes: u32,
 }
@@ -536,6 +543,12 @@ impl ProcSnapHeader {
     pub const LEN: usize = 64;
 
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, MigWireError> {
+        self.encode_as(out, PSNAP_WIRE_VERSION)
+    }
+
+    /// Encode as `version` (a v1 header for an older peer refuses counts
+    /// past u16).
+    pub fn encode_as(&self, out: &mut [u8], version: u16) -> Result<usize, MigWireError> {
         if out.len() < Self::LEN {
             return Err(MigWireError::BufferTooSmall { needed: Self::LEN, got: out.len() });
         }
@@ -543,19 +556,36 @@ impl ProcSnapHeader {
 
         out[..Self::LEN].fill(0);
         out[0..8].copy_from_slice(&R9_PSNAP_MAGIC);
-        out[8..10].copy_from_slice(&MIG_WIRE_VERSION.to_le_bytes());
+        out[8..10].copy_from_slice(&version.to_le_bytes());
         out[10..12].copy_from_slice(&(self.arch as u16).to_le_bytes());
         out[12..16].copy_from_slice(&self.proc_sec_flags.to_le_bytes());
         out[16..20].copy_from_slice(&self.pid.to_le_bytes());
         out[20..22].copy_from_slice(&self.thread_count.to_le_bytes());
-        out[22..24].copy_from_slice(&self.fd_count.to_le_bytes());
-        out[24..26].copy_from_slice(&self.ns_mount_count.to_le_bytes());
+        match version {
+            PSNAP_WIRE_V1 => {
+                let narrow = |n: u32| {
+                    u16::try_from(n).map_err(|_| MigWireError::CountExceedsCeiling { count: n, max: u16::MAX as u32 })
+                };
+                out[22..24].copy_from_slice(&narrow(self.fd_count)?.to_le_bytes());
+                out[24..26].copy_from_slice(&narrow(self.ns_mount_count)?.to_le_bytes());
+            }
+            PSNAP_WIRE_VERSION => {
+                out[36..40].copy_from_slice(&self.fd_count.to_le_bytes());
+                out[40..44].copy_from_slice(&self.ns_mount_count.to_le_bytes());
+            }
+            v => return Err(MigWireError::UnsupportedVersion(v)),
+        }
         out[28..32].copy_from_slice(&self.ureg_blob_bytes.to_le_bytes());
         out[32..36].copy_from_slice(&self.ns_blob_bytes.to_le_bytes());
         Ok(Self::LEN)
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, MigWireError> {
+        Self::decode_versioned(buf).map(|(hdr, _)| hdr)
+    }
+
+    /// The header and the version it was written as (1 or 2).
+    pub fn decode_versioned(buf: &[u8]) -> Result<(Self, u16), MigWireError> {
         if buf.len() < Self::LEN {
             return Err(MigWireError::BufferTooSmall { needed: Self::LEN, got: buf.len() });
         }
@@ -563,24 +593,32 @@ impl ProcSnapHeader {
             return Err(MigWireError::BadMagic);
         }
         let ver = read_u16_le(buf, 8);
-        if ver != MIG_WIRE_VERSION {
-            return Err(MigWireError::UnsupportedVersion(ver));
-        }
-        check_all_zero(&buf[26..28])?;
-        check_all_zero(&buf[36..64])?;
+        let (fd_count, ns_mount_count) = match ver {
+            PSNAP_WIRE_V1 => {
+                check_all_zero(&buf[26..28])?;
+                check_all_zero(&buf[36..64])?;
+                (read_u16_le(buf, 22) as u32, read_u16_le(buf, 24) as u32)
+            }
+            PSNAP_WIRE_VERSION => {
+                check_all_zero(&buf[22..28])?;
+                check_all_zero(&buf[44..64])?;
+                (read_u32_le(buf, 36), read_u32_le(buf, 40))
+            }
+            v => return Err(MigWireError::UnsupportedVersion(v)),
+        };
 
         let hdr = Self {
             arch: MigArch::from_u16(read_u16_le(buf, 10))?,
             proc_sec_flags: read_u32_le(buf, 12),
             pid: read_u32_le(buf, 16),
             thread_count: read_u16_le(buf, 20),
-            fd_count: read_u16_le(buf, 22),
-            ns_mount_count: read_u16_le(buf, 24),
+            fd_count,
+            ns_mount_count,
             ureg_blob_bytes: read_u32_le(buf, 28),
             ns_blob_bytes: read_u32_le(buf, 32),
         };
         hdr.validate()?;
-        Ok(hdr)
+        Ok((hdr, ver))
     }
 
     pub fn validate(&self) -> Result<(), MigWireError> {
@@ -596,15 +634,15 @@ impl ProcSnapHeader {
                 max: MAX_SNAP_THREADS as u32,
             });
         }
-        if self.fd_count > MAX_SNAP_FDS {
+        if self.fd_count > MAX_SNAP_FDS as u32 {
             return Err(MigWireError::CountExceedsCeiling {
-                count: self.fd_count as u32,
+                count: self.fd_count,
                 max: MAX_SNAP_FDS as u32,
             });
         }
-        if self.ns_mount_count > MAX_SNAP_NS_MOUNTS {
+        if self.ns_mount_count > MAX_SNAP_NS_MOUNTS as u32 {
             return Err(MigWireError::CountExceedsCeiling {
-                count: self.ns_mount_count as u32,
+                count: self.ns_mount_count,
                 max: MAX_SNAP_NS_MOUNTS as u32,
             });
         }
@@ -643,7 +681,8 @@ pub const FD_KIND_LOCAL_DEV: u8 = 3;
 pub struct SnapFdRecord {
     pub fd: u32,
     pub open_mode: u8,
-    pub mount_slot: u16,
+    /// Low half at 6..8, high half at 62..64 (zero in every v1 record).
+    pub mount_slot: u32,
     pub offset: u64,
     pub payload: SnapFdPayload,
 }
@@ -660,7 +699,8 @@ impl SnapFdRecord {
         out[..Self::LEN].fill(0);
         out[0..4].copy_from_slice(&self.fd.to_le_bytes());
         out[5] = self.open_mode;
-        out[6..8].copy_from_slice(&self.mount_slot.to_le_bytes());
+        out[6..8].copy_from_slice(&(self.mount_slot as u16).to_le_bytes());
+        out[62..64].copy_from_slice(&((self.mount_slot >> 16) as u16).to_le_bytes());
         out[8..16].copy_from_slice(&self.offset.to_le_bytes());
 
         match self.payload {
@@ -696,12 +736,12 @@ impl SnapFdRecord {
         let fd = read_u32_le(buf, 0);
         let kind = buf[4];
         let open_mode = buf[5];
-        let mount_slot = read_u16_le(buf, 6);
+        let mount_slot = read_u16_le(buf, 6) as u32 | (read_u16_le(buf, 62) as u32) << 16;
         let offset = read_u64_le(buf, 8);
 
         let payload = match kind {
             FD_KIND_STATEFUL => {
-                check_all_zero(&buf[34..64])?;
+                check_all_zero(&buf[34..62])?;
                 if buf[33] > 1 {
                     return Err(MigWireError::NonZeroReserved);
                 }
@@ -713,11 +753,11 @@ impl SnapFdRecord {
                 }
             }
             FD_KIND_STATELESS => {
-                check_all_zero(&buf[16 + STATELESS_CAP_LEN..64])?;
+                check_all_zero(&buf[16 + STATELESS_CAP_LEN..62])?;
                 SnapFdPayload::Stateless { cap: StatelessCap::from_wire(&read_arr(buf, 16)) }
             }
             FD_KIND_LOCAL_DEV => {
-                check_all_zero(&buf[18..64])?;
+                check_all_zero(&buf[18..62])?;
                 SnapFdPayload::LocalSynthetic { dev_letter: buf[16], sub_kind: buf[17] }
             }
             other => return Err(MigWireError::InvalidFdRecordKind(other)),
@@ -1439,6 +1479,7 @@ const _: [(); 64] = [(); DirtySegmentDesc::LEN];
 const _: [(); 16] = [(); RoaringContainerHdr::LEN];
 const _: [(); 64] = [(); ProcSnapHeader::LEN];
 const _: [(); 64] = [(); SnapFdRecord::LEN];
+const _: () = assert!(16 + STATELESS_CAP_LEN <= 62, "the mount slot's high half sits at 62..64");
 const _: [(); 64] = [(); GpuStateHeader::LEN];
 const _: [(); 64] = [(); GpuResourceDesc::LEN];
 const _: [(); 64] = [(); VenusReplayHeader::LEN];
