@@ -26,6 +26,8 @@ Mixed repeats two zero pages, a constant nonzero page and a pseudo-random page, 
 
 ## Cost on Apple M5 Max, release build
 
+The table below records the initial implementation. After the shared zero-page comparison replaced the sparse byte loop, a repeat of the same 64-pass benchmark gave identical wire sizes. Sparse packing plus expansion fell to 50,732 ns/pass for zeros and 41,517 ns/pass for mixed input. The PAQ measured 17,555 ns/pass sparse vs 2,208,707 ns/pass with LZ4. Timing varies with host load; the recommendation is unchanged.
+
 One warmup and 64 timed passes per mode, single thread, nice 15. Times below are `Instant` elapsed nanoseconds. Per-pass means sum pack time for **every** batch and expand time for **selected** batches only. Per-batch columns give p50/p95/p99. A dash means no expansion; a zero sample was below clock resolution. Round-trip comparisons run outside timing on every selected batch. Timings include result allocation, exclude drops, scratch creation, TLV serialization/parsing, I/O, AEAD and transport. The complete example including both modes, input generation, verification and timing overhead used 0.30 s user and 0.00 s system CPU (`/usr/bin/time -lp`). These are host measurements, not kernel or link latency.
 
 | Input | WC-5 ns/pass | WC-6 ns/pass | WC-5 pack ns | WC-5 expand ns | WC-6 pack ns | WC-6 expand ns |
