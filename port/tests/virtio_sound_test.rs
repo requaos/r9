@@ -740,3 +740,81 @@ fn a_late_tx_completion_is_not_taken_for_the_next_transfer() {
     assert_eq!(queues.play(&pcm).expect("the next transfer stands alone"), 160);
     assert!(!queues.tx_queue().is_outstanding(), "every late slot was retired");
 }
+
+std::thread_local! {
+    static FAKE_NOW: Cell<u64> = const { Cell::new(0) };
+    static FAKE_READS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// A clock that advances 1 ms on every read.
+fn fake_clock() -> Option<u64> {
+    FAKE_READS.with(|reads| reads.set(reads.get() + 1));
+    FAKE_NOW.with(|now| {
+        let at = now.get();
+        now.set(at + 1_000);
+        Some(at)
+    })
+}
+
+fn fake_clock_reads() -> u64 {
+    FAKE_READS.with(|reads| reads.replace(0))
+}
+
+/// The control waits end at `SOUND_CONTROL_DEADLINE_US` of clock time; the
+/// late reply is drained by the next call and the queue is not latched.
+#[test]
+fn a_control_reply_deadline_is_clock_time_and_the_late_reply_is_drained() {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let (control, device) = build_slow_control_queue(&log);
+    let mut queues = build_queues_with(&log, control, build_pcm_queue(&log, Dir::Tx))
+        .with_poll_clock(fake_clock);
+    let reads_per_wait = virtio::SOUND_CONTROL_DEADLINE_US / 1_000 + 1;
+    fake_clock_reads();
+
+    device.slow_code.set(Some(virtio::VIRTIO_SND_R_PCM_PREPARE));
+    assert_eq!(
+        queues.configure(port::devaudio::PcmFormat::default()).err(),
+        Some("virtio-sound: control reply did not arrive")
+    );
+    // SET_PARAMS answered at once (one start read each), PREPARE ran out.
+    assert_eq!(fake_clock_reads(), 1 + reads_per_wait);
+    assert_eq!(
+        queues.configure(port::devaudio::PcmFormat::default()).err(),
+        Some("virtio-sound: an earlier control request is still in flight")
+    );
+    assert_eq!(fake_clock_reads(), reads_per_wait);
+    assert_eq!(device.late.borrow().len(), 1, "the chain was reposted while the device owned it");
+
+    device.complete_late();
+    device.slow_code.set(None);
+    queues.configure(port::devaudio::PcmFormat::default()).expect("the control queue recovers");
+    assert!(queues.configured());
+    assert_eq!(
+        *device.seen.borrow(),
+        [
+            virtio::VIRTIO_SND_R_PCM_SET_PARAMS,
+            virtio::VIRTIO_SND_R_PCM_PREPARE,
+            virtio::VIRTIO_SND_R_PCM_START,
+        ]
+    );
+}
+
+/// A PCM transfer waits `SOUND_PCM_DEADLINE_US` of clock time.
+#[test]
+fn a_pcm_transfer_deadline_is_clock_time() {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let (tx, device) = build_slow_tx_queue(&log);
+    let mut queues =
+        build_queues_with(&log, build_control_queue(&log), tx).with_poll_clock(fake_clock);
+    queues.configure(port::devaudio::PcmFormat::default()).expect("configure");
+    fake_clock_reads();
+
+    device.slow.set(true);
+    let pcm = vec![0u8; 160];
+    assert_eq!(queues.play(&pcm).err(), Some("virtio-sound: TX transfer did not complete"));
+    assert_eq!(fake_clock_reads(), virtio::SOUND_PCM_DEADLINE_US / 1_000 + 1);
+    device.complete_late(VIRTIO_SND_S_OK);
+    device.slow.set(false);
+    assert_eq!(queues.play(&pcm).expect("the late slot is retired first"), 160);
+    assert!(!queues.tx_queue().is_outstanding());
+}
