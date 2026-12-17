@@ -13,6 +13,7 @@ publish = false
 [dependencies]
 crypto = { path = "../../../../../crypto" }
 r9-9p = { path = "../r9-9p" }
+r9-identity-transport = { path = "../../../lib/r9-identity-transport" }
 r9term-proto = { path = "../../../../../tools/r9term/crates/r9term-proto" }
 zeroize = { version = "1", features = ["alloc"] }
 

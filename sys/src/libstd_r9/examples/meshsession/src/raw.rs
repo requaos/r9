@@ -26,7 +26,7 @@ pub const MAGIC: &[u8; 8] = b"r9mesh1\0";
 pub const MAGIC_CHAINED: &[u8; 8] = b"r9mesh2\0";
 const MAX_STR: usize = 256;
 
-fn put_str(out: &mut Vec<u8>, s: &str) -> Result<(), String> {
+pub(super) fn put_str(out: &mut Vec<u8>, s: &str) -> Result<(), String> {
     if s.len() > MAX_STR {
         return Err("hello string too long".into());
     }
@@ -35,13 +35,17 @@ fn put_str(out: &mut Vec<u8>, s: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn read_exact<R: Read + ?Sized>(r: &mut R, buf: &mut [u8], t: &mut Blake3) -> Result<(), String> {
+pub(super) fn read_exact<R: Read + ?Sized>(
+    r: &mut R,
+    buf: &mut [u8],
+    t: &mut Blake3,
+) -> Result<(), String> {
     r.read_exact(buf).map_err(|e| format!("handshake read: {e}"))?;
     t.update(buf);
     Ok(())
 }
 
-fn get_str<R: Read + ?Sized>(r: &mut R, t: &mut Blake3) -> Result<String, String> {
+pub(super) fn get_str<R: Read + ?Sized>(r: &mut R, t: &mut Blake3) -> Result<String, String> {
     let mut len = [0u8; 2];
     read_exact(r, &mut len, t)?;
     let len = u16::from_le_bytes(len) as usize;
@@ -53,7 +57,11 @@ fn get_str<R: Read + ?Sized>(r: &mut R, t: &mut Blake3) -> Result<String, String
     String::from_utf8(buf).map_err(|_| "hello string is not UTF-8".to_string())
 }
 
-fn send<W: Write + ?Sized>(w: &mut W, bytes: &[u8], t: &mut Blake3) -> Result<(), String> {
+pub(super) fn send<W: Write + ?Sized>(
+    w: &mut W,
+    bytes: &[u8],
+    t: &mut Blake3,
+) -> Result<(), String> {
     t.update(bytes);
     w.write_all(bytes).and_then(|_| w.flush()).map_err(|e| format!("handshake write: {e}"))
 }

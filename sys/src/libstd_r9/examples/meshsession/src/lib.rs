@@ -39,6 +39,7 @@ pub mod ninep;
 pub mod peers;
 pub mod raw;
 pub mod sealed;
+pub mod segmented;
 
 pub use crl::LiveCrl;
 pub use factotum::{ClientFactotum, FileRpc, InitiatorFactotum, RpcLine, ServerFactotum};
