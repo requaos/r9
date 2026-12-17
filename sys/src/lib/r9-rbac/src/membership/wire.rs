@@ -4,13 +4,14 @@ use crate::{
     RULE_REC_LEN, SCOPE_REC_LEN, USER_OVERRIDE_REC_LEN, le16, le32, le64,
 };
 use crypto::cert::{DalekEd25519, Ed25519Verifier};
-use crypto::identity::RootPin;
+use crypto::identity::directory::VerifiedDirectory;
 use crypto::mac::Blake3;
 
-const HEADER: usize = 192;
+pub(super) const HEADER: usize = 192;
+pub(super) const PREFIX: usize = 56;
 const CLAIM: usize = 24;
-const PRINCIPAL: usize = 40;
-const LABEL: &[u8] = b"r9 rbac hdr sig v2\0";
+pub(super) const PRINCIPAL: usize = 40;
+pub(super) const LABEL: &[u8] = b"r9 rbac hdr sig v2\0";
 
 fn take<'a>(input: &mut &'a [u8], len: usize) -> Result<&'a [u8], Error> {
     let (part, rest) = input.split_at_checked(len).ok_or(Error::Bounds)?;
@@ -22,7 +23,7 @@ fn size(count: u32, width: usize) -> Result<usize, Error> {
     usize::try_from(count).ok().and_then(|n| n.checked_mul(width)).ok_or(Error::Bounds)
 }
 
-fn table<T>(len: usize) -> Result<Vec<T>, Error> {
+pub(super) fn table<T>(len: usize) -> Result<Vec<T>, Error> {
     let mut rows = Vec::new();
     rows.try_reserve_exact(len).map_err(|_| Error::Allocation)?;
     Ok(rows)
@@ -42,13 +43,23 @@ struct Directory<'a> {
 }
 
 impl<'a> Directory<'a> {
-    fn read(bytes: &'a [u8], n_users: usize) -> Result<Self, Error> {
+    fn read(
+        bytes: &'a [u8],
+        n_users: usize,
+        directory: &VerifiedDirectory<'_>,
+    ) -> Result<Self, Error> {
         let mut input = bytes;
-        let prefix = take(&mut input, 16)?;
-        if &prefix[..8] != b"R9GROUP1" {
+        let prefix = take(&mut input, PREFIX)?;
+        if &prefix[..8] != b"R9GROUP1"
+            || le64(&prefix[16..]) != directory.sequence()
+            || &prefix[24..56] != directory.digest()
+        {
             return Err(Error::InvalidDirectory);
         }
         let n_labels = size(le32(&prefix[8..]), 1)?;
+        if n_labels != directory.groups().len() {
+            return Err(Error::InvalidDirectory);
+        }
         let projection_bytes = size(le32(&prefix[12..]), 18)?;
         let minimum = n_users
             .checked_mul(2)
@@ -63,11 +74,13 @@ impl<'a> Directory<'a> {
             users.push(name(&mut input)?);
         }
         let mut labels = table(n_labels)?;
-        let mut previous = None;
-        for _ in 0..n_labels {
+        for &(expected_gid, expected_name) in directory.groups() {
             let gid = Gid(le64(take(&mut input, 8)?));
-            ordered(&mut previous, gid)?;
-            labels.push((name(&mut input)?, gid));
+            let label = name(&mut input)?;
+            if (gid, label) != (expected_gid, expected_name) {
+                return Err(Error::InvalidDirectory);
+            }
+            labels.push((label, gid));
         }
         labels.sort_unstable_by_key(|row| row.0);
         let mut names = table(n_users.checked_add(n_labels).ok_or(Error::Bounds)?)?;
@@ -129,15 +142,16 @@ impl<'a> Arena<'a> {
 }
 
 impl<'a> GroupPolicy<'a> {
-    /// Use a trusted serving-domain pin, current epoch, durable sequence floor and
-    /// bounded image. The body digest is unkeyed BLAKE3 over the exact body.
+    /// Require the same serving root as the verified directory, current epoch,
+    /// durable policy sequence floor and bounded image.
     pub fn verify(
         image: &'a [u8],
-        pin: &RootPin,
+        directory: &VerifiedDirectory<'_>,
         epoch: u16,
         min_sequence: u64,
         limits: PolicyLimits,
     ) -> Result<Self, Error> {
+        let pin = directory.root();
         if image.len() > limits.image_bytes {
             return Err(Error::Limit);
         }
@@ -183,7 +197,7 @@ impl<'a> GroupPolicy<'a> {
         }
 
         let Directory { len, users, labels, projections } =
-            Directory::read(body, principals.len() / PRINCIPAL)?;
+            Directory::read(body, principals.len() / PRINCIPAL, directory)?;
         let mut arena = Arena { bytes: body, prefix: len, remaining: limits };
         let providers = read_providers(providers, pin.domain, &mut arena)?;
         for p in &projections {
@@ -199,6 +213,9 @@ impl<'a> GroupPolicy<'a> {
             &mut arena,
             scopes.len() / SCOPE_REC_LEN,
         )?;
+        if mappings.iter().any(|m| directory.user_name(m.mapped_uid) != Some(m.name)) {
+            return Err(Error::InvalidDirectory);
+        }
         Ok(Self { domain: pin.domain, sequence, providers, mappings, labels, projections })
     }
 }

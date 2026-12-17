@@ -1,19 +1,20 @@
 //! IS-3 membership view of a signed R9RBAC02 policy. No role or scope grants.
 //!
-//! [`GroupPolicy::verify`] authenticates the serving domain's policy, user mappings,
-//! names and foreign projections together. [`GroupPolicy::resolve`] requires the
+//! [`GroupPolicy::verify`] authenticates the serving domain's policy and requires
+//! agreement with its verified R9US v2 directory. [`GroupPolicy::resolve`] requires the
 //! origin's verified credential, including its delegated ceiling and revocation checks.
 //! Re-evaluate after policy changes and recheck both origin certificate references
 //! against current revocation state. This snapshot is not a portable capability.
 //!
 //! **Provisional directory layout:** IDENTITY-WIRE §7 does not yet assign bytes for
 //! names and projections. This profile starts the signed arena with `R9GROUP1`,
-//! group and projection counts (two LE u32), then one user name per principal in
+//! group and projection counts (two LE u32), directory sequence (LE u64) and
+//! BLAKE3 body digest (32 bytes), then one user name per principal in
 //! table order, groups `(gid:u64, name)` ordered by GID and foreign projections
 //! `(slot:u16, origin_gid:u64, serving_gid:u64)` ordered by `(slot, origin_gid)`.
 //! Names are u8 byte length + Plan 9 name bytes. All arena offsets are absolute
-//! within the arena and must follow this prefix. Final directory/compiler integration,
-//! policy publication and role/scope evaluation remain IS-4 work.
+//! within the arena and must follow this prefix. [`writer`] builds membership-only
+//! images. Publication and role/scope evaluation remain IS-4 work.
 
 use alloc::vec::Vec;
 use crypto::identity::{
@@ -22,6 +23,7 @@ use crypto::identity::{
 use ds::idset64::{self, IdSet64, Limits};
 
 mod wire;
+pub mod writer;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {

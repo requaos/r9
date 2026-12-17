@@ -12,6 +12,8 @@ const GROUPS: &[u64] = &[0, 63, 64, 8192, IMPORT, MAX];
 const LOCAL: Domain = Domain([1; 16]);
 const FOREIGN: Domain = Domain([2; 16]);
 const PEER: [u8; 32] = [0x55; 32];
+const USERS: &[u8] = b"1:one::\n9007199254740993:wide::\n18446744073709551615:max::\n4294967295:guest::\ng0:zero::\ng4294967297:import::one\ng18446744073709551615:last::\n";
+const DIRECTORY_SEQ: u64 = (1 << 32) + 7;
 const LIMITS: PolicyLimits =
     PolicyLimits { image_bytes: 4096, referenced_bytes: 4096, sets: GROUP_LIMITS };
 
@@ -33,6 +35,12 @@ fn key(seed: u8) -> AuthorityKey {
 
 fn pin(domain: Domain) -> RootPin {
     RootPin { domain, key: key(domain.0[0]) }
+}
+
+fn directory(domain: Domain) -> directory::VerifiedDirectory<'static> {
+    let root = pin(domain);
+    let sig = directory::sign(&root, DIRECTORY_SEQ, USERS, &[domain.0[0]; 32]).unwrap();
+    directory::VerifiedDirectory::verify(&sig, USERS, &root, DIRECTORY_SEQ).unwrap()
 }
 
 struct Snapshot(Domain);
@@ -116,6 +124,8 @@ fn fixture() -> Vec<u8> {
     let mut arena = b"R9GROUP1".to_vec();
     arena.extend(3u32.to_le_bytes());
     arena.extend(2u32.to_le_bytes());
+    arena.extend(DIRECTORY_SEQ.to_le_bytes());
+    arena.extend(crypto::mac::blake3_hash(USERS));
     arena.extend(b"\x03one\x04wide\x03max\x05guest");
     for (gid, name) in [(0, "zero"), (IMPORT, "import"), (MAX, "last")] {
         arena.extend(gid.to_le_bytes());
@@ -182,7 +192,7 @@ fn fixture() -> Vec<u8> {
 }
 
 fn policy(image: &[u8]) -> Result<GroupPolicy<'_>, Error> {
-    GroupPolicy::verify(image, &pin(LOCAL), 4, UID, LIMITS)
+    GroupPolicy::verify(image, &directory(LOCAL), 4, UID, LIMITS)
 }
 
 #[test]
@@ -290,11 +300,11 @@ fn no_provider_user_or_node_fallback() {
 fn directory_requires_matching_signed_current_policy() {
     let mut image = fixture();
     assert!(matches!(
-        GroupPolicy::verify(&image, &pin(FOREIGN), 4, UID, LIMITS),
+        GroupPolicy::verify(&image, &directory(FOREIGN), 4, UID, LIMITS),
         Err(Error::UntrustedPolicy)
     ));
     assert!(matches!(
-        GroupPolicy::verify(&image, &pin(LOCAL), 4, UID + 1, LIMITS),
+        GroupPolicy::verify(&image, &directory(LOCAL), 4, UID + 1, LIMITS),
         Err(Error::StalePolicy)
     ));
     image[7] = b'1';
@@ -304,11 +314,7 @@ fn directory_requires_matching_signed_current_policy() {
     image[index] = b'I';
     assert!(matches!(policy(&image), Err(Error::UntrustedPolicy)));
     sign(&mut image);
-    let cred = credential(LOCAL, Subject::User(uid(UID)), GROUPS, None);
-    let p = policy(&image).unwrap();
-    let e = p.resolve(0, &verified(&cred)).unwrap();
-    assert!(e.contains(LOCAL, Gid(IMPORT)));
-    assert!(!e.allows_import(LOCAL));
+    assert!(matches!(policy(&image), Err(Error::InvalidDirectory)));
     image[128] ^= 1;
     assert!(matches!(policy(&image), Err(Error::UntrustedPolicy)));
 }
@@ -320,8 +326,10 @@ fn signed_collisions_malformed_records_and_bad_arena_references_are_refused() {
         (ARENA, &b"X"[..]),
         (ARENA + 8, &u32::MAX.to_le_bytes()),
         (ARENA + 12, &u32::MAX.to_le_bytes()),
-        (ARENA + 16, &[0]),
-        (ARENA + 21, b"zero"),
+        (ARENA + 16, &7u64.to_le_bytes()),
+        (ARENA + 24, &[0; 32]),
+        (ARENA + 56, &[0]),
+        (ARENA + 61, b"swap"),
         (PRINCIPAL + 40 + 4, &1u64.to_le_bytes()),
         (PRINCIPAL + 120 + 12, &UID.to_le_bytes()),
         (PRINCIPAL + 120 + 12, &0u64.to_le_bytes()),
@@ -354,12 +362,15 @@ fn repeated_shared_frames_charge_every_reference() {
     // Four uses of GROUPS (two principal rows, one provider and one claim),
     // plus one provider with three and one principal with five members.
     limits.sets.members = 32;
-    GroupPolicy::verify(&image, &pin(LOCAL), 4, UID, limits).unwrap();
+    GroupPolicy::verify(&image, &directory(LOCAL), 4, UID, limits).unwrap();
     limits.sets.members -= 1;
     assert!(matches!(
-        GroupPolicy::verify(&image, &pin(LOCAL), 4, UID, limits),
+        GroupPolicy::verify(&image, &directory(LOCAL), 4, UID, limits),
         Err(Error::Set(idset64::Error::Limit))
     ));
     let small = PolicyLimits { referenced_bytes: 1, ..LIMITS };
-    assert!(matches!(GroupPolicy::verify(&image, &pin(LOCAL), 4, UID, small), Err(Error::Limit)));
+    assert!(matches!(
+        GroupPolicy::verify(&image, &directory(LOCAL), 4, UID, small),
+        Err(Error::Limit)
+    ));
 }

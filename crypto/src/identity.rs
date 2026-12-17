@@ -13,6 +13,7 @@
 use core::{fmt, str::FromStr};
 
 mod credential;
+pub mod directory;
 mod revocation;
 pub use credential::*;
 pub use revocation::*;

@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use crypto::cert::hash_auth_domain;
+use crypto::identity::RootPin;
 use crypto::mac::Blake3;
+use r9_rbac::membership::{self, PolicyLimits, writer};
 use r9_rbac::{
     ANON_ROLE_ID, ANON_UID, ClaimMapRecord, PermMask, PrincipalRecord, ProviderRecord, ScopeMode,
     ScopeRecord, ScopeRuleEntry, UserScopeOverride,
@@ -190,6 +192,33 @@ pub fn compute_scope_path_hash64(domain_hash: &[u8; 16], canon_path: &str) -> u6
 }
 
 pub use r9_rbac::derive_federated_local_uid;
+
+/// Detached R9US v2 serving-domain `users` input for the offline membership compiler.
+pub struct SignedUsers<'a> {
+    pub domain: &'a str,
+    pub body: &'a [u8],
+    pub signature: &'a [u8],
+    pub min_sequence: u64,
+}
+
+/// Return the verified directory sequence and the R9RBAC02 image bound to that snapshot.
+/// The existing Nix IR lacks full-width identities and explicit mappings.
+pub fn compile_membership(
+    policy: writer::Policy,
+    users: SignedUsers<'_>,
+    pin: &RootPin,
+    seed: &[u8; 32],
+    limits: PolicyLimits,
+) -> Result<(u64, Vec<u8>), membership::Error> {
+    let labels = writer::VerifiedLabels::verify_users(
+        pin,
+        users.domain,
+        users.signature,
+        users.body,
+        users.min_sequence,
+    )?;
+    Ok((labels.sequence(), policy.sign(&labels, seed, limits)?))
+}
 
 pub fn compile_nix_to_ir(
     domain_name: &str,
