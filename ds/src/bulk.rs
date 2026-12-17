@@ -11,6 +11,7 @@ pub const ZERO: u8 = 1;
 pub const LZ4: u8 = 2;
 const VERSION: u8 = 1;
 const HEADER: usize = 8;
+static ZERO_PAGE: [u8; PAGE] = [0; PAGE];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -71,7 +72,7 @@ impl Layout {
         }
         let mut lengths = [0; MAX_CHUNKS];
         for (len, chunk) in lengths.iter_mut().zip(data.chunks(PAGE)) {
-            if chunk.len() != PAGE || chunk.iter().any(|&b| b != 0) {
+            if chunk != ZERO_PAGE {
                 *len = chunk.len() as u16;
             }
         }
@@ -138,10 +139,11 @@ impl Layout {
         let mut out = Vec::new();
         out.try_reserve_exact(self.stored_len()).map_err(|_| Error::Allocation)?;
         for (&len, chunk) in self.lengths().iter().zip(data.chunks(PAGE)) {
+            if (len == 0) != (chunk == ZERO_PAGE) {
+                return Err(Error::Invalid);
+            }
             if len != 0 {
                 out.extend_from_slice(chunk);
-            } else if chunk.iter().any(|&b| b != 0) {
-                return Err(Error::Invalid);
             }
         }
         Ok(out)
@@ -162,7 +164,11 @@ impl Layout {
                 out.resize(out.len() + PAGE, 0);
             } else {
                 let end = start + usize::from(len);
-                out.extend_from_slice(&stored[start..end]);
+                let chunk = &stored[start..end];
+                if chunk == ZERO_PAGE {
+                    return Err(Error::Invalid);
+                }
+                out.extend_from_slice(chunk);
                 start = end;
             }
         }

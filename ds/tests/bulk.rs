@@ -37,6 +37,11 @@ fn explicit_zero_requires_a_complete_page_and_proof_at_pack_time() {
     assert_eq!(page.expand_sparse(&[]).unwrap(), vec![0; PAGE]);
     assert_eq!(page.expand_sparse(&[0]), Err(Error::Invalid));
     assert_eq!(page.pack_sparse(&[1; PAGE]), Err(Error::Invalid));
+    let noncanonical = Layout::new(PAGE * 2, &[0, PAGE as u16]).unwrap();
+    assert_eq!(noncanonical.expand_sparse(&[0; PAGE]), Err(Error::Invalid));
+    assert_eq!(noncanonical.pack_sparse(&[0; PAGE * 2]), Err(Error::Invalid));
+    let zero_tail = Layout::new(PAGE + 3, &[0, 3]).unwrap();
+    assert_eq!(zero_tail.expand_sparse(&[0; 3]).unwrap(), vec![0; PAGE + 3]);
     assert_eq!(Layout::new(PAGE + 1, &[0, 0]), Err(Error::Invalid));
     assert_eq!(Layout::new(PAGE, &[4080]), Err(Error::NotSmaller));
     assert_eq!(Layout::new(PAGE, &[4079]).unwrap().expand_sparse(&[]), Err(Error::Unsupported));

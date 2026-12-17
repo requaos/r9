@@ -2,13 +2,12 @@
 //! independent pages reveal compressibility through their stored lengths.
 //! Negotiate the layout and authorize this use before calling the codec.
 
-use super::{Error, Layout, MAX_CHUNKS, MAX_LOGICAL, PAGE};
+use super::{Error, Layout, MAX_CHUNKS, MAX_LOGICAL, PAGE, ZERO_PAGE};
 use crate::lz4::{LZ4_HASH_ENTRIES, compress_4k, decompress_4k};
 use alloc::vec::Vec;
 
 // A 64-byte saving per block pays for even the largest (32-byte) TLV.
 const MIN_GAIN: usize = 64;
-static ZERO_PAGE: [u8; PAGE] = [0; PAGE];
 
 fn zeros<T: Default + Clone>(len: usize) -> Result<Vec<T>, Error> {
     let mut v = Vec::new();
