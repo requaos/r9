@@ -19,6 +19,7 @@
 
 typedef struct { int quot, rem; } div_t;
 typedef struct { long quot, rem; } ldiv_t;
+typedef struct { long long quot, rem; } lldiv_t;
 
 #ifdef __cplusplus
 extern "C" {
@@ -28,7 +29,9 @@ extern double atof(const char *);
 extern int atoi(const char *);
 extern long atol(const char *);
 extern long long atoll(const char *);
+extern float strtof(const char *, char **);
 extern double strtod(const char *, char **);
+extern long double strtold(const char *, char **);
 extern long strtol(const char *, char **, int);
 extern unsigned long strtoul(const char *, char **, int);
 extern long long int strtoll(const char *, char **, int);
@@ -39,10 +42,14 @@ extern void *calloc(size_t, size_t);
 extern void free(void *);
 extern void *malloc(size_t);
 extern void *realloc(void *, size_t);
+extern int posix_memalign(void **, size_t, size_t);
+extern void *aligned_alloc(size_t, size_t);
 extern void abort(void);
 extern int __atexit(void (*func)(void));
 #define atexit __atexit
 extern void exit(int);
+extern void _Exit(int);
+extern void quick_exit(int);
 extern char *getenv(const char *);
 extern char *realpath(const char *, char *);
 extern int system(const char *);
@@ -51,7 +58,9 @@ extern void qsort(void *, size_t, size_t, int (*)(const void *, const void *));
 extern int abs(int);
 extern div_t div(int, int);
 extern long labs(long);
+extern long long llabs(long long);
 extern ldiv_t ldiv(long, long);
+extern lldiv_t lldiv(long long, long long);
 extern int mblen(const char *, size_t);
 extern int mbtowc(wchar_t *, const char *, size_t);
 extern int wctomb(char *, wchar_t);

@@ -62,7 +62,7 @@ APEX_SRCS := $(shell find src/ap -name '*.c' \
 	-not -path 'src/ap/plan9/malloc.c' \
 	| sort)
 RUNTIME_SRCS := runtime/apex_r9_runtime.c runtime/apex_r9_alloc.c runtime/apex_r9_stat.c \
-	runtime/apex_r9_posix.c
+	runtime/apex_r9_posix.c runtime/apex_r9_strtod.c
 CXX_SRCS := runtime/apex_cxx.cpp
 ifeq ($(ARCH),aarch64)
 QUAD_SRCS := $(sort $(wildcard runtime/compiler_rt/*.c))

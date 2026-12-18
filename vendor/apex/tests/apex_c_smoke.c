@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -248,6 +249,57 @@ static void posix_smoke(void)
 	printf("apex-c: posix ok\n");
 }
 
+static void align_smoke(void)
+{
+	void *aligned = 0;
+	unsigned char *p;
+	unsigned char *a;
+	size_t i;
+
+	CHECK(posix_memalign(&aligned, 64, 100) == 0);
+	CHECK(aligned != 0 && ((uintptr_t)aligned % 64) == 0);
+	if (aligned) {
+		memset(aligned, 0x3c, 100);
+		CHECK(((unsigned char *)aligned)[0] == 0x3c &&
+		      ((unsigned char *)aligned)[99] == 0x3c);
+		free(aligned);
+	}
+	CHECK(posix_memalign(&aligned, 3, 16) == EINVAL);
+	CHECK(posix_memalign(&aligned, 4, 16) == EINVAL);
+	{
+		void *small = 0;
+		CHECK(posix_memalign(&small, sizeof(void *), 32) == 0);
+		CHECK(small != 0 && ((uintptr_t)small % sizeof(void *)) == 0);
+		free(small);
+	}
+
+	a = aligned_alloc(256, 1024);
+	CHECK(a != 0 && ((uintptr_t)a % 256) == 0);
+	if (a) {
+		for (i = 0; i < 1024; i++)
+			a[i] = (unsigned char)i;
+		p = realloc(a, 2048);
+		CHECK(p != 0);
+		if (p) {
+			for (i = 0; i < 1024; i++)
+				CHECK(p[i] == (unsigned char)i);
+			free(p);
+		} else {
+			free(a);
+		}
+	}
+	/* A 1 MiB alignment crosses the segment threshold. */
+	a = aligned_alloc(1024 * 1024, 4096);
+	CHECK(a != 0 && ((uintptr_t)a % (1024 * 1024)) == 0);
+	if (a) {
+		a[0] = 0x7e;
+		a[4095] = 0x81;
+		CHECK(a[0] == 0x7e && a[4095] == 0x81);
+		free(a);
+	}
+	printf("apex-c: align ok\n");
+}
+
 static void sort_smoke(void)
 {
 	int v[8] = { 7, 2, 5, 0, 4, 1, 6, 3 };
@@ -258,6 +310,13 @@ static void sort_smoke(void)
 		CHECK(v[i] == i);
 	CHECK(atoi("-13") == -13);
 	CHECK(atol("2147483648") == 2147483648L);
+	{
+		char *end = 0;
+		CHECK(strtod("2.5x", &end) == 2.5);
+		CHECK(end && *end == 'x');
+		CHECK(strtof("1.5", 0) == 1.5f);
+		CHECK(strtold("3.25", 0) == 3.25L);
+	}
 	printf("apex-c: sort ok\n");
 }
 
@@ -268,6 +327,7 @@ int main(int argc, char **argv)
 	stdio_smoke();
 	fd_smoke();
 	posix_smoke();
+	align_smoke();
 	sort_smoke();
 	printf("apex c smoke: argc=%d argv0=%s failures=%d\n",
 	       argc, argv && argv[0] ? argv[0] : "?", failures);

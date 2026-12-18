@@ -9,6 +9,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <pthread.h>
 #include <pwd.h>
 #include <signal.h>
@@ -80,6 +81,40 @@ int clock_getres(int clk, struct timespec *res)
 int getpagesize(void)
 {
 	return (int)R9_PAGE_SIZE;
+}
+
+void quick_exit(int status)
+{
+	_Exit(status);
+}
+
+float ceilf(float x)
+{
+	return (float)ceil((double)x);
+}
+
+float floorf(float x)
+{
+	return (float)floor((double)x);
+}
+
+float fabsf(float x)
+{
+	return x < 0.0f ? -x : x;
+}
+
+long long llabs(long long v)
+{
+	return v < 0 ? -v : v;
+}
+
+lldiv_t lldiv(long long num, long long den)
+{
+	lldiv_t r;
+
+	r.quot = num / den;
+	r.rem = num % den;
+	return r;
 }
 
 char *realpath(const char *path, char *resolved_path)

@@ -1,18 +1,45 @@
 /*
- * Minimal freestanding <new> for APEX.  Only the replaceable global
- * allocation operators are declared: there is no libstdc++ and no
- * exceptions or RTTI support in r9's APEX build.
+ * Minimal freestanding <new> for APEX.  Declares the replaceable global
+ * allocation operators (including the C++17 aligned and nothrow forms);
+ * there is no libstdc++ and no exceptions or RTTI support in r9's APEX
+ * build.
  */
 #ifndef APEX_NEW_H
 #define APEX_NEW_H
 
 #include <stddef.h>
 
+namespace std {
+struct nothrow_t {
+	explicit nothrow_t() = default;
+};
+extern const nothrow_t nothrow;
+enum class align_val_t : size_t {};
+} // namespace std
+
 void *operator new(size_t);
 void *operator new[](size_t);
+void *operator new(size_t, const std::nothrow_t &) noexcept;
+void *operator new[](size_t, const std::nothrow_t &) noexcept;
+void *operator new(size_t, std::align_val_t);
+void *operator new[](size_t, std::align_val_t);
+void *operator new(size_t, std::align_val_t, const std::nothrow_t &) noexcept;
+void *operator new[](size_t, std::align_val_t, const std::nothrow_t &) noexcept;
+
 void operator delete(void *) noexcept;
 void operator delete[](void *) noexcept;
 void operator delete(void *, size_t) noexcept;
 void operator delete[](void *, size_t) noexcept;
+void operator delete(void *, const std::nothrow_t &) noexcept;
+void operator delete[](void *, const std::nothrow_t &) noexcept;
+void operator delete(void *, std::align_val_t) noexcept;
+void operator delete[](void *, std::align_val_t) noexcept;
+void operator delete(void *, size_t, std::align_val_t) noexcept;
+void operator delete[](void *, size_t, std::align_val_t) noexcept;
+
+inline void *operator new(size_t, void *p) noexcept { return p; }
+inline void *operator new[](size_t, void *p) noexcept { return p; }
+inline void operator delete(void *, void *) noexcept { }
+inline void operator delete[](void *, void *) noexcept { }
 
 #endif

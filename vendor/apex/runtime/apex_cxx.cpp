@@ -1,17 +1,32 @@
 /*
- * The minimal C++ ABI floor for APEX: global new/delete over malloc/free
- * and the pure-virtual trap.  Built with -fno-exceptions -fno-rtti.
+ * The minimal C++ ABI floor for APEX: global new/delete (including the
+ * C++17 aligned and nothrow forms) over malloc/free and the pure-virtual
+ * trap.  Built with -fno-exceptions -fno-rtti; no exceptions or RTTI
+ * support is implied.
  */
 #include <stddef.h>
 #include <stdlib.h>
 
 #include <new>
 
+const std::nothrow_t std::nothrow{};
+
 static void *allocate(size_t n)
 {
 	void *p = malloc(n ? n : 1);
 	if (!p)
 		abort();
+	return p;
+}
+
+static void *allocate_aligned(size_t n, size_t alignment)
+{
+	void *p = 0;
+
+	if (alignment < sizeof(void *))
+		alignment = sizeof(void *);
+	if (posix_memalign(&p, alignment, n ? n : 1) != 0)
+		return 0;
 	return p;
 }
 
@@ -23,6 +38,41 @@ void *operator new(size_t n)
 void *operator new[](size_t n)
 {
 	return allocate(n);
+}
+
+void *operator new(size_t n, const std::nothrow_t &) noexcept
+{
+	return malloc(n ? n : 1);
+}
+
+void *operator new[](size_t n, const std::nothrow_t &) noexcept
+{
+	return malloc(n ? n : 1);
+}
+
+void *operator new(size_t n, std::align_val_t alignment)
+{
+	void *p = allocate_aligned(n, static_cast<size_t>(alignment));
+	if (!p)
+		abort();
+	return p;
+}
+
+void *operator new[](size_t n, std::align_val_t alignment)
+{
+	return operator new(n, alignment);
+}
+
+void *operator new(size_t n, std::align_val_t alignment,
+		   const std::nothrow_t &) noexcept
+{
+	return allocate_aligned(n, static_cast<size_t>(alignment));
+}
+
+void *operator new[](size_t n, std::align_val_t alignment,
+		     const std::nothrow_t &) noexcept
+{
+	return allocate_aligned(n, static_cast<size_t>(alignment));
 }
 
 void operator delete(void *p) noexcept
@@ -41,6 +91,36 @@ void operator delete(void *p, size_t) noexcept
 }
 
 void operator delete[](void *p, size_t) noexcept
+{
+	free(p);
+}
+
+void operator delete(void *p, const std::nothrow_t &) noexcept
+{
+	free(p);
+}
+
+void operator delete[](void *p, const std::nothrow_t &) noexcept
+{
+	free(p);
+}
+
+void operator delete(void *p, std::align_val_t) noexcept
+{
+	free(p);
+}
+
+void operator delete[](void *p, std::align_val_t) noexcept
+{
+	free(p);
+}
+
+void operator delete(void *p, size_t, std::align_val_t) noexcept
+{
+	free(p);
+}
+
+void operator delete[](void *p, size_t, std::align_val_t) noexcept
 {
 	free(p);
 }
