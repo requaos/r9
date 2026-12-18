@@ -58,6 +58,7 @@ const SINGLE: &[&str] = &[
     "migd",
     "migctl",
     "paint",
+    "r9-git",
     "ramfs",
     "rc",
     // sam's own argv[0] check makes `aux/samterm` the terminal half.
@@ -320,6 +321,32 @@ mod tests {
         Names {
             tools: tools.iter().map(|t| t.to_string()).collect(),
             aliases: aliases.iter().map(|(a, t)| (a.to_string(), t.to_string())).collect(),
+        }
+    }
+
+    #[test]
+    fn r9_git_and_git_alias_are_registered_and_staged_in_general_manifests() {
+        assert!(SINGLE.contains(&"r9-git"), "r9-git must accept the git alias");
+        let mut problems = Vec::new();
+        check_name("m", "/amd64/bin/git", "r9-git", "git", &[], &mut problems);
+        check_name("m", "/amd64/bin/r9-git", "r9-git", "r9-git", &[], &mut problems);
+        assert!(problems.is_empty(), "{problems:?}");
+        let root = workspace();
+        for (arch, manifest, elf) in [
+            ("arm64", "xtask/manifests/arm64/desktop.toml", "target/std/aarch64/r9-git.elf"),
+            ("amd64", "xtask/manifests/amd64/cpu.toml", "target/std/x86_64/r9-git.elf"),
+        ] {
+            let text = fs::read_to_string(root.join(manifest)).unwrap();
+            let parsed = image::parse_manifest(&text).unwrap();
+            for name in ["r9-git", "git"] {
+                let path = format!("/{arch}/bin/{name}");
+                assert!(
+                    parsed.file.iter().any(|file| {
+                        file.path == path && file.from.as_deref() == Some(elf)
+                    }),
+                    "{manifest} must stage {path} from {elf}"
+                );
+            }
         }
     }
 

@@ -530,6 +530,20 @@ source = "rust"
 from = "target/std/aarch64/webfs.elf"
 mode = "0755"
 
+# r9pkgs system/self-hosting package binary (pure-Rust Git).
+[[file]]
+path = "/arm64/bin/r9-git"
+source = "rust"
+from = "target/std/aarch64/r9-git.elf"
+mode = "0755"
+
+# r9-git alias: one binary under the conventional name.
+[[file]]
+path = "/arm64/bin/git"
+source = "rust"
+from = "target/std/aarch64/r9-git.elf"
+mode = "0755"
+
 # Plan 11-04 (CLI-06): Harvey's ls replaced by the Rust one.
 [[file]]
 path = "/arm64/bin/ls"
