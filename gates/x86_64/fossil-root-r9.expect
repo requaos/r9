@@ -1,0 +1,172 @@
+#!/usr/bin/expect -f
+# gates/x86_64/fossil-root-r9.expect — live x86_64 two-boot Fossil root gate.
+#
+# Two boots of the minimal boot-fossil ISO (BIOS, or OVMF UEFI when the
+# caller passes R9_QEMU_ARGV "-bios ...") over ONE Fossil disk image
+# (#S/sdF0/data), QEMU killed outright after each.  Boot 1 writes and
+# snapshots a file; Boot 2 reads it back after the hard kill and writes a
+# second file.
+#
+# Env contract (nix/gates/fossil-root-r9-x64.sh exports it):
+#   R9_ISO                       REQUIRED — the ISO both boots run.
+#   R9_SMOKE_LOG                 REQUIRED — this boot's capture.
+#   R9_FOSSIL_DISK               REQUIRED — the Fossil image (kernel #S/sdF0).
+#   R9_FOSSIL_BOOT               REQUIRED — 1 or 2.
+#   R9_QEMU default qemu-system-x86_64.
+#   R9_QEMU_ARGV optional extra qemu arguments (e.g. "-bios OVMF.fd").
+#   R9_MACHINE/R9_CPU/R9_ACCEL/R9_MEM  the machine shape.
+#   R9_RUN_TAG the per-run unique tag in qemu's argv (-name).
+#
+# usage: nix/gates/fossil-root-r9-x64.sh
+
+set timeout 600
+foreach v {R9_ISO R9_SMOKE_LOG R9_FOSSIL_DISK R9_FOSSIL_BOOT} {
+    if {![info exists env($v)]} {
+        puts stderr "fossil-root-r9-x64: \$$v unset — run via nix/gates/fossil-root-r9-x64.sh"
+        exit 2
+    }
+}
+set boot $env(R9_FOSSIL_BOOT)
+if {$boot ni {1 2}} {
+    puts stderr "fossil-root-r9-x64: R9_FOSSIL_BOOT=$boot: want 1 or 2"
+    exit 2
+}
+set QEMU [expr {[info exists env(R9_QEMU)] ? $env(R9_QEMU) : "qemu-system-x86_64"}]
+set run_tag [expr {[info exists env(R9_RUN_TAG)] ? $env(R9_RUN_TAG) : "r9x64fossil-[pid]-[clock seconds]"}]
+set r9_mem [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "512M"}]
+set R9_MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "q35"}]
+set R9_CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "host"}]
+set R9_ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "kvm"}]
+set disk $env(R9_FOSSIL_DISK)
+
+set extra_argv {}
+if {[info exists env(R9_QEMU_ARGV)] && $env(R9_QEMU_ARGV) ne ""} {
+    foreach tok [split $env(R9_QEMU_ARGV)] {
+        lappend extra_argv $tok
+    }
+    puts stderr "fossil-root-r9-x64: extra qemu arguments: $env(R9_QEMU_ARGV)"
+}
+
+exec rm -f $env(R9_SMOKE_LOG)
+
+spawn $QEMU -M $R9_MACHINE -cpu $R9_CPU -smp 2 -m $r9_mem \
+    -accel $R9_ACCEL \
+    {*}$extra_argv \
+    -cdrom $env(R9_ISO) \
+    -netdev user,id=n0 \
+    -device virtio-net-pci-non-transitional,netdev=n0 \
+    -drive file=$disk,format=raw,if=none,id=sd0,cache=writeback \
+    -device virtio-blk-pci-non-transitional,drive=sd0,addr=0x3 \
+    -nographic \
+    -name $run_tag
+set spawn_pid [exp_pid]
+match_max 262144
+log_file $env(R9_SMOKE_LOG)
+
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+    set timeout 10
+    expect {
+        eof {}
+        timeout {}
+    }
+    catch { wait }
+}
+
+proc fail {name why} {
+    puts stderr "fossil-root-r9-x64: FAIL ($name) — $why"
+    cleanup
+    exit 1
+}
+
+proc stage {name re} {
+    expect {
+        -re $re { puts stderr "fossil-root-r9-x64: stage ok — $name" }
+        -re {KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION|user fault|sync exception from EL1|Unhandled interrupt|unhandled IRQ|pushword but no argv|init: (?:exec error|sleeping because exec failed)[^\r\n]*|process [0-9]+ exited: "[^"]+"} {
+            fail $name "kernel panic/fault, init exec failure, or a non-empty process exit before the stage (the capture has the line)"
+        }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out" }
+    }
+}
+
+proc stage_fossil {name} {
+    expect {
+        -re {fossil\.\.\.} { puts stderr "fossil-root-r9-x64: stage ok — $name" }
+        -re {paqfs\.\.\.} { fail $name "paqfs... appeared — booted from the initrd, not Fossil root" }
+        -re {KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION|user fault|sync exception from EL1|Unhandled interrupt|unhandled IRQ|pushword but no argv|init: (?:exec error|sleeping because exec failed)[^\r\n]*|process [0-9]+ exited: "[^"]+"} {
+            fail $name "kernel panic/fault, init exec failure, or a non-empty process exit before the stage (the capture has the line)"
+        }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out" }
+    }
+}
+
+set noise {(?:(?:(?:fault|sched): [^\r\n]*|exec: releasing [0-9]+ attached segment\(s\), keeping [0-9]+)\r*\n)*}
+
+proc cmd {line} {
+    after 200
+    send -- "$line\r"
+}
+
+proc at_prompt {name} { stage $name {\r*\n(?=% )} }
+
+proc run {name line lineArgs {status ""}} {
+    global noise
+    set esc $line
+    regsub -all {[][(){}.*+?^$|\\]} $esc {\\&} esc
+    set re "% $esc\r*\n$noise"
+    foreach pattern $lineArgs {
+        append re "$pattern\r*\n$noise"
+    }
+    append re [string map [list STATUS $status] {process [0-9]+ exited: "STATUS"\r*\n}]
+    append re $noise
+    cmd $line
+    stage $name $re
+}
+
+stage banner {r9 from the Internet}
+stage_fossil fossil-banner
+stage version {version\.\.\.}
+at_prompt prompt
+
+if {$boot == 1} {
+    run write1 {echo fossil-persist-ok > /usr/glenda/stor13.txt} {}
+    run read1 {cat /usr/glenda/stor13.txt} {
+        {fossil-persist-ok}
+    }
+    # dd with -trunc 0 opens the existing synthetic ctl OWRITE at offset
+    # 0 (fossilsrv refuses OTRUNC on open); its write runs the snap command.
+    run snap-prep {echo snap > /usr/glenda/stor13-ctl.txt} {}
+    run snap {dd -if /usr/glenda/stor13-ctl.txt -of /adm/ctl -trunc 0 -quiet 1} {}
+    run boot1-ok {echo BOOT1-OK} {
+        {BOOT1-OK}
+    }
+} else {
+    run persist {cat /usr/glenda/stor13.txt} {
+        {fossil-persist-ok}
+    }
+    run write2 {echo boot2-write-ok > /usr/glenda/stor13-b2.txt} {}
+    run read2 {cat /usr/glenda/stor13-b2.txt} {
+        {boot2-write-ok}
+    }
+}
+
+# QEMU killed outright: the guest's completed writes must be on the host's image.
+cleanup
+log_file
+set f [open $env(R9_SMOKE_LOG) r]
+fconfigure $f -translation binary
+set whole [read $f]
+close $f
+if {[regexp -- {paqfs\.\.\.} $whole]} {
+    fail "whole-capture" "paqfs... appears in the capture"
+}
+
+if {$boot == 2} {
+    puts stderr "fossil-root-r9-x64: ALL STAGES PASS — boot 2 of 2 over one Fossil image (QEMU killed outright)"
+    puts stderr "FOSSIL-ROOT-PASS"
+}
+exit 0

@@ -87,6 +87,41 @@ pub fn parse_args(args: &[String]) -> Result<Options, ParseError> {
     Ok(options)
 }
 
+/// How the root filesystem is to be mounted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RootMethod {
+    Paqfs,
+    Fossil { dev: String, index: Option<String> },
+}
+
+fn parse_root_token(token: &str) -> Option<RootMethod> {
+    let spec = token.strip_prefix("fossil!")?;
+    if spec.is_empty() {
+        return None;
+    }
+    match spec.split_once('!') {
+        Some((dev, index)) if !dev.is_empty() && !index.is_empty() => {
+            Some(RootMethod::Fossil { dev: dev.into(), index: Some(index.into()) })
+        }
+        Some(_) => None,
+        None => Some(RootMethod::Fossil { dev: spec.into(), index: None }),
+    }
+}
+
+/// Read `options.method` first, falling back to `#e/bootargs` tokens.
+pub fn resolve_root_method<O: BootOps>(ops: &mut O, options: &Options) -> RootMethod {
+    let method = options.method.clone().unwrap_or_default();
+    let bootargs = read_env(ops, "#e/bootargs");
+    for source in [method.as_str(), bootargs.as_str()] {
+        for token in source.split_whitespace() {
+            if let Some(root) = parse_root_token(token) {
+                return root;
+            }
+        }
+    }
+    RootMethod::Paqfs
+}
+
 /// `bind` and `mount` flags as boot uses them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BootFlags {
@@ -110,6 +145,13 @@ pub trait BootOps {
     fn write_env(&mut self, path: &str, value: &str) -> Result<(), String>;
     /// Mount the bootfs at `/root` over a pipe and post it as `#s/boot`.
     fn mount_bootfs(&mut self, archive: &str) -> Result<(), String>;
+    /// Mount a Fossil root at `/root` by serving `dev` over a pipe.
+    fn mount_fossil(
+        &mut self,
+        dev: &str,
+        index: Option<&str>,
+        budget_mib: &str,
+    ) -> Result<(), String>;
     fn bind(&mut self, source: &str, target: &str, flags: BootFlags) -> Result<(), String>;
     /// `#c/time`, as the kernel gives it: seconds, or an error.
     fn read_time(&mut self) -> Result<i64, String>;
@@ -169,12 +211,30 @@ pub fn boot<O: BootOps>(ops: &mut O, options: &Options) -> Result<Plan, String> 
     ops.bind("#s", "/srv", BootFlags::REPLACE_CREATE)?;
     ops.bind("/", "/", BootFlags::REPLACE)?;
 
-    ops.print("paqfs...");
-    ops.mount_bootfs(BOOTFS_ARCHIVE)?;
-    ops.print("version...");
+    match resolve_root_method(ops, options) {
+        RootMethod::Paqfs => {
+            ops.print("paqfs...");
+            ops.mount_bootfs(BOOTFS_ARCHIVE)?;
+            ops.print("version...");
 
-    ops.bind("/root", "/", BootFlags::AFTER_CREATE)?;
-    ops.bind("/root", "/tmp", BootFlags::REPLACE_CREATE)?;
+            ops.bind("/root", "/", BootFlags::AFTER_CREATE)?;
+            ops.bind("/root", "/tmp", BootFlags::REPLACE_CREATE)?;
+        }
+        RootMethod::Fossil { dev, index } => {
+            ops.bind("#S", "/dev", BootFlags::AFTER_CREATE)?;
+            ops.print("fossil...");
+            let configured = read_env(ops, "#e/fossilbudget");
+            let trimmed = configured.trim();
+            let budget_mib = if trimmed.is_empty() { "64" } else { trimmed };
+            ops.mount_fossil(&dev, index.as_deref(), budget_mib)?;
+            ops.print("version...");
+
+            ops.bind("/root", "/", BootFlags::REPLACE_CREATE)?;
+            if ops.bind("/root/tmp", "/tmp", BootFlags::REPLACE_CREATE).is_err() {
+                ops.bind("/root", "/tmp", BootFlags::REPLACE_CREATE)?;
+            }
+        }
+    }
 
     // settime(1, -1, nil): the root's mtime when `#c/time` has none.
     let mut time_set = false;
@@ -307,6 +367,71 @@ impl BootOps for SystemBoot {
         }
     }
 
+    fn mount_fossil(
+        &mut self,
+        dev: &str,
+        index: Option<&str>,
+        budget_mib: &str,
+    ) -> Result<(), String> {
+        #[cfg(target_os = "r9")]
+        {
+            use std::io::Write as _;
+            use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+            use std::os::r9::fs::OpenOptionsExt;
+            use std::os::r9::{MountFlags, mount};
+            use std::path::Path;
+            use std::process::{Command, Stdio};
+
+            if !Path::new("/boot/fossilsrv").is_file() {
+                return Err("no /boot/fossilsrv to serve fossil root".into());
+            }
+            let (server, client) = std::io::pipe().map_err(|error| error.to_string())?;
+            let input: OwnedFd =
+                server.as_fd().try_clone_to_owned().map_err(|error| error.to_string())?;
+            let output: OwnedFd = server.into();
+            let mut args = vec![
+                "--dev".to_string(),
+                dev.to_string(),
+                "--budget".to_string(),
+                budget_mib.to_string(),
+                "--stdio".to_string(),
+            ];
+            if let Some(idx) = index {
+                args.push("--index".to_string());
+                args.push(idx.to_string());
+            }
+            let _child = Command::new("/boot/fossilsrv")
+                .args(&args)
+                .stdin(Stdio::from(std::fs::File::from(input)))
+                .stdout(Stdio::from(std::fs::File::from(output)))
+                .spawn()
+                .map_err(|error| format!("exec /boot/fossilsrv: {error}"))?;
+            let mut posting = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o666)
+                .open("/srv/boot")
+                .map_err(|error| format!("post /srv/boot: {error}"))?;
+            write!(posting, "{}", client.as_raw_fd())
+                .map_err(|error| format!("post /srv/boot: {error}"))?;
+            drop(posting);
+            mount(
+                client.as_fd(),
+                None,
+                Path::new("/root"),
+                MountFlags::MREPL | MountFlags::MCREATE,
+                "",
+            )
+            .map_err(|error| format!("mount /root: {error}"))?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "r9"))]
+        {
+            let _ = (dev, index, budget_mib);
+            Err("mounting fossil is an r9 target's".into())
+        }
+    }
+
     fn bind(&mut self, source: &str, target: &str, flags: BootFlags) -> Result<(), String> {
         #[cfg(target_os = "r9")]
         {
@@ -424,6 +549,16 @@ mod tests {
 
         fn mount_bootfs(&mut self, archive: &str) -> Result<(), String> {
             self.log.push(format!("bootfs {archive}"));
+            Ok(())
+        }
+
+        fn mount_fossil(
+            &mut self,
+            dev: &str,
+            index: Option<&str>,
+            budget_mib: &str,
+        ) -> Result<(), String> {
+            self.log.push(format!("fossil {dev} {index:?} {budget_mib}"));
             Ok(())
         }
 
@@ -593,5 +728,39 @@ mod tests {
         let plan = boot(&mut mock, &Options::default()).unwrap();
         assert!(!plan.time_set);
         assert!(!mock.log.iter().any(|line| line.starts_with("settime")));
+    }
+
+    #[test]
+    fn fossil_bootargs_mounts_fossil_and_replaces_root() {
+        let mut mock = Mock::new();
+        mock.env.insert("#e/bootargs".into(), "fossil!#S/sdF0/data".into());
+        let plan = boot(&mut mock, &Options::default()).unwrap();
+        assert!(mock.log.iter().any(|line| {
+            line == "bind #S /dev BootFlags { after: true, before: false, create: true }"
+        }));
+        assert!(mock.log.iter().any(|line| line == "fossil #S/sdF0/data None 64"));
+        assert!(!mock.log.iter().any(|line| line.starts_with("bootfs ")));
+        assert!(mock.log.iter().any(|line| {
+            line == "bind /root / BootFlags { after: false, before: false, create: true }"
+        }));
+        assert!(mock.log.iter().any(|line| line == "exec /amd64/init [\"-t\"]"));
+        assert_eq!(plan.program, "/amd64/init");
+        assert_eq!(mock.printed, vec!["fossil...", "version..."]);
+    }
+
+    #[test]
+    fn fossil_bootargs_with_index_device_and_custom_budget() {
+        let mut mock = Mock::new();
+        mock.env.insert(
+            "#e/bootargs".into(),
+            "fossil!#S/sdF0/data!#S/sdF1/data".into(),
+        );
+        mock.env.insert("#e/fossilbudget".into(), "128".into());
+        let plan = boot(&mut mock, &Options::default()).unwrap();
+        assert!(mock.log.iter().any(|line| {
+            line == "fossil #S/sdF0/data Some(\"#S/sdF1/data\") 128"
+        }));
+        assert!(!mock.log.iter().any(|line| line.starts_with("bootfs ")));
+        assert_eq!(plan.program, "/amd64/init");
     }
 }

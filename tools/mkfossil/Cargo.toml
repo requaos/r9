@@ -1,0 +1,13 @@
+[package]
+name = "mkfossil"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+venti = { path = "../../venti" }
+fossil = { path = "../../fossil" }
+ds = { path = "../../ds" }
+crypto = { path = "../../crypto" }
