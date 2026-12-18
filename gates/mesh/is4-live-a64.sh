@@ -80,4 +80,23 @@ if [ "${R9_IS5_MIGRATE:-0}" = 1 ]; then
             expect gates/mesh/is5-migrate.expect
     done
 fi
+if [ "${R9_IS5_VIEW:-0}" = 1 ]; then
+    [ "${R9_IS4_DEPLOY:-0}" = 1 ] || { echo 'view requires R9_IS4_DEPLOY=1' >&2; exit 1; }
+    view_pkg=${R9_VIEW_PKG:-$(nix build --no-link --print-out-paths .#kernel-virt-desktop-release)}
+    cargo xtask std --arch aarch64 --program rio
+    install -m 755 target/std/aarch64/rio.elf "$out/stage/arm64/bin/rio"
+    mkdir -p "$out/stage/dev/draw" "$out/stage/mnt/wsys"
+    touch "$out/stage/dev/mouse"
+    sed 's/^bind #c \/dev$/bind -a #c \/dev/' "$out/stage/lib/namespace" > "$out/namespace"
+    echo 'bind #i /dev/draw' >> "$out/namespace"
+    echo 'bind #i/mouse /dev/mouse' >> "$out/namespace"
+    cp "$out/namespace" "$out/stage/lib/namespace"
+    export R9_INITRD="$out/view.paq"
+    tools/r9-mkpaqfs/target/release/r9-mkpaqfs -o "$R9_INITRD" "$out/stage"
+    cp "$R9_DTB" "$out/view.dtb"
+    export R9_DTB="$out/view.dtb"
+    size=$(wc -c < "$R9_INITRD")
+    fdtput -t x "$R9_DTB" /chosen linux,initrd-end 0 "$(printf '%x' "$((0x48000000 + size))")"
+    R9_LOG="$out/view.log" R9_KERNEL="$view_pkg/kernel-virt.elf" expect gates/mesh/is5-view.expect
+fi
 echo "is4: PASS ($R9_ACCEL)"

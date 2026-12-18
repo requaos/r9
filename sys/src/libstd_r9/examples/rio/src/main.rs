@@ -6,6 +6,14 @@ fn main() {
     use rio::config::{CfgRoot, Invocation, StdFs, USAGE, env_override, parse_args, select};
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("--seat" | "--persistent")) {
+        let selection = select(None, env_override().as_deref(), &StdFs, &CfgRoot::default());
+        if let Err(error) = rio::desktop::serve_session(selection, args[0] == "--persistent") {
+            eprintln!("rio: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let invocation = match parse_args(&args) {
         Ok(invocation) => invocation,
         Err(_) => {

@@ -2482,6 +2482,7 @@ fn spawn_probe_worker(tx: &mpsc::Sender<InputEvent>) -> io::Result<mpsc::Sender<
 
 /// The device side of the native desktop.
 struct Native {
+    managed: bool,
     display: Display<FsDrawTransport>,
     windows: BTreeMap<WinId, LiveWindow>,
     devs: WinDevRegistry,
@@ -2492,12 +2493,23 @@ struct Native {
     plumb: PlumbPort,
 }
 
+mod session_view;
+
+pub fn serve_session(selection: Selection, detached: bool) -> io::Result<()> {
+    serve(selection, Some(session_view::Seat::open(detached)?))
+}
+
 pub fn serve_native(selection: Selection) -> io::Result<()> {
+    serve(selection, None)
+}
+
+fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Result<()> {
     let clock = Instant::now();
     let display = Display::<FsDrawTransport>::connect_root()?;
     let screen = display.screen_rect();
     // #i/mousex has one opener: take it before any client starts (acme once won it).
-    let mousex = File::open(MOUSEX_PATH);
+    let physical = !seat.as_ref().is_some_and(|s| s.virtual_only);
+    let mousex = physical.then(|| File::open(MOUSEX_PATH));
     // Startup may decode before the loop exists.
     let (mut watcher, prepared) = ConfigWatcher::start(
         &StdFs,
@@ -2524,11 +2536,21 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
     let (mut composite, note) = start_composite(&display);
     log_all(note);
     let mut device = DeviceSurface::new(&mut display, screen)?;
+    device.offscreen = !physical;
     let devs = WinDevRegistry::new();
     let dev_srv = spawn_window_server(devs.clone(), tx.clone());
     let plumb = PlumbPort::default();
-    let mut native =
-        Native { display, windows: BTreeMap::new(), devs, dev_srv, tx: tx.clone(), probe_tx, watcher, plumb };
+    let mut native = Native {
+        managed: seat.is_some(),
+        display,
+        windows: BTreeMap::new(),
+        devs,
+        dev_srv,
+        tx: tx.clone(),
+        probe_tx,
+        watcher,
+        plumb,
+    };
     let mut presenter = Presenter::new(composite.mode());
     let stats = std::env::var_os("R9_RIO_STATS").is_some_and(|v| v == "1");
     let mut last_perf = PerfCounters::default();
@@ -2541,27 +2563,37 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
     let mut pointer_at = desktop.mouse.xy;
     native.present(&mut device, &mut presenter, &mut renderer, &desktop, pointer_at)?;
 
-    let keyboard_tx = tx.clone();
-    std::thread::Builder::new().name("rio-keyboard".into()).spawn(move || {
-        if let Err(error) = keyboard_loop(&keyboard_tx) {
-            let _ = keyboard_tx.send(InputEvent::Failed(format!("console input: {error}")));
-        }
-    })?;
-    let mouse_tx = tx.clone();
-    std::thread::Builder::new().name("rio-mouse".into()).spawn(move || {
-        if let Err(error) = mouse_loop(mousex, &mouse_tx, clock) {
-            let _ = mouse_tx.send(InputEvent::Failed(format!("mouse input: {error}")));
-        }
-    })?;
+    if let Some(mousex) = mousex {
+        let keyboard_tx = tx.clone();
+        std::thread::Builder::new().name("rio-keyboard".into()).spawn(move || {
+            if let Err(error) = keyboard_loop(&keyboard_tx) {
+                let _ = keyboard_tx.send(InputEvent::Failed(format!("console input: {error}")));
+            }
+        })?;
+        let mouse_tx = tx.clone();
+        std::thread::Builder::new().name("rio-mouse".into()).spawn(move || {
+            if let Err(error) = mouse_loop(mousex, &mouse_tx, clock) {
+                let _ = mouse_tx.send(InputEvent::Failed(format!("mouse input: {error}")));
+            }
+        })?;
+    }
     drop(tx);
+    if seat.is_some() {
+        eprintln!("rio: session compositor ready");
+    }
 
     // Scene changes are found by the presenter's snapshot diff; the loop only feeds state.
     loop {
         let gui_active = desktop.terms.values().any(|t| t.gui_active);
-        let deadline = [input.next_deadline(), native.watcher.next_deadline(), composite.deadline(gui_active)]
-            .into_iter()
-            .flatten()
-            .min();
+        let deadline = [
+            input.next_deadline(),
+            native.watcher.next_deadline(),
+            composite.deadline(gui_active),
+            seat.as_ref().map(|_| elapsed_ms(clock) + 40),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         let first = match deadline {
             Some(at) => {
                 let wait = Duration::from_millis(at.saturating_sub(elapsed_ms(clock)));
@@ -2584,7 +2616,18 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
             }
         }
 
+        if let Some(seat) = seat.as_mut() {
+            seat.sync(
+                &mut native.display,
+                &mut device,
+                &mut presenter,
+                &mut desktop,
+                &mut batch,
+                elapsed_ms(clock),
+            )?;
+        }
         for event in batch {
+            if let Some(seat)=seat.as_mut() && seat.forward(&event)? {continue;}
             match event {
                 InputEvent::Rune(rune) => {
                     let (action, _) = desktop.handle_rune(rune);
@@ -2735,6 +2778,7 @@ pub fn serve_native(selection: Selection) -> io::Result<()> {
         }
         native.sync_live_windows(&desktop);
         native.present(&mut device, &mut presenter, &mut renderer, &desktop, pointer_at)?;
+        if let Some(seat)=seat.as_mut() {seat.paint(&mut native.display,&mut device,pointer_at)?;}
         log_all(renderer.take_diagnostics());
         if stats {
             let perf = PerfCounters { damage_polls: composite.polls(), ..presenter.perf(&renderer) };
@@ -2860,10 +2904,15 @@ impl Native {
         }
     }
 
-    fn start_window_session(&mut self, win_id: WinId, rect: Rectangle, desktop: &mut WindowedDesktop) {
+    fn start_window_session(
+        &mut self,
+        win_id: WinId,
+        rect: Rectangle,
+        desktop: &mut WindowedDesktop,
+    ) {
         let geometry = desktop.geometry(win_id).unwrap_or_else(|| desktop.style.geometry(rect));
         let inner = geometry.publish().unwrap_or_else(|| geometry.content());
-        let winname = format!("win.{win_id}");
+        let winname = if self.managed {format!("win.{}.{win_id}",std::process::id())} else {format!("win.{win_id}")};
         let display = &mut self.display;
         let draw_img = display.alloc_image(inner, RGBA32, false, Color::WHITE).ok().and_then(|img| {
             if display.publish_named(&img, &winname).is_ok() { Some(img) } else { None }
@@ -2964,6 +3013,8 @@ impl Native {
 
 /// Server-side images backing the [`Surface`] on `/dev/draw`.
 pub struct DeviceSurface {
+    offscreen: bool,
+    dirty: bool,
     retained: r9_draw::Image,
     layer: r9_draw::Image,
     cursor: Option<(Image, r9_draw::Image, r9_draw::Image)>,
@@ -2973,6 +3024,8 @@ pub struct DeviceSurface {
 impl DeviceSurface {
     pub fn new<T: DrawTransport>(display: &mut Display<T>, screen: Rectangle) -> io::Result<Self> {
         Ok(Self {
+            offscreen:false,
+            dirty:false,
             retained: display.alloc_image(screen, RGBA32, false, Color::BLACK)?,
             layer: display.alloc_image(screen, RGBA32, false, Color::TRANSPARENT)?,
             cursor: None,
@@ -3066,10 +3119,17 @@ impl<T: DrawTransport + 'static> Surface for DrawTarget<'_, T> {
     }
 
     fn show(&mut self, rect: Rectangle) -> io::Result<()> {
+        if self.dev.offscreen {
+            self.dev.dirty = true;
+            return Ok(());
+        }
         self.display.draw_screen(rect, &self.dev.retained, None, rect.min)
     }
 
     fn pointer(&mut self, at: Point, image: &Image) -> io::Result<()> {
+        if self.dev.offscreen {
+            return Ok(());
+        }
         if self.dev.cursor.as_ref().is_none_or(|(cached, ..)| cached.pixels != image.pixels) {
             let (img, mask) = alloc_cursor_images(self.display, image)?;
             self.dev.cursor = Some((image.clone(), img, mask));

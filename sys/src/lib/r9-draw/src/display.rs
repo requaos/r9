@@ -391,6 +391,21 @@ impl<T: DrawTransport + 'static> Display<T> {
         winname: &str,
         fallback: impl FnOnce() -> Option<Rectangle>,
     ) -> io::Result<Rectangle> {
+        let image = self.named_image(winname, fallback)?;
+        let rect = image.rect;
+        self.screen = image;
+        let mut inner = self.inner.borrow_mut();
+        inner.screen_rect = rect;
+        inner.screen_channel = self.screen.channel;
+        Ok(rect)
+    }
+
+    /// Import another compositor's published surface without replacing this display's screen.
+    pub fn view_image(&mut self, name: &str) -> io::Result<Image> {
+        self.named_image(name, || None)
+    }
+
+    fn named_image(&mut self, winname: &str, fallback: impl FnOnce() -> Option<Rectangle>) -> io::Result<Image> {
         let (new_id, ctl) = {
             let mut inner = self.inner.borrow_mut();
             let cid = inner.client_id.ok_or_else(no_client_id)?;
@@ -408,15 +423,7 @@ impl<T: DrawTransport + 'static> Display<T> {
                 (r, r, self.screen.channel)
             }
         };
-        let old = std::mem::replace(
-            &mut self.screen,
-            Image::named_screen(self.inner.clone(), new_id, rect, clipr, channel),
-        );
-        drop(old);
-        let mut inner = self.inner.borrow_mut();
-        inner.screen_rect = rect;
-        inner.screen_channel = channel;
-        Ok(rect)
+        Ok(Image::named_screen(self.inner.clone(), new_id, rect, clipr, channel))
     }
 
     /// Withdraw a previously published global `/dev/draw` name (`b'N'`).

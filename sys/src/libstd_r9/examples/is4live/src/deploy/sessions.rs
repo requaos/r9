@@ -37,6 +37,34 @@ pub fn member(role: &str) {
     let sid = text.split_whitespace().find_map(|w| w.strip_prefix("sid=")).unwrap();
     assert_eq!(sid.len(), 32);
     match role {
+        "screen" => {
+            fs::write("/tmp/screen-sid", sid).unwrap();
+            use std::os::r9::process::CommandExt;
+            panic!("rio: {}", Command::new("/bin/rio").arg("--persistent").exec());
+        }
+        "seat" => {
+            let target = fs::read_to_string("/tmp/screen-sid").unwrap();
+            let mut rio = Command::new("/bin/rio").arg("--seat").spawn().unwrap();
+            for (generation, mode) in [(2, "-w"), (4, "-f")] {
+                let deadline = Instant::now() + Duration::from_secs(45);
+                while !listing().contains(&format!("{target} {generation} detached")) {
+                    assert!(
+                        rio.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                        "seat unavailable"
+                    );
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                assert!(session(&["attach", mode, &target]));
+            }
+            while !listing().contains(&format!("{target} 6 detached")) {
+                assert!(rio.try_wait().unwrap().is_none());
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            wait_for("/tmp/view-back");
+            assert_eq!(fs::read_to_string("/tmp/view-state").unwrap().trim(), "window");
+            println!("is5: physical seat regained its shell");
+            fs::write("/tmp/view-ok", b"ok").unwrap();
+        }
         "first" => {
             assert!(session(&["detach"]));
             assert_eq!(listing(), format!("{sid} 2 detached\n"));
@@ -87,6 +115,18 @@ pub fn sibling() {
     println!("is5: detached sibling ready");
     assert!(!other.wait().unwrap().success());
     println!("is5: sibling reaped");
+}
+
+pub fn graphics() {
+    let mut screen = start("screen");
+    wait_for("/tmp/screen-sid");
+    let mut viewer = start("seat");
+    wait_for("/tmp/view-ok");
+    assert!(screen.try_wait().unwrap().is_none() && viewer.try_wait().unwrap().is_none());
+    revoke();
+    assert!(!screen.wait().unwrap().success());
+    assert!(!viewer.wait().unwrap().success());
+    println!("is5: compositors reaped");
 }
 
 pub fn revoke() {

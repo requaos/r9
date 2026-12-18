@@ -112,6 +112,7 @@ fn read_export(user: &str, tree: &str, refusal: Option<&str>) {
 
 pub fn run(args: &[String]) {
     match args[0].as_str() {
+        "graphics" => sessions::graphics(),
         "sibling" => sessions::sibling(),
         "revoke" => sessions::revoke(),
         "move" | "moving" | "receive" => {

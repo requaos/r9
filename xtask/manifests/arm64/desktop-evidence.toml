@@ -139,6 +139,12 @@ source = "rust"
 from = "target/std/aarch64/factotum.elf"
 mode = "0755"
 
+[[file]]
+path = "/arm64/bin/session"
+source = "rust"
+from = "target/std/aarch64/factotum.elf"
+mode = "0755"
+
 # Fail-closed graphical login; successful exit is required before rio starts.
 [[file]]
 path = "/arm64/bin/fbcons"
