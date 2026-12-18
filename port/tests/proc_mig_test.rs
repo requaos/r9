@@ -9,27 +9,36 @@
 //! and every fail-closed refusal.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 
+use crypto::identity::login::{ParsedLogin, SessionId};
+use crypto::identity::{
+    BundledCertificate, CertificateFields, CertificateRef, Domain, IssuerId, KeyId, ParsedCredential, Serial,
+    Subject, Uid,
+};
+use ds::idset64::IdSet64;
 use port::dat::{OREAD, OWRITE};
-use port::devproc;
+use port::devproc::{self, MIGCLONE_OPEN_BASE};
 use port::fid::{StatefulHandle, StatelessCap, VolatilityClass};
 use port::migration_wire::{
     DIRTY_FLAG_CLEARED_ON_READ, DIRTY_FLAG_FROZEN_FINAL, DIRTY_FLAG_HAS_SHARED_SEG, DirtyDomain,
     DirtyMapHeader, DirtySegmentDesc, FD_KIND_LOCAL_DEV, FD_KIND_STATEFUL, FD_KIND_STATELESS,
-    MigArch, PROC_SEC_NOSWAP, PROC_SEC_PRIVATE, PROC_SEC_RFCKEY, PROC_SEC_RFNOLEGACY,
-    ProcSnapHeader, RoaringContainerHdr, RoaringContainerKind, SEG_FLAG_EXEC, SEG_FLAG_READ,
+    MAX_SNAP_BYTES, MigArch, PROC_SEC_NOSWAP, PROC_SEC_PRIVATE, PROC_SEC_RFCKEY, PROC_SEC_RFNOLEGACY,
+    PSNAP_WIRE_V3, ProcSnapHeader, RoaringContainerHdr, RoaringContainerKind, SEG_FLAG_EXEC, SEG_FLAG_READ,
     SEG_FLAG_SHARED, SEG_FLAG_VENTI_BACKED, SEG_FLAG_WRITE, SnapFdPayload, SnapFdRecord,
     validate_dirty_segment_set,
 };
+use port::principal;
 use port::proc_mig::{
-    MIG_NOT_SUPPORTED, NON_MIGRATABLE, NsMountEntry, ProcDirtyData, ProcMigHooks, ProcSnapData,
-    ProcSnapThread, SNAP_NOT_FROZEN, encode_proc_dirty, encode_proc_snap,
+    AeadStageRecord, ESNAPTOOBIG, MIG_NOT_SUPPORTED, MigSegmentsLayout, NON_MIGRATABLE,
+    NS_FLAG_KNOWN_MASK, NsMountEntry, ProcDirtyData, ProcMigHooks, ProcSnapData, ProcSnapThread,
+    SNAP_NOT_FROZEN, encode_identified, encode_proc_dirty, encode_proc_snap,
 };
 
 const PID: u64 = 7;
 const PID_PRIVATE: u64 = 8;
 const PID_NOSWAP: u64 = 9;
+const PID_ROUTE: u64 = 77;
 
 // ---------------------------------------------------------------------------
 // The scripted arch-side migration hooks
@@ -46,15 +55,53 @@ struct MockProc {
     shootdowns: u32,
 }
 
+type RestoreRecord = (u64, ProcSnapData, Option<principal::Principal>, Option<Vec<u8>>);
+
 struct MockState {
     procs: BTreeMap<u64, MockProc>,
+    next_container: u64,
+    mem_reads: Vec<(u64, u64, usize)>,
+    mem_writes: Vec<(u64, u64, Vec<u8>)>,
+    aead_staged: Vec<(u64, AeadStageRecord)>,
+    installed_layouts: Vec<(u64, MigSegmentsLayout)>,
+    restores: Vec<RestoreRecord>,
+    commits: Vec<u64>,
+    reaps: Vec<u64>,
 }
 
 struct MockHooks {
     state: Mutex<MockState>,
 }
 
-static MOCK: MockHooks = MockHooks { state: Mutex::new(MockState { procs: BTreeMap::new() }) };
+static MOCK: MockHooks = MockHooks {
+    state: Mutex::new(MockState {
+        procs: BTreeMap::new(),
+        next_container: 5000,
+        mem_reads: Vec::new(),
+        mem_writes: Vec::new(),
+        aead_staged: Vec::new(),
+        installed_layouts: Vec::new(),
+        restores: Vec::new(),
+        commits: Vec::new(),
+        reaps: Vec::new(),
+    }),
+};
+
+static HOOKS_READY: Once = Once::new();
+
+fn ensure_mock_hooks() {
+    HOOKS_READY.call_once(|| port::proc_mig::set_hooks(&MOCK));
+}
+
+fn mock_layout_for(segments: &[DirtySegmentDesc]) -> MigSegmentsLayout {
+    MigSegmentsLayout {
+        segments: segments.to_vec(),
+        heap: (0x2000 * 4096, 0x2040 * 4096),
+        stack: (0x7000_0000, 0x7100_0000),
+        tos: (0x7fff_f000, 0x8000_0000),
+        entry: 0x1000,
+    }
+}
 
 impl ProcMigHooks for MockHooks {
     fn set_dirty_tracking(&self, pid: u64, enabled: bool) -> port::Result<()> {
@@ -125,7 +172,90 @@ impl ProcMigHooks for MockHooks {
                 spec: b"/n/local".to_vec(),
                 mount_point: b"/n".to_vec(),
             }],
+            ext: None,
         })
+    }
+
+    fn create_mig_container(&self) -> port::Result<u64> {
+        let mut st = self.state.lock().unwrap();
+        st.next_container += 1;
+        Ok(st.next_container)
+    }
+
+    fn read_proc_mem(&self, pid: u64, offset: u64, dst: &mut [u8]) -> port::Result<usize> {
+        let mut st = self.state.lock().unwrap();
+        if !st.procs.contains_key(&pid) {
+            return Err("mock: no such process");
+        }
+        st.mem_reads.push((pid, offset, dst.len()));
+        dst.fill(0x5A);
+        Ok(dst.len())
+    }
+
+    fn write_proc_mem(&self, pid: u64, offset: u64, src: &[u8]) -> port::Result<usize> {
+        let mut st = self.state.lock().unwrap();
+        if !st.procs.contains_key(&pid) {
+            return Err("mock: no such process");
+        }
+        st.mem_writes.push((pid, offset, src.to_vec()));
+        Ok(src.len())
+    }
+
+    fn stage_aead_page(&self, pid: u64, rec: &AeadStageRecord) -> port::Result<()> {
+        let mut st = self.state.lock().unwrap();
+        if !st.procs.contains_key(&pid) {
+            return Err("mock: no such process");
+        }
+        st.aead_staged.push((pid, rec.clone()));
+        Ok(())
+    }
+
+    fn read_mig_segments(&self, pid: u64) -> port::Result<MigSegmentsLayout> {
+        let st = self.state.lock().unwrap();
+        let p = st.procs.get(&pid).ok_or("mock: no such process")?;
+        Ok(mock_layout_for(&p.segments))
+    }
+
+    fn install_mig_segments(&self, pid: u64, layout: &MigSegmentsLayout) -> port::Result<()> {
+        let mut st = self.state.lock().unwrap();
+        if !st.procs.contains_key(&pid) {
+            return Err("mock: no such process");
+        }
+        st.installed_layouts.push((pid, layout.clone()));
+        Ok(())
+    }
+
+    fn restore_proc_snap(
+        &self,
+        pid: u64,
+        snap: &ProcSnapData,
+        principal: Option<principal::Principal>,
+        login_bytes: Option<&[u8]>,
+    ) -> port::Result<()> {
+        let mut st = self.state.lock().unwrap();
+        if !st.procs.contains_key(&pid) {
+            return Err("mock: no such process");
+        }
+        st.restores.push((pid, snap.clone(), principal, login_bytes.map(|b| b.to_vec())));
+        Ok(())
+    }
+
+    fn commit_mig_container(&self, pid: u64) -> port::Result<()> {
+        let mut st = self.state.lock().unwrap();
+        if !st.procs.contains_key(&pid) {
+            return Err("mock: no such process");
+        }
+        st.commits.push(pid);
+        Ok(())
+    }
+
+    fn reap_frozen_group(&self, pid: u64) -> port::Result<()> {
+        let mut st = self.state.lock().unwrap();
+        if !st.procs.contains_key(&pid) {
+            return Err("mock: no such process");
+        }
+        st.reaps.push(pid);
+        Ok(())
     }
 }
 
@@ -279,11 +409,11 @@ fn ctl_write(pid: u64, text: &[u8]) -> port::Result<u64> {
 // The pid directory listing asks the proc hooks for status/args lengths;
 // this binary's fake table is the three migration pids.
 fn hook_list() -> Vec<u64> {
-    vec![PID, PID_PRIVATE, PID_NOSWAP]
+    vec![PID, PID_PRIVATE, PID_NOSWAP, PID_ROUTE]
 }
 
 fn hook_info(pid: u64, lend: &mut dyn FnMut(devproc::ProcInfo<'_>)) -> bool {
-    if ![PID, PID_PRIVATE, PID_NOSWAP].contains(&pid) {
+    if ![PID, PID_PRIVATE, PID_NOSWAP, PID_ROUTE].contains(&pid) {
         return false;
     }
     lend(devproc::ProcInfo { name: b"mig", user: b"glenda", state: "Running", args: b"mig\0", pri: 0 });
@@ -316,6 +446,7 @@ fn proc_mig_ctl_dirty_snap_surface() {
     seed_proc(PID, PROC_SEC_RFCKEY, vec![0x2000, 0x2007, 0x203F]);
     seed_proc(PID_PRIVATE, PROC_SEC_PRIVATE, vec![0x2001]);
     seed_proc(PID_NOSWAP, PROC_SEC_NOSWAP, vec![0x2002]);
+    seed_proc(PID_ROUTE, 0, vec![0x2000]);
 
     // -- Before the arch backend registers, the migration files are absent
     //    from the listing, walkable by name, and read cleanly as unsupported.
@@ -331,18 +462,41 @@ fn proc_mig_ctl_dirty_snap_surface() {
     assert_eq!(read_snapshot(&mut unsupported), Err(MIG_NOT_SUPPORTED));
     assert_eq!(ctl_write(PID, b"dirtylog on"), Err(MIG_NOT_SUPPORTED));
 
-    port::proc_mig::set_hooks(&MOCK);
+    let root = devproc::attach();
+    let mut root_rd = devproc::open(&root, OREAD).expect("open root");
+    let mut rbuf = [0u8; 8192];
+    let n = devproc::read(&mut root_rd, &mut rbuf, u64::MAX).expect("root listing");
+    let root_names: Vec<String> = parse_dir(&rbuf[..n as usize]).into_iter().map(|e| e.0).collect();
+    assert!(!root_names.iter().any(|n| n == "migclone"), "migclone hidden without hooks");
+    let migclone = devproc::walk(&root, b"migclone").expect("migclone walks by name");
+    assert_eq!(devproc::open(&migclone, OREAD).err(), Some(MIG_NOT_SUPPORTED));
+    let mut unsupported = open_pid_file(PID, b"mem", OREAD);
+    assert_eq!(read_snapshot(&mut unsupported), Err(MIG_NOT_SUPPORTED));
 
-    // -- With hooks the pid dir advertises the binary pair, read-only.
+    ensure_mock_hooks();
+
+    // -- With hooks the pid dir advertises the binary pair plus slots 9..=11.
     let entries = pid_listing(PID);
     let names: Vec<&str> = entries.iter().map(|e| e.0.as_str()).collect();
-    assert_eq!(names, ["args", "ctl", "dirty", "note", "notepg", "ns", "snap", "status"]);
+    assert_eq!(
+        names,
+        ["aead_stage", "args", "ctl", "dirty", "mem", "note", "notepg", "ns", "segments", "snap", "status"]
+    );
     let dirty_entry = entries.iter().find(|e| e.0 == "dirty").unwrap();
     let snap_entry = entries.iter().find(|e| e.0 == "snap").unwrap();
+    let aead_entry = entries.iter().find(|e| e.0 == "aead_stage").unwrap();
+    let mem_entry = entries.iter().find(|e| e.0 == "mem").unwrap();
+    let seg_entry = entries.iter().find(|e| e.0 == "segments").unwrap();
     assert_eq!(dirty_entry.2, 0o400, "dirty is read-only");
     assert_eq!(snap_entry.2, 0o600, "snap is the frozen image");
+    assert_eq!(aead_entry.2, 0o200, "aead_stage is write-only");
+    assert_eq!(mem_entry.2, 0o600);
+    assert_eq!(seg_entry.2, 0o600);
     assert_eq!(dirty_entry.1, PID * 16 + 5);
     assert_eq!(snap_entry.1, PID * 16 + 6);
+    assert_eq!(mem_entry.1, PID * 16 + 9);
+    assert_eq!(aead_entry.1, PID * 16 + 10);
+    assert_eq!(seg_entry.1, PID * 16 + 11);
     let dirty_chan =
         devproc::walk(&devproc::walk(&devproc::attach(), b"7").expect("pid dir"), b"dirty")
             .expect("dirty walks");
@@ -472,6 +626,142 @@ fn proc_mig_ctl_dirty_snap_surface() {
         assert_eq!(mock_proc(pid).2, 0, "refused before touching page tables");
         let mut s = open_pid_file(pid, b"snap", OREAD);
         assert_eq!(read_snapshot(&mut s), Err(NON_MIGRATABLE));
+    }
+
+    // -- /proc/migclone: listed only with hooks, mints a target container.
+    let root = devproc::attach();
+    let mut root_rd = devproc::open(&root, OREAD).expect("open root");
+    let n = devproc::read(&mut root_rd, &mut rbuf, u64::MAX).expect("root listing");
+    let root_entries = parse_dir(&rbuf[..n as usize]);
+    let mig_entry = root_entries.iter().find(|e| e.0 == "migclone").expect("migclone listed");
+    assert_eq!(mig_entry.1, 1, "MIGCLONE_QID_PATH");
+    assert_eq!(mig_entry.2, 0o600);
+    let migclone = devproc::walk(&root, b"migclone").expect("walk migclone");
+    assert!(devproc::open(&migclone, OWRITE).is_err(), "migclone is read-only");
+    let mut mc = devproc::open(&migclone, OREAD).expect("open migclone");
+    assert_eq!(mc.qid.path, MIGCLONE_OPEN_BASE + 5001);
+    let mut mbuf = [0u8; 32];
+    let n = devproc::read(&mut mc, &mut mbuf, 0).expect("read migclone");
+    assert_eq!(&mbuf[..n as usize], b"5001\n");
+
+    // -- /proc/<pid>/mem: aligned 4 KiB read/write dispatch.
+    let mut mem_r = open_pid_file(PID_ROUTE, b"mem", OREAD);
+    let mut page = vec![0u8; 4096];
+    assert_eq!(devproc::read(&mut mem_r, &mut page, 0x2000).expect("mem read"), 4096);
+    assert!(page.iter().all(|&b| b == 0x5A));
+    assert_eq!(
+        devproc::read(&mut mem_r, &mut page, 0x2001),
+        Err("devproc: mem offset must be 4096-aligned")
+    );
+    assert!(devproc::read(&mut mem_r, &mut page[..4095], 0).is_err());
+    assert!(devproc::read(&mut mem_r, &mut page[..0], 0).is_err());
+    let mut mem_w = open_pid_file(PID_ROUTE, b"mem", OWRITE);
+    mem_w.offset = 0x3000;
+    let payload = vec![0x77u8; 4096];
+    assert_eq!(devproc::write(&mut mem_w, &payload).expect("mem write"), 4096);
+    mem_w.offset = 0x3001;
+    assert_eq!(devproc::write(&mut mem_w, &payload), Err("devproc: mem offset must be 4096-aligned"));
+    mem_w.offset = 0x4000;
+    assert!(devproc::write(&mut mem_w, &payload[..100]).is_err());
+    {
+        let st = MOCK.state.lock().unwrap();
+        assert!(st.mem_reads.contains(&(PID_ROUTE, 0x2000, 4096)));
+        assert!(st.mem_writes.contains(&(PID_ROUTE, 0x3000, payload)));
+    }
+
+    // -- aead_stage: write-only AeadStageRecord dispatch.
+    let aead = AeadStageRecord {
+        vpage: 0x2000,
+        session_id: 3,
+        key_gen: 1,
+        seq_nonce: 9,
+        pkt_page_idx: 2,
+        round: 4,
+        ciphertext: core::array::from_fn(|i| (i % 251) as u8),
+    };
+    let aead_bytes = aead.to_bytes().unwrap();
+    let mut aw = open_pid_file(PID_ROUTE, b"aead_stage", OWRITE);
+    assert_eq!(devproc::write(&mut aw, &aead_bytes).expect("stage aead"), aead_bytes.len() as u64);
+    assert!(devproc::write(&mut aw, &aead_bytes[..aead_bytes.len() - 1]).is_err());
+    let ar = devproc::walk(&devproc::walk(&root, PID_ROUTE.to_string().as_bytes()).unwrap(), b"aead_stage")
+        .unwrap();
+    assert!(devproc::open(&ar, OREAD).is_err(), "aead_stage is write-only");
+    {
+        let st = MOCK.state.lock().unwrap();
+        assert!(st.aead_staged.contains(&(PID_ROUTE, aead)));
+    }
+
+    // -- segments: encode/decode MigSegmentsLayout dispatch.
+    let layout = mock_layout_for(&[text_segment(), heap_segment()]);
+    let layout_bytes = layout.to_bytes().unwrap();
+    let mut sw = open_pid_file(PID_ROUTE, b"segments", OWRITE);
+    assert_eq!(
+        devproc::write(&mut sw, &layout_bytes).expect("install segments"),
+        layout_bytes.len() as u64
+    );
+    assert!(devproc::write(&mut sw, &layout_bytes[..layout_bytes.len() - 1]).is_err());
+    let mut sr = open_pid_file(PID_ROUTE, b"segments", OREAD);
+    let mut sbuf = vec![0u8; 4096];
+    let n = devproc::read(&mut sr, &mut sbuf, 0).expect("read segments");
+    assert_eq!(&sbuf[..n as usize], layout_bytes.as_slice());
+    {
+        let st = MOCK.state.lock().unwrap();
+        assert!(st.installed_layouts.contains(&(PID_ROUTE, layout)));
+    }
+
+    // -- snap write: v2 and v3 restore dispatch, single-write bound.
+    let snap_data = ProcSnapData {
+        arch: MigArch::X86_64,
+        pid: 4242,
+        sec_flags: 0,
+        frozen: true,
+        threads: vec![ProcSnapThread { slot: 0, regs: vec![9; 8], stack: Vec::new() }],
+        fds: Vec::new(),
+        ns_mounts: vec![NsMountEntry {
+            mount_slot: 1,
+            flags: NS_FLAG_KNOWN_MASK & 0x0037,
+            spec: b"/n".to_vec(),
+            mount_point: b"/n".to_vec(),
+        }],
+        ext: None,
+    };
+    let snap_bytes = encode_proc_snap(&snap_data).unwrap();
+    let mut snap_w = open_pid_file(PID_ROUTE, b"snap", OWRITE);
+    assert_eq!(
+        devproc::write(&mut snap_w, &snap_bytes).expect("restore v2 snap"),
+        snap_bytes.len() as u64
+    );
+    assert!(devproc::write(&mut snap_w, &snap_bytes[..snap_bytes.len() - 1]).is_err());
+    let big = vec![0u8; MAX_SNAP_BYTES as usize + 1];
+    assert_eq!(devproc::write(&mut snap_w, &big), Err(ESNAPTOOBIG));
+
+    let block = test_login_block();
+    let principal = ParsedLogin::decode(&block).unwrap().login;
+    principal::bind_migrated(9001, &block).unwrap();
+    let v3 = encode_identified(&snap_data, PSNAP_WIRE_V3, Some(principal)).unwrap();
+    let mut snap_w3 = open_pid_file(PID_ROUTE, b"snap", OWRITE);
+    assert_eq!(devproc::write(&mut snap_w3, &v3).expect("restore v3 snap"), v3.len() as u64);
+    principal::exit(9001);
+    {
+        let st = MOCK.state.lock().unwrap();
+        let v2 = st.restores.iter().find(|r| r.0 == PID_ROUTE && r.2.is_none()).expect("v2 restore");
+        assert_eq!(v2.1, snap_data);
+        assert_eq!(v2.3, None);
+        let v3r = st.restores.iter().find(|r| r.0 == PID_ROUTE && r.2.is_some()).expect("v3 restore");
+        assert_eq!(v3r.1, snap_data);
+        assert_eq!(v3r.2, Some(principal));
+        assert_eq!(v3r.3.as_deref(), Some(block.as_slice()));
+    }
+
+    // -- ctl commit/reap verbs.
+    assert_eq!(ctl_write(PID_ROUTE, b"commit").expect("commit"), 6);
+    assert_eq!(ctl_write(PID_ROUTE, b"reap").expect("reap"), 4);
+    assert_eq!(ctl_write(PID_ROUTE, b"commit now"), Err("devproc: malformed ctl write"));
+    assert_eq!(ctl_write(PID_ROUTE, b"reap now"), Err("devproc: malformed ctl write"));
+    {
+        let st = MOCK.state.lock().unwrap();
+        assert!(st.commits.contains(&PID_ROUTE));
+        assert!(st.reaps.contains(&PID_ROUTE));
     }
 }
 
@@ -632,6 +922,7 @@ fn proc_snap_encoder_fail_closed() {
         threads: vec![ProcSnapThread { slot: 0, regs: vec![1; 8], stack: Vec::new() }],
         fds: vec![snap_fd_local()],
         ns_mounts: Vec::new(),
+        ext: None,
     };
     let blob = encode_proc_snap(&frozen).expect("a frozen snapshot encodes");
     let hdr = ProcSnapHeader::decode(&blob[..ProcSnapHeader::LEN]).unwrap();
@@ -660,9 +951,72 @@ fn proc_snap_encoder_fail_closed() {
     let mut bad_mount = frozen.clone();
     bad_mount.ns_mounts.push(NsMountEntry {
         mount_slot: 1,
-        flags: 1,
+        flags: 0x0008,
         spec: b"x".to_vec(),
         mount_point: b"y".to_vec(),
     });
     assert_eq!(encode_proc_snap(&bad_mount), Err("proc_mig: unknown mount-namespace flags"));
+
+    let mut good_mount = frozen.clone();
+    good_mount.ns_mounts.push(NsMountEntry {
+        mount_slot: 1,
+        flags: 0x0003 | 0x0004 | 0x0010 | 0x0020 | (1 << 8),
+        spec: b"x".to_vec(),
+        mount_point: b"y".to_vec(),
+    });
+    assert!(encode_proc_snap(&good_mount).is_ok());
+}
+
+fn test_login_block() -> Vec<u8> {
+    let domain = Domain([0xab; 16]);
+    let uid = Uid::new(9007199254740993).unwrap();
+    let fields = CertificateFields {
+        reference: CertificateRef {
+            domain,
+            issuer_id: IssuerId::new([4; 16]).unwrap(),
+            serial: Serial::new(4294967298).unwrap(),
+        },
+        subject: Subject::User(uid),
+        issuer_kid: KeyId::new(1).unwrap(),
+        valid_from: 1,
+        expires: 12,
+        static_x25519_pub: [11; 32],
+    };
+    let groups = IdSet64::from_sorted_unique(&[0, 63, 64, 4294967297]).unwrap();
+    let leaf = BundledCertificate::sign(fields, &groups, &[33; 32]).unwrap();
+    let credential = ParsedCredential::new(leaf, None).unwrap();
+    ParsedLogin::encode(&credential, SessionId([1; 16]), domain, &groups).unwrap()
+}
+
+#[test]
+fn pipe_snapshot_helpers_round_trip_queues_and_closed_flags() {
+    use port::devpipe::{PIPE_Q_CAP, Pipe};
+    let p = Pipe::from_snapshot(b"hello", b"world", false, false).unwrap();
+    assert_eq!(p.snapshot_queues(), (b"hello".to_vec(), b"world".to_vec(), false, false));
+    let p = Pipe::from_snapshot(b"left", b"", true, false).unwrap();
+    assert_eq!(p.snapshot_queues(), (b"left".to_vec(), Vec::new(), true, false));
+    let p = Pipe::from_snapshot(&[], b"right", false, true).unwrap();
+    assert_eq!(p.snapshot_queues(), (Vec::new(), b"right".to_vec(), false, true));
+    let full = vec![0xCCu8; PIPE_Q_CAP];
+    assert!(Pipe::from_snapshot(&full, &full, false, false).is_ok());
+    assert!(Pipe::from_snapshot(&vec![0u8; PIPE_Q_CAP + 1], &[], false, false).is_err());
+    assert!(Pipe::from_snapshot(&[], &vec![0u8; PIPE_Q_CAP + 1], false, false).is_err());
+}
+
+#[test]
+fn principal_bind_migrated_binds_and_reaps_cleanly() {
+    let block = test_login_block();
+    let principal = ParsedLogin::decode(&block).unwrap().login;
+    assert_eq!(principal::bind_migrated(0, &block), Err(principal::EPID));
+    assert!(principal::bind_migrated(120, b"not a login").is_err());
+    assert_eq!(principal::bind_migrated(120, &block), Ok(principal));
+    assert_eq!(principal::for_snapshot(120), Ok(Some(principal)));
+    assert_eq!(principal::bind_migrated(120, &block), Err(principal::EALREADY));
+    assert_eq!(principal::bind_migrated(121, &block), Ok(principal));
+    assert_eq!(principal::for_snapshot(121), Ok(Some(principal)));
+    principal::exit(120);
+    assert_eq!(principal::for_snapshot(120), Ok(None));
+    assert_eq!(principal::for_snapshot(121), Ok(Some(principal)));
+    principal::exit(121);
+    assert_eq!(principal::for_snapshot(121), Ok(None));
 }

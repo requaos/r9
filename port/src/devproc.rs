@@ -78,8 +78,15 @@ const SLOT_DIRTY: u64 = 5;
 const SLOT_SNAP: u64 = 6;
 const SLOT_NOTEPG: u64 = 7;
 const SLOT_NS: u64 = 8;
+pub const SLOT_MEM: u64 = 9;
+pub const SLOT_AEAD_STAGE: u64 = 10;
+pub const SLOT_SEGMENTS: u64 = 11;
 /// Slots per pid: the qid path is `pid * SLOTS + slot`.
 const SLOTS: u64 = 16;
+
+/// Root `/proc/migclone` qid path; opened chans carry `OPEN_BASE + pid`.
+pub const MIGCLONE_QID_PATH: u64 = 1;
+pub const MIGCLONE_OPEN_BASE: u64 = 1u64 << 60;
 
 /// The stat(5) wire's name for the root (the donor's procgen DEVDOTDOT
 /// name, "#p").
@@ -105,13 +112,16 @@ fn is_eve() -> bool {
 /// donor's default `p->procmode` (0640, proc.c); status is 0444.  args is
 /// read-only (0444) because there is no setargs operation. dirty/snap are binary
 /// files and are listed only when `ProcMigHooks` is registered.
-const PID_FILES: [(&[u8], u64, u32); 8] = [
+const PID_FILES: [(&[u8], u64, u32); 11] = [
+    (b"aead_stage", SLOT_AEAD_STAGE, 0o200),
     (b"args", SLOT_ARGS, 0o444),
     (b"ctl", SLOT_CTL, 0o640),
     (b"dirty", SLOT_DIRTY, 0o400),
+    (b"mem", SLOT_MEM, 0o600),
     (b"note", SLOT_NOTE, 0o640),
     (b"notepg", SLOT_NOTEPG, 0o640),
     (b"ns", SLOT_NS, 0o444),
+    (b"segments", SLOT_SEGMENTS, 0o600),
     (b"snap", SLOT_SNAP, 0o600),
     (b"status", SLOT_STATUS, 0o444),
 ];
@@ -119,7 +129,7 @@ const PID_FILES: [(&[u8], u64, u32); 8] = [
 /// Whether `slot` is one of the migration files hidden when no arch
 /// backend registered `ProcMigHooks`.
 fn is_mig_slot(slot: u64) -> bool {
-    matches!(slot, SLOT_DIRTY | SLOT_SNAP)
+    matches!(slot, SLOT_DIRTY | SLOT_SNAP | SLOT_MEM | SLOT_AEAD_STAGE | SLOT_SEGMENTS)
 }
 
 /// The arch-side note-post hook signature: validate the pid,
@@ -306,6 +316,14 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
         return Err("devproc: walk takes a single name component");
     }
     if c.qid.path == 0 {
+        if name == b"migclone" {
+            let mut nc =
+                Chan::new(DEV_PROC, Qid { path: MIGCLONE_QID_PATH, vers: 0, typ: QTFILE }, 0);
+            nc.path = c.path.clone();
+            nc.path.push(b'/');
+            nc.path.extend_from_slice(name);
+            return Ok(nc);
+        }
         // Root → per-process directory: the component must parse as a pid.
         if !name.iter().all(|b| b.is_ascii_digit()) {
             return Err("devproc: not a numeric process name");
@@ -349,6 +367,18 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
 /// note group on the chan, so later writes reach the group even after
 /// the process itself has gone (the donor's `c->pgrpid.vers`).
 pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
+    if c.qid.path == MIGCLONE_QID_PATH {
+        if mode != OREAD {
+            return Err("devproc: migclone opens OREAD only");
+        }
+        let hooks = proc_mig::hooks().ok_or(proc_mig::MIG_NOT_SUPPORTED)?;
+        let target = hooks.create_mig_container()?;
+        let path =
+            MIGCLONE_OPEN_BASE.checked_add(target).ok_or("devproc: migclone pid overflow")?;
+        let mut nc = Chan::new(c.dev, Qid { path, vers: 0, typ: QTFILE }, mode);
+        nc.path = c.path.clone();
+        return Ok(nc);
+    }
     let mut noteid = 0;
     if c.qid.typ == QTDIR {
         if mode != OREAD {
@@ -357,8 +387,9 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
     } else {
         let slot = c.qid.path % SLOTS;
         let ok = match slot {
-            SLOT_STATUS | SLOT_ARGS | SLOT_DIRTY | SLOT_SNAP | SLOT_NS => mode == OREAD,
-            SLOT_NOTE | SLOT_CTL | SLOT_NOTEPG => mode == OWRITE,
+            SLOT_STATUS | SLOT_ARGS | SLOT_DIRTY | SLOT_NS => mode == OREAD,
+            SLOT_NOTE | SLOT_CTL | SLOT_NOTEPG | SLOT_AEAD_STAGE => mode == OWRITE,
+            SLOT_SNAP | SLOT_MEM | SLOT_SEGMENTS => matches!(mode, OREAD | OWRITE),
             _ => false,
         };
         if !ok {
@@ -386,6 +417,16 @@ pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
     if c.qid.path == 0 {
         return write_stat_record(sb, ROOT_NAME, c.qid, 0x8000_0000 | 0o555, 0);
     }
+    if c.qid.path == MIGCLONE_QID_PATH || c.qid.path >= MIGCLONE_OPEN_BASE {
+        let length = if c.qid.path >= MIGCLONE_OPEN_BASE {
+            let pid = c.qid.path - MIGCLONE_OPEN_BASE;
+            let mut nbuf = [0u8; 20];
+            dec_into(&mut nbuf, pid).len() as u64 + 1
+        } else {
+            0
+        };
+        return write_stat_record(sb, b"migclone", c.qid, 0o600, length);
+    }
     if c.qid.typ == QTDIR {
         // The per-pid directory's name is the pid (decimal).
         let pid = c.qid.path / SLOTS;
@@ -400,7 +441,7 @@ pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
     let length = match slot {
         SLOT_STATUS => Served::Status.length(pid)?,
         SLOT_ARGS => Served::Args.length(pid)?,
-        SLOT_DIRTY | SLOT_SNAP => {
+        SLOT_DIRTY | SLOT_SNAP | SLOT_MEM | SLOT_AEAD_STAGE | SLOT_SEGMENTS => {
             if !proc_mig::is_supported() {
                 return Err(proc_mig::MIG_NOT_SUPPORTED);
             }
@@ -584,7 +625,18 @@ fn serve_at(content: &[u8], buf: &mut [u8], off: u64) -> u64 {
 /// offset (the pread convention).
 pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
     let off = if offset == u64::MAX { c.offset } else { offset };
-    let n = if c.qid.path == 0 {
+    let n = if c.qid.path == MIGCLONE_QID_PATH {
+        return Err("devproc: migclone not open");
+    } else if c.qid.path >= MIGCLONE_OPEN_BASE {
+        let target = c.qid.path - MIGCLONE_OPEN_BASE;
+        let mut nbuf = [0u8; 20];
+        let digits = dec_into(&mut nbuf, target);
+        let mut text = [0u8; 21];
+        let len = digits.len();
+        text[..len].copy_from_slice(digits);
+        text[len] = b'\n';
+        serve_at(&text[..len + 1], buf, off)
+    } else if c.qid.path == 0 {
         // The root listing: one entry per live pid (the list hook),
         // rebuilt per call (the table may change between reads).
         let hooks = proc_hooks()?;
@@ -595,6 +647,18 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
             let name = dec_into(&mut nbuf, pid);
             listing.resize(start + 41 + (2 + name.len()) + 3 * (2 + 6), 0);
             write_stat_record(&mut listing[start..], name, dir_qid(pid), 0x8000_0000 | 0o555, 0)?;
+        }
+        if proc_mig::is_supported() {
+            let name = b"migclone";
+            let start = listing.len();
+            listing.resize(start + 41 + (2 + name.len()) + 3 * (2 + 6), 0);
+            write_stat_record(
+                &mut listing[start..],
+                name,
+                Qid { path: MIGCLONE_QID_PATH, vers: 0, typ: QTFILE },
+                0o600,
+                0,
+            )?;
         }
         serve_at(&listing, buf, off)
     } else if c.qid.typ == QTDIR {
@@ -644,6 +708,23 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
                 serve_at(&blob, buf, off)
             }
             SLOT_NS => serve_at(&ns_text(c.qid.path / SLOTS)?, buf, off),
+            SLOT_MEM => {
+                if off % 4096 != 0 {
+                    return Err("devproc: mem offset must be 4096-aligned");
+                }
+                if buf.is_empty() || !buf.len().is_multiple_of(4096) {
+                    return Err("devproc: mem buffer must be a non-zero 4096-multiple");
+                }
+                let hooks = proc_mig::hooks().ok_or(proc_mig::MIG_NOT_SUPPORTED)?;
+                hooks.read_proc_mem(c.qid.path / SLOTS, off, buf)? as u64
+            }
+            SLOT_SEGMENTS => {
+                let hooks = proc_mig::hooks().ok_or(proc_mig::MIG_NOT_SUPPORTED)?;
+                let layout = hooks.read_mig_segments(c.qid.path / SLOTS)?;
+                let blob = layout.to_bytes()?;
+                serve_at(&blob, buf, off)
+            }
+            SLOT_AEAD_STAGE => return Err("devproc: aead_stage is write-only"),
             SLOT_NOTE | SLOT_NOTEPG => return Err("devproc: note files are write-only"),
             SLOT_CTL => return Err("devproc: ctl files are write-only"),
             _ => return Err("devproc: read of unknown file"),
@@ -678,6 +759,9 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
     if c.mode != OWRITE {
         return Err("devproc: per-process file not open for writing");
     }
+    if c.qid.path == MIGCLONE_QID_PATH || c.qid.path >= MIGCLONE_OPEN_BASE {
+        return Err("devproc: migclone is read-only");
+    }
     let pid = c.qid.path / SLOTS;
     match c.qid.path % SLOTS {
         SLOT_NOTE => {
@@ -703,6 +787,41 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
                 return Err("devproc: notepg not open");
             }
             (note_group_hooks()?.post)(c.noteid, buf);
+            Ok(buf.len() as u64)
+        }
+        SLOT_SNAP => {
+            if buf.len() > crate::migration_wire::MAX_SNAP_BYTES as usize {
+                return Err(proc_mig::ESNAPTOOBIG);
+            }
+            let hooks = proc_mig::hooks().ok_or(proc_mig::MIG_NOT_SUPPORTED)?;
+            let (snap, principal) = proc_mig::decode_proc_snap(buf)?;
+            let login_bytes = proc_mig::snapshot_login(buf)?;
+            hooks.restore_proc_snap(pid, &snap, principal, login_bytes)?;
+            Ok(buf.len() as u64)
+        }
+        SLOT_MEM => {
+            if !c.offset.is_multiple_of(4096) {
+                return Err("devproc: mem offset must be 4096-aligned");
+            }
+            if buf.is_empty() || !buf.len().is_multiple_of(4096) {
+                return Err("devproc: mem buffer must be a non-zero 4096-multiple");
+            }
+            let hooks = proc_mig::hooks().ok_or(proc_mig::MIG_NOT_SUPPORTED)?;
+            let n = hooks.write_proc_mem(pid, c.offset, buf)?;
+            c.offset =
+                c.offset.checked_add(n as u64).ok_or("devproc: mem offset overflow")?;
+            Ok(n as u64)
+        }
+        SLOT_AEAD_STAGE => {
+            let hooks = proc_mig::hooks().ok_or(proc_mig::MIG_NOT_SUPPORTED)?;
+            let rec = proc_mig::AeadStageRecord::decode(buf)?;
+            hooks.stage_aead_page(pid, &rec)?;
+            Ok(buf.len() as u64)
+        }
+        SLOT_SEGMENTS => {
+            let hooks = proc_mig::hooks().ok_or(proc_mig::MIG_NOT_SUPPORTED)?;
+            let layout = proc_mig::MigSegmentsLayout::decode(buf)?;
+            hooks.install_mig_segments(pid, &layout)?;
             Ok(buf.len() as u64)
         }
         SLOT_CTL => {
@@ -792,12 +911,28 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
                     hooks.freeze_group(pid)?;
                     Ok(buf.len() as u64)
                 }
-                Some("thaw") => {
+                    Some("thaw") => {
                     if arg.is_some() || extra.is_some() {
                         return Err("devproc: malformed ctl write");
                     }
                     let hooks = proc_mig::hooks().ok_or(proc_mig::MIG_NOT_SUPPORTED)?;
                     hooks.thaw_group(pid)?;
+                    Ok(buf.len() as u64)
+                }
+                Some("commit") => {
+                    if arg.is_some() || extra.is_some() {
+                        return Err("devproc: malformed ctl write");
+                    }
+                    let hooks = proc_mig::hooks().ok_or(proc_mig::MIG_NOT_SUPPORTED)?;
+                    hooks.commit_mig_container(pid)?;
+                    Ok(buf.len() as u64)
+                }
+                Some("reap") => {
+                    if arg.is_some() || extra.is_some() {
+                        return Err("devproc: malformed ctl write");
+                    }
+                    let hooks = proc_mig::hooks().ok_or(proc_mig::MIG_NOT_SUPPORTED)?;
+                    hooks.reap_frozen_group(pid)?;
                     Ok(buf.len() as u64)
                 }
                 _ => Err("devproc: unknown ctl verb"),

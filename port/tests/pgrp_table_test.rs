@@ -574,6 +574,7 @@ fn the_mount_snapshot_round_trips_through_the_migration_wire() {
         threads: vec![ProcSnapThread { slot: 0, regs: vec![1; 8], stack: Vec::new() }],
         fds: Vec::new(),
         ns_mounts: ns_mounts.clone(),
+        ext: None,
     };
     let blob = encode_proc_snap(&data).expect("the snapshot encodes");
     let hdr = ProcSnapHeader::decode(&blob[..ProcSnapHeader::LEN]).unwrap();

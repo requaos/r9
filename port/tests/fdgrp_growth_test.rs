@@ -316,6 +316,7 @@ fn a_grown_table_round_trips_through_the_snapshot() {
             threads: vec![ProcSnapThread { slot: 0, regs: vec![1; 8], stack: Vec::new() }],
             fds,
             ns_mounts: Vec::new(),
+            ext: None,
         };
         let blob = encode_proc_snap(&data).expect("the snapshot encodes");
         let hdr = ProcSnapHeader::decode(&blob[..ProcSnapHeader::LEN]).unwrap();

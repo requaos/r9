@@ -192,6 +192,7 @@ pub fn round_trip_snapshot(
             .collect(),
         fds: fds.to_vec(),
         ns_mounts: ns_mounts.to_vec(),
+        ext: None,
     };
     let bytes = port::proc_mig::encode_proc_snap(&data)?;
     decode_snapshot(&bytes)

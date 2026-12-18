@@ -187,17 +187,57 @@ pub(crate) fn hooks_for_test() -> Result<PipeHooks> {
 /// The pipe-id sequence (qid path bases) — 9k's pipealloc.path.
 static NEXT_ID: Lock<u64> = Lock::new("devpipeid", 1);
 
+fn next_pipe_id() -> u64 {
+    let node = LockNode::new();
+    let mut g = NEXT_ID.lock(&node);
+    let id = *g;
+    *g += 1;
+    id
+}
+
+impl Pipe {
+    /// The two queues' unread bytes and whether each end's read side is
+    /// closed, without draining or mutating the live pipe.
+    pub fn snapshot_queues(&self) -> (Vec<u8>, Vec<u8>, bool, bool) {
+        (
+            self.q[0].buf.iter().copied().collect(),
+            self.q[1].buf.iter().copied().collect(),
+            self.q[0].closed,
+            self.q[1].closed,
+        )
+    }
+
+    /// Reconstruct a pipe with pre-loaded queues and closed end flags.
+    pub fn from_snapshot(
+        q0: &[u8],
+        q1: &[u8],
+        end0_closed: bool,
+        end1_closed: bool,
+    ) -> Result<Pipe> {
+        if q0.len() > PIPE_Q_CAP || q1.len() > PIPE_Q_CAP {
+            return Err("devpipe: snapshot queue exceeds capacity");
+        }
+        let mut pipe = Pipe {
+            q: [PipeQueue::new(), PipeQueue::new()],
+            qref: [usize::from(!end0_closed), usize::from(!end1_closed)],
+            id: next_pipe_id(),
+            mnt_session: [None, None],
+        };
+        pipe.q[0].buf.extend(q0.iter().copied());
+        pipe.q[1].buf.extend(q1.iter().copied());
+        pipe.q[0].closed = end0_closed;
+        pipe.q[1].closed = end1_closed;
+        pipe.q[0].hungup = end1_closed;
+        pipe.q[1].hungup = end0_closed;
+        Ok(pipe)
+    }
+}
+
 /// attach: a FRESH pipe pair per attach (9k's pipeattach — two attaches
 /// never share).  Returns the pipe root dir chan carrying the Arc (the
 /// walk/open path clones it onto the end chans).
 pub fn attach() -> Chan {
-    let node = LockNode::new();
-    let id = {
-        let mut g = NEXT_ID.lock(&node);
-        let id = *g;
-        *g += 1;
-        id
-    };
+    let id = next_pipe_id();
     let pipe = Arc::new(Lock::new(
         "pipe",
         Pipe {

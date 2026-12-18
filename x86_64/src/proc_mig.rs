@@ -522,6 +522,7 @@ impl ProcMigHooks for Hooks {
             threads,
             fds,
             ns_mounts,
+            ext: None,
         })
     }
 }
@@ -777,6 +778,7 @@ mod tests {
             threads: vec![ProcSnapThread { slot: 0, regs: vec![1; 8], stack: Vec::new() }],
             fds: Vec::new(),
             ns_mounts: Vec::new(),
+            ext: None,
         };
         let err = port::proc_mig::encode_proc_snap(&snap).unwrap_err();
         assert_eq!(err, NON_MIGRATABLE);

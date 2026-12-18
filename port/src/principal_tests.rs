@@ -401,6 +401,7 @@ fn snapshot() -> ProcSnapData {
             spec: b"srv".to_vec(),
             mount_point: b"/n".to_vec(),
         }],
+        ext: None,
     }
 }
 
