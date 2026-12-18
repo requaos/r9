@@ -206,7 +206,7 @@ sites. Paths with no sites are omitted. `B` block · `F` function · `I` impl ·
 aarch64/src/aead_fault.rs B:34,41,56,74,104,124,133,140,146,153,169,179,194,238,243,269 F:25,96
 aarch64/src/allocator.rs B:19,52
 aarch64/src/cache.rs B:18,27,33
-aarch64/src/exec.rs B:609,931,955,971,994,1030,1046,1056,1084
+aarch64/src/exec.rs B:616,957,1023,1048,1084,1100,1110,1138
 aarch64/src/fault.rs B:239,454,673
 aarch64/src/fpu.rs B:212,232,246,252,346,391,404,433,470,520,538 F:206,226
 aarch64/src/io.rs B:26,37,49,60,73,83,93,103,113
@@ -233,7 +233,7 @@ aarch64/src/sharedseg.rs B:346,367,382,389,405,512,974,1230,1236,1358,1367,1446,
 aarch64/src/smp.rs B:209,214,225,234,249,273,289,403,451,519,534,572,588 E:279,436 A:167,257
 aarch64/src/swap_arch.rs B:52,69,130,140,205,224,495,513,532,539,558,699,757,1512,1686,1752,1782,1812,1920,3043,3062
 aarch64/src/swtch.rs E:56
-aarch64/src/syscall.rs B:1279
+aarch64/src/syscall.rs B:1361
 aarch64/src/textcopy.rs B:40,103,111,138,147,152,160,164,209,216,217,218,225 F:38,100
 aarch64/src/trap.rs B:41,63,82,95,108,121,132,212,239,398,662,674,738,805 F:658 E:17 A:393,657
 aarch64/src/usermem.rs B:176,189,218,224,236,261,295
@@ -282,12 +282,12 @@ sys/src/libstd_r9/overlay/files/std/src/os/r9/mod.rs F:400
 sys/src/libstd_r9/overlay/files/std/src/sys/alloc/r9.rs B:100,402,445,449,487,553,561,568,600,617,625,639,665,675 F:587,606,631,646 I:117,394,583 E:66
 sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/mod.rs B:185 F:50,59,71,79 I:158
 sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/raw.rs B:478,490,499,505,519,534,638,658,668,677,688,718,730,739,801,841,853,874,899,911,925,934,943,952,960,974,983,990,1000,1008,1015,1026,1033,1045,1056,1069,1088 F:200,219,239,260,282,306,337,354,371,389,408,430,516,530,556,605,655,755,779,908,921 A:199,218,238,259,281,305,336,353,370,388,407,429,555,604,754,778 P:559,608
-sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/rt.rs B:140,245,254,256,271,281,283,286,296,312,323,337,366,400,432,436,496,528,558,585,607,616,627 F:136,167,307,429 I:121,125 A:76
+sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/rt.rs B:140,265,275,277,290,292,304,306,321,331,334,337,347,363,374,388,417,451,483,487,547,579,609,636,658,667,678 F:136,187,358,480 I:121,125 A:76
 sys/src/libstd_r9/overlay/files/std/src/sys/thread_local/key/r9.rs B:70,77,87,109,119,166,172,175,178,206 F:105,116,126,190 P:30
 sys/src/libstd_r9/tests/stdsuite/alloc.rs B:107,117
 sys/src/libstd_r9/tests/stdsuite/env.rs B:15,24,42
 sys/src/libstd_r9/tests/stdsuite/os_r9.rs B:429,466
-sys/src/libstd_r9/tests/stdsuite/process.rs B:382,399,421,455,482
+sys/src/libstd_r9/tests/stdsuite/process.rs B:320,324,326,488,505,527,561,588
 tools/r9term/crates/r9term-android-ffi/src/android_host.rs B:246
 tools/r9term/crates/r9term-android-ffi/src/jni_bridge.rs B:130,393 A:91,110,143,154,166,185,203,217,234,253,270,341,354,364,376,412,434,446,476,488,502,518,531,548,568,583
 tools/r9term/crates/r9term-android-ffi/src/saf_fd.rs B:18,32,40 F:12
@@ -298,7 +298,7 @@ x86_64/src/cache.rs B:41,52
 x86_64/src/cpu.rs B:72,83,101,120,152,177,206,256,272,290,312,356,369,417,440,462 F:96,112,145,171,269,286,457
 x86_64/src/dat.rs B:179,196,512,520,536,576,593 F:505
 x86_64/src/directmap.rs B:623,637,704,713
-x86_64/src/exec.rs B:623,954,1740,1743,1849
+x86_64/src/exec.rs B:661,992,1815,1818,1924
 x86_64/src/fault.rs B:493
 x86_64/src/fpu.rs B:335,349,365,392,409,426,435,529,566,613,686,706,718,747,848,866,981 F:329,385
 x86_64/src/kstack.rs B:120,171,209,216
@@ -324,7 +324,7 @@ x86_64/src/sharedseg.rs B:346,354,362,380,487,1256,1387,1727,2098,2170,2174,2241
 x86_64/src/smp.rs B:146,184,190,201,312,330,352,372,410,422 E:115
 x86_64/src/swap_arch.rs B:57,74,345,353,415,431,744,749,926,986,3112,3328,3365,3399,3406,4150,4167
 x86_64/src/swtch.rs F:56,92 A:54,55
-x86_64/src/syscall.rs B:199,208,1298,2863,3752
+x86_64/src/syscall.rs B:201,216,1397,2988,3965
 x86_64/src/trap.rs B:67,141,635,658,703,713,750,768 F:59,153,182,227,255,421,508,579 A:150,151,180,181,225,226,253,254,419,420,506,507,577,578 P:52
 x86_64/src/uart16550.rs B:48,61,82,94
 x86_64/src/usermem.rs B:199,212,245,251,263,286,328
@@ -2481,3 +2481,51 @@ Existing sites whose lines moved or whose rows are refreshed by the merge:
 `aarch64/src/proc_mig.rs:106` (`with_leaf`), `x86_64/src/proc_mig.rs:367`
 (`leaf_at`), `x86_64/src/proc_mig.rs:727` (`capture_member_thread` 184-byte
 saved `Ureg` copy from a frozen member's off-CPU kstack).
+
+## Self-hosting P0 integration delta (Wave 1/2, 2026-12-18)
+
+This integration adds **7** audited blocks (4 in
+`sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/rt.rs`, 3 in
+`sys/src/libstd_r9/tests/stdsuite/process.rs`) and removes **1** block in
+`aarch64/src/exec.rs` (the two eager-stack copy blocks in `seed_user_pages`
+coalesce into the one `write_stack_bytes` block), net **+6** blocks.  No
+unsafe fn, impl, extern block, trait, attribute or fn pointer type is added
+or removed.
+
+`x86_64/` adds **zero** new unsafe sites: the five blocks in
+`x86_64/src/exec.rs` and five in `x86_64/src/syscall.rs` move lines only and
+their contents are unchanged.  `aarch64/src/syscall.rs` likewise adds zero
+unsafe sites (its single `sem_word` block moves to line 1361).
+`sys/src/libstd_r9/overlay/files/std/src/sys/process/r9.rs`,
+`sys/src/libstd_r9/examples/compilerprobe/src/{lib,main}.rs` and the new
+`tools/r9-toolchain/crates/r9-procmacro-srv` crate carry
+`#![forbid(unsafe_code)]` and contribute zero sites.  Every unsafe block in
+the touched files carries a `// SAFETY:` comment.
+
+| File:line | Target Arch | Invariant & Safety Justification |
+|---|---|---|
+| `aarch64/src/exec.rs:957` | `aarch64` | Tos `cyclefreq` write: `map_one_user_page` installed the writable kernel alias at `KZERO+pa` for the Tos page; the 8-byte field at offset 40 lies inside the 88-byte Tos at the foot of that page. |
+| `aarch64/src/exec.rs:1023` | `aarch64` | `write_stack_bytes` copy: the mapping record names a page `map_one_user_page` mapped r/w at `KZERO+pa`; `(at - page) + n <= PAGE_SIZE_4K` stays within that page alias; the source is an owned non-overlapping kernel slice. Consolidates the two former `seed_user_pages` copy blocks (net -1 block). |
+| `sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/rt.rs:275` | both | `segdetach(base)` on the failed `base.checked_add(stack)` cleanup path: the segment was attached a line ago and no pointer into it was taken. |
+| `sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/rt.rs:277` | both | `Packet::free(packet)` on the same cleanup path: no thread was made, so this process is the packet's last owner. |
+| `sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/rt.rs:290` | both | `segdetach(base)` on the failed `base.checked_sub(page)` guard-base cleanup path: the segment was attached a line ago and no pointer into it was taken. |
+| `sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/rt.rs:292` | both | `Packet::free(packet)` on the same cleanup path: no thread was made, so this process is the packet's last owner. |
+| `sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/rt.rs:321` | both | `rfork_stack(..., top, ...)` (`top` argument at line 324): `top` is the checked `base + stack`, page-rounded and 16-byte aligned, with the attached segment below `USTACKTOP`; the flags carry `RFPROC|RFMEM|RFNOWAIT|RFSTACK`; `thread_entry` takes the packet and never returns; no lock is held across the call. |
+| `sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/rt.rs:334` | both | `segdetach(guard_base)` after the fork: the guard was attached at the verified address and no pointer into it was taken on this side. |
+| `sys/src/libstd_r9/tests/stdsuite/process.rs:320` | both | Test-only `std::env::set_var("path", ...)`: the test process has one thread and nothing else reads or writes the environment while it changes. |
+| `sys/src/libstd_r9/tests/stdsuite/process.rs:324` | both | Test-only `std::env::set_var("path", value)` restore in the same single-threaded test process. |
+| `sys/src/libstd_r9/tests/stdsuite/process.rs:326` | both | Test-only `std::env::remove_var("path")` restore in the same single-threaded test process. |
+
+Existing sites whose lines moved or whose rows are refreshed by this
+integration:
+
+- `aarch64/src/exec.rs:616,1048,1084,1100,1110,1138` (shifted only) and
+  `aarch64/src/syscall.rs:1361` (shifted only).
+- `x86_64/src/exec.rs:661,992,1815,1818,1924` and
+  `x86_64/src/syscall.rs:201,216,1397,2988,3965` (shifted only; zero new or
+  modified blocks).
+- `sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/rt.rs:140,265,304,306,331,337,347,363,374,388,417,451,483,487,547,579,609,636,658,667,678`
+  (shifted existing blocks), plus moved `F`/`I`/`A` refs
+  `F:136,187,358,480`, `I:121,125`, `A:76`.
+- `sys/src/libstd_r9/tests/stdsuite/process.rs:488,505,527,561,588`
+  (existing test `fork` blocks, lines refreshed).

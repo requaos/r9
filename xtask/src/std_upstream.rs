@@ -410,7 +410,7 @@ pub fn pin(name: &str) -> Option<&'static Pin> {
 /// TCG runtime for longer tests. On timeout, process exits help distinguish a
 /// slow runner from a stalled guest.
 pub const PINS: &[(&str, Pin)] = &[
-    ("stdsuite", Pin::tests(600, 0, 149, 0, 15, 0)),
+    ("stdsuite", Pin::tests(600, 0, 156, 0, 16, 0)),
     ("ambiguous-hash_map", Pin::tests(600, 0, 0, 0, 0, 0)),
     ("builtin-clone", Pin::tests(600, 0, 1, 0, 0, 0)),
     ("create_dir_all_bare", Pin::tests(600, 0, 1, 0, 0, 0)),
@@ -1229,7 +1229,7 @@ mod tests {
         let capture = concat!(
             "% echo R9-SUITE-BEGIN'' stdsuite\r\nR9-SUITE-BEGIN stdsuite\r\n",
             "test result: okfault: rodata page-in va=0xe8000\r\n",
-            ". 149 passed; 0 failed; 15 ignored; 0 measured; 0 filtered outfault: text page-in va=0x6c000\r\n",
+            ". 156 passed; 0 failed; 16 ignored; 0 measured; 0 filtered outfault: text page-in va=0x6c000\r\n",
             "% echo R9-SUITE-END'' stdsuite 0\r\nR9-SUITE-END stdsuite 0\r\n",
             "% echo R9-SUITE-BEGIN'' ambiguous-hash_map\r\nR9-SUITE-BEGIN ambiguous-hash_map\r\n",
             "test result: fault: text page-in va=0x1e000\r\n",
@@ -1277,7 +1277,7 @@ mod tests {
         assert!(stdsuite.is_held(), "{}", stdsuite.why);
         assert_eq!(
             stdsuite.held,
-            format!("rc's `$status` 0; {}", Counts { passed: 149, failed: 0, ignored: 15, filtered: 0 })
+            format!("rc's `$status` 0; {}", Counts { passed: 156, failed: 0, ignored: 16, filtered: 0 })
         );
     }
 
