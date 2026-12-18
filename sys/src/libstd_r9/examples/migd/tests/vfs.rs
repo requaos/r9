@@ -2,29 +2,37 @@
 
 use std::io::{self, Read, Write};
 
+use crypto::identity::login::{ParsedLogin, SessionId};
+use crypto::identity::{
+    BundledCertificate, CertificateFields, CertificateRef, Domain, IssuerId, KeyId,
+    ParsedCredential, Serial, Subject, Uid,
+};
+use ds::idset64::IdSet64;
+use migd::engine::{BeginRequest, MigError, MigTarget};
 use migd::migration_wire::{
     MigArch, ProcSnapHeader, RECLAIM_FLAG_LIVE_SWAP, SnapFdPayload, SnapFdRecord, StatefulHandle,
     TreclaimBatchHdr, VolatilityClass,
 };
+use port::proc_mig::{MigSegmentsLayout, NsMountEntry, ProcSnapData, ProcSnapThread};
 use migd::sim::SimTarget;
 use migd::vfs::{MigFs, Node};
 use r9_9p::{Fid, Handler, Msg, NOFID, ORDWR, OWRITE};
 
-fn attach(fs: &mut MigFs<SimTarget>) -> Fid<Node> {
+fn attach<T: MigTarget>(fs: &mut MigFs<T>) -> Fid<Node> {
     let mut fid = Fid::new(0);
     let qid = fs.attach(&mut fid, b"glenda", b"/mnt/mig").expect("attach");
     fid.qid = qid;
     fid
 }
 
-fn walk(fs: &mut MigFs<SimTarget>, fid: &mut Fid<Node>, names: &[&[u8]]) {
+fn walk<T: MigTarget>(fs: &mut MigFs<T>, fid: &mut Fid<Node>, names: &[&[u8]]) {
     for name in names {
         let qid = fs.walk1(fid, name).expect("walk");
         fid.qid = qid;
     }
 }
 
-fn open(fs: &mut MigFs<SimTarget>, names: &[&[u8]], mode: u8) -> Fid<Node> {
+fn open<T: MigTarget>(fs: &mut MigFs<T>, names: &[&[u8]], mode: u8) -> Fid<Node> {
     let mut fid = attach(fs);
     walk(fs, &mut fid, names);
     let (qid, _) = fs.open(&mut fid, mode).expect("open");
@@ -32,7 +40,7 @@ fn open(fs: &mut MigFs<SimTarget>, names: &[&[u8]], mode: u8) -> Fid<Node> {
     fid
 }
 
-fn read_all(fs: &mut MigFs<SimTarget>, fid: &mut Fid<Node>) -> String {
+fn read_all<T: MigTarget>(fs: &mut MigFs<T>, fid: &mut Fid<Node>) -> String {
     let mut out = Vec::new();
     let mut offset = 0i64;
     loop {
@@ -47,7 +55,7 @@ fn read_all(fs: &mut MigFs<SimTarget>, fid: &mut Fid<Node>) -> String {
     String::from_utf8(out).expect("UTF-8")
 }
 
-fn write_all(fs: &mut MigFs<SimTarget>, fid: &mut Fid<Node>, data: &[u8]) {
+fn write_all<T: MigTarget>(fs: &mut MigFs<T>, fid: &mut Fid<Node>, data: &[u8]) {
     let n = fs.write(fid, 0, data).expect("write");
     assert_eq!(n as usize, data.len());
 }
@@ -458,4 +466,186 @@ fn a_snapshot_too_long_for_one_write_is_refused_naming_its_size() {
     assert!(err.contains(&format!("at most {MAX_SNAP_BYTES} bytes")), "{err}");
 
     write_all(&mut fs, &mut snap, &snapshot(8192, 8));
+}
+
+fn login_block() -> Vec<u8> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let domain = Domain([0xab; 16]);
+    let uid = Uid::new(9007199254740993).unwrap();
+    let fields = CertificateFields {
+        reference: CertificateRef {
+            domain,
+            issuer_id: IssuerId::new([4; 16]).unwrap(),
+            serial: Serial::new(4294967298).unwrap(),
+        },
+        subject: Subject::User(uid),
+        issuer_kid: KeyId::new(1).unwrap(),
+        valid_from: 1,
+        expires: 12,
+        static_x25519_pub: [11; 32],
+    };
+    let groups = IdSet64::from_sorted_unique(&[0, 63, 64, 4294967297]).unwrap();
+    let leaf = BundledCertificate::sign(fields, &groups, &[33; 32]).unwrap();
+    let credential = ParsedCredential::new(leaf, None).unwrap();
+    let mut sid = [0u8; 16];
+    sid[12..16].copy_from_slice(&n.to_le_bytes());
+    let block = ParsedLogin::encode(&credential, SessionId(sid), domain, &groups).unwrap();
+    port::principal::bind_migrated(100_000 + u64::from(n), &block).unwrap();
+    block
+}
+
+struct RecordingTarget {
+    inner: SimTarget,
+    segments: Vec<(u32, Vec<u8>)>,
+    raw_snapshots: Vec<(u32, Vec<u8>)>,
+}
+
+impl RecordingTarget {
+    fn new(arch: MigArch, free_ram_mb: u64) -> Self {
+        Self { inner: SimTarget::new(arch, free_ram_mb), segments: Vec::new(), raw_snapshots: Vec::new() }
+    }
+}
+
+impl MigTarget for RecordingTarget {
+    fn arch(&self) -> MigArch {
+        self.inner.arch()
+    }
+    fn free_ram_mb(&self) -> u64 {
+        self.inner.free_ram_mb()
+    }
+    fn node_id(&self) -> [u8; 16] {
+        self.inner.node_id()
+    }
+    fn alloc_session(&mut self) -> u32 {
+        self.inner.alloc_session()
+    }
+    fn begin_session(&mut self, sid: u32, req: &BeginRequest) -> Result<(), MigError> {
+        self.inner.begin_session(sid, req)
+    }
+    fn install_key(&mut self, sid: u32, generation: u32, key: [u8; 32]) -> Result<(), MigError> {
+        self.inner.install_key(sid, generation, key)
+    }
+    fn stage_page(
+        &mut self,
+        sid: u32,
+        seal: migd::PageSeal<'_>,
+    ) -> Result<(), MigError> {
+        self.inner.stage_page(sid, seal)
+    }
+    fn materialize_retiring_generation(
+        &mut self,
+        sid: u32,
+        generation: u32,
+    ) -> Result<usize, MigError> {
+        self.inner.materialize_retiring_generation(sid, generation)
+    }
+    fn install_snapshot(
+        &mut self,
+        sid: u32,
+        snapshot: &migd::ProcSnapshot,
+    ) -> Result<(), MigError> {
+        self.inner.install_snapshot(sid, snapshot)
+    }
+    fn install_segments(&mut self, sid: u32, bytes: &[u8]) -> Result<(), MigError> {
+        self.segments.push((sid, bytes.to_vec()));
+        Ok(())
+    }
+    fn install_snapshot_raw(&mut self, sid: u32, raw: &[u8]) -> Result<(), MigError> {
+        self.raw_snapshots.push((sid, raw.to_vec()));
+        self.inner.install_snapshot_raw(sid, raw)
+    }
+    fn reclaim(
+        &mut self,
+        sid: u32,
+        batch: &TreclaimBatchHdr,
+        entries: &[migd::migration_wire::ReclaimSwapEntry],
+        key: &[u8; 32],
+    ) -> Result<migd::migration_wire::RreclaimBatchHdr, MigError> {
+        self.inner.reclaim(sid, batch, entries, key)
+    }
+    fn commit(&mut self, sid: u32) -> Result<u32, MigError> {
+        self.inner.commit(sid)
+    }
+    fn abort(&mut self, sid: u32, reason: &str) -> Result<(), MigError> {
+        self.inner.abort(sid, reason)
+    }
+    fn session_status(&self, sid: u32) -> Option<migd::SessionStatus> {
+        self.inner.session_status(sid)
+    }
+    fn fault_decrypt(&mut self, sid: u32, vpage: u64) -> Result<Option<[u8; 4096]>, MigError> {
+        self.inner.fault_decrypt(sid, vpage)
+    }
+}
+
+#[test]
+fn segments_and_full_v3_raw_snapshot_are_forwarded_verbatim() {
+    use port::migration_wire::{DirtySegmentDesc, PSNAP_WIRE_V3, SEG_FLAG_EXEC, SEG_FLAG_READ};
+    use port::proc_mig::encode_identified;
+
+    let target = RecordingTarget::new(MigArch::X86_64, 4096);
+    let mut fs = MigFs::new(target);
+    let mut new = open(&mut fs, &[b"sessions", b"new"], OWRITE);
+    assert_eq!(read_all(&mut fs, &mut new), "sid 1\n");
+    write_all(
+        &mut fs,
+        &mut new,
+        format!(
+            "begin arch=x86_64 pid=42 sec_flags=0x0 mm_epoch=7 ram_pages=2 key={}\n",
+            key_hex()
+        )
+        .as_bytes(),
+    );
+
+    let layout = MigSegmentsLayout {
+        segments: vec![DirtySegmentDesc {
+            base_page: 0,
+            page_count: 2,
+            seg_flags: SEG_FLAG_READ | SEG_FLAG_EXEC,
+            volatility: VolatilityClass::Immutable,
+            backing_score: [0u8; 32],
+        }],
+        heap: (2 << 12, 3 << 12),
+        stack: (3 << 12, 4 << 12),
+        tos: (3 << 12, 4 << 12),
+        entry: 0x1000,
+    };
+    let layout_bytes = layout.to_bytes().expect("segments bytes");
+    let mut segments = open(&mut fs, &[b"sessions", b"1", b"segments"], OWRITE);
+    write_all(&mut fs, &mut segments, &layout_bytes);
+    assert_eq!(fs.target().segments, vec![(1, layout_bytes.clone())]);
+
+    let snapshot_data = ProcSnapData {
+        arch: MigArch::X86_64,
+        pid: 42,
+        sec_flags: 0,
+        frozen: true,
+        threads: vec![ProcSnapThread { slot: 0, regs: vec![0x11; 64], stack: vec![0x22; 16] }],
+        fds: Vec::new(),
+        ns_mounts: vec![NsMountEntry {
+            mount_slot: 1,
+            flags: 0,
+            spec: b"/n/local".to_vec(),
+            mount_point: b"/n".to_vec(),
+        }],
+        ext: None,
+    };
+    let block = login_block();
+    let principal = ParsedLogin::decode(&block).unwrap().login;
+    let raw = encode_identified(&snapshot_data, PSNAP_WIRE_V3, Some(principal)).unwrap();
+    let mut snap = open(&mut fs, &[b"sessions", b"1", b"snap"], OWRITE);
+    write_all(&mut fs, &mut snap, &raw);
+    assert_eq!(fs.target().raw_snapshots, vec![(1, raw)]);
+
+    let mut status_fid = open(&mut fs, &[b"sessions", b"1", b"status"], 0);
+    let status = read_all(&mut fs, &mut status_fid);
+    assert!(status.contains("state=Cutover"), "{status}");
+    let session = fs.target().inner.session(1).expect("session");
+    let stored = session.snapshot.as_ref().expect("snapshot");
+    assert_eq!(stored.threads[0].ureg, vec![0x11; 64]);
+    assert_eq!(stored.threads[0].fpu, vec![0x22; 16]);
+
+    let mut segments = open(&mut fs, &[b"sessions", b"1", b"segments"], 0);
+    assert!(fs.read(&mut segments, 0, &mut [0u8; 8]).is_err(), "segments is write-only");
 }

@@ -6,6 +6,7 @@
 //! /mnt/mig/sessions/new
 //! /mnt/mig/sessions/<sid>/ctl
 //! /mnt/mig/sessions/<sid>/mem
+//! /mnt/mig/sessions/<sid>/segments
 //! /mnt/mig/sessions/<sid>/snap
 //! /mnt/mig/sessions/<sid>/status
 //! ```
@@ -20,11 +21,11 @@ use std::collections::BTreeMap;
 
 use port::migration_wire::{
     MigArch, PROC_SEC_NOSWAP, PROC_SEC_PRIVATE, ProcSnapHeader, RECLAIM_FLAG_LIVE_SWAP,
-    RECLAIM_STATUS_COMMITTED, ReclaimSwapEntry, SnapFdPayload, SnapFdRecord, TreclaimBatchHdr,
+    RECLAIM_STATUS_COMMITTED, ReclaimSwapEntry, SnapFdPayload, TreclaimBatchHdr,
 };
 use r9_9p::{DMDIR, Fid, Handler, Qid, Result, Stat};
 
-use crate::engine::{BeginRequest, MigTarget, ProcSnapshot, SessionState, ThreadUreg};
+use crate::engine::{BeginRequest, MigTarget, ProcSnapshot, SessionState};
 use crate::pager_stage::{PAGE_SIZE, PageSeal};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -38,6 +39,7 @@ pub enum Node {
     Session(u32),
     SessionCtl(u32),
     SessionMem(u32),
+    SessionSegments(u32),
     SessionSnap(u32),
     SessionStatus(u32),
 }
@@ -59,6 +61,7 @@ impl Node {
             Node::SessionMem(sid) => 0x1002 + (*sid as u64) * 16,
             Node::SessionSnap(sid) => 0x1003 + (*sid as u64) * 16,
             Node::SessionStatus(sid) => 0x1004 + (*sid as u64) * 16,
+            Node::SessionSegments(sid) => 0x1005 + (*sid as u64) * 16,
         }
     }
 
@@ -75,6 +78,7 @@ impl Node {
             Node::SessionCtl(sid)
             | Node::SessionMem(sid)
             | Node::SessionSnap(sid)
+            | Node::SessionSegments(sid)
             | Node::SessionStatus(sid) => Some(Node::Session(*sid)),
         }
     }
@@ -166,6 +170,7 @@ impl<T: MigTarget> MigFs<T> {
             Node::Session(sid) => vec![
                 (b"ctl".to_vec(), Node::SessionCtl(*sid)),
                 (b"mem".to_vec(), Node::SessionMem(*sid)),
+                (b"segments".to_vec(), Node::SessionSegments(*sid)),
                 (b"snap".to_vec(), Node::SessionSnap(*sid)),
                 (b"status".to_vec(), Node::SessionStatus(*sid)),
             ],
@@ -429,68 +434,19 @@ impl<T: MigTarget> MigFs<T> {
         if data.len() < ProcSnapHeader::LEN {
             return Err("snap: shorter than ProcSnapHeader".to_string());
         }
-        let header = ProcSnapHeader::decode(data).map_err(|e| format!("snap: {e:?}"))?;
-        let total = header.stream_len();
-        let limit = port::migration_wire::MAX_SNAP_BYTES;
-        if total > limit as u64 {
-            return Err(format!("snap: snapshot is {total} bytes, over the {limit}-byte one-write limit"));
-        }
-        if (data.len() as u64) < total {
-            return Err(format!(
-                "snap: snapshot is {total} bytes but the write carried {}; it must arrive in one write of at most {limit} bytes",
-                data.len()
-            ));
-        }
-        let (fds, ns_start) = self.decode_fds(&header, data)?;
-        let ns_len = header.ns_blob_bytes as usize;
-        let ns_end =
-            ns_start.checked_add(ns_len).ok_or_else(|| "snap: ns_blob length overflow".to_string())?;
-        if ns_end > data.len() {
-            return Err("snap: ns_blob exceeds payload length".to_string());
-        }
-        let threads = (0..header.thread_count)
-            .map(|i| ThreadUreg { tid: i as u32, ureg: Vec::new(), fpu: Vec::new() })
-            .collect();
-        let snapshot = ProcSnapshot {
-            header,
-            threads,
-            fds,
-            ns_blob: data[ns_start..ns_end].to_vec(),
-            gpu: None,
-            vm: None,
-        };
-        self.target.install_snapshot(sid, &snapshot)?;
+        let snapshot =
+            crate::engine::decode_snapshot_raw(data).map_err(|e| format!("snap: {e}"))?;
+        self.target.install_snapshot_raw(sid, data)?;
         self.snapshots.insert(sid, snapshot);
         Ok(data.len() as u32)
     }
 
-    fn decode_fds(
-        &self,
-        header: &ProcSnapHeader,
-        data: &[u8],
-    ) -> Result<(Vec<SnapFdRecord>, usize)> {
-        let count = header.fd_count as usize;
-        let start = ProcSnapHeader::LEN
-            .checked_add(header.ureg_blob_bytes as usize)
-            .ok_or_else(|| "snap: ureg_blob length overflow".to_string())?;
-        let fds_bytes = count
-            .checked_mul(SnapFdRecord::LEN)
-            .ok_or_else(|| "snap: fd table size overflow".to_string())?;
-        let end = start
-            .checked_add(fds_bytes)
-            .ok_or_else(|| "snap: fd table offset overflow".to_string())?;
-        if end > data.len() {
-            return Err("snap: truncated fd/ureg payload".to_string());
-        }
-        let mut fds = Vec::with_capacity(count);
-        for i in 0..count {
-            let at = start + i * SnapFdRecord::LEN;
-            fds.push(
-                SnapFdRecord::decode(&data[at..])
-                    .map_err(|e| format!("snap: fd record {i}: {e:?}"))?,
-            );
-        }
-        Ok((fds, end))
+    fn install_segments_bytes(&mut self, sid: u32, data: &[u8]) -> Result<u32> {
+        self.require_session(sid)?;
+        port::proc_mig::MigSegmentsLayout::decode(data)
+            .map_err(|e| format!("segments: {e}"))?;
+        self.target.install_segments(sid, data)?;
+        Ok(data.len() as u32)
     }
 }
 
@@ -538,6 +494,7 @@ impl<T: MigTarget> Handler for MigFs<T> {
             Node::Session(sid) => match text {
                 "ctl" => Node::SessionCtl(*sid),
                 "mem" => Node::SessionMem(*sid),
+                "segments" => Node::SessionSegments(*sid),
                 "snap" => Node::SessionSnap(*sid),
                 "status" => Node::SessionStatus(*sid),
                 _ => return Err(format!("file does not exist: {text}")),
@@ -590,6 +547,7 @@ impl<T: MigTarget> Handler for MigFs<T> {
             }
             Node::NewSession => return Err("open sessions/new to allocate".to_string()),
             Node::SessionMem(_) => return Err("mem is write-only".to_string()),
+            Node::SessionSegments(_) => return Err("segments is write-only".to_string()),
             Node::SessionSnap(_) => return Err("snap is write-only".to_string()),
             _ => return Err("not a file".to_string()),
         };
@@ -613,6 +571,12 @@ impl<T: MigTarget> Handler for MigFs<T> {
                 self.session_ctl_write(sid, data)
             }
             Node::SessionMem(sid) => self.stage_mem(sid, offset, data),
+            Node::SessionSegments(sid) => {
+                if offset != 0 {
+                    return Err("segments: write from offset 0".to_string());
+                }
+                self.install_segments_bytes(sid, data)
+            }
             Node::SessionSnap(sid) => {
                 if offset != 0 {
                     return Err("snap: write from offset 0".to_string());
@@ -639,6 +603,7 @@ fn node_name(node: &Node) -> Vec<u8> {
         Node::Session(sid) => sid.to_string().into_bytes(),
         Node::SessionCtl(_) => b"ctl".to_vec(),
         Node::SessionMem(_) => b"mem".to_vec(),
+        Node::SessionSegments(_) => b"segments".to_vec(),
         Node::SessionSnap(_) => b"snap".to_vec(),
         Node::SessionStatus(_) => b"status".to_vec(),
     }
