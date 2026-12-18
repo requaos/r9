@@ -38,6 +38,7 @@ let
     "valid-sec-roads-mig.nix"
     "valid-bar-webfs-upas.nix"
     "valid-git-toolchain-users.nix"
+    "valid-service-enable-coverage.nix"
   ];
 
   negative = {

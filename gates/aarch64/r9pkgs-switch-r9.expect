@@ -165,27 +165,33 @@ stage version {version\.\.\.}
 at_prompt prompt
 
 if {$boot == 1} {
+    run check1 {r9-rebuild check --config /cfg/r9/configuration-gen1.nix --arch aarch64} {
+        {OK sysname=pkg01 domain=glenda\.r9 arch=aarch64 digest=[0-9a-f]{64} units=2}
+    }
     run switch1 {r9-rebuild switch --config /cfg/r9/configuration-gen1.nix --arch aarch64 --root / --apply} {
-        {OK gen=gen-0001 kept=0 stopped=0 reloaded=0 started=1}
+        {OK gen=gen-0001 kept=0 stopped=0 reloaded=0 started=2}
         {initrd-rebuild-required gen-0001}
-        {APPLIED kept=0 stopped=0 reloaded=0 started=1 session_pending=0}
-        {STATUS gen=gen-0001 .*units=discover}
+        {APPLIED kept=0 stopped=0 reloaded=0 started=2 session_pending=0}
+        {STATUS gen=gen-0001 .*units=crlsync,discover}
     }
     run current1 {cat /cfg/r9/current} {{gen-0001}}
     run_script gen1-checks {rc /cfg/r9/check-gen1.rc} {GEN1-CHECKS-OK}
 
+    run check2 {r9-rebuild check --config /cfg/r9/configuration-gen2.nix --arch aarch64} {
+        {OK sysname=pkg01 domain=glenda\.r9 arch=aarch64 digest=[0-9a-f]{64} units=2}
+    }
     run switch2 {r9-rebuild switch --config /cfg/r9/configuration-gen2.nix --arch aarch64 --root / --apply} {
-        {OK gen=gen-0002 kept=1 stopped=0 reloaded=0 started=0}
-        {APPLIED kept=1 stopped=0 reloaded=0 started=0 session_pending=0}
-        {STATUS gen=gen-0002 .*units=discover}
+        {OK gen=gen-0002 kept=2 stopped=0 reloaded=0 started=0}
+        {APPLIED kept=2 stopped=0 reloaded=0 started=0 session_pending=0}
+        {STATUS gen=gen-0002 .*units=crlsync,discover}
     }
     run current2 {cat /cfg/r9/current} {{gen-0002}}
     run_script gen2-checks {rc /cfg/r9/check-gen2.rc} {GEN2-CHECKS-OK}
 
     run rollback {r9-rebuild rollback --to gen-0001 --root / --apply} {
-        {Rolled back to gen-0001 kept=1 stopped=0 reloaded=0 started=0}
-        {APPLIED kept=1 stopped=0 reloaded=0 started=0 session_pending=0}
-        {STATUS gen=gen-0001 .*units=discover}
+        {Rolled back to gen-0001 kept=2 stopped=0 reloaded=0 started=0}
+        {APPLIED kept=2 stopped=0 reloaded=0 started=0 session_pending=0}
+        {STATUS gen=gen-0001 .*units=crlsync,discover}
     }
     run current3 {cat /cfg/r9/current} {{gen-0001}}
     run_script rollback-checks {rc /cfg/r9/check-rollback.rc} {ROLLBACK-CHECKS-OK}

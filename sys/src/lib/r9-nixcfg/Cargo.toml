@@ -19,6 +19,9 @@ rowan = { version = "0.15", default-features = false }
 # objects, matching the plan's zero-C/C++ userland contract.
 blake3 = { version = "1.8", default-features = false, features = ["std", "pure"] }
 
+[dev-dependencies]
+serde_json = "1"
+
 [profile.dev]
 panic = "abort"
 opt-level = 1

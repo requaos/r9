@@ -45,6 +45,7 @@ pub const POSITIVE_FIXTURES: &[&str] = &[
     "valid-sec-roads-mig.nix",
     "valid-bar-webfs-upas.nix",
     "valid-git-toolchain-users.nix",
+    "valid-service-enable-coverage.nix",
 ];
 
 pub const NEGATIVE_FIXTURES: &[(&str, &str)] = &[
