@@ -116,6 +116,86 @@ in
           default = true;
           description = "Keep /n/dom/<domain> mounted for live revoked.roar updates.";
         };
+        unhealthyAfterSec = mkOption {
+          type = types.ints.positive;
+          default = 30;
+          description = "Seconds without a heartbeat before a node is marked unhealthy.";
+        };
+        deadAfterSec = mkOption {
+          type = types.ints.positive;
+          default = 330;
+          description = "Seconds without a heartbeat before a node is marked dead.";
+        };
+        softUnionMounts = mkOption {
+          type = types.bool;
+          default = true;
+          description = "Keep healthy peer mounts active when a sibling node goes unhealthy.";
+        };
+        meshScale = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "Optional meshscale= boot token value.";
+        };
+      };
+    };
+
+    security = {
+      factotum = {
+        vaultPath = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "Absolute path or nvram:// URI for the factotum vault, never an inline secret.";
+        };
+        vaultVersion = mkOption {
+          type = types.enum [ "v1" "v2" ];
+          default = "v2";
+          description = "Factotum vault format version.";
+        };
+        noiseIkV2 = {
+          enable = mkOption {
+            type = types.bool;
+            default = true;
+            description = "Enable the Noise IK v2 handshake profile.";
+          };
+        };
+        autoReloadCrl = mkOption {
+          type = types.bool;
+          default = true;
+          description = "Reload revoked.roar CRL updates automatically.";
+        };
+        residentProfile = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "Optional resident key profile name.";
+        };
+        supervise = mkOption {
+          type = types.bool;
+          default = true;
+          description = "Run factotum under the supervisor.";
+        };
+      };
+
+      rbac = {
+        enable = mkOption {
+          type = types.bool;
+          default = false;
+          description = "Enable role-based access control enforcement.";
+        };
+        policyPath = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "Absolute path to the RBAC policy when enabled.";
+        };
+        trustKeyPath = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "Absolute path or 64-hex Ed25519 public key for RBAC trust.";
+        };
+        membershipPath = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "Absolute path or nvram:// URI for RBAC membership data.";
+        };
       };
     };
 
@@ -140,6 +220,122 @@ in
             type = types.ints.positive;
             default = 4;
           };
+          listenAddr = mkOption {
+            type = types.str;
+            default = "0.0.0.0:17039";
+            description = "migd 9P listener address.";
+          };
+          mode = mkOption {
+            type = types.enum [ "live" "sim" ];
+            default = "live";
+            description = "migd backend mode.";
+          };
+          maxPreCopyRounds = mkOption {
+            type = types.ints.positive;
+            default = 8;
+            description = "Maximum pre-copy rounds (1..=32).";
+          };
+          stopAndCopyThresholdPages = mkOption {
+            type = types.ints.positive;
+            default = 256;
+            description = "Dirty-page threshold for stop-and-copy.";
+          };
+          cutoverDeadlineMs = mkOption {
+            type = types.ints.positive;
+            default = 2000;
+            description = "Milliseconds budget for final cutover.";
+          };
+          allowV3Principal = mkOption {
+            type = types.bool;
+            default = true;
+            description = "Allow v3 principal migration handshakes.";
+          };
+          evacuateOnDrain = mkOption {
+            type = types.bool;
+            default = true;
+            description = "Evacuate live processes when the node drains.";
+          };
+        };
+      };
+
+      roads = {
+        enable = mkOption {
+          type = types.bool;
+          default = false;
+          description = "Run the roadssrv R9 roads authority daemon.";
+        };
+        listenAddr = mkOption {
+          type = types.str;
+          default = "tcp!*!17044";
+          description = "roadssrv listen address.";
+        };
+        issuerUrl = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "Issuer URL required when roadssrv is enabled.";
+        };
+        storePath = mkOption {
+          type = types.str;
+          default = "/cfg/r9/roads";
+          description = "Absolute path or nvram:// URI for the roads store.";
+        };
+        crlPublishIntervalSec = mkOption {
+          type = types.ints.positive;
+          default = 300;
+          description = "CRL publication interval in seconds.";
+        };
+      };
+
+      enrollsrv = {
+        enable = mkOption {
+          type = types.bool;
+          default = config.services.dmz.enroll.enable;
+          description = "Run the enrollment daemon; defaults to the DMZ enroll role.";
+        };
+        listenAddr = mkOption {
+          type = types.str;
+          default = "tcp!*!17038";
+          description = "enrollsrv listen address.";
+        };
+        ticketStorePath = mkOption {
+          type = types.str;
+          default = "/cfg/r9/enroll/tickets";
+          description = "Absolute path or nvram:// URI for the ticket store.";
+        };
+        certTtlHours = mkOption {
+          type = types.ints.positive;
+          default = 720;
+          description = "Issued certificate lifetime in hours.";
+        };
+        offlineV2 = {
+          enable = mkOption {
+            type = types.bool;
+            default = true;
+            description = "Enable offline v2 enrollment bundles.";
+          };
+        };
+      };
+
+      crlsync = {
+        enable = mkOption {
+          type = types.bool;
+          default = config.mesh.join.enable;
+          description = "Run crlsync; defaults to mesh join membership.";
+        };
+        pollIntervalSec = mkOption {
+          type = types.ints.positive;
+          default = 60;
+          description = "CRL poll interval in seconds.";
+        };
+        sources = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          description = "CRL source domains or directories.";
+        };
+        targetPath = mkOption {
+          type = types.str;
+          default = "/cfg/r9/revoked.roar";
+          description = "Absolute path or nvram:// URI for the synced CRL.";
         };
       };
 
@@ -207,6 +403,55 @@ in
         !config.services.dmz.enroll.enable
         || (config.mesh.authority.attenuatedGroups != [ ] && !leaked);
       message = "DMZ subordinate-enroll authority must declare non-empty attenuatedGroups disjoint from wheel/compute/storage/gpu";
+    }
+    {
+      code = "E_RBAC_POLICY_REQUIRED";
+      assertion =
+        !config.security.rbac.enable
+        || (config.security.rbac.policyPath != null && lib.hasPrefix "/" config.security.rbac.policyPath);
+      message = "security.rbac.policyPath must be an absolute path when security.rbac.enable is true";
+    }
+    {
+      code = "E_ROADS_ISSUER_REQUIRED";
+      assertion =
+        !config.services.roads.enable
+        || (config.services.roads.issuerUrl != null && config.services.roads.issuerUrl != "");
+      message = "services.roads.issuerUrl is required when services.roads.enable is true";
+    }
+    {
+      code = "E_DISCOVER_TIMEOUT_ORDER";
+      assertion = config.mesh.discover.deadAfterSec > config.mesh.discover.unhealthyAfterSec;
+      message = "mesh.discover.deadAfterSec must be greater than mesh.discover.unhealthyAfterSec";
+    }
+    {
+      code = "E_MIG_ROUNDS_RANGE";
+      assertion =
+        config.services.cpu.migration.maxPreCopyRounds >= 1
+        && config.services.cpu.migration.maxPreCopyRounds <= 32;
+      message = "services.cpu.migration.maxPreCopyRounds must be in 1..=32";
+    }
+    {
+      code = "E_INLINE_SECRET_FORBIDDEN";
+      assertion =
+        let
+          isRef = s: lib.hasPrefix "/" s || lib.hasPrefix "nvram://" s;
+        in
+        (config.security.factotum.vaultPath == null || isRef config.security.factotum.vaultPath)
+        && (
+          config.security.rbac.trustKeyPath == null
+          || isRef config.security.rbac.trustKeyPath
+          || isHexString 64 config.security.rbac.trustKeyPath
+        )
+        && (config.security.rbac.membershipPath == null || isRef config.security.rbac.membershipPath)
+        && (
+          config.security.rbac.policyPath == null
+          || config.security.rbac.enable
+          || isRef config.security.rbac.policyPath
+        )
+        && isRef config.services.roads.storePath
+        && isRef config.services.enrollsrv.ticketStorePath
+        && isRef config.services.crlsync.targetPath;
+      message = "security key/vault/token paths must be absolute paths or nvram:// URIs (or a 64-hex Ed25519 pubkey for trustKeyPath), never inline secrets";
     }
   ];
 }
