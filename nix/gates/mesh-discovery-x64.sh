@@ -121,7 +121,6 @@ export R9_MESH_VENUE=stream R9_MESH_SOCK
 export R9_NIC="virtio-net-pci-non-transitional"
 export R9_IPCONFIG="/amd64/bin/hipconfig"
 export R9_RAMFS="/amd64/bin/ramfs"
-export R9_HSLEEP="/amd64/bin/hsleep"
 export R9_FACTOTUM="/amd64/bin/factotum"
 export R9_A_FEED="$KEYS/a.feed" R9_B_FEED="$KEYS/b.feed"
 export R9_A_NODE="$ANODE" R9_B_NODE="$BNODE"
@@ -151,6 +150,9 @@ RC_B=${RC_B:-0}
 touch "$R9_STOP"
 wait "$A_PID" || RC_A=$?
 RC_A=${RC_A:-0}
+if [ "$RC_A" -ne 0 ] || [ "$RC_B" -ne 0 ]; then
+    cat "$A_LOG.stages" >&2
+fi
 [ "$RC_A" -eq 0 ] || err "mesh-discovery-x64: Node A failed (capture: $A_LOG)"
 if [ "$RC_B" -ne 0 ]; then
     cat "$B_LOG.stages" >&2

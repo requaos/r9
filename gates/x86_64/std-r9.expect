@@ -1139,7 +1139,7 @@ stage srv-ns-post-exists {srvtest: post_service of a name already posted: create
 stage srv-ns-post-refuses {srvtest: ok ns-post-refuses\r}
 stage srv-ns-openoptions-line {srvtest: in the ramfs a file asked 0600 is 600 and one unasked 664 \(its root is 0775\); in the kernel's service device, which keeps the bits, one unasked is 666; an /env file opened remove-on-close is there with its dup alive: true, and with the dup gone: true; a mode word reads 644 and takes 20000000600\r}
 stage srv-ns-openoptions {srvtest: ok ns-openoptions\r}
-stage srv-ns-close-on-exec-line {srvtest: cat's stdin from the file said `from a file of /tmp`; from the file opened close-on-exec `` \(the child's words on stderr: `cat: error reading <stdin>: pread: bad fd`\)\r}
+stage srv-ns-close-on-exec-line {srvtest: cat's stdin from the file said `from a file of /tmp`; from the file opened close-on-exec `` \(the child's words on stderr: `cat: error reading <stdin>: pread: bad fd \(os error [0-9]+\)`\)\r}
 stage srv-ns-close-on-exec {srvtest: ok ns-close-on-exec\r}
 stage srv-ns-mount-not-9p {srvtest: mount of a file that is no conversation: mount: fd is not a 9P connection \(os error [0-9]+\)\r}
 stage srv-ns-mount-auth {srvtest: mount with an auth fd: mount: auth fd unsupported this era \(D-02\) \(os error [0-9]+\)\r}

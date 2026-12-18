@@ -342,6 +342,19 @@ path = "/amd64/bin/discover"
 source = "rust"
 from = "target/std/x86_64/discover.elf"
 
+# Discovery creates the projection tree and checks service publication and removal.
+[[file]]
+path = "/amd64/bin/mkdir"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/test"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+mode = "0755"
+
 [[file]]
 path = "/amd64/bin/factotumtest"
 source = "rust"
@@ -508,6 +521,9 @@ mode = "0644"
 
 [[dir]]
 path = "/mnt"
+
+[[dir]]
+path = "/n"
 
 [[dir]]
 path = "/net"
