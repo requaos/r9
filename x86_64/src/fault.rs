@@ -186,6 +186,15 @@ pub fn user_fault(frame: &mut Ureg, cr2: u64) {
         unresolvable(frame, cr2, access);
     }
 
+    // Migration-staged sealed pages decrypt lazily on the first user fault.
+    if let Some(resolved) = crate::proc_mig::mig_aead_fault(&mut proc, va) {
+        if let Err(reason) = resolved {
+            println!("user fault: {reason}");
+            unresolvable(frame, cr2, "page-in");
+        }
+        return;
+    }
+
     // The image's pages — text, read-only data, initialised data — come
     // from its table: what each reads and what key it is
     // cached under are the table's word.
@@ -615,6 +624,12 @@ pub(crate) fn ensure_user_resident(
             }
         }
         let kind = proc.segments.as_ref().and_then(|segments| segments.classify(page));
+        if !mapped
+            && let Some(resolved) = crate::proc_mig::mig_aead_fault(proc, page)
+        {
+            resolved?;
+            mapped = true;
+        }
         match kind {
             // The image's read-only pages: a kernel write into one is
             // refused, and a kernel read pages it in as a fault would.
