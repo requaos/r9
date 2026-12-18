@@ -3,8 +3,10 @@
 //! fixtures here are this program again, each run by the test named in its
 //! `ignore` through libtest's own way (`support::again`).
 
+use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::r9::fs::OpenOptionsExt;
 use std::os::r9::{self, process::CommandExt};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -236,16 +238,120 @@ fn a_spawn_of_a_program_that_is_not_there_is_refused() {
     println!("a program that is not there: {err}");
 }
 
-/// `Command` resolves a bare name in the working directory without a `PATH` search.
+/// A bare name that is nowhere in `path` or `/bin` is refused NotFound,
+/// and the working directory is not searched unless `path` names it.
 #[test]
-fn not_built_a_bare_program_name_is_not_searched_for_in_a_path() {
+fn a_bare_program_name_that_is_not_found_is_refused() {
     let scratch = support::scratch("bare");
     let err = Command::new("never-a-bare-name")
+        .env("path", "/bin")
         .current_dir(scratch.path())
         .spawn()
         .err()
-        .expect("a bare name is not searched for");
+        .expect("a bare name that is not there is not found");
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "a bare name: {err}");
+}
+
+/// A bare name is searched for in `/bin`, so `Command::new("echo")`
+/// runs `/bin/echo`.
+#[test]
+fn a_bare_program_name_resolves_in_bin() {
+    let output = Command::new("echo").arg("bare name found").output().expect("echo is spawned");
+    assert_eq!(output.status.code(), Some(0), "{}", output.status);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "bare name found\n");
+}
+
+/// A bare name is searched for in the child's `path` list, and a candidate
+/// that fails to exec does not stop the search.
+#[test]
+fn a_bare_program_name_follows_the_environment_path() {
+    let scratch = support::scratch("path-search");
+    let tool = scratch.join("stdsuite-bare-tool");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o755)
+        .open(&tool)
+        .expect("the script is created");
+    writeln!(file, "#!/bin/echo via-path").expect("the script is written");
+    drop(file);
+
+    let output = Command::new("stdsuite-bare-tool")
+        .env("path", scratch.path())
+        .output()
+        .expect("the script is spawned");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("via-path"), "{said}");
+
+    fs::create_dir(scratch.join("echo")).expect("a directory named echo");
+    let output = Command::new("echo")
+        .arg("after the failing candidate")
+        .env("path", scratch.path())
+        .output()
+        .expect("echo is spawned");
+    assert_eq!(output.status.code(), Some(0), "{}", output.status);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "after the failing candidate\n");
+}
+
+/// The search reads `path` from the process's own environment (`/env/path`).
+#[test]
+fn a_bare_program_name_reads_path_from_the_environment_file() {
+    let scratch = support::scratch("env-path");
+    let tool = scratch.join("stdsuite-env-path-tool");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o755)
+        .open(&tool)
+        .expect("the script is created");
+    writeln!(file, "#!/bin/echo from-env").expect("the script is written");
+    drop(file);
+
+    let before = std::env::var_os("path");
+    // SAFETY: this process has one thread, and nothing else reads or
+    // writes the environment while it changes.
+    unsafe { std::env::set_var("path", scratch.path().as_os_str()) };
+    let output = Command::new("stdsuite-env-path-tool").output();
+    match before {
+        // SAFETY: as above.
+        Some(value) => unsafe { std::env::set_var("path", value) },
+        // SAFETY: as above.
+        None => unsafe { std::env::remove_var("path") },
+    }
+    let output = output.expect("the script is spawned");
+    assert_eq!(output.status.code(), Some(0), "{}", output.status);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("from-env"));
+}
+
+/// A program with `/` in its name is executed as written, never searched
+/// for in `path`.
+#[test]
+fn a_program_with_a_slash_is_not_searched_in_path() {
+    let scratch = support::scratch("direct-path");
+    let shadow = scratch.join("echo");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o755)
+        .open(&shadow)
+        .expect("the shadow script is created");
+    writeln!(file, "#!/bin/echo shadowed").expect("the shadow script is written");
+    drop(file);
+
+    let output = Command::new("/bin/echo")
+        .arg("direct")
+        .env("path", scratch.path())
+        .output()
+        .expect("the direct program is spawned");
+    assert_eq!(output.status.code(), Some(0), "{}", output.status);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "direct\n");
 }
 
 /// A child's id is a pid, it is running until it is not (`try_wait`), and

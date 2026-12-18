@@ -27,6 +27,32 @@ fn descend(left: usize) -> usize {
     if left == 0 { 0 } else { 1 + descend(left - 1) }
 }
 
+/// Touches `depth` frames of 4 KiB each and returns an address in the
+/// bottom one: the stack must really be mapped that deep.
+#[inline(never)]
+fn stack_span(depth: usize) -> usize {
+    let mut frame = [0u8; 4096];
+    frame[0] = 0x5a;
+    frame[4095] = 0xa5;
+    std::hint::black_box(&mut frame);
+    if depth == 0 {
+        std::hint::black_box(&frame) as *const _ as usize
+    } else {
+        let bottom = stack_span(depth - 1);
+        std::hint::black_box(&frame);
+        bottom
+    }
+}
+
+/// A fixture: its thread uses more than the default stack, so
+/// `RUST_MIN_STACK` has to give it the room.
+#[test]
+#[ignore = "the child of a_rust_min_stack_of_8_and_16_mib_gives_a_thread_its_room: that test runs it"]
+fn child_uses_a_large_rust_min_stack() {
+    let bottom = thread::spawn(|| stack_span(768)).join().expect("the thread joins");
+    assert_ne!(bottom, 0);
+}
+
 /// A thread asleep for a while, its pid told before its first sleep.
 fn sleeper(hold: Duration) -> (u32, thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
@@ -316,4 +342,51 @@ fn limit_is_finished_stays_false_for_a_thread_that_died_without_its_last_step() 
     support::wait_for_exit(pid);
     assert!(!handle.is_finished(), "a thread that is gone is_finished");
     assert!(handle.join().is_err(), "the join said Ok of a thread that is gone");
+}
+
+/// Compiler stack sizes up to 16 MiB are honored by `Builder::stack_size`,
+/// without truncation to the default stack.
+#[test]
+fn a_thread_honors_stack_sizes_up_to_16_mib() {
+    for size in [8 * 1024 * 1024, 16 * 1024 * 1024] {
+        let bottom = thread::Builder::new()
+            .stack_size(size)
+            .spawn(|| stack_span(768))
+            .expect("a thread of a large stack")
+            .join()
+            .expect("the large-stack thread joins");
+        assert_ne!(bottom, 0, "stack_size({size})");
+    }
+}
+
+/// `RUST_MIN_STACK`'s compiler values reach `Thread::new`.
+#[test]
+fn a_rust_min_stack_of_8_and_16_mib_gives_a_thread_its_room() {
+    for value in ["8388608", "16777216"] {
+        let output = support::again("thread::child_uses_a_large_rust_min_stack")
+            .env("RUST_MIN_STACK", value)
+            .output()
+            .expect("the fixture is spawned");
+        assert_eq!(
+            output.status.code(),
+            Some(support::PASSED),
+            "RUST_MIN_STACK={value}: {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// A stack size past the 16 MiB limit, or one whose page rounding would
+/// overflow, is refused rather than silently truncated.
+#[test]
+fn a_thread_whose_stack_size_is_out_of_range_is_refused() {
+    for size in [usize::MAX, 16 * 1024 * 1024 + 1] {
+        let err = thread::Builder::new()
+            .stack_size(size)
+            .spawn(|| {})
+            .err()
+            .unwrap_or_else(|| panic!("a stack of {size} bytes was accepted"));
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "stack {size}: {err}");
+    }
 }

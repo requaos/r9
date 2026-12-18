@@ -359,10 +359,18 @@ impl Command {
                 return err;
             }
         }
-        if !side.image.exec() {
-            return last_error_io();
+        let mut failure = None;
+        for image in &side.images {
+            if image.exec() {
+                unreachable!("an exec that took the image returned to its caller")
+            }
+            if failure.is_none() {
+                failure = Some(last_error_io());
+            }
         }
-        unreachable!("an exec that took the image returned to its caller")
+        failure.unwrap_or_else(|| {
+            io::const_error!(io::ErrorKind::NotFound, "the program's name matched no candidate")
+        })
     }
 
     /// Everything the child will do before its exec, as the kernel takes
@@ -397,12 +405,89 @@ impl Command {
                 None => {}
             }
         }
-        let image = Exec::new(
-            self.program.as_encoded_bytes(),
-            self.args.iter().map(|arg| arg.as_encoded_bytes()),
-        )?;
-        Ok(ChildSide { stdio: [None; 3], status: 0, cwd, removes, sets, image })
+        let images = self.images()?;
+        Ok(ChildSide { stdio: [None; 3], status: 0, cwd, removes, sets, images })
     }
+
+    /// The candidate images for the program, in search order.  A name with
+    /// a `/` in it (or a Plan 9 `#` device name) is exec'd as written; a
+    /// bare name is looked for in the child's `path` list, then in `/bin`.
+    fn images(&self) -> io::Result<Vec<Exec>> {
+        let program = self.program.as_encoded_bytes();
+        let args = || self.args.iter().map(|arg| arg.as_encoded_bytes());
+        if program.contains(&b'/') || program.starts_with(b"#") {
+            return Ok(vec![Exec::new(program, args())?]);
+        }
+        let mut images = Vec::new();
+        for dir in self.search_dirs() {
+            let path = join_program(&dir, program);
+            images.push(Exec::new(&path, args())?);
+        }
+        Ok(images)
+    }
+
+    /// The directories a bare program name is searched in: the `path`
+    /// entries the child will have, then `/bin` unless it is already there.
+    fn search_dirs(&self) -> Vec<Vec<u8>> {
+        let value = self.env_value(b"path").or_else(|| self.env_value(b"PATH"));
+        let mut dirs = Vec::new();
+        if let Some(value) = value {
+            for dir in value.split(|&b| b == 0 || b == b':') {
+                if !dir.is_empty() {
+                    dirs.push(dir.to_vec());
+                }
+            }
+        }
+        if !dirs.iter().any(|dir| dir.as_slice() == b"/bin") {
+            dirs.push(b"/bin".to_vec());
+        }
+        dirs
+    }
+
+    /// A variable's value as the child will have it: the command's own
+    /// change when it made one, else this process's `/env/<key>`.
+    fn env_value(&self, key: &[u8]) -> Option<Vec<u8>> {
+        for (name, value) in self.env.iter() {
+            if name.as_encoded_bytes() == key {
+                return value.map(|value| value.as_encoded_bytes().to_vec());
+            }
+        }
+        if self.env.does_clear() {
+            return None;
+        }
+        env_file(key)
+    }
+}
+
+/// A program name under a directory of the search list.
+fn join_program(dir: &[u8], program: &[u8]) -> Vec<u8> {
+    let mut path = Vec::with_capacity(dir.len() + 1 + program.len());
+    path.extend_from_slice(dir);
+    if !dir.ends_with(b"/") {
+        path.push(b'/');
+    }
+    path.extend_from_slice(program);
+    path
+}
+
+/// The bytes of `/env/<key>`, or `None` when the variable is not set.
+fn env_file(key: &[u8]) -> Option<Vec<u8>> {
+    let mut name = Vec::with_capacity(6 + key.len());
+    name.extend_from_slice(b"/env/");
+    name.extend_from_slice(key);
+    name.push(0);
+    let fd = raw::open(&name, raw::OREAD);
+    if fd < 0 {
+        return None;
+    }
+    let mut value = Vec::new();
+    let read = env::read_all(fd as usize, &mut value);
+    let _ = raw::close(fd as usize);
+    read.ok()?;
+    if value.last() == Some(&0) {
+        value.pop();
+    }
+    Some(value)
 }
 
 /// The bytes with one NUL after them — or the error of a NUL inside, where
@@ -484,8 +569,8 @@ struct ChildSide {
     /// `/env/<name>`s to remove, then to write — each NUL-terminated.
     removes: Vec<Vec<u8>>,
     sets: Vec<(Vec<u8>, Vec<u8>)>,
-    /// The image and its argv.
-    image: Exec,
+    /// The images and their argv, in the order to try them.
+    images: Vec<Exec>,
 }
 
 impl ChildSide {
@@ -538,11 +623,25 @@ impl ChildSide {
             }
             let _ = raw::close(fd);
         }
-        // It returns only when the exec failed.
-        if !self.image.exec() {
-            self.fail(EXEC);
+        // It returns only when the exec failed.  Every candidate is tried,
+        // the first failure's words the ones reported, as rc's search does.
+        let mut first = [0u8; raw::ERRMAX];
+        let mut first_len = None;
+        for image in &self.images {
+            if image.exec() {
+                unreachable!("`Exec::exec` returned neither way");
+            }
+            let mut text = [0u8; raw::ERRMAX];
+            let end = read_errstr(&mut text);
+            if first_len.is_none() {
+                first[..end].copy_from_slice(&text[..end]);
+                first_len = Some(end);
+            }
         }
-        unreachable!("`Exec::exec` returned neither way")
+        match first_len {
+            Some(end) => self.fail_with(EXEC, &first[..end]),
+            None => self.fail(EXEC),
+        }
     }
 
     /// The step that failed and the kernel's reason for it, to the parent;

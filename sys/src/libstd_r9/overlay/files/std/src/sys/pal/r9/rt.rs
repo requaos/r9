@@ -153,6 +153,26 @@ pub const DEFAULT_MIN_STACK_SIZE: usize = 2 * 1024 * 1024;
 /// the stack come out of it before the closure's first frame.
 const MIN_STACK_SIZE: usize = 16 * 1024;
 
+/// The kernel's stack growth bound (`USTKSIZE`, `x86_64/src/exec.rs` and
+/// `aarch64/src/exec.rs`): the most a thread's stack may ask for.
+const MAX_STACK_SIZE: usize = 16 * 1024 * 1024;
+
+/// The page-rounded stack for a request, refusing one past the limit or
+/// whose rounding overflows.
+fn rounded_stack_size(stack: usize) -> io::Result<usize> {
+    let stack = stack.max(MIN_STACK_SIZE);
+    let rounded = stack.checked_next_multiple_of(os::page_size()).ok_or_else(|| {
+        io::const_error!(io::ErrorKind::InvalidInput, "the thread's stack size overflows")
+    })?;
+    if rounded > MAX_STACK_SIZE {
+        return Err(io::const_error!(
+            io::ErrorKind::InvalidInput,
+            "the thread's stack size is larger than the 16 MiB limit"
+        ));
+    }
+    Ok(rounded)
+}
+
 /// The thread backend's `Thread` (`sys::thread::r9` re-exports it): a
 /// thread as its joiner holds it — the packet — and, dropped without a
 /// join, detached.
@@ -168,7 +188,7 @@ impl Thread {
         // Page-rounded: the stack's top is the base plus this, and a call
         // needs it 16-byte aligned.  (The kernel rounds the segment's end
         // up by itself; the top handed to the trampoline is this arithmetic.)
-        let stack = stack.max(MIN_STACK_SIZE).next_multiple_of(os::page_size());
+        let stack = rounded_stack_size(stack)?;
         Ok(Thread(spawn(stack, init, thread_start)?))
     }
 
@@ -247,8 +267,38 @@ pub(crate) fn spawn(
             return Err(err);
         }
     };
+    let top = match base.checked_add(stack) {
+        Some(top) => top,
+        None => {
+            // SAFETY: the segment was attached a line ago and nothing of
+            // this process's is in it.
+            unsafe { raw::segdetach(base) };
+            // SAFETY: no thread was made: this process is the packet's last.
+            unsafe { Packet::free(packet) };
+            family::release(slot);
+            return Err(io::const_error!(
+                io::ErrorKind::InvalidInput,
+                "the thread's stack top overflows the address space"
+            ));
+        }
+    };
+    let guard_base = match base.checked_sub(page) {
+        Some(guard_base) if guard_base != 0 => guard_base,
+        _ => {
+            // SAFETY: the segment was attached a line ago and nothing of
+            // this process's is in it.
+            unsafe { raw::segdetach(base) };
+            // SAFETY: no thread was made: this process is the packet's last.
+            unsafe { Packet::free(packet) };
+            family::release(slot);
+            return Err(io::const_error!(
+                io::ErrorKind::InvalidInput,
+                "the thread's stack leaves no room for its guard page"
+            ));
+        }
+    };
     let guard = raw::SG_RONLY | raw::SG_CEXEC;
-    if raw::segattach(guard, b"memory\0", base - page, page) != (base - page) as isize {
+    if raw::segattach(guard, b"memory\0", guard_base, page) != guard_base as isize {
         // SAFETY: the segment was attached a line ago and nothing of this
         // process's is in it.
         unsafe { raw::segdetach(base) };
@@ -261,17 +311,17 @@ pub(crate) fn spawn(
     // with the child and starts it on the stack attached for it, so the
     // call returns here once, in this process, with the child's pid — the
     // child enters `thread_entry` on its own stack and never comes back.
-    // SAFETY: the flag carries RFPROC, RFMEM and RFSTACK; `base + stack`
-    // is the top of a stack the fork maps for the child — its copy of the
-    // segment attached above, which no other thread runs on — 16 bytes
-    // aligned with the whole segment's room under it; `thread_entry`
-    // takes the packet and never returns; and no lock is held across the
-    // call (the allocator's and the standard streams' are free), so the
-    // child inherits none taken.
+    // SAFETY: the flag carries RFPROC, RFMEM and RFSTACK; `top` is the top
+    // of a stack the fork maps for the child — its copy of the segment
+    // attached above, which no other thread runs on — 16 bytes aligned
+    // with the whole segment's room under it; `thread_entry` takes the
+    // packet and never returns; and no lock is held across the call (the
+    // allocator's and the standard streams' are free), so the child
+    // inherits none taken.
     let pid = unsafe {
         raw::rfork_stack(
             raw::RFPROC | raw::RFMEM | raw::RFNOWAIT | raw::RFSTACK,
-            base + stack,
+            top,
             thread_entry,
             packet.cast(),
         )
@@ -279,8 +329,9 @@ pub(crate) fn spawn(
     // The spawner's copies go: the child's are its own.
     // SAFETY: no pointer into the segment was taken on this side.
     unsafe { raw::segdetach(base) };
-    // SAFETY: as above.
-    unsafe { raw::segdetach(base - page) };
+    // SAFETY: the guard was attached at this address a line ago and no
+    // pointer into it was taken on this side.
+    unsafe { raw::segdetach(guard_base) };
     if pid == -1 {
         // SAFETY: the spawn failed: this process is the packet's last.
         unsafe { Packet::free(packet) };
