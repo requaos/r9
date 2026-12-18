@@ -99,6 +99,15 @@ fn write_index(root: &Path, migd_version: &str, migd_score: [u8; 32], boot_versi
             vec!["/<objtype>/bin/ventisrv".to_owned()],
             "",
         ),
+        PkgRecord::new(
+            "r9-git",
+            "0.1.0",
+            arch,
+            score(0x77),
+            "system",
+            vec!["/<objtype>/bin/r9-git".to_owned(), "/bin/git".to_owned()],
+            "",
+        ),
     ];
     let index = PkgIndex::new(arch, 1_700_000_000, entries)
         .unwrap()
@@ -170,7 +179,7 @@ fn package_upgrade_changes_only_upgraded_daemon_and_rollback_restores_v1() {
         root.to_string_lossy().into_owned(),
     ])
     .unwrap();
-    assert!(listed.iter().any(|line| line.contains("gen-0002") && line.contains("packages=4") && line.contains("initrd=")), "{listed:?}");
+    assert!(listed.iter().any(|line| line.contains("gen-0002") && line.contains("packages=5") && line.contains("initrd=")), "{listed:?}");
 
     let rolled = run_cli(&[
         "rollback".to_owned(),
@@ -202,7 +211,7 @@ fn local_pkgs_idx_is_used_and_tampering_fails_closed() {
     let gens = GenerationRoot::new(&root);
     // Use environment.systemPackages-only resolution; implicit local index path.
     let compiled = gens.write_generation(&evaluated, false, 10).expect("local index");
-    assert_eq!(compiled.package_count, 4);
+    assert_eq!(compiled.package_count, 5);
     assert!(gens.gen_path(1).join("pkgs.lock").is_file());
 
     let idx_path = root.join("cfg/r9/pkgs.idx");

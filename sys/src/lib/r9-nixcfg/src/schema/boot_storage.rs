@@ -1,10 +1,12 @@
 //! Boot, initrd, storage, Venti and Fossil option trees and types.
 #![allow(dead_code)]
+use std::collections::BTreeMap;
+
 use super::{DefaultRule, LeafType, OptionNode, group, leaf};
 use crate::error::NixCfgError;
 
 const BOOT_ROOT: OptionNode = group(&[
-    ("method", leaf(LeafType::Enum(&["fossil", "paqfs", "net"]), DefaultRule::Str("paqfs"))),
+    ("method", leaf(LeafType::Enum(&["fossil", "paqfs", "net"]), DefaultRule::BootRootMethod)),
     ("device", leaf(LeafType::NullOrStr, DefaultRule::Null)),
     ("indexDevice", leaf(LeafType::NullOrStr, DefaultRule::Null)),
     ("budgetMiB", leaf(LeafType::Int, DefaultRule::Int(64))),
@@ -69,7 +71,7 @@ const BOOT_INITRD: OptionNode = group(&[
 const BOOT_LOADER: OptionNode = group(&[
     ("partition", leaf(LeafType::Str, DefaultRule::Str("/dev/sdC0/9fat"))),
     ("maxGenerations", leaf(LeafType::Int, DefaultRule::Int(10))),
-    ("firmware", leaf(LeafType::Enum(&["bios", "uefi", "virt"]), DefaultRule::Str("uefi"))),
+    ("firmware", leaf(LeafType::Enum(&["bios", "uefi", "virt"]), DefaultRule::BootLoaderFirmware)),
 ]);
 
 const BOOT_NVRAM: OptionNode = group(&[
@@ -105,6 +107,13 @@ pub(super) const BOOT: OptionNode = group(&[
 
 pub(super) fn default_boot_root_method(fossil_enabled: bool) -> &'static str {
     if fossil_enabled { "fossil" } else { "paqfs" }
+}
+
+pub(super) fn default_boot_root_method_for(
+    fossil_enabled: bool,
+    fossil_has_partition: bool,
+) -> &'static str {
+    if fossil_enabled && fossil_has_partition { "fossil" } else { "paqfs" }
 }
 
 pub(super) fn default_loader_firmware(arch: &str) -> &'static str {
@@ -228,12 +237,57 @@ pub struct BootInitrdSpec {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootLoaderSpec {
+    pub partition: String,
+    pub max_generations: u32,
+    pub firmware: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootRootSpec {
+    pub method: String,
+    pub device: Option<String>,
+    pub index_device: Option<String>,
+    pub budget_mib: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootSwapSpec {
+    pub partition: Option<String>,
+    pub ram_tier_mib: u32,
+    pub encrypted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootDebugSpec {
+    pub smp: u32,
+    pub flags: Vec<String>,
+    pub console: String,
+    pub aead_loopback: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskPartitionSpec {
+    pub start_byte: u64,
+    pub size_bytes: u64,
+}
+
+pub type BootDisksSpec = BTreeMap<String, BTreeMap<String, DiskPartitionSpec>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VentiRole {
     pub enable: bool,
     pub listen_addr: String,
     pub arenas: Vec<String>,
     pub index: Vec<String>,
+    pub bloom_mib: u32,
     pub compression: String,
+    pub budget_mib: u32,
+    pub gc_interval: String,
+    pub trim_enable: bool,
+    pub beacon_enable: bool,
+    pub beacon_instance: String,
+    pub beacon_required_groups: Vec<String>,
     pub beacon_tags: Vec<String>,
 }
 
@@ -244,6 +298,15 @@ pub struct FossilRole {
     pub venti_target: String,
     pub snapshot_interval: String,
     pub listen_addr: String,
+    pub index_partition: Option<String>,
+    pub budget_mib: u32,
+    pub rbac_policy: Option<String>,
+    pub rbac_key: Option<String>,
+    pub ctl_path: String,
+    pub beacon_enable: bool,
+    pub beacon_instance: String,
+    pub beacon_required_groups: Vec<String>,
+    pub beacon_tags: Vec<String>,
 }
 
 #[cfg(test)]
@@ -320,7 +383,7 @@ mod tests {
         );
         assert_eq!(
             default_rule(&path(&["boot", "root", "method"])),
-            Some(DefaultRule::Str("paqfs"))
+            Some(DefaultRule::BootRootMethod)
         );
         assert_eq!(leaf_type(&path(&["boot", "root", "device"])), Some(LeafType::NullOrStr));
         assert_eq!(default_rule(&path(&["boot", "root", "device"])), Some(DefaultRule::Null));
@@ -333,7 +396,7 @@ mod tests {
         );
         assert_eq!(
             default_rule(&path(&["boot", "loader", "firmware"])),
-            Some(DefaultRule::Str("uefi"))
+            Some(DefaultRule::BootLoaderFirmware)
         );
         assert_eq!(
             default_rule(&path(&["boot", "swap", "ramTierMiB"])),

@@ -1,5 +1,7 @@
 //! Networking and environment option trees and types.
 #![allow(dead_code)]
+use std::collections::BTreeMap;
+
 use super::{DefaultRule, LeafType, OptionNode, group, leaf};
 use crate::error::NixCfgError;
 
@@ -75,6 +77,22 @@ pub(super) fn validate_namespace_line(line: &str) -> Result<(), NixCfgError> {
 pub struct EnvironmentSpec {
     pub system_packages: Vec<String>,
     pub source_trees: Vec<String>,
+    pub variables: BTreeMap<String, String>,
+    pub namespace_extra_binds: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ipv4Config {
+    Mode(String),
+    Cidr { address: String, gateway: Option<String> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkInterfaceSpec {
+    pub mac: Option<String>,
+    pub ipv4: Ipv4Config,
+    pub ipv6_link_local: bool,
+    pub mesh_role: String,
 }
 
 #[cfg(test)]

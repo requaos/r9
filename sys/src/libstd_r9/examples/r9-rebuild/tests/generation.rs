@@ -6,7 +6,7 @@ use r9_desktop_config::{
     CodecError, ColorRole, DesktopFile, LaunchMeta, RawDesktopSettings, decode, encode, validate,
 };
 use r9_nixcfg::schema::Arch;
-use r9_nixcfg::{MemoryLoader, evaluate_node_config};
+use r9_nixcfg::{MemoryLoader, StdFsLoader, evaluate_node_config};
 use r9_rebuild::generation::{
     BootEntry, GenerationError, GenerationRoot, MAX_SAFE_ARGV_LEN, compile_units,
     parse_manifest, serialize_manifest, synthesize_plan9_ini,
@@ -113,9 +113,15 @@ fn every_svc_file_is_a_deterministic_name_value_document() {
     assert!(fossil.contains("fsys main config /dev/nvme0n1/fossil"));
     assert!(fossil.contains("fsys main venti local"));
 
+    // Real daemon invocation: ventisrv --dev <arena> --index <isect> --listen <addr>.
     let venti_unit = compiled.units.iter().find(|unit| unit.id == "venti").unwrap();
-    assert_eq!(venti_unit.args[0], "-c");
-    assert!(venti_unit.args[1].ends_with("/svc/venti.cfg"));
+    assert_eq!(venti_unit.bin, "/bin/ventisrv");
+    assert_eq!(venti_unit.args[0], "--dev");
+    assert_eq!(venti_unit.args[1], "/dev/nvme0n1/arenas0");
+    assert_eq!(venti_unit.args[2], "--index");
+    assert_eq!(venti_unit.args[3], "/dev/nvme0n1/isect0");
+    assert_eq!(venti_unit.args[4], "--listen");
+    assert_eq!(venti_unit.args[5], "tcp!*!17034");
     assert!(venti_unit.args.iter().all(|arg| arg.len() <= 64));
 }
 
@@ -371,6 +377,108 @@ fn wheel_off_from_configuration_nix_reaches_desktop_cfg() {
         )
     );
     assert!(!decode(off.as_bytes()).unwrap().settings.scroll.wheel_enable);
+}
+
+fn fixture_compiled(name: &str) -> r9_rebuild::generation::CompiledGeneration {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(5)
+        .expect("repo root")
+        .to_path_buf();
+    let path = root.join("gates/nixcfg/fixtures").join(name);
+    let evaluated = evaluate_node_config(&StdFsLoader, path.to_str().unwrap(), "x86_64")
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
+    let compiled = compile_units(1, &evaluated).unwrap_or_else(|error| panic!("{name}: {error}"));
+    for unit in &compiled.units {
+        assert!(unit.bin.len() <= MAX_SAFE_ARGV_LEN, "{name}: {}", unit.id);
+        assert!(
+            unit.args.iter().all(|arg| arg.len() <= MAX_SAFE_ARGV_LEN),
+            "{name}: {}",
+            unit.id
+        );
+    }
+    compiled
+}
+
+fn service_unit<'a>(
+    compiled: &'a r9_rebuild::generation::CompiledGeneration,
+    id: &str,
+) -> &'a r9_rebuild::generation::UnitSpec {
+    compiled.units.iter().find(|unit| unit.id == id).unwrap_or_else(|| panic!("missing unit {id}"))
+}
+
+#[test]
+fn valid_fixtures_emit_real_service_units_and_config_files() {
+    let storage = fixture_compiled("valid-boot-storage-full.nix");
+    let venti = service_unit(&storage, "venti");
+    assert_eq!(venti.bin, "/bin/ventisrv");
+    assert_eq!(venti.args[0], "--dev");
+    assert_eq!(venti.args[1], "/dev/sdF2/arenas0");
+    assert_eq!(venti.args[2], "--index");
+    assert_eq!(venti.args[3], "/dev/sdF1/isect0");
+    assert_eq!(venti.args[4], "--listen");
+    let fossil = service_unit(&storage, "fossil");
+    assert_eq!(fossil.bin, "/bin/fossilsrv");
+    assert_eq!(fossil.args[0], "--dev");
+    assert_eq!(fossil.args[1], "#S/sdF0/data");
+    assert!(fossil.args.windows(2).any(|pair| pair == ["--budget", "128"]));
+    assert!(fossil.args.windows(2).any(|pair| pair == ["--index", "#S/sdF1/data"]));
+    assert!(fossil.args.windows(2).any(|pair| pair == ["--rbac", "/adm/rbac/policy"]));
+    assert!(fossil.args.windows(2).any(|pair| pair == ["--rbac-key", "/adm/rbac/key"]));
+    assert!(fossil.args.windows(2).any(|pair| pair == ["--ctl", "/adm/ctl"]));
+    let frag = storage.service_files.get("plan9.ini.frag").expect("plan9.ini.frag");
+    assert!(frag.contains("bootargs=fossil!#S/sdF0/data!#S/sdF1/data"));
+    assert!(frag.contains("fossilbudget=128"));
+    assert!(frag.contains("smp=4"));
+    assert!(frag.contains("console=both"));
+    assert!(frag.contains("debug=proc,net"));
+
+    let net = fixture_compiled("valid-net-time-env.nix");
+    assert_eq!(net.service_files["timezone"], "America/New_York\n");
+    assert_eq!(net.service_files["env.seed"], "PATH=/bin\nR9_PROFILE=prod\n");
+    assert_eq!(net.service_files["namespace.extra"], "bind -b /usr /n/usr\n");
+
+    let security = fixture_compiled("valid-sec-roads-mig.nix");
+    assert_eq!(service_unit(&security, "roadssrv").bin, "/bin/roadssrv");
+    assert_eq!(service_unit(&security, "enrollsrv").bin, "/bin/enrollsrv");
+    assert_eq!(service_unit(&security, "crlsync").bin, "/bin/crlsync");
+    let migd = service_unit(&security, "migd");
+    assert_eq!(migd.args, ["--serve", "--live", "--listen", "0.0.0.0:17039"]);
+    assert!(security.service_files["plan9.ini.frag"].contains("meshscale=2"));
+
+    let apps = fixture_compiled("valid-bar-webfs-upas.nix");
+    let bar = service_unit(&apps, "bar");
+    assert_eq!(bar.bin, "/bin/bar");
+    assert!(bar.args.windows(2).any(|pair| pair == ["-p", "tl"]));
+    assert!(bar.args.windows(2).any(|pair| pair == ["-s", " | "]));
+    assert_eq!(service_unit(&apps, "plumber").bin, "/bin/plumber");
+    assert!(apps.service_files["plumbing"].contains("include /sys/lib/plumb/basic"));
+    assert!(apps.service_files["plumbing"].contains("type text -> plumb /bin/cat"));
+    assert_eq!(service_unit(&apps, "fbcons").bin, "/bin/fbcons");
+    let webfs = service_unit(&apps, "webfs");
+    assert!(webfs.args.windows(2).any(|pair| pair == ["-m", "/mnt/web"]));
+    assert!(webfs.args.windows(2).any(|pair| pair == ["-s", "webfs"]));
+    assert!(webfs.args.windows(2).any(|pair| pair == ["-A", "r9-webfs/1.0"]));
+    assert!(apps.service_files["upas.cfg"].contains("maildir=/mail/box"));
+    assert_eq!(service_unit(&apps, "upas").bin, "/bin/upas");
+    assert_eq!(service_unit(&apps, "upas-imap").bin, "/bin/upas");
+    let mux = service_unit(&apps, "audiomux");
+    assert_eq!(mux.bin, "/bin/audiomux");
+    assert!(mux.args.contains(&"speed=48000".to_owned()));
+    assert!(mux.args.contains(&"channels=2".to_owned()));
+    assert_eq!(service_unit(&apps, "chat-rs").bin, "/bin/chat-rs");
+
+    let git_users = fixture_compiled("valid-git-toolchain-users.nix");
+    let git = &git_users.service_files["git.cfg"];
+    assert!(git.contains("geometricFactor=4"));
+    assert!(git.contains("packCacheMiB=32"));
+    assert!(git.contains("defaultBranch=main"));
+    assert!(git.contains("userName=Glenda"));
+    assert!(git.contains("userEmail=glenda@r9.local"));
+    assert!(git_users.service_files.contains_key("timezone"));
+    assert!(git_users.service_files.contains_key("env.seed"));
+    assert!(git_users.service_files.contains_key("namespace.extra"));
+    assert_eq!(service_unit(&git_users, "discover").bin, "/bin/discover");
 }
 
 #[test]

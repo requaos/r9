@@ -174,12 +174,15 @@ fn default_desktop_canonical_json_golden() {
     let expected = format!(
         concat!(
             r##"{{"autoLaunch":["acme"],"background":{{"color":null,"fit":"cover","image":null}},"##,
+            r##""bar":{{"dateFormat":"%Y-%m-%d %H:%M","enable":false,"position":"br","separator":" | ","showSwap":true,"showSysstat":true,"width":0}},"##,
             r##""effects":{{"dropShadow":{{"color":"#000000","enable":false,"offsetX":4,"offsetY":6,"opacity":35,"radius":8,"spread":0}},"windowOpacity":{{"focused":100,"unfocused":100}}}},"##,
             r##""enable":false,"exportRemoteRio":false,"##,
+            r##""fbcons":{{"enable":false,"font":null}},"##,
             r##""input":{{"mouse":{{"bindings":[],"chordSlopPx":4,"chordWindowMs":55}},"scroll":{{"followsPointer":true,"invert":false,"linesPerStep":1,"wheel":{{"enable":true}}}}}},"##,
             r##""localWorkspaces":4,"##,
+            r##""plumber":{{"enable":false,"enableR9Enroll":true,"extraRules":[],"rulesFiles":["/sys/lib/plumb/basic"]}},"##,
             r##""shell":{{"font":{{"antialias":false,"family":"mono","lineSpacing":2,"padding":6,"path":null,"scale":2,"size":0,"source":"builtin","weight":"normal"}}}},"##,
-            r##""theme":{{"borderWidth":4,"colors":{},"preset":"plan9-classic"}},"vdbarEnable":true}}"##
+            r##""theme":{{"borderWidth":4,"colors":{},"preset":"plan9-classic"}},"vdbarEnable":true,"windowManager":"rio-gpui"}}"##
         ),
         colors_json(&[])
     );
@@ -191,12 +194,15 @@ fn design_example_canonical_json_golden() {
     let expected = format!(
         concat!(
             r##"{{"autoLaunch":["acme"],"background":{{"color":"#18252D","fit":"fill","image":"/lib/wall/shore.png"}},"##,
+            r##""bar":{{"dateFormat":"%Y-%m-%d %H:%M","enable":false,"position":"br","separator":" | ","showSwap":true,"showSysstat":true,"width":0}},"##,
             r##""effects":{{"dropShadow":{{"color":"#051020CC","enable":true,"offsetX":-3,"offsetY":6,"opacity":40,"radius":10,"spread":1}},"windowOpacity":{{"focused":100,"unfocused":85}}}},"##,
             r##""enable":true,"exportRemoteRio":false,"##,
+            r##""fbcons":{{"enable":false,"font":null}},"##,
             r##""input":{{"mouse":{{"bindings":["ctrl+right=button2","alt+left=button3","shift+right=cut","meta+left=paste","left+right=middle","ctrl+alt+middle=button1"],"chordSlopPx":4,"chordWindowMs":55}},"scroll":{{"followsPointer":false,"invert":true,"linesPerStep":5,"wheel":{{"enable":true}}}}}},"##,
             r##""localWorkspaces":4,"##,
+            r##""plumber":{{"enable":true,"enableR9Enroll":true,"extraRules":[],"rulesFiles":["/sys/lib/plumb/basic"]}},"##,
             r##""shell":{{"font":{{"antialias":false,"family":"mono","lineSpacing":3,"padding":8,"path":null,"scale":2,"size":0,"source":"builtin","weight":"normal"}}}},"##,
-            r##""theme":{{"borderWidth":3,"colors":{},"preset":"dark"}},"vdbarEnable":true}}"##
+            r##""theme":{{"borderWidth":3,"colors":{},"preset":"dark"}},"vdbarEnable":true,"windowManager":"rio-gpui"}}"##
         ),
         colors_json(&[
             ("cursor", "#FFCA68"),

@@ -21,7 +21,9 @@ let
     if config.services.venti.enable then "local" else "discover";
 
   defaultBootRootMethod =
-    if config.services.fossil.enable then "fossil" else "paqfs";
+    if config.services.fossil.enable && config.services.fossil.partition != null
+    then "fossil"
+    else "paqfs";
 
   defaultLoaderFirmware =
     if config.system.arch == "aarch64" || config.system.arch == "arm64"

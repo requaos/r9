@@ -13,11 +13,24 @@ let
 
   normalizePackages = xs: lib.sort (a: b: a < b) (lib.unique xs);
 
-  roleSystemPackages =
-    lib.optionals config.services.cpu.migration.enable [ "migd" "migctl" ]
-    ++ lib.optionals config.services.venti.enable [ "ventisrv" ]
-    ++ lib.optionals config.services.fossil.enable [ "fossilsrv" ]
-    ++ lib.optionals config.services.desktop.enable r9pkgs.desktop_system_packages;
+  roleSystemPackages = r9pkgs.role_system_packages {
+    cpuMigrationEnable = config.services.cpu.migration.enable;
+    ventiEnable = config.services.venti.enable;
+    fossilEnable = config.services.fossil.enable;
+    desktopEnable = config.services.desktop.enable;
+    roadsEnable = config.services.roads.enable;
+    enrollsrvEnable = config.services.enrollsrv.enable;
+    crlsyncEnable = config.services.crlsync.enable;
+    webfsEnable = config.services.webfs.enable;
+    upasEnable = config.services.upas.enable;
+    desktopBarEnable = config.services.desktop.bar.enable;
+    desktopFbconsEnable = config.services.desktop.fbcons.enable;
+    audioMuxEnable = config.services.audio.mux.enable;
+    chatEnable = config.services.chat.enable;
+    r9slEnable = config.services.r9sl.enable;
+    gitEnable = config.programs.git.enable;
+    userPackages = lib.concatMap (user: user.packages) (builtins.attrValues config.users.users);
+  };
 
   roleInitrdPackages =
     lib.optionals config.services.fossil.enable [ "fossilsrv" ];
@@ -147,6 +160,26 @@ in
           let
             failedAssertions = builtins.filter (a: !a.assertion) config.system.assertions;
             throwMsg = lib.concatMapStringsSep "\n" (a: "[${a.code}] ${a.message}") failedAssertions;
+            authoritySpec = {
+              enable = config.mesh.authority.enable;
+              mode = config.mesh.authority.mode;
+              rootCaPub = config.mesh.authority.rootCaPub;
+              activeSigningKid = config.mesh.authority.activeSigningKid;
+              clusterPskRef = config.mesh.authority.clusterPskRef;
+              crlValidityHours = config.mesh.authority.crlValidityHours;
+              fleetNodesDir = config.mesh.authority.fleetNodesDir;
+              groups = config.mesh.authority.groups;
+              attenuatedGroups = config.mesh.authority.attenuatedGroups;
+            };
+            joinSpec = {
+              enable = config.mesh.join.enable;
+              authorityEndpoints = config.mesh.join.authorityEndpoints;
+              rootCaPub = config.mesh.join.rootCaPub;
+              enrollmentMethod = config.mesh.join.enrollmentMethod;
+              tokenFile = config.mesh.join.tokenFile;
+              bundleFile = config.mesh.join.bundleFile;
+              requestedGroups = config.mesh.join.requestedGroups;
+            };
           in
           if failedAssertions != [ ] then
             throw "r9-node-options schema validation failed:\n${throwMsg}"
@@ -163,37 +196,147 @@ in
               unlockPolicy = config.boot.nvram.unlockPolicy;
               kernelParams = config.boot.kernelParams;
 
-              boot.initrd = {
-                profile = config.boot.initrd.profile;
-                packages = normalizedInitrdPackages;
+              system = {
+                stateVersion = config.system.stateVersion;
+                arch = normalizedArch;
+                rootfsScore = config.system.rootfsScore;
+                pkgIndex = config.system.pkgIndex;
+                autoUpgrade = {
+                  enable = config.system.autoUpgrade.enable;
+                  allowReboot = config.system.autoUpgrade.allowReboot;
+                };
+              };
+
+              boot = {
+                initrd = {
+                  profile = config.boot.initrd.profile;
+                  packages = normalizedInitrdPackages;
+                };
+                loader = {
+                  partition = config.boot.loader.partition;
+                  maxGenerations = config.boot.loader.maxGenerations;
+                  firmware = config.boot.loader.firmware;
+                };
+                root = {
+                  method = config.boot.root.method;
+                  device = config.boot.root.device;
+                  indexDevice = config.boot.root.indexDevice;
+                  budgetMiB = config.boot.root.budgetMiB;
+                };
+                nvram = {
+                  partition = config.boot.nvram.partition;
+                  unlockPolicy = config.boot.nvram.unlockPolicy;
+                };
+                swap = {
+                  partition = config.boot.swap.partition;
+                  ramTierMiB = config.boot.swap.ramTierMiB;
+                  encrypted = config.boot.swap.encrypted;
+                };
+                debug = {
+                  smp = config.boot.debug.smp;
+                  flags = config.boot.debug.flags;
+                  console = config.boot.debug.console;
+                  aeadLoopback = config.boot.debug.aeadLoopback;
+                };
+                disks = {
+                  devices = config.boot.disks.devices;
+                };
               };
 
               environment = {
                 systemPackages = normalizedSystemPackages;
                 sourceTrees = normalizedSourceTrees;
+                variables = config.environment.variables;
+                namespace = {
+                  extraBinds = config.environment.namespace.extraBinds;
+                };
+              };
+
+              networking = {
+                sysname = config.networking.sysname;
+                domain = config.networking.domain;
+                requireNoLegacy = config.networking.requireNoLegacy;
+                interfaces = config.networking.interfaces;
+                nameservers = config.networking.nameservers;
+                dhcp = {
+                  enable = config.networking.dhcp.enable;
+                };
+                ipv6 = {
+                  slaac = config.networking.ipv6.slaac;
+                };
+                ndb = {
+                  extraLines = config.networking.ndb.extraLines;
+                };
+              };
+
+              time = {
+                timeZone = config.time.timeZone;
+                ntp = {
+                  enable = config.time.ntp.enable;
+                  servers = config.time.ntp.servers;
+                };
               };
 
               pkgIndex = config.system.pkgIndex;
 
-              authority = {
-                enable = config.mesh.authority.enable;
-                mode = config.mesh.authority.mode;
-                rootCaPub = config.mesh.authority.rootCaPub;
-                activeSigningKid = config.mesh.authority.activeSigningKid;
-                clusterPskRef = config.mesh.authority.clusterPskRef;
-                fleetNodesDir = config.mesh.authority.fleetNodesDir;
-                groups = config.mesh.authority.groups;
-                attenuatedGroups = config.mesh.authority.attenuatedGroups;
+              authority = authoritySpec;
+              join = joinSpec;
+
+              mesh = {
+                authority = authoritySpec;
+                join = joinSpec;
+                discover = {
+                  enable = config.mesh.discover.enable;
+                  autoMountDom = config.mesh.discover.autoMountDom;
+                  unhealthyAfterSec = config.mesh.discover.unhealthyAfterSec;
+                  deadAfterSec = config.mesh.discover.deadAfterSec;
+                  softUnionMounts = config.mesh.discover.softUnionMounts;
+                  meshScale = config.mesh.discover.meshScale;
+                };
               };
 
-              join = {
-                enable = config.mesh.join.enable;
-                authorityEndpoints = config.mesh.join.authorityEndpoints;
-                rootCaPub = config.mesh.join.rootCaPub;
-                enrollmentMethod = config.mesh.join.enrollmentMethod;
-                tokenFile = config.mesh.join.tokenFile;
-                bundleFile = config.mesh.join.bundleFile;
-                requestedGroups = config.mesh.join.requestedGroups;
+              security = {
+                factotum = {
+                  vaultPath = config.security.factotum.vaultPath;
+                  vaultVersion = config.security.factotum.vaultVersion;
+                  noiseIkV2 = {
+                    enable = config.security.factotum.noiseIkV2.enable;
+                  };
+                  autoReloadCrl = config.security.factotum.autoReloadCrl;
+                  residentProfile = config.security.factotum.residentProfile;
+                  supervise = config.security.factotum.supervise;
+                };
+                rbac = {
+                  enable = config.security.rbac.enable;
+                  policyPath = config.security.rbac.policyPath;
+                  trustKeyPath = config.security.rbac.trustKeyPath;
+                  membershipPath = config.security.rbac.membershipPath;
+                };
+              };
+
+              programs = {
+                git = {
+                  enable = config.programs.git.enable;
+                  geometricFactor = config.programs.git.geometricFactor;
+                  packCacheMiB = config.programs.git.packCacheMiB;
+                  allowFullRepack = config.programs.git.allowFullRepack;
+                  defaultBranch = config.programs.git.defaultBranch;
+                  userName = config.programs.git.userName;
+                  userEmail = config.programs.git.userEmail;
+                };
+                toolchain = {
+                  enable = config.programs.toolchain.enable;
+                  rustcBackend = config.programs.toolchain.rustcBackend;
+                  clangEnable = config.programs.toolchain.clangEnable;
+                  apexSysroot = config.programs.toolchain.apexSysroot;
+                  vendorDir = config.programs.toolchain.vendorDir;
+                  pipeProcMacros = config.programs.toolchain.pipeProcMacros;
+                };
+              };
+
+              users = {
+                principals = config.users.principals;
+                users = config.users.users;
               };
 
               services = {
@@ -202,8 +345,18 @@ in
                   listenAddr = config.services.venti.listenAddr;
                   arenas = config.services.venti.arenas;
                   index = config.services.venti.index;
+                  bloomMiB = config.services.venti.bloomMiB;
                   compression = config.services.venti.compression;
+                  budgetMiB = config.services.venti.budgetMiB;
+                  gcInterval = config.services.venti.gcInterval;
+                  trimEnable = config.services.venti.trimEnable;
                   beaconTags = config.services.venti.beacon.tags;
+                  beacon = {
+                    enable = config.services.venti.beacon.enable;
+                    instance = config.services.venti.beacon.instance;
+                    requiredGroups = config.services.venti.beacon.requiredGroups;
+                    tags = config.services.venti.beacon.tags;
+                  };
                 };
                 fossil = {
                   enable = config.services.fossil.enable;
@@ -211,42 +364,144 @@ in
                   ventiTarget = config.services.fossil.ventiTarget;
                   snapshotInterval = config.services.fossil.snapshotInterval;
                   listenAddr = config.services.fossil.listenAddr;
+                  indexPartition = config.services.fossil.indexPartition;
+                  budgetMiB = config.services.fossil.budgetMiB;
+                  rbacPolicy = config.services.fossil.rbacPolicy;
+                  rbacKey = config.services.fossil.rbacKey;
+                  ctlPath = config.services.fossil.ctlPath;
+                  beacon = {
+                    enable = config.services.fossil.beacon.enable;
+                    instance = config.services.fossil.beacon.instance;
+                    requiredGroups = config.services.fossil.beacon.requiredGroups;
+                    tags = config.services.fossil.beacon.tags;
+                  };
                 };
                 cpu = {
                   enable = config.services.cpu.enable;
                   exportRoot = config.services.cpu.exportRoot;
                   requiredGroups = config.services.cpu.requiredGroups;
                   migrationEnable = config.services.cpu.migration.enable;
+                  migration = {
+                    enable = config.services.cpu.migration.enable;
+                    maxConcurrentIn = config.services.cpu.migration.maxConcurrentIn;
+                    listenAddr = config.services.cpu.migration.listenAddr;
+                    mode = config.services.cpu.migration.mode;
+                    maxPreCopyRounds = config.services.cpu.migration.maxPreCopyRounds;
+                    stopAndCopyThresholdPages = config.services.cpu.migration.stopAndCopyThresholdPages;
+                    cutoverDeadlineMs = config.services.cpu.migration.cutoverDeadlineMs;
+                    allowV3Principal = config.services.cpu.migration.allowV3Principal;
+                    evacuateOnDrain = config.services.cpu.migration.evacuateOnDrain;
+                  };
                 };
                 gpu = {
                   enable = config.services.gpu.enable;
+                  devices = config.services.gpu.devices;
                   headless = config.services.gpu.headless;
                   requiredGroups = config.services.gpu.requiredGroups;
                   inferDaemon = config.services.gpu.inferDaemon.enable;
                 };
                 desktop = {
                   enable = config.services.desktop.enable;
+                  windowManager = config.services.desktop.windowManager;
                   vdbarEnable = config.services.desktop.vdbar.enable;
                   localWorkspaces = config.services.desktop.vdbar.localWorkspaces;
                   autoLaunch = config.services.desktop.autoLaunch;
                   exportRemoteRio = config.services.desktop.exportRemoteRio;
+                  bar = {
+                    enable = config.services.desktop.bar.enable;
+                    position = config.services.desktop.bar.position;
+                    separator = config.services.desktop.bar.separator;
+                    width = config.services.desktop.bar.width;
+                    dateFormat = config.services.desktop.bar.dateFormat;
+                    showSysstat = config.services.desktop.bar.showSysstat;
+                    showSwap = config.services.desktop.bar.showSwap;
+                  };
+                  plumber = {
+                    enableR9Enroll = config.services.desktop.plumber.enableR9Enroll;
+                    enable = config.services.desktop.plumber.enable;
+                    rulesFiles = config.services.desktop.plumber.rulesFiles;
+                    extraRules = config.services.desktop.plumber.extraRules;
+                  };
+                  fbcons = {
+                    enable = config.services.desktop.fbcons.enable;
+                    font = config.services.desktop.fbcons.font;
+                  };
                   inherit (config.services.desktop) background effects input shell theme;
                 };
                 audio = {
                   enable = config.services.audio.enable;
                   exportSink = config.services.audio.exportSink;
                   instance = config.services.audio.instance;
+                  hwDelayMs = config.services.audio.hwDelayMs;
+                  mux = {
+                    enable = config.services.audio.mux.enable;
+                    sampleRate = config.services.audio.mux.sampleRate;
+                    channels = config.services.audio.mux.channels;
+                    bufferMs = config.services.audio.mux.bufferMs;
+                  };
                 };
                 r9sl = {
                   enable = config.services.r9sl.enable;
                   vcpus = config.services.r9sl.vcpus;
                   memoryMiB = config.services.r9sl.memoryMiB;
+                  kernel = config.services.r9sl.kernel;
+                  initramfs = config.services.r9sl.initramfs;
+                  sharedMounts = config.services.r9sl.sharedMounts;
                   seamlessWayland = config.services.r9sl.seamlessWayland;
                 };
                 dmz = {
                   webEnable = config.services.dmz.web.enable;
                   enrollEnable = config.services.dmz.enroll.enable;
                   edgeEnable = config.services.dmz.edge.enable;
+                };
+                roads = {
+                  enable = config.services.roads.enable;
+                  listenAddr = config.services.roads.listenAddr;
+                  issuerUrl = config.services.roads.issuerUrl;
+                  storePath = config.services.roads.storePath;
+                  crlPublishIntervalSec = config.services.roads.crlPublishIntervalSec;
+                };
+                enrollsrv = {
+                  enable = config.services.enrollsrv.enable;
+                  listenAddr = config.services.enrollsrv.listenAddr;
+                  ticketStorePath = config.services.enrollsrv.ticketStorePath;
+                  certTtlHours = config.services.enrollsrv.certTtlHours;
+                  offlineV2 = {
+                    enable = config.services.enrollsrv.offlineV2.enable;
+                  };
+                };
+                crlsync = {
+                  enable = config.services.crlsync.enable;
+                  pollIntervalSec = config.services.crlsync.pollIntervalSec;
+                  sources = config.services.crlsync.sources;
+                  targetPath = config.services.crlsync.targetPath;
+                };
+                webfs = {
+                  enable = config.services.webfs.enable;
+                  mountPoint = config.services.webfs.mountPoint;
+                  srvName = config.services.webfs.srvName;
+                  userAgent = config.services.webfs.userAgent;
+                  timeoutMs = config.services.webfs.timeoutMs;
+                  maxRedirects = config.services.webfs.maxRedirects;
+                };
+                upas = {
+                  enable = config.services.upas.enable;
+                  maildir = config.services.upas.maildir;
+                  faceDict = config.services.upas.faceDict;
+                  imap = {
+                    enable = config.services.upas.imap.enable;
+                    listenAddr = config.services.upas.imap.listenAddr;
+                  };
+                  smtp = {
+                    enable = config.services.upas.smtp.enable;
+                  };
+                };
+                chat = {
+                  enable = config.services.chat.enable;
+                  srvName = config.services.chat.srvName;
+                };
+                ccAgent = {
+                  enable = config.services.ccAgent.enable;
                 };
               };
             };

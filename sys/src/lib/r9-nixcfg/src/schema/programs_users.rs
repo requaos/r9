@@ -44,7 +44,55 @@ pub(super) const USERS: OptionNode = group(&[
     ("users", leaf(LeafType::Attrs, DefaultRule::EmptyAttrs)),
 ]);
 
-#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitSpec {
+    pub enable: bool,
+    pub geometric_factor: u32,
+    pub pack_cache_mib: u32,
+    pub allow_full_repack: bool,
+    pub default_branch: String,
+    pub user_name: Option<String>,
+    pub user_email: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolchainSpec {
+    pub enable: bool,
+    pub rustc_backend: String,
+    pub clang_enable: bool,
+    pub apex_sysroot: String,
+    pub vendor_dir: String,
+    pub pipe_proc_macros: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgramsSpec {
+    pub git: GitSpec,
+    pub toolchain: ToolchainSpec,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrincipalSpec {
+    pub uid: u32,
+    pub groups: Vec<String>,
+    pub home: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserSpec {
+    pub home: String,
+    pub groups: Vec<String>,
+    pub packages: Vec<String>,
+    pub shell: String,
+    pub profile: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsersSpec {
+    pub principals: BTreeMap<String, PrincipalSpec>,
+    pub users: BTreeMap<String, UserSpec>,
+}
+
 pub fn default_user_home(name: &str) -> String {
     format!("/usr/{name}")
 }
@@ -174,7 +222,7 @@ mod tests {
         let mut loader = MemoryLoader::new();
         loader.insert(
             ENTRY,
-            &format!(
+            format!(
                 r#"
                 {{ ... }}:
                 {{

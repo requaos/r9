@@ -192,6 +192,88 @@ pub const DESKTOP_SOURCE_TREES: &[&str] = &["r9-fonts"];
 
 pub const GUI_ALIAS_NAMES: &[&str] = GUI_ALIASES;
 
+/// Configuration flags that auto-wire role daemons into
+/// `environment.systemPackages`, mirrored by `role_system_packages` in
+/// `nix/pkgs/r9pkgs.nix`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoleAutoWire {
+    pub cpu_migration: bool,
+    pub venti: bool,
+    pub fossil: bool,
+    pub desktop: bool,
+    pub roads: bool,
+    pub enrollsrv: bool,
+    pub crlsync: bool,
+    pub webfs: bool,
+    pub upas: bool,
+    pub desktop_bar: bool,
+    pub desktop_fbcons: bool,
+    pub audio_mux: bool,
+    pub chat: bool,
+    pub r9sl: bool,
+    pub git: bool,
+    pub user_packages: Vec<String>,
+}
+
+pub fn role_system_packages(selection: &RoleAutoWire) -> Vec<String> {
+    let mut packages: Vec<String> = Vec::new();
+    fn add(packages: &mut Vec<String>, name: &str) {
+        packages.push(name.to_owned());
+    }
+    if selection.cpu_migration {
+        add(&mut packages, "migd");
+        add(&mut packages, "migctl");
+    }
+    if selection.venti {
+        add(&mut packages, "ventisrv");
+    }
+    if selection.fossil {
+        add(&mut packages, "fossilsrv");
+    }
+    if selection.desktop {
+        packages.extend(DESKTOP_SYSTEM_PACKAGES.iter().map(|name| (*name).to_owned()));
+    }
+    if selection.roads {
+        add(&mut packages, "roadssrv");
+    }
+    if selection.enrollsrv {
+        add(&mut packages, "enrollsrv");
+    }
+    if selection.crlsync {
+        add(&mut packages, "crlsync");
+    }
+    if selection.webfs {
+        add(&mut packages, "webfs");
+    }
+    if selection.upas {
+        add(&mut packages, "upas");
+    }
+    if selection.desktop_bar {
+        add(&mut packages, "bar");
+    }
+    if selection.desktop_fbcons {
+        add(&mut packages, "fbcons");
+    }
+    if selection.audio_mux {
+        add(&mut packages, "audiomux");
+    }
+    if selection.chat {
+        add(&mut packages, "chat-rs");
+    }
+    if selection.r9sl {
+        add(&mut packages, "r9sl");
+    }
+    if selection.git {
+        add(&mut packages, "r9-git");
+    }
+    for name in &selection.user_packages {
+        if has_package(name) {
+            packages.push(name.clone());
+        }
+    }
+    packages
+}
+
 pub fn lookup(name: &str) -> Option<&'static PackageRecord> {
     CATALOG.iter().find(|record| record.name == name)
 }

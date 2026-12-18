@@ -14,9 +14,13 @@ use std::path::{Path, PathBuf};
 
 use crypto::mac::Blake3;
 use r9_nixcfg::schema::{
-    Arch, AudioRole, AuthorityMode, AuthoritySpec, CpuRole, DesktopRole, DmzRoles,
-    EnrollmentMethod, FossilRole, GpuRole, JoinSpec, NodeSpec, R9SlRole, ServiceRoles,
-    UnlockPolicy, VentiRole,
+    Arch, AudioMuxSpec, AudioRole, AuthorityMode, AuthoritySpec, BootDebugSpec, BootLoaderSpec,
+    BootRootSpec, BootSwapSpec, ChatSpec, CpuRole, CrlsyncSpec, DesktopBarSpec, DesktopFbconsSpec,
+    DesktopPlumberSpec, DesktopRole, DiscoverSpec, DmzRoles, EnrollsrvSpec, EnrollmentMethod,
+    FactotumSpec, FactotumVaultVersion, FossilRole, GitSpec, GpuRole, JoinSpec, MigrationMode,
+    MigrationSpec, NodeSpec, ProgramsSpec, R9SlRole, RbacSpec, RoadsSpec, SecuritySpec,
+    ServiceRoles, ToolchainSpec, UnlockPolicy, UpasImapSpec, UpasSpec, UsersSpec, VentiRole,
+    WebfsSpec,
 };
 use r9_nixcfg::{
     EvaluatedGeneration, MemoryLoader, NixValue, StdFsLoader, emit_configuration_nix,
@@ -576,10 +580,35 @@ impl WizardCore {
         };
         let venti = self.roles.venti && !self.ephemeral_diskless;
         let fossil = self.roles.fossil && !self.ephemeral_diskless;
+        let draft_arch = Arch::parse(&self.hw.arch).unwrap_or(Arch::X86_64);
+        let audio_enable = self.roles.desktop || self.roles.audio_export;
+        let role_selection = r9_nixcfg::pkgs::RoleAutoWire {
+            cpu_migration: true,
+            venti,
+            fossil,
+            desktop: self.roles.desktop,
+            roads: false,
+            enrollsrv: self.roles.dmz_enroll,
+            crlsync: join,
+            webfs: self.roles.desktop,
+            upas: false,
+            desktop_bar: false,
+            desktop_fbcons: false,
+            audio_mux: audio_enable,
+            chat: false,
+            r9sl: self.roles.r9sl,
+            git: true,
+            user_packages: Vec::new(),
+        };
+        let mut system_packages: Vec<String> =
+            r9_nixcfg::pkgs::BASE_SYSTEM_PACKAGES.iter().map(|name| (*name).to_owned()).collect();
+        system_packages.extend(r9_nixcfg::pkgs::role_system_packages(&role_selection));
+        system_packages.sort();
+        system_packages.dedup();
 
         NodeSpec {
             state_version: STATE_VERSION.to_owned(),
-            arch: Arch::parse(&self.hw.arch).unwrap_or(Arch::X86_64),
+            arch: draft_arch,
             rootfs_score: None,
             auto_upgrade: join,
             sysname: self.sysname.clone(),
@@ -588,6 +617,60 @@ impl WizardCore {
             nvram_partition,
             unlock_policy: self.unlock_policy,
             kernel_params: Vec::new(),
+            auto_upgrade_allow_reboot: false,
+            boot_loader: BootLoaderSpec {
+                partition: "/dev/sdC0/9fat".to_owned(),
+                max_generations: 10,
+                firmware: match draft_arch {
+                    Arch::Aarch64 => "virt".to_owned(),
+                    Arch::X86_64 => "uefi".to_owned(),
+                },
+            },
+            boot_root: BootRootSpec {
+                method: if fossil { "fossil".to_owned() } else { "paqfs".to_owned() },
+                device: None,
+                index_device: None,
+                budget_mib: 64,
+            },
+            boot_swap: BootSwapSpec { partition: None, ram_tier_mib: 64, encrypted: true },
+            boot_debug: BootDebugSpec {
+                smp: 2,
+                flags: Vec::new(),
+                console: "uart".to_owned(),
+                aead_loopback: false,
+            },
+            disks_devices: BTreeMap::new(),
+            initrd: r9_nixcfg::schema::BootInitrdSpec {
+                profile: r9_nixcfg::schema::InitrdProfile::Local,
+                packages: vec![
+                    "bind".to_owned(),
+                    "boot".to_owned(),
+                    "cat".to_owned(),
+                    "fossilsrv".to_owned(),
+                    "mount".to_owned(),
+                    "paqfs".to_owned(),
+                    "rc".to_owned(),
+                ],
+            },
+            environment: r9_nixcfg::schema::EnvironmentSpec {
+                system_packages,
+                source_trees: if self.roles.desktop {
+                    vec!["r9-fonts".to_owned()]
+                } else {
+                    Vec::new()
+                },
+                variables: BTreeMap::new(),
+                namespace_extra_binds: Vec::new(),
+            },
+            pkg_index: None,
+            interfaces: BTreeMap::new(),
+            nameservers: Vec::new(),
+            dhcp_enable: false,
+            ipv6_slaac: true,
+            ndb_extra_lines: Vec::new(),
+            time_zone: "UTC".to_owned(),
+            ntp_enable: true,
+            ntp_servers: Vec::new(),
             authority: AuthoritySpec {
                 enable: !join,
                 mode: authority_mode,
@@ -598,6 +681,7 @@ impl WizardCore {
                 } else {
                     None
                 },
+                crl_validity_hours: 168,
                 fleet_nodes_dir: if self.topology == TopologyChoice::CompanySeedDa {
                     Some("/cfg/fleet/nodes".to_owned())
                 } else {
@@ -627,13 +711,64 @@ impl WizardCore {
                 },
                 requested_groups: self.requested_groups.clone(),
             },
+            discover: DiscoverSpec {
+                enable: true,
+                auto_mount_dom: true,
+                unhealthy_after_sec: 30,
+                dead_after_sec: 330,
+                soft_union_mounts: true,
+                mesh_scale: None,
+            },
+            security: SecuritySpec {
+                factotum: FactotumSpec {
+                    vault_path: None,
+                    vault_version: FactotumVaultVersion::V2,
+                    noise_ik_v2_enable: true,
+                    auto_reload_crl: true,
+                    resident_profile: None,
+                    supervise: true,
+                },
+                rbac: RbacSpec {
+                    enable: false,
+                    policy_path: None,
+                    trust_key_path: None,
+                    membership_path: None,
+                },
+            },
+            programs: ProgramsSpec {
+                git: GitSpec {
+                    enable: true,
+                    geometric_factor: 2,
+                    pack_cache_mib: 16,
+                    allow_full_repack: false,
+                    default_branch: "main".to_owned(),
+                    user_name: None,
+                    user_email: None,
+                },
+                toolchain: ToolchainSpec {
+                    enable: false,
+                    rustc_backend: "cranelift".to_owned(),
+                    clang_enable: false,
+                    apex_sysroot: "/sys/lib/apex".to_owned(),
+                    vendor_dir: "/sys/src/r9/vendor".to_owned(),
+                    pipe_proc_macros: true,
+                },
+            },
+            users: UsersSpec { principals: BTreeMap::new(), users: BTreeMap::new() },
             services: ServiceRoles {
                 venti: VentiRole {
                     enable: venti,
                     listen_addr: "tcp!*!17034".to_owned(),
                     arenas: vec![format!("{dev_base}/arenas0")],
                     index: vec![format!("{dev_base}/isect0")],
+                    bloom_mib: 256,
                     compression: "zstd:3".to_owned(),
+                    budget_mib: 64,
+                    gc_interval: "24h".to_owned(),
+                    trim_enable: true,
+                    beacon_enable: true,
+                    beacon_instance: "main".to_owned(),
+                    beacon_required_groups: Vec::new(),
                     beacon_tags: vec!["blake3".to_owned(), "zstd".to_owned()],
                 },
                 fossil: FossilRole {
@@ -642,36 +777,87 @@ impl WizardCore {
                     venti_target: if venti { "local".to_owned() } else { "discover".to_owned() },
                     snapshot_interval: "15m".to_owned(),
                     listen_addr: "tcp!*!564".to_owned(),
+                    index_partition: None,
+                    budget_mib: 64,
+                    rbac_policy: None,
+                    rbac_key: None,
+                    ctl_path: "/adm/ctl".to_owned(),
+                    beacon_enable: true,
+                    beacon_instance: "main".to_owned(),
+                    beacon_required_groups: Vec::new(),
+                    beacon_tags: vec!["qtleased".to_owned(), "bulkpage".to_owned()],
                 },
                 cpu: CpuRole {
                     enable: self.roles.cpu,
                     export_root: "/".to_owned(),
                     required_groups: vec!["compute".to_owned()],
                     migration_enable: true,
+                    migration: MigrationSpec {
+                        enable: true,
+                        max_concurrent_in: 4,
+                        listen_addr: "0.0.0.0:17039".to_owned(),
+                        mode: MigrationMode::Live,
+                        max_pre_copy_rounds: 8,
+                        stop_and_copy_threshold_pages: 256,
+                        cutover_deadline_ms: 2000,
+                        allow_v3_principal: true,
+                        evacuate_on_drain: true,
+                    },
                 },
                 gpu: GpuRole {
                     enable: self.roles.gpu,
+                    devices: vec![0],
                     headless: !self.roles.desktop,
                     required_groups: vec!["gpu".to_owned()],
                     infer_daemon: self.roles.gpu && !self.roles.desktop,
                 },
                 desktop: DesktopRole {
                     enable: self.roles.desktop,
+                    window_manager: "rio-gpui".to_owned(),
                     vdbar_enable: true,
                     local_workspaces: 4,
                     auto_launch: vec!["acme".to_owned()],
                     export_remote_rio: false,
+                    bar: DesktopBarSpec {
+                        enable: false,
+                        position: "br".to_owned(),
+                        separator: " | ".to_owned(),
+                        width: 0,
+                        date_format: "%Y-%m-%d %H:%M".to_owned(),
+                        show_sysstat: true,
+                        show_swap: true,
+                    },
+                    plumber: DesktopPlumberSpec {
+                        enable_r9_enroll: true,
+                        enable: self.roles.desktop,
+                        rules_files: vec!["/sys/lib/plumb/basic".to_owned()],
+                        extra_rules: Vec::new(),
+                    },
+                    fbcons: DesktopFbconsSpec { enable: false, font: None },
                     settings: r9_nixcfg::r9_desktop_config::DesktopSettings::default(),
                 },
                 audio: AudioRole {
-                    enable: self.roles.desktop || self.roles.audio_export,
+                    enable: audio_enable,
                     export_sink: self.roles.audio_export,
                     instance: self.sysname.clone(),
+                    hw_delay_ms: 12,
+                    mux: AudioMuxSpec {
+                        enable: audio_enable,
+                        sample_rate: 48000,
+                        channels: 2,
+                        buffer_ms: 20,
+                    },
                 },
                 r9sl: R9SlRole {
                     enable: self.roles.r9sl,
                     vcpus: 4,
                     memory_mib: 4096,
+                    kernel: match draft_arch {
+                        Arch::Aarch64 => "/boot/linux/Image".to_owned(),
+                        Arch::X86_64 => "/boot/linux/bzImage".to_owned(),
+                    },
+                    initramfs: "/boot/linux/initramfs-waybridge.cpio.zst".to_owned(),
+                    shared_mounts: BTreeMap::from([("r9host".to_owned(), "/usr".to_owned())]),
                     seamless_wayland: true,
                 },
                 dmz: DmzRoles {
@@ -679,6 +865,46 @@ impl WizardCore {
                     enroll_enable: self.roles.dmz_enroll,
                     edge_enable: self.roles.dmz_edge,
                 },
+                roads: RoadsSpec {
+                    enable: false,
+                    listen_addr: "tcp!*!17044".to_owned(),
+                    issuer_url: None,
+                    store_path: "/cfg/r9/roads".to_owned(),
+                    crl_publish_interval_sec: 300,
+                },
+                enrollsrv: EnrollsrvSpec {
+                    enable: self.roles.dmz_enroll,
+                    listen_addr: "tcp!*!17038".to_owned(),
+                    ticket_store_path: "/cfg/r9/enroll/tickets".to_owned(),
+                    cert_ttl_hours: 720,
+                    offline_v2_enable: true,
+                },
+                crlsync: CrlsyncSpec {
+                    enable: join,
+                    poll_interval_sec: 60,
+                    sources: Vec::new(),
+                    target_path: "/cfg/r9/revoked.roar".to_owned(),
+                },
+                webfs: WebfsSpec {
+                    enable: self.roles.desktop,
+                    mount_point: "/mnt/web".to_owned(),
+                    srv_name: Some("webfs".to_owned()),
+                    user_agent: "r9-webfs/1.0".to_owned(),
+                    timeout_ms: 30000,
+                    max_redirects: 10,
+                },
+                upas: UpasSpec {
+                    enable: false,
+                    maildir: "/mail/box".to_owned(),
+                    face_dict: "/lib/face/.dict".to_owned(),
+                    imap: UpasImapSpec {
+                        enable: false,
+                        listen_addr: "tcp!*!143".to_owned(),
+                    },
+                    smtp_enable: false,
+                },
+                chat: ChatSpec { enable: false, srv_name: "chat".to_owned() },
+                cc_agent: "auto".to_owned(),
             },
         }
     }

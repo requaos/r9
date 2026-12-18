@@ -538,11 +538,16 @@ mod tests {
     }
 
     fn desktop_config(desktop: Option<(u32, &str)>) -> String {
+        // Keep the pure desktop session-toggle test focused on session-owned rio:
+        // the companion desktop daemons are disabled so --apply spawns nothing.
         let block = desktop
             .map(|(workspaces, launch)| {
                 format!(
                     "services.desktop = {{ enable = true; vdbar.localWorkspaces = {workspaces}; \
-                     autoLaunch = [ {launch} ]; }};"
+                     autoLaunch = [ {launch} ]; }};\n\
+                     services.desktop.plumber.enable = false; \
+                     services.webfs.enable = false; \
+                     services.audio.mux.enable = false;"
                 )
             })
             .unwrap_or_default();

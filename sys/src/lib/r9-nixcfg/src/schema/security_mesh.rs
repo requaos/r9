@@ -7,8 +7,8 @@ use crate::error::NixCfgError;
 use crate::value::{AnnotatedValue, NixValue};
 
 use super::{
-    DefaultRule, LeafType, OptionKind, OptionNode, get_submap, group, leaf, opt_bool, opt_str,
-    opt_str_list, opt_u32,
+    DefaultRule, LeafType, OptionNode, get_submap, group, leaf, opt_bool, opt_str, opt_str_list,
+    opt_u32,
 };
 
 const CPU_MIGRATION: OptionNode = group(&[
@@ -115,8 +115,7 @@ pub(super) const ROADS: OptionNode = group(&[
 ]);
 
 pub(super) const ENROLLSRV: OptionNode = group(&[
-    // Dynamic default follows config.services.dmz.enroll.enable in extract_identity_services.
-    ("enable", leaf(LeafType::Bool, DefaultRule::Bool(false))),
+    ("enable", leaf(LeafType::Bool, DefaultRule::EnrollsrvEnable)),
     ("listenAddr", leaf(LeafType::Str, DefaultRule::Str("tcp!*!17038"))),
     ("ticketStorePath", leaf(LeafType::Str, DefaultRule::Str("/cfg/r9/enroll/tickets"))),
     ("certTtlHours", leaf(LeafType::Int, DefaultRule::Int(720))),
@@ -124,8 +123,7 @@ pub(super) const ENROLLSRV: OptionNode = group(&[
 ]);
 
 pub(super) const CRLSYNC: OptionNode = group(&[
-    // Dynamic default follows config.mesh.join.enable in extract_identity_services.
-    ("enable", leaf(LeafType::Bool, DefaultRule::Bool(false))),
+    ("enable", leaf(LeafType::Bool, DefaultRule::CrlsyncEnable)),
     ("pollIntervalSec", leaf(LeafType::Int, DefaultRule::Int(60))),
     ("sources", leaf(LeafType::ListOfStr, DefaultRule::List(&[]))),
     ("targetPath", leaf(LeafType::Str, DefaultRule::Str("/cfg/r9/revoked.roar"))),
@@ -172,6 +170,7 @@ pub struct AuthoritySpec {
     pub root_ca_pub: Option<String>,
     pub active_signing_kid: u32,
     pub cluster_psk_ref: Option<String>,
+    pub crl_validity_hours: u32,
     pub fleet_nodes_dir: Option<String>,
     pub groups: BTreeMap<String, u8>,
     pub attenuated_groups: Vec<String>,
@@ -194,6 +193,7 @@ pub struct CpuRole {
     pub export_root: String,
     pub required_groups: Vec<String>,
     pub migration_enable: bool,
+    pub migration: MigrationSpec,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -519,7 +519,7 @@ pub(super) fn extract_identity_services(
 }
 
 pub(super) fn validate_identity_services(spec: &IdentityServicesSpec) -> Result<(), NixCfgError> {
-    if spec.roads.enable && !spec.roads.issuer_url.as_deref().is_some_and(|url| !url.is_empty()) {
+    if spec.roads.enable && spec.roads.issuer_url.as_deref().is_none_or(|url| url.is_empty()) {
         return Err(invariant(
             "E_ROADS_ISSUER_REQUIRED",
             "services.roads.issuerUrl is required when services.roads.enable is true",
@@ -646,6 +646,7 @@ mod tests {
     use crate::error::NixCfgError;
     use crate::imports::{MemoryLoader, StdFsLoader};
     use crate::merge::ModuleFixpoint;
+    use crate::schema::OptionKind;
     use crate::value::NixValue;
     use std::path::{Path, PathBuf};
 

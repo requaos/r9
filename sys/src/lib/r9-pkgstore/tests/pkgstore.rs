@@ -32,6 +32,15 @@ fn sample_index() -> PkgIndex {
             vec!["/<objtype>/bin/boot".to_owned()],
             "",
         ),
+        PkgRecord::new(
+            "r9-git",
+            "0.1.0",
+            arch,
+            score(0x33),
+            "system",
+            vec!["/<objtype>/bin/r9-git".to_owned(), "/bin/git".to_owned()],
+            "",
+        ),
     ];
     PkgIndex::new(arch, 1_700_000_000, entries)
         .expect("index")
@@ -144,17 +153,19 @@ fn resolution_is_deterministic_and_emits_lock_manifest_and_gc_roots() {
     let first = resolve_generation_packages(&node, &index).expect("resolve");
     let second = resolve_generation_packages(&node, &index).expect("resolve again");
     assert_eq!(first, second);
-    assert_eq!(first.package_count(), 2);
+    assert_eq!(first.package_count(), 3);
     assert_eq!(first.initrd.len(), 1);
     assert_eq!(first.initrd[0].name, "boot");
     assert!(first.system.iter().any(|pkg| pkg.name == "migd"));
+    assert!(first.system.iter().any(|pkg| pkg.name == "r9-git"));
     assert!(first.pkgs_lock_text().contains(&format!(
         "migd 0.1.0 {}",
         encode_hex(&score(0x11))
     )));
     assert!(first.gc_roots.contains(&encode_hex(&score(0x11))));
     assert!(first.gc_roots.contains(&encode_hex(&score(0x22))));
-    assert_eq!(first.gc_roots.lines().count(), 2);
+    assert!(first.gc_roots.contains(&encode_hex(&score(0x33))));
+    assert_eq!(first.gc_roots.lines().count(), 3);
     assert!(first.pkg_manifest.contains("arch=amd64"));
     assert_eq!(
         first.find_for_binary("migd", "/bin/migd").map(|pkg| pkg.name.as_str()),

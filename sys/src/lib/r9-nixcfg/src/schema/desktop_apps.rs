@@ -152,7 +152,7 @@ pub(super) const DESKTOP: OptionNode = group(&[
 ]);
 
 const AUDIO_MUX: OptionNode = group(&[
-    ("enable", leaf(LeafType::Bool, DefaultRule::AudioEnable)),
+    ("enable", leaf(LeafType::Bool, DefaultRule::AudioMuxEnable)),
     ("sampleRate", int(48000)),
     ("channels", int(2)),
     ("bufferMs", int(20)),
@@ -214,19 +214,57 @@ pub(super) const R9SL: OptionNode = group(&[
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuRole {
     pub enable: bool,
+    pub devices: Vec<u32>,
     pub headless: bool,
     pub required_groups: Vec<String>,
     pub infer_daemon: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopBarSpec {
+    pub enable: bool,
+    pub position: String,
+    pub separator: String,
+    pub width: u32,
+    pub date_format: String,
+    pub show_sysstat: bool,
+    pub show_swap: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopPlumberSpec {
+    pub enable_r9_enroll: bool,
+    pub enable: bool,
+    pub rules_files: Vec<String>,
+    pub extra_rules: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopFbconsSpec {
+    pub enable: bool,
+    pub font: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DesktopRole {
     pub enable: bool,
+    pub window_manager: String,
     pub vdbar_enable: bool,
     pub local_workspaces: u32,
     pub auto_launch: Vec<String>,
     pub export_remote_rio: bool,
+    pub bar: DesktopBarSpec,
+    pub plumber: DesktopPlumberSpec,
+    pub fbcons: DesktopFbconsSpec,
     pub settings: r9_desktop_config::DesktopSettings,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioMuxSpec {
+    pub enable: bool,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub buffer_ms: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -234,6 +272,8 @@ pub struct AudioRole {
     pub enable: bool,
     pub export_sink: bool,
     pub instance: String,
+    pub hw_delay_ms: u32,
+    pub mux: AudioMuxSpec,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -241,7 +281,41 @@ pub struct R9SlRole {
     pub enable: bool,
     pub vcpus: u32,
     pub memory_mib: u32,
+    pub kernel: String,
+    pub initramfs: String,
+    pub shared_mounts: BTreeMap<String, String>,
     pub seamless_wayland: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebfsSpec {
+    pub enable: bool,
+    pub mount_point: String,
+    pub srv_name: Option<String>,
+    pub user_agent: String,
+    pub timeout_ms: u32,
+    pub max_redirects: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpasImapSpec {
+    pub enable: bool,
+    pub listen_addr: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpasSpec {
+    pub enable: bool,
+    pub maildir: String,
+    pub face_dict: String,
+    pub imap: UpasImapSpec,
+    pub smtp_enable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatSpec {
+    pub enable: bool,
+    pub srv_name: String,
 }
 
 pub(super) fn desktop_invariant(error: DesktopError) -> NixCfgError {
@@ -343,6 +417,45 @@ pub(super) fn desktop_normalized(desktop: &DesktopRole) -> NixValue {
     ];
     for (key, value) in flat {
         insert_dotted(&mut map, &[key], value);
+    }
+    insert_dotted(
+        &mut map,
+        &["windowManager"],
+        NixValue::Str(desktop.window_manager.clone()),
+    );
+    let bar = [
+        ("enable", NixValue::Bool(desktop.bar.enable)),
+        ("position", NixValue::Str(desktop.bar.position.clone())),
+        ("separator", NixValue::Str(desktop.bar.separator.clone())),
+        ("width", NixValue::Int(desktop.bar.width.into())),
+        ("dateFormat", NixValue::Str(desktop.bar.date_format.clone())),
+        ("showSysstat", NixValue::Bool(desktop.bar.show_sysstat)),
+        ("showSwap", NixValue::Bool(desktop.bar.show_swap)),
+    ];
+    for (key, value) in bar {
+        insert_dotted(&mut map, &["bar", key], value);
+    }
+    let plumber = [
+        ("enableR9Enroll", NixValue::Bool(desktop.plumber.enable_r9_enroll)),
+        ("enable", NixValue::Bool(desktop.plumber.enable)),
+        (
+            "rulesFiles",
+            NixValue::List(desktop.plumber.rules_files.iter().cloned().map(NixValue::Str).collect()),
+        ),
+        (
+            "extraRules",
+            NixValue::List(desktop.plumber.extra_rules.iter().cloned().map(NixValue::Str).collect()),
+        ),
+    ];
+    for (key, value) in plumber {
+        insert_dotted(&mut map, &["plumber", key], value);
+    }
+    let fbcons = [
+        ("enable", NixValue::Bool(desktop.fbcons.enable)),
+        ("font", opt_null_str(&desktop.fbcons.font)),
+    ];
+    for (key, value) in fbcons {
+        insert_dotted(&mut map, &["fbcons", key], value);
     }
     for (path, value) in desktop_customization_leaves(&desktop.settings.to_raw()) {
         insert_dotted(&mut map, &path.split('.').collect::<Vec<_>>(), value);
@@ -635,7 +748,7 @@ mod tests {
         let mut loader = MemoryLoader::new();
         loader.insert(
             ENTRY,
-            &format!(
+            format!(
                 r#"
                 {{ ... }}:
                 {{
@@ -688,7 +801,7 @@ mod tests {
         assert_eq!(child(fbcons, "font").default, DefaultRule::Null);
 
         let mux = child(&AUDIO, "mux");
-        assert_eq!(child(mux, "enable").default, DefaultRule::AudioEnable);
+        assert_eq!(child(mux, "enable").default, DefaultRule::AudioMuxEnable);
         assert_eq!(child(mux, "sampleRate").default, DefaultRule::Int(48000));
         assert_eq!(child(mux, "channels").default, DefaultRule::Int(2));
         assert_eq!(child(mux, "bufferMs").default, DefaultRule::Int(20));

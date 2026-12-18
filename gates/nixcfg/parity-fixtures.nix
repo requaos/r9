@@ -33,6 +33,11 @@ let
     "valid-desktop-wheel-off.nix"
     "valid-pkgs-layers.nix"
     "valid-desktop-mig-autowire.nix"
+    "valid-boot-storage-full.nix"
+    "valid-net-time-env.nix"
+    "valid-sec-roads-mig.nix"
+    "valid-bar-webfs-upas.nix"
+    "valid-git-toolchain-users.nix"
   ];
 
   negative = {
@@ -124,6 +129,17 @@ let
     "invalid-pkg-unknown.nix" = "E_UNKNOWN_PKG";
     "invalid-initrd-forbidden-pkg.nix" = "E_INITRD_FORBIDDEN_PKG";
     "invalid-source-tree-pkg.nix" = "E_SOURCE_TREE_INVALID_PKG";
+    "invalid-boot-root-missing-dev.nix" = "E_BOOT_ROOT_DEVICE_REQUIRED";
+    "invalid-venti-budget-low.nix" = "E_VENTI_BUDGET_MIN";
+    "invalid-env-var-name.nix" = "E_ENV_VAR_NAME";
+    "invalid-sec-rbac-missing-policy.nix" = "E_RBAC_POLICY_REQUIRED";
+    "invalid-roads-missing-issuer.nix" = "E_ROADS_ISSUER_REQUIRED";
+    "invalid-discover-timeout-order.nix" = "E_DISCOVER_TIMEOUT_ORDER";
+    "invalid-mig-rounds.nix" = "E_MIG_ROUNDS_RANGE";
+    "invalid-bar-pos.nix" = "E_DESKTOP_BAR_POS";
+    "invalid-webfs-redirects.nix" = "E_WEBFS_REDIRECTS";
+    "invalid-git-geometric.nix" = "E_GIT_GEOMETRIC_FACTOR";
+    "invalid-user-pkg.nix" = "E_UNKNOWN_PKG";
   };
 
   # Native type / unknown-option rejections: never coded, never in `negative`.

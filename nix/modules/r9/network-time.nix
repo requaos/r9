@@ -6,11 +6,24 @@ let
 
   r9pkgs = import ../../pkgs/r9pkgs.nix;
 
-  roleSystemPackages =
-    lib.optionals config.services.cpu.migration.enable [ "migd" "migctl" ]
-    ++ lib.optionals config.services.venti.enable [ "ventisrv" ]
-    ++ lib.optionals config.services.fossil.enable [ "fossilsrv" ]
-    ++ lib.optionals config.services.desktop.enable r9pkgs.desktop_system_packages;
+  roleSystemPackages = r9pkgs.role_system_packages {
+    cpuMigrationEnable = config.services.cpu.migration.enable;
+    ventiEnable = config.services.venti.enable;
+    fossilEnable = config.services.fossil.enable;
+    desktopEnable = config.services.desktop.enable;
+    roadsEnable = config.services.roads.enable;
+    enrollsrvEnable = config.services.enrollsrv.enable;
+    crlsyncEnable = config.services.crlsync.enable;
+    webfsEnable = config.services.webfs.enable;
+    upasEnable = config.services.upas.enable;
+    desktopBarEnable = config.services.desktop.bar.enable;
+    desktopFbconsEnable = config.services.desktop.fbcons.enable;
+    audioMuxEnable = config.services.audio.mux.enable;
+    chatEnable = config.services.chat.enable;
+    r9slEnable = config.services.r9sl.enable;
+    gitEnable = config.programs.git.enable;
+    userPackages = lib.concatMap (user: user.packages) (builtins.attrValues config.users.users);
+  };
 
   roleSourceTrees =
     lib.optionals config.services.desktop.enable r9pkgs.desktop_source_trees;

@@ -226,15 +226,24 @@ pub fn compile_units_with_packages(
         )?;
     }
 
-    push_unit(
-        &mut units,
-        &gen_dir,
-        "discover",
-        UnitKind::Daemon,
-        "/bin/discover",
-        vec!["-d".to_owned(), spec.domain.clone()],
-        "",
-    )?;
+    if spec.discover.enable {
+        push_unit(
+            &mut units,
+            &gen_dir,
+            "discover",
+            UnitKind::Daemon,
+            "/bin/discover",
+            vec![
+                "-d".to_owned(),
+                spec.domain.clone(),
+                "--unhealthy-after".to_owned(),
+                spec.discover.unhealthy_after_sec.to_string(),
+                "--dead-after".to_owned(),
+                spec.discover.dead_after_sec.to_string(),
+            ],
+            "",
+        )?;
+    }
 
     if spec.services.venti.enable {
         let mut config = String::new();
@@ -245,20 +254,22 @@ pub fn compile_units_with_packages(
         for arena in &spec.services.venti.arenas {
             config.push_str(&format!("arenas {arena}\n"));
         }
-        let config_path = format!("{svc_dir}/venti.cfg");
         service_files.insert("venti.cfg".to_owned(), config.clone());
+        let arena = spec.services.venti.arenas.first().cloned().unwrap_or_default();
+        let mut args = vec!["--dev".to_owned(), arena];
+        if let Some(index) = spec.services.venti.index.first() {
+            args.push("--index".to_owned());
+            args.push(index.clone());
+        }
+        args.push("--listen".to_owned());
+        args.push(spec.services.venti.listen_addr.clone());
         push_unit(
             &mut units,
             &gen_dir,
             "venti",
             UnitKind::Daemon,
-            "/bin/venti/venti",
-            vec![
-                "-c".to_owned(),
-                config_path,
-                "-a".to_owned(),
-                spec.services.venti.listen_addr.clone(),
-            ],
+            "/bin/ventisrv",
+            args,
             &config,
         )?;
 
@@ -272,7 +283,7 @@ pub fn compile_units_with_packages(
             "/bin/beacon",
             vec![
                 "-r".to_owned(),
-                "venti:main".to_owned(),
+                format!("venti:{}", spec.services.venti.beacon_instance),
                 "-p".to_owned(),
                 extract_port(&spec.services.venti.listen_addr, "17034"),
                 "-g".to_owned(),
@@ -297,15 +308,33 @@ pub fn compile_units_with_packages(
             spec.services.fossil.snapshot_interval,
             spec.services.fossil.listen_addr
         );
-        let config_path = format!("{svc_dir}/fossil.cfg");
         service_files.insert("fossil.cfg".to_owned(), config.clone());
+        let mut args = vec!["--dev".to_owned(), partition.to_owned()];
+        if let Some(index_partition) = &spec.services.fossil.index_partition {
+            args.push("--index".to_owned());
+            args.push(index_partition.clone());
+        }
+        args.push("--budget".to_owned());
+        args.push(spec.services.fossil.budget_mib.to_string());
+        if let (Some(policy), Some(key)) =
+            (&spec.services.fossil.rbac_policy, &spec.services.fossil.rbac_key)
+        {
+            args.push("--rbac".to_owned());
+            args.push(policy.clone());
+            args.push("--rbac-key".to_owned());
+            args.push(key.clone());
+        }
+        args.push("--ctl".to_owned());
+        args.push(spec.services.fossil.ctl_path.clone());
+        args.push("--listen".to_owned());
+        args.push(spec.services.fossil.listen_addr.clone());
         push_unit(
             &mut units,
             &gen_dir,
             "fossil",
             UnitKind::Daemon,
-            "/bin/fossil/fossil",
-            vec!["-c".to_owned(), config_path],
+            "/bin/fossilsrv",
+            args,
             &config,
         )?;
         push_unit(
@@ -316,11 +345,11 @@ pub fn compile_units_with_packages(
             "/bin/beacon",
             vec![
                 "-r".to_owned(),
-                "fossil:main".to_owned(),
+                format!("fossil:{}", spec.services.fossil.beacon_instance),
                 "-p".to_owned(),
                 extract_port(&spec.services.fossil.listen_addr, "564"),
                 "-t".to_owned(),
-                "qtleased,bulkpage".to_owned(),
+                truncate_tag_csv(&spec.services.fossil.beacon_tags, 48),
             ],
             "",
         )?;
@@ -366,13 +395,22 @@ pub fn compile_units_with_packages(
                 Arch::X86_64 => "arch=x86_64",
                 Arch::Aarch64 => "arch=aarch64",
             };
+            let mode_flag = match spec.services.cpu.migration.mode {
+                r9_nixcfg::schema::MigrationMode::Live => "--live",
+                r9_nixcfg::schema::MigrationMode::Sim => "--sim",
+            };
             push_unit(
                 &mut units,
                 &gen_dir,
                 "migd",
                 UnitKind::Daemon,
                 "/bin/migd",
-                vec!["-a".to_owned(), "tcp!*!17039".to_owned()],
+                vec![
+                    "--serve".to_owned(),
+                    mode_flag.to_owned(),
+                    "--listen".to_owned(),
+                    spec.services.cpu.migration.listen_addr.clone(),
+                ],
                 "",
             )?;
             push_unit(
@@ -474,6 +512,49 @@ pub fn compile_units_with_packages(
         }
     }
 
+    if spec.services.desktop.plumber.enable {
+        let plumbing = plumbing_rules(&spec.services.desktop.plumber);
+        service_files.insert("plumbing".to_owned(), plumbing.clone());
+        push_unit(
+            &mut units,
+            &gen_dir,
+            "plumber",
+            UnitKind::Daemon,
+            "/bin/plumber",
+            vec!["-p".to_owned(), format!("{svc_dir}/plumbing")],
+            &plumbing,
+        )?;
+    }
+    if spec.services.desktop.bar.enable {
+        let bar = &spec.services.desktop.bar;
+        let mut args = vec![
+            "-p".to_owned(),
+            bar.position.clone(),
+            "-s".to_owned(),
+            bar.separator.clone(),
+        ];
+        if bar.width > 0 {
+            args.push("-w".to_owned());
+            args.push(bar.width.to_string());
+        }
+        if bar.date_format != "%Y-%m-%d %H:%M" {
+            args.push("-d".to_owned());
+            args.push(bar.date_format.clone());
+        }
+        push_unit(&mut units, &gen_dir, "bar", UnitKind::Daemon, "/bin/bar", args, "")?;
+    }
+    if spec.services.desktop.fbcons.enable {
+        push_unit(
+            &mut units,
+            &gen_dir,
+            "fbcons",
+            UnitKind::Daemon,
+            "/bin/fbcons",
+            Vec::new(),
+            "",
+        )?;
+    }
+
     if spec.services.audio.enable && spec.services.audio.export_sink {
         push_unit(
             &mut units,
@@ -491,24 +572,162 @@ pub fn compile_units_with_packages(
         )?;
     }
 
-    if spec.services.r9sl.enable {
-        let config = format!(
-            "vcpus={}\nmemory_mib={}\nseamless_wayland={}\n",
-            spec.services.r9sl.vcpus,
-            spec.services.r9sl.memory_mib,
-            spec.services.r9sl.seamless_wayland
-        );
-        let config_path = format!("{svc_dir}/r9sl.cfg");
-        service_files.insert("r9sl.cfg".to_owned(), config.clone());
+    if spec.services.audio.mux.enable {
+        let mux = &spec.services.audio.mux;
         push_unit(
             &mut units,
             &gen_dir,
-            "r9sl",
+            "audiomux",
             UnitKind::Daemon,
-            "/bin/r9sl",
-            vec!["-f".to_owned(), config_path],
+            "/bin/audiomux",
+            vec![
+                "serve".to_owned(),
+                format!("speed={}", mux.sample_rate),
+                format!("channels={}", mux.channels),
+                format!(
+                    "sink=local:0:0:{}",
+                    spec.services.audio.hw_delay_ms
+                ),
+            ],
+            "",
+        )?;
+    }
+
+    if spec.services.webfs.enable {
+        let webfs = &spec.services.webfs;
+        let mut args = vec!["-m".to_owned(), webfs.mount_point.clone()];
+        if let Some(srv_name) = &webfs.srv_name {
+            args.push("-s".to_owned());
+            args.push(srv_name.clone());
+        }
+        args.push("-A".to_owned());
+        args.push(webfs.user_agent.clone());
+        push_unit(&mut units, &gen_dir, "webfs", UnitKind::Daemon, "/bin/webfs", args, "")?;
+    }
+
+    if spec.services.upas.enable {
+        let upas = &spec.services.upas;
+        let config = format!(
+            "maildir={}\nfaceDict={}\nimap.enable={}\nimap.listenAddr={}\nsmtp.enable={}\n",
+            upas.maildir,
+            upas.face_dict,
+            upas.imap.enable,
+            upas.imap.listen_addr,
+            upas.smtp_enable
+        );
+        service_files.insert("upas.cfg".to_owned(), config.clone());
+        push_unit(
+            &mut units,
+            &gen_dir,
+            "upas",
+            UnitKind::Daemon,
+            "/bin/upas",
+            vec!["-m".to_owned(), "/mail/fs".to_owned()],
             &config,
         )?;
+        if upas.imap.enable {
+            push_unit(
+                &mut units,
+                &gen_dir,
+                "upas-imap",
+                UnitKind::Daemon,
+                "/bin/upas",
+                vec!["--listen".to_owned(), upas.imap.listen_addr.clone()],
+                &config,
+            )?;
+        }
+    }
+
+    if spec.services.chat.enable {
+        push_unit(
+            &mut units,
+            &gen_dir,
+            "chat-rs",
+            UnitKind::Daemon,
+            "/bin/chat-rs",
+            vec!["--serve".to_owned()],
+            "",
+        )?;
+    }
+
+    if spec.services.r9sl.enable {
+        let r9sl = &spec.services.r9sl;
+        let mut config = format!(
+            "vcpus={}\nmemory_mib={}\nkernel={}\ninitramfs={}\nseamless_wayland={}\n",
+            r9sl.vcpus, r9sl.memory_mib, r9sl.kernel, r9sl.initramfs, r9sl.seamless_wayland
+        );
+        for (tag, path) in &r9sl.shared_mounts {
+            config.push_str(&format!("shared_mount.{tag}={path}\n"));
+        }
+        service_files.insert("r9sl.cfg".to_owned(), config.clone());
+        let mut args = vec![
+            "--kernel".to_owned(),
+            r9sl.kernel.clone(),
+            "--initrd".to_owned(),
+            r9sl.initramfs.clone(),
+            "--mem-mib".to_owned(),
+            r9sl.memory_mib.to_string(),
+        ];
+        for (tag, path) in &r9sl.shared_mounts {
+            args.push("--share".to_owned());
+            args.push(format!("{tag}={path}"));
+        }
+        push_unit(&mut units, &gen_dir, "r9sl", UnitKind::Daemon, "/bin/r9sl", args, &config)?;
+    }
+
+    if spec.services.roads.enable {
+        push_unit(
+            &mut units,
+            &gen_dir,
+            "roadssrv",
+            UnitKind::Daemon,
+            "/bin/roadssrv",
+            vec!["--listen".to_owned(), spec.services.roads.listen_addr.clone()],
+            "",
+        )?;
+    }
+    if spec.services.enrollsrv.enable {
+        let enrollsrv = &spec.services.enrollsrv;
+        let addr = host_port(&enrollsrv.listen_addr);
+        push_unit(
+            &mut units,
+            &gen_dir,
+            "enrollsrv",
+            UnitKind::Daemon,
+            "/bin/enrollsrv",
+            vec![
+                "serve".to_owned(),
+                format!("addr={addr}"),
+                format!("dom={}", spec.domain),
+                format!("lifetime={}", enrollsrv.cert_ttl_hours.min(u16::MAX as u32)),
+            ],
+            "",
+        )?;
+    }
+    if spec.services.crlsync.enable {
+        let mut args = vec![
+            "-i".to_owned(),
+            spec.services.crlsync.poll_interval_sec.to_string(),
+        ];
+        if spec.services.crlsync.sources.is_empty() {
+            args.push(spec.domain.clone());
+        } else {
+            args.extend(spec.services.crlsync.sources.iter().cloned());
+        }
+        push_unit(&mut units, &gen_dir, "crlsync", UnitKind::Daemon, "/bin/crlsync", args, "")?;
+    }
+    if spec.services.cc_agent == "always" {
+        push_unit(
+            &mut units,
+            &gen_dir,
+            "r9-cc",
+            UnitKind::Daemon,
+            "/bin/r9-cc",
+            Vec::new(),
+            "",
+        )?;
+    } else if spec.services.cc_agent == "auto" {
+        service_files.insert("ccAgent.auto".to_owned(), "auto\n".to_owned());
     }
 
     if spec.services.dmz.web_enable {
@@ -570,6 +789,33 @@ pub fn compile_units_with_packages(
             "",
         )?;
     }
+
+    if spec.programs.git.enable {
+        let git = &spec.programs.git;
+        let config = format!(
+            "geometricFactor={}\npackCacheMiB={}\nallowFullRepack={}\ndefaultBranch={}\nuserName={}\nuserEmail={}\n",
+            git.geometric_factor,
+            git.pack_cache_mib,
+            git.allow_full_repack,
+            git.default_branch,
+            git.user_name.as_deref().unwrap_or(""),
+            git.user_email.as_deref().unwrap_or(""),
+        );
+        service_files.insert("git.cfg".to_owned(), config);
+    }
+    service_files.insert("timezone".to_owned(), format!("{}\n", spec.time_zone));
+    let mut env_seed = String::new();
+    for (key, value) in &spec.environment.variables {
+        env_seed.push_str(&format!("{key}={value}\n"));
+    }
+    service_files.insert("env.seed".to_owned(), env_seed);
+    let mut namespace_extra = String::new();
+    for line in &spec.environment.namespace_extra_binds {
+        namespace_extra.push_str(line);
+        namespace_extra.push('\n');
+    }
+    service_files.insert("namespace.extra".to_owned(), namespace_extra);
+    service_files.insert("plan9.ini.frag".to_owned(), plan9_ini_fragment(spec));
 
     if let Some(packages) = packages {
         for unit in &mut units {
@@ -1005,6 +1251,54 @@ fn resolve_group_mask(registry: &BTreeMap<String, u8>, names: &[String]) -> u64 
         }
     }
     if mask == 0 { 0x0001 } else { mask }
+}
+
+fn plumbing_rules(plumber: &r9_nixcfg::schema::DesktopPlumberSpec) -> String {
+    let mut out = String::new();
+    for file in &plumber.rules_files {
+        out.push_str(&format!("include {file}\n"));
+    }
+    for rule in &plumber.extra_rules {
+        out.push_str(rule);
+        out.push('\n');
+    }
+    out
+}
+
+fn host_port(address: &str) -> String {
+    if let Some(rest) = address.strip_prefix("tcp!") {
+        let parts: Vec<&str> = rest.split('!').collect();
+        if parts.len() == 2 {
+            let host = if parts[0] == "*" { "0.0.0.0" } else { parts[0] };
+            return format!("{host}:{}", parts[1]);
+        }
+    }
+    address.to_owned()
+}
+
+fn plan9_ini_fragment(spec: &NodeSpec) -> String {
+    let boot_device =
+        spec.boot_root.device.as_deref().or(spec.services.fossil.partition.as_deref());
+    let boot_index =
+        spec.boot_root.index_device.as_deref().or(spec.services.fossil.index_partition.as_deref());
+    let bootargs = if spec.boot_root.method == "fossil" {
+        match (boot_device, boot_index) {
+            (Some(device), Some(index)) => format!("fossil!{device}!{index}"),
+            (Some(device), None) => format!("fossil!{device}"),
+            (None, _) => "fossil".to_owned(),
+        }
+    } else {
+        spec.boot_root.method.clone()
+    };
+    format!(
+        "bootargs={bootargs}\nfossilbudget={}\nmeshscale={}\ndebug={}\nsmp={}\nconsole={}\naeadloopback={}\n",
+        spec.boot_root.budget_mib,
+        spec.discover.mesh_scale.as_deref().unwrap_or(""),
+        spec.boot_debug.flags.join(","),
+        spec.boot_debug.smp,
+        spec.boot_debug.console,
+        spec.boot_debug.aead_loopback,
+    )
 }
 
 fn extract_port(address: &str, fallback: &str) -> String {
