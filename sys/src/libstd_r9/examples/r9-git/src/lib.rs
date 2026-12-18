@@ -6,9 +6,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cli;
+pub mod commands;
 pub mod geometric;
+pub mod git;
+pub mod pack;
 pub mod paged_pack;
 pub mod repo;
+pub mod transport;
 
 pub use geometric::{GeometricPlan, PackSummary, plan_geometric_repack};
 pub use paged_pack::{CacheStats, PagedFile, PAGE_SIZE};

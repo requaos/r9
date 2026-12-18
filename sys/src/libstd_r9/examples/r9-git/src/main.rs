@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 
-fn main() {
-    eprintln!("r9-git: not implemented");
-    std::process::exit(2);
+fn main() -> std::process::ExitCode {
+    r9_git::cli::main_exit()
 }
