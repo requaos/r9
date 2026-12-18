@@ -481,8 +481,27 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
             ),
             Err(_) => ("-".to_string(), 0, "none".to_string()),
         };
+        let index = match self.fs_ref() {
+            Ok(fs) => match fs.disk_index_stats() {
+                Some(disk) => format!(
+                    "index=disk hits={} misses={} evictions={} overflow={} overflow_capacity={} \
+                     buckets={} cache_entries={} cache_used={} cache_bytes={}\n",
+                    disk.cache_hits,
+                    disk.cache_misses,
+                    disk.cache_evictions,
+                    disk.overflow_allocated,
+                    disk.overflow_capacity_entries,
+                    disk.buckets,
+                    disk.cache_capacity,
+                    disk.cache_used,
+                    disk.cache_bytes,
+                ),
+                None => "index=mem\n".to_string(),
+            },
+            Err(_) => "index=mem\n".to_string(),
+        };
         format!(
-            "root {root}\nsnapshots {snapshots}\nrbac seq {seq}\n\
+            "root {root}\nsnapshots {snapshots}\nrbac seq {seq}\n{index}\
              attaches {} walks {} opens {} creates {} reads {} writes {} removes {} stats {} wstats {}\n\
              snaps {} gcs {} reloads {} denied {}\n",
             stats.attaches,

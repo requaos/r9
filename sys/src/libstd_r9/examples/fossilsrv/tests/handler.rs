@@ -855,3 +855,65 @@ fn failed_attach_does_not_lock_connection_principal_and_federated_cannot_spoof_n
         replies[2]
     );
 }
+
+fn fresh_disk() -> TestHandler {
+    let options = FsOptions::new(4096, 4 * BLOCK_SIZE);
+    let fs = Fs::format_with_disk_index(
+        SparseDevice::new(64 * MIB),
+        SparseDevice::new(1 * MIB),
+        options,
+    )
+    .expect("the disk-index filesystem formats");
+    FossilHandler::new(fs, options, DEFAULT_CTL.to_vec(), None)
+}
+
+#[test]
+fn fossilsrv_ctl_stats_reports_disk_index_mode() {
+    let mut mem = fresh();
+    let (outcome, replies) = talk(
+        &mut mem,
+        &[
+            version(NOTAG),
+            attach(1, 0, b"1001"),
+            walk(2, 0, 1, &[b"adm", b"ctl"]),
+            open(3, 1, r9_9p::ORDWR),
+            Msg::Twrite { tag: 4, fid: 1, offset: 0, data: b"stats\n".to_vec() },
+            read(5, 1, 0, 4096),
+        ],
+    );
+    outcome.expect("clean");
+    let mem_output = String::from_utf8_lossy(data(&replies[5])).to_string();
+    assert!(mem_output.contains("index=mem"), "{mem_output}");
+    assert!(!mem_output.contains("index=disk"), "{mem_output}");
+
+    let mut disk = fresh_disk();
+    let (outcome, replies) = talk(
+        &mut disk,
+        &[
+            version(NOTAG),
+            attach(1, 0, b"1001"),
+            create(2, 0, b"probe", 0o644, r9_9p::ORDWR),
+            Msg::Twrite { tag: 3, fid: 0, offset: 0, data: b"disk-index-probe".to_vec() },
+            clunk(4, 0),
+            attach(5, 1, b"1001"),
+            walk(6, 1, 2, &[b"probe"]),
+            open(7, 2, r9_9p::OREAD),
+            read(8, 2, 0, 4096),
+            clunk(9, 2),
+            attach(10, 3, b"1001"),
+            walk(11, 3, 4, &[b"adm", b"ctl"]),
+            open(12, 4, r9_9p::ORDWR),
+            Msg::Twrite { tag: 13, fid: 4, offset: 0, data: b"stats\n".to_vec() },
+            read(14, 4, 0, 4096),
+        ],
+    );
+    outcome.expect("clean");
+    assert_eq!(data(&replies[8]), b"disk-index-probe");
+    let disk_output = String::from_utf8_lossy(data(&replies[14])).to_string();
+    assert!(disk_output.contains("index=disk"), "{disk_output}");
+    assert!(disk_output.contains("hits="), "{disk_output}");
+    assert!(disk_output.contains("misses="), "{disk_output}");
+    assert!(disk_output.contains("evictions="), "{disk_output}");
+    assert!(disk_output.contains("overflow="), "{disk_output}");
+    assert!(!disk_output.contains("index=mem"), "{disk_output}");
+}

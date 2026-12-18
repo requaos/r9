@@ -75,6 +75,7 @@ impl From<PlanError> for VentiError {
 
 pub mod blockdev;
 pub mod compress;
+pub mod disk_index;
 pub mod format;
 pub mod gc;
 pub mod index;
