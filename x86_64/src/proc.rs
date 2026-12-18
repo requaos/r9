@@ -1788,7 +1788,7 @@ static NEXT_RFMEM_FAMILY: AtomicU64 = AtomicU64::new(1);
 
 /// Join the caller's family (or found one when the parent forks its
 /// first RFMEM child).  Runs ONLY after a successful rfork_copy.
-fn rfmem_join(parent: &mut Proc, child: &mut Proc) {
+pub(crate) fn rfmem_join(parent: &mut Proc, child: &mut Proc) {
     let family = match parent.rfmem_family {
         Some(f) => f,
         None => {
@@ -3921,7 +3921,7 @@ fn release_left_proc() {
 /// re-saved by the swtch that landed here, so it stays resumable.
 #[cfg(not(test))]
 #[unsafe(naked)]
-unsafe extern "C" fn first_entry() -> ! {
+pub(crate) unsafe extern "C" fn first_entry() -> ! {
     use core::arch::naked_asm;
     naked_asm!(
         "movq %rbx, %rdi",
@@ -3934,7 +3934,7 @@ unsafe extern "C" fn first_entry() -> ! {
 /// The host-test stand-in (the swtch.rs doctrine): no kernel stacks
 /// exist on the host — loud, never a silent fallthrough.
 #[cfg(test)]
-unsafe extern "C" fn first_entry() -> ! {
+pub(crate) unsafe extern "C" fn first_entry() -> ! {
     unreachable!("first_entry is unavailable on the host (no kernel stacks)")
 }
 
@@ -5327,7 +5327,7 @@ fn unwind_unrun_child(mut child: ProcGuard, msg: &'static str) -> &'static str {
 /// RFMEM's share arm, for one parent mapping: no copy — the parent's PA
 /// maps straight into the child's table at the same VA, the sharer count
 /// records the second user, and the child's log gets the record.
-fn rfork_share_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
+pub(crate) fn rfork_share_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
     if rec.size == port::mem::PAGE_SIZE_2M {
         let (created, replaced_pt) =
             pml4_map_user_2m(child.pml4_pa, rec.va, rec.phys as u64, rec.kind.pte())
