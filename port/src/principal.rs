@@ -12,6 +12,9 @@ use ds::roaring::RoaringBitmap;
 use ds::slab::chunked::ChunkedSlab;
 
 use crate::Result;
+mod resume;
+pub use resume::{ChecksumResume, checksum_resume, take_resume};
+pub(crate) use resume::posted;
 use crate::mcslock::{Lock, LockNode};
 
 pub const EALREADY: &str = "devcap: principal already set";
@@ -85,6 +88,7 @@ pub struct SessionInfo {
 }
 
 struct Instance {
+    resume: Option<ChecksumResume>,
     principal: Principal,
     block: Arc<[u8]>,
     pids: RoaringBitmap,
@@ -129,7 +133,7 @@ impl Table {
         Ok(inst.principal)
     }
 
-    fn login(&mut self, pid: u32, p: Principal, block: Arc<[u8]>) -> Result<()> {
+    fn login(&mut self, pid: u32, p: Principal, block: Arc<[u8]>, resume: Option<ChecksumResume>) -> Result<()> {
         if self.instances.iter().any(|(_, inst)| inst.principal.sid == p.sid) {
             return Err(EDUPSESSION);
         }
@@ -142,7 +146,8 @@ impl Table {
             block,
             pids,
             revoked: false,
-            display: Some(DisplayMode::Fullscreen),
+            display: resume.is_none().then_some(DisplayMode::Fullscreen),
+            resume,
             viewer: None,
             generation: 1,
         };
@@ -199,7 +204,10 @@ pub fn of(pid: u64) -> Option<Principal> {
 
 /// Give `pid` its principal; refused if it already has one.
 pub(crate) fn grant(pid: u64, block: Arc<[u8]>, text: &[u8]) -> Result<()> {
-    let p = ParsedLogin::decode(&block).map_err(|_| EBADTEXT)?.login;
+    let (p, resume) = posted(&block)?;
+    let block = if resume.is_some() {
+        Arc::from(crate::proc_mig::snapshot_login(&block)?.ok_or(EANONYMOUS)?)
+    } else { block };
     if p.to_text() != text {
         return Err(EBADTEXT);
     }
@@ -209,7 +217,7 @@ pub(crate) fn grant(pid: u64, block: Arc<[u8]>, text: &[u8]) -> Result<()> {
     if t.members.contains(pid) {
         return Err(EALREADY);
     }
-    t.login(pid, p, block)
+    t.login(pid, p, block, resume)
 }
 
 fn caller() -> Result<u32> {
@@ -326,7 +334,7 @@ pub fn fork(parent: u64, child: u64) -> Result<()> {
         return Err(EALREADY);
     }
     let inst = t.instances.get_mut(i).expect("parent instance");
-    if inst.revoked {
+    if inst.revoked || inst.resume.is_some() {
         return Err(EFORKREVOKED);
     }
     inst.pids.insert(child);

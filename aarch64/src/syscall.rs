@@ -1646,6 +1646,14 @@ fn sys_exec(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         Ok(b) => b,
         Err(msg) => return err(proc, msg),
     };
+    let resume = match port::principal::take_resume(proc.pid) {
+        Ok(value) => value,
+        Err(e) => return err(proc, e),
+    };
+    if resume.is_some() && (proc.user == b"none" || path != b"/bin/migsum"
+        || !port::devcap::boot_image(b"arm64", b"migsum", backing.file_len(), |offset, dst| backing.read_at(offset, dst)).unwrap_or(false)) {
+        return err(proc, "restore: mismatched image");
+    }
     let leaf = path.split(|&b| b == b'/').filter(|c| !c.is_empty()).last().unwrap_or(&path[..]);
     let name = core::str::from_utf8(leaf).unwrap_or("?");
     let arg_slices: Vec<&[u8]> = argv.iter().map(|a| a.as_slice()).collect();
@@ -1661,7 +1669,12 @@ fn sys_exec(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         // dispatch writes frame.x0 = tos_va — the same value exec_replace
         // seeded into the frame's x0, so the writeback agrees by
         // construction and the eret enters the new image with R0 = tos.
-        Ok(tos_va) => tos_va,
+        Ok(tos_va) => {
+            if let Some(state) = resume {
+                frame.resume_checksum(state);
+            }
+            tos_va
+        }
         Err(msg) => err(proc, msg),
     }
 }

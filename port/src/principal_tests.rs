@@ -466,3 +466,32 @@ fn trailer_is_exact_bounded_and_never_silently_downgraded() {
     assert_eq!(proc_mig::encode_proc_snap(&d).unwrap().len(), MAX_SNAP_BYTES as usize);
     assert_eq!(proc_mig::encode_identified(&d, 3, Some(first())), Err(proc_mig::ESNAPTOOBIG));
 }
+
+#[test]
+fn continuation_requires_single_arm64_thread_and_consistent_progress() {
+    let _guard = ready();
+    grant(42, first()).unwrap();
+    let mut job = snapshot();
+    job.arch = MigArch::Aarch64;
+    let mut regs = vec![0; 808];
+    let count = (1u64 << 32) + 7;
+    let sum = ((count as u128) * (count as u128 + 1) / 2) as u64;
+    for (index, value) in [(19, count), (20, sum), (21, count - 7), (22, 7), (32, 0x10010)] {
+        regs[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    job.threads[0].regs = regs;
+    let encode = |job: &ProcSnapData| proc_mig::encode_identified(job, 3, Some(first())).unwrap();
+    let bytes = encode(&job);
+    assert_eq!(checksum_resume(&bytes).unwrap(), ChecksumResume { count, sum, step: 16 });
+    for word in [19, 20, 21, 22, 32] {
+        let mut bad = bytes.clone();
+        bad[80 + 8 * word] ^= 1;
+        assert!(checksum_resume(&bad).is_err());
+    }
+    job.arch = MigArch::X86_64;
+    assert!(checksum_resume(&encode(&job)).is_err());
+    job.arch = MigArch::Aarch64;
+    job.threads.push(ProcSnapThread { slot: 1, ..job.threads[0].clone() });
+    assert!(checksum_resume(&encode(&job)).is_err());
+    reset();
+}

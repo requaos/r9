@@ -34,7 +34,7 @@ use alloc::vec::Vec;
 
 use crate::dat::{Chan, Qid, DEV_CAP, OREAD, QTDIR, QTFILE};
 use crate::mcslock::{Lock, LockNode};
-use crate::principal::{self, ParsedLogin, Selector};
+use crate::principal::{self, Selector};
 use alloc::sync::Arc;
 use crate::{hmacsha1, Result};
 
@@ -111,10 +111,14 @@ static TICK_HOOK: Lock<Option<fn() -> u64>> = Lock::new("captick", None);
 static ISSUER_HOOK: Lock<Option<fn() -> bool>> = Lock::new("principal_issuer", None);
 
 /// Compare the actual exec backing to the immutable boot image, never argv[0] or a namespace path.
-pub fn issuer_image(arch: &[u8], size: u64, mut read: impl FnMut(u64,&mut [u8])->Result<usize>) -> Result<bool> {
+pub fn issuer_image(arch: &[u8], size: u64, read: impl FnMut(u64,&mut [u8])->Result<usize>) -> Result<bool> {
+    boot_image(arch, b"factotum", size, read)
+}
+
+pub fn boot_image(arch: &[u8], name: &[u8], size: u64, mut read: impl FnMut(u64,&mut [u8])->Result<usize>) -> Result<bool> {
     let root = crate::devroot::root().ok_or("no root")?;
     let mut c = root.attach_root()?;
-    for name in [arch,b"bin",b"factotum"] { c = root.walk(&c,name)?; }
+    for name in [arch,b"bin",name] { c = root.walk(&c,name)?; }
     if size == 0 || size != u64::from(root.entry(&c)?.length) { return Ok(false); }
     let mut c = root.open(&c,OREAD)?;
     let mut actual = alloc::vec![0;4096];
@@ -300,7 +304,7 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> core::result::Result<u64, CapErr> {
                 if !unbound_hostowner().map_err(CapErr::Static)? || !trusted_issuer() {
                     return Err(CapErr::Static("devcap: principal post requires trusted issuer"));
                 }
-                ParsedLogin::decode(bytes).map_err(|_| CapErr::Static(principal::EBADTEXT))?;
+                principal::posted(bytes).map_err(CapErr::Static)?;
             }
             addcap(hash, block.map(Arc::from));
             Ok(buf.len() as u64)
