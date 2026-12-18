@@ -1,0 +1,50 @@
+[package]
+name = "r9-git"
+version = "0.1.0"
+edition = "2024"
+publish = false
+authors = ["Plan r9 Architecture Group"]
+description = "Pure-Rust Git for Plan 9 / r9 with 64 KiB paged pread packs and geometric packfile maintenance"
+license = "MIT OR Apache-2.0"
+
+# Standalone workspace — never a member of the kernel workspace.
+# Host tests run via `cargo test --manifest-path`; the r9 ELF64 binary
+# builds via `cargo xtask std --arch <arch> --program r9-git`.
+[workspace]
+
+[lib]
+name = "r9_git"
+path = "src/lib.rs"
+
+[[bin]]
+name = "r9-git"
+path = "src/main.rs"
+
+[dependencies]
+# DEFLATE by miniz_oxide through flate2's pure-Rust backend; no libz/libz-sys.
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+crc32fast = { package = "crc32fast", version = "=1.5.6" }
+# Pure-Rust soft SHA-1 for Git object ids, pack trailers and index checksums.
+sha1 = { version = "=0.10.7", default-features = false, features = ["force-soft"] }
+
+[dev-dependencies]
+# Pure-Rust BLAKE3 (no C/assembly, no SIMD) for immutable pack digest checks.
+blake3 = { version = "=1.8.7", default-features = false, features = [
+    "pure",
+    "no_sse2",
+    "no_sse41",
+    "no_avx2",
+    "no_avx512",
+    "no_neon",
+] }
+
+# `sha1` is built soft; its optional CPU probe would otherwise pull OS
+# bindings for non-r9 targets into the lockfile.
+[patch.crates-io]
+cpufeatures = { path = "vendor/cpufeatures" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"
