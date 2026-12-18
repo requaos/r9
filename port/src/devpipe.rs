@@ -187,30 +187,93 @@ pub(crate) fn hooks_for_test() -> Result<PipeHooks> {
 /// The pipe-id sequence (qid path bases) — 9k's pipealloc.path.
 static NEXT_ID: Lock<u64> = Lock::new("devpipeid", 1);
 
-/// attach: a FRESH pipe pair per attach (9k's pipeattach — two attaches
-/// never share).  Returns the pipe root dir chan carrying the Arc (the
-/// walk/open path clones it onto the end chans).
-pub fn attach() -> Chan {
+fn next_pipe_id() -> u64 {
     let node = LockNode::new();
-    let id = {
-        let mut g = NEXT_ID.lock(&node);
-        let id = *g;
-        *g += 1;
-        id
-    };
-    let pipe = Arc::new(Lock::new(
-        "pipe",
-        Pipe {
+    let mut g = NEXT_ID.lock(&node);
+    let id = *g;
+    *g += 1;
+    id
+}
+
+impl Pipe {
+    /// The two queues' unread bytes and whether each end's read side is
+    /// closed, without draining or mutating the live pipe.
+    pub fn snapshot_queues(&self) -> (Vec<u8>, Vec<u8>, bool, bool) {
+        (
+            self.q[0].buf.iter().copied().collect(),
+            self.q[1].buf.iter().copied().collect(),
+            self.q[0].closed,
+            self.q[1].closed,
+        )
+    }
+
+    /// Reconstruct a pipe with pre-loaded queues and closed end flags.
+    pub fn from_snapshot(
+        q0: &[u8],
+        q1: &[u8],
+        end0_closed: bool,
+        end1_closed: bool,
+    ) -> Result<Pipe> {
+        if q0.len() > PIPE_Q_CAP || q1.len() > PIPE_Q_CAP {
+            return Err("devpipe: snapshot queue exceeds capacity");
+        }
+        let mut pipe = Pipe {
             q: [PipeQueue::new(), PipeQueue::new()],
-            qref: [0, 0],
-            id,
+            qref: [usize::from(!end0_closed), usize::from(!end1_closed)],
+            id: next_pipe_id(),
             mnt_session: [None, None],
-        },
-    ));
+        };
+        pipe.q[0].buf.extend(q0.iter().copied());
+        pipe.q[1].buf.extend(q1.iter().copied());
+        pipe.q[0].closed = end0_closed;
+        pipe.q[1].closed = end1_closed;
+        pipe.q[0].hungup = end1_closed;
+        pipe.q[1].hungup = end0_closed;
+        Ok(pipe)
+    }
+}
+
+/// Snapshot a pipe chan's shared queues and closed-end flags.
+pub fn snapshot_queues(c: &Chan) -> Option<(Vec<u8>, Vec<u8>, bool, bool)> {
+    let pipe = c.pipe.as_ref()?;
+    let node = LockNode::new();
+    let guard = pipe.lock(&node);
+    Some(guard.snapshot_queues())
+}
+
+fn wrap_pipe(pipe: Pipe) -> Chan {
+    let id = pipe.id;
+    let pipe = Arc::new(Lock::new("pipe", pipe));
     let mut c = Chan::new(DEV_PIPE, Qid { path: (id << 5) | QDIR, vers: 0, typ: QTDIR }, 0);
     c.pipe = Some(pipe);
     c.path = b"#|".to_vec();
     c
+}
+
+/// attach: a FRESH pipe pair per attach (9k's pipeattach — two attaches
+/// never share).  Returns the pipe root dir chan carrying the Arc (the
+/// walk/open path clones it onto the end chans).
+pub fn attach() -> Chan {
+    wrap_pipe(Pipe {
+        q: [PipeQueue::new(), PipeQueue::new()],
+        qref: [0, 0],
+        id: next_pipe_id(),
+        mnt_session: [None, None],
+    })
+}
+
+/// Attach a pipe pair reconstructed from a snapshot's queues and closed
+/// ends.  The open-end counts start at zero so the restored descriptors'
+/// opens establish the exact qref counts.
+pub fn attach_snapshot(
+    q0: &[u8],
+    q1: &[u8],
+    end0_closed: bool,
+    end1_closed: bool,
+) -> Result<Chan> {
+    let mut pipe = Pipe::from_snapshot(q0, q1, end0_closed, end1_closed)?;
+    pipe.qref = [0, 0];
+    Ok(wrap_pipe(pipe))
 }
 
 /// The chan's end (0 for `data`, 1 for `data1`) from its qid tag, or

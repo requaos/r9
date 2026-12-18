@@ -377,6 +377,36 @@ pub fn for_snapshot(pid: u64) -> Result<Option<Principal>> {
     }
 }
 
+/// Decode an `R9LOGIN3` block and bind `pid` to its principal on restore.
+/// Rejoins an existing active session for that login, refuses a revoked or
+/// mismatched one, and `principal::exit(pid)` removes the restored member.
+pub fn bind_migrated(pid: u64, login_block: &[u8]) -> Result<Principal> {
+    let decoded = ParsedLogin::decode(login_block).map_err(|_| EBADTEXT)?;
+    let p = decoded.login;
+    p.validate().map_err(|_| EBADTEXT)?;
+    let pid = key(pid)?;
+    let node = LockNode::new();
+    let mut t = TABLE.lock(&node);
+    if t.members.contains(pid) {
+        return Err(EALREADY);
+    }
+    let existing = t.instances.iter().find(|(_, inst)| inst.principal.sid == p.sid).map(|(i, _)| i);
+    if let Some(i) = existing {
+        let inst = t.instances.get_mut(i).ok_or(ENOSESSION)?;
+        if inst.revoked {
+            return Err(EREVOKED);
+        }
+        if inst.principal != p {
+            return Err(EUNVERIFIED);
+        }
+        inst.pids.insert(pid);
+        t.members.insert(pid);
+        return Ok(p);
+    }
+    t.login(pid, p, Arc::from(login_block), None)?;
+    Ok(p)
+}
+
 /// A single trailer cannot describe a mixed family or a drop to `none`.
 pub fn check_member(identity: Option<Principal>, pid: u64, user: &[u8]) -> Result<()> {
     if for_snapshot(pid)? != identity || (identity.is_some() && user == b"none") {

@@ -198,6 +198,13 @@ const _: () = assert!(core::mem::size_of::<TrapFrame>() == 288);
 pub(crate) const UREG_SIZE: usize = 280;
 
 impl TrapFrame {
+    /// Rewind the saved PC to the `svc #0` and restore the wire number so a
+    /// frozen syscall restarts when the process resumes at EL0.
+    pub(crate) fn restart_syscall(&mut self, n: u64) {
+        self.pc = self.pc.wrapping_sub(4);
+        self.x0 = n;
+    }
+
     /// deliver_notes's frame push: the live frame's 35
     /// fields (280 bytes, the frozen sizeof(Ureg)) into the validated,
     /// resident user window.  Homed here with
@@ -265,7 +272,7 @@ const EL0T_RETURN_CLEAR: u64 = 0x1F | (0xF << 6) | (1 << 20) | (1 << 21);
 /// process at EL0 with interrupts masked, where the tick can never
 /// preempt it; M would steer the eret to EL1 or AArch32, and IL or SS
 /// would raise an illegal-state or single-step exception on return.
-fn user_return_psr(saved: u64, live: u64) -> u64 {
+pub(crate) fn user_return_psr(saved: u64, live: u64) -> u64 {
     ((saved & USER_PSR) | (live & !USER_PSR)) & !EL0T_RETURN_CLEAR
 }
 
@@ -774,10 +781,16 @@ fn trap(frame: &mut TrapFrame) {
             // Other EL0-origin sync (EL0t psr) — the donor faultnote shape:
             // name it, then kill the process loudly (a handlerless process
             // dies, never hangs).
+            let pid = crate::proc::current().map_or(0, |p| p.pid);
             println!(
-                "user trap: unhandled ec={:#04x} addr={far:#018x} pc={:#018x}",
+                "user trap: pid={pid} unhandled ec={:#04x} addr={far:#018x} pc={:#018x} sp={:#018x} x0={:#x} x1={:#x} x2={:#x} x3={:#x}",
                 esr.ec(),
-                frame.pc
+                frame.pc,
+                frame.sp,
+                frame.x0,
+                frame.x1,
+                frame.x2,
+                frame.x3
             );
             fault::kill_current_process();
         }
@@ -878,6 +891,16 @@ mod tests {
         // the live frame; even a live frame's mask/mode bits are dropped.
         assert_eq!(user_return_psr(0, SSBS | DIT), SSBS | DIT);
         assert_eq!(user_return_psr(DAIF, SSBS | DAIF | 0x5 | IL | SS), SSBS);
+    }
+
+    #[test]
+    fn restart_syscall_rewinds_svc_and_restores_the_wire_number() {
+        let mut frame = TrapFrame::zeroed();
+        frame.pc = 0x20_0004;
+        frame.x0 = 0;
+        frame.restart_syscall(50);
+        assert_eq!(frame.pc, 0x20_0000);
+        assert_eq!(frame.x0, 50);
     }
 
     #[test]

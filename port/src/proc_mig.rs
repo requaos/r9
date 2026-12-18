@@ -38,10 +38,10 @@ use crate::principal::Principal;
 use crate::migration_wire::{
     PSNAP_WIRE_V3,
     DIRTY_FLAG_CLEARED_ON_READ, DIRTY_FLAG_FROZEN_FINAL, DIRTY_FLAG_HAS_SHARED_SEG, DirtyDomain,
-    DirtyMapHeader, DirtySegmentDesc, MAX_ROARING_STREAM_BYTES, MAX_SNAP_BYTES, MAX_SNAP_FDS, MAX_SNAP_NS_MOUNTS,
-    MAX_SNAP_THREADS, MigArch, PROC_SEC_NOSWAP, PROC_SEC_PRIVATE, ProcSnapHeader,
-    RoaringContainerHdr, RoaringContainerKind, SEG_FLAG_SHARED, SEG_FLAG_VENTI_BACKED,
-    SnapFdRecord, validate_dirty_segment_set,
+    DirtyMapHeader, DirtySegmentDesc, MAX_DIRTY_SEGMENTS, MAX_ROARING_STREAM_BYTES, MAX_SNAP_BYTES,
+    MAX_SNAP_FDS, MAX_SNAP_NS_MOUNTS, MAX_SNAP_THREADS, MigArch, MigWireError, PROC_SEC_NOSWAP,
+    PROC_SEC_PRIVATE, ProcSnapHeader, RoaringContainerHdr, RoaringContainerKind, SEG_FLAG_SHARED,
+    SEG_FLAG_VENTI_BACKED, SnapFdRecord, validate_dirty_segment_set,
 };
 
 /// The clean refusal when no architecture has registered migration hooks.
@@ -146,12 +146,29 @@ impl ProcSnapThread {
     }
 }
 
+pub const NS_FLAG_ORDER_MASK: u16 = 0x0003;
+pub const NS_FLAG_MCREATE: u16 = 0x0004;
+pub const NS_FLAG_MCACHE: u16 = 0x0010;
+pub const NS_FLAG_MESH_SOFT: u16 = 0x0020;
+pub const NS_FLAG_KIND_SHIFT: u8 = 8;
+pub const NS_FLAG_KIND_MASK: u16 = 0x0300;
+pub const NS_FLAG_KNOWN_MASK: u16 = 0x0337;
+
+fn validate_ns_flags(flags: u16) -> Result<()> {
+    if (flags & !NS_FLAG_KNOWN_MASK) != 0
+        || ((flags & NS_FLAG_KIND_MASK) >> NS_FLAG_KIND_SHIFT) > 2
+    {
+        return Err("proc_mig: unknown mount-namespace flags");
+    }
+    Ok(())
+}
+
 /// One mount-namespace entry: the `mount_slot` a [`SnapFdRecord`] names, the
 /// canonical spec (server/device path) and the mount point.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NsMountEntry {
     pub mount_slot: u32,
-    /// Reserved for mount flags; zero until a flag is defined.
+    /// Order, mount and replay-kind flags (`NS_FLAG_KNOWN_MASK`).
     pub flags: u16,
     pub spec: Vec<u8>,
     pub mount_point: Vec<u8>,
@@ -168,9 +185,7 @@ impl NsMountEntry {
     }
 
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
-        if self.flags != 0 {
-            return Err("proc_mig: unknown mount-namespace flags");
-        }
+        validate_ns_flags(self.flags)?;
         if self.spec.is_empty() || self.mount_point.is_empty() {
             return Err("proc_mig: empty mount-namespace entry");
         }
@@ -201,9 +216,7 @@ impl NsMountEntry {
         let mount_slot = u16::from_le_bytes(buf[0..2].try_into().unwrap()) as u32
             | (u16::from_le_bytes(buf[12..14].try_into().unwrap()) as u32) << 16;
         let flags = u16::from_le_bytes(buf[2..4].try_into().unwrap());
-        if flags != 0 {
-            return Err("proc_mig: unknown mount-namespace flags");
-        }
+        validate_ns_flags(flags)?;
         let spec_len = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
         let point_len = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
         if spec_len == 0 || point_len == 0 {
@@ -237,6 +250,697 @@ impl NsMountEntry {
     }
 }
 
+pub const R9_SEGMENTS_MAGIC: [u8; 8] = *b"R9SEGS01";
+pub const R9_PROC_EXT_MAGIC: [u8; 8] = *b"R9PEXT01";
+pub const SEGMENTS_WIRE_VERSION: u16 = 1;
+pub const PROC_EXT_WIRE_VERSION: u16 = 1;
+
+pub const THREAD_FLAG_RFSTACK: u32 = 1;
+pub const THREAD_FLAG_NOTIFIED: u32 = 2;
+pub const THREAD_FLAG_HAS_NOTIFY_HANDLER: u32 = 4;
+pub const THREAD_FLAG_KNOWN_MASK: u32 = 0x0007;
+pub const TOS_PAGE_BYTES: usize = 4096;
+
+pub const FD_FLAG_CEXEC: u16 = 1;
+pub const FD_FLAG_RCLOSE: u16 = 2;
+pub const FD_FLAG_UNTRUSTED_WIRE: u16 = 4;
+pub const FD_FLAG_SHARED_FGRP: u16 = 8;
+pub const FD_FLAG_KNOWN_MASK: u16 = 0x000F;
+
+/// Migratable segment bounds (`R9SEGS01`) for `/proc/<pid>/segments`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MigSegmentsLayout {
+    pub segments: Vec<DirtySegmentDesc>,
+    pub heap: (u64, u64),
+    pub stack: (u64, u64),
+    pub tos: (u64, u64),
+    pub entry: u64,
+}
+
+impl MigSegmentsLayout {
+    pub const MAGIC: [u8; 8] = R9_SEGMENTS_MAGIC;
+    pub const HDR_LEN: usize = 80;
+
+    pub fn validate(&self) -> Result<()> {
+        if self.segments.len() > MAX_DIRTY_SEGMENTS as usize {
+            return Err("proc_mig: invalid dirty segment table");
+        }
+        validate_dirty_segment_set(&self.segments)
+            .map_err(|_| "proc_mig: invalid dirty segment table")?;
+        if self.heap.0 > self.heap.1 || self.stack.0 > self.stack.1 || self.tos.0 > self.tos.1 {
+            return Err("proc_mig: invalid segments bounds");
+        }
+        Ok(())
+    }
+
+    pub fn wire_len(&self) -> usize {
+        Self::HDR_LEN + self.segments.len() * DirtySegmentDesc::LEN
+    }
+
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+        self.validate()?;
+        let count =
+            u16::try_from(self.segments.len()).map_err(|_| "proc_mig: too many segments")?;
+        let start = out.len();
+        out.resize(start + Self::HDR_LEN, 0);
+        out[start..start + 8].copy_from_slice(&Self::MAGIC);
+        out[start + 8..start + 10].copy_from_slice(&SEGMENTS_WIRE_VERSION.to_le_bytes());
+        out[start + 10..start + 12].copy_from_slice(&count.to_le_bytes());
+        out[start + 16..start + 24].copy_from_slice(&self.entry.to_le_bytes());
+        out[start + 24..start + 32].copy_from_slice(&self.heap.0.to_le_bytes());
+        out[start + 32..start + 40].copy_from_slice(&self.heap.1.to_le_bytes());
+        out[start + 40..start + 48].copy_from_slice(&self.stack.0.to_le_bytes());
+        out[start + 48..start + 56].copy_from_slice(&self.stack.1.to_le_bytes());
+        out[start + 56..start + 64].copy_from_slice(&self.tos.0.to_le_bytes());
+        out[start + 64..start + 72].copy_from_slice(&self.tos.1.to_le_bytes());
+        for seg in &self.segments {
+            let off = out.len();
+            out.resize(off + DirtySegmentDesc::LEN, 0);
+            seg.encode(&mut out[off..off + DirtySegmentDesc::LEN])
+                .map_err(|_| "proc_mig: invalid dirty segment")?;
+        }
+        Ok(())
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.encode(&mut out)?;
+        Ok(out)
+    }
+
+    fn decode_from(r: &mut Reader<'_>) -> Result<Self> {
+        if r.take(8)? != Self::MAGIC {
+            return Err("proc_mig: bad segments magic");
+        }
+        if r.u16()? != SEGMENTS_WIRE_VERSION {
+            return Err("proc_mig: unsupported segments version");
+        }
+        let count = r.u16()? as usize;
+        if count > MAX_DIRTY_SEGMENTS as usize {
+            return Err("proc_mig: too many segments");
+        }
+        if r.u32()? != 0 {
+            return Err("proc_mig: nonzero segments reserved bytes");
+        }
+        let entry = r.u64()?;
+        let heap = (r.u64()?, r.u64()?);
+        let stack = (r.u64()?, r.u64()?);
+        let tos = (r.u64()?, r.u64()?);
+        if r.u64()? != 0 {
+            return Err("proc_mig: nonzero segments reserved bytes");
+        }
+        let mut segments = Vec::with_capacity(count);
+        for _ in 0..count {
+            let bytes = r.take(DirtySegmentDesc::LEN)?;
+            segments.push(
+                DirtySegmentDesc::decode(bytes).map_err(|_| "proc_mig: invalid dirty segment")?,
+            );
+        }
+        let layout = Self { segments, heap, stack, tos, entry };
+        layout.validate()?;
+        Ok(layout)
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(buf);
+        let layout = Self::decode_from(&mut r)?;
+        r.finish()?;
+        Ok(layout)
+    }
+}
+
+/// One sealed lazy-decrypt page staged through `/proc/<pid>/aead_stage`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AeadStageRecord {
+    pub vpage: u64,
+    pub session_id: u32,
+    pub key_gen: u32,
+    pub seq_nonce: u64,
+    pub pkt_page_idx: u16,
+    pub round: u16,
+    pub ciphertext: [u8; 4096],
+}
+
+impl AeadStageRecord {
+    pub const LEN: usize = 4128;
+
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+        let start = out.len();
+        out.resize(start + Self::LEN, 0);
+        out[start..start + 8].copy_from_slice(&self.vpage.to_le_bytes());
+        out[start + 8..start + 12].copy_from_slice(&self.session_id.to_le_bytes());
+        out[start + 12..start + 16].copy_from_slice(&self.key_gen.to_le_bytes());
+        out[start + 16..start + 24].copy_from_slice(&self.seq_nonce.to_le_bytes());
+        out[start + 24..start + 26].copy_from_slice(&self.pkt_page_idx.to_le_bytes());
+        out[start + 26..start + 28].copy_from_slice(&self.round.to_le_bytes());
+        out[start + 32..start + Self::LEN].copy_from_slice(&self.ciphertext);
+        Ok(())
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.encode(&mut out)?;
+        Ok(out)
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self> {
+        if buf.len() != Self::LEN {
+            return Err("proc_mig: malformed aead stage record");
+        }
+        if buf[28..32].iter().any(|&b| b != 0) {
+            return Err("proc_mig: nonzero aead stage reserved bytes");
+        }
+        let mut ciphertext = [0u8; 4096];
+        ciphertext.copy_from_slice(&buf[32..Self::LEN]);
+        Ok(Self {
+            vpage: u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+            session_id: u32::from_le_bytes(buf[8..12].try_into().unwrap()),
+            key_gen: u32::from_le_bytes(buf[12..16].try_into().unwrap()),
+            seq_nonce: u64::from_le_bytes(buf[16..24].try_into().unwrap()),
+            pkt_page_idx: u16::from_le_bytes(buf[24..26].try_into().unwrap()),
+            round: u16::from_le_bytes(buf[26..28].try_into().unwrap()),
+            ciphertext,
+        })
+    }
+}
+
+/// Per-thread metadata carried in [`SnapProcExt`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ThreadExtMeta {
+    pub tid: u32,
+    pub flags: u32,
+    pub notify_handler: u64,
+    pub note_ureg: u64,
+    pub note_stack_lo: u64,
+    pub note_stack_hi: u64,
+    pub sleep_rem_ms: u64,
+    pub alarm_rem_ms: u64,
+    pub tos_page: Vec<u8>,
+    pub private_stack_pages: Vec<(u64, Vec<u8>)>,
+    pub errstr: Vec<u8>,
+    pub pending_notes: Vec<Vec<u8>>,
+}
+
+impl ThreadExtMeta {
+    pub const HDR_LEN: usize = 72;
+
+    pub fn validate(&self) -> Result<()> {
+        if (self.flags & !THREAD_FLAG_KNOWN_MASK) != 0 {
+            return Err("proc_mig: unknown thread flags");
+        }
+        if !self.tos_page.is_empty() && self.tos_page.len() != TOS_PAGE_BYTES {
+            return Err("proc_mig: invalid tos page length");
+        }
+        if self.private_stack_pages.len() > u16::MAX as usize
+            || self.pending_notes.len() > u16::MAX as usize
+        {
+            return Err("proc_mig: too many thread extension records");
+        }
+        if self.private_stack_pages.iter().any(|(_, page)| page.len() > 4096) {
+            return Err("proc_mig: private stack page too large");
+        }
+        Ok(())
+    }
+
+    pub fn wire_len(&self) -> usize {
+        let stacks: usize =
+            self.private_stack_pages.iter().map(|(_, page)| 16 + padded(page.len())).sum();
+        let notes: usize = self.pending_notes.iter().map(|note| 8 + padded(note.len())).sum();
+        Self::HDR_LEN
+            + self.tos_page.len()
+            + padded(self.errstr.len())
+            + stacks
+            + notes
+    }
+
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+        self.validate()?;
+        let tos_len = u32::try_from(self.tos_page.len())
+            .map_err(|_| "proc_mig: invalid tos page length")?;
+        let errstr_len = u32::try_from(self.errstr.len())
+            .map_err(|_| "proc_mig: thread errstr too big")?;
+        let private_count = u16::try_from(self.private_stack_pages.len())
+            .map_err(|_| "proc_mig: too many private stack pages")?;
+        let pending_count = u16::try_from(self.pending_notes.len())
+            .map_err(|_| "proc_mig: too many pending notes")?;
+        let start = out.len();
+        out.resize(start + Self::HDR_LEN, 0);
+        out[start..start + 4].copy_from_slice(&self.tid.to_le_bytes());
+        out[start + 4..start + 8].copy_from_slice(&self.flags.to_le_bytes());
+        out[start + 8..start + 16].copy_from_slice(&self.notify_handler.to_le_bytes());
+        out[start + 16..start + 24].copy_from_slice(&self.note_ureg.to_le_bytes());
+        out[start + 24..start + 32].copy_from_slice(&self.note_stack_lo.to_le_bytes());
+        out[start + 32..start + 40].copy_from_slice(&self.note_stack_hi.to_le_bytes());
+        out[start + 40..start + 48].copy_from_slice(&self.sleep_rem_ms.to_le_bytes());
+        out[start + 48..start + 56].copy_from_slice(&self.alarm_rem_ms.to_le_bytes());
+        out[start + 56..start + 60].copy_from_slice(&tos_len.to_le_bytes());
+        out[start + 60..start + 64].copy_from_slice(&errstr_len.to_le_bytes());
+        out[start + 64..start + 66].copy_from_slice(&private_count.to_le_bytes());
+        out[start + 66..start + 68].copy_from_slice(&pending_count.to_le_bytes());
+        out.extend_from_slice(&self.tos_page);
+        push_padded(out, &self.errstr);
+        for (page_no, bytes) in &self.private_stack_pages {
+            let page_len = u32::try_from(bytes.len())
+                .map_err(|_| "proc_mig: private stack page too large")?;
+            let off = out.len();
+            out.resize(off + 16, 0);
+            out[off..off + 8].copy_from_slice(&page_no.to_le_bytes());
+            out[off + 8..off + 12].copy_from_slice(&page_len.to_le_bytes());
+            push_padded(out, bytes);
+        }
+        for note in &self.pending_notes {
+            let note_len = u32::try_from(note.len())
+                .map_err(|_| "proc_mig: pending note too big")?;
+            let off = out.len();
+            out.resize(off + 8, 0);
+            out[off..off + 4].copy_from_slice(&note_len.to_le_bytes());
+            push_padded(out, note);
+        }
+        Ok(())
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.encode(&mut out)?;
+        Ok(out)
+    }
+
+    fn decode_from(r: &mut Reader<'_>) -> Result<Self> {
+        let tid = r.u32()?;
+        let flags = r.u32()?;
+        if (flags & !THREAD_FLAG_KNOWN_MASK) != 0 {
+            return Err("proc_mig: unknown thread flags");
+        }
+        let notify_handler = r.u64()?;
+        let note_ureg = r.u64()?;
+        let note_stack_lo = r.u64()?;
+        let note_stack_hi = r.u64()?;
+        let sleep_rem_ms = r.u64()?;
+        let alarm_rem_ms = r.u64()?;
+        let tos_len = r.u32()? as usize;
+        let errstr_len = r.u32()? as usize;
+        let private_count = r.u16()? as usize;
+        let pending_count = r.u16()? as usize;
+        if r.u32()? != 0 {
+            return Err("proc_mig: nonzero thread ext reserved bytes");
+        }
+        if tos_len != 0 && tos_len != TOS_PAGE_BYTES {
+            return Err("proc_mig: invalid tos page length");
+        }
+        let tos_page = r.take(tos_len)?.to_vec();
+        let errstr = r.padded_bytes(errstr_len)?;
+        if private_count > r.remaining() / 16 {
+            return Err("proc_mig: truncated private stack pages");
+        }
+        let mut private_stack_pages = Vec::with_capacity(private_count);
+        for _ in 0..private_count {
+            let page_no = r.u64()?;
+            let len = r.u32()? as usize;
+            if len > 4096 {
+                return Err("proc_mig: private stack page too large");
+            }
+            if r.u32()? != 0 {
+                return Err("proc_mig: nonzero private stack reserved bytes");
+            }
+            private_stack_pages.push((page_no, r.padded_bytes(len)?));
+        }
+        if pending_count > r.remaining() / 8 {
+            return Err("proc_mig: truncated pending notes");
+        }
+        let mut pending_notes = Vec::with_capacity(pending_count);
+        for _ in 0..pending_count {
+            let len = r.u32()? as usize;
+            if r.u32()? != 0 {
+                return Err("proc_mig: nonzero pending note reserved bytes");
+            }
+            pending_notes.push(r.padded_bytes(len)?);
+        }
+        Ok(Self {
+            tid,
+            flags,
+            notify_handler,
+            note_ureg,
+            note_stack_lo,
+            note_stack_hi,
+            sleep_rem_ms,
+            alarm_rem_ms,
+            tos_page,
+            private_stack_pages,
+            errstr,
+            pending_notes,
+        })
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(buf);
+        let meta = Self::decode_from(&mut r)?;
+        r.finish()?;
+        Ok(meta)
+    }
+}
+
+/// Per-FD auxiliary metadata carried in [`SnapProcExt`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapFdAux {
+    pub fd: u32,
+    pub chan_flags: u16,
+    pub shared_off_group: u32,
+    pub pipe_group_id: u32,
+    pub pipe_end: u8,
+    pub path: Vec<u8>,
+}
+
+impl SnapFdAux {
+    pub const HDR_LEN: usize = 24;
+
+    pub fn validate(&self) -> Result<()> {
+        if (self.chan_flags & !FD_FLAG_KNOWN_MASK) != 0 {
+            return Err("proc_mig: unknown fd flags");
+        }
+        if self.pipe_end > 1 {
+            return Err("proc_mig: invalid pipe end");
+        }
+        Ok(())
+    }
+
+    pub fn wire_len(&self) -> usize {
+        Self::HDR_LEN + padded(self.path.len())
+    }
+
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+        self.validate()?;
+        let path_len =
+            u32::try_from(self.path.len()).map_err(|_| "proc_mig: fd path too big")?;
+        let start = out.len();
+        out.resize(start + Self::HDR_LEN, 0);
+        out[start..start + 4].copy_from_slice(&self.fd.to_le_bytes());
+        out[start + 4..start + 6].copy_from_slice(&self.chan_flags.to_le_bytes());
+        out[start + 6] = self.pipe_end;
+        out[start + 8..start + 12].copy_from_slice(&self.shared_off_group.to_le_bytes());
+        out[start + 12..start + 16].copy_from_slice(&self.pipe_group_id.to_le_bytes());
+        out[start + 16..start + 20].copy_from_slice(&path_len.to_le_bytes());
+        push_padded(out, &self.path);
+        Ok(())
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.encode(&mut out)?;
+        Ok(out)
+    }
+
+    fn decode_from(r: &mut Reader<'_>) -> Result<Self> {
+        let fd = r.u32()?;
+        let chan_flags = r.u16()?;
+        let pipe_end = r.u8()?;
+        if r.u8()? != 0 {
+            return Err("proc_mig: nonzero fd aux reserved bytes");
+        }
+        let shared_off_group = r.u32()?;
+        let pipe_group_id = r.u32()?;
+        let path_len = r.u32()? as usize;
+        if r.u32()? != 0 {
+            return Err("proc_mig: nonzero fd aux reserved bytes");
+        }
+        let aux = Self {
+            fd,
+            chan_flags,
+            shared_off_group,
+            pipe_group_id,
+            pipe_end,
+            path: r.padded_bytes(path_len)?,
+        };
+        aux.validate()?;
+        Ok(aux)
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(buf);
+        let aux = Self::decode_from(&mut r)?;
+        r.finish()?;
+        Ok(aux)
+    }
+}
+
+/// One intra-group pipe's snapshot state carried in [`SnapProcExt`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapPipeState {
+    pub pipe_group_id: u32,
+    pub end0_closed: bool,
+    pub end1_closed: bool,
+    pub q0: Vec<u8>,
+    pub q1: Vec<u8>,
+}
+
+impl SnapPipeState {
+    pub const HDR_LEN: usize = 24;
+
+    pub fn validate(&self) -> Result<()> {
+        if self.q0.len() > crate::devpipe::PIPE_Q_CAP
+            || self.q1.len() > crate::devpipe::PIPE_Q_CAP
+        {
+            return Err("proc_mig: pipe queue exceeds capacity");
+        }
+        Ok(())
+    }
+
+    pub fn wire_len(&self) -> usize {
+        Self::HDR_LEN + padded(self.q0.len()) + padded(self.q1.len())
+    }
+
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+        self.validate()?;
+        let q0_len = u32::try_from(self.q0.len()).map_err(|_| "proc_mig: pipe queue too big")?;
+        let q1_len = u32::try_from(self.q1.len()).map_err(|_| "proc_mig: pipe queue too big")?;
+        let start = out.len();
+        out.resize(start + Self::HDR_LEN, 0);
+        out[start..start + 4].copy_from_slice(&self.pipe_group_id.to_le_bytes());
+        out[start + 4] = u8::from(self.end0_closed);
+        out[start + 5] = u8::from(self.end1_closed);
+        out[start + 8..start + 12].copy_from_slice(&q0_len.to_le_bytes());
+        out[start + 12..start + 16].copy_from_slice(&q1_len.to_le_bytes());
+        push_padded(out, &self.q0);
+        push_padded(out, &self.q1);
+        Ok(())
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.encode(&mut out)?;
+        Ok(out)
+    }
+
+    fn decode_from(r: &mut Reader<'_>) -> Result<Self> {
+        let pipe_group_id = r.u32()?;
+        let end0 = r.u8()?;
+        let end1 = r.u8()?;
+        if end0 > 1 || end1 > 1 {
+            return Err("proc_mig: malformed pipe closed flag");
+        }
+        if r.u16()? != 0 {
+            return Err("proc_mig: nonzero pipe reserved bytes");
+        }
+        let q0_len = r.u32()? as usize;
+        let q1_len = r.u32()? as usize;
+        if r.u64()? != 0 {
+            return Err("proc_mig: nonzero pipe reserved bytes");
+        }
+        if q0_len > crate::devpipe::PIPE_Q_CAP || q1_len > crate::devpipe::PIPE_Q_CAP {
+            return Err("proc_mig: pipe queue exceeds capacity");
+        }
+        let pipe = Self {
+            pipe_group_id,
+            end0_closed: end0 == 1,
+            end1_closed: end1 == 1,
+            q0: r.padded_bytes(q0_len)?,
+            q1: r.padded_bytes(q1_len)?,
+        };
+        Ok(pipe)
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(buf);
+        let pipe = Self::decode_from(&mut r)?;
+        r.finish()?;
+        Ok(pipe)
+    }
+}
+
+/// Extended process snapshot (`R9PEXT01`), appended inside `ns_blob` after
+/// the [`NsMountEntry`] records and covered by `ns_blob_bytes`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapProcExt {
+    pub name: Vec<u8>,
+    pub user: Vec<u8>,
+    pub argv: Vec<u8>,
+    pub cwd: Vec<u8>,
+    pub root: Vec<u8>,
+    pub noattach: bool,
+    pub env: Vec<(Vec<u8>, Vec<u8>)>,
+    pub segments: MigSegmentsLayout,
+    pub thread_ext: Vec<ThreadExtMeta>,
+    pub fd_aux: Vec<SnapFdAux>,
+    pub pipes: Vec<SnapPipeState>,
+}
+
+impl SnapProcExt {
+    pub const MAGIC: [u8; 8] = R9_PROC_EXT_MAGIC;
+    pub const HDR_LEN: usize = 64;
+
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+        let name_len = u32::try_from(self.name.len()).map_err(|_| "proc_mig: ext name too big")?;
+        let user_len = u32::try_from(self.user.len()).map_err(|_| "proc_mig: ext user too big")?;
+        let argv_len = u32::try_from(self.argv.len()).map_err(|_| "proc_mig: ext argv too big")?;
+        let cwd_len = u32::try_from(self.cwd.len()).map_err(|_| "proc_mig: ext cwd too big")?;
+        let root_len = u32::try_from(self.root.len()).map_err(|_| "proc_mig: ext root too big")?;
+        let env_count = u32::try_from(self.env.len()).map_err(|_| "proc_mig: ext env too big")?;
+        let thread_ext_count =
+            u32::try_from(self.thread_ext.len()).map_err(|_| "proc_mig: ext threads too big")?;
+        let fd_aux_count =
+            u32::try_from(self.fd_aux.len()).map_err(|_| "proc_mig: ext fds too big")?;
+        let pipes_count =
+            u32::try_from(self.pipes.len()).map_err(|_| "proc_mig: ext pipes too big")?;
+        let start = out.len();
+        out.resize(start + Self::HDR_LEN, 0);
+        out[start..start + 8].copy_from_slice(&Self::MAGIC);
+        out[start + 8..start + 10].copy_from_slice(&PROC_EXT_WIRE_VERSION.to_le_bytes());
+        out[start + 12] = u8::from(self.noattach);
+        out[start + 16..start + 20].copy_from_slice(&name_len.to_le_bytes());
+        out[start + 20..start + 24].copy_from_slice(&user_len.to_le_bytes());
+        out[start + 24..start + 28].copy_from_slice(&argv_len.to_le_bytes());
+        out[start + 28..start + 32].copy_from_slice(&cwd_len.to_le_bytes());
+        out[start + 32..start + 36].copy_from_slice(&root_len.to_le_bytes());
+        out[start + 36..start + 40].copy_from_slice(&env_count.to_le_bytes());
+        out[start + 40..start + 44].copy_from_slice(&thread_ext_count.to_le_bytes());
+        out[start + 44..start + 48].copy_from_slice(&fd_aux_count.to_le_bytes());
+        out[start + 48..start + 52].copy_from_slice(&pipes_count.to_le_bytes());
+        push_padded(out, &self.name);
+        push_padded(out, &self.user);
+        push_padded(out, &self.argv);
+        push_padded(out, &self.cwd);
+        push_padded(out, &self.root);
+        for (key, value) in &self.env {
+            let key_len =
+                u32::try_from(key.len()).map_err(|_| "proc_mig: env key too big")?;
+            let val_len =
+                u32::try_from(value.len()).map_err(|_| "proc_mig: env value too big")?;
+            let off = out.len();
+            out.resize(off + 8, 0);
+            out[off..off + 4].copy_from_slice(&key_len.to_le_bytes());
+            out[off + 4..off + 8].copy_from_slice(&val_len.to_le_bytes());
+            push_padded(out, key);
+            push_padded(out, value);
+        }
+        self.segments.encode(out)?;
+        for meta in &self.thread_ext {
+            meta.encode(out)?;
+        }
+        for aux in &self.fd_aux {
+            aux.encode(out)?;
+        }
+        for pipe in &self.pipes {
+            pipe.encode(out)?;
+        }
+        Ok(())
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.encode(&mut out)?;
+        Ok(out)
+    }
+
+    fn decode_from(r: &mut Reader<'_>) -> Result<Self> {
+        if r.take(8)? != Self::MAGIC {
+            return Err("proc_mig: bad proc-ext magic");
+        }
+        if r.u16()? != PROC_EXT_WIRE_VERSION {
+            return Err("proc_mig: unsupported proc-ext version");
+        }
+        if r.u16()? != 0 {
+            return Err("proc_mig: nonzero proc-ext reserved bytes");
+        }
+        let noattach = r.u8()?;
+        if noattach > 1 {
+            return Err("proc_mig: malformed proc-ext noattach");
+        }
+        if r.take(3)?.iter().any(|&b| b != 0) {
+            return Err("proc_mig: nonzero proc-ext reserved bytes");
+        }
+        let name_len = r.u32()? as usize;
+        let user_len = r.u32()? as usize;
+        let argv_len = r.u32()? as usize;
+        let cwd_len = r.u32()? as usize;
+        let root_len = r.u32()? as usize;
+        let env_count = r.u32()? as usize;
+        let thread_ext_count = r.u32()? as usize;
+        let fd_aux_count = r.u32()? as usize;
+        let pipes_count = r.u32()? as usize;
+        if r.u32()? != 0 || r.u64()? != 0 {
+            return Err("proc_mig: nonzero proc-ext reserved bytes");
+        }
+        let name = r.padded_bytes(name_len)?;
+        let user = r.padded_bytes(user_len)?;
+        let argv = r.padded_bytes(argv_len)?;
+        let cwd = r.padded_bytes(cwd_len)?;
+        let root = r.padded_bytes(root_len)?;
+        if env_count > r.remaining() / 8 {
+            return Err("proc_mig: truncated env records");
+        }
+        let mut env = Vec::with_capacity(env_count);
+        for _ in 0..env_count {
+            let key_len = r.u32()? as usize;
+            let val_len = r.u32()? as usize;
+            env.push((r.padded_bytes(key_len)?, r.padded_bytes(val_len)?));
+        }
+        let segments = MigSegmentsLayout::decode_from(r)?;
+        if thread_ext_count > r.remaining() / ThreadExtMeta::HDR_LEN {
+            return Err("proc_mig: truncated thread extension records");
+        }
+        let mut thread_ext = Vec::with_capacity(thread_ext_count);
+        for _ in 0..thread_ext_count {
+            thread_ext.push(ThreadExtMeta::decode_from(r)?);
+        }
+        if fd_aux_count > r.remaining() / SnapFdAux::HDR_LEN {
+            return Err("proc_mig: truncated fd aux records");
+        }
+        let mut fd_aux = Vec::with_capacity(fd_aux_count);
+        for _ in 0..fd_aux_count {
+            fd_aux.push(SnapFdAux::decode_from(r)?);
+        }
+        if pipes_count > r.remaining() / SnapPipeState::HDR_LEN {
+            return Err("proc_mig: truncated pipe records");
+        }
+        let mut pipes = Vec::with_capacity(pipes_count);
+        for _ in 0..pipes_count {
+            pipes.push(SnapPipeState::decode_from(r)?);
+        }
+        Ok(Self {
+            name,
+            user,
+            argv,
+            cwd,
+            root,
+            noattach: noattach == 1,
+            env,
+            segments,
+            thread_ext,
+            fd_aux,
+            pipes,
+        })
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self> {
+        if buf.len() > MAX_SNAP_BYTES as usize {
+            return Err(ESNAPTOOBIG);
+        }
+        let mut r = Reader::new(buf);
+        let ext = Self::decode_from(&mut r)?;
+        r.finish()?;
+        Ok(ext)
+    }
+}
+
 /// The per-process snapshot an arch returns for a frozen process.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProcSnapData {
@@ -248,6 +952,7 @@ pub struct ProcSnapData {
     pub threads: Vec<ProcSnapThread>,
     pub fds: Vec<SnapFdRecord>,
     pub ns_mounts: Vec<NsMountEntry>,
+    pub ext: Option<SnapProcExt>,
 }
 
 /// The architecture-side migration seam.  Same dependency inversion as
@@ -274,6 +979,48 @@ pub trait ProcMigHooks: Sync {
 
     /// Capture a frozen process's threads, open FDs and mounts.
     fn capture_proc_snap(&self, pid: u64) -> Result<ProcSnapData>;
+
+    fn create_mig_container(&self) -> Result<u64> {
+        Err(MIG_NOT_SUPPORTED)
+    }
+
+    fn read_proc_mem(&self, _pid: u64, _offset: u64, _dst: &mut [u8]) -> Result<usize> {
+        Err(MIG_NOT_SUPPORTED)
+    }
+
+    fn write_proc_mem(&self, _pid: u64, _offset: u64, _src: &[u8]) -> Result<usize> {
+        Err(MIG_NOT_SUPPORTED)
+    }
+
+    fn stage_aead_page(&self, _pid: u64, _rec: &AeadStageRecord) -> Result<()> {
+        Err(MIG_NOT_SUPPORTED)
+    }
+
+    fn read_mig_segments(&self, _pid: u64) -> Result<MigSegmentsLayout> {
+        Err(MIG_NOT_SUPPORTED)
+    }
+
+    fn install_mig_segments(&self, _pid: u64, _layout: &MigSegmentsLayout) -> Result<()> {
+        Err(MIG_NOT_SUPPORTED)
+    }
+
+    fn restore_proc_snap(
+        &self,
+        _pid: u64,
+        _snap: &ProcSnapData,
+        _principal: Option<Principal>,
+        _login_bytes: Option<&[u8]>,
+    ) -> Result<()> {
+        Err(MIG_NOT_SUPPORTED)
+    }
+
+    fn commit_mig_container(&self, _pid: u64) -> Result<()> {
+        Err(MIG_NOT_SUPPORTED)
+    }
+
+    fn reap_frozen_group(&self, _pid: u64) -> Result<()> {
+        Err(MIG_NOT_SUPPORTED)
+    }
 }
 
 /// The one-time hook registration (the `devproc::set_proc_hooks` idiom).
@@ -462,7 +1209,7 @@ pub fn encode_proc_snap_as(data: &ProcSnapData, version: u16) -> Result<Vec<u8>>
     encode_identified(data, version, None)
 }
 
-pub(crate) fn encode_identified(data: &ProcSnapData, version: u16, principal: Option<Principal>) -> Result<Vec<u8>> {
+pub fn encode_identified(data: &ProcSnapData, version: u16, principal: Option<Principal>) -> Result<Vec<u8>> {
     if principal.is_some() != (version == PSNAP_WIRE_V3) {
         return Err("proc_mig: snapshot v3 requires a session; older formats forbid it");
     }
@@ -508,6 +1255,9 @@ pub(crate) fn encode_identified(data: &ProcSnapData, version: u16, principal: Op
             return Err("proc_mig: duplicate mount slot");
         }
         mount.encode(&mut ns_blob)?;
+    }
+    if let Some(ext) = &data.ext {
+        ext.encode(&mut ns_blob)?;
     }
 
     let mut fd_records = Vec::with_capacity(data.fds.len() * SnapFdRecord::LEN);
@@ -573,6 +1323,132 @@ pub fn snapshot_login(stream: &[u8]) -> Result<Option<&[u8]>> {
     Ok(Some(&stream[header.stream_len() as usize..]))
 }
 
+/// Decode a whole `R9PSNAP1` snapshot, preserving its exact thread, fd,
+/// mount and optional extended records and its v3 principal identity.
+pub fn decode_proc_snap(buf: &[u8]) -> Result<(ProcSnapData, Option<Principal>)> {
+    if buf.len() > MAX_SNAP_BYTES as usize {
+        return Err(ESNAPTOOBIG);
+    }
+    let (hdr, version, login_len) = ProcSnapHeader::decode_envelope(buf).map_err(|e| match e {
+        MigWireError::NonMigratablePrivateProcess => NON_MIGRATABLE,
+        _ => "proc_mig: invalid snapshot header",
+    })?;
+    let total = hdr.stream_len().checked_add(u64::from(login_len)).ok_or(ESNAPTOOBIG)?;
+    if total > u64::from(MAX_SNAP_BYTES) {
+        return Err(ESNAPTOOBIG);
+    }
+    if total != buf.len() as u64 || hdr.pid == 0 {
+        return Err("proc_mig: invalid snapshot envelope");
+    }
+    let principal = if version == PSNAP_WIRE_V3 {
+        if login_len == 0 {
+            return Err("proc_mig: snapshot v3 requires a session");
+        }
+        let principal = snapshot_principal(buf)?;
+        Some(principal.ok_or("proc_mig: snapshot v3 requires a session")?)
+    } else {
+        if login_len != 0 {
+            return Err("proc_mig: invalid snapshot envelope");
+        }
+        None
+    };
+
+    let mut pos = ProcSnapHeader::LEN;
+    let ureg_end =
+        pos.checked_add(hdr.ureg_blob_bytes as usize).ok_or("proc_mig: malformed snapshot")?;
+    if ureg_end > buf.len() {
+        return Err("proc_mig: truncated snapshot");
+    }
+    let mut threads = Vec::with_capacity(hdr.thread_count as usize);
+    let mut thread_slots = BTreeSet::new();
+    for _ in 0..hdr.thread_count {
+        let thread = ProcSnapThread::decode(&buf[pos..ureg_end])?;
+        if !thread_slots.insert(thread.slot) {
+            return Err("proc_mig: duplicate snapshot thread slot");
+        }
+        let len = thread.wire_len();
+        pos = pos.checked_add(len).ok_or("proc_mig: malformed snapshot")?;
+        if pos > ureg_end {
+            return Err("proc_mig: truncated snapshot");
+        }
+        threads.push(thread);
+    }
+    if pos != ureg_end {
+        return Err("proc_mig: malformed snapshot thread blob");
+    }
+
+    let fd_bytes = (hdr.fd_count as usize)
+        .checked_mul(SnapFdRecord::LEN)
+        .ok_or("proc_mig: malformed snapshot")?;
+    let fd_end = pos.checked_add(fd_bytes).ok_or("proc_mig: malformed snapshot")?;
+    if fd_end > buf.len() {
+        return Err("proc_mig: truncated snapshot");
+    }
+    let mut fds = Vec::with_capacity(hdr.fd_count as usize);
+    let mut fd_numbers = BTreeSet::new();
+    for _ in 0..hdr.fd_count {
+        let rec = SnapFdRecord::decode(&buf[pos..pos + SnapFdRecord::LEN])
+            .map_err(|_| "proc_mig: invalid snapshot fd record")?;
+        if !fd_numbers.insert(rec.fd) {
+            return Err("proc_mig: duplicate snapshot fd");
+        }
+        fds.push(rec);
+        pos += SnapFdRecord::LEN;
+    }
+    if pos != fd_end {
+        return Err("proc_mig: malformed snapshot fd blob");
+    }
+
+    let ns_end =
+        pos.checked_add(hdr.ns_blob_bytes as usize).ok_or("proc_mig: malformed snapshot")?;
+    if ns_end > buf.len() {
+        return Err("proc_mig: truncated snapshot");
+    }
+    let ns_bytes = &buf[pos..ns_end];
+    let mut nspos = 0usize;
+    let mut ns_mounts = Vec::with_capacity(hdr.ns_mount_count as usize);
+    let mut mount_slots = BTreeSet::new();
+    for _ in 0..hdr.ns_mount_count {
+        if nspos >= ns_bytes.len() {
+            return Err("proc_mig: truncated snapshot mounts");
+        }
+        let mount = NsMountEntry::decode(&ns_bytes[nspos..])?;
+        if !mount_slots.insert(mount.mount_slot) {
+            return Err("proc_mig: duplicate mount slot");
+        }
+        let len = mount.wire_len();
+        nspos = nspos.checked_add(len).ok_or("proc_mig: malformed snapshot")?;
+        if nspos > ns_bytes.len() {
+            return Err("proc_mig: truncated snapshot mounts");
+        }
+        ns_mounts.push(mount);
+    }
+    let ext = if nspos < ns_bytes.len() {
+        Some(SnapProcExt::decode(&ns_bytes[nspos..])?)
+    } else {
+        None
+    };
+    pos = ns_end;
+    if pos != hdr.stream_len() as usize || pos.checked_add(login_len as usize) != Some(buf.len())
+    {
+        return Err("proc_mig: invalid snapshot envelope");
+    }
+
+    Ok((
+        ProcSnapData {
+            arch: hdr.arch,
+            pid: hdr.pid,
+            sec_flags: hdr.proc_sec_flags,
+            frozen: true,
+            threads,
+            fds,
+            ns_mounts,
+            ext,
+        },
+        principal,
+    ))
+}
+
 /// A snapshot too long for the one write a target installs it from.
 pub const ESNAPTOOBIG: &str = "proc_mig: snapshot over 1048552 bytes, one 1 MiB 9P write";
 const _: () = assert!(MAX_SNAP_BYTES == 1_048_552, "ESNAPTOOBIG names the limit");
@@ -594,4 +1470,67 @@ const fn padded(n: usize) -> usize {
 fn push_padded(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
     out.resize(out.len() + pad8(bytes.len()), 0);
+}
+
+struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self.pos.checked_add(n).ok_or("proc_mig: malformed record")?;
+        if end > self.buf.len() {
+            return Err("proc_mig: truncated record");
+        }
+        let bytes = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(bytes)
+    }
+
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16> {
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn u64(&mut self) -> Result<u64> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn padded_bytes(&mut self, len: usize) -> Result<Vec<u8>> {
+        let bytes = self.take(len)?.to_vec();
+        let padding = self.take(pad8(len))?;
+        if padding.iter().any(|&b| b != 0) {
+            return Err("proc_mig: nonzero record padding");
+        }
+        Ok(bytes)
+    }
+
+    fn finish(self) -> Result<()> {
+        if self.pos == self.buf.len() {
+            Ok(())
+        } else {
+            Err("proc_mig: trailing record bytes")
+        }
+    }
 }

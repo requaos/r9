@@ -267,6 +267,7 @@ fn the_snapshot_decoder_rejects_a_truncated_thread_record() {
             .collect(),
         fds,
         ns_mounts: canonical_mounts(),
+        ext: None,
     })
     .expect("snapshot encodes");
     assert!(decode_snapshot(&bytes[..bytes.len() - 1]).is_err());

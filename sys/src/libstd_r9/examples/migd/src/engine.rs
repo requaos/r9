@@ -17,10 +17,12 @@ use std::fmt;
 
 use port::migration_wire::{
     DIRTY_FLAG_FROZEN_FINAL, DirtyMapHeader, DirtySegmentDesc, GpuResourceDesc, GpuStateHeader,
-    MAX_RECLAIM_BATCH, MigArch, MigWireError, PROC_SEC_NOSWAP, PROC_SEC_PRIVATE, ProcSnapHeader,
-    RECLAIM_FLAG_LIVE_SWAP, RECLAIM_STATUS_COMMITTED, ReclaimSwapEntry, RreclaimBatchHdr,
-    SEG_FLAG_VENTI_BACKED, SnapFdPayload, SnapFdRecord, TreclaimBatchHdr, VmStateHeader,
+    MAX_RECLAIM_BATCH, MAX_SNAP_BYTES, MigArch, MigWireError, PROC_SEC_NOSWAP, PROC_SEC_PRIVATE,
+    PSNAP_WIRE_V3, ProcSnapHeader, RECLAIM_FLAG_LIVE_SWAP, RECLAIM_STATUS_COMMITTED,
+    ReclaimSwapEntry, RreclaimBatchHdr, SEG_FLAG_VENTI_BACKED, SEG_FLAG_WRITE, SnapFdPayload,
+    SnapFdRecord, TreclaimBatchHdr, VmStateHeader,
 };
+use port::proc_mig::{MigSegmentsLayout, ProcSnapData, ProcSnapThread, decode_proc_snap};
 
 use crate::pager_stage::{PAGE_SIZE, PageSeal, StageError};
 use crate::policy::{ConvergenceTracker, PreCopyDecision, coalesce_dirty_runs};
@@ -127,6 +129,7 @@ pub struct MigrationConfig {
     pub cutover_deadline_ms: u32,
     pub handoff_key: [u8; 32],
     pub handoff_nonce: u64,
+    pub fail_before_commit: bool,
 }
 
 impl Default for MigrationConfig {
@@ -139,6 +142,7 @@ impl Default for MigrationConfig {
             cutover_deadline_ms: 2_000,
             handoff_key: [0x5a; 32],
             handoff_nonce: 1,
+            fail_before_commit: false,
         }
     }
 }
@@ -241,6 +245,17 @@ pub trait MigSource {
     fn node_id(&self) -> [u8; 16];
     fn ram_pages(&self) -> u64;
     fn segments(&self) -> &[DirtySegmentDesc];
+    fn segments_wire(&self) -> Result<Vec<u8>, MigError> {
+        MigSegmentsLayout {
+            segments: self.segments().to_vec(),
+            heap: (0, 0),
+            stack: (0, 0),
+            tos: (0, 0),
+            entry: 0,
+        }
+        .to_bytes()
+        .map_err(|e| MigError::Source(format!("segments: {e}")))
+    }
     fn dirty_log_enabled(&self) -> bool;
     fn frozen(&self) -> bool;
 
@@ -251,6 +266,9 @@ pub trait MigSource {
     fn freeze(&mut self) -> Result<(), MigError>;
     fn thaw(&mut self) -> Result<(), MigError>;
     fn snapshot(&mut self) -> Result<ProcSnapshot, MigError>;
+    fn snapshot_raw(&mut self) -> Result<Option<Vec<u8>>, MigError> {
+        Ok(None)
+    }
     fn lane_key(&self, generation: u32) -> Result<[u8; 32], MigError>;
     fn advance_lane_generation(&mut self) -> Result<u32, MigError>;
     fn commit_and_reap(&mut self) -> Result<(), MigError>;
@@ -272,7 +290,14 @@ pub trait MigTarget {
         sid: u32,
         generation: u32,
     ) -> Result<usize, MigError>;
+    fn install_segments(&mut self, _sid: u32, _bytes: &[u8]) -> Result<(), MigError> {
+        Ok(())
+    }
     fn install_snapshot(&mut self, sid: u32, snapshot: &ProcSnapshot) -> Result<(), MigError>;
+    fn install_snapshot_raw(&mut self, sid: u32, raw: &[u8]) -> Result<(), MigError> {
+        let snapshot = decode_snapshot_raw(raw).map_err(MigError::Target)?;
+        self.install_snapshot(sid, &snapshot)
+    }
     fn reclaim(
         &mut self,
         sid: u32,
@@ -376,6 +401,32 @@ fn run_body<S: MigSource, T: MigTarget>(
         source_reaped: false,
     };
 
+    target.install_segments(sid, &source.segments_wire()?)?;
+    let mut round0_pages = Vec::new();
+    for segment in source.segments() {
+        if segment.seg_flags & (SEG_FLAG_VENTI_BACKED | SEG_FLAG_WRITE) != 0 {
+            continue;
+        }
+        let end = segment
+            .base_page
+            .checked_add(segment.page_count)
+            .ok_or_else(|| MigError::Source("segment range overflow".into()))?;
+        round0_pages.extend(segment.base_page..end);
+    }
+    if !round0_pages.is_empty() {
+        stage_round(
+            source,
+            target,
+            sid,
+            &round0_pages,
+            0,
+            cfg,
+            &mut generation,
+            &mut packet_seq,
+            &mut packets_since_rekey,
+            &mut body,
+        )?;
+    }
     let mut round = 0u16;
     loop {
         round = round.saturating_add(1);
@@ -422,7 +473,10 @@ fn run_body<S: MigSource, T: MigTarget>(
         &mut body,
     )?;
     let snapshot = source.snapshot()?;
-    target.install_snapshot(sid, &snapshot)?;
+    match source.snapshot_raw()? {
+        Some(raw) => target.install_snapshot_raw(sid, &raw)?,
+        None => target.install_snapshot(sid, &snapshot)?,
+    }
 
     // Phase 4: Treclaim(LIVE_SWAP) handover, batched up to the wire ceiling.
     let entries = reclaim_entries(&snapshot);
@@ -466,6 +520,9 @@ fn run_body<S: MigSource, T: MigTarget>(
 
     // Phase 5: commit.  Nothing fallible may run between target commit and the
     // source reap, or a rollback would abort an already-live target.
+    if cfg.fail_before_commit {
+        return Err(MigError::Target("ROLLBACK-INJECTED".into()));
+    }
     body.target_pid = target.commit(sid)?;
     body.source_reaped = source.commit_and_reap().is_ok();
     let status = target
@@ -598,6 +655,187 @@ fn filter_dirty<S: MigSource>(
     pages.sort_unstable();
     pages.dedup();
     Ok(pages)
+}
+
+fn parse_v3_header(raw: &[u8]) -> Result<ProcSnapHeader, String> {
+    if raw.len() < ProcSnapHeader::LEN {
+        return Err("shorter than ProcSnapHeader".into());
+    }
+    let u16_at = |at: usize| u16::from_le_bytes([raw[at], raw[at + 1]]);
+    let u32_at = |at: usize| u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]);
+    let header = ProcSnapHeader {
+        arch: MigArch::from_u16(u16_at(10)).map_err(|e| format!("{e:?}"))?,
+        proc_sec_flags: u32_at(12),
+        pid: u32_at(16),
+        thread_count: u16_at(20),
+        fd_count: u32_at(36),
+        ns_mount_count: u32_at(40),
+        ureg_blob_bytes: u32_at(28),
+        ns_blob_bytes: u32_at(32),
+    };
+    header.validate().map_err(|e| format!("{e:?}"))?;
+    Ok(header)
+}
+
+pub fn decode_snapshot_raw(raw: &[u8]) -> Result<ProcSnapshot, String> {
+    if raw.len() < ProcSnapHeader::LEN {
+        return Err("shorter than ProcSnapHeader".into());
+    }
+    let limit = MAX_SNAP_BYTES;
+    match ProcSnapHeader::decode_versioned(raw) {
+        Ok((header, _)) => {
+            let total = header.stream_len();
+            if total > u64::from(limit) {
+                return Err(format!(
+                    "snapshot is {total} bytes, over the {limit}-byte one-write limit"
+                ));
+            }
+            if (raw.len() as u64) < total {
+                return Err(format!(
+                    "snapshot is {total} bytes but the write carried {}; it must arrive in one write of at most {limit} bytes",
+                    raw.len()
+                ));
+            }
+            match decode_proc_snap(raw) {
+                Ok((data, _)) => snapshot_from_data(&header, raw, data),
+                Err(e) => {
+                    if header.ureg_blob_bytes == 0 {
+                        legacy_snapshot(header, raw)
+                    } else {
+                        Err(e.to_string())
+                    }
+                }
+            }
+        }
+        Err(MigWireError::UnsupportedVersion(PSNAP_WIRE_V3)) => {
+            let header = parse_v3_header(raw)?;
+            let login_len =
+                u32::from_le_bytes([raw[44], raw[45], raw[46], raw[47]]);
+            let total = header.stream_len().saturating_add(u64::from(login_len));
+            if total > u64::from(limit) {
+                return Err(format!(
+                    "snapshot is {total} bytes, over the {limit}-byte one-write limit"
+                ));
+            }
+            if (raw.len() as u64) < total {
+                return Err(format!(
+                    "snapshot is {total} bytes but the write carried {}; it must arrive in one write of at most {limit} bytes",
+                    raw.len()
+                ));
+            }
+            let (data, _) = decode_proc_snap(raw).map_err(|e| e.to_string())?;
+            snapshot_from_data(&header, raw, data)
+        }
+        Err(e) => Err(format!("{e:?}")),
+    }
+}
+
+fn snapshot_from_data(
+    header: &ProcSnapHeader,
+    raw: &[u8],
+    data: ProcSnapData,
+) -> Result<ProcSnapshot, String> {
+    let ns_start = ProcSnapHeader::LEN
+        .checked_add(header.ureg_blob_bytes as usize)
+        .and_then(|at| {
+            at.checked_add(header.fd_count as usize * SnapFdRecord::LEN)
+        })
+        .ok_or_else(|| "invalid snapshot envelope".to_string())?;
+    let ns_end = ns_start
+        .checked_add(header.ns_blob_bytes as usize)
+        .ok_or_else(|| "invalid snapshot envelope".to_string())?;
+    if ns_end > raw.len() {
+        return Err("invalid snapshot envelope".into());
+    }
+    let threads = data
+        .threads
+        .into_iter()
+        .map(|t| ThreadUreg { tid: t.slot, ureg: t.regs, fpu: t.stack })
+        .collect();
+    Ok(ProcSnapshot {
+        header: *header,
+        threads,
+        fds: data.fds,
+        ns_blob: raw[ns_start..ns_end].to_vec(),
+        gpu: None,
+        vm: None,
+    })
+}
+
+fn legacy_snapshot(header: ProcSnapHeader, raw: &[u8]) -> Result<ProcSnapshot, String> {
+    let count = header.fd_count as usize;
+    let start = ProcSnapHeader::LEN
+        .checked_add(header.ureg_blob_bytes as usize)
+        .ok_or_else(|| "ureg_blob length overflow".to_string())?;
+    let fds_bytes = count
+        .checked_mul(SnapFdRecord::LEN)
+        .ok_or_else(|| "fd table size overflow".to_string())?;
+    let end = start.checked_add(fds_bytes).ok_or_else(|| "fd table offset overflow".to_string())?;
+    if end > raw.len() {
+        return Err("truncated fd/ureg payload".into());
+    }
+    let mut fds = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = start + i * SnapFdRecord::LEN;
+        fds.push(
+            SnapFdRecord::decode(&raw[at..]).map_err(|e| format!("fd record {i}: {e:?}"))?,
+        );
+    }
+    let ns_len = header.ns_blob_bytes as usize;
+    let ns_end = end.checked_add(ns_len).ok_or_else(|| "ns_blob length overflow".to_string())?;
+    if ns_end > raw.len() {
+        return Err("ns_blob exceeds payload length".into());
+    }
+    let threads = (0..header.thread_count)
+        .map(|i| ThreadUreg { tid: i as u32, ureg: Vec::new(), fpu: Vec::new() })
+        .collect();
+    Ok(ProcSnapshot {
+        header,
+        threads,
+        fds,
+        ns_blob: raw[end..ns_end].to_vec(),
+        gpu: None,
+        vm: None,
+    })
+}
+
+pub fn encode_snapshot_raw(snapshot: &ProcSnapshot) -> Result<Vec<u8>, String> {
+    let mut ureg_blob = Vec::new();
+    for thread in &snapshot.threads {
+        ProcSnapThread { slot: thread.tid, regs: thread.ureg.clone(), stack: thread.fpu.clone() }
+            .encode(&mut ureg_blob)
+            .map_err(|e| e.to_string())?;
+    }
+    let mut fd_records = vec![0u8; snapshot.fds.len() * SnapFdRecord::LEN];
+    for (i, fd) in snapshot.fds.iter().enumerate() {
+        let at = i * SnapFdRecord::LEN;
+        fd.encode(&mut fd_records[at..at + SnapFdRecord::LEN])
+            .map_err(|e| format!("{e:?}"))?;
+    }
+    let header = ProcSnapHeader {
+        arch: snapshot.header.arch,
+        proc_sec_flags: snapshot.header.proc_sec_flags,
+        pid: snapshot.header.pid,
+        thread_count: u16::try_from(snapshot.threads.len())
+            .map_err(|_| "too many snapshot threads".to_string())?,
+        fd_count: u32::try_from(snapshot.fds.len())
+            .map_err(|_| "too many snapshot fds".to_string())?,
+        ns_mount_count: snapshot.header.ns_mount_count,
+        ureg_blob_bytes: u32::try_from(ureg_blob.len())
+            .map_err(|_| "thread blob too big".to_string())?,
+        ns_blob_bytes: u32::try_from(snapshot.ns_blob.len())
+            .map_err(|_| "namespace blob too big".to_string())?,
+    };
+    let mut out = vec![0u8; ProcSnapHeader::LEN];
+    header.encode(&mut out).map_err(|e| format!("{e:?}"))?;
+    let total = out.len() + ureg_blob.len() + fd_records.len() + snapshot.ns_blob.len();
+    if total > MAX_SNAP_BYTES as usize {
+        return Err(port::proc_mig::ESNAPTOOBIG.into());
+    }
+    out.extend_from_slice(&ureg_blob);
+    out.extend_from_slice(&fd_records);
+    out.extend_from_slice(&snapshot.ns_blob);
+    Ok(out)
 }
 
 fn reclaim_entries(snapshot: &ProcSnapshot) -> Vec<ReclaimSwapEntry> {

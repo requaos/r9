@@ -149,6 +149,7 @@ fn factotum_is_refused_at_preflight_and_by_proc_mig() {
         }],
         fds: Vec::new(),
         ns_mounts: Vec::new(),
+        ext: None,
     };
     assert_eq!(
         port::proc_mig::encode_proc_snap(&snap).unwrap_err(),

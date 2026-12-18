@@ -41,6 +41,7 @@ static POSTS: Mutex<Vec<(Vec<u64>, Vec<u8>)>> = Mutex::new(Vec::new());
 static BLOCKS: Mutex<u32> = Mutex::new(0);
 /// 261104-b4p: the recorded echo stream (what the wire would carry).
 static ECHO: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static FREEZE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn test_current() -> u64 {
     TEST_PID
@@ -75,6 +76,10 @@ fn test_echo(bytes: &[u8]) {
     ECHO.lock().unwrap().extend_from_slice(bytes);
 }
 
+fn test_freeze_pending() -> bool {
+    FREEZE.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Drain the recorded echo stream (each arm asserts its own slice).
 fn take_echo() -> Vec<u8> {
     core::mem::take(&mut *ECHO.lock().unwrap())
@@ -107,6 +112,7 @@ fn cons_read_path_cooked_raw_del_and_consctl() {
         block: test_block,
         post_group: test_post_group,
         echo: test_echo,
+        freeze_pending: test_freeze_pending,
     });
 
     // -- Cooked: a split feed blocks twice, CR→LF, the line includes its
@@ -262,6 +268,17 @@ fn cons_read_path_cooked_raw_del_and_consctl() {
     let echoed = take_echo();
     assert_eq!(echoed.len(), 1024 + 2, "only the landed bytes echo, plus the completer CRLF");
     assert!(echoed[..1024].iter().all(|b| *b == b'a') && &echoed[1024..] == b"\r\n");
+
+    // -- Migration freeze unwind: a pending freeze turns the next read
+    //    into "interrupted" so the syscall restarts at the EL0 boundary.
+    FREEZE.store(true, std::sync::atomic::Ordering::Release);
+    let mut frozen = cons_chan();
+    let err = devcons::read(&mut frozen, &mut buf, u64::MAX).expect_err("freeze unwinds read");
+    assert_eq!(err, "interrupted");
+    FREEZE.store(false, std::sync::atomic::Ordering::Release);
+    RX.lock().unwrap().extend(b"ok\n");
+    let n = read_cons(&mut buf).expect("read after freeze clears");
+    assert_eq!(&buf[..n as usize], b"ok\n");
 }
 
 fn root_listing() -> Vec<u8> {

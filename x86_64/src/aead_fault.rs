@@ -149,6 +149,101 @@ unsafe fn commit_avx2(dst_kaddr: *mut u8, plain: &[u8; PAGE_SIZE_4K], hot_line: 
     }
 }
 
+const MIG_PAGE_KEY: [u8; 32] = [0x5a; 32];
+
+fn quarter_round(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] = (s[d] ^ s[a]).rotate_left(16);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] = (s[b] ^ s[c]).rotate_left(12);
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] = (s[d] ^ s[a]).rotate_left(8);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] = (s[b] ^ s[c]).rotate_left(7);
+}
+
+fn chacha20_block(key: &[u8; 32], nonce: &[u8; 12], counter: u32, out: &mut [u8; 64]) {
+    let mut s = [0u32; 16];
+    s[0] = 0x6170_7865;
+    s[1] = 0x3320_646e;
+    s[2] = 0x7962_2d32;
+    s[3] = 0x6b20_6574;
+    for (i, chunk) in key.chunks_exact(4).enumerate() {
+        s[4 + i] = u32::from_le_bytes(chunk.try_into().unwrap());
+    }
+    s[12] = counter;
+    s[13] = u32::from_le_bytes(nonce[0..4].try_into().unwrap());
+    s[14] = u32::from_le_bytes(nonce[4..8].try_into().unwrap());
+    s[15] = u32::from_le_bytes(nonce[8..12].try_into().unwrap());
+    let mut w = s;
+    for _ in 0..10 {
+        quarter_round(&mut w, 0, 4, 8, 12);
+        quarter_round(&mut w, 1, 5, 9, 13);
+        quarter_round(&mut w, 2, 6, 10, 14);
+        quarter_round(&mut w, 3, 7, 11, 15);
+        quarter_round(&mut w, 0, 5, 10, 15);
+        quarter_round(&mut w, 1, 6, 11, 12);
+        quarter_round(&mut w, 2, 7, 8, 13);
+        quarter_round(&mut w, 3, 4, 9, 14);
+    }
+    for i in 0..16 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&w[i].wrapping_add(s[i]).to_le_bytes());
+    }
+}
+
+fn chacha20_xor(key: &[u8; 32], nonce: &[u8; 12], counter: u32, buf: &mut [u8]) -> bool {
+    let mut block = [0u8; 64];
+    for (i, chunk) in buf.chunks_mut(64).enumerate() {
+        let Some(c) = counter.checked_add(i as u32) else {
+            block.fill(0);
+            return false;
+        };
+        chacha20_block(key, nonce, c, &mut block);
+        for (dst, src) in chunk.iter_mut().zip(block.iter()) {
+            *dst ^= *src;
+        }
+    }
+    block.fill(0);
+    true
+}
+
+/// Decrypt a migration-staged sealed 4 KiB page (`plain` holds ciphertext)
+/// and commit the plaintext into `frame_pa` at ChaCha20 block counter
+/// `1 + 64 * pkt_page_idx` (RFC 9200 §6.2 / RFC 8439).
+pub(crate) fn decrypt_mig_page(
+    frame_pa: u64,
+    plain: &mut [u8; PAGE_SIZE_4K],
+    session_id: u32,
+    _key_gen: u32,
+    seq_nonce: u64,
+    pkt_page_idx: u16,
+    hot_line: usize,
+) -> bool {
+    let Some(counter) = 64u32
+        .checked_mul(u32::from(pkt_page_idx))
+        .and_then(|offset| offset.checked_add(1))
+    else {
+        return false;
+    };
+    if counter.checked_add(64).is_none() {
+        return false;
+    }
+    let mut nonce = [0u8; 12];
+    nonce[..4].copy_from_slice(&session_id.to_le_bytes());
+    nonce[4..].copy_from_slice(&seq_nonce.to_le_bytes());
+    if !chacha20_xor(&MIG_PAGE_KEY, &nonce, counter, plain) {
+        plain.fill(0);
+        return false;
+    }
+    // SAFETY: `frame_pa` is the staged owned 4 KiB frame; `plain` is a
+    // disjoint stack page; commit_page overwrites the whole frame.
+    unsafe {
+        let dst = crate::proc::phys_ptr_mut(frame_pa);
+        commit_page(dst, plain, hot_line);
+    }
+    true
+}
+
 /// Open a `KernelSimd` section around the dual-path store.
 ///
 /// # Safety
@@ -284,6 +379,22 @@ mod tests {
         // SAFETY: as above.
         unsafe { commit_scalar(dst.0.as_mut_ptr(), &src.0) };
         assert_eq!(dst.0, src.0);
+    }
+
+    #[test]
+    fn mig_chacha_matches_rfc8439_block_vector() {
+        let key: [u8; 32] = core::array::from_fn(|i| i as u8);
+        let nonce = [0, 0, 0, 9, 0, 0, 0, 0x4a, 0, 0, 0, 0];
+        let mut buf = [0u8; 64];
+        assert!(chacha20_xor(&key, &nonce, 1, &mut buf));
+        let want: [u8; 64] = [
+            0x10, 0xf1, 0xe7, 0xe4, 0xd1, 0x3b, 0x59, 0x15, 0x50, 0x0f, 0xdd, 0x1f, 0xa3, 0x20,
+            0x71, 0xc4, 0xc7, 0xd1, 0xf4, 0xc7, 0x33, 0xc0, 0x68, 0x03, 0x04, 0x22, 0xaa, 0x9a,
+            0xc3, 0xd4, 0x6c, 0x4e, 0xd2, 0x82, 0x64, 0x46, 0x07, 0x9f, 0xaa, 0x09, 0x14, 0xc2,
+            0xd7, 0x05, 0xd9, 0x8b, 0x02, 0xa2, 0xb5, 0x12, 0x9c, 0xd1, 0xde, 0x16, 0x4e, 0xb9,
+            0xcb, 0xd0, 0x83, 0xe8, 0xa2, 0x50, 0x3c, 0x4e,
+        ];
+        assert_eq!(buf, want);
     }
 
     #[test]

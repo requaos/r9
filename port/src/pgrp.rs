@@ -46,6 +46,41 @@ use crate::mcslock::{Lock, LockNode};
 use crate::union::UnionResolver;
 use crate::Result;
 
+/// The replay category of a mount table entry.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum MountRecordKind {
+    LocalBind = 0,
+    DevAttach = 1,
+    Remote9p = 2,
+}
+
+impl MountRecordKind {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::LocalBind),
+            1 => Some(Self::DevAttach),
+            2 => Some(Self::Remote9p),
+            _ => None,
+        }
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// One mount-table entry's exact replay metadata (`mountid == 0` entries
+/// are implicit underlying directories and are never emitted).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DetailedMountRecord {
+    pub mount_id: u64,
+    pub flags: u16,
+    pub kind: MountRecordKind,
+    pub spec: Vec<u8>,
+    pub mount_point: Vec<u8>,
+}
+
 /// The per-point union coordinator (route cache + soft-layer health).
 pub type UnionCache = Arc<dyn UnionResolver>;
 
@@ -144,6 +179,25 @@ fn device_name(dev: usize) -> &'static [u8] {
 
 fn chan_name(c: &Chan) -> &[u8] {
     if c.path.is_empty() { device_name(c.dev) } else { &c.path }
+}
+
+fn is_single_instance_device(dev: usize) -> bool {
+    use crate::dat::*;
+    matches!(
+        dev,
+        DEV_CONS
+            | DEV_PROC
+            | DEV_ENV
+            | DEV_ETHER
+            | DEV_IP
+            | DEV_SRV
+            | DEV_MESH
+            | DEV_GPU
+            | DEV_VM
+            | DEV_VIRTIO_PORT
+            | DEV_PIPE
+            | DEV_DUP
+    )
 }
 
 /// The donor's `int2flag`: nothing for no flag, else `-` and the letters.
@@ -657,6 +711,57 @@ impl Pgrp {
             .map(|e| MountEntry { to: e.to.dup(), mflag: e.mflag, mountid: e.mountid, label: None })
             .collect();
         Some((chain, union))
+    }
+
+    /// Exact replay metadata for `#p/<pid>/snap`: one record per real
+    /// mount (skipping implicit `mountid == 0` underlying directories),
+    /// in ascending mount-id order, with the union order bits derived from
+    /// chain position around the point's anchor exactly as `ns_text`.
+    pub fn detailed_mount_snapshot(&self) -> Vec<DetailedMountRecord> {
+        let mut out = Vec::new();
+        for mp in self.order().into_iter().filter_map(|i| self.points.get(i)) {
+            let first = mp.chain.iter().map(|e| e.mountid).filter(|&id| id != 0).min().unwrap_or(0);
+            let anchor = mp
+                .chain
+                .iter()
+                .position(|e| e.mountid == 0)
+                .or_else(|| mp.chain.iter().position(|e| e.mountid == first))
+                .unwrap_or(0);
+            let point = if mp.from.path.is_empty() { b"/".as_slice() } else { &mp.from.path };
+            for (i, entry) in mp.chain.iter().enumerate() {
+                if entry.mountid == 0 {
+                    continue;
+                }
+                let order = match i.cmp(&anchor) {
+                    core::cmp::Ordering::Less => MBEFORE,
+                    core::cmp::Ordering::Greater => MAFTER,
+                    core::cmp::Ordering::Equal => MREPL,
+                };
+                let flags = ((order as u16) & 0x3)
+                    | ((entry.mflag as u16) & ((MCREATE | MCACHE | MNT_MESH_SOFT) as u16));
+                let (kind, spec) = if entry.label.is_some() || entry.to.mnt_session().is_some() {
+                    let spec = match entry.label.as_deref() {
+                        Some(label) if !label.source.is_empty() => label.source.clone(),
+                        Some(label) if !label.spec.is_empty() => label.spec.clone(),
+                        _ => chan_name(&entry.to).to_vec(),
+                    };
+                    (MountRecordKind::Remote9p, spec)
+                } else if is_single_instance_device(entry.to.dev) {
+                    (MountRecordKind::DevAttach, device_name(entry.to.dev).to_vec())
+                } else {
+                    (MountRecordKind::LocalBind, entry.to.path.clone())
+                };
+                out.push(DetailedMountRecord {
+                    mount_id: entry.mountid,
+                    flags,
+                    kind,
+                    spec,
+                    mount_point: point.to_vec(),
+                });
+            }
+        }
+        out.sort_by_key(|r| r.mount_id);
+        out
     }
 
     /// A read-only snapshot of the whole mount table for `#p/<pid>/snap`:

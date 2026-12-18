@@ -169,11 +169,19 @@ pub fn dispatch(frame: &mut TrapFrame) {
     // frame.x0 writeback.  NOTED's ERROR returns (-1) left the frame
     // untouched and DO write back; NDFLT diverged inside the handler.
     if n == NOTED && result != -1i64 as u64 {
+        proc::park_if_frozen_el0();
+        return;
+    }
+    if proc.freeze_restart {
+        proc.freeze_restart = false;
+        frame.restart_syscall(n);
+        proc::park_if_frozen_el0();
         return;
     }
     // EXITS never reaches here (it parks divergent); every other handler's
     // result rides frame.x0 back to user R0.
     frame.x0 = result;
+    proc::park_if_frozen_el0();
 }
 
 /// SP+0 is the reserved LR slot. Reject wraparound before reading the
@@ -420,6 +428,9 @@ fn sys_pread(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         }
     };
     proc.fd_op_done(fd, chan);
+    if proc.freeze_restart {
+        return 0;
+    }
     match result {
         Ok(read) => read,
         Err(msg) => err(proc, msg),
@@ -2251,6 +2262,7 @@ fn sys_sleep(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         // The deadline is TICKS; this clock is 1 ms (timer.rs), so the
         // millisecond argument is a tick count verbatim.
         let deadline = crate::platform::timer::ticks() + ms;
+        proc.in_sleep = true;
         // Recheck after every wake. A stale waiter registration can wake a sleeper
         // before its deadline without a pending note.
         loop {
@@ -2264,9 +2276,22 @@ fn sys_sleep(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
             port::smp::prepare_block();
             proc.sleep_until = deadline;
             proc::block();
+            if proc.freeze_interrupt.swap(false, Ordering::AcqRel) {
+                let now = crate::platform::timer::ticks();
+                proc.sleep_rem_ms = proc.sleep_until.saturating_sub(now);
+                proc.sleep_until = 0;
+                proc.in_sleep = false;
+                return 0;
+            }
             match sleep_wake(crate::platform::timer::ticks(), deadline, !proc.note_queue.is_empty()) {
-                SleepWake::Expired => return 0,
-                SleepWake::Noted => return err(proc, "interrupted"),
+                SleepWake::Expired => {
+                    proc.in_sleep = false;
+                    return 0;
+                }
+                SleepWake::Noted => {
+                    proc.in_sleep = false;
+                    return err(proc, "interrupted");
+                }
                 // Woken for another reason: sleep on to the deadline.
                 SleepWake::TooEarly => {}
             }

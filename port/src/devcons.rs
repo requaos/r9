@@ -1369,7 +1369,9 @@ pub fn debug_dump_input() {
 /// note GROUPS of the given reader pids (arch: the pgrpnote port);
 /// `echo` writes the cooked-mode echo bytes to the wire (arch: the
 /// device-write path — devcons::write_bytes, the syscall-context
-/// Console-lock precedent).  The echo hook keeps the
+/// Console-lock precedent); `freeze_pending` reports a migration freeze
+/// that unwound the blocked reader so the syscall restarts at the EL0
+/// boundary.  The echo hook keeps the
 /// port arch-blind (the post_group idiom).
 #[derive(Clone, Copy)]
 pub struct ConsHooks {
@@ -1378,6 +1380,7 @@ pub struct ConsHooks {
     pub block: fn(),
     pub post_group: fn(&[u64], &[u8]),
     pub echo: fn(&[u8]),
+    pub freeze_pending: fn() -> bool,
 }
 
 static CONS_HOOKS: Lock<Option<ConsHooks>> = Lock::new("conshooks", None);
@@ -1417,6 +1420,13 @@ fn cons_read(buf: &mut [u8]) -> crate::Result<u64> {
     let node = LockNode::new();
     let mut registered = false;
     loop {
+        if (hooks.freeze_pending)() {
+            if registered {
+                let mut inq = INPUT.lock(&node);
+                inq.waiters.retain(|p| *p != pid);
+            }
+            return Err("interrupted");
+        }
         let mut dropped = 0usize;
         let mut interrupted = false;
         let mut readers: alloc::vec::Vec<u64> = alloc::vec::Vec::new();

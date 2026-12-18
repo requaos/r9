@@ -12,6 +12,24 @@ pub fn format_drain(target: &str) -> String {
     format!("drain target={target}\n")
 }
 
+/// Whether `target` names a direct `ip:port` peer for `migd --migrate`.
+pub fn is_live_endpoint(target: &str) -> bool {
+    target.contains(':')
+        && !target.starts_with(':')
+        && !target.ends_with(':')
+        && !target.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+}
+
+/// The `migd` arguments for a direct live migration.
+pub fn live_migrate_args(pid: u32, target: &str) -> Vec<String> {
+    vec![
+        "--migrate".to_string(),
+        pid.to_string(),
+        "--to".to_string(),
+        target.to_string(),
+    ]
+}
+
 fn append(root: &Path, line: &str) -> Result<(), String> {
     let path = root.join("ctl");
     let mut file = OpenOptions::new()
