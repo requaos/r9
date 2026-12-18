@@ -652,7 +652,7 @@ static NEXT_RFMEM_FAMILY: AtomicU64 = AtomicU64::new(1);
 /// Join the caller's family (or found one when the parent forks its
 /// first RFMEM child).  Runs ONLY after a successful rfork_copy (the
 /// unwind path has no family state to tear down).
-fn rfmem_join(parent: &mut Proc, child: &mut Proc) {
+pub(crate) fn rfmem_join(parent: &mut Proc, child: &mut Proc) {
     let family = match parent.rfmem_family {
         Some(f) => f,
         None => {
@@ -4438,7 +4438,7 @@ pub fn rfork_clone(
 /// the refcount records the second sharer.  The parent's mapping stays
 /// exactly as it was.  (The sweep in rfork_copy shares the pages it pages
 /// in through here too.)
-fn rfork_share_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
+pub(crate) fn rfork_share_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
     // A shared RFMEM data page is logically writable by both procs: it
     // must never be selected by the evictor (MEM-15/D-14).
     if rec.kind == SegKind::Data {

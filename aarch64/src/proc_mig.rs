@@ -26,21 +26,36 @@ use core::sync::atomic::Ordering;
 
 use port::Result;
 use port::attach::{AttachedSeg, round_down_page, round_up_page};
+use port::dat::{
+    Chan, DEV_CAP, DEV_CONS, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_IP, DEV_MNT, DEV_PIPE,
+    DEV_PROC, DEV_ROOT, OCEXEC, ORCLOSE,
+};
+use port::devenv::EnvGroup;
+use port::fdgrp::FdGroup;
 use port::image::{Image, ImageSeg};
 use port::mcslock::{Lock, LockNode};
 use port::mem::{PAGE_SIZE_2M, PAGE_SIZE_4K, PhysAddr, VirtRange};
 use port::migration_wire::{
     DirtySegmentDesc, MigArch, PROC_SEC_NOSWAP, PROC_SEC_PRIVATE, PROC_SEC_RFNOLEGACY,
     SEG_FLAG_EXEC, SEG_FLAG_KNOWN_MASK, SEG_FLAG_READ, SEG_FLAG_SHARED, SEG_FLAG_WRITE,
-    SnapFdPayload, SnapFdRecord, VolatilityClass, validate_dirty_segment_set,
+    SnapFdPayload, SnapFdRecord, StatelessCap, StatefulHandle, VolatilityClass,
+    validate_dirty_segment_set,
 };
+use port::namec::NamecMode;
+use port::pgrp::{MountRecordKind, Pgrp};
+use port::principal::Principal;
 use port::proc_mig::{
-    AeadStageRecord, MigSegmentsLayout, NON_MIGRATABLE, NsMountEntry, ProcDirtyData,
-    ProcMigHooks, ProcSnapData, ProcSnapThread, SNAP_NOT_FROZEN,
+    AeadStageRecord, FD_FLAG_CEXEC, FD_FLAG_RCLOSE, FD_FLAG_SHARED_FGRP, FD_FLAG_UNTRUSTED_WIRE,
+    MigSegmentsLayout, NON_MIGRATABLE, NS_FLAG_KIND_MASK, NS_FLAG_KIND_SHIFT, NS_FLAG_KNOWN_MASK,
+    NsMountEntry, ProcDirtyData, ProcMigHooks, ProcSnapData, ProcSnapThread, SNAP_NOT_FROZEN,
+    SnapFdAux, SnapPipeState, SnapProcExt, THREAD_FLAG_HAS_NOTIFY_HANDLER, THREAD_FLAG_NOTIFIED,
+    THREAD_FLAG_RFSTACK, TOS_PAGE_BYTES, ThreadExtMeta,
 };
 
 use crate::fpu::FpState;
-use crate::proc::{MappingRecord, PROC_TABLE, Proc, ProcState, SegKind, Segments};
+use crate::proc::{
+    MappingRecord, MAX_FDS, PROC_TABLE, Proc, ProcState, SegKind, Segments,
+};
 use crate::trap::UREG_SIZE;
 use crate::vm::{
     Entry, PageSize, PhysPageAllocator, RootPageTable, RootPageTableType, VmTraitImpl,
@@ -525,6 +540,817 @@ pub(crate) fn segments_from_layout(layout: &MigSegmentsLayout) -> Result<Segment
 }
 
 // ---------------------------------------------------------------------------
+// Snapshot / restore helpers
+// ---------------------------------------------------------------------------
+
+const TOS_SIZE: usize = 88;
+const TOS_CYCLEFREQ: usize = 40;
+const TOS_CYCLEFREQ_OFFSET: usize = ((PAGE_SIZE_4K - TOS_SIZE) & !0xf) + TOS_CYCLEFREQ;
+
+fn restamp_tos_cyclefreq(page: &mut [u8], freq: u64) -> Result<()> {
+    if page.len() != PAGE_SIZE_4K {
+        return Err("proc_mig: invalid tos page length");
+    }
+    page[TOS_CYCLEFREQ_OFFSET..TOS_CYCLEFREQ_OFFSET + 8].copy_from_slice(&freq.to_le_bytes());
+    Ok(())
+}
+
+fn current_ticks() -> u64 {
+    #[cfg(platform = "virt")]
+    {
+        crate::platform::timer::ticks()
+    }
+    #[cfg(not(platform = "virt"))]
+    {
+        0
+    }
+}
+
+fn target_counter_freq() -> u64 {
+    #[cfg(platform = "virt")]
+    {
+        crate::platform::timer::raw_counter_freq()
+    }
+    #[cfg(not(platform = "virt"))]
+    {
+        0
+    }
+}
+
+fn read_phys_page(pa: u64) -> Result<Vec<u8>> {
+    let alias = crate::fault::map_kernel_alias(PhysAddr::new(pa))?;
+    let mut out = vec![0u8; PAGE_SIZE_4K];
+    // SAFETY: `alias` is the KZERO+PA r/w kernel alias of the resident,
+    // frozen process frame at `pa`; the copy is exactly one 4 KiB page.
+    unsafe {
+        core::ptr::copy_nonoverlapping(alias, out.as_mut_ptr(), PAGE_SIZE_4K);
+    }
+    Ok(out)
+}
+
+struct PendingThread {
+    slot: u32,
+    regs: Vec<u8>,
+    stack: Vec<u8>,
+    tid: u32,
+    flags: u32,
+    notify_handler: u64,
+    note_ureg: u64,
+    note_stack_lo: u64,
+    note_stack_hi: u64,
+    sleep_rem_ms: u64,
+    alarm_rem_ms: u64,
+    errstr: Vec<u8>,
+    pending_notes: Vec<Vec<u8>>,
+    tos_pa: u64,
+    private_stacks: Vec<(u64, u64)>,
+}
+
+fn collect_threads(members: &[&Proc], now_ticks: u64) -> Result<Vec<PendingThread>> {
+    let mut out = Vec::with_capacity(members.len());
+    for (slot, proc) in members.iter().enumerate() {
+        if proc.frame.is_null() {
+            return Err("proc_mig: thread has no frame");
+        }
+        let mut regs = vec![0u8; UREG_SIZE + FPU_BYTES];
+        // SAFETY: `frame` names the live TrapFrame at the top of this
+        // proc's kernel stack; the caller holds PROC_TABLE and the group is
+        // frozen (off-CPU), so the frame is stable for `copy_to_saved`'s
+        // 280-byte copy.  Audited in UNSAFE-AUDIT.md.
+        unsafe {
+            (*proc.frame).copy_to_saved(&mut regs[..UREG_SIZE]);
+        }
+        let mut off = UREG_SIZE;
+        for q in proc.fpsave.q {
+            regs[off..off + 16].copy_from_slice(&q.to_le_bytes());
+            off += 16;
+        }
+        regs[off..off + 8].copy_from_slice(&proc.fpsave.fpcr.to_le_bytes());
+        off += 8;
+        regs[off..off + 8].copy_from_slice(&proc.fpsave.fpsr.to_le_bytes());
+
+        let mut stack = Vec::with_capacity(16);
+        let (lo, hi) = proc
+            .segments
+            .as_ref()
+            .map(|segments| (segments.stack.start() as u64, segments.stack.end() as u64))
+            .unwrap_or((0, 0));
+        stack.extend_from_slice(&lo.to_le_bytes());
+        stack.extend_from_slice(&hi.to_le_bytes());
+
+        let tos_va = crate::exec::USTACKTOP - PAGE_SIZE_4K;
+        let tos_pa = with_leaf(proc, tos_va, |entry, size| {
+            (entry.0 & ENTRY_VALID == ENTRY_VALID && size == PageSize::Page4K)
+                .then(|| entry.phys_addr().addr())
+        })
+        .flatten()
+        .ok_or("proc_mig: thread has no tos page")?;
+
+        let mut private_stacks = Vec::new();
+        if slot > 0 && !proc.stack_shared {
+            let mut raw = Vec::new();
+            for block in 0..proc.mapping_log.block_count() {
+                proc.mapping_log.for_each_in_block_held(block, |rec: MappingRecord| {
+                    if rec.kind == SegKind::Stack && rec.size == PAGE_SIZE_4K {
+                        raw.push((rec.va, rec.phys as u64));
+                    }
+                });
+            }
+            raw.sort_unstable_by_key(|&(va, _)| va);
+            for (va, rec_pa) in raw {
+                let live = with_leaf(proc, va, |entry, size| {
+                    (entry.0 & ENTRY_VALID == ENTRY_VALID && size == PageSize::Page4K)
+                        .then(|| entry.phys_addr().addr())
+                })
+                .flatten();
+                if let Some(pa) = live {
+                    if pa == rec_pa {
+                        private_stacks.push(((va >> 12) as u64, pa));
+                    }
+                }
+            }
+        }
+
+        let flags = (u32::from(proc.stack_shared) * THREAD_FLAG_RFSTACK)
+            | (u32::from(proc.notified) * THREAD_FLAG_NOTIFIED)
+            | (u32::from(proc.notify_handler.is_some()) * THREAD_FLAG_HAS_NOTIFY_HANDLER);
+        let (note_stack_lo, note_stack_hi) =
+            proc.note_stack.map(|s| (s.start, s.end)).unwrap_or((0, 0));
+        let errstr_end = proc
+            .errstr
+            .iter()
+            .rposition(|&b| b != 0)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let pending_notes = proc
+            .note_queue
+            .iter()
+            .map(|n| n.buf[..n.len.min(crate::proc::ERRMAX)].to_vec())
+            .collect();
+        let alarm_rem_ms =
+            if proc.alarm_at == 0 { 0 } else { proc.alarm_at.saturating_sub(now_ticks) };
+        out.push(PendingThread {
+            slot: slot as u32,
+            regs,
+            stack,
+            tid: u32::try_from(proc.pid).map_err(|_| "proc_mig: pid out of range")?,
+            flags,
+            notify_handler: proc.notify_handler.unwrap_or(0),
+            note_ureg: proc.note_ureg,
+            note_stack_lo,
+            note_stack_hi,
+            sleep_rem_ms: proc.sleep_rem_ms,
+            alarm_rem_ms,
+            errstr: proc.errstr[..errstr_end].to_vec(),
+            pending_notes,
+            tos_pa,
+            private_stacks,
+        });
+    }
+    Ok(out)
+}
+
+fn materialize_threads(pending: Vec<PendingThread>) -> Result<(Vec<ProcSnapThread>, Vec<ThreadExtMeta>)> {
+    let mut threads = Vec::with_capacity(pending.len());
+    let mut thread_ext = Vec::with_capacity(pending.len());
+    for p in pending {
+        let tos_page = read_phys_page(p.tos_pa)?;
+        let mut private_stack_pages = Vec::with_capacity(p.private_stacks.len());
+        for (page_no, pa) in p.private_stacks {
+            private_stack_pages.push((page_no, read_phys_page(pa)?));
+        }
+        let meta = ThreadExtMeta {
+            tid: p.tid,
+            flags: p.flags,
+            notify_handler: p.notify_handler,
+            note_ureg: p.note_ureg,
+            note_stack_lo: p.note_stack_lo,
+            note_stack_hi: p.note_stack_hi,
+            sleep_rem_ms: p.sleep_rem_ms,
+            alarm_rem_ms: p.alarm_rem_ms,
+            tos_page,
+            private_stack_pages,
+            errstr: p.errstr,
+            pending_notes: p.pending_notes,
+        };
+        meta.validate()?;
+        threads.push(ProcSnapThread { slot: p.slot, regs: p.regs, stack: p.stack });
+        thread_ext.push(meta);
+    }
+    Ok((threads, thread_ext))
+}
+
+struct RawFd {
+    fd: u32,
+    mode: u8,
+    mode_bits: u32,
+    offset: u64,
+    dev: usize,
+    qid_path: u64,
+    qid_vers: u32,
+    qid_typ: u8,
+    path: Vec<u8>,
+    cexec: bool,
+    untrusted: bool,
+    rclose: bool,
+    pipe_id: Option<u64>,
+    pipe_end: u8,
+    mnt: Option<(Arc<port::devmnt::Mnt>, u32, bool)>,
+}
+
+fn capture_raw_fds(
+    fd_group: &Lock<FdGroup<MAX_FDS>>,
+) -> Result<Vec<RawFd>> {
+    let mut raw = Vec::new();
+    let node = LockNode::new();
+    let guard = fd_group.lock(&node);
+    for (fd, mode) in guard.list_open() {
+        let Some(chan) = guard.get(fd) else { continue };
+        let Ok(fd) = u32::try_from(fd) else { return Err("proc_mig: fd out of range") };
+        let (pipe_id, pipe_end) = if chan.dev == DEV_PIPE {
+            let end = match chan.qid.path & 0x1f {
+                1 => 0,
+                2 => 1,
+                _ => return Err("proc_mig: unsupported local descriptor"),
+            };
+            (Some(chan.qid.path >> 5), end)
+        } else {
+            (None, 0)
+        };
+        let mnt = if chan.dev == DEV_MNT {
+            let mnt = chan.mnt_session().ok_or("proc_mig: unsupported local descriptor")?;
+            let fid = chan.mnt_fid_value().unwrap_or(0);
+            let sealed = port::devmnt::sealed_transport(chan).is_some();
+            Some((mnt, fid, sealed))
+        } else {
+            None
+        };
+        raw.push(RawFd {
+            fd,
+            mode: (mode & 0xff) as u8,
+            mode_bits: mode,
+            offset: chan.shared_offset(),
+            dev: chan.dev,
+            qid_path: chan.qid.path,
+            qid_vers: chan.qid.vers,
+            qid_typ: chan.qid.typ,
+            path: chan.path.clone(),
+            cexec: chan.cexec,
+            untrusted: chan.untrusted_wire,
+            rclose: (mode & ORCLOSE) != 0,
+            pipe_id,
+            pipe_end,
+            mnt,
+        });
+    }
+    raw.sort_unstable_by_key(|r| r.fd);
+    Ok(raw)
+}
+
+fn shared_off_key(r: &RawFd) -> (usize, u32, u64, u32, u8, Vec<u8>, u8, u64) {
+    (r.dev, 0, r.qid_path, r.qid_vers, r.qid_typ, r.path.clone(), r.mode, r.offset)
+}
+
+fn mount_slot_for_path(ns_mounts: &[NsMountEntry], path: &[u8]) -> u32 {
+    let mut best: Option<(usize, u32)> = None;
+    for m in ns_mounts {
+        let kind = ((m.flags & NS_FLAG_KIND_MASK) >> NS_FLAG_KIND_SHIFT) as u8;
+        if MountRecordKind::from_u8(kind) != Some(MountRecordKind::Remote9p) {
+            continue;
+        }
+        let point = m.mount_point.as_slice();
+        let prefix = point == b"/" || path.starts_with(point);
+        if prefix && best.is_none_or(|(len, _)| point.len() > len) {
+            best = Some((point.len(), m.mount_slot));
+        }
+    }
+    best.map(|(_, slot)| slot).unwrap_or(0)
+}
+
+fn proc_path_pid(path: &[u8]) -> Option<u64> {
+    let rest = path
+        .strip_prefix(b"/proc/")
+        .or_else(|| path.strip_prefix(b"#p/"))?;
+    let end = rest.iter().position(|&b| b == b'/').unwrap_or(rest.len());
+    let digits = &rest[..end];
+    if digits.is_empty() || !digits.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut pid = 0u64;
+    for &b in digits {
+        pid = pid.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(pid)
+}
+
+fn is_internal_proc_path(path: &[u8], member_pids: &[u64]) -> bool {
+    proc_path_pid(path).is_some_and(|pid| member_pids.contains(&pid))
+}
+
+fn install_private_page(proc: &mut Proc, va: usize, bytes: &[u8], kind: SegKind) -> Result<()> {
+    if bytes.len() != PAGE_SIZE_4K {
+        return Err("proc_mig: private page has wrong length");
+    }
+    let pa = crate::pagealloc::allocate_physpage()
+        .map_err(|_| "proc_mig: frame allocation failed")?;
+    let alias = match crate::fault::map_kernel_alias(pa) {
+        Ok(alias) => alias,
+        Err(reason) => {
+            let _ = crate::pagealloc::deallocate_physpage(pa);
+            return Err(reason);
+        }
+    };
+    // SAFETY: `alias` is the KZERO+PA r/w kernel alias of the freshly
+    // allocated, exclusively owned frame; the copy is exactly one page.
+    unsafe {
+        core::slice::from_raw_parts_mut(alias, PAGE_SIZE_4K).copy_from_slice(bytes);
+    }
+    let pa_addr = pa.addr() as usize;
+    if let Err(reason) = map_proc_user(proc.root_table, va, Entry::rw_user_data().with_phys_addr(pa)) {
+        let _ = crate::pagealloc::deallocate_physpage(pa);
+        return Err(reason);
+    }
+    let old = proc.mapping_log.remove(va);
+    let record = MappingRecord::at(va, pa_addr, kind);
+    if proc.mapping_log.insert(record).is_err() {
+        crate::proc::unmap_user(proc.root_table, va);
+        let _ = crate::pagealloc::deallocate_physpage(pa);
+        if let Some(old_rec) = old {
+            let _ = map_proc_user(
+                proc.root_table,
+                va,
+                leaf_for_kind(old_rec.kind).with_phys_addr(PhysAddr::new(old_rec.phys as u64)),
+            );
+            let _ = proc.mapping_log.insert(old_rec);
+        }
+        return Err("proc_mig: mapping record failed");
+    }
+    if let Some(old_rec) = old
+        && old_rec.phys != pa_addr
+    {
+        zeroize_and_release_frame(old_rec.phys as u64);
+    }
+    Ok(())
+}
+
+fn restore_fp_state(proc: &mut Proc, regs: &[u8]) -> Result<()> {
+    if regs.len() != UREG_SIZE + FPU_BYTES {
+        return Err("proc_mig: invalid thread register blob length");
+    }
+    let mut q = [0u128; 32];
+    for (i, slot) in q.iter_mut().enumerate() {
+        let off = UREG_SIZE + i * 16;
+        let bytes: [u8; 16] = regs[off..off + 16]
+            .try_into()
+            .map_err(|_| "proc_mig: invalid thread register blob length")?;
+        *slot = u128::from_le_bytes(bytes);
+    }
+    let fpcr_off = UREG_SIZE + 512;
+    let fpsr_off = UREG_SIZE + 520;
+    let fpcr_bytes: [u8; 8] = regs[fpcr_off..fpcr_off + 8]
+        .try_into()
+        .map_err(|_| "proc_mig: short fp state")?;
+    let fpsr_bytes: [u8; 8] = regs[fpsr_off..fpsr_off + 8]
+        .try_into()
+        .map_err(|_| "proc_mig: short fp state")?;
+    proc.fpsave = FpState {
+        q,
+        fpcr: u64::from_le_bytes(fpcr_bytes),
+        fpsr: u64::from_le_bytes(fpsr_bytes),
+    };
+    Ok(())
+}
+
+fn plant_thread_frame(proc: &mut Proc, regs: &[u8]) -> Result<()> {
+    if regs.len() < UREG_SIZE {
+        return Err("proc_mig: short thread register blob");
+    }
+    let mut frame = crate::trap::TrapFrame::zeroed();
+    frame.restore_from_saved(&regs[..UREG_SIZE]);
+    let ustacktop = crate::exec::USTACKTOP as u64;
+    if frame.pc() >= ustacktop || frame.sp >= ustacktop {
+        return Err("proc_mig: snapshot frame outside user address space");
+    }
+    let frame_size = core::mem::size_of::<crate::trap::TrapFrame>();
+    if proc.kstack_top < frame_size {
+        return Err("proc_mig: invalid kernel stack top");
+    }
+    let ptr = (proc.kstack_top - frame_size) as *mut crate::trap::TrapFrame;
+    // SAFETY: `ptr` names the top TrapFrame slot of this frozen container's
+    // mapped kernel stack (`kstack_top - sizeof(TrapFrame)`); the container
+    // is off-CPU and owned by this restore, so the whole-struct write is
+    // exclusive and inside the mapped top page.
+    unsafe {
+        core::ptr::write(ptr, frame);
+    }
+    proc.frame = ptr;
+    proc.blocked_in_kernel = false;
+    Ok(())
+}
+
+fn restore_thread_metadata(proc: &mut Proc, meta: &ThreadExtMeta, now: u64) -> Result<()> {
+    if meta.pending_notes.len() > crate::proc::NOTE_QUEUE_CAP {
+        return Err("proc_mig: too many pending notes");
+    }
+    proc.stack_shared = meta.flags & THREAD_FLAG_RFSTACK != 0;
+    proc.notify_handler = if meta.flags & THREAD_FLAG_HAS_NOTIFY_HANDLER != 0 {
+        Some(meta.notify_handler)
+    } else {
+        None
+    };
+    proc.note_ureg = meta.note_ureg;
+    proc.notified = meta.flags & THREAD_FLAG_NOTIFIED != 0;
+    proc.note_stack = if meta.note_stack_hi > meta.note_stack_lo {
+        Some(crate::proc::notes::StackRange::new(meta.note_stack_lo, meta.note_stack_hi))
+    } else {
+        None
+    };
+    proc.note_queue.clear();
+    for note in &meta.pending_notes {
+        if note.len() >= crate::proc::ERRMAX {
+            return Err("proc_mig: pending note too big");
+        }
+        let mut n = crate::proc::Note { buf: [0; crate::proc::ERRMAX], len: note.len() };
+        n.buf[..note.len()].copy_from_slice(note);
+        proc.note_queue.push_back(n);
+    }
+    proc.errstr = [0; crate::proc::ERRMAX];
+    let n = meta.errstr.len().min(crate::proc::ERRMAX);
+    proc.errstr[..n].copy_from_slice(&meta.errstr[..n]);
+    proc.alarm_at =
+        if meta.alarm_rem_ms == 0 { 0 } else { now.saturating_add(meta.alarm_rem_ms) };
+    proc.sleep_rem_ms = meta.sleep_rem_ms;
+    Ok(())
+}
+
+fn restore_thread_memory(
+    proc: &mut Proc,
+    thread: &ProcSnapThread,
+    meta: &ThreadExtMeta,
+    slot_index: usize,
+) -> Result<()> {
+    if thread.regs.len() != UREG_SIZE + FPU_BYTES {
+        return Err("proc_mig: invalid thread register blob length");
+    }
+    if meta.tos_page.len() != TOS_PAGE_BYTES {
+        return Err("proc_mig: missing tos page");
+    }
+    let mut tos = meta.tos_page.clone();
+    restamp_tos_cyclefreq(&mut tos, target_counter_freq())?;
+    let tos_va = crate::exec::USTACKTOP - PAGE_SIZE_4K;
+    install_private_page(proc, tos_va, &tos, SegKind::Tos)?;
+    if slot_index > 0 && (meta.flags & THREAD_FLAG_RFSTACK) == 0 {
+        for (page_no, bytes) in &meta.private_stack_pages {
+            let va = usize::try_from(*page_no)
+                .ok()
+                .and_then(|p| p.checked_mul(PAGE_SIZE_4K))
+                .ok_or("proc_mig: invalid private stack page")?;
+            if va >= crate::exec::USTACKTOP {
+                return Err("proc_mig: private stack page outside user space");
+            }
+            install_private_page(proc, va, bytes, SegKind::Stack)?;
+        }
+    }
+    restore_fp_state(proc, &thread.regs)?;
+    plant_thread_frame(proc, &thread.regs)?;
+    Ok(())
+}
+
+fn walk_ns(
+    pg: &Arc<Lock<Pgrp>>,
+    slash: &Chan,
+    dot: &Chan,
+    path: &[u8],
+    mode: NamecMode,
+) -> Result<Chan> {
+    if path.is_empty() {
+        return Ok(dot.dup());
+    }
+    port::namec::namec(path, slash, dot, pg, mode)
+        .map_err(|_| "proc_mig: namespace walk failed")
+}
+
+fn bind_ns(
+    pg: &Arc<Lock<Pgrp>>,
+    slash: &Chan,
+    dot: &Chan,
+    src: Chan,
+    mount_point: &[u8],
+    flags: u16,
+    no_legacy: bool,
+) -> Result<()> {
+    let tgt = match walk_ns(pg, slash, dot, mount_point, NamecMode::MountTarget) {
+        Ok(c) => c,
+        Err(err) => {
+            port::namec::close_chan(&src);
+            return Err(err);
+        }
+    };
+    if no_legacy && (src.untrusted_wire || tgt.untrusted_wire) {
+        port::namec::close_chan(&src);
+        port::namec::close_chan(&tgt);
+        return Err("bind: permission denied: RFNOLEGACY");
+    }
+    let result = {
+        let node = LockNode::new();
+        let mut guard = pg.lock(&node);
+        guard.bind_reclaim(src, &tgt, (flags & (NS_FLAG_KNOWN_MASK & !NS_FLAG_KIND_MASK)) as u32)
+    };
+    port::namec::close_chan(&tgt);
+    match result {
+        Ok((_, evicted)) => {
+            for ch in &evicted {
+                port::namec::close_chan(ch);
+            }
+            Ok(())
+        }
+        Err((msg, failed)) => {
+            port::namec::close_chan(&failed);
+            Err(msg)
+        }
+    }
+}
+
+fn replay_ns_mount(
+    pg: &Arc<Lock<Pgrp>>,
+    slash: &Chan,
+    dot: &Chan,
+    entry: &NsMountEntry,
+    no_legacy: bool,
+) -> Result<()> {
+    let kind_bits = ((entry.flags & NS_FLAG_KIND_MASK) >> NS_FLAG_KIND_SHIFT) as u8;
+    let kind = MountRecordKind::from_u8(kind_bits).ok_or("proc_mig: invalid mount kind")?;
+    match kind {
+        MountRecordKind::DevAttach | MountRecordKind::LocalBind => {
+            let src = walk_ns(pg, slash, dot, &entry.spec, NamecMode::BindSource)?;
+            bind_ns(pg, slash, dot, src, &entry.mount_point, entry.flags, no_legacy)
+        }
+        MountRecordKind::Remote9p => Err("proc_mig: remote 9p mount session unavailable"),
+    }
+}
+
+fn path_component_key(path: &[u8]) -> Option<&[u8]> {
+    let trimmed = path.strip_suffix(b"/").unwrap_or(path);
+    if trimmed.is_empty() || trimmed == b"#e" || trimmed == b"/env" || trimmed == b"." {
+        return None;
+    }
+    let comp = trimmed.rsplit(|&b| b == b'/').next().unwrap_or(trimmed);
+    if comp.is_empty() || comp == b"." || comp == b"#e" {
+        None
+    } else {
+        Some(comp)
+    }
+}
+
+fn build_local_chan(
+    rec: &SnapFdRecord,
+    aux: &SnapFdAux,
+    pg: &Arc<Lock<Pgrp>>,
+    slash: &Chan,
+    dot: &Chan,
+    env_arc: &Arc<Lock<EnvGroup>>,
+    no_legacy: bool,
+) -> Result<Chan> {
+    let SnapFdPayload::LocalSynthetic { dev_letter, sub_kind } = rec.payload else {
+        return Err("proc_mig: not a local descriptor");
+    };
+    let mut flags_mode = rec.open_mode as u32;
+    if aux.chan_flags & FD_FLAG_CEXEC != 0 {
+        flags_mode |= OCEXEC;
+    }
+    if aux.chan_flags & FD_FLAG_RCLOSE != 0 {
+        flags_mode |= ORCLOSE;
+    }
+    let is_env = dev_letter == b'e' || sub_kind == DEV_ENV as u8;
+    let mut chan = if is_env {
+        let qid = if let Some(key) = path_component_key(&aux.path) {
+            let node = LockNode::new();
+            let guard = env_arc.lock(&node);
+            let e = guard.get(key).ok_or("proc_mig: env fd key missing")?;
+            port::dat::Qid { path: e.qid_path, vers: e.vers, typ: port::dat::QTFILE }
+        } else {
+            port::dat::Qid { path: 0, vers: 0, typ: port::dat::QTDIR }
+        };
+        let mut c = Chan::new(DEV_ENV, qid, rec.open_mode as u32);
+        c.path = aux.path.clone();
+        c.mark_open();
+        port::namec::mark_fd_state(&mut c, flags_mode);
+        c
+    } else if !aux.path.is_empty() {
+        let walked = walk_ns(pg, slash, dot, &aux.path, NamecMode::Open)?;
+        let opened = match port::namec::open_chan(&walked, flags_mode) {
+            Ok(c) => c,
+            Err(err) => {
+                port::namec::close_chan(&walked);
+                return Err(err);
+            }
+        };
+        port::namec::close_chan(&walked);
+        opened
+    } else {
+        let opened = match dev_letter {
+            b'c' => {
+                let root = port::devcons::attach();
+                let walked = port::devcons::walk(&root, b"cons")?;
+                let c = port::namec::open_chan(&walked, flags_mode)?;
+                port::namec::close_chan(&walked);
+                c
+            }
+            b'e' => {
+                let root = port::devenv::attach(&[])?;
+                port::namec::open_chan(&root, flags_mode)?
+            }
+            b'd' => {
+                let root = port::devdup::attach();
+                port::namec::open_chan(&root, flags_mode)?
+            }
+            b'/' => {
+                let root = port::devroot::root()
+                    .ok_or("proc_mig: devroot not mounted")?
+                    .attach_root()?;
+                port::namec::open_chan(&root, flags_mode)?
+            }
+            _ => return Err("proc_mig: unsupported local descriptor"),
+        };
+        opened
+    };
+    chan.mode = rec.open_mode as u32;
+    if aux.chan_flags & FD_FLAG_UNTRUSTED_WIRE != 0 {
+        chan.untrusted_wire = true;
+    }
+    if no_legacy && chan.untrusted_wire {
+        port::namec::close_chan(&chan);
+        return Err("proc_mig: RFNOLEGACY refused untrusted descriptor");
+    }
+    Ok(chan)
+}
+
+fn install_fd_chan(group: &Lock<FdGroup<MAX_FDS>>, fd: u32, c: Chan) -> Result<()> {
+    let mut opt = Some(c);
+    match port::fdgrp::install_at(group, u64::from(fd), &mut opt) {
+        Some(evicted) => {
+            if let Some(ev) = evicted {
+                port::namec::close_chan(&ev);
+            }
+            Ok(())
+        }
+        None => {
+            if let Some(c) = opt {
+                port::namec::close_chan(&c);
+            }
+            Err("proc_mig: fd install refused")
+        }
+    }
+}
+
+fn set_fd_shared_offset(group: &Lock<FdGroup<MAX_FDS>>, fd: u32, offset: u64) -> Result<()> {
+    if offset == 0 {
+        return Ok(());
+    }
+    let node = LockNode::new();
+    let done = {
+        let mut guard = group.lock(&node);
+        let Some(mut op) = guard.op_ref(u64::from(fd)) else {
+            return Err("proc_mig: fd offset op failed");
+        };
+        op.offset = offset;
+        guard.op_finish(u64::from(fd), op)
+    };
+    done.release_op_open();
+    Ok(())
+}
+
+struct PgrpGuard(Option<Arc<Lock<Pgrp>>>);
+
+impl Drop for PgrpGuard {
+    fn drop(&mut self) {
+        if let Some(mut group) = self.0.take() {
+            let fresh = crate::proc::empty_pgrp();
+            crate::proc::release_pgrp(&mut group, fresh, port::namec::close_chan);
+        }
+    }
+}
+
+struct FdGroupGuard(Option<Arc<Lock<FdGroup<MAX_FDS>>>>);
+
+impl Drop for FdGroupGuard {
+    fn drop(&mut self) {
+        if let Some(mut group) = self.0.take() {
+            let fresh = crate::proc::empty_fdgroup();
+            crate::proc::release_fd_group(&mut group, fresh, port::namec::close_chan);
+        }
+    }
+}
+
+struct PipeBuilder {
+    walked: [Option<Chan>; 2],
+    first_fd: [Option<u32>; 2],
+}
+
+fn new_pipe_builder(state: &SnapPipeState) -> Result<PipeBuilder> {
+    let dir = port::devpipe::attach();
+    let w0 = port::devpipe::walk(&dir, b"data")?;
+    let w1 = port::devpipe::walk(&dir, b"data1")?;
+    drop(dir);
+    let mut b = PipeBuilder { walked: [Some(w0), Some(w1)], first_fd: [None, None] };
+    if state.end0_closed {
+        if let Some(w) = b.walked[0].take() {
+            let c = port::namec::open_chan(&w, port::dat::OREAD)?;
+            drop(w);
+            port::namec::close_chan(&c);
+        }
+    }
+    if state.end1_closed {
+        if let Some(w) = b.walked[1].take() {
+            let c = port::namec::open_chan(&w, port::dat::OREAD)?;
+            drop(w);
+            port::namec::close_chan(&c);
+        }
+    }
+    Ok(b)
+}
+
+fn preload_pipe_queue(
+    group: &Lock<FdGroup<MAX_FDS>>,
+    builder: &mut PipeBuilder,
+    writer_side: usize,
+    bytes: &[u8],
+) -> Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let mut chan = if let Some(fd) = builder.first_fd[writer_side] {
+        let node = LockNode::new();
+        let guard = group.lock(&node);
+        let c = guard.ref_clone(u64::from(fd)).ok_or("proc_mig: pipe fd missing")?;
+        c
+    } else if let Some(walked) = builder.walked[writer_side].take() {
+        let c = port::namec::open_chan(&walked, port::dat::ORDWR)?;
+        drop(walked);
+        c
+    } else {
+        return Err("proc_mig: pipe queue without writer end");
+    };
+    let wrote = port::devpipe::write(&mut chan, bytes, 0)?;
+    port::namec::close_chan(&chan);
+    if wrote as usize != bytes.len() {
+        return Err("proc_mig: short pipe queue preload");
+    }
+    Ok(())
+}
+
+fn find_proc_ptr(pid: u64) -> Result<(u16, *mut Proc)> {
+    let node = LockNode::new();
+    let mut table = PROC_TABLE.lock(&node);
+    let Some(p) = table
+        .procs
+        .iter_mut()
+        .flatten()
+        .find(|p| p.pid == pid && p.state != ProcState::Moribund)
+    else {
+        return Err("proc_mig: no such process");
+    };
+    Ok((p.table_slot, p as *mut Proc))
+}
+
+fn reap_created_sibling(slot: u16, pid: u64) {
+    let ptr = {
+        let node = LockNode::new();
+        let mut table = PROC_TABLE.lock(&node);
+        match table.procs[usize::from(slot)].as_mut() {
+            Some(p) if p.pid == pid => {
+                if p.state == ProcState::Moribund {
+                    None
+                } else {
+                    p.state = ProcState::Moribund;
+                    Some(p as *mut Proc)
+                }
+            }
+            _ => None,
+        }
+    };
+    if let Some(ptr) = ptr {
+        // SAFETY: the pointer names the frozen sibling container marked
+        // Moribund under PROC_TABLE; its slot is not reused until
+        // free_dead_slot, and unwind_frozen_member runs outside the lock.
+        let p = unsafe { &mut *ptr };
+        unwind_frozen_member(p);
+        crate::proc::free_dead_slot(slot, pid);
+    }
+}
+
+fn restore_one_thread(
+    proc: &mut Proc,
+    thread: &ProcSnapThread,
+    meta: &ThreadExtMeta,
+    index: usize,
+    now: u64,
+) -> Result<()> {
+    restore_thread_metadata(proc, meta, now)?;
+    restore_thread_memory(proc, thread, meta, index)
+}
+
+// ---------------------------------------------------------------------------
 // The hook implementation
 // ---------------------------------------------------------------------------
 
@@ -681,7 +1507,22 @@ impl ProcMigHooks for Hooks {
     }
 
     fn capture_proc_snap(&self, pid: u64) -> Result<ProcSnapData> {
-        let (threads, sec_flags, frozen, fd_group, pgrp) = {
+        let now_ticks = current_ticks();
+        let (
+            pending_threads,
+            sec_flags,
+            name,
+            user,
+            argv,
+            root,
+            cwd,
+            segments_layout,
+            fd_group,
+            pgrp,
+            env_group,
+            shared_fgrp,
+            member_pids,
+        ) = {
             let node = LockNode::new();
             let table = PROC_TABLE.lock(&node);
             let (sec_flags, family) = match table.procs.iter().flatten().find(|p| p.pid == pid) {
@@ -712,65 +1553,248 @@ impl ProcMigHooks for Hooks {
                 })
                 .collect();
             members.sort_unstable_by_key(|p| p.pid);
+            let Some(pos) = members.iter().position(|p| p.pid == pid) else {
+                return Err("proc_mig: no such process");
+            };
+            let leader = members.remove(pos);
+            members.insert(0, leader);
             let identity = port::principal::for_snapshot(pid)?;
             for p in &members {
                 if p.frozen.load(Ordering::Acquire) == FROZEN_NONE {
                     return Err(SNAP_NOT_FROZEN);
                 }
+                if p.on_cpu.load(Ordering::Acquire) {
+                    return Err("proc_mig: process is running on a cpu");
+                }
+                if p.blocked_in_kernel {
+                    return Err("proc_mig: thread blocked in kernel");
+                }
+                if p.privatemem || p.is_kproc {
+                    return Err(NON_MIGRATABLE);
+                }
                 port::principal::check_member(identity, p.pid, &p.user)?;
             }
-            let threads = capture_threads(&members);
-            let Some(proc) = table.procs.iter().flatten().find(|p| p.pid == pid) else {
+            let Some(leader) = members.first().copied() else {
                 return Err("proc_mig: no such process");
             };
+            let segments = leader.segments.as_ref().ok_or("proc_mig: process has no segments")?;
+            let segments_layout = MigSegmentsLayout {
+                segments: build_segment_descs(Some(segments)),
+                heap: (segments.heap.start() as u64, segments.heap.end() as u64),
+                stack: (segments.stack.start() as u64, segments.stack.end() as u64),
+                tos: (segments.tos.start() as u64, segments.tos.end() as u64),
+                entry: segments.image.entry() as u64,
+            };
+            segments_layout.validate()?;
+            let fd_group = leader.fd_group.clone();
+            let shared_fgrp = members
+                .iter()
+                .skip(1)
+                .any(|p| Arc::ptr_eq(&p.fd_group, &fd_group));
+            let pending_threads = collect_threads(&members, now_ticks)?;
+            let member_pids: Vec<u64> = members.iter().map(|p| p.pid).collect();
             (
-                threads,
+                pending_threads,
                 sec_flags,
-                proc.frozen.load(Ordering::Acquire) != FROZEN_NONE,
-                proc.fd_group.clone(),
-                proc.pgrp.clone(),
+                leader.name.clone(),
+                leader.user.clone(),
+                leader.argv.clone(),
+                leader.slash.as_ref().map(|c| c.path.clone()).unwrap_or_default(),
+                leader.dot.as_ref().map(|c| c.path.clone()).unwrap_or_default(),
+                segments_layout,
+                fd_group,
+                leader.pgrp.clone(),
+                leader.env_group.clone(),
+                shared_fgrp,
+                member_pids,
             )
         };
 
-        let mut fds = Vec::new();
-        {
-            let node = LockNode::new();
-            let guard = fd_group.lock(&node);
-            for (fd, mode) in guard.list_open() {
-                let Some(chan) = guard.get(fd) else { continue };
-                let Ok(fd) = u32::try_from(fd) else { continue };
-                fds.push(SnapFdRecord {
-                    fd,
-                    open_mode: (mode & 0xff) as u8,
-                    mount_slot: 0,
-                    offset: chan.shared_offset(),
-                    payload: SnapFdPayload::LocalSynthetic {
-                        dev_letter: dev_letter(chan.dev),
-                        sub_kind: chan.dev as u8,
-                    },
-                });
-            }
-        }
+        let (threads, thread_ext) = materialize_threads(pending_threads)?;
 
-        let mut ns_mounts = Vec::new();
-        {
+        let (mounts, noattach) = {
             let node = LockNode::new();
             let guard = pgrp.lock(&node);
-            for (slot, (spec, mount_point)) in guard.mount_snapshot().into_iter().enumerate() {
-                let Ok(mount_slot) = u32::try_from(slot) else { break };
-                ns_mounts.push(NsMountEntry { mount_slot, flags: 0, spec, mount_point });
-            }
+            (guard.detailed_mount_snapshot(), guard.noattach())
+        };
+        let mut ns_mounts = Vec::with_capacity(mounts.len());
+        for (idx, rec) in mounts.into_iter().enumerate() {
+            let mount_slot =
+                u32::try_from(idx).map_err(|_| "proc_mig: too many mount-namespace entries")?;
+            let kind_bits =
+                ((rec.kind.as_u8() as u16) << NS_FLAG_KIND_SHIFT) & NS_FLAG_KIND_MASK;
+            let flags = (rec.flags & (NS_FLAG_KNOWN_MASK & !NS_FLAG_KIND_MASK)) | kind_bits;
+            ns_mounts.push(NsMountEntry {
+                mount_slot,
+                flags,
+                spec: rec.spec,
+                mount_point: rec.mount_point,
+            });
         }
 
+        let env: Vec<(Vec<u8>, Vec<u8>)> = {
+            let node = LockNode::new();
+            let guard = env_group.lock(&node);
+            guard.entries().iter().map(|e| (e.name.clone(), e.value.clone())).collect()
+        };
+
+        let raw_fds = capture_raw_fds(&fd_group)?;
+        let mut key_counts: BTreeMap<(usize, u32, u64, u32, u8, Vec<u8>, u8, u64), u32> =
+            BTreeMap::new();
+        for raw in &raw_fds {
+            *key_counts.entry(shared_off_key(raw)).or_insert(0) += 1;
+        }
+        let mut group_ids: BTreeMap<(usize, u32, u64, u32, u8, Vec<u8>, u8, u64), u32> =
+            BTreeMap::new();
+        let mut next_group = 1u32;
+        let mut fds = Vec::with_capacity(raw_fds.len());
+        let mut fd_aux = Vec::with_capacity(raw_fds.len());
+        let mut pipes: Vec<SnapPipeState> = Vec::new();
+        let mut pipe_ids: BTreeMap<u64, u32> = BTreeMap::new();
+        for raw in &raw_fds {
+            let key = shared_off_key(raw);
+            let shared_off_group = if key_counts.get(&key).copied().unwrap_or(0) > 1 {
+                *group_ids.entry(key).or_insert_with(|| {
+                    let id = next_group;
+                    next_group += 1;
+                    id
+                })
+            } else {
+                0
+            };
+            let mut chan_flags = 0u16;
+            if raw.cexec {
+                chan_flags |= FD_FLAG_CEXEC;
+            }
+            if raw.rclose {
+                chan_flags |= FD_FLAG_RCLOSE;
+            }
+            if raw.untrusted {
+                chan_flags |= FD_FLAG_UNTRUSTED_WIRE;
+            }
+            if shared_fgrp {
+                chan_flags |= FD_FLAG_SHARED_FGRP;
+            }
+            let mut aux = SnapFdAux {
+                fd: raw.fd,
+                chan_flags,
+                shared_off_group,
+                pipe_group_id: 0,
+                pipe_end: 0,
+                path: raw.path.clone(),
+            };
+            let (payload, mount_slot) = match raw.dev {
+                DEV_MNT => {
+                    let (mnt, fid, sealed) =
+                        raw.mnt.as_ref().ok_or("proc_mig: unsupported local descriptor")?;
+                    let mount_slot = mount_slot_for_path(&ns_mounts, &raw.path);
+                    if *sealed {
+                        let bytes = mnt
+                            .sealed_handle_for_test(*fid)
+                            .ok_or("proc_mig: sealed mount handle missing")?;
+                        let handle = StatefulHandle::from_wire(&bytes)
+                            .map_err(|_| "proc_mig: invalid sealed handle")?;
+                        (
+                            SnapFdPayload::Stateful {
+                                handle,
+                                lease_generation: 0,
+                                volatility: VolatilityClass::Volatile,
+                                chan_untrusted_wire: raw.untrusted,
+                            },
+                            mount_slot,
+                        )
+                    } else {
+                        let cap = StatelessCap {
+                            qid_path: raw.qid_path,
+                            qid_vers: raw.qid_vers,
+                            qid_type: raw.qid_typ,
+                            mode: raw.mode,
+                            epoch: 0,
+                            authority_id: 0,
+                            mac_tag: [0u8; 16],
+                        };
+                        (SnapFdPayload::Stateless { cap }, mount_slot)
+                    }
+                }
+                DEV_CONS | DEV_ROOT | DEV_ENV | DEV_DUP => (
+                    SnapFdPayload::LocalSynthetic {
+                        dev_letter: dev_letter(raw.dev),
+                        sub_kind: raw.dev as u8,
+                    },
+                    0,
+                ),
+                DEV_PIPE => {
+                    let pipe_id = raw.pipe_id.ok_or("proc_mig: unsupported local descriptor")?;
+                    let pipe_group_id = *pipe_ids.entry(pipe_id).or_insert_with(|| {
+                        let id = (pipes.len() as u32) + 1;
+                        pipes.push(SnapPipeState {
+                            pipe_group_id: id,
+                            end0_closed: false,
+                            end1_closed: false,
+                            q0: Vec::new(),
+                            q1: Vec::new(),
+                        });
+                        id
+                    });
+                    aux.pipe_group_id = pipe_group_id;
+                    aux.pipe_end = raw.pipe_end;
+                    (
+                        SnapFdPayload::LocalSynthetic {
+                            dev_letter: dev_letter(raw.dev),
+                            sub_kind: raw.dev as u8,
+                        },
+                        0,
+                    )
+                }
+                DEV_PROC => {
+                    if !is_internal_proc_path(&raw.path, &member_pids) {
+                        return Err("proc_mig: unsupported local descriptor");
+                    }
+                    (
+                        SnapFdPayload::LocalSynthetic {
+                            dev_letter: dev_letter(raw.dev),
+                            sub_kind: raw.dev as u8,
+                        },
+                        0,
+                    )
+                }
+                DEV_IP | DEV_ETHER | DEV_CAP => {
+                    return Err("proc_mig: unsupported local descriptor");
+                }
+                _ => return Err("proc_mig: unsupported local descriptor"),
+            };
+            fds.push(SnapFdRecord {
+                fd: raw.fd,
+                open_mode: raw.mode,
+                mount_slot,
+                offset: raw.offset,
+                payload,
+            });
+            fd_aux.push(aux);
+        }
+
+        let ext = SnapProcExt {
+            name,
+            user,
+            argv,
+            cwd,
+            root,
+            noattach,
+            env,
+            segments: segments_layout,
+            thread_ext,
+            fd_aux,
+            pipes,
+        };
         Ok(ProcSnapData {
             arch: MigArch::Aarch64,
             pid: u32::try_from(pid).map_err(|_| "proc_mig: pid out of range")?,
             sec_flags,
-            frozen,
+            frozen: true,
             threads,
             fds,
             ns_mounts,
-            ext: None,
+            ext: Some(ext),
         })
     }
 
@@ -933,6 +1957,476 @@ impl ProcMigHooks for Hooks {
         proc.segments = Some(segments);
         proc.mig_segments = Some(layout.segments.clone());
         proc.text_source = None;
+        Ok(())
+    }
+
+    fn restore_proc_snap(
+        &self,
+        pid: u64,
+        snap: &ProcSnapData,
+        principal: Option<Principal>,
+        login_bytes: Option<&[u8]>,
+    ) -> Result<()> {
+        if snap.arch != MigArch::Aarch64 {
+            return Err("proc_mig: snapshot architecture mismatch");
+        }
+        if (snap.sec_flags & (PROC_SEC_PRIVATE | PROC_SEC_NOSWAP)) != 0 {
+            return Err(NON_MIGRATABLE);
+        }
+        if snap.pid == 0 || u64::from(snap.pid) != pid {
+            return Err("proc_mig: snapshot pid mismatch");
+        }
+        let (old_no_legacy, old_user, old_family) = {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            let Some(p) = table.procs.iter_mut().flatten().find(|p| p.pid == pid) else {
+                return Err("proc_mig: no such process");
+            };
+            if p.state == ProcState::Moribund {
+                return Err("proc_mig: no such process");
+            }
+            if !p.is_mig_container {
+                return Err("proc_mig: not a migration container");
+            }
+            if p.frozen.load(Ordering::Acquire) == FROZEN_NONE {
+                return Err(SNAP_NOT_FROZEN);
+            }
+            if p.is_kproc {
+                return Err("proc_mig: not a migration container");
+            }
+            (p.no_legacy, p.user.clone(), p.rfmem_family)
+        };
+        let ext = snap.ext.as_ref().ok_or("proc_mig: snapshot has no process extension")?;
+        ext.segments.validate()?;
+        validate_dirty_segment_set(&ext.segments.segments)
+            .map_err(|_| "proc_mig: invalid dirty segment table")?;
+        for meta in &ext.thread_ext {
+            meta.validate()?;
+        }
+        for aux in &ext.fd_aux {
+            aux.validate()?;
+        }
+        for pipe in &ext.pipes {
+            pipe.validate()?;
+        }
+        if snap.threads.is_empty() || snap.threads.len() != ext.thread_ext.len() {
+            return Err("proc_mig: invalid thread count");
+        }
+        for (i, thread) in snap.threads.iter().enumerate() {
+            if thread.slot != i as u32 {
+                return Err("proc_mig: invalid thread slot");
+            }
+            if thread.regs.len() != UREG_SIZE + FPU_BYTES {
+                return Err("proc_mig: invalid thread register blob length");
+            }
+        }
+        let mut aux_by_fd: BTreeMap<u32, &SnapFdAux> = BTreeMap::new();
+        for aux in &ext.fd_aux {
+            if aux_by_fd.insert(aux.fd, aux).is_some() {
+                return Err("proc_mig: duplicate fd aux");
+            }
+        }
+        if aux_by_fd.len() != snap.fds.len() {
+            return Err("proc_mig: fd aux mismatch");
+        }
+        let mut pipe_states: BTreeMap<u32, &SnapPipeState> = BTreeMap::new();
+        for pipe in &ext.pipes {
+            if pipe_states.insert(pipe.pipe_group_id, pipe).is_some() {
+                return Err("proc_mig: duplicate pipe group");
+            }
+        }
+        for rec in &snap.fds {
+            let aux = aux_by_fd.get(&rec.fd).copied().ok_or("proc_mig: missing fd aux")?;
+            if aux.pipe_group_id != 0 && !pipe_states.contains_key(&aux.pipe_group_id) {
+                return Err("proc_mig: unknown pipe group");
+            }
+        }
+        match (principal, login_bytes) {
+            (Some(_), Some(_)) | (None, None) => {}
+            _ => return Err("proc_mig: snapshot principal/login mismatch"),
+        }
+
+        let no_legacy = snap.sec_flags & PROC_SEC_RFNOLEGACY != 0;
+        let mut bound_principal = false;
+        let user = if let Some(want) = principal {
+            let login = login_bytes.ok_or("proc_mig: snapshot principal missing login")?;
+            let got = port::principal::bind_migrated(pid, login)?;
+            if got != want {
+                port::principal::exit(pid);
+                return Err("proc_mig: snapshot principal mismatch");
+            }
+            bound_principal = true;
+            if ext.user.is_empty() || ext.user == b"none" {
+                port::principal::exit(pid);
+                return Err("principal: unrepresentable snapshot identity");
+            }
+            ext.user.clone()
+        } else if ext.user.is_empty() {
+            b"glenda".to_vec()
+        } else {
+            ext.user.clone()
+        };
+        {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            let Some(p) = table.procs.iter_mut().flatten().find(|p| p.pid == pid) else {
+                if bound_principal {
+                    port::principal::exit(pid);
+                }
+                return Err("proc_mig: no such process");
+            };
+            p.no_legacy = no_legacy;
+            p.user = user.clone();
+        }
+
+        let mut created: Vec<(u16, u64)> = Vec::new();
+        let mut installed_segments = false;
+        let now = current_ticks();
+        let result = (|| -> Result<()> {
+            let built_segments = segments_from_layout(&ext.segments)?;
+            {
+                let node = LockNode::new();
+                let mut table = PROC_TABLE.lock(&node);
+                let Some(p) = table.procs.iter_mut().flatten().find(|p| p.pid == pid) else {
+                    return Err("proc_mig: no such process");
+                };
+                if p.segments.is_none() {
+                    p.segments = Some(built_segments);
+                    p.mig_segments = Some(ext.segments.segments.clone());
+                    p.text_source = None;
+                    installed_segments = true;
+                }
+            }
+
+            let mut env_group = EnvGroup::new();
+            for (key, value) in &ext.env {
+                let qid = env_group.create(key)?;
+                if !value.is_empty() {
+                    let wrote = env_group.write(qid, value, 0)?;
+                    if wrote as usize != value.len() {
+                        return Err("proc_mig: short env restore write");
+                    }
+                }
+            }
+            let env_arc = Arc::new(Lock::new("env", env_group));
+
+            let devroot = port::devroot::root().ok_or("proc_mig: devroot not mounted")?;
+            let root = devroot.attach_root()?;
+            let pg_arc = Arc::new(Lock::new("pgrp", Pgrp::new()));
+            let mut pg_guard = PgrpGuard(Some(pg_arc.clone()));
+            let mut mounts: Vec<&NsMountEntry> = snap.ns_mounts.iter().collect();
+            mounts.sort_unstable_by_key(|m| m.mount_slot);
+            for entry in mounts {
+                replay_ns_mount(&pg_arc, &root, &root, entry, no_legacy)?;
+            }
+            if ext.noattach {
+                let node = LockNode::new();
+                pg_arc.lock(&node).set_noattach();
+            }
+            let slash = if ext.root.is_empty() || ext.root == b"/" {
+                root.dup()
+            } else {
+                let c = walk_ns(&pg_arc, &root, &root, &ext.root, NamecMode::ToDir)?;
+                if no_legacy && c.untrusted_wire {
+                    port::namec::close_chan(&c);
+                    return Err("proc_mig: RFNOLEGACY refused untrusted root");
+                }
+                c
+            };
+            let dot = if ext.cwd.is_empty() || ext.cwd == b"/" {
+                slash.dup()
+            } else {
+                let c = walk_ns(&pg_arc, &slash, &slash, &ext.cwd, NamecMode::ToDir)?;
+                if no_legacy && c.untrusted_wire {
+                    port::namec::close_chan(&c);
+                    return Err("proc_mig: RFNOLEGACY refused untrusted cwd");
+                }
+                c
+            };
+
+            let (_, leader_ptr) = find_proc_ptr(pid)?;
+            let (leader_segments, leader_mig_segments, leader_noteid, leader_mappings) = {
+                // SAFETY: `leader_ptr` names the frozen migration container
+                // in PROC_TABLE; no table lock is held here, and the
+                // container is off-CPU and owned by this serialized restore.
+                let leader = unsafe { &*leader_ptr };
+                let segments = leader
+                    .segments
+                    .clone()
+                    .ok_or("proc_mig: container has no segments")?;
+                let mig_segments = leader.mig_segments.clone();
+                let noteid = leader.noteid;
+                let mut maps = Vec::new();
+                for block in 0..leader.mapping_log.block_count() {
+                    leader.mapping_log.for_each_in_block_held(block, |rec: MappingRecord| {
+                        maps.push(rec);
+                    });
+                }
+                maps.sort_unstable_by_key(|r| r.va);
+                (segments, mig_segments, noteid, maps)
+            };
+
+            let fd_group = Arc::new(Lock::new("fdgrp", FdGroup::<MAX_FDS>::new()));
+            let mut fd_guard = FdGroupGuard(Some(fd_group.clone()));
+            let shared_fgrp =
+                ext.fd_aux.iter().any(|a| a.chan_flags & FD_FLAG_SHARED_FGRP != 0);
+            let mut recs: Vec<&SnapFdRecord> = snap.fds.iter().collect();
+            recs.sort_unstable_by_key(|r| r.fd);
+            let mut pipe_builders: BTreeMap<u32, PipeBuilder> = BTreeMap::new();
+            let mut off_groups: BTreeMap<u32, u32> = BTreeMap::new();
+            for rec in recs {
+                let aux = aux_by_fd.get(&rec.fd).copied().ok_or("proc_mig: missing fd aux")?;
+                let is_pipe = matches!(
+                    rec.payload,
+                    SnapFdPayload::LocalSynthetic { dev_letter, .. } if dev_letter == b'|'
+                ) || aux.pipe_group_id != 0;
+                let mut mode = rec.open_mode as u32;
+                if aux.chan_flags & FD_FLAG_CEXEC != 0 {
+                    mode |= OCEXEC;
+                }
+                if aux.chan_flags & FD_FLAG_RCLOSE != 0 {
+                    mode |= ORCLOSE;
+                }
+                let mut chan = if is_pipe {
+                    let group_id = aux.pipe_group_id;
+                    if group_id == 0 || aux.pipe_end > 1 {
+                        return Err("proc_mig: invalid pipe descriptor");
+                    }
+                    let state =
+                        pipe_states.get(&group_id).copied().ok_or("proc_mig: unknown pipe group")?;
+                    let side = aux.pipe_end as usize;
+                    if !pipe_builders.contains_key(&group_id) {
+                        pipe_builders.insert(group_id, new_pipe_builder(state)?);
+                    }
+                    let builder = pipe_builders.get_mut(&group_id).expect("inserted");
+                    if let Some(fd0) = builder.first_fd[side] {
+                        let node = LockNode::new();
+                        let guard = fd_group.lock(&node);
+                        guard
+                            .ref_clone(u64::from(fd0))
+                            .ok_or("proc_mig: pipe fd missing")?
+                    } else {
+                        let walked =
+                            builder.walked[side].take().ok_or("proc_mig: pipe endpoint unavailable")?;
+                        let opened = match port::namec::open_chan(&walked, mode) {
+                            Ok(c) => c,
+                            Err(err) => {
+                                port::namec::close_chan(&walked);
+                                return Err(err);
+                            }
+                        };
+                        port::namec::close_chan(&walked);
+                        builder.first_fd[side] = Some(rec.fd);
+                        opened
+                    }
+                } else if aux.shared_off_group != 0
+                    && off_groups.contains_key(&aux.shared_off_group)
+                {
+                    let first = off_groups[&aux.shared_off_group];
+                    let node = LockNode::new();
+                    let guard = fd_group.lock(&node);
+                    let mut c = guard
+                        .ref_clone(u64::from(first))
+                        .ok_or("proc_mig: shared offset fd missing")?;
+                    c.cexec = aux.chan_flags & FD_FLAG_CEXEC != 0;
+                    c.mode = rec.open_mode as u32;
+                    c.offset = rec.offset;
+                    c
+                } else {
+                    match rec.payload {
+                        SnapFdPayload::LocalSynthetic { dev_letter, sub_kind } => {
+                            let expected = match sub_kind as usize {
+                                DEV_CONS => b'c',
+                                DEV_ROOT => b'/',
+                                DEV_ENV => b'e',
+                                DEV_DUP => b'd',
+                                DEV_PIPE => b'|',
+                                DEV_PROC => b'p',
+                                _ => 0,
+                            };
+                            if expected == 0 || expected != dev_letter {
+                                return Err("proc_mig: unsupported local descriptor");
+                            }
+                            if sub_kind as usize == DEV_PROC
+                                && !ext.thread_ext.iter().any(|m| {
+                                    proc_path_pid(&aux.path) == Some(u64::from(m.tid))
+                                })
+                            {
+                                return Err("proc_mig: unsupported local descriptor");
+                            }
+                            if no_legacy && aux.chan_flags & FD_FLAG_UNTRUSTED_WIRE != 0 {
+                                return Err("proc_mig: RFNOLEGACY refused untrusted descriptor");
+                            }
+                            build_local_chan(
+                                rec,
+                                aux,
+                                &pg_arc,
+                                &slash,
+                                &dot,
+                                &env_arc,
+                                no_legacy,
+                            )?
+                        }
+                        SnapFdPayload::Stateful { chan_untrusted_wire, .. } => {
+                            if no_legacy
+                                && ((aux.chan_flags & FD_FLAG_UNTRUSTED_WIRE) != 0
+                                    || chan_untrusted_wire)
+                            {
+                                return Err("proc_mig: RFNOLEGACY refused untrusted descriptor");
+                            }
+                            return Err("proc_mig: remote 9p mount session unavailable");
+                        }
+                        SnapFdPayload::Stateless { .. } => {
+                            if no_legacy && aux.chan_flags & FD_FLAG_UNTRUSTED_WIRE != 0 {
+                                return Err("proc_mig: RFNOLEGACY refused untrusted descriptor");
+                            }
+                            return Err("proc_mig: remote 9p mount session unavailable");
+                        }
+                    }
+                };
+                chan.mode = rec.open_mode as u32;
+                chan.offset = rec.offset;
+                chan.cexec = aux.chan_flags & FD_FLAG_CEXEC != 0;
+                if aux.chan_flags & FD_FLAG_UNTRUSTED_WIRE != 0 {
+                    chan.untrusted_wire = true;
+                }
+                if no_legacy && chan.untrusted_wire {
+                    port::namec::close_chan(&chan);
+                    return Err("proc_mig: RFNOLEGACY refused untrusted descriptor");
+                }
+                install_fd_chan(&fd_group, rec.fd, chan)?;
+                if aux.shared_off_group != 0 {
+                    off_groups.entry(aux.shared_off_group).or_insert(rec.fd);
+                }
+                set_fd_shared_offset(&fd_group, rec.fd, rec.offset)?;
+            }
+
+            for (group_id, state) in &pipe_states {
+                let Some(builder) = pipe_builders.get_mut(group_id) else { continue };
+                if !state.q0.is_empty() && !state.end0_closed {
+                    preload_pipe_queue(&fd_group, builder, 1, &state.q0)?;
+                }
+                if !state.q1.is_empty() && !state.end1_closed {
+                    preload_pipe_queue(&fd_group, builder, 0, &state.q1)?;
+                }
+            }
+
+            for t in 1..snap.threads.len() {
+                let meta = &ext.thread_ext[t];
+                let sib_pid = crate::proc::new_mig_container()?;
+                let (sib_slot, sib_ptr) = find_proc_ptr(sib_pid)?;
+                created.push((sib_slot, sib_pid));
+                let fd_arc = if shared_fgrp {
+                    fd_group.clone()
+                } else {
+                    Arc::new(Lock::new("fdgrp", port::fdgrp::copy_of(&fd_group)))
+                };
+                {
+                    // SAFETY: `sib_ptr` names the freshly allocated frozen
+                    // container in PROC_TABLE; it is off-CPU and never
+                    // enqueued, so this CPU owns its fields for restore.
+                    let sib = unsafe { &mut *sib_ptr };
+                    sib.pgrp = pg_arc.clone();
+                    sib.env_group = env_arc.clone();
+                    sib.fd_group = fd_arc;
+                    sib.segments = Some(leader_segments.clone());
+                    sib.mig_segments = leader_mig_segments.clone();
+                    sib.mig_aead_stage = None;
+                    sib.noteid = leader_noteid;
+                    sib.name = ext.name.clone();
+                    sib.argv = ext.argv.clone();
+                    sib.user = user.clone();
+                    sib.no_legacy = no_legacy;
+                    sib.slash = Some(slash.dup());
+                    sib.dot = Some(dot.dup());
+                    sib.state = ProcState::Blocked;
+                    sib.frozen.store(FROZEN_PARKED, Ordering::Release);
+                    sib.is_mig_container = true;
+                    sib.blocked_in_kernel = false;
+                    sib.on_cpu.store(false, Ordering::Release);
+                }
+                port::principal::fork(pid, sib_pid)?;
+                {
+                    // SAFETY: distinct PROC_TABLE slots for leader and
+                    // sibling, both frozen off-CPU containers owned by this
+                    // restore; the table lock is not held.
+                    let leader = unsafe { &mut *leader_ptr };
+                    let sib = unsafe { &mut *sib_ptr };
+                    crate::proc::rfmem_join(leader, sib);
+                }
+                let rfstack = meta.flags & THREAD_FLAG_RFSTACK != 0;
+                for rec in &leader_mappings {
+                    if rec.kind == SegKind::Tos {
+                        continue;
+                    }
+                    if rec.kind == SegKind::Stack && !rfstack {
+                        continue;
+                    }
+                    // SAFETY: `sib_ptr` names the frozen sibling container
+                    // being constructed off-CPU; the leader's frame is
+                    // pinned by the frozen group's mapping record.
+                    let sib = unsafe { &mut *sib_ptr };
+                    crate::proc::rfork_share_mapping(sib, rec)?;
+                }
+                // SAFETY: as above; sibling fields are exclusively owned
+                // while the container is frozen in PROC_TABLE.
+                let sib = unsafe { &mut *sib_ptr };
+                restore_one_thread(sib, &snap.threads[t], meta, t, now)?;
+            }
+
+            // SAFETY: leader_ptr names the frozen container in PROC_TABLE;
+            // it is off-CPU and owned by this restore.
+            let leader = unsafe { &mut *leader_ptr };
+            leader.pgrp = pg_arc.clone();
+            leader.env_group = env_arc.clone();
+            leader.fd_group = fd_group.clone();
+            leader.name = ext.name.clone();
+            leader.argv = ext.argv.clone();
+            leader.user = user.clone();
+            leader.no_legacy = no_legacy;
+            leader.slash = Some(slash);
+            leader.dot = Some(dot);
+            leader.state = ProcState::Blocked;
+            leader.is_mig_container = true;
+            leader.blocked_in_kernel = false;
+            leader.on_cpu.store(false, Ordering::Release);
+            restore_one_thread(leader, &snap.threads[0], &ext.thread_ext[0], 0, now)?;
+            pg_guard.0 = None;
+            fd_guard.0 = None;
+            Ok(())
+        })();
+
+        if let Err(err) = result {
+            for (slot, sib_pid) in created.drain(..).rev() {
+                reap_created_sibling(slot, sib_pid);
+            }
+            if old_family.is_none() {
+                if let Ok((_, leader_ptr)) = find_proc_ptr(pid) {
+                    // SAFETY: leader_ptr names the frozen container; no
+                    // table lock is held and the container is off-CPU.
+                    let leader = unsafe { &mut *leader_ptr };
+                    if crate::proc::rfmem_leave(leader) {
+                        crate::proc::rfmem_wait_arms();
+                    }
+                }
+            }
+            {
+                let node = LockNode::new();
+                let mut table = PROC_TABLE.lock(&node);
+                if let Some(p) = table.procs.iter_mut().flatten().find(|p| p.pid == pid) {
+                    p.no_legacy = old_no_legacy;
+                    p.user = old_user;
+                    if installed_segments {
+                        p.segments = None;
+                        p.mig_segments = None;
+                    }
+                }
+            }
+            if bound_principal {
+                port::principal::exit(pid);
+            }
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -1406,44 +2900,6 @@ pub(crate) fn page_in_staged_aead(
     Ok(())
 }
 
-/// The parked thread images: the saved `Ureg` (the trap frame's 280
-/// bytes), the FP/SIMD state and the stack bounds.
-fn capture_threads(members: &[&Proc]) -> Vec<ProcSnapThread> {
-    let mut out = Vec::with_capacity(members.len());
-    for (slot, proc) in members.iter().enumerate() {
-        let mut regs = vec![0u8; UREG_SIZE + FPU_BYTES];
-        if !proc.frame.is_null() {
-            // SAFETY: `frame` names the live TrapFrame at the top of this
-            // proc's kernel stack; the caller holds PROC_TABLE and the
-            // group is frozen (off-CPU), so the frame is stable for
-            // `copy_to_saved`'s 280-byte copy.  Audited in
-            // UNSAFE-AUDIT.md.
-            unsafe {
-                (*proc.frame).copy_to_saved(&mut regs[..UREG_SIZE]);
-            }
-        }
-        let mut off = UREG_SIZE;
-        for q in proc.fpsave.q {
-            regs[off..off + 16].copy_from_slice(&q.to_le_bytes());
-            off += 16;
-        }
-        regs[off..off + 8].copy_from_slice(&proc.fpsave.fpcr.to_le_bytes());
-        off += 8;
-        regs[off..off + 8].copy_from_slice(&proc.fpsave.fpsr.to_le_bytes());
-
-        let mut stack = Vec::with_capacity(16);
-        let (lo, hi) = proc
-            .segments
-            .as_ref()
-            .map(|segments| (segments.stack.start() as u64, segments.stack.end() as u64))
-            .unwrap_or((0, 0));
-        stack.extend_from_slice(&lo.to_le_bytes());
-        stack.extend_from_slice(&hi.to_le_bytes());
-        out.push(ProcSnapThread { slot: slot as u32, regs, stack });
-    }
-    out
-}
-
 /// The Plan 9 device letter of a dev table index.
 fn dev_letter(dev: usize) -> u8 {
     match dev {
@@ -1552,6 +3008,57 @@ mod tests {
     use super::*;
     use core::cell::Cell;
     use core::sync::atomic::AtomicU64;
+
+    #[test]
+    fn user_return_psr_strips_el1_daif_ss_from_malicious_snapshot_registers() {
+        const EL1_DAIF_IL_SS: u64 = 0x1F | (0xF << 6) | (1 << 20) | (1 << 21);
+        let hostile = 0xFFFF_FFFF_FFFF_FFFFu64;
+        let out = crate::trap::user_return_psr(hostile, 0);
+        assert_eq!(out & EL1_DAIF_IL_SS, 0, "privileged return bits must clear");
+        assert_eq!(out & 0xF000_0000, 0xF000_0000, "user condition flags kept");
+        assert_eq!(out & !0xF000_0000, 0, "only user flags survive");
+    }
+
+    #[test]
+    fn tos_cyclefreq_restamp_overwrites_only_the_cyclefreq_word() {
+        let mut page = vec![0xA5u8; PAGE_SIZE_4K];
+        let offset = (PAGE_SIZE_4K - 88) & !0xf;
+        let word = offset + 40;
+        let freq = 0x1234_5678_9abc_def0u64;
+        restamp_tos_cyclefreq(&mut page, freq).expect("restamp in-bounds");
+        assert_eq!(&page[word..word + 8], &freq.to_le_bytes()[..]);
+        assert!(page[..word].iter().all(|&b| b == 0xA5), "bytes before cyclefreq untouched");
+        assert!(page[word + 8..].iter().all(|&b| b == 0xA5), "bytes after cyclefreq untouched");
+        assert!(restamp_tos_cyclefreq(&mut page[..4095], freq).is_err(), "short page refused");
+    }
+
+    #[test]
+    fn capture_rejects_multi_thread_snapshot_with_blocked_in_kernel_member() {
+        let hooks = Hooks;
+        let (leader_slot, leader_pid) = crate::proc::test_support::mock_in_table("mig-capture-lead");
+        let (sib_slot, sib_pid) = crate::proc::test_support::mock_in_table("mig-capture-sib");
+        {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            let leader = table.procs[usize::from(leader_slot)].as_mut().unwrap();
+            leader.state = ProcState::Blocked;
+            leader.frozen.store(FROZEN_PARKED, Ordering::Release);
+            leader.blocked_in_kernel = false;
+            leader.rfmem_family = Some(0xfeed);
+            leader.on_cpu.store(false, Ordering::Release);
+            let sib = table.procs[usize::from(sib_slot)].as_mut().unwrap();
+            sib.state = ProcState::Blocked;
+            sib.frozen.store(FROZEN_PARKED, Ordering::Release);
+            sib.blocked_in_kernel = true;
+            sib.rfmem_family = Some(0xfeed);
+            sib.on_cpu.store(false, Ordering::Release);
+            let _ = (sib_pid, leader_pid);
+        }
+        let got = hooks.capture_proc_snap(leader_pid);
+        assert_eq!(got.err(), Some("proc_mig: thread blocked in kernel"));
+        drop_mock(sib_slot, sib_pid);
+        drop_mock(leader_slot, leader_pid);
+    }
 
     struct MockLeaves {
         words: Vec<(u64, AtomicU64, usize)>,

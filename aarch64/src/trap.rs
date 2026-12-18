@@ -265,7 +265,7 @@ const EL0T_RETURN_CLEAR: u64 = 0x1F | (0xF << 6) | (1 << 20) | (1 << 21);
 /// process at EL0 with interrupts masked, where the tick can never
 /// preempt it; M would steer the eret to EL1 or AArch32, and IL or SS
 /// would raise an illegal-state or single-step exception on return.
-fn user_return_psr(saved: u64, live: u64) -> u64 {
+pub(crate) fn user_return_psr(saved: u64, live: u64) -> u64 {
     ((saved & USER_PSR) | (live & !USER_PSR)) & !EL0T_RETURN_CLEAR
 }
 
