@@ -17,6 +17,9 @@
 #   R9_MEM              default 1024M.
 #   R9_ACCEL            auto (hvf on darwin-arm64, else tcg), kvm, or tcg.
 #   R9_GICV2=1          the v1.0 reference shape.
+#   R9_FOSSIL_DISK_INDEX  default 1: attach an R9VIDX01 index at #S/sdF1/data.
+#   R9_FOSSIL_INDEX_MIB   default 8: size of the isect.img index device.
+#   R9_FOSSIL_BUDGET_MIB  default 36: #e/fossilbudget in dual-disk mode.
 #
 # usage: nix develop -c nix/gates/fossil-root-r9.sh   (from the r9 repo root)
 
@@ -51,6 +54,19 @@ fi
 
 R9_MEM="${R9_MEM:-1024M}"
 export R9_MEM
+
+R9_FOSSIL_DISK_INDEX="${R9_FOSSIL_DISK_INDEX:-1}"
+case "$R9_FOSSIL_DISK_INDEX" in
+	0|1) ;;
+	*) err "R9_FOSSIL_DISK_INDEX=$R9_FOSSIL_DISK_INDEX: want 0|1" ;;
+esac
+R9_FOSSIL_INDEX_MIB="${R9_FOSSIL_INDEX_MIB:-8}"
+R9_FOSSIL_BUDGET_MIB="${R9_FOSSIL_BUDGET_MIB:-36}"
+if [ "$R9_FOSSIL_DISK_INDEX" = "1" ]; then
+	R9_FOSSIL_BOOTARGS="${R9_FOSSIL_BOOTARGS:-bootargs=fossil!#S/sdF0/data!#S/sdF1/data fossilbudget=${R9_FOSSIL_BUDGET_MIB} debug=proc}"
+else
+	R9_FOSSIL_BOOTARGS="${R9_FOSSIL_BOOTARGS:-bootargs=fossil!#S/sdF0/data debug=proc}"
+fi
 
 if [ "${R9_GICV2:-0}" = "1" ]; then
 	R9_ACCEL=tcg
@@ -89,7 +105,11 @@ echo "== gate output: $R9_GATE_OUT"
 echo "== kernel:      $R9_KERNEL"
 echo "== dtb:         $R9_DTB_SRC"
 echo "== shape:       $R9_MACHINE accel=$R9_ACCEL cpu=$R9_CPU mem=$R9_MEM smp=2"
-echo "== disks:       one 128 MiB Fossil image — virtio-blk-pci-non-transitional at slot 3 (#S/sdF0/data)"
+if [ "$R9_FOSSIL_DISK_INDEX" = "1" ]; then
+	echo "== disks:       128 MiB Fossil image at slot 3 (#S/sdF0/data) + ${R9_FOSSIL_INDEX_MIB} MiB R9VIDX01 index at slot 4 (#S/sdF1/data) — budget ${R9_FOSSIL_BUDGET_MIB} MiB"
+else
+	echo "== disks:       one 128 MiB Fossil image — virtio-blk-pci-non-transitional at slot 3 (#S/sdF0/data)"
+fi
 echo "== initrd:      boot-fossil.paq (boot, fossilsrv, paqfs only)"
 echo "== boots:       2 over one Fossil image, QEMU killed outright after each"
 
@@ -135,10 +155,22 @@ cleanup() {
 trap cleanup EXIT
 
 R9_FOSSIL_IMG="$TMPD/fossil.img"
-echo "== step 3/6: packing bootfs.stage into 128 MiB fossil.img with --verify"
-"$MKFOSSIL" --from "$R9_STAGE" --out "$R9_FOSSIL_IMG" --size-mib 128 --verify \
-	|| err "mkfossil pack/verify failed"
-[ -s "$R9_FOSSIL_IMG" ] || err "$R9_FOSSIL_IMG missing/empty"
+R9_FOSSIL_INDEX_IMG="$TMPD/isect.img"
+if [ "$R9_FOSSIL_DISK_INDEX" = "1" ]; then
+	echo "== step 3/6: packing bootfs.stage into 128 MiB fossil.img + ${R9_FOSSIL_INDEX_MIB} MiB isect.img with --verify"
+	"$MKFOSSIL" --from "$R9_STAGE" --out "$R9_FOSSIL_IMG" --size-mib 128 \
+		--index-out "$R9_FOSSIL_INDEX_IMG" --index-mib "$R9_FOSSIL_INDEX_MIB" --verify \
+		|| err "mkfossil pack/verify failed"
+	[ -s "$R9_FOSSIL_IMG" ] || err "$R9_FOSSIL_IMG missing/empty"
+	[ -s "$R9_FOSSIL_INDEX_IMG" ] || err "$R9_FOSSIL_INDEX_IMG missing/empty"
+	[ "$(head -c 8 "$R9_FOSSIL_INDEX_IMG")" = "R9VIDX01" ] \
+		|| err "$R9_FOSSIL_INDEX_IMG does not start with R9VIDX01"
+else
+	echo "== step 3/6: packing bootfs.stage into 128 MiB fossil.img with --verify"
+	"$MKFOSSIL" --from "$R9_STAGE" --out "$R9_FOSSIL_IMG" --size-mib 128 --verify \
+		|| err "mkfossil pack/verify failed"
+	[ -s "$R9_FOSSIL_IMG" ] || err "$R9_FOSSIL_IMG missing/empty"
+fi
 
 echo "== step 4/6: patching the dtb (initrd cells and bootargs)"
 DTB="$TMPD/virt-patched.dtb"
@@ -159,7 +191,6 @@ fdtput -t x "$DTB" /chosen linux,initrd-end "$HI" "$LO" \
 # Do NOT pass init=/boot/boot: boot(8) already starts from the initrd's
 # /boot/boot, and #e/init=/boot/boot would re-exec it from the mounted
 # Fossil root forever.
-R9_FOSSIL_BOOTARGS="${R9_FOSSIL_BOOTARGS:-bootargs=fossil!#S/sdF0/data debug=proc}"
 echo "   bootargs: /chosen/bootargs = '$R9_FOSSIL_BOOTARGS'"
 fdtput -t s "$DTB" /chosen bootargs "$R9_FOSSIL_BOOTARGS" \
 	|| err "fdtput bootargs patch failed"
@@ -168,6 +199,7 @@ export R9_KERNEL R9_INITRD R9_DTB="$DTB"
 export R9_QEMU="${R9_QEMU:-qemu-system-aarch64}"
 export R9_MACHINE R9_CPU R9_ACCEL
 export R9_FOSSIL_DISK="$R9_FOSSIL_IMG"
+export R9_FOSSIL_DISK_INDEX R9_FOSSIL_INDEX_DISK="$R9_FOSSIL_INDEX_IMG"
 
 for boot in 1 2; do
 	if [ "$boot" = 1 ]; then

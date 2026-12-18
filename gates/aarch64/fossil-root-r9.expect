@@ -2,16 +2,20 @@
 # gates/aarch64/fossil-root-r9.expect — live two-boot Fossil root gate.
 #
 # Two boots of the minimal boot-fossil initrd over ONE Fossil disk image
-# (#S/sdF0/data), QEMU killed outright after each.  The initrd carries
-# only /boot/{boot,fossilsrv,paqfs}; reaching rc's prompt proves
-# /arm64/init and /bin/rc came from Fossil.  Boot 1 writes and snapshots
-# a file; Boot 2 reads it back after the hard kill and writes a second
-# file.
+# (#S/sdF0/data), optionally with an R9VIDX01 index at #S/sdF1/data
+# (R9_FOSSIL_DISK_INDEX=1, the gate's default), QEMU killed outright
+# after each.  The initrd carries only /boot/{boot,fossilsrv,paqfs};
+# reaching rc's prompt proves /arm64/init and /bin/rc came from Fossil.
+# Boot 1 writes a multi-file burst, snapshots, then writes an unflushed
+# tail; Boot 2 checks the index stats (index=disk, tail-only replay),
+# verifies every file bit-exact after the hard kill and writes a second.
 #
 # Env contract (nix/gates/fossil-root-r9.sh exports it):
 #   R9_KERNEL R9_DTB R9_INITRD   REQUIRED — boot's files.
 #   R9_SMOKE_LOG                 REQUIRED — this boot's capture.
 #   R9_FOSSIL_DISK               REQUIRED — the Fossil image (kernel #S/sdF0).
+#   R9_FOSSIL_DISK_INDEX         1 attaches the index at #S/sdF1/data (default 0).
+#   R9_FOSSIL_INDEX_DISK         REQUIRED when R9_FOSSIL_DISK_INDEX=1.
 #   R9_FOSSIL_BOOT               REQUIRED — 1 or 2.
 #   R9_QEMU default qemu-system-aarch64.
 #   R9_MACHINE/R9_CPU/R9_ACCEL/R9_MEM  the machine shape.
@@ -38,10 +42,22 @@ set R9_MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "virt,g
 set R9_CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "cortex-a72"}]
 set R9_ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "tcg"}]
 set disk $env(R9_FOSSIL_DISK)
+set disk_index [expr {[info exists env(R9_FOSSIL_DISK_INDEX)] ? $env(R9_FOSSIL_DISK_INDEX) : "0"}]
+if {$disk_index ni {0 1}} {
+    puts stderr "fossil-root-r9: R9_FOSSIL_DISK_INDEX=$disk_index: want 0 or 1"
+    exit 2
+}
+if {$disk_index == 1} {
+    if {![info exists env(R9_FOSSIL_INDEX_DISK)] || $env(R9_FOSSIL_INDEX_DISK) eq ""} {
+        puts stderr "fossil-root-r9: \$R9_FOSSIL_INDEX_DISK unset with R9_FOSSIL_DISK_INDEX=1"
+        exit 2
+    }
+    set index_disk $env(R9_FOSSIL_INDEX_DISK)
+}
 
 exec rm -f $env(R9_SMOKE_LOG)
 
-spawn $QEMU -M $R9_MACHINE -cpu $R9_CPU -smp 2 -m $r9_mem \
+set qargs [list -M $R9_MACHINE -cpu $R9_CPU -smp 2 -m $r9_mem \
     -accel $R9_ACCEL \
     -kernel $env(R9_KERNEL) \
     -dtb $env(R9_DTB) \
@@ -49,9 +65,14 @@ spawn $QEMU -M $R9_MACHINE -cpu $R9_CPU -smp 2 -m $r9_mem \
     -netdev user,id=n0 \
     -device virtio-net-pci-non-transitional,netdev=n0 \
     -drive file=$disk,format=raw,if=none,id=sd0,cache=writeback \
-    -device virtio-blk-pci-non-transitional,drive=sd0,addr=0x3 \
-    -nographic \
-    -name $run_tag
+    -device virtio-blk-pci-non-transitional,drive=sd0,addr=0x3]
+if {$disk_index == 1} {
+    lappend qargs \
+        -drive file=$index_disk,format=raw,if=none,id=sd1,cache=writeback \
+        -device virtio-blk-pci-non-transitional,drive=sd1,addr=0x4
+}
+lappend qargs -nographic -name $run_tag
+spawn $QEMU {*}$qargs
 set spawn_pid [exp_pid]
 match_max 262144
 log_file $env(R9_SMOKE_LOG)
@@ -98,7 +119,7 @@ proc stage_fossil {name} {
     }
 }
 
-set noise {(?:(?:(?:fault|sched): [^\r\n]*|exec: releasing [0-9]+ attached segment\(s\), keeping [0-9]+)\r*\n)*}
+set noise {(?:(?:(?:fault|sched): [^\r\n]*|exec: releasing [0-9]+ attached segment\(s\), keeping [0-9]+|devcons: [^\r\n]*)\r*\n)*}
 
 proc cmd {line} {
     after 200
@@ -126,19 +147,67 @@ stage_fossil fossil-banner
 stage version {version\.\.\.}
 at_prompt prompt
 
+set burst_hashes [list \
+    "3a063fd17ca19306cbf764c73a7ea149b274d867\t/usr/glenda/burst-01.txt" \
+    "cc116f5f595d5b9139ae5f5948e78cb2e3cd6ee9\t/usr/glenda/burst-02.txt" \
+    "c1bca4df8034539a3df03012e806c7d138cf7bc6\t/usr/glenda/burst-03.txt" \
+    "2171046c2dba1dfd855b74a3e5a61e374d14f736\t/usr/glenda/burst-04.txt" \
+    "bee4c43caab47ffef10e4c4b6d10fc682ffd84cb\t/usr/glenda/burst-05.txt" \
+    "78b3a00491e0bae81cae2d590db6b076aeffeea4\t/usr/glenda/burst-06.txt"]
+set tail_hashes [list \
+    "55a1f63e3932910b184474c4196e90267d03785b\t/usr/glenda/tail-01.txt" \
+    "8a04c0ed35808fcf3d49588f237c82089d93e1b7\t/usr/glenda/tail-02.txt"]
 if {$boot == 1} {
     run write1 {echo fossil-persist-ok > /usr/glenda/stor13.txt} {}
     run read1 {cat /usr/glenda/stor13.txt} {
         {fossil-persist-ok}
     }
+    if {$disk_index == 1} {
+        # /adm/ctl stats must report the disk-backed index (replay=0 on a fresh open).
+        run stats-prep {echo stats > /usr/glenda/stor13-stats.txt} {}
+        run stats-cmd {dd -if /usr/glenda/stor13-stats.txt -of /adm/ctl -trunc 0 -quiet 1} {}
+        run stats-read {grep 'index=disk' /adm/ctl} {
+            {index=disk hits=[0-9]+ misses=[0-9]+ evictions=[0-9]+ overflow=[0-9]+ overflow_capacity=[0-9]+ buckets=[0-9]+ cache_entries=[0-9]+ cache_used=[0-9]+ cache_bytes=[0-9]+ replay=0}
+        }
+        # Multi-file burst across Boot 1.
+        run burst-1 {echo stor13-burst-01 alpha bravo charlie > /usr/glenda/burst-01.txt} {}
+        run burst-2 {echo stor13-burst-02 delta echo foxtrot > /usr/glenda/burst-02.txt} {}
+        run burst-3 {echo stor13-burst-03 golf hotel india > /usr/glenda/burst-03.txt} {}
+        run burst-4 {echo stor13-burst-04 juliet kilo lima > /usr/glenda/burst-04.txt} {}
+        run burst-5 {echo stor13-burst-05 mike november oscar > /usr/glenda/burst-05.txt} {}
+        run burst-6 {echo stor13-burst-06 papa quebec romeo > /usr/glenda/burst-06.txt} {}
+        run burst-hash {hsha1sum /usr/glenda/burst-01.txt /usr/glenda/burst-02.txt /usr/glenda/burst-03.txt /usr/glenda/burst-04.txt /usr/glenda/burst-05.txt /usr/glenda/burst-06.txt} $burst_hashes
+    }
     # dd with -trunc 0 opens the existing synthetic ctl OWRITE at offset
     # 0 (fossilsrv refuses OTRUNC on open); its write runs the snap command.
     run snap-prep {echo snap > /usr/glenda/stor13-ctl.txt} {}
     run snap {dd -if /usr/glenda/stor13-ctl.txt -of /adm/ctl -trunc 0 -quiet 1} {}
+    if {$disk_index == 1} {
+        # Unflushed tail after the snapshot: Boot 2 must replay only this tail.
+        run tail-1 {echo stor13-tail-01 sierra tango uniform > /usr/glenda/tail-01.txt} {}
+        run tail-2 {echo stor13-tail-02 victor whiskey xray > /usr/glenda/tail-02.txt} {}
+    }
     run boot1-ok {echo BOOT1-OK} {
         {BOOT1-OK}
     }
 } else {
+    if {$disk_index == 1} {
+        # Boot 2 opens over the disk index: the snapshot flush advanced the
+        # watermark, so only the unflushed tail is replayed.  The stats
+        # command file was written and snapshotted in Boot 1.
+        run stats-cmd {dd -if /usr/glenda/stor13-stats.txt -of /adm/ctl -trunc 0 -quiet 1} {}
+        run stats-read {grep 'index=disk' /adm/ctl} {
+            {index=disk hits=[0-9]+ misses=[0-9]+ evictions=[0-9]+ overflow=[0-9]+ overflow_capacity=[0-9]+ buckets=[0-9]+ cache_entries=[0-9]+ cache_used=[0-9]+ cache_bytes=[0-9]+ replay=[1-9][0-9]?}
+        }
+        run burst-verify {hsha1sum /usr/glenda/burst-01.txt /usr/glenda/burst-02.txt /usr/glenda/burst-03.txt /usr/glenda/burst-04.txt /usr/glenda/burst-05.txt /usr/glenda/burst-06.txt} $burst_hashes
+        run tail-verify {hsha1sum /usr/glenda/tail-01.txt /usr/glenda/tail-02.txt} $tail_hashes
+        run burst-cat {cat /usr/glenda/burst-01.txt} {
+            {stor13-burst-01 alpha bravo charlie}
+        }
+        run tail-cat {cat /usr/glenda/tail-02.txt} {
+            {stor13-tail-02 victor whiskey xray}
+        }
+    }
     run persist {cat /usr/glenda/stor13.txt} {
         {fossil-persist-ok}
     }

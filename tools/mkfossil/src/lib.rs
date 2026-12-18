@@ -128,6 +128,17 @@ pub fn pack(
     budget_mib: u64,
     run_verify: bool,
 ) -> Result<PackStats> {
+    pack_with_index(from, out, size_mib, budget_mib, None, run_verify)
+}
+
+pub fn pack_with_index(
+    from: &Path,
+    out: &Path,
+    size_mib: u64,
+    budget_mib: u64,
+    index: Option<(&Path, u64)>,
+    run_verify: bool,
+) -> Result<PackStats> {
     if size_mib < MIN_SIZE_MIB {
         return Err(Error::Message(format!(
             "--size-mib must be at least {MIN_SIZE_MIB} MiB (got {size_mib})"
@@ -135,6 +146,11 @@ pub fn pack(
     }
     if budget_mib == 0 {
         return Err(Error::Message("--budget-mib must be at least 1 MiB".into()));
+    }
+    if let Some((_, index_mib)) = index
+        && index_mib == 0
+    {
+        return Err(Error::Message("--index-mib must be at least 1 MiB".into()));
     }
     let root_meta = fs::metadata(from).map_err(|error| {
         Error::Message(format!("cannot read --from {}: {error}", from.display()))
@@ -159,24 +175,45 @@ pub fn pack(
     let budget_bytes = budget_mib
         .checked_mul(1024 * 1024)
         .ok_or_else(|| Error::Message("budget overflows u64".into()))?;
+    let fs_options = FsOptions::new(budget_bytes, CACHE_BYTES);
 
-    let dev = FileBlockDev::create(out, size)?;
-    let mut dev = dev;
-    venti_format::format(&mut dev)?;
-    let (mut store, _) = VentiStore::open_heap(dev, OpenOptions { budget_bytes, sizing: None })?;
+    if let Some((index_out, index_mib)) = index {
+        let index_size = index_mib
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| Error::Message("index image size overflows u64".into()))?;
+        let dev = FileBlockDev::create(out, size)?;
+        let index_dev = FileBlockDev::create(index_out, index_size)?;
+        let fs = Fs::format_with_disk_index(dev, index_dev, fs_options)?;
+        let mut store = fs.into_store();
+        let (root_score, _) = build_dir(&mut store, &entries, b"")?;
+        store.set_user_root(&root_score)?;
+        let mut fs = Fs::from_store(store, fs_options)?;
+        fs.commit(b"initial", 0, CompressLevel::Three)?;
+        let mut store = fs.into_store();
+        store.flush()?;
+        let mut dev = store.into_device();
+        dev.flush().map_err(|error| Error::Message(format!("device flush failed: {error:?}")))?;
+        drop(dev);
+    } else {
+        let dev = FileBlockDev::create(out, size)?;
+        let mut dev = dev;
+        venti_format::format(&mut dev)?;
+        let (mut store, _) =
+            VentiStore::open_heap(dev, OpenOptions { budget_bytes, sizing: None })?;
 
-    let (root_score, _) = build_dir(&mut store, &entries, b"")?;
-    store.set_user_root(&root_score)?;
-    let mut fs = Fs::from_store(store, FsOptions::new(budget_bytes, CACHE_BYTES))?;
-    fs.commit(b"initial", 0, CompressLevel::Three)?;
-    let mut store = fs.into_store();
-    store.flush()?;
-    let mut dev = store.into_device();
-    dev.flush().map_err(|error| Error::Message(format!("device flush failed: {error:?}")))?;
-    drop(dev);
+        let (root_score, _) = build_dir(&mut store, &entries, b"")?;
+        store.set_user_root(&root_score)?;
+        let mut fs = Fs::from_store(store, fs_options)?;
+        fs.commit(b"initial", 0, CompressLevel::Three)?;
+        let mut store = fs.into_store();
+        store.flush()?;
+        let mut dev = store.into_device();
+        dev.flush().map_err(|error| Error::Message(format!("device flush failed: {error:?}")))?;
+        drop(dev);
+    }
 
     if run_verify {
-        verify(from, out, budget_mib)?;
+        verify_with_index(from, out, index.map(|(path, _)| path), budget_mib)?;
     }
     Ok(stats)
 }
@@ -273,6 +310,15 @@ fn write_file(
 }
 
 pub fn verify(from: &Path, image: &Path, budget_mib: u64) -> Result<()> {
+    verify_with_index(from, image, None, budget_mib)
+}
+
+pub fn verify_with_index(
+    from: &Path,
+    image: &Path,
+    index_image: Option<&Path>,
+    budget_mib: u64,
+) -> Result<()> {
     if budget_mib == 0 {
         return Err(Error::Message("--budget-mib must be at least 1 MiB".into()));
     }
@@ -282,9 +328,24 @@ pub fn verify(from: &Path, image: &Path, budget_mib: u64) -> Result<()> {
         .ok_or_else(|| Error::Message("budget overflows u64".into()))?;
     let dev = FileBlockDev::open(image)
         .map_err(|error| Error::Message(format!("cannot open {}: {error}", image.display())))?;
-    let mut fs = Fs::open(dev, FsOptions::new(budget_bytes, CACHE_BYTES)).map_err(|error| {
-        Error::Message(format!("cannot open Fossil image {}: {error}", image.display()))
-    })?;
+    let options = FsOptions::new(budget_bytes, CACHE_BYTES);
+    let mut fs = match index_image {
+        Some(index_image) => {
+            let index_dev = FileBlockDev::open(index_image).map_err(|error| {
+                Error::Message(format!("cannot open {}: {error}", index_image.display()))
+            })?;
+            Fs::open_with_disk_index(dev, index_dev, options).map_err(|error| {
+                Error::Message(format!(
+                    "cannot open Fossil image {} with index {}: {error}",
+                    image.display(),
+                    index_image.display()
+                ))
+            })?
+        }
+        None => Fs::open(dev, options).map_err(|error| {
+            Error::Message(format!("cannot open Fossil image {}: {error}", image.display()))
+        })?,
+    };
     let mut actual = BTreeMap::new();
     collect_fs(&mut fs, b"", &mut actual)?;
 

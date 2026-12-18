@@ -915,5 +915,6 @@ fn fossilsrv_ctl_stats_reports_disk_index_mode() {
     assert!(disk_output.contains("misses="), "{disk_output}");
     assert!(disk_output.contains("evictions="), "{disk_output}");
     assert!(disk_output.contains("overflow="), "{disk_output}");
+    assert!(disk_output.contains("replay=0"), "{disk_output}");
     assert!(!disk_output.contains("index=mem"), "{disk_output}");
 }

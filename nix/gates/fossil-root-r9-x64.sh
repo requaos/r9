@@ -6,7 +6,9 @@
 # QEMU killed outright after each boot, driving
 # gates/x86_64/fossil-root-r9.expect.  R9_UEFI=1 adds the ISO's EFI boot
 # entry; R9_QEMU_ARGV="-bios ${OVMF.fd}" runs the same gate under OVMF
-# UEFI.  R9_MEM=8G runs the high-frames shape.
+# UEFI.  R9_MEM=8G runs the high-frames shape.  R9_FOSSIL_DISK_INDEX=1
+# (the default) also attaches the R9VIDX01 index at #S/sdF1/data and boots
+# with fossil!#S/sdF0/data!#S/sdF1/data and a tight fossilbudget.
 #
 # The run directory (image, patched ISO, capture at the end) is kept when
 # the gate fails and removed when it passes; the two captures stay in the
@@ -54,9 +56,21 @@ fi
 [ -x "$R9_ISO_BUILDER" ] || err "R9_ISO_BUILDER not executable"
 
 R9_MEM="${R9_MEM:-512M}"
-R9_FOSSIL_BOOTARGS="${R9_FOSSIL_BOOTARGS:-bootargs=fossil!#S/sdF0/data debug=proc}"
-R9_ISO_APPEND="${R9_FOSSIL_BOOTARGS}${R9_ISO_APPEND:+ $R9_ISO_APPEND}"
 export R9_MEM
+
+R9_FOSSIL_DISK_INDEX="${R9_FOSSIL_DISK_INDEX:-1}"
+case "$R9_FOSSIL_DISK_INDEX" in
+	0|1) ;;
+	*) err "R9_FOSSIL_DISK_INDEX=$R9_FOSSIL_DISK_INDEX: want 0|1" ;;
+esac
+R9_FOSSIL_INDEX_MIB="${R9_FOSSIL_INDEX_MIB:-8}"
+R9_FOSSIL_BUDGET_MIB="${R9_FOSSIL_BUDGET_MIB:-36}"
+if [ "$R9_FOSSIL_DISK_INDEX" = "1" ]; then
+	R9_FOSSIL_BOOTARGS="${R9_FOSSIL_BOOTARGS:-bootargs=fossil!#S/sdF0/data!#S/sdF1/data fossilbudget=${R9_FOSSIL_BUDGET_MIB} debug=proc}"
+else
+	R9_FOSSIL_BOOTARGS="${R9_FOSSIL_BOOTARGS:-bootargs=fossil!#S/sdF0/data debug=proc}"
+fi
+R9_ISO_APPEND="${R9_FOSSIL_BOOTARGS}${R9_ISO_APPEND:+ $R9_ISO_APPEND}"
 
 R9_ACCEL="${R9_ACCEL:-kvm}"
 case "$R9_ACCEL" in
@@ -77,7 +91,11 @@ echo "== gate output:  $R9_GATE_OUT"
 echo "== kernel:       $R9_KERNEL"
 echo "== iso-builder:  $R9_ISO_BUILDER"
 echo "== shape:        q35 accel=$R9_ACCEL cpu=$R9_CPU mem=$R9_MEM smp=2"
-echo "== disks:        one 128 MiB Fossil image — virtio-blk-pci-non-transitional at slot 3 (#S/sdF0/data)"
+if [ "$R9_FOSSIL_DISK_INDEX" = "1" ]; then
+	echo "== disks:        128 MiB Fossil image at slot 3 (#S/sdF0/data) + ${R9_FOSSIL_INDEX_MIB} MiB R9VIDX01 index at slot 4 (#S/sdF1/data) — budget ${R9_FOSSIL_BUDGET_MIB} MiB"
+else
+	echo "== disks:        one 128 MiB Fossil image — virtio-blk-pci-non-transitional at slot 3 (#S/sdF0/data)"
+fi
 echo "== initrd:       boot-fossil.paq (boot, fossilsrv, paqfs only)"
 echo "== boots:        2 over one Fossil image, QEMU killed outright after each"
 echo "== bootargs:     $R9_ISO_APPEND"
@@ -130,10 +148,22 @@ cleanup() {
 trap cleanup EXIT
 
 R9_FOSSIL_IMG="$TMPD/fossil.img"
-echo "== step 3/7: packing chain.stage into 128 MiB fossil.img with --verify"
-"$MKFOSSIL" --from "$R9_STAGE" --out "$R9_FOSSIL_IMG" --size-mib 128 --verify \
-	|| err "mkfossil pack/verify failed"
-[ -s "$R9_FOSSIL_IMG" ] || err "$R9_FOSSIL_IMG missing/empty"
+R9_FOSSIL_INDEX_IMG="$TMPD/isect.img"
+if [ "$R9_FOSSIL_DISK_INDEX" = "1" ]; then
+	echo "== step 3/7: packing chain.stage into 128 MiB fossil.img + ${R9_FOSSIL_INDEX_MIB} MiB isect.img with --verify"
+	"$MKFOSSIL" --from "$R9_STAGE" --out "$R9_FOSSIL_IMG" --size-mib 128 \
+		--index-out "$R9_FOSSIL_INDEX_IMG" --index-mib "$R9_FOSSIL_INDEX_MIB" --verify \
+		|| err "mkfossil pack/verify failed"
+	[ -s "$R9_FOSSIL_IMG" ] || err "$R9_FOSSIL_IMG missing/empty"
+	[ -s "$R9_FOSSIL_INDEX_IMG" ] || err "$R9_FOSSIL_INDEX_IMG missing/empty"
+	[ "$(head -c 8 "$R9_FOSSIL_INDEX_IMG")" = "R9VIDX01" ] \
+		|| err "$R9_FOSSIL_INDEX_IMG does not start with R9VIDX01"
+else
+	echo "== step 3/7: packing chain.stage into 128 MiB fossil.img with --verify"
+	"$MKFOSSIL" --from "$R9_STAGE" --out "$R9_FOSSIL_IMG" --size-mib 128 --verify \
+		|| err "mkfossil pack/verify failed"
+	[ -s "$R9_FOSSIL_IMG" ] || err "$R9_FOSSIL_IMG missing/empty"
+fi
 
 echo "== step 4/7: composing ISO from boot-fossil.paq"
 append_arg=(--append="$R9_ISO_APPEND")
@@ -148,6 +178,7 @@ R9_ISO="$TMPD/boot.iso"
 export R9_ISO R9_QEMU="${R9_QEMU:-qemu-system-x86_64}"
 export R9_MACHINE=q35 R9_CPU R9_ACCEL
 export R9_FOSSIL_DISK="$R9_FOSSIL_IMG"
+export R9_FOSSIL_DISK_INDEX R9_FOSSIL_INDEX_DISK="$R9_FOSSIL_INDEX_IMG"
 if [ -n "${R9_QEMU_ARGV:-}" ]; then
 	export R9_QEMU_ARGV
 fi

@@ -485,7 +485,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
             Ok(fs) => match fs.disk_index_stats() {
                 Some(disk) => format!(
                     "index=disk hits={} misses={} evictions={} overflow={} overflow_capacity={} \
-                     buckets={} cache_entries={} cache_used={} cache_bytes={}\n",
+                     buckets={} cache_entries={} cache_used={} cache_bytes={} replay={}\n",
                     disk.cache_hits,
                     disk.cache_misses,
                     disk.cache_evictions,
@@ -495,10 +495,11 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
                     disk.cache_capacity,
                     disk.cache_used,
                     disk.cache_bytes,
+                    fs.replay_blocks(),
                 ),
-                None => "index=mem\n".to_string(),
+                None => format!("index=mem replay={}\n", fs.replay_blocks()),
             },
-            Err(_) => "index=mem\n".to_string(),
+            Err(_) => "index=mem replay=0\n".to_string(),
         };
         format!(
             "root {root}\nsnapshots {snapshots}\nrbac seq {seq}\n{index}\

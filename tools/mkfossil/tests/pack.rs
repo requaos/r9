@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fossil::dir::KIND_DIR;
 use fossil::fs::{Fs, FsOptions};
 use mkfossil::filedev::FileBlockDev;
-use mkfossil::{decode_mode, pack, verify};
+use mkfossil::{decode_mode, pack, pack_with_index, verify, verify_with_index};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -147,6 +147,48 @@ fn pack_roundtrip_modes_mtimes_and_dedup() {
 }
 
 #[test]
+fn pack_with_disk_index_roundtrips_and_verifies_both_devices() {
+    let tmp = TempDir::new("disk-index");
+    let stage_root = tmp.path.join("stage");
+    fs::create_dir_all(&stage_root).unwrap();
+    let stage = build_stage(&stage_root);
+    let image = tmp.path.join("fossil.img");
+    let index_image = tmp.path.join("isect.img");
+
+    let stats =
+        pack_with_index(&stage.dir, &image, 16, 48, Some((&index_image, 8)), true).unwrap();
+    assert_eq!(stats.dirs, stage.dirs);
+    assert_eq!(stats.files, stage.files);
+    assert_eq!(stats.bytes, stage.bytes);
+    assert_eq!(fs::metadata(&image).unwrap().len(), 16 * MIB);
+    assert_eq!(fs::metadata(&index_image).unwrap().len(), 8 * MIB);
+
+    let mut magic = [0u8; 8];
+    fs::File::open(&index_image).unwrap().read_exact(&mut magic).unwrap();
+    assert_eq!(&magic, b"R9VIDX01");
+
+    verify_with_index(&stage.dir, &image, Some(&index_image), 48).unwrap();
+
+    let dev = FileBlockDev::open(&image).unwrap();
+    let index_dev = FileBlockDev::open(&index_image).unwrap();
+    let mut fs =
+        Fs::open_with_disk_index(dev, index_dev, FsOptions::new(48 * MIB, 4 * MIB as usize))
+            .unwrap();
+    assert_eq!(fs.index_mode(), "disk");
+    assert_eq!(fs.disk_index_stats().unwrap().cache_capacity, (48 * MIB / 64) as usize);
+    assert_eq!(fs.snapshots().unwrap()[0].name, b"initial".to_vec());
+    assert_eq!(read_all(&mut fs, b"/bin/tool"), stage.tool);
+    assert_eq!(read_all(&mut fs, b"/var/lib/nested/deep/data.bin"), stage.data_bin);
+
+    let mut corrupt_index = fs::OpenOptions::new().read(true).write(true).open(&index_image).unwrap();
+    corrupt_index.seek(SeekFrom::Start(0)).unwrap();
+    corrupt_index.write_all(&[0xA5u8; 16]).unwrap();
+    corrupt_index.sync_all().unwrap();
+    drop(corrupt_index);
+    assert!(verify_with_index(&stage.dir, &image, Some(&index_image), 48).is_err());
+}
+
+#[test]
 fn cli_prints_summary_and_runs_verify() {
     let tmp = TempDir::new("cli");
     let stage_root = tmp.path.join("stage");
@@ -244,4 +286,18 @@ fn error_paths() {
         .unwrap();
     assert!(!missing_out.status.success());
     assert!(String::from_utf8_lossy(&missing_out.stderr).contains("--out"));
+
+    let index_only = Command::new(env!("CARGO_BIN_EXE_mkfossil"))
+        .arg("--from")
+        .arg(&stage.dir)
+        .arg("--out")
+        .arg(&image)
+        .arg("--size-mib")
+        .arg("16")
+        .arg("--index-out")
+        .arg(tmp.path.join("isect.img"))
+        .output()
+        .unwrap();
+    assert!(!index_only.status.success());
+    assert!(String::from_utf8_lossy(&index_only.stderr).contains("--index-mib"));
 }

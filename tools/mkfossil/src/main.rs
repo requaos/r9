@@ -2,9 +2,9 @@
 
 use std::path::PathBuf;
 
-use mkfossil::{DEFAULT_BUDGET_MIB, pack};
+use mkfossil::{DEFAULT_BUDGET_MIB, pack_with_index};
 
-const USAGE: &str = "usage: mkfossil --from <stage_dir> --out <fossil.img> --size-mib <N> [--budget-mib <B>] [--verify]";
+const USAGE: &str = "usage: mkfossil --from <stage_dir> --out <fossil.img> --size-mib <N> [--index-out <isect.img> --index-mib <M>] [--budget-mib <B>] [--verify]";
 
 fn main() {
     if let Err(error) = run() {
@@ -19,6 +19,8 @@ fn run() -> Result<(), mkfossil::Error> {
     let mut out: Option<PathBuf> = None;
     let mut size_mib: Option<u64> = None;
     let mut budget_mib = DEFAULT_BUDGET_MIB;
+    let mut index_out: Option<PathBuf> = None;
+    let mut index_mib: Option<u64> = None;
     let mut run_verify = false;
     let mut index = 0usize;
     while index < args.len() {
@@ -55,6 +57,21 @@ fn run() -> Result<(), mkfossil::Error> {
                     mkfossil::Error::Message(format!("invalid --budget-mib value: {value}"))
                 })?;
             }
+            "--index-out" => {
+                index += 1;
+                index_out = Some(PathBuf::from(args.get(index).ok_or_else(|| {
+                    mkfossil::Error::Message("--index-out needs a path".into())
+                })?));
+            }
+            "--index-mib" => {
+                index += 1;
+                let value = args.get(index).ok_or_else(|| {
+                    mkfossil::Error::Message("--index-mib needs a number".into())
+                })?;
+                index_mib = Some(value.parse::<u64>().map_err(|_| {
+                    mkfossil::Error::Message(format!("invalid --index-mib value: {value}"))
+                })?);
+            }
             "--verify" => run_verify = true,
             other => {
                 return Err(mkfossil::Error::Message(format!("unknown argument {other}\n{USAGE}")));
@@ -72,7 +89,16 @@ fn run() -> Result<(), mkfossil::Error> {
             mkfossil::MIN_SIZE_MIB
         )));
     }
-    let stats = pack(&from, &out, size_mib, budget_mib, run_verify)?;
+    let index = match (&index_out, index_mib) {
+        (Some(path), Some(mib)) => Some((path.as_path(), mib)),
+        (None, None) => None,
+        _ => {
+            return Err(mkfossil::Error::Message(
+                "--index-out and --index-mib must be given together".into(),
+            ));
+        }
+    };
+    let stats = pack_with_index(&from, &out, size_mib, budget_mib, index, run_verify)?;
     println!(
         "mkfossil: packed {} dirs, {} files ({} B) into {} ({} MiB)",
         stats.dirs,
