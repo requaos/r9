@@ -8703,9 +8703,10 @@ mod attach_tests {
         set_mock_page_limit(Some(mid + 5));
         let res = proc.remap_attached_pages(&kept);
         set_mock_page_limit(None);
-        assert!(res.is_err());
+        assert_eq!(res, Err("exec: attached page map failed"));
         assert!(proc.mapping_log.is_empty(), "partial remap records must be rolled back");
-        assert!(pml4_leaf_slot(proc.pml4_pa, 0x3000_0000).is_none(), "rolled-back PTE cleared");
+        assert_eq!(leaf(&proc, kept[0].va), Some(0), "rolled-back PTE cleared");
+        assert_eq!(leaf(&proc, kept[1].va), None, "failed map left no new table");
 
         // Now run the exact `exec_replace` cleanup sequence: `free_detached_pages`
         // followed by `free_user_mappings` — neither `pa0` nor `pa1` is double-freed.
@@ -8735,8 +8736,8 @@ mod attach_tests {
         set_mock_page_limit(Some(mid + 3));
         let res = rfork_share_mapping(&mut child, &rec);
         set_mock_page_limit(None);
-        assert!(res.is_err());
-        assert!(pml4_leaf_slot(child.pml4_pa, 0x40_0000).is_none(), "PTE unmapped on insert error");
+        assert_eq!(res, Err("rfork: child mapping record failed"));
+        assert_eq!(leaf(&child, rec.va), Some(0), "PTE unmapped on insert error");
         assert!(
             release_user_page(pa),
             "parent's sole reference must drop to 0 without a leaked child share count"

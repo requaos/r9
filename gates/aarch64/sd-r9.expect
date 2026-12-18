@@ -364,7 +364,7 @@ run tree {ls -l '#S'} {
 # name.
 run bind {bind -a '#S' /dev} {}
 # The union's LISTING is the donor's unionread (plan 13-01's deferred
-# item 1): `ls /dev` lists #c's fourteen entries, then the storage
+# item 1): `ls /dev` lists #c's fifteen entries, then the storage
 # device's three, and nothing else (ls sorts the names; until
 # 2026-12-08 the kernel had no union directory read and this listed #c
 # alone, which is why the tree was listed by the device's own name
@@ -379,6 +379,7 @@ run union-list {ls -p /dev} {
     {mnt}
     {null}
     {pid}
+    {principal}
     {random}
     {sdF0}
     {sdF1}
