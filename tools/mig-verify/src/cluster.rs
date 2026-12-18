@@ -667,15 +667,18 @@ impl MigTarget for ClusterTarget<'_> {
             let offset = TreclaimBatchHdr::LEN + index * ReclaimSwapEntry::LEN;
             entry.encode(&mut raw[offset..offset + ReclaimSwapEntry::LEN])?;
         }
+        let session = self.inner.sessions.get_mut(&sid)
+            .ok_or_else(|| MigError::Target(format!("no target session {sid}")))?;
         let reply_raw = process_live_swap_batch(&raw, key, self.reclaim);
         let reply = RreclaimBatchHdr::decode(&reply_raw)?;
-        if let Some(session) = self.inner.sessions.get_mut(&sid) {
-            session.reclaim_status = reply.status;
-            session.committed_entries = if reply.status == RECLAIM_STATUS_COMMITTED {
-                reply.committed_count
-            } else {
-                0
-            };
+        session.reclaim_status = reply.status;
+        if reply.status == RECLAIM_STATUS_COMMITTED {
+            session.last_proof = Some(batch.handoff_proof);
+            session.committed_entries = session.committed_entries.checked_add(reply.committed_count)
+                .ok_or_else(|| MigError::Target("too many committed reclaim entries".into()))?;
+        } else {
+            session.last_proof = None;
+            session.committed_entries = 0;
         }
         self.counters.reclaim_attempts = self.counters.reclaim_attempts.saturating_add(1);
         if reply.status == RECLAIM_STATUS_COMMITTED {
