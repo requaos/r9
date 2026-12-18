@@ -402,6 +402,8 @@ dependencies = [
  "crypto",
  "ds",
  "miniz_oxide",
+ "r9-identity-store",
+ "r9-identity-transport",
  "r9-rbac",
  "smoltcp",
  "zeroize",
@@ -424,6 +426,18 @@ checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
 ]
+
+[[package]]
+name = "r9-identity-store"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "r9-rbac",
+]
+
+[[package]]
+name = "r9-identity-transport"
+version = "0.1.0"
 
 [[package]]
 name = "r9-rbac"

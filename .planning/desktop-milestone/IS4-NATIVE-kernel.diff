@@ -1,0 +1,889 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index e9de77fb016e8975ca6ad345f7ace3487d84277b..d3428fa2d1457c2d2ecb1a483e06a6509b0e6a5c 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -609,6 +609,8 @@ dependencies = [
+  "crypto",
+  "ds",
+  "miniz_oxide",
++ "r9-identity-store",
++ "r9-identity-transport",
+  "r9-rbac",
+  "smoltcp",
+  "zeroize",
+@@ -632,6 +634,18 @@ dependencies = [
+  "proc-macro2",
+ ]
+ 
++[[package]]
++name = "r9-identity-store"
++version = "0.1.0"
++dependencies = [
++ "crypto",
++ "r9-rbac",
++]
++
++[[package]]
++name = "r9-identity-transport"
++version = "0.1.0"
++
+ [[package]]
+ name = "r9-rbac"
+ version = "0.1.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index f9ae0a8b414446d4a45242a565b824b3b53137ed..fa6e485ecee67fe14cd6c5985ed22b14745942fc 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -3,7 +3,7 @@ resolver = "2"
+ members = ["aarch64", "x86_64", "port", "riscv64", "xtask", "crypto", "ds", "venti", "fossil"]
+ # Standalone userland libraries under sys/src/lib keep their own workspace
+ # roots; fossil consumes r9-rbac as a path dependency.
+-exclude = ["sys/src/lib/r9-rbac", "sys/src/lib/r9-roads"]
++exclude = ["sys/src/lib/r9-rbac", "sys/src/lib/r9-roads", "sys/src/lib/r9-identity-store", "sys/src/lib/r9-identity-transport"]
+ 
+ # Crates with `[lints] workspace = true` require SAFETY comments on unsafe
+ # blocks and impls. See UNSAFE-AUDIT.md for the permitted unsafe modules.
+diff --git a/port/Cargo.toml b/port/Cargo.toml
+index 1b97afb7f0aefac6c07688624585e16215f12327..47afdfde69172632597b5dd68a12a96db7bb8956 100644
+--- a/port/Cargo.toml
++++ b/port/Cargo.toml
+@@ -50,6 +50,8 @@ ds = { path = "../ds" }
+ # R9-RBAC-01: the no_std, forbid(unsafe_code) policy evaluator the sealed
+ # export session checks on every walk/open/create/read/write/remove.
+ r9-rbac = { path = "../sys/src/lib/r9-rbac" }
++r9-identity-transport = { path = "../sys/src/lib/r9-identity-transport" }
++r9-identity-store = { path = "../sys/src/lib/r9-identity-store", default-features = false }
+ # Bounce-frame zeroization (DIST-07, RFC §10.2): the same pinned crate
+ # crypto uses, default-features off for no_std.
+ zeroize = { version = "=1.9.2", default-features = false }
+diff --git a/port/src/aead_loop.rs b/port/src/aead_loop.rs
+index a9ab29dd369d791e0cb6559862ec20064745894b..dc26c676d8763c8cbec2ce06aa5a392a70b30e55 100644
+--- a/port/src/aead_loop.rs
++++ b/port/src/aead_loop.rs
+@@ -1030,6 +1030,7 @@ struct PendingStreamRead {
+ /// server-handle map, the tags awaiting a new-fid reply, the raw link halves
+ /// the live re-key pump drives, and the factotum seam for each exchange.
+ pub(crate) struct ClientSealed {
++    attach_cap: Option<zeroize::Zeroizing<[u8; 32]>>,
+     session: Lock<Session>,
+     handles: Lock<Vec<(u32, [u8; 8])>>,
+     pending: Lock<Vec<(u16, PendingNewFid)>>,
+@@ -1055,6 +1056,7 @@ impl ClientSealed {
+         volatility: Option<Arc<Volatility>>,
+     ) -> ClientSealed {
+         ClientSealed {
++            attach_cap: None,
+             session: Lock::new("aeadloop-client-session", session),
+             handles: Lock::new("aeadloop-client-handles", Vec::new()),
+             pending: Lock::new("aeadloop-client-pending", Vec::new()),
+@@ -1669,6 +1671,7 @@ impl MntIo for SealedWriteIo {
+             wire_body[0..8].copy_from_slice(&handle);
+         }
+         let exts = crate::chan::tlv::Exts {
++            cap_token: if typ == wire::TATTACH { self.sealed.attach_cap.as_deref() } else { None },
+             qid_volatility: volatile.then_some(QidVolatility {
+                 class: 0x80,
+                 lease_gen: 0,
+@@ -1869,6 +1872,7 @@ impl Loopback {
+ fn wrap_sealed(
+     session: Session,
+     exchange: Option<Box<dyn FactotumRpcChan>>,
++    attach_cap: Option<zeroize::Zeroizing<[u8; 32]>>,
+     raw_r: Box<dyn MntIo>,
+     raw_w: Box<dyn MntIo>,
+     msize: u32,
+@@ -1876,13 +1880,15 @@ fn wrap_sealed(
+     let raw_w = Arc::new(Lock::new("aeadloop-raw-w", raw_w));
+     let raw_r = Arc::new(Lock::new("aeadloop-raw-r", raw_r));
+     let volatility = Arc::new(Volatility::new());
+-    let sealed = Arc::new(ClientSealed::new(
++    let mut client = ClientSealed::new(
+         session,
+         exchange,
+         Arc::clone(&raw_w),
+         Arc::clone(&raw_r),
+         Some(Arc::clone(&volatility)),
+-    ));
++    );
++    client.attach_cap = attach_cap;
++    let sealed = Arc::new(client);
+     sealed.settle_self();
+     let sealed_r: Box<dyn MntIo> = Box::new(SealedReadIo {
+         inner: Arc::clone(&raw_r),
+@@ -1929,7 +1935,7 @@ pub(crate) fn finish_mount(
+     )?;
+     plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &tread_frame()?, wire::RREAD, msize)?;
+     let session = handshake.finish(secret);
+-    Ok(wrap_sealed(session, None, raw_r, raw_w, msize))
++    Ok(wrap_sealed(session, None, None, raw_r, raw_w, msize))
+ }
+ 
+ /// Finish a live `9P2000.aead` client mount whose session secret comes from
+@@ -1958,9 +1964,12 @@ pub(crate) fn finish_mount_noise(
+     factotum.exchange(&msg2).map_err(|_| "aead: factotum exchange refused")?;
+     let secret = factotum.session_secret().map_err(|_| "aead: factotum secret refused")?;
+     let session = handshake.finish(secret);
+-    Ok(wrap_sealed(session, Some(factotum), raw_r, raw_w, msize))
++    Ok(wrap_sealed(session, Some(factotum), None, raw_r, raw_w, msize))
+ }
+ 
++mod certified;
++pub(crate) use certified::finish_certified;
++
+ /// The fresh SealRebind: negotiate, finish the plain afid exchange and the
+ /// Noise handshake over new halves, swap the live mount's transport in place,
+ /// replay `Treclaim` for every active handle, and resume every open
+diff --git a/port/src/aead_loop/batching.rs b/port/src/aead_loop/batching.rs
+index 05a814e26467d170d09d3fab5b950a2f5e7de67d..595a98d74c2904c94a0c6ffa396ae3f6c558d15a 100644
+--- a/port/src/aead_loop/batching.rs
++++ b/port/src/aead_loop/batching.rs
+@@ -162,6 +162,7 @@ fn mount_with_codec(
+     let mnt = wrap_sealed(
+         client,
+         Some(Box::new(Exchange)),
++        None,
+         Box::new(Link(peer.clone())),
+         Box::new(Link(peer.clone())),
+         msize,
+diff --git a/port/src/aead_loop/certified.rs b/port/src/aead_loop/certified.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..17a336cd585ad3c7ce2c3da05daa02118a90476f
+--- /dev/null
++++ b/port/src/aead_loop/certified.rs
+@@ -0,0 +1,68 @@
++use super::*;
++use r9_identity_transport::{Framed, Kind, MAX_MSG2, Rpc, fragment};
++
++pub(crate) fn finish_certified(
++    io_r: Box<dyn MntIo>,
++    io_w: Box<dyn MntIo>,
++    agent: Rpc<impl FnMut(&[u8]) -> core::result::Result<Vec<u8>, alloc::string::String>>,
++    profile: &str,
++    user: &[u8],
++) -> Result<Arc<Mnt>> {
++    let Negotiated::Aead(handoff) = Mnt::negotiate_dialect(io_r, io_w, 0, Dialect::Aead)? else {
++        return Err("mesh: certified dialect refused");
++    };
++    let msize = handoff.msize;
++    if msize < 256 || rversion_epoch(&handoff.rversion)? == 0 {
++        return Err("mesh: invalid certified version");
++    }
++    let (mut handshake, mut r, mut w) =
++        handoff.into_handshake(Role::Client, TransportConfig::default());
++    let (pending, first) = agent.client(profile).map_err(|_| "mesh: protected client refused")?;
++    let mut tag = 0u16;
++    let mut step = |typ: u8, msg: Msg| {
++        tag = tag.wrapping_add(1);
++        if tag == u16::MAX {
++            tag = 0;
++        }
++        let frame = plain_frame(typ, tag, &encoded_body(&msg)?);
++        let bytes = plain_step(&mut *w, &mut *r, &mut handshake, &frame, typ + 1, msize)?;
++        msg::decode_body(typ + 1, &bytes[7..])
++    };
++    let auth = Msg::Tauth { afid: AFID, uname: user.to_vec(), aname: Vec::new() };
++    if !matches!(step(wire::TAUTH, auth)?, Msg::Rauth { .. }) {
++        return Err("mesh: expected Rauth");
++    }
++    let mut sent = 0;
++    while sent < 4 + first.len() {
++        let data = fragment(Kind::Msg1, &first, sent, msize as usize - 23)?;
++        let n = data.len();
++        let write = Msg::Twrite { fid: AFID, offset: sent as u64, data };
++        match step(wire::TWRITE, write)? {
++            Msg::Rwrite { count } if (1..=n).contains(&(count as usize)) => sent += count as usize,
++            _ => return Err("mesh: invalid auth acknowledgement"),
++        }
++    }
++    let mut reply = Framed::new(Kind::Msg2);
++    let second = loop {
++        let at = reply.offset();
++        let count = (msize - 11).min((4 + MAX_MSG2 - at) as u32);
++        let read = Msg::Tread { fid: AFID, offset: at as u64, count };
++        let Msg::Rread { data } = step(wire::TREAD, read)? else {
++            return Err("mesh: expected Rread");
++        };
++        if data.len() > count as usize {
++            return Err("mesh: excessive auth data");
++        }
++        if let Some(body) = reply.push(at, &data)? {
++            break body;
++        }
++    };
++    let done = pending.finish(&second).map_err(|_| "mesh: protected client refused peer")?;
++    done.expect(Kind::ClientDone)?;
++    if done[..32] == [0; 32] || done[32..64] == [0; 32] || done[64..80] == [0; 16] {
++        return Err("mesh: invalid protected result");
++    }
++    let secret = crypto::key::Key::from_bytes(done[..32].try_into().unwrap());
++    let cap = zeroize::Zeroizing::new(done[32..64].try_into().unwrap());
++    Ok(wrap_sealed(handshake.finish(secret), None, Some(cap), r, w, msize))
++}
+diff --git a/port/src/devcons.rs b/port/src/devcons.rs
+index be1d06a914f85f27e9e92f390446aee41c511a1c..fc1cd2f37a9c3598f18e6538c57df695d7c05539 100644
+--- a/port/src/devcons.rs
++++ b/port/src/devcons.rs
+@@ -214,6 +214,11 @@ pub type ClockHook = fn() -> Option<BinTime>;
+ 
+ static CLOCK_HOOK: Lock<Option<ClockHook>> = Lock::new("consclock", None);
+ 
++pub(crate) fn unix_seconds() -> crate::Result<u64> {
++    let clock = (*CLOCK_HOOK.lock(&LockNode::new())).ok_or("no clock")?;
++    Ok(clock().ok_or("no wall time")?.nsec / 1_000_000_000)
++}
++
+ /// Register the arch-side clock hook.  A second registration is a boot
+ /// bug.
+ pub fn set_clock_hook(hook: ClockHook) {
+diff --git a/port/src/devmnt.rs b/port/src/devmnt.rs
+index f303c8656a1efc13b7497962c270630386967e57..60fd475b0bb03c57f5f51332cd5d882be6e8de1e 100644
+--- a/port/src/devmnt.rs
++++ b/port/src/devmnt.rs
+@@ -2501,7 +2501,11 @@ pub fn poll_sessions(now_ms: u64) -> usize {
+ /// server's root qid).  The caller sets the path (the mount target's) and
+ /// inserts it into the pgrp mount table.  The fid is Arc'd.
+ pub fn attach(mnt: &Arc<Mnt>, aname: &[u8]) -> Result<Chan> {
+-    let (fid, qid) = mnt.attach(b"glenda", aname)?;
++    attach_as(mnt, b"glenda", aname)
++}
++
++pub(crate) fn attach_as(mnt: &Arc<Mnt>, user: &[u8], aname: &[u8]) -> Result<Chan> {
++    let (fid, qid) = mnt.attach(user, aname)?;
+     let mut c = Chan::new(DEV_MNT, qid, 0);
+     c.mnt = Some(mnt.clone());
+     c.mnt_fid = Some(Arc::new(fid));
+diff --git a/port/src/exportfs.rs b/port/src/exportfs.rs
+index ad9c3657324eed8cc55a5ee57b61d4d3610dad04..c45f41463ecbf62182ae82e2d1d0a490dd954078 100644
+--- a/port/src/exportfs.rs
++++ b/port/src/exportfs.rs
+@@ -482,8 +482,11 @@ impl ExportVfs for SimpleVfs {
+     fn clunk(&mut self, _qid: &Qid) {}
+ }
+ 
++mod segments;
++
+ /// The cleartext bootstrap for one server connection.
+ pub struct ServerBootstrapDriver {
++    segments: Option<segments::Auth>,
+     require_certified: bool,
+     handshake: Handshake,
+     epoch: u16,
+@@ -496,6 +499,7 @@ impl ServerBootstrapDriver {
+     /// A fresh server driver whose `Rversion` names `epoch`.
+     pub fn new(epoch: u16, config: TransportConfig) -> ServerBootstrapDriver {
+         ServerBootstrapDriver {
++            segments: None,
+             require_certified: false,
+             handshake: Handshake::new(Role::Server, config),
+             epoch,
+@@ -509,6 +513,10 @@ impl ServerBootstrapDriver {
+         Self { require_certified: true, ..Self::new(epoch, config) }
+     }
+ 
++    pub fn segmented(epoch: u16, config: TransportConfig, user: &[u8]) -> Self {
++        Self { segments: Some(segments::Auth::new(user)), ..Self::certified(epoch, config) }
++    }
++
+     /// The epoch this driver answers with.
+     pub fn epoch(&self) -> u16 {
+         self.epoch
+@@ -530,6 +538,17 @@ impl ServerBootstrapDriver {
+         }
+         let typ = frame[4];
+         let tag = u16::from_le_bytes([frame[5], frame[6]]);
++        if let Some(auth) = &mut self.segments {
++            match auth.step(frame, self.msize, factotum)? {
++                segments::Step::Version => (),
++                segments::Step::Reply(reply) => {
++                    self.handshake.absorb_plain(frame);
++                    self.handshake.absorb_plain(&reply);
++                    return Ok((reply, None, None));
++                }
++                segments::Step::Finish(last) => self.server_exchange = last,
++            }
++        }
+         stage(1);
+         match typ {
+             wire::TVERSION => {
+diff --git a/port/src/exportfs/segments.rs b/port/src/exportfs/segments.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..34ada57f41abb2d4e75179f377ab5e3b13b4684c
+--- /dev/null
++++ b/port/src/exportfs/segments.rs
+@@ -0,0 +1,185 @@
++use super::*;
++use r9_identity_transport::{Body, Framed, Kind, fragment};
++
++pub(super) enum Step {
++    Version,
++    Reply(Vec<u8>),
++    Finish(Vec<u8>),
++}
++
++enum Phase {
++    Version,
++    Auth,
++    Write(u32, Framed),
++    Read(u32, Body, usize),
++    Closed,
++}
++
++pub(super) struct Auth {
++    user: Vec<u8>,
++    phase: Phase,
++}
++
++impl Auth {
++    pub(super) fn new(user: &[u8]) -> Self {
++        Self { user: user.to_vec(), phase: Phase::Version }
++    }
++
++    pub(super) fn step(
++        &mut self,
++        packet: &[u8],
++        msize: u32,
++        rpc: &mut dyn FactotumRpcChan,
++    ) -> core::result::Result<Step, MntAuthError> {
++        use MntAuthError::Protocol;
++        let phase = core::mem::replace(&mut self.phase, Phase::Closed);
++        if packet.len() > msize as usize || packet[..4] != (packet.len() as u32).to_le_bytes() {
++            return Err(Protocol);
++        }
++        let tag = u16::from_le_bytes([packet[5], packet[6]]);
++        let request = msg::decode_body(packet[4], &packet[7..]).map_err(|_| Protocol)?;
++        if (tag == u16::MAX) != matches!(phase, Phase::Version) {
++            return Err(Protocol);
++        }
++        let (typ, response) = match (phase, request) {
++            (Phase::Version, Msg::Tversion { version, msize })
++                if version == crate::chan::VERSION_AEAD && msize >= 256 =>
++            {
++                self.phase = Phase::Auth;
++                return Ok(Step::Version);
++            }
++            (Phase::Auth, Msg::Tauth { afid, uname, aname })
++                if afid != u32::MAX && uname == self.user && aname.is_empty() =>
++            {
++                self.phase = Phase::Write(afid, Framed::new(Kind::Msg1));
++                (wire::RAUTH, Msg::Rauth { aqid: Qid { path: 0, vers: 0, typ: 0 } })
++            }
++            (Phase::Write(afid, mut frame), Msg::Twrite { fid, offset, data })
++                if fid == afid && offset == frame.offset() as u64 =>
++            {
++                self.phase = match frame.push(frame.offset(), &data).map_err(|_| Protocol)? {
++                    Some(first) => {
++                        let reply =
++                            Body::new(Kind::Msg2, rpc.exchange(&first)?).map_err(|_| Protocol)?;
++                        Phase::Read(afid, reply, 0)
++                    }
++                    None => Phase::Write(afid, frame),
++                };
++                (wire::RWRITE, Msg::Rwrite { count: data.len() as u32 })
++            }
++            (Phase::Read(afid, reply, sent), Msg::Tread { fid, offset, count })
++                if fid == afid && offset == sent as u64 && count != 0 =>
++            {
++                let limit = count.min(msize.checked_sub(11).ok_or(Protocol)?) as usize;
++                let data = fragment(Kind::Msg2, &reply, sent, limit).map_err(|_| Protocol)?;
++                let next = sent + data.len();
++                if next == 4 + reply.len() {
++                    return Ok(Step::Finish(data));
++                }
++                self.phase = Phase::Read(afid, reply, next);
++                (wire::RREAD, Msg::Rread { data })
++            }
++            _ => return Err(Protocol),
++        };
++        Ok(Step::Reply(plain_frame(typ, tag, &msg_body(&response)?)))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crypto::key::Key;
++
++    struct Agent(usize);
++
++    impl FactotumRpcChan for Agent {
++        fn rpc(&mut self, _: &[u8]) -> Result<Vec<u8>, MntAuthError> {
++            unreachable!()
++        }
++        fn session_secret(&mut self) -> Result<Key, MntAuthError> {
++            unreachable!()
++        }
++        fn exchange(&mut self, bytes: &[u8]) -> Result<Vec<u8>, MntAuthError> {
++            self.0 += 1;
++            assert_eq!(bytes, &[17; 10000]);
++            Ok(vec![29; 9000])
++        }
++    }
++
++    fn packet(op: u8, tag: u16, body: Msg) -> Vec<u8> {
++        plain_frame(op, tag, &msg_body(&body).unwrap())
++    }
++
++    fn start(rpc: &mut Agent) -> Auth {
++        let mut state = Auth::new(b"ada");
++        let version = packet(
++            wire::TVERSION,
++            u16::MAX,
++            Msg::Tversion { msize: 1024, version: crate::chan::VERSION_AEAD.to_vec() },
++        );
++        assert!(matches!(state.step(&version, 1024, rpc), Ok(Step::Version)));
++        let auth =
++            packet(wire::TAUTH, 1, Msg::Tauth { afid: 7, uname: b"ada".to_vec(), aname: vec![] });
++        assert!(matches!(state.step(&auth, 1024, rpc), Ok(Step::Reply(_))));
++        state
++    }
++
++    #[test]
++    fn split_prefix_and_short_reads_commit_only_once() {
++        let mut rpc = Agent(0);
++        let mut state = start(&mut rpc);
++        let mut sent = 0;
++        while sent < 10004 {
++            let data =
++                fragment(Kind::Msg1, &[17; 10000], sent, if sent < 4 { 1 } else { 997 }).unwrap();
++            let n = data.len();
++            let write = packet(wire::TWRITE, 2, Msg::Twrite { fid: 7, offset: sent as u64, data });
++            assert!(matches!(state.step(&write, 1024, &mut rpc), Ok(Step::Reply(_))));
++            sent += n;
++            assert_eq!(rpc.0, usize::from(sent == 10004));
++        }
++        let mut data = vec![];
++        loop {
++            let read = packet(
++                wire::TREAD,
++                3,
++                Msg::Tread { fid: 7, offset: data.len() as u64, count: 301 },
++            );
++            match state.step(&read, 1024, &mut rpc).unwrap() {
++                Step::Reply(reply) => {
++                    let Msg::Rread { data: chunk } =
++                        msg::decode_body(reply[4], &reply[7..]).unwrap()
++                    else {
++                        panic!()
++                    };
++                    assert_eq!(chunk.len(), 301);
++                    data.extend_from_slice(&chunk);
++                }
++                Step::Finish(chunk) => {
++                    data.extend_from_slice(&chunk);
++                    assert!(state.step(&read, 1024, &mut rpc).is_err());
++                    break;
++                }
++                _ => panic!(),
++            }
++        }
++        assert_eq!(&data[..4], &9000u32.to_le_bytes());
++        assert_eq!(&data[4..], &[29; 9000]);
++    }
++
++    #[test]
++    fn bad_fid_offset_and_early_read_close_the_exchange() {
++        let mut rpc = Agent(0);
++        for invalid in [
++            packet(wire::TWRITE, 2, Msg::Twrite { fid: 8, offset: 0, data: vec![1] }),
++            packet(wire::TWRITE, 2, Msg::Twrite { fid: 7, offset: 1, data: vec![1] }),
++            packet(wire::TREAD, 2, Msg::Tread { fid: 7, offset: 0, count: 1 }),
++        ] {
++            let mut state = start(&mut rpc);
++            assert!(state.step(&invalid, 1024, &mut rpc).is_err());
++            let valid = packet(wire::TWRITE, 2, Msg::Twrite { fid: 7, offset: 0, data: vec![1] });
++            assert!(state.step(&valid, 1024, &mut rpc).is_err());
++            assert_eq!(rpc.0, 0);
++        }
++    }
++}
+diff --git a/port/src/mesh.rs b/port/src/mesh.rs
+index 88c277cd658a14c4738308383db9b4023681ccd1..e89a9776fc017cdc5013b4f3ff63c0052f480caa 100644
+--- a/port/src/mesh.rs
++++ b/port/src/mesh.rs
+@@ -40,6 +40,8 @@ use crate::namec::NamecMode;
+ use crate::pgrp::Pgrp;
+ use crate::Result;
+ 
++mod certified;
++
+ /// Default shared secret for the fixed test exchange.
+ const SEAM_SECRET: [u8; 32] = [0x5a; 32];
+ 
+@@ -294,6 +296,7 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
+     let mut words = text.split_whitespace();
+     let verb = words.next().ok_or("mesh: empty ctl")?;
+     match verb {
++        "export-v2" | "mount-v2" => certified::control(verb, words)?,
+         "export" => {
+             let port = parse_u16(words.next().ok_or("mesh: export needs a port")?)?;
+             let auth = match words.next() {
+@@ -972,7 +975,9 @@ impl FactotumRpc {
+     }
+ 
+     fn req(&mut self, line: &[u8]) -> Result<Vec<u8>> {
+-        crate::devmnt::write(&mut self.chan, line, 0)?;
++        if crate::devmnt::write(&mut self.chan, line, 0)? != line.len() as u64 {
++            return Err("mesh: short factotum request");
++        }
+         // Heap, not stack: the factotum begin/exchange runs on the deep
+         // ctl-write and mount call chains, where 4 KiB more kstack overruns.
+         let mut buf = alloc::vec![0u8; 4096];
+@@ -1710,11 +1715,16 @@ fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
+         }
+     };
+     mnt.set_read_timeout(MESH_READ_TIMEOUT_MS);
+-    let mut root = crate::devmnt::attach(&mnt, b"")?;
++    let root = crate::devmnt::attach(&mnt, b"")?;
+     let root_fid = root.mnt_fid.as_ref().map(|fid| **fid).unwrap_or(0);
+     // The ring target: the mount root, opened once for the consumer.
+     let _ = mnt.open(root_fid, crate::dat::ORDWR as u8);
++    bind_root(root, at)?;
++    record_mount(mnt, root_fid, auth, ip, port);
++    Ok(())
++}
+ 
++fn bind_root(mut root: Chan, at: &[u8]) -> Result<()> {
+     let hooks = ns_hooks()?;
+     let pg = (hooks.pgrp)().ok_or("mesh: mount from a context with no pgrp")?;
+     let slash = (hooks.slash)().ok_or("mesh: mount from a context with no namespace")?;
+@@ -1744,6 +1754,10 @@ fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
+         let node = LockNode::new();
+         STATUS.lock(&node).mounts += 1;
+     }
++    Ok(())
++}
++
++fn record_mount(mnt: Arc<Mnt>, root_fid: u32, auth: AuthMode, ip: &str, port: u16) {
+     let id = NEXT_MOUNT_ID.fetch_add(1, Ordering::AcqRel);
+     {
+         let node = LockNode::new();
+@@ -1758,7 +1772,6 @@ fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
+         });
+     }
+     note("mounted", "sealed mount bound");
+-    Ok(())
+ }
+ 
+ #[cfg(test)]
+diff --git a/port/src/mesh/certified.rs b/port/src/mesh/certified.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5a12fb7b87fd863148750d0da8b2824bcc237351
+--- /dev/null
++++ b/port/src/mesh/certified.rs
+@@ -0,0 +1,316 @@
++//! Dedicated one-connection certified export of the mapped user's immutable boot subtree.
++use super::*;
++use crate::chan::msg::Msg;
++use crate::devcons::unix_seconds;
++use crate::exportfs::{CertifiedExport, ExportAuthority};
++use crypto::crl::{CrlStamp, freshness};
++use crypto::identity::{GROUP_LIMITS, ParsedCredential, Principal, Uid, directory};
++use r9_identity_store::{
++    Authorized, Checkpoint, Pair, PolicyLimits, Publication, RECEIPT_LEN, Source, verify_receipt,
++};
++use r9_identity_transport::{Body, Kind, Rpc, server_done};
++
++const DENIED: &str = "mesh: certified export refused";
++const LIMITS: PolicyLimits =
++    PolicyLimits { image_bytes: 1 << 20, referenced_bytes: 4 << 20, sets: GROUP_LIMITS };
++
++fn file(path: &str, limit: usize) -> Result<Vec<u8>> {
++    let mut chan = ChanGuard::new(open_ns(path.as_bytes(), OREAD)?);
++    let mut bytes = Vec::new();
++    loop {
++        let offset = bytes.len();
++        let n = (limit + 1 - offset).min(4096);
++        bytes.try_reserve(n).map_err(|_| DENIED)?;
++        bytes.resize(offset + n, 0);
++        let got =
++            crate::namec::pread(chan.get_mut(), &mut bytes[offset..], offset as u64)? as usize;
++        if got > n || offset + got > limit {
++            return Err(DENIED);
++        }
++        bytes.truncate(offset + got);
++        if got == 0 {
++            return Ok(bytes);
++        }
++    }
++}
++
++struct Authority {
++    ack: Checkpoint,
++    uid: Uid,
++    user: Vec<u8>,
++    issued: u64,
++}
++
++impl ExportAuthority for Authority {
++    fn current(&self, binding: &CertifiedExport) -> bool {
++        let Ok(now) = unix_seconds() else { return false };
++        let crl = self.ack.crl;
++        let stamp = CrlStamp {
++            seq: crl.fields.seq,
++            epoch: crl.fields.current_epoch,
++            published_unix: crl.published_unix,
++        };
++        now >= self.issued
++            && binding.user == self.user
++            && binding.mapped == Principal::User(crl.signer.domain, self.uid)
++            && binding.epoch == crl.fields.current_epoch
++            && self.ack.pair.is_some_and(|p| p.policy_sequence == binding.sequence)
++            && freshness(Some(&stamp), binding.epoch, now).into_result().is_ok()
++    }
++
++    fn permits(&self, _: &CertifiedExport, _: &[u8], msg: &Msg) -> bool {
++        match msg {
++            Msg::Tattach { aname, afid, .. } => aname.is_empty() && *afid == u32::MAX,
++            Msg::Twalk { wname, .. } => wname.iter().all(|name| component(name)),
++            Msg::Topen { mode: 0, .. }
++            | Msg::Tread { .. }
++            | Msg::Tstat { .. }
++            | Msg::Tclunk { .. } => true,
++            _ => false,
++        }
++    }
++}
++
++fn component(name: &[u8]) -> bool {
++    !matches!(name, b"" | b"." | b"..") && !name.contains(&b'/') && !name.contains(&0)
++}
++
++struct Watch<'a> {
++    receipt: &'a str,
++    expected: Vec<u8>,
++    last: u64,
++}
++
++impl Watch<'_> {
++    fn check(&mut self) -> Result<()> {
++        let now = unix_seconds()?;
++        if now < self.last || file(self.receipt, RECEIPT_LEN)? != self.expected {
++            return Err(DENIED);
++        }
++        self.last = now;
++        Ok(())
++    }
++
++    fn read(&mut self, io: &mut dyn MntIo, mut buf: &mut [u8], deadline: u64) -> Result<()> {
++        while !buf.is_empty() {
++            if unix_seconds()? >= deadline {
++                return Err(DENIED);
++            }
++            match io.read_deadline(buf, 1000) {
++                Ok(0) => return Err("mesh: closed"),
++                Ok(n) => buf = buf.get_mut(n as usize..).ok_or(DENIED)?,
++                Err("connection timed out") => self.check()?,
++                Err(e) => return Err(e),
++            }
++        }
++        Ok(())
++    }
++
++    fn frame(&mut self, io: &mut dyn MntIo, deadline: u64) -> Result<Vec<u8>> {
++        let mut header = [0u8; 4];
++        self.read(io, &mut header, deadline)?;
++        let len = u32::from_le_bytes(header);
++        if !(7..=crate::devmnt::DEFAULT_MSIZE).contains(&len) {
++            return Err(DENIED);
++        }
++        let mut frame = vec![0; len as usize];
++        frame[..4].copy_from_slice(&header);
++        self.read(io, &mut frame[4..], deadline)?;
++        self.check()?;
++        Ok(frame)
++    }
++}
++
++struct Agent<'a> {
++    rpc: FactotumRpc,
++    profile: &'a str,
++    view: Authorized<'a>,
++    owner: Arc<Authority>,
++    floor: u16,
++    done: Option<Body>,
++    secret: Option<Key>,
++}
++
++impl FactotumRpcChan for Agent<'_> {
++    fn rpc(&mut self, _: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
++        Err(MntAuthError::Protocol)
++    }
++
++    fn begin(&mut self, _: Role) -> core::result::Result<Vec<u8>, MntAuthError> {
++        Err(MntAuthError::Protocol)
++    }
++
++    fn exchange(&mut self, inbound: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
++        use MntAuthError::Protocol;
++        if self.done.is_some() {
++            return Err(Protocol);
++        }
++        let first = Body::new(Kind::Msg1, inbound.to_vec()).map_err(|_| Protocol)?;
++        let rpc =
++            Rpc::new(|line| self.rpc.req(line).map_err(Into::into), 4096).map_err(|_| Protocol)?;
++        let (reply, done) = rpc.server(self.profile, &first).map_err(|_| Protocol)?;
++        let shared = server_done(&done).map_err(|_| Protocol)?.shared;
++        if shared[..32] == [0; 32] || shared[32..64] == [0; 32] || shared[64..] == [0; 16] {
++            return Err(Protocol);
++        }
++        self.secret = Some(Key::from_bytes(shared[..32].try_into().unwrap()));
++        self.done = Some(done);
++        Ok(reply.to_vec())
++    }
++
++    fn session_secret(&mut self) -> core::result::Result<Key, MntAuthError> {
++        self.secret.take().ok_or(MntAuthError::Protocol)
++    }
++    fn peer_node(&mut self) -> Option<[u8; 16]> {
++        self.done.as_ref()?[64..80].try_into().ok()
++    }
++    fn cap_token(&mut self) -> Option<[u8; 32]> {
++        self.done.as_ref()?[32..64].try_into().ok()
++    }
++
++    fn certify_export(
++        &mut self,
++        export: &mut ExportSession,
++    ) -> core::result::Result<(), MntAuthError> {
++        use MntAuthError::Protocol;
++        let done = self.done.take().ok_or(Protocol)?;
++        let grant = server_done(&done).map_err(|_| Protocol)?;
++        let peer = ParsedCredential::from_bytes(grant.credential).map_err(|_| Protocol)?;
++        let key = &peer.leaf().fields.static_x25519_pub;
++        let now = unix_seconds().map_err(|_| Protocol)?;
++        self.view
++            .with_current(self.owner.ack, now, |view| {
++                let groups = view.resolve_local(&peer, key, self.floor).map_err(|_| Protocol)?;
++                let verified = peer
++                    .verify(
++                        view.credential_root(),
++                        key,
++                        view.crl().fields().current_epoch,
++                        view.crl(),
++                    )
++                    .map_err(|_| Protocol)?;
++                export
++                    .bind_certified(&verified, &groups, grant.grant, self.owner.clone())
++                    .map_err(|_| Protocol)
++            })
++            .map_err(|_| Protocol)?
++    }
++}
++
++fn serve(
++    agent: &mut Agent<'_>,
++    watch: &mut Watch<'_>,
++    r: &mut dyn MntIo,
++    w: &mut dyn MntIo,
++) -> Result<()> {
++    let mut vfs = RootVfs::new()?;
++    for name in [b"usr".as_slice(), &agent.owner.user] {
++        let next = crate::namec::walk_one(&vfs.root, name).map_err(|_| DENIED)?;
++        crate::namec::close_chan(&vfs.root);
++        vfs.root = next;
++    }
++    if vfs.root.qid.typ & QTDIR == 0 {
++        return Err(DENIED);
++    }
++    let epoch = agent.owner.ack.crl.fields.current_epoch;
++    let mut driver =
++        Box::new(ServerBootstrapDriver::segmented(epoch, Default::default(), &agent.owner.user));
++    let deadline = unix_seconds()?.saturating_add(60);
++    let mut session = loop {
++        let request = watch.frame(r, deadline)?;
++        let (response, session, _) = driver.on_plain_frame(&request, agent).map_err(|_| DENIED)?;
++        watch.check()?;
++        write_frame(w, &response)?;
++        if let Some(session) = session {
++            break session;
++        }
++    };
++    drop(driver);
++    loop {
++        let mut packet = watch.frame(r, unix_seconds()?.saturating_add(300))?;
++        let replies = session
++            .handle_packet(&mut packet, &mut vfs, crate::smp::ticks(), agent)
++            .map_err(|_| DENIED)?;
++        for reply in replies {
++            watch.check()?;
++            write_frame(w, &reply)?;
++        }
++    }
++}
++
++pub(super) fn control<'a>(verb: &str, mut words: impl Iterator<Item = &'a str>) -> Result<()> {
++    let mut word = || words.next().ok_or(DENIED);
++    let port = parse_u16(word()?)?;
++    let name = word()?;
++    let path = word()?;
++    let user = word()?.as_bytes();
++    if port == 0
++        || !(1..=64).contains(&name.len())
++        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
++        || !path.starts_with('/')
++        || !component(user)
++        || matches!(user, b"none" | b"root")
++    {
++        return Err(DENIED);
++    }
++    let profile = format!("profile={name}");
++    if verb == "mount-v2" {
++        let ip = word()?;
++        let target = word()?;
++        if words.next().is_some()
++            || !target.starts_with('/')
++            || crate::devcons::current_user()? != user
++        {
++            return Err(DENIED);
++        }
++        let mut rpc = FactotumRpc::open(path.as_bytes(), b"", b"")?;
++        let agent = Rpc::new(|line| rpc.req(line).map_err(Into::into), 4096)?;
++        let (r, w) = dial(ip, port)?;
++        let mnt = crate::aead_loop::finish_certified(r, w, agent, &profile, user)?;
++        mnt.set_read_timeout(MESH_READ_TIMEOUT_MS);
++        return bind_root(crate::devmnt::attach_as(&mnt, user, b"")?, target.as_bytes());
++    }
++    if !crate::devcons::iseve()? {
++        return Err(DENIED);
++    }
++    let uid = word()?.parse::<Uid>().map_err(|_| DENIED)?;
++    let floor = parse_u16(word()?)?;
++    let dir = word()?;
++    let receipt = word()?;
++    let witness = word()?;
++    if words.next().is_some()
++        || floor == 0
++        || ![dir, receipt, witness].iter().all(|p| p.starts_with('/'))
++    {
++        return Err(DENIED);
++    }
++    let key = file(witness, 32)?.try_into().map_err(|_| DENIED)?;
++    let expected = file(receipt, RECEIPT_LEN)?;
++    let ack = verify_receipt(&expected, &key).map_err(|_| DENIED)?;
++    if ack.crl.fields.current_epoch < floor {
++        return Err(DENIED);
++    }
++    let now = unix_seconds()?;
++    let pins = [ack.crl.signer];
++    let pair = Pair {
++        users: &file(&format!("{dir}/users"), directory::MAX_BODY)?,
++        signature: &file(&format!("{dir}/users.sig"), directory::HEADER_LEN)?,
++        policy: &file(&format!("{dir}/policy"), LIMITS.image_bytes)?,
++    };
++    let list = Publication {
++        crl: &file(&format!("{dir}/current.crl"), 1 << 20)?,
++        published_unix: ack.crl.published_unix,
++    };
++    let view = Authorized::verify(&pins, LIMITS, ack, pair, list, now).map_err(|_| DENIED)?;
++    let owner = Arc::new(Authority { ack, uid, user: user.to_vec(), issued: now });
++    let mut watch = Watch { receipt, expected, last: now };
++    let rpc = FactotumRpc::open(path.as_bytes(), b"", b"")?;
++    let mut agent = Agent { rpc, profile: &profile, view, owner, floor, done: None, secret: None };
++    let listener = MeshListener::announce(port)?;
++    let (mut r, mut w) = listener.accept()?;
++    drop(listener);
++    let result = serve(&mut agent, &mut watch, &mut *r, &mut *w);
++    r.close_chan();
++    w.close_chan();
++    result
++}

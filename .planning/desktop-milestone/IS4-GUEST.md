@@ -8,6 +8,8 @@ From the repository dev shell, with one QEMU gate at a time:
 R9_ACCEL=tcg bash gates/mesh/is4-live-a64.sh
 R9_IS4_TCP=1 R9_ACCEL=hvf bash gates/mesh/is4-live-a64.sh
 R9_IS4_DEPLOY=1 R9_IS4_TCP=1 R9_ACCEL=hvf bash gates/mesh/is4-live-a64.sh
+R9_IS4_NATIVE=1 R9_IS4_DEPLOY=1 R9_IS4_TCP=1 R9_ACCEL=hvf bash gates/mesh/is4-live-a64.sh
+bash gates/mesh/is4-clients.sh
 ```
 
 On Apple Silicon, `R9_ACCEL=hvf` is also supported. The script builds the normal ARM64 bootfs, copies it into a fresh run directory and bakes a separate test-only image. `R9_KERNEL_PKG` and `R9_BOOTFS_STAGE` may select the kernel package and already assembled staging tree from an earlier gate. The default run root is `target/gates/is4-live/`. Retain all boot logs and the matching revision and kernel package. The isolated [is4live program](../../sys/src/libstd_r9/examples/is4live/src/main.rs) uses synthetic local Noise peers and is not a general-purpose server.
@@ -28,6 +30,10 @@ Boot 3 launches `/bin/cpusrv serve-v2` and the `/bin/cpu` client on port 17010, 
 Boot 4 restores the latest receipt from the host before starting the import listener in a fresh guest. The client deliberately retains the original valid publication and original credential. The restarted server must refuse it and be reaped. The prior worker-backed checks still exercise active and detached registrations separately.
 
 ## Evidence and boundaries
+
+The five-boot run `target/gates/is4-live/run.AEdnAS` (`target/is4-native-integrated2.log`, ARM64 HVF kernel `a52a3ab1`) passed with 5,000 extra granted GIDs outside the local allowlist. Boot 5 used `#m/ctl` over loopback, mounted only `/usr/ada`, read `probe`, rejected an out-of-tree read, then stopped the export on the changed witness and rejected a second read. A clunk on the closed channel can log `client seal failed` during teardown.
+
+`is4-clients.sh` tests the desktop session and Android FFI runtime on a Unix host. The two clients open a private raw PTY backed by the real segmented Factotum RPC implementation, connect to the loopback cpusrv admission and sealed clone code, serve console I/O and disconnect on witnessed revocation. The shell and namespace use the host test fixture. This covers the Rust client paths, not a managed Android device or graphical presentation.
 
 The four-boot ARM64 HVF gate passed on kernel `5fe2ee40` (`target/gates/is4-live/run.xDSyZw/`, `target/is4-four-boots.log`). Boots 1–2 passed mounted TCP, worker revocation and both recovery checks. Boot 3 printed `is4-remote-cpu-ok`, rejected the other user and tree, read the sealed export and reported idle EOF after publication. The live and restarted import listeners both returned the protocol refusal. The supervisor reaped CPU PID 21 and import PIDs 53 and 96. Boot 4 refused the revoked client on a new listener and reaped PID 22. The CPU client now distinguishes cleanup of its own exportfs helper after clean inbound EOF from a helper that failed independently. All 57 host cpusrv tests passed.
 

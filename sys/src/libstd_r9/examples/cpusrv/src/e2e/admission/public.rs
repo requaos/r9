@@ -242,6 +242,70 @@ fn tcp_import_serves_only_the_configured_tree_and_mapped_uid() {
 
 #[test]
 fn tcp_profiles_reach_sealed_clone_and_revocation_closes_idle_call() {
+    cpu_peer(None);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+#[ignore = "run via gates/mesh/is4-clients.sh with the native peer binary"]
+fn desktop_and_android_profiles_close_on_witnessed_revocation() {
+    for kind in ["desktop", "android"] {
+        cpu_peer(Some(kind));
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn external_peer(kind: &str, port: u16, client: Resident) -> Box<dyn FnOnce()> {
+    use factotum::rpc::{FsState, rpc_read_with, rpc_write};
+    use rustix::{pty, termios};
+    use std::io::{Read, Write};
+
+    // The real clients open a file; a private raw PTY carries this fixture's short RPCs.
+    let master = pty::openpt(pty::OpenptFlags::RDWR | pty::OpenptFlags::NOCTTY).unwrap();
+    pty::grantpt(&master).unwrap();
+    pty::unlockpt(&master).unwrap();
+    let path = pty::ptsname(&master, Vec::new()).unwrap().into_string().unwrap();
+    let slave = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    let mut settings = termios::tcgetattr(&slave).unwrap();
+    settings.make_raw();
+    termios::tcsetattr(&slave, termios::OptionalActions::Now, &settings).unwrap();
+    let mut child = std::process::Command::new(std::env::var_os("R9_IS4_PEER").unwrap())
+        .args([kind, &port.to_string(), DOM, &path])
+        .spawn()
+        .unwrap();
+    let broker = std::thread::spawn(move || {
+        let mut io = fs::File::from(master);
+        let mut fid = FsState::new("glenda".into());
+        with_agent(client, 37, |ctx| {
+            let mut request = [0; 4096];
+            let mut reply = [0; 4096];
+            loop {
+                let n = io.read(&mut request).unwrap();
+                assert_ne!(n, 0);
+                rpc_write(&mut fid, &request[..n]).unwrap();
+                let n = rpc_read_with(
+                    &mut fid,
+                    ctx,
+                    &mut reply,
+                    Some(factotum::proto::noise_ik_v2::start),
+                )
+                .unwrap();
+                io.write_all(&reply[..n]).unwrap();
+                if reply[..n].starts_with(b"ok part \x50\0\0\0") {
+                    break;
+                }
+            }
+        });
+        (slave, io)
+    });
+    Box::new(move || {
+        let status = child.wait().unwrap();
+        assert!(status.success(), "interop peer failed: {status}");
+        drop(broker.join().unwrap());
+    })
+}
+
+fn cpu_peer(kind: Option<&str>) {
     let fixture = Fixture::new();
     let (profile, client, server, store, mut witness) = prepare(&fixture, Service::Cpu);
     assert!(profile.preflight("someone-else").is_err());
@@ -278,29 +342,52 @@ fn tcp_profiles_reach_sealed_clone_and_revocation_closes_idle_call() {
         running.shell.wait().unwrap();
         running.watch.stop()
     });
-    let mut tcp = TcpStream::connect(addr).unwrap();
-    tcp.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
-    let channel = with_agent(client, 37, |ctx| {
-        terminal::dial(&mut tcp, local_noise_v2(ctx, "glenda".into()), "cpu", "/mnt/cpu", "glenda")
-    })
-    .unwrap();
-    let term = channel
-        .bootstrap()
-        .finish("glenda", "reverse-aead msize=65536 cmd=rio\n", &mut tcp)
-        .unwrap();
-    let mut fake =
-        FakeClient { conn: None, seen: Arc::default(), written: Arc::default(), tree: None };
-    let (mut r, mut w, mut export) = fake.spawn_exportfs(&[]).unwrap();
-    crate::client::start_export(&mut r, &mut w, 65456).unwrap();
-    let pump = crate::pump::start_client_pump(
-        term,
-        Box::new(tcp.try_clone().unwrap()),
-        Box::new(tcp),
-        r,
-        w,
-    );
+    let finish: Box<dyn FnOnce()> = match kind {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Some(kind) => external_peer(kind, addr.port(), client),
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        Some(_) => unreachable!(),
+        None => {
+            let mut tcp = TcpStream::connect(addr).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+            let channel = with_agent(client, 37, |ctx| {
+                terminal::dial(
+                    &mut tcp,
+                    local_noise_v2(ctx, "glenda".into()),
+                    "cpu",
+                    "/mnt/cpu",
+                    "glenda",
+                )
+            })
+            .unwrap();
+            let term = channel
+                .bootstrap()
+                .finish("glenda", "reverse-aead msize=65536 cmd=rio\n", &mut tcp)
+                .unwrap();
+            let mut fake = FakeClient {
+                conn: None,
+                seen: Arc::default(),
+                written: Arc::default(),
+                tree: None,
+            };
+            let (mut r, mut w, mut export) = fake.spawn_exportfs(&[]).unwrap();
+            crate::client::start_export(&mut r, &mut w, 65456).unwrap();
+            let pump = crate::pump::start_client_pump(
+                term,
+                Box::new(tcp.try_clone().unwrap()),
+                Box::new(tcp),
+                r,
+                w,
+            );
+            Box::new(move || {
+                pump.inbound.join().unwrap().unwrap();
+                export.kill();
+            })
+        }
+    };
     waiting.recv_timeout(Duration::from_secs(8)).unwrap();
-    assert_eq!(log.lock().unwrap().cons.as_deref(), Some(b"terminal cons".as_slice()));
+    let expected: &[u8] = if kind.is_some() { b"" } else { b"terminal cons" };
+    assert_eq!(log.lock().unwrap().cons.as_deref(), Some(expected));
     let before = store.checkpoint().unwrap();
     let (_, bytes) = store
         .revoke_certificates(
@@ -316,10 +403,9 @@ fn tcp_profiles_reach_sealed_clone_and_revocation_closes_idle_call() {
         witness.acknowledge(before, &store, &[49; 32]).unwrap(),
     )
     .unwrap();
-    pump.inbound.join().unwrap().unwrap();
+    finish();
     release.send(()).unwrap();
     assert!(task.join().unwrap());
-    export.kill();
     let log = log.lock().unwrap();
     assert_eq!(log.after, Some(false));
     assert!(log.notes.contains(&(42, "hangup".into())));

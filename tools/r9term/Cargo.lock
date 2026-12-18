@@ -1646,6 +1646,7 @@ dependencies = [
  "meshsession",
  "pollster",
  "r9-9p",
+ "r9term-android-ffi",
  "r9term-draw",
  "r9term-proto",
  "r9term-vfs",

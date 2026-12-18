@@ -23,6 +23,9 @@ wgpu = { workspace = true, features = ["metal"] }
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 wgpu = { workspace = true }
 
+[dev-dependencies]
+r9term-android-ffi = { path = "../r9term-android-ffi" }
+
 [[bin]]
 name = "r9term-desktop"
 path = "src/main.rs"

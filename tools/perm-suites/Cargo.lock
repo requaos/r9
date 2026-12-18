@@ -487,6 +487,8 @@ dependencies = [
  "crypto",
  "ds",
  "miniz_oxide",
+ "r9-identity-store",
+ "r9-identity-transport",
  "r9-rbac",
  "smoltcp",
  "zeroize",
@@ -526,6 +528,18 @@ dependencies = [
  "r9-draw",
  "r9-venus",
 ]
+
+[[package]]
+name = "r9-identity-store"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "r9-rbac",
+]
+
+[[package]]
+name = "r9-identity-transport"
+version = "0.1.0"
 
 [[package]]
 name = "r9-rbac"
