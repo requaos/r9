@@ -249,6 +249,18 @@ fn cli_parses_migrate_move_drain_status() {
 }
 
 #[test]
+fn move_to_ip_port_targets_the_live_migration_path() {
+    assert!(migctl::control::is_live_endpoint("169.254.9.2:564"));
+    assert!(migctl::control::is_live_endpoint("127.0.0.1:564"));
+    assert!(!migctl::control::is_live_endpoint("aabbccddeeff00112233445566778899"));
+    assert!(!migctl::control::is_live_endpoint("auto"));
+    let args = migctl::control::live_migrate_args(42, "169.254.9.2:564");
+    assert_eq!(args, vec!["--migrate", "42", "--to", "169.254.9.2:564"]);
+    let cli = parse(&["move".to_string(), "42".to_string(), "--to".to_string(), "169.254.9.2:564".to_string()]).unwrap();
+    assert_eq!(cli.command, Command::Move { pid: 42, target: "169.254.9.2:564".into() });
+}
+
+#[test]
 fn fail_closed_crl_sec_flags_serial_overflow_and_ctl_injection() {
     // Missing explicit CRL file must fail closed in load_peers.
     let root = tempdir("failclosed");

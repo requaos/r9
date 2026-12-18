@@ -41,6 +41,9 @@ fn run(cli: Cli) -> Result<(), String> {
     match command {
         Command::Migrate { pid, target } | Command::Move { pid, target } => {
             let target = resolve_target(&options, &target)?;
+            if migctl::control::is_live_endpoint(&target) {
+                return live_migrate(pid, &target);
+            }
             let out = migctl::request_migrate(&PathBuf::from(&options.mig_root), pid, &target)?;
             print!("{out}");
             Ok(())
@@ -73,6 +76,19 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+fn live_migrate(pid: u32, target: &str) -> Result<(), String> {
+    let bin = std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name("migd"))
+        .filter(|path| path.exists())
+        .unwrap_or_else(|| PathBuf::from("migd"));
+    let status = std::process::Command::new(&bin)
+        .args(migctl::control::live_migrate_args(pid, target))
+        .status()
+        .map_err(|e| format!("{}: {e}", bin.display()))?;
+    if status.success() { Ok(()) } else { Err(format!("live migration failed: {status}")) }
 }
 
 fn drain(options: &Options, target: Option<String>, dry_run: bool) -> Result<(), String> {

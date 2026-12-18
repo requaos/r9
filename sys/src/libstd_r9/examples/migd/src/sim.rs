@@ -16,6 +16,7 @@ use port::migration_wire::{
     SEG_FLAG_WRITE, SnapFdPayload, SnapFdRecord, StatefulHandle, StatelessCap, TreclaimBatchHdr,
     VolatilityClass,
 };
+use port::proc_mig::{NsMountEntry, ProcSnapThread};
 
 use crate::engine::{
     BeginRequest, DirtyHarvest, GpuPayload, MigError, MigSource, MigTarget, ProcSnapshot,
@@ -154,6 +155,20 @@ impl SimProcess {
             },
         ];
 
+        let mut ns_blob = Vec::new();
+        for (mount_slot, (spec, point)) in
+            [(b"/srv/a".as_slice(), b"/a".as_slice()), (b"/srv/b", b"/b")].into_iter().enumerate()
+        {
+            NsMountEntry {
+                mount_slot: mount_slot as u32,
+                flags: 0,
+                spec: spec.to_vec(),
+                mount_point: point.to_vec(),
+            }
+            .encode(&mut ns_blob)
+            .expect("sim mount entry");
+        }
+
         let dirty: BTreeSet<u64> = ram.keys().copied().collect();
         Self {
             pid,
@@ -169,7 +184,7 @@ impl SimProcess {
             reaped: false,
             threads,
             fds,
-            ns_blob: vec![0u8; 64],
+            ns_blob,
             gpu: None,
             vm: None,
             mutate_rounds: BTreeSet::new(),
@@ -353,7 +368,14 @@ impl MigSource for SimProcess {
         if !self.frozen {
             return Err(MigError::Source("snapshot requires a frozen process".into()));
         }
-        let ureg_bytes: u32 = self.threads.iter().map(|_| 64u32).sum();
+        let ureg_bytes: u32 = self
+            .threads
+            .iter()
+            .map(|t| {
+                ProcSnapThread { slot: t.tid, regs: vec![t.tid as u8; 64], stack: vec![0u8; 512] }
+                    .wire_len() as u32
+            })
+            .sum();
         let header = ProcSnapHeader {
             arch: self.arch,
             proc_sec_flags: self.sec_flags,
