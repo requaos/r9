@@ -381,6 +381,17 @@ struct PteLeaves<'a> {
     proc: &'a Proc,
 }
 
+impl PteLeaves<'_> {
+    /// Mark a mapped writable-kind leaf present, writable and dirty so the
+    /// first harvest reports its initial contents before clearing.
+    fn mark_dirty(&self, va: usize) -> bool {
+        let Some((word, _)) = leaf_at(self.proc, va) else { return false };
+        let prev = word.fetch_or(PTE_P | PTE_WRITABLE | PTE_D, Ordering::AcqRel);
+        prev & PTE_P == PTE_P
+            && prev & (PTE_WRITABLE | PTE_D) != (PTE_WRITABLE | PTE_D)
+    }
+}
+
 impl DirtyLeaves for PteLeaves<'_> {
     fn leaf(&self, va: usize) -> Option<(u64, usize)> {
         leaf_at(self.proc, va).map(|(word, size)| (word.load(Ordering::Acquire), size))
@@ -496,6 +507,13 @@ fn kind_flags(kind: SegKind) -> (u16, VolatilityClass) {
 /// executable pages land as `READ|EXEC` + Immutable and never overlap a
 /// writable run.
 pub fn build_segment_descs(segments: Option<&Segments>) -> Vec<DirtySegmentDesc> {
+    build_segment_descs_extra(segments, &[])
+}
+
+fn build_segment_descs_extra(
+    segments: Option<&Segments>,
+    extra_attached: &[AttachedSeg],
+) -> Vec<DirtySegmentDesc> {
     let Some(segments) = segments else { return Vec::new() };
     let mut pages: BTreeMap<u64, (u16, VolatilityClass)> = BTreeMap::new();
 
@@ -522,7 +540,7 @@ pub fn build_segment_descs(segments: Option<&Segments>) -> Vec<DirtySegmentDesc>
     add_range(segments.heap.start(), segments.heap.end(), SEG_FLAG_READ | SEG_FLAG_WRITE);
     add_range(segments.stack.start(), segments.stack.end(), SEG_FLAG_READ | SEG_FLAG_WRITE);
     add_range(segments.tos.start(), segments.tos.end(), SEG_FLAG_READ | SEG_FLAG_WRITE);
-    for seg in &segments.attached {
+    for seg in segments.attached.iter().chain(extra_attached.iter()) {
         let mut flags = SEG_FLAG_READ;
         if !seg.ronly {
             flags |= SEG_FLAG_WRITE;
@@ -622,8 +640,11 @@ fn ms_to_ticks(ms: u64) -> u64 {
     if ms == 0 { 0 } else { ms.div_ceil(tick) }
 }
 
-fn capture_segments_layout(proc: &Proc) -> Result<MigSegmentsLayout> {
-    let descs = build_segment_descs(proc.segments.as_ref());
+fn capture_segments_layout(
+    proc: &Proc,
+    extra_attached: &[AttachedSeg],
+) -> Result<MigSegmentsLayout> {
+    let descs = build_segment_descs_extra(proc.segments.as_ref(), extra_attached);
     let (heap, stack, tos, entry) = match proc.segments.as_ref() {
         Some(s) => (
             (s.heap.start() as u64, s.heap.end() as u64),
@@ -661,12 +682,14 @@ fn capture_tos_page(proc: &Proc) -> Result<Vec<u8>> {
     Ok(page)
 }
 
-fn capture_private_stack(proc: &Proc) -> Vec<(u64, Vec<u8>)> {
+fn capture_private_stack(proc: &Proc, collect_stack: bool) -> Vec<(u64, Vec<u8>)> {
     let mut pages = Vec::new();
     let blocks = proc.mapping_log.block_count();
     for block in 0..blocks {
         proc.mapping_log.for_each_in_block_held(block, |rec: MappingRecord| {
-            if rec.kind != SegKind::Stack {
+            let is_stack =
+                rec.kind == SegKind::Attached || (collect_stack && rec.kind == SegKind::Stack);
+            if !is_stack {
                 return;
             }
             if rec.size == PAGE_SIZE_2M {
@@ -761,8 +784,8 @@ fn capture_member_thread(
         sleep_rem_ms,
         alarm_rem_ms,
         tos_page: capture_tos_page(proc)?,
-        private_stack_pages: if slot > 0 && !proc.stack_shared {
-            capture_private_stack(proc)
+        private_stack_pages: if slot > 0 {
+            capture_private_stack(proc, !proc.stack_shared)
         } else {
             Vec::new()
         },
@@ -781,12 +804,15 @@ struct CapturedFdMeta {
     qid: port::dat::Qid,
     path: Vec<u8>,
     offset: u64,
+    shared_off_id: usize,
     cexec: bool,
     untrusted: bool,
+    rclose: bool,
     mnt_fid: Option<u32>,
     sealed: bool,
     sealed_handle: Option<[u8; 8]>,
     pipe_end: Option<u8>,
+    pipe_snapshot: Option<(Vec<u8>, Vec<u8>, bool, bool)>,
 }
 
 struct CapturedFds {
@@ -837,14 +863,17 @@ fn capture_fds(
             } else {
                 None
             };
-            let pipe_end = if chan.dev == DEV_PIPE {
-                match chan.qid.path & 0x1f {
-                    1 => Some(0),
-                    2 => Some(1),
+            let (pipe_end, pipe_snapshot) = if chan.dev == DEV_PIPE {
+                let end = match chan.qid.path & 0x1f {
+                    1 => 0,
+                    2 => 1,
                     _ => return Err("proc_mig: unsupported local descriptor"),
-                }
+                };
+                let snapshot = port::devpipe::snapshot_queues(chan)
+                    .ok_or("proc_mig: pipe descriptor missing queue state")?;
+                (Some(end), Some(snapshot))
             } else {
-                None
+                (None, None)
             };
             metas.push(CapturedFdMeta {
                 fd,
@@ -854,33 +883,25 @@ fn capture_fds(
                 qid: chan.qid,
                 path: chan.path.clone(),
                 offset: chan.shared_offset(),
+                shared_off_id: chan.shared_offset_identity(),
                 cexec: chan.cexec,
                 untrusted: chan.untrusted_wire,
+                rclose: chan.rclose_active(),
                 mnt_fid,
                 sealed,
                 sealed_handle,
                 pipe_end,
+                pipe_snapshot,
             });
         }
     }
 
-    type OffsetGroupKey = (usize, u32, u64, u32, u8, u32, Vec<u8>, u64);
-    let mut offset_groups: BTreeMap<OffsetGroupKey, Vec<usize>> = BTreeMap::new();
+    let mut offset_groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (idx, meta) in metas.iter().enumerate() {
         if meta.dev == DEV_CONS {
             continue;
         }
-        let key = (
-            meta.dev,
-            meta.devno,
-            meta.qid.path,
-            meta.qid.vers,
-            meta.qid.typ,
-            meta.mode,
-            meta.path.clone(),
-            meta.offset,
-        );
-        offset_groups.entry(key).or_default().push(idx);
+        offset_groups.entry(meta.shared_off_id).or_default().push(idx);
     }
     let mut shared_off_ids = vec![0u32; metas.len()];
     let mut next_off_group = 1u32;
@@ -947,13 +968,17 @@ fn capture_fds(
                     next_pipe_group = next_pipe_group
                         .checked_add(1)
                         .ok_or("proc_mig: too many pipe groups")?;
+                    let snap = meta
+                        .pipe_snapshot
+                        .as_ref()
+                        .ok_or("proc_mig: pipe descriptor missing queue state")?;
                     pipe_ids.insert(pipe_key, id);
                     pipes.push(SnapPipeState {
                         pipe_group_id: id,
-                        end0_closed: false,
-                        end1_closed: false,
-                        q0: Vec::new(),
-                        q1: Vec::new(),
+                        end0_closed: snap.2,
+                        end1_closed: snap.3,
+                        q0: snap.0.clone(),
+                        q1: snap.1.clone(),
                     });
                     id
                 }
@@ -965,6 +990,9 @@ fn capture_fds(
         let mut chan_flags = 0u16;
         if meta.cexec {
             chan_flags |= FD_FLAG_CEXEC;
+        }
+        if meta.rclose {
+            chan_flags |= FD_FLAG_RCLOSE;
         }
         if meta.untrusted {
             chan_flags |= FD_FLAG_UNTRUSTED_WIRE;
@@ -1367,7 +1395,7 @@ fn restore_local_chan(
 fn apply_chan_aux(chan: &mut Chan, aux: Option<&SnapFdAux>, no_legacy: bool) -> Result<()> {
     let flags = aux.map(|a| a.chan_flags).unwrap_or(0);
     chan.cexec = flags & FD_FLAG_CEXEC != 0;
-    if flags & FD_FLAG_RCLOSE != 0 {
+    if flags & FD_FLAG_RCLOSE != 0 && !chan.rclose_active() {
         port::namec::mark_fd_state(chan, port::dat::ORCLOSE);
     }
     if flags & FD_FLAG_UNTRUSTED_WIRE != 0 {
@@ -1405,10 +1433,10 @@ fn restore_fds(
             return Err("proc_mig: duplicate snapshot fd aux");
         }
     }
-    let mut pipe_states = BTreeSet::new();
+    let mut pipe_states: BTreeMap<u32, &SnapPipeState> = BTreeMap::new();
     for pipe in &ext.pipes {
         pipe.validate()?;
-        if !pipe_states.insert(pipe.pipe_group_id) {
+        if pipe_states.insert(pipe.pipe_group_id, pipe).is_some() {
             return Err("proc_mig: duplicate snapshot pipe group");
         }
     }
@@ -1432,10 +1460,30 @@ fn restore_fds(
             if let Some(template) = off_templates.get(&shared_group) {
                 template.dup()
             } else {
-                restore_one_fd_chan(rec, aux, slash, dot, pgrp, env_group, &mut pipe_roots, no_legacy)?
+                restore_one_fd_chan(
+                    rec,
+                    aux,
+                    slash,
+                    dot,
+                    pgrp,
+                    env_group,
+                    &mut pipe_roots,
+                    &pipe_states,
+                    no_legacy,
+                )?
             }
         } else {
-            restore_one_fd_chan(rec, aux, slash, dot, pgrp, env_group, &mut pipe_roots, no_legacy)?
+            restore_one_fd_chan(
+                rec,
+                aux,
+                slash,
+                dot,
+                pgrp,
+                env_group,
+                &mut pipe_roots,
+                &pipe_states,
+                no_legacy,
+            )?
         };
         if let Err(err) = apply_chan_aux(&mut chan, aux, no_legacy) {
             port::namec::close_chan(&chan);
@@ -1477,6 +1525,7 @@ fn restore_one_fd_chan(
     pgrp: &Arc<Lock<Pgrp>>,
     env_group: &Arc<Lock<EnvGroup>>,
     pipe_roots: &mut BTreeMap<u32, Chan>,
+    pipe_states: &BTreeMap<u32, &SnapPipeState>,
     no_legacy: bool,
 ) -> Result<Chan> {
     let mode = rec.open_mode as u32;
@@ -1494,13 +1543,23 @@ fn restore_one_fd_chan(
                 if pipe_end > 1 {
                     return Err("proc_mig: invalid pipe end");
                 }
-                let root = match pipe_roots.get(&group_id) {
-                    Some(r) => r,
-                    None => {
-                        pipe_roots.insert(group_id, port::devpipe::attach());
-                        pipe_roots.get(&group_id).expect("inserted pipe root")
-                    }
-                };
+                let state = pipe_states
+                    .get(&group_id)
+                    .copied()
+                    .ok_or("proc_mig: unknown pipe group")?;
+                if (pipe_end == 0 && state.end0_closed) || (pipe_end == 1 && state.end1_closed) {
+                    return Err("proc_mig: pipe descriptor names a closed end");
+                }
+                if !pipe_roots.contains_key(&group_id) {
+                    let root = port::devpipe::attach_snapshot(
+                        &state.q0,
+                        &state.q1,
+                        state.end0_closed,
+                        state.end1_closed,
+                    )?;
+                    pipe_roots.insert(group_id, root);
+                }
+                let root = pipe_roots.get(&group_id).expect("inserted pipe root");
                 let name: &[u8] = if pipe_end == 0 { b"data" } else { b"data1" };
                 let walked = port::devpipe::walk(root, name)
                     .map_err(|_| "proc_mig: pipe walk failed")?;
@@ -1625,7 +1684,7 @@ fn validate_snapshot_thread(
     if meta.pending_notes.len() > NOTE_QUEUE_CAP {
         return Err("proc_mig: too many pending notes");
     }
-    if slot > 0 && meta.flags & THREAD_FLAG_RFSTACK == 0 {
+    if slot > 0 {
         for (page_no, page) in &meta.private_stack_pages {
             if page.len() != PAGE_SIZE_4K {
                 return Err("proc_mig: malformed private stack page");
@@ -1635,7 +1694,10 @@ fn validate_snapshot_thread(
                 .and_then(|p| p.checked_mul(PAGE_SIZE_4K))
                 .filter(|&va| va < USTACKTOP && va != TOS_PAGE_VA)
                 .ok_or("proc_mig: private stack page outside stack window")?;
-            if va < segments.stack.start() || va >= segments.stack.end() {
+            let in_stack = va >= segments.stack.start() && va < segments.stack.end();
+            let in_attached =
+                segments.attached.iter().any(|seg| va >= seg.base && va < seg.top);
+            if !in_stack && !in_attached {
                 return Err("proc_mig: private stack page outside stack segment");
             }
         }
@@ -1670,7 +1732,7 @@ fn restore_thread(
     let hz = crate::platform::q35::timer::tsc_hz().unwrap_or(0);
     restamp_tos_cyclefreq(&mut tos, hz)?;
     install_private_user_page(proc, TOS_PAGE_VA, SegKind::Tos, &tos)?;
-    if slot > 0 && meta.flags & THREAD_FLAG_RFSTACK == 0 {
+    if slot > 0 {
         for (page_no, page) in &meta.private_stack_pages {
             if page.len() != PAGE_SIZE_4K {
                 return Err("proc_mig: malformed private stack page");
@@ -1680,12 +1742,12 @@ fn restore_thread(
                 .and_then(|p| p.checked_mul(PAGE_SIZE_4K))
                 .filter(|&va| va < USTACKTOP && va != TOS_PAGE_VA)
                 .ok_or("proc_mig: private stack page outside stack window")?;
-            if let Some(segments) = proc.segments.as_ref()
-                && (va < segments.stack.start() || va >= segments.stack.end())
-            {
-                return Err("proc_mig: private stack page outside stack segment");
-            }
-            install_private_user_page(proc, va, SegKind::Stack, page)?;
+            let kind = proc
+                .segments
+                .as_ref()
+                .and_then(|segments| segments.classify(va))
+                .unwrap_or(SegKind::Stack);
+            install_private_user_page(proc, va, kind, page)?;
         }
     }
     let mut fpu = FpState::DEFAULT;
@@ -1713,6 +1775,7 @@ fn restore_thread(
     proc.context.rbx = frame as u64;
     proc.wake_pending.store(false, Ordering::Release);
     proc.freeze_interrupt.store(false, Ordering::Release);
+    proc.freeze_restart = false;
     proc.sleep_until = 0;
     proc.notify_handler = if meta.flags & THREAD_FLAG_HAS_NOTIFY_HANDLER != 0 {
         Some(meta.notify_handler)
@@ -1946,7 +2009,7 @@ impl ProcMigHooks for Hooks {
             let pages = mapped_pages(proc);
             let leaves = PteLeaves { proc };
             for &(vpage, _, _) in &pages {
-                if leaves.clear_dirty((vpage as usize) << 12, 0) {
+                if leaves.mark_dirty((vpage as usize) << 12) {
                     cleared = true;
                 }
             }
@@ -2008,7 +2071,7 @@ impl ProcMigHooks for Hooks {
                     }
                     ProcState::Blocked => {
                         p.frozen.store(FROZEN_IDLE, Ordering::Release);
-                        if p.blocked_in_kernel && p.sleep_until != 0 {
+                        if p.blocked_in_kernel && (p.sleep_until != 0 || p.cons_waiting) {
                             p.freeze_interrupt.store(true, Ordering::Release);
                             p.wake_pending.store(true, Ordering::Release);
                             p.state = ProcState::Ready;
@@ -2044,6 +2107,7 @@ impl ProcMigHooks for Hooks {
             }
             p.frozen.store(FROZEN_NONE, Ordering::Release);
             p.freeze_interrupt.store(false, Ordering::Release);
+            p.freeze_restart = false;
             if p.state == ProcState::Blocked {
                 // A wake that landed while frozen was held back; make the
                 // thread runnable so its syscall loop re-checks.
@@ -2616,6 +2680,12 @@ impl ProcMigHooks for Hooks {
                 && members.iter().any(|p| {
                     p.pid != pid && Arc::ptr_eq(&p.fd_group, &leader.fd_group)
                 });
+            let extra_attached: Vec<AttachedSeg> = members
+                .iter()
+                .filter(|p| p.pid != pid)
+                .filter_map(|p| p.segments.as_ref())
+                .flat_map(|s| s.attached.iter().cloned())
+                .collect();
             (
                 threads,
                 thread_ext,
@@ -2630,7 +2700,7 @@ impl ProcMigHooks for Hooks {
                 leader.dot.as_ref().map(|c| c.path.clone()).unwrap_or_default(),
                 leader.slash.as_ref().map(|c| c.path.clone()).unwrap_or_default(),
                 share_fgrp,
-                capture_segments_layout(leader)?,
+                capture_segments_layout(leader, &extra_attached)?,
             )
         };
 
@@ -2906,7 +2976,7 @@ fn wait_for_group_off_cpu(pid: u64) -> Result<bool> {
                 if p.blocked_in_kernel {
                     parked = false;
                     if p.state == ProcState::Blocked
-                        && p.sleep_until != 0
+                        && (p.sleep_until != 0 || p.cons_waiting)
                         && !p.freeze_interrupt.load(Ordering::Acquire)
                     {
                         p.freeze_interrupt.store(true, Ordering::Release);

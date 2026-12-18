@@ -36,7 +36,6 @@ if [ "${R9_MIG_IN_DEVSHELL:-0}" != "1" ]; then
 	for tool in qemu-system-aarch64 fdtput cargo python3; do
 		command -v "$tool" >/dev/null 2>&1 || missing=1
 	done
-	[ -n "${R9_MKPAQFS:-}" ] || missing=1
 	if [ "$missing" = "1" ]; then
 		command -v nix >/dev/null 2>&1 || err "qemu/fdtput/cargo/python3/mkpaqfs missing and nix is not on PATH"
 		exec nix develop "$ROOT" -c env R9_MIG_IN_DEVSHELL=1 "$SELF" "$@"
@@ -99,7 +98,18 @@ case "$R9_MIG_VENUE" in
 esac
 
 R9_QEMU="${R9_QEMU:-qemu-system-aarch64}"
-R9_MKPAQFS="${R9_MKPAQFS:-}"
+if [ -z "${R9_MKPAQFS:-}" ]; then
+	built="$ROOT/tools/r9-mkpaqfs/target/release/r9-mkpaqfs"
+	if [ -x "$built" ]; then
+		R9_MKPAQFS="$built"
+	elif command -v nix >/dev/null 2>&1; then
+		R9_MKPAQFS=$(nix build --no-link --print-out-paths "$ROOT#r9-mkpaqfs" 2>/dev/null)/bin/mkpaqfs || true
+	fi
+	if [ -z "${R9_MKPAQFS:-}" ] || [ ! -x "$R9_MKPAQFS" ]; then
+		cargo build --release --manifest-path "$ROOT/tools/r9-mkpaqfs/Cargo.toml" >/dev/null
+		R9_MKPAQFS="$built"
+	fi
+fi
 [ -n "$R9_MKPAQFS" ] && [ -x "$R9_MKPAQFS" ] || err "R9_MKPAQFS is not executable (run inside nix develop)"
 R9_DTB_SRC="${R9_DTB_SRC:-$ROOT/aarch64/lib/virt-gicv3.dtb}"
 [ -f "$R9_DTB_SRC" ] || err "DTB $R9_DTB_SRC missing"
@@ -161,7 +171,7 @@ done
 cat >> "$ROOTFS/rc/bin/cpurc" <<'RC'
 
 # mig gate: writable tmp, the L2 network namespace, and #P/cc
-/arm64/bin/ramfs /tmp
+/arm64/bin/ramfs -m /tmp
 /arm64/bin/bind -a '#l' /net
 /arm64/bin/bind -a '#I' /net
 /arm64/bin/bind -a '#l' /net.alt

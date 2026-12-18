@@ -2487,6 +2487,8 @@ pub struct Proc {
     /// `freeze_group` asks a sleeping `blocked_in_kernel` thread to leave
     /// `sys_sleep` at the ring-3 return boundary.
     pub freeze_interrupt: AtomicBool,
+    /// A console read unwound by a freeze: the syscall restarts at ring 3.
+    pub freeze_restart: bool,
     /// Sealed pages staged for lazy `#PF` decryption after migration.
     pub mig_aead_stage: Option<Arc<Lock<crate::proc_mig::AeadStageTable>>>,
     /// Remaining sleep requested when `freeze_interrupt` quiesced `sys_sleep`.
@@ -2579,6 +2581,7 @@ impl Proc {
             frozen: AtomicU8::new(0),
             is_mig_container: false,
             freeze_interrupt: AtomicBool::new(false),
+            freeze_restart: false,
             mig_aead_stage: None,
             sleep_rem_ms: 0,
             stack_shared: false,
@@ -4772,6 +4775,15 @@ pub fn note_pending() -> bool {
     }
 }
 
+/// devcons's migration-freeze probe: unwind a console read so its syscall
+/// restarts at the frozen ring-3 boundary.
+pub fn cons_freeze_pending() -> bool {
+    match current() {
+        Some(p) => p.freeze_restart,
+        None => false,
+    }
+}
+
 /// devproc's notepg latch: a live pid's note group.
 pub fn proc_noteid(pid: u64) -> Result<u64> {
     let node = LockNode::new();
@@ -4952,6 +4964,9 @@ pub fn cons_block_current() {
     // Resumed inside the syscall handler by the sched loop's swtch; this
     // proc is current again (the blocked_in_kernel resume path).
     cur.cons_waiting = false;
+    if cur.freeze_interrupt.swap(false, Ordering::AcqRel) {
+        cur.freeze_restart = true;
+    }
 }
 
 /// The tick's cons wake: ready every cons-waiting Blocked proc — the

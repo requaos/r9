@@ -1160,6 +1160,7 @@ pub(crate) fn exec_prologue_with_bootargs(
         block: proc::cons_block_current,
         post_group: proc::post_note_group_of_members,
         echo: cons_echo,
+        freeze_pending: proc::cons_freeze_pending,
     });
     // Register the DTB seed and timer jitter sources before the first
     // `/dev/random` read.

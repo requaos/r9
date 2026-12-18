@@ -226,8 +226,8 @@ aarch64/src/platform/virt/pl011.rs B:54,82,114,189,232
 aarch64/src/platform/virt/rtc.rs B:52
 aarch64/src/pre_mmu/util.rs B:45,58,86,105,123,172,183 F:168,181 A:35,92,101,114
 aarch64/src/pre_mmu/vminit.rs B:58,65,72,79,86,93,100,107,114,121,128,135,180,204,249,301,339,449,571,589,599,628,640,645 E:21 A:162
-aarch64/src/proc.rs B:599,825,846,863,898,935,967,1863,1907,1981,2066,2128,2171,2459,2595,2603,2671,2727,2815,2846,2916,2969,3037,3042,3050,3250,3293,4218,4273,4286,4327,4471,4493,4722,4735,4883,5776,5806,5844,6327,6401,6434,6467,6549 E:2663
-aarch64/src/proc_mig.rs B:87,541
+aarch64/src/proc.rs B:598,824,845,862,897,934,966,1875,1919,1993,2078,2140,2183,2487,2630,2638,2706,2762,2850,2881,2952,3013,3052,3117,3122,3130,3330,3373,4478,4533,4546,4587,4731,4753,4982,4995,5149,6113,6143,6181,6668,6743,6777,6810,6893 E:2698
+aarch64/src/proc_mig.rs B:106,609,644,895,973,1457,2038,2280,2482,2507,2508,2522,2527,2533,2561,2662,2679,2762,2874,2913,2925,3004
 aarch64/src/registers.rs B:336,359,372
 aarch64/src/sharedseg.rs B:346,367,382,389,405,512,974,1230,1236,1358,1367,1446,1522,1683,1705,1710,1788,1943,2027,2068,2221,2224
 aarch64/src/smp.rs B:209,214,225,234,249,273,289,403,451,519,534,572,588 E:279,436 A:167,257
@@ -292,7 +292,7 @@ tools/r9term/crates/r9term-android-ffi/src/android_host.rs B:246
 tools/r9term/crates/r9term-android-ffi/src/jni_bridge.rs B:130,393 A:91,110,143,154,166,185,203,217,234,253,270,341,354,364,376,412,434,446,476,488,502,518,531,548,568,583
 tools/r9term/crates/r9term-android-ffi/src/saf_fd.rs B:18,32,40 F:12
 tools/r9term/crates/r9term-android-ffi/src/surface_vk.rs B:351,364,412 F:345 I:335 E:323
-x86_64/src/aead_fault.rs B:23,38,42,61,80,104,108,123,138,166,169,185,194,208,253,263 F:33,99,157
+x86_64/src/aead_fault.rs B:23,38,42,61,80,104,108,123,138,240,261,264,295,302,311,325,370,380 F:33,99,252
 x86_64/src/allocator.rs B:23,59
 x86_64/src/cache.rs B:41,52
 x86_64/src/cpu.rs B:72,83,101,120,152,177,206,256,272,290,312,356,369,417,440,462 F:96,112,145,171,269,286,457
@@ -317,8 +317,8 @@ x86_64/src/platform/q35/netgate.rs B:251,270
 x86_64/src/platform/q35/pci.rs B:396,430,467,474,481,490,974,1112,1118,1124,1130,1136,1146,1153,1230,1235,1240,1245,1250,1255,1270,1491,1715,1764,1926,2104,2183,2247,2262,2503,2511,2558,2569,2578,2607,2729,2749,2774,2794,3040,3367
 x86_64/src/platform/q35/rtc.rs B:187
 x86_64/src/platform/q35/timer.rs B:144,175,209,230,239,445
-x86_64/src/proc.rs B:743,776,808,839,852,879,885,894,1041,1142,1151,1178,1217,1290,1308,1350,1368,1385,1397,1405,1413,1592,1645,1660,1683,1950,1963,1980,2008,2018,2026,2067,2097,2120,2142,3103,3137,3140,3155,3517,3525,3672,3780,3819,3902,3961,4046,4249,5198,5521,5982,6008,6452,6546,6620,6757,6926,6956,7000,7331,7361,7642,7661,7668,7672,7697,7724,7734,7738,7848,7880,8015 F:3871,3884 E:1585,1609 A:3870
-x86_64/src/proc_mig.rs B:85,534
+x86_64/src/proc.rs B:742,775,807,838,851,878,884,893,1040,1141,1150,1177,1216,1289,1307,1349,1367,1384,1396,1404,1412,1591,1644,1659,1682,1949,1962,1979,2007,2017,2025,2066,2096,2119,2141,3110,3144,3147,3162,3571,3579,3726,3834,3873,3958,4025,4056,4142,4345,5480,5809,6270,6296,6740,6834,6908,7045,7214,7244,7288,7688,7718,7999,8018,8025,8029,8054,8081,8091,8095,8207,8239,8374 F:3927,3940 E:1584,1608 A:3926
+x86_64/src/proc_mig.rs B:160,168,176,367,727,1664
 x86_64/src/seg.rs B:254,396,427 F:250,390,423
 x86_64/src/sharedseg.rs B:346,354,362,380,487,1256,1387,1727,2098,2170,2174,2241,2275,2278,2382,2393,2524,2593
 x86_64/src/smp.rs B:146,184,190,201,312,330,352,372,410,422 E:115
@@ -2435,3 +2435,49 @@ block is published.  Counts: aarch64 lint-visible blocks 198 → 200 (+2
 `// SAFETY:` annotations); x86_64 and the portable crates are unchanged.
 
 </details>
+
+## General-purpose live process migration delta (Wave 1/2, 2026-12-18)
+
+The migration backends add **27** audited blocks: 21 in `aarch64/` (20 in
+`proc_mig.rs`, 1 in `proc.rs`) and 6 in `x86_64/` (4 in `proc_mig.rs`,
+1 in `aead_fault.rs`, 1 in `proc.rs`).  No new unsafe fn, unsafe impl,
+extern block, trait, attribute or fn pointer type is added; the widened
+`x86_64/src/proc.rs::first_entry` visibility changes no site.  The portable
+crates (`port/`, `ds/`, `crypto/`, `migd/`, `migctl/`, `migwork/`) remain
+`#![forbid(unsafe_code)]` and add zero unsafe sites.
+
+| File:line | Target Arch | Invariant & Safety Justification |
+|---|---|---|
+| `aarch64/src/proc_mig.rs:609` | `aarch64` | `read_phys_page` copies exactly one 4 KiB resident frozen frame through its `KZERO+PA` read/write alias into a disjoint caller page. |
+| `aarch64/src/proc_mig.rs:895` | `aarch64` | `install_private_page` copies exactly one 4 KiB page through the `KZERO+PA` alias of a freshly allocated, exclusively owned frame. |
+| `aarch64/src/proc_mig.rs:973` | `aarch64` | `plant_thread_frame` writes one `TrapFrame` at `kstack_top - sizeof(TrapFrame)` inside the frozen off-CPU container's mapped top kernel-stack page; the container is exclusively owned by this restore. |
+| `aarch64/src/proc_mig.rs:1457` | `aarch64` | `reap_created_sibling` dereferences the frozen sibling marked `Moribund` under `PROC_TABLE`; the slot is not reused until `free_dead_slot` runs after `unwind_frozen_member` outside the lock. |
+| `aarch64/src/proc_mig.rs:2038` | `aarch64` | `read_proc_mem` views exactly one 4 KiB resident frame through its `KZERO+PA` alias into a disjoint destination page while the process is frozen. |
+| `aarch64/src/proc_mig.rs:2280` | `aarch64` | `restore_proc_snap` reads the frozen leader container pointer resolved under `PROC_TABLE`; the container is off-CPU and owned by the serialized restore, with no table lock held. |
+| `aarch64/src/proc_mig.rs:2522` | `aarch64` | `restore_proc_snap` mutates the freshly allocated frozen sibling container pointer; it is off-CPU, never enqueued and owned by this restore. |
+| `aarch64/src/proc_mig.rs:2507` | `aarch64` | `restore_proc_snap` mutably borrows the frozen leader container for `rfmem_join`; the table slot is frozen and no lock is held. |
+| `aarch64/src/proc_mig.rs:2508` | `aarch64` | `restore_proc_snap` mutably borrows the distinct frozen sibling slot for `rfmem_join`; the two `PROC_TABLE` slots are distinct and off-CPU. |
+| `aarch64/src/proc_mig.rs:2522` | `aarch64` | `restore_proc_snap` mutably borrows the frozen sibling container being constructed off-CPU for `rfork_share_mapping`; the leader frame is pinned by the frozen group's mapping record. |
+| `aarch64/src/proc_mig.rs:2527` | `aarch64` | `restore_proc_snap` mutably borrows the frozen sibling container for `restore_one_thread`; its fields are exclusively owned while frozen in `PROC_TABLE`. |
+| `aarch64/src/proc_mig.rs:2533` | `aarch64` | `restore_proc_snap` mutably borrows the frozen leader container to install its groups and thread state; it is off-CPU and owned by this restore. |
+| `aarch64/src/proc_mig.rs:2561` | `aarch64` | `restore_proc_snap` rollback mutably borrows the frozen leader container resolved by pid to leave its `RFMEM` family; no table lock is held and the container is off-CPU. |
+| `aarch64/src/proc_mig.rs:2662` | `aarch64` | `write_proc_mem` copies exactly one 4 KiB page through the `KZERO+PA` alias of a freshly allocated exclusively owned frame. |
+| `aarch64/src/proc_mig.rs:2679` | `aarch64` | `write_proc_mem` mutably borrows the frozen container pointer for its serialized mapping-log update; the container is off-CPU and cannot be reaped while `MIG_MUTATE` serializes container writes. |
+| `aarch64/src/proc_mig.rs:2762` | `aarch64` | `stage_aead_page` copies exactly one 4 KiB ciphertext page through the `KZERO+PA` alias of a freshly allocated exclusively owned frame. |
+| `aarch64/src/proc_mig.rs:2874` | `aarch64` | `reap_frozen_group` dereferences each frozen off-CPU member pointer after it was marked `Moribund` under `PROC_TABLE`; the slot is not reused until `free_dead_slot` after `unwind_frozen_member` outside the lock. |
+| `aarch64/src/proc_mig.rs:2913` | `aarch64` | `map_proc_user` dereferences the frozen migration container's pagealloc'd root table for `map_to` (temp-recursive inactive-table dance); the container is off-CPU and its construction invariant keeps the root allocated. |
+| `aarch64/src/proc_mig.rs:2925` | `aarch64` | `zeroize_and_release_frame` volatile-zeroes the retired frame through its `KZERO+PA` alias before returning the frame to the allocator. |
+| `aarch64/src/proc_mig.rs:3004` | `aarch64` | `unwind_frozen_member` dereferences the frozen container's pagealloc'd root table to free its intermediate user tables after every leaf was cleared. |
+| `aarch64/src/proc.rs:3052` | `aarch64` | `park_if_frozen_el0` switches to this CPU's seeded scheduler context with the frozen proc's `PROC_TABLE`-resident context; no lock is held, IRQs are masked, and `blocked_in_kernel` is false. |
+| `x86_64/src/proc_mig.rs:160` | `x86_64` | `zeroize_and_free_page` zeroes exactly one owned 4 KiB frame removed from every table, log and stage before freeing it. |
+| `x86_64/src/proc_mig.rs:168` | `x86_64` | `write_frame` copies one validated 4 KiB page into a freshly allocated exclusively owned frame through its kernel alias. |
+| `x86_64/src/proc_mig.rs:176` | `x86_64` | `read_frame_into` reads exactly one resident or owned 4 KiB frame through its kernel alias into the caller's slice under the frozen-proc/no-evict discipline. |
+| `x86_64/src/proc_mig.rs:1664` | `x86_64` | `plant_thread_frame` writes one `Ureg` into the frozen migration container's recorded top kernel-stack page at `top_pa + PAGE_SIZE - sizeof(Ureg)`; the 184-byte range is aligned inside that page and exclusively owned under `MIG_MUTATE` until first ring-3 entry. |
+| `x86_64/src/aead_fault.rs:240` | `x86_64` | `decrypt_mig_page` commits the decrypted plaintext into the staged, exclusively owned 4 KiB frame via `commit_page`; `plain` is a disjoint stack page. |
+| `x86_64/src/proc.rs:4056` | `x86_64` | `park_frozen_ret_boundary` switches from the frozen syscall-return boundary using the proc's `PROC_TABLE`-resident context and the CPU's seeded `sched_context()`; no lock is held and `blocked_in_kernel` is false. |
+
+Existing sites whose lines moved or whose rows are refreshed by the merge:
+`aarch64/src/proc_mig.rs:644` (`collect_threads` 280-byte frame copy),
+`aarch64/src/proc_mig.rs:106` (`with_leaf`), `x86_64/src/proc_mig.rs:367`
+(`leaf_at`), `x86_64/src/proc_mig.rs:727` (`capture_member_thread` 184-byte
+saved `Ureg` copy from a frozen member's off-CPU kstack).

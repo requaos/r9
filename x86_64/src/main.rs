@@ -1000,6 +1000,7 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
         block: proc::cons_block_current,
         post_group: proc::post_note_group_of_members,
         echo: cons_echo,
+        freeze_pending: proc::cons_freeze_pending,
     });
 
     // The kernel-seeded ROOT env group — the ONE mechanism replacing

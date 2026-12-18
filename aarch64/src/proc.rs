@@ -377,7 +377,7 @@ pub(crate) fn aout_shaped(
 /// — the evictor is the only path that frees it.  A data page the proc has
 /// written is not in the cache any more (`PageCache::mark_data_dirty`), so
 /// this is false for it.
-fn frame_is_cached(
+pub(crate) fn frame_is_cached(
     segments: Option<&Segments>,
     image_id: Option<u32>,
     pid: u64,
@@ -1459,6 +1459,8 @@ pub struct Proc {
     pub frozen: AtomicU8,
     /// A frozen process parked with `blocked_in_kernel == false`.
     pub freeze_interrupt: AtomicBool,
+    /// A console read unwound by a freeze: the syscall restarts at EL0.
+    pub freeze_restart: bool,
     /// Remaining sleep time recorded when a freeze interrupt wakes `sleep`.
     pub sleep_rem_ms: u64,
     /// True while blocked inside `sys_sleep`.
@@ -1577,6 +1579,7 @@ impl Proc {
             mm_epoch: AtomicU64::new(1),
             frozen: AtomicU8::new(0),
             freeze_interrupt: AtomicBool::new(false),
+            freeze_restart: false,
             sleep_rem_ms: 0,
             in_sleep: false,
             is_mig_container: false,
@@ -3972,6 +3975,15 @@ pub fn note_pending() -> bool {
     }
 }
 
+/// devcons's migration-freeze probe: unwind a console read so its syscall
+/// restarts at the frozen EL0 boundary.
+pub fn cons_freeze_pending() -> bool {
+    match current() {
+        Some(p) => p.freeze_restart,
+        None => false,
+    }
+}
+
 /// devproc's notepg latch: a live pid's note group.
 pub fn proc_noteid(pid: u64) -> Result<u64> {
     let node = LockNode::new();
@@ -4154,6 +4166,9 @@ pub fn cons_block_current() {
     // Resumed inside the syscall handler by the sched loop's swtch; this
     // proc is current again (the blocked_in_kernel resume path).
     cur.cons_waiting = false;
+    if cur.freeze_interrupt.swap(false, Ordering::AcqRel) {
+        cur.freeze_restart = true;
+    }
 }
 
 /// The tick's cons wake: ready every cons-waiting Blocked proc —
@@ -4446,9 +4461,13 @@ pub(crate) fn rfork_share_mapping(child: &mut Proc, rec: &MappingRecord) -> Resu
             cache.mark_data_dirty(PhysAddr::new(rec.phys as u64));
         }
     }
-    // The record's own leaf: read-write for the RFMEM kinds, read-only
-    // for a shared `SG_RONLY` segment's page.
-    let entry = rec.kind.entry().with_phys_addr(PhysAddr::new(rec.phys as u64));
+    // The record's own leaf: executable read-only for text, read-only for
+    // a shared `SG_RONLY` segment's page, read-write for the RFMEM kinds.
+    let entry = match rec.kind {
+        SegKind::Text => Entry::ro_user_text(),
+        _ => rec.kind.entry(),
+    }
+    .with_phys_addr(PhysAddr::new(rec.phys as u64));
     // SAFETY: child.root_table names the child's pagealloc'd root table
     // (the construction invariant) — an INACTIVE table edited through its
     // KZERO+PA alias via map_to's temp-recursive dance.  The child is
@@ -5838,6 +5857,7 @@ mod husk_sweep_tests {
 
     #[test]
     fn rfork_namespace_split_closes_replaced_pgrp_mount_chans() {
+        let _alone = crate::proc::gate_tests_alone();
         let (slot, _pid) = super::test_support::mock_in_table("rfork-ns-split");
         let mut proc = {
             let node = LockNode::new();
@@ -5999,6 +6019,7 @@ mod parent_ref_tests {
     /// swept out of its slot), not an empty slot, not a dead parent.
     #[test]
     fn a_wait_record_reaches_the_parent_it_names_and_nobody_else() {
+        let _alone = crate::proc::gate_tests_alone();
         let (slot, pid) = mock_in_table("waitparent");
         let id = ParentRef { slot, pid };
         set_state(slot, pid, ProcState::Blocked);
@@ -6332,6 +6353,7 @@ mod sweep_tests {
     /// Fork beyond the table capacity by reusing reaped slots.
     #[test]
     fn slots_are_used_again_past_the_table_size() {
+        let _alone = crate::proc::gate_tests_alone();
         let mut last = (0, 0);
         for _ in 0..MAX_PROCS + 100 {
             last = birth_and_death("sweeptest");
@@ -6347,6 +6369,7 @@ mod sweep_tests {
     /// left as it is.
     #[test]
     fn the_sweep_frees_a_slot_only_for_the_pid_that_died_in_it() {
+        let _alone = crate::proc::gate_tests_alone();
         let (slot, pid) = mock_in_table("not-yours");
         free_dead_slot(slot, pid.wrapping_add(1));
         assert!(slot_names(slot, pid), "a ref with another pid frees nothing");
@@ -6362,6 +6385,7 @@ mod sweep_tests {
     /// never a note waiting where the slot's next occupant would find it.
     #[test]
     fn a_note_to_a_dead_process_fails() {
+        let _alone = crate::proc::gate_tests_alone();
         let (slot, pid) = mock_in_table("deadnote");
         set_state(slot, pid, ProcState::Moribund);
         assert_eq!(post_note(pid, b"intr"), Err("devproc: no such process"));
@@ -6375,6 +6399,7 @@ mod sweep_tests {
     /// test's own mock lands there — is not this child's parent.
     #[test]
     fn a_wait_record_after_the_sweep_reaches_no_one() {
+        let _alone = crate::proc::gate_tests_alone();
         let (slot, pid) = mock_in_table("swept-parent");
         let id = ParentRef { slot, pid };
         set_state(slot, pid, ProcState::Moribund);
@@ -6708,6 +6733,7 @@ mod attach_tests {
     /// tables; x86_64's pin carries the walk, and the gates carry both.)
     #[test]
     fn rfstack_makes_the_running_segment_shared_and_a_failed_fork_undoes_it() {
+        let _alone = crate::proc::gate_tests_alone();
         let mut segments = image();
         segments.attached.push(segment_in(&segments, Class::Memory, SG_CEXEC, 0x3000_0000, 4));
         segments.attached.push(segment_in(&segments, Class::Memory, SG_CEXEC, 0x3100_0000, 1));
@@ -6743,6 +6769,7 @@ mod attach_tests {
     /// a range inside one; the image's own classification is unchanged.
     #[test]
     fn an_attached_segment_classifies_by_its_attribute() {
+        let _alone = crate::proc::gate_tests_alone();
         let mut segments = image();
         segments.attached.push(segment_in(&segments, Class::Memory, SG_RONLY, 0x3000_0000, 1));
         let (slot, pid, proc) = mock_with(segments);
@@ -6855,6 +6882,7 @@ mod attach_tests {
     /// (the failed exec's path), and the last sharer's release frees it.
     #[test]
     fn the_records_of_the_survivors_come_off_the_log_and_a_shared_frame_stays() {
+        let _alone = crate::proc::gate_tests_alone();
         let mut segments = image();
         let kept = segment_in(&segments, Class::Memory, 0, 0x3000_0000, 3);
         let gone = segment_in(&segments, Class::Shared, SG_CEXEC, 0x4000_0000, 1);
@@ -6916,6 +6944,7 @@ mod attach_tests {
     /// `pipe_wake` transitions a blocked kproc back to Ready.
     #[test]
     fn seed_kernel_context_and_kproc_wake_work_without_dev_churn() {
+        let _alone = crate::proc::gate_tests_alone();
         let (slot, pid) = super::test_support::mock_in_table("testkproc");
         let entry_addr = dummy_kproc_entry as *const () as u64;
         {
@@ -6969,6 +6998,7 @@ mod name_tests {
     /// Plan 9's field cut this name at 27 characters.
     #[test]
     fn a_name_longer_than_the_old_field_is_kept_whole() {
+        let _alone = crate::proc::gate_tests_alone();
         let long = "a-program-whose-name-outgrows-plan-9s-old-field";
         assert_eq!(kept_name(long).0, long, "the whole name, not its first 27 characters");
     }
@@ -6978,6 +7008,7 @@ mod name_tests {
     /// itself.
     #[test]
     fn a_name_cut_at_the_bound_ends_on_a_character_boundary() {
+        let _alone = crate::proc::gate_tests_alone();
         let bound = port::namec::PATHMAX;
         let exact = kept_name(&"b".repeat(bound));
         assert_eq!(exact, ("b".repeat(bound), bound), "a name of exactly the bound is kept whole");
@@ -7005,6 +7036,7 @@ mod proc_info_tests {
     /// live lends nothing.
     #[test]
     fn the_info_hook_lends_the_name_and_the_arguments() {
+        let _alone = crate::proc::gate_tests_alone();
         let (slot, pid) = mock_in_table("a-long-program-name");
         {
             let node = LockNode::new();
@@ -7065,6 +7097,7 @@ mod note_group_tests {
 
     #[test]
     fn a_group_note_reaches_every_live_user_member_but_the_writer() {
+        let _alone = crate::proc::gate_tests_alone();
         let mocks: Vec<(u16, u64)> = ["writer", "member", "other", "kproc", "dying", "outsider"]
             .into_iter()
             .map(mock_in_table)
@@ -7153,6 +7186,7 @@ mod sched_note_tests {
 
     #[test]
     fn pick_next_returns_bare_return_without_notes() {
+        let _alone = crate::proc::gate_tests_alone();
         let (slot, pid) = mock_in_table("sched-note-fast");
         let frame = ready_to_pick(slot, pid);
         let picked = pick_and_release(slot, pid);
@@ -7165,6 +7199,7 @@ mod sched_note_tests {
 
     #[test]
     fn pick_next_returns_with_notes_when_a_ready_proc_has_one() {
+        let _alone = crate::proc::gate_tests_alone();
         let (slot, pid) = mock_in_table("sched-note-pending");
         let frame = ready_to_pick(slot, pid);
         post_note(pid, b"r9: note while ready").expect("a Ready proc takes a note");
@@ -7190,6 +7225,7 @@ mod exit_probe_tests {
 
     #[test]
     fn the_all_exited_probe_ignores_kernel_workers() {
+        let _alone = crate::proc::gate_tests_alone();
         let (user_slot, _user_pid) = mock_in_table("exit-probe-user");
         let (kproc_slot, _kproc_pid) = mock_in_table("exit-probe-pager");
         {
@@ -7217,6 +7253,7 @@ mod exit_probe_tests {
 
     #[test]
     fn partial_remap_attached_pages_failure_unwinds_reinserted_records() {
+        let _alone = crate::proc::gate_tests_alone();
         use super::{MappingRecord, SegKind};
         let (slot, _pid) = mock_in_table("remap-unwind");
         let mut proc = {

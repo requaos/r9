@@ -280,6 +280,17 @@ impl Chan {
         self.shared_off.load(Ordering::Relaxed)
     }
 
+    /// Identity of the shared offset cell: equal for dup/fork siblings,
+    /// distinct for independent opens of the same file.
+    pub fn shared_offset_identity(&self) -> usize {
+        Arc::as_ptr(&self.shared_off) as usize
+    }
+
+    /// Whether closer must run ORCLOSE for this chan's last reference.
+    pub fn rclose_active(&self) -> bool {
+        self.rclose.is_some()
+    }
+
     /// The devmnt 9P session on this chan (sys_mount's lookup).
     /// Set only by devmnt::fversion (in-crate); read cross-crate here.
     pub fn mnt_session(&self) -> Option<Arc<crate::devmnt::Mnt>> {

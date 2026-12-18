@@ -243,6 +243,12 @@ pub(crate) fn dispatch_proc(n: u64, frame: &mut Ureg, proc: &mut Proc) -> bool {
     if n == NOTED && result != -1i64 as u64 {
         return true;
     }
+    if proc.freeze_restart {
+        proc.freeze_restart = false;
+        frame.pc = frame.pc.wrapping_sub(2);
+        frame.bp = n;
+        return false;
+    }
     // EXITS never reaches here (it parks divergent); every other
     // handler's result rides frame.ax back to user AX.
     frame.ax = result;
@@ -473,6 +479,9 @@ fn sys_pread(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         }
     };
     proc.fd_op_done(fd, chan);
+    if proc.freeze_restart {
+        return 0;
+    }
     match result {
         Ok(read) => read,
         Err(msg) => err(proc, msg),

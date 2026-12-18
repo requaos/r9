@@ -638,7 +638,12 @@ class Orchestrator:
             raise MigError(f"[node-b] r9-rebuild check reply: {rebuild!r}; log={log!r}")
         if "NET-B-DONE" not in log or self.args.node_b_ip not in log:
             raise MigError(f"[node-b] network configuration failed: {log!r}")
-        if "PING-B-A-DONE" not in log or "rtt" not in log:
+        if (
+            "PING-B-A-DONE" not in log
+            or "time=" not in log
+            or "1 packets received" not in log
+            or "0 packets received" in log
+        ):
             raise MigError(f"[node-b] L2 ping to node-a failed: {log!r}")
         if "MIGD-ALIVE" not in log:
             raise MigError(f"[node-b] migd did not stay alive: {log!r}")
@@ -654,7 +659,7 @@ class Orchestrator:
             text = line.strip()
             if text.startswith("sessions=") or text.startswith("OK sysname=node-b "):
                 print(f"== [4/9] node-b {text}")
-            if "rtt" in text:
+            if "time=" in text:
                 print(f"== L2 {self.args.venue}: node-b -> {self.args.node_a_ip}: {text}")
         print(f"== node-b net {self.args.node_b_ip}/16 (ipselftab ok)")
         print(

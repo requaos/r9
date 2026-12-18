@@ -233,24 +233,47 @@ impl Pipe {
     }
 }
 
-/// attach: a FRESH pipe pair per attach (9k's pipeattach — two attaches
-/// never share).  Returns the pipe root dir chan carrying the Arc (the
-/// walk/open path clones it onto the end chans).
-pub fn attach() -> Chan {
-    let id = next_pipe_id();
-    let pipe = Arc::new(Lock::new(
-        "pipe",
-        Pipe {
-            q: [PipeQueue::new(), PipeQueue::new()],
-            qref: [0, 0],
-            id,
-            mnt_session: [None, None],
-        },
-    ));
+/// Snapshot a pipe chan's shared queues and closed-end flags.
+pub fn snapshot_queues(c: &Chan) -> Option<(Vec<u8>, Vec<u8>, bool, bool)> {
+    let pipe = c.pipe.as_ref()?;
+    let node = LockNode::new();
+    let guard = pipe.lock(&node);
+    Some(guard.snapshot_queues())
+}
+
+fn wrap_pipe(pipe: Pipe) -> Chan {
+    let id = pipe.id;
+    let pipe = Arc::new(Lock::new("pipe", pipe));
     let mut c = Chan::new(DEV_PIPE, Qid { path: (id << 5) | QDIR, vers: 0, typ: QTDIR }, 0);
     c.pipe = Some(pipe);
     c.path = b"#|".to_vec();
     c
+}
+
+/// attach: a FRESH pipe pair per attach (9k's pipeattach — two attaches
+/// never share).  Returns the pipe root dir chan carrying the Arc (the
+/// walk/open path clones it onto the end chans).
+pub fn attach() -> Chan {
+    wrap_pipe(Pipe {
+        q: [PipeQueue::new(), PipeQueue::new()],
+        qref: [0, 0],
+        id: next_pipe_id(),
+        mnt_session: [None, None],
+    })
+}
+
+/// Attach a pipe pair reconstructed from a snapshot's queues and closed
+/// ends.  The open-end counts start at zero so the restored descriptors'
+/// opens establish the exact qref counts.
+pub fn attach_snapshot(
+    q0: &[u8],
+    q1: &[u8],
+    end0_closed: bool,
+    end1_closed: bool,
+) -> Result<Chan> {
+    let mut pipe = Pipe::from_snapshot(q0, q1, end0_closed, end1_closed)?;
+    pipe.qref = [0, 0];
+    Ok(wrap_pipe(pipe))
 }
 
 /// The chan's end (0 for `data`, 1 for `data1`) from its qid tag, or

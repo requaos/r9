@@ -18,7 +18,7 @@
 //! per-proc `frozen` cell and the parked `TrapFrame` image, exactly as
 //! the x86_64 sibling does.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -114,6 +114,21 @@ trait DirtyLeaves {
 
 struct Aarch64Leaves<'a> {
     proc: &'a Proc,
+}
+
+impl Aarch64Leaves<'_> {
+    /// Make a mapped Data leaf writable so the first harvest reports and
+    /// re-protects it (initialised data starts read-only from exec).
+    fn mark_dirty(&self, va: usize) -> bool {
+        with_leaf(self.proc, va, |entry, _| {
+            if entry.0 & ENTRY_VALID != ENTRY_VALID || entry.0 & ENTRY_AP_RO == 0 {
+                return false;
+            }
+            *entry = Entry(entry.0 & !ENTRY_AP_RO);
+            true
+        })
+        .unwrap_or(false)
+    }
 }
 
 impl DirtyLeaves for Aarch64Leaves<'_> {
@@ -237,6 +252,13 @@ fn kind_flags(kind: SegKind) -> (u16, VolatilityClass) {
 /// shape): image pages by their resolved kind, then heap/stack/Tos and
 /// every attached segment.
 pub fn build_segment_descs(segments: Option<&Segments>) -> Vec<DirtySegmentDesc> {
+    build_segment_descs_extra(segments, &[])
+}
+
+fn build_segment_descs_extra(
+    segments: Option<&Segments>,
+    extra_attached: &[AttachedSeg],
+) -> Vec<DirtySegmentDesc> {
     let Some(segments) = segments else { return Vec::new() };
     let mut pages: BTreeMap<u64, (u16, VolatilityClass)> = BTreeMap::new();
 
@@ -263,7 +285,7 @@ pub fn build_segment_descs(segments: Option<&Segments>) -> Vec<DirtySegmentDesc>
     add_range(segments.heap.start(), segments.heap.end(), SEG_FLAG_READ | SEG_FLAG_WRITE);
     add_range(segments.stack.start(), segments.stack.end(), SEG_FLAG_READ | SEG_FLAG_WRITE);
     add_range(segments.tos.start(), segments.tos.end(), SEG_FLAG_READ | SEG_FLAG_WRITE);
-    for seg in &segments.attached {
+    for seg in segments.attached.iter().chain(extra_attached.iter()) {
         let mut flags = SEG_FLAG_READ;
         if !seg.ronly {
             flags |= SEG_FLAG_WRITE;
@@ -491,18 +513,20 @@ pub(crate) fn segments_from_layout(layout: &MigSegmentsLayout) -> Result<Segment
             pieces = next;
         }
         let flags = d.seg_flags;
-        let is_attached = (flags & SEG_FLAG_SHARED) != 0
-            || ((flags & SEG_FLAG_READ) != 0
-                && (flags & SEG_FLAG_WRITE) == 0
-                && (flags & SEG_FLAG_EXEC) == 0
-                && d.volatility == VolatilityClass::Volatile);
+        let read_only_volatile = (flags & SEG_FLAG_READ) != 0
+            && (flags & SEG_FLAG_WRITE) == 0
+            && (flags & SEG_FLAG_EXEC) == 0
+            && d.volatility == VolatilityClass::Volatile;
         for (s, e) in pieces {
             if e <= s {
                 continue;
             }
             let base = (s << 12) as usize;
             let len = ((e - s) << 12) as usize;
-            if is_attached {
+            let high_writable_attached = (flags & SEG_FLAG_WRITE) != 0
+                && (flags & SEG_FLAG_EXEC) == 0
+                && base >= port::image::PRIVATE_KEY_LIMIT;
+            if (flags & SEG_FLAG_SHARED) != 0 || read_only_volatile || high_writable_attached {
                 attached.push(AttachedSeg {
                     base,
                     top: base + len,
@@ -647,11 +671,17 @@ fn collect_threads(members: &[&Proc], now_ticks: u64) -> Result<Vec<PendingThrea
         .ok_or("proc_mig: thread has no tos page")?;
 
         let mut private_stacks = Vec::new();
-        if slot > 0 && !proc.stack_shared {
+        if slot > 0 {
+            let collect_stack = !proc.stack_shared;
             let mut raw = Vec::new();
             for block in 0..proc.mapping_log.block_count() {
                 proc.mapping_log.for_each_in_block_held(block, |rec: MappingRecord| {
-                    if rec.kind == SegKind::Stack && rec.size == PAGE_SIZE_4K {
+                    if rec.size != PAGE_SIZE_4K {
+                        return;
+                    }
+                    let is_stack = rec.kind == SegKind::Attached
+                        || (collect_stack && rec.kind == SegKind::Stack);
+                    if is_stack {
                         raw.push((rec.va, rec.phys as u64));
                     }
                 });
@@ -743,8 +773,8 @@ fn materialize_threads(pending: Vec<PendingThread>) -> Result<(Vec<ProcSnapThrea
 struct RawFd {
     fd: u32,
     mode: u8,
-    mode_bits: u32,
     offset: u64,
+    shared_off_id: usize,
     dev: usize,
     qid_path: u64,
     qid_vers: u32,
@@ -755,6 +785,7 @@ struct RawFd {
     rclose: bool,
     pipe_id: Option<u64>,
     pipe_end: u8,
+    pipe_snapshot: Option<(Vec<u8>, Vec<u8>, bool, bool)>,
     mnt: Option<(Arc<port::devmnt::Mnt>, u32, bool)>,
 }
 
@@ -767,15 +798,17 @@ fn capture_raw_fds(
     for (fd, mode) in guard.list_open() {
         let Some(chan) = guard.get(fd) else { continue };
         let Ok(fd) = u32::try_from(fd) else { return Err("proc_mig: fd out of range") };
-        let (pipe_id, pipe_end) = if chan.dev == DEV_PIPE {
+        let (pipe_id, pipe_end, pipe_snapshot) = if chan.dev == DEV_PIPE {
             let end = match chan.qid.path & 0x1f {
                 1 => 0,
                 2 => 1,
                 _ => return Err("proc_mig: unsupported local descriptor"),
             };
-            (Some(chan.qid.path >> 5), end)
+            let snapshot = port::devpipe::snapshot_queues(chan)
+                .ok_or("proc_mig: pipe descriptor missing queue state")?;
+            (Some(chan.qid.path >> 5), end, Some(snapshot))
         } else {
-            (None, 0)
+            (None, 0, None)
         };
         let mnt = if chan.dev == DEV_MNT {
             let mnt = chan.mnt_session().ok_or("proc_mig: unsupported local descriptor")?;
@@ -788,8 +821,8 @@ fn capture_raw_fds(
         raw.push(RawFd {
             fd,
             mode: (mode & 0xff) as u8,
-            mode_bits: mode,
             offset: chan.shared_offset(),
+            shared_off_id: chan.shared_offset_identity(),
             dev: chan.dev,
             qid_path: chan.qid.path,
             qid_vers: chan.qid.vers,
@@ -797,18 +830,15 @@ fn capture_raw_fds(
             path: chan.path.clone(),
             cexec: chan.cexec,
             untrusted: chan.untrusted_wire,
-            rclose: (mode & ORCLOSE) != 0,
+            rclose: chan.rclose_active(),
             pipe_id,
             pipe_end,
+            pipe_snapshot,
             mnt,
         });
     }
-    raw.sort_unstable_by_key(|r| r.fd);
+    raw.sort_by_key(|r| r.fd);
     Ok(raw)
-}
-
-fn shared_off_key(r: &RawFd) -> (usize, u32, u64, u32, u8, Vec<u8>, u8, u64) {
-    (r.dev, 0, r.qid_path, r.qid_vers, r.qid_typ, r.path.clone(), r.mode, r.offset)
 }
 
 fn mount_slot_for_path(ns_mounts: &[NsMountEntry], path: &[u8]) -> u32 {
@@ -999,7 +1029,7 @@ fn restore_thread_memory(
     restamp_tos_cyclefreq(&mut tos, target_counter_freq())?;
     let tos_va = crate::exec::USTACKTOP - PAGE_SIZE_4K;
     install_private_page(proc, tos_va, &tos, SegKind::Tos)?;
-    if slot_index > 0 && (meta.flags & THREAD_FLAG_RFSTACK) == 0 {
+    if slot_index > 0 {
         for (page_no, bytes) in &meta.private_stack_pages {
             let va = usize::try_from(*page_no)
                 .ok()
@@ -1008,7 +1038,12 @@ fn restore_thread_memory(
             if va >= crate::exec::USTACKTOP {
                 return Err("proc_mig: private stack page outside user space");
             }
-            install_private_page(proc, va, bytes, SegKind::Stack)?;
+            let kind = proc
+                .segments
+                .as_ref()
+                .and_then(|s| s.classify(va))
+                .unwrap_or(SegKind::Stack);
+            install_private_page(proc, va, bytes, kind)?;
         }
     }
     restore_fp_state(proc, &thread.regs)?;
@@ -1030,63 +1065,188 @@ fn walk_ns(
         .map_err(|_| "proc_mig: namespace walk failed")
 }
 
-fn bind_ns(
-    pg: &Arc<Lock<Pgrp>>,
+fn try_open_remote_source(
+    spec: &[u8],
     slash: &Chan,
-    dot: &Chan,
-    src: Chan,
-    mount_point: &[u8],
-    flags: u16,
-    no_legacy: bool,
-) -> Result<()> {
-    let tgt = match walk_ns(pg, slash, dot, mount_point, NamecMode::MountTarget) {
-        Ok(c) => c,
+    pgrp: &Lock<Pgrp>,
+) -> Result<Chan> {
+    if spec.starts_with(b"#|") || spec.starts_with(b"#D") || spec.starts_with(b"#I") {
+        return Err("proc_mig: remote mount session is not replayable");
+    }
+    let conn = walk_ns_pgrp(spec, slash, slash, pgrp, NamecMode::Open)?;
+    if conn.dev == DEV_MNT {
+        return Ok(conn);
+    }
+    let mut conn = match port::namec::open_chan(&conn, port::dat::ORDWR) {
+        Ok(opened) => {
+            port::namec::close_chan(&conn);
+            opened
+        }
         Err(err) => {
-            port::namec::close_chan(&src);
+            port::namec::close_chan(&conn);
             return Err(err);
         }
     };
-    if no_legacy && (src.untrusted_wire || tgt.untrusted_wire) {
-        port::namec::close_chan(&src);
-        port::namec::close_chan(&tgt);
-        return Err("bind: permission denied: RFNOLEGACY");
+    if conn.mnt_session().is_none()
+        && let Err(err) = port::devmnt::fversion(&mut conn, 0, &mut [])
+    {
+        port::namec::close_chan(&conn);
+        return Err(err);
     }
-    let result = {
-        let node = LockNode::new();
-        let mut guard = pg.lock(&node);
-        guard.bind_reclaim(src, &tgt, (flags & (NS_FLAG_KNOWN_MASK & !NS_FLAG_KIND_MASK)) as u32)
+    let Some(mnt) = conn.mnt_session() else {
+        port::namec::close_chan(&conn);
+        return Err("proc_mig: remote mount has no session");
     };
-    port::namec::close_chan(&tgt);
-    match result {
-        Ok((_, evicted)) => {
-            for ch in &evicted {
-                port::namec::close_chan(ch);
-            }
-            Ok(())
-        }
-        Err((msg, failed)) => {
-            port::namec::close_chan(&failed);
-            Err(msg)
-        }
-    }
+    let attached = port::devmnt::attach(&mnt, b"");
+    port::namec::close_chan(&conn);
+    attached
 }
 
-fn replay_ns_mount(
-    pg: &Arc<Lock<Pgrp>>,
+fn walk_ns_pgrp(
+    path: &[u8],
     slash: &Chan,
     dot: &Chan,
-    entry: &NsMountEntry,
+    pgrp: &Lock<Pgrp>,
+    mode: NamecMode,
+) -> Result<Chan> {
+    port::namec::namec(path, slash, dot, pgrp, mode)
+        .map_err(|_| "proc_mig: namespace path resolution failed")
+}
+
+fn adopt_existing_mount(
+    mount_point: &[u8],
+    slash: &Chan,
+    no_legacy: bool,
+) -> Option<Chan> {
+    let groups: Vec<Arc<Lock<Pgrp>>> = {
+        let node = LockNode::new();
+        let table = PROC_TABLE.lock(&node);
+        table
+            .procs
+            .iter()
+            .flatten()
+            .filter(|p| !p.is_mig_container && p.state != ProcState::Moribund)
+            .map(|p| p.pgrp.clone())
+            .collect()
+    };
+    for pg in groups {
+        let Ok(tgt) = port::namec::namec(
+            mount_point,
+            slash,
+            slash,
+            pg.as_ref(),
+            NamecMode::MountTarget,
+        ) else {
+            continue;
+        };
+        let chain = {
+            let node = LockNode::new();
+            let guard = pg.lock(&node);
+            guard.chain_snapshot(&tgt)
+        };
+        port::namec::close_chan(&tgt);
+        let Some(entries) = chain else { continue };
+        let Some(head) = entries.first() else { continue };
+        if no_legacy && head.to.untrusted_wire {
+            continue;
+        }
+        if let Ok(cloned) = port::namec::redirect_clone(&head.to) {
+            return Some(cloned);
+        }
+    }
+    None
+}
+
+fn replay_ns_mounts(
+    pgrp: &Arc<Lock<Pgrp>>,
+    slash: &Chan,
+    snap: &ProcSnapData,
     no_legacy: bool,
 ) -> Result<()> {
-    let kind_bits = ((entry.flags & NS_FLAG_KIND_MASK) >> NS_FLAG_KIND_SHIFT) as u8;
-    let kind = MountRecordKind::from_u8(kind_bits).ok_or("proc_mig: invalid mount kind")?;
-    match kind {
-        MountRecordKind::DevAttach | MountRecordKind::LocalBind => {
-            let src = walk_ns(pg, slash, dot, &entry.spec, NamecMode::BindSource)?;
-            bind_ns(pg, slash, dot, src, &entry.mount_point, entry.flags, no_legacy)
+    let mut entries: Vec<&NsMountEntry> = snap.ns_mounts.iter().collect();
+    entries.sort_by_key(|e| e.mount_slot);
+    let mut seen_slots = BTreeSet::new();
+    for entry in entries {
+        if !seen_slots.insert(entry.mount_slot) {
+            return Err("proc_mig: duplicate mount slot");
         }
-        MountRecordKind::Remote9p => Err("proc_mig: remote 9p mount session unavailable"),
+        if entry.flags & !NS_FLAG_KNOWN_MASK != 0 {
+            return Err("proc_mig: unknown mount-namespace flags");
+        }
+        let order = entry.flags & port::proc_mig::NS_FLAG_ORDER_MASK;
+        if order == 3 {
+            return Err("proc_mig: bad mount order bits");
+        }
+        let kind_bits = ((entry.flags & NS_FLAG_KIND_MASK) >> NS_FLAG_KIND_SHIFT) as u8;
+        let kind = MountRecordKind::from_u8(kind_bits).ok_or("proc_mig: invalid mount kind")?;
+        let bind_flags = (entry.flags & !NS_FLAG_KIND_MASK) as u32;
+        let tgt = walk_ns_pgrp(
+            &entry.mount_point,
+            slash,
+            slash,
+            pgrp.as_ref(),
+            NamecMode::MountTarget,
+        )?;
+        let source = match kind {
+            MountRecordKind::DevAttach | MountRecordKind::LocalBind => {
+                match walk_ns_pgrp(
+                    &entry.spec,
+                    slash,
+                    slash,
+                    pgrp.as_ref(),
+                    NamecMode::BindSource,
+                ) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        port::namec::close_chan(&tgt);
+                        return Err(err);
+                    }
+                }
+            }
+            MountRecordKind::Remote9p => match try_open_remote_source(
+                &entry.spec,
+                slash,
+                pgrp.as_ref(),
+            ) {
+                Ok(c) => c,
+                Err(_) => match adopt_existing_mount(&entry.mount_point, slash, no_legacy) {
+                    Some(c) => c,
+                    None => {
+                        port::namec::close_chan(&tgt);
+                        return Err("proc_mig: remote 9P mount is not replayable");
+                    }
+                },
+            },
+        };
+        if no_legacy && source.untrusted_wire {
+            port::namec::close_chan(&source);
+            port::namec::close_chan(&tgt);
+            return Err("proc_mig: RFNOLEGACY refused untrusted mount source");
+        }
+        let root = (source.devno, source.qid.path);
+        let result = {
+            let node = LockNode::new();
+            let mut guard = pgrp.lock(&node);
+            let res = guard.bind_reclaim(source, &tgt, bind_flags);
+            if res.is_ok() && kind == MountRecordKind::Remote9p {
+                let _ = guard.label_mount(root.0, root.1, &entry.spec, b"mount");
+            }
+            res
+        };
+        port::namec::close_chan(&tgt);
+        match result {
+            Ok((_, evicted)) => {
+                for ch in &evicted {
+                    port::namec::close_chan(ch);
+                }
+            }
+            Err((msg, failed)) => {
+                port::namec::close_chan(&failed);
+                return Err(msg);
+            }
+        }
     }
+    Ok(())
 }
 
 fn path_component_key(path: &[u8]) -> Option<&[u8]> {
@@ -1248,55 +1408,16 @@ struct PipeBuilder {
 }
 
 fn new_pipe_builder(state: &SnapPipeState) -> Result<PipeBuilder> {
-    let dir = port::devpipe::attach();
+    let dir = port::devpipe::attach_snapshot(
+        &state.q0,
+        &state.q1,
+        state.end0_closed,
+        state.end1_closed,
+    )?;
     let w0 = port::devpipe::walk(&dir, b"data")?;
     let w1 = port::devpipe::walk(&dir, b"data1")?;
     drop(dir);
-    let mut b = PipeBuilder { walked: [Some(w0), Some(w1)], first_fd: [None, None] };
-    if state.end0_closed {
-        if let Some(w) = b.walked[0].take() {
-            let c = port::namec::open_chan(&w, port::dat::OREAD)?;
-            drop(w);
-            port::namec::close_chan(&c);
-        }
-    }
-    if state.end1_closed {
-        if let Some(w) = b.walked[1].take() {
-            let c = port::namec::open_chan(&w, port::dat::OREAD)?;
-            drop(w);
-            port::namec::close_chan(&c);
-        }
-    }
-    Ok(b)
-}
-
-fn preload_pipe_queue(
-    group: &Lock<FdGroup<MAX_FDS>>,
-    builder: &mut PipeBuilder,
-    writer_side: usize,
-    bytes: &[u8],
-) -> Result<()> {
-    if bytes.is_empty() {
-        return Ok(());
-    }
-    let mut chan = if let Some(fd) = builder.first_fd[writer_side] {
-        let node = LockNode::new();
-        let guard = group.lock(&node);
-        let c = guard.ref_clone(u64::from(fd)).ok_or("proc_mig: pipe fd missing")?;
-        c
-    } else if let Some(walked) = builder.walked[writer_side].take() {
-        let c = port::namec::open_chan(&walked, port::dat::ORDWR)?;
-        drop(walked);
-        c
-    } else {
-        return Err("proc_mig: pipe queue without writer end");
-    };
-    let wrote = port::devpipe::write(&mut chan, bytes, 0)?;
-    port::namec::close_chan(&chan);
-    if wrote as usize != bytes.len() {
-        return Err("proc_mig: short pipe queue preload");
-    }
-    Ok(())
+    Ok(PipeBuilder { walked: [Some(w0), Some(w1)], first_fd: [None, None] })
 }
 
 fn find_proc_ptr(pid: u64) -> Result<(u16, *mut Proc)> {
@@ -1375,8 +1496,7 @@ impl ProcMigHooks for Hooks {
             let pages = mapped_pages(proc);
             let leaves = Aarch64Leaves { proc };
             for &(vpage, _, clearable) in &pages {
-                if clearable && leaves.clear_dirty((vpage as usize) << 12, port::mem::PAGE_SIZE_4K)
-                {
+                if clearable && leaves.mark_dirty((vpage as usize) << 12) {
                     cleared = true;
                 }
             }
@@ -1442,7 +1562,7 @@ impl ProcMigHooks for Hooks {
                     }
                     ProcState::Blocked => {
                         p.frozen.store(FROZEN_IDLE, Ordering::Release);
-                        if p.blocked_in_kernel && p.in_sleep {
+                        if p.blocked_in_kernel && (p.in_sleep || p.cons_waiting) {
                             let wake_pid = p.pid;
                             p.freeze_interrupt.store(true, Ordering::Release);
                             p.wake_pending.store(true, Ordering::Release);
@@ -1578,8 +1698,14 @@ impl ProcMigHooks for Hooks {
                 return Err("proc_mig: no such process");
             };
             let segments = leader.segments.as_ref().ok_or("proc_mig: process has no segments")?;
+            let extra_attached: Vec<AttachedSeg> = members
+                .iter()
+                .skip(1)
+                .filter_map(|p| p.segments.as_ref())
+                .flat_map(|s| s.attached.iter().cloned())
+                .collect();
             let segments_layout = MigSegmentsLayout {
-                segments: build_segment_descs(Some(segments)),
+                segments: build_segment_descs_extra(Some(segments), &extra_attached),
                 heap: (segments.heap.start() as u64, segments.heap.end() as u64),
                 stack: (segments.stack.start() as u64, segments.stack.end() as u64),
                 tos: (segments.tos.start() as u64, segments.tos.end() as u64),
@@ -1639,26 +1765,28 @@ impl ProcMigHooks for Hooks {
         };
 
         let raw_fds = capture_raw_fds(&fd_group)?;
-        let mut key_counts: BTreeMap<(usize, u32, u64, u32, u8, Vec<u8>, u8, u64), u32> =
-            BTreeMap::new();
+        let mut key_counts: BTreeMap<usize, u32> = BTreeMap::new();
         for raw in &raw_fds {
-            *key_counts.entry(shared_off_key(raw)).or_insert(0) += 1;
+            if raw.dev != DEV_CONS {
+                *key_counts.entry(raw.shared_off_id).or_insert(0) += 1;
+            }
         }
-        let mut group_ids: BTreeMap<(usize, u32, u64, u32, u8, Vec<u8>, u8, u64), u32> =
-            BTreeMap::new();
+        let mut group_ids: BTreeMap<usize, u32> = BTreeMap::new();
         let mut next_group = 1u32;
         let mut fds = Vec::with_capacity(raw_fds.len());
         let mut fd_aux = Vec::with_capacity(raw_fds.len());
         let mut pipes: Vec<SnapPipeState> = Vec::new();
         let mut pipe_ids: BTreeMap<u64, u32> = BTreeMap::new();
         for raw in &raw_fds {
-            let key = shared_off_key(raw);
-            let shared_off_group = if key_counts.get(&key).copied().unwrap_or(0) > 1 {
-                *group_ids.entry(key).or_insert_with(|| {
+            let shared_off_group = if raw.dev != DEV_CONS
+                && key_counts.get(&raw.shared_off_id).copied().unwrap_or(0) > 1
+            {
+                let id = *group_ids.entry(raw.shared_off_id).or_insert_with(|| {
                     let id = next_group;
                     next_group += 1;
                     id
-                })
+                });
+                id
             } else {
                 0
             };
@@ -1725,14 +1853,18 @@ impl ProcMigHooks for Hooks {
                 ),
                 DEV_PIPE => {
                     let pipe_id = raw.pipe_id.ok_or("proc_mig: unsupported local descriptor")?;
+                    let snap = raw
+                        .pipe_snapshot
+                        .as_ref()
+                        .ok_or("proc_mig: pipe descriptor missing queue state")?;
                     let pipe_group_id = *pipe_ids.entry(pipe_id).or_insert_with(|| {
                         let id = (pipes.len() as u32) + 1;
                         pipes.push(SnapPipeState {
                             pipe_group_id: id,
-                            end0_closed: false,
-                            end1_closed: false,
-                            q0: Vec::new(),
-                            q1: Vec::new(),
+                            end0_closed: snap.2,
+                            end1_closed: snap.3,
+                            q0: snap.0.clone(),
+                            q1: snap.1.clone(),
                         });
                         id
                     });
@@ -1973,7 +2105,7 @@ impl ProcMigHooks for Hooks {
         if (snap.sec_flags & (PROC_SEC_PRIVATE | PROC_SEC_NOSWAP)) != 0 {
             return Err(NON_MIGRATABLE);
         }
-        if snap.pid == 0 || u64::from(snap.pid) != pid {
+        if snap.pid == 0 {
             return Err("proc_mig: snapshot pid mismatch");
         }
         let (old_no_legacy, old_user, old_family) = {
@@ -2114,11 +2246,7 @@ impl ProcMigHooks for Hooks {
             let root = devroot.attach_root()?;
             let pg_arc = Arc::new(Lock::new("pgrp", Pgrp::new()));
             let mut pg_guard = PgrpGuard(Some(pg_arc.clone()));
-            let mut mounts: Vec<&NsMountEntry> = snap.ns_mounts.iter().collect();
-            mounts.sort_unstable_by_key(|m| m.mount_slot);
-            for entry in mounts {
-                replay_ns_mount(&pg_arc, &root, &root, entry, no_legacy)?;
-            }
+            replay_ns_mounts(&pg_arc, &root, snap, no_legacy)?;
             if ext.noattach {
                 let node = LockNode::new();
                 pg_arc.lock(&node).set_noattach();
@@ -2195,6 +2323,9 @@ impl ProcMigHooks for Hooks {
                     let state =
                         pipe_states.get(&group_id).copied().ok_or("proc_mig: unknown pipe group")?;
                     let side = aux.pipe_end as usize;
+                    if (side == 0 && state.end0_closed) || (side == 1 && state.end1_closed) {
+                        return Err("proc_mig: pipe descriptor names a closed end");
+                    }
                     if !pipe_builders.contains_key(&group_id) {
                         pipe_builders.insert(group_id, new_pipe_builder(state)?);
                     }
@@ -2274,13 +2405,46 @@ impl ProcMigHooks for Hooks {
                             {
                                 return Err("proc_mig: RFNOLEGACY refused untrusted descriptor");
                             }
-                            return Err("proc_mig: remote 9p mount session unavailable");
+                            if aux.path.is_empty() {
+                                return Err("proc_mig: stateful mount descriptor has no path");
+                            }
+                            let walked =
+                                walk_ns(&pg_arc, &slash, &dot, &aux.path, NamecMode::Open)?;
+                            let mut opened = match port::namec::open_chan(&walked, mode) {
+                                Ok(c) => c,
+                                Err(err) => {
+                                    port::namec::close_chan(&walked);
+                                    return Err(err);
+                                }
+                            };
+                            port::namec::close_chan(&walked);
+                            if chan_untrusted_wire {
+                                opened.untrusted_wire = true;
+                            }
+                            if no_legacy && opened.untrusted_wire {
+                                port::namec::close_chan(&opened);
+                                return Err("proc_mig: RFNOLEGACY refused untrusted descriptor");
+                            }
+                            opened
                         }
                         SnapFdPayload::Stateless { .. } => {
                             if no_legacy && aux.chan_flags & FD_FLAG_UNTRUSTED_WIRE != 0 {
                                 return Err("proc_mig: RFNOLEGACY refused untrusted descriptor");
                             }
-                            return Err("proc_mig: remote 9p mount session unavailable");
+                            if aux.path.is_empty() {
+                                return Err("proc_mig: stateless mount descriptor has no path");
+                            }
+                            let walked =
+                                walk_ns(&pg_arc, &slash, &dot, &aux.path, NamecMode::Open)?;
+                            let opened = match port::namec::open_chan(&walked, mode) {
+                                Ok(c) => c,
+                                Err(err) => {
+                                    port::namec::close_chan(&walked);
+                                    return Err(err);
+                                }
+                            };
+                            port::namec::close_chan(&walked);
+                            opened
                         }
                     }
                 };
@@ -2299,16 +2463,6 @@ impl ProcMigHooks for Hooks {
                     off_groups.entry(aux.shared_off_group).or_insert(rec.fd);
                 }
                 set_fd_shared_offset(&fd_group, rec.fd, rec.offset)?;
-            }
-
-            for (group_id, state) in &pipe_states {
-                let Some(builder) = pipe_builders.get_mut(group_id) else { continue };
-                if !state.q0.is_empty() && !state.end0_closed {
-                    preload_pipe_queue(&fd_group, builder, 1, &state.q0)?;
-                }
-                if !state.q1.is_empty() && !state.end1_closed {
-                    preload_pipe_queue(&fd_group, builder, 0, &state.q1)?;
-                }
             }
 
             for t in 1..snap.threads.len() {
@@ -2740,6 +2894,7 @@ fn do_thaw_group(pid: u64) -> Result<()> {
         }
         p.frozen.store(FROZEN_NONE, Ordering::Release);
         p.freeze_interrupt.store(false, Ordering::Release);
+        p.freeze_restart = false;
         if p.state == ProcState::Blocked {
             p.wake_pending.store(true, Ordering::Release);
             p.state = ProcState::Ready;
@@ -2783,7 +2938,13 @@ fn unwind_frozen_member(p: &mut Proc) {
     if crate::proc::rfmem_leave(p) {
         crate::proc::rfmem_wait_arms();
     }
-    if let Some(cache) = crate::pagealloc::page_cache() {
+    crate::sharedseg::wait_ops_idle_for_segments(p.segments.as_ref());
+    let cache = crate::pagealloc::page_cache();
+    let image_id = p.text_source.as_ref().map(|source| source.image_id);
+    let exec_gen = p.exec_gen;
+    let member_pid = p.pid;
+    let segments = p.segments.clone();
+    if let Some(cache) = cache {
         cache.remove_proc_rmaps(p.rmap_slot());
     }
     port::pager_bridge::unregister_process(p.pid);
@@ -2805,9 +2966,16 @@ fn unwind_frozen_member(p: &mut Proc) {
         .collect();
     let records = p.mapping_log.take();
     records.for_each(|rec| {
+        let cached = crate::proc::frame_is_cached(
+            segments.as_ref(),
+            image_id,
+            member_pid,
+            exec_gen,
+            &rec,
+        );
         if rec.size == PAGE_SIZE_2M {
             crate::proc::unmap_user_2m(p.root_table, rec.va);
-            if crate::proc::release_user_page(rec.phys as u64) {
+            if !cached && crate::proc::release_user_page(rec.phys as u64) {
                 if let Err(err) =
                     crate::pagealloc::deallocate_physblock(PhysAddr::new(rec.phys as u64))
                 {
@@ -2817,7 +2985,7 @@ fn unwind_frozen_member(p: &mut Proc) {
             return;
         }
         crate::proc::unmap_user(p.root_table, rec.va);
-        if crate::proc::release_user_page(rec.phys as u64) {
+        if !cached && crate::proc::release_user_page(rec.phys as u64) {
             if let Err(err) =
                 crate::pagealloc::deallocate_physpage(PhysAddr::new(rec.phys as u64))
             {
@@ -2826,6 +2994,7 @@ fn unwind_frozen_member(p: &mut Proc) {
         }
     });
     drop(records);
+    p.stack_shared = false;
     for id in shared {
         crate::sharedseg::release(id);
     }
@@ -2971,7 +3140,7 @@ fn wait_for_group_off_cpu(pid: u64) -> Result<()> {
                 }
                 if p.blocked_in_kernel {
                     parked = false;
-                    if p.in_sleep {
+                    if p.in_sleep || p.cons_waiting {
                         let wake_pid = p.pid;
                         p.freeze_interrupt.store(true, Ordering::Release);
                         p.wake_pending.store(true, Ordering::Release);
@@ -3034,6 +3203,7 @@ mod tests {
 
     #[test]
     fn capture_rejects_multi_thread_snapshot_with_blocked_in_kernel_member() {
+        let _alone = crate::proc::gate_tests_alone();
         let hooks = Hooks;
         let (leader_slot, leader_pid) = crate::proc::test_support::mock_in_table("mig-capture-lead");
         let (sib_slot, sib_pid) = crate::proc::test_support::mock_in_table("mig-capture-sib");
@@ -3380,6 +3550,7 @@ mod tests {
 
     #[test]
     fn commit_guard_rejects_non_container_missing_segments_and_no_frame() {
+        let _alone = crate::proc::gate_tests_alone();
         let hooks = Hooks;
         let (slot, pid) = crate::proc::test_support::mock_in_table("mig-commit");
         assert_eq!(
@@ -3418,7 +3589,79 @@ mod tests {
     }
 
     #[test]
+    fn high_attached_stack_layout_rebuilds_as_attached() {
+        let layout_base = 0x40_0000u64;
+        let high = 0x0000_7ffe_ff00_0000u64;
+        let ustacktop = crate::exec::USTACKTOP as u64;
+        let layout = MigSegmentsLayout {
+            segments: vec![
+                DirtySegmentDesc {
+                    base_page: layout_base >> 12,
+                    page_count: 1,
+                    seg_flags: SEG_FLAG_READ | SEG_FLAG_EXEC,
+                    volatility: VolatilityClass::Immutable,
+                    backing_score: [0; 32],
+                },
+                DirtySegmentDesc {
+                    base_page: (layout_base + 0x1000) >> 12,
+                    page_count: 1,
+                    seg_flags: SEG_FLAG_READ | SEG_FLAG_WRITE,
+                    volatility: VolatilityClass::Volatile,
+                    backing_score: [0; 32],
+                },
+                DirtySegmentDesc {
+                    base_page: high >> 12,
+                    page_count: 4,
+                    seg_flags: SEG_FLAG_READ | SEG_FLAG_WRITE,
+                    volatility: VolatilityClass::Volatile,
+                    backing_score: [0; 32],
+                },
+            ],
+            heap: (layout_base + 0x1000, layout_base + 0x1000),
+            stack: (ustacktop - 0x20_0000, ustacktop - 0x1000),
+            tos: (ustacktop - 0x1000, ustacktop),
+            entry: layout_base,
+        };
+        let rebuilt = segments_from_layout(&layout).expect("layout rebuilds");
+        let attached = rebuilt
+            .attached
+            .iter()
+            .find(|seg| seg.base == high as usize)
+            .expect("high attached stack survives the rebuild");
+        assert_eq!(attached.top, high as usize + 4 * PAGE_SIZE_4K);
+        assert!(!attached.ronly);
+        assert_eq!(rebuilt.classify(high as usize), Some(SegKind::Attached));
+    }
+
+    #[test]
+    fn capture_raw_fds_preserves_pipe_queues_and_rclose_flag() {
+        use port::dat::ORDWR;
+        let root = port::devpipe::attach();
+        let walked_r = port::devpipe::walk(&root, b"data").unwrap();
+        let walked_w = port::devpipe::walk(&root, b"data1").unwrap();
+        let reader = port::namec::open_chan(&walked_r, port::dat::OREAD).unwrap();
+        let mut writer = port::namec::open_chan(&walked_w, ORDWR).unwrap();
+        port::devpipe::write(&mut writer, b"pre-mig", 0).unwrap();
+        port::namec::mark_fd_state(&mut writer, ORCLOSE);
+        let group: Lock<FdGroup<MAX_FDS>> = Lock::new("test-fd", FdGroup::new());
+        {
+            let node = LockNode::new();
+            let mut guard = group.lock(&node);
+            let _ = guard.store(3, reader);
+            let _ = guard.store(4, writer);
+        }
+        let raw = capture_raw_fds(&group).unwrap();
+        let writer = raw.iter().find(|r| r.fd == 4).expect("writer fd");
+        assert!(writer.rclose, "ORCLOSE survives capture");
+        let snap = writer.pipe_snapshot.as_ref().expect("pipe queues captured");
+        assert_eq!(snap.0, b"pre-mig".to_vec());
+        assert!(snap.1.is_empty());
+        assert!(!snap.2 && !snap.3);
+    }
+
+    #[test]
     fn reap_guard_requires_frozen_and_off_cpu_and_reaps_frozen_mock() {
+        let _alone = crate::proc::gate_tests_alone();
         let hooks = Hooks;
         let (slot, pid) = crate::proc::test_support::mock_in_table("mig-reap");
         assert_eq!(

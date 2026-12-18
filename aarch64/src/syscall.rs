@@ -172,6 +172,12 @@ pub fn dispatch(frame: &mut TrapFrame) {
         proc::park_if_frozen_el0();
         return;
     }
+    if proc.freeze_restart {
+        proc.freeze_restart = false;
+        frame.restart_syscall(n);
+        proc::park_if_frozen_el0();
+        return;
+    }
     // EXITS never reaches here (it parks divergent); every other handler's
     // result rides frame.x0 back to user R0.
     frame.x0 = result;
@@ -422,6 +428,9 @@ fn sys_pread(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         }
     };
     proc.fd_op_done(fd, chan);
+    if proc.freeze_restart {
+        return 0;
+    }
     match result {
         Ok(read) => read,
         Err(msg) => err(proc, msg),

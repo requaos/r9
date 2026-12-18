@@ -1004,6 +1004,52 @@ fn pipe_snapshot_helpers_round_trip_queues_and_closed_flags() {
 }
 
 #[test]
+fn pipe_attach_snapshot_preserves_buffered_bytes_and_closed_ends() {
+    use port::dat::ORDWR;
+    use port::devpipe::{attach, attach_snapshot, open, read, snapshot_queues, walk, write};
+    let root = attach();
+    let mut writer = open(&walk(&root, b"data1").unwrap(), ORDWR).unwrap();
+    writer.mark_open();
+    let mut reader = open(&walk(&root, b"data").unwrap(), OREAD).unwrap();
+    reader.mark_open();
+    let payload = b"buffered-pre-mig";
+    assert_eq!(write(&mut writer, payload, 0).unwrap(), payload.len() as u64);
+    let snap = snapshot_queues(&reader).expect("open pipe snapshot");
+    assert_eq!(snap.0, payload.to_vec());
+    assert!(snap.1.is_empty());
+    assert!(!snap.2 && !snap.3);
+    let restored = attach_snapshot(&snap.0, &snap.1, snap.2, snap.3).expect("attach snapshot");
+    let mut restored_reader = open(&walk(&restored, b"data").unwrap(), OREAD).unwrap();
+    restored_reader.mark_open();
+    let mut got = vec![0u8; payload.len()];
+    assert_eq!(read(&mut restored_reader, &mut got, 0).unwrap(), payload.len() as u64);
+    assert_eq!(got, payload);
+    let closed = attach_snapshot(b"tail", &[], false, true).expect("closed snapshot");
+    let mut closed_reader = open(&walk(&closed, b"data").unwrap(), OREAD).unwrap();
+    closed_reader.mark_open();
+    let mut buf = [0u8; 8];
+    assert_eq!(read(&mut closed_reader, &mut buf, 0).unwrap(), 4);
+    assert_eq!(&buf[..4], b"tail");
+    assert_eq!(read(&mut closed_reader, &mut buf, 0).unwrap(), 0);
+}
+
+#[test]
+fn shared_offset_identity_distinguishes_dup_from_independent_open() {
+    use port::dat::{Chan, Qid, ORCLOSE};
+    let qid = Qid { path: 1, vers: 0, typ: 0 };
+    let mut opened = Chan::new(port::dat::DEV_ROOT, qid, 0);
+    opened.mark_open();
+    let duped = opened.dup();
+    let mut independent = Chan::new(port::dat::DEV_ROOT, qid, 0);
+    independent.mark_open();
+    assert_eq!(opened.shared_offset_identity(), duped.shared_offset_identity());
+    assert_ne!(opened.shared_offset_identity(), independent.shared_offset_identity());
+    assert!(!independent.rclose_active());
+    port::namec::mark_fd_state(&mut independent, ORCLOSE);
+    assert!(independent.rclose_active());
+}
+
+#[test]
 fn principal_bind_migrated_binds_and_reaps_cleanly() {
     let block = test_login_block();
     let principal = ParsedLogin::decode(&block).unwrap().login;
