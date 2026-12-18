@@ -2,7 +2,7 @@
 # gates/mig/mig-two-vm-a64.sh — the Tier-1 live two-VM `#P/cc` gate.
 #
 # Builds the aarch64 `virtshell` kernel with the `#P/cc` device cfg, the
-# five guest programs, a disposable bootfs `.paq` overlay, and boots Node A
+# six guest programs, a disposable bootfs `.paq` overlay, and boots Node A
 # (169.254.9.1) and Node B (169.254.9.2) over an unprivileged QEMU
 # `-netdev stream` L2 link.  `mig_orchestrator.py` drives both guests over
 # their own `#P/cc` UNIX sockets.
@@ -105,14 +105,14 @@ R9_DTB_SRC="${R9_DTB_SRC:-$ROOT/aarch64/lib/virt-gicv3.dtb}"
 [ -f "$R9_DTB_SRC" ] || err "DTB $R9_DTB_SRC missing"
 
 if [ "${R9_MIG_SKIP_BUILD:-0}" != "1" ]; then
-	echo "== mig: building the five aarch64 guest programs"
-	for program in r9-cc migd migctl r9-rebuild rhello; do
+	echo "== mig: building the six aarch64 guest programs"
+	for program in r9-cc migd migctl r9-rebuild rhello migwork; do
 		( cd "$ROOT" && cargo xtask std --arch aarch64 --program "$program" )
 	done
 else
 	echo "== mig: reusing the guest programs"
 fi
-for program in r9-cc migd migctl r9-rebuild rhello; do
+for program in r9-cc migd migctl r9-rebuild rhello migwork; do
 	[ -f "$ROOT/target/std/aarch64/$program.elf" ] \
 		|| err "missing $ROOT/target/std/aarch64/$program.elf"
 done
@@ -153,7 +153,7 @@ ROOTFS="$RUN_DIR/root"
 mkdir -p "$ROOTFS"
 cp -a "$STAGE/." "$ROOTFS/"
 mkdir -p "$ROOTFS/net.alt"
-for program in r9-cc migd migctl r9-rebuild rhello; do
+for program in r9-cc migd migctl r9-rebuild rhello migwork; do
 	install -m 0755 "$ROOT/target/std/aarch64/$program.elf" "$ROOTFS/arm64/bin/$program"
 done
 "$OBJCOPY" --strip-debug "$ROOTFS/arm64/bin/r9-rebuild"
@@ -193,6 +193,7 @@ echo "== mig: image  $INITRD ($(wc -c < "$INITRD" | tr -d ' ') bytes)"
 echo "== mig: logs   $RUN_DIR"
 
 python3 "$SELF_DIR/mig_orchestrator.py" \
+	--arch aarch64 \
 	--qemu "$R9_QEMU" \
 	--kernel "$R9_KERNEL" \
 	--initrd "$INITRD" \
